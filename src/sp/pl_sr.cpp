@@ -390,11 +390,15 @@ namespace cubpl
 #else
 	/* cub_pl outlives the command that started the server, so it must not keep that command's descriptors. the
 	 * server starts it before it is ready, so a background server gives it a console log from the start
-	 * (CBRD-27443). */
+	 * (CBRD-27443). no cub_pl runs here, so its console log can be moved. */
 	char console_name[PATH_MAX];
-	int pid = create_background_process (m_executable_path.c_str (), m_argv,
-					     process_get_console_name () != NULL
-					     ? pl_console_name (console_name, sizeof (console_name), m_db_name.c_str ()) : nullptr);
+	const char *pl_console = nullptr;
+	if (process_get_console_name () != NULL)
+	  {
+	    pl_console = pl_console_name (console_name, sizeof (console_name), m_db_name.c_str ());
+	    process_rotate_console (pl_console);
+	  }
+	int pid = create_background_process (m_executable_path.c_str (), m_argv, pl_console);
 	(void) status;
 #endif
 	if (pid > 1) // parent

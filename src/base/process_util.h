@@ -55,6 +55,7 @@ struct process_detach_info
 EXPORT_IMPORT void process_detach_prepare (PROCESS_DETACH_INFO * info, const char *console_name);
 EXPORT_IMPORT void process_detach_child (const PROCESS_DETACH_INFO * info);
 EXPORT_IMPORT char *process_console_path (char *path, size_t size, const char *console_name);
+EXPORT_IMPORT void process_rotate_console (const char *console_name);
 EXPORT_IMPORT bool process_is_background (void);
 EXPORT_IMPORT void process_set_console_name (const char *console_name);
 EXPORT_IMPORT const char *process_get_console_name (void);

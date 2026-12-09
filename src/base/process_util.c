@@ -456,7 +456,7 @@ terminate_process (int pid)
 }
 
 #if !defined(WINDOWS)
-/* a console log larger than this is moved to <name>.old when a process that writes to it starts */
+/* a console log larger than this is moved to <name>.old when the only process that writes to it starts */
 #define PROCESS_CONSOLE_LOG_MAX_SIZE (16 * 1024 * 1024)
 
 /* the last fallback of process_close_from () closes descriptors below this when the limit of open files is higher
@@ -468,6 +468,7 @@ static char process_Console_name[PATH_MAX] = "";
 
 static void process_close_from (unsigned int first, unsigned int limit);
 static void process_prepare_console (const char *path);
+static void process_rotate_console_path (const char *path);
 static void process_dup_console (const char *path);
 static void process_null_stdio (void);
 
@@ -513,16 +514,14 @@ process_detach_prepare (PROCESS_DETACH_INFO * info, const char *console_name)
  * process_prepare_console () - make a console log ready for a process that starts writing to it
  *   path(in): console log
  *
- * Note: not in a child between fork and exec. Creates the missing directories, keeps one older file when the log is
- *       too large, and tells the caller on its standard error when the log cannot be written (the output of the
- *       process is then dropped).
+ * Note: not in a child between fork and exec. Creates the missing directories and tells the caller on its standard
+ *       error when the log cannot be written (the output of the process is then dropped). It never moves the log:
+ *       other processes may be writing to it (process_rotate_console).
  */
 static void
 process_prepare_console (const char *path)
 {
   char dir[PATH_MAX];
-  char old_path[PATH_MAX];
-  struct stat st;
   char *slash;
   int fd;
 
@@ -536,14 +535,6 @@ process_prepare_console (const char *path)
 	}
     }
 
-  if (stat (path, &st) == 0 && st.st_size > PROCESS_CONSOLE_LOG_MAX_SIZE)
-    {
-      if (snprintf (old_path, sizeof (old_path), "%s.old", path) < (int) sizeof (old_path))
-	{
-	  (void) rename (path, old_path);
-	}
-    }
-
   fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd < 0)
     {
@@ -551,6 +542,42 @@ process_prepare_console (const char *path)
       return;
     }
   (void) close (fd);
+}
+
+/*
+ * process_rotate_console_path () - keep one older file when a console log is too large
+ *   path(in): console log
+ */
+static void
+process_rotate_console_path (const char *path)
+{
+  char old_path[PATH_MAX];
+  struct stat st;
+
+  if (stat (path, &st) == 0 && st.st_size > PROCESS_CONSOLE_LOG_MAX_SIZE)
+    {
+      if (snprintf (old_path, sizeof (old_path), "%s.old", path) < (int) sizeof (old_path))
+	{
+	  (void) rename (path, old_path);
+	}
+    }
+}
+
+/*
+ * process_rotate_console () - keep one older file when a console log is too large
+ *   console_name(in): console log relative to the log directory
+ *
+ * Note: call it only where no other live process writes to the log, i.e. when the only process that writes to it
+ *       (with its children) starts. A process that still writes to a moved log keeps writing to <name>.old, and the
+ *       next move unlinks that file while it is open.
+ */
+void
+process_rotate_console (const char *console_name)
+{
+  char path[PATH_MAX];
+
+  (void) process_console_path (path, sizeof (path), console_name);
+  process_rotate_console_path (path);
 }
 
 /*
@@ -596,6 +623,10 @@ process_detach_child (const PROCESS_DETACH_INFO * info)
   /* a closed 0, 1 or 2 would be taken by the next open and receive the output meant for it */
   process_null_stdio ();
 
+  /* close the inherited descriptors before opening others, so that a parent at its limit of open files does not
+   * leave the inherited standard descriptors in place */
+  process_close_from (STDERR_FILENO + 1, info->fd_limit);
+
   fd = open ("/dev/null", O_RDONLY);
   if (fd >= 0)
     {
@@ -610,8 +641,6 @@ process_detach_child (const PROCESS_DETACH_INFO * info)
     {
       process_dup_console (info->console_path);
     }
-
-  process_close_from (STDERR_FILENO + 1, info->fd_limit);
 }
 
 /*
@@ -738,7 +767,8 @@ process_is_background (void)
  *   console_name(in): console log relative to the log directory
  *
  * Note: call it early in main, before anything starts a long-lived child (e.g. er_init for the event handler):
- *       the log is made ready here, so that the children and this process write to the same file.
+ *       the log is made ready here, so that the children and this process write to the same file. A log that is too
+ *       large is moved first, as this process starts before any other writer of it.
  */
 void
 process_set_console_name (const char *console_name)
@@ -749,6 +779,7 @@ process_set_console_name (const char *console_name)
     {
       snprintf (process_Console_name, sizeof (process_Console_name), "%s", console_name);
       (void) process_console_path (path, sizeof (path), process_Console_name);
+      process_rotate_console_path (path);
       process_prepare_console (path);
     }
 }
@@ -872,11 +903,11 @@ process_open_write_pipe (const char *command, const char *console_name, int *out
 	  (void) close (ends[1]);
 	}
       process_null_stdio ();
+      process_close_from (STDERR_FILENO + 1, info.fd_limit);
       if (info.console_path[0] != '\0')
 	{
 	  process_dup_console (info.console_path);
 	}
-      process_close_from (STDERR_FILENO + 1, info.fd_limit);
       execl ("/bin/sh", "sh", "-c", command, (char *) NULL);
       _exit (127);
     }

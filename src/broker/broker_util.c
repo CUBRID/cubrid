@@ -332,6 +332,8 @@ run_child (const char *appl_name)
 #endif
 
 #if !defined(WINDOWS)
+static char *broker_console_name (char *console_name, size_t size, const char *broker_name);
+
 /*
  * broker_detach_prepare () - prepare process_detach_child () for a broker process
  *   info(out): for the child
@@ -342,12 +344,39 @@ broker_detach_prepare (PROCESS_DETACH_INFO * info, const char *broker_name)
 {
   char console_name[PATH_MAX];
 
+  process_detach_prepare (info, broker_console_name (console_name, sizeof (console_name), broker_name));
+}
+
+/*
+ * broker_rotate_console () - keep one older console log of a broker that is starting
+ *   broker_name(in): broker (or gateway)
+ *
+ * Note: only when the broker starts, before its first process: cub_broker, every CAS and every proxy share the log.
+ */
+void
+broker_rotate_console (const char *broker_name)
+{
+  char console_name[PATH_MAX];
+
+  process_rotate_console (broker_console_name (console_name, sizeof (console_name), broker_name));
+}
+
+/*
+ * broker_console_name () - console log of a broker relative to the log directory
+ *   return: console_name
+ *   console_name(out): buffer
+ *   size(in): size of the buffer
+ *   broker_name(in): broker (or gateway)
+ */
+static char *
+broker_console_name (char *console_name, size_t size, const char *broker_name)
+{
 #if defined (FOR_ODBC_GATEWAY)
-  snprintf (console_name, sizeof (console_name), "gateway/%s_console.log", broker_name);
+  snprintf (console_name, size, "gateway/%s_console.log", broker_name);
 #else
-  snprintf (console_name, sizeof (console_name), "broker/%s_console.log", broker_name);
+  snprintf (console_name, size, "broker/%s_console.log", broker_name);
 #endif
-  process_detach_prepare (info, console_name);
+  return console_name;
 }
 #endif /* !WINDOWS */
 

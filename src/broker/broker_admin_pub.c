@@ -831,7 +831,7 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
 	{
 	  perror ("execle");
 	}
-      exit (0);
+      _exit (127);
 #endif /* !WINDOWS */
     }
 
@@ -3183,8 +3183,10 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
 #endif /* !WINDOWS */
 
 #if !defined(WINDOWS)
-  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443). no process of the
+   * broker runs yet, so its console log can be moved here */
   PROCESS_DETACH_INFO detach_info;
+  broker_rotate_console (br_info->name);
   broker_detach_prepare (&detach_info, br_info->name);
   if ((pid = fork ()) < 0)
     {
@@ -3248,9 +3250,9 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
       if (execle (broker_exe_name, broker_exe_name, NULL, environ) < 0)
 	{
 	  perror (broker_exe_name);
-	  exit (0);
+	  _exit (127);
 	}
-      exit (0);
+      _exit (127);
     }
 
 #endif /* WINDOWS */
@@ -3547,7 +3549,7 @@ as_activate (T_SHM_BROKER * shm_br, T_BROKER_INFO * br_info, T_SHM_APPL_SERVER *
 	{
 	  perror (appl_name);
 	}
-      exit (0);
+      _exit (127);
 #endif /* WINDOWS */
     }
 
@@ -3777,9 +3779,9 @@ proxy_activate_internal (int proxy_shm_id, T_SHM_APPL_SERVER * shm_as_p, T_SHM_P
       if (execle (proxy_exe_name, process_name, NULL, environ) < 0)
 	{
 	  perror (process_name);
-	  exit (0);
+	  _exit (127);
 	}
-      exit (0);
+      _exit (127);
     }
 
 #endif /* WINDOWS */

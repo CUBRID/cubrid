@@ -1661,7 +1661,7 @@ run_appl_server (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index)
 #endif
 
 #if !defined(WINDOWS)
-      exit (0);
+      _exit (127);
     }
 #endif
 
@@ -3314,7 +3314,7 @@ run_proxy_server (T_PROXY_INFO * proxy_info_p, int br_index, int proxy_index)
 #endif
 
 #if !defined(WINDOWS)
-      exit (0);
+      _exit (127);
     }
 #endif
 
