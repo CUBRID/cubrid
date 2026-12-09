@@ -129,7 +129,7 @@ void db_value_printer::describe_money (const db_monetary *value)
 {
   assert (value != NULL);
 
-  if (m_exact_numbers && std::isfinite (value->amount))
+  if (m_exact_text && std::isfinite (value->amount))
     {
       m_buf ("%s%.*g", intl_get_money_esc_ISO_symbol (value->type), exact_precision (value->amount, false, false),
 	     value->amount);
@@ -462,7 +462,7 @@ void db_value_printer::describe_data (const db_value *value)
       break;
 
     case DB_TYPE_FLOAT:
-      if (m_exact_numbers)
+      if (m_exact_text)
 	{
 	  m_buf ("%.*e", exact_precision (db_get_float (value), true, true), (double) db_get_float (value));
 	}
@@ -473,7 +473,7 @@ void db_value_printer::describe_data (const db_value *value)
       break;
 
     case DB_TYPE_DOUBLE:
-      if (m_exact_numbers)
+      if (m_exact_text)
 	{
 	  m_buf ("%.*e", exact_precision (db_get_double (value), false, true), db_get_double (value));
 	}
@@ -567,7 +567,8 @@ void db_value_printer::describe_data (const db_value *value)
       set = db_get_set (value);
       if (set != NULL)
 	{
-	  describe_set (set);
+	  /* 0: no limit; the default 20 ends a longer set with ". . ." that does not read back */
+	  describe_set (set, m_exact_text ? 0 : 20);
 	}
       else
 	{

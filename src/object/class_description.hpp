@@ -74,7 +74,7 @@ struct class_description
   int init (const char *name);                           //former obj_print_help_class()
   int init (struct db_object *op, type prt_type);
   int init (struct db_object *op, type prt_type, string_buffer &sb,
-	    bool exact_numbers = false);//to be used in object_printer::describe_class()
+	    bool exact_text = false);//to be used in object_printer::describe_class()
 
   //ToDo: other special methods: copy&move ctor/assign
 };

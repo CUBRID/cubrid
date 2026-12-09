@@ -53,11 +53,11 @@ class object_printer
 {
   private:
     string_buffer &m_buf;
-    bool m_exact_numbers;   /* see db_value_printer; for a text that is run again, such as the CDC DDL */
+    bool m_exact_text;   /* see db_value_printer; for a text that is run again, such as the CDC DDL */
   public:
-    object_printer (string_buffer &buf, bool exact_numbers = false)
+    object_printer (string_buffer &buf, bool exact_text = false)
       : m_buf (buf)
-      , m_exact_numbers (exact_numbers)
+      , m_exact_text (exact_text)
     {}
 
     void describe_comment (const char *comment);
