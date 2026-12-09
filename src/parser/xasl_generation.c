@@ -37527,7 +37527,7 @@ pt_is_shareable_groupby_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *
       {
 	PT_OP_TYPE op = node->info.expr.op;
 
-	if (PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node)	/* RAND / DRAND / RANDOM / DRANDOM / SYS_GUID */
+	if (PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node)	/* RAND / RANDOM families, UUID, SYS_GUID, serial */
 	    || PT_IS_SERIAL (op)	/* NEXT VALUE / CURRENT VALUE */
 	    || PT_IS_NUMBERING_AFTER_EXECUTION (op)	/* INST_NUM / ROWNUM / ORDERBY_NUM */
 	    || op == PT_INCR || op == PT_DECR

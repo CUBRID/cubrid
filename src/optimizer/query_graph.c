@@ -5113,8 +5113,10 @@ pt_is_pseudo_const (PT_NODE * expr)
 	  return (pt_is_pseudo_const (expr->info.expr.arg1)
 		  && (expr->info.expr.arg2 ? pt_is_pseudo_const (expr->info.expr.arg2) : true)) ? true : false;
 	case PT_CURRENT_VALUE:
-	case PT_NEXT_VALUE:
 	  return true;
+	case PT_NEXT_VALUE:
+	  /* a key would evaluate it once for the scan; a term evaluates it once for each row */
+	  return false;
 	case PT_CAST:
 	  return pt_is_pseudo_const (expr->info.expr.arg1);
 	case PT_CASE:

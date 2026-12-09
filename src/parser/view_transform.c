@@ -274,6 +274,8 @@ static PT_NODE *mq_class_meth_corr_subq_pre (PARSER_CONTEXT * parser, PT_NODE * 
 static bool mq_has_class_methods_corr_subqueries (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_check_pushable (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static bool pt_has_non_deterministic_expr (PARSER_CONTEXT * parser, PT_NODE * term);
+static PT_NODE *pt_find_next_value (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static bool pt_has_next_value (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *mq_check_partition_key_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *mq_find_spec_ref_or_coll_modifier_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 						       int *continue_walk);
@@ -2802,6 +2804,7 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
  *  - has distinct
  *  - has method
  *  - sub query's select list has define_vars ':='
+ *  - sub query's select list has serial NEXT_VALUE
  */
 static PUSHABLE_TYPE
 mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery)
@@ -2859,6 +2862,12 @@ mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NOD
   if (pt_has_define_vars (parser, subquery->info.query.q.select.list))
     {
       /* not pushable */
+      return NON_PUSHABLE;
+    }
+
+  /* a serial NEXT_VALUE advances the serial even when the main query does not read its column */
+  if (pt_has_next_value (parser, subquery->info.query.q.select.list))
+    {
       return NON_PUSHABLE;
     }
 
@@ -4510,6 +4519,44 @@ pt_has_non_deterministic_expr (PARSER_CONTEXT * parser, PT_NODE * term)
 }
 
 /*
+ * pt_find_next_value () - walk_tree pre function; find a serial NEXT_VALUE
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): bool, set when one is found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_next_value (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_NEXT_VALUE))
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_has_next_value () - check if a node list has a serial NEXT_VALUE
+ *   return: true if one is found
+ *   parser(in):
+ *   node(in):
+ */
+static bool
+pt_has_next_value (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  bool found = false;
+
+  (void) parser_walk_tree (parser, node, pt_find_next_value, (void *) &found, NULL, NULL);
+
+  return found;
+}
+
+/*
  * mq_check_partition_key_pre() - walk_tree pre function; check if the analytic functions found
  *                                all have the given expression in their PARTITION BY clause
  *   return:
@@ -4870,7 +4917,7 @@ pt_check_pushable_select_list (PARSER_CONTEXT * parser, PT_NODE * tree, void *ar
  *   pos(in):
  * Note:
  *  subquery, method does not pushable if we find these in corresponding item
- *  in select_list of query
+ *  in select_list of query, nor define_vars ':=' or serial NEXT_VALUE in any item
  */
 static bool
 pt_check_pushable_subquery_select_list (PARSER_CONTEXT * parser, PT_NODE * query, int pos)
@@ -4886,8 +4933,17 @@ pt_check_pushable_subquery_select_list (PARSER_CONTEXT * parser, PT_NODE * query
     case PT_SELECT:
       {
 	CHECK_PUSHABLE_INFO cinfo;
-	PT_NODE *list, *save_next;
+	PT_NODE *list;
 	int i;
+
+	/* A state-changing expression in any item is evaluated for each row of the derived table: a pushed term,
+	 * even on another column, removes rows before it is evaluated. */
+	if (pt_has_define_vars (parser, query->info.query.q.select.list)
+	    || pt_has_next_value (parser, query->info.query.q.select.list))
+	  {
+	    pushable = false;
+	    break;
+	  }
 
 	cinfo.check_query = true;
 	cinfo.check_method = true;
@@ -4924,19 +4980,6 @@ pt_check_pushable_subquery_select_list (PARSER_CONTEXT * parser, PT_NODE * query
 		parser_walk_leaves (parser, list, pt_check_pushable, &cinfo, NULL, NULL);
 		break;
 	      }			/* switch (list->node_type) */
-
-	    if (!cinfo.query_found && !cinfo.method_found)
-	      {
-		/* a term pushed into the query holds a copy of this item, which would assign the session variable once
-		 * more for each row */
-		save_next = list->next;
-		list->next = NULL;
-		if (pt_has_define_vars (parser, list))
-		  {
-		    cinfo.method_found = true;
-		  }
-		list->next = save_next;
-	      }
 
 	    /* check for subquery, method does not pushable in select_list of subquery */
 	    if (cinfo.query_found || cinfo.method_found)
@@ -6840,12 +6883,14 @@ mq_clear_or_derived_marks (PT_NODE * term)
  *  - nullable-term of outer join spec
  *  - query in predicate(term)
  *  - method in predicate(term)
+ *  - expression which can return a different result for each evaluation in predicate(term)
  *  - correlated column with aggregation in predicate(term)
  *  - OID column
  *
  * 4. select_list of subquery which is matched to term check
  *  - query in subquery_select_list
  *  - method in subquery_select_list
+ *  - define_vars ':=' or serial NEXT_VALUE in any item of subquery_select_list
  */
 static int
 mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_NODE * subquery,
@@ -6966,10 +7011,10 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	    }
 	}
 
-      /* The term of an outer joined spec is evaluated both in the derived table and in the main query
-       * (see below), so a term which can return a different result for each evaluation is not pushed.
-       * Neither is it for analytic functions, since it can keep only some rows of a partition. */
-      if ((is_outer_joined || has_analytic) && pt_has_non_deterministic_expr (parser, term))
+      /* A term which can return a different result for each evaluation is not pushed: the pushed copy would be
+       * evaluated once per row of the derived table instead of once per row of the main query, and for an outer
+       * joined spec it is also kept in the main query (see below), where it is evaluated once more. */
+      if (pt_has_non_deterministic_expr (parser, term))
 	{
 	  continue;
 	}
