@@ -3349,7 +3349,12 @@ lang_get_w_first_el (const COLL_DATA * coll, const unsigned char *str, const int
 	}
       else
 	{
-	  if (cp == ASCII_SPACE && ignore_trailing_space)
+	  /* a space weighs zero whatever ignore_trailing_space is: the comparisons of these collations
+	   * (lang_strmatch_utf8 (), lang_fastcmp_byte ()) take it so, and the prefix key of an index page split has to
+	   * follow the order of the keys they give.  With the weight of the table, a key that begins with a space,
+	   * which sorts before one that begins with a control character, looked like the larger of the two to
+	   * lang_split_key_utf8 () (CBRD-28775) */
+	  if (cp == ASCII_SPACE)
 	    {
 	      return 0;
 	    }
@@ -4795,7 +4800,14 @@ lang_split_key_iso (const LANG_COLLATION * lang_coll, const bool is_desc, const 
     {
       if (*str1 != *str2)
 	{
-	  assert ((!is_desc && *str1 < *str2) || (is_desc && *str1 > *str2));
+#if !defined (NDEBUG)
+	  /* the order of the two keys as their comparison sees it: a space weighs zero (lang_fastcmp_byte ()), so
+	   * a key with a space here sorts before one with a control character */
+	  const unsigned int w1 = (*str1 == ASCII_SPACE) ? ZERO : weight[*str1];
+	  const unsigned int w2 = (*str2 == ASCII_SPACE) ? ZERO : weight[*str2];
+
+	  assert ((!is_desc && w1 < w2) || (is_desc && w1 > w2));
+#endif
 	  break;
 	}
     }
@@ -4885,8 +4897,9 @@ lang_split_key_byte (const LANG_COLLATION * lang_coll, const bool is_desc, const
 
   for (; str1 < str1_end && str2 < str2_end; str1++, str2++)
     {
-      w1 = weight[*str1];
-      w2 = weight[*str2];
+      /* a space weighs zero, as in the comparison of these collations (lang_fastcmp_byte ()) */
+      w1 = (*str1 == ASCII_SPACE) ? ZERO : weight[*str1];
+      w2 = (*str2 == ASCII_SPACE) ? ZERO : weight[*str2];
 
       if (w1 != w2)
 	{
