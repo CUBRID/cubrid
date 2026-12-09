@@ -8575,6 +8575,27 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 		  goto error;
 		}
 
+	      if (default_attr != db_attr && !tp_domain_match (default_attr->domain, db_attr->domain, TP_EXACT_MATCH))
+		{
+		  /* the DEFAULT of the attribute below goes in as a value of this attribute, as in DEFAULT (name) */
+		  PT_NODE *data_type = pt_domain_to_data_type (parser, db_attr->domain);
+
+		  if (data_type == NULL)
+		    {
+		      parser_free_tree (parser, val);
+		      PT_INTERNAL_ERROR (parser, "allocate new node");
+		      goto error;
+		    }
+		  val = pt_wrap_with_cast_op (parser, val, data_type->type_enum, data_type->info.data_type.precision,
+					      data_type->info.data_type.dec_precision, data_type);
+		  parser_free_tree (parser, data_type);
+		  if (val == NULL)
+		    {
+		      PT_INTERNAL_ERROR (parser, "allocate new node");
+		      goto error;
+		    }
+		}
+
 	      if (rest_values)
 		{
 		  rest_values = parser_append_node (val, rest_values);
