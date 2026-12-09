@@ -2928,6 +2928,23 @@ xlocator_get_class (THREAD_ENTRY * thread_p, OID * class_oid, int class_chn, con
 }
 
 /*
+ * locator_fetch_all_next () - the next row xlocator_fetch_all () copies: in file order when a file-order walk is
+ *				given, along the page links otherwise
+ */
+static SCAN_CODE
+locator_fetch_all_next (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_FILE_ORDER_SCAN * file_order_scan,
+			OID * class_oid, OID * oid, RECDES * recdes, HEAP_SCANCACHE * scan_cache)
+{
+  if (file_order_scan != NULL)
+    {
+      return heap_file_order_scan_next (thread_p, file_order_scan, class_oid, oid, recdes, scan_cache, COPY,
+					HEAP_RECDES_CONSUME_RAW_BYTES);
+    }
+
+  return heap_next (thread_p, hfid, class_oid, oid, recdes, scan_cache, COPY, HEAP_RECDES_CONSUME_RAW_BYTES);
+}
+
+/*
  * xlocator_fetch_all () - Fetch all instances of a class
  *
  * return: NO_ERROR if all OK, ER_ status otherwise
@@ -2940,13 +2957,24 @@ xlocator_get_class (THREAD_ENTRY * thread_p, OID * class_oid, int class_chn, con
  *   nfetched(out): Current number of object fetched.
  *   last_oid(out): Object identifier of last fetched object
  *   fetch_area(in/out): Pointer to area where the objects are placed
+ *   request_pages(in): the pages' worth of objects to fetch at once
+ *   in_file_order(in): unloaddb asks for the rows in file order (heap_file_order_scan_start ())
+ *   read_ahead_sectors(in): in file order, the upper bound of the read-ahead distance in sectors; 0 gives no hints
  *
+ * Note: in file order, the heap's sectors are taken once per class and kept in the transaction descriptor until
+ *	 the class is done (heap_file_order_cache_get ()); each call goes on from last_oid, so the walk's position
+ *	 stays with the client.  The order is the file's only for the MVCC version of a class with
+ *	 snapshots; any other fetch follows the page links.  The split of the fetchers of unloaddb
+ *	 --fetcher-count (the thread's _unload_cnt_parallel_process) then splits the sectors instead of the pages, so
+ *	 each fetcher fixes only its own pages.
  */
 int
 xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_version_type,
 		    OID * class_oid, int *nobjects, int *nfetched, OID * last_oid, LC_COPYAREA ** fetch_area,
-		    int request_pages)
+		    int request_pages, bool in_file_order, int read_ahead_sectors)
 {
+  HEAP_FILE_ORDER_SCAN file_order_scan;
+  LOG_TDES *tdes = NULL;	/* keeps the sectors of a file-order walk between calls */
   LC_COPYAREA_DESC prefetch_des;	/* Descriptor for decache of objects related to transaction isolation level */
   LC_COPYAREA_MANYOBJS *mobjs;	/* Describe multiple objects in area */
   LC_COPYAREA_ONEOBJ *obj;	/* Describe on object in area */
@@ -3014,19 +3042,28 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
 	    }
 	  goto error;
 	}
+      if (in_file_order && mvcc_is_mvcc_disabled_class (class_oid))
+	{
+	  in_file_order = false;
+	}
       break;
 
     case LC_FETCH_DIRTY_VERSION:
       mvcc_snapshot_dirty.snapshot_fnc = mvcc_satisfies_dirty;
       mvcc_snapshot = &mvcc_snapshot_dirty;
+      /* file order needs the snapshot taken before the sectors; a dirty read has none (and no build_serial) */
+      in_file_order = false;
       break;
 
     case LC_FETCH_CURRENT_VERSION:
       mvcc_snapshot = NULL;
+      /* unloaddb --latest-image: no snapshot, so the page links */
+      in_file_order = false;
       break;
 
     default:
       assert (0);
+      in_file_order = false;
     }
 
   /* Set OID to last fetched object */
@@ -3043,6 +3080,45 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
       *fetch_area = NULL;
 
       goto error;
+    }
+
+  if (in_file_order)
+    {
+      int nparts = 1;
+      int part = 0;
+
+      assert (fetch_version_type == LC_FETCH_MVCC_VERSION && mvcc_snapshot != NULL);
+
+      if (thread_p->_unload_cnt_parallel_process > 1)
+	{
+	  nparts = thread_p->_unload_cnt_parallel_process;
+	  part = thread_p->_unload_parallel_process_idx;
+	}
+
+      tdes = LOG_FIND_CURRENT_TDES (thread_p);
+      assert (tdes != NULL);
+      error_code =
+	heap_file_order_cache_get (thread_p, &tdes->file_order_cache, tdes->trid, mvcc_snapshot->build_serial,
+				   class_oid, hfid);
+      if (error_code == NO_ERROR)
+	{
+	  read_ahead_sectors = MAX (MIN (read_ahead_sectors, LC_FETCH_READ_AHEAD_MAX_SECTORS), 0);
+	  heap_file_order_scan_start (hfid, tdes->file_order_cache, nparts, part, last_oid, read_ahead_sectors,
+				      &file_order_scan);
+	}
+      else
+	{
+	  heap_file_order_cache_free (&tdes->file_order_cache);
+	  (void) heap_scancache_end (thread_p, &scan_cache);
+	  if (*lock != NULL_LOCK)
+	    {
+	      lock_unlock_object (thread_p, class_oid, oid_Root_class_oid, *lock, false);
+	    }
+	  *fetch_area = NULL;
+	  *nobjects = *nfetched = -1;
+
+	  goto error;
+	}
     }
 
   /* Assume that the next object can fit in one page */
@@ -3074,8 +3150,8 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
       mobjs->num_objs = 0;
       offset = 0;
 
-      while ((scan = heap_next (thread_p, hfid, class_oid, &oid, &recdes, &scan_cache, COPY,
-				HEAP_RECDES_CONSUME_RAW_BYTES)) == S_SUCCESS)
+      while ((scan = locator_fetch_all_next (thread_p, hfid, in_file_order ? &file_order_scan : NULL, class_oid, &oid,
+					     &recdes, &scan_cache)) == S_SUCCESS)
 	{
 	  if (locator_copyarea_add_fetch (class_oid, &oid, &recdes, offset, mobjs, obj) != NO_ERROR)
 	    {
@@ -3207,6 +3283,11 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
     }
 
 error:
+  if (tdes != NULL && (error_code != NO_ERROR || OID_ISNULL (last_oid)))
+    {
+      /* the class is done, or the walk failed: the next call starts over */
+      heap_file_order_cache_free (&tdes->file_order_cache);
+    }
   return error_code;
 }
 
@@ -8990,6 +9071,11 @@ locator_repl_add_error_to_copyarea (LC_COPYAREA ** copy_area, RECDES * recdes, L
 
   ptr = recdes->data;
   ptr = or_pack_mem_value (ptr, key_value, NULL);
+  if (ptr == NULL)
+    {
+      /* failed to pack the key value. skip the current error */
+      return;
+    }
   ptr = or_pack_int (ptr, err_code);
   ptr = or_pack_string (ptr, err_msg);
 
@@ -9351,7 +9437,7 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   obj = LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj);
 
   HFID_SET_NULL (&prev_hfid);
-  db_value_put_null (&key_value);
+  db_make_null (&key_value);
   db_make_null (&prior_value);
 
   LC_RECDES_IN_COPYAREA (*reply_area, &reply_recdes);
@@ -9359,6 +9445,9 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   for (i = 0; i < mobjs->num_objs; i++)
     {
       er_clear ();
+
+      /* An error reply packs key_value even when the key was not unpacked; never leave a stale or untyped one. */
+      db_make_null (&key_value);
 
       obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
 
@@ -15099,8 +15188,8 @@ xlocator_check_fk_validity (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid,
   int error_code;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
 
-  /* The parent learns of this foreign key only after this check, so keep its writers out until commit, as
-   * btree_load_check_fk () does when it builds the index. */
+  /* The parent learns of this foreign key only after this check, so keep its writers out until commit. This SIX does
+   * not cover the partitions of a partitioned parent: btree_check_foreign_key () locks the parent rows instead. */
   if (lock_object (thread_p, pk_cls_oid, oid_Root_class_oid, SIX_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
     {
       ASSERT_ERROR_AND_SET (error_code);
@@ -18077,29 +18166,13 @@ xlob_remove_dir (THREAD_ENTRY * thread_p, HFID * hfid, int attrid)
  * hfid (in) : Used to construct the LOB directory.
  * attrid (in) : Used to construct the LOB directory.
  *               If attrid is -1, it represents all LOB directories for the table.
- *               In this case, the path is constructed using the hfid as a prefix.
+ *               In this case, the path is a keyword ending in '_' that matches them as a prefix.
  */
 static int
 locator_lob_make_dir_path (char *lob_path, const HFID * hfid, int attrid)
 {
-  int ret;
-
   assert (hfid != NULL);
   assert (lob_path != NULL);
 
-  if (attrid == -1)
-    {
-      ret = snprintf (lob_path, PATH_MAX, "%d%d%d", HFID_AS_ARGS (hfid));
-    }
-  else
-    {
-      ret = snprintf (lob_path, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (hfid), attrid);
-    }
-
-  if (ret < 0 || ret >= PATH_MAX)
-    {
-      return ER_FAILED;
-    }
-
-  return NO_ERROR;
+  return es_make_lob_dir_name (lob_path, PATH_MAX, HFID_AS_ARGS (hfid), attrid);
 }

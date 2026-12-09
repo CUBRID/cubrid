@@ -5770,6 +5770,10 @@ exit:
   return error;
 }
 
+/* the lookup below still steps the version by 1 and indexes the checksums by it (CBRD-28486) */
+static_assert (SYSTEM_METADATA_VERSION == 11500,
+	       "fix upgradedb_process_versioned_scripts () before changing SYSTEM_METADATA_VERSION");
+
 /*
  * upgradedb_load_decoded_script () - load the version -> version + 1 script,
  *     hex-decode it in place and verify its SHA256 against the expected hash

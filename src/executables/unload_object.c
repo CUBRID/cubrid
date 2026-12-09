@@ -205,6 +205,8 @@ static const char *prohibited_classes[] = {
 static std::atomic <int64_t>  class_objects_atomic = 0;
 static std::atomic <int64_t>  total_objects_atomic = 0;
 static std::atomic <int64_t>  failed_objects_atomic = 0;
+/* the rows the fetchers of the class have fetched, for --sampling-test */
+static std::atomic <int64_t>  class_fetched_atomic = 0;
 // *INDENT-ON*
 
 static int64_t approximate_class_objects = 0;
@@ -230,13 +232,7 @@ S_WAITING_INFO wi_write_file;
 #define ALIGN_SPACE_FMT "    %-25s  | "
 
 
-
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-static char *p_unloadlog_filename = NULL;
-static void unload_log_write (char *log_file_name, const char *fmt, ...);
-#else
 static FILE *unloadlog_file = NULL;
-#endif
 
 pthread_mutex_t g_update_hash_cs_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -274,6 +270,7 @@ class copyarea_list
 {
 private:
   pthread_mutex_t m_cs_lock;
+  pthread_cond_t m_not_full;	/* add () waits on it, from a full list until the list is down to half */
   LC_COPYAREA_NODE *m_root;
   LC_COPYAREA_NODE *m_tail;
 
@@ -311,6 +308,7 @@ public:
   copyarea_list (int max = 64)
   {
     pthread_mutex_init (&m_cs_lock, NULL);
+    pthread_cond_init (&m_not_full, NULL);
     m_root = m_tail = NULL;
     m_free = NULL;
     m_max = max;
@@ -333,6 +331,7 @@ public:
     m_root = m_tail = NULL;
 
     clear_freelist ();
+    (void) pthread_cond_destroy (&m_not_full);
     (void) pthread_mutex_destroy (&m_cs_lock);
   }
 
@@ -353,7 +352,12 @@ public:
     pthread_mutex_unlock (&m_cs_lock);
   }
 
-  void add (LC_COPYAREA * fetch_area, bool try_clear)
+  /*
+   * add () - append a copy area, waiting while the list is full
+   *    return: NO_ERROR when added; otherwise the caller still owns fetch_area:
+   *            ER_OUT_OF_VIRTUAL_MEMORY, or ER_FAILED when another thread failed and the unload fails
+   */
+  int add (LC_COPYAREA * fetch_area, bool try_clear)
   {
     LC_COPYAREA_NODE *pt;
     bool tm_chk_flag = false;
@@ -364,25 +368,38 @@ public:
       }
 
     pt = (LC_COPYAREA_NODE *) malloc (sizeof (LC_COPYAREA_NODE));
+    if (pt == NULL)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LC_COPYAREA_NODE));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
     pt->next = NULL;
     pt->lc_copy_area = fetch_area;
 
     pthread_mutex_lock (&m_cs_lock);
-    while (m_max <= m_used)
+    if (m_max <= m_used)
       {
-	pthread_mutex_unlock (&m_cs_lock);
-	if (!tm_chk_flag)
+	/* wait until the list is down to half, so that get () wakes the fetchers once for many copy areas, not on
+	 * every one; wake_up_adders () wakes them too: an extractor that stopped on an error no longer empties it */
+	TIMER_BEGIN ((g_sampling_records >= 0), &m_wi_add_list);
+	tm_chk_flag = true;
+	while (m_max / 2 < m_used && !error_occurred)
 	  {
-	    TIMER_BEGIN ((g_sampling_records >= 0), &m_wi_add_list);
-	    tm_chk_flag = true;
+	    pthread_cond_wait (&m_not_full, &m_cs_lock);
 	  }
-	YIELD_THREAD ();
-	pthread_mutex_lock (&m_cs_lock);
       }
 
     if (tm_chk_flag)
       {
 	TIMER_END ((g_sampling_records >= 0), &m_wi_add_list);
+      }
+
+    if (error_occurred)
+      {
+	/* the unload fails: the area is not worth printing, and the list may have no room */
+	pthread_mutex_unlock (&m_cs_lock);
+	free (pt);
+	return ER_FAILED;
       }
 
     if (m_root == NULL)
@@ -397,6 +414,15 @@ public:
 	m_tail = pt;
       }
     m_used++;
+    pthread_mutex_unlock (&m_cs_lock);
+    return NO_ERROR;
+  }
+
+  /* wake the fetchers waiting in add (), after error_occurred is set */
+  void wake_up_adders ()
+  {
+    pthread_mutex_lock (&m_cs_lock);
+    pthread_cond_broadcast (&m_not_full);
     pthread_mutex_unlock (&m_cs_lock);
   }
 
@@ -414,13 +440,17 @@ public:
 	    m_tail = NULL;
 	  }
 	m_used--;
+	if (m_used == m_max / 2)
+	  {
+	    pthread_cond_broadcast (&m_not_full);
+	  }
       }
     pthread_mutex_unlock (&m_cs_lock);
     return pt;
   }
 };
 
-static int get_estimated_objs (HFID * hfid, int64_t * est_objects);
+static int get_estimated_objs (HFID * hfid, int64_t * est_objects, bool enhanced, int *npages);
 static int set_referenced_subclasses (DB_OBJECT * class_);
 static bool check_referenced_domain (DB_DOMAIN * dom_list, bool set_cls_ref, int *num_cls_refp);
 static void extractobjects_cleanup ();
@@ -442,6 +472,33 @@ static bool open_object_file (extract_context & ctxt, const char *output_dirname
 static bool init_thread_param (const char *output_dirname, int nthreads);
 static void quit_thread_param ();
 static void print_monitoring_info (const char *class_name, int nthreads);
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+static int unload_fetchers_start (int nfetchers);
+static void unload_fetchers_stop (void);
+static void unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type, int nfetchers);
+#endif
+static int unload_max_fetchers (int nthreads, int data_format, int max_npages);
+static void unload_plan_class (int nthreads, int data_format, int npages, int *nconverters, int *nfetchers);
+
+/*
+ * How the threads of -t N are shared out (unload_max_fetchers (), unload_plan_class ()).
+ *
+ * N counts the extractor threads, which convert the rows, and the fetchers that are added to the main client, which
+ * fetches anyway: C extractors and F fetchers take C + F - 1 = N. A fetcher holds a connection and a server worker but
+ * little CPU of the client, an extractor the CPU of the client. Text costs about 20 to 35 times as much to convert as
+ * to fetch, binary about 7 or 8 times, so a fetcher is added for each UNLOAD_THREADS_PER_FETCHER_TEXT or _BINARY
+ * threads of N. The connections of the most fetchers any class can take are made at the start; each class takes as
+ * many of them as its format and its size call for, and its extractors are at most its copy areas.
+ */
+#define UNLOAD_THREADS_PER_FETCHER_TEXT     (16)
+#define UNLOAD_THREADS_PER_FETCHER_BINARY   (8)
+/* a fetcher for each of these heap sectors (64 pages each) of a class at least */
+#define UNLOAD_MIN_SECTORS_PER_FETCHER      (4)
+
+/* the fetchers of -t that run; 0 when the main client fetches */
+static int unload_Nfetchers = 0;
+/* the fetchers of the class being unloaded, 1 for the main client */
+static int unload_Class_nfetchers = 1;
 
 /*
  * get_estimated_objs - get the estimated number of object reside in file heap
@@ -450,7 +507,7 @@ static void print_monitoring_info (const char *class_name, int nthreads);
  *    est_objects(out): estimated number of object
  */
 static int
-get_estimated_objs (HFID * hfid, int64_t * est_objects, bool enhanced)
+get_estimated_objs (HFID * hfid, int64_t * est_objects, bool enhanced, int *npages)
 {
   int ignore_npages;
   int nobjs = 0;
@@ -459,7 +516,8 @@ get_estimated_objs (HFID * hfid, int64_t * est_objects, bool enhanced)
 #define USE_APPROXIMATION      (1)
 #define USE_ACTUAL             (0)
 
-  error = heap_get_class_num_objects_pages (hfid, (enhanced ? USE_ACTUAL : USE_APPROXIMATION), &nobjs, &ignore_npages);
+  error = heap_get_class_num_objects_pages (hfid, (enhanced ? USE_ACTUAL : USE_APPROXIMATION), &nobjs,
+					    (npages != NULL) ? npages : &ignore_npages);
   if (error < 0)
     return error;
 
@@ -768,6 +826,7 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
   void (*prev_quit_handler) (int sig);
 #endif
   int64_t total_objects, failed_objects;
+  int max_npages = 0;		/* the heap pages of the largest class to unload, -1 if not known */
   LOG_LSA lsa;
   char unloadlog_filename[PATH_MAX];
   char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
@@ -1042,11 +1101,14 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 	      hfid = sm_ch_heap ((MOBJ) class_ptr);
 	      if (!HFID_IS_NULL (hfid))
 		{
-		  if (get_estimated_objs (hfid, &est_objects, enhanced_estimates) < 0)
+		  int npages = 0;
+
+		  if (get_estimated_objs (hfid, &est_objects, enhanced_estimates, &npages) < 0)
 		    {
 		      status = 1;
 		      goto end;
 		    }
+		  max_npages = MAX (max_npages, npages);
 		}
 	    }
 	}
@@ -1193,16 +1255,12 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
       status = 1;
       goto end;
     }
-#if !defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
+
   unloadlog_file = fopen (unloadlog_filename, "w+");
   if (unloadlog_file != NULL)
     {
       fprintf (unloadlog_file, HEADER_FORMAT, "Class Name", "Total Instances");
     }
-#else
-  p_unloadlog_filename = unloadlog_filename;
-  unload_log_write (p_unloadlog_filename, HEADER_FORMAT, "Class Name", "Total Instances");
-#endif
 
   if (verbose_flag)
     {
@@ -1223,6 +1281,71 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
     {
       assert (g_thr_param[0].text_output.head_ptr == NULL || g_thr_param[0].text_output.head_ptr->count <= 0);
     }
+
+  /* the fetchers of -t hand the rows to the extractor threads, so they need some */
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+  if (nthreads > 0)
+    {
+      int max_fetchers;
+
+      /* the classes unloaded only as other classes refer to them were not estimated above */
+      for (i = 0; i < class_table->num && max_npages >= 0; i++)
+	{
+	  int64_t ignore_objects = 0;
+	  int npages = 0;
+
+	  if (!IS_CLASS_REFERENCED (i) || IS_CLASS_REQUESTED (i) || WS_IS_DELETED (class_table->mops[i])
+	      || class_table->mops[i] == sm_Root_class_mop)
+	    {
+	      continue;
+	    }
+	  ws_find (class_table->mops[i], (MOBJ *) (&class_ptr));
+	  hfid = (class_ptr != NULL) ? sm_ch_heap ((MOBJ) class_ptr) : NULL;
+	  if (hfid == NULL || HFID_IS_NULL (hfid))
+	    {
+	      continue;
+	    }
+	  if (get_estimated_objs (hfid, &ignore_objects, false, &npages) < 0)
+	    {
+	      /* not known: no class bounds the fetchers */
+	      max_npages = -1;
+	      break;
+	    }
+	  max_npages = MAX (max_npages, npages);
+	}
+
+      max_fetchers = unload_max_fetchers (nthreads, data_format, max_npages);
+
+      if (max_fetchers > 1)
+	{
+	  unload_Nfetchers = unload_fetchers_start (max_fetchers);
+	  if (unload_Nfetchers < 0)
+	    {
+	      unload_Nfetchers = 0;
+	      status = 1;
+	      goto end;
+	    }
+	}
+    }
+  else if (g_fetcher_count > 1)
+    {
+      fprintf (stderr, "\n'--%s' needs '--%s' of 1 or more; one fetcher is used.\n", UNLOAD_FETCHER_COUNT_L,
+	       UNLOAD_THREAD_COUNT_L);
+    }
+#elif defined(CS_MODE)
+  /* the client library without MULTI_CONN_TO_A_SERVER (libcubridcs): Windows, or an install without libcubridcs_mc */
+  if (g_fetcher_count > 1)
+    {
+      fprintf (stderr, "\n'--%s' needs the client library for multiple connections; one fetcher is used.\n",
+	       UNLOAD_FETCHER_COUNT_L);
+    }
+#else
+  if (g_fetcher_count > 1)
+    {
+      fprintf (stderr, "\n'--%s' is valid only with '--%s'; one fetcher is used.\n", UNLOAD_FETCHER_COUNT_L,
+	       UNLOAD_CS_MODE_L);
+    }
+#endif
 
   do
     {
@@ -1275,18 +1398,13 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
       status = 1;
       fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_OBJECTS_FAILED),
 	       total_objects - failed_objects, total_objects);
-#if !defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
+
       if (unloadlog_file != NULL)
 	{
 	  fprintf (unloadlog_file,
 		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_OBJECTS_FAILED),
 		   total_objects - failed_objects, total_objects);
 	}
-#else
-      unload_log_write (p_unloadlog_filename,
-			msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_OBJECTS_FAILED),
-			total_objects - failed_objects, total_objects);
-#endif
     }
   else if (verbose_flag)
     {
@@ -1294,7 +1412,6 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 	       total_objects);
     }
 
-#if !defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
   if (unloadlog_file != NULL)
     {
       if (failed_objects == 0)
@@ -1306,17 +1423,6 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
       fprintf (unloadlog_file, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_LOG_LSA),
 	       lsa.pageid, lsa.offset);
     }
-#else
-  if (failed_objects == 0)
-    {
-      unload_log_write (p_unloadlog_filename,
-			msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_OBJECTS_DUMPED),
-			total_objects);
-    }
-  unload_log_write (p_unloadlog_filename,
-		    msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_LOG_LSA), lsa.pageid,
-		    lsa.offset);
-#endif
 
   /* flush remaining buffer */
 
@@ -1327,15 +1433,18 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 
 /* in case of both normal and error */
 end:
-#if !defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
   if (unloadlog_file != NULL)
     {
       fclose (unloadlog_file);
     }
-#endif
+
   /*
    * Cleanup
    */
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+  unload_fetchers_stop ();
+  unload_Nfetchers = 0;
+#endif
   free_and_init (unload_class_table);
   quit_thread_param ();
   extractobjects_cleanup ();
@@ -1542,6 +1651,8 @@ unload_extractor_thread (void *param)
   if (thr_ret != NO_ERROR)
     {
       error_occurred = true;
+      /* the fetchers may wait for room in the list, which this thread no longer empties */
+      g_uci->cparea_lst_ref->wake_up_adders ();
     }
 
 #if defined(WINDOWS)
@@ -1552,12 +1663,25 @@ unload_extractor_thread (void *param)
 }
 
 
-int
-unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
+/*
+ * unload_fetch_part () - fetch the rows of one part of the class g_uci names and hand them over
+ *    return: NO_ERROR, or an error code
+ *    fetch_type(in): the version fetched
+ *    nparts(in), part(in): the server reads the heap sectors whose id modulo nparts is part
+ *    read_ahead_sectors(in): the upper bound of the server's read-ahead distance
+ *    wi_fetch(in/out): the time spent in the fetch requests
+ *
+ * Note: without extractor threads (g_multi_thread_mode false) the rows are printed here; otherwise the copy areas go
+ *	 to the list the extractor threads read.  Several fetchers may run it at once, one part each.
+ */
+static int
+unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int read_ahead_sectors,
+		   S_WAITING_INFO * wi_fetch)
 {
-  int i, error = NO_ERROR;
+  int error = NO_ERROR;
   int nobjects = 0;
   int nfetched = -1;
+  int prev_nfetched = 0;	/* nfetched at the copy area before, for --sampling-test */
   OID last_oid;
   LC_COPYAREA *fetch_area;	/* Area where objects are received */
   LOCK lock = IS_LOCK;		/* Lock to acquire for the above purpose */
@@ -1576,11 +1700,12 @@ unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
 
   while ((nobjects != nfetched) && (error_occurred == false))
     {
-      TIMER_BEGIN ((g_sampling_records >= 0), &(g_uci->wi_fetch));
+      TIMER_BEGIN ((g_sampling_records >= 0), wi_fetch);
+      /* a split of 1 for a single fetcher too: the split count tells the server that unloaddb fetches, and it then
+       * reads the heap in file order (xlocator_fetch_all ()) */
       error = locator_fetch_all (hfid, &lock, fetch_type, class_oid, &nobjects, &nfetched, &last_oid, &fetch_area,
-				 g_request_pages, g_parallel_process_cnt,
-				 (g_parallel_process_idx - 1) /* to zero base */ );
-      TIMER_END ((g_sampling_records >= 0), &(g_uci->wi_fetch));
+				 g_request_pages, nparts, part, read_ahead_sectors);
+      TIMER_END ((g_sampling_records >= 0), wi_fetch);
       if (error == NO_ERROR)
 	{
 	  if (fetch_area != NULL)
@@ -1596,7 +1721,17 @@ unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
 		}
 	      else
 		{
-		  g_uci->cparea_lst_ref->add (fetch_area, true);
+		  error = g_uci->cparea_lst_ref->add (fetch_area, true);
+		  if (error != NO_ERROR)
+		    {
+		      locator_free_copy_area (fetch_area);
+		      if (error == ER_FAILED)
+			{
+			  /* another thread failed and reports its own error: the unload fails, stop fetching */
+			  error = NO_ERROR;
+			}
+		      break;
+		    }
 		  fetch_area = NULL;
 		  pthread_mutex_lock (&g_uci->mtx);
 		  g_uci->signaled = true;
@@ -1606,8 +1741,14 @@ unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
 
 	      if (g_sampling_records > 0)
 		{
-		  if (nfetched >= g_sampling_records)
-		    break;
+		  /* nfetched counts the rows of this part: the fetchers of the class stop on the sum of theirs */
+		  int64_t delta = nfetched - prev_nfetched;
+
+		  prev_nfetched = nfetched;
+		  if (class_fetched_atomic.fetch_add (delta) + delta >= g_sampling_records)
+		    {
+		      break;
+		    }
 		}
 	    }
 	  else
@@ -1641,12 +1782,432 @@ unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
   return error;
 }
 
+/*
+ * unload_max_fetchers () - the most fetchers a class takes, for the connections made at the start
+ *    return: 1 when the main client fetches every class
+ *    nthreads(in): -t
+ *    data_format(in): --data-format; a class falls back to text only, which takes fewer
+ *    max_npages(in): the heap pages of the largest class to unload (an estimate), -1 if not known
+ *
+ * Note: unload_plan_class () gives a class no more fetchers than these, so they follow the same rules.
+ */
+static int
+unload_max_fetchers (int nthreads, int data_format, int max_npages)
+{
+  int per_fetcher = (data_format == OBJECT_FORMAT_TEXT) ? UNLOAD_THREADS_PER_FETCHER_TEXT
+    : UNLOAD_THREADS_PER_FETCHER_BINARY;
+  int nfetchers = (nthreads + per_fetcher / 2) / per_fetcher;
+
+  nfetchers = MIN (nfetchers, UNLOAD_MAX_FETCHERS);
+  if (g_fetcher_count > 0)
+    {
+      /* --fetcher-count bounds them */
+      nfetchers = MIN (nfetchers, g_fetcher_count);
+    }
+  if (max_npages >= 0)
+    {
+      /* no class takes more: a fetcher for each UNLOAD_MIN_SECTORS_PER_FETCHER sectors of the largest */
+      int nsectors = (max_npages + DISK_SECTOR_NPAGES - 1) / DISK_SECTOR_NPAGES;
+
+      nfetchers = MIN (nfetchers, nsectors / UNLOAD_MIN_SECTORS_PER_FETCHER);
+    }
+  /* one extractor at least */
+  nfetchers = MIN (nfetchers, nthreads);
+
+  return MAX (nfetchers, 1);
+}
+
+/*
+ * unload_plan_class () - share the threads of -t out for a class
+ *    nthreads(in): -t, or 0 for a class unloaded by the main thread alone
+ *    data_format(in): the format of the class
+ *    npages(in): the heap pages of the class (an estimate), -1 if not known
+ *    nconverters(out): the extractor threads of the class, 0 with nthreads 0
+ *    nfetchers(out): the fetchers of the class, 1 for the main client
+ *
+ * Note: a class of few sectors is not split among fetchers, and a class of few copy areas (--use-request-pages
+ *	 pages each) does not get more extractors than copy areas.
+ */
+static void
+unload_plan_class (int nthreads, int data_format, int npages, int *nconverters, int *nfetchers)
+{
+  int per_fetcher = (data_format == OBJECT_FORMAT_TEXT) ? UNLOAD_THREADS_PER_FETCHER_TEXT
+    : UNLOAD_THREADS_PER_FETCHER_BINARY;
+  int nf = 1, nc = nthreads;
+
+  if (nthreads > 0 && unload_Nfetchers > 1)
+    {
+      nf = (nthreads + per_fetcher / 2) / per_fetcher;
+      nf = MIN (nf, unload_Nfetchers);
+      if (npages >= 0)
+	{
+	  int nsectors = (npages + DISK_SECTOR_NPAGES - 1) / DISK_SECTOR_NPAGES;
+
+	  nf = MIN (nf, nsectors / UNLOAD_MIN_SECTORS_PER_FETCHER);
+	}
+      nf = MAX (nf, 1);
+      nc = nthreads - (nf - 1);
+    }
+
+  if (nc > 1 && npages >= 0)
+    {
+      /* a fetcher can end with a copy area of its own */
+      int ncopyareas = npages / MAX (g_request_pages, 1) + nf;
+
+      nc = MIN (nc, ncopyareas);
+    }
+
+  *nconverters = nc;
+  *nfetchers = nf;
+}
+
+/*
+ * unload_fetcher () - fetch all the rows of the class g_uci names with the main client
+ */
+static int
+unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
+{
+#if defined(WINDOWS)
+  S_WAITING_INFO *wi_fetch = NULL;
+#else
+  S_WAITING_INFO *wi_fetch = &(g_uci->wi_fetch);
+#endif
+
+  return unload_fetch_part (fetch_type, 1, 0, g_read_ahead_sectors, wi_fetch);
+}
+
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+/*
+ * The fetchers of -t: each thread holds a sub-client (db_restart_sub ()), so each has its own connection,
+ * server worker and transaction, and reads its own part of every class: fetcher i of N reads the heap sectors whose id
+ * modulo N is i.  The threads live through the whole unload; the main thread hands them one class at a time.
+ * All read one snapshot: the main client exports its own, pinned for the whole unload, and each sub-client takes it
+ * over before it fetches anything (log_import_mvcc_snapshot ()).
+ */
+typedef struct unload_fetcher_slot UNLOAD_FETCHER_SLOT;
+struct unload_fetcher_slot
+{
+  int idx;
+  pthread_t tid;
+  int error;			/* the error of db_restart_sub () */
+  int import_error;		/* the error of log_import_mvcc_snapshot () */
+  S_WAITING_INFO wi_fetch;
+};
+
+static struct
+{
+  pthread_mutex_t mtx;
+  pthread_cond_t cond;
+  int nfetchers;		/* 0 when the pool is not running */
+  int nstarted;			/* the fetchers that are done with db_restart_sub () */
+  unsigned int job;		/* counts the classes handed over */
+  int nbusy;			/* the fetchers still reading the class of job */
+  int nactive;			/* the fetchers that read the class of job: slots 0 to nactive - 1 */
+  bool quit;
+  LC_FETCH_VERSION_TYPE fetch_type;
+  int read_ahead_sectors;	/* the upper bound for each fetcher of the class of job */
+  int snapshot_tran_index;	/* the snapshot of the main client, see log_export_mvcc_snapshot () */
+  int snapshot_trid;		/* transaction id */
+  int fetch_error;		/* the first error a fetcher met reading the class, NO_ERROR if none */
+  int fetch_error_severity;	/* its severity */
+  char *fetch_error_msg;	/* its message, NULL if it could not be kept */
+  UNLOAD_FETCHER_SLOT *slots;
+} unload_Fetchers;
+
+static THREAD_RET_T THREAD_CALLING_CONVENTION
+unload_fetcher_thread (void *param)
+{
+  UNLOAD_FETCHER_SLOT *slot = (UNLOAD_FETCHER_SLOT *) param;
+  unsigned int job = 0;
+  int error;
+  int nactive, read_ahead_sectors;
+  LC_FETCH_VERSION_TYPE fetch_type;
+  int fetch_error, fetch_error_severity = ER_ERROR_SEVERITY;
+  char *fetch_error_msg;
+
+  error = db_restart_sub (slot->idx);
+  if (error == NO_ERROR)
+    {
+      /* before anything is fetched: a sub-client reads the snapshot of the main client only */
+      slot->import_error =
+	log_import_mvcc_snapshot (unload_Fetchers.snapshot_tran_index, unload_Fetchers.snapshot_trid);
+    }
+
+  pthread_mutex_lock (&unload_Fetchers.mtx);
+  slot->error = error;
+  if (slot->import_error != NO_ERROR)
+    {
+      error = slot->import_error;
+    }
+  unload_Fetchers.nstarted++;
+  pthread_cond_broadcast (&unload_Fetchers.cond);
+  while (error == NO_ERROR)
+    {
+      while (!unload_Fetchers.quit && unload_Fetchers.job == job)
+	{
+	  pthread_cond_wait (&unload_Fetchers.cond, &unload_Fetchers.mtx);
+	}
+      if (unload_Fetchers.quit)
+	{
+	  break;
+	}
+      job = unload_Fetchers.job;
+      if (slot->idx >= unload_Fetchers.nactive)
+	{
+	  /* not one of the fetchers of this class */
+	  continue;
+	}
+      nactive = unload_Fetchers.nactive;
+      read_ahead_sectors = unload_Fetchers.read_ahead_sectors;
+      fetch_type = unload_Fetchers.fetch_type;
+      pthread_mutex_unlock (&unload_Fetchers.mtx);
+
+      fetch_error = NO_ERROR;
+      fetch_error_msg = NULL;
+      if (unload_fetch_part (fetch_type, nactive, slot->idx, read_ahead_sectors, &slot->wi_fetch) != NO_ERROR)
+	{
+	  /* the error is in the error context of this thread: keep it for the main thread to report */
+	  fetch_error = er_errid ();
+	  if (fetch_error != NO_ERROR)
+	    {
+	      fetch_error_severity = er_get_severity ();
+	      fetch_error_msg = strdup (er_msg ());
+	    }
+	}
+
+      pthread_mutex_lock (&unload_Fetchers.mtx);
+      if (fetch_error != NO_ERROR && unload_Fetchers.fetch_error == NO_ERROR)
+	{
+	  /* the first one only: the others mostly follow from the same cause, and each is in the error log */
+	  unload_Fetchers.fetch_error = fetch_error;
+	  unload_Fetchers.fetch_error_severity = fetch_error_severity;
+	  unload_Fetchers.fetch_error_msg = fetch_error_msg;
+	  fetch_error_msg = NULL;
+	}
+      if (--unload_Fetchers.nbusy == 0)
+	{
+	  pthread_cond_broadcast (&unload_Fetchers.cond);
+	}
+      if (fetch_error_msg != NULL)
+	{
+	  free_and_init (fetch_error_msg);
+	}
+    }
+  pthread_mutex_unlock (&unload_Fetchers.mtx);
+
+  /* also after a failed db_restart_sub (): it releases what is left */
+  (void) db_shutdown_sub ();
+
+  pthread_exit ((THREAD_RET_T) 0);
+}
+
+/*
+ * unload_fetchers_stop () - let the fetcher threads end their sub-clients and exit
+ */
+static void
+unload_fetchers_stop (void)
+{
+  int i;
+
+  if (unload_Fetchers.slots == NULL)
+    {
+      return;
+    }
+
+  pthread_mutex_lock (&unload_Fetchers.mtx);
+  unload_Fetchers.quit = true;
+  pthread_cond_broadcast (&unload_Fetchers.cond);
+  pthread_mutex_unlock (&unload_Fetchers.mtx);
+
+  for (i = 0; i < unload_Fetchers.nfetchers; i++)
+    {
+      if (unload_Fetchers.slots[i].tid != INVALID_THREAD_ID)
+	{
+	  pthread_join (unload_Fetchers.slots[i].tid, NULL);
+	}
+    }
+
+  pthread_cond_destroy (&unload_Fetchers.cond);
+  pthread_mutex_destroy (&unload_Fetchers.mtx);
+  if (unload_Fetchers.fetch_error_msg != NULL)
+    {
+      free_and_init (unload_Fetchers.fetch_error_msg);
+    }
+  free_and_init (unload_Fetchers.slots);
+  unload_Fetchers.nfetchers = 0;
+}
+
+/*
+ * unload_fetchers_start () - start the fetcher threads of -t and wait for their sub-clients
+ *    return: the fetchers running; 0 when the rows are fetched by the main client (one fetcher); -1 on an error
+ *    nfetchers(in): the most fetchers a class takes, see unload_max_fetchers ()
+ *
+ * Note: the snapshot of the main client is exported first, so the main client reads it too when a sub-client cannot
+ *	 start and the others are stopped. But when a sub-client cannot take the snapshot over, the unload fails rather
+ *	 than read with one of its own.
+ */
+static int
+unload_fetchers_start (int nfetchers)
+{
+  int i, error = NO_ERROR, import_error = NO_ERROR;
+
+  memset (&unload_Fetchers, 0, sizeof (unload_Fetchers));
+  if (nfetchers <= 1)
+    {
+      return 0;
+    }
+
+  unload_Fetchers.slots = (UNLOAD_FETCHER_SLOT *) calloc (nfetchers, sizeof (UNLOAD_FETCHER_SLOT));
+  if (unload_Fetchers.slots == NULL)
+    {
+      return 0;
+    }
+  pthread_mutex_init (&unload_Fetchers.mtx, NULL);
+  pthread_cond_init (&unload_Fetchers.cond, NULL);
+  unload_Fetchers.nfetchers = nfetchers;
+
+  error = log_export_mvcc_snapshot (&unload_Fetchers.snapshot_tran_index, &unload_Fetchers.snapshot_trid);
+  if (error != NO_ERROR)
+    {
+      fprintf (stderr, "\nThe snapshot of the unload could not be shared with its fetchers (error %d).\n", error);
+      pthread_cond_destroy (&unload_Fetchers.cond);
+      pthread_mutex_destroy (&unload_Fetchers.mtx);
+      free_and_init (unload_Fetchers.slots);
+      unload_Fetchers.nfetchers = 0;
+      return -1;
+    }
+
+  for (i = 0; i < nfetchers; i++)
+    {
+      unload_Fetchers.slots[i].idx = i;
+      unload_Fetchers.slots[i].tid = INVALID_THREAD_ID;
+    }
+  for (i = 0; i < nfetchers; i++)
+    {
+      if (pthread_create (&unload_Fetchers.slots[i].tid, NULL, unload_fetcher_thread, &unload_Fetchers.slots[i]) != 0)
+	{
+	  unload_Fetchers.slots[i].tid = INVALID_THREAD_ID;
+	  error = ER_FAILED;
+	  break;
+	}
+    }
+
+  pthread_mutex_lock (&unload_Fetchers.mtx);
+  while (unload_Fetchers.nstarted < i)
+    {
+      pthread_cond_wait (&unload_Fetchers.cond, &unload_Fetchers.mtx);
+    }
+  for (i = 0; i < nfetchers && error == NO_ERROR; i++)
+    {
+      error = unload_Fetchers.slots[i].error;
+    }
+  for (i = 0; i < nfetchers && import_error == NO_ERROR; i++)
+    {
+      import_error = unload_Fetchers.slots[i].import_error;
+    }
+  pthread_mutex_unlock (&unload_Fetchers.mtx);
+
+  if (import_error != NO_ERROR)
+    {
+      fprintf (stderr, "\nThe fetchers of the unload could not take over its snapshot (error %d).\n", import_error);
+      unload_fetchers_stop ();
+      return -1;
+    }
+
+  if (error != NO_ERROR)
+    {
+      fprintf (stderr,
+	       "\nThe fetchers of the unload could not connect to the server (error %d); one fetcher is used.\n",
+	       error);
+      unload_fetchers_stop ();
+      return 0;
+    }
+  return nfetchers;
+}
+
+/*
+ * unload_fetchers_run () - let the fetcher threads read the class g_uci names, and wait until they are done
+ *    fetch_type(in): the version fetched
+ *    nfetchers(in): the fetchers of the class, 2 up to those running
+ *
+ * Note: the fetch time reported is that of the slowest fetcher; the count is that of all.  When fetchers fail, the
+ *	 error of the first one is set in the error context of the main thread, for unloaddb to print as with one fetcher.
+ */
+static void
+unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type, int nfetchers)
+{
+  int i;
+  int fetch_error, fetch_error_severity;
+  char *fetch_error_msg;
+
+  assert (nfetchers > 1 && nfetchers <= unload_Fetchers.nfetchers);
+
+  pthread_mutex_lock (&unload_Fetchers.mtx);
+  for (i = 0; i < unload_Fetchers.nfetchers; i++)
+    {
+      TIMER_CLEAR (&unload_Fetchers.slots[i].wi_fetch);
+    }
+  unload_Fetchers.fetch_type = fetch_type;
+  unload_Fetchers.nactive = nfetchers;
+  /* --read-ahead-sectors bounds the read-ahead of the class: its fetchers share it */
+  unload_Fetchers.read_ahead_sectors =
+    (g_read_ahead_sectors == 0) ? 0 : MAX (MIN (g_read_ahead_sectors, 2), g_read_ahead_sectors / nfetchers);
+  unload_Fetchers.nbusy = nfetchers;
+  unload_Fetchers.job++;
+  pthread_cond_broadcast (&unload_Fetchers.cond);
+  while (unload_Fetchers.nbusy > 0)
+    {
+      pthread_cond_wait (&unload_Fetchers.cond, &unload_Fetchers.mtx);
+    }
+  fetch_error = unload_Fetchers.fetch_error;
+  fetch_error_severity = unload_Fetchers.fetch_error_severity;
+  fetch_error_msg = unload_Fetchers.fetch_error_msg;
+  unload_Fetchers.fetch_error = NO_ERROR;
+  unload_Fetchers.fetch_error_msg = NULL;
+  pthread_mutex_unlock (&unload_Fetchers.mtx);
+
+  if (fetch_error != NO_ERROR)
+    {
+      /* into the error context of the main thread, which reports the error of the unload as with one fetcher; the
+       * fetcher logged it already */
+      er_set_without_log (fetch_error, fetch_error_severity, fetch_error_msg);
+      if (fetch_error_msg != NULL)
+	{
+	  free_and_init (fetch_error_msg);
+	}
+    }
+
+#if !defined(WINDOWS)
+  for (i = 0; i < unload_Fetchers.nfetchers; i++)
+    {
+      const S_WAITING_INFO *wi = &unload_Fetchers.slots[i].wi_fetch;
+      S_WAITING_INFO *sum = &g_uci->wi_fetch;
+
+      if (wi->ts_wait_sum.tv_sec > sum->ts_wait_sum.tv_sec
+	  || (wi->ts_wait_sum.tv_sec == sum->ts_wait_sum.tv_sec && wi->ts_wait_sum.tv_nsec > sum->ts_wait_sum.tv_nsec))
+	{
+	  sum->ts_wait_sum = wi->ts_wait_sum;
+	}
+      sum->cnt += wi->cnt;
+    }
+#endif
+}
+#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
+
+/*
+ * unload_writer_thread - write the rows the extractor threads queue to the object file
+ *    param(in): not used
+ */
 static THREAD_RET_T THREAD_CALLING_CONVENTION
 unload_writer_thread (void *param)
 {
-  pthread_t tid = pthread_self ();
   int thr_ret = NO_ERROR;
   int ret;
+  cuberr::context * er_context_p;
+
+  /* er_set () of what the thread calls needs an error context of the thread, as in unload_extractor_thread () */
+  er_context_p = new cuberr::context ();
+  er_context_p->register_thread_local ();
 
   while (writer_thread_proc_terminate == false)
     {
@@ -1658,13 +2219,7 @@ unload_writer_thread (void *param)
 	}
 
       TIMER_BEGIN ((g_sampling_records >= 0), &wi_w_blk_getQ);
-      usleep (100);
-#if !defined(WINDOWS)
-      if (ret == 0)
-	{
-	  wi_w_blk_getQ.cnt--;
-	}
-#endif
+      wait_write_blk_queue (&writer_thread_proc_terminate);
       TIMER_END ((g_sampling_records >= 0), &wi_w_blk_getQ);
     }
 
@@ -1680,7 +2235,13 @@ unload_writer_thread (void *param)
   if (thr_ret != NO_ERROR)
     {
       error_occurred = true;
+      /* the extractors may wait for room in the queue, which this thread no longer empties */
+      wake_up_write_blk_queue ();
     }
+
+  er_context_p->deregister_thread_local ();
+  delete er_context_p;
+  er_context_p = NULL;
 
 #if defined(WINDOWS)
   pthread_exit ((THREAD_RET_T) thr_ret);
@@ -1864,6 +2425,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
   pthread_t writer_tid;
   void *retval = NULL;
   class copyarea_list c_cparea_lst_class;
+  int class_npages;
 
   /*
    * Only process classes that were requested or classes that were
@@ -1876,6 +2438,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 
   // reset variable
   g_data_format = OBJECT_FORMAT_TEXT;
+  unload_Class_nfetchers = 1;
 
   if (IS_CLASS_REQUESTED (cl_no))
     {
@@ -1897,6 +2460,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
     }
 
   class_objects_atomic = 0;
+  class_fetched_atomic = 0;
   MARK_CLASS_PROCESSED (cl_no);
 
   /* Get the class data */
@@ -2010,6 +2574,13 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
       goto exit_on_error;
     }
 
+  /* written now, as a class without a heap has nothing more */
+  error = text_print_request_flush (&(g_thr_param[0].text_output), true);
+  if (error != NO_ERROR)
+    {
+      goto exit_on_end;
+    }
+
   /* Find the heap where the instances are stored */
   hfid = sm_ch_heap ((MOBJ) class_ptr);
   if (hfid->vfid.fileid == NULL_FILEID)
@@ -2025,11 +2596,16 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 
   /* Now start fetching all the instances */
   approximate_class_objects = 0;
-  if (get_estimated_objs (hfid, &approximate_class_objects, false) < 0)
+  class_npages = -1;
+  if (get_estimated_objs (hfid, &approximate_class_objects, false, &class_npages) < 0)
     {
+      class_npages = -1;
       if (!ignore_err_flag)
 	goto exit_on_error;
     }
+
+  /* the threads of -t for this class: nthreads becomes its extractor threads */
+  unload_plan_class (nthreads, data_format, class_npages, &nthreads, &unload_Class_nfetchers);
 
   if (verbose_flag)
     {
@@ -2123,7 +2699,16 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
     }
 
   YIELD_THREAD ();
-  unload_fetcher (fetch_type);
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+  if (unload_Class_nfetchers > 1 && g_multi_thread_mode)
+    {
+      unload_fetchers_run (fetch_type, unload_Class_nfetchers);
+    }
+  else
+#endif
+    {
+      unload_fetcher (fetch_type);
+    }
 
   if (!g_multi_thread_mode)
     {
@@ -2152,7 +2737,14 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 	}
 
       writer_thread_proc_terminate = true;
+      wake_up_write_blk_queue ();
       pthread_join (writer_tid, &retval);
+
+      if (error_occurred)
+	{
+	  /* the writer stopped at the failure, and the extractors may have queued blocks after that */
+	  discard_write_blk_queue ();
+	}
 
       g_multi_thread_mode = false;
 
@@ -2160,21 +2752,18 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
       pthread_mutex_destroy (&unld_cls_info.mtx);
     }
 
-  if (data_format != OBJECT_FORMAT_TEXT)
+  if (data_format != OBJECT_FORMAT_TEXT && error == NO_ERROR && !error_occurred)
     {
-      /* end of records marker followed by the new line which closes the section */
+      /* end of records marker followed by the new line which closes the section, unless the section failed */
       const BIN_REC_SIZE_TYPE end_of_records = BIN_END_OF_RECORDS;
       char section_end[sizeof (end_of_records) + 1];
 
       memcpy (section_end, &end_of_records, sizeof (end_of_records));
       section_end[sizeof (end_of_records)] = '\n';
 
-      if (write (g_fd_handle, section_end, sizeof (section_end)) != (ssize_t) sizeof (section_end))
+      if (write_object_file_bytes (section_end, (int) sizeof (section_end)) != NO_ERROR && error == NO_ERROR)
 	{
-	  if (error == NO_ERROR)
-	    {
-	      error = ER_IO_WRITE;
-	    }
+	  error = ER_IO_WRITE;
 	}
     }
 
@@ -2213,11 +2802,7 @@ exit_on_end:
       fflush (stdout);
     }
 
-#if !defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
   fprintf (unloadlog_file, MSG_FORMAT "\n", sm_ch_name ((MOBJ) class_ptr), class_objects, 100, total);
-#else
-  unload_log_write (p_unloadlog_filename, MSG_FORMAT "\n", sm_ch_name ((MOBJ) class_ptr), class_objects, 100, total);
-#endif
 
   if (g_sampling_records >= 0)
     {
@@ -2896,28 +3481,12 @@ create_filename (const char *output_dirname, const char *output_prefix, const ch
 
   size_t total = strlen (output_dirname) + strlen (output_prefix) + strlen (suffix) + 8;
 
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-  if (g_parallel_process_cnt > 1)
+  if (total > filename_size)
     {
-      char proc_name[32];
-
-      total += sprintf (proc_name, "p%d-%d", g_parallel_process_cnt, g_parallel_process_idx);
-      if (total > filename_size)
-	{
-	  return -1;
-	}
-      snprintf (output_filename_p, filename_size - 1, "%s/%s_%s%s", output_dirname, output_prefix, proc_name, suffix);
+      return -1;
     }
-  else
-#endif
-    {
-      if (total > filename_size)
-	{
-	  return -1;
-	}
 
-      snprintf (output_filename_p, filename_size - 1, "%s/%s%s", output_dirname, output_prefix, suffix);
-    }
+  snprintf (output_filename_p, filename_size - 1, "%s/%s%s", output_dirname, output_prefix, suffix);
 
   return 0;
 }
@@ -2940,15 +3509,6 @@ open_object_file (extract_context & ctxt, const char *output_dirname, const char
   char tmp_name[DB_MAX_IDENTIFIER_LENGTH * 2];
   char *name_ptr = (char *) class_name;
 
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-  if (g_parallel_process_cnt > 1)
-    {
-      assert (class_name && *class_name);
-      sprintf (tmp_name, "p%d-%d_%s", g_parallel_process_cnt, g_parallel_process_idx, class_name);
-      name_ptr = tmp_name;
-    }
-#endif
-
   out_fname[0] = '\0';
   if (class_name && *class_name)
     {
@@ -2959,6 +3519,7 @@ open_object_file (extract_context & ctxt, const char *output_dirname, const char
       snprintf (out_fname, PATH_MAX - 1, "%s/%s%s", output_dirname, ctxt.output_prefix, OBJECT_SUFFIX);
     }
 
+  snprintf (g_fd_name, sizeof (g_fd_name), "%s", out_fname);
   g_fd_handle = open (out_fname, O_WRONLY | O_CREAT | O_TRUNC, CREAT_OBJECT_FILE_PERM);
   if (g_fd_handle == INVALID_FILE_NO)
     {
@@ -3134,6 +3695,8 @@ print_monitoring_info (const char *class_name, int nthreads)
 
   fprintf (fp, ALIGN_SPACE_FMT "Write  : %12.6f sec\n", "",
 	   wi_write_file.ts_wait_sum.tv_sec + ((double) wi_write_file.ts_wait_sum.tv_nsec / NANO_PREC_VAL));
+  fprintf (fp, ALIGN_SPACE_FMT "Threads: extractors= %d, fetchers= %d\n", "", MAX (nthreads, 0),
+	   unload_Class_nfetchers);
 
   if (nthreads <= 0)
     {
@@ -3200,46 +3763,3 @@ print_monitoring_info (const char *class_name, int nthreads)
 	   (winfo.ts_wait_sum.tv_sec + ((double) winfo.ts_wait_sum.tv_nsec / NANO_PREC_VAL)) / nthreads);
 #endif
 }
-
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-static void
-unload_log_write (char *log_file_name, const char *fmt, ...)
-{
-#define MAX_RETRY_COUNT 10
-  int retry_count = 0;
-  FILE *fp;
-
-  if (log_file_name == NULL || *log_file_name == '\0')
-    return;
-
-retry:
-  fp = fopen (log_file_name, "a+");
-  if (fp != NULL)
-    {
-      if (lockf (fileno (fp), F_TLOCK, 0) < 0)
-	{
-	  fclose (fp);
-
-	  if (retry_count < MAX_RETRY_COUNT)
-	    {
-	      SLEEP_MILISEC (0, 100);
-	      retry_count++;
-	      goto retry;
-	    }
-
-	  return;
-	}
-    }
-
-  if (fp)
-    {
-      va_list ap;
-
-      va_start (ap, fmt);
-      int result = vfprintf (fp, fmt, ap);
-      va_end (ap);
-
-      fclose (fp);
-    }
-}
-#endif
