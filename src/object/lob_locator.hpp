@@ -48,6 +48,7 @@
 
    s4: delete a locator to be create out of transaction
        LOB_UNKNOWN -> LOB_TRANSIENT_DELETED
+       a rollback to a savepoint taken before the deletion forgets the deletion and keeps the file
 
  */
 enum lob_locator_state

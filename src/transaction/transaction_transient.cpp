@@ -447,11 +447,21 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 		}
 	    }
 
-	  /* delete the locator to be created */
-	  if ((savept_lsa == NULL || LSA_GE (&entry->top->savept_lsa, savept_lsa))
-	      && entry->top->state != LOB_TRANSIENT_DELETED)
+	  if (savept_lsa == NULL || LSA_GE (&entry->top->savept_lsa, savept_lsa))
 	    {
-	      need_to_delete = true;
+	      if (entry->top->state != LOB_TRANSIENT_DELETED)
+		{
+		  /* delete the locator to be created */
+		  need_to_delete = true;
+		}
+	      else if (savept_lsa != NULL)
+		{
+		  /* The row that refers to this locator was deleted after the savepoint, and the rollback restored the
+		   * row. Forget the deletion, so that the commit does not delete the file of the restored row. */
+		  assert (entry->top->prev == NULL);
+		  RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
+		  lob_locator_free (entry);
+		}
 	    }
 	}
 
