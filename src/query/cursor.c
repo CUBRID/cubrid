@@ -554,6 +554,10 @@ cursor_get_list_file_page (CURSOR_ID * cursor_id_p, VPID * vpid_p)
 					  cursor_id_p->buffer_area, &cursor_id_p->buffer_filled_size);
       if (ret_val != NO_ERROR)
 	{
+	  /* the server answers an error with an empty page, now at the head of the buffer area: forget the pages
+	   * the area held, so that header_vpid does not find the empty page */
+	  cursor_id_p->buffer_filled_size = 0;
+	  VPID_SET_NULL (&cursor_id_p->header_vpid);
 	  return ret_val;
 	}
 
