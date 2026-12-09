@@ -9119,14 +9119,14 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 		  || thread_p->resume_status == THREAD_RESUME_DUE_TO_SHUTDOWN);
 	  if (pgbuf_Pool.direct_victims.bcb_victims[thread_p->index] != NULL)
 	    {
-	      /* not expected, since victims are assigned only to suspended threads with resumed status. unassign. */
+	      /* not expected: an assigner changes the status to resumed when it assigns a victim. unassign. */
 	      assert (false);
 	      pgbuf_bcb_update_flags (thread_p, pgbuf_Pool.direct_victims.bcb_victims[thread_p->index], 0,
 				      PGBUF_BCB_VICTIM_DIRECT_FLAG | PGBUF_BCB_INVALIDATE_DIRECT_VICTIM_FLAG);
 	      pgbuf_Pool.direct_victims.bcb_victims[thread_p->index] = NULL;
 	    }
 
-	  /* leave the suspended status under the entry lock, so assigners skip the queue entry left behind. */
+	  /* change the status from suspended under the entry lock, so assigners skip the queue entry left behind. */
 	  thread_p->resume_status = THREAD_ALLOC_BCB_RESUMED;
 	  thread_unlock_entry (thread_p);
 
