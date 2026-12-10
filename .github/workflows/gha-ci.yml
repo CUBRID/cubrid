@@ -384,6 +384,7 @@ jobs:
                   esac
                 done
                 if [ -z "$sel" ]; then
+                  echo "::error::head names no suite to run, e.g. /run sql head"
                   emit run false
                   exit 0
                 fi
@@ -587,9 +588,14 @@ jobs:
           PR: ${{ needs.gate.outputs.pr }}
           SUITES_RUN: ${{ join(fromJson(needs.gate.outputs.suites), ' ') }}
         run: |
+          export RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          # A conflict ends the run within a minute: its verdict may already be posted, and pending must not cover it.
+          done_ctx=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${SHA}/statuses?per_page=100" \
+            --jq '.[] | select(.target_url == env.RUN_URL and .state != "pending") | .context') || done_ctx=''
           pending() {
+            if printf '%s\n' "$done_ctx" | grep -qxF "$1"; then return 0; fi
             gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" --silent -f state=pending -f context="$1" \
-              -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" -f description="$2"
+              -f target_url="$RUN_URL" -f description="$2"
           }
           if [ -n "$PR" ]; then
             pending "$CTX_BUILD_RELEASE" "release build running"
@@ -725,10 +731,11 @@ jobs:
           [[ "$E" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no base commit to merge: '$E'"; exit 1; }
 
           : > /tmp/conflicts
+          nopin=0
           # <repo> <paths>
           conflict() {
             printf '%s\n' "$1" >> /tmp/conflicts
-            { echo "- \`$1\`"; printf '%s\n' "$2" | head -50 | sed 's/^/  - `/; s/$/`/'; } >> /tmp/conflicts.md
+            { echo "- \`$1\`"; printf '%s\n' "$2" | sed -n '1,50s/^\(.*\)$/  - `\1`/p'; } >> /tmp/conflicts.md
           }
 
           eng=/tmp/cubrid.git
@@ -762,8 +769,8 @@ jobs:
               ENGINE_COMMIT="$E" BRANCH_TESTCASES="$BASE" BRANCH_TESTTOOLS=develop \
                 /entrypoint.sh checkout "$suite" | tee /tmp/checkout.out || rc=$?
               if [ "$rc" -eq 75 ]; then
-                echo "::error::the $BASE TC pin table has no row for $E, the tip of $BASE this run merges. The table may be stopped; see the TC pin workflow"
-                exit 75
+                nopin=1
+                continue
               fi
               [ "$rc" -eq 0 ] || exit "$rc"
               ck_parse "$(grep "^\[checkout\] $repo @ " /tmp/checkout.out | tail -1)" || {
@@ -817,6 +824,11 @@ jobs:
 
           words=$(printf '%s ' $SUITES_RUN)
           emit base_sha "$E"
+          # After the conflicts: a conflict is the PR's to fix whatever the table says.
+          if [ "$nopin" = 1 ] && [ ! -s /tmp/conflicts ]; then
+            echo "::error::the $BASE TC pin table has no row for $E, the tip of $BASE this run merges. The table may be stopped; see the TC pin workflow"
+            exit 75
+          fi
           if [ -s /tmp/conflicts ]; then
             repos=$(paste -sd, /tmp/conflicts | sed 's/,/, /g')
             desc="conflict with $BASE ${E:0:7} in $repos. /run ${words}head tests the branches as they are"
@@ -1283,6 +1295,17 @@ jobs:
 
           if [ -n "$INPUT_PR" ] && [[ ! "$INPUT_PR" =~ ^[0-9]{1,7}$ ]]; then
             echo "::error::pr must be an integer"; exit 1
+          fi
+          # Before the checkout, which would wait 10 minutes for a pin row a PR head never has.
+          if [ -n "$RERUN_FROM" ] && [ -z "$INPUT_PR" ]; then
+            for suite in $SUITES_RUN; do
+              rec="$CI_ROOT/runs/$RERUN_FROM/$suite/plan/checkout"
+              [ -f "$rec" ] || continue
+              ck_parse "$(ck_line "$rec" "$(attr "$suite" tc_repo)" || :)" || continue
+              if [[ "$(ck_tc_branch "$BASE")" == tc/pr-* ]]; then
+                echo "::error::run $RERUN_FROM tested a PR; re-run it with pr set to that PR's number"; exit 1
+              fi
+            done
           fi
 
           # What the merge job wrote wins: the merges it made, or the commits of the run a re-run repeats.
@@ -1769,6 +1792,7 @@ jobs:
       branch: ${{ needs.gate.outputs.base }}
       tested: ${{ needs.merge.outputs.tested || (needs.gate.outputs.head_only == 'true' && 'head only' || '') }}
       conflict: ${{ needs.merge.outputs.conflict }}
+      merge_result: ${{ needs.merge.result }}
       pr: ${{ needs.gate.outputs.pr }}
       post_status: ${{ needs.gate.outputs.post_status }}
       rerun_from: ${{ needs.gate.outputs.rerun_from }}

@@ -19,6 +19,7 @@ on:
       # Appended to the status: "merged develop <sha>", "head only", or empty.
       tested: {type: string, required: true}
       conflict: {type: string, required: true}
+      merge_result: {type: string, required: true}
       pr: {type: string, required: true}
       post_status: {type: string, required: true}
       rerun_from: {type: string, required: true}
@@ -282,10 +283,13 @@ jobs:
           BUILD_RESULT: ${{ inputs.build_result }}
           PLAN_RESULT: ${{ inputs.plan_result }}
           CONFLICT: ${{ inputs.conflict }}
+          MERGE_RESULT: ${{ inputs.merge_result }}
         run: |
           if [ -z "$RUNDIR" ] || [ ! -d "$RUNDIR" ]; then
             if [ -n "$CONFLICT" ]; then
               echo "::error::$CONFLICT. See the merge job."
+            elif [ "$MERGE_RESULT" = failure ]; then
+              echo "::error::the merge job ended failure, so nothing was built or tested. See the merge job."
             elif [ "$BUILD_RESULT" != 'success' ]; then
               echo "::error::the build ended $BUILD_RESULT, so no test ran at all."
             else
@@ -449,9 +453,11 @@ jobs:
           d="$RUNDIR/$SUITE"
           . "$d/plan/split.meta"
           eval "$CHECKOUT_LIB"
-          ck_parse "$(ck_line "$d/plan/checkout" cubrid-testtools)"
+          ck_parse "$(ck_line "$d/plan/checkout" cubrid-testtools || :)" || {
+            echo "::error::$d/plan/checkout has no cubrid-testtools line"; exit 1; }
           CTP_BRANCH=$(ck_tc_branch develop) ctp_want=${ck_ours:-$ck_sha} ctp_theirs=$ck_theirs
-          ck_parse "$(ck_line "$d/plan/checkout" "$repo")"
+          ck_parse "$(ck_line "$d/plan/checkout" "$repo" || :)" || {
+            echo "::error::$d/plan/checkout has no $repo line"; exit 1; }
           tc_branch=$(ck_tc_branch "$BRANCH")
 
           # find, not ls: every shard dead is exactly when guard 3 must speak.
@@ -825,6 +831,7 @@ jobs:
           VERDICT: ${{ needs.collect.outputs.verdict }}
           TESTED: ${{ inputs.tested }}
           CONFLICT: ${{ inputs.conflict }}
+          MERGE_RESULT: ${{ inputs.merge_result }}
         run: |
           case "$VERDICT" in
             pass) state=success; desc="$SUITE suite passed${TESTED:+ · $TESTED}" ;;
@@ -841,6 +848,8 @@ jobs:
           esac
           if [ -n "$CONFLICT" ]; then
             state=failure; desc=$CONFLICT
+          elif [ "$MERGE_RESULT" = failure ]; then
+            state=error; desc="$SUITE suite not run: the merge job failed -- see the run"
           fi
           gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" --silent -f state="$state" \
             -f context="$(jq -r --arg s "$SUITE" '.[$s].status_ctx' <<<"$SUITES")" \
