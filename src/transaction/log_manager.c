@@ -11926,9 +11926,9 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  unsigned int wakeup_seq;
 
 	  /* Take the wakeup sequence, publish WAIT and pause the consumer in one section under the lock.  The
-	   * consumer wakes the producer only after it sees the pause (TO_WAIT) set here, and the wakeup bumps the
-	   * sequence under the same lock, so it comes after the sequence was taken and cannot be lost even when it
-	   * comes before pthread_cond_wait (). */
+	   * consumer wakes the producer after it sees the pause (TO_WAIT) set here, and the wakeup bumps the
+	   * sequence under the same lock, so a wakeup after the sequence was taken cannot be lost even when it
+	   * comes before pthread_cond_wait (); one left over from an earlier wait only ends this wait early. */
 #if !defined (NDEBUG)
 	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_QUEUE_FULL_WAIT_HOLD);
 #endif /* !NDEBUG */
@@ -15160,7 +15160,8 @@ cdc_pause_producer ()
 {
   cdc_log ("cdc_pause_producer : consumer request the producer to pause");
 
-  /* Write the request under the producer lock, which the wakeups and the waiting producer also take. */
+  /* Write the request under the producer lock, so that it is ordered against the wakeups and the producer's
+   * re-check under the same lock.  A later cdc_wakeup_producer () still replaces it. */
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_TO_WAIT;
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
@@ -15198,17 +15199,14 @@ cdc_wakeup_producer ()
  *
  * Unlike cdc_wakeup_producer (), this leaves the request alone.  The consumer of a previous session can still
  * be running here while a new session pauses the producer (a session takeover does not wait for the old
- * request), and resetting the request would undo that pause and keep cdc_pause_producer () waiting.
+ * request), and resetting the request would undo that pause and keep cdc_pause_producer () waiting.  The state
+ * is left alone too: a producer paused by a request keeps waiting, and the woken one sets RUN itself.
  */
 static void
 cdc_wakeup_producer_queue_wait ()
 {
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   cdc_Gl.producer.wakeup_seq++;
-  if (cdc_Gl.producer.state == CDC_PRODUCER_STATE_WAIT)
-    {
-      cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
-    }
   pthread_cond_signal (&cdc_Gl.producer.wait_cond);
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 }
@@ -17008,7 +17006,7 @@ end:
       while (cdc_Gl.consumer.consumed_queue_size != 0)
 	{
 	  cdc_wakeup_producer_queue_wait ();
-	  /* let the woken producer take the lock before the next round */
+	  /* give the woken producer a chance to take the lock */
 	  std::this_thread::yield ();
 	}
     }
