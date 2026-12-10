@@ -115,6 +115,16 @@ class heap_pending_record
     {
       return !OID_ISNULL (&m_reused_stubs_class);
     }
+    // A partitioned table's row writes its internal LOB values again: the row can move to a partition whose LOB
+    // file must hold the chain, and a replica rebuilds only a chain it is sent.
+    void set_lob_stubs_not_reusable ()
+    {
+      m_lob_stubs_not_reusable = true;
+    }
+    bool lob_stubs_reusable () const
+    {
+      return !m_lob_stubs_not_reusable;
+    }
 
   private:
     struct retained_value
@@ -127,6 +137,7 @@ class heap_pending_record
     oos_small_vector<retained_value, 4> m_values;
     OID m_reused_stubs_class = OID_INITIALIZER;
     std::vector<int> m_reused_lob_attrs;
+    bool m_lob_stubs_not_reusable = false;
     THREAD_ENTRY *m_scratch_owner = nullptr;
     std::size_t m_payload_used = 0;
     std::size_t m_bytes = 0;

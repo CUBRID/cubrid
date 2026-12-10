@@ -17646,6 +17646,12 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	  /* an internal LOB stub looks the same reused or new; finalization needs to know which to replicate */
 	  if (oos_plan[i].reused && TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (attr_info->values[i].last_attrepr->domain)))
 	    {
+	      if (!pending->lob_stubs_reusable ())
+		{
+		  /* the ordinary path reads the value and writes it again */
+		  oos_plan[i] = heap_oos_column_plan ();
+		  continue;
+		}
 	      pending->add_reused_lob_attr (attr_info->values[i].attrid);
 	    }
 	}

@@ -11151,6 +11151,10 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 
       /* *INDENT-OFF* */
       pending.emplace (thread_p);
+      if (pruning_type != DB_NOT_PARTITIONED_CLASS)
+	{
+	  pending->set_lob_stubs_not_reusable ();
+	}
       scan = heap_attrinfo_prepare_record (thread_p, attr_info, old_recdes, &*pending, true, reuse_oos_stubs);
 
       /* the insert below starts from the class the statement named and prunes the record itself */
