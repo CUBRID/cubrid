@@ -24,12 +24,15 @@
  * - a value that cannot be an integer number of bytes or milliseconds must be refused, not changed to another value
  *   without a warning: a positive value that becomes 0 ("0.5"), nan/inf, a value out of the integer range, and a
  *   negative time value that is not an integer ("-0.5") or that has a wrong unit ("-1abc")
+ * - parse_ubigint () reads the value of a bigint parameter without a unit (oos_trigger_threshold); it must refuse a
+ *   minus sign and characters after the number
  */
 
 #include "catch2/catch.hpp"
 
 #include "config.h"
 #include "error_code.h"
+#include "porting.h"
 #include "utility.h"
 
 namespace
@@ -57,6 +60,17 @@ TEST_CASE ("a size value that is an integer number of bytes is read", "[sysprm][
   REQUIRE (v == 0);
   REQUIRE (size_ok ("0e-999", &v));
   REQUIRE (v == 0);
+  /* -0 is an explicit 0 */
+  REQUIRE (size_ok ("-0", &v));
+  REQUIRE (v == 0);
+  REQUIRE (size_ok ("-0.0", &v));
+  REQUIRE (v == 0);
+  /* exactly one byte */
+  REQUIRE (size_ok ("0.0009765625K", &v));
+  REQUIRE (v == 1);
+  /* strtod () skips leading white space */
+  REQUIRE (size_ok ("  4K", &v));
+  REQUIRE (v == 4096);
   REQUIRE (size_ok ("4096", &v));
   REQUIRE (v == 4096);
   REQUIRE (size_ok ("4K", &v));
@@ -106,7 +120,10 @@ TEST_CASE ("a size value that is not a finite number in the UINT64 range is refu
   REQUIRE_FALSE (size_ok ("-1", &v));
   REQUIRE_FALSE (size_ok ("-0.5", &v));
   REQUIRE_FALSE (size_ok ("4X", &v));
+  REQUIRE_FALSE (size_ok ("1abc", &v));
+  REQUIRE_FALSE (size_ok ("4K ", &v));
   REQUIRE_FALSE (size_ok ("abc", &v));
+  REQUIRE_FALSE (size_ok ("", &v));
 }
 
 TEST_CASE ("a time value that is an integer number of milliseconds is read", "[sysprm][time]")
@@ -117,6 +134,16 @@ TEST_CASE ("a time value that is an integer number of milliseconds is read", "[s
   REQUIRE (v == 0);
   REQUIRE (time_ok ("0.0s", &v));
   REQUIRE (v == 0);
+  /* -0 is an explicit 0, not a negative mark */
+  REQUIRE (time_ok ("-0", &v));
+  REQUIRE (v == 0);
+  REQUIRE (time_ok ("-0.0", &v));
+  REQUIRE (v == 0);
+  /* exactly one millisecond */
+  REQUIRE (time_ok ("0.001s", &v));
+  REQUIRE (v == 1);
+  REQUIRE (time_ok (" 5s", &v));
+  REQUIRE (v == 5000);
   REQUIRE (time_ok ("100", &v));
   REQUIRE (v == 100);
   REQUIRE (time_ok ("100ms", &v));
@@ -136,6 +163,7 @@ TEST_CASE ("a positive time value less than one millisecond is refused", "[syspr
   REQUIRE_FALSE (time_ok ("0.5", &v));
   REQUIRE_FALSE (time_ok ("0.5ms", &v));
   REQUIRE_FALSE (time_ok ("0.0001s", &v));
+  REQUIRE_FALSE (time_ok ("0.999", &v));
   /* strtod () reads these as 0 or -0 with ERANGE; they are not an explicit 0 */
   REQUIRE_FALSE (time_ok ("1e-999", &v));
   REQUIRE_FALSE (time_ok ("1e-999s", &v));
@@ -170,4 +198,34 @@ TEST_CASE ("a time value that is not a finite number in the INT64 range is refus
   REQUIRE_FALSE (time_ok ("-inf", &v));
   REQUIRE_FALSE (time_ok ("1e30", &v));
   REQUIRE_FALSE (time_ok ("5x", &v));
+  REQUIRE_FALSE (time_ok ("1abc", &v));
+  REQUIRE_FALSE (time_ok ("5s ", &v));
+  REQUIRE_FALSE (time_ok ("", &v));
+}
+
+TEST_CASE ("an unsigned bigint value is read only when the whole string is one unsigned integer", "[sysprm][bigint]")
+{
+  UINT64 v = 1;
+
+  REQUIRE (parse_ubigint (&v, "4060", 10) == 0);
+  REQUIRE (v == 4060);
+  REQUIRE (parse_ubigint (&v, "0", 10) == 0);
+  REQUIRE (v == 0);
+  REQUIRE (parse_ubigint (&v, " 4060", 10) == 0);
+  REQUIRE (v == 4060);
+  REQUIRE (parse_ubigint (&v, "18446744073709551615", 10) == 0);
+  REQUIRE (v == 18446744073709551615ULL);
+
+  /* strtoull () reads these as UINT64 max or as a prefix of the string */
+  REQUIRE (parse_ubigint (&v, "-1", 10) == -1);
+  REQUIRE (v == 0);
+  REQUIRE (parse_ubigint (&v, " -1", 10) == -1);
+  REQUIRE (parse_ubigint (&v, "-0", 10) == -1);
+  REQUIRE (parse_ubigint (&v, "4060abc", 10) == -1);
+  REQUIRE (parse_ubigint (&v, "0.5", 10) == -1);
+  REQUIRE (parse_ubigint (&v, "1e3", 10) == -1);
+  REQUIRE (parse_ubigint (&v, "4060 ", 10) == -1);
+  REQUIRE (parse_ubigint (&v, "18446744073709551616", 10) == -1);
+  REQUIRE (parse_ubigint (&v, "", 10) == -1);
+  REQUIRE (parse_ubigint (&v, "abc", 10) == -1);
 }

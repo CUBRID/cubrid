@@ -2319,6 +2319,52 @@ parse_bigint (INT64 * ret_p, const char *str_p, int base)
   return 0;
 }
 
+/*
+ * parse_ubigint () - read a whole string as an unsigned 64-bit integer
+ *   return: 0, or -1 when the string is not one unsigned integer in the UINT64 range
+ *   ret_p(out): the value; 0 on failure
+ *   str_p(in): the string; leading white space is skipped
+ *   base(in): the base, as for strtoull ()
+ *
+ *   strtoull () reads "-1" as UINT64 max and str_to_uint64 () leaves the characters after the number to its caller;
+ *   this refuses a minus sign and any character after the number, as parse_bigint () does for INT64.
+ */
+int
+parse_ubigint (UINT64 * ret_p, const char *str_p, int base)
+{
+  const char *p = str_p;
+  UINT64 val;
+  char *end_p;
+
+  assert (ret_p != NULL);
+  assert (str_p != NULL);
+
+  *ret_p = 0;
+
+  while (isspace ((unsigned char) *p))
+    {
+      p++;
+    }
+  if (*p == '-')
+    {
+      return -1;
+    }
+
+  if (str_to_uint64 (&val, &end_p, str_p, base) < 0)
+    {
+      return -1;
+    }
+
+  if (*end_p != '\0')
+    {
+      return -1;
+    }
+
+  *ret_p = val;
+
+  return 0;
+}
+
 int
 str_to_int32 (int *ret_p, char **end_p, const char *str_p, int base)
 {

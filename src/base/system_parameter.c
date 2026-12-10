@@ -9839,7 +9839,6 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	/* convert string to UINT64 */
 	int result;
 	UINT64 val;
-	char *end_p;
 
 	if (set_default)
 	  {
@@ -9856,22 +9855,10 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	  }
 	else
 	  {
-	    const char *p = value;
-
-	    /* strtoull () reads "-1" as UINT64 max; a minus sign is not a valid bigint value */
-	    while (char_isspace (*p))
+	    /* a minus sign ("-1" would be UINT64 max) and characters after the number (".5", "abc") are refused */
+	    result = parse_ubigint (&val, value, 10);
+	    if (result != 0)
 	      {
-		p++;
-	      }
-	    if (*p == '-')
-	      {
-		return PRM_ERR_BAD_VALUE;
-	      }
-
-	    result = str_to_uint64 (&val, &end_p, value, 10);
-	    if (result != 0 || *end_p != '\0')
-	      {
-		/* characters after the number, such as ".5" or "abc", are not ignored */
 		return PRM_ERR_BAD_VALUE;
 	      }
 	  }
