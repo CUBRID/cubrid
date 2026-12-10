@@ -71,6 +71,10 @@ CUB_THREAD_LOCAL bool tm_Tran_check_interrupt = true;
 CUB_THREAD_LOCAL int tm_Tran_ID = -1;
 CUB_THREAD_LOCAL int tm_Tran_invalidate_snapshot = 1;
 CUB_THREAD_LOCAL LOCK tm_Tran_rep_read_lock = NULL_LOCK;	/* used in RR transaction locking to not lock twice. */
+/* the authorization epoch that the server last reported for this transaction's view; 0 while it has reported none */
+CUB_THREAD_LOCAL INT64 tm_Tran_auth_epoch = 0;
+/* whether this transaction changed an authorization catalog, as the server reported */
+CUB_THREAD_LOCAL bool tm_Tran_auth_own_change = false;
 
 /* read fetch version for current command of transaction
  * must be set before each transaction command.
@@ -422,10 +426,15 @@ tran_commit (bool retain_lock)
   /* Increment snapshot version in work space */
   ws_increment_mvcc_snapshot_version ();
 
-  /* clear workspace information and any open query cursors */
+  /* before the triggers after the commit, which run in the next transaction */
+  tm_Tran_auth_epoch = 0;
+  tm_Tran_auth_own_change = false;
+
+  /* clear workspace information and any open query cursors; the authorization caches stay for the next transaction
+   * only after the server committed (a server that answered with a rollback discards them as an abort does) */
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
-      ws_clear_all_hints (retain_lock);
+      ws_clear_all_hints (retain_lock, error_code == NO_ERROR);
       er_stack_clearall ();
     }
 
@@ -564,6 +573,8 @@ tran_abort (void)
   tr_check_rollback_triggers (TR_TIME_AFTER);
 
   tm_Tran_rep_read_lock = NULL_LOCK;
+  tm_Tran_auth_epoch = 0;
+  tm_Tran_auth_own_change = false;
 
   tran_reset_latest_query_status ();
 
@@ -675,6 +686,8 @@ tran_abort_only_client (bool is_server_down)
   stream_from_reset ();
 
   tm_Tran_rep_read_lock = NULL_LOCK;
+  tm_Tran_auth_epoch = 0;
+  tm_Tran_auth_own_change = false;
 
   if (is_server_down == false)
     {
@@ -939,7 +952,7 @@ tran_2pc_prepare (void)
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
       db_clear_client_query_result (true, true);
-      ws_clear_all_hints (false);
+      ws_clear_all_hints (false, false);
       er_stack_clearall ();
     }
 
@@ -1098,7 +1111,7 @@ tran_2pc_prepare_global_tran (int gtrid)
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
       db_clear_client_query_result (true, true);
-      ws_clear_all_hints (false);
+      ws_clear_all_hints (false, false);
       er_stack_clearall ();
     }
 
