@@ -27,6 +27,7 @@
 #include "dbtype_function.h"
 #include "schema_manager.h"
 #include "set_object.h"
+#include "transaction_cl.h" /* tm_Tran_auth_epoch */
 
 au_class_cache::au_class_cache (int depth)
 {
@@ -434,6 +435,8 @@ authenticate_cache::install_class_cache (SM_CLASS *sm_class)
 unsigned int *
 authenticate_cache::get_cache_bits (SM_CLASS *sm_class)
 {
+  check_kept ();
+
   AU_CLASS_CACHE *cache = (AU_CLASS_CACHE *) sm_class->auth_cache;
   if (cache == NULL)
     {
@@ -452,6 +455,8 @@ unsigned int *
 authenticate_cache::get_proc_or_pkg_cache_bits (MOP mop)
 {
   std::vector<unsigned int> *bits = nullptr;
+
+  check_kept ();
 
   auto it = proc_or_pkg_cache.find (mop);
   if (it == proc_or_pkg_cache.end ())
@@ -605,6 +610,8 @@ authenticate_cache::make_user_cache (const char *name, DB_OBJECT *user, bool san
 AU_USER_CACHE *
 authenticate_cache::find_user_cache_by_name (const char *name)
 {
+  check_kept ();
+
   if (name == nullptr)
     {
       return nullptr;
@@ -630,6 +637,8 @@ authenticate_cache::find_user_cache_by_name (const char *name)
 AU_USER_CACHE *
 authenticate_cache::find_user_cache_by_mop (DB_OBJECT *user)
 {
+  check_kept ();
+
   AU_USER_CACHE *u;
 
   for (u = user_cache; u != NULL && !ws_is_same_object (u->user, user); u = u->next)
@@ -756,22 +765,57 @@ authenticate_cache::reset_cache_for_user_and_proc_or_pkg (MOP obj)
 }
 
 /*
- * au_reset_authorization_caches - This is called by ws_clear_all_hints()
- *                                 and ws_abort_mops() on transaction
- *                                 boundaries.
+ * au_reset_authorization_caches - At an abort, or an end the server did not commit: every entry is invalid, so the
+ *                                 next use computes the privileges again
  *   return: none
- *
- * Note: We reset all the authorization caches at this point.
- *       This sets all of the authorization entries in a cache to be invalid.
- *       Normally this is done when the authorization for this
- *       class changes in some way.  The next time the cache is used, it
- *       will force the recomputation of the authorization bits.
- *       We should try to be smarter and flush the caches only when we know
- *       that the authorization catalogs have changed in some way.
  */
 
 void
 authenticate_cache::reset_authorization_caches (void)
+{
+  invalidate_entries ();
+  kept_epoch = 0;
+  /* the first use learns the epoch of its transaction, as after a reset in check_kept () */
+  check_pending = true;
+  reset_version++;
+}
+
+/*
+ * keep_for_next_transaction - At a commit: the entries stay for check_kept () in the next transaction. The version
+ *                             still moves, so that a kept compilation locks its classes and checks privileges again.
+ */
+void
+authenticate_cache::keep_for_next_transaction (void)
+{
+  check_pending = true;
+  reset_version++;
+}
+
+/*
+ * check_kept - At the first use after a commit: keep the entries while the server reports the epoch they reflect
+ *              and the transaction changed no authorization catalog; else reset them as at an abort
+ */
+void
+authenticate_cache::check_kept (void)
+{
+  if (!check_pending)
+    {
+      return;
+    }
+  check_pending = false;
+
+  if (kept_epoch != 0 && kept_epoch == tm_Tran_auth_epoch && !tm_Tran_auth_own_change)
+    {
+      return;
+    }
+  invalidate_entries ();
+  /* a user dropped and created again under the same name is another object */
+  reset_user_cache ();
+  kept_epoch = tm_Tran_auth_own_change ? 0 : tm_Tran_auth_epoch;
+}
+
+void
+authenticate_cache::invalidate_entries (void)
 {
   AU_CLASS_CACHE *c;
   int i;
@@ -791,8 +835,6 @@ authenticate_cache::reset_authorization_caches (void)
       std::vector <unsigned int> *data = it.second;
       std::fill (data->begin (), data->end(), AU_CACHE_INVALID);
     }
-
-  reset_version++;
 }
 
 /*

@@ -10531,6 +10531,16 @@ print_join_cond:
       q = pt_append_nulstring (parser, q, " on ");
       q = pt_append_varchar (parser, q, r1);
     }
+  else if (p->info.spec.using_cond == NULL && !p->info.spec.natural
+	   && (p->info.spec.join_type == PT_JOIN_LEFT_OUTER || p->info.spec.join_type == PT_JOIN_RIGHT_OUTER
+	       || p->info.spec.join_type == PT_JOIN_FULL_OUTER))
+    {
+      /* the grammar takes no outer join without ON, but type checking (pt_where_type ()) cuts an ON condition that
+       * folded to true, such as ON TRUE, or ON 1 = 1 in a derived table, which is folded before the outer query is
+       * typed. A view stores its query printed after type checking, so print the condition back as true (the form of
+       * a logical value without text), or the stored view definition does not parse again (CBRD-28642). */
+      q = pt_append_nulstring (parser, q, " on 1 <> 0");
+    }
   if (p->info.spec.using_cond)
     {
       r1 = pt_print_and_list (parser, p->info.spec.using_cond);

@@ -1574,24 +1574,26 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
 
-1433 Package "%1$s" already exists.
-1434 Package Body "%1$s" already exists.
-1435 Package "%1$s" does not exist.
-1436 Package Body "%1$s" does not exist.
-1437 Package compile error: %1$s
-1438 The owner or a member of DBA group can %1$s a package.
-1439 Dropping a system generated package is not allowed.
-1440 Package procedure's unique name must be shorter than 255 bytes.
-1441 Duplicate package name '%1$s' in the name list.
+1433 Cannot prepare the transaction: %1$d transactions are already prepared and wait for their decision. Raise up max_prepared_transactions parameter.
 
-1442 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+1434 Package "%1$s" already exists.
+1435 Package Body "%1$s" already exists.
+1436 Package "%1$s" does not exist.
+1437 Package Body "%1$s" does not exist.
+1438 Package compile error: %1$s
+1439 The owner or a member of DBA group can %1$s a package.
+1440 Dropping a system generated package is not allowed.
+1441 Package procedure's unique name must be shorter than 255 bytes.
+1442 Duplicate package name '%1$s' in the name list.
 
-1443 %1$s cannot be applied to package routine '%2$s'.
-1444 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
-1445 Creating a system generated package or its body is not allowed.
-1446 Altering a system generated package is not allowed.
+1443 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
 
-1447 Last Error
+1444 %1$s cannot be applied to package routine '%2$s'.
+1445 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1446 Creating a system generated package or its body is not allowed.
+1447 Altering a system generated package is not allowed.
+
+1448 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

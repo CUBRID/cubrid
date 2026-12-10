@@ -91,8 +91,8 @@ static PT_NODE *pt_set_trigger_obj_post (PARSER_CONTEXT * parser, PT_NODE * node
 static PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int *chn);
-static PT_NODE *pt_has_modified_fk_reduced_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
-							 int *continue_walk);
+static PT_NODE *pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
+						   int *continue_walk);
 static DB_CLASS_MODIFICATION_STATUS pt_check_modified_classes (PT_NODE * classes, bool refetch_decached);
 
 /*
@@ -717,18 +717,23 @@ pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
- * pt_has_modified_fk_reduced_class () - check whether a PK table removed by a FK join elimination has changed
+ * pt_has_modified_kept_class () - check whether a class a kept parse tree reads has changed, before the tree is
+ *                                 planned again
  *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
  *
  *   parser(in):
  *   statement(in/out):
+ *
+ * Note: the classes are those of the specs and the PK tables a FK join elimination removed. Unlike
+ *       pt_has_modified_class (), a decached class is fetched again and its CHN compared, since the tree is kept
+ *       across transactions and a rollback decaches every class even when no schema has changed.
  */
 DB_CLASS_MODIFICATION_STATUS
-pt_has_modified_fk_reduced_class (PARSER_CONTEXT * parser, PT_NODE * statement)
+pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
 
-  parser_walk_tree (parser, statement, pt_has_modified_fk_reduced_class_helper, &status, NULL, NULL);
+  parser_walk_tree (parser, statement, pt_has_modified_kept_class_helper, &status, NULL, NULL);
 
   return status;
 }
@@ -845,7 +850,7 @@ pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
 }
 
 /*
- * pt_has_modified_fk_reduced_class_helper () - walk helper of pt_has_modified_fk_reduced_class ()
+ * pt_has_modified_kept_class_helper () - walk helper of pt_has_modified_kept_class ()
  *   return:
  *
  *   parser(in):
@@ -854,14 +859,21 @@ pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
  *   continue_walk(in/out):
  */
 static PT_NODE *
-pt_has_modified_fk_reduced_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   DB_CLASS_MODIFICATION_STATUS *status = (DB_CLASS_MODIFICATION_STATUS *) arg;
 
-  if (*status == DB_CLASS_NOT_MODIFIED && node->node_type == PT_SELECT)
+  if (*status == DB_CLASS_NOT_MODIFIED)
     {
       /* a rollback decaches every class even when no schema has changed, so compare the CHN instead */
-      *status = pt_check_modified_classes (node->info.query.q.select.fk_reduced_classes, true);
+      if (node->node_type == PT_SPEC)
+	{
+	  *status = pt_check_modified_classes (node->info.spec.flat_entity_list, true);
+	}
+      else if (node->node_type == PT_SELECT)
+	{
+	  *status = pt_check_modified_classes (node->info.query.q.select.fk_reduced_classes, true);
+	}
     }
 
   *continue_walk = (*status == DB_CLASS_NOT_MODIFIED) ? PT_CONTINUE_WALK : PT_STOP_WALK;
@@ -1380,12 +1392,13 @@ change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int w
  *   name2(in): name to resolve
  *   new_trigger_stmt(in):
  *   with_evaluate(in):
+ *   at_create(in): true when CREATE TRIGGER compiles it
  *
  */
 
 PT_NODE *
 pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_OBJECT * class_op, const char *name1,
-			 const char *name2, char **new_trigger_stmt, int with_evaluate)
+			 const char *name2, char **new_trigger_stmt, int with_evaluate, bool at_create)
 {
   char *stmt_str = NULL;
   const char *class_name;
@@ -1493,6 +1506,13 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
   statement = pt_compile (parser, statement);
 
   parser->flag.is_parsing_trigger = 0;
+
+  /* A remote DML sink in the action is checked when the action runs. CREATE TRIGGER checks it too,
+   * so a shape the sink does not take is refused before the trigger exists. */
+  if (at_create && !with_evaluate && statement != NULL)
+    {
+      pt_check_dblink_dml_sink_of_trigger_action (parser, statement);
+    }
 
   /* Remove those info we append, which users can't understand them */
   if (pt_has_error (parser))
