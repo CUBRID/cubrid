@@ -1336,8 +1336,15 @@ stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
   sig = new (std::nothrow) PL_SIGNATURE_TYPE;
 #endif
 
-  if (stx_mark_struct_visited (thread_p, ptr, sig) == ER_FAILED || stx_build_pl_sig (thread_p, ptr, sig) == NULL)
+  if (stx_mark_struct_visited (thread_p, ptr, sig) == ER_FAILED)
     {
+      return NULL;
+    }
+
+  if (stx_build_pl_sig (thread_p, ptr, sig) == NULL)
+    {
+      /* the unpack of this XASL stops here: nobody reads the visited entry, and nothing else owns sig */
+      delete sig;
       return NULL;
     }
 
@@ -1370,9 +1377,15 @@ stx_restore_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr)
   sig_array = new (std::nothrow) PL_SIGNATURE_ARRAY_TYPE;
 #endif
 
-  if (stx_mark_struct_visited (thread_p, ptr, sig_array) == ER_FAILED ||
-      stx_build_pl_sig_array (thread_p, ptr, sig_array) == NULL)
+  if (stx_mark_struct_visited (thread_p, ptr, sig_array) == ER_FAILED)
     {
+      return NULL;
+    }
+
+  if (stx_build_pl_sig_array (thread_p, ptr, sig_array) == NULL)
+    {
+      /* the unpack of this XASL stops here: nobody reads the visited entry, and nothing else owns sig_array */
+      delete sig_array;
       return NULL;
     }
 

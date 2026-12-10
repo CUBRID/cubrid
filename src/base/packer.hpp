@@ -450,8 +450,8 @@ namespace cubpacking
   {
     int64_t count;
     unpack_bigint (count);
-    /* every element is packed in at least one byte: a count past the remaining bytes is an input error */
-    if (count > 0 && check_count (count, 1))
+    /* every element is packed in at least one byte: a count below 0 or past the remaining bytes is an input error */
+    if (check_count (count, 1) && count > 0)
       {
 	container.resize (count);
 	for (int i = 0; i < count; i++)

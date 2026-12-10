@@ -405,6 +405,12 @@ namespace cubpl
 	er_log_debug (ARG_FILE_LINE, "note: size of SQL semantics request %d\n", size);
       }
 
+    /* each SQL is packed as a string, a length byte at least; check before pushing size strings */
+    if (!deserializator.check_count (size, 1))
+      {
+	return;
+      }
+
     std::string s;
     for (int i = 0; i < size; i++)
       {

@@ -639,12 +639,18 @@ namespace cubmethod
       case DB_TYPE_MULTISET:
       case DB_TYPE_SEQUENCE:
       {
-	int ncol;
+	int ncol = 0;
 	deserializator.unpack_int (ncol);
+	/* each element starts with its type, an int; check before set_create () allocates for ncol elements */
+	if (!deserializator.check_count (ncol, OR_INT_SIZE))
+	  {
+	    db_make_null (v);
+	    break;
+	  }
 
 	DB_SET *set = set_create ((DB_TYPE) type, ncol);
 	DB_VALUE elem;
-	for (int i = 0; i < ncol; i++)
+	for (int i = 0; i < ncol && !deserializator.has_error (); i++)
 	  {
 	    unpack_value_interanl (deserializator, &elem);
 	    if (set_add_element (set, &elem) != NO_ERROR)
