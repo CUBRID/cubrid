@@ -7757,7 +7757,8 @@ qexec_gby_merge_free_parts (THREAD_ENTRY * thread_p, int n, QFILE_LIST_ID *** ro
  * ask for, and those are folded in turn -- the sub-partitions' lists are the only ones open besides the split's.
  * A sub-partition whose table reaches QEXEC_GBY_MERGE_SORT_FACTOR budgets is not folded: its rows and partial
  * entries go to to_sort_rows / to_sort_partials as they are, and the sort takes them with whatever else the merge
- * leaves it. */
+ * leaves it.  A partition holds the keys of a share of the hash, so the first table folded tells how much the lists
+ * fold: when min_fold is set and that table took fewer entries a group, the merge stops (fold_little). */
 typedef struct qexec_gby_merge_job QEXEC_GBY_MERGE_JOB;
 struct qexec_gby_merge_job
 {
@@ -7777,7 +7778,10 @@ struct qexec_gby_merge_job
   QFILE_LIST_ID *to_sort_partials;
   bool collapse;		/* the groups go to the sort collapsed (qexec_gby_merge_leaf_collapse ()), a worker's
 				 * too: a first tuple and the accumulators of the rest */
-  bool stop;			/* the leaf asks for no more partitions (the group count limit was reached) */
+  double min_fold;		/* the entries a group the first table must fold for the merge to go on (0: none) */
+  bool stop;			/* no more partitions: the leaf asks for none (the group count limit was reached), or
+				 * fold_little */
+  bool fold_little;		/* the first table folded fewer than min_fold entries a group: the merge is given up */
   bool split_again;		/* a partition was split a second time */
   int sorted_parts;		/* the sub-partitions left to the sort */
 };
@@ -7829,6 +7833,24 @@ qexec_gby_merge_n_parts (double bytes, UINT64 budget)
   return (n < 1) ? 1 : (n > QEXEC_GBY_MERGE_MAX_PARTS) ? QEXEC_GBY_MERGE_MAX_PARTS : (int) n;
 }
 
+/* a folded table, of n_read entries, out by job->leaf (); the first one dropped instead when it folded too little
+ * (job->min_fold) */
+static int
+qexec_gby_merge_leaf (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, INT64 n_read)
+{
+  if (job->min_fold > 0)
+    {
+      if ((double) n_read < job->min_fold * job->table->count)
+	{
+	  qexec_gby_mtable_rewind (thread_p, job->table);
+	  job->fold_little = job->stop = true;
+	  return NO_ERROR;
+	}
+      job->min_fold = 0;
+    }
+  return job->leaf (thread_p, job, job->table);
+}
+
 /* one partition (see above): rows[i] and partials[i], i < n_pieces, its pieces */
 static int
 qexec_gby_merge_partition (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, QFILE_LIST_ID ** rows,
@@ -7858,7 +7880,7 @@ qexec_gby_merge_partition (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, Q
 	}
       if (!over)
 	{
-	  return job->leaf (thread_p, job, job->table);
+	  return qexec_gby_merge_leaf (thread_p, job, n_read);
 	}
       /* the estimate missed: the table reached the budget after n_read of the entries */
       est = (double) job->table->bytes * ((double) n_entries / (double) MAX (n_read, (INT64) 1));
@@ -7904,7 +7926,7 @@ qexec_gby_merge_partition (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, Q
 	}
       else if (rc == NO_ERROR)
 	{
-	  rc = job->leaf (thread_p, job, job->table);
+	  rc = qexec_gby_merge_leaf (thread_p, job, n_read);
 	}
       /* the sub-partition is in the table or in the sort's lists now */
       qexec_gby_merge_free_list (thread_p, &sub_rows[q]);
@@ -8330,6 +8352,29 @@ qexec_gby_px_split_list (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_R
   return rc;
 }
 
+/* partition p merged by job from every worker's piece of it (rows, partials: the caller's arrays, n_workers each).
+ * Partition p is the caller's alone, folded or split by now: its pieces go at once rather than at the merge's end,
+ * so the round does not hold every partition's copy of the input to the last */
+static int
+qexec_gby_px_merge_part (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_MERGE_JOB * job, int p,
+			 QFILE_LIST_ID ** rows, QFILE_LIST_ID ** partials)
+{
+  int v, rc;
+
+  for (v = 0; v < px->n_workers; v++)
+    {
+      rows[v] = px->pieces[((size_t) v * px->n_parts + p) * 2];
+      partials[v] = px->pieces[((size_t) v * px->n_parts + p) * 2 + 1];
+    }
+  rc = qexec_gby_merge_partition (thread_p, job, rows, partials, px->n_workers);
+  for (v = 0; v < px->n_workers; v++)
+    {
+      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2]);
+      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2 + 1]);
+    }
+  return rc;
+}
+
 /* a worker's task: the split round (every worker reads the lists' pages into its pieces), or the merge round
  * (partitions until none is left, each from every worker's piece of it) */
 static void
@@ -8461,19 +8506,7 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
       out.temp_dbvals = temp_dbvals;
       while (rc == NO_ERROR && !px->failed.load () && (p = px->next_part.fetch_add (1)) < px->n_parts)
 	{
-	  for (v = 0; v < px->n_workers; v++)
-	    {
-	      piece_rows[v] = px->pieces[((size_t) v * px->n_parts + p) * 2];
-	      piece_partials[v] = px->pieces[((size_t) v * px->n_parts + p) * 2 + 1];
-	    }
-	  rc = qexec_gby_merge_partition (thread_p, &job, piece_rows, piece_partials, px->n_workers);
-	  /* partition p is this worker's alone in the round, folded or split by now: its pieces go at once rather than
-	   * at the merge's end, so the round does not hold every partition's copy of the input to the last */
-	  for (v = 0; v < px->n_workers; v++)
-	    {
-	      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2]);
-	      qexec_gby_merge_free_list (thread_p, &px->pieces[((size_t) v * px->n_parts + p) * 2 + 1]);
-	    }
+	  rc = qexec_gby_px_merge_part (thread_p, px, &job, p, piece_rows, piece_partials);
 	}
       if (out_rows != NULL)
 	{
@@ -8655,6 +8688,26 @@ qexec_gby_px_finish (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIS
   return rc;
 }
 
+/* the first partition merged by the leader between the workers' split and their merge, as the leader's own merge
+ * takes its first (qexec_gby_merge_partition ()): job->min_fold is checked on it, which a worker's job has none of.
+ * The workers merge the partitions after it */
+static int
+qexec_gby_px_merge_first (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_MERGE_JOB * job)
+{
+  QFILE_LIST_ID **rows;		/* the partition's pieces, one per worker: rows, then partials */
+  int rc;
+
+  rows = (QFILE_LIST_ID **) db_private_alloc (thread_p, 2 * px->n_workers * sizeof (QFILE_LIST_ID *));
+  if (rows == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  rc = qexec_gby_px_merge_part (thread_p, px, job, 0, rows, rows + px->n_workers);
+  db_private_free (thread_p, rows);
+  px->next_part.store (1);
+  return rc;
+}
+
 /* the leader's lists split and merged by up to n_workers workers (two rounds of tasks); *workers: how many ran
  * (0: none could be reserved, or the GROUP BY reads in a form a worker does not copy -- nothing was done).
  * job: the leader's -- its budget and estimate are the workers' too, and what the workers left to the sort is
@@ -8791,7 +8844,7 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   px->rows_sec = rows_sec;
   px->partials_sec = partials_sec;
 
-  for (round = 0; round < 2 && !px->failed.load (); round++)
+  for (round = 0; round < 2 && !px->failed.load () && rc == NO_ERROR && !job->fold_little; round++)
     {
       px->splitting = (round == 0);
       for (w = 0; w < n; w++)
@@ -8807,6 +8860,10 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
 	  // *INDENT-ON*
 	}
       mgr->wait_workers ();
+      if (round == 0 && job->min_fold > 0 && !px->failed.load ())
+	{
+	  rc = qexec_gby_px_merge_first (thread_p, px, job);
+	}
     }
   mgr->release_workers ();
   *workers = n;
@@ -8836,6 +8893,11 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   if (px->failed.load ())
     {
       rc = ER_FAILED;
+      goto end;
+    }
+  if (rc != NO_ERROR || job->fold_little)
+    {
+      /* the first partition failed, or folded too little: then the caller leaves the lists to the sort */
       goto end;
     }
   if (px->on_trace)
@@ -9271,6 +9333,13 @@ fold:
   job.leaf_arg = gbstate;
   if (!order_free)
     {
+      if (spill == NULL)
+	{
+	  /* the sort follows the merge here, so lists that fold little would pay for both, and a sampled estimate
+	   * falls far short on a list whose keys come back a few rows apart: the first table folded decides whether
+	   * the merge goes on.  A spill's partitions are the merge's already, and its estimate saw every row */
+	  job.min_fold = QEXEC_GBY_MERGE_MIN_FOLD;
+	}
       /* the collapsed groups go to the sort's lists from the first partition on */
       rc = qexec_gby_merge_job_sort_lists (thread_p, &job);
       if (rc != NO_ERROR)
@@ -9417,8 +9486,9 @@ fold:
 	  qexec_gby_merge_free_list (thread_p, &part_parts[p]);
 	}
     }
-  if (rc != NO_ERROR)
+  if (rc != NO_ERROR || job.fold_little)
     {
+      /* given up: the sort takes the lists, which the merge only read, as they are */
       goto end;
     }
 
