@@ -6814,8 +6814,7 @@ null_list:
 		      if (queryinfo_string_length == 0)
 			{
 			  /* the slow query was not logged; a buffer of size 0 must not be sent */
-			  free (queryinfo_string);
-			  queryinfo_string = NULL;
+			  free_and_init (queryinfo_string);
 			}
 		    }
 		}
@@ -10123,53 +10122,13 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
       goto reply_error;
     }
 
+  /* within the checked length, a scalar unpack cannot fail */
   ptr = or_unpack_int (ptr, &space_to_process);
-  if (ptr == NULL)
-    {
-      /* an array could not be allocated */
-      ASSERT_ERROR_AND_SET (success);
-      goto reply_error;
-    }
-
   ptr = or_unpack_int (ptr, &instance_lock_timeout);
-  if (ptr == NULL)
-    {
-      /* an array could not be allocated */
-      ASSERT_ERROR_AND_SET (success);
-      goto reply_error;
-    }
-
   ptr = or_unpack_int (ptr, &class_lock_timeout);
-  if (ptr == NULL)
-    {
-      /* an array could not be allocated */
-      ASSERT_ERROR_AND_SET (success);
-      goto reply_error;
-    }
-
   ptr = or_unpack_int (ptr, &delete_old_repr);
-  if (ptr == NULL)
-    {
-      /* an array could not be allocated */
-      ASSERT_ERROR_AND_SET (success);
-      goto reply_error;
-    }
-
   ptr = or_unpack_oid (ptr, &last_processed_class_oid);
-  if (ptr == NULL)
-    {
-      /* an array could not be allocated */
-      ASSERT_ERROR_AND_SET (success);
-      goto reply_error;
-    }
-
   ptr = or_unpack_oid (ptr, &last_processed_oid);
-  if (ptr == NULL)
-    {
-      /* an array could not be allocated */
-      ASSERT_ERROR_AND_SET (success);
-      goto reply_error;
-    }
 
   ptr = or_unpack_int_array (ptr, n_classes, &total_objects);
   if (ptr == NULL)
