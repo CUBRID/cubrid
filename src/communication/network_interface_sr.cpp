@@ -5914,6 +5914,7 @@ svector_index_lookup (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   OID class_oid;
   int attr_id = 0, metric = 0, dim = 0;
   uint64_t index_id = 0;
+  char *query_pred_json = NULL;
   int error = NO_ERROR;
   OR_ALIGNED_BUF (OR_INT_SIZE * 3 + OR_INT64_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
@@ -5922,8 +5923,12 @@ svector_index_lookup (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   ptr = or_unpack_oid (ptr, &class_oid);
   ptr = or_unpack_int (ptr, &attr_id);
   ptr = or_unpack_int (ptr, &metric);
+  if (ptr - request < reqlen)
+    {
+      ptr = or_unpack_string_nocopy (ptr, &query_pred_json);
+    }
 
-  error = xvector_index_lookup (thread_p, &class_oid, attr_id, metric, &index_id, &dim);
+  error = xvector_index_lookup (thread_p, &class_oid, attr_id, metric, query_pred_json, &index_id, &dim);
   if (error != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);

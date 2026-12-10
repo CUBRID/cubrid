@@ -281,7 +281,8 @@ extern int vector_index_build (const OID * class_oid, int attr_id, int dim, int 
 			       int quantization, uint64_t index_id, const char *index_name, const char *meta_table,
 			       const char *graph_table);
 extern int vector_index_drop (const char *index_name, uint64_t index_id);
-extern int vector_index_lookup (const OID * class_oid, int attr_id, int metric, uint64_t * out_index_id, int *out_dim);
+extern int vector_index_lookup (const OID * class_oid, int attr_id, int metric, const char *query_pred_json,
+				uint64_t * out_index_id, int *out_dim);
 extern int qfile_get_list_file_page (QUERY_ID query_id, VOLID volid, PAGEID pageid, char *buffer, int *buffer_size);
 extern int qmgr_prepare_query (struct compile_context *context, xasl_stream * stream);
 

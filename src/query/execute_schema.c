@@ -3591,6 +3591,59 @@ vector_exec_local_ddl_or_dml (const char *sql)
   return (err < 0) ? err : NO_ERROR;
 }
 
+static void
+vec_escape_sql_str (const char *src, char *dst, size_t dst_sz)
+{
+  size_t out = 0;
+  if (dst == NULL || dst_sz == 0)
+    {
+      return;
+    }
+  if (src == NULL)
+    {
+      dst[0] = '\0';
+      return;
+    }
+  for (size_t i = 0; src[i] != '\0' && out + 2 < dst_sz; ++i)
+    {
+      if (src[i] == '\'')
+	{
+	  if (out + 3 >= dst_sz)
+	    {
+	      break;
+	    }
+	  dst[out++] = '\'';
+	  dst[out++] = '\'';
+	}
+      else
+	{
+	  dst[out++] = src[i];
+	}
+    }
+  dst[out] = '\0';
+}
+
+static int
+ensure_vector_index_ext_catalog (void)
+{
+  char sql_buf[1024];
+  if (db_find_class ("_cub_vector_index_ext") != NULL)
+    {
+      return NO_ERROR;
+    }
+  er_clear ();
+  snprintf (sql_buf, sizeof (sql_buf),
+	    "CREATE TABLE _cub_vector_index_ext ("
+	    "index_id BIGINT PRIMARY KEY, "
+	    "index_type INT DEFAULT 0, "
+	    "parent_index_id BIGINT DEFAULT 0, "
+	    "is_partition_parent SMALLINT DEFAULT 0, "
+	    "filter_sql VARCHAR(4096), "
+	    "filter_spec_json VARCHAR(4096), "
+	    "ext_options_json VARCHAR(2048))");
+  return vector_exec_local_ddl_or_dml (sql_buf);
+}
+
 static int
 do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_OBJECT * obj)
 {
@@ -3614,9 +3667,17 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
   uint64_t index_id = 0;
   char meta_table[128];
   char graph_table[128];
-  char sql_buf[2048];
+  char sql_buf[12288];
+  char filter_json[4096];
+  char filter_sql[4096];
+  char filter_err[256];
+  bool has_filter = false;
   OID *cls_oid = NULL;
   int err = NO_ERROR;
+
+  filter_json[0] = '\0';
+  filter_sql[0] = '\0';
+  filter_err[0] = '\0';
 
   if (au_fetch_class (obj, &smclass, AU_FETCH_READ, AU_ALTER) != NO_ERROR || smclass == NULL)
     {
@@ -3640,6 +3701,21 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
       return ER_VECTOR_INVALID_VALUE;
+    }
+
+  /* WP-14: Validate & serialize optional partial vector index WHERE predicate. */
+  if (statement->info.index.where != NULL)
+    {
+      err = pt_vector_filter_to_json (parser, statement->info.index.where, smclass, true,
+				      filter_json, sizeof (filter_json), filter_sql, sizeof (filter_sql),
+				      filter_err, sizeof (filter_err));
+      if (err != NO_ERROR || filter_json[0] == '\0')
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_PARTIAL_PRED_INVALID, 1,
+		  filter_err[0] != '\0' ? filter_err : "unsupported WHERE predicate");
+	  return ER_VECTOR_PARTIAL_PRED_INVALID;
+	}
+      has_filter = true;
     }
 
   /* Parse optional WITH (type=..., metric=..., m=..., ef_construction=..., quantization=..., storage=...) options. */
@@ -3883,6 +3959,41 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
       return err;
     }
 
+  /* WP-14/WP-17: Persist extended catalog metadata (filter predicate / index_type) when needed. */
+  if (has_filter || is_sparse_index)
+    {
+      char esc_sql[4096];
+      char esc_json[4096];
+      err = ensure_vector_index_ext_catalog ();
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      vec_escape_sql_str (filter_sql, esc_sql, sizeof (esc_sql));
+      vec_escape_sql_str (filter_json, esc_json, sizeof (esc_json));
+      if (has_filter)
+	{
+	  snprintf (sql_buf, sizeof (sql_buf),
+		    "INSERT INTO _cub_vector_index_ext "
+		    "(index_id, index_type, parent_index_id, is_partition_parent, filter_sql, filter_spec_json, ext_options_json) "
+		    "VALUES (%lld, %d, 0, 0, '%s', '%s', NULL)",
+		    (long long) index_id, is_sparse_index ? 1 : 0, esc_sql, esc_json);
+	}
+      else
+	{
+	  snprintf (sql_buf, sizeof (sql_buf),
+		    "INSERT INTO _cub_vector_index_ext "
+		    "(index_id, index_type, parent_index_id, is_partition_parent, filter_sql, filter_spec_json, ext_options_json) "
+		    "VALUES (%lld, %d, 0, 0, NULL, NULL, NULL)",
+		    (long long) index_id, is_sparse_index ? 1 : 0);
+	}
+      err = vector_exec_local_ddl_or_dml (sql_buf);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+    }
+
   /* Build HNSW graph on server from parent heap & warm VectorGraphCache. */
   err = vector_index_build (cls_oid, (int) att->id, dim, metric, m, ef_construction, packed_quant,
 			    index_id, index_name, meta_table, graph_table);
@@ -3988,6 +4099,20 @@ do_drop_vector_index_by_query (const char *where_clause)
 	{
 	  return err;
 	}
+      if (db_find_class ("_cub_vector_index_ext") != NULL)
+	{
+	  snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM _cub_vector_index_ext WHERE index_id = %lld",
+		    items[i].index_id);
+	  err = vector_exec_local_ddl_or_dml (sql_buf);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	}
+      else
+	{
+	  er_clear ();
+	}
     }
 
   return NO_ERROR;
@@ -4011,7 +4136,8 @@ do_drop_class_vector_indexes (const char *class_name)
 {
   char where_buf[512];
   if (class_name == NULL || strncmp (class_name, "__cub_vec_", 10) == 0
-      || strcmp (class_name, "_cub_vector_indexes") == 0)
+      || strcmp (class_name, "_cub_vector_indexes") == 0
+      || strcmp (class_name, "_cub_vector_index_ext") == 0)
     {
       return NO_ERROR;
     }
@@ -4108,7 +4234,8 @@ do_truncate_class_vector_indexes (const char *class_name)
   int n_items = 0;
 
   if (class_name == NULL || strncmp (class_name, "__cub_vec_", 10) == 0
-      || strcmp (class_name, "_cub_vector_indexes") == 0)
+      || strcmp (class_name, "_cub_vector_indexes") == 0
+      || strcmp (class_name, "_cub_vector_index_ext") == 0)
     {
       return NO_ERROR;
     }

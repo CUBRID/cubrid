@@ -3242,7 +3242,7 @@ create_stmt
 			$$ = qc;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
-	| CREATE VECTOR INDEX identifier ON_ only_class_name index_column_name_list opt_vector_index_with_clause
+	| CREATE VECTOR INDEX identifier ON_ only_class_name index_column_name_list opt_where_clause opt_vector_index_with_clause
 		{{
 			PT_NODE *node = parser_new_node (this_parser, PT_CREATE_INDEX);
 			PT_NODE *ocs = parser_new_node (this_parser, PT_SPEC);
@@ -3261,7 +3261,8 @@ create_stmt
 				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
 			      }
 			    node->info.index.column_names = $7;
-			    node->info.index.vector_options = $8;
+			    node->info.index.where = $8;
+			    node->info.index.vector_options = $9;
 			  }
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)

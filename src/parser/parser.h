@@ -799,6 +799,9 @@ extern "C"
   extern bool pt_dblink_odku_value_is_bound (PT_NODE * value);
   extern bool pt_dblink_dml_is_remote_only_expr (PT_NODE * expr);
   extern PT_NODE *pt_count_name_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+  extern int pt_vector_filter_to_json (PARSER_CONTEXT * parser, const PT_NODE * where, SM_CLASS * smclass,
+				       bool strict_mode, char *json_buf, size_t json_sz, char *sql_buf,
+				       size_t sql_sz, char *err_msg, size_t err_sz);
 #ifdef __cplusplus
 }
 #endif

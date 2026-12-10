@@ -21676,7 +21676,9 @@ pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PL
       return;
     }
 
-  /* Resolve vector column ATTR_ID on target class. */
+  /* Resolve vector column ATTR_ID on target class and serialize query WHERE for partial vector index matching. */
+  char query_pred_json[4096];
+  query_pred_json[0] = '\0';
   {
     DB_OBJECT *cls_mop = col_node->info.name.db_object;
     SM_CLASS *smclass = NULL;
@@ -21702,10 +21704,17 @@ pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PL
 	return;
       }
     attr_id = att->id;
+
+    if (select_node->info.query.q.select.where != NULL)
+      {
+	(void) pt_vector_filter_to_json (parser, select_node->info.query.q.select.where, smclass, false,
+					 query_pred_json, sizeof (query_pred_json), NULL, 0, NULL, 0);
+      }
   }
 
-  /* Lookup matching server-side vector index for (cls_oid, attr_id, metric). */
-  if (vector_index_lookup (&ACCESS_SPEC_CLS_OID (spec), (int) attr_id, metric, &index_id, &dim) != NO_ERROR
+  /* Lookup matching server-side vector index (preferring implied partial index over full index). */
+  if (vector_index_lookup (&ACCESS_SPEC_CLS_OID (spec), (int) attr_id, metric,
+			   query_pred_json[0] != '\0' ? query_pred_json : NULL, &index_id, &dim) != NO_ERROR
       || index_id == 0)
     {
       return;			/* Mode C: no vector index -> keep SIMD sequential/parallel heap scan */

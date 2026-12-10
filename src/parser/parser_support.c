@@ -16268,3 +16268,925 @@ pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement)
       parser->custom_print = save_custom;
     }
 }
+
+/* ============================================================================
+ * WP-14: Partial Vector Index Predicate Validator & Compact JSON Serializer
+ * ============================================================================ */
+
+typedef struct vec_jbuf
+{
+  char *buf;
+  size_t cap;
+  size_t len;
+  bool overflow;
+} VEC_JBUF;
+
+static void
+vec_jbuf_append_raw (VEC_JBUF * jb, const char *s, size_t n)
+{
+  if (jb->overflow || s == NULL)
+    {
+      return;
+    }
+  if (jb->len + n >= jb->cap)
+    {
+      jb->overflow = true;
+      return;
+    }
+  memcpy (jb->buf + jb->len, s, n);
+  jb->len += n;
+  jb->buf[jb->len] = '\0';
+}
+
+static void
+vec_jbuf_append_str (VEC_JBUF * jb, const char *s)
+{
+  if (s != NULL)
+    {
+      vec_jbuf_append_raw (jb, s, strlen (s));
+    }
+}
+
+static void
+vec_jbuf_append_json_str (VEC_JBUF * jb, const char *s, size_t n)
+{
+  size_t i;
+  vec_jbuf_append_raw (jb, "\"", 1);
+  for (i = 0; i < n; ++i)
+    {
+      unsigned char c = (unsigned char) s[i];
+      if (c == '"')
+	{
+	  vec_jbuf_append_raw (jb, "\\\"", 2);
+	}
+      else if (c == '\\')
+	{
+	  vec_jbuf_append_raw (jb, "\\\\", 2);
+	}
+      else if (c == '\n')
+	{
+	  vec_jbuf_append_raw (jb, "\\n", 2);
+	}
+      else if (c == '\r')
+	{
+	  vec_jbuf_append_raw (jb, "\\r", 2);
+	}
+      else if (c == '\t')
+	{
+	  vec_jbuf_append_raw (jb, "\\t", 2);
+	}
+      else if (c >= 0x20)
+	{
+	  char ch = (char) c;
+	  vec_jbuf_append_raw (jb, &ch, 1);
+	}
+    }
+  vec_jbuf_append_raw (jb, "\"", 1);
+}
+
+static const PT_NODE *
+vec_unwrap_cast (const PT_NODE * n)
+{
+  while (n != NULL && n->node_type == PT_EXPR && n->info.expr.op == PT_CAST)
+    {
+      n = n->info.expr.arg1;
+    }
+  return n;
+}
+
+static bool
+vec_extract_col (const PT_NODE * n, SM_CLASS * smclass, ATTR_ID * out_aid, const char **out_name)
+{
+  SM_ATTRIBUTE *att = NULL;
+  const char *cname = NULL;
+
+  n = vec_unwrap_cast (n);
+  if (n == NULL || n->node_type != PT_NAME)
+    {
+      return false;
+    }
+  cname = n->info.name.original;
+  if (cname == NULL || cname[0] == '\0')
+    {
+      return false;
+    }
+  if (smclass != NULL)
+    {
+      att = classobj_find_attribute (smclass, cname, 0);
+      if (att == NULL)
+	{
+	  return false;
+	}
+      *out_aid = att->id;
+      *out_name = att->header.name;
+      return true;
+    }
+  *out_aid = -1;
+  *out_name = cname;
+  return true;
+}
+
+static bool
+vec_emit_dbval_literal (const DB_VALUE * val, bool neg, VEC_JBUF * jb, bool wrap_obj)
+{
+  char num_buf[64];
+  if (val == NULL)
+    {
+      return false;
+    }
+  if (wrap_obj)
+    {
+      vec_jbuf_append_str (jb, "{");
+    }
+  if (DB_IS_NULL (val))
+    {
+      vec_jbuf_append_str (jb, "\"t\":\"n\",\"v\":null");
+    }
+  else
+    {
+      switch (DB_VALUE_TYPE (val))
+	{
+	case DB_TYPE_SHORT:
+	  {
+	    long long v = (long long) db_get_short (val);
+	    if (neg)
+	      v = -v;
+	    snprintf (num_buf, sizeof (num_buf), "\"t\":\"i\",\"v\":%lld", v);
+	    vec_jbuf_append_str (jb, num_buf);
+	    break;
+	  }
+	case DB_TYPE_INTEGER:
+	  {
+	    long long v = (long long) db_get_int (val);
+	    if (neg)
+	      v = -v;
+	    snprintf (num_buf, sizeof (num_buf), "\"t\":\"i\",\"v\":%lld", v);
+	    vec_jbuf_append_str (jb, num_buf);
+	    break;
+	  }
+	case DB_TYPE_BIGINT:
+	  {
+	    long long v = (long long) db_get_bigint (val);
+	    if (neg)
+	      v = -v;
+	    snprintf (num_buf, sizeof (num_buf), "\"t\":\"i\",\"v\":%lld", v);
+	    vec_jbuf_append_str (jb, num_buf);
+	    break;
+	  }
+	case DB_TYPE_FLOAT:
+	  {
+	    double v = (double) db_get_float (val);
+	    if (neg)
+	      v = -v;
+	    snprintf (num_buf, sizeof (num_buf), "\"t\":\"d\",\"v\":%.17g", v);
+	    vec_jbuf_append_str (jb, num_buf);
+	    break;
+	  }
+	case DB_TYPE_DOUBLE:
+	  {
+	    double v = db_get_double (val);
+	    if (neg)
+	      v = -v;
+	    snprintf (num_buf, sizeof (num_buf), "\"t\":\"d\",\"v\":%.17g", v);
+	    vec_jbuf_append_str (jb, num_buf);
+	    break;
+	  }
+	case DB_TYPE_NUMERIC:
+	  {
+	    DB_VALUE cast_v;
+	    db_make_null (&cast_v);
+	    if (tp_value_cast (val, &cast_v, &tp_Double_domain, false) != DOMAIN_COMPATIBLE || DB_IS_NULL (&cast_v))
+	      {
+		pr_clear_value (&cast_v);
+		return false;
+	      }
+	    double v = db_get_double (&cast_v);
+	    pr_clear_value (&cast_v);
+	    if (neg)
+	      v = -v;
+	    snprintf (num_buf, sizeof (num_buf), "\"t\":\"d\",\"v\":%.17g", v);
+	    vec_jbuf_append_str (jb, num_buf);
+	    break;
+	  }
+	case DB_TYPE_CHAR:
+	case DB_TYPE_VARCHAR:
+	  {
+	    if (neg)
+	      {
+		return false;
+	      }
+	    const char *s = db_get_string (val);
+	    int sz = db_get_string_size (val);
+	    if (s == NULL || sz < 0)
+	      {
+		return false;
+	      }
+	    if (DB_VALUE_TYPE (val) == DB_TYPE_CHAR)
+	      {
+		while (sz > 0 && s[sz - 1] == ' ')
+		  {
+		    --sz;
+		  }
+	      }
+	    vec_jbuf_append_str (jb, "\"t\":\"s\",\"v\":");
+	    vec_jbuf_append_json_str (jb, s, (size_t) sz);
+	    break;
+	  }
+	default:
+	  return false;
+	}
+    }
+  if (wrap_obj)
+    {
+      vec_jbuf_append_str (jb, "}");
+    }
+  return !jb->overflow;
+}
+
+static bool
+vec_emit_literal_fields (PARSER_CONTEXT * parser, const PT_NODE * n, bool strict_mode, VEC_JBUF * jb, bool wrap_obj)
+{
+  bool neg = false;
+  char num_buf[64];
+
+  n = vec_unwrap_cast (n);
+  if (n == NULL)
+    {
+      return false;
+    }
+  if (n->node_type == PT_EXPR && n->info.expr.op == PT_UNARY_MINUS)
+    {
+      neg = true;
+      n = vec_unwrap_cast (n->info.expr.arg1);
+      if (n == NULL)
+	{
+	  return false;
+	}
+    }
+  if (!strict_mode && n->node_type == PT_HOST_VAR && parser != NULL && parser->host_variables != NULL)
+    {
+      /* Safely resolve auto-parameterized SQL literals (index >= host_var_count).
+       * Never peek user-bound '?' parameters so prepared plans stay safe across re-executions. */
+      int idx = n->info.host_var.index;
+      if (idx >= parser->host_var_count && idx < parser->host_var_count + parser->auto_param_count)
+	{
+	  return vec_emit_dbval_literal (&parser->host_variables[idx], neg, jb, wrap_obj);
+	}
+      return false;
+    }
+  if (n->node_type != PT_VALUE)
+    {
+      return false;
+    }
+
+  if (wrap_obj)
+    {
+      vec_jbuf_append_str (jb, "{");
+    }
+
+  switch (n->type_enum)
+    {
+    case PT_TYPE_NULL:
+      vec_jbuf_append_str (jb, "\"t\":\"n\",\"v\":null");
+      break;
+    case PT_TYPE_INTEGER:
+    case PT_TYPE_SMALLINT:
+      {
+	long long v = (long long) n->info.value.data_value.i;
+	if (neg)
+	  {
+	    v = -v;
+	  }
+	snprintf (num_buf, sizeof (num_buf), "\"t\":\"i\",\"v\":%lld", v);
+	vec_jbuf_append_str (jb, num_buf);
+	break;
+      }
+    case PT_TYPE_BIGINT:
+      {
+	long long v = (long long) n->info.value.data_value.bigint;
+	if (neg)
+	  {
+	    v = -v;
+	  }
+	snprintf (num_buf, sizeof (num_buf), "\"t\":\"i\",\"v\":%lld", v);
+	vec_jbuf_append_str (jb, num_buf);
+	break;
+      }
+    case PT_TYPE_FLOAT:
+      {
+	double v = (double) n->info.value.data_value.f;
+	if (neg)
+	  {
+	    v = -v;
+	  }
+	snprintf (num_buf, sizeof (num_buf), "\"t\":\"d\",\"v\":%.17g", v);
+	vec_jbuf_append_str (jb, num_buf);
+	break;
+      }
+    case PT_TYPE_DOUBLE:
+      {
+	double v = n->info.value.data_value.d;
+	if (neg)
+	  {
+	    v = -v;
+	  }
+	snprintf (num_buf, sizeof (num_buf), "\"t\":\"d\",\"v\":%.17g", v);
+	vec_jbuf_append_str (jb, num_buf);
+	break;
+      }
+    case PT_TYPE_NUMERIC:
+      {
+	if (n->info.value.data_value.str == NULL)
+	  {
+	    return false;
+	  }
+	double v = strtod ((const char *) n->info.value.data_value.str->bytes, NULL);
+	if (neg)
+	  {
+	    v = -v;
+	  }
+	snprintf (num_buf, sizeof (num_buf), "\"t\":\"d\",\"v\":%.17g", v);
+	vec_jbuf_append_str (jb, num_buf);
+	break;
+      }
+    case PT_TYPE_LOGICAL:
+      {
+	bool b = (n->info.value.data_value.i != 0);
+	vec_jbuf_append_str (jb, b ? "\"t\":\"b\",\"v\":true" : "\"t\":\"b\",\"v\":false");
+	break;
+      }
+    case PT_TYPE_CHAR:
+    case PT_TYPE_VARCHAR:
+      {
+	if (neg || n->info.value.data_value.str == NULL)
+	  {
+	    return false;
+	  }
+	vec_jbuf_append_str (jb, "\"t\":\"s\",\"v\":");
+	vec_jbuf_append_json_str (jb, (const char *) n->info.value.data_value.str->bytes,
+				  (size_t) n->info.value.data_value.str->length);
+	break;
+      }
+    default:
+      return false;
+    }
+
+  if (wrap_obj)
+    {
+      vec_jbuf_append_str (jb, "}");
+    }
+  return !jb->overflow;
+}
+
+static bool
+vec_emit_cmp (PARSER_CONTEXT * parser, const char *op_name, ATTR_ID aid, const char *col_name, const PT_NODE * lit,
+	      bool strict_mode, VEC_JBUF * jb)
+{
+  char hdr[128];
+  snprintf (hdr, sizeof (hdr), "{\"op\":\"%s\",\"aid\":%d,\"col\":", op_name, (int) aid);
+  vec_jbuf_append_str (jb, hdr);
+  vec_jbuf_append_json_str (jb, col_name, strlen (col_name));
+  vec_jbuf_append_str (jb, ",");
+  if (!vec_emit_literal_fields (parser, lit, strict_mode, jb, false))
+    {
+      return false;
+    }
+  vec_jbuf_append_str (jb, "}");
+  return !jb->overflow;
+}
+
+static const char *
+vec_flip_cmp_op (const char *op)
+{
+  if (strcmp (op, "LT") == 0)
+    return "GT";
+  if (strcmp (op, "LE") == 0)
+    return "GE";
+  if (strcmp (op, "GT") == 0)
+    return "LT";
+  if (strcmp (op, "GE") == 0)
+    return "LE";
+  return op;
+}
+
+static bool vec_serialize_expr (PARSER_CONTEXT * parser, const PT_NODE * node, SM_CLASS * smclass,
+				bool strict_mode, VEC_JBUF * jb, char *err_msg, size_t err_sz);
+
+static bool
+vec_serialize_or_chain (PARSER_CONTEXT * parser, const PT_NODE * node, SM_CLASS * smclass, bool strict_mode,
+			VEC_JBUF * jb, char *err_msg, size_t err_sz)
+{
+  if (node == NULL)
+    {
+      return false;
+    }
+  if (node->or_next == NULL)
+    {
+      return vec_serialize_expr (parser, node, smclass, strict_mode, jb, err_msg, err_sz);
+    }
+  vec_jbuf_append_str (jb, "{\"op\":\"OR\",\"ch\":[");
+  const PT_NODE *cur = node;
+  bool first = true;
+  while (cur != NULL)
+    {
+      if (!first)
+	{
+	  vec_jbuf_append_str (jb, ",");
+	}
+      if (!vec_serialize_expr (parser, cur, smclass, strict_mode, jb, err_msg, err_sz))
+	{
+	  return false;
+	}
+      first = false;
+      cur = cur->or_next;
+    }
+  vec_jbuf_append_str (jb, "]}");
+  return !jb->overflow;
+}
+
+static bool
+vec_serialize_expr (PARSER_CONTEXT * parser, const PT_NODE * node, SM_CLASS * smclass, bool strict_mode,
+		    VEC_JBUF * jb, char *err_msg, size_t err_sz)
+{
+  if (node == NULL)
+    {
+      return false;
+    }
+  if (node->node_type == PT_SELECT)
+    {
+      if (strict_mode && err_msg != NULL && err_sz > 0)
+	{
+	  snprintf (err_msg, err_sz, "subqueries are not allowed in partial vector index WHERE");
+	}
+      return false;
+    }
+  if (node->node_type == PT_FUNCTION)
+    {
+      if (strict_mode && err_msg != NULL && err_sz > 0)
+	{
+	  snprintf (err_msg, err_sz, "functions are not allowed in partial vector index WHERE");
+	}
+      return false;
+    }
+  if (node->node_type != PT_EXPR)
+    {
+      if (strict_mode && err_msg != NULL && err_sz > 0)
+	{
+	  snprintf (err_msg, err_sz, "unsupported expression in partial vector index WHERE");
+	}
+      return false;
+    }
+
+  PT_OP_TYPE op = node->info.expr.op;
+  const PT_NODE *a1 = node->info.expr.arg1;
+  const PT_NODE *a2 = node->info.expr.arg2;
+
+  if (op == PT_AND)
+    {
+      vec_jbuf_append_str (jb, "{\"op\":\"AND\",\"ch\":[");
+      if (!vec_serialize_or_chain (parser, a1, smclass, strict_mode, jb, err_msg, err_sz))
+	{
+	  return false;
+	}
+      vec_jbuf_append_str (jb, ",");
+      if (!vec_serialize_or_chain (parser, a2, smclass, strict_mode, jb, err_msg, err_sz))
+	{
+	  return false;
+	}
+      vec_jbuf_append_str (jb, "]}");
+      return !jb->overflow;
+    }
+  if (op == PT_OR)
+    {
+      vec_jbuf_append_str (jb, "{\"op\":\"OR\",\"ch\":[");
+      if (!vec_serialize_or_chain (parser, a1, smclass, strict_mode, jb, err_msg, err_sz))
+	{
+	  return false;
+	}
+      vec_jbuf_append_str (jb, ",");
+      if (!vec_serialize_or_chain (parser, a2, smclass, strict_mode, jb, err_msg, err_sz))
+	{
+	  return false;
+	}
+      vec_jbuf_append_str (jb, "]}");
+      return !jb->overflow;
+    }
+  if (op == PT_NOT)
+    {
+      vec_jbuf_append_str (jb, "{\"op\":\"NOT\",\"ch\":[");
+      if (!vec_serialize_or_chain (parser, a1, smclass, strict_mode, jb, err_msg, err_sz))
+	{
+	  return false;
+	}
+      vec_jbuf_append_str (jb, "]}");
+      return !jb->overflow;
+    }
+  if (op == PT_IS_NULL || op == PT_IS_NOT_NULL)
+    {
+      ATTR_ID aid = -1;
+      const char *cname = NULL;
+      char hdr[128];
+      if (!vec_extract_col (a1, smclass, &aid, &cname))
+	{
+	  if (strict_mode && err_msg != NULL && err_sz > 0)
+	    {
+	      snprintf (err_msg, err_sz, "IS [NOT] NULL requires a column of the indexed table");
+	    }
+	  return false;
+	}
+      snprintf (hdr, sizeof (hdr), "{\"op\":\"%s\",\"aid\":%d,\"col\":",
+		(op == PT_IS_NULL) ? "IS_NULL" : "IS_NOT_NULL", (int) aid);
+      vec_jbuf_append_str (jb, hdr);
+      vec_jbuf_append_json_str (jb, cname, strlen (cname));
+      vec_jbuf_append_str (jb, "}");
+      return !jb->overflow;
+    }
+  if (op == PT_EQ || op == PT_NE || op == PT_LT || op == PT_LE || op == PT_GT || op == PT_GE)
+    {
+      const char *op_str = (op == PT_EQ) ? "EQ"
+	: (op == PT_NE) ? "NE"
+	: (op == PT_LT) ? "LT" : (op == PT_LE) ? "LE" : (op == PT_GT) ? "GT" : "GE";
+      ATTR_ID aid = -1;
+      const char *cname = NULL;
+      if (vec_extract_col (a1, smclass, &aid, &cname))
+	{
+	  if (!vec_emit_cmp (parser, op_str, aid, cname, a2, strict_mode, jb))
+	    {
+	      if (strict_mode && err_msg != NULL && err_sz > 0)
+		{
+		  snprintf (err_msg, err_sz, "comparison RHS must be a constant literal");
+		}
+	      return false;
+	    }
+	  return true;
+	}
+      if (vec_extract_col (a2, smclass, &aid, &cname))
+	{
+	  if (!vec_emit_cmp (parser, vec_flip_cmp_op (op_str), aid, cname, a1, strict_mode, jb))
+	    {
+	      if (strict_mode && err_msg != NULL && err_sz > 0)
+		{
+		  snprintf (err_msg, err_sz, "comparison LHS must be a constant literal");
+		}
+	      return false;
+	    }
+	  return true;
+	}
+      if (strict_mode && err_msg != NULL && err_sz > 0)
+	{
+	  snprintf (err_msg, err_sz, "comparison must reference a single table column and a constant literal");
+	}
+      return false;
+    }
+  if (op == PT_BETWEEN || op == PT_NOT_BETWEEN)
+    {
+      ATTR_ID aid = -1;
+      const char *cname = NULL;
+      if (!vec_extract_col (a1, smclass, &aid, &cname) || a2 == NULL || a2->node_type != PT_EXPR
+	  || a2->info.expr.op != PT_BETWEEN_AND)
+	{
+	  if (strict_mode && err_msg != NULL && err_sz > 0)
+	    {
+	      snprintf (err_msg, err_sz, "invalid BETWEEN expression in partial vector index WHERE");
+	    }
+	  return false;
+	}
+      if (op == PT_NOT_BETWEEN)
+	{
+	  vec_jbuf_append_str (jb, "{\"op\":\"NOT\",\"ch\":[");
+	}
+      vec_jbuf_append_str (jb, "{\"op\":\"AND\",\"ch\":[");
+      if (!vec_emit_cmp (parser, "GE", aid, cname, a2->info.expr.arg1, strict_mode, jb))
+	{
+	  return false;
+	}
+      vec_jbuf_append_str (jb, ",");
+      if (!vec_emit_cmp (parser, "LE", aid, cname, a2->info.expr.arg2, strict_mode, jb))
+	{
+	  return false;
+	}
+      vec_jbuf_append_str (jb, "]}");
+      if (op == PT_NOT_BETWEEN)
+	{
+	  vec_jbuf_append_str (jb, "]}");
+	}
+      return !jb->overflow;
+    }
+  if (op == PT_IS_IN || op == PT_IS_NOT_IN)
+    {
+      ATTR_ID aid = -1;
+      const char *cname = NULL;
+      const PT_NODE *elem = NULL;
+      char hdr[128];
+      if (!vec_extract_col (a1, smclass, &aid, &cname) || a2 == NULL)
+	{
+	  if (strict_mode && err_msg != NULL && err_sz > 0)
+	    {
+	      snprintf (err_msg, err_sz, "IN predicate must compare a table column to a constant list");
+	    }
+	  return false;
+	}
+      if (a2->node_type == PT_VALUE && PT_IS_COLLECTION_TYPE (a2->type_enum))
+	{
+	  elem = a2->info.value.data_value.set;
+	}
+      else
+	{
+	  elem = a2;
+	}
+      if (elem == NULL || elem->node_type == PT_SELECT)
+	{
+	  if (strict_mode && err_msg != NULL && err_sz > 0)
+	    {
+	      snprintf (err_msg, err_sz, "IN subquery is not allowed in partial vector index WHERE");
+	    }
+	  return false;
+	}
+      snprintf (hdr, sizeof (hdr), "{\"op\":\"%s\",\"aid\":%d,\"col\":",
+		(op == PT_IS_IN) ? "IN" : "NOT_IN", (int) aid);
+      vec_jbuf_append_str (jb, hdr);
+      vec_jbuf_append_json_str (jb, cname, strlen (cname));
+      vec_jbuf_append_str (jb, ",\"vals\":[");
+      bool first = true;
+      for (; elem != NULL; elem = elem->next)
+	{
+	  if (!first)
+	    {
+	      vec_jbuf_append_str (jb, ",");
+	    }
+	  if (!vec_emit_literal_fields (parser, elem, strict_mode, jb, true))
+	    {
+	      if (strict_mode && err_msg != NULL && err_sz > 0)
+		{
+		  snprintf (err_msg, err_sz, "IN list elements must be constant literals");
+		}
+	      return false;
+	    }
+	  first = false;
+	}
+      vec_jbuf_append_str (jb, "]}");
+      return !jb->overflow;
+    }
+  if (op == PT_RANGE)
+    {
+      ATTR_ID aid = -1;
+      const char *cname = NULL;
+      const PT_NODE *r = a2;
+      int n_branches = 0;
+      bool all_eq = true;
+      if (!vec_extract_col (a1, smclass, &aid, &cname) || r == NULL)
+	{
+	  return false;
+	}
+      for (const PT_NODE *t = r; t != NULL; t = t->or_next)
+	{
+	  if (t->node_type != PT_EXPR)
+	    {
+	      return false;
+	    }
+	  if (t->info.expr.op != PT_BETWEEN_EQ_NA)
+	    {
+	      all_eq = false;
+	    }
+	  ++n_branches;
+	}
+      if (n_branches == 0)
+	{
+	  return false;
+	}
+      if (all_eq && n_branches > 1)
+	{
+	  char hdr[128];
+	  snprintf (hdr, sizeof (hdr), "{\"op\":\"IN\",\"aid\":%d,\"col\":", (int) aid);
+	  vec_jbuf_append_str (jb, hdr);
+	  vec_jbuf_append_json_str (jb, cname, strlen (cname));
+	  vec_jbuf_append_str (jb, ",\"vals\":[");
+	  bool first = true;
+	  for (const PT_NODE *t = r; t != NULL; t = t->or_next)
+	    {
+	      if (!first)
+		{
+		  vec_jbuf_append_str (jb, ",");
+		}
+	      if (!vec_emit_literal_fields (parser, t->info.expr.arg1, strict_mode, jb, true))
+		{
+		  return false;
+		}
+	      first = false;
+	    }
+	  vec_jbuf_append_str (jb, "]}");
+	  return !jb->overflow;
+	}
+      if (n_branches > 1)
+	{
+	  vec_jbuf_append_str (jb, "{\"op\":\"OR\",\"ch\":[");
+	}
+      bool first = true;
+      for (const PT_NODE *t = r; t != NULL; t = t->or_next)
+	{
+	  const char *op1 = NULL;
+	  const char *op2 = NULL;
+	  switch (t->info.expr.op)
+	    {
+	    case PT_BETWEEN_AND:
+	    case PT_BETWEEN_GE_LE:
+	      op1 = "GE";
+	      op2 = "LE";
+	      break;
+	    case PT_BETWEEN_GE_LT:
+	      op1 = "GE";
+	      op2 = "LT";
+	      break;
+	    case PT_BETWEEN_GT_LE:
+	      op1 = "GT";
+	      op2 = "LE";
+	      break;
+	    case PT_BETWEEN_GT_LT:
+	      op1 = "GT";
+	      op2 = "LT";
+	      break;
+	    case PT_BETWEEN_EQ_NA:
+	      op1 = "EQ";
+	      break;
+	    case PT_BETWEEN_INF_LE:
+	      op1 = "LE";
+	      break;
+	    case PT_BETWEEN_INF_LT:
+	      op1 = "LT";
+	      break;
+	    case PT_BETWEEN_GE_INF:
+	      op1 = "GE";
+	      break;
+	    case PT_BETWEEN_GT_INF:
+	      op1 = "GT";
+	      break;
+	    default:
+	      return false;
+	    }
+	  if (!first)
+	    {
+	      vec_jbuf_append_str (jb, ",");
+	    }
+	  if (op1 != NULL && op2 != NULL)
+	    {
+	      vec_jbuf_append_str (jb, "{\"op\":\"AND\",\"ch\":[");
+	      if (!vec_emit_cmp (parser, op1, aid, cname, t->info.expr.arg1, strict_mode, jb))
+		{
+		  return false;
+		}
+	      vec_jbuf_append_str (jb, ",");
+	      if (!vec_emit_cmp (parser, op2, aid, cname, t->info.expr.arg2, strict_mode, jb))
+		{
+		  return false;
+		}
+	      vec_jbuf_append_str (jb, "]}");
+	    }
+	  else if (op1 != NULL)
+	    {
+	      const PT_NODE *bound = (t->info.expr.op == PT_BETWEEN_INF_LE || t->info.expr.op == PT_BETWEEN_INF_LT)
+		? t->info.expr.arg2 : t->info.expr.arg1;
+	      if (bound == NULL)
+		{
+		  bound = t->info.expr.arg1;
+		}
+	      if (!vec_emit_cmp (parser, op1, aid, cname, bound, strict_mode, jb))
+		{
+		  return false;
+		}
+	    }
+	  first = false;
+	}
+      if (n_branches > 1)
+	{
+	  vec_jbuf_append_str (jb, "]}");
+	}
+      return !jb->overflow;
+    }
+
+  if (strict_mode && err_msg != NULL && err_sz > 0)
+    {
+      snprintf (err_msg, err_sz, "operator is not supported in partial vector index WHERE");
+    }
+  return false;
+}
+
+static void
+vec_collect_nonstrict_conjuncts (PARSER_CONTEXT * parser, const PT_NODE * node, SM_CLASS * smclass, VEC_JBUF * jb,
+				 int *count)
+{
+  const PT_NODE *cur;
+  for (cur = node; cur != NULL; cur = cur->next)
+    {
+      if (cur->or_next == NULL && cur->node_type == PT_EXPR && cur->info.expr.op == PT_AND)
+	{
+	  vec_collect_nonstrict_conjuncts (parser, cur->info.expr.arg1, smclass, jb, count);
+	  vec_collect_nonstrict_conjuncts (parser, cur->info.expr.arg2, smclass, jb, count);
+	  continue;
+	}
+      char tmp[1024];
+      VEC_JBUF sub;
+      sub.buf = tmp;
+      sub.cap = sizeof (tmp);
+      sub.len = 0;
+      sub.overflow = false;
+      sub.buf[0] = '\0';
+      if (vec_serialize_or_chain (parser, cur, smclass, false, &sub, NULL, 0) && sub.len > 0 && !sub.overflow)
+	{
+	  if (*count > 0)
+	    {
+	      vec_jbuf_append_str (jb, ",");
+	    }
+	  vec_jbuf_append_raw (jb, sub.buf, sub.len);
+	  ++(*count);
+	}
+    }
+}
+
+int
+pt_vector_filter_to_json (PARSER_CONTEXT * parser, const PT_NODE * where, SM_CLASS * smclass,
+			  bool strict_mode, char *json_buf, size_t json_sz, char *sql_buf,
+			  size_t sql_sz, char *err_msg, size_t err_sz)
+{
+  VEC_JBUF jb;
+  const PT_NODE *cur = NULL;
+  int count = 0;
+
+  if (json_buf != NULL && json_sz > 0)
+    {
+      json_buf[0] = '\0';
+    }
+  if (sql_buf != NULL && sql_sz > 0)
+    {
+      sql_buf[0] = '\0';
+    }
+  if (err_msg != NULL && err_sz > 0)
+    {
+      err_msg[0] = '\0';
+    }
+  if (where == NULL || json_buf == NULL || json_sz < 16)
+    {
+      return NO_ERROR;
+    }
+
+  jb.buf = json_buf;
+  jb.cap = json_sz;
+  jb.len = 0;
+  jb.overflow = false;
+  jb.buf[0] = '\0';
+
+  if (strict_mode)
+    {
+      /* Strict mode (DDL): every top-level CNF conjunct must serialize cleanly. */
+      if (where->next == NULL)
+	{
+	  if (!vec_serialize_or_chain (parser, where, smclass, true, &jb, err_msg, err_sz))
+	    {
+	      return ER_VECTOR_PARTIAL_PRED_INVALID;
+	    }
+	}
+      else
+	{
+	  vec_jbuf_append_str (&jb, "{\"op\":\"AND\",\"ch\":[");
+	  for (cur = where; cur != NULL; cur = cur->next)
+	    {
+	      if (count > 0)
+		{
+		  vec_jbuf_append_str (&jb, ",");
+		}
+	      if (!vec_serialize_or_chain (parser, cur, smclass, true, &jb, err_msg, err_sz))
+		{
+		  return ER_VECTOR_PARTIAL_PRED_INVALID;
+		}
+	      ++count;
+	    }
+	  vec_jbuf_append_str (&jb, "]}");
+	  if (jb.overflow)
+	    {
+	      if (err_msg != NULL && err_sz > 0)
+		{
+		  snprintf (err_msg, err_sz, "WHERE predicate exceeds maximum length");
+		}
+	      return ER_VECTOR_PARTIAL_PRED_INVALID;
+	    }
+	}
+      if (sql_buf != NULL && sql_sz > 0 && parser != NULL)
+	{
+	  const char *printed = pt_short_print (parser, where);
+	  if (printed != NULL)
+	    {
+	      snprintf (sql_buf, sql_sz, "%s", printed);
+	    }
+	}
+      return NO_ERROR;
+    }
+
+  /* Non-strict mode (SELECT optimizer): extract every serializable top-level conjunct safely. */
+  vec_jbuf_append_str (&jb, "{\"op\":\"AND\",\"ch\":[");
+  vec_collect_nonstrict_conjuncts (parser, where, smclass, &jb, &count);
+  vec_jbuf_append_str (&jb, "]}");
+  if (count == 0 || jb.overflow)
+    {
+      json_buf[0] = '\0';
+    }
+  return NO_ERROR;
+}

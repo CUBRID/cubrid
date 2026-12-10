@@ -32,6 +32,7 @@
 #include "storage_common.h"
 #include "vector_index_store.hpp"
 #include "sparse_inverted_index.hpp"
+#include "vector_filter_expr.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -79,6 +80,15 @@ namespace cubvector
     bool is_sparse = false;
     uint32_t sparse_max_dim = 0;
 
+    /* WP-14 / WP-15 extended catalog metadata */
+    bool is_partial = false;
+    std::string filter_sql;
+    std::string filter_spec_json;
+    std::unique_ptr<VectorFilterExpr> filter_expr;
+    uint64_t parent_index_id = 0;
+    bool is_partition_parent = false;
+    std::string ext_options_json;
+
     std::unique_ptr<IVectorIndexStore> store;
     std::unique_ptr<SparseInvertedIndex> sparse_index;
     std::atomic<bool> sparse_warmed { false };
@@ -109,9 +119,10 @@ namespace cubvector
     /* Unregister + evict VectorGraphCache. */
     int drop_index (cubthread::entry *thread_p, const char *index_name, uint64_t index_id) noexcept;
 
-    /* Find matching vector index for (class_oid, attr_id, metric). */
+    /* Find matching vector index for (class_oid, attr_id, metric), preferring implied partial index. */
     std::shared_ptr<VectorIndexHandle> find_index (cubthread::entry *thread_p, const OID &class_oid,
-						   ATTR_ID attr_id, distance_metric metric) noexcept;
+						   ATTR_ID attr_id, distance_metric metric,
+						   const char *query_pred_json = nullptr) noexcept;
 
     /* Find vector index by index_id. */
     std::shared_ptr<VectorIndexHandle> find_index_by_id (cubthread::entry *thread_p, uint64_t index_id) noexcept;

@@ -201,7 +201,7 @@ extern int xvector_index_build (THREAD_ENTRY * thread_p, const OID * class_oid, 
 				const char *index_name, const char *meta_table, const char *graph_table);
 extern int xvector_index_drop (THREAD_ENTRY * thread_p, const char *index_name, uint64_t index_id);
 extern int xvector_index_lookup (THREAD_ENTRY * thread_p, const OID * class_oid, int attr_id, int metric,
-				 uint64_t * out_index_id, int *out_dim);
+				 const char *query_pred_json, uint64_t * out_index_id, int *out_dim);
 extern BTREE_SEARCH xbtree_find_unique_fk_existence (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
 						     OID * class_oid, OID * oid, bool is_all_class_srch);
 extern BTREE_SEARCH xbtree_find_multi_uniques (THREAD_ENTRY * thread_p, OID * class_oid, int pruning_type, BTID * btids,

@@ -7591,24 +7591,33 @@ vector_index_drop (const char *index_name, uint64_t index_id)
 }
 
 int
-vector_index_lookup (const OID * class_oid, int attr_id, int metric, uint64_t * out_index_id, int *out_dim)
+vector_index_lookup (const OID * class_oid, int attr_id, int metric, const char *query_pred_json,
+		     uint64_t * out_index_id, int *out_dim)
 {
 #if defined(CS_MODE)
   int req_error, status = ER_NET_CLIENT_DATA_RECEIVE;
-  OR_ALIGNED_BUF (OR_OID_SIZE + OR_INT_SIZE * 2) a_request;
+  const char *pred_s = (query_pred_json != NULL) ? query_pred_json : "";
+  int req_sz = OR_OID_SIZE + OR_INT_SIZE * 2 + or_packed_string_length (pred_s, NULL);
+  char *request = (char *) malloc ((size_t) req_sz + 16);
   OR_ALIGNED_BUF (OR_INT_SIZE * 3 + OR_INT64_SIZE) a_reply;
-  char *request = OR_ALIGNED_BUF_START (a_request);
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
   INT64 idx_id = 0;
   int dim = 0;
 
+  if (request == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
   ptr = or_pack_oid (request, class_oid);
   ptr = or_pack_int (ptr, attr_id);
   ptr = or_pack_int (ptr, metric);
+  ptr = or_pack_string (ptr, pred_s);
 
   req_error = net_client_request (NET_SERVER_VECTOR_INDEX_LOOKUP, request, (int) (ptr - request), reply,
 				  OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  free (request);
   if (!req_error)
     {
       ptr = or_unpack_int (reply, &status);
@@ -7630,7 +7639,7 @@ vector_index_lookup (const OID * class_oid, int attr_id, int metric, uint64_t * 
   return status;
 #else /* CS_MODE */
   THREAD_ENTRY *thread_p = enter_server ();
-  int err = xvector_index_lookup (thread_p, class_oid, attr_id, metric, out_index_id, out_dim);
+  int err = xvector_index_lookup (thread_p, class_oid, attr_id, metric, query_pred_json, out_index_id, out_dim);
   exit_server (*thread_p);
   return err;
 #endif /* !CS_MODE */

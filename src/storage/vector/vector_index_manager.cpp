@@ -207,6 +207,170 @@ namespace cubvector
       return ok;
     }
 
+    struct ExtCatalogRow
+    {
+      int index_type = 0;
+      uint64_t parent_index_id = 0;
+      bool is_partition_parent = false;
+      std::string filter_sql;
+      std::string filter_spec_json;
+      std::string ext_options_json;
+    };
+
+    void
+    load_ext_catalog_map (cubthread::entry *thread_p,
+			  std::unordered_map<uint64_t, ExtCatalogRow> &out_map) noexcept
+    {
+      if (thread_p == nullptr)
+	{
+	  return;
+	}
+      try
+	{
+	  OID ext_oid = OID_INITIALIZER;
+	  LC_FIND_CLASSNAME res = xlocator_find_class_oid (thread_p, "dba._cub_vector_index_ext", &ext_oid, IS_LOCK);
+	  if (res != LC_CLASSNAME_EXIST || OID_ISNULL (&ext_oid))
+	    {
+	      res = xlocator_find_class_oid (thread_p, "_cub_vector_index_ext", &ext_oid, IS_LOCK);
+	    }
+	  if (res != LC_CLASSNAME_EXIST || OID_ISNULL (&ext_oid))
+	    {
+	      return;
+	    }
+	  HFID ext_hfid = HFID_INITIALIZER;
+	  bool found_ext = false;
+	  if (heap_get_class_info (thread_p, &ext_oid, &ext_hfid, nullptr, &found_ext) != NO_ERROR
+	      || !found_ext || HFID_IS_NULL (&ext_hfid))
+	    {
+	      return;
+	    }
+	  HEAP_SCANCACHE scan_cache;
+	  if (heap_scancache_start (thread_p, &scan_cache, &ext_hfid, &ext_oid, true,
+				    logtb_get_mvcc_snapshot (thread_p)) != NO_ERROR)
+	    {
+	      return;
+	    }
+	  HEAP_CACHE_ATTRINFO attr_info;
+	  if (heap_attrinfo_start (thread_p, &ext_oid, -1, nullptr, &attr_info) != NO_ERROR)
+	    {
+	      heap_scancache_end (thread_p, &scan_cache);
+	      return;
+	    }
+	  std::vector<char> rec_buf (12288);
+	  RECDES recdes;
+	  OID cur_oid = OID_INITIALIZER;
+	  for (bool first = true; ; first = false)
+	    {
+	      SCAN_CODE sc = S_ERROR;
+	      for (int attempt = 0; attempt < 4; ++attempt)
+		{
+		  recdes.data = rec_buf.data ();
+		  recdes.area_size = static_cast<int> (rec_buf.size ());
+		  recdes.length = 0;
+		  sc = first
+		       ? heap_first (thread_p, &ext_hfid, &ext_oid, &cur_oid, &recdes, &scan_cache, COPY)
+		       : heap_next (thread_p, &ext_hfid, &ext_oid, &cur_oid, &recdes, &scan_cache, COPY,
+				    HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		  if (sc == S_DOESNT_FIT)
+		    {
+		      rec_buf.resize (rec_buf.size () * 4);
+		      continue;
+		    }
+		  break;
+		}
+	      if (sc != S_SUCCESS)
+		{
+		  break;
+		}
+	      if (heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info) != NO_ERROR)
+		{
+		  continue;
+		}
+	      ATTR_ID col_ids[7];
+	      for (int k = 0; k < 7; ++k)
+		{
+		  col_ids[k] = k;
+		}
+	      if (attr_info.last_classrepr != nullptr)
+		{
+		  OR_CLASSREP *crepr = attr_info.last_classrepr;
+		  for (int k = 0; k < crepr->n_attributes; ++k)
+		    {
+		      int ord = crepr->attributes[k].def_order;
+		      if (ord >= 0 && ord < 7)
+			{
+			  col_ids[ord] = crepr->attributes[k].id;
+			}
+		    }
+		}
+	      uint64_t idx_id = static_cast<uint64_t> (dbval_to_int64 (heap_attrinfo_access (col_ids[0], &attr_info)));
+	      ExtCatalogRow row;
+	      row.index_type = static_cast<int> (dbval_to_int64 (heap_attrinfo_access (col_ids[1], &attr_info)));
+	      row.parent_index_id = static_cast<uint64_t> (dbval_to_int64 (heap_attrinfo_access (col_ids[2], &attr_info)));
+	      row.is_partition_parent = (dbval_to_int64 (heap_attrinfo_access (col_ids[3], &attr_info)) != 0);
+	      row.filter_sql = dbval_to_string (heap_attrinfo_access (col_ids[4], &attr_info));
+	      row.filter_spec_json = dbval_to_string (heap_attrinfo_access (col_ids[5], &attr_info));
+	      row.ext_options_json = dbval_to_string (heap_attrinfo_access (col_ids[6], &attr_info));
+	      out_map[idx_id] = std::move (row);
+	    }
+	  heap_attrinfo_end (thread_p, &attr_info);
+	  heap_scancache_end (thread_p, &scan_cache);
+	}
+      catch (...)
+	{
+	}
+    }
+
+    void
+    apply_ext_row_to_handle (VectorIndexHandle &h, const ExtCatalogRow &ext) noexcept
+    {
+      h.parent_index_id = ext.parent_index_id;
+      h.is_partition_parent = ext.is_partition_parent;
+      h.filter_sql = ext.filter_sql;
+      h.filter_spec_json = ext.filter_spec_json;
+      h.ext_options_json = ext.ext_options_json;
+      if (!ext.filter_spec_json.empty ())
+	{
+	  h.filter_expr = VectorFilterExpr::parse_json (ext.filter_spec_json);
+	  h.is_partial = (h.filter_expr != nullptr && h.filter_expr->valid ());
+	}
+    }
+
+    std::string
+    escape_json_str (const std::string &in)
+    {
+      std::string out;
+      out.reserve (in.size () + 8);
+      for (char c : in)
+	{
+	  if (c == '"')
+	    {
+	      out += "\\\"";
+	    }
+	  else if (c == '\\')
+	    {
+	      out += "\\\\";
+	    }
+	  else if (c == '\n')
+	    {
+	      out += "\\n";
+	    }
+	  else if (c == '\r')
+	    {
+	      out += "\\r";
+	    }
+	  else if (c == '\t')
+	    {
+	      out += "\\t";
+	    }
+	  else
+	    {
+	      out.push_back (c);
+	    }
+	}
+      return out;
+    }
+
   } /* anonymous namespace */
 
   VectorIndexManager *
@@ -323,6 +487,9 @@ namespace cubvector
 	    return;
 	  }
 
+	std::unordered_map<uint64_t, ExtCatalogRow> ext_map;
+	load_ext_catalog_map (thread_p, ext_map);
+
 	std::vector<char> rec_buf (4096);
 	RECDES recdes;
 	OID cur_oid = OID_INITIALIZER;
@@ -405,6 +572,16 @@ namespace cubvector
 	    h->sparse_max_dim = h->is_sparse ? static_cast<uint32_t> (h->dim) : 0u;
 	    h->meta_table = dbval_to_string (heap_attrinfo_access (col_ids[13], &attr_info));
 	    h->graph_table = dbval_to_string (heap_attrinfo_access (col_ids[14], &attr_info));
+
+	    auto ext_it = ext_map.find (h->index_id);
+	    if (ext_it != ext_map.end ())
+	      {
+		apply_ext_row_to_handle (*h, ext_it->second);
+	      }
+	    if (h->is_partition_parent)
+	      {
+		continue;
+	      }
 
 	    aux_table_handles aux;
 	    if (AuxTableVectorStore::resolve_handles (thread_p, h->index_id, h->meta_table.c_str (),
@@ -496,6 +673,17 @@ namespace cubvector
 	    handle->store = std::make_unique<AuxTableVectorStore> (aux);
 	  }
 
+	/* Load extended metadata (WP-14 partial filter / WP-15 parent link) if present. */
+	{
+	  std::unordered_map<uint64_t, ExtCatalogRow> ext_map;
+	  load_ext_catalog_map (thread_p, ext_map);
+	  auto ext_it = ext_map.find (index_id);
+	  if (ext_it != ext_map.end ())
+	    {
+	      apply_ext_row_to_handle (*handle, ext_it->second);
+	    }
+	}
+
 	/* Scan parent table heap to collect all visible non-NULL vectors. */
 	HFID parent_hfid = HFID_INITIALIZER;
 	bool found_parent = false;
@@ -518,8 +706,20 @@ namespace cubvector
 	      }
 
 	    HEAP_CACHE_ATTRINFO attr_info;
-	    ATTR_ID attrs[1] = { attr_id };
-	    err = heap_attrinfo_start (thread_p, &class_oid, 1, attrs, &attr_info);
+	    std::vector<ATTR_ID> scan_attrs;
+	    scan_attrs.push_back (attr_id);
+	    if (handle->is_partial && handle->filter_expr != nullptr)
+	      {
+		for (ATTR_ID fid : handle->filter_expr->referenced_attr_ids ())
+		  {
+		    if (fid != attr_id)
+		      {
+			scan_attrs.push_back (fid);
+		      }
+		  }
+	      }
+	    err = heap_attrinfo_start (thread_p, &class_oid, static_cast<int> (scan_attrs.size ()),
+				       scan_attrs.data (), &attr_info);
 	    if (err != NO_ERROR)
 	      {
 		heap_scancache_end (thread_p, &scan_cache);
@@ -557,6 +757,11 @@ namespace cubvector
 		  }
 
 		if (heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info) != NO_ERROR)
+		  {
+		    continue;
+		  }
+		if (handle->is_partial && handle->filter_expr != nullptr
+		    && !handle->filter_expr->eval_on_attrinfo (&attr_info))
 		  {
 		    continue;
 		  }
@@ -743,7 +948,8 @@ namespace cubvector
 
   std::shared_ptr<VectorIndexHandle>
   VectorIndexManager::find_index (cubthread::entry *thread_p, const OID &class_oid,
-				  ATTR_ID attr_id, distance_metric metric) noexcept
+				  ATTR_ID attr_id, distance_metric metric,
+				  const char *query_pred_json) noexcept
   {
     try
       {
@@ -753,6 +959,12 @@ namespace cubvector
 	    return nullptr;
 	  }
 
+	std::unique_ptr<VectorFilterExpr> q_filter;
+	if (query_pred_json != nullptr && query_pred_json[0] != '\0')
+	  {
+	    q_filter = VectorFilterExpr::parse_json (query_pred_json);
+	  }
+
 	const uint64_t cls_key = pack_oid (class_oid);
 	std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
 	auto it = by_class_.find (cls_key);
@@ -760,14 +972,36 @@ namespace cubvector
 	  {
 	    return nullptr;
 	  }
+
+	std::shared_ptr<VectorIndexHandle> best_partial;
+	size_t best_partial_score = 0;
+	std::shared_ptr<VectorIndexHandle> best_full;
+
 	for (const auto &h : it->second)
 	  {
-	    if (h->attr_id == attr_id && h->metric == metric)
+	    if (h->is_partition_parent || h->attr_id != attr_id || h->metric != metric)
 	      {
-		return h;
+		continue;
+	      }
+	    if (!h->is_partial)
+	      {
+		if (best_full == nullptr)
+		  {
+		    best_full = h;
+		  }
+	      }
+	    else if (h->filter_expr != nullptr && q_filter != nullptr
+		     && VectorFilterExpr::implied_by (*h->filter_expr, *q_filter))
+	      {
+		size_t score = h->filter_expr->conjunct_count ();
+		if (best_partial == nullptr || score > best_partial_score)
+		  {
+		    best_partial = h;
+		    best_partial_score = score;
+		  }
 	      }
 	  }
-	return nullptr;
+	return (best_partial != nullptr) ? best_partial : best_full;
       }
     catch (...)
       {
@@ -874,8 +1108,20 @@ namespace cubvector
 	    return;
 	  }
 	HEAP_CACHE_ATTRINFO attr_info;
-	ATTR_ID attrs[1] = { h->attr_id };
-	if (heap_attrinfo_start (thread_p, &h->class_oid, 1, attrs, &attr_info) != NO_ERROR)
+	std::vector<ATTR_ID> scan_attrs;
+	scan_attrs.push_back (h->attr_id);
+	if (h->is_partial && h->filter_expr != nullptr)
+	  {
+	    for (ATTR_ID fid : h->filter_expr->referenced_attr_ids ())
+	      {
+		if (fid != h->attr_id)
+		  {
+		    scan_attrs.push_back (fid);
+		  }
+	      }
+	  }
+	if (heap_attrinfo_start (thread_p, &h->class_oid, static_cast<int> (scan_attrs.size ()),
+				 scan_attrs.data (), &attr_info) != NO_ERROR)
 	  {
 	    heap_scancache_end (thread_p, &scan_cache);
 	    return;
@@ -908,6 +1154,10 @@ namespace cubvector
 		break;
 	      }
 	    if (heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info) != NO_ERROR)
+	      {
+		continue;
+	      }
+	    if (h->is_partial && h->filter_expr != nullptr && !h->filter_expr->eval_on_attrinfo (&attr_info))
 	      {
 		continue;
 	      }
@@ -1045,11 +1295,13 @@ namespace cubvector
 	if (handle->is_sparse && handle->sparse_index != nullptr)
 	  {
 	    ensure_sparse_warmed (thread_p, handle);
+	    std::string esc_filter = escape_json_str (handle->filter_sql);
 	    std::snprintf (buf, sizeof (buf),
 			   "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
 			   "\"index_type\":\"SPARSE_INV\",\"dim\":%u,\"metric\":\"%s\","
 			   "\"quantization\":\"SPARSE_FP32\",\"storage_version\":1,"
 			   "\"storage_backend\":\"AUX_TABLE\","
+			   "\"is_partial\":%s,\"filter_sql\":\"%s\","
 			   "\"live_nodes\":%zu,\"posting_terms\":%zu,"
 			   "\"tombstone_nodes\":0,\"tombstone_ratio\":0.0000,\"recommend_rebuild\":false,"
 			   "\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
@@ -1060,6 +1312,8 @@ namespace cubvector
 			   handle->index_name.c_str (),
 			   static_cast<unsigned> (handle->sparse_max_dim),
 			   metric_to_str (handle->metric),
+			   handle->is_partial ? "true" : "false",
+			   esc_filter.c_str (),
 			   handle->sparse_index->live_doc_count (),
 			   handle->sparse_index->posting_term_count (),
 			   isa, f16c_on ? "true" : "false",
@@ -1099,10 +1353,12 @@ namespace cubvector
 	const double pq_ratio = (meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ())
 				? meta.pq_codebook->compression_ratio () : 0.0;
 
+	std::string esc_filter = escape_json_str (handle->filter_sql);
 	std::snprintf (buf, sizeof (buf),
 		       "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
-		       "\"dim\":%u,\"metric\":\"%s\",\"quantization\":\"%s\","
+		       "\"index_type\":\"HNSW\",\"dim\":%u,\"metric\":\"%s\",\"quantization\":\"%s\","
 		       "\"storage_version\":%u,\"storage_backend\":\"%s\",\"m\":%u,\"ef_construction\":%u,"
+		       "\"is_partial\":%s,\"filter_sql\":\"%s\","
 		       "\"entry_node_id\":%lld,\"max_level\":%d,\"next_node_id\":%lld,"
 		       "\"version_epoch\":%llu,"
 		       "\"live_nodes\":%lld,\"tombstone_nodes\":%lld,\"upper_level_nodes\":%lld,"
@@ -1123,6 +1379,8 @@ namespace cubvector
 		       handle->store->storage_backend_name (),
 		       static_cast<unsigned> (handle->m),
 		       static_cast<unsigned> (handle->ef_construction),
+		       handle->is_partial ? "true" : "false",
+		       esc_filter.c_str (),
 		       static_cast<long long> (meta.entry_node_id),
 		       static_cast<int> (meta.max_level),
 		       static_cast<long long> (meta.next_node_id),
@@ -1398,6 +1656,11 @@ namespace cubvector
 
 	for (const auto &h : handles)
 	  {
+	    if (h->is_partial && h->filter_expr != nullptr
+		&& !h->filter_expr->eval_on_recdes (thread_p, class_oid, inst_oid, recdes))
+	      {
+		continue; /* Row does not satisfy partial index WHERE predicate */
+	      }
 	    if (h->is_sparse)
 	      {
 		sparse_vector sv;
@@ -1478,13 +1741,15 @@ namespace cubvector
 
 	for (const auto &h : handles)
 	  {
-	    /* Fast skip when UPDATE did not touch the indexed vector column (WP-07 spec). */
+	    /* Fast skip when UPDATE touched neither vector column nor any partial filter column. */
 	    if (att_id != nullptr && n_att_id > 0)
 	      {
 		bool touched = false;
 		for (int i = 0; i < n_att_id; ++i)
 		  {
-		    if (att_id[i] == h->attr_id)
+		    if (att_id[i] == h->attr_id
+			|| (h->is_partial && h->filter_expr != nullptr
+			    && h->filter_expr->references_attr (att_id[i])))
 		      {
 			touched = true;
 			break;
@@ -1496,11 +1761,29 @@ namespace cubvector
 		  }
 	      }
 
+	    const bool old_match = (!h->is_partial || h->filter_expr == nullptr)
+				   ? true
+				   : h->filter_expr->eval_on_recdes (thread_p, class_oid, inst_oid, old_recdes);
+	    const bool new_match = (!h->is_partial || h->filter_expr == nullptr)
+				   ? true
+				   : h->filter_expr->eval_on_recdes (thread_p, class_oid, inst_oid, new_recdes);
+	    if (!old_match && !new_match)
+	      {
+		continue; /* F -> F: zero overhead */
+	      }
+
 	    if (h->is_sparse)
 	      {
+		(void) get_or_create_tx_delta (tran_index);
+		if (!new_match)
+		  {
+		    /* T -> F: remove from sparse index */
+		    std::lock_guard<std::mutex> lk (tx_mu_);
+		    tx_deltas_[tran_index].sparse_ops.push_back ({ h->index_id, row_oid.pack_u64 (), true, sparse_vector () });
+		    continue;
+		  }
 		sparse_vector new_sv;
 		bool has_new_sv = extract_sparse_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, new_recdes, new_sv);
-		(void) get_or_create_tx_delta (tran_index);
 		std::lock_guard<std::mutex> lk (tx_mu_);
 		if (has_new_sv)
 		  {
@@ -1514,14 +1797,18 @@ namespace cubvector
 	      }
 
 	    std::vector<float> old_vec, new_vec;
-	    bool had_old = extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
-						       old_recdes, old_vec);
-	    bool has_new = extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
-						       new_recdes, new_vec);
+	    bool had_old = old_match && extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
+								    old_recdes, old_vec);
+	    bool has_new = new_match && extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
+								    new_recdes, new_vec);
 
-	    if (had_old && has_new && old_vec == new_vec)
+	    if (!had_old && !has_new)
 	      {
-		continue; /* Exact no-op vector update */
+		continue;
+	      }
+	    if (old_match && new_match && had_old && has_new && old_vec == new_vec)
+	      {
+		continue; /* Exact no-op vector update (T -> T with unchanged vector) */
 	      }
 
 	    auto delta = get_or_create_tx_delta (tran_index);
@@ -1739,7 +2026,7 @@ xvector_index_drop (cubthread::entry *thread_p, const char *index_name, uint64_t
 
 int
 xvector_index_lookup (cubthread::entry *thread_p, const OID *class_oid, int attr_id, int metric,
-		      uint64_t *out_index_id, int *out_dim)
+		      const char *query_pred_json, uint64_t *out_index_id, int *out_dim)
 {
   if (out_index_id != nullptr)
     {
@@ -1756,7 +2043,7 @@ xvector_index_lookup (cubthread::entry *thread_p, const OID *class_oid, int attr
       return NO_ERROR;
     }
   auto h = mgr->find_index (thread_p, *class_oid, static_cast<ATTR_ID> (attr_id),
-			    static_cast<cubvector::distance_metric> (metric));
+			    static_cast<cubvector::distance_metric> (metric), query_pred_json);
   if (h != nullptr)
     {
       if (out_index_id != nullptr)
