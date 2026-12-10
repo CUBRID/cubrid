@@ -61,8 +61,14 @@ class vacuum_retry_schedule
     {
       try
 	{
-	  auto inserted = m_blocks.emplace (blockid, block_state {});
-	  block_state &state = inserted.first->second;
+	  /* A block that has a state is updated in place: map::emplace can allocate the node before it finds the key,
+	   * and a failed allocation would then leave the block marked running, never due again. */
+	  auto it = m_blocks.lower_bound (blockid);
+	  if (it == m_blocks.end () || it->first != blockid)
+	    {
+	      it = m_blocks.emplace_hint (it, blockid, block_state {});
+	    }
+	  block_state &state = it->second;
 	  const std::chrono::milliseconds previous_wait = state.wait;
 
 	  state.runs++;
@@ -73,7 +79,8 @@ class vacuum_retry_schedule
 	}
       catch (const std::bad_alloc &)
 	{
-	  /* Wait FIRST_WAIT before the earliest such block runs again, as without a schedule. */
+	  /* Only a block without a state gets here. Wait FIRST_WAIT before the earliest such block runs again, as
+	   * without a schedule. */
 	  if (m_untracked_blockid == NULL_BLOCKID || blockid < m_untracked_blockid)
 	    {
 	      m_untracked_blockid = blockid;
@@ -125,6 +132,10 @@ class vacuum_retry_schedule
     bool
     is_due (blockid_type blockid, clock::time_point now) const noexcept
     {
+      if (blockid == m_untracked_blockid)
+	{
+	  return now >= m_untracked_next_run;
+	}
       auto it = m_blocks.find (blockid);
       return it == m_blocks.end () || (!it->second.running && now >= it->second.next_run);
     }

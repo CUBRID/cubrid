@@ -28,8 +28,47 @@
 
 #include "vacuum_retry_schedule.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <new>
 #include <vector>
+
+namespace
+{
+  /* The next this many allocations of operator new fail, as in a server whose cub_alloc returns NULL. */
+  std::atomic<int> failing_allocations { 0 };
+  std::atomic<int> allocations { 0 };
+}
+
+void *
+operator new (std::size_t size)
+{
+  allocations++;
+  if (failing_allocations > 0)
+    {
+      failing_allocations--;
+      throw std::bad_alloc ();
+    }
+  void *ptr = std::malloc (size != 0 ? size : 1);
+  if (ptr == nullptr)
+    {
+      throw std::bad_alloc ();
+    }
+  return ptr;
+}
+
+void
+operator delete (void *ptr) noexcept
+{
+  std::free (ptr);
+}
+
+void
+operator delete (void *ptr, std::size_t) noexcept
+{
+  std::free (ptr);
+}
 
 namespace
 {
@@ -53,6 +92,19 @@ namespace
 	now += run.wait;
       }
     return waits;
+  }
+
+  /* on_interrupted while every allocation fails; counts the allocations it tried. */
+  schedule::interruption
+  interrupted_without_memory (schedule &retries, schedule::blockid_type blockid, schedule::clock::time_point now,
+			      int &tried)
+  {
+    const int before = allocations;
+    failing_allocations = 1000;
+    const schedule::interruption run = retries.on_interrupted (blockid, now);
+    failing_allocations = 0;
+    tried = allocations - before;
+    return run;
   }
 }
 
@@ -177,6 +229,59 @@ TEST (OosVacuumRetrySchedule, ForgetsBlocksBeforeTheFirstOfVacuumData)
   retries.forget_before (LATER_BLOCK);
   EXPECT_EQ (retries.first_due (now + seconds (1)), LATER_BLOCK);
   retries.forget_before (LATER_BLOCK + 1);
+  EXPECT_TRUE (retries.empty ());
+}
+
+/* A block that is interrupted again needs no memory to get its next wait. If it did and the memory ran out, the block
+ * would stay marked running and never run again until a restart. */
+TEST (OosVacuumRetrySchedule, BlockInterruptedAgainNeedsNoMemory)
+{
+  schedule retries;
+  schedule::clock::time_point now {};
+  retries.on_started (BLOCK);
+  now += retries.on_interrupted (BLOCK, now).wait;
+  ASSERT_TRUE (retries.is_due (BLOCK, now));
+
+  retries.on_started (BLOCK);
+  int tried = 0;
+  const schedule::interruption run = interrupted_without_memory (retries, BLOCK, now, tried);
+  EXPECT_EQ (tried, 0) << "on_interrupted allocated for a block that has a state";
+  EXPECT_EQ (run.runs, 2);
+  EXPECT_EQ (run.wait, seconds (2));
+  EXPECT_FALSE (retries.is_due (BLOCK, now + milliseconds (1999)));
+  EXPECT_TRUE (retries.is_due (BLOCK, now + seconds (2))) << "the block never runs again";
+  EXPECT_EQ (retries.first_due (now + seconds (2)), BLOCK);
+}
+
+/* A block whose first interrupted run finds no memory for its state runs again 1 second later, as without a schedule,
+ * and the earliest such block is the one the master goes back to. */
+TEST (OosVacuumRetrySchedule, BlockWithoutMemoryForItsStateRunsAgainAfterOneSecond)
+{
+  schedule retries;
+  schedule::clock::time_point now {};
+  retries.on_started (LATER_BLOCK);
+  int tried = 0;
+  schedule::interruption run = interrupted_without_memory (retries, LATER_BLOCK, now, tried);
+  EXPECT_GT (tried, 0);
+  EXPECT_EQ (run.runs, 1);
+  EXPECT_EQ (run.wait, seconds (1));
+  EXPECT_TRUE (run.wait_grew);
+  retries.on_started (BLOCK);
+  run = interrupted_without_memory (retries, BLOCK, now, tried);
+  EXPECT_EQ (run.wait, seconds (1));
+
+  EXPECT_FALSE (retries.empty ());
+  EXPECT_FALSE (retries.is_due (BLOCK, now + milliseconds (999)));
+  EXPECT_EQ (retries.first_due (now + milliseconds (999)), schedule::NULL_BLOCKID);
+  EXPECT_TRUE (retries.is_due (BLOCK, now + seconds (1)));
+  EXPECT_EQ (retries.first_due (now + seconds (1)), BLOCK);
+
+  /* With memory back, the next interrupted run of the block gets a state. */
+  retries.on_started (BLOCK);
+  EXPECT_TRUE (retries.empty ());
+  run = retries.on_interrupted (BLOCK, now + seconds (1));
+  EXPECT_EQ (run.runs, 1);
+  EXPECT_EQ (retries.on_vacuumed (BLOCK), 1);
   EXPECT_TRUE (retries.empty ());
 }
 
