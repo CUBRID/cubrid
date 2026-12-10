@@ -4233,6 +4233,8 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   new_xasl_state->vd.lrand = xasl_state_p->vd.lrand;
   new_xasl_state->vd.sys_datetime = xasl_state_p->vd.sys_datetime;
   new_xasl_state->vd.sys_epochtime = xasl_state_p->vd.sys_epochtime;
+  new_xasl_state->vd.sys_tz_offset_mins = xasl_state_p->vd.sys_tz_offset_mins;
+  new_xasl_state->vd.sys_tz_offset_set = xasl_state_p->vd.sys_tz_offset_set;
   /* a copy runs on its own thread, which reads the class statistics again */
   new_xasl_state->vd.class_stats_memo = NULL;
   DB_VALUE *values = NULL;
@@ -6480,8 +6482,11 @@ qexec_gby_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *arg)
 	   * and start a new group using the current key as the group key.
 	   */
 	  rollup_level = qexec_gby_finalize_group_dim (thread_p, info, recdes);
-	  if (info->state == SORT_PUT_STOP)
+	  if (info->state != NO_ERROR)
 	    {
+	      /* SORT_PUT_STOP, or the error of the group's HAVING or finalization: the group to start was not started
+	       * (qexec_gby_start_group () does nothing in this state), so its accumulators still hold the values of the
+	       * group that failed. Loading a partial hash entry over them below would lose those values. */
 	      goto wrapup;
 	    }
 
@@ -12684,6 +12689,20 @@ qexec_start_class_spec_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 {
   SCAN_ID *s_id = &xasl->curr_spec->s_id;
   int error;
+
+  if (s_id->status == S_STARTED && s_id->type != S_PARALLEL_HEAP_SCAN && s_id->type != S_PARALLEL_LIST_SCAN
+      && s_id->type != S_PARALLEL_INDEX_SCAN)
+    {
+      /* qexec_open_scan () leaves a select over a partitioned class started on its first partition
+       * (qexec_init_next_partition ()). Starting it again would start its heap scan cache over the one that is
+       * open, and lose what that one holds: the page copy buffer of a scan that keeps no page
+       * (pgbuf_copy_buffer_alloc ()), one for each execution. End it first; scan_end_scan () also turns a heap
+       * scan around for its next pass, and this is still its first one. */
+      SCAN_DIRECTION direction = s_id->direction;
+
+      scan_end_scan (thread_p, s_id);
+      s_id->direction = direction;
+    }
 
   error = scan_start_scan (thread_p, s_id);
   if (error != NO_ERROR)
@@ -21800,7 +21819,7 @@ qexec_remove_duplicates_for_replace (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * s
 				     PRUNING_CONTEXT * pcontext, int *removed_count)
 {
   /* *INDENT-OFF* */
-  heap_pending_record pending;
+  heap_pending_record pending (thread_p);
   /* *INDENT-ON* */
   RECDES new_recdes;
   int i = 0;
@@ -22031,7 +22050,7 @@ qexec_oid_of_duplicate_key_update (THREAD_ENTRY * thread_p, HEAP_SCANCACHE ** pr
 				   RECDES * unique_recdes_p, int op_type)
 {
   /* *INDENT-OFF* */
-  heap_pending_record pending;
+  heap_pending_record pending (thread_p);
   /* *INDENT-ON* */
   RECDES recdes;
   int i = 0;
@@ -22565,7 +22584,6 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
   char **attr_names = NULL;
   int num_attrs = 0, num_set = 0;
   const char *set_text = NULL;
-  TP_DOMAIN *src_dom = NULL;
   DBLINK_ODKU_ASSIGNS odku = { NULL, NULL, 0 };
   DBLINK_DML_STATE dblink_state = { -1, -1, false, false };
 
@@ -22630,11 +22648,6 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	DELETE_PROC_NODE *del = &xasl->proc.delete_;
 
 	sink = &del->sink;
-	/* Domain of the value the executor will bind. dblink_dml_open() runs before qexec_open_scan(), so
-	 * s_id does not exist yet -- xasl->val_list is the same list qexec_collect_remote_delete_key() reads
-	 * from. The domain is filled before either mode reaches here: pt_make_val_list() sets it in SA, and
-	 * stx_build_val_list() rejects a NULL dom when unpacking in CS. */
-	src_dom = (xasl->val_list != NULL && xasl->val_list->valp != NULL) ? xasl->val_list->valp->dom : NULL;
 	break;
       }
     case DBLINK_DML_UPDATE:
@@ -22644,13 +22657,6 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	sink = &upd->sink;
 	set_text = upd->remote_set_text;
 	num_set = upd->remote_num_set_binds;
-	/* The WHERE key's domain, read from the list DELETE reads it from. Both build their skeleton with
-	 * pt_make_aptr_parent_node (). An UPDATE without a WHERE has no key to restore. */
-	if (sink->remote_key_col != NULL)
-	  {
-	    src_dom = (xasl->val_list != NULL && xasl->val_list->valp != NULL) ? xasl->val_list->valp->dom : NULL;
-	  }
-
 	/* one slot per SET placeholder, plus the WHERE value when the statement sends one */
 	upd_bindv = (DB_VALUE **) db_private_alloc (thread_p, sizeof (DB_VALUE *) * (num_set + 1));
 	if (upd_bindv == NULL)
@@ -22686,8 +22692,8 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
     }
 
   /* open remote connection and prepare the statement this kind sends */
-  if (dblink_dml_open (thread_p, kind, sink, attr_names, num_attrs, val_no, set_text, num_set, &odku, src_dom,
-		       &dblink_state) != NO_ERROR)
+  if (dblink_dml_open (thread_p, kind, sink, attr_names, num_attrs, val_no, set_text, num_set, &odku, &dblink_state)
+      != NO_ERROR)
     {
       qexec_failure_line (__LINE__, xasl_state);
       goto exit_on_error;
@@ -23127,8 +23133,9 @@ qexec_execute_remote_update_subquery (THREAD_ENTRY * thread_p, XASL_NODE * xasl,
 {
   XASL_NODE *aptr;
 
+  /* aptr_list is empty when the type check folded every SET subquery of an UPDATE with no WHERE
+   * into a value. The SET text then carries the values, and one statement goes to the remote. */
   assert (xasl->proc.update.sink.is_remote);
-  assert (xasl->aptr_list != NULL);	/* the sink XASL always carries at least one local subquery */
 
   for (aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
     {
@@ -28021,6 +28028,8 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   c_time_struct = localtime_r (&sec, &tm_val);
 
   xasl_state.vd.sys_epochtime = (DB_TIMESTAMP) sec;
+  xasl_state.vd.sys_tz_offset_mins = 0;
+  xasl_state.vd.sys_tz_offset_set = false;
 
   if (c_time_struct == NULL)
     {

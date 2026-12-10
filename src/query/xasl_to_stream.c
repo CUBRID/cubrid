@@ -4266,7 +4266,8 @@ xts_save_packable_object (const cubpacking::packable_object & po)
   cubmem::extensible_block eb;
   packer.set_buffer_and_pack_all (eb, po);
 
-  size = packer.get_current_size () + OR_INT_SIZE;
+  packed_length = (int) packer.get_current_size ();
+  size = OR_INT_SIZE + packed_length;
 
   offset = xts_reserve_location_in_stream (size);
   if (offset == ER_FAILED || xts_mark_ptr_visited (&po, offset) == ER_FAILED)
@@ -4274,9 +4275,10 @@ xts_save_packable_object (const cubpacking::packable_object & po)
       return ER_FAILED;
     }
 
+  /* the length header holds only the packed data length; stx_build_pl_sig () reads it as the unpack range */
   ptr = &xts_Stream_buffer[offset];
-  ptr = or_pack_int (ptr, size);
-  memcpy (ptr, eb.get_ptr (), size);
+  ptr = or_pack_int (ptr, packed_length);
+  memcpy (ptr, eb.get_ptr (), packed_length);
 
   return offset;
 }
@@ -4515,6 +4517,13 @@ xts_process_remote_dml_sink (char *ptr, const REMOTE_DML_SINK * sink)
   ptr = or_pack_int (ptr, offset);
 
   offset = xts_save_string (sink->remote_op);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_string (sink->remote_key_cast_type);
   if (offset == ER_FAILED)
     {
       return NULL;
@@ -7172,6 +7181,7 @@ xts_sizeof_remote_dml_sink (void)
 	  + PTR_SIZE		/* table_name */
 	  + PTR_SIZE		/* remote_key_col */
 	  + PTR_SIZE		/* remote_op */
+	  + PTR_SIZE		/* remote_key_cast_type */
 	  + PTR_SIZE);		/* remote_using_index */
 }
 
