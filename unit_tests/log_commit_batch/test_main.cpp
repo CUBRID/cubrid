@@ -175,7 +175,7 @@ test_gap ()
   CHECK (cbp::gap_ns (est, 0, 0) == cbp::GAP_MAX_NS);
   CHECK (cbp::gap_ns (est, 0, 1000) == cbp::GAP_MIN_NS);
 
-  /* the gap rule waits for the first return, then counts from the last arrival */
+  /* the gap rule waits for the first return, then counts from the last return */
   CHECK (cbp::gap_close_ns (est, 0, 5000, 0, 16) == INT64_MAX);
   CHECK (cbp::gap_close_ns (est, 1, 5000, 0, 16) == 5000 + 187500);
   CHECK (cbp::gap_close_ns (est, 3, 7000, 1000000, 32) == 7000 + 125000);

@@ -150,9 +150,9 @@ namespace cublog
     std::int64_t now = now_ns ();
 
     m_arrivals.fetch_add (1);
-    m_last_arrival_ns.store (now);
-    if (waiter_epoch == m_epoch.load ())
+    if (waiter_epoch == m_epoch.load () && now <= m_return_until_ns.load ())
       {
+	m_last_return_ns.store (now);
 	std::uint64_t r = m_returns.fetch_add (1) + 1;
 
 	if (r == m_t90_return_seq.load ())
@@ -207,7 +207,7 @@ namespace cublog
       {
 	return;
       }
-    m_last_drain = { m_arrivals.load (), now_ns () };
+    m_last_drain = { m_arrivals.load (), m_returns.load (), now_ns () };
   }
 
   void
@@ -218,8 +218,8 @@ namespace cublog
      * off, where the daemon's other waits last 1 s or the group commit interval */
     (void) prctl (PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
 #endif /* LINUX */
-    m_last_drain = { m_arrivals.load (), now_ns () };
-    m_last_broadcast = { m_last_drain.arrivals, m_returns.load (), m_last_drain.ns };
+    m_last_drain = { m_arrivals.load (), m_returns.load (), now_ns () };
+    m_last_broadcast = { m_last_drain.arrivals, m_last_drain.returns, m_last_drain.returns, m_last_drain.ns };
     m_released = 0;
     m_t90_return_seq.store (NO_SEQ);
     m_t90_return_ns.store (0);
@@ -295,7 +295,7 @@ namespace cublog
 
 	std::int64_t now = now_ns ();
 	std::uint64_t returned = m_returns.load () - base;
-	std::int64_t gap_close = cbp::gap_close_ns (m_estimates, returned, m_last_arrival_ns.load (),
+	std::int64_t gap_close = cbp::gap_close_ns (m_estimates, returned, m_last_return_ns.load (),
 				 now - m_last_broadcast.ns, m_arrivals.load () - m_last_drain.arrivals);
 
 	c = cbp::close_reason_of (m_released, returned, urgent_pending (),
@@ -333,15 +333,19 @@ namespace cublog
     m_estimates = cbp::learn_at_broadcast (m_estimates, synced, now - m_last_drain.ns, m_t90_return_ns.load (),
 					   m_last_broadcast.ns);
 
-    m_released = m_last_drain.arrivals - m_last_broadcast.drain_arrivals;
-    m_last_broadcast = { m_last_drain.arrivals, m_returns.load (), now };
+    std::uint64_t released_all = m_last_drain.arrivals - m_last_broadcast.drain_arrivals;
+
+    m_released = m_last_drain.returns - m_last_broadcast.drain_returns;
+    m_last_broadcast = { m_last_drain.arrivals, m_last_drain.returns, m_returns.load (), now };
     m_t90_return_seq.store (m_released >= 2 ? m_last_broadcast.returns + cbp::t90_return_index (m_released) : NO_SEQ);
     m_t90_return_ns.store (0);
+    /* before the epoch moves on: a waiter that sees the new epoch sees its cap */
+    m_return_until_ns.store (now + cbp::cap_ns (m_estimates, m_max_wait_ns, false));
     m_epoch.fetch_add (1);
     m_cycle++;
 
     perfmon_inc_stat (NULL, PSTAT_LOG_COMMIT_BATCH_CYCLES);
-    perfmon_add_stat (NULL, PSTAT_LOG_COMMIT_BATCH_RELEASED, m_released);
+    perfmon_add_stat (NULL, PSTAT_LOG_COMMIT_BATCH_RELEASED, released_all);
     perfmon_set_stat (NULL, PSTAT_LOG_COMMIT_BATCH_RETURN_PCT, peek_value (m_estimates.rho * 100), false);
     perfmon_set_stat (NULL, PSTAT_LOG_COMMIT_BATCH_CAPPED_PCT, peek_value (m_estimates.capped * 100), false);
     perfmon_set_stat (NULL, PSTAT_LOG_COMMIT_BATCH_RETURN_T90_USEC, peek_value (m_estimates.t90_ns / 1000), false);

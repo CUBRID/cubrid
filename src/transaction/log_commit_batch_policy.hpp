@@ -39,7 +39,7 @@ namespace cublog
     {
       NONE = 0,
       URGENT,			/* a request that cannot wait is not on disk yet */
-      SMALL,			/* fewer than two waiters released: no group to wait for */
+      SMALL,			/* fewer than two returning waiters released: no group to wait for */
       READY,			/* every released waiter is back, or nothing appended waits for a flush */
       SLOW_RETURN,		/* returns take longer than half a flush */
       LOW_RETURN,		/* released waiters rarely come back within a window */
@@ -51,7 +51,7 @@ namespace cublog
     enum class close_reason : int
     {
       RETURNED = 0,		/* every released waiter is back */
-      GAP,			/* arrivals stopped for longer than the per-commit share of the cycle */
+      GAP,			/* returns stopped for longer than the per-commit share of the cycle */
       CAP,			/* the cap passed */
       FLUSHED,			/* a flush outside the daemon wrote what was appended when the window opened */
       URGENT,			/* a request that cannot wait */
@@ -160,7 +160,7 @@ namespace cublog
       return skip_reason::NONE;
     }
 
-    /* close when no arrival came for this long: past it, waiting lowers the commits per unit of time */
+    /* close when no return came for this long: past it, waiting lowers the commits per unit of time */
     inline std::int64_t
     gap_ns (const estimates &est, std::int64_t since_broadcast_ns, std::uint64_t pending)
     {
@@ -169,12 +169,12 @@ namespace cublog
       return (std::int64_t) std::max ((double) GAP_MIN_NS, std::min (g, (double) GAP_MAX_NS));
     }
 
-    /* when the gap rule closes the window: a gap after the last arrival, once a released waiter is back */
+    /* when the gap rule closes the window: a gap after the last return, once a released waiter is back */
     inline std::int64_t
-    gap_close_ns (const estimates &est, std::uint64_t returned, std::int64_t last_arrival_ns,
+    gap_close_ns (const estimates &est, std::uint64_t returned, std::int64_t last_return_ns,
 		  std::int64_t since_broadcast_ns, std::uint64_t pending)
     {
-      return returned == 0 ? INT64_MAX : last_arrival_ns + gap_ns (est, since_broadcast_ns, pending);
+      return returned == 0 ? INT64_MAX : last_return_ns + gap_ns (est, since_broadcast_ns, pending);
     }
 
     /* why the open window closes now, if it does: the first reason that holds, in this order;

@@ -21,7 +21,9 @@
  *
  * The window holds the daemon's drain until the waiters its last broadcast released are back. A waiter keeps in its
  * LOG_TDES the epoch of the broadcast that woke it from its wait (the broadcast moves it under gc_mutex), or 0 when no
- * broadcast ended the wait; its next flush wait is a return while that epoch is still current.
+ * broadcast ended the wait; its next flush wait is a return while that epoch is still current and the cap after that
+ * broadcast has not passed. The window waits only for waiters whose wait was such a return: one that comes back later,
+ * between the statements of a longer transaction, cannot be waited for and would only stretch the window.
  * The rules are in log_commit_batch_policy.hpp.
  *
  * Windows has no window: its timer resolution cannot keep one under max_wait, and its porting layer has no condition
@@ -94,11 +96,13 @@ namespace cublog
       struct drain_mark		/* the daemon's last drain */
       {
 	std::uint64_t arrivals;
+	std::uint64_t returns;
 	std::int64_t ns;
       };
       struct broadcast_mark	/* the last broadcast */
       {
 	std::uint64_t drain_arrivals;
+	std::uint64_t drain_returns;
 	std::uint64_t returns;
 	std::int64_t ns;
       };
@@ -120,7 +124,7 @@ namespace cublog
       /* written by waiters */
       alignas (64) std::atomic<std::uint64_t> m_arrivals {0};
       std::atomic<std::uint64_t> m_returns {0};
-      std::atomic<std::int64_t> m_last_arrival_ns {0};
+      std::atomic<std::int64_t> m_last_return_ns {0};
       std::atomic<std::int64_t> m_t90_return_ns {0};	/* when the return that brings 90% of R back came */
       std::atomic<std::uint64_t> m_urgent_lsa {0};	/* largest LSA an urgent request needs, packed; 0 = none */
 
@@ -128,15 +132,16 @@ namespace cublog
       alignas (64) std::atomic<std::uint64_t> m_epoch {1};
       std::atomic<std::uint64_t> m_t90_return_seq {NO_SEQ};	/* m_returns of the 90% return */
       std::atomic<std::uint64_t> m_wake_seq {NO_SEQ};	/* m_returns that wakes the daemon; NO_SEQ = no window */
+      std::atomic<std::int64_t> m_return_until_ns {0};	/* the cap after the last broadcast; a later wait is no return */
       std::atomic<bool> m_enabled {false};
 
       pthread_mutex_t m_mutex;	/* leaf lock */
       pthread_cond_t m_cond;	/* waits on CLOCK_MONOTONIC */
 
       /* daemon only */
-      alignas (64) drain_mark m_last_drain {0, 0};
-      broadcast_mark m_last_broadcast {0, 0, 0};
-      std::uint64_t m_released = 0;	/* R: waiters the last broadcast released */
+      alignas (64) drain_mark m_last_drain {0, 0, 0};
+      broadcast_mark m_last_broadcast {0, 0, 0, 0};
+      std::uint64_t m_released = 0;	/* R: waiters the last broadcast released whose wait was a return */
       std::uint64_t m_cycle = 0;
       std::int64_t m_max_wait_ns = 0;
       commit_batch_policy::estimates m_estimates = commit_batch_policy::initial ();
