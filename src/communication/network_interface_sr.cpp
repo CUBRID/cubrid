@@ -8917,20 +8917,10 @@ slogtb_get_pack_tran_table (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 
   (void) or_unpack_int (request, &include_query_exec_info);
 
-  /* csql --sysadm lets a member of the DBA group kill transactions, and ;killtran lists them with this request */
-  if (!logtb_am_i_dba_group_client (thread_p))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "");
-      error = ER_AU_DBA_ONLY;
-    }
-  else
-    {
-      error = xlogtb_get_pack_tran_table (thread_p, &buffer, &size, include_query_exec_info);
-    }
+  error = xlogtb_get_pack_tran_table (thread_p, &buffer, &size, include_query_exec_info);
 
   if (error != NO_ERROR)
     {
-      (void) return_error_to_client (thread_p, rid);
       ptr = or_pack_int (reply, 0);
       ptr = or_pack_int (ptr, error);
       css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
