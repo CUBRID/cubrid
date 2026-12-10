@@ -2046,6 +2046,25 @@ dblink_dml_build_update_sql (THREAD_ENTRY * thread_p, const char *table_name, co
 }
 
 /*
+ * dblink_dml_forget_conn () - Let go of the connection of a sink statement that sent nothing.
+ *   state(in/out) : conn_handle is set to -1
+ *
+ * Note: A pooled connection stays in the pool for the transaction's other statements.
+ *   A connection of the statement's own (commit_at_stmt_end) is closed, since nothing else will.
+ */
+static void
+dblink_dml_forget_conn (DBLINK_DML_STATE * state)
+{
+  T_CCI_ERROR err_buf;
+
+  if (state->commit_at_stmt_end && state->conn_handle >= 0)
+    {
+      (void) cci_disconnect (state->conn_handle, &err_buf);
+    }
+  state->conn_handle = -1;
+}
+
+/*
  * dblink_dml_open () - Connect to remote server and prepare the statement the DBLink remote push-sink
  *   sends (INSERT or REPLACE ... SELECT ... FROM local, DELETE or UPDATE with a local subquery).
  *   return: NO_ERROR on success, error code on failure.
@@ -2063,8 +2082,8 @@ dblink_dml_build_update_sql (THREAD_ENTRY * thread_p, const char *table_name, co
  *                     no clause. REPLACE is refused when it carries any
  *   state(out)      : filled with conn_handle and stmt_handle on success
  *
- * Note: To prevent partial writes, every kind ALWAYS:
- *   1. Set CCI_AUTOCOMMIT_FALSE on the remote CCI connection (ignores DBLINK_AUTO_COMMIT)
+ * Note: When DBLINK_AUTO_COMMIT is off, to prevent partial writes, every kind:
+ *   1. Set CCI_AUTOCOMMIT_FALSE on the remote CCI connection
  *   2. Register the connection in the per-local-transaction dblink pool
  *      (qmgr_dblink_add_conn_handle)
  *
@@ -2084,12 +2103,19 @@ dblink_dml_build_update_sql (THREAD_ENTRY * thread_p, const char *table_name, co
  *   the statement has written nothing on the remote yet, so its error path must not roll back or tear
  *   down the connection that earlier statements of the same transaction are still using. The
  *   connection stays in the pool either way.
+ *
+ *   When DBLINK_AUTO_COMMIT is on, the statement commits on the remote when it succeeds, like
+ *   every other remote statement. It uses a connection of its own, outside the pool and 2PC
+ *   (state->commit_at_stmt_end). Autocommit stays off while rows are sent, so a failure part
+ *   way leaves no rows. The remote transaction holds this statement's rows only, so no
+ *   savepoint is taken.
  */
 int
 dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML_SINK * sink, char **attr_names,
 		 int num_attrs, int num_bind, const char *set_text, int num_set, const DBLINK_ODKU_ASSIGNS * odku,
 		 DBLINK_DML_STATE * state)
 {
+  static bool dblink_auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
   int ret;
   T_CCI_ERROR err_buf;
   char *sql = NULL;
@@ -2101,6 +2127,7 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
   state->stmt_handle = -1;
   state->savepoint_set = false;
   state->rows_sent = false;
+  state->commit_at_stmt_end = false;
 
   if (sink == NULL || sink->table_name == NULL || sink->table_name[0] == '\0')
     {
@@ -2134,15 +2161,38 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
       return ER_DBLINK;
     }
 
-  /* Acquire pooled remote connection: CCI_AUTOCOMMIT_FALSE (ignore DBLINK_AUTO_COMMIT) + DML 2PC
-   * participant, for all-or-nothing.  Shared with the scan/push paths via dblink_acquire_pooled_conn;
-   * the connection is committed/rolled back + disconnected by qmgr_check_dblink_trans() at local txn end. */
-  ret = dblink_acquire_pooled_conn (thread_p, sink->url, sink->user, sink->pwd, CCI_AUTOCOMMIT_FALSE, true, errctx,
-				    &state->conn_handle);
-  if (ret != NO_ERROR)
+  if (dblink_auto_commit)
     {
-      /* er_set done in helper; a partially opened conn (if any) is cleaned up by the helper */
-      return ret;
+      /* CCI_AUTOCOMMIT_TRUE keeps the helper from pooling the connection. Autocommit is then
+       * turned off, so the rows commit together when the statement succeeds, not one by one. */
+      ret = dblink_acquire_pooled_conn (thread_p, sink->url, sink->user, sink->pwd, CCI_AUTOCOMMIT_TRUE, true,
+					errctx, &state->conn_handle);
+      if (ret != NO_ERROR)
+	{
+	  return ret;
+	}
+      state->commit_at_stmt_end = true;
+
+      if (cci_set_autocommit (state->conn_handle, CCI_AUTOCOMMIT_FALSE) < 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "set autocommit error");
+	  dblink_dml_forget_conn (state);
+	  return ER_DBLINK;
+	}
+    }
+  else
+    {
+      /* Acquire pooled remote connection: CCI_AUTOCOMMIT_FALSE + DML 2PC participant,
+       * for all-or-nothing. Shared with the scan/push paths via dblink_acquire_pooled_conn.
+       * The connection is committed/rolled back + disconnected by qmgr_check_dblink_trans()
+       * at local txn end. */
+      ret = dblink_acquire_pooled_conn (thread_p, sink->url, sink->user, sink->pwd, CCI_AUTOCOMMIT_FALSE, true,
+					errctx, &state->conn_handle);
+      if (ret != NO_ERROR)
+	{
+	  /* er_set done in helper; a partially opened conn (if any) is cleaned up by the helper */
+	  return ret;
+	}
     }
 
   switch (kind)
@@ -2174,14 +2224,14 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
       break;
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DML sink: unknown kind");
-      /* Remote conn stays in dblink pool; cleaned up at local txn end by qmgr_check_dblink_trans() */
-      state->conn_handle = -1;	/* nothing ran remotely; see Note above */
+      /* A pooled conn stays for the local txn end. The statement's own conn is closed now. */
+      dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
       return ER_DBLINK;
     }
   if (ret != NO_ERROR)
     {
-      /* Remote conn stays in dblink pool; cleaned up at local txn end by qmgr_check_dblink_trans() */
-      state->conn_handle = -1;	/* nothing ran remotely; see Note above */
+      /* A pooled conn stays for the local txn end. The statement's own conn is closed now. */
+      dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
       return ret;
     }
 
@@ -2203,10 +2253,14 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
 	}
-      /* Remote conn stays in dblink pool; cleaned up at local txn end by
-       * qmgr_check_dblink_trans() */
-      state->conn_handle = -1;	/* nothing ran remotely; see Note above */
+      /* A pooled conn stays for the local txn end. The statement's own conn is closed now. */
+      dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
       return ER_DBLINK;
+    }
+
+  if (state->commit_at_stmt_end)
+    {
+      return NO_ERROR;
     }
 
   /* Take this statement's remote savepoint. Everything that can fail before the first row is behind
@@ -2241,6 +2295,8 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
  *       where one was taken, or by rolling back the whole remote transaction otherwise.
  *     - On success: qmgr_check_dblink_trans() commits the remote txn when the
  *       local transaction commits.
+ *   With DBLINK_AUTO_COMMIT on, dblink_dml_stmt_done() commits it instead,
+ *   when the statement succeeds.
  */
 int
 dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VALUE ** vals, int num_vals,
@@ -2289,20 +2345,52 @@ dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VA
 
 /*
  * dblink_dml_stmt_done () - Record this statement's remote rows on the connection.
+ *   return: NO_ERROR, or ER_DBLINK_TRAN when the remote commit fails
  *   thread_p(in) : thread entry
  *   state(in)    : statement state
  *
  * Note: Called from the success path of qexec_execute_remote_dml_sink().  From here on the connection
  *   carries uncommitted work of this transaction, so a later statement that has to roll the whole
  *   remote transaction back knows it is discarding work the transaction still expects to commit.
+ *
+ *   With DBLINK_AUTO_COMMIT on (commit_at_stmt_end), it commits the statement on the remote
+ *   instead, and closes the stmt and the connection. A failed commit returns an error,
+ *   so that the statement fails. The connection is then left for dblink_dml_stmt_abort().
  */
-void
+int
 dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
 {
-  if (state->conn_handle >= 0 && state->rows_sent)
+  T_CCI_ERROR err_buf;
+
+  if (state->conn_handle < 0)
     {
-      qmgr_dblink_set_conn_dml (thread_p, state->conn_handle, true);
+      return NO_ERROR;
     }
+
+  if (!state->commit_at_stmt_end)
+    {
+      if (state->rows_sent)
+	{
+	  qmgr_dblink_set_conn_dml (thread_p, state->conn_handle, true);
+	}
+      return NO_ERROR;
+    }
+
+  /* Close the stmt before the connection, the same order as dblink_dml_stmt_abort's callers. */
+  dblink_dml_close (state);
+
+  if (cci_end_tran (state->conn_handle, CCI_TRAN_COMMIT, &err_buf) < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1, err_buf.err_msg);
+      return ER_DBLINK_TRAN;
+    }
+
+  /* The rows are committed, so the statement succeeded even if the disconnect fails.
+   * Failing it now would make a retry send the same rows again. */
+  (void) cci_disconnect (state->conn_handle, &err_buf);
+  state->conn_handle = -1;
+
+  return NO_ERROR;
 }
 
 /*
@@ -2324,6 +2412,10 @@ dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
  *   transaction's uncommitted DML - the mark goes up when a statement succeeds, so this statement
  *   has not raised it and it speaks for the transaction's earlier statements alone - and only then
  *   is the transaction marked sink-aborted, so that its commit is refused.
+ *
+ *   With DBLINK_AUTO_COMMIT on, none of the above applies. The connection is the statement's own
+ *   and holds its rows only. So the whole remote transaction goes back, and the connection is
+ *   closed.
  */
 void
 dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
@@ -2333,6 +2425,15 @@ dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
 
   if (state->conn_handle < 0)
     {
+      return;
+    }
+
+  if (state->commit_at_stmt_end)
+    {
+      /* The remote transaction holds this statement's rows only. */
+      (void) cci_end_tran (state->conn_handle, CCI_TRAN_ROLLBACK, &err_buf);
+      (void) cci_disconnect (state->conn_handle, &err_buf);
+      state->conn_handle = -1;
       return;
     }
 
@@ -2369,7 +2470,7 @@ dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
  *       -> remote ROLLBACK + disconnect
  *
  *   This asymmetric open/close design prevents partial writes on remote:
- *   the DML sink uses CCI_AUTOCOMMIT_FALSE (ignores DBLINK_AUTO_COMMIT) and
+ *   with DBLINK_AUTO_COMMIT off, the DML sink uses CCI_AUTOCOMMIT_FALSE and
  *   ties remote commit/rollback to the local transaction:
  *     - On error: local txn abort -> remote ROLLBACK -> no partial data on remote
  *     - On success: local txn commit -> remote COMMIT -> all-or-nothing semantics
@@ -2377,6 +2478,10 @@ dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
  *   Error path (row-level sink failure, not local txn abort): the caller closes this stmt handle
  *   first, then calls dblink_dml_stmt_abort(), which rolls this statement back to its savepoint, or
  *   tears the connection down when no savepoint is available.
+ *
+ *   All of the above holds when DBLINK_AUTO_COMMIT is off. When it is on, the connection is the
+ *   statement's own. dblink_dml_stmt_done() closes it after the commit, and dblink_dml_stmt_abort()
+ *   after the rollback.
  */
 void
 dblink_dml_close (DBLINK_DML_STATE * state)
@@ -2389,5 +2494,6 @@ dblink_dml_close (DBLINK_DML_STATE * state)
 
   /* Remote connection is NOT closed here.
    * It remains in the dblink pool until the local transaction ends;
-   * qmgr_check_dblink_trans() then remote COMMIT/ROLLBACK + disconnect. */
+   * qmgr_check_dblink_trans() then remote COMMIT/ROLLBACK + disconnect.
+   * With DBLINK_AUTO_COMMIT on, see the Note above. */
 }

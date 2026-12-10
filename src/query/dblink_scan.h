@@ -138,8 +138,12 @@ struct dblink_dml_state
 				 * (unsupported by the remote, or the request failed), so a failure must roll
 				 * back and tear down the whole remote transaction; the local transaction's
 				 * commit is then refused only when that rollback discards work of earlier
-				 * statements (the connection's has_uncommitted_dml mark). */
+				 * statements (the connection's has_uncommitted_dml mark).
+				 * Always false when commit_at_stmt_end (no savepoint). */
   bool rows_sent;		/* this statement has executed at least one row on the remote */
+  bool commit_at_stmt_end;	/* true: DBLINK_AUTO_COMMIT is on. The connection is this
+				 * statement's own. It commits when the statement succeeds,
+				 * and is closed when the statement ends. */
 };
 
 /* Assignments a remote ON DUPLICATE KEY UPDATE clause carries. cols[i] is the remote column name. exprs[i] is
@@ -167,7 +171,7 @@ extern int dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const
 			    const DBLINK_ODKU_ASSIGNS * odku, DBLINK_DML_STATE * state);
 extern int dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VALUE ** vals,
 				   int num_vals, int *affected_rows);
-extern void dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state);
+extern int dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state);
 extern void dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state);
 extern void dblink_dml_close (DBLINK_DML_STATE * state);
 
