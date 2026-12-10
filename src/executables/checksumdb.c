@@ -1609,17 +1609,21 @@ chksum_set_repl_info_and_demote_table_lock (const char *table_name, const char *
  * Note:
  *   dst is truncated, still nul-terminated, if it is too small; table_name is bounded by
  *   DB_MAX_IDENTIFIER_LENGTH, so callers size dst at 2 * DB_MAX_IDENTIFIER_LENGTH + 1.
+ *
+ *   with no_backslash_escapes off, a backslash is also an escape character inside '...', so a lone
+ *   backslash right before the doubled quote would consume one of the two quotes; double it too.
  */
 static void
 chksum_escape_quotes (const char *src, char *dst, size_t dst_size)
 {
+  bool double_backslash = !prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES);
   size_t i, j;
 
   for (i = 0, j = 0; src[i] != '\0' && j + 1 < dst_size; i++)
     {
-      if (src[i] == '\'' && j + 2 < dst_size)
+      if ((src[i] == '\'' || (double_backslash && src[i] == '\\')) && j + 2 < dst_size)
 	{
-	  dst[j++] = '\'';
+	  dst[j++] = src[i];
 	}
       dst[j++] = src[i];
     }
