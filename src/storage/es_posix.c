@@ -404,9 +404,9 @@ es_is_lob_file_path (const char *path)
 	}
     }
 
-  /* file: <meta>.<20 digits>_<4 digits> */
+  /* file: <meta>.<20 digits>_<4 digits>, where meta is empty for a LOB without meta data */
   name_len = strlen (name);
-  if (name_len <= ES_POSIX_UNIQUE_SUFFIX_LEN)
+  if (name_len < ES_POSIX_UNIQUE_SUFFIX_LEN)
     {
       return false;
     }
@@ -432,15 +432,16 @@ es_is_lob_file_path (const char *path)
  * return: NO_ERROR or ER_ES_INVALID_PATH
  * path(in): path from the request
  *
- * NOTE: a relative path is resolved under lob_base_path and must not climb out with "..".
+ * NOTE: every path must end with a LOB file name of the form es_get_unique_name makes.
+ *       A relative path is resolved under lob_base_path and must not climb out with "..".
  *       An absolute path must be under lob_base_path, or name a LOB file of the form
  *       es_get_unique_name makes: the servers before relative locators wrote the absolute
  *       path into the locator, and unloaddb/loaddb carry it to a database whose
  *       lob_base_path is another directory. Such a path must exist, and must still have
- *       that form once its links are resolved.
+ *       that form once its links are resolved, when resolve_link is true.
  */
-int
-es_posix_check_client_path (const char *path)
+static int
+es_posix_check_client_path_internal (const char *path, bool resolve_link)
 {
   const char *p, *e;
   size_t base_len;
@@ -462,6 +463,12 @@ es_posix_check_client_path (const char *path)
 	}
     }
 
+  /* every path of a locator ends with the name es_get_unique_name makes */
+  if (!es_is_lob_file_path (path))
+    {
+      goto invalid;
+    }
+
   if (!IS_ABS_PATH (path))
     {
       return NO_ERROR;
@@ -477,7 +484,11 @@ es_posix_check_client_path (const char *path)
       return NO_ERROR;
     }
 
-  if (es_is_lob_file_path (path))
+  if (!resolve_link)
+    {
+      return NO_ERROR;
+    }
+  else
     {
       char resolved[PATH_MAX];
 
@@ -491,6 +502,34 @@ es_posix_check_client_path (const char *path)
 invalid:
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, path != NULL ? path : "");
   return ER_ES_INVALID_PATH;
+}
+
+/*
+ * es_posix_check_client_path - check a path the server will open for a client
+ *
+ * return: NO_ERROR or ER_ES_INVALID_PATH
+ * path(in): path from the request
+ */
+int
+es_posix_check_client_path (const char *path)
+{
+  return es_posix_check_client_path_internal (path, true);
+}
+
+/*
+ * es_posix_check_client_locator_path - check a path a client registers as a LOB locator
+ *
+ * return: NO_ERROR or ER_ES_INVALID_PATH
+ * path(in): path of the locator
+ *
+ * NOTE: the server only unlinks or renames a locator file at the end of the transaction, and
+ *       neither follows a link in the last component. The file may be gone already: deleting
+ *       a row whose LOB file was removed registers the locator of that file.
+ */
+int
+es_posix_check_client_locator_path (const char *path)
+{
+  return es_posix_check_client_path_internal (path, false);
 }
 #endif /* SA_MODE || SERVER_MODE */
 
