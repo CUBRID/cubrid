@@ -3013,6 +3013,9 @@ log_2pc_recovery (THREAD_ENTRY * thread_p)
 
       LOG_SET_CURRENT_TRAN_INDEX (thread_p, i);
 
+      /* a recovered transaction does not tell which catalogs it changed, so its commit moves the authorization epoch */
+      tdes->auth_modified = true;
+
       switch (tdes->state)
 	{
 	case TRAN_UNACTIVE_2PC_COLLECTING_PARTICIPANT_VOTES:
