@@ -6980,6 +6980,10 @@ trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UI
   log_fp = trace_log_start (thread_p, title);
   if (log_fp == NULL)
     {
+      if (sql_id != NULL)
+	{
+	  free (sql_id);
+	}
       return 0;
     }
 
