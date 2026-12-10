@@ -4265,9 +4265,18 @@ vacuum_finished_block_vacuum (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data,
       if (error_level == VACUUM_ER_LOG_ERROR)
 	{
 #if defined (SERVER_MODE)
-	  /* The master logs the interruption when it schedules the next run (vacuum_retry_note_interrupted). */
-	  vacuum_er_log (VACUUM_ER_LOG_WORKER | VACUUM_ER_LOG_JOBS, "Processing log block %lld stops before its end.",
-			 (long long int) data->get_blockid ());
+	  if (vacuum_Data.shutdown_sequence.is_shutdown_requested ())
+	    {
+	      /* The master may have stopped, and vacuum_finalize marks the block without a schedule. */
+	      vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
+				   "Processing log block %lld is interrupted!", (long long int) data->get_blockid ());
+	    }
+	  else
+	    {
+	      /* The master logs the interruption when it schedules the next run (vacuum_retry_note_interrupted). */
+	      vacuum_er_log (VACUUM_ER_LOG_WORKER | VACUUM_ER_LOG_JOBS,
+			     "Processing log block %lld stops before its end.", (long long int) data->get_blockid ());
+	    }
 #else /* !SERVER_MODE */
 	  vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
 			       "Processing log block %lld is interrupted!", (long long int) data->get_blockid ());

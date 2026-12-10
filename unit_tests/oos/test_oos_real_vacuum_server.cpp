@@ -1449,21 +1449,52 @@ class OosRealVacuumHeaderHeld : public OosRealVacuum
       return count_occurrences (server_log (), "Processing log block " + std::to_string (block) + " is interrupted");
     }
 
-    /* The server log time of each run's "interrupted" line, in milliseconds since midnight. */
-    std::vector<long long> interrupted_times_ms (VACUUM_LOG_BLOCKID block)
+    /* Reads the server log every 5 ms and returns when each "interrupted" line of block appeared, in milliseconds
+     * after the first. Waits at most first_within for the first line, and then window. The log's Time: stamps are not
+     * used: they take the seconds from time () and the milliseconds from gettimeofday (), so a stamp can be one
+     * second early. */
+    std::vector<long long> watch_interrupted_runs (VACUUM_LOG_BLOCKID block, std::chrono::seconds first_within,
+	std::chrono::seconds window)
     {
-      const std::string log = server_log ();
-      const std::string line = "Processing log block " + std::to_string (block) + " is interrupted";
+      using steady = std::chrono::steady_clock;
+      const std::string line = "Processing log block " + std::to_string (block) + " is interrupted (";
       std::vector<long long> times;
-      for (size_t pos = log.find (line); pos != std::string::npos; pos = log.find (line, pos + line.size ()))
+      steady::time_point first {};
+      steady::time_point deadline = steady::now () + first_within;
+      std::streamoff offset = (std::streamoff) server_log_start;
+      std::string pending;
+      while (steady::now () < deadline)
 	{
-	  int h, m, s, ms;
-	  const size_t stamp = log.rfind ("Time: ", pos);
-	  if (stamp != std::string::npos
-	      && sscanf (log.c_str () + stamp, "Time: %*d/%*d/%*d %d:%d:%d.%d", &h, &m, &s, &ms) == 4)
+	  std::ifstream in (er_get_msglog_filename ());
+	  in.seekg (0, std::ios::end);
+	  if (in.tellg () < offset)
 	    {
-	      times.push_back (((h * 60LL + m) * 60 + s) * 1000 + ms);
+	      offset = 0;
 	    }
+	  in.seekg (offset);
+	  const std::string chunk ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char> ());
+	  const steady::time_point now = steady::now ();
+	  offset += (std::streamoff) chunk.size ();
+	  pending += chunk;
+	  const size_t complete = pending.rfind ('\n');
+	  if (complete != std::string::npos)
+	    {
+	      for (int found = count_occurrences (pending.substr (0, complete + 1), line); found > 0; found--)
+		{
+		  if (times.empty ())
+		    {
+		      first = now;
+		      deadline = now + window;
+		    }
+		  times.push_back (std::chrono::duration_cast<std::chrono::milliseconds> (now - first).count ());
+		}
+	      pending.erase (0, complete + 1);
+	    }
+	  if (times.empty ())
+	    {
+	      (void) vacuum_wakeup_master_daemon ();
+	    }
+	  std::this_thread::sleep_for (std::chrono::milliseconds (5));
 	}
       return times;
     }
@@ -1967,24 +1998,20 @@ TEST_F (OosRealVacuumHeaderHeld, LastingFailureWaitsTwiceAsLongAfterEachRun)
 
   PGBUF_WATCHER header_watcher;
   const bool held = hold_header_and_close_blocks (header_watcher, block);
-  const bool failed = held && wait_for_vacuum ([this, block] { return interrupted_runs (block) >= 1; }, 30);
   /* With one run a second, 10 or 11 runs would start in this window. */
   const int window_s = 10;
-  if (failed)
-    {
-      std::this_thread::sleep_for (std::chrono::seconds (window_s));
-    }
-  const std::vector<long long> times = interrupted_times_ms (block);
+  const std::vector<long long> times = held ? watch_interrupted_runs (block, std::chrono::seconds (30),
+				       std::chrono::seconds (window_s)) : std::vector<long long> ();
+  const bool failed = !times.empty ();
   const int lookups = deferrals ();
   const std::string log = server_log ();
   const bool kept = !row_removed (slot_record_type (heap_oid)) && !oos_unreadable (oos_oid);
   release_header (header_watcher);
 
-  const long long day_ms = 24 * 60 * 60 * 1000LL;
   std::string gaps;
   for (size_t i = 1; i < times.size (); i++)
     {
-      gaps += " " + std::to_string ((times[i] - times[i - 1] + day_ms) % day_ms);
+      gaps += " " + std::to_string (times[i] - times[i - 1]);
     }
   printf ("[CBRD-28276] lasting failure: block %lld interrupted %zu times in %d s after its first run, %d deferred "
 	  "lookups, ms between runs:%s\n", (long long) block, times.size (), window_s, lookups, gaps.c_str ());
@@ -1995,11 +2022,11 @@ TEST_F (OosRealVacuumHeaderHeld, LastingFailureWaitsTwiceAsLongAfterEachRun)
   EXPECT_GE (times.size (), 3u) << "vacuum stopped running the interrupted log block";
   EXPECT_LE (times.size (), 4u) << "vacuum ran the interrupted log block more often than at 0, 1, 3 and 7 s";
   /* The master logs a run when it learns of it and lets the next one start after the wait, so the next line comes
-   * at least the wait later, less the time the master takes to write the line. */
+   * at least the wait later, less the time the master takes to write the line and the 5 ms between reads. */
   for (size_t i = 1; i < times.size (); i++)
     {
       const long long wait_ms = 1000LL << (i - 1);
-      EXPECT_GE ((times[i] - times[i - 1] + day_ms) % day_ms, wait_ms - 10)
+      EXPECT_GE (times[i] - times[i - 1], wait_ms - 50)
 	  << "run " << i + 1 << " of the log block started before its wait of " << wait_ms << " ms was over";
     }
   /* One deferred lookup per run, and one error line per run while the wait grows. */

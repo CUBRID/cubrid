@@ -51,6 +51,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -656,6 +657,7 @@ namespace
   const int EXIT_BLOCK_NOT_INTERRUPTED = 15;
   const int EXIT_VACUUMED_WHILE_HELD = 27;
   const int EXIT_RESTART_LEFT_CHAIN = 28;
+  const int EXIT_RESTART_KEPT_WAIT = 29;
 
   struct restart_layout
   {
@@ -792,7 +794,8 @@ namespace
     std::_Exit (EXIT_STOPPED_WHILE_BLOCK_WAITS);
   }
 
-  /* Step 2: restart, then vacuum must run the interrupted block again and reclaim the deleted row's OOS values. */
+  /* Step 2: restart, then vacuum must run the interrupted block again, without the wait it had before the stop, and
+   * reclaim the deleted row's OOS values. */
   void
   restart_and_vacuum_waiting_block (const restart_layout &layout_in)
   {
@@ -801,16 +804,27 @@ namespace
       {
 	std::_Exit (EXIT_BOOT_FAILED);
       }
-    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (30);
+    const auto booted = std::chrono::steady_clock::now ();
+    const auto deadline = booted + std::chrono::seconds (30);
     while ((!oos_unreadable (layout.oos_oids[0]) || !oos_unreadable (layout.oos_oids[1]))
 	   && std::chrono::steady_clock::now () < deadline)
       {
 	(void) vacuum_wakeup_master_daemon ();
-	std::this_thread::sleep_for (std::chrono::milliseconds (100));
+	std::this_thread::sleep_for (std::chrono::milliseconds (20));
       }
+    const long long reclaimed_ms = (long long) std::chrono::duration_cast<std::chrono::milliseconds>
+				   (std::chrono::steady_clock::now () - booted).count ();
+    printf ("[CBRD-28276] restart: OOS values of block %lld reclaimed %lld ms after the boot\n",
+	    (long long) layout.delete_block, reclaimed_ms);
+    fflush (stdout);
     if (!oos_unreadable (layout.oos_oids[0]) || !oos_unreadable (layout.oos_oids[1]))
       {
 	std::_Exit (EXIT_RESTART_LEFT_CHAIN);
+      }
+    if (reclaimed_ms >= 2000)
+      {
+	/* The block waited 2 seconds when the server stopped. */
+	std::_Exit (EXIT_RESTART_KEPT_WAIT);
       }
 
     (void) xheap_destroy (thread_p, &layout.hfid, &layout.class_oid);
@@ -953,6 +967,7 @@ TEST (OosServerVacuumRestart, RestartRunsTheInterruptedBlockAgainAndReclaimsItsC
   const int restarted = wait_child (pid);
   EXPECT_EQ (restarted, 0) << "restart: " << EXIT_BOOT_FAILED << ": boot (recovery) failed; "
 			   << EXIT_RESTART_LEFT_CHAIN << ": vacuum did not reclaim the deleted row's OOS values; "
+			   << EXIT_RESTART_KEPT_WAIT << ": vacuum reclaimed them 2 seconds or more after the boot; "
 			   << "134: abort (assert); -2: hung, killed";
 }
 

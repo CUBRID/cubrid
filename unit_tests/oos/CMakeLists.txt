@@ -495,6 +495,9 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
     ENVIRONMENT "${OOS_HEADER_HELD_ENV}"
 )
+# A release build skips the case, because a real page latch timeout adds its own wait to each run. ctest then reports
+# it as skipped, not passed.
+set_tests_properties(test_oos_real_vacuum_latch_timeout_backoff PROPERTIES SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
 
 # A timed-out wait in vacuum's reclaim of a committed UPDATE's dropped chain leaves the log block for a later run
 # instead of stopping the server (CBRD-28377). The cases inject the failure through a unit-test hook, so they need
