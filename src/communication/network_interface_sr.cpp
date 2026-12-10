@@ -10745,6 +10745,12 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	}
     }
 
+  if (error != NO_ERROR)
+    {
+      /* the session state took the parameters only if both the session and its parameters were set */
+      sysprm_free_session_parameters (&session_params);
+    }
+
   area_size = 0;
   if (error == NO_ERROR)
     {
