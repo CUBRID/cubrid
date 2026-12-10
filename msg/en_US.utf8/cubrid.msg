@@ -1574,13 +1574,15 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
 
-1433 Object %1$d|%2$d|%3$d of class %4$s references a broken out-of-row storage (OOS) value: %5$s.
+1433 Cannot prepare the transaction: %1$d transactions are already prepared and wait for their decision. Raise up max_prepared_transactions parameter.
 
-1434 The out-of-row storage (OOS) value chain at head OOS OID %1$d|%2$d|%3$d (value length %4$d) in OOS file %5$d|%6$d of class %7$s is not referenced by any record.
+1434 Object %1$d|%2$d|%3$d of class %4$s references a broken out-of-row storage (OOS) value: %5$s.
 
-1435 The check for out-of-row storage (OOS) value chains that no record references was skipped: %1$s.
+1435 The out-of-row storage (OOS) value chain at head OOS OID %1$d|%2$d|%3$d (value length %4$d) in OOS file %5$d|%6$d of class %7$s is not referenced by any record.
 
-1436 Last Error
+1436 The check for out-of-row storage (OOS) value chains that no record references was skipped: %1$s.
+
+1437 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
