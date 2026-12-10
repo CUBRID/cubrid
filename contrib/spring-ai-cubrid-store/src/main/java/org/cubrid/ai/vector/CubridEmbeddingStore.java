@@ -10,6 +10,7 @@
 
 package org.cubrid.ai.vector;
 
+import cubrid.jdbc.driver.CUBRIDSparseVector;
 import cubrid.jdbc.driver.CUBRIDVector;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -36,7 +37,8 @@ public class CubridEmbeddingStore {
     public enum DistanceType {
         COSINE("VEC_COSINE_DISTANCE", "COSINE"),
         L2("VEC_L2_DISTANCE", "L2"),
-        NEG_INNER_PRODUCT("VEC_NEG_INNER_PRODUCT", "INNER_PRODUCT");
+        NEG_INNER_PRODUCT("VEC_NEG_INNER_PRODUCT", "INNER_PRODUCT"),
+        L1("VEC_L1_DISTANCE", "L1");
 
         private final String sqlFunction;
         private final String indexMetric;
@@ -113,9 +115,11 @@ public class CubridEmbeddingStore {
     private final int hnswEfConstruction;
     private final String quantization;
     private final String storage;
+    private final int parallel;
+    private final String wherePredicate;
 
     public CubridEmbeddingStore(DataSource dataSource, String tableName, int dimensions) {
-        this(dataSource, tableName, dimensions, DistanceType.COSINE, 16, 64, "INT8", "AUX_TABLE");
+        this(dataSource, tableName, dimensions, DistanceType.COSINE, 16, 64, "INT8", "AUX_TABLE", 0, null);
     }
 
     public CubridEmbeddingStore(
@@ -126,7 +130,7 @@ public class CubridEmbeddingStore {
             int hnswM,
             int hnswEfConstruction,
             String quantization) {
-        this(dataSource, tableName, dimensions, distanceType, hnswM, hnswEfConstruction, quantization, "AUX_TABLE");
+        this(dataSource, tableName, dimensions, distanceType, hnswM, hnswEfConstruction, quantization, "AUX_TABLE", 0, null);
     }
 
     public CubridEmbeddingStore(
@@ -138,6 +142,20 @@ public class CubridEmbeddingStore {
             int hnswEfConstruction,
             String quantization,
             String storage) {
+        this(dataSource, tableName, dimensions, distanceType, hnswM, hnswEfConstruction, quantization, storage, 0, null);
+    }
+
+    public CubridEmbeddingStore(
+            DataSource dataSource,
+            String tableName,
+            int dimensions,
+            DistanceType distanceType,
+            int hnswM,
+            int hnswEfConstruction,
+            String quantization,
+            String storage,
+            int parallel,
+            String wherePredicate) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
         if (tableName == null || !SAFE_IDENTIFIER.matcher(tableName).matches()) {
             throw new IllegalArgumentException("Invalid table name: " + tableName);
@@ -151,12 +169,30 @@ public class CubridEmbeddingStore {
         this.distanceType = (distanceType != null) ? distanceType : DistanceType.COSINE;
         this.hnswM = hnswM;
         this.hnswEfConstruction = hnswEfConstruction;
-        this.quantization = (quantization != null) ? quantization.toUpperCase() : "INT8";
+        String qNorm = (quantization != null) ? quantization.trim().toUpperCase() : "INT8";
+        if (!"INT8".equals(qNorm) && !"FP16".equals(qNorm) && !"PQ8".equals(qNorm)
+                && !"BQ1".equals(qNorm) && !"NONE".equals(qNorm) && !"FP32".equals(qNorm)) {
+            throw new IllegalArgumentException("Unsupported HNSW quantization: " + quantization);
+        }
+        this.quantization = qNorm;
         String stNorm = (storage != null && !storage.trim().isEmpty()) ? storage.trim().toUpperCase() : "AUX_TABLE";
         if (!"AUX_TABLE".equals(stNorm) && !"DIRECT_PAGE".equals(stNorm)) {
             throw new IllegalArgumentException("Unsupported HNSW storage backend: " + storage);
         }
         this.storage = stNorm;
+        if (parallel < 0 || parallel > 64) {
+            throw new IllegalArgumentException("HNSW PARALLEL must be in [0, 64]: " + parallel);
+        }
+        this.parallel = parallel;
+        if (wherePredicate != null && !wherePredicate.trim().isEmpty()) {
+            String wp = wherePredicate.trim();
+            if (wp.contains(";") || wp.contains("--")) {
+                throw new IllegalArgumentException("Unsafe characters in partial index WHERE predicate");
+            }
+            this.wherePredicate = wp;
+        } else {
+            this.wherePredicate = null;
+        }
     }
 
     public String getTableName() {
@@ -179,29 +215,36 @@ public class CubridEmbeddingStore {
                 Statement st = conn.createStatement()) {
             st.execute(ddl);
             if (!vectorIndexExists(conn)) {
-                String idxDdl =
-                        "CREATE VECTOR INDEX "
-                                + indexName
-                                + " ON "
-                                + tableName
-                                + " (embedding) WITH ("
-                                + "TYPE='HNSW', "
-                                + "DISTANCE='"
-                                + distanceType.indexMetric()
-                                + "', "
-                                + "M="
-                                + hnswM
-                                + ", "
-                                + "EF_CONSTRUCTION="
-                                + hnswEfConstruction
-                                + ", "
-                                + "QUANTIZATION='"
-                                + quantization
-                                + "', "
-                                + "STORAGE='"
-                                + storage
-                                + "')";
-                st.execute(idxDdl);
+                StringBuilder idxDdl = new StringBuilder();
+                idxDdl.append("CREATE VECTOR INDEX ")
+                        .append(indexName)
+                        .append(" ON ")
+                        .append(tableName)
+                        .append(" (embedding) WITH (")
+                        .append("TYPE='HNSW', ")
+                        .append("DISTANCE='")
+                        .append(distanceType.indexMetric())
+                        .append("', ")
+                        .append("M=")
+                        .append(hnswM)
+                        .append(", ")
+                        .append("EF_CONSTRUCTION=")
+                        .append(hnswEfConstruction)
+                        .append(", ")
+                        .append("QUANTIZATION='")
+                        .append(quantization)
+                        .append("', ")
+                        .append("STORAGE='")
+                        .append(storage)
+                        .append('\'');
+                if (parallel > 0) {
+                    idxDdl.append(", PARALLEL=").append(parallel);
+                }
+                idxDdl.append(')');
+                if (wherePredicate != null) {
+                    idxDdl.append(" WHERE ").append(wherePredicate);
+                }
+                st.execute(idxDdl.toString());
             }
         }
     }
@@ -315,6 +358,87 @@ public class CubridEmbeddingStore {
                 Statement st = conn.createStatement()) {
             st.execute("ALTER VECTOR INDEX " + indexName + " ON " + tableName + " REBUILD");
         }
+    }
+
+    /** Online non-blocking concurrent rebuild (Phase 4 WP-16). */
+    public void rebuildIndexConcurrently() throws SQLException {
+        try (Connection conn = dataSource.getConnection();
+                Statement st = conn.createStatement()) {
+            st.execute("ALTER VECTOR INDEX " + indexName + " ON " + tableName + " REBUILD CONCURRENTLY");
+        }
+    }
+
+    /** Single-SQL Dense + Sparse Hybrid search fused via native {@code VEC_RRF_SCORE}. */
+    public List<Match> hybridFindRelevant(
+            float[] denseQuery,
+            CUBRIDSparseVector sparseQuery,
+            String sparseColumn,
+            int maxResults,
+            int rrfK)
+            throws SQLException {
+        Objects.requireNonNull(sparseQuery, "sparseQuery must not be null");
+        if (sparseColumn == null || !SAFE_IDENTIFIER.matcher(sparseColumn).matches()) {
+            throw new IllegalArgumentException("Invalid sparse column name: " + sparseColumn);
+        }
+        int effectiveTopK = Math.max(1, maxResults);
+        int effectiveRrfK = Math.max(1, rrfK);
+        int candidateLimit = Math.max(effectiveTopK * 4, 50);
+
+        String sql =
+                "WITH dense_top AS ("
+                        + "  SELECT id, ROWNUM AS d_rank FROM ("
+                        + "    SELECT id FROM "
+                        + tableName
+                        + "    WHERE embedding IS NOT NULL"
+                        + "    ORDER BY "
+                        + distanceType.sqlFunction()
+                        + "(embedding, ?) ASC LIMIT ?"
+                        + "  )"
+                        + "), sparse_top AS ("
+                        + "  SELECT id, ROWNUM AS s_rank FROM ("
+                        + "    SELECT id FROM "
+                        + tableName
+                        + "    WHERE "
+                        + sparseColumn
+                        + " IS NOT NULL"
+                        + "    ORDER BY VEC_NEG_INNER_PRODUCT("
+                        + sparseColumn
+                        + ", ?) ASC LIMIT ?"
+                        + "  )"
+                        + "), fused AS ("
+                        + "  SELECT COALESCE(d.id, s.id) AS id, "
+                        + "         VEC_RRF_SCORE(d.d_rank, s.s_rank, ?) AS rrf_score"
+                        + "  FROM dense_top d FULL OUTER JOIN sparse_top s ON d.id = s.id"
+                        + ")"
+                        + "SELECT t.id, t.content, t.metadata, f.rrf_score "
+                        + "FROM fused f JOIN "
+                        + tableName
+                        + " t ON t.id = f.id "
+                        + "ORDER BY f.rrf_score DESC LIMIT ?";
+
+        List<Match> results = new ArrayList<>();
+        try (Connection conn = dataSource.getConnection();
+                PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setObject(1, new CUBRIDVector(denseQuery));
+            ps.setInt(2, candidateLimit);
+            ps.setObject(3, sparseQuery);
+            ps.setInt(4, candidateLimit);
+            ps.setInt(5, effectiveRrfK);
+            ps.setInt(6, effectiveTopK);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    double rrf = rs.getDouble("rrf_score");
+                    results.add(
+                            new Match(
+                                    rs.getString("id"),
+                                    rs.getString("content"),
+                                    rs.getString("metadata"),
+                                    rrf,
+                                    -rrf));
+                }
+            }
+        }
+        return results;
     }
 
     public String getIndexStatsJson() throws SQLException {

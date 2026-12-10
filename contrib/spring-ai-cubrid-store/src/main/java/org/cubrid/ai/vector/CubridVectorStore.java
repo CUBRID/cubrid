@@ -12,6 +12,7 @@ package org.cubrid.ai.vector;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import cubrid.jdbc.driver.CUBRIDSparseVector;
 import cubrid.jdbc.driver.CUBRIDVector;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -42,7 +43,8 @@ public class CubridVectorStore implements VectorStore {
     public enum DistanceType {
         COSINE("VEC_COSINE_DISTANCE", "COSINE"),
         L2("VEC_L2_DISTANCE", "L2"),
-        NEG_INNER_PRODUCT("VEC_NEG_INNER_PRODUCT", "INNER_PRODUCT");
+        NEG_INNER_PRODUCT("VEC_NEG_INNER_PRODUCT", "INNER_PRODUCT"),
+        L1("VEC_L1_DISTANCE", "L1");
 
         private final String sqlFunction;
         private final String indexMetric;
@@ -62,13 +64,24 @@ public class CubridVectorStore implements VectorStore {
     }
 
     public record HnswConfig(
-            int m, int efConstruction, String quantization, String storage, boolean createIndex) {
+            int m,
+            int efConstruction,
+            String quantization,
+            String storage,
+            int parallel,
+            String wherePredicate,
+            boolean createIndex) {
         public static HnswConfig defaults() {
-            return new HnswConfig(16, 64, "INT8", "AUX_TABLE", true);
+            return new HnswConfig(16, 64, "INT8", "AUX_TABLE", 0, null, true);
         }
 
         public HnswConfig(int m, int efConstruction, String quantization, boolean createIndex) {
-            this(m, efConstruction, quantization, "AUX_TABLE", createIndex);
+            this(m, efConstruction, quantization, "AUX_TABLE", 0, null, createIndex);
+        }
+
+        public HnswConfig(
+                int m, int efConstruction, String quantization, String storage, boolean createIndex) {
+            this(m, efConstruction, quantization, storage, 0, null, createIndex);
         }
 
         public HnswConfig {
@@ -82,6 +95,7 @@ public class CubridVectorStore implements VectorStore {
                     || (!quantization.equalsIgnoreCase("INT8")
                             && !quantization.equalsIgnoreCase("FP16")
                             && !quantization.equalsIgnoreCase("PQ8")
+                            && !quantization.equalsIgnoreCase("BQ1")
                             && !quantization.equalsIgnoreCase("NONE")
                             && !quantization.equalsIgnoreCase("FP32"))) {
                 throw new IllegalArgumentException("Unsupported HNSW quantization: " + quantization);
@@ -91,6 +105,17 @@ public class CubridVectorStore implements VectorStore {
             } else if (!storage.equalsIgnoreCase("AUX_TABLE")
                     && !storage.equalsIgnoreCase("DIRECT_PAGE")) {
                 throw new IllegalArgumentException("Unsupported HNSW storage backend: " + storage);
+            }
+            if (parallel < 0 || parallel > 64) {
+                throw new IllegalArgumentException("HNSW PARALLEL must be in [0, 64]: " + parallel);
+            }
+            if (wherePredicate != null) {
+                wherePredicate = wherePredicate.trim();
+                if (wherePredicate.isEmpty()) {
+                    wherePredicate = null;
+                } else if (wherePredicate.contains(";") || wherePredicate.contains("--")) {
+                    throw new IllegalArgumentException("Unsafe characters in partial index WHERE predicate");
+                }
             }
         }
     }
@@ -166,29 +191,37 @@ public class CubridVectorStore implements VectorStore {
         jdbcTemplate.execute(createTable);
 
         if (hnswConfig.createIndex() && !vectorIndexExists()) {
-            String createIndex =
-                    "CREATE VECTOR INDEX "
-                            + indexName
-                            + " ON "
-                            + tableName
-                            + " (embedding) WITH ("
-                            + "TYPE='HNSW', "
-                            + "DISTANCE='"
-                            + distanceType.indexMetric()
-                            + "', "
-                            + "M="
-                            + hnswConfig.m()
-                            + ", "
-                            + "EF_CONSTRUCTION="
-                            + hnswConfig.efConstruction()
-                            + ", "
-                            + "QUANTIZATION='"
-                            + hnswConfig.quantization().toUpperCase()
-                            + "', "
-                            + "STORAGE='"
-                            + hnswConfig.storage().toUpperCase()
-                            + "')";
-            jdbcTemplate.execute(createIndex);
+            StringBuilder createIndex = new StringBuilder();
+            createIndex
+                    .append("CREATE VECTOR INDEX ")
+                    .append(indexName)
+                    .append(" ON ")
+                    .append(tableName)
+                    .append(" (embedding) WITH (")
+                    .append("TYPE='HNSW', ")
+                    .append("DISTANCE='")
+                    .append(distanceType.indexMetric())
+                    .append("', ")
+                    .append("M=")
+                    .append(hnswConfig.m())
+                    .append(", ")
+                    .append("EF_CONSTRUCTION=")
+                    .append(hnswConfig.efConstruction())
+                    .append(", ")
+                    .append("QUANTIZATION='")
+                    .append(hnswConfig.quantization().toUpperCase())
+                    .append("', ")
+                    .append("STORAGE='")
+                    .append(hnswConfig.storage().toUpperCase())
+                    .append('\'');
+            if (hnswConfig.parallel() > 0) {
+                createIndex.append(", PARALLEL=").append(hnswConfig.parallel());
+            }
+            createIndex.append(')');
+            if (hnswConfig.wherePredicate() != null) {
+                createIndex.append(" WHERE ").append(hnswConfig.wherePredicate());
+            }
+            jdbcTemplate.execute(createIndex.toString());
         }
     }
 
@@ -220,6 +253,111 @@ public class CubridVectorStore implements VectorStore {
         if (vectorIndexExists()) {
             jdbcTemplate.execute("ALTER VECTOR INDEX " + indexName + " ON " + tableName + " REBUILD");
         }
+    }
+
+    /** Online non-blocking concurrent rebuild (Phase 4 WP-16: Shadow Graph + Catch-Up + Atomic Swap). */
+    public void rebuildIndexConcurrently() {
+        if (vectorIndexExists()) {
+            jdbcTemplate.execute(
+                    "ALTER VECTOR INDEX " + indexName + " ON " + tableName + " REBUILD CONCURRENTLY");
+        }
+    }
+
+    /**
+     * Single-SQL Dense + Sparse Hybrid RAG search fused via CUBRID native {@code VEC_RRF_SCORE}.
+     * Expects a {@code SPARSEVEC(D)} column (default {@code sparse_emb}) on the store table.
+     */
+    public List<Document> hybridSearch(
+            String query, CUBRIDSparseVector sparseQuery, int topK, int rrfK) {
+        return hybridSearch(query, sparseQuery, "sparse_emb", topK, rrfK);
+    }
+
+    public List<Document> hybridSearch(
+            String query,
+            CUBRIDSparseVector sparseQuery,
+            String sparseColumn,
+            int topK,
+            int rrfK) {
+        Objects.requireNonNull(query, "query must not be null");
+        Objects.requireNonNull(sparseQuery, "sparseQuery must not be null");
+        if (sparseColumn == null || !SAFE_IDENTIFIER.matcher(sparseColumn).matches()) {
+            throw new IllegalArgumentException("Invalid sparse column name: " + sparseColumn);
+        }
+        int effectiveTopK = Math.max(1, topK);
+        int effectiveRrfK = Math.max(1, rrfK);
+        int candidateLimit = Math.max(effectiveTopK * 4, 50);
+
+        float[] queryVec = embeddingModel.embed(query);
+        CUBRIDVector cubDense;
+        try {
+            cubDense = new CUBRIDVector(queryVec);
+        } catch (SQLException e) {
+            throw new IllegalArgumentException("Invalid query embedding vector", e);
+        }
+
+        String sql =
+                "WITH dense_top AS ("
+                        + "  SELECT id, ROWNUM AS d_rank FROM ("
+                        + "    SELECT id FROM "
+                        + tableName
+                        + "    WHERE embedding IS NOT NULL"
+                        + "    ORDER BY "
+                        + distanceType.sqlFunction()
+                        + "(embedding, ?) ASC LIMIT ?"
+                        + "  )"
+                        + "), sparse_top AS ("
+                        + "  SELECT id, ROWNUM AS s_rank FROM ("
+                        + "    SELECT id FROM "
+                        + tableName
+                        + "    WHERE "
+                        + sparseColumn
+                        + " IS NOT NULL"
+                        + "    ORDER BY VEC_NEG_INNER_PRODUCT("
+                        + sparseColumn
+                        + ", ?) ASC LIMIT ?"
+                        + "  )"
+                        + "), fused AS ("
+                        + "  SELECT COALESCE(d.id, s.id) AS id, "
+                        + "         VEC_RRF_SCORE(d.d_rank, s.s_rank, ?) AS rrf_score"
+                        + "  FROM dense_top d FULL OUTER JOIN sparse_top s ON d.id = s.id"
+                        + ")"
+                        + "SELECT t.id, t.content, t.metadata, f.rrf_score "
+                        + "FROM fused f JOIN "
+                        + tableName
+                        + " t ON t.id = f.id "
+                        + "ORDER BY f.rrf_score DESC LIMIT ?";
+
+        return jdbcTemplate.query(
+                sql,
+                ps -> {
+                    ps.setObject(1, cubDense);
+                    ps.setInt(2, candidateLimit);
+                    ps.setObject(3, sparseQuery);
+                    ps.setInt(4, candidateLimit);
+                    ps.setInt(5, effectiveRrfK);
+                    ps.setInt(6, effectiveTopK);
+                },
+                (rs, rowNum) -> {
+                    double rrf = rs.getDouble("rrf_score");
+                    String id = rs.getString("id");
+                    String content = rs.getString("content");
+                    String metaJson = rs.getString("metadata");
+                    Map<String, Object> meta = new HashMap<>();
+                    if (metaJson != null && !metaJson.isEmpty()) {
+                        try {
+                            meta.putAll(MAPPER.readValue(metaJson, MAP_TYPE));
+                        } catch (Exception ignored) {
+                            // keep metadata empty on parse mismatch
+                        }
+                    }
+                    meta.put("rrf_score", rrf);
+                    return Document.builder()
+                            .id(id)
+                            .text(content)
+                            .metadata(meta)
+                            .score(rrf)
+                            .build();
+                });
     }
 
     public String getIndexStatsJson() {

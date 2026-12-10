@@ -1,5 +1,5 @@
 diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDConnectionPoolDataSource.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDConnectionPoolDataSource.java
---- a/src/jdbc/cubrid/jdbc/driver/CUBRIDConnectionPoolDataSource.java	2026-12-04 11:45:23.000000000 +0900
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDConnectionPoolDataSource.java	2026-12-10 16:48:16.743727274 +0900
 +++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDConnectionPoolDataSource.java	2026-12-07 16:22:13.192827913 +0900
 @@ -35,6 +35,7 @@
  import cubrid.jdbc.jci.UJCIManager;
@@ -20,7 +20,7 @@ diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.cla
      }
  }
 diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDDataSource.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDDataSource.java
---- a/src/jdbc/cubrid/jdbc/driver/CUBRIDDataSource.java	2026-12-04 11:45:23.000000000 +0900
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDDataSource.java	2026-12-10 16:48:16.744727294 +0900
 +++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDDataSource.java	2026-12-07 16:22:12.941823844 +0900
 @@ -35,6 +35,7 @@
  import cubrid.jdbc.jci.UJCIManager;
@@ -41,7 +41,7 @@ diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.cla
      }
  }
 diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDDriver.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDDriver.java
---- a/src/jdbc/cubrid/jdbc/driver/CUBRIDDriver.java	2026-12-04 11:45:23.000000000 +0900
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDDriver.java	2026-12-10 16:48:16.745727314 +0900
 +++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDDriver.java	2026-12-07 16:22:12.816821818 +0900
 @@ -52,6 +52,7 @@
  import java.text.SimpleDateFormat;
@@ -63,14 +63,17 @@ diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.cla
  
      private boolean existPropertiesFile(String filePath) {
 diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDPreparedStatement.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDPreparedStatement.java
---- a/src/jdbc/cubrid/jdbc/driver/CUBRIDPreparedStatement.java	2026-12-04 11:45:23.000000000 +0900
-+++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDPreparedStatement.java	2026-12-07 16:22:12.564817733 +0900
-@@ -486,6 +486,12 @@
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDPreparedStatement.java	2026-12-10 16:48:16.746727334 +0900
++++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDPreparedStatement.java	2026-12-10 16:47:23.807664798 +0900
+@@ -486,6 +486,15 @@
          } else if (x instanceof OffsetDateTime) {
              setOffsetDateTime(parameterIndex, (OffsetDateTime) x, targetSqlType);
              return;
 +        } else if (x instanceof CUBRIDVector) {
 +            setBytes(parameterIndex, ((CUBRIDVector) x).toBytes());
++            return;
++        } else if (x instanceof CUBRIDSparseVector) {
++            setBytes(parameterIndex, ((CUBRIDSparseVector) x).toBytes());
 +            return;
 +        } else if (x instanceof float[]) {
 +            setBytes(parameterIndex, new CUBRIDVector((float[]) x).toBytes());
@@ -78,12 +81,15 @@ diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.cla
          } else if (setJavaTimeObject(parameterIndex, x)) {
              return;
          }
-@@ -537,6 +543,12 @@
+@@ -537,6 +546,15 @@
          } else if (x instanceof Clob) {
              setClob(parameterIndex, (Clob) x);
              return;
 +        } else if (x instanceof CUBRIDVector) {
 +            setBytes(parameterIndex, ((CUBRIDVector) x).toBytes());
++            return;
++        } else if (x instanceof CUBRIDSparseVector) {
++            setBytes(parameterIndex, ((CUBRIDSparseVector) x).toBytes());
 +            return;
 +        } else if (x instanceof float[]) {
 +            setBytes(parameterIndex, new CUBRIDVector((float[]) x).toBytes());
@@ -92,15 +98,19 @@ diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.cla
              return;
          }
 diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDResultSet.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDResultSet.java
---- a/src/jdbc/cubrid/jdbc/driver/CUBRIDResultSet.java	2026-12-04 11:45:23.000000000 +0900
-+++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDResultSet.java	2026-12-07 16:22:12.690819776 +0900
-@@ -2372,6 +2372,17 @@
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDResultSet.java	2026-12-10 16:48:16.747727354 +0900
++++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDResultSet.java	2026-12-10 16:47:23.851665681 +0900
+@@ -2372,6 +2372,21 @@
          if (type == OffsetDateTime.class) {
              return type.cast(getOffsetDateTime(columnIndex));
          }
 +        if (type == CUBRIDVector.class) {
 +            byte[] raw = getBytes(columnIndex);
 +            return wasNull() ? null : type.cast(CUBRIDVector.fromBytes(raw));
++        }
++        if (type == CUBRIDSparseVector.class) {
++            byte[] raw = getBytes(columnIndex);
++            return wasNull() ? null : type.cast(CUBRIDSparseVector.fromBytes(raw));
 +        }
 +        if (type == float[].class) {
 +            byte[] raw = getBytes(columnIndex);
@@ -112,6 +122,335 @@ diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.cla
  
          throw con.createCUBRIDException(
                  CUBRIDJDBCErrorCode.invalid_value,
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDSparseVector.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDSparseVector.java
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDSparseVector.java	1970-01-01 09:00:00.000000000 +0900
++++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDSparseVector.java	2026-12-10 16:47:23.763663915 +0900
+@@ -0,0 +1,325 @@
++/*
++ * Copyright (C) 2008 Search Solution Corporation.
++ * Copyright (c) 2016 CUBRID Corporation.
++ *
++ * Redistribution and use in source and binary forms, with or without modification,
++ * are permitted provided that the following conditions are met:
++ *
++ * - Redistributions of source code must retain the above copyright notice,
++ *   this list of conditions and the following disclaimer.
++ *
++ * - Redistributions in binary form must reproduce the above copyright notice,
++ *   this list of conditions and the following disclaimer in the documentation
++ *   and/or other materials provided with the distribution.
++ *
++ * - Neither the name of the <ORGANIZATION> nor the names of its contributors
++ *   may be used to endorse or promote products derived from this software without
++ *   specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
++ * INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA,
++ * OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
++ * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
++ * OF SUCH DAMAGE.
++ *
++ */
++
++package cubrid.jdbc.driver;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.sql.SQLException;
++import java.util.Arrays;
++import java.util.LinkedHashMap;
++import java.util.Map;
++
++/**
++ * Immutable CUBRID {@code SPARSEVEC(D)} value wrapper compatible with CUBRID 11.5 binary CSR
++ * sparse vector format:
++ * {@code [flags(1B=0) | etype(1B=5) | ext_marker(2B LE=0xFFFF) | max_dim(4B LE) | nnz(4B LE) |
++ * uint32[nnz] LE (0-based strictly ascending) | float32[nnz] LE]}.
++ *
++ * <p>Text format follows the pgvector-compatible 1-based syntax {@code "{1:0.5,42:1.25}/30522"}.
++ */
++public final class CUBRIDSparseVector {
++    public static final int MIN_DIM = 1;
++    public static final int MAX_DIM = 1_000_000;
++    public static final int MAX_NNZ = 16_384;
++
++    private static final int HEADER_SIZE = 12;
++    private static final byte FLAG_NONE = 0x00;
++    private static final byte ELEM_TYPE_SPARSE_FP32 = 5;
++    private static final short EXT_MARKER = (short) 0xFFFF;
++
++    private final int maxDim;
++    private final int[] indices;
++    private final float[] values;
++
++    /**
++     * Constructs a sparse vector from 0-based index/value parallel arrays.
++     * Explicit zero values are dropped, entries are canonicalized in ascending index order,
++     * and duplicate indices or non-finite values are rejected.
++     */
++    public CUBRIDSparseVector(int maxDim, int[] indices, float[] values) throws SQLException {
++        if (maxDim < MIN_DIM || maxDim > MAX_DIM) {
++            throw new SQLException(
++                    "Sparse vector dimension must be between " + MIN_DIM + " and " + MAX_DIM + ": " + maxDim);
++        }
++        if (indices == null || values == null) {
++            throw new SQLException("Sparse vector indices and values must not be null");
++        }
++        if (indices.length != values.length) {
++            throw new SQLException(
++                    "Sparse vector indices length (" + indices.length + ") != values length (" + values.length + ")");
++        }
++
++        int n = indices.length;
++        long[] packed = new long[n];
++        int nonZeroCount = 0;
++        for (int i = 0; i < n; i++) {
++            int idx = indices[i];
++            float val = values[i];
++            if (idx < 0 || idx >= maxDim) {
++                throw new SQLException("Sparse vector index out of range [0, " + (maxDim - 1) + "]: " + idx);
++            }
++            if (!Float.isFinite(val)) {
++                throw new SQLException("Sparse vector contains non-finite value at index " + idx);
++            }
++            if (val != 0.0f) {
++                packed[nonZeroCount++] = (((long) idx) << 32) | (Float.floatToRawIntBits(val) & 0xFFFFFFFFL);
++            }
++        }
++        if (nonZeroCount > MAX_NNZ) {
++            throw new SQLException("Sparse vector nnz exceeds limit " + MAX_NNZ + ": " + nonZeroCount);
++        }
++
++        Arrays.sort(packed, 0, nonZeroCount);
++
++        int[] canonIdx = new int[nonZeroCount];
++        float[] canonVal = new float[nonZeroCount];
++        for (int i = 0; i < nonZeroCount; i++) {
++            int idx = (int) (packed[i] >>> 32);
++            if (i > 0 && idx == canonIdx[i - 1]) {
++                throw new SQLException("Duplicate index in sparse vector: " + idx);
++            }
++            canonIdx[i] = idx;
++            canonVal[i] = Float.intBitsToFloat((int) packed[i]);
++        }
++
++        this.maxDim = maxDim;
++        this.indices = canonIdx;
++        this.values = canonVal;
++    }
++
++    /** Constructs a sparse vector from a 0-based index-to-weight map. */
++    public CUBRIDSparseVector(int maxDim, Map<Integer, Float> entries) throws SQLException {
++        this(maxDim, extractIndices(entries), extractValues(entries));
++    }
++
++    private static int[] extractIndices(Map<Integer, Float> entries) throws SQLException {
++        if (entries == null) {
++            return new int[0];
++        }
++        int[] idx = new int[entries.size()];
++        int i = 0;
++        for (Integer k : entries.keySet()) {
++            if (k == null) {
++                throw new SQLException("Sparse vector map contains null index");
++            }
++            idx[i++] = k;
++        }
++        return idx;
++    }
++
++    private static float[] extractValues(Map<Integer, Float> entries) throws SQLException {
++        if (entries == null) {
++            return new float[0];
++        }
++        float[] vals = new float[entries.size()];
++        int i = 0;
++        for (Float v : entries.values()) {
++            if (v == null) {
++                throw new SQLException("Sparse vector map contains null value");
++            }
++            vals[i++] = v;
++        }
++        return vals;
++    }
++
++    public int getMaxDim() {
++        return maxDim;
++    }
++
++    public int getNnz() {
++        return indices.length;
++    }
++
++    /** Returns a defensive copy of 0-based strictly ascending non-zero indices. */
++    public int[] getIndices() {
++        return Arrays.copyOf(indices, indices.length);
++    }
++
++    /** Returns a defensive copy of non-zero FP32 weights aligned with {@link #getIndices()}. */
++    public float[] getValues() {
++        return Arrays.copyOf(values, values.length);
++    }
++
++    /** Returns an insertion-ordered map of 0-based index -> weight. */
++    public Map<Integer, Float> toMap() {
++        Map<Integer, Float> map = new LinkedHashMap<>(indices.length * 2 + 1);
++        for (int i = 0; i < indices.length; i++) {
++            map.put(indices[i], values[i]);
++        }
++        return map;
++    }
++
++    public byte[] toBytes() {
++        int nnz = indices.length;
++        ByteBuffer buf =
++                ByteBuffer.allocate(HEADER_SIZE + nnz * (Integer.BYTES + Float.BYTES))
++                        .order(ByteOrder.LITTLE_ENDIAN);
++        buf.put(FLAG_NONE);
++        buf.put(ELEM_TYPE_SPARSE_FP32);
++        buf.putShort(EXT_MARKER);
++        buf.putInt(maxDim);
++        buf.putInt(nnz);
++        for (int idx : indices) {
++            buf.putInt(idx);
++        }
++        for (float val : values) {
++            buf.putFloat(val == 0.0f ? 0.0f : val);
++        }
++        return buf.array();
++    }
++
++    public static CUBRIDSparseVector fromBytes(byte[] bytes) throws SQLException {
++        if (bytes == null) {
++            return null;
++        }
++        if (bytes.length < HEADER_SIZE) {
++            throw new SQLException("Invalid CUBRID sparse vector binary payload (too short)");
++        }
++        ByteBuffer buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
++        buf.get(); // flags
++        byte etype = buf.get();
++        int extMarker = buf.getShort() & 0xFFFF;
++        if (etype != ELEM_TYPE_SPARSE_FP32 || extMarker != 0xFFFF) {
++            throw new SQLException(
++                    "Invalid CUBRID sparse vector header: etype=" + etype + ", extMarker=" + extMarker);
++        }
++        int dim = buf.getInt();
++        int nnz = buf.getInt();
++        if (dim < MIN_DIM || dim > MAX_DIM || nnz < 0 || nnz > MAX_NNZ) {
++            throw new SQLException("Invalid CUBRID sparse vector header: maxDim=" + dim + ", nnz=" + nnz);
++        }
++        long expectedLen = (long) HEADER_SIZE + (long) nnz * (Integer.BYTES + Float.BYTES);
++        if (bytes.length != expectedLen) {
++            throw new SQLException("Invalid CUBRID sparse vector payload length: " + bytes.length);
++        }
++        int[] idx = new int[nnz];
++        for (int i = 0; i < nnz; i++) {
++            idx[i] = buf.getInt();
++            if (idx[i] < 0 || idx[i] >= dim || (i > 0 && idx[i] <= idx[i - 1])) {
++                throw new SQLException("Invalid or unsorted sparse vector index at position " + i);
++            }
++        }
++        float[] vals = new float[nnz];
++        for (int i = 0; i < nnz; i++) {
++            vals[i] = buf.getFloat();
++            if (!Float.isFinite(vals[i])) {
++                throw new SQLException("Non-finite sparse vector value at position " + i);
++            }
++        }
++        return new CUBRIDSparseVector(dim, idx, vals);
++    }
++
++    /**
++     * Parses a 1-based sparse vector literal of the form {@code "{1:0.5,3:1.25}/100"} or {@code "{}/100"}.
++     */
++    public static CUBRIDSparseVector parse(String text) throws SQLException {
++        if (text == null) {
++            return null;
++        }
++        String s = text.trim();
++        int rbrace = s.indexOf('}');
++        if (s.length() < 4 || s.charAt(0) != '{' || rbrace < 1 || rbrace + 2 > s.length() || s.charAt(rbrace + 1) != '/') {
++            throw new SQLException("Invalid sparse vector literal: " + text);
++        }
++        int dim;
++        try {
++            dim = Integer.parseInt(s.substring(rbrace + 2).trim());
++        } catch (NumberFormatException e) {
++            throw new SQLException("Invalid sparse vector dimension in literal: " + text, e);
++        }
++        if (dim < MIN_DIM || dim > MAX_DIM) {
++            throw new SQLException("Sparse vector dimension out of range: " + dim);
++        }
++
++        String inner = s.substring(1, rbrace).trim();
++        if (inner.isEmpty()) {
++            return new CUBRIDSparseVector(dim, new int[0], new float[0]);
++        }
++
++        String[] pairs = inner.split(",");
++        if (pairs.length > MAX_NNZ) {
++            throw new SQLException("Sparse vector nnz exceeds limit " + MAX_NNZ + ": " + pairs.length);
++        }
++        int[] idx = new int[pairs.length];
++        float[] vals = new float[pairs.length];
++        for (int i = 0; i < pairs.length; i++) {
++            String pair = pairs[i].trim();
++            int colon = pair.indexOf(':');
++            if (colon <= 0 || colon == pair.length() - 1) {
++                throw new SQLException("Invalid sparse vector entry: " + pair);
++            }
++            try {
++                int idx1 = Integer.parseInt(pair.substring(0, colon).trim());
++                if (idx1 < 1 || idx1 > dim) {
++                    throw new SQLException("1-based sparse vector index out of range [1, " + dim + "]: " + idx1);
++                }
++                idx[i] = idx1 - 1;
++                vals[i] = Float.parseFloat(pair.substring(colon + 1).trim());
++            } catch (NumberFormatException e) {
++                throw new SQLException("Invalid number in sparse vector entry: " + pair, e);
++            }
++        }
++        return new CUBRIDSparseVector(dim, idx, vals);
++    }
++
++    @Override
++    public String toString() {
++        StringBuilder sb = new StringBuilder(indices.length * 14 + 16);
++        sb.append('{');
++        for (int i = 0; i < indices.length; i++) {
++            if (i > 0) {
++                sb.append(',');
++            }
++            sb.append(indices[i] + 1).append(':').append(values[i]);
++        }
++        sb.append("}/").append(maxDim);
++        return sb.toString();
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) return true;
++        if (!(o instanceof CUBRIDSparseVector)) return false;
++        CUBRIDSparseVector that = (CUBRIDSparseVector) o;
++        return maxDim == that.maxDim
++                && Arrays.equals(indices, that.indices)
++                && Arrays.equals(values, that.values);
++    }
++
++    @Override
++    public int hashCode() {
++        int result = Integer.hashCode(maxDim);
++        result = 31 * result + Arrays.hashCode(indices);
++        result = 31 * result + Arrays.hashCode(values);
++        return result;
++    }
++}
 diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDVector.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDVector.java
 --- a/src/jdbc/cubrid/jdbc/driver/CUBRIDVector.java	1970-01-01 09:00:00.000000000 +0900
 +++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDVector.java	2026-12-07 16:22:12.436815659 +0900
@@ -291,7 +630,7 @@ diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.cla
 +    }
 +}
 diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDXADataSource.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDXADataSource.java
---- a/src/jdbc/cubrid/jdbc/driver/CUBRIDXADataSource.java	2026-12-04 11:45:23.000000000 +0900
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDXADataSource.java	2026-12-10 16:48:16.748727374 +0900
 +++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDXADataSource.java	2026-12-07 16:22:13.068825903 +0900
 @@ -33,6 +33,7 @@
  
