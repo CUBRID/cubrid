@@ -3491,7 +3491,18 @@ fetch_op_cast (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
   if (REGU_VARIABLE_IS_FLAGED (regu_var, REGU_VARIABLE_APPLY_COLLATION))
     {
-      pr_clone_value (peek_right, arithptr->value);
+      if (!DB_IS_NULL (peek_right) && TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (peek_right)))
+	{
+	  /* Only the collation tag differs from the operand: borrow its string instead of copying it for every
+	   * row. The result of an arithmetic node is a peeked value, valid until the node is evaluated again,
+	   * and the operand's string lives as long (the row's attribute value, a constant, or the result of
+	   * the node below); who keeps a value longer copies it (fetch_copy_dbval ()). */
+	  pr_share_value (peek_right, arithptr->value);
+	}
+      else
+	{
+	  pr_clone_value (peek_right, arithptr->value);
+	}
 
       if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (domain)))
 	{
@@ -3544,7 +3555,18 @@ fetch_op_cast_nofail (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
   if (REGU_VARIABLE_IS_FLAGED (regu_var, REGU_VARIABLE_APPLY_COLLATION))
     {
-      pr_clone_value (peek_right, arithptr->value);
+      if (!DB_IS_NULL (peek_right) && TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (peek_right)))
+	{
+	  /* Only the collation tag differs from the operand: borrow its string instead of copying it for every
+	   * row. The result of an arithmetic node is a peeked value, valid until the node is evaluated again,
+	   * and the operand's string lives as long (the row's attribute value, a constant, or the result of
+	   * the node below); who keeps a value longer copies it (fetch_copy_dbval ()). */
+	  pr_share_value (peek_right, arithptr->value);
+	}
+      else
+	{
+	  pr_clone_value (peek_right, arithptr->value);
+	}
 
       if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (domain)))
 	{
@@ -5048,21 +5070,27 @@ fetch_op_tz_offset (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE timezone;
   int timezone_milis;
 
-  /* extract the timezone part */
-  if (db_sys_timezone (&timezone) != NO_ERROR)
-    {
-      return ER_FAILED;
-    }
-  timezone_milis = db_get_int (&timezone) * 60000;
-  tmp_datetime = vd->sys_datetime;
-  db_add_int_to_datetime (&tmp_datetime, timezone_milis, &utc_datetime);
-
   if (DB_IS_NULL (peek_right))
     {
       PRIM_SET_NULL (arithptr->value);
     }
   else
     {
+      /* the server's offset from UTC: asking the C library costs three stat () of the zone file, so ask once an
+       * execution, not once a row */
+      if (!vd->sys_tz_offset_set)
+	{
+	  if (db_sys_timezone (&timezone) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
+	  vd->sys_tz_offset_mins = db_get_int (&timezone);
+	  vd->sys_tz_offset_set = true;
+	}
+      timezone_milis = vd->sys_tz_offset_mins * 60000;
+      tmp_datetime = vd->sys_datetime;
+      db_add_int_to_datetime (&tmp_datetime, timezone_milis, &utc_datetime);
+
       if (db_tz_offset (peek_right, arithptr->value, &utc_datetime) != NO_ERROR)
 	{
 	  return ER_FAILED;

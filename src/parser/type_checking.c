@@ -7623,8 +7623,9 @@ pt_false_where (PARSER_CONTEXT * parser, PT_NODE * node)
 
       for (from = node->info.query.q.select.from; from; from = from->next)
 	{
-	  /* exclude outer join spec from folding */
+	  /* exclude outer join spec from folding, and the inner of an ANTI JOIN: no inner row keeps every outer row */
 	  if (from->info.spec.join_type == PT_JOIN_LEFT_OUTER || from->info.spec.join_type == PT_JOIN_RIGHT_OUTER
+	      || from->info.spec.join_type == PT_JOIN_ANTI
 	      || (from->next
 		  && ((from->next->info.spec.join_type == PT_JOIN_LEFT_OUTER)
 		      || (from->next->info.spec.join_type == PT_JOIN_RIGHT_OUTER))))
@@ -21410,6 +21411,8 @@ pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANT
     {
       result = parser_walk_tree (parser, *tree, pt_fold_constants_outside_query_pre, &spec_list,
 				 pt_fold_constants_outside_query_post, sc_info_ptr);
+      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them */
+      parser_free_tree (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -21493,6 +21496,9 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
       PT_NODE *spec_list = NULL;
       /* do constant folding */
       result = parser_walk_tree (parser, *tree, pt_fold_constants_pre, &spec_list, pt_fold_constants_post, sc_info_ptr);
+      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them, and a recompilation
+       * (a BIND_SENSITIVE replan of UPDATE or DELETE) would add them to the parser memory again */
+      parser_free_tree (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
