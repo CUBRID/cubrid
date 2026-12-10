@@ -358,6 +358,9 @@ extern void oos_test_fail_next_reclaim_read_fix ();
 extern void oos_test_bestspace_set_busy_page (const VPID *vpid);
 /* The free space the bestspace hash records for vpid, or -1 when it holds no hint for the page. */
 extern int oos_test_bestspace_hint_freespace (const VPID &vpid);
+/* Makes the next n_pushes error-level pushes before a free-space hint update throw std::bad_alloc (0 disarms);
+ * returns how many of the previous arming were left unused. */
+extern int oos_test_fail_hint_error_level_pushes (int n_pushes);
 /* Sets how many pages a file's emptied-page set holds before it marks the file unknown; 0 restores
  * the default. */
 extern void oos_test_reclaim_set_emptied_limit (std::size_t limit);

@@ -2449,6 +2449,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
   rep->n_shared_attrs = n_shared_attrs;
   rep->n_class_attrs = n_class_attrs;
   rep->n_indexes = 0;
+  rep->has_oos_force_outline = 0;
 
   if (rep->n_attributes > 0)
     {
@@ -2598,6 +2599,10 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	{
 	  att->is_fixed = 0;
 	  att->location = i - n_fixed;
+	  if (att->oos_storage == OR_ATTRIBUTE_OOS_STORAGE_FORCE_OUTLINE)
+	    {
+	      rep->has_oos_force_outline = 1;
+	    }
 	}
 
       /* get the current default value - constant */
@@ -3032,6 +3037,7 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
   rep->n_attributes = n_fixed + n_variable;
   rep->n_variable = n_variable;
   rep->n_indexes = 0;
+  rep->has_oos_force_outline = 0;
 
   if (!rep->n_attributes)
     {
@@ -3219,6 +3225,7 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
       rep->n_variable = n_variable;
       rep->n_attributes = n_fixed + n_variable;
       rep->n_indexes = 0;
+      rep->has_oos_force_outline = 0;
       rep->n_shared_attrs = 0;
       rep->n_class_attrs = 0;
       rep->fixed_length = 0;

@@ -122,7 +122,7 @@ heap_oos_validate_disk_record (THREAD_ENTRY *thread_p, const OID *class_oid, con
 
 int
 heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *record,
-				   bool *needs_preparation)
+				   bool *needs_preparation, HEAP_SCANCACHE *scan_cache)
 {
   *needs_preparation = true;
   if (!heap_recdes_has_valid_header (record))
@@ -137,6 +137,15 @@ heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid,
       return NO_ERROR;
     }
 
+  /* Changing oos_storage does not allocate a new repr_id; correctness relies on scan_cache lifetime
+   * (single request under schema locks) and reset_oos_prep () on root-class updates/deletes. */
+  if (scan_cache != nullptr && OID_EQ (&scan_cache->oos_prep_class_oid, class_oid))
+    {
+      *needs_preparation = (or_rep_id (record) != scan_cache->oos_prep_repr_id)
+			   || scan_cache->oos_prep_has_force_outline;
+      return NO_ERROR;
+    }
+
   int cache_index = -1;
   OR_CLASSREP *repr = heap_classrepr_get (thread_p, class_oid, nullptr, NULL_REPRID, &cache_index);
   if (repr == nullptr)
@@ -144,16 +153,17 @@ heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid,
       return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
     }
   /* Older representations may acquire defaults or change layout when decoded into the current one. */
-  *needs_preparation = or_rep_id (record) != repr->id;
-  for (int i = 0; i < repr->n_attributes && !*needs_preparation; ++i)
-    {
-      if (!repr->attributes[i].is_fixed
-	  && repr->attributes[i].oos_storage == OR_ATTRIBUTE_OOS_STORAGE_FORCE_OUTLINE)
-	{
-	  *needs_preparation = true;
-	}
-    }
+  const bool has_force_outline = repr->has_oos_force_outline != 0;
+  const REPR_ID current_rep_id = repr->id;
   heap_classrepr_free_and_init (repr, &cache_index);
+
+  if (scan_cache != nullptr)
+    {
+      COPY_OID (&scan_cache->oos_prep_class_oid, class_oid);
+      scan_cache->oos_prep_repr_id = current_rep_id;
+      scan_cache->oos_prep_has_force_outline = has_force_outline;
+    }
+  *needs_preparation = (or_rep_id (record) != current_rep_id) || has_force_outline;
   return NO_ERROR;
 }
 
