@@ -211,6 +211,17 @@ static PT_NODE *pt_resolve_natural_join (PARSER_CONTEXT * parser, PT_NODE * node
 
 static void pt_resolve_natural_join_internal (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs);
 
+static bool pt_natural_join_attrs_have_name (NATURAL_JOIN_ATTR_INFO * attrs, const char *attr_name);
+
+static bool pt_natural_join_is_common_attr (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs,
+					    const char *attr_name);
+
+static PT_NODE *pt_natural_join_merged_column_spec (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * target,
+						    const char *attr_name, PT_NODE * last);
+
+static PT_NODE *pt_natural_join_merge_star_columns (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * join_lhs,
+						    PT_NODE * join_rhs, PT_NODE * lhs_columns, PT_NODE * rhs_columns);
+
 static PT_NODE *pt_create_pt_expr_and_node (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2);
 
 static PT_NODE *pt_create_pt_name (PARSER_CONTEXT * parser, PT_NODE * spec, NATURAL_JOIN_ATTR_INFO * attr);
@@ -6719,6 +6730,8 @@ pt_get_resolution (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind_arg, PT_NOD
   PT_NODE *unique_entity, *path_correlation;
   PT_NODE *temp;
   PT_NODE *reserved_name = NULL;
+  PT_NODE *merged_spec;
+  bool is_natural_join_merged = false;
   PT_FLAT_SPEC_INFO info;
 
   if (!in_node)
@@ -6809,11 +6822,50 @@ pt_get_resolution (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind_arg, PT_NOD
 
 	      if (savespec)
 		{
+		  /* The common columns of a natural join are merged into one column, which an unqualified name
+		   * refers to. Otherwise the name is ambiguous. */
+		  merged_spec =
+		    pt_natural_join_merged_column_spec (parser, scope, spec, in_node->info.name.original, NULL);
+		  if (merged_spec == pt_natural_join_merged_column_spec (parser, scope, savespec,
+									 in_node->info.name.original, NULL))
+		    {
+		      savespec = merged_spec;
+		      is_natural_join_merged = true;
+		      continue;
+		    }
+
 		  PT_ERRORmf (parser, in_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_AMBIGUOUS_REF_TO,
 			      in_node->info.name.original);
 		  return NULL;
 		}
 	      savespec = spec;
+	    }
+	}
+
+      if (savespec && is_natural_join_merged)
+	{
+	  /* bind the name again to the spec of the merged column, not to the last spec searched above */
+	  in_node->info.name.spec_id = 0;
+	  in_node->type_enum = PT_TYPE_NONE;
+	  in_node->etc = NULL;
+	  if (in_node->data_type != NULL)
+	    {
+	      parser_free_tree (parser, in_node->data_type);
+	      in_node->data_type = NULL;
+	    }
+	  /* the attribute search keeps a default value already set, e.g. for DEFAULT (c) */
+	  if (in_node->info.name.default_value != NULL)
+	    {
+	      parser_free_tree (parser, in_node->info.name.default_value);
+	      in_node->info.name.default_value = NULL;
+	    }
+
+	  if (!pt_find_name_in_spec (parser, savespec, in_node))
+	    {
+	      assert (false);
+	      PT_ERRORmf (parser, in_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_AMBIGUOUS_REF_TO,
+			  in_node->info.name.original);
+	      return NULL;
 	    }
 	}
 
@@ -8360,6 +8412,8 @@ pt_resolve_star (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * attr)
   PT_NODE *flat_list;
   PT_NODE *flat, *spec_att, *class_att, *attr_name, *range, *result = NULL;
   PT_NODE *spec = from;
+  PT_NODE *prev_spec = NULL;
+  PT_NODE *natural_cols = NULL;	/* columns of the natural join operands not yet attached to result */
 
   if (PT_SHOULD_BIND_RESERVED_NAME (from))
     {
@@ -8379,6 +8433,7 @@ pt_resolve_star (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * attr)
       else if (spec->info.spec.join_type == PT_JOIN_SEMI || spec->info.spec.join_type == PT_JOIN_ANTI)
 	{
 	  /* SELECT * : SEMI / ANTI inner columns are not part of the output (right columns are not referenceable) */
+	  prev_spec = spec;
 	  spec = spec->next;
 	  continue;
 	}
@@ -8467,27 +8522,31 @@ pt_resolve_star (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * attr)
 	  attr_name = attr_name->next;
 	}
 
-      if (result)
+      if (attr == NULL && spec->info.spec.natural && prev_spec != NULL)
 	{
-	  /* attach spec_att to end of result */
-	  attr_name = result;
-	  while (attr_name->next)
+	  /* SELECT * : a natural join outputs each common column once */
+	  natural_cols = pt_natural_join_merge_star_columns (parser, from, prev_spec, spec, natural_cols, spec_att);
+	  if (pt_has_error (parser))
 	    {
-	      attr_name = attr_name->next;
+	      return NULL;
 	    }
-	  attr_name->next = spec_att;
 	}
       else
 	{
-	  result = spec_att;
+	  /* attach the columns of the previous natural join operands to end of result */
+	  result = parser_append_node (natural_cols, result);
+	  natural_cols = spec_att;
 	}
 
       if (attr)
 	{
 	  break;
 	}
+      prev_spec = spec;
       spec = spec->next;
     }
+
+  result = parser_append_node (natural_cols, result);
 
   return result;
 }
@@ -9803,6 +9862,26 @@ pt_create_pt_name (PARSER_CONTEXT * parser, PT_NODE * spec, NATURAL_JOIN_ATTR_IN
     {
       PT_NAME_INFO_SET_FLAG (name, PT_NAME_DEFAULTF_ACCEPTS);
     }
+  else if (PT_SPEC_IS_DERIVED (spec) || PT_SPEC_IS_CTE (spec))
+    {
+      /* the name is not bound by name binding, so take the domain (e.g. the precision) of the column as binding does.
+       * without it, the column of the derived table may be built with a wrong domain. */
+      PT_NODE *col;
+
+      for (col = spec->info.spec.as_attr_list; col != NULL; col = col->next)
+	{
+	  if (col->node_type == PT_NAME && col->info.name.original != NULL
+	      && intl_identifier_casecmp (col->info.name.original, attr->name) == 0)
+	    {
+	      name->type_enum = col->type_enum;
+	      if (col->data_type != NULL)
+		{
+		  name->data_type = parser_copy_tree_list (parser, col->data_type);
+		}
+	      break;
+	    }
+	}
+    }
 
   name->info.name.spec_id = spec->info.spec.id;
 
@@ -9948,6 +10027,248 @@ exit_on_create_node_error:
     }
 
   return;
+}
+
+/*
+ * pt_natural_join_attrs_have_name () - Check whether attrs has an attribute named attr_name
+ *   return:
+ *   attrs(in): the list made by get_natural_join_attrs_from_pt_spec ()
+ *   attr_name(in):
+ */
+static bool
+pt_natural_join_attrs_have_name (NATURAL_JOIN_ATTR_INFO * attrs, const char *attr_name)
+{
+  NATURAL_JOIN_ATTR_INFO *cur;
+
+  for (cur = attrs; cur != NULL; cur = cur->next)
+    {
+      if (cur->name != NULL && intl_identifier_casecmp (cur->name, attr_name) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_natural_join_is_common_attr () - Check whether attr_name is a column that
+ *     pt_resolve_natural_join_internal () pairs in the join condition of
+ *     join_lhs NATURAL JOIN join_rhs, i.e. a column of both specs.
+ *   return: true if attr_name is a common column of the two specs
+ *   parser(in):
+ *   join_lhs(in): the spec before join_rhs in the FROM list
+ *   join_rhs(in): the natural join spec
+ *   attr_name(in):
+ */
+static bool
+pt_natural_join_is_common_attr (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs, const char *attr_name)
+{
+  NATURAL_JOIN_ATTR_INFO *lhs_attrs = NULL;
+  NATURAL_JOIN_ATTR_INFO *rhs_attrs = NULL;
+  bool in_lhs = false, in_rhs = false;
+
+  if (join_lhs == NULL || join_rhs == NULL || attr_name == NULL || !join_rhs->info.spec.natural)
+    {
+      return false;
+    }
+
+  lhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_lhs);
+  in_lhs = pt_natural_join_attrs_have_name (lhs_attrs, attr_name);
+
+  if (in_lhs)
+    {
+      rhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_rhs);
+      in_rhs = pt_natural_join_attrs_have_name (rhs_attrs, attr_name);
+    }
+
+  if (lhs_attrs != NULL)
+    {
+      free_natural_join_attrs (lhs_attrs);
+    }
+  if (rhs_attrs != NULL)
+    {
+      free_natural_join_attrs (rhs_attrs);
+    }
+
+  return in_lhs && in_rhs;
+}
+
+/*
+ * pt_natural_join_merged_column_spec () - Find the spec whose column represents
+ *     the merged natural join column that attr_name of target belongs to.
+ *
+ *     A NATURAL JOIN merges each pair of common columns into one column. The
+ *     columns merged together are those of a run of consecutive specs in which
+ *     every spec after the first is a natural join sharing attr_name with the
+ *     spec before it (the pairs pt_resolve_natural_join_internal () joins).
+ *     The merged column takes the value of the left column (inner and left
+ *     outer join), or of the right column (right outer join).
+ *
+ *   return: the spec that represents the merged column, or target itself when
+ *           its column is not merged with another one
+ *   parser(in):
+ *   from(in): the FROM list that holds target
+ *   target(in):
+ *   attr_name(in):
+ *   last(in): if not NULL, consider the FROM list only up to this spec
+ */
+static PT_NODE *
+pt_natural_join_merged_column_spec (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * target, const char *attr_name,
+				    PT_NODE * last)
+{
+  PT_NODE *spec, *prev = NULL, *rep = NULL;
+  bool found = false;
+
+  for (spec = from; spec != NULL; prev = spec, spec = spec->next)
+    {
+      if (spec->node_type != PT_SPEC)
+	{
+	  break;
+	}
+
+      if (prev != NULL && pt_natural_join_is_common_attr (parser, prev, spec, attr_name))
+	{
+	  /* spec's column is merged with the one of prev */
+	  if (spec->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+	    {
+	      rep = spec;
+	    }
+	}
+      else
+	{
+	  if (found)
+	    {
+	      /* the run of merged columns that holds target ended */
+	      break;
+	    }
+	  rep = spec;
+	}
+
+      if (spec == target)
+	{
+	  found = true;
+	}
+
+      if (spec == last)
+	{
+	  break;
+	}
+    }
+
+  return (found && rep != NULL) ? rep : target;
+}
+
+/*
+ * pt_natural_join_merge_star_columns () - Merge the columns of join_rhs into the
+ *     columns of the preceding specs for "SELECT *" of a natural join.
+ *
+ *     Each common column appears once, and the result is ordered as the SQL
+ *     standard defines for a natural join: the common columns (in the order of
+ *     the left operand), the other columns of the left operand, and the other
+ *     columns of join_rhs.
+ *
+ *   return: the merged column list
+ *   parser(in):
+ *   from(in): the FROM list
+ *   join_lhs(in): the spec before join_rhs in the FROM list
+ *   join_rhs(in): the natural join spec
+ *   lhs_columns(in): the "*" columns of the left operand (join_lhs and the specs
+ *                    natural joined before it)
+ *   rhs_columns(in): the "*" columns of join_rhs
+ */
+static PT_NODE *
+pt_natural_join_merge_star_columns (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * join_lhs, PT_NODE * join_rhs,
+				    PT_NODE * lhs_columns, PT_NODE * rhs_columns)
+{
+  PT_NODE *common = NULL, *lhs_rest = NULL, *rhs_rest = NULL;
+  PT_NODE *col, *next, *rhs_col, *rhs_prev, *rep, *keep;
+  const char *rep_name;
+  bool merged;
+  NATURAL_JOIN_ATTR_INFO *lhs_attrs, *rhs_attrs;
+
+  /* the columns that pt_resolve_natural_join_internal () pairs: made once, not for each column */
+  lhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_lhs);
+  rhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_rhs);
+
+  for (col = lhs_columns; col != NULL; col = next)
+    {
+      next = col->next;
+      col->next = NULL;
+      merged = false;
+
+      if (col->node_type == PT_NAME && col->info.name.original != NULL
+	  && pt_natural_join_attrs_have_name (lhs_attrs, col->info.name.original)
+	  && pt_natural_join_attrs_have_name (rhs_attrs, col->info.name.original))
+	{
+	  /* the column of join_lhs is represented in lhs_columns by the column of this spec */
+	  rep = pt_natural_join_merged_column_spec (parser, from, join_lhs, col->info.name.original, join_lhs);
+	  rep_name = (rep->info.spec.range_var != NULL) ? rep->info.spec.range_var->info.name.original : NULL;
+
+	  if (rep_name != NULL && col->info.name.resolved != NULL
+	      && intl_identifier_casecmp (rep_name, col->info.name.resolved) == 0)
+	    {
+	      for (rhs_prev = NULL, rhs_col = rhs_columns; rhs_col != NULL; rhs_prev = rhs_col, rhs_col = rhs_col->next)
+		{
+		  if (rhs_col->node_type == PT_NAME && rhs_col->info.name.original != NULL
+		      && intl_identifier_casecmp (rhs_col->info.name.original, col->info.name.original) == 0)
+		    {
+		      break;
+		    }
+		}
+
+	      if (rhs_col != NULL)
+		{
+		  /* unlink the column of join_rhs */
+		  if (rhs_prev != NULL)
+		    {
+		      rhs_prev->next = rhs_col->next;
+		    }
+		  else
+		    {
+		      rhs_columns = rhs_col->next;
+		    }
+		  rhs_col->next = NULL;
+
+		  if (join_rhs->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+		    {
+		      /* the merged column takes the value of the right column */
+		      keep = rhs_col;
+		      parser_free_tree (parser, col);
+		    }
+		  else
+		    {
+		      keep = col;
+		      parser_free_tree (parser, rhs_col);
+		    }
+
+		  common = parser_append_node (keep, common);
+		  merged = true;
+		}
+	    }
+	}
+
+      if (!merged)
+	{
+	  lhs_rest = parser_append_node (col, lhs_rest);
+	}
+    }
+
+  rhs_rest = rhs_columns;
+
+  common = parser_append_node (lhs_rest, common);
+  common = parser_append_node (rhs_rest, common);
+
+  if (lhs_attrs != NULL)
+    {
+      free_natural_join_attrs (lhs_attrs);
+    }
+  if (rhs_attrs != NULL)
+    {
+      free_natural_join_attrs (rhs_attrs);
+    }
+
+  return common;
 }
 
 /*
