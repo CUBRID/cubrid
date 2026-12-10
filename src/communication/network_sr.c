@@ -312,6 +312,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_ASSIGN_OID_BATCH];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_assign_oid_batch;
+  /* the return-code word the reply is packed over and num_classes; the handler checks the oid set after them */
   req_p->min_request_size = OR_INT_SIZE * 2;
 
   req_p = &net_Requests[NET_SERVER_LC_CHECK_FK_VALIDITY];
@@ -598,9 +599,10 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_QM_BIND_VARIANT];
   req_p->processing_function = sqmgr_bind_variant;
   /* sha1, cache time, 4 ints, the padding or_unpack_int64 () skips, the plan signature,
-   * band, floor and the 32 term rows */
+   * band, floor and the term rows */
   req_p->min_request_size =
-    DB_ALIGN (OR_SHA1_SIZE + OR_CACHE_TIME_SIZE + OR_INT_SIZE * 4, MAX_ALIGNMENT) + OR_INT64_SIZE + OR_DOUBLE_SIZE * 34;
+    DB_ALIGN (OR_SHA1_SIZE + OR_CACHE_TIME_SIZE + OR_INT_SIZE * 4, MAX_ALIGNMENT) + OR_INT64_SIZE
+    + OR_DOUBLE_SIZE * (2 + BIND_WATCH_MAX_TERMS);
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DUMP_CACHE];
   req_p->processing_function = sqmgr_dump_query_cache;
