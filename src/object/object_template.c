@@ -1290,12 +1290,13 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
   SM_ATTRIBUTE *att, *base_att, *default_att;
   OBJ_TEMPASSIGN *a, *exists;
   SM_CLASS *class_;
-  DB_VALUE base_value, *default_value;
+  DB_VALUE base_value, null_value, *default_value;
   const char *base_name;
   bool is_view_attr;
   int error;
 
   db_make_null (&base_value);
+  db_make_null (&null_value);
 
   if (!template_ptr->is_class_update)
     {
@@ -1336,7 +1337,30 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 		  default_value = &default_att->default_value.value;
 		  if (default_att != att && !tp_domain_match (default_att->domain, att->domain, TP_EXACT_MATCH))
 		    {
-		      /* the default of the attribute below goes in as a value of this attribute */
+		      /*
+		       * the default of the attribute below goes in as a value of this attribute,
+		       * unless the attribute was given a value
+		       */
+		      error =
+			mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
+					     &null_value, &base_value, &base_name, DB_AUTH_INSERT);
+		      if (error != NO_ERROR)
+			{
+			  assert (er_errid () != NO_ERROR);
+			  return er_errid ();
+			}
+		      pr_clear_value (&base_value);
+
+		      if (obt_find_attribute (template_ptr, 1, base_name, &base_att))
+			{
+			  assert (er_errid () != NO_ERROR);
+			  return er_errid ();
+			}
+		      if (template_ptr->assignments[base_att->order] != NULL)
+			{
+			  continue;
+			}
+
 		      default_value = check_att_domain (att, default_value);
 		      if (default_value == NULL)
 			{
