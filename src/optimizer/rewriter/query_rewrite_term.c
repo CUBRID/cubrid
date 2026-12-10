@@ -2242,6 +2242,34 @@ qo_null_padded_at (PT_NODE * spec, short location)
 }
 
 /*
+ * qo_keeps_attr_type () - CBRD-28822: can 'attr = const' put const in place of attr in the other terms?
+ *   return: false for a constant expression of another type than a parameterized attr
+ *   attr(in): the reduced attribute
+ *   val(in): the reduceable constant
+ *
+ * Note: a literal is converted to attr's domain before it is put in (tp_value_cast_force () below), but a CAST
+ *   expression goes in as it is. An expression around attr keeps the precision and scale attr gave it (a unary
+ *   minus of NUMERIC(12,6)) while it now yields the constant's type, so the scan predicate compares a value of
+ *   another type than it was compiled for. A CAST to attr's type is no fix: the equality only compares the two, and
+ *   a constant attr's domain cannot hold would turn the rows the equality rejects into an overflow error. Keeping
+ *   the term unreduced gives up the derived sargs only; the equality still filters attr.
+ */
+static bool
+qo_keeps_attr_type (PT_NODE * attr, PT_NODE * val)
+{
+  if (!PT_IS_PARAMETERIZED_TYPE (attr->type_enum))
+    {
+      return true;
+    }
+  if (val->node_type != PT_EXPR)
+    {
+      /* a literal is converted below; a host variable is typed by its position */
+      return true;
+    }
+  return val->type_enum == attr->type_enum;
+}
+
+/*
  * qo_reduce_equality_terms () -
  *   return:
  *   parser(in):
@@ -2376,7 +2404,7 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		}
 	      if (qo_is_reduceable_const (arg2))
 		{
-		  if (qo_is_exact_compare_const (parser, arg1, arg2))
+		  if (qo_is_exact_compare_const (parser, arg1, arg2) && qo_keeps_attr_type (arg1, arg2))
 		    {
 		      found_equality_term = true;
 		      break;	/* immediately break */
