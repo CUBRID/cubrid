@@ -51,6 +51,7 @@ set(SA_MODE_TESTS
   test_oos_growth_sweep
   test_oos_record_flags
   test_oos_read_time_bound
+  test_oos_vacuum_retry_schedule
   test_oos_reference_errors
   test_byte_span_writer
   test_oos_tde_gate
@@ -385,8 +386,10 @@ set_tests_properties(test_oos_reference_errors PROPERTIES TIMEOUT 30)
 add_test(NAME test_byte_span_writer COMMAND test_byte_span_writer)
 # pure-logic guard over the TDE user-data gate of the heap and OOS reclaim rcvindexes (CBRD-26668); no DB fixture.
 add_test(NAME test_oos_tde_gate COMMAND test_oos_tde_gate)
+# pure-logic test for the growing wait before vacuum runs an interrupted log block again (CBRD-28276); no DB fixture.
+add_test(NAME test_oos_vacuum_retry_schedule COMMAND test_oos_vacuum_retry_schedule)
 set_tests_properties(test_oos_record_flags test_oos_read_time_bound test_byte_span_writer test_oos_tde_gate
-  PROPERTIES TIMEOUT 30)
+  test_oos_vacuum_retry_schedule PROPERTIES TIMEOUT 30)
 
 set_tests_properties(
   test_oos_delete test_oos_remove_file test_oos_bestspace test_oos_growth_sweep test_oos_spacedb
