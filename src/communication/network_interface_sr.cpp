@@ -4259,6 +4259,8 @@ stran_server_get_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, cha
   if (success != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* a buffer of size 0 must not be sent */
+      free_and_init (buffer);
       size = 0;
     }
 
