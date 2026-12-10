@@ -39,6 +39,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <new>
 #include <utility>
 #include "parser.h"
@@ -58,13 +59,13 @@
 static bool histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histogram_key &key);
 static int store_one_histogram (MOP classop, const char *attr_name, char *blob, int blob_length, double null_freq,
 				bool with_fullscan);
-static bool string_values_equal_under_collation (std::string_view v1, std::string_view v2, int codeset,
-    int collation);
 static bool string_values_equal_under_collation_unshielded (std::string_view v1, std::string_view v2, int codeset,
     int collation);
+static int string_values_compare_under_collation_unshielded (std::string_view v1, std::string_view v2, int codeset,
+    int collation, bool *failed);
 static void histogram_lhs_string_domain (PT_NODE *lhs, int fallback_codeset, int fallback_collation,
     int *codeset, int *collation);
-static void mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader &r2,
+static bool mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader &r2,
 				PT_NODE *lhs, PT_NODE *rhs,
 				double &matchprodfreq, double &matchfreq1, double &matchfreq2,
 				int &nmatches1, int &nmatches2);
@@ -697,13 +698,16 @@ histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_
     }
   if (class_->histogram == NULL)
     {
-      if (stats_get_histogram (classop, &class_->histogram) != NO_ERROR)
+      int err = stats_get_histogram (classop, &class_->histogram);
+      if (err != NO_ERROR)
 	{
 	  /* same contract as sm_get_class_with_statistics (): the histogram is optional and a
-	   * transient fetch failure must not fail the statement */
-	  stats_free_histogram_and_init (class_->histogram);
-	  class_->histogram = NULL;
-	  er_clear ();
+	   * transient fetch failure must not fail the statement, but an aborted transaction must, and the abort
+	   * freed class_ (CBRD-28653). stats_get_histogram () left class_->histogram NULL */
+	  if (!ER_IS_ABORTED_DUE_TO_DEADLOCK (err) && !ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()))
+	    {
+	      er_clear ();
+	    }
 	  return NULL;
 	}
     }
@@ -2582,11 +2586,22 @@ mcv_join_parts (const hist::HistogramReader &r1, const hist::HistogramReader &r2
  * mcv_join_parts_str () - collation-aware variant of mcv_join_parts () for string columns.
  * The MCV lists are byte-sorted, but runtime join equality resolves the common collation of
  * the two columns, under which byte-distant values can be equal (case variants under a _ci
- * collation) -- a two-pointer merge over byte order would miss them. Compare every pair with
- * the runtime comparator instead; the lists are capped (MCV count), so the nested loop stays
- * cheap at plan time.
+ * collation) -- a two-pointer merge over byte order would miss them.
+ *
+ * Every pair used to be compared, which costs n1 * n2 comparisons per join term: 90,000 with the
+ * default 300 buckets, and the term is priced again on every compile. Instead the shorter list is
+ * sorted once under the same runtime comparator and each value of the longer one binary-searches its
+ * run of equal values, about (n1 + n2) * log2 (the shorter) comparisons. When one list is so short
+ * that this would cost more than comparing every pair (one MCV against 300), every pair is compared
+ * as before. The comparator is the one the executor's join uses (a total order -- the B-tree order of
+ * the collation), so a value finds exactly the values it used to match. The matched pairs are summed
+ * in the order the pairwise loop met them (side 1's order, then side 2's): the estimate does not
+ * change by a bit, whichever way the pairs were found.
+ *
+ * return: false when the scratch arrays cannot be allocated -- the caller then has no estimate and falls
+ *         back to its default, as for a column without a histogram (no exception leaves the planner)
  */
-static void
+static bool
 mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader &r2,
 		    PT_NODE *lhs, PT_NODE *rhs,
 		    double &matchprodfreq, double &matchfreq1, double &matchfreq2,
@@ -2596,6 +2611,7 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
   const int n2 = static_cast<int> (r2.mcv_count ());
   int codeset1, collation1, codeset2, collation2;
   int common_coll_id = -1;
+  bool failed = false;
 
   matchprodfreq = 0.0;
   matchfreq1 = 0.0;
@@ -2611,34 +2627,141 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
   LANG_RT_COMMON_COLL (collation1, collation2, common_coll_id);
   if (common_coll_id == -1)
     {
-      return;			/* incompatible collations: execution would error out too */
+      return true;		/* incompatible collations: execution would error out too */
     }
 
-  std::vector<bool> matched2 (static_cast<std::size_t> (n2), false);
-
-  for (int i = 0; i < n1; i++)
+  if (n1 <= 0 || n2 <= 0)
     {
-      const std::string_view v1 = r1.mcv_hi<std::string_view> (i);
-      bool matched_i = false;
+      return true;
+    }
 
-      for (int j = 0; j < n2; j++)
+  auto compare = [&] (std::string_view a, std::string_view b)
+  {
+    return string_values_compare_under_collation_unshielded (a, b, codeset1, common_coll_id, &failed);
+  };
+
+  /* the shorter list is the one sorted; the longer one probes it */
+  const bool sort2 = (n2 <= n1);
+  const int n_short = sort2 ? n2 : n1;
+  const int n_long = sort2 ? n1 : n2;
+  auto short_value = [&] (int k)
+  {
+    return sort2 ? r2.mcv_hi<std::string_view> (k) : r1.mcv_hi<std::string_view> (k);
+  };
+  auto long_value = [&] (int k)
+  {
+    return sort2 ? r1.mcv_hi<std::string_view> (k) : r2.mcv_hi<std::string_view> (k);
+  };
+
+  /* comparisons of each way: every pair, or a sort of the shorter list and, per value of the longer one,
+   * a binary search plus the test that ends its run */
+  int log2_short = 0;
+  for (int k = n_short; k > 1; k >>= 1)
+    {
+      log2_short++;
+    }
+  const long pairwise_cost = static_cast<long> (n1) * n2;
+  const long sorted_cost = static_cast<long> (n_short) * log2_short + static_cast<long> (n_long) * (log2_short + 2);
+
+  std::vector<std::pair<int, int>> pairs;	/* (side 1, side 2) positions of equal values */
+  std::vector<int> order;
+  std::vector<bool> matched1, matched2;
+
+  /* one shield around the whole sweep: a push and a pop per comparison cost more than the
+   * comparison itself (see string_values_equal_under_collation_unshielded) */
+  er_stack_push ();
+
+  try
+    {
+      matched1.resize (static_cast<std::size_t> (n1), false);
+      matched2.resize (static_cast<std::size_t> (n2), false);
+
+      if (pairwise_cost <= sorted_cost)
 	{
-	  if (string_values_equal_under_collation (v1, r2.mcv_hi<std::string_view> (j),
-	      codeset1, common_coll_id))
+	  for (int i = 0; i < n1 && !failed; i++)
 	    {
-	      matchprodfreq += r1.mcv_freq (i) * r2.mcv_freq (j);
-	      matched_i = true;
-	      matched2[static_cast<std::size_t> (j)] = true;
+	      const std::string_view v1 = r1.mcv_hi<std::string_view> (i);
+
+	      for (int j = 0; j < n2 && !failed; j++)
+		{
+		  if (compare (v1, r2.mcv_hi<std::string_view> (j)) == 0)
+		    {
+		      pairs.emplace_back (i, j);
+		    }
+		}
 	    }
 	}
+      else
+	{
+	  order.resize (static_cast<std::size_t> (n_short));
+	  for (int k = 0; k < n_short; k++)
+	    {
+	      order[static_cast<std::size_t> (k)] = k;
+	    }
+	  std::stable_sort (order.begin (), order.end (), [&] (int a, int b)
+	  {
+	    return compare (short_value (a), short_value (b)) < 0;
+	  });
 
-      if (matched_i)
+	  for (int l = 0; l < n_long && !failed; l++)
+	    {
+	      const std::string_view v = long_value (l);
+
+	      auto it = std::lower_bound (order.begin (), order.end (), v, [&] (int k, std::string_view value)
+	      {
+		return compare (short_value (k), value) < 0;
+	      });
+
+	      for (; it != order.end () && compare (short_value (*it), v) == 0; ++it)
+		{
+		  if (sort2)
+		    {
+		      pairs.emplace_back (l, *it);
+		    }
+		  else
+		    {
+		      pairs.emplace_back (*it, l);
+		    }
+		}
+	    }
+
+	  if (!sort2)
+	    {
+	      /* found by side 2's order: back to the order the pairwise loop sums in */
+	      std::sort (pairs.begin (), pairs.end ());
+	    }
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_stack_pop ();
+      return false;
+    }
+
+  er_stack_pop ();
+
+  if (failed)
+    {
+      /* both operands are built with one codeset and one collation, so the comparator does not
+       * fail; if it ever does, the order above is not to be trusted -- count no MCV match, as for
+       * incompatible collations, rather than a partial one */
+      return true;
+    }
+
+  for (const std::pair<int, int> &pair : pairs)
+    {
+      matchprodfreq += r1.mcv_freq (pair.first) * r2.mcv_freq (pair.second);
+      matched1[static_cast<std::size_t> (pair.first)] = true;
+      matched2[static_cast<std::size_t> (pair.second)] = true;
+    }
+  for (int i = 0; i < n1; i++)
+    {
+      if (matched1[static_cast<std::size_t> (i)])
 	{
 	  matchfreq1 += r1.mcv_freq (i);
 	  nmatches1++;
 	}
     }
-
   for (int j = 0; j < n2; j++)
     {
       if (matched2[static_cast<std::size_t> (j)])
@@ -2647,6 +2770,7 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
 	  nmatches2++;
 	}
     }
+  return true;
 }
 
 /*
@@ -2716,8 +2840,11 @@ histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity,
 	}
       else
 	{
-	  mcv_join_parts_str (reader1, reader2, lhs, rhs, matchprodfreq, matchfreq1, matchfreq2,
-			      nmatches1, nmatches2);
+	  if (!mcv_join_parts_str (reader1, reader2, lhs, rhs, matchprodfreq, matchfreq1, matchfreq2,
+				   nmatches1, nmatches2))
+	    {
+	      return;		/* *success stays false: the caller uses its default estimate */
+	    }
 	}
       break;
     case hist::histogram_key_kind::u64:
@@ -3006,6 +3133,19 @@ static bool
 string_values_equal_under_collation_unshielded (std::string_view v1, std::string_view v2, int codeset,
     int collation)
 {
+  bool failed = false;
+
+  return (string_values_compare_under_collation_unshielded (v1, v2, codeset, collation, &failed) == 0 && !failed);
+}
+
+/* the order behind string_values_equal_under_collation_unshielded (): -1, 0 or 1 as db_string_compare ()
+ * orders v1 and v2 under the common collation. Equality and order come from this one function, so a
+ * sorted search over it finds exactly the values the equality matched. On a comparator error *failed is
+ * set and 0 is no answer -- the caller discards whatever it ordered with it. Unshielded: see above. */
+static int
+string_values_compare_under_collation_unshielded (std::string_view v1, std::string_view v2, int codeset,
+    int collation, bool *failed)
+{
   DB_VALUE dbval1, dbval2, cmp_result;
   int err;
 
@@ -3016,20 +3156,13 @@ string_values_equal_under_collation_unshielded (std::string_view v1, std::string
   db_make_null (&cmp_result);
 
   err = db_string_compare (&dbval1, &dbval2, &cmp_result);
+  if (err != NO_ERROR || DB_VALUE_TYPE (&cmp_result) != DB_TYPE_INTEGER)
+    {
+      *failed = true;
+      return 0;
+    }
 
-  return (err == NO_ERROR && DB_VALUE_TYPE (&cmp_result) == DB_TYPE_INTEGER && db_get_int (&cmp_result) == 0);
-}
-
-/* the same, shielded on its own: for a single comparison */
-static bool
-string_values_equal_under_collation (std::string_view v1, std::string_view v2, int codeset, int collation)
-{
-  bool equal;
-
-  er_stack_push ();
-  equal = string_values_equal_under_collation_unshielded (v1, v2, codeset, collation);
-  er_stack_pop ();
-  return equal;
+  return db_get_int (&cmp_result);
 }
 
 /* column collation/codeset for a histogram-carrying operand; falls back to the given values
@@ -3598,9 +3731,10 @@ db_get_histogram_for_optimizer (MOP classop, const char *attr_name, DB_OBJECT **
 }
 
 int
-stats_get_histogram (MOP classop, HIST_STATS **histogram)
+stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
 {
   int error = NO_ERROR;
+  HIST_STATS *hist = NULL;
   DB_OBJECT *histogram_obj = NULL;
   SM_ATTRIBUTE *att;
   SM_CLASS *class_ = NULL;
@@ -3614,59 +3748,60 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
     }
 
   attr_count = class_->att_count;
-  *histogram = (HIST_STATS *) db_ws_alloc (sizeof (HIST_STATS));
-  if (*histogram == NULL)
+  hist = (HIST_STATS *) db_ws_alloc (sizeof (HIST_STATS));
+  if (hist == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset (*histogram, 0, sizeof (HIST_STATS));
+  memset (hist, 0, sizeof (HIST_STATS));
 
-  (*histogram)->n_attrs = attr_count;
-  (*histogram)->class_stats_time_stamp = STATS_CLASS_TIME_STAMP (class_->stats);
+  hist->n_attrs = attr_count;
+  hist->class_stats_time_stamp = STATS_CLASS_TIME_STAMP (class_->stats);
   if (attr_count == 0)
     {
-      (*histogram)->histogram = NULL;
-      (*histogram)->null_frequency = NULL;
+      hist->histogram = NULL;
+      hist->null_frequency = NULL;
+      *histogram_out = hist;
       return NO_ERROR;
     }
 
-  (*histogram)->histogram = (DB_VALUE **) db_ws_alloc (sizeof (DB_VALUE *) * attr_count);
-  if ((*histogram)->histogram == NULL)
+  hist->histogram = (DB_VALUE **) db_ws_alloc (sizeof (DB_VALUE *) * attr_count);
+  if (hist->histogram == NULL)
     {
-      db_ws_free (*histogram);
-      *histogram = NULL;
+      db_ws_free (hist);
+      hist = NULL;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset ((*histogram)->histogram, 0, sizeof (DB_VALUE *) * attr_count);
+  memset (hist->histogram, 0, sizeof (DB_VALUE *) * attr_count);
 
-  (*histogram)->null_frequency = (double *) db_ws_alloc (sizeof (double) * attr_count);
-  if ((*histogram)->null_frequency == NULL)
+  hist->null_frequency = (double *) db_ws_alloc (sizeof (double) * attr_count);
+  if (hist->null_frequency == NULL)
     {
-      db_ws_free ((*histogram)->histogram);
-      db_ws_free (*histogram);
-      *histogram = NULL;
+      db_ws_free (hist->histogram);
+      db_ws_free (hist);
+      hist = NULL;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset ((*histogram)->null_frequency, 0, sizeof (double) * attr_count);
+  memset (hist->null_frequency, 0, sizeof (double) * attr_count);
 
-  (*histogram)->attr_ids = (int *) db_ws_alloc (sizeof (int) * attr_count);
-  if ((*histogram)->attr_ids == NULL)
+  hist->attr_ids = (int *) db_ws_alloc (sizeof (int) * attr_count);
+  if (hist->attr_ids == NULL)
     {
-      db_ws_free ((*histogram)->null_frequency);
-      db_ws_free ((*histogram)->histogram);
-      db_ws_free (*histogram);
-      *histogram = NULL;
+      db_ws_free (hist->null_frequency);
+      db_ws_free (hist->histogram);
+      db_ws_free (hist);
+      hist = NULL;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   for (int k = 0; k < attr_count; k++)
     {
-      (*histogram)->attr_ids[k] = -1;
+      hist->attr_ids[k] = -1;
     }
 
 
   int i = 0;
 
-  if (*histogram == NULL || (*histogram)->histogram == NULL || (*histogram)->null_frequency == NULL
+  if (hist == NULL || hist->histogram == NULL || hist->null_frequency == NULL
       || class_->attributes == NULL)
     {
       goto error_end;
@@ -3679,20 +3814,20 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
       DB_VALUE *histogram_value = NULL;
       DB_VALUE null_frequency_value;
       error = db_get_histogram_for_optimizer (classop, attname, &histogram_obj);
-
-      if (*histogram == NULL || (*histogram)->histogram == NULL || (*histogram)->null_frequency == NULL)
-	{
-	  goto error_end;
-	}
-
-      (*histogram)->histogram[i] = NULL;
-      (*histogram)->null_frequency[i] = -1.0; // -1.0 means not set
-      (*histogram)->attr_ids[i] = att->id;
-
       if (error != NO_ERROR)
 	{
+	  /* do not read att: an aborted transaction has freed the class structure (CBRD-28653) */
 	  goto error_end;
 	}
+
+      if (hist == NULL || hist->histogram == NULL || hist->null_frequency == NULL)
+	{
+	  goto error_end;
+	}
+
+      hist->histogram[i] = NULL;
+      hist->null_frequency[i] = -1.0; // -1.0 means not set
+      hist->attr_ids[i] = att->id;
 
       if (histogram_obj == NULL)
 	{
@@ -3728,49 +3863,50 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
 	  goto error_end;
 	}
 
-      (*histogram)->histogram[i] = histogram_value; /* should clear histogram_value */
+      hist->histogram[i] = histogram_value; /* should clear histogram_value */
       if (db_value_is_null (&null_frequency_value))
 	{
-	  (*histogram)->null_frequency[i] = 0.0;
+	  hist->null_frequency[i] = 0.0;
 	}
       else
 	{
-	  (*histogram)->null_frequency[i] = db_get_double (&null_frequency_value);
+	  hist->null_frequency[i] = db_get_double (&null_frequency_value);
 	}
       i++;
     }
+  *histogram_out = hist;
   return NO_ERROR;
 
 error_end:
   /* Free all allocated memory */
-  if (*histogram != NULL)
+  if (hist != NULL)
     {
-      if ((*histogram)->histogram != NULL)
+      if (hist->histogram != NULL)
 	{
 	  for (int j = 0; j < i; j++)
 	    {
-	      if ((*histogram)->histogram[j] != NULL)
+	      if (hist->histogram[j] != NULL)
 		{
-		  db_value_clear ((*histogram)->histogram[j]);
-		  db_ws_free ((*histogram)->histogram[j]);
-		  (*histogram)->histogram[j] = NULL;
+		  db_value_clear (hist->histogram[j]);
+		  db_ws_free (hist->histogram[j]);
+		  hist->histogram[j] = NULL;
 		}
 	    }
-	  db_ws_free ((*histogram)->histogram);
-	  (*histogram)->histogram = NULL;
+	  db_ws_free (hist->histogram);
+	  hist->histogram = NULL;
 	}
-      if ((*histogram)->attr_ids != NULL)
+      if (hist->attr_ids != NULL)
 	{
-	  db_ws_free ((*histogram)->attr_ids);
-	  (*histogram)->attr_ids = NULL;
+	  db_ws_free (hist->attr_ids);
+	  hist->attr_ids = NULL;
 	}
-      if ((*histogram)->null_frequency != NULL)
+      if (hist->null_frequency != NULL)
 	{
-	  db_ws_free ((*histogram)->null_frequency);
-	  (*histogram)->null_frequency = NULL;
+	  db_ws_free (hist->null_frequency);
+	  hist->null_frequency = NULL;
 	}
-      db_ws_free (*histogram);
-      *histogram = NULL;
+      db_ws_free (hist);
+      hist = NULL;
     }
   return error;
 }
