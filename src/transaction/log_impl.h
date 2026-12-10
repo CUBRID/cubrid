@@ -480,6 +480,17 @@ struct log_rcv_tdes
   LOG_LSA analysis_last_aborted_sysop_start_lsa;	/* to recover logical redo operation. */
 };
 
+/* the prepared slots of log_2pc_prepare_global_tran (), see NUM_PREPARED_TRANS */
+enum log_2pc_prepared_slot_kind
+{
+  LOG_2PC_NO_PREPARED_SLOT = 0,
+  LOG_2PC_PREPARED_SLOT,	/* one of NUM_PREPARED_TRANS */
+  LOG_2PC_PREPARED_SAME_GLOBAL_SLOT	/* one of NUM_PREPARED_SAME_GLOBAL_TRANS */
+};
+typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
+
+#define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
+
 typedef struct log_tdes LOG_TDES;
 struct log_tdes
 {
@@ -512,6 +523,17 @@ struct log_tdes
   LOG_TOPOPS_STACK topops;	/* Active top system operations. Used for system permanent nested operations which are
 				 * independent from current transaction outcome. */
   LOG_2PC_GTRINFO gtrinfo;	/* Global transaction user information; used to store XID of XA interface. */
+  INT64 prepare_time;		/* Wall clock time (msec) the transaction became prepared in this server run: when it
+				 * prepared, or when restart restored it in doubt. 0 if it is not prepared. Shown by
+				 * tranlist --global. */
+  bool prepare_restored;	/* The prepared state was restored from the log at restart (not prepared in this run) */
+  /* The prepared slot this transaction holds (LOG_2PC_PREPARED_SLOT_KIND) and the global transaction of the XID in
+   * gtrinfo. log_2pc_prepare_global_tran () sets them under TR_TABLE_CS and compares those of other transactions:
+   * gtrinfo cannot be read there, logtb_clear_tdes () frees it without TR_TABLE_CS. logtb_clear_tdes () clears them. */
+  int prepared_slot;
+  int xa_format_id;		/* -1 when gtrinfo holds no XID */
+  int xa_gtrid_length;
+  char xa_gtrid[LOG_2PC_XA_MAX_GTRID_SIZE];
   LOG_2PC_COORDINATOR *coord;	/* Information about the participants of the distributed transactions. Used only if
 				 * this site is the coordinator. Will be NULL if the transaction is a local one, or if
 				 * this site is a participant. */
@@ -571,6 +593,9 @@ struct log_tdes
 					 * command/transaction */
   bool has_deadlock_priority;
 
+  bool auth_modified;		/* its commit moves the authorization epoch (logtb_mark_auth_modified ()) */
+  INT64 snapshot_auth_epoch;	/* read before the snapshot was built: the snapshot sees every change up to it */
+
   bool block_global_oldest_active_until_commit;
   bool is_user_active;
 
@@ -587,6 +612,7 @@ struct log_tdes
   bool has_supplemental_log;	/* Checks if supplemental log has been appended within the transaction */
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
+  INT64 ddl_start_time;		/* query_start_time of the DDL, given back when a query run by the DDL ends */
 
 #if defined (SERVER_MODE)
   tx_exec_token exec_token;	/* one request at a time runs the transaction (logtb_exec_begin ()) */
@@ -1128,6 +1154,8 @@ extern int logtb_define_trantable_log_latch (THREAD_ENTRY * thread_p, int num_ex
 extern void logtb_undefine_trantable (THREAD_ENTRY * thread_p);
 extern int logtb_get_number_assigned_tran_indices (void);
 extern int logtb_get_number_of_total_tran_indices (void);
+extern int logtb_keep_free_indices_after_recovery (THREAD_ENTRY * thread_p);
+extern int logtb_rv_keep_free_indices (THREAD_ENTRY * thread_p, int num_free);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern bool logtb_am_i_sole_tran (THREAD_ENTRY * thread_p);
 extern void logtb_i_am_not_sole_tran (THREAD_ENTRY * thread_p);
@@ -1219,6 +1247,9 @@ extern void logtb_find_smallest_and_largest_active_pages (THREAD_ENTRY * thread_
 							  LOG_PAGEID * largest);
 extern int logtb_is_tran_modification_disabled (THREAD_ENTRY * thread_p);
 extern bool logtb_has_deadlock_priority (int tran_index);
+extern void logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid);
+extern void logtb_move_auth_epoch_on_commit (LOG_TDES * tdes);
+extern INT64 logtb_get_auth_epoch_of_view (THREAD_ENTRY * thread_p, bool * own_change);
 /* For Debugging */
 extern void xlogtb_dump_trantable (THREAD_ENTRY * thread_p, FILE * out_fp);
 

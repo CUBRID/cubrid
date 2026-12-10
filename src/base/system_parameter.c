@@ -866,10 +866,13 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_INDEX_BUILD_PARALLEL_LEAF "index_build_parallel_leaf"
 /* eager receive: the transaction thread waits on its socket for the next request */
 #define PRM_NAME_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS "eager_receive_window_in_msecs"
+#define PRM_NAME_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL "plan_cache_bind_stats_check_interval"
 
 #define PRM_NAME_ENABLE_ACCOUNT_POLICY "enable_account_policy"
 #define PRM_NAME_OOS_TRIGGER_THRESHOLD "oos_trigger_threshold"
 #define PRM_NAME_HA_ENABLE_REPLICATION_OPTION "ha_enable_replication_option"
+
+#define PRM_NAME_MAX_PREPARED_TRANSACTIONS "max_prepared_transactions"
 
 // #endregion
 
@@ -5913,6 +5916,32 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 2}},
    {false, {.i = 50}},
    {false, {.i = 0}},		/* 0 disables */
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+   PRM_NAME_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 60}},
+   {false, {.i = 60}},
+   {false, {.i = 86400}},
+   {false, {.i = 0}},		/* 0: check at every fingerprint */
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* The transaction table keeps this many indices for 2PC branches that are prepared and wait for their decision,
+   * on top of the max_clients connections. 0 takes 20 percent of max_clients (at least 1); see NUM_PREPARED_TRANS. */
+  {PRM_ID_MAX_PREPARED_TRANSACTIONS,
+   PRM_NAME_MAX_PREPARED_TRANSACTIONS,
+   (PRM_FOR_SERVER),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = CSS_MAX_CLIENT_COUNT}},
+   {false, {.i = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
