@@ -282,7 +282,7 @@ namespace cubmethod
     deserializator.unpack_int (num_markers);
     deserializator.unpack_int (num_column_info);
 
-    if (num_column_info > 0 && deserializator.check_count (num_column_info, 1))
+    if (deserializator.check_count (num_column_info, 1) && num_column_info > 0)
       {
 	column_infos.resize (num_column_info);
 	for (int i = 0; i < (int) num_column_info; i++)
@@ -710,7 +710,7 @@ namespace cubmethod
 
     int num_column_info;
     deserializator.unpack_int (num_column_info);
-    if (num_column_info > 0)
+    if (deserializator.check_count (num_column_info, 1) && num_column_info > 0)
       {
 	deserializator.unpack_int (stmt_type);
 	deserializator.unpack_int (num_markers);
@@ -855,7 +855,7 @@ namespace cubmethod
     deserializator.unpack_int (index);
     deserializator.unpack_int (num_attributes);
 
-    if (num_attributes > 0 && deserializator.check_count (num_attributes, 1))
+    if (deserializator.check_count (num_attributes, 1) && num_attributes > 0)
       {
 	dbvalue_java sp_val;
 
@@ -904,7 +904,7 @@ namespace cubmethod
     int num_fetched;
     deserializator.unpack_int (num_fetched);
 
-    if (num_fetched > 0 && deserializator.check_count (num_fetched, 1))
+    if (deserializator.check_count (num_fetched, 1) && num_fetched > 0)
       {
 	tuples.resize (num_fetched);
 	for (int i = 0; i < num_fetched; i++)
@@ -947,7 +947,7 @@ namespace cubmethod
 
     int num_column_info;
     deserializator.unpack_int (num_column_info);
-    if (num_column_info > 0 && deserializator.check_count (num_column_info, 1))
+    if (deserializator.check_count (num_column_info, 1) && num_column_info > 0)
       {
 	column_infos.resize (num_column_info);
 	for (int i = 0; i < (int) num_column_info; i++)
@@ -998,7 +998,7 @@ namespace cubmethod
 
     int num_column_info;
     deserializator.unpack_int (num_column_info);
-    if (num_column_info > 0 && deserializator.check_count (num_column_info, 1))
+    if (deserializator.check_count (num_column_info, 1) && num_column_info > 0)
       {
 	column_infos.resize (num_column_info);
 	for (int i = 0; i < (int) num_column_info; i++)
