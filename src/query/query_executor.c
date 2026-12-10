@@ -4233,6 +4233,8 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   new_xasl_state->vd.lrand = xasl_state_p->vd.lrand;
   new_xasl_state->vd.sys_datetime = xasl_state_p->vd.sys_datetime;
   new_xasl_state->vd.sys_epochtime = xasl_state_p->vd.sys_epochtime;
+  new_xasl_state->vd.sys_tz_offset_mins = xasl_state_p->vd.sys_tz_offset_mins;
+  new_xasl_state->vd.sys_tz_offset_set = xasl_state_p->vd.sys_tz_offset_set;
   /* a copy runs on its own thread, which reads the class statistics again */
   new_xasl_state->vd.class_stats_memo = NULL;
   DB_VALUE *values = NULL;
@@ -12684,6 +12686,20 @@ qexec_start_class_spec_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 {
   SCAN_ID *s_id = &xasl->curr_spec->s_id;
   int error;
+
+  if (s_id->status == S_STARTED && s_id->type != S_PARALLEL_HEAP_SCAN && s_id->type != S_PARALLEL_LIST_SCAN
+      && s_id->type != S_PARALLEL_INDEX_SCAN)
+    {
+      /* qexec_open_scan () leaves a select over a partitioned class started on its first partition
+       * (qexec_init_next_partition ()). Starting it again would start its heap scan cache over the one that is
+       * open, and lose what that one holds: the page copy buffer of a scan that keeps no page
+       * (pgbuf_copy_buffer_alloc ()), one for each execution. End it first; scan_end_scan () also turns a heap
+       * scan around for its next pass, and this is still its first one. */
+      SCAN_DIRECTION direction = s_id->direction;
+
+      scan_end_scan (thread_p, s_id);
+      s_id->direction = direction;
+    }
 
   error = scan_start_scan (thread_p, s_id);
   if (error != NO_ERROR)
@@ -28009,6 +28025,8 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   c_time_struct = localtime_r (&sec, &tm_val);
 
   xasl_state.vd.sys_epochtime = (DB_TIMESTAMP) sec;
+  xasl_state.vd.sys_tz_offset_mins = 0;
+  xasl_state.vd.sys_tz_offset_set = false;
 
   if (c_time_struct == NULL)
     {
