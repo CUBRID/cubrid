@@ -56,6 +56,7 @@
 #include "system_parameter.h"
 #include "xserver_interface.h"
 #include "file_manager.h"
+#include "perf_monitor.h"
 #include "query_manager.h"
 #include "query_monitoring.hpp"
 #include "partition_sr.h"
@@ -71,6 +72,9 @@
 #include "server_support.h"
 #endif // SERVER_MODE
 #include "string_buffer.hpp"
+#include "oid.h"
+
+#include <atomic>
 #if defined (SA_MODE)
 #include "transaction_cl.h"	/* for interrupt */
 #endif /* defined (SA_MODE) */
@@ -80,6 +84,7 @@
 #include "xasl_cache.h"
 #include "session.h"
 #include "pl_session.hpp"
+#include "heap_file.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -102,7 +107,7 @@
 #endif /* not SERVER_MODE */
 
 static const int LOG_MAX_NUM_CONTIGUOUS_TDES = INT_MAX / sizeof (LOG_TDES);
-static const float LOG_EXPAND_TRANTABLE_RATIO = 1.25;	/* Increase table by 25% */
+static const float LOG_EXPAND_TRANTABLE_RATIO = 0.25;	/* Increase table by 25% */
 static const int LOG_TOPOPS_STACK_INCREMENT = 3;	/* No more than 3 nested top system operations */
 static BOOT_CLIENT_CREDENTIAL log_Client_credential;
 
@@ -136,8 +141,11 @@ static void logtb_tran_clear_update_stats (LOG_TRAN_UPDATE_STATS * log_upd_stats
 static unsigned int logtb_tran_btid_hash_func (const void *key, const unsigned int ht_size);
 static int logtb_tran_btid_hash_cmp_func (const void *key1, const void *key2);
 static LOG_TRAN_CLASS_COS *logtb_tran_create_class_cos (THREAD_ENTRY * thread_p, const OID * class_oid);
-static LOG_TRAN_BTID_UNIQUE_STATS *logtb_tran_create_btid_unique_stats (THREAD_ENTRY * thread_p, const BTID * btid);
+static LOG_TRAN_BTID_UNIQUE_STATS *logtb_tran_create_btid_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
+									const BTID * btid);
+static int logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static int logtb_tran_update_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
+static bool logtb_unique_stats_index_exists (THREAD_ENTRY * thread_p, BTID * btid);
 static int logtb_tran_load_global_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static int logtb_tran_reset_cos_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static int logtb_create_unique_stats_from_repr (THREAD_ENTRY * thread_p, OID * class_oid);
@@ -240,7 +248,9 @@ logtb_allocate_tdes_area (int num_indices)
   for (i = 0, tran_index = NUM_TOTAL_TRAN_INDICES; i < num_indices; tran_index++, i++)
     {
       tdes = log_Gl.trantable.all_tdes[tran_index] = &area->tdesarea[i];
-      logtb_initialize_tdes (tdes, i);
+      /* the descriptor is named by its transaction index, not by its offset in this area.
+       * The two only coincide for the first area, which starts at index zero. */
+      logtb_initialize_tdes (tdes, tran_index);
     }
 
   return area;
@@ -255,6 +265,11 @@ logtb_allocate_tdes_area (int num_indices)
  *                       (i.e., threads/clients of execution)
  *
  * Note: Expand the transaction table with the number of given indices.
+ *
+ *       The tables other modules index by transaction index grow with it, before the new size is published: qmgr, the
+ *       lock manager (tran_lock_table, TWFG_node), the temporary file cache, the per transaction statistics of perfmon,
+ *       and the MVCC arrays of long transactions. After recovery the table never grows (see the SERVER_MODE check below). The heap CHN cache does not follow; it
+ *       treats an index beyond it as a miss (heap_chnguess_put ()).
  */
 static int
 logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
@@ -269,7 +284,7 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
    * When second time this function invoked during normal processing,
    * just return.
    */
-  total_indices = MAX_NTRANS;
+  total_indices = MAX_NTRAN_INDICES;
   if (log_Gl.rcv_phase == LOG_RESTARTED && total_indices <= NUM_TOTAL_TRAN_INDICES)
     {
       return NO_ERROR;
@@ -345,12 +360,91 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
       goto error;
     }
 
+  /* This has to stay ahead of logtb_set_number_of_total_tran_indices() below. Growing
+   * the lock manager after the transaction table has been published would leave the
+   * transaction table handing out indices the lock manager cannot index, which is the
+   * defect this notification fixes. Failing here leaves it at its old size. */
+  error_code = lock_expand_tran_lock_table (total_indices);
+  if (error_code != NO_ERROR)
+    {
+      /* *INDENT-OFF* */
+      delete [] area->tdesarea;
+      /* *INDENT-ON* */
+      free_and_init (area);
+      goto error;
+    }
+
+  error_code = file_manager_expand_tran_entries (total_indices);
+  if (error_code != NO_ERROR)
+    {
+      /* *INDENT-OFF* */
+      delete [] area->tdesarea;
+      /* *INDENT-ON* */
+      free_and_init (area);
+      goto error;
+    }
+
+  error_code = perfmon_expand_tran_stats (total_indices);
+  if (error_code != NO_ERROR)
+    {
+      /* *INDENT-OFF* */
+      delete [] area->tdesarea;
+      /* *INDENT-ON* */
+      free_and_init (area);
+      goto error;
+    }
+
+  /* The MVCC arrays of long transactions are sized from the transaction table too: the ones the MVCC table shares
+   * and the snapshots of the descriptors that exist. The new descriptors make theirs with the new size. */
+  error_code = log_Gl.mvcc_table.reserve_long_transactions (total_indices);
+  for (i = 0; error_code == NO_ERROR && i < NUM_TOTAL_TRAN_INDICES; i++)
+    {
+      error_code =
+	log_Gl.trantable.all_tdes[i]->mvccinfo.snapshot.m_active_mvccs.reserve_long_transactions (total_indices);
+    }
+  if (error_code != NO_ERROR)
+    {
+      /* *INDENT-OFF* */
+      delete [] area->tdesarea;
+      /* *INDENT-ON* */
+      free_and_init (area);
+      goto error;
+    }
+
   log_Gl.trantable.area = area;
   log_Gl.trantable.hint_free_index = NUM_TOTAL_TRAN_INDICES;
   logtb_set_number_of_total_tran_indices (total_indices);
 
   // make sure MVCC table resizes if necessary
   log_Gl.mvcc_table.alloc_transaction_lowest_active ();
+
+#if !defined (NDEBUG)
+  {
+    /* The modules notified above size tables by transaction index, so they must now
+     * reach the new count. One left behind reads past the end of its own table the
+     * moment one of the new indices is used, and when the memory beyond happens to be
+     * zero it does so silently. A capacity of zero means the check does not apply -
+     * see the getters. qmgr resizes itself and reports nothing yet; it can join the
+     * same way if it ever pays to check it too. */
+    const int lock_capacity = lock_get_tran_index_capacity ();
+    const int file_capacity = file_manager_get_tran_index_capacity ();
+    /* perfmon keeps one more for easier indexing; 0 before perfmon_initialize () */
+    const int perfmon_capacity = pstat_Global.tran_stats == NULL ? 0 : pstat_Global.n_trans - 1;
+    const size_t mvcc_capacity = log_Gl.mvcc_table.get_long_tran_capacity ();
+
+    assert (lock_capacity == 0 || lock_capacity >= NUM_TOTAL_TRAN_INDICES);
+    assert (file_capacity == 0 || file_capacity >= NUM_TOTAL_TRAN_INDICES);
+    assert (perfmon_capacity == 0 || perfmon_capacity >= NUM_TOTAL_TRAN_INDICES);
+    assert (mvcc_capacity == 0 || mvcc_capacity >= (size_t) NUM_TOTAL_TRAN_INDICES);
+    for (i = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
+      {
+	const size_t snapshot_capacity =
+	  log_Gl.trantable.all_tdes[i]->mvccinfo.snapshot.m_active_mvccs.get_long_tran_capacity ();
+
+	assert (snapshot_capacity == 0 || snapshot_capacity >= (size_t) NUM_TOTAL_TRAN_INDICES);
+      }
+  }
+#endif /* !defined (NDEBUG) */
 
   return error_code;
 
@@ -418,9 +512,9 @@ logtb_define_trantable_log_latch (THREAD_ENTRY * thread_p, int num_expected_tran
    *                 table after recovery.
    *
    * Total number of transaction descriptor is set to the value of
-   * MAX_NTRANS
+   * MAX_NTRAN_INDICES
    */
-  num_expected_tran_indices = MAX (num_expected_tran_indices, MAX_NTRANS);
+  num_expected_tran_indices = MAX (num_expected_tran_indices, MAX_NTRAN_INDICES);
 
   num_expected_tran_indices = MAX (num_expected_tran_indices, LOG_SYSTEM_TRAN_INDEX + 1);
 
@@ -571,6 +665,8 @@ logtb_initialize_system_tdes (THREAD_ENTRY * thread_p)
   tdes->last_query_deadline = 0;
   tdes->tran_abort_reason = TRAN_NORMAL;
   tdes->block_global_oldest_active_until_commit = false;
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
 
   return NO_ERROR;
 }
@@ -942,6 +1038,55 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
 }
 
 /*
+ * logtb_keep_free_indices_after_recovery - make sure the connections find free indices next to the transactions
+ *                                          that recovery restored
+ *
+ * return: NO_ERROR, or an error when the table cannot grow
+ *
+ * Note: Recovery restores the prepared transactions that wait for their decision, and they keep their indices.
+ *       The table holds NUM_PREPARED_TRANS indices for them on top of the connections, but a restart with a lower
+ *       max_prepared_transactions or max_clients than the server had can restore more of them. Recovery grows the
+ *       table only for the transactions it finds, so the restored transactions can leave no index or fewer than
+ *       the connections need, and the restart then fails on its first index (boot_restart_server ()).
+ *       Called once recovery is done and before the server counts as restarted, while the table can still grow.
+ */
+int
+logtb_keep_free_indices_after_recovery (THREAD_ENTRY * thread_p)
+{
+  return logtb_rv_keep_free_indices (thread_p, NUM_NON_SYSTEM_TRANS);
+}
+
+/*
+ * logtb_rv_keep_free_indices - grow the transaction table during recovery, at once, to have a number of free indices
+ *
+ * return: NO_ERROR, or an error when the table cannot grow
+ *
+ *   num_free(in): free indices wanted
+ *
+ * Note: Each growth reallocates every table indexed by transaction index (see logtb_expand_trantable ()), so recovery
+ *       grows the table to the size it knows it needs rather than a quarter at a time: the analysis does it for the
+ *       transactions of the checkpoint record, and logtb_keep_free_indices_after_recovery () for the connections.
+ */
+int
+logtb_rv_keep_free_indices (THREAD_ENTRY * thread_p, int num_free)
+{
+  int num_unassigned;
+  int error_code = NO_ERROR;
+
+  assert (log_Gl.rcv_phase != LOG_RESTARTED);
+
+  TR_TABLE_CS_ENTER (thread_p);
+  num_unassigned = NUM_TOTAL_TRAN_INDICES - NUM_ASSIGNED_TRAN_INDICES;
+  if (num_unassigned < num_free)
+    {
+      error_code = logtb_expand_trantable (thread_p, num_free - num_unassigned);
+    }
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return error_code;
+}
+
+/*
  * logtb_allocate_tran_index - allocate a transaction index for a sequence of
  *                       transactions (thread of execution.. a client)
  *
@@ -1008,7 +1153,11 @@ logtb_allocate_tran_index (THREAD_ENTRY * thread_p, TRANID trid, TRAN_STATE stat
 	}
 #endif /* SERVER_MODE */
 
-      i = (int) (((float) NUM_TOTAL_TRAN_INDICES * LOG_EXPAND_TRANTABLE_RATIO) + 0.5);
+      /* Grow by a quarter, at least one. Each growth reallocates every table indexed by transaction index, so it
+       * does not grow one at a time. Recovery grows the table at once for the transactions of the checkpoint record
+       * and for the connections (logtb_rv_keep_free_indices ()); this is left for the transactions that began after
+       * the checkpoint. */
+      i = MAX (1, (int) (((float) NUM_TOTAL_TRAN_INDICES * LOG_EXPAND_TRANTABLE_RATIO) + 0.5));
       if (logtb_expand_trantable (thread_p, i) != NO_ERROR)
 	{
 	  /* Out of memory or something like that */
@@ -1576,12 +1725,15 @@ void
 logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
   int i, j;
+  void *gtrinfo_data;
   DB_VALUE *dbval;
   HL_HEAPID save_heap_id;
 
   /* the execution token is not cleared: the request that ends the transaction still runs it */
   tdes->isloose_end = false;
   tdes->state = TRAN_ACTIVE;
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
   LSA_SET_NULL (&tdes->head_lsa);
   LSA_SET_NULL (&tdes->tail_lsa);
   LSA_SET_NULL (&tdes->undo_nxlsa);
@@ -1592,16 +1744,29 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   LSA_SET_NULL (&tdes->commit_abort_lsa);
   tdes->topops.last = -1;
   tdes->gtrid = LOG_2PC_NULL_GTRID;
-  tdes->gtrinfo.info_length = 0;
+  tdes->prepared_slot = LOG_2PC_NO_PREPARED_SLOT;
+  tdes->xa_format_id = -1;
+  tdes->xa_gtrid_length = 0;
+  tdes->prepare_time = 0;
+  tdes->prepare_restored = false;
+  /* tranlist --global reads gtrinfo of other transactions under this lock. Only this transaction sets it, so
+   * the common case - nothing to free - is told without the lock. */
   if (tdes->gtrinfo.info_data != NULL)
     {
-      free_and_init (tdes->gtrinfo.info_data);
+      log_2pc_gtrinfo_lock ();
+      gtrinfo_data = tdes->gtrinfo.info_data;
+      tdes->gtrinfo.info_data = NULL;
+      tdes->gtrinfo.info_length = 0;
+      log_2pc_gtrinfo_unlock ();
+      free_and_init (gtrinfo_data);
     }
+  tdes->gtrinfo.info_length = 0;
   if (tdes->coord != NULL)
     {
       log_2pc_free_coord_info (tdes);
     }
   tdes->m_multiupd_stats.clear ();
+  heap_file_order_cache_free (&tdes->file_order_cache);
   if (tdes->interrupt == (int) true)
     {
       tdes->interrupt = false;
@@ -1667,8 +1832,20 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->has_supplemental_log = false;
   if (tdes->ddl_sql_user_text != NULL)
     {
-      free_and_init (tdes->ddl_sql_user_text);
+      char *old_text;
+
+      /* tranlist copies the text in TR_TABLE_CS read mode; write mode re-enters for callers already holding it */
+      TR_TABLE_CS_ENTER (thread_p);
+      old_text = tdes->ddl_sql_user_text;
+      tdes->ddl_sql_user_text = NULL;
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (old_text != NULL)
+	{
+	  free_and_init (old_text);
+	}
     }
+  tdes->ddl_start_time = 0;
   logtb_tran_clear_update_stats (&tdes->log_upd_stats);
 
   assert (tdes->mvccinfo.id == MVCCID_NULL);
@@ -1682,6 +1859,8 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
       tdes->disable_modifications = db_Disable_modifications;
     }
   tdes->has_deadlock_priority = false;
+  tdes->auth_modified = false;
+  tdes->snapshot_auth_epoch = 0;
 
   tdes->num_log_records_written = 0;
 
@@ -1709,10 +1888,16 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->trid = NULL_TRANID;
   tdes->isloose_end = false;
   tdes->coord = NULL;
+  tdes->file_order_cache = NULL;
   tdes->client_id = -1;
   tdes->gtrid = LOG_2PC_NULL_GTRID;
+  tdes->prepared_slot = LOG_2PC_NO_PREPARED_SLOT;
+  tdes->xa_format_id = -1;
+  tdes->xa_gtrid_length = 0;
   tdes->gtrinfo.info_length = 0;
   tdes->gtrinfo.info_data = NULL;
+  tdes->prepare_time = 0;
+  tdes->prepare_restored = false;
   tdes->interrupt = false;
   tdes->wait_msecs = TRAN_LOCK_INFINITE_WAIT;
   tdes->isolation = TRAN_SERIALIZABLE;
@@ -1760,6 +1945,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
 #endif /* SERVER_MODE */
   tdes->num_exec_queries = 0;
   tdes->ddl_sql_user_text = NULL;
+  tdes->ddl_start_time = 0;
 
   for (i = 0; i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
@@ -1767,6 +1953,8 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
       tdes->bind_history[i].vals = NULL;
     }
   tdes->has_deadlock_priority = false;
+  tdes->auth_modified = false;
+  tdes->snapshot_auth_epoch = 0;
 
   tdes->num_log_records_written = 0;
 
@@ -1788,6 +1976,8 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
 
   tdes->block_global_oldest_active_until_commit = false;
   tdes->is_user_active = false;
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
 
   tdes->has_supplemental_log = false;
 
@@ -2073,6 +2263,10 @@ logtb_count_clients (THREAD_ENTRY * thread_p)
  *                        count number of transaction indices
  *                        connection not allowed client in maintenancemode.
  *   return: number of clients
+ *
+ * Note: a loose end is not counted. It is left by its client (e.g. a prepared XA transaction whose client is gone,
+ *       or a transaction the server goes on informing its participants), so it has no connection to close and
+ *       closing connections does not end it.
  */
 int
 logtb_count_not_allowed_clients_in_maintenance_mode (THREAD_ENTRY * thread_p)
@@ -2086,7 +2280,7 @@ logtb_count_not_allowed_clients_in_maintenance_mode (THREAD_ENTRY * thread_p)
   for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes != NULL && tdes->trid != NULL_TRANID)
+      if (tdes != NULL && tdes->trid != NULL_TRANID && !tdes->isloose_end)
 	{
 	  if (!BOOT_IS_ALLOWED_CLIENT_TYPE_IN_MT_MODE (tdes->client.get_host_name (), boot_Host_name,
 						       tdes->client.client_type))
@@ -3181,6 +3375,16 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 			"logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
 			now - tdes->query_timeout, tdes->query_timeout, now);
 	  interrupt = true;
+
+	  /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
+	  if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+	    {
+	      cubpl::session * session = cubpl::get_session ();
+	      if (session && session->is_sp_running ())
+		{
+		  session->set_interrupt (ER_INTERRUPTED);
+		}
+	    }
 	}
     }
   return interrupt;
@@ -3647,14 +3851,14 @@ logtb_tran_btid_hash_cmp_func (const void *key1, const void *key2)
  * return	    : The address of newly created statistics structure or NULL
  *		      in case of error.
  * thread_p(in)	    :
+ * tdes(in)	    : transaction that collects the statistics
  * btid (in)	    : Id of unique index for which the statistics will be
  *		      created
  */
 static LOG_TRAN_BTID_UNIQUE_STATS *
-logtb_tran_create_btid_unique_stats (THREAD_ENTRY * thread_p, const BTID * btid)
+logtb_tran_create_btid_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BTID * btid)
 {
   LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = NULL;
-  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
 
   if (btid == NULL)
     {
@@ -3844,7 +4048,7 @@ logtb_tran_find_btid_stats (THREAD_ENTRY * thread_p, const BTID * btid, bool cre
   if (unique_stats == NULL && create)
     {
       /* create if not found */
-      unique_stats = logtb_tran_create_btid_unique_stats (thread_p, btid);
+      unique_stats = logtb_tran_create_btid_unique_stats (thread_p, tdes, btid);
     }
 
   return unique_stats;
@@ -3983,6 +4187,7 @@ static int
 logtb_tran_update_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
 {
   LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
+  int *first_error = (int *) args;
   int error_code = NO_ERROR;
 
   if (unique_stats->deleted)
@@ -3991,12 +4196,53 @@ logtb_tran_update_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *ar
       return NO_ERROR;
     }
 
+  if (!logtb_unique_stats_index_exists (thread_p, &unique_stats->btid))
+    {
+      /* The index is gone, e.g. restart rolled back the online build that created it while this transaction was
+       * in doubt. Its root page is no longer an index, so there is nothing to update. */
+      er_log_debug (ARG_FILE_LINE, "Skip unique stats of dropped index (%d, %d|%d) at commit.\n",
+		    unique_stats->btid.root_pageid, unique_stats->btid.vfid.volid, unique_stats->btid.vfid.fileid);
+      return NO_ERROR;
+    }
+
   error_code =
     logtb_update_global_unique_stats_by_delta (thread_p, &unique_stats->btid, unique_stats->tran_stats.num_oids,
 					       unique_stats->tran_stats.num_nulls, unique_stats->tran_stats.num_keys,
 					       true);
+  if (error_code != NO_ERROR && *first_error == NO_ERROR)
+    {
+      *first_error = error_code;
+    }
 
-  return error_code;
+  /* go on with the other indexes: a failure on one must not drop the counts of the rest */
+  return NO_ERROR;
+}
+
+/*
+ * logtb_unique_stats_index_exists () - is the index still there to take the unique statistics of a commit?
+ *
+ * return	    : false only when the root page of the index is no longer reserved
+ * thread_p(in)	    :
+ * btid(in)	    : index
+ *
+ * Note: An index whose statistics are cached is still there: dropping it removes the entry
+ *	 (logtb_delete_global_unique_stats). Otherwise the commit would load them from the root page
+ *	 (btree_get_unique_statistics), so check that the page still belongs to a file first.
+ */
+static bool
+logtb_unique_stats_index_exists (THREAD_ENTRY * thread_p, BTID * btid)
+{
+  LF_TRAN_ENTRY *t_entry = thread_get_tran_entry (thread_p, THREAD_TS_GLOBAL_UNIQUE_STATS);
+  GLOBAL_UNIQUE_STATS *stats = NULL;
+
+  if (lf_hash_find (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, btid, (void **) &stats) == NO_ERROR
+      && stats != NULL)
+    {
+      pthread_mutex_unlock (&stats->mutex);
+      return true;
+    }
+
+  return disk_is_page_sector_reserved (thread_p, btid->vfid.volid, btid->root_pageid) != DISK_INVALID;
 }
 
 /*
@@ -4015,6 +4261,7 @@ logtb_tran_update_all_global_unique_stats (THREAD_ENTRY * thread_p)
 {
   LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   int error_code = NO_ERROR;
+  int first_error = NO_ERROR;
   bool old_check_interrupt;
 
   if (tdes == NULL)
@@ -4028,11 +4275,257 @@ logtb_tran_update_all_global_unique_stats (THREAD_ENTRY * thread_p)
   old_check_interrupt = logtb_set_check_interrupt (thread_p, false);
 
   error_code =
-    mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_update_delta_hash_func, thread_p);
+    mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_update_delta_hash_func, &first_error);
 
   (void) logtb_set_check_interrupt (thread_p, old_check_interrupt);
 
+  return (error_code != NO_ERROR) ? error_code : first_error;
+}
+
+/* RVBT_2PC_UNIQUE_STATS data: the number of indexes, then for each index its BTID, whether it was deleted and the
+ * transaction's null, oid and key counts. */
+#define LOG_2PC_UNIQUE_STATS_ENTRY_SIZE (OR_BTID_ALIGNED_SIZE + OR_INT_SIZE + 3 * OR_BIGINT_SIZE)
+
+/* cursor of logtb_tran_pack_unique_stats_func */
+typedef struct log_2pc_unique_stats_pack LOG_2PC_UNIQUE_STATS_PACK;
+struct log_2pc_unique_stats_pack
+{
+  char *ptr;			/* where the next entry goes */
+  int count;			/* entries packed so far */
+};
+
+/*
+ * logtb_tran_pack_unique_stats_func () - pack the statistics of one index into RVBT_2PC_UNIQUE_STATS data
+ *
+ * return	    : NO_ERROR
+ * thread_p(in)	    :
+ * data(in)	    : unique statistics of an index (LOG_TRAN_BTID_UNIQUE_STATS)
+ * args(in/out)	    : cursor (LOG_2PC_UNIQUE_STATS_PACK), moved past the packed entry
+ *
+ * Note: An index the transaction deleted, or whose counts did not change, is left out: the commit applies nothing
+ *	 for it (logtb_tran_update_delta_hash_func, logtb_update_global_unique_stats_by_delta).
+ */
+static int
+logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args)
+{
+  LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
+  LOG_2PC_UNIQUE_STATS_PACK *pack = (LOG_2PC_UNIQUE_STATS_PACK *) args;
+  char *ptr = pack->ptr;
+
+  if (unique_stats->deleted
+      || (unique_stats->tran_stats.num_nulls == 0 && unique_stats->tran_stats.num_oids == 0
+	  && unique_stats->tran_stats.num_keys == 0))
+    {
+      return NO_ERROR;
+    }
+
+  OR_PUT_BTID (ptr, &unique_stats->btid);
+  ptr += OR_BTID_ALIGNED_SIZE;
+  OR_PUT_INT (ptr, unique_stats->deleted ? 1 : 0);
+  ptr += OR_INT_SIZE;
+  OR_PUT_BIGINT (ptr, &unique_stats->tran_stats.num_nulls);
+  ptr += OR_BIGINT_SIZE;
+  OR_PUT_BIGINT (ptr, &unique_stats->tran_stats.num_oids);
+  ptr += OR_BIGINT_SIZE;
+  OR_PUT_BIGINT (ptr, &unique_stats->tran_stats.num_keys);
+  ptr += OR_BIGINT_SIZE;
+
+  pack->ptr = ptr;
+  pack->count++;
+  return NO_ERROR;
+}
+
+/*
+ * logtb_tran_log_unique_stats_for_2pc () - log the unique statistics a transaction collected, just before it prepares
+ *
+ * return	    : error code or NO_ERROR
+ * thread_p(in)	    :
+ * tdes(in)	    : transaction about to log its 2PC prepare
+ *
+ * Note: The statistics live only in memory until the commit applies them to the indexes. A prepared transaction may
+ *	 be committed after a restart, so restart recovery reads them back from this record
+ *	 (log_recovery_2pc_restore_unique_stats), which must directly precede the prepare record.
+ */
+int
+logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  unsigned int count;
+  int length;
+  char *data;
+  LOG_2PC_UNIQUE_STATS_PACK pack;
+  int error_code;
+  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  LOG_CRUMB redo_crumb;
+  LOG_PRIOR_NODE *node;
+
+  if (tdes->state != TRAN_ACTIVE)
+    {
+      /* Not expected: a site that is also the coordinator commits its local part in the first phase of its nested
+       * 2PC (CCI_XA) and comes back as a new active transaction. Without a build that leaves another state here,
+       * keep the statistics out of the log as before. */
+      return NO_ERROR;
+    }
+
+  count = mht_count (tdes->log_upd_stats.unique_stats_hash);
+  if (count == 0)
+    {
+      return NO_ERROR;
+    }
+
+  length = OR_INT_SIZE + LOG_2PC_UNIQUE_STATS_ENTRY_SIZE * (int) count;
+  data = (char *) db_private_alloc (thread_p, length);
+  if (data == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* OR_PUT_BTID leaves the alignment padding of each entry unset */
+  memset (data, 0, length);
+
+  pack.ptr = data + OR_INT_SIZE;
+  pack.count = 0;
+  error_code = mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_pack_unique_stats_func,
+			       &pack);
+  if (error_code == NO_ERROR && pack.count == 0)
+    {
+      /* nothing for the commit to apply; restart then restores nothing, which is the same */
+      db_private_free_and_init (thread_p, data);
+      return NO_ERROR;
+    }
+  if (error_code == NO_ERROR)
+    {
+      assert (pack.count <= (int) count);
+      OR_PUT_INT (data, pack.count);
+      length = OR_INT_SIZE + LOG_2PC_UNIQUE_STATS_ENTRY_SIZE * pack.count;
+      assert (pack.ptr == data + length);
+
+      /* Append directly rather than through log_append_redo_data2, which returns nothing when it cannot allocate the
+       * record. The caller must then fail the prepare: a prepare record without this one loses the statistics. */
+      redo_crumb.data = data;
+      redo_crumb.length = length;
+      node = prior_lsa_alloc_and_copy_crumbs (thread_p, LOG_REDO_DATA, RVBT_2PC_UNIQUE_STATS, &addr, 0, NULL, 1,
+					      &redo_crumb);
+      if (node == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	}
+      else
+	{
+	  (void) prior_lsa_next_record (thread_p, node, tdes);
+	}
+    }
+
+  db_private_free_and_init (thread_p, data);
   return error_code;
+}
+
+/*
+ * logtb_rv_2pc_restore_unique_stats () - give an in-doubt transaction back the unique statistics it logged before
+ *					  its prepare
+ *
+ * return	    : error code or NO_ERROR
+ * thread_p(in)	    :
+ * tdes(in/out)	    : in-doubt transaction
+ * data(in)	    : data of its RVBT_2PC_UNIQUE_STATS record
+ * length(in)	    : length of data
+ */
+int
+logtb_rv_2pc_restore_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const char *data, int length)
+{
+  LOG_TRAN_BTID_UNIQUE_STATS *unique_stats;
+  const char *datap = data;
+  BTID btid;
+  int count, deleted, i;
+
+  /* check the length before reading the count, and compare count before multiplying, so that a damaged count
+   * cannot overflow the product */
+  if (length < OR_INT_SIZE)
+    {
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+  count = OR_GET_INT (datap);
+  datap += OR_INT_SIZE;
+  if (count < 0 || count > (length - OR_INT_SIZE) / LOG_2PC_UNIQUE_STATS_ENTRY_SIZE
+      || length != OR_INT_SIZE + count * LOG_2PC_UNIQUE_STATS_ENTRY_SIZE)
+    {
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  /* a second restart reads the same record again */
+  logtb_tran_clear_update_stats (&tdes->log_upd_stats);
+
+  for (i = 0; i < count; i++)
+    {
+      OR_GET_BTID (datap, &btid);
+      datap += OR_BTID_ALIGNED_SIZE;
+
+      unique_stats = logtb_tran_create_btid_unique_stats (thread_p, tdes, &btid);
+      if (unique_stats == NULL)
+	{
+	  /* mht_put may fail without setting an error */
+	  if (er_errid () == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	    }
+	  return er_errid ();
+	}
+
+      deleted = OR_GET_INT (datap);
+      datap += OR_INT_SIZE;
+      unique_stats->deleted = (deleted != 0);
+      OR_GET_BIGINT (datap, &unique_stats->tran_stats.num_nulls);
+      datap += OR_BIGINT_SIZE;
+      OR_GET_BIGINT (datap, &unique_stats->tran_stats.num_oids);
+      datap += OR_BIGINT_SIZE;
+      OR_GET_BIGINT (datap, &unique_stats->tran_stats.num_keys);
+      datap += OR_BIGINT_SIZE;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * logtb_rv_2pc_clear_unique_stats () - drop the unique statistics restored for an in-doubt transaction
+ *
+ * return	    : nothing
+ * thread_p(in)	    :
+ * tdes(in/out)	    : in-doubt transaction
+ *
+ * Note: Restart calls it when it fails to read them back whole; a partial restore could apply some twice.
+ */
+void
+logtb_rv_2pc_clear_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  logtb_tran_clear_update_stats (&tdes->log_upd_stats);
+}
+
+/*
+ * logtb_rv_2pc_skip_applied_unique_stats () - drop from the restored statistics of an in-doubt transaction an index
+ *					       whose new statistics its interrupted commit already logged
+ *
+ * return	    : nothing
+ * thread_p(in)	    :
+ * tdes(in/out)	    : in-doubt transaction
+ * btid(in)	    : index whose RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT the transaction logged after its prepare
+ *
+ * Note: Restart redo has applied that record, so the resumed commit must add nothing more for the index.
+ */
+void
+logtb_rv_2pc_skip_applied_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BTID * btid)
+{
+  LOG_TRAN_BTID_UNIQUE_STATS *unique_stats;
+
+  unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) mht_get (tdes->log_upd_stats.unique_stats_hash, btid);
+  if (unique_stats != NULL)
+    {
+      unique_stats->tran_stats.num_nulls = 0;
+      unique_stats->tran_stats.num_oids = 0;
+      unique_stats->tran_stats.num_keys = 0;
+    }
 }
 
 /*
@@ -4183,9 +4676,9 @@ logtb_invalidate_snapshot_data (THREAD_ENTRY * thread_p)
       return NO_ERROR;
     }
 
-  if (tdes->mvccinfo.snapshot.valid)
+  if (tdes->mvccinfo.snapshot.valid && !tdes->mvccinfo.snapshot.pinned)
     {
-      /* Invalidate snapshot */
+      /* Invalidate snapshot, unless it is shared with other transactions (see xlogtb_export_mvcc_snapshot ()) */
       tdes->mvccinfo.snapshot.valid = false;
       logtb_tran_reset_count_optim_state (thread_p);
     }
@@ -4211,6 +4704,123 @@ xlogtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p)
       ASSERT_ERROR_AND_SET (error_code);
     }
   return error_code;
+}
+
+/*
+ * xlogtb_export_mvcc_snapshot () - hand the snapshot of the transaction to the other connections of its client
+ *
+ * return	    : error code
+ * thread_p (in)    : thread entry
+ * tran_index (out) : the transaction, for xlogtb_import_mvcc_snapshot ()
+ * trid (out)	    : its id, so that a later transaction on the same index is not taken for it
+ *
+ * Note: the snapshot is built if it has not been, and pinned: it is kept until the transaction ends, so that all the
+ *	 connections read one point in time (unloaddb --fetcher-count). The transaction holds vacuum back meanwhile.
+ */
+int
+xlogtb_export_mvcc_snapshot (THREAD_ENTRY * thread_p, int *tran_index, int *trid)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  MVCC_SNAPSHOT *snapshot = logtb_get_mvcc_snapshot (thread_p);
+  int error_code = NO_ERROR;
+
+  if (snapshot == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  snapshot->pinned = true;
+  *tran_index = tdes->tran_index;
+  *trid = tdes->trid;
+
+  return NO_ERROR;
+}
+
+/*
+ * logtb_is_snapshot_exporter () - is src the transaction which exported the snapshot tdes may take over?
+ *
+ * return : true if src is active with the snapshot pinned, has the given id, and belongs to the client process of tdes
+ */
+static bool
+logtb_is_snapshot_exporter (const LOG_TDES * tdes, const LOG_TDES * src, int src_trid)
+{
+  return (src != NULL
+	  && src != tdes
+	  && src->trid == src_trid
+	  && LOG_ISTRAN_ACTIVE (src)
+	  && src->mvccinfo.snapshot.valid
+	  && src->mvccinfo.snapshot.pinned
+	  && src->client.process_id == tdes->client.process_id
+	  && src->client.host_name == tdes->client.host_name && src->client.db_user == tdes->client.db_user);
+}
+
+/*
+ * xlogtb_import_mvcc_snapshot () - take over the snapshot another transaction of the client exported
+ *
+ * return	      : error code
+ * thread_p (in)      : thread entry
+ * src_tran_index (in): the transaction, from xlogtb_export_mvcc_snapshot ()
+ * src_trid (in)      : its id
+ *
+ * Note: only a transaction of the same client process and user takes the snapshot over, while the exporting one is
+ *	 active. The snapshot is pinned here too, and this transaction holds vacuum back as far as the exporting one
+ *	 does, so the versions the snapshot sees stay even if the exporting one ends first. The exporting one does not
+ *	 end in the middle (logtb_complete_mvcc ()), nor does vacuum compute its threshold (share_lowest_visible ()).
+ */
+int
+xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int src_trid)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  LOG_TDES *src;
+  MVCC_SNAPSHOT *snapshot;
+  unsigned int build_serial;
+  bool done = false;
+
+  if (tdes == NULL || !tdes->is_active_worker_transaction () || src_tran_index <= LOG_SYSTEM_TRAN_INDEX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MVCC_CANT_GET_SNAPSHOT, 0);
+      return ER_MVCC_CANT_GET_SNAPSHOT;
+    }
+
+  snapshot = &tdes->mvccinfo.snapshot;
+
+  /* the table lock keeps src from being freed; the share lock keeps it from ending (logtb_complete_mvcc () unpins the
+   * snapshot under it before it resets anything) and vacuum from computing its threshold meanwhile */
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+  log_Gl.mvcc_table.lock_snapshot_share ();
+  src = LOG_FIND_TDES (src_tran_index);
+  if (logtb_is_snapshot_exporter (tdes, src, src_trid))
+    {
+      build_serial = snapshot->build_serial;
+      src->mvccinfo.snapshot.copy_to (*snapshot);
+      /* the authorization epoch of the view goes with the snapshot (logtb_get_auth_epoch_of_view ()) */
+      tdes->snapshot_auth_epoch = src->snapshot_auth_epoch;
+      /* a new build for what this transaction has read under its own snapshot, see heap_file_order_cache_get () */
+      snapshot->build_serial = build_serial + 1;
+      snapshot->pinned = true;
+      tdes->mvccinfo.recent_snapshot_lowest_active_mvccid = snapshot->lowest_active_mvccid;
+
+      done = log_Gl.mvcc_table.share_lowest_visible (tdes->tran_index, src_tran_index);
+      if (done)
+	{
+	  /* one job with src from now on, for the locks too (lock_holder_is_snapshot_exporter ()) */
+	  tdes->snapshot_exporter_tran_index = src_tran_index;
+	  tdes->snapshot_exporter_trid = src_trid;
+	}
+    }
+  log_Gl.mvcc_table.unlock_snapshot_share ();
+  TR_TABLE_CS_EXIT (thread_p);
+
+  if (!done)
+    {
+      snapshot->valid = false;
+      snapshot->pinned = false;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MVCC_CANT_GET_SNAPSHOT, 0);
+      return ER_MVCC_CANT_GET_SNAPSHOT;
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -4511,6 +5121,73 @@ logtb_wait_for_tran_end_on_row (THREAD_ENTRY * thread_p, const LK_STAMP_SEEN * s
   return NO_ERROR;
 }
 
+// *INDENT-OFF*
+/* moves after each commit that changed the authorization catalogs; it starts from the server start time, so that a
+ * client cannot take a restarted server's epoch for one it saw before */
+static std::atomic<INT64> logtb_Auth_epoch {(INT64) time (NULL) << 20};
+// *INDENT-ON*
+
+/*
+ * logtb_get_auth_epoch () - the authorization epoch now
+ */
+static INT64
+logtb_get_auth_epoch (void)
+{
+  return logtb_Auth_epoch.load ();
+}
+
+/*
+ * logtb_mark_auth_modified () - remember that the transaction changed a catalog that privileges are computed from:
+ *				 users, groups, grants, or a procedure's owner (a class's owner comes with the class)
+ */
+void
+logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid)
+{
+  if (oid_check_cached_class_oid (OID_CACHE_USER_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_AUTH_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_CLASSAUTH_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_STORED_PROC_CLASS_ID, class_oid))
+    {
+      LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+      if (tdes != NULL)
+	{
+	  tdes->auth_modified = true;
+	}
+    }
+}
+
+/*
+ * logtb_move_auth_epoch_on_commit () - move the authorization epoch once the commit is visible to new snapshots
+ */
+void
+logtb_move_auth_epoch_on_commit (LOG_TDES * tdes)
+{
+  if (tdes->auth_modified)
+    {
+      logtb_Auth_epoch++;
+      tdes->auth_modified = false;
+    }
+}
+
+/*
+ * logtb_get_auth_epoch_of_view () - the authorization epoch that the transaction's reads see: its snapshot's, or the
+ *				      epoch now while it has none, as a snapshot built later sees more
+ *   own_change(out): whether the transaction itself changed an authorization catalog
+ */
+INT64
+logtb_get_auth_epoch_of_view (THREAD_ENTRY * thread_p, bool * own_change)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes == NULL)
+    {
+      *own_change = true;
+      return 0;
+    }
+  *own_change = tdes->auth_modified;
+  return tdes->mvccinfo.snapshot.valid ? tdes->snapshot_auth_epoch : logtb_get_auth_epoch ();
+}
+
 /*
  * logtb_get_mvcc_snapshot  - get MVCC snapshot
  *
@@ -4540,6 +5217,8 @@ logtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p)
 
   if (!tdes->mvccinfo.snapshot.valid)
     {
+      /* read before the build: the snapshot then sees every authorization change committed up to this epoch */
+      tdes->snapshot_auth_epoch = logtb_get_auth_epoch ();
       log_Gl.mvcc_table.build_mvcc_info (*tdes);
     }
 
@@ -4664,6 +5343,19 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
 
   curr_mvcc_info = &tdes->mvccinfo;
   mvccid = curr_mvcc_info->id;
+
+  if (curr_mvcc_info->snapshot.pinned)
+    {
+      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The transaction
+       * looks active until the caller changes its state, so unpinning the snapshot, before the transaction holds
+       * vacuum back no more and resets the snapshot, is what tells xlogtb_import_mvcc_snapshot () that it ends. */
+      mvcc_table->lock_snapshot_share ();
+      curr_mvcc_info->snapshot.pinned = false;
+      mvcc_table->unlock_snapshot_share ();
+    }
+  /* the locks of the transaction go with it; its next transaction does not share the exporter's */
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 
@@ -5635,8 +6327,21 @@ logtb_update_global_unique_stats_by_delta (THREAD_ENTRY * thread_p, BTID * btid,
       datap += OR_BIGINT_SIZE;
       redo_rec.length = CAST_BUFLEN (datap - redo_rec.data);
 
-      log_append_undoredo_data2 (thread_p, RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT, NULL, NULL, HEADER, undo_rec.length,
-				 redo_rec.length, undo_rec.data, redo_rec.data);
+      if (tdes->state == TRAN_UNACTIVE_2PC_PREPARE || tdes->state == TRAN_UNACTIVE_2PC_COMMIT_DECISION)
+	{
+	  /* A 2PC transaction gets here only to commit after the commit decision, so this is never undone. For a
+	   * prepared transaction (participant), restart recovery leaves the indexes logged here out of the restored
+	   * statistics (log_recovery_2pc_restore_unique_stats), so a commit resumed after a crash does not apply
+	   * them twice. A coordinator's statistics are not restored at all; its resumed commit applies nothing, as
+	   * before. */
+	  log_append_redo_data2 (thread_p, RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT, NULL, NULL, HEADER, redo_rec.length,
+				 redo_rec.data);
+	}
+      else
+	{
+	  log_append_undoredo_data2 (thread_p, RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT, NULL, NULL, HEADER,
+				     undo_rec.length, redo_rec.length, undo_rec.data, redo_rec.data);
+	}
       LSA_COPY (&stats->last_log_lsa, &tdes->tail_lsa);
     }
   else if (!LSA_ISNULL (&log_Gl.unique_stats_table.curr_rcv_rec_lsa))
@@ -6306,13 +7011,22 @@ logtb_check_class_for_rr_isolation_err (const OID * class_oid)
   return false;
 }
 
+/*
+ * logtb_slam_transaction () - interrupt the transaction and request to shut down its connection
+ *
+ *   tran_index(in): transaction to slam
+ *   wait_seconds(in): seconds to wait for the connection to be closed (LOGTB_SLAM_NO_WAIT: do not wait).
+ *                     A caller holding TR_TABLE_CS must not wait: closing the connection needs TR_TABLE_CS.
+ */
 void
-logtb_slam_transaction (THREAD_ENTRY * thread_p, int tran_index)
+logtb_slam_transaction (THREAD_ENTRY * thread_p, int tran_index, int wait_seconds)
 {
   logtb_set_tran_index_interrupt (thread_p, tran_index, true);
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CONN_SHUTDOWN, 0);
 #if defined (SERVER_MODE)
-  css_shutdown_conn_by_tran_index (tran_index, LOGTB_RETRY_SLAM_MAX_TIMES);
+  /* closing the connection needs TR_TABLE_CS: a writer of it must not wait here */
+  assert (wait_seconds == LOGTB_SLAM_NO_WAIT || csect_check_own (thread_p, CSECT_TRAN_TABLE) != 1);
+  css_shutdown_conn_by_tran_index (tran_index, wait_seconds);
 #endif // SERVER_MODE
 }
 
@@ -6417,7 +7131,7 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
 
       if (kill_pid == slam_pid && strcmp (kill_user_p, slam_user_p) == 0 && strcmp (kill_host_p, slam_host_p) == 0)
 	{
-	  logtb_slam_transaction (thread_p, kill_tran_index);
+	  logtb_slam_transaction (thread_p, kill_tran_index, LOGTB_SLAM_WAIT_SECONDS);
 	  signaled = true;
 	}
       else
@@ -6498,7 +7212,7 @@ xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_index, bool int
 	    }
 	}
 
-      if (css_shutdown_conn_by_tran_index (tran_index, LOGTB_RETRY_SLAM_MAX_TIMES) != NO_ERROR)
+      if (css_shutdown_conn_by_tran_index (tran_index, LOGTB_SLAM_WAIT_SECONDS) != NO_ERROR)
 	{
 	  return ER_FAILED;
 	}
@@ -6887,6 +7601,8 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, rmutex_topop);	// SYNC_RMUTEX
   REPLACE_COPY_2_DEST (dest, topops);	// LOG_TOPOPS_STACK
   REPLACE_COPY_2_DEST (dest, gtrinfo);
+  REPLACE_COPY_2_DEST (dest, prepare_time);
+  REPLACE_COPY_2_DEST (dest, prepare_restored);
   REPLACE_COPY_2_DEST (dest, coord);
   REPLACE_COPY_2_DEST (dest, num_unique_btrees);
   REPLACE_COPY_2_DEST (dest, max_unique_btrees);
@@ -6921,6 +7637,8 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, log_upd_stats);
   REPLACE_COPY_2_DEST (dest, has_deadlock_priority);
   REPLACE_COPY_2_DEST (dest, block_global_oldest_active_until_commit);
+  REPLACE_COPY_2_DEST (dest, snapshot_exporter_tran_index);
+  REPLACE_COPY_2_DEST (dest, snapshot_exporter_trid);
   REPLACE_COPY_2_DEST (dest, is_user_active);
   REPLACE_COPY_2_DEST (dest, rcv);
 
