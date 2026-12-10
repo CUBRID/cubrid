@@ -1,0 +1,508 @@
+/*
+ * Copyright 2008 Search Solution Corporation
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * vector_graph_cache.cpp - Leaf-lock Striped VectorGraphCache + TxVectorDelta
+ */
+
+#include "vector_graph_cache.hpp"
+
+#include "error_code.h"
+
+#include <mutex>
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
+namespace cubvector
+{
+
+  static std::unique_ptr<VectorGraphCache> g_vector_graph_cache;
+  static std::mutex g_cache_init_mtx;
+
+  VectorGraphCache::VectorGraphCache (size_t max_bytes) noexcept
+    : max_bytes_ (max_bytes)
+    , current_bytes_ (0)
+    , hits_ (0)
+    , misses_ (0)
+    , evictions_ (0)
+  {
+  }
+
+  void VectorGraphCache::set_max_bytes (size_t max_bytes) noexcept
+  {
+    max_bytes_.store (max_bytes, std::memory_order_relaxed);
+    if (max_bytes == 0)
+      {
+	clear_all ();
+	return;
+      }
+    const size_t shard_budget = max_bytes / NUM_SHARDS;
+    for (size_t i = 0; i < NUM_SHARDS; ++i)
+      {
+	std::unique_lock<std::shared_mutex> lk (shards_[i].mtx);
+	evict_if_needed_locked (shards_[i], shard_budget);
+      }
+  }
+
+  size_t VectorGraphCache::max_bytes () const noexcept
+  {
+    return max_bytes_.load (std::memory_order_relaxed);
+  }
+
+  size_t VectorGraphCache::current_bytes () const noexcept
+  {
+    return current_bytes_.load (std::memory_order_relaxed);
+  }
+
+  size_t VectorGraphCache::shard_index (const cache_node_key &k) const noexcept
+  {
+    return cache_node_key_hash {} (k) & (NUM_SHARDS - 1);
+  }
+
+  bool VectorGraphCache::get_meta (uint64_t index_id, vector_index_meta &out_meta) const noexcept
+  {
+    if (max_bytes_.load (std::memory_order_relaxed) == 0)
+      {
+	return false;
+      }
+    std::shared_lock<std::shared_mutex> lk (meta_mtx_);
+    auto it = meta_map_.find (index_id);
+    if (it == meta_map_.end ())
+      {
+	return false;
+      }
+    out_meta = it->second;
+    return true;
+  }
+
+  void VectorGraphCache::put_meta (const vector_index_meta &meta) noexcept
+  {
+    if (max_bytes_.load (std::memory_order_relaxed) == 0)
+      {
+	return;
+      }
+    try
+      {
+	std::unique_lock<std::shared_mutex> lk (meta_mtx_);
+	meta_map_[meta.index_id] = meta;
+	epoch_map_[meta.index_id] = meta.version_epoch;
+      }
+    catch (...)
+      {
+	/* Cache is best-effort; never fail a caller on cache OOM */
+      }
+  }
+
+  cached_node_ptr VectorGraphCache::get_node (uint64_t index_id, int16_t level, node_id_t node_id) noexcept
+  {
+    if (max_bytes_.load (std::memory_order_relaxed) == 0)
+      {
+	misses_.fetch_add (1, std::memory_order_relaxed);
+	return nullptr;
+      }
+
+    cache_node_key key { index_id, level, node_id };
+    cache_shard &shard = shards_[shard_index (key)];
+
+    /* Fast path: shared lock lookup */
+    {
+      std::shared_lock<std::shared_mutex> lk (shard.mtx);
+      auto it = shard.map.find (key);
+      if (it == shard.map.end ())
+	{
+	  misses_.fetch_add (1, std::memory_order_relaxed);
+	  return nullptr;
+	}
+      hits_.fetch_add (1, std::memory_order_relaxed);
+      return it->second.node;
+    }
+  }
+
+  void VectorGraphCache::put_node (uint64_t index_id, const hnsw_node_record &node) noexcept
+  {
+    const size_t limit = max_bytes_.load (std::memory_order_relaxed);
+    if (limit == 0)
+      {
+	return;
+      }
+
+    try
+      {
+	cached_node_ptr ptr = std::make_shared<hnsw_node_record> (node);
+	const size_t entry_bytes = node.approx_memory_bytes () + sizeof (shard_entry);
+	cache_node_key key { index_id, node.level, node.node_id };
+	cache_shard &shard = shards_[shard_index (key)];
+
+	std::unique_lock<std::shared_mutex> lk (shard.mtx);
+	auto it = shard.map.find (key);
+	if (it != shard.map.end ())
+	  {
+	    current_bytes_.fetch_sub (it->second.bytes, std::memory_order_relaxed);
+	    it->second.node = std::move (ptr);
+	    it->second.bytes = entry_bytes;
+	    if (!it->second.pinned)
+	      {
+		shard.lru_level0.splice (shard.lru_level0.begin (), shard.lru_level0, it->second.lru_it);
+	      }
+	    current_bytes_.fetch_add (entry_bytes, std::memory_order_relaxed);
+	  }
+	else
+	  {
+	    shard_entry ent;
+	    ent.node = std::move (ptr);
+	    ent.bytes = entry_bytes;
+	    ent.pinned = (node.level >= 1);
+	    if (!ent.pinned)
+	      {
+		shard.lru_level0.push_front (key);
+		ent.lru_it = shard.lru_level0.begin ();
+	      }
+	    shard.map.emplace (key, std::move (ent));
+	    current_bytes_.fetch_add (entry_bytes, std::memory_order_relaxed);
+	  }
+
+	const size_t shard_budget = (limit >= NUM_SHARDS) ? (limit / NUM_SHARDS) : limit;
+	evict_if_needed_locked (shard, shard_budget);
+      }
+    catch (...)
+      {
+	/* Best-effort cache insertion */
+      }
+  }
+
+  void VectorGraphCache::evict_node (uint64_t index_id, int16_t level, node_id_t node_id) noexcept
+  {
+    cache_node_key key { index_id, level, node_id };
+    cache_shard &shard = shards_[shard_index (key)];
+
+    std::unique_lock<std::shared_mutex> lk (shard.mtx);
+    auto it = shard.map.find (key);
+    if (it != shard.map.end ())
+      {
+	if (!it->second.pinned)
+	  {
+	    shard.lru_level0.erase (it->second.lru_it);
+	  }
+	current_bytes_.fetch_sub (it->second.bytes, std::memory_order_relaxed);
+	shard.map.erase (it);
+      }
+  }
+
+  void VectorGraphCache::invalidate_index (uint64_t index_id) noexcept
+  {
+    {
+      std::unique_lock<std::shared_mutex> lk (meta_mtx_);
+      meta_map_.erase (index_id);
+      epoch_map_[index_id] += 1;
+    }
+
+    for (size_t i = 0; i < NUM_SHARDS; ++i)
+      {
+	cache_shard &shard = shards_[i];
+	std::unique_lock<std::shared_mutex> lk (shard.mtx);
+	for (auto it = shard.map.begin (); it != shard.map.end (); )
+	  {
+	    if (it->first.index_id == index_id)
+	      {
+		if (!it->second.pinned)
+		  {
+		    shard.lru_level0.erase (it->second.lru_it);
+		  }
+		current_bytes_.fetch_sub (it->second.bytes, std::memory_order_relaxed);
+		it = shard.map.erase (it);
+	      }
+	    else
+	      {
+		++it;
+	      }
+	  }
+      }
+  }
+
+  uint64_t VectorGraphCache::get_index_epoch (uint64_t index_id) const noexcept
+  {
+    std::shared_lock<std::shared_mutex> lk (meta_mtx_);
+    auto it = epoch_map_.find (index_id);
+    return (it != epoch_map_.end ()) ? it->second : 0;
+  }
+
+  void VectorGraphCache::clear_all () noexcept
+  {
+    {
+      std::unique_lock<std::shared_mutex> lk (meta_mtx_);
+      meta_map_.clear ();
+      for (auto &kv : epoch_map_)
+	{
+	  kv.second += 1;
+	}
+    }
+    for (size_t i = 0; i < NUM_SHARDS; ++i)
+      {
+	std::unique_lock<std::shared_mutex> lk (shards_[i].mtx);
+	shards_[i].map.clear ();
+	shards_[i].lru_level0.clear ();
+      }
+    current_bytes_.store (0, std::memory_order_relaxed);
+  }
+
+  void VectorGraphCache::evict_if_needed_locked (cache_shard &shard, size_t shard_budget) noexcept
+  {
+    /* Evict Level 0 nodes first when global budget is exceeded; keep Level >= 1 pinned. */
+    while (current_bytes_.load (std::memory_order_relaxed) > max_bytes_.load (std::memory_order_relaxed)
+	   && !shard.lru_level0.empty ())
+      {
+	const cache_node_key victim_key = shard.lru_level0.back ();
+	shard.lru_level0.pop_back ();
+	auto it = shard.map.find (victim_key);
+	if (it != shard.map.end ())
+	  {
+	    current_bytes_.fetch_sub (it->second.bytes, std::memory_order_relaxed);
+	    shard.map.erase (it);
+	    evictions_.fetch_add (1, std::memory_order_relaxed);
+	  }
+      }
+    (void) shard_budget;
+  }
+
+  VectorGraphCache::stats_snapshot VectorGraphCache::get_stats () const noexcept
+  {
+    return {
+      hits_.load (std::memory_order_relaxed),
+      misses_.load (std::memory_order_relaxed),
+      evictions_.load (std::memory_order_relaxed),
+      current_bytes_.load (std::memory_order_relaxed)
+    };
+  }
+
+  int vector_graph_cache_init (size_t max_bytes) noexcept
+  {
+    try
+      {
+	std::lock_guard<std::mutex> lk (g_cache_init_mtx);
+	g_vector_graph_cache = std::make_unique<VectorGraphCache> (max_bytes);
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  void vector_graph_cache_finalize () noexcept
+  {
+    std::lock_guard<std::mutex> lk (g_cache_init_mtx);
+    g_vector_graph_cache.reset ();
+  }
+
+  VectorGraphCache *vector_graph_cache_get () noexcept
+  {
+    return g_vector_graph_cache.get ();
+  }
+
+  /* ==================== TxVectorDelta ==================== */
+
+  void TxVectorDelta::record_meta (const vector_index_meta &meta) noexcept
+  {
+    try
+      {
+	undo_entry u;
+	u.kind = op_kind::META_SET;
+	u.index_id = meta.index_id;
+	u.level = 0;
+	u.node_id = INVALID_NODE_ID;
+	auto it = meta_overlay_.find (meta.index_id);
+	if (it != meta_overlay_.end ())
+	  {
+	    u.had_prev = true;
+	    u.prev_meta = it->second;
+	  }
+	else
+	  {
+	    u.had_prev = false;
+	  }
+	undo_log_.push_back (std::move (u));
+	meta_overlay_[meta.index_id] = meta;
+      }
+    catch (...)
+      {
+      }
+  }
+
+  void TxVectorDelta::record_node (uint64_t index_id, const hnsw_node_record &node) noexcept
+  {
+    try
+      {
+	cache_node_key key { index_id, node.level, node.node_id };
+	undo_entry u;
+	u.kind = op_kind::NODE_PUT;
+	u.index_id = index_id;
+	u.level = node.level;
+	u.node_id = node.node_id;
+	auto it = node_overlay_.find (key);
+	if (it != node_overlay_.end ())
+	  {
+	    u.had_prev = true;
+	    u.prev_node = it->second;
+	  }
+	else
+	  {
+	    u.had_prev = false;
+	  }
+	undo_log_.push_back (std::move (u));
+	node_overlay_[key] = std::make_shared<hnsw_node_record> (node);
+      }
+    catch (...)
+      {
+      }
+  }
+
+  void TxVectorDelta::record_delete (uint64_t index_id, node_id_t node_id, int16_t max_level) noexcept
+  {
+    for (int16_t lv = 0; lv <= max_level; ++lv)
+      {
+	try
+	  {
+	    cache_node_key key { index_id, lv, node_id };
+	    hnsw_node_record tombstone;
+	    auto it = node_overlay_.find (key);
+	    if (it != node_overlay_.end () && it->second != nullptr)
+	      {
+		tombstone = *it->second;
+	      }
+	    else
+	      {
+		tombstone.node_id = node_id;
+		tombstone.level = lv;
+	      }
+	    tombstone.is_deleted = true;
+	    record_node (index_id, tombstone);
+	  }
+	catch (...)
+	  {
+	  }
+      }
+  }
+
+  bool TxVectorDelta::lookup_meta (uint64_t index_id, vector_index_meta &out_meta) const noexcept
+  {
+    auto it = meta_overlay_.find (index_id);
+    if (it == meta_overlay_.end ())
+      {
+	return false;
+      }
+    out_meta = it->second;
+    return true;
+  }
+
+  cached_node_ptr TxVectorDelta::lookup_node (uint64_t index_id, int16_t level, node_id_t node_id) const noexcept
+  {
+    cache_node_key key { index_id, level, node_id };
+    auto it = node_overlay_.find (key);
+    if (it == node_overlay_.end ())
+      {
+	return nullptr;
+      }
+    return it->second;
+  }
+
+  bool TxVectorDelta::is_deleted (uint64_t index_id, node_id_t node_id) const noexcept
+  {
+    cached_node_ptr n = lookup_node (index_id, 0, node_id);
+    return n != nullptr && n->is_deleted;
+  }
+
+  size_t TxVectorDelta::create_savepoint () const noexcept
+  {
+    return undo_log_.size ();
+  }
+
+  void TxVectorDelta::rollback_to_savepoint (size_t sp_mark) noexcept
+  {
+    while (undo_log_.size () > sp_mark)
+      {
+	const undo_entry &u = undo_log_.back ();
+	if (u.kind == op_kind::META_SET)
+	  {
+	    if (u.had_prev)
+	      {
+		meta_overlay_[u.index_id] = u.prev_meta;
+	      }
+	    else
+	      {
+		meta_overlay_.erase (u.index_id);
+	      }
+	  }
+	else
+	  {
+	    cache_node_key key { u.index_id, u.level, u.node_id };
+	    if (u.had_prev)
+	      {
+		node_overlay_[key] = u.prev_node;
+	      }
+	    else
+	      {
+		node_overlay_.erase (key);
+	      }
+	  }
+	undo_log_.pop_back ();
+      }
+  }
+
+  void TxVectorDelta::publish_to_cache (VectorGraphCache *cache) noexcept
+  {
+    if (cache != nullptr)
+      {
+	for (const auto &kv : node_overlay_)
+	  {
+	    if (kv.second != nullptr)
+	      {
+		if (kv.second->is_deleted && kv.second->vec_bytes.empty () && kv.second->neighbors.empty ())
+		  {
+		    /* Tombstone-only record: evict stale entry so next read reloads updated AuxTable row */
+		    cache->evict_node (kv.first.index_id, kv.first.level, kv.first.node_id);
+		  }
+		else
+		  {
+		    cache->put_node (kv.first.index_id, *kv.second);
+		  }
+	      }
+	  }
+	for (const auto &kv : meta_overlay_)
+	  {
+	    vector_index_meta updated = kv.second;
+	    updated.version_epoch += 1;
+	    cache->put_meta (updated);
+	  }
+      }
+    discard ();
+  }
+
+  void TxVectorDelta::discard () noexcept
+  {
+    meta_overlay_.clear ();
+    node_overlay_.clear ();
+    undo_log_.clear ();
+  }
+
+  bool TxVectorDelta::empty () const noexcept
+  {
+    return meta_overlay_.empty () && node_overlay_.empty ();
+  }
+
+} /* namespace cubvector */

@@ -583,6 +583,22 @@ IDL       [a-zA-Z0-9_]
 									  return JSON_TYPE; }
 [jJ][sS][oO][nN][_][uU][nN][qQ][uU][oO][tT][eE]                         { csql_yylval.cptr = pt_makename(yytext);
 									  return JSON_UNQUOTE; }
+[vV][eE][cC][tT][oO][rR]                                                { csql_yylval.cptr = pt_makename(yytext);
+									  return VECTOR; }
+[vV][eE][cC][_][fF][rR][oO][mM][_][tT][eE][xX][tT]                      { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_FROM_TEXT; }
+[vV][eE][cC][_][tT][oO][_][tT][eE][xX][tT]                              { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_TO_TEXT; }
+[vV][eE][cC][_][dD][iI][mM]                                             { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_DIM; }
+[vV][eE][cC][_][nN][oO][rR][mM]                                         { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_NORM; }
+[vV][eE][cC][_][lL][2][_][dD][iI][sS][tT][aA][nN][cC][eE]               { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_L2_DISTANCE; }
+[vV][eE][cC][_][cC][oO][sS][iI][nN][eE][_][dD][iI][sS][tT][aA][nN][cC][eE] { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_COSINE_DISTANCE; }
+[vV][eE][cC][_][nN][eE][gG][_][iI][nN][nN][eE][rR][_][pP][rR][oO][dD][uU][cC][tT] { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_NEG_INNER_PRODUCT; }
 [jJ][sS][oO][nN][_][vV][aA][lL][iI][dD]                                 { csql_yylval.cptr = pt_makename(yytext);
 									  return JSON_VALID; }
 [kK][eE][yY]								{ return KEY; }

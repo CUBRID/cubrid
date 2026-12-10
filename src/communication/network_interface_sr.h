@@ -129,6 +129,9 @@ extern void sbtree_find_unique (THREAD_ENTRY * thread_p, unsigned int rid, char 
 extern void sbtree_find_multi_uniques (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sbtree_class_test_unique (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sbtree_compact_overflow (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
+extern void svector_index_build (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
+extern void svector_index_drop (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
+extern void svector_index_lookup (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sdk_totalpgs (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sdk_freepgs (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sdk_remarks (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);

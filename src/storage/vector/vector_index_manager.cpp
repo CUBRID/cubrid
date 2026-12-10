@@ -1,0 +1,1160 @@
+/*
+ * Copyright 2008 Search Solution Corporation
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * vector_index_manager.cpp - Server-side Vector Index Registry, Bulk Build,
+ *                            TxVectorDelta Lifecycle & DML/HA Hooks
+ */
+
+#include "vector_index_manager.hpp"
+
+#include "aux_table_vector_store.hpp"
+#include "dbtype.h"
+#include "error_code.h"
+#include "error_manager.h"
+#include "heap_file.h"
+#include "hnsw_engine.hpp"
+#include "log_manager.h"
+#include "oid.h"
+#include "thread_entry.hpp"
+#include "vector_graph_cache.hpp"
+#include "vector_type.hpp"
+#include "xserver_interface.h"
+
+#include <algorithm>
+#include <cstring>
+#include <exception>
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
+namespace cubvector
+{
+  namespace
+  {
+    VectorIndexManager *g_manager = nullptr;
+
+    inline vec_oid
+    to_vec_oid (const OID &oid) noexcept
+    {
+      vec_oid v;
+      v.volid = oid.volid;
+      v.pageid = oid.pageid;
+      v.slotid = oid.slotid;
+      return v;
+    }
+
+    /* Decode a VECTOR(N) VARBIT DB_VALUE into FP32 floats. Returns false if NULL or invalid. */
+    bool
+    decode_vector_dbval (const DB_VALUE *val, uint16_t expected_dim, std::vector<float> &out_vec) noexcept
+    {
+      if (val == nullptr || DB_IS_NULL (val))
+	{
+	  return false;
+	}
+      DB_TYPE t = DB_VALUE_TYPE (val);
+      if (t != DB_TYPE_VARBIT && t != DB_TYPE_BIT)
+	{
+	  return false;
+	}
+      int bit_len = 0;
+      const char *ptr = db_get_bit (val, &bit_len);
+      if (ptr == nullptr || bit_len <= 0 || (bit_len % 8) != 0)
+	{
+	  return false;
+	}
+
+      if (decode_fp32 (reinterpret_cast<const uint8_t *> (ptr),
+		       static_cast<size_t> (bit_len / 8), out_vec) != NO_ERROR)
+	{
+	  return false;
+	}
+      if (expected_dim > 0 && out_vec.size () != static_cast<size_t> (expected_dim))
+	{
+	  return false;
+	}
+      return true;
+    }
+
+    /* Extract vector attribute from a heap RECDES. */
+    bool
+    extract_vector_from_recdes (cubthread::entry *thread_p, const OID &class_oid, const OID &inst_oid,
+				ATTR_ID attr_id, uint16_t expected_dim, RECDES *recdes,
+				std::vector<float> &out_vec) noexcept
+    {
+      if (recdes == nullptr || recdes->data == nullptr || recdes->length <= 0)
+	{
+	  return false;
+	}
+
+      HEAP_CACHE_ATTRINFO attr_info;
+      ATTR_ID attrs[1] = { attr_id };
+      if (heap_attrinfo_start (thread_p, &class_oid, 1, attrs, &attr_info) != NO_ERROR)
+	{
+	  return false;
+	}
+
+      bool ok = false;
+      if (heap_attrinfo_read_dbvalues (thread_p, &inst_oid, recdes, &attr_info) == NO_ERROR)
+	{
+	  DB_VALUE *v = heap_attrinfo_access (attr_id, &attr_info);
+	  ok = decode_vector_dbval (v, expected_dim, out_vec);
+	}
+
+      heap_attrinfo_end (thread_p, &attr_info);
+      return ok;
+    }
+
+    std::string
+    dbval_to_string (const DB_VALUE *v)
+    {
+      if (v == nullptr || DB_IS_NULL (v))
+	{
+	  return {};
+	}
+      const char *s = db_get_string (v);
+      int len = db_get_string_size (v);
+      if (s == nullptr || len <= 0)
+	{
+	  return {};
+	}
+      return std::string (s, static_cast<size_t> (len));
+    }
+
+    int64_t
+    dbval_to_int64 (const DB_VALUE *v, int64_t def = 0)
+    {
+      if (v == nullptr || DB_IS_NULL (v))
+	{
+	  return def;
+	}
+      switch (DB_VALUE_TYPE (v))
+	{
+	case DB_TYPE_BIGINT:
+	  return db_get_bigint (v);
+	case DB_TYPE_INTEGER:
+	  return db_get_int (v);
+	case DB_TYPE_SHORT:
+	  return db_get_short (v);
+	default:
+	  return def;
+	}
+    }
+
+  } /* anonymous namespace */
+
+  VectorIndexManager *
+  VectorIndexManager::instance () noexcept
+  {
+    return g_manager;
+  }
+
+  int
+  VectorIndexManager::init () noexcept
+  {
+    try
+      {
+	if (g_manager == nullptr)
+	  {
+	    g_manager = new VectorIndexManager ();
+	  }
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  void
+  VectorIndexManager::finalize () noexcept
+  {
+    if (g_manager != nullptr)
+      {
+	delete g_manager;
+	g_manager = nullptr;
+      }
+  }
+
+  void
+  VectorIndexManager::register_handle_locked (std::shared_ptr<VectorIndexHandle> handle)
+  {
+    const uint64_t cls_key = pack_oid (handle->class_oid);
+
+    /* Replace any existing handle with the same name or id. */
+    auto &vec = by_class_[cls_key];
+    vec.erase (std::remove_if (vec.begin (), vec.end (),
+			       [&] (const std::shared_ptr<VectorIndexHandle> &h)
+			       {
+				 return h->index_id == handle->index_id || h->index_name == handle->index_name;
+			       }),
+	       vec.end ());
+    vec.push_back (handle);
+
+    by_id_[handle->index_id] = handle;
+    by_name_[handle->index_name] = handle;
+
+    if (handle->store != nullptr)
+      {
+	aux_oid_to_index_id_[pack_oid (handle->store->handles ().meta_cls_oid)] = handle->index_id;
+	aux_oid_to_index_id_[pack_oid (handle->store->handles ().graph_cls_oid)] = handle->index_id;
+      }
+    has_any_index_.store (true, std::memory_order_release);
+  }
+
+  void
+  VectorIndexManager::ensure_catalog_loaded (cubthread::entry *thread_p) noexcept
+  {
+    if (catalog_loaded_.load (std::memory_order_acquire) || thread_p == nullptr)
+      {
+	return;
+      }
+
+    try
+      {
+	std::lock_guard<std::mutex> load_guard (catalog_load_mu_);
+	if (catalog_loaded_.load (std::memory_order_acquire))
+	  {
+	    return;
+	  }
+
+	/* Mark loaded early to avoid recursive reentry during heap scan. */
+	catalog_loaded_.store (true, std::memory_order_release);
+
+	OID cat_oid = OID_INITIALIZER;
+	LC_FIND_CLASSNAME res = xlocator_find_class_oid (thread_p, "dba._cub_vector_indexes", &cat_oid, IS_LOCK);
+	if (res != LC_CLASSNAME_EXIST || OID_ISNULL (&cat_oid))
+	  {
+	    res = xlocator_find_class_oid (thread_p, "_cub_vector_indexes", &cat_oid, IS_LOCK);
+	  }
+	if (res != LC_CLASSNAME_EXIST || OID_ISNULL (&cat_oid))
+	  {
+	    return;
+	  }
+
+	HFID cat_hfid = HFID_INITIALIZER;
+	bool found_cat = false;
+	if (heap_get_class_info (thread_p, &cat_oid, &cat_hfid, nullptr, &found_cat) != NO_ERROR || !found_cat
+	    || HFID_IS_NULL (&cat_hfid))
+	  {
+	    return;
+	  }
+
+	HEAP_SCANCACHE scan_cache;
+	if (heap_scancache_start (thread_p, &scan_cache, &cat_hfid, &cat_oid, true,
+				  logtb_get_mvcc_snapshot (thread_p)) != NO_ERROR)
+	  {
+	    return;
+	  }
+
+	HEAP_CACHE_ATTRINFO attr_info;
+	if (heap_attrinfo_start (thread_p, &cat_oid, -1, nullptr, &attr_info) != NO_ERROR)
+	  {
+	    heap_scancache_end (thread_p, &scan_cache);
+	    return;
+	  }
+
+	std::vector<char> rec_buf (4096);
+	RECDES recdes;
+	OID cur_oid = OID_INITIALIZER;
+
+	/* Catalog columns (in CREATE TABLE order):
+	 * 0: index_id BIGINT
+	 * 1: index_name VARCHAR
+	 * 2: class_name VARCHAR
+	 * 3: col_name VARCHAR
+	 * 4: class_volid SMALLINT
+	 * 5: class_pageid INT
+	 * 6: class_slotid SMALLINT
+	 * 7: attr_id INT
+	 * 8: dim INT
+	 * 9: metric INT
+	 * 10: m INT
+	 * 11: ef_construction INT
+	 * 12: quantization INT
+	 * 13: meta_table VARCHAR
+	 * 14: graph_table VARCHAR
+	 */
+	for (bool first = true; ; first = false)
+	  {
+	    recdes.data = rec_buf.data ();
+	    recdes.area_size = static_cast<int> (rec_buf.size ());
+	    recdes.length = 0;
+
+	    SCAN_CODE sc = first
+			   ? heap_first (thread_p, &cat_hfid, &cat_oid, &cur_oid, &recdes, &scan_cache, COPY)
+			   : heap_next (thread_p, &cat_hfid, &cat_oid, &cur_oid, &recdes, &scan_cache, COPY,
+					HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+	    if (sc != S_SUCCESS)
+	      {
+		break;
+	      }
+
+	    if (heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info) != NO_ERROR)
+	      {
+		continue;
+	      }
+
+	    /* Map SQL column def_order (0..14) to real CUBRID ATTR_ID. */
+	    ATTR_ID col_ids[15];
+	    for (int k = 0; k < 15; ++k)
+	      {
+		col_ids[k] = k;
+	      }
+	    if (attr_info.last_classrepr != nullptr)
+	      {
+		OR_CLASSREP *crepr = attr_info.last_classrepr;
+		for (int k = 0; k < crepr->n_attributes; ++k)
+		  {
+		    int ord = crepr->attributes[k].def_order;
+		    if (ord >= 0 && ord < 15)
+		      {
+			col_ids[ord] = crepr->attributes[k].id;
+		      }
+		  }
+	      }
+
+	    auto h = std::make_shared<VectorIndexHandle> ();
+	    h->index_id = static_cast<uint64_t> (dbval_to_int64 (heap_attrinfo_access (col_ids[0], &attr_info)));
+	    h->index_name = dbval_to_string (heap_attrinfo_access (col_ids[1], &attr_info));
+	    h->class_name = dbval_to_string (heap_attrinfo_access (col_ids[2], &attr_info));
+	    h->col_name = dbval_to_string (heap_attrinfo_access (col_ids[3], &attr_info));
+	    h->class_oid.volid = static_cast<VOLID> (dbval_to_int64 (heap_attrinfo_access (col_ids[4], &attr_info)));
+	    h->class_oid.pageid = static_cast<PAGEID> (dbval_to_int64 (heap_attrinfo_access (col_ids[5], &attr_info)));
+	    h->class_oid.slotid = static_cast<PGSLOTID> (dbval_to_int64 (heap_attrinfo_access (col_ids[6], &attr_info)));
+	    h->attr_id = static_cast<ATTR_ID> (dbval_to_int64 (heap_attrinfo_access (col_ids[7], &attr_info)));
+	    h->dim = static_cast<uint16_t> (dbval_to_int64 (heap_attrinfo_access (col_ids[8], &attr_info)));
+	    h->metric = static_cast<distance_metric> (dbval_to_int64 (heap_attrinfo_access (col_ids[9], &attr_info)));
+	    h->m = static_cast<uint16_t> (dbval_to_int64 (heap_attrinfo_access (col_ids[10], &attr_info), 16));
+	    h->ef_construction = static_cast<uint16_t> (dbval_to_int64 (heap_attrinfo_access (col_ids[11], &attr_info), 64));
+	    h->quantization = static_cast<uint8_t> (dbval_to_int64 (heap_attrinfo_access (col_ids[12], &attr_info)));
+	    h->meta_table = dbval_to_string (heap_attrinfo_access (col_ids[13], &attr_info));
+	    h->graph_table = dbval_to_string (heap_attrinfo_access (col_ids[14], &attr_info));
+
+	    aux_table_handles aux;
+	    if (AuxTableVectorStore::resolve_handles (thread_p, h->index_id, h->meta_table.c_str (),
+						      h->graph_table.c_str (), aux) != NO_ERROR)
+	      {
+		continue;
+	      }
+
+	    h->store = std::make_unique<AuxTableVectorStore> (aux);
+
+	    std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
+	    register_handle_locked (std::move (h));
+	  }
+
+	heap_attrinfo_end (thread_p, &attr_info);
+	heap_scancache_end (thread_p, &scan_cache);
+      }
+    catch (...)
+      {
+	/* Never leak exceptions across server boundaries. */
+      }
+  }
+
+  int
+  VectorIndexManager::build_index (cubthread::entry *thread_p, const OID &class_oid, ATTR_ID attr_id,
+				   uint16_t dim, distance_metric metric, uint16_t m, uint16_t ef_construction,
+				   uint8_t quantization, uint64_t index_id, const char *index_name,
+				   const char *meta_table, const char *graph_table) noexcept
+  {
+    try
+      {
+	ensure_catalog_loaded (thread_p);
+
+	aux_table_handles aux;
+	int err = AuxTableVectorStore::resolve_handles (thread_p, index_id, meta_table, graph_table, aux);
+	if (err != NO_ERROR)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	    return ER_VECTOR_INVALID_VALUE;
+	  }
+
+	auto handle = std::make_shared<VectorIndexHandle> ();
+	handle->index_id = index_id;
+	handle->index_name = index_name ? index_name : "";
+	handle->meta_table = meta_table ? meta_table : "";
+	handle->graph_table = graph_table ? graph_table : "";
+	handle->class_oid = class_oid;
+	handle->attr_id = attr_id;
+	handle->dim = dim;
+	handle->metric = metric;
+	handle->m = (m >= 4 && m <= 64) ? m : 16;
+	handle->ef_construction = (ef_construction >= 16) ? ef_construction : 64;
+	handle->quantization = quantization;
+	handle->store = std::make_unique<AuxTableVectorStore> (aux);
+
+	/* Scan parent table heap to collect all visible non-NULL vectors. */
+	HFID parent_hfid = HFID_INITIALIZER;
+	bool found_parent = false;
+	if (heap_get_class_info (thread_p, &class_oid, &parent_hfid, nullptr, &found_parent) != NO_ERROR || !found_parent)
+	  {
+	    return ER_FAILED;
+	  }
+
+	std::vector<bulk_vector_item> rows;
+	if (!HFID_IS_NULL (&parent_hfid))
+	  {
+	    OID cls_mut = class_oid;
+	    HEAP_SCANCACHE scan_cache;
+	    err = heap_scancache_start (thread_p, &scan_cache, &parent_hfid, &cls_mut, true,
+					logtb_get_mvcc_snapshot (thread_p));
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+
+	    HEAP_CACHE_ATTRINFO attr_info;
+	    ATTR_ID attrs[1] = { attr_id };
+	    err = heap_attrinfo_start (thread_p, &class_oid, 1, attrs, &attr_info);
+	    if (err != NO_ERROR)
+	      {
+		heap_scancache_end (thread_p, &scan_cache);
+		return err;
+	      }
+
+	    std::vector<char> rec_buf (16384);
+	    RECDES recdes;
+	    OID cur_oid = OID_INITIALIZER;
+	    for (bool first = true; ; first = false)
+	      {
+		SCAN_CODE sc = S_ERROR;
+		for (int attempt = 0; attempt < 5; ++attempt)
+		  {
+		    recdes.data = rec_buf.data ();
+		    recdes.area_size = static_cast<int> (rec_buf.size ());
+		    recdes.length = 0;
+
+		    sc = first
+			 ? heap_first (thread_p, &parent_hfid, &cls_mut, &cur_oid, &recdes, &scan_cache, COPY)
+			 : heap_next (thread_p, &parent_hfid, &cls_mut, &cur_oid, &recdes, &scan_cache, COPY,
+				      HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		    if (sc == S_DOESNT_FIT)
+		      {
+			size_t need = (recdes.length > 0) ? (static_cast<size_t> (recdes.length) + 256)
+							  : (rec_buf.size () * 4);
+			rec_buf.resize (need);
+			continue;
+		      }
+		    break;
+		  }
+		if (sc != S_SUCCESS)
+		  {
+		    break;
+		  }
+
+		if (heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info) != NO_ERROR)
+		  {
+		    continue;
+		  }
+		DB_VALUE *v = heap_attrinfo_access (attr_id, &attr_info);
+		std::vector<float> vec;
+		if (decode_vector_dbval (v, dim, vec))
+		  {
+		    bulk_vector_item item;
+		    item.row_oid = to_vec_oid (cur_oid);
+		    item.fp32 = std::move (vec);
+		    rows.push_back (std::move (item));
+		  }
+	      }
+
+	    heap_attrinfo_end (thread_p, &attr_info);
+	    heap_scancache_end (thread_p, &scan_cache);
+	  }
+
+	/* Build HNSW graph in parallel and flush in canonical (level, node_id) order to AuxTableVectorStore. */
+	vector_index_meta meta;
+	meta.index_id = index_id;
+	meta.entry_node_id = INVALID_NODE_ID;
+	meta.max_level = -1;
+	meta.next_node_id = 1;
+	meta.dim = dim;
+	meta.metric = metric;
+	meta.m = handle->m;
+	meta.ef_construction = handle->ef_construction;
+	meta.quantization = handle->quantization;
+	meta.storage_version = VECTOR_STORAGE_VER_AUX_TABLE;
+	meta.version_epoch = 1;
+
+	const int num_threads = (rows.size () >= 1000) ? 4 : 1;
+	err = HnswEngine::bulk_build (thread_p, *handle->store, vector_graph_cache_get (), meta, rows, num_threads);
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+
+	{
+	  std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
+	  register_handle_locked (std::move (handle));
+	}
+
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int
+  VectorIndexManager::drop_index (cubthread::entry *thread_p, const char *index_name, uint64_t index_id) noexcept
+  {
+    try
+      {
+	ensure_catalog_loaded (thread_p);
+
+	uint64_t resolved_id = index_id;
+	std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
+
+	std::shared_ptr<VectorIndexHandle> target;
+	if (index_name != nullptr && index_name[0] != '\0')
+	  {
+	    auto it = by_name_.find (index_name);
+	    if (it != by_name_.end ())
+	      {
+		target = it->second;
+		resolved_id = target->index_id;
+		by_name_.erase (it);
+	      }
+	  }
+	if (target == nullptr && resolved_id != 0)
+	  {
+	    auto it = by_id_.find (resolved_id);
+	    if (it != by_id_.end ())
+	      {
+		target = it->second;
+		by_name_.erase (target->index_name);
+	      }
+	  }
+
+	if (target != nullptr)
+	  {
+	    by_id_.erase (target->index_id);
+	    const uint64_t cls_key = pack_oid (target->class_oid);
+	    auto cit = by_class_.find (cls_key);
+	    if (cit != by_class_.end ())
+	      {
+		auto &v = cit->second;
+		v.erase (std::remove_if (v.begin (), v.end (),
+					 [&] (const std::shared_ptr<VectorIndexHandle> &h)
+					 {
+					   return h->index_id == target->index_id;
+					 }),
+			 v.end ());
+		if (v.empty ())
+		  {
+		    by_class_.erase (cit);
+		  }
+	      }
+	    if (target->store != nullptr)
+	      {
+		aux_oid_to_index_id_.erase (pack_oid (target->store->handles ().meta_cls_oid));
+		aux_oid_to_index_id_.erase (pack_oid (target->store->handles ().graph_cls_oid));
+	      }
+	    has_any_index_.store (!by_id_.empty (), std::memory_order_release);
+	  }
+
+	reg_lock.unlock ();
+
+	if (resolved_id != 0 && vector_graph_cache_get () != nullptr)
+	  {
+	    vector_graph_cache_get ()->invalidate_index (resolved_id);
+	  }
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  std::shared_ptr<VectorIndexHandle>
+  VectorIndexManager::find_index (cubthread::entry *thread_p, const OID &class_oid,
+				  ATTR_ID attr_id, distance_metric metric) noexcept
+  {
+    try
+      {
+	ensure_catalog_loaded (thread_p);
+	if (!has_any_index ())
+	  {
+	    return nullptr;
+	  }
+
+	const uint64_t cls_key = pack_oid (class_oid);
+	std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	auto it = by_class_.find (cls_key);
+	if (it == by_class_.end ())
+	  {
+	    return nullptr;
+	  }
+	for (const auto &h : it->second)
+	  {
+	    if (h->attr_id == attr_id && h->metric == metric)
+	      {
+		return h;
+	      }
+	  }
+	return nullptr;
+      }
+    catch (...)
+      {
+	return nullptr;
+      }
+  }
+
+  std::shared_ptr<VectorIndexHandle>
+  VectorIndexManager::find_index_by_id (cubthread::entry *thread_p, uint64_t index_id) noexcept
+  {
+    try
+      {
+	ensure_catalog_loaded (thread_p);
+	std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	auto it = by_id_.find (index_id);
+	return (it != by_id_.end ()) ? it->second : nullptr;
+      }
+    catch (...)
+      {
+	return nullptr;
+      }
+  }
+
+  std::shared_ptr<TxVectorDelta>
+  VectorIndexManager::get_or_create_tx_delta (int tran_index)
+  {
+    std::lock_guard<std::mutex> lk (tx_mu_);
+    auto &entry = tx_deltas_[tran_index];
+    if (entry.delta == nullptr)
+      {
+	entry.delta = std::make_shared<TxVectorDelta> ();
+      }
+    return entry.delta;
+  }
+
+  std::shared_ptr<TxVectorDelta>
+  VectorIndexManager::find_tx_delta (int tran_index) noexcept
+  {
+    try
+      {
+	std::lock_guard<std::mutex> lk (tx_mu_);
+	auto it = tx_deltas_.find (tran_index);
+	return (it != tx_deltas_.end ()) ? it->second.delta : nullptr;
+      }
+    catch (...)
+      {
+	return nullptr;
+      }
+  }
+
+  void
+  VectorIndexManager::on_tran_commit (int tran_index) noexcept
+  {
+    try
+      {
+	std::shared_ptr<TxVectorDelta> delta;
+	{
+	  std::lock_guard<std::mutex> lk (tx_mu_);
+	  auto it = tx_deltas_.find (tran_index);
+	  if (it == tx_deltas_.end ())
+	    {
+	      return;
+	    }
+	  delta = std::move (it->second.delta);
+	  tx_deltas_.erase (it);
+	}
+	if (delta != nullptr && !delta->empty () && vector_graph_cache_get () != nullptr)
+	  {
+	    delta->publish_to_cache (vector_graph_cache_get ());
+	  }
+      }
+    catch (...)
+      {
+      }
+  }
+
+  void
+  VectorIndexManager::on_tran_abort (int tran_index) noexcept
+  {
+    try
+      {
+	std::shared_ptr<TxVectorDelta> delta;
+	{
+	  std::lock_guard<std::mutex> lk (tx_mu_);
+	  auto it = tx_deltas_.find (tran_index);
+	  if (it == tx_deltas_.end ())
+	    {
+	      return;
+	    }
+	  delta = std::move (it->second.delta);
+	  tx_deltas_.erase (it);
+	}
+	if (delta != nullptr)
+	  {
+	    delta->discard ();
+	  }
+      }
+    catch (...)
+      {
+      }
+  }
+
+  void
+  VectorIndexManager::on_savepoint (int tran_index, const char *savepoint_name) noexcept
+  {
+    if (savepoint_name == nullptr)
+      {
+	return;
+      }
+    try
+      {
+	std::lock_guard<std::mutex> lk (tx_mu_);
+	auto it = tx_deltas_.find (tran_index);
+	if (it == tx_deltas_.end () || it->second.delta == nullptr)
+	  {
+	    return;
+	  }
+	size_t sp_mark = it->second.delta->create_savepoint ();
+	it->second.savepoints.emplace_back (savepoint_name, sp_mark);
+      }
+    catch (...)
+      {
+      }
+  }
+
+  void
+  VectorIndexManager::on_rollback_savepoint (int tran_index, const char *savepoint_name) noexcept
+  {
+    if (savepoint_name == nullptr)
+      {
+	return;
+      }
+    try
+      {
+	std::lock_guard<std::mutex> lk (tx_mu_);
+	auto it = tx_deltas_.find (tran_index);
+	if (it == tx_deltas_.end () || it->second.delta == nullptr)
+	  {
+	    return;
+	  }
+	auto &sps = it->second.savepoints;
+	for (auto rit = sps.rbegin (); rit != sps.rend (); ++rit)
+	  {
+	    if (rit->first == savepoint_name)
+	      {
+		uint64_t sp_id = rit->second;
+		it->second.delta->rollback_to_savepoint (sp_id);
+		sps.erase (rit.base () - 1, sps.end ());
+		break;
+	      }
+	  }
+      }
+    catch (...)
+      {
+      }
+  }
+
+  bool
+  VectorIndexManager::check_and_invalidate_aux_table (const OID &class_oid) noexcept
+  {
+    if (!has_any_index ())
+      {
+	return false;
+      }
+    try
+      {
+	uint64_t idx_id = 0;
+	{
+	  std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	  auto it = aux_oid_to_index_id_.find (pack_oid (class_oid));
+	  if (it == aux_oid_to_index_id_.end ())
+	    {
+	      return false;
+	    }
+	  idx_id = it->second;
+	}
+	if (idx_id != 0 && vector_graph_cache_get () != nullptr)
+	  {
+	    vector_graph_cache_get ()->invalidate_index (idx_id);
+	  }
+	return true;
+      }
+    catch (...)
+      {
+	return false;
+      }
+  }
+
+  int
+  VectorIndexManager::on_row_insert (cubthread::entry *thread_p, const OID &class_oid,
+				     const OID &inst_oid, RECDES *recdes) noexcept
+  {
+    if (ScopedAuxWriteGuard::is_active ())
+      {
+	return NO_ERROR;
+      }
+
+    try
+      {
+	ensure_catalog_loaded (thread_p);
+	if (!has_any_index ())
+	  {
+	    return NO_ERROR;
+	  }
+
+	/* If HA applylogdb wrote directly to an auxiliary table, invalidate graph cache epoch. */
+	if (check_and_invalidate_aux_table (class_oid))
+	  {
+	    return NO_ERROR;
+	  }
+
+	std::vector<std::shared_ptr<VectorIndexHandle>> handles;
+	{
+	  std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	  auto it = by_class_.find (pack_oid (class_oid));
+	  if (it == by_class_.end ())
+	    {
+	      return NO_ERROR;
+	    }
+	  handles = it->second;
+	}
+
+	const int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+	auto delta = get_or_create_tx_delta (tran_index);
+	const vec_oid row_oid = to_vec_oid (inst_oid);
+
+	for (const auto &h : handles)
+	  {
+	    std::vector<float> vec;
+	    if (!extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim, recdes, vec))
+	      {
+		continue; /* NULL vector is not indexed */
+	      }
+	    int err = HnswEngine::insert_node (thread_p, *h->store, vector_graph_cache_get (), delta.get (),
+					       row_oid, vec.data (), h->dim);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	  }
+
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int
+  VectorIndexManager::on_row_update (cubthread::entry *thread_p, const OID &class_oid,
+				     const OID &inst_oid, RECDES *old_recdes, RECDES *new_recdes,
+				     const ATTR_ID *att_id, int n_att_id) noexcept
+  {
+    if (ScopedAuxWriteGuard::is_active ())
+      {
+	return NO_ERROR;
+      }
+
+    try
+      {
+	ensure_catalog_loaded (thread_p);
+	if (!has_any_index ())
+	  {
+	    return NO_ERROR;
+	  }
+
+	if (check_and_invalidate_aux_table (class_oid))
+	  {
+	    return NO_ERROR;
+	  }
+
+	std::vector<std::shared_ptr<VectorIndexHandle>> handles;
+	{
+	  std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	  auto it = by_class_.find (pack_oid (class_oid));
+	  if (it == by_class_.end ())
+	    {
+	      return NO_ERROR;
+	    }
+	  handles = it->second;
+	}
+
+	const int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+	const vec_oid row_oid = to_vec_oid (inst_oid);
+
+	for (const auto &h : handles)
+	  {
+	    /* Fast skip when UPDATE did not touch the indexed vector column (WP-07 spec). */
+	    if (att_id != nullptr && n_att_id > 0)
+	      {
+		bool touched = false;
+		for (int i = 0; i < n_att_id; ++i)
+		  {
+		    if (att_id[i] == h->attr_id)
+		      {
+			touched = true;
+			break;
+		      }
+		  }
+		if (!touched)
+		  {
+		    continue;
+		  }
+	      }
+
+	    std::vector<float> old_vec, new_vec;
+	    bool had_old = extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
+						       old_recdes, old_vec);
+	    bool has_new = extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
+						       new_recdes, new_vec);
+
+	    if (had_old && has_new && old_vec == new_vec)
+	      {
+		continue; /* Exact no-op vector update */
+	      }
+
+	    auto delta = get_or_create_tx_delta (tran_index);
+	    if (had_old)
+	      {
+		int err = HnswEngine::delete_by_row_oid (thread_p, *h->store, delta.get (), row_oid);
+		if (err != NO_ERROR)
+		  {
+		    return err;
+		  }
+	      }
+	    if (has_new)
+	      {
+		int err = HnswEngine::insert_node (thread_p, *h->store, vector_graph_cache_get (), delta.get (),
+						   row_oid, new_vec.data (), h->dim);
+		if (err != NO_ERROR)
+		  {
+		    return err;
+		  }
+	      }
+	  }
+
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int
+  VectorIndexManager::on_row_delete (cubthread::entry *thread_p, const OID &class_oid,
+				     const OID &inst_oid) noexcept
+  {
+    if (ScopedAuxWriteGuard::is_active ())
+      {
+	return NO_ERROR;
+      }
+
+    try
+      {
+	ensure_catalog_loaded (thread_p);
+	if (!has_any_index ())
+	  {
+	    return NO_ERROR;
+	  }
+
+	if (check_and_invalidate_aux_table (class_oid))
+	  {
+	    return NO_ERROR;
+	  }
+
+	std::vector<std::shared_ptr<VectorIndexHandle>> handles;
+	{
+	  std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	  auto it = by_class_.find (pack_oid (class_oid));
+	  if (it == by_class_.end ())
+	    {
+	      return NO_ERROR;
+	    }
+	  handles = it->second;
+	}
+
+	const int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+	auto delta = get_or_create_tx_delta (tran_index);
+	const vec_oid row_oid = to_vec_oid (inst_oid);
+
+	for (const auto &h : handles)
+	  {
+	    int err = HnswEngine::delete_by_row_oid (thread_p, *h->store, delta.get (), row_oid);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	  }
+
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+} /* namespace cubvector */
+
+int
+vector_index_manager_init (void)
+{
+  return cubvector::VectorIndexManager::init ();
+}
+
+void
+vector_index_manager_finalize (void)
+{
+  cubvector::VectorIndexManager::finalize ();
+}
+
+void
+vector_tx_on_commit (int tran_index)
+{
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr != nullptr)
+    {
+      mgr->on_tran_commit (tran_index);
+    }
+}
+
+void
+vector_tx_on_abort (int tran_index)
+{
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr != nullptr)
+    {
+      mgr->on_tran_abort (tran_index);
+    }
+}
+
+void
+vector_tx_on_savepoint (int tran_index, const char *savepoint_name)
+{
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr != nullptr)
+    {
+      mgr->on_savepoint (tran_index, savepoint_name);
+    }
+}
+
+void
+vector_tx_on_rollback_savepoint (int tran_index, const char *savepoint_name)
+{
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr != nullptr)
+    {
+      mgr->on_rollback_savepoint (tran_index, savepoint_name);
+    }
+}
+
+int
+vector_locator_on_insert (cubthread::entry *thread_p, const OID *class_oid, const OID *inst_oid, RECDES *recdes)
+{
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr == nullptr || class_oid == nullptr || inst_oid == nullptr)
+    {
+      return NO_ERROR;
+    }
+  return mgr->on_row_insert (thread_p, *class_oid, *inst_oid, recdes);
+}
+
+int
+vector_locator_on_update (cubthread::entry *thread_p, const OID *class_oid, const OID *inst_oid,
+			  RECDES *old_recdes, RECDES *new_recdes, const ATTR_ID *att_id, int n_att_id)
+{
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr == nullptr || class_oid == nullptr || inst_oid == nullptr)
+    {
+      return NO_ERROR;
+    }
+  return mgr->on_row_update (thread_p, *class_oid, *inst_oid, old_recdes, new_recdes, att_id, n_att_id);
+}
+
+int
+vector_locator_on_delete (cubthread::entry *thread_p, const OID *class_oid, const OID *inst_oid)
+{
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr == nullptr || class_oid == nullptr || inst_oid == nullptr)
+    {
+      return NO_ERROR;
+    }
+  return mgr->on_row_delete (thread_p, *class_oid, *inst_oid);
+}
+
+int
+xvector_index_build (cubthread::entry *thread_p, const OID *class_oid, int attr_id, int dim, int metric,
+		     int m, int ef_construction, int quantization, uint64_t index_id,
+		     const char *index_name, const char *meta_table, const char *graph_table)
+{
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr == nullptr || class_oid == nullptr)
+    {
+      return ER_FAILED;
+    }
+  return mgr->build_index (thread_p, *class_oid, static_cast<ATTR_ID> (attr_id),
+			   static_cast<uint16_t> (dim), static_cast<cubvector::distance_metric> (metric),
+			   static_cast<uint16_t> (m), static_cast<uint16_t> (ef_construction),
+			   static_cast<uint8_t> (quantization), index_id, index_name, meta_table, graph_table);
+}
+
+int
+xvector_index_drop (cubthread::entry *thread_p, const char *index_name, uint64_t index_id)
+{
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr == nullptr)
+    {
+      return NO_ERROR;
+    }
+  return mgr->drop_index (thread_p, index_name, index_id);
+}
+
+int
+xvector_index_lookup (cubthread::entry *thread_p, const OID *class_oid, int attr_id, int metric,
+		      uint64_t *out_index_id, int *out_dim)
+{
+  if (out_index_id != nullptr)
+    {
+      *out_index_id = 0;
+    }
+  if (out_dim != nullptr)
+    {
+      *out_dim = 0;
+    }
+
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr == nullptr || class_oid == nullptr)
+    {
+      return NO_ERROR;
+    }
+  auto h = mgr->find_index (thread_p, *class_oid, static_cast<ATTR_ID> (attr_id),
+			    static_cast<cubvector::distance_metric> (metric));
+  if (h != nullptr)
+    {
+      if (out_index_id != nullptr)
+	{
+	  *out_index_id = h->index_id;
+	}
+      if (out_dim != nullptr)
+	{
+	  *out_dim = static_cast<int> (h->dim);
+	}
+    }
+  return NO_ERROR;
+}

@@ -1,0 +1,181 @@
+/*
+ * Copyright 2008 Search Solution Corporation
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * vector_index_manager.hpp - Server-side Vector Index Registry, TxVectorDelta Lifecycle,
+ *                            Bulk Build, DML Maintenance & HA Cache Invalidation
+ */
+
+#ifndef _VECTOR_INDEX_MANAGER_HPP_
+#define _VECTOR_INDEX_MANAGER_HPP_
+
+#if !defined (SERVER_MODE) && !defined (SA_MODE)
+#error Belongs to server module
+#endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
+
+#include "oid.h"
+#include "storage_common.h"
+#include "vector_index_store.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct recdes;
+typedef struct recdes RECDES;
+
+namespace cubthread
+{
+  class entry;
+}
+
+namespace cubvector
+{
+  class AuxTableVectorStore;
+  class HnswEngine;
+  class TxVectorDelta;
+
+  struct VectorIndexHandle
+  {
+    uint64_t index_id = 0;
+    std::string index_name;
+    std::string class_name;
+    std::string col_name;
+    std::string meta_table;
+    std::string graph_table;
+
+    OID class_oid = OID_INITIALIZER;
+    ATTR_ID attr_id = -1;
+    uint16_t dim = 0;
+    distance_metric metric = distance_metric::COSINE;
+    uint16_t m = 16;
+    uint16_t ef_construction = 64;
+    uint8_t quantization = static_cast<uint8_t> (elem_type::INT8);
+
+    std::unique_ptr<AuxTableVectorStore> store;
+  };
+
+  class VectorIndexManager
+  {
+  public:
+    static VectorIndexManager *instance () noexcept;
+    static int init () noexcept;
+    static void finalize () noexcept;
+
+    bool has_any_index () const noexcept
+    {
+      return has_any_index_.load (std::memory_order_acquire);
+    }
+
+    /* Lazily loads persisted indexes from _cub_vector_indexes after server restart. */
+    void ensure_catalog_loaded (cubthread::entry *thread_p) noexcept;
+
+    /* Server-side HNSW bulk build + registration. */
+    int build_index (cubthread::entry *thread_p, const OID &class_oid, ATTR_ID attr_id,
+		     uint16_t dim, distance_metric metric, uint16_t m, uint16_t ef_construction,
+		     uint8_t quantization, uint64_t index_id, const char *index_name,
+		     const char *meta_table, const char *graph_table) noexcept;
+
+    /* Unregister + evict VectorGraphCache. */
+    int drop_index (cubthread::entry *thread_p, const char *index_name, uint64_t index_id) noexcept;
+
+    /* Find matching vector index for (class_oid, attr_id, metric). */
+    std::shared_ptr<VectorIndexHandle> find_index (cubthread::entry *thread_p, const OID &class_oid,
+						   ATTR_ID attr_id, distance_metric metric) noexcept;
+
+    /* Find vector index by index_id. */
+    std::shared_ptr<VectorIndexHandle> find_index_by_id (cubthread::entry *thread_p, uint64_t index_id) noexcept;
+
+    /* Per-transaction TxVectorDelta lifecycle (ADR-VEC-001). */
+    std::shared_ptr<TxVectorDelta> get_or_create_tx_delta (int tran_index);
+    std::shared_ptr<TxVectorDelta> find_tx_delta (int tran_index) noexcept;
+    void on_tran_commit (int tran_index) noexcept;
+    void on_tran_abort (int tran_index) noexcept;
+    void on_savepoint (int tran_index, const char *savepoint_name) noexcept;
+    void on_rollback_savepoint (int tran_index, const char *savepoint_name) noexcept;
+
+    /* DML hooks invoked from locator_sr.c (outside if (has_index)). */
+    int on_row_insert (cubthread::entry *thread_p, const OID &class_oid, const OID &inst_oid,
+		       RECDES *recdes) noexcept;
+    int on_row_update (cubthread::entry *thread_p, const OID &class_oid, const OID &inst_oid,
+		       RECDES *old_recdes, RECDES *new_recdes, const ATTR_ID *att_id, int n_att_id) noexcept;
+    int on_row_delete (cubthread::entry *thread_p, const OID &class_oid, const OID &inst_oid) noexcept;
+
+    /* Invalidate cache if an auxiliary table is modified externally (e.g., HA applylogdb). */
+    bool check_and_invalidate_aux_table (const OID &class_oid) noexcept;
+
+    static uint64_t pack_oid (const OID &oid) noexcept
+    {
+      vec_oid v;
+      v.volid = oid.volid;
+      v.pageid = oid.pageid;
+      v.slotid = oid.slotid;
+      return v.pack_u64 ();
+    }
+
+  private:
+    VectorIndexManager () = default;
+    ~VectorIndexManager () = default;
+
+    void register_handle_locked (std::shared_ptr<VectorIndexHandle> handle);
+
+    mutable std::shared_mutex reg_mu_;
+    std::unordered_map<uint64_t, std::vector<std::shared_ptr<VectorIndexHandle>>> by_class_;
+    std::unordered_map<uint64_t, std::shared_ptr<VectorIndexHandle>> by_id_;
+    std::unordered_map<std::string, std::shared_ptr<VectorIndexHandle>> by_name_;
+    std::unordered_map<uint64_t, uint64_t> aux_oid_to_index_id_;
+
+    std::atomic<bool> catalog_loaded_{false};
+    std::mutex catalog_load_mu_;
+    std::atomic<bool> has_any_index_{false};
+
+    /* Per-transaction uncommitted delta registry (keyed by CUBRID tran_index). */
+    struct TxDeltaEntry
+    {
+      std::shared_ptr<TxVectorDelta> delta;
+      std::vector<std::pair<std::string, size_t>> savepoints;
+    };
+    std::mutex tx_mu_;
+    std::unordered_map<int, TxDeltaEntry> tx_deltas_;
+  };
+
+} /* namespace cubvector */
+
+/* C-callable server hooks (all exceptions caught internally). */
+extern int vector_index_manager_init (void);
+extern void vector_index_manager_finalize (void);
+
+extern void vector_tx_on_commit (int tran_index);
+extern void vector_tx_on_abort (int tran_index);
+extern void vector_tx_on_savepoint (int tran_index, const char *savepoint_name);
+extern void vector_tx_on_rollback_savepoint (int tran_index, const char *savepoint_name);
+
+extern int vector_locator_on_insert (cubthread::entry *thread_p, const OID *class_oid,
+				     const OID *inst_oid, RECDES *recdes);
+extern int vector_locator_on_update (cubthread::entry *thread_p, const OID *class_oid,
+				     const OID *inst_oid, RECDES *old_recdes, RECDES *new_recdes,
+				     const ATTR_ID *att_id, int n_att_id);
+extern int vector_locator_on_delete (cubthread::entry *thread_p, const OID *class_oid,
+				     const OID *inst_oid);
+
+#endif /* _VECTOR_INDEX_MANAGER_HPP_ */

@@ -57,6 +57,8 @@
 #include "thread_entry.hpp"	// for thread suspend/wakeup primitives
 #endif /* SERVER_MODE */
 
+#include "vector_type.hpp"
+#include "vector_simd.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -5691,6 +5693,303 @@ db_evaluate_json_pretty (DB_VALUE * result, DB_VALUE * const *arg, int const num
 
   return error_code;
 }
+
+/* *INDENT-OFF* */
+static int
+db_value_extract_vector_fp32 (const DB_VALUE * val, std::vector<float> & out_vals)
+{
+  if (val == NULL || DB_IS_NULL (val))
+    {
+      return ER_VECTOR_INVALID_VALUE;
+    }
+
+  DB_TYPE type = DB_VALUE_TYPE (val);
+  int err = NO_ERROR;
+  if (type == DB_TYPE_VARBIT || type == DB_TYPE_BIT)
+    {
+      int bit_len = 0;
+      const char *raw = db_get_bit (val, &bit_len);
+      if (raw == NULL || bit_len <= 0 || (bit_len % 8) != 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+      err = cubvector::decode_fp32 (reinterpret_cast<const uint8_t *> (raw),
+				    static_cast<size_t> (bit_len / 8), out_vals);
+    }
+  else if (TP_IS_CHAR_TYPE (type))
+    {
+      const char *str = db_get_string (val);
+      int str_len = db_get_string_size (val);
+      if (str == NULL || str_len <= 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+      err = cubvector::parse_vector_text (str, static_cast<size_t> (str_len), 0, out_vals);
+    }
+  else
+    {
+      err = ER_VECTOR_INVALID_VALUE;
+    }
+
+  if (err == ER_VECTOR_INVALID_DIMENSION)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2,
+	      static_cast<int> (cubvector::VECTOR_MIN_DIM), static_cast<int> (cubvector::VECTOR_MAX_DIM));
+    }
+  else if (err != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+    }
+  return err;
+}
+
+static int
+db_evaluate_vec_distance_common (DB_VALUE * result, DB_VALUE * const *arg, int const num_args,
+				 cubvector::distance_metric metric)
+{
+  db_make_null (result);
+  if (num_args != 2)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]) || DB_IS_NULL (arg[1]))
+    {
+      return NO_ERROR;
+    }
+
+  try
+    {
+      std::vector<float> va;
+      std::vector<float> vb;
+      int err = db_value_extract_vector_fp32 (arg[0], va);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      err = db_value_extract_vector_fp32 (arg[1], vb);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      if (va.size () != vb.size ())
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_DIMENSION_MISMATCH, 2,
+		  static_cast<int> (va.size ()), static_cast<int> (vb.size ()));
+	  return ER_VECTOR_DIMENSION_MISMATCH;
+	}
+      double dist = cubvector::compute_distance_fp32 (metric, va.data (), vb.data (),
+						      static_cast<uint16_t> (va.size ()));
+      db_make_double (result, dist);
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 0);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_from_text (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+
+  try
+    {
+      std::vector<float> vals;
+      int err = db_value_extract_vector_fp32 (arg[0], vals);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      std::vector<uint8_t> encoded;
+      err = cubvector::encode_fp32 (vals.data (), static_cast<uint16_t> (vals.size ()), encoded);
+      if (err != NO_ERROR)
+	{
+	  if (err == ER_VECTOR_INVALID_DIMENSION)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2,
+		      static_cast<int> (cubvector::VECTOR_MIN_DIM), static_cast<int> (cubvector::VECTOR_MAX_DIM));
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	    }
+	  return err;
+	}
+
+      char *buf = static_cast<char *> (db_private_alloc (NULL, encoded.size ()));
+      if (buf == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, encoded.size ());
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      std::memcpy (buf, encoded.data (), encoded.size ());
+      const int bit_len = static_cast<int> (encoded.size () * 8);
+      err = db_make_varbit (result, DB_MAX_VARBIT_PRECISION, buf, bit_len);
+      if (err != NO_ERROR)
+	{
+	  db_private_free_and_init (NULL, buf);
+	  return err;
+	}
+      result->need_clear = true;
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 0);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_to_text (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+
+  try
+    {
+      std::vector<float> vals;
+      int err = db_value_extract_vector_fp32 (arg[0], vals);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      std::string text;
+      err = cubvector::format_vector_text (vals.data (), static_cast<uint16_t> (vals.size ()), text);
+      if (err != NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	  return err;
+	}
+      char *str = static_cast<char *> (db_private_alloc (NULL, text.size () + 1));
+      if (str == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, text.size () + 1);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      std::memcpy (str, text.c_str (), text.size () + 1);
+      err = db_make_varchar (result, DB_MAX_VARCHAR_PRECISION, str, static_cast<int> (text.size ()),
+			     LANG_SYS_CODESET, LANG_SYS_COLLATION);
+      if (err != NO_ERROR)
+	{
+	  db_private_free_and_init (NULL, str);
+	  return err;
+	}
+      result->need_clear = true;
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 0);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_dim (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+
+  try
+    {
+      std::vector<float> vals;
+      int err = db_value_extract_vector_fp32 (arg[0], vals);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      db_make_int (result, static_cast<int> (vals.size ()));
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 0);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_norm (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+
+  try
+    {
+      std::vector<float> vals;
+      int err = db_value_extract_vector_fp32 (arg[0], vals);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      double n = cubvector::compute_norm_fp32 (vals.data (), static_cast<uint16_t> (vals.size ()));
+      db_make_double (result, n);
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 0);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_l2_distance (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_distance_common (result, arg, num_args, cubvector::distance_metric::L2);
+}
+
+int
+db_evaluate_vec_cosine_distance (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_distance_common (result, arg, num_args, cubvector::distance_metric::COSINE);
+}
+
+int
+db_evaluate_vec_neg_inner_product (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_distance_common (result, arg, num_args, cubvector::distance_metric::NEG_INNER_PRODUCT);
+}
+/* *INDENT-ON* */
 
 int
 db_accumulate_json_arrayagg (const DB_VALUE * json_db_val, DB_VALUE * json_res)

@@ -59,6 +59,7 @@
 #include "statistics.h"
 #include "px_scan.hpp"
 #include "bit.h"		/* bit64_count_ones */
+#include "scan_vector.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -4637,6 +4638,13 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
     case S_DBLINK_SCAN:
       break;
 
+    case S_VECTOR_SCAN:
+      if (scan_start_vector_scan (thread_p, scan_id) != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
+      break;
+
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       goto exit_on_error;
@@ -4842,6 +4850,10 @@ scan_reset_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
       status = dblink_scan_reset (&s_id->s.dblid.scan_info);
       break;
 
+    case S_VECTOR_SCAN:
+      status = (scan_reset_vector_scan (thread_p, s_id) == NO_ERROR) ? S_SUCCESS : S_ERROR;
+      break;
+
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       status = S_ERROR;
@@ -4989,6 +5001,7 @@ scan_next_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
     case S_DBLINK_SCAN:
     case S_JSON_TABLE_SCAN:
     case S_VALUES_SCAN:
+    case S_VECTOR_SCAN:
       return (s_id->position == S_BEFORE) ? S_SUCCESS : S_END;
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
@@ -5172,6 +5185,10 @@ scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
     case S_METHOD_SCAN:
     case S_DBLINK_SCAN:
+      break;
+
+    case S_VECTOR_SCAN:
+      scan_end_vector_scan (thread_p, scan_id);
       break;
 
     default:
@@ -5420,6 +5437,10 @@ scan_close_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
     case S_DBLINK_SCAN:
       dblink_close_scan (&scan_id->s.dblid.scan_info, false);
+      break;
+
+    case S_VECTOR_SCAN:
+      scan_close_vector_scan (thread_p, scan_id);
       break;
 
     case S_JSON_TABLE_SCAN:
@@ -5732,6 +5753,10 @@ scan_next_scan_local (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
     case S_DBLINK_SCAN:
       status = scan_next_dblink_scan (thread_p, scan_id);
+      break;
+
+    case S_VECTOR_SCAN:
+      status = scan_next_vector_scan (thread_p, scan_id);
       break;
 
     default:
@@ -11407,6 +11432,10 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
       trace_json_object_set_new (scan_stats, "dblink", scan);
       break;
 
+    case S_VECTOR_SCAN:
+      trace_json_object_set_new (scan_stats, "vector", scan);
+      break;
+
     case S_CLASS_ATTR_SCAN:
       trace_json_object_set_new (scan_stats, "class_attr", scan);
       break;
@@ -11518,6 +11547,10 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
 
     case S_DBLINK_SCAN:
       fprintf (fp, "(dblink");
+      break;
+
+    case S_VECTOR_SCAN:
+      fprintf (fp, "(vector");
       break;
 
     case S_CLASS_ATTR_SCAN:

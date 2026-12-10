@@ -1,0 +1,1431 @@
+/*
+ * Copyright 2008 Search Solution Corporation
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * hnsw_engine.cpp - HNSW insert, delete, parallel bulk build, and Iterative Scan
+ */
+
+#include "hnsw_engine.hpp"
+
+#include "error_code.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <random>
+#include <thread>
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
+namespace cubvector
+{
+
+  static int16_t sample_hnsw_level (uint16_t m, uint64_t seed_hint) noexcept
+  {
+    /* Deterministic-friendly thread-local PRNG seeded with entropy + node hint */
+    thread_local std::mt19937_64 rng (0xC0B1D115ULL ^ static_cast<uint64_t> (std::random_device {} ()));
+    if (seed_hint != 0)
+      {
+	rng.seed (rng () ^ (seed_hint * 0x9E3779B97F4A7C15ULL));
+      }
+    std::uniform_real_distribution<double> dist (1e-9, 1.0);
+    double ml = 1.0 / std::log (static_cast<double> (std::max<uint16_t> (m, 2)));
+    int16_t lv = static_cast<int16_t> (-std::log (dist (rng)) * ml);
+    return (lv > 16) ? 16 : lv;
+  }
+
+  static float eval_node_pair_dist (distance_metric metric, uint8_t quantization, uint16_t dim,
+				    const hnsw_node_record &a, const hnsw_node_record &b) noexcept
+  {
+    if (quantization == static_cast<uint8_t> (elem_type::INT8))
+      {
+	if (a.vec_bytes.size () < dim || b.vec_bytes.size () < dim)
+	  {
+	    return 1e9f;
+	  }
+	return compute_distance_int8 (metric,
+				      reinterpret_cast<const int8_t *> (a.vec_bytes.data ()), a.q_min, a.q_scale,
+				      reinterpret_cast<const int8_t *> (b.vec_bytes.data ()), b.q_min, b.q_scale,
+				      dim);
+      }
+    if (a.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (float)
+	|| b.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (float))
+      {
+	return 1e9f;
+      }
+    return static_cast<float> (compute_distance_fp32 (metric,
+			       reinterpret_cast<const float *> (a.vec_bytes.data ()),
+			       reinterpret_cast<const float *> (b.vec_bytes.data ()),
+			       dim));
+  }
+
+  static float eval_node_query_dist (distance_metric metric, uint8_t quantization, uint16_t dim,
+				     const hnsw_node_record &node,
+				     const float *query_fp32,
+				     const int8_t *query_int8, float qmin, float qscale) noexcept
+  {
+    if (quantization == static_cast<uint8_t> (elem_type::INT8))
+      {
+	if (node.vec_bytes.size () < dim)
+	  {
+	    return 1e9f;
+	  }
+	return compute_distance_int8 (metric,
+				      reinterpret_cast<const int8_t *> (node.vec_bytes.data ()),
+				      node.q_min, node.q_scale,
+				      query_int8, qmin, qscale, dim);
+      }
+    if (node.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (float))
+      {
+	return 1e9f;
+      }
+    return static_cast<float> (compute_distance_fp32 (metric,
+			       reinterpret_cast<const float *> (node.vec_bytes.data ()),
+			       query_fp32, dim));
+  }
+
+  static void encode_node_vector (uint8_t quantization, const float *fp32_vec, uint16_t dim,
+				  hnsw_node_record &dst)
+  {
+    if (quantization == static_cast<uint8_t> (elem_type::INT8))
+      {
+	dst.vec_bytes.resize (dim);
+	quantize_fp32_to_int8 (fp32_vec, dim, reinterpret_cast<int8_t *> (dst.vec_bytes.data ()),
+			       dst.q_min, dst.q_scale);
+      }
+    else
+      {
+	dst.vec_bytes.resize (static_cast<size_t> (dim) * sizeof (float));
+	std::memcpy (dst.vec_bytes.data (), fp32_vec, static_cast<size_t> (dim) * sizeof (float));
+	dst.q_min = 0.0f;
+	dst.q_scale = 0.0f;
+      }
+  }
+
+  static cached_node_ptr fetch_node_through_layers (cubthread::entry *thread_p,
+						    IVectorIndexStore *store,
+						    VectorGraphCache *cache,
+						    const TxVectorDelta *delta,
+						    int16_t level,
+						    node_id_t id,
+						    int &err) noexcept
+  {
+    err = NO_ERROR;
+    const uint64_t idx_id = store->index_id ();
+
+    /* 1. Transaction-local uncommitted overlay first (Read-Your-Own-Writes) */
+    if (delta != nullptr)
+      {
+	cached_node_ptr dn = delta->lookup_node (idx_id, level, id);
+	if (dn != nullptr)
+	  {
+	    return dn;
+	  }
+      }
+
+    /* 2. Shared VectorGraphCache (Leaf Lock only, zero disk I/O) */
+    if (cache != nullptr)
+      {
+	cached_node_ptr cn = cache->get_node (idx_id, level, id);
+	if (cn != nullptr)
+	  {
+	    return cn;
+	  }
+      }
+
+    /* 3. Cache miss: read from IVectorIndexStore WITHOUT holding any cache lock */
+    try
+      {
+	hnsw_node_record rec;
+	bool found = false;
+	err = store->read_node (thread_p, level, id, rec, found);
+	if (err != NO_ERROR || !found)
+	  {
+	    return nullptr;
+	  }
+	if (cache != nullptr)
+	  {
+	    cache->put_node (idx_id, rec);
+	  }
+	return std::make_shared<hnsw_node_record> (std::move (rec));
+      }
+    catch (...)
+      {
+	err = ER_OUT_OF_VIRTUAL_MEMORY;
+	return nullptr;
+      }
+  }
+
+  static bool fetch_meta_through_layers (cubthread::entry *thread_p,
+					 IVectorIndexStore *store,
+					 VectorGraphCache *cache,
+					 const TxVectorDelta *delta,
+					 vector_index_meta &out_meta,
+					 int &err) noexcept
+  {
+    err = NO_ERROR;
+    const uint64_t idx_id = store->index_id ();
+    if (delta != nullptr && delta->lookup_meta (idx_id, out_meta))
+      {
+	return true;
+      }
+    if (cache != nullptr && cache->get_meta (idx_id, out_meta))
+      {
+	return true;
+      }
+    err = store->read_meta (thread_p, out_meta);
+    if (err != NO_ERROR)
+      {
+	return false;
+      }
+    if (cache != nullptr)
+      {
+	cache->put_meta (out_meta);
+      }
+    return true;
+  }
+
+  /* Algorithm 4: HNSW Heuristic Neighbor Selection (promotes angular diversity). */
+  static std::vector<node_id_t> select_neighbors_heuristic (
+    cubthread::entry *thread_p,
+    IVectorIndexStore *store,
+    VectorGraphCache *cache,
+    const TxVectorDelta *delta,
+    const vector_index_meta &meta,
+    const std::vector<hnsw_candidate> &candidates,
+    size_t max_conn,
+    int &err)
+  {
+    err = NO_ERROR;
+    if (candidates.size () <= max_conn)
+      {
+	std::vector<node_id_t> res;
+	res.reserve (candidates.size ());
+	for (const auto &c : candidates)
+	  {
+	    res.push_back (c.node_id);
+	  }
+	return res;
+      }
+
+    std::vector<hnsw_candidate> sorted = candidates;
+    std::sort (sorted.begin (), sorted.end (), [] (const hnsw_candidate &a, const hnsw_candidate &b) {
+      return a.dist < b.dist;
+    });
+
+    std::vector<node_id_t> selected_ids;
+    std::vector<cached_node_ptr> selected_l0;
+    std::vector<node_id_t> discarded_ids;
+    selected_ids.reserve (max_conn);
+    selected_l0.reserve (max_conn);
+
+    for (const auto &cand : sorted)
+      {
+	if (selected_ids.size () >= max_conn)
+	  {
+	    break;
+	  }
+	cached_node_ptr cand_l0 = fetch_node_through_layers (thread_p, store, cache, delta, 0, cand.node_id, err);
+	if (err != NO_ERROR)
+	  {
+	    return {};
+	  }
+	if (cand_l0 == nullptr)
+	  {
+	    continue;
+	  }
+
+	bool good = true;
+	for (const auto &sel : selected_l0)
+	  {
+	    float d_sel = eval_node_pair_dist (meta.metric, meta.quantization, meta.dim, *cand_l0, *sel);
+	    if (d_sel < cand.dist)
+	      {
+		good = false;
+		break;
+	      }
+	  }
+	if (good)
+	  {
+	    selected_ids.push_back (cand.node_id);
+	    selected_l0.push_back (std::move (cand_l0));
+	  }
+	else
+	  {
+	    discarded_ids.push_back (cand.node_id);
+	  }
+      }
+
+    /* Keep-pruned-connections fallback to preserve graph connectivity */
+    for (size_t i = 0; i < discarded_ids.size () && selected_ids.size () < max_conn; ++i)
+      {
+	selected_ids.push_back (discarded_ids[i]);
+      }
+    return selected_ids;
+  }
+
+  /* ==================== hnsw_iter_state ==================== */
+
+  cached_node_ptr hnsw_iter_state::load_node (cubthread::entry *thread_p, int16_t level,
+					      node_id_t id, int &err) noexcept
+  {
+    return fetch_node_through_layers (thread_p, store_, cache_, delta_, level, id, err);
+  }
+
+  float hnsw_iter_state::eval_dist_to_query (const hnsw_node_record &l0_node) const noexcept
+  {
+    return eval_node_query_dist (meta_.metric, meta_.quantization, meta_.dim, l0_node,
+				 query_fp32_.data (), query_int8_.data (), query_qmin_, query_qscale_);
+  }
+
+  int hnsw_iter_state::init (cubthread::entry *thread_p,
+			     IVectorIndexStore *store,
+			     VectorGraphCache *cache,
+			     const TxVectorDelta *delta,
+			     const float *query_fp32,
+			     uint16_t dim,
+			     int32_t initial_ef,
+			     int32_t max_scan_tuples) noexcept
+  {
+    if (store == nullptr || query_fp32 == nullptr || !is_valid_dimension (dim))
+      {
+	return ER_VECTOR_INVALID_VALUE;
+      }
+
+    try
+      {
+	store_ = store;
+	cache_ = cache;
+	delta_ = delta;
+	cur_ef_ = std::max<int32_t> (1, initial_ef);
+	max_scan_tuples_ = std::max<int32_t> (cur_ef_, max_scan_tuples);
+	visited_count_ = 0;
+	exhausted_ = false;
+	visited_.clear ();
+	emitted_.clear ();
+	while (!frontier_.empty ())
+	  {
+	    frontier_.pop ();
+	  }
+	while (!ready_heap_.empty ())
+	  {
+	    ready_heap_.pop ();
+	  }
+	while (!beam_w_.empty ())
+	  {
+	    beam_w_.pop ();
+	  }
+
+	int err = NO_ERROR;
+	if (!fetch_meta_through_layers (thread_p, store_, cache_, delta_, meta_, err))
+	  {
+	    return err;
+	  }
+	if (meta_.dim != dim)
+	  {
+	    return ER_VECTOR_DIMENSION_MISMATCH;
+	  }
+
+	query_fp32_.assign (query_fp32, query_fp32 + dim);
+	if (meta_.quantization == static_cast<uint8_t> (elem_type::INT8))
+	  {
+	    query_int8_.resize (dim);
+	    quantize_fp32_to_int8 (query_fp32, dim, query_int8_.data (), query_qmin_, query_qscale_);
+	  }
+
+	if (meta_.entry_node_id == INVALID_NODE_ID || meta_.max_level < 0)
+	  {
+	    exhausted_ = true;
+	    initialized_ = true;
+	    return NO_ERROR;
+	  }
+
+	/* Greedy descent from max_level down to level 1 */
+	node_id_t cur_id = meta_.entry_node_id;
+	cached_node_ptr cur_l0 = load_node (thread_p, 0, cur_id, err);
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+	if (cur_l0 == nullptr)
+	  {
+	    exhausted_ = true;
+	    initialized_ = true;
+	    return NO_ERROR;
+	  }
+	float cur_dist = eval_dist_to_query (*cur_l0);
+
+	for (int16_t lv = meta_.max_level; lv >= 1; --lv)
+	  {
+	    bool improved = true;
+	    while (improved)
+	      {
+		improved = false;
+		cached_node_ptr lv_node = load_node (thread_p, lv, cur_id, err);
+		if (err != NO_ERROR)
+		  {
+		    return err;
+		  }
+		if (lv_node == nullptr)
+		  {
+		    break;
+		  }
+		for (node_id_t nb_id : lv_node->neighbors)
+		  {
+		    cached_node_ptr nb_l0 = load_node (thread_p, 0, nb_id, err);
+		    if (err != NO_ERROR)
+		      {
+			return err;
+		      }
+		    if (nb_l0 == nullptr)
+		      {
+			continue;
+		      }
+		    float d = eval_dist_to_query (*nb_l0);
+		    if (d < cur_dist)
+		      {
+			cur_dist = d;
+			cur_id = nb_id;
+			cur_l0 = std::move (nb_l0);
+			improved = true;
+		      }
+		  }
+	      }
+	  }
+
+	/* Seed level 0 stateful priority queue */
+	visited_.insert (cur_id);
+	visited_count_ = 1;
+	hnsw_candidate seed { cur_dist, cur_id, cur_l0->row_oid };
+	frontier_.push (seed);
+	beam_w_.push (seed);
+	if (!cur_l0->is_deleted && (delta_ == nullptr || !delta_->is_deleted (store_->index_id (), cur_id)))
+	  {
+	    ready_heap_.push (seed);
+	  }
+
+	initialized_ = true;
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int hnsw_iter_state::advance (cubthread::entry *thread_p, int32_t batch_size,
+				std::vector<hnsw_candidate> &out_batch) noexcept
+  {
+    if (!initialized_)
+      {
+	return ER_VECTOR_INVALID_VALUE;
+      }
+
+    try
+      {
+	out_batch.clear ();
+	if (exhausted_ || batch_size <= 0)
+	  {
+	    return NO_ERROR;
+	  }
+
+	int err = NO_ERROR;
+	const size_t target_ef = static_cast<size_t> (std::max<int32_t> (batch_size, cur_ef_));
+
+	/* Standard HNSW beam search (Algorithm 2) stopping ONLY when closest frontier node
+	 * is farther than the worst (farthest) node in the current ef-sized beam_w_ max-heap,
+	 * AND we have at least batch_size unemitted ready candidates. */
+	while (!frontier_.empty () && visited_count_ < max_scan_tuples_)
+	  {
+	    if (beam_w_.size () >= target_ef && frontier_.top ().dist > beam_w_.top ().dist
+		&& static_cast<int32_t> (ready_heap_.size ()) >= batch_size)
+	      {
+		break;
+	      }
+
+	    hnsw_candidate cur = frontier_.top ();
+	    frontier_.pop ();
+
+	    cached_node_ptr l0 = load_node (thread_p, 0, cur.node_id, err);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    if (l0 == nullptr)
+	      {
+		continue;
+	      }
+
+	    for (node_id_t nb_id : l0->neighbors)
+	      {
+		if (visited_.find (nb_id) != visited_.end ())
+		  {
+		    continue;
+		  }
+		visited_.insert (nb_id);
+		visited_count_++;
+
+		cached_node_ptr nb_l0 = load_node (thread_p, 0, nb_id, err);
+		if (err != NO_ERROR)
+		  {
+		    return err;
+		  }
+		if (nb_l0 == nullptr)
+		  {
+		    continue;
+		  }
+
+		float d = eval_dist_to_query (*nb_l0);
+		hnsw_candidate nc { d, nb_id, nb_l0->row_oid };
+
+		/* Always keep in frontier & ready_heap so subsequent iterative expansions
+		 * can seamlessly explore wider neighborhoods without restarting HNSW! */
+		frontier_.push (nc);
+		if (beam_w_.size () < target_ef || d < beam_w_.top ().dist)
+		  {
+		    beam_w_.push (nc);
+		    if (beam_w_.size () > target_ef)
+		      {
+			beam_w_.pop ();
+		      }
+		  }
+
+		if (!nb_l0->is_deleted && (delta_ == nullptr || !delta_->is_deleted (store_->index_id (), nb_id)))
+		  {
+		    ready_heap_.push (nc);
+		  }
+
+		if (visited_count_ >= max_scan_tuples_)
+		  {
+		    break;
+		  }
+	      }
+	  }
+
+	out_batch.reserve (static_cast<size_t> (batch_size));
+	while (!ready_heap_.empty () && static_cast<int32_t> (out_batch.size ()) < batch_size)
+	  {
+	    hnsw_candidate c = ready_heap_.top ();
+	    ready_heap_.pop ();
+	    if (emitted_.insert (c.node_id).second)
+	      {
+		out_batch.push_back (c);
+	      }
+	  }
+
+	/* Double ef for subsequent iterative calls if caller needs more rows after WHERE filter */
+	if (cur_ef_ < max_scan_tuples_)
+	  {
+	    cur_ef_ = std::min<int32_t> (max_scan_tuples_, cur_ef_ * 2);
+	  }
+
+	if (ready_heap_.empty () && (frontier_.empty () || visited_count_ >= max_scan_tuples_))
+	  {
+	    exhausted_ = true;
+	  }
+
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	out_batch.clear ();
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  /* ==================== HnswEngine ==================== */
+
+  int HnswEngine::insert_node (cubthread::entry *thread_p,
+			       IVectorIndexStore &store,
+			       VectorGraphCache *cache,
+			       TxVectorDelta *delta,
+			       const vec_oid &row_oid,
+			       const float *fp32_vec,
+			       uint16_t dim,
+			       node_id_t *out_node_id) noexcept
+  {
+    if (!validate_fp32_elements (fp32_vec, dim))
+      {
+	return ER_VECTOR_INVALID_VALUE;
+      }
+
+    try
+      {
+	int err = NO_ERROR;
+	vector_index_meta meta;
+	if (!fetch_meta_through_layers (thread_p, &store, cache, delta, meta, err))
+	  {
+	    return err;
+	  }
+	if (meta.dim != dim)
+	  {
+	    return ER_VECTOR_DIMENSION_MISMATCH;
+	  }
+
+	node_id_t new_id = INVALID_NODE_ID;
+	err = store.allocate_node_id (thread_p, new_id);
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+
+	const int16_t new_level = sample_hnsw_level (meta.m, static_cast<uint64_t> (new_id));
+	const uint64_t idx_id = store.index_id ();
+
+	hnsw_node_record new_l0;
+	new_l0.node_id = new_id;
+	new_l0.level = 0;
+	new_l0.row_oid = row_oid;
+	new_l0.is_deleted = false;
+	encode_node_vector (meta.quantization, fp32_vec, dim, new_l0);
+
+	/* First node in an empty HNSW index */
+	if (meta.entry_node_id == INVALID_NODE_ID || meta.max_level < 0)
+	  {
+	    for (int16_t lv = 0; lv <= new_level; ++lv)
+	      {
+		hnsw_node_record rec;
+		if (lv == 0)
+		  {
+		    rec = new_l0;
+		  }
+		else
+		  {
+		    rec.node_id = new_id;
+		    rec.level = lv;
+		    rec.row_oid = row_oid;
+		    rec.is_deleted = false;
+		  }
+		err = store.upsert_node (thread_p, rec);
+		if (err != NO_ERROR)
+		  {
+		    return err;
+		  }
+		if (delta != nullptr)
+		  {
+		    delta->record_node (idx_id, rec);
+		  }
+	      }
+
+	    meta.entry_node_id = new_id;
+	    meta.max_level = new_level;
+	    meta.version_epoch += 1;
+	    err = store.update_meta (thread_p, meta);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    if (delta != nullptr)
+	      {
+		delta->record_meta (meta);
+	      }
+	    if (out_node_id != nullptr)
+	      {
+		*out_node_id = new_id;
+	      }
+	    return NO_ERROR;
+	  }
+
+	/* Greedy descent from meta.max_level down to new_level + 1 */
+	node_id_t ep_id = meta.entry_node_id;
+	cached_node_ptr ep_l0 = fetch_node_through_layers (thread_p, &store, cache, delta, 0, ep_id, err);
+	if (err != NO_ERROR || ep_l0 == nullptr)
+	  {
+	    return (err != NO_ERROR) ? err : ER_FAILED;
+	  }
+	float ep_dist = eval_node_pair_dist (meta.metric, meta.quantization, dim, new_l0, *ep_l0);
+
+	for (int16_t lv = meta.max_level; lv > new_level; --lv)
+	  {
+	    bool improved = true;
+	    while (improved)
+	      {
+		improved = false;
+		cached_node_ptr lv_node = fetch_node_through_layers (thread_p, &store, cache, delta, lv, ep_id, err);
+		if (err != NO_ERROR)
+		  {
+		    return err;
+		  }
+		if (lv_node == nullptr)
+		  {
+		    break;
+		  }
+		for (node_id_t nb_id : lv_node->neighbors)
+		  {
+		    cached_node_ptr nb_l0 = fetch_node_through_layers (thread_p, &store, cache, delta, 0, nb_id, err);
+		    if (err != NO_ERROR)
+		      {
+			return err;
+		      }
+		    if (nb_l0 == nullptr)
+		      {
+			continue;
+		      }
+		    float d = eval_node_pair_dist (meta.metric, meta.quantization, dim, new_l0, *nb_l0);
+		    if (d < ep_dist)
+		      {
+			ep_dist = d;
+			ep_id = nb_id;
+			ep_l0 = std::move (nb_l0);
+			improved = true;
+		      }
+		  }
+	      }
+	  }
+
+	/* Search and connect on layers min(new_level, meta.max_level) down to 0 */
+	std::vector<hnsw_node_record> new_node_levels (static_cast<size_t> (new_level) + 1);
+	for (int16_t lv = 0; lv <= new_level; ++lv)
+	  {
+	    if (lv == 0)
+	      {
+		new_node_levels[0] = new_l0;
+	      }
+	    else
+	      {
+		new_node_levels[static_cast<size_t> (lv)].node_id = new_id;
+		new_node_levels[static_cast<size_t> (lv)].level = lv;
+		new_node_levels[static_cast<size_t> (lv)].row_oid = row_oid;
+		new_node_levels[static_cast<size_t> (lv)].is_deleted = false;
+	      }
+	  }
+
+	/* Collect all neighbor updates across levels so we apply them in canonical ascending node_id order */
+	struct pending_edge_update
+	{
+	  int16_t level;
+	  node_id_t target_id;
+	};
+	std::vector<pending_edge_update> reverse_updates;
+
+	const int16_t top_connect_lv = std::min<int16_t> (new_level, meta.max_level);
+	for (int16_t lv = top_connect_lv; lv >= 0; --lv)
+	  {
+	    std::unordered_set<node_id_t> visited;
+	    std::priority_queue<hnsw_candidate, std::vector<hnsw_candidate>, hnsw_min_dist_cmp> cands;
+	    std::priority_queue<hnsw_candidate, std::vector<hnsw_candidate>, hnsw_max_dist_cmp> top_w;
+
+	    visited.insert (ep_id);
+	    cands.push ({ ep_dist, ep_id, ep_l0->row_oid });
+	    top_w.push ({ ep_dist, ep_id, ep_l0->row_oid });
+
+	    while (!cands.empty ())
+	      {
+		hnsw_candidate c = cands.top ();
+		cands.pop ();
+		if (c.dist > top_w.top ().dist && top_w.size () >= meta.ef_construction)
+		  {
+		    break;
+		  }
+		cached_node_ptr c_lv = fetch_node_through_layers (thread_p, &store, cache, delta, lv, c.node_id, err);
+		if (err != NO_ERROR)
+		  {
+		    return err;
+		  }
+		if (c_lv == nullptr)
+		  {
+		    continue;
+		  }
+		for (node_id_t nb_id : c_lv->neighbors)
+		  {
+		    if (!visited.insert (nb_id).second)
+		      {
+			continue;
+		      }
+		    cached_node_ptr nb_l0 = fetch_node_through_layers (thread_p, &store, cache, delta, 0, nb_id, err);
+		    if (err != NO_ERROR)
+		      {
+			return err;
+		      }
+		    if (nb_l0 == nullptr)
+		      {
+			continue;
+		      }
+		    float d = eval_node_pair_dist (meta.metric, meta.quantization, dim, new_l0, *nb_l0);
+		    if (top_w.size () < meta.ef_construction || d < top_w.top ().dist)
+		      {
+			cands.push ({ d, nb_id, nb_l0->row_oid });
+			top_w.push ({ d, nb_id, nb_l0->row_oid });
+			if (top_w.size () > meta.ef_construction)
+			  {
+			    top_w.pop ();
+			  }
+		      }
+		  }
+	      }
+
+	    std::vector<hnsw_candidate> w_vec;
+	    w_vec.reserve (top_w.size ());
+	    while (!top_w.empty ())
+	      {
+		w_vec.push_back (top_w.top ());
+		top_w.pop ();
+	      }
+
+	    const size_t max_m = (lv == 0) ? static_cast<size_t> (meta.m) * 2 : static_cast<size_t> (meta.m);
+	    std::vector<node_id_t> chosen =
+	      select_neighbors_heuristic (thread_p, &store, cache, delta, meta, w_vec, max_m, err);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    new_node_levels[static_cast<size_t> (lv)].neighbors = chosen;
+
+	    for (node_id_t nb_id : chosen)
+	      {
+		reverse_updates.push_back ({ lv, nb_id });
+	      }
+
+	    /* Best candidate becomes entry point for next lower layer */
+	    if (!w_vec.empty ())
+	      {
+		auto best_it = std::min_element (w_vec.begin (), w_vec.end (),
+		[] (const hnsw_candidate &a, const hnsw_candidate &b) {
+		  return a.dist < b.dist;
+		});
+		ep_id = best_it->node_id;
+		ep_dist = best_it->dist;
+		ep_l0 = fetch_node_through_layers (thread_p, &store, cache, delta, 0, ep_id, err);
+		if (err != NO_ERROR || ep_l0 == nullptr)
+		  {
+		    return (err != NO_ERROR) ? err : ER_FAILED;
+		  }
+	      }
+	  }
+
+	/* Persist all new node levels */
+	for (int16_t lv = 0; lv <= new_level; ++lv)
+	  {
+	    const hnsw_node_record &rec = new_node_levels[static_cast<size_t> (lv)];
+	    err = store.upsert_node (thread_p, rec);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    if (delta != nullptr)
+	      {
+		delta->record_node (idx_id, rec);
+	      }
+	  }
+
+	/* Canonical ascending (level, target_id) ordering before mutating neighbor rows (ADR-VEC-001) */
+	std::sort (reverse_updates.begin (), reverse_updates.end (),
+	[] (const pending_edge_update &a, const pending_edge_update &b) {
+	  if (a.level != b.level)
+	    {
+	      return a.level < b.level;
+	    }
+	  return a.target_id < b.target_id;
+	});
+
+	for (const auto &upd : reverse_updates)
+	  {
+	    cached_node_ptr nb_rec_ptr =
+	      fetch_node_through_layers (thread_p, &store, cache, delta, upd.level, upd.target_id, err);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    if (nb_rec_ptr == nullptr)
+	      {
+		continue;
+	      }
+	    hnsw_node_record nb_rec = *nb_rec_ptr;
+	    if (std::find (nb_rec.neighbors.begin (), nb_rec.neighbors.end (), new_id) != nb_rec.neighbors.end ())
+	      {
+		continue;
+	      }
+	    nb_rec.neighbors.push_back (new_id);
+
+	    const size_t max_m = (upd.level == 0) ? static_cast<size_t> (meta.m) * 2 : static_cast<size_t> (meta.m);
+	    if (nb_rec.neighbors.size () > max_m)
+	      {
+		cached_node_ptr nb_l0 =
+		  fetch_node_through_layers (thread_p, &store, cache, delta, 0, upd.target_id, err);
+		if (err != NO_ERROR)
+		  {
+		    return err;
+		  }
+		if (nb_l0 != nullptr)
+		  {
+		    std::vector<hnsw_candidate> nb_cands;
+		    nb_cands.reserve (nb_rec.neighbors.size ());
+		    for (node_id_t cid : nb_rec.neighbors)
+		      {
+			cached_node_ptr cl0 = (cid == new_id)
+					      ? std::make_shared<hnsw_node_record> (new_l0)
+					      : fetch_node_through_layers (thread_p, &store, cache, delta, 0, cid, err);
+			if (err != NO_ERROR)
+			  {
+			    return err;
+			  }
+			if (cl0 != nullptr)
+			  {
+			    float d = eval_node_pair_dist (meta.metric, meta.quantization, dim, *nb_l0, *cl0);
+			    nb_cands.push_back ({ d, cid, cl0->row_oid });
+			  }
+		      }
+		    nb_rec.neighbors =
+		      select_neighbors_heuristic (thread_p, &store, cache, delta, meta, nb_cands, max_m, err);
+		    if (err != NO_ERROR)
+		      {
+			return err;
+		      }
+		  }
+	      }
+
+	    err = store.upsert_node (thread_p, nb_rec);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    if (delta != nullptr)
+	      {
+		delta->record_node (idx_id, nb_rec);
+	      }
+	  }
+
+	if (new_level > meta.max_level)
+	  {
+	    meta.entry_node_id = new_id;
+	    meta.max_level = new_level;
+	    meta.version_epoch += 1;
+	    err = store.update_meta (thread_p, meta);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    if (delta != nullptr)
+	      {
+		delta->record_meta (meta);
+	      }
+	  }
+
+	if (out_node_id != nullptr)
+	  {
+	    *out_node_id = new_id;
+	  }
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int HnswEngine::delete_by_row_oid (cubthread::entry *thread_p,
+				     IVectorIndexStore &store,
+				     TxVectorDelta *delta,
+				     const vec_oid &row_oid) noexcept
+  {
+    try
+      {
+	node_id_t node_id = INVALID_NODE_ID;
+	int16_t max_lv = 0;
+	bool found = false;
+	int err = store.find_node_by_row_oid (thread_p, row_oid, node_id, max_lv, found);
+	if (err != NO_ERROR || !found)
+	  {
+	    return err;
+	  }
+	err = store.mark_deleted (thread_p, node_id, max_lv);
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+	if (delta != nullptr)
+	  {
+	    delta->record_delete (store.index_id (), node_id, max_lv);
+	  }
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int HnswEngine::bulk_build (cubthread::entry *thread_p,
+			      IVectorIndexStore &store,
+			      VectorGraphCache *cache,
+			      const vector_index_meta &initial_meta,
+			      const std::vector<bulk_vector_item> &items,
+			      int num_threads) noexcept
+  {
+    try
+      {
+	vector_index_meta meta = initial_meta;
+	meta.index_id = store.index_id ();
+	meta.entry_node_id = INVALID_NODE_ID;
+	meta.max_level = -1;
+	meta.next_node_id = 1;
+
+	const size_t n = items.size ();
+	if (n == 0)
+	  {
+	    int err = store.update_meta (thread_p, meta);
+	    if (err == NO_ERROR && cache != nullptr)
+	      {
+		cache->invalidate_index (meta.index_id);
+		cache->put_meta (meta);
+	      }
+	    return err;
+	  }
+
+	/* Validate dimensions and prepare in-memory nodes (0..n-1 mapped to node_id 1..n) */
+	struct mem_node
+	{
+	  hnsw_node_record l0;
+	  int16_t max_lv;
+	  std::vector<std::vector<node_id_t>> links; /* links[lv] */
+	  std::mutex mtx;
+	};
+
+	std::vector<std::unique_ptr<mem_node>> nodes (n);
+	for (size_t i = 0; i < n; ++i)
+	  {
+	    if (items[i].fp32.size () != meta.dim)
+	      {
+		return ER_VECTOR_DIMENSION_MISMATCH;
+	      }
+	    if (!validate_fp32_elements (items[i].fp32.data (), meta.dim))
+	      {
+		return ER_VECTOR_INVALID_VALUE;
+	      }
+	    auto mn = std::make_unique<mem_node> ();
+	    mn->l0.node_id = static_cast<node_id_t> (i + 1);
+	    mn->l0.level = 0;
+	    mn->l0.row_oid = items[i].row_oid;
+	    mn->l0.is_deleted = false;
+	    encode_node_vector (meta.quantization, items[i].fp32.data (), meta.dim, mn->l0);
+	    mn->max_lv = sample_hnsw_level (meta.m, static_cast<uint64_t> (i + 1));
+	    mn->links.resize (static_cast<size_t> (mn->max_lv) + 1);
+	    nodes[i] = std::move (mn);
+	  }
+
+	/* Seed entry point with node 0 (node_id = 1) */
+	std::mutex ep_mtx;
+	node_id_t global_ep = 1;
+	int16_t global_max_lv = nodes[0]->max_lv;
+
+	auto dist_fn = [&] (size_t idx_a, size_t idx_b) noexcept -> float {
+	  return eval_node_pair_dist (meta.metric, meta.quantization, meta.dim, nodes[idx_a]->l0, nodes[idx_b]->l0);
+	};
+
+	auto select_mem = [&] (const std::vector<std::pair<float, node_id_t>> &cands, size_t max_m) {
+	  if (cands.size () <= max_m)
+	    {
+	      std::vector<node_id_t> out;
+	      out.reserve (cands.size ());
+	      for (const auto &p : cands)
+		{
+		  out.push_back (p.second);
+		}
+	      return out;
+	    }
+	  auto sorted = cands;
+	  std::sort (sorted.begin (), sorted.end ());
+	  std::vector<node_id_t> sel;
+	  std::vector<node_id_t> disc;
+	  sel.reserve (max_m);
+	  for (const auto &c : sorted)
+	    {
+	      if (sel.size () >= max_m)
+		{
+		  break;
+		}
+	      bool good = true;
+	      for (node_id_t sid : sel)
+		{
+		  if (dist_fn (static_cast<size_t> (c.second - 1), static_cast<size_t> (sid - 1)) < c.first)
+		    {
+		      good = false;
+		      break;
+		    }
+		}
+	      if (good)
+		{
+		  sel.push_back (c.second);
+		}
+	      else
+		{
+		  disc.push_back (c.second);
+		}
+	    }
+	  for (size_t i = 0; i < disc.size () && sel.size () < max_m; ++i)
+	    {
+	      sel.push_back (disc[i]);
+	    }
+	  return sel;
+	};
+
+	const size_t serial_seed_end = std::min<size_t> (n, 32);
+	std::atomic<size_t> next_idx { serial_seed_end };
+	int workers = std::max (1, std::min<int> (num_threads, static_cast<int> (n)));
+
+	auto insert_one = [&] (size_t idx) {
+	      const node_id_t cur_id = static_cast<node_id_t> (idx + 1);
+	      const int16_t cur_max_lv = nodes[idx]->max_lv;
+
+	      node_id_t ep = 1;
+	      int16_t top_lv = 0;
+	      {
+		std::lock_guard<std::mutex> lk (ep_mtx);
+		ep = global_ep;
+		top_lv = global_max_lv;
+	      }
+
+	      float ep_dist = dist_fn (idx, static_cast<size_t> (ep - 1));
+	      for (int16_t lv = top_lv; lv > cur_max_lv; --lv)
+		{
+		  bool improved = true;
+		  while (improved)
+		    {
+		      improved = false;
+		      std::vector<node_id_t> nbs;
+		      {
+			std::lock_guard<std::mutex> lk (nodes[static_cast<size_t> (ep - 1)]->mtx);
+			if (lv < static_cast<int16_t> (nodes[static_cast<size_t> (ep - 1)]->links.size ()))
+			  {
+			    nbs = nodes[static_cast<size_t> (ep - 1)]->links[static_cast<size_t> (lv)];
+			  }
+		      }
+		      for (node_id_t nb : nbs)
+			{
+			  float d = dist_fn (idx, static_cast<size_t> (nb - 1));
+			  if (d < ep_dist)
+			    {
+			      ep_dist = d;
+			      ep = nb;
+			      improved = true;
+			    }
+			}
+		    }
+		}
+
+	      const int16_t start_lv = std::min<int16_t> (cur_max_lv, top_lv);
+	      for (int16_t lv = start_lv; lv >= 0; --lv)
+		{
+		  std::unordered_set<node_id_t> visited;
+		  using p_t = std::pair<float, node_id_t>;
+		  std::priority_queue<p_t, std::vector<p_t>, std::greater<p_t>> cands;
+		  std::priority_queue<p_t> top_w;
+
+		  visited.insert (ep);
+		  cands.push ({ ep_dist, ep });
+		  top_w.push ({ ep_dist, ep });
+
+		  while (!cands.empty ())
+		    {
+		      p_t c = cands.top ();
+		      cands.pop ();
+		      if (c.first > top_w.top ().first && top_w.size () >= meta.ef_construction)
+			{
+			  break;
+			}
+		      std::vector<node_id_t> nbs;
+		      {
+			std::lock_guard<std::mutex> lk (nodes[static_cast<size_t> (c.second - 1)]->mtx);
+			if (lv < static_cast<int16_t> (nodes[static_cast<size_t> (c.second - 1)]->links.size ()))
+			  {
+			    nbs = nodes[static_cast<size_t> (c.second - 1)]->links[static_cast<size_t> (lv)];
+			  }
+		      }
+		      for (node_id_t nb : nbs)
+			{
+			  if (!visited.insert (nb).second)
+			    {
+			      continue;
+			    }
+			  float d = dist_fn (idx, static_cast<size_t> (nb - 1));
+			  if (top_w.size () < meta.ef_construction || d < top_w.top ().first)
+			    {
+			      cands.push ({ d, nb });
+			      top_w.push ({ d, nb });
+			      if (top_w.size () > meta.ef_construction)
+				{
+				  top_w.pop ();
+				}
+			    }
+			}
+		    }
+
+		  std::vector<p_t> w_vec;
+		  w_vec.reserve (top_w.size ());
+		  while (!top_w.empty ())
+		    {
+		      w_vec.push_back (top_w.top ());
+		      top_w.pop ();
+		    }
+
+		  const size_t max_m = (lv == 0) ? static_cast<size_t> (meta.m) * 2 : static_cast<size_t> (meta.m);
+		  std::vector<node_id_t> chosen = select_mem (w_vec, max_m);
+		  {
+		    std::lock_guard<std::mutex> lk (nodes[idx]->mtx);
+		    nodes[idx]->links[static_cast<size_t> (lv)] = chosen;
+		  }
+
+		  for (node_id_t nb : chosen)
+		    {
+		      std::lock_guard<std::mutex> lk (nodes[static_cast<size_t> (nb - 1)]->mtx);
+		      auto &nb_links = nodes[static_cast<size_t> (nb - 1)]->links[static_cast<size_t> (lv)];
+		      if (std::find (nb_links.begin (), nb_links.end (), cur_id) == nb_links.end ())
+			{
+			  nb_links.push_back (cur_id);
+			  if (nb_links.size () > max_m)
+			    {
+			      std::vector<p_t> nb_cands;
+			      nb_cands.reserve (nb_links.size ());
+			      for (node_id_t cid : nb_links)
+				{
+				  nb_cands.push_back ({ dist_fn (static_cast<size_t> (nb - 1),
+								 static_cast<size_t> (cid - 1)), cid });
+				}
+			      nb_links = select_mem (nb_cands, max_m);
+			    }
+			}
+		    }
+
+		  if (!w_vec.empty ())
+		    {
+		      auto best_it = std::min_element (w_vec.begin (), w_vec.end ());
+		      ep = best_it->second;
+		      ep_dist = best_it->first;
+		    }
+		}
+
+	      if (cur_max_lv > top_lv)
+		{
+		  std::lock_guard<std::mutex> lk (ep_mtx);
+		  if (cur_max_lv > global_max_lv)
+		    {
+		      global_max_lv = cur_max_lv;
+		      global_ep = cur_id;
+		    }
+		}
+	};
+
+	/* Seed initial connected skeleton serially before launching parallel workers */
+	for (size_t s = 1; s < serial_seed_end; ++s)
+	  {
+	    insert_one (s);
+	  }
+
+	auto worker_fn = [&] () {
+	  while (true)
+	    {
+	      size_t idx = next_idx.fetch_add (1, std::memory_order_relaxed);
+	      if (idx >= n)
+		{
+		  break;
+		}
+	      insert_one (idx);
+	    }
+	};
+
+	if (workers == 1)
+	  {
+	    worker_fn ();
+	  }
+	else
+	  {
+	    std::vector<std::thread> pool;
+	    pool.reserve (static_cast<size_t> (workers));
+	    for (int t = 0; t < workers; ++t)
+	      {
+		pool.emplace_back (worker_fn);
+	      }
+	    for (auto &th : pool)
+	      {
+		th.join ();
+	      }
+	  }
+
+	/* Flatten all levels in sorted (level, node_id) order for sequential B+Tree bulk insert */
+	std::vector<hnsw_node_record> flat;
+	flat.reserve (n + n / 8);
+	for (int16_t lv = 0; lv <= global_max_lv; ++lv)
+	  {
+	    for (size_t i = 0; i < n; ++i)
+	      {
+		if (nodes[i]->max_lv < lv)
+		  {
+		    continue;
+		  }
+		hnsw_node_record rec;
+		if (lv == 0)
+		  {
+		    rec = std::move (nodes[i]->l0);
+		  }
+		else
+		  {
+		    rec.node_id = static_cast<node_id_t> (i + 1);
+		    rec.level = lv;
+		    rec.row_oid = nodes[i]->l0.row_oid;
+		    rec.is_deleted = false;
+		  }
+		rec.neighbors = std::move (nodes[i]->links[static_cast<size_t> (lv)]);
+		flat.push_back (std::move (rec));
+	      }
+	  }
+
+	int err = store.bulk_upsert_nodes (thread_p, flat);
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+
+	meta.entry_node_id = global_ep;
+	meta.max_level = global_max_lv;
+	meta.next_node_id = static_cast<node_id_t> (n + 1);
+	meta.version_epoch += 1;
+	err = store.update_meta (thread_p, meta);
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+
+	if (cache != nullptr)
+	  {
+	    cache->invalidate_index (meta.index_id);
+	    cache->put_meta (meta);
+	    /* Warm cache with upper levels + level 0 up to cache capacity */
+	    for (const auto &rec : flat)
+	      {
+		cache->put_node (meta.index_id, rec);
+	      }
+	  }
+
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int HnswEngine::search_top_k (cubthread::entry *thread_p,
+				IVectorIndexStore &store,
+				VectorGraphCache *cache,
+				const TxVectorDelta *delta,
+				const float *query_fp32,
+				uint16_t dim,
+				int32_t k,
+				int32_t ef_search,
+				int32_t max_scan_tuples,
+				const fp32_loader_fn &filter_and_load_fp32,
+				std::vector<std::pair<double, vec_oid>> &out_results) noexcept
+  {
+    try
+      {
+	out_results.clear ();
+	if (k <= 0)
+	  {
+	    return NO_ERROR;
+	  }
+
+	hnsw_iter_state iter;
+	int err = iter.init (thread_p, &store, cache, delta, query_fp32, dim,
+			     std::max<int32_t> (ef_search, k * 2), max_scan_tuples);
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+
+	const distance_metric metric = iter.meta ().metric;
+	const int32_t oversample_k = (iter.meta ().quantization == static_cast<uint8_t> (elem_type::INT8))
+				     ? std::max<int32_t> (k * 2, k + 8)
+				     : k;
+
+	std::vector<hnsw_candidate> batch;
+	std::vector<float> exact_fp32;
+	std::unordered_set<uint64_t> seen_oids;
+
+	while (!iter.is_exhausted () && static_cast<int32_t> (out_results.size ()) < oversample_k)
+	  {
+	    const int32_t need = std::max<int32_t> (oversample_k - static_cast<int32_t> (out_results.size ()), 16);
+	    err = iter.advance (thread_p, need, batch);
+	    if (err != NO_ERROR)
+	      {
+		out_results.clear ();
+		return err;
+	      }
+	    if (batch.empty ())
+	      {
+		break;
+	      }
+
+	    for (const auto &cand : batch)
+	      {
+		if (!seen_oids.insert (cand.row_oid.pack_u64 ()).second)
+		  {
+		    continue;
+		  }
+
+		if (filter_and_load_fp32)
+		  {
+		    bool visible = false;
+		    exact_fp32.clear ();
+		    err = filter_and_load_fp32 (cand.row_oid, exact_fp32, visible);
+		    if (err != NO_ERROR)
+		      {
+			out_results.clear ();
+			return err;
+		      }
+		    if (!visible)
+		      {
+			continue;
+		      }
+		    double exact_dist = (!exact_fp32.empty () && exact_fp32.size () == dim)
+					? compute_distance_fp32 (metric, exact_fp32.data (), query_fp32, dim)
+					: static_cast<double> (cand.dist);
+		    out_results.emplace_back (exact_dist, cand.row_oid);
+		  }
+		else
+		  {
+		    out_results.emplace_back (static_cast<double> (cand.dist), cand.row_oid);
+		  }
+	      }
+	  }
+
+	/* Final exact sort & truncate to K */
+	std::sort (out_results.begin (), out_results.end (),
+	[] (const std::pair<double, vec_oid> &a, const std::pair<double, vec_oid> &b) {
+	  if (a.first != b.first)
+	    {
+	      return a.first < b.first;
+	    }
+	  return a.second < b.second;
+	});
+	if (static_cast<int32_t> (out_results.size ()) > k)
+	  {
+	    out_results.resize (static_cast<size_t> (k));
+	  }
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	out_results.clear ();
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+} /* namespace cubvector */

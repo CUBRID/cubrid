@@ -2169,6 +2169,8 @@ struct pt_index_info
   SM_INDEX_STATUS index_status;	/* Index status : NORMAL / ONLINE / INVISIBLE */
   int ib_threads;
   int fill_factor;		/* ALTER INDEX ... COMPACT [WITH FILL_FACTOR = n]: target overflow page fill ratio (%) */
+  bool is_vector;		/* CREATE/DROP VECTOR INDEX */
+  PT_NODE *vector_options;	/* linked list of PT_NAME (original=key, resolved=val) for WITH (...) */
 };
 
 /* CREATE USER INFO */

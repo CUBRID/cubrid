@@ -620,6 +620,9 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <number> stats_option
 %type <number> online_parallel
 %type <number> opt_compact_fill_factor
+%type <node> opt_vector_index_with_clause
+%type <node> vector_index_option_list
+%type <node> vector_index_option
 %type <number> comp_op
 %type <number> opt_of_all_some_any
 %type <number> set_op
@@ -1637,6 +1640,14 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> JSON_OBJECTAGG
 %token <cptr> JSON_OBJECT_LEX
 %token <cptr> JSON_PRETTY
+%token <cptr> VECTOR
+%token <cptr> VEC_FROM_TEXT
+%token <cptr> VEC_TO_TEXT
+%token <cptr> VEC_DIM
+%token <cptr> VEC_NORM
+%token <cptr> VEC_L2_DISTANCE
+%token <cptr> VEC_COSINE_DISTANCE
+%token <cptr> VEC_NEG_INNER_PRODUCT
 %token <cptr> JSON_QUOTE
 %token <cptr> JSON_REMOVE
 %token <cptr> JSON_REPLACE
@@ -3212,6 +3223,30 @@ create_stmt
 			$$ = qc;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+	| CREATE VECTOR INDEX identifier ON_ only_class_name index_column_name_list opt_vector_index_with_clause
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_CREATE_INDEX);
+			PT_NODE *ocs = parser_new_node (this_parser, PT_SPEC);
+			if (node && ocs)
+			  {
+			    ocs->info.spec.entity_name = $6;
+			    ocs->info.spec.only_all = PT_ONLY;
+			    ocs->info.spec.meta_class = PT_CLASS;
+			    PARSER_SAVE_ERR_CONTEXT (ocs, @6.buffer_pos)
+
+			    node->info.index.is_vector = true;
+			    node->info.index.indexed_class = ocs;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    node->info.index.column_names = $7;
+			    node->info.index.vector_options = $8;
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
 	| CREATE SERVER dblink_server_name '(' connect_info ')'
 		{{
                         PT_NODE *node = parser_new_node (this_parser, PT_CREATE_SERVER);
@@ -4609,6 +4644,28 @@ drop_stmt
 			    $$ = node;
 			    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 			  }
+		}}
+	| DROP VECTOR INDEX identifier ON_ only_class_name
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_DROP_INDEX);
+			PT_NODE *ocs = parser_new_node (this_parser, PT_SPEC);
+			if (node && ocs)
+			  {
+			    ocs->info.spec.entity_name = $6;
+			    ocs->info.spec.only_all = PT_ONLY;
+			    ocs->info.spec.meta_class = PT_CLASS;
+			    PARSER_SAVE_ERR_CONTEXT (ocs, @6.buffer_pos)
+
+			    node->info.index.is_vector = true;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    node->info.index.indexed_class = ocs;
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
 	| DROP USER identifier
 		{{
@@ -16634,6 +16691,41 @@ reserved_func
                     $$ = parser_make_func_with_arg_count (this_parser, F_JSON_PRETTY, $3, 1, 1);
 		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+        | VEC_FROM_TEXT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_FROM_TEXT, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_TO_TEXT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_TO_TEXT, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_DIM '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_DIM, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_NORM '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_NORM, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_L2_DISTANCE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_L2_DISTANCE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_COSINE_DISTANCE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_COSINE_DISTANCE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_NEG_INNER_PRODUCT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_NEG_INNER_PRODUCT, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
         | JSON_QUOTE '(' expression_list ')'
 		{{
                     $$ = parser_make_func_with_arg_count (this_parser, F_JSON_QUOTE, $3, 1, 1);
@@ -19374,6 +19466,33 @@ primitive_type
 
 			$$ = ctn;
 		}}
+	| VECTOR opt_prec_1
+		{{
+			container_2 ctn;
+			PT_NODE *len = $2;
+			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
+			int bit_prec = DB_MAX_VARBIT_PRECISION;
+			if (len != NULL)
+			  {
+			    int dim = len->info.value.data_value.i;
+			    if (len->type_enum != PT_TYPE_INTEGER || dim < 1 || dim > 16384)
+			      {
+				PT_ERRORmf (this_parser, len, MSGCAT_SET_PARSER_SYNTAX,
+					    MSGCAT_SYNTAX_MAX_BITLEN, 16384);
+			      }
+			    else
+			      {
+				bit_prec = (4 + dim * 4) * 8;
+			      }
+			  }
+			if (dt != NULL)
+			  {
+			    dt->type_enum = PT_TYPE_VARBIT;
+			    dt->info.data_type.precision = bit_prec;
+			  }
+			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_VARBIT), dt);
+			$$ = ctn;
+		}}
 	| OBJECT
 		{{
 			container_2 ctn;
@@ -20100,6 +20219,51 @@ index_with_item_list
 		$$ = $3;
           }
         ;
+
+opt_vector_index_with_clause
+	: /* empty */
+		{{
+			$$ = NULL;
+		}}
+	| WITH '(' vector_index_option_list ')'
+		{{
+			$$ = $3;
+		}}
+	;
+
+vector_index_option_list
+	: vector_index_option
+		{{
+			$$ = $1;
+		}}
+	| vector_index_option_list ',' vector_index_option
+		{{
+			$$ = parser_append_node ($3, $1);
+		}}
+	;
+
+vector_index_option
+	: IdName '=' char_string_literal
+		{{
+			PT_NODE *opt = parser_new_node (this_parser, PT_NAME);
+			if (opt)
+			  {
+			    opt->info.name.original = $1;
+			    opt->info.name.resolved = $3 ? (const char *) $3->info.value.data_value.str->bytes : NULL;
+			  }
+			$$ = opt;
+		}}
+	| IdName '=' UNSIGNED_INTEGER
+		{{
+			PT_NODE *opt = parser_new_node (this_parser, PT_NAME);
+			if (opt)
+			  {
+			    opt->info.name.original = $1;
+			    opt->info.name.resolved = $3;
+			  }
+			$$ = opt;
+		}}
+	;
 
 opt_compact_fill_factor
 	: /* empty */
@@ -20880,6 +21044,14 @@ identifier
 	| JSON_TYPE              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| JSON_UNQUOTE           {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| JSON_VALID             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VECTOR                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_FROM_TEXT          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_TO_TEXT            {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_DIM                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_NORM               {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_L2_DISTANCE        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_COSINE_DISTANCE    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_NEG_INNER_PRODUCT  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KEYS                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KILL                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| LAG                    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}

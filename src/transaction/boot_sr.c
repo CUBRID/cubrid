@@ -108,6 +108,8 @@
 #endif /* CCI_XA */
 #include "domain_rules.h"
 
+#include "vector_graph_cache.hpp"
+#include "vector_index_manager.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -2518,6 +2520,18 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
+  error_code = cubvector::vector_graph_cache_init (static_cast<size_t> (prm_get_bigint_value (PRM_ID_VECTOR_CACHE_SIZE)));
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+
+  error_code = vector_index_manager_init ();
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+
   error_code = catcls_find_and_set_cached_class_oid (thread_p);
   if (error_code != NO_ERROR)
     {
@@ -2770,6 +2784,18 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   /* initialize partitions cache */
   error_code = partition_cache_init (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+
+  error_code = cubvector::vector_graph_cache_init (static_cast<size_t> (prm_get_bigint_value (PRM_ID_VECTOR_CACHE_SIZE)));
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+
+  error_code = vector_index_manager_init ();
   if (error_code != NO_ERROR)
     {
       goto error;
@@ -4025,6 +4051,8 @@ boot_server_all_finalize (THREAD_ENTRY * thread_p, ER_FINAL_CODE is_er_final,
   catcls_finalize_class_oid_to_oid_hash_table (thread_p);
   serial_finalize_cache_pool ();
   partition_cache_finalize (thread_p);
+  vector_index_manager_finalize ();
+  cubvector::vector_graph_cache_finalize ();
 
   // return lock-free transaction and destroy the system.
   thread_return_lock_free_transaction_entries ();

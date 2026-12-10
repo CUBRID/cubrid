@@ -1564,7 +1564,13 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1427 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
 
-1428 Last Error
+1428 Vector dimension must be between %1$d and %2$d.
+1429 Invalid vector literal or non-finite element value.
+1430 Vector dimension mismatch: expected %1$d, got %2$d.
+1431 Invalid vector index option '%1$s': %2$s.
+1432 Direct ordering comparison is not supported for VECTOR type; use a vector distance function.
+
+1433 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

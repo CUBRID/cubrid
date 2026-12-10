@@ -170,6 +170,20 @@ fcode_get_uppercase_name (FUNC_CODE ftype)
       return "JSON_UNQUOTE";
     case F_JSON_VALID:
       return "JSON_VALID";
+    case F_VEC_FROM_TEXT:
+      return "VEC_FROM_TEXT";
+    case F_VEC_TO_TEXT:
+      return "VEC_TO_TEXT";
+    case F_VEC_DIM:
+      return "VEC_DIM";
+    case F_VEC_NORM:
+      return "VEC_NORM";
+    case F_VEC_L2_DISTANCE:
+      return "VEC_L2_DISTANCE";
+    case F_VEC_COSINE_DISTANCE:
+      return "VEC_COSINE_DISTANCE";
+    case F_VEC_NEG_INNER_PRODUCT:
+      return "VEC_NEG_INNER_PRODUCT";
     case F_REGEXP_COUNT:
       return "REGEXP_COUNT";
     case F_REGEXP_INSTR:
@@ -326,6 +340,20 @@ fcode_get_lowercase_name (FUNC_CODE ftype)
       return "json_unquote";
     case F_JSON_VALID:
       return "json_valid";
+    case F_VEC_FROM_TEXT:
+      return "vec_from_text";
+    case F_VEC_TO_TEXT:
+      return "vec_to_text";
+    case F_VEC_DIM:
+      return "vec_dim";
+    case F_VEC_NORM:
+      return "vec_norm";
+    case F_VEC_L2_DISTANCE:
+      return "vec_l2_distance";
+    case F_VEC_COSINE_DISTANCE:
+      return "vec_cosine_distance";
+    case F_VEC_NEG_INNER_PRODUCT:
+      return "vec_neg_inner_product";
     case F_REGEXP_COUNT:
       return "regexp_count";
     case F_REGEXP_INSTR:

@@ -20290,6 +20290,34 @@ pt_evaluate_function_w_args (PARSER_CONTEXT * parser, FUNC_CODE fcode, DB_VALUE 
       error = db_evaluate_json_pretty (result, args, num_args);
       break;
 
+    case F_VEC_FROM_TEXT:
+      error = db_evaluate_vec_from_text (result, args, num_args);
+      break;
+
+    case F_VEC_TO_TEXT:
+      error = db_evaluate_vec_to_text (result, args, num_args);
+      break;
+
+    case F_VEC_DIM:
+      error = db_evaluate_vec_dim (result, args, num_args);
+      break;
+
+    case F_VEC_NORM:
+      error = db_evaluate_vec_norm (result, args, num_args);
+      break;
+
+    case F_VEC_L2_DISTANCE:
+      error = db_evaluate_vec_l2_distance (result, args, num_args);
+      break;
+
+    case F_VEC_COSINE_DISTANCE:
+      error = db_evaluate_vec_cosine_distance (result, args, num_args);
+      break;
+
+    case F_VEC_NEG_INNER_PRODUCT:
+      error = db_evaluate_vec_neg_inner_product (result, args, num_args);
+      break;
+
     case F_JSON_QUOTE:
       error = db_evaluate_json_quote (result, args, num_args);
       break;

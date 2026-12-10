@@ -135,6 +135,18 @@ struct indx_info
   const DOMAIN_KEY_RANGES *key_ranges_compares;
 };				/* index information structure */
 
+typedef struct vector_scan_spec VECTOR_SCAN_SPEC;
+struct vector_scan_spec
+{
+  UINT64 index_id;		/* vector index logical ID */
+  ATTR_ID vec_attr_id;		/* vector column attribute ID on target class */
+  int metric;			/* 0=L2, 1=COSINE, 2=NEG_IP */
+  int ef_search;		/* HNSW ef_search parameter */
+  int top_k;			/* static LIMIT K hint (or 0 to read from limit_regu) */
+  regu_variable_node *query_vec_regu;	/* query vector expression */
+  regu_variable_node *limit_regu;	/* optional dynamic LIMIT K expression */
+};
+
 // TODO - move access specification code here; note - this is supposed to be common to both client and server.
 //        access spec structures are now partly common and partly server/SA only. this requires some redesign &
 //        refactoring

@@ -7490,6 +7490,152 @@ btree_compact_overflow (BTID * btid, int fill_factor, INT64 * keys_compacted, IN
 #endif /* !CS_MODE */
 }
 
+int
+vector_index_build (const OID * class_oid, int attr_id, int dim, int metric, int m, int ef_construction,
+		    int quantization, uint64_t index_id, const char *index_name, const char *meta_table,
+		    const char *graph_table)
+{
+#if defined(CS_MODE)
+  int req_error, status = ER_NET_CLIENT_DATA_RECEIVE;
+  int req_size;
+  char *request = NULL, *ptr = NULL;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  const char *iname = index_name ? index_name : "";
+  const char *mtable = meta_table ? meta_table : "";
+  const char *gtable = graph_table ? graph_table : "";
+
+  req_size = OR_OID_SIZE + OR_INT_SIZE * 7 + OR_INT64_SIZE
+	     + or_packed_string_length (iname, NULL)
+	     + or_packed_string_length (mtable, NULL)
+	     + or_packed_string_length (gtable, NULL) + MAX_ALIGNMENT * 2;
+  request = (char *) malloc (req_size);
+  if (request == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) req_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  ptr = or_pack_oid (request, class_oid);
+  ptr = or_pack_int (ptr, attr_id);
+  ptr = or_pack_int (ptr, dim);
+  ptr = or_pack_int (ptr, metric);
+  ptr = or_pack_int (ptr, m);
+  ptr = or_pack_int (ptr, ef_construction);
+  ptr = or_pack_int (ptr, quantization);
+  ptr = or_pack_int64 (ptr, (INT64) index_id);
+  ptr = or_pack_string (ptr, iname);
+  ptr = or_pack_string (ptr, mtable);
+  ptr = or_pack_string (ptr, gtable);
+
+  req_error = net_client_request (NET_SERVER_VECTOR_INDEX_BUILD, request, (int) (ptr - request), reply,
+				  OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  free (request);
+  if (!req_error)
+    {
+      (void) or_unpack_int (reply, &status);
+    }
+  else
+    {
+      status = req_error;
+    }
+  return status;
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+  int err = xvector_index_build (thread_p, class_oid, attr_id, dim, metric, m, ef_construction, quantization,
+				 index_id, index_name, meta_table, graph_table);
+  exit_server (*thread_p);
+  return err;
+#endif /* !CS_MODE */
+}
+
+int
+vector_index_drop (const char *index_name, uint64_t index_id)
+{
+#if defined(CS_MODE)
+  int req_error, status = ER_NET_CLIENT_DATA_RECEIVE;
+  const char *iname = index_name ? index_name : "";
+  int req_size = OR_INT64_SIZE + or_packed_string_length (iname, NULL) + MAX_ALIGNMENT * 2;
+  char *request = (char *) malloc (req_size);
+  char *ptr = NULL;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (request == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  ptr = or_pack_int64 (request, (INT64) index_id);
+  ptr = or_pack_string (ptr, iname);
+
+  req_error = net_client_request (NET_SERVER_VECTOR_INDEX_DROP, request, (int) (ptr - request), reply,
+				  OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  free (request);
+  if (!req_error)
+    {
+      (void) or_unpack_int (reply, &status);
+    }
+  else
+    {
+      status = req_error;
+    }
+  return status;
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+  int err = xvector_index_drop (thread_p, index_name, index_id);
+  exit_server (*thread_p);
+  return err;
+#endif /* !CS_MODE */
+}
+
+int
+vector_index_lookup (const OID * class_oid, int attr_id, int metric, uint64_t * out_index_id, int *out_dim)
+{
+#if defined(CS_MODE)
+  int req_error, status = ER_NET_CLIENT_DATA_RECEIVE;
+  OR_ALIGNED_BUF (OR_OID_SIZE + OR_INT_SIZE * 2) a_request;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3 + OR_INT64_SIZE) a_reply;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  INT64 idx_id = 0;
+  int dim = 0;
+
+  ptr = or_pack_oid (request, class_oid);
+  ptr = or_pack_int (ptr, attr_id);
+  ptr = or_pack_int (ptr, metric);
+
+  req_error = net_client_request (NET_SERVER_VECTOR_INDEX_LOOKUP, request, (int) (ptr - request), reply,
+				  OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (!req_error)
+    {
+      ptr = or_unpack_int (reply, &status);
+      ptr = or_unpack_int (ptr, &dim);
+      ptr = or_unpack_int64 (ptr, &idx_id);
+      if (out_index_id != NULL)
+	{
+	  *out_index_id = (uint64_t) idx_id;
+	}
+      if (out_dim != NULL)
+	{
+	  *out_dim = dim;
+	}
+    }
+  else
+    {
+      status = req_error;
+    }
+  return status;
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+  int err = xvector_index_lookup (thread_p, class_oid, attr_id, metric, out_index_id, out_dim);
+  exit_server (*thread_p);
+  return err;
+#endif /* !CS_MODE */
+}
+
 /*
  * qfile_get_list_file_page -
  *

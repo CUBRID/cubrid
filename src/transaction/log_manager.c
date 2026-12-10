@@ -103,6 +103,7 @@
 #include "dbtype.h"
 #include "cnv.h"
 #include "flashback.h"
+#include "vector_index_manager.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -3696,6 +3697,8 @@ log_append_savepoint (THREAD_ENTRY * thread_p, const char *savept_name)
 
   LSA_COPY (&tdes->savept_lsa, &tdes->tail_lsa);
 
+  vector_tx_on_savepoint (tran_index, savept_name);
+
   perfmon_inc_stat (thread_p, PSTAT_TRAN_NUM_SAVEPOINTS);
 
   return &tdes->savept_lsa;
@@ -5986,6 +5989,8 @@ log_abort_partial (THREAD_ENTRY * thread_p, const char *savepoint_name, LOG_LSA 
 
   tx_lob_locator_clear (thread_p, tdes, false, savept_lsa);
 
+  vector_tx_on_rollback_savepoint (tdes->tran_index, savepoint_name);
+
   /*
    * The following is done so that if we go over several savepoints, they
    * get undefined and cannot get call by the user any longer.
@@ -6032,10 +6037,12 @@ log_complete (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted,
       /* Transaction did not update any data, thus we do not need to log a commit/abort log record. */
       if (iscommitted == LOG_COMMIT)
 	{
+	  vector_tx_on_commit (tdes->tran_index);
 	  state = TRAN_UNACTIVE_COMMITTED;
 	}
       else
 	{
+	  vector_tx_on_abort (tdes->tran_index);
 	  state = TRAN_UNACTIVE_ABORTED;
 	}
 
@@ -6083,7 +6090,12 @@ log_complete (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted,
 
       if (iscommitted == LOG_COMMIT)
 	{
+	  vector_tx_on_commit (tdes->tran_index);
 	  log_Gl.mvcc_table.reset_transaction_lowest_active (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+	}
+      else
+	{
+	  vector_tx_on_abort (tdes->tran_index);
 	}
 
       if (get_newtrid == LOG_NEED_NEWTRID)
@@ -6370,7 +6382,12 @@ log_complete_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE isco
 
       if (iscommitted == LOG_COMMIT)
 	{
+	  vector_tx_on_commit (tdes->tran_index);
 	  log_Gl.mvcc_table.reset_transaction_lowest_active (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+	}
+      else
+	{
+	  vector_tx_on_abort (tdes->tran_index);
 	}
 
       /* If recovery restart operation, or, if this is a coordinator loose end transaction return this index and

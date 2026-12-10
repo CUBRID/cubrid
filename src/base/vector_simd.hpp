@@ -1,0 +1,78 @@
+/*
+ * Copyright 2008 Search Solution Corporation
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * vector_simd.hpp - Runtime-dispatched SIMD distance kernels & INT8 quantizer
+ */
+
+#ifndef _VECTOR_SIMD_HPP_
+#define _VECTOR_SIMD_HPP_
+
+#include <cstdint>
+
+namespace cubvector
+{
+
+  enum class distance_metric : uint8_t
+  {
+    L2 = 0,
+    COSINE = 1,
+    NEG_INNER_PRODUCT = 2
+  };
+
+  struct simd_ops
+  {
+    float (*l2_sq_fp32) (const float *a, const float *b, uint16_t dim) noexcept;
+    float (*cosine_dist_fp32) (const float *a, const float *b, uint16_t dim) noexcept;
+    float (*neg_ip_fp32) (const float *a, const float *b, uint16_t dim) noexcept;
+    float (*l2_sq_int8) (const int8_t *a, float min_a, float scale_a,
+			 const int8_t *b, float min_b, float scale_b, uint16_t dim) noexcept;
+    float (*cosine_dist_int8) (const int8_t *a, float min_a, float scale_a,
+			       const int8_t *b, float min_b, float scale_b, uint16_t dim) noexcept;
+    float (*neg_ip_int8) (const int8_t *a, float min_a, float scale_a,
+			  const int8_t *b, float min_b, float scale_b, uint16_t dim) noexcept;
+    const char *isa_name;
+  };
+
+  /* Runtime-dispatched best ISA for current CPU. */
+  const simd_ops &get_simd_ops () noexcept;
+
+  /* Explicit scalar reference implementation (for testing / fallback). */
+  const simd_ops &get_scalar_ops () noexcept;
+
+#if defined(__x86_64__) || defined(_M_X64)
+  const simd_ops &get_avx2_ops () noexcept;
+  const simd_ops &get_avx512_ops () noexcept;
+#endif
+
+  /* High-level distance helpers (L2 returns sqrt(l2_sq), Cosine zero-norm returns 1.0). */
+  double compute_distance_fp32 (distance_metric metric, const float *a, const float *b, uint16_t dim) noexcept;
+  double compute_norm_fp32 (const float *a, uint16_t dim) noexcept;
+  float compute_distance_int8 (distance_metric metric,
+			       const int8_t *a, float min_a, float scale_a,
+			       const int8_t *b, float min_b, float scale_b, uint16_t dim) noexcept;
+
+  /* Scalar quantization: maps FP32 vector into signed INT8 [-127, 127] with (min, scale). */
+  void quantize_fp32_to_int8 (const float *src, uint16_t dim,
+			      int8_t *dst, float &out_min, float &out_scale) noexcept;
+  void dequantize_int8_to_fp32 (const int8_t *src, uint16_t dim,
+				float q_min, float q_scale, float *dst) noexcept;
+
+} /* namespace cubvector */
+
+#endif /* _VECTOR_SIMD_HPP_ */

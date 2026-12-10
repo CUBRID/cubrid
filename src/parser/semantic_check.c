@@ -5659,6 +5659,13 @@ pt_find_partition_column_count_func (PT_NODE * func, PT_NODE ** name_node)
     case F_JSON_MERGE_PATCH:
     case F_JSON_OBJECT:
     case F_JSON_PRETTY:
+    case F_VEC_FROM_TEXT:
+    case F_VEC_TO_TEXT:
+    case F_VEC_DIM:
+    case F_VEC_NORM:
+    case F_VEC_L2_DISTANCE:
+    case F_VEC_COSINE_DISTANCE:
+    case F_VEC_NEG_INNER_PRODUCT:
     case F_JSON_QUOTE:
     case F_JSON_REMOVE:
     case F_JSON_REPLACE:
@@ -9101,6 +9108,16 @@ pt_check_create_index (PARSER_CONTEXT * parser, PT_NODE * node)
       if (is_partition == DB_PARTITION_CLASS)
 	{
 	  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INVALID_PARTITION_REQUEST);
+	  return;
+	}
+
+      if (node->info.index.is_vector)
+	{
+	  col = node->info.index.column_names;
+	  if (col == NULL || col->next != NULL)
+	    {
+	      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SYNTAX, MSGCAT_SYNTAX_INVALID_CREATE_INDEX);
+	    }
 	  return;
 	}
 
@@ -18533,6 +18550,13 @@ pt_check_filter_index_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *a
 	case F_JSON_MERGE_PATCH:
 	case F_JSON_OBJECT:
 	case F_JSON_PRETTY:
+	case F_VEC_FROM_TEXT:
+	case F_VEC_TO_TEXT:
+	case F_VEC_DIM:
+	case F_VEC_NORM:
+	case F_VEC_L2_DISTANCE:
+	case F_VEC_COSINE_DISTANCE:
+	case F_VEC_NEG_INNER_PRODUCT:
 	case F_JSON_QUOTE:
 	case F_JSON_REMOVE:
 	case F_JSON_REPLACE:

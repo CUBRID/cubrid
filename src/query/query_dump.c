@@ -485,6 +485,8 @@ qdump_access_method_string (ACCESS_METHOD access)
       return "sequential";
     case ACCESS_METHOD_INDEX:
       return "index";
+    case ACCESS_METHOD_VECTOR:
+      return "vector";
     case ACCESS_METHOD_SEQUENTIAL_RECORD_INFO:
       return "sequential record info";
     case ACCESS_METHOD_SEQUENTIAL_PAGE_SCAN:
@@ -3400,6 +3402,17 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 		  sprintf (spec_name, "table (unknown)");
 		}
 	    }
+	  else if (spec->access == ACCESS_METHOD_VECTOR)
+	    {
+	      if (class_name != NULL)
+		{
+		  sprintf (spec_name, "vector index (%s)", class_name);
+		}
+	      else
+		{
+		  sprintf (spec_name, "vector index (unknown)");
+		}
+	    }
 	  else if (spec->access == ACCESS_METHOD_INDEX)
 	    {
 	      if (heap_get_indexinfo_of_btid (thread_p, &cls_node->cls_oid, &spec->indexptr->btid, NULL, NULL, NULL,
@@ -4094,6 +4107,17 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 	      else
 		{
 		  fprintf (fp, "(table: unknown), ");
+		}
+	    }
+	  else if (spec->access == ACCESS_METHOD_VECTOR)
+	    {
+	      if (class_name != NULL)
+		{
+		  fprintf (fp, "(vector index: %s), ", class_name);
+		}
+	      else
+		{
+		  fprintf (fp, "(vector index: unknown), ");
 		}
 	    }
 	  else if (spec->access == ACCESS_METHOD_INDEX)

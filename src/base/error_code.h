@@ -1834,7 +1834,13 @@
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
 
-#define ER_LAST_ERROR                               -1428
+#define ER_VECTOR_INVALID_DIMENSION                 -1428
+#define ER_VECTOR_INVALID_VALUE                     -1429
+#define ER_VECTOR_DIMENSION_MISMATCH                -1430
+#define ER_VECTOR_INDEX_OPTION_INVALID              -1431
+#define ER_VECTOR_ORDER_NOT_SUPPORTED               -1432
+
+#define ER_LAST_ERROR                               -1433
 
 /*
  * CAUTION!

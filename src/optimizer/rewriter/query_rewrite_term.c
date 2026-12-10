@@ -1368,6 +1368,13 @@ qo_null_eval (PARSER_CONTEXT * parser, PT_NODE * node, QO_NULL_TARGET * target)
 	case F_JSON_DEPTH:
 	case F_JSON_LENGTH:
 	case F_JSON_PRETTY:
+	case F_VEC_FROM_TEXT:
+	case F_VEC_TO_TEXT:
+	case F_VEC_DIM:
+	case F_VEC_NORM:
+	case F_VEC_L2_DISTANCE:
+	case F_VEC_COSINE_DISTANCE:
+	case F_VEC_NEG_INNER_PRODUCT:
 	case F_JSON_QUOTE:
 	case F_JSON_TYPE:
 	case F_JSON_UNQUOTE:

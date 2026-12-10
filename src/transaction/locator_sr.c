@@ -75,6 +75,7 @@
 #include "catalog_class.h"
 #include "es_posix.h"
 #include <optional>
+#include "vector_index_manager.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -7111,6 +7112,12 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	  goto error1;
 	}
 
+      error_code = vector_locator_on_insert (thread_p, &real_class_oid, oid, recdes);
+      if (error_code != NO_ERROR)
+	{
+	  goto error1;
+	}
+
       /* check the foreign key constraints.  Keep this after the index insert above: the check takes no parent row
        * lock, so a parent DELETE must find this child's foreign-key entries. */
       if (has_index && !skip_checking_fk)
@@ -8060,6 +8067,12 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	    }
 	}
 
+      error_code = vector_locator_on_update (thread_p, class_oid, oid, oldrecdes, recdes, att_id, n_att_id);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
       /*
        * for replication,
        * We have to set UPDATE LSA number to the log info.
@@ -8542,6 +8555,15 @@ locator_delete_force_internal (THREAD_ENTRY * thread_p, HFID * hfid, OID * oid, 
 	       * There is an error deleting the index... Quit... The
 	       * transaction must be aborted by the caller
 	       */
+	      goto error;
+	    }
+	}
+
+      if (!OID_ISNULL (&class_oid))
+	{
+	  error_code = vector_locator_on_delete (thread_p, &class_oid, oid);
+	  if (error_code != NO_ERROR)
+	    {
 	      goto error;
 	    }
 	}

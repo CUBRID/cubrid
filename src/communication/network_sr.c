@@ -438,6 +438,18 @@ net_server_init (void)
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sbtree_compact_overflow;
 
+  req_p = &net_Requests[NET_SERVER_VECTOR_INDEX_BUILD];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = svector_index_build;
+
+  req_p = &net_Requests[NET_SERVER_VECTOR_INDEX_DROP];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = svector_index_drop;
+
+  req_p = &net_Requests[NET_SERVER_VECTOR_INDEX_LOOKUP];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = svector_index_lookup;
+
   /* disk */
   req_p = &net_Requests[NET_SERVER_DISK_TOTALPGS];
   req_p->processing_function = sdk_totalpgs;

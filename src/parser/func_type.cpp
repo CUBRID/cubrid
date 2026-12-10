@@ -60,6 +60,46 @@ func_all_signatures sig_ret_int_arg_str =
   {PT_TYPE_INTEGER, {PT_GENERIC_TYPE_STRING}, {}},
 };
 
+func_all_signatures sig_ret_varbit_arg_str =
+{
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_varchar_arg_vec =
+{
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARCHAR, {PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_int_arg_vec =
+{
+  {PT_TYPE_INTEGER, {PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_INTEGER, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_INTEGER, {PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_double_arg_vec =
+{
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_DOUBLE, {PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_double_arg_vec_vec =
+{
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_BIT, PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_BIT, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_BIT, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_DOUBLE, {PT_TYPE_MAYBE, PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_STRING, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_DOUBLE, {PT_TYPE_MAYBE, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_DOUBLE, {PT_TYPE_MAYBE, PT_TYPE_MAYBE}, {}},
+};
+
 func_all_signatures sig_ret_bigint =
 {
   {PT_TYPE_BIGINT, {}, {}},
@@ -483,6 +523,18 @@ get_signatures (FUNC_CODE ft)
       return &sig_ret_string_arg_jdoc;
     case F_JSON_VALID:
       return &sig_ret_int_arg_any;
+    case F_VEC_FROM_TEXT:
+      return &sig_ret_varbit_arg_str;
+    case F_VEC_TO_TEXT:
+      return &sig_ret_varchar_arg_vec;
+    case F_VEC_DIM:
+      return &sig_ret_int_arg_vec;
+    case F_VEC_NORM:
+      return &sig_ret_double_arg_vec;
+    case F_VEC_L2_DISTANCE:
+    case F_VEC_COSINE_DISTANCE:
+    case F_VEC_NEG_INNER_PRODUCT:
+      return &sig_ret_double_arg_vec_vec;
     case PT_FIRST_VALUE:
     case PT_LAST_VALUE:
       return &sig_ret_type0_arg_scalar;
@@ -2970,6 +3022,13 @@ pt_is_function_new_type_checking (FUNC_CODE fcode)
     case F_JSON_TYPE:
     case F_JSON_UNQUOTE:
     case F_JSON_VALID:
+    case F_VEC_FROM_TEXT:
+    case F_VEC_TO_TEXT:
+    case F_VEC_DIM:
+    case F_VEC_NORM:
+    case F_VEC_L2_DISTANCE:
+    case F_VEC_COSINE_DISTANCE:
+    case F_VEC_NEG_INNER_PRODUCT:
     // REGEXP functions are migrated to new checking function
     case F_REGEXP_COUNT:
     case F_REGEXP_INSTR:

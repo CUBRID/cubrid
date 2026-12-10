@@ -5854,6 +5854,34 @@ qdata_evaluate_function (THREAD_ENTRY * thread_p, regu_variable_node * function_
       return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
 						       db_evaluate_json_pretty);
 
+    case F_VEC_FROM_TEXT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_from_text);
+
+    case F_VEC_TO_TEXT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_to_text);
+
+    case F_VEC_DIM:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_dim);
+
+    case F_VEC_NORM:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_norm);
+
+    case F_VEC_L2_DISTANCE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_l2_distance);
+
+    case F_VEC_COSINE_DISTANCE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_cosine_distance);
+
+    case F_VEC_NEG_INNER_PRODUCT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_neg_inner_product);
+
     case F_JSON_QUOTE:
       return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
 						       db_evaluate_json_quote);

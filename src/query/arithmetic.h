@@ -89,6 +89,13 @@ extern int db_evaluate_json_merge_preserve (DB_VALUE * result, DB_VALUE * const 
 extern int db_evaluate_json_merge_patch (DB_VALUE * result, DB_VALUE * const *arg, int const num_args);
 extern int db_evaluate_json_object (DB_VALUE * result, DB_VALUE * const *arg, int const num_args);
 extern int db_evaluate_json_pretty (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_vec_from_text (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_vec_to_text (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_vec_dim (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_vec_norm (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_vec_l2_distance (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_vec_cosine_distance (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_vec_neg_inner_product (DB_VALUE * result, DB_VALUE * const *args, int num_args);
 extern int db_evaluate_json_quote (DB_VALUE * result, DB_VALUE * const *args, int num_args);
 extern int db_evaluate_json_remove (DB_VALUE * result, DB_VALUE * const *arg, int const num_args);
 extern int db_evaluate_json_replace (DB_VALUE * result, DB_VALUE * const *arg, const int num_args);

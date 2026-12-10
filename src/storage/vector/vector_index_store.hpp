@@ -1,0 +1,168 @@
+/*
+ * Copyright 2008 Search Solution Corporation
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * vector_index_store.hpp - Abstract persistence interface (IVectorIndexStore)
+ *
+ * Clean separation between HNSW/IVF algorithms and storage backends:
+ *   v1 = AuxTableVectorStore (hidden CUBRID auxiliary tables: WAL/MVCC/HA automatic)
+ *   v2 = DirectPageVectorStore (reserved for future dedicated FILE_VECTOR pages)
+ */
+
+#ifndef _VECTOR_INDEX_STORE_HPP_
+#define _VECTOR_INDEX_STORE_HPP_
+
+#include "vector_simd.hpp"
+#include "vector_type.hpp"
+
+#include <cstdint>
+#include <vector>
+
+namespace cubthread
+{
+  class entry;
+}
+
+namespace cubvector
+{
+
+  using node_id_t = int64_t;
+  constexpr node_id_t INVALID_NODE_ID = -1;
+
+  constexpr uint8_t VECTOR_STORAGE_VER_AUX_TABLE = 1;
+  constexpr uint8_t VECTOR_STORAGE_VER_DIRECT_PAGE = 2;
+
+  /* Compact 8-byte OID value (matches CUBRID OID layout: volid(2) + pageid(4) + slotid(2)). */
+  struct vec_oid
+  {
+    int32_t pageid = -1;
+    int16_t slotid = -1;
+    int16_t volid = -1;
+
+    bool is_null () const noexcept
+    {
+      return pageid < 0 || slotid < 0 || volid < 0;
+    }
+
+    bool operator== (const vec_oid &o) const noexcept
+    {
+      return pageid == o.pageid && slotid == o.slotid && volid == o.volid;
+    }
+
+    bool operator!= (const vec_oid &o) const noexcept
+    {
+      return ! (*this == o);
+    }
+
+    bool operator< (const vec_oid &o) const noexcept
+    {
+      if (volid != o.volid)
+	{
+	  return volid < o.volid;
+	}
+      if (pageid != o.pageid)
+	{
+	  return pageid < o.pageid;
+	}
+      return slotid < o.slotid;
+    }
+
+    uint64_t pack_u64 () const noexcept
+    {
+      return (static_cast<uint64_t> (static_cast<uint16_t> (volid)) << 48)
+	     | (static_cast<uint64_t> (static_cast<uint32_t> (pageid)) << 16)
+	     | static_cast<uint64_t> (static_cast<uint16_t> (slotid));
+    }
+
+    static vec_oid unpack_u64 (uint64_t v) noexcept
+    {
+      vec_oid o;
+      o.volid = static_cast<int16_t> ((v >> 48) & 0xFFFFu);
+      o.pageid = static_cast<int32_t> ((v >> 16) & 0xFFFFFFFFu);
+      o.slotid = static_cast<int16_t> (v & 0xFFFFu);
+      return o;
+    }
+  };
+
+  struct vector_index_meta
+  {
+    uint64_t index_id = 0;         /* Packed index OID or logical ID */
+    node_id_t entry_node_id = INVALID_NODE_ID;
+    int16_t max_level = -1;
+    node_id_t next_node_id = 1;
+    uint16_t dim = 0;
+    distance_metric metric = distance_metric::COSINE;
+    uint16_t m = 16;
+    uint16_t ef_construction = 64;
+    uint8_t quantization = static_cast<uint8_t> (elem_type::INT8);
+    uint8_t storage_version = VECTOR_STORAGE_VER_AUX_TABLE;
+    uint64_t version_epoch = 1;
+  };
+
+  struct hnsw_node_record
+  {
+    node_id_t node_id = INVALID_NODE_ID;
+    int16_t level = 0;
+    vec_oid row_oid;
+    bool is_deleted = false;
+    float q_min = 0.0f;
+    float q_scale = 0.0f;
+    /* Stored ONLY on level 0 (empty on level >= 1 to eliminate duplication).
+     * When quantization == INT8, holds dim int8 bytes; when FP32, holds 4*dim float bytes. */
+    std::vector<uint8_t> vec_bytes;
+    std::vector<node_id_t> neighbors;
+
+    size_t approx_memory_bytes () const noexcept
+    {
+      return sizeof (hnsw_node_record) + vec_bytes.capacity () + neighbors.capacity () * sizeof (node_id_t);
+    }
+  };
+
+  /* Abstract storage backend interface (ADR-VEC-001).
+   * All methods return NO_ERROR (0) or negative CUBRID ER_* error code; never throw. */
+  class IVectorIndexStore
+  {
+  public:
+    virtual ~IVectorIndexStore () = default;
+
+    virtual uint64_t index_id () const noexcept = 0;
+
+    virtual int read_meta (cubthread::entry *thread_p, vector_index_meta &out_meta) noexcept = 0;
+    virtual int update_meta (cubthread::entry *thread_p, const vector_index_meta &meta) noexcept = 0;
+    virtual int allocate_node_id (cubthread::entry *thread_p, node_id_t &out_node_id) noexcept = 0;
+
+    virtual int read_node (cubthread::entry *thread_p, int16_t level, node_id_t id,
+			   hnsw_node_record &out_node, bool &out_found) noexcept = 0;
+    virtual int read_nodes_batch (cubthread::entry *thread_p, int16_t level,
+				  const std::vector<node_id_t> &ids,
+				  std::vector<hnsw_node_record> &out_nodes) noexcept = 0;
+    virtual int upsert_node (cubthread::entry *thread_p, const hnsw_node_record &node) noexcept = 0;
+
+    /* Batch upsert in canonical (level, node_id) order for parallel bulk build. */
+    virtual int bulk_upsert_nodes (cubthread::entry *thread_p,
+				   const std::vector<hnsw_node_record> &nodes) noexcept = 0;
+
+    virtual int find_node_by_row_oid (cubthread::entry *thread_p, const vec_oid &row_oid,
+				      node_id_t &out_node_id, int16_t &out_max_level,
+				      bool &out_found) noexcept = 0;
+    virtual int mark_deleted (cubthread::entry *thread_p, node_id_t node_id, int16_t max_level) noexcept = 0;
+  };
+
+} /* namespace cubvector */
+
+#endif /* _VECTOR_INDEX_STORE_HPP_ */

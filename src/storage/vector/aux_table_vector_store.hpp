@@ -1,0 +1,141 @@
+/*
+ * Copyright 2008 Search Solution Corporation
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * aux_table_vector_store.hpp - v1 IVectorIndexStore backed by CUBRID auxiliary tables
+ *
+ * Auxiliary table schemas (created with parent table TDE inheritance):
+ *   __cub_vec_<id>_meta  (id INT PRIMARY KEY, meta_blob VARBIT)
+ *   __cub_vec_<id>_graph (node_key BIGINT PRIMARY KEY, row_oid_u64 BIGINT UNIQUE, node_blob VARBIT)
+ *
+ * Because all mutations flow through CUBRID's native heap/B-tree/locator layer,
+ * WAL crash recovery, MVCC, TDE encryption, HA applylogdb, backup/restore, and
+ * unloaddb/loaddb work automatically without any new disk format or recovery index.
+ */
+
+#ifndef _AUX_TABLE_VECTOR_STORE_HPP_
+#define _AUX_TABLE_VECTOR_STORE_HPP_
+
+#if !defined (SERVER_MODE) && !defined (SA_MODE)
+#error Belongs to server module
+#endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
+
+#include "oid.h"
+#include "storage_common.h"
+#include "vector_index_store.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace cubvector
+{
+
+  struct aux_table_handles
+  {
+    uint64_t index_id = 0;
+
+    OID meta_cls_oid = OID_INITIALIZER;
+    HFID meta_hfid = HFID_INITIALIZER;
+    BTID meta_pk_btid = BTID_INITIALIZER;
+    ATTR_ID meta_id_attr = 0;
+    ATTR_ID meta_blob_attr = 1;
+
+    OID graph_cls_oid = OID_INITIALIZER;
+    HFID graph_hfid = HFID_INITIALIZER;
+    BTID graph_pk_btid = BTID_INITIALIZER;
+    BTID graph_rowoid_btid = BTID_INITIALIZER;
+    ATTR_ID graph_key_attr = 0;
+    ATTR_ID graph_rowoid_attr = 1;
+    ATTR_ID graph_blob_attr = 2;
+  };
+
+  class AuxTableVectorStore final : public IVectorIndexStore
+  {
+  public:
+    explicit AuxTableVectorStore (const aux_table_handles &handles);
+    ~AuxTableVectorStore () override = default;
+
+    uint64_t index_id () const noexcept override
+    {
+      return handles_.index_id;
+    }
+
+    const aux_table_handles &handles () const noexcept
+    {
+      return handles_;
+    }
+
+    int read_meta (cubthread::entry *thread_p, vector_index_meta &out_meta) noexcept override;
+    int update_meta (cubthread::entry *thread_p, const vector_index_meta &meta) noexcept override;
+    int allocate_node_id (cubthread::entry *thread_p, node_id_t &out_node_id) noexcept override;
+
+    int read_node (cubthread::entry *thread_p, int16_t level, node_id_t id,
+		   hnsw_node_record &out_node, bool &out_found) noexcept override;
+    int read_nodes_batch (cubthread::entry *thread_p, int16_t level,
+			  const std::vector<node_id_t> &ids,
+			  std::vector<hnsw_node_record> &out_nodes) noexcept override;
+    int upsert_node (cubthread::entry *thread_p, const hnsw_node_record &node) noexcept override;
+    int bulk_upsert_nodes (cubthread::entry *thread_p,
+			   const std::vector<hnsw_node_record> &nodes) noexcept override;
+
+    int find_node_by_row_oid (cubthread::entry *thread_p, const vec_oid &row_oid,
+			      node_id_t &out_node_id, int16_t &out_max_level,
+			      bool &out_found) noexcept override;
+    int mark_deleted (cubthread::entry *thread_p, node_id_t node_id, int16_t max_level) noexcept override;
+
+    /* Helper for resolving auxiliary table OID/HFID/BTID handles by table name on the server. */
+    static int resolve_handles (cubthread::entry *thread_p, uint64_t index_id,
+				const char *meta_table_name, const char *graph_table_name,
+				aux_table_handles &out_handles) noexcept;
+
+    /* Canonical (level, node_id) 64-bit sort key for graph PK. */
+    static int64_t pack_node_key (int16_t level, node_id_t node_id) noexcept
+    {
+      return (static_cast<int64_t> (level) << 48) | (node_id & 0x0000FFFFFFFFFFFFLL);
+    }
+
+    /* Binary serializers (little-endian, self-describing). */
+    static void serialize_meta (const vector_index_meta &meta, std::vector<uint8_t> &out);
+    static bool deserialize_meta (const uint8_t *data, size_t len, vector_index_meta &out) noexcept;
+    static void serialize_node (const hnsw_node_record &node, int16_t max_level_hint, std::vector<uint8_t> &out);
+    static bool deserialize_node (const uint8_t *data, size_t len, hnsw_node_record &out,
+				  int16_t *out_max_level_hint = nullptr) noexcept;
+
+  private:
+    aux_table_handles handles_;
+    std::atomic<int64_t> next_node_id_{1};
+    std::atomic<bool> next_node_id_inited_{false};
+
+    int upsert_graph_row_internal (cubthread::entry *thread_p, const hnsw_node_record &node,
+				   int16_t max_level_hint, bool clear_row_oid) noexcept;
+  };
+
+  /* Thread-local reentrancy guard so writes into __cub_vec_* auxiliary tables never recurse into user DML hooks. */
+  struct ScopedAuxWriteGuard
+  {
+    bool prev_;
+    ScopedAuxWriteGuard () noexcept;
+    ~ScopedAuxWriteGuard () noexcept;
+    static bool is_active () noexcept;
+  };
+
+} /* namespace cubvector */
+
+#endif /* _AUX_TABLE_VECTOR_STORE_HPP_ */

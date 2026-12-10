@@ -99,6 +99,10 @@ set(BASE_SOURCES
   ${BASE_DIR}/ini_parser.c
   ${BASE_DIR}/intl_support.c
   ${BASE_DIR}/json_builder.cpp
+  ${BASE_DIR}/vector_type.cpp
+  ${BASE_DIR}/vector_simd.cpp
+  ${BASE_DIR}/vector_simd_avx2.cpp
+  ${BASE_DIR}/vector_simd_avx512.cpp
   ${BASE_DIR}/language_support.c
   ${BASE_DIR}/locale_helper.cpp
   ${BASE_DIR}/locale_support.c
@@ -502,6 +506,8 @@ if(UNIX)
   set_source_files_properties(${COMPAT_DIR}/db_json_allocator.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
   set_source_files_properties(${COMPAT_DIR}/db_json_path.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
   set_source_files_properties(${COMPAT_DIR}/db_json_types_internal.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
+  set_source_files_properties(${BASE_DIR}/vector_simd_avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+  set_source_files_properties(${BASE_DIR}/vector_simd_avx512.cpp PROPERTIES COMPILE_FLAGS "-mavx512f -mavx512vl")
 endif(UNIX)
 
 SET_SOURCE_FILES_PROPERTIES(

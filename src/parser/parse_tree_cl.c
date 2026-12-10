@@ -19639,6 +19639,13 @@ pt_function_is_allowed_as_function_index (const PT_NODE * func)
     case F_JSON_TYPE:
     case F_JSON_VALID:
     case F_JSON_PRETTY:
+    case F_VEC_FROM_TEXT:
+    case F_VEC_TO_TEXT:
+    case F_VEC_DIM:
+    case F_VEC_NORM:
+    case F_VEC_L2_DISTANCE:
+    case F_VEC_COSINE_DISTANCE:
+    case F_VEC_NEG_INNER_PRODUCT:
     case F_JSON_QUOTE:
     case F_JSON_UNQUOTE:
       return true;

@@ -109,6 +109,7 @@
 #include <set>
 #include <vector>
 #include "dblink_scan.h"
+#include "scan_vector.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -2590,6 +2591,9 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	case S_VALUES_SCAN:
 	  break;
 	case S_DBLINK_SCAN:
+	  break;
+	case S_VECTOR_SCAN:
+	  scan_vector_clear_runtime (&p->s_id.s.vsid);
 	  break;
 	}
       if (p->s_id.val_list)
@@ -12152,6 +12156,26 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 						   &ACCESS_SPEC_HFID (curr_spec), curr_spec->where_pred,
 						   S_HEAP_PAGE_SCAN, curr_spec->s.cls_node.cache_reserved,
 						   curr_spec->s.cls_node.cls_regu_list_reserved);
+	    if (error_code != NO_ERROR)
+	      {
+		ASSERT_ERROR ();
+		goto exit_on_error;
+	      }
+	    break;
+
+	  case ACCESS_METHOD_VECTOR:
+	    error_code = scan_open_vector_scan (thread_p, s_id, mvcc_select_lock_needed, upddel_target_scan,
+						scan_op_type, fixed, grouped, curr_spec->single_fetch,
+						curr_spec->s_dbval, val_list, vd, curr_spec->vector_spec,
+						&ACCESS_SPEC_CLS_OID (curr_spec), &ACCESS_SPEC_HFID (curr_spec),
+						curr_spec->s.cls_node.cls_regu_list_pred, curr_spec->where_pred,
+						curr_spec->s.cls_node.cls_regu_list_rest,
+						curr_spec->s.cls_node.num_attrs_pred,
+						curr_spec->s.cls_node.attrids_pred,
+						curr_spec->s.cls_node.cache_pred,
+						curr_spec->s.cls_node.num_attrs_rest,
+						curr_spec->s.cls_node.attrids_rest,
+						curr_spec->s.cls_node.cache_rest);
 	    if (error_code != NO_ERROR)
 	      {
 		ASSERT_ERROR ();
