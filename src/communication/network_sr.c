@@ -635,10 +635,12 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_CSS_KILL_TRANSACTION];
   req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = sthread_kill_tran_index;
+  req_p->min_request_size = OR_INT_SIZE * 2;
 
   req_p = &net_Requests[NET_SERVER_CSS_DUMP_CS_STAT];
   req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = sthread_dump_cs_stat;
+  req_p->min_request_size = OR_INT_SIZE;
 
   /* query processing */
   req_p = &net_Requests[NET_SERVER_QPROC_GET_SYS_TIMESTAMP];
@@ -673,15 +675,18 @@ net_server_init (void)
   /* parameter */
   req_p = &net_Requests[NET_SERVER_PRM_SET_PARAMETERS];
   req_p->processing_function = sprm_server_change_parameters;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_PRM_GET_PARAMETERS];
   req_p->processing_function = sprm_server_obtain_parameters;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_PRM_GET_FORCE_PARAMETERS];
   req_p->processing_function = sprm_server_get_force_parameters;
 
   req_p = &net_Requests[NET_SERVER_PRM_DUMP_PARAMETERS];
   req_p->processing_function = sprm_server_dump_parameters;
+  req_p->min_request_size = OR_INT_SIZE * 6;
 
   /* JSP */
   req_p = &net_Requests[NET_SERVER_JSP_GET_SERVER_PORT];
@@ -751,30 +756,38 @@ net_server_init (void)
   /* session state */
   req_p = &net_Requests[NET_SERVER_SES_CHECK_SESSION];
   req_p->processing_function = ssession_find_or_create_session;
+  /* session id and the session key stream */
+  req_p->min_request_size = OR_INT_SIZE * 2 + SERVER_SESSION_KEY_SIZE;
 
   req_p = &net_Requests[NET_SERVER_SES_END_SESSION];
   req_p->processing_function = ssession_end_session;
+  req_p->min_request_size = OR_INT_SIZE * 2;
 
   req_p = &net_Requests[NET_SERVER_SES_SET_ROW_COUNT];
   req_p->processing_function = ssession_set_row_count;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_SES_GET_ROW_COUNT];
   req_p->processing_function = ssession_get_row_count;
 
   req_p = &net_Requests[NET_SERVER_SES_GET_LAST_INSERT_ID];
   req_p->processing_function = ssession_get_last_insert_id;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_SES_RESET_CUR_INSERT_ID];
   req_p->processing_function = ssession_reset_cur_insert_id;
 
   req_p = &net_Requests[NET_SERVER_SES_CREATE_PREPARED_STATEMENT];
   req_p->processing_function = ssession_create_prepared_statement;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_SES_GET_PREPARED_STATEMENT];
   req_p->processing_function = ssession_get_prepared_statement;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_SES_DELETE_PREPARED_STATEMENT];
   req_p->processing_function = ssession_delete_prepared_statement;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_SES_SET_SESSION_VARIABLES];
   req_p->processing_function = ssession_set_session_variables;
@@ -782,6 +795,7 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_SES_GET_SESSION_VARIABLE];
   req_p->processing_function = ssession_get_session_variable;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_SES_DROP_SESSION_VARIABLES];
   req_p->processing_function = ssession_drop_session_variables;
@@ -790,6 +804,7 @@ net_server_init (void)
   /* ip control */
   req_p = &net_Requests[NET_SERVER_ACL_DUMP];
   req_p->processing_function = sacl_dump;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_ACL_RELOAD];
   req_p->processing_function = sacl_reload;
@@ -893,6 +908,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_AU_DOES_ACTIVE_USER_EXIST];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slogtb_does_active_user_exist;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_VACUUM_DUMP];
   req_p->processing_function = svacuum_dump;
