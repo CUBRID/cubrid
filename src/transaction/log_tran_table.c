@@ -56,6 +56,7 @@
 #include "system_parameter.h"
 #include "xserver_interface.h"
 #include "file_manager.h"
+#include "perf_monitor.h"
 #include "query_manager.h"
 #include "query_monitoring.hpp"
 #include "partition_sr.h"
@@ -71,6 +72,9 @@
 #include "server_support.h"
 #endif // SERVER_MODE
 #include "string_buffer.hpp"
+#include "oid.h"
+
+#include <atomic>
 #if defined (SA_MODE)
 #include "transaction_cl.h"	/* for interrupt */
 #endif /* defined (SA_MODE) */
@@ -103,7 +107,7 @@
 #endif /* not SERVER_MODE */
 
 static const int LOG_MAX_NUM_CONTIGUOUS_TDES = INT_MAX / sizeof (LOG_TDES);
-static const float LOG_EXPAND_TRANTABLE_RATIO = 1.25;	/* Increase table by 25% */
+static const float LOG_EXPAND_TRANTABLE_RATIO = 0.25;	/* Increase table by 25% */
 static const int LOG_TOPOPS_STACK_INCREMENT = 3;	/* No more than 3 nested top system operations */
 static BOOT_CLIENT_CREDENTIAL log_Client_credential;
 
@@ -244,7 +248,9 @@ logtb_allocate_tdes_area (int num_indices)
   for (i = 0, tran_index = NUM_TOTAL_TRAN_INDICES; i < num_indices; tran_index++, i++)
     {
       tdes = log_Gl.trantable.all_tdes[tran_index] = &area->tdesarea[i];
-      logtb_initialize_tdes (tdes, i);
+      /* the descriptor is named by its transaction index, not by its offset in this area.
+       * The two only coincide for the first area, which starts at index zero. */
+      logtb_initialize_tdes (tdes, tran_index);
     }
 
   return area;
@@ -259,6 +265,11 @@ logtb_allocate_tdes_area (int num_indices)
  *                       (i.e., threads/clients of execution)
  *
  * Note: Expand the transaction table with the number of given indices.
+ *
+ *       The tables other modules index by transaction index grow with it, before the new size is published: qmgr, the
+ *       lock manager (tran_lock_table, TWFG_node), the temporary file cache, the per transaction statistics of perfmon,
+ *       and the MVCC arrays of long transactions. After recovery the table never grows (see the SERVER_MODE check below). The heap CHN cache does not follow; it
+ *       treats an index beyond it as a miss (heap_chnguess_put ()).
  */
 static int
 logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
@@ -273,7 +284,7 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
    * When second time this function invoked during normal processing,
    * just return.
    */
-  total_indices = MAX_NTRANS;
+  total_indices = MAX_NTRAN_INDICES;
   if (log_Gl.rcv_phase == LOG_RESTARTED && total_indices <= NUM_TOTAL_TRAN_INDICES)
     {
       return NO_ERROR;
@@ -349,12 +360,91 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
       goto error;
     }
 
+  /* This has to stay ahead of logtb_set_number_of_total_tran_indices() below. Growing
+   * the lock manager after the transaction table has been published would leave the
+   * transaction table handing out indices the lock manager cannot index, which is the
+   * defect this notification fixes. Failing here leaves it at its old size. */
+  error_code = lock_expand_tran_lock_table (total_indices);
+  if (error_code != NO_ERROR)
+    {
+      /* *INDENT-OFF* */
+      delete [] area->tdesarea;
+      /* *INDENT-ON* */
+      free_and_init (area);
+      goto error;
+    }
+
+  error_code = file_manager_expand_tran_entries (total_indices);
+  if (error_code != NO_ERROR)
+    {
+      /* *INDENT-OFF* */
+      delete [] area->tdesarea;
+      /* *INDENT-ON* */
+      free_and_init (area);
+      goto error;
+    }
+
+  error_code = perfmon_expand_tran_stats (total_indices);
+  if (error_code != NO_ERROR)
+    {
+      /* *INDENT-OFF* */
+      delete [] area->tdesarea;
+      /* *INDENT-ON* */
+      free_and_init (area);
+      goto error;
+    }
+
+  /* The MVCC arrays of long transactions are sized from the transaction table too: the ones the MVCC table shares
+   * and the snapshots of the descriptors that exist. The new descriptors make theirs with the new size. */
+  error_code = log_Gl.mvcc_table.reserve_long_transactions (total_indices);
+  for (i = 0; error_code == NO_ERROR && i < NUM_TOTAL_TRAN_INDICES; i++)
+    {
+      error_code =
+	log_Gl.trantable.all_tdes[i]->mvccinfo.snapshot.m_active_mvccs.reserve_long_transactions (total_indices);
+    }
+  if (error_code != NO_ERROR)
+    {
+      /* *INDENT-OFF* */
+      delete [] area->tdesarea;
+      /* *INDENT-ON* */
+      free_and_init (area);
+      goto error;
+    }
+
   log_Gl.trantable.area = area;
   log_Gl.trantable.hint_free_index = NUM_TOTAL_TRAN_INDICES;
   logtb_set_number_of_total_tran_indices (total_indices);
 
   // make sure MVCC table resizes if necessary
   log_Gl.mvcc_table.alloc_transaction_lowest_active ();
+
+#if !defined (NDEBUG)
+  {
+    /* The modules notified above size tables by transaction index, so they must now
+     * reach the new count. One left behind reads past the end of its own table the
+     * moment one of the new indices is used, and when the memory beyond happens to be
+     * zero it does so silently. A capacity of zero means the check does not apply -
+     * see the getters. qmgr resizes itself and reports nothing yet; it can join the
+     * same way if it ever pays to check it too. */
+    const int lock_capacity = lock_get_tran_index_capacity ();
+    const int file_capacity = file_manager_get_tran_index_capacity ();
+    /* perfmon keeps one more for easier indexing; 0 before perfmon_initialize () */
+    const int perfmon_capacity = pstat_Global.tran_stats == NULL ? 0 : pstat_Global.n_trans - 1;
+    const size_t mvcc_capacity = log_Gl.mvcc_table.get_long_tran_capacity ();
+
+    assert (lock_capacity == 0 || lock_capacity >= NUM_TOTAL_TRAN_INDICES);
+    assert (file_capacity == 0 || file_capacity >= NUM_TOTAL_TRAN_INDICES);
+    assert (perfmon_capacity == 0 || perfmon_capacity >= NUM_TOTAL_TRAN_INDICES);
+    assert (mvcc_capacity == 0 || mvcc_capacity >= (size_t) NUM_TOTAL_TRAN_INDICES);
+    for (i = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
+      {
+	const size_t snapshot_capacity =
+	  log_Gl.trantable.all_tdes[i]->mvccinfo.snapshot.m_active_mvccs.get_long_tran_capacity ();
+
+	assert (snapshot_capacity == 0 || snapshot_capacity >= (size_t) NUM_TOTAL_TRAN_INDICES);
+      }
+  }
+#endif /* !defined (NDEBUG) */
 
   return error_code;
 
@@ -422,9 +512,9 @@ logtb_define_trantable_log_latch (THREAD_ENTRY * thread_p, int num_expected_tran
    *                 table after recovery.
    *
    * Total number of transaction descriptor is set to the value of
-   * MAX_NTRANS
+   * MAX_NTRAN_INDICES
    */
-  num_expected_tran_indices = MAX (num_expected_tran_indices, MAX_NTRANS);
+  num_expected_tran_indices = MAX (num_expected_tran_indices, MAX_NTRAN_INDICES);
 
   num_expected_tran_indices = MAX (num_expected_tran_indices, LOG_SYSTEM_TRAN_INDEX + 1);
 
@@ -948,6 +1038,55 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
 }
 
 /*
+ * logtb_keep_free_indices_after_recovery - make sure the connections find free indices next to the transactions
+ *                                          that recovery restored
+ *
+ * return: NO_ERROR, or an error when the table cannot grow
+ *
+ * Note: Recovery restores the prepared transactions that wait for their decision, and they keep their indices.
+ *       The table holds NUM_PREPARED_TRANS indices for them on top of the connections, but a restart with a lower
+ *       max_prepared_transactions or max_clients than the server had can restore more of them. Recovery grows the
+ *       table only for the transactions it finds, so the restored transactions can leave no index or fewer than
+ *       the connections need, and the restart then fails on its first index (boot_restart_server ()).
+ *       Called once recovery is done and before the server counts as restarted, while the table can still grow.
+ */
+int
+logtb_keep_free_indices_after_recovery (THREAD_ENTRY * thread_p)
+{
+  return logtb_rv_keep_free_indices (thread_p, NUM_NON_SYSTEM_TRANS);
+}
+
+/*
+ * logtb_rv_keep_free_indices - grow the transaction table during recovery, at once, to have a number of free indices
+ *
+ * return: NO_ERROR, or an error when the table cannot grow
+ *
+ *   num_free(in): free indices wanted
+ *
+ * Note: Each growth reallocates every table indexed by transaction index (see logtb_expand_trantable ()), so recovery
+ *       grows the table to the size it knows it needs rather than a quarter at a time: the analysis does it for the
+ *       transactions of the checkpoint record, and logtb_keep_free_indices_after_recovery () for the connections.
+ */
+int
+logtb_rv_keep_free_indices (THREAD_ENTRY * thread_p, int num_free)
+{
+  int num_unassigned;
+  int error_code = NO_ERROR;
+
+  assert (log_Gl.rcv_phase != LOG_RESTARTED);
+
+  TR_TABLE_CS_ENTER (thread_p);
+  num_unassigned = NUM_TOTAL_TRAN_INDICES - NUM_ASSIGNED_TRAN_INDICES;
+  if (num_unassigned < num_free)
+    {
+      error_code = logtb_expand_trantable (thread_p, num_free - num_unassigned);
+    }
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return error_code;
+}
+
+/*
  * logtb_allocate_tran_index - allocate a transaction index for a sequence of
  *                       transactions (thread of execution.. a client)
  *
@@ -1014,7 +1153,11 @@ logtb_allocate_tran_index (THREAD_ENTRY * thread_p, TRANID trid, TRAN_STATE stat
 	}
 #endif /* SERVER_MODE */
 
-      i = (int) (((float) NUM_TOTAL_TRAN_INDICES * LOG_EXPAND_TRANTABLE_RATIO) + 0.5);
+      /* Grow by a quarter, at least one. Each growth reallocates every table indexed by transaction index, so it
+       * does not grow one at a time. Recovery grows the table at once for the transactions of the checkpoint record
+       * and for the connections (logtb_rv_keep_free_indices ()); this is left for the transactions that began after
+       * the checkpoint. */
+      i = MAX (1, (int) (((float) NUM_TOTAL_TRAN_INDICES * LOG_EXPAND_TRANTABLE_RATIO) + 0.5));
       if (logtb_expand_trantable (thread_p, i) != NO_ERROR)
 	{
 	  /* Out of memory or something like that */
@@ -1601,6 +1744,9 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   LSA_SET_NULL (&tdes->commit_abort_lsa);
   tdes->topops.last = -1;
   tdes->gtrid = LOG_2PC_NULL_GTRID;
+  tdes->prepared_slot = LOG_2PC_NO_PREPARED_SLOT;
+  tdes->xa_format_id = -1;
+  tdes->xa_gtrid_length = 0;
   tdes->prepare_time = 0;
   tdes->prepare_restored = false;
   /* tranlist --global reads gtrinfo of other transactions under this lock. Only this transaction sets it, so
@@ -1713,6 +1859,8 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
       tdes->disable_modifications = db_Disable_modifications;
     }
   tdes->has_deadlock_priority = false;
+  tdes->auth_modified = false;
+  tdes->snapshot_auth_epoch = 0;
 
   tdes->num_log_records_written = 0;
 
@@ -1743,6 +1891,9 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->file_order_cache = NULL;
   tdes->client_id = -1;
   tdes->gtrid = LOG_2PC_NULL_GTRID;
+  tdes->prepared_slot = LOG_2PC_NO_PREPARED_SLOT;
+  tdes->xa_format_id = -1;
+  tdes->xa_gtrid_length = 0;
   tdes->gtrinfo.info_length = 0;
   tdes->gtrinfo.info_data = NULL;
   tdes->prepare_time = 0;
@@ -1802,6 +1953,8 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
       tdes->bind_history[i].vals = NULL;
     }
   tdes->has_deadlock_priority = false;
+  tdes->auth_modified = false;
+  tdes->snapshot_auth_epoch = 0;
 
   tdes->num_log_records_written = 0;
 
@@ -4641,6 +4794,8 @@ xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int sr
     {
       build_serial = snapshot->build_serial;
       src->mvccinfo.snapshot.copy_to (*snapshot);
+      /* the authorization epoch of the view goes with the snapshot (logtb_get_auth_epoch_of_view ()) */
+      tdes->snapshot_auth_epoch = src->snapshot_auth_epoch;
       /* a new build for what this transaction has read under its own snapshot, see heap_file_order_cache_get () */
       snapshot->build_serial = build_serial + 1;
       snapshot->pinned = true;
@@ -4966,6 +5121,73 @@ logtb_wait_for_tran_end_on_row (THREAD_ENTRY * thread_p, const LK_STAMP_SEEN * s
   return NO_ERROR;
 }
 
+// *INDENT-OFF*
+/* moves after each commit that changed the authorization catalogs; it starts from the server start time, so that a
+ * client cannot take a restarted server's epoch for one it saw before */
+static std::atomic<INT64> logtb_Auth_epoch {(INT64) time (NULL) << 20};
+// *INDENT-ON*
+
+/*
+ * logtb_get_auth_epoch () - the authorization epoch now
+ */
+static INT64
+logtb_get_auth_epoch (void)
+{
+  return logtb_Auth_epoch.load ();
+}
+
+/*
+ * logtb_mark_auth_modified () - remember that the transaction changed a catalog that privileges are computed from:
+ *				 users, groups, grants, or a procedure's owner (a class's owner comes with the class)
+ */
+void
+logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid)
+{
+  if (oid_check_cached_class_oid (OID_CACHE_USER_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_AUTH_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_CLASSAUTH_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_STORED_PROC_CLASS_ID, class_oid))
+    {
+      LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+      if (tdes != NULL)
+	{
+	  tdes->auth_modified = true;
+	}
+    }
+}
+
+/*
+ * logtb_move_auth_epoch_on_commit () - move the authorization epoch once the commit is visible to new snapshots
+ */
+void
+logtb_move_auth_epoch_on_commit (LOG_TDES * tdes)
+{
+  if (tdes->auth_modified)
+    {
+      logtb_Auth_epoch++;
+      tdes->auth_modified = false;
+    }
+}
+
+/*
+ * logtb_get_auth_epoch_of_view () - the authorization epoch that the transaction's reads see: its snapshot's, or the
+ *				      epoch now while it has none, as a snapshot built later sees more
+ *   own_change(out): whether the transaction itself changed an authorization catalog
+ */
+INT64
+logtb_get_auth_epoch_of_view (THREAD_ENTRY * thread_p, bool * own_change)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes == NULL)
+    {
+      *own_change = true;
+      return 0;
+    }
+  *own_change = tdes->auth_modified;
+  return tdes->mvccinfo.snapshot.valid ? tdes->snapshot_auth_epoch : logtb_get_auth_epoch ();
+}
+
 /*
  * logtb_get_mvcc_snapshot  - get MVCC snapshot
  *
@@ -4995,6 +5217,8 @@ logtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p)
 
   if (!tdes->mvccinfo.snapshot.valid)
     {
+      /* read before the build: the snapshot then sees every authorization change committed up to this epoch */
+      tdes->snapshot_auth_epoch = logtb_get_auth_epoch ();
       log_Gl.mvcc_table.build_mvcc_info (*tdes);
     }
 

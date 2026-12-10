@@ -3268,8 +3268,8 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
     {
       heap_scancache_end_when_scan_will_resume (thread_p, &scan_cache);
       /* Set the last_oid.. and the number of fetched objects */
-      obj = LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj);
-      COPY_OID (last_oid, &obj->oid);
+      /* obj stays at the free slot: lock_notify_isolation_incons () below appends there */
+      COPY_OID (last_oid, &LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj)->oid);
       *nfetched += mobjs->num_objs;
       /*
        * If the guess on the number of objects to fetch was low, reset the
@@ -8062,6 +8062,10 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		  goto error;
 		}
 
+	      /* The stubs of the row's version name chains of the source partition's OOS file, so the move must not
+	       * keep them: finalization keeps a stub only when the destination is the class it was recorded for. */
+	      assert (pending == nullptr || !pending->reuses_stubs_of (real_class_oid));
+
 	      error_code =
 		locator_move_record (thread_p, hfid, class_oid, oid, &real_class_oid, &real_hfid, recdes, scan_cache,
 				     op_type, has_index, force_count, pcontext, mvcc_reev_data, lock_policy,
@@ -10284,11 +10288,13 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
       old_recdes = &copy_recdes;
 
       /* old_recdes is the row's latest version, locked above, so a stub it holds names a chain no committed version
-       * dropped. Only an MVCC update of a row that stays in this heap copies the stubs of the OOS columns it does
-       * not assign: vacuum, not the update, reclaims a chain a later version drops, once no snapshot can read the
-       * versions sharing it (CBRD-27230). */
-      reuse_oos_stubs = (pruning_type == DB_NOT_PARTITIONED_CLASS
-			 && HEAP_UPDATE_IS_MVCC_OP (!mvcc_is_mvcc_disabled_class (&class_oid), force_update_inplace));
+       * dropped. An MVCC update copies the stubs of the OOS columns it does not assign: vacuum, not the update,
+       * reclaims a chain a later version drops, once no snapshot can read the versions sharing it (CBRD-27230).
+       * A stub names a chain of the OOS file of the row's class. heap_oos_finalize_record () keeps it only when the
+       * row goes to attr_info's class. When pruning puts the row in another class, such as another partition, or
+       * attr_info is a partitioned table's root (ODKU), it writes the value to the destination's OOS file instead
+       * (CBRD-28614). */
+      reuse_oos_stubs = HEAP_UPDATE_IS_MVCC_OP (!mvcc_is_mvcc_disabled_class (&class_oid), force_update_inplace);
 
       [[fallthrough]];
 
@@ -15002,8 +15008,8 @@ xlocator_lock_and_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * 
     {
       heap_scancache_end_when_scan_will_resume (thread_p, &scan_cache);
       /* Set the last_oid.. and the number of fetched objects */
-      obj = LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj);
-      COPY_OID (last_oid, &obj->oid);
+      /* obj stays at the free slot: lock_notify_isolation_incons () below appends there */
+      COPY_OID (last_oid, &LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj)->oid);
       *nfetched += mobjs->num_objs;
       /*
        * If the guess on the number of objects to fetch was low, reset the
