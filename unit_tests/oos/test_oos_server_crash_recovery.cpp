@@ -39,13 +39,22 @@
  *      slot, commits, and stops while the vacuum sysop is still unfinished.
  *   2. A second child boots: restart recovery must finish the reclaim, and must not write the removed row back over
  *      the committed row.
+ *
+ * OosServerVacuumRestart: vacuum keeps the wait before it runs an interrupted log block again only in memory
+ * (CBRD-28276).
+ *   1. A child deletes a row with OOS values and holds its heap header, so the OOS file lookup of each vacuum run of
+ *      the delete's log block fails. It stops after two such runs.
+ *   2. A second child boots: vacuum must run the block again and reclaim the row's OOS values.
  */
 
 #include "test_oos_server_common.hpp"
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -641,6 +650,174 @@ namespace
     std::_Exit (0);
   }
 
+  /* OosServerVacuumRestart */
+
+  const int EXIT_STOPPED_WHILE_BLOCK_WAITS = 45;
+  const int EXIT_BLOCK_NOT_INTERRUPTED = 15;
+  const int EXIT_VACUUMED_WHILE_HELD = 27;
+  const int EXIT_RESTART_LEFT_CHAIN = 28;
+
+  struct restart_layout
+  {
+    HFID hfid;
+    OID class_oid;
+    OID heap_oid;
+    OID oos_oids[2];
+    VACUUM_LOG_BLOCKID delete_block;
+  };
+
+  std::string
+  read_server_log (size_t from)
+  {
+    std::ifstream in (er_get_msglog_filename ());
+    std::string text ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char> ());
+    return text.size () >= from ? text.substr (from) : text;
+  }
+
+  /* Interrupted runs of a log block that the vacuum master logged since the server log had from_size bytes. */
+  int
+  interrupted_runs (VACUUM_LOG_BLOCKID block, size_t from_size)
+  {
+    const std::string log = read_server_log (from_size);
+    const std::string line = "Processing log block " + std::to_string (block) + " is interrupted (";
+    int n = 0;
+    for (size_t pos = log.find (line); pos != std::string::npos; pos = log.find (line, pos + line.size ()))
+      {
+	n++;
+      }
+    return n;
+  }
+
+  /* Step 1: delete a row, hold its heap header through two interrupted vacuum runs of the delete's block, and stop. */
+  void
+  stop_while_interrupted_block_waits (int layout_fd)
+  {
+    /* The heap header wait of vacuum fails at once in a debug build, and after 2 seconds in a release build. */
+    if (setenv ("CUBRID_FAULT_INJECTION_IDS", "800000", 1) != 0
+	|| setenv ("CUBRID_PAGE_LATCH_TIMEOUT_IN_MSECS", "2000", 1) != 0 || boot_server () != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+    restart_layout layout {};
+    VFID oos_vfid = VFID_INITIALIZER;
+    if (xlocator_find_class_oid (thread_p, "db_user", &layout.class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST
+	|| xheap_create (thread_p, &layout.hfid, &layout.class_oid, true) != NO_ERROR
+	|| !heap_oos_find_vfid (thread_p, &layout.hfid, &oos_vfid, true) || !commit_current_tran ())
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    /* The row goes to a new page, so that vacuum needs the heap header only for the OOS file lookup. */
+    HEAP_SCANCACHE scan_cache;
+    start_scan_cache (scan_cache, layout.hfid, layout.class_oid);
+    RECDES heap_rec {};
+    if (insert_oos_value (oos_vfid, 'a', layout.oos_oids[0]) != NO_ERROR
+	|| insert_oos_value (oos_vfid, 'b', layout.oos_oids[1]) != NO_ERROR
+	|| build_heap_recdes_with_oos (layout.class_oid, layout.oos_oids[0], layout.oos_oids[1], VALUE_SIZE,
+				       heap_rec) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    VPID home_vpid = VPID_INITIALIZER;
+    PGBUF_WATCHER home_watcher;
+    int err = heap_alloc_new_pages (thread_p, &layout.hfid, 1, &home_vpid, &home_watcher, NULL);
+    HEAP_OPERATION_CONTEXT insert_ctx;
+    if (err == NO_ERROR)
+      {
+	heap_create_insert_context (&insert_ctx, &layout.hfid, &layout.class_oid, &heap_rec, &scan_cache);
+	err = heap_insert_logical (thread_p, &insert_ctx, &home_watcher);
+	layout.heap_oid = insert_ctx.res_oid;
+      }
+    recdes_free_data_area (&heap_rec);
+    if (err != NO_ERROR || !commit_current_tran () || layout.heap_oid.pageid != home_vpid.pageid)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    HEAP_OPERATION_CONTEXT delete_ctx;
+    heap_create_delete_context (&delete_ctx, &layout.hfid, &layout.heap_oid, &layout.class_oid, &scan_cache);
+    if (heap_delete_logical (thread_p, &delete_ctx) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    (void) heap_scancache_end (thread_p, &scan_cache);
+    layout.delete_block = vacuum_get_log_blockid (log_Gl.prior_info.prior_lsa.load ().pageid);
+    if (!commit_current_tran ())
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    const size_t log_start = read_server_log (0).size ();
+    const VPID header_vpid = { layout.hfid.hpgid, layout.hfid.vfid.volid };
+    PGBUF_WATCHER header_watcher;
+    PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &layout.hfid);
+    if (pgbuf_ordered_fix (thread_p, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    /* A transaction must hold no pages when it ends, so OOS inserts, which are no vacuum work, and a log flush move
+     * the log two blocks past the delete. */
+    for (int guard = 0;
+	 vacuum_get_log_blockid (log_Gl.prior_info.prior_lsa.load ().pageid) <= layout.delete_block + 1; guard++)
+      {
+	OID filler_oid = OID_INITIALIZER;
+	if (guard >= 20000 || insert_oos_value (oos_vfid, 'f', filler_oid) != NO_ERROR)
+	  {
+	    std::_Exit (EXIT_SETUP_FAILED);
+	  }
+      }
+    LOG_LSA flush_lsa = log_Gl.prior_info.prev_lsa;
+    logpb_flush_pages (thread_p, &flush_lsa);
+
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (30);
+    while (interrupted_runs (layout.delete_block, log_start) < 2 && std::chrono::steady_clock::now () < deadline)
+      {
+	(void) vacuum_wakeup_master_daemon ();
+	std::this_thread::sleep_for (std::chrono::milliseconds (100));
+      }
+    if (interrupted_runs (layout.delete_block, log_start) < 2)
+      {
+	std::_Exit (EXIT_BLOCK_NOT_INTERRUPTED);
+      }
+    if (oos_unreadable (layout.oos_oids[0]) || oos_unreadable (layout.oos_oids[1]))
+      {
+	std::_Exit (EXIT_VACUUMED_WHILE_HELD);
+      }
+
+    if (write (layout_fd, &layout, sizeof (layout)) != (ssize_t) sizeof (layout))
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    /* The block now waits 2 seconds; stop while it waits and the header is held. */
+    std::_Exit (EXIT_STOPPED_WHILE_BLOCK_WAITS);
+  }
+
+  /* Step 2: restart, then vacuum must run the interrupted block again and reclaim the deleted row's OOS values. */
+  void
+  restart_and_vacuum_waiting_block (const restart_layout &layout_in)
+  {
+    restart_layout layout = layout_in;
+    if (boot_server () != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (30);
+    while ((!oos_unreadable (layout.oos_oids[0]) || !oos_unreadable (layout.oos_oids[1]))
+	   && std::chrono::steady_clock::now () < deadline)
+      {
+	(void) vacuum_wakeup_master_daemon ();
+	std::this_thread::sleep_for (std::chrono::milliseconds (100));
+      }
+    if (!oos_unreadable (layout.oos_oids[0]) || !oos_unreadable (layout.oos_oids[1]))
+      {
+	std::_Exit (EXIT_RESTART_LEFT_CHAIN);
+      }
+
+    (void) xheap_destroy (thread_p, &layout.hfid, &layout.class_oid);
+    shutdown_server ();
+    std::_Exit (0);
+  }
+
   /* Waits for the child at most 50 seconds, so that a hung child fails the case within the ctest timeout. */
   int
   wait_child (pid_t pid)
@@ -742,6 +919,41 @@ TEST (OosServerVacuumCrashRecovery, CrashAfterAnInsertReusedTheSlotDuringTheRecl
   EXPECT_EQ (recovered, 0) << "restart: " << EXIT_BOOT_FAILED << ": boot (recovery) failed; " << EXIT_REUSED_ROW_LOST
 			   << ": the committed row in the reused slot was lost; " << EXIT_RECLAIM_LEFT_CHAIN
 			   << ": the reclaim of the removed row's chains did not finish; 134: abort (assert); -2: hung, killed";
+}
+
+TEST (OosServerVacuumRestart, RestartRunsTheInterruptedBlockAgainAndReclaimsItsChains)
+{
+  int fds[2];
+  ASSERT_EQ (pipe (fds), 0);
+
+  fflush (NULL);
+  pid_t pid = fork ();
+  if (pid == 0)
+    {
+      close (fds[0]);
+      stop_while_interrupted_block_waits (fds[1]);
+    }
+  close (fds[1]);
+  const int stopped = wait_child (pid);
+  restart_layout layout {};
+  const ssize_t got = read (fds[0], &layout, sizeof (layout));
+  close (fds[0]);
+  ASSERT_EQ (stopped, EXIT_STOPPED_WHILE_BLOCK_WAITS)
+      << "the child did not stop while the interrupted block waited (" << EXIT_BOOT_FAILED << ": boot; "
+      << EXIT_SETUP_FAILED << ": setup; " << EXIT_BLOCK_NOT_INTERRUPTED << ": vacuum did not run the delete's block "
+      << "twice; " << EXIT_VACUUMED_WHILE_HELD << ": vacuum reclaimed the OOS values while the header was held)";
+  ASSERT_EQ (got, (ssize_t) sizeof (layout));
+
+  fflush (NULL);
+  pid = fork ();
+  if (pid == 0)
+    {
+      restart_and_vacuum_waiting_block (layout);
+    }
+  const int restarted = wait_child (pid);
+  EXPECT_EQ (restarted, 0) << "restart: " << EXIT_BOOT_FAILED << ": boot (recovery) failed; "
+			   << EXIT_RESTART_LEFT_CHAIN << ": vacuum did not reclaim the deleted row's OOS values; "
+			   << "134: abort (assert); -2: hung, killed";
 }
 
 int

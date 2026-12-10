@@ -1945,11 +1945,14 @@ TEST_F (OosRealVacuumHeaderHeld, FailingHeapCostsOneLookupPerRun)
   EXPECT_EQ (lookups, runs) << "a run of the log block looked up the failing heap's OOS file once per page";
 }
 
-// A failure that comes back at once must not re-run its log block on every vacuum master iteration.
-TEST_F (OosRealVacuumHeaderHeld, ImmediateFailureRerunsAtMostOncePerSecond)
+// A failure that comes back at once must not run its log block again about once a second for as long as it lasts
+// (CBRD-28276). The block waits 1 second after its first interrupted run and twice as long after each further one, so
+// it runs at 0, 1, 3 and 7 seconds and next at 15. The master logs each run here at the error level, because the wait
+// grows each time, and the worker does not log it again.
+TEST_F (OosRealVacuumHeaderHeld, LastingFailureWaitsTwiceAsLongAfterEachRun)
 {
 #if defined (NDEBUG)
-  GTEST_SKIP () << "a real page latch timeout already spaces the runs";
+  GTEST_SKIP () << "a real page latch timeout adds its own wait to each run";
 #endif
   OID heap_oid = OID_INITIALIZER, oos_oid = OID_INITIALIZER;
   insert_row_on_new_page (false, heap_oid, oos_oid);
@@ -1964,43 +1967,101 @@ TEST_F (OosRealVacuumHeaderHeld, ImmediateFailureRerunsAtMostOncePerSecond)
 
   PGBUF_WATCHER header_watcher;
   const bool held = hold_header_and_close_blocks (header_watcher, block);
-  /* The first failure's call stack dump resolves symbols for seconds, so the window starts after the second run. */
-  const bool rerun = held && wait_for_vacuum ([this, block] { return interrupted_runs (block) >= 2; }, 120);
+  const bool failed = held && wait_for_vacuum ([this, block] { return interrupted_runs (block) >= 1; }, 30);
+  /* With one run a second, 10 or 11 runs would start in this window. */
   const int window_s = 10;
-  int runs = -1;
-  if (rerun)
+  if (failed)
     {
-      const int before = interrupted_runs (block);
       std::this_thread::sleep_for (std::chrono::seconds (window_s));
-      runs = interrupted_runs (block) - before;
     }
-  /* A run logs its interruption before the master learns of it, so the next run starts more than the interval after
-   * that line. The first gap counts too. */
-  const long long day_ms = 24 * 60 * 60 * 1000LL;
-  const long long retry_interval_ms = 1000;
   const std::vector<long long> times = interrupted_times_ms (block);
-  long long min_gap_ms = -1;
-  for (size_t i = 1; i < times.size (); i++)
-    {
-      const long long gap_ms = (times[i] - times[i - 1] + day_ms) % day_ms;
-      min_gap_ms = min_gap_ms < 0 ? gap_ms : std::min (min_gap_ms, gap_ms);
-    }
+  const int lookups = deferrals ();
+  const std::string log = server_log ();
   const bool kept = !row_removed (slot_record_type (heap_oid)) && !oos_unreadable (oos_oid);
   release_header (header_watcher);
-  printf ("[CBRD-27933] immediate failure: block %lld interrupted %d times in %d s, %zu runs in all with %lld ms "
-	  "between the closest two\n", (long long) block, runs, window_s, times.size (), min_gap_ms);
+
+  const long long day_ms = 24 * 60 * 60 * 1000LL;
+  std::string gaps;
+  for (size_t i = 1; i < times.size (); i++)
+    {
+      gaps += " " + std::to_string ((times[i] - times[i - 1] + day_ms) % day_ms);
+    }
+  printf ("[CBRD-28276] lasting failure: block %lld interrupted %zu times in %d s after its first run, %d deferred "
+	  "lookups, ms between runs:%s\n", (long long) block, times.size (), window_s, lookups, gaps.c_str ());
   fflush (stdout);
 
   ASSERT_TRUE (held) << "OOS filler failed to close the delete's log block";
-  ASSERT_TRUE (rerun) << "vacuum did not run the delete's log block twice while the header was held";
-  EXPECT_LE (runs, window_s + 1) << "vacuum re-ran an interrupted log block more often than once a second";
-  EXPECT_GE (runs, 1) << "vacuum stopped re-running the interrupted log block";
-  EXPECT_GE (min_gap_ms, retry_interval_ms)
-      << "vacuum re-ran an interrupted log block less than a second after it failed";
+  ASSERT_TRUE (failed) << "vacuum did not run the delete's log block while the header was held";
+  EXPECT_GE (times.size (), 3u) << "vacuum stopped running the interrupted log block";
+  EXPECT_LE (times.size (), 4u) << "vacuum ran the interrupted log block more often than at 0, 1, 3 and 7 s";
+  /* The master logs a run when it learns of it and lets the next one start after the wait, so the next line comes
+   * at least the wait later, less the time the master takes to write the line. */
+  for (size_t i = 1; i < times.size (); i++)
+    {
+      const long long wait_ms = 1000LL << (i - 1);
+      EXPECT_GE ((times[i] - times[i - 1] + day_ms) % day_ms, wait_ms - 10)
+	  << "run " << i + 1 << " of the log block started before its wait of " << wait_ms << " ms was over";
+    }
+  /* One deferred lookup per run, and one error line per run while the wait grows. */
+  EXPECT_EQ (lookups, (int) times.size ());
+  for (size_t i = 0; i < times.size (); i++)
+    {
+      const std::string line = "Processing log block " + std::to_string (block)
+			       + " is interrupted (interrupted runs in a row: " + std::to_string (i + 1)
+			       + "). It runs again in " + std::to_string (1000LL << i) + " ms";
+      EXPECT_EQ (count_occurrences (log, line), 1) << line;
+    }
+  EXPECT_EQ (count_occurrences (log, "Processing log block " + std::to_string (block) + " is interrupted!"), 0)
+      << "a vacuum worker logged its interrupted run at the error level";
   EXPECT_TRUE (kept) << "vacuum removed the deleted row or its OOS value while the header was held";
-  EXPECT_TRUE (wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 30))
+
+  /* The next run, at 15 s, finishes the block. */
+  EXPECT_TRUE (wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 20))
       << "vacuum never reclaimed the OOS value after the header was released";
   EXPECT_TRUE (row_removed (slot_record_type (heap_oid))) << "vacuum never removed the deleted row";
+}
+
+// A failure that ends after the first run still lets the next run finish the block a second later, as before
+// (CBRD-28276). The master then logs that the block is complete.
+TEST_F (OosRealVacuumHeaderHeld, ShortFailureLeavesTheBlockToARunOneSecondLater)
+{
+#if defined (NDEBUG)
+  GTEST_SKIP () << "a real page latch timeout adds its own wait to the run";
+#endif
+  OID heap_oid = OID_INITIALIZER, oos_oid = OID_INITIALIZER;
+  insert_row_on_new_page (false, heap_oid, oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+  ASSERT_TRUE (close_block_with_oos_fillers (current_log_blockid ()));
+  ASSERT_TRUE (wait_for_vacuum ([&heap_oid] { return insert_id_vacuumed (heap_oid); }, 60))
+      << "vacuum did not finish the insert";
+
+  ASSERT_EQ (heap_delete_mvcc (hfid, class_oid, scan_cache, heap_oid), NO_ERROR);
+  const VACUUM_LOG_BLOCKID block = current_log_blockid ();
+  commit_current_tran ();
+
+  PGBUF_WATCHER header_watcher;
+  const bool held = hold_header_and_close_blocks (header_watcher, block);
+  const bool failed = held && wait_for_vacuum ([this, block] { return interrupted_runs (block) >= 1; }, 30);
+  release_header (header_watcher);
+  const auto released = std::chrono::steady_clock::now ();
+
+  ASSERT_TRUE (held) << "OOS filler failed to close the delete's log block";
+  ASSERT_TRUE (failed) << "vacuum did not run the delete's log block while the header was held";
+  const bool reclaimed = wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 10);
+  const long long reclaimed_ms = (long long) std::chrono::duration_cast<std::chrono::milliseconds>
+				 (std::chrono::steady_clock::now () - released).count ();
+  printf ("[CBRD-28276] short failure: block %lld interrupted %d times, OOS value reclaimed %lld ms after the "
+	  "header was released\n", (long long) block, interrupted_runs (block), reclaimed_ms);
+  fflush (stdout);
+
+  EXPECT_TRUE (reclaimed) << "vacuum never reclaimed the OOS value after the header was released";
+  EXPECT_LT (reclaimed_ms, 3000) << "the next run did not come about a second after the interrupted one";
+  EXPECT_EQ (interrupted_runs (block), 1);
+  EXPECT_TRUE (row_removed (slot_record_type (heap_oid))) << "vacuum never removed the deleted row";
+  const std::string complete = "Processing log block " + std::to_string (block)
+			       + " is complete (interrupted runs before: 1)";
+  EXPECT_TRUE (wait_for_vacuum ([this, &complete] { return count_occurrences (server_log (), complete) == 1; }, 5))
+      << complete;
 }
 
 // A committed UPDATE's notification names only the heap; vacuum looks up its OOS file at the heap header. A failed

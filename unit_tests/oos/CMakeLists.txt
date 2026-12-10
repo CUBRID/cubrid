@@ -469,10 +469,15 @@ add_test(NAME test_oos_real_vacuum_latch_timeout
 )
 string(CONCAT oos_real_vacuum_latch_timeout_retry_filter
   "OosRealVacuumHeaderHeld.FailingHeapCostsOneLookupPerRun:"
-  "OosRealVacuumHeaderHeld.ImmediateFailureRerunsAtMostOncePerSecond"
+  "OosRealVacuumHeaderHeld.ShortFailureLeavesTheBlockToARunOneSecondLater"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout_retry
   COMMAND test_oos_real_vacuum_server "--gtest_filter=${oos_real_vacuum_latch_timeout_retry_filter}"
+)
+# A failure that lasts doubles the wait before each next run of its log block (CBRD-28276). The case watches the runs
+# for 10 seconds and waits about 5 more for the run that finishes the block, so it runs alone.
+add_test(NAME test_oos_real_vacuum_latch_timeout_backoff
+  COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumHeaderHeld.LastingFailureWaitsTwiceAsLongAfterEachRun
 )
 # Stopping the vacuum workers ends vacuum for the rest of the process, so this case runs alone.
 add_test(NAME test_oos_real_vacuum_latch_timeout_shutdown
@@ -485,6 +490,7 @@ add_test(NAME test_oos_real_vacuum_latch_timeout_reclaim_hold
 )
 set_tests_properties(
   test_oos_real_vacuum_latch_timeout test_oos_real_vacuum_latch_timeout_retry
+  test_oos_real_vacuum_latch_timeout_backoff
   test_oos_real_vacuum_latch_timeout_shutdown test_oos_real_vacuum_latch_timeout_reclaim_hold
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
     ENVIRONMENT "${OOS_HEADER_HELD_ENV}"
@@ -575,6 +581,15 @@ add_test(NAME test_oos_server_vacuum_crash_recovery COMMAND test_oos_server_cras
   --gtest_filter=OosServerVacuumCrashRecovery.*)
 set_tests_properties(
   test_oos_server_vacuum_crash_recovery
+  PROPERTIES FIXTURES_REQUIRED OOS_SERVER_CRASH_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# Vacuum keeps the wait before an interrupted log block runs again only in memory (CBRD-28276): after a restart the
+# block runs again and finishes.
+add_test(NAME test_oos_server_vacuum_restart COMMAND test_oos_server_crash_recovery
+  --gtest_filter=OosServerVacuumRestart.*)
+set_tests_properties(
+  test_oos_server_vacuum_restart
   PROPERTIES FIXTURES_REQUIRED OOS_SERVER_CRASH_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
