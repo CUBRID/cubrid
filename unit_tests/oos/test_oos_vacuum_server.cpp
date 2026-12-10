@@ -158,6 +158,11 @@ make_stub_reference_stale (RECDES &rec, int n_oos, int index)
   OR_PUT_BIGINT (stamp_ptr, &packed);
 }
 
+static void
+release_no_heap_pages (THREAD_ENTRY *, void *)
+{
+}
+
 /* The REMOVE path as vacuum_heap_record runs it: the reclaim intent of rec's chains is recorded in a sysop
  * whose commit reclaims them, and the pages the reclaim empties are collected (ADR-0008). */
 static int
@@ -173,7 +178,9 @@ reclaim_record_in_sysop (THREAD_ENTRY *thread_p, const VFID *oos_vfid, const REC
       log_sysop_abort (thread_p);
       return err;
     }
-  vacuum_oos_sysop_commit_collecting_emptied_pages (thread_p, emptied_pages != nullptr ? emptied_pages : &ignored);
+  /* this thread fixed no heap page for the sysop, so there is nothing to release before the reclaim */
+  vacuum_oos_sysop_commit_collecting_emptied_pages (thread_p, release_no_heap_pages, nullptr,
+      emptied_pages != nullptr ? emptied_pages : &ignored);
   return NO_ERROR;
 }
 
@@ -1240,7 +1247,7 @@ TEST_F (OosVacuumHeapSeamServer, EagerIntentDoesNotWaitForAHeaderHeldByAPageAllo
   /* This thread holds a heap data page, as the callers of heap_oos_delete_unreferenced do. */
   VPID data_vpid = VPID_INITIALIZER;
   PGBUF_WATCHER last_watcher;
-  ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &data_vpid, &last_watcher), NO_ERROR);
+  ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &data_vpid, &last_watcher, NULL), NO_ERROR);
   pgbuf_ordered_unfix (thread_p, &last_watcher);
   PAGE_PTR data_page = pgbuf_fix (thread_p, &data_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
   ASSERT_NE (data_page, nullptr);
