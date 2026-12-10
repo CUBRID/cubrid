@@ -855,7 +855,7 @@ int
 dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VAL_DESCR * vd,
 		      DBLINK_HOST_VARS * host_vars)
 {
-  static bool auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
+  static bool dblink_auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
   int ret = NO_ERROR, result, conn_handle, stmt_handle;
   T_CCI_ERROR err_buf;
   char *user_name = spec->s.dblink_node.conn_user;
@@ -864,7 +864,7 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
 
   /* acquire pooled remote connection (honors DBLINK_AUTO_COMMIT; DML = 2PC participant when pooled) */
   ret = dblink_acquire_pooled_conn (thread_p, spec->s.dblink_node.conn_url, user_name, password,
-				    (CCI_AUTOCOMMIT_MODE) auto_commit, true, "dblink query", &conn_handle);
+				    (CCI_AUTOCOMMIT_MODE) dblink_auto_commit, true, "dblink query", &conn_handle);
   if (ret != NO_ERROR)
     {
       return ret;
@@ -892,7 +892,7 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
       goto error_exit;
     }
 
-  if (!auto_commit && result > 0)
+  if (!dblink_auto_commit && result > 0)
     {
       /* the rows this statement changed stay uncommitted on the pooled connection until the local
        * transaction ends, so a later sink failure that rolls this connection back would lose them.
@@ -901,7 +901,7 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
       qmgr_dblink_set_conn_dml (thread_p, conn_handle, true);
     }
 
-  if (auto_commit)
+  if (dblink_auto_commit)
     {
       ret = cci_disconnect (conn_handle, &err_buf);
       if (ret < 0)
@@ -914,7 +914,7 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
   return result;
 
 error_exit:
-  if (auto_commit)
+  if (dblink_auto_commit)
     {
       (void) cci_disconnect (conn_handle, &err_buf);
     }
@@ -933,7 +933,7 @@ error_exit:
 static int
 dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DBLINK_SCAN_INFO * scan_info)
 {
-  static bool auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
+  static bool dblink_auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
   int ret;
   T_CCI_ERROR err_buf;
   char *user_name = spec->s.dblink_node.conn_user;
@@ -943,7 +943,8 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
 
   /* acquire pooled remote connection (honors DBLINK_AUTO_COMMIT; scan = not a 2PC participant) */
   ret = dblink_acquire_pooled_conn (thread_p, spec->s.dblink_node.conn_url, user_name, password,
-				    (CCI_AUTOCOMMIT_MODE) auto_commit, false, "dblink scan", &scan_info->conn_handle);
+				    (CCI_AUTOCOMMIT_MODE) dblink_auto_commit, false, "dblink scan",
+				    &scan_info->conn_handle);
   if (ret != NO_ERROR)
     {
       return ret;
@@ -953,7 +954,7 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
    * survive across outer rows, so the server-side cursor must not be closed by an
    * implicit commit.  Correlated push-down re-executes per outer row and does not
    * require cursor survival between iterations. */
-  if (auto_commit && scan_info->cursor_rewind)
+  if (dblink_auto_commit && scan_info->cursor_rewind)
     {
       ret = cci_set_autocommit (scan_info->conn_handle, CCI_AUTOCOMMIT_FALSE);
       if (ret < 0)
@@ -970,7 +971,7 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
   if (scan_info->stmt_handle < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
-      if (auto_commit)
+      if (dblink_auto_commit)
 	{
 	  (void) cci_disconnect (scan_info->conn_handle, &err_buf);
 	  scan_info->conn_handle = -1;
@@ -985,7 +986,7 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "unknown error");
       (void) cci_close_req_handle (scan_info->stmt_handle);
       scan_info->stmt_handle = -1;
-      if (auto_commit)
+      if (dblink_auto_commit)
 	{
 	  (void) cci_disconnect (scan_info->conn_handle, &err_buf);
 	  scan_info->conn_handle = -1;
@@ -1095,7 +1096,7 @@ dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct 
   /* A non-reuse open must arrive without an active stmt_handle.
    * CCI handles are positive integers; 0 = zero-initialized (never opened), -1 = sentinel
    * set by dblink_close_scan after successful close.  Both mean "no active statement".
-   * conn_handle is intentionally excluded: when auto_commit=false the connection is
+   * conn_handle is intentionally excluded: when dblink_auto_commit=false the connection is
    * pool-managed (qmgr_dblink_*) and conn_handle legitimately remains >= 0 after close. */
   assert (scan_info->cursor_rewind || scan_info->stmt_handle <= 0);
 
@@ -1270,7 +1271,7 @@ dblink_close_scan (DBLINK_SCAN_INFO * scan_info, bool is_final)
   int error;
   T_CCI_ERROR err_buf;
 
-  static bool auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
+  static bool dblink_auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
 
   /*  note: return NO_ERROR even though the connection or stmt handle is not valid */
 
@@ -1306,7 +1307,7 @@ dblink_close_scan (DBLINK_SCAN_INFO * scan_info, bool is_final)
       cci_get_err_msg (error, err_buf.err_msg, sizeof (err_buf.err_msg));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       scan_info->stmt_handle = -1;
-      if (auto_commit)
+      if (dblink_auto_commit)
 	{
 	  (void) cci_disconnect (scan_info->conn_handle, &err_buf);
 	  scan_info->conn_handle = -1;
@@ -1315,7 +1316,7 @@ dblink_close_scan (DBLINK_SCAN_INFO * scan_info, bool is_final)
     }
   scan_info->stmt_handle = -1;
 
-  if (scan_info->conn_handle >= 0 && auto_commit)
+  if (scan_info->conn_handle >= 0 && dblink_auto_commit)
     {
       if ((error = cci_disconnect (scan_info->conn_handle, &err_buf)) < 0)
 	{
