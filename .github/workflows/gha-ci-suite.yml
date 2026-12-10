@@ -170,7 +170,7 @@ jobs:
           wan() { awk 'NR>2 {n=$1; sub(/:.*/,"",n); if (n!="lo") r+=$2} END {print r+0}' /proc/net/dev; }
           rx0=$(wan)
           git config --global fetch.unpackLimit 1
-          # Commits, not branches: tc/pr-<N> and probe/* are gone once their work ends. TC_BRANCH only names the local branch.
+          # Commits, not branches: tc/pr-<N> and probe/* are gone once their work ends.
           BRANCH_TESTCASES="$tc_sha" TC_BRANCH="$tc_branch" BRANCH_TESTTOOLS="$WANT_CTP_SHA" /entrypoint.sh checkout "$SUITE"
           echo "refresh WAN: $(( ($(wan) - rx0) / 1048576 )) MB · /rw $(df -h /rw | awk 'END {print $3}') used"
           printf 'tc_sha=%s\ntc_branch=%s\n' "$(git -C "$TC_DIR" rev-parse HEAD)" "$tc_branch" > "$SHARD_DIR/tc.read"
