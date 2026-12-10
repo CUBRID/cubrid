@@ -1290,9 +1290,10 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
   SM_ATTRIBUTE *att, *base_att, *default_att;
   OBJ_TEMPASSIGN *a, *exists;
   SM_CLASS *class_;
-  DB_VALUE base_value;
+  DB_VALUE base_value, *default_value;
   const char *base_name;
   bool is_view_attr;
+  int error;
 
   db_make_null (&base_value);
 
@@ -1317,19 +1318,40 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 		    {
 		      /*
 		       * the attribute takes the default of the attribute it selects:
-		       * the base class gives its own below, a virtual class on the
-		       * way does not
+		       * the base class gives its own below, unless it has to go in
+		       * as a value of this attribute; a virtual class on the way
+		       * does not
 		       */
 		      default_att = mq_fetch_default_attribute (NULL, template_ptr->classobj, att->header.name,
 								&is_view_attr);
-		      if (default_att == NULL || !is_view_attr)
+		      if (default_att == NULL
+			  || (!is_view_attr
+			      && (DB_IS_NULL (&default_att->default_value.value)
+				  || tp_domain_match (default_att->domain, att->domain, TP_EXACT_MATCH))))
 			{
 			  continue;
 			}
 		    }
 
-		  if (mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
-					   &default_att->default_value.value, &base_value, &base_name, DB_AUTH_INSERT))
+		  default_value = &default_att->default_value.value;
+		  if (default_att != att && !tp_domain_match (default_att->domain, att->domain, TP_EXACT_MATCH))
+		    {
+		      /* the default of the attribute below goes in as a value of this attribute */
+		      default_value = check_att_domain (att, default_value);
+		      if (default_value == NULL)
+			{
+			  assert (er_errid () != NO_ERROR);
+			  return er_errid ();
+			}
+		    }
+
+		  error = mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
+					       default_value, &base_value, &base_name, DB_AUTH_INSERT);
+		  if (default_value != &default_att->default_value.value)
+		    {
+		      pr_free_ext_value (default_value);
+		    }
+		  if (error != NO_ERROR)
 		    {
 		      assert (er_errid () != NO_ERROR);
 		      return er_errid ();
@@ -1351,23 +1373,33 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 
 		  if (exists == NULL && (!DB_IS_NULL (&base_value) || !DB_IS_NULL (&base_att->default_value.value)))
 		    {
-		      /* who owns base_value ? */
+		      /* the translated value goes in as a value of the base attribute, as in obt_assign () */
+		      default_value = check_att_domain (base_att, &base_value);
+		      if (default_value == NULL)
+			{
+			  pr_clear_value (&base_value);
+			  assert (er_errid () != NO_ERROR);
+			  return er_errid ();
+			}
+
 		      a = obt_make_assignment (template_ptr, base_att);
-		      if (a == NULL)
+		      if (a != NULL)
 			{
-			  goto memory_error;
+			  a->is_default = 1;
+			  a->variable = pr_make_ext_value ();
 			}
-		      a->is_default = 1;
-		      a->variable = pr_make_ext_value ();
-		      if (a->variable == NULL)
+		      error = (a == NULL || a->variable == NULL || pr_clone_value (default_value, a->variable));
+		      if (default_value != &base_value)
 			{
-			  goto memory_error;
+			  pr_free_ext_value (default_value);
 			}
-		      if (pr_clone_value (&base_value, a->variable))
+		      if (error)
 			{
+			  pr_clear_value (&base_value);
 			  goto memory_error;
 			}
 		    }
+		  pr_clear_value (&base_value);
 		}
 	    }
 

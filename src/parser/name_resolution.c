@@ -8504,7 +8504,6 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
   SM_ATTRIBUTE *db_attributes = NULL, *db_attr = NULL;
   int is_values, is_vclass = 0;
   int is_subqery;
-  bool has_nested_view;
 
   if (!statement || statement->node_type != PT_INSERT)
     {
@@ -8554,7 +8553,6 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   rest_attrs = NULL;
   rest_values = NULL;
-  has_nested_view = mq_has_nested_view (parser, db_obj);
 
   for (db_attr = db_attributes; db_attr; db_attr = db_attribute_next (db_attr))
     {
@@ -8566,13 +8564,17 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  && DB_IS_NULL (&db_attr->default_value.value))
 	{
 	  /* the attribute takes the DEFAULT of the attribute it selects. The real class gives its own to an attribute
-	   * that the translated statement leaves out; that of a view on the way has to be given here. */
-	  if (!has_nested_view)
+	   * that the translated statement leaves out, unless it has to go in as a value of this attribute; that of a
+	   * view on the way has to be given here. */
+	  default_attr = mq_fetch_default_attribute (parser, db_obj, name, &is_view_attr);
+	  if (default_attr == NULL)
 	    {
 	      continue;
 	    }
-	  default_attr = mq_fetch_default_attribute (parser, db_obj, name, &is_view_attr);
-	  if (default_attr == NULL || !is_view_attr)
+	  if (!is_view_attr
+	      && ((default_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
+		   && DB_IS_NULL (&default_attr->default_value.value))
+		  || tp_domain_match (default_attr->domain, db_attr->domain, TP_EXACT_MATCH)))
 	    {
 	      continue;
 	    }

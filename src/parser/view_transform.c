@@ -16345,30 +16345,6 @@ mq_fetch_one_real_class (DB_OBJECT * vclass_object)
 }
 
 /*
- * mq_has_nested_view() - check whether the query specs of a view read another view
- *   return: true if they do
- *   parser(in): the parser of the statement
- *   vclass_object(in): a view
- */
-bool
-mq_has_nested_view (PARSER_CONTEXT * parser, DB_OBJECT * vclass_object)
-{
-  PARSER_CONTEXT *query_cache;
-  bool has_nested_view;
-
-  /* a view that cannot be translated has its error set when the statement is translated */
-  er_stack_push ();
-
-  query_cache = sm_virtual_queries (parser, vclass_object);
-  has_nested_view = (query_cache != NULL && query_cache->view_cache != NULL
-		     && query_cache->view_cache->nested_views != NULL);
-
-  er_stack_pop ();
-
-  return has_nested_view;
-}
-
-/*
  * mq_fetch_default_attribute() - find the attribute that gives its DEFAULT to an attribute of a view
  *   return: the attribute, NULL if none is found
  *   parser(in): the parser of the statement, NULL if there is none

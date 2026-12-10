@@ -78,7 +78,6 @@ extern int mq_update_attribute (DB_OBJECT * vclass, const char *attr_name, DB_OB
 
 extern DB_OBJECT *mq_fetch_one_real_class (DB_OBJECT * vclass);
 
-extern bool mq_has_nested_view (PARSER_CONTEXT * parser, DB_OBJECT * vclass_object);
 
 extern DB_ATTRIBUTE *mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
 						 const char *attr_name, bool * is_view_attr);
