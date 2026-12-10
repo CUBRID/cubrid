@@ -1757,6 +1757,7 @@ typedef enum
 
 typedef struct parser_string_block PARSER_STRING_BLOCK;	/* defined in parse_tree.c */
 typedef struct parser_node_pool PARSER_NODE_POOL;	/* defined in parse_tree.c */
+typedef struct parser_histogram_copy PARSER_HISTOGRAM_COPY;	/* defined in query_graph.c */
 
 typedef struct parser_varchar PARSER_VARCHAR;
 
@@ -4274,6 +4275,9 @@ struct parser_context
   PARSER_STRING_BLOCK *string_blocks;	/* this parser's string block list (private to parse_tree.c) */
   PARSER_NODE_POOL *node_pool;	/* this parser's node blocks and freed nodes (private to parse_tree.c); a struct copy
 				 * of the context (do_prepare_subquery) shares it */
+  PARSER_HISTOGRAM_COPY *histogram_copies;	/* parser-memory copies of column histograms, handed out again for
+						 * the same bytes (qo_copy_histogram_value ()); a struct copy of the
+						 * context (do_prepare_subquery) hands its additions back */
 
   char *error_buffer;		/* for parse error messages */
 
