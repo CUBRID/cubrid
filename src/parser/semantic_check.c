@@ -13941,11 +13941,6 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
   next = node->next;
   node->next = NULL;
 
-  if (pt_is_ddl_statement (node))
-    {
-      tdes_set_query_start_info (node->sql_user_text);
-    }
-
   switch (node->node_type)
     {
     case PT_UPDATE:
@@ -14395,7 +14390,6 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 
   if (pt_has_error (parser))
     {
-      tdes_reset_query_start_info (node);
       pt_register_orphan (parser, node);
       return NULL;
     }
