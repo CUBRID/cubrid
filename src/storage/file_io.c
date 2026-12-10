@@ -1509,9 +1509,9 @@ fileio_unlock_la_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
  *   owner_pid(out): pid written in the cleared record
  *   cleared(out): true if the record named log_path and has been cleared
  *
- * Note: The caller must not hold the lock of db_name (its lockf_vdes is NULL_VOLDES). A record that names another
- *       log path is left as it is, so the other applylogdb keeps its turn. The lock file is read and truncated
- *       through one descriptor only, because closing any descriptor of the file releases the fcntl lock.
+ * Note: The caller must not hold the lock descriptor of db_name (its lockf_vdes is NULL_VOLDES). A record that
+ *       names another log path is left as it is, so the other applylogdb keeps its turn. The lock file is read and
+ *       truncated through one descriptor only, because closing any descriptor of the file releases the fcntl lock.
  */
 int
 fileio_clear_la_dbname_owner (char *db_name, char *log_path, int *owner_pid, bool * cleared)

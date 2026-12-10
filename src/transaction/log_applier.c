@@ -8751,8 +8751,8 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
  *   return: none
  *
  * Note: The caller has checked that every replication log of this log path has been applied and that the master of
- *       this log path is not active. While this process holds la_Info.db_lockf_vdes, it clears its own record
- *       through that descriptor before it gives the descriptor up, except in la_shutdown that keeps the record.
+ *       this log path is not active. While this process holds la_Info.db_lockf_vdes, la_unlock_dbname clears its own
+ *       record when it gives the descriptor up, except in la_shutdown that keeps the record.
  *       So a record of this log path found without the descriptor was left by a previous process.
  *       Nobody else clears it, and the applylogdb of another log path would wait for it forever.
  *       The record is checked once per process, and again after LA_OWNER_RECORD_RETRY_INTERVAL if the check fails,
@@ -11021,6 +11021,9 @@ la_dump_la_info (FILE * out)
 
   fprintf (out, "%*s\"log_path_lockf_vdes\": %d,\n", indent + 2, "", info->log_path_lockf_vdes);
   fprintf (out, "%*s\"db_lockf_vdes\": %d,\n", indent + 2, "", info->db_lockf_vdes);
+  fprintf (out, "%*s\"is_owner_record_checked\": %s,\n", indent + 2, "",
+	   info->is_owner_record_checked ? "true" : "false");
+  fprintf (out, "%*s\"owner_record_check_time\": %ld,\n", indent + 2, "", (long) info->owner_record_check_time);
 
   la_dump_repl_filter (out, &info->repl_filter, indent + 2);
   fprintf (out, ",\n");
