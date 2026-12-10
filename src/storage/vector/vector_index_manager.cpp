@@ -578,8 +578,11 @@ namespace cubvector
 	      {
 		apply_ext_row_to_handle (*h, ext_it->second);
 	      }
-	    if (h->is_partition_parent)
+	    if (h->is_partition_parent || h->meta_table.empty ())
 	      {
+		h->is_partition_parent = true;
+		std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
+		register_handle_locked (std::move (h));
 		continue;
 	      }
 
@@ -630,6 +633,48 @@ namespace cubvector
       {
 	ensure_catalog_loaded (thread_p);
 
+	const uint8_t quantization = static_cast<uint8_t> (quantization_packed & 0xFF);
+	const uint8_t sv_raw = static_cast<uint8_t> ((quantization_packed >> 8) & 0xFF);
+	const uint8_t storage_version = (sv_raw == VECTOR_STORAGE_VER_DIRECT_PAGE)
+					? VECTOR_STORAGE_VER_DIRECT_PAGE : VECTOR_STORAGE_VER_AUX_TABLE;
+
+	/* WP-15: Logical partition parent registration (no physical aux tables). */
+	if (meta_table == nullptr || meta_table[0] == '\0')
+	  {
+	    auto handle = std::make_shared<VectorIndexHandle> ();
+	    handle->index_id = index_id;
+	    handle->index_name = index_name ? index_name : "";
+	    handle->class_oid = class_oid;
+	    handle->attr_id = attr_id;
+	    handle->dim = dim;
+	    handle->metric = metric;
+	    handle->m = (m >= 4 && m <= 64) ? m : 16;
+	    handle->ef_construction = (ef_construction >= 16) ? ef_construction : 64;
+	    handle->quantization = quantization;
+	    handle->storage_version = storage_version;
+	    handle->is_sparse = (quantization == static_cast<uint8_t> (elem_type::SPARSE_FP32));
+	    handle->is_partition_parent = true;
+
+	    std::unordered_map<uint64_t, ExtCatalogRow> ext_map;
+	    load_ext_catalog_map (thread_p, ext_map);
+	    auto ext_it = ext_map.find (index_id);
+	    if (ext_it != ext_map.end ())
+	      {
+		apply_ext_row_to_handle (*handle, ext_it->second);
+		handle->is_partition_parent = true;
+	      }
+
+	    {
+	      std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
+	      register_handle_locked (std::move (handle));
+	    }
+	    if (thread_p != nullptr && !OID_ISNULL (&class_oid))
+	      {
+		xcache_remove_by_oid (thread_p, &class_oid);
+	      }
+	    return NO_ERROR;
+	  }
+
 	aux_table_handles aux;
 	int err = AuxTableVectorStore::resolve_handles (thread_p, index_id, meta_table, graph_table, aux);
 	if (err != NO_ERROR)
@@ -637,11 +682,6 @@ namespace cubvector
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
 	    return ER_VECTOR_INVALID_VALUE;
 	  }
-
-	const uint8_t quantization = static_cast<uint8_t> (quantization_packed & 0xFF);
-	const uint8_t sv_raw = static_cast<uint8_t> ((quantization_packed >> 8) & 0xFF);
-	const uint8_t storage_version = (sv_raw == VECTOR_STORAGE_VER_DIRECT_PAGE)
-					? VECTOR_STORAGE_VER_DIRECT_PAGE : VECTOR_STORAGE_VER_AUX_TABLE;
 
 	auto handle = std::make_shared<VectorIndexHandle> ();
 	handle->index_id = index_id;
@@ -979,7 +1019,7 @@ namespace cubvector
 
 	for (const auto &h : it->second)
 	  {
-	    if (h->is_partition_parent || h->attr_id != attr_id || h->metric != metric)
+	    if (h->attr_id != attr_id || h->metric != metric)
 	      {
 		continue;
 	      }
@@ -1018,6 +1058,53 @@ namespace cubvector
 	std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
 	auto it = by_id_.find (index_id);
 	return (it != by_id_.end ()) ? it->second : nullptr;
+      }
+    catch (...)
+      {
+	return nullptr;
+      }
+  }
+
+  std::shared_ptr<VectorIndexHandle>
+  VectorIndexManager::find_index_for_scan (cubthread::entry *thread_p, uint64_t index_id,
+					   const OID &scan_class_oid,
+					   bool *out_is_empty_parent) noexcept
+  {
+    if (out_is_empty_parent != nullptr)
+      {
+	*out_is_empty_parent = false;
+      }
+    try
+      {
+	ensure_catalog_loaded (thread_p);
+	std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	auto it = by_id_.find (index_id);
+	if (it == by_id_.end () || it->second == nullptr)
+	  {
+	    return nullptr;
+	  }
+	auto h = it->second;
+	if (!h->is_partition_parent)
+	  {
+	    return h;
+	  }
+	/* Logical partition parent: resolve child local index for scan_class_oid. */
+	auto cit = by_class_.find (pack_oid (scan_class_oid));
+	if (cit != by_class_.end ())
+	  {
+	    for (const auto &child : cit->second)
+	      {
+		if (child != nullptr && !child->is_partition_parent && child->parent_index_id == index_id)
+		  {
+		    return child;
+		  }
+	      }
+	  }
+	if (out_is_empty_parent != nullptr)
+	  {
+	    *out_is_empty_parent = true;
+	  }
+	return nullptr;
       }
     catch (...)
       {
@@ -1285,7 +1372,73 @@ namespace cubvector
 	    }
 	}
 
-	if (handle == nullptr || handle->store == nullptr)
+	if (handle == nullptr)
+	  {
+	    std::snprintf (buf, sizeof (buf), "{\"found\":false,\"index_name\":\"%s\"}", index_name);
+	    out_json.assign (buf);
+	    return NO_ERROR;
+	  }
+
+	if (handle->is_partition_parent)
+	  {
+	    std::vector<std::shared_ptr<VectorIndexHandle>> children;
+	    {
+	      std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	      for (const auto &kv : by_id_)
+		{
+		  if (kv.second != nullptr && !kv.second->is_partition_parent
+		      && kv.second->parent_index_id == handle->index_id)
+		    {
+		      children.push_back (kv.second);
+		    }
+		}
+	    }
+	    int64_t total_live = 0;
+	    int64_t total_tomb = 0;
+	    for (const auto &ch : children)
+	      {
+		if (ch->is_sparse && ch->sparse_index != nullptr)
+		  {
+		    ensure_sparse_warmed (thread_p, ch);
+		    total_live += static_cast<int64_t> (ch->sparse_index->live_doc_count ());
+		  }
+		else if (ch->store != nullptr)
+		  {
+		    int64_t l0 = 0, t0 = 0, up = 0;
+		    (void) ch->store->scan_node_health (thread_p, l0, t0, up);
+		    total_live += l0;
+		    total_tomb += t0;
+		  }
+	      }
+	    std::string esc_filter = escape_json_str (handle->filter_sql);
+	    const double tomb_ratio = (total_live + total_tomb > 0)
+				      ? (static_cast<double> (total_tomb) / static_cast<double> (total_live + total_tomb))
+				      : 0.0;
+	    std::snprintf (buf, sizeof (buf),
+			   "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
+			   "\"index_type\":\"%s\",\"dim\":%u,\"metric\":\"%s\",\"quantization\":\"%s\","
+			   "\"is_partition_parent\":true,\"partition_count\":%zu,"
+			   "\"is_partial\":%s,\"filter_sql\":\"%s\","
+			   "\"live_nodes\":%lld,\"tombstone_nodes\":%lld,\"tombstone_ratio\":%.4f,"
+			   "\"simd_isa\":\"%s\",\"f16c_enabled\":%s}",
+			   static_cast<unsigned long long> (handle->index_id),
+			   handle->index_name.c_str (),
+			   handle->is_sparse ? "SPARSE_INV" : "HNSW",
+			   static_cast<unsigned> (handle->dim),
+			   metric_to_str (handle->metric),
+			   quant_to_str (handle->quantization),
+			   children.size (),
+			   handle->is_partial ? "true" : "false",
+			   esc_filter.c_str (),
+			   static_cast<long long> (total_live),
+			   static_cast<long long> (total_tomb),
+			   tomb_ratio,
+			   isa, f16c_on ? "true" : "false");
+	    out_json.assign (buf);
+	    return NO_ERROR;
+	  }
+
+	if (handle->store == nullptr)
 	  {
 	    std::snprintf (buf, sizeof (buf), "{\"found\":false,\"index_name\":\"%s\"}", index_name);
 	    out_json.assign (buf);
@@ -1656,6 +1809,10 @@ namespace cubvector
 
 	for (const auto &h : handles)
 	  {
+	    if (h->is_partition_parent)
+	      {
+		continue;
+	      }
 	    if (h->is_partial && h->filter_expr != nullptr
 		&& !h->filter_expr->eval_on_recdes (thread_p, class_oid, inst_oid, recdes))
 	      {
@@ -1741,6 +1898,10 @@ namespace cubvector
 
 	for (const auto &h : handles)
 	  {
+	    if (h->is_partition_parent)
+	      {
+		continue;
+	      }
 	    /* Fast skip when UPDATE touched neither vector column nor any partial filter column. */
 	    if (att_id != nullptr && n_att_id > 0)
 	      {
@@ -1883,6 +2044,10 @@ namespace cubvector
 
 	for (const auto &h : handles)
 	  {
+	    if (h->is_partition_parent)
+	      {
+		continue;
+	      }
 	    if (h->is_sparse)
 	      {
 		std::lock_guard<std::mutex> lk (tx_mu_);

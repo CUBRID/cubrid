@@ -127,6 +127,11 @@ namespace cubvector
     /* Find vector index by index_id. */
     std::shared_ptr<VectorIndexHandle> find_index_by_id (cubthread::entry *thread_p, uint64_t index_id) noexcept;
 
+    /* Find physical vector index for S_VECTOR_SCAN (resolves partition child index when index_id is a logical parent). */
+    std::shared_ptr<VectorIndexHandle> find_index_for_scan (cubthread::entry *thread_p, uint64_t index_id,
+							    const OID &scan_class_oid,
+							    bool *out_is_empty_parent = nullptr) noexcept;
+
     /* Live diagnostics JSON for a named vector index (or global summary when index_name is NULL/empty/"*"). */
     int get_stats_json (cubthread::entry *thread_p, const char *index_name, std::string &out_json) noexcept;
 

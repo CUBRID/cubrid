@@ -311,7 +311,17 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
       scan_vector_clear_runtime (vsidp);
 
       auto *mgr = cubvector::VectorIndexManager::instance ();
-      auto handle = (mgr != nullptr) ? mgr->find_index_by_id (thread_p, vsidp->index_id) : nullptr;
+      bool is_empty_parent = false;
+      auto handle = (mgr != nullptr)
+		    ? mgr->find_index_for_scan (thread_p, vsidp->index_id, vsidp->cls_oid, &is_empty_parent)
+		    : nullptr;
+      if (is_empty_parent || HFID_IS_NULL (&vsidp->hfid))
+	{
+	  /* Partitioned root class (before/after pruning leaves 0 rows) or empty partition with NULL HFID. */
+	  scan_id->status = S_STARTED;
+	  scan_id->position = S_BEFORE;
+	  return NO_ERROR;
+	}
       if (handle == nullptr || handle->store == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
@@ -410,6 +420,10 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 		  continue;
 		}
 	      scan_id->scan_stats.read_rows++;
+	      if (scan_id->partition_stats != nullptr)
+		{
+		  scan_id->partition_stats->read_rows++;
+		}
 	      if (vsidp->scan_pred.pred_expr != nullptr)
 		{
 		  DB_LOGICAL ev_res = eval_data_filter (thread_p, &inst_oid, &recdes, &vsidp->scan_cache,
@@ -579,6 +593,10 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 		    }
 
 		  scan_id->scan_stats.read_rows++;
+		  if (scan_id->partition_stats != nullptr)
+		    {
+		      scan_id->partition_stats->read_rows++;
+		    }
 
 		  /* Residual WHERE evaluation */
 		  if (vsidp->scan_pred.pred_expr != nullptr)

@@ -16963,6 +16963,25 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 	      break;
 	    }			/* case ACCESS_METHOD_INDEX */
 
+	  case ACCESS_METHOD_VECTOR:
+	    {
+	      error =
+		scan_open_vector_scan (thread_p, &spec->s_id, spec->s_id.mvcc_select_lock_needed,
+				       spec->s_id.upddel_target_scan, spec->s_id.scan_op_type, spec->s_id.fixed,
+				       spec->s_id.grouped, spec->s_id.single_fetch, spec->s_dbval, spec->s_id.val_list,
+				       spec->s_id.vd, spec->vector_spec, &class_oid, &class_hfid,
+				       spec->s.cls_node.cls_regu_list_pred, spec->where_pred,
+				       spec->s.cls_node.cls_regu_list_rest, spec->s.cls_node.num_attrs_pred,
+				       spec->s.cls_node.attrids_pred, spec->s.cls_node.cache_pred,
+				       spec->s.cls_node.num_attrs_rest, spec->s.cls_node.attrids_rest,
+				       spec->s.cls_node.cache_rest);
+	      if (error != NO_ERROR)
+		{
+		  return S_ERROR;
+		}
+	      break;
+	    }			/* case ACCESS_METHOD_VECTOR */
+
 	  case ACCESS_METHOD_JSON_TABLE:	/* fall through */
 	  case ACCESS_METHOD_SCHEMA:	/* fall through */
 	  case ACCESS_METHOD_INDEX_KEY_INFO:	/* fall through */

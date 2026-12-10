@@ -5788,6 +5788,7 @@ scan_next_scan_local (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	    case S_HEAP_SCAN:
 	    case S_HEAP_SCAN_RECORD_INFO:
 	    case S_LIST_SCAN:
+	    case S_VECTOR_SCAN:
 #if SERVER_MODE && !WINDOWS
 	    case S_PARALLEL_HEAP_SCAN:
 	    case S_PARALLEL_LIST_SCAN:
