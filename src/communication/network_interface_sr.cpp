@@ -1663,133 +1663,125 @@ slocator_repl_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       return;
     }
 
-  csserror = 0;
+  /* receive the descriptor and the content before allocating the copy area, so that a failed allocation leaves no
+   * packet of this request unread and can be replied with an error */
+  csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &packed_desc, &packed_size);
+  if (csserror)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto end;
+    }
+  if (packed_size != packed_desc_size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, packed_desc_size, packed_size);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto end;
+    }
+
+  csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &new_content_ptr, &size);
+  if (csserror)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto end;
+    }
+  if (size != content_size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, content_size, size);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto end;
+    }
 
   copy_area = locator_recv_allocate_copyarea (num_objs, &content_ptr, content_size);
-  if (copy_area)
+  if (copy_area == NULL)
     {
-      if (num_objs > 0)
-	{
-	  csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &packed_desc, &packed_size);
-	}
-
-      if (csserror)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
-	  css_send_abort_to_client (thread_p->conn_entry, rid);
-	  goto exit_on_error;
-	}
-      else if (packed_size != packed_desc_size)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, packed_desc_size, packed_size);
-	  css_send_abort_to_client (thread_p->conn_entry, rid);
-	  goto exit_on_error;
-	}
-      else
-	{
-	  locator_unpack_copy_area_descriptor (num_objs, copy_area, packed_desc, -1);
-	  mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copy_area);
-
-	  if (content_size > 0)
-	    {
-	      csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &new_content_ptr, &size);
-
-	      if (new_content_ptr != NULL)
-		{
-		  /* the copy area has room for content_size bytes only */
-		  if (!csserror && size == content_size)
-		    {
-		      memcpy (content_ptr, new_content_ptr, size);
-		    }
-		  thread_p->release_packet (new_content_ptr);
-		  new_content_ptr = NULL;
-		}
-
-	      if (csserror)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  goto exit_on_error;
-		}
-
-	      if (size != content_size)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, content_size, size);
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  goto exit_on_error;
-		}
-
-	      /* make copy_area (estimated size) to report errors */
-	      reply_copy_area =
-		      locator_recv_allocate_copyarea (num_objs, &reply_content_ptr, content_size + OR_INT_SIZE * num_objs);
-	      if (reply_copy_area == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  goto exit_on_error;
-		}
-	      reply_mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (reply_copy_area);
-	      reply_mobjs->num_objs = 0;
-	    }
-
-	  success = xlocator_repl_force (thread_p, copy_area, &reply_copy_area);
-
-	  /*
-	   * Send the descriptor and content to handle errors
-	   */
-
-	  num_objs =
-		  locator_send_copy_area (reply_copy_area, &reply_content_ptr, &content_size, &desc_ptr, &desc_size, true);
-
-	  ptr = or_pack_int (reply, num_objs);
-	  ptr = or_pack_int (ptr, desc_size);
-	  ptr = or_pack_int (ptr, content_size);
-	  ptr = or_pack_int (ptr, success);
-
-	  if (success != NO_ERROR && success != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
-	    {
-	      (void) return_error_to_client (thread_p, rid);
-	    }
-
-	  if (!desc_size && desc_ptr)
-	    {
-	      free_and_init (desc_ptr);
-	    }
-	  if (!content_size && reply_copy_area)
-	    {
-	      locator_free_copy_area (reply_copy_area);
-	      reply_copy_area = NULL;
-	      reply_content_ptr = NULL;
-	    }
-
-	  auto deleter = [desc_ptr, reply_copy_area]() noexcept
-	  {
-	    if (reply_copy_area)
-	      {
-		locator_free_copy_area (reply_copy_area);
-	      }
-	    if (desc_ptr)
-	      {
-		free (desc_ptr);
-	      }
-	  };
-	  css_send_reply_and_2_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-					       desc_ptr, desc_size, reply_content_ptr, content_size, std::move (deleter));
-	}
+      goto reply_error;
     }
 
-  if (packed_desc)
-    {
-      thread_p->release_packet (packed_desc);
-      packed_desc = NULL;
-    }
-  if (copy_area != NULL)
-    {
-      locator_free_copy_area (copy_area);
-    }
-  return ;
+  /* the copy area has room for content_size bytes, and size is content_size */
+  memcpy (content_ptr, new_content_ptr, size);
+  thread_p->release_packet (new_content_ptr);
+  new_content_ptr = NULL;
 
-exit_on_error:
+  locator_unpack_copy_area_descriptor (num_objs, copy_area, packed_desc, -1);
+  mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copy_area);
+
+  /* make copy_area (estimated size) to report errors */
+  reply_copy_area = locator_recv_allocate_copyarea (num_objs, &reply_content_ptr, content_size + OR_INT_SIZE * num_objs);
+  if (reply_copy_area == NULL)
+    {
+      goto reply_error;
+    }
+  reply_mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (reply_copy_area);
+  reply_mobjs->num_objs = 0;
+
+  success = xlocator_repl_force (thread_p, copy_area, &reply_copy_area);
+
+  /*
+   * Send the descriptor and content to handle errors
+   */
+
+  num_objs = locator_send_copy_area (reply_copy_area, &reply_content_ptr, &content_size, &desc_ptr, &desc_size, true);
+
+  ptr = or_pack_int (reply, num_objs);
+  ptr = or_pack_int (ptr, desc_size);
+  ptr = or_pack_int (ptr, content_size);
+  ptr = or_pack_int (ptr, success);
+
+  if (success != NO_ERROR && success != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  if (!desc_size && desc_ptr)
+    {
+      free_and_init (desc_ptr);
+    }
+  if (!content_size && reply_copy_area)
+    {
+      locator_free_copy_area (reply_copy_area);
+      reply_copy_area = NULL;
+      reply_content_ptr = NULL;
+    }
+
+  {
+    auto deleter = [desc_ptr, reply_copy_area]() noexcept
+    {
+      if (reply_copy_area)
+	{
+	  locator_free_copy_area (reply_copy_area);
+	}
+      if (desc_ptr)
+	{
+	  free (desc_ptr);
+	}
+    };
+    css_send_reply_and_2_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+					 desc_ptr, desc_size, reply_content_ptr, content_size, std::move (deleter));
+  }
+  /* the deleter owns them now */
+  reply_copy_area = NULL;
+  desc_ptr = NULL;
+  goto end;
+
+reply_error:
+  /* every packet of this request was read; a failed allocation has set the error */
+  assert (er_errid () != NO_ERROR);
+  success = er_errid ();
+  ptr = or_pack_int (reply, 0);
+  ptr = or_pack_int (ptr, 0);
+  ptr = or_pack_int (ptr, 0);
+  ptr = or_pack_int (ptr, success);
+  (void) return_error_to_client (thread_p, rid);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+
+end:
+  if (new_content_ptr != NULL)
+    {
+      thread_p->release_packet (new_content_ptr);
+      new_content_ptr = NULL;
+    }
   if (packed_desc)
     {
       thread_p->release_packet (packed_desc);
@@ -1807,8 +1799,6 @@ exit_on_error:
     {
       free_and_init (desc_ptr);
     }
-
-  return;
 }
 
 /*
@@ -1869,105 +1859,112 @@ slocator_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int req
 
   csserror = 0;
 
-  copy_area = locator_recv_allocate_copyarea (num_objs, &content_ptr, content_size);
-  if (copy_area)
+  /* receive the descriptor and the content before allocating the copy area, so that a failed allocation leaves no
+   * packet of this request unread and can be replied with an error */
+  if (num_objs > 0)
     {
-      if (num_objs > 0)
-	{
-	  csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &packed_desc, &packed_size);
-	}
-
+      csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &packed_desc, &packed_size);
       if (csserror)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  goto end;
 	}
-      else if (packed_size != packed_desc_size)
+    }
+  if (packed_size != packed_desc_size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, packed_desc_size, packed_size);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      goto end;
+    }
+
+  if (content_size > 0)
+    {
+      csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &new_content_ptr, &received_size);
+      if (csserror)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, packed_desc_size, packed_size);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  goto end;
 	}
-      else
+      if (received_size != content_size)
 	{
-	  locator_unpack_copy_area_descriptor (num_objs, copy_area, packed_desc, -1);
-	  mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copy_area);
-	  mobjs->multi_update_flags = multi_update_flags;
-
-	  if (content_size > 0)
-	    {
-	      csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &new_content_ptr, &received_size);
-
-	      if (new_content_ptr != NULL)
-		{
-		  /* the copy area has room for content_size bytes only */
-		  if (!csserror && received_size == content_size)
-		    {
-		      memcpy (content_ptr, new_content_ptr, received_size);
-		    }
-		  thread_p->release_packet (new_content_ptr);
-		  new_content_ptr = NULL;
-		}
-
-	      if (csserror)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  goto end;
-		}
-
-	      if (received_size != content_size)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, content_size, received_size);
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  goto end;
-		}
-	    }
-
-	  success = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);
-
-	  /*
-	   * Send the descriptor part since some information about the objects
-	   * (e.g., OIDs) may be send back to client.
-	   * Don't need to send the content since it is not updated.
-	   */
-
-	  locator_pack_copy_area_descriptor (num_objs, copy_area, packed_desc, packed_desc_size);
-	  ptr = or_pack_int (reply, success);
-	  ptr = or_pack_int (ptr, packed_desc_size);
-	  ptr = or_pack_int (ptr, 0);
-
-	  if (success != NO_ERROR && success != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
-	    {
-	      (void) return_error_to_client (thread_p, rid);
-	    }
-
-	  if (!packed_desc_size && packed_desc)
-	    {
-	      thread_p->conn_entry->release_packet (packed_desc);
-	      packed_desc = NULL;
-	    }
-
-	  auto deleter = [conn = thread_p->conn_entry, packed_desc]() noexcept
-	  {
-	    if (packed_desc)
-	      {
-		conn->release_packet (packed_desc);
-	      }
-	  };
-	  css_send_reply_and_2_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-					       packed_desc, packed_desc_size, NULL, 0, std::move (deleter));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, content_size, received_size);
+	  css_send_abort_to_client (thread_p->conn_entry, rid);
+	  goto end;
 	}
     }
 
-  if (copy_area != NULL)
+  copy_area = locator_recv_allocate_copyarea (num_objs, &content_ptr, content_size);
+  if (copy_area == NULL)
     {
-      locator_free_copy_area (copy_area);
+      /* every packet of this request was read; the failed allocation has set the error */
+      assert (er_errid () != NO_ERROR);
+      success = er_errid ();
+      ptr = or_pack_int (reply, success);
+      ptr = or_pack_int (ptr, 0);
+      ptr = or_pack_int (ptr, 0);
+      (void) return_error_to_client (thread_p, rid);
+      css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+      goto end;
     }
-  return ;
+
+  if (new_content_ptr != NULL)
+    {
+      /* the copy area has room for content_size bytes, and received_size is content_size */
+      memcpy (content_ptr, new_content_ptr, received_size);
+      thread_p->release_packet (new_content_ptr);
+      new_content_ptr = NULL;
+    }
+
+  locator_unpack_copy_area_descriptor (num_objs, copy_area, packed_desc, -1);
+  mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copy_area);
+  mobjs->multi_update_flags = multi_update_flags;
+
+  success = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);
+
+  /*
+   * Send the descriptor part since some information about the objects
+   * (e.g., OIDs) may be send back to client.
+   * Don't need to send the content since it is not updated.
+   */
+
+  locator_pack_copy_area_descriptor (num_objs, copy_area, packed_desc, packed_desc_size);
+  ptr = or_pack_int (reply, success);
+  ptr = or_pack_int (ptr, packed_desc_size);
+  ptr = or_pack_int (ptr, 0);
+
+  if (success != NO_ERROR && success != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  if (!packed_desc_size && packed_desc)
+    {
+      thread_p->conn_entry->release_packet (packed_desc);
+      packed_desc = NULL;
+    }
+
+  {
+    auto deleter = [conn = thread_p->conn_entry, packed_desc]() noexcept
+    {
+      if (packed_desc)
+	{
+	  conn->release_packet (packed_desc);
+	}
+    };
+    css_send_reply_and_2_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+					 packed_desc, packed_desc_size, NULL, 0, std::move (deleter));
+  }
+  /* the deleter owns it now */
+  packed_desc = NULL;
 
 end:
+  if (new_content_ptr != NULL)
+    {
+      thread_p->release_packet (new_content_ptr);
+      new_content_ptr = NULL;
+    }
   if (packed_desc)
     {
       thread_p->release_packet (packed_desc);
