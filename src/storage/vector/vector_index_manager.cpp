@@ -1132,6 +1132,12 @@ namespace cubvector
 	}
 	handle->capture_active.store (true, std::memory_order_release);
 	handle->rebuild_phase.store (1, std::memory_order_release); /* SNAPSHOT */
+	/* Force a fresh MVCC snapshot STRICTLY AFTER capture_active=true so no row committed
+	 * during shadow table creation can fall between the snapshot and the capture queue. */
+	if (thread_p != nullptr)
+	  {
+	    (void) logtb_invalidate_snapshot_data (thread_p);
+	  }
 
 	/* Phase B: Snapshot scan of parent heap + parallel compact build into shadow_store (NO blocking!). */
 	HFID parent_hfid = HFID_INITIALIZER;
@@ -1280,6 +1286,7 @@ namespace cubvector
 	  }
 
 	auto replay_ops = [&] (const std::vector<VectorIndexHandle::ShadowCaptureOp> &ops) -> int {
+	  bool refreshed_snap = false;
 	  for (const auto &op : ops)
 	    {
 	      int rerr = HnswEngine::delete_by_row_oid (thread_p, *shadow_store, nullptr, op.row_oid);
@@ -1287,13 +1294,71 @@ namespace cubvector
 		{
 		  return rerr;
 		}
-	      if (!op.is_delete && op.fp32.size () == handle->dim)
+	      if (!op.is_delete)
 		{
-		  rerr = HnswEngine::insert_node (thread_p, *shadow_store, nullptr, nullptr,
-						  op.row_oid, op.fp32.data (), handle->dim);
-		  if (rerr != NO_ERROR)
+		  std::vector<float> fetched_vec;
+		  const float *vec_ptr = nullptr;
+		  if (op.fp32.size () == handle->dim)
 		    {
-		      return rerr;
+		      vec_ptr = op.fp32.data ();
+		    }
+		  else if (!HFID_IS_NULL (&parent_hfid) && thread_p != nullptr)
+		    {
+		      /* Writer started BEFORE capture_active=true and committed AFTER:
+		       * fetch the committed row's vector directly from parent_hfid. */
+		      if (!refreshed_snap)
+			{
+			  (void) logtb_invalidate_snapshot_data (thread_p);
+			  refreshed_snap = true;
+			}
+		      OID inst_oid = OID_INITIALIZER;
+		      inst_oid.volid = op.row_oid.volid;
+		      inst_oid.pageid = op.row_oid.pageid;
+		      inst_oid.slotid = op.row_oid.slotid;
+		      OID cls_mut = class_oid;
+		      HEAP_SCANCACHE get_sc;
+		      if (heap_scancache_quick_start_with_class_oid (thread_p, &get_sc, &cls_mut) == NO_ERROR)
+			{
+			  std::vector<char> rbuf (16384);
+			  RECDES rd;
+			  SCAN_CODE gsc = S_ERROR;
+			  for (int attempt = 0; attempt < 5; ++attempt)
+			    {
+			      rd.data = rbuf.data ();
+			      rd.area_size = static_cast<int> (rbuf.size ());
+			      rd.length = 0;
+			      gsc = heap_get_visible_version (thread_p, &inst_oid, &cls_mut, &rd, &get_sc, COPY,
+							      NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+			      if (gsc == S_DOESNT_FIT)
+				{
+				  rbuf.resize (rbuf.size () * 4);
+				  continue;
+				}
+			      break;
+			    }
+			  if (gsc == S_SUCCESS)
+			    {
+			      bool match_partial = (!handle->is_partial || handle->filter_expr == nullptr
+						    || handle->filter_expr->eval_on_recdes (thread_p, class_oid,
+											    inst_oid, &rd));
+			      if (match_partial
+				  && extract_vector_from_recdes (thread_p, class_oid, inst_oid, handle->attr_id,
+								 handle->dim, &rd, fetched_vec))
+				{
+				  vec_ptr = fetched_vec.data ();
+				}
+			    }
+			  heap_scancache_end (thread_p, &get_sc);
+			}
+		    }
+		  if (vec_ptr != nullptr)
+		    {
+		      rerr = HnswEngine::insert_node (thread_p, *shadow_store, nullptr, nullptr,
+						      op.row_oid, vec_ptr, handle->dim);
+		      if (rerr != NO_ERROR)
+			{
+			  return rerr;
+			}
 		    }
 		}
 	    }
@@ -2433,11 +2498,17 @@ namespace cubvector
 	      {
 		return err;
 	      }
-	    if (h->capture_active.load (std::memory_order_acquire))
-	      {
-		std::lock_guard<std::mutex> lk (tx_mu_);
-		tx_deltas_[tran_index].shadow_ops.push_back ({ h->index_id, row_oid, false, std::move (vec) });
-	      }
+	    {
+	      std::lock_guard<std::mutex> lk (tx_mu_);
+	      if (h->capture_active.load (std::memory_order_acquire))
+		{
+		  tx_deltas_[tran_index].shadow_ops.push_back ({ h->index_id, row_oid, false, std::move (vec) });
+		}
+	      else
+		{
+		  tx_deltas_[tran_index].shadow_ops.push_back ({ h->index_id, row_oid, false, {} });
+		}
+	    }
 	  }
 
 	return NO_ERROR;
@@ -2585,18 +2656,24 @@ namespace cubvector
 		    return err;
 		  }
 	      }
-	    if (h->capture_active.load (std::memory_order_acquire))
-	      {
-		std::lock_guard<std::mutex> lk (tx_mu_);
-		if (has_new)
-		  {
-		    tx_deltas_[tran_index].shadow_ops.push_back ({ h->index_id, row_oid, false, std::move (new_vec) });
-		  }
-		else if (had_old)
-		  {
-		    tx_deltas_[tran_index].shadow_ops.push_back ({ h->index_id, row_oid, true, {} });
-		  }
-	      }
+	    {
+	      std::lock_guard<std::mutex> lk (tx_mu_);
+	      if (has_new)
+		{
+		  if (h->capture_active.load (std::memory_order_acquire))
+		    {
+		      tx_deltas_[tran_index].shadow_ops.push_back ({ h->index_id, row_oid, false, std::move (new_vec) });
+		    }
+		  else
+		    {
+		      tx_deltas_[tran_index].shadow_ops.push_back ({ h->index_id, row_oid, false, {} });
+		    }
+		}
+	      else if (had_old)
+		{
+		  tx_deltas_[tran_index].shadow_ops.push_back ({ h->index_id, row_oid, true, {} });
+		}
+	    }
 	  }
 
 	return NO_ERROR;
@@ -2667,11 +2744,10 @@ namespace cubvector
 	      {
 		return err;
 	      }
-	    if (h->capture_active.load (std::memory_order_acquire))
-	      {
-		std::lock_guard<std::mutex> lk (tx_mu_);
-		tx_deltas_[tran_index].shadow_ops.push_back ({ h->index_id, row_oid, true, {} });
-	      }
+	    {
+	      std::lock_guard<std::mutex> lk (tx_mu_);
+	      tx_deltas_[tran_index].shadow_ops.push_back ({ h->index_id, row_oid, true, {} });
+	    }
 	  }
 
 	return NO_ERROR;

@@ -5565,6 +5565,11 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	      tdes->first_save_entry = NULL;
 	    }
 
+	  /* Publish vector index deltas & concurrent-rebuild shadow captures BEFORE releasing locks,
+	   * so Phase D SCH_M_LOCK on REBUILD CONCURRENTLY never wakes up before capture_queue receives
+	   * this transaction's committed writes. (Idempotent with log_complete's vector_tx_on_commit.) */
+	  vector_tx_on_commit (tdes->tran_index);
+
 	  if (retain_lock != true)
 	    {
 	      lock_unlock_all (thread_p);
@@ -6374,6 +6379,15 @@ log_complete_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE isco
 
       state = tdes->state;
 
+      if (iscommitted == LOG_COMMIT)
+	{
+	  vector_tx_on_commit (tdes->tran_index);
+	}
+      else
+	{
+	  vector_tx_on_abort (tdes->tran_index);
+	}
+
       /* now releases locks */
       lock_unlock_all (thread_p);
 
@@ -6382,12 +6396,7 @@ log_complete_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE isco
 
       if (iscommitted == LOG_COMMIT)
 	{
-	  vector_tx_on_commit (tdes->tran_index);
 	  log_Gl.mvcc_table.reset_transaction_lowest_active (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-	}
-      else
-	{
-	  vector_tx_on_abort (tdes->tran_index);
 	}
 
       /* If recovery restart operation, or, if this is a coordinator loose end transaction return this index and

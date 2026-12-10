@@ -1,6 +1,6 @@
 # CUBRID 11.5 Native Vector Search 사용자 및 DBA 운영 매뉴얼
 
-> **적용 대상**: CUBRID 11.5 Native Vector Search Engine (`feat/cubrid-vector`, Phase 1~3 완료 기준)  
+> **적용 대상**: CUBRID 11.5 Native Vector Search Engine (`feat/cubrid-vector-phase4`, Phase 1~4 완료 기준 — pgvector 0.8+ 동등 및 초격차 엔터프라이즈 기능 포함)  
 > **관련 문서**: [릴리스 노트 및 변경 요약서](vector_release_notes.md) · [BMT 리포트](../benchmarks/vector_bmt/README.md) · [Spring AI / LangChain4j 어댑터](../contrib/spring-ai-cubrid-store/README.md)
 
 ---
@@ -27,9 +27,10 @@ CUBRID 11.5 Native Vector Search는 별도의 외부 벡터 데이터베이스(M
 ### 핵심 아키텍처 구성 요소
 | 계층 | 구성 요소 | 역할 및 특징 |
 |---|---|---|
-| **타입/저장** | `VECTOR(N)` (`DB_TYPE_VARBIT` + OOS) | 1~16,384차원 FP32 벡터 저장. 고차원 벡터는 CUBRID OOS(Out-of-Line Storage)로 자동 분리되어 힙 페이지 오염 방지 |
-| **연산 가속** | 런타임 SIMD 디스패치 | CPU 기능에 따라 `AVX-512` → `AVX2+FMA` → `Scalar` 자동 선택(단일 바이너리). FP32/FP16/INT8/PQ8 커널 지원 |
-| **인덱스 엔진** | HNSW + 4종 양자화 | `FP32` / `FP16` / `INT8`(기본) / `PQ8`(ADC 룩업 테이블) 지원 + 2단계 원문 FP32 정밀 재정렬(Reranking) |
+| **타입/저장** | `VECTOR(N)` / `SPARSEVEC(D)` (`DB_TYPE_VARBIT` + OOS) | 1~16,384차원 밀집 FP32 벡터 및 최대 1,000,000차원(`nnz <= 16,384`) 희소 CSR FP32 벡터 지원. 고차원 벡터는 OOS 자동 분리 |
+| **연산 가속** | 런타임 SIMD 디스패치 | CPU 기능에 따라 `AVX-512` → `AVX2+FMA+F16C` → `Scalar` 자동 선택(단일 바이너리). FP32/F16C 하드웨어 FP16/INT8/PQ8/BQ1(32x 이진 양자화) 커널 지원 |
+| **인덱스 엔진** | HNSW (5종 양자화) + `SPARSE_INV` 역색인 | `FP32` / `FP16` / `INT8`(기본) / `PQ8`(ADC) / `BQ1`(1비트 이진 + 비대칭 LUT) + `SPARSE_INV` 희소 역색인 + 2단계 원문 FP32 정밀 재정렬 + **부분 인덱스(`WHERE`)** + **파티션 로컬 인덱스(`RANGE`/`LIST`/`HASH`)** |
+| **무중단 운영** | 스트리밍 병렬 빌드 & `REBUILD CONCURRENTLY` | `vector_build_memory_limit` 초과 시 2-Pass 압축 스트리밍 빌드 자동 전환, Shadow Graph + Catch-Up + Atomic Swap 온라인 무중단 리빌드 |
 | **스토리지 추상화** | `IVectorIndexStore` (`v1`/`v2`) | **v1 (`AUX_TABLE`)**: 보조 테이블 기반(WAL·HA·MVCC·TDE 100% 자동 상속)<br>**v2 (`DIRECT_PAGE`)**: O(1) `NodeSlotDirectory` + 페이지 정렬 배치 프리페치로 B+Tree 탐색 우회 |
 | **메모리 캐시** | 64-샤드 `VectorGraphCache` | `vector_cache_size` 예산 내 LRU 관리, 락 경합 최소화 |
 | **트랜잭션 격리** | `TxVectorDelta` | 트랜잭션별 미커밋 INSERT/UPDATE/DELETE 델타 오버레이(RYOW 보장, `SAVEPOINT`·`ROLLBACK`·2PC·HA 에폭 연동) |
@@ -67,22 +68,65 @@ CREATE TABLE documents (
 - **대소 비교 불가**: `VECTOR` 타입 간 `<`, `<=`, `>`, `>=`, 직접 `ORDER BY embedding`은 허용되지 않습니다(에러 `-1432`). 반드시 `VEC_*_DISTANCE` 함수와 함께 정렬해야 합니다. 동등 비교(`=`, `<>`)와 `IS [NOT] NULL`은 지원됩니다.
 - **유틸리티 호환**: `unloaddb` / `loaddb` 라운드트립을 완벽히 지원합니다(인라인 및 1536D OOS 모두 무손실 복원).
 
+### 2.3 `SPARSEVEC(D)` 희소 벡터 데이터 타입 (Phase 4 WP-13)
+```sql
+CREATE TABLE hybrid_docs (
+    id         INT PRIMARY KEY,
+    content    VARCHAR(4096),
+    dense_emb  VECTOR(1024),
+    sparse_emb SPARSEVEC(30522)   -- SPLADE / BGE-M3 / BM25 어휘 공간
+);
+```
+- **허용 차원 (`D`)**: `1 <= D <= 1,000,000`, 비영 원소 수(`nnz`) `0 <= nnz <= 16,384` (범위 위반 시 에러 `-1436`).
+- **텍스트 리터럴 포맷 (pgvector 호환 1-based)**: `'{idx1:val1,idx2:val2}/D'` (예: `SPARSEVEC_FROM_TEXT('{1:0.8,42:1.5}/30522')`, 빈 벡터 `'{}/30522'`).
+- **온디스크 바이너리 포맷 (12B 헤더 + CSR FP32, Little-Endian)**:
+  ```text
+  [ flags(1B=0) | etype(1B=5) | ext_marker(2B=0xFFFF) | max_dim(4B LE) | nnz(4B LE) | uint32[nnz] LE (0-based) | float32[nnz] LE ]
+  ```
+- **다형성 거리 함수**: `VEC_COSINE_DISTANCE`, `VEC_L2_DISTANCE`, `VEC_NEG_INNER_PRODUCT`, `VEC_L1_DISTANCE`가 `VECTOR`와 `SPARSEVEC` 모두를 자동 판별하여 O(nnz_a + nnz_b) 2-포인터 정확 거리 계산을 수행합니다.
+
 ---
 
-## 3. 내장 SQL 함수 레퍼런스 (`VEC_*`)
+## 3. 내장 SQL 함수 레퍼런스 (`VEC_*`, `SPARSEVEC_*`)
 
-총 **8종**의 네이티브 SQL 함수를 제공합니다.
+총 **25종**(스칼라 23종 + 네이티브 집계 2종)의 SQL 함수를 제공합니다.
 
+### 3.1 변환 · 조회 · 거리 함수 (14종)
 | 함수명 | 인자 | 반환 타입 | 설명 |
 |---|---|---|---|
 | `VEC_FROM_TEXT(str)` | `VARCHAR` | `VECTOR` (`VARBIT`) | `'[f1, f2, ...]'` 문자열을 바이너리 `VECTOR`로 파싱 |
 | `VEC_TO_TEXT(v)` | `VECTOR` | `VARCHAR` | 바이너리 `VECTOR`를 `'[f1,f2,...]'` 문자열로 변환 |
-| `VEC_DIM(v)` | `VECTOR` | `INT` | 벡터의 차원 수 `N` 반환 |
-| `VEC_NORM(v)` | `VECTOR` | `DOUBLE` | 벡터의 유클리드 L2 노름 `sqrt(sum(v[i]^2))` 반환 |
-| `VEC_L2_DISTANCE(v1, v2)` | `VECTOR, VECTOR` | `DOUBLE` | 유클리드 L2 거리 `sqrt(sum((v1[i]-v2[i])^2))` (낮을수록 유사) |
-| `VEC_COSINE_DISTANCE(v1, v2)` | `VECTOR, VECTOR` | `DOUBLE` | 코사인 거리 `1 - cos(v1, v2)` (범위 `[0, 2]`, 낮을수록 유사) |
-| `VEC_NEG_INNER_PRODUCT(v1, v2)` | `VECTOR, VECTOR` | `DOUBLE` | 음의 내적 `-dot(v1, v2)` (`ASC` 정렬로 최대 내적 검색용) |
-| `VEC_INDEX_STATS([index_name])` | 선택(`VARCHAR`) | `VARCHAR` (JSON) | 서버 실시간 벡터 캐시/인덱스 상태·건전성 진단 JSON 반환 |
+| `VEC_DIM(v)` | `VECTOR` | `INT` | 밀집 벡터의 차원 수 `N` 반환 |
+| `VEC_NORM(v)` | `VECTOR` | `DOUBLE` | 유클리드 L2 노름 `sqrt(sum(v[i]^2))` 반환 |
+| `VEC_L2_DISTANCE(v1, v2)` | `VECTOR`/`SPARSEVEC` × 2 | `DOUBLE` | 유클리드 L2 거리 (낮을수록 유사) |
+| `VEC_COSINE_DISTANCE(v1, v2)` | `VECTOR`/`SPARSEVEC` × 2 | `DOUBLE` | 코사인 거리 `1 - cos(v1, v2)` (범위 `[0, 2]`, 낮을수록 유사) |
+| `VEC_NEG_INNER_PRODUCT(v1, v2)` | `VECTOR`/`SPARSEVEC` × 2 | `DOUBLE` | 음의 내적 `-dot(v1, v2)` (`ASC` 정렬로 최대 내적 검색용) |
+| `VEC_L1_DISTANCE(v1, v2)` | `VECTOR`/`SPARSEVEC` × 2 | `DOUBLE` | 맨해튼(L1) 거리 `sum(|v1[i] - v2[i]|)` (Phase 4 WP-11) |
+| `VEC_HAMMING_DISTANCE(v1, v2)` | `VECTOR`/`BQ1` × 2 | `DOUBLE` | 1비트 부호화 해밍 거리(popcnt, Phase 4 WP-11) |
+| `VEC_JACCARD_DISTANCE(v1, v2)` | `VECTOR`/`BQ1` × 2 | `DOUBLE` | 1비트 이진 자카드 거리 `1 - |A∩B|/|A∪B|` (Phase 4 WP-11) |
+| `SPARSEVEC_FROM_TEXT(str)` | `VARCHAR` | `SPARSEVEC` | `'{1:0.5,42:1.2}/30522'` 문자열을 바이너리 `SPARSEVEC`로 파싱 |
+| `SPARSEVEC_TO_TEXT(sv)` | `SPARSEVEC` | `VARCHAR` | 바이너리 `SPARSEVEC`를 1-based 텍스트로 변환 |
+| `SPARSEVEC_DIM(sv)` | `SPARSEVEC` | `INT` | 희소 벡터 논리 차원 `max_dim` 반환 |
+| `SPARSEVEC_NNZ(sv)` | `SPARSEVEC` | `INT` | 희소 벡터 비영 원소 수 `nnz` 반환 |
+
+### 3.2 벡터 산술 · 유틸리티 · 하이브리드 RRF · 진단 함수 (9종, Phase 4 WP-12)
+| 함수명 | 인자 | 반환 타입 | 설명 |
+|---|---|---|---|
+| `VEC_ADD(v1, v2)` | `VECTOR, VECTOR` | `VECTOR` | 원소별 덧셈 (오버플로우 시 `-1434`) |
+| `VEC_SUB(v1, v2)` | `VECTOR, VECTOR` | `VECTOR` | 원소별 뺄셈 |
+| `VEC_MUL(v1, v2)` | `VECTOR, VECTOR` | `VECTOR` | 원소별 곱셈(Hadamard product) |
+| `VEC_SCALE(v, s)` | `VECTOR, DOUBLE` | `VECTOR` | 스칼라 배수 `v * s` |
+| `VEC_NORMALIZE(v)` | `VECTOR` | `VECTOR` | L2 단위 정규화 `v / ||v||_2` (영벡터는 그대로 반환) |
+| `VEC_SUBVECTOR(v, start, len)` | `VECTOR, INT, INT` | `VECTOR` | 1-based 부분 벡터 슬라이스(Matryoshka 차원 축소용, 범위 초과 시 `-1435`) |
+| `VEC_CONCAT(v1, v2)` | `VECTOR, VECTOR` | `VECTOR` | 두 벡터 연결 (합 차원 `<= 16384`) |
+| `VEC_RRF_SCORE(r1, r2 [, k])` | `INT, INT [, INT]` | `DOUBLE` | Reciprocal Rank Fusion 점수 `1/(k+r1) + 1/(k+r2)` (NULL 순위 0 처리, 기본 `k=60`) |
+| `VEC_INDEX_STATS([index_name])` | 선택(`VARCHAR`) | `VARCHAR` (JSON) | 서버 실시간 벡터 캐시/인덱스 상태·건전성·리빌드 진행 상태 JSON 반환 |
+
+### 3.3 네이티브 벡터 집계 함수 (2종, Phase 4 WP-12)
+| 함수명 | 인자 | 반환 타입 | 설명 |
+|---|---|---|---|
+| `VEC_SUM(v)` | `VECTOR` | `VECTOR` | 그룹 내 FP64 고정밀 누적 합(`GROUP BY`, `HAVING`, 병렬 스캔 지원) |
+| `VEC_AVG(v)` | `VECTOR` | `VECTOR` | 그룹 내 센트로이드(평균 벡터) 단일 SQL 계산 |
 
 ### 사용 예시
 ```sql
@@ -118,31 +162,42 @@ SELECT VEC_INDEX_STATS('idx_docs_emb');
 ```sql
 CREATE VECTOR INDEX <index_name>
     ON <table_name> (<vector_column>)
-    [WITH (<option_name> = <value> [, ...])];
+    [WITH (<option_name> = <value> [, ...])]
+    [WHERE <partial_predicate>];
 ```
 
 #### `WITH (...)` 옵션 전체 명세
 | 옵션명 (별칭) | 허용 값 | 기본값 | 설명 |
 |---|---|---|---|
-| `TYPE` | `'HNSW'` | `'HNSW'` | 벡터 인덱스 알고리즘 유형 |
-| `METRIC` (`DISTANCE`) | `'COSINE'`, `'L2'` (`'EUCLIDEAN'`), `'IP'` (`'INNER_PRODUCT'`, `'NEG_IP'`) | `'COSINE'` | 거리 메트릭. 검색 시 대응하는 `VEC_*_DISTANCE` 함수와 일치해야 인덱스 스캔(`S_VECTOR_SCAN`) 적용 |
-| `M` | `4` ~ `64` | `16` | HNSW 노드당 최대 양방향 연결 수 (클수록 재현율 ↑, 메모리·빌드 시간 ↑) |
-| `EF_CONSTRUCTION` | `16` ~ `1024` | `64` | 인덱스 빌드 시 후보 탐색 폭 (클수록 그래프 품질 ↑, 빌드 시간 ↑) |
-| `QUANTIZATION` | `'FP32'` (`'NONE'`), `'FP16'` (`'HALF'`), `'INT8'` (`'SQ8'`), `'PQ8'` (`'PQ'`) | `'INT8'` | 그래프 노드 내 벡터 양자화 방식 |
+| `TYPE` | `'HNSW'`, `'SPARSE_INV'` | `'HNSW'` | 밀집 HNSW 또는 희소 역색인(`SPARSEVEC` 전용, Phase 4 WP-13) |
+| `METRIC` (`DISTANCE`) | `'COSINE'`, `'L2'` (`'EUCLIDEAN'`), `'IP'` (`'INNER_PRODUCT'`, `'NEG_IP'`), `'L1'` (`'MANHATTAN'`) | `'COSINE'` | 거리 메트릭. 검색 시 대응하는 `VEC_*_DISTANCE` 함수와 일치해야 `S_VECTOR_SCAN` 적용 |
+| `M` | `4` ~ `64` | `16` | HNSW 노드당 최대 양방향 연결 수 |
+| `EF_CONSTRUCTION` | `16` ~ `1024` | `64` | 인덱스 빌드 시 후보 탐색 폭 |
+| `QUANTIZATION` | `'FP32'` (`'NONE'`), `'FP16'` (`'HALF'`), `'INT8'` (`'SQ8'`), `'PQ8'` (`'PQ'`), **`'BQ1'`** (`'BINARY'`) | `'INT8'` | 그래프 노드 벡터 양자화 (`BQ1`: 1비트 32x 압축 + 비대칭 FP32 LUT) |
 | `STORAGE` (`STORAGE_VERSION`) | `'AUX_TABLE'` (`'AUX'`, `'V1'`, `1`), `'DIRECT_PAGE'` (`'DIRECT'`, `'V2'`, `2`) | `'AUX_TABLE'` | 그래프 저장소 백엔드 선택 |
+| **`PARALLEL`** | `1` ~ `64` | `vector_build_threads` | 인덱스 빌드 병렬 워커 스레드 수 (Phase 4 WP-16) |
 
-#### 생성 예시
+#### 생성 예시 (부분 인덱스 · 파티션 로컬 인덱스 · 희소 역색인 · BQ1 포함)
 ```sql
--- 기본 권장 설정 (COSINE + INT8 + AUX_TABLE)
-CREATE VECTOR INDEX idx_docs_emb ON documents (embedding);
+-- 1. 기본 권장 설정 (COSINE + INT8 + PARALLEL=4)
+CREATE VECTOR INDEX idx_docs_emb ON documents (embedding) WITH (PARALLEL=4);
 
--- 고정밀 2배 압축 (FP16)
-CREATE VECTOR INDEX idx_docs_fp16 ON documents (embedding)
-WITH (TYPE='HNSW', DISTANCE='COSINE', M=16, EF_CONSTRUCTION=100, QUANTIZATION='FP16');
+-- 2. 초고압축 1비트 이진 양자화 (BQ1: 1536D 32x 압축, 192 B/vec)
+CREATE VECTOR INDEX idx_docs_bq1 ON documents (embedding)
+WITH (TYPE='HNSW', DISTANCE='COSINE', QUANTIZATION='BQ1', M=16, EF_CONSTRUCTION=64);
 
--- 대규모 1536D 초고압축(64x) + DirectPage v2 고속 스토리지
-CREATE VECTOR INDEX idx_docs_v2_pq8 ON documents (embedding)
-WITH (TYPE='HNSW', DISTANCE='COSINE', STORAGE='DIRECT_PAGE', QUANTIZATION='PQ8', M=16, EF_CONSTRUCTION=64);
+-- 3. 희소 벡터 역색인 (SPARSE_INV, Exact Recall=1.000)
+CREATE VECTOR INDEX idx_docs_sparse ON hybrid_docs (sparse_emb)
+WITH (TYPE='SPARSE_INV', DISTANCE='INNER_PRODUCT');
+
+-- 4. 부분 벡터 인덱스 (멀티테넌트 / 소프트 삭제 테이블: WHERE 조건 만족 행만 색인)
+CREATE VECTOR INDEX idx_docs_active ON documents (embedding)
+WITH (TYPE='HNSW', DISTANCE='COSINE', QUANTIZATION='INT8')
+WHERE deleted = 0 AND status = 'ACTIVE';
+
+-- 5. 파티션 테이블 로컬 벡터 인덱스 (RANGE / LIST / HASH 자동 지원)
+CREATE VECTOR INDEX idx_part_emb ON partitioned_docs (embedding)
+WITH (TYPE='HNSW', DISTANCE='COSINE', QUANTIZATION='INT8');
 ```
 
 ### 4.2 인덱스 삭제 (`DROP VECTOR INDEX` / `DROP INDEX`)
@@ -153,25 +208,29 @@ DROP VECTOR INDEX idx_docs_emb ON documents;
 DROP INDEX idx_docs_emb ON documents;
 ```
 
-### 4.3 인덱스 재구축 및 툼스톤 정리 (`ALTER VECTOR INDEX`)
-대량의 `DELETE` 또는 `UPDATE` 이후 HNSW 그래프에 쌓인 툼스톤(tombstone) 노드를 물리적으로 제거하고 그래프 연결 품질(및 PQ8 코드북)을 복원합니다.
+### 4.3 인덱스 재구축, 파티션 단위 리빌드 및 온라인 무중단 `REBUILD CONCURRENTLY`
+대량의 `DELETE` 또는 `UPDATE` 이후 HNSW 그래프에 쌓인 툼스톤(tombstone) 노드를 물리적으로 제거하고 그래프 연결 품질(및 PQ8 코드북)을 복원합니다. **Phase 4 WP-16**부터는 읽기/쓰기 트래픽을 차단하지 않는 **`REBUILD CONCURRENTLY`**와 **파티션 단위 리빌드**를 지원합니다.
 ```sql
--- 표준 재구축/압축 문법 (REBUILD와 COMPACT 모두 지원)
+-- 1. 표준 오프라인 재구축/압축 문법 (REBUILD와 COMPACT 모두 지원)
 ALTER VECTOR INDEX idx_docs_emb ON documents REBUILD;
 ALTER VECTOR INDEX idx_docs_emb ON documents COMPACT;
 
--- 일반 ALTER INDEX 문법도 벡터 인덱스 자동 감지
-ALTER INDEX idx_docs_emb ON documents REBUILD;
-ALTER INDEX idx_docs_emb ON documents COMPACT;
-```
-- 기존 인덱스의 `metric`, `M`, `ef_construction`, `quantization`, `storage_version` 및 부모 테이블의 TDE 암호화 설정이 그대로 유지됩니다.
-- 완료 시 `xcache` 실행 계획 캐시와 `VectorGraphCache`가 자동 무효화됩니다.
+-- 2. 온라인 무중단 재구축 (Shadow Graph + Dual-Write Capture + Catch-Up + Atomic Swap)
+ALTER VECTOR INDEX idx_docs_emb ON documents REBUILD CONCURRENTLY;
 
-### 4.4 부모 테이블 DDL 자동 연동
-다음 DDL 수행 시 연관된 벡터 인덱스와 내부 카탈로그(`_cub_vector_indexes`), 보조 테이블(`__cub_vec_*_meta`, `__cub_vec_*_graph`), 캐시가 자동으로 정리/동기화됩니다.
+-- 3. 파티션 로컬 벡터 인덱스 단위 재구축 (오프라인 / 온라인)
+ALTER VECTOR INDEX idx_part_emb ON partitioned_docs PARTITION (p2026) REBUILD;
+ALTER VECTOR INDEX idx_part_emb ON partitioned_docs PARTITION (p2026) REBUILD CONCURRENTLY;
+```
+- `REBUILD CONCURRENTLY`는 Shadow 보조 테이블(`__cub_vec_sh_*`, 부모 TDE 자동 상속)에 압축 그래프를 병렬 구축하는 동안 동시 읽기/쓰기를 무차단 처리하며, 동일 인덱스에 중복 실행 시 에러 `-1438`로 안전하게 거부됩니다.
+- 완료 시 `_cub_vector_indexes` 카탈로그 갱신, 구 보조 테이블 자동 정리, `xcache` 실행 계획 캐시와 `VectorGraphCache`가 자동 무효화됩니다.
+
+### 4.4 부모 테이블 및 파티션 DDL 자동 연동
+다음 DDL 수행 시 연관된 벡터 인덱스와 내부 카탈로그(`_cub_vector_indexes`, `_cub_vector_index_ext`), 보조 테이블(`__cub_vec_*_meta`, `__cub_vec_*_graph`), 캐시가 자동으로 정리/동기화됩니다.
 - **`DROP TABLE tbl`**: 해당 테이블의 모든 벡터 인덱스 및 보조 테이블 자동 삭제
 - **`TRUNCATE TABLE tbl`**: 해당 테이블의 모든 벡터 인덱스 그래프 자동 초기화
 - **`ALTER TABLE tbl DROP COLUMN emb`**: 해당 벡터 컬럼에 생성된 벡터 인덱스 자동 삭제
+- **파티션 7종 DDL 자동 동기화 (Phase 4 WP-15)**: `ADD PARTITION`, `DROP PARTITION`, `TRUNCATE PARTITION`, `REORGANIZE PARTITION`, `COALESCE PARTITION`, `REMOVE PARTITIONING`, `PROMOTE PARTITION` 수행 시 로컬 벡터 인덱스가 자동 생성·재구축·승격·정리됩니다.
 - **TDE 상속**: 부모 테이블에 `ENCRYPT = AES` 또는 `ENCRYPT = ARIA`가 설정된 경우, 벡터 보조 테이블에도 동일한 TDE 알고리즘이 자동 적용됩니다.
 
 ---
@@ -254,6 +313,9 @@ SET TRACE OFF;
 | `vector_max_scan_tuples` | `20000` | `100` ~ `1000000` | **가능** | Iterative `S_VECTOR_SCAN`에서 단일 질의가 검사할 최대 튜플 상한. 저선택도(1~2%) 필터에서 결과 부족 시 상향 |
 | `vector_prefilter_threshold` | `2000` | `0` ~ `100000` | **가능** | B-Tree 필터 추정 행 수가 이 값 이하이면 Mode A(Pre-Filter)를 우선 선택. `0`이면 항상 `S_VECTOR_SCAN` 우선 |
 | `vector_oos_threshold` | `256` | `64` ~ `8192` | 재시작 필요 | 이 차원 수 이상인 `VECTOR(N)` 컬럼을 OOS(Out-of-Line Storage)로 자동 저장 |
+| **`vector_build_threads`** | `0` (자동) | `0` ~ `64` | **가능** | `CREATE/REBUILD VECTOR INDEX` 병렬 워커 스레드 수 (`0`: `min(8, max(4, cores/2))`, Phase 4 WP-16) |
+| **`vector_build_memory_limit`** | `512M` | `32M` ~ `64G` | **가능** | 이 크기 초과 시 2-Pass 압축 스트리밍 빌드 자동 전환(OOM 방지, Phase 4 WP-16) |
+| **`vector_concurrent_rebuild_batch`** | `1024` | `64` ~ `65536` | **가능** | `REBUILD CONCURRENTLY` Catch-Up 1회 배치 리플레이 크기 (Phase 4 WP-16) |
 
 ### 동적 튜닝 예시
 ```sql
@@ -295,17 +357,20 @@ SELECT VEC_INDEX_STATS('idx_docs_v2_pq8');
 | JSON 필드 | 설명 |
 |---|---|
 | `found` | 인덱스 존재 여부 (`true` / `false`) |
-| `index_id`, `index_name` | 내부 64비트 인덱스 ID 및 이름 |
-| `dim`, `metric`, `quantization` | 차원, 거리 메트릭(`L2`/`COSINE`/`IP`), 양자화(`FP32`/`FP16`/`INT8`/`PQ8`) |
+| `index_id`, `index_name`, `index_type` | 내부 64비트 인덱스 ID, 이름, 유형 (`"HNSW"` / `"SPARSE_INV"`) |
+| `dim`, `metric`, `quantization` | 차원, 거리 메트릭(`L2`/`COSINE`/`IP`/`L1`), 양자화(`FP32`/`FP16`/`INT8`/`PQ8`/`BQ1`/`SPARSE_FP32`) |
 | `storage_version`, `storage_backend` | `1`/`"AUX_TABLE"` 또는 `2`/`"DIRECT_PAGE"` |
 | `m`, `ef_construction` | HNSW 빌드 파라미터 |
+| `is_partial`, `filter_sql` | 부분 벡터 인덱스 여부 및 정규화된 `WHERE` 조건식 (Phase 4 WP-14) |
+| `is_partition_parent`, `partition_count` | 파티션 논리 부모 인덱스 여부 및 하위 로컬 파티션 인덱스 수 (Phase 4 WP-15) |
+| `streaming_build`, `parallel_threads`, `rebuild_in_progress`, `rebuild_phase` | 스트리밍 빌드 여부, 병렬 스레드 수, 온라인 리빌드 진행 상태(`IDLE`/`SNAPSHOT`/`CATCHUP`/`SWAP`, Phase 4 WP-16) |
 | `entry_node_id`, `max_level`, `next_node_id`, `version_epoch` | 그래프 진입점, 최대 레벨, 다음 노드 ID, HA/재구축 에폭 |
 | `live_nodes`, `tombstone_nodes`, `upper_level_nodes` | 현재 활성 L0 노드 수, 논리 삭제된 툼스톤 수, 상위 레이어 노드 수 |
 | `tombstone_ratio` | `tombstone_nodes / (live_nodes + tombstone_nodes)` 비율 |
 | `recommend_rebuild` | **`tombstone_ratio >= 0.25 && tombstone_nodes >= 10`** 시 `true` |
 | `pq_subspaces`, `pq_compression_ratio` | `PQ8` 사용 시 서브스페이스 수 및 압축 배율 (미사용 시 `0`) |
 | `slot_dir_entries`, `slot_dir_hits`, `slot_dir_misses`, `batch_page_sorts` | `DirectPageVectorStore (v2)` O(1) 디렉터리 엔트리/히트/미스/페이지 정렬 배치 횟수 |
-| `simd_isa`, `cache_*` | 전역 SIMD ISA 및 `VectorGraphCache` 통계 |
+| `simd_isa`, `f16c_enabled`, `cache_*` | 전역 SIMD ISA (`AVX2_FMA_F16C` 등), 하드웨어 F16C 활성 여부, `VectorGraphCache` 통계 |
 
 ### 8.3 자동화 헬스체크 쿼리 (`JSON_EXTRACT` 연동)
 ```sql
@@ -344,15 +409,22 @@ FROM _cub_vector_indexes;
 | **`-1430`** | `ER_VECTOR_DIMENSION_MISMATCH` | 벡터 차원이 일치하지 않습니다: 기대값 N, 입력값 M. | `VECTOR(1536)` 컬럼에 1024차원 입력, 또는 서로 다른 차원의 두 벡터에 거리 함수 호출 → 임베딩 모델 출력 차원 일치 확인 |
 | **`-1431`** | `ER_VECTOR_INDEX_OPTION_INVALID` | 잘못된 벡터 인덱스 옵션 'K': 사유. | `WITH (...)` 절에 지원하지 않는 옵션 값 지정 → 4.1절 옵션표 참조 |
 | **`-1432`** | `ER_VECTOR_ORDER_NOT_SUPPORTED` | VECTOR 타입은 직접 대소 비교를 지원하지 않습니다. 벡터 거리 함수를 사용하십시오. | `WHERE v1 < v2` 또는 `ORDER BY embedding` 직접 사용 → `ORDER BY VEC_COSINE_DISTANCE(embedding, ?) ASC`로 변경 |
+| **`-1433`** | `ER_VECTOR_UNSUPPORTED_OP` | 현재 벡터 타입 또는 양자화 조합에서 지원하지 않는 연산입니다: `%1$s`. | `SPARSEVEC`과 밀집 전용 함수 혼용 등 → 호환 타입/메트릭 조합 사용 |
+| **`-1434`** | `ER_VECTOR_NUMERIC_OVERFLOW` | 벡터 연산 결과가 유한 FP32 범위를 초과했습니다. | `VEC_ADD`/`VEC_MUL`/`VEC_SCALE` 결과 `Inf`/`NaN` 발생 → 입력 스케일 정규화 |
+| **`-1435`** | `ER_VECTOR_SLICE_OUT_OF_RANGE` | `VEC_SUBVECTOR` 범위(시작=%1$d, 길이=%2$d)가 벡터 차원(%3$d)을 벗어났습니다. | 1-based `start < 1`, `len < 1`, 또는 `start + len - 1 > dim` → 범위 보정 |
+| **`-1436`** | `ER_SPARSEVEC_INVALID_DIMENSION` | `SPARSEVEC` 차원은 %1$d 이상 %2$d 이하이어야 하며 비영원소 수는 %3$d 이하이어야 합니다. | `max_dim`이 `1..1,000,000` 초과 또는 `nnz > 16,384` → 차원/희소도 검증 |
+| **`-1437`** | `ER_VECTOR_PARTIAL_PRED_INVALID` | 부분 벡터 인덱스의 `WHERE` 조건이 유효하지 않습니다: `%1$s`. | 부분 인덱스 `WHERE`에 서브쿼리/비결정 함수/미지원 식 사용 → 단순 비교/논리/IN/IS NULL 술어로 작성 |
+| **`-1438`** | `ER_VECTOR_REBUILD_IN_PROGRESS` | 벡터 인덱스 '%1$s'에 대해 이미 온라인 리빌드가 진행 중입니다. | 동일 인덱스에 `REBUILD CONCURRENTLY` 중복 실행 → 진행 중인 리빌드 완료 후 재시도 |
 
 ---
 
 ## 10. JDBC 및 전자정부프레임워크 5.0 (Spring AI / LangChain4j) 연동
 
 ### 10.1 JDBC 드라이버 (`cubrid-jdbc-11.4.0-vector.jar`)
-- `cubrid.jdbc.driver.CUBRIDVector`: 불변 바이너리 벡터 래퍼 클래스 (`MIN_DIM=1`, `MAX_DIM=16384`, `NaN`/`Inf` 사전 검증, Little-Endian 직렬화).
-- `PreparedStatement.setObject(idx, new CUBRIDVector(floatArr))` 및 `setObject(idx, floatArr)` 직접 바인딩 지원.
-- `ResultSet.getObject(col, CUBRIDVector.class)` 및 `getObject(col, float[].class)` 직접 조회 지원.
+- `cubrid.jdbc.driver.CUBRIDVector`: 불변 밀집 벡터 래퍼 클래스 (`MIN_DIM=1`, `MAX_DIM=16384`, `NaN`/`Inf` 사전 검증, Little-Endian 직렬화).
+- **`cubrid.jdbc.driver.CUBRIDSparseVector`** (Phase 4 WP-17): 불변 희소 CSR 벡터 래퍼 클래스 (`MIN_DIM=1`, `MAX_DIM=1,000,000`, `MAX_NNZ=16,384`, 12B `etype=5` 바이너리 호환, 1-based 텍스트 `parse("{1:0.5,42:1.25}/30522")` / `toString()`).
+- `PreparedStatement.setObject(idx, new CUBRIDVector(...))`, `setObject(idx, floatArr)`, `setObject(idx, new CUBRIDSparseVector(...))` 직접 바인딩 지원.
+- `ResultSet.getObject(col, CUBRIDVector.class)`, `getObject(col, float[].class)`, `getObject(col, CUBRIDSparseVector.class)` 직접 조회 지원.
 
 ```java
 float[] queryVec = embeddingModel.embed("전자정부프레임워크 5.0 RAG 설정");
@@ -399,7 +471,6 @@ try (PreparedStatement ps = conn.prepareStatement(
 
 ## 11. 알려진 제약사항
 
-1. **복합/표현식 벡터 인덱스**: 현재 `CREATE VECTOR INDEX`는 단일 `VECTOR(N)` 컬럼만 지원합니다.
-2. **파티션 테이블 벡터 인덱스**: 현재 릴리스에서는 비파티션 일반 테이블 기준의 벡터 인덱스를 공식 지원합니다.
-3. **온라인 무중단 리빌드**: `ALTER VECTOR INDEX ... REBUILD/COMPACT`는 실행 동안 대상 인덱스 메타 쓰기 락을 사용하므로 저부하 시간대 수행을 권장합니다.
-4. **PQ8 초기 학습 데이터**: `QUANTIZATION='PQ8'` 인덱스 생성 시 기존 테이블이 비어 있는 상태에서 소량 단건 입력만 누적되면 초기 코드북이 기본 시드로 동작하므로, 대량 적재 후 `CREATE VECTOR INDEX` 또는 적재 완료 후 `ALTER VECTOR INDEX ... REBUILD`를 수행하면 최적의 PQ8 코드북과 최고 재현율을 얻을 수 있습니다.
+1. **복합/표현식 벡터 인덱스**: 현재 `CREATE VECTOR INDEX`는 단일 `VECTOR(N)` 또는 `SPARSEVEC(D)` 컬럼만 지원합니다.
+2. **부분 벡터 인덱스 술어 범위**: `WHERE` 조건은 결정론적 단일 테이블 컬럼 비교(`=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`)를 지원하며, 서브쿼리나 비결정 함수(`SYSDATE`, `RAND` 등)는 에러 `-1437`로 거부됩니다.
+3. **PQ8 초기 학습 데이터**: `QUANTIZATION='PQ8'` 인덱스 생성 시 기존 테이블이 비어 있는 상태에서 소량 단건 입력만 누적되면 초기 코드북이 기본 시드로 동작하므로, 대량 적재 후 `CREATE VECTOR INDEX` 또는 적재 완료 후 `ALTER VECTOR INDEX ... REBUILD [CONCURRENTLY]`를 수행하면 최적의 PQ8 코드북과 최고 재현율을 얻을 수 있습니다.
