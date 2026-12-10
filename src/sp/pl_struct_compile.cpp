@@ -184,7 +184,7 @@ namespace cubpl
 
 	int dependencies_size = 0;
 	deserializator.unpack_int (dependencies_size);
-	if (dependencies_size > 0)
+	if (dependencies_size > 0 && deserializator.check_count (dependencies_size, 1))
 	  {
 	    dependencies.resize (dependencies_size);
 	    for (int i = 0; i < dependencies_size; i++)
@@ -195,7 +195,7 @@ namespace cubpl
 
 	int correlation_uses_size = 0;
 	deserializator.unpack_int (correlation_uses_size);
-	if (correlation_uses_size > 0)
+	if (correlation_uses_size > 0 && deserializator.check_count (correlation_uses_size, 1))
 	  {
 	    correlation_uses.resize (correlation_uses_size);
 	    for (int i = 0; i < correlation_uses_size; i++)

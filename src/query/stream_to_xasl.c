@@ -3271,8 +3271,20 @@ stx_build_pl_sig (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_TYPE * sig)
   int size, offset;
 
   ptr = or_unpack_int (ptr, (int *) &size);
+  /* the size only bounds the unpacker: it is not checked against the end of the stream (CBRD-28511 3-14) */
+  if (size < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
+      stx_set_xasl_errcode (thread_p, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE);
+      return NULL;
+    }
   packing_unpacker unpacker (ptr, size);
   unpacker.unpack_all (*sig);
+  if (unpacker.has_error ())
+    {
+      stx_set_xasl_errcode (thread_p, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE);
+      return NULL;
+    }
 
   return (char *) unpacker.get_curr_ptr ();
 }
@@ -3284,8 +3296,20 @@ stx_build_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_ARRAY_T
   int size, offset;
 
   ptr = or_unpack_int (ptr, (int *) &size);
+  /* the size only bounds the unpacker: it is not checked against the end of the stream (CBRD-28511 3-14) */
+  if (size < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
+      stx_set_xasl_errcode (thread_p, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE);
+      return NULL;
+    }
   packing_unpacker unpacker (ptr, size);
   unpacker.unpack_all (*sig_array);
+  if (unpacker.has_error ())
+    {
+      stx_set_xasl_errcode (thread_p, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE);
+      return NULL;
+    }
 
   return (char *) unpacker.get_curr_ptr ();
 }

@@ -703,6 +703,11 @@ exit:
 	{
 	  prepare_info info;
 	  info.unpack (unpacker);
+	  if (unpacker.has_error ())
+	    {
+	      /* a malformed reply from the client: register nothing from it, the Java side gets it as it is */
+	      return m_stack->send_data_to_java (b);
+	    }
 
 	  m_stack->add_query_handler (info.handle_id);
 	}
@@ -737,6 +742,11 @@ exit:
 	{
 	  execute_info info;
 	  info.unpack (unpacker);
+	  if (unpacker.has_error ())
+	    {
+	      /* a malformed reply from the client: register nothing from it, the Java side gets it as it is */
+	      return m_stack->send_data_to_java (b);
+	    }
 
 	  query_result_info &current_result_info = info.qresult_info;
 	  int stmt_type = current_result_info.stmt_type;
@@ -956,6 +966,11 @@ exit:
 	{
 	  make_outresult_info info;
 	  info.unpack (unpacker);
+	  if (unpacker.has_error ())
+	    {
+	      /* a malformed reply from the client */
+	      return er_errid ();
+	    }
 
 	  const query_result_info &current_result_info = info.qresult_info;
 	  query_cursor *cursor = m_stack->get_cursor (current_result_info.query_id);

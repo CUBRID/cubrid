@@ -282,7 +282,7 @@ namespace cubmethod
     deserializator.unpack_int (num_markers);
     deserializator.unpack_int (num_column_info);
 
-    if (num_column_info > 0)
+    if (num_column_info > 0 && deserializator.check_count (num_column_info, 1))
       {
 	column_infos.resize (num_column_info);
 	for (int i = 0; i < (int) num_column_info; i++)
@@ -436,6 +436,12 @@ namespace cubmethod
   {
     deserializator.unpack_int (num_args);
     deserializator.unpack_bool (is_first_out);
+    /* every argument is packed in at least one byte: check before sizing the vectors */
+    if (!deserializator.check_count (num_args, 1))
+      {
+	num_args = 0;
+	is_first_out = false;
+      }
 
     dbval_args.resize (is_first_out ? num_args + 1 : num_args);
     param_modes.resize (num_args);
@@ -578,6 +584,11 @@ namespace cubmethod
     if (has_parameter > 0)
       {
 	deserializator.unpack_int (parameter_cnt);
+	/* every parameter is packed in at least one byte: check before sizing the vectors */
+	if (!deserializator.check_count (parameter_cnt, 1))
+	  {
+	    parameter_cnt = 0;
+	  }
 
 	param_values.resize (parameter_cnt);
 	param_modes.resize (parameter_cnt);
@@ -703,6 +714,10 @@ namespace cubmethod
       {
 	deserializator.unpack_int (stmt_type);
 	deserializator.unpack_int (num_markers);
+	if (!deserializator.check_count (num_column_info, 1))
+	  {
+	    num_column_info = 0;
+	  }
 
 	column_infos.resize (num_column_info);
 	for (int i = 0; i < (int) num_column_info; i++)
@@ -840,7 +855,7 @@ namespace cubmethod
     deserializator.unpack_int (index);
     deserializator.unpack_int (num_attributes);
 
-    if (num_attributes > 0)
+    if (num_attributes > 0 && deserializator.check_count (num_attributes, 1))
       {
 	dbvalue_java sp_val;
 
@@ -889,7 +904,7 @@ namespace cubmethod
     int num_fetched;
     deserializator.unpack_int (num_fetched);
 
-    if (num_fetched > 0)
+    if (num_fetched > 0 && deserializator.check_count (num_fetched, 1))
       {
 	tuples.resize (num_fetched);
 	for (int i = 0; i < num_fetched; i++)
@@ -932,7 +947,7 @@ namespace cubmethod
 
     int num_column_info;
     deserializator.unpack_int (num_column_info);
-    if (num_column_info > 0)
+    if (num_column_info > 0 && deserializator.check_count (num_column_info, 1))
       {
 	column_infos.resize (num_column_info);
 	for (int i = 0; i < (int) num_column_info; i++)
@@ -983,7 +998,7 @@ namespace cubmethod
 
     int num_column_info;
     deserializator.unpack_int (num_column_info);
-    if (num_column_info > 0)
+    if (num_column_info > 0 && deserializator.check_count (num_column_info, 1))
       {
 	column_infos.resize (num_column_info);
 	for (int i = 0; i < (int) num_column_info; i++)
