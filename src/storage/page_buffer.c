@@ -9235,7 +9235,8 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 	      /* a refused page fix (PGBUF_IS_LATCH_REFUSED_ERROR), not an unexpected error. a code of its own, not the
 	       * latch timeout: it names the wait, and it is not in the default call_stack_dump_activation_list, so
 	       * waits that time out together do not queue on the error log for call stack dumps. */
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PB_FREE_BUFFER_TIMEDOUT, 2, src_vpid->volid, src_vpid->pageid);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PB_FREE_BUFFER_TIMEDOUT, 2, src_vpid->volid,
+		      src_vpid->pageid);
 	    }
 	}
     }
