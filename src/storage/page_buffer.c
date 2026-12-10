@@ -9193,14 +9193,20 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 	      goto end;
 	    }
 
-	  if (r == ER_CSS_PTHREAD_COND_TIMEDOUT && thread_p->resume_status == THREAD_ALLOC_BCB_SUSPENDED
-	      && logtb_is_current_active (thread_p) == false)
+	  if (r == ER_CSS_PTHREAD_COND_TIMEDOUT && thread_p->resume_status == THREAD_ALLOC_BCB_SUSPENDED)
 	    {
-	      /* rollback, postpone operation, etc. must not fail by the timeout. like latch waits
-	       * (pgbuf_timed_sleep), wait again. the thread is still in the waiter queue and the entry lock is
-	       * held as for the first wait. */
-	      pgbuf_make_latch_timeout (&to, pgbuf_latch_timeout_msecs);
-	      goto wait_again;
+	      /* judged from the descriptor: logtb_is_current_active () asserts on the system transaction when it is
+	       * not active, as in restart recovery and a system operation postpone. */
+	      LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+	      if (tdes == NULL || !LOG_ISTRAN_ACTIVE (tdes))
+		{
+		  /* rollback, postpone operation, recovery, etc. must not fail by the timeout. like latch waits
+		   * (pgbuf_timed_sleep), wait again. the thread is still in the waiter queue and the entry lock is
+		   * held as for the first wait. */
+		  pgbuf_make_latch_timeout (&to, pgbuf_latch_timeout_msecs);
+		  goto wait_again;
+		}
 	    }
 
 	  /* no victim was assigned. an interrupt or shutdown wakeup may have changed the status after the timeout. */

@@ -4252,8 +4252,10 @@ oos_resolve_intent_vfid (THREAD_ENTRY *thread_p, oos_reclaim_intent_header &head
  * on, this thread holds no heap page here, so the wait for the header closes no latch cycle (CBRD-28012). A
  * malformed chain is left and reported, and the others are reclaimed (oos_reclaim_skip_if_permanent); so is
  * an intent whose heap has no OOS file. Any other error does not return: it stops the server before the
- * postpone is marked done (oos_reclaim_fail_stop). That includes a wait that timed out: unlike vacuum's
- * notification consumer, a postpone has no later run to leave it to (CBRD-28377).
+ * postpone is marked done (oos_reclaim_fail_stop), even one vacuum's notification consumer treats as transient,
+ * because a postpone has no later run to leave it to (CBRD-28377). A page latch or free page buffer wait does
+ * not end with a timeout here: the transaction is not active during a postpone, so it waits again
+ * (pgbuf_timed_sleep, pgbuf_allocate_bcb).
  */
 int
 oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)

@@ -37292,7 +37292,7 @@ btree_merge_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
 		   * is not promoted does. Fixed after the changes, it undid them and failed the removal of the key,
 		   * which vacuum does not try again (CBRD-28426). */
 		  error_code = btree_get_next_page (thread_p, right_page, &next_page);
-		  if (error_code == ER_LK_PAGE_TIMEOUT || error_code == ER_LK_UNILATERALLY_ABORTED)
+		  if (PGBUF_IS_LATCH_REFUSED_ERROR (error_code))
 		    {
 		      er_clear ();
 		      error_code = NO_ERROR;
