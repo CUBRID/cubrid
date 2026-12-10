@@ -83,5 +83,6 @@ extern bool pt_compare_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * expr1,
 
 extern bool pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, UINTPTR inner_id,
 						   PT_NODE * from_list);
+extern void pt_semi_anti_clear_do_not_fold (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 #endif /* _SEMANTIC_CHECK_H_ */
