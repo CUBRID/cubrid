@@ -170,8 +170,8 @@ jobs:
           wan() { awk 'NR>2 {n=$1; sub(/:.*/,"",n); if (n!="lo") r+=$2} END {print r+0}' /proc/net/dev; }
           rx0=$(wan)
           git config --global fetch.unpackLimit 1
-          # Commits, not branches: tc/pr-<N> and probe/* are gone once their work ends.
-          BRANCH_TESTCASES="$tc_sha" BRANCH_TESTTOOLS="$WANT_CTP_SHA" /entrypoint.sh checkout "$SUITE"
+          # Commits, not branches: tc/pr-<N> and probe/* are gone once their work ends. TC_BRANCH only names the local branch.
+          BRANCH_TESTCASES="$tc_sha" TC_BRANCH="$tc_branch" BRANCH_TESTTOOLS="$WANT_CTP_SHA" /entrypoint.sh checkout "$SUITE"
           echo "refresh WAN: $(( ($(wan) - rx0) / 1048576 )) MB · /rw $(df -h /rw | awk 'END {print $3}') used"
           printf 'tc_sha=%s\ntc_branch=%s\n' "$(git -C "$TC_DIR" rev-parse HEAD)" "$tc_branch" > "$SHARD_DIR/tc.read"
 
@@ -631,7 +631,7 @@ jobs:
               docker_run() {
                 echo "[ -d CUBRID ] && [ -s $1.list ] && docker run --rm --pull always$token -v \"\$PWD/CUBRID:/home/CUBRID\" -v \"\$PWD:/repro\" -v \"\$PWD/reports:/tmp/tests\" \\"
                 echo "  $TEST_IMAGE bash -lc '/entrypoint.sh checkout $SUITE &&"
-                echo "    BRANCH_TESTCASES=$tc_sha BRANCH_TESTTOOLS=$CTP_SHA /entrypoint.sh checkout $SUITE &&"
+                echo "    BRANCH_TESTCASES=$tc_sha TC_BRANCH=$tc_branch BRANCH_TESTTOOLS=$CTP_SHA /entrypoint.sh checkout $SUITE &&"
                 echo "    /entrypoint.sh keep $1 $WORKDIR/$tc_root /repro/$1.list && /entrypoint.sh test $SUITE'"
               }
               echo "### Reproduce the failures"
