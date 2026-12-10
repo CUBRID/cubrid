@@ -866,10 +866,13 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_INDEX_BUILD_PARALLEL_LEAF "index_build_parallel_leaf"
 /* eager receive: the transaction thread waits on its socket for the next request */
 #define PRM_NAME_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS "eager_receive_window_in_msecs"
+#define PRM_NAME_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL "plan_cache_bind_stats_check_interval"
 
 #define PRM_NAME_ENABLE_ACCOUNT_POLICY "enable_account_policy"
 #define PRM_NAME_OOS_TRIGGER_THRESHOLD "oos_trigger_threshold"
 #define PRM_NAME_HA_ENABLE_REPLICATION_OPTION "ha_enable_replication_option"
+
+#define PRM_NAME_MAX_PREPARED_TRANSACTIONS "max_prepared_transactions"
 
 // #endregion
 
@@ -989,6 +992,10 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
       *(err) = (SYSPRM_ERR) (*((prm)->get_dup)) ((void *) (out_val), PRM_BIGINT, (void *) (in_val), PRM_BIGINT); \
     } \
   while (0)
+
+/* the largest integer list: the parameter parser (sysprm_generate_new_value) keeps the count and the values in an
+ * array of PRM_MAX_INT_LIST_COUNT + 1 integers */
+#define PRM_MAX_INT_LIST_COUNT 1023
 
 /*
  * Macros to access bit fields
@@ -5912,6 +5919,32 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
+  {PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+   PRM_NAME_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 60}},
+   {false, {.i = 60}},
+   {false, {.i = 86400}},
+   {false, {.i = 0}},		/* 0: check at every fingerprint */
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* The transaction table keeps this many indices for 2PC branches that are prepared and wait for their decision,
+   * on top of the max_clients connections. 0 takes 20 percent of max_clients (at least 1); see NUM_PREPARED_TRANS. */
+  {PRM_ID_MAX_PREPARED_TRANSACTIONS,
+   PRM_NAME_MAX_PREPARED_TRANSACTIONS,
+   (PRM_FOR_SERVER),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = CSS_MAX_CLIENT_COUNT}},
+   {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
 };
 
 /* The PL server (cub_pl) is a separate Java process that hard-codes the ordinals of the
@@ -6315,6 +6348,9 @@ static void prm_ini_take_ha_node_lists (INI_TABLE * ini, const char *section, bo
 static void prm_report_bad_entry (const char *key, int line, int err, const char *where);
 static SYSPRM_ERR sysprm_get_param_range (SYSPRM_PARAM * prm, void *min, void *max);
 static int prm_check_range (SYSPRM_PARAM * prm, void *value);
+#if defined (SERVER_MODE)
+static SYSPRM_ERR prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value);
+#endif /* SERVER_MODE */
 static int prm_set (SYSPRM_PARAM * prm, const char *value, bool set_flag);
 static int prm_set_force (SYSPRM_PARAM * prm, const char *value);
 static int prm_set_default (SYSPRM_PARAM * prm);
@@ -9316,6 +9352,11 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 		}
 	      else
 		{
+		  /* a negative value is stored as it is; it must fit in int to keep its meaning (-1 infinite) */
+		  if (*dup_val < INT_MIN)
+		    {
+		      return PRM_ERR_BAD_VALUE;
+		    }
 		  val = (int) *dup_val;
 		}
 	    }
@@ -9327,6 +9368,17 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 	    {
 	      return PRM_ERR_BAD_VALUE;
 	    }
+	}
+      else if (PRM_HAS_TIME_UNIT (prm))
+	{
+	  /* sysprm_generate_new_value gives a time value as INT64; it is stored as int without conversion */
+	  INT64 dup_val = *((INT64 *) value);
+
+	  if (dup_val < INT_MIN || dup_val > INT_MAX)
+	    {
+	      return PRM_ERR_BAD_VALUE;
+	    }
+	  val = (int) dup_val;
 	}
       else
 	{
@@ -9420,6 +9472,139 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 
   return PRM_ERR_NO_ERROR;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * prm_check_stored_range () - check a value that is already in the stored unit against the limits of the parameter
+ *
+ * return     : PRM_ERR_NO_ERROR, PRM_ERR_BAD_VALUE or PRM_ERR_BAD_RANGE
+ * prm (in)   : system parameter
+ * value (in) : value in the stored unit, as a client packs it after sysprm_generate_new_value
+ *
+ * NOTE: prm_check_range converts a value from the user unit and compares the result with the limits, so the limits
+ *       are in the stored unit and this function compares the value with them directly. The rounding of the float
+ *       limits of a parameter with a different unit is the same as in prm_check_range, so a value the client accepts
+ *       is accepted here too. Types without limits (bool, string, integer list) have no range to check.
+ */
+static SYSPRM_ERR
+prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
+{
+  if (PRM_IS_INTEGER (prm) || PRM_IS_KEYWORD (prm))
+    {
+      if ((prm->upper_limit.is_null == false && PRM_GET_INT (prm->upper_limit) < value->i)
+	  || (prm->lower_limit.is_null == false && PRM_GET_INT (prm->lower_limit) > value->i))
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+    }
+  else if (PRM_IS_FLOAT (prm))
+    {
+      float lower = 0, upper = 0;
+
+      if (!isfinite (value->f))
+	{
+	  /* a comparison with NaN is false, so the limits would not refuse it */
+	  return PRM_ERR_BAD_VALUE;
+	}
+      if (prm->upper_limit.is_null == false)
+	{
+	  upper = PRM_GET_FLOAT (prm->upper_limit);
+	}
+      if (prm->lower_limit.is_null == false)
+	{
+	  lower = PRM_GET_FLOAT (prm->lower_limit);
+	}
+      if (PRM_DIFFERENT_UNIT (prm))
+	{
+	  upper = ceilf (upper * 100) / 100;
+	  lower = ceilf (lower * 100) / 100;
+	}
+
+      if ((prm->upper_limit.is_null == false && upper < value->f)
+	  || (prm->lower_limit.is_null == false && lower > value->f))
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+    }
+  else if (PRM_IS_BIGINT (prm))
+    {
+      if ((prm->upper_limit.is_null == false && PRM_GET_BIGINT (prm->upper_limit) < value->bi)
+	  || (prm->lower_limit.is_null == false && PRM_GET_BIGINT (prm->lower_limit) > value->bi))
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+    }
+
+  return PRM_ERR_NO_ERROR;
+}
+
+/*
+ * sysprm_check_server_assignments () - check on the server a list of changes a client asked for
+ *
+ * return	     : PRM_ERR_NO_ERROR or the error of the first change that is refused
+ * assignments (in)  : list of changes unpacked from the request
+ * need_dba (out)    : true if a change is for a parameter only a DBA group member may change
+ *
+ * NOTE: The client checks these rules and more before it sends the request (sysprm_validate_change_parameters and
+ *       db_set_system_parameters), but the server cannot trust the request. The server checks again what it reads
+ *       or what could harm it; checks of the client for values the server keeps for the session but does not use
+ *       (for example optimization_level or the names of the intl_* languages) are not repeated. The checks are:
+ *       - the parameter can be changed on-line (PRM_USER_CHANGE, or PRM_TEST_CHANGE in test mode);
+ *       - the value is within the limits of the parameter, and a float value is finite;
+ *       - the time zone string is a valid region, because applying it reads the string;
+ *       - a parameter that is not a session parameter for the client needs a DBA group member, which the caller
+ *         checks, because it needs the transaction of the client.
+ *       Changes for parameters that are neither for server nor for session are skipped, as when they are applied
+ *       (sysprm_change_parameter_values): a client sends them in the same request.
+ */
+SYSPRM_ERR
+sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool * need_dba)
+{
+  const SYSPRM_PARAM *prm = NULL;
+  SYSPRM_ERR rc = PRM_ERR_NO_ERROR;
+
+  assert (need_dba != NULL);
+  *need_dba = false;
+
+  for (; assignments != NULL; assignments = assignments->next)
+    {
+      prm = GET_PRM (assignments->prm_id);
+      if (!PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_SESSION (prm))
+	{
+	  /* not applied on the server */
+	  continue;
+	}
+
+      if (!PRM_USER_CAN_CHANGE (prm) && !(PRM_TEST_CHANGE_ONLY (prm) && prm_get_bool_value (PRM_ID_TEST_MODE)))
+	{
+	  return PRM_ERR_CANNOT_CHANGE;
+	}
+
+      if (prm->id == PRM_ID_TIMEZONE)
+	{
+	  const char *tz_str = assignments->value.str;
+
+	  if (tz_str == NULL || tz_str_to_region (tz_str, strlen (tz_str), NULL) != NO_ERROR)
+	    {
+	      return PRM_ERR_BAD_VALUE;
+	    }
+	}
+
+      rc = prm_check_stored_range (prm, &assignments->value);
+      if (rc != PRM_ERR_NO_ERROR)
+	{
+	  return rc;
+	}
+
+      if (!PRM_IS_FOR_CLIENT (prm) || !PRM_IS_FOR_SESSION (prm))
+	{
+	  *need_dba = true;
+	}
+    }
+
+  return PRM_ERR_NO_ERROR;
+}
+#endif /* SERVER_MODE */
 
 /*
  * sysprm_generate_new_value () - converts string into a system parameter value
@@ -9752,8 +9937,9 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	else
 	  {
 	    val = (float) strtod (value, &end);
-	    if (end == value)
+	    if (end == value || !isfinite (val))
 	      {
+		/* "nan" or "inf" would pass the limit checks */
 		return PRM_ERR_BAD_VALUE;
 	      }
 	    else if (*end != '\0')
@@ -9903,10 +10089,10 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	    char save;
 	    int list_size, tmp;
 
-	    val = (int *) calloc (1024, sizeof (int));	/* max size is 1023 */
+	    val = (int *) calloc (PRM_MAX_INT_LIST_COUNT + 1, sizeof (int));
 	    if (val == NULL)
 	      {
-		size_t size = 1024 * sizeof (int);
+		size_t size = (PRM_MAX_INT_LIST_COUNT + 1) * sizeof (int);
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 		return PRM_ERR_NO_MEM_FOR_PRM;
 	      }
@@ -9925,12 +10111,20 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 		      {
 			if (prm->id == PRM_ID_CALL_STACK_DUMP_ACTIVATION)
 			  {
+			    if (list_size + (int) DIM (call_stack_dump_error_codes) > PRM_MAX_INT_LIST_COUNT)
+			      {
+				/* the list would overflow val */
+				*s = save;
+				free_and_init (val);
+				return PRM_ERR_BAD_VALUE;
+			      }
 			    memcpy (&val[list_size + 1], call_stack_dump_error_codes,
 				    sizeof (call_stack_dump_error_codes));
 			    list_size += DIM (call_stack_dump_error_codes);
 			  }
 			else
 			  {
+			    *s = save;
 			    free_and_init (val);
 			    return PRM_ERR_BAD_VALUE;
 			  }
@@ -9940,8 +10134,10 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 			int result;
 
 			result = parse_int (&tmp, p, 10);
-			if (result != 0)
+			if (result != 0 || list_size >= PRM_MAX_INT_LIST_COUNT)
 			  {
+			    /* not an integer, or the list would overflow val */
+			    *s = save;
 			    free_and_init (val);
 			    return PRM_ERR_BAD_VALUE;
 			  }
@@ -10138,9 +10334,9 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
       /* update the session parameter of the sub-client of this thread, not prm_Def shared with the other clients */
       (void) sysprm_set_session_parameter_value (PRM_SUB_CLIENT_SESSION_PARAM (prm->id), value);
 
-      /* Set the cached parsed session timezone region of this thread */
+      /* Set the cached parsed session timezone region of the sub-client of this thread */
       if (prm->id == PRM_ID_TIMEZONE
-	  && tz_str_to_region (value.str, strlen (value.str), tz_get_client_tz_region_session ()) != NO_ERROR)
+	  && tz_str_to_region (value.str, strlen (value.str), tz_get_sub_client_tz_region_session ()) != NO_ERROR)
 	{
 	  return PRM_ERR_BAD_PARAM;
 	}
@@ -12023,11 +12219,11 @@ sysprm_set_sub_client_session_parameters (const SESSION_PARAM * session_params)
   sysprm_free_sub_client_session_parameters ();
   sysprm_Sub_client_session_params = params;
 
-  /* Set the cached parsed session timezone region of this thread */
+  /* Set the cached parsed session timezone region of the sub-client of this thread */
   timezone = prm_get_string_value (PRM_ID_TIMEZONE);
   if (timezone != NULL)
     {
-      (void) tz_str_to_region (timezone, strlen (timezone), tz_get_client_tz_region_session ());
+      (void) tz_str_to_region (timezone, strlen (timezone), tz_get_sub_client_tz_region_session ());
     }
 
   return NO_ERROR;
@@ -12042,6 +12238,7 @@ void
 sysprm_free_sub_client_session_parameters (void)
 {
   sysprm_free_session_parameters (&sysprm_Sub_client_session_params);
+  tz_reset_sub_client_tz_region_session ();
 }
 #endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 
@@ -12219,6 +12416,11 @@ sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM_DATATYPE dat
 	if (temp == -1)
 	  {
 	    value->integer_list = NULL;
+	  }
+	else if (temp < 0 || temp > PRM_MAX_INT_LIST_COUNT)
+	  {
+	    /* the count comes from the peer; the parser of a client refuses a longer list */
+	    return NULL;
 	  }
 	else
 	  {
@@ -12477,6 +12679,12 @@ sysprm_unpack_assign_values (char *ptr, SYSPRM_ASSIGN_VALUE ** assign_values_ptr
 	}
 
       ptr = or_unpack_int (ptr, &tmp);
+      if (tmp < PRM_FIRST_ID || tmp > PRM_LAST_ID)
+	{
+	  /* the id comes from the peer; do not index the parameter table with it */
+	  free_and_init (assign_val);
+	  goto error;
+	}
       assign_val->prm_id = (PARAM_ID) tmp;
 
       ptr = sysprm_unpack_sysprm_value (ptr, &assign_val->value, GET_PRM (assign_val->prm_id)->datatype);

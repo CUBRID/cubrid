@@ -58,3 +58,6 @@ elseif(WIN32)
 else()
   message( SEND_ERROR "Object factory unit testing is for unix/windows")
 endif ()
+
+add_test(NAME test_object_factory COMMAND test_object_factory)
+set_tests_properties(test_object_factory PROPERTIES TIMEOUT 60)

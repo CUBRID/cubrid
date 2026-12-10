@@ -71,6 +71,10 @@ CUB_THREAD_LOCAL bool tm_Tran_check_interrupt = true;
 CUB_THREAD_LOCAL int tm_Tran_ID = -1;
 CUB_THREAD_LOCAL int tm_Tran_invalidate_snapshot = 1;
 CUB_THREAD_LOCAL LOCK tm_Tran_rep_read_lock = NULL_LOCK;	/* used in RR transaction locking to not lock twice. */
+/* the authorization epoch that the server last reported for this transaction's view; 0 while it has reported none */
+CUB_THREAD_LOCAL INT64 tm_Tran_auth_epoch = 0;
+/* whether this transaction changed an authorization catalog, as the server reported */
+CUB_THREAD_LOCAL bool tm_Tran_auth_own_change = false;
 
 /* read fetch version for current command of transaction
  * must be set before each transaction command.
@@ -78,6 +82,10 @@ CUB_THREAD_LOCAL LOCK tm_Tran_rep_read_lock = NULL_LOCK;	/* used in RR transacti
 CUB_THREAD_LOCAL LC_FETCH_VERSION_TYPE tm_Tran_read_fetch_instance_version = LC_FETCH_MVCC_VERSION;
 static CUB_THREAD_LOCAL int tm_Tran_latest_query_status;
 static CUB_THREAD_LOCAL bool tm_Tran_has_schema_change = false;
+/* how many times the client learned that the server had aborted its transaction (tran_abort_only_client ()) */
+static CUB_THREAD_LOCAL unsigned int tm_Tran_client_abort_count = 0;
+/* whether the last of them was because the server went down */
+static CUB_THREAD_LOCAL bool tm_Tran_client_abort_server_down = false;
 static CUB_THREAD_LOCAL int tm_Tran_schema_undo_epoch = 0;
 
 /* Timeout(milli seconds) for queries.
@@ -119,6 +127,7 @@ static CUB_THREAD_LOCAL DB_NAMELIST *user_savepoint_list = NULL;
 static int tran_add_savepoint (const char *savept_name);
 static void tran_free_list_upto_savepoint (const char *savept_name);
 static void tran_count_schema_undo (void);
+static int tran_set_unilaterally_aborted_error (void);
 
 /*
  * tran_cache_tran_settings - Cache transaction settings
@@ -417,10 +426,15 @@ tran_commit (bool retain_lock)
   /* Increment snapshot version in work space */
   ws_increment_mvcc_snapshot_version ();
 
-  /* clear workspace information and any open query cursors */
+  /* before the triggers after the commit, which run in the next transaction */
+  tm_Tran_auth_epoch = 0;
+  tm_Tran_auth_own_change = false;
+
+  /* clear workspace information and any open query cursors; the authorization caches stay for the next transaction
+   * only after the server committed (a server that answered with a rollback discards them as an abort does) */
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
-      ws_clear_all_hints (retain_lock);
+      ws_clear_all_hints (retain_lock, error_code == NO_ERROR);
       er_stack_clearall ();
     }
 
@@ -559,6 +573,8 @@ tran_abort (void)
   tr_check_rollback_triggers (TR_TIME_AFTER);
 
   tm_Tran_rep_read_lock = NULL_LOCK;
+  tm_Tran_auth_epoch = 0;
+  tm_Tran_auth_own_change = false;
 
   tran_reset_latest_query_status ();
 
@@ -570,18 +586,13 @@ tran_abort (void)
 }
 
 /*
- * tran_unilaterally_abort - Unilaterally abort the current transaction
+ * tran_set_unilaterally_aborted_error - Set ER_LK_UNILATERALLY_ABORTED for the current transaction
  *
- * return: NO_ERROR if all OK, ER status otherwise
- *
- * NOTE:The current transaction is unilaterally aborted by a client
- *              module of the system.
- *              Execute tran_abort & set an error message
+ * return: ER_LK_UNILATERALLY_ABORTED
  */
-int
-tran_unilaterally_abort (void)
+static int
+tran_set_unilaterally_aborted_error (void)
 {
-  int error_code = NO_ERROR;
   char user_name[L_cuserid + 1];
   char host[CUB_MAXHOSTNAMELEN];
   int pid;
@@ -599,6 +610,25 @@ tran_unilaterally_abort (void)
   pid = getpid ();
 
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, tm_Tran_index, user_name, host, pid);
+
+  return ER_LK_UNILATERALLY_ABORTED;
+}
+
+/*
+ * tran_unilaterally_abort - Unilaterally abort the current transaction
+ *
+ * return: NO_ERROR if all OK, ER status otherwise
+ *
+ * NOTE:The current transaction is unilaterally aborted by a client
+ *              module of the system.
+ *              Execute tran_abort & set an error message
+ */
+int
+tran_unilaterally_abort (void)
+{
+  int error_code = NO_ERROR;
+
+  tran_set_unilaterally_aborted_error ();
 
   error_code = tran_abort ();
 
@@ -627,6 +657,8 @@ tran_unilaterally_abort (void)
 int
 tran_abort_only_client (bool is_server_down)
 {
+  tm_Tran_client_abort_count++;
+  tm_Tran_client_abort_server_down = is_server_down;
   tran_count_schema_undo ();
   tm_Tran_has_schema_change = false;
 
@@ -643,7 +675,7 @@ tran_abort_only_client (bool is_server_down)
 
   /* Remove any dirty objects and close all open query cursors.
    * The callers still hold the classes of the failed request while the server-down error unwinds,
-   * so keep the decached objects until ws_final () at the next restart. */
+   * so keep the decached objects until ws_final () (at the next restart, or in db_shutdown_sub () of a sub-client). */
   ws_set_defer_free (is_server_down);
   ws_abort_mops (true);
   ws_filter_dirty ();
@@ -654,6 +686,8 @@ tran_abort_only_client (bool is_server_down)
   stream_from_reset ();
 
   tm_Tran_rep_read_lock = NULL_LOCK;
+  tm_Tran_auth_epoch = 0;
+  tm_Tran_auth_own_change = false;
 
   if (is_server_down == false)
     {
@@ -667,6 +701,54 @@ tran_abort_only_client (bool is_server_down)
     }
 
   return NO_ERROR;
+}
+
+/*
+ * tran_get_client_abort_count - How many times the client has aborted its transaction after the server did
+ *
+ * return: a count to pass later to tran_check_client_abort_since ()
+ */
+unsigned int
+tran_get_client_abort_count (void)
+{
+  return tm_Tran_client_abort_count;
+}
+
+/*
+ * tran_check_client_abort_since - Fail a step that the server aborted the transaction during
+ *
+ * return: NO_ERROR, or the error of the abort
+ *
+ *   count(in): tran_get_client_abort_count () before the step
+ *
+ * NOTE: A step that treats a failure as optional (reading a histogram, for one) clears the error or goes on as if
+ *       nothing happened, and so hides that the transaction was aborted: the statement would then go on in the
+ *       next transaction. The caller fails such a step with this when the transaction was aborted during it
+ *       (CBRD-28653).
+ */
+int
+tran_check_client_abort_since (unsigned int count)
+{
+  int error;
+
+  if (tm_Tran_client_abort_count == count)
+    {
+      return NO_ERROR;
+    }
+
+  error = er_errid ();
+  if (ER_IS_ABORTED_DUE_TO_DEADLOCK (error) || ER_IS_SERVER_DOWN_ERROR (error))
+    {
+      return error;
+    }
+
+  /* the error of the abort was cleared or replaced: set it again, for the cause of the abort */
+  if (tm_Tran_client_abort_server_down)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED, 0);
+      return ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED;
+    }
+  return tran_set_unilaterally_aborted_error ();
 }
 
 /*
@@ -870,7 +952,7 @@ tran_2pc_prepare (void)
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
       db_clear_client_query_result (true, true);
-      ws_clear_all_hints (false);
+      ws_clear_all_hints (false, false);
       er_stack_clearall ();
     }
 
@@ -1029,7 +1111,7 @@ tran_2pc_prepare_global_tran (int gtrid)
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
       db_clear_client_query_result (true, true);
-      ws_clear_all_hints (false);
+      ws_clear_all_hints (false, false);
       er_stack_clearall ();
     }
 

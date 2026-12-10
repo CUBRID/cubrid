@@ -55,6 +55,7 @@
 #include "xserver_interface.h"
 #include "oid.h"
 #include "heap_file.h"
+#include "oos_file.hpp"
 #include "bit.h"
 #include "util_func.h"
 #include "vacuum.h"
@@ -458,6 +459,7 @@ struct file_tempcache
 #endif				/* !NDEBUG */
 
   FILE_TEMPCACHE_TRAN_ENTRY *tran_files;	/* transaction temporary files */
+  int ntran_files;		/* number of entries in tran_files */
 
   /* space info */
   SPACEDB_FILES spacedb_temp;
@@ -743,6 +745,8 @@ STATIC_INLINE int file_temp_retire_internal (THREAD_ENTRY * thread_p, const VFID
 /************************************************************************/
 
 static int file_tempcache_init (void);
+static int file_tempcache_expand (int total_indices);
+static void file_tempcache_init_tran_entry (FILE_TEMPCACHE_TRAN_ENTRY * entry);
 static void file_tempcache_final (void);
 STATIC_INLINE void file_tempcache_lock (void) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void file_tempcache_unlock (void) __attribute__ ((ALWAYS_INLINE));
@@ -841,6 +845,59 @@ file_manager_init (void)
   assert (FILE_DESCRIPTORS_SIZE == sizeof (FILE_DESCRIPTORS));
 
   return file_tempcache_init ();
+}
+
+/*
+ * file_manager_get_tran_index_capacity () - highest number of transaction indices
+ *                                           the file manager tables can hold
+ *
+ * return : number of indices, or 0 when there is nothing to check
+ *
+ * Note: Used to check that the file manager followed the transaction table after
+ *     logtb_expand_trantable() grew it. Zero means the check does not apply:
+ *     either the tables are not allocated yet, which is the state before
+ *     file_manager_init(), or this is a standalone build, where
+ *     file_get_tempcache_entry_index() always answers zero and the single entry
+ *     tran_files holds is all there is to hold - the transaction index does not
+ *     select it, so the transaction table growing past it means nothing.
+ */
+int
+file_manager_get_tran_index_capacity (void)
+{
+#if !defined (SERVER_MODE)
+  return 0;
+#else /* !defined (SERVER_MODE) */
+  return file_Tempcache.tran_files == NULL ? 0 : file_Tempcache.ntran_files;
+#endif /* !defined (SERVER_MODE) */
+}
+
+/*
+ * file_manager_expand_tran_entries () - grow the file manager tables indexed by
+ *                                       transaction index
+ *
+ * return : ER_OUT_OF_VIRTUAL_MEMORY or NO_ERROR
+ *
+ *   total_indices(in): new number of transaction indices
+ *
+ * Note: The temporary file cache keeps one list per transaction index and is
+ *     sized when the transaction table is first defined. logtb_expand_trantable()
+ *     grows the transaction table past that during recovery, so the cache has to
+ *     follow or it is indexed past its end.
+ *
+ *     Growing moves the pthread_mutex_t embedded in each list. That is safe only
+ *     because the expanding thread is the sole user of the file manager during
+ *     recovery, the same premise lock_expand_tran_lock_table() relies on.
+ */
+int
+file_manager_expand_tran_entries (int total_indices)
+{
+#if !defined (SERVER_MODE)
+  return NO_ERROR;
+#else /* !defined (SERVER_MODE) */
+  assert (log_Gl.rcv_phase != LOG_RESTARTED);
+
+  return file_tempcache_expand (total_indices);
+#endif /* !defined (SERVER_MODE) */
 }
 
 /*
@@ -4071,6 +4128,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
   int offset;
   VPID vpid_ftab;
   PAGE_PTR page_ftab = NULL;
+  bool is_oos = false;
 
   assert (vfid != NULL && !VFID_ISNULL (vfid));
 
@@ -4117,6 +4175,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 
   assert (is_temp == FILE_IS_TEMPORARY (fhead));
   assert (FILE_IS_TEMPORARY (fhead) || log_check_system_op_is_started (thread_p));
+  is_oos = !FILE_IS_TEMPORARY (fhead) && fhead->type == FILE_OOS;
 
   error_code = file_table_collect_all_vsids (thread_p, page_fhead, &vsid_collector);
   if (error_code != NO_ERROR)
@@ -4276,6 +4335,14 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 	  goto exit;
 	}
       pgbuf_unfix_and_init (thread_p, page_fhead);
+    }
+
+  if (is_oos)
+    {
+      /* on DROP and cleanfiledb, vacuum was notified of the drop before this destroy, so no hint of the file can be
+       * added later. on the undo of a create, the file was never published, so nothing else could add one. drop them
+       * before the sectors, and with them the VFID, can go to a new file (CBRD-28578). */
+      oos_bestspace_drop_file (thread_p, *vfid);
     }
 
   /* release occupied sectors on disk */
@@ -9471,11 +9538,14 @@ file_temp_preserve (THREAD_ENTRY * thread_p, const VFID * vfid)
 static int
 file_tempcache_init (void)
 {
-  int memsize = 0;
+  size_t memsize = 0;
 #if defined (SERVER_MODE)
   int ntrans = logtb_get_number_of_total_tran_indices () + 1;
+  /* the free entries are a cache for the transactions that work, as in develop sized before 2PC branches had indices */
+  int nworking = MAX_NTRANS + 1;
 #else
   int ntrans = 1;
+  int nworking = 1;
 #endif
 
   /* file_Tempcache.tran_files cannot be NULL if file_Tempcache is initialized */
@@ -9483,7 +9553,7 @@ file_tempcache_init (void)
 
   /* initialize free entry list... used to avoid entry allocation/deallocation */
   file_Tempcache.free_entries = NULL;
-  file_Tempcache.nfree_entries_max = ntrans * 8;	/* I set 8 per transaction, maybe there is a better value */
+  file_Tempcache.nfree_entries_max = nworking * 8;	/* I set 8 per transaction, maybe there is a better value */
   file_Tempcache.nfree_entries = 0;
 
   /* initialize temporary file cache. we keep two separate lists for numerable and regular files */
@@ -9508,22 +9578,83 @@ file_tempcache_init (void)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset (file_Tempcache.tran_files, 0, memsize);
-
-
   for (int i = 0; i < ntrans; i++)
     {
-      pthread_mutex_init (&file_Tempcache.tran_files[i].mutex, NULL);
-#if !defined (NDEBUG)
-      file_Tempcache.tran_files[i].owner_mutex = -1;
-#endif
+      file_tempcache_init_tran_entry (&file_Tempcache.tran_files[i]);
     }
+  file_Tempcache.ntran_files = ntrans;
 
   /* stats */
   memset (&file_Tempcache.spacedb_temp, 0, sizeof (file_Tempcache.spacedb_temp));
 
   /* all ok */
   return NO_ERROR;
+}
+
+/*
+ * file_tempcache_expand () - grow the per transaction temporary file lists
+ *
+ * return : ER_OUT_OF_VIRTUAL_MEMORY or NO_ERROR
+ *
+ *   total_indices(in): new number of transaction indices
+ *
+ * Note: tran_files is indexed by transaction index, so it has to cover every
+ *     index the transaction table can hand out. realloc is the only failure
+ *     point, so a failure leaves the cache untouched.
+ *
+ *     Growing in place moves the existing entries and the mutex each one carries.
+ *     See lock_expand_tran_lock_slots () for what makes that safe during recovery.
+ */
+static int
+file_tempcache_expand (int total_indices)
+{
+  FILE_TEMPCACHE_TRAN_ENTRY *new_tran_files;
+  int ntrans = total_indices + 1;	/* the spare slot file_tempcache_init () keeps */
+  size_t memsize;
+  int i;
+
+  if (file_Tempcache.tran_files == NULL || ntrans <= file_Tempcache.ntran_files)
+    {
+      /* not initialized yet, or already large enough */
+      return NO_ERROR;
+    }
+
+  memsize = ntrans * sizeof (FILE_TEMPCACHE_TRAN_ENTRY);
+  new_tran_files = (FILE_TEMPCACHE_TRAN_ENTRY *) realloc (file_Tempcache.tran_files, memsize);
+  if (new_tran_files == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  file_Tempcache.tran_files = new_tran_files;
+
+  for (i = file_Tempcache.ntran_files; i < ntrans; i++)
+    {
+      file_tempcache_init_tran_entry (&file_Tempcache.tran_files[i]);
+    }
+
+  file_Tempcache.ntran_files = ntrans;
+
+  return NO_ERROR;
+}
+
+/*
+ * file_tempcache_init_tran_entry () - set up the temporary file list of one transaction index
+ *
+ * return : void
+ *
+ *   entry (out) : the list
+ *
+ * Note: file_tempcache_init () and file_tempcache_expand () set up their lists with this.
+ */
+static void
+file_tempcache_init_tran_entry (FILE_TEMPCACHE_TRAN_ENTRY * entry)
+{
+  memset (entry, 0, sizeof (FILE_TEMPCACHE_TRAN_ENTRY));
+  pthread_mutex_init (&entry->mutex, NULL);
+#if !defined (NDEBUG)
+  entry->owner_mutex = -1;
+#endif
 }
 
 /*
@@ -9535,7 +9666,6 @@ static void
 file_tempcache_final (void)
 {
   int tran = 0;
-  int ntrans;
 
   /* file_Tempcache.tran_files cannot be NULL if file_Tempcache is initialized */
   if (file_Tempcache.tran_files == NULL)
@@ -9543,16 +9673,11 @@ file_tempcache_final (void)
       return;
     }
 
-#if defined (SERVER_MODE)
-  ntrans = logtb_get_number_of_total_tran_indices ();
-#else
-  ntrans = 1;
-#endif
-
   file_tempcache_lock ();
 
-  /* free all transaction lists... they should be empty anyway, but be conservative */
-  for (tran = 0; tran < ntrans; tran++)
+  /* Walk what was actually allocated. Reading the transaction index count again here
+   * would miss any growth this cache did not follow, and walk past the array. */
+  for (tran = 0; tran < file_Tempcache.ntran_files; tran++)
     {
       file_tempcache_lock_tran_entry (&file_Tempcache.tran_files[tran]);
       if (file_Tempcache.tran_files[tran].head != NULL)
@@ -9564,6 +9689,7 @@ file_tempcache_final (void)
       pthread_mutex_destroy (&file_Tempcache.tran_files[tran].mutex);
     }
   free_and_init (file_Tempcache.tran_files);
+  file_Tempcache.ntran_files = 0;
 
   /* temporary volumes are removed, we don't have to destroy files */
   file_tempcache_free_entry_list (&file_Tempcache.cached_not_numerable);
@@ -10735,6 +10861,7 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
   int error_code = NO_ERROR;
 #if defined (SERVER_MODE)
   bool is_dropped = false;
+  MVCCID oldest_visible_mvccid;
 #endif
 
   assert (log_check_system_op_is_started (thread_p));
@@ -10753,9 +10880,13 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
   context->hfid_out->vfid.fileid = item->fileid;
 
 #if defined (SERVER_MODE)
-  /* we need it to check vacuum won't consider this dropped. */
-  error_code = vacuum_is_file_dropped (thread_p, &is_dropped, &context->hfid_out->vfid,
-				       logtb_get_current_mvccid (thread_p));
+  /* vacuum skips every record of this VFID whose MVCCID precedes the one of its dropped-file entry. any active
+   * transaction, not only this one, may write the reused file, so check with the global oldest visible MVCCID, which
+   * never follows an active MVCCID: reuse the file only when no active transaction got its MVCCID before the drop.
+   * the oldest visible MVCCID also stays behind a snapshot older than the drop, so an old reader defers the reuse
+   * too; a new heap gets a new file meanwhile. */
+  oldest_visible_mvccid = log_Gl.mvcc_table.get_global_oldest_visible ();
+  error_code = vacuum_is_file_dropped (thread_p, &is_dropped, &context->hfid_out->vfid, oldest_visible_mvccid);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -10764,9 +10895,9 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
     }
   if (is_dropped)
     {
-      file_log ("file_tracker_item_reuse_heap", "can't reuse heap file %d|%d with mvccid %llu because vacuum thinks it "
-		"is dropped.\n", VFID_AS_ARGS (&context->hfid_out->vfid),
-		(unsigned long long) logtb_get_current_mvccid (thread_p));
+      file_log ("file_tracker_item_reuse_heap", "can't reuse heap file %d|%d with oldest visible mvccid %llu because "
+		"vacuum thinks it is dropped.\n", VFID_AS_ARGS (&context->hfid_out->vfid),
+		(unsigned long long) oldest_visible_mvccid);
       VFID_SET_NULL (&context->hfid_out->vfid);
       return NO_ERROR;
     }
@@ -12568,9 +12699,8 @@ file_tracker_item_spacedb (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FILE_
       spacedb_ftype = SPACEDB_INDEX_FILE;
       break;
     case FILE_OOS:
-      /* OOS is table-owned storage, but FILE_OOS has no separate SPACEDB category. Fold it into heap totals to keep
-       * the spacedb wire/output format stable; a dedicated OOS line requires a separate output/protocol change. */
-      spacedb_ftype = SPACEDB_HEAP_FILE;
+      /* OOS file of a heap; counted apart from the heap file itself */
+      spacedb_ftype = SPACEDB_OOS_FILE;
       break;
     case FILE_HEAP:
     case FILE_HEAP_REUSE_SLOTS:

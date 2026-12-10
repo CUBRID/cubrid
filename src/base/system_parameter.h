@@ -596,8 +596,13 @@ enum param_id
   /* eager receive: the transaction thread waits on its socket for the next request */
   PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
 
+  /* how long a client trusts the statistics it checked for a bind fingerprint (histogram_cl.cpp) */
+  PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+
+  PRM_ID_MAX_PREPARED_TRANSACTIONS,
+
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS
+  PRM_LAST_ID = PRM_ID_MAX_PREPARED_TRANSACTIONS
 };
 typedef enum param_id PARAM_ID;
 
@@ -838,6 +843,9 @@ extern "C"
   extern void sysprm_free_session_parameters (SESSION_PARAM ** session_parameters);
 
 #if !defined (CS_MODE)
+#if defined (SERVER_MODE)
+  extern SYSPRM_ERR sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool * need_dba);
+#endif
   extern void xsysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments);
   extern void xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values);
   extern SYSPRM_ASSIGN_VALUE *xsysprm_get_force_server_parameters (void);
