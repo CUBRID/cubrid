@@ -1569,8 +1569,14 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 1430 Vector dimension mismatch: expected %1$d, got %2$d.
 1431 Invalid vector index option '%1$s': %2$s.
 1432 Direct ordering comparison is not supported for VECTOR type; use a vector distance function.
+1433 Unsupported vector operation for current type or quantization: %1$s.
+1434 Vector arithmetic result overflowed finite FP32 range.
+1435 Vector subvector range (start=%1$d, len=%2$d) is out of bounds for dimension %3$d.
+1436 Sparse vector dimension must be between %1$d and %2$d with at most %3$d non-zero elements.
+1437 Invalid partial vector index WHERE predicate: %1$s.
+1438 Online rebuild is already in progress for vector index '%1$s'.
 
-1433 Last Error
+1439 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

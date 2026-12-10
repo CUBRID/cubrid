@@ -525,6 +525,11 @@ qdata_aggregate_accumulator_to_accumulator (cubthread::entry *thread_p, cubxasl:
 	}
       break;
 
+    case PT_VEC_SUM:
+    case PT_VEC_AVG:
+      error = db_merge_vec_agg (new_acc->value, acc->value);
+      break;
+
     // JSON_OBJECTAGG: merge the partial objects keeping the FIRST value for each duplicate key, to
     // match the serial result (db_accumulate_json_objectagg ignores ER_JSON_DUPLICATE_KEY, so the
     // first value wins). JSON_MERGE_PRESERVE must not be used here: it wraps duplicate-key values
@@ -883,6 +888,14 @@ qdata_aggregate_value_to_accumulator (cubthread::entry *thread_p, cubxasl::aggre
 
     case PT_JSON_ARRAYAGG:
       if (db_accumulate_json_arrayagg (value, acc->value) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      break;
+
+    case PT_VEC_SUM:
+    case PT_VEC_AVG:
+      if (db_accumulate_vec_agg (value, acc->value) != NO_ERROR)
 	{
 	  return ER_FAILED;
 	}
@@ -2734,6 +2747,15 @@ qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
       if (agg_p->function == PT_GROUP_CONCAT && !DB_IS_NULL (agg_p->accumulator.value))
 	{
 	  db_string_fix_string_size (agg_p->accumulator.value);
+	}
+      if ((agg_p->function == PT_VEC_SUM || agg_p->function == PT_VEC_AVG)
+	  && !DB_IS_NULL (agg_p->accumulator.value))
+	{
+	  error = db_finalize_vec_agg (agg_p->accumulator.value, (agg_p->function == PT_VEC_AVG));
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
 	}
       /* compute averages */
       if (agg_p->accumulator.curr_cnt > 0

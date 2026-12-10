@@ -1839,8 +1839,14 @@
 #define ER_VECTOR_DIMENSION_MISMATCH                -1430
 #define ER_VECTOR_INDEX_OPTION_INVALID              -1431
 #define ER_VECTOR_ORDER_NOT_SUPPORTED               -1432
+#define ER_VECTOR_UNSUPPORTED_OP                    -1433
+#define ER_VECTOR_NUMERIC_OVERFLOW                  -1434
+#define ER_VECTOR_SLICE_OUT_OF_RANGE                -1435
+#define ER_SPARSEVEC_INVALID_DIMENSION              -1436
+#define ER_VECTOR_PARTIAL_PRED_INVALID              -1437
+#define ER_VECTOR_REBUILD_IN_PROGRESS               -1438
 
-#define ER_LAST_ERROR                               -1433
+#define ER_LAST_ERROR                               -1439
 
 /*
  * CAUTION!

@@ -95,6 +95,10 @@ fcode_get_uppercase_name (FUNC_CODE ftype)
       return "JSON_ARRAYAGG";
     case PT_JSON_OBJECTAGG:
       return "JSON_OBJECTAGG";
+    case PT_VEC_SUM:
+      return "VEC_SUM";
+    case PT_VEC_AVG:
+      return "VEC_AVG";
 
     case F_TABLE_SET:
       return "F_TABLE_SET";
@@ -184,6 +188,28 @@ fcode_get_uppercase_name (FUNC_CODE ftype)
       return "VEC_COSINE_DISTANCE";
     case F_VEC_NEG_INNER_PRODUCT:
       return "VEC_NEG_INNER_PRODUCT";
+    case F_VEC_L1_DISTANCE:
+      return "VEC_L1_DISTANCE";
+    case F_VEC_HAMMING_DISTANCE:
+      return "VEC_HAMMING_DISTANCE";
+    case F_VEC_JACCARD_DISTANCE:
+      return "VEC_JACCARD_DISTANCE";
+    case F_VEC_ADD:
+      return "VEC_ADD";
+    case F_VEC_SUB:
+      return "VEC_SUB";
+    case F_VEC_MUL:
+      return "VEC_MUL";
+    case F_VEC_SCALE:
+      return "VEC_SCALE";
+    case F_VEC_NORMALIZE:
+      return "VEC_NORMALIZE";
+    case F_VEC_SUBVECTOR:
+      return "VEC_SUBVECTOR";
+    case F_VEC_CONCAT:
+      return "VEC_CONCAT";
+    case F_VEC_RRF_SCORE:
+      return "VEC_RRF_SCORE";
     case F_VEC_INDEX_STATS:
       return "VEC_INDEX_STATS";
     case F_REGEXP_COUNT:
@@ -272,6 +298,10 @@ fcode_get_lowercase_name (FUNC_CODE ftype)
       return "json_arrayagg";
     case PT_JSON_OBJECTAGG:
       return "json_objectagg";
+    case PT_VEC_SUM:
+      return "vec_sum";
+    case PT_VEC_AVG:
+      return "vec_avg";
 
     case F_SEQUENCE:
       return "sequence";
@@ -356,6 +386,28 @@ fcode_get_lowercase_name (FUNC_CODE ftype)
       return "vec_cosine_distance";
     case F_VEC_NEG_INNER_PRODUCT:
       return "vec_neg_inner_product";
+    case F_VEC_L1_DISTANCE:
+      return "vec_l1_distance";
+    case F_VEC_HAMMING_DISTANCE:
+      return "vec_hamming_distance";
+    case F_VEC_JACCARD_DISTANCE:
+      return "vec_jaccard_distance";
+    case F_VEC_ADD:
+      return "vec_add";
+    case F_VEC_SUB:
+      return "vec_sub";
+    case F_VEC_MUL:
+      return "vec_mul";
+    case F_VEC_SCALE:
+      return "vec_scale";
+    case F_VEC_NORMALIZE:
+      return "vec_normalize";
+    case F_VEC_SUBVECTOR:
+      return "vec_subvector";
+    case F_VEC_CONCAT:
+      return "vec_concat";
+    case F_VEC_RRF_SCORE:
+      return "vec_rrf_score";
     case F_VEC_INDEX_STATS:
       return "vec_index_stats";
     case F_REGEXP_COUNT:

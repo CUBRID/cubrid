@@ -5885,6 +5885,50 @@ qdata_evaluate_function (THREAD_ENTRY * thread_p, regu_variable_node * function_
       return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
 						       db_evaluate_vec_neg_inner_product);
 
+    case F_VEC_L1_DISTANCE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_l1_distance);
+
+    case F_VEC_HAMMING_DISTANCE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_hamming_distance);
+
+    case F_VEC_JACCARD_DISTANCE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_jaccard_distance);
+
+    case F_VEC_ADD:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_add);
+
+    case F_VEC_SUB:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_sub);
+
+    case F_VEC_MUL:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_mul);
+
+    case F_VEC_SCALE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_scale);
+
+    case F_VEC_NORMALIZE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_normalize);
+
+    case F_VEC_SUBVECTOR:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_subvector);
+
+    case F_VEC_CONCAT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_concat);
+
+    case F_VEC_RRF_SCORE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_rrf_score);
+
     case F_VEC_INDEX_STATS:
       {
 	DB_VALUE *arg_val = NULL;

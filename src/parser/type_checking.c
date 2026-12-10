@@ -20320,6 +20320,50 @@ pt_evaluate_function_w_args (PARSER_CONTEXT * parser, FUNC_CODE fcode, DB_VALUE 
       error = db_evaluate_vec_neg_inner_product (result, args, num_args);
       break;
 
+    case F_VEC_L1_DISTANCE:
+      error = db_evaluate_vec_l1_distance (result, args, num_args);
+      break;
+
+    case F_VEC_HAMMING_DISTANCE:
+      error = db_evaluate_vec_hamming_distance (result, args, num_args);
+      break;
+
+    case F_VEC_JACCARD_DISTANCE:
+      error = db_evaluate_vec_jaccard_distance (result, args, num_args);
+      break;
+
+    case F_VEC_ADD:
+      error = db_evaluate_vec_add (result, args, num_args);
+      break;
+
+    case F_VEC_SUB:
+      error = db_evaluate_vec_sub (result, args, num_args);
+      break;
+
+    case F_VEC_MUL:
+      error = db_evaluate_vec_mul (result, args, num_args);
+      break;
+
+    case F_VEC_SCALE:
+      error = db_evaluate_vec_scale (result, args, num_args);
+      break;
+
+    case F_VEC_NORMALIZE:
+      error = db_evaluate_vec_normalize (result, args, num_args);
+      break;
+
+    case F_VEC_SUBVECTOR:
+      error = db_evaluate_vec_subvector (result, args, num_args);
+      break;
+
+    case F_VEC_CONCAT:
+      error = db_evaluate_vec_concat (result, args, num_args);
+      break;
+
+    case F_VEC_RRF_SCORE:
+      error = db_evaluate_vec_rrf_score (result, args, num_args);
+      break;
+
     case F_JSON_QUOTE:
       error = db_evaluate_json_quote (result, args, num_args);
       break;

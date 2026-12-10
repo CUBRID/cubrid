@@ -10105,6 +10105,17 @@ pt_function_to_regu (PARSER_CONTEXT * parser, PT_NODE * function)
 	case F_VEC_L2_DISTANCE:
 	case F_VEC_COSINE_DISTANCE:
 	case F_VEC_NEG_INNER_PRODUCT:
+	case F_VEC_L1_DISTANCE:
+	case F_VEC_HAMMING_DISTANCE:
+	case F_VEC_JACCARD_DISTANCE:
+	case F_VEC_ADD:
+	case F_VEC_SUB:
+	case F_VEC_MUL:
+	case F_VEC_SCALE:
+	case F_VEC_NORMALIZE:
+	case F_VEC_SUBVECTOR:
+	case F_VEC_CONCAT:
+	case F_VEC_RRF_SCORE:
 	case F_VEC_INDEX_STATS:
 	case F_JSON_QUOTE:
 	case F_JSON_REMOVE:
@@ -21624,6 +21635,15 @@ pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PL
       break;
     case F_VEC_NEG_INNER_PRODUCT:
       metric = 2;
+      break;
+    case F_VEC_L1_DISTANCE:
+      metric = 3;
+      break;
+    case F_VEC_HAMMING_DISTANCE:
+      metric = 4;
+      break;
+    case F_VEC_JACCARD_DISTANCE:
+      metric = 5;
       break;
     default:
       return;

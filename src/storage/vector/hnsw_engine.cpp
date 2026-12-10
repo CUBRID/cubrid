@@ -77,6 +77,15 @@ namespace cubvector
 				      reinterpret_cast<const int8_t *> (b.vec_bytes.data ()), b.q_min, b.q_scale,
 				      dim);
       }
+    if (quantization == static_cast<uint8_t> (elem_type::BQ1))
+      {
+	const size_t need = bq1_payload_byte_size (dim);
+	if (a.vec_bytes.size () < need || b.vec_bytes.size () < need)
+	  {
+	    return 1e9f;
+	  }
+	return compute_distance_bq1 (metric, a.vec_bytes.data (), b.vec_bytes.data (), dim);
+      }
     if (quantization == static_cast<uint8_t> (elem_type::FP16))
       {
 	if (a.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (uint16_t)
@@ -104,12 +113,34 @@ namespace cubvector
 				     const hnsw_node_record &node,
 				     const float *query_fp32,
 				     const int8_t *query_int8, float qmin, float qscale,
-				     const std::vector<float> &query_pq_lut) noexcept
+				     const std::vector<float> &query_pq_lut,
+				     const std::vector<uint8_t> &query_bq1,
+				     const std::vector<float> &query_bq1_lut,
+				     float query_bq1_norm) noexcept
   {
     const distance_metric metric = meta.metric;
     const uint8_t quantization = meta.quantization;
     const uint16_t dim = meta.dim;
 
+    if (quantization == static_cast<uint8_t> (elem_type::BQ1))
+      {
+	const size_t need = bq1_payload_byte_size (dim);
+	if (node.vec_bytes.size () < need)
+	  {
+	    return 1e9f;
+	  }
+	if (metric != distance_metric::HAMMING && metric != distance_metric::JACCARD
+	    && !query_bq1_lut.empty ())
+	  {
+	    return compute_distance_bq1_lut (metric, node.vec_bytes.data (),
+					     query_bq1_lut.data (), query_bq1_norm, dim);
+	  }
+	if (query_bq1.size () < need)
+	  {
+	    return 1e9f;
+	  }
+	return compute_distance_bq1 (metric, node.vec_bytes.data (), query_bq1.data (), dim);
+      }
     if (quantization == static_cast<uint8_t> (elem_type::PQ8)
 	&& meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ()
 	&& !query_pq_lut.empty ()
@@ -166,6 +197,13 @@ namespace cubvector
 	dst.vec_bytes.resize (dim);
 	quantize_fp32_to_int8 (fp32_vec, dim, reinterpret_cast<int8_t *> (dst.vec_bytes.data ()),
 			       dst.q_min, dst.q_scale);
+      }
+    else if (quantization == static_cast<uint8_t> (elem_type::BQ1))
+      {
+	dst.vec_bytes.resize (bq1_payload_byte_size (dim));
+	quantize_fp32_to_bq1 (fp32_vec, dim, dst.vec_bytes.data ());
+	dst.q_min = 0.0f;
+	dst.q_scale = 0.0f;
       }
     else if (quantization == static_cast<uint8_t> (elem_type::FP16))
       {
@@ -357,7 +395,7 @@ namespace cubvector
   {
     return eval_node_query_dist (meta_, l0_node,
 				 query_fp32_.data (), query_int8_.data (), query_qmin_, query_qscale_,
-				 query_pq_lut_);
+				 query_pq_lut_, query_bq1_, query_bq1_lut_, query_bq1_norm_);
   }
 
   int hnsw_iter_state::init (cubthread::entry *thread_p,
@@ -410,10 +448,24 @@ namespace cubvector
 
 	query_fp32_.assign (query_fp32, query_fp32 + dim);
 	query_pq_lut_.clear ();
+	query_bq1_.clear ();
+	query_bq1_lut_.clear ();
+	query_bq1_norm_ = 0.0f;
 	if (meta_.quantization == static_cast<uint8_t> (elem_type::INT8))
 	  {
 	    query_int8_.resize (dim);
 	    quantize_fp32_to_int8 (query_fp32, dim, query_int8_.data (), query_qmin_, query_qscale_);
+	  }
+	else if (meta_.quantization == static_cast<uint8_t> (elem_type::BQ1))
+	  {
+	    query_bq1_.resize (bq1_payload_byte_size (dim));
+	    quantize_fp32_to_bq1 (query_fp32, dim, query_bq1_.data ());
+	    if (meta_.metric != distance_metric::HAMMING && meta_.metric != distance_metric::JACCARD)
+	      {
+		const size_t nbytes = (static_cast<size_t> (dim) + 7u) / 8u;
+		query_bq1_lut_.resize (nbytes * 256u);
+		build_bq1_query_lut (query_fp32, dim, query_bq1_lut_.data (), query_bq1_norm_);
+	      }
 	  }
 	else if (meta_.quantization == static_cast<uint8_t> (elem_type::PQ8)
 		 && meta_.pq_codebook != nullptr && meta_.pq_codebook->is_valid ())
@@ -1446,7 +1498,8 @@ namespace cubvector
 
 	const distance_metric metric = iter.meta ().metric;
 	const uint8_t q = iter.meta ().quantization;
-	const int32_t oversample_k = (q == static_cast<uint8_t> (elem_type::PQ8))
+	const int32_t oversample_k = (q == static_cast<uint8_t> (elem_type::PQ8)
+				      || q == static_cast<uint8_t> (elem_type::BQ1))
 				     ? std::max<int32_t> (ef_search * 2, k * 8)
 				     : (q == static_cast<uint8_t> (elem_type::INT8))
 				     ? std::max<int32_t> (ef_search, k * 4)

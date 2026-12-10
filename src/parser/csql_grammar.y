@@ -1648,6 +1648,19 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> VEC_L2_DISTANCE
 %token <cptr> VEC_COSINE_DISTANCE
 %token <cptr> VEC_NEG_INNER_PRODUCT
+%token <cptr> VEC_L1_DISTANCE
+%token <cptr> VEC_HAMMING_DISTANCE
+%token <cptr> VEC_JACCARD_DISTANCE
+%token <cptr> VEC_ADD
+%token <cptr> VEC_SUB
+%token <cptr> VEC_MUL
+%token <cptr> VEC_SCALE
+%token <cptr> VEC_NORMALIZE
+%token <cptr> VEC_SUBVECTOR
+%token <cptr> VEC_CONCAT
+%token <cptr> VEC_RRF_SCORE
+%token <cptr> VEC_SUM
+%token <cptr> VEC_AVG
 %token <cptr> VEC_INDEX_STATS
 %token <cptr> JSON_QUOTE
 %token <cptr> JSON_REMOVE
@@ -15879,6 +15892,34 @@ reserved_func
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+	| VEC_SUM '(' expression_ ')'
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_FUNCTION);
+
+			if (node)
+			  {
+			    node->info.function.function_type = PT_VEC_SUM;
+			    node->info.function.all_or_distinct = PT_ALL;
+			    node->info.function.arg_list = parser_make_link ($3, NULL);
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| VEC_AVG '(' expression_ ')'
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_FUNCTION);
+
+			if (node)
+			  {
+			    node->info.function.function_type = PT_VEC_AVG;
+			    node->info.function.all_or_distinct = PT_ALL;
+			    node->info.function.arg_list = parser_make_link ($3, NULL);
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
 	| JSON_OBJECTAGG '(' expression_list ')'
 		{{
  			PT_NODE *node = parser_new_node (this_parser, PT_FUNCTION);
@@ -16786,6 +16827,61 @@ reserved_func
         | VEC_NEG_INNER_PRODUCT '(' expression_list ')'
 		{{
                     $$ = parser_make_func_with_arg_count (this_parser, F_VEC_NEG_INNER_PRODUCT, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_L1_DISTANCE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_L1_DISTANCE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_HAMMING_DISTANCE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_HAMMING_DISTANCE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_JACCARD_DISTANCE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_JACCARD_DISTANCE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_ADD '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_ADD, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_SUB '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_SUB, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_MUL '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_MUL, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_SCALE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_SCALE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_NORMALIZE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_NORMALIZE, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_SUBVECTOR '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_SUBVECTOR, $3, 3, 3);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_CONCAT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_CONCAT, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_RRF_SCORE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_RRF_SCORE, $3, 2, 3);
 		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
         | VEC_INDEX_STATS '(' expression_list ')'
@@ -21125,6 +21221,19 @@ identifier
 	| VEC_L2_DISTANCE        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| VEC_COSINE_DISTANCE    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| VEC_NEG_INNER_PRODUCT  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_L1_DISTANCE        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_HAMMING_DISTANCE   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_JACCARD_DISTANCE   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_ADD                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_SUB                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_MUL                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_SCALE              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_NORMALIZE          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_SUBVECTOR          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_CONCAT             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_RRF_SCORE          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_SUM                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_AVG                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| VEC_INDEX_STATS        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KEYS                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KILL                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}

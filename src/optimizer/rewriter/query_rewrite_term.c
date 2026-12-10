@@ -808,6 +808,8 @@ qo_null_query_value_is_null (PARSER_CONTEXT * parser, PT_NODE * query, QO_NULL_T
     case PT_GROUP_CONCAT:
     case PT_JSON_ARRAYAGG:
     case PT_JSON_OBJECTAGG:
+    case PT_VEC_SUM:
+    case PT_VEC_AVG:
     case PT_MEDIAN:
     case PT_PERCENTILE_CONT:
     case PT_PERCENTILE_DISC:
@@ -1375,6 +1377,17 @@ qo_null_eval (PARSER_CONTEXT * parser, PT_NODE * node, QO_NULL_TARGET * target)
 	case F_VEC_L2_DISTANCE:
 	case F_VEC_COSINE_DISTANCE:
 	case F_VEC_NEG_INNER_PRODUCT:
+	case F_VEC_L1_DISTANCE:
+	case F_VEC_HAMMING_DISTANCE:
+	case F_VEC_JACCARD_DISTANCE:
+	case F_VEC_ADD:
+	case F_VEC_SUB:
+	case F_VEC_MUL:
+	case F_VEC_SCALE:
+	case F_VEC_NORMALIZE:
+	case F_VEC_SUBVECTOR:
+	case F_VEC_CONCAT:
+	case F_VEC_RRF_SCORE:
 	case F_JSON_QUOTE:
 	case F_JSON_TYPE:
 	case F_JSON_UNQUOTE:
@@ -1474,6 +1487,8 @@ qo_null_empty_agg_value (PT_NODE * node)
     case PT_GROUP_CONCAT:
     case PT_JSON_ARRAYAGG:
     case PT_JSON_OBJECTAGG:
+    case PT_VEC_SUM:
+    case PT_VEC_AVG:
     case PT_MEDIAN:
     case PT_PERCENTILE_CONT:
     case PT_PERCENTILE_DISC:

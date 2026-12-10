@@ -122,6 +122,9 @@ namespace cubvector
     float query_qmin_ = 0.0f;
     float query_qscale_ = 0.0f;
     std::vector<float> query_pq_lut_;
+    std::vector<uint8_t> query_bq1_;
+    std::vector<float> query_bq1_lut_;
+    float query_bq1_norm_ = 0.0f;
 
     int32_t cur_ef_ = 40;
     int32_t max_scan_tuples_ = 20000;

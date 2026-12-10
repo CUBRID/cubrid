@@ -25,6 +25,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -83,6 +86,16 @@ namespace cubvector
     return static_cast<float> (-dot);
   }
 
+  static float scalar_l1_fp32 (const float *a, const float *b, uint16_t dim) noexcept
+  {
+    double sum = 0.0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	sum += std::fabs (static_cast<double> (a[i]) - static_cast<double> (b[i]));
+      }
+    return static_cast<float> (sum);
+  }
+
   static float scalar_l2_sq_int8 (const int8_t *a, float min_a, float scale_a,
 				  const int8_t *b, float min_b, float scale_b, uint16_t dim) noexcept
   {
@@ -133,16 +146,42 @@ namespace cubvector
     return static_cast<float> (-dot);
   }
 
+  static float scalar_l1_int8 (const int8_t *a, float min_a, float scale_a,
+			       const int8_t *b, float min_b, float scale_b, uint16_t dim) noexcept
+  {
+    double sum = 0.0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	double va = static_cast<double> (min_a) + static_cast<double> (static_cast<int> (a[i]) + 127) * static_cast<double> (scale_a);
+	double vb = static_cast<double> (min_b) + static_cast<double> (static_cast<int> (b[i]) + 127) * static_cast<double> (scale_b);
+	sum += std::fabs (va - vb);
+      }
+    return static_cast<float> (sum);
+  }
+
   const simd_ops &get_scalar_ops () noexcept
   {
     static const simd_ops ops = {
       scalar_l2_sq_fp32,
       scalar_cosine_dist_fp32,
       scalar_neg_ip_fp32,
+      scalar_l1_fp32,
       scalar_l2_sq_int8,
       scalar_cosine_dist_int8,
       scalar_neg_ip_int8,
-      "SCALAR"
+      scalar_l1_int8,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      "SCALAR",
+      false
     };
     return ops;
   }
@@ -157,6 +196,11 @@ namespace cubvector
       }
     if (__builtin_cpu_supports ("avx2") && __builtin_cpu_supports ("fma"))
       {
+	unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+	if (__get_cpuid (1, &eax, &ebx, &ecx, &edx) && ((ecx & (1u << 29)) != 0u))
+	  {
+	    return &get_avx2_f16c_ops ();
+	  }
 	return &get_avx2_ops ();
       }
 #endif
@@ -167,6 +211,51 @@ namespace cubvector
   {
     static const simd_ops *const best = select_best_ops ();
     return *best;
+  }
+
+  bool has_f16c_runtime () noexcept
+  {
+    return get_simd_ops ().has_f16c;
+  }
+
+  double compute_hamming_fp32 (const float *a, const float *b, uint16_t dim) noexcept
+  {
+    uint32_t diff = 0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const bool ba = (a[i] > 0.0f);
+	const bool bb = (b[i] > 0.0f);
+	if (ba != bb)
+	  {
+	    ++diff;
+	  }
+      }
+    return static_cast<double> (diff);
+  }
+
+  double compute_jaccard_fp32 (const float *a, const float *b, uint16_t dim) noexcept
+  {
+    uint32_t inter = 0;
+    uint32_t uni = 0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const bool ba = (a[i] > 0.0f);
+	const bool bb = (b[i] > 0.0f);
+	if (ba && bb)
+	  {
+	    ++inter;
+	    ++uni;
+	  }
+	else if (ba || bb)
+	  {
+	    ++uni;
+	  }
+      }
+    if (uni == 0)
+      {
+	return 0.0;
+      }
+    return 1.0 - static_cast<double> (inter) / static_cast<double> (uni);
   }
 
   double compute_distance_fp32 (distance_metric metric, const float *a, const float *b, uint16_t dim) noexcept
@@ -183,6 +272,12 @@ namespace cubvector
 	return static_cast<double> (ops.cosine_dist_fp32 (a, b, dim));
       case distance_metric::NEG_INNER_PRODUCT:
 	return static_cast<double> (ops.neg_ip_fp32 (a, b, dim));
+      case distance_metric::L1:
+	return static_cast<double> (ops.l1_fp32 (a, b, dim));
+      case distance_metric::HAMMING:
+	return compute_hamming_fp32 (a, b, dim);
+      case distance_metric::JACCARD:
+	return compute_jaccard_fp32 (a, b, dim);
       }
     return 1.0;
   }
@@ -211,6 +306,42 @@ namespace cubvector
 	return ops.cosine_dist_int8 (a, min_a, scale_a, b, min_b, scale_b, dim);
       case distance_metric::NEG_INNER_PRODUCT:
 	return ops.neg_ip_int8 (a, min_a, scale_a, b, min_b, scale_b, dim);
+      case distance_metric::L1:
+	return ops.l1_int8 (a, min_a, scale_a, b, min_b, scale_b, dim);
+      case distance_metric::HAMMING:
+	{
+	  uint32_t diff = 0;
+	  for (uint16_t i = 0; i < dim; ++i)
+	    {
+	      const bool ba = (min_a + static_cast<float> (static_cast<int> (a[i]) + 127) * scale_a) > 0.0f;
+	      const bool bb = (min_b + static_cast<float> (static_cast<int> (b[i]) + 127) * scale_b) > 0.0f;
+	      if (ba != bb)
+		{
+		  ++diff;
+		}
+	    }
+	  return static_cast<float> (diff);
+	}
+      case distance_metric::JACCARD:
+	{
+	  uint32_t inter = 0;
+	  uint32_t uni = 0;
+	  for (uint16_t i = 0; i < dim; ++i)
+	    {
+	      const bool ba = (min_a + static_cast<float> (static_cast<int> (a[i]) + 127) * scale_a) > 0.0f;
+	      const bool bb = (min_b + static_cast<float> (static_cast<int> (b[i]) + 127) * scale_b) > 0.0f;
+	      if (ba && bb)
+		{
+		  ++inter;
+		  ++uni;
+		}
+	      else if (ba || bb)
+		{
+		  ++uni;
+		}
+	    }
+	  return (uni == 0) ? 0.0f : static_cast<float> (1.0 - static_cast<double> (inter) / static_cast<double> (uni));
+	}
       }
     return 1.0f;
   }
@@ -388,6 +519,12 @@ namespace cubvector
 
   void quantize_fp32_to_fp16 (const float *src, uint16_t dim, uint16_t *dst) noexcept
   {
+    const simd_ops &ops = get_simd_ops ();
+    if (ops.fp32_to_fp16_batch != nullptr)
+      {
+	ops.fp32_to_fp16_batch (src, dim, dst);
+	return;
+      }
     for (uint16_t i = 0; i < dim; ++i)
       {
 	dst[i] = fp32_to_fp16 (src[i]);
@@ -396,6 +533,12 @@ namespace cubvector
 
   void dequantize_fp16_to_fp32 (const uint16_t *src, uint16_t dim, float *dst) noexcept
   {
+    const simd_ops &ops = get_simd_ops ();
+    if (ops.fp16_to_fp32_batch != nullptr)
+      {
+	ops.fp16_to_fp32_batch (src, dim, dst);
+	return;
+      }
     const float *lut = get_fp16_lut ();
     for (uint16_t i = 0; i < dim; ++i)
       {
@@ -406,10 +549,31 @@ namespace cubvector
   float compute_distance_fp16 (distance_metric metric,
 			       const uint16_t *a, const uint16_t *b, uint16_t dim) noexcept
   {
+    const simd_ops &ops = get_simd_ops ();
+    if (ops.has_f16c)
+      {
+	switch (metric)
+	  {
+	  case distance_metric::L2:
+	    {
+	      float sq = ops.l2_sq_fp16 (a, b, dim);
+	      return (sq > 0.0f) ? std::sqrt (sq) : 0.0f;
+	    }
+	  case distance_metric::COSINE:
+	    return ops.cosine_dist_fp16 (a, b, dim);
+	  case distance_metric::NEG_INNER_PRODUCT:
+	    return ops.neg_ip_fp16 (a, b, dim);
+	  case distance_metric::L1:
+	    return ops.l1_fp16 (a, b, dim);
+	  case distance_metric::HAMMING:
+	  case distance_metric::JACCARD:
+	    break;
+	  }
+      }
+
     constexpr uint16_t CHUNK = 256;
     alignas (32) float buf_a[CHUNK];
     alignas (32) float buf_b[CHUNK];
-    const simd_ops &ops = get_simd_ops ();
 
     switch (metric)
       {
@@ -436,6 +600,52 @@ namespace cubvector
 	      sum += static_cast<double> (ops.neg_ip_fp32 (buf_a, buf_b, n));
 	    }
 	  return static_cast<float> (sum);
+	}
+      case distance_metric::L1:
+	{
+	  double sum = 0.0;
+	  for (uint16_t off = 0; off < dim; off = static_cast<uint16_t> (off + CHUNK))
+	    {
+	      const uint16_t n = static_cast<uint16_t> ((dim - off > CHUNK) ? CHUNK : (dim - off));
+	      dequantize_fp16_to_fp32 (a + off, n, buf_a);
+	      dequantize_fp16_to_fp32 (b + off, n, buf_b);
+	      sum += static_cast<double> (ops.l1_fp32 (buf_a, buf_b, n));
+	    }
+	  return static_cast<float> (sum);
+	}
+      case distance_metric::HAMMING:
+	{
+	  uint32_t diff = 0;
+	  for (uint16_t i = 0; i < dim; ++i)
+	    {
+	      const bool ba = ((a[i] & 0x8000u) == 0u) && ((a[i] & 0x7FFFu) != 0u);
+	      const bool bb = ((b[i] & 0x8000u) == 0u) && ((b[i] & 0x7FFFu) != 0u);
+	      if (ba != bb)
+		{
+		  ++diff;
+		}
+	    }
+	  return static_cast<float> (diff);
+	}
+      case distance_metric::JACCARD:
+	{
+	  uint32_t inter = 0;
+	  uint32_t uni = 0;
+	  for (uint16_t i = 0; i < dim; ++i)
+	    {
+	      const bool ba = ((a[i] & 0x8000u) == 0u) && ((a[i] & 0x7FFFu) != 0u);
+	      const bool bb = ((b[i] & 0x8000u) == 0u) && ((b[i] & 0x7FFFu) != 0u);
+	      if (ba && bb)
+		{
+		  ++inter;
+		  ++uni;
+		}
+	      else if (ba || bb)
+		{
+		  ++uni;
+		}
+	    }
+	  return (uni == 0) ? 0.0f : static_cast<float> (1.0 - static_cast<double> (inter) / static_cast<double> (uni));
 	}
       case distance_metric::COSINE:
       default:
@@ -473,9 +683,30 @@ namespace cubvector
   float compute_distance_fp16_fp32 (distance_metric metric,
 				    const uint16_t *a_fp16, const float *b_fp32, uint16_t dim) noexcept
   {
+    const simd_ops &ops = get_simd_ops ();
+    if (ops.has_f16c)
+      {
+	switch (metric)
+	  {
+	  case distance_metric::L2:
+	    {
+	      float sq = ops.l2_sq_fp16_fp32 (a_fp16, b_fp32, dim);
+	      return (sq > 0.0f) ? std::sqrt (sq) : 0.0f;
+	    }
+	  case distance_metric::COSINE:
+	    return ops.cosine_dist_fp16_fp32 (a_fp16, b_fp32, dim);
+	  case distance_metric::NEG_INNER_PRODUCT:
+	    return ops.neg_ip_fp16_fp32 (a_fp16, b_fp32, dim);
+	  case distance_metric::L1:
+	    return ops.l1_fp16_fp32 (a_fp16, b_fp32, dim);
+	  case distance_metric::HAMMING:
+	  case distance_metric::JACCARD:
+	    break;
+	  }
+      }
+
     constexpr uint16_t CHUNK = 256;
     alignas (32) float buf_a[CHUNK];
-    const simd_ops &ops = get_simd_ops ();
 
     switch (metric)
       {
@@ -500,6 +731,51 @@ namespace cubvector
 	      sum += static_cast<double> (ops.neg_ip_fp32 (buf_a, b_fp32 + off, n));
 	    }
 	  return static_cast<float> (sum);
+	}
+      case distance_metric::L1:
+	{
+	  double sum = 0.0;
+	  for (uint16_t off = 0; off < dim; off = static_cast<uint16_t> (off + CHUNK))
+	    {
+	      const uint16_t n = static_cast<uint16_t> ((dim - off > CHUNK) ? CHUNK : (dim - off));
+	      dequantize_fp16_to_fp32 (a_fp16 + off, n, buf_a);
+	      sum += static_cast<double> (ops.l1_fp32 (buf_a, b_fp32 + off, n));
+	    }
+	  return static_cast<float> (sum);
+	}
+      case distance_metric::HAMMING:
+	{
+	  uint32_t diff = 0;
+	  for (uint16_t i = 0; i < dim; ++i)
+	    {
+	      const bool ba = ((a_fp16[i] & 0x8000u) == 0u) && ((a_fp16[i] & 0x7FFFu) != 0u);
+	      const bool bb = (b_fp32[i] > 0.0f);
+	      if (ba != bb)
+		{
+		  ++diff;
+		}
+	    }
+	  return static_cast<float> (diff);
+	}
+      case distance_metric::JACCARD:
+	{
+	  uint32_t inter = 0;
+	  uint32_t uni = 0;
+	  for (uint16_t i = 0; i < dim; ++i)
+	    {
+	      const bool ba = ((a_fp16[i] & 0x8000u) == 0u) && ((a_fp16[i] & 0x7FFFu) != 0u);
+	      const bool bb = (b_fp32[i] > 0.0f);
+	      if (ba && bb)
+		{
+		  ++inter;
+		  ++uni;
+		}
+	      else if (ba || bb)
+		{
+		  ++uni;
+		}
+	    }
+	  return (uni == 0) ? 0.0f : static_cast<float> (1.0 - static_cast<double> (inter) / static_cast<double> (uni));
 	}
       case distance_metric::COSINE:
       default:
@@ -532,6 +808,180 @@ namespace cubvector
 	  return static_cast<float> (1.0 - cos_sim);
 	}
       }
+  }
+
+  static inline uint32_t popcount64 (uint64_t x) noexcept
+  {
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t> (__builtin_popcountll (x));
+#else
+    uint32_t c = 0;
+    while (x != 0)
+      {
+	x &= (x - 1);
+	++c;
+      }
+    return c;
+#endif
+  }
+
+  void quantize_fp32_to_bq1 (const float *src, uint16_t dim, uint8_t *dst_payload) noexcept
+  {
+    if (dim == 0 || src == nullptr || dst_payload == nullptr)
+      {
+	return;
+      }
+    const size_t nwords = (static_cast<size_t> (dim) + 63u) / 64u;
+    std::memset (dst_payload, 0, nwords * sizeof (uint64_t));
+
+    double norm_sq = 0.0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const float v = src[i];
+	norm_sq += static_cast<double> (v) * static_cast<double> (v);
+	if (v > 0.0f)
+	  {
+	    const size_t w = i >> 6;
+	    const uint64_t bit = uint64_t (1) << (i & 63u);
+	    uint64_t cur = 0;
+	    std::memcpy (&cur, dst_payload + w * sizeof (uint64_t), sizeof (uint64_t));
+	    cur |= bit;
+	    std::memcpy (dst_payload + w * sizeof (uint64_t), &cur, sizeof (uint64_t));
+	  }
+      }
+    const float norm = static_cast<float> (std::sqrt (norm_sq));
+    std::memcpy (dst_payload + nwords * sizeof (uint64_t), &norm, sizeof (float));
+  }
+
+  float compute_distance_bq1 (distance_metric metric,
+			      const uint8_t *a_payload, const uint8_t *b_payload, uint16_t dim) noexcept
+  {
+    if (dim == 0 || a_payload == nullptr || b_payload == nullptr)
+      {
+	return 1.0f;
+      }
+    const size_t nwords = (static_cast<size_t> (dim) + 63u) / 64u;
+    if (metric == distance_metric::JACCARD)
+      {
+	uint32_t inter = 0;
+	uint32_t uni = 0;
+	for (size_t w = 0; w < nwords; ++w)
+	  {
+	    uint64_t wa = 0, wb = 0;
+	    std::memcpy (&wa, a_payload + w * sizeof (uint64_t), sizeof (uint64_t));
+	    std::memcpy (&wb, b_payload + w * sizeof (uint64_t), sizeof (uint64_t));
+	    inter += popcount64 (wa & wb);
+	    uni += popcount64 (wa | wb);
+	  }
+	return (uni == 0) ? 0.0f : static_cast<float> (1.0 - static_cast<double> (inter) / static_cast<double> (uni));
+      }
+
+    uint32_t hamming = 0;
+    for (size_t w = 0; w < nwords; ++w)
+      {
+	uint64_t wa = 0, wb = 0;
+	std::memcpy (&wa, a_payload + w * sizeof (uint64_t), sizeof (uint64_t));
+	std::memcpy (&wb, b_payload + w * sizeof (uint64_t), sizeof (uint64_t));
+	hamming += popcount64 (wa ^ wb);
+      }
+
+    if (metric == distance_metric::HAMMING)
+      {
+	return static_cast<float> (hamming);
+      }
+
+    /* Monotonic angular proxy for COSINE / L2 / IP / L1:
+     * cos(theta) ~= cos(pi * hamming / dim), so 1 - cos is strictly monotonic in hamming. */
+    const double frac = static_cast<double> (hamming) / static_cast<double> (dim);
+    if (metric == distance_metric::COSINE)
+      {
+	return static_cast<float> (frac);
+      }
+
+    float na = 0.0f, nb = 0.0f;
+    std::memcpy (&na, a_payload + nwords * sizeof (uint64_t), sizeof (float));
+    std::memcpy (&nb, b_payload + nwords * sizeof (uint64_t), sizeof (float));
+    const double cos_est = std::cos (3.14159265358979323846 * frac);
+    if (metric == distance_metric::NEG_INNER_PRODUCT)
+      {
+	return static_cast<float> (-(static_cast<double> (na) * static_cast<double> (nb) * cos_est));
+      }
+    /* L2 / L1 proxy using norm + angular cosine estimate */
+    const double l2_sq = static_cast<double> (na) * na + static_cast<double> (nb) * nb
+			 - 2.0 * static_cast<double> (na) * nb * cos_est;
+    return static_cast<float> (std::sqrt (l2_sq > 0.0 ? l2_sq : 0.0));
+  }
+
+  void build_bq1_query_lut (const float *query_fp32, uint16_t dim,
+			    float *out_lut, float &out_query_norm) noexcept
+  {
+    if (dim == 0 || query_fp32 == nullptr || out_lut == nullptr)
+      {
+	out_query_norm = 0.0f;
+	return;
+      }
+    double norm_sq = 0.0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	norm_sq += static_cast<double> (query_fp32[i]) * static_cast<double> (query_fp32[i]);
+      }
+    out_query_norm = static_cast<float> (std::sqrt (norm_sq));
+    const float inv_norm = (out_query_norm > 0.0f) ? (1.0f / out_query_norm) : 0.0f;
+
+    const size_t nbytes = (static_cast<size_t> (dim) + 7u) / 8u;
+    for (size_t b = 0; b < nbytes; ++b)
+      {
+	const uint16_t base = static_cast<uint16_t> (b * 8u);
+	const uint16_t cnt = (base + 8u <= dim) ? 8u : static_cast<uint16_t> (dim - base);
+	float qv[8] = { 0.0f };
+	for (uint16_t k = 0; k < cnt; ++k)
+	  {
+	    qv[k] = query_fp32[base + k] * inv_norm;
+	  }
+	float *tbl = out_lut + b * 256u;
+	for (uint32_t mask = 0; mask < 256u; ++mask)
+	  {
+	    float acc = 0.0f;
+	    for (uint16_t k = 0; k < cnt; ++k)
+	      {
+		acc += ((mask & (1u << k)) != 0u) ? qv[k] : -qv[k];
+	      }
+	    tbl[mask] = acc;
+	  }
+      }
+  }
+
+  float compute_distance_bq1_lut (distance_metric metric,
+				  const uint8_t *node_payload, const float *query_lut,
+				  float query_norm, uint16_t dim) noexcept
+  {
+    if (dim == 0 || node_payload == nullptr || query_lut == nullptr)
+      {
+	return 1.0f;
+      }
+    const size_t nbytes = (static_cast<size_t> (dim) + 7u) / 8u;
+    float asym_dot = 0.0f;
+    for (size_t b = 0; b < nbytes; ++b)
+      {
+	asym_dot += query_lut[b * 256u + node_payload[b]];
+      }
+    /* asym_dot ~= sqrt(dim) * cos(theta), so higher asym_dot => smaller cosine distance. */
+    if (metric == distance_metric::COSINE)
+      {
+	const float inv_sqrt_dim = 1.0f / std::sqrt (static_cast<float> (dim));
+	return 1.0f - asym_dot * inv_sqrt_dim;
+      }
+    const size_t nwords = (static_cast<size_t> (dim) + 63u) / 64u;
+    float node_norm = 0.0f;
+    std::memcpy (&node_norm, node_payload + nwords * sizeof (uint64_t), sizeof (float));
+    const float inv_sqrt_dim = 1.0f / std::sqrt (static_cast<float> (dim));
+    const float ip_est = node_norm * query_norm * (asym_dot * inv_sqrt_dim);
+    if (metric == distance_metric::NEG_INNER_PRODUCT)
+      {
+	return -ip_est;
+      }
+    const float l2_sq = node_norm * node_norm + query_norm * query_norm - 2.0f * ip_est;
+    return std::sqrt (l2_sq > 0.0f ? l2_sq : 0.0f);
   }
 
 } /* namespace cubvector */

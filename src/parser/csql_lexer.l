@@ -599,6 +599,32 @@ IDL       [a-zA-Z0-9_]
 									  return VEC_COSINE_DISTANCE; }
 [vV][eE][cC][_][nN][eE][gG][_][iI][nN][nN][eE][rR][_][pP][rR][oO][dD][uU][cC][tT] { csql_yylval.cptr = pt_makename(yytext);
 									  return VEC_NEG_INNER_PRODUCT; }
+[vV][eE][cC][_][lL][1][_][dD][iI][sS][tT][aA][nN][cC][eE]               { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_L1_DISTANCE; }
+[vV][eE][cC][_][hH][aA][mM][mM][iI][nN][gG][_][dD][iI][sS][tT][aA][nN][cC][eE] { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_HAMMING_DISTANCE; }
+[vV][eE][cC][_][jJ][aA][cC][cC][aA][rR][dD][_][dD][iI][sS][tT][aA][nN][cC][eE] { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_JACCARD_DISTANCE; }
+[vV][eE][cC][_][aA][dD][dD]                                             { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_ADD; }
+[vV][eE][cC][_][sS][uU][bB]                                             { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_SUB; }
+[vV][eE][cC][_][mM][uU][lL]                                             { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_MUL; }
+[vV][eE][cC][_][sS][cC][aA][lL][eE]                                     { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_SCALE; }
+[vV][eE][cC][_][nN][oO][rR][mM][aA][lL][iI][zZ][eE]                     { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_NORMALIZE; }
+[vV][eE][cC][_][sS][uU][bB][vV][eE][cC][tT][oO][rR]                     { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_SUBVECTOR; }
+[vV][eE][cC][_][cC][oO][nN][cC][aA][tT]                                 { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_CONCAT; }
+[vV][eE][cC][_][rR][rR][fF][_][sS][cC][oO][rR][eE]                     { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_RRF_SCORE; }
+[vV][eE][cC][_][sS][uU][mM]                                             { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_SUM; }
+[vV][eE][cC][_][aA][vV][gG]                                             { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_AVG; }
 [vV][eE][cC][_][iI][nN][dD][eE][xX][_][sS][tT][aA][tT][sS]               { csql_yylval.cptr = pt_makename(yytext);
 									  return VEC_INDEX_STATS; }
 [jJ][sS][oO][nN][_][vV][aA][lL][iI][dD]                                 { csql_yylval.cptr = pt_makename(yytext);

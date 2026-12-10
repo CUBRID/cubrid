@@ -847,6 +847,9 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_VECTOR_MAX_SCAN_TUPLES "vector_max_scan_tuples"
 #define PRM_NAME_VECTOR_PREFILTER_THRESHOLD "vector_prefilter_threshold"
 #define PRM_NAME_VECTOR_OOS_THRESHOLD "vector_oos_threshold"
+#define PRM_NAME_VECTOR_BUILD_THREADS "vector_build_threads"
+#define PRM_NAME_VECTOR_BUILD_MEMORY_LIMIT "vector_build_memory_limit"
+#define PRM_NAME_VECTOR_CONCURRENT_REBUILD_BATCH "vector_concurrent_rebuild_batch"
 
 // #endregion
 
@@ -5926,6 +5929,42 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 256}},
    {false, {.i = 256}},
    {false, {.i = 8192}},
+   {false, {.i = 64}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_VECTOR_BUILD_THREADS,
+   PRM_NAME_VECTOR_BUILD_THREADS,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = 64}},
+   {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_VECTOR_BUILD_MEMORY_LIMIT,
+   PRM_NAME_VECTOR_BUILD_MEMORY_LIMIT,
+   (PRM_FOR_SERVER | PRM_SIZE_UNIT | PRM_USER_CHANGE),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 512 * ONE_M}},
+   {false, {.bi = 512 * ONE_M}},
+   {false, {.bi = 64LL * ONE_G}},
+   {false, {.bi = 32 * ONE_M}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_VECTOR_CONCURRENT_REBUILD_BATCH,
+   PRM_NAME_VECTOR_CONCURRENT_REBUILD_BATCH,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 1024}},
+   {false, {.i = 1024}},
+   {false, {.i = 65536}},
    {false, {.i = 64}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,

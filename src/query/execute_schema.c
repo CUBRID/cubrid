@@ -3677,6 +3677,18 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	    {
 	      metric = 2;
 	    }
+	  else if (strcasecmp (v, "l1") == 0 || strcasecmp (v, "manhattan") == 0)
+	    {
+	      metric = 3;
+	    }
+	  else if (strcasecmp (v, "hamming") == 0)
+	    {
+	      metric = 4;
+	    }
+	  else if (strcasecmp (v, "jaccard") == 0)
+	    {
+	      metric = 5;
+	    }
 	}
       else if (strcasecmp (k, "m") == 0)
 	{
@@ -3711,6 +3723,10 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	  else if (strcasecmp (v, "pq8") == 0 || strcasecmp (v, "pq") == 0)
 	    {
 	      quantization = 3;	/* elem_type::PQ8 */
+	    }
+	  else if (strcasecmp (v, "bq1") == 0 || strcasecmp (v, "binary") == 0 || strcasecmp (v, "bq") == 0)
+	    {
+	      quantization = 4;	/* elem_type::BQ1 */
 	    }
 	}
       else if (strcasecmp (k, "storage") == 0 || strcasecmp (k, "storage_version") == 0)

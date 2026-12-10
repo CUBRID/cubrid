@@ -748,6 +748,12 @@ domain_plan_aggregate_accumulator (int function, const TP_DOMAIN * domain, const
       plan->value2_dom = &tp_Null_domain;
       break;
 
+    case PT_VEC_SUM:
+    case PT_VEC_AVG:
+      plan->value_dom = &tp_VarBit_domain;
+      plan->value2_dom = &tp_Null_domain;
+      break;
+
     case PT_GROUPBY_NUM:
       plan->value_dom = &tp_Null_domain;
       plan->value2_dom = &tp_Null_domain;
@@ -1346,12 +1352,14 @@ domain_resolve_aggregate (int function, const TP_DOMAIN * compiled, const DOMAIN
   const TP_DOMAIN *accumulator = NULL;
 
   if (function == PT_COUNT || function == PT_COUNT_STAR || function == PT_JSON_ARRAYAGG
-      || function == PT_JSON_OBJECTAGG)
+      || function == PT_JSON_OBJECTAGG || function == PT_VEC_SUM || function == PT_VEC_AVG)
     {
       /* fixed signatures; the argument is counted or wrapped as it is */
       if (function_domain == NULL)
 	{
-	  function_domain = (function == PT_COUNT || function == PT_COUNT_STAR) ? &tp_Bigint_domain : &tp_Json_domain;
+	  function_domain = (function == PT_COUNT || function == PT_COUNT_STAR) ? &tp_Bigint_domain
+			    : (function == PT_VEC_SUM || function == PT_VEC_AVG) ? &tp_VarBit_domain
+			    : &tp_Json_domain;
 	}
       result->domain = function_domain;
       result->operand_domain[0] = domain_operand_domain (operand);

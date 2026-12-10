@@ -5666,6 +5666,17 @@ pt_find_partition_column_count_func (PT_NODE * func, PT_NODE ** name_node)
     case F_VEC_L2_DISTANCE:
     case F_VEC_COSINE_DISTANCE:
     case F_VEC_NEG_INNER_PRODUCT:
+    case F_VEC_L1_DISTANCE:
+    case F_VEC_HAMMING_DISTANCE:
+    case F_VEC_JACCARD_DISTANCE:
+    case F_VEC_ADD:
+    case F_VEC_SUB:
+    case F_VEC_MUL:
+    case F_VEC_SCALE:
+    case F_VEC_NORMALIZE:
+    case F_VEC_SUBVECTOR:
+    case F_VEC_CONCAT:
+    case F_VEC_RRF_SCORE:
     case F_VEC_INDEX_STATS:
     case F_JSON_QUOTE:
     case F_JSON_REMOVE:
@@ -18558,6 +18569,17 @@ pt_check_filter_index_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *a
 	case F_VEC_L2_DISTANCE:
 	case F_VEC_COSINE_DISTANCE:
 	case F_VEC_NEG_INNER_PRODUCT:
+	case F_VEC_L1_DISTANCE:
+	case F_VEC_HAMMING_DISTANCE:
+	case F_VEC_JACCARD_DISTANCE:
+	case F_VEC_ADD:
+	case F_VEC_SUB:
+	case F_VEC_MUL:
+	case F_VEC_SCALE:
+	case F_VEC_NORMALIZE:
+	case F_VEC_SUBVECTOR:
+	case F_VEC_CONCAT:
+	case F_VEC_RRF_SCORE:
 	case F_JSON_QUOTE:
 	case F_JSON_REMOVE:
 	case F_JSON_REPLACE:

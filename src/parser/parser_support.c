@@ -649,7 +649,8 @@ pt_is_aggregate_function (PARSER_CONTEXT * parser, const PT_NODE * node)
 	      || function_type == PT_GROUP_CONCAT || function_type == PT_MEDIAN || function_type == PT_PERCENTILE_CONT
 	      || function_type == PT_PERCENTILE_DISC || function_type == PT_CUME_DIST
 	      || function_type == PT_PERCENT_RANK || function_type == PT_JSON_ARRAYAGG
-	      || function_type == PT_JSON_OBJECTAGG))
+	      || function_type == PT_JSON_OBJECTAGG || function_type == PT_VEC_SUM
+	      || function_type == PT_VEC_AVG))
 	{
 	  return true;
 	}
@@ -709,7 +710,12 @@ pt_is_expr_wrapped_function (PARSER_CONTEXT * parser, const PT_NODE * node)
 	  || function_type == F_VEC_FROM_TEXT || function_type == F_VEC_TO_TEXT
 	  || function_type == F_VEC_DIM || function_type == F_VEC_NORM
 	  || function_type == F_VEC_L2_DISTANCE || function_type == F_VEC_COSINE_DISTANCE
-	  || function_type == F_VEC_NEG_INNER_PRODUCT || function_type == F_VEC_INDEX_STATS
+	  || function_type == F_VEC_NEG_INNER_PRODUCT || function_type == F_VEC_L1_DISTANCE
+	  || function_type == F_VEC_HAMMING_DISTANCE || function_type == F_VEC_JACCARD_DISTANCE
+	  || function_type == F_VEC_ADD || function_type == F_VEC_SUB || function_type == F_VEC_MUL
+	  || function_type == F_VEC_SCALE || function_type == F_VEC_NORMALIZE
+	  || function_type == F_VEC_SUBVECTOR || function_type == F_VEC_CONCAT
+	  || function_type == F_VEC_RRF_SCORE || function_type == F_VEC_INDEX_STATS
 	  || function_type == F_JSON_QUOTE
 	  || function_type == F_JSON_REMOVE
 	  || function_type == F_JSON_REPLACE

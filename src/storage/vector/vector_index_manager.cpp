@@ -697,6 +697,12 @@ namespace cubvector
 	return "L2";
       case distance_metric::NEG_INNER_PRODUCT:
 	return "INNER_PRODUCT";
+      case distance_metric::L1:
+	return "L1";
+      case distance_metric::HAMMING:
+	return "HAMMING";
+      case distance_metric::JACCARD:
+	return "JACCARD";
       case distance_metric::COSINE:
       default:
 	return "COSINE";
@@ -722,6 +728,10 @@ namespace cubvector
       {
 	return "PQ8";
       }
+    if (q == static_cast<uint8_t> (elem_type::BQ1))
+      {
+	return "BQ1";
+      }
     return "UNKNOWN";
   }
 
@@ -746,6 +756,7 @@ namespace cubvector
 				 ? (static_cast<double> (cs.hits) / static_cast<double> (total_lookups))
 				 : 0.0;
 	const char *isa = get_simd_ops ().isa_name;
+	const bool f16c_on = has_f16c_runtime ();
 
 	char buf[2048];
 	if (index_name == nullptr || index_name[0] == '\0' || std::strcmp (index_name, "*") == 0)
@@ -756,11 +767,11 @@ namespace cubvector
 	      n_idx = by_id_.size ();
 	    }
 	    std::snprintf (buf, sizeof (buf),
-			   "{\"registered_indexes\":%zu,\"simd_isa\":\"%s\","
+			   "{\"registered_indexes\":%zu,\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
 			   "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
 			   "\"cache_hits\":%llu,\"cache_misses\":%llu,"
 			   "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
-			   n_idx, isa, cs.used_bytes, cache_max,
+			   n_idx, isa, f16c_on ? "true" : "false", cs.used_bytes, cache_max,
 			   static_cast<unsigned long long> (cs.hits),
 			   static_cast<unsigned long long> (cs.misses),
 			   static_cast<unsigned long long> (cs.evictions),
@@ -835,7 +846,7 @@ namespace cubvector
 		       "\"pq_subspaces\":%u,\"pq_compression_ratio\":%.2f,"
 		       "\"slot_dir_entries\":%llu,\"slot_dir_hits\":%llu,\"slot_dir_misses\":%llu,"
 		       "\"batch_page_sorts\":%llu,"
-		       "\"simd_isa\":\"%s\","
+		       "\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
 		       "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
 		       "\"cache_hits\":%llu,\"cache_misses\":%llu,"
 		       "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
@@ -863,7 +874,7 @@ namespace cubvector
 		       static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_hits : 0),
 		       static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_misses : 0),
 		       static_cast<unsigned long long> (has_dp ? dp_stats.batch_page_sorts : 0),
-		       isa,
+		       isa, f16c_on ? "true" : "false",
 		       cs.used_bytes, cache_max,
 		       static_cast<unsigned long long> (cs.hits),
 		       static_cast<unsigned long long> (cs.misses),

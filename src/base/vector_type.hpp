@@ -39,7 +39,9 @@ namespace cubvector
     FP32 = 0,
     FP16 = 1,
     INT8 = 2,
-    PQ8 = 3
+    PQ8 = 3,
+    BQ1 = 4,
+    SPARSE_FP32 = 5
   };
 
   enum vector_flags : uint8_t
@@ -72,6 +74,21 @@ namespace cubvector
   constexpr size_t vector_int8_byte_size (uint16_t dim) noexcept
   {
     return sizeof (vector_header) + 2 * sizeof (float) + static_cast<size_t> (dim);
+  }
+
+  constexpr size_t bq1_word_count (uint16_t dim) noexcept
+  {
+    return (static_cast<size_t> (dim) + 63u) / 64u;
+  }
+
+  constexpr size_t bq1_payload_byte_size (uint16_t dim) noexcept
+  {
+    return bq1_word_count (dim) * sizeof (uint64_t) + sizeof (float);
+  }
+
+  constexpr size_t vector_bq1_byte_size (uint16_t dim) noexcept
+  {
+    return sizeof (vector_header) + bq1_payload_byte_size (dim);
   }
 
   /* Validate a dimension value against [VECTOR_MIN_DIM, VECTOR_MAX_DIM]. */
