@@ -12389,11 +12389,18 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
     {
       assert (session != NULL);
       error_code = session->load_batch (*thread_p, batch, use_temp_batch, is_batch_accepted, status);
+      if (error_code == NO_ERROR)
+	{
+	  packer.set_buffer_and_pack_all (eb, status);
 
-      packer.set_buffer_and_pack_all (eb, status);
-
-      reply_data = eb.get_ptr ();
-      reply_data_size = (int) packer.get_current_size ();
+	  reply_data = eb.get_ptr ();
+	  reply_data_size = (int) packer.get_current_size ();
+	}
+      else if (er_errid () != NO_ERROR && er_has_error ())
+	{
+	  /* the client drops the reply data on an error, so send why load_batch () failed (e.g. no memory for a task) */
+	  return_error_to_client (thread_p, rid);
+	}
     }
   else
     {
