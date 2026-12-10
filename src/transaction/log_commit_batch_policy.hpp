@@ -39,7 +39,7 @@ namespace cublog
     {
       NONE = 0,
       URGENT,			/* a request that cannot wait is not on disk yet */
-      SMALL,			/* fewer than two returning waiters released: no group to wait for */
+      SMALL,			/* no released waiter comes back within the cap: nothing to wait for */
       READY,			/* every released waiter is back, or nothing appended waits for a flush */
       SLOW_RETURN,		/* returns take longer than half a flush */
       LOW_RETURN,		/* released waiters rarely come back within a window */
@@ -127,7 +127,7 @@ namespace cublog
 	{
 	  return skip_reason::URGENT;
 	}
-      if (released < 2)
+      if (released == 0)
 	{
 	  return skip_reason::SMALL;
 	}

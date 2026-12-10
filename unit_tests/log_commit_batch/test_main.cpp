@@ -78,8 +78,9 @@ test_skip_reason ()
   CHECK (skip_of (16, 0, sata, 1, true) == cbp::skip_reason::URGENT);
   CHECK (skip_of (1, 0, sata, 1, true) == cbp::skip_reason::URGENT);
   CHECK (skip_of (0, 0, sata, 1) == cbp::skip_reason::SMALL);
-  CHECK (skip_of (1, 0, sata, 1) == cbp::skip_reason::SMALL);
-  CHECK (skip_of (1, 1, sata, 1) == cbp::skip_reason::SMALL);
+  /* one returning waiter is worth a window: two clients that ride alternate flushes join in it */
+  CHECK (skip_of (1, 0, sata, 1) == cbp::skip_reason::NONE);
+  CHECK (skip_of (1, 1, sata, 1) == cbp::skip_reason::READY);
   CHECK (skip_of (16, 3, sata, 1, false, false, 0, &cap) == cbp::skip_reason::NONE && cap == 320000);
 
   /* READY, every released waiter back: before the T90 guard and the cap */
