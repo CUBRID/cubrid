@@ -2002,6 +2002,32 @@ qo_can_cast_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * va
 }
 
 /*
+ * qo_attr_equality_fixes_value () - does 'attr = val' leave attr only one value?
+ *   return: false if the collation of attr finds different strings equal
+ *   attr(in): attribute compared with the constant
+ */
+static bool
+qo_attr_equality_fixes_value (PT_NODE * attr)
+{
+  PT_COLL_INFER coll_infer;
+  LANG_COLLATION *lc;
+
+  if (!PT_HAS_COLLATION (attr->type_enum))
+    {
+      return true;
+    }
+
+  if (!pt_get_collation_info (attr, &coll_infer))
+    {
+      return false;
+    }
+
+  lc = lang_get_collation (coll_infer.coll_id);
+
+  return lc != NULL && lc->options.allow_index_opt;
+}
+
+/*
  * qo_can_substitute_compare_const () - can val stand for attr in the other terms, as it is or cast to attr's type?
  *   return: bool
  *   parser(in):
@@ -2011,6 +2037,11 @@ qo_can_cast_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * va
 static bool
 qo_can_substitute_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
 {
+  if (!qo_attr_equality_fixes_value (attr))
+    {
+      return false;
+    }
+
   if (qo_is_compare_const_of_type (parser, attr, val))
     {
       return true;
@@ -2766,7 +2797,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		    }
 		  if (!qo_can_substitute_compare_const (parser, arg1, arg2))
 		    {
-		      if (arg1->node_type != PT_NAME || is_prior)
+		      /* the copies of an equality keep the bind as it is, without the padding a CHAR column needs */
+		      if (arg1->node_type != PT_NAME || is_prior || pad_domain != NULL)
 			{
 			  continue;
 			}
