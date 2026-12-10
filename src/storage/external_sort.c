@@ -5157,6 +5157,7 @@ struct sort_merge_tree
   SORT_OVC ovc[SORT_MAX_HALF_FILES];	/* SORT_OVC_GONE when the run of the input has ended */
   bool gone[SORT_MAX_HALF_FILES];	/* the run of the input has ended */
   bool use_ovc;			/* the records carry codes */
+  bool dedup;			/* the merge drops a record coded SORT_OVC_EQUAL against the one output before it */
   bool stream;			/* the winner's records through the end of its page are not greater than the others */
   SORT_OVC stream_ovc;		/* while stream: the code of the winner's head against its head when stream was set */
   RECDES *elem;			/* the heads */
@@ -5259,10 +5260,11 @@ sort_mt_play (SORT_MERGE_TREE * t, int a, int b)
 #endif
   if (i == 0)
     {
-      if (MAX (ra, rb) & SORT_OVC_UNKNOWN_BIT)
+      if ((MAX (ra, rb) & SORT_OVC_UNKNOWN_BIT) && (t->dedup || MIN (ra, rb) != SORT_OVC_EQUAL))
 	{
-	  /* (against SORT_OVC_EQUAL too: a head equal to the record must be coded so, or a merge that drops duplicates
-	   * would output it) */
+	  /* the greater one is equal to the record before its offset only. Against SORT_OVC_EQUAL it loses, and is
+	   * coded so against the winner (sort_ovc_rebase ()), but it may be equal to the record: a merge that drops
+	   * duplicates finds it out, to code it SORT_OVC_EQUAL */
 	  return sort_mt_keys (t, a, b);
 	}
     }
@@ -5278,11 +5280,11 @@ sort_mt_play (SORT_MERGE_TREE * t, int a, int b)
        * error) */
       SORTKEY_INFO *key_info = qfile_sort_nk_key_info (t->cmp, t->cmp_arg);
       int k = (*t->cmp) (SORT_MT_DATA (t, a), SORT_MT_DATA (t, b), t->cmp_arg);
-      bool both_equal = (ra == SORT_OVC_EQUAL && rb == SORT_OVC_EQUAL);
       bool long_rec = (t->elem[a].type == REC_BIGONE || t->elem[b].type == REC_BIGONE);
+      bool equal_unknown = (MIN (ra, rb) == SORT_OVC_EQUAL && (MAX (ra, rb) & SORT_OVC_UNKNOWN_BIT) && !t->dedup);
 
       assert ((key_info != NULL && key_info->error != NO_ERROR)
-	      || ((k == 0) ? (both_equal || long_rec) : (!both_equal && (k < 0) == (ra < rb))));
+	      || ((k == 0) ? (long_rec || equal_unknown) : ((k < 0) == (ra < rb))));
     }
 #endif
   if (ra < rb)
@@ -5575,6 +5577,7 @@ sort_exphase_merge_elim_dup (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
   memset (&mt, 0, sizeof (mt));
   mt.thread_p = thread_p;
   mt.use_ovc = use_tree;
+  mt.dedup = true;
   mt.elem = smallest_elem_ptr;
   mt.longrec = long_recdes;
   mt.page = in_cur_bufaddr;
@@ -6572,6 +6575,7 @@ sort_exphase_merge (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
   memset (&mt, 0, sizeof (mt));
   mt.thread_p = thread_p;
   mt.use_ovc = use_tree;
+  mt.dedup = false;
   mt.elem = smallest_elem_ptr;
   mt.longrec = long_recdes;
   mt.page = in_cur_bufaddr;
