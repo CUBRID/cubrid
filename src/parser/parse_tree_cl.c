@@ -10516,12 +10516,14 @@ print_join_cond:
     }
   else if (p->info.spec.using_cond == NULL && !p->info.spec.natural
 	   && (p->info.spec.join_type == PT_JOIN_LEFT_OUTER || p->info.spec.join_type == PT_JOIN_RIGHT_OUTER
-	       || p->info.spec.join_type == PT_JOIN_FULL_OUTER))
+	       || p->info.spec.join_type == PT_JOIN_FULL_OUTER || p->info.spec.join_type == PT_JOIN_SEMI
+	       || p->info.spec.join_type == PT_JOIN_ANTI))
     {
       /* the grammar takes no outer join without ON, but type checking (pt_where_type ()) cuts an ON condition that
        * folded to true, such as ON TRUE, or ON 1 = 1 in a derived table, which is folded before the outer query is
        * typed. A view stores its query printed after type checking, so print the condition back as true (the form of
-       * a logical value without text), or the stored view definition does not parse again (CBRD-28642). */
+       * a logical value without text), or the stored view definition does not parse again (CBRD-28642). A SEMI /
+       * ANTI JOIN without ON parses, but the semantic check rejects it (CBRD-28792). */
       q = pt_append_nulstring (parser, q, " on 1 <> 0");
     }
   if (p->info.spec.using_cond)

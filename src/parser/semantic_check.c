@@ -11233,7 +11233,7 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
 
 /*
  * pt_check_semi_anti_join () - enforce v1 SEMI/ANTI JOIN semantic rules:
- *      (1) the ON predicate must reference the outer (left) side;
+ *      (1) the ON predicate must reference the outer (left) side, unless it is folded into a constant;
  *      (2) inner columns may not be referenced outside the join's own ON predicate.
  *   return:  none
  *   parser(in): the parser context
@@ -11241,6 +11241,8 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
  *
  * Note: an UPDATE or DELETE is turned into a SELECT by pt_to_upd_del_query () only when its XASL is built,
  *       after the semantic check, so the rules are checked on the statement itself.
+ *       The rules are checked after type checking, on the statement with its constants folded: a view stores that
+ *       statement as its text and checks the text again when it is read.
  */
 static void
 pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
@@ -11323,9 +11325,13 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  }
 
 	/* require a direct 2-node inner<->local-outer join conjunct (the only shape the optimizer freeze
-	 * models); reject nested-subquery-only and n>=3-table-only outer refs. */
-	if (spec->info.spec.on_cond == NULL || !info.found_outer
-	    || !pt_semi_anti_has_direct_join_conjunct (parser, spec->info.spec.on_cond, spec->info.spec.id, from))
+	 * models); reject nested-subquery-only and n>=3-table-only outer refs. An ON folded into a constant reads
+	 * no column, and the dummy join term the optimizer adds for it keeps the inner after the outer. */
+	if (spec->info.spec.on_cond == NULL
+	    || (spec->info.spec.on_cond->node_type != PT_VALUE
+		&& (!info.found_outer
+		    || !pt_semi_anti_has_direct_join_conjunct (parser, spec->info.spec.on_cond, spec->info.spec.id,
+							       from))))
 	  {
 	    PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SEMI_ANTI_JOIN_NEEDS_OUTER_PRED);
 	    continue;
@@ -11691,10 +11697,10 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	    }
 	}
 
+      node = pt_semantic_type (parser, node, info);
+
       /* inner columns of a SEMI / ANTI JOIN may not be filtered on, nor the inner deleted */
       pt_check_semi_anti_join (parser, node);
-
-      node = pt_semantic_type (parser, node, info);
       break;
 
     case PT_INSERT:
@@ -11931,8 +11937,6 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
       pt_check_into_clause (parser, node);
 
-      pt_check_semi_anti_join (parser, node);
-
       if (node->info.query.q.select.with_increment)
 	{
 	  PT_NODE *select_list = node->info.query.q.select.list;
@@ -12024,6 +12028,8 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
       }
 
       node = pt_semantic_type (parser, node, info);
+
+      pt_check_semi_anti_join (parser, node);
       break;
 
     case PT_DO:
@@ -12054,9 +12060,6 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	{
 	  return NULL;
 	}
-
-      /* inner columns of a SEMI / ANTI JOIN may be neither assigned, assigned from nor filtered on */
-      pt_check_semi_anti_join (parser, node);
 
       pt_no_double_updates (parser, node);
 
@@ -12097,6 +12100,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
       node = pt_replace_names_in_update_values (parser, node);
 
       node = pt_semantic_type (parser, node, info);
+
+      /* inner columns of a SEMI / ANTI JOIN may be neither assigned, assigned from nor filtered on */
+      pt_check_semi_anti_join (parser, node);
 
       if (node != NULL && node->info.update.order_by != NULL)
 	{
