@@ -2933,8 +2933,9 @@ xboot_restart_from_backup (THREAD_ENTRY * thread_p, int print_restart, const cha
       return NULL_TRAN_INDEX;
     }
 
-  /* initialize system parameters */
-  if (sysprm_load_and_init (NULL, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
+  /* initialize system parameters, with the [@db_name] section: boot_restart_server () loads them again only in
+   * SERVER_MODE */
+  if (sysprm_load_and_init (db_name, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
     {
       return NULL_TRAN_INDEX;
     }
