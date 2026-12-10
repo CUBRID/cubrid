@@ -167,6 +167,23 @@ namespace cubvector
 			   const std::vector<bulk_vector_item> &items,
 			   int num_threads = 4) noexcept;
 
+    /* WP-16: Encode a single FP32 vector directly into compact quantized hnsw_node_record (streaming Pass 1). */
+    static int encode_node_for_bulk (const vector_index_meta &meta,
+				     node_id_t id,
+				     const vec_oid &row_oid,
+				     const float *fp32_vec,
+				     uint16_t dim,
+				     hnsw_node_record &out_l0) noexcept;
+
+    /* WP-16: Memory-bounded parallel HNSW build directly from pre-encoded compact nodes (no raw FP32 in RAM). */
+    static int bulk_build_encoded (cubthread::entry *thread_p,
+				   IVectorIndexStore &store,
+				   VectorGraphCache *cache,
+				   const vector_index_meta &initial_meta,
+				   std::vector<hnsw_node_record> &encoded_nodes,
+				   int num_threads = 4,
+				   size_t cache_warm_limit_bytes = 0) noexcept;
+
     /* High-level Filtered Iterative Top-K Search with optional 2-stage FP32 exact re-ranking. */
     static int search_top_k (cubthread::entry *thread_p,
 			     IVectorIndexStore &store,

@@ -322,7 +322,8 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 	  scan_id->position = S_BEFORE;
 	  return NO_ERROR;
 	}
-      if (handle == nullptr || handle->store == nullptr)
+      auto store_pin = (handle != nullptr) ? handle->get_store () : nullptr;
+      if (handle == nullptr || store_pin == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
 	  return ER_VECTOR_INVALID_VALUE;
@@ -525,9 +526,23 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
       auto runtime = std::make_unique<cubvector::VectorScanRuntime> ();
 
       cubvector::hnsw_iter_state iter;
-      err = iter.init (thread_p, handle->store.get (), cubvector::vector_graph_cache_get (), tx_delta.get (),
-		       query_vec.data (), handle->dim, ef_search,
-		       (iter_mode == 0) ? ef_search : max_scan_tuples);
+      for (int swap_retry = 0; swap_retry < 4; ++swap_retry)
+	{
+	  store_pin = handle->get_store ();
+	  if (store_pin == nullptr)
+	    {
+	      err = ER_FAILED;
+	      break;
+	    }
+	  err = iter.init (thread_p, store_pin.get (), cubvector::vector_graph_cache_get (), tx_delta.get (),
+			   query_vec.data (), handle->dim, ef_search,
+			   (iter_mode == 0) ? ef_search : max_scan_tuples);
+	  if (err == NO_ERROR || handle->get_store () == store_pin)
+	    {
+	      break;
+	    }
+	  er_clear ();
+	}
 
       if (err == NO_ERROR)
 	{

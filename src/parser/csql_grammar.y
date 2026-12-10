@@ -1566,6 +1566,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> COMMITTED
 %token <cptr> COMPACT
 %token <cptr> COMPILE
+%token <cptr> CONCURRENTLY
 %token <cptr> COST
 %token <cptr> CRITICAL
 %token <cptr> CUME_DIST
@@ -4046,6 +4047,75 @@ alter_stmt
 			  {
 			    node->info.index.code = PT_REBUILD_INDEX;
 			    node->info.index.is_vector = 1;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    if ($6 != NULL)
+			      {
+				PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
+				ocs->info.spec.entity_name = $6;
+				ocs->info.spec.only_all = PT_ONLY;
+				ocs->info.spec.meta_class = PT_CLASS;
+				node->info.index.indexed_class = ocs;
+			      }
+			    node->info.index.vector_options = $9;
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER						/* 1 */
+	  VECTOR					/* 2 */
+	  INDEX						/* 3 */
+	  identifier					/* 4 */
+	  ON_						/* 5 */
+	  only_class_name				/* 6 */
+	  REBUILD					/* 7 */
+	  CONCURRENTLY					/* 8 */
+		{{
+			PT_NODE* node = parser_new_node(this_parser, PT_ALTER_INDEX);
+			if (node)
+			  {
+			    node->info.index.code = PT_REBUILD_INDEX;
+			    node->info.index.is_vector = 1;
+			    node->info.index.is_concurrent = 1;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    if ($6 != NULL)
+			      {
+				PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
+				ocs->info.spec.entity_name = $6;
+				ocs->info.spec.only_all = PT_ONLY;
+				ocs->info.spec.meta_class = PT_CLASS;
+				node->info.index.indexed_class = ocs;
+			      }
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER						/* 1 */
+	  VECTOR					/* 2 */
+	  INDEX						/* 3 */
+	  identifier					/* 4 */
+	  ON_						/* 5 */
+	  only_class_name				/* 6 */
+	  PARTITION					/* 7 */
+	  '('						/* 8 */
+	  identifier					/* 9 */
+	  ')'						/* 10 */
+	  REBUILD					/* 11 */
+	  CONCURRENTLY					/* 12 */
+		{{
+			PT_NODE* node = parser_new_node(this_parser, PT_ALTER_INDEX);
+			if (node)
+			  {
+			    node->info.index.code = PT_REBUILD_INDEX;
+			    node->info.index.is_vector = 1;
+			    node->info.index.is_concurrent = 1;
 			    node->info.index.index_name = $4;
 			    if (node->info.index.index_name)
 			      {
@@ -20535,6 +20605,16 @@ vector_index_option
 			  }
 			$$ = opt;
 		}}
+	| PARALLEL '=' UNSIGNED_INTEGER
+		{{
+			PT_NODE *opt = parser_new_node (this_parser, PT_NAME);
+			if (opt)
+			  {
+			    opt->info.name.original = "parallel";
+			    opt->info.name.resolved = $3;
+			  }
+			$$ = opt;
+		}}
 	;
 
 opt_compact_fill_factor
@@ -21215,6 +21295,7 @@ identifier
 	| COMMENT                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COMMITTED              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COMPACT                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| CONCURRENTLY           {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COMPILE                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COST                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CRITICAL               {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}

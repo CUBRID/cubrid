@@ -267,6 +267,8 @@ static int do_truncate_class_vector_indexes (const char *class_name);
 static int do_rebuild_vector_index (DB_OBJECT * obj, const char *class_name, const char *index_name);
 static int do_rebuild_vector_index_ex (DB_OBJECT * obj, const char *class_name, const char *index_name,
 				       const char *target_part);
+static int do_rebuild_vector_index_concurrent (DB_OBJECT * obj, const char *class_name, const char *index_name,
+					       const char *target_part);
 static int do_sync_partition_vector_indexes (DB_OBJECT * root_op, PT_ALTER_CODE alter_op);
 static bool do_has_vector_index (const char *index_name, const char *class_name);
 static int do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_OBJECT * obj);
@@ -3692,7 +3694,7 @@ static int
 do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const char *col_name, int attr_id,
 			       int dim, int metric, int m, int ef_construction, int packed_quant,
 			       bool is_sparse_index, uint64_t parent_index_id, const char *filter_sql,
-			       const char *filter_json)
+			       const char *filter_json, int parallel_threads)
 {
   SM_CLASS *smclass = NULL;
   const char *class_name = NULL;
@@ -3791,11 +3793,12 @@ do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const ch
       return err;
     }
 
-  /* WP-14/WP-15/WP-17: Persist extended catalog metadata when needed. */
-  if (has_filter || is_sparse_index || parent_index_id != 0)
+  /* WP-14/WP-15/WP-16/WP-17: Persist extended catalog metadata when needed. */
+  if (has_filter || is_sparse_index || parent_index_id != 0 || parallel_threads > 0)
     {
       char esc_sql[4096];
       char esc_json[4096];
+      char opts_lit[128];
       err = ensure_vector_index_ext_catalog ();
       if (err != NO_ERROR)
 	{
@@ -3803,21 +3806,30 @@ do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const ch
 	}
       vec_escape_sql_str (filter_sql ? filter_sql : "", esc_sql, sizeof (esc_sql));
       vec_escape_sql_str (filter_json ? filter_json : "", esc_json, sizeof (esc_json));
+      if (parallel_threads > 0)
+	{
+	  snprintf (opts_lit, sizeof (opts_lit), "'{\"parallel\":%d}'", parallel_threads);
+	}
+      else
+	{
+	  snprintf (opts_lit, sizeof (opts_lit), "NULL");
+	}
       if (has_filter)
 	{
 	  snprintf (sql_buf, sizeof (sql_buf),
 		    "INSERT INTO _cub_vector_index_ext "
 		    "(index_id, index_type, parent_index_id, is_partition_parent, filter_sql, filter_spec_json, ext_options_json) "
-		    "VALUES (%lld, %d, %lld, 0, '%s', '%s', NULL)",
-		    (long long) index_id, is_sparse_index ? 1 : 0, (long long) parent_index_id, esc_sql, esc_json);
+		    "VALUES (%lld, %d, %lld, 0, '%s', '%s', %s)",
+		    (long long) index_id, is_sparse_index ? 1 : 0, (long long) parent_index_id,
+		    esc_sql, esc_json, opts_lit);
 	}
       else
 	{
 	  snprintf (sql_buf, sizeof (sql_buf),
 		    "INSERT INTO _cub_vector_index_ext "
 		    "(index_id, index_type, parent_index_id, is_partition_parent, filter_sql, filter_spec_json, ext_options_json) "
-		    "VALUES (%lld, %d, %lld, 0, NULL, NULL, NULL)",
-		    (long long) index_id, is_sparse_index ? 1 : 0, (long long) parent_index_id);
+		    "VALUES (%lld, %d, %lld, 0, NULL, NULL, %s)",
+		    (long long) index_id, is_sparse_index ? 1 : 0, (long long) parent_index_id, opts_lit);
 	}
       err = vector_exec_local_ddl_or_dml (sql_buf);
       if (err != NO_ERROR)
@@ -3849,6 +3861,7 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
   int ef_construction = 64;
   int quantization = 2;		/* default: elem_type::INT8 (0=FP32, 1=FP16, 2=INT8, 3=PQ8, 4=BQ1, 5=SPARSE_FP32) */
   int storage_version = 1;	/* 1=AUX_TABLE (default), 2=DIRECT_PAGE (v2) */
+  int parallel_threads = 0;	/* WP-16: WITH (PARALLEL=N) */
   bool is_sparse_index = false;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
   const char *tde_clause = "";
@@ -4041,6 +4054,14 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	      storage_version = 1;
 	    }
 	}
+      else if (strcasecmp (k, "parallel") == 0)
+	{
+	  int parsed_p = atoi (v);
+	  if (parsed_p >= 1 && parsed_p <= 64)
+	    {
+	      parallel_threads = parsed_p;
+	    }
+	}
     }
 
   tde_algo = (TDE_ALGORITHM) smclass->tde_algorithm;
@@ -4150,7 +4171,7 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	    err = do_create_vector_index_single (partitions[pi], part_idx_name, col_name, (int) part_att->id,
 						 dim, metric, m, ef_construction, packed_quant, is_sparse_index,
 						 index_id, has_filter ? filter_sql : NULL,
-						 has_filter ? filter_json : NULL);
+						 has_filter ? filter_json : NULL, parallel_threads);
 	  }
 
 	if (partitions != NULL)
@@ -4167,7 +4188,7 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 
   return do_create_vector_index_single (obj, index_name, col_name, (int) att->id, dim, metric, m, ef_construction,
 					packed_quant, is_sparse_index, 0, has_filter ? filter_sql : NULL,
-					has_filter ? filter_json : NULL);
+					has_filter ? filter_json : NULL, parallel_threads);
 }
 
 static int
@@ -4771,6 +4792,288 @@ do_rebuild_vector_index_ex (DB_OBJECT * obj, const char *class_name, const char 
   return NO_ERROR;
 }
 
+static int
+do_rebuild_vector_index_concurrent (DB_OBJECT * obj, const char *class_name, const char *index_name,
+				    const char *target_part)
+{
+  DB_QUERY_RESULT *res = NULL;
+  DB_QUERY_ERROR qerr;
+  SM_CLASS *smclass = NULL;
+  OID *cls_oid = NULL;
+  char sql_buf[2048];
+  int err = NO_ERROR;
+  long long index_id = 0;
+  char stored_index_name[256] = { 0 };
+  int attr_id = -1, dim = 0, metric = 1, m = 16, ef_construction = 64, quantization = 2;
+  char old_meta_table[128] = { 0 };
+  char old_graph_table[128] = { 0 };
+  bool found = false;
+
+  if (obj == NULL || class_name == NULL || index_name == NULL)
+    {
+      return ER_SM_NO_INDEX;
+    }
+  cls_oid = ws_oid (obj);
+  if (cls_oid == NULL || OID_ISNULL (cls_oid))
+    {
+      return ER_FAILED;
+    }
+  if (db_find_class ("_cub_vector_indexes") == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_NO_INDEX, 1, index_name);
+      return ER_SM_NO_INDEX;
+    }
+
+  snprintf (sql_buf, sizeof (sql_buf),
+	    "SELECT index_id, index_name, attr_id, dim, metric, m, ef_construction, quantization, "
+	    "meta_table, graph_table FROM _cub_vector_indexes "
+	    "WHERE LOWER(index_name) = LOWER('%s') "
+	    "AND (LOWER(class_name) = LOWER('%s') OR LOWER(class_name) = LOWER('dba.%s'))",
+	    index_name, class_name, class_name);
+  memset (&qerr, 0, sizeof (qerr));
+  err = db_compile_and_execute_local (sql_buf, &res, &qerr);
+  if (err < 0)
+    {
+      if (res != NULL)
+	{
+	  (void) db_query_end (res);
+	}
+      return err;
+    }
+  err = NO_ERROR;
+
+  if (res != NULL)
+    {
+      if (db_query_first_tuple (res) == DB_CURSOR_SUCCESS)
+	{
+	  DB_VALUE vals[10];
+	  bool ok = true;
+	  for (int k = 0; k < 10; ++k)
+	    {
+	      db_make_null (&vals[k]);
+	      if (db_query_get_tuple_value (res, k, &vals[k]) != NO_ERROR)
+		{
+		  ok = false;
+		}
+	    }
+	  if (ok)
+	    {
+	      index_id = (long long) db_get_bigint (&vals[0]);
+	      snprintf (stored_index_name, sizeof (stored_index_name), "%s",
+			db_get_string (&vals[1]) ? db_get_string (&vals[1]) : index_name);
+	      attr_id = db_get_int (&vals[2]);
+	      dim = db_get_int (&vals[3]);
+	      metric = db_get_int (&vals[4]);
+	      m = db_get_int (&vals[5]);
+	      ef_construction = db_get_int (&vals[6]);
+	      quantization = db_get_int (&vals[7]);
+	      snprintf (old_meta_table, sizeof (old_meta_table), "%s",
+			db_get_string (&vals[8]) ? db_get_string (&vals[8]) : "");
+	      snprintf (old_graph_table, sizeof (old_graph_table), "%s",
+			db_get_string (&vals[9]) ? db_get_string (&vals[9]) : "");
+	      found = true;
+	    }
+	  for (int k = 0; k < 10; ++k)
+	    {
+	      db_value_clear (&vals[k]);
+	    }
+	}
+      (void) db_query_end (res);
+    }
+
+  if (!found)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_NO_INDEX, 1, index_name);
+      return ER_SM_NO_INDEX;
+    }
+
+  /* Partitioned logical parent: concurrently rebuild matching child partition(s). */
+  if (old_meta_table[0] == '\0' && db_find_class ("_cub_vector_index_ext") != NULL)
+    {
+      DB_QUERY_RESULT *cres = NULL;
+      struct child_reb
+      {
+	char idx_name[256];
+	char cls_name[256];
+      };
+      struct child_reb children[128];
+      int n_ch = 0;
+      snprintf (sql_buf, sizeof (sql_buf),
+		"SELECT v.index_name, v.class_name FROM _cub_vector_indexes v "
+		"JOIN _cub_vector_index_ext e ON v.index_id = e.index_id "
+		"WHERE e.parent_index_id = %lld",
+		index_id);
+      memset (&qerr, 0, sizeof (qerr));
+      err = db_compile_and_execute_local (sql_buf, &cres, &qerr);
+      if (err < 0)
+	{
+	  if (cres != NULL)
+	    {
+	      (void) db_query_end (cres);
+	    }
+	  return err;
+	}
+      err = NO_ERROR;
+      if (cres != NULL)
+	{
+	  for (int pos = db_query_first_tuple (cres); pos == DB_CURSOR_SUCCESS && n_ch < 128;
+	       pos = db_query_next_tuple (cres))
+	    {
+	      DB_VALUE vn, vc;
+	      db_make_null (&vn);
+	      db_make_null (&vc);
+	      if (db_query_get_tuple_value (cres, 0, &vn) == NO_ERROR
+		  && db_query_get_tuple_value (cres, 1, &vc) == NO_ERROR)
+		{
+		  snprintf (children[n_ch].idx_name, sizeof (children[n_ch].idx_name), "%s",
+			    db_get_string (&vn) ? db_get_string (&vn) : "");
+		  snprintf (children[n_ch].cls_name, sizeof (children[n_ch].cls_name), "%s",
+			    db_get_string (&vc) ? db_get_string (&vc) : "");
+		  ++n_ch;
+		}
+	      db_value_clear (&vn);
+	      db_value_clear (&vc);
+	    }
+	  (void) db_query_end (cres);
+	}
+      for (int ci = 0; ci < n_ch; ++ci)
+	{
+	  if (target_part != NULL && target_part[0] != '\0'
+	      && strcasecmp (vec_extract_partition_suffix (children[ci].cls_name), target_part) != 0)
+	    {
+	      continue;
+	    }
+	  DB_OBJECT *cobj = db_find_class (children[ci].cls_name);
+	  if (cobj != NULL)
+	    {
+	      err = do_rebuild_vector_index_concurrent (cobj, children[ci].cls_name, children[ci].idx_name, NULL);
+	      if (err != NO_ERROR)
+		{
+		  return err;
+		}
+	    }
+	}
+      return NO_ERROR;
+    }
+
+  /* SPARSE_INV rebuild uses in-memory refresh (instantaneous). */
+  if ((quantization & 0xFF) == 5)
+    {
+      return do_rebuild_vector_index_ex (obj, class_name, index_name, NULL);
+    }
+
+  /* Determine TDE inheritance from parent class. */
+  const char *tde_clause = "";
+  if (au_fetch_class (obj, &smclass, AU_FETCH_READ, AU_SELECT) == NO_ERROR && smclass != NULL)
+    {
+      if ((TDE_ALGORITHM) smclass->tde_algorithm == TDE_ALGORITHM_AES)
+	{
+	  tde_clause = " ENCRYPT = AES";
+	}
+      else if ((TDE_ALGORITHM) smclass->tde_algorithm == TDE_ALGORITHM_ARIA)
+	{
+	  tde_clause = " ENCRYPT = ARIA";
+	}
+    }
+
+  /* Phase A: Create unique shadow auxiliary tables (ZERO lock on OLD index or parent table!). */
+  static unsigned long long shadow_seq = 1;
+  struct timeval tv_now;
+  gettimeofday (&tv_now, NULL);
+  uint64_t shadow_tag = ((uint64_t) index_id ^ ((uint64_t) tv_now.tv_sec << 20) ^ (uint64_t) tv_now.tv_usec
+			 ^ ((uint64_t) (uintptr_t) cls_oid << 8) ^ (++shadow_seq));
+  char shadow_meta[128];
+  char shadow_graph[128];
+  for (int attempt = 0; attempt < 32; ++attempt)
+    {
+      snprintf (shadow_meta, sizeof (shadow_meta), "__cub_vec_sh_%016llx_meta", (unsigned long long) shadow_tag);
+      snprintf (shadow_graph, sizeof (shadow_graph), "__cub_vec_sh_%016llx_graph", (unsigned long long) shadow_tag);
+      if (strcasecmp (shadow_meta, old_meta_table) != 0 && strcasecmp (shadow_graph, old_graph_table) != 0
+	  && db_find_class (shadow_meta) == NULL && db_find_class (shadow_graph) == NULL)
+	{
+	  break;
+	}
+      shadow_tag = (shadow_tag * 6364136223846793005ULL) + 1442695040888963407ULL + (++shadow_seq);
+    }
+
+  snprintf (sql_buf, sizeof (sql_buf),
+	    "CREATE TABLE %s (id INT PRIMARY KEY, meta_blob BIT VARYING)%s", shadow_meta, tde_clause);
+  err = vector_exec_local_ddl_or_dml (sql_buf);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  snprintf (sql_buf, sizeof (sql_buf), "INSERT INTO %s VALUES (1, X'00')", shadow_meta);
+  err = vector_exec_local_ddl_or_dml (sql_buf);
+  if (err != NO_ERROR)
+    {
+      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_meta);
+      (void) vector_exec_local_ddl_or_dml (sql_buf);
+      return err;
+    }
+
+  snprintf (sql_buf, sizeof (sql_buf),
+	    "CREATE TABLE %s (node_key BIGINT PRIMARY KEY, row_oid_u64 BIGINT UNIQUE, node_blob BIT VARYING)%s",
+	    shadow_graph, tde_clause);
+  err = vector_exec_local_ddl_or_dml (sql_buf);
+  if (err != NO_ERROR)
+    {
+      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_meta);
+      (void) vector_exec_local_ddl_or_dml (sql_buf);
+      return err;
+    }
+  snprintf (sql_buf, sizeof (sql_buf), "INSERT INTO %s VALUES (-1, NULL, X'00')", shadow_graph);
+  err = vector_exec_local_ddl_or_dml (sql_buf);
+  if (err == NO_ERROR)
+    {
+      snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM %s WHERE node_key = -1", shadow_graph);
+      err = vector_exec_local_ddl_or_dml (sql_buf);
+    }
+  if (err != NO_ERROR)
+    {
+      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_graph);
+      (void) vector_exec_local_ddl_or_dml (sql_buf);
+      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_meta);
+      (void) vector_exec_local_ddl_or_dml (sql_buf);
+      return err;
+    }
+
+  /* Phase B/C/D on server: Snapshot build + Catch-Up delta replay + Atomic Swap (ef_construction = -1 sentinel). */
+  err = vector_index_build (cls_oid, attr_id, dim, metric, m, -1, quantization,
+			    (uint64_t) index_id, stored_index_name, shadow_meta, shadow_graph);
+  if (err != NO_ERROR)
+    {
+      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_graph);
+      (void) vector_exec_local_ddl_or_dml (sql_buf);
+      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_meta);
+      (void) vector_exec_local_ddl_or_dml (sql_buf);
+      return err;
+    }
+
+  /* Persist swapped table pointers in catalog and drop old aux tables. */
+  snprintf (sql_buf, sizeof (sql_buf),
+	    "UPDATE _cub_vector_indexes SET meta_table = '%s', graph_table = '%s' WHERE index_id = %lld",
+	    shadow_meta, shadow_graph, index_id);
+  err = vector_exec_local_ddl_or_dml (sql_buf);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  if (old_graph_table[0] != '\0')
+    {
+      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", old_graph_table);
+      (void) vector_exec_local_ddl_or_dml (sql_buf);
+    }
+  if (old_meta_table[0] != '\0')
+    {
+      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", old_meta_table);
+      (void) vector_exec_local_ddl_or_dml (sql_buf);
+    }
+
+  return NO_ERROR;
+}
+
 int
 do_create_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 {
@@ -5044,6 +5347,10 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
 	(statement->info.index.vector_options != NULL
 	 && statement->info.index.vector_options->node_type == PT_NAME)
 	? statement->info.index.vector_options->info.name.original : NULL;
+      if (statement->info.index.is_concurrent)
+	{
+	  return do_rebuild_vector_index_concurrent (obj, class_name, index_name, target_part);
+	}
       return do_rebuild_vector_index_ex (obj, class_name, index_name, target_part);
     }
 
@@ -8517,7 +8824,7 @@ do_sync_partition_vector_indexes (DB_OBJECT * root_op, PT_ALTER_CODE alter_op)
 		  err = do_create_vector_index_single (root_op, parents[p].index_name, parents[p].col_name,
 						       (int) root_att->id, parents[p].dim, parents[p].metric,
 						       parents[p].m, parents[p].ef_construction,
-						       parents[p].quantization, is_sparse, 0, fsql, fjson);
+						       parents[p].quantization, is_sparse, 0, fsql, fjson, 0);
 		}
 	    }
 	  if (err != NO_ERROR)
@@ -8676,7 +8983,7 @@ do_sync_partition_vector_indexes (DB_OBJECT * root_op, PT_ALTER_CODE alter_op)
 						   (int) part_att->id, parents[p].dim, parents[p].metric,
 						   parents[p].m, parents[p].ef_construction,
 						   parents[p].quantization, is_sparse,
-						   (uint64_t) parents[p].index_id, fsql, fjson);
+						   (uint64_t) parents[p].index_id, fsql, fjson, 0);
 	      if (err != NO_ERROR)
 		{
 		  break;

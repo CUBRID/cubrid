@@ -1085,6 +1085,36 @@ namespace cubvector
       }
   }
 
+  int HnswEngine::encode_node_for_bulk (const vector_index_meta &meta,
+					node_id_t id,
+					const vec_oid &row_oid,
+					const float *fp32_vec,
+					uint16_t dim,
+					hnsw_node_record &out_l0) noexcept
+  {
+    try
+      {
+	if (fp32_vec == nullptr || dim != meta.dim)
+	  {
+	    return ER_VECTOR_DIMENSION_MISMATCH;
+	  }
+	if (!validate_fp32_elements (fp32_vec, dim))
+	  {
+	    return ER_VECTOR_INVALID_VALUE;
+	  }
+	out_l0.node_id = id;
+	out_l0.level = 0;
+	out_l0.row_oid = row_oid;
+	out_l0.is_deleted = false;
+	encode_node_vector (meta, fp32_vec, out_l0);
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
   int HnswEngine::bulk_build (cubthread::entry *thread_p,
 			      IVectorIndexStore &store,
 			      VectorGraphCache *cache,
@@ -1095,31 +1125,7 @@ namespace cubvector
     try
       {
 	vector_index_meta meta = initial_meta;
-	meta.index_id = store.index_id ();
-	meta.entry_node_id = INVALID_NODE_ID;
-	meta.max_level = -1;
-	meta.next_node_id = 1;
-
 	const size_t n = items.size ();
-	if (n == 0)
-	  {
-	    int err = store.update_meta (thread_p, meta);
-	    if (err == NO_ERROR && cache != nullptr)
-	      {
-		cache->invalidate_index (meta.index_id);
-		cache->put_meta (meta);
-	      }
-	    return err;
-	  }
-
-	/* Validate dimensions and prepare in-memory nodes (0..n-1 mapped to node_id 1..n) */
-	struct mem_node
-	{
-	  hnsw_node_record l0;
-	  int16_t max_lv;
-	  std::vector<std::vector<node_id_t>> links; /* links[lv] */
-	  std::mutex mtx;
-	};
 
 	/* Train PQ8 codebook in parallel when quantization == PQ8 and sufficient training rows exist. */
 	if (meta.quantization == static_cast<uint8_t> (elem_type::PQ8) && n >= 16)
@@ -1145,27 +1151,77 @@ namespace cubvector
 	      }
 	  }
 
+	std::vector<hnsw_node_record> encoded;
+	encoded.resize (n);
+	for (size_t i = 0; i < n; ++i)
+	  {
+	    int err = encode_node_for_bulk (meta, static_cast<node_id_t> (i + 1), items[i].row_oid,
+					    items[i].fp32.data (), static_cast<uint16_t> (items[i].fp32.size ()),
+					    encoded[i]);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	  }
+
+	return bulk_build_encoded (thread_p, store, cache, meta, encoded, num_threads, 0);
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int HnswEngine::bulk_build_encoded (cubthread::entry *thread_p,
+				      IVectorIndexStore &store,
+				      VectorGraphCache *cache,
+				      const vector_index_meta &initial_meta,
+				      std::vector<hnsw_node_record> &encoded_nodes,
+				      int num_threads,
+				      size_t cache_warm_limit_bytes) noexcept
+  {
+    try
+      {
+	vector_index_meta meta = initial_meta;
+	meta.index_id = store.index_id ();
+	meta.entry_node_id = INVALID_NODE_ID;
+	meta.max_level = -1;
+	meta.next_node_id = 1;
+
+	const size_t n = encoded_nodes.size ();
+	if (n == 0)
+	  {
+	    int err = store.update_meta (thread_p, meta);
+	    if (err == NO_ERROR && cache != nullptr)
+	      {
+		cache->invalidate_index (meta.index_id);
+		cache->put_meta (meta);
+	      }
+	    return err;
+	  }
+
+	struct mem_node
+	{
+	  hnsw_node_record l0;
+	  int16_t max_lv;
+	  std::vector<std::vector<node_id_t>> links; /* links[lv] */
+	  std::mutex mtx;
+	};
+
 	std::vector<std::unique_ptr<mem_node>> nodes (n);
 	for (size_t i = 0; i < n; ++i)
 	  {
-	    if (items[i].fp32.size () != meta.dim)
-	      {
-		return ER_VECTOR_DIMENSION_MISMATCH;
-	      }
-	    if (!validate_fp32_elements (items[i].fp32.data (), meta.dim))
-	      {
-		return ER_VECTOR_INVALID_VALUE;
-	      }
 	    auto mn = std::make_unique<mem_node> ();
+	    mn->l0 = std::move (encoded_nodes[i]);
 	    mn->l0.node_id = static_cast<node_id_t> (i + 1);
 	    mn->l0.level = 0;
-	    mn->l0.row_oid = items[i].row_oid;
 	    mn->l0.is_deleted = false;
-	    encode_node_vector (meta, items[i].fp32.data (), mn->l0);
 	    mn->max_lv = sample_hnsw_level (meta.m, static_cast<uint64_t> (i + 1));
 	    mn->links.resize (static_cast<size_t> (mn->max_lv) + 1);
 	    nodes[i] = std::move (mn);
 	  }
+	encoded_nodes.clear ();
+	encoded_nodes.shrink_to_fit ();
 
 	/* Seed entry point with node 0 (node_id = 1) */
 	std::mutex ep_mtx;
@@ -1453,10 +1509,29 @@ namespace cubvector
 	  {
 	    cache->invalidate_index (meta.index_id);
 	    cache->put_meta (meta);
-	    /* Warm cache with upper levels + level 0 up to cache capacity */
+	    /* Warm upper levels first, then level 0 up to cache_warm_limit_bytes to avoid thrashing. */
+	    size_t warmed_bytes = 0;
+	    const size_t limit = cache_warm_limit_bytes;
 	    for (const auto &rec : flat)
 	      {
-		cache->put_node (meta.index_id, rec);
+		if (rec.level > 0)
+		  {
+		    cache->put_node (meta.index_id, rec);
+		    warmed_bytes += rec.neighbors.size () * sizeof (node_id_t) + 64u;
+		  }
+	      }
+	    for (const auto &rec : flat)
+	      {
+		if (rec.level == 0)
+		  {
+		    size_t est = rec.approx_memory_bytes ();
+		    if (limit > 0 && warmed_bytes + est > limit)
+		      {
+			break;
+		      }
+		    cache->put_node (meta.index_id, rec);
+		    warmed_bytes += est;
+		  }
 	      }
 	  }
 

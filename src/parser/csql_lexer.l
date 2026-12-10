@@ -285,6 +285,8 @@ IDL       [a-zA-Z0-9_]
                                                                           return COMPACT; }
 [cC][oO][mM][pP][iI][lL][eE]					        { csql_yylval.cptr = pt_makename(yytext);
                                                                           return COMPILE; }
+[cC][oO][nN][cC][uU][rR][rR][eE][nN][tT][lL][yY]			{ csql_yylval.cptr = pt_makename(yytext);
+									  return CONCURRENTLY; }
 [cC][oO][nN][nN][eE][cC][tT]						{ return CONNECT; }
 [cC][oO][nN][nN][eE][cC][tT][_][bB][yY][_][iI][sS][cC][yY][cC][lL][eE]	{ return CONNECT_BY_ISCYCLE; }
 [cC][oO][nN][nN][eE][cC][tT][_][bB][yY][_][iI][sS][lL][eE][aA][fF]	{ return CONNECT_BY_ISLEAF; }

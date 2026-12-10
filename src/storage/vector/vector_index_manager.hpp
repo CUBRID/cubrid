@@ -89,7 +89,35 @@ namespace cubvector
     bool is_partition_parent = false;
     std::string ext_options_json;
 
-    std::unique_ptr<IVectorIndexStore> store;
+    /* WP-16: Streaming parallel build & Online Concurrent Rebuild state */
+    int parallel_threads = 0;
+    bool streaming_build = false;
+    std::atomic<uint64_t> version_epoch { 1 };
+    std::atomic<bool> rebuild_in_progress { false };
+    std::atomic<int> rebuild_phase { 0 }; /* 0=IDLE, 1=SNAPSHOT, 2=CATCHUP, 3=SWAP */
+    std::atomic<bool> capture_active { false };
+    std::mutex capture_mu;
+    struct ShadowCaptureOp
+    {
+      uint64_t index_id = 0;
+      vec_oid row_oid;
+      bool is_delete = false;
+      std::vector<float> fp32;
+    };
+    std::vector<ShadowCaptureOp> capture_queue;
+
+    mutable std::mutex store_mu;
+    std::shared_ptr<IVectorIndexStore> store;
+    std::shared_ptr<IVectorIndexStore> get_store () const
+    {
+      std::lock_guard<std::mutex> lk (store_mu);
+      return store;
+    }
+    void set_store (std::shared_ptr<IVectorIndexStore> s)
+    {
+      std::lock_guard<std::mutex> lk (store_mu);
+      store = std::move (s);
+    }
     std::unique_ptr<SparseInvertedIndex> sparse_index;
     std::atomic<bool> sparse_warmed { false };
     std::mutex sparse_warm_mu;
@@ -115,6 +143,11 @@ namespace cubvector
 		     uint16_t dim, distance_metric metric, uint16_t m, uint16_t ef_construction,
 		     int quantization_packed, uint64_t index_id, const char *index_name,
 		     const char *meta_table, const char *graph_table) noexcept;
+
+    /* WP-16: Online non-blocking REBUILD CONCURRENTLY (Shadow Graph + Capture Queue + Catch-Up + Atomic Swap). */
+    int rebuild_index_concurrent (cubthread::entry *thread_p, const OID &class_oid, uint64_t index_id,
+				  const char *index_name, const char *shadow_meta_table,
+				  const char *shadow_graph_table) noexcept;
 
     /* Unregister + evict VectorGraphCache. */
     int drop_index (cubthread::entry *thread_p, const char *index_name, uint64_t index_id) noexcept;
@@ -199,8 +232,10 @@ namespace cubvector
     {
       std::shared_ptr<TxVectorDelta> delta;
       std::vector<std::pair<std::string, std::pair<size_t, size_t>>> savepoints;
+      std::vector<std::pair<std::string, size_t>> shadow_savepoints;
       std::vector<uint64_t> invalidate_on_abort;
       std::vector<SparseTxOp> sparse_ops;
+      std::vector<VectorIndexHandle::ShadowCaptureOp> shadow_ops;
     };
     std::mutex tx_mu_;
     std::unordered_map<int, TxDeltaEntry> tx_deltas_;
