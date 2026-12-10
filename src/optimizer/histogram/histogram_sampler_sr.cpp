@@ -385,9 +385,23 @@ namespace
 	  }
 	bucket_ndv_sum += (double) bucket_ndv[i];
       }
+    /* d_pop is itself an estimate: the HLL sketch has a relative standard error of 1.04 / sqrt (M), 0.81% with
+     * its 16384 registers.  A sum within three times that of the target is not evidence of a wrong sum (a unique
+     * column sums to its row count exactly while the sketch is off by a fraction of a percent), so the buckets
+     * are left as they are. */
+    const double bucket_ndv_tolerance = 3.0 * 1.04 / 128.0;	/* 128 = sqrt (cubsampling::hyperloglog::M) */
+    static_assert (cubsampling::hyperloglog::M == (std::size_t) 128 * 128, "tolerance assumes 16384 registers");
     const double bucket_ndv_target = (double) d_pop - (double) num_mcv;
-    const double bucket_ndv_scale = (bucket_ndv_sum > 0.0 && bucket_ndv_target >= 1.0)
-				    ? bucket_ndv_target / bucket_ndv_sum : 1.0;
+    double bucket_ndv_scale = 1.0;
+    if (bucket_ndv_sum > 0.0 && bucket_ndv_target >= 1.0)
+      {
+	const double ratio = bucket_ndv_sum / bucket_ndv_target;
+
+	if (ratio > 1.0 + bucket_ndv_tolerance || ratio < 1.0 - bucket_ndv_tolerance)
+	  {
+	    bucket_ndv_scale = bucket_ndv_target / bucket_ndv_sum;
+	  }
+      }
 
     for (std::size_t i = 0; i < buckets.size (); i++)
       {
