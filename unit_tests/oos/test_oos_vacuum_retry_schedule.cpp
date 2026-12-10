@@ -58,14 +58,29 @@ operator new (std::size_t size)
   return ptr;
 }
 
-void
+/* The nothrow forms are replaced too, so that every operator delete frees memory from std::malloc (AddressSanitizer
+ * checks it). The deletes are not inlined: inlined into std::map, GCC reports free () on memory from operator new
+ * (-Werror=mismatched-new-delete in a release build). */
+void *
+operator new (std::size_t size, const std::nothrow_t &) noexcept
+{
+  return std::malloc (size != 0 ? size : 1);
+}
+
+__attribute__ ((noinline)) void
 operator delete (void *ptr) noexcept
 {
   std::free (ptr);
 }
 
-void
+__attribute__ ((noinline)) void
 operator delete (void *ptr, std::size_t) noexcept
+{
+  std::free (ptr);
+}
+
+void
+operator delete (void *ptr, const std::nothrow_t &) noexcept
 {
   std::free (ptr);
 }
