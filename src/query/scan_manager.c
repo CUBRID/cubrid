@@ -11433,6 +11433,8 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
       break;
 
     case S_VECTOR_SCAN:
+      trace_json_object_set_new (scan, "readrows", trace_json_integer (scan_id->scan_stats.read_rows));
+      trace_json_object_set_new (scan, "rows", trace_json_integer (scan_id->scan_stats.qualified_rows));
       trace_json_object_set_new (scan_stats, "vector", scan);
       break;
 
@@ -11669,6 +11671,11 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
 	  fprintf (fp, " (lookup time: %d, rows: %llu)", TO_MSEC (scan_id->scan_stats.elapsed_lookup),
 		   (unsigned long long int) scan_id->scan_stats.data_qualified_rows);
 	}
+      break;
+
+    case S_VECTOR_SCAN:
+      fprintf (fp, ", readrows: %llu, rows: %llu)", (unsigned long long int) scan_id->scan_stats.read_rows,
+	       (unsigned long long int) scan_id->scan_stats.qualified_rows);
       break;
 
     default:

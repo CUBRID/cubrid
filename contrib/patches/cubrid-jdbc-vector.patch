@@ -1,0 +1,313 @@
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDConnectionPoolDataSource.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDConnectionPoolDataSource.java
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDConnectionPoolDataSource.java	2026-12-04 11:45:23.000000000 +0900
++++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDConnectionPoolDataSource.java	2026-12-07 16:22:13.192827913 +0900
+@@ -35,6 +35,7 @@
+ import cubrid.jdbc.jci.UJCIManager;
+ import java.io.Serializable;
+ import java.sql.SQLException;
++import java.sql.SQLFeatureNotSupportedException;
+ import java.util.Properties;
+ import java.util.logging.Logger;
+ import javax.naming.NamingException;
+@@ -132,7 +133,7 @@
+     }
+ 
+     /* JDK 1.7 */
+-    public Logger getParentLogger() {
+-        throw new java.lang.UnsupportedOperationException();
++    public Logger getParentLogger() throws SQLFeatureNotSupportedException {
++        throw new SQLFeatureNotSupportedException();
+     }
+ }
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDDataSource.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDDataSource.java
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDDataSource.java	2026-12-04 11:45:23.000000000 +0900
++++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDDataSource.java	2026-12-07 16:22:12.941823844 +0900
+@@ -35,6 +35,7 @@
+ import cubrid.jdbc.jci.UJCIManager;
+ import java.sql.Connection;
+ import java.sql.SQLException;
++import java.sql.SQLFeatureNotSupportedException;
+ import java.util.Properties;
+ import java.util.logging.Logger;
+ import javax.naming.NamingException;
+@@ -147,7 +148,7 @@
+     }
+ 
+     /* JDK 1.7 */
+-    public Logger getParentLogger() {
+-        throw new java.lang.UnsupportedOperationException();
++    public Logger getParentLogger() throws SQLFeatureNotSupportedException {
++        throw new SQLFeatureNotSupportedException();
+     }
+ }
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDDriver.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDDriver.java
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDDriver.java	2026-12-04 11:45:23.000000000 +0900
++++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDDriver.java	2026-12-07 16:22:12.816821818 +0900
+@@ -52,6 +52,7 @@
+ import java.text.SimpleDateFormat;
+ import java.util.ArrayList;
+ import java.util.Collections;
++import java.sql.SQLFeatureNotSupportedException;
+ import java.util.Properties;
+ import java.util.StringTokenizer;
+ import java.util.logging.Logger;
+@@ -651,8 +652,8 @@
+     }
+ 
+     /* JDK 1.7 */
+-    public Logger getParentLogger() {
+-        throw new java.lang.UnsupportedOperationException();
++    public Logger getParentLogger() throws SQLFeatureNotSupportedException {
++        throw new SQLFeatureNotSupportedException();
+     }
+ 
+     private boolean existPropertiesFile(String filePath) {
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDPreparedStatement.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDPreparedStatement.java
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDPreparedStatement.java	2026-12-04 11:45:23.000000000 +0900
++++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDPreparedStatement.java	2026-12-07 16:22:12.564817733 +0900
+@@ -486,6 +486,12 @@
+         } else if (x instanceof OffsetDateTime) {
+             setOffsetDateTime(parameterIndex, (OffsetDateTime) x, targetSqlType);
+             return;
++        } else if (x instanceof CUBRIDVector) {
++            setBytes(parameterIndex, ((CUBRIDVector) x).toBytes());
++            return;
++        } else if (x instanceof float[]) {
++            setBytes(parameterIndex, new CUBRIDVector((float[]) x).toBytes());
++            return;
+         } else if (setJavaTimeObject(parameterIndex, x)) {
+             return;
+         }
+@@ -537,6 +543,12 @@
+         } else if (x instanceof Clob) {
+             setClob(parameterIndex, (Clob) x);
+             return;
++        } else if (x instanceof CUBRIDVector) {
++            setBytes(parameterIndex, ((CUBRIDVector) x).toBytes());
++            return;
++        } else if (x instanceof float[]) {
++            setBytes(parameterIndex, new CUBRIDVector((float[]) x).toBytes());
++            return;
+         } else if (setJavaTimeObject(parameterIndex, x)) {
+             return;
+         }
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDResultSet.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDResultSet.java
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDResultSet.java	2026-12-04 11:45:23.000000000 +0900
++++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDResultSet.java	2026-12-07 16:22:12.690819776 +0900
+@@ -2372,6 +2372,17 @@
+         if (type == OffsetDateTime.class) {
+             return type.cast(getOffsetDateTime(columnIndex));
+         }
++        if (type == CUBRIDVector.class) {
++            byte[] raw = getBytes(columnIndex);
++            return wasNull() ? null : type.cast(CUBRIDVector.fromBytes(raw));
++        }
++        if (type == float[].class) {
++            byte[] raw = getBytes(columnIndex);
++            if (wasNull() || raw == null) {
++                return null;
++            }
++            return type.cast(CUBRIDVector.fromBytes(raw).toArray());
++        }
+ 
+         throw con.createCUBRIDException(
+                 CUBRIDJDBCErrorCode.invalid_value,
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDVector.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDVector.java
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDVector.java	1970-01-01 09:00:00.000000000 +0900
++++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDVector.java	2026-12-07 16:22:12.436815659 +0900
+@@ -0,0 +1,174 @@
++/*
++ * Copyright (C) 2008 Search Solution Corporation.
++ * Copyright (c) 2016 CUBRID Corporation.
++ *
++ * Redistribution and use in source and binary forms, with or without modification,
++ * are permitted provided that the following conditions are met:
++ *
++ * - Redistributions of source code must retain the above copyright notice,
++ *   this list of conditions and the following disclaimer.
++ *
++ * - Redistributions in binary form must reproduce the above copyright notice,
++ *   this list of conditions and the following disclaimer in the documentation
++ *   and/or other materials provided with the distribution.
++ *
++ * - Neither the name of the <ORGANIZATION> nor the names of its contributors
++ *   may be used to endorse or promote products derived from this software without
++ *   specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
++ * INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA,
++ * OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
++ * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
++ * OF SUCH DAMAGE.
++ *
++ */
++
++package cubrid.jdbc.driver;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.sql.SQLException;
++import java.util.Arrays;
++
++/**
++ * Immutable CUBRID VECTOR(N) value wrapper compatible with CUBRID 11.5 binary vector format:
++ * [flags(1B) | etype(1B, 0=FP32) | dim(2B LE) | float32[dim] LE].
++ */
++public final class CUBRIDVector {
++    public static final int MIN_DIM = 1;
++    public static final int MAX_DIM = 16384;
++    private static final int HEADER_SIZE = 4;
++    private static final byte ELEM_TYPE_FP32 = 0;
++    private static final byte FLAG_NONE = 0x00;
++    private static final byte FLAG_NORMALIZED = 0x01;
++
++    private final float[] values;
++    private final boolean normalized;
++
++    public CUBRIDVector(float[] values) throws SQLException {
++        if (values == null || values.length < MIN_DIM || values.length > MAX_DIM) {
++            throw new SQLException("Vector dimension must be between " + MIN_DIM + " and " + MAX_DIM);
++        }
++        float[] copy = new float[values.length];
++        double normSq = 0.0;
++        for (int i = 0; i < values.length; i++) {
++            float v = values[i];
++            if (!Float.isFinite(v)) {
++                throw new SQLException("Vector contains non-finite element at index " + i);
++            }
++            copy[i] = (v == 0.0f) ? 0.0f : v;
++            normSq += (double) copy[i] * (double) copy[i];
++        }
++        this.values = copy;
++        this.normalized = Math.abs(normSq - 1.0) <= 1e-4;
++    }
++
++    public int getDimension() {
++        return values.length;
++    }
++
++    public boolean isNormalized() {
++        return normalized;
++    }
++
++    public float[] toArray() {
++        return Arrays.copyOf(values, values.length);
++    }
++
++    public byte[] toBytes() {
++        ByteBuffer buf =
++                ByteBuffer.allocate(HEADER_SIZE + values.length * Float.BYTES)
++                        .order(ByteOrder.LITTLE_ENDIAN);
++        buf.put(normalized ? FLAG_NORMALIZED : FLAG_NONE);
++        buf.put(ELEM_TYPE_FP32);
++        buf.putShort((short) values.length);
++        for (float v : values) {
++            buf.putFloat(v);
++        }
++        return buf.array();
++    }
++
++    public static CUBRIDVector fromBytes(byte[] bytes) throws SQLException {
++        if (bytes == null) {
++            return null;
++        }
++        if (bytes.length < HEADER_SIZE) {
++            throw new SQLException("Invalid CUBRID vector binary payload (too short)");
++        }
++        ByteBuffer buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
++        buf.get(); // flags
++        byte etype = buf.get();
++        int dim = buf.getShort() & 0xFFFF;
++        if (etype != ELEM_TYPE_FP32 || dim < MIN_DIM || dim > MAX_DIM) {
++            throw new SQLException("Invalid CUBRID vector header: etype=" + etype + ", dim=" + dim);
++        }
++        if (bytes.length != HEADER_SIZE + dim * Float.BYTES) {
++            throw new SQLException("Invalid CUBRID vector payload length: " + bytes.length);
++        }
++        float[] vals = new float[dim];
++        for (int i = 0; i < dim; i++) {
++            vals[i] = buf.getFloat();
++        }
++        return new CUBRIDVector(vals);
++    }
++
++    public static CUBRIDVector parse(String text) throws SQLException {
++        if (text == null) {
++            return null;
++        }
++        String s = text.trim();
++        if (s.length() < 3 || s.charAt(0) != '[' || s.charAt(s.length() - 1) != ']') {
++            throw new SQLException("Invalid vector literal: " + text);
++        }
++        String inner = s.substring(1, s.length() - 1).trim();
++        if (inner.isEmpty()) {
++            throw new SQLException("Empty vector literal is not allowed");
++        }
++        String[] parts = inner.split(",");
++        if (parts.length < MIN_DIM || parts.length > MAX_DIM) {
++            throw new SQLException("Vector dimension out of range: " + parts.length);
++        }
++        float[] vals = new float[parts.length];
++        try {
++            for (int i = 0; i < parts.length; i++) {
++                vals[i] = Float.parseFloat(parts[i].trim());
++            }
++        } catch (NumberFormatException e) {
++            throw new SQLException("Invalid float element in vector literal", e);
++        }
++        return new CUBRIDVector(vals);
++    }
++
++    @Override
++    public String toString() {
++        StringBuilder sb = new StringBuilder(values.length * 10 + 2);
++        sb.append('[');
++        for (int i = 0; i < values.length; i++) {
++            if (i > 0) {
++                sb.append(',');
++            }
++            sb.append(values[i]);
++        }
++        sb.append(']');
++        return sb.toString();
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) return true;
++        if (!(o instanceof CUBRIDVector)) return false;
++        CUBRIDVector that = (CUBRIDVector) o;
++        return Arrays.equals(this.values, that.values);
++    }
++
++    @Override
++    public int hashCode() {
++        return Arrays.hashCode(values);
++    }
++}
+diff -ruN '--exclude=.git' '--exclude=build*' '--exclude=*.jar' '--exclude=*.class' a/src/jdbc/cubrid/jdbc/driver/CUBRIDXADataSource.java b/src/jdbc/cubrid/jdbc/driver/CUBRIDXADataSource.java
+--- a/src/jdbc/cubrid/jdbc/driver/CUBRIDXADataSource.java	2026-12-04 11:45:23.000000000 +0900
++++ b/src/jdbc/cubrid/jdbc/driver/CUBRIDXADataSource.java	2026-12-07 16:22:13.068825903 +0900
+@@ -33,6 +33,7 @@
+ 
+ import java.io.Serializable;
+ import java.sql.SQLException;
++import java.sql.SQLFeatureNotSupportedException;
+ import java.util.logging.Logger;
+ import javax.naming.NamingException;
+ import javax.naming.Reference;
+@@ -135,7 +136,7 @@
+     }
+ 
+     /* JDK 1.7 */
+-    public Logger getParentLogger() {
+-        throw new java.lang.UnsupportedOperationException();
++    public Logger getParentLogger() throws SQLFeatureNotSupportedException {
++        throw new SQLFeatureNotSupportedException();
+     }
+ }

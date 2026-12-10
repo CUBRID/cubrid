@@ -16,6 +16,7 @@ import cubrid.jdbc.driver.CUBRIDVector;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -31,37 +32,68 @@ import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 /**
- * Spring AI {@link VectorStore} backed by CUBRID 11.5 native VECTOR(N) + VEC_* SIMD functions
- * and HNSW Vector Index. Designed for eGovFrame 5.0 (JDK 21 / Spring Boot 3.5 / JBoss EAP 8)
- * air-gapped RAG deployments with Ollama/vLLM.
+ * Spring AI {@link VectorStore} backed by CUBRID 11.5 native {@code VECTOR(N)}, AVX2/AVX-512
+ * {@code VEC_*} SIMD distance functions, and HNSW {@code CREATE VECTOR INDEX} ({@code S_VECTOR_SCAN}).
+ * Designed for eGovFrame 5.0 (JDK 21 / Spring Boot 3.5 / JBoss EAP 8) air-gapped RAG deployments
+ * with Ollama/vLLM.
  */
 public class CubridVectorStore implements VectorStore {
 
     public enum DistanceType {
-        COSINE("VEC_COSINE_DISTANCE"),
-        L2("VEC_L2_DISTANCE"),
-        NEG_INNER_PRODUCT("VEC_NEG_INNER_PRODUCT");
+        COSINE("VEC_COSINE_DISTANCE", "COSINE"),
+        L2("VEC_L2_DISTANCE", "L2"),
+        NEG_INNER_PRODUCT("VEC_NEG_INNER_PRODUCT", "INNER_PRODUCT");
 
         private final String sqlFunction;
+        private final String indexMetric;
 
-        DistanceType(String sqlFunction) {
+        DistanceType(String sqlFunction, String indexMetric) {
             this.sqlFunction = sqlFunction;
+            this.indexMetric = indexMetric;
         }
 
         public String sqlFunction() {
             return sqlFunction;
         }
+
+        public String indexMetric() {
+            return indexMetric;
+        }
+    }
+
+    public record HnswConfig(int m, int efConstruction, String quantization, boolean createIndex) {
+        public static HnswConfig defaults() {
+            return new HnswConfig(16, 64, "INT8", true);
+        }
+
+        public HnswConfig {
+            if (m < 4 || m > 64) {
+                throw new IllegalArgumentException("HNSW M must be in [4, 64]: " + m);
+            }
+            if (efConstruction < 16 || efConstruction > 512) {
+                throw new IllegalArgumentException("HNSW EF_CONSTRUCTION must be in [16, 512]: " + efConstruction);
+            }
+            if (quantization == null
+                    || (!quantization.equalsIgnoreCase("INT8")
+                            && !quantization.equalsIgnoreCase("NONE")
+                            && !quantization.equalsIgnoreCase("FP32"))) {
+                throw new IllegalArgumentException("Unsupported HNSW quantization: " + quantization);
+            }
+        }
     }
 
     private static final Pattern SAFE_IDENTIFIER = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
+    private static final Pattern SAFE_JSON_KEY = Pattern.compile("^[A-Za-z_][A-Za-z0-9_.-]*$");
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
     private final JdbcTemplate jdbcTemplate;
     private final EmbeddingModel embeddingModel;
     private final String tableName;
+    private final String indexName;
     private final int dimensions;
     private final DistanceType distanceType;
+    private final HnswConfig hnswConfig;
 
     public CubridVectorStore(
             JdbcTemplate jdbcTemplate,
@@ -69,6 +101,24 @@ public class CubridVectorStore implements VectorStore {
             String tableName,
             int dimensions,
             DistanceType distanceType,
+            boolean initializeSchema) {
+        this(
+                jdbcTemplate,
+                embeddingModel,
+                tableName,
+                dimensions,
+                distanceType,
+                HnswConfig.defaults(),
+                initializeSchema);
+    }
+
+    public CubridVectorStore(
+            JdbcTemplate jdbcTemplate,
+            EmbeddingModel embeddingModel,
+            String tableName,
+            int dimensions,
+            DistanceType distanceType,
+            HnswConfig hnswConfig,
             boolean initializeSchema) {
         this.jdbcTemplate = Objects.requireNonNull(jdbcTemplate, "jdbcTemplate must not be null");
         this.embeddingModel = Objects.requireNonNull(embeddingModel, "embeddingModel must not be null");
@@ -79,8 +129,10 @@ public class CubridVectorStore implements VectorStore {
             throw new IllegalArgumentException("Invalid vector dimensions: " + dimensions);
         }
         this.tableName = tableName;
+        this.indexName = "idx_" + tableName + "_emb";
         this.dimensions = dimensions;
         this.distanceType = (distanceType != null) ? distanceType : DistanceType.COSINE;
+        this.hnswConfig = (hnswConfig != null) ? hnswConfig : HnswConfig.defaults();
         if (initializeSchema) {
             initializeSchema();
         }
@@ -99,6 +151,53 @@ public class CubridVectorStore implements VectorStore {
                         + ")"
                         + ")";
         jdbcTemplate.execute(createTable);
+
+        if (hnswConfig.createIndex() && !vectorIndexExists()) {
+            String createIndex =
+                    "CREATE VECTOR INDEX "
+                            + indexName
+                            + " ON "
+                            + tableName
+                            + " (embedding) WITH ("
+                            + "TYPE='HNSW', "
+                            + "DISTANCE='"
+                            + distanceType.indexMetric()
+                            + "', "
+                            + "M="
+                            + hnswConfig.m()
+                            + ", "
+                            + "EF_CONSTRUCTION="
+                            + hnswConfig.efConstruction()
+                            + ", "
+                            + "QUANTIZATION='"
+                            + hnswConfig.quantization().toUpperCase()
+                            + "')";
+            jdbcTemplate.execute(createIndex);
+        }
+    }
+
+    private boolean vectorIndexExists() {
+        try {
+            Integer cnt =
+                    jdbcTemplate.queryForObject(
+                            "SELECT COUNT(*) FROM _cub_vector_indexes WHERE LOWER(index_name) = LOWER(?)",
+                            Integer.class,
+                            indexName);
+            return cnt != null && cnt > 0;
+        } catch (Exception ignored) {
+            // _cub_vector_indexes is lazily created on first CREATE VECTOR INDEX.
+            return false;
+        }
+    }
+
+    public void truncate() {
+        jdbcTemplate.execute("TRUNCATE TABLE " + tableName);
+    }
+
+    public void dropVectorIndex() {
+        if (vectorIndexExists()) {
+            jdbcTemplate.execute("DROP VECTOR INDEX " + indexName + " ON " + tableName);
+        }
     }
 
     @Override
@@ -111,8 +210,7 @@ public class CubridVectorStore implements VectorStore {
                 "INSERT INTO "
                         + tableName
                         + " (id, content, metadata, embedding) VALUES (?, ?, ?, ?) "
-                        + "ON DUPLICATE KEY UPDATE content = VALUES(content), "
-                        + "metadata = VALUES(metadata), embedding = VALUES(embedding)";
+                        + "ON DUPLICATE KEY UPDATE content = ?, metadata = ?, embedding = ?";
 
         jdbcTemplate.batchUpdate(
                 sql,
@@ -120,14 +218,20 @@ public class CubridVectorStore implements VectorStore {
                     @Override
                     public void setValues(PreparedStatement ps, int i) throws SQLException {
                         Document doc = documents.get(i);
-                        ps.setString(1, doc.getId());
-                        ps.setString(2, doc.getText());
+                        String metaJson;
                         try {
-                            ps.setString(3, MAPPER.writeValueAsString(doc.getMetadata()));
+                            metaJson = MAPPER.writeValueAsString(doc.getMetadata());
                         } catch (Exception e) {
                             throw new SQLException("Failed to serialize metadata JSON", e);
                         }
-                        ps.setObject(4, new CUBRIDVector(embeddings.get(i)));
+                        CUBRIDVector vec = new CUBRIDVector(embeddings.get(i));
+                        ps.setString(1, doc.getId());
+                        ps.setString(2, doc.getText());
+                        ps.setString(3, metaJson);
+                        ps.setObject(4, vec);
+                        ps.setString(5, doc.getText());
+                        ps.setString(6, metaJson);
+                        ps.setObject(7, vec);
                     }
 
                     @Override
@@ -143,7 +247,8 @@ public class CubridVectorStore implements VectorStore {
             return;
         }
         String placeholders = String.join(",", Collections.nCopies(idList.size(), "?"));
-        jdbcTemplate.update("DELETE FROM " + tableName + " WHERE id IN (" + placeholders + ")", idList.toArray());
+        jdbcTemplate.update(
+                "DELETE FROM " + tableName + " WHERE id IN (" + placeholders + ")", idList.toArray());
     }
 
     @Override
@@ -217,7 +322,12 @@ public class CubridVectorStore implements VectorStore {
                         }
                     }
                     meta.put("distance", dist);
-                    return Document.builder().id(id).text(content).metadata(meta).score(1.0 - dist).build();
+                    return Document.builder()
+                            .id(id)
+                            .text(content)
+                            .metadata(meta)
+                            .score(1.0 - dist)
+                            .build();
                 }).stream()
                 .filter(Objects::nonNull)
                 .toList();
@@ -261,12 +371,41 @@ public class CubridVectorStore implements VectorStore {
                             case LTE -> "<=";
                             default -> "=";
                         };
-                String safeKey = key.key().replace("'", "");
+                String safeKey = validateJsonKey(key.key());
                 params.add(val.value());
                 return "JSON_UNQUOTE(JSON_EXTRACT(metadata, '$." + safeKey + "')) " + op + " ?";
+            }
+            case IN:
+            case NIN: {
+                Filter.Key key = (Filter.Key) expr.left();
+                Filter.Value val = (Filter.Value) expr.right();
+                String safeKey = validateJsonKey(key.key());
+                if (!(val.value() instanceof Collection<?> items) || items.isEmpty()) {
+                    return expr.type() == Filter.ExpressionType.IN ? "1 = 0" : "1 = 1";
+                }
+                List<String> placeholders = new ArrayList<>(items.size());
+                for (Object item : items) {
+                    params.add(item);
+                    placeholders.add("?");
+                }
+                String op = expr.type() == Filter.ExpressionType.IN ? "IN" : "NOT IN";
+                return "JSON_UNQUOTE(JSON_EXTRACT(metadata, '$."
+                        + safeKey
+                        + "')) "
+                        + op
+                        + " ("
+                        + String.join(", ", placeholders)
+                        + ")";
             }
             default:
                 throw new UnsupportedOperationException("Unsupported filter expression type: " + expr.type());
         }
+    }
+
+    private static String validateJsonKey(String key) {
+        if (key == null || !SAFE_JSON_KEY.matcher(key).matches()) {
+            throw new IllegalArgumentException("Invalid metadata filter key: " + key);
+        }
+        return key;
     }
 }

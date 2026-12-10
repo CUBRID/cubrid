@@ -261,6 +261,13 @@ static int do_alter_clause_add_index (PARSER_CONTEXT * const parser, PT_NODE * c
 static int do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_change_auto_increment (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 
+static int do_drop_class_vector_indexes (const char *class_name);
+static int do_drop_class_col_vector_indexes (const char *class_name, const char *col_name);
+static int do_truncate_class_vector_indexes (const char *class_name);
+static bool do_has_vector_index (const char *index_name, const char *class_name);
+static int do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_OBJECT * obj);
+static int do_drop_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_OBJECT * obj);
+
 static int do_rename_internal (const char *const old_name, const char *const new_name);
 static DB_CONSTRAINT_TYPE get_reverse_unique_index_type (const bool is_reverse, const bool is_unique);
 static int create_or_drop_index_helper (PARSER_CONTEXT * parser, const char *const constraint_name,
@@ -2027,6 +2034,20 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  error_code = do_alter_one_clause_with_template (parser, crt_clause);
 
 	  crt_clause->next = save_next;
+
+	  if (error_code == NO_ERROR && crt_clause->info.alter.code == PT_DROP_ATTR_MTHD
+	      && crt_clause->info.alter.entity_name != NULL)
+	    {
+	      const char *alt_cls_name = crt_clause->info.alter.entity_name->info.name.original;
+	      PT_NODE *dp = crt_clause->info.alter.alter_clause.attr_mthd.attr_mthd_name_list;
+	      for (; dp != NULL && dp->node_type == PT_NAME && error_code == NO_ERROR; dp = dp->next)
+		{
+		  if (dp->info.name.meta_class != PT_META_ATTR && dp->info.name.original != NULL)
+		    {
+		      error_code = do_drop_class_col_vector_indexes (alt_cls_name, dp->info.name.original);
+		    }
+		}
+	    }
 	}
 
       if (error_code != NO_ERROR)
@@ -2848,10 +2869,6 @@ drop_class_name (const char *name, bool is_cascade_constraints)
  *   parser(in): Parser context
  *   statement(in/out): Parse tree of a drop statement
  */
-static int do_drop_class_vector_indexes (const char *class_name);
-static int do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_OBJECT * obj);
-static int do_drop_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_OBJECT * obj);
-
 int
 do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
@@ -3930,6 +3947,195 @@ do_drop_class_vector_indexes (const char *class_name)
   return do_drop_vector_index_by_query (where_buf);
 }
 
+static int
+do_drop_class_col_vector_indexes (const char *class_name, const char *col_name)
+{
+  char where_buf[768];
+  if (class_name == NULL || col_name == NULL || strncmp (class_name, "__cub_vec_", 10) == 0
+      || strcmp (class_name, "_cub_vector_indexes") == 0)
+    {
+      return NO_ERROR;
+    }
+  if (db_find_class ("_cub_vector_indexes") == NULL)
+    {
+      er_clear ();
+      return NO_ERROR;
+    }
+  snprintf (where_buf, sizeof (where_buf),
+	    "(class_name = '%s' OR class_name = 'dba.%s') AND LOWER(col_name) = LOWER('%s')",
+	    class_name, class_name, col_name);
+  return do_drop_vector_index_by_query (where_buf);
+}
+
+static bool
+do_has_vector_index (const char *index_name, const char *class_name)
+{
+  DB_QUERY_RESULT *res = NULL;
+  DB_QUERY_ERROR qerr;
+  char sql_buf[768];
+  bool found = false;
+
+  if (index_name == NULL || class_name == NULL)
+    {
+      return false;
+    }
+
+  er_stack_push ();
+  if (db_find_class ("_cub_vector_indexes") != NULL)
+    {
+      snprintf (sql_buf, sizeof (sql_buf),
+		"SELECT index_id FROM _cub_vector_indexes WHERE LOWER(index_name) = LOWER('%s') "
+		"AND (LOWER(class_name) = LOWER('%s') OR LOWER(class_name) = LOWER('dba.%s'))",
+		index_name, class_name, class_name);
+      memset (&qerr, 0, sizeof (qerr));
+      if (db_compile_and_execute_local (sql_buf, &res, &qerr) >= 0 && res != NULL)
+	{
+	  if (db_query_first_tuple (res) == DB_CURSOR_SUCCESS)
+	    {
+	      found = true;
+	    }
+	  (void) db_query_end (res);
+	}
+      else if (res != NULL)
+	{
+	  (void) db_query_end (res);
+	}
+    }
+  er_stack_pop ();
+  return found;
+}
+
+static int
+do_truncate_class_vector_indexes (const char *class_name)
+{
+  DB_QUERY_RESULT *res = NULL;
+  DB_QUERY_ERROR qerr;
+  DB_OBJECT *cls_obj = NULL;
+  OID *cls_oid = NULL;
+  char sql_buf[1024];
+  int err = NO_ERROR;
+  struct vec_trunc_item
+  {
+    long long index_id;
+    char index_name[256];
+    int attr_id;
+    int dim;
+    int metric;
+    int m;
+    int ef_construction;
+    int quantization;
+    char meta_table[128];
+    char graph_table[128];
+  };
+  struct vec_trunc_item items[32];
+  int n_items = 0;
+
+  if (class_name == NULL || strncmp (class_name, "__cub_vec_", 10) == 0
+      || strcmp (class_name, "_cub_vector_indexes") == 0)
+    {
+      return NO_ERROR;
+    }
+  if (db_find_class ("_cub_vector_indexes") == NULL)
+    {
+      er_clear ();
+      return NO_ERROR;
+    }
+
+  cls_obj = db_find_class (class_name);
+  if (cls_obj == NULL)
+    {
+      er_clear ();
+      return NO_ERROR;
+    }
+  cls_oid = ws_oid (cls_obj);
+  if (cls_oid == NULL || OID_ISNULL (cls_oid))
+    {
+      return NO_ERROR;
+    }
+
+  snprintf (sql_buf, sizeof (sql_buf),
+	    "SELECT index_id, index_name, attr_id, dim, metric, m, ef_construction, quantization, "
+	    "meta_table, graph_table FROM _cub_vector_indexes "
+	    "WHERE LOWER(class_name) = LOWER('%s') OR LOWER(class_name) = LOWER('dba.%s')",
+	    class_name, class_name);
+  memset (&qerr, 0, sizeof (qerr));
+  err = db_compile_and_execute_local (sql_buf, &res, &qerr);
+  if (err < 0)
+    {
+      if (res != NULL)
+	{
+	  (void) db_query_end (res);
+	}
+      return err;
+    }
+
+  if (res != NULL)
+    {
+      for (int pos = db_query_first_tuple (res); pos == DB_CURSOR_SUCCESS && n_items < 32;
+	   pos = db_query_next_tuple (res))
+	{
+	  DB_VALUE vals[10];
+	  bool ok = true;
+	  for (int k = 0; k < 10; ++k)
+	    {
+	      db_make_null (&vals[k]);
+	      if (db_query_get_tuple_value (res, k, &vals[k]) != NO_ERROR)
+		{
+		  ok = false;
+		}
+	    }
+	  if (ok)
+	    {
+	      items[n_items].index_id = (long long) db_get_bigint (&vals[0]);
+	      snprintf (items[n_items].index_name, sizeof (items[n_items].index_name), "%s",
+			db_get_string (&vals[1]) ? db_get_string (&vals[1]) : "");
+	      items[n_items].attr_id = db_get_int (&vals[2]);
+	      items[n_items].dim = db_get_int (&vals[3]);
+	      items[n_items].metric = db_get_int (&vals[4]);
+	      items[n_items].m = db_get_int (&vals[5]);
+	      items[n_items].ef_construction = db_get_int (&vals[6]);
+	      items[n_items].quantization = db_get_int (&vals[7]);
+	      snprintf (items[n_items].meta_table, sizeof (items[n_items].meta_table), "%s",
+			db_get_string (&vals[8]) ? db_get_string (&vals[8]) : "");
+	      snprintf (items[n_items].graph_table, sizeof (items[n_items].graph_table), "%s",
+			db_get_string (&vals[9]) ? db_get_string (&vals[9]) : "");
+	      ++n_items;
+	    }
+	  for (int k = 0; k < 10; ++k)
+	    {
+	      db_value_clear (&vals[k]);
+	    }
+	}
+      (void) db_query_end (res);
+    }
+
+  for (int i = 0; i < n_items; ++i)
+    {
+      /* Clear stale graph nodes while preserving materialized aux table HFID/BTID. */
+      if (items[i].graph_table[0] != '\0')
+	{
+	  snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM %s", items[i].graph_table);
+	  err = vector_exec_local_ddl_or_dml (sql_buf);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	}
+      /* Evict stale cache/handle and reinitialize empty HNSW graph metadata on server. */
+      (void) vector_index_drop (items[i].index_name, (uint64_t) items[i].index_id);
+      err = vector_index_build (cls_oid, items[i].attr_id, items[i].dim, items[i].metric,
+				items[i].m, items[i].ef_construction, items[i].quantization,
+				(uint64_t) items[i].index_id, items[i].index_name,
+				items[i].meta_table, items[i].graph_table);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+    }
+
+  return NO_ERROR;
+}
+
 int
 do_create_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 {
@@ -4026,6 +4232,12 @@ do_drop_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
       error_code = get_index_type_qualifiers (obj, &is_reverse, &is_unique, index_name);
       if (error_code != NO_ERROR)
 	{
+	  /* Allow standard `DROP INDEX idx ON tbl` syntax to drop registered vector indexes too. */
+	  if (do_has_vector_index (index_name, class_name))
+	    {
+	      er_clear ();
+	      return do_drop_vector_index (parser, statement, obj);
+	    }
 	  return error_code;
 	}
     }
@@ -11310,6 +11522,10 @@ do_truncate (PARSER_CONTEXT * parser, PT_NODE * statement)
   for (entity = entity_list; entity != NULL; entity = entity->next)
     {
       error = truncate_class_name (entity->info.name.original, is_cascade);
+      if (error == NO_ERROR)
+	{
+	  error = do_truncate_class_vector_indexes (entity->info.name.original);
+	}
       if (error != NO_ERROR)
 	{
 	  if (error != ER_LK_UNILATERALLY_ABORTED)
