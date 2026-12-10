@@ -352,15 +352,19 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_TDE_GET_DATA_KEYS];
   req_p->processing_function = stde_get_data_keys;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_TDE_GET_MK_FILE_PATH];
   req_p->processing_function = stde_get_mk_file_path;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_TDE_GET_MK_INFO];
   req_p->processing_function = stde_get_mk_info;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_TDE_CHANGE_MK_ON_SERVER];
   req_p->processing_function = stde_change_mk_on_server;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   /* log */
   req_p = &net_Requests[NET_SERVER_LOG_RESET_WAIT_MSECS];
@@ -378,6 +382,7 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_TRANTB];
   req_p->processing_function = slogtb_get_pack_tran_table;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   /* DBA only: it shows the remote connection (URL, user) of every distributed transaction */
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_GLOBAL_TRAN];
@@ -386,6 +391,7 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_TRANTB];
   req_p->processing_function = slogtb_dump_trantable;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_LOG_FIND_LOB_LOCATOR];
   req_p->processing_function = slog_find_lob_locator;
@@ -409,6 +415,7 @@ net_server_init (void)
   /* lock */
   req_p = &net_Requests[NET_SERVER_LK_DUMP];
   req_p->processing_function = slock_dump;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   /* b-tree */
   req_p = &net_Requests[NET_SERVER_BTREE_ADDINDEX];
@@ -496,9 +503,11 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_ALL_PLANS];
   req_p->processing_function = sqmgr_drop_all_query_plans;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_SHA1_PLANS];
   req_p->processing_function = sqmgr_drop_query_plans_by_sha1;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_GET_STMT_INFO];
   req_p->action_attribute = IN_TRANSACTION;
@@ -506,15 +515,18 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_CLONES];
   req_p->processing_function = sqmgr_drop_query_clones;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DUMP_PLANS];
   req_p->processing_function = sqmgr_dump_query_plans;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_QM_BIND_VARIANT];
   req_p->processing_function = sqmgr_bind_variant;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DUMP_CACHE];
   req_p->processing_function = sqmgr_dump_query_cache;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   /* query file */
   req_p = &net_Requests[NET_SERVER_LS_GET_LIST_FILE_PAGE];
@@ -683,6 +695,7 @@ net_server_init (void)
   /* ip control */
   req_p = &net_Requests[NET_SERVER_ACL_DUMP];
   req_p->processing_function = sacl_dump;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_ACL_RELOAD];
   req_p->processing_function = sacl_reload;
@@ -854,13 +867,16 @@ net_server_init (void)
   /* file manager */
   req_p = &net_Requests[NET_SERVER_CLEANFILEDB_DUMP_FILE_LIST];
   req_p->processing_function = sfile_tracker_dump_file_list;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_CLEANFILEDB_CLEAN_INVALID_FILE];
   req_p->processing_function = sfile_tracker_clean_invalid_file;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
 #if !defined(NDEBUG)
   req_p = &net_Requests[NET_SERVER_CLEANFILEDB_DELETE_TARGET_FILE];
   req_p->processing_function = sfile_tracker_delete_target_file;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 #endif
 }
 
