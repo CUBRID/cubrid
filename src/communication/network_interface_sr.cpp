@@ -12397,6 +12397,10 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
     }
   else
     {
+      /* load_batch () did not take the batch */
+      delete batch;
+      batch = NULL;
+
       if (er_errid () == NO_ERROR || !er_has_error ())
 	{
 	  error_code = ER_LDR_INVALID_STATE;
