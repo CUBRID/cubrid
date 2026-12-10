@@ -5375,7 +5375,7 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
 	      css_send_abort_to_client (thread_p->conn_entry, rid);
-	      goto end;
+	      goto free_and_return;	/* the abort is the reply */
 	    }
 	  if (pred_stream_received != pred_stream_size)
 	    {
@@ -5401,7 +5401,7 @@ sbtree_load_index (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
 	      css_send_abort_to_client (thread_p->conn_entry, rid);
-	      goto end;
+	      goto free_and_return;	/* the abort is the reply */
 	    }
 	  if (expr_stream_received != expr_stream_size)
 	    {
@@ -5488,6 +5488,7 @@ end:
   ptr = or_pack_btid (ptr, &btid);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
+free_and_return:
   if (class_oids != NULL)
     {
       db_private_free_and_init (thread_p, class_oids);
@@ -10405,7 +10406,8 @@ ses_posix_write_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   else
     {
       ret = xes_posix_write_file (path, buf, count, offset);
-      if (ret != NO_ERROR)
+      /* a success returns the bytes written; only a negative value is an error */
+      if (ret < 0)
 	{
 	  (void) return_error_to_client (thread_p, rid);
 	}
@@ -10456,9 +10458,17 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   else
     {
       ret = xes_posix_read_file (path, buf, count, offset);
-      if (ret != NO_ERROR)
+      /* a success returns the bytes read; only a negative value is an error */
+      if (ret < 0)
 	{
 	  (void) return_error_to_client (thread_p, rid);
+	}
+
+      /* the client expects count bytes, so do not send what was not read from the file */
+      if (ret < (INT64) count)
+	{
+	  size_t read_bytes = (ret > 0) ? (size_t) ret : 0;
+	  memset ((char *) buf + read_bytes, 0, count - read_bytes);
 	}
 
       ptr = or_pack_int64 (reply, (INT64) ret);
@@ -11045,7 +11055,7 @@ ssession_create_prepared_statement (THREAD_ENTRY *thread_p, unsigned int rid, ch
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
       css_send_abort_to_client (thread_p->conn_entry, rid);
-      goto error;
+      goto free_and_return;	/* the abort is the reply */
     }
   if (alias_print != NULL)
     {
@@ -11058,7 +11068,7 @@ ssession_create_prepared_statement (THREAD_ENTRY *thread_p, unsigned int rid, ch
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
       css_send_abort_to_client (thread_p->conn_entry, rid);
-      goto error;
+      goto free_and_return;	/* the abort is the reply */
     }
 
   /* For prepared statements, on the server side, we only use the user OID, the statement name and the alias print.
@@ -11068,6 +11078,7 @@ ssession_create_prepared_statement (THREAD_ENTRY *thread_p, unsigned int rid, ch
   if (info == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) data_size);
+      err = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error;
     }
   memcpy (info, data_request, data_size);
@@ -11094,6 +11105,7 @@ error:
   or_pack_int (reply, err);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
+free_and_return:
   /* free data */
   if (data_request != NULL)
     {
