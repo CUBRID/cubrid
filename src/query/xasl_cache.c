@@ -70,6 +70,10 @@
 #define XCACHE_PTR_TO_KEY(ptr) ((XASL_ID *) ptr)
 #define XCACHE_PTR_TO_ENTRY(ptr) ((XASL_CACHE_ENTRY *) ptr)
 
+/* times xcache_bind_variant looks again, a millisecond apart, for the base entry of a query being
+ * recompiled to take its plan variants over; the hand-over is a few statements on the recompiler */
+#define XCACHE_BIND_VARIANT_HANDOVER_TRIES 100
+
 /* the plan variants of one query, kept on its base entry (see bind_variant.h) */
 struct xcache_bind_dir
 {
@@ -603,6 +607,7 @@ xasl_cache_ent::xasl_cache_ent ()
 {
   pthread_mutex_init (&cache_clones_mutex, NULL);
   bind_dir = NULL;
+  bind_dir_pending = false;
   init_clone_cache ();
 }
 
@@ -643,6 +648,7 @@ xcache_entry_alloc (void)
   xcache_entry->init_clone_cache ();
   pthread_mutex_init (&xcache_entry->cache_clones_mutex, NULL);
   xcache_entry->bind_dir = NULL;
+  xcache_entry->bind_dir_pending = false;
 
   xcache_entry->list_ht_no = -1;
 
@@ -703,6 +709,7 @@ xcache_entry_init (void *entry)
   xcache_entry->free_data_on_uninit = false;
   xcache_entry->mem_size = 0;
   xcache_entry->bind_dir = NULL;
+  xcache_entry->bind_dir_pending = false;
   xcache_entry->initialized = true;
 
   assert (xcache_entry->n_cache_clones == 0);
@@ -2068,6 +2075,8 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
       (*xcache_entry)->time_last_rt_check = (INT64) time_stored.tv_sec;
       (*xcache_entry)->time_last_used = time_stored;
       (*xcache_entry)->list_ht_no = -1;
+      /* a replacement takes the plan variants of the entry it replaces once it is in (below) */
+      (*xcache_entry)->bind_dir_pending = (to_be_recompiled != NULL);
 
       /* Now that new entry is initialized, we can try to insert it. */
 
@@ -2097,7 +2106,10 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 
 	  if (to_be_recompiled != NULL)
 	    {
+	      struct xcache_bind_dir *bind_dir;
+
 	      assert (context->recompile_xasl);
+	      assert (inserted);
 	      /* Hand the result cache over to the new entry. Cached results are keyed by parameter
 	       * values and stay valid across a replan: the same statement text with the same
 	       * parameters yields the same rows whichever plan runs. Move instead of copy -
@@ -2124,6 +2136,22 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 		      (*xcache_entry)->list_ht_no = -1;
 		    }
 		}
+	      /* Hand the plan variants over too (bind_variant.h). The new entry inherits the old one's
+	       * time_stored, so it is the same generation: the variant keys and numbers clients hold
+	       * still name it, and an empty directory would hand those numbers out again for plans
+	       * compiled under other values. Until now xcache_bind_variant waits on both entries
+	       * instead of starting a directory of its own (bind_dir_pending, recompile flags). */
+	      pthread_mutex_lock (&to_be_recompiled->cache_clones_mutex);
+	      bind_dir = to_be_recompiled->bind_dir;
+	      to_be_recompiled->bind_dir = NULL;
+	      pthread_mutex_unlock (&to_be_recompiled->cache_clones_mutex);
+
+	      pthread_mutex_lock (&(*xcache_entry)->cache_clones_mutex);
+	      assert ((*xcache_entry)->bind_dir == NULL);
+	      (*xcache_entry)->bind_dir = bind_dir;
+	      (*xcache_entry)->bind_dir_pending = false;
+	      pthread_mutex_unlock (&(*xcache_entry)->cache_clones_mutex);
+
 	      /* Now that we inserted new cache entry, we can mark the old entry as recompiled. */
 	      do
 		{
@@ -3346,8 +3374,9 @@ xcache_uses_clones (void)
  * req (in)	: the request; req->sha1 and req->time_stored name the query's base entry
  * reply (out)	: the outcome, how far the query has learned, and the whole directory
  *
- * A base entry of another generation (recompiled, or dropped and inserted again) is not the
- * one the client's variants belong to: NOT_FOUND, and the client starts over.
+ * A base entry of another generation (dropped and inserted again) is not the one the client's
+ * variants belong to: NOT_FOUND, and the client starts over. A recompiled base entry keeps the
+ * generation and the directory (xcache_insert).
  */
 int
 xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, BIND_VARIANT_REPLY * reply)
@@ -3355,7 +3384,7 @@ xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, 
   XASL_CACHE_ENTRY *xcache_entry = NULL;
   struct xcache_bind_dir *dir;
   int error_code = NO_ERROR;
-  int limit, pending, i;
+  int limit, pending, i, attempt;
   time_t now;
 
   assert (req != NULL && reply != NULL);
@@ -3372,22 +3401,6 @@ xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, 
       return NO_ERROR;
     }
 
-  error_code = xcache_find_sha1 (thread_p, &req->sha1, XASL_CACHE_SEARCH_GENERIC, &xcache_entry, NULL);
-  if (error_code != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return error_code;
-    }
-  if (xcache_entry == NULL)
-    {
-      return NO_ERROR;
-    }
-  if (!CACHE_TIME_EQ (&xcache_entry->xasl_id.time_stored, &req->time_stored))
-    {
-      xcache_unfix (thread_p, xcache_entry);
-      return NO_ERROR;
-    }
-
   limit = req->limit;
   if (limit > BIND_VARIANT_MAX_COMPILES)
     {
@@ -3398,7 +3411,44 @@ xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, 
       limit = 1;
     }
 
-  pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
+  for (attempt = 0;; attempt++)
+    {
+      error_code = xcache_find_sha1 (thread_p, &req->sha1, XASL_CACHE_SEARCH_GENERIC, &xcache_entry, NULL);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  return error_code;
+	}
+      if (xcache_entry == NULL)
+	{
+	  return NO_ERROR;
+	}
+      if (!CACHE_TIME_EQ (&xcache_entry->xasl_id.time_stored, &req->time_stored))
+	{
+	  xcache_unfix (thread_p, xcache_entry);
+	  return NO_ERROR;
+	}
+
+      pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
+      if (!xcache_entry->bind_dir_pending
+	  && !(xcache_entry->xasl_id.cache_flag & (XCACHE_ENTRY_TO_BE_RECOMPILED | XCACHE_ENTRY_WAS_RECOMPILED)))
+	{
+	  break;
+	}
+      /* the entry is being recompiled: the directory is on its way from the old entry to the new
+       * one, which keeps the generation. Starting one here would hand out the numbers of variants
+       * clients already run; ask again once the new entry has it. */
+      pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+      xcache_unfix (thread_p, xcache_entry);
+      xcache_entry = NULL;
+      if (attempt >= XCACHE_BIND_VARIANT_HANDOVER_TRIES)
+	{
+	  return NO_ERROR;
+	}
+#if defined (SERVER_MODE)
+      thread_sleep (1);
+#endif /* SERVER_MODE */
+    }
 
   dir = xcache_entry->bind_dir;
   if (dir == NULL)
