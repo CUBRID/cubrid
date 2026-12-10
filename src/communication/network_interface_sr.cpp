@@ -10473,8 +10473,21 @@ ses_posix_write_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
     }
   else
     {
-      ret = xes_posix_write_file (path, buf, count, offset);
-      if (ret != NO_ERROR)
+      if (count > 0 && (buf == NULL || buf_size < 0 || count > (size_t) buf_size))
+	{
+	  /* the client claims more bytes than it sent */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+	  ret = ER_NET_SERVER_DATA_RECEIVE;
+	}
+      else
+	{
+	  ret = es_posix_check_client_path (path);
+	  if (ret == NO_ERROR)
+	    {
+	      ret = xes_posix_write_file (path, buf, count, offset);
+	    }
+	}
+      if (ret < 0)
 	{
 	  (void) return_error_to_client (thread_p, rid);
 	}
@@ -10517,6 +10530,14 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_unpack_int64 (ptr, &tmp_int64);
   count = (size_t) tmp_int64;
 
+  /* the reply carries count bytes; no client of ours asks for nothing or for more than a string holds */
+  if (tmp_int64 <= 0 || tmp_int64 > DB_MAX_STRING_LENGTH)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
   buf = (char *) malloc (count);
   if (buf == NULL)
     {
@@ -10524,8 +10545,14 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
     }
   else
     {
-      ret = xes_posix_read_file (path, buf, count, offset);
-      if (ret != NO_ERROR)
+      /* bytes past the end of the file, or all of them when the read fails, go out as zeros */
+      memset (buf, 0, count);
+      ret = es_posix_check_client_path (path);
+      if (ret == NO_ERROR)
+	{
+	  ret = xes_posix_read_file (path, buf, count, offset);
+	}
+      if (ret < 0)
 	{
 	  (void) return_error_to_client (thread_p, rid);
 	}
@@ -10566,7 +10593,11 @@ ses_posix_delete_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 
   ptr = or_unpack_string_nocopy (request, &path);
 
-  ret = xes_posix_delete_file (path);
+  ret = es_posix_check_client_path (path);
+  if (ret == NO_ERROR)
+    {
+      ret = xes_posix_delete_file (path);
+    }
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -10600,10 +10631,32 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_unpack_string_nocopy (ptr, &metaname);
 
   new_path = (char *) malloc (PATH_MAX);
-  ret = xes_posix_copy_file (src_path, metaname, new_path);
+  if (new_path == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) PATH_MAX);
+      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  else if (metaname == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      ret = ER_ES_INVALID_PATH;
+    }
+  else
+    {
+      ret = es_posix_check_client_path (src_path);
+      if (ret == NO_ERROR)
+	{
+	  ret = xes_posix_copy_file (src_path, metaname, new_path);
+	}
+    }
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* no path follows the reply */
+      if (new_path != NULL)
+	{
+	  free_and_init (new_path);
+	}
     }
   else
     {
@@ -10648,10 +10701,32 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_unpack_string_nocopy (ptr, &metaname);
 
   new_path = (char *) malloc (PATH_MAX);
-  ret = xes_posix_rename_file (src_path, metaname, new_path);
+  if (new_path == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) PATH_MAX);
+      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  else if (metaname == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      ret = ER_ES_INVALID_PATH;
+    }
+  else
+    {
+      ret = es_posix_check_client_path (src_path);
+      if (ret == NO_ERROR)
+	{
+	  ret = xes_posix_rename_file (src_path, metaname, new_path);
+	}
+    }
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* no path follows the reply */
+      if (new_path != NULL)
+	{
+	  free_and_init (new_path);
+	}
     }
   else
     {
@@ -10694,7 +10769,14 @@ ses_posix_get_file_size (THREAD_ENTRY *thread_p, unsigned int rid, char *request
 
   ptr = or_unpack_string_nocopy (request, &path);
 
-  file_size = xes_posix_get_file_size (path);
+  if (es_posix_check_client_path (path) != NO_ERROR)
+    {
+      file_size = -1;
+    }
+  else
+    {
+      file_size = xes_posix_get_file_size (path);
+    }
   if (file_size < 0)
     {
       (void) return_error_to_client (thread_p, rid);
