@@ -18,7 +18,7 @@
 # 1. Push the TC changes to tc/pr-<N>, and test them with /run.
 # 2. Merge the engine PR once its review, its CI and "Check TC PRs" pass.
 # 3. TC Pin merges the TC PRs. If one cannot merge, TC Pin comments on the engine PR, and the pin table of the base
-#    branch waits until the author fixes tc/pr-<N>.
+#    branch waits until it merges.
 #
 # Do not
 # - merge or close a TC PR from tc/pr-<N> by hand. The TC develop rulesets require the commit status
@@ -26,6 +26,8 @@
 #   a person closed in the last 7 days while its engine PR is open, or that has a change when its engine PR merges.
 # - delete or rename tc/pr-<N>, or put TC changes on another branch: gha-ci, this gate and TC Pin read only tc/pr-<N>.
 #   To drop a TC change, delete it from tc/pr-<N>.
+# - close the engine PR to start over. TC Branch Finalize then closes its TC PRs and deletes tc/pr-<N>, and what
+#   it held is lost.
 # - edit this file in an engine PR to pass the gate. pull_request_target runs the file of the base branch.
 #
 # Why the sweep never writes a check run: one written through the Checks API lands under whichever workflow

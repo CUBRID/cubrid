@@ -178,7 +178,7 @@ jobs:
           echo "tc_base_ref=${TC_BASE_REF}" >> "${GITHUB_OUTPUT}"
 
       - name: Create TC PR in TC repo
-        id: create-draft-pr
+        id: create-tc-pr
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

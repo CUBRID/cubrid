@@ -33,12 +33,12 @@ jobs:
       CTX: 'tc-sync-bot: merge-guard'
       HELPERS: |
         BOT='^cubrid-tc-sync-bot(\[bot\])?$'
-        # mark <repo> <sha> <state> <description>
         mark() {
           GH_TOKEN=$TC_W gh api "repos/CUBRID/$1/statuses/$2" -f state="$3" -f context="$CTX" \
             -f description="$4" -f target_url="$RUN_URL" --silent
         }
-        # closer <repo> <PR>: who closed it last
+        # One text for both steps: the mark step writes the status again when its text differs.
+        hold() { echo "Do not merge by hand. The bot merges this PR after $ENGINE#$1 merges."; }
         closer() {
           GH_TOKEN=$TC_W gh api graphql -F owner=CUBRID -F name="$1" -F n="$2" -f query='
             query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $n) {
@@ -105,26 +105,38 @@ jobs:
           eng=$RUNNER_TEMP/engine pin=$RUNNER_TEMP/pin
           failed=0
 
-          # conflicted <repo> <engine PR> <TC PR url> <TC base> <head sha>: tells the engine PR's author once per head.
-          conflicted() {
-            local key="<!-- tc-pin stopped $1 $5 -->" bodies who
-            bodies=$(gh api --paginate "repos/$ENGINE/issues/$2/comments" --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+          # stopped <repo> <engine branch> <engine PR> <TC PR url> <TC base> <head sha> <error, empty for a conflict>:
+          # tells the engine PR's author once per head and kind.
+          stopped() {
+            local key="<!-- tc-pin stopped $1 $6 conflict -->" bodies who why
+            [ -z "$7" ] || key="<!-- tc-pin stopped $1 $6 error -->"
+            bodies=$(gh api --paginate "repos/$ENGINE/issues/$3/comments" --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
             if grep -qF "$key" <<< "$bodies"; then return 0; fi
-            who=$(gh api "repos/$ENGINE/pulls/$2" --jq .user.login)
-            gh pr comment "$2" --repo "$ENGINE" --body "$key
-          @$who The bot could not merge the TC PR $3 after this PR merged: it conflicts with \`$4\` of CUBRID/$1.
+            who=$(gh api "repos/$ENGINE/pulls/$3" --jq .user.login)
+            if [ -z "$7" ]; then
+              why="it conflicts with \`$5\` of CUBRID/$1.
 
-          The pin table of \`$b\` stops before this PR's commit until the TC PR merges.
-          Merge \`$4\` of CUBRID/$1 into \`tc/pr-$2\`, resolve the conflict, and push: the bot tries again every 5 minutes.
-          To drop a TC change, delete it from \`tc/pr-$2\`. Do not merge or close the TC PR by hand.
-          $RUN_URL" || echo "::warning::Could not comment on $ENGINE#$2"
+          The pin table of \`$2\` stops before this PR's commit until the TC PR merges.
+          Merge \`$5\` of CUBRID/$1 into \`tc/pr-$3\`, resolve the conflict, and push: the bot tries again every 5 minutes.
+          To drop a TC change, delete it from \`tc/pr-$3\`."
+            else
+              why="${7%%$'\n'*}
+
+          The pin table of \`$2\` stops before this PR's commit until the TC PR merges.
+          This is not a conflict, and \`tc/pr-$3\` needs no change for it: the bot tries again every 5 minutes.
+          The failed TC Pin run shows the error to the CI maintainers."
+            fi
+            gh pr comment "$3" --repo "$ENGINE" --body "$key
+          @$who The bot could not merge the TC PR $4 after this PR merged: $why
+          Do not merge or close the TC PR by hand.
+          $RUN_URL" || echo "::warning::Could not comment on $ENGINE#$3"
           }
 
           # land <engine branch> <engine PR>: merges the engine PR's TC PR in each TC repository, or closes it when it
           # has no change. Sets stop when one cannot merge: the table of the branch then stops before this engine commit.
           # Call it outside a condition, so that a failed read ends the run instead of reading as "no TC PR".
           land() {
-            local b=$1 n=$2 i r line pr state base sha draft files url err subj who body t
+            local b=$1 n=$2 i r line pr state base sha draft files url err conflict by msgs who body t
             for i in "${!tcs[@]}"; do
               r=${tcs[i]}
               [ "$r" != cubrid-testcases-private ] || continue
@@ -158,40 +170,52 @@ jobs:
                   echo "::warning::Could not delete tc/pr-$n of CUBRID/$r"
                 continue
               fi
-              if [ "$draft" = true ]; then GH_TOKEN=$TC_W gh pr ready "$pr" --repo "CUBRID/$r"; fi
-              # The squash body: the subjects of the people's commits, and the engine PR's author as co-author.
-              subj=$(GH_TOKEN=$TC_TOKEN gh api --paginate "repos/CUBRID/$r/pulls/$pr/commits" \
-                --jq '.[] | select(.parents | length == 1) | select(.commit.author.name | endswith("[bot]") | not)
-                      | "* " + (.commit.message | split("\n")[0])')
+              # The squash body in the shape GitHub writes by default in the TC repositories (the commits' messages),
+              # without merge commits, and the engine PR's author as co-author.
+              msgs=$(GH_TOKEN=$TC_TOKEN gh api --paginate "repos/CUBRID/$r/pulls/$pr/commits?per_page=100" \
+                --jq '[.[] | select(.parents | length == 1) | .commit.message]
+                      | if length == 1 then .[0] else map("* " + .) | join("\n\n") end')
               who=$(gh api "repos/$ENGINE/pulls/$n" \
                 --jq 'select(.user.type == "User") | "Co-authored-by: \(.user.login) <\(.user.id)+\(.user.login)@users.noreply.github.com>"')
-              body=$(printf '%s\n' "$subj" "" "$who" | sed '/./,$!d')
-              err=
-              # A known conflict skips the merge, so "OK to merge." does not flash on it every run.
-              if [ "$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json mergeable --jq .mergeable)" = CONFLICTING ]; then
-                err="It conflicts with $base."
+              body=$(printf '%s\n' "$msgs" "" "$who" | sed '/./,$!d')
+              conflict=''
+              if [ "$draft" = true ] && ! err=$(GH_TOKEN=$TC_W gh pr ready "$pr" --repo "CUBRID/$r" 2>&1); then
+                err=${err:-Could not mark it ready for review.}
               else
-                mark "$r" "$sha" success 'OK to merge.'
-                # The ruleset may not see the new status at once, and GitHub may still be computing mergeability.
-                for t in 1 2 0; do
-                  if err=$(GH_TOKEN=$TC_W gh pr merge "$pr" --repo "CUBRID/$r" --squash --match-head-commit "$sha" --body "$body" 2>&1) ||
-                     [ "$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json state --jq .state)" = MERGED ]; then
-                    err=
-                    break
-                  fi
-                  sleep $((t * 10))
-                done
+                err=''
               fi
-              if [ -n "$err" ]; then
-                mark "$r" "$sha" failure "Do not merge by hand. The bot merges this PR after $ENGINE#$n merges."
+              if [ -z "$err" ]; then
+                # A known conflict skips the merge, so "OK to merge." does not flash on it every run.
+                if [ "$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json mergeable --jq .mergeable)" = CONFLICTING ]; then
+                  conflict=1
+                else
+                  mark "$r" "$sha" success 'OK to merge.'
+                  # The ruleset may not see the new status at once, and GitHub may still be computing mergeability.
+                  for t in 1 2 0; do
+                    if err=$(GH_TOKEN=$TC_W gh pr merge "$pr" --repo "CUBRID/$r" --squash --match-head-commit "$sha" --body "$body" 2>&1) ||
+                       [ "$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json state --jq .state)" = MERGED ]; then
+                      err=
+                      break
+                    fi
+                    sleep $((t * 10))
+                  done
+                  if [ -n "$err" ] &&
+                     [ "$(GH_TOKEN=$TC_TOKEN gh pr view "$pr" --repo "CUBRID/$r" --json mergeable --jq .mergeable)" = CONFLICTING ]; then
+                    conflict=1
+                  fi
+                fi
+              fi
+              if [ -n "$err$conflict" ]; then
+                mark "$r" "$sha" failure "$(hold "$n")"
                 stop=1
-                if [ "$err" = "It conflicts with $base." ]; then
-                  echo "::warning::Could not merge $url: $err"
-                  conflicted "$r" "$n" "$url" "$base" "$sha"
+                if [ -n "$conflict" ]; then
+                  echo "::warning::Could not merge $url: it conflicts with $base"
+                  stopped "$r" "$b" "$n" "$url" "$base" "$sha" ""
                 else
                   # Not something the author can fix: the run fails so that it shows, and the next run tries again.
                   echo "::error::Could not merge $url: ${err//$'\n'/ }"
                   failed=1
+                  stopped "$r" "$b" "$n" "$url" "$base" "$sha" "$err"
                 fi
                 continue
               fi
@@ -204,7 +228,7 @@ jobs:
           }
 
           pin_branch() {
-            local b=$1 x p v f pf pr i sq by stop tips=() was=() frozen=()
+            local b=$1 x p v f pf pr i sq stop tips=() was=() frozen=()
             local -A landed=()
             git -C "$eng" fetch -q --filter=tree:0 --no-tags origin "+refs/heads/$b:refs/heads/$b"
             for i in "${!tcs[@]}"; do tips[i]=$(tc_tip "${tcs[i]}" "$b"); done
@@ -300,10 +324,6 @@ jobs:
           set -euo pipefail
           eval "$HELPERS"
           engine_open=$(gh pr list --repo "$ENGINE" --state open --limit 1000 --json number --jq '.[].number')
-          # An engine PR that merged 15 minutes to 7 days ago and still has an open TC PR: the table passed it without
-          # merging that TC PR, and no one else may merge it.
-          engine_merged=$(gh pr list --repo "$ENGINE" --state merged --search "merged:>=$(date -u -d '7 days ago' +%F)" --limit 1000 \
-                            --json number,mergedAt --jq ".[] | select(.mergedAt < \"$(date -u -d '15 minutes ago' +%FT%TZ)\") | .number")
           # GitHub limits how many writes a client makes in an hour: the first run after this file lands has
           # about 500 TC PRs to mark, so a run marks at most 100, the ones that allow a merge first, one a second.
           : > "$RUNNER_TEMP/marks"
@@ -324,16 +344,6 @@ jobs:
               reopen "$r" "$pr" "$head" "$sha"
             done < "$RUNNER_TEMP/closed"
 
-            GH_TOKEN=$TC_W gh pr list --repo "CUBRID/$r" --state open --limit 1000 --json number,headRefName,isCrossRepository \
-              --jq '.[] | select(.isCrossRepository | not) | select(.headRefName | test("^tc/pr-[0-9]+$"))
-                    | "\(.number) \(.headRefName | ltrimstr("tc/pr-"))"' |
-            while read -r pr n; do
-              if grep -qx "$n" <<< "$engine_merged"; then
-                echo "::warning::CUBRID/$r#$pr is open, but $ENGINE#$n merged: the bot did not merge it"
-                echo "- CUBRID/$r#$pr is open, but $ENGINE#$n merged" >> "$GITHUB_STEP_SUMMARY"
-              fi
-            done
-
             GH_TOKEN=$TC_W gh api graphql --paginate -F owner=CUBRID -F name="$r" -F ctx="$CTX" -f query='
               query($owner: String!, $name: String!, $ctx: String!, $endCursor: String) {
                 repository(owner: $owner, name: $name) {
@@ -348,7 +358,7 @@ jobs:
                     | @tsv' > "$RUNNER_TEMP/open"
             while IFS=$'\t' read -r head sha cross state text by; do
               if [ "$cross" = false ] && [[ $head == tc/pr-* ]]; then
-                want=failure desc="Do not merge by hand. The bot merges this PR after $ENGINE#${head#tc/pr-} merges."
+                want=failure desc=$(hold "${head#tc/pr-}")
               else
                 want=success desc='OK to merge.'
               fi
