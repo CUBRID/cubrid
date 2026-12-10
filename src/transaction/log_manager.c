@@ -369,6 +369,7 @@ STATIC_INLINE void log_sysop_release_now (THREAD_ENTRY * thread_p, LOG_SYSOP_REL
 STATIC_INLINE void log_sysop_get_tran_index_and_tdes (THREAD_ENTRY * thread_p, int *tran_index_out,
 						      LOG_TDES ** tdes_out) __attribute__ ((ALWAYS_INLINE));
 
+static void log_publish_commit (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_tran_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_sysop_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
 				   int data_size, const char *data, LOG_SYSOP_RELEASE * release);
@@ -5565,6 +5566,17 @@ log_cleanup_modified_class_list (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_L
 }
 
 /*
+ * log_publish_commit () - make the commit visible to new snapshots. The authorization epoch moves after that, as a
+ *			   snapshot that reads the new epoch must see the commit.
+ */
+static void
+log_publish_commit (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  logtb_complete_mvcc (thread_p, tdes, true);
+  logtb_move_auth_epoch_on_commit (tdes);
+}
+
+/*
  * log_commit_local - Perform the local commit operations of a transaction
  *
  * return: state of commit operation
@@ -5644,8 +5656,7 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 
 	  if (!has_postpone)
 	    {
-	      logtb_complete_mvcc (thread_p, tdes, true);
-	      logtb_move_auth_epoch_on_commit (tdes);
+	      log_publish_commit (thread_p, tdes);
 	    }
 	  log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
 
@@ -5674,8 +5685,7 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	{
 	  if (!has_postpone)
 	    {
-	      logtb_complete_mvcc (thread_p, tdes, true);
-	      logtb_move_auth_epoch_on_commit (tdes);
+	      log_publish_commit (thread_p, tdes);
 	    }
 	  log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
 
@@ -5706,8 +5716,7 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	  tdes->first_save_entry = NULL;
 	}
 
-      logtb_complete_mvcc (thread_p, tdes, true);
-      logtb_move_auth_epoch_on_commit (tdes);
+      log_publish_commit (thread_p, tdes);
       /* no LOG_COMMIT follows to clear the lowest visible MVCCID that complete_mvcc () kept */
       log_Gl.mvcc_table.reset_transaction_lowest_active (tdes->tran_index);
 
@@ -8665,8 +8674,7 @@ log_tran_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 
   log_append_commit_postpone (thread_p, tdes, &tdes->posp_nxlsa);
   /* restart recovery commits the transaction from the record above */
-  logtb_complete_mvcc (thread_p, tdes, true);
-  logtb_move_auth_epoch_on_commit (tdes);
+  log_publish_commit (thread_p, tdes);
 
   if (tdes->m_log_postpone_cache.do_postpone (*thread_p, tdes->posp_nxlsa))
     {
