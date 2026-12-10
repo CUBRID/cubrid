@@ -55,6 +55,7 @@
 #include "xserver_interface.h"
 #include "oid.h"
 #include "heap_file.h"
+#include "oos_file.hpp"
 #include "bit.h"
 #include "util_func.h"
 #include "vacuum.h"
@@ -4127,6 +4128,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
   int offset;
   VPID vpid_ftab;
   PAGE_PTR page_ftab = NULL;
+  bool is_oos = false;
 
   assert (vfid != NULL && !VFID_ISNULL (vfid));
 
@@ -4173,6 +4175,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 
   assert (is_temp == FILE_IS_TEMPORARY (fhead));
   assert (FILE_IS_TEMPORARY (fhead) || log_check_system_op_is_started (thread_p));
+  is_oos = !FILE_IS_TEMPORARY (fhead) && fhead->type == FILE_OOS;
 
   error_code = file_table_collect_all_vsids (thread_p, page_fhead, &vsid_collector);
   if (error_code != NO_ERROR)
@@ -4332,6 +4335,14 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 	  goto exit;
 	}
       pgbuf_unfix_and_init (thread_p, page_fhead);
+    }
+
+  if (is_oos)
+    {
+      /* on DROP and cleanfiledb, vacuum was notified of the drop before this destroy, so no hint of the file can be
+       * added later. on the undo of a create, the file was never published, so nothing else could add one. drop them
+       * before the sectors, and with them the VFID, can go to a new file (CBRD-28578). */
+      oos_bestspace_drop_file (thread_p, *vfid);
     }
 
   /* release occupied sectors on disk */
@@ -10831,6 +10842,7 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
   int error_code = NO_ERROR;
 #if defined (SERVER_MODE)
   bool is_dropped = false;
+  MVCCID oldest_visible_mvccid;
 #endif
 
   assert (log_check_system_op_is_started (thread_p));
@@ -10849,9 +10861,13 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
   context->hfid_out->vfid.fileid = item->fileid;
 
 #if defined (SERVER_MODE)
-  /* we need it to check vacuum won't consider this dropped. */
-  error_code = vacuum_is_file_dropped (thread_p, &is_dropped, &context->hfid_out->vfid,
-				       logtb_get_current_mvccid (thread_p));
+  /* vacuum skips every record of this VFID whose MVCCID precedes the one of its dropped-file entry. any active
+   * transaction, not only this one, may write the reused file, so check with the global oldest visible MVCCID, which
+   * never follows an active MVCCID: reuse the file only when no active transaction got its MVCCID before the drop.
+   * the oldest visible MVCCID also stays behind a snapshot older than the drop, so an old reader defers the reuse
+   * too; a new heap gets a new file meanwhile. */
+  oldest_visible_mvccid = log_Gl.mvcc_table.get_global_oldest_visible ();
+  error_code = vacuum_is_file_dropped (thread_p, &is_dropped, &context->hfid_out->vfid, oldest_visible_mvccid);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -10860,9 +10876,9 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
     }
   if (is_dropped)
     {
-      file_log ("file_tracker_item_reuse_heap", "can't reuse heap file %d|%d with mvccid %llu because vacuum thinks it "
-		"is dropped.\n", VFID_AS_ARGS (&context->hfid_out->vfid),
-		(unsigned long long) logtb_get_current_mvccid (thread_p));
+      file_log ("file_tracker_item_reuse_heap", "can't reuse heap file %d|%d with oldest visible mvccid %llu because "
+		"vacuum thinks it is dropped.\n", VFID_AS_ARGS (&context->hfid_out->vfid),
+		(unsigned long long) oldest_visible_mvccid);
       VFID_SET_NULL (&context->hfid_out->vfid);
       return NO_ERROR;
     }
@@ -12664,9 +12680,8 @@ file_tracker_item_spacedb (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FILE_
       spacedb_ftype = SPACEDB_INDEX_FILE;
       break;
     case FILE_OOS:
-      /* OOS is table-owned storage, but FILE_OOS has no separate SPACEDB category. Fold it into heap totals to keep
-       * the spacedb wire/output format stable; a dedicated OOS line requires a separate output/protocol change. */
-      spacedb_ftype = SPACEDB_HEAP_FILE;
+      /* OOS file of a heap; counted apart from the heap file itself */
+      spacedb_ftype = SPACEDB_OOS_FILE;
       break;
     case FILE_HEAP:
     case FILE_HEAP_REUSE_SLOTS:

@@ -43,6 +43,7 @@
 #include "heap_pending_record.hpp"
 #include "heap_show_scan_context.hpp"
 #include "oos_file.hpp"
+#include "oos_small_vector.hpp"
 #include "oos_util.hpp"
 
 #include "porting.h"
@@ -885,13 +886,14 @@ struct heap_oos_column_plan
   LOG_LSA identity_stamp = NULL_LSA;	/* identity stamp of the inserted OOS value chain (CBRD-26950) */
   char reused_stub[OR_OOS_INLINE_SIZE];
 };
+using heap_oos_plan_vector = oos_small_vector<heap_oos_column_plan, 16>;
 static bool heap_attrinfo_plan_reused_oos_stubs (HEAP_CACHE_ATTRINFO * attr_info, RECDES * old_recdes,
-						 std::vector<heap_oos_column_plan> * oos_plan);
+						 heap_oos_plan_vector * oos_plan);
 static int heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES * recdes,
 					    HEAP_CACHE_ATTRINFO * attr_info, const heap_oos_column_plan * oos_plan);
 static int heap_attrinfo_determine_disk_layout (HEAP_CACHE_ATTRINFO * attr_info, bool is_mvcc_class,
 						size_t * offset_size_ptr,
-						std::vector<heap_oos_column_plan> * oos_plan,
+						heap_oos_plan_vector * oos_plan,
 						bool * has_oos, size_t * inline_size_after_oos_ptr, const RECDES * keep_form = nullptr);
 /* *INDENT-ON* */
 
@@ -985,7 +987,7 @@ static SCAN_CODE heap_attrinfo_transform_header_to_disk (THREAD_ENTRY * thread_p
 
 // *INDENT-OFF*
 static SCAN_CODE heap_attrinfo_transform_columns_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, OR_BUF * buf,
-							  std::vector<heap_oos_column_plan> * oos_plan,
+							  heap_oos_plan_vector * oos_plan,
 							  std::set<int> * incremented_attrids, int offset_size, int header_size,
 							  size_t mvcc_extra, int lob_create_flag, size_t * record_size);
 // *INDENT-ON*
@@ -13584,8 +13586,19 @@ heap_midxkey_get_oos_extra_size (RECDES * recdes, OR_ATTRIBUTE * att, const heap
       return 0;
     }
 
-  if (OR_VAR_IS_NULL (recdes->data, att->location))
+  /* Read both offset table entries bounding the attribute only after checking that the header and the
+   * entries lie inside the record (CBRD-27874). A malformed table sizes the buffer from recdes->length
+   * alone, like a malformed stub below. */
+  int entry = 0;
+  int next_entry = 0;
+  if (heap_recdes_get_var_offset_pair (recdes, att->location, &entry, &next_entry) != NO_ERROR)
     {
+      return 0;
+    }
+
+  if (OR_GET_VAR_OFFSET (entry) == OR_GET_VAR_OFFSET (next_entry) || !OR_IS_OOS (entry))
+    {
+      /* a NULL or an inline value: recdes->length already covers it */
       return 0;
     }
 
@@ -14983,7 +14996,7 @@ heap_attrinfo_set_converted (const OID * inst_oid, ATTR_ID attrid, DB_VALUE * at
 /* *INDENT-OFF* */
 static bool
 heap_attrinfo_plan_reused_oos_stubs (HEAP_CACHE_ATTRINFO * attr_info, RECDES * old_recdes,
-				     std::vector<heap_oos_column_plan> * oos_plan)
+				     heap_oos_plan_vector * oos_plan)
 /* *INDENT-ON* */
 {
   bool has_reused = false;
@@ -15304,7 +15317,7 @@ heap_oos_inline_target_size (const OID * class_oid)
 /* *INDENT-OFF* */
 static int
 heap_attrinfo_keep_column_form (HEAP_CACHE_ATTRINFO * attr_info, int index, const RECDES * old_recdes,
-				std::vector<heap_oos_column_plan> * oos_plan)
+				heap_oos_plan_vector * oos_plan)
 /* *INDENT-ON* */
 {
   HEAP_ATTRVALUE *value = &attr_info->values[index];
@@ -15373,7 +15386,7 @@ heap_attrinfo_keep_column_form (HEAP_CACHE_ATTRINFO * attr_info, int index, cons
 /* *INDENT-OFF* */
 static int
 heap_attrinfo_determine_disk_layout (HEAP_CACHE_ATTRINFO * attr_info, bool is_mvcc_class, size_t * offset_size_ptr,
-					     std::vector<heap_oos_column_plan> * oos_plan, bool * has_oos,
+					     heap_oos_plan_vector * oos_plan, bool * has_oos,
 					     size_t * inline_size_after_oos_ptr, const RECDES * keep_form)
 try
 /* *INDENT-ON* */
@@ -15461,7 +15474,7 @@ try
   if (keep_form == NULL && header_size + payload_size + mvcc_extra > oos_inline_target_size)
     {
       /* *INDENT-OFF* */
-      std::vector<heap_oos_demote_candidate> oos_candidates;
+      oos_small_vector<heap_oos_demote_candidate, 16> oos_candidates;
       /* *INDENT-ON* */
 
       for (i = 0; i < attr_info->num_values; i++)
@@ -15755,9 +15768,11 @@ heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value
   return S_SUCCESS;
 }
 
+/* *INDENT-OFF* */
 static SCAN_CODE
 heap_attrinfo_serialize_oos_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, int index,
-				   int lob_create_flag, RECDES * payload)
+				   int lob_create_flag, RECDES * payload, char *scratch_ptr = nullptr,
+				   bool * heap_owned = nullptr)
 {
   assert (attr_info->values != NULL && !db_value_is_null (&attr_info->values[index].dbvalue));
   assert (!attr_info->values[index].last_attrepr->is_fixed);
@@ -15765,13 +15780,35 @@ heap_attrinfo_serialize_oos_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO 
   if (heap_attrinfo_dbvalue_to_recdes (thread_p, &attr_info->values[index], attr_info->class_oid, lob_create_flag,
 				       payload) != S_SUCCESS)
     {
+      const bool is_heap = (payload->data != NULL && payload->data != scratch_ptr);
+      if (heap_owned != nullptr)
+	{
+	  *heap_owned = is_heap;
+	}
+      if (is_heap)
+	{
+	  free_and_init (payload->data);
+	}
       return S_ERROR;
+    }
+
+  const bool is_heap = (payload->data != NULL && payload->data != scratch_ptr);
+  if (heap_owned != nullptr)
+    {
+      *heap_owned = is_heap;
     }
 
   if (payload->data == NULL || payload->length <= 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-      free_and_init (payload->data);
+      if (is_heap)
+	{
+	  free_and_init (payload->data);
+	}
+      if (heap_owned != nullptr)
+	{
+	  *heap_owned = false;
+	}
       return S_ERROR;
     }
 
@@ -15781,11 +15818,27 @@ heap_attrinfo_serialize_oos_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO 
 static SCAN_CODE
 heap_attrinfo_prepare_oos_insert_requests (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
 					   int lob_create_flag,
-					   std::vector < heap_oos_column_plan > *oos_plan,
-					   std::vector < RECDES > *payloads,
-					   std::vector < oos_insert_request > *requests)
+					   heap_oos_plan_vector * oos_plan,
+					   oos_small_vector<RECDES, 8> * payloads,
+					   oos_small_vector<oos_insert_request, 8> * requests)
 {
+  std::size_t selected_count = 0;
   int i;
+
+  for (i = 0; i < attr_info->num_values; i++)
+    {
+      const heap_oos_column_plan & plan = (*oos_plan)[i];
+      if (plan.selected && !plan.reused)
+	{
+	  selected_count++;
+	}
+    }
+
+  if (selected_count > 0)
+    {
+      payloads->reserve (payloads->size () + selected_count);
+      requests->reserve (requests->size () + selected_count);
+    }
 
   for (i = 0; i < attr_info->num_values; i++)
     {
@@ -15799,7 +15852,6 @@ heap_attrinfo_prepare_oos_insert_requests (THREAD_ENTRY * thread_p, HEAP_CACHE_A
 
       if (heap_attrinfo_serialize_oos_value (thread_p, attr_info, i, lob_create_flag, &payload) != S_SUCCESS)
 	{
-	  free_and_init (payload.data);
 	  return S_ERROR;
 	}
 
@@ -15807,7 +15859,15 @@ heap_attrinfo_prepare_oos_insert_requests (THREAD_ENTRY * thread_p, HEAP_CACHE_A
       oos_insert_request request = { oos_buffer (payload.data, (size_t) payload.length), &plan.oid,
 	&plan.identity_stamp
       };
-      payloads->push_back (payload);
+      try
+	{
+	  payloads->push_back (payload);
+	}
+      catch (...)
+	{
+	  free_and_init (payload.data);
+	  throw;
+	}
       requests->push_back (request);
     }
 
@@ -15815,16 +15875,15 @@ heap_attrinfo_prepare_oos_insert_requests (THREAD_ENTRY * thread_p, HEAP_CACHE_A
 }
 
 static void
-heap_attrinfo_free_oos_payloads (std::vector < RECDES > *payloads)
+heap_attrinfo_free_oos_payloads (oos_small_vector<RECDES, 8> * payloads)
 {
-  /* *INDENT-OFF* */
   for (RECDES &payload : *payloads)
     {
       free_and_init (payload.data);
     }
-  /* *INDENT-ON* */
   payloads->clear ();
 }
+/* *INDENT-ON* */
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
 /* *INDENT-OFF* */
@@ -15843,13 +15902,13 @@ static std::atomic<bool> heap_Test_fail_after_oos_publication_reset { false };
 /* *INDENT-OFF* */
 static SCAN_CODE
 heap_attrinfo_insert_to_oos (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, int lob_create_flag,
-			     std::vector<heap_oos_column_plan> * oos_plan)
+			     heap_oos_plan_vector * oos_plan)
 /* *INDENT-ON* */
 
 {
   /* *INDENT-OFF* */
-  std::vector < RECDES > payloads;
-  std::vector < oos_insert_request > requests;
+  oos_small_vector<RECDES, 8> payloads;
+  oos_small_vector<oos_insert_request, 8> requests;
   SCAN_CODE scan_code = S_ERROR;
 
   if (heap_oos_begin_insert_publication (thread_p) != S_SUCCESS)
@@ -15867,21 +15926,18 @@ heap_attrinfo_insert_to_oos (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr
 
   try
   {
-    payloads.reserve (attr_info->num_values);
-    requests.reserve (attr_info->num_values);
+    if (heap_attrinfo_prepare_oos_insert_requests (thread_p, attr_info, lob_create_flag, oos_plan, &payloads,
+						   &requests) != S_SUCCESS)
+      {
+        goto cleanup;
+      }
   }
   catch (const std::bad_alloc &)
   {
     er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	    (size_t) attr_info->num_values * (sizeof (RECDES) + sizeof (oos_insert_request)));
-    return S_ERROR;
+    goto cleanup;
   }
-
-  if (heap_attrinfo_prepare_oos_insert_requests (thread_p, attr_info, lob_create_flag, oos_plan, &payloads,
-						 &requests) != S_SUCCESS)
-    {
-      goto cleanup;
-    }
 
   if (heap_oos_insert_serialized_values (thread_p, &attr_info->class_oid,
 					 cubbase::span < oos_insert_request > (requests.data (), requests.size ()))
@@ -15911,7 +15967,8 @@ heap_attrinfo_prepare_record (THREAD_ENTRY *thread_p, HEAP_CACHE_ATTRINFO *attr_
                              heap_pending_record *pending, bool copy_lobs, bool reuse_oos_stubs)
 {
   record_descriptor *record = &pending->record ();
-  assert (record->get_recdes ().data == nullptr);
+  assert (!pending->is_prepared () && !pending->is_finalized ());
+  assert (record->get_recdes ().length == 0);
   SCAN_CODE status = S_ERROR;
   if (heap_oos_begin_insert_publication (thread_p) != S_SUCCESS)
     {
@@ -16444,7 +16501,7 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 // *INDENT-OFF*
 static SCAN_CODE
 heap_attrinfo_transform_columns_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, OR_BUF * buf,
-					 std::vector<heap_oos_column_plan> * oos_plan,
+					 heap_oos_plan_vector * oos_plan,
 					 std::set<int> * incremented_attrids, int offset_size, int header_size,
 					 size_t mvcc_extra, int lob_create_flag, size_t * record_size)
 // *INDENT-ON*
@@ -16543,7 +16600,7 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   bool is_mvcc_class, is_update;
   bool has_oos;
   // *INDENT-OFF*
-  std::vector<heap_oos_column_plan> oos_plan;
+  heap_oos_plan_vector oos_plan;
   std::set<int> incremented_attrids;
   // *INDENT-ON*
 
@@ -16555,7 +16612,9 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
       return S_ERROR;
     }
 
-  /* A reused stub names a chain of this class's OOS file, so finalization must keep the record in this class. */
+  /* Record attr_info's class for the reused stubs. If the record goes to that class, they name chains of its OOS
+   * file. If it goes to another class, such as another partition, or attr_info is a partitioned table's root (ODKU),
+   * which owns no OOS file, finalization writes the values to the destination's OOS file instead. */
   if (reuse_oos_stubs && pending != nullptr && old_recdes != NULL && old_recdes->data != NULL
       && heap_attrinfo_plan_reused_oos_stubs (attr_info, old_recdes, &oos_plan))
     {
@@ -16619,22 +16678,47 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
           /* TODO: Evaluate a separate redesign that keeps rows inline until the heap write.
            * Consider OOS externalization at heap_insert_logical entry for INSERT.
            * For UPDATE, consider externalization immediately before locator_update_index. */
+          if (pending->has_scratch ())
+            {
+              std::size_t total_oos_bytes = 0;
+              for (int i = 0; i < attr_info->num_values; ++i)
+                {
+                  if (!oos_plan[i].selected || oos_plan[i].reused)
+                    {
+                      continue;
+                    }
+                  int est = pr_data_writeval_disk_size (&attr_info->values[i].dbvalue);
+                  if (est > 0)
+                    {
+                      total_oos_bytes += (std::size_t) DB_ALIGN ((std::size_t) est, MAX_ALIGNMENT);
+                    }
+                }
+              pending->reserve_payload_scratch (total_oos_bytes);
+            }
           for (int i = 0; i < attr_info->num_values && status == S_SUCCESS; ++i)
             {
               if (!oos_plan[i].selected || oos_plan[i].reused)
                 {
                   continue;
                 }
-              RECDES payload = { 0, 0, REC_HOME, nullptr };
-              status = heap_attrinfo_serialize_oos_value (thread_p, attr_info, i, lob_create_flag, &payload);
+              const int est_len = pr_data_writeval_disk_size (&attr_info->values[i].dbvalue);
+              char *scratch_ptr = (est_len > 0) ? pending->try_alloc_payload ((std::size_t) est_len) : nullptr;
+              RECDES payload = { scratch_ptr != nullptr ? est_len : 0, 0, REC_HOME, scratch_ptr };
+              bool heap_owned = false;
+              status = heap_attrinfo_serialize_oos_value (thread_p, attr_info, i, lob_create_flag, &payload,
+                                                          scratch_ptr, &heap_owned);
               if (status == S_SUCCESS
-                  && pending->retain (oos_buffer (payload.data, payload.length), oos_plan[i].pending_index) == NO_ERROR)
+                  && pending->retain (oos_buffer (payload.data, payload.length), oos_plan[i].pending_index,
+                                      heap_owned) == NO_ERROR)
                 {
                   oos_plan[i].length = payload.length;
                 }
               else
                 {
-                  free_and_init (payload.data);
+                  if (heap_owned)
+                    {
+                      free_and_init (payload.data);
+                    }
                   status = S_ERROR;
                 }
             }
@@ -36059,8 +36143,9 @@ heap_recdes_has_valid_header (const RECDES * record)
 }
 
 /* *INDENT-OFF* */
-int
-heap_recdes_get_oos_refs (const RECDES * recdes, OOS_REF_VECTOR & oos_refs)
+template <typename RefVec>
+static int
+heap_recdes_get_oos_refs_impl (const RECDES * recdes, RefVec & oos_refs)
 try
 {
   using namespace oos_log;
@@ -36146,6 +36231,18 @@ catch (const std::bad_alloc &)
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (oos_chain_ref));
   return ER_OUT_OF_VIRTUAL_MEMORY;
 }
+
+int
+heap_recdes_get_oos_refs (const RECDES * recdes, OOS_REF_VECTOR & oos_refs)
+{
+  return heap_recdes_get_oos_refs_impl (recdes, oos_refs);
+}
+
+int
+heap_recdes_get_oos_refs (const RECDES * recdes, OOS_REF_SMALL_VECTOR & oos_refs)
+{
+  return heap_recdes_get_oos_refs_impl (recdes, oos_refs);
+}
 /* *INDENT-ON* */
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)
@@ -36186,6 +36283,16 @@ bridge_heap_attrvalue_read_oos_inline (RECDES * recdes, int location, RECDES * r
   return heap_attrvalue_read_oos_inline (recdes, location, raw, oos_scratch, oos_scratch_size, oos_owned_buffer);
 }
 
+/*
+ * bridge_heap_midxkey_get_oos_extra_size () - Unit-test seam exposing the static midxkey size
+ *   estimate of one variable attribute, so unit_tests/oos can feed it malformed records (CBRD-27874).
+ */
+int
+bridge_heap_midxkey_get_oos_extra_size (RECDES * recdes, OR_ATTRIBUTE * att)
+{
+  return heap_midxkey_get_oos_extra_size (recdes, att, NULL);
+}
+
 void
 bridge_heap_attrinfo_fail_after_oos_publication_reset_once ()
 {
@@ -36203,7 +36310,7 @@ bridge_heap_attrinfo_insert_to_oos (THREAD_ENTRY * thread_p, const OID * class_o
 {
   HEAP_CACHE_ATTRINFO attr_info = { };
   /* *INDENT-OFF* */
-  std::vector<heap_oos_column_plan> oos_plan;
+  heap_oos_plan_vector oos_plan;
   /* *INDENT-ON* */
 
   COPY_OID (&attr_info.class_oid, class_oid);
