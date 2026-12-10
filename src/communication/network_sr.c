@@ -232,10 +232,12 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_FETCH];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_fetch;
+  req_p->min_request_size = OR_OID_SIZE * 2 + OR_INT_SIZE * 5;
 
   req_p = &net_Requests[NET_SERVER_LC_FETCHALL];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_fetch_all;
+  req_p->min_request_size = OR_HFID_SIZE + OR_OID_SIZE * 2 + OR_INT_SIZE * 9;
 
   req_p = &net_Requests[NET_SERVER_LC_FETCH_LOCKSET];
   req_p->action_attribute = IN_TRANSACTION;
@@ -245,18 +247,22 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_FETCH_ALLREFS_LOCKSET];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_fetch_all_reference_lockset;
+  req_p->min_request_size = OR_OID_SIZE * 2 + OR_INT_SIZE * 5;
 
   req_p = &net_Requests[NET_SERVER_LC_GET_CLASS];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_get_class;
+  req_p->min_request_size = OR_OID_SIZE * 2 + OR_INT_SIZE * 3;
 
   req_p = &net_Requests[NET_SERVER_LC_FIND_CLASSOID];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_find_class_oid;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LC_DOESEXIST];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_does_exist;
+  req_p->min_request_size = OR_OID_SIZE * 2 + OR_INT_SIZE * 6;
 
   req_p = &net_Requests[NET_SERVER_LC_FORCE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | SET_DIAGNOSTICS_INFO | IN_TRANSACTION);
@@ -272,18 +278,22 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_RESERVE_CLASSNAME_GET_OID];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_get_reserved_class_name_oid;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LC_DELETE_CLASSNAME];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_delete_class_name;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LC_RENAME_CLASSNAME];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_rename_class_name;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LC_ASSIGN_OID];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_assign_oid;
+  req_p->min_request_size = OR_HFID_SIZE + OR_OID_SIZE + OR_INT_SIZE * 2;
 
   req_p = &net_Requests[NET_SERVER_LC_NOTIFY_ISOLATION_INCONS];
   req_p->action_attribute = IN_TRANSACTION;
@@ -312,10 +322,12 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_REM_CLASS_FROM_INDEX];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_remove_class_from_index;
+  req_p->min_request_size = OR_OID_SIZE + OR_BTID_ALIGNED_SIZE + OR_HFID_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LC_UPGRADE_INSTANCES_DOMAIN];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_upgrade_instances_domain;
+  req_p->min_request_size = OR_OID_SIZE + OR_INT_SIZE * 2;
 
   req_p = &net_Requests[NET_SERVER_LC_REPL_FORCE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | SET_DIAGNOSTICS_INFO | IN_TRANSACTION);
@@ -332,11 +344,13 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_DEMOTE_CLASS_LOCK];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_demote_class_lock;
+  req_p->min_request_size = OR_OID_SIZE + OR_INT_SIZE;
 
   /* heap */
   req_p = &net_Requests[NET_SERVER_HEAP_CREATE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = shf_create;
+  req_p->min_request_size = OR_HFID_SIZE + OR_OID_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_HEAP_DESTROY];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
@@ -345,18 +359,22 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_HEAP_DESTROY_WHEN_NEW];
   req_p->action_attribute = CHECK_DB_MODIFICATION | IN_TRANSACTION;
   req_p->processing_function = shf_destroy_when_new;
+  req_p->min_request_size = OR_HFID_SIZE + OR_OID_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_HEAP_GET_CLASS_NOBJS_AND_NPAGES];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = shf_get_class_num_objs_and_pages;
+  req_p->min_request_size = OR_HFID_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_HEAP_HAS_INSTANCE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = shf_has_instance;
+  req_p->min_request_size = OR_HFID_SIZE + OR_OID_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_HEAP_RECLAIM_ADDRESSES];
   req_p->action_attribute = (CHECK_AUTHORIZATION | CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = shf_heap_reclaim_addresses;
+  req_p->min_request_size = OR_HFID_SIZE;
 
   req_p = &net_Requests[NET_SERVER_HEAP_GET_MAXSLOTTED_RECLENGTH];
   req_p->processing_function = shf_get_maxslotted_reclength;
@@ -365,6 +383,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_FILE_APPLY_TDE_TO_CLASS_FILES];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sfile_apply_tde_to_class_files;
+  req_p->min_request_size = OR_OID_SIZE;
 
   /* lob */
   req_p = &net_Requests[NET_SERVER_LOB_CREATE_DIR];
@@ -375,6 +394,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOB_REMOVE_DIR];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slob_remove_dir;
+  req_p->min_request_size = OR_HFID_SIZE + OR_INT_SIZE;
 
   /* tde */
   req_p = &net_Requests[NET_SERVER_TDE_IS_LOADED];
@@ -391,6 +411,7 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_TDE_CHANGE_MK_ON_SERVER];
   req_p->processing_function = stde_change_mk_on_server;
+  req_p->min_request_size = OR_INT_SIZE;
 
   /* log */
   req_p = &net_Requests[NET_SERVER_LOG_RESET_WAIT_MSECS];
@@ -481,15 +502,19 @@ net_server_init (void)
   /* disk */
   req_p = &net_Requests[NET_SERVER_DISK_TOTALPGS];
   req_p->processing_function = sdk_totalpgs;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_DISK_FREEPGS];
   req_p->processing_function = sdk_freepgs;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_DISK_REMARKS];
   req_p->processing_function = sdk_remarks;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_DISK_VLABEL];
   req_p->processing_function = sdk_vlabel;
+  req_p->min_request_size = OR_INT_SIZE;
 
   /* statistics */
   req_p = &net_Requests[NET_SERVER_QST_GET_STATISTICS];
@@ -572,6 +597,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_CT_CHECK_REP_DIR];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sct_check_rep_dir;
+  req_p->min_request_size = OR_OID_SIZE;
 
   /* thread */
   req_p = &net_Requests[NET_SERVER_CSS_KILL_TRANSACTION];
@@ -656,26 +682,32 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_ES_WRITE_FILE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = ses_posix_write_file;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_ES_READ_FILE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = ses_posix_read_file;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_ES_DELETE_FILE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = ses_posix_delete_file;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_ES_COPY_FILE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = ses_posix_copy_file;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_ES_RENAME_FILE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = ses_posix_rename_file;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_ES_GET_FILE_SIZE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = ses_posix_get_file_size;
+  req_p->min_request_size = OR_INT_SIZE;
 
   /* session state */
   req_p = &net_Requests[NET_SERVER_SES_CHECK_SESSION];
@@ -754,6 +786,7 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_SPACEDB];
   req_p->processing_function = netsr_spacedb;
+  req_p->min_request_size = OR_INT_SIZE * 2;
 
   /* loaddb server requests */
   req_p = &net_Requests[NET_SERVER_LD_INIT];
@@ -821,6 +854,7 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_VACUUM_DUMP];
   req_p->processing_function = svacuum_dump;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_PL_CALL];
   req_p->action_attribute = IN_TRANSACTION;
@@ -883,6 +917,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_TDES_SET_QUERY_START_INFO];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = stdes_set_query_start_info;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_TDES_RESET_QUERY_START_INFO];
   req_p->action_attribute = IN_TRANSACTION;
@@ -891,6 +926,7 @@ net_server_init (void)
   /* file manager */
   req_p = &net_Requests[NET_SERVER_CLEANFILEDB_DUMP_FILE_LIST];
   req_p->processing_function = sfile_tracker_dump_file_list;
+  req_p->min_request_size = OR_INT_SIZE * 2;
 
   req_p = &net_Requests[NET_SERVER_CLEANFILEDB_CLEAN_INVALID_FILE];
   req_p->processing_function = sfile_tracker_clean_invalid_file;
@@ -898,6 +934,7 @@ net_server_init (void)
 #if !defined(NDEBUG)
   req_p = &net_Requests[NET_SERVER_CLEANFILEDB_DELETE_TARGET_FILE];
   req_p->processing_function = sfile_tracker_delete_target_file;
+  req_p->min_request_size = OR_INT_SIZE;
 #endif
 }
 
