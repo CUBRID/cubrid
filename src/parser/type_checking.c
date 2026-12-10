@@ -4879,40 +4879,22 @@ pt_type_null_signature_binds (PARSER_CONTEXT * parser, PT_NODE * node)
 
 /*
  * pt_type_signature_binds_by_value () - CBRD-25678: in the compilation of a bind type signature, the untyped user host
- *   variable operands of an operator whose rule depends on its operands' types (FIELD compares the candidates by the
- *   types of the search value and the candidates, FORMAT formats the number in its own type) take the types of their
- *   values, as literals of those values would have: the rule then converts the operands as it converts the literals.
+ *   variable operands of an operator whose rule depends on its operands' types take the types of their values, as
+ *   literals of those values would have: the rule then converts the operands as it converts the literals. FIELD
+ *   compares the search value with each candidate by the types of both, so all its operands count. FORMAT formats
+ *   the number in its own type, so only the number (arg1) counts: the rule makes the decimals a BIGINT whatever their
+ *   type, and a value-typed decimals position would only recompile the statement for each type of it.
  *   The positions stay value-typed: a later value of another type recompiles the statement for its own signature.
+ *   pt_type_host_var_by_value () leaves out the compilation under set_host_var, which consumes the values.
  */
 static void
 pt_type_signature_binds_by_value (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-  if (parser->flag.set_host_var != 0 || parser->host_variables == NULL || parser->host_var_compiled_domains == NULL
-      || parser->host_var_expected_domains == NULL)
+  (void) pt_type_host_var_by_value (parser, node->info.expr.arg1);
+  if (node->info.expr.op == PT_FIELD)
     {
-      return;
-    }
-  PT_NODE *arg[3] = { node->info.expr.arg1, node->info.expr.arg2, node->info.expr.arg3 };
-  for (int j = 0; j < 3; j++)
-    {
-      PT_NODE *hv = arg[j];
-      if (hv == NULL || hv->node_type != PT_HOST_VAR || hv->type_enum != PT_TYPE_MAYBE
-	  || hv->info.host_var.var_type != PT_HOST_IN || hv->info.host_var.index >= parser->host_var_count
-	  || hv->expected_domain != NULL
-	  || TP_DOMAIN_TYPE (parser->host_var_expected_domains[hv->info.host_var.index]) != DB_TYPE_UNKNOWN)
-	{
-	  continue;
-	}
-      TP_DOMAIN *domain = pt_host_var_value_domain (parser, hv->info.host_var.index);
-      if (TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
-	{
-	  /* pt_db_to_type_enum gives no type for it */
-	  hv->type_enum = PT_TYPE_NULL;
-	  continue;
-	}
-      hv->type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
-      parser_free_tree (parser, hv->data_type);
-      hv->data_type = pt_domain_to_data_type (parser, domain);
+      (void) pt_type_host_var_by_value (parser, node->info.expr.arg2);
+      (void) pt_type_host_var_by_value (parser, node->info.expr.arg3);
     }
 }
 
@@ -22113,7 +22095,9 @@ pt_get_equivalent_type_with_op (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM a
     {
       /* CBRD-25678: the number FORMAT formats is not converted into the largest number type (DOUBLE), which would
        * round a NUMERIC: the compilation of the bind type signature types it by its value
-       * (pt_type_signature_binds_by_value) as the literal of the value is typed */
+       * (pt_type_signature_binds_by_value) as the literal of the value is typed. FORMAT is not a late bind operator
+       * (pt_is_op_hv_late_bind): that would also leave its result type to execution, and FORMAT always gives a
+       * string. Only this argument is left: the decimals keep their BIGINT. */
       return PT_TYPE_MAYBE;
     }
   return pt_get_equivalent_type (def_type, arg_type);

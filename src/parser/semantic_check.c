@@ -585,30 +585,13 @@ out_of_mem:
 static void
 pt_type_union_bind (PARSER_CONTEXT * parser, PT_NODE * att, const PT_NODE * mate)
 {
-  if (att->node_type != PT_HOST_VAR || att->type_enum != PT_TYPE_MAYBE || parser->flag.set_host_var != 0
-      || att->info.host_var.var_type != PT_HOST_IN || att->info.host_var.index >= parser->host_var_count
-      || parser->host_variables == NULL || parser->host_var_compiled_domains == NULL
-      || parser->host_var_expected_domains == NULL || att->expected_domain != NULL
-      || TP_DOMAIN_TYPE (parser->host_var_expected_domains[att->info.host_var.index]) != DB_TYPE_UNKNOWN)
-    {
-      return;
-    }
   if (mate->node_type == PT_HOST_VAR || mate->type_enum == PT_TYPE_MAYBE || mate->type_enum == PT_TYPE_NONE
       || mate->type_enum == PT_TYPE_NULL || PT_IS_NUMERIC_TYPE (mate->type_enum)
       || PT_IS_STRING_TYPE (mate->type_enum) || PT_HAS_COLLATION (mate->type_enum))
     {
       return;
     }
-  TP_DOMAIN *domain = pt_host_var_value_domain (parser, att->info.host_var.index);
-  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
-    {
-      /* pt_db_to_type_enum gives no type for it */
-      att->type_enum = PT_TYPE_NULL;
-      return;
-    }
-  att->type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
-  parser_free_tree (parser, att->data_type);
-  att->data_type = pt_domain_to_data_type (parser, domain);
+  (void) pt_type_host_var_by_value (parser, att);
 }
 
 /*
