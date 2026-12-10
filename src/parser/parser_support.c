@@ -13655,7 +13655,6 @@ typedef struct pt_dblink_merge_key_type_check PT_DBLINK_MERGE_KEY_TYPE_CHECK;
 struct pt_dblink_merge_key_type_check
 {
   PT_DBLINK_MERGE_REFS refs;
-  PT_NODE *merge;
 };
 
 /* node without the CAST type checking wrapped it in */
@@ -13711,7 +13710,7 @@ pt_dblink_merge_check_key_type (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE
     {
       if (pt_dblink_type_is_unreadable (target_col->type_enum) || pt_dblink_type_is_unreadable (source_col->type_enum))
 	{
-	  PT_ERRORf2 (parser, check->merge, PT_DBLINK_MERGE_KEY_UNREADABLE_MSG, pt_short_print (parser, target_col),
+	  PT_ERRORf2 (parser, term, PT_DBLINK_MERGE_KEY_UNREADABLE_MSG, pt_short_print (parser, target_col),
 		      pt_short_print (parser, source_col));
 	  return false;
 	}
@@ -13719,14 +13718,14 @@ pt_dblink_merge_check_key_type (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE
 	{
 	  /* a remote type DBLink does not map, NCHAR for one. How the remote compares it is
 	   * unknown. */
-	  PT_ERRORf2 (parser, check->merge,
+	  PT_ERRORf2 (parser, term,
 		      "dblink: remote MERGE with a local source does not support the type of the ON key's target "
 		      "column; %s = %s", pt_short_print (parser, target_col), pt_short_print (parser, source_col));
 	  return false;
 	}
       if (!pt_dblink_merge_key_is_one_type (target_col, source_col))
 	{
-	  PT_ERRORf2 (parser, check->merge, PT_DBLINK_MERGE_KEY_TYPE_MSG, pt_short_print (parser, target_col),
+	  PT_ERRORf2 (parser, term, PT_DBLINK_MERGE_KEY_TYPE_MSG, pt_short_print (parser, target_col),
 		      pt_short_print (parser, source_col));
 	  return false;
 	}
@@ -13758,11 +13757,11 @@ pt_dblink_merge_check_key_type (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE
 	{
 	  /* two ENUM columns, as the target's has no element domain here, or a column of another type
 	   * DBLink does not read against one of a different type */
-	  PT_ERRORf2 (parser, check->merge, PT_DBLINK_MERGE_KEY_UNREADABLE_MSG, pt_short_print (parser, target_arg),
+	  PT_ERRORf2 (parser, term, PT_DBLINK_MERGE_KEY_UNREADABLE_MSG, pt_short_print (parser, target_arg),
 		      pt_short_print (parser, source_arg));
 	  return false;
 	}
-      PT_ERRORf2 (parser, check->merge, PT_DBLINK_MERGE_KEY_TYPE_MSG, pt_short_print (parser, target_arg),
+      PT_ERRORf2 (parser, term, PT_DBLINK_MERGE_KEY_TYPE_MSG, pt_short_print (parser, target_arg),
 		  pt_short_print (parser, source_arg));
       return false;
     }
@@ -13789,7 +13788,6 @@ pt_dblink_merge_check_key_types (PARSER_CONTEXT * parser, PT_NODE * merge)
   PT_DBLINK_MERGE_KEY_TYPE_CHECK check;
 
   pt_dblink_merge_init_refs (merge, &check.refs);
-  check.merge = merge;
 
   if (!pt_dblink_merge_walk_on (parser, merge->info.merge.search_cond, &check.refs, pt_dblink_merge_check_key_type,
 				&check))
