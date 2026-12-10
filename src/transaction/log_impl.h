@@ -527,6 +527,8 @@ struct log_tdes
 				 * prepared, or when restart restored it in doubt. 0 if it is not prepared. Shown by
 				 * tranlist --global. */
   bool prepare_restored;	/* The prepared state was restored from the log at restart (not prepared in this run) */
+  char heuristic_decision;	/* 'C' or 'A' while cubrid killtran --commit-prepared or --rollback-prepared ends this
+				 * prepared branch (log_2pc_heuristic_end ()), 0 otherwise. Shown by tranlist --global. */
   /* The prepared slot this transaction holds (LOG_2PC_PREPARED_SLOT_KIND) and the global transaction of the XID in
    * gtrinfo. log_2pc_prepare_global_tran () sets them under TR_TABLE_CS and compares those of other transactions:
    * gtrinfo cannot be read there, logtb_clear_tdes () frees it without TR_TABLE_CS. logtb_clear_tdes () clears them. */

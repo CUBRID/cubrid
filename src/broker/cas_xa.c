@@ -204,6 +204,19 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
       ux_end_tran (tran_type, true, true);
       set_xa_prepare_flag ();
     }
+  else
+    {
+      /* No prepared branch has the XID: the branch is past its decision, and the decision counts as delivered.
+       * Unless the DBA ended the branch the other way with cubrid killtran: then it is refused, and the coordinator
+       * keeps it until the DBA reconciles the data and forgets one of the two. */
+      err_code = db_2pc_check_heuristic_decision ((void *) &xid, sizeof (XID), tran_type == CCI_TRAN_COMMIT);
+      if (err_code < 0)
+	{
+	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  NET_BUF_ERR_SET (net_buf);
+	  return FN_KEEP_CONN;
+	}
+    }
 
   net_buf_cp_int (net_buf, 0, NULL);
   cas_log_write (0, true, "xa_end_tran %d", tran_type);

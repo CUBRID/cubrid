@@ -680,6 +680,113 @@ dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p)
   return NO_ERROR;
 }
 
+/*
+ * dblink_2pc_daemon_forget - Stop delivering a decision: take it off the queue and delete its _db_global_tran row
+ *
+ * return: NO_ERROR, ER_LOG_2PC_DECISION_IN_FLIGHT, ER_LOG_2PC_FORGET_NOT_FOUND or the error of the delete
+ *
+ *   thread_p(in): the thread of a client request; the row is deleted in the transaction of the client
+ *   gtrid(in), bqual(in): the decision for the participant bqual of the global transaction gtrid
+ *
+ * Note: cubrid killtran --forget --xid <gtrid>:<bqual>, for a participant that is gone for good or whose branch the DBA
+ *       ended by hand. The decision being delivered right now is not taken. A row without a queue entry (one whose
+ *       retry could not be queued again) is deleted all the same, so that the next restart does not replay it.
+ *       When the delete fails, the entry goes back on the queue.
+ */
+int
+dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
+{
+  GLOBAL_TRAN_QUEUE_ENTRY removed;
+  bool in_queue = false, row_not_found = false;
+  char what[MAX_LEN_CONNECTION_URL + 128];
+  int i, j, error;
+
+  memset (&removed, 0, sizeof (removed));
+
+  pthread_mutex_lock (&global_tran_queue_mutex);
+
+  if (global_tran_queue != NULL)
+    {
+      if (global_tran_in_flight_valid && global_tran_in_flight.gtrid == gtrid
+	  && global_tran_in_flight.participant.conn_handle == bqual)
+	{
+	  char state = global_tran_in_flight.state;
+
+	  pthread_mutex_unlock (&global_tran_queue_mutex);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_DECISION_IN_FLIGHT, 3,
+		  (state == DBLINK_2PC_STATE_COMMIT) ? "commit" : "abort", gtrid, bqual);
+	  return ER_LOG_2PC_DECISION_IN_FLIGHT;
+	}
+
+      for (i = 0; i < global_tran_queue_count; i++)
+	{
+	  int nth = (global_tran_queue_head + i) % global_tran_queue_size;
+
+	  if (global_tran_queue[nth].gtrid != gtrid || global_tran_queue[nth].participant.conn_handle != bqual)
+	    {
+	      continue;
+	    }
+
+	  removed = global_tran_queue[nth];
+	  in_queue = true;
+
+	  /* close the gap: the entries after it move one place towards the head */
+	  for (j = i; j < global_tran_queue_count - 1; j++)
+	    {
+	      global_tran_queue[(global_tran_queue_head + j) % global_tran_queue_size] =
+		global_tran_queue[(global_tran_queue_head + j + 1) % global_tran_queue_size];
+	    }
+	  global_tran_queue_tail = (global_tran_queue_tail - 1 + global_tran_queue_size) % global_tran_queue_size;
+	  global_tran_queue_count--;
+	  memset (&global_tran_queue[global_tran_queue_tail], 0, sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+	  break;
+	}
+    }
+
+  pthread_mutex_unlock (&global_tran_queue_mutex);
+
+  error = dblink_global_tran_delete_row_ex (thread_p, gtrid, bqual, &row_not_found);
+  if (error != NO_ERROR && !row_not_found)
+    {
+      if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
+      error = er_errid ();
+
+      /* keep delivering it; its row is still there */
+      if (in_queue && global_tran_queue_push (&removed, false) != NO_ERROR)
+	{
+	  dblink_2pc_completion_settle (removed.completion);
+	}
+      return error;
+    }
+
+  if (!in_queue && row_not_found)
+    {
+      snprintf (what, sizeof (what), "GTRID %d, BQUAL %d", gtrid, bqual);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGET_NOT_FOUND, 1, what);
+      return ER_LOG_2PC_FORGET_NOT_FOUND;
+    }
+
+  if (in_queue)
+    {
+      /* nobody delivers it any more: a commit path still waiting for it stops waiting */
+      dblink_2pc_completion_settle (removed.completion);
+      snprintf (what, sizeof (what), "the undelivered %s decision for GTRID %d, BQUAL %d to %s",
+		(removed.state == DBLINK_2PC_STATE_COMMIT) ? "commit" : "abort", gtrid, bqual,
+		removed.participant.conn_url);
+    }
+  else
+    {
+      snprintf (what, sizeof (what), "the undelivered decision for GTRID %d, BQUAL %d", gtrid, bqual);
+    }
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGOTTEN, 1, what);
+  er_clear ();
+
+  return NO_ERROR;
+}
+
 REGISTER_DAEMON (dblink_2pc_daemon);
 
 void

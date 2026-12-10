@@ -80,6 +80,16 @@ typedef enum
 /* name used by the internal modules */
 typedef DB_TRAN_ISOLATION TRAN_ISOLATION;
 
+/*
+ * What cubrid killtran does to a distributed (2PC) transaction (NET_SERVER_LOG_2PC_RESOLVE)
+ */
+typedef enum
+{
+  LOG_2PC_RESOLVE_COMMIT_PREPARED = 1,	/* end a prepared branch with a heuristic commit */
+  LOG_2PC_RESOLVE_ROLLBACK_PREPARED = 2,	/* end a prepared branch with a heuristic rollback */
+  LOG_2PC_RESOLVE_FORGET = 3	/* forget a heuristic decision, or an undelivered decision of a coordinator */
+} LOG_2PC_RESOLVE_OP;
+
 extern const int LOG_MIN_NBUFFERS;
 
 extern const char *log_state_string (TRAN_STATE state);

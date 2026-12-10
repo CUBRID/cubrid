@@ -190,6 +190,12 @@ extern int dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e);
  */
 extern int dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p);
 
+/*
+ * Stop delivering the decision for (gtrid, bqual), for cubrid killtran --forget: take it off the queue and delete its
+ * _db_global_tran row in the transaction of thread_p. Refused while the decision is being delivered.
+ */
+extern int dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual);
+
 /* Start the send_2pc_decision daemon thread. Called during server boot.
  * Returns NO_ERROR on success, ER_OUT_OF_VIRTUAL_MEMORY if queue alloc failed,
  * ER_FAILED if thread creation failed. On failure, caller should not proceed (e.g. fatal error).

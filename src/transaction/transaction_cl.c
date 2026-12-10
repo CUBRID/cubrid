@@ -1000,6 +1000,32 @@ tran_2pc_attach_global_tran (int gtrid)
 }
 
 /*
+ * tran_2pc_resolve - cubrid killtran on a distributed (2PC) transaction
+ *
+ * return: NO_ERROR if all OK, ER_ status otherwise
+ *
+ *   op(in): LOG_2PC_RESOLVE_OP
+ *   tran_index(in), xid(in), gtrid(in), bqual(in): the target, as log_2pc_resolve () takes it
+ *
+ * NOTE: A commit or rollback of a prepared branch moves the client to the transaction index of the branch, as an
+ *       attach does (tran_2pc_attach_global_tran ()).
+ */
+int
+tran_2pc_resolve (int op, int tran_index, const struct xid_t *xid, int gtrid, int bqual)
+{
+  int new_tran_index = NULL_TRAN_INDEX;
+  int error;
+
+  error = log_2pc_resolve (op, tran_index, xid, gtrid, bqual, &new_tran_index);
+  if (new_tran_index != NULL_TRAN_INDEX)
+    {
+      tm_Tran_index = new_tran_index;
+    }
+
+  return error;
+}
+
+/*
  * tran_2pc_prepare_global_tran - Prepare to commit the current transaction
  *
  * return: NO_ERROR if all OK, ER_ status otherwise

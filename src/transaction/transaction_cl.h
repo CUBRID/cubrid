@@ -87,6 +87,7 @@ extern int tran_2pc_start (void);
 extern int tran_2pc_prepare (void);
 extern int tran_2pc_recovery_prepared (int gtrids[], int size);
 extern int tran_2pc_attach_global_tran (int gtrid);
+extern int tran_2pc_resolve (int op, int tran_index, const struct xid_t *xid, int gtrid, int bqual);
 extern int tran_2pc_prepare_global_tran (int gtrid);
 extern void tran_free_savepoint_list (void);
 extern int tran_system_savepoint (const char *savept_name);
