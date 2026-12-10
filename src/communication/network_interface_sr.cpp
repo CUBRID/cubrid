@@ -6273,9 +6273,10 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	  reply_buffer = (char *) malloc (reply_buffer_size);
 	  if (reply_buffer == NULL)
 	    {
-	      reply_buffer_size = 0;
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) reply_buffer_size);
 	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      (void) return_error_to_client (thread_p, rid);
+	      reply_buffer_size = 0;
 	    }
 	  else
 	    {
@@ -6297,7 +6298,7 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	}
 
       ptr = or_pack_int (reply, reply_buffer_size);
-      ptr = or_pack_int (ptr, NO_ERROR);
+      ptr = or_pack_int (ptr, error);
       /* pack XASL file id as a reply */
       OR_PACK_XASL_ID (ptr, stream.xasl_id);
     }
