@@ -6482,8 +6482,11 @@ qexec_gby_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *arg)
 	   * and start a new group using the current key as the group key.
 	   */
 	  rollup_level = qexec_gby_finalize_group_dim (thread_p, info, recdes);
-	  if (info->state == SORT_PUT_STOP)
+	  if (info->state != NO_ERROR)
 	    {
+	      /* SORT_PUT_STOP, or the error of the group's HAVING or finalization: the group to start was not started
+	       * (qexec_gby_start_group () does nothing in this state), so its accumulators still hold the values of the
+	       * group that failed. Loading a partial hash entry over them below would lose those values. */
 	      goto wrapup;
 	    }
 
