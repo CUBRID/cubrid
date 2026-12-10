@@ -7251,8 +7251,14 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	      page_size = (offset + QFILE_GET_TUPLE_LENGTH (page_ptr + offset));
 	    }
 
+	  if ((page_size > DB_PAGESIZE) || (page_size < 0))
+	    {
+	      /* reply without the first page; a buffer of size 0 must not be sent */
+	      page_size = 0;
+	    }
+
 	  /* to free page_ptr early */
-	  aligned_page_buf = (char *) malloc (page_size);
+	  aligned_page_buf = (page_size > 0) ? (char *) malloc (page_size) : NULL;
 	  if (aligned_page_buf != NULL)
 	    {
 	      memcpy (aligned_page_buf, page_ptr, page_size);
@@ -7280,16 +7286,13 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	  /* if query type is not select, page ptr can be null */
 	}
 
-      if ((page_size > DB_PAGESIZE) || (page_size < 0))
-	{
-	  page_size = 0;
-	}
-
       if (listid_length > 0)
 	{
 	  list_data = (char *) malloc (listid_length);
 	  if (list_data == NULL)
 	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) listid_length);
+	      (void) return_error_to_client (thread_p, rid);
 	      listid_length = 0;
 	    }
 	}
@@ -10477,7 +10480,8 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_unpack_int64 (ptr, &tmp_int64);
   count = (size_t) tmp_int64;
 
-  buf = (char *) malloc (count);
+  /* the client does not request 0 bytes; data of size 0 cannot be sent as the data it waits for */
+  buf = (count > 0) ? (char *) malloc (count) : NULL;
   if (buf == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
