@@ -67,13 +67,11 @@ namespace test_packing
 
   void po1::unpack (cubpacking::unpacker &deserializator)
   {
-    int cnt = 0;
-
     deserializator.unpack_int (i1);
     deserializator.unpack_short (sh1);
     deserializator.unpack_bigint (b1);
-    deserializator.unpack_int_array (int_a, cnt);
-    test_common::custom_assert (cnt == sizeof (int_a) / sizeof (int_a[0]));
+    deserializator.unpack_int_array (int_a, sizeof (int_a) / sizeof (int_a[0]));
+    test_common::custom_assert (!deserializator.has_error ());
 
     for (size_t i = 0; i < sizeof (values) / sizeof (values[0]); i++)
       {
@@ -501,7 +499,7 @@ namespace test_packing
     case_large_string_length_word_past_end ()
     {
       /* only the code byte and its pad: the length word lies past the end */
-      char raw[4] = {(char) 0xff, 0, 0, 0};
+      char raw[4] = { (char) 0xff, 0, 0, 0};
       char *buf = tail_buffer (raw, sizeof (raw));
       cubpacking::unpacker up (buf, sizeof (raw));
       cubmem::extensible_block blk;
@@ -513,7 +511,7 @@ namespace test_packing
     case_short_string_past_end ()
     {
       /* short string declares 200 bytes, buffer holds 7 */
-      char raw[8] = {(char) 200, 'a', 'b', 'c', 'd', 'e', 'f', 'g'};
+      char raw[8] = { (char) 200, 'a', 'b', 'c', 'd', 'e', 'f', 'g'};
       char *buf = tail_buffer (raw, sizeof (raw));
       cubpacking::unpacker up (buf, sizeof (raw));
       std::string str;
@@ -531,9 +529,8 @@ namespace test_packing
       char *buf = tail_buffer (raw, sizeof (raw));
       cubpacking::unpacker up (buf, sizeof (raw));
       std::vector<int> array (1000, 0);
-      int cnt = 0;
       int i = 0;
-      up.unpack_int_array (array.data (), cnt);
+      up.unpack_int_array (array.data (), 1000);
       up.unpack_int (i);
       return up.has_error () && i == 0 ? 0 : 1;
     }
@@ -553,8 +550,7 @@ namespace test_packing
       char zero[OR_INT_SIZE * 4] = {0};
       int *array = (int *) tail_buffer (zero, sizeof (zero));
       cubpacking::unpacker up (buf, raw.size ());
-      int cnt = 0;
-      up.unpack_int_array (array, cnt);
+      up.unpack_int_array (array, 4);
       return up.has_error () ? 0 : 1;
     }
 

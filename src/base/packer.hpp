@@ -207,7 +207,7 @@ namespace cubpacking
       void set_buffer (const char *storage, const size_t amount);
 
       void unpack_int (int &value);
-      void unpack_int_array (int *array, int &count);
+      void unpack_int_array (int *array, const int expected_count);
       void unpack_bool (bool &value);
       void unpack_short (short &value);
       void unpack_bigint (std::int64_t &value);
@@ -249,8 +249,11 @@ namespace cubpacking
       void unpack_all (Args &&... args);
 
       bool has_error (void) const;
+      bool check_count (const std::int64_t count, const size_t min_elem_size);
+      void set_error (void);
 
     private:
+      bool can_read (const size_t amount);
       void peek_unpack_int (int &value);
       void unpack_large_string (std::string &str);
 
@@ -274,10 +277,10 @@ namespace cubpacking
       template <typename T>
       void unpack_all_recursive (T &&t);
 
-      int m_error_code;
-      const char *m_start_ptr; /* start of buffer */
-      const char *m_end_ptr;     /* end of available serialization scope */
-      const char *m_ptr;
+      int m_error_code = NO_ERROR;
+      const char *m_start_ptr = NULL; /* start of buffer */
+      const char *m_end_ptr = NULL;     /* end of available serialization scope */
+      const char *m_ptr = NULL;
   };
 
 } // namespace cubpacking
@@ -447,7 +450,8 @@ namespace cubpacking
   {
     int64_t count;
     unpack_bigint (count);
-    if (count > 0)
+    /* every element is packed in at least one byte: a count past the remaining bytes is an input error */
+    if (count > 0 && check_count (count, 1))
       {
 	container.resize (count);
 	for (int i = 0; i < count; i++)
