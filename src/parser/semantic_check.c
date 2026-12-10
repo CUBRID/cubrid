@@ -4828,6 +4828,19 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_
 	  data_default = result;
 
 	  default_value = data_default->info.data_default.default_value;
+	  if (bare_value && PT_IS_EXPR_NODE (default_value) && default_value->info.expr.op == PT_TO_CHAR)
+	    {
+	      /* TO_CHAR over an argument that did not fold, as in TO_CHAR (DRANDOM ()): refused, as earlier versions
+	       * did, rather than fixed to one value */
+	      node_ptr = (PT_IS_EXPR_NODE (default_value->info.expr.arg1) ? default_value->info.expr.arg1
+			  : PT_IS_EXPR_NODE (default_value->info.expr.arg2) ? default_value->info.expr.arg2 : NULL);
+	      if (node_ptr != NULL)
+		{
+		  PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_REQUIRES_PARENS,
+			      pt_default_expr_unclassified_name (parser, node_ptr));
+		  goto end;
+		}
+	    }
 	  if (bare_value && default_value->node_type != PT_VALUE)
 	    {
 	      /* constant folding left it: evaluate it once */
