@@ -52,9 +52,20 @@ namespace cubvector
     return (lv > 16) ? 16 : lv;
   }
 
-  static float eval_node_pair_dist (distance_metric metric, uint8_t quantization, uint16_t dim,
+  static float eval_node_pair_dist (const vector_index_meta &meta,
 				    const hnsw_node_record &a, const hnsw_node_record &b) noexcept
   {
+    const distance_metric metric = meta.metric;
+    const uint8_t quantization = meta.quantization;
+    const uint16_t dim = meta.dim;
+
+    if (quantization == static_cast<uint8_t> (elem_type::PQ8)
+	&& meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ()
+	&& a.vec_bytes.size () == meta.pq_codebook->code_byte_size ()
+	&& b.vec_bytes.size () == meta.pq_codebook->code_byte_size ())
+      {
+	return meta.pq_codebook->symmetric_distance (metric, a.vec_bytes.data (), b.vec_bytes.data ());
+      }
     if (quantization == static_cast<uint8_t> (elem_type::INT8))
       {
 	if (a.vec_bytes.size () < dim || b.vec_bytes.size () < dim)
@@ -89,11 +100,23 @@ namespace cubvector
 			       dim));
   }
 
-  static float eval_node_query_dist (distance_metric metric, uint8_t quantization, uint16_t dim,
+  static float eval_node_query_dist (const vector_index_meta &meta,
 				     const hnsw_node_record &node,
 				     const float *query_fp32,
-				     const int8_t *query_int8, float qmin, float qscale) noexcept
+				     const int8_t *query_int8, float qmin, float qscale,
+				     const std::vector<float> &query_pq_lut) noexcept
   {
+    const distance_metric metric = meta.metric;
+    const uint8_t quantization = meta.quantization;
+    const uint16_t dim = meta.dim;
+
+    if (quantization == static_cast<uint8_t> (elem_type::PQ8)
+	&& meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ()
+	&& !query_pq_lut.empty ()
+	&& node.vec_bytes.size () == meta.pq_codebook->code_byte_size ())
+      {
+	return meta.pq_codebook->adc_distance (metric, query_pq_lut.data (), node.vec_bytes.data ());
+      }
     if (quantization == static_cast<uint8_t> (elem_type::INT8))
       {
 	if (node.vec_bytes.size () < dim)
@@ -124,10 +147,21 @@ namespace cubvector
 			       query_fp32, dim));
   }
 
-  static void encode_node_vector (uint8_t quantization, const float *fp32_vec, uint16_t dim,
+  static void encode_node_vector (const vector_index_meta &meta, const float *fp32_vec,
 				  hnsw_node_record &dst)
   {
-    if (quantization == static_cast<uint8_t> (elem_type::INT8))
+    const uint8_t quantization = meta.quantization;
+    const uint16_t dim = meta.dim;
+
+    if (quantization == static_cast<uint8_t> (elem_type::PQ8)
+	&& meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ())
+      {
+	dst.vec_bytes.resize (meta.pq_codebook->code_byte_size ());
+	meta.pq_codebook->encode (fp32_vec, dst.vec_bytes.data ());
+	dst.q_min = 0.0f;
+	dst.q_scale = 0.0f;
+      }
+    else if (quantization == static_cast<uint8_t> (elem_type::INT8))
       {
 	dst.vec_bytes.resize (dim);
 	quantize_fp32_to_int8 (fp32_vec, dim, reinterpret_cast<int8_t *> (dst.vec_bytes.data ()),
@@ -285,7 +319,7 @@ namespace cubvector
 	bool good = true;
 	for (const auto &sel : selected_l0)
 	  {
-	    float d_sel = eval_node_pair_dist (meta.metric, meta.quantization, meta.dim, *cand_l0, *sel);
+	    float d_sel = eval_node_pair_dist (meta, *cand_l0, *sel);
 	    if (d_sel < cand.dist)
 	      {
 		good = false;
@@ -321,8 +355,9 @@ namespace cubvector
 
   float hnsw_iter_state::eval_dist_to_query (const hnsw_node_record &l0_node) const noexcept
   {
-    return eval_node_query_dist (meta_.metric, meta_.quantization, meta_.dim, l0_node,
-				 query_fp32_.data (), query_int8_.data (), query_qmin_, query_qscale_);
+    return eval_node_query_dist (meta_, l0_node,
+				 query_fp32_.data (), query_int8_.data (), query_qmin_, query_qscale_,
+				 query_pq_lut_);
   }
 
   int hnsw_iter_state::init (cubthread::entry *thread_p,
@@ -374,10 +409,16 @@ namespace cubvector
 	  }
 
 	query_fp32_.assign (query_fp32, query_fp32 + dim);
+	query_pq_lut_.clear ();
 	if (meta_.quantization == static_cast<uint8_t> (elem_type::INT8))
 	  {
 	    query_int8_.resize (dim);
 	    quantize_fp32_to_int8 (query_fp32, dim, query_int8_.data (), query_qmin_, query_qscale_);
+	  }
+	else if (meta_.quantization == static_cast<uint8_t> (elem_type::PQ8)
+		 && meta_.pq_codebook != nullptr && meta_.pq_codebook->is_valid ())
+	  {
+	    meta_.pq_codebook->build_adc_lut (meta_.metric, query_fp32, query_pq_lut_);
 	  }
 
 	if (meta_.entry_node_id == INVALID_NODE_ID || meta_.max_level < 0)
@@ -624,7 +665,7 @@ namespace cubvector
 	new_l0.level = 0;
 	new_l0.row_oid = row_oid;
 	new_l0.is_deleted = false;
-	encode_node_vector (meta.quantization, fp32_vec, dim, new_l0);
+	encode_node_vector (meta, fp32_vec, new_l0);
 
 	/* First node in an empty HNSW index */
 	if (meta.entry_node_id == INVALID_NODE_ID || meta.max_level < 0)
@@ -680,7 +721,7 @@ namespace cubvector
 	  {
 	    return (err != NO_ERROR) ? err : ER_FAILED;
 	  }
-	float ep_dist = eval_node_pair_dist (meta.metric, meta.quantization, dim, new_l0, *ep_l0);
+	float ep_dist = eval_node_pair_dist (meta, new_l0, *ep_l0);
 
 	for (int16_t lv = meta.max_level; lv > new_level; --lv)
 	  {
@@ -708,7 +749,7 @@ namespace cubvector
 		      {
 			continue;
 		      }
-		    float d = eval_node_pair_dist (meta.metric, meta.quantization, dim, new_l0, *nb_l0);
+		    float d = eval_node_pair_dist (meta, new_l0, *nb_l0);
 		    if (d < ep_dist)
 		      {
 			ep_dist = d;
@@ -788,7 +829,7 @@ namespace cubvector
 		      {
 			continue;
 		      }
-		    float d = eval_node_pair_dist (meta.metric, meta.quantization, dim, new_l0, *nb_l0);
+		    float d = eval_node_pair_dist (meta, new_l0, *nb_l0);
 		    if (top_w.size () < meta.ef_construction || d < top_w.top ().dist)
 		      {
 			cands.push ({ d, nb_id, nb_l0->row_oid });
@@ -908,7 +949,7 @@ namespace cubvector
 			  }
 			if (cl0 != nullptr)
 			  {
-			    float d = eval_node_pair_dist (meta.metric, meta.quantization, dim, *nb_l0, *cl0);
+			    float d = eval_node_pair_dist (meta, *nb_l0, *cl0);
 			    nb_cands.push_back ({ d, cid, cl0->row_oid });
 			  }
 		      }
@@ -1028,6 +1069,30 @@ namespace cubvector
 	  std::mutex mtx;
 	};
 
+	/* Train PQ8 codebook in parallel when quantization == PQ8 and sufficient training rows exist. */
+	if (meta.quantization == static_cast<uint8_t> (elem_type::PQ8) && n >= 16)
+	  {
+	    std::vector<const float *> samples;
+	    samples.reserve (n);
+	    for (size_t i = 0; i < n; ++i)
+	      {
+		if (items[i].fp32.size () != meta.dim)
+		  {
+		    return ER_VECTOR_DIMENSION_MISMATCH;
+		  }
+		if (!validate_fp32_elements (items[i].fp32.data (), meta.dim))
+		  {
+		    return ER_VECTOR_INVALID_VALUE;
+		  }
+		samples.push_back (items[i].fp32.data ());
+	      }
+	    auto cb = std::make_shared<PqCodebook> ();
+	    if (cb->train (samples, meta.dim, meta.metric, num_threads))
+	      {
+		meta.pq_codebook = std::move (cb);
+	      }
+	  }
+
 	std::vector<std::unique_ptr<mem_node>> nodes (n);
 	for (size_t i = 0; i < n; ++i)
 	  {
@@ -1044,7 +1109,7 @@ namespace cubvector
 	    mn->l0.level = 0;
 	    mn->l0.row_oid = items[i].row_oid;
 	    mn->l0.is_deleted = false;
-	    encode_node_vector (meta.quantization, items[i].fp32.data (), meta.dim, mn->l0);
+	    encode_node_vector (meta, items[i].fp32.data (), mn->l0);
 	    mn->max_lv = sample_hnsw_level (meta.m, static_cast<uint64_t> (i + 1));
 	    mn->links.resize (static_cast<size_t> (mn->max_lv) + 1);
 	    nodes[i] = std::move (mn);
@@ -1056,7 +1121,7 @@ namespace cubvector
 	int16_t global_max_lv = nodes[0]->max_lv;
 
 	auto dist_fn = [&] (size_t idx_a, size_t idx_b) noexcept -> float {
-	  return eval_node_pair_dist (meta.metric, meta.quantization, meta.dim, nodes[idx_a]->l0, nodes[idx_b]->l0);
+	  return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
 	};
 
 	auto select_mem = [&] (const std::vector<std::pair<float, node_id_t>> &cands, size_t max_m) {
@@ -1380,7 +1445,10 @@ namespace cubvector
 	  }
 
 	const distance_metric metric = iter.meta ().metric;
-	const int32_t oversample_k = (iter.meta ().quantization == static_cast<uint8_t> (elem_type::INT8))
+	const uint8_t q = iter.meta ().quantization;
+	const int32_t oversample_k = (q == static_cast<uint8_t> (elem_type::PQ8))
+				     ? std::max<int32_t> (ef_search * 2, k * 8)
+				     : (q == static_cast<uint8_t> (elem_type::INT8))
 				     ? std::max<int32_t> (ef_search, k * 4)
 				     : std::max<int32_t> (k * 2, k + 8);
 

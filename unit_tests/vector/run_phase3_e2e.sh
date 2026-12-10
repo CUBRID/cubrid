@@ -55,6 +55,7 @@ GXX="/usr/bin/g++"
   "$SRC_ROOT/unit_tests/vector/test_vector_fp16.cpp" \
   "$SRC_ROOT/src/base/vector_type.cpp" \
   "$SRC_ROOT/src/base/vector_simd.cpp" \
+  "$SRC_ROOT/src/storage/vector/vector_pq.cpp" \
   "$SRC_ROOT/src/storage/vector/vector_graph_cache.cpp" \
   "$SRC_ROOT/src/storage/vector/hnsw_engine.cpp" \
   "$WORK_DIR/avx2.o" "$WORK_DIR/avx512.o" \

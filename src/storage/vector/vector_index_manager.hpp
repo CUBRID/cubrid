@@ -65,14 +65,17 @@ namespace cubvector
     std::string graph_table;
 
     OID class_oid = OID_INITIALIZER;
+    OID meta_cls_oid = OID_INITIALIZER;
+    OID graph_cls_oid = OID_INITIALIZER;
     ATTR_ID attr_id = -1;
     uint16_t dim = 0;
     distance_metric metric = distance_metric::COSINE;
     uint16_t m = 16;
     uint16_t ef_construction = 64;
     uint8_t quantization = static_cast<uint8_t> (elem_type::INT8);
+    uint8_t storage_version = VECTOR_STORAGE_VER_AUX_TABLE;
 
-    std::unique_ptr<AuxTableVectorStore> store;
+    std::unique_ptr<IVectorIndexStore> store;
   };
 
   class VectorIndexManager
@@ -93,7 +96,7 @@ namespace cubvector
     /* Server-side HNSW bulk build + registration. */
     int build_index (cubthread::entry *thread_p, const OID &class_oid, ATTR_ID attr_id,
 		     uint16_t dim, distance_metric metric, uint16_t m, uint16_t ef_construction,
-		     uint8_t quantization, uint64_t index_id, const char *index_name,
+		     int quantization_packed, uint64_t index_id, const char *index_name,
 		     const char *meta_table, const char *graph_table) noexcept;
 
     /* Unregister + evict VectorGraphCache. */

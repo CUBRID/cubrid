@@ -587,9 +587,11 @@ set(STORAGE_SOURCES
   ${STORAGE_DIR}/storage_common.c
   ${STORAGE_DIR}/system_catalog.c
   ${STORAGE_DIR}/tde.c
+  ${STORAGE_DIR}/vector/vector_pq.cpp
   ${STORAGE_DIR}/vector/vector_graph_cache.cpp
   ${STORAGE_DIR}/vector/hnsw_engine.cpp
   ${STORAGE_DIR}/vector/aux_table_vector_store.cpp
+  ${STORAGE_DIR}/vector/direct_page_vector_store.cpp
   ${STORAGE_DIR}/vector/vector_index_manager.cpp
   )
 set(STORAGE_HEADERS

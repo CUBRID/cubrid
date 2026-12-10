@@ -302,6 +302,17 @@ namespace cubvector
     append_le<uint8_t> (out, meta.quantization);
     append_le<uint8_t> (out, meta.storage_version);
     append_le<uint64_t> (out, meta.version_epoch);
+    if (meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ())
+      {
+	std::vector<uint8_t> pq_bytes;
+	meta.pq_codebook->serialize (pq_bytes);
+	append_le<uint32_t> (out, static_cast<uint32_t> (pq_bytes.size ()));
+	out.insert (out.end (), pq_bytes.begin (), pq_bytes.end ());
+      }
+    else
+      {
+	append_le<uint32_t> (out, 0u);
+      }
   }
 
   bool
@@ -329,6 +340,19 @@ namespace cubvector
 	return false;
       }
     out.metric = static_cast<distance_metric> (metric_u8);
+    out.pq_codebook.reset ();
+    if (off + sizeof (uint32_t) <= len)
+      {
+	uint32_t pq_len = 0;
+	if (read_le (data, len, off, pq_len) && pq_len > 0 && off + pq_len <= len)
+	  {
+	    auto cb = std::make_shared<PqCodebook> ();
+	    if (cb->deserialize (data + off, pq_len))
+	      {
+		out.pq_codebook = std::move (cb);
+	      }
+	  }
+      }
     return true;
   }
 
@@ -813,7 +837,8 @@ namespace cubvector
 
   int
   AuxTableVectorStore::upsert_graph_row_internal (cubthread::entry *thread_p, const hnsw_node_record &node,
-						  int16_t max_level_hint, bool clear_row_oid) noexcept
+						  int16_t max_level_hint, bool clear_row_oid,
+						  OID *out_slot_oid) noexcept
   {
     try
       {
@@ -897,6 +922,10 @@ namespace cubvector
 						    true, REPL_INFO_TYPE_RBR_NORMAL, DB_NOT_PARTITIONED_CLASS,
 						    nullptr, nullptr, nullptr, UPDATE_INPLACE_NONE, &old_recdes,
 						    LOCATOR_LOCK_AT_FORCE);
+		if (err == NO_ERROR && out_slot_oid != nullptr)
+		  {
+		    COPY_OID (out_slot_oid, &inst_oid);
+		  }
 	      }
 	  }
 	else
@@ -922,6 +951,10 @@ namespace cubvector
 						true, SINGLE_ROW_INSERT, &scan_cache, &force_count,
 						DB_NOT_PARTITIONED_CLASS, nullptr, nullptr,
 						UPDATE_INPLACE_NONE, nullptr, LC_FORCE_FLAG_DONT_CHECK_FK);
+		    if (err == NO_ERROR && out_slot_oid != nullptr)
+		      {
+			COPY_OID (out_slot_oid, &new_oid);
+		      }
 		  }
 	      }
 	  }
@@ -941,7 +974,15 @@ namespace cubvector
   {
     /* Preserve existing max_level hint on level 0 if updating an existing node. */
     int16_t max_lvl_hint = node.level;
-    return upsert_graph_row_internal (thread_p, node, max_lvl_hint, node.is_deleted);
+    return upsert_graph_row_internal (thread_p, node, max_lvl_hint, node.is_deleted, nullptr);
+  }
+
+  int
+  AuxTableVectorStore::upsert_node_returning_oid (cubthread::entry *thread_p, const hnsw_node_record &node,
+						  OID &out_slot_oid) noexcept
+  {
+    OID_SET_NULL (&out_slot_oid);
+    return upsert_graph_row_internal (thread_p, node, node.level, node.is_deleted, &out_slot_oid);
   }
 
   int

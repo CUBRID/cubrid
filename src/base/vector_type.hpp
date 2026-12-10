@@ -38,7 +38,8 @@ namespace cubvector
   {
     FP32 = 0,
     FP16 = 1,
-    INT8 = 2
+    INT8 = 2,
+    PQ8 = 3
   };
 
   enum vector_flags : uint8_t

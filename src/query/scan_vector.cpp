@@ -388,8 +388,11 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 	  };
 
 	  const int batch_size = std::max (32, top_k * 2);
-	  /* Oversample slightly for 2-stage INT8->FP32 exact re-ranking accuracy. */
-	  const size_t rerank_target = (handle->quantization == static_cast<uint8_t> (cubvector::elem_type::INT8))
+	  /* Oversample for 2-stage quantized -> FP32 exact SIMD re-ranking accuracy. */
+	  const size_t rerank_target = (handle->quantization == static_cast<uint8_t> (cubvector::elem_type::PQ8))
+				       ? static_cast<size_t> (std::max (ef_search * 2, top_k * 8))
+				       : (handle->quantization == static_cast<uint8_t> (cubvector::elem_type::INT8)
+					  || handle->quantization == static_cast<uint8_t> (cubvector::elem_type::FP16))
 				       ? static_cast<size_t> (std::max (top_k * 2, top_k + 16))
 				       : static_cast<size_t> (top_k);
 

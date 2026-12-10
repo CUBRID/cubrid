@@ -3606,7 +3606,8 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
   int metric = 1;		/* default: COSINE */
   int m = 16;
   int ef_construction = 64;
-  int quantization = 2;		/* default: elem_type::INT8 (0=FP32, 1=FP16, 2=INT8) */
+  int quantization = 2;		/* default: elem_type::INT8 (0=FP32, 1=FP16, 2=INT8, 3=PQ8) */
+  int storage_version = 1;	/* 1=AUX_TABLE (default), 2=DIRECT_PAGE (v2) */
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
   const char *tde_clause = "";
   uint64_t index_id = 0;
@@ -3707,6 +3708,23 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	    {
 	      quantization = 2;	/* elem_type::INT8 */
 	    }
+	  else if (strcasecmp (v, "pq8") == 0 || strcasecmp (v, "pq") == 0)
+	    {
+	      quantization = 3;	/* elem_type::PQ8 */
+	    }
+	}
+      else if (strcasecmp (k, "storage") == 0 || strcasecmp (k, "storage_version") == 0)
+	{
+	  if (strcasecmp (v, "direct_page") == 0 || strcasecmp (v, "direct") == 0 || strcasecmp (v, "v2") == 0
+	      || strcmp (v, "2") == 0)
+	    {
+	      storage_version = 2;
+	    }
+	  else if (strcasecmp (v, "aux_table") == 0 || strcasecmp (v, "aux") == 0 || strcasecmp (v, "v1") == 0
+		   || strcmp (v, "1") == 0)
+	    {
+	      storage_version = 1;
+	    }
 	}
     }
 
@@ -3799,12 +3817,15 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
       return err;
     }
 
+  /* Pack storage_version in high byte only for v2 (preserves raw 0/1/2/3 values for v1). */
+  int packed_quant = (storage_version == 2) ? ((storage_version << 8) | (quantization & 0xFF)) : quantization;
+
   /* Persist catalog entry. */
   snprintf (sql_buf, sizeof (sql_buf),
 	    "INSERT INTO _cub_vector_indexes VALUES (%lld, '%s', '%s', '%s', %d, %d, %d, %d, %d, %d, %d, %d, %d, '%s', '%s')",
 	    (long long) index_id, index_name, class_name, col_name,
 	    (int) cls_oid->volid, (int) cls_oid->pageid, (int) cls_oid->slotid,
-	    (int) att->id, dim, metric, m, ef_construction, quantization, meta_table, graph_table);
+	    (int) att->id, dim, metric, m, ef_construction, packed_quant, meta_table, graph_table);
   err = vector_exec_local_ddl_or_dml (sql_buf);
   if (err != NO_ERROR)
     {
@@ -3812,7 +3833,7 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
     }
 
   /* Build HNSW graph on server from parent heap & warm VectorGraphCache. */
-  err = vector_index_build (cls_oid, (int) att->id, dim, metric, m, ef_construction, quantization,
+  err = vector_index_build (cls_oid, (int) att->id, dim, metric, m, ef_construction, packed_quant,
 			    index_id, index_name, meta_table, graph_table);
   return err;
 }

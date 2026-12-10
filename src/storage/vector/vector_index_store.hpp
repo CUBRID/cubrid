@@ -27,10 +27,12 @@
 #ifndef _VECTOR_INDEX_STORE_HPP_
 #define _VECTOR_INDEX_STORE_HPP_
 
+#include "vector_pq.hpp"
 #include "vector_simd.hpp"
 #include "vector_type.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace cubthread
@@ -112,6 +114,7 @@ namespace cubvector
     uint8_t quantization = static_cast<uint8_t> (elem_type::INT8);
     uint8_t storage_version = VECTOR_STORAGE_VER_AUX_TABLE;
     uint64_t version_epoch = 1;
+    std::shared_ptr<const PqCodebook> pq_codebook;
   };
 
   struct hnsw_node_record
@@ -161,6 +164,44 @@ namespace cubvector
 				      node_id_t &out_node_id, int16_t &out_max_level,
 				      bool &out_found) noexcept = 0;
     virtual int mark_deleted (cubthread::entry *thread_p, node_id_t node_id, int16_t max_level) noexcept = 0;
+
+    /* Optional backend capabilities (implemented by v1 AuxTableVectorStore & v2 DirectPageVectorStore). */
+    virtual uint8_t storage_version () const noexcept
+    {
+      return VECTOR_STORAGE_VER_AUX_TABLE;
+    }
+
+    virtual const char *storage_backend_name () const noexcept
+    {
+      return "AUX_TABLE";
+    }
+
+    virtual int acquire_write_lock (cubthread::entry *) noexcept
+    {
+      return 0;
+    }
+
+    virtual int scan_node_health (cubthread::entry *, int64_t &out_live_l0,
+				  int64_t &out_tombstone_l0, int64_t &out_upper_nodes) noexcept
+    {
+      out_live_l0 = 0;
+      out_tombstone_l0 = 0;
+      out_upper_nodes = 0;
+      return 0;
+    }
+
+    struct direct_page_stats
+    {
+      uint64_t slot_dir_entries = 0;
+      uint64_t slot_dir_hits = 0;
+      uint64_t slot_dir_misses = 0;
+      uint64_t batch_page_sorts = 0;
+    };
+
+    virtual bool get_direct_page_stats (direct_page_stats &) const noexcept
+    {
+      return false;
+    }
   };
 
 } /* namespace cubvector */

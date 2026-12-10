@@ -76,6 +76,7 @@ public class CubridVectorStore implements VectorStore {
             if (quantization == null
                     || (!quantization.equalsIgnoreCase("INT8")
                             && !quantization.equalsIgnoreCase("FP16")
+                            && !quantization.equalsIgnoreCase("PQ8")
                             && !quantization.equalsIgnoreCase("NONE")
                             && !quantization.equalsIgnoreCase("FP32"))) {
                 throw new IllegalArgumentException("Unsupported HNSW quantization: " + quantization);

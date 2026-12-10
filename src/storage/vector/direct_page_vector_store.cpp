@@ -1,0 +1,548 @@
+/*
+ * Copyright 2008 Search Solution Corporation
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * direct_page_vector_store.cpp - Phase 3 v2 IVectorIndexStore Implementation
+ */
+
+#include "direct_page_vector_store.hpp"
+
+#include "btree.h"
+#include "dbtype.h"
+#include "error_code.h"
+#include "heap_file.h"
+#include "log_manager.h"
+#include "oid.h"
+#include "thread_entry.hpp"
+#include "xserver_interface.h"
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
+namespace cubvector
+{
+
+  DirectPageVectorStore::DirectPageVectorStore (const aux_table_handles &handles)
+    : backing_ (handles)
+  {
+  }
+
+  bool
+  DirectPageVectorStore::lookup_slot_oid (int64_t node_key, OID &out_oid) const noexcept
+  {
+    try
+      {
+	std::shared_lock<std::shared_mutex> lk (dir_mu_);
+	auto it = slot_dir_.find (node_key);
+	if (it != slot_dir_.end () && !OID_ISNULL (&it->second))
+	  {
+	    COPY_OID (&out_oid, &it->second);
+	    return true;
+	  }
+	return false;
+      }
+    catch (...)
+      {
+	return false;
+      }
+  }
+
+  void
+  DirectPageVectorStore::record_slot_oid (int64_t node_key, const OID &oid) noexcept
+  {
+    if (OID_ISNULL (&oid))
+      {
+	return;
+      }
+    try
+      {
+	std::unique_lock<std::shared_mutex> lk (dir_mu_);
+	slot_dir_[node_key] = oid;
+      }
+    catch (...)
+      {
+      }
+  }
+
+  void
+  DirectPageVectorStore::invalidate_slot_directory () noexcept
+  {
+    try
+      {
+	std::unique_lock<std::shared_mutex> lk (dir_mu_);
+	slot_dir_.clear ();
+	dir_warmed_.store (false, std::memory_order_release);
+      }
+    catch (...)
+      {
+      }
+  }
+
+  void
+  DirectPageVectorStore::ensure_slot_directory_warmed (cubthread::entry *thread_p) noexcept
+  {
+    if (dir_warmed_.load (std::memory_order_acquire) || thread_p == nullptr)
+      {
+	return;
+      }
+    const auto &h = backing_.handles ();
+    if (HFID_IS_NULL (&h.graph_hfid) || OID_ISNULL (&h.graph_cls_oid))
+      {
+	return;
+      }
+
+    try
+      {
+	std::unique_lock<std::shared_mutex> lk (dir_mu_);
+	if (dir_warmed_.load (std::memory_order_acquire))
+	  {
+	    return;
+	  }
+
+	OID cls_mut = h.graph_cls_oid;
+	HFID hfid_mut = h.graph_hfid;
+	HEAP_SCANCACHE scan_cache;
+	if (heap_scancache_start (thread_p, &scan_cache, &hfid_mut, &cls_mut, true,
+				  logtb_get_mvcc_snapshot (thread_p)) != NO_ERROR)
+	  {
+	    return;
+	  }
+
+	HEAP_CACHE_ATTRINFO attr_info;
+	ATTR_ID attrs[1] = { h.graph_key_attr };
+	if (heap_attrinfo_start (thread_p, &cls_mut, 1, attrs, &attr_info) != NO_ERROR)
+	  {
+	    heap_scancache_end (thread_p, &scan_cache);
+	    return;
+	  }
+
+	std::vector<char> rec_buf (16384);
+	RECDES recdes;
+	OID cur_oid = OID_INITIALIZER;
+	for (bool first = true; ; first = false)
+	  {
+	    SCAN_CODE sc = S_ERROR;
+	    for (int attempt = 0; attempt < 5; ++attempt)
+	      {
+		recdes.data = rec_buf.data ();
+		recdes.area_size = static_cast<int> (rec_buf.size ());
+		recdes.length = 0;
+		sc = first
+		     ? heap_first (thread_p, &hfid_mut, &cls_mut, &cur_oid, &recdes, &scan_cache, COPY)
+		     : heap_next (thread_p, &hfid_mut, &cls_mut, &cur_oid, &recdes, &scan_cache, COPY,
+				  HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		if (sc == S_DOESNT_FIT)
+		  {
+		    size_t need = (recdes.length > 0) ? (static_cast<size_t> (recdes.length) + 256)
+						      : (rec_buf.size () * 4);
+		    rec_buf.resize (need);
+		    continue;
+		  }
+		break;
+	      }
+	    if (sc != S_SUCCESS)
+	      {
+		break;
+	      }
+	    if (heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info) != NO_ERROR)
+	      {
+		continue;
+	      }
+	    DB_VALUE *v_key = heap_attrinfo_access (h.graph_key_attr, &attr_info);
+	    if (v_key != nullptr && !DB_IS_NULL (v_key) && DB_VALUE_TYPE (v_key) == DB_TYPE_BIGINT)
+	      {
+		slot_dir_[static_cast<int64_t> (db_get_bigint (v_key))] = cur_oid;
+	      }
+	  }
+
+	heap_attrinfo_end (thread_p, &attr_info);
+	heap_scancache_end (thread_p, &scan_cache);
+	dir_warmed_.store (true, std::memory_order_release);
+      }
+    catch (...)
+      {
+      }
+  }
+
+  int
+  DirectPageVectorStore::read_node_direct_by_oid (cubthread::entry *thread_p, const OID &slot_oid,
+						  HEAP_SCANCACHE &scan_cache, HEAP_CACHE_ATTRINFO &attr_info,
+						  std::vector<char> &rec_buf, hnsw_node_record &out_node,
+						  bool &out_found) noexcept
+  {
+    out_found = false;
+    OID cls_mut = backing_.handles ().graph_cls_oid;
+    RECDES recdes;
+
+    if (rec_buf.size () < 4096)
+      {
+	rec_buf.resize (4096);
+      }
+
+    SCAN_CODE sc = S_ERROR;
+    for (int attempt = 0; attempt < 6; ++attempt)
+      {
+	recdes.data = rec_buf.data ();
+	recdes.area_size = static_cast<int> (rec_buf.size ());
+	recdes.length = 0;
+	recdes.type = REC_UNKNOWN;
+
+	sc = heap_get_visible_version (thread_p, &slot_oid, &cls_mut, &recdes, &scan_cache,
+				       COPY, NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+	if (sc == S_DOESNT_FIT)
+	  {
+	    size_t need = (recdes.length > 0) ? (static_cast<size_t> (recdes.length) + 128)
+					      : (rec_buf.size () * 4);
+	    rec_buf.resize (need);
+	    continue;
+	  }
+	break;
+      }
+
+    if (sc == S_DOESNT_EXIST || sc == S_SNAPSHOT_NOT_SATISFIED)
+      {
+	return NO_ERROR;
+      }
+    if (sc != S_SUCCESS)
+      {
+	return ER_FAILED;
+      }
+
+    if (heap_attrinfo_read_dbvalues (thread_p, &slot_oid, &recdes, &attr_info) != NO_ERROR)
+      {
+	return ER_FAILED;
+      }
+    DB_VALUE *v_blob = heap_attrinfo_access (backing_.handles ().graph_blob_attr, &attr_info);
+    if (v_blob == nullptr || DB_IS_NULL (v_blob)
+	|| (DB_VALUE_TYPE (v_blob) != DB_TYPE_VARBIT && DB_VALUE_TYPE (v_blob) != DB_TYPE_BIT))
+      {
+	return ER_FAILED;
+      }
+    int bit_len = 0;
+    const char *raw = db_get_bit (v_blob, &bit_len);
+    if (raw == nullptr || bit_len <= 0 || (bit_len % 8) != 0)
+      {
+	return ER_FAILED;
+      }
+    if (!AuxTableVectorStore::deserialize_node (reinterpret_cast<const uint8_t *> (raw),
+						static_cast<size_t> (bit_len / 8), out_node))
+      {
+	return ER_FAILED;
+      }
+    out_found = true;
+    return NO_ERROR;
+  }
+
+  int
+  DirectPageVectorStore::read_meta (cubthread::entry *thread_p, vector_index_meta &out_meta) noexcept
+  {
+    int err = backing_.read_meta (thread_p, out_meta);
+    if (err == NO_ERROR)
+      {
+	out_meta.storage_version = VECTOR_STORAGE_VER_DIRECT_PAGE;
+      }
+    return err;
+  }
+
+  int
+  DirectPageVectorStore::update_meta (cubthread::entry *thread_p, const vector_index_meta &meta) noexcept
+  {
+    vector_index_meta v2_meta = meta;
+    v2_meta.storage_version = VECTOR_STORAGE_VER_DIRECT_PAGE;
+    return backing_.update_meta (thread_p, v2_meta);
+  }
+
+  int
+  DirectPageVectorStore::allocate_node_id (cubthread::entry *thread_p, node_id_t &out_node_id) noexcept
+  {
+    return backing_.allocate_node_id (thread_p, out_node_id);
+  }
+
+  int
+  DirectPageVectorStore::read_node (cubthread::entry *thread_p, int16_t level, node_id_t id,
+				    hnsw_node_record &out_node, bool &out_found) noexcept
+  {
+    out_found = false;
+    try
+      {
+	ensure_slot_directory_warmed (thread_p);
+
+	const int64_t node_key = AuxTableVectorStore::pack_node_key (level, id);
+	OID slot_oid = OID_INITIALIZER;
+	if (lookup_slot_oid (node_key, slot_oid))
+	  {
+	    slot_dir_hits_.fetch_add (1, std::memory_order_relaxed);
+	    const auto &h = backing_.handles ();
+	    OID cls_mut = h.graph_cls_oid;
+	    HFID hfid_mut = h.graph_hfid;
+	    HEAP_SCANCACHE scan_cache;
+	    if (heap_scancache_start (thread_p, &scan_cache, &hfid_mut, &cls_mut, true,
+				      logtb_get_mvcc_snapshot (thread_p)) != NO_ERROR)
+	      {
+		return ER_FAILED;
+	      }
+	    ATTR_ID attrs[1] = { h.graph_blob_attr };
+	    HEAP_CACHE_ATTRINFO attr_info;
+	    if (heap_attrinfo_start (thread_p, &cls_mut, 1, attrs, &attr_info) != NO_ERROR)
+	      {
+		heap_scancache_end (thread_p, &scan_cache);
+		return ER_FAILED;
+	      }
+	    std::vector<char> rec_buf;
+	    int err = read_node_direct_by_oid (thread_p, slot_oid, scan_cache, attr_info,
+					       rec_buf, out_node, out_found);
+	    heap_attrinfo_end (thread_p, &attr_info);
+	    heap_scancache_end (thread_p, &scan_cache);
+	    if (err == NO_ERROR && out_found)
+	      {
+		return NO_ERROR;
+	      }
+	  }
+
+	/* Fallback on slot directory miss: resolve via backing PK index and populate slot directory. */
+	slot_dir_misses_.fetch_add (1, std::memory_order_relaxed);
+	const auto &h = backing_.handles ();
+	DB_VALUE key;
+	db_make_bigint (&key, node_key);
+	OID cls_oid = h.graph_cls_oid;
+	BTID pk_btid = h.graph_pk_btid;
+	OID found_oid = OID_INITIALIZER;
+	BTREE_SEARCH bres = xbtree_find_unique (thread_p, &pk_btid, S_SELECT, &key, &cls_oid, &found_oid, false);
+	if (bres == BTREE_KEY_FOUND && !OID_ISNULL (&found_oid))
+	  {
+	    record_slot_oid (node_key, found_oid);
+	  }
+	return backing_.read_node (thread_p, level, id, out_node, out_found);
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int
+  DirectPageVectorStore::read_nodes_batch (cubthread::entry *thread_p, int16_t level,
+					   const std::vector<node_id_t> &ids,
+					   std::vector<hnsw_node_record> &out_nodes) noexcept
+  {
+    out_nodes.clear ();
+    if (ids.empty ())
+      {
+	return NO_ERROR;
+      }
+    try
+      {
+	ensure_slot_directory_warmed (thread_p);
+
+	struct slot_fetch_item
+	{
+	  node_id_t id;
+	  OID oid;
+	};
+	std::vector<slot_fetch_item> direct_items;
+	std::vector<node_id_t> miss_ids;
+	direct_items.reserve (ids.size ());
+
+	{
+	  std::shared_lock<std::shared_mutex> lk (dir_mu_);
+	  for (node_id_t id : ids)
+	    {
+	      const int64_t nk = AuxTableVectorStore::pack_node_key (level, id);
+	      auto it = slot_dir_.find (nk);
+	      if (it != slot_dir_.end () && !OID_ISNULL (&it->second))
+		{
+		  direct_items.push_back ({ id, it->second });
+		}
+	      else
+		{
+		  miss_ids.push_back (id);
+		}
+	    }
+	}
+
+	if (!direct_items.empty ())
+	  {
+	    slot_dir_hits_.fetch_add (direct_items.size (), std::memory_order_relaxed);
+	    batch_page_sorts_.fetch_add (1, std::memory_order_relaxed);
+
+	    /* Sort by physical (volid, pageid, slotid) so co-located nodes share a single page pin! */
+	    std::sort (direct_items.begin (), direct_items.end (),
+		       [] (const slot_fetch_item &a, const slot_fetch_item &b)
+		       {
+			 if (a.oid.volid != b.oid.volid)
+			   {
+			     return a.oid.volid < b.oid.volid;
+			   }
+			 if (a.oid.pageid != b.oid.pageid)
+			   {
+			     return a.oid.pageid < b.oid.pageid;
+			   }
+			 return a.oid.slotid < b.oid.slotid;
+		       });
+
+	    const auto &h = backing_.handles ();
+	    OID cls_mut = h.graph_cls_oid;
+	    HFID hfid_mut = h.graph_hfid;
+	    HEAP_SCANCACHE scan_cache;
+	    if (heap_scancache_start (thread_p, &scan_cache, &hfid_mut, &cls_mut, true,
+				      logtb_get_mvcc_snapshot (thread_p)) != NO_ERROR)
+	      {
+		return ER_FAILED;
+	      }
+	    ATTR_ID attrs[1] = { h.graph_blob_attr };
+	    HEAP_CACHE_ATTRINFO attr_info;
+	    if (heap_attrinfo_start (thread_p, &cls_mut, 1, attrs, &attr_info) != NO_ERROR)
+	      {
+		heap_scancache_end (thread_p, &scan_cache);
+		return ER_FAILED;
+	      }
+
+	    std::vector<char> rec_buf (8192);
+	    out_nodes.reserve (ids.size ());
+	    for (const auto &it : direct_items)
+	      {
+		hnsw_node_record rec;
+		bool found = false;
+		int err = read_node_direct_by_oid (thread_p, it.oid, scan_cache, attr_info,
+						   rec_buf, rec, found);
+		if (err != NO_ERROR)
+		  {
+		    heap_attrinfo_end (thread_p, &attr_info);
+		    heap_scancache_end (thread_p, &scan_cache);
+		    return err;
+		  }
+		if (found)
+		  {
+		    out_nodes.push_back (std::move (rec));
+		  }
+		else
+		  {
+		    miss_ids.push_back (it.id);
+		  }
+	      }
+
+	    heap_attrinfo_end (thread_p, &attr_info);
+	    heap_scancache_end (thread_p, &scan_cache);
+	  }
+
+	for (node_id_t id : miss_ids)
+	  {
+	    hnsw_node_record rec;
+	    bool found = false;
+	    int err = read_node (thread_p, level, id, rec, found);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    if (found)
+	      {
+		out_nodes.push_back (std::move (rec));
+	      }
+	  }
+
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int
+  DirectPageVectorStore::upsert_node (cubthread::entry *thread_p, const hnsw_node_record &node) noexcept
+  {
+    OID slot_oid = OID_INITIALIZER;
+    int err = backing_.upsert_node_returning_oid (thread_p, node, slot_oid);
+    if (err == NO_ERROR && !OID_ISNULL (&slot_oid))
+      {
+	record_slot_oid (AuxTableVectorStore::pack_node_key (node.level, node.node_id), slot_oid);
+      }
+    return err;
+  }
+
+  int
+  DirectPageVectorStore::bulk_upsert_nodes (cubthread::entry *thread_p,
+					    const std::vector<hnsw_node_record> &nodes) noexcept
+  {
+    try
+      {
+	invalidate_slot_directory ();
+	int err = backing_.bulk_upsert_nodes (thread_p, nodes);
+	if (err == NO_ERROR)
+	  {
+	    /* Populate NodeSlotDirectory immediately in one sequential pass so first cold read is O(1). */
+	    ensure_slot_directory_warmed (thread_p);
+	  }
+	return err;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int
+  DirectPageVectorStore::find_node_by_row_oid (cubthread::entry *thread_p, const vec_oid &row_oid,
+					       node_id_t &out_node_id, int16_t &out_max_level,
+					       bool &out_found) noexcept
+  {
+    return backing_.find_node_by_row_oid (thread_p, row_oid, out_node_id, out_max_level, out_found);
+  }
+
+  int
+  DirectPageVectorStore::mark_deleted (cubthread::entry *thread_p, node_id_t node_id, int16_t max_level) noexcept
+  {
+    return backing_.mark_deleted (thread_p, node_id, max_level);
+  }
+
+  int
+  DirectPageVectorStore::acquire_write_lock (cubthread::entry *thread_p) noexcept
+  {
+    return backing_.acquire_write_lock (thread_p);
+  }
+
+  int
+  DirectPageVectorStore::scan_node_health (cubthread::entry *thread_p, int64_t &out_live_l0,
+					   int64_t &out_tombstone_l0, int64_t &out_upper_nodes) noexcept
+  {
+    return backing_.scan_node_health (thread_p, out_live_l0, out_tombstone_l0, out_upper_nodes);
+  }
+
+  bool
+  DirectPageVectorStore::get_direct_page_stats (direct_page_stats &out_stats) const noexcept
+  {
+    try
+      {
+	std::shared_lock<std::shared_mutex> lk (dir_mu_);
+	out_stats.slot_dir_entries = static_cast<uint64_t> (slot_dir_.size ());
+      }
+    catch (...)
+      {
+	out_stats.slot_dir_entries = 0;
+      }
+    out_stats.slot_dir_hits = slot_dir_hits_.load (std::memory_order_relaxed);
+    out_stats.slot_dir_misses = slot_dir_misses_.load (std::memory_order_relaxed);
+    out_stats.batch_page_sorts = batch_page_sorts_.load (std::memory_order_relaxed);
+    return true;
+  }
+
+} /* namespace cubvector */

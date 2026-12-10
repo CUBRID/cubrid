@@ -30,11 +30,18 @@ VECTOR_CUBRID=/home/pdy/github/install_cubrid_vector_release \
   bash "$SCRIPT_DIR/run_phase3_e2e.sh"
 
 echo ""
-echo ">>> [5/5] Phase 3 FP16, ALTER VECTOR INDEX REBUILD/COMPACT & VEC_INDEX_STATS (OptDebug)"
+echo ">>> [5/6] Phase 3 FP16, ALTER VECTOR INDEX REBUILD/COMPACT & VEC_INDEX_STATS (OptDebug)"
 VECTOR_CUBRID=/home/pdy/github/install_cubrid_vector_optdebug \
   bash "$SCRIPT_DIR/run_phase3_e2e.sh"
 
 echo ""
+echo ">>> [6/6] Phase 3 DirectPageVectorStore (v2) + PQ8 + Cold Restart (RelWithDebInfo + OptDebug)"
+VECTOR_CUBRID=/home/pdy/github/install_cubrid_vector_release \
+  bash "$SCRIPT_DIR/run_phase3_v2_pq8.sh"
+VECTOR_CUBRID=/home/pdy/github/install_cubrid_vector_optdebug \
+  bash "$SCRIPT_DIR/run_phase3_v2_pq8.sh"
+
+echo ""
 echo "========================================================================"
-echo "  ALL 5 MASTER VECTOR REGRESSION SUITES PASSED (0 ERRORS, 0 ASSERTS)"
+echo "  ALL 6 MASTER VECTOR REGRESSION SUITES PASSED (0 ERRORS, 0 ASSERTS)"
 echo "========================================================================"

@@ -22,6 +22,7 @@ g++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror -DSA_MODE $INC_FLAGS \
   "$SCRIPT_DIR/test_vector_stress_64t.cpp" \
   "$REPO_ROOT/src/base/vector_type.cpp" \
   "$REPO_ROOT/src/base/vector_simd.cpp" \
+  "$REPO_ROOT/src/storage/vector/vector_pq.cpp" \
   "$REPO_ROOT/src/storage/vector/vector_graph_cache.cpp" \
   "$REPO_ROOT/src/storage/vector/hnsw_engine.cpp" \
   /tmp/wp09_stress_build/avx2.o /tmp/wp09_stress_build/avx512.o \

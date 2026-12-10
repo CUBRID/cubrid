@@ -356,6 +356,37 @@ int main ()
   run_quant_bench ("FP32", elem_type::FP32, items, queries, gt, D);
   run_quant_bench ("FP16", elem_type::FP16, items, queries, gt, D);
   run_quant_bench ("INT8", elem_type::INT8, items, queries, gt, D);
-  std::printf ("=== ALL PHASE 3 FP16 UNIT & 3-WAY BENCHMARK TESTS PASSED ===\n");
+  run_quant_bench ("PQ8",  elem_type::PQ8,  items, queries, gt, D);
+
+  /* Verify PQ8 codebook serialization & 64x compression on 1536D */
+  {
+    std::vector<std::vector<float>> hi_vecs (64, std::vector<float> (1536));
+    std::vector<const float *> ptrs;
+    for (auto &v : hi_vecs)
+      {
+	double n2 = 0.0;
+	for (float &x : v) { x = nd (rng); n2 += x * x; }
+	float inv = static_cast<float> (1.0 / std::sqrt (n2));
+	for (float &x : v) { x *= inv; }
+	ptrs.push_back (v.data ());
+      }
+    PqCodebook cb;
+    assert (cb.train (ptrs, 1536, distance_metric::COSINE, 4));
+    assert (cb.m_sub () == 96);
+    assert (cb.code_byte_size () == 96); /* 6144B -> 96B = 64.0x compression! */
+    std::vector<uint8_t> ser;
+    cb.serialize (ser);
+    PqCodebook cb2;
+    assert (cb2.deserialize (ser.data (), ser.size ()));
+    assert (cb2.dim () == 1536 && cb2.m_sub () == 96 && cb2.k_sub () == cb.k_sub ());
+    std::vector<uint8_t> c1 (96), c2 (96);
+    cb.encode (hi_vecs[0].data (), c1.data ());
+    cb2.encode (hi_vecs[0].data (), c2.data ());
+    assert (c1 == c2);
+    std::printf ("  OK: PQ8 1536D codebook verified (m_sub=%u, %zuB/vec, %.1fx compression, ser=%zu bytes).\n",
+		 static_cast<unsigned> (cb.m_sub ()), cb.code_byte_size (), cb.compression_ratio (), ser.size ());
+  }
+
+  std::printf ("=== ALL PHASE 3 FP16 & PQ8 4-WAY BENCHMARK TESTS PASSED ===\n");
   return 0;
 }

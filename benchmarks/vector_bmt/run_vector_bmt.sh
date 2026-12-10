@@ -22,6 +22,7 @@ g++ -std=c++17 -O3 -pthread -DSA_MODE $INC_FLAGS \
   "$SCRIPT_DIR/bmt_hnsw_core.cpp" \
   "$REPO_ROOT/src/base/vector_type.cpp" \
   "$REPO_ROOT/src/base/vector_simd.cpp" \
+  "$REPO_ROOT/src/storage/vector/vector_pq.cpp" \
   "$REPO_ROOT/src/storage/vector/vector_graph_cache.cpp" \
   "$REPO_ROOT/src/storage/vector/hnsw_engine.cpp" \
   /tmp/vector_bmt_build/avx2.o /tmp/vector_bmt_build/avx512.o \

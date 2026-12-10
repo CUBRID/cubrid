@@ -20336,6 +20336,16 @@ vector_index_option
 			  }
 			$$ = opt;
 		}}
+	| STORAGE '=' char_string_literal
+		{{
+			PT_NODE *opt = parser_new_node (this_parser, PT_NAME);
+			if (opt)
+			  {
+			    opt->info.name.original = "storage";
+			    opt->info.name.resolved = $3 ? (const char *) $3->info.value.data_value.str->bytes : NULL;
+			  }
+			$$ = opt;
+		}}
 	| IdName '=' UNSIGNED_INTEGER
 		{{
 			PT_NODE *opt = parser_new_node (this_parser, PT_NAME);

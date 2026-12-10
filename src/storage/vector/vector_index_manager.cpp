@@ -24,6 +24,7 @@
 #include "vector_index_manager.hpp"
 
 #include "aux_table_vector_store.hpp"
+#include "direct_page_vector_store.hpp"
 #include "dbtype.h"
 #include "error_code.h"
 #include "error_manager.h"
@@ -210,10 +211,13 @@ namespace cubvector
     by_id_[handle->index_id] = handle;
     by_name_[handle->index_name] = handle;
 
-    if (handle->store != nullptr)
+    if (!OID_ISNULL (&handle->meta_cls_oid))
       {
-	aux_oid_to_index_id_[pack_oid (handle->store->handles ().meta_cls_oid)] = handle->index_id;
-	aux_oid_to_index_id_[pack_oid (handle->store->handles ().graph_cls_oid)] = handle->index_id;
+	aux_oid_to_index_id_[pack_oid (handle->meta_cls_oid)] = handle->index_id;
+      }
+    if (!OID_ISNULL (&handle->graph_cls_oid))
+      {
+	aux_oid_to_index_id_[pack_oid (handle->graph_cls_oid)] = handle->index_id;
       }
     has_any_index_.store (true, std::memory_order_release);
   }
@@ -343,7 +347,11 @@ namespace cubvector
 	    h->metric = static_cast<distance_metric> (dbval_to_int64 (heap_attrinfo_access (col_ids[9], &attr_info)));
 	    h->m = static_cast<uint16_t> (dbval_to_int64 (heap_attrinfo_access (col_ids[10], &attr_info), 16));
 	    h->ef_construction = static_cast<uint16_t> (dbval_to_int64 (heap_attrinfo_access (col_ids[11], &attr_info), 64));
-	    h->quantization = static_cast<uint8_t> (dbval_to_int64 (heap_attrinfo_access (col_ids[12], &attr_info)));
+	    const int packed_q = static_cast<int> (dbval_to_int64 (heap_attrinfo_access (col_ids[12], &attr_info)));
+	    h->quantization = static_cast<uint8_t> (packed_q & 0xFF);
+	    const uint8_t sv = static_cast<uint8_t> ((packed_q >> 8) & 0xFF);
+	    h->storage_version = (sv == VECTOR_STORAGE_VER_DIRECT_PAGE)
+				 ? VECTOR_STORAGE_VER_DIRECT_PAGE : VECTOR_STORAGE_VER_AUX_TABLE;
 	    h->meta_table = dbval_to_string (heap_attrinfo_access (col_ids[13], &attr_info));
 	    h->graph_table = dbval_to_string (heap_attrinfo_access (col_ids[14], &attr_info));
 
@@ -354,7 +362,16 @@ namespace cubvector
 		continue;
 	      }
 
-	    h->store = std::make_unique<AuxTableVectorStore> (aux);
+	    COPY_OID (&h->meta_cls_oid, &aux.meta_cls_oid);
+	    COPY_OID (&h->graph_cls_oid, &aux.graph_cls_oid);
+	    if (h->storage_version == VECTOR_STORAGE_VER_DIRECT_PAGE)
+	      {
+		h->store = std::make_unique<DirectPageVectorStore> (aux);
+	      }
+	    else
+	      {
+		h->store = std::make_unique<AuxTableVectorStore> (aux);
+	      }
 
 	    std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
 	    register_handle_locked (std::move (h));
@@ -372,7 +389,7 @@ namespace cubvector
   int
   VectorIndexManager::build_index (cubthread::entry *thread_p, const OID &class_oid, ATTR_ID attr_id,
 				   uint16_t dim, distance_metric metric, uint16_t m, uint16_t ef_construction,
-				   uint8_t quantization, uint64_t index_id, const char *index_name,
+				   int quantization_packed, uint64_t index_id, const char *index_name,
 				   const char *meta_table, const char *graph_table) noexcept
   {
     try
@@ -387,19 +404,34 @@ namespace cubvector
 	    return ER_VECTOR_INVALID_VALUE;
 	  }
 
+	const uint8_t quantization = static_cast<uint8_t> (quantization_packed & 0xFF);
+	const uint8_t sv_raw = static_cast<uint8_t> ((quantization_packed >> 8) & 0xFF);
+	const uint8_t storage_version = (sv_raw == VECTOR_STORAGE_VER_DIRECT_PAGE)
+					? VECTOR_STORAGE_VER_DIRECT_PAGE : VECTOR_STORAGE_VER_AUX_TABLE;
+
 	auto handle = std::make_shared<VectorIndexHandle> ();
 	handle->index_id = index_id;
 	handle->index_name = index_name ? index_name : "";
 	handle->meta_table = meta_table ? meta_table : "";
 	handle->graph_table = graph_table ? graph_table : "";
 	handle->class_oid = class_oid;
+	COPY_OID (&handle->meta_cls_oid, &aux.meta_cls_oid);
+	COPY_OID (&handle->graph_cls_oid, &aux.graph_cls_oid);
 	handle->attr_id = attr_id;
 	handle->dim = dim;
 	handle->metric = metric;
 	handle->m = (m >= 4 && m <= 64) ? m : 16;
 	handle->ef_construction = (ef_construction >= 16) ? ef_construction : 64;
 	handle->quantization = quantization;
-	handle->store = std::make_unique<AuxTableVectorStore> (aux);
+	handle->storage_version = storage_version;
+	if (storage_version == VECTOR_STORAGE_VER_DIRECT_PAGE)
+	  {
+	    handle->store = std::make_unique<DirectPageVectorStore> (aux);
+	  }
+	else
+	  {
+	    handle->store = std::make_unique<AuxTableVectorStore> (aux);
+	  }
 
 	/* Scan parent table heap to collect all visible non-NULL vectors. */
 	HFID parent_hfid = HFID_INITIALIZER;
@@ -490,7 +522,7 @@ namespace cubvector
 	meta.m = handle->m;
 	meta.ef_construction = handle->ef_construction;
 	meta.quantization = handle->quantization;
-	meta.storage_version = VECTOR_STORAGE_VER_AUX_TABLE;
+	meta.storage_version = handle->storage_version;
 	meta.version_epoch = 1;
 
 	const int num_threads = (rows.size () >= 1000) ? 4 : 1;
@@ -577,10 +609,13 @@ namespace cubvector
 		    by_class_.erase (cit);
 		  }
 	      }
-	    if (target->store != nullptr)
+	    if (!OID_ISNULL (&target->meta_cls_oid))
 	      {
-		aux_oid_to_index_id_.erase (pack_oid (target->store->handles ().meta_cls_oid));
-		aux_oid_to_index_id_.erase (pack_oid (target->store->handles ().graph_cls_oid));
+		aux_oid_to_index_id_.erase (pack_oid (target->meta_cls_oid));
+	      }
+	    if (!OID_ISNULL (&target->graph_cls_oid))
+	      {
+		aux_oid_to_index_id_.erase (pack_oid (target->graph_cls_oid));
 	      }
 	    has_any_index_.store (!by_id_.empty (), std::memory_order_release);
 	  }
@@ -683,6 +718,10 @@ namespace cubvector
       {
 	return "INT8";
       }
+    if (q == static_cast<uint8_t> (elem_type::PQ8))
+      {
+	return "PQ8";
+      }
     return "UNKNOWN";
   }
 
@@ -778,14 +817,24 @@ namespace cubvector
 				  : 0.0;
 	const bool recommend_rebuild = (tomb_ratio >= 0.25 && tomb_l0 >= 10);
 
+	IVectorIndexStore::direct_page_stats dp_stats;
+	const bool has_dp = handle->store->get_direct_page_stats (dp_stats);
+	const uint16_t pq_sub = (meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ())
+				? meta.pq_codebook->m_sub () : 0;
+	const double pq_ratio = (meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ())
+				? meta.pq_codebook->compression_ratio () : 0.0;
+
 	std::snprintf (buf, sizeof (buf),
 		       "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
 		       "\"dim\":%u,\"metric\":\"%s\",\"quantization\":\"%s\","
-		       "\"storage_version\":%u,\"m\":%u,\"ef_construction\":%u,"
+		       "\"storage_version\":%u,\"storage_backend\":\"%s\",\"m\":%u,\"ef_construction\":%u,"
 		       "\"entry_node_id\":%lld,\"max_level\":%d,\"next_node_id\":%lld,"
 		       "\"version_epoch\":%llu,"
 		       "\"live_nodes\":%lld,\"tombstone_nodes\":%lld,\"upper_level_nodes\":%lld,"
 		       "\"tombstone_ratio\":%.4f,\"recommend_rebuild\":%s,"
+		       "\"pq_subspaces\":%u,\"pq_compression_ratio\":%.2f,"
+		       "\"slot_dir_entries\":%llu,\"slot_dir_hits\":%llu,\"slot_dir_misses\":%llu,"
+		       "\"batch_page_sorts\":%llu,"
 		       "\"simd_isa\":\"%s\","
 		       "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
 		       "\"cache_hits\":%llu,\"cache_misses\":%llu,"
@@ -795,7 +844,8 @@ namespace cubvector
 		       static_cast<unsigned> (handle->dim),
 		       metric_to_str (handle->metric),
 		       quant_to_str (handle->quantization),
-		       static_cast<unsigned> (meta.storage_version),
+		       static_cast<unsigned> (handle->store->storage_version ()),
+		       handle->store->storage_backend_name (),
 		       static_cast<unsigned> (handle->m),
 		       static_cast<unsigned> (handle->ef_construction),
 		       static_cast<long long> (meta.entry_node_id),
@@ -807,6 +857,12 @@ namespace cubvector
 		       static_cast<long long> (upper_nodes),
 		       tomb_ratio,
 		       recommend_rebuild ? "true" : "false",
+		       static_cast<unsigned> (pq_sub),
+		       pq_ratio,
+		       static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_entries : 0),
+		       static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_hits : 0),
+		       static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_misses : 0),
+		       static_cast<unsigned long long> (has_dp ? dp_stats.batch_page_sorts : 0),
 		       isa,
 		       cs.used_bytes, cache_max,
 		       static_cast<unsigned long long> (cs.hits),
@@ -1323,7 +1379,7 @@ xvector_index_build (cubthread::entry *thread_p, const OID *class_oid, int attr_
   return mgr->build_index (thread_p, *class_oid, static_cast<ATTR_ID> (attr_id),
 			   static_cast<uint16_t> (dim), static_cast<cubvector::distance_metric> (metric),
 			   static_cast<uint16_t> (m), static_cast<uint16_t> (ef_construction),
-			   static_cast<uint8_t> (quantization), index_id, index_name, meta_table, graph_table);
+			   quantization, index_id, index_name, meta_table, graph_table);
 }
 
 int

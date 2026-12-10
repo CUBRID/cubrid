@@ -98,15 +98,29 @@ namespace cubvector
     int find_node_by_row_oid (cubthread::entry *thread_p, const vec_oid &row_oid,
 			      node_id_t &out_node_id, int16_t &out_max_level,
 			      bool &out_found) noexcept override;
+    uint8_t storage_version () const noexcept override
+    {
+      return VECTOR_STORAGE_VER_AUX_TABLE;
+    }
+
+    const char *storage_backend_name () const noexcept override
+    {
+      return "AUX_TABLE";
+    }
+
     int mark_deleted (cubthread::entry *thread_p, node_id_t node_id, int16_t max_level) noexcept override;
 
     /* Acquire canonical per-index writer X_LOCK on meta row (id=1) before mutating graph rows.
      * Readers use MVCC/VectorGraphCache and never block; concurrent writers serialize deadlock-free. */
-    int acquire_write_lock (cubthread::entry *thread_p) noexcept;
+    int acquire_write_lock (cubthread::entry *thread_p) noexcept override;
 
     /* Lightweight MVCC scan of graph auxiliary table to count live/tombstone/upper-level nodes. */
     int scan_node_health (cubthread::entry *thread_p, int64_t &out_live_l0,
-			  int64_t &out_tombstone_l0, int64_t &out_upper_nodes) noexcept;
+			  int64_t &out_tombstone_l0, int64_t &out_upper_nodes) noexcept override;
+
+    /* Upsert a node and return its physical heap OID (used by DirectPageVectorStore v2). */
+    int upsert_node_returning_oid (cubthread::entry *thread_p, const hnsw_node_record &node,
+				   OID &out_slot_oid) noexcept;
 
     /* Helper for resolving auxiliary table OID/HFID/BTID handles by table name on the server. */
     static int resolve_handles (cubthread::entry *thread_p, uint64_t index_id,
@@ -132,7 +146,8 @@ namespace cubvector
     std::atomic<bool> next_node_id_inited_{false};
 
     int upsert_graph_row_internal (cubthread::entry *thread_p, const hnsw_node_record &node,
-				   int16_t max_level_hint, bool clear_row_oid) noexcept;
+				   int16_t max_level_hint, bool clear_row_oid,
+				   OID *out_slot_oid = nullptr) noexcept;
   };
 
   /* Thread-local reentrancy guard so writes into __cub_vec_* auxiliary tables never recurse into user DML hooks. */
