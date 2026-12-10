@@ -115,6 +115,11 @@
 #define STATDUMP_BUF_SIZE (2 * 16 * 1024)
 #define QUERY_INFO_BUF_SIZE (2048 + STATDUMP_BUF_SIZE)
 
+/* The dump requests carry the size of the chunks the server sends back. Our clients ask for
+ * PLAN_DUMP_STREAM_CHUNK_SIZE (64KB); refuse a size no client of ours sends before allocating it. */
+#define NET_DUMP_BUFFER_SIZE_MAX (1024 * 1024)
+#define NET_DUMP_BUFFER_SIZE_IS_VALID(size) ((size) > 0 && (size) <= NET_DUMP_BUFFER_SIZE_MAX)
+
 #define NET_DEFER_END_QUERIES_MAX 10
 
 /* Query execution with commit. */
@@ -2988,6 +2993,13 @@ slogpb_dump_stat (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
 
   (void) or_unpack_int (request, &buffer_size);
 
+  if (!NET_DUMP_BUFFER_SIZE_IS_VALID (buffer_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
   buffer = (char *) db_private_alloc (NULL, buffer_size);
   if (buffer == NULL)
     {
@@ -3029,13 +3041,14 @@ slogpb_dump_stat (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
 	}
 
       file_size -= send_size;
+      memset (buffer, 0, send_size);
       if (fread (buffer, 1, send_size, outfp) == 0)
 	{
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  /*
 	   * Continue sending the stuff that was prmoised to client. In this case
-	   * junk (i.e., whatever it is in the buffers) is sent.
+	   * zeros are sent; the buffer is cleared before each read.
 	   */
 	}
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, send_size);
@@ -3313,6 +3326,13 @@ sacl_dump (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 
   (void) or_unpack_int (request, &buffer_size);
 
+  if (!NET_DUMP_BUFFER_SIZE_IS_VALID (buffer_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
   buffer = (char *) db_private_alloc (thread_p, buffer_size);
   if (buffer == NULL)
     {
@@ -3353,13 +3373,14 @@ sacl_dump (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 	}
 
       file_size -= send_size;
+      memset (buffer, 0, send_size);
       if (fread (buffer, 1, send_size, outfp) == 0)
 	{
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  /*
 	   * Continue sending the stuff that was prmoised to client. In this case
-	   * junk (i.e., whatever it is in the buffers) is sent.
+	   * zeros are sent; the buffer is cleared before each read.
 	   */
 	}
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, send_size);
@@ -3393,6 +3414,13 @@ slock_dump (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 
   ptr = or_unpack_int (request, &buffer_size);
   ptr = or_unpack_int (ptr, &is_contention);
+
+  if (!NET_DUMP_BUFFER_SIZE_IS_VALID (buffer_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
 
   buffer = (char *) db_private_alloc (thread_p, buffer_size);
   if (buffer == NULL)
@@ -3435,13 +3463,14 @@ slock_dump (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 	}
 
       file_size -= send_size;
+      memset (buffer, 0, send_size);
       if (fread (buffer, 1, send_size, outfp) == 0)
 	{
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  /*
 	   * Continue sending the stuff that was prmoised to client. In this case
-	   * junk (i.e., whatever it is in the buffers) is sent.
+	   * zeros are sent; the buffer is cleared before each read.
 	   */
 	}
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, send_size, TIMEOUT_INFINITE);
@@ -7632,6 +7661,13 @@ sqmgr_dump_query_plans (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 
   (void) or_unpack_int (request, &buffer_size);
 
+  if (!NET_DUMP_BUFFER_SIZE_IS_VALID (buffer_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
   buffer = (char *) db_private_alloc (thread_p, buffer_size);
   if (buffer == NULL)
     {
@@ -7673,13 +7709,14 @@ sqmgr_dump_query_plans (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 	}
 
       file_size -= send_size;
+      memset (buffer, 0, send_size);
       if (fread (buffer, 1, send_size, outfp) == 0)
 	{
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  /*
 	   * Continue sending the stuff that was prmoised to client. In this case
-	   * junk (i.e., whatever it is in the buffers) is sent.
+	   * zeros are sent; the buffer is cleared before each read.
 	   */
 	}
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, send_size);
@@ -7711,6 +7748,13 @@ sqmgr_dump_query_cache (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
   (void) or_unpack_int (request, &buffer_size);
+
+  if (!NET_DUMP_BUFFER_SIZE_IS_VALID (buffer_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
 
   buffer = (char *) db_private_alloc (thread_p, buffer_size);
   if (buffer == NULL)
@@ -7753,13 +7797,14 @@ sqmgr_dump_query_cache (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 	}
 
       file_size -= send_size;
+      memset (buffer, 0, send_size);
       if (fread (buffer, 1, send_size, outfp) == 0)
 	{
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  /*
 	   * Continue sending the stuff that was prmoised to client. In this case
-	   * junk (i.e., whatever it is in the buffers) is sent.
+	   * zeros are sent; the buffer is cleared before each read.
 	   */
 	}
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, send_size);
@@ -8754,6 +8799,13 @@ sthread_dump_cs_stat (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
 
   (void) or_unpack_int (request, &buffer_size);
 
+  if (!NET_DUMP_BUFFER_SIZE_IS_VALID (buffer_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
   buffer = (char *) db_private_alloc (NULL, buffer_size);
   if (buffer == NULL)
     {
@@ -8796,13 +8848,14 @@ sthread_dump_cs_stat (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
 	}
 
       file_size -= send_size;
+      memset (buffer, 0, send_size);
       if (fread (buffer, 1, send_size, outfp) == 0)
 	{
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  /*
 	   * Continue sending the stuff that was prmoised to client. In this case
-	   * junk (i.e., whatever it is in the buffers) is sent.
+	   * zeros are sent; the buffer is cleared before each read.
 	   */
 	}
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, send_size);
@@ -8907,6 +8960,13 @@ slogtb_dump_trantable (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 
   (void) or_unpack_int (request, &buffer_size);
 
+  if (!NET_DUMP_BUFFER_SIZE_IS_VALID (buffer_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
   buffer = (char *) db_private_alloc (thread_p, buffer_size);
   if (buffer == NULL)
     {
@@ -8948,13 +9008,14 @@ slogtb_dump_trantable (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 	}
 
       file_size -= send_size;
+      memset (buffer, 0, send_size);
       if (fread (buffer, 1, send_size, outfp) == 0)
 	{
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  /*
 	   * Continue sending the stuff that was prmoised to client. In this case
-	   * junk (i.e., whatever it is in the buffers) is sent.
+	   * zeros are sent; the buffer is cleared before each read.
 	   */
 	}
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, send_size);
@@ -9661,6 +9722,13 @@ sprm_server_dump_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char *req
   ptr = or_unpack_int (ptr, &of_cond);
   ptr = or_unpack_int (ptr, &old_style);
 
+  if (!NET_DUMP_BUFFER_SIZE_IS_VALID (buffer_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
   buffer = (char *) db_private_alloc (thread_p, buffer_size);
   if (buffer == NULL)
     {
@@ -9703,13 +9771,14 @@ sprm_server_dump_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char *req
 	}
 
       file_size -= send_size;
+      memset (buffer, 0, send_size);
       if (fread (buffer, 1, send_size, outfp) == 0)
 	{
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  /*
 	   * Continue sending the stuff that was prmoised to client. In this case
-	   * junk (i.e., whatever it is in the buffers) is sent.
+	   * zeros are sent; the buffer is cleared before each read.
 	   */
 	}
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, send_size);
@@ -11517,6 +11586,13 @@ svacuum_dump (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
 
   (void) or_unpack_int (request, &buffer_size);
 
+  if (!NET_DUMP_BUFFER_SIZE_IS_VALID (buffer_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
   buffer = (char *) db_private_alloc (thread_p, buffer_size);
   if (buffer == NULL)
     {
@@ -11558,13 +11634,14 @@ svacuum_dump (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
 	}
 
       file_size -= send_size;
+      memset (buffer, 0, send_size);
       if (fread (buffer, 1, send_size, outfp) == 0)
 	{
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  /*
 	   * Continue sending the stuff that was prmoised to client. In this case
-	   * junk (i.e., whatever it is in the buffers) is sent.
+	   * zeros are sent; the buffer is cleared before each read.
 	   */
 	}
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, send_size);
@@ -14765,6 +14842,13 @@ sfile_tracker_dump_file_list (THREAD_ENTRY *thread_p, unsigned int rid, char *re
   ptr = or_unpack_int (request, &buffer_size);
   ptr = or_unpack_int (ptr, &invalid_only);
 
+  if (!NET_DUMP_BUFFER_SIZE_IS_VALID (buffer_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
   buffer = (char *) db_private_alloc (thread_p, buffer_size);
   if (buffer == NULL)
     {
@@ -14804,13 +14888,14 @@ sfile_tracker_dump_file_list (THREAD_ENTRY *thread_p, unsigned int rid, char *re
 	}
 
       file_size -= send_size;
+      memset (buffer, 0, send_size);
       if (fread (buffer, 1, send_size, outfp) == 0)
 	{
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  /*
 	   * Continue sending the stuff that was prmoised to client. In this case
-	   * junk (i.e., whatever it is in the buffers) is sent.
+	   * zeros are sent; the buffer is cleared before each read.
 	   */
 	}
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, send_size);
