@@ -16612,7 +16612,9 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
       return S_ERROR;
     }
 
-  /* A reused stub names a chain of this class's OOS file, so finalization must keep the record in this class. */
+  /* Record attr_info's class for the reused stubs. If the record goes to that class, they name chains of its OOS
+   * file. If it goes to another class, such as another partition, or attr_info is a partitioned table's root (ODKU),
+   * which owns no OOS file, finalization writes the values to the destination's OOS file instead. */
   if (reuse_oos_stubs && pending != nullptr && old_recdes != NULL && old_recdes->data != NULL
       && heap_attrinfo_plan_reused_oos_stubs (attr_info, old_recdes, &oos_plan))
     {
@@ -20499,10 +20501,10 @@ heap_chnguess_get (THREAD_ENTRY * thread_p, const OID * oid, int tran_index)
       return NULL_CHN;
     }
 
-  if (heap_Guesschn != NULL)
+  assert (tran_index < logtb_get_number_of_total_tran_indices ());
+  /* an index beyond the bitmap misses; see heap_chnguess_put () */
+  if (heap_Guesschn != NULL && tran_index < heap_Guesschn->num_clients)
     {
-      assert (heap_Guesschn->num_clients > tran_index);
-
       /*
        * Do we have this entry in hash table, if we do then check corresponding
        * bit for given client transaction index.
@@ -20544,12 +20546,20 @@ heap_chnguess_put (THREAD_ENTRY * thread_p, const OID * oid, int tran_index, int
       return NULL_CHN;
     }
 
-  if (csect_enter (thread_p, CSECT_HEAP_CHNGUESS, INF_WAIT) != NO_ERROR)
+  /* The bitmap is as wide as the transaction table when the cache was made. Recovery can grow the table past it
+   * (in-doubt 2PC branches, logtb_expand_trantable ()), and the cache does not follow, so an index beyond it is not
+   * cached: the guess is only a hint, and a miss makes the client fetch the object. num_clients does not change
+   * once the cache is made. */
+  assert (tran_index < logtb_get_number_of_total_tran_indices ());
+  if (tran_index >= heap_Guesschn->num_clients)
     {
       return NULL_CHN;
     }
 
-  assert (heap_Guesschn->num_clients > tran_index);
+  if (csect_enter (thread_p, CSECT_HEAP_CHNGUESS, INF_WAIT) != NO_ERROR)
+    {
+      return NULL_CHN;
+    }
 
   /*
    * Is the entry already in the chnguess hash table ?
@@ -20646,7 +20656,9 @@ heap_chnguess_clear (THREAD_ENTRY * thread_p, int tran_index)
       return;
     }
 
-  if (heap_Guesschn != NULL)
+  assert (tran_index < logtb_get_number_of_total_tran_indices ());
+  /* an index beyond the bitmap has nothing cached; see heap_chnguess_put () */
+  if (heap_Guesschn != NULL && tran_index < heap_Guesschn->num_clients)
     {
       for (i = 0; i < heap_Guesschn->num_entries; i++)
 	{
