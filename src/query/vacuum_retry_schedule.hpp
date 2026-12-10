@@ -80,12 +80,12 @@ class vacuum_retry_schedule
       catch (const std::bad_alloc &)
 	{
 	  /* Only a block without a state gets here. Wait FIRST_WAIT before the earliest such block runs again, as
-	   * without a schedule. */
+	   * without a schedule. A later such block does not push back that wait. */
 	  if (m_untracked_blockid == NULL_BLOCKID || blockid < m_untracked_blockid)
 	    {
 	      m_untracked_blockid = blockid;
+	      m_untracked_next_run = now + FIRST_WAIT;
 	    }
-	  m_untracked_next_run = now + FIRST_WAIT;
 	  return { 1, FIRST_WAIT, true };
 	}
     }

@@ -300,6 +300,22 @@ TEST (OosVacuumRetrySchedule, BlockWithoutMemoryForItsStateRunsAgainAfterOneSeco
   EXPECT_TRUE (retries.empty ());
 }
 
+/* A later block that finds no memory for its state does not push back the wait of the earliest such block. */
+TEST (OosVacuumRetrySchedule, LaterBlockWithoutMemoryKeepsTheWaitOfTheEarliest)
+{
+  schedule retries;
+  schedule::clock::time_point now {};
+  int tried = 0;
+  retries.on_started (BLOCK);
+  (void) interrupted_without_memory (retries, BLOCK, now, tried);
+  retries.on_started (LATER_BLOCK);
+  (void) interrupted_without_memory (retries, LATER_BLOCK, now + milliseconds (900), tried);
+
+  EXPECT_FALSE (retries.is_due (BLOCK, now + milliseconds (999)));
+  EXPECT_TRUE (retries.is_due (BLOCK, now + seconds (1))) << "the later block pushed back the wait";
+  EXPECT_EQ (retries.first_due (now + seconds (1)), BLOCK);
+}
+
 int
 main (int argc, char **argv)
 {
