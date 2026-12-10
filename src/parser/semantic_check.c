@@ -11237,10 +11237,12 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
  *      (2) inner columns may not be referenced outside the join's own ON predicate.
  *   return:  none
  *   parser(in): the parser context
- *   stmt(in): a select, update or delete statement
+ *   stmt(in): a select, update, delete or insert statement
  *
  * Note: an UPDATE or DELETE is turned into a SELECT by pt_to_upd_del_query () only when its XASL is built,
- *       after the semantic check, so the rules are checked on the statement itself.
+ *       after the semantic check, so the rules are checked on the statement itself. Of an INSERT, only the ON
+ *       DUPLICATE KEY UPDATE is checked: pt_bind_names () binds it in the scope of the SELECT's FROM, and the
+ *       SELECT is checked on its own.
  */
 static void
 pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
@@ -11288,6 +11290,16 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
       target_cnt = 1;
       break;
 
+    case PT_INSERT:
+      if (!PT_IS_SELECT (stmt->info.insert.value_clauses->info.node_list.list))
+	{
+	  return;
+	}
+      from = stmt->info.insert.value_clauses->info.node_list.list->info.query.q.select.from;
+      targets[0] = stmt->info.insert.odku_assignments;
+      target_cnt = 1;
+      break;
+
     default:
       return;
     }
@@ -11323,9 +11335,11 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  }
 
 	/* require a direct 2-node inner<->local-outer join conjunct (the only shape the optimizer freeze
-	 * models); reject nested-subquery-only and n>=3-table-only outer refs. */
-	if (spec->info.spec.on_cond == NULL || !info.found_outer
-	    || !pt_semi_anti_has_direct_join_conjunct (parser, spec->info.spec.on_cond, spec->info.spec.id, from))
+	 * models); reject nested-subquery-only and n>=3-table-only outer refs. The SELECT of an INSERT passed this
+	 * before constant folding, which may since have reduced the ON to a constant. */
+	if (stmt->node_type != PT_INSERT
+	    && (spec->info.spec.on_cond == NULL || !info.found_outer
+		|| !pt_semi_anti_has_direct_join_conjunct (parser, spec->info.spec.on_cond, spec->info.spec.id, from)))
 	  {
 	    PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SEMI_ANTI_JOIN_NEEDS_OUTER_PRED);
 	    continue;
@@ -11720,6 +11734,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	    {
 	      break;
 	    }
+
+	  /* inner columns of a SEMI / ANTI JOIN in the SELECT may not be assigned from */
+	  pt_check_semi_anti_join (parser, node);
 	}
       /* semantic check value clause for SELECT and INSERT subclauses */
       if (node)
