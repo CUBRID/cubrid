@@ -11232,34 +11232,12 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
 }
 
 /*
- * pt_semi_anti_column_pre () - walk helper: find a column or a nested query under a node.
- */
-static PT_NODE *
-pt_semi_anti_column_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  bool *found = (bool *) arg;
-
-  if ((node->node_type == PT_NAME && node->info.name.spec_id != 0) || PT_IS_QUERY_NODE_TYPE (node->node_type))
-    {
-      *found = true;
-      *continue_walk = PT_STOP_WALK;
-    }
-
-  return node;
-}
-
-/*
  * pt_semi_anti_do_not_fold_pre () - walk helper: set the do_not_fold flag of each expression of an ON condition
- *      that reads a column to *arg (1 or 0). Constant folding leaves a flagged expression as it is, while an
- *      expression without a column still folds. A nested query is folded as a query of its own.
+ *      that is not a constant to *arg (1 or 0). A nested query is folded as a query of its own.
  */
 static PT_NODE *
 pt_semi_anti_do_not_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  int do_not_fold = *(int *) arg;
-  PT_NODE *save_next;
-  bool found = false;
-
   *continue_walk = PT_CONTINUE_WALK;
 
   if (PT_IS_QUERY_NODE_TYPE (node->node_type))
@@ -11268,29 +11246,20 @@ pt_semi_anti_do_not_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
       return node;
     }
 
-  if (node->node_type == PT_EXPR || node->node_type == PT_FUNCTION)
+  if ((node->node_type == PT_EXPR || node->node_type == PT_FUNCTION) && !pt_is_const_expr_node (node))
     {
-      /* look under this node only, not into the nodes after it */
-      save_next = node->next;
-      node->next = NULL;
-      (void) parser_walk_tree (parser, node, pt_semi_anti_column_pre, &found, NULL, NULL);
-      node->next = save_next;
-
-      if (found)
-	{
-	  node->flag.do_not_fold = do_not_fold;
-	}
+      node->flag.do_not_fold = *(int *) arg;
     }
 
   return node;
 }
 
 /*
- * pt_semi_anti_clear_do_not_fold_pre () - walk helper: clear the flag that pt_check_semi_anti_join () set on the ON
- *      condition of a SEMI / ANTI JOIN.
+ * pt_semi_anti_clear_do_not_fold () - walk function: clear the do_not_fold flag that pt_check_semi_anti_join () set
+ *      on the ON condition of a SEMI / ANTI JOIN, so that view translation and query rewriting fold it.
  */
-static PT_NODE *
-pt_semi_anti_clear_do_not_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+PT_NODE *
+pt_semi_anti_clear_do_not_fold (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   int do_not_fold = 0;
 
@@ -11304,19 +11273,6 @@ pt_semi_anti_clear_do_not_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, voi
     }
 
   return node;
-}
-
-/*
- * pt_semi_anti_clear_do_not_fold () - clear the do_not_fold flag that the semantic check set on the ON conditions of
- *      the SEMI / ANTI JOINs of a statement, so that view translation and query rewriting fold them.
- *   return: none
- *   parser(in): the parser context
- *   statement(in): a statement after the semantic check
- */
-void
-pt_semi_anti_clear_do_not_fold (PARSER_CONTEXT * parser, PT_NODE * statement)
-{
-  (void) parser_walk_tree (parser, statement, pt_semi_anti_clear_do_not_fold_pre, NULL, NULL, NULL);
 }
 
 /*
