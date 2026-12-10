@@ -2761,10 +2761,13 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
 
       if (heap_ovf_delete (thread_p, &helper->hfid, &helper->forward_oid, &helper->overflow_vfid) == NULL)
 	{
-	  /* Failed to delete. */
-	  assert_release (false);
+	  /* Failed to delete. A wait for a free page buffer that timed out on an overflow page is expected: the caller
+	   * leaves the record to a later run of the block. */
+	  int ovf_err = er_errid ();
+
+	  assert_release (ovf_err == ER_PB_FREE_BUFFER_TIMEDOUT);
 	  log_sysop_abort (thread_p);
-	  return ER_FAILED;
+	  return ovf_err == ER_PB_FREE_BUFFER_TIMEDOUT ? ovf_err : ER_FAILED;
 	}
 
       VACUUM_PERF_HEAP_TRACK_EXECUTE (thread_p, helper);
