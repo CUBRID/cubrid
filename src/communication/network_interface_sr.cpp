@@ -7299,7 +7299,9 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) listid_length);
 	      (void) return_error_to_client (thread_p, rid);
+	      /* the client takes the first page only with a list id; without one it would leak it */
 	      listid_length = 0;
+	      page_size = 0;
 	    }
 	}
 
@@ -7339,7 +7341,8 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
       }
   };
   css_send_reply_and_2_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), list_data,
-				       listid_length, aligned_page_buf, page_size, std::move (deleter));
+				       listid_length, page_size > 0 ? aligned_page_buf : NULL, page_size,
+				       std::move (deleter));
 
 cleanup:
   if (xasl_stream)
