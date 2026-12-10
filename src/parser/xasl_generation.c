@@ -23642,7 +23642,14 @@ pt_check_min_max_column_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
       return node;
     }
 
-  /* do not dive into subqueries: their aggregates are not the outer query's */
+  /* a subquery that refers to nothing outside itself is one value whatever rows this query reads, and its
+   * aggregates are its own: step over it. A correlated one may hold an aggregate of this query (e.g.
+   * COUNT (t.v) of the outer table), which the filter would change, so it refuses the rewrite. */
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type) && node->info.query.correlation_level == 0)
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
   if (PT_IS_QUERY_NODE_TYPE (node->node_type) || pt_is_analytic_function (parser, node))
     {
       info->valid = false;
