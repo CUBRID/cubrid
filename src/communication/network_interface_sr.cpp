@@ -6802,6 +6802,12 @@ null_list:
 		      queryinfo_string_length =
 			      trace_log_slow_query (thread_p, &info, response_time, diff_stats, queryinfo_string,
 						    trace_level);
+		      if (queryinfo_string_length == 0)
+			{
+			  /* the slow query was not logged; a buffer of size 0 must not be sent */
+			  free (queryinfo_string);
+			  queryinfo_string = NULL;
+			}
 		    }
 		}
 
