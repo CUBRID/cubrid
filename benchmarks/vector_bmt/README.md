@@ -66,7 +66,20 @@ VECTOR_CUBRID=/home/pdy/github/install_cubrid_vector_release \
 | 5,000 × 128D Filtered 2% (`rare`) | — | 0.50 ms / 0.63 ms | 3.78 ms / 4.13 ms | 0.13x (use Mode A B-tree Pre-Filter for `<= 2000` rows) | **1.000** (`30/30` Full-K) |
 | **1,000 × 1536D (OOS)** Unfiltered Top-10 | **0.26 s** | 8.41 ms / 8.54 ms | **0.43 ms / 0.56 ms** | **19.56x** | **1.000** |
 
-### 4. WP-09 Reliability & Concurrency Gates
+### 5. Official Zilliz VectorDBBench (`Performance1536D50K` — Real OpenAI 50,000 × 1536D, COSINE, Top-100)
+Reproducible via `./benchmarks/vector_bmt/run_vectordbbench_cubrid.sh` using our native C `libcascci.so` VectorDBBench adapter (`contrib/patches/vectordbbench-cubrid.patch`, `M=16, efC=100, efS=150, PARALLEL=8`, concurrency `1,4,8,16`, 15s/step, 100% end-to-end TCP/Broker/CAS/MVCC/OOS/HNSW).
+
+| CUBRID 11.5 Config | Insert (50K) | Build (8T) | Total Load | Graph Cache | **Recall@100** | **NDCG** | Serial P50 / P95 / P99 | **Max QPS (16c)** | 16c P50 / P99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`INT8` + `DIRECT_PAGE` (v2)** | 13.17 s | 28.53 s | 41.71 s | **91.9 MiB** | **0.9847** | 0.9874 | 5.30 / 6.20 / 6.50 ms | **1,599.24 QPS** | 9.02 / 25.47 ms |
+| **`FP16` (`F16C`) + `AUX_TABLE`** | 12.31 s | 25.49 s | 37.80 s | 165.2 MiB | **0.9848** | 0.9875 | **5.00 / 5.80 / 6.10 ms** | **1,469.11 QPS** | 9.56 / 29.46 ms |
+| **`BQ1` (32x) + `AUX_TABLE`** | 13.49 s | **9.80 s** | **23.29 s** | **28.0 MiB** | **0.9971** | **0.9976** | 21.10 / 21.80 / 22.20 ms | **362.50 QPS** | 41.53 / 80.96 ms |
+
+- **Concurrency Scaling (`INT8` + `DIRECT_PAGE`)**: `1c` = `179.3 QPS` (`5.63 ms`) → `4c` = `682.4 QPS` (`5.90 ms`) → `8c` = `1,178.0 QPS` (`6.75 ms`) → `16c` = **`1,599.2 QPS`** (`9.02 ms`).
+- **Concurrency Scaling (`FP16` `F16C` + `AUX_TABLE`)**: `1c` = `197.0 QPS` (`5.14 ms`) → `4c` = `689.7 QPS` (`5.82 ms`) → `8c` = `1,179.3 QPS` (`6.78 ms`) → `16c` = **`1,469.1 QPS`** (`9.56 ms`).
+- **Cache Health**: `362,972,607` cache hits, `0` evictions, `100.00%` hit ratio, `0` failed queries across all concurrency levels.
+
+### 6. WP-09 Reliability & Concurrency Gates
 - **Multi-Session MVCC Isolation & `SAVEPOINT` Rollback** (`OptDebug`): PASS (RYOW via `TxVectorDelta`, concurrent reader sees 0 uncommitted rows, `ROLLBACK TO SAVEPOINT` & full `ROLLBACK` leave 0 ghost nodes).
 - **Hard `SIGKILL` (`kill -9`) Crash Recovery** (`OptDebug` `cub_server`): PASS (committed row `8001` survived & indexed by `S_VECTOR_SCAN`; uncommitted row `8002` cleanly rolled back by WAL recovery).
 - **`unloaddb` / `loaddb` Round-Trip (`8D` + `1536D` OOS)**: PASS (100% row/norm/dim fidelity + post-reload `CREATE VECTOR INDEX` & `S_VECTOR_SCAN`).
