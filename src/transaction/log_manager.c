@@ -16105,9 +16105,10 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
   log_pgptr = (LOG_PAGE *) aligned_log_pgbuf;
   LOG_CS_ENTER_READ_MODE (thread_p);
 
-  /* Read the log state under LOG_CS so that it matches the log checked below; every writer of nxio_lsa and of the
-   * archive numbers holds LOG_CS in write mode. A flush queued behind a long backup may advance nxio_lsa before this
-   * thread gets LOG_CS. */
+  /* Read the log state under LOG_CS so that it matches the log checked below; the archive numbers change only under
+   * LOG_CS in write mode. nxio_lsa is atomic and only moves forward, and in HA mode a flush sets it while it holds
+   * LOG_CS in read mode, so it may grow after it is read here. A flush queued behind a long backup may advance
+   * nxio_lsa before this thread gets LOG_CS. */
   nxio_lsa = log_Gl.append.get_nxio_lsa ();
   begin = log_Gl.hdr.last_deleted_arv_num + 1;
   end = log_Gl.hdr.nxarv_num;
