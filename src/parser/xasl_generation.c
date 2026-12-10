@@ -17238,6 +17238,7 @@ pt_get_mvcc_reev_range_data (PARSER_CONTEXT * parser, TABLE_INFO * table_info, P
 
   parser_free_tree (parser, where_range_part);
   parser_free_tree (parser, range_attrs);
+  parser_free_tree (parser, range_rest_attrs);
   free_and_init (range_offsets);
   free_and_init (range_rest_offsets);
 
@@ -24154,19 +24155,27 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	{
 	  plan_len = strlen (sql_plan);
 
-	  if (contextp->sql_plan_alloc_size == 0)
+	  if (contextp->sql_plan_text == NULL)
 	    {
-	      int size = MAX (1024, (int) plan_len * 2);
-	      contextp->sql_plan_text = (char *) parser_alloc (parser, size);
-	      if (contextp->sql_plan_text == NULL)
+	      /* the first plan of this compilation: write it in the buffer an earlier compilation with this parser
+	       * left (see init_compile_context ()) when it is large enough */
+	      if (contextp->sql_plan_alloc_size <= (int) plan_len)
 		{
-		  goto exit;
+		  int size = MAX (1024, (int) plan_len * 2);
+		  char *buf = (char *) parser_alloc (parser, size);
+		  if (buf == NULL)
+		    {
+		      goto exit;
+		    }
+
+		  contextp->sql_plan_buf = buf;
+		  contextp->sql_plan_alloc_size = size;
 		}
 
-	      contextp->sql_plan_alloc_size = size;
+	      contextp->sql_plan_text = contextp->sql_plan_buf;
 	      contextp->sql_plan_text[0] = '\0';
 	    }
-	  else if (contextp->sql_plan_alloc_size - (int) strlen (contextp->sql_plan_text) < (long) plan_len)
+	  else if (contextp->sql_plan_alloc_size - (int) strlen (contextp->sql_plan_text) <= (long) plan_len)
 	    {
 	      char *ptr;
 	      int size = (contextp->sql_plan_alloc_size + (int) plan_len) * 2;
@@ -24181,6 +24190,7 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	      strcpy (ptr, contextp->sql_plan_text);
 
 	      contextp->sql_plan_text = ptr;
+	      contextp->sql_plan_buf = ptr;
 	      contextp->sql_plan_alloc_size = size;
 	    }
 

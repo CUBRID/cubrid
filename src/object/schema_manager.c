@@ -12467,7 +12467,7 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
     }
 
   /* the attribute ids are final now and nothing is installed yet: an error here leaves the class as it was */
-  error = sensitivity_label_drop_of_removed_attributes (classop, class_, flat);
+  error = sensitivity_label_drop_of_removed_attributes (class_, flat);
   if (error != NO_ERROR)
     {
       return error;
