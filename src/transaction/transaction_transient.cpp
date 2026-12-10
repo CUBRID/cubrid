@@ -248,7 +248,8 @@ xtx_find_lob_locator (cubthread::entry *thread_p, const char *locator, char *rea
       // is this acceptable?
     }
 
-  std::strcpy (real_locator, locator);
+  /* the locator may come from a client request and be longer than any locator we make */
+  strlcpy (real_locator, locator, sizeof (ES_URI));
   return LOB_NOT_FOUND;
 }
 
