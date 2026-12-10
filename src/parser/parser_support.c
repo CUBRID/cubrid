@@ -13606,8 +13606,8 @@ pt_dblink_dml_convert_specs (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAM
   pt_dblink_dml_walk_source (parser, node, pt_check_sub_query_spec, snl);
 
   /* Rewrite flips has_dblink_query, as a derived dblink looks like dblink (). Restore it unless one
-   * was already present. DELETE and UPDATE are not exempt from the caller's has_dblink_query
-   * rejection. */
+   * was already present. No sink is exempt from the has_dblink_query rejection in
+   * pt_convert_dblink_dml_query (). */
   if (!had_dblink_before)
     {
       snl->has_dblink_query = false;
@@ -14258,7 +14258,10 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
       return;
     }
 
-  if (snl->has_dblink_query && snl->sink_kind != DBLINK_REMOTE_SINK_INSERT_SELECT)
+  /* A sink statement is not exempt. Its source is read locally, so a DBLINK () in it reads
+   * whatever server it names. One written with a URL names no server to match against the
+   * target. */
+  if (snl->has_dblink_query)
     {
       char errmsg[128];
 
