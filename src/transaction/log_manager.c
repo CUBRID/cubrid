@@ -11484,6 +11484,8 @@ struct cdc_tran_end
 static LOG_LSA cdc_Look_lsa = LSA_INITIALIZER;
 /* where the look-ahead was when it last dropped the ends it had found; the ends before it are not known */
 static LOG_LSA cdc_Look_dropped_lsa = LSA_INITIALIZER;
+/* the transaction the look-ahead last stopped for before finding its end; its end is at or after cdc_Look_lsa */
+static TRANID cdc_Look_trid = NULL_TRANID;
 /* *INDENT-OFF* */
 /* ends the look-ahead passed while it was looking for another transaction */
 static std::unordered_map<TRANID, CDC_TRAN_END> cdc_Tran_end;
@@ -11499,6 +11501,7 @@ cdc_forget_tran_ends (void)
 {
   LSA_SET_NULL (&cdc_Look_lsa);
   LSA_SET_NULL (&cdc_Look_dropped_lsa);
+  cdc_Look_trid = NULL_TRANID;
   cdc_Tran_end.clear ();
   cdc_Tran_canceled.clear ();
 }
@@ -11545,10 +11548,12 @@ cdc_find_tran_end (THREAD_ENTRY * thread_p, TRANID trid, const LOG_LSA * rec_lsa
     {
       cdc_Look_lsa = *rec_lsa;
     }
-  else if (!LSA_ISNULL (&cdc_Look_dropped_lsa) && LSA_LT (rec_lsa, &cdc_Look_dropped_lsa))
+  else if (trid != cdc_Look_trid && !LSA_ISNULL (&cdc_Look_dropped_lsa) && LSA_LT (rec_lsa, &cdc_Look_dropped_lsa))
     {
       /* the end may have been passed and dropped; read again from the record. The producer does not go back, so
-       * every end it will ask for is after rec_lsa and is found again or is still kept. */
+       * every end it will ask for is after rec_lsa and is found again or is still kept. The look-ahead never passes
+       * the end of the transaction it reads for, so a call for cdc_Look_trid goes on from cdc_Look_lsa; reading
+       * again from its record would drop the same ends again and never get further. */
       cdc_Look_lsa = *rec_lsa;
       LSA_SET_NULL (&cdc_Look_dropped_lsa);
     }
@@ -11556,6 +11561,7 @@ cdc_find_tran_end (THREAD_ENTRY * thread_p, TRANID trid, const LOG_LSA * rec_lsa
   /* a page read now holds every record before nxio_lsa read now; read the pages again on the next call */
   nxio_lsa = log_Gl.append.get_nxio_lsa ();
   log_page_p->hdr.logical_pageid = NULL_PAGEID;
+  cdc_Look_trid = trid;
 
   for (num_read = 0; LSA_LT (&cdc_Look_lsa, &nxio_lsa) && num_read < CDC_MAX_LOOK_RECORDS_PER_CALL; num_read++)
     {
@@ -11603,6 +11609,7 @@ cdc_find_tran_end (THREAD_ENTRY * thread_p, TRANID trid, const LOG_LSA * rec_lsa
 	    {
 	      *tran_end = found;
 	      cdc_Look_lsa = log_rec_header->forw_lsa;
+	      cdc_Look_trid = NULL_TRANID;
 	      return NO_ERROR;
 	    }
 	}
