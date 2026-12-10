@@ -72,6 +72,9 @@
 #include "server_support.h"
 #endif // SERVER_MODE
 #include "string_buffer.hpp"
+#include "oid.h"
+
+#include <atomic>
 #if defined (SA_MODE)
 #include "transaction_cl.h"	/* for interrupt */
 #endif /* defined (SA_MODE) */
@@ -1857,6 +1860,8 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
       tdes->disable_modifications = db_Disable_modifications;
     }
   tdes->has_deadlock_priority = false;
+  tdes->auth_modified = false;
+  tdes->snapshot_auth_epoch = 0;
 
   tdes->num_log_records_written = 0;
 
@@ -1950,6 +1955,8 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
       tdes->bind_history[i].vals = NULL;
     }
   tdes->has_deadlock_priority = false;
+  tdes->auth_modified = false;
+  tdes->snapshot_auth_epoch = 0;
 
   tdes->num_log_records_written = 0;
 
@@ -4789,6 +4796,8 @@ xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int sr
     {
       build_serial = snapshot->build_serial;
       src->mvccinfo.snapshot.copy_to (*snapshot);
+      /* the authorization epoch of the view goes with the snapshot (logtb_get_auth_epoch_of_view ()) */
+      tdes->snapshot_auth_epoch = src->snapshot_auth_epoch;
       /* a new build for what this transaction has read under its own snapshot, see heap_file_order_cache_get () */
       snapshot->build_serial = build_serial + 1;
       snapshot->pinned = true;
@@ -5115,6 +5124,73 @@ logtb_wait_for_tran_end_on_row (THREAD_ENTRY * thread_p, const LK_STAMP_SEEN * s
   return NO_ERROR;
 }
 
+// *INDENT-OFF*
+/* moves after each commit that changed the authorization catalogs; it starts from the server start time, so that a
+ * client cannot take a restarted server's epoch for one it saw before */
+static std::atomic<INT64> logtb_Auth_epoch {(INT64) time (NULL) << 20};
+// *INDENT-ON*
+
+/*
+ * logtb_get_auth_epoch () - the authorization epoch now
+ */
+static INT64
+logtb_get_auth_epoch (void)
+{
+  return logtb_Auth_epoch.load ();
+}
+
+/*
+ * logtb_mark_auth_modified () - remember that the transaction changed a catalog that privileges are computed from:
+ *				 users, groups, grants, or a procedure's owner (a class's owner comes with the class)
+ */
+void
+logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid)
+{
+  if (oid_check_cached_class_oid (OID_CACHE_USER_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_AUTH_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_CLASSAUTH_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_STORED_PROC_CLASS_ID, class_oid))
+    {
+      LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+      if (tdes != NULL)
+	{
+	  tdes->auth_modified = true;
+	}
+    }
+}
+
+/*
+ * logtb_move_auth_epoch_on_commit () - move the authorization epoch once the commit is visible to new snapshots
+ */
+void
+logtb_move_auth_epoch_on_commit (LOG_TDES * tdes)
+{
+  if (tdes->auth_modified)
+    {
+      logtb_Auth_epoch++;
+      tdes->auth_modified = false;
+    }
+}
+
+/*
+ * logtb_get_auth_epoch_of_view () - the authorization epoch that the transaction's reads see: its snapshot's, or the
+ *				      epoch now while it has none, as a snapshot built later sees more
+ *   own_change(out): whether the transaction itself changed an authorization catalog
+ */
+INT64
+logtb_get_auth_epoch_of_view (THREAD_ENTRY * thread_p, bool * own_change)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes == NULL)
+    {
+      *own_change = true;
+      return 0;
+    }
+  *own_change = tdes->auth_modified;
+  return tdes->mvccinfo.snapshot.valid ? tdes->snapshot_auth_epoch : logtb_get_auth_epoch ();
+}
+
 /*
  * logtb_get_mvcc_snapshot  - get MVCC snapshot
  *
@@ -5144,6 +5220,8 @@ logtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p)
 
   if (!tdes->mvccinfo.snapshot.valid)
     {
+      /* read before the build: the snapshot then sees every authorization change committed up to this epoch */
+      tdes->snapshot_auth_epoch = logtb_get_auth_epoch ();
       log_Gl.mvcc_table.build_mvcc_info (*tdes);
     }
 

@@ -613,6 +613,9 @@ struct log_tdes
 					 * command/transaction */
   bool has_deadlock_priority;
 
+  bool auth_modified;		/* its commit moves the authorization epoch (logtb_mark_auth_modified ()) */
+  INT64 snapshot_auth_epoch;	/* read before the snapshot was built: the snapshot sees every change up to it */
+
   bool block_global_oldest_active_until_commit;
   bool is_user_active;
 
@@ -1264,6 +1267,9 @@ extern void logtb_find_smallest_and_largest_active_pages (THREAD_ENTRY * thread_
 							  LOG_PAGEID * largest);
 extern int logtb_is_tran_modification_disabled (THREAD_ENTRY * thread_p);
 extern bool logtb_has_deadlock_priority (int tran_index);
+extern void logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid);
+extern void logtb_move_auth_epoch_on_commit (LOG_TDES * tdes);
+extern INT64 logtb_get_auth_epoch_of_view (THREAD_ENTRY * thread_p, bool * own_change);
 /* For Debugging */
 extern void xlogtb_dump_trantable (THREAD_ENTRY * thread_p, FILE * out_fp);
 

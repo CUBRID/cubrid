@@ -2795,19 +2795,27 @@ css_get_request_core (const THREAD_ENTRY &thread_ref)
 //                                              transaction waits to start, or -1
 //
 int
-css_get_queued_transaction_request_core (void)
+css_get_queued_transaction_request_core (int (*get_holder_waits) (int tran_index))
 {
   CSS_CONN_ENTRY *conn;
   int core = -1;
+  int most_waits = 0;
+  int waits;
   int r;
 
   START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
   for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
     {
-      if (conn->in_transaction && conn->has_pending_request ())
+      if (!conn->in_transaction || !conn->has_pending_request ())
+	{
+	  continue;
+	}
+      waits = get_holder_waits (conn->get_tran_index ());
+      /* prefer the transaction the most lock waits are behind, the first on a tie: its request may end them */
+      if (core < 0 || waits > most_waits)
 	{
 	  core = conn->idx % (int) css_Server_request_worker_pool->get_core_count ();
-	  break;
+	  most_waits = waits;
 	}
     }
   END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
