@@ -15747,20 +15747,25 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   parser(in):
  *   statement(in): the statement right after name resolution
  *
- * Note: an INSERT given the DEFAULTs of a view is printed before view translation: the compiled tree names the base
- *	 class, and the DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
+ * Note: an INSERT on a view is printed before view translation. The translated tree does not always print as a
+ *	 statement that compiles again (the assignments of an ON DUPLICATE KEY UPDATE still name the view), and the
+ *	 DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
  */
 void
 pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   unsigned int save_custom;
+  PT_NODE *entity;
 
-  if (statement == NULL)
+  if (statement == NULL || statement->node_type != PT_INSERT || statement->info.insert.spec == NULL)
     {
       return;
     }
 
-  if (statement->node_type == PT_INSERT && statement->info.insert.default_values != NULL)
+  entity = statement->info.insert.spec->info.spec.entity_name;
+  if (statement->info.insert.default_values != NULL
+      || (entity != NULL && entity->node_type == PT_NAME && entity->info.name.db_object != NULL
+	  && db_is_vclass (entity->info.name.db_object) > 0))
     {
       save_custom = parser->custom_print;
       parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;
