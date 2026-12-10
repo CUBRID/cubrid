@@ -2508,7 +2508,7 @@ slocator_assign_oid (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 {
   HFID hfid;
   int expected_length;
-  OID class_oid, perm_oid;
+  OID class_oid, perm_oid = OID_INITIALIZER;
   char *classname;
   int success;
   char *ptr;
@@ -3805,8 +3805,8 @@ stde_get_mk_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
 {
   int error;
   char *ptr;
-  int mk_index;
-  time_t created_time, set_time;
+  int mk_index = 0;
+  time_t created_time = 0, set_time = 0;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE + OR_BIGINT_SIZE + OR_BIGINT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -4258,7 +4258,8 @@ stran_server_get_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, cha
   ptr = or_unpack_int (request, &gtrid);
   ptr = or_unpack_int (ptr, &size);
 
-  buffer = malloc (size);
+  /* the info may be shorter than size, and the whole buffer is sent */
+  buffer = calloc (1, size);
   if (buffer == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
@@ -9199,7 +9200,7 @@ void
 shf_get_class_num_objs_and_pages (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   HFID hfid;
-  int success, approximation, nobjs, npages;
+  int success, approximation, nobjs = 0, npages = 0;
   OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
@@ -9245,6 +9246,10 @@ sbtree_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_unpack_btid (request, &stat_info.btid);
   assert_release (!BTID_IS_NULL (&stat_info.btid));
 
+  /* sent even for an error */
+  stat_info.leafs = 0;
+  stat_info.pages = 0;
+  stat_info.height = 0;
   stat_info.keys = 0;
   stat_info.pkeys_size = 0;	/* do not request pkeys info */
   stat_info.pkeys = NULL;
