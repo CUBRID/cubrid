@@ -106,13 +106,18 @@ namespace parallel_index_scan
 
       /* bitmap heap scan, heap step: fix a recorded page before its rows are read; false: the page is gone */
       int fix_bitmap_page (THREAD_ENTRY *thread_p, const VPID *vpid, bool *is_fixed);
-      /* ... a row recorded on that page: its heap lookup on the page held, without one more fix of it per row */
-      SCAN_CODE process_bitmap_row (THREAD_ENTRY *thread_p, OID *oid);
+      /* ... a row recorded on that page: its heap lookup on the page held, without one more fix of it per row, or
+       * the row as the copy of the page holds it (copy_recdes, scan_bitmap_copy_home ()) */
+      SCAN_CODE process_bitmap_row (THREAD_ENTRY *thread_p, OID *oid, RECDES *copy_recdes);
       /* ... and let the page go: a scan that does not keep its last page fixed ends with none */
       void release_bitmap_page (THREAD_ENTRY *thread_p);
       bool keeps_bitmap_page () const
       {
 	return m_scan_id->s.isid.bitmap_keep_page;
+      }
+      HEAP_SCANCACHE *heap_scan_cache ()
+      {
+	return &m_scan_id->s.isid.scan_cache;
       }
       /* ... a scan that keeps no page still keeps it over its own filter when no expression of its node starts a
        * statement or waits: the page goes when a row leaves the scan, not with each row the filter drops */
@@ -205,7 +210,7 @@ namespace parallel_index_scan
       SCAN_CODE scan_next_released (THREAD_ENTRY *thread_p);
 
       /* the heap row of a non-covering lookup, as the snapshot sees it, through finish_heap_row */
-      SCAN_CODE lookup_heap_row (THREAD_ENTRY *thread_p, OID *oid);
+      SCAN_CODE lookup_heap_row (THREAD_ENTRY *thread_p, OID *oid, RECDES *copy_recdes = nullptr);
       /* data filter and the rest of the columns of a heap row the snapshot sees; S_END: filtered out */
       SCAN_CODE finish_heap_row (THREAD_ENTRY *thread_p, OID *oid, RECDES *heap_recdes);
 
