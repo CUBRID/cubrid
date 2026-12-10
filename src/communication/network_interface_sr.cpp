@@ -3228,6 +3228,8 @@ slog_supplement_statement (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       if (supplemental_data == NULL)
 	{
 	  success = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, success, 1, (size_t) (data_len + MAX_ALIGNMENT));
+	  (void) return_error_to_client (thread_p, rid);
 	  goto end;
 	}
 
@@ -3671,10 +3673,11 @@ stde_get_data_keys (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   if (!tde_is_loaded ())
     {
+      err = ER_TDE_CIPHER_IS_NOT_LOADED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
       (void) return_error_to_client (thread_p, rid);
       area = NULL;
       area_size = 0;
-      err = ER_TDE_CIPHER_IS_NOT_LOADED;
     }
   else
     {
@@ -3683,6 +3686,8 @@ stde_get_data_keys (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
       area = (char *) malloc (area_size);
       if (area == NULL)
 	{
+	  err = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, (size_t) area_size);
 	  (void) return_error_to_client (thread_p, rid);
 	  area_size = 0;
 	}
@@ -3760,6 +3765,8 @@ stde_get_mk_file_path (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   area = (char *) malloc (area_size);
   if (area == NULL)
     {
+      err = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, (size_t) area_size);
       (void) return_error_to_client (thread_p, rid);
       area_size = 0;
     }
@@ -4827,6 +4834,8 @@ sboot_check_db_consistency (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
       oids = (OID *) malloc (sizeof (OID) * num);
       if (oids == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OID) * num);
+	  (void) return_error_to_client (thread_p, rid);
 	  success = ER_FAILED;
 	  goto function_exit;
 	}
@@ -10045,7 +10054,7 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   char *ptr = NULL;
   int space_to_process = 0, instance_lock_timeout = 0, delete_old_repr = 0;
   int class_lock_timeout = 0;
-  OID last_processed_class_oid, last_processed_oid;
+  OID last_processed_class_oid = OID_INITIALIZER, last_processed_oid = OID_INITIALIZER;
   int *total_objects = NULL, *failed_objects = NULL;
   int *modified_objects = NULL, *big_objects = NULL;
 
@@ -10074,85 +10083,97 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
   ptr = or_unpack_oid_array (ptr, n_classes, &class_oids);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int (ptr, &space_to_process);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int (ptr, &instance_lock_timeout);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int (ptr, &class_lock_timeout);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int (ptr, &delete_old_repr);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_oid (ptr, &last_processed_class_oid);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_oid (ptr, &last_processed_oid);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &total_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &failed_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &modified_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &big_objects);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   ptr = or_unpack_int_array (ptr, n_classes, &ids_repr);
   if (ptr == NULL)
     {
-      (void) return_error_to_client (thread_p, rid);
-      return;
+      /* an array could not be allocated */
+      ASSERT_ERROR_AND_SET (success);
+      goto reply_error;
     }
 
   success =
@@ -10160,23 +10181,19 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
 			    (bool) delete_old_repr, &last_processed_class_oid, &last_processed_oid, total_objects,
 			    failed_objects, modified_objects, big_objects, ids_repr);
 
+reply_error:
   if (success != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
     }
 
+  /* the client reads a reply of this size even for an error; the counts of an array not received are 0 */
   reply_size = OR_OID_SIZE * 2 + OR_INT_SIZE * (5 * n_classes + 1);
   reply = (char *) db_private_alloc (thread_p, reply_size);
   if (reply == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
-      db_private_free_and_init (thread_p, class_oids);
-      db_private_free_and_init (thread_p, ids_repr);
-      db_private_free_and_init (thread_p, failed_objects);
-      db_private_free_and_init (thread_p, modified_objects);
-      db_private_free_and_init (thread_p, big_objects);
-      db_private_free_and_init (thread_p, total_objects);
-      return;
+      goto free_and_return;
     }
 
   ptr = or_pack_int (reply, success);
@@ -10185,27 +10202,27 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
 
   for (i = 0; i < n_classes; i++)
     {
-      ptr = or_pack_int (ptr, total_objects[i]);
+      ptr = or_pack_int (ptr, (total_objects != NULL) ? total_objects[i] : 0);
     }
 
   for (i = 0; i < n_classes; i++)
     {
-      ptr = or_pack_int (ptr, failed_objects[i]);
+      ptr = or_pack_int (ptr, (failed_objects != NULL) ? failed_objects[i] : 0);
     }
 
   for (i = 0; i < n_classes; i++)
     {
-      ptr = or_pack_int (ptr, modified_objects[i]);
+      ptr = or_pack_int (ptr, (modified_objects != NULL) ? modified_objects[i] : 0);
     }
 
   for (i = 0; i < n_classes; i++)
     {
-      ptr = or_pack_int (ptr, big_objects[i]);
+      ptr = or_pack_int (ptr, (big_objects != NULL) ? big_objects[i] : 0);
     }
 
   for (i = 0; i < n_classes; i++)
     {
-      ptr = or_pack_int (ptr, ids_repr[i]);
+      ptr = or_pack_int (ptr, (ids_repr != NULL) ? ids_repr[i] : 0);
     }
 
   if (css_send_data_to_client (thread_p->conn_entry, rid, reply, reply_size) != NO_ERROR)
@@ -10213,6 +10230,7 @@ sboot_compact_db (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
       boot_compact_stop (thread_p);
     }
 
+free_and_return:
   db_private_free_and_init (thread_p, class_oids);
   db_private_free_and_init (thread_p, ids_repr);
   db_private_free_and_init (thread_p, failed_objects);
