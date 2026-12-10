@@ -3372,25 +3372,6 @@ log_2pc_decision_name (char decision)
 }
 
 /*
- * log_2pc_find_heuristic - The heuristic decision kept for an XID, or -1; call it under log_2pc_Heuristic_mutex
- */
-static int
-log_2pc_find_heuristic (const XID * xid)
-{
-  int i;
-
-  for (i = 0; i < log_2pc_Num_heuristics; i++)
-    {
-      if (log_2pc_is_same_xid (&log_2pc_Heuristics[i].xid, xid))
-	{
-	  return i;
-	}
-    }
-
-  return -1;
-}
-
-/*
  * log_2pc_remove_heuristic - Remove the nth heuristic decision; call it under log_2pc_Heuristic_mutex
  */
 static void
@@ -3408,22 +3389,17 @@ log_2pc_remove_heuristic (int nth)
  *
  * Note: it is added before the branch commits or rolls back, so that a decision of the coordinator that arrives
  *       right after the branch ended finds it. The oldest decision makes room when there are too many.
+ *       Every branch keeps a record of its own, also when another one has the same XID: branches of different
+ *       coordinators can carry one XID, and the record of one must not hide the decision of the other
+ *       (xlog_2pc_check_heuristic ()).
  */
 static void
 log_2pc_add_heuristic (const XID * xid, char decision, int tran_index)
 {
   LOG_2PC_HEURISTIC *heuristic;
   char xid_text[LOG_2PC_XID_FULL_TEXT_SIZE], what[LOG_2PC_XID_FULL_TEXT_SIZE + 64];
-  int nth;
 
   pthread_mutex_lock (&log_2pc_Heuristic_mutex);
-
-  /* an XID whose branch was decided before and is prepared again: the new decision replaces the old one */
-  nth = log_2pc_find_heuristic (xid);
-  if (nth >= 0)
-    {
-      log_2pc_remove_heuristic (nth);
-    }
 
   if (log_2pc_Num_heuristics >= LOG_2PC_MAX_HEURISTICS)
     {
@@ -3447,18 +3423,21 @@ log_2pc_add_heuristic (const XID * xid, char decision, int tran_index)
 }
 
 /*
- * log_2pc_drop_heuristic - Remove the heuristic decision of an XID, if there is one
+ * log_2pc_drop_heuristic - Remove the heuristic decision log_2pc_add_heuristic () added last for a branch
  */
 static void
-log_2pc_drop_heuristic (const XID * xid)
+log_2pc_drop_heuristic (const XID * xid, int tran_index)
 {
-  int nth;
+  int i;
 
   pthread_mutex_lock (&log_2pc_Heuristic_mutex);
-  nth = log_2pc_find_heuristic (xid);
-  if (nth >= 0)
+  for (i = log_2pc_Num_heuristics - 1; i >= 0; i--)
     {
-      log_2pc_remove_heuristic (nth);
+      if (log_2pc_Heuristics[i].tran_index == tran_index && log_2pc_is_same_xid (&log_2pc_Heuristics[i].xid, xid))
+	{
+	  log_2pc_remove_heuristic (i);
+	  break;
+	}
     }
   pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
 }
@@ -3628,7 +3607,7 @@ xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid
   /* the branch did not end as the DBA decided: do not refuse the decision of the coordinator for it */
   if (target_has_xid)
     {
-      log_2pc_drop_heuristic (&target_xid);
+      log_2pc_drop_heuristic (&target_xid, tdes->tran_index);
     }
   if (er_errid () == NO_ERROR)
     {
@@ -3650,34 +3629,50 @@ xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid
  *       heuristic decision that agrees, the decision is delivered and the record is no longer needed. One that
  *       disagrees is refused and the record kept: the coordinator keeps the decision and tries it again, which
  *       shows in its tranlist --global, until the DBA reconciles the data and forgets one of them.
+ *       Branches with the same XID cannot be told apart by the decision: while any of their records disagrees, the
+ *       decision is refused; when all of them agree, the oldest one takes it.
  */
 int
 xlog_2pc_check_heuristic (THREAD_ENTRY * thread_p, const XID * xid, bool commit)
 {
   char decision = commit ? 'C' : 'A';
   char xid_text[LOG_2PC_XID_FULL_TEXT_SIZE];
-  char heuristic_decision;
-  int nth;
+  char heuristic_decision = 0;
+  INT64 now = (INT64) time (NULL) * 1000;
+  int first_agreeing = -1, i;
 
   pthread_mutex_lock (&log_2pc_Heuristic_mutex);
 
-  nth = log_2pc_find_heuristic (xid);
-  if (nth < 0)
+  for (i = 0; i < log_2pc_Num_heuristics; i++)
     {
+      LOG_2PC_HEURISTIC *heuristic = &log_2pc_Heuristics[i];
+
+      if (!log_2pc_is_same_xid (&heuristic->xid, xid))
+	{
+	  continue;
+	}
+      if (heuristic->decision == decision)
+	{
+	  if (first_agreeing < 0)
+	    {
+	      first_agreeing = i;
+	    }
+	  continue;
+	}
+      heuristic->conflict_count++;
+      heuristic->last_conflict_time = now;
+      heuristic_decision = heuristic->decision;
+    }
+
+  if (heuristic_decision == 0)
+    {
+      if (first_agreeing >= 0)
+	{
+	  log_2pc_remove_heuristic (first_agreeing);
+	}
       pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
       return NO_ERROR;
     }
-
-  heuristic_decision = log_2pc_Heuristics[nth].decision;
-  if (heuristic_decision == decision)
-    {
-      log_2pc_remove_heuristic (nth);
-      pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
-      return NO_ERROR;
-    }
-
-  log_2pc_Heuristics[nth].conflict_count++;
-  log_2pc_Heuristics[nth].last_conflict_time = (INT64) time (NULL) * 1000;
 
   pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
 
@@ -3702,8 +3697,7 @@ int
 xlog_2pc_forget (THREAD_ENTRY * thread_p, const XID * xid, int gtrid, int bqual)
 {
   char xid_text[LOG_2PC_XID_FULL_TEXT_SIZE], what[LOG_2PC_XID_FULL_TEXT_SIZE + 64];
-  char decision;
-  int nth;
+  int num_commits = 0, num_rollbacks = 0, i;
 
   if (xid == NULL)
     {
@@ -3739,20 +3733,34 @@ xlog_2pc_forget (THREAD_ENTRY * thread_p, const XID * xid, int gtrid, int bqual)
 
   (void) log_2pc_xid_text (xid, xid_text, (int) sizeof (xid_text));
 
+  /* every record of the XID: the decisions for it cannot tell the branches apart (xlog_2pc_check_heuristic ()) */
   pthread_mutex_lock (&log_2pc_Heuristic_mutex);
-  nth = log_2pc_find_heuristic (xid);
-  if (nth < 0)
+  for (i = log_2pc_Num_heuristics - 1; i >= 0; i--)
     {
-      pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
+      if (log_2pc_is_same_xid (&log_2pc_Heuristics[i].xid, xid))
+	{
+	  if (log_2pc_Heuristics[i].decision == 'C')
+	    {
+	      num_commits++;
+	    }
+	  else
+	    {
+	      num_rollbacks++;
+	    }
+	  log_2pc_remove_heuristic (i);
+	}
+    }
+  pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
+
+  if (num_commits + num_rollbacks == 0)
+    {
       snprintf (what, sizeof (what), "XID %s", xid_text);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGET_NOT_FOUND, 1, what);
       return ER_LOG_2PC_FORGET_NOT_FOUND;
     }
-  decision = log_2pc_Heuristics[nth].decision;
-  log_2pc_remove_heuristic (nth);
-  pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
 
-  snprintf (what, sizeof (what), "the heuristic %s record of XID %s", log_2pc_decision_name (decision), xid_text);
+  snprintf (what, sizeof (what), "the heuristic records of XID %s (commit %d, rollback %d)", xid_text, num_commits,
+	    num_rollbacks);
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGOTTEN, 1, what);
   er_clear ();
 

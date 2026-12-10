@@ -2068,20 +2068,8 @@ killtran_2pc (int op, int tran_index, const XID * xid, bool is_coord, int gtrid,
 	}
     }
 
+  /* the server commits the delete of the _db_global_tran row of a forgotten decision by itself */
   error = tran_2pc_resolve (op, tran_index, xid, gtrid, bqual);
-
-  /* a decision of the coordinator is forgotten with its _db_global_tran row, deleted in this transaction */
-  if (op == LOG_2PC_RESOLVE_FORGET && is_coord)
-    {
-      if (error == NO_ERROR)
-	{
-	  error = db_commit_transaction ();
-	}
-      else
-	{
-	  (void) db_abort_transaction ();
-	}
-    }
 
   if (error != NO_ERROR)
     {

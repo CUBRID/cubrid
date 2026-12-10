@@ -685,18 +685,21 @@ dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p)
  *
  * return: NO_ERROR, ER_LOG_2PC_DECISION_IN_FLIGHT, ER_LOG_2PC_FORGET_NOT_FOUND or the error of the delete
  *
- *   thread_p(in): the thread of a client request; the row is deleted in the transaction of the client
+ *   thread_p(in): the thread of a client request
  *   gtrid(in), bqual(in): the decision for the participant bqual of the global transaction gtrid
  *
  * Note: cubrid killtran --forget --xid <gtrid>:<bqual>, for a participant that is gone for good or whose branch the DBA
  *       ended by hand. The decision being delivered right now is not taken. A row without a queue entry (one whose
  *       retry could not be queued again) is deleted all the same, so that the next restart does not replay it.
  *       When the delete fails, the entry goes back on the queue.
+ *       The delete is a sub-transaction of the request that commits by itself, as the entry it pairs with leaves
+ *       the queue for good here: the client that asked for it may end its transaction either way, or disconnect.
  */
 int
 dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
 {
   GLOBAL_TRAN_QUEUE_ENTRY removed;
+  LOG_TDES *tdes;
   bool in_queue = false, row_not_found = false;
   char what[MAX_LEN_CONNECTION_URL + 128];
   int i, j, error;
@@ -745,7 +748,22 @@ dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
 
   pthread_mutex_unlock (&global_tran_queue_mutex);
 
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  assert (tdes != NULL);
+
+  log_sysop_start (thread_p);
+  logtb_get_new_subtransaction_mvccid (thread_p, &tdes->mvccinfo);
   error = dblink_global_tran_delete_row_ex (thread_p, gtrid, bqual, &row_not_found);
+  if (error == NO_ERROR)
+    {
+      log_sysop_commit (thread_p);
+    }
+  else
+    {
+      log_sysop_abort (thread_p);
+    }
+  logtb_complete_sub_mvcc (thread_p, tdes);
+
   if (error != NO_ERROR && !row_not_found)
     {
       if (er_errid () == NO_ERROR)
