@@ -20,6 +20,7 @@
 #include "test_packing.hpp"
 
 #include "dbtype.h"
+#include "error_manager.h"
 #include "mem_block.hpp"
 #include "object_representation.h"
 #include "pinnable_buffer.hpp"
@@ -643,6 +644,11 @@ namespace test_packing
   int test_packing_malformed (void)
   {
     int failed = 0;
+    /* an input error is reported with er_set (): the error manager must be up, writing to stderr */
+    if (er_init (NULL, ER_NEVER_EXIT) != NO_ERROR)
+      {
+	return ER_FAILED;
+      }
     failed += malformed::run_case ("memblock_length_minus_one", malformed::case_memblock_length_minus_one);
     failed += malformed::run_case ("large_string_length_word_past_end",
 				   malformed::case_large_string_length_word_past_end);
