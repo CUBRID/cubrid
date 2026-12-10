@@ -194,7 +194,11 @@ db_is_bind_sensitive (PT_NODE * statement)
 	  return true;
 	}
     }
-  return prm_get_bool_value (PRM_ID_PLAN_CACHE_BIND_SENSITIVITY);
+  /* the parameter acts on the statements prepared with it on: their plan cache key names it (PRM_FOR_QRY_STRING).  A
+   * statement prepared before the session turned it on keeps the key the sessions with the default setting share, and
+   * a replan of it would compile their entry again with this session's plan (CBRD-28659) */
+  return (prm_get_bool_value (PRM_ID_PLAN_CACHE_BIND_SENSITIVITY)
+	  && statement != NULL && sysprm_is_in_qry_string (PRM_ID_PLAN_CACHE_BIND_SENSITIVITY, statement->alias_print));
 }
 
 /*
