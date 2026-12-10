@@ -113,6 +113,21 @@ namespace cublog
       return cap;
     }
 
+    /* the cap with T90 unbounded: no window waits for a waiter that comes back later */
+    inline std::int64_t
+    longest_cap_ns (const estimates &est, std::int64_t max_wait_ns)
+    {
+      return std::min (max_wait_ns, (std::int64_t) (CAP_F_RATIO * est.f_ns));
+    }
+
+    /* T90 learns only from returns within the cap it gives; while none come back, a cycle now and then counts them
+     * until the longest cap, or waiters that slowed down past the cap would never count again */
+    inline bool
+    remeasure (std::uint64_t released, std::uint64_t cycle)
+    {
+      return released == 0 && cycle % PROBE_PERIOD == 0;
+    }
+
     /* whether to open a window, one that may stay open *cap after the broadcast; flushed = nothing appended waits
      * for a flush */
     inline skip_reason

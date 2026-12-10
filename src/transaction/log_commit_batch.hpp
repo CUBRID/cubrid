@@ -23,7 +23,8 @@
  * LOG_TDES the epoch of the broadcast that woke it from its wait (the broadcast moves it under gc_mutex), or 0 when no
  * broadcast ended the wait; its next flush wait is a return while that epoch is still current and the cap after that
  * broadcast has not passed. The window waits only for waiters whose wait was such a return: one that comes back later,
- * between the statements of a longer transaction, cannot be waited for and would only stretch the window.
+ * between the statements of a longer transaction, cannot be waited for and would only stretch the window. After cycles
+ * with no return, one now and then counts returns until the longest cap instead (remeasure () in the policy).
  * The rules are in log_commit_batch_policy.hpp.
  *
  * Windows has no window: its timer resolution cannot keep one under max_wait, and its porting layer has no condition
@@ -142,6 +143,7 @@ namespace cublog
       alignas (64) drain_mark m_last_drain {0, 0, 0};
       broadcast_mark m_last_broadcast {0, 0, 0, 0};
       std::uint64_t m_released = 0;	/* R: waiters the last broadcast released whose wait was a return */
+      bool m_remeasure = false;	/* this cycle counts returns until the longest cap */
       std::uint64_t m_cycle = 0;
       std::int64_t m_max_wait_ns = 0;
       commit_batch_policy::estimates m_estimates = commit_batch_policy::initial ();

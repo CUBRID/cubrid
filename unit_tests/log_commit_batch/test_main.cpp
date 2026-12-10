@@ -525,6 +525,47 @@ test_t90_return_index ()
     }
 }
 
+/* waiters that slowed down past the cap count again through the re-measuring cycles, and windows open again */
+static void
+test_remeasure ()
+{
+  const std::int64_t flush_ns = 2500000, back_ns = 100000, broadcast_ns = 1000000000;
+  cbp::estimates est = estimates_of (1, 30, 2500);	/* learned while every waiter came back in 30 us */
+  std::uint64_t released = 16;
+  bool remeasure = false;
+  int late_windows = 0;
+
+  CHECK (cbp::remeasure (0, cbp::PROBE_PERIOD) && !cbp::remeasure (0, cbp::PROBE_PERIOD + 1));
+  CHECK (!cbp::remeasure (1, cbp::PROBE_PERIOD));
+  CHECK (cbp::longest_cap_ns (est, MAX_WAIT_NS) == MAX_WAIT_NS);
+  CHECK (cbp::longest_cap_ns (est, 2 * MAX_WAIT_NS) == 1250000);
+  CHECK (cbp::cap_ns (est, MAX_WAIT_NS, false) < back_ns);
+  for (std::uint64_t cycle = 1; cycle <= 8 * cbp::PROBE_PERIOD; cycle++)
+    {
+      std::int64_t cap;
+      std::int64_t deadline = (remeasure ? cbp::longest_cap_ns (est, MAX_WAIT_NS)
+			       : cbp::cap_ns (est, MAX_WAIT_NS, false));
+      bool back = back_ns <= deadline;
+
+      if (skip_of (released, 0, est, cycle, false, false, 0, &cap) == cbp::skip_reason::NONE)
+	{
+	  bool in_cap = back_ns <= cap;
+
+	  late_windows += cycle > 7 * cbp::PROBE_PERIOD;
+	  est = cbp::learn_at_close (est, in_cap ? cbp::close_reason::RETURNED : cbp::close_reason::CAP, released,
+				     in_cap ? released : 0);
+	}
+      /* the 90% return needs R >= 2; a re-measuring cycle gives its last return */
+      bool sample = back && (remeasure || released >= 2);
+
+      est = cbp::learn_at_broadcast (est, true, flush_ns, sample ? broadcast_ns + back_ns : 0, broadcast_ns);
+      released = back ? 16 : 0;
+      remeasure = cbp::remeasure (released, cycle);
+    }
+  CHECK (cbp::cap_ns (est, MAX_WAIT_NS, false) >= back_ns);
+  CHECK (late_windows == (int) cbp::PROBE_PERIOD);
+}
+
 int
 main (void)
 {
@@ -538,6 +579,7 @@ main (void)
   test_capped ();
   test_initial ();
   test_t90_return_index ();
+  test_remeasure ();
   if (failures != 0)
     {
       std::printf ("%d check(s) failed\n", failures);
