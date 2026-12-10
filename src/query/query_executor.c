@@ -20184,6 +20184,13 @@ scan_targets:
 			}
 		      if (scan_code == S_SUCCESS)
 			{
+			  /* an UPDATE of the row before leaves its values in attr_info, and heap_attrinfo_delete_lob ()
+			   * reads from recdes only the values that are not there: drop them first */
+			  error = heap_attrinfo_clear_dbvalues (&internal_class->attr_info);
+			  if (error != NO_ERROR)
+			    {
+			      GOTO_EXIT_ON_ERROR;
+			    }
 			  error = heap_attrinfo_delete_lob (thread_p, &recdes, &internal_class->attr_info);
 			  if (error != NO_ERROR)
 			    {
