@@ -4581,6 +4581,7 @@ sboot_register_client (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
       area = (char *) malloc (area_size);
       if (area == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size);
 	  (void) return_error_to_client (thread_p, rid);
 	  area_size = 0;
 	}
@@ -5677,9 +5678,10 @@ sbtree_find_multi_uniques (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 
   if (count <= 0)
     {
+      /* a malformed request, as below */
       assert_release (count > 0);
-      error = ER_FAILED;
-      goto cleanup;
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
     }
 
   /* count BTIDs and count values follow. A packed value takes at least one int, and or_unpack_db_value () must still
@@ -5725,6 +5727,7 @@ sbtree_find_multi_uniques (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       area = (char *) malloc (area_size);
       if (area == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size);
 	  error = ER_FAILED;
 	  goto cleanup;
 	}
@@ -5955,6 +5958,7 @@ sdk_remarks (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen
       area = (char *) malloc (area_length);
       if (area == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_length);
 	  (void) return_error_to_client (thread_p, rid);
 	  area_length = 0;
 	}
@@ -6018,6 +6022,7 @@ sdk_vlabel (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
       area = (char *) malloc (area_length);
       if (area == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_length);
 	  (void) return_error_to_client (thread_p, rid);
 	  area_length = 0;
 	}
@@ -6764,6 +6769,7 @@ null_list:
 	}
       else
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) replydata_size);
 	  replydata_size = 0;
 	  (void) return_error_to_client (thread_p, rid);
 	}
@@ -7858,6 +7864,7 @@ sserial_get_current_value (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
       buffer = (char *) malloc (buffer_length);
       if (buffer == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buffer_length);
 	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
 	  buffer_length = 0;
 	}
@@ -7932,6 +7939,7 @@ sserial_get_next_value (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
       buffer = (char *) malloc (buffer_length);
       if (buffer == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buffer_length);
 	  buffer_length = 0;
 	  errid = ER_OUT_OF_VIRTUAL_MEMORY;
 	}
@@ -9467,6 +9475,7 @@ sqp_get_server_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   buffer = (char *) malloc (buffer_length);
   if (buffer == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buffer_length);
       success = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error_exit;
     }
@@ -11000,6 +11009,7 @@ ssession_get_last_insert_id (THREAD_ENTRY *thread_p, unsigned int rid, char *req
   data_reply = (char *) malloc (data_size);
   if (data_reply == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) data_size);
       (void) return_error_to_client (thread_p, rid);
       err = ER_FAILED;
       data_size = 0;
