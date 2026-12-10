@@ -5351,7 +5351,8 @@ pt_create_param_for_value (PARSER_CONTEXT * parser, PT_NODE * value, int host_va
 
   host_var->type_enum = value->type_enum;
   host_var->expected_domain = value->expected_domain;
-  host_var->data_type = parser_copy_tree (parser, value->data_type);
+  /* a collection's data_type is a list of its element types */
+  host_var->data_type = parser_copy_tree_list (parser, value->data_type);
   host_var->info.host_var.var_type = PT_HOST_IN;
   host_var->info.host_var.str = pt_append_string (parser, NULL, "?");
   if (PT_IS_VALUE_NODE (value) && value->info.value.host_var_index != -1)
