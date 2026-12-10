@@ -13891,6 +13891,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
   TP_DOMAIN_STATUS dom_status;
   PT_NODE *between_ge_lt, *between_ge_lt_arg1, *between_ge_lt_arg2;
   DB_VALUE *width_bucket_arg2 = NULL, *width_bucket_arg3 = NULL;
+  PT_NODE *field_index = NULL;
 
   assert (parser != NULL);
   assert (domain != NULL);
@@ -14685,7 +14686,15 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  break;
 	}
 
-      if (o3 && o3->next && o3->next->info.value.data_value.i == 1)
+      /* the index node hangs on the search value of the expression; a host variable that pt_fold_const_expr () replaced
+       * by its value is a new node without it */
+      field_index = o3->next;
+      if (field_index == NULL && expr->info.expr.arg3 != NULL)
+	{
+	  field_index = expr->info.expr.arg3->next;
+	}
+
+      if (field_index != NULL && field_index->info.value.data_value.i == 1)
 	{
 	  if (tp_value_compare (arg3, arg1, 1, 0) == DB_EQ)
 	    {
@@ -14711,9 +14720,9 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	    {
 	      if (tp_value_compare (arg3, arg2, 1, 0) == DB_EQ)
 		{
-		  if (o3 && o3->next)
+		  if (field_index != NULL)
 		    {
-		      db_make_int (result, o3->next->info.value.data_value.i);
+		      db_make_int (result, field_index->info.value.data_value.i);
 		    }
 		}
 	      else
