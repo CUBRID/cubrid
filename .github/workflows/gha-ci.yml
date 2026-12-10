@@ -1124,15 +1124,17 @@ jobs:
           bad=0
           post() {
             conc=$(printf '%s\n' "$legs" | awk -F'\t' -v n="build ($2)" '$1 == n {print $2}')
-            case "$conc" in
-              success) state=success; desc="$2 build passed${TESTED:+ · $TESTED}" ;;
-              '')      state=failure; desc="no $2 build job in this run"; bad=1 ;;
-              *)       state=failure; desc="$2 build $conc -- see the run" ;;
-            esac
+            # A skipped matrix job keeps its unexpanded name, so a run stopped by the merge job has no leg to find.
             if [ -n "$CONFLICT" ]; then
-              desc=$CONFLICT
+              state=failure; desc=$CONFLICT
             elif [ "$MERGE_RESULT" = failure ]; then
-              desc="the merge job failed, so nothing was built -- see the run"
+              state=failure; desc="the merge job failed, so nothing was built -- see the run"
+            else
+              case "$conc" in
+                success) state=success; desc="$2 build passed${TESTED:+ · $TESTED}" ;;
+                '')      state=failure; desc="no $2 build job in this run"; bad=1 ;;
+                *)       state=failure; desc="$2 build $conc -- see the run" ;;
+              esac
             fi
             gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" --silent -f state="$state" -f context="$1" \
               -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" -f description="$desc" \
