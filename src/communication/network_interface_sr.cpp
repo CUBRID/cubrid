@@ -12265,13 +12265,28 @@ sloaddb_init (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
 
   args.unpack (unpacker);
 
+  int error_code;
+  /* new returns NULL on a server build (memory_wrapper.hpp) */
   load_session *session = new load_session (args);
-  session->set_client_type (thread_p->conn_entry->client_type);
+  if (session == NULL)
+    {
+      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, sizeof (load_session));
+    }
+  else
+    {
+      session->set_client_type (thread_p->conn_entry->client_type);
 
-  int error_code = session_set_load_session (thread_p, session);
+      error_code = session_set_load_session (thread_p, session);
+      if (error_code != NO_ERROR)
+	{
+	  delete session;
+	}
+    }
+
   if (error_code != NO_ERROR)
     {
-      delete session;
+      (void) return_error_to_client (thread_p, rid);
     }
 
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
@@ -12559,6 +12574,13 @@ sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
     }
 
 end:
+  if (error_code != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+      /* the client waits for a data packet when the size is not 0 */
+      buffer_size = 0;
+    }
+
   char *ptr2 = or_pack_int (reply, buffer_size);
   ptr2 = or_pack_int (ptr2, error_code);
 

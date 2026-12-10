@@ -3353,6 +3353,13 @@ session_set_load_session (THREAD_ENTRY * thread_p, load_session * load_session_p
       return ER_FAILED;
     }
 
+  if (load_session_p != NULL && state_p->load_session_p != NULL)
+    {
+      /* a client starts one load session at a time; do not lose the one in use */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INVALID_STATE, 0);
+      return ER_LDR_INVALID_STATE;
+    }
+
   state_p->load_session_p = load_session_p;
 
   return NO_ERROR;
