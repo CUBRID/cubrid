@@ -4556,7 +4556,9 @@ qo_generate_bitmap_heap_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_EN
     {
       return;
     }
-  if (qo_index_holds_minmax_column (planner->env, ni_entryp->head, range_terms))
+  /* a class hierarchy (a partitioned class) gets no min/max only scan: qo_plan_compute_iscan_sort_list () gives it no
+   * order, so its scans read every row of the range and may go through the bitmap */
+  if (!QO_NODE_IS_CLASS_HIERARCHY (nodep) && qo_index_holds_minmax_column (planner->env, ni_entryp->head, range_terms))
     {
       return;
     }
