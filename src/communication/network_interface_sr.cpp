@@ -6725,9 +6725,11 @@ null_list:
 
 	      if (page_ptr == NULL)
 		{
-		  /* reply without the first page, as for a list file with many pages: the query does not end here
-		   * (end_query_allowed stays false), so the client fetches the page */
+		  /* reply without the first page, as for a list file with many pages: the query must not end here
+		   * (end_query_allowed starts true for a query executed with commit), so that the client can fetch
+		   * the page */
 		  page_size = 0;
+		  end_query_allowed = false;
 		}
 	      /* for now, allow end query if there is only one page and more ... */
 	      else if (stran_can_end_after_query_execution (thread_p, query_flag, list_id, &end_query_allowed) != NO_ERROR)
