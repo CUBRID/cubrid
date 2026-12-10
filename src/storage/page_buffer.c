@@ -2154,6 +2154,7 @@ pgbuf_fix_with_retry (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MOD
 	case ER_LK_UNILATERALLY_ABORTED:	/* timeout */
 	case ER_LK_PAGE_TIMEOUT:
 	case ER_PAGE_LATCH_TIMEDOUT:
+	case ER_PB_FREE_BUFFER_TIMEDOUT:
 	  i++;
 	  break;
 	default:
@@ -9203,7 +9204,10 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 		{
 		  /* rollback, postpone operation, recovery, etc. must not fail by the timeout. like latch waits
 		   * (pgbuf_timed_sleep), wait again. the thread is still in the waiter queue and the entry lock is
-		   * held as for the first wait. */
+		   * held as for the first wait. a notification in the error log tells a long wait from a hang; it
+		   * leaves the error of this thread as it is. */
+		  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_PB_FREE_BUFFER_TIMEDOUT, 2, src_vpid->volid,
+			  src_vpid->pageid);
 		  pgbuf_make_latch_timeout (&to, pgbuf_latch_timeout_msecs);
 		  goto wait_again;
 		}
@@ -9228,9 +9232,10 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 
 	  if (r == ER_CSS_PTHREAD_COND_TIMEDOUT)
 	    {
-	      /* report it as the latch timeout of the page to fix: callers already treat that as a refused page fix
-	       * (PGBUF_IS_LATCH_REFUSED_ERROR), not as an unexpected error. */
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PAGE_LATCH_TIMEDOUT, 2, src_vpid->volid, src_vpid->pageid);
+	      /* a refused page fix (PGBUF_IS_LATCH_REFUSED_ERROR), not an unexpected error. a code of its own, not the
+	       * latch timeout: it names the wait, and it is not in the default call_stack_dump_activation_list, so
+	       * waits that time out together do not queue on the error log for call stack dumps. */
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PB_FREE_BUFFER_TIMEDOUT, 2, src_vpid->volid, src_vpid->pageid);
 	    }
 	}
     }

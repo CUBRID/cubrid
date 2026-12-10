@@ -1847,8 +1847,9 @@
 #define ER_HA_FK_CONSTRAINT_VIOLATION                       -1430
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
+#define ER_PB_FREE_BUFFER_TIMEDOUT                  -1433
 
-#define ER_LAST_ERROR                               -1433
+#define ER_LAST_ERROR                               -1434
 
 /*
  * CAUTION!

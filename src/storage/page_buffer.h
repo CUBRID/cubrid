@@ -208,7 +208,8 @@ typedef enum
  * (pgbuf_allocate_bcb ()). A caller that cannot retry has to return such an error rather than treat it
  * as a broken invariant. The set is the one pgbuf_fix_with_retry () already retries on. */
 #define PGBUF_IS_LATCH_REFUSED_ERROR(err) \
-  ((err) == ER_LK_PAGE_TIMEOUT || (err) == ER_PAGE_LATCH_TIMEDOUT || (err) == ER_LK_UNILATERALLY_ABORTED)
+  ((err) == ER_LK_PAGE_TIMEOUT || (err) == ER_PAGE_LATCH_TIMEDOUT || (err) == ER_LK_UNILATERALLY_ABORTED \
+   || (err) == ER_PB_FREE_BUFFER_TIMEDOUT)
 
 typedef enum
 {

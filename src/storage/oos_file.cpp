@@ -3678,10 +3678,10 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
 	      /* The error pgbuf_timed_sleep leaves when a page latch wait times out. */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, 0, "", "", 0);
 	    }
-	  else if (injected == ER_PAGE_LATCH_TIMEDOUT)
+	  else if (injected == ER_PB_FREE_BUFFER_TIMEDOUT)
 	    {
 	      /* The error pgbuf_allocate_bcb leaves when no page buffer is freed within the page latch timeout. */
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PAGE_LATCH_TIMEDOUT, 2, NULL_VOLID, NULL_PAGEID);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PB_FREE_BUFFER_TIMEDOUT, 2, NULL_VOLID, NULL_PAGEID);
 	    }
 	  else
 	    {
@@ -4181,8 +4181,8 @@ oos_reclaim_error_is_transient (int error)
     {
     case ER_CSS_PTHREAD_COND_TIMEDOUT:	/* a condition wait timed out */
     case ER_PB_ALL_BUFFERS_DIRTY:	/* no page buffer found, and no other error set */
-    case ER_PAGE_LATCH_TIMEDOUT:	/* page latch wait (pgbuf_timed_sleep) or free page buffer wait
-					 * (pgbuf_allocate_bcb) timed out */
+    case ER_PAGE_LATCH_TIMEDOUT:	/* page latch wait timed out (pgbuf_timed_sleep) */
+    case ER_PB_FREE_BUFFER_TIMEDOUT:	/* no page buffer freed within the page latch timeout (pgbuf_allocate_bcb) */
     case ER_LK_PAGE_TIMEOUT:
     case ER_LK_UNILATERALLY_ABORTED:
     case ER_OUT_OF_VIRTUAL_MEMORY:

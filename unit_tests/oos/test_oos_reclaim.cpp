@@ -339,7 +339,7 @@ TEST_F (OosReclaimTest, FailedReclaimOfACommittedIntentFailStopsInsteadOfReporti
 /* A committed intent runs as a postpone, which has no later run to be left to, so even an error vacuum's notification
  * consumer treats as transient stops the server there. Only that consumer leaves it to a later run of its log block
  * (CBRD-28377). A real page wait does not time out in a postpone (the transaction is not active, so it waits again);
- * the injected ER_PAGE_LATCH_TIMEDOUT stands for any error the consumer would leave to a later run. */
+ * the injected ER_PB_FREE_BUFFER_TIMEDOUT stands for any error the consumer would leave to a later run. */
 TEST_F (OosReclaimTest, TransientErrorInTheReclaimOfACommittedIntentStillFailStops)
 {
   std::vector<oos_chain_ref> chunks;
@@ -347,14 +347,14 @@ TEST_F (OosReclaimTest, TransientErrorInTheReclaimOfACommittedIntentStillFailSto
   const OID owner = OID_INITIALIZER;
 
   oos_test_set_reclaim_fail_stop_hook (record_fail_stop);
-  oos_test_fail_reclaim_after_chunk_deletes (1, ER_PAGE_LATCH_TIMEDOUT);
+  oos_test_fail_reclaim_after_chunk_deletes (1, ER_PB_FREE_BUFFER_TIMEDOUT);
 
   log_sysop_start (thread_p);
   ASSERT_EQ (oos_log_reclaim_intent (thread_p, oos_vfid, owner, 0, "unit test", {chunks[0]}), NO_ERROR);
   log_sysop_commit (thread_p);
 
   EXPECT_EQ (g_fail_stops, 1) << "a transient error in a committed intent's reclaim must stop the server";
-  EXPECT_EQ (g_fail_stop_error, ER_PAGE_LATCH_TIMEDOUT);
+  EXPECT_EQ (g_fail_stop_error, ER_PB_FREE_BUFFER_TIMEDOUT);
   er_clear ();
 
   /* What the stopped server leaves for restart recovery: a linked prefix from an intact head. */

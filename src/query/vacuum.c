@@ -1619,9 +1619,10 @@ vacuum_heap (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, MVCCID threshold_m
 	    }
 	  continue;
 	}
-      if (error_code == ER_OUT_OF_VIRTUAL_MEMORY)
+      if (error_code == ER_OUT_OF_VIRTUAL_MEMORY || error_code == ER_PB_FREE_BUFFER_TIMEDOUT)
 	{
-	  /* Keep the incomplete block retryable in both debug and release builds. */
+	  /* Keep the incomplete block retryable in both debug and release builds. A wait for a free page buffer that
+	   * timed out would wait again on the same page, so the block is left to a later run too. */
 	  break;
 	}
       if (error_code != NO_ERROR)
@@ -1866,9 +1867,10 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 	      vacuum_check_shutdown_interruption (thread_p, error_code);
 	      goto end;
 	    }
-	  if (error_code == ER_OUT_OF_VIRTUAL_MEMORY)
+	  if (error_code == ER_OUT_OF_VIRTUAL_MEMORY || error_code == ER_PB_FREE_BUFFER_TIMEDOUT)
 	    {
-	      /* The current sysop was aborted. Leave the block incomplete so this record can be retried. */
+	      /* The current sysop was aborted, or a page could not be fixed for want of a free page buffer. Leave the
+	       * block incomplete so this record can be retried. */
 	      goto end;
 	    }
 	  if (error_code != NO_ERROR)
@@ -2829,12 +2831,12 @@ vacuum_heap_get_hfid_and_file_type (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER 
     }
   assert (!OID_ISNULL (&class_oid));
 
-  /* Get HFID for class OID. A timed-out page fix is expected: it leaves the block for a later run
-   * (vacuum_check_shutdown_interruption). */
+  /* Get HFID for class OID. A wait for a free page buffer that timed out is expected: vacuum_heap () leaves the
+   * block for a later run. */
   error_code = file_descriptor_get (thread_p, vfid, &file_descriptor);
   if (error_code != NO_ERROR)
     {
-      assert_release (error_code == ER_PAGE_LATCH_TIMEDOUT);
+      assert_release (error_code == ER_PB_FREE_BUFFER_TIMEDOUT);
     }
   else
     {
@@ -2842,7 +2844,7 @@ vacuum_heap_get_hfid_and_file_type (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER 
       error_code = file_get_type (thread_p, vfid, &ftype);
       if (error_code != NO_ERROR)
 	{
-	  assert_release (error_code == ER_PAGE_LATCH_TIMEDOUT);
+	  assert_release (error_code == ER_PB_FREE_BUFFER_TIMEDOUT);
 	}
     }
   if (error_code != NO_ERROR)
@@ -2850,7 +2852,7 @@ vacuum_heap_get_hfid_and_file_type (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER 
       vacuum_er_log_error (VACUUM_ER_LOG_HEAP,
 			   "Failed to obtain heap file identifier for class %d|%d|%d)", OID_AS_ARGS (&class_oid));
 
-      assert_release (error_code == ER_PAGE_LATCH_TIMEDOUT);
+      assert_release (error_code == ER_PB_FREE_BUFFER_TIMEDOUT);
       return error_code;
     }
   if (HFID_IS_NULL (&helper->hfid) || (ftype != FILE_HEAP && ftype != FILE_HEAP_REUSE_SLOTS))
@@ -3854,6 +3856,11 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 		  // interrupted on shutdown
 		  goto end;
 		}
+	      if (error_code == ER_PB_FREE_BUFFER_TIMEDOUT)
+		{
+		  // no free page buffer for a b-tree page; leave the block, with the cleanup of this record, to a later run
+		  goto end;
+		}
 	      // unexpected case
 	      assert_release (false);
 	      vacuum_er_log (VACUUM_ER_LOG_BTREE | VACUUM_ER_LOG_WORKER,
@@ -4110,19 +4117,18 @@ vacuum_finished_block_vacuum (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data,
     }
   else
     {
-      /* Shutdown, allocation failures, timed-out page fixes and deferred OOS lookups and reclaims leave the block
-       * available for a later retry. */
+      /* Shutdown, allocation failures, timed-out waits for a free page buffer and deferred OOS lookups and reclaims
+       * leave the block available for a later retry. */
       int error_level =
 #if defined (SERVER_MODE)
 	thread_p->shutdown ? VACUUM_ER_LOG_WARNING : VACUUM_ER_LOG_ERROR;
 
 #if !defined (NDEBUG)
-      /* Other reasons for abandoning a worker job remain unexpected. A timed-out page fix leaves the block for a
-       * later run, as the release build does. */
+      /* Other reasons for abandoning a worker job remain unexpected. */
       assert (thread_p->shutdown || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY || vacuum_is_oos_deferral (er_errid ())
-	      || er_errid () == ER_PAGE_LATCH_TIMEDOUT);
+	      || er_errid () == ER_PB_FREE_BUFFER_TIMEDOUT);
       assert (vacuum_Data.shutdown_sequence.is_shutdown_requested () || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY
-	      || vacuum_is_oos_deferral (er_errid ()) || er_errid () == ER_PAGE_LATCH_TIMEDOUT);
+	      || vacuum_is_oos_deferral (er_errid ()) || er_errid () == ER_PB_FREE_BUFFER_TIMEDOUT);
 #endif /* !NDEBUG */
 
 #else /* !SERVER_MODE */
@@ -8478,9 +8484,9 @@ vacuum_check_shutdown_interruption (const THREAD_ENTRY * thread_p, int error_cod
   // 1. this is an active worker thread
   // 2. or server is shutting down
   // 3. or the block is left for a later run
-  // 4. or a page fix timed out, which also leaves the block for a later run
+  // 4. or a wait for a free page buffer timed out, which also leaves the block for a later run
   assert (!vacuum_is_thread_vacuum_worker (thread_p) || (thread_p->shutdown && error_code == ER_INTERRUPTED)
-	  || vacuum_is_oos_deferral (error_code) || error_code == ER_PAGE_LATCH_TIMEDOUT);
+	  || vacuum_is_oos_deferral (error_code) || error_code == ER_PB_FREE_BUFFER_TIMEDOUT);
 }
 
 //

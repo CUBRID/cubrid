@@ -590,7 +590,7 @@ fi_handler_page_latch_timeout (THREAD_ENTRY * thread_p, void *arg, const char *c
 /*
  * fi_handler_buffer_wait_timeout - fail as a wait for a free page buffer that timed out
  *
- * return: ER_PAGE_LATCH_TIMEDOUT
+ * return: ER_PB_FREE_BUFFER_TIMEDOUT
  *
  * Note: Leaves the error that pgbuf_allocate_bcb leaves when no buffer is freed within the page latch timeout. The
  *       caller passes no page, so the error names none.
@@ -598,8 +598,8 @@ fi_handler_page_latch_timeout (THREAD_ENTRY * thread_p, void *arg, const char *c
 static int
 fi_handler_buffer_wait_timeout (THREAD_ENTRY * thread_p, void *arg, const char *caller_file, const int caller_line)
 {
-  er_set (ER_ERROR_SEVERITY, caller_file, caller_line, ER_PAGE_LATCH_TIMEDOUT, 2, NULL_VOLID, NULL_PAGEID);
+  er_set (ER_ERROR_SEVERITY, caller_file, caller_line, ER_PB_FREE_BUFFER_TIMEDOUT, 2, NULL_VOLID, NULL_PAGEID);
 
-  return ER_PAGE_LATCH_TIMEDOUT;
+  return ER_PB_FREE_BUFFER_TIMEDOUT;
 }
 #endif

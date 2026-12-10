@@ -1062,14 +1062,14 @@ TEST_F (OosVacuumHeapSeamServer, NotifyConsumerOutsideAVacuumWorkerStillStopsOnA
   g_notify_fail_stops = 0;
   g_notify_fail_stop_error = NO_ERROR;
   oos_test_set_reclaim_fail_stop_hook (record_notify_fail_stop);
-  oos_test_fail_reclaim_after_chunk_deletes (0, ER_PAGE_LATCH_TIMEDOUT);
+  oos_test_fail_reclaim_after_chunk_deletes (0, ER_PB_FREE_BUFFER_TIMEDOUT);
   er_clear ();
   const int error_code = vacuum_oos_reclaim_notified_chains (thread_p, notify.data (), (int) notify.size ());
   oos_test_fail_reclaim_after_chunk_deletes (-1);
   er_clear ();
 
   EXPECT_EQ (g_notify_fail_stops, 1) << "without a later run of the block a timed-out wait must stop the server";
-  EXPECT_EQ (g_notify_fail_stop_error, ER_PAGE_LATCH_TIMEDOUT);
+  EXPECT_EQ (g_notify_fail_stop_error, ER_PB_FREE_BUFFER_TIMEDOUT);
   EXPECT_NE (error_code, ER_VACUUM_OOS_RECLAIM_DEFERRED) << "only a vacuum worker may leave the block for later";
   EXPECT_TRUE (chunk_is_present (chain_oid)) << "the failed reclaim deleted the chain";
 
