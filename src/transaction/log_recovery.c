@@ -2012,6 +2012,19 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
       chkpt_trans = (LOG_INFO_CHKPT_TRANS *) area;
     }
 
+  /* Grow the table at once for the transactions of the checkpoint, rather than a quarter at a time as each is found:
+   * the in-doubt 2PC branches a restart restores can be many more than the indices the table starts with. */
+  if (logtb_rv_keep_free_indices (thread_p, chkpt.ntrans) != NO_ERROR)
+    {
+      if (area != NULL)
+	{
+	  free_and_init (area);
+	}
+
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
+      return ER_FAILED;
+    }
+
   /* Add the transactions to the transaction table */
   for (i = 0; i < chkpt.ntrans; i++)
     {
