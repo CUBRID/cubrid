@@ -11860,8 +11860,8 @@ error:
 
 #if !defined (NDEBUG)
 /*
- * cdc_producer_fi_hold () - let a test hold the CDC producer right before it locks to wait, the point where a
- *                           preempted producer used to lose a wakeup (CBRD-28515)
+ * cdc_producer_fi_hold () - let a test hold the CDC producer around its waits, where a wakeup used to be lost
+ *                           (CBRD-28515)
  */
 static void
 cdc_producer_fi_hold (cubthread::entry * thread_p, FI_TEST_CODE code)
@@ -11944,6 +11944,10 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	    }
 	  cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
 	  pthread_mutex_unlock (&cdc_Gl.producer.lock);
+#if !defined (NDEBUG)
+	  /* the consumer keeps waking the producer until the size below is reset */
+	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_QUEUE_FULL_WOKEN_HOLD);
+#endif /* !NDEBUG */
 
 	  cdc_log ("cdc_loginfo_producer_execute : cdc_Gl.producer.state is in CDC_PRODUCER_STATE_RUN ");
 

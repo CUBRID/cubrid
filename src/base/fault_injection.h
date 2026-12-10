@@ -131,6 +131,8 @@ typedef enum
 							 * pause branch */
   FI_TEST_CDC_PRODUCER_QUEUE_FULL_WAIT_HOLD = 1100001,	/* hold the CDC producer right before it locks to wait in
 							 * its queue-full branch */
+  FI_TEST_CDC_PRODUCER_QUEUE_FULL_WOKEN_HOLD = 1100002,	/* hold the CDC producer right after it wakes up in its
+							 * queue-full branch, before it lets the consumer go */
 
   /* etc .... */
 
