@@ -3039,11 +3039,16 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	PT_NODE *arg1, *arg2;
 	PT_NODE *select_node = NULL, *order_by_link = NULL;
 	int index_of_order_by_link = -1;
+	PT_EXTRA_SPECS_FRAME *save_spec_frames = bind_arg->spec_frames;
+
+	/* break links to current scopes to bind_names in the WITH_CLAUSE, as PT_SELECT does */
+	bind_arg->scopes = NULL;
+	bind_arg->spec_frames = NULL;
+	pt_bind_names_in_with_clause (parser, node, bind_arg);
 
 	/* treat this just like a select with no from, so that we can properly get correlation level of sub-queries. */
 	bind_arg->scopes = &scopestack;
-
-	pt_bind_names_in_with_clause (parser, node, bind_arg);
+	bind_arg->spec_frames = save_spec_frames;
 
 	/* change order by link in UNION/INTERSECTION/DIFFERENCE query into the tail of first select query's order by
 	 * list for bind names (It will be restored after bind names.) */
