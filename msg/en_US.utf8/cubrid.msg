@@ -1576,7 +1576,8 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1433 Cannot prepare the transaction: %1$d transactions are already prepared and wait for their decision. Raise up max_prepared_transactions parameter.
 
-1434 Last Error
+1434 Cannot define class %1$s because its fixed-length columns alone make every record at least %2$d bytes, which exceeds the maximum record size (%3$d bytes). A record must fit in one page, and fixed-length columns take their full size even when NULL and cannot move to out-of-row storage (OOS). Reduce the size or number of fixed-length columns.
+1435 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

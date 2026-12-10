@@ -246,6 +246,7 @@ extern int sm_att_default_value (MOP classop, const char *name, DB_VALUE * value
 				 DB_DEFAULT_EXPR_TYPE ** on_update_expr);
 
 extern int sm_class_check_uniques (MOP classop);
+extern INT64 sm_min_record_size (SM_ATTRIBUTE * attributes);
 extern BTID *sm_find_index (MOP classop, char **att_names, int num_atts, bool unique_index_only,
 			    bool skip_prefix_length_index, BTID * btid);
 

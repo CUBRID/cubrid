@@ -586,7 +586,7 @@ add_subdirectory(sql)
 # Each GoogleTest case owns a private registry and database; never use shared unittestdb here.
 string(CONCAT oos_workspace_loader_filter
   "OosWorkspaceTest.StandaloneLoaderStoresOos:"
-  "OosWorkspaceTest.LoaderRejectsOosBigoneButKeepsOrdinaryBigone:"
+  "OosWorkspaceTest.LoaderRejectsEveryBigoneUserRecord:"
   "OosWorkspaceTest.LoaderPreservesForwardAndBackwardReferences"
 )
 add_test(NAME test_oos_workspace_loader COMMAND test_oos_workspace
