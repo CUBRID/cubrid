@@ -8755,7 +8755,8 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
  *       through that descriptor before it gives the descriptor up, except in la_shutdown that keeps the record.
  *       So a record of this log path found without the descriptor was left by a previous process.
  *       Nobody else clears it, and the applylogdb of another log path would wait for it forever.
- *       The record is checked once per process, and again after LA_OWNER_RECORD_RETRY_INTERVAL if the check fails.
+ *       The record is checked once per process, and again after LA_OWNER_RECORD_RETRY_INTERVAL if the check fails,
+ *       including when another process holds the lock file at that moment.
  */
 static void
 la_clear_stale_dbname_owner (void)

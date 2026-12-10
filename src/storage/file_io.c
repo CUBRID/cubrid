@@ -1501,7 +1501,8 @@ fileio_unlock_la_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
 /*
  * fileio_clear_la_dbname_owner () - Clear an applylogdb database lock owner record that a previous applylogdb
  *                                   process of the same log path left behind
- *   return: NO_ERROR, or ER_FAILED if the lock file cannot be opened, locked, read or truncated
+ *   return: NO_ERROR, or ER_FAILED if the lock file cannot be opened, locked (including a lock held by another
+ *           process), read or truncated
  *
  *   db_name(in): database name
  *   log_path(in): log file path of the caller
@@ -1549,18 +1550,11 @@ fileio_clear_la_dbname_owner (char *db_name, char *log_path, int *owner_pid, boo
 
   if (fileio_lock_file_write (fd, 0, SEEK_SET, 0) < 0)
     {
-      if (errno == EAGAIN || errno == EACCES)
-	{
-	  /* another applylogdb holds the lock now, so the record is its own */
-	  error = NO_ERROR;
-	}
-      else
-	{
-	  er_log_debug (ARG_FILE_LINE, "unable to lock lock_file (%s), errno %d", lock_path, errno);
-	  error = ER_FAILED;
-	}
+      /* The holder may be another applylogdb that only checks the record for a moment in this function,
+       * so a held lock does not tell whose record it is. Let the caller check again later. */
+      er_log_debug (ARG_FILE_LINE, "unable to lock lock_file (%s), errno %d", lock_path, errno);
       fileio_close (fd);
-      return error;
+      return ER_FAILED;
     }
 
   while (total < (ssize_t) sizeof (record) - 1)
