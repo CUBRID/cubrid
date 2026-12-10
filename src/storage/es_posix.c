@@ -506,7 +506,8 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, char *
 
       if (realpath (path, resolved) == NULL)
 	{
-	  /* a missing file is a read error as it was before the check, not a refused path */
+	  /* a path that cannot be resolved (missing file, loop, no access) is an I/O error as stat () gave before
+	   * the check, not a refused path */
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", path);
 	  return ER_ES_GENERAL;
 	}
@@ -514,7 +515,7 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, char *
       /* the name must not be a link to a file of another form, such as the key file */
       if (es_is_lob_file_path (resolved))
 	{
-	  /* open the file checked, not a link put in its place after the check */
+	  /* open the resolved file, so a link the last component pointed to cannot be redirected after the check */
 	  if (io_path != NULL)
 	    {
 	      strcpy (io_path, resolved);
