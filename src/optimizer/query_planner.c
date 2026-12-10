@@ -505,6 +505,9 @@ static PT_NODE *qo_check_serial_subquery (PARSER_CONTEXT * parser, PT_NODE * tre
 static PT_NODE *qo_check_hjoin_term_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *qo_skip_subquery (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static int qo_query_serial_level (QO_ENV * env);
+static PT_NODE *qo_check_groupby_skip_serial_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
+						  int *continue_walk);
+static bool qo_groupby_skip_runs_parallel (QO_PLAN * scan);
 static bool qo_check_orderby_skip_descending (QO_PLAN * plan);
 static bool qo_check_skip_term (QO_ENV * env, BITSET visited_segs, QO_TERM * term, BITSET * visited_terms,
 				BITSET * cur_visited_terms);
@@ -7831,11 +7834,145 @@ qo_query_serial_level (QO_ENV * env)
 }
 
 /*
+ * qo_check_groupby_skip_serial_agg () - parser_walk_tree callback looking for what keeps a GROUP BY skip serial
+ *   return:
+ *   parser(in):
+ *   tree(in):
+ *   arg(in/out): bool *, set when such a node is found
+ *   continue_walk(in/out):
+ *
+ * Note: the PT counterparts of what is_groupby_skip_parallel () (px_scan_checker.cpp) rejects: groupby_num (),
+ *	 a DISTINCT aggregate and an aggregate whose partial results the leader cannot combine
+ *	 (is_combinable_function ()). Keep the two in sync.
+ */
+static PT_NODE *
+qo_check_groupby_skip_serial_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  *continue_walk = PT_CONTINUE_WALK;
+  if (tree == NULL || !pt_is_aggregate_function (parser, tree))
+    {
+      return tree;
+    }
+
+  switch (tree->info.function.function_type)
+    {
+    case PT_COUNT_STAR:
+    case PT_COUNT:
+    case PT_MIN:
+    case PT_MAX:
+    case PT_SUM:
+    case PT_AVG:
+    case PT_AGG_BIT_AND:
+    case PT_AGG_BIT_OR:
+    case PT_AGG_BIT_XOR:
+    case PT_JSON_ARRAYAGG:
+    case PT_JSON_OBJECTAGG:
+    case PT_STDDEV:
+    case PT_STDDEV_POP:
+    case PT_STDDEV_SAMP:
+    case PT_VARIANCE:
+    case PT_VAR_POP:
+    case PT_VAR_SAMP:
+      if (tree->info.function.all_or_distinct == PT_DISTINCT)
+	{
+	  *found = true;
+	}
+      break;
+
+    default:
+      *found = true;
+      break;
+    }
+
+  if (*found)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return tree;
+}
+
+/*
+ * qo_groupby_skip_runs_parallel () - does the executor split a GROUP BY skip scan among parallel workers
+ *   return: true or false
+ *   scan(in): a full index scan read for the GROUP BY order (QO_SCANMETHOD_INDEX_GROUPBY_SCAN)
+ *
+ * Note: such a scan is kept only to skip the GROUP BY (qo_check_plan_on_info ()). Whether the skip runs in parallel
+ *	 is decided after the plan is chosen, by qo_apply_parallel_index_scan_threshold () and is_groupby_skip_parallel ()
+ *	 (px_scan_checker.cpp); this mirrors both before (CBRD-27187). Keep them in sync. A GROUP BY that stops at its
+ *	 LIMIT, which runs serially, gets no discount from qo_parallel_cost_divisor ().
+ */
+static bool
+qo_groupby_skip_runs_parallel (QO_PLAN * scan)
+{
+  QO_ENV *env;
+  PT_NODE *tree;
+  QO_ATTR_CUM_STATS *cum_stats;
+  QO_TERM *termp;
+  BITSET_ITERATOR iter;
+  double sel;
+  bool found = false;
+  int t;
+
+  if (scan->info == NULL || (env = scan->info->env) == NULL || (tree = QO_ENV_PT_TREE (env)) == NULL
+      || !PT_IS_SELECT (tree) || scan->plan_un.scan.index == NULL)
+    {
+      return false;
+    }
+
+  /* a PARALLEL hint bypasses the size checks of qo_apply_parallel_index_scan_threshold () */
+  if (!(tree->info.query.q.select.hint & PT_HINT_PARALLEL))
+    {
+      cum_stats = &scan->plan_un.scan.index->cum_stats;
+      if (!cum_stats->is_indexed || cum_stats->pages <= 0)
+	{
+	  return false;
+	}
+
+      if (qo_is_index_covering_scan (scan)
+	  && qo_groupby_skip_rows_per_group (scan, tree) < QO_PARALLEL_GROUPBY_SKIP_MIN_ROWS_PER_GROUP)
+	{
+	  return false;
+	}
+
+      sel = 1.0;
+      for (t = bitset_iterate (&(scan->plan_un.scan.terms), &iter); t != -1; t = bitset_next_member (&iter))
+	{
+	  termp = QO_ENV_TERM (env, t);
+	  if (!QO_TERM_IS_FLAGED (termp, QO_TERM_SEL_FROM_HISTOGRAM))
+	    {
+	      return false;
+	    }
+	  sel *= QO_TERM_SELECTIVITY (termp);
+	}
+
+      if (ceil (MIN (sel, 1.0) * (double) cum_stats->pages)
+	  < (double) prm_get_integer_value (PRM_ID_PARALLEL_INDEX_SCAN_PAGE_THRESHOLD))
+	{
+	  return false;
+	}
+    }
+
+  (void) parser_walk_tree (QO_ENV_PARSER (env), tree->info.query.q.select.list, qo_skip_subquery, NULL,
+			   qo_check_groupby_skip_serial_agg, &found);
+  if (!found)
+    {
+      (void) parser_walk_tree (QO_ENV_PARSER (env), tree->info.query.q.select.having, qo_skip_subquery, NULL,
+			       qo_check_groupby_skip_serial_agg, &found);
+    }
+
+  return !found;
+}
+
+/*
  * qo_scan_runs_parallel () - does the executor split this scan among parallel workers
- *   return: true for a heap scan of at least parallel_scan_page_threshold pages
+ *   return: true for a heap scan of at least parallel_scan_page_threshold pages, and for a full index scan read for
+ *	     the GROUP BY order that the GROUP BY skip runs in parallel (qo_groupby_skip_runs_parallel ())
  *   scan(in):
  *
- * Note: index scans are treated as serial. parallel_scan_page_threshold is a server-only
+ * Note: other index scans are treated as serial. parallel_scan_page_threshold is a server-only
  *	 parameter, so a CS client always sees its default (256) here while SA mode reads
  *	 cubrid.conf; test_mode lowers only the server's copy (prm_tune_parameters (),
  *	 SERVER_MODE). Do not give it PRM_FOR_CLIENT / PRM_FORCE_SERVER: plan choices must not
@@ -7844,11 +7981,13 @@ qo_query_serial_level (QO_ENV * env)
 static bool
 qo_scan_runs_parallel (QO_PLAN * scan)
 {
-  return (scan->plan_type == QO_PLANTYPE_SCAN && qo_is_seq_scan (scan)
+  return (scan->plan_type == QO_PLANTYPE_SCAN
 	  && !(qo_plan_select_hint (scan) & PT_HINT_NO_PARALLEL_SCAN)
 	  && (scan->info == NULL || qo_query_serial_level (scan->info->env) == QO_SERIAL_NONE)
-	  && ((double) QO_NODE_TCARD (scan->plan_un.scan.node)
-	      >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD)));
+	  && ((qo_is_seq_scan (scan)
+	       && ((double) QO_NODE_TCARD (scan->plan_un.scan.node)
+		   >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD)))
+	      || (qo_is_iscan_from_groupby (scan) && qo_groupby_skip_runs_parallel (scan))));
 }
 
 /*

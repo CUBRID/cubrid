@@ -3699,10 +3699,6 @@ qo_find_driving_scan_plan (QO_PLAN * plan)
   return NULL;
 }
 
-/* a covered group by skip with fewer rows per group runs serially: measured on 1M rows (CBRD-27664), 4 workers
- * lose at 1 row per group, tie at 2-3 and win from 5 */
-#define QO_PARALLEL_GROUPBY_SKIP_MIN_ROWS_PER_GROUP 3.0
-
 /*
  * qo_groupby_skip_rows_per_group () - rows per group of a group by skip scan, from the index statistics
  *   return: the table's rows over the keys of the index prefix ending at the last GROUP BY column,
