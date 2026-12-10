@@ -9056,6 +9056,15 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
       return 0;			/* not applicable */
     }
 
+  if (pt_has_analytic (env->parser, tree))
+    {
+      /* an analytic function of this block is computed over every row the scan returns, before DISTINCT, while a
+       * loose scan returns one row for each value of the key prefix and skips the rest: COUNT (*) OVER () would count
+       * the prefix values, not the rows (CBRD-28641). A GROUP BY with analytic functions is planned with them in an
+       * outer query, so the grouping block itself keeps the loose scan. */
+      return 0;			/* not applicable */
+    }
+
   if (index_entry->cover_segments
       && (tree->info.query.all_distinct == PT_DISTINCT || PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_HAS_AGG)))
     {

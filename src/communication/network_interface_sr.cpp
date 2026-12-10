@@ -8316,7 +8316,10 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
   const size_t malloc_size_per_class = (sizeof (char *) + sizeof (LOCK) + sizeof (int) + sizeof (int) + sizeof (OID)
 					+ sizeof (int));
   char *malloc_area;
-  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE) a_reply;
+  bool auth_own_change;
+  INT64 auth_epoch;
+  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE + OR_INT_SIZE
+		  + OR_INT64_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
   found_lockhint = NULL;
@@ -8418,6 +8421,12 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
   ptr = or_pack_int (ptr, content_size);
 
   ptr = or_pack_int (ptr, allfind);
+
+  /* the authorization epoch that the transaction's reads see, so that the client can keep the privileges it computed
+   * in an earlier transaction while no authorization change has committed since */
+  auth_epoch = logtb_get_auth_epoch_of_view (thread_p, &auth_own_change);
+  ptr = or_pack_int (ptr, auth_own_change ? 1 : 0);
+  ptr = or_pack_int64 (ptr, auth_epoch);
 
   if (copy_area == NULL && found_lockhint == NULL)
     {
