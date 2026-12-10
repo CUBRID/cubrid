@@ -7776,30 +7776,6 @@ sqmgr_dump_query_cache (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 }
 
 /*
- * sqp_get_sys_timestamp -
- *
- * return:
- *
- *   rid(in):
- *
- * NOTE:
- */
-void
-sqp_get_sys_timestamp (THREAD_ENTRY *thread_p, unsigned int rid, char *request_ignore, int reqlen_ignore)
-{
-#if defined(ENABLE_UNUSED_FUNCTION)
-  OR_ALIGNED_BUF (OR_UTIME_SIZE) a_reply;
-  char *reply = OR_ALIGNED_BUF_START (a_reply);
-
-  DB_VALUE sys_timestamp;
-
-  db_sys_timestamp (&sys_timestamp);
-  (void) or_pack_utime (reply, * (DB_TIMESTAMP *) db_get_timestamp (&sys_timestamp));
-  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
-#endif /* ENABLE_UNUSED_FUNCTION */
-}
-
-/*
  * sserial_get_current_value -
  *
  * return:
