@@ -4113,9 +4113,9 @@ log_sysop_end_final (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
  *				LOG_SYSOP_END. It runs exactly once.
  *
  * note: a manual logical postpone runs outside any system operation during the transaction postpone phase, and may
- *	 commit its own system operations (e.g. a b-tree merge, which must be committed before its pages are unlatched).
- *	 Such a postpone must give the same result when it is run again: a crash after the system operation commit and
- *	 before the postpone is marked as run makes recovery run the postpone again.
+ *	 commit its own system operations (e.g. a b-tree merge, which must commit while the nodes it merged into are
+ *	 still latched). A crash after such a commit and before the run-postpone record of the postpone makes recovery
+ *	 run the postpone again from the start, and it must then give the same result.
  */
 void
 log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_record, int data_size, const char *data,
@@ -9046,11 +9046,11 @@ log_execute_run_postpone (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_REC_RE
   rcv.length = redo->length;
   rcv.data = redo_rcv_data;
 
-  if (VPID_ISNULL (&rcv_vpid) || RCV_IS_LOGICAL_RUN_POSTPONE_MANUAL (rcvindex))
+  if (RCV_IS_LOGICAL_LOG (&rcv_vpid, rcvindex) || RCV_IS_LOGICAL_RUN_POSTPONE_MANUAL (rcvindex))
     {
-      /* logical. A manual logical postpone finds its own pages: the page it logged (e.g. the b-tree leaf of
-       * RVBT_DELETE_OBJECT_POSTPONE, logged for the TDE decision) may have been deallocated and reused since, which
-       * does not mean the postpone has nothing left to do. */
+      /* logical as for rollback (RCV_IS_LOGICAL_LOG), or a manual run postpone. Either finds its own pages: the page
+       * it logged (e.g. the b-tree leaf of RVBT_DELETE_OBJECT_POSTPONE, logged for the TDE decision) may have been
+       * deallocated and reused since, which does not mean the postpone has nothing left to do. */
       rcv.pgptr = NULL;
     }
   else
