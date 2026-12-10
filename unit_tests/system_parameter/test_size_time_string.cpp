@@ -53,6 +53,10 @@ TEST_CASE ("a size value that is an integer number of bytes is read", "[sysprm][
 
   REQUIRE (size_ok ("0", &v));
   REQUIRE (v == 0);
+  REQUIRE (size_ok ("0.0", &v));
+  REQUIRE (v == 0);
+  REQUIRE (size_ok ("0e-999", &v));
+  REQUIRE (v == 0);
   REQUIRE (size_ok ("4096", &v));
   REQUIRE (v == 4096);
   REQUIRE (size_ok ("4K", &v));
@@ -86,6 +90,10 @@ TEST_CASE ("a positive size value less than one byte is refused", "[sysprm][size
   REQUIRE_FALSE (size_ok ("0.9B", &v));
   REQUIRE_FALSE (size_ok ("0.0001K", &v));
   REQUIRE_FALSE (size_ok ("1e-300", &v));
+  /* strtod () reads these as 0 with ERANGE; they are not an explicit 0 */
+  REQUIRE_FALSE (size_ok ("1e-999", &v));
+  REQUIRE_FALSE (size_ok ("1e-999K", &v));
+  REQUIRE_FALSE (size_ok ("-1e-999", &v));
 }
 
 TEST_CASE ("a size value that is not a finite number in the UINT64 range is refused", "[sysprm][size]")
@@ -107,6 +115,8 @@ TEST_CASE ("a time value that is an integer number of milliseconds is read", "[s
 
   REQUIRE (time_ok ("0", &v));
   REQUIRE (v == 0);
+  REQUIRE (time_ok ("0.0s", &v));
+  REQUIRE (v == 0);
   REQUIRE (time_ok ("100", &v));
   REQUIRE (v == 100);
   REQUIRE (time_ok ("100ms", &v));
@@ -126,6 +136,10 @@ TEST_CASE ("a positive time value less than one millisecond is refused", "[syspr
   REQUIRE_FALSE (time_ok ("0.5", &v));
   REQUIRE_FALSE (time_ok ("0.5ms", &v));
   REQUIRE_FALSE (time_ok ("0.0001s", &v));
+  /* strtod () reads these as 0 or -0 with ERANGE; they are not an explicit 0 */
+  REQUIRE_FALSE (time_ok ("1e-999", &v));
+  REQUIRE_FALSE (time_ok ("1e-999s", &v));
+  REQUIRE_FALSE (time_ok ("-1e-999", &v));
 }
 
 TEST_CASE ("a negative time value is kept as it is only when it is an integer with a valid unit", "[sysprm][time]")

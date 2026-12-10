@@ -23,6 +23,7 @@
 #ident "$Id$"
 
 #include <ctype.h>
+#include <errno.h>
 #include <assert.h>
 #if !defined(WINDOWS)
 #include <fcntl.h>
@@ -1184,10 +1185,16 @@ util_size_string_to_byte (UINT64 * size_num, const char *size_str)
     }
   *size_num = 0;
 
+  errno = 0;
   val = strtod (size_str, &end);
   if (end == size_str || !isfinite (val))
     {
       /* "nan" or "inf" cannot be converted to an integer */
+      return ER_FAILED;
+    }
+  if (errno == ERANGE)
+    {
+      /* a value too small for a double, such as "1e-999", is read as 0 (or -0); it is not an explicit 0 */
       return ER_FAILED;
     }
 
@@ -1326,10 +1333,16 @@ util_time_string_to_msec (INT64 * msec_num, char *time_str)
     }
   *msec_num = 0;
 
+  errno = 0;
   val = strtod (time_str, &end);
   if (end == time_str || !isfinite (val))
     {
       /* "nan" or "inf" cannot be converted to an integer */
+      return ER_FAILED;
+    }
+  if (errno == ERANGE)
+    {
+      /* a value too small for a double, such as "1e-999", is read as 0 (or -0); it is not an explicit 0 */
       return ER_FAILED;
     }
 
