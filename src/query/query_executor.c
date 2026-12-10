@@ -4233,6 +4233,8 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   new_xasl_state->vd.lrand = xasl_state_p->vd.lrand;
   new_xasl_state->vd.sys_datetime = xasl_state_p->vd.sys_datetime;
   new_xasl_state->vd.sys_epochtime = xasl_state_p->vd.sys_epochtime;
+  new_xasl_state->vd.sys_tz_offset_mins = xasl_state_p->vd.sys_tz_offset_mins;
+  new_xasl_state->vd.sys_tz_offset_set = xasl_state_p->vd.sys_tz_offset_set;
   /* a copy runs on its own thread, which reads the class statistics again */
   new_xasl_state->vd.class_stats_memo = NULL;
   DB_VALUE *values = NULL;
@@ -21800,7 +21802,7 @@ qexec_remove_duplicates_for_replace (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * s
 				     PRUNING_CONTEXT * pcontext, int *removed_count)
 {
   /* *INDENT-OFF* */
-  heap_pending_record pending;
+  heap_pending_record pending (thread_p);
   /* *INDENT-ON* */
   RECDES new_recdes;
   int i = 0;
@@ -22031,7 +22033,7 @@ qexec_oid_of_duplicate_key_update (THREAD_ENTRY * thread_p, HEAP_SCANCACHE ** pr
 				   RECDES * unique_recdes_p, int op_type)
 {
   /* *INDENT-OFF* */
-  heap_pending_record pending;
+  heap_pending_record pending (thread_p);
   /* *INDENT-ON* */
   RECDES recdes;
   int i = 0;
@@ -28009,6 +28011,8 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   c_time_struct = localtime_r (&sec, &tm_val);
 
   xasl_state.vd.sys_epochtime = (DB_TIMESTAMP) sec;
+  xasl_state.vd.sys_tz_offset_mins = 0;
+  xasl_state.vd.sys_tz_offset_set = false;
 
   if (c_time_struct == NULL)
     {

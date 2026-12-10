@@ -1847,9 +1847,11 @@
 #define ER_HA_FK_CONSTRAINT_VIOLATION                       -1430
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
-#define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1433
+#define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
 
-#define ER_LAST_ERROR                               -1434
+#define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1434
+
+#define ER_LAST_ERROR                               -1435
 
 /*
  * CAUTION!

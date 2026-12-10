@@ -556,7 +556,7 @@ extern int ws_map (MAPFUNC function, void *args);
 /* Transaction management support */
 extern void ws_reset_authorization_cache (void);
 extern void ws_clear_hints (MOP obj, bool leave_pinned);
-extern void ws_clear_all_hints (bool retain_lock);
+extern void ws_clear_all_hints (bool retain_lock, bool committed);
 extern void ws_abort_mops (bool only_unpinned);
 extern void ws_set_defer_free (bool defer);
 extern void ws_decache_allxlockmops_but_norealclasses (void);
@@ -702,6 +702,7 @@ public:
   void ws_init_repl_objs (void);
   void ws_clear_all_repl_objs (void);
   void ws_discard_last_repl_objs (int count);
+  WS_REPL_OBJ *ws_detach_trailing_oos_repl_objs (void);
   void ws_free_repl_obj (WS_REPL_OBJ * obj);
   int ws_get_repl_obj_count (void) const;
   WS_REPL_OBJ *ws_get_repl_obj_from_list (void);
