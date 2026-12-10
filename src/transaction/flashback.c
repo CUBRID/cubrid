@@ -1172,14 +1172,15 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 		   * INSERT record for reserve OID (REC_ASSIGN_ADDRESS) then UPDATE to some record.
 		   * And this is a sequence for INSERT a record with OID reservation.
 		   * undo record with REC_ASSIGN_ADDRESS type has no undo image to extract, so this will be treated as INSERT
-		   * CUBRID engine used to do INSERT a record like this way,
-		   * for instance CREATE a class or INSERT a record by trigger execution */
-
-		  assert (rec_type == LOG_SUPPLEMENT_TRIGGER_UPDATE);
+		   * A client inserts a new object this way when it assigns the object a permanent OID
+		   * before flushing it (at commit, for instance), whether or not a trigger is involved.
+		   * A trigger action whose insert runs on the client does the same.
+		   * Only rec_type tells whether a trigger made the change. */
 
 		  error =
-		    cdc_make_dml_loginfo (thread_p, trid, context->user, CDC_TRIGGER_INSERT, classoid, NULL,
-					  &redo_recdes, log_info_entry, true);
+		    cdc_make_dml_loginfo (thread_p, trid, context->user,
+					  rec_type == LOG_SUPPLEMENT_UPDATE ? CDC_INSERT : CDC_TRIGGER_INSERT, classoid,
+					  NULL, &redo_recdes, log_info_entry, true);
 		}
 	      else
 		{
