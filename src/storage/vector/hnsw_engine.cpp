@@ -385,6 +385,52 @@ namespace cubvector
 
   /* ==================== hnsw_iter_state ==================== */
 
+  namespace
+  {
+    constexpr size_t TLS_VISITED_MAX_NODES = 16000000u;
+
+    struct tls_visited_pool
+    {
+      bool in_use = false;
+      uint32_t gen = 0;
+      std::vector<uint32_t> stamps;
+    };
+
+    thread_local tls_visited_pool g_tls_visited;
+  } /* anonymous namespace */
+
+  hnsw_iter_state::~hnsw_iter_state () noexcept
+  {
+    release_visited_table ();
+  }
+
+  void hnsw_iter_state::release_visited_table () noexcept
+  {
+    if (owns_tls_visited_)
+      {
+	g_tls_visited.in_use = false;
+	owns_tls_visited_ = false;
+      }
+    visited_stamps_ = nullptr;
+    visited_stamps_size_ = 0;
+    visited_gen_ = 0;
+  }
+
+  bool hnsw_iter_state::visited_test_and_set (node_id_t id)
+  {
+    if (visited_stamps_ != nullptr && id >= 0 && static_cast<size_t> (id) < visited_stamps_size_)
+      {
+	uint32_t &slot = visited_stamps_[static_cast<size_t> (id)];
+	if (slot == visited_gen_)
+	  {
+	    return true;
+	  }
+	slot = visited_gen_;
+	return false;
+      }
+    return !visited_overflow_.insert (id).second;
+  }
+
   cached_node_ptr hnsw_iter_state::load_node (cubthread::entry *thread_p, int16_t level,
 					      node_id_t id, int &err) noexcept
   {
@@ -405,7 +451,8 @@ namespace cubvector
 			     const float *query_fp32,
 			     uint16_t dim,
 			     int32_t initial_ef,
-			     int32_t max_scan_tuples) noexcept
+			     int32_t max_scan_tuples,
+			     bool has_filter) noexcept
   {
     if (store == nullptr || query_fp32 == nullptr || !is_valid_dimension (dim))
       {
@@ -414,6 +461,7 @@ namespace cubvector
 
     try
       {
+	release_visited_table ();
 	store_ = store;
 	cache_ = cache;
 	delta_ = delta;
@@ -421,8 +469,11 @@ namespace cubvector
 	max_scan_tuples_ = std::max<int32_t> (cur_ef_, max_scan_tuples);
 	visited_count_ = 0;
 	exhausted_ = false;
-	visited_.clear ();
-	emitted_.clear ();
+	has_filter_ = has_filter;
+	first_pass_ = true;
+	visited_overflow_.clear ();
+	overflow_frontier_.clear ();
+	overflow_ready_.clear ();
 	while (!frontier_.empty ())
 	  {
 	    frontier_.pop ();
@@ -444,6 +495,31 @@ namespace cubvector
 	if (meta_.dim != dim)
 	  {
 	    return ER_VECTOR_DIMENSION_MISMATCH;
+	  }
+
+	/* Acquire thread-local generation-stamped visited array (zero heap mallocs on steady state). */
+	if (!g_tls_visited.in_use)
+	  {
+	    size_t want = (meta_.next_node_id > 0) ? (static_cast<size_t> (meta_.next_node_id) + 64u) : 1024u;
+	    if (want > TLS_VISITED_MAX_NODES)
+	      {
+		want = TLS_VISITED_MAX_NODES;
+	      }
+	    if (g_tls_visited.stamps.size () < want)
+	      {
+		g_tls_visited.stamps.resize (want, 0);
+	      }
+	    g_tls_visited.gen += 1u;
+	    if (g_tls_visited.gen == 0u)
+	      {
+		std::fill (g_tls_visited.stamps.begin (), g_tls_visited.stamps.end (), 0u);
+		g_tls_visited.gen = 1u;
+	      }
+	    g_tls_visited.in_use = true;
+	    owns_tls_visited_ = true;
+	    visited_stamps_ = g_tls_visited.stamps.data ();
+	    visited_stamps_size_ = g_tls_visited.stamps.size ();
+	    visited_gen_ = g_tls_visited.gen;
 	  }
 
 	query_fp32_.assign (query_fp32, query_fp32 + dim);
@@ -534,7 +610,7 @@ namespace cubvector
 	  }
 
 	/* Seed level 0 stateful priority queue */
-	visited_.insert (cur_id);
+	(void) visited_test_and_set (cur_id);
 	visited_count_ = 1;
 	hnsw_candidate seed { cur_dist, cur_id, cur_l0->row_oid };
 	frontier_.push (seed);
@@ -570,9 +646,34 @@ namespace cubvector
 	  }
 
 	int err = NO_ERROR;
+	const bool strict_algo2 = (!has_filter_ && first_pass_);
 	const size_t target_ef = static_cast<size_t> (std::max<int32_t> (batch_size, cur_ef_));
 
-	/* Standard HNSW beam search (Algorithm 2) stopping ONLY when closest frontier node
+	/* If an unfiltered query needed a 2nd pass (due to tombstones or MVCC invisibility),
+	 * restore any pruned frontier/ready nodes so iterative expansion stays lossless. */
+	if (!strict_algo2)
+	  {
+	    if (!overflow_frontier_.empty ())
+	      {
+		for (const auto &c : overflow_frontier_)
+		  {
+		    frontier_.push (c);
+		  }
+		overflow_frontier_.clear ();
+	      }
+	    if (!overflow_ready_.empty ())
+	      {
+		for (const auto &c : overflow_ready_)
+		  {
+		    ready_heap_.push (c);
+		  }
+		overflow_ready_.clear ();
+	      }
+	  }
+
+	const uint64_t idx_id = store_->index_id ();
+
+	/* Standard HNSW beam search (Algorithm 2) stopping when closest frontier node
 	 * is farther than the worst (farthest) node in the current ef-sized beam_w_ max-heap,
 	 * AND we have at least batch_size unemitted ready candidates. */
 	while (!frontier_.empty () && visited_count_ < max_scan_tuples_)
@@ -598,11 +699,10 @@ namespace cubvector
 
 	    for (node_id_t nb_id : l0->neighbors)
 	      {
-		if (visited_.find (nb_id) != visited_.end ())
+		if (visited_test_and_set (nb_id))
 		  {
 		    continue;
 		  }
-		visited_.insert (nb_id);
 		visited_count_++;
 
 		cached_node_ptr nb_l0 = load_node (thread_p, 0, nb_id, err);
@@ -617,22 +717,39 @@ namespace cubvector
 
 		float d = eval_dist_to_query (*nb_l0);
 		hnsw_candidate nc { d, nb_id, nb_l0->row_oid };
+		const bool is_live = (!nb_l0->is_deleted
+				      && (delta_ == nullptr || !delta_->is_deleted (idx_id, nb_id)));
 
-		/* Always keep in frontier & ready_heap so subsequent iterative expansions
-		 * can seamlessly explore wider neighborhoods without restarting HNSW! */
-		frontier_.push (nc);
 		if (beam_w_.size () < target_ef || d < beam_w_.top ().dist)
 		  {
+		    frontier_.push (nc);
 		    beam_w_.push (nc);
 		    if (beam_w_.size () > target_ef)
 		      {
 			beam_w_.pop ();
 		      }
+		    if (is_live)
+		      {
+			ready_heap_.push (nc);
+		      }
 		  }
-
-		if (!nb_l0->is_deleted && (delta_ == nullptr || !delta_->is_deleted (store_->index_id (), nb_id)))
+		else if (strict_algo2)
 		  {
-		    ready_heap_.push (nc);
+		    /* Fast O(1) append without heap sift-up; restored only if a 2nd pass is needed. */
+		    overflow_frontier_.push_back (nc);
+		    if (is_live)
+		      {
+			overflow_ready_.push_back (nc);
+		      }
+		  }
+		else
+		  {
+		    /* Filtered iterative scan: keep directly in frontier & ready_heap. */
+		    frontier_.push (nc);
+		    if (is_live)
+		      {
+			ready_heap_.push (nc);
+		      }
 		  }
 
 		if (visited_count_ >= max_scan_tuples_)
@@ -642,24 +759,40 @@ namespace cubvector
 	      }
 	  }
 
+	/* If strict_algo2 hit frontier_ empty before collecting batch_size live candidates
+	 * (e.g. high tombstone density), immediately drain overflow_frontier_ & continue once. */
+	if (strict_algo2 && static_cast<int32_t> (ready_heap_.size ()) < batch_size
+	    && (!overflow_frontier_.empty () || !overflow_ready_.empty ()))
+	  {
+	    for (const auto &c : overflow_ready_)
+	      {
+		ready_heap_.push (c);
+	      }
+	    overflow_ready_.clear ();
+	    for (const auto &c : overflow_frontier_)
+	      {
+		frontier_.push (c);
+	      }
+	    overflow_frontier_.clear ();
+	  }
+
 	out_batch.reserve (static_cast<size_t> (batch_size));
 	while (!ready_heap_.empty () && static_cast<int32_t> (out_batch.size ()) < batch_size)
 	  {
-	    hnsw_candidate c = ready_heap_.top ();
+	    out_batch.push_back (ready_heap_.top ());
 	    ready_heap_.pop ();
-	    if (emitted_.insert (c.node_id).second)
-	      {
-		out_batch.push_back (c);
-	      }
 	  }
 
-	/* Double ef for subsequent iterative calls if caller needs more rows after WHERE filter */
+	first_pass_ = false;
+
+	/* Double ef for subsequent iterative calls if caller needs more rows after WHERE/MVCC filter */
 	if (cur_ef_ < max_scan_tuples_)
 	  {
 	    cur_ef_ = std::min<int32_t> (max_scan_tuples_, cur_ef_ * 2);
 	  }
 
-	if (ready_heap_.empty () && (frontier_.empty () || visited_count_ >= max_scan_tuples_))
+	if (ready_heap_.empty () && overflow_ready_.empty ()
+	    && ((frontier_.empty () && overflow_frontier_.empty ()) || visited_count_ >= max_scan_tuples_))
 	  {
 	    exhausted_ = true;
 	  }
@@ -1283,7 +1416,16 @@ namespace cubvector
 	std::atomic<size_t> next_idx { serial_seed_end };
 	int workers = std::max (1, std::min<int> (num_threads, static_cast<int> (n)));
 
-	auto insert_one = [&] (size_t idx) {
+	struct build_worker_scratch
+	{
+	  std::vector<uint32_t> stamps;
+	  uint32_t gen = 0;
+	  std::vector<node_id_t> nbs;
+	  std::vector<std::pair<float, node_id_t>> w_vec;
+	  std::vector<std::pair<float, node_id_t>> nb_cands;
+	};
+
+	auto insert_one = [&] (size_t idx, build_worker_scratch &sc) {
 	      const node_id_t cur_id = static_cast<node_id_t> (idx + 1);
 	      const int16_t cur_max_lv = nodes[idx]->max_lv;
 
@@ -1302,15 +1444,15 @@ namespace cubvector
 		  while (improved)
 		    {
 		      improved = false;
-		      std::vector<node_id_t> nbs;
+		      sc.nbs.clear ();
 		      {
 			std::lock_guard<std::mutex> lk (nodes[static_cast<size_t> (ep - 1)]->mtx);
 			if (lv < static_cast<int16_t> (nodes[static_cast<size_t> (ep - 1)]->links.size ()))
 			  {
-			    nbs = nodes[static_cast<size_t> (ep - 1)]->links[static_cast<size_t> (lv)];
+			    sc.nbs = nodes[static_cast<size_t> (ep - 1)]->links[static_cast<size_t> (lv)];
 			  }
 		      }
-		      for (node_id_t nb : nbs)
+		      for (node_id_t nb : sc.nbs)
 			{
 			  float d = dist_fn (idx, static_cast<size_t> (nb - 1));
 			  if (d < ep_dist)
@@ -1326,12 +1468,19 @@ namespace cubvector
 	      const int16_t start_lv = std::min<int16_t> (cur_max_lv, top_lv);
 	      for (int16_t lv = start_lv; lv >= 0; --lv)
 		{
-		  std::unordered_set<node_id_t> visited;
+		  sc.gen += 1u;
+		  if (sc.gen == 0u)
+		    {
+		      std::fill (sc.stamps.begin (), sc.stamps.end (), 0u);
+		      sc.gen = 1u;
+		    }
+		  const uint32_t cur_gen = sc.gen;
+
 		  using p_t = std::pair<float, node_id_t>;
 		  std::priority_queue<p_t, std::vector<p_t>, std::greater<p_t>> cands;
 		  std::priority_queue<p_t> top_w;
 
-		  visited.insert (ep);
+		  sc.stamps[static_cast<size_t> (ep)] = cur_gen;
 		  cands.push ({ ep_dist, ep });
 		  top_w.push ({ ep_dist, ep });
 
@@ -1343,20 +1492,22 @@ namespace cubvector
 			{
 			  break;
 			}
-		      std::vector<node_id_t> nbs;
+		      sc.nbs.clear ();
 		      {
 			std::lock_guard<std::mutex> lk (nodes[static_cast<size_t> (c.second - 1)]->mtx);
 			if (lv < static_cast<int16_t> (nodes[static_cast<size_t> (c.second - 1)]->links.size ()))
 			  {
-			    nbs = nodes[static_cast<size_t> (c.second - 1)]->links[static_cast<size_t> (lv)];
+			    sc.nbs = nodes[static_cast<size_t> (c.second - 1)]->links[static_cast<size_t> (lv)];
 			  }
 		      }
-		      for (node_id_t nb : nbs)
+		      for (node_id_t nb : sc.nbs)
 			{
-			  if (!visited.insert (nb).second)
+			  uint32_t &slot = sc.stamps[static_cast<size_t> (nb)];
+			  if (slot == cur_gen)
 			    {
 			      continue;
 			    }
+			  slot = cur_gen;
 			  float d = dist_fn (idx, static_cast<size_t> (nb - 1));
 			  if (top_w.size () < meta.ef_construction || d < top_w.top ().first)
 			    {
@@ -1370,16 +1521,16 @@ namespace cubvector
 			}
 		    }
 
-		  std::vector<p_t> w_vec;
-		  w_vec.reserve (top_w.size ());
+		  sc.w_vec.clear ();
+		  sc.w_vec.reserve (top_w.size ());
 		  while (!top_w.empty ())
 		    {
-		      w_vec.push_back (top_w.top ());
+		      sc.w_vec.push_back (top_w.top ());
 		      top_w.pop ();
 		    }
 
 		  const size_t max_m = (lv == 0) ? static_cast<size_t> (meta.m) * 2 : static_cast<size_t> (meta.m);
-		  std::vector<node_id_t> chosen = select_mem (w_vec, max_m);
+		  std::vector<node_id_t> chosen = select_mem (sc.w_vec, max_m);
 		  {
 		    std::lock_guard<std::mutex> lk (nodes[idx]->mtx);
 		    nodes[idx]->links[static_cast<size_t> (lv)] = chosen;
@@ -1394,21 +1545,21 @@ namespace cubvector
 			  nb_links.push_back (cur_id);
 			  if (nb_links.size () > max_m)
 			    {
-			      std::vector<p_t> nb_cands;
-			      nb_cands.reserve (nb_links.size ());
+			      sc.nb_cands.clear ();
+			      sc.nb_cands.reserve (nb_links.size ());
 			      for (node_id_t cid : nb_links)
 				{
-				  nb_cands.push_back ({ dist_fn (static_cast<size_t> (nb - 1),
-								 static_cast<size_t> (cid - 1)), cid });
+				  sc.nb_cands.push_back ({ dist_fn (static_cast<size_t> (nb - 1),
+								    static_cast<size_t> (cid - 1)), cid });
 				}
-			      nb_links = select_mem (nb_cands, max_m);
+			      nb_links = select_mem (sc.nb_cands, max_m);
 			    }
 			}
 		    }
 
-		  if (!w_vec.empty ())
+		  if (!sc.w_vec.empty ())
 		    {
-		      auto best_it = std::min_element (w_vec.begin (), w_vec.end ());
+		      auto best_it = std::min_element (sc.w_vec.begin (), sc.w_vec.end ());
 		      ep = best_it->second;
 		      ep_dist = best_it->first;
 		    }
@@ -1426,12 +1577,20 @@ namespace cubvector
 	};
 
 	/* Seed initial connected skeleton serially before launching parallel workers */
-	for (size_t s = 1; s < serial_seed_end; ++s)
-	  {
-	    insert_one (s);
-	  }
+	{
+	  build_worker_scratch seed_sc;
+	  seed_sc.stamps.assign (n + 1u, 0u);
+	  seed_sc.nbs.reserve (static_cast<size_t> (meta.m) * 2u + 4u);
+	  for (size_t s = 1; s < serial_seed_end; ++s)
+	    {
+	      insert_one (s, seed_sc);
+	    }
+	}
 
 	auto worker_fn = [&] () {
+	  build_worker_scratch sc;
+	  sc.stamps.assign (n + 1u, 0u);
+	  sc.nbs.reserve (static_cast<size_t> (meta.m) * 2u + 4u);
 	  while (true)
 	    {
 	      size_t idx = next_idx.fetch_add (1, std::memory_order_relaxed);
@@ -1439,7 +1598,7 @@ namespace cubvector
 		{
 		  break;
 		}
-	      insert_one (idx);
+	      insert_one (idx, sc);
 	    }
 	};
 

@@ -42,6 +42,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cubvector
@@ -121,6 +122,11 @@ namespace cubvector
     /* Upsert a node and return its physical heap OID (used by DirectPageVectorStore v2). */
     int upsert_node_returning_oid (cubthread::entry *thread_p, const hnsw_node_record &node,
 				   OID &out_slot_oid) noexcept;
+
+    /* Bulk-upsert nodes and optionally return (node_key, physical_oid) pairs for DirectPage v2. */
+    int bulk_upsert_nodes_returning_oids (cubthread::entry *thread_p,
+					  const std::vector<hnsw_node_record> &nodes,
+					  std::vector<std::pair<int64_t, OID>> *out_slot_oids) noexcept;
 
     /* Helper for resolving auxiliary table OID/HFID/BTID handles by table name on the server. */
     static int resolve_handles (cubthread::entry *thread_p, uint64_t index_id,

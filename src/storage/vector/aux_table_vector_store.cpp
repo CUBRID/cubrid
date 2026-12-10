@@ -986,30 +986,185 @@ namespace cubvector
   }
 
   int
-  AuxTableVectorStore::bulk_upsert_nodes (cubthread::entry *thread_p,
-					  const std::vector<hnsw_node_record> &nodes) noexcept
+  AuxTableVectorStore::bulk_upsert_nodes_returning_oids (cubthread::entry *thread_p,
+							 const std::vector<hnsw_node_record> &nodes,
+							 std::vector<std::pair<int64_t, OID>> *out_slot_oids) noexcept
   {
     try
       {
-	/* Compute per-node max_level so level 0 rows know their upper tower height for O(1) delete. */
-	std::unordered_map<node_id_t, int16_t> max_lvl_map;
-	max_lvl_map.reserve (nodes.size ());
+	if (out_slot_oids != nullptr)
+	  {
+	    out_slot_oids->clear ();
+	    out_slot_oids->reserve (nodes.size ());
+	  }
+	if (nodes.empty ())
+	  {
+	    return NO_ERROR;
+	  }
+
+	/* Compute per-node max_level so level 0 rows know their upper tower height for O(1) delete.
+	 * Use a flat array when node IDs are dense to avoid hash-table allocations. */
+	node_id_t max_id = 0;
 	for (const auto &n : nodes)
 	  {
-	    auto it = max_lvl_map.find (n.node_id);
-	    if (it == max_lvl_map.end () || n.level > it->second)
+	    if (n.node_id > max_id)
 	      {
-		max_lvl_map[n.node_id] = n.level;
+		max_id = n.node_id;
+	      }
+	  }
+	const bool use_flat_lvl = (max_id >= 0 && max_id <= 10000000LL);
+	std::vector<int16_t> max_lvl_vec;
+	std::unordered_map<node_id_t, int16_t> max_lvl_map;
+	if (use_flat_lvl)
+	  {
+	    max_lvl_vec.assign (static_cast<size_t> (max_id) + 1u, 0);
+	    for (const auto &n : nodes)
+	      {
+		if (n.node_id >= 0 && n.level > max_lvl_vec[static_cast<size_t> (n.node_id)])
+		  {
+		    max_lvl_vec[static_cast<size_t> (n.node_id)] = n.level;
+		  }
+	      }
+	  }
+	else
+	  {
+	    max_lvl_map.reserve (nodes.size ());
+	    for (const auto &n : nodes)
+	      {
+		auto it = max_lvl_map.find (n.node_id);
+		if (it == max_lvl_map.end () || n.level > it->second)
+		  {
+		    max_lvl_map[n.node_id] = n.level;
+		  }
 	      }
 	  }
 
+	/* Check ONCE if graph table has 0 visible rows (always true for CREATE/REBUILD/CONCURRENTLY).
+	 * When empty, hoist ScopedAuxWriteGuard, attrinfo, modify scancache, and blob buffer outside
+	 * the loop and skip per-row xbtree_find_unique probes. */
+	bool is_empty = false;
+	{
+	  OID cls_chk = handles_.graph_cls_oid;
+	  HFID hfid_chk = handles_.graph_hfid;
+	  HEAP_SCANCACHE chk_cache;
+	  if (heap_scancache_start (thread_p, &chk_cache, &hfid_chk, &cls_chk, true,
+				    logtb_get_mvcc_snapshot (thread_p)) == NO_ERROR)
+	    {
+	      char tiny_buf[256];
+	      RECDES recdes;
+	      recdes.data = tiny_buf;
+	      recdes.area_size = static_cast<int> (sizeof (tiny_buf));
+	      recdes.length = 0;
+	      recdes.type = REC_UNKNOWN;
+	      OID first_oid = OID_INITIALIZER;
+	      SCAN_CODE sc = heap_first (thread_p, &hfid_chk, &cls_chk, &first_oid, &recdes, &chk_cache, COPY);
+	      is_empty = (sc == S_END);
+	      heap_scancache_end (thread_p, &chk_cache);
+	    }
+	}
+
+	if (is_empty)
+	  {
+	    ScopedAuxWriteGuard guard;
+	    OID cls_oid = handles_.graph_cls_oid;
+	    HFID hfid = handles_.graph_hfid;
+
+	    HEAP_CACHE_ATTRINFO attr_info;
+	    if (heap_attrinfo_start (thread_p, &cls_oid, -1, nullptr, &attr_info) != NO_ERROR)
+	      {
+		return ER_FAILED;
+	      }
+
+	    HEAP_SCANCACHE scan_cache;
+	    if (heap_scancache_start_modify (thread_p, &scan_cache, &hfid, &cls_oid,
+					     SINGLE_ROW_INSERT, nullptr) != NO_ERROR)
+	      {
+		heap_attrinfo_end (thread_p, &attr_info);
+		return ER_FAILED;
+	      }
+
+	    std::vector<uint8_t> blob;
+	    blob.reserve (4096);
+	    int err = NO_ERROR;
+	    int force_count = 0;
+
+	    for (const auto &n : nodes)
+	      {
+		const int16_t max_lvl = (n.level == 0)
+					? (use_flat_lvl ? max_lvl_vec[static_cast<size_t> (n.node_id)]
+							: max_lvl_map[n.node_id])
+					: n.level;
+		const int64_t node_key = pack_node_key (n.level, n.node_id);
+		serialize_node (n, max_lvl, blob);
+
+		DB_VALUE key_val, rowoid_val, blob_val;
+		db_make_bigint (&key_val, node_key);
+		if (n.level == 0 && !n.is_deleted && !n.row_oid.is_null ())
+		  {
+		    db_make_bigint (&rowoid_val, static_cast<DB_BIGINT> (n.row_oid.pack_u64 ()));
+		  }
+		else
+		  {
+		    db_make_null (&rowoid_val);
+		  }
+		db_make_varbit (&blob_val, TP_FLOATING_PRECISION_VALUE,
+				reinterpret_cast<DB_CONST_C_BIT> (blob.data ()),
+				static_cast<int> (blob.size () * 8));
+
+		OID new_oid = OID_INITIALIZER;
+		if (heap_attrinfo_set (&new_oid, handles_.graph_key_attr, &key_val, &attr_info) != NO_ERROR
+		    || heap_attrinfo_set (&new_oid, handles_.graph_rowoid_attr, &rowoid_val, &attr_info) != NO_ERROR
+		    || heap_attrinfo_set (&new_oid, handles_.graph_blob_attr, &blob_val, &attr_info) != NO_ERROR)
+		  {
+		    err = ER_FAILED;
+		    break;
+		  }
+
+		record_descriptor new_rec_desc;
+		if (heap_attrinfo_transform_to_disk (thread_p, &attr_info, nullptr, &new_rec_desc) != S_SUCCESS)
+		  {
+		    err = ER_FAILED;
+		    break;
+		  }
+
+		RECDES new_recdes = new_rec_desc.get_recdes ();
+		err = locator_insert_force (thread_p, &hfid, &cls_oid, &new_oid, &new_recdes,
+					    true, SINGLE_ROW_INSERT, &scan_cache, &force_count,
+					    DB_NOT_PARTITIONED_CLASS, nullptr, nullptr,
+					    UPDATE_INPLACE_NONE, nullptr, LC_FORCE_FLAG_DONT_CHECK_FK);
+		heap_attrinfo_clear_dbvalues (&attr_info);
+		if (err != NO_ERROR)
+		  {
+		    break;
+		  }
+		if (out_slot_oids != nullptr)
+		  {
+		    out_slot_oids->emplace_back (node_key, new_oid);
+		  }
+	      }
+
+	    heap_scancache_end_modify (thread_p, &scan_cache);
+	    heap_attrinfo_end (thread_p, &attr_info);
+	    return err;
+	  }
+
+	/* Fallback for non-empty graph tables: per-row upsert. */
 	for (const auto &n : nodes)
 	  {
-	    int16_t max_lvl = (n.level == 0) ? max_lvl_map[n.node_id] : n.level;
-	    int err = upsert_graph_row_internal (thread_p, n, max_lvl, n.is_deleted);
+	    const int16_t max_lvl = (n.level == 0)
+				    ? (use_flat_lvl ? max_lvl_vec[static_cast<size_t> (n.node_id)]
+						    : max_lvl_map[n.node_id])
+				    : n.level;
+	    OID slot_oid = OID_INITIALIZER;
+	    int err = upsert_graph_row_internal (thread_p, n, max_lvl, n.is_deleted,
+						 (out_slot_oids != nullptr) ? &slot_oid : nullptr);
 	    if (err != NO_ERROR)
 	      {
 		return err;
+	      }
+	    if (out_slot_oids != nullptr && !OID_ISNULL (&slot_oid))
+	      {
+		out_slot_oids->emplace_back (pack_node_key (n.level, n.node_id), slot_oid);
 	      }
 	  }
 	return NO_ERROR;
@@ -1018,6 +1173,13 @@ namespace cubvector
       {
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
+  }
+
+  int
+  AuxTableVectorStore::bulk_upsert_nodes (cubthread::entry *thread_p,
+					  const std::vector<hnsw_node_record> &nodes) noexcept
+  {
+    return bulk_upsert_nodes_returning_oids (thread_p, nodes, nullptr);
   }
 
   int

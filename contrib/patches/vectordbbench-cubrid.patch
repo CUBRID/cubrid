@@ -46,6 +46,26 @@ index d4c50b4..20df4db 100644
          if self == DB.PolarDBPG:
              from .polardb_pg.config import _polardb_pg_case_config
  
+diff --git a/vectordb_bench/cli/vectordbbench.py b/vectordb_bench/cli/vectordbbench.py
+index 6c4afe8..87a7433 100644
+--- a/vectordb_bench/cli/vectordbbench.py
++++ b/vectordb_bench/cli/vectordbbench.py
+@@ -67,6 +67,7 @@ from ..backend.clients.warm.cli import Warm
+ from ..backend.clients.weaviate_cloud.cli import Weaviate
+ from ..backend.clients.zilliz_cloud.cli import ZillizAutoIndex
+ from ..backend.clients.zvec.cli import Zvec
++from ..backend.clients.cubrid.cli import CUBRIDHNSW
+ from ..backend.clients.databend.cli import Databend
+ from .batch_cli import BatchCli
+ from .cli import cli
+@@ -141,6 +142,7 @@ cli.add_command(SeekDBHNSW)
+ cli.add_command(VolcMySQLHNSW)
+ cli.add_command(HouyiDB)
+ cli.add_command(Databend)
++cli.add_command(CUBRIDHNSW)
+ 
+ 
+ if __name__ == "__main__":
 diff --git a/vectordb_bench/backend/clients/cubrid/__init__.py b/vectordb_bench/backend/clients/cubrid/__init__.py
 new file mode 100644
 index 0000000..721a220
@@ -58,7 +78,7 @@ index 0000000..721a220
 +__all__ = ["CUBRID", "CUBRIDConfig", "CUBRIDHNSWConfig"]
 diff --git a/vectordb_bench/backend/clients/cubrid/cli.py b/vectordb_bench/backend/clients/cubrid/cli.py
 new file mode 100644
-index 0000000..de48420
+index 0000000..7968c14
 --- /dev/null
 +++ b/vectordb_bench/backend/clients/cubrid/cli.py
 @@ -0,0 +1,80 @@
@@ -87,26 +107,26 @@ index 0000000..de48420
 +    password: Annotated[str, click.option("--password", type=str, default="", show_default=False)]
 +    table_name: Annotated[str, click.option("--table-name", type=str, default="vdbbench_table", show_default=True)]
 +    quantization: Annotated[
-+        str,
++        str | None,
 +        click.option(
 +            "--quantization",
 +            type=click.Choice(["FP32", "FP16", "INT8", "PQ8", "BQ1"], case_sensitive=False),
-+            default="INT8",
-+            show_default=True,
++            default=None,
++            required=False,
 +        ),
 +    ]
 +    storage: Annotated[
-+        str,
++        str | None,
 +        click.option(
 +            "--storage",
 +            type=click.Choice(["AUX_TABLE", "DIRECT_PAGE"], case_sensitive=False),
-+            default="AUX_TABLE",
-+            show_default=True,
++            default=None,
++            required=False,
 +        ),
 +    ]
-+    parallel: Annotated[int, click.option("--parallel", type=int, default=8, show_default=True)]
-+    iterative_scan: Annotated[int, click.option("--iterative-scan", type=int, default=2, show_default=True)]
-+    max_scan_tuples: Annotated[int, click.option("--max-scan-tuples", type=int, default=20000, show_default=True)]
++    parallel: Annotated[int | None, click.option("--parallel", type=int, default=None, required=False)]
++    iterative_scan: Annotated[int | None, click.option("--iterative-scan", type=int, default=None, required=False)]
++    max_scan_tuples: Annotated[int | None, click.option("--max-scan-tuples", type=int, default=None, required=False)]
 +
 +
 +class CUBRIDHNSWTypedDict(CUBRIDTypedDict, HNSWFlavor1): ...
@@ -131,11 +151,11 @@ index 0000000..de48420
 +            table_name=parameters["table_name"],
 +        ),
 +        db_case_config=CUBRIDHNSWConfig(
-+            m=parameters["m"] or 16,
-+            ef_construction=parameters["ef_construction"] or 64,
-+            ef_search=parameters["ef_search"] or 64,
-+            quantization=parameters["quantization"].upper(),
-+            storage=parameters["storage"].upper(),
++            m=parameters["m"],
++            ef_construction=parameters["ef_construction"],
++            ef_search=parameters["ef_search"],
++            quantization=parameters["quantization"].upper() if parameters["quantization"] else None,
++            storage=parameters["storage"].upper() if parameters["storage"] else None,
 +            parallel=parameters["parallel"],
 +            iterative_scan=parameters["iterative_scan"],
 +            max_scan_tuples=parameters["max_scan_tuples"],
@@ -144,7 +164,7 @@ index 0000000..de48420
 +    )
 diff --git a/vectordb_bench/backend/clients/cubrid/config.py b/vectordb_bench/backend/clients/cubrid/config.py
 new file mode 100644
-index 0000000..40294a6
+index 0000000..c774696
 --- /dev/null
 +++ b/vectordb_bench/backend/clients/cubrid/config.py
 @@ -0,0 +1,83 @@
@@ -181,15 +201,15 @@ index 0000000..40294a6
 +class CUBRIDHNSWConfig(BaseModel, DBCaseConfig):
 +    metric_type: MetricType | None = None
 +    index: IndexType = IndexType.HNSW
-+    m: int = 16
-+    ef_construction: int = 64
-+    ef_search: int = 64
-+    quantization: str = "INT8"  # FP32 | FP16 | INT8 | PQ8 | BQ1
-+    storage: str = "AUX_TABLE"  # AUX_TABLE | DIRECT_PAGE
-+    parallel: int = 8
-+    iterative_scan: int = 2  # 0=off, 1=strict_order, 2=relaxed_order
-+    max_scan_tuples: int = 20000
-+    prefilter_threshold: int = 2000
++    m: int | None = None
++    ef_construction: int | None = None
++    ef_search: int | None = None
++    quantization: str | None = None  # FP32 | FP16 | INT8 | PQ8 | BQ1 (None -> engine default INT8)
++    storage: str | None = None  # AUX_TABLE | DIRECT_PAGE (None -> engine default AUX_TABLE)
++    parallel: int | None = None  # None -> engine default auto parallelism
++    iterative_scan: int | None = None  # None -> server default (2=relaxed_order)
++    max_scan_tuples: int | None = None  # None -> server default (20000)
++    prefilter_threshold: int | None = None  # None -> server default (2000)
 +    create_index_before_load: bool = False
 +    create_index_after_load: bool = True
 +
@@ -212,8 +232,8 @@ index 0000000..40294a6
 +            "metric": self.parse_metric_name(),
 +            "m": self.m,
 +            "ef_construction": self.ef_construction,
-+            "quantization": self.quantization.upper(),
-+            "storage": self.storage.upper(),
++            "quantization": self.quantization.upper() if self.quantization else None,
++            "storage": self.storage.upper() if self.storage else None,
 +            "parallel": self.parallel,
 +        }
 +
@@ -233,10 +253,10 @@ index 0000000..40294a6
 +}
 diff --git a/vectordb_bench/backend/clients/cubrid/cubrid.py b/vectordb_bench/backend/clients/cubrid/cubrid.py
 new file mode 100644
-index 0000000..f6e09df
+index 0000000..8fa1ca7
 --- /dev/null
 +++ b/vectordb_bench/backend/clients/cubrid/cubrid.py
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,230 @@
 +"""VectorDBBench client for CUBRID 11.5 Native Vector Search Engine (Phase 1-4)."""
 +
 +from __future__ import annotations
@@ -315,18 +335,28 @@ index 0000000..f6e09df
 +        dist_fn = self.case_config.search_param()["distance_func"]
 +        where_part = f" {self.where_clause} " if self.where_clause else " "
 +        return (
-+            f"SELECT {self._primary_field}, {dist_fn}({self._vector_field}, ?) AS dist "
++            f"SELECT {self._primary_field} "
 +            f"FROM {self.table_name}{where_part}"
-+            f"ORDER BY dist ASC LIMIT ?"
++            f"ORDER BY {dist_fn}({self._vector_field}, ?) ASC LIMIT ?"
 +        )
 +
 +    def _apply_session_params(self, conn: CUBRIDConnection) -> None:
 +        sp = self.case_config.search_param()
-+        conn.execute(f"SET SYSTEM PARAMETERS 'vector_hnsw_ef_search={int(sp['ef_search'])}'")
-+        conn.execute(f"SET SYSTEM PARAMETERS 'vector_iterative_scan={int(sp['iterative_scan'])}'")
-+        conn.execute(f"SET SYSTEM PARAMETERS 'vector_max_scan_tuples={int(sp['max_scan_tuples'])}'")
-+        conn.execute(f"SET SYSTEM PARAMETERS 'vector_prefilter_threshold={int(sp['prefilter_threshold'])}'")
-+        conn.commit()
++        changed = False
++        if sp.get("ef_search") is not None:
++            conn.execute(f"SET SYSTEM PARAMETERS 'vector_hnsw_ef_search={int(sp['ef_search'])}'")
++            changed = True
++        if sp.get("iterative_scan") is not None:
++            conn.execute(f"SET SYSTEM PARAMETERS 'vector_iterative_scan={int(sp['iterative_scan'])}'")
++            changed = True
++        if sp.get("max_scan_tuples") is not None:
++            conn.execute(f"SET SYSTEM PARAMETERS 'vector_max_scan_tuples={int(sp['max_scan_tuples'])}'")
++            changed = True
++        if sp.get("prefilter_threshold") is not None:
++            conn.execute(f"SET SYSTEM PARAMETERS 'vector_prefilter_threshold={int(sp['prefilter_threshold'])}'")
++            changed = True
++        if changed:
++            conn.commit()
 +
 +    @contextmanager
 +    def init(self) -> Generator[None, None, None]:
@@ -366,20 +396,24 @@ index 0000000..f6e09df
 +
 +    def _create_index(self, conn: CUBRIDConnection) -> None:
 +        ip = self.case_config.index_param()
-+        opts = [
-+            "TYPE='HNSW'",
-+            f"DISTANCE='{ip['metric']}'",
-+            f"M={int(ip['m'])}",
-+            f"EF_CONSTRUCTION={int(ip['ef_construction'])}",
-+            f"QUANTIZATION='{ip['quantization']}'",
-+            f"STORAGE='{ip['storage']}'",
-+        ]
-+        if ip.get("parallel", 0) > 0:
++        opts: list[str] = []
++        if ip["metric"] != "COSINE":
++            opts.append(f"DISTANCE='{ip['metric']}'")
++        if ip.get("m") is not None:
++            opts.append(f"M={int(ip['m'])}")
++        if ip.get("ef_construction") is not None:
++            opts.append(f"EF_CONSTRUCTION={int(ip['ef_construction'])}")
++        if ip.get("quantization") is not None:
++            opts.append(f"QUANTIZATION='{ip['quantization']}'")
++        if ip.get("storage") is not None:
++            opts.append(f"STORAGE='{ip['storage']}'")
++        if ip.get("parallel") is not None and int(ip["parallel"]) > 0:
 +            opts.append(f"PARALLEL={int(ip['parallel'])}")
++        with_clause = f" WITH ({', '.join(opts)})" if opts else ""
 +        sql = (
 +            f"CREATE VECTOR INDEX {self._index_name} "
-+            f"ON {self.table_name} ({self._vector_field}) "
-+            f"WITH ({', '.join(opts)})"
++            f"ON {self.table_name} ({self._vector_field})"
++            f"{with_clause}"
 +        )
 +        log.info("CUBRID creating vector index: %s", sql)
 +        conn.execute(sql)
@@ -840,23 +874,3 @@ index 0000000..54b672f
 +        finally:
 +            self._lib.cci_close_query_result(req, ctypes.byref(self._err))
 +        return ids
-diff --git a/vectordb_bench/cli/vectordbbench.py b/vectordb_bench/cli/vectordbbench.py
-index 6c4afe8..87a7433 100644
---- a/vectordb_bench/cli/vectordbbench.py
-+++ b/vectordb_bench/cli/vectordbbench.py
-@@ -67,6 +67,7 @@ from ..backend.clients.warm.cli import Warm
- from ..backend.clients.weaviate_cloud.cli import Weaviate
- from ..backend.clients.zilliz_cloud.cli import ZillizAutoIndex
- from ..backend.clients.zvec.cli import Zvec
-+from ..backend.clients.cubrid.cli import CUBRIDHNSW
- from ..backend.clients.databend.cli import Databend
- from .batch_cli import BatchCli
- from .cli import cli
-@@ -141,6 +142,7 @@ cli.add_command(SeekDBHNSW)
- cli.add_command(VolcMySQLHNSW)
- cli.add_command(HouyiDB)
- cli.add_command(Databend)
-+cli.add_command(CUBRIDHNSW)
- 
- 
- if __name__ == "__main__":

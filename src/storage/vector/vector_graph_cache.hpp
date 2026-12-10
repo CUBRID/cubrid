@@ -122,20 +122,28 @@ namespace cubvector
       std::list<cache_node_key> lru_level0; /* MRU at front, LRU at back */
     };
 
+    /* Separate cache-line-aligned per-shard counters eliminate false sharing
+     * both across 64 shards and with shard.mtx under high read concurrency. */
+    struct alignas (64) shard_counters
+    {
+      mutable std::atomic<uint64_t> hits {0};
+      mutable std::atomic<uint64_t> misses {0};
+      std::atomic<uint64_t> evictions {0};
+    };
+
     size_t shard_index (const cache_node_key &k) const noexcept;
-    void evict_if_needed_locked (cache_shard &shard, size_t shard_budget) noexcept;
+    void evict_if_needed_locked (size_t sidx, size_t shard_budget) noexcept;
 
     std::atomic<size_t> max_bytes_;
     std::atomic<size_t> current_bytes_;
-    mutable std::atomic<uint64_t> hits_;
-    mutable std::atomic<uint64_t> misses_;
-    std::atomic<uint64_t> evictions_;
+    mutable std::atomic<uint64_t> disabled_misses_;
 
     mutable std::shared_mutex meta_mtx_;
     std::unordered_map<uint64_t, vector_index_meta> meta_map_;
     std::unordered_map<uint64_t, uint64_t> epoch_map_;
 
     cache_shard shards_[NUM_SHARDS];
+    shard_counters shard_stats_[NUM_SHARDS];
   };
 
   /* Global server VectorGraphCache singleton lifecycle (called by boot_sr.c). */

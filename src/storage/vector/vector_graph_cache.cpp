@@ -38,9 +38,7 @@ namespace cubvector
   VectorGraphCache::VectorGraphCache (size_t max_bytes) noexcept
     : max_bytes_ (max_bytes)
     , current_bytes_ (0)
-    , hits_ (0)
-    , misses_ (0)
-    , evictions_ (0)
+    , disabled_misses_ (0)
   {
   }
 
@@ -56,7 +54,7 @@ namespace cubvector
     for (size_t i = 0; i < NUM_SHARDS; ++i)
       {
 	std::unique_lock<std::shared_mutex> lk (shards_[i].mtx);
-	evict_if_needed_locked (shards_[i], shard_budget);
+	evict_if_needed_locked (i, shard_budget);
       }
   }
 
@@ -113,25 +111,33 @@ namespace cubvector
   {
     if (max_bytes_.load (std::memory_order_relaxed) == 0)
       {
-	misses_.fetch_add (1, std::memory_order_relaxed);
+	disabled_misses_.fetch_add (1, std::memory_order_relaxed);
 	return nullptr;
       }
 
     cache_node_key key { index_id, level, node_id };
-    cache_shard &shard = shards_[shard_index (key)];
+    const size_t sidx = shard_index (key);
+    cache_shard &shard = shards_[sidx];
 
-    /* Fast path: shared lock lookup */
+    /* Fast path: shared lock lookup, update per-shard counter outside lock */
+    cached_node_ptr res;
     {
       std::shared_lock<std::shared_mutex> lk (shard.mtx);
       auto it = shard.map.find (key);
-      if (it == shard.map.end ())
+      if (it != shard.map.end ())
 	{
-	  misses_.fetch_add (1, std::memory_order_relaxed);
-	  return nullptr;
+	  res = it->second.node;
 	}
-      hits_.fetch_add (1, std::memory_order_relaxed);
-      return it->second.node;
     }
+    if (res != nullptr)
+      {
+	shard_stats_[sidx].hits.fetch_add (1, std::memory_order_relaxed);
+      }
+    else
+      {
+	shard_stats_[sidx].misses.fetch_add (1, std::memory_order_relaxed);
+      }
+    return res;
   }
 
   void VectorGraphCache::put_node (uint64_t index_id, const hnsw_node_record &node) noexcept
@@ -147,7 +153,8 @@ namespace cubvector
 	cached_node_ptr ptr = std::make_shared<hnsw_node_record> (node);
 	const size_t entry_bytes = node.approx_memory_bytes () + sizeof (shard_entry);
 	cache_node_key key { index_id, node.level, node.node_id };
-	cache_shard &shard = shards_[shard_index (key)];
+	const size_t sidx = shard_index (key);
+	cache_shard &shard = shards_[sidx];
 
 	std::unique_lock<std::shared_mutex> lk (shard.mtx);
 	auto it = shard.map.find (key);
@@ -178,7 +185,7 @@ namespace cubvector
 	  }
 
 	const size_t shard_budget = (limit >= NUM_SHARDS) ? (limit / NUM_SHARDS) : limit;
-	evict_if_needed_locked (shard, shard_budget);
+	evict_if_needed_locked (sidx, shard_budget);
       }
     catch (...)
       {
@@ -261,8 +268,9 @@ namespace cubvector
     current_bytes_.store (0, std::memory_order_relaxed);
   }
 
-  void VectorGraphCache::evict_if_needed_locked (cache_shard &shard, size_t shard_budget) noexcept
+  void VectorGraphCache::evict_if_needed_locked (size_t sidx, size_t shard_budget) noexcept
   {
+    cache_shard &shard = shards_[sidx];
     /* Evict Level 0 nodes first when global budget is exceeded; keep Level >= 1 pinned. */
     while (current_bytes_.load (std::memory_order_relaxed) > max_bytes_.load (std::memory_order_relaxed)
 	   && !shard.lru_level0.empty ())
@@ -274,7 +282,7 @@ namespace cubvector
 	  {
 	    current_bytes_.fetch_sub (it->second.bytes, std::memory_order_relaxed);
 	    shard.map.erase (it);
-	    evictions_.fetch_add (1, std::memory_order_relaxed);
+	    shard_stats_[sidx].evictions.fetch_add (1, std::memory_order_relaxed);
 	  }
       }
     (void) shard_budget;
@@ -282,10 +290,19 @@ namespace cubvector
 
   VectorGraphCache::stats_snapshot VectorGraphCache::get_stats () const noexcept
   {
+    uint64_t total_hits = 0;
+    uint64_t total_misses = disabled_misses_.load (std::memory_order_relaxed);
+    uint64_t total_evictions = 0;
+    for (size_t i = 0; i < NUM_SHARDS; ++i)
+      {
+	total_hits += shard_stats_[i].hits.load (std::memory_order_relaxed);
+	total_misses += shard_stats_[i].misses.load (std::memory_order_relaxed);
+	total_evictions += shard_stats_[i].evictions.load (std::memory_order_relaxed);
+      }
     return {
-      hits_.load (std::memory_order_relaxed),
-      misses_.load (std::memory_order_relaxed),
-      evictions_.load (std::memory_order_relaxed),
+      total_hits,
+      total_misses,
+      total_evictions,
       current_bytes_.load (std::memory_order_relaxed)
     };
   }

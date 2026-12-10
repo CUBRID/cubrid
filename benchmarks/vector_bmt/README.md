@@ -67,17 +67,29 @@ VECTOR_CUBRID=/home/pdy/github/install_cubrid_vector_release \
 | **1,000 × 1536D (OOS)** Unfiltered Top-10 | **0.26 s** | 8.41 ms / 8.54 ms | **0.43 ms / 0.56 ms** | **19.56x** | **1.000** |
 
 ### 5. Official Zilliz VectorDBBench (`Performance1536D50K` — Real OpenAI 50,000 × 1536D, COSINE, Top-100)
-Reproducible via `./benchmarks/vector_bmt/run_vectordbbench_cubrid.sh` using our native C `libcascci.so` VectorDBBench adapter (`contrib/patches/vectordbbench-cubrid.patch`, `M=16, efC=100, efS=150, PARALLEL=8`, concurrency `1,4,8,16`, 15s/step, 100% end-to-end TCP/Broker/CAS/MVCC/OOS/HNSW).
+Reproducible via `./benchmarks/vector_bmt/run_vectordbbench_cubrid.sh` using our native C `libcascci.so` VectorDBBench adapter (`contrib/patches/vectordbbench-cubrid.patch`, concurrency `1,4,8,16`, 15s/step, 100% end-to-end TCP/Broker/CAS/MVCC/OOS/HNSW).
 
-| CUBRID 11.5 Config | Insert (50K) | Build (8T) | Total Load | Graph Cache | **Recall@100** | **NDCG** | Serial P50 / P95 / P99 | **Max QPS (16c)** | 16c P50 / P99 |
+#### 5-A. Pure Out-of-the-Box Default Comparison (ZERO Server/Index/Search Tuning on BOTH Engines)
+- **CUBRID 11.5 (Default)**: Shipped `conf/cubrid.conf` (`data_buffer_size=512M`, `vector_cache_size=256M`, `ef_search=40`, `iterative_scan=2`), DDL `CREATE VECTOR INDEX idx ON tbl (embedding)` (`M=16, efC=64, INT8, AUX_TABLE`, auto 8T build).
+- **PostgreSQL 17.12 + pgvector 1.0.0 (Default)**: Default `docker.io/pgvector/pgvector:pg17` (`shared_buffers=128MB`, `maintenance_work_mem=64MB`, `max_parallel_maintenance_workers=2`, `hnsw.ef_search=40`), DDL `CREATE INDEX ... USING hnsw (embedding vector_cosine_ops)` (`m=16, ef_construction=64, FP32`).
+
+| Engine (Pure Default) | Insert (50K) | Index Build | Total Load | **Recall@100** | **NDCG** | Serial P50 / P95 / P99 | QPS (1c / 4c / 8c) | **Max QPS (16c)** | 16c P50 / P99 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`INT8` + `DIRECT_PAGE` (v2)** | 13.17 s | 28.53 s | 41.71 s | **91.9 MiB** | **0.9847** | 0.9874 | 5.30 / 6.20 / 6.50 ms | **1,599.24 QPS** | 9.02 / 25.47 ms |
-| **`FP16` (`F16C`) + `AUX_TABLE`** | 12.31 s | 25.49 s | 37.80 s | 165.2 MiB | **0.9848** | 0.9875 | **5.00 / 5.80 / 6.10 ms** | **1,469.11 QPS** | 9.56 / 29.46 ms |
-| **`BQ1` (32x) + `AUX_TABLE`** | 13.49 s | **9.80 s** | **23.29 s** | **28.0 MiB** | **0.9971** | **0.9976** | 21.10 / 21.80 / 22.20 ms | **362.50 QPS** | 41.53 / 80.96 ms |
+| **CUBRID 11.5 (Default)** | 14.52 s | **25.98 s** | **40.50 s** | **0.9642** | **0.9704** | **3.00 / 3.60 / 3.80 ms** | **354 / 1,190 / 2,058** | **2,795.28 QPS** | **5.08 / 14.12 ms** |
+| **PostgreSQL 17.12 + pgvector 1.0.0 (Default)** | **10.58 s** | 67.12 s | 77.70 s | 0.9620 | 0.9686 | 5.50 / 7.10 / 8.30 ms | 179 / 542 / 749 | 773.64 QPS | 19.70 / 39.60 ms |
+| **CUBRID vs pgvector** | 0.73× | **2.58× faster** | **1.92× faster** | **+0.0022** | **+0.0018** | **1.83×–2.18× faster** | **1.98×–2.75×** | **3.61× faster** | **3.88× / 2.80× lower** |
 
-- **Concurrency Scaling (`INT8` + `DIRECT_PAGE`)**: `1c` = `179.3 QPS` (`5.63 ms`) → `4c` = `682.4 QPS` (`5.90 ms`) → `8c` = `1,178.0 QPS` (`6.75 ms`) → `16c` = **`1,599.2 QPS`** (`9.02 ms`).
-- **Concurrency Scaling (`FP16` `F16C` + `AUX_TABLE`)**: `1c` = `197.0 QPS` (`5.14 ms`) → `4c` = `689.7 QPS` (`5.82 ms`) → `8c` = `1,179.3 QPS` (`6.78 ms`) → `16c` = **`1,469.1 QPS`** (`9.56 ms`).
-- **Cache Health**: `362,972,607` cache hits, `0` evictions, `100.00%` hit ratio, `0` failed queries across all concurrency levels.
+- **Why Default CUBRID Leads**: CUBRID's default `INT8` (4× compression) fits the entire 50K × 1536D HNSW graph in **92.0 MiB** (`100.00%` hit ratio, `210.7M` hits, `0` misses) inside the default `256 MiB` `vector_cache_size`, whereas pgvector's default `FP32` graph (~360 MiB) exceeds default `maintenance_work_mem=64MB` (disk spill during build) and `shared_buffers=128MB` (buffer churn under concurrency).
+
+#### 5-B. Tuned Head-to-Head (`M=16, efC=100, efS=150, 8T Build`, P0/P1 Optimized vs Pre-Opt & pgvector 1.0.0)
+| Engine / Mode | Insert (50K) | Build (8T) | Total Load | **Recall@100** | **NDCG** | Serial P50 / P99 | **Max QPS (16c)** | Optimization Gain (QPS) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **CUBRID 11.5 `FP16` (`F16C`)** *(Optimized)* | 13.27 s | 25.50 s | 38.77 s | **0.9755** | **0.9797** | **3.30 / 4.20 ms** | **2,230.34 QPS** | **+51.8%** (vs 1,469.11) |
+| pgvector 1.0.0 `halfvec` *(Tuned 8T/4G)* | 10.09 s | 13.81 s | 23.90 s | 0.9749 | 0.9796 | 3.60 / 4.50 ms | 1,879.48 QPS | *(CUBRID +18.7% faster)* |
+| **CUBRID 11.5 `INT8` + `DIRECT_PAGE`** *(Optimized)* | 14.09 s | 28.98 s | 43.07 s | **0.9757** | **0.9799** | 3.60 / 4.60 ms | **2,212.53 QPS** | **+38.3%** (vs 1,599.24) |
+| pgvector 1.0.0 `FP32` *(Tuned 8T/4G)* | 8.92 s | 21.53 s | 30.45 s | 0.9763 | 0.9805 | 3.30 / 4.40 ms | 1,517.85 QPS | *(CUBRID +45.8% faster)* |
+| **CUBRID 11.5 `BQ1` (32×)** *(Optimized)* | 14.18 s | **9.07 s** | **23.25 s** | 0.9597 | 0.9685 | **5.20 / 7.10 ms** | **1,267.29 QPS** | **+249.6% (3.50×)** (vs 362.50) |
+| pgvector 1.0.0 `bit+rerank` *(Tuned 8T/4G)* | 9.27 s | 3.43 s | 12.70 s | 0.9789 | 0.9835 | 8.80 / 11.00 ms | 858.25 QPS | *(CUBRID +47.7% faster)* |
 
 ### 6. WP-09 Reliability & Concurrency Gates
 - **Multi-Session MVCC Isolation & `SAVEPOINT` Rollback** (`OptDebug`): PASS (RYOW via `TxVectorDelta`, concurrent reader sees 0 uncommitted rows, `ROLLBACK TO SAVEPOINT` & full `ROLLBACK` leave 0 ghost nodes).

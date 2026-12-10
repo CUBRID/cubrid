@@ -77,7 +77,10 @@ namespace cubvector
   {
   public:
     hnsw_iter_state () = default;
-    ~hnsw_iter_state () = default;
+    ~hnsw_iter_state () noexcept;
+
+    hnsw_iter_state (const hnsw_iter_state &) = delete;
+    hnsw_iter_state &operator= (const hnsw_iter_state &) = delete;
 
     int init (cubthread::entry *thread_p,
 	      IVectorIndexStore *store,
@@ -86,7 +89,8 @@ namespace cubvector
 	      const float *query_fp32,
 	      uint16_t dim,
 	      int32_t initial_ef,
-	      int32_t max_scan_tuples) noexcept;
+	      int32_t max_scan_tuples,
+	      bool has_filter = true) noexcept;
 
     /* Advance HNSW graph traversal to yield up to `batch_size` nearest unemitted non-deleted
      * candidates. Dynamically expands ef up to max_scan_tuples. */
@@ -111,6 +115,8 @@ namespace cubvector
   private:
     cached_node_ptr load_node (cubthread::entry *thread_p, int16_t level, node_id_t id, int &err) noexcept;
     float eval_dist_to_query (const hnsw_node_record &l0_node) const noexcept;
+    void release_visited_table () noexcept;
+    bool visited_test_and_set (node_id_t id);
 
     IVectorIndexStore *store_ = nullptr;
     VectorGraphCache *cache_ = nullptr;
@@ -131,12 +137,21 @@ namespace cubvector
     int32_t visited_count_ = 0;
     bool exhausted_ = false;
     bool initialized_ = false;
+    bool has_filter_ = true;
+    bool first_pass_ = true;
 
-    std::unordered_set<node_id_t> visited_;
-    std::unordered_set<node_id_t> emitted_;
+    /* Fast generation-stamped visited array (TLS-reused when available, zero mallocs per query). */
+    bool owns_tls_visited_ = false;
+    uint32_t *visited_stamps_ = nullptr;
+    size_t visited_stamps_size_ = 0;
+    uint32_t visited_gen_ = 0;
+    std::unordered_set<node_id_t> visited_overflow_;
+
     std::priority_queue<hnsw_candidate, std::vector<hnsw_candidate>, hnsw_min_dist_cmp> frontier_;
     std::priority_queue<hnsw_candidate, std::vector<hnsw_candidate>, hnsw_min_dist_cmp> ready_heap_;
     std::priority_queue<hnsw_candidate, std::vector<hnsw_candidate>, hnsw_max_dist_cmp> beam_w_;
+    std::vector<hnsw_candidate> overflow_frontier_;
+    std::vector<hnsw_candidate> overflow_ready_;
   };
 
   /* Core HNSW Operations */

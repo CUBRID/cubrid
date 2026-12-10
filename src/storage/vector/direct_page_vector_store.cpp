@@ -486,11 +486,27 @@ namespace cubvector
     try
       {
 	invalidate_slot_directory ();
-	int err = backing_.bulk_upsert_nodes (thread_p, nodes);
+	std::vector<std::pair<int64_t, OID>> inserted_oids;
+	int err = backing_.bulk_upsert_nodes_returning_oids (thread_p, nodes, &inserted_oids);
 	if (err == NO_ERROR)
 	  {
-	    /* Populate NodeSlotDirectory immediately in one sequential pass so first cold read is O(1). */
-	    ensure_slot_directory_warmed (thread_p);
+	    if (!inserted_oids.empty ())
+	      {
+		std::unique_lock<std::shared_mutex> lk (dir_mu_);
+		slot_dir_.reserve (inserted_oids.size ());
+		for (const auto &kv : inserted_oids)
+		  {
+		    if (!OID_ISNULL (&kv.second))
+		      {
+			slot_dir_[kv.first] = kv.second;
+		      }
+		  }
+		dir_warmed_.store (true, std::memory_order_release);
+	      }
+	    else
+	      {
+		ensure_slot_directory_warmed (thread_p);
+	      }
 	  }
 	return err;
       }

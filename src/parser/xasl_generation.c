@@ -21736,7 +21736,7 @@ pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PL
   vspec->index_id = index_id;
   vspec->vec_attr_id = attr_id;
   vspec->metric = metric;
-  vspec->ef_search = prm_get_integer_value (PRM_ID_VECTOR_HNSW_EF_SEARCH);
+  vspec->ef_search = 0;		/* Resolve PRM_ID_VECTOR_HNSW_EF_SEARCH dynamically on server */
   vspec->top_k = 0;
   vspec->query_vec_regu = q_regu;
   vspec->limit_regu = xasl->orderby_limit;
