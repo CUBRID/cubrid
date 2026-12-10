@@ -9057,6 +9057,112 @@ vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p)
   return NO_ERROR;
 }
 
+//
+// vacuum_reset_data_after_log_recreate () - empty vacuum data after the log was created again. its blocks name pages of
+//                                           the old log, which no longer exist; the records they cover stay
+//                                           unvacuumed.
+//
+// return                 : error code
+// thread_p (in)          : thread entry
+// vacuum_data_vfid (in)  : vacuum data file
+//
+int
+vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacuum_data_vfid)
+{
+  assert (vacuum_Data.first_page == NULL && vacuum_Data.last_page == NULL);
+
+  int error_code = NO_ERROR;
+  FILE_DESCRIPTORS fdes;
+  VACUUM_DATA_PAGE *first_page = NULL;
+  VACUUM_DATA_PAGE *data_page = NULL;
+  VPID next_vpid = VPID_INITIALIZER;
+  VPID page_vpid = VPID_INITIALIZER;
+  int n_entries = 0;
+  int n_freed_pages = 0;
+  int save_tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  bool is_worker_claimed = false;
+
+  if (VFID_ISNULL (vacuum_data_vfid))
+    {
+      return NO_ERROR;
+    }
+
+  error_code = file_descriptor_get (thread_p, vacuum_data_vfid, &fdes);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+  assert (!VPID_ISNULL (&fdes.vacuum_data.vpid_first));
+
+  first_page = vacuum_fix_data_page (thread_p, &fdes.vacuum_data.vpid_first);
+  if (first_page == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  if (thread_p->get_system_tdes () == NULL)
+    {
+      // freeing pages needs a system operation, which the system transaction itself may not run
+      thread_p->claim_system_worker ();
+      is_worker_claimed = true;
+    }
+  log_sysop_start (thread_p);
+
+  n_entries = first_page->index_free - MAX (first_page->index_unvacuumed, 0);
+  next_vpid = first_page->next_page;
+  while (!VPID_ISNULL (&next_vpid))
+    {
+      data_page = vacuum_fix_data_page (thread_p, &next_vpid);
+      if (data_page == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto error;
+	}
+      n_entries += data_page->index_free - MAX (data_page->index_unvacuumed, 0);
+      page_vpid = next_vpid;
+      next_vpid = data_page->next_page;
+      vacuum_unfix_data_page (thread_p, data_page);
+
+      error_code = file_dealloc (thread_p, vacuum_data_vfid, &page_vpid, FILE_VACUUM_DATA);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto error;
+	}
+      n_freed_pages++;
+    }
+
+  // the first page stays, without blocks and without a last blockid, like a new database
+  vacuum_init_data_page_with_last_blockid (thread_p, first_page, VACUUM_NULL_LOG_BLOCKID);
+
+  log_sysop_commit (thread_p);
+  if (is_worker_claimed)
+    {
+      thread_p->retire_system_worker ();
+      LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_tran_index);
+    }
+
+  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA, "Reset vacuum data page %d|%d, lsa %lld|%d, after the log was created "
+		 "again: dropped %d blocks, freed %d pages", PGBUF_PAGE_STATE_ARGS ((PAGE_PTR) first_page), n_entries,
+		 n_freed_pages);
+
+  vacuum_unfix_data_page (thread_p, first_page);
+
+  return NO_ERROR;
+
+error:
+  log_sysop_abort (thread_p);
+  if (is_worker_claimed)
+    {
+      thread_p->retire_system_worker ();
+      LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_tran_index);
+    }
+  vacuum_unfix_data_page (thread_p, first_page);
+  return error_code;
+}
+
 static void
 vacuum_init_data_page_with_last_blockid (THREAD_ENTRY * thread_p, VACUUM_DATA_PAGE * data_page,
 					 VACUUM_LOG_BLOCKID blockid)
