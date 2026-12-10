@@ -1529,9 +1529,6 @@ struct xasl_node
 					 * owned) */
   struct hjoin_rtf_list *rtf_list;	/* multi-stage Blocked Bloom runtime filters pushed onto this driving scan */
   struct hjoin_px_exchange *px_exchange;	/* runtime serial-to-parallel probe exchange state (when active) */
-  struct qfile_list_cache_entry *sub_list_ent;	/* the result-cache entry of this cached subquery that the lookup
-						 * added this transaction to as a user; ended in qexec_clear_xasl ()
-						 * (run time, not serialized) */
   bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
 				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
 				 * its block runs before the scans open is not counted. Decided when the block is

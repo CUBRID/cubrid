@@ -98,6 +98,9 @@ struct xasl_state
   int qp_xasl_line;		/* Error line */
   xasl_node *xasl;		/* the root of the XASL tree run under this state, whose CTEs a parallel scan's workers
 				 * read (parallel_scan::pre_execution_info::capture_cte_lists ()) */
+  struct qfile_list_cache_holder **sub_cache_holders;	/* the result-cache entries of QUERY_CACHE subqueries this
+							 * execution started to use; the list of qexec_execute_query (),
+							 * shared by every copy of the state, ended when it ends */
 };
 
 extern qfile_list_id *qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt,

@@ -6788,15 +6788,15 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
  *   list_ht_no(in)     :
  *   params(in) :
  *   result_cached(out) : true if a cached result was found
- *   user_added(out)    : if not NULL, true if this lookup added the transaction to the users of the entry;
- *                        the caller must then end that use with qfile_end_use_of_list_cache_entry ()
+ *   holders(in/out)    : if not NULL and this lookup adds the transaction to the users of the entry, the entry is
+ *                        pushed here; the caller ends those uses with qfile_end_use_of_list_cache_holders ()
  *
  * Note: Look up the hash table to get the cached result with the parameter
  *       values as the key.
  */
 QFILE_LIST_CACHE_ENTRY *
 qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params,
-			       bool * result_cached, bool * user_added)
+			       bool * result_cached, QFILE_LIST_CACHE_HOLDER ** holders)
 {
   QFILE_LIST_CACHE_ENTRY *lent = NULL;
   QFILE_LIST_CACHE_KEY key;
@@ -6816,11 +6816,9 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 
 
 
+  QFILE_LIST_CACHE_HOLDER *holder = NULL;
+
   *result_cached = false;
-  if (user_added != NULL)
-    {
-      *user_added = false;
-    }
 
   if (QFILE_IS_LIST_CACHE_DISABLED)
     {
@@ -6837,8 +6835,25 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
       return NULL;
     }
 
+#if defined(SERVER_MODE)
+  if (holders != NULL)
+    {
+      /* allocated before the critical section; without it the use could not be ended, so it is a miss */
+      holder = (QFILE_LIST_CACHE_HOLDER *) malloc (sizeof (QFILE_LIST_CACHE_HOLDER));
+      if (holder == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_CACHE_HOLDER));
+	  return NULL;
+	}
+    }
+#endif /* SERVER_MODE */
+
   if (csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
     {
+      if (holder != NULL)
+	{
+	  free_and_init (holder);
+	}
       return NULL;
     }
 
@@ -6899,9 +6914,13 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 	      num_elements = (int) lent->last_ta_idx;
 	      (void) lsearch (&tran_index, lent->tran_index_array, &num_elements, sizeof (int), qfile_compare_tran_id);
 	      lent->last_ta_idx = num_elements;
-	      if (user_added != NULL)
+	      if (holder != NULL)
 		{
-		  *user_added = true;
+		  /* pushed in the critical section: threads of one statement may share the list */
+		  holder->lent = lent;
+		  holder->next = *holders;
+		  *holders = holder;
+		  holder = NULL;
 		}
 	    }
 #if !defined (NDEBUG)
@@ -6934,12 +6953,40 @@ end:
 
   csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
 
+  if (holder != NULL)
+    {
+      /* not used: a miss, or the transaction was already a user of the entry */
+      free_and_init (holder);
+    }
+
   if (*result_cached)
     {
       return lent;
     }
 
   return NULL;
+}
+
+/*
+ * qfile_end_use_of_list_cache_holders () - End the uses that qfile_lookup_list_cache_entry () pushed to holders
+ *   return:
+ *   holders(in/out) : the list; empty on return
+ *
+ * Note: called once the statement no longer reads the cached list files, after every thread of it has finished.
+ */
+void
+qfile_end_use_of_list_cache_holders (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_HOLDER ** holders)
+{
+  QFILE_LIST_CACHE_HOLDER *holder, *next;
+
+  for (holder = *holders; holder != NULL; holder = next)
+    {
+      next = holder->next;
+      (void) qfile_end_use_of_list_cache_entry (thread_p, holder->lent, false);
+      free_and_init (holder);
+    }
+
+  *holders = NULL;
 }
 
 static bool
