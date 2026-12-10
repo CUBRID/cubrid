@@ -809,8 +809,7 @@ static bool la_is_oos_item (const LA_ITEM * item);
 static bool la_is_row_item (const LA_ITEM * item);
 static bool la_skip_rest_of_oos_row (LA_ITEM * item, LA_STATS * stats);
 static void la_skip_failed_item (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS * stats);
-static void la_end_item_of_row (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LA_ITEM * item,
-				LA_STATS * stats);
+static void la_end_item_of_row (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LA_ITEM * item, LA_STATS * stats);
 static int la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att,
 					     DB_VALUE * value);
 static int la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag, DB_OTMPL * def, DB_VALUE * key,
