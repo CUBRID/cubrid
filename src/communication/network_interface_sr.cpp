@@ -6507,6 +6507,7 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       base_stats = perfmon_allocate_values ();
       if (base_stats == NULL)
 	{
+	  perfmon_stop_watch (thread_p);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  return;
 	}
@@ -6753,62 +6754,53 @@ null_list:
 	  tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
 	  response_time = (tv_diff.tv_sec * 1000) + (tv_diff.tv_usec / 1000);
 
-	  if (base_stats == NULL)
+	  /* the query is done; without memory for the statistics only the trace is skipped */
+	  current_stats = perfmon_allocate_values ();
+	  diff_stats = perfmon_allocate_values ();
+	  if (base_stats != NULL && current_stats != NULL && diff_stats != NULL)
 	    {
-	      base_stats = perfmon_allocate_values ();
-	      if (base_stats == NULL)
+	      if (trace_level != TRACE_LOG_LEVEL_OFF)
 		{
-		  css_send_abort_to_client (thread_p->conn_entry, rid);
-		  return;
+		  bool need_pgbuf_stat = (trace_level == TRACE_LOG_LEVEL_DETAIL && response_time >= trace_slow_msec);
+
+		  xperfmon_server_copy_stats (thread_p, current_stats, need_pgbuf_stat);
+		  perfmon_calc_diff_stats (diff_stats, current_stats, base_stats, need_pgbuf_stat);
+		}
+	      else
+		{
+		  xperfmon_server_copy_stats_for_trace (thread_p, current_stats);
+		  perfmon_calc_diff_stats_for_trace (diff_stats, current_stats, base_stats);
+		}
+
+	      if (response_time >= trace_slow_msec)
+		{
+		  queryinfo_string = (char *) malloc (QUERY_INFO_BUF_SIZE);
+		  if (queryinfo_string != NULL)
+		    {
+		      queryinfo_string_length =
+			      trace_log_slow_query (thread_p, &info, response_time, diff_stats, queryinfo_string,
+						    trace_level);
+		    }
+		}
+
+	      if (trace_ioreads > 0
+		  && diff_stats[pstat_Metadata[PSTAT_PB_NUM_IOREADS].start_offset] >= (UINT64) trace_ioreads)
+		{
+		  event_log_many_ioreads (thread_p, &info, response_time, diff_stats);
 		}
 	    }
-
-	  current_stats = perfmon_allocate_values ();
-	  if (current_stats == NULL)
-	    {
-	      css_send_abort_to_client (thread_p->conn_entry, rid);
-	      goto exit;
-	    }
-	  diff_stats = perfmon_allocate_values ();
-	  if (diff_stats == NULL)
-	    {
-	      css_send_abort_to_client (thread_p->conn_entry, rid);
-	      goto exit;
-	    }
-
-	  if (trace_level != TRACE_LOG_LEVEL_OFF)
-	    {
-	      bool need_pgbuf_stat = (trace_level == TRACE_LOG_LEVEL_DETAIL && response_time >= trace_slow_msec);
-
-	      xperfmon_server_copy_stats (thread_p, current_stats, need_pgbuf_stat);
-	      perfmon_calc_diff_stats (diff_stats, current_stats, base_stats, need_pgbuf_stat);
-	    }
-	  else
-	    {
-	      xperfmon_server_copy_stats_for_trace (thread_p, current_stats);
-	      perfmon_calc_diff_stats_for_trace (diff_stats, current_stats, base_stats);
-	    }
-
-	  if (response_time >= trace_slow_msec)
-	    {
-	      queryinfo_string = (char *) malloc (QUERY_INFO_BUF_SIZE);
-	      queryinfo_string_length =
-		      trace_log_slow_query (thread_p, &info, response_time, diff_stats, queryinfo_string, trace_level);
-	    }
-
-	  if (trace_ioreads > 0
-	      && diff_stats[pstat_Metadata[PSTAT_PB_NUM_IOREADS].start_offset] >= (UINT64) trace_ioreads)
-	    {
-	      event_log_many_ioreads (thread_p, &info, response_time, diff_stats);
-	    }
-
-	  perfmon_stop_watch (thread_p);
 	}
 
       if (thread_p->event_stats.extend_pages > 0)
 	{
 	  event_log_extend_pages (thread_p, &info);
 	}
+    }
+
+  if (trace_slow_msec >= 0 || trace_ioreads > 0)
+    {
+      /* started above, whether or not the transaction was aborted */
+      perfmon_stop_watch (thread_p);
     }
 
   if (xasl_cache_entry_p != NULL)
