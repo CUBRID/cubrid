@@ -370,7 +370,8 @@ es_make_meta_component (char *dst, size_t size, const char *metaname)
  * es_is_lob_file_path - is the end of the path "ces_<digits>/<meta>.<20 digits>_<4 digits>"
  *
  * return: true if the last two components have the form es_posix_create_file and
- *         xes_posix_copy_file make, or the form older servers left for a long meta name
+ *         xes_posix_copy_file make, or are a ces_<digits> directory and a name of
+ *         NAME_MAX - 1 bytes, which is what older servers left for a long meta name
  * path(in): file path
  */
 static bool
@@ -439,13 +440,13 @@ es_is_lob_file_path (const char *path)
  * resolve_link(in): resolve the links of an absolute path outside lob_base_path
  * io_path(out): PATH_MAX bytes or NULL, see es_posix_check_client_path
  *
- * NOTE: every path must end with a LOB file name of the form es_get_unique_name makes.
+ * NOTE: every path must end with a LOB file name es_is_lob_file_path accepts.
  *       A relative path is resolved under lob_base_path and must not climb out with "..".
- *       An absolute path must be under lob_base_path, or name a LOB file of the form
- *       es_get_unique_name makes: the servers before relative locators wrote the absolute
- *       path into the locator, and unloaddb/loaddb carry it to a database whose
- *       lob_base_path is another directory. Such a path must exist, and must still have
- *       that form once its links are resolved, when resolve_link is true.
+ *       An absolute path must be under lob_base_path, or name such a LOB file: the servers
+ *       before relative locators wrote the absolute path into the locator, and unloaddb/loaddb
+ *       carry it to a database whose lob_base_path is another directory. Such a path must
+ *       exist, and must still have that form once its links are resolved, when resolve_link
+ *       is true.
  */
 static int
 es_posix_check_client_path_internal (const char *path, bool resolve_link, char *io_path)
@@ -470,7 +471,7 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, char *
 	}
     }
 
-  /* every path of a locator ends with the name es_get_unique_name makes */
+  /* every path of a locator ends with a name es_get_unique_name makes, or one older servers cut */
   if (!es_is_lob_file_path (path))
     {
       goto invalid;
