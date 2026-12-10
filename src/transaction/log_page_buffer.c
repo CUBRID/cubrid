@@ -10023,6 +10023,15 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 		  goto error;
 		}
 
+	      /* size parameters are converted to pages at the page size set when they are loaded */
+	      if (sysprm_reload_and_init (fileio_get_base_file_name (db_fullname), NULL) != NO_ERROR)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANT_LOAD_SYSPRM, 0);
+		  error_code = ER_BO_CANT_LOAD_SYSPRM;
+		  LOG_CS_EXIT (thread_p);
+		  goto error;
+		}
+
 	      error_code = logtb_define_trantable_log_latch (thread_p, -1);
 	      if (error_code != NO_ERROR)
 		{
