@@ -112,9 +112,10 @@ public class CubridEmbeddingStore {
     private final int hnswM;
     private final int hnswEfConstruction;
     private final String quantization;
+    private final String storage;
 
     public CubridEmbeddingStore(DataSource dataSource, String tableName, int dimensions) {
-        this(dataSource, tableName, dimensions, DistanceType.COSINE, 16, 64, "INT8");
+        this(dataSource, tableName, dimensions, DistanceType.COSINE, 16, 64, "INT8", "AUX_TABLE");
     }
 
     public CubridEmbeddingStore(
@@ -125,6 +126,18 @@ public class CubridEmbeddingStore {
             int hnswM,
             int hnswEfConstruction,
             String quantization) {
+        this(dataSource, tableName, dimensions, distanceType, hnswM, hnswEfConstruction, quantization, "AUX_TABLE");
+    }
+
+    public CubridEmbeddingStore(
+            DataSource dataSource,
+            String tableName,
+            int dimensions,
+            DistanceType distanceType,
+            int hnswM,
+            int hnswEfConstruction,
+            String quantization,
+            String storage) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
         if (tableName == null || !SAFE_IDENTIFIER.matcher(tableName).matches()) {
             throw new IllegalArgumentException("Invalid table name: " + tableName);
@@ -139,6 +152,11 @@ public class CubridEmbeddingStore {
         this.hnswM = hnswM;
         this.hnswEfConstruction = hnswEfConstruction;
         this.quantization = (quantization != null) ? quantization.toUpperCase() : "INT8";
+        String stNorm = (storage != null && !storage.trim().isEmpty()) ? storage.trim().toUpperCase() : "AUX_TABLE";
+        if (!"AUX_TABLE".equals(stNorm) && !"DIRECT_PAGE".equals(stNorm)) {
+            throw new IllegalArgumentException("Unsupported HNSW storage backend: " + storage);
+        }
+        this.storage = stNorm;
     }
 
     public String getTableName() {
@@ -179,6 +197,9 @@ public class CubridEmbeddingStore {
                                 + ", "
                                 + "QUANTIZATION='"
                                 + quantization
+                                + "', "
+                                + "STORAGE='"
+                                + storage
                                 + "')";
                 st.execute(idxDdl);
             }
@@ -286,6 +307,23 @@ public class CubridEmbeddingStore {
         try (Connection conn = dataSource.getConnection();
                 Statement st = conn.createStatement()) {
             st.execute("TRUNCATE TABLE " + tableName);
+        }
+    }
+
+    public void rebuildIndex() throws SQLException {
+        try (Connection conn = dataSource.getConnection();
+                Statement st = conn.createStatement()) {
+            st.execute("ALTER VECTOR INDEX " + indexName + " ON " + tableName + " REBUILD");
+        }
+    }
+
+    public String getIndexStatsJson() throws SQLException {
+        try (Connection conn = dataSource.getConnection();
+                PreparedStatement ps = conn.prepareStatement("SELECT VEC_INDEX_STATS(?)")) {
+            ps.setString(1, indexName);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
         }
     }
 

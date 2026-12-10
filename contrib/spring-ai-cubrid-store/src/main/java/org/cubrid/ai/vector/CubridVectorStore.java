@@ -61,17 +61,22 @@ public class CubridVectorStore implements VectorStore {
         }
     }
 
-    public record HnswConfig(int m, int efConstruction, String quantization, boolean createIndex) {
+    public record HnswConfig(
+            int m, int efConstruction, String quantization, String storage, boolean createIndex) {
         public static HnswConfig defaults() {
-            return new HnswConfig(16, 64, "INT8", true);
+            return new HnswConfig(16, 64, "INT8", "AUX_TABLE", true);
+        }
+
+        public HnswConfig(int m, int efConstruction, String quantization, boolean createIndex) {
+            this(m, efConstruction, quantization, "AUX_TABLE", createIndex);
         }
 
         public HnswConfig {
             if (m < 4 || m > 64) {
                 throw new IllegalArgumentException("HNSW M must be in [4, 64]: " + m);
             }
-            if (efConstruction < 16 || efConstruction > 512) {
-                throw new IllegalArgumentException("HNSW EF_CONSTRUCTION must be in [16, 512]: " + efConstruction);
+            if (efConstruction < 16 || efConstruction > 1024) {
+                throw new IllegalArgumentException("HNSW EF_CONSTRUCTION must be in [16, 1024]: " + efConstruction);
             }
             if (quantization == null
                     || (!quantization.equalsIgnoreCase("INT8")
@@ -80,6 +85,12 @@ public class CubridVectorStore implements VectorStore {
                             && !quantization.equalsIgnoreCase("NONE")
                             && !quantization.equalsIgnoreCase("FP32"))) {
                 throw new IllegalArgumentException("Unsupported HNSW quantization: " + quantization);
+            }
+            if (storage == null || storage.isBlank()) {
+                storage = "AUX_TABLE";
+            } else if (!storage.equalsIgnoreCase("AUX_TABLE")
+                    && !storage.equalsIgnoreCase("DIRECT_PAGE")) {
+                throw new IllegalArgumentException("Unsupported HNSW storage backend: " + storage);
             }
         }
     }
@@ -173,6 +184,9 @@ public class CubridVectorStore implements VectorStore {
                             + ", "
                             + "QUANTIZATION='"
                             + hnswConfig.quantization().toUpperCase()
+                            + "', "
+                            + "STORAGE='"
+                            + hnswConfig.storage().toUpperCase()
                             + "')";
             jdbcTemplate.execute(createIndex);
         }
@@ -202,12 +216,24 @@ public class CubridVectorStore implements VectorStore {
         }
     }
 
+    public void rebuildIndex() {
+        if (vectorIndexExists()) {
+            jdbcTemplate.execute("ALTER VECTOR INDEX " + indexName + " ON " + tableName + " REBUILD");
+        }
+    }
+
+    public String getIndexStatsJson() {
+        return jdbcTemplate.queryForObject("SELECT VEC_INDEX_STATS(?)", String.class, indexName);
+    }
+
     @Override
     public void add(List<Document> documents) {
         if (documents == null || documents.isEmpty()) {
             return;
         }
-        List<float[]> embeddings = embeddingModel.embed(documents, null, null);
+        List<String> texts =
+                documents.stream().map(d -> (d.getText() != null) ? d.getText() : "").toList();
+        List<float[]> embeddings = embeddingModel.embed(texts);
         String sql =
                 "INSERT INTO "
                         + tableName
