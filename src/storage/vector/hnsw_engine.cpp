@@ -66,6 +66,18 @@ namespace cubvector
 				      reinterpret_cast<const int8_t *> (b.vec_bytes.data ()), b.q_min, b.q_scale,
 				      dim);
       }
+    if (quantization == static_cast<uint8_t> (elem_type::FP16))
+      {
+	if (a.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (uint16_t)
+	    || b.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (uint16_t))
+	  {
+	    return 1e9f;
+	  }
+	return compute_distance_fp16 (metric,
+				      reinterpret_cast<const uint16_t *> (a.vec_bytes.data ()),
+				      reinterpret_cast<const uint16_t *> (b.vec_bytes.data ()),
+				      dim);
+      }
     if (a.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (float)
 	|| b.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (float))
       {
@@ -93,6 +105,16 @@ namespace cubvector
 				      node.q_min, node.q_scale,
 				      query_int8, qmin, qscale, dim);
       }
+    if (quantization == static_cast<uint8_t> (elem_type::FP16))
+      {
+	if (node.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (uint16_t))
+	  {
+	    return 1e9f;
+	  }
+	return compute_distance_fp16_fp32 (metric,
+					   reinterpret_cast<const uint16_t *> (node.vec_bytes.data ()),
+					   query_fp32, dim);
+      }
     if (node.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (float))
       {
 	return 1e9f;
@@ -110,6 +132,13 @@ namespace cubvector
 	dst.vec_bytes.resize (dim);
 	quantize_fp32_to_int8 (fp32_vec, dim, reinterpret_cast<int8_t *> (dst.vec_bytes.data ()),
 			       dst.q_min, dst.q_scale);
+      }
+    else if (quantization == static_cast<uint8_t> (elem_type::FP16))
+      {
+	dst.vec_bytes.resize (static_cast<size_t> (dim) * sizeof (uint16_t));
+	quantize_fp32_to_fp16 (fp32_vec, dim, reinterpret_cast<uint16_t *> (dst.vec_bytes.data ()));
+	dst.q_min = 0.0f;
+	dst.q_scale = 0.0f;
       }
     else
       {

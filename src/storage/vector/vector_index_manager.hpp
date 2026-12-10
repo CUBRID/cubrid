@@ -154,6 +154,7 @@ namespace cubvector
     {
       std::shared_ptr<TxVectorDelta> delta;
       std::vector<std::pair<std::string, size_t>> savepoints;
+      std::vector<uint64_t> invalidate_on_abort;
     };
     std::mutex tx_mu_;
     std::unordered_map<int, TxDeltaEntry> tx_deltas_;

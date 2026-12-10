@@ -3980,6 +3980,67 @@ alter_stmt
 		  PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
 	| ALTER						/* 1 */
+	  VECTOR					/* 2 */
+	  INDEX						/* 3 */
+	  identifier					/* 4 */
+	  ON_						/* 5 */
+	  only_class_name				/* 6 */
+	  REBUILD					/* 7 */
+		{{
+			PT_NODE* node = parser_new_node(this_parser, PT_ALTER_INDEX);
+			if (node)
+			  {
+			    node->info.index.code = PT_REBUILD_INDEX;
+			    node->info.index.is_vector = 1;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    if ($6 != NULL)
+			      {
+				PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
+				ocs->info.spec.entity_name = $6;
+				ocs->info.spec.only_all = PT_ONLY;
+				ocs->info.spec.meta_class = PT_CLASS;
+				node->info.index.indexed_class = ocs;
+			      }
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER						/* 1 */
+	  VECTOR					/* 2 */
+	  INDEX						/* 3 */
+	  identifier					/* 4 */
+	  ON_						/* 5 */
+	  only_class_name				/* 6 */
+	  COMPACT					/* 7 */
+		{{
+			PT_NODE* node = parser_new_node(this_parser, PT_ALTER_INDEX);
+			if (node)
+			  {
+			    node->info.index.code = PT_COMPACT_INDEX;
+			    node->info.index.is_vector = 1;
+			    node->info.index.fill_factor = BTREE_COMPACT_DEFAULT_FILL_FACTOR;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    if ($6 != NULL)
+			      {
+				PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
+				ocs->info.spec.entity_name = $6;
+				ocs->info.spec.only_all = PT_ONLY;
+				ocs->info.spec.meta_class = PT_CLASS;
+				node->info.index.indexed_class = ocs;
+			      }
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER						/* 1 */
 	  INDEX						/* 2 */
 	  identifier					/* 3 */
 	  ON_						/* 4 */

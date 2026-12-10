@@ -505,6 +505,14 @@ namespace cubvector
 	  register_handle_locked (std::move (handle));
 	}
 
+	/* Track index_id on this transaction so ROLLBACK invalidates warmed post-rebuild cache. */
+	if (thread_p != nullptr && thread_p->tran_index >= 0)
+	  {
+	    std::lock_guard<std::mutex> tx_lk (tx_mu_);
+	    auto &entry = tx_deltas_[thread_p->tran_index];
+	    entry.invalidate_on_abort.push_back (index_id);
+	  }
+
 	/* Invalidate cached XASL plans on this class so queries immediately pick up S_VECTOR_SCAN. */
 	if (thread_p != nullptr && !OID_ISNULL (&class_oid))
 	  {
@@ -704,6 +712,7 @@ namespace cubvector
     try
       {
 	std::shared_ptr<TxVectorDelta> delta;
+	std::vector<uint64_t> to_invalidate;
 	{
 	  std::lock_guard<std::mutex> lk (tx_mu_);
 	  auto it = tx_deltas_.find (tran_index);
@@ -712,11 +721,19 @@ namespace cubvector
 	      return;
 	    }
 	  delta = std::move (it->second.delta);
+	  to_invalidate = std::move (it->second.invalidate_on_abort);
 	  tx_deltas_.erase (it);
 	}
 	if (delta != nullptr)
 	  {
 	    delta->discard ();
+	  }
+	if (vector_graph_cache_get () != nullptr)
+	  {
+	    for (uint64_t idx_id : to_invalidate)
+	      {
+		vector_graph_cache_get ()->invalidate_index (idx_id);
+	      }
 	  }
       }
     catch (...)

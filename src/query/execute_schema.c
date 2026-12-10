@@ -264,6 +264,7 @@ static int do_alter_change_auto_increment (PARSER_CONTEXT * const parser, PT_NOD
 static int do_drop_class_vector_indexes (const char *class_name);
 static int do_drop_class_col_vector_indexes (const char *class_name, const char *col_name);
 static int do_truncate_class_vector_indexes (const char *class_name);
+static int do_rebuild_vector_index (DB_OBJECT * obj, const char *class_name, const char *index_name);
 static bool do_has_vector_index (const char *index_name, const char *class_name);
 static int do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_OBJECT * obj);
 static int do_drop_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_OBJECT * obj);
@@ -3605,7 +3606,7 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
   int metric = 1;		/* default: COSINE */
   int m = 16;
   int ef_construction = 64;
-  int quantization = 1;		/* default: INT8 */
+  int quantization = 2;		/* default: elem_type::INT8 (0=FP32, 1=FP16, 2=INT8) */
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
   const char *tde_clause = "";
   uint64_t index_id = 0;
@@ -3696,11 +3697,15 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	{
 	  if (strcasecmp (v, "fp32") == 0 || strcasecmp (v, "none") == 0)
 	    {
-	      quantization = 0;
+	      quantization = 0;	/* elem_type::FP32 */
+	    }
+	  else if (strcasecmp (v, "fp16") == 0 || strcasecmp (v, "half") == 0)
+	    {
+	      quantization = 1;	/* elem_type::FP16 */
 	    }
 	  else if (strcasecmp (v, "int8") == 0 || strcasecmp (v, "sq8") == 0)
 	    {
-	      quantization = 1;
+	      quantization = 2;	/* elem_type::INT8 */
 	    }
 	}
     }
@@ -4136,6 +4141,129 @@ do_truncate_class_vector_indexes (const char *class_name)
   return NO_ERROR;
 }
 
+static int
+do_rebuild_vector_index (DB_OBJECT * obj, const char *class_name, const char *index_name)
+{
+  DB_QUERY_RESULT *res = NULL;
+  DB_QUERY_ERROR qerr;
+  OID *cls_oid = NULL;
+  char sql_buf[1024];
+  int err = NO_ERROR;
+  long long index_id = 0;
+  char stored_index_name[256] = { 0 };
+  int attr_id = -1, dim = 0, metric = 1, m = 16, ef_construction = 64, quantization = 2;
+  char meta_table[128] = { 0 };
+  char graph_table[128] = { 0 };
+  bool found = false;
+
+  if (obj == NULL || class_name == NULL || index_name == NULL)
+    {
+      return ER_SM_NO_INDEX;
+    }
+  cls_oid = ws_oid (obj);
+  if (cls_oid == NULL || OID_ISNULL (cls_oid))
+    {
+      return ER_FAILED;
+    }
+  if (db_find_class ("_cub_vector_indexes") == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_NO_INDEX, 1, index_name);
+      return ER_SM_NO_INDEX;
+    }
+
+  snprintf (sql_buf, sizeof (sql_buf),
+	    "SELECT index_id, index_name, attr_id, dim, metric, m, ef_construction, quantization, "
+	    "meta_table, graph_table FROM _cub_vector_indexes "
+	    "WHERE LOWER(index_name) = LOWER('%s') "
+	    "AND (LOWER(class_name) = LOWER('%s') OR LOWER(class_name) = LOWER('dba.%s'))",
+	    index_name, class_name, class_name);
+  memset (&qerr, 0, sizeof (qerr));
+  err = db_compile_and_execute_local (sql_buf, &res, &qerr);
+  if (err < 0)
+    {
+      if (res != NULL)
+	{
+	  (void) db_query_end (res);
+	}
+      return err;
+    }
+
+  if (res != NULL)
+    {
+      if (db_query_first_tuple (res) == DB_CURSOR_SUCCESS)
+	{
+	  DB_VALUE vals[10];
+	  bool ok = true;
+	  for (int k = 0; k < 10; ++k)
+	    {
+	      db_make_null (&vals[k]);
+	      if (db_query_get_tuple_value (res, k, &vals[k]) != NO_ERROR)
+		{
+		  ok = false;
+		}
+	    }
+	  if (ok)
+	    {
+	      index_id = (long long) db_get_bigint (&vals[0]);
+	      snprintf (stored_index_name, sizeof (stored_index_name), "%s",
+			db_get_string (&vals[1]) ? db_get_string (&vals[1]) : index_name);
+	      attr_id = db_get_int (&vals[2]);
+	      dim = db_get_int (&vals[3]);
+	      metric = db_get_int (&vals[4]);
+	      m = db_get_int (&vals[5]);
+	      ef_construction = db_get_int (&vals[6]);
+	      quantization = db_get_int (&vals[7]);
+	      snprintf (meta_table, sizeof (meta_table), "%s",
+			db_get_string (&vals[8]) ? db_get_string (&vals[8]) : "");
+	      snprintf (graph_table, sizeof (graph_table), "%s",
+			db_get_string (&vals[9]) ? db_get_string (&vals[9]) : "");
+	      found = true;
+	    }
+	  for (int k = 0; k < 10; ++k)
+	    {
+	      db_value_clear (&vals[k]);
+	    }
+	}
+      (void) db_query_end (res);
+    }
+
+  if (!found)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_NO_INDEX, 1, index_name);
+      return ER_SM_NO_INDEX;
+    }
+
+  err = tran_system_savepoint (UNIQUE_SAVEPOINT_ALTER_INDEX);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  /* Purge all tombstones and old graph edges from auxiliary graph table inside this transaction. */
+  if (graph_table[0] != '\0')
+    {
+      snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM %s", graph_table);
+      err = vector_exec_local_ddl_or_dml (sql_buf);
+      if (err != NO_ERROR)
+	{
+	  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ALTER_INDEX);
+	  return err;
+	}
+    }
+
+  /* Evict stale cache/handle and rebuild compacted HNSW graph in parallel from visible parent heap. */
+  (void) vector_index_drop (stored_index_name, (uint64_t) index_id);
+  err = vector_index_build (cls_oid, attr_id, dim, metric, m, ef_construction, quantization,
+			    (uint64_t) index_id, stored_index_name, meta_table, graph_table);
+  if (err != NO_ERROR)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ALTER_INDEX);
+      return err;
+    }
+
+  return NO_ERROR;
+}
+
 int
 do_create_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 {
@@ -4403,9 +4531,18 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
       goto error_exit;
     }
 
+  if (statement->info.index.is_vector)
+    {
+      return do_rebuild_vector_index (obj, class_name, index_name);
+    }
+
   idx = classobj_find_class_index (smcls, index_name);
   if (idx == NULL)
     {
+      if (do_has_vector_index (index_name, class_name))
+	{
+	  return do_rebuild_vector_index (obj, class_name, index_name);
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_NO_INDEX, 1, index_name);
       error = ER_SM_NO_INDEX;
       goto error_exit;
@@ -4992,6 +5129,11 @@ do_alter_index_compact (PARSER_CONTEXT * parser, const PT_NODE * statement)
     {
       ASSERT_ERROR_AND_SET (error);
       return error;
+    }
+
+  if (statement->info.index.is_vector || do_has_vector_index (index_name, class_name))
+    {
+      return do_rebuild_vector_index (obj, class_name, index_name);
     }
 
   error = do_alter_index_compact_one_class (obj, index_name, fill_factor, &keys_compacted, &pages_freed,

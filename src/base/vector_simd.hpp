@@ -73,6 +73,16 @@ namespace cubvector
   void dequantize_int8_to_fp32 (const int8_t *src, uint16_t dim,
 				float q_min, float q_scale, float *dst) noexcept;
 
+  /* IEEE-754 binary16 (FP16) half-precision conversion & AVX2/AVX-512-accelerated distance helpers. */
+  uint16_t fp32_to_fp16 (float f) noexcept;
+  float fp16_to_fp32 (uint16_t h) noexcept;
+  void quantize_fp32_to_fp16 (const float *src, uint16_t dim, uint16_t *dst) noexcept;
+  void dequantize_fp16_to_fp32 (const uint16_t *src, uint16_t dim, float *dst) noexcept;
+  float compute_distance_fp16 (distance_metric metric,
+			       const uint16_t *a, const uint16_t *b, uint16_t dim) noexcept;
+  float compute_distance_fp16_fp32 (distance_metric metric,
+				    const uint16_t *a_fp16, const float *b_fp32, uint16_t dim) noexcept;
+
 } /* namespace cubvector */
 
 #endif /* _VECTOR_SIMD_HPP_ */

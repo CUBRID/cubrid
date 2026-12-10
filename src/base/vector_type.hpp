@@ -63,6 +63,11 @@ namespace cubvector
     return sizeof (vector_header) + static_cast<size_t> (dim) * sizeof (float);
   }
 
+  constexpr size_t vector_fp16_byte_size (uint16_t dim) noexcept
+  {
+    return sizeof (vector_header) + static_cast<size_t> (dim) * sizeof (uint16_t);
+  }
+
   constexpr size_t vector_int8_byte_size (uint16_t dim) noexcept
   {
     return sizeof (vector_header) + 2 * sizeof (float) + static_cast<size_t> (dim);
