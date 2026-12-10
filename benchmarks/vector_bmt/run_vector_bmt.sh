@@ -16,7 +16,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 mkdir -p /tmp/vector_bmt_build /tmp/vector_bmt_classes "$CUBRID/log/broker/sql_log" "$CUBRID/log/broker/error_log"
 
 INC_FLAGS="-I$REPO_ROOT/src/base -I$REPO_ROOT/src/storage/vector -I$REPO_ROOT/src/compat -I$REPO_ROOT/src/storage -I/home/pdy/github/build_cubrid_vector_release"
-g++ -std=c++17 -O3 -mavx2 -mfma $INC_FLAGS -c "$REPO_ROOT/src/base/vector_simd_avx2.cpp" -o /tmp/vector_bmt_build/avx2.o
+g++ -std=c++17 -O3 -mavx2 -mfma -mf16c $INC_FLAGS -c "$REPO_ROOT/src/base/vector_simd_avx2.cpp" -o /tmp/vector_bmt_build/avx2.o
 g++ -std=c++17 -O3 -mavx512f -mavx512vl $INC_FLAGS -c "$REPO_ROOT/src/base/vector_simd_avx512.cpp" -o /tmp/vector_bmt_build/avx512.o
 g++ -std=c++17 -O3 -pthread -DSA_MODE $INC_FLAGS \
   "$SCRIPT_DIR/bmt_hnsw_core.cpp" \

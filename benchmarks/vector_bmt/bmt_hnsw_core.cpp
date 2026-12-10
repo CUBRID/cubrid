@@ -193,6 +193,20 @@ namespace
     quantize_fp32_to_int8 (a.data (), DIM, qa.data (), amin, ascale);
     quantize_fp32_to_int8 (b.data (), DIM, qb.data (), bmin, bscale);
 
+    std::vector<uint16_t> ha (DIM), hb (DIM);
+    quantize_fp32_to_fp16 (a.data (), DIM, ha.data ());
+    quantize_fp32_to_fp16 (b.data (), DIM, hb.data ());
+
+    const size_t bq_words = (DIM + 63) / 64;
+    const size_t bq_payload_bytes = bq_words * sizeof (uint64_t) + sizeof (float);
+    std::vector<uint8_t> bqa (bq_payload_bytes), bqb (bq_payload_bytes);
+    quantize_fp32_to_bq1 (a.data (), DIM, bqa.data ());
+    quantize_fp32_to_bq1 (b.data (), DIM, bqb.data ());
+    const size_t bq_num_bytes = (DIM + 7) / 8;
+    std::vector<float> bq_lut (bq_num_bytes * 256);
+    float bq_qnorm = 0.0f;
+    build_bq1_query_lut (a.data (), DIM, bq_lut.data (), bq_qnorm);
+
     volatile double sink = 0.0;
     auto bench_fn = [&] (auto &&fn)
       {
@@ -217,15 +231,33 @@ namespace
       {
 	return simd.cosine_dist_int8 (qa.data (), amin, ascale, qb.data (), bmin, bscale, DIM);
       });
+    double simd_fp16 = bench_fn ([&] ()
+      {
+	return compute_distance_fp16 (distance_metric::COSINE, ha.data (), hb.data (), DIM);
+      });
+    double simd_bq1_lut = bench_fn ([&] ()
+      {
+	return compute_distance_bq1_lut (distance_metric::COSINE, bqb.data (), bq_lut.data (), bq_qnorm, DIM);
+      });
+    double simd_bq1_sym = bench_fn ([&] ()
+      {
+	return compute_distance_bq1 (distance_metric::COSINE, bqa.data (), bqb.data (), DIM);
+      });
 
     (void) sink;
     std::printf ("=== [1] SIMD Microbenchmark (dim=%u, active ISA=%s) ===\n", DIM, hw_name);
-    std::printf ("  FP32 Cosine : Scalar = %8.2f M vec/s | %s = %8.2f M vec/s (%.2fx speedup)\n",
+    std::printf ("  FP32 Cosine     : Scalar = %8.2f M vec/s | %s = %8.2f M vec/s (%.2fx speedup)\n",
 		 scalar_cos / 1e6, hw_name, simd_cos / 1e6, simd_cos / scalar_cos);
-    std::printf ("  FP32 L2     : Scalar = %8.2f M vec/s | %s = %8.2f M vec/s (%.2fx speedup)\n",
+    std::printf ("  FP32 L2         : Scalar = %8.2f M vec/s | %s = %8.2f M vec/s (%.2fx speedup)\n",
 		 scalar_l2 / 1e6, hw_name, simd_l2 / 1e6, simd_l2 / scalar_l2);
-    std::printf ("  INT8 Cosine : %s = %8.2f M vec/s (%.2fx vs FP32 Scalar)\n\n",
+    std::printf ("  FP16 Cosine     : %s = %8.2f M vec/s (%.2fx vs FP32 Scalar)\n",
+		 hw_name, simd_fp16 / 1e6, simd_fp16 / scalar_cos);
+    std::printf ("  INT8 Cosine     : %s = %8.2f M vec/s (%.2fx vs FP32 Scalar)\n",
 		 hw_name, simd_int8 / 1e6, simd_int8 / scalar_cos);
+    std::printf ("  BQ1 Asym LUT    : %s = %8.2f M vec/s (%.2fx vs FP32 Scalar)\n",
+		 hw_name, simd_bq1_lut / 1e6, simd_bq1_lut / scalar_cos);
+    std::printf ("  BQ1 Sym Popcnt  : %s = %8.2f M vec/s (%.2fx vs FP32 Scalar)\n\n",
+		 hw_name, simd_bq1_sym / 1e6, simd_bq1_sym / scalar_cos);
   }
 
   void
@@ -374,6 +406,107 @@ namespace
     std::printf ("  8-Thread Concurrent QPS (Unfiltered Top-10): %.1f QPS\n\n",
 		 (QPS_THREADS * QPS_PER_THREAD) / qps_sec);
   }
+  void
+  run_quantization_matrix (const char *label, int n, uint16_t dim, uint16_t m, uint16_t ef_c,
+			   int32_t ef_search, int num_queries, uint64_t base_id)
+  {
+    std::printf ("=== [3] Phase 4 5-Quantization Matrix: %s (N=%d, dim=%u, M=%u, efC=%u, efS=%d, 8T Build) ===\n",
+		 label, n, dim, m, ef_c, ef_search);
+    auto all_vecs = generate_clustered_vectors (n + num_queries, dim, 64, static_cast<uint32_t> (base_id));
+    std::vector<std::vector<float>> vecs (all_vecs.begin (), all_vecs.begin () + n);
+    std::vector<std::vector<float>> queries (all_vecs.begin () + n, all_vecs.end ());
+
+    const int K = 10;
+    std::vector<std::unordered_set<int>> gts (num_queries);
+    for (int qi = 0; qi < num_queries; ++qi)
+      {
+	std::vector<std::pair<double, int>> gt;
+	gt.reserve (n);
+	for (int i = 0; i < n; ++i)
+	  {
+	    gt.emplace_back (compute_distance_fp32 (distance_metric::COSINE, vecs[i].data (), queries[qi].data (), dim), i);
+	  }
+	std::partial_sort (gt.begin (), gt.begin () + K, gt.end ());
+	for (int j = 0; j < K; ++j) gts[qi].insert (gt[j].second);
+      }
+
+    struct QSpec { const char *name; uint8_t q; };
+    const QSpec specs[5] = {
+      { "FP32", static_cast<uint8_t> (elem_type::FP32) },
+      { "FP16", static_cast<uint8_t> (elem_type::FP16) },
+      { "INT8", static_cast<uint8_t> (elem_type::INT8) },
+      { "PQ8",  static_cast<uint8_t> (elem_type::PQ8)  },
+      { "BQ1",  static_cast<uint8_t> (elem_type::BQ1)  }
+    };
+
+    auto oid_to_idx = [] (const vec_oid &o) -> int { return (o.pageid - 1) * 1000 + o.slotid; };
+
+    for (int si = 0; si < 5; ++si)
+      {
+	std::vector<bulk_vector_item> items;
+	items.reserve (n);
+	for (int i = 0; i < n; ++i)
+	  {
+	    bulk_vector_item it;
+	    it.row_oid = { i / 1000 + 1, static_cast<int16_t> (i % 1000), 0 };
+	    it.fp32 = vecs[i];
+	    items.push_back (std::move (it));
+	  }
+	VectorGraphCache cache (512ULL * 1024ULL * 1024ULL);
+	BenchMemStore store (base_id + si);
+	vector_index_meta meta;
+	meta.index_id = base_id + si;
+	meta.dim = dim;
+	meta.metric = distance_metric::COSINE;
+	meta.m = m;
+	meta.ef_construction = ef_c;
+	meta.quantization = specs[si].q;
+
+	auto tb0 = std::chrono::steady_clock::now ();
+	int err = HnswEngine::bulk_build (nullptr, store, &cache, meta, items, 8);
+	auto tb1 = std::chrono::steady_clock::now ();
+	double build_sec = std::chrono::duration<double> (tb1 - tb0).count ();
+	if (err != 0)
+	  {
+	    std::printf ("  %-4s : build FAILED (%d)\n", specs[si].name, err);
+	    continue;
+	  }
+	auto cstats = cache.get_stats ();
+	double cache_mb = static_cast<double> (cstats.used_bytes) / (1024.0 * 1024.0);
+
+	std::vector<double> lat_ms;
+	lat_ms.reserve (num_queries);
+	double total_recall = 0.0;
+	for (int qi = 0; qi < num_queries; ++qi)
+	  {
+	    auto loader = [&] (const vec_oid &oid, std::vector<float> &out_fp32, bool &out_vis) -> int
+	      {
+		int idx = oid_to_idx (oid);
+		if (idx < 0 || idx >= n) { out_vis = false; return 0; }
+		out_fp32 = vecs[idx];
+		out_vis = true;
+		return 0;
+	      };
+	    std::vector<std::pair<double, vec_oid>> out_res;
+	    auto tq0 = std::chrono::steady_clock::now ();
+	    (void) HnswEngine::search_top_k (nullptr, store, &cache, nullptr, queries[qi].data (), dim,
+					     K, ef_search, n, loader, out_res);
+	    auto tq1 = std::chrono::steady_clock::now ();
+	    lat_ms.push_back (std::chrono::duration<double, std::milli> (tq1 - tq0).count ());
+	    int hits = 0;
+	    for (const auto &c : out_res)
+	      {
+		if (gts[qi].count (oid_to_idx (c.second))) hits++;
+	      }
+	    total_recall += static_cast<double> (hits) / K;
+	  }
+	double p50 = percentile (lat_ms, 0.50);
+	double mean_ms = std::accumulate (lat_ms.begin (), lat_ms.end (), 0.0) / lat_ms.size ();
+	std::printf ("  %-4s | Build(8T): %5.2fs | Cache: %5.1f MB | Recall@10: %.4f | P50: %6.3f ms | 1T QPS: %6.0f\n",
+		     specs[si].name, build_sec, cache_mb, total_recall / num_queries, p50, 1000.0 / mean_ms);
+      }
+    std::printf ("\n");
+  }
 }
 
 int
@@ -382,5 +515,7 @@ main ()
   run_simd_microbench ();
   run_hnsw_scale_bench ("Standard Embedding (128D)", 50000, 128, 16, 100, 64, 50, 1001ULL);
   run_hnsw_scale_bench ("OpenAI / eGovFrame RAG (1536D)", 20000, 1536, 16, 64, 64, 40, 2002ULL);
+  run_quantization_matrix ("5-Quantization 128D", 10000, 128, 16, 64, 64, 50, 3001ULL);
+  run_quantization_matrix ("5-Quantization 1536D", 10000, 1536, 16, 64, 64, 50, 4001ULL);
   return 0;
 }
