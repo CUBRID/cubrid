@@ -1808,8 +1808,9 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
       bool changes_data = false;
 
       /* a SELECT-only broker promises read-only replacements, so this holds even when ORIG has
-       * the same expression.  DML inside a stored procedure called from a SELECT is not looked
-       * for: the engine refuses it at execution time (ER_SP_DML_IN_QUERY). */
+       * the same expression.  a stored function called from the SELECT is not looked into: the
+       * engine refuses DML and INCR inside it at execution time (ER_SP_DML_IN_QUERY), but not
+       * a serial NEXT_VALUE, so such a function can still advance a serial (a known limit). */
       (void) parser_walk_tree (parser, node, qr_find_data_change, &changes_data, NULL, NULL);
       if (changes_data)
 	{
@@ -2097,7 +2098,8 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 
       ent = ents[e];
 
-      if (!qr_rule_name_ok (ent->d_name))
+      /* dot entries, "." and ".." among them, are skipped without a word */
+      if (ent->d_name[0] == '.')
 	{
 	  continue;
 	}
@@ -2111,6 +2113,12 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
       if (stat (subdir, &st) != 0 || !S_ISDIR (st.st_mode))
 	{
 	  continue;		/* ignore non-directory entries */
+	}
+      /* a space is reported as it is in a rule file name: qr add refuses it too */
+      if (!qr_rule_name_ok (ent->d_name))
+	{
+	  QR_RULE_LOG_WRITE (ent->d_name, "directory name contains a space; rules under it are ignored");
+	  continue;
 	}
       if (qr_parse_dir_name (ent->d_name, up_user, up_db) < 0)
 	{
@@ -3199,6 +3207,7 @@ qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
 	    }
 	}
       hdr->generation++;
+      snprintf (msg, msgsz, "rule '%s' is already active; local disables in CAS processes are lifted", rulepath);
       rc = 0;
     }
   else
