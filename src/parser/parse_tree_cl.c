@@ -19658,6 +19658,10 @@ pt_function_is_allowed_as_function_index (const PT_NODE * func)
     case F_VEC_SUBVECTOR:
     case F_VEC_CONCAT:
     case F_VEC_RRF_SCORE:
+    case F_SPARSEVEC_FROM_TEXT:
+    case F_SPARSEVEC_TO_TEXT:
+    case F_SPARSEVEC_DIM:
+    case F_SPARSEVEC_NNZ:
     case F_JSON_QUOTE:
     case F_JSON_UNQUOTE:
       return true;

@@ -610,6 +610,13 @@ get_signatures (FUNC_CODE ft)
       return &sig_ret_varbit_arg_vec_int_int;
     case F_VEC_RRF_SCORE:
       return &sig_ret_double_arg_rrf;
+    case F_SPARSEVEC_FROM_TEXT:
+      return &sig_ret_varbit_arg_str;
+    case F_SPARSEVEC_TO_TEXT:
+      return &sig_ret_varchar_arg_vec;
+    case F_SPARSEVEC_DIM:
+    case F_SPARSEVEC_NNZ:
+      return &sig_ret_int_arg_vec;
     case F_VEC_INDEX_STATS:
       return &sig_ret_varchar_arg_str;
     case PT_FIRST_VALUE:
@@ -3119,6 +3126,10 @@ pt_is_function_new_type_checking (FUNC_CODE fcode)
     case F_VEC_SUBVECTOR:
     case F_VEC_CONCAT:
     case F_VEC_RRF_SCORE:
+    case F_SPARSEVEC_FROM_TEXT:
+    case F_SPARSEVEC_TO_TEXT:
+    case F_SPARSEVEC_DIM:
+    case F_SPARSEVEC_NNZ:
     case F_VEC_INDEX_STATS:
     // REGEXP functions are migrated to new checking function
     case F_REGEXP_COUNT:

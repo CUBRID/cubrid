@@ -5929,6 +5929,22 @@ qdata_evaluate_function (THREAD_ENTRY * thread_p, regu_variable_node * function_
       return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
 						       db_evaluate_vec_rrf_score);
 
+    case F_SPARSEVEC_FROM_TEXT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_sparsevec_from_text);
+
+    case F_SPARSEVEC_TO_TEXT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_sparsevec_to_text);
+
+    case F_SPARSEVEC_DIM:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_sparsevec_dim);
+
+    case F_SPARSEVEC_NNZ:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_sparsevec_nnz);
+
     case F_VEC_INDEX_STATS:
       {
 	DB_VALUE *arg_val = NULL;

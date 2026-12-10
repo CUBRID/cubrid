@@ -3606,8 +3606,9 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
   int metric = 1;		/* default: COSINE */
   int m = 16;
   int ef_construction = 64;
-  int quantization = 2;		/* default: elem_type::INT8 (0=FP32, 1=FP16, 2=INT8, 3=PQ8) */
+  int quantization = 2;		/* default: elem_type::INT8 (0=FP32, 1=FP16, 2=INT8, 3=PQ8, 4=BQ1, 5=SPARSE_FP32) */
   int storage_version = 1;	/* 1=AUX_TABLE (default), 2=DIRECT_PAGE (v2) */
+  bool is_sparse_index = false;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
   const char *tde_clause = "";
   uint64_t index_id = 0;
@@ -3641,20 +3642,54 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
       return ER_VECTOR_INVALID_VALUE;
     }
 
-  /* VECTOR(N) precision = (4 + N * 4) * 8 bits. */
-  if (att->domain->precision <= 32 || ((att->domain->precision / 8) - 4) % 4 != 0)
+  /* Parse optional WITH (type=..., metric=..., m=..., ef_construction=..., quantization=..., storage=...) options. */
+  for (opt = statement->info.index.vector_options; opt != NULL; opt = opt->next)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, 0, 16384);
-      return ER_VECTOR_INVALID_DIMENSION;
-    }
-  dim = ((att->domain->precision / 8) - 4) / 4;
-  if (dim <= 0 || dim > 16384)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, dim, 16384);
-      return ER_VECTOR_INVALID_DIMENSION;
+      const char *k = opt->info.name.original;
+      const char *v = opt->info.name.resolved;
+      if (k == NULL || v == NULL)
+	{
+	  continue;
+	}
+      if (strcasecmp (k, "type") == 0)
+	{
+	  if (strcasecmp (v, "sparse_inv") == 0 || strcasecmp (v, "sparse") == 0 || strcasecmp (v, "inverted") == 0)
+	    {
+	      is_sparse_index = true;
+	      quantization = 5;	/* elem_type::SPARSE_FP32 */
+	      metric = 2;	/* default metric for SPARSE_INV: NEG_INNER_PRODUCT (can be overridden by DISTANCE=) */
+	    }
+	}
     }
 
-  /* Parse optional WITH (metric=..., m=..., ef_construction=..., quantization=...) options. */
+  if (att->domain->precision == DB_MAX_VARBIT_PRECISION)
+    {
+      is_sparse_index = true;
+      quantization = 5;
+      metric = 2;
+    }
+
+  if (!is_sparse_index)
+    {
+      /* VECTOR(N) precision = (4 + N * 4) * 8 bits. */
+      if (att->domain->precision <= 32 || ((att->domain->precision / 8) - 4) % 4 != 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, 0, 16384);
+	  return ER_VECTOR_INVALID_DIMENSION;
+	}
+      dim = ((att->domain->precision / 8) - 4) / 4;
+      if (dim <= 0 || dim > 16384)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, dim, 16384);
+	  return ER_VECTOR_INVALID_DIMENSION;
+	}
+    }
+  else
+    {
+      dim = 0;			/* SPARSEVEC logical max_dim resolved dynamically from stored rows */
+    }
+
+  /* Parse remaining WITH (...) options (DISTANCE/METRIC/M/EF_CONSTRUCTION/QUANTIZATION/STORAGE). */
   for (opt = statement->info.index.vector_options; opt != NULL; opt = opt->next)
     {
       const char *k = opt->info.name.original;

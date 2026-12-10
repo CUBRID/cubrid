@@ -34,6 +34,11 @@ namespace cubvector
   constexpr uint16_t VECTOR_MIN_DIM = 1;
   constexpr uint16_t VECTOR_MAX_DIM = 16384;
 
+  constexpr uint32_t SPARSEVEC_MIN_DIM = 1;
+  constexpr uint32_t SPARSEVEC_MAX_DIM = 1000000;
+  constexpr uint32_t SPARSEVEC_MAX_NNZ = 16384;
+  constexpr uint16_t SPARSEVEC_EXT_MARKER = 0xFFFFu;
+
   enum class elem_type : uint8_t
   {
     FP32 = 0,
@@ -121,6 +126,37 @@ namespace cubvector
   /* Network wire format (big-endian dim + big-endian float32) for CAS PROTOCOL_V14. */
   int encode_wire_fp32 (const uint8_t *disk_buf, size_t disk_len, std::vector<uint8_t> &out_wire) noexcept;
   int decode_wire_fp32 (const uint8_t *wire_buf, size_t wire_len, std::vector<uint8_t> &out_disk) noexcept;
+
+  /* ==================== SPARSEVEC (CSR FP32, etype = 5) ==================== */
+
+#pragma pack(push, 1)
+  struct sparse_vector_header
+  {
+    uint8_t flags;       /* 0x00 */
+    uint8_t etype;       /* 5 = elem_type::SPARSE_FP32 */
+    uint16_t ext_marker; /* 0xFFFF */
+    uint32_t max_dim;    /* little-endian logical dimension (1..1,000,000) */
+    uint32_t nnz;        /* little-endian non-zero count (0..16,384) */
+  };
+#pragma pack(pop)
+
+  static_assert (sizeof (sparse_vector_header) == 12, "sparse_vector_header must be 12 bytes");
+
+  struct sparse_vector
+  {
+    uint32_t max_dim = 0;
+    std::vector<uint32_t> indices; /* strictly ascending, 0-based: 0 <= idx < max_dim */
+    std::vector<float> values;     /* finite non-zero float32 values */
+  };
+
+  bool is_sparse_vector_bytes (const uint8_t *buf, size_t byte_len) noexcept;
+  int encode_sparse_fp32 (const sparse_vector &sv, std::vector<uint8_t> &out_buf) noexcept;
+  int decode_sparse_fp32 (const uint8_t *buf, size_t byte_len, sparse_vector &out_sv) noexcept;
+  int parse_sparse_vector_text (const char *text, size_t len, uint32_t expected_dim,
+				sparse_vector &out_sv) noexcept;
+  int format_sparse_vector_text (const sparse_vector &sv, std::string &out_text) noexcept;
+  /* Exact O(nnz_a + nnz_b) two-pointer sparse distance: metric_code 0=L2, 1=COSINE, 2=NEG_IP, 3=L1. */
+  double compute_sparse_distance (uint8_t metric_code, const sparse_vector &a, const sparse_vector &b) noexcept;
 
 } /* namespace cubvector */
 

@@ -210,6 +210,14 @@ fcode_get_uppercase_name (FUNC_CODE ftype)
       return "VEC_CONCAT";
     case F_VEC_RRF_SCORE:
       return "VEC_RRF_SCORE";
+    case F_SPARSEVEC_FROM_TEXT:
+      return "SPARSEVEC_FROM_TEXT";
+    case F_SPARSEVEC_TO_TEXT:
+      return "SPARSEVEC_TO_TEXT";
+    case F_SPARSEVEC_DIM:
+      return "SPARSEVEC_DIM";
+    case F_SPARSEVEC_NNZ:
+      return "SPARSEVEC_NNZ";
     case F_VEC_INDEX_STATS:
       return "VEC_INDEX_STATS";
     case F_REGEXP_COUNT:
@@ -408,6 +416,14 @@ fcode_get_lowercase_name (FUNC_CODE ftype)
       return "vec_concat";
     case F_VEC_RRF_SCORE:
       return "vec_rrf_score";
+    case F_SPARSEVEC_FROM_TEXT:
+      return "sparsevec_from_text";
+    case F_SPARSEVEC_TO_TEXT:
+      return "sparsevec_to_text";
+    case F_SPARSEVEC_DIM:
+      return "sparsevec_dim";
+    case F_SPARSEVEC_NNZ:
+      return "sparsevec_nnz";
     case F_VEC_INDEX_STATS:
       return "vec_index_stats";
     case F_REGEXP_COUNT:

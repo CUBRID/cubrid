@@ -20364,6 +20364,22 @@ pt_evaluate_function_w_args (PARSER_CONTEXT * parser, FUNC_CODE fcode, DB_VALUE 
       error = db_evaluate_vec_rrf_score (result, args, num_args);
       break;
 
+    case F_SPARSEVEC_FROM_TEXT:
+      error = db_evaluate_sparsevec_from_text (result, args, num_args);
+      break;
+
+    case F_SPARSEVEC_TO_TEXT:
+      error = db_evaluate_sparsevec_to_text (result, args, num_args);
+      break;
+
+    case F_SPARSEVEC_DIM:
+      error = db_evaluate_sparsevec_dim (result, args, num_args);
+      break;
+
+    case F_SPARSEVEC_NNZ:
+      error = db_evaluate_sparsevec_nnz (result, args, num_args);
+      break;
+
     case F_JSON_QUOTE:
       error = db_evaluate_json_quote (result, args, num_args);
       break;

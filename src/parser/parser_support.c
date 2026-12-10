@@ -715,7 +715,9 @@ pt_is_expr_wrapped_function (PARSER_CONTEXT * parser, const PT_NODE * node)
 	  || function_type == F_VEC_ADD || function_type == F_VEC_SUB || function_type == F_VEC_MUL
 	  || function_type == F_VEC_SCALE || function_type == F_VEC_NORMALIZE
 	  || function_type == F_VEC_SUBVECTOR || function_type == F_VEC_CONCAT
-	  || function_type == F_VEC_RRF_SCORE || function_type == F_VEC_INDEX_STATS
+	  || function_type == F_VEC_RRF_SCORE || function_type == F_SPARSEVEC_FROM_TEXT
+	  || function_type == F_SPARSEVEC_TO_TEXT || function_type == F_SPARSEVEC_DIM
+	  || function_type == F_SPARSEVEC_NNZ || function_type == F_VEC_INDEX_STATS
 	  || function_type == F_JSON_QUOTE
 	  || function_type == F_JSON_REMOVE
 	  || function_type == F_JSON_REPLACE

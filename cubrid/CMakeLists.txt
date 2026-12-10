@@ -592,6 +592,7 @@ set(STORAGE_SOURCES
   ${STORAGE_DIR}/vector/hnsw_engine.cpp
   ${STORAGE_DIR}/vector/aux_table_vector_store.cpp
   ${STORAGE_DIR}/vector/direct_page_vector_store.cpp
+  ${STORAGE_DIR}/vector/sparse_inverted_index.cpp
   ${STORAGE_DIR}/vector/vector_index_manager.cpp
   )
 set(STORAGE_HEADERS

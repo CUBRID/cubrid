@@ -1661,6 +1661,11 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> VEC_RRF_SCORE
 %token <cptr> VEC_SUM
 %token <cptr> VEC_AVG
+%token <cptr> SPARSEVEC
+%token <cptr> SPARSEVEC_FROM_TEXT
+%token <cptr> SPARSEVEC_TO_TEXT
+%token <cptr> SPARSEVEC_DIM
+%token <cptr> SPARSEVEC_NNZ
 %token <cptr> VEC_INDEX_STATS
 %token <cptr> JSON_QUOTE
 %token <cptr> JSON_REMOVE
@@ -16884,6 +16889,26 @@ reserved_func
                     $$ = parser_make_func_with_arg_count (this_parser, F_VEC_RRF_SCORE, $3, 2, 3);
 		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+        | SPARSEVEC_FROM_TEXT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_SPARSEVEC_FROM_TEXT, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | SPARSEVEC_TO_TEXT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_SPARSEVEC_TO_TEXT, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | SPARSEVEC_DIM '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_SPARSEVEC_DIM, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | SPARSEVEC_NNZ '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_SPARSEVEC_NNZ, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
         | VEC_INDEX_STATS '(' expression_list ')'
 		{{
                     $$ = parser_make_func_with_arg_count (this_parser, F_VEC_INDEX_STATS, $3, 1, 1);
@@ -19662,6 +19687,28 @@ primitive_type
 			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_VARBIT), dt);
 			$$ = ctn;
 		}}
+	| SPARSEVEC opt_prec_1
+		{{
+			container_2 ctn;
+			PT_NODE *len = $2;
+			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
+			if (len != NULL)
+			  {
+			    int dim = len->info.value.data_value.i;
+			    if (len->type_enum != PT_TYPE_INTEGER || dim < 1 || dim > 1000000)
+			      {
+				PT_ERRORmf (this_parser, len, MSGCAT_SET_PARSER_SYNTAX,
+					    MSGCAT_SYNTAX_MAX_BITLEN, 1000000);
+			      }
+			  }
+			if (dt != NULL)
+			  {
+			    dt->type_enum = PT_TYPE_VARBIT;
+			    dt->info.data_type.precision = DB_MAX_VARBIT_PRECISION;
+			  }
+			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_VARBIT), dt);
+			$$ = ctn;
+		}}
 	| OBJECT
 		{{
 			container_2 ctn;
@@ -21234,6 +21281,11 @@ identifier
 	| VEC_RRF_SCORE          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| VEC_SUM                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| VEC_AVG                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SPARSEVEC              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SPARSEVEC_FROM_TEXT    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SPARSEVEC_TO_TEXT      {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SPARSEVEC_DIM          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SPARSEVEC_NNZ          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| VEC_INDEX_STATS        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KEYS                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KILL                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}

@@ -5677,6 +5677,10 @@ pt_find_partition_column_count_func (PT_NODE * func, PT_NODE ** name_node)
     case F_VEC_SUBVECTOR:
     case F_VEC_CONCAT:
     case F_VEC_RRF_SCORE:
+    case F_SPARSEVEC_FROM_TEXT:
+    case F_SPARSEVEC_TO_TEXT:
+    case F_SPARSEVEC_DIM:
+    case F_SPARSEVEC_NNZ:
     case F_VEC_INDEX_STATS:
     case F_JSON_QUOTE:
     case F_JSON_REMOVE:
@@ -17525,17 +17529,6 @@ pt_resolve_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * sort_spec, PT_NODE
 
   if (expr->node_type == PT_EXPR && expr->info.expr.op == PT_UNARY_MINUS)
     {
-      PT_ERRORm (parser, sort_spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SORT_SPEC_WANT_NUM);
-      return NULL;
-    }
-  else if (expr->node_type != PT_VALUE)
-    {
-      return expr;
-    }
-
-  /* we have a PT_VALUE sort expression; look it up in select list */
-  if (expr->type_enum == PT_TYPE_INTEGER)
-    {
       int index = expr->info.value.data_value.i;
       resolved = pt_get_node_from_list (select_list, index - 1);
 
@@ -18580,6 +18573,10 @@ pt_check_filter_index_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *a
 	case F_VEC_SUBVECTOR:
 	case F_VEC_CONCAT:
 	case F_VEC_RRF_SCORE:
+	case F_SPARSEVEC_FROM_TEXT:
+	case F_SPARSEVEC_TO_TEXT:
+	case F_SPARSEVEC_DIM:
+	case F_SPARSEVEC_NNZ:
 	case F_JSON_QUOTE:
 	case F_JSON_REMOVE:
 	case F_JSON_REPLACE:

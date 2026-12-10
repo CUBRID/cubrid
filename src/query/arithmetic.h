@@ -107,6 +107,10 @@ extern int db_evaluate_vec_normalize (DB_VALUE * result, DB_VALUE * const *args,
 extern int db_evaluate_vec_subvector (DB_VALUE * result, DB_VALUE * const *args, int num_args);
 extern int db_evaluate_vec_concat (DB_VALUE * result, DB_VALUE * const *args, int num_args);
 extern int db_evaluate_vec_rrf_score (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_sparsevec_from_text (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_sparsevec_to_text (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_sparsevec_dim (DB_VALUE * result, DB_VALUE * const *args, int num_args);
+extern int db_evaluate_sparsevec_nnz (DB_VALUE * result, DB_VALUE * const *args, int num_args);
 extern int db_accumulate_vec_agg (const DB_VALUE * vec_val, DB_VALUE * acc_val);
 extern int db_merge_vec_agg (const DB_VALUE * src_acc, DB_VALUE * dst_acc);
 extern int db_finalize_vec_agg (DB_VALUE * acc_val, bool is_avg);

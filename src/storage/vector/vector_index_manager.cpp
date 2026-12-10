@@ -32,6 +32,7 @@
 #include "hnsw_engine.hpp"
 #include "log_manager.h"
 #include "oid.h"
+#include "system_parameter.h"
 #include "thread_entry.hpp"
 #include "vector_graph_cache.hpp"
 #include "vector_type.hpp"
@@ -41,6 +42,7 @@
 #include <algorithm>
 #include <cstring>
 #include <exception>
+#include <thread>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -156,6 +158,53 @@ namespace cubvector
 	default:
 	  return def;
 	}
+    }
+
+    bool
+    decode_sparse_dbval (const DB_VALUE *v, sparse_vector &out_sv) noexcept
+    {
+      if (v == nullptr || DB_IS_NULL (v))
+	{
+	  return false;
+	}
+      DB_TYPE t = DB_VALUE_TYPE (v);
+      if (t != DB_TYPE_VARBIT && t != DB_TYPE_BIT)
+	{
+	  return false;
+	}
+      int bit_len = 0;
+      const char *bits = db_get_bit (v, &bit_len);
+      if (bits == nullptr || bit_len < 96 || (bit_len % 8) != 0)
+	{
+	  return false;
+	}
+      return decode_sparse_fp32 (reinterpret_cast<const uint8_t *> (bits),
+				 static_cast<size_t> (bit_len / 8), out_sv) == NO_ERROR;
+    }
+
+    bool
+    extract_sparse_from_recdes (cubthread::entry *thread_p, const OID &class_oid,
+				const OID &inst_oid, ATTR_ID attr_id,
+				RECDES *recdes, sparse_vector &out_sv) noexcept
+    {
+      if (recdes == nullptr || recdes->data == nullptr || recdes->length <= 0)
+	{
+	  return false;
+	}
+      HEAP_CACHE_ATTRINFO attr_info;
+      ATTR_ID attrs[1] = { attr_id };
+      if (heap_attrinfo_start (thread_p, &class_oid, 1, attrs, &attr_info) != NO_ERROR)
+	{
+	  return false;
+	}
+      bool ok = false;
+      if (heap_attrinfo_read_dbvalues (thread_p, &inst_oid, recdes, &attr_info) == NO_ERROR)
+	{
+	  DB_VALUE *v = heap_attrinfo_access (attr_id, &attr_info);
+	  ok = decode_sparse_dbval (v, out_sv);
+	}
+      heap_attrinfo_end (thread_p, &attr_info);
+      return ok;
     }
 
   } /* anonymous namespace */
@@ -352,6 +401,8 @@ namespace cubvector
 	    const uint8_t sv = static_cast<uint8_t> ((packed_q >> 8) & 0xFF);
 	    h->storage_version = (sv == VECTOR_STORAGE_VER_DIRECT_PAGE)
 				 ? VECTOR_STORAGE_VER_DIRECT_PAGE : VECTOR_STORAGE_VER_AUX_TABLE;
+	    h->is_sparse = (h->quantization == static_cast<uint8_t> (elem_type::SPARSE_FP32));
+	    h->sparse_max_dim = h->is_sparse ? static_cast<uint32_t> (h->dim) : 0u;
 	    h->meta_table = dbval_to_string (heap_attrinfo_access (col_ids[13], &attr_info));
 	    h->graph_table = dbval_to_string (heap_attrinfo_access (col_ids[14], &attr_info));
 
@@ -364,7 +415,13 @@ namespace cubvector
 
 	    COPY_OID (&h->meta_cls_oid, &aux.meta_cls_oid);
 	    COPY_OID (&h->graph_cls_oid, &aux.graph_cls_oid);
-	    if (h->storage_version == VECTOR_STORAGE_VER_DIRECT_PAGE)
+	    if (h->is_sparse)
+	      {
+		h->sparse_index = std::make_unique<SparseInvertedIndex> (h->sparse_max_dim, h->metric);
+		h->sparse_warmed.store (false, std::memory_order_release);
+		h->store = std::make_unique<AuxTableVectorStore> (aux);
+	      }
+	    else if (h->storage_version == VECTOR_STORAGE_VER_DIRECT_PAGE)
 	      {
 		h->store = std::make_unique<DirectPageVectorStore> (aux);
 	      }
@@ -424,7 +481,13 @@ namespace cubvector
 	handle->ef_construction = (ef_construction >= 16) ? ef_construction : 64;
 	handle->quantization = quantization;
 	handle->storage_version = storage_version;
-	if (storage_version == VECTOR_STORAGE_VER_DIRECT_PAGE)
+	handle->is_sparse = (quantization == static_cast<uint8_t> (elem_type::SPARSE_FP32));
+	if (handle->is_sparse)
+	  {
+	    handle->sparse_index = std::make_unique<SparseInvertedIndex> (0u, metric);
+	    handle->store = std::make_unique<AuxTableVectorStore> (aux);
+	  }
+	else if (storage_version == VECTOR_STORAGE_VER_DIRECT_PAGE)
 	  {
 	    handle->store = std::make_unique<DirectPageVectorStore> (aux);
 	  }
@@ -442,6 +505,7 @@ namespace cubvector
 	  }
 
 	std::vector<bulk_vector_item> rows;
+	std::vector<sparse_bulk_item> sparse_rows;
 	if (!HFID_IS_NULL (&parent_hfid))
 	  {
 	    OID cls_mut = class_oid;
@@ -497,13 +561,31 @@ namespace cubvector
 		    continue;
 		  }
 		DB_VALUE *v = heap_attrinfo_access (attr_id, &attr_info);
-		std::vector<float> vec;
-		if (decode_vector_dbval (v, dim, vec))
+		if (handle->is_sparse)
 		  {
-		    bulk_vector_item item;
-		    item.row_oid = to_vec_oid (cur_oid);
-		    item.fp32 = std::move (vec);
-		    rows.push_back (std::move (item));
+		    sparse_vector sv;
+		    if (decode_sparse_dbval (v, sv))
+		      {
+			if (handle->sparse_max_dim == 0)
+			  {
+			    handle->sparse_max_dim = sv.max_dim;
+			  }
+			sparse_bulk_item sitem;
+			sitem.row_oid = to_vec_oid (cur_oid);
+			sitem.vec = std::move (sv);
+			sparse_rows.push_back (std::move (sitem));
+		      }
+		  }
+		else
+		  {
+		    std::vector<float> vec;
+		    if (decode_vector_dbval (v, dim, vec))
+		      {
+			bulk_vector_item item;
+			item.row_oid = to_vec_oid (cur_oid);
+			item.fp32 = std::move (vec);
+			rows.push_back (std::move (item));
+		      }
 		  }
 	      }
 
@@ -511,25 +593,46 @@ namespace cubvector
 	    heap_scancache_end (thread_p, &scan_cache);
 	  }
 
-	/* Build HNSW graph in parallel and flush in canonical (level, node_id) order to AuxTableVectorStore. */
-	vector_index_meta meta;
-	meta.index_id = index_id;
-	meta.entry_node_id = INVALID_NODE_ID;
-	meta.max_level = -1;
-	meta.next_node_id = 1;
-	meta.dim = dim;
-	meta.metric = metric;
-	meta.m = handle->m;
-	meta.ef_construction = handle->ef_construction;
-	meta.quantization = handle->quantization;
-	meta.storage_version = handle->storage_version;
-	meta.version_epoch = 1;
-
-	const int num_threads = (rows.size () >= 1000) ? 4 : 1;
-	err = HnswEngine::bulk_build (thread_p, *handle->store, vector_graph_cache_get (), meta, rows, num_threads);
-	if (err != NO_ERROR)
+	if (handle->is_sparse)
 	  {
-	    return err;
+	    handle->sparse_index->build_from_items (sparse_rows);
+	    handle->sparse_warmed.store (true, std::memory_order_release);
+	  }
+	else
+	  {
+	    /* Build HNSW graph in parallel and flush in canonical (level, node_id) order. */
+	    vector_index_meta meta;
+	    meta.index_id = index_id;
+	    meta.entry_node_id = INVALID_NODE_ID;
+	    meta.max_level = -1;
+	    meta.next_node_id = 1;
+	    meta.dim = dim;
+	    meta.metric = metric;
+	    meta.m = handle->m;
+	    meta.ef_construction = handle->ef_construction;
+	    meta.quantization = handle->quantization;
+	    meta.storage_version = handle->storage_version;
+	    meta.version_epoch = 1;
+
+	    int cfg_threads = prm_get_integer_value (PRM_ID_VECTOR_BUILD_THREADS);
+	    int num_threads = 1;
+	    if (rows.size () >= 1000)
+	      {
+		if (cfg_threads > 0)
+		  {
+		    num_threads = std::min (cfg_threads, 64);
+		  }
+		else
+		  {
+		    unsigned int hc = std::thread::hardware_concurrency ();
+		    num_threads = static_cast<int> (std::min<unsigned int> (8u, std::max<unsigned int> (4u, hc / 2u)));
+		  }
+	      }
+	    err = HnswEngine::bulk_build (thread_p, *handle->store, vector_graph_cache_get (), meta, rows, num_threads);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
 	  }
 
 	{
@@ -732,7 +835,138 @@ namespace cubvector
       {
 	return "BQ1";
       }
+    if (q == static_cast<uint8_t> (elem_type::SPARSE_FP32))
+      {
+	return "SPARSE_FP32";
+      }
     return "UNKNOWN";
+  }
+
+  void
+  VectorIndexManager::ensure_sparse_warmed (cubthread::entry *thread_p,
+					    const std::shared_ptr<VectorIndexHandle> &h) noexcept
+  {
+    if (h == nullptr || !h->is_sparse || h->sparse_index == nullptr
+	|| h->sparse_warmed.load (std::memory_order_acquire) || thread_p == nullptr)
+      {
+	return;
+      }
+    try
+      {
+	std::lock_guard<std::mutex> lk (h->sparse_warm_mu);
+	if (h->sparse_warmed.load (std::memory_order_acquire))
+	  {
+	    return;
+	  }
+	HFID parent_hfid = HFID_INITIALIZER;
+	bool found_parent = false;
+	if (heap_get_class_info (thread_p, &h->class_oid, &parent_hfid, nullptr, &found_parent) != NO_ERROR
+	    || !found_parent || HFID_IS_NULL (&parent_hfid))
+	  {
+	    h->sparse_warmed.store (true, std::memory_order_release);
+	    return;
+	  }
+	OID cls_mut = h->class_oid;
+	HEAP_SCANCACHE scan_cache;
+	if (heap_scancache_start (thread_p, &scan_cache, &parent_hfid, &cls_mut, true,
+				  logtb_get_mvcc_snapshot (thread_p)) != NO_ERROR)
+	  {
+	    return;
+	  }
+	HEAP_CACHE_ATTRINFO attr_info;
+	ATTR_ID attrs[1] = { h->attr_id };
+	if (heap_attrinfo_start (thread_p, &h->class_oid, 1, attrs, &attr_info) != NO_ERROR)
+	  {
+	    heap_scancache_end (thread_p, &scan_cache);
+	    return;
+	  }
+	std::vector<sparse_bulk_item> items;
+	std::vector<char> rec_buf (16384);
+	RECDES recdes;
+	OID cur_oid = OID_INITIALIZER;
+	for (bool first = true; ; first = false)
+	  {
+	    SCAN_CODE sc = S_ERROR;
+	    for (int attempt = 0; attempt < 5; ++attempt)
+	      {
+		recdes.data = rec_buf.data ();
+		recdes.area_size = static_cast<int> (rec_buf.size ());
+		recdes.length = 0;
+		sc = first
+		     ? heap_first (thread_p, &parent_hfid, &cls_mut, &cur_oid, &recdes, &scan_cache, COPY)
+		     : heap_next (thread_p, &parent_hfid, &cls_mut, &cur_oid, &recdes, &scan_cache, COPY,
+				  HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		if (sc == S_DOESNT_FIT)
+		  {
+		    rec_buf.resize (rec_buf.size () * 4);
+		    continue;
+		  }
+		break;
+	      }
+	    if (sc != S_SUCCESS)
+	      {
+		break;
+	      }
+	    if (heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info) != NO_ERROR)
+	      {
+		continue;
+	      }
+	    sparse_vector sv;
+	    if (decode_sparse_dbval (heap_attrinfo_access (h->attr_id, &attr_info), sv))
+	      {
+		if (h->sparse_max_dim == 0)
+		  {
+		    h->sparse_max_dim = sv.max_dim;
+		  }
+		items.push_back ({ to_vec_oid (cur_oid), std::move (sv) });
+	      }
+	  }
+	heap_attrinfo_end (thread_p, &attr_info);
+	heap_scancache_end (thread_p, &scan_cache);
+	h->sparse_index->build_from_items (items);
+	h->sparse_warmed.store (true, std::memory_order_release);
+      }
+    catch (...)
+      {
+      }
+  }
+
+  void
+  VectorIndexManager::get_tx_sparse_overlay (int tran_index, uint64_t index_id,
+					     std::unordered_set<uint64_t> &out_deleted,
+					     std::unordered_map<uint64_t, sparse_vector> &out_inserted) noexcept
+  {
+    out_deleted.clear ();
+    out_inserted.clear ();
+    try
+      {
+	std::lock_guard<std::mutex> lk (tx_mu_);
+	auto it = tx_deltas_.find (tran_index);
+	if (it == tx_deltas_.end ())
+	  {
+	    return;
+	  }
+	for (const auto &op : it->second.sparse_ops)
+	  {
+	    if (op.index_id != index_id)
+	      {
+		continue;
+	      }
+	    if (op.is_delete)
+	      {
+		out_inserted.erase (op.oid_u64);
+		out_deleted.insert (op.oid_u64);
+	      }
+	    else
+	      {
+		out_deleted.erase (op.oid_u64);
+		out_inserted[op.oid_u64] = op.vec;
+	      }
+	  }
+      }
+    catch (...)
+      {
+      }
   }
 
   int
@@ -804,6 +1038,36 @@ namespace cubvector
 	if (handle == nullptr || handle->store == nullptr)
 	  {
 	    std::snprintf (buf, sizeof (buf), "{\"found\":false,\"index_name\":\"%s\"}", index_name);
+	    out_json.assign (buf);
+	    return NO_ERROR;
+	  }
+
+	if (handle->is_sparse && handle->sparse_index != nullptr)
+	  {
+	    ensure_sparse_warmed (thread_p, handle);
+	    std::snprintf (buf, sizeof (buf),
+			   "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
+			   "\"index_type\":\"SPARSE_INV\",\"dim\":%u,\"metric\":\"%s\","
+			   "\"quantization\":\"SPARSE_FP32\",\"storage_version\":1,"
+			   "\"storage_backend\":\"AUX_TABLE\","
+			   "\"live_nodes\":%zu,\"posting_terms\":%zu,"
+			   "\"tombstone_nodes\":0,\"tombstone_ratio\":0.0000,\"recommend_rebuild\":false,"
+			   "\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
+			   "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
+			   "\"cache_hits\":%llu,\"cache_misses\":%llu,"
+			   "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
+			   static_cast<unsigned long long> (handle->index_id),
+			   handle->index_name.c_str (),
+			   static_cast<unsigned> (handle->sparse_max_dim),
+			   metric_to_str (handle->metric),
+			   handle->sparse_index->live_doc_count (),
+			   handle->sparse_index->posting_term_count (),
+			   isa, f16c_on ? "true" : "false",
+			   cs.used_bytes, cache_max,
+			   static_cast<unsigned long long> (cs.hits),
+			   static_cast<unsigned long long> (cs.misses),
+			   static_cast<unsigned long long> (cs.evictions),
+			   hit_ratio);
 	    out_json.assign (buf);
 	    return NO_ERROR;
 	  }
@@ -922,6 +1186,7 @@ namespace cubvector
     try
       {
 	std::shared_ptr<TxVectorDelta> delta;
+	std::vector<SparseTxOp> sparse_ops;
 	{
 	  std::lock_guard<std::mutex> lk (tx_mu_);
 	  auto it = tx_deltas_.find (tran_index);
@@ -930,11 +1195,35 @@ namespace cubvector
 	      return;
 	    }
 	  delta = std::move (it->second.delta);
+	  sparse_ops = std::move (it->second.sparse_ops);
 	  tx_deltas_.erase (it);
 	}
 	if (delta != nullptr && !delta->empty () && vector_graph_cache_get () != nullptr)
 	  {
 	    delta->publish_to_cache (vector_graph_cache_get ());
+	  }
+	for (const auto &op : sparse_ops)
+	  {
+	    std::shared_ptr<VectorIndexHandle> h;
+	    {
+	      std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	      auto hit = by_id_.find (op.index_id);
+	      if (hit != by_id_.end ())
+		{
+		  h = hit->second;
+		}
+	    }
+	    if (h != nullptr && h->is_sparse && h->sparse_index != nullptr)
+	      {
+		if (op.is_delete)
+		  {
+		    h->sparse_index->remove_doc (vec_oid::unpack_u64 (op.oid_u64));
+		  }
+		else
+		  {
+		    h->sparse_index->upsert_doc (vec_oid::unpack_u64 (op.oid_u64), op.vec);
+		  }
+	      }
 	  }
       }
     catch (...)
@@ -993,7 +1282,8 @@ namespace cubvector
 	    return;
 	  }
 	size_t sp_mark = it->second.delta->create_savepoint ();
-	it->second.savepoints.emplace_back (savepoint_name, sp_mark);
+	size_t sp_sparse = it->second.sparse_ops.size ();
+	it->second.savepoints.emplace_back (savepoint_name, std::make_pair (sp_mark, sp_sparse));
       }
     catch (...)
       {
@@ -1020,8 +1310,13 @@ namespace cubvector
 	  {
 	    if (rit->first == savepoint_name)
 	      {
-		uint64_t sp_id = rit->second;
+		uint64_t sp_id = rit->second.first;
+		size_t sp_sparse = rit->second.second;
 		it->second.delta->rollback_to_savepoint (sp_id);
+		if (sp_sparse < it->second.sparse_ops.size ())
+		  {
+		    it->second.sparse_ops.resize (sp_sparse);
+		  }
 		sps.erase (rit.base () - 1, sps.end ());
 		break;
 	      }
@@ -1103,6 +1398,21 @@ namespace cubvector
 
 	for (const auto &h : handles)
 	  {
+	    if (h->is_sparse)
+	      {
+		sparse_vector sv;
+		if (!extract_sparse_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, recdes, sv))
+		  {
+		    continue;
+		  }
+		if (h->sparse_max_dim == 0)
+		  {
+		    h->sparse_max_dim = sv.max_dim;
+		  }
+		std::lock_guard<std::mutex> lk (tx_mu_);
+		tx_deltas_[tran_index].sparse_ops.push_back ({ h->index_id, row_oid.pack_u64 (), false, std::move (sv) });
+		continue;
+	      }
 	    std::vector<float> vec;
 	    if (!extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim, recdes, vec))
 	      {
@@ -1184,6 +1494,23 @@ namespace cubvector
 		  {
 		    continue;
 		  }
+	      }
+
+	    if (h->is_sparse)
+	      {
+		sparse_vector new_sv;
+		bool has_new_sv = extract_sparse_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, new_recdes, new_sv);
+		(void) get_or_create_tx_delta (tran_index);
+		std::lock_guard<std::mutex> lk (tx_mu_);
+		if (has_new_sv)
+		  {
+		    tx_deltas_[tran_index].sparse_ops.push_back ({ h->index_id, row_oid.pack_u64 (), false, std::move (new_sv) });
+		  }
+		else
+		  {
+		    tx_deltas_[tran_index].sparse_ops.push_back ({ h->index_id, row_oid.pack_u64 (), true, sparse_vector () });
+		  }
+		continue;
 	      }
 
 	    std::vector<float> old_vec, new_vec;
@@ -1269,6 +1596,12 @@ namespace cubvector
 
 	for (const auto &h : handles)
 	  {
+	    if (h->is_sparse)
+	      {
+		std::lock_guard<std::mutex> lk (tx_mu_);
+		tx_deltas_[tran_index].sparse_ops.push_back ({ h->index_id, row_oid.pack_u64 (), true, sparse_vector () });
+		continue;
+	      }
 	    int err = h->store->acquire_write_lock (thread_p);
 	    if (err != NO_ERROR)
 	      {

@@ -31,6 +31,7 @@
 #include "oid.h"
 #include "storage_common.h"
 #include "vector_index_store.hpp"
+#include "sparse_inverted_index.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -39,6 +40,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct recdes;
@@ -74,8 +76,13 @@ namespace cubvector
     uint16_t ef_construction = 64;
     uint8_t quantization = static_cast<uint8_t> (elem_type::INT8);
     uint8_t storage_version = VECTOR_STORAGE_VER_AUX_TABLE;
+    bool is_sparse = false;
+    uint32_t sparse_max_dim = 0;
 
     std::unique_ptr<IVectorIndexStore> store;
+    std::unique_ptr<SparseInvertedIndex> sparse_index;
+    std::atomic<bool> sparse_warmed { false };
+    std::mutex sparse_warm_mu;
   };
 
   class VectorIndexManager
@@ -111,6 +118,14 @@ namespace cubvector
 
     /* Live diagnostics JSON for a named vector index (or global summary when index_name is NULL/empty/"*"). */
     int get_stats_json (cubthread::entry *thread_p, const char *index_name, std::string &out_json) noexcept;
+
+    /* Lazily warms a SPARSE_INV index from its parent heap after cold restart. */
+    void ensure_sparse_warmed (cubthread::entry *thread_p, const std::shared_ptr<VectorIndexHandle> &h) noexcept;
+
+    /* Extracts uncommitted sparse insert/delete overlay for current transaction. */
+    void get_tx_sparse_overlay (int tran_index, uint64_t index_id,
+				std::unordered_set<uint64_t> &out_deleted,
+				std::unordered_map<uint64_t, sparse_vector> &out_inserted) noexcept;
 
     /* Per-transaction TxVectorDelta lifecycle (ADR-VEC-001). */
     std::shared_ptr<TxVectorDelta> get_or_create_tx_delta (int tran_index);
@@ -156,11 +171,20 @@ namespace cubvector
     std::atomic<bool> has_any_index_{false};
 
     /* Per-transaction uncommitted delta registry (keyed by CUBRID tran_index). */
+    struct SparseTxOp
+    {
+      uint64_t index_id = 0;
+      uint64_t oid_u64 = 0;
+      bool is_delete = false;
+      sparse_vector vec;
+    };
+
     struct TxDeltaEntry
     {
       std::shared_ptr<TxVectorDelta> delta;
-      std::vector<std::pair<std::string, size_t>> savepoints;
+      std::vector<std::pair<std::string, std::pair<size_t, size_t>>> savepoints;
       std::vector<uint64_t> invalidate_on_abort;
+      std::vector<SparseTxOp> sparse_ops;
     };
     std::mutex tx_mu_;
     std::unordered_map<int, TxDeltaEntry> tx_deltas_;

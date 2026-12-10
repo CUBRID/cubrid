@@ -1388,6 +1388,10 @@ qo_null_eval (PARSER_CONTEXT * parser, PT_NODE * node, QO_NULL_TARGET * target)
 	case F_VEC_SUBVECTOR:
 	case F_VEC_CONCAT:
 	case F_VEC_RRF_SCORE:
+	case F_SPARSEVEC_FROM_TEXT:
+	case F_SPARSEVEC_TO_TEXT:
+	case F_SPARSEVEC_DIM:
+	case F_SPARSEVEC_NNZ:
 	case F_JSON_QUOTE:
 	case F_JSON_TYPE:
 	case F_JSON_UNQUOTE:
