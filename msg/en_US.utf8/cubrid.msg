@@ -1576,7 +1576,23 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1433 Cannot prepare the transaction: %1$d transactions are already prepared and wait for their decision. Raise up max_prepared_transactions parameter.
 
-1434 Last Error
+1434 No prepared transaction branch matches %1$s.
+
+1435 %1$d prepared transaction branches match XID %2$s. Specify the branch with its transaction index (-i).
+
+1436 Heuristic %1$s of the prepared transaction branch XID %2$s (transaction index %3$d), decided by the DBA.
+
+1437 The %1$s decision for the transaction branch XID %2$s conflicts with the heuristic %3$s decided on this database. Check the data of the global transaction, then remove the heuristic record with cubrid killtran --forget.
+
+1438 Nothing to forget matches %1$s.
+
+1439 The %1$s decision for GTRID %2$d, BQUAL %3$d is being delivered now. Try again.
+
+1440 Forgot %1$s, as the DBA requested.
+
+1441 The prepared transaction branch %1$s (transaction index %2$d) is in use by a client. Try again after the client disconnects, or disconnect it with cubrid killtran -i and that transaction index.
+
+1442 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

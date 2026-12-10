@@ -104,6 +104,7 @@ struct global_tran_branch
   bool restored;		/* restored in doubt by a restart */
   int process_id;
   int format_id;		/* XID format id; meaningful only if gtrid is not empty */
+  char heuristic_decision;	/* 'C' or 'A' while cubrid killtran ends the branch, 0 otherwise */
   INT64 prepare_time;		/* msec; when it prepared, or was restored, in this server run; 0 if unknown */
   char *gtrid;			/* XID gtrid */
   char *bqual;			/* XID bqual */
@@ -139,6 +140,19 @@ struct global_tran_pending
   char *last_error_msg;
 };
 
+typedef struct global_tran_heuristic GLOBAL_TRAN_HEURISTIC;
+struct global_tran_heuristic
+{				/* a branch that cubrid killtran ended, until its coordinator's decision arrives */
+  int format_id;
+  char decision;		/* 'C' committed, 'A' rolled back */
+  int tran_index;		/* the transaction index the branch had */
+  int conflict_count;		/* opposite decisions of the coordinator refused so far */
+  INT64 decided_time;		/* msec */
+  INT64 last_conflict_time;	/* msec; 0 if none */
+  char *gtrid;
+  char *bqual;
+};
+
 typedef struct global_tran_info GLOBAL_TRAN_INFO;
 struct global_tran_info
 {
@@ -149,6 +163,8 @@ struct global_tran_info
   GLOBAL_TRAN_COORD *coords;
   int num_pending;
   GLOBAL_TRAN_PENDING *pending;
+  int num_heuristics;
+  GLOBAL_TRAN_HEURISTIC *heuristics;
   char *buffer;			/* the reply the strings above point into */
 };
 
@@ -378,6 +394,8 @@ extern void logtb_free_trans_info (TRANS_INFO * info);
 extern TRANS_INFO *logtb_get_trans_info (bool include_query_exec_info);
 extern GLOBAL_TRAN_INFO *logtb_get_global_tran_info (void);
 extern void logtb_free_global_tran_info (GLOBAL_TRAN_INFO * info);
+extern int log_2pc_resolve (int op, int tran_index, const struct xid_t *xid, int gtrid, int bqual, int *new_tran_index);
+extern int log_2pc_check_heuristic (const struct xid_t *xid, bool commit);
 extern void logtb_dump_trantable (FILE * outfp);
 
 extern int btree_get_statistics (BTID * btid, BTREE_STATS * stat_info);

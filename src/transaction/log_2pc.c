@@ -3176,6 +3176,7 @@ struct log_2pc_branch_snapshot
   int restored;
   int process_id;
   int format_id;		/* XID format id; valid only if gtrid_text is not empty */
+  int heuristic_decision;	/* 'C' or 'A' while killtran ends it, 0 otherwise */
   INT64 prepare_time;
   char gtrid_text[LOG_2PC_XID_TEXT_SIZE];
   char bqual_text[LOG_2PC_XID_TEXT_SIZE];
@@ -3273,6 +3274,503 @@ log_2pc_format_xid (const char *info, int length, LOG_2PC_BRANCH_SNAPSHOT * bran
 }
 
 /*
+ *       		 heuristic decisions (cubrid killtran)
+ */
+
+/* "<format id>:<gtrid>:<bqual>", each part as tranlist --global shows it */
+#define LOG_2PC_XID_FULL_TEXT_SIZE (12 + 2 * LOG_2PC_XID_TEXT_SIZE)
+
+/* Heuristic decisions kept until the coordinator's decision for the branch arrives or the DBA forgets them. Beyond
+ * this many, the oldest one is dropped (and the drop is logged). */
+#define LOG_2PC_MAX_HEURISTICS 256
+
+/* A prepared branch that the DBA ended with cubrid killtran --commit-prepared or --rollback-prepared */
+typedef struct log_2pc_heuristic LOG_2PC_HEURISTIC;
+struct log_2pc_heuristic
+{
+  XID xid;
+  char decision;		/* 'C' committed, 'A' rolled back */
+  int tran_index;		/* the transaction index the branch had */
+  INT64 decided_time;		/* msec */
+  int conflict_count;		/* opposite decisions of the coordinator refused so far */
+  INT64 last_conflict_time;	/* msec; 0 if none */
+};
+
+/* The heuristic decisions of this server run. They are kept in memory only: what the branch did (commit or rollback)
+ * is logged as any other commit or rollback and survives a restart, but the record that compares it with the decision
+ * of the coordinator does not. */
+static LOG_2PC_HEURISTIC log_2pc_Heuristics[LOG_2PC_MAX_HEURISTICS];
+static int log_2pc_Num_heuristics = 0;
+static pthread_mutex_t log_2pc_Heuristic_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * log_2pc_get_xid - Read the XID that the global transaction information of a branch holds
+ *
+ * return: true when it holds an XID
+ *
+ *   info(in), length(in): the global transaction information
+ *   xid(out): the XID; data past the gtrid and bqual is zero
+ */
+static bool
+log_2pc_get_xid (const void *info, int length, XID * xid)
+{
+  long header[3];		/* formatID, gtrid_length, bqual_length */
+
+  memset (xid, 0, sizeof (XID));
+
+  if (info == NULL || length < (int) sizeof (header))
+    {
+      return false;
+    }
+
+  memcpy (header, info, sizeof (header));
+  if (header[1] < 0 || header[1] > MAXGTRIDSIZE || header[2] < 0 || header[2] > MAXBQUALSIZE
+      || (long) sizeof (header) + header[1] + header[2] > length)
+    {
+      return false;
+    }
+
+  xid->formatID = header[0];
+  xid->gtrid_length = header[1];
+  xid->bqual_length = header[2];
+  memcpy (xid->data, (const char *) info + sizeof (header), (size_t) (header[1] + header[2]));
+
+  return true;
+}
+
+/*
+ * log_2pc_is_same_xid - Are two XIDs the same branch?
+ */
+static bool
+log_2pc_is_same_xid (const XID * xid1, const XID * xid2)
+{
+  return (xid1->formatID == xid2->formatID && xid1->gtrid_length == xid2->gtrid_length
+	  && xid1->bqual_length == xid2->bqual_length
+	  && memcmp (xid1->data, xid2->data, (size_t) (xid1->gtrid_length + xid1->bqual_length)) == 0);
+}
+
+/*
+ * log_2pc_xid_text - Format an XID as "<format id>:<gtrid>:<bqual>", the notation of tranlist --global and of
+ *                    cubrid killtran --xid
+ */
+static const char *
+log_2pc_xid_text (const XID * xid, char *text, int text_size)
+{
+  char gtrid_text[LOG_2PC_XID_TEXT_SIZE], bqual_text[LOG_2PC_XID_TEXT_SIZE];
+
+  log_2pc_xid_part_text (xid->data, (int) xid->gtrid_length, gtrid_text, (int) sizeof (gtrid_text));
+  log_2pc_xid_part_text (xid->data + xid->gtrid_length, (int) xid->bqual_length, bqual_text, (int) sizeof (bqual_text));
+  snprintf (text, text_size, "%ld:%s:%s", xid->formatID, gtrid_text, bqual_text);
+
+  return text;
+}
+
+/*
+ * log_2pc_decision_name - "commit" or "rollback"
+ */
+static const char *
+log_2pc_decision_name (char decision)
+{
+  return (decision == 'C') ? "commit" : "rollback";
+}
+
+/*
+ * log_2pc_remove_heuristic - Remove the nth heuristic decision; call it under log_2pc_Heuristic_mutex
+ */
+static void
+log_2pc_remove_heuristic (int nth)
+{
+  assert (nth >= 0 && nth < log_2pc_Num_heuristics);
+
+  memmove (&log_2pc_Heuristics[nth], &log_2pc_Heuristics[nth + 1],
+	   (log_2pc_Num_heuristics - nth - 1) * sizeof (LOG_2PC_HEURISTIC));
+  log_2pc_Num_heuristics--;
+}
+
+/*
+ * log_2pc_add_heuristic - Keep the heuristic decision for an XID, before the branch ends
+ *
+ * Note: it is added before the branch commits or rolls back, so that a decision of the coordinator that arrives
+ *       right after the branch ended finds it. The oldest decision makes room when there are too many.
+ *       Every branch keeps a record of its own, also when another one has the same XID: branches of different
+ *       coordinators can carry one XID, and the record of one must not hide the decision of the other
+ *       (xlog_2pc_check_heuristic ()).
+ */
+static void
+log_2pc_add_heuristic (const XID * xid, char decision, int tran_index)
+{
+  LOG_2PC_HEURISTIC *heuristic;
+  char xid_text[LOG_2PC_XID_FULL_TEXT_SIZE], what[LOG_2PC_XID_FULL_TEXT_SIZE + 64];
+
+  pthread_mutex_lock (&log_2pc_Heuristic_mutex);
+
+  if (log_2pc_Num_heuristics >= LOG_2PC_MAX_HEURISTICS)
+    {
+      heuristic = &log_2pc_Heuristics[0];
+      snprintf (what, sizeof (what), "the heuristic %s record of XID %s (the oldest of %d)",
+		log_2pc_decision_name (heuristic->decision),
+		log_2pc_xid_text (&heuristic->xid, xid_text, (int) sizeof (xid_text)), LOG_2PC_MAX_HEURISTICS);
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGOTTEN, 1, what);
+      log_2pc_remove_heuristic (0);
+    }
+
+  heuristic = &log_2pc_Heuristics[log_2pc_Num_heuristics++];
+  heuristic->xid = *xid;
+  heuristic->decision = decision;
+  heuristic->tran_index = tran_index;
+  heuristic->decided_time = (INT64) time (NULL) * 1000;
+  heuristic->conflict_count = 0;
+  heuristic->last_conflict_time = 0;
+
+  pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
+}
+
+/*
+ * log_2pc_drop_heuristic - Remove the heuristic decision log_2pc_add_heuristic () added last for a branch
+ */
+static void
+log_2pc_drop_heuristic (const XID * xid, int tran_index)
+{
+  int i;
+
+  pthread_mutex_lock (&log_2pc_Heuristic_mutex);
+  for (i = log_2pc_Num_heuristics - 1; i >= 0; i--)
+    {
+      if (log_2pc_Heuristics[i].tran_index == tran_index && log_2pc_is_same_xid (&log_2pc_Heuristics[i].xid, xid))
+	{
+	  log_2pc_remove_heuristic (i);
+	  break;
+	}
+    }
+  pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
+}
+
+/*
+ * xlog_2pc_heuristic_end - End a prepared transaction branch with a decision of the DBA (heuristic commit or rollback)
+ *
+ * return: NO_ERROR or error code
+ *
+ *   tran_index(in): transaction index of the branch, or NULL_TRAN_INDEX to find it by xid
+ *   xid(in): XID of the branch, when tran_index is NULL_TRAN_INDEX
+ *   commit(in): commit the branch if true, roll it back if false
+ *   new_tran_index(out): the transaction index the client runs under afterwards
+ *
+ * Note: cubrid killtran --commit-prepared / --rollback-prepared. The branch must be prepared and have no client: the
+ *       client of an attached branch can still deliver the decision itself.
+ *       The client of the request takes the branch over the way a coordinator delivering its decision does
+ *       (log_2pc_attach_global_tran ()): its own transaction is rolled back and its transaction index freed, then the
+ *       branch commits or rolls back as any XA branch, and the client goes on with the transaction index of the
+ *       branch.
+ *       A branch with an XID keeps the decision as a heuristic record (log_2pc_add_heuristic ()), so that a
+ *       decision of the coordinator that disagrees with it is refused (xlog_2pc_check_heuristic ()) instead of
+ *       being taken as delivered.
+ */
+int
+xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid, bool commit, int *new_tran_index)
+{
+  LOG_TDES *client_tdes, *tdes, *target = NULL;
+  XID tdes_xid, target_xid;
+  bool target_has_xid = false;
+  char target_text[LOG_2PC_XID_FULL_TEXT_SIZE + 32], xid_text[LOG_2PC_XID_FULL_TEXT_SIZE];
+  char decision = commit ? 'C' : 'A';
+  int num_matches = 0, client_tran_index, i;
+  TRAN_STATE state;
+
+  assert (new_tran_index != NULL);
+  assert (tran_index != NULL_TRAN_INDEX || xid != NULL);
+
+  *new_tran_index = NULL_TRAN_INDEX;
+
+  if (tran_index != NULL_TRAN_INDEX)
+    {
+      snprintf (target_text, sizeof (target_text), "transaction index %d", tran_index);
+    }
+  else
+    {
+      snprintf (target_text, sizeof (target_text), "XID %s", log_2pc_xid_text (xid, xid_text, (int) sizeof (xid_text)));
+    }
+
+  client_tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  client_tdes = LOG_FIND_TDES (client_tran_index);
+  if (client_tdes == NULL)
+    {
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, client_tran_index);
+      return ER_LOG_UNKNOWN_TRANINDEX;
+    }
+  if (LOG_ISTRAN_2PC (client_tdes))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_CANNOT_ATTACH, 2, client_tdes->trid, LOG_2PC_NULL_GTRID);
+      return ER_LOG_2PC_CANNOT_ATTACH;
+    }
+
+  TR_TABLE_CS_ENTER (thread_p);
+
+  /* gtrinfo of other transactions is read under its lock */
+  log_2pc_gtrinfo_lock ();
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+    {
+      tdes = log_Gl.trantable.all_tdes[i];
+      if (tdes == NULL || tdes->trid == NULL_TRANID || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX
+	  || tdes->gtrid == LOG_2PC_NULL_GTRID || tdes->coord != NULL || !LOG_ISTRAN_2PC_PREPARE (tdes))
+	{
+	  continue;
+	}
+
+      if (tran_index != NULL_TRAN_INDEX)
+	{
+	  if (tdes->tran_index != tran_index)
+	    {
+	      continue;
+	    }
+	  target_has_xid = log_2pc_get_xid (tdes->gtrinfo.info_data, tdes->gtrinfo.info_length, &target_xid);
+	}
+      else
+	{
+	  if (!log_2pc_get_xid (tdes->gtrinfo.info_data, tdes->gtrinfo.info_length, &tdes_xid)
+	      || !log_2pc_is_same_xid (&tdes_xid, xid))
+	    {
+	      continue;
+	    }
+	  target_xid = tdes_xid;
+	  target_has_xid = true;
+	}
+
+      num_matches++;
+      target = tdes;
+    }
+  log_2pc_gtrinfo_unlock ();
+
+  if (num_matches == 0)
+    {
+      TR_TABLE_CS_EXIT (thread_p);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_BRANCH_NOT_FOUND, 1, target_text);
+      return ER_LOG_2PC_BRANCH_NOT_FOUND;
+    }
+  if (num_matches > 1)
+    {
+      /* only by XID: branches of different coordinators can carry the same one */
+      TR_TABLE_CS_EXIT (thread_p);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_BRANCH_AMBIGUOUS, 2, num_matches, xid_text);
+      return ER_LOG_2PC_BRANCH_AMBIGUOUS;
+    }
+
+  /* A branch with a client is not taken: that client can deliver the decision itself, and its connection would go on
+   * with the transaction index taken from it. A request of a client is still running if it cannot be taken. */
+  if (!target->isloose_end || !logtb_exec_try_take (thread_p, target))
+    {
+      int in_use_index = target->tran_index;
+
+      TR_TABLE_CS_EXIT (thread_p);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_BRANCH_IN_USE, 2, target_text, in_use_index);
+      return ER_LOG_2PC_BRANCH_IN_USE;
+    }
+
+  /* before the branch ends: a decision of the coordinator that comes right after it must find the record */
+  if (target_has_xid)
+    {
+      log_2pc_add_heuristic (&target_xid, decision, target->tran_index);
+      (void) log_2pc_xid_text (&target_xid, xid_text, (int) sizeof (xid_text));
+    }
+  else
+    {
+      snprintf (xid_text, sizeof (xid_text), "-");
+    }
+
+  tdes = target;
+  tdes->heuristic_decision = decision;
+
+  /* in the server error log, whatever the outcome; before the attach, so that it names the client of killtran */
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_HEURISTIC_DECISION, 3, log_2pc_decision_name (decision),
+	  xid_text, tdes->tran_index);
+  er_clear ();
+
+  (void) log_2pc_attach_client (thread_p, tdes, client_tdes);
+
+  TR_TABLE_CS_EXIT (thread_p);
+
+  *new_tran_index = tdes->tran_index;
+
+  if (commit)
+    {
+      state = xtran_server_commit (thread_p, false);
+      if (state == TRAN_UNACTIVE_COMMITTED || state == TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS)
+	{
+	  return NO_ERROR;
+	}
+    }
+  else
+    {
+      state = xtran_server_abort (thread_p);
+      if (state == TRAN_UNACTIVE_ABORTED || state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
+	{
+	  return NO_ERROR;
+	}
+    }
+
+  /* the branch did not end as the DBA decided: do not refuse the decision of the coordinator for it */
+  if (target_has_xid)
+    {
+      log_2pc_drop_heuristic (&target_xid, tdes->tran_index);
+    }
+  if (er_errid () == NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+    }
+  return er_errid ();
+}
+
+/*
+ * xlog_2pc_check_heuristic - Check the decision of a coordinator for a branch that is no longer prepared here
+ *
+ * return: NO_ERROR, or ER_LOG_2PC_HEURISTIC_MISMATCH
+ *
+ *   xid(in): XID of the branch
+ *   commit(in): the decision of the coordinator
+ *
+ * Note: the CAS calls it when no prepared branch has the XID of a decision (fn_xa_end_tran ()). Without a heuristic
+ *       decision for it the branch is past its decision, and the decision is taken as delivered, as before. With a
+ *       heuristic decision that agrees, the decision is delivered and the record is no longer needed. One that
+ *       disagrees is refused and the record kept: the coordinator keeps the decision and tries it again, which
+ *       shows in its tranlist --global, until the DBA reconciles the data and forgets one of them.
+ *       Branches with the same XID cannot be told apart by the decision: while any of their records disagrees, the
+ *       decision is refused; when all of them agree, the oldest one takes it.
+ */
+int
+xlog_2pc_check_heuristic (THREAD_ENTRY * thread_p, const XID * xid, bool commit)
+{
+  char decision = commit ? 'C' : 'A';
+  char xid_text[LOG_2PC_XID_FULL_TEXT_SIZE];
+  char heuristic_decision = 0;
+  INT64 now = (INT64) time (NULL) * 1000;
+  int first_agreeing = -1, i;
+
+  pthread_mutex_lock (&log_2pc_Heuristic_mutex);
+
+  for (i = 0; i < log_2pc_Num_heuristics; i++)
+    {
+      LOG_2PC_HEURISTIC *heuristic = &log_2pc_Heuristics[i];
+
+      if (!log_2pc_is_same_xid (&heuristic->xid, xid))
+	{
+	  continue;
+	}
+      if (heuristic->decision == decision)
+	{
+	  if (first_agreeing < 0)
+	    {
+	      first_agreeing = i;
+	    }
+	  continue;
+	}
+      heuristic->conflict_count++;
+      heuristic->last_conflict_time = now;
+      heuristic_decision = heuristic->decision;
+    }
+
+  if (heuristic_decision == 0)
+    {
+      if (first_agreeing >= 0)
+	{
+	  log_2pc_remove_heuristic (first_agreeing);
+	}
+      pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
+      return NO_ERROR;
+    }
+
+  pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_HEURISTIC_MISMATCH, 3, log_2pc_decision_name (decision),
+	  log_2pc_xid_text (xid, xid_text, (int) sizeof (xid_text)), log_2pc_decision_name (heuristic_decision));
+  return ER_LOG_2PC_HEURISTIC_MISMATCH;
+}
+
+/*
+ * xlog_2pc_forget - Forget a heuristic decision of this participant, or an undelivered decision of this coordinator
+ *
+ * return: NO_ERROR or error code
+ *
+ *   xid(in): XID of a heuristic decision (cubrid killtran --forget --xid <format id>:<gtrid>:<bqual>), or NULL
+ *   gtrid(in), bqual(in): when xid is NULL, the undelivered decision for a DBLink participant
+ *                         (cubrid killtran --forget --xid <gtrid>:<bqual>)
+ *
+ * Note: a forgotten decision of the coordinator is not delivered any more: its _db_global_tran row is deleted in the
+ *       transaction of the client, which commits it.
+ */
+int
+xlog_2pc_forget (THREAD_ENTRY * thread_p, const XID * xid, int gtrid, int bqual)
+{
+  char xid_text[LOG_2PC_XID_FULL_TEXT_SIZE], what[LOG_2PC_XID_FULL_TEXT_SIZE + 64];
+  int num_commits = 0, num_rollbacks = 0, i;
+
+  if (xid == NULL)
+    {
+#if defined (CCI_XA) && defined (SERVER_MODE)
+      LOG_TDES *tdes;
+      bool in_2pc = false;
+      int i;
+
+      /* A transaction still in its 2PC holds the row locked, and its decision is not queued yet */
+      TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+      log_2pc_gtrinfo_lock ();
+      for (i = 0; i < log_Gl.trantable.num_total_indices && !in_2pc; i++)
+	{
+	  tdes = log_Gl.trantable.all_tdes[i];
+	  in_2pc = (tdes != NULL && tdes->trid != NULL_TRANID && tdes->coord != NULL && tdes->gtrid == gtrid);
+	}
+      log_2pc_gtrinfo_unlock ();
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (in_2pc)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_DECISION_IN_FLIGHT, 3, "pending", gtrid, bqual);
+	  return ER_LOG_2PC_DECISION_IN_FLIGHT;
+	}
+
+      return dblink_2pc_daemon_forget (thread_p, gtrid, bqual);
+#else
+      snprintf (what, sizeof (what), "GTRID %d, BQUAL %d", gtrid, bqual);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGET_NOT_FOUND, 1, what);
+      return ER_LOG_2PC_FORGET_NOT_FOUND;
+#endif
+    }
+
+  (void) log_2pc_xid_text (xid, xid_text, (int) sizeof (xid_text));
+
+  /* every record of the XID: the decisions for it cannot tell the branches apart (xlog_2pc_check_heuristic ()) */
+  pthread_mutex_lock (&log_2pc_Heuristic_mutex);
+  for (i = log_2pc_Num_heuristics - 1; i >= 0; i--)
+    {
+      if (log_2pc_is_same_xid (&log_2pc_Heuristics[i].xid, xid))
+	{
+	  if (log_2pc_Heuristics[i].decision == 'C')
+	    {
+	      num_commits++;
+	    }
+	  else
+	    {
+	      num_rollbacks++;
+	    }
+	  log_2pc_remove_heuristic (i);
+	}
+    }
+  pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
+
+  if (num_commits + num_rollbacks == 0)
+    {
+      snprintf (what, sizeof (what), "XID %s", xid_text);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGET_NOT_FOUND, 1, what);
+      return ER_LOG_2PC_FORGET_NOT_FOUND;
+    }
+
+  snprintf (what, sizeof (what), "the heuristic records of XID %s (commit %d, rollback %d)", xid_text, num_commits,
+	    num_rollbacks);
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_FORGOTTEN, 1, what);
+  er_clear ();
+
+  return NO_ERROR;
+}
+
+/*
  * log_2pc_pack_time - Pack a wall clock time in msec as two ints; or_pack_int64 aligns to the absolute address,
  *                     which the reply buffer of the client does not share with this one.
  */
@@ -3291,11 +3789,12 @@ log_2pc_pack_time (char *ptr, INT64 msec)
  *   buffer_p(out): malloc'ed buffer; the caller frees it
  *   size_p(out): its size
  *
- * Note: Three lists, each a count and its entries:
+ * Note: Four lists, each a count and its entries:
  *         - transactions in 2PC on this server that are not coordinated by it: XA branches prepared here,
  *           the participant side of DBLink 2PC, with their XID
  *         - one entry per participant of each transaction this server coordinates while it runs its 2PC
  *         - the decisions this server, as a DBLink coordinator, has not delivered yet (the 2PC daemon queue)
+ *         - the heuristic decisions of cubrid killtran that wait for the decision of their coordinator
  *       No password is packed.
  */
 int
@@ -3306,8 +3805,10 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
 #if defined (CCI_XA) && defined (SERVER_MODE)
   DBLINK_2PC_PENDING *pending = NULL;
 #endif
-  int num_branches = 0, num_coords = 0, num_pending = 0;
+  LOG_2PC_HEURISTIC *heuristics = NULL;
+  int num_branches = 0, num_coords = 0, num_pending = 0, num_heuristics = 0;
   int max_branches = 0, max_coords = 0;
+  char gtrid_text[LOG_2PC_XID_TEXT_SIZE], bqual_text[LOG_2PC_XID_TEXT_SIZE];
   int i, size;
   char *buffer = NULL, *ptr;
   LOG_TDES *tdes;
@@ -3413,6 +3914,7 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
       branch->loose_end = tdes->isloose_end ? 1 : 0;
       branch->restored = tdes->prepare_restored ? 1 : 0;
       branch->prepare_time = tdes->prepare_time;
+      branch->heuristic_decision = (int) tdes->heuristic_decision;
       branch->process_id = tdes->client.process_id;
       log_2pc_format_xid ((const char *) tdes->gtrinfo.info_data, tdes->gtrinfo.info_length, branch);
       snprintf (branch->db_user, sizeof (branch->db_user), "%s", tdes->client.get_db_user ());
@@ -3431,12 +3933,30 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
     }
 #endif
 
+  /* the heuristic decisions of killtran that the coordinator has not confirmed yet */
+  pthread_mutex_lock (&log_2pc_Heuristic_mutex);
+  if (log_2pc_Num_heuristics > 0)
+    {
+      heuristics = (LOG_2PC_HEURISTIC *) malloc (log_2pc_Num_heuristics * sizeof (LOG_2PC_HEURISTIC));
+      if (heuristics == NULL)
+	{
+	  pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  log_2pc_Num_heuristics * sizeof (LOG_2PC_HEURISTIC));
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto end;
+	}
+      memcpy (heuristics, log_2pc_Heuristics, log_2pc_Num_heuristics * sizeof (LOG_2PC_HEURISTIC));
+      num_heuristics = log_2pc_Num_heuristics;
+    }
+  pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
+
   /* size */
   size = 2 * OR_INT_SIZE;	/* server time */
   size += OR_INT_SIZE;
   for (i = 0; i < num_branches; i++)
     {
-      size += 7 * OR_INT_SIZE + 2 * OR_INT_SIZE;
+      size += 8 * OR_INT_SIZE + 2 * OR_INT_SIZE;
       size += or_packed_string_length (branches[i].gtrid_text, NULL);
       size += or_packed_string_length (branches[i].bqual_text, NULL);
       size += or_packed_string_length (branches[i].db_user, NULL);
@@ -3460,6 +3980,18 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
       size += or_packed_string_length (pending[i].last_error_msg, NULL);
     }
 #endif
+  size += OR_INT_SIZE;
+  for (i = 0; i < num_heuristics; i++)
+    {
+      const XID *xid = &heuristics[i].xid;
+
+      log_2pc_xid_part_text (xid->data, (int) xid->gtrid_length, gtrid_text, (int) sizeof (gtrid_text));
+      log_2pc_xid_part_text (xid->data + xid->gtrid_length, (int) xid->bqual_length, bqual_text,
+			     (int) sizeof (bqual_text));
+      size += 4 * OR_INT_SIZE + 4 * OR_INT_SIZE;
+      size += or_packed_string_length (gtrid_text, NULL);
+      size += or_packed_string_length (bqual_text, NULL);
+    }
 
   buffer = (char *) malloc (size);
   if (buffer == NULL)
@@ -3481,6 +4013,7 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
       ptr = or_pack_int (ptr, branches[i].restored);
       ptr = or_pack_int (ptr, branches[i].process_id);
       ptr = or_pack_int (ptr, branches[i].format_id);
+      ptr = or_pack_int (ptr, branches[i].heuristic_decision);
       ptr = log_2pc_pack_time (ptr, branches[i].prepare_time);
       ptr = or_pack_string (ptr, branches[i].gtrid_text);
       ptr = or_pack_string (ptr, branches[i].bqual_text);
@@ -3518,6 +4051,24 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
     }
 #endif
 
+  ptr = or_pack_int (ptr, num_heuristics);
+  for (i = 0; i < num_heuristics; i++)
+    {
+      const XID *xid = &heuristics[i].xid;
+
+      log_2pc_xid_part_text (xid->data, (int) xid->gtrid_length, gtrid_text, (int) sizeof (gtrid_text));
+      log_2pc_xid_part_text (xid->data + xid->gtrid_length, (int) xid->bqual_length, bqual_text,
+			     (int) sizeof (bqual_text));
+      ptr = or_pack_int (ptr, (int) xid->formatID);
+      ptr = or_pack_int (ptr, (int) heuristics[i].decision);
+      ptr = or_pack_int (ptr, heuristics[i].tran_index);
+      ptr = or_pack_int (ptr, heuristics[i].conflict_count);
+      ptr = log_2pc_pack_time (ptr, heuristics[i].decided_time);
+      ptr = log_2pc_pack_time (ptr, heuristics[i].last_conflict_time);
+      ptr = or_pack_string (ptr, gtrid_text);
+      ptr = or_pack_string (ptr, bqual_text);
+    }
+
   assert (ptr == buffer + size);
 
   *buffer_p = buffer;
@@ -3538,6 +4089,10 @@ end:
       free_and_init (pending);
     }
 #endif
+  if (heuristics != NULL)
+    {
+      free_and_init (heuristics);
+    }
 
   return error_code;
 }

@@ -113,6 +113,7 @@ extern "C"
   extern int db_2pc_prepared_transactions (int gtrids[], int size);
   extern int db_2pc_prepare_to_commit_transaction (int gtrid);
   extern int db_2pc_attach_transaction (int gtrid);
+  extern int db_2pc_check_heuristic_decision (void *xid, int size, int commit);
   extern void db_set_interrupt (int set);
   extern int db_set_suppress_repl_on_transaction (int set);
   extern int db_checkpoint (void);

@@ -384,6 +384,15 @@ net_server_init (void)
   req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = slog_2pc_get_pack_global_tran_info;
 
+  /* DBA only: it ends a prepared branch, or drops a decision, outside the 2PC protocol */
+  req_p = &net_Requests[NET_SERVER_LOG_2PC_RESOLVE];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
+  req_p->processing_function = slog_2pc_resolve;
+
+  /* the CAS of any user delivers a decision of a coordinator; it changes nothing but the record of the decision */
+  req_p = &net_Requests[NET_SERVER_LOG_2PC_CHECK_HEURISTIC];
+  req_p->processing_function = slog_2pc_check_heuristic;
+
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_TRANTB];
   req_p->processing_function = slogtb_dump_trantable;
 

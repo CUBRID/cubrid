@@ -74,6 +74,7 @@
 #include "sp_context_rules.hpp"
 #include "filesys_temp.hpp"
 #include "transaction_cl.h"
+#include "xa_xid.h"
 
 #if !defined(WINDOWS)
 void (*prev_sigfpe_handler) (int) = SIG_DFL;
@@ -1884,6 +1885,29 @@ db_2pc_attach_transaction (int global_transaction_id)
   retval = tran_2pc_attach_global_tran (global_transaction_id);
 
   return (retval);
+}
+
+/*
+ * db_2pc_check_heuristic_decision() - Check a decision of a coordinator for a branch that is no longer prepared
+ *     against the heuristic decision that cubrid killtran made for it.
+ *
+ * return   : NO_ERROR, or ER_LOG_2PC_HEURISTIC_MISMATCH when the decisions disagree
+ * xid(in): the XID of the branch (struct xid_t of xa_xid.h)
+ * size(in): sizeof (XID)
+ * commit(in): non zero for a commit decision, zero for a rollback
+ */
+int
+db_2pc_check_heuristic_decision (void *xid, int size, int commit)
+{
+  CHECK_CONNECT_ERROR ();
+
+  if (xid == NULL || size != (int) sizeof (struct xid_t))
+    {
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  return log_2pc_check_heuristic ((const struct xid_t *) xid, commit != 0);
 }
 
 /*

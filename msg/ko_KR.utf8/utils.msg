@@ -894,6 +894,17 @@ $set 26 MSGCAT_UTIL_SET_KILLTRAN
 30 다음 트랜잭션들의 종료에 실패했습니다\n\n
 31 트랜잭션이 종료되지 않았습니다. 롤백 진행 중일 수 있습니다.\n 잠시 기다렸다가 확인하고 재시도하시기 바랍니다.\n
 32 유효하지 않은 트랜잭션 인덱스입니다.(%1$s).\n
+33 --commit-prepared, --rollback-prepared, --forget 중 하나만 지정할 수 있습니다.\n
+34 --commit-prepared와 --rollback-prepared에는 --xid, 또는 트랜잭션 인덱스 하나를 지정한 -i가 필요하고, --forget에는 --xid가 필요합니다.\n
+35 유효하지 않은 XID(%1$s)입니다. tranlist --global이 보여 주는 <format id>:<gtrid>:<bqual>을 지정하거나, --forget과 함께 전달되지 않은 결정의 <gtrid>:<bqual>을 지정하십시오.\n
+36 prepared 트랜잭션 브랜치 %1$s를 코디네이터의 결정 없이 커밋합니다(heuristic commit).\n코디네이터가 롤백을 결정하면 전역 트랜잭션의 데이터가 서로 달라집니다.\n\n
+37 prepared 트랜잭션 브랜치 %1$s를 코디네이터의 결정 없이 롤백합니다(heuristic rollback).\n코디네이터가 커밋을 결정하면 전역 트랜잭션의 데이터가 서로 달라집니다.\n\n
+38 %1$s를 forget 합니다.\n\n
+39 prepared 트랜잭션 브랜치 %1$s를 커밋했습니다(heuristic commit).\n
+40 prepared 트랜잭션 브랜치 %1$s를 롤백했습니다(heuristic rollback).\n
+41 %1$s를 forget 했습니다.\n
+42 %1$s 처리 실패: %2$s\n
+43 취소되었습니다.\n
 59 killtran은 독립 모드에서 실행할 수 없습니다.\n
 60 \
 killtran: 데이터베이스 transaction 제거 관리\n\
@@ -909,7 +920,14 @@ killtran: 데이터베이스 transaction 제거 관리\n\
                                      (-i 또는 --kill 옵션과 사용 가능, 그외는 오류 발생)\n\
   -d, --display-information          현재 활성화된 트랜잭션에 대한 정보 보여줌\n\
   -q, --query-exec-info              현재 활성화된 트랜잭션에 대한 질의 수행정보를 보여줌\n\
-  -f, --force                        사용자 확인 없이 지정된 트랜잭션 종료\n
+  -f, --force                        사용자 확인 없이 지정된 트랜잭션 종료\n\
+      --commit-prepared              prepared 상태의 분산(2PC) 트랜잭션 브랜치를 커밋으로 종료\n\
+      --rollback-prepared            prepared 상태의 분산(2PC) 트랜잭션 브랜치를 롤백으로 종료\n\
+                                     (브랜치는 --xid, 또는 -i와 트랜잭션 인덱스로 지정;\n\
+                                     코디네이터의 결정과 다를 수 있음: heuristic 결정)\n\
+      --forget                       브랜치의 heuristic 결정(--xid=FORMAT_ID:GTRID:BQUAL), 또는 이 데이터베이스가\n\
+                                     DBLink 코디네이터로서 전달하지 못한 결정(--xid=GTRID:BQUAL)을 삭제\n\
+      --xid=XID                      tranlist --global이 보여 주는 브랜치의 XID\n
 
 
 $set 33 MSGCAT_UTIL_SET_ALTERDBHOST
@@ -1163,9 +1181,9 @@ valid options:\n\
   -g, --global                 분산(2PC) 트랜잭션 정보를 대신 출력: prepare된 브랜치와\n\
                                DBLink 코디네이터가 아직 전달하지 못한 결정\n
 61 분산 트랜잭션 브랜치 (참가자):\n
-62 Tran index        State       Conn       Format id  GTRID         BQUAL         Prepared at          Elapsed(s)  User name        Host name        Program name\n
-63 ---------------------------------------------------------------------------------------------------------------------------------------------------------------\n
-64 %1$4d%2$-12s  %3$-10s  %4$-9s  %5$9s  %6$-12s  %7$-12s  %8$-19s  %9$10s  %10$-15s  %11$-15s  %12$s\n
+62 Tran index        State                 Conn       Format id  GTRID         BQUAL         Prepared at          Elapsed(s)  User name        Host name        Program name\n
+63 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n
+64 %1$4d%2$-12s  %3$-20s  %4$-9s  %5$9s  %6$-12s  %7$-12s  %8$-19s  %9$10s  %10$-15s  %11$-15s  %12$s\n
 65 2PC 진행 중인 분산 트랜잭션 (코디네이터):\n
 66 Tran index        GTRID         BQUAL     User name        Connection URL\n
 67 -----------------------------------------------------------------------------------------------------------------\n
@@ -1175,6 +1193,10 @@ valid options:\n\
 71 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n
 72 %1$-12d  %2$-8d  %3$-8s  %4$-7s  %5$-19s  %6$8d  %7$-19s  %8$-15s  %9$-40s  %10$s\n
 73 분산 트랜잭션이 없습니다\n
+74 Heuristic 결정 (참가자):\n
+75 Format id  GTRID         BQUAL         Status               Decided at           Tran index  Conflicts  Last conflict at\n
+76 --------------------------------------------------------------------------------------------------------------------------\n
+77 %1$9d  %2$-12s  %3$-12s  %4$-19s  %5$-19s  %6$10d  %7$9d  %8$s\n
 
 $set 51 MSGCAT_UTIL_SET_GEN_TZ
 59 유효하지 않은 생성 모드가 지정되었습니다.\n

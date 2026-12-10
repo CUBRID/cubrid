@@ -101,6 +101,7 @@
 #include "pl_compile_handler.hpp"
 #include "pl_session.hpp"
 #include "pl_executor.hpp"
+#include "xa_xid.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -8884,6 +8885,148 @@ slog_2pc_get_pack_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, ch
       css_send_data_to_client (thread_p->conn_entry, rid, buffer, size);
       free_and_init (buffer);
     }
+}
+
+/*
+ * net_unpack_2pc_xid - unpack the XID of NET_SERVER_LOG_2PC_RESOLVE and NET_SERVER_LOG_2PC_CHECK_HEURISTIC:
+ *                      formatID, gtrid_length and bqual_length as ints, then the XIDDATASIZE bytes of data
+ *
+ * return: the request past the XID, or NULL if the XID is not valid
+ */
+static char *
+net_unpack_2pc_xid (char *ptr, XID *xid)
+{
+  int format_id, gtrid_length, bqual_length;
+
+  ptr = or_unpack_int (ptr, &format_id);
+  ptr = or_unpack_int (ptr, &gtrid_length);
+  ptr = or_unpack_int (ptr, &bqual_length);
+
+  memset (xid, 0, sizeof (XID));
+  if (gtrid_length < 0 || gtrid_length > MAXGTRIDSIZE || bqual_length < 0 || bqual_length > MAXBQUALSIZE)
+    {
+      return NULL;
+    }
+  xid->formatID = format_id;
+  xid->gtrid_length = gtrid_length;
+  xid->bqual_length = bqual_length;
+  memcpy (xid->data, ptr, (size_t) (gtrid_length + bqual_length));
+
+  return ptr + XIDDATASIZE;
+}
+
+/*
+ * slog_2pc_resolve - cubrid killtran on a distributed (2PC) transaction
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in): op, tran_index, has_xid, gtrid, bqual, then the XID (net_unpack_2pc_xid)
+ *   reqlen(in):
+ *
+ * NOTE: the reply is the error code and the transaction index the client runs under afterwards.
+ */
+void
+slog_2pc_resolve (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  int op, tran_index, has_xid, gtrid, bqual;
+  int new_tran_index = NULL_TRAN_INDEX;
+  int error = NO_ERROR;
+  XID xid;
+  char *ptr;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 8 + XIDDATASIZE))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  ptr = or_unpack_int (request, &op);
+  ptr = or_unpack_int (ptr, &tran_index);
+  ptr = or_unpack_int (ptr, &has_xid);
+  ptr = or_unpack_int (ptr, &gtrid);
+  ptr = or_unpack_int (ptr, &bqual);
+  ptr = net_unpack_2pc_xid (ptr, &xid);
+  if (ptr == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      error = ER_OBJ_INVALID_ARGUMENTS;
+    }
+  else
+    {
+      switch (op)
+	{
+	case LOG_2PC_RESOLVE_COMMIT_PREPARED:
+	case LOG_2PC_RESOLVE_ROLLBACK_PREPARED:
+	  error = xlog_2pc_heuristic_end (thread_p, has_xid ? NULL_TRAN_INDEX : tran_index, has_xid ? &xid : NULL,
+					  op == LOG_2PC_RESOLVE_COMMIT_PREPARED, &new_tran_index);
+	  break;
+	case LOG_2PC_RESOLVE_FORGET:
+	  error = xlog_2pc_forget (thread_p, has_xid ? &xid : NULL, gtrid, bqual);
+	  break;
+	default:
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+	  error = ER_OBJ_INVALID_ARGUMENTS;
+	  break;
+	}
+    }
+
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  ptr = or_pack_int (reply, error);
+  ptr = or_pack_int (ptr, new_tran_index);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
+ * slog_2pc_check_heuristic - the CAS checks a decision of a coordinator against a heuristic decision
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in): commit, then the XID (net_unpack_2pc_xid)
+ *   reqlen(in):
+ */
+void
+slog_2pc_check_heuristic (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  int commit;
+  int error;
+  XID xid;
+  char *ptr;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 4 + XIDDATASIZE))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  ptr = or_unpack_int (request, &commit);
+  ptr = net_unpack_2pc_xid (ptr, &xid);
+  if (ptr == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      error = ER_OBJ_INVALID_ARGUMENTS;
+    }
+  else
+    {
+      error = xlog_2pc_check_heuristic (thread_p, &xid, commit != 0);
+    }
+
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  (void) or_pack_int (reply, error);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
 /*

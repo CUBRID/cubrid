@@ -258,7 +258,7 @@ cleanup:
 
 static int
 find_row_by_gtrid_bqual (THREAD_ENTRY * thread_p, int gtrid, int bqual, OID * out_oid, HEAP_CACHE_ATTRINFO * attr_info,
-			 HEAP_SCANCACHE * scan_p, const HFID * hfid_p, const OID * class_oid_p)
+			 HEAP_SCANCACHE * scan_p, const HFID * hfid_p, const OID * class_oid_p, bool * not_found)
 {
   OID inst_oid;
   RECDES recdes = RECDES_INITIALIZER;
@@ -320,6 +320,12 @@ find_row_by_gtrid_bqual (THREAD_ENTRY * thread_p, int gtrid, int bqual, OID * ou
 		   HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
     }
 
+  /* the scan read every row: an error of it is S_ERROR */
+  if (sc == S_END && not_found != NULL)
+    {
+      *not_found = true;
+    }
+
 end:
   scan_p->mvcc_snapshot = save_snapshot;
   dblink_global_tran_live_snapshot_end (thread_p, &live_snapshot, holds_vacuum);
@@ -367,7 +373,7 @@ dblink_global_tran_update_state (THREAD_ENTRY * thread_p, int gtrid, int bqual, 
     }
   attr_inited = true;
 
-  error = find_row_by_gtrid_bqual (thread_p, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid);
+  error = find_row_by_gtrid_bqual (thread_p, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid, NULL);
   if (error != NO_ERROR)
     {
       goto cleanup;
@@ -411,6 +417,19 @@ cleanup:
 int
 dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, int gtrid, int bqual)
 {
+  return dblink_global_tran_delete_row_ex (thread_p, gtrid, bqual, NULL);
+}
+
+/*
+ * dblink_global_tran_delete_row_ex () - dblink_global_tran_delete_row () that tells a missing row from an error
+ *
+ * return: NO_ERROR, or an error code; ER_FAILED with *not_found set when no live row has the pair
+ *
+ *   not_found(out): set to true when no live row has (gtrid, bqual); may be NULL
+ */
+int
+dblink_global_tran_delete_row_ex (THREAD_ENTRY * thread_p, int gtrid, int bqual, bool * not_found)
+{
   OID class_oid, oid;
   CLS_INFO *cls_info = NULL;
   HFID *hfid_p;
@@ -446,7 +465,11 @@ dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, int gtrid, int bqual)
     }
   attr_inited = true;
 
-  error = find_row_by_gtrid_bqual (thread_p, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid);
+  if (not_found != NULL)
+    {
+      *not_found = false;
+    }
+  error = find_row_by_gtrid_bqual (thread_p, gtrid, bqual, &oid, &attr_info, &scan, hfid_p, &class_oid, not_found);
   if (error != NO_ERROR)
     {
       goto cleanup;

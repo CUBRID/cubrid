@@ -1850,7 +1850,16 @@
 
 #define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
 
-#define ER_LAST_ERROR                               -1434
+#define ER_LOG_2PC_BRANCH_NOT_FOUND                 -1434
+#define ER_LOG_2PC_BRANCH_AMBIGUOUS                 -1435
+#define ER_LOG_2PC_HEURISTIC_DECISION               -1436
+#define ER_LOG_2PC_HEURISTIC_MISMATCH               -1437
+#define ER_LOG_2PC_FORGET_NOT_FOUND                 -1438
+#define ER_LOG_2PC_DECISION_IN_FLIGHT               -1439
+#define ER_LOG_2PC_FORGOTTEN                        -1440
+#define ER_LOG_2PC_BRANCH_IN_USE                    -1441
+
+#define ER_LAST_ERROR                               -1442
 
 /*
  * CAUTION!

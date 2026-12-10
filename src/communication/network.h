@@ -326,7 +326,11 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_GETPACK_GLOBAL_TRAN) \
   \
   /* the smallest or largest key of an index, for the optimizer's estimate past a stale histogram */ \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY) \
+  \
+  /* cubrid killtran on a distributed (2PC) transaction, and the check of the CAS for a heuristic decision */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_RESOLVE) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_2PC_CHECK_HEURISTIC)
 
 enum net_server_request
 {
