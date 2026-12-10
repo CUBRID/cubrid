@@ -34,6 +34,7 @@
 #include "thread_entry.hpp"
 #include "vector_graph_cache.hpp"
 #include "vector_type.hpp"
+#include "xasl_cache.h"
 #include "xserver_interface.h"
 
 #include <algorithm>
@@ -504,6 +505,12 @@ namespace cubvector
 	  register_handle_locked (std::move (handle));
 	}
 
+	/* Invalidate cached XASL plans on this class so queries immediately pick up S_VECTOR_SCAN. */
+	if (thread_p != nullptr && !OID_ISNULL (&class_oid))
+	  {
+	    xcache_remove_by_oid (thread_p, &class_oid);
+	  }
+
 	return NO_ERROR;
       }
     catch (...)
@@ -575,6 +582,10 @@ namespace cubvector
 	if (resolved_id != 0 && vector_graph_cache_get () != nullptr)
 	  {
 	    vector_graph_cache_get ()->invalidate_index (resolved_id);
+	  }
+	if (target != nullptr && thread_p != nullptr && !OID_ISNULL (&target->class_oid))
+	  {
+	    xcache_remove_by_oid (thread_p, &target->class_oid);
 	  }
 	return NO_ERROR;
       }

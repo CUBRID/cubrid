@@ -1352,8 +1352,8 @@ namespace cubvector
 
 	const distance_metric metric = iter.meta ().metric;
 	const int32_t oversample_k = (iter.meta ().quantization == static_cast<uint8_t> (elem_type::INT8))
-				     ? std::max<int32_t> (k * 2, k + 8)
-				     : k;
+				     ? std::max<int32_t> (ef_search, k * 4)
+				     : std::max<int32_t> (k * 2, k + 8);
 
 	std::vector<hnsw_candidate> batch;
 	std::vector<float> exact_fp32;
