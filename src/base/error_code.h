@@ -1848,9 +1848,10 @@
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
 
-#define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1433
+#define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
+#define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1434
 
-#define ER_LAST_ERROR                               -1434
+#define ER_LAST_ERROR                               -1435
 
 /*
  * CAUTION!

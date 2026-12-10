@@ -84,7 +84,13 @@ extern int smt_set_attribute_on_update (SM_TEMPLATE * template_, const char *nam
 extern int smt_add_constraint (SM_TEMPLATE * template_, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
 			       const char **att_names, const int *asc_desc, const int *attr_prefix_length,
 			       int class_attribute, SM_FOREIGN_KEY_INFO * fk_info, SM_PREDICATE_INFO * filter_index,
-			       SM_FUNCTION_INFO * function_index, const char *comment, SM_INDEX_STATUS index_status);
+			       SM_FUNCTION_INFO * function_index, const char *comment, SM_INDEX_STATUS index_status,
+			       const DB_DATETIME * created_time = NULL, const DB_DATETIME * updated_time = NULL);
+
+extern int smt_add_foreign_key (SM_TEMPLATE * template_, const char *constraint_name, const char **att_names,
+				const char *ref_class, const char **ref_attrs, SM_FOREIGN_KEY_ACTION delete_action,
+				SM_FOREIGN_KEY_ACTION update_action, const char *comment,
+				const DB_DATETIME * created_time = NULL, const DB_DATETIME * updated_time = NULL);
 
 extern int smt_add_histogram (MOP classop, const char *attr_name, int bucket_count, bool with_fullscan);
 

@@ -1206,6 +1206,7 @@ parser_free_lcks_classes (PARSER_CONTEXT * parser)
 	}
 
       free_and_init (parser->lcks_classes);
+      free_and_init (parser->lcks_need_subclasses);
       parser->num_lcks_classes = 0;
     }
 

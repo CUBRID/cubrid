@@ -1792,10 +1792,20 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
   bool do_rollback = false;
   int au_save = 0;
   DB_OBJECT *histogram_obj = NULL;
+  MOP class_mop = NULL;
+  bool do_update_class_timestamp = false;
   DB_OBJECT *class_obj = NULL;
   bool need_check_repl_constraint = false;
 
   CHECK_MODIFICATION_ERROR ();
+
+  /* by name, before a clause renames it: a statement run again keeps the MOP of a class dropped after its compile */
+  class_mop = sm_find_class (alter->info.alter.entity_name->info.name.original);
+  if (class_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
 
   /* Multiple alter operations in a single statement need to be atomic. */
   error_code = tran_system_savepoint (UNIQUE_SAVEPOINT_MULTIPLE_ALTER);
@@ -2006,6 +2016,12 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  goto error_exit;
 	}
 
+      /* ANALYZE PARTITION only updates the statistics */
+      if (alter_code != PT_ANALYZE_PARTITION)
+	{
+	  do_update_class_timestamp = true;
+	}
+
       if (!need_check_repl_constraint && IS_REPL_CONSTRAINT_RELATED_ALTER (alter_code)
 	  && (alter_code != PT_DROP_INDEX_CLAUSE || is_unique_index))
 	{
@@ -2018,6 +2034,15 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
   if (need_check_repl_constraint)
     {
       error_code = check_ha_repl_constraints_in_hierarchy (class_obj);
+      if (error_code != NO_ERROR)
+	{
+	  goto error_exit;
+	}
+    }
+
+  if (do_update_class_timestamp)
+    {
+      error_code = sm_update_class_timestamp (class_mop);
       if (error_code != NO_ERROR)
 	{
 	  goto error_exit;
@@ -2553,7 +2578,7 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
 
   // for syncronizing created_time and updated_time
-  error = au_set_new_timestamps (user);
+  error = db_put_obj_timestamps (user, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -2662,11 +2687,23 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
       return error;
     }
 
-  user = db_find_user (user_name);
-  if (user == NULL)
+  if (au_is_dba_group_member (Au_user) || intl_identifier_casecmp (user_name, sc_current_schema_name ()) == 0)
     {
-      assert (er_errid () != NO_ERROR);
-      error = er_errid ();
+      /* X_LOCK right after the lookup: two ALTER USER that keep the lookup's S_LOCK until the change deadlock */
+      error = au_find_user_to_update (user_name, &user);
+    }
+  else
+    {
+      /* the statement fails on its change, so it does not hold an X_LOCK on another user */
+      user = db_find_user (user_name);
+      if (user == NULL)
+	{
+	  assert (er_errid () != NO_ERROR);
+	  error = er_errid ();
+	}
+    }
+  if (error != NO_ERROR)
+    {
       return error;
     }
 
@@ -2723,14 +2760,8 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	case PT_ADD_MEMBERS:
 	  do
 	    {
-	      member = db_find_user (member_name);
-
-	      if (member == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  error = er_errid ();
-		}
-	      else
+	      error = au_find_user_to_update (member_name, &member);
+	      if (error == NO_ERROR)
 		{
 		  error = db_add_member (user, member);
 		}
@@ -2748,14 +2779,8 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	case PT_DROP_MEMBERS:
 	  do
 	    {
-	      member = db_find_user (member_name);
-
-	      if (member == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  error = er_errid ();
-		}
-	      else
+	      error = au_find_user_to_update (member_name, &member);
+	      if (error == NO_ERROR)
 		{
 		  error = db_drop_member (user, member);
 		}
@@ -2793,17 +2818,11 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	}
     }
 
-/*
- * Timestamp already updated during add/drop members (member_name != NULL)
- * in db_add_member() or db_drop_member(); update only for password or comment changes.
- */
-  if (statement->info.alter_user.members == NULL)
+  /* only the user ALTER USER names; ADD or DROP MEMBERS leaves the members' times */
+  error = db_put_obj_timestamps (user, false);
+  if (error != NO_ERROR)
     {
-      error = au_update_timestamps (user);
-      if (error != NO_ERROR)
-	{
-	  goto end;
-	}
+      goto end;
     }
 
 end:
@@ -3239,6 +3258,7 @@ do_rename (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int error = NO_ERROR;
   const PT_NODE *current_rename = NULL;
+  MOP class_mop;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -3302,6 +3322,19 @@ do_rename (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
 
       error = do_recreate_renamed_class_indexes (parser, old_name, new_name);
+      if (error != NO_ERROR)
+	{
+	  goto error_exit;
+	}
+
+      class_mop = sm_find_class (new_name);
+      if (class_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto error_exit;
+	}
+
+      error = sm_update_class_timestamp (class_mop);
       if (error != NO_ERROR)
 	{
 	  goto error_exit;
@@ -3655,7 +3688,12 @@ do_create_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   error = create_or_drop_index_helper (parser, index_name, statement->info.index.reverse, statement->info.index.unique,
 				       &statement->info.index, obj, DO_INDEX_CREATE);
-  return error;
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  return sm_update_class_timestamp (obj);
 }
 
 /*
@@ -3741,7 +3779,12 @@ do_drop_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
       (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_DROP_INDEX);
     }
 
-  return error_code;
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  return sm_update_class_timestamp (obj);
 }
 
 /*
@@ -3861,6 +3904,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
   const char *comment_str = NULL;
   bool do_rollback = false;
   SM_INDEX_STATUS saved_index_status = SM_NORMAL_INDEX;
+  DB_DATETIME saved_created_time;
 
   /* TODO refactor this code, the code in create_or_drop_index_helper and the code in do_drop_index in order to remove
    * duplicate code */
@@ -3904,6 +3948,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
 
   saved_index_status = idx->index_status;
+  saved_created_time = idx->created_time;
 
   if (statement->info.index.comment != NULL)
     {
@@ -4093,7 +4138,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   error =
     sm_add_constraint (obj, original_ctype, index_name, (const char **) attnames, asc_desc, attrs_prefix_length, false,
-		       p_pred_index_info, func_index_info, comment_str, saved_index_status);
+		       p_pred_index_info, func_index_info, comment_str, saved_index_status, &saved_created_time);
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -4536,6 +4581,7 @@ int
 do_alter_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 {
   int error = NO_ERROR;
+  MOP class_mop;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -4559,14 +4605,27 @@ do_alter_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
   else if (statement->info.index.code == PT_COMPACT_INDEX)
     {
-      error = do_alter_index_compact (parser, statement);
+      /* COMPACT changes no schema, so the class keeps its updated_time */
+      return do_alter_index_compact (parser, statement);
     }
   else
     {
       return ER_FAILED;
     }
 
-  return error;
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  class_mop = sm_find_class (statement->info.index.indexed_class->info.spec.flat_entity_list->info.name.resolved);
+  if (class_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  return sm_update_class_timestamp (class_mop);
 }
 
 
@@ -6770,11 +6829,10 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 				SM_PARTITION_ALTER_INFO * pinfo)
 {
   int error = NO_ERROR, i = 0;
-  char **namep = NULL, **attrnames = NULL;
+  char **namep = NULL;
   int *asc_desc = NULL;
   SM_CLASS *subclass = NULL;
   SM_ATTRIBUTE **attp = NULL;
-  TP_DOMAIN *key_type = NULL;
   DB_OBJLIST *objs = NULL;
   PT_ALTER_CODE alter_op;
   PT_NODE *parts;
@@ -6812,36 +6870,12 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
       goto cleanup;
     }
 
-  attp = constraint->attributes;
-  attrnames = namep;
-  key_type = classobj_find_cons_index2_col_type_list (constraint, &pinfo->root_op->oid_info.oid);
-  if (key_type == NULL)
+  for (i = 0; constraint->attributes[i] != NULL; i++)
     {
-      if ((error = er_errid ()) == NO_ERROR)
-	{
-	  /* set an error if none was set yet */
-	  error = ER_PARTITION_WORK_FAILED;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
-	}
-      goto cleanup;
+      namep[i] = (char *) constraint->attributes[i]->header.name;
+      asc_desc[i] = (constraint->asc_desc != NULL && constraint->asc_desc[i] != 0) ? 1 : 0;
     }
-
-  i = 0;
-  while (*attp && key_type)
-    {
-      *attrnames = (char *) (*attp)->header.name;
-      attrnames++;
-      asc_desc[i] = 0;		/* guess as Asc */
-      if (DB_IS_CONSTRAINT_REVERSE_INDEX_FAMILY (constraint->type) || key_type->is_desc)
-	{
-	  asc_desc[i] = 1;	/* Desc */
-	}
-      i++;
-      attp++;
-      key_type = key_type->next;
-    }
-
-  *attrnames = NULL;
+  namep[i] = NULL;
 
   if (alter_op == PT_ADD_PARTITION || alter_op == PT_REORG_PARTITION || alter_op == PT_ADD_HASHPARTITION)
     {
@@ -6894,7 +6928,8 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 	  error =
 	    sm_add_constraint (subclass_op, db_constraint_type (constraint), constraint->name, (const char **) namep,
 			       asc_desc, constraint->attrs_prefix_length, false, constraint->filter_predicate,
-			       new_func_index_info, constraint->comment, constraint->index_status);
+			       new_func_index_info, constraint->comment, constraint->index_status,
+			       &constraint->created_time, &constraint->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -6948,7 +6983,8 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 	  error =
 	    sm_add_constraint (objs->op, db_constraint_type (constraint), constraint->name, (const char **) namep,
 			       asc_desc, constraint->attrs_prefix_length, false, constraint->filter_predicate,
-			       new_func_index_info, constraint->comment, constraint->index_status);
+			       new_func_index_info, constraint->comment, constraint->index_status,
+			       &constraint->created_time, &constraint->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -7810,6 +7846,7 @@ do_reorganize_partition_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTI
   MOP subclass_mop = NULL;
   PT_NODE *name = NULL;
   bool insert = false, update = false;
+  char subclass_name[DB_MAX_IDENTIFIER_LENGTH];
 
   /* sanity checks */
   assert (parser && alter && pinfo);
@@ -7845,6 +7882,32 @@ do_reorganize_partition_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTI
   if (error != NO_ERROR)
     {
       return error;
+    }
+
+  /* reused partitions */
+  for (name = alter->info.alter.alter_clause.partition.parts; name != NULL; name = name->next)
+    {
+      if (name->flag.partition_pruned == 0)
+	{
+	  continue;
+	}
+
+      sprintf (subclass_name, "%s" PARTITIONED_SUB_CLASS_TAG "%s", sm_get_ch_name (pinfo->root_op),
+	       name->info.parts.name->info.name.original);
+      assert (strlen (subclass_name) < PARTITION_VARCHAR_LEN);
+
+      subclass_mop = sm_find_class (subclass_name);
+      if (subclass_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      error = sm_update_class_timestamp (subclass_mop);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   for (i = 0; i < pinfo->promoted_count; i++)
@@ -8046,6 +8109,12 @@ do_promote_partition_list (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITIO
 	}
 
       error = do_promote_partition (smsubclass);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+
+      error = sm_update_class_timestamp (subclass);
       if (error != NO_ERROR)
 	{
 	  goto exit;
@@ -10911,6 +10980,10 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	       * record each time the view is replaced. */
 	      error = sm_destroy_representations (class_obj);
 	    }
+	  if (error == NO_ERROR)
+	    {
+	      error = sm_update_class_timestamp (class_obj);
+	    }
 	  if (error != NO_ERROR)
 	    {
 	      goto error_exit;
@@ -11319,7 +11392,8 @@ do_recreate_renamed_class_indexes (const PARSER_CONTEXT * parser, const char *co
     {
       error = sm_add_constraint (classmop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				 saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				 saved->func_index_info, saved->comment, saved->index_status);
+				 saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				 &saved->updated_time);
 
       if (error != NO_ERROR)
 	{
@@ -11844,7 +11918,8 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 						 (const char **) saved_constr->att_names, saved_constr->asc_desc,
 						 saved_constr->prefix_length, false, saved_constr->filter_predicate,
 						 saved_constr->func_index_info, saved_constr->comment,
-						 saved_constr->index_status);
+						 saved_constr->index_status, &saved_constr->created_time,
+						 &saved_constr->updated_time);
 		      if (error != NO_ERROR)
 			{
 			  goto exit;
@@ -11870,6 +11945,14 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	{
 	  assert (att_id >= 0);
 	  assert (!OID_ISNULL (&class_oid));
+
+	  /* stamp before the rows: vacuum lets no log archive go while the last log block holds a pending MVCC record,
+	   * so a _db_class write after the rows would keep the archives of the whole update on an idle database */
+	  error = sm_update_class_timestamp (class_mop);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
 
 	  if (has_partitions)
 	    {
@@ -16142,7 +16225,8 @@ do_recreate_att_constraints (MOP class_mop, SM_CONSTRAINT_INFO * constr_info_lis
 	  error =
 	    sm_add_constraint (class_mop, constr->constraint_type, constr->name, (const char **) constr->att_names,
 			       constr->asc_desc, constr->prefix_length, false, constr->filter_predicate,
-			       constr->func_index_info, constr->comment, constr->index_status);
+			       constr->func_index_info, constr->comment, constr->index_status, &constr->created_time,
+			       &constr->updated_time);
 
 	  if (error != NO_ERROR)
 	    {
@@ -16944,6 +17028,8 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
   char *query_str = NULL;
   size_t query_str_len = 0;
   int saved_func_index_pos = -1, saved_attr_index_start = -1;
+  bool saved_is_desc = false;
+  TP_DOMAIN *desc_domain = NULL;
   bool free_packing_buff = false;
   bool free_parser = false;
   SM_FUNCTION_INFO *fi_info = NULL;
@@ -17059,11 +17145,13 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 
   saved_func_index_pos = fi_info->col_id;
   saved_attr_index_start = fi_info->attr_index_start;
+  saved_is_desc = (fi_info->fi_domain != NULL && fi_info->fi_domain->is_desc);
   if (constr)
     {
       /* free previous function index info */
       sm_free_function_index_info (fi_info);
       free_and_init (fi_info);
+      constr->func_index_info = NULL;
     }
   else
     {
@@ -17080,6 +17168,22 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
       goto error;
     }
 
+  /* a select list carries no direction, and fi_domain is shared by the domain cache, so change a copy */
+  if (fi_info_ws->fi_domain->is_desc != saved_is_desc)
+    {
+      desc_domain = tp_domain_copy (fi_info_ws->fi_domain, false);
+      if (desc_domain == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (TP_DOMAIN));
+	  sm_free_function_index_info (fi_info_ws);
+	  db_ws_free (fi_info_ws);
+	  goto error;
+	}
+      desc_domain->is_desc = saved_is_desc;
+      fi_info_ws->fi_domain = tp_domain_cache (desc_domain);
+    }
+
   if (constr)
     {
       /* original function index uses WS storage, switch to normal heap storage */
@@ -17088,6 +17192,7 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (SM_FUNCTION_INFO));
+	  sm_free_function_index_info (fi_info_ws);
 	  db_ws_free (fi_info_ws);
 	  goto error;
 	}
@@ -17878,7 +17983,8 @@ do_recreate_saved_indexes (MOP classmop, SM_CONSTRAINT_INFO * index_save_info)
 	{
 	  error = sm_add_constraint (classmop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				     saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				     saved->func_index_info, saved->comment, saved->index_status);
+				     saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				     &saved->updated_time);
 
 	  if (error != NO_ERROR)
 	    {

@@ -576,7 +576,9 @@ valid options:\n\
       --latest-image          when dumping objects, it dumps the latest image of objects in data volumes, not referring to log volumes (ignoring MVCC)\n\
                               It could include uncommitted data and deleted data which is not vacuummed; default: disabled\n\
       --data-format=NUMBER    0: text, 1: binary, 2: binary compressed with LZ4; default: 0\n\
-  -t, --thread-count=COUNT    Number of threads; default: 1 maximum: 127\n\
+      --read-ahead-sectors=NUMBER upper bound of the sectors (64 pages each) the server reads ahead while it reads a table; the server tunes the distance below it; 0: no read-ahead; default: 32 maximum: 32\n\
+      --fetcher-count=COUNT   upper bound of the connections of -t that fetch the rows of a table in parallel; only with -C; 0: no bound; default: 0 maximum: 8\n\
+  -t, --thread-count=COUNT    Number of threads that fetch and convert the rows, shared out for each table by its size and the data format; default: 1 maximum: 127\n\
       --enhanced-estimates    Obtaining the exact number of records in the table to unload; default: disabled\n\
   -v, --verbose               enable verbose status messages; default: disabled\n\
       --use-delimiter         use '"' where an identifier begins and ends; default: don't use\n\
@@ -1163,7 +1165,22 @@ valid options:\n\
   -s, --summary                print summarized information of transaction\n\
       --sort-key=COLUMN_NUMBER column number to be sorted\n\
       --reverse                reverse the sort result\n\
-      --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
+      --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n\
+  -g, --global                 print distributed (2PC) transaction information instead: prepared branches, and\n\
+                               the undelivered decisions of a DBLink coordinator\n
+61 Distributed transaction branches (participant):\n
+62 Tran index        State       Conn       Format id  GTRID         BQUAL         Prepared at          Elapsed(s)  User name        Host name        Program name\n
+63 ---------------------------------------------------------------------------------------------------------------------------------------------------------------\n
+64 %1$4d%2$-12s  %3$-10s  %4$-9s  %5$9s  %6$-12s  %7$-12s  %8$-19s  %9$10s  %10$-15s  %11$-15s  %12$s\n
+65 Distributed transactions in 2PC (coordinator):\n
+66 Tran index        GTRID         BQUAL     User name        Connection URL\n
+67 -----------------------------------------------------------------------------------------------------------------\n
+68 %1$4d%2$-12s  %3$-12d  %4$-8d  %5$-15s  %6$s\n
+69 Undelivered 2PC decisions (coordinator):\n
+70 GTRID         BQUAL     Decision  Status   Queued at            Failures  Last failure at      User name        Connection URL                            Last error\n
+71 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n
+72 %1$-12d  %2$-8d  %3$-8s  %4$-7s  %5$-19s  %6$8d  %7$-19s  %8$-15s  %9$-40s  %10$s\n
+73 There are no distributed transactions\n
 
 $set 51 MSGCAT_UTIL_SET_GEN_TZ
 59 Invalid generation mode supplied.\n
