@@ -9242,6 +9242,72 @@ sbtree_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 }
 
 /*
+ * sbtree_get_min_or_max_key () - the smallest or largest key of an index b-tree (xbtree_get_min_or_max_key ())
+ *
+ * request : BTID, int find_min_key
+ * reply   : int data size, int error; data = the packed key (size 0 when the index has no visible key)
+ */
+void
+sbtree_get_min_or_max_key (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  BTID btid;
+  int find_min_key = 0;
+  int error;
+  DB_VALUE key;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *buffer = NULL;
+  int buffer_length = 0;
+  char *ptr;
+
+  db_make_null (&key);
+
+  ptr = or_unpack_btid (request, &btid);
+  ptr = or_unpack_int (ptr, &find_min_key);
+  assert_release (!BTID_IS_NULL (&btid));
+
+  error = xbtree_get_min_or_max_key (thread_p, &btid, &key, find_min_key);
+  if (error != NO_ERROR)
+    {
+      error = (er_errid () != NO_ERROR) ? er_errid () : error;
+    }
+  else if (!DB_IS_NULL (&key))
+    {
+      buffer_length = or_db_value_size (&key);
+      buffer = (char *) malloc (buffer_length);
+      if (buffer == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) buffer_length);
+	  buffer_length = 0;
+	}
+      else
+	{
+	  (void) or_pack_value (buffer, &key);
+	}
+    }
+  pr_clear_value (&key);
+
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  ptr = or_pack_int (reply, buffer_length);
+  ptr = or_pack_int (ptr, error);
+
+  auto deleter = [buffer]() noexcept
+  {
+    if (buffer != NULL)
+      {
+	free (buffer);
+      }
+  };
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), buffer,
+				     buffer_length, std::move (deleter));
+}
+
+/*
  * sbtree_get_key_type () - Obtains key type from index b-tree.
  *
  * return :
@@ -12492,16 +12558,45 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   /* 1) unpack arguments */
   cubpl::pl_signature sig;
   std::vector < DB_VALUE > args;
-  unpacker.unpack_all (sig, args);
+  int query_timeout = 0;
+  unpacker.unpack_all (sig, args, query_timeout);
 
   std::vector < std::reference_wrapper < DB_VALUE >> ref_args (args.begin (), args.end ());
 
   /* 2) invoke */
   cubpl::executor executor (sig);
+
+  /* The client query timeout bounds the whole CALL. A nested CALL keeps the deadline of the outermost one and gives the
+   * previous value back when it ends. */
+  cubpl::session *session = (executor.get_stack () != nullptr) ? cubpl::get_session () : nullptr;
+  INT64 outer_deadline = 0;
+  bool is_interrupted = false;
+  if (session != nullptr)
+    {
+      outer_deadline = session->get_call_deadline ();
+      if (outer_deadline == 0 && query_timeout != 0)
+	{
+	  session->set_call_deadline (log_get_clock_msec () + MAX (query_timeout, 0));
+	}
+    }
+
   error_code = executor.fetch_args_peek (ref_args);
   if (error_code == NO_ERROR)
     {
       error_code = executor.execute (ret_value);
+    }
+
+  if (session != nullptr)
+    {
+      /* a CALL that failed by the interrupt reports it as itself, not as an error of the procedure */
+      is_interrupted = error_code != NO_ERROR
+		       && (session->is_call_deadline_passed () || session->get_interrupt_id () == ER_INTERRUPTED);
+      if (is_interrupted)
+	{
+	  error_code = ER_INTERRUPTED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	}
+      session->set_call_deadline (outer_deadline);
     }
 
   packing_packer packer;
@@ -12524,7 +12619,8 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 	}
 
       if (error_code !=
-	  ER_SM_INVALID_METHOD_ENV)	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	  ER_SM_INVALID_METHOD_ENV	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	  && !is_interrupted)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	}
@@ -14463,6 +14559,8 @@ void
 stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   char *sql_user_text = NULL;
+  char *new_text = NULL;
+  char *old_text = NULL;
   int tran_index = -1;
   LOG_TDES *tdes_p;
 
@@ -14473,6 +14571,13 @@ stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   assert (tdes_p != NULL);
   if (tdes_p)
     {
+      if (sql_user_text)
+	{
+	  new_text = strdup (sql_user_text);
+	}
+
+      /* tranlist copies the text under TR_TABLE_CS read mode, so swap it in write mode and free the old one after */
+      TR_TABLE_CS_ENTER (thread_p);
       tdes_p->query_start_time = log_get_clock_msec ();
 
       if (tdes_p->tran_start_time == 0)
@@ -14480,9 +14585,14 @@ stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 	  tdes_p->tran_start_time = tdes_p->query_start_time;
 	}
 
-      if (sql_user_text)
+      old_text = tdes_p->ddl_sql_user_text;
+      tdes_p->ddl_sql_user_text = new_text;
+      tdes_p->ddl_start_time = tdes_p->query_start_time;
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (old_text != NULL)
 	{
-	  tdes_p->ddl_sql_user_text = strdup (sql_user_text);
+	  free_and_init (old_text);
 	}
     }
 
@@ -14490,7 +14600,7 @@ stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 }
 
 /*
- * stdes_reset_query_start_info - reset the query start time if the statement is a DDL statement
+ * stdes_reset_query_start_info - reset the query start time and sql text set by stdes_set_query_start_info ()
  *   thread_p(in): the thread pointer
  *   rid(in): the request id
  *   request(in): the request
@@ -14499,6 +14609,7 @@ stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 void
 stdes_reset_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
+  char *old_text = NULL;
   int tran_index = -1;
   LOG_TDES *tdes_p;
 
@@ -14509,10 +14620,16 @@ stdes_reset_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *re
 
   if (tdes_p)
     {
+      TR_TABLE_CS_ENTER (thread_p);
       tdes_p->query_start_time = 0;
-      if (tdes_p->ddl_sql_user_text != NULL)
+      tdes_p->ddl_start_time = 0;
+      old_text = tdes_p->ddl_sql_user_text;
+      tdes_p->ddl_sql_user_text = NULL;
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (old_text != NULL)
 	{
-	  free_and_init (tdes_p->ddl_sql_user_text);
+	  free_and_init (old_text);
 	}
     }
 
