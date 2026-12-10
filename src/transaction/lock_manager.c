@@ -316,6 +316,7 @@ struct lk_WFG_node
   int tran_edge_seq_num;
   bool checked_by_deadlock_detector;
   bool DL_victim;
+  int holder_waits;		/* waits behind this transaction as a lock holder, counted by the last detection */
 };
 
 typedef struct lk_WFG_edge LK_WFG_EDGE;
@@ -1701,6 +1702,7 @@ lock_initialize_deadlock_detection (void)
       lk_Gl.TWFG_node[i].DL_victim = false;
       lk_Gl.TWFG_node[i].checked_by_deadlock_detector = false;
       lk_Gl.TWFG_node[i].thrd_wait_stime = 0;
+      lk_Gl.TWFG_node[i].holder_waits = 0;
     }
 
   lk_Gl.TWFG_edge_storage = (LK_WFG_EDGE *) malloc (SIZEOF_LK_WFG_EDGE * lk_Gl.config.mid_twfg_edge_count);
@@ -6005,6 +6007,11 @@ lock_add_WFG_edge (int from_tran_index, int to_tran_index, int holder_flag, INT6
   if (lk_Gl.TWFG_node[from_tran_index].DL_victim == true || lk_Gl.TWFG_node[to_tran_index].DL_victim == true)
     {
       return NO_ERROR;
+    }
+
+  if (holder_flag)
+    {
+      lk_Gl.TWFG_node[to_tran_index].holder_waits++;
     }
 
   /* increment global edge sequence number */
@@ -11007,6 +11014,17 @@ lock_victimize_first_thread_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapp
 #endif // SERVER_MODE
 }
 
+#if defined (SERVER_MODE)
+//
+// lock_get_holder_waits - the waits behind tran_index as a lock holder that the last deadlock detection counted
+//
+static int
+lock_get_holder_waits (int tran_index)
+{
+  return (tran_index > 0 && tran_index < lk_Gl.config.num_trans) ? lk_Gl.TWFG_node[tran_index].holder_waits : 0;
+}
+#endif // SERVER_MODE
+
 /*
  * lock_detect_local_deadlock - Run the local deadlock detection
  *
@@ -11056,6 +11074,7 @@ lock_detect_local_deadlock (THREAD_ENTRY * thread_p)
       lk_Gl.TWFG_node[i].first_edge = -1;
       lk_Gl.TWFG_node[i].tran_edge_seq_num = 0;
       lk_Gl.TWFG_node[i].checked_by_deadlock_detector = true;
+      lk_Gl.TWFG_node[i].holder_waits = 0;
     }
 
   /* initialize transaction WFG edge table */
@@ -11377,7 +11396,7 @@ final_:
 	    {
 	      /* We must timeout at least one thread, so other clients can execute, otherwise, the server will hang. */
 	      /* A queued request of a transaction may be the one that ends the waits: free a worker of its core first. */
-	      int core = css_get_queued_transaction_request_core ();
+	      int core = css_get_queued_transaction_request_core (lock_get_holder_waits);
 	      bool victimized = false;
 
 	      thread_get_manager ()->map_entries (lock_victimize_first_thread_mapfunc, core, victimized);
