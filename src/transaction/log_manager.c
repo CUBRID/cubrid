@@ -169,6 +169,7 @@ static int rv;
    (((RCVI) == RVBT_MVCC_INCREMENTS_UPD) \
     || ((RCVI) == RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT) \
     || ((RCVI) == RVBT_2PC_UNIQUE_STATS) \
+    || ((RCVI) == RVSP_2PC_SAVED_SPACES) \
     || ((RCVI) == RVBT_NO_LOGGING_INDEX_DURABLE) \
     || ((RCVI) == RVBT_NO_LOGGING_INDEX_COMMITTED) \
     || ((RCVI) == RVBT_REMOVE_UNIQUE_STATS) \
@@ -1606,6 +1607,13 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
        */
       log_Gl.hdr.is_shutdown = false;
       logpb_flush_header (thread_p);
+    }
+
+  /* the transactions recovery restored keep their indices: leave room for the connections */
+  error_code = logtb_keep_free_indices_after_recovery (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
     }
   log_Gl.rcv_phase = LOG_RESTARTED;
 
@@ -5592,6 +5600,8 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
    * statistics for all B-trees and if an error occurs those operations and all operations of current transaction must
    * be rolled back. */
   logtb_complete_mvcc (thread_p, tdes, true);
+  /* after the commit is visible to new snapshots */
+  logtb_move_auth_epoch_on_commit (tdes);
 
   tdes->state = TRAN_UNACTIVE_WILL_COMMIT;
   /* undo_nxlsa is no longer required here and must be reset, in case checkpoint takes a snapshot of this transaction
