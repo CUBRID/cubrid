@@ -269,6 +269,41 @@ heap_oos_publish_reused_in_order (THREAD_ENTRY *thread_p, std::size_t start, cub
   assert (next == inserted.size ());
 }
 
+/*
+ * heap_oos_copy_reused_value () - Read the value of a reused stub into a buffer that pending owns (CBRD-28614)
+ *   return: NO_ERROR or error code
+ *   ref(in): the reused stub, which names a chain of the OOS file of the class the stub was copied in
+ *   pending(in/out): owns the buffer and frees it with the record
+ *   copy(out): the value
+ *
+ * Note: The row's previous version keeps the chain alive. The row is locked, and vacuum reclaims the chain only
+ *	 after that version is gone.
+ */
+static int
+heap_oos_copy_reused_value (THREAD_ENTRY *thread_p, const heap_oos_value_ref &ref, heap_pending_record *pending,
+			    oos_buffer &copy)
+{
+  char *data = (char *) malloc (ref.length ());
+  if (data == nullptr)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, ref.length ());
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  int index = -1;
+  int error = ref.read_into (thread_p, oos_buffer (data, ref.length ()));
+  if (error == NO_ERROR)
+    {
+      error = pending->retain (oos_buffer (data, ref.length ()), index);
+    }
+  if (error != NO_ERROR)
+    {
+      free_and_init (data);
+      return error;
+    }
+  copy = oos_buffer (data, ref.length ());
+  return NO_ERROR;
+}
+
 int
 heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES *record,
 			  heap_pending_record *pending)
@@ -358,22 +393,38 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
 	    {
 	      break;
 	    }
+	  oos_buffer payload;
 	  if (ref.m_kind != heap_oos_value_ref::kind::memory)
 	    {
 	      /* a stub the UPDATE reused names a chain of the OOS file of the class it was copied in */
-	      if (!pending->reuses_stubs_of (*destination))
+	      if (!pending->reuses_stubs ())
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 		  error = ER_GENERIC_ERROR;
 		  break;
 		}
-	      reused.push_back (1);
-	      reused_attrids.push_back (attr.id);
-	      continue;
+	      if (pending->reuses_stubs_of (*destination))
+		{
+		  reused.push_back (1);
+		  reused_attrids.push_back (attr.id);
+		  continue;
+		}
+	      /* The row goes to a class other than the one recorded for its stubs: another partition, or any partition
+	       * when ODKU recorded the partitioned table's root. The chain can be in another OOS file, so copy the
+	       * value and write it to the destination's OOS file (CBRD-28614). */
+	      error = heap_oos_copy_reused_value (thread_p, ref, pending, payload);
+	      if (error != NO_ERROR)
+		{
+		  break;
+		}
+	    }
+	  else
+	    {
+	      payload = oos_buffer (const_cast<char *> (ref.m_value.memory), ref.length ());
 	    }
 	  reused.push_back (0);
 	  reused_attrids.push_back (attr.id);
-	  values.push_back ({ stub, oos_buffer (const_cast<char *> (ref.m_value.memory), ref.length ()), {}, attr.id });
+	  values.push_back ({ stub, payload, {}, attr.id });
 	}
       /* A record whose out-of-row columns are all Internal LOBs retains nothing: skip the OOS file lookup,
        * or the class would get an empty OOS file. */

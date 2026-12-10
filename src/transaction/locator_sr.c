@@ -8497,6 +8497,10 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		  goto error;
 		}
 
+	      /* The stubs of the row's version name chains of the source partition's OOS file, so the move must not
+	       * keep them: finalization keeps a stub only when the destination is the class it was recorded for. */
+	      assert (pending == nullptr || !pending->reuses_stubs_of (real_class_oid));
+
 	      /* An Internal LOB chain must live in the LOB file of the row's own heap (reclaim resolves it from
 	       * there), so re-create the chains in the partition the row is moving into. */
 	      error_code =
@@ -11106,11 +11110,13 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
       old_recdes = &copy_recdes;
 
       /* old_recdes is the row's latest version, locked above, so a stub it holds names a chain no committed version
-       * dropped. Only an MVCC update of a row that stays in this heap copies the stubs of the OOS columns it does
-       * not assign: vacuum, not the update, reclaims a chain a later version drops, once no snapshot can read the
-       * versions sharing it (CBRD-27230). */
-      reuse_oos_stubs = (pruning_type == DB_NOT_PARTITIONED_CLASS
-			 && HEAP_UPDATE_IS_MVCC_OP (!mvcc_is_mvcc_disabled_class (&class_oid), force_update_inplace));
+       * dropped. An MVCC update copies the stubs of the OOS columns it does not assign: vacuum, not the update,
+       * reclaims a chain a later version drops, once no snapshot can read the versions sharing it (CBRD-27230).
+       * A stub names a chain of the OOS file of the row's class. heap_oos_finalize_record () keeps it only when the
+       * row goes to attr_info's class. When pruning puts the row in another class, such as another partition, or
+       * attr_info is a partitioned table's root (ODKU), it writes the value to the destination's OOS file instead
+       * (CBRD-28614). */
+      reuse_oos_stubs = HEAP_UPDATE_IS_MVCC_OP (!mvcc_is_mvcc_disabled_class (&class_oid), force_update_inplace);
 
       [[fallthrough]];
 

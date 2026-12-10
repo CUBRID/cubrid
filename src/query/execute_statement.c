@@ -227,6 +227,7 @@ static void do_clear_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_st
 static PT_NODE *do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 							int *continue_walk);
 static int do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * statement,
 			       const char **savepoint_name, int *row_count_ptr);
 static void init_compile_context (PARSER_CONTEXT * parser);
@@ -3674,6 +3675,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int error = NO_ERROR;
   bool need_stmt_replication = false;
+  bool ddl_start_info_set = false;
   int suppress_repl_error = NO_ERROR;
   LC_FETCH_VERSION_TYPE read_fetch_instance_version;
 
@@ -3720,6 +3722,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      error = NO_ERROR;
 	      goto end;
 	    }
+
+	  tdes_set_query_start_info (statement->sql_user_text);
+	  ddl_start_info_set = true;
 	}
 
       /* for the subset of nodes which represent top level statements, process them. For any other node, return an
@@ -4162,6 +4167,11 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
 end:
+  if (ddl_start_info_set)
+    {
+      tdes_reset_query_start_info ();
+    }
+
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);
   pt_end_rand_execution (parser, outer_rand_execution);
@@ -4487,6 +4497,32 @@ do_check_subquery_cache (PARSER_CONTEXT * parser, PT_NODE * statement)
 int
 do_prepare_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
+  int err, abort_err;
+  unsigned int abort_count = tran_get_client_abort_count ();
+
+  err = do_prepare_statement_internal (parser, statement);
+
+  /* the optimizer takes a failure to read a histogram as no histogram: it may have hidden that the transaction was
+   * aborted during the prepare, by going on or by failing with another error (it asserts on the class it could not
+   * read). Every caller learns of it here, a retry after the XASL left the cache included (CBRD-28653) */
+  abort_err = tran_check_client_abort_since (abort_count);
+  if (abort_err != NO_ERROR)
+    {
+      return abort_err;
+    }
+
+  return err;
+}
+
+/*
+ * do_prepare_statement_internal() - Prepare a given statement for execution
+ *   return: Error code
+ *   parser(in): Parser context
+ *   statement(in): Parse tree of a statement
+ */
+static int
+do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
   int err = NO_ERROR;
 
   init_compile_context (parser);
@@ -4528,7 +4564,7 @@ do_prepare_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 err_exit:
   return ((err == ER_FAILED && (err = er_errid ()) == NO_ERROR) ? ER_GENERIC_ERROR : err);
-}				/* do_prepare_statement() */
+}				/* do_prepare_statement_internal() */
 
 /*
  * do_execute_statement() - Execute a prepared statement
@@ -4547,6 +4583,7 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int err = NO_ERROR;
   bool need_stmt_based_repl = false;
+  bool ddl_start_info_set = false;
   int suppress_repl_error;
   LC_FETCH_VERSION_TYPE read_fetch_instance_version;
 
@@ -4589,6 +4626,9 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  err = NO_ERROR;
 	  goto end;
 	}
+
+      tdes_set_query_start_info (statement->sql_user_text);
+      ddl_start_info_set = true;
     }
 
   /* for the subset of nodes which represent top level statements, process them; for any other node, return an error */
@@ -4938,8 +4978,6 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     }
 
-  tdes_reset_query_start_info (statement);
-
   /* enable data replication log */
   if (need_stmt_based_repl)
     {
@@ -4972,6 +5010,10 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
 end:
+  if (ddl_start_info_set)
+    {
+      tdes_reset_query_start_info ();
+    }
 
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);

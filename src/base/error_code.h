@@ -1848,12 +1848,13 @@
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
 
-#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1433
-#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1434
-#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1435
-#define ER_INTERNAL_LOB_VALUE_GONE                   -1436
+#define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
+#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1434
+#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1435
+#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1436
+#define ER_INTERNAL_LOB_VALUE_GONE                   -1437
 
-#define ER_LAST_ERROR                               -1437
+#define ER_LAST_ERROR                               -1438
 
 /*
  * CAUTION!

@@ -495,6 +495,17 @@ struct oos_repl_lob_chain
   LOG_LSA last_chunk_identity_stamp;	/* that chunk's identity stamp; the head's goes into the stub */
 };
 
+/* the prepared slots of log_2pc_prepare_global_tran (), see NUM_PREPARED_TRANS */
+enum log_2pc_prepared_slot_kind
+{
+  LOG_2PC_NO_PREPARED_SLOT = 0,
+  LOG_2PC_PREPARED_SLOT,	/* one of NUM_PREPARED_TRANS */
+  LOG_2PC_PREPARED_SAME_GLOBAL_SLOT	/* one of NUM_PREPARED_SAME_GLOBAL_TRANS */
+};
+typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
+
+#define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
+
 typedef struct log_tdes LOG_TDES;
 struct log_tdes
 {
@@ -531,6 +542,13 @@ struct log_tdes
 				 * prepared, or when restart restored it in doubt. 0 if it is not prepared. Shown by
 				 * tranlist --global. */
   bool prepare_restored;	/* The prepared state was restored from the log at restart (not prepared in this run) */
+  /* The prepared slot this transaction holds (LOG_2PC_PREPARED_SLOT_KIND) and the global transaction of the XID in
+   * gtrinfo. log_2pc_prepare_global_tran () sets them under TR_TABLE_CS and compares those of other transactions:
+   * gtrinfo cannot be read there, logtb_clear_tdes () frees it without TR_TABLE_CS. logtb_clear_tdes () clears them. */
+  int prepared_slot;
+  int xa_format_id;		/* -1 when gtrinfo holds no XID */
+  int xa_gtrid_length;
+  char xa_gtrid[LOG_2PC_XA_MAX_GTRID_SIZE];
   LOG_2PC_COORDINATOR *coord;	/* Information about the participants of the distributed transactions. Used only if
 				 * this site is the coordinator. Will be NULL if the transaction is a local one, or if
 				 * this site is a participant. */
@@ -611,6 +629,7 @@ struct log_tdes
   bool has_supplemental_log;	/* Checks if supplemental log has been appended within the transaction */
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
+  INT64 ddl_start_time;		/* query_start_time of the DDL, given back when a query run by the DDL ends */
 
 #if defined (SERVER_MODE)
   tx_exec_token exec_token;	/* one request at a time runs the transaction (logtb_exec_begin ()) */
@@ -1152,6 +1171,8 @@ extern int logtb_define_trantable_log_latch (THREAD_ENTRY * thread_p, int num_ex
 extern void logtb_undefine_trantable (THREAD_ENTRY * thread_p);
 extern int logtb_get_number_assigned_tran_indices (void);
 extern int logtb_get_number_of_total_tran_indices (void);
+extern int logtb_keep_free_indices_after_recovery (THREAD_ENTRY * thread_p);
+extern int logtb_rv_keep_free_indices (THREAD_ENTRY * thread_p, int num_free);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern bool logtb_am_i_sole_tran (THREAD_ENTRY * thread_p);
 extern void logtb_i_am_not_sole_tran (THREAD_ENTRY * thread_p);

@@ -1574,12 +1574,13 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
 
-1433 The unload file's LOB charset (%1$s) differs from this database (%2$s); load aborted.
-1434 LOB locator is not authorized for the current user or session.
-1435 The LOB sidecar file is missing, or a reference in the load file is not in it.
-1436 The LOB value this locator refers to no longer exists; fetch the row again.
+1433 Cannot prepare the transaction: %1$d transactions are already prepared and wait for their decision. Raise up max_prepared_transactions parameter.
+1434 The unload file's LOB charset (%1$s) differs from this database (%2$s); load aborted.
+1435 LOB locator is not authorized for the current user or session.
+1436 The LOB sidecar file is missing, or a reference in the load file is not in it.
+1437 The LOB value this locator refers to no longer exists; fetch the row again.
 
-1437 Last Error
+1438 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

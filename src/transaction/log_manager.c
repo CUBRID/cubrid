@@ -1607,6 +1607,13 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
       log_Gl.hdr.is_shutdown = false;
       logpb_flush_header (thread_p);
     }
+
+  /* the transactions recovery restored keep their indices: leave room for the connections */
+  error_code = logtb_keep_free_indices_after_recovery (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
   log_Gl.rcv_phase = LOG_RESTARTED;
 
   LSA_COPY (&log_Gl.rcv_phase_lsa, &log_Gl.hdr.chkpt_lsa);
