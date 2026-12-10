@@ -380,9 +380,9 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_STAT];
   req_p->processing_function = slogpb_dump_stat;
 
+  /* DBA group only: slogtb_get_pack_tran_table () checks it */
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_TRANTB];
   req_p->processing_function = slogtb_get_pack_tran_table;
-  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   /* DBA only: it shows the remote connection (URL, user) of every distributed transaction */
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_GLOBAL_TRAN];
@@ -699,6 +699,7 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_ACL_RELOAD];
   req_p->processing_function = sacl_reload;
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 
   req_p = &net_Requests[NET_SERVER_AU_LOGIN_USER];
   req_p->processing_function = slogin_user;

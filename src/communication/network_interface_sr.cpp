@@ -8885,10 +8885,20 @@ slogtb_get_pack_tran_table (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 
   (void) or_unpack_int (request, &include_query_exec_info);
 
-  error = xlogtb_get_pack_tran_table (thread_p, &buffer, &size, include_query_exec_info);
+  /* csql --sysadm lets a member of the DBA group kill transactions, and ;killtran lists them with this request */
+  if (!logtb_am_i_dba_group_client (thread_p))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "");
+      error = ER_AU_DBA_ONLY;
+    }
+  else
+    {
+      error = xlogtb_get_pack_tran_table (thread_p, &buffer, &size, include_query_exec_info);
+    }
 
   if (error != NO_ERROR)
     {
+      (void) return_error_to_client (thread_p, rid);
       ptr = or_pack_int (reply, 0);
       ptr = or_pack_int (ptr, error);
       css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
@@ -10411,10 +10421,23 @@ ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   char *ptr;
 
   new_path = (char *) malloc (PATH_MAX);
-  ret = xes_posix_create_file (new_path);
+  if (new_path == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) PATH_MAX);
+      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  else
+    {
+      ret = xes_posix_create_file (new_path);
+    }
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* no path follows the reply */
+      if (new_path != NULL)
+	{
+	  free_and_init (new_path);
+	}
     }
   else
     {
@@ -10545,16 +10568,20 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
     }
   else
     {
-      /* bytes past the end of the file, or all of them when the read fails, go out as zeros */
-      memset (buf, 0, count);
       ret = es_posix_check_client_path (path);
       if (ret == NO_ERROR)
 	{
 	  ret = xes_posix_read_file (path, buf, count, offset);
 	}
+      /* bytes past the end of the file, or all of them when the read fails, go out as zeros */
       if (ret < 0)
 	{
+	  memset (buf, 0, count);
 	  (void) return_error_to_client (thread_p, rid);
+	}
+      else if ((size_t) ret < count)
+	{
+	  memset (buf + ret, 0, count - (size_t) ret);
 	}
 
       ptr = or_pack_int64 (reply, (INT64) ret);
