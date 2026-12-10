@@ -559,6 +559,65 @@ namespace test_packing
     }
 
     static int
+    case_align_past_end_writes_nothing ()
+    {
+      /* the unpacker sees 5 bytes: an int, then a bigint whose alignment pads past the end; the bytes after the
+       * end belong to someone else and must not be touched */
+      alignas (8) char raw[16];
+      memset (raw, 0xab, sizeof (raw));
+      OR_PUT_INT (raw, 7);
+      cubpacking::unpacker up (raw, 5);
+      int i = 0;
+      std::int64_t b = 0;
+      up.unpack_int (i);
+      up.unpack_bigint (b);
+      for (size_t k = 5; k < sizeof (raw); k++)
+	{
+	  if ((unsigned char) raw[k] != 0xab)
+	    {
+	      return 1;
+	    }
+	}
+      return up.has_error () ? 0 : 1;
+    }
+
+    static int
+    case_vector_count_huge ()
+    {
+      /* a vector count of 2^40 with no elements behind it */
+      alignas (8) char raw[8];
+      std::int64_t count = ((std::int64_t) 1) << 40;
+      OR_PUT_INT64 (raw, &count);
+      cubpacking::unpacker up (raw, sizeof (raw));
+      std::vector<int> v;
+      up.unpack_all (v);
+      return up.has_error () && v.empty () ? 0 : 1;
+    }
+
+    static int
+    case_buffer_length_negative ()
+    {
+      /* a buffer length the caller sizes its buffer with (record_descriptor::unpack) */
+      alignas (8) char raw[4];
+      OR_PUT_INT (raw, -1);
+      cubpacking::unpacker up (raw, sizeof (raw));
+      int len = 0;
+      up.peek_unpack_buffer_length (len);
+      return up.has_error () && len == 0 ? 0 : 1;
+    }
+
+    static int
+    case_c_string_longer_than_buffer ()
+    {
+      /* a 10-byte string into a 4-byte caller buffer */
+      alignas (8) char raw[12] = {10, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 0};
+      cubpacking::unpacker up (raw, sizeof (raw));
+      char out[4] = {0};
+      up.unpack_c_string (out, sizeof (out));
+      return up.has_error () && out[0] == '\0' ? 0 : 1;
+    }
+
+    static int
     run_case (const char *name, int (*fn) ())
     {
       pid_t pid = fork ();
@@ -594,6 +653,10 @@ namespace test_packing
     failed += malformed::run_case ("short_string_past_end", malformed::case_short_string_past_end);
     failed += malformed::run_case ("error_is_sticky", malformed::case_error_is_sticky);
     failed += malformed::run_case ("int_array_count_over_capacity", malformed::case_int_array_count_over_capacity);
+    failed += malformed::run_case ("align_past_end_writes_nothing", malformed::case_align_past_end_writes_nothing);
+    failed += malformed::run_case ("vector_count_huge", malformed::case_vector_count_huge);
+    failed += malformed::run_case ("buffer_length_negative", malformed::case_buffer_length_negative);
+    failed += malformed::run_case ("c_string_longer_than_buffer", malformed::case_c_string_longer_than_buffer);
     return failed == 0 ? NO_ERROR : ER_FAILED;
   }
 }
