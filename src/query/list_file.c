@@ -6787,13 +6787,16 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
  *   return:
  *   list_ht_no(in)     :
  *   params(in) :
+ *   result_cached(out) : true if a cached result was found
+ *   user_added(out)    : if not NULL, true if this lookup added the transaction to the users of the entry;
+ *                        the caller must then end that use with qfile_end_use_of_list_cache_entry ()
  *
  * Note: Look up the hash table to get the cached result with the parameter
  *       values as the key.
  */
 QFILE_LIST_CACHE_ENTRY *
 qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params,
-			       bool * result_cached)
+			       bool * result_cached, bool * user_added)
 {
   QFILE_LIST_CACHE_ENTRY *lent = NULL;
   QFILE_LIST_CACHE_KEY key;
@@ -6814,6 +6817,10 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 
 
   *result_cached = false;
+  if (user_added != NULL)
+    {
+      *user_added = false;
+    }
 
   if (QFILE_IS_LIST_CACHE_DISABLED)
     {
@@ -6892,6 +6899,10 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 	      num_elements = (int) lent->last_ta_idx;
 	      (void) lsearch (&tran_index, lent->tran_index_array, &num_elements, sizeof (int), qfile_compare_tran_id);
 	      lent->last_ta_idx = num_elements;
+	      if (user_added != NULL)
+		{
+		  *user_added = true;
+		}
 	    }
 #if !defined (NDEBUG)
 	  for (i_idx = 0, num_active_users = 0; i_idx < lent->last_ta_idx; i_idx++)

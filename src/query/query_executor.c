@@ -583,6 +583,7 @@ static void qexec_reset_regu_variable (REGU_VARIABLE * var);
 static void qexec_reset_regu_variable_list (REGU_VARIABLE_LIST list);
 static void qexec_reset_pred_expr (PRED_EXPR * pred);
 static void qexec_clear_xasl_head (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
+static void qexec_end_use_of_subquery_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static int qexec_clear_arith_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ARITH_TYPE * list, bool is_final,
 				   bool for_parallel_aptr);
 static int qexec_clear_regu_var (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, REGU_VARIABLE * regu_var, bool is_final,
@@ -2861,6 +2862,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
   /* clear subquery's result-cache */
   if (xasl->sub_xasl_id)
     {
+      qexec_end_use_of_subquery_result_cache (thread_p, xasl);
       qfile_clear_list_id (xasl->list_id);
     }
 
@@ -3411,6 +3413,7 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
   /* clear subquery's result-cache */
   if (xasl->sub_xasl_id)
     {
+      qexec_end_use_of_subquery_result_cache (thread_p, xasl);
       qfile_clear_list_id (xasl->list_id);
     }
 
@@ -41674,6 +41677,24 @@ qexec_locate_agg_hentry_in_list (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstat
   return (context->part_scan_code == S_ERROR ? ER_FAILED : NO_ERROR);
 }
 
+/*
+ * qexec_end_use_of_subquery_result_cache () - end the use of the result-cache entry that
+ *                                             qexec_execute_subquery_for_result_cache () started
+ *   return: void
+ *   xasl(in): a cached subquery
+ *
+ * Note: called when the XASL is cleared, after the query stopped reading the cached list file.
+ */
+static void
+qexec_end_use_of_subquery_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  if (xasl->sub_list_ent != NULL)
+    {
+      (void) qfile_end_use_of_list_cache_entry (thread_p, xasl->sub_list_ent, false);
+      xasl->sub_list_ent = NULL;
+    }
+}
+
 int
 qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
@@ -41694,6 +41715,7 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
     {
       DB_VALUE_ARRAY params;
       bool cached_result;
+      bool user_added = false;
 
       if (host_var_count > 0)
 	{
@@ -41716,11 +41738,20 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
       params.size = host_var_count;
       params.vals = dbval_p;
 
-      list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, ent, &params, &cached_result);
+      list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, ent, &params, &cached_result, &user_added);
       if (cached_result && list_cache_entry_p)
 	{
 	  list_id = &list_cache_entry_p->list_id;
 	  xasl->sub_cache_ref_count = list_cache_entry_p->ref_count;
+
+	  /* the lookup made this transaction a user of the entry, which keeps the entry and its list file while this
+	   * query reads them. No query entry records the entry, so neither xqmgr_end_query () nor
+	   * qmgr_clear_trans_wakeup () would end that use: remember it here and end it when the XASL is cleared. */
+	  if (user_added)
+	    {
+	      assert (xasl->sub_list_ent == NULL);
+	      xasl->sub_list_ent = list_cache_entry_p;
+	    }
 	}
 
       if (host_var_count > 0)

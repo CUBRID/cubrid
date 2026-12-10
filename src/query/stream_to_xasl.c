@@ -297,6 +297,7 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   xasl->nl_sq_batch = NULL;
   xasl->rtf_list = NULL;
   xasl->px_exchange = NULL;
+  xasl->sub_list_ent = NULL;
   xasl->precomp_parent = NULL;
   xasl->executed_parallelism = 0;
 
@@ -2984,6 +2985,7 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->nl_sq_batch = NULL;
   xasl->rtf_list = NULL;
   xasl->px_exchange = NULL;
+  xasl->sub_list_ent = NULL;
   xasl->executed_parallelism = 0;
   /* asked of every node the block would be made of if this node is its first: a block runs the uncorrelated
    * subqueries of all its nodes before its scans open. A node of a longer join is asked again when the join's first
