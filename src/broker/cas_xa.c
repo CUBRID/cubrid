@@ -172,6 +172,12 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
   for (gtrid = -1, i = 0; i < count; i++)
     {
       err_code = db_get_global_transaction_info (gtrids[i], (void *) &tmp_xid, sizeof (XID));
+      if (err_code == ER_LOG_2PC_UNKNOWN_GTID)
+	{
+	  /* ended after the list was taken: the others are still looked at, and if it had the XID, it is checked
+	   * below as a branch past its decision */
+	  continue;
+	}
       if (err_code < 0)
 	{
 	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
@@ -194,17 +200,26 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
 #endif
 
       err_code = db_2pc_attach_transaction (gtrid);
-      if (err_code < 0)
+      if (err_code == ER_LOG_2PC_UNKNOWN_GTID)
+	{
+	  /* ended after the list was taken, by cubrid killtran for one: it is checked below as a branch past its
+	   * decision, or the coordinator would take the error as delivered and skip the check */
+	  gtrid = -1;
+	}
+      else if (err_code < 0)
 	{
 	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	  NET_BUF_ERR_SET (net_buf);
 	  return FN_KEEP_CONN;
 	}
-
-      ux_end_tran (tran_type, true, true);
-      set_xa_prepare_flag ();
+      else
+	{
+	  ux_end_tran (tran_type, true, true);
+	  set_xa_prepare_flag ();
+	}
     }
-  else
+
+  if (gtrid < 0)
     {
       /* No prepared branch has the XID: the branch is past its decision, and the decision counts as delivered.
        * Unless the DBA ended the branch the other way with cubrid killtran: then it is refused, and the coordinator
