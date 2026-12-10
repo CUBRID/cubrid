@@ -36,8 +36,10 @@
 #include "resource_tracker.hpp"
 #if defined (SERVER_MODE)
 #include "concurrency_slot.hpp"
+#include "server_support.h"
 #endif
 
+#include <chrono>
 #include <cstring>
 #include <sstream>
 
@@ -117,6 +119,7 @@ namespace cubthread
     , lockwait_stime (0)
     , lockwait_msecs (0)
     , lockwait_state (-1)
+    , deferred_wake {}
     , query_entry (NULL)
     , tran_next_wait (NULL)
     , worker_thrd_list (NULL)
@@ -127,6 +130,7 @@ namespace cubthread
     , log_data_length (0)
     , no_logging (false)
     , net_request_index (-1)
+    , exec_token (NULL)
     , vacuum_worker (NULL)
     , sort_stats_active (false)
     , event_stats ()
@@ -139,6 +143,7 @@ namespace cubthread
     , no_supplemental_log (false)
     , trigger_involved (false)
     , serial_restart (false)
+    , serial_repl_apply (NULL)
     , is_cdc_daemon (false)
 #if !defined (NDEBUG)
     , fi_test_array (NULL)
@@ -152,6 +157,7 @@ namespace cubthread
     , m_px_stats (NULL)
     , m_px_orig_thread_entry (NULL)
     , m_uses_px_stats (false)
+    , m_pending_record_scratch ()
     , m_is_private_lru_enabled (false)
     , m_holder_anchor (NULL)
     , uuidv7_last_ms (0)
@@ -170,6 +176,7 @@ namespace cubthread
     , m_csect_tracker (*new cubsync::critical_section_tracker (ENABLE_TRACKERS))
     , m_systdes (NULL)
     , m_lf_tran_index (lockfree::tran::INVALID_INDEX)
+    , m_wait_start_nsecs (0)
   {
     if (pthread_mutex_init (&tran_index_lock, NULL) != 0)
       {
@@ -308,8 +315,16 @@ namespace cubthread
 
     trigger_involved = false;
     serial_restart = false;
+    serial_repl_apply = NULL;
 
     is_cdc_daemon = false;
+
+    assert (!m_pending_record_scratch.in_use);
+    free_and_init (m_pending_record_scratch.record_buf);
+    m_pending_record_scratch.record_cap = 0;
+    free_and_init (m_pending_record_scratch.payload_buf);
+    m_pending_record_scratch.payload_cap = 0;
+    m_pending_record_scratch.in_use = false;
 
     end_resource_tracks ();
 
@@ -482,6 +497,46 @@ namespace cubthread
     return m_lf_tran_index;
   }
 
+  static std::int64_t
+  steady_clock_nsecs (void)
+  {
+    std::chrono::steady_clock::duration now = std::chrono::steady_clock::now ().time_since_epoch ();
+
+    return (std::int64_t) std::chrono::duration_cast<std::chrono::nanoseconds> (now).count ();
+  }
+
+  void
+  entry::start_wait_clock (void)
+  {
+    m_wait_start_nsecs.store (steady_clock_nsecs (), std::memory_order_relaxed);
+  }
+
+  void
+  entry::stop_wait_clock (void)
+  {
+    m_wait_start_nsecs.store (0, std::memory_order_relaxed);
+  }
+
+  std::int64_t
+  entry::get_wait_elapsed_msecs (void) const
+  {
+    std::int64_t start_nsecs = m_wait_start_nsecs.load (std::memory_order_relaxed);
+    std::int64_t now_nsecs;
+
+    if (start_nsecs == 0)
+      {
+	return -1;
+      }
+
+    now_nsecs = steady_clock_nsecs ();
+    if (now_nsecs < start_nsecs)
+      {
+	// steady clock does not go back; guard anyway against a negative elapsed time
+	return 0;
+      }
+    return (now_nsecs - start_nsecs) / 1000000;
+  }
+
 #if defined (SERVER_MODE)
   void
   entry::start_waiting ()
@@ -616,6 +671,7 @@ thread_prepare_suspension (cubthread::entry *thread_p, cubthread::entry::status 
   assert (thread_p->m_status == cubthread::entry::status::TS_RUN
 	  || thread_p->m_status == cubthread::entry::status::TS_CHECK);
   status = thread_p->m_status;
+  thread_p->start_wait_clock ();
   thread_p->m_status = cubthread::entry::status::TS_WAIT;
   thread_p->resume_status = suspended_reason;
 
@@ -626,6 +682,12 @@ thread_prepare_suspension (cubthread::entry *thread_p, cubthread::entry::status 
       switch (suspended_reason)
 	{
 	case THREAD_CSS_QUEUE_SUSPENDED:
+	  // the log writer keeps its slot: it can wait here holding LOG_CS or with the log flush waiting for it, and
+	  // reacquiring a slot behind the request threads that wait for either would deadlock
+	  if (thread_p->conn_entry != nullptr && thread_p->conn_entry->stop_phase == THREAD_STOP_LOGWR)
+	    {
+	      break;
+	    }
 	  // this entry belongs to an elastic worker pool
 	  holder = static_cast<void *> (thread_p->m_slot->get_holder_pool ());
 	  assert (holder);
@@ -745,6 +807,56 @@ thread_prepare_resumption (cubthread::entry *thread_p, cubthread::entry::status 
 #endif
 
   thread_p->m_status = status;
+  thread_p->stop_wait_clock ();
+}
+
+/*
+ * thread_is_resumed_status () - is the status one a waker gives after deciding for the waiting thread (the resource
+ *                               was handed over, or for some waits the thread was told to retry)
+ *   return: true for *_RESUMED, false for *_SUSPENDED, NONE, INTERRUPT and SHUTDOWN
+ *   status(in):
+ */
+static bool
+thread_is_resumed_status (thread_resume_suspend_status status)
+{
+  switch (status)
+    {
+    case THREAD_PGBUF_RESUMED:
+    case THREAD_JOB_QUEUE_RESUMED:
+    case THREAD_CSECT_READER_RESUMED:
+    case THREAD_CSECT_WRITER_RESUMED:
+    case THREAD_CSECT_PROMOTER_RESUMED:
+    case THREAD_CSS_QUEUE_RESUMED:
+    case THREAD_HEAP_CLSREPR_RESUMED:
+    case THREAD_LOCK_RESUMED:
+    case THREAD_LOGWR_RESUMED:
+    case THREAD_ALLOC_BCB_RESUMED:
+    case THREAD_DWB_QUEUE_RESUMED:
+    case THREAD_CONCURRENCY_SLOT_RESUMED:
+      return true;
+
+    case THREAD_RESUME_NONE:
+    case THREAD_RESUME_DUE_TO_INTERRUPT:
+    case THREAD_RESUME_DUE_TO_SHUTDOWN:
+    case THREAD_PGBUF_SUSPENDED:
+    case THREAD_JOB_QUEUE_SUSPENDED:
+    case THREAD_CSECT_READER_SUSPENDED:
+    case THREAD_CSECT_WRITER_SUSPENDED:
+    case THREAD_CSECT_PROMOTER_SUSPENDED:
+    case THREAD_CSS_QUEUE_SUSPENDED:
+    case THREAD_HEAP_CLSREPR_SUSPENDED:
+    case THREAD_LOCK_SUSPENDED:
+    case THREAD_LOGWR_SUSPENDED:
+    case THREAD_ALLOC_BCB_SUSPENDED:
+    case THREAD_DWB_QUEUE_SUSPENDED:
+    case THREAD_SLEEP_FUNC_SUSPENDED:
+    case THREAD_CONCURRENCY_SLOT_SUSPENDED:
+      return false;
+    }
+
+  /* not a valid status; with no default label, -Wswitch reports a status missing from the cases above */
+  assert (false);
+  return false;
 }
 
 /*
@@ -759,6 +871,21 @@ thread_wakeup_internal (cubthread::entry *thread_p, thread_resume_suspend_status
   if (had_mutex == false)
     {
       thread_lock_entry (thread_p);
+    }
+
+  if ((resume_reason == THREAD_RESUME_DUE_TO_INTERRUPT || resume_reason == THREAD_RESUME_DUE_TO_SHUTDOWN)
+      && thread_is_resumed_status (thread_p->resume_status))
+    {
+      /* The status may hold a decision a waker made for the thread (a resource handed over, or a retry) that the
+       * thread has not read yet. Overwriting it would make the thread believe it got nothing and leave the resource
+       * without an owner. The interrupt is not lost: the sender also records it in the transaction table (and sends
+       * it again, see thread_wakeup ()), and the thread sees it at its next interrupt check or its next wait. No code
+       * sends SHUTDOWN now; it is a stop reason like INTERRUPT and kept the same. */
+      if (had_mutex == false)
+	{
+	  thread_unlock_entry (thread_p);
+	}
+      return;
     }
 
   pthread_cond_signal (&thread_p->wakeup_cond);
@@ -806,6 +933,12 @@ thread_check_suspend_reason_and_wakeup_internal (cubthread::entry *thread_p,
  *   return:
  *   thread_p(in/out):
  *   resume_reason:
+ *
+ *   Note: an INTERRUPT or SHUTDOWN does not replace a *_RESUMED status the thread has not read yet (see
+ *         thread_wakeup_internal). A sender of INTERRUPT must therefore also record it in the transaction table
+ *         (logtb_set_tran_index_interrupt). A sender that may find such a status must also send it again until the
+ *         thread acts on it, as css_stop_non_log_writer () and lock_suspend () do; a sender that wakes only a
+ *         *_SUSPENDED thread (net_server_wakeup_workers ()) sends once.
  */
 void
 thread_wakeup (cubthread::entry *thread_p, thread_resume_suspend_status resume_reason)
@@ -825,6 +958,12 @@ thread_check_suspend_reason_and_wakeup (cubthread::entry *thread_p, thread_resum
  *   return:
  *   thread_p(in/out):
  *   resume_reason:
+ *
+ *   Note: an INTERRUPT or SHUTDOWN does not replace a *_RESUMED status the thread has not read yet (see
+ *         thread_wakeup_internal). A sender of INTERRUPT must therefore also record it in the transaction table
+ *         (logtb_set_tran_index_interrupt). A sender that may find such a status must also send it again until the
+ *         thread acts on it, as css_stop_non_log_writer () and lock_suspend () do; a sender that wakes only a
+ *         *_SUSPENDED thread (net_server_wakeup_workers ()) sends once.
  */
 void
 thread_wakeup_already_had_mutex (cubthread::entry *thread_p, thread_resume_suspend_status resume_reason)
@@ -854,6 +993,7 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
 
   pthread_mutex_lock (&thread_p->th_entry_lock);
 
+  thread_p->start_wait_clock ();
   thread_p->m_status = cubthread::entry::status::TS_WAIT;
   thread_p->resume_status = suspended_reason;
 
@@ -881,12 +1021,57 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
   pthread_mutex_lock (&thread_p->th_entry_lock);
 
   thread_p->m_status = old_status;
+  thread_p->stop_wait_clock ();
 
   pthread_mutex_unlock (&thread_p->th_entry_lock);
 
   assert (error == NO_ERROR || error == ER_CSS_PTHREAD_COND_TIMEDOUT);
 
   return error;
+}
+
+/*
+ * thread_slot_wait_begin (), thread_slot_wait_end () - around a wait on another module's condition variable: the
+ *   concurrency slot is left to the slot daemon as in a lock wait, and taken back after
+ *
+ * Note: the daemon takes slots only from TS_WAIT entries, under the entry lock, so m_slot is read under it too.
+ */
+void
+thread_slot_wait_begin (cubthread::entry *thread_p, cubthread::entry::status &status, void *&holder)
+{
+  holder = nullptr;
+  thread_p->lock ();
+  status = thread_p->m_status;
+  thread_p->m_status = cubthread::entry::status::TS_WAIT;
+#if defined (SERVER_MODE)
+  if (thread_p->m_slot)
+    {
+      holder = static_cast<void *> (thread_p->m_slot->get_holder_pool ());
+      thread_p->start_waiting ();
+    }
+#endif
+  thread_p->unlock ();
+}
+
+void
+thread_slot_wait_end (cubthread::entry *thread_p, cubthread::entry::status status, void *holder)
+{
+  thread_p->lock ();
+#if defined (SERVER_MODE)
+  if (holder != nullptr)
+    {
+      if (thread_p->m_slot)
+	{
+	  thread_p->stop_waiting ();
+	}
+      else
+	{
+	  static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
+	}
+    }
+#endif
+  thread_p->m_status = status;
+  thread_p->unlock ();
 }
 
 /*

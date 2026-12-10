@@ -260,18 +260,20 @@ dblink_2pc_end_tran (THREAD_ENTRY * thread_p, int gtrid, int num_particps, bool 
 
 #if defined(SERVER_MODE)
       /* SERVER_MODE: dblink_2pc_daemon_init() runs before log_recovery() and
-       * dblink_2pc_daemon_recovery_with_thread() scans _db_global_tran right after
-       * log_2pc_recovery() completes, so any participant that fails here will be
+       * boot_restart_server() calls dblink_2pc_daemon_recovery_with_thread() to scan
+       * _db_global_tran once the server has restarted, so any participant that fails here will be
        * picked up and retried by the daemon.  Blocking the recovery thread on a
        * single gateway failure is not acceptable. */
-      (void) dblink_2pc_send_decision_one_participant (gtrid, &dblink[i], is_commit);
+      (void) dblink_2pc_send_decision_one_participant (gtrid, &dblink[i], is_commit, NULL, 0);
 #else
       /* SA_MODE: no daemon, and dblink_2pc_daemon_recovery_with_thread() is
-       * SERVER_MODE-only, so there is no automatic retry after this call.
-       * TODO: add an SA_MODE _db_global_tran scan in log_recovery() (mirroring
+       * SERVER_MODE-only, so nothing retries this call inside the SA process.  A row
+       * left in _db_global_tran is replayed by the next cub_server start, but an
+       * SA-only database may never get one, so keep delivering here.
+       * TODO: add an SA_MODE _db_global_tran scan (mirroring
        * dblink_2pc_daemon_recovery_with_thread) so this path can also be
        * fire-and-forget instead of blocking indefinitely on a downed participant. */
-      while (dblink_2pc_send_decision_one_participant (gtrid, &dblink[i], is_commit) != NO_ERROR)
+      while (dblink_2pc_send_decision_one_participant (gtrid, &dblink[i], is_commit, NULL, 0) != NO_ERROR)
 	{
 	  thread_sleep (1000);	/* wait 1 second before retrying */
 	}
@@ -305,7 +307,8 @@ dblink_2pc_dump_participants (FILE * fp, int block_length, void *block_particps_
  *   Returns NO_ERROR on success, ER_* on failure.
  */
 int
-dblink_2pc_send_decision_one_participant (int gtrid, DBLINK_CONN_INFO * participant, bool is_commit)
+dblink_2pc_send_decision_one_participant (int gtrid, DBLINK_CONN_INFO * participant, bool is_commit, char *fail_msg,
+					  int fail_msg_size)
 {
   int err, bqual, conn_handle, len;
   XID xid;
@@ -320,6 +323,11 @@ dblink_2pc_send_decision_one_participant (int gtrid, DBLINK_CONN_INFO * particip
   char *password = participant->password;
 
   bqual = participant->conn_handle;
+
+  if (fail_msg != NULL && fail_msg_size > 0)
+    {
+      fail_msg[0] = '\0';
+    }
 
   if (conn_url == NULL || user_name == NULL || password == NULL)
     {
@@ -350,12 +358,21 @@ dblink_2pc_send_decision_one_participant (int gtrid, DBLINK_CONN_INFO * particip
   if (len < 0 || len >= (int) sizeof (conn_url_gateway))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "connection url too long");
+      if (fail_msg != NULL && fail_msg_size > 0)
+	{
+	  snprintf (fail_msg, fail_msg_size, "connection url too long");
+	}
       return ER_DBLINK;
     }
 
   conn_handle = cci_connect_with_url_ex (conn_url_gateway, user_name, password, &err_buf);
   if (conn_handle < 0)
     {
+      if (fail_msg != NULL && fail_msg_size > 0)
+	{
+	  snprintf (fail_msg, fail_msg_size, "connect failed: %s",
+		    dblink_2pc_tran_err_msg (&err_buf, tran_err_msg, sizeof (tran_err_msg)));
+	}
       return ER_DBLINK;
     }
 
@@ -415,6 +432,10 @@ dblink_2pc_send_decision_one_participant (int gtrid, DBLINK_CONN_INFO * particip
    * make this error read "DBLINK: " with nothing after it. */
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1,
 	  dblink_2pc_tran_err_msg (&err_buf, tran_err_msg, sizeof (tran_err_msg)));
+  if (fail_msg != NULL && fail_msg_size > 0)
+    {
+      snprintf (fail_msg, fail_msg_size, "%s", dblink_2pc_tran_err_msg (&err_buf, tran_err_msg, sizeof (tran_err_msg)));
+    }
 
   return ER_DBLINK;
 }

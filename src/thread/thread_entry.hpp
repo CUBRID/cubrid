@@ -28,6 +28,7 @@
 #endif // not SERVER_MODE and not SA_MODE
 
 #include "error_context.hpp"
+#include "lock_deferred_wake.hpp"
 #include "lockfree_transaction_def.hpp"
 #include "log_lsa.hpp"      // for LOG_LSA (oos_published_ref)
 #include "porting.h"        // for pthread_mutex_t, drand48_data
@@ -35,6 +36,7 @@
 
 #include <memory>
 #include <atomic>
+#include <cstdint>
 #include <thread>
 
 #include <cassert>
@@ -58,12 +60,16 @@ struct fi_test_item;
 class log_system_tdes;
 // from log_compress.h
 struct log_zip;
+// from transaction_exec_token.hpp
+class tx_exec_token;
 // from vacuum.h
 struct vacuum_worker;
 // from xasl_unpack_info.hpp
 struct xasl_unpack_info;
 // from page_buffer.h
 struct pgbuf_holder_anchor;
+
+struct serial_repl_apply;
 
 // forward resource trackers
 namespace cubbase
@@ -158,6 +164,9 @@ enum thread_type
   TT_NONE
 };
 
+// a new value must also be classified in thread_is_resumed_status () and thread_resume_status_to_string ()
+// (thread_entry.cpp), in the client interrupt switch of network_sr.c and in the status table of the thread wakeup
+// unit test
 enum thread_resume_suspend_status
 {
   THREAD_RESUME_NONE = 0,
@@ -289,6 +298,7 @@ namespace cubthread
       INT64 lockwait_stime;		/* time in milliseconds */
       int lockwait_msecs;		/* time in milliseconds */
       int lockwait_state;
+      lk_thread_deferred_wake deferred_wake;
       void *query_entry;
       entry *tran_next_wait;
       entry *worker_thrd_list;	/* worker thread on job queue */
@@ -302,6 +312,7 @@ namespace cubthread
       bool no_logging;
 
       int net_request_index;	/* request index of net server functions */
+      tx_exec_token *exec_token;	/* the execution token this request took (logtb_exec_begin ()) */
 
       struct vacuum_worker *vacuum_worker;	/* Vacuum worker info */
 
@@ -323,6 +334,7 @@ namespace cubthread
       bool no_supplemental_log;
       bool trigger_involved;
       bool serial_restart;	/* the object being forced restarts a serial; see LC_FLAG_SERIAL_RESTART */
+      struct serial_repl_apply *serial_repl_apply;	/* the log applier's _db_serial row image being forced, or NULL */
       bool is_cdc_daemon;
 
       /* support multi-process unloaddb
@@ -366,6 +378,18 @@ namespace cubthread
 	bool reused = false;
       };
       std::vector<oos_published_ref> oos_oids;
+
+      /* Reusable per-thread scratch buffers leased by a single scoped heap_pending_record on server
+       * INSERT/UPDATE paths. Nested callers (e.g., FK cascade) see in_use == true and fall back cleanly. */
+      struct pending_record_scratch
+      {
+	char *record_buf = nullptr;
+	std::size_t record_cap = 0;
+	char *payload_buf = nullptr;
+	std::size_t payload_cap = 0;
+	bool in_use = false;
+      };
+      pending_record_scratch m_pending_record_scratch;
 
 
       bool m_is_private_lru_enabled;
@@ -438,6 +462,12 @@ namespace cubthread
       void stop_waiting ();
 #endif
 
+      // the clock of the current suspension, shown by SHOW THREADS as Wait_elapsed_msecs. the owner thread starts
+      // it when it enters a wait and stops it before it resumes; other threads only read it.
+      void start_wait_clock (void);
+      void stop_wait_clock (void);
+      std::int64_t get_wait_elapsed_msecs (void) const;	// -1 when no wait clock is running
+
     private:
       void clear_resources (void);
 
@@ -456,6 +486,8 @@ namespace cubthread
       log_system_tdes *m_systdes;
 
       lockfree::tran::index m_lf_tran_index;
+
+      std::atomic<std::int64_t> m_wait_start_nsecs;	// steady clock time the current wait started, 0 if none
   };
 
 } // namespace cubthread
@@ -582,6 +614,13 @@ thread_get_main_thread (cubthread::entry *thread_p)
   return thread_p;
 }
 
+/* a parallel query pool thread running a task for another thread; a leader marks itself, which is not one */
+inline bool
+thread_is_px_worker (const cubthread::entry *thread_p)
+{
+  return thread_p->m_px_orig_thread_entry != nullptr && thread_p->m_px_orig_thread_entry != thread_p;
+}
+
 inline void
 thread_lock_entry (cubthread::entry *thread_p)
 {
@@ -603,6 +642,8 @@ void thread_check_suspend_reason_and_wakeup (cubthread::entry *thread_p, thread_
 void thread_wakeup_already_had_mutex (cubthread::entry *p, thread_resume_suspend_status resume_reason);
 int thread_suspend_with_other_mutex (cubthread::entry *p, pthread_mutex_t *mutexp, int timeout, struct timespec *to,
 				     thread_resume_suspend_status suspended_reason);
+void thread_slot_wait_begin (cubthread::entry *p, cubthread::entry::status &status, void *&holder);
+void thread_slot_wait_end (cubthread::entry *p, cubthread::entry::status status, void *holder);
 
 const char *thread_type_to_string (thread_type type);
 const char *thread_status_to_string (cubthread::entry::status status);

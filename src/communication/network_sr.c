@@ -379,6 +379,11 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_TRANTB];
   req_p->processing_function = slogtb_get_pack_tran_table;
 
+  /* DBA only: it shows the remote connection (URL, user) of every distributed transaction */
+  req_p = &net_Requests[NET_SERVER_LOG_GETPACK_GLOBAL_TRAN];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
+  req_p->processing_function = slog_2pc_get_pack_global_tran_info;
+
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_TRANTB];
   req_p->processing_function = slogtb_dump_trantable;
 
@@ -433,6 +438,10 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BTREE_GET_KEY_TYPE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sbtree_get_key_type;
+
+  req_p = &net_Requests[NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sbtree_get_min_or_max_key;
 
   req_p = &net_Requests[NET_SERVER_BTREE_COMPACT_OVERFLOW];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
@@ -490,6 +499,10 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_SHA1_PLANS];
   req_p->processing_function = sqmgr_drop_query_plans_by_sha1;
+
+  req_p = &net_Requests[NET_SERVER_QM_QUERY_GET_STMT_INFO];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sqmgr_get_xasl_stmt_info;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_CLONES];
   req_p->processing_function = sqmgr_drop_query_clones;
@@ -690,6 +703,12 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_GET_MVCC_SNAPSHOT];
   req_p->processing_function = slogtb_get_mvcc_snapshot;
 
+  req_p = &net_Requests[NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT];
+  req_p->processing_function = slogtb_export_mvcc_snapshot;
+
+  req_p = &net_Requests[NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT];
+  req_p->processing_function = slogtb_import_mvcc_snapshot;
+
   req_p = &net_Requests[NET_SERVER_LOCK_RR];
   req_p->processing_function = stran_lock_rep_read;
 
@@ -846,6 +865,30 @@ net_server_init (void)
 }
 
 /*
+ * net_server_request_runs_alongside () - whether a client sends the request while another request of it runs: it
+ *   takes no execution token, or it would wait for the request it is to stop
+ */
+static bool
+net_server_request_runs_alongside (int request)
+{
+  if (net_request_is_no_reply (request))
+    {
+      return true;
+    }
+
+  switch (request)
+    {
+    case NET_SERVER_TM_WAIT_SERVER_ACTIVE_TRANS:	/* db_shutdown () from a signal or atexit handler */
+    case NET_SERVER_PING:
+    case NET_SERVER_PING_WITH_HANDSHAKE:
+    case NET_SERVER_SHUTDOWN:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
  * net_server_request () - The main server request dispatch handler
  *   return: error status
  *   thrd(in): this thread handle
@@ -871,6 +914,12 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
     {
       /* have nothing to do because the client has gone */
       goto end;
+    }
+
+  /* before any error path: return_error_to_client () may abort the transaction */
+  if (!net_server_request_runs_alongside (request))
+    {
+      logtb_exec_begin (thread_p);
     }
 
   if (buffer == NULL && size > 0)
@@ -991,6 +1040,8 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
     }
 
 end:
+  logtb_exec_end (thread_p);
+
   if (buffer != NULL && size > 0)
     {
       thread_p->release_packet (buffer);

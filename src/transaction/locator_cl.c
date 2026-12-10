@@ -2737,7 +2737,7 @@ locator_fun_get_all_mops (MOP class_mop, DB_FETCH_MODE purpose, int (*fun) (MOBJ
        */
       error_code =
 	locator_fetch_all (hfid, &lock, fetch_version_type, class_oid, &nobjects, &nfetched, &last_oid,
-			   &fetch_area, 1, -1, -1);
+			   &fetch_area, 1, -1, -1, 0);
       if (error_code != NO_ERROR)
 	{
 	  /* There was a failure. Was the transaction aborted ? */
@@ -3115,6 +3115,18 @@ locator_find_class_by_name (const char *classname, LOCK lock, MOP * class_mop)
     }
 
   return found;
+}
+
+/*
+ * locator_is_locked_class () - whether this transaction holds a lock on a class of the given user-specified name that
+ *   it has not dropped: no other client can drop or rename the class until the transaction ends
+ */
+bool
+locator_is_locked_class (const char *classname)
+{
+  MOP class_mop = ws_find_class (classname);
+
+  return class_mop != NULL && ws_get_lock (class_mop) != NULL_LOCK && !WS_IS_DELETED (class_mop);
 }
 
 /*
@@ -6812,6 +6824,12 @@ locator_can_skip_fetch_from_server (MOP mop, LOCK * lock, LC_FETCH_VERSION_TYPE 
 
   if (class_mop != NULL && class_mop != sm_Root_class_mop && *lock == NULL_LOCK)
     {
+      if (fetch_version_type == LC_FETCH_CATALOG_VERSION)
+	{
+	  /* the row may have been committed again since this snapshot fetched it; the CHN sent with the request
+	   * spares the body when it has not */
+	  return false;
+	}
       /* Go to server only if required lock is at least shared lock. */
       return ws_is_mop_fetched_with_current_snapshot (mop);
     }
@@ -7043,7 +7061,14 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
 	}
 
       /* includes leading and trailing alignment */
-      required_length = repl_obj->packed_pkey_value_length + MAX_ALIGNMENT + INT_ALIGNMENT;
+      if (repl_obj->rk_metadata_length > INT_MAX - repl_obj->packed_pkey_value_length - 3 * (int) MAX_ALIGNMENT)
+	{
+	  ws_free_repl_obj (repl_obj);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "Replication-key payload is too large.");
+	  return ER_HA_GENERIC_ERROR;
+	}
+      required_length = repl_obj->packed_pkey_value_length + repl_obj->rk_metadata_length
+	+ 2 * OR_INT_SIZE + MAX_ALIGNMENT + INT_ALIGNMENT;
       if (repl_obj->packed_prior_value != NULL)
 	{
 	  required_length += repl_obj->packed_prior_value_length + MAX_ALIGNMENT + INT_ALIGNMENT;
@@ -7099,6 +7124,8 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
       /* put packed key_value first */
       obj_start_p = ptr = mflush->recdes.data;
 
+      ptr = or_pack_int (ptr, repl_obj->packed_pkey_value_length);
+      ptr = or_pack_int (ptr, repl_obj->rk_metadata_length);
       ptr = PTR_ALIGN (ptr, MAX_ALIGNMENT);	/* 8 bytes alignment. see or_pack_mem_value */
 
       memcpy (ptr, repl_obj->packed_pkey_value, repl_obj->packed_pkey_value_length);
@@ -7106,7 +7133,10 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
 
       ptr = PTR_ALIGN (ptr, INT_ALIGNMENT);	/* for int alignment. see or_pack_mem_value */
 
-      /* the value a _db_serial write-back replaced follows the key, in the same form */
+      memcpy (ptr, repl_obj->rk_metadata, repl_obj->rk_metadata_length);
+      ptr += repl_obj->rk_metadata_length;
+
+      /* the value a _db_serial write-back replaced follows the RK digest, in the same form as the key */
       if (repl_obj->packed_prior_value != NULL)
 	{
 	  ptr = PTR_ALIGN (ptr, MAX_ALIGNMENT);
@@ -7141,6 +7171,10 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
       if (repl_obj->packed_prior_value != NULL)
 	{
 	  LC_ONEOBJ_SET_HAS_PRIOR_VALUE (mflush->obj);
+	}
+      if (repl_obj->serial_issue)
+	{
+	  LC_ONEOBJ_SET_SERIAL_ISSUE (mflush->obj);
 	}
 
       COPY_OID (&mflush->obj->class_oid, &repl_obj->class_oid);

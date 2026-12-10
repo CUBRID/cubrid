@@ -36,12 +36,15 @@ namespace
 // Only the selected helper call can fail an allocation. No resource exhaustion or worker thread is needed.
   thread_local int fail_allocation = 0;
   thread_local bool allocation_failed = false;
+  thread_local int allocation_count = 0;
 
+  template <std::size_t N>
   void
-  make_record (char (&bytes)[256], int count, RECDES &record)
+  make_record (char (&bytes)[N], int count, RECDES &record)
   {
     const int header_size = OR_MVCC_REP_SIZE + OR_CHN_SIZE;
     const int vot_bytes = (count + 1) * OR_INT_SIZE;
+    assert ((std::size_t) (header_size + vot_bytes + count * OR_OOS_INLINE_SIZE) <= N);
     std::memset (bytes, 0, sizeof (bytes));
     OR_PUT_INT (bytes + OR_REP_OFFSET,
 		(OR_RECORD_FLAG_HAS_OOS << OR_RECORD_FLAG_SHIFT_BITS) | OR_OFFSET_SIZE_4BYTE);
@@ -98,6 +101,7 @@ namespace
 void *
 operator new (std::size_t size)
 {
+  ++allocation_count;
   if (fail_allocation > 0 && --fail_allocation == 0)
     {
       allocation_failed = true;
@@ -203,11 +207,11 @@ TEST (OosReferenceErrors, VacuumReturnsOomBeforeRecordingReclaimIntent)
 
 TEST (OosReferenceErrors, EagerCleanupReturnsOldRecordOom)
 {
-  alignas (MAX_ALIGNMENT) char bytes[256];
+  alignas (MAX_ALIGNMENT) char bytes[512];
   RECDES record;
-  make_record (bytes, 1, record);
+  make_record (bytes, 9, record);
   HEAP_OPERATION_CONTEXT context = {};
-  // Failure precedes OOS file lookup and deletion, so no thread or database is needed.
+  // Failure precedes recording the reclaim intent, so no thread or database is needed.
   expect_allocation_error (1, [&]
   {
     return heap_oos_delete_unreferenced (nullptr, &context, &record, nullptr, "reference error test");
@@ -217,21 +221,55 @@ TEST (OosReferenceErrors, EagerCleanupReturnsOldRecordOom)
 TEST (OosReferenceErrors, EagerCleanupReturnsNewRecordOom)
 {
   alignas (MAX_ALIGNMENT) char old_bytes[256];
-  alignas (MAX_ALIGNMENT) char new_bytes[256];
+  alignas (MAX_ALIGNMENT) char new_bytes[512];
   RECDES old_record, new_record;
   make_record (old_bytes, 1, old_record);
-  make_record (new_bytes, 1, new_record);
+  make_record (new_bytes, 9, new_record);
   // Keep the old record's debug text within std::string's inline capacity.
   OID old_oid = {};
-  old_oid.volid = 1;
+  old_oid.volid = 123;
   old_oid.pageid = 1;
-  old_oid.slotid = 1;
+  old_oid.slotid = 123;
   OR_PUT_OID (old_bytes + OR_MVCC_REP_SIZE + OR_CHN_SIZE + 2 * OR_INT_SIZE, &old_oid);
   HEAP_OPERATION_CONTEXT context = {};
-  expect_allocation_error (2, [&]
+  expect_allocation_error (1, [&]
   {
     return heap_oos_delete_unreferenced (nullptr, &context, &old_record, &new_record, "reference error test");
   });
+}
+
+TEST (OosReferenceErrors, InlineReferencesUseZeroHeapAllocations)
+{
+  alignas (MAX_ALIGNMENT) char bytes[256];
+  RECDES record;
+  make_record (bytes, 1, record);
+  OID small_oid = {};
+  small_oid.volid = 123;
+  small_oid.pageid = 1;
+  small_oid.slotid = 123;
+  OR_PUT_OID (bytes + OR_MVCC_REP_SIZE + OR_CHN_SIZE + 2 * OR_INT_SIZE, &small_oid);
+
+  OOS_REF_SMALL_VECTOR refs;
+  HEAP_OPERATION_CONTEXT context = {};
+  allocation_count = 0;
+  ASSERT_EQ (heap_recdes_get_oos_refs (&record, refs), NO_ERROR);
+  ASSERT_EQ (heap_oos_delete_unreferenced (nullptr, &context, &record, &record, "inline check"), NO_ERROR);
+  ASSERT_EQ (heap_oos_log_update_drop (nullptr, &context, &record, &record), NO_ERROR);
+  EXPECT_EQ (allocation_count, 0);
+  EXPECT_EQ (refs.size (), 1u);
+
+#if defined (NDEBUG)
+  alignas (MAX_ALIGNMENT) char eight_bytes[512];
+  RECDES eight_record;
+  make_record (eight_bytes, 8, eight_record);
+  allocation_count = 0;
+  ASSERT_EQ (heap_recdes_get_oos_refs (&eight_record, refs), NO_ERROR);
+  ASSERT_EQ (heap_oos_delete_unreferenced (nullptr, &context, &eight_record, &eight_record, "inline 8 check"),
+	     NO_ERROR);
+  ASSERT_EQ (heap_oos_log_update_drop (nullptr, &context, &eight_record, &eight_record), NO_ERROR);
+  EXPECT_EQ (allocation_count, 0);
+  EXPECT_EQ (refs.size (), 8u);
+#endif
 }
 
 int

@@ -166,10 +166,6 @@ namespace parallel_query
 	    return ER_FAILED;
 	  }
 
-	/* the input lists are scanned concurrently by all workers */
-	outer.sid.is_read_only = true;
-	inner.sid.is_read_only = true;
-
 	if (outer_list_idp->tuple_cnt == 0 || inner_list_idp->tuple_cnt == 0
 	    || (outer_start != NULL && outer_start->m_exhausted) || (inner_start != NULL && inner_start->m_exhausted))
 	  {

@@ -71,7 +71,6 @@
 #define UNIQUE_SAVEPOINT_ADD_ATTR_MTHD "aDDaTTRmTHD"
 #define UNIQUE_SAVEPOINT_CREATE_ENTITY "cREATEeNTITY"
 #define UNIQUE_SAVEPOINT_DROP_ENTITY "dROPeNTITY"
-#define UNIQUE_SAVEPOINT_REPLACE_VIEW "rEPlACE"
 #define UNIQUE_SAVEPOINT_RENAME "rENAME"
 #define UNIQUE_SAVEPOINT_MULTIPLE_ALTER "mULTIPLEaLTER"
 #define UNIQUE_SAVEPOINT_TRUNCATE "tRUnCATE"
@@ -80,6 +79,8 @@
 #define UNIQUE_SAVEPOINT_CHANGE_DEF_COLL "cHANGEdEFAULTcOLL"
 #define UNIQUE_SAVEPOINT_CHANGE_TBL_COMMENT "cHANGEtBLcOMMENT"
 #define UNIQUE_SAVEPOINT_CHANGE_COLUMN_COMMENT "cHANGEcOLUMNcOMMENT"
+#define UNIQUE_SAVEPOINT_DROP_INDEX "dROPiNDEX"
+#define UNIQUE_SAVEPOINT_CHANGE_REPLICATION "cHANGErEPLICATION"
 #define UNIQUE_SAVEPOINT_CREATE_USER_ENTITY "cREATEuSEReNTITY"
 #define UNIQUE_SAVEPOINT_DROP_USER_ENTITY "dROPuSEReNTITY"
 #define UNIQUE_SAVEPOINT_ALTER_USER_ENTITY "aLTERuSEReNTITY"
@@ -90,6 +91,33 @@
 #define QUERY_MAX_SIZE	1024 * 1024
 #define MAX_FILTER_PREDICATE_STRING_LENGTH (1073741823)
 #define MAX_FUNCTION_EXPRESSION_STRING_LENGTH 1024
+
+/* Returns true if replication option is ON or not specified (default ON).
+ * Used during CREATE TABLE parsing to check table option node (tbl_opt_replication).
+ */
+#define IS_CREATE_STMT_SET_REPL_OPTION(_opt) \
+  ( (_opt) == NULL || (_opt)->info.table_option.val->info.value.data_value.i )
+
+/* Returns true if replication option is ON.
+ * Used during ALTER TABLE parsing to check replication option node (replication_node).
+ */
+#define IS_ALTER_STMT_SET_REPL_OPTION(_node) \
+  ((_node)->info.value.data_value.i )
+
+/* Returns true if the ALTER clause affects replication constraints.
+ * Used to check whether the given PT_ALTER_CODE value modifies
+ * replication-related properties.
+ */
+#define IS_REPL_CONSTRAINT_RELATED_ALTER(code)              \
+  ( ((code) == PT_ADD_ATTR_MTHD)         ||                 \
+    ((code) == PT_DROP_ATTR_MTHD)        ||                 \
+    ((code) == PT_CHANGE_ATTR)           ||                 \
+    ((code) == PT_ADD_SUPCLASS)          ||                 \
+    ((code) == PT_DROP_SUPCLASS)         ||                 \
+    ((code) == PT_DROP_CONSTRAINT)       ||                 \
+    ((code) == PT_DROP_PRIMARY_CLAUSE)   ||                 \
+    ((code) == PT_DROP_INDEX_CLAUSE)                        \
+  )
 
 typedef enum
 {
@@ -259,7 +287,8 @@ static int lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count);
 static int lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name);
 static int do_alter_clause_rename_entity (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_clause_add_index (PARSER_CONTEXT * const parser, PT_NODE * const alter);
-static int do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter);
+static int do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter,
+				       bool * const is_unique_index);
 static int do_alter_change_auto_increment (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 
 static int do_rename_internal (const char *const old_name, const char *const new_name);
@@ -292,6 +321,7 @@ static int do_alter_change_tbl_comment (PARSER_CONTEXT * const parser, PT_NODE *
 static int do_alter_change_col_comment (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_cache_empty_histogram (MOP class_obj);
 
+static int do_alter_change_replication (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * attribute,
 				      PT_NODE * old_name_node, PT_NODE * constraints, SM_ATTR_PROP_CHG * attr_chg_prop,
 				      SM_ATTR_CHG_SOL * change_mode);
@@ -324,6 +354,7 @@ static int check_default_on_update_clause (PARSER_CONTEXT * parser, PT_NODE * at
 
 static int get_att_default_from_def (PARSER_CONTEXT * parser, PT_NODE * attribute, DB_VALUE ** default_value,
 				     const char *classname);
+static int do_check_kept_default_expr (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_NODE * attribute);
 
 static int do_update_new_notnull_cols_without_default (PARSER_CONTEXT * parser, PT_NODE * alter, MOP class_mop);
 
@@ -416,6 +447,14 @@ static int do_alter_index_compact (PARSER_CONTEXT * parser, const PT_NODE * stat
 static int do_alter_index_compact_one_class (MOP class_mop, const char *index_name, int fill_factor,
 					     INT64 * keys_compacted, INT64 * pages_freed, INT64 * pairs_skipped);
 
+static int check_ha_repl_constraint (DB_OBJECT * class_obj);
+static int check_ha_repl_fk_ref_all_replicated (DB_OBJECT * class_obj);
+static int check_ha_repl_constraints_in_hierarchy (DB_OBJECT * class_obj);
+static int check_ha_repl_constraints_in_subclass_list (const char *superclass_name, DB_OBJLIST * subclasses,
+						       DB_OBJLIST * classes_to_drop);
+static int check_ha_repl_constraints_in_subclass_tree (const char *superclass_name, DB_OBJECT * subclass_obj,
+						       DB_OBJLIST * classes_to_drop);
+
 int ib_thread_count = 0;
 
 /*
@@ -458,6 +497,7 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
   PT_NODE *slist;
   PT_TYPE_ENUM pt_desired_type;
   PT_NODE *temp_val, *def_val, *initial_def_val = NULL;
+
 #if 0
   HFID *hfid;
 #endif
@@ -1166,7 +1206,6 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  pr_clear_value (&dest_val);
 	}
       break;
-
       /* If merely renaming resolution, will be done after switch statement */
     case PT_RENAME_RESOLUTION:
       break;
@@ -1700,11 +1739,12 @@ do_alter_clause_add_index (PARSER_CONTEXT * const parser, PT_NODE * const alter)
  *   alter(in/out): Parse tree of a PT_DROP_INDEX_CLAUSE clause potentially
  *                  followed by the rest of the clauses in the ALTER
  *                  statement.
+ *   is_unique_index(out): Whether the dropped index is a unique index
  * Note: The clauses following the PT_DROP_INDEX_CLAUSE clause are not
  *       affected in any way.
  */
 static int
-do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter)
+do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter, bool * const is_unique_index)
 {
   int error_code = NO_ERROR;
   const PT_ALTER_CODE alter_code = alter->info.alter.code;
@@ -1717,6 +1757,9 @@ do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter
   assert (alter->info.alter.constraint_list != NULL);
   assert (alter->info.alter.constraint_list->next == NULL);
   assert (alter->info.alter.constraint_list->node_type == PT_NAME);
+  assert (is_unique_index != NULL);
+
+  *is_unique_index = false;
 
   index_type =
     get_reverse_unique_index_type (alter->info.alter.alter_clause.index.reverse,
@@ -1744,6 +1787,8 @@ do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter
       is_reverse = alter->info.alter.alter_clause.index.reverse;
       is_unique = alter->info.alter.alter_clause.index.unique;
     }
+
+  *is_unique_index = is_unique;
 
   error_code =
     create_or_drop_index_helper (parser, alter->info.alter.constraint_list->info.name.original, is_reverse, is_unique,
@@ -1818,7 +1863,6 @@ change_ai_error:
   return error;
 }
 
-
 /*
  * do_alter() -
  *   return: Error code
@@ -1834,7 +1878,20 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
   bool do_rollback = false;
   int au_save = 0;
   DB_OBJECT *histogram_obj = NULL;
+  MOP class_mop = NULL;
+  bool do_update_class_timestamp = false;
+  DB_OBJECT *class_obj = NULL;
+  bool need_check_repl_constraint = false;
+
   CHECK_MODIFICATION_ERROR ();
+
+  /* by name, before a clause renames it: a statement run again keeps the MOP of a class dropped after its compile */
+  class_mop = sm_find_class (alter->info.alter.entity_name->info.name.original);
+  if (class_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
 
   /* Multiple alter operations in a single statement need to be atomic. */
   error_code = tran_system_savepoint (UNIQUE_SAVEPOINT_MULTIPLE_ALTER);
@@ -1844,10 +1901,18 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
     }
   do_rollback = true;
 
+  class_obj = alter->info.alter.entity_name->info.name.db_object;
+  if (class_obj == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      goto error_exit;
+    }
+
   for (crt_clause = alter; crt_clause != NULL; crt_clause = crt_clause->next)
     {
       PT_NODE *const save_next = crt_clause->next;
       const PT_ALTER_CODE alter_code = crt_clause->info.alter.code;
+      bool is_unique_index = false;
 
       /* The first ALTER clause has already been checked, we call the semantic check starting with the second clause. */
       if (do_semantic_checks)
@@ -1999,7 +2064,7 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  error_code = do_alter_clause_add_index (parser, crt_clause);
 	  break;
 	case PT_DROP_INDEX_CLAUSE:
-	  error_code = do_alter_clause_drop_index (parser, crt_clause);
+	  error_code = do_alter_clause_drop_index (parser, crt_clause, &is_unique_index);
 	  break;
 	case PT_CHANGE_AUTO_INCREMENT:
 	  error_code = do_alter_change_auto_increment (parser, crt_clause);
@@ -2019,6 +2084,9 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	case PT_CHANGE_COLUMN_COMMENT:
 	  error_code = do_alter_change_col_comment (parser, crt_clause);
 	  break;
+	case PT_CHANGE_REPLICATION:
+	  error_code = do_alter_change_replication (parser, crt_clause);
+	  break;
 	default:
 	  /* This code might not correctly handle a list of ALTER clauses so we keep crt_clause->next to NULL during
 	   * its execution just to be on the safe side. */
@@ -2033,7 +2101,38 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	{
 	  goto error_exit;
 	}
+
+      /* ANALYZE PARTITION only updates the statistics */
+      if (alter_code != PT_ANALYZE_PARTITION)
+	{
+	  do_update_class_timestamp = true;
+	}
+
+      if (!need_check_repl_constraint && IS_REPL_CONSTRAINT_RELATED_ALTER (alter_code)
+	  && (alter_code != PT_DROP_INDEX_CLAUSE || is_unique_index))
+	{
+	  need_check_repl_constraint = true;
+	}
+
       do_semantic_checks = true;
+    }
+
+  if (need_check_repl_constraint)
+    {
+      error_code = check_ha_repl_constraints_in_hierarchy (class_obj);
+      if (error_code != NO_ERROR)
+	{
+	  goto error_exit;
+	}
+    }
+
+  if (do_update_class_timestamp)
+    {
+      error_code = sm_update_class_timestamp (class_mop);
+      if (error_code != NO_ERROR)
+	{
+	  goto error_exit;
+	}
     }
 
   return error_code;
@@ -2151,7 +2250,15 @@ do_grant (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	{
 	  db_auth = pt_auth_to_db_auth (auth);
 
-	  if (auth->info.auth_cmd.auth_cmd == PT_EXECUTE_PROCEDURE_PRIV)
+	  if (statement->info.grant.system_object != DB_OBJECT_UNKNOWN)
+	    {
+	      error = au_grant (statement->info.grant.system_object, user_obj, NULL, db_auth, false);
+	      if (error != NO_ERROR)
+		{
+		  goto end;
+		}
+	    }
+	  else if (auth->info.auth_cmd.auth_cmd == PT_EXECUTE_PROCEDURE_PRIV)
 	    {
 	      // NOTE: db_auth is always DB_AUTH_EXECUTE
 	      assert (db_auth == DB_AUTH_EXECUTE);
@@ -2265,7 +2372,15 @@ do_revoke (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	{
 	  db_auth = pt_auth_to_db_auth (auth);
 
-	  if (auth->info.auth_cmd.auth_cmd == PT_EXECUTE_PROCEDURE_PRIV)
+	  if (statement->info.revoke.system_object != DB_OBJECT_UNKNOWN)
+	    {
+	      error = au_revoke (statement->info.revoke.system_object, user_obj, NULL, db_auth, NULL);
+	      if (error != NO_ERROR)
+		{
+		  goto end;
+		}
+	    }
+	  else if (auth->info.auth_cmd.auth_cmd == PT_EXECUTE_PROCEDURE_PRIV)
 	    {
 	      // NOTE: db_auth is always DB_AUTH_EXECUTE
 	      assert (db_auth == DB_AUTH_EXECUTE);
@@ -2442,8 +2557,12 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
   set_savepoint = true;
 
+  /* the password is optional, but enable_account_policy refuses a user without one */
+  node = statement->info.create_user.password;
+  password = (node && IS_STRING (node)) ? GET_STRING (node) : NULL;
+
   exists = 0;
-  user = db_add_user (user_name, &exists);
+  user = db_add_user_with_password (user_name, password, &exists);
   if (user == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -2457,19 +2576,7 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
       goto end;
     }
 
-  /* Now treats optional password, login capability, group, member and comment of the created user */
-
-  /* password */
-  node = statement->info.create_user.password;
-  password = (node && IS_STRING (node)) ? GET_STRING (node) : NULL;
-  if (password != NULL)
-    {
-      error = au_set_password_encrypt (user, password);
-      if (error != NO_ERROR)
-	{
-	  goto end;
-	}
-    }
+  /* Now treats optional login capability, group, member and comment of the created user */
 
   /* login capability */
   login_capability = statement->info.create_user.login_capability;
@@ -2557,7 +2664,7 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
 
   // for syncronizing created_time and updated_time
-  error = au_set_new_timestamps (user);
+  error = db_put_obj_timestamps (user, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -2666,11 +2773,23 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
       return error;
     }
 
-  user = db_find_user (user_name);
-  if (user == NULL)
+  if (au_is_dba_group_member (Au_user) || intl_identifier_casecmp (user_name, sc_current_schema_name ()) == 0)
     {
-      assert (er_errid () != NO_ERROR);
-      error = er_errid ();
+      /* X_LOCK right after the lookup: two ALTER USER that keep the lookup's S_LOCK until the change deadlock */
+      error = au_find_user_to_update (user_name, &user);
+    }
+  else
+    {
+      /* the statement fails on its change, so it does not hold an X_LOCK on another user */
+      user = db_find_user (user_name);
+      if (user == NULL)
+	{
+	  assert (er_errid () != NO_ERROR);
+	  error = er_errid ();
+	}
+    }
+  if (error != NO_ERROR)
+    {
       return error;
     }
 
@@ -2727,14 +2846,8 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	case PT_ADD_MEMBERS:
 	  do
 	    {
-	      member = db_find_user (member_name);
-
-	      if (member == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  error = er_errid ();
-		}
-	      else
+	      error = au_find_user_to_update (member_name, &member);
+	      if (error == NO_ERROR)
 		{
 		  error = db_add_member (user, member);
 		}
@@ -2752,14 +2865,8 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	case PT_DROP_MEMBERS:
 	  do
 	    {
-	      member = db_find_user (member_name);
-
-	      if (member == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  error = er_errid ();
-		}
-	      else
+	      error = au_find_user_to_update (member_name, &member);
+	      if (error == NO_ERROR)
 		{
 		  error = db_drop_member (user, member);
 		}
@@ -2797,17 +2904,11 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	}
     }
 
-/*
- * Timestamp already updated during add/drop members (member_name != NULL)
- * in db_add_member() or db_drop_member(); update only for password or comment changes.
- */
-  if (statement->info.alter_user.members == NULL)
+  /* only the user ALTER USER names; ADD or DROP MEMBERS leaves the members' times */
+  error = db_put_obj_timestamps (user, false);
+  if (error != NO_ERROR)
     {
-      error = au_update_timestamps (user);
-      if (error != NO_ERROR)
-	{
-	  goto end;
-	}
+      goto end;
     }
 
 end:
@@ -2851,6 +2952,51 @@ drop_class_name (const char *name, bool is_cascade_constraints)
 }
 
 /*
+ * collect_subclasses_to_validate() - Collect subclasses whose inherited constraints may change after DROP CLASS.
+ *   return: Error code
+ *   class_name(in): Name of the class to be dropped
+ *   subclasses_affected_by_drop(in/out): Subclasses to validate after their superclass is dropped
+ */
+static int
+collect_subclasses_to_validate (const char *class_name, DB_OBJLIST ** subclasses_affected_by_drop)
+{
+  DB_OBJECT *class_obj = NULL;
+  SM_CLASS *class_ = NULL;
+  DB_OBJLIST *subclass = NULL;
+  int error = NO_ERROR;
+
+  if (HA_DISABLED () || !prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      return NO_ERROR;
+    }
+
+  class_obj = db_find_class (class_name);
+  if (class_obj == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  error = au_fetch_class_force (class_obj, &class_, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  for (subclass = class_->users; subclass != NULL; subclass = subclass->next)
+    {
+      error = ml_add (subclasses_affected_by_drop, subclass->op, NULL);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * do_drop() - Drops a vclass, class
  *   return: Error code if a vclass is not deleted.
  *   parser(in): Parser context
@@ -2863,6 +3009,9 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *entity_spec_list, *entity_spec;
   PT_NODE *entity;
   PT_NODE *entity_list;
+  DB_OBJLIST *subclasses_affected_by_drop = NULL;
+  DB_OBJLIST *classes_to_drop = NULL;
+  DB_OBJECT *class_obj = NULL;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -2887,23 +3036,74 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
       return error;
     }
 
+  if (!HA_DISABLED () && prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      entity_spec_list = statement->info.drop.spec_list;
+      for (entity_spec = entity_spec_list; entity_spec != NULL; entity_spec = entity_spec->next)
+	{
+	  entity_list = entity_spec->info.spec.flat_entity_list;
+	  for (entity = entity_list; entity != NULL; entity = entity->next)
+	    {
+	      class_obj = db_find_class (entity->info.name.original);
+	      if (class_obj == NULL)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  goto error_exit;
+		}
+
+	      error = ml_add (&classes_to_drop, class_obj, NULL);
+	      if (error != NO_ERROR)
+		{
+		  goto error_exit;
+		}
+	    }
+	}
+    }
+
   entity_spec_list = statement->info.drop.spec_list;
   for (entity_spec = entity_spec_list; entity_spec != NULL; entity_spec = entity_spec->next)
     {
       entity_list = entity_spec->info.spec.flat_entity_list;
       for (entity = entity_list; entity != NULL; entity = entity->next)
 	{
+	  error = collect_subclasses_to_validate (entity->info.name.original, &subclasses_affected_by_drop);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+
 	  error = drop_class_name (entity->info.name.original, statement->info.drop.is_cascade_constraints);
 	  if (error != NO_ERROR)
 	    {
 	      goto error_exit;
 	    }
+
+	  error = check_ha_repl_constraints_in_subclass_list (entity->info.name.original, subclasses_affected_by_drop,
+							      classes_to_drop);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+
+	  ml_free (subclasses_affected_by_drop);
+	  subclasses_affected_by_drop = NULL;
 	}
     }
 
+  ml_free (classes_to_drop);
   return error;
 
 error_exit:
+  if (subclasses_affected_by_drop != NULL)
+    {
+      ml_free (subclasses_affected_by_drop);
+    }
+
+  if (classes_to_drop != NULL)
+    {
+      ml_free (classes_to_drop);
+    }
+
   if (error != ER_LK_UNILATERALLY_ABORTED)
     {
       tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_DROP_ENTITY);
@@ -3144,6 +3344,7 @@ do_rename (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int error = NO_ERROR;
   const PT_NODE *current_rename = NULL;
+  MOP class_mop;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -3207,6 +3408,19 @@ do_rename (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
 
       error = do_recreate_renamed_class_indexes (parser, old_name, new_name);
+      if (error != NO_ERROR)
+	{
+	  goto error_exit;
+	}
+
+      class_mop = sm_find_class (new_name);
+      if (class_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto error_exit;
+	}
+
+      error = sm_update_class_timestamp (class_mop);
       if (error != NO_ERROR)
 	{
 	  goto error_exit;
@@ -3560,7 +3774,12 @@ do_create_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   error = create_or_drop_index_helper (parser, index_name, statement->info.index.reverse, statement->info.index.unique,
 				       &statement->info.index, obj, DO_INDEX_CREATE);
-  return error;
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  return sm_update_class_timestamp (obj);
 }
 
 /*
@@ -3580,6 +3799,7 @@ do_drop_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
   DB_CONSTRAINT_TYPE index_type;
   bool is_reverse;
   bool is_unique;
+  bool check_repl_constraint = false;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -3624,9 +3844,33 @@ do_drop_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
       is_unique = statement->info.index.unique;
     }
 
-  error_code = create_or_drop_index_helper (parser, index_name, is_reverse, is_unique, NULL, obj, DO_INDEX_DROP);
+  check_repl_constraint = is_unique && !HA_DISABLED () && prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION);
+  if (check_repl_constraint)
+    {
+      error_code = tran_system_savepoint (UNIQUE_SAVEPOINT_DROP_INDEX);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
 
-  return error_code;
+  error_code = create_or_drop_index_helper (parser, index_name, is_reverse, is_unique, NULL, obj, DO_INDEX_DROP);
+  if (error_code == NO_ERROR && check_repl_constraint)
+    {
+      error_code = check_ha_repl_constraints_in_hierarchy (obj);
+    }
+
+  if (error_code != NO_ERROR && check_repl_constraint && error_code != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_DROP_INDEX);
+    }
+
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  return sm_update_class_timestamp (obj);
 }
 
 /*
@@ -3746,6 +3990,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
   const char *comment_str = NULL;
   bool do_rollback = false;
   SM_INDEX_STATUS saved_index_status = SM_NORMAL_INDEX;
+  DB_DATETIME saved_created_time;
 
   /* TODO refactor this code, the code in create_or_drop_index_helper and the code in do_drop_index in order to remove
    * duplicate code */
@@ -3789,6 +4034,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
 
   saved_index_status = idx->index_status;
+  saved_created_time = idx->created_time;
 
   if (statement->info.index.comment != NULL)
     {
@@ -3978,7 +4224,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   error =
     sm_add_constraint (obj, original_ctype, index_name, (const char **) attnames, asc_desc, attrs_prefix_length, false,
-		       p_pred_index_info, func_index_info, comment_str, saved_index_status);
+		       p_pred_index_info, func_index_info, comment_str, saved_index_status, &saved_created_time);
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -4421,6 +4667,7 @@ int
 do_alter_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 {
   int error = NO_ERROR;
+  MOP class_mop;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -4444,14 +4691,27 @@ do_alter_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
   else if (statement->info.index.code == PT_COMPACT_INDEX)
     {
-      error = do_alter_index_compact (parser, statement);
+      /* COMPACT changes no schema, so the class keeps its updated_time */
+      return do_alter_index_compact (parser, statement);
     }
   else
     {
       return ER_FAILED;
     }
 
-  return error;
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  class_mop = sm_find_class (statement->info.index.indexed_class->info.spec.flat_entity_list->info.name.resolved);
+  if (class_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  return sm_update_class_timestamp (class_mop);
 }
 
 
@@ -4909,6 +5169,7 @@ do_create_partition (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITION_ALTE
   size_t buf_size;
   SM_CLASS *smclass;
   bool reuse_oid = false;
+  bool replication_opt;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
   int base_len = 0;
 
@@ -4982,6 +5243,7 @@ do_create_partition (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITION_ALTE
 
   reuse_oid = (smclass->flags & SM_CLASSFLAG_REUSE_OID) ? true : false;
   tde_algo = (TDE_ALGORITHM) smclass->tde_algorithm;
+  replication_opt = (smclass->flags & SM_CLASSFLAG_DATA_REPLICATION_OFF) ? false : true;
 
   parttemp->info.create_entity.entity_type = PT_CLASS;
   parttemp->info.create_entity.entity_name = parser_new_node (parser, PT_NAME);
@@ -5127,6 +5389,14 @@ do_create_partition (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITION_ALTE
 		  goto end_create;
 		}
 	    }
+	  if (!replication_opt)
+	    {
+	      error = sm_set_class_flag (newpci->obj, SM_CLASSFLAG_DATA_REPLICATION_OFF, TRUE);
+	      if (error != NO_ERROR)
+		{
+		  goto end_create;
+		}
+	    }
 
 	  if (locator_create_heap_if_needed (newpci->obj, reuse_oid) == NULL
 	      || locator_flush_class (newpci->obj) != NO_ERROR)
@@ -5228,6 +5498,8 @@ do_create_partition (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITION_ALTE
 		  goto end_create;
 		}
 
+	      /* the template holds a copy of the partition info of the class (classobj_make_template ()) */
+	      classobj_free_partition_info (newpci->temp->partition);
 	      newpci->temp->partition =
 		pt_node_to_partition_info (parser, parts, NULL, class_name, newpci->pname, NULL);
 	      if (newpci->temp->partition == NULL)
@@ -5359,6 +5631,15 @@ do_create_partition (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITION_ALTE
 		  goto end_create;
 		}
 	    }
+	  if (!replication_opt)
+	    {
+	      error = sm_set_class_flag (newpci->obj, SM_CLASSFLAG_DATA_REPLICATION_OFF, TRUE);
+	      if (error != NO_ERROR)
+		{
+		  goto end_create;
+		}
+	    }
+
 	  if (locator_create_heap_if_needed (newpci->obj, reuse_oid) == NULL
 	      || locator_flush_class (newpci->obj) != NO_ERROR)
 	    {
@@ -6652,11 +6933,10 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 				SM_PARTITION_ALTER_INFO * pinfo)
 {
   int error = NO_ERROR, i = 0;
-  char **namep = NULL, **attrnames = NULL;
+  char **namep = NULL;
   int *asc_desc = NULL;
   SM_CLASS *subclass = NULL;
   SM_ATTRIBUTE **attp = NULL;
-  TP_DOMAIN *key_type = NULL;
   DB_OBJLIST *objs = NULL;
   PT_ALTER_CODE alter_op;
   PT_NODE *parts;
@@ -6694,36 +6974,12 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
       goto cleanup;
     }
 
-  attp = constraint->attributes;
-  attrnames = namep;
-  key_type = classobj_find_cons_index2_col_type_list (constraint, &pinfo->root_op->oid_info.oid);
-  if (key_type == NULL)
+  for (i = 0; constraint->attributes[i] != NULL; i++)
     {
-      if ((error = er_errid ()) == NO_ERROR)
-	{
-	  /* set an error if none was set yet */
-	  error = ER_PARTITION_WORK_FAILED;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
-	}
-      goto cleanup;
+      namep[i] = (char *) constraint->attributes[i]->header.name;
+      asc_desc[i] = (constraint->asc_desc != NULL && constraint->asc_desc[i] != 0) ? 1 : 0;
     }
-
-  i = 0;
-  while (*attp && key_type)
-    {
-      *attrnames = (char *) (*attp)->header.name;
-      attrnames++;
-      asc_desc[i] = 0;		/* guess as Asc */
-      if (DB_IS_CONSTRAINT_REVERSE_INDEX_FAMILY (constraint->type) || key_type->is_desc)
-	{
-	  asc_desc[i] = 1;	/* Desc */
-	}
-      i++;
-      attp++;
-      key_type = key_type->next;
-    }
-
-  *attrnames = NULL;
+  namep[i] = NULL;
 
   if (alter_op == PT_ADD_PARTITION || alter_op == PT_REORG_PARTITION || alter_op == PT_ADD_HASHPARTITION)
     {
@@ -6776,7 +7032,8 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 	  error =
 	    sm_add_constraint (subclass_op, db_constraint_type (constraint), constraint->name, (const char **) namep,
 			       asc_desc, constraint->attrs_prefix_length, false, constraint->filter_predicate,
-			       new_func_index_info, constraint->comment, constraint->index_status);
+			       new_func_index_info, constraint->comment, constraint->index_status,
+			       &constraint->created_time, &constraint->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -6830,7 +7087,8 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 	  error =
 	    sm_add_constraint (objs->op, db_constraint_type (constraint), constraint->name, (const char **) namep,
 			       asc_desc, constraint->attrs_prefix_length, false, constraint->filter_predicate,
-			       new_func_index_info, constraint->comment, constraint->index_status);
+			       new_func_index_info, constraint->comment, constraint->index_status,
+			       &constraint->created_time, &constraint->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -7626,10 +7884,11 @@ do_reorganize_partition_pre (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTIT
 	  else if (names_count >= allocated - 1)
 	    {
 	      /* need to reallocate */
-	      char **new_buf = (char **) realloc (names, 10 * sizeof (char *));
+	      char **new_buf = (char **) realloc (names, (allocated + 10) * sizeof (char *));
 	      if (new_buf == NULL)
 		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 10 * sizeof (char *));
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			  (allocated + 10) * sizeof (char *));
 		  error = ER_FAILED;
 		  goto error_return;
 		}
@@ -7691,6 +7950,7 @@ do_reorganize_partition_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTI
   MOP subclass_mop = NULL;
   PT_NODE *name = NULL;
   bool insert = false, update = false;
+  char subclass_name[DB_MAX_IDENTIFIER_LENGTH];
 
   /* sanity checks */
   assert (parser && alter && pinfo);
@@ -7726,6 +7986,32 @@ do_reorganize_partition_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTI
   if (error != NO_ERROR)
     {
       return error;
+    }
+
+  /* reused partitions */
+  for (name = alter->info.alter.alter_clause.partition.parts; name != NULL; name = name->next)
+    {
+      if (name->flag.partition_pruned == 0)
+	{
+	  continue;
+	}
+
+      sprintf (subclass_name, "%s" PARTITIONED_SUB_CLASS_TAG "%s", sm_get_ch_name (pinfo->root_op),
+	       name->info.parts.name->info.name.original);
+      assert (strlen (subclass_name) < PARTITION_VARCHAR_LEN);
+
+      subclass_mop = sm_find_class (subclass_name);
+      if (subclass_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      error = sm_update_class_timestamp (subclass_mop);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   for (i = 0; i < pinfo->promoted_count; i++)
@@ -7931,6 +8217,12 @@ do_promote_partition_list (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITIO
 	{
 	  goto exit;
 	}
+
+      error = sm_update_class_timestamp (subclass);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
       COPY_OID (&partitions[promoted_count], &subclass->oid_info.oid);
       promoted_count++;
     }
@@ -8026,6 +8318,44 @@ do_promote_partition_by_name (const char *class_name, const char *part_num, char
 }
 
 /*
+ * has_notnull_unique_constraints() - Check if attribute is NOT NULL and UNIQUE
+ *    return: true if the attribute has both NOT NULL and UNIQUE constraints,
+ *            false otherwise
+ *    smattr(in): attribute to check
+ *
+ * Note:
+ *    The decision is based on both smattr->flags (for NOT NULL)
+ *    and smattr->constraints (for UNIQUE).
+ *    - If the attribute has both NOT NULL and UNIQUE constraints, return true
+ *      so that the UNIQUE flags are preserved.
+ *    - Otherwise, return false and the UNIQUE-related flags will be reset.
+ */
+static bool
+has_notnull_unique_constraints (const SM_ATTRIBUTE * smattr)
+{
+  bool has_not_null = false;
+  bool has_unique = false;
+  SM_CONSTRAINT *c;
+
+  has_not_null = (smattr->flags & SM_ATTFLAG_NON_NULL) != 0;
+  if (!has_not_null)
+    {
+      return false;
+    }
+
+  for (c = smattr->constraints; c != NULL; c = c->next)
+    {
+      if (c->type == SM_CONSTRAINT_UNIQUE || c->type == SM_CONSTRAINT_REVERSE_UNIQUE)
+	{
+	  has_unique = true;
+	  break;
+	}
+    }
+
+  return has_not_null && has_unique;
+}
+
+/*
  * do_promote_partition () - promote a partition
  * return : error code or NO_ERROR
  * class_ (in) : class to promote
@@ -8038,7 +8368,7 @@ do_promote_partition (SM_CLASS * class_)
   SM_CLASS *current = NULL;
   DB_CTMPL *ctemplate = NULL;
   SM_ATTRIBUTE *smattr = NULL;
-  bool has_pk = false;
+  bool has_notnull_unique = false;
 
   CHECK_1ARG_ERROR (class_);
 
@@ -8089,21 +8419,23 @@ do_promote_partition (SM_CLASS * class_)
       smattr->class_mop = subclass_mop;
     }
 
-  /* Make sure we do not copy anything that actually belongs to the root class (the class to which this partition
-   * belongs to). This includes: auto_increment flags, unique indexes, primary keys, and foreign keys */
+  /* Ensure that attributes belonging to a partition are not copied.  
+   * However, according to EPIC CBRD-26096, primary key (PK) constraints and 
+   * NOT NULL UNIQUE properties must be preserved and reflected properly. */
   for (smattr = ctemplate->attributes; smattr != NULL; smattr = (SM_ATTRIBUTE *) smattr->header.next)
     {
       /* reset flags that belong to the root partitioned table */
       smattr->auto_increment = NULL;
       smattr->flags &= ~(SM_ATTFLAG_AUTO_INCREMENT);
-      if ((smattr->flags & SM_ATTFLAG_PRIMARY_KEY) != 0)
+      if (!has_notnull_unique && has_notnull_unique_constraints (smattr))
 	{
-	  smattr->flags &= ~(SM_ATTFLAG_PRIMARY_KEY);
-	  smattr->flags &= ~(SM_ATTFLAG_NON_NULL);
-	  has_pk = true;
+	  has_notnull_unique = true;
 	}
-      smattr->flags &= ~(SM_ATTFLAG_UNIQUE);
-      smattr->flags &= ~(SM_ATTFLAG_REVERSE_UNIQUE);
+      else
+	{
+	  smattr->flags &= ~(SM_ATTFLAG_UNIQUE);
+	  smattr->flags &= ~(SM_ATTFLAG_REVERSE_UNIQUE);
+	}
       smattr->flags &= ~(SM_ATTFLAG_FOREIGN_KEY);
       smattr->flags &= ~(SM_ATTFLAG_PARTITION_KEY);
     }
@@ -8125,14 +8457,12 @@ do_promote_partition (SM_CLASS * class_)
 
   if (ctemplate->properties != NULL)
     {
-      if (has_pk)
+      if (!has_notnull_unique)
 	{
-	  classobj_drop_prop (ctemplate->properties, SM_PROPERTY_PRIMARY_KEY);
-	  classobj_drop_prop (ctemplate->properties, SM_PROPERTY_NOT_NULL);
+	  classobj_drop_prop (ctemplate->properties, SM_PROPERTY_UNIQUE);
+	  classobj_drop_prop (ctemplate->properties, SM_PROPERTY_REVERSE_UNIQUE);
 	}
       classobj_drop_prop (ctemplate->properties, SM_PROPERTY_FOREIGN_KEY);
-      classobj_drop_prop (ctemplate->properties, SM_PROPERTY_REVERSE_UNIQUE);
-      classobj_drop_prop (ctemplate->properties, SM_PROPERTY_UNIQUE);
     }
 
   if (dbt_finish_class (ctemplate) == NULL)
@@ -8662,8 +8992,7 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
 	}
     }
 
-  return error;
-
+  /* smt_add_attribute_w_dflt () keeps a clone of default_value */
 error_exit:
   db_value_clear (&default_value);
   return error;
@@ -9977,6 +10306,295 @@ error_exit:
 }
 
 /*
+ * check_ha_repl_fk_ref_all_replicated() - Check if all referenced tables (FK targets)
+ *                                         are replicated.
+ *   return    : NO_ERROR if all referenced tables are replicated, error code otherwise
+ *   class_obj(in): The class object being validated
+ *
+ */
+int
+check_ha_repl_fk_ref_all_replicated (DB_OBJECT * class_obj)
+{
+  SM_CLASS *class_ = NULL;
+  SM_CLASS *ref_class = NULL;
+  SM_CLASS_CONSTRAINT *tmp_c;
+  MOP ref_class_mop;
+  int error = NO_ERROR;
+
+  assert (class_obj != NULL);
+
+  error = au_fetch_class_force (class_obj, &class_, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  for (tmp_c = class_->constraints; tmp_c != NULL; tmp_c = tmp_c->next)
+    {
+      if (tmp_c->type != SM_CONSTRAINT_FOREIGN_KEY)
+	{
+	  continue;
+	}
+
+      ref_class_mop = ws_mop (&(tmp_c->fk_info->ref_class_oid), NULL);
+      if (ref_class_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      error = au_fetch_class_force (ref_class_mop, &ref_class, AU_FETCH_READ);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      if (ref_class->flags & SM_CLASSFLAG_DATA_REPLICATION_OFF)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_FK_CONSTRAINT_VIOLATION, 0);
+	  return ER_HA_FK_CONSTRAINT_VIOLATION;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * log_ha_repl_fk_ref_all_replicated() - Check foreign key replication constraints in HA mode.
+ *
+ * return        : Number of foreign key replication constraint violations
+ * class_obj(in): The class object to be checked
+ * fp(in)       : File pointer for printing violation information
+ * do_print(in) : Whether to print violation details
+ *
+ * NOTE:
+ *   If a foreign key references a non-replicated class, it is counted
+ *   as a replication constraint violation.
+ */
+int
+log_ha_repl_fk_ref_all_replicated (DB_OBJECT * class_obj, FILE * fp)
+{
+  DB_CONSTRAINT *tmp_c;
+  int ret = 0;
+  MOP ref_class_mop;
+
+  assert (class_obj != NULL);
+
+  for (tmp_c = db_get_constraints (class_obj); tmp_c; tmp_c = db_constraint_next (tmp_c))
+    {
+      if (tmp_c->type != SM_CONSTRAINT_FOREIGN_KEY)
+	{
+	  continue;
+	}
+
+      ref_class_mop = ws_mop (&(tmp_c->fk_info->ref_class_oid), NULL);
+
+      if (!sm_is_replication_class (ref_class_mop))
+	{
+	  DB_CONSTRAINT *pk_c = db_constraint_find_primary_key (db_get_constraints (ref_class_mop));
+	  if (pk_c == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_CONSTRAINT, 0);
+	      return ER_SM_INVALID_CONSTRAINT;
+	    }
+
+	  fprintf (fp, "%s(%s) -> %s(%s)\n", sm_get_ch_name (class_obj), tmp_c->name,
+		   sm_get_ch_name (ref_class_mop), pk_c->name);
+	  ret++;
+	}
+    }
+
+  return ret;
+}
+
+/*
+ * check_ha_repl_constraint() - Validate replication-related constraints in HA mode.
+ *   return  : Error code (NO_ERROR if valid)
+ *   class_obj(in) : The class object being created or altered
+ *   repl_opt(in)  : Replication option (true = ON, false = OFF)
+ *
+ * RULE 1: In HA mode, a replicated table must have a replication key (RK).
+ *          This ensures that each row can be uniquely identified during replication.
+ *
+ * RULE 2: In HA mode, if a replicated table has a foreign key (FK),
+ *          its referenced (PK) table must also be a replicated table.
+ *          This prevents replication inconsistency across FK relationships.
+ */
+int
+check_ha_repl_constraint (DB_OBJECT * class_obj)
+{
+  SM_CLASS *class_ = NULL;
+  int error = NO_ERROR;
+  int is_vclass;
+
+  if (HA_DISABLED () || !prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      return NO_ERROR;
+    }
+
+  is_vclass = db_is_vclass (class_obj);
+  if (is_vclass < 0)
+    {
+      return is_vclass;
+    }
+
+  /* Vclasses do not store data and therefore do not require replication constraints. */
+  if (is_vclass > 0)
+    {
+      return NO_ERROR;
+    }
+
+  /* Replication validation reads schema metadata independently of SELECT privileges. */
+  error = au_fetch_class_force (class_obj, &class_, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (!classobj_has_class_repl_key_constraint (class_->constraints))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_REPLICATION_KEY_REQUIRED, 0);
+      return ER_HA_REPLICATION_KEY_REQUIRED;
+    }
+
+  return check_ha_repl_fk_ref_all_replicated (class_obj);
+}
+
+/*
+ * check_ha_repl_constraints_in_subclass_list() - Validate replication constraints for a list of subclasses.
+ *   return: Error code
+ *   superclass_name(in): Name of the class being altered or dropped
+ *   subclasses(in): Subclasses to validate
+ *   classes_to_drop(in): Classes excluded from validation, or NULL outside DROP
+ */
+static int
+check_ha_repl_constraints_in_subclass_list (const char *superclass_name, DB_OBJLIST * subclasses,
+					    DB_OBJLIST * classes_to_drop)
+{
+  DB_OBJLIST *subclass;
+  int error = NO_ERROR;
+
+  if (HA_DISABLED () || !prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      return NO_ERROR;
+    }
+
+  for (subclass = subclasses; subclass != NULL; subclass = subclass->next)
+    {
+      error = check_ha_repl_constraints_in_subclass_tree (superclass_name, subclass->op, classes_to_drop);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * check_ha_repl_constraints_in_subclass_tree() - Validate a subclass and its descendants.
+ *   return: Error code
+ *   superclass_name(in): Name of the class being altered or dropped
+ *   subclass_obj(in): Subclass to validate
+ *   classes_to_drop(in): Classes excluded from validation, or NULL outside DROP
+ */
+static int
+check_ha_repl_constraints_in_subclass_tree (const char *superclass_name, DB_OBJECT * subclass_obj,
+					    DB_OBJLIST * classes_to_drop)
+{
+  SM_CLASS *class_ = NULL;
+  const char *subclass_name;
+  int error = NO_ERROR;
+
+  if (WS_IS_DELETED (subclass_obj))
+    {
+      return NO_ERROR;
+    }
+
+  error = au_fetch_class_force (subclass_obj, &class_, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (ml_find (classes_to_drop, subclass_obj))
+    {
+      /* A partitioned class dropped in the same statement takes its partitions with it. */
+      if (class_->partition != NULL && class_->partition->pname == NULL)
+	{
+	  return NO_ERROR;
+	}
+    }
+  else if (!(class_->flags & SM_CLASSFLAG_DATA_REPLICATION_OFF))
+    {
+      error = check_ha_repl_constraint (subclass_obj);
+      if (error != NO_ERROR)
+	{
+	  if (error != ER_HA_REPLICATION_KEY_REQUIRED && error != ER_HA_FK_CONSTRAINT_VIOLATION)
+	    {
+	      return error;
+	    }
+
+	  subclass_name = sm_get_ch_name (subclass_obj);
+	  if (subclass_name == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      return error;
+	    }
+
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS, 2,
+		  superclass_name, subclass_name);
+	  return ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS;
+	}
+    }
+
+  /* Even an excluded subclass can have descendants that survive the DROP. */
+  return check_ha_repl_constraints_in_subclass_list (superclass_name, class_->users, classes_to_drop);
+}
+
+/*
+ * check_ha_repl_constraints_in_hierarchy() - Validate replication constraints for a class hierarchy.
+ *   return        : Error code (NO_ERROR if valid)
+ *   class_obj(in) : Root class of the hierarchy being checked
+ */
+static int
+check_ha_repl_constraints_in_hierarchy (DB_OBJECT * class_obj)
+{
+  SM_CLASS *class_ = NULL;
+  const char *superclass_name = NULL;
+  int error = NO_ERROR;
+
+  if (HA_DISABLED () || !prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      return NO_ERROR;
+    }
+
+  if (sm_is_replication_class (class_obj))
+    {
+      error = check_ha_repl_constraint (class_obj);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  superclass_name = sm_get_ch_name (class_obj);
+  if (superclass_name == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  error = au_fetch_class_force (class_obj, &class_, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  return check_ha_repl_constraints_in_subclass_list (superclass_name, class_->users, NULL);
+}
+
+/*
  * do_create_entity() - Creates a new class/vclass
  *   return: Error code if the class/vclass is not created
  *   parser(in): Parser context
@@ -9996,6 +10614,7 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   DB_QUERY_TYPE *query_columns = NULL;
   PT_NODE *tbl_opt = NULL;
   bool found_reuse_oid_option = false, reuse_oid = false;
+  bool is_replication_on = true;
   bool do_rollback_on_error = false;
   bool do_abort_class_on_error = false;
   bool do_flush_class_mop = false;
@@ -10005,8 +10624,10 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   PT_NODE *tbl_opt_charset, *tbl_opt_coll, *cs_node, *coll_node;
   PT_NODE *tbl_opt_comment, *comment_node, *super_node;
   PT_NODE *tbl_opt_encrypt, *encrypt_node;
+  PT_NODE *tbl_opt_replication, *replication_node;
   const char *comment_str = NULL;
   MOP super_class = NULL;
+  MOP replaced_view = NULL;
   int tde_algo_opt = -1;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
 
@@ -10015,6 +10636,7 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   tbl_opt_charset = tbl_opt_coll = cs_node = coll_node = NULL;
   tbl_opt_comment = comment_node = NULL;
   tbl_opt_encrypt = encrypt_node = NULL;
+  tbl_opt_replication = replication_node = NULL;
 
   class_name = node->info.create_entity.entity_name->info.name.original;
 
@@ -10125,6 +10747,9 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	    case PT_TABLE_OPTION_COMMENT:
 	      tbl_opt_comment = tbl_opt;
 	      break;
+	    case PT_TABLE_OPTION_REPLICATION:
+	      tbl_opt_replication = tbl_opt;
+	      break;
 	    default:
 	      break;
 	    }
@@ -10187,32 +10812,32 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       do_rollback_on_error = true;
 
-      if (node->info.create_entity.or_replace && db_find_class (class_name))
+      if (node->info.create_entity.or_replace)
 	{
-	  /* drop existing view */
-	  if (do_is_partitioned_subclass (NULL, class_name, NULL))
+	  replaced_view = db_find_class (class_name);
+	}
+
+      if (replaced_view != NULL)
+	{
+	  if (db_is_vclass (replaced_view) <= 0)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INVALID_PARTITION_REQUEST, 0);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_NOT_A_VIRTUAL_CLASS, 1, class_name);
 	      error = er_errid ();
 	      goto error_exit;
 	    }
 
-	  error = drop_class_name (class_name, false);
-	  if (error != NO_ERROR)
+	  /* Define the existing view again in place instead of dropping it and creating it again. The view keeps its
+	   * OID, and so the privileges granted on it, which refer to the OID. */
+	  ctemplate = dbt_edit_class (replaced_view);
+	  if (ctemplate != NULL)
 	    {
-	      goto error_exit;
-	    }
-
-	  /* Quick fix: create a savepoint to mark deleted transient state. */
-	  /* NOTE: Without this savepoint, creating view will completely replace deleted classname. */
-	  error = tran_system_savepoint (UNIQUE_SAVEPOINT_REPLACE_VIEW);
-	  if (error != NO_ERROR)
-	    {
-	      goto error_exit;
+	      smt_reset_vclass_definition (ctemplate);
 	    }
 	}
-
-      ctemplate = dbt_create_vclass (class_name);
+      else
+	{
+	  ctemplate = dbt_create_vclass (class_name);
+	}
       break;
 
     default:
@@ -10276,6 +10901,36 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   switch (node->info.create_entity.entity_type)
     {
     case PT_VCLASS:
+      if (replaced_view != NULL)
+	{
+	  /* the check option and the comment of the replaced view are not kept */
+	  error = sm_set_class_flag (class_obj, SM_CLASSFLAG_WITHCHECKOPTION, 0);
+	  if (error == NO_ERROR)
+	    {
+	      error = sm_set_class_flag (class_obj, SM_CLASSFLAG_LOCALCHECKOPTION, 0);
+	    }
+	  if (error == NO_ERROR && node->info.create_entity.vclass_comment == NULL)
+	    {
+	      error = sm_set_class_comment (class_obj, NULL);
+	    }
+	  if (error == NO_ERROR)
+	    {
+	      /* A view has no instances, so the old representations that the new definition appended are not needed.
+	       * Remove them, as the builder of the system vclasses does, so that they do not pile up in the class
+	       * record each time the view is replaced. */
+	      error = sm_destroy_representations (class_obj);
+	    }
+	  if (error == NO_ERROR)
+	    {
+	      error = sm_update_class_timestamp (class_obj);
+	    }
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+	  do_flush_class_mop = true;
+	}
+
       if (node->info.create_entity.with_check_option == PT_CASCADED)
 	{
 	  error = sm_set_class_flag (class_obj, SM_CLASSFLAG_WITHCHECKOPTION, 1);
@@ -10286,7 +10941,7 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       if (error != NO_ERROR)
 	{
-	  break;
+	  goto error_exit;
 	}
 
       comment_node = node->info.create_entity.vclass_comment;
@@ -10349,6 +11004,35 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	   * catalog information is incorrect under non-autocommit mode. */
 	  do_flush_class_mop = true;
 	}
+
+      if (create_like)
+	{
+	  is_replication_on = !(source_class->flags & SM_CLASSFLAG_DATA_REPLICATION_OFF);
+	}
+      else
+	{
+	  is_replication_on = IS_CREATE_STMT_SET_REPL_OPTION (tbl_opt_replication);
+	}
+
+      if (is_replication_on)
+	{
+	  error = check_ha_repl_constraint (class_obj);
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+	}
+      else
+	{
+	  error = sm_set_class_flag (class_obj, SM_CLASSFLAG_DATA_REPLICATION_OFF, TRUE);
+	  if (error != NO_ERROR)
+	    {
+	      break;
+	    }
+
+	  do_flush_class_mop = true;
+	}
+
       if (tbl_opt_encrypt)
 	{
 	  encrypt_node = tbl_opt_encrypt->info.table_option.val;
@@ -10650,7 +11334,8 @@ do_recreate_renamed_class_indexes (const PARSER_CONTEXT * parser, const char *co
     {
       error = sm_add_constraint (classmop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				 saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				 saved->func_index_info, saved->comment, saved->index_status);
+				 saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				 &saved->updated_time);
 
       if (error != NO_ERROR)
 	{
@@ -11057,9 +11742,9 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
       goto exit;
     }
 
-  is_srv_update_needed = (((change_mode == SM_ATTR_CHG_WITH_ROW_UPDATE || change_mode == SM_ATTR_CHG_BEST_EFFORT)
-			   && attr_chg_prop.name_space == ID_ATTRIBUTE)
-			  || is_att_prop_set (attr_chg_prop.p[P_TYPE], ATT_CHG_TYPE_NUMERIC_PREC_INCR)) ? true : false;
+  /* ATT_CHG_TYPE_NUMERIC_PREC_INCR changes only the schema, the rows keep their digits and scale */
+  is_srv_update_needed = ((change_mode == SM_ATTR_CHG_WITH_ROW_UPDATE || change_mode == SM_ATTR_CHG_BEST_EFFORT)
+			  && attr_chg_prop.name_space == ID_ATTRIBUTE) ? true : false;
   if (is_srv_update_needed)
     {
       COPY_OID (&class_oid, &(ctemplate->op->oid_info.oid));
@@ -11083,6 +11768,21 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
     }
   /* set NULL, avoid 'abort_class' in case of error */
   ctemplate = NULL;
+
+  /* A clause that drops NOT NULL from the replication key is checked here, before the rows are rewritten,
+   * so that a clause bound to fail does not pay for the rewrite first. The new constraints of the clause do
+   * not exist yet at this point: a clause that adds a PRIMARY KEY keeps the key, so it is left to the check
+   * that follows the whole statement. */
+  if (is_srv_update_needed && alter->next == NULL
+      && is_att_prop_set (attr_chg_prop.p[P_NOT_NULL], ATT_CHG_PROPERTY_LOST)
+      && !is_att_prop_set (attr_chg_prop.p[P_S_CONSTR_PK], ATT_CHG_PROPERTY_GAINED))
+    {
+      error = check_ha_repl_constraints_in_hierarchy (class_obj);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+    }
 
   /* ALTER does not move stored values, so a value already in OOS stays there after its column gains FORCE_INLINE.
    * Reject the ALTER if any existing row would no longer fit in a page under FORCE_INLINE; otherwise every later
@@ -11160,7 +11860,8 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 						 (const char **) saved_constr->att_names, saved_constr->asc_desc,
 						 saved_constr->prefix_length, false, saved_constr->filter_predicate,
 						 saved_constr->func_index_info, saved_constr->comment,
-						 saved_constr->index_status);
+						 saved_constr->index_status, &saved_constr->created_time,
+						 &saved_constr->updated_time);
 		      if (error != NO_ERROR)
 			{
 			  goto exit;
@@ -11171,7 +11872,9 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	}
     }
 
-  if (is_srv_update_needed || is_att_prop_set (attr_chg_prop.p[P_TYPE], ATT_CHG_TYPE_PREC_INCR))
+  /* the indexes of a NUMERIC changed by its schema only are made again for the new key domain */
+  if (is_srv_update_needed || is_att_prop_set (attr_chg_prop.p[P_TYPE], ATT_CHG_TYPE_PREC_INCR)
+      || is_att_prop_set (attr_chg_prop.p[P_TYPE], ATT_CHG_TYPE_NUMERIC_PREC_INCR))
     {
       error = do_drop_att_constraints (class_mop, attr_chg_prop.constr_info);
       if (error != NO_ERROR)
@@ -11184,6 +11887,14 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	{
 	  assert (att_id >= 0);
 	  assert (!OID_ISNULL (&class_oid));
+
+	  /* stamp before the rows: vacuum lets no log archive go while the last log block holds a pending MVCC record,
+	   * so a _db_class write after the rows would keep the archives of the whole update on an idle database */
+	  error = sm_update_class_timestamp (class_mop);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
 
 	  if (has_partitions)
 	    {
@@ -11843,6 +12554,140 @@ exit:
 }
 
 /*
+ * do_alter_change_replication() - handle the replication option
+ *   return: Error code
+ *   class_mop(in/out): Class MOP to apply the option
+ *   replication_node(in): Parse tree node containing replication option
+ *
+ * Note: If the option is omitted, or if "on|off" is omitted,
+ *       the default value is set to "on".
+ */
+static int
+do_alter_change_replication (PARSER_CONTEXT * const parser, PT_NODE * const alter)
+{
+  int error = NO_ERROR;
+  int is_partition = DB_NOT_PARTITIONED_CLASS;
+  const char *entity_name = NULL;
+  DB_OBJECT *class_obj = NULL;
+  DB_CTMPL *ctemplate = NULL;
+  MOP class_mop = NULL;
+  MOP *sub_partitions = NULL;
+  bool tran_saved = false;
+  PT_NODE *replication_node = alter->info.alter.alter_clause.replication.tbl_replication;
+  bool replication_off = !IS_ALTER_STMT_SET_REPL_OPTION (replication_node);
+
+  if (!HA_DISABLED () && prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      error = ER_HA_REPLICATION_OPTION_CHANGE_NOT_ALLOWED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      goto exit;
+    }
+
+  error = tran_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_REPLICATION);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  tran_saved = true;
+
+  entity_name = alter->info.alter.entity_name->info.name.original;
+  if (entity_name == NULL)
+    {
+      error = ER_UNEXPECTED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, "Expecting a class or virtual class name.");
+      goto exit;
+    }
+
+  class_obj = db_find_class (entity_name);
+  if (class_obj == NULL)
+    {
+      error = er_errid ();
+      goto exit;
+    }
+
+  error = locator_flush_class (class_obj);
+  if (error != NO_ERROR)
+    {
+      /* don't overwrite error */
+      goto exit;
+    }
+  /* get exclusive lock on class */
+  if (locator_fetch_class (class_obj, DB_FETCH_WRITE) == NULL)
+    {
+      error = ER_FAILED;
+      goto exit;
+    }
+
+  ctemplate = dbt_edit_class (class_obj);
+  if (ctemplate == NULL)
+    {
+      /* when dbt_edit_class fails (e.g. because the server unilaterally aborts us), we must record the associated
+       * error message into the parser.  Otherwise, we may get a confusing error msg of the form: "so_and_so is not a
+       * class". */
+      pt_record_error (parser, parser->statement_number - 1, alter->line_number, alter->column_number, er_msg (), NULL);
+      error = er_errid ();
+      goto exit;
+    }
+
+  class_mop = ctemplate->op;
+  error = sm_set_class_flag (class_mop, SM_CLASSFLAG_DATA_REPLICATION_OFF, replication_off);
+  if (error != NO_ERROR)
+    {
+      error = er_errid ();
+      goto exit;
+    }
+
+  error = sm_partitioned_class_type (class_mop, &is_partition, NULL, &sub_partitions);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  if (is_partition == DB_PARTITIONED_CLASS)
+    {
+      for (int i = 0; sub_partitions[i] != NULL; i++)
+	{
+	  error = sm_set_class_flag (sub_partitions[i], SM_CLASSFLAG_DATA_REPLICATION_OFF, replication_off);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+	}
+    }
+
+  /* force schema update to server */
+  class_obj = dbt_finish_class (ctemplate);
+  if (class_obj == NULL)
+    {
+      error = er_errid ();
+      goto exit;
+    }
+
+  /* set NULL, avoid 'abort_class' in case of error */
+  ctemplate = NULL;
+
+exit:
+  if (ctemplate != NULL)
+    {
+      dbt_abort_class (ctemplate);
+      ctemplate = NULL;
+    }
+
+  if (sub_partitions != NULL)
+    {
+      free_and_init (sub_partitions);
+    }
+
+  if (error != NO_ERROR && tran_saved && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_REPLICATION);
+    }
+
+  return error;
+}
+
+/*
  * do_change_att_schema_only() - Change an attribute of a class object
  *   return: Error code
  *   parser(in): Parser context
@@ -11949,6 +12794,41 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
   /* default_value is either NULL or pointing to address of stack_value */
   assert (default_value == NULL || default_value == &stack_value);
   new_default = default_value;
+
+  /* without a DEFAULT / ON UPDATE clause the old expression is kept: it must fit the new type as in CREATE */
+  if (attr_chg_prop->name_space == ID_ATTRIBUTE && attr_chg_prop->new_name_space == ID_ATTRIBUTE
+      && !is_att_prop_set (attr_chg_prop->p[P_TYPE], ATT_CHG_PROPERTY_UNCHANGED)
+      && (attribute->info.attr_def.data_default == NULL || attribute->info.attr_def.on_update == DB_DEFAULT_NONE))
+    {
+      SM_ATTRIBUTE *old_att = NULL;
+
+      error = smt_find_attribute (ctemplate, attr_name, 0, &old_att);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+      /* an AUTO_INCREMENT drops the DEFAULT instead of keeping it */
+      if (attribute->info.attr_def.data_default == NULL
+	  && !is_att_prop_set (attr_chg_prop->p[P_DEFAULT_VALUE], ATT_CHG_PROPERTY_LOST))
+	{
+	  error = do_check_kept_default_expr (parser, old_att, attribute);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+	}
+      if (attribute->info.attr_def.on_update == DB_DEFAULT_NONE)
+	{
+	  attribute->info.attr_def.on_update = old_att->on_update_default_expr;
+	  error = check_default_on_update_clause (parser, attribute);
+	  attribute->info.attr_def.on_update = DB_DEFAULT_NONE;
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+	}
+    }
+
   pt_get_default_expression_from_data_default_node (parser, attribute->info.attr_def.data_default, &new_default_expr);
 
   attr_db_domain = pt_node_to_db_domain (parser, attribute, ctemplate->name);
@@ -12142,6 +13022,8 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
 
       AU_SAVE_AND_DISABLE (save);
 
+      /* before the delete takes the row's X lock, as in do_drop_serial () */
+      (void) serial_decache (&serial_obj_id);
       error = obj_delete (found_att->auto_increment);
 
       AU_RESTORE (save);
@@ -12882,7 +13764,11 @@ build_attr_change_map (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * 
       else if (TP_DOMAIN_TYPE (attr_db_domain) == TP_DOMAIN_TYPE (att->domain)
 	       && TP_DOMAIN_TYPE (attr_db_domain) == DB_TYPE_NUMERIC)
 	{
-	  if (attr_db_domain->scale == att->domain->scale && attr_db_domain->precision > att->domain->precision)
+	  /* a stored value carries its digits and scale, so a fixed NUMERIC read as a float one, or with more
+	   * precision and the same scale, needs no change to its rows */
+	  if ((attr_db_domain->precision == DB_DEFAULT_NUMERIC_PRECISION
+	       && att->domain->precision != DB_DEFAULT_NUMERIC_PRECISION)
+	      || (attr_db_domain->scale == att->domain->scale && attr_db_domain->precision > att->domain->precision))
 	    {
 	      attr_chg_properties->p[P_TYPE] |= ATT_CHG_TYPE_NUMERIC_PREC_INCR;
 	    }
@@ -14594,6 +15480,61 @@ exit_on_coerce_error:
 
 
 /*
+ * do_check_kept_default_expr () - check the default expression an attribute keeps through MODIFY / CHANGE
+ *	without a DEFAULT clause against its new type, the way CREATE checks a DEFAULT it is given
+ *   return: error code
+ *   parser(in): parser context
+ *   att(in): the attribute as it is before the change
+ *   attribute(in): its PT_ATTR_DEF, of the new type and without a DEFAULT clause
+ */
+static int
+do_check_kept_default_expr (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_NODE * attribute)
+{
+  PT_NODE *expr, *data_default;
+  DB_VALUE value;
+  DB_VALUE *value_p = &value;
+  int error;
+
+  assert (attribute->info.attr_def.data_default == NULL);
+
+  if (att->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE)
+    {
+      return NO_ERROR;
+    }
+
+  expr = pt_make_default_value_tree_from_default_expr (parser, &att->default_value.default_expr);
+  if (expr == NULL)
+    {
+      PT_ERRORm (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      return er_errid ();
+    }
+
+  /* the rebuilt tree has no source position: report its errors at the column */
+  expr->buffer_pos = attribute->buffer_pos;
+  expr->line_number = attribute->line_number;
+  expr->column_number = attribute->column_number;
+
+  data_default = pt_make_data_default_expr_node (parser, expr);
+  if (data_default == NULL)
+    {
+      parser_free_tree (parser, expr);
+      PT_ERRORm (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      return er_errid ();
+    }
+
+  /* the check only: the attribute keeps its stored default expression */
+  db_make_null (&value);
+  attribute->info.attr_def.data_default = data_default;
+  error = get_att_default_from_def (parser, attribute, &value_p, NULL);
+  attribute->info.attr_def.data_default = NULL;
+  pr_clear_value (&value);
+
+  return error;
+}
+
+/*
  * get_hard_default_for_type() - Get a hard-coded default value for the given
  *				 type, or NULL if there is no such value.
  *
@@ -15225,7 +16166,8 @@ do_recreate_att_constraints (MOP class_mop, SM_CONSTRAINT_INFO * constr_info_lis
 	  error =
 	    sm_add_constraint (class_mop, constr->constraint_type, constr->name, (const char **) constr->att_names,
 			       constr->asc_desc, constr->prefix_length, false, constr->filter_predicate,
-			       constr->func_index_info, constr->comment, constr->index_status);
+			       constr->func_index_info, constr->comment, constr->index_status, &constr->created_time,
+			       &constr->updated_time);
 
 	  if (error != NO_ERROR)
 	    {
@@ -16026,6 +16968,8 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
   char *query_str = NULL;
   size_t query_str_len = 0;
   int saved_func_index_pos = -1, saved_attr_index_start = -1;
+  bool saved_is_desc = false;
+  TP_DOMAIN *desc_domain = NULL;
   bool free_packing_buff = false;
   bool free_parser = false;
   SM_FUNCTION_INFO *fi_info = NULL;
@@ -16141,11 +17085,13 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 
   saved_func_index_pos = fi_info->col_id;
   saved_attr_index_start = fi_info->attr_index_start;
+  saved_is_desc = (fi_info->fi_domain != NULL && fi_info->fi_domain->is_desc);
   if (constr)
     {
       /* free previous function index info */
       sm_free_function_index_info (fi_info);
       free_and_init (fi_info);
+      constr->func_index_info = NULL;
     }
   else
     {
@@ -16162,6 +17108,22 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
       goto error;
     }
 
+  /* a select list carries no direction, and fi_domain is shared by the domain cache, so change a copy */
+  if (fi_info_ws->fi_domain->is_desc != saved_is_desc)
+    {
+      desc_domain = tp_domain_copy (fi_info_ws->fi_domain, false);
+      if (desc_domain == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (TP_DOMAIN));
+	  sm_free_function_index_info (fi_info_ws);
+	  db_ws_free (fi_info_ws);
+	  goto error;
+	}
+      desc_domain->is_desc = saved_is_desc;
+      fi_info_ws->fi_domain = tp_domain_cache (desc_domain);
+    }
+
   if (constr)
     {
       /* original function index uses WS storage, switch to normal heap storage */
@@ -16170,6 +17132,7 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (SM_FUNCTION_INFO));
+	  sm_free_function_index_info (fi_info_ws);
 	  db_ws_free (fi_info_ws);
 	  goto error;
 	}
@@ -16960,7 +17923,8 @@ do_recreate_saved_indexes (MOP classmop, SM_CONSTRAINT_INFO * index_save_info)
 	{
 	  error = sm_add_constraint (classmop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				     saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				     saved->func_index_info, saved->comment, saved->index_status);
+				     saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				     &saved->updated_time);
 
 	  if (error != NO_ERROR)
 	    {

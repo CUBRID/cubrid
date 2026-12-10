@@ -317,6 +317,7 @@ extern "C"
   extern char *er_get_ermsg_from_area_error (char *buffer);
   extern char *er_get_area_error (char *buffer, int *length);
   extern int er_set_area_error (char *server_area);
+  extern void er_set_without_log (int err_id, int severity, const char *msg);
   extern void er_stack_push (void);
   extern void er_stack_push_if_exists (void);
   extern void er_stack_pop (void);

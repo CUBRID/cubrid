@@ -34,6 +34,8 @@ extern int ux_database_reconnect (void);
 extern int ux_is_database_connected (void);
 extern void ux_reset_executed (void);
 extern bool ux_executed_may_write (void);
+extern void ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle);
+extern void ux_stmt_cache_lend_to_routines (void);
 extern int ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * ne_buf, T_REQ_INFO * req_info,
 		       unsigned int query_seq_num, int replace_rule_idx);
 extern int ux_end_tran (int tran_type, bool reset_con_status, bool ddl_audit_log);
@@ -78,6 +80,11 @@ extern int ux_get_query_info (int srv_h_id, char info_type, T_NET_BUF * net_buf)
 extern int ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf);
 extern void ux_get_default_setting (void);
 extern void ux_set_default_setting (void);
+extern int ux_restore_session_state (bool is_reused_session);
+extern void ux_end_resend_window (void);
+extern void ux_record_session_restore (void);
+extern bool ux_is_resent_tran_setting (int param_name, int value);
+extern void ux_keep_tran_setting (int param_name, int value);
 extern int ux_check_object (DB_OBJECT * obj, T_NET_BUF * net_buf);
 extern int ux_schema_info (int schema_type, char *arg1, char *arg2, char *arg3, char flag, T_NET_BUF * net_buf,
 			   T_REQ_INFO * req_info, unsigned int query_seq_num);
