@@ -79,6 +79,7 @@ net_server_init (void)
   /* ping */
   req_p = &net_Requests[NET_SERVER_PING];
   req_p->processing_function = server_ping;
+  req_p->min_request_size = OR_INT_SIZE;
 
   /* boot */
   req_p = &net_Requests[NET_SERVER_BO_INIT_SERVER];
@@ -89,14 +90,17 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_BO_UNREGISTER_CLIENT];
   req_p->processing_function = sboot_notify_unregister_client;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BO_BACKUP];
   req_p->action_attribute = (CHECK_AUTHORIZATION | IN_TRANSACTION);
   req_p->processing_function = sboot_backup;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BO_ADD_VOLEXT];
   req_p->action_attribute = (CHECK_AUTHORIZATION | IN_TRANSACTION);
   req_p->processing_function = sboot_add_volume_extension;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BO_CHECK_DBCONSISTENCY];
   req_p->action_attribute = (CHECK_AUTHORIZATION | IN_TRANSACTION);
@@ -117,10 +121,12 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BO_CHANGE_HA_MODE];
   req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = sboot_change_ha_mode;
+  req_p->min_request_size = OR_INT_SIZE * 3;
 
   req_p = &net_Requests[NET_SERVER_BO_NOTIFY_HA_LOG_APPLIER_STATE];
   req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = sboot_notify_ha_log_applier_state;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BO_COMPACT_DB];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | CHECK_AUTHORIZATION | IN_TRANSACTION);
@@ -130,6 +136,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BO_HEAP_COMPACT];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | CHECK_AUTHORIZATION | IN_TRANSACTION);
   req_p->processing_function = sboot_heap_compact;
+  req_p->min_request_size = OR_OID_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BO_COMPACT_DB_START];
   req_p->action_attribute = IN_TRANSACTION;
@@ -159,14 +166,17 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_TM_SERVER_END_TOPOP];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = stran_server_end_topop;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_TM_SERVER_SAVEPOINT];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = stran_server_savepoint;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_TM_SERVER_PARTIAL_ABORT];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = stran_server_partial_abort;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_TM_SERVER_HAS_UPDATED];
   req_p->processing_function = stran_server_has_updated;
@@ -176,6 +186,7 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_TM_ISBLOCKED];
   req_p->processing_function = stran_is_blocked;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_TM_WAIT_SERVER_ACTIVE_TRANS];
   req_p->action_attribute = IN_TRANSACTION;
@@ -184,10 +195,12 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_TM_SERVER_GET_GTRINFO];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = stran_server_get_global_tran_info;
+  req_p->min_request_size = OR_INT_SIZE * 2;
 
   req_p = &net_Requests[NET_SERVER_TM_SERVER_SET_GTRINFO];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = stran_server_set_global_tran_info;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_TM_SERVER_2PC_START];
   req_p->action_attribute = IN_TRANSACTION;
@@ -205,10 +218,12 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_TM_SERVER_2PC_ATTACH_GT];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = stran_server_2pc_attach_global_tran;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_TM_SERVER_2PC_PREPARE_GT];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = stran_server_2pc_prepare_global_tran;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_TM_LOCAL_TRANSACTION_ID];
   req_p->processing_function = stran_get_local_transaction_id;
