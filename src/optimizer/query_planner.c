@@ -2580,9 +2580,12 @@ qo_top_plan_new (QO_PLAN * plan)
 		  plan->iscan_sort_list = NULL;
 		}
 
-	      /* if the order by is not skipped we drop the plan because it didn't helped us */
+	      /* if the order by is not skipped we drop the plan because it didn't helped us. A join over a full index
+	       * scan generated for the GROUP BY order is dropped only when the scan is priced as stopping at the LIMIT
+	       * groups (CBRD-27685), which a join that does not skip reads whole; without a LIMIT it is priced whole and
+	       * the join sorts, as when it is the only plan of its node under USING INDEX (CBRD-27187) */
 	      if (qo_is_iscan_from_groupby (plan) || qo_is_iscan_from_orderby (plan)
-		  || (plan->plan_type == QO_PLANTYPE_JOIN
+		  || (plan->plan_type == QO_PLANTYPE_JOIN && plan->info->planner->groupby_limit_groups > 0.0
 		      && qo_walk_plan_tree (plan, qo_check_groupby_iscan, NULL) != NO_ERROR))
 		{
 		  qo_worst_cost (plan);
