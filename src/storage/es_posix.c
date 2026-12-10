@@ -436,7 +436,8 @@ es_is_lob_file_path (const char *path)
  *       An absolute path must be under lob_base_path, or name a LOB file of the form
  *       es_get_unique_name makes: the servers before relative locators wrote the absolute
  *       path into the locator, and unloaddb/loaddb carry it to a database whose
- *       lob_base_path is another directory.
+ *       lob_base_path is another directory. Such a path must exist, and must still have
+ *       that form once its links are resolved.
  */
 int
 es_posix_check_client_path (const char *path)
@@ -478,7 +479,13 @@ es_posix_check_client_path (const char *path)
 
   if (es_is_lob_file_path (path))
     {
-      return NO_ERROR;
+      char resolved[PATH_MAX];
+
+      /* the name must not be a link to a file of another form, such as the key file */
+      if (realpath (path, resolved) != NULL && es_is_lob_file_path (resolved))
+	{
+	  return NO_ERROR;
+	}
     }
 
 invalid:

@@ -10581,7 +10581,7 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	}
       else if ((size_t) ret < count)
 	{
-	  memset (buf + ret, 0, count - (size_t) ret);
+	  memset ((char *) buf + ret, 0, count - (size_t) ret);
 	}
 
       ptr = or_pack_int64 (reply, (INT64) ret);
