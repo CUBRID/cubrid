@@ -416,19 +416,24 @@ net_server_init (void)
   /* log */
   req_p = &net_Requests[NET_SERVER_LOG_RESET_WAIT_MSECS];
   req_p->processing_function = slogtb_reset_wait_msecs;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LOG_RESET_ISOLATION];
   req_p->processing_function = slogtb_reset_isolation;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LOG_SET_INTERRUPT];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slogtb_set_interrupt;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_STAT];
   req_p->processing_function = slogpb_dump_stat;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_TRANTB];
   req_p->processing_function = slogtb_get_pack_tran_table;
+  req_p->min_request_size = OR_INT_SIZE;
 
   /* DBA only: it shows the remote connection (URL, user) of every distributed transaction */
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_GLOBAL_TRAN];
@@ -437,18 +442,23 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_TRANTB];
   req_p->processing_function = slogtb_dump_trantable;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LOG_FIND_LOB_LOCATOR];
   req_p->processing_function = slog_find_lob_locator;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LOG_ADD_LOB_LOCATOR];
   req_p->processing_function = slog_add_lob_locator;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LOG_CHANGE_STATE_OF_LOCATOR];
   req_p->processing_function = slog_change_state_of_locator;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LOG_DROP_LOB_LOCATOR];
   req_p->processing_function = slog_drop_lob_locator;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LOG_CHECKPOINT];
   req_p->processing_function = slog_checkpoint;
@@ -456,10 +466,12 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOG_SET_SUPPRESS_REPL_ON_TRANSACTION];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slogtb_set_suppress_repl_on_transaction;
+  req_p->min_request_size = OR_INT_SIZE;
 
   /* lock */
   req_p = &net_Requests[NET_SERVER_LK_DUMP];
   req_p->processing_function = slock_dump;
+  req_p->min_request_size = OR_INT_SIZE * 2;
 
   /* b-tree */
   req_p = &net_Requests[NET_SERVER_BTREE_ADDINDEX];
@@ -680,6 +692,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_REPL_INFO];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = srepl_set_info;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_REPL_LOG_GET_APPEND_LSA];
   req_p->action_attribute = IN_TRANSACTION;
@@ -689,6 +702,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOGWR_GET_LOG_PAGES];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slogwr_get_log_pages;
+  req_p->min_request_size = OR_INT64_SIZE + OR_INT_SIZE * 2;
 
   /* shutdown */
   req_p = &net_Requests[NET_SERVER_SHUTDOWN];
@@ -802,9 +816,11 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT];
   req_p->processing_function = slogtb_import_mvcc_snapshot;
+  req_p->min_request_size = OR_INT_SIZE * 2;
 
   req_p = &net_Requests[NET_SERVER_LOCK_RR];
   req_p->processing_function = stran_lock_rep_read;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_TZ_GET_CHECKSUM];
   req_p->processing_function = sboot_get_timezone_checksum;
@@ -871,6 +887,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_CHKSUM_REPL];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = schksum_insert_repl_log_and_demote_table_lock;
+  req_p->min_request_size = OR_OID_SIZE + OR_INT_SIZE;
 
   /* check active user exist or not */
   req_p = &net_Requests[NET_SERVER_AU_DOES_ACTIVE_USER_EXIST];
@@ -887,6 +904,7 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_SUPPLEMENT_STMT];
   req_p->processing_function = slog_supplement_statement;
+  req_p->min_request_size = OR_OID_SIZE * 2 + OR_INT_SIZE * 3;
 
   /* for CDC */
   req_p = &net_Requests[NET_SERVER_CDC_START_SESSION];
