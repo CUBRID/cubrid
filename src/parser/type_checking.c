@@ -23244,6 +23244,26 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 	  dom_hv = tp_domain_cache (dom_hv);
 	  SET_EXPECTED_DOMAIN (node, dom_hv);
 	}
+      else if (node->info.host_var.typed_by_value && PT_IS_CHAR_STRING_TYPE (node->type_enum)
+	       && node->expected_domain == NULL && node->data_type != NULL
+	       && (node->data_type->info.data_type.collation_id != coll_id
+		   || node->data_type->info.data_type.units != codeset))
+	{
+	  /* CBRD-25678: a host variable typed by its value (pt_type_host_var_by_value) is sent in the codeset and
+	   * collation of its value, as a string literal is written in its own: wrap it with a cast as the literal is
+	   * wrapped. Its position stays value-typed (no expected domain), so the plan serves values of any length. */
+	  wrap_dt = parser_new_node (parser, PT_DATA_TYPE);
+	  if (wrap_dt == NULL)
+	    {
+	      goto cannot_coerce;
+	    }
+	  wrap_dt->type_enum = node->type_enum;
+	  wrap_dt->info.data_type.precision = TP_FLOATING_PRECISION_VALUE;
+	  wrap_dt->info.data_type.collation_id = coll_id;
+	  wrap_dt->info.data_type.units = codeset;
+	  wrap_dt->info.data_type.collation_flag = TP_DOMAIN_COLL_NORMAL;
+	  force_mode = false;
+	}
       break;
     default:
       /* by default, no not coerce */
@@ -23361,13 +23381,15 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 	{
 	  /* We wrap with cast when: - force_mode is disabled (we apply new collation on existing node), and - it is a
 	   * string literal node with different codeset - it is a other node type with differrent collation - it is not
-	   * a CAST expression - it is not HOST_VAR node */
+	   * a CAST expression - it is not HOST_VAR node, unless the host variable is typed by its value (CBRD-25678,
+	   * wrap_dt made above) */
 	  if (!force_mode
 	      && ((node->data_type != NULL
 		   && ((is_string_literal == false && node->data_type->info.data_type.collation_id != coll_id)
 		       || node->data_type->info.data_type.units != codeset)) || wrap_dt != NULL)
 	      && (node->node_type != PT_EXPR || node->info.expr.op != PT_CAST
-		  || pt_cast_needs_wrap_for_collation (node, codeset)) && node->node_type != PT_HOST_VAR)
+		  || pt_cast_needs_wrap_for_collation (node, codeset))
+	      && (node->node_type != PT_HOST_VAR || node->info.host_var.typed_by_value))
 	    {
 	      if (wrap_dt == NULL)
 		{

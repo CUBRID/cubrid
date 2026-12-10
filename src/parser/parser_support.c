@@ -5391,6 +5391,7 @@ pt_type_host_var_by_value (PARSER_CONTEXT * parser, PT_NODE * hv)
       return false;
     }
   TP_DOMAIN *domain = pt_host_var_value_domain (parser, hv->info.host_var.index);
+  hv->info.host_var.typed_by_value = true;
   if (TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
     {
       /* pt_db_to_type_enum gives no type for it */
