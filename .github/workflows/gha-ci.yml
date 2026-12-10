@@ -162,6 +162,16 @@ env:
       GIT_COMMITTER_NAME=gha-ci GIT_COMMITTER_EMAIL=gha-ci@localhost GIT_COMMITTER_DATE="@$t +0000" \
         git -C "$d" commit-tree "$tree" -p "$2" -p "$3" -m "Merge $3 into $2"
     }
+    # <dir> <node mirror>: a bare repo for tmp_merge. A checkout can be shallow, and merge-tree needs the history.
+    # Borrowing the mirror's objects, a fetch into it takes only what the node copy lacks.
+    merge_repo() {
+      git init -q --bare "$1" || return 1
+      if [ -d "$2/objects" ]; then
+        echo "$2/objects" > "$1/objects/info/alternates"
+      else
+        echo "::warning::no node mirror at $2; fetching the whole history"
+      fi
+    }
     # <dir> <branch> <theirs> <merge> <bundle> <url>: <dir> is on ours; leaves it on <merge> as <branch>.
     # The build image's git predates merge-tree, so every job takes the merge job's commit from its bundle.
     apply_merge() {
@@ -721,15 +731,8 @@ jobs:
             { echo "- \`$1\`"; printf '%s\n' "$2" | head -50 | sed 's/^/  - `/; s/$/`/'; } >> /tmp/conflicts.md
           }
 
-          # Bare, borrowing the node copy's objects: only the commits since the copy was refreshed are fetched.
           eng=/tmp/cubrid.git
-          git init -q --bare "$eng"
-          mirror=/home/ci/seed/build/cubrid.git
-          if [ -d "$mirror/objects" ]; then
-            echo "$mirror/objects" > "$eng/objects/info/alternates"
-          else
-            echo "::warning::no node copy at $mirror; fetching the engine history whole"
-          fi
+          merge_repo "$eng" /home/ci/seed/build/cubrid.git
           ENGINE_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
           for c in "$SHA" "$E"; do
             fetch "$eng" "$ENGINE_URL" "$c" || { echo "::error::could not fetch $c from $ENGINE_URL"; exit 1; }
@@ -751,9 +754,9 @@ jobs:
             suite=${suite_of[$repo]}
             dir="$WORKDIR/$repo"
             url="https://github.com/CUBRID/${repo}.git"
-            overlay "$(attr "$suite" tc_seed)" "/rw/$repo" "$dir"
-            use_token
             if [ -z "$RERUN_FROM" ]; then
+              overlay "$(attr "$suite" tc_seed)" "/rw/$repo" "$dir"
+              use_token
               # The pin table is read here, once for the run: plan and the shards take the commit this chose.
               rc=0
               ENGINE_COMMIT="$E" BRANCH_TESTCASES="$BASE" BRANCH_TESTTOOLS=develop \
@@ -768,18 +771,19 @@ jobs:
               [ "$ck_sha" = "$(git -C "$dir" rev-parse HEAD)" ] || {
                 echo "::error::$repo is at $(git -C "$dir" rev-parse HEAD), not the $ck_sha its [checkout] line names"; exit 1; }
               T[$repo]=$ck_sha; label[$repo]=$ck_label
-            else
-              fetch "$dir" "$url" "${T[$repo]}" || { echo "::error::could not fetch ${T[$repo]} from $repo"; exit 1; }
             fi
+            mr="/tmp/$repo.git"
+            merge_repo "$mr" "$(attr "$suite" tc_seed).git"
             use_token
-            fetch "$dir" "$url" "refs/heads/tc/pr-$PR" || {
+            fetch "$mr" "$url" "${T[$repo]}" || { echo "::error::could not fetch ${T[$repo]} from $repo"; exit 1; }
+            fetch "$mr" "$url" "refs/heads/tc/pr-$PR" || {
               echo "::error::$repo has no tc/pr-$PR. TC Branch Sync creates it when the pull request opens"; exit 1; }
-            ours=$(git -C "$dir" rev-parse FETCH_HEAD)
+            ours=$(git -C "$mr" rev-parse FETCH_HEAD)
             rc=0
-            m=$(tmp_merge "$dir" "$ours" "${T[$repo]}") || rc=$?
+            m=$(tmp_merge "$mr" "$ours" "${T[$repo]}") || rc=$?
             case "$rc" in
-              0) git -C "$dir" update-ref refs/gha-ci/merge "$m"
-                 git -C "$dir" bundle create -q "$MERGE_DIR/$repo.bundle" refs/gha-ci/merge "^$ours" "^${T[$repo]}"
+              0) git -C "$mr" update-ref refs/gha-ci/merge "$m"
+                 git -C "$mr" bundle create -q "$MERGE_DIR/$repo.bundle" refs/gha-ci/merge "^$ours" "^${T[$repo]}"
                  printf '[checkout] %s @ tc/pr-%s %s + %s %s -> %s\n' \
                    "$repo" "$PR" "$ours" "${label[$repo]}" "${T[$repo]}" "$m" >> "$MERGE_DIR/checkout" ;;
               1) conflict "$repo" "$m" ;;
@@ -788,8 +792,8 @@ jobs:
           done
 
           if [ -n "$INPUT_TT" ]; then
-            ctp="$WORKDIR/cubrid-testtools"
-            [ -d "$ctp/.git" ] || git clone -q --no-checkout "$CTP_URL" "$ctp"
+            ctp=/tmp/cubrid-testtools.git
+            merge_repo "$ctp" "$CTP_SEED.git"
             fetch "$ctp" "$CTP_URL" "refs/heads/$INPUT_TT" || {
               echo "::error::cubrid-testtools has no branch '$INPUT_TT'. Push it there first, or drop testtools="; exit 1; }
             ours=$(git -C "$ctp" rev-parse FETCH_HEAD)
@@ -1405,20 +1409,23 @@ jobs:
               if [ -n "$INPUT_PR" ] && [ "$src_branch" != "tc/pr-$INPUT_PR" ]; then
                 echo "::error::run $RERUN_FROM tested $repo from $src_branch, not tc/pr-$INPUT_PR: it is not a run of this PR"; exit 1
               fi
-              for c in $ck_ours $ck_theirs $ck_sha; do
+              for c in $ck_ours $ck_theirs; do
                 git -C "$dir" cat-file -e "$c^{commit}" 2>/dev/null && continue
-                # The source run's merge was never pushed: it is made again below.
-                [ "$c" != "$ck_sha" ] || [ -z "$ck_ours" ] || continue
                 use_token
                 git -C "$dir" fetch -q --no-tags "https://github.com/CUBRID/${repo}.git" "$c" || {
                   echo "::error::could not fetch $repo $c, a tc commit run $RERUN_FROM read"; exit 1; }
               done
               since=$ck_sha
+              # The source run's merge was never pushed: it comes back from that run's bundle, checked against its record.
               if [ -n "$ck_ours" ]; then
-                again=$(tmp_merge "$dir" "$ck_ours" "$ck_theirs") || {
-                  echo "::error::could not merge $repo $ck_theirs into $ck_ours again, as run $RERUN_FROM did"; exit 1; }
-                [ "$again" = "$ck_sha" ] || {
-                  echo "::error::merging $repo $ck_theirs into $ck_ours again gives $again, not the $ck_sha run $RERUN_FROM tested"; exit 1; }
+                git -C "$dir" fetch -q --no-tags "$CI_ROOT/runs/$RERUN_FROM/merge/$repo.bundle" refs/gha-ci/merge || {
+                  echo "::error::could not read the $repo merge run $RERUN_FROM made"; exit 1; }
+                [ "$(git -C "$dir" rev-parse FETCH_HEAD)" = "$ck_sha" ] || {
+                  echo "::error::the $repo bundle of run $RERUN_FROM holds $(git -C "$dir" rev-parse FETCH_HEAD), not the $ck_sha it tested"; exit 1; }
+              elif ! git -C "$dir" cat-file -e "$since^{commit}" 2>/dev/null; then
+                use_token
+                git -C "$dir" fetch -q --no-tags "https://github.com/CUBRID/${repo}.git" "$since" || {
+                  echo "::error::could not fetch $repo $since, the tc commit run $RERUN_FROM tested"; exit 1; }
               fi
               git -C "$dir" diff --name-status -M "$since" HEAD -- "$(attr "$suite" tc_subdir)/" > "/tmp/tc.$suite.diff"
               echo "$since" > "/tmp/tc.$suite.since"
