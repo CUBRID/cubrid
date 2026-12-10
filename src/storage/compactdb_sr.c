@@ -47,6 +47,7 @@ static bool compact_started = false;
 static int last_tran_index = -1;
 
 static bool is_class (OID * obj_oid, OID * class_oid);
+static bool is_decache_notice (const LC_COPYAREA_ONEOBJ * obj);
 static int process_set (THREAD_ENTRY * thread_p, DB_SET * set);
 static int process_value (THREAD_ENTRY * thread_p, DB_VALUE * value);
 static int process_object (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CACHE_ATTRINFO * attr_info,
@@ -76,6 +77,16 @@ is_class (OID * obj_oid, OID * class_oid)
 }
 
 /*
+ * is_decache_notice () - an entry that lock_notify_isolation_incons () appends to a copy area: it has no record and
+ *			  may name an object of another class; a fetched row it flags keeps its record
+ */
+static bool
+is_decache_notice (const LC_COPYAREA_ONEOBJ * obj)
+{
+  return obj->operation == LC_FETCH_DECACHE_LOCK && obj->offset < 0;
+}
+
+/*
  * process_value () - process a value
  *
  * return : error status
@@ -93,8 +104,9 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
     case DB_TYPE_OID:
       {
 	OID *ref_oid;
-	OID ref_class_oid;
+	OID ref_class_oid = OID_INITIALIZER;
 	HEAP_SCANCACHE scan_cache;
+	MVCC_SNAPSHOT dirty_snapshot;
 
 	ref_oid = db_get_oid (value);
 
@@ -104,7 +116,9 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 	  }
 
 	heap_scancache_quick_start (&scan_cache);
-	scan_cache.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+	/* the value is from the last version: check that the object exists now, not in the transaction snapshot */
+	dirty_snapshot.snapshot_fnc = mvcc_satisfies_dirty;
+	scan_cache.mvcc_snapshot = &dirty_snapshot;
 	/* existence/class probe: recdes is NULL, so no record body is consumed (CBRD-26847) */
 	scan_code =
 	  heap_get_visible_version (thread_p, ref_oid, &ref_class_oid, NULL, &scan_cache, PEEK, NULL_CHN,
@@ -194,7 +208,7 @@ process_set (THREAD_ENTRY * thread_p, DB_SET * set)
  *	      0 - object has not changed
  *	     -1 or an error code - object failed
  *    upd_scancache(in):
- *    attr_info(in):
+ *    attr_info(in/out):
  *    oid(in): the oid of the object to process
  */
 static int
@@ -232,6 +246,12 @@ process_object (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CA
 	  return 0;
 	}
 
+      return -1;
+    }
+
+  /* rewrite the locked last version: the snapshot version in the copy area misses updates committed since */
+  if (desc_disk_to_attr_info (thread_p, oid, &copy_recdes, attr_info) != NO_ERROR)
+    {
       return -1;
     }
 
@@ -349,7 +369,6 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
   LC_COPYAREA *fetch_area = NULL;	/* Area where objects are received */
   struct lc_copyarea_manyobjs *mobjs;	/* Describe multiple objects in area */
   struct lc_copyarea_oneobj *obj;	/* Describe on object in area */
-  RECDES recdes;
   HEAP_CACHE_ATTRINFO attr_info;
   HEAP_SCANCACHE upd_scancache;
   int ret = NO_ERROR, object_processed;
@@ -411,6 +430,12 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 
 	      for (i = 0; i < mobjs->num_objs; i++)
 		{
+		  if (is_decache_notice (obj))
+		    {
+		      obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
+		      continue;
+		    }
+
 		  if (obj->length > *space_to_process)
 		    {
 		      if (*space_to_process == max_space_to_process)
@@ -426,7 +451,10 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 
 			  for (j = i; j < mobjs->num_objs; j++)
 			    {
-			      lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
+			      if (!is_decache_notice (obj))
+				{
+				  lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
+				}
 			      obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
 			    }
 
@@ -442,31 +470,22 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 		      *space_to_process -= obj->length;
 
 		      (*total_objects)++;
-		      LC_RECDES_TO_GET_ONEOBJ (fetch_area, obj, &recdes);
+		      object_processed = process_object (thread_p, &upd_scancache, &attr_info, &obj->oid);
 
-		      if (desc_disk_to_attr_info (thread_p, &obj->oid, &recdes, &attr_info) == NO_ERROR)
+		      if (object_processed != 1)
 			{
-			  object_processed = process_object (thread_p, &upd_scancache, &attr_info, &obj->oid);
+			  lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
 
-			  if (object_processed != 1)
+			  if (object_processed < 0)
 			    {
-			      lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
-
-			      if (object_processed < 0)
-				{
-				  /* the object is not updated; clear the error, or the next objects fail on it */
-				  (*failed_objects)++;
-				  er_clear ();
-				}
-			    }
-			  else
-			    {
-			      (*modified_objects)++;
+			      /* the object is not updated; clear the error, or the next objects fail on it */
+			      (*failed_objects)++;
+			      er_clear ();
 			    }
 			}
 		      else
 			{
-			  (*failed_objects)++;
+			  (*modified_objects)++;
 			}
 		    }
 
