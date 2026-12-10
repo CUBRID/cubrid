@@ -125,6 +125,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BO_COMPACT_DB];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | CHECK_AUTHORIZATION | IN_TRANSACTION);
   req_p->processing_function = sboot_compact_db;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BO_HEAP_COMPACT];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | CHECK_AUTHORIZATION | IN_TRANSACTION);
@@ -145,6 +146,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_TM_SERVER_COMMIT];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | SET_DIAGNOSTICS_INFO | OUT_TRANSACTION);
   req_p->processing_function = stran_server_commit;
+  req_p->min_request_size = OR_INT_SIZE * 3;
 
   req_p = &net_Requests[NET_SERVER_TM_SERVER_ABORT];
   req_p->action_attribute = (SET_DIAGNOSTICS_INFO | OUT_TRANSACTION);
@@ -198,6 +200,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_TM_SERVER_2PC_RECOVERY_PREPARED];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = stran_server_2pc_recovery_prepared;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_TM_SERVER_2PC_ATTACH_GT];
   req_p->action_attribute = IN_TRANSACTION;
@@ -222,6 +225,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_FETCH_LOCKSET];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_fetch_lockset;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LC_FETCH_ALLREFS_LOCKSET];
   req_p->action_attribute = IN_TRANSACTION;
@@ -242,10 +246,13 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_FORCE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | SET_DIAGNOSTICS_INFO | IN_TRANSACTION);
   req_p->processing_function = slocator_force;
+  /* num_objs, multi_update_flags, packed_desc_size, content_size and num_ignore_error_list */
+  req_p->min_request_size = OR_INT_SIZE * 5;
 
   req_p = &net_Requests[NET_SERVER_LC_RESERVE_CLASSNAME];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_reserve_classnames;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LC_RESERVE_CLASSNAME_GET_OID];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
@@ -270,18 +277,22 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_FIND_LOCKHINT_CLASSOIDS];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_find_lockhint_class_oids;
+  req_p->min_request_size = OR_INT_SIZE * 3;
 
   req_p = &net_Requests[NET_SERVER_LC_FETCH_LOCKHINT_CLASSES];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_fetch_lockhint_classes;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LC_ASSIGN_OID_BATCH];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_assign_oid_batch;
+  req_p->min_request_size = OR_INT_SIZE * 2;
 
   req_p = &net_Requests[NET_SERVER_LC_CHECK_FK_VALIDITY];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_check_fk_validity;
+  req_p->min_request_size = OR_OID_SIZE + OR_HFID_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LC_REM_CLASS_FROM_INDEX];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
@@ -294,11 +305,14 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_REPL_FORCE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | SET_DIAGNOSTICS_INFO | IN_TRANSACTION);
   req_p->processing_function = slocator_repl_force;
+  /* num_objs, packed_desc_size and content_size */
+  req_p->min_request_size = OR_INT_SIZE * 3;
 
   /* redistribute partition data */
   req_p = &net_Requests[NET_SERVER_LC_REDISTRIBUTE_PARTITION_DATA];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_redistribute_partition_data;
+  req_p->min_request_size = OR_OID_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LC_DEMOTE_CLASS_LOCK];
   req_p->action_attribute = IN_TRANSACTION;
@@ -341,6 +355,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOB_CREATE_DIR];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slob_create_dir;
+  req_p->min_request_size = OR_HFID_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_LOB_REMOVE_DIR];
   req_p->action_attribute = IN_TRANSACTION;
@@ -422,6 +437,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BTREE_LOADINDEX];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sbtree_load_index;
+  req_p->min_request_size = OR_BTID_ALIGNED_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BTREE_FIND_UNIQUE];
   req_p->action_attribute = IN_TRANSACTION;
@@ -485,6 +501,8 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_QM_QUERY_EXECUTE];
   req_p->action_attribute = (SET_DIAGNOSTICS_INFO | IN_TRANSACTION);
   req_p->processing_function = sqmgr_execute_query;
+  /* XASL_ID, dbval_cnt, data_size, query_flag, cache time and query_timeout */
+  req_p->min_request_size = OR_XASL_ID_SIZE + OR_INT_SIZE * 4 + OR_CACHE_TIME_SIZE;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_PREPARE_AND_EXECUTE];
   req_p->action_attribute = (SET_DIAGNOSTICS_INFO | IN_TRANSACTION);
@@ -493,6 +511,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_QM_QUERY_END];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sqmgr_end_query;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_ALL_PLANS];
   req_p->processing_function = sqmgr_drop_all_query_plans;
@@ -673,12 +692,14 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_SES_SET_SESSION_VARIABLES];
   req_p->processing_function = ssession_set_session_variables;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_SES_GET_SESSION_VARIABLE];
   req_p->processing_function = ssession_get_session_variable;
 
   req_p = &net_Requests[NET_SERVER_SES_DROP_SESSION_VARIABLES];
   req_p->processing_function = ssession_drop_session_variables;
+  req_p->min_request_size = OR_INT_SIZE;
 
   /* ip control */
   req_p = &net_Requests[NET_SERVER_ACL_DUMP];
@@ -693,6 +714,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BTREE_FIND_MULTI_UNIQUES];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sbtree_find_multi_uniques;
+  req_p->min_request_size = OR_OID_SIZE + OR_INT_SIZE * 3;
 
   req_p = &net_Requests[NET_SERVER_CSS_KILL_OR_INTERRUPT_TRANSACTION];
   req_p->processing_function = sthread_kill_or_interrupt_tran;
@@ -1025,7 +1047,20 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	{
 	  logtb_invalidate_snapshot_data (thread_p);
 	}
-      (*func) (thread_p, rid, buffer, size);
+      /* the fixed part the handler reads first must be in the request (an empty request has no buffer) */
+      if (size < net_Requests[request].min_request_size)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2,
+		  net_Requests[request].min_request_size, size);
+	  if (!net_request_is_no_reply (request))
+	    {
+	      css_send_abort_to_client (conn, rid);
+	    }
+	}
+      else
+	{
+	  (*func) (thread_p, rid, buffer, size);
+	}
 
       thread_p->pop_resource_tracks ();
 
