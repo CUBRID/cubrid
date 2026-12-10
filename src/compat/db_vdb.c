@@ -5421,8 +5421,10 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
   int save_level;
   DB_CLASS_MODIFICATION_STATUS cls_status;
 
-  /* a FK join elimination of the kept tree holds only while the removed PK tables keep their schema */
-  cls_status = pt_has_modified_fk_reduced_class (parser, statement);
+  /* the kept tree holds only while the classes it reads, and the PK tables a FK join elimination removed from it,
+   * keep their schema: it points at their class objects, and a dropped one fails as a deleted object. The caller
+   * compiles the statement text again on ER_QPROC_INVALID_XASLNODE */
+  cls_status = pt_has_modified_kept_class (parser, statement);
   if (cls_status == DB_CLASS_MODIFIED)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
