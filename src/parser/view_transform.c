@@ -3970,19 +3970,6 @@ mq_check_authorization_path_entities (PARSER_CONTEXT * parser, PT_NODE * class_s
 			   db_get_class_name (entity->info.name.db_object));
 	      return error;
 	    }
-
-	  if ((path_spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET)
-	      && ((int) class_spec->info.spec.auth_bypass_mask & DB_AUTH_UPDATE) != DB_AUTH_UPDATE)
-	    {
-	      error = db_check_authorization (entity->info.name.db_object, DB_AUTH_UPDATE);
-	      if (error != NO_ERROR)
-		{
-		  PT_ERRORmf2 (parser, entity, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON,
-			       get_authorization_name (DB_AUTH_UPDATE),
-			       db_get_class_name (entity->info.name.db_object));
-		  return error;
-		}
-	    }
 	}
 
       /* Traverse sub-path list */
@@ -4082,7 +4069,6 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
       /* need to loop through entity specs! Currently, theres no way to represent the all correct results in a parse
        * tree or in xasl. */
       bool skip_auth_check = false;
-      bool check_click_counter_update_auth = false;
       int update_flag = class_spec->info.spec.flag & PT_SPEC_FLAG_UPDATE;
       int delete_flag = class_spec->info.spec.flag & PT_SPEC_FLAG_DELETE;
       bool fetch_for_update;
@@ -4114,12 +4100,6 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 	{
 	  assert (what_for != DB_AUTH_NONE);
 	  skip_auth_check = true;
-	}
-
-      if ((class_spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET)
-	  && ((int) class_spec->info.spec.auth_bypass_mask & DB_AUTH_UPDATE) != DB_AUTH_UPDATE)
-	{
-	  check_click_counter_update_auth = true;
 	}
 
       if (PT_SPEC_IS_DERIVED (class_spec))
@@ -4177,14 +4157,6 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 				   db_get_class_name (my_class->info.name.db_object));
 		      return NULL;
 		    }
-		  if (check_click_counter_update_auth
-		      && db_check_authorization (my_class->info.name.db_object, DB_AUTH_UPDATE) != NO_ERROR)
-		    {
-		      PT_ERRORmf2 (parser, entity, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON,
-				   get_authorization_name (DB_AUTH_UPDATE),
-				   db_get_class_name (my_class->info.name.db_object));
-		      return NULL;
-		    }
 		  my_class->next = real_classes;
 		  real_classes = my_class;
 		}
@@ -4201,16 +4173,6 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 		  if (PT_IS_FOR_PL_COMPILE (parser) && sm_is_system_vclass (entity->info.name.original))
 		    {
 		      continue;
-		    }
-
-		  if (check_click_counter_update_auth)
-		    {
-		      /* the view must allow the UPDATE that the click counter does, and its query is fetched as for SELECT */
-		      (void) mq_fetch_subqueries_for_update (parser, entity, PT_PARTIAL_SELECT, DB_AUTH_UPDATE);
-		      if (pt_has_error (parser))
-			{
-			  return NULL;
-			}
 		    }
 
 		  if (!fetch_for_update)
@@ -4279,14 +4241,6 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 	  if (mq_check_authorization_path_entities (parser, class_spec, DB_AUTH_SELECT) != NO_ERROR)
 	    {
 	      return NULL;	/* authorization fails */
-	    }
-	}
-      else if (class_spec->info.spec.meta_class == PT_META_CLASS && check_click_counter_update_auth)
-	{
-	  /* a click counter changes the rows of a path of the class spec */
-	  if (mq_check_authorization_path_entities (parser, class_spec, DB_AUTH_SELECT) != NO_ERROR)
-	    {
-	      return NULL;
 	    }
 	}
 
@@ -10738,19 +10692,19 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 }
 
 /*
- * mq_check_click_counter_targets () - check that the click counters of a query change only specs that were checked
- *				       for UPDATE
+ * mq_check_click_counter_targets () - check the classes whose values the click counters of a query change
  *   return: none
  *   parser(in): the parser context
  *   query(in): a translated top-level query
  *
  * Note: pt_mark_click_counter_targets () marks the target specs, and mq_class_lambda () moves the mark of a view to
  *       its base specs. A target that lost the mark in a rewrite, or that a view reaches by a path, is rejected.
+ *       A system class is checked for UPDATE, so a click counter cannot change a catalog that UPDATE cannot change.
  */
 static void
 mq_check_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * query)
 {
-  PT_NODE *col, *spec;
+  PT_NODE *col, *spec, *entity;
 
   if (PT_IS_UNION (query) || PT_IS_DIFFERENCE (query) || PT_IS_INTERSECTION (query))
     {
@@ -10776,6 +10730,18 @@ mq_check_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * query)
 	{
 	  PT_ERRORf (parser, col, "Attribute of derived class is not permitted in %s()",
 		     (col->info.expr.op == PT_INCR ? "INCR" : "DECR"));
+	  continue;
+	}
+
+      for (entity = spec->info.spec.flat_entity_list; entity != NULL; entity = entity->next)
+	{
+	  if (sm_is_system_class (entity->info.name.db_object) > 0
+	      && db_check_authorization (entity->info.name.db_object, DB_AUTH_UPDATE) != NO_ERROR)
+	    {
+	      PT_ERRORmf2 (parser, col, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON,
+			   get_authorization_name (DB_AUTH_UPDATE), db_get_class_name (entity->info.name.db_object));
+	      break;
+	    }
 	}
     }
 }
@@ -13724,7 +13690,7 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_FOR_UPDATE_CLAUSE);
 	    }
 
-	  /* mq_translate_tree () checked the view for the click counter, so the base spec is not checked again */
+	  /* mq_check_click_counter_targets () checks the base spec that the click counter changes */
 	  if (click_counter_target)
 	    {
 	      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_CLICK_COUNTER_TARGET);
