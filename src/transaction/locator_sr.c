@@ -3268,8 +3268,8 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
     {
       heap_scancache_end_when_scan_will_resume (thread_p, &scan_cache);
       /* Set the last_oid.. and the number of fetched objects */
-      obj = LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj);
-      COPY_OID (last_oid, &obj->oid);
+      /* obj stays at the free slot: lock_notify_isolation_incons () below appends there */
+      COPY_OID (last_oid, &LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj)->oid);
       *nfetched += mobjs->num_objs;
       /*
        * If the guess on the number of objects to fetch was low, reset the
@@ -15008,8 +15008,8 @@ xlocator_lock_and_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * 
     {
       heap_scancache_end_when_scan_will_resume (thread_p, &scan_cache);
       /* Set the last_oid.. and the number of fetched objects */
-      obj = LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj);
-      COPY_OID (last_oid, &obj->oid);
+      /* obj stays at the free slot: lock_notify_isolation_incons () below appends there */
+      COPY_OID (last_oid, &LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj)->oid);
       *nfetched += mobjs->num_objs;
       /*
        * If the guess on the number of objects to fetch was low, reset the
