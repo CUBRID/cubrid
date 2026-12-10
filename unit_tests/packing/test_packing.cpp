@@ -592,6 +592,19 @@ namespace test_packing
     }
 
     static int
+    case_vector_count_negative ()
+    {
+      /* a negative vector count is an input error, not an empty vector */
+      alignas (8) char raw[8];
+      std::int64_t count = -1;
+      OR_PUT_INT64 (raw, &count);
+      cubpacking::unpacker up (raw, sizeof (raw));
+      std::vector<int> v;
+      up.unpack_all (v);
+      return up.has_error () && v.empty () ? 0 : 1;
+    }
+
+    static int
     case_buffer_length_negative ()
     {
       /* a buffer length the caller sizes its buffer with (record_descriptor::unpack) */
@@ -657,6 +670,7 @@ namespace test_packing
     failed += malformed::run_case ("int_array_count_over_capacity", malformed::case_int_array_count_over_capacity);
     failed += malformed::run_case ("align_past_end_writes_nothing", malformed::case_align_past_end_writes_nothing);
     failed += malformed::run_case ("vector_count_huge", malformed::case_vector_count_huge);
+    failed += malformed::run_case ("vector_count_negative", malformed::case_vector_count_negative);
     failed += malformed::run_case ("buffer_length_negative", malformed::case_buffer_length_negative);
     failed += malformed::run_case ("c_string_longer_than_buffer", malformed::case_c_string_longer_than_buffer);
     return failed == 0 ? NO_ERROR : ER_FAILED;
