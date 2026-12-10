@@ -804,8 +804,13 @@ static void la_note_oos_item (bool reused);
 static bool la_oos_item_is_reused (int ordinal);
 static void la_forget_oos_row (void);
 static void la_release_oos_thread_state (void);
-static void la_discard_unpaired_oos_objects (void);
+static void la_discard_unpaired_oos_objects (LA_APPLY_WORKER_CONTEXT * context, LA_STATS * stats);
 static bool la_is_oos_item (const LA_ITEM * item);
+static bool la_is_row_item (const LA_ITEM * item);
+static bool la_skip_rest_of_oos_row (LA_ITEM * item, LA_STATS * stats);
+static void la_skip_failed_item (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS * stats);
+static void la_end_item_of_row (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LA_ITEM * item,
+				LA_STATS * stats);
 static int la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att,
 					     DB_VALUE * value);
 static int la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag, DB_OTMPL * def, DB_VALUE * key,
@@ -6584,17 +6589,35 @@ la_release_oos_thread_state (void)
 
 /*
  * la_discard_unpaired_oos_objects() - take back the OOS objects buffered for a row that did not reach the buffer
+ *   context(in/out): the worker's apply context, whose record pool takes their recdes back
+ *   stats(in/out): the transaction's apply statistics, which no longer count them as inserted
  *
  * Note: The server pairs each run of OOS records in a flush with the row right after it. OOS records left without
  *       their row, because the row failed to apply or is an update the master rolled back, would be paired with the
  *       next row, which in a worker batch may belong to another transaction.
+ *       They are the objects added last, and their recdes the ones the pool handed out last (an item that fails gives
+ *       its recdes back at once), so the recdes go back the last one first.
  */
 static void
-la_discard_unpaired_oos_objects (void)
+la_discard_unpaired_oos_objects (LA_APPLY_WORKER_CONTEXT * context, LA_STATS * stats)
 {
+  WS_REPL_OBJ *obj, *next_obj;
+
   if (la_oos_unpaired_count > 0)
     {
-      __gv_loc_repl.ws_discard_last_repl_objs (la_oos_unpaired_count);
+      for (obj = __gv_loc_repl.ws_detach_last_repl_objs (la_oos_unpaired_count); obj != NULL; obj = next_obj)
+	{
+	  next_obj = obj->next;
+	  if (obj->recdes != NULL)
+	    {
+	      la_return_recdes_to_pool (context, obj->recdes);
+	    }
+	  if (obj->operation == LC_FLUSH_INSERT_OOS && stats->insert_counter > 0)
+	    {
+	      stats->insert_counter--;
+	    }
+	  __gv_loc_repl.ws_free_repl_obj (obj);
+	}
     }
 
   la_oos_unpaired_count = 0;
@@ -6613,6 +6636,253 @@ la_is_oos_item (const LA_ITEM * item)
 	  && (item->item_type == RVREPL_OOS_INSERT || item->item_type == RVREPL_DUMMY_OOS_RECORD
 	      || item->item_type == RVREPL_OOS_REUSE));
 }
+
+/*
+ * la_is_row_item() - whether a replication item is the heap record of a row, which ends the row's OOS items
+ *   return: true for RVREPL_DATA_INSERT, RVREPL_DATA_UPDATE, RVREPL_DATA_UPDATE_START and RVREPL_DATA_UPDATE_END
+ *   item(in):
+ */
+static bool
+la_is_row_item (const LA_ITEM * item)
+{
+  return (item->log_type == LOG_REPLICATION_DATA
+	  && (item->item_type == RVREPL_DATA_INSERT || item->item_type == RVREPL_DATA_UPDATE
+	      || item->item_type == RVREPL_DATA_UPDATE_START || item->item_type == RVREPL_DATA_UPDATE_END));
+}
+
+/*
+ * la_skip_rest_of_oos_row() - skip an item of a row that lost one of its OOS values (la_skip_failed_item)
+ *   return: true if the item is skipped, false if it is to be applied
+ *   item(in): the next item to apply
+ *   stats(in/out): the transaction's apply statistics
+ *
+ * Note: the row's other OOS items are skipped, up to its heap record, which ends the row and counts as a failure:
+ *       the server cannot build the row without the value. Any other item means that the row ended without its heap
+ *       record; it is applied.
+ */
+static bool
+la_skip_rest_of_oos_row (LA_ITEM * item, LA_STATS * stats)
+{
+  if (!la_oos_row_failed)
+    {
+      return false;
+    }
+
+  if (la_is_oos_item (item))
+    {
+      return true;
+    }
+
+  if (la_is_row_item (item))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      "the row is not applied because one of its out-of-row values failed to apply");
+      la_log_apply_error ("apply_row", (item->item_type == RVREPL_DATA_INSERT)
+			  ? ER_HA_LA_FAILED_TO_APPLY_INSERT : ER_HA_LA_FAILED_TO_APPLY_UPDATE, item,
+			  ER_HA_GENERIC_ERROR, stats);
+      /* la_end_item_of_row clears la_oos_row_failed */
+      return true;
+    }
+
+  la_oos_row_failed = false;
+  return false;
+}
+
+/*
+ * la_skip_failed_item() - leave out an item that failed and is not applied again
+ *   context(in/out): the worker's apply context
+ *   item(in): the item
+ *   stats(in/out): the transaction's apply statistics
+ *
+ * Note: an item that fails keeps the row's OOS state, so that la_apply_repl_log can apply it again. Once an OOS item
+ *       is skipped instead, the server cannot build the row without its value: the row's other OOS objects must not
+ *       be flushed with a row that will not come, and the rest of the row is skipped (la_skip_rest_of_oos_row). The
+ *       OOS objects of a skipped heap record are taken back at the row's end (la_end_item_of_row).
+ */
+static void
+la_skip_failed_item (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS * stats)
+{
+  if (la_is_oos_item (item))
+    {
+      la_discard_unpaired_oos_objects (context, stats);
+      la_oos_row_failed = true;
+    }
+}
+
+/*
+ * la_end_item_of_row() - finish the OOS state of a row once an item is done and will not be applied again
+ *   context(in/out): the worker's apply context
+ *   apply(in/out): apply list state
+ *   item(in): the item, applied or skipped
+ *   stats(in/out): the transaction's apply statistics
+ */
+static void
+la_end_item_of_row (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LA_ITEM * item, LA_STATS * stats)
+{
+  /* The row's sql log line is written. Each heap row is preceded by fresh OOS values, so no later row reads these
+   * entries; a column the master's UPDATE reused reads none. */
+  if (la_is_row_item (item))
+    {
+      la_release_consumed_oos_values ();
+      la_forget_oos_row ();
+    }
+
+  /* If the row did not reach the buffer (it failed, or it is an update the master rolled back), its OOS objects are
+   * still there without it. */
+  if (item->log_type == LOG_REPLICATION_DATA && !la_is_oos_item (item))
+    {
+      la_oos_row_failed = false;
+      la_discard_unpaired_oos_objects (context, stats);
+      /* a multi-chunk OOS item of this row that failed for good leaves the rebuild mark set */
+      apply->need_oos_rebuild = false;
+    }
+}
+
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+/* the worker of the bridges below: its OOS row state carries over from one item to the next */
+static LA_APPLY_WORKER_CONTEXT bridge_la_context;
+static LA_APPLY bridge_la_apply;
+static LA_STATS bridge_la_stats;
+
+/*
+ * bridge_la_init() - set up the worker of the bridges, with a record pool of num_recdes buffers of page_size bytes
+ */
+int
+bridge_la_init (int page_size, int num_recdes)
+{
+  memset (&bridge_la_apply, 0, sizeof (bridge_la_apply));
+  memset (&bridge_la_stats, 0, sizeof (bridge_la_stats));
+  la_oos_row_failed = false;
+  la_oos_pending_flush = false;
+  la_oos_unpaired_count = 0;
+
+  return la_worker_context_init (&bridge_la_context, page_size, num_recdes);
+}
+
+void
+bridge_la_final (void)
+{
+  la_worker_context_final (&bridge_la_context);
+}
+
+/*
+ * bridge_la_set_row_state() - set the OOS row state of the worker, as the items before have left it
+ *   unpaired_count(in): the OOS objects of the row in the list, which the test adds last
+ */
+void
+bridge_la_set_row_state (bool need_oos_rebuild, bool row_failed, int unpaired_count, bool pending_flush,
+			 unsigned long insert_counter)
+{
+  bridge_la_apply.need_oos_rebuild = need_oos_rebuild;
+  la_oos_row_failed = row_failed;
+  la_oos_unpaired_count = unpaired_count;
+  la_oos_pending_flush = pending_flush;
+  bridge_la_stats.insert_counter = insert_counter;
+}
+
+void
+bridge_la_get_row_state (bool * need_oos_rebuild, bool * row_failed, int *unpaired_count, bool * pending_flush,
+			 unsigned long *insert_counter)
+{
+  *need_oos_rebuild = bridge_la_apply.need_oos_rebuild;
+  *row_failed = la_oos_row_failed;
+  *unpaired_count = la_oos_unpaired_count;
+  *pending_flush = la_oos_pending_flush;
+  *insert_counter = bridge_la_stats.insert_counter;
+}
+
+static void
+bridge_la_make_item (LA_ITEM * item, int item_type)
+{
+  memset (item, 0, sizeof (*item));
+  item->log_type = LOG_REPLICATION_DATA;
+  item->item_type = item_type;
+  item->class_name = (char *) "t";
+  db_make_int (&item->key, 1);
+}
+
+/*
+ * bridge_la_fail_repl_item() - apply one item of a row with OOS values, which fails, and skip it or not
+ *   return: the error of the item
+ *   item_type(in): RVREPL_OOS_INSERT, RVREPL_OOS_REUSE, RVREPL_DUMMY_OOS_RECORD, RVREPL_DATA_INSERT or
+ *		    RVREPL_DATA_DELETE
+ *   skip(in): leave the item out as la_apply_repl_log does when it does not apply it again
+ *
+ * Note: without a database connection db_find_class () fails, and so does the item.
+ */
+int
+bridge_la_fail_repl_item (int item_type, bool skip)
+{
+  LA_APPLY_WORKER_CONTEXT *context = &bridge_la_context;
+  LA_ITEM item;
+  int error = ER_FAILED;
+
+  bridge_la_make_item (&item, item_type);
+
+  switch (item_type)
+    {
+    case RVREPL_OOS_INSERT:
+      error = la_apply_oos_insert_log (context, &bridge_la_apply, &item, &bridge_la_stats);
+      break;
+    case RVREPL_OOS_REUSE:
+      error = la_apply_oos_reuse_log (&bridge_la_apply, &item, &bridge_la_stats);
+      break;
+    case RVREPL_DUMMY_OOS_RECORD:
+      error = la_apply_dummy_oos_log (&bridge_la_apply, &item, &bridge_la_stats);
+      break;
+    case RVREPL_DATA_INSERT:
+      error = la_apply_insert_log (context, &item, &bridge_la_stats);
+      break;
+    case RVREPL_DATA_DELETE:
+      error = la_apply_delete_log (context, &item, &bridge_la_stats);
+      break;
+    default:
+      assert (false);
+    }
+
+  if (error != NO_ERROR && skip)
+    {
+      la_skip_failed_item (context, &item, &bridge_la_stats);
+      la_end_item_of_row (context, &bridge_la_apply, &item, &bridge_la_stats);
+    }
+
+  return error;
+}
+
+/*
+ * bridge_la_skip_rest_of_oos_row() - whether la_apply_repl_log skips the next item, which ends the row if it is
+ *				      skipped
+ */
+bool
+bridge_la_skip_rest_of_oos_row (int item_type)
+{
+  LA_ITEM item;
+  bool skipped;
+
+  bridge_la_make_item (&item, item_type);
+  skipped = la_skip_rest_of_oos_row (&item, &bridge_la_stats);
+  if (skipped)
+    {
+      la_end_item_of_row (&bridge_la_context, &bridge_la_apply, &item, &bridge_la_stats);
+    }
+
+  return skipped;
+}
+
+/* the recdes of an item applied: la_apply_*_log () takes it from the pool */
+RECDES *
+bridge_la_assign_recdes_from_pool (void)
+{
+  return la_assign_recdes_from_pool (&bridge_la_context);
+}
+
+void
+bridge_la_get_recdes_pool (int *in_use, int *overflow_count)
+{
+  *in_use = bridge_la_context.recdes_pool.in_use;
+  *overflow_count = bridge_la_context.recdes_pool.overflow_count;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 /*
  * la_get_oos_chunk_oid () - Peek the LOG_DATA at item->target_lsa and extract
@@ -9237,6 +9507,11 @@ la_apply_update_log (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS
 end:
   if (error != NO_ERROR)
     {
+      /* no repl object points to the recdes */
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (context, recdes);
+	}
       la_log_apply_error ("apply_update", ER_HA_LA_FAILED_TO_APPLY_UPDATE, item, error, stats);
     }
   else
@@ -9512,7 +9787,12 @@ end:
 
   if (error != NO_ERROR)
     {
-      la_oos_pending_flush = false;
+      /* The row's OOS objects stay pending for the item applied again; la_skip_failed_item takes them back if it is
+       * skipped. No repl object points to the recdes. */
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (context, recdes);
+	}
       la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, error, stats);
     }
   else
@@ -9554,8 +9834,8 @@ la_apply_oos_reuse_log (LA_APPLY * apply, LA_ITEM * item, LA_STATS * stats)
 
   if (apply->need_oos_rebuild)
     {
-      /* a multi-chunk boundary announces an OOS insert, not a reused chain */
-      apply->need_oos_rebuild = false;
+      /* A multi-chunk boundary announces an OOS insert, not a reused chain. The boundary stays, so that the item
+       * applied again fails the same way; the row's end clears it if the item is skipped. */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
 	      "an OOS reuse marker follows a multi-chunk OOS boundary");
       error = ER_HA_GENERIC_ERROR;
@@ -9575,7 +9855,8 @@ la_apply_oos_reuse_log (LA_APPLY * apply, LA_ITEM * item, LA_STATS * stats)
 end:
   if (error != NO_ERROR)
     {
-      la_oos_pending_flush = false;
+      /* the row's OOS objects stay pending for the item applied again; la_skip_failed_item takes them back if it is
+       * skipped */
       la_log_apply_error ("apply_oos_reuse", ER_HA_LA_FAILED_TO_APPLY_UPDATE, item, error, stats);
     }
   else
@@ -9691,7 +9972,12 @@ la_apply_insert_log (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS
 end:
   if (error != NO_ERROR)
     {
-      la_oos_pending_flush = false;
+      /* The row's OOS objects stay pending for the item applied again; the row's end takes them back if it is
+       * skipped. No repl object points to the recdes. */
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (context, recdes);
+	}
       la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, error, stats);
     }
   else
@@ -10182,17 +10468,9 @@ la_apply_repl_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LOG_LSA 
        * the item's rows are already copied into the record pool, so release them before the next one. */
       la_release_pinned_page_buffers (NULL);
 
-      if (la_oos_row_failed && item->log_type == LOG_REPLICATION_DATA)
+      if (la_skip_rest_of_oos_row (item, stats))
 	{
 	  /* the row lost one of its OOS values: apply neither its other OOS values nor the row itself */
-	  if (!la_is_oos_item (item))
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
-		      "the row is not applied because one of its out-of-row values failed to apply");
-	      la_log_apply_error ("apply_row", (item->item_type == RVREPL_DATA_INSERT)
-				  ? ER_HA_LA_FAILED_TO_APPLY_INSERT : ER_HA_LA_FAILED_TO_APPLY_UPDATE, item,
-				  ER_HA_GENERIC_ERROR, stats);
-	    }
 	}
       else if (la_need_filter_out (item) == false)
 	{
@@ -10336,37 +10614,13 @@ la_apply_repl_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LOG_LSA 
 		   * reach the worker's result; otherwise a failure on the last item alone would drop the whole
 		   * transaction and stop the applier. */
 		  error = NO_ERROR;
-
-		  if (la_is_oos_item (item))
-		    {
-		      /* without this value the server cannot build the row; the row's other OOS objects must not
-		       * be flushed with a row that will not come */
-		      la_discard_unpaired_oos_objects ();
-		      la_oos_row_failed = true;
-		    }
+		  la_skip_failed_item (context, item, stats);
 		}
 	    }
 	}
 
-      /* The row's sql log line is written and the item will not be retried. Each heap row is preceded by fresh
-       * OOS values, so no later row reads these entries; a column the master's UPDATE reused reads none. */
-      if (item->log_type == LOG_REPLICATION_DATA
-	  && (item->item_type == RVREPL_DATA_INSERT || item->item_type == RVREPL_DATA_UPDATE
-	      || item->item_type == RVREPL_DATA_UPDATE_START || item->item_type == RVREPL_DATA_UPDATE_END))
-	{
-	  la_release_consumed_oos_values ();
-	  la_forget_oos_row ();
-	}
-
-      /* The row is done and will not be retried. If it did not reach the buffer (it failed, or it is an update the
-       * master rolled back), its OOS objects are still there without it. */
-      if (item->log_type == LOG_REPLICATION_DATA && !la_is_oos_item (item))
-	{
-	  la_oos_row_failed = false;
-	  la_discard_unpaired_oos_objects ();
-	  /* a multi-chunk OOS item of this row that failed for good leaves the rebuild mark set */
-	  apply->need_oos_rebuild = false;
-	}
+      /* the item is done and will not be applied again */
+      la_end_item_of_row (context, apply, item, stats);
       next_item = la_get_next_repl_item (item, apply->is_long_trans, &apply->last_lsa, &error);
       if (error != NO_ERROR)
 	{
@@ -10392,7 +10646,7 @@ end:
    * task and a task that ends normally leaves none without its row. */
   assert (error != NO_ERROR || la_oos_unpaired_count == 0);
   /* OOS objects of this task's last row must not reach the next task in the same buffer */
-  la_discard_unpaired_oos_objects ();
+  la_discard_unpaired_oos_objects (context, stats);
 
   return error;
 }

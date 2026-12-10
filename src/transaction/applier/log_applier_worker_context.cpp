@@ -357,6 +357,66 @@ la_assign_recdes_from_pool (LA_APPLY_WORKER_CONTEXT *context)
 }
 
 /*
+ * la_return_recdes_to_pool - give back the record buffer handed out last
+ *
+ * return: none
+ *
+ *   context(in/out): context that owns the record pool
+ *   recdes(in): the buffer of an item that failed, or of an OOS item of a row that is not applied; no replication
+ *               object refers to it
+ *
+ * Note: otherwise the buffer stays in use up to the next flush that leaves no object, and a task that fails or
+ *       skips many rows in a row allocates a buffer outside the ring for each (CBRD-27800). Buffers go back the last
+ *       one first: the ones outside the ring, then the ring's.
+ */
+void
+la_return_recdes_to_pool (LA_APPLY_WORKER_CONTEXT *context, RECDES *recdes)
+{
+  LA_RECDES_POOL *pool;
+  size_t header_size = DB_ALIGN (sizeof (RECDES), MAX_ALIGNMENT);
+  int prev_idx;
+
+  assert (context != NULL && recdes != NULL);
+
+  pool = &context->recdes_pool;
+  if (!pool->is_initialized || pool->in_use <= 0)
+    {
+      assert (false);
+      return;
+    }
+
+  if (pool->overflow_count > 0)
+    {
+      if (pool->overflow[pool->overflow_count - 1] == recdes)
+	{
+	  if (recdes->data != (char *) recdes + header_size)
+	    {
+	      /* grown by la_realloc_recdes_data */
+	      free_and_init (recdes->data);
+	    }
+	  free_and_init (pool->overflow[pool->overflow_count - 1]);
+	  pool->overflow_count--;
+	  pool->in_use--;
+	  return;
+	}
+    }
+  else
+    {
+      prev_idx = (pool->next_idx + pool->num_recdes - 1) % pool->num_recdes;
+      if (&pool->recdes_arr[prev_idx] == recdes)
+	{
+	  /* la_assign_recdes_from_pool resets an area realloced past the page size when it hands it out again */
+	  pool->next_idx = prev_idx;
+	  pool->in_use--;
+	  return;
+	}
+    }
+
+  /* not the one handed out last: it stays in use until la_release_oversized_recdes, which is safe */
+  assert (false);
+}
+
+/*
  * la_release_oversized_recdes - return the pool's buffers once no replication object refers to them
  *
  * return: none

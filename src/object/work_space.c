@@ -5559,22 +5559,24 @@ ws_repl::ws_clear_all_repl_objs (void)
 }
 
 /*
- * ws_discard_last_repl_objs() - free the objects added last
- *   count(in): how many of the last added objects to free
+ * ws_detach_last_repl_objs() - take the objects added last out of the list
+ *   return: the objects taken out, linked by next from the last one to the first one; the caller frees each with
+ *           ws_free_repl_obj ()
+ *   count(in): how many of the last added objects to take out
  *
  * Note: the log applier takes back the OOS records it buffered for a row that then failed to apply; flushed without
- *       their row they would be paired with the next row.
+ *       their row they would be paired with the next row. It gives their recdes back to its pool, the last one first.
  */
-void
-ws_repl::ws_discard_last_repl_objs (int count)
+WS_REPL_OBJ *
+ws_repl::ws_detach_last_repl_objs (int count)
 {
-  WS_REPL_OBJ *obj, *next_obj, *last_kept = NULL;
+  WS_REPL_OBJ *obj, *next_obj, *last_kept = NULL, *detached = NULL;
   int keep, i;
 
   assert (count >= 0 && count <= m_Repl_objs.num_items);
   if (count <= 0)
     {
-      return;
+      return NULL;
     }
   if (count > m_Repl_objs.num_items)
     {
@@ -5592,7 +5594,8 @@ ws_repl::ws_discard_last_repl_objs (int count)
   while (obj != NULL)
     {
       next_obj = obj->next;
-      ws_free_repl_obj (obj);
+      obj->next = detached;
+      detached = obj;
       obj = next_obj;
     }
 
@@ -5606,6 +5609,8 @@ ws_repl::ws_discard_last_repl_objs (int count)
     }
   m_Repl_objs.tail = last_kept;
   m_Repl_objs.num_items = keep;
+
+  return detached;
 }
 
 /*

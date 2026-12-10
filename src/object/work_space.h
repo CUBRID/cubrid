@@ -701,7 +701,7 @@ public:
 			       bool serial_issue);
   void ws_init_repl_objs (void);
   void ws_clear_all_repl_objs (void);
-  void ws_discard_last_repl_objs (int count);
+  WS_REPL_OBJ *ws_detach_last_repl_objs (int count);
   WS_REPL_OBJ *ws_detach_trailing_oos_repl_objs (void);
   void ws_free_repl_obj (WS_REPL_OBJ * obj);
   int ws_get_repl_obj_count (void) const;

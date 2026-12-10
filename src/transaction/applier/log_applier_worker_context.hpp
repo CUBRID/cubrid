@@ -102,6 +102,7 @@ extern int la_worker_context_init (LA_APPLY_WORKER_CONTEXT *context, int db_page
 extern void la_worker_context_final (LA_APPLY_WORKER_CONTEXT *context);
 
 extern RECDES *la_assign_recdes_from_pool (LA_APPLY_WORKER_CONTEXT *context);
+extern void la_return_recdes_to_pool (LA_APPLY_WORKER_CONTEXT *context, RECDES *recdes);
 extern int la_realloc_recdes_data (LA_APPLY_WORKER_CONTEXT *context, RECDES *recdes, int data_size);
 extern void la_release_oversized_recdes (LA_APPLY_WORKER_CONTEXT *context);
 
