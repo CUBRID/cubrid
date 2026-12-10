@@ -51,6 +51,7 @@
 #include "log_lsa.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
+#include "replication_key.h"
 #include "oid.h"
 #include "oos_file.hpp"
 #include "db_value_printer.hpp"
@@ -179,6 +180,11 @@
 #define LA_IS_FLUSH_ERROR(err) \
   ((err) == ER_LC_PARTIALLY_FAILED_TO_FLUSH || (err) == ER_LC_FAILED_TO_FLUSH_REPL_ITEMS)
 
+/* applylogdb restarts and applies the item again from the last commit instead of skipping it:
+ * a flush failed, or memory ran out, which is no fault of the item */
+#define LA_IS_RESTART_ERROR(err) \
+  (LA_IS_FLUSH_ERROR (err) || (err) == ER_OUT_OF_VIRTUAL_MEMORY)
+
 typedef struct la_cache_buffer LA_CACHE_BUFFER;
 struct la_cache_buffer
 {
@@ -251,6 +257,8 @@ struct la_item
   char *ha_sys_prm;
   int packed_key_value_length;
   char *packed_key_value;	/* disk image of pkey value */
+  char *rk_metadata;		/* points inside packed_key_value */
+  int rk_metadata_length;
   DB_VALUE key;			/* it will be unpacked from packed_key_value on demand */
   int packed_prior_value_length;
   char *packed_prior_value;	/* _db_serial write-back: disk image of the value it replaced, or NULL */
@@ -277,6 +285,7 @@ struct la_apply
   int num_items;
   bool is_long_trans;
   bool need_oos_rebuild;	/* rebuild next OOS insert from chunk logs after dummy OOS repl log */
+  bool skip_oos_row;		/* an OOS item of the row was skipped: skip the rest of the row up to its heap record */
   LOG_LSA start_lsa;
   LOG_LSA last_lsa;
   LA_ITEM *head;
@@ -400,6 +409,13 @@ struct la_ovf_page_list
   LA_OVF_PAGE_LIST *next;	/* next page */
 };
 
+typedef struct la_recdes_extra LA_RECDES_EXTRA;
+struct la_recdes_extra
+{
+  RECDES recdes;		/* its db page size area follows this struct */
+  LA_RECDES_EXTRA *next;
+};
+
 typedef struct la_recdes_pool LA_RECDES_POOL;
 struct la_recdes_pool
 {
@@ -408,6 +424,8 @@ struct la_recdes_pool
   int next_idx;
   int db_page_size;
   int num_recdes;
+  int num_assigned;		/* recdes assigned since the last flush; repl objects may still point to them */
+  LA_RECDES_EXTRA *extras;	/* recdes assigned after all num_recdes are taken, freed after the flush */
   bool is_initialized;
 };
 
@@ -516,7 +534,11 @@ static bool la_retry_on_error (int errid);
 
 static int la_init_recdes_pool (int page_size, int num_recdes);
 static RECDES *la_assign_recdes_from_pool (void);
+static RECDES *la_assign_extra_recdes (void);
+static void la_free_extra_recdes (LA_RECDES_EXTRA * extra);
+static void la_return_recdes_to_pool (RECDES * recdes);
 static int la_realloc_recdes_data (RECDES * recdes, int data_size);
+static void la_release_recdes_pool (void);
 static void la_clear_recdes_pool (void);
 
 static LA_CACHE_PB *la_init_cache_pb (void);
@@ -592,6 +614,9 @@ static int la_apply_oos_reuse_log (LA_APPLY * apply, LA_ITEM * item);
 static int la_update_query_execute (const char *sql, bool au_disable);
 static int la_update_query_execute_with_values (const char *sql, int arg_count, DB_VALUE * vals, bool au_disable);
 static int la_apply_statement_log (LA_ITEM * item);
+static bool la_can_log_repl_sql (LA_ITEM * item, DB_OBJECT * class_obj);
+static void la_skip_oos_row_item (LA_APPLY * apply, LA_ITEM * item);
+static bool la_skip_rest_of_oos_row (LA_APPLY * apply, LA_ITEM * item);
 static int la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_rows, LOG_PAGEID final_pageid);
 static int la_apply_commit_list (LOG_LSA * lsa, LOG_PAGEID final_pageid);
 static void la_free_repl_items_by_tranid (int tranid);
@@ -2376,6 +2401,8 @@ la_clear_recdes_pool (void)
       return;
     }
 
+  la_release_recdes_pool ();
+
   if (la_recdes_pool.recdes_arr != NULL)
     {
       for (i = 0; i < la_recdes_pool.num_recdes; i++)
@@ -2439,10 +2466,11 @@ la_realloc_recdes_data (RECDES * recdes, int data_size)
 
 /*
  * la_assign_recdes_from_pool() - get a recdes from pool
- *   return: a recdes having area with size of db page size
+ *   return: a recdes having area with size of db page size, or NULL
  *
  * Note: if a recdes that is about to be assigned has an area
  * greater than db page size, then it first frees the area.
+ * When every recdes of the pool was assigned since the last flush, the recdes comes from outside the pool.
  */
 static RECDES *
 la_assign_recdes_from_pool (void)
@@ -2452,6 +2480,14 @@ la_assign_recdes_from_pool (void)
   if (la_recdes_pool.is_initialized == false)
     {
       return NULL;
+    }
+
+  if (la_recdes_pool.num_assigned >= la_recdes_pool.num_recdes)
+    {
+      /* The repl objects added since the last flush may point to every recdes of the pool:
+       * la_flush_repl_items () does not flush between OOS items and the heap record that follows them,
+       * even past LA_MAX_UNFLUSHED_REPL_ITEMS. Reusing a recdes here would overwrite an unflushed item. */
+      return la_assign_extra_recdes ();
     }
 
   recdes = &la_recdes_pool.recdes_arr[la_recdes_pool.next_idx];
@@ -2469,8 +2505,107 @@ la_assign_recdes_from_pool (void)
   recdes->length = 0;
   la_recdes_pool.next_idx++;
   la_recdes_pool.next_idx %= la_recdes_pool.num_recdes;
+  la_recdes_pool.num_assigned++;
 
   return recdes;
+}
+
+/*
+ * la_assign_extra_recdes() - get a recdes from outside the pool
+ *   return: a recdes having area with size of db page size, or NULL
+ *
+ * Note: the recdes is freed by la_release_recdes_pool () after the flush, or by la_return_recdes_to_pool () when no
+ *       repl object takes it (a failed item, an OOS item of a skipped row).
+ */
+static RECDES *
+la_assign_extra_recdes (void)
+{
+  LA_RECDES_EXTRA *extra;
+  size_t size = sizeof (LA_RECDES_EXTRA) + la_recdes_pool.db_page_size;
+
+  extra = (LA_RECDES_EXTRA *) malloc (size);
+  if (extra == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+      return NULL;
+    }
+
+  /* same as a recdes of the pool, so that la_realloc_recdes_data () frees only the area it allocated */
+  extra->recdes.data = (char *) (extra + 1);
+  extra->recdes.area_size = la_recdes_pool.db_page_size;
+  extra->recdes.length = 0;
+
+  extra->next = la_recdes_pool.extras;
+  la_recdes_pool.extras = extra;
+
+  return &extra->recdes;
+}
+
+/*
+ * la_free_extra_recdes() - free a recdes that la_assign_extra_recdes () allocated
+ *   extra(in): the recdes, already unlinked from la_recdes_pool.extras
+ */
+static void
+la_free_extra_recdes (LA_RECDES_EXTRA * extra)
+{
+  if (extra->recdes.area_size > la_recdes_pool.db_page_size)
+    {
+      /* recdes.data was realloced by previous operation */
+      free_and_init (extra->recdes.data);
+    }
+  free_and_init (extra);
+}
+
+/*
+ * la_return_recdes_to_pool() - give back the recdes that la_assign_recdes_from_pool () assigned last
+ *   recdes(in): the recdes of an item that failed, or of an OOS item of a skipped row (la_skip_oos_row_item ());
+ *		 no repl object points to it
+ *
+ * Note: an item applied again after a failure (la_retry_on_error ()) then takes the same recdes of the pool,
+ * or a new one from outside the pool in place of the freed one.
+ */
+static void
+la_return_recdes_to_pool (RECDES * recdes)
+{
+  LA_RECDES_EXTRA *extra = la_recdes_pool.extras;
+  int prev_idx = (la_recdes_pool.next_idx + la_recdes_pool.num_recdes - 1) % la_recdes_pool.num_recdes;
+
+  if (extra != NULL && &extra->recdes == recdes)
+    {
+      la_recdes_pool.extras = extra->next;
+      la_free_extra_recdes (extra);
+    }
+  else if (extra == NULL && &la_recdes_pool.recdes_arr[prev_idx] == recdes)
+    {
+      assert (la_recdes_pool.num_assigned > 0);
+      la_recdes_pool.next_idx = prev_idx;
+      la_recdes_pool.num_assigned--;
+    }
+  else
+    {
+      /* not the one assigned last: it stays assigned until the flush, which is safe */
+      assert (false);
+    }
+}
+
+/*
+ * la_release_recdes_pool() - make every recdes of the pool assignable again
+ *
+ * Note: call it only when no repl object points to a recdes of the pool, as after a flush.
+ */
+static void
+la_release_recdes_pool (void)
+{
+  LA_RECDES_EXTRA *extra;
+
+  while (la_recdes_pool.extras != NULL)
+    {
+      extra = la_recdes_pool.extras;
+      la_recdes_pool.extras = extra->next;
+      la_free_extra_recdes (extra);
+    }
+
+  la_recdes_pool.num_assigned = 0;
 }
 
 /*
@@ -2487,6 +2622,9 @@ la_init_recdes_pool (int page_size, int num_recdes)
   RECDES *recdes;
 
   assert (page_size >= IO_MIN_PAGE_SIZE && page_size <= IO_MAX_PAGE_SIZE);
+
+  /* before db_page_size changes: it tells which extra recdes area was realloced */
+  la_release_recdes_pool ();
 
   if (la_recdes_pool.is_initialized == false)
     {
@@ -2929,6 +3067,7 @@ la_init_repl_lists (bool need_realloc)
       la_Info.repl_lists[i]->num_items = 0;
       la_Info.repl_lists[i]->is_long_trans = false;
       la_Info.repl_lists[i]->need_oos_rebuild = false;
+      la_Info.repl_lists[i]->skip_oos_row = false;
       LSA_SET_NULL (&la_Info.repl_lists[i]->start_lsa);
       LSA_SET_NULL (&la_Info.repl_lists[i]->last_lsa);
       la_Info.repl_lists[i]->head = NULL;
@@ -3151,6 +3290,8 @@ la_new_repl_item (LOG_LSA * lsa, LOG_LSA * target_lsa)
   db_make_null (&item->key);
   item->packed_key_value_length = 0;
   item->packed_key_value = NULL;
+  item->rk_metadata = NULL;
+  item->rk_metadata_length = 0;
   item->packed_prior_value_length = 0;
   item->packed_prior_value = NULL;
   item->serial_issue = false;
@@ -3320,28 +3461,48 @@ la_make_repl_item (LOG_PAGE * log_pgptr, int log_type, int tranid, LOG_LSA * lsa
   switch (log_type)
     {
     case LOG_REPLICATION_DATA:
-      ptr = or_unpack_int (area, &item->packed_key_value_length);
-      ptr = or_unpack_string (ptr, &item->class_name);
+      {
+	const char *class_name, *key_bytes, *metadata;
+	if (!repl_key_unpack_log (area, length, &class_name, &key_bytes, &item->packed_key_value_length,
+				  &metadata, &item->rk_metadata_length))
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		    "Invalid replication-key metadata in data log.");
+	    goto error_return;
+	  }
+	if (metadata == NULL)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		    "Data log without a replication-key digest: it was written by a master that does not log "
+		    "the replication key. Upgrade the master first, then replicate from a log it wrote after "
+		    "the upgrade.");
+	    goto error_return;
+	  }
 
-      item->packed_key_value = (char *) malloc (item->packed_key_value_length);
-      if (item->packed_key_value == NULL)
-	{
-	  goto error_return;
-	}
+	item->class_name = db_private_strdup (NULL, class_name);
+	item->packed_key_value = (char *) malloc (item->packed_key_value_length + item->rk_metadata_length);
+	if (item->class_name == NULL || item->packed_key_value == NULL)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
+	    goto error_return;
+	  }
 
-      ptr = PTR_ALIGN (ptr, MAX_ALIGNMENT);	/* 8 bytes alignment. see or_pack_mem_value */
-      memcpy (item->packed_key_value, ptr, item->packed_key_value_length);
+	memcpy (item->packed_key_value, key_bytes, item->packed_key_value_length);
+	item->rk_metadata = item->packed_key_value + item->packed_key_value_length;
+	memcpy (item->rk_metadata, metadata, item->rk_metadata_length);
 
-      if (strcasecmp (item->class_name, CT_SERIAL_NAME) == 0)
-	{
-	  if (la_copy_serial_prior_value (item, ptr + item->packed_key_value_length, area + length) != NO_ERROR)
-	    {
-	      goto error_return;
-	    }
-	}
+	if (strcasecmp (item->class_name, CT_SERIAL_NAME) == 0)
+	  {
+	    /* a _db_serial write-back appends its prior value after the RK digest */
+	    if (la_copy_serial_prior_value (item, (char *) metadata + item->rk_metadata_length, area + length)
+		!= NO_ERROR)
+	      {
+		goto error_return;
+	      }
+	  }
 
-      item->item_type = repl_log->rcvindex;
-
+	item->item_type = repl_log->rcvindex;
+      }
       break;
 
     case LOG_REPLICATION_STATEMENT:
@@ -3560,6 +3721,7 @@ la_free_all_repl_items (LA_APPLY * apply)
   apply->num_items = 0;
   apply->is_long_trans = false;
   apply->need_oos_rebuild = false;
+  apply->skip_oos_row = false;
   apply->head = NULL;
   apply->tail = NULL;
 
@@ -5763,6 +5925,8 @@ la_flush_repl_items (bool immediate)
 
   if (la_Info.num_unflushed == 0)
     {
+      /* no repl object is left to point to a recdes */
+      la_release_recdes_pool ();
       return NO_ERROR;
     }
 
@@ -5875,6 +6039,7 @@ la_flush_repl_items (bool immediate)
       la_Info.num_unflushed = 0;
       la_Info.pending_oos_flush = false;
       __gv_loc_repl.ws_clear_all_repl_objs ();
+      la_release_recdes_pool ();
     }
 
   return error;
@@ -5948,9 +6113,10 @@ la_repl_add_object (MOP classop, LA_ITEM * item, RECDES * recdes)
   has_index = classobj_class_has_indexes (class_);
 
   error =
-    __gv_loc_repl.ws_add_to_repl_obj_list (class_oid, item->packed_key_value, item->packed_key_value_length, recdes,
-					   operation, has_index, item->packed_prior_value,
-					   item->packed_prior_value_length, item->serial_issue);
+    __gv_loc_repl.ws_add_to_repl_obj_list (class_oid, item->packed_key_value, item->packed_key_value_length,
+					   item->rk_metadata, item->rk_metadata_length, recdes, operation, has_index,
+					   item->packed_prior_value, item->packed_prior_value_length,
+					   item->serial_issue);
   return error;
 }
 
@@ -6032,7 +6198,7 @@ la_apply_delete_log (LA_ITEM * item)
       goto end;
     }
 
-  if (la_enable_sql_logging)
+  if (la_enable_sql_logging && la_can_log_repl_sql (item, class_obj))
     {
       if (la_write_delete_sql_log (item, class_obj) != NO_ERROR)
 	{
@@ -6111,6 +6277,37 @@ end:
 }
 
 /*
+ * la_can_log_repl_sql() - check whether a SQL log can use the row log's RK
+ *   return: true if the local RK matches, false otherwise
+ *   item(in): row log with the digest of the master's RK descriptor
+ *   class_obj(in): local class used to select an RK
+ * Note: A different RK could make the SQL log's WHERE clause target another row.
+ */
+static bool
+la_can_log_repl_sql (LA_ITEM * item, DB_OBJECT * class_obj)
+{
+  char *local = NULL;
+  int length = 0;
+
+  er_stack_push ();
+  int error = repl_key_from_class (class_obj, &local, &length);
+  bool matches = false;
+
+  if (error == NO_ERROR)
+    {
+      matches = repl_key_matches_digest (item->rk_metadata, item->rk_metadata_length, local, length);
+    }
+
+  if (local != NULL)
+    {
+      free_and_init (local);
+    }
+
+  er_stack_pop ();
+  return matches;
+}
+
+/*
  * la_apply_update_log() - apply the update log to the target slave using server side update
  *   return: NO_ERROR or error code
  *   item : replication item
@@ -6128,7 +6325,7 @@ la_apply_update_log (LA_ITEM * item)
 {
   int error = NO_ERROR;
   unsigned int rcvindex;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGE *pgptr = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   DB_OBJECT *class_obj;
@@ -6149,6 +6346,11 @@ la_apply_update_log (LA_ITEM * item)
     }
 
   recdes = la_assign_recdes_from_pool ();
+  if (recdes == NULL)
+    {
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+      goto end;
+    }
 
   /* retrieve the target record description */
   error = la_get_recdes (&item->target_lsa, pgptr, recdes, &rcvindex, la_Info.rec_type, false);
@@ -6178,10 +6380,7 @@ la_apply_update_log (LA_ITEM * item)
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
-      if (er_errid () == NO_ERROR)
-	{
-	  error = ER_FAILED;
-	}
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
 
       goto end;
     }
@@ -6191,7 +6390,7 @@ la_apply_update_log (LA_ITEM * item)
    * we should write sql log.
    */
 
-  if (la_enable_sql_logging)
+  if (la_enable_sql_logging && la_can_log_repl_sql (item, class_obj))
     {
       int ret;
 
@@ -6210,6 +6409,10 @@ la_apply_update_log (LA_ITEM * item)
 end:
   if (error != NO_ERROR)
     {
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (recdes);
+	}
       la_log_apply_error ("apply_update", ER_HA_LA_FAILED_TO_APPLY_UPDATE, item, error);
     }
   else
@@ -6327,8 +6530,11 @@ la_apply_dummy_oos_log (LA_APPLY * apply, LA_ITEM * item)
 {
   if (apply->need_oos_rebuild)
     {
-      la_log_apply_error ("apply_dummy_oos", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, ER_FAILED);
-      return ER_FAILED;
+      /* Set the error, as la_apply_repl_log () decides by it whether to apply the item again. */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      "a multi-chunk mark of an OOS insert follows another one");
+      la_log_apply_error ("apply_dummy_oos", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, ER_HA_GENERIC_ERROR);
+      return ER_HA_GENERIC_ERROR;
     }
 
   apply->need_oos_rebuild = true;
@@ -6354,7 +6560,7 @@ la_apply_oos_insert_log (LA_APPLY * apply, LA_ITEM * item)
   DB_OBJECT *class_obj;
   LOG_PAGE *pgptr = NULL;
   unsigned int rcvindex = 0;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   bool rebuild_oos = apply->need_oos_rebuild;
   OID oos_head_oid = OID_INITIALIZER;	/* master's chunk_index=0 OID — sql.log cache key */
@@ -6369,15 +6575,17 @@ la_apply_oos_insert_log (LA_APPLY * apply, LA_ITEM * item)
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
-      if (er_errid () == NO_ERROR)
-	{
-	  error = ER_FAILED;
-	}
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
 
       goto end;
     }
 
   recdes = la_assign_recdes_from_pool ();
+  if (recdes == NULL)
+    {
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+      goto end;
+    }
 
   if (rebuild_oos)
     {
@@ -6465,14 +6673,13 @@ la_apply_oos_insert_log (LA_APPLY * apply, LA_ITEM * item)
   error = la_repl_add_object (class_obj, item, recdes);
 
 end:
-  if (rebuild_oos)
-    {
-      apply->need_oos_rebuild = false;
-    }
-
   if (error != NO_ERROR)
     {
-      la_Info.pending_oos_flush = false;
+      /* the OOS row state stays for the item applied again; la_skip_oos_row_item () drops it if it is skipped */
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (recdes);
+	}
       la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, error);
     }
   else
@@ -6481,6 +6688,7 @@ end:
 	{
 	  la_note_oos_item (false);
 	}
+      apply->need_oos_rebuild = false;
       la_Info.insert_counter++;
       la_Info.num_unflushed++;
       la_Info.pending_oos_flush = true;
@@ -6519,9 +6727,11 @@ la_apply_oos_reuse_log (LA_APPLY * apply, LA_ITEM * item)
 
   if (apply->need_oos_rebuild)
     {
-      /* a multi-chunk boundary announces an OOS insert, not a reused chain */
-      apply->need_oos_rebuild = false;
-      error = ER_FAILED;
+      /* a multi-chunk boundary announces an OOS insert, not a reused chain. Set the error, as
+       * la_apply_repl_log () decides by it whether to apply the item again. */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      "an OOS reuse item follows the multi-chunk mark of an OOS insert");
+      error = ER_HA_GENERIC_ERROR;
       goto end;
     }
 
@@ -6538,7 +6748,7 @@ la_apply_oos_reuse_log (LA_APPLY * apply, LA_ITEM * item)
 end:
   if (error != NO_ERROR)
     {
-      la_Info.pending_oos_flush = false;
+      /* the OOS row state stays for the item applied again; la_skip_oos_row_item () drops it if it is skipped */
       la_log_apply_error ("apply_oos_reuse", ER_HA_LA_FAILED_TO_APPLY_UPDATE, item, error);
     }
   else
@@ -6574,7 +6784,7 @@ la_apply_insert_log (LA_ITEM * item)
   DB_OBJECT *class_obj;
   LOG_PAGE *pgptr = NULL;
   unsigned int rcvindex;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   bool is_mvcc_class;
 
@@ -6588,15 +6798,17 @@ la_apply_insert_log (LA_ITEM * item)
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
-      if (er_errid () == NO_ERROR)
-	{
-	  error = ER_FAILED;
-	}
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
 
       goto end;
     }
 
   recdes = la_assign_recdes_from_pool ();
+  if (recdes == NULL)
+    {
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+      goto end;
+    }
   is_mvcc_class = la_is_mvcc_class (ws_oid (class_obj));
 
   /* get the target log page */
@@ -6637,7 +6849,7 @@ la_apply_insert_log (LA_ITEM * item)
       goto end;
     }
 
-  if (la_enable_sql_logging)
+  if (la_enable_sql_logging && la_can_log_repl_sql (item, class_obj))
     {
       int ret;
 
@@ -6655,7 +6867,12 @@ la_apply_insert_log (LA_ITEM * item)
 end:
   if (error != NO_ERROR)
     {
-      la_Info.pending_oos_flush = false;
+      /* the OOS items of the row stay waiting for the item applied again; la_skip_oos_row_item () frees them if it
+       * is skipped */
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (recdes);
+	}
       la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, error);
     }
   else
@@ -6815,6 +7032,10 @@ la_apply_statement_log (LA_ITEM * item)
     case CUBRID_STMT_CREATE_SYNONYM:
     case CUBRID_STMT_DROP_SYNONYM:
     case CUBRID_STMT_RENAME_SYNONYM:
+
+    case CUBRID_STMT_ALTER_SENSITIVITY_LABEL:
+    case CUBRID_STMT_CREATE_SENSITIVITY_LABEL:
+    case CUBRID_STMT_DROP_SENSITIVITY_LABEL:
 
     case CUBRID_STMT_TRUNCATE:
 
@@ -6997,6 +7218,264 @@ la_apply_statement_log (LA_ITEM * item)
 }
 
 /*
+ * la_skip_oos_row_item() - drop the OOS row state that an item leaves when it is skipped after a failure
+ *   return: none
+ *   apply(in/out): apply list state
+ *   item(in): the item that failed and is not applied again
+ *
+ * Note: an item that fails leaves the OOS row state as it was, so that la_apply_repl_log () can apply it again
+ *       (la_retry_on_error ()). Once the item is skipped instead, the OOS items of its row that wait for the heap
+ *       record are freed, or the next flush would send them without a heap record, or with the heap record of
+ *       another row. A skipped OOS item would leave the heap record without its OOS value, so the rest of the row
+ *       is skipped as well (la_skip_rest_of_oos_row ()).
+ *       The recdes of the freed OOS items go back to the pool, or a long transaction that keeps a row unflushed
+ *       and skips many rows would hold them up to its end: no flush comes before LA_MAX_UNFLUSHED_REPL_ITEMS items
+ *       wait. They are the recdes assigned last, so they go back the last one first.
+ */
+static void
+la_skip_oos_row_item (LA_APPLY * apply, LA_ITEM * item)
+{
+  WS_REPL_OBJ *obj, *next_obj;
+
+  if (item->log_type != LOG_REPLICATION_DATA)
+    {
+      return;
+    }
+
+  switch (item->item_type)
+    {
+    case RVREPL_DUMMY_OOS_RECORD:
+    case RVREPL_OOS_INSERT:
+    case RVREPL_OOS_REUSE:
+      apply->skip_oos_row = true;
+      break;
+
+    case RVREPL_DATA_INSERT:
+    case RVREPL_DATA_UPDATE_START:
+    case RVREPL_DATA_UPDATE_END:
+    case RVREPL_DATA_UPDATE:
+    case RVREPL_DATA_DELETE:
+      /* the item ends its row */
+      break;
+
+    default:
+      return;
+    }
+
+  apply->need_oos_rebuild = false;
+  for (obj = __gv_loc_repl.ws_detach_trailing_oos_repl_objs (); obj != NULL; obj = next_obj)
+    {
+      next_obj = obj->next;
+      if (obj->recdes != NULL)
+	{
+	  la_return_recdes_to_pool (obj->recdes);
+	}
+      if (obj->operation == LC_FLUSH_INSERT_OOS)
+	{
+	  la_Info.insert_counter--;
+	}
+      la_Info.num_unflushed--;
+      __gv_loc_repl.ws_free_repl_obj (obj);
+    }
+  la_Info.pending_oos_flush = false;
+}
+
+/*
+ * la_skip_rest_of_oos_row() - skip an item of a row whose OOS item was skipped (la_skip_oos_row_item ())
+ *   return: true if the item is skipped, false if it is to be applied
+ *   apply(in/out): apply list state
+ *   item(in): the next item to apply
+ *
+ * Note: the other OOS items of the row are skipped, up to the heap record, which ends the row; the heap record
+ *       counts as a failure.
+ */
+static bool
+la_skip_rest_of_oos_row (LA_APPLY * apply, LA_ITEM * item)
+{
+  if (!apply->skip_oos_row)
+    {
+      return false;
+    }
+
+  if (item->log_type == LOG_REPLICATION_DATA)
+    {
+      switch (item->item_type)
+	{
+	case RVREPL_DUMMY_OOS_RECORD:
+	case RVREPL_OOS_INSERT:
+	case RVREPL_OOS_REUSE:
+	  return true;
+
+	case RVREPL_DATA_INSERT:
+	case RVREPL_DATA_UPDATE_START:
+	case RVREPL_DATA_UPDATE_END:
+	case RVREPL_DATA_UPDATE:
+	  er_stack_push ();
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		  "the row is not applied, as one of its OOS values was not applied");
+	  er_stack_pop ();
+	  if (item->item_type == RVREPL_DATA_INSERT)
+	    {
+	      la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, ER_HA_GENERIC_ERROR);
+	    }
+	  else
+	    {
+	      la_log_apply_error ("apply_update", ER_HA_LA_FAILED_TO_APPLY_UPDATE, item, ER_HA_GENERIC_ERROR);
+	    }
+	  apply->skip_oos_row = false;
+	  return true;
+
+	default:
+	  break;
+	}
+    }
+
+  /* the row ended without a heap record */
+  apply->skip_oos_row = false;
+  return false;
+}
+
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+/* the apply list of the bridges below: its OOS row state carries over from one item to the next */
+static LA_APPLY bridge_la_apply;
+
+/*
+ * bridge_la_set_apply() - set the OOS row state of the apply list of the bridges
+ */
+void
+bridge_la_set_apply (bool need_oos_rebuild, bool skip_oos_row)
+{
+  memset (&bridge_la_apply, 0, sizeof (bridge_la_apply));
+  bridge_la_apply.need_oos_rebuild = need_oos_rebuild;
+  bridge_la_apply.skip_oos_row = skip_oos_row;
+}
+
+void
+bridge_la_get_apply (bool * need_oos_rebuild, bool * skip_oos_row)
+{
+  *need_oos_rebuild = bridge_la_apply.need_oos_rebuild;
+  *skip_oos_row = bridge_la_apply.skip_oos_row;
+}
+
+static void
+bridge_la_make_item (LA_ITEM * item, int item_type)
+{
+  memset (item, 0, sizeof (*item));
+  item->log_type = LOG_REPLICATION_DATA;
+  item->item_type = item_type;
+  item->class_name = (char *) "t";
+  db_make_int (&item->key, 1);
+}
+
+/*
+ * bridge_la_fail_repl_item() - apply one item of a row with OOS values, which fails, and skip it or not
+ *   return: the error of the item
+ *   item_type(in): RVREPL_OOS_INSERT, RVREPL_OOS_REUSE, RVREPL_DUMMY_OOS_RECORD, RVREPL_DATA_INSERT or
+ *		    RVREPL_DATA_DELETE
+ *   skip(in): skip the item as la_apply_repl_log () does, instead of leaving it to be applied again
+ *
+ * Note: without a database connection db_find_class () fails, and so does the item.
+ */
+int
+bridge_la_fail_repl_item (int item_type, bool skip)
+{
+  LA_APPLY *apply = &bridge_la_apply;
+  LA_ITEM item;
+  int error = ER_FAILED;
+
+  bridge_la_make_item (&item, item_type);
+
+  switch (item_type)
+    {
+    case RVREPL_OOS_INSERT:
+      error = la_apply_oos_insert_log (apply, &item);
+      break;
+    case RVREPL_OOS_REUSE:
+      error = la_apply_oos_reuse_log (apply, &item);
+      break;
+    case RVREPL_DUMMY_OOS_RECORD:
+      error = la_apply_dummy_oos_log (apply, &item);
+      break;
+    case RVREPL_DATA_INSERT:
+      error = la_apply_insert_log (&item);
+      break;
+    case RVREPL_DATA_DELETE:
+      error = la_apply_delete_log (&item);
+      break;
+    default:
+      assert (false);
+    }
+
+  if (error != NO_ERROR && skip)
+    {
+      la_skip_oos_row_item (apply, &item);
+    }
+
+  return error;
+}
+
+/*
+ * bridge_la_skip_rest_of_oos_row() - whether la_apply_repl_log () skips the next item of the row
+ */
+bool
+bridge_la_skip_rest_of_oos_row (int item_type)
+{
+  LA_ITEM item;
+
+  bridge_la_make_item (&item, item_type);
+  return la_skip_rest_of_oos_row (&bridge_la_apply, &item);
+}
+
+void
+bridge_la_set_unflushed (int num_unflushed, bool pending_oos_flush, unsigned long insert_counter)
+{
+  la_Info.num_unflushed = num_unflushed;
+  la_Info.pending_oos_flush = pending_oos_flush;
+  la_Info.insert_counter = insert_counter;
+}
+
+void
+bridge_la_get_unflushed (int *num_unflushed, bool * pending_oos_flush, unsigned long *insert_counter)
+{
+  *num_unflushed = la_Info.num_unflushed;
+  *pending_oos_flush = la_Info.pending_oos_flush;
+  *insert_counter = la_Info.insert_counter;
+}
+
+int
+bridge_la_init_recdes_pool (int page_size, int num_recdes)
+{
+  return la_init_recdes_pool (page_size, num_recdes);
+}
+
+void
+bridge_la_clear_recdes_pool (void)
+{
+  la_clear_recdes_pool ();
+}
+
+/* the recdes of an item applied: la_apply_*_log () takes it from the pool */
+RECDES *
+bridge_la_assign_recdes_from_pool (void)
+{
+  return la_assign_recdes_from_pool ();
+}
+
+void
+bridge_la_get_recdes_pool (int *num_assigned, int *num_extras)
+{
+  LA_RECDES_EXTRA *extra;
+
+  *num_assigned = la_recdes_pool.num_assigned;
+  *num_extras = 0;
+  for (extra = la_recdes_pool.extras; extra != NULL; extra = extra->next)
+    {
+      (*num_extras)++;
+    }
+}
+#endif
+
+/*
  * la_apply_repl_log() - apply the log to the target slave
  *   return: NO_ERROR or error code
  *   tranid: the target transaction id
@@ -7073,7 +7552,8 @@ la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_row
 	  la_release_all_page_buffers (final_pageid);
 	}
 
-      if (LSA_GT (&item->lsa, &la_Info.last_committed_rep_lsa) && la_need_filter_out (item) == false)
+      if (LSA_GT (&item->lsa, &la_Info.last_committed_rep_lsa) && la_need_filter_out (item) == false
+	  && la_skip_rest_of_oos_row (apply, item) == false)
 	{
 	  if (item->log_type == LOG_REPLICATION_DATA)
 	    {
@@ -7132,9 +7612,17 @@ la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_row
 	    }
 	  else
 	    {
-	      /* reconnect to server due to error while flushing repl items */
-	      if (LA_IS_FLUSH_ERROR (error))
+	      /* reconnect to server due to error while flushing repl items, or memory ran out */
+	      if (LA_IS_RESTART_ERROR (error))
 		{
+		  if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      snprintf (buf, sizeof (buf), "applylogdb will restart and apply the replication log again "
+				"due to out of memory. class: %s", item->class_name);
+		      er_stack_push ();
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buf);
+		      er_stack_pop ();
+		    }
 		  goto end;
 		}
 
@@ -7164,6 +7652,8 @@ la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_row
 		  LA_SLEEP (10, 0);
 		  continue;
 		}
+
+	      la_skip_oos_row_item (apply, item);
 	    }
 	}
 
@@ -7553,7 +8043,7 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
 		  la_applier_need_shutdown = true;
 		  return error;
 		}
-	      else if (LA_IS_FLUSH_ERROR (error))
+	      else if (LA_IS_RESTART_ERROR (error))
 		{
 		  return error;
 		}
@@ -9906,7 +10396,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		      la_applier_need_shutdown = true;
 		      break;
 		    }
-		  else if (LA_IS_FLUSH_ERROR (error))
+		  else if (LA_IS_RESTART_ERROR (error))
 		    {
 		      la_shutdown ();
 		      return error;

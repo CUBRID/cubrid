@@ -28,6 +28,7 @@
 #endif
 
 #include <ctype.h>
+#include <assert.h>
 
 #include "cas_cgw_odbc.h"
 #include "cas_util.h"
@@ -101,9 +102,7 @@ static char connected_db_user[SRV_CON_DBUSER_SIZE] = { 0, };
 static char connected_db_passwd[SRV_CON_DBPASSWD_SIZE] = { 0, };
 
 static void cgw_error_msg (SQLHANDLE hHandle, SQLSMALLINT hType, RETCODE retcode);
-static int numeric_string_adjust (SQL_NUMERIC_STRUCT * numeric, char *string);
-static int hex_to_numeric_val (SQL_NUMERIC_STRUCT * numeric, char *hexstr);
-static int hex_to_char (char c, unsigned char *result);
+static int numeric_string_to_struct (SQL_NUMERIC_STRUCT * numeric, const char *str, int len, bool * fits_struct);
 static int cgw_get_stmt_Info (T_SRV_HANDLE * srv_handle, SQLHSTMT hstmt, T_NET_BUF * net_buf, int stmt_type);
 static int cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *net_type, void *net_value,
 			      ODBC_BIND_INFO * value_list);
@@ -1315,13 +1314,40 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 
     case CCI_U_TYPE_NUMERIC:
       {
-	if (curr_dbms_type == CAS_CGW_DBMS_MARIADB)
+	char *value = NULL;
+	int val_size = 0;
+	char bigint_str[32] = { 0, };
+	bool fits_struct = false;
+	DB_BIGINT bi_val;
+
+	if (src_type == CCI_U_TYPE_BIGINT)
 	  {
-
-	    char *value = NULL;
-	    int val_size = 0;
-
+	    net_arg_get_bigint (&bi_val, net_value);
+	    val_size = snprintf (bigint_str, sizeof (bigint_str), "%" PRId64, bi_val) + 1;
+	    value = bigint_str;
+	  }
+	else
+	  {
 	    net_arg_get_str (&value, &val_size, net_value);
+	  }
+
+	/* Oracle reads a bound string with the decimal character of the session (NLS_NUMERIC_CHARACTERS), so a
+	 * value that fits SQL_NUMERIC_STRUCT goes as a number. The MySQL driver sends the struct as a string anyway. */
+	if (curr_dbms_type == CAS_CGW_DBMS_ORACLE)
+	  {
+	    err_code = numeric_string_to_struct (&value_list->ns_val, value, val_size, &fits_struct);
+	    if (err_code < 0)
+	      {
+		goto ODBC_ERROR;
+	      }
+	  }
+
+	if (!fits_struct)
+	  {
+	    /* MySQL, MariaDB, or an Oracle value past SQL_NUMERIC_STRUCT (e.g. a float NUMERIC): the remote DBMS
+	     * reads the string. Only Oracle turns a BIGINT into a NUMERIC, and it always fits, so bigint_str is never
+	     * bound here. */
+	    assert (src_type != CCI_U_TYPE_BIGINT);
 
 	    c_data_type = SQL_C_CHAR;
 	    sql_bind_type = SQL_CHAR;
@@ -1341,80 +1367,7 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	  }
 	else
 	  {
-	    char *value = NULL, *p = NULL;
-	    int val_size = 0;
-	    size_t precision = 0, scale = 0;
-	    char num_str[64] = { 0, };
-	    char tmp[64] = { 0, };
-	    SQLHDESC hdesc = NULL;
-	    DB_BIGINT bi_val;
-
-	    if (hdbc == NULL)
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CGW_INVALID_DBC_HANDLE, 0);
-		return ER_CGW_INVALID_DBC_HANDLE;
-	      }
-
-	    SQL_CHK_ERR (hdbc, SQL_HANDLE_DBC, err_code = SQLAllocHandle (SQL_HANDLE_DESC, hdbc, &hdesc));
-
-	    memset (&value_list->ns_val, 0x00, sizeof (SQL_NUMERIC_STRUCT));
-
-	    if (src_type == CCI_U_TYPE_BIGINT)
-	      {
-		net_arg_get_bigint (&bi_val, net_value);
-		snprintf (tmp, sizeof (tmp), "%" PRId64, bi_val);
-	      }
-	    else
-	      {
-		net_arg_get_str (&value, &val_size, net_value);
-		if (value != NULL)
-		  {
-		    strcpy (tmp, value);
-		  }
-		tmp[val_size] = '\0';
-	      }
-
-	    ut_trim (tmp);
-	    precision = strlen (tmp);
-	    p = strchr (tmp, '.');
-	    if (p == NULL)
-	      {
-		scale = 0;
-	      }
-	    else
-	      {
-		scale = strlen (p + 1);
-		precision--;
-	      }
-
-	    if (tmp[0] == '-')
-	      {
-		precision--;
-		value_list->ns_val.sign = MINUS;
-	      }
-	    else
-	      {
-		value_list->ns_val.sign = PLUS;
-	      }
-
-	    value_list->ns_val.precision = precision;
-	    value_list->ns_val.scale = scale;
-
-	    if (value_list->ns_val.sign == MINUS)
-	      {
-		strcpy (num_str, &tmp[1]);
-	      }
-	    else
-	      {
-		strcpy (num_str, &tmp[0]);
-	      }
-
-	    err_code = numeric_string_adjust (&value_list->ns_val, num_str);
-	    if (err_code < 0)
-	      {
-		goto ODBC_ERROR;
-	      }
-
+	    SQLHDESC hapd = NULL;
 
 	    c_data_type = SQL_C_NUMERIC;
 	    sql_bind_type = SQL_DECIMAL;
@@ -1431,29 +1384,34 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 						      value_list->ns_val.scale,
 						      &value_list->ns_val, 0, &value_list->cbValue));
 
-	    SQL_CHK_ERR (hdesc,
-			 SQL_HANDLE_DESC,
-			 err_code =
-			 SQLSetDescField (hdesc, bind_num, SQL_DESC_TYPE, (SQLPOINTER) SQL_C_NUMERIC, SQL_NTS));
+	    /* ODBC takes the precision and scale of an SQL_C_NUMERIC parameter from the statement's APD (the Oracle
+	     * driver reads those of the struct). Setting any field but SQL_DESC_DATA_PTR unbinds the record, so it
+	     * goes last. */
+	    SQL_CHK_ERR (srv_handle->cgw_hstmt,
+			 SQL_HANDLE_STMT,
+			 err_code = SQLGetStmtAttr (srv_handle->cgw_hstmt, SQL_ATTR_APP_PARAM_DESC, &hapd, 0, NULL));
 
-	    SQL_CHK_ERR (hdesc,
+	    SQL_CHK_ERR (hapd,
 			 SQL_HANDLE_DESC,
 			 err_code =
-			 SQLSetDescField (hdesc, bind_num, SQL_DESC_PRECISION,
+			 SQLSetDescField (hapd, bind_num, SQL_DESC_TYPE, (SQLPOINTER) SQL_C_NUMERIC, SQL_NTS));
+
+	    SQL_CHK_ERR (hapd,
+			 SQL_HANDLE_DESC,
+			 err_code =
+			 SQLSetDescField (hapd, bind_num, SQL_DESC_PRECISION,
 					  (SQLPOINTER) (uintptr_t) value_list->ns_val.precision, 0));
 
-	    SQL_CHK_ERR (hdesc,
+	    SQL_CHK_ERR (hapd,
 			 SQL_HANDLE_DESC,
 			 err_code =
-			 SQLSetDescField (hdesc, bind_num, SQL_DESC_SCALE,
+			 SQLSetDescField (hapd, bind_num, SQL_DESC_SCALE,
 					  (SQLPOINTER) (uintptr_t) value_list->ns_val.scale, 0));
 
-	    SQL_CHK_ERR (hdesc,
+	    SQL_CHK_ERR (hapd,
 			 SQL_HANDLE_DESC,
 			 err_code =
-			 SQLSetDescField (hdesc, bind_num, SQL_DESC_DATA_PTR, (SQLPOINTER) & value_list->ns_val, 0));
-
-	    SQLFreeHandle (SQL_HANDLE_DESC, hdesc);
+			 SQLSetDescField (hapd, bind_num, SQL_DESC_DATA_PTR, (SQLPOINTER) & value_list->ns_val, 0));
 	  }
       }
       break;
@@ -2664,132 +2622,118 @@ cgw_is_database_connected ()
   return (is_conn_dead == SQL_CD_FALSE) ? CONNECTED_STATE : DISCONNECTED_STATE;
 }
 
+/*
+ * numeric_string_to_struct () - Parse a bound NUMERIC string into SQL_NUMERIC_STRUCT
+ *   return: NO_ERROR, or ER_CGW_INVALID_NUMERIC_VALUE when the string is not [+|-]digits[.digits]
+ *   numeric(out): sign, precision, scale and the digits without the point as a 128-bit little-endian integer
+ *   str(in): the string as received; it is read up to len bytes, never copied
+ *   len(in): the byte count of str; a terminating null may be included
+ *   fits_struct(out): false when the value needs more than DB_MAX_FIXED_NUMERIC_PRECISION digits even without
+ *                     the zeros at the end of its fraction, as a float NUMERIC can, so that the caller binds the
+ *                     string instead
+ */
 static int
-numeric_string_adjust (SQL_NUMERIC_STRUCT * numeric, char *string)
+numeric_string_to_struct (SQL_NUMERIC_STRUCT * numeric, const char *str, int len, bool * fits_struct)
 {
-  char *pt, *pt2;
-  char hexstr[SQL_MAX_NUMERIC_LEN + 1] = { 0 };
-  char num_val[DECIMAL_DIGIT_MAX_LEN + 1] = { 0 };
-  short i;
-  int num_add_zero;
-  UINT64 number = 0;
-  char *endptr = NULL;
-  int error;
+  int i = 0, k;
+  int digits = 0, sig_digits = 0, scale = 0, precision;
+  bool seen_point = false;
 
-  pt = string;
+  memset (numeric, 0, sizeof (SQL_NUMERIC_STRUCT));
+  numeric->sign = PLUS;
+  *fits_struct = false;
 
-  pt2 = strchr (pt, '.');
-  if (pt2 != NULL)
-    {
-      strncpy (num_val, pt, pt2 - pt);
-      num_val[pt2 - pt] = '\0';
-      ++pt2;
-      strcat (num_val, pt2);
-
-      num_add_zero = numeric->scale - strlen (pt2);
-      if (num_add_zero < 0)
-	{
-	  num_val[strlen (num_val) + num_add_zero] = '\0';
-	}
-      else
-	{
-	  // add additional '0' for scale
-	  for (pt = num_val + strlen (num_val), i = 1; i <= num_add_zero; ++pt, ++i)
-	    {
-	      *pt = '0';
-	    }
-	  *pt = '\0';
-	}
-    }
-  else
-    {
-      strcpy (num_val, pt);
-    }
-
-  error = str_to_uint64 (&number, &endptr, num_val, 10);
-  if (error < 0)
+  if (str == NULL || len <= 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CGW_INVALID_NUMERIC_VALUE, 0);
       return ER_CGW_INVALID_NUMERIC_VALUE;
     }
 
-  sprintf (hexstr, "%" PRIX64, number);
+  while (len > 0 && (str[len - 1] == '\0' || isspace ((unsigned char) str[len - 1])))
+    {
+      len--;
+    }
+  while (i < len && isspace ((unsigned char) str[i]))
+    {
+      i++;
+    }
+  if (i < len && (str[i] == '-' || str[i] == '+'))
+    {
+      numeric->sign = (str[i] == '-') ? MINUS : PLUS;
+      i++;
+    }
 
-  error = hex_to_numeric_val (numeric, hexstr);
-  if (error < 0)
+  for (; i < len; i++)
+    {
+      unsigned int carry;
+
+      if (str[i] == '.' && !seen_point)
+	{
+	  seen_point = true;
+	  continue;
+	}
+      if (str[i] < '0' || str[i] > '9')
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CGW_INVALID_NUMERIC_VALUE, 0);
+	  return ER_CGW_INVALID_NUMERIC_VALUE;
+	}
+
+      digits++;
+      if (seen_point)
+	{
+	  scale++;
+	}
+      if (sig_digits > 0 || str[i] != '0')
+	{
+	  sig_digits++;
+	}
+
+      /* val = val * 10 + digit. 38 significant digits stay below 2^128, so no carry leaves val. */
+      if (sig_digits <= DB_MAX_FIXED_NUMERIC_PRECISION)
+	{
+	  carry = (unsigned int) (str[i] - '0');
+	  for (k = 0; k < SQL_MAX_NUMERIC_LEN; k++)
+	    {
+	      carry += numeric->val[k] * 10U;
+	      numeric->val[k] = (SQLCHAR) (carry & 0xFF);
+	      carry >>= 8;
+	    }
+	}
+    }
+
+  if (digits == 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CGW_INVALID_NUMERIC_VALUE, 0);
       return ER_CGW_INVALID_NUMERIC_VALUE;
     }
 
-  return NO_ERROR;
-}
-
-static int
-hex_to_numeric_val (SQL_NUMERIC_STRUCT * numeric, char *hexstr)
-{
-  size_t slen = 0;
-  size_t loop = 0;
-  int error;
-  unsigned char ms_val = 0, ls_val = 0;
-
-  slen = strlen (hexstr);
-  if (slen < 1)
+  precision = (sig_digits > scale) ? sig_digits : scale;
+  if (precision > DB_MAX_FIXED_NUMERIC_PRECISION)
     {
-      return ER_FAILED;
+      /* A float NUMERIC quotient such as 100 / 4 arrives as 25.000...0 (40 digits). Zeros at the end of the
+       * fraction do not change the value, so try once more without them before giving up on the struct. */
+      int end = len;
+
+      while (seen_point && str[end - 1] == '0')
+	{
+	  end--;
+	}
+      if (end < len && str[end - 1] == '.')
+	{
+	  end += (digits > scale) ? -1 : 1;	/* "25." -> "25", "." -> ".0" */
+	}
+      if (end < len)
+	{
+	  return numeric_string_to_struct (numeric, str, end, fits_struct);
+	}
+      return NO_ERROR;
     }
 
-  loop = (slen % 2) + (slen / 2);
-
-  for (size_t i = 0; i < loop; i++)
-    {
-      if (slen == 1)
-	{
-	  error = hex_to_char (*(hexstr), &ms_val);
-	  if (error < 0)
-	    {
-	      return ER_FAILED;
-	    }
-	  numeric->val[i] = ms_val;
-	  break;
-	}
-      else
-	{
-	  error = hex_to_char (*(hexstr + (slen - 2)), &ms_val);
-	  if (error < 0)
-	    {
-	      return ER_FAILED;
-	    }
-
-	  error = hex_to_char (*(hexstr + slen - 1), &ls_val);
-	  if (error < 0)
-	    {
-	      return ER_FAILED;
-	    }
-
-	  numeric->val[i] = (ms_val << 4) | (ls_val);
-	}
-      slen -= 2;
-    }
+  numeric->precision = (SQLCHAR) ((precision > 0) ? precision : 1);
+  numeric->scale = (SQLSCHAR) scale;
+  *fits_struct = true;
 
   return NO_ERROR;
-}
-
-static int
-hex_to_char (char c, unsigned char *result)
-{
-  int error = NO_ERROR;
-
-  if (c >= '0' && c <= '9')
-    *result = c - '0';
-  else if (c >= 'a' && c <= 'f')
-    *result = c - 'a' + 10;
-  else if (c >= 'A' && c <= 'F')
-    *result = c - 'A' + 10;
-  else
-    error = ER_FAILED;
-
-  return error;
 }
 
 static void
