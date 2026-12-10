@@ -194,6 +194,7 @@ static SCAN_CODE locator_lock_and_return_object (THREAD_ENTRY * thread_p, LOCATO
 static int locator_find_lockset_missing_class_oids (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset);
 static SCAN_CODE locator_return_object_assign (THREAD_ENTRY * thread_p, LOCATOR_RETURN_NXOBJ * assign, OID * class_oid,
 					       OID * oid, int chn, int guess_chn, SCAN_CODE scan, int tran_index);
+static int locator_copyarea_length_for_one_object (int record_length);
 static LC_LOCKSET *locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_level, LOCK inst_lock,
 						  LOCK class_lock, bool quit_on_errors);
 static bool locator_notify_decache (const OID * class_oid, const OID * oid, void *notify_area);
@@ -2324,6 +2325,24 @@ locator_copyarea_add_fetch (const OID * class_oid, const OID * oid, const RECDES
   return NO_ERROR;
 }
 
+/*
+ * locator_copyarea_length_for_one_object () - Length of a fetch area that takes one object of the given length
+ *   together with its descriptor
+ *
+ *   return: copy area length
+ *   record_length(in): length of the object, as returned by S_DOESNT_FIT
+ *
+ * NOTE: locator_return_object_assign () needs room for both. An area that takes only the object answers
+ *       S_DOESNT_FIT again, and the object is fetched a third time. For an OOS record, each fetch that fits
+ *       reads its OOS chains.
+ */
+static int
+locator_copyarea_length_for_one_object (int record_length)
+{
+  return (DB_ALIGN (record_length, MAX_ALIGNMENT) + (int) sizeof (LC_COPYAREA_ONEOBJ)
+	  + (int) sizeof (LC_COPYAREA_MANYOBJS));
+}
+
 static SCAN_CODE
 locator_return_object_assign (THREAD_ENTRY * thread_p, LOCATOR_RETURN_NXOBJ * assign, OID * class_oid, OID * oid,
 			      int chn, int guess_chn, SCAN_CODE scan, int tran_index)
@@ -2742,7 +2761,7 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
 
       if ((-nxobj.recdes.length) > copyarea_length)
 	{
-	  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+	  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 	}
       else
 	{
@@ -3423,7 +3442,7 @@ xlocator_fetch_lockset (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset, LC_COPYAR
 
 	      if ((-nxobj.recdes.length) > copyarea_length)
 		{
-		  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+		  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		}
 	      else
 		{
@@ -3520,7 +3539,7 @@ xlocator_fetch_lockset (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset, LC_COPYAR
 
 		  if ((-nxobj.recdes.length) > copyarea_length)
 		    {
-		      copyarea_length = ((-nxobj.recdes.length) + sizeof (*nxobj.mobjs));
+		      copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		    }
 		  else
 		    {
@@ -8043,6 +8062,10 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		  goto error;
 		}
 
+	      /* The stubs of the row's version name chains of the source partition's OOS file, so the move must not
+	       * keep them: finalization keeps a stub only when the destination is the class it was recorded for. */
+	      assert (pending == nullptr || !pending->reuses_stubs_of (real_class_oid));
+
 	      error_code =
 		locator_move_record (thread_p, hfid, class_oid, oid, &real_class_oid, &real_hfid, recdes, scan_cache,
 				     op_type, has_index, force_count, pcontext, mvcc_reev_data, lock_policy,
@@ -10265,11 +10288,13 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
       old_recdes = &copy_recdes;
 
       /* old_recdes is the row's latest version, locked above, so a stub it holds names a chain no committed version
-       * dropped. Only an MVCC update of a row that stays in this heap copies the stubs of the OOS columns it does
-       * not assign: vacuum, not the update, reclaims a chain a later version drops, once no snapshot can read the
-       * versions sharing it (CBRD-27230). */
-      reuse_oos_stubs = (pruning_type == DB_NOT_PARTITIONED_CLASS
-			 && HEAP_UPDATE_IS_MVCC_OP (!mvcc_is_mvcc_disabled_class (&class_oid), force_update_inplace));
+       * dropped. An MVCC update copies the stubs of the OOS columns it does not assign: vacuum, not the update,
+       * reclaims a chain a later version drops, once no snapshot can read the versions sharing it (CBRD-27230).
+       * A stub names a chain of the OOS file of the row's class. heap_oos_finalize_record () keeps it only when the
+       * row goes to attr_info's class. When pruning puts the row in another class, such as another partition, or
+       * attr_info is a partitioned table's root (ODKU), it writes the value to the destination's OOS file instead
+       * (CBRD-28614). */
+      reuse_oos_stubs = HEAP_UPDATE_IS_MVCC_OP (!mvcc_is_mvcc_disabled_class (&class_oid), force_update_inplace);
 
       [[fallthrough]];
 
@@ -14380,7 +14405,7 @@ xlocator_fetch_lockhint_classes (THREAD_ENTRY * thread_p, LC_LOCKHINT * lockhint
 
 	      if ((-nxobj.recdes.length) > copyarea_length)
 		{
-		  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+		  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		}
 	      else
 		{
@@ -17441,8 +17466,8 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
   OID oos_oid = oid_Null_oid;
   OR_BUF buf = { NULL, NULL, NULL, NULL };
   char *stub_ptr = NULL;
-  int offset_size = 0;
-  int offset = 0;
+  int entry = 0;
+  int next_entry = 0;
   int oos_oid_count = 0;
   int error = NO_ERROR;
 
@@ -17460,7 +17485,6 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
     }
 
   classrep = attr_info.last_classrepr;
-  offset_size = OR_GET_OFFSET_SIZE (recdes->data);
 
   for (int i = 0; i < classrep->n_attributes; i++)
     {
@@ -17471,33 +17495,20 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
 	  continue;
 	}
 
-      if (OR_VAR_IS_NULL (recdes->data, attrepr->location))
+      /* Read both offset table entries bounding the attribute only after checking that the header and the
+       * entries lie inside the record, so a truncated replicated record is rejected instead of read past
+       * (CBRD-27874). */
+      if (heap_recdes_get_var_offset_pair (recdes, attrepr->location, &entry, &next_entry) != NO_ERROR)
 	{
-	  continue;
-	}
-
-      offset = 0;
-
-      switch (offset_size)
-	{
-	case OR_BYTE_SIZE:
-	  offset = OR_GET_BYTE (OR_VAR_TABLE_ELEMENT_PTR (OR_GET_OBJECT_VAR_TABLE (recdes->data),
-							  attrepr->location, offset_size));
-	  break;
-
-	case OR_SHORT_SIZE:
-	  offset = OR_GET_SHORT (OR_VAR_TABLE_ELEMENT_PTR (OR_GET_OBJECT_VAR_TABLE (recdes->data),
-							   attrepr->location, offset_size));
-	  break;
-
-	default:
-	  assert_release (false);
-	  error = ER_FAILED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		  "malformed variable offset table while applying replicated heap record");
+	  error = ER_HA_GENERIC_ERROR;
 	  goto end;
 	}
 
-      if (!OR_IS_OOS (offset))
+      if (OR_GET_VAR_OFFSET (entry) == OR_GET_VAR_OFFSET (next_entry) || !OR_IS_OOS (entry))
 	{
+	  /* a NULL or an inline value */
 	  continue;
 	}
 

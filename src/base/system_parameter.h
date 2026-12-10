@@ -599,6 +599,8 @@ enum param_id
   /* how long a client trusts the statistics it checked for a bind fingerprint (histogram_cl.cpp) */
   PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
 
+  PRM_ID_MAX_PREPARED_TRANSACTIONS,
+
   PRM_ID_TEMP_WRITEBACK_SIZE,
 
   /* change PRM_LAST_ID when adding new system parameters */
