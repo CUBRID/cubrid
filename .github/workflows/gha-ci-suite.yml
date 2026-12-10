@@ -10,7 +10,15 @@ on:
       ci_env: {type: string, required: true}
       # This suite's share of plan's matrix: empty when plan failed.
       shards: {type: string, required: true}
+      # The head commit: statuses go there.
       sha: {type: string, required: true}
+      # What was built: the head commit, or a PR run's temporary merge of it.
+      build_sha: {type: string, required: true}
+      # The engine branch: a pin line names no testcase branch, and this one stands in.
+      branch: {type: string, required: true}
+      # Appended to the status: "merged develop <sha>", "head only", or empty.
+      tested: {type: string, required: true}
+      conflict: {type: string, required: true}
       pr: {type: string, required: true}
       post_status: {type: string, required: true}
       rerun_from: {type: string, required: true}
@@ -19,8 +27,6 @@ on:
       plan_result: {type: string, required: true}
       rundir: {type: string, required: true}
       build_run_ids: {type: string, required: true}
-      ctp_sha: {type: string, required: true}
-      ctp_branch: {type: string, required: true}
     secrets:
       TC_APP_ID: {required: true}
       TC_APP_PRIVATE_KEY: {required: true}
@@ -38,6 +44,7 @@ env:
   ARTIFACT_URL_BASE: ${{ fromJSON(inputs.ci_env).ARTIFACT_URL_BASE }}
   COUNT_RESULTS: ${{ fromJSON(inputs.ci_env).COUNT_RESULTS }}
   OVERLAY: ${{ fromJSON(inputs.ci_env).OVERLAY }}
+  CHECKOUT_LIB: ${{ fromJSON(inputs.ci_env).CHECKOUT_LIB }}
   SUITES: ${{ fromJSON(inputs.ci_env).SUITES }}
 
 jobs:
@@ -107,7 +114,7 @@ jobs:
 
       - name: Testcases, build and CTP, from the node copy
         env:
-          SHA: ${{ inputs.sha }}
+          SHA: ${{ inputs.build_sha }}
           BRIDS: ${{ inputs.build_run_ids }}
         run: |
           eval "$OVERLAY"
@@ -163,17 +170,37 @@ jobs:
       - name: Align CTP and testcases to the commits plan saw
         env:
           GHI_TOKEN: ${{ steps.app-token.outputs.token }}
-          WANT_CTP_SHA: ${{ inputs.ctp_sha }}
+          BRANCH: ${{ inputs.branch }}
         run: |
           [ -z "$GHI_TOKEN" ] || echo "::add-mask::$GHI_TOKEN"
-          . "$PLAN_DIR/split.meta"
+          eval "$CHECKOUT_LIB"
           wan() { awk 'NR>2 {n=$1; sub(/:.*/,"",n); if (n!="lo") r+=$2} END {print r+0}' /proc/net/dev; }
           rx0=$(wan)
           git config --global fetch.unpackLimit 1
+          rec="$PLAN_DIR/checkout"
+          repo=$(basename "$TC_DIR")
+          ck_parse "$(ck_line "$rec" cubrid-testtools)" || { echo "::error::$rec has no cubrid-testtools line"; exit 1; }
+          ctp_branch=$ck_branch ctp_theirs=$ck_theirs ctp_sha=$ck_sha ctp_want=${ck_ours:-$ck_sha}
+          ck_parse "$(ck_line "$rec" "$repo")" || { echo "::error::$rec has no $repo line"; exit 1; }
           # Commits, not branches: tc/pr-<N> and probe/* are gone once their work ends.
-          BRANCH_TESTCASES="$tc_sha" BRANCH_TESTTOOLS="$WANT_CTP_SHA" /entrypoint.sh checkout "$SUITE"
+          BRANCH_TESTCASES="${ck_ours:-$ck_sha}" TC_BRANCH="$(ck_tc_branch "$BRANCH")" BRANCH_TESTTOOLS="$ctp_want" \
+            /entrypoint.sh checkout "$SUITE"
+          if [ -n "$ck_ours" ]; then
+            [ -z "$GHI_TOKEN" ] || git config --global url."https://x-access-token:${GHI_TOKEN}@github.com/".insteadof \
+              https://github.com/
+            apply_merge "$TC_DIR" "$ck_branch" "$ck_theirs" "$ck_sha" "$RUNDIR/merge/$repo.bundle" \
+              "https://github.com/CUBRID/${repo}.git"
+          fi
+          if [ -n "$ctp_theirs" ]; then
+            apply_merge "$WORKDIR/cubrid-testtools" "$ctp_branch" "$ctp_theirs" "$ctp_sha" \
+              "$RUNDIR/merge/cubrid-testtools.bundle" https://github.com/CUBRID/cubrid-testtools.git
+          fi
+          for d in "$TC_DIR:$ck_sha" "$WORKDIR/cubrid-testtools:$ctp_sha"; do
+            [ "$(git -C "${d%:*}" rev-parse HEAD)" = "${d##*:}" ] || {
+              echo "::error::${d%:*} is at $(git -C "${d%:*}" rev-parse HEAD), not the ${d##*:} plan chose"; exit 1; }
+          done
+          cat "$rec"
           echo "refresh WAN: $(( ($(wan) - rx0) / 1048576 )) MB · /rw $(df -h /rw | awk 'END {print $3}') used"
-          printf 'tc_sha=%s\ntc_branch=%s\n' "$(git -C "$TC_DIR" rev-parse HEAD)" "$tc_branch" > "$SHARD_DIR/tc.read"
 
       - name: Keep only my share
         # From plan, not the suite table: a re-run splits by case.
@@ -254,9 +281,12 @@ jobs:
         env:
           BUILD_RESULT: ${{ inputs.build_result }}
           PLAN_RESULT: ${{ inputs.plan_result }}
+          CONFLICT: ${{ inputs.conflict }}
         run: |
           if [ -z "$RUNDIR" ] || [ ! -d "$RUNDIR" ]; then
-            if [ "$BUILD_RESULT" != 'success' ]; then
+            if [ -n "$CONFLICT" ]; then
+              echo "::error::$CONFLICT. See the merge job."
+            elif [ "$BUILD_RESULT" != 'success' ]; then
               echo "::error::the build ended $BUILD_RESULT, so no test ran at all."
             else
               echo "::error::plan ended $PLAN_RESULT, so the split stage broke."
@@ -357,10 +387,9 @@ jobs:
       - name: Guard 3 of 3, and the summary
         id: verdict
         env:
-          SHA: ${{ inputs.sha }}
+          SHA: ${{ inputs.build_sha }}
+          BRANCH: ${{ inputs.branch }}
           BRIDS: ${{ inputs.build_run_ids }}
-          CTP_SHA: ${{ inputs.ctp_sha }}
-          CTP_BRANCH: ${{ inputs.ctp_branch }}
           TEST_IMAGE: *test-image
           RERUN_FROM: ${{ inputs.rerun_from }}
           C_QUEUE: ${{ steps.clock.outputs.queue }}
@@ -419,12 +448,16 @@ jobs:
           brid=$(jq -r --arg m "$(attr "$SUITE" build_mode)" '.[$m] // ""' <<<"$BRIDS")
           d="$RUNDIR/$SUITE"
           . "$d/plan/split.meta"
+          eval "$CHECKOUT_LIB"
+          ck_parse "$(ck_line "$d/plan/checkout" cubrid-testtools)"
+          CTP_BRANCH=$(ck_tc_branch develop) ctp_want=${ck_ours:-$ck_sha} ctp_theirs=$ck_theirs
+          ck_parse "$(ck_line "$d/plan/checkout" "$repo")"
+          tc_branch=$(ck_tc_branch "$BRANCH")
 
           # find, not ls: every shard dead is exactly when guard 3 must speak.
           planned=$(find "$d/plan/shards" -maxdepth 1 -name '*.list' 2>/dev/null | wc -l)
           done_n=$(find "$d/shard" -mindepth 2 -maxdepth 2 -name shard.done 2>/dev/null | wc -l)
           read_n=$(find "$d/shard" -mindepth 2 -maxdepth 2 -name build.read 2>/dev/null | wc -l)
-          tcread_n=$(find "$d/shard" -mindepth 2 -maxdepth 2 -name tc.read 2>/dev/null | wc -l)
 
           unrun_n=0; dead_n=0
           : > /tmp/dead_shards.list
@@ -466,8 +499,7 @@ jobs:
             else echo "ok 1"; fi
           }
           read -r reason uniq_n <<<"$(agree "$d/shard/*/build.read" run_id "$brid")"
-          read -r tc_reason tc_uniq <<<"$(agree "$d/shard/*/tc.read" tc_sha "$tc_sha")"
-          [ "$total" -gt 0 ] || { reason=no-shard; tc_reason=no-shard; }
+          [ "$total" -gt 0 ] || reason=no-shard
 
           covered=$((exec_sum + skip_sum))
           v_cov="OK"; [ "$covered" -ge "$total" ] || v_cov="FAIL"
@@ -482,14 +514,6 @@ jobs:
           esac
           v_this="OK"; [ "$brid" = "$GITHUB_RUN_ID" ] || v_this="reused"
           [ -n "$brid" ] || v_this="FAIL plan found no usable $(attr "$SUITE" build_mode) build"
-          v_tcread="OK"; [ "$tcread_n" -eq "$planned" ] || v_tcread="FAIL"
-          case "$tc_reason" in
-            ok)       v_tcsame="OK all the same" ;;
-            mixed)    v_tcsame="FAIL shards differ ($tc_uniq distinct)" ;;
-            mismatch) v_tcsame="FAIL all the same, but not what plan chose" ;;
-            no-shard) v_tcsame="no shard, nothing to read" ;;
-            *)        v_tcsame="FAIL nobody recorded a tc provenance" ;;
-          esac
           . "/tmp/clock.$SUITE"
 
           {
@@ -555,24 +579,13 @@ jobs:
             echo
             echo "Provenance is read through the overlay the shard actually mounted, not from the volume."
             echo
-            echo "### Testcase provenance"
+            echo "### Testcase and CTP provenance"
             echo
-            echo "| item | value |"
-            echo "|---|---|"
-            echo "| tc repo | \`$repo\` |"
-            echo "| tc branch | \`$tc_branch\` |"
-            echo "| tc commit | \`$tc_sha\` |"
-            echo "| shards that recorded a tc provenance | $tcread_n / $planned $v_tcread |"
-            echo "| same commit across shards | $v_tcsame |"
+            echo '```'
+            cat "$d/plan/checkout"
+            echo '```'
             echo
-            echo "### CTP provenance"
-            echo
-            echo "| item | value |"
-            echo "|---|---|"
-            echo "| CTP branch | \`$CTP_BRANCH\` |"
-            echo "| CTP commit | \`$CTP_SHA\` |"
-            echo
-            echo "Every shard is reset to this commit, and one that cannot reach it fails."
+            echo "plan chose these commits. Every shard checks out the same ones, and one that cannot reach them fails."
             echo
             echo "### Shards and wall clock"
             echo
@@ -627,11 +640,18 @@ jobs:
               [ "$(attr "$SUITE" tc_private)" = no ] || token=' -e GHI_TOKEN'
               # Not run_id: Re-run all jobs with force_build replaces the build under the same run_id.
               built=$(cat "$d"/shard/*/build.read 2>/dev/null | awk -F= '$1 == "built_at" {print $2}' | sort -u | paste -sd' ' || :)
+              # The merges were never pushed: the same merge is made again from the commits they joined.
+              merge_again() {
+                echo "    git -C $WORKDIR/$1 fetch -q https://\${GHI_TOKEN:+x-access-token:\$GHI_TOKEN@}github.com/CUBRID/$1.git $2 &&"
+                echo "    git -C $WORKDIR/$1 -c user.name=repro -c user.email=repro@localhost merge -q --no-edit FETCH_HEAD &&"
+              }
               # A fresh clone takes only a branch, so the commits are fetched into a second checkout.
               docker_run() {
                 echo "[ -d CUBRID ] && [ -s $1.list ] && docker run --rm --pull always$token -v \"\$PWD/CUBRID:/home/CUBRID\" -v \"\$PWD:/repro\" -v \"\$PWD/reports:/tmp/tests\" \\"
                 echo "  $TEST_IMAGE bash -lc '/entrypoint.sh checkout $SUITE &&"
-                echo "    BRANCH_TESTCASES=$tc_sha BRANCH_TESTTOOLS=$CTP_SHA /entrypoint.sh checkout $SUITE &&"
+                echo "    BRANCH_TESTCASES=${ck_ours:-$ck_sha} TC_BRANCH=$tc_branch BRANCH_TESTTOOLS=$ctp_want /entrypoint.sh checkout $SUITE &&"
+                [ -z "$ck_theirs" ] || merge_again "$repo" "$ck_theirs"
+                [ -z "$ctp_theirs" ] || merge_again cubrid-testtools "$ctp_theirs"
                 echo "    /entrypoint.sh keep $1 $WORKDIR/$tc_root /repro/$1.list && /entrypoint.sh test $SUITE'"
               }
               echo "### Reproduce the failures"
@@ -681,13 +701,6 @@ jobs:
               mixed)    hold "shards read different builds ($uniq_n distinct run_ids). The artifact changed mid-pipeline" ;;
               mismatch) hold "every shard read the same build, but not the one from the run plan verified ($brid)" ;;
               *)        fault "no shard recorded a build provenance" ;;
-            esac
-            [ "$tcread_n" -eq "$planned" ] || fault "only $tcread_n of $planned shards recorded a tc provenance"
-            case "$tc_reason" in
-              ok|no-shard) ;;
-              mixed)    hold "shards saw different testcases ($tc_uniq distinct). That disagrees with the split list" ;;
-              mismatch) hold "every shard is the same, but not the commit plan chose ($tc_sha)" ;;
-              *)        fault "no shard recorded a tc provenance" ;;
             esac
           fi
           [ "$fail_sum" -eq 0 ] || fault "$fail_sum failed"
@@ -810,10 +823,12 @@ jobs:
           SUITE: ${{ inputs.suite }}
           COLLECT: ${{ needs.collect.result }}
           VERDICT: ${{ needs.collect.outputs.verdict }}
+          TESTED: ${{ inputs.tested }}
+          CONFLICT: ${{ inputs.conflict }}
         run: |
           case "$VERDICT" in
-            pass) state=success; desc="$SUITE suite passed" ;;
-            fail) state=failure; desc="$SUITE suite failed -- see the run" ;;
+            pass) state=success; desc="$SUITE suite passed${TESTED:+ · $TESTED}" ;;
+            fail) state=failure; desc="$SUITE suite failed${TESTED:+ · $TESTED} -- see the run" ;;
             nobuild) state=error; desc="$SUITE suite not judged: no usable build -- see the run" ;;
             *)
               # error, not failure: the commit was not judged, and the batch takes it again.
@@ -824,6 +839,9 @@ jobs:
                 desc="$SUITE suite reached no verdict (collect $COLLECT)"
               fi ;;
           esac
+          if [ -n "$CONFLICT" ]; then
+            state=failure; desc=$CONFLICT
+          fi
           gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" --silent -f state="$state" \
             -f context="$(jq -r --arg s "$SUITE" '.[$s].status_ctx' <<<"$SUITES")" \
             -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" -f description="$desc"

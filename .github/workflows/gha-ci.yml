@@ -58,10 +58,15 @@ on:
         default: "none"
         type: string
       pr:
-        description: "Engine PR number. Testcases come from tc/pr-<number> and results are posted there"
+        description: "Engine PR number. Runs as /run does: the PR's base branch is merged into sha, tc/pr-<number> and testtools, and results are posted there"
         required: false
         default: ""
         type: string
+      head:
+        description: "With pr: test sha, tc/pr-<number> and testtools as they are, without merging the base branch"
+        required: false
+        default: false
+        type: boolean
       testtools:
         description: "cubrid-testtools branch to take CTP from; empty means develop"
         required: false
@@ -141,6 +146,57 @@ env:
       mkdir -p "$2/upper" "$2/work" "$3"
       mount -t overlay overlay -o "lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$3"
     }
+  # The temporary merges of a PR run, and the [checkout] lines that record what a suite tested.
+  CHECKOUT_LIB: |
+    # <git dir> <ours> <theirs>: prints the merge commit; on a conflict prints the paths and returns 1.
+    # Never pushed, so the same two parents must give the same commit: the build reuse key is its SHA.
+    tmp_merge() {
+      local d=$1 tree rc=0 t
+      tree=$(git -C "$d" merge-tree --write-tree --name-only --no-messages "$2" "$3") || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        [ "$rc" -eq 1 ] && printf '%s\n' "$tree" | tail -n +2 | grep . | sort -u
+        return "$rc"
+      fi
+      t=$(git -C "$d" show -s --format=%ct "$2" "$3" | sort -n | tail -1)
+      GIT_AUTHOR_NAME=gha-ci GIT_AUTHOR_EMAIL=gha-ci@localhost GIT_AUTHOR_DATE="@$t +0000" \
+      GIT_COMMITTER_NAME=gha-ci GIT_COMMITTER_EMAIL=gha-ci@localhost GIT_COMMITTER_DATE="@$t +0000" \
+        git -C "$d" commit-tree "$tree" -p "$2" -p "$3" -m "Merge $3 into $2"
+    }
+    # <dir> <branch> <theirs> <merge> <bundle> <url>: <dir> is on ours; leaves it on <merge> as <branch>.
+    # The build image's git predates merge-tree, so every job takes the merge job's commit from its bundle.
+    apply_merge() {
+      local i
+      for i in 1 2 3 4 5; do
+        git -C "$1" fetch -q --no-tags "$6" "$3" && break
+        [ "$i" -lt 5 ] || { echo "::error::could not fetch $3 from $6"; return 1; }
+        sleep $((i * 10))
+      done
+      git -C "$1" fetch -q --no-tags "$5" refs/gha-ci/merge || { echo "::error::could not read $5"; return 1; }
+      [ "$(git -C "$1" rev-parse FETCH_HEAD)" = "$4" ] || {
+        echo "::error::$5 holds $(git -C "$1" rev-parse FETCH_HEAD), not $4"; return 1; }
+      git -C "$1" checkout -q -f -B "$2" "$4" && git -C "$1" clean -q -df
+    }
+    # [checkout] <repo> @ <label> -> <sha>, or [checkout] <repo> @ <branch> <ours> + <label> <theirs> -> <merge>
+    # Sets ck_repo ck_branch ck_ours ck_label ck_theirs ck_sha from one line.
+    ck_parse() {
+      local whole='^\[checkout\] ([^ ]+) @ (.+) -> ([0-9a-f]{40})( .*)?$'
+      local merged='^([^ ]+) ([0-9a-f]{40}) \+ (.+) ([0-9a-f]{40})$'
+      ck_repo='' ck_branch='' ck_ours='' ck_label='' ck_theirs='' ck_sha=''
+      [[ "$1" =~ $whole ]] || return 1
+      ck_repo=${BASH_REMATCH[1]} ck_label=${BASH_REMATCH[2]} ck_sha=${BASH_REMATCH[3]}
+      if [[ "$ck_label" =~ $merged ]]; then
+        ck_branch=${BASH_REMATCH[1]} ck_ours=${BASH_REMATCH[2]} ck_label=${BASH_REMATCH[3]} ck_theirs=${BASH_REMATCH[4]}
+      fi
+    }
+    ck_line() {
+      grep -m1 "^\[checkout\] $2 @ " "$1"
+    }
+    # The branch the parsed line's testcases came from. A pin line names none: <engine branch> stands in.
+    ck_tc_branch() {
+      if [ -n "$ck_branch" ]; then echo "$ck_branch"
+      elif [[ "$ck_label" == *' '* ]]; then echo "$1"
+      else echo "$ck_label"; fi
+    }
   # A new suite also needs a row in the test image's resolve_category.
   SUITES: |-
     {
@@ -181,7 +237,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: read # a batch child reads its engine commit's date
+      # A PR run reads its base branch's tip.
+      contents: read
       pull-requests: read # the head SHA of the commented PR
       actions: read # a re-run reads the source run's jobs
     # Same author set as comment_trigger.yml; the other events already need write access.
@@ -206,7 +263,10 @@ jobs:
       rerun_from: ${{ steps.g.outputs.rerun_from }}
       sabotage: ${{ steps.g.outputs.sabotage }}
       testtools: ${{ steps.g.outputs.testtools }}
-      tc_until: ${{ steps.g.outputs.tc_until }}
+      base: ${{ steps.g.outputs.base }}
+      head_only: ${{ steps.g.outputs.head_only }}
+      merge: ${{ steps.g.outputs.merge }}
+      merge_base: ${{ steps.g.outputs.merge_base }}
     defaults:
       run:
         shell: bash --noprofile --norc -euo pipefail {0}
@@ -229,12 +289,14 @@ jobs:
           IN_SAB: ${{ inputs.sabotage }}
           IN_TT: ${{ inputs.testtools }}
           IN_NIGHTLY: ${{ inputs.nightly }}
+          IN_HEAD: ${{ inputs.head }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           emit() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
           par=''; limit=0; force=false; rerun=''; sab=none; tt=''
           test_run=false; pr=''; ns='pr'; cache_write=false; sel=''
+          head=false; base=''
 
           case "$EV" in
             schedule)
@@ -258,6 +320,11 @@ jobs:
               sha="$IN_SHA"; pr="$IN_PR"
               par="$IN_PAR"; limit="$IN_LIMIT"; force="$IN_FORCE"
               rerun="$IN_RERUN"; sab="$IN_SAB"; tt="$IN_TT"
+              if [ "$IN_HEAD" = true ]; then
+                [ -n "$pr" ] || { echo "::error::head takes pr: without pr nothing is merged"; exit 1; }
+                [ -z "$rerun" ] || { echo "::error::rerun_from takes the way the run it re-runs went; drop head"; exit 1; }
+                head=true
+              fi
               sel="${IN_SUITE:-shell}"
               case "$sel" in
                 shell|sql|medium|sql_by_cci) ;;
@@ -292,19 +359,24 @@ jobs:
                   | awk -v k="^(${known})$" '{split($0, a, " "); if (a[2] ~ k) print a[2]}' \
                   | sort -u)
                 if [ -z "$sel" ]; then
-                  echo "::error::run ${rerun} has no shard or status job of any suite, so its suites are unknown. Use /run shell, sql or all"
+                  echo "::error::run ${rerun} has no shard or status job of any suite, so its suites are unknown. Is it a run of this PR? Use /run shell, sql or all"
                   emit run false
                   exit 0
                 fi
                 test_run=true
-              # comment_trigger.yml takes the same words but sql_by_cci: CircleCI has no sql_by_cci job.
-              elif [[ "$req" =~ ^/run([[:space:]]+(all|shell|sql|medium|sql_by_cci)){1,5}[[:space:]]*$ ]]; then
+              # comment_trigger.yml takes the same words but sql_by_cci and head: CircleCI has no sql_by_cci job.
+              elif [[ "$req" =~ ^/run([[:space:]]+(all|shell|sql|medium|sql_by_cci|head)){1,6}[[:space:]]*$ ]]; then
                 for w in $req; do
                   case "$w" in
                     all) sel="shell sql medium sql_by_cci" ;;
                     shell|sql|medium|sql_by_cci) sel="$sel $w" ;;
+                    head) head=true ;;
                   esac
                 done
+                if [ -z "$sel" ]; then
+                  emit run false
+                  exit 0
+                fi
                 sel=$(printf '%s\n' $sel | sort -u)
                 test_run=true
               else
@@ -335,6 +407,17 @@ jobs:
             post_status=true
           fi
 
+          if [ -n "$pr" ] && [ -z "$base" ]; then
+            base=$(gh api "repos/${REPO}/pulls/${pr}" --jq .base.ref) || {
+              echo "::error::could not read PR ${pr}"; exit 1; }
+            case "$base" in
+              develop|feature/*) ;;
+              *) echo "::error::PR ${pr} is based on $base; only develop and feature/* have a TC pin table"; exit 1 ;;
+            esac
+          fi
+          # A run with no PR tests a develop commit: plan reads that commit's row of the develop pin table.
+          [ -n "$base" ] || base=develop
+
           if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::sha must be 40 lowercase hex characters, got: ${sha}"; exit 1
           fi
@@ -345,14 +428,18 @@ jobs:
             exit 1
           fi
 
-          # A batch child tests a commit merged hours ago: later answer fixes must not grade it.
-          tc_until=''
-          if [ "$EV" = workflow_dispatch ] && [ "$IN_NIGHTLY" = true ]; then
+          # The merge job runs for every re-run of a PR: only the source run's record says whether it merged.
+          merge=false; merge_base=''
+          if [ -n "$pr" ] && { [ -n "$rerun" ] || [ "$head" != true ]; }; then
+            merge=true
+          fi
+          # Taken once, here: as GitHub's pull_request merge does, the run tests the base as it stood when it started.
+          if [ -n "$pr" ] && [ "$head" != true ] && [ -z "$rerun" ]; then
             for i in 1 2 3; do
-              tc_until=$(gh api "repos/${REPO}/commits/${sha}" --jq '.commit.committer.date') && break
+              merge_base=$(gh api "repos/${REPO}/git/ref/heads/${base}" --jq .object.sha) && break
               sleep $((i * 5))
             done
-            [ -n "$tc_until" ] || { echo "::error::no commit date for $sha"; exit 1; }
+            [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read the tip of $base"; exit 1; }
           fi
 
           suites=$(printf '%s\n' $sel | jq -Rc 'select(length > 0)' | jq -sc .)
@@ -364,7 +451,7 @@ jobs:
           emit ci_env "$(jq -nc --arg CI_ROOT "$CI_ROOT" --arg CI_BUILD_ROOT "$CI_BUILD_ROOT" \
             --arg TIMINGS "$TIMINGS" --arg CTP_SEED "$CTP_SEED" --arg BUILD_META "$BUILD_META" \
             --arg ARTIFACT_URL_BASE "$ARTIFACT_URL_BASE" --arg COUNT_RESULTS "$COUNT_RESULTS" \
-            --arg OVERLAY "$OVERLAY" --arg SUITES "$SUITES" '$ARGS.named')"
+            --arg OVERLAY "$OVERLAY" --arg CHECKOUT_LIB "$CHECKOUT_LIB" --arg SUITES "$SUITES" '$ARGS.named')"
           emit sha "$sha"
           emit pr "$pr"
           emit post_status "$post_status"
@@ -376,8 +463,11 @@ jobs:
           emit rerun_from "$rerun"
           emit sabotage "$sab"
           emit testtools "$tt"
-          emit tc_until "$tc_until"
-          echo "resolved: event=$EV sha=$sha pr=${pr:-none} suites=$suites test=$test_run namespace=$ns ccache_write=$cache_write status=$post_status${rerun:+ rerun_from=$rerun}${tt:+ testtools=$tt}${tc_until:+ tc_until=$tc_until}"
+          emit base "$base"
+          emit head_only "$head"
+          emit merge "$merge"
+          emit merge_base "$merge_base"
+          echo "resolved: event=$EV sha=$sha pr=${pr:-none} base=$base suites=$suites test=$test_run namespace=$ns ccache_write=$cache_write status=$post_status${rerun:+ rerun_from=$rerun}${tt:+ testtools=$tt}${merge_base:+ merge_base=$merge_base} head_only=$head"
 
   # No cursor: the commit status is the record, so a missed night heals on the next.
   nightly:
@@ -499,12 +589,275 @@ jobs:
             pending "$(jq -r --arg s "$suite" '.[$s].status_ctx' <<<"$SUITES")" "$suite suite running"
           done
 
+  # Before build, as GitHub's pull_request merge is: a conflict stops the run before anything is built.
+  merge:
+    name: merge
+    needs: gate
+    if: ${{ needs.gate.outputs.run == 'true' && needs.gate.outputs.test == 'true' && needs.gate.outputs.merge == 'true' }}
+    permissions: {}
+    runs-on: cubrid-arc-light
+    # prepare_tc waits up to 10 minutes for a pin row not written yet.
+    timeout-minutes: 40
+    container:
+      image: cubridci/cubridci:test_rl8.10
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+    env:
+      WORKDIR: /home
+      SUITES_RUN: ${{ join(fromJson(needs.gate.outputs.suites), ' ') }}
+      MERGE_DIR: /home/ci/shared/runs/${{ github.run_id }}/merge
+    outputs:
+      mode: ${{ steps.m.outputs.mode }}
+      base_sha: ${{ steps.m.outputs.base_sha }}
+      build_sha: ${{ steps.m.outputs.build_sha }}
+      tested: ${{ steps.m.outputs.tested }}
+      conflict: ${{ steps.m.outputs.conflict }}
+    steps:
+      - name: GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TC_APP_ID }}
+          private-key: ${{ secrets.TC_APP_PRIVATE_KEY }}
+          # One repo only: naming cubrid-testtools too fails the issuance.
+          repositories: cubrid-testcases-private-ex
+          owner: CUBRID
+          permission-contents: read
+
+      - name: Merge the base branch into the engine, the testcases and CTP
+        id: m
+        env:
+          GHI_TOKEN: ${{ steps.app-token.outputs.token }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          PR: ${{ needs.gate.outputs.pr }}
+          BASE: ${{ needs.gate.outputs.base }}
+          GATE_E: ${{ needs.gate.outputs.merge_base }}
+          INPUT_TT: ${{ needs.gate.outputs.testtools }}
+          RERUN_FROM: ${{ needs.gate.outputs.rerun_from }}
+        run: |
+          echo "::add-mask::$GHI_TOKEN"
+          eval "$OVERLAY"
+          eval "$CHECKOUT_LIB"
+          attr() { jq -r --arg s "$1" --arg k "$2" '.[$s][$k] // ""' <<<"$SUITES"; }
+          emit() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+          # The entrypoint drops the same global key on exit, so each use puts it back.
+          use_token() {
+            git config --global url."https://x-access-token:${GHI_TOKEN}@github.com/".insteadof \
+              https://github.com/
+          }
+          fetch() {
+            local i
+            for i in 1 2 3 4 5; do
+              git -C "$1" fetch -q --no-tags "$2" "$3" && return 0
+              echo "::warning::fetch of $3 from $2 failed (attempt $i)"
+              sleep $((i * 5))
+            done
+            return 1
+          }
+          git config --global fetch.unpackLimit 1
+          mkdir -p "$MERGE_DIR"
+          : > "$MERGE_DIR/checkout"
+          declare -A suite_of T label
+          for suite in $SUITES_RUN; do
+            repo=$(attr "$suite" tc_repo)
+            [ -n "${suite_of[$repo]:-}" ] || suite_of[$repo]=$suite
+          done
+          CTP_URL=https://github.com/CUBRID/cubrid-testtools.git
+
+          # A re-run repeats its source run's base side: the same E, T and CTP develop commit.
+          mode=merged; E="$GATE_E"; ctp_dev=''
+          if [ -n "$RERUN_FROM" ]; then
+            mode=''; E=''
+            pinre='^pin ([0-9a-f]{40}) '
+            for suite in $SUITES_RUN; do
+              rec="$CI_ROOT/runs/$RERUN_FROM/$suite/plan/checkout"
+              [ -f "$rec" ] || {
+                echo "::error::run $RERUN_FROM has no record of what $suite tested: pruned 30 days after the run, older than the record, or it never ran $suite. Use /run $suite"
+                exit 1; }
+              repo=$(attr "$suite" tc_repo)
+              ck_parse "$(ck_line "$rec" "$repo")" || { echo "::error::$rec has no $repo line"; exit 1; }
+              if [ -n "$ck_ours" ]; then
+                m=merged; b=$ck_branch
+                [[ "$ck_label" =~ $pinre ]] || {
+                  echo "::error::$rec does not name the engine commit $repo was pinned to ($ck_label). Use /run $suite"; exit 1; }
+                e=${BASH_REMATCH[1]}
+                [ -z "${T[$repo]:-}" ] || [ "${T[$repo]}" = "$ck_theirs" ] || {
+                  echo "::error::run $RERUN_FROM merged $repo with two commits"; exit 1; }
+                T[$repo]=$ck_theirs; label[$repo]=$ck_label
+              else
+                m='head'; b=$ck_label; e=''
+              fi
+              [ "$b" = "tc/pr-$PR" ] || {
+                echo "::error::run $RERUN_FROM tested $repo from $b, not tc/pr-$PR: it is not a run of this PR"; exit 1; }
+              [ -z "$mode" ] || [ "$mode" = "$m" ] || { echo "::error::run $RERUN_FROM merged some suites and not others"; exit 1; }
+              [ -z "$E" ] || [ "$E" = "$e" ] || { echo "::error::run $RERUN_FROM merged its suites with different engine commits"; exit 1; }
+              mode=$m; E=$e
+              ck_parse "$(ck_line "$rec" cubrid-testtools)" || { echo "::error::$rec has no cubrid-testtools line"; exit 1; }
+              if [ -n "$ck_ours" ]; then
+                ctp_dev=$ck_theirs
+              elif [ "$ck_label" = develop ]; then
+                ctp_dev=$ck_sha
+              fi
+            done
+          fi
+
+          # A re-run with no testtools= keeps the CTP develop commit of its source run.
+          if [ -n "$ctp_dev" ] && [ -z "$INPUT_TT" ]; then
+            printf '[checkout] cubrid-testtools @ develop -> %s\n' "$ctp_dev" >> "$MERGE_DIR/checkout"
+          fi
+          if [ "$mode" = head ]; then
+            echo "run $RERUN_FROM tested the branches as they were, so this re-run does too"
+            emit mode head
+            emit tested "head only"
+            exit 0
+          fi
+          [[ "$E" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no base commit to merge: '$E'"; exit 1; }
+
+          : > /tmp/conflicts
+          # <repo> <paths>
+          conflict() {
+            printf '%s\n' "$1" >> /tmp/conflicts
+            { echo "- \`$1\`"; printf '%s\n' "$2" | head -50 | sed 's/^/  - `/; s/$/`/'; } >> /tmp/conflicts.md
+          }
+
+          # Bare, borrowing the node copy's objects: only the commits since the copy was refreshed are fetched.
+          eng=/tmp/cubrid.git
+          git init -q --bare "$eng"
+          mirror=/home/ci/seed/build/cubrid.git
+          if [ -d "$mirror/objects" ]; then
+            echo "$mirror/objects" > "$eng/objects/info/alternates"
+          else
+            echo "::warning::no node copy at $mirror; fetching the engine history whole"
+          fi
+          ENGINE_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          for c in "$SHA" "$E"; do
+            fetch "$eng" "$ENGINE_URL" "$c" || { echo "::error::could not fetch $c from $ENGINE_URL"; exit 1; }
+          done
+          rc=0
+          eng_merge=$(tmp_merge "$eng" "$SHA" "$E") || rc=$?
+          case "$rc" in
+            0) git -C "$eng" update-ref refs/gha-ci/merge "$eng_merge"
+               git -C "$eng" bundle create -q "$MERGE_DIR/cubrid.bundle" refs/gha-ci/merge "^$SHA" "^$E" ;;
+            1) conflict cubrid "$eng_merge" ;;
+            *) echo "::error::git merge-tree failed on cubrid"; exit 1 ;;
+          esac
+
+          if [ -d "$CTP_SEED/.git" ]; then
+            overlay "$CTP_SEED" /rw/ctp "$WORKDIR/cubrid-testtools"
+            git -C "$WORKDIR/cubrid-testtools" remote set-url origin "$CTP_URL"
+          fi
+          for repo in "${!suite_of[@]}"; do
+            suite=${suite_of[$repo]}
+            dir="$WORKDIR/$repo"
+            url="https://github.com/CUBRID/${repo}.git"
+            overlay "$(attr "$suite" tc_seed)" "/rw/$repo" "$dir"
+            use_token
+            if [ -z "$RERUN_FROM" ]; then
+              # The pin table is read here, once for the run: plan and the shards take the commit this chose.
+              rc=0
+              ENGINE_COMMIT="$E" BRANCH_TESTCASES="$BASE" BRANCH_TESTTOOLS=develop \
+                /entrypoint.sh checkout "$suite" | tee /tmp/checkout.out || rc=$?
+              if [ "$rc" -eq 75 ]; then
+                echo "::error::the $BASE TC pin table has no row for $E, the tip of $BASE this run merges. The table may be stopped; see the TC pin workflow"
+                exit 75
+              fi
+              [ "$rc" -eq 0 ] || exit "$rc"
+              ck_parse "$(grep "^\[checkout\] $repo @ " /tmp/checkout.out | tail -1)" || {
+                echo "::error::the checkout printed no [checkout] line for $repo"; exit 1; }
+              [ "$ck_sha" = "$(git -C "$dir" rev-parse HEAD)" ] || {
+                echo "::error::$repo is at $(git -C "$dir" rev-parse HEAD), not the $ck_sha its [checkout] line names"; exit 1; }
+              T[$repo]=$ck_sha; label[$repo]=$ck_label
+            else
+              fetch "$dir" "$url" "${T[$repo]}" || { echo "::error::could not fetch ${T[$repo]} from $repo"; exit 1; }
+            fi
+            use_token
+            fetch "$dir" "$url" "refs/heads/tc/pr-$PR" || {
+              echo "::error::$repo has no tc/pr-$PR. TC Branch Sync creates it when the pull request opens"; exit 1; }
+            ours=$(git -C "$dir" rev-parse FETCH_HEAD)
+            rc=0
+            m=$(tmp_merge "$dir" "$ours" "${T[$repo]}") || rc=$?
+            case "$rc" in
+              0) git -C "$dir" update-ref refs/gha-ci/merge "$m"
+                 git -C "$dir" bundle create -q "$MERGE_DIR/$repo.bundle" refs/gha-ci/merge "^$ours" "^${T[$repo]}"
+                 printf '[checkout] %s @ tc/pr-%s %s + %s %s -> %s\n' \
+                   "$repo" "$PR" "$ours" "${label[$repo]}" "${T[$repo]}" "$m" >> "$MERGE_DIR/checkout" ;;
+              1) conflict "$repo" "$m" ;;
+              *) echo "::error::git merge-tree failed on $repo"; exit 1 ;;
+            esac
+          done
+
+          if [ -n "$INPUT_TT" ]; then
+            ctp="$WORKDIR/cubrid-testtools"
+            [ -d "$ctp/.git" ] || git clone -q --no-checkout "$CTP_URL" "$ctp"
+            fetch "$ctp" "$CTP_URL" "refs/heads/$INPUT_TT" || {
+              echo "::error::cubrid-testtools has no branch '$INPUT_TT'. Push it there first, or drop testtools="; exit 1; }
+            ours=$(git -C "$ctp" rev-parse FETCH_HEAD)
+            if [ -n "$ctp_dev" ]; then
+              fetch "$ctp" "$CTP_URL" "$ctp_dev" || { echo "::error::could not fetch $ctp_dev from cubrid-testtools"; exit 1; }
+            else
+              fetch "$ctp" "$CTP_URL" refs/heads/develop || { echo "::error::could not fetch cubrid-testtools develop"; exit 1; }
+              ctp_dev=$(git -C "$ctp" rev-parse FETCH_HEAD)
+            fi
+            rc=0
+            m=$(tmp_merge "$ctp" "$ours" "$ctp_dev") || rc=$?
+            case "$rc" in
+              0) git -C "$ctp" update-ref refs/gha-ci/merge "$m"
+                 git -C "$ctp" bundle create -q "$MERGE_DIR/cubrid-testtools.bundle" refs/gha-ci/merge "^$ours" "^$ctp_dev"
+                 printf '[checkout] cubrid-testtools @ %s %s + develop %s -> %s\n' \
+                   "$INPUT_TT" "$ours" "$ctp_dev" "$m" >> "$MERGE_DIR/checkout" ;;
+              1) conflict cubrid-testtools "$m" ;;
+              *) echo "::error::git merge-tree failed on cubrid-testtools"; exit 1 ;;
+            esac
+          fi
+
+          words=$(printf '%s ' $SUITES_RUN)
+          emit base_sha "$E"
+          if [ -s /tmp/conflicts ]; then
+            repos=$(paste -sd, /tmp/conflicts | sed 's/,/, /g')
+            desc="conflict with $BASE ${E:0:7} in $repos. /run ${words}head tests the branches as they are"
+            emit conflict "${desc:0:140}"
+            {
+              echo "## Merge conflict"
+              echo
+              echo "This run merges \`$BASE\` as of \`$E\` into the PR before it builds. The merge conflicts in the files below, so nothing was built or tested. Nothing was pushed."
+              echo
+              cat /tmp/conflicts.md
+              echo
+              echo "Resolve the conflict on the branch, or test the branches as they are: \`/run ${words}head\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::merging $BASE ${E:0:7} conflicts in $repos"
+            exit 1
+          fi
+
+          emit mode merged
+          emit build_sha "$eng_merge"
+          emit tested "merged $BASE ${E:0:7}"
+          {
+            echo "## Tested commits"
+            echo
+            echo "This run tests the PR merged with \`$BASE\` as of \`$E\`. The merges exist only in this run: nothing was pushed, and the branches are unchanged. \`/run ${words}head\` tests the branches as they are."
+            echo
+            echo "| repo | PR side | base side | tested |"
+            echo "|---|---|---|---|"
+            echo "| \`cubrid\` | head \`$SHA\` | \`$BASE\` \`$E\` | \`$eng_merge\` |"
+            while read -r line; do
+              ck_parse "$line" || continue
+              if [ -n "$ck_ours" ]; then
+                echo "| \`$ck_repo\` | \`$ck_branch\` \`$ck_ours\` | $ck_label \`$ck_theirs\` | \`$ck_sha\` |"
+              else
+                echo "| \`$ck_repo\` | - | $ck_label | \`$ck_sha\` |"
+              fi
+            done < "$MERGE_DIR/checkout"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$MERGE_DIR/checkout"
+
   # No job outputs: a matrix job reports the last-finishing element's, making `mode` ambiguous.
   build:
     name: build (${{ matrix.mode }})
-    needs: gate
+    needs: [gate, merge]
     permissions: {}
-    if: needs.gate.outputs.run == 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && contains(fromJSON('["success", "skipped"]'), needs.merge.result) }}
     runs-on: cubrid-arc-build
     timeout-minutes: 30
     strategy:
@@ -545,7 +898,7 @@ jobs:
     steps:
       - name: 0. Environment check
         env:
-          INPUT_SHA: ${{ needs.gate.outputs.sha }}
+          INPUT_SHA: ${{ needs.merge.outputs.build_sha || needs.gate.outputs.sha }}
         run: |
           [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be 40 lowercase hex characters"; exit 1; }
           echo "SHA=$INPUT_SHA" >> "$GITHUB_ENV"
@@ -577,13 +930,29 @@ jobs:
 
       - name: 2. Source, the node copy with only the delta fetched
         if: steps.reuse.outputs.reuse != 'reused'
+        env:
+          HEAD_SHA: ${{ needs.gate.outputs.sha }}
+          BASE_SHA: ${{ needs.merge.outputs.base_sha }}
         run: |
           cd "$GITHUB_WORKSPACE"
           eval "$OVERLAY"
           # upper and work on the node disk: overlayfs refuses an upperdir on overlayfs, which / is.
           overlay "$BUILD_MIRROR/cubrid" "$RUNNER_TEMP/src" cubrid
           # Never shallow: build.sh reads the serial off `git rev-list --count`.
-          /entrypoint.sh checkout "$SHA"
+          /entrypoint.sh checkout "$HEAD_SHA"
+          if [ "$SHA" != "$HEAD_SHA" ]; then
+            eval "$CHECKOUT_LIB"
+            branch=$(git -C cubrid symbolic-ref -q --short HEAD) || branch=gha-ci-merge
+            apply_merge cubrid "$branch" "$BASE_SHA" "$SHA" "$CI_ROOT/runs/$GITHUB_RUN_ID/merge/cubrid.bundle" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+            # The entrypoint's own step: it borrows a submodule from the node copy when the copy has its commit.
+            for i in 1 2 3; do
+              /entrypoint.sh fetch_submodules && break
+              [ "$i" -lt 3 ] || { echo "::error::could not update the submodules of $SHA"; exit 1; }
+              sleep $((i * 10))
+            done
+            echo "[checkout] cubrid @ $HEAD_SHA + $BASE_SHA -> $(git -C cubrid rev-parse HEAD) ($(git -C cubrid rev-list --count HEAD) commits)"
+          fi
 
       - name: 3. Build
         if: steps.reuse.outputs.reuse != 'reused'
@@ -725,7 +1094,7 @@ jobs:
   # A comment run's check runs land on the default branch head: the build verdict is a status.
   build_status:
     name: build status
-    needs: [gate, build]
+    needs: [gate, merge, build]
     # !cancelled(), not always(): a superseded run's failure could land after the new verdict.
     if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && needs.gate.outputs.test == 'true' && needs.gate.outputs.pr != '' }}
     runs-on: ubuntu-24.04
@@ -741,6 +1110,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.gate.outputs.sha }}
+          MERGE_RESULT: ${{ needs.merge.result }}
+          CONFLICT: ${{ needs.merge.outputs.conflict }}
+          TESTED: ${{ needs.merge.outputs.tested || (needs.gate.outputs.head_only == 'true' && 'head only' || '') }}
         run: |
           legs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
             --jq '.jobs[] | select(.name | startswith("build (")) | [.name, .conclusion] | @tsv') || {
@@ -749,10 +1121,15 @@ jobs:
           post() {
             conc=$(printf '%s\n' "$legs" | awk -F'\t' -v n="build ($2)" '$1 == n {print $2}')
             case "$conc" in
-              success) state=success; desc="$2 build passed" ;;
+              success) state=success; desc="$2 build passed${TESTED:+ · $TESTED}" ;;
               '')      state=failure; desc="no $2 build job in this run"; bad=1 ;;
               *)       state=failure; desc="$2 build $conc -- see the run" ;;
             esac
+            if [ -n "$CONFLICT" ]; then
+              desc=$CONFLICT
+            elif [ "$MERGE_RESULT" = failure ]; then
+              desc="the merge job failed, so nothing was built -- see the run"
+            fi
             gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" --silent -f state="$state" -f context="$1" \
               -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" -f description="$desc" \
               || { echo "::error::could not post the status: $1"; bad=1; }
@@ -763,9 +1140,9 @@ jobs:
 
   plan:
     name: plan
-    needs: [gate, build]
+    needs: [gate, merge, build]
     # Not success(): a red release leg must not block the debug suites.
-    if: ${{ !cancelled() && needs.gate.outputs.test == 'true' }}
+    if: ${{ !cancelled() && needs.gate.outputs.test == 'true' && contains(fromJSON('["success", "skipped"]'), needs.merge.result) }}
     permissions: {}
     runs-on: cubrid-arc-light
     timeout-minutes: 30
@@ -785,8 +1162,6 @@ jobs:
       shards_sql_by_cci: ${{ steps.split.outputs.shards_sql_by_cci }}
       rundir: ${{ steps.split.outputs.rundir }}
       build_run_ids: ${{ steps.build.outputs.build_run_ids }}
-      ctp_sha: ${{ steps.tc.outputs.ctp_sha }}
-      ctp_branch: ${{ steps.tc.outputs.ctp_branch }}
 
     steps:
       - name: Validate inputs
@@ -819,7 +1194,7 @@ jobs:
       - name: Verify the builds the build job published
         id: build
         env:
-          SHA: ${{ needs.gate.outputs.sha }}
+          SHA: ${{ needs.merge.outputs.build_sha || needs.gate.outputs.sha }}
         run: |
           attr() { jq -r --arg s "$1" --arg k "$2" '.[$s][$k] // ""' <<<"$SUITES"; }
           unusable() {   # <dir> <mode>: why the suites cannot read it, or nothing
@@ -873,11 +1248,13 @@ jobs:
           GHI_TOKEN: ${{ steps.app-token.outputs.token }}
           INPUT_PR: ${{ needs.gate.outputs.pr }}
           INPUT_TT: ${{ needs.gate.outputs.testtools }}
-          TC_UNTIL: ${{ needs.gate.outputs.tc_until }}
+          ENGINE: ${{ needs.gate.outputs.sha }}
+          BASE: ${{ needs.gate.outputs.base }}
           RERUN_FROM: ${{ needs.gate.outputs.rerun_from }}
         run: |
           echo "::add-mask::$GHI_TOKEN"
           eval "$OVERLAY"
+          eval "$CHECKOUT_LIB"
           attr() { jq -r --arg s "$1" --arg k "$2" '.[$s][$k] // ""' <<<"$SUITES"; }
           probe_branch() {
             local i rc
@@ -902,18 +1279,29 @@ jobs:
             echo "::error::pr must be an integer"; exit 1
           fi
 
+          # What the merge job wrote wins: the merges it made, or the commits of the run a re-run repeats.
+          merged="$CI_ROOT/runs/$GITHUB_RUN_ID/merge"
+          decided="$merged/checkout"
+          [ -f "$decided" ] || decided=/dev/null
+
           # No fallback to develop: the failures would be reported against a tree nobody asked for.
           CTP_REPO=https://github.com/CUBRID/cubrid-testtools.git
-          CTP_BRANCH="${INPUT_TT:-develop}"
-          if [ -n "$INPUT_TT" ]; then
-            use_token
-            probe_rc=0
-            probe_branch "$CTP_REPO" "$CTP_BRANCH" || probe_rc=$?
-            case "$probe_rc" in
-              0) ;;
-              2) echo "::error::cubrid-testtools has no branch '$CTP_BRANCH'. Push it there first, or drop testtools="; exit 1 ;;
-              *) echo "::error::could not reach $CTP_REPO after 5 attempts"; exit 1 ;;
-            esac
+          ctp_line=$(ck_line "$decided" cubrid-testtools || :)
+          if [ -n "$ctp_line" ]; then
+            ck_parse "$ctp_line"
+            ctp_want=${ck_ours:-$ck_sha}
+          else
+            ctp_want="${INPUT_TT:-develop}"
+            if [ -n "$INPUT_TT" ]; then
+              use_token
+              probe_rc=0
+              probe_branch "$CTP_REPO" "$ctp_want" || probe_rc=$?
+              case "$probe_rc" in
+                0) ;;
+                2) echo "::error::cubrid-testtools has no branch '$ctp_want'. Push it there first, or drop testtools="; exit 1 ;;
+                *) echo "::error::could not reach $CTP_REPO after 5 attempts"; exit 1 ;;
+              esac
+            fi
           fi
 
           # Else a small fetch touches the node copy's packs, copying them whole into /rw.
@@ -942,35 +1330,64 @@ jobs:
             overlay "$seed" "/rw/$repo" "$dir"
 
             use_token
-            # No fallback to develop: the verdict would be against the wrong cases.
             TC_REPO_URL="https://github.com/CUBRID/${repo}.git"
-            if [ -n "$INPUT_PR" ]; then TC_BRANCH="tc/pr-${INPUT_PR}"; else TC_BRANCH=develop; fi
-            probe_rc=0
-            probe_branch "$TC_REPO_URL" "$TC_BRANCH" || probe_rc=$?
-            case "$probe_rc" in
-              0) ;;
-              2) echo "::error::$repo has no $TC_BRANCH. TC Branch Sync creates tc/pr-<N> when the pull request opens"; exit 1 ;;
-              *) echo "::error::could not reach $TC_REPO_URL after 5 attempts"; exit 1 ;;
-            esac
-
-            export BRANCH_TESTCASES="$TC_BRANCH"
-            # Only the node mirror answers as of a past instant: the entrypoint fetches --depth 1.
-            if [ -n "$TC_UNTIL" ]; then
-              mirror="${seed}.git"
-              [ -d "$mirror" ] || { echo "::error::no mirror for $repo: $mirror"; exit 1; }
-              # By commit date a quiet repo looks dead; the hourly refresh rewrites FETCH_HEAD.
-              [ "$(stat -c %Y "$mirror/FETCH_HEAD")" -ge "$(date -u -d "$TC_UNTIL" +%s)" ] || {
-                echo "::error::$repo mirror predates the cutoff $TC_UNTIL; gha-node-seed is behind"; exit 1; }
-              BRANCH_TESTCASES=$(git -C "$mirror" rev-list -1 --first-parent --before="$TC_UNTIL" "$TC_BRANCH")
-              [ -n "$BRANCH_TESTCASES" ] || {
-                echo "::error::$repo has no $TC_BRANCH commit at or before $TC_UNTIL"; exit 1; }
+            line=$(ck_line "$decided" "$repo" || :)
+            engine=''; tc_branch=''
+            if [ -n "$line" ]; then
+              ck_parse "$line"
+              want=$ck_ours; tc_branch=$ck_branch
+            elif [ -n "$INPUT_PR" ]; then
+              want="tc/pr-${INPUT_PR}"
+              # No fallback to develop: the verdict would be against the wrong cases.
+              probe_rc=0
+              probe_branch "$TC_REPO_URL" "$want" || probe_rc=$?
+              case "$probe_rc" in
+                0) ;;
+                2) echo "::error::$repo has no $want. TC Branch Sync creates tc/pr-<N> when the pull request opens"; exit 1 ;;
+                *) echo "::error::could not reach $TC_REPO_URL after 5 attempts"; exit 1 ;;
+              esac
+            else
+              want=$BASE; engine=$ENGINE
             fi
-            BRANCH_TESTTOOLS="$CTP_BRANCH" /entrypoint.sh checkout "$suite"
 
-            git -C "$dir" rev-parse HEAD > "/tmp/tc.$repo.sha"
-            printf '%s\n' "$TC_BRANCH" > "/tmp/tc.$repo.branch"
+            rc=0
+            ENGINE_COMMIT="$engine" TC_BRANCH="$tc_branch" BRANCH_TESTCASES="$want" BRANCH_TESTTOOLS="$ctp_want" \
+              /entrypoint.sh checkout "$suite" | tee /tmp/checkout.out || rc=$?
+            if [ "$rc" -eq 75 ]; then
+              echo "::error::the $BASE TC pin table has no row for $ENGINE. A commit from before the table, or the table is stopped; see the TC pin workflow"
+              exit 75
+            fi
+            [ "$rc" -eq 0 ] || exit "$rc"
+
+            if [ -n "$line" ]; then
+              use_token
+              apply_merge "$dir" "$ck_branch" "$ck_theirs" "$ck_sha" "$merged/$repo.bundle" "$TC_REPO_URL"
+            else
+              ck_parse "$(grep "^\[checkout\] $repo @ " /tmp/checkout.out | tail -1)" || {
+                echo "::error::the checkout printed no [checkout] line for $repo"; exit 1; }
+              line="[checkout] $repo @ $ck_label -> $ck_sha"
+            fi
+            [ "$(git -C "$dir" rev-parse HEAD)" = "$ck_sha" ] || {
+              echo "::error::$repo is at $(git -C "$dir" rev-parse HEAD), not the $ck_sha its [checkout] line names"; exit 1; }
+            printf '%s\n' "$line" > "/tmp/tc.$repo.line"
             done_repos="$done_repos $repo"
           done
+
+          # After the testcases: each of their checkouts resets CTP to ctp_want.
+          ctp="$WORKDIR/cubrid-testtools"
+          if [ -n "$ctp_line" ]; then
+            ck_parse "$ctp_line"
+            if [ -n "$ck_ours" ]; then
+              apply_merge "$ctp" "$ck_branch" "$ck_theirs" "$ck_sha" "$merged/cubrid-testtools.bundle" "$CTP_REPO"
+            fi
+          else
+            ctp_line="[checkout] cubrid-testtools @ $ctp_want -> $(git -C "$ctp" rev-parse HEAD)"
+            ck_parse "$ctp_line"
+          fi
+          [ "$(git -C "$ctp" rev-parse HEAD)" = "$ck_sha" ] || {
+            echo "::error::cubrid-testtools is at $(git -C "$ctp" rev-parse HEAD), not the $ck_sha its [checkout] line names"; exit 1; }
+          printf '%s\n' "$ctp_line" > /tmp/ctp.line
+          cat /tmp/tc.*.line /tmp/ctp.line
 
           if [ -n "$RERUN_FROM" ]; then
             for suite in $SUITES_RUN; do
@@ -978,27 +1395,37 @@ jobs:
               dir="$WORKDIR/$repo"
               : > "/tmp/tc.$suite.diff"
               : > "/tmp/tc.$suite.since"
-              meta="$CI_ROOT/runs/$RERUN_FROM/$suite/plan/split.meta"
+              rec="$CI_ROOT/runs/$RERUN_FROM/$suite/plan/checkout"
               # The split step says why the source run is unusable.
-              [ -f "$meta" ] || continue
-              since=$(sed -n "s/^tc_sha='\(.*\)'\$/\1/p" "$meta")
-              [[ "$since" =~ ^[0-9a-f]{40}$ ]] || {
-                echo "::error::run $RERUN_FROM recorded no $suite tc commit, so what changed since is unknown. Use /run $suite"; exit 1; }
-              if ! git -C "$dir" cat-file -e "$since^{commit}" 2>/dev/null; then
+              [ -d "$(dirname "$rec")" ] || continue
+              [ -f "$rec" ] || {
+                echo "::error::run $RERUN_FROM predates the [checkout] record, so what changed since is unknown. Use /run $suite"; exit 1; }
+              ck_parse "$(ck_line "$rec" "$repo")" || { echo "::error::$rec has no $repo line"; exit 1; }
+              src_branch=$(ck_tc_branch "$BASE")
+              if [ -n "$INPUT_PR" ] && [ "$src_branch" != "tc/pr-$INPUT_PR" ]; then
+                echo "::error::run $RERUN_FROM tested $repo from $src_branch, not tc/pr-$INPUT_PR: it is not a run of this PR"; exit 1
+              fi
+              for c in $ck_ours $ck_theirs $ck_sha; do
+                git -C "$dir" cat-file -e "$c^{commit}" 2>/dev/null && continue
+                # The source run's merge was never pushed: it is made again below.
+                [ "$c" != "$ck_sha" ] || [ -z "$ck_ours" ] || continue
                 use_token
-                git -C "$dir" fetch -q --depth 1 "https://github.com/CUBRID/${repo}.git" "$since" || {
-                  echo "::error::could not fetch $repo $since, the tc commit run $RERUN_FROM read"; exit 1; }
+                git -C "$dir" fetch -q --no-tags "https://github.com/CUBRID/${repo}.git" "$c" || {
+                  echo "::error::could not fetch $repo $c, a tc commit run $RERUN_FROM read"; exit 1; }
+              done
+              since=$ck_sha
+              if [ -n "$ck_ours" ]; then
+                again=$(tmp_merge "$dir" "$ck_ours" "$ck_theirs") || {
+                  echo "::error::could not merge $repo $ck_theirs into $ck_ours again, as run $RERUN_FROM did"; exit 1; }
+                [ "$again" = "$ck_sha" ] || {
+                  echo "::error::merging $repo $ck_theirs into $ck_ours again gives $again, not the $ck_sha run $RERUN_FROM tested"; exit 1; }
               fi
               git -C "$dir" diff --name-status -M "$since" HEAD -- "$(attr "$suite" tc_subdir)/" > "/tmp/tc.$suite.diff"
               echo "$since" > "/tmp/tc.$suite.since"
-              echo "$suite: $(wc -l < "/tmp/tc.$suite.diff") paths changed in $(cat "/tmp/tc.$repo.branch") since $since"
+              echo "$suite: $(wc -l < "/tmp/tc.$suite.diff") paths changed since $since, the tc commit run $RERUN_FROM tested"
             done
           fi
           echo "refresh WAN: $(( ($(wan) - rx0) / 1048576 )) MB · /rw $(df -h /rw | awk 'END {print $3}') used"
-          {
-            echo "ctp_sha=$(git -C "$WORKDIR/cubrid-testtools" rev-parse HEAD)"
-            echo "ctp_branch=$CTP_BRANCH"
-          } >> "$GITHUB_OUTPUT"
 
       - name: Case list and split
         id: split
@@ -1007,7 +1434,7 @@ jobs:
           LIMIT: ${{ steps.args.outputs.limit }}
           SABOTAGE: ${{ needs.gate.outputs.sabotage }}
           RERUN_FROM: ${{ needs.gate.outputs.rerun_from }}
-          SHA: ${{ needs.gate.outputs.sha }}
+          SHA: ${{ needs.merge.outputs.build_sha || needs.gate.outputs.sha }}
           BUILD_RECIPES: ${{ steps.build.outputs.build_recipes }}
         run: |
           eval "$COUNT_RESULTS"
@@ -1062,7 +1489,7 @@ jobs:
               # A suite with no shard has no build.read: only plan recorded the commit.
               [ -n "$prev_sha" ] || prev_sha=$(awk -F= '/^sha=/ {print $2}' "$srcdir/plan/split.meta" 2>/dev/null) || prev_sha=''
               if [ "$(printf '%s' "$prev_sha" | grep -c . || :)" -ne 1 ] || [ "$prev_sha" != "$SHA" ]; then
-                echo "::error::run $RERUN_FROM tested '$(echo $prev_sha)', not this head $SHA. A re-run only re-runs the same commit"
+                echo "::error::run $RERUN_FROM built '$(echo $prev_sha)', not $SHA, which this run builds. A re-run only re-runs the same commit: the same head, merged with the same base commit"
                 exit 1
               fi
               prev_recipe=$(find "$srcdir/shard" -mindepth 2 -maxdepth 2 -name build.read \
@@ -1226,6 +1653,7 @@ jobs:
             cp /tmp/plan.tsv "$out/plan/plan.tsv"
             cp /tmp/sel.list "$out/plan/cases.list"
             [ -z "$RERUN_FROM" ] || cp /tmp/changed.list "$out/plan/changed.list"
+            cat "/tmp/tc.$repo.line" /tmp/ctp.line > "$out/plan/checkout"
             # Quoted: shard and collect source it.
             {
               echo "total=$total"
@@ -1234,8 +1662,6 @@ jobs:
               echo "units=$nunit"
               echo "par=$par"
               echo "timed=$timed"
-              echo "tc_sha='$(cat "/tmp/tc.$repo.sha")'"
-              echo "tc_branch='$(cat "/tmp/tc.$repo.branch")'"
               echo "rerun_unrun=$unrun"
               echo "rerun_short=$short"
               echo "rerun_gone=$gone"
@@ -1270,10 +1696,30 @@ jobs:
       - name: Split summary
         env:
           RUNDIR: ${{ steps.split.outputs.rundir }}
-          SHA: ${{ needs.gate.outputs.sha }}
+          SHA: ${{ needs.merge.outputs.build_sha || needs.gate.outputs.sha }}
+          HEAD_SHA: ${{ needs.gate.outputs.sha }}
+          PR: ${{ needs.gate.outputs.pr }}
+          TESTED: ${{ needs.merge.outputs.tested }}
           BRIDS: ${{ steps.build.outputs.build_run_ids }}
         run: |
           {
+            # The merge job's summary comes first and already says what a merged run tested.
+            if [ -z "$TESTED" ] || [ "$TESTED" = "head only" ]; then
+              echo "## Tested commits"
+              echo
+              if [ -n "$PR" ]; then
+                echo "The branches as they are, with no merge of the base branch (\`head\`)."
+              else
+                echo "The engine commit, and the testcases its row of the TC pin table names."
+              fi
+              echo
+              echo "| repo | tested |"
+              echo "|---|---|"
+              echo "| \`cubrid\` | \`$HEAD_SHA\` |"
+              for suite in $SUITES_RUN; do cat "$RUNDIR/$suite/plan/checkout"; done | sort -u \
+                | sed -E 's/^\[checkout\] ([^ ]+) @ (.*) -> ([0-9a-f]{40}).*$/| `\1` | \2 -> `\3` |/'
+              echo
+            fi
             echo "## Split"
             echo
             echo "| suite | selected cases | units | shards | measured timings |"
@@ -1293,7 +1739,7 @@ jobs:
   # One pipeline per suite: a suite's status waits for its own shards, not for every suite's.
   suite:
     name: ${{ matrix.suite }}
-    needs: [gate, build, plan]
+    needs: [gate, merge, build, plan]
     # !cancelled(), not always(): a cancelled run re-evaluates it, and always() would keep every shard running.
     if: ${{ !cancelled() && needs.gate.outputs.run == 'true' && needs.gate.outputs.test == 'true' }}
     # The most the called jobs get: collect reads this run, status posts the verdict.
@@ -1310,6 +1756,10 @@ jobs:
       ci_env: ${{ needs.gate.outputs.ci_env }}
       shards: ${{ needs.plan.outputs[format('shards_{0}', matrix.suite)] }}
       sha: ${{ needs.gate.outputs.sha }}
+      build_sha: ${{ needs.merge.outputs.build_sha || needs.gate.outputs.sha }}
+      branch: ${{ needs.gate.outputs.base }}
+      tested: ${{ needs.merge.outputs.tested || (needs.gate.outputs.head_only == 'true' && 'head only' || '') }}
+      conflict: ${{ needs.merge.outputs.conflict }}
       pr: ${{ needs.gate.outputs.pr }}
       post_status: ${{ needs.gate.outputs.post_status }}
       rerun_from: ${{ needs.gate.outputs.rerun_from }}
@@ -1318,8 +1768,6 @@ jobs:
       plan_result: ${{ needs.plan.result }}
       rundir: ${{ needs.plan.outputs.rundir }}
       build_run_ids: ${{ needs.plan.outputs.build_run_ids }}
-      ctp_sha: ${{ needs.plan.outputs.ctp_sha }}
-      ctp_branch: ${{ needs.plan.outputs.ctp_branch }}
     secrets:
       TC_APP_ID: ${{ secrets.TC_APP_ID }}
       TC_APP_PRIVATE_KEY: ${{ secrets.TC_APP_PRIVATE_KEY }}
