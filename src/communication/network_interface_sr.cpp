@@ -3056,8 +3056,7 @@ void
 slog_find_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   char *locator;
-  /*ES_URI real_locator;*/
-  std::byte *real_locator;
+  char real_locator[ES_MAX_URI_LEN + 1];
   int real_loc_size;
   LOB_LOCATOR_STATE state;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
@@ -3066,23 +3065,16 @@ slog_find_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 
   (void) or_unpack_string_nocopy (request, &locator);
 
-  real_locator = new std::byte[ES_MAX_URI_LEN + 1];
-  state = xtx_find_lob_locator (thread_p, locator, (char *) real_locator);
-  real_loc_size = strlen ((char *) real_locator) + 1;
+  real_locator[0] = '\0';
+  state = xtx_find_lob_locator (thread_p, locator, real_locator);
+  real_loc_size = strlen (real_locator) + 1;
 
   ptr = or_pack_int (reply, real_loc_size);
   (void) or_pack_int (ptr, (int) state);
 
-  auto deleter = [real_locator]() noexcept
-  {
-    if (real_locator != NULL)
-      {
-	delete[] real_locator;
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-				     (char *) real_locator,
-				     real_loc_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), real_locator,
+				     real_loc_size, std::function<void ()> ());
 }
 
 /*
@@ -6071,6 +6063,16 @@ sqfile_get_list_file_page (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   int error = NO_ERROR;
 
   aligned_page_buf = (char *) malloc (IO_MAX_PAGE_SIZE);
+  if (aligned_page_buf == NULL)
+    {
+      /* the client reads no page when the page size is 0 */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_MAX_PAGE_SIZE);
+      (void) return_error_to_client (thread_p, rid);
+      ptr = or_pack_int (reply, 0);
+      ptr = or_pack_int (ptr, ER_OUT_OF_VIRTUAL_MEMORY);
+      css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+      return;
+    }
   // cppcheck-suppress uninitdata
   deleter = [aligned_page_buf]() noexcept
   {
@@ -6208,7 +6210,16 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	  return;
 	}
       stream.buffer = (char *) malloc (stream.buffer_size);
-      memcpy (stream.buffer, buffer, stream.buffer_size);
+      if (stream.buffer == NULL)
+	{
+	  /* the stream is read, so the failure is replied below like a failed prepare */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) stream.buffer_size);
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      else
+	{
+	  memcpy (stream.buffer, buffer, stream.buffer_size);
+	}
 
       thread_p->release_packet (buffer);
     }
@@ -6225,7 +6236,10 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
    */
   was_recompile_xasl = context.recompile_xasl;
 
-  error = xqmgr_prepare_query (thread_p, &context, &stream);
+  if (error == NO_ERROR)
+    {
+      error = xqmgr_prepare_query (thread_p, &context, &stream);
+    }
   if (stream.buffer)
     {
       free_and_init (stream.buffer);
@@ -6702,12 +6716,21 @@ null_list:
 		}
 
 	      aligned_page_buf = (char *) malloc (page_size);
-	      memcpy (aligned_page_buf, page_ptr, page_size);
+	      if (aligned_page_buf != NULL)
+		{
+		  memcpy (aligned_page_buf, page_ptr, page_size);
+		}
 	      qmgr_free_old_page_and_init (thread_p, page_ptr, list_id->tfile_vfid);
 	      page_ptr = aligned_page_buf;
 
+	      if (page_ptr == NULL)
+		{
+		  /* reply without the first page, as for a list file with many pages: the query does not end here
+		   * (end_query_allowed stays false), so the client fetches the page */
+		  page_size = 0;
+		}
 	      /* for now, allow end query if there is only one page and more ... */
-	      if (stran_can_end_after_query_execution (thread_p, query_flag, list_id, &end_query_allowed) != NO_ERROR)
+	      else if (stran_can_end_after_query_execution (thread_p, query_flag, list_id, &end_query_allowed) != NO_ERROR)
 		{
 		  (void) return_error_to_client (thread_p, rid);
 		}
@@ -7219,7 +7242,15 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 
 	  /* to free page_ptr early */
 	  aligned_page_buf = (char *) malloc (page_size);
-	  memcpy (aligned_page_buf, page_ptr, page_size);
+	  if (aligned_page_buf != NULL)
+	    {
+	      memcpy (aligned_page_buf, page_ptr, page_size);
+	    }
+	  else
+	    {
+	      /* reply without the first page; the client fetches it */
+	      page_size = 0;
+	    }
 	  qmgr_free_old_page_and_init (thread_p, page_ptr, q_result->tfile_vfid);
 	}
       else
@@ -10328,13 +10359,12 @@ sboot_compact_stop (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 void
 ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
-  char *new_path;
+  char new_path[PATH_MAX];
   int path_size = 0, ret;
   OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
 
-  new_path = (char *) malloc (PATH_MAX);
   ret = xes_posix_create_file (new_path);
   if (ret != NO_ERROR)
     {
@@ -10348,15 +10378,9 @@ ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_pack_int (reply, path_size);
   ptr = or_pack_int (ptr, ret);
 
-  auto deleter = [buffer = new_path]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), new_path,
-				     path_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     path_size > 0 ? new_path : NULL, path_size, std::function<void ()> ());
 }
 
 /*
@@ -10523,7 +10547,8 @@ ses_posix_delete_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 void
 ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
-  char *src_path, *metaname, *new_path;
+  char *src_path, *metaname;
+  char new_path[PATH_MAX];
   int path_size = 0, ret;
   OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
@@ -10532,7 +10557,6 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_unpack_string_nocopy (request, &src_path);
   ptr = or_unpack_string_nocopy (ptr, &metaname);
 
-  new_path = (char *) malloc (PATH_MAX);
   ret = xes_posix_copy_file (src_path, metaname, new_path);
   if (ret != NO_ERROR)
     {
@@ -10546,15 +10570,9 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_pack_int (reply, path_size);
   ptr = or_pack_int (ptr, ret);
 
-  auto deleter = [buffer = new_path]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), new_path,
-				     path_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     path_size > 0 ? new_path : NULL, path_size, std::function<void ()> ());
 }
 
 /*
@@ -10571,7 +10589,8 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 void
 ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
-  char *src_path, *metaname, *new_path;
+  char *src_path, *metaname;
+  char new_path[PATH_MAX];
   int path_size = 0, ret;
   OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
@@ -10580,7 +10599,6 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_unpack_string_nocopy (request, &src_path);
   ptr = or_unpack_string_nocopy (ptr, &metaname);
 
-  new_path = (char *) malloc (PATH_MAX);
   ret = xes_posix_rename_file (src_path, metaname, new_path);
   if (ret != NO_ERROR)
     {
@@ -10594,15 +10612,9 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_pack_int (reply, path_size);
   ptr = or_pack_int (ptr, ret);
 
-  auto deleter = [buffer = new_path]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), new_path,
-				     path_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     path_size > 0 ? new_path : NULL, path_size, std::function<void ()> ());
 }
 
 /*
@@ -12169,10 +12181,19 @@ netsr_spacedb (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
       /* success. pack space info */
       data_reply_length = or_packed_spacedb_size (all, vols, filesp);
       data_reply = (char *) malloc (data_reply_length);
-      ptr = or_pack_spacedb (data_reply, all, vols, filesp);
-      assert (ptr - data_reply == data_reply_length);
+      if (data_reply == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) data_reply_length);
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  data_reply_length = 0;
+	}
+      else
+	{
+	  ptr = or_pack_spacedb (data_reply, all, vols, filesp);
+	  assert (ptr - data_reply == data_reply_length);
+	}
     }
-  else
+  if (error_code != NO_ERROR)
     {
       /* error */
       (void) return_error_to_client (thread_p, rid);
@@ -12298,23 +12319,9 @@ sloaddb_install_class (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_pack_int (ptr, error_code);
   ptr = or_pack_int (ptr, (is_ignored ? 1 : 0));
 
-  char *mem_cls_name = NULL;
-
-  if (buf_sz > 0)
-    {
-      mem_cls_name = (char *) malloc (cls_name.length () + 1);
-      std::memcpy (mem_cls_name, (char *) cls_name.c_str (), cls_name.length () + 1);
-    }
-
-  auto deleter = [buffer = mem_cls_name]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
+  /* send without a deleter: the send copies what it cannot write at once, so the buffer need not outlive it */
   css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-				     (char *) mem_cls_name, buf_sz, std::move (deleter));
+				     buf_sz > 0 ? (char *) cls_name.c_str () : NULL, buf_sz, std::function<void ()> ());
 }
 
 void
@@ -12329,18 +12336,30 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   char *reply_data = NULL;
   int reply_data_size = 0;
 
+  int error_code = NO_ERROR;
   bool use_temp_batch = false;
   unpacker.unpack_bool (use_temp_batch);
   if (!use_temp_batch)
     {
       batch = new cubload::batch ();
-      batch->unpack (unpacker);
+      if (batch == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cubload::batch));
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      else
+	{
+	  batch->unpack (unpacker);
+	}
     }
 
   bool is_batch_accepted = false;
   load_session *session = NULL;
 
-  int error_code = session_get_load_session (thread_p, session);
+  if (error_code == NO_ERROR)
+    {
+      error_code = session_get_load_session (thread_p, session);
+    }
   if (error_code == NO_ERROR)
     {
       assert (session != NULL);
@@ -12369,22 +12388,9 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   ptr = or_pack_int (ptr, error_code);
   or_pack_int (ptr, (is_batch_accepted ? 1 : 0));
 
-  char *mem_reply = NULL;
-
-  if (reply_data_size > 0)
-    {
-      mem_reply = (char *) malloc (reply_data_size);
-      std::memcpy (mem_reply, reply_data, reply_data_size);
-    }
-  auto deleter = [buffer = mem_reply]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), mem_reply,
-				     reply_data_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once, so the buffer need not outlive it */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     reply_data_size > 0 ? reply_data : NULL, reply_data_size, std::function<void ()> ());
 }
 
 void
@@ -12420,24 +12426,12 @@ sloaddb_fetch_status (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
 
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *mem_buffer = NULL;
 
   or_pack_int (reply, buffer_size);
 
-  if (buffer_size > 0)
-    {
-      mem_buffer = (char *) malloc (buffer_size);
-      std::memcpy (mem_buffer, buffer, buffer_size);
-    }
-  auto deleter = [buffer = mem_buffer]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), mem_buffer,
-				     buffer_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once, so the buffer need not outlive it */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     buffer_size > 0 ? buffer : NULL, buffer_size, std::function<void ()> ());
 }
 
 void
@@ -12687,23 +12681,9 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   //    top_on_stack->end ();
   //  }
 
-  char *mem_reply = NULL;
-
-  if (reply_data_size > 0)
-    {
-      mem_reply = (char *) malloc (reply_data_size);
-      std::memcpy (mem_reply, reply_data, reply_data_size);
-    }
-
-  auto deleter = [buffer = mem_reply]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), mem_reply,
-				     reply_data_size, std::move (deleter));
+  /* send without a deleter: the send copies what it cannot write at once, so the buffer need not outlive it */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     reply_data_size > 0 ? reply_data : NULL, reply_data_size, std::function<void ()> ());
 
   /*
     if (top_on_stack)
@@ -14116,36 +14096,24 @@ error:
       ptr = or_pack_int (reply, strlen (classname));
       or_pack_int (ptr, error_code);
 
-      char *mem_classname = (char *) malloc (strlen (classname) + 1);
-      std::memcpy (mem_classname, classname, strlen (classname) + 1);
-      deleter = [buffer = mem_classname]() noexcept
-      {
-	if (buffer != NULL)
-	  {
-	    free (buffer);
-	  }
-      };
-      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), mem_classname,
-					 strlen (classname), std::move (deleter));
+      /* send without a deleter: the send copies what it cannot write at once */
+      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+					 strlen (classname) > 0 ? (char *) classname : NULL, strlen (classname),
+					 std::function<void ()> ());
     }
   else if (error_code == ER_FLASHBACK_INVALID_TIME)
     {
-      area = (char *) malloc (OR_INT64_SIZE);
+      OR_ALIGNED_BUF (OR_INT64_SIZE) a_creation;
+      char *creation = OR_ALIGNED_BUF_START (a_creation);
 
       ptr = or_pack_int (reply, OR_INT64_SIZE);
       or_pack_int (ptr, error_code);
 
-      or_pack_int64 (area, log_Gl.hdr.db_creation);
+      or_pack_int64 (creation, log_Gl.hdr.db_creation);
 
-      deleter = [buffer = area]() noexcept
-      {
-	if (buffer != NULL)
-	  {
-	    free (buffer);
-	  }
-      };
-      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), area,
-					 OR_INT64_SIZE, std::move (deleter));
+      /* send without a deleter: the send copies what it cannot write at once */
+      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), creation,
+					 OR_INT64_SIZE, std::function<void ()> ());
     }
   else
     {
@@ -14363,21 +14331,16 @@ error:
 
   if (error_code == ER_FLASHBACK_SCHEMA_CHANGED)
     {
-      area = (char *) malloc (OR_OID_SIZE);
+      OR_ALIGNED_BUF (OR_OID_SIZE) a_invalid_class;
+      char *invalid_class = OR_ALIGNED_BUF_START (a_invalid_class);
 
       ptr = or_pack_int (reply, OR_OID_SIZE);
       or_pack_int (ptr, error_code);
-      or_pack_oid (area, &context.invalid_class);
+      or_pack_oid (invalid_class, &context.invalid_class);
 
-      deleter = [buffer = area]() noexcept
-      {
-	if (buffer != NULL)
-	  {
-	    free (buffer);
-	  }
-      };
-      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), area,
-					 OR_OID_SIZE, std::move (deleter));
+      /* send without a deleter: the send copies what it cannot write at once */
+      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+					 invalid_class, OR_OID_SIZE, std::function<void ()> ());
     }
   else
     {
@@ -14425,21 +14388,10 @@ splcsql_transfer_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_pack_int (ptr, ext_blk.get_size ());
   ptr = or_pack_int (ptr, error);
 
-  char *mem_ext_blk = NULL;
-  if (ext_blk.get_size () > 0)
-    {
-      mem_ext_blk = (char *) malloc (ext_blk.get_size ());
-      std::memcpy (mem_ext_blk, ext_blk.get_ptr (), ext_blk.get_size ());
-    }
-  auto deleter = [buffer = mem_ext_blk]() noexcept
-  {
-    if (buffer != NULL)
-      {
-	free (buffer);
-      }
-  };
+  /* send without a deleter: the send copies what it cannot write at once, so the buffer need not outlive it */
   css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-				     mem_ext_blk, ext_blk.get_size (), std::move (deleter));
+				     ext_blk.get_size () > 0 ? ext_blk.get_ptr () : NULL, (int) ext_blk.get_size (),
+				     std::function<void ()> ());
 }
 
 /*
