@@ -10151,7 +10151,15 @@ statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE 
 static void
 init_compile_context (PARSER_CONTEXT * parser)
 {
+  /* the plan text buffer is parser memory, freed only with the parser: hand it to this compilation instead of
+   * leaving it behind, or every recompilation with the same parser (a BIND_SENSITIVE replan, a plan variant)
+   * would add one */
+  char *sql_plan_buf = parser->context.sql_plan_buf;
+  int sql_plan_alloc_size = parser->context.sql_plan_alloc_size;
+
   memset (&parser->context, 0x00, sizeof (COMPILE_CONTEXT));
+  parser->context.sql_plan_buf = sql_plan_buf;
+  parser->context.sql_plan_alloc_size = sql_plan_alloc_size;
   parser->context.is_xasl_pinned_reference = (bool) parser->flag.is_xasl_pinned_reference;
   parser->context.recompile_xasl_pinned = (bool) parser->flag.recompile_xasl_pinned;
 }
@@ -17066,6 +17074,15 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   /* move blocks context added into parser's own list to avoid leaking them. */
   parser->string_blocks = context.string_blocks;
+  /* and keep what context made for later compilations with parser: the histogram copies, and a plan text buffer the
+   * subquery made larger -- while parser's own compilation has not started its plan text, which may sit in the old
+   * buffer */
+  parser->histogram_copies = context.histogram_copies;
+  if (parser->context.sql_plan_text == NULL)
+    {
+      parser->context.sql_plan_buf = context.context.sql_plan_buf;
+      parser->context.sql_plan_alloc_size = context.context.sql_plan_alloc_size;
+    }
 
   /* restore the flag */
   stmt->info.query.is_subquery = save_flag;
