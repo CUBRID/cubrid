@@ -397,6 +397,7 @@ static bool cdc_is_filtered_class (OID classoid);
 static bool cdc_is_filtered_user (char *user);
 
 static void cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p);
+static void cdc_wakeup_producer_queue_wait ();
 
 #if defined(SERVER_MODE)
 // *INDENT-OFF*
@@ -15159,7 +15160,10 @@ cdc_pause_producer ()
 {
   cdc_log ("cdc_pause_producer : consumer request the producer to pause");
 
+  /* Write the request under the producer lock, which the wakeups and the waiting producer also take. */
+  pthread_mutex_lock (&cdc_Gl.producer.lock);
   cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_TO_WAIT;
+  pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
   while (cdc_Gl.producer.state != CDC_PRODUCER_STATE_WAIT)
     {
@@ -15180,6 +15184,26 @@ cdc_wakeup_producer ()
    * for a waiting one. */
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_NONE;
+  cdc_Gl.producer.wakeup_seq++;
+  if (cdc_Gl.producer.state == CDC_PRODUCER_STATE_WAIT)
+    {
+      cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
+    }
+  pthread_cond_signal (&cdc_Gl.producer.wait_cond);
+  pthread_mutex_unlock (&cdc_Gl.producer.lock);
+}
+
+/*
+ * cdc_wakeup_producer_queue_wait () - wake the producer that waits for the consumer to drain the full queue
+ *
+ * Unlike cdc_wakeup_producer (), this leaves the request alone.  The consumer of a previous session can still
+ * be running here while a new session pauses the producer (a session takeover does not wait for the old
+ * request), and resetting the request would undo that pause and keep cdc_pause_producer () waiting.
+ */
+static void
+cdc_wakeup_producer_queue_wait ()
+{
+  pthread_mutex_lock (&cdc_Gl.producer.lock);
   cdc_Gl.producer.wakeup_seq++;
   if (cdc_Gl.producer.state == CDC_PRODUCER_STATE_WAIT)
     {
@@ -16983,7 +17007,9 @@ end:
 
       while (cdc_Gl.consumer.consumed_queue_size != 0)
 	{
-	  cdc_wakeup_producer ();
+	  cdc_wakeup_producer_queue_wait ();
+	  /* let the woken producer take the lock before the next round */
+	  std::this_thread::yield ();
 	}
     }
 
