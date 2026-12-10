@@ -434,8 +434,10 @@ es_is_lob_file_path (const char *path)
 /*
  * es_posix_check_client_path - check a path a client sent in an external storage request
  *
- * return: NO_ERROR or ER_ES_INVALID_PATH
+ * return: NO_ERROR, ER_ES_INVALID_PATH, or ER_ES_GENERAL when the links cannot be resolved
  * path(in): path from the request
+ * resolve_link(in): resolve the links of an absolute path outside lob_base_path
+ * io_path(out): PATH_MAX bytes or NULL, see es_posix_check_client_path
  *
  * NOTE: every path must end with a LOB file name of the form es_get_unique_name makes.
  *       A relative path is resolved under lob_base_path and must not climb out with "..".
@@ -446,7 +448,7 @@ es_is_lob_file_path (const char *path)
  *       that form once its links are resolved, when resolve_link is true.
  */
 static int
-es_posix_check_client_path_internal (const char *path, bool resolve_link)
+es_posix_check_client_path_internal (const char *path, bool resolve_link, char *io_path)
 {
   const char *p, *e;
   size_t base_len;
@@ -474,6 +476,11 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link)
       goto invalid;
     }
 
+  if (io_path != NULL)
+    {
+      strcpy (io_path, path);
+    }
+
   if (!IS_ABS_PATH (path))
     {
       return NO_ERROR;
@@ -497,9 +504,21 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link)
     {
       char resolved[PATH_MAX];
 
-      /* the name must not be a link to a file of another form, such as the key file */
-      if (realpath (path, resolved) != NULL && es_is_lob_file_path (resolved))
+      if (realpath (path, resolved) == NULL)
 	{
+	  /* a missing file is a read error as it was before the check, not a refused path */
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", path);
+	  return ER_ES_GENERAL;
+	}
+
+      /* the name must not be a link to a file of another form, such as the key file */
+      if (es_is_lob_file_path (resolved))
+	{
+	  /* open the file checked, not a link put in its place after the check */
+	  if (io_path != NULL)
+	    {
+	      strcpy (io_path, resolved);
+	    }
 	  return NO_ERROR;
 	}
     }
@@ -512,13 +531,17 @@ invalid:
 /*
  * es_posix_check_client_path - check a path the server will open for a client
  *
- * return: NO_ERROR or ER_ES_INVALID_PATH
+ * return: NO_ERROR, ER_ES_INVALID_PATH, or ER_ES_GENERAL when an absolute path outside
+ *         lob_base_path cannot be resolved
  * path(in): path from the request
+ * io_path(out): PATH_MAX bytes, the path to open: path itself, or the path its links resolve
+ *               to when it is absolute outside lob_base_path. NULL when the caller opens
+ *               nothing through links (unlink, rename).
  */
 int
-es_posix_check_client_path (const char *path)
+es_posix_check_client_path (const char *path, char *io_path)
 {
-  return es_posix_check_client_path_internal (path, true);
+  return es_posix_check_client_path_internal (path, true, io_path);
 }
 
 /*
@@ -534,7 +557,7 @@ es_posix_check_client_path (const char *path)
 int
 es_posix_check_client_locator_path (const char *path)
 {
-  return es_posix_check_client_path_internal (path, false);
+  return es_posix_check_client_path_internal (path, false, NULL);
 }
 #endif /* SA_MODE || SERVER_MODE */
 

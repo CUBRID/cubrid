@@ -53,7 +53,7 @@ extern int xes_posix_move_file_with_prefix (const char *src_path, const char *me
 					    char *new_path);
 extern int es_make_lob_dir_name (char *buf, size_t size, int hpgid, int volid, int fileid, int attrid);
 extern off_t xes_posix_get_file_size (const char *path);
-extern int es_posix_check_client_path (const char *path);
+extern int es_posix_check_client_path (const char *path, char *io_path);
 extern int es_posix_check_client_locator_path (const char *path);
 #endif /* SA_MODE || SERVER_MODE */
 

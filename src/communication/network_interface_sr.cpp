@@ -10506,6 +10506,7 @@ void
 ses_posix_write_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   char *path;
+  char io_path[PATH_MAX];
   void *buf = NULL;
   off_t offset;
   size_t count;
@@ -10537,10 +10538,10 @@ ses_posix_write_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
 	}
       else
 	{
-	  ret = es_posix_check_client_path (path);
+	  ret = es_posix_check_client_path (path, io_path);
 	  if (ret == NO_ERROR)
 	    {
-	      ret = xes_posix_write_file (path, buf, count, offset);
+	      ret = xes_posix_write_file (io_path, buf, count, offset);
 	    }
 	}
       if (ret < 0)
@@ -10572,6 +10573,7 @@ void
 ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   char *path;
+  char io_path[PATH_MAX];
   void *buf;
   off_t offset;
   size_t count;
@@ -10601,10 +10603,10 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
     }
   else
     {
-      ret = es_posix_check_client_path (path);
+      ret = es_posix_check_client_path (path, io_path);
       if (ret == NO_ERROR)
 	{
-	  ret = xes_posix_read_file (path, buf, count, offset);
+	  ret = xes_posix_read_file (io_path, buf, count, offset);
 	}
       /* bytes past the end of the file, or all of them when the read fails, go out as zeros */
       if (ret < 0)
@@ -10653,7 +10655,8 @@ ses_posix_delete_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 
   ptr = or_unpack_string_nocopy (request, &path);
 
-  ret = es_posix_check_client_path (path);
+  /* unlink does not follow a link in the last component */
+  ret = es_posix_check_client_path (path, NULL);
   if (ret == NO_ERROR)
     {
       ret = xes_posix_delete_file (path);
@@ -10682,6 +10685,7 @@ void
 ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   char *src_path, *metaname, *new_path;
+  char io_path[PATH_MAX];
   int path_size = 0, ret;
   OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
@@ -10703,10 +10707,10 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
     }
   else
     {
-      ret = es_posix_check_client_path (src_path);
+      ret = es_posix_check_client_path (src_path, io_path);
       if (ret == NO_ERROR)
 	{
-	  ret = xes_posix_copy_file (src_path, metaname, new_path);
+	  ret = xes_posix_copy_file (io_path, metaname, new_path);
 	}
     }
   if (ret != NO_ERROR)
@@ -10773,7 +10777,8 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
     }
   else
     {
-      ret = es_posix_check_client_path (src_path);
+      /* rename does not follow a link in the last component */
+      ret = es_posix_check_client_path (src_path, NULL);
       if (ret == NO_ERROR)
 	{
 	  ret = xes_posix_rename_file (src_path, metaname, new_path);
@@ -10822,6 +10827,7 @@ void
 ses_posix_get_file_size (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   char *path;
+  char io_path[PATH_MAX];
   off_t file_size;
   OR_ALIGNED_BUF (OR_INT64_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
@@ -10829,13 +10835,13 @@ ses_posix_get_file_size (THREAD_ENTRY *thread_p, unsigned int rid, char *request
 
   ptr = or_unpack_string_nocopy (request, &path);
 
-  if (es_posix_check_client_path (path) != NO_ERROR)
+  if (es_posix_check_client_path (path, io_path) != NO_ERROR)
     {
       file_size = -1;
     }
   else
     {
-      file_size = xes_posix_get_file_size (path);
+      file_size = xes_posix_get_file_size (io_path);
     }
   if (file_size < 0)
     {
