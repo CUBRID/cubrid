@@ -4551,6 +4551,54 @@ pt_find_legacy_default_function (PT_NODE * node)
 }
 
 /*
+ * pt_fold_legacy_to_char_format () - fold the format of TO_CHAR over an argument-less legacy pseudo-column written
+ *	without parentheses, as in TO_CHAR (SYS_DATE, 'YY' || 'YY'), so that it is the legacy form, as earlier versions
+ *	took it; a format that does not fold is left as written
+ *   return: NO_ERROR, or an error code (reported)
+ *   parser(in): parser context
+ *   node(in/out): the top-level node of the DEFAULT expression
+ */
+static int
+pt_fold_legacy_to_char_format (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *format;
+
+  if (node == NULL || !PT_IS_EXPR_NODE (node) || node->info.expr.op != PT_TO_CHAR || node->info.expr.paren_type != 0
+      || !pt_is_argless_legacy_pseudo (node->info.expr.arg1))
+    {
+      return NO_ERROR;
+    }
+
+  format = node->info.expr.arg2;
+  if (format == NULL || format->node_type == PT_VALUE || pt_find_not_value_expr_form (format) != NULL
+      || pt_find_legacy_default_function (format) != NULL)
+    {
+      return NO_ERROR;
+    }
+
+  /* typed on a copy, so that a format that does not fold reaches the checks below untyped */
+  format = pt_semantic_type (parser, parser_copy_tree (parser, format), NULL);
+  if (format == NULL || pt_has_error (parser))
+    {
+      parser_free_tree (parser, format);
+      return ER_FAILED;
+    }
+
+  if (format->node_type != PT_VALUE)
+    {
+      parser_free_tree (parser, format);
+      return NO_ERROR;
+    }
+
+  /* stored and shown as the literal: the text of the format could hold a function an expression DEFAULT refuses */
+  format->expr_before_const_folding = NULL;
+  format->info.value.text = NULL;
+  parser_free_tree (parser, node->info.expr.arg2);
+  node->info.expr.arg2 = format;
+  return NO_ERROR;
+}
+
+/*
  * pt_evaluate_default_once () - evaluate a typed DEFAULT expression that folding left, and put its value in its place
  *   return: the value node, or NULL on an error (reported)
  *   parser(in): parser context
@@ -4731,7 +4779,7 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_
 	    PT_IS_EXPR_NODE_WITH_OPERATOR (default_value, PT_EVALUATE_VARIABLE);
 	  default_value = parser_walk_tree (parser, default_value, NULL, NULL, pt_bind_default_session_variable, NULL);
 	  data_default->info.data_default.default_value = default_value;
-	  if (pt_has_error (parser))
+	  if (pt_has_error (parser) || pt_fold_legacy_to_char_format (parser, default_value) != NO_ERROR)
 	    {
 	      goto end;
 	    }
