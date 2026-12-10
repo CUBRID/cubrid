@@ -21,7 +21,6 @@
  */
 
 #include <random>
-#include <algorithm>
 #include <unistd.h>
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
@@ -33,16 +32,9 @@
 #include "connection_pool.hpp"
 #include "coordinator.hpp"
 #include "connection_sr.h"
-#include "server_support.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
-
-#define EWMA_ALPHA 0.06
-
-#define VAL_TO_SCORE(w, m, s) ((w) * static_cast<double> (s) / (m))
-#define EVAL_WORKER(mq, rmutex) (VAL_TO_SCORE (25, 3.5, (mq)) + VAL_TO_SCORE (500, 1, (rmutex)))
-#define EVAL_CONTEXT(bytes, budget) (VAL_TO_SCORE (50, 1000, (bytes)) + VAL_TO_SCORE (10, 1, (budget)))
 
 #if 0
 #define er_log_conn(...) er_log_debug (__VA_ARGS__)
@@ -55,16 +47,15 @@ namespace cubconn::connection
   REGISTER_CONNECTION (coordinator, 1);
 
   coordinator::coordinator (pool *pool, std::shared_ptr<thread_watcher> watcher, std::size_t core,
-			    std::uint32_t max_worker, std::uint32_t min_worker) :
+			    std::uint32_t max_worker) :
     m_parent (pool),
     m_watcher (watcher),
     m_core (core),
-    m_status (status::PREPARING),
     m_stop (false),
     m_max_worker (max_worker),
-    m_min_worker (min_worker),
-    m_current_worker (max_worker),
-    m_statistics (max_worker)
+    m_statistics (max_worker),
+    m_contexts (max_worker),
+    m_streaks { 0, 0 }
   {
     std::size_t i;
 
@@ -103,7 +94,8 @@ namespace cubconn::connection
       }
 #endif
 
-    /* timer */
+    /* timer: eventfd_addtimer () takes the first base time from m_timens */
+    m_timens = this->get_monotonic_ns ();
     for (i = 0; i < static_cast<std::size_t> (timer_type::TYPE_COUNT); i++)
       {
 	m_timer_handler[i].valid = false;
@@ -123,50 +115,20 @@ namespace cubconn::connection
 	er_log_conn (__FILE__, __LINE__, "connection::coordinator: failed to add timer\n");
 	assert_release (false);
       }
-    if (!this->eventfd_addtimer (timer_type::SCALING, timer_latency::HIGH_LATENCY,
-				 std::bind (&coordinator::statistics_scaling, this)))
-      {
-	er_log_conn (__FILE__, __LINE__, "connection::coordinator: failed to add timer\n");
-	assert_release (false);
-      }
 
     /* request queue */
     m_queue_size.store (0, std::memory_order_relaxed);
 
-    /* scaling */
-    m_scaling.last_drain_ns = 0;
-    m_scaling.last_expand_ns = 0;
-    m_scaling.draining_worker = -1;
-
-    /* auto scaling */
-    m_scaling_statistics.status = scaling_status::STABLE;
-    m_scaling_statistics.window_size =
-	    static_cast<std::size_t> (prm_get_integer_value (PRM_ID_CSS_AUTO_SCALING_WINDOW_SIZE));
-    m_scaling_statistics.history.reserve (m_scaling_statistics.window_size + 1);
-    m_scaling_statistics.previous_direction = scaling_direction::UP;
-    m_scaling_statistics.previous_scale = m_max_worker;
-
-    /* task statistics */
-    m_task_statistics.workers = static_cast<std::size_t> (prm_get_integer_value (PRM_ID_MAX_REQUEST_CONCURRENCY));
-    m_task_statistics.time_ns = get_monotonic_ns ();
-    m_task_statistics.requested = { 0, 0 };
-    m_task_statistics.started = { 0, 0 };
-    m_task_statistics.completed = { 0, 0 };
-    m_task_statistics.depth = { 0, 0 };
-
     /* connection statistics */
     for (i = 0; i < max_worker; i++)
       {
-	m_statistics[i].m_score = 0;
-
 	m_statistics[i].m_core = 0;
 	m_statistics[i].m_last_cpu_time = 0;
 
-	m_statistics[i].m_client_num = 0;
 	m_statistics[i].m_last_updated = 0;
 
 	/* this doesn't use much memory */
-	m_statistics[i].m_contexts.reserve (256);
+	m_contexts[i].reserve (256);
       }
 
     m_thread = std::thread (&coordinator::attach, this);
@@ -261,17 +223,11 @@ namespace cubconn::connection
       }
     m_migrating.insert (id);
 
-    assert (m_statistics[from].m_contexts.find (id) != m_statistics[from].m_contexts.end ());
-    assert (m_statistics[to].m_contexts.find (id) == m_statistics[to].m_contexts.end ());
+    assert (m_contexts[from].find (id) != m_contexts[from].end ());
+    assert (m_contexts[to].find (id) == m_contexts[to].end ());
 
-    auto stats = m_statistics[from].m_contexts.find (id);
-    m_statistics[to].m_contexts.emplace (
-	    stats->first,
-	    std::pair<
-	    statistics::metrics<statistics::context, double>,
-	    statistics::metrics<statistics::context>
-	    > (stats->second.first, stats->second.second)
-    );
+    auto stats = m_contexts[from].find (id);
+    m_contexts[to].emplace (stats->first, stats->second);
     /* the stats in worker[from] are removed when the worker responds. */
 
     request.type = connection::worker::message_type::HANDOFF_CLIENT;
@@ -287,417 +243,21 @@ namespace cubconn::connection
     return true;
   }
 
-  bool coordinator::scale_up ()
-  {
-    std::vector<std::unique_ptr<worker>> &workers = m_parent->get_workers ();
-    connection::worker::message request;
-
-    if (m_current_worker >= m_max_worker ||
-	m_status != status::STABLE)
-      {
-	/* there is no extra worker */
-	return false;
-      }
-
-    assert (m_current_worker < m_max_worker);
-
-    m_scaling.draining_worker = -1;
-
-    m_status = status::EXPANDING;
-
-    /* new clients must be entered in this worker */
-    m_statistics[m_current_worker].m_score = 0;
-
-    request.type = connection::worker::message_type::AWAKEN;
-    if (!workers[m_current_worker]->enqueue_and_notify (cubconn::connection::worker::queue_type::LAZY,
-	std::move (request)))
-      {
-	assert_release (false);
-      }
-    m_current_worker++;
-
-    m_scaling.last_expand_ns = get_monotonic_ns ();
-
-    m_status = status::STABLE;
-
-    return true;
-  }
-
-  bool coordinator::scale_down_finish ()
-  {
-    std::vector<std::unique_ptr<worker>> &workers = m_parent->get_workers ();
-    connection::worker::message request;
-
-    request.type = connection::worker::message_type::HIBERNATE;
-    if (!workers[m_scaling.draining_worker]->enqueue_and_notify (cubconn::connection::worker::queue_type::LAZY,
-	std::move (request)))
-      {
-	assert_release (false);
-      }
-
-    /* clear the statistics */
-    m_statistics[m_scaling.draining_worker].m_score = 0;
-    m_statistics[m_scaling.draining_worker].m_core = 0;
-    m_statistics[m_scaling.draining_worker].m_last_cpu_time = 0;
-    m_statistics[m_scaling.draining_worker].m_client_num = 0;
-    m_statistics[m_scaling.draining_worker].m_last_updated = 0;
-    m_statistics[m_scaling.draining_worker].m_sum.reset ();
-    m_statistics[m_scaling.draining_worker].m_worker.first.reset ();
-    m_statistics[m_scaling.draining_worker].m_worker.second.reset ();
-    m_statistics[m_scaling.draining_worker].m_contexts.clear ();
-
-    m_scaling.last_drain_ns = get_monotonic_ns ();
-    m_scaling.draining_worker = -1;
-
-    m_status = status::STABLE;
-
-    return true;
-  }
-
-  bool coordinator::scale_down ()
-  {
-    std::size_t newhome;
-
-    if (m_current_worker <= m_min_worker ||
-	m_status != status::STABLE)
-      {
-	/* the number of workers cannot be further reduced */
-	return false;
-      }
-
-    m_current_worker--;
-
-    /* TODO: we need more graceful migration method using statistics */
-    for (auto &stats : m_statistics[m_current_worker].m_contexts)
-      {
-	std::tie (newhome, std::ignore) = this->statistics_find_score_extremes ();
-	transfer_connection (stats.first, m_current_worker, newhome);
-
-	/* TODO: m_statistics[newhome].m_score += CLIENT_SCORE */
-      }
-
-    /* register the target worker index */
-    m_scaling.draining_worker = m_current_worker;
-
-    m_status = status::DRAINING;
-
-    return true;
-  }
-
-  void coordinator::scale_trial ()
-  {
-    m_scaling_statistics.history.clear ();
-
-    if (m_scaling_statistics.previous_scale == m_current_worker)
-      {
-	m_scaling_statistics.direction = m_scaling_statistics.previous_direction == scaling_direction::DOWN ?
-					 scaling_direction::UP : scaling_direction::DOWN;
-      }
-    else
-      {
-	m_scaling_statistics.direction = m_scaling_statistics.previous_direction;
-      }
-
-    if (m_scaling_statistics.direction == scaling_direction::DOWN)
-      {
-	m_scaling_statistics.count = std::min (m_current_worker - m_min_worker,
-					       static_cast<std::uint32_t> (m_scaling_statistics.window_size));
-      }
-    else
-      {
-	m_scaling_statistics.count = std::min (m_max_worker - m_current_worker,
-					       static_cast<std::uint32_t> (m_scaling_statistics.window_size));
-      }
-
-    if (m_scaling_statistics.count == 0)
-      {
-	m_scaling_statistics.previous_direction = (m_scaling_statistics.previous_direction == scaling_direction::DOWN) ?
-	    scaling_direction::UP : scaling_direction::DOWN;
-	m_scaling_statistics.status = scaling_status::STABLE;
-      }
-    else
-      {
-	m_scaling_statistics.status = scaling_status::TRIAL;
-      }
-  }
-
-  std::size_t coordinator::scale_selection ()
-  {
-    static std::mt19937 gen (std::random_device { } ());
-    std::vector<std::size_t> candidates;
-    double max_score;
-
-    max_score = 0;
-    for (auto &stats : m_scaling_statistics.history)
-      {
-	if (max_score < stats.score)
-	  {
-	    max_score = stats.score;
-	  }
-      }
-
-    for (auto &stats : m_scaling_statistics.history)
-      {
-	if (max_score * 0.95 < stats.score)
-	  {
-	    candidates.push_back (stats.scale);
-	  }
-      }
-
-    if (candidates.size () != 0)
-      {
-	std::uniform_int_distribution<size_t> dis (0, candidates.size () - 1);
-
-	return candidates[dis (gen)];
-      }
-    return m_current_worker;
-  }
-
-  void coordinator::statistics_EWMA (double alpha, uint64_t time_delta, double &acc, uint64_t &prev, uint64_t current)
-  {
-    double diff;
-
-    diff = 0;
-    if (current > prev)
-      {
-	diff = static_cast<double> (current - prev);
-      }
-    acc = acc * (1 - alpha) + diff * (alpha / (time_delta * 1e-6));
-    prev = current;
-  }
-
-  std::pair<std::size_t, std::size_t> coordinator::statistics_find_score_extremes ()
-  {
-    double max, min;
-    std::size_t i;
-
-    max = 0;
-    min = 0;
-    for (i = 1; i < m_current_worker; i++)
-      {
-	if (m_statistics[i].m_score < m_statistics[min].m_score)
-	  {
-	    min = i;
-	  }
-	else if (m_statistics[i].m_score >= m_statistics[max].m_score)
-	  {
-	    max = i;
-	  }
-      }
-
-    return { min, max };
-  }
-
-  void coordinator::statistics_update_score (std::size_t worker)
-  {
-#define EWMA_CONTEXT(key) c_ewma.get (statistics::context::key)
-#define EWMA_WORKER(key) w_ewma.get (statistics::worker::key)
-
-    statistics::metrics<statistics::context, double> &c_ewma = m_statistics[worker].m_sum;
-    statistics::metrics<statistics::worker, double> &w_ewma = m_statistics[worker].m_worker.first;
-
-    m_statistics[worker].m_score =
-	    1 * static_cast<double> (m_statistics[worker].m_client_num) / 1 +
-
-	    EVAL_WORKER (EWMA_WORKER (MQ_COMPLETED), EWMA_WORKER (BLOCKED_RMUTEX)) +
-
-	    EVAL_CONTEXT (EWMA_CONTEXT (BYTES_IN_TOTAL) + EWMA_CONTEXT (BYTES_OUT_TOTAL),
-			  EWMA_CONTEXT (RECV_BUDGET_HIT) + EWMA_CONTEXT (SEND_BUDGET_HIT));
-
-#undef EWMA_CONTEXT
-#undef EWMA_WORKER
-  }
-
-  void coordinator::statistics_update_connection (uint64_t delta,
-      std::pair<std::size_t, statistics::metrics<statistics::worker>> &worker,
-      std::vector<std::pair<uint64_t, statistics::metrics<statistics::context>>> &contexts)
-  {
-    std::size_t index;
-
-    index = worker.first;
-
-    if (m_statistics[index].m_last_updated)
-      {
-	m_statistics[index].m_sum.reset ();
-
-	/* update EWMA */
-	this->statistics_EWMA (EWMA_ALPHA, delta, m_statistics[index].m_worker.first, m_statistics[index].m_worker.second,
-			       worker.second);
-	for (auto &stats : contexts)
-	  {
-	    assert (m_statistics[index].m_contexts.find (stats.first) != m_statistics[index].m_contexts.end ());
-
-	    this->statistics_EWMA (EWMA_ALPHA, delta, m_statistics[index].m_contexts[stats.first].first,
-				   m_statistics[index].m_contexts[stats.first].second, stats.second);
-	  }
-      }
-    else
-      {
-	/* there is no previous */
-	m_statistics[index].m_worker.first = worker.second;
-	m_statistics[index].m_worker.second = worker.second;
-
-	for (auto &stats : contexts)
-	  {
-	    m_statistics[index].m_contexts[stats.first].first = stats.second;
-	    m_statistics[index].m_contexts[stats.first].second = stats.second;
-	  }
-      }
-
-    /* calculate the summation */
-    for (auto &stats : m_statistics[index].m_contexts)
-      {
-	m_statistics[index].m_sum += stats.second.first;
-      }
-  }
-
-  void coordinator::statistics_update_task ()
-  {
-    uint64_t stats[3] = { 0, 0, 0 };
-    uint64_t depth;
-    uint64_t delta, time_ns;
-
-    time_ns = get_monotonic_ns ();
-    delta = time_ns - m_task_statistics.time_ns;
-
-    css_get_task_stats (stats);
-    /* queue depth is a gauge. smooth the absolute value to avoid negative delta. */
-    depth = stats[0] > stats[1] ? stats[0] - stats[1] : 0;
-    if (m_task_statistics.requested.second)
-      {
-	this->statistics_EWMA (EWMA_ALPHA, delta, m_task_statistics.requested.first, m_task_statistics.requested.second,
-			       stats[0]);
-	this->statistics_EWMA (EWMA_ALPHA, delta, m_task_statistics.started.first, m_task_statistics.started.second, stats[1]);
-	this->statistics_EWMA (EWMA_ALPHA, delta, m_task_statistics.completed.first, m_task_statistics.completed.second,
-			       stats[2]);
-	this->statistics_EWMA (EWMA_ALPHA, delta, m_task_statistics.depth.first, m_task_statistics.depth.second, depth);
-      }
-    else
-      {
-	/* there is no previous */
-	m_task_statistics.requested.second = stats[0];
-	m_task_statistics.started.second = stats[1];
-	m_task_statistics.completed.second = stats[2];
-	m_task_statistics.depth.second = depth;
-      }
-
-    m_task_statistics.time_ns = time_ns;
-  }
-
   bool coordinator::statistics_update ()
   {
     this->handle_message_queue ();
-    this->statistics_update_task ();
 
     return true;
   }
 
   bool coordinator::statistics_rebalancing ()
   {
-#define EWMA_CONTEXT(key) c_ewma.get (statistics::context::key)
+    placement::move move;
 
-    constexpr double threshold = 0.2;
-    std::size_t min, max;
-    double diff, score, target;
-    uint64_t id;
-
-    std::tie (min, max) = statistics_find_score_extremes ();
-    diff = m_statistics[max].m_score - m_statistics[min].m_score;
-    if (diff <= m_statistics[max].m_score * threshold)
+    move = placement::rebalance (m_contexts, m_migrating, m_streaks);
+    if (move.id != 0)
       {
-	/* no need to rebalance */
-	return true;
-      }
-
-    score = -1;
-    id = 0;
-    for (auto &stats : m_statistics[max].m_contexts)
-      {
-	auto &c_ewma = stats.second.first;
-
-	target = EVAL_CONTEXT (EWMA_CONTEXT (BYTES_IN_TOTAL) + EWMA_CONTEXT (BYTES_OUT_TOTAL),
-			       EWMA_CONTEXT (RECV_BUDGET_HIT) + EWMA_CONTEXT (SEND_BUDGET_HIT));
-
-	if (target <= diff / 2 && score < target)
-	  {
-	    score = target;
-	    id = stats.first;
-	  }
-      }
-
-    if (id != 0)
-      {
-	this->transfer_connection (id, max, min);
-      }
-
-    return true;
-
-#undef EWMA_CONTEXT
-  }
-
-  bool coordinator::statistics_scaling ()
-  {
-    double bytes_inout;
-    std::size_t selected;
-    std::size_t i;
-
-    if (m_scaling_statistics.status == scaling_status::STABLE)
-      {
-	this->scale_trial ();
-	return true;
-      }
-
-    assert (m_scaling_statistics.status == scaling_status::TRIAL);
-
-    /* record at this point */
-    bytes_inout = 0;
-    for (i = 0; i < m_max_worker; i++)
-      {
-	bytes_inout += m_statistics[i].m_sum.get (statistics::context::BYTES_IN_TOTAL);
-	bytes_inout += m_statistics[i].m_sum.get (statistics::context::BYTES_OUT_TOTAL);
-      }
-    m_scaling_statistics.history.push_back (
-    {
-      m_current_worker,
-      VAL_TO_SCORE (50, 1000, bytes_inout) + m_task_statistics.completed.first * 2
-    });
-    m_scaling_statistics.count--;
-
-    if (m_scaling_statistics.count == 0)
-      {
-	m_scaling_statistics.previous_scale = m_current_worker;
-
-	selected = this->scale_selection ();
-	if (selected < m_current_worker)
-	  {
-	    m_scaling_statistics.previous_direction = scaling_direction::DOWN;
-	    this->scale_down ();
-	    this->scale_trial ();
-	  }
-	else if (selected > m_current_worker)
-	  {
-	    m_scaling_statistics.previous_direction = scaling_direction::UP;
-	    for (i = 0; i < selected - m_current_worker; i++)
-	      {
-		this->scale_up ();
-	      }
-	    this->scale_trial ();
-	  }
-	else
-	  {
-	    m_scaling_statistics.status = scaling_status::STABLE;
-	  }
-      }
-    else
-      {
-	if (m_scaling_statistics.direction == scaling_direction::DOWN)
-	  {
-	    this->scale_down ();
-	  }
-	else
-	  {
-	    this->scale_up ();
-	  }
+	this->transfer_connection (move.id, move.from, move.to);
       }
 
     return true;
@@ -705,63 +265,33 @@ namespace cubconn::connection
 
   void coordinator::statistics_print ()
   {
-    double bytes_in, bytes_out;
-    double mq_completed;
+    placement::load load;
     double core;
     std::size_t i;
 
-    bytes_in = 0;
-    bytes_out = 0;
-    mq_completed = 0;
     core = 0;
 
     printf ("\033[2J\033[H");
     for (i = 0; i < m_max_worker; i++)
       {
-	if (m_statistics[i].m_contexts.size () == 0)
+	if (m_contexts[i].size () == 0)
 	  {
 	    continue;
 	  }
 
-	printf ("------ worker %d (%d) ------\n", static_cast<int> (i), static_cast<int> (m_statistics[i].m_contexts.size ()));
+	printf ("------ worker %d (%d) ------\n", static_cast<int> (i), static_cast<int> (m_contexts[i].size ()));
 
 	core += m_statistics[i].m_core;
 
-	printf ("SCORE: %lf\n", m_statistics[i].m_score);
-	/*
-	printf ("LAST UPDATED: %d\n", static_cast<int> (static_cast<double> (m_statistics[i].m_last_updated) / 1e9));
-	printf ("CLIENT NUM: %d (EWMA): %lf)\n", static_cast<int> (m_statistics[i].m_client_num),
-		m_statistics[i].m_worker.first.get (statistics::worker::CLIENT_NUM));
-	printf ("CORE USAGE: %0.4lf\n", m_statistics[i].m_core);
-	printf ("MQ COMPLETED: %lf\n",
-		m_statistics[i].m_worker.first.get (statistics::worker::MQ_COMPLETED));
-	printf ("BLOCKED RMUTEX: %lf\n",
-		m_statistics[i].m_worker.first.get (statistics::worker::BLOCKED_RMUTEX));
-	printf ("RECV: %lf\n", m_statistics[i].m_sum.get (statistics::context::BYTES_IN_TOTAL));
-	printf ("SEND: %lf\n", m_statistics[i].m_sum.get (statistics::context::BYTES_OUT_TOTAL));
-	*/
-
-	mq_completed += m_statistics[i].m_worker.first.get (statistics::worker::MQ_COMPLETED);
-	bytes_in += m_statistics[i].m_sum.get (statistics::context::BYTES_IN_TOTAL);
-	bytes_out += m_statistics[i].m_sum.get (statistics::context::BYTES_OUT_TOTAL);
+	load = placement::measure (m_contexts[i], m_migrating);
+	printf ("ACTIVE: %0.2lf, CONNECTIONS: %d\n", static_cast<double> (load.active) / placement::SHARE_UNIT,
+		static_cast<int> (load.count));
       }
 
     printf ("------ summary ------\n");
-    printf ("STATUS               : %s (draining worker: %d)\n",
-	    m_status == status::STABLE ? "STABLE" : (m_status == status::DRAINING ? "DRAINING" : "EXPANDING"),
-	    m_scaling.draining_worker);
-    printf ("WORKER COUNT         : %d (min: %d, max: %d)\n", m_current_worker, m_min_worker, m_max_worker);
+    printf ("WORKER COUNT         : %d\n", m_max_worker);
     printf ("CORE USAGE           : %0.4lf / %d\n", core, m_max_worker);
-    printf ("CORE USAGE PER WORKER: %0.4lf\n", core / m_max_worker);
-    printf ("BYTES IN             : %lf\n", bytes_in);
-    printf ("BYTES OUT            : %lf\n\n", bytes_out);
-
-    printf ("MQ COMPLETED         : %0.4lf\n\n", mq_completed);
-
-    printf ("TASK REQUESTED       : %lf\n", m_task_statistics.requested.first);
-    printf ("TASK STARTED         : %lf\n", m_task_statistics.started.first);
-    printf ("TASK COMPLETED       : %lf\n", m_task_statistics.completed.first);
-    printf ("TASK QUEUE DEPTH     : %lf\n\n", m_task_statistics.depth.first / m_task_statistics.workers * 100);
+    printf ("CORE USAGE PER WORKER: %0.4lf\n\n", core / m_max_worker);
   }
 
   bool coordinator::eventfd_register (int fd)
@@ -953,21 +483,18 @@ namespace cubconn::connection
     if (!ctx)
       {
 	/* failed to allocate the resources */
+	css_prepare_shutdown_conn (item.conn);
 	css_free_conn (item.conn);
 
 	/* just ignore */
 	return true;
       }
 
-    std::tie (worker, std::ignore) = statistics_find_score_extremes ();
+    worker = placement::choose_worker (m_contexts, m_migrating);
 
-    assert (m_statistics[worker].m_contexts.find (id) == m_statistics[worker].m_contexts.end ());
+    assert (m_contexts[worker].find (id) == m_contexts[worker].end ());
 
-    m_statistics[worker].m_contexts.emplace (
-	    id,
-	    std::pair<statistics::metrics<statistics::context, double>, statistics::metrics<statistics::context>> { }
-    );
-    m_statistics[worker].m_client_num++;
+    m_contexts[worker].emplace (id, placement::activity { });
 
     request.type = connection::worker::message_type::NEW_CLIENT;
     request.ctx = ctx;
@@ -980,9 +507,6 @@ namespace cubconn::connection
 	assert_release (false);
       }
 
-    /* update score */
-    this->statistics_update_score (worker);
-
     return true;
   }
 
@@ -992,12 +516,10 @@ namespace cubconn::connection
 
     for (context *ctx : item.resource)
       {
-	m_statistics[ctx->m_worker].m_client_num--;
-
 	/* remove all stats with id as m_id */
 	for (i = 0; i < m_max_worker; i++)
 	  {
-	    m_statistics[i].m_contexts.erase (ctx->m_id);
+	    m_contexts[i].erase (ctx->m_id);
 	  }
 
 	/* release the conneciton */
@@ -1018,8 +540,8 @@ namespace cubconn::connection
     /* remove from in flight list */
     m_migrating.erase (item.id);
 
-    if (m_statistics[item.from].m_contexts.find (item.id) == m_statistics[item.from].m_contexts.end () &&
-	m_statistics[item.to].m_contexts.find (item.id) == m_statistics[item.to].m_contexts.end ())
+    if (m_contexts[item.from].find (item.id) == m_contexts[item.from].end () &&
+	m_contexts[item.to].find (item.id) == m_contexts[item.to].end ())
       {
 	/* this stats has already been cleard in return_to_pool routine */
 
@@ -1031,19 +553,17 @@ namespace cubconn::connection
 	goto not_transferred;
       }
 
-    assert (m_statistics[item.from].m_contexts.find (item.id) != m_statistics[item.from].m_contexts.end ());
+    assert (m_contexts[item.from].find (item.id) != m_contexts[item.from].end ());
 
-    m_statistics[item.from].m_contexts.erase (item.id);
-    m_statistics[item.from].m_client_num--;
-    m_statistics[item.to].m_client_num++;
+    m_contexts[item.from].erase (item.id);
 
     return true;
 
 not_transferred:
-    assert (m_statistics[item.to].m_contexts.find (item.id) != m_statistics[item.to].m_contexts.end ());
+    assert (m_contexts[item.to].find (item.id) != m_contexts[item.to].end ());
 
     /* revert */
-    m_statistics[item.to].m_contexts.erase (item.id);
+    m_contexts[item.to].erase (item.id);
 
     return true;
   }
@@ -1060,21 +580,20 @@ not_transferred:
     m_statistics[index].m_core = static_cast <double> (item.statistics.cpu_time_ns - m_statistics[index].m_last_cpu_time) /
 				 delta;
 
-    this->statistics_update_connection (delta, item.statistics.worker,
-					item.statistics.contexts);
+    for (auto &stats : item.statistics.contexts)
+      {
+	auto it = m_contexts[index].find (stats.first);
+
+	assert (it != m_contexts[index].end ());
+	if (it != m_contexts[index].end ())
+	  {
+	    placement::record_tick (it->second, stats.second.get (statistics::context::LAST_ACTIVE_NS),
+				    m_statistics[index].m_last_updated);
+	  }
+      }
 
     m_statistics[index].m_last_cpu_time = item.statistics.cpu_time_ns;
     m_statistics[index].m_last_updated = item.statistics.time_ns;
-
-    /* update score */
-    this->statistics_update_score (index);
-
-    /* hibernate */
-    if ((m_status == status::DRAINING && static_cast<int> (index) == m_scaling.draining_worker) &&
-	item.statistics.contexts.empty ())
-      {
-	this->scale_down_finish ();
-      }
 
     return true;
   }
@@ -1132,8 +651,6 @@ not_transferred:
     const char *name_table[] =
     {
       "SHOW STATS",
-      "SCALE UP",
-      "SCALE DOWN",
       "CLIENT MOVE",
       "OK",
       "NOK"
@@ -1158,14 +675,6 @@ not_transferred:
       case control_type::CLIENT_MOVE:
 	this->transfer_connection (rx.id, rx.from, rx.to);
 	tx.type = control_type::OK;
-	break;
-
-      case control_type::SCALE_UP:
-	tx.type = this->scale_up () ? control_type::OK : control_type::NOK;
-	break;
-
-      case control_type::SCALE_DOWN:
-	tx.type = this->scale_down () ? control_type::OK : control_type::NOK;
 	break;
 
       default:
@@ -1241,8 +750,6 @@ not_transferred:
 
     m_entry->get_error_context ().register_thread_local ();
 
-    m_status = status::STABLE;
-
     m_parent->lock_resource ();
   }
 
@@ -1317,10 +824,11 @@ not_transferred:
 	      {
 		if (events[i].data.fd == m_eventfd)
 		  {
+		    /* a failed read costs at most a spurious wake-up; stopping leaves new connections unassigned */
 		    if (!this->eventfd_clear (m_eventfd))
 		      {
-			er_log_conn (__FILE__, __LINE__, "connection::coordinator->run: eventfd_clear failed\n");
-			return false;
+			_er_log_debug (ARG_FILE_LINE, "connection coordinator: failed to read the eventfd: %s\n",
+				       strerror (errno));
 		      }
 		    this->handle_message_queue ();
 		  }
@@ -1346,8 +854,8 @@ not_transferred:
 
 		    if (!this->eventfd_clear (m_timerfd))
 		      {
-			er_log_conn (__FILE__, __LINE__, "connection::coordinator->eventfd_handler: eventfd_clear failed\n");
-			return false;
+			_er_log_debug (ARG_FILE_LINE, "connection coordinator: failed to read the timerfd: %s\n",
+				       strerror (errno));
 		      }
 		  }
 #if defined (ENABLE_CONTROLLER)

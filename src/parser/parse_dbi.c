@@ -299,6 +299,32 @@ pt_add_type_to_set (PARSER_CONTEXT * parser, const PT_NODE * typs, PT_NODE ** se
 
 		      found = true;
 		    }
+		  else if (typ == PT_TYPE_VARCHAR || typ == PT_TYPE_VARBIT)
+		    {
+		      /* one entry stands for every element of the type: keep the longest length, a length that is not
+		       * fixed (TP_FLOATING_PRECISION_VALUE) the longest. The set's element domain is made from it
+		       * (pt_coerce_range_expr_arguments ()), and the length of the first element fails to coerce a longer
+		       * one (CBRD-28566). An element with no data_type (SESSIONTIMEZONE (), a LIKE bound of a column, ...)
+		       * has no length, and the entry made from one has precision 0: both are not fixed, as precision 0 is
+		       * to the domain layer, or the next element's length narrows them */
+		      int typs_prec;
+
+		      typs_prec = (typs->data_type != NULL) ? typs->data_type->info.data_type.precision : 0;
+		      if (typs_prec == 0)
+			{
+			  typs_prec = TP_FLOATING_PRECISION_VALUE;
+			}
+		      if (s->info.data_type.precision == 0)
+			{
+			  s->info.data_type.precision = TP_FLOATING_PRECISION_VALUE;
+			}
+		      if (s->info.data_type.precision != TP_FLOATING_PRECISION_VALUE
+			  && (typs_prec == TP_FLOATING_PRECISION_VALUE || s->info.data_type.precision < typs_prec))
+			{
+			  s->info.data_type.precision = typs_prec;
+			}
+		      found = true;
+		    }
 		  else if (typ == PT_TYPE_NUMERIC)
 		    {
 		      if (s->info.data_type.precision < typs->data_type->info.data_type.precision
@@ -531,28 +557,28 @@ pt_sm_attribute_default_value_to_node (PARSER_CONTEXT * parser, const SM_ATTRIBU
       return NULL;
     }
 
-  if (default_value->default_expr.default_expr_type == DB_DEFAULT_NONE)
+  if (default_value->default_expr.default_expr_type != DB_DEFAULT_NONE)
     {
-      result = pt_dbval_to_value (parser, &default_value->value);
-      if (result == NULL)
-	{
-	  return NULL;
-	}
-    }
-  else
-    {
+      /* the type checking types the expression as what it makes (SYS_TIMESTAMP for a DATETIME attribute makes a
+       * TIMESTAMP), which the insert converts into the attribute's domain */
       result = pt_make_default_value_tree_from_default_expr (parser, &default_value->default_expr);
       if (!result)
 	{
 	  PT_INTERNAL_ERROR (parser, "allocate new node");
-	  return NULL;
 	}
+      return result;
+    }
+
+  result = pt_dbval_to_value (parser, &default_value->value);
+  if (result == NULL)
+    {
+      return NULL;
     }
 
   result->type_enum = pt_db_to_type_enum (sm_attr->type->id);
   if (result->data_type == NULL)
     {
-      /* the value carries no domain (enumeration, default expression, empty collection): take the attribute's */
+      /* the value carries no domain (enumeration, empty collection): take the attribute's */
       if (PT_IS_COLLECTION_TYPE (result->type_enum) && db_domain_set (sm_attr->domain) == NULL)
 	{
 	  /* a collection declared without element types has no domain to take */

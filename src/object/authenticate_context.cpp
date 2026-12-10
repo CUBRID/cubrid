@@ -35,13 +35,23 @@
 #include "object_primitive.h"
 #include "schema_manager.h" /* sm_find_class() */
 #include "schema_system_catalog_constants.h"
-#include "locator_cl.h" /* locator_create_heap_if_needed () */
+#include "schema_system_catalog_install.hpp" /* system_catalog_initializer */
+#include "schema_system_metadata_builder.hpp" /* system_metadata_builder::define_classes () */
 #include "trigger_manager.h" /* tr_invalidate_user_cache () */
 
 bool use_console_password = false; // If true, allows password input from the console
 
-// static functions
-static int au_add_method_check_authorization (void);
+/* DBA and PUBLIC must come first, in this order */
+const authenticate_context::system_user authenticate_context::system_users[] =
+{
+  {AU_DBA_USER_NAME, &authenticate_context::dba_user, true, &authenticate_context::init_dba_user},
+  {AU_PUBLIC_USER_NAME, &authenticate_context::public_user, true, &authenticate_context::init_public_user},
+  {
+    AU_INFORMATION_SCHEMA_USER_NAME, &authenticate_context::information_schema_user, false,
+    &authenticate_context::init_information_schema_user
+  },
+  {AU_CUB_SELECT_CATALOG_USER_NAME, &authenticate_context::cub_select_catalog_user, false, nullptr},
+};
 
 void
 authenticate_context::reset (void)
@@ -52,9 +62,10 @@ authenticate_context::reset (void)
   user_class = nullptr;
   password_class = nullptr;
   current_user = nullptr;
-  public_user = nullptr;
-  dba_user = nullptr;
-  information_schema_user = nullptr;
+  for (const system_user &sys : system_users)
+    {
+      this->*sys.user = nullptr;
+    }
   disable_auth_check = true;
   ignore_passwords = false;
 }
@@ -173,19 +184,8 @@ authenticate_context::start (void)
       root = mops->op;
       db_objlist_free (mops);
 
-      public_user = au_find_user (AU_PUBLIC_USER_NAME);
-      dba_user = au_find_user (AU_DBA_USER_NAME);
-      information_schema_user = au_find_user (AU_INFORMATION_SCHEMA_USER_NAME);
-      if (public_user == NULL || dba_user == NULL || information_schema_user == NULL)
-	{
-	  error = er_errid ();
-	  if (error != ER_LK_UNILATERALLY_ABORTED)
-	    {
-	      error = ER_AU_INCOMPLETE_AUTH;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-	    }
-	}
-      else
+      error = find_system_users ();
+      if (error == NO_ERROR)
 	{
 	  /*
 	   * If you try to start the authorization system and there is no user logged in,
@@ -219,6 +219,35 @@ authenticate_context::start (void)
 *       in global variables and the validation will ocurr the next time
 *       bo_restart is called.
 */
+
+/*
+ * encode_password () - the password in each form the server may store it in;
+ *   all empty for no password.
+ */
+static void
+encode_password (const char *password, char *des, char *sha1, char *sha2)
+{
+  if (password == NULL || strlen (password) == 0)
+    {
+      des[0] = sha1[0] = sha2[0] = '\0';
+    }
+  else
+    {
+      encrypt_password (password, 1, des);
+      encrypt_password_sha1 (password, 1, sha1);
+      encrypt_password_sha2_512 (password, sha2);
+    }
+}
+
+/*
+ * store_password () - keep the password only in its encrypted forms, so no
+ *   buffer holds it in plain text.
+ */
+void
+authenticate_context::store_password (const char *password)
+{
+  encode_password (password, user_password_des_oldstyle, user_password_sha1, user_password_sha2_512);
+}
 
 int
 authenticate_context::login (const char *name, const char *password, bool ignore_dba_privilege)
@@ -254,27 +283,37 @@ authenticate_context::login (const char *name, const char *password, bool ignore
 	  user_name[0] = '\0';
 	}
 
-      if (password == NULL || strlen (password) == 0)
-	{
-	  strcpy (user_password_des_oldstyle, "");
-	  strcpy (user_password_sha1, "");
-	  strcpy (user_password_sha2_512, "");
-	}
-      else
-	{
-	  /* store the password encrypted(DES and SHA1 both) so we don't have buffers lying around with the obvious
-	   * passwords in it. */
-	  encrypt_password (password, 1, user_password_des_oldstyle);
-	  encrypt_password_sha1 (password, 1, user_password_sha1);
-	  encrypt_password_sha2_512 (password, user_password_sha2_512);
-	}
+      store_password (password);
     }
   else
     {
-      /* Change users within an active database. */
+      /* Change users within an active database. Prove the new
+       * password to the server wherever perform_login () checks it (a DBA group
+       * member may switch without one), and keep its forms only once it holds. */
+      bool needs_password = !ignore_passwords && (!au_is_dba_group_member (current_user) || ignore_dba_privilege);
+
+#if defined (CS_MODE)
+      if (needs_password && name != NULL && name[0] != '\0')
+	{
+	  char des[AU_MAX_PASSWORD_BUF + 4], sha1[AU_MAX_PASSWORD_BUF + 4], sha2[AU_MAX_PASSWORD_BUF + 4];
+
+	  encode_password (password, des, sha1, sha2);
+	  error = au_prove_password (name, des, sha1, sha2);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+#endif /* CS_MODE */
+
       AU_SAVE_AND_DISABLE (save);
       error = perform_login (name, password, ignore_dba_privilege);
       AU_RESTORE (save);
+
+      if (error == NO_ERROR)
+	{
+	  store_password (password);
+	}
     }
   return (error);
 }
@@ -289,163 +328,39 @@ int
 authenticate_context::install (void)
 {
   MOP root_cls = NULL, user_cls = NULL, pass_cls = NULL, auth_cls = NULL;
-  SM_TEMPLATE *def;
-  AU_USER_CACHE *user_cache;
-  int exists, save, index;
+  int save;
 
   AU_SAVE_AND_DISABLE (save);
 
   /*
-   * create the system authorization objects, add attributes later since they
-   * have domain dependencies
+   * create and define the system authorization classes (db_root, _db_user, _db_password, _db_authorization),
+   * their owner is changed and the grants on them are made below once the users exist
    */
-  root_cls = db_create_class (AU_ROOT_CLASS_NAME);
-  user_cls = db_create_class (AU_USER_CLASS_NAME);
-  pass_cls = db_create_class (AU_PASSWORD_CLASS_NAME);
-  auth_cls = db_create_class (AU_AUTH_CLASS_NAME);
-
-  if (root_cls == NULL || user_cls == NULL || pass_cls == NULL || auth_cls == NULL)
-    {
-      goto exit_on_error;
-    }
-
-  sm_mark_system_class (root_cls, 1);
-  sm_mark_system_class (user_cls, 1);
-  sm_mark_system_class (pass_cls, 1);
-  sm_mark_system_class (auth_cls, 1);
-
-  /*
-   * db_root
-   */
-
-  /*
-   * Authorization root, might not need this if we restrict the generation of
-   * user and  group objects but could be useful in other ways.
-   */
-  def = smt_edit_class_mop (root_cls, AU_ALTER);
-  if (def == NULL)
-    {
-      goto exit_on_error;
-    }
-  smt_add_attribute (def, "charset", "integer", NULL);
-  smt_add_attribute (def, "lang", "string", NULL);
-  smt_add_attribute (def, "timezone_checksum", "string", NULL);
-
-
-  /* need signatures for these ! */
-  smt_add_class_method (def, "add_user", "au_add_user_method");
-  smt_add_class_method (def, "drop_user", "au_drop_user_method");
-
-  smt_add_class_method (def, "find_user", "au_find_user_method");
-  smt_assign_argument_domain (def, "find_user", true, NULL, 0, "string", (DB_DOMAIN *) 0);
-
-  smt_add_class_method (def, "print_authorizations", "au_describe_root_method");
-  smt_add_class_method (def, "info", "au_info_method");
-  smt_add_class_method (def, "change_owner", "au_change_owner_method");
-  smt_add_class_method (def, "change_trigger_owner", "au_change_trigger_owner_method");
-  smt_add_class_method (def, "get_owner", "au_get_owner_method");
-  smt_add_class_method (def, "change_sp_owner", "au_change_sp_owner_method");
-
-  if (sm_update_class (def, NULL) != NO_ERROR || locator_create_heap_if_needed (root_cls, false) == NULL)
-    {
-      goto exit_on_error;
-    }
-
-  /*
-   * _db_user
-   */
-
-  def = smt_edit_class_mop (user_cls, AU_ALTER);
-  if (def == NULL)
-    {
-      goto exit_on_error;
-    }
-  /* If the attribute configuration is changed, the CATCLS_USER_ATTR_IDX_NAME also be changed.
-   *   - CATCLS_USER_ATTR_IDX_NAME is defined in the cubload::server_class_installer::locate_class () function.
-   */
-  smt_add_attribute (def, "name", "varchar(32)", (DB_DOMAIN *) 0); /* DB_MAX_USER_LENGTH */
-  smt_add_attribute (def, "id", "integer", (DB_DOMAIN *) 0);
-  smt_add_attribute (def, "password", AU_PASSWORD_CLASS_NAME, (DB_DOMAIN *) 0);
-  smt_add_attribute (def, "direct_groups", "set of (_db_user)", (DB_DOMAIN *) 0);
-  smt_add_attribute (def, "groups", "set of (_db_user)", (DB_DOMAIN *) 0);
-  smt_add_attribute (def, "authorization", AU_AUTH_CLASS_NAME, (DB_DOMAIN *) 0);
-  smt_add_attribute (def, AU_USER_ATTR_IS_LOGINABLE, "integer", NULL);
-  smt_add_attribute (def, AU_USER_ATTR_IS_SYSTEM_CREATED, "integer", NULL);
-  smt_add_attribute (def, "comment", "varchar(1024)", NULL);
-  smt_add_attribute (def, "created_time", "datetime", NULL);
-  smt_add_attribute (def, "updated_time", "datetime", NULL);
-  /* need signatures for these */
-  smt_add_method (def, "set_password", "au_set_password_method");
-  smt_add_method (def, "set_password_encoded", "au_set_password_encoded_method");
-  smt_add_method (def, "set_password_encoded_sha1", "au_set_password_encoded_sha1_method");
-  smt_add_method (def, "add_member", "au_add_member_method");
-  smt_add_method (def, "drop_member", "au_drop_member_method");
-  smt_add_method (def, "print_authorizations", "au_describe_user_method");
-  smt_add_class_method (def, "add_user", "au_add_user_method");
-  smt_add_class_method (def, "drop_user", "au_drop_user_method");
-
-  smt_add_class_method (def, "find_user", "au_find_user_method");
-  smt_assign_argument_domain (def, "find_user", true, NULL, 0, "string", (DB_DOMAIN *) 0);
-  smt_add_class_method (def, "login", "au_login_method");
-
-  if (sm_update_class (def, NULL) != NO_ERROR || locator_create_heap_if_needed (user_cls, false) == NULL)
-    {
-      goto exit_on_error;
-    }
-
-  /* Add Unique Index */
   {
-    const char *names[] = { "name", NULL };
+    namespace initializer = cubschema::system_catalog_initializer;
 
-    if (db_add_constraint (user_cls, DB_CONSTRAINT_UNIQUE, NULL, names, 0) != NO_ERROR)
+    const std::vector<cubschema::system_metadata_definition> class_defs =
+    {
+      initializer::get_root (),
+      initializer::get_user (),
+      initializer::get_password (),
+      initializer::get_authorization ()
+    };
+    std::vector<MOP> class_mops;
+
+    int error = cubschema::system_metadata_builder::define_classes (class_defs, class_mops);
+
+    /* keep the classes created so far, so that exit_on_error drops them */
+    root_cls = class_mops[0];
+    user_cls = class_mops[1];
+    pass_cls = class_mops[2];
+    auth_cls = class_mops[3];
+
+    if (error != NO_ERROR)
       {
 	goto exit_on_error;
       }
   }
-
-  /*
-   * _db_password
-   */
-
-  def = smt_edit_class_mop (pass_cls, AU_ALTER);
-  if (def == NULL)
-    {
-      goto exit_on_error;
-    }
-  smt_add_attribute (def, "password", "string", (DB_DOMAIN *) 0);
-  smt_add_attribute (def, "created_time", "datetime", NULL);
-  smt_add_attribute (def, "updated_time", "datetime", NULL);
-  /* not yet implemented */
-  smt_add_attribute (def, "expire_time", "datetime", NULL);
-
-  if (sm_update_class (def, NULL) != NO_ERROR || locator_create_heap_if_needed (pass_cls, false) == NULL)
-    {
-      goto exit_on_error;
-    }
-
-  /*
-   * _db_authorization
-   */
-
-  /*
-   * Authorization object, the grant set could go directly in the user object
-   * but it might be better to keep it separate in order to use the special
-   * read-once lock for the authorization object only.
-   */
-
-  def = smt_edit_class_mop (auth_cls, AU_ALTER);
-  if (def == NULL)
-    {
-      goto exit_on_error;
-    }
-  smt_add_attribute (def, "owner", AU_USER_CLASS_NAME, (DB_DOMAIN *) 0);
-  smt_add_attribute (def, "grants", "sequence", (DB_DOMAIN *) 0);
-
-  if (sm_update_class (def, NULL) != NO_ERROR || locator_create_heap_if_needed (auth_cls, false) == NULL)
-    {
-      goto exit_on_error;
-    }
-
 
   /* Create the single authorization root object */
   root = obj_create (root_cls);
@@ -454,71 +369,19 @@ authenticate_context::install (void)
       goto exit_on_error;
     }
 
-  /* create the DBA user and assign ownership of the system classes */
-  dba_user = au_add_user (AU_DBA_USER_NAME, &exists);
-  if (dba_user == NULL)
+  if (create_system_users (root_cls, user_cls, pass_cls, auth_cls) != NO_ERROR)
     {
       goto exit_on_error;
     }
-
-  /* establish the DBA as the current user */
-  user_cache = caches.find_user_cache_by_mop (dba_user);
-  if (user_cache == NULL)
-    {
-      user_cache = caches.make_user_cache (AU_DBA_USER_NAME, dba_user, false);
-    }
-
-  if (caches.get_user_cache_index (user_cache, &index) != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
-
-  current_user = dba_user;
-  Au_cache.set_cache_index (index);
-
-  set_user (dba_user);
-
-  au_change_class_owner_including_partitions (root_cls, current_user);
-  au_change_class_owner_including_partitions (user_cls, current_user);
-  au_change_class_owner_including_partitions (pass_cls, current_user);
-  au_change_class_owner_including_partitions (auth_cls, current_user);
-
-  if (create_public_user (root_cls) != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
-
-  if (create_information_schema_user (root_cls, user_cls, auth_cls) != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
-
-  if (set_system_users_as_created () != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
-
-  au_add_method_check_authorization ();
 
   AU_RESTORE (save);
 
   return NO_ERROR;
 
 exit_on_error:
-  if (public_user != NULL)
+  for (const system_user &sys : system_users)
     {
-      au_drop_user (public_user);
-      public_user = NULL;
-    }
-  if (dba_user != NULL)
-    {
-      au_drop_user (dba_user);
-      dba_user = NULL;
-    }
-  if (information_schema_user != NULL)
-    {
-      au_drop_user (information_schema_user);
-      information_schema_user = NULL;
+      this->*sys.user = NULL;
     }
   if (root != NULL)
     {
@@ -579,16 +442,15 @@ authenticate_context::perform_login (const char *name, const char *password, boo
     }
   else
     {
-      public_user = au_find_user (AU_PUBLIC_USER_NAME);
-      dba_user = au_find_user (AU_DBA_USER_NAME);
-      information_schema_user = au_find_user (AU_INFORMATION_SCHEMA_USER_NAME);
-      if (public_user == NULL || dba_user == NULL || information_schema_user == NULL)
+      // start () fills these before any login
+      for (const system_user &sys : system_users)
 	{
-	  error = er_errid ();
-	  if (error != ER_LK_UNILATERALLY_ABORTED)
+	  assert (this->*sys.user != NULL);
+	  if (this->*sys.user == NULL)
 	    {
 	      error = ER_AU_INCOMPLETE_AUTH;
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	      return error;
 	    }
 	}
       user = au_find_user (dbuser);
@@ -800,6 +662,16 @@ authenticate_context::disable_passwords (void)
 }
 
 /*
+ * enable_passwords - check passwords again after disable_passwords ()
+ *    return: none
+ */
+void
+authenticate_context::enable_passwords (void)
+{
+  ignore_passwords = 0;
+}
+
+/*
  * au_check_user - This is used to check for a currently valid user for some
  *                 operations that are not strictly based on
  *                 any particular class.
@@ -976,63 +848,39 @@ authenticate_context::pop_user (void)
 }
 
 int
-authenticate_context::create_public_user (MOP root_cls)
-{
-  int exists = 0;
-
-  public_user = au_add_user (AU_PUBLIC_USER_NAME, &exists);
-  assert (exists == 0);
-  if (public_user == NULL)
-    {
-      return ER_FAILED;
-    }
-
-  /*
-   * grant browser access to the authorization objects
-   * note that the password class cannot be read by anyone except the DBA
-   */
-  au_grant (DB_OBJECT_CLASS, public_user, root_cls, (DB_AUTH) (AU_SELECT | AU_EXECUTE), false);
-
-  return NO_ERROR;
-}
-
-int
-authenticate_context::create_information_schema_user (MOP root_cls, MOP user_cls, MOP auth_cls)
-{
-  int exists = 0;
-
-  information_schema_user = au_add_user (AU_INFORMATION_SCHEMA_USER_NAME, &exists);
-  assert (exists == 0);
-  if (information_schema_user == NULL)
-    {
-      return ER_FAILED;
-    }
-
-  /*
-   * grant browser access to the authorization objects
-   * note that the password class cannot be read by anyone except the DBA
-   */
-  au_grant (DB_OBJECT_CLASS, information_schema_user, root_cls, AU_SELECT, false);
-  au_grant (DB_OBJECT_CLASS, information_schema_user, user_cls, AU_SELECT, false);
-  au_grant (DB_OBJECT_CLASS, information_schema_user, auth_cls, AU_SELECT, false);
-
-  if (set_loginable (information_schema_user, false) != NO_ERROR)
-    {
-      return ER_FAILED;
-    }
-
-  return NO_ERROR;
-}
-
-int
-authenticate_context::set_system_users_as_created (void)
+authenticate_context::create_system_users (MOP root_cls, MOP user_cls, MOP pass_cls, MOP auth_cls)
 {
   DB_VALUE value;
-  int error = NO_ERROR;
+  int error;
 
   db_make_int (&value, true);
-  for (MOP user : get_system_users ())
+
+  for (const system_user &sys : system_users)
     {
+      MOP &user = this->*sys.user;
+      int exists = 0;
+
+      user = au_add_user (sys.name, &exists);
+      assert (exists == 0);
+      if (user == NULL)
+	{
+	  return ER_FAILED;
+	}
+
+      if (sys.init != nullptr)
+	{
+	  error = (this->*sys.init) (root_cls, user_cls, pass_cls, auth_cls);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+
+      if (!sys.is_loginable && set_loginable (user, false) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+
       error = obj_set (user, AU_USER_ATTR_IS_SYSTEM_CREATED, &value);
       if (error != NO_ERROR)
 	{
@@ -1043,6 +891,100 @@ authenticate_context::set_system_users_as_created (void)
   return NO_ERROR;
 }
 
+int
+authenticate_context::init_dba_user (MOP root_cls, MOP user_cls, MOP pass_cls, MOP auth_cls)
+{
+  AU_USER_CACHE *user_cache;
+  int index;
+
+  /* establish the DBA as the current user */
+  user_cache = caches.find_user_cache_by_mop (dba_user);
+  if (user_cache == NULL)
+    {
+      user_cache = caches.make_user_cache (AU_DBA_USER_NAME, dba_user, false);
+    }
+
+  if (caches.get_user_cache_index (user_cache, &index) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  current_user = dba_user;
+  Au_cache.set_cache_index (index);
+
+  set_user (dba_user);
+
+  au_change_class_owner_including_partitions (root_cls, current_user);
+  au_change_class_owner_including_partitions (user_cls, current_user);
+  au_change_class_owner_including_partitions (pass_cls, current_user);
+  au_change_class_owner_including_partitions (auth_cls, current_user);
+
+  return NO_ERROR;
+}
+
+int
+authenticate_context::init_public_user (MOP root_cls, MOP, MOP, MOP)
+{
+  /*
+   * grant browser access to the authorization objects
+   * note that the password class cannot be read by anyone except the DBA
+   */
+  au_grant (DB_OBJECT_CLASS, public_user, root_cls, (DB_AUTH) (AU_SELECT | AU_EXECUTE), false);
+
+  return NO_ERROR;
+}
+
+int
+authenticate_context::init_information_schema_user (MOP root_cls, MOP user_cls, MOP, MOP auth_cls)
+{
+  /*
+   * grant browser access to the authorization objects
+   * note that the password class cannot be read by anyone except the DBA
+   */
+  au_grant (DB_OBJECT_CLASS, information_schema_user, root_cls, AU_SELECT, false);
+  au_grant (DB_OBJECT_CLASS, information_schema_user, user_cls, AU_SELECT, false);
+  au_grant (DB_OBJECT_CLASS, information_schema_user, auth_cls, AU_SELECT, false);
+
+  return NO_ERROR;
+}
+
+int
+authenticate_context::find_system_users (void)
+{
+  int error;
+
+  for (const system_user &sys : system_users)
+    {
+      this->*sys.user = au_find_user (sys.name);
+      if (this->*sys.user == NULL)
+	{
+	  error = er_errid ();
+	  if (error != ER_LK_UNILATERALLY_ABORTED)
+	    {
+	      error = ER_AU_INCOMPLETE_AUTH;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	    }
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+bool
+authenticate_context::is_nologin_system_user (MOP user)
+{
+  for (const system_user &sys : system_users)
+    {
+      if (!sys.is_loginable && ws_is_same_object (user, this->*sys.user))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
 bool
 authenticate_context::is_system_user (MOP user)
 {
@@ -1051,9 +993,9 @@ authenticate_context::is_system_user (MOP user)
       return false;
     }
 
-  for (MOP sys_user : get_system_users ())
+  for (const system_user &sys : system_users)
     {
-      if (ws_is_same_object (user, sys_user))
+      if (ws_is_same_object (user, this->*sys.user))
 	{
 	  return true;
 	}
@@ -1083,47 +1025,4 @@ int authenticate_context::is_loginable_user (MOP user)
     }
 
   return false;
-}
-
-//
-// STATIC FUNCTIONS
-//
-
-/*
- * au_add_method_check_authorization -
- *    return: error code
- */
-static int
-au_add_method_check_authorization (void)
-{
-  MOP auth;
-  SM_TEMPLATE *def;
-  int save;
-
-  AU_SAVE_AND_DISABLE (save);
-
-  auth = db_find_class (AU_AUTH_CLASS_NAME);
-  if (auth == NULL)
-    {
-      goto exit_on_error;
-    }
-
-  def = smt_edit_class_mop (auth, AU_ALTER);
-  if (def == NULL)
-    {
-      goto exit_on_error;
-    }
-
-  smt_add_class_method (def, "check_authorization", "au_check_authorization_method");
-  smt_assign_argument_domain (def, "check_authorization", true, NULL, 0, "integer", (DB_DOMAIN *) 0);
-  smt_assign_argument_domain (def, "check_authorization", true, NULL, 1, "varchar(255)", (DB_DOMAIN *) 0);
-  smt_assign_argument_domain (def, "check_authorization", true, NULL, 2, "integer", (DB_DOMAIN *) 0);
-  sm_update_class (def, NULL);
-
-  AU_RESTORE (save);
-  return NO_ERROR;
-
-exit_on_error:
-  AU_RESTORE (save);
-  return ER_FAILED;
 }

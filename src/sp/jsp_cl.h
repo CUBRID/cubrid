@@ -41,8 +41,21 @@
 #include "sp_constants.hpp"
 #include "pl_signature.hpp"
 
+/*
+ * Lines before a PL/CSQL block in the procedure of a block trigger.
+ * The compiler subtracts it, so a line of an error is a line of the block.
+ */
+#define JSP_TRIGGER_BLOCK_LINE_OFFSET 2
+
+namespace cubpl
+{
+  struct plcsql_correlation_use;
+}
+
 extern int jsp_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int jsp_create_system_generated_procedure (const char *create_sql);
+extern int jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_name, const char **names,
+				    int n_names, std::vector < cubpl::plcsql_correlation_use > &uses);
 extern int jsp_drop_system_generated_procedure (const char *name);
 extern int jsp_alter_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int alter_stored_procedure_code (PARSER_CONTEXT * parser, MOP sp_mop, const char *name, const char *owner_str,
@@ -51,6 +64,7 @@ extern int jsp_drop_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * stateme
 extern int jsp_call_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 extern int jsp_check_return_type_supported (DB_TYPE type);
+extern int jsp_check_out_args_of_call (PARSER_CONTEXT * parser, PT_NODE * node);
 
 extern int jsp_make_pl_signature (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * subquery_as_attr_list,
 				  cubpl::pl_signature & signature);
@@ -64,6 +78,9 @@ extern int jsp_get_return_type (const char *name);
 extern int jsp_get_sp_type (const char *name);
 extern bool jsp_is_sp_parallel_eligible (const char *name);
 extern bool jsp_is_sp_deterministic (PARSER_CONTEXT * parser, PT_NODE * node);
+struct sp_arg_info;
+extern bool jsp_get_call_params (PARSER_CONTEXT * parser, PT_NODE * node, DB_TYPE & return_type,
+				 std::vector < sp_arg_info > &params);
 extern MOP jsp_find_stored_procedure (const char *name, DB_AUTH purpose);
 extern MOP jsp_find_stored_procedure_code (const char *name);
 extern int jsp_find_sp_of_another_owner (const char *name, MOP * return_mop);

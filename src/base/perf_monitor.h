@@ -224,6 +224,7 @@ typedef enum
   PERF_PAGE_LOG,		/* NONE - log page (unused) */
   PERF_PAGE_DROPPED_FILES,	/* Dropped files page.  */
   PERF_PAGE_VACUUM_DATA,	/* Vacuum data */
+  PERF_PAGE_OOS,		/* oos page */
   PERF_PAGE_BTREE_ROOT,		/* b+tree root index page */
   PERF_PAGE_BTREE_OVF,		/* b+tree overflow index page */
   PERF_PAGE_BTREE_LEAF,		/* b+tree leaf index page */
@@ -288,6 +289,7 @@ typedef enum
   PSTAT_PB_NUM_IOREADS,
   PSTAT_PB_NUM_IOWRITES,
   PSTAT_PB_NUM_FLUSHED,
+  PSTAT_PB_NUM_READ_AHEAD,
   /* peeked stats */
   PSTAT_PB_PRIVATE_QUOTA,
   PSTAT_PB_PRIVATE_COUNT,
@@ -381,6 +383,9 @@ typedef enum
 
   /* Execution statistics for network communication */
   PSTAT_NET_NUM_REQUESTS,
+  PSTAT_NET_NUM_EAGER_RECEIVE_REQUESTS,
+  PSTAT_NET_NUM_EAGER_RECEIVE_TIMEOUTS,
+  PSTAT_NET_NUM_EAGER_RECEIVE_BUDGET_STOPS,
 
   /* flush control stat */
   PSTAT_FC_NUM_PAGES,
@@ -840,6 +845,7 @@ extern void perfmon_get_current_times (time_t * cpu_usr_time, time_t * cpu_sys_t
 extern int perfmon_calc_diff_stats (UINT64 * stats_diff, UINT64 * new_stats, UINT64 * old_stats, bool need_pgbuf_stat);
 extern int perfmon_calc_diff_stats_for_trace (UINT64 * stats_diff, UINT64 * new_stats, UINT64 * old_stats);
 extern int perfmon_initialize (int num_trans);
+extern int perfmon_expand_tran_stats (int num_trans);
 extern void perfmon_finalize (void);
 extern int perfmon_get_number_of_statistic_values (void);
 extern UINT64 *perfmon_allocate_values (void);

@@ -526,16 +526,8 @@ dbt_add_foreign_key (DB_CTMPL * def, const char *constraint_name, const char **a
 {
   int error = NO_ERROR;
   char *name;
-  SM_FOREIGN_KEY_INFO fk_info;
 
   name = sm_produce_constraint_name_tmpl (def, DB_CONSTRAINT_FOREIGN_KEY, attnames, NULL, constraint_name);
-
-  fk_info.ref_class = ref_class;
-  fk_info.ref_attrs = ref_attrs;
-  fk_info.delete_action = (SM_FOREIGN_KEY_ACTION) del_action;
-  fk_info.update_action = (SM_FOREIGN_KEY_ACTION) upd_action;
-  fk_info.is_dropped = false;
-  fk_info.ref_match_option = (SM_FOREIGN_KEY_MATCH_OPTION) SM_FK_MATCH_NONE;
 
   if (name == NULL)
     {
@@ -544,8 +536,8 @@ dbt_add_foreign_key (DB_CTMPL * def, const char *constraint_name, const char **a
     }
   else
     {
-      error = smt_add_constraint (def, DB_CONSTRAINT_FOREIGN_KEY, name, attnames, NULL, NULL, 0, &fk_info, NULL, NULL,
-				  comment, SM_NORMAL_INDEX);
+      error = smt_add_foreign_key (def, name, attnames, ref_class, ref_attrs, (SM_FOREIGN_KEY_ACTION) del_action,
+				   (SM_FOREIGN_KEY_ACTION) upd_action, comment);
       free_and_init (name);
     }
 
@@ -687,6 +679,8 @@ dbt_drop_attribute (DB_CTMPL * def, const char *name)
 
       AU_SAVE_AND_DISABLE (au_save);
 
+      /* before the delete takes the row's X lock, as in do_drop_serial () */
+      (void) serial_decache (&serial_obj_id);
       error = obj_delete (auto_increment_obj);
 
       AU_RESTORE (au_save);

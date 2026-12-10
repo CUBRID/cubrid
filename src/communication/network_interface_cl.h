@@ -69,6 +69,7 @@ struct bo_restart_arg;
 struct compile_context;
 struct xasl_node_header;
 struct xasl_stream;
+struct xasl_stmt_info;
 
 /* killtran supporting structures and functions */
 typedef struct one_tran_info ONE_TRAN_INFO;
@@ -92,13 +93,73 @@ struct trans_info
   ONE_TRAN_INFO tran[1];	/* really [num_trans] */
 };
 
+/* tranlist --global: distributed (2PC) transaction information */
+typedef struct global_tran_branch GLOBAL_TRAN_BRANCH;
+struct global_tran_branch
+{				/* a transaction in 2PC on the server that the server does not coordinate */
+  int tran_index;
+  TRAN_STATE state;
+  int local_gtrid;		/* the server's own global transaction id of the branch */
+  bool loose_end;		/* no client is attached */
+  bool restored;		/* restored in doubt by a restart */
+  int process_id;
+  int format_id;		/* XID format id; meaningful only if gtrid is not empty */
+  INT64 prepare_time;		/* msec; when it prepared, or was restored, in this server run; 0 if unknown */
+  char *gtrid;			/* XID gtrid */
+  char *bqual;			/* XID bqual */
+  char *db_user;
+  char *host_name;
+  char *program_name;
+};
+
+typedef struct global_tran_coord GLOBAL_TRAN_COORD;
+struct global_tran_coord
+{				/* a participant of a transaction that the server coordinates, during its 2PC */
+  int tran_index;
+  TRAN_STATE state;
+  int gtrid;
+  int bqual;
+  char *conn_url;
+  char *user_name;
+};
+
+typedef struct global_tran_pending GLOBAL_TRAN_PENDING;
+struct global_tran_pending
+{				/* a decision the server has not delivered to a participant yet */
+  int gtrid;
+  int bqual;
+  char decision;		/* 'C' commit, 'A' abort */
+  bool in_flight;		/* being delivered right now */
+  int fail_count;
+  int last_error;
+  INT64 queued_time;		/* msec */
+  INT64 last_try_time;		/* msec; 0 if no delivery failed yet */
+  char *conn_url;
+  char *user_name;
+  char *last_error_msg;
+};
+
+typedef struct global_tran_info GLOBAL_TRAN_INFO;
+struct global_tran_info
+{
+  INT64 server_time;		/* msec */
+  int num_branches;
+  GLOBAL_TRAN_BRANCH *branches;
+  int num_coords;
+  GLOBAL_TRAN_COORD *coords;
+  int num_pending;
+  GLOBAL_TRAN_PENDING *pending;
+  char *buffer;			/* the reply the strings above point into */
+};
+
 extern int locator_fetch (OID * oidp, int chn, LOCK lock, LC_FETCH_VERSION_TYPE fetch_type, OID * class_oid,
 			  int class_chn, int prefetch, LC_COPYAREA ** fetch_copyarea);
 extern int locator_get_class (OID * class_oid, int class_chn, const OID * oid, LOCK lock, int prefetching,
 			      LC_COPYAREA ** fetch_copyarea);
 extern int locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_version_type,
 			      OID * class_oidp, int *nobjects, int *nfetched, OID * last_oidp,
-			      LC_COPYAREA ** fetch_copyarea, int request_pages, int nsplit_process, int nselection_key);
+			      LC_COPYAREA ** fetch_copyarea, int request_pages, int nsplit_process, int nselection_key,
+			      int read_ahead_sectors);
 extern int locator_does_exist (OID * oidp, int chn, LOCK lock, OID * class_oid, int class_chn, int need_fetching,
 			       int prefetch, LC_COPYAREA ** fetch_copyarea, LC_FETCH_VERSION_TYPE fetch_version_type);
 extern int locator_notify_isolation_incons (LC_COPYAREA ** synch_copyarea);
@@ -290,6 +351,7 @@ extern int qmgr_drop_all_query_plans (void);
 extern int qmgr_bind_variant (const BIND_VARIANT_REQUEST * req, BIND_VARIANT_REPLY * reply);
 extern int qmgr_drop_query_plans_by_sha1 (const char *sha1);
 extern int qmgr_drop_query_clones (const char *sha1);
+extern int qmgr_get_xasl_stmt_info (const XASL_ID * xasl_id, struct xasl_stmt_info *stmt_info, bool * found);
 extern void qmgr_dump_query_plans (FILE * outfp);
 extern void qmgr_dump_query_cache (FILE * outfp);
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -314,10 +376,13 @@ extern void thread_dump_cs_stat (FILE * outfp);
 extern int logtb_get_pack_tran_table (char **buffer_p, int *size_p, bool include_query_exec_info);
 extern void logtb_free_trans_info (TRANS_INFO * info);
 extern TRANS_INFO *logtb_get_trans_info (bool include_query_exec_info);
+extern GLOBAL_TRAN_INFO *logtb_get_global_tran_info (void);
+extern void logtb_free_global_tran_info (GLOBAL_TRAN_INFO * info);
 extern void logtb_dump_trantable (FILE * outfp);
 
 extern int btree_get_statistics (BTID * btid, BTREE_STATS * stat_info);
 extern int btree_get_index_key_type (BTID btid, TP_DOMAIN ** key_type_p);
+extern int btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key);
 extern int db_local_transaction_id (DB_VALUE * trid);
 extern int qp_get_server_info (PARSER_CONTEXT * parser, int server_info_bits);
 extern int locator_redistribute_partition_data (OID * class_oid, int no_oids, OID * oid_list);
@@ -349,7 +414,7 @@ extern int es_posix_copy_file (const char *src_path, const char *metaname, char 
 extern int es_posix_rename_file (const char *src_path, const char *metaname, char *new_path);
 extern off_t es_posix_get_file_size (const char *path);
 
-extern int locator_upgrade_instances_domain (OID * class_oid, int attribute_id);
+extern int locator_upgrade_instances_domain (OID * class_oid, int attribute_id, bool check_only);
 extern int boot_get_server_locales (LANG_COLL_COMPAT ** server_collations, LANG_LOCALE_COMPAT ** server_locales,
 				    int *server_coll_cnt, int *server_locales_cnt);
 extern int boot_get_server_timezone_checksum (char *timezone_checksum);
@@ -371,6 +436,10 @@ extern int csession_get_prepared_statement (const char *name, XASL_ID * xasl_id,
 extern int csession_delete_prepared_statement (const char *name);
 
 extern int clogin_user (const char *username);
+extern int cau_challenge (const char *user_name, int *scheme, char *nonce, int nonce_size, INT64 * issued_at, char *tag,
+			  int tag_size, char *salt, int salt_size, char *stored_name, int stored_name_size);
+extern int cau_response (const char *user_name, const char *nonce, INT64 issued_at, const char *tag,
+			 const char *answer);
 
 extern int csession_set_session_variables (DB_VALUE * variables, const int count);
 extern int csession_get_variable (DB_VALUE * name, DB_VALUE * value);
@@ -378,6 +447,8 @@ extern int csession_drop_session_variables (DB_VALUE * variables, const int coun
 
 extern int cvacuum (void);
 extern int log_get_mvcc_snapshot (void);
+extern int log_export_mvcc_snapshot (int *tran_index, int *trid);
+extern int log_import_mvcc_snapshot (int tran_index, int trid);
 extern int tran_lock_rep_read (LOCK lock_rr_tran);
 
 extern int chksum_insert_repl_log_and_demote_table_lock (REPL_INFO * repl_info, const OID * class_oidp);
@@ -419,7 +490,7 @@ extern int mmon_disable_force ();
 
 /* tdes */
 extern void tdes_set_query_start_info (char *sql_user_text);
-extern void tdes_reset_query_start_info (PT_NODE * node);
+extern void tdes_reset_query_start_info (void);
 
 /* lob dir */
 extern int lob_create_dir (HFID * hfid, int *attrid_arr, int attrid_arr_length);

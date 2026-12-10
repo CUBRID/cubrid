@@ -56,14 +56,12 @@ namespace cubconn::connection
       {
 	READY,
 	RUNNING,
-	HIBERNATING,
 	TERMINATING
       };
 
       enum class timer_type : uint32_t
       {
 	NA,
-	HIBERNATE,
 	STATISTICS,
 	QUEUE,
 	HA,
@@ -110,9 +108,6 @@ namespace cubconn::connection
 	/* WORKER */
 
 	START,
-
-	HIBERNATE, /* lazy queue */
-	AWAKEN, /* lazy queue */
 
 	SHUTDOWN,
 
@@ -202,6 +197,10 @@ namespace cubconn::connection
 				       std::function<void ()> &&deleter, int wait_time,
 				       bool may_wait_for_room = false);
 
+      static bool eager_poll_and_receive (css_conn_entry &conn, cubthread::entry *entry, int window_ms, int &count_out,
+					  context *&ctx_out);
+      static void eager_finish (context *ctx);
+
       /* used for control from other threads; nothing else wakes the worker for the message */
       bool enqueue_and_notify (queue_type type, message &&item, std::function<void ()> func = nullptr,
 			       int wait_time = 0 /* no wait */);
@@ -274,6 +273,8 @@ namespace cubconn::connection
       void push_task_into_worker_pool (context *ctx);
       void purge_stale_contexts ();
       void wakeup_blocked_worker (std::shared_ptr<message_blocker> handle);
+      bool register_connection (const message &item, int flags);
+      void close_failed_takeover (context *ctx);
 
       /* --------------------------------------------------------------------------- */
       /* close connection							     */
@@ -281,6 +282,7 @@ namespace cubconn::connection
       bool requires_client_info (context *ctx);
       bool is_registering_client (context *ctx);
 
+      bool must_defer_close_for_eager_receiver (context *ctx);
       bool has_remaining_tasks (context *ctx);
 
       std::pair<int, int> start_connection_close (context *ctx);
@@ -290,11 +292,9 @@ namespace cubconn::connection
       bool handle_connection_close (context *ctx, bool is_retry = false, std::shared_ptr<message_blocker> handle = nullptr);
 
       /* --------------------------------------------------------------------------- */
-      /* statistics and hibernation						     */
+      /* statistics								     */
       /* --------------------------------------------------------------------------- */
       bool statistics_metrics_to_coordinator ();
-
-      bool hibernate_check ();
 
       /* --------------------------------------------------------------------------- */
       /* HA									     */
@@ -310,7 +310,6 @@ namespace cubconn::connection
       bool eventfd_settimer (int fd, uint64_t sec, uint64_t nsec);
       bool eventfd_settimer (int fd, timer_latency latency);
 
-      bool eventfd_starttimer ();
       bool eventfd_stoptimer ();
       bool eventfd_addtimer (timer_type type, timer_latency latency, std::function<bool ()> handle);
       bool eventfd_removetimer (timer_type type);
@@ -323,20 +322,18 @@ namespace cubconn::connection
       bool validate_message_generation (const message &item, context *ctx) const;
       bool forward_message_to_successor (queue_type type, message &item, context *ctx);
 
-      bool handle_message_queue_release_packet (message &item);
+      void handle_message_queue_release_packet (message &item);
 
-      bool handle_message_queue_new_client (message &item);
-      bool handle_message_queue_handoff_client (message &item);
-      bool handle_message_queue_takeover_client (message &item);
-      bool handle_message_queue_shutdown_client (message &item);
+      void handle_message_queue_new_client (message &item);
+      void handle_message_queue_handoff_client (message &item);
+      void handle_message_queue_takeover_client (message &item);
+      void handle_message_queue_shutdown_client (message &item);
 
-      bool handle_message_queue_start (message &item);
-      bool handle_message_queue_hibernate (message &item);
-      bool handle_message_queue_awaken (message &item);
-      bool handle_message_queue_shutdown (message &item);
+      void handle_message_queue_start (message &item);
+      void handle_message_queue_shutdown (message &item);
 
-      bool handle_message_queue_by_index (queue_type type);
-      bool handle_message_queue ();
+      void handle_message_queue_by_index (queue_type type);
+      void handle_message_queue ();
 
       /* --------------------------------------------------------------------------- */
       /* error									     */
@@ -357,8 +354,26 @@ namespace cubconn::connection
       result handle_header_packet (context *ctx, cubbase::span<std::byte> &packet);
 
       /* reception */
+      /* handle_packet () also runs on the eager receiver through eager_drain (), so it and
+       * everything it calls must not touch worker-private state (m_stats, m_exhausted, m_entry,
+       * m_context, m_events, the message queues) or the connection-close path */
       result handle_packet (context *ctx, cubbase::span<std::byte> &packet);
       result handle_reception (context *ctx, bool in_exhausted);
+
+      /* worker: claim the socket before receiving from it */
+      bool claim_reading (context *ctx);
+      void release_reading (context *ctx);
+      result receive_if_free (context *ctx, bool in_exhausted);
+
+      /* eager receiver: claim, drain and release the socket, in eager_poll_and_receive () */
+      static context *eager_claim (css_conn_entry &conn, cubthread::entry *entry, worker *&owner_out, SOCKET &fd_out);
+      result eager_drain (context *ctx, cubthread::entry *entry, statistics::metrics<statistics::context> &recv_stats,
+			  int &count_out, bool &more_data_out);
+      void eager_abort (context *ctx);
+      void eager_flush_counted_to_pool (context *ctx);
+      static void eager_release (css_conn_entry &conn, cubthread::entry *entry, context *ctx,
+				 statistics::metrics<statistics::context> &recv_stats);
+      static uint32_t eager_epoll_flags (context *ctx, bool with_epollin);
 
       /* --------------------------------------------------------------------------- */
       /* transmission								     */

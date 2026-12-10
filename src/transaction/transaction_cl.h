@@ -65,6 +65,8 @@ extern bool tm_Use_OID_preflush;
 extern CUB_THREAD_LOCAL LOCK tm_Tran_rep_read_lock;
 extern CUB_THREAD_LOCAL LC_FETCH_VERSION_TYPE tm_Tran_read_fetch_instance_version;
 extern CUB_THREAD_LOCAL int tm_Tran_invalidate_snapshot;
+extern CUB_THREAD_LOCAL INT64 tm_Tran_auth_epoch;
+extern CUB_THREAD_LOCAL bool tm_Tran_auth_own_change;
 
 extern void tran_cache_tran_settings (int tran_index, int lock_timeout, TRAN_ISOLATION tran_isolation);
 extern void tran_get_tran_settings (int *lock_timeout_in_msecs, TRAN_ISOLATION * tran_isolation, bool * async_ws);
@@ -75,6 +77,10 @@ extern int tran_commit (bool retain_lock);
 extern int tran_abort (void);
 extern int tran_unilaterally_abort (void);
 extern int tran_abort_only_client (bool is_server_down);
+extern unsigned int tran_get_client_abort_count (void);
+extern int tran_check_client_abort_since (unsigned int count);
+extern void tran_set_schema_changed (void);
+extern int tran_get_schema_undo_epoch (void);
 extern bool tran_has_updated (void);
 extern bool tran_is_active_and_has_updated (void);
 extern int tran_set_global_tran_info (int gtrid, void *info, int size);
@@ -99,6 +105,10 @@ extern void tran_end_libcas_function (void);
 extern void tran_reset_libcas_function (void);
 extern bool tran_is_in_libcas (void);
 extern int tran_get_libcas_depth (void);
+#if !defined (NDEBUG)
+extern void tran_set_in_no_reply_callback (bool in);
+extern bool tran_is_in_no_reply_callback (void);
+#endif
 
 extern bool tran_set_check_interrupt (bool flag);
 extern bool tran_get_check_interrupt (void);

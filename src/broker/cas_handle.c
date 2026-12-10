@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <new>
 
 #if defined(WINDOWS)
 #include <winsock2.h>
@@ -38,6 +39,7 @@
 #include "cas_log.h"
 #include "dbtype.h"
 #include "cas_common_execute.h"
+#include "db_stmt_cache.hpp"
 
 #define SRV_HANDLE_ALLOC_SIZE		256
 
@@ -50,13 +52,14 @@ static int max_srv_handle = 0;
 static int max_handle_id = 0;
 static int current_handle_count = 0;
 static int current_handle_id = -1;	/* it is used for javasp */
+static int last_srv_handle_id = 0;	/* the id given last; the search for a free slot starts after it */
 static bool is_cgw_mode = false;
 static cgw_free_stmt_func_t cgw_free_stmt_func = NULL;
 
 int
 hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
 {
-  int i;
+  int i, n;
   int new_max_srv_handle;
   int new_handle_id = 0;
   T_SRV_HANDLE **new_srv_handle_table = NULL;
@@ -68,8 +71,11 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
     }
 
 
-  for (i = 0; i < max_srv_handle; i++)
+  /* next-fit: an id just freed is not given again at once. A client may still hold it (with STATEMENT_POOLING=OFF,
+   * a rollback frees every handle), and would then run the statement another prepare got under the same id */
+  for (n = 0; n < max_srv_handle; n++)
     {
+      i = (last_srv_handle_id + n) % max_srv_handle;
       if (srv_handle_table[i] == NULL)
 	{
 	  *new_handle = srv_handle_table[i];
@@ -127,6 +133,7 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
     {
       max_handle_id = new_handle_id;
     }
+  last_srv_handle_id = new_handle_id;
 
   current_handle_count++;
 
@@ -193,7 +200,8 @@ hm_srv_handle_free_all (bool free_holdable)
 
       if (srv_handle->is_holdable && !free_holdable)
 	{
-	  new_max_handle_id = i;
+	  /* max_handle_id is an id, one more than the index */
+	  new_max_handle_id = i + 1;
 	  continue;
 	}
 
@@ -213,6 +221,7 @@ hm_srv_handle_free_all (bool free_holdable)
   max_handle_id = new_max_handle_id;
   if (free_holdable)
     {
+      hm_stmt_cache_clear ();
       current_handle_count = 0;
       as_info->num_holdable_results = 0;
     }
@@ -248,9 +257,8 @@ hm_srv_handle_unset_prepare_flag_all (void)
  *       statement must not be applied to whatever transaction is open now.  Call this after the
  *       per-handle cleanup, which still needs the flag to tell the two apart.
  *
- *       Walk the whole table rather than max_handle_id: hm_srv_handle_free_all () lowers that bound to
- *       the index of the last surviving handle, which would leave the handle itself unvisited.
- *       hm_find_srv_handle () bounds ids by max_srv_handle, so the table is what keeps them reachable.
+ *       Walk the whole table rather than max_handle_id: hm_find_srv_handle () bounds ids by
+ *       max_srv_handle, so the table is what keeps them reachable.
  */
 void
 hm_srv_handle_end_transaction_all (void)
@@ -300,7 +308,9 @@ hm_srv_handle_qresult_end_all (bool end_holdable)
 	  || srv_handle->schema_type == CCI_SCH_CLASS_ATTRIBUTE || srv_handle->schema_type == CCI_SCH_QUERY_SPEC
 	  || srv_handle->schema_type == CCI_SCH_DIRECT_SUPER_CLASS || srv_handle->schema_type == CCI_SCH_PRIMARY_KEY
 	  || srv_handle->schema_type == CCI_SCH_ATTR_WITH_SYNONYM || srv_handle->schema_type == CCI_SCH_SCHEMAS
-	  || srv_handle->schema_type == CCI_SCH_CURRENT_SCHEMA)
+	  || srv_handle->schema_type == CCI_SCH_CURRENT_SCHEMA || srv_handle->schema_type == CCI_SCH_PROCEDURES
+	  || srv_handle->schema_type == CCI_SCH_PROCEDURE_COLUMNS || srv_handle->schema_type == CCI_SCH_FUNCTIONS
+	  || srv_handle->schema_type == CCI_SCH_FUNCTION_COLUMNS)
 	{
 	  hm_qresult_end (srv_handle, FALSE);
 	}
@@ -387,6 +397,77 @@ hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag)
   srv_handle->has_result_set = false;
 }
 
+/*
+ * The statement cache: compilations of statements the client closed or its stored routines freed, for a later PREPARE
+ * of the same text on this connection (stmt_cache::store). cas_execute.c decides what is kept, under which variant.
+ */
+static STMT_CACHE_STORE *stmt_cache_store = NULL;
+
+/* NULL when the store cannot be allocated: the call goes on as with the cache off, and the next one tries again */
+static STMT_CACHE_STORE *
+stmt_cache_get (void)
+{
+  if (stmt_cache_store == NULL && shm_appl->max_cached_stmt_count > 0)
+    {
+      /* *INDENT-OFF* */
+      try
+	{
+	  stmt_cache_store = new stmt_cache::store (shm_appl->max_cached_stmt_count);
+	}
+      catch (const std::bad_alloc &)
+	{
+	}
+      /* *INDENT-ON* */
+    }
+  return stmt_cache_store;
+}
+
+/* the caller owns the session from here on; *error, one to report (stmt_cache::store::take ()). Called only while the
+ * cache is on, as hm_stmt_cache_keep (). */
+void *
+hm_stmt_cache_take (const char *sql, int variant, int *error)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  if (store == NULL)
+    {
+      *error = NO_ERROR;
+      return NULL;
+    }
+  return store->take (sql, variant, error);
+}
+
+/* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep (),
+ * ux_routine_stmt_cache_keep ()) */
+void
+hm_stmt_cache_keep (const char *sql, int variant, void *session)
+{
+  /* a session with a record was recorded by the store, which is never freed */
+  assert (stmt_cache_store != NULL);
+  stmt_cache_store->keep (sql, variant, (DB_SESSION *) session);
+}
+
+void
+hm_stmt_cache_clear (void)
+{
+  if (stmt_cache_store != NULL)
+    {
+      stmt_cache_store->clear ();
+    }
+}
+
+/* called only while the cache is on, as hm_stmt_cache_keep () */
+void
+hm_stmt_cache_record (const char *sql, int variant, void *session)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  if (store != NULL)
+    {
+      store->make_record (sql, variant, (DB_SESSION *) session);
+    }
+}
+
 void
 hm_session_free (T_SRV_HANDLE * srv_handle)
 {
@@ -426,6 +507,10 @@ srv_handle_content_free (T_SRV_HANDLE * srv_handle)
 	case CCI_SCH_ATTR_WITH_SYNONYM:
 	case CCI_SCH_SCHEMAS:
 	case CCI_SCH_CURRENT_SCHEMA:
+	case CCI_SCH_PROCEDURES:
+	case CCI_SCH_PROCEDURE_COLUMNS:
+	case CCI_SCH_FUNCTIONS:
+	case CCI_SCH_FUNCTION_COLUMNS:
 	  hm_qresult_end (srv_handle, TRUE);
 	  hm_session_free (srv_handle);
 	  break;

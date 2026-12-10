@@ -34,6 +34,7 @@
 #include "schema_manager.h" /* sm_downcase_name */
 #include "object_primitive.h" /* pr_clear_value */
 #include "authenticate_access_auth.hpp" /* au_object_revoke_all_privileges */
+#include "network_interface_cl.h" /* serial_decache */
 
 #define UNIQUE_SAVEPOINT_CHANGE_TRIGGER_OWNER "cHANGEtRIGGERoWNER"
 
@@ -117,6 +118,9 @@ au_change_serial_owner (MOP serial_mop, MOP owner_mop, bool by_class_owner_chang
    * then refetch it from server again.
    */
   assert (WS_ISDIRTY (serial_mop) == false);
+
+  /* before the row takes its new name, as in do_update_auto_increment_serial_on_rename () */
+  (void) serial_decache (ws_oid (serial_mop));
 
   ws_decache (serial_mop);
 
@@ -263,13 +267,16 @@ au_change_serial_owner (MOP serial_mop, MOP owner_mop, bool by_class_owner_chang
       goto end;
     }
 
-  /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
-  if (error != NO_ERROR)
+  /* updated_time, unless the serial changes owner with its AUTO_INCREMENT column's class */
+  if (!by_class_owner_change)
     {
-      ASSERT_ERROR ();
-      is_abort = true;
-      goto end;
+      error = db_put_otmpl_timestamps (obj_tmpl, false);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  is_abort = true;
+	  goto end;
+	}
     }
 
   serial_obj = dbt_finish_object (obj_tmpl);
@@ -713,12 +720,6 @@ au_change_sp_owner (PARSER_CONTEXT *parser, MOP sp, MOP owner)
 	}
     }
 
-  error = db_update_obj_timestamp (sp);
-  if (error != NO_ERROR)
-    {
-      goto end;
-    }
-
 end:
 
   AU_RESTORE (save);
@@ -809,6 +810,13 @@ au_change_sp_owner_with_transfer_privileges (PARSER_CONTEXT *parser, MOP sp_mop,
 
   /* change the owner of a sp */
   error = au_change_sp_owner (parser, sp_mop, new_owner_mop);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
+  /* updated_time; not in au_change_sp_owner (), which also moves the procedure of a trigger changing owner */
+  error = db_put_obj_timestamps (sp_mop, false);
 
 end:
 

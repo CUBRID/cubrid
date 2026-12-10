@@ -123,7 +123,7 @@ namespace cubpl
 
     set_cs_command (METHOD_REQUEST_END);
     std::vector<int> handler_vec (m_stack_handler_id.begin (), m_stack_handler_id.end ());
-    int error = send_data_to_client (handler_vec);
+    int error = send_data_to_client_no_reply (handler_vec);
     m_stack_handler_id.clear ();
 
     // restore to callback mode
@@ -282,11 +282,28 @@ namespace cubpl
   }
 
   int
+  execution_stack::check_interrupt ()
+  {
+    session *sess = get_session ();
+    if (sess == nullptr || (!sess->is_call_deadline_passed () && !sess->is_interrupted ()))
+      {
+	return NO_ERROR;
+      }
+
+    return interrupt_handler ();
+  }
+
+  int
   execution_stack::interrupt_handler ()
   {
     bool dummy_continue;
     bool interrupted = logtb_is_interrupted (m_thread_p, true, &dummy_continue);
     session *sess = get_session ();
+
+    if (sess != nullptr && sess->is_call_deadline_passed ())
+      {
+	sess->set_interrupt (ER_INTERRUPTED);
+      }
 
     /* The tran flag is one-shot and px workers consume it (logtb_is_interrupted_tran with clear),
      * so an SP blocked on the PL server could miss a cancel delivered while parallel jobs were

@@ -21,6 +21,7 @@
 #include "pl_comm.h"
 #include "pl_query_cursor.hpp"
 #include "pl_sr.h"
+#include "log_impl.h"
 #include "query_manager.h"
 #include "session.h"
 #include "xserver_interface.h"
@@ -80,6 +81,7 @@ namespace cubpl
     , m_last_conn_epoch (CONN_EPOCH_NEVER)
     , m_stack_idx {-1}
     , m_interrupt_id (NO_ERROR)
+    , m_call_deadline {0}
     , m_id (id)
   {
     m_exec_stack.reserve (METHOD_MAX_RECURSION_DEPTH + 1);
@@ -255,9 +257,19 @@ namespace cubpl
       }
 
     std::unique_lock<std::mutex> ulock (m_mutex_stack);
+    cubthread::entry *thread_p = thread_get_thread_entry_info ();
+    bool yielded = false;
 
     // Guaranteed to be removed from the topmost element
-    m_cond_target_stack_at_top.wait (ulock, target_stack_is_at_top);
+    if (!target_stack_is_at_top ())
+      {
+	/* the stacks above belong to other requests of the transaction: let them have its execution token, and not
+	 * from under this mutex, which they take */
+	ulock.unlock ();
+	yielded = logtb_exec_yield (thread_p);
+	ulock.lock ();
+	m_cond_target_stack_at_top.wait (ulock, target_stack_is_at_top);
+      }
 
     assert (m_stack_idx >= 0);
     m_exec_stack[m_stack_idx] = -1;
@@ -275,6 +287,9 @@ namespace cubpl
       {
 	assert (m_stack_idx >= -1);
       }
+
+    ulock.unlock ();
+    logtb_exec_resume (thread_p, yielded);
   }
 
   execution_stack *
@@ -372,6 +387,27 @@ namespace cubpl
       }
   }
 
+  /* thread_p serves a PL call: the outermost call (m_exec_stack[0]) is another thread's, which waits for the reply */
+  bool
+  session::is_callback_thread (cubthread::entry *thread_p)
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_stack);
+
+    if (m_stack_idx < 0)
+      {
+	return false;
+      }
+    auto it = m_stack_map.find (m_exec_stack[0]);
+    if (it == m_stack_map.end ())
+      {
+	assert (false);		/* both are pushed and popped together */
+	return false;
+      }
+    cubthread::entry *outermost = it->second->get_thread_entry ();
+    /* an outermost call of another transaction came through another connection and waits for no reply of this one */
+    return outermost != thread_p && (outermost == NULL || outermost->tran_index == thread_p->tran_index);
+  }
+
   bool
   session::is_thread_involved (thread_id_t id)
   {
@@ -459,6 +495,13 @@ namespace cubpl
   void
   session::clear_interrupt ()
   {
+    clear_interrupt_reason ();
+    m_call_deadline = 0;
+  }
+
+  void
+  session::clear_interrupt_reason ()
+  {
     m_interrupt_id = NO_ERROR;
     m_interrupt_msg.clear ();
   }
@@ -474,7 +517,22 @@ namespace cubpl
     };
 
     std::unique_lock<std::mutex> ulock (m_mutex_stack);
+    cubthread::entry *thread_p;
+    bool yielded;
+
+    if (pl_session_is_not_running ())
+      {
+	return;
+      }
+
+    /* the session-ending request holds the execution token the requests popping the stacks need */
+    ulock.unlock ();
+    thread_p = thread_get_thread_entry_info ();
+    yielded = logtb_exec_yield (thread_p);
+    ulock.lock ();
     m_cond_pl_session_done.wait (ulock, pl_session_is_not_running);
+    ulock.unlock ();
+    logtb_exec_resume (thread_p, yielded);
   }
 
   SESSION_ID
@@ -489,6 +547,25 @@ namespace cubpl
     std::lock_guard<std::mutex> lock (m_mutex_stack);
     // px executions live in m_stack_map only (see create_px_stack ())
     return !m_stack_map.empty ();
+  }
+
+  INT64
+  session::get_call_deadline ()
+  {
+    return m_call_deadline;
+  }
+
+  void
+  session::set_call_deadline (INT64 deadline)
+  {
+    m_call_deadline = deadline;
+  }
+
+  bool
+  session::is_call_deadline_passed ()
+  {
+    INT64 deadline = m_call_deadline;
+    return deadline > 0 && deadline < log_get_clock_msec ();
   }
 
   query_cursor *

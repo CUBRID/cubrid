@@ -206,6 +206,9 @@ static int css_test_for_client_errors (CSS_CONN_ENTRY * conn, unsigned int eid);
 static bool css_check_ha_log_applier_done (void);
 static bool css_check_ha_log_applier_working (void);
 
+static void css_run_one_request (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_ref);
+static void css_eager_receive_loop (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_ref);
+
 static void css_stop_non_log_writer (THREAD_ENTRY & thread_ref, bool &, THREAD_ENTRY & stopper_thread_ref);
 static void css_stop_log_writer (THREAD_ENTRY & thread_ref, bool &);
 static void css_find_not_stopped (THREAD_ENTRY & thread_ref, bool & stop, bool is_log_writer, bool & found);
@@ -564,6 +567,8 @@ css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_r
       /* 3. Call server_request() function */
       status = css_Server_request_handler (&thread_ref, eid, request, size, buffer);
 
+      lock_deferred_wake_on_request_end (&thread_ref);
+
       /* 4. reset thread transaction id(may be NULL_TRAN_INDEX) */
       css_set_thread_info (&thread_ref, -1, 0, local_tran_index, -1);
     }
@@ -634,7 +639,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   cubconn::master::connector connector;
   cubconn::connection::pool connections;
   std::size_t max_request_concurrency, max_request_worker;
-  std::size_t max_connection_workers, min_connection_workers;
+  std::size_t max_connection_workers;
   std::size_t max_connections;
   std::string name;
   int status = NO_ERROR;
@@ -649,7 +654,6 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   max_request_worker = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
 
   max_connection_workers = prm_get_integer_value (PRM_ID_CSS_MAX_CONNECTION_WORKER);
-  min_connection_workers = prm_get_integer_value (PRM_ID_CSS_MIN_CONNECTION_WORKER);
 
   max_connections = css_get_max_connections ();
 
@@ -679,7 +683,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
     }
 
   /* initialize epoll worker pool */
-  if (!connections.initialize (max_connections, max_connection_workers, min_connection_workers))
+  if (!connections.initialize (max_connections, max_connection_workers))
     {
       _er_log_debug (ARG_FILE_LINE, "connection::pool failed to prepare DMRB for connection contexts.\n");
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 32 * 1024);
@@ -692,7 +696,11 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   /* attach pool */
   connector.attach (connections);
   /* handshake and dispatch connection */
-  connector.run (port_id, name);
+  if (!connector.run (port_id, name))
+    {
+      /* e.g. failed to register to master while starting. the server must not be left running unregistered. */
+      status = ER_FAILED;
+    }
 
 shutdown:
   /*
@@ -750,6 +758,12 @@ shutdown:
 
   /* If this was opened for the new style connection protocol, make sure it gets closed. */
   css_close_server_connection_socket ();
+
+  if (status != NO_ERROR && er_errid () == NO_ERROR)
+    {
+      /* the caller (net_server_start) asserts that an error is set on failure */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_NO_MASTER, 0);
+    }
 
   return status;
 }
@@ -1162,12 +1176,17 @@ css_receive_data_from_client_with_timeout (CSS_CONN_ENTRY * conn, unsigned int e
 					   int timeout)
 {
   int rc = 0;
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  bool yielded;
 
   assert (conn != NULL);
 
   *size = 0;
 
+  /* a callback's reply waits for the requests the client sends meanwhile, which need the execution token */
+  yielded = logtb_exec_yield (thread_p);
   rc = css_receive_data (conn, CSS_RID_FROM_EID (eid), buffer, size, timeout);
+  logtb_exec_resume (thread_p, yielded);
   if (rc == NO_ERRORS || rc == RECORD_TRUNCATED)
     {
       css_test_for_client_errors (conn, eid);
@@ -1777,25 +1796,46 @@ css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE state, bool
       if (logtb_count_not_allowed_clients_in_maintenance_mode (thread_p) != 0)
 	{
 	  LOG_TDES *tdes;
+	  int remaining;
 
-	  /* try to kill transaction. */
+	  /* try to kill transaction. Only request the shutdown while holding TR_TABLE_CS; closing a connection needs
+	   * TR_TABLE_CS (logtb_release_tran_index), so waiting for it here would wait out the whole timeout. */
 	  TR_TABLE_CS_ENTER (thread_p);
 	  // start from transaction index i = 1; system transaction cannot be killed
 	  for (i = 1; i < log_Gl.trantable.num_total_indices; i++)
 	    {
 	      tdes = log_Gl.trantable.all_tdes[i];
-	      if (tdes != NULL && tdes->trid != NULL_TRANID)
+	      /* a loose end left by its client has no connection to close
+	       * (see logtb_count_not_allowed_clients_in_maintenance_mode) */
+	      if (tdes != NULL && tdes->trid != NULL_TRANID && !tdes->isloose_end)
 		{
 		  if (!BOOT_IS_ALLOWED_CLIENT_TYPE_IN_MT_MODE (tdes->client.get_host_name (), boot_Host_name,
 							       tdes->client.client_type))
 		    {
-		      logtb_slam_transaction (thread_p, tdes->tran_index);
+		      logtb_slam_transaction (thread_p, tdes->tran_index, LOGTB_SLAM_NO_WAIT);
 		    }
 		}
 	    }
 	  TR_TABLE_CS_EXIT (thread_p);
 
-	  thread_sleep (2000);	/* 2000 msec */
+	  /* wait for the slammed connections to be closed, without holding TR_TABLE_CS */
+	  remaining = logtb_count_not_allowed_clients_in_maintenance_mode (thread_p);
+	  for (i = 0; remaining != 0 && i < LOGTB_SLAM_WAIT_SECONDS * 10; i++)
+	    {
+	      thread_sleep (100);	/* 100 msec */
+	      remaining = logtb_count_not_allowed_clients_in_maintenance_mode (thread_p);
+	    }
+	  if (remaining != 0)
+	    {
+	      char msg[LINE_MAX];
+
+	      /* the change goes on. leave in the server error log why such clients are still connected.
+	       * ER_BO_SERVER_STATUS, not ER_HA_GENERIC_ERROR: the latter is in the default
+	       * call_stack_dump_activation_list, and a call stack would make this notification look like a failure. */
+	      snprintf (msg, sizeof (msg), "MAINTENANCE, but %d client(s) not allowed in maintenance mode are still "
+			"connected %d sec after they were requested to close", remaining, LOGTB_SLAM_WAIT_SECONDS);
+	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_BO_SERVER_STATUS, 1, msg);
+	    }
 	}
       break;
 
@@ -1938,6 +1978,78 @@ css_check_accessibility (SOCKET new_fd)
     }
 
   return err_code;
+}
+
+/*
+ * css_ip_in_ha_list () - is ip_addr the address of one of the hosts in an HA list?
+ *   return: true if so
+ *   list(in): an ha_node_list or ha_replica_list value, group@host1:host2:...
+ *   ip_addr(in): an IPv4 address in network byte order
+ */
+static bool
+css_ip_in_ha_list (const char *list, const unsigned char *ip_addr)
+{
+  char hosts[LINE_MAX];
+  char *host, *save = NULL;
+  const char *at;
+  unsigned char node_ip[4];
+
+  /* hosts are split as cub_master splits them */
+  at = (list != NULL) ? strchr (list, '@') : NULL;
+  if (at == NULL)
+    {
+      return false;
+    }
+  strncpy_bufsize (hosts, at + 1);
+  for (host = strtok_r (hosts, " ,:", &save); host != NULL; host = strtok_r (NULL, " ,:", &save))
+    {
+      /* a node that does not resolve is simply not this peer, which is no error to log */
+      if (css_hostname_to_ip_quiet (host, node_ip) != NO_ERROR)
+	{
+	  continue;
+	}
+      if (memcmp (ip_addr, node_ip, sizeof (node_ip)) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * css_is_ha_node_address () - does a connection come from one of the HA nodes?
+ *   return: true when HA is on and the peer's address is that of a host in
+ *           ha_node_list or ha_replica_list
+ *   fd(in): the client connection socket
+ *
+ * Note: the lists are read as sysprm_read_ha_node_lists () has them now, not
+ *   taken from what cub_master applied: the server loads them once at startup,
+ *   while cubrid heartbeat reload lets the nodes take a node added to or
+ *   removed from the files later. When they cannot be read, no peer is taken
+ *   for a node: the lists loaded at startup may still have a node removed
+ *   since. The hosts are resolved on each call, as cub_master's
+ *   hb_check_request_eligibility () does, so that a node whose address
+ *   changed is followed at once.
+ */
+bool
+css_is_ha_node_address (SOCKET fd)
+{
+  char node_list[LINE_MAX], replica_list[LINE_MAX];
+  unsigned char peer_ip[4];
+
+  if (HA_DISABLED () || css_get_peer_ipv4 (fd, peer_ip) != NO_ERROR)
+    {
+      return false;
+    }
+
+  if (sysprm_read_ha_node_lists (boot_db_name (), node_list, sizeof (node_list), replica_list, sizeof (replica_list))
+      != NO_ERROR)
+    {
+      return false;
+    }
+
+  return css_ip_in_ha_list (node_list, peer_ip) || css_ip_in_ha_list (replica_list, peer_ip);
 }
 
 int
@@ -2094,8 +2206,10 @@ css_set_thread_info (THREAD_ENTRY * thread_p, int client_id, int rid, int tran_i
   thread_p->wait_for_latch_promote = false;
   thread_p->lockwait = NULL;
   thread_p->lockwait_state = -1;
+  lock_reset_request_state (thread_p);
   thread_p->query_entry = NULL;
   thread_p->tran_next_wait = NULL;
+  thread_p->oos_oids.clear ();
 
   thread_p->end_resource_tracks ();
   thread_clear_recursion_depth (thread_p);
@@ -2171,29 +2285,11 @@ css_push_external_task (CSS_CONN_ENTRY *conn, cubthread::entry_task *task)
 void
 css_server_task::execute (context_type &thread_ref)
 {
-  session_state *session_p;
+  /* run the request this task was pushed for */
+  css_run_one_request (thread_ref, m_conn);
 
-  thread_ref.conn_entry = &m_conn;
-  session_p = thread_ref.conn_entry->session_p;
-
-  m_conn.start_request ();
-
-  if (session_p != NULL)
-    {
-      thread_ref.private_lru_index = session_get_private_lru_idx (session_p);
-      pgbuf_thread_variables_init (&thread_ref);
-    }
-  else
-    {
-      assert (thread_ref.private_lru_index == -1);
-    }
-
-  thread_ref.m_status = cubthread::entry::status::TS_RUN;
-
-  // TODO: we lock tran_index_lock because css_internal_request_handler expects it to be locked. however, I am not
-  //       convinced we really need this
-  pthread_mutex_lock (&thread_ref.tran_index_lock);
-  (void) css_internal_request_handler (thread_ref, m_conn);
+  /* eager receive: run the next requests of this connection before giving the thread back */
+  css_eager_receive_loop (thread_ref, m_conn);
 
   thread_ref.conn_entry = NULL;
   thread_ref.m_status = cubthread::entry::status::TS_FREE;
@@ -2229,6 +2325,112 @@ css_server_external_task::execute (context_type &thread_ref)
 
   thread_ref.conn_entry = NULL;
   thread_ref.m_status = cubthread::entry::status::TS_FREE;
+}
+
+/*
+ * css_run_one_request() - put the thread in the state a task starts in, then
+ *                         run one request on this connection
+ *   return: void
+ *   thread_ref(in):
+ *   conn_ref(in):
+ */
+static void
+css_run_one_request (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
+{
+  session_state *session_p;
+
+  thread_ref.conn_entry = &conn_ref;
+  session_p = conn_ref.session_p;
+
+  conn_ref.start_request ();
+
+  if (session_p != NULL)
+    {
+      thread_ref.private_lru_index = session_get_private_lru_idx (session_p);
+      pgbuf_thread_variables_init (&thread_ref);
+    }
+  else
+    {
+      assert (thread_ref.private_lru_index == -1);
+    }
+
+  thread_ref.m_status = cubthread::entry::status::TS_RUN;
+
+  // TODO: we lock tran_index_lock because css_internal_request_handler expects it to be locked. however, I am not
+  //       convinced we really need this
+  pthread_mutex_lock (&thread_ref.tran_index_lock);
+  (void) css_internal_request_handler (thread_ref, conn_ref);
+}
+
+/*
+ * css_eager_receive_loop() - wait on this connection's socket for the next
+ *                            request and run it on this thread
+ *   return: void
+ *   thread_ref(in):
+ *   conn_ref(in):
+ *
+ * Note: 1. Stop on shutdown or when this connection's core has queued work.
+ *       2. Wait up to the window through worker::eager_poll_and_receive ().
+ *       3. Run what came in, resetting the thread before each request.
+ *       4. Call worker::eager_finish (), then wait again unless step 2 said to stop.
+ *       worker::must_defer_close_for_eager_receiver () keeps the connection open meanwhile.
+ */
+static void
+css_eager_receive_loop (THREAD_ENTRY &thread_ref, CSS_CONN_ENTRY &conn_ref)
+{
+  int window_ms, received, i;
+  bool keep_waiting, save_shutdown;
+  cubconn::connection::context *claimed;
+
+  window_ms = prm_get_integer_value (PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS);
+  if (window_ms <= 0 || css_Server_request_worker_pool == NULL)
+    {
+      return;
+    }
+
+  for (;;)
+    {
+      /* STEP 1. Stop on shutdown or when this connection's core has queued work. */
+      if (thread_ref.shutdown)
+	{
+	  return;
+	}
+      if (css_Server_request_worker_pool->has_queued_task_on_core (static_cast<size_t> (conn_ref.idx)))
+	{
+	  /* work waiting on this connection's core outranks this thread's wait */
+	  return;
+	}
+
+      /* STEP 2. Wait up to the window through worker::eager_poll_and_receive (). */
+      keep_waiting =
+	cubconn::connection::worker::eager_poll_and_receive (conn_ref, &thread_ref, window_ms, received, claimed);
+
+      /* STEP 3. Run what came in, resetting the thread before each request.
+       * The requests run before the loop decides to wait again, since each one owes a start_request (). */
+      for (i = 0; i < received; i++)
+	{
+	  /* recycle_context () clears entry::shutdown; restore it only if it was set,
+	   * as stop_execution () may raise it meanwhile */
+	  save_shutdown = thread_ref.shutdown;
+	  css_Server_request_worker_pool->get_entry_manager ().recycle_context (thread_ref);
+	  if (save_shutdown)
+	    {
+	      thread_ref.shutdown = true;
+	    }
+
+	  css_run_one_request (thread_ref, conn_ref);
+	}
+
+      /* STEP 4. Call worker::eager_finish (), then wait again unless step 2 said to stop. */
+      if (received > 0)
+	{
+	  cubconn::connection::worker::eager_finish (claimed);
+	}
+      if (!keep_waiting)
+	{
+	  return;
+	}
+    }
 }
 
 //
@@ -2460,23 +2662,16 @@ css_get_thread_runtime_stats (UINT64 *total_slots, UINT64 *target_slots, UINT64 
 }
 
 //
-// css_get_task_stats () - get task statistics for server request handlers
-//
-// stats_out (out) : output statistics
-//
-void
-css_get_task_stats (UINT64 *stats_out)
-{
-//  css_Server_request_worker_pool->get_task_stats (stats_out);
-}
-
-//
-// css_get_num_request_workers () - get max number of workers executing server requests
+// css_get_num_request_workers () - get number of workers executing server requests
 //
 size_t
 css_get_num_request_workers (void)
 {
-  return css_Server_request_worker_pool->get_max_worker ();
+  UINT64 total_slots, target_slots, busy_slots, total_workers, target_workers, busy_workers;
+
+  css_get_thread_runtime_stats (&total_slots, &target_slots, &busy_slots, &total_workers, &target_workers,
+				&busy_workers);
+  return busy_workers;
 }
 
 //
@@ -2579,11 +2774,53 @@ css_are_all_request_handlers_suspended (void)
       return false;
     }
 
-  // the hard worker cap is a resource ceiling, not a deadlock detection threshold. waiting for the elastic pool to
-  // consume all remaining headroom could create thousands of blocked threads before the fallback victimizer runs.
-  // if every running handler is suspended and undispatched work remains, another worker alone has not proven that it
-  // can make progress. let the lock manager's delayed fallback break the stall independently of elastic headroom.
-  return checked_threads_count > 0 && css_Server_request_worker_pool->has_queued_tasks ();
+  // suspended handlers stall the server only if the pool can start no worker for the queued work. until then it adds
+  // workers, so max_request_worker, not this check, bounds how many threads may wait.
+  return checked_threads_count > 0 && css_Server_request_worker_pool->has_queued_tasks_at_worker_limit ();
+}
+
+//
+// css_get_request_core () - get the request worker core that runs the requests of the thread's connection, or -1
+//
+int
+css_get_request_core (const THREAD_ENTRY &thread_ref)
+{
+  // the core css_push_server_task () pushes the connection's requests to
+  const CSS_CONN_ENTRY *conn = thread_ref.conn_entry;
+  return conn != NULL ? conn->idx % (int) css_Server_request_worker_pool->get_core_count () : -1;
+}
+
+//
+// css_get_queued_transaction_request_core () - get the request worker core where a request of a connection inside a
+//                                              transaction waits to start, or -1
+//
+int
+css_get_queued_transaction_request_core (int (*get_holder_waits) (int tran_index))
+{
+  CSS_CONN_ENTRY *conn;
+  int core = -1;
+  int most_waits = 0;
+  int waits;
+  int r;
+
+  START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+  for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
+    {
+      if (!conn->in_transaction || !conn->has_pending_request ())
+	{
+	  continue;
+	}
+      waits = get_holder_waits (conn->get_tran_index ());
+      /* prefer the transaction the most lock waits are behind, the first on a tie: its request may end them */
+      if (core < 0 || waits > most_waits)
+	{
+	  core = conn->idx % (int) css_Server_request_worker_pool->get_core_count ();
+	  most_waits = waits;
+	}
+    }
+  END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+
+  return core;
 }
 
 //

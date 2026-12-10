@@ -25,7 +25,6 @@
  * When an entry is added here please ensure that the msg/<locale>/cubrid.msg
  * files are updated with matching error strings. See message_catalog.c for
  * details.
- * The error codes must also be added to compat/dbi_compat.h
  * ER_LAST_ERROR must also be updated.
  * In case of common,  
  * cci repository source (src/cci/base_error_code.h) must be updated,
@@ -1769,7 +1768,7 @@
 
 #define ER_IMPLICITLY_ABORT_FOR_LOGIN_METHOD        -1376
 
-#define ER_BT_LOAD_NOTIFY_VACUUM_LIMIT              -1377
+#define ER_BT_LOAD_NOTIFY_VACUUM_LIMIT              -1377	/* not used */
 
 #define ER_AU_CANT_ALTER_LOGIN                      -1378
 
@@ -1797,9 +1796,61 @@
 #define ER_CSS_TRAN_INDEX_NOT_OWNED                 -1392
 #define ER_SP_ALTER_NOT_ALLOWED_SYSTEM_GENERATED    -1393
 #define ER_SP_GRANT_NOT_ALLOWED_SYSTEM_GENERATED    -1394
+#define ER_LDR_PARTITIONED_CLASS_NOT_SUPPORTED      -1395
 
-#define ER_LAST_ERROR                               -1395
+#define ER_HEAP_OOS_BAD_INLINE_HEADER               -1396
 
+#define ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE            -1397
+
+#define ER_HEAP_OOS_CORRUPTED_RECORD                -1398
+
+#define ER_HEAP_OOS_INVALID_ARGUMENT                -1399
+
+#define ER_HEAP_OOS_EAGER_CLEANUP_SKIPPED           -1400
+
+#define ER_BO_INCOMPATIBLE_STORAGE_FORMAT           -1401
+
+#define ER_VACUUM_OOS_LOOKUP_DEFERRED               -1402
+
+#define ER_LDR_CORRUPTED_BINARY_RECORD              -1403
+
+#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404
+
+#define ER_SP_TCL_DDL_IN_QUERY                      -1405
+#define ER_SP_TCL_DDL_IN_TRIGGER                    -1406
+#define ER_SP_DML_IN_QUERY                          -1407
+#define ER_SP_TABLE_REFERENCED                      -1408
+
+#define ER_SP_REPLACE_NOT_ALLOWED_SYSTEM_GENERATED  -1409
+
+#define ER_SENSITIVITY_LABEL_NAME_ALREADY_EXISTS    -1410
+#define ER_SENSITIVITY_LABEL_NAME_NOT_FOUND         -1411
+#define ER_SENSITIVITY_LABEL_NAME_IN_USE            -1412
+#define ER_SENSITIVITY_LABEL_LEVEL_ALREADY_EXISTS   -1413
+#define ER_SENSITIVITY_LABEL_ALREADY_EXISTS         -1414
+#define ER_SENSITIVITY_LABEL_NOT_FOUND              -1415
+#define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
+
+#define ER_AU_LOGIN_METHOD_NOT_ALLOWED_ON_BROKER    -1420
+#define ER_SES_SESSION_RENEWED                      -1421
+#define ER_SES_LOGIN_NOT_RESTORED                   -1422
+
+#define ER_LOG_RESTORE_INCOMPLETE                   -1423
+#define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
+#define ER_VACUUM_OOS_RECLAIM_DEFERRED              -1425
+#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426
+
+#define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
+
+#define ER_HA_REPLICATION_KEY_REQUIRED                      -1428
+#define ER_HA_REPLICATION_OPTION_CHANGE_NOT_ALLOWED         -1429
+#define ER_HA_FK_CONSTRAINT_VIOLATION                       -1430
+#define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
+#define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
+
+#define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
+
+#define ER_LAST_ERROR                               -1434
 
 /*
  * CAUTION!

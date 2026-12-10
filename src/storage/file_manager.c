@@ -55,6 +55,7 @@
 #include "xserver_interface.h"
 #include "oid.h"
 #include "heap_file.h"
+#include "oos_file.hpp"
 #include "bit.h"
 #include "util_func.h"
 #include "vacuum.h"
@@ -458,6 +459,7 @@ struct file_tempcache
 #endif				/* !NDEBUG */
 
   FILE_TEMPCACHE_TRAN_ENTRY *tran_files;	/* transaction temporary files */
+  int ntran_files;		/* number of entries in tran_files */
 
   /* space info */
   SPACEDB_FILES spacedb_temp;
@@ -679,6 +681,7 @@ static int file_table_append_full_sector_page (THREAD_ENTRY * thread_p, PAGE_PTR
 static int file_table_add_full_sector (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, const VSID * vsid);
 STATIC_INLINE int file_table_collect_ftab_pages (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, bool collect_numerable,
 						 FILE_FTAB_COLLECTOR * collector_out) __attribute__ ((ALWAYS_INLINE));
+static int file_table_pages_to_buffer (THREAD_ENTRY * thread_p, const VPID * vpid_first, int max_pages);
 static int file_extdata_collect_ftab_pages (THREAD_ENTRY * thread_p, const FILE_EXTENSIBLE_DATA * extdata, bool * stop,
 					    void *args);
 STATIC_INLINE bool file_table_collector_has_page (FILE_FTAB_COLLECTOR * collector, VPID * vpid)
@@ -742,6 +745,8 @@ STATIC_INLINE int file_temp_retire_internal (THREAD_ENTRY * thread_p, const VFID
 /************************************************************************/
 
 static int file_tempcache_init (void);
+static int file_tempcache_expand (int total_indices);
+static void file_tempcache_init_tran_entry (FILE_TEMPCACHE_TRAN_ENTRY * entry);
 static void file_tempcache_final (void);
 STATIC_INLINE void file_tempcache_lock (void) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void file_tempcache_unlock (void) __attribute__ ((ALWAYS_INLINE));
@@ -840,6 +845,59 @@ file_manager_init (void)
   assert (FILE_DESCRIPTORS_SIZE == sizeof (FILE_DESCRIPTORS));
 
   return file_tempcache_init ();
+}
+
+/*
+ * file_manager_get_tran_index_capacity () - highest number of transaction indices
+ *                                           the file manager tables can hold
+ *
+ * return : number of indices, or 0 when there is nothing to check
+ *
+ * Note: Used to check that the file manager followed the transaction table after
+ *     logtb_expand_trantable() grew it. Zero means the check does not apply:
+ *     either the tables are not allocated yet, which is the state before
+ *     file_manager_init(), or this is a standalone build, where
+ *     file_get_tempcache_entry_index() always answers zero and the single entry
+ *     tran_files holds is all there is to hold - the transaction index does not
+ *     select it, so the transaction table growing past it means nothing.
+ */
+int
+file_manager_get_tran_index_capacity (void)
+{
+#if !defined (SERVER_MODE)
+  return 0;
+#else /* !defined (SERVER_MODE) */
+  return file_Tempcache.tran_files == NULL ? 0 : file_Tempcache.ntran_files;
+#endif /* !defined (SERVER_MODE) */
+}
+
+/*
+ * file_manager_expand_tran_entries () - grow the file manager tables indexed by
+ *                                       transaction index
+ *
+ * return : ER_OUT_OF_VIRTUAL_MEMORY or NO_ERROR
+ *
+ *   total_indices(in): new number of transaction indices
+ *
+ * Note: The temporary file cache keeps one list per transaction index and is
+ *     sized when the transaction table is first defined. logtb_expand_trantable()
+ *     grows the transaction table past that during recovery, so the cache has to
+ *     follow or it is indexed past its end.
+ *
+ *     Growing moves the pthread_mutex_t embedded in each list. That is safe only
+ *     because the expanding thread is the sole user of the file manager during
+ *     recovery, the same premise lock_expand_tran_lock_table() relies on.
+ */
+int
+file_manager_expand_tran_entries (int total_indices)
+{
+#if !defined (SERVER_MODE)
+  return NO_ERROR;
+#else /* !defined (SERVER_MODE) */
+  assert (log_Gl.rcv_phase != LOG_RESTARTED);
+
+  return file_tempcache_expand (total_indices);
+#endif /* !defined (SERVER_MODE) */
 }
 
 /*
@@ -1403,6 +1461,11 @@ file_header_dump_descriptor (THREAD_ENTRY * thread_p, const FILE_HEADER * fhead,
 
   switch (fhead->type)
     {
+    case FILE_OOS:
+      file_print_name_of_class (thread_p, fp, &fhead->descriptor.heap_oos.class_oid);
+      fprintf (fp, ", OOS for HFID: %10d|%5d|%10d\n", HFID_AS_ARGS (&fhead->descriptor.heap_oos.hfid));
+      break;
+
     case FILE_HEAP:
     case FILE_HEAP_REUSE_SLOTS:
       file_print_name_of_class (thread_p, fp, &fhead->descriptor.heap.class_oid);
@@ -3029,6 +3092,8 @@ file_type_to_string (FILE_TYPE fstruct_type)
       return "QUERY_AREA";
     case FILE_TEMP:
       return "TEMPORARILY";
+    case FILE_OOS:
+      return "OOS";
     case FILE_UNKNOWN_TYPE:
       return "UNKNOWN";
     case FILE_HEAP_REUSE_SLOTS:
@@ -3151,9 +3216,10 @@ file_create_temp_internal (THREAD_ENTRY * thread_p, int npages, FILE_TYPE ftype,
 
       FILE_TABLESPACE_FOR_TEMP_NPAGES (&tablespace, npages);
 
-      /* file_create() internally calls log_sysop_start().
-       * log_sysop_start() uses a transaction-level mutex (rmutex_topop) that does not
-       * support concurrent access from multiple worker threads sharing the same transaction. */
+      /* Before CBRD-27562, file_create() opened a system operation for a temp file too, and its transaction-level
+       * mutex (rmutex_topop) does not support concurrent access from worker threads sharing the transaction.
+       * A temp file no longer opens one (it is not logged). The lock still serializes temp file creation by the
+       * workers of one transaction; revisit it when the CBRD-27492 parallel guard is removed. */
       file_tempcache_lock_tran_entry (tran_entry);
       error_code = file_create (thread_p, ftype, &tablespace, NULL, true, is_numerable, vfid_out);
       file_tempcache_unlock_tran_entry (tran_entry);
@@ -3413,7 +3479,7 @@ file_create (THREAD_ENTRY * thread_p, FILE_TYPE file_type,
 
   /* decide on what page to use as file header page (which is going to decide the VFID also). */
 #if defined (SERVER_MODE)
-  if (file_type == FILE_BTREE || file_type == FILE_HEAP || file_type == FILE_HEAP_REUSE_SLOTS)
+  if (file_type == FILE_BTREE || file_type == FILE_HEAP || file_type == FILE_HEAP_REUSE_SLOTS || file_type == FILE_OOS)
     {
       /* we need to consider dropped files in vacuum's list. If we create a file with a duplicate VFID, we can run
        * into problems. */
@@ -3478,7 +3544,7 @@ file_create (THREAD_ENTRY * thread_p, FILE_TYPE file_type,
       goto exit;
     }
 
-  memset (page_fhead, 0, DB_PAGESIZE);
+  pgbuf_init_new_page (thread_p, page_fhead, TDE_ALGORITHM_NONE, is_temp);
   pgbuf_set_page_ptype (thread_p, page_fhead, PAGE_FTAB);
   fhead = (FILE_HEADER *) page_fhead;
 
@@ -3702,8 +3768,8 @@ file_create (THREAD_ENTRY * thread_p, FILE_TYPE file_type,
 	      ASSERT_ERROR_AND_SET (error_code);
 	      goto exit;
 	    }
+	  pgbuf_init_new_page (thread_p, page_ftab, TDE_ALGORITHM_NONE, is_temp);
 	  pgbuf_set_page_ptype (thread_p, page_ftab, PAGE_FTAB);
-	  memset (page_ftab, 0, DB_PAGESIZE);
 	  extdata_part_ftab = (FILE_EXTENSIBLE_DATA *) page_ftab;
 	  file_extdata_init (sizeof (FILE_PARTIAL_SECTOR), DB_PAGESIZE, extdata_part_ftab);
 
@@ -4011,7 +4077,7 @@ file_sector_map_dealloc_temp (THREAD_ENTRY * thread_p, const void *data, int ind
 	  continue;
 	}
 
-      page = pgbuf_simple_fix (thread_p, &vpid, false);
+      page = pgbuf_simple_fix (thread_p, &vpid);
       if (page == NULL)
 	{
 	  /* don't care about page which is not on page buffer. */
@@ -4062,6 +4128,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
   int offset;
   VPID vpid_ftab;
   PAGE_PTR page_ftab = NULL;
+  bool is_oos = false;
 
   assert (vfid != NULL && !VFID_ISNULL (vfid));
 
@@ -4108,6 +4175,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 
   assert (is_temp == FILE_IS_TEMPORARY (fhead));
   assert (FILE_IS_TEMPORARY (fhead) || log_check_system_op_is_started (thread_p));
+  is_oos = !FILE_IS_TEMPORARY (fhead) && fhead->type == FILE_OOS;
 
   error_code = file_table_collect_all_vsids (thread_p, page_fhead, &vsid_collector);
   if (error_code != NO_ERROR)
@@ -4241,7 +4309,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 	    {
 	      if (file_partsect_is_bit_set (&ftab_collector.partsect_ftab[iter_sects], offset))
 		{
-		  page_ftab = pgbuf_simple_fix (thread_p, &vpid_ftab, false);
+		  page_ftab = pgbuf_simple_fix (thread_p, &vpid_ftab);
 		  if (page_ftab == NULL)
 		    {
 		      /* don't care about page which is not on page buffer. */
@@ -4267,6 +4335,14 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 	  goto exit;
 	}
       pgbuf_unfix_and_init (thread_p, page_fhead);
+    }
+
+  if (is_oos)
+    {
+      /* on DROP and cleanfiledb, vacuum was notified of the drop before this destroy, so no hint of the file can be
+       * added later. on the undo of a create, the file was never published, so nothing else could add one. drop them
+       * before the sectors, and with them the VFID, can go to a new file (CBRD-28578). */
+      oos_bestspace_drop_file (thread_p, *vfid);
     }
 
   /* release occupied sectors on disk */
@@ -4837,8 +4913,10 @@ file_table_move_partial_sectors_to_header (THREAD_ENTRY * thread_p, PAGE_PTR pag
       /* callers usually expect a "deallocated" page. we need to simulate that.
        * note that maybe we can do without really deallocating. a page type update would be enough. this is however the
        * safest way to do it, even though not optimal. the case will not affect performance in any benchmark or
-       * production scenario anyway. */
-      pgbuf_dealloc_page (thread_p, page_part_ftab_first);
+       * production scenario anyway.
+       * the caller writes the new page over the table page before this system operation ends. if the system operation
+       * is rolled back, the table page must come back with the sectors it held, so its contents are saved. */
+      pgbuf_dealloc_page (thread_p, page_part_ftab_first, PGBUF_DEALLOC_SAVE_CONTENTS);
       page_part_ftab_first = NULL;
 
       if (alloc_type == FILE_ALLOC_TABLE_PAGE_FULL_SECTOR)
@@ -4860,6 +4938,10 @@ file_table_move_partial_sectors_to_header (THREAD_ENTRY * thread_p, PAGE_PTR pag
 
 	  log_append_undoredo_data2 (thread_p, RVFL_FHEAD_CONVERT_FTAB_TO_USER, NULL, page_fhead, NULL_OFFSET, 0, 0,
 				     NULL, NULL);
+
+	  /* arm the faults that file_alloc injects into this allocation */
+	  FI_SET (thread_p, FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_FAIL, 1);
+	  FI_SET (thread_p, FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_HOLD, 1);
 	}
     }
 
@@ -4946,6 +5028,7 @@ file_table_append_full_sector_page (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead
       ASSERT_ERROR_AND_SET (error_code);
       return error_code;
     }
+  pgbuf_init_new_page (thread_p, page_ftab, TDE_ALGORITHM_NONE, FILE_IS_TEMPORARY (fhead));
   pgbuf_set_page_ptype (thread_p, page_ftab, PAGE_FTAB);
 
   /* init new table extensible data */
@@ -5440,16 +5523,6 @@ file_alloc (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_INIT_PAGE_FUNC f_in
 	  ASSERT_ERROR_AND_SET (error_code);
 	  goto exit;
 	}
-      error_code = f_init (thread_p, page_alloc, f_init_args);
-      if (error_code != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  pgbuf_unfix (thread_p, page_alloc);
-	  goto exit;
-	}
-
-      assert (pgbuf_get_page_ptype (thread_p, page_alloc) != PAGE_UNKNOWN);
-
       tde_algo = file_get_tde_algorithm_internal (fhead);
 
 #if !defined (NDEBUG)
@@ -5465,7 +5538,39 @@ file_alloc (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_INIT_PAGE_FUNC f_in
       }
 #endif /* NDEBUG */
 
-      pgbuf_set_tde_algorithm (thread_p, page_alloc, tde_algo, FILE_IS_TEMPORARY (fhead));
+      /* before f_init, so that recovery inits the page the same way and f_init already writes an encrypted page */
+      pgbuf_init_new_page (thread_p, page_alloc, tde_algo, FILE_IS_TEMPORARY (fhead));
+      error_code = f_init (thread_p, page_alloc, f_init_args);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  pgbuf_unfix (thread_p, page_alloc);
+	  goto exit;
+	}
+
+      /* the new page is written over the reused table page: a test stops or fails the allocation here */
+#if !defined (NDEBUG)
+      if (fi_state (thread_p, FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_HOLD) == 1)
+	{
+	  int hold_seconds = 120;
+
+	  /* the test kills the server in the hold, and the restart must find the allocation in the log */
+	  logpb_force_flush_pages (thread_p);
+	  er_log_debug (ARG_FILE_LINE, "file_alloc: hold the allocation of page %d|%d, which reused the first "
+			"partial table page\n", VPID_AS_ARGS (vpid_out));
+	  (void) FI_TEST_ARG (thread_p, FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_HOLD, &hold_seconds, 1);
+	}
+#endif /* !NDEBUG */
+      if (FI_TEST (thread_p, FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_FAIL, 1) != NO_ERROR)
+	{
+	  /* the fault only logs a notification, so set the error that a failed init leaves */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  error_code = ER_GENERIC_ERROR;
+	  pgbuf_unfix (thread_p, page_alloc);
+	  goto exit;
+	}
+
+      assert (pgbuf_get_page_ptype (thread_p, page_alloc) != PAGE_UNKNOWN);
 
       if (page_out != NULL)
 	{
@@ -5494,6 +5599,10 @@ file_alloc (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_INIT_PAGE_FUNC f_in
   assert (error_code == NO_ERROR);
 
 exit:
+  /* the faults act on the allocation that armed them only */
+  FI_RESET (thread_p, FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_FAIL);
+  FI_RESET (thread_p, FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_HOLD);
+
   if (is_sysop_started)
     {
       if (error_code != NO_ERROR)
@@ -5758,6 +5867,135 @@ file_get_sticky_first_page (THREAD_ENTRY * thread_p, const VFID * vfid, VPID * v
     }
 
   pgbuf_unfix (thread_p, page_fhead);
+  return NO_ERROR;
+}
+
+/*
+ * file_header_fix_conditional () - read latch a file header page only if that needs no wait: file_destroy () latches
+ *				    the file header before every page of the file, which the caller may hold
+ *
+ * return          : error code
+ * thread_p (in)   : thread entry
+ * vpid_fhead (in) : the file header page
+ * page_out (out)  : the page read latched, or NULL
+ * busy (out)      : with a NULL page, true if the latch would wait; false if the page is deallocated
+ */
+static int
+file_header_fix_conditional (THREAD_ENTRY * thread_p, const VPID * vpid_fhead, PAGE_PTR * page_out, bool * busy)
+{
+  DISK_ISVALID isvalid;
+  bool deallocated;
+  int error_code = NO_ERROR;
+
+  *page_out = NULL;
+  *busy = false;
+
+  /* check the sector first (a fix in an unreserved sector asserts); sector table holders never wait for heap pages */
+  isvalid = disk_is_page_sector_reserved (thread_p, vpid_fhead->volid, vpid_fhead->pageid);
+  if (isvalid == DISK_INVALID)
+    {
+      return NO_ERROR;
+    }
+  else if (isvalid == DISK_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+  /* a conditional latch that fails sets no error: only what this fix sets is looked at, then dropped */
+  er_stack_push ();
+  *page_out = pgbuf_fix (thread_p, vpid_fhead, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, PGBUF_CONDITIONAL_LATCH);
+  deallocated = *page_out == NULL && er_errid () == ER_PB_BAD_PAGEID;
+  er_stack_pop ();
+  *busy = *page_out == NULL && !deallocated;
+  return NO_ERROR;
+}
+
+/*
+ * file_header_is_perm_heap () - is a latched page the file header of the permanent heap file vfid
+ *
+ * return          : true if it is
+ * thread_p (in)   : thread entry
+ * page_fhead (in) : the page, read or write latched
+ * vfid (in)       : the heap file
+ */
+static bool
+file_header_is_perm_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, const VFID * vfid)
+{
+  FILE_HEADER *fhead = (FILE_HEADER *) page_fhead;
+
+  return (pgbuf_get_page_ptype (thread_p, page_fhead) == PAGE_FTAB && VFID_EQ (&fhead->self, vfid)
+	  && !FILE_IS_TEMPORARY (fhead) && (fhead->type == FILE_HEAP || fhead->type == FILE_HEAP_REUSE_SLOTS));
+}
+
+/*
+ * file_probe_heap_header () - the header page of a heap file that may have been destroyed (and its pages reused)
+ *
+ * return              : error code
+ * thread_p (in)       : thread entry
+ * vfid (in)           : file identifier
+ * latch_condition (in): PGBUF_CONDITIONAL_LATCH if the caller holds a page of the heap (file_header_fix_conditional ())
+ * state (out)         : FILE_HEAP_HEADER_FOUND (vpid_out is set), _GONE or _UNKNOWN
+ * vpid_out (out)      : the heap header page
+ */
+int
+file_probe_heap_header (THREAD_ENTRY * thread_p, const VFID * vfid, PGBUF_LATCH_CONDITION latch_condition,
+			FILE_HEAP_HEADER_STATE * state, VPID * vpid_out)
+{
+  VPID vpid_fhead;
+  PAGE_PTR page_fhead = NULL;
+  FILE_HEADER *fhead = NULL;
+  int error_code = NO_ERROR;
+
+  *state = FILE_HEAP_HEADER_GONE;
+  VPID_SET_NULL (vpid_out);
+
+  FILE_GET_HEADER_VPID (vfid, &vpid_fhead);
+  if (latch_condition == PGBUF_UNCONDITIONAL_LATCH)
+    {
+      /* checks the sector too: the pages of a destroyed file are not all marked deallocated */
+      error_code = pgbuf_fix_if_not_deallocated (thread_p, &vpid_fhead, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH,
+						 &page_fhead);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
+  else
+    {
+      bool busy;
+
+      assert (latch_condition == PGBUF_CONDITIONAL_LATCH);
+      error_code = file_header_fix_conditional (thread_p, &vpid_fhead, &page_fhead, &busy);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      if (busy)
+	{
+	  *state = FILE_HEAP_HEADER_UNKNOWN;
+	  return NO_ERROR;
+	}
+    }
+  if (page_fhead == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  fhead = (FILE_HEADER *) page_fhead;
+  if (file_header_is_perm_heap (thread_p, page_fhead, vfid))
+    {
+      if (VPID_ISNULL (&fhead->vpid_sticky_first))
+	{
+	  /* being created */
+	  *state = FILE_HEAP_HEADER_UNKNOWN;
+	}
+      else
+	{
+	  *state = FILE_HEAP_HEADER_FOUND;
+	  *vpid_out = fhead->vpid_sticky_first;
+	}
+    }
+  pgbuf_unfix_and_init (thread_p, page_fhead);
   return NO_ERROR;
 }
 
@@ -6219,7 +6457,7 @@ file_dealloc (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid, FIL
   /* update file header */
   file_header_update_mark_deleted (thread_p, page_fhead, 1);
 
-  file_log ("file_dealloc", "file %d|%d marked vpid %|%d as deleted", VFID_AS_ARGS (vfid), VPID_AS_ARGS (vpid));
+  file_log ("file_dealloc", "file %d|%d marked vpid %d|%d as deleted", VFID_AS_ARGS (vfid), VPID_AS_ARGS (vpid));
 
   /* done */
   assert (error_code != NO_ERROR);
@@ -6414,7 +6652,7 @@ file_perm_dealloc (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, const VPID * vp
 	      return error_code;
 	    }
 
-	  pgbuf_dealloc_page (thread_p, page_dealloc);
+	  pgbuf_dealloc_page (thread_p, page_dealloc, PGBUF_DEALLOC_KEEP_CONTENTS);
 	  perfmon_inc_stat (thread_p, PSTAT_FILE_NUM_PAGE_DEALLOCS);
 	}
 
@@ -6489,6 +6727,7 @@ file_perm_dealloc (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, const VPID * vp
 	      ASSERT_ERROR_AND_SET (error_code);
 	      goto exit;
 	    }
+	  pgbuf_init_new_page (thread_p, page_ftab, TDE_ALGORITHM_NONE, FILE_IS_TEMPORARY (fhead));
 	  pgbuf_set_page_ptype (thread_p, page_ftab, PAGE_FTAB);
 
 	  /* init new extensible data and add new partial sector */
@@ -6532,7 +6771,10 @@ file_perm_dealloc (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, const VPID * vp
       goto exit;
     }
 
-  pgbuf_dealloc_page (thread_p, page_dealloc);
+  /* the deallocation of a user page is final (see file_dealloc); a table page comes back to life if the system
+   * operation is rolled back */
+  pgbuf_dealloc_page (thread_p, page_dealloc,
+		      alloc_type == FILE_ALLOC_USER_PAGE ? PGBUF_DEALLOC_CLEAR_CONTENTS : PGBUF_DEALLOC_KEEP_CONTENTS);
   perfmon_inc_stat (thread_p, PSTAT_FILE_NUM_PAGE_DEALLOCS);
 
   /* done */
@@ -6849,20 +7091,18 @@ end:
 }
 
 /*
- * file_check_vpid () - check vpid is one of the file's user pages
+ * file_header_has_vpid () - check whether vpid is one of the user pages of the file whose header the caller latched
  *
  * return           : DISK_INVALID if page does not belong to file, DISK_ERROR for errors and DISK_VALID for successful
  *                    check
  * thread_p (in)    : thread entry
- * vfid (in)        : file identifier
+ * page_fhead (in)  : the file header page, read or write latched
  * vpid_lookup (in) : checked VPID
  */
-DISK_ISVALID
-file_check_vpid (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid_lookup)
+static DISK_ISVALID
+file_header_has_vpid (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, const VPID * vpid_lookup)
 {
-  VPID vpid_fhead;
-  PAGE_PTR page_fhead;
-  FILE_HEADER *fhead;
+  FILE_HEADER *fhead = (FILE_HEADER *) page_fhead;
   PAGE_PTR page_ftab = NULL;
   VSID vsid_lookup;
   bool found;
@@ -6871,17 +7111,6 @@ file_check_vpid (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid_l
   FILE_EXTENSIBLE_DATA *extdata_full_ftab;
   FILE_EXTENSIBLE_DATA *extdata_user_page_ftab;
   DISK_ISVALID isvalid = DISK_VALID;
-
-  FILE_GET_HEADER_VPID (vfid, &vpid_fhead);
-  page_fhead = pgbuf_fix (thread_p, &vpid_fhead, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
-  if (page_fhead == NULL)
-    {
-      ASSERT_ERROR ();
-      return DISK_ERROR;
-    }
-
-  fhead = (FILE_HEADER *) page_fhead;
-  file_header_sanity_check (thread_p, fhead);
 
   /* first search the VPID in sector tables: partial, then full. */
   VSID_FROM_VPID (&vsid_lookup, vpid_lookup);
@@ -6907,7 +7136,6 @@ file_check_vpid (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid_l
       else
 	{
 	  /* not ok */
-	  assert_release (false);
 	  isvalid = DISK_INVALID;
 	  goto exit;
 	}
@@ -6930,7 +7158,6 @@ file_check_vpid (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid_l
       if (!found)
 	{
 	  /* not ok */
-	  assert_release (false);
 	  isvalid = DISK_INVALID;
 	  goto exit;
 	}
@@ -6956,7 +7183,6 @@ file_check_vpid (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid_l
       if (!found)
 	{
 	  /* not ok */
-	  assert_release (false);
 	  isvalid = DISK_INVALID;
 	  goto exit;
 	}
@@ -6965,7 +7191,6 @@ file_check_vpid (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid_l
       if (FILE_USER_PAGE_IS_MARKED_DELETED (vpid_in_table))
 	{
 	  /* not ok */
-	  assert_release (false);
 	  isvalid = DISK_INVALID;
 	  goto exit;
 	}
@@ -6980,11 +7205,105 @@ exit:
     {
       pgbuf_unfix (thread_p, page_ftab);
     }
-  if (page_fhead != NULL)
+  return isvalid;
+}
+
+/*
+ * file_is_vpid_in_file () - check whether vpid is one of the file's user pages
+ *
+ * return           : DISK_INVALID if page does not belong to file, DISK_ERROR for errors and DISK_VALID for successful
+ *                    check
+ * thread_p (in)    : thread entry
+ * vfid (in)        : file identifier
+ * vpid_lookup (in) : checked VPID
+ */
+DISK_ISVALID
+file_is_vpid_in_file (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid_lookup)
+{
+  VPID vpid_fhead;
+  PAGE_PTR page_fhead;
+  DISK_ISVALID isvalid;
+
+  FILE_GET_HEADER_VPID (vfid, &vpid_fhead);
+  page_fhead = pgbuf_fix (thread_p, &vpid_fhead, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  if (page_fhead == NULL)
     {
-      pgbuf_unfix (thread_p, page_fhead);
+      ASSERT_ERROR ();
+      return DISK_ERROR;
+    }
+
+  file_header_sanity_check (thread_p, (FILE_HEADER *) page_fhead);
+  isvalid = file_header_has_vpid (thread_p, page_fhead, vpid_lookup);
+  pgbuf_unfix (thread_p, page_fhead);
+  return isvalid;
+}
+
+/*
+ * file_check_vpid () - check vpid is one of the file's user pages and assert if it is not
+ */
+DISK_ISVALID
+file_check_vpid (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid_lookup)
+{
+  DISK_ISVALID isvalid = file_is_vpid_in_file (thread_p, vfid, vpid_lookup);
+
+  if (isvalid == DISK_INVALID)
+    {
+      /* Preserve the legacy consistency-check contract: debug builds abort, while release builds log
+       * ER_FAILED_ASSERTION as a notification. */
+      assert_release (false);
     }
   return isvalid;
+}
+
+/*
+ * file_probe_heap_page () - whether a page is one of the user pages of a permanent heap file, for a caller that holds a
+ *			     heap page: the file header is latched conditionally (file_header_fix_conditional ())
+ *
+ * return        : error code (state is then FILE_HEAP_PAGE_BUSY)
+ * thread_p (in) : thread entry
+ * vfid (in)     : the heap file
+ * vpid (in)     : the page
+ * state (out)   : FILE_HEAP_PAGE_OWNED, _NOT_OWNED or _BUSY
+ */
+int
+file_probe_heap_page (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid, FILE_HEAP_PAGE_STATE * state)
+{
+  VPID vpid_fhead;
+  PAGE_PTR page_fhead = NULL;
+  DISK_ISVALID isvalid;
+  bool busy;
+  int error_code = NO_ERROR;
+
+  *state = FILE_HEAP_PAGE_NOT_OWNED;
+
+  FILE_GET_HEADER_VPID (vfid, &vpid_fhead);
+  error_code = file_header_fix_conditional (thread_p, &vpid_fhead, &page_fhead, &busy);
+  if (error_code != NO_ERROR)
+    {
+      *state = FILE_HEAP_PAGE_BUSY;
+      return error_code;
+    }
+  if (page_fhead == NULL)
+    {
+      *state = busy ? FILE_HEAP_PAGE_BUSY : FILE_HEAP_PAGE_NOT_OWNED;
+      return NO_ERROR;
+    }
+
+  if (file_header_is_perm_heap (thread_p, page_fhead, vfid))
+    {
+      isvalid = file_header_has_vpid (thread_p, page_fhead, vpid);
+      if (isvalid == DISK_ERROR)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  *state = FILE_HEAP_PAGE_BUSY;
+	}
+      else if (isvalid == DISK_VALID)
+	{
+	  *state = FILE_HEAP_PAGE_OWNED;
+	}
+    }
+  pgbuf_unfix_and_init (thread_p, page_fhead);
+  return error_code;
 }
 
 /*
@@ -7979,6 +8298,7 @@ file_numerable_add_page (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, const VPI
 	  ASSERT_ERROR_AND_SET (error_code);
 	  goto exit;
 	}
+      pgbuf_init_new_page (thread_p, page_ftab, TDE_ALGORITHM_NONE, FILE_IS_TEMPORARY (fhead));
       page_extdata = page_ftab;
       pgbuf_set_page_ptype (thread_p, page_ftab, PAGE_FTAB);
 
@@ -9199,11 +9519,14 @@ file_temp_preserve (THREAD_ENTRY * thread_p, const VFID * vfid)
 static int
 file_tempcache_init (void)
 {
-  int memsize = 0;
+  size_t memsize = 0;
 #if defined (SERVER_MODE)
   int ntrans = logtb_get_number_of_total_tran_indices () + 1;
+  /* the free entries are a cache for the transactions that work, as in develop sized before 2PC branches had indices */
+  int nworking = MAX_NTRANS + 1;
 #else
   int ntrans = 1;
+  int nworking = 1;
 #endif
 
   /* file_Tempcache.tran_files cannot be NULL if file_Tempcache is initialized */
@@ -9211,7 +9534,7 @@ file_tempcache_init (void)
 
   /* initialize free entry list... used to avoid entry allocation/deallocation */
   file_Tempcache.free_entries = NULL;
-  file_Tempcache.nfree_entries_max = ntrans * 8;	/* I set 8 per transaction, maybe there is a better value */
+  file_Tempcache.nfree_entries_max = nworking * 8;	/* I set 8 per transaction, maybe there is a better value */
   file_Tempcache.nfree_entries = 0;
 
   /* initialize temporary file cache. we keep two separate lists for numerable and regular files */
@@ -9236,22 +9559,83 @@ file_tempcache_init (void)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset (file_Tempcache.tran_files, 0, memsize);
-
-
   for (int i = 0; i < ntrans; i++)
     {
-      pthread_mutex_init (&file_Tempcache.tran_files[i].mutex, NULL);
-#if !defined (NDEBUG)
-      file_Tempcache.tran_files[i].owner_mutex = -1;
-#endif
+      file_tempcache_init_tran_entry (&file_Tempcache.tran_files[i]);
     }
+  file_Tempcache.ntran_files = ntrans;
 
   /* stats */
   memset (&file_Tempcache.spacedb_temp, 0, sizeof (file_Tempcache.spacedb_temp));
 
   /* all ok */
   return NO_ERROR;
+}
+
+/*
+ * file_tempcache_expand () - grow the per transaction temporary file lists
+ *
+ * return : ER_OUT_OF_VIRTUAL_MEMORY or NO_ERROR
+ *
+ *   total_indices(in): new number of transaction indices
+ *
+ * Note: tran_files is indexed by transaction index, so it has to cover every
+ *     index the transaction table can hand out. realloc is the only failure
+ *     point, so a failure leaves the cache untouched.
+ *
+ *     Growing in place moves the existing entries and the mutex each one carries.
+ *     See lock_expand_tran_lock_slots () for what makes that safe during recovery.
+ */
+static int
+file_tempcache_expand (int total_indices)
+{
+  FILE_TEMPCACHE_TRAN_ENTRY *new_tran_files;
+  int ntrans = total_indices + 1;	/* the spare slot file_tempcache_init () keeps */
+  size_t memsize;
+  int i;
+
+  if (file_Tempcache.tran_files == NULL || ntrans <= file_Tempcache.ntran_files)
+    {
+      /* not initialized yet, or already large enough */
+      return NO_ERROR;
+    }
+
+  memsize = ntrans * sizeof (FILE_TEMPCACHE_TRAN_ENTRY);
+  new_tran_files = (FILE_TEMPCACHE_TRAN_ENTRY *) realloc (file_Tempcache.tran_files, memsize);
+  if (new_tran_files == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  file_Tempcache.tran_files = new_tran_files;
+
+  for (i = file_Tempcache.ntran_files; i < ntrans; i++)
+    {
+      file_tempcache_init_tran_entry (&file_Tempcache.tran_files[i]);
+    }
+
+  file_Tempcache.ntran_files = ntrans;
+
+  return NO_ERROR;
+}
+
+/*
+ * file_tempcache_init_tran_entry () - set up the temporary file list of one transaction index
+ *
+ * return : void
+ *
+ *   entry (out) : the list
+ *
+ * Note: file_tempcache_init () and file_tempcache_expand () set up their lists with this.
+ */
+static void
+file_tempcache_init_tran_entry (FILE_TEMPCACHE_TRAN_ENTRY * entry)
+{
+  memset (entry, 0, sizeof (FILE_TEMPCACHE_TRAN_ENTRY));
+  pthread_mutex_init (&entry->mutex, NULL);
+#if !defined (NDEBUG)
+  entry->owner_mutex = -1;
+#endif
 }
 
 /*
@@ -9263,7 +9647,6 @@ static void
 file_tempcache_final (void)
 {
   int tran = 0;
-  int ntrans;
 
   /* file_Tempcache.tran_files cannot be NULL if file_Tempcache is initialized */
   if (file_Tempcache.tran_files == NULL)
@@ -9271,16 +9654,11 @@ file_tempcache_final (void)
       return;
     }
 
-#if defined (SERVER_MODE)
-  ntrans = logtb_get_number_of_total_tran_indices ();
-#else
-  ntrans = 1;
-#endif
-
   file_tempcache_lock ();
 
-  /* free all transaction lists... they should be empty anyway, but be conservative */
-  for (tran = 0; tran < ntrans; tran++)
+  /* Walk what was actually allocated. Reading the transaction index count again here
+   * would miss any growth this cache did not follow, and walk past the array. */
+  for (tran = 0; tran < file_Tempcache.ntran_files; tran++)
     {
       file_tempcache_lock_tran_entry (&file_Tempcache.tran_files[tran]);
       if (file_Tempcache.tran_files[tran].head != NULL)
@@ -9292,6 +9670,7 @@ file_tempcache_final (void)
       pthread_mutex_destroy (&file_Tempcache.tran_files[tran].mutex);
     }
   free_and_init (file_Tempcache.tran_files);
+  file_Tempcache.ntran_files = 0;
 
   /* temporary volumes are removed, we don't have to destroy files */
   file_tempcache_free_entry_list (&file_Tempcache.cached_not_numerable);
@@ -10463,6 +10842,7 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
   int error_code = NO_ERROR;
 #if defined (SERVER_MODE)
   bool is_dropped = false;
+  MVCCID oldest_visible_mvccid;
 #endif
 
   assert (log_check_system_op_is_started (thread_p));
@@ -10481,9 +10861,13 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
   context->hfid_out->vfid.fileid = item->fileid;
 
 #if defined (SERVER_MODE)
-  /* we need it to check vacuum won't consider this dropped. */
-  error_code = vacuum_is_file_dropped (thread_p, &is_dropped, &context->hfid_out->vfid,
-				       logtb_get_current_mvccid (thread_p));
+  /* vacuum skips every record of this VFID whose MVCCID precedes the one of its dropped-file entry. any active
+   * transaction, not only this one, may write the reused file, so check with the global oldest visible MVCCID, which
+   * never follows an active MVCCID: reuse the file only when no active transaction got its MVCCID before the drop.
+   * the oldest visible MVCCID also stays behind a snapshot older than the drop, so an old reader defers the reuse
+   * too; a new heap gets a new file meanwhile. */
+  oldest_visible_mvccid = log_Gl.mvcc_table.get_global_oldest_visible ();
+  error_code = vacuum_is_file_dropped (thread_p, &is_dropped, &context->hfid_out->vfid, oldest_visible_mvccid);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -10492,9 +10876,9 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
     }
   if (is_dropped)
     {
-      file_log ("file_tracker_item_reuse_heap", "can't reuse heap file %d|%d with mvccid %llu because vacuum thinks it "
-		"is dropped.\n", VFID_AS_ARGS (&context->hfid_out->vfid),
-		(unsigned long long) logtb_get_current_mvccid (thread_p));
+      file_log ("file_tracker_item_reuse_heap", "can't reuse heap file %d|%d with oldest visible mvccid %llu because "
+		"vacuum thinks it is dropped.\n", VFID_AS_ARGS (&context->hfid_out->vfid),
+		(unsigned long long) oldest_visible_mvccid);
       VFID_SET_NULL (&context->hfid_out->vfid);
       return NO_ERROR;
     }
@@ -10871,14 +11255,16 @@ exit:
 #endif /* SA_MODE */
 
 /*
- * file_tracker_get_and_protect () - get a file from tracker. if we want to get b-tree or heap files, we must first
- *                                   protect them by locking class.
+ * file_tracker_get_and_protect () - get a file from tracker. mutable files owned by a class (FILE_HEAP,
+ *                                   FILE_HEAP_REUSE_SLOTS, FILE_MULTIPAGE_OBJECT_HEAP, FILE_BTREE,
+ *                                   FILE_BTREE_OVERFLOW_KEY and FILE_OOS) can be destroyed together with their class
+ *                                   at run-time, so they must first be protected by locking their class.
  *
  * return            : error code
  * thread_p (in)     : thread entry
  * desired_type (in) : desired file type. FILE_UNKNOWN_TYPE for any type.
  * item (in)         : tracker item
- * class_oid (out)   : output locked class OID (for b-tree and heap). NULL OID if no class is locked.
+ * class_oid (out)   : output locked class OID. NULL OID if no class is locked.
  * stop (out)        : output true when item is accepted
  */
 STATIC_INLINE int
@@ -10895,9 +11281,10 @@ file_tracker_get_and_protect (THREAD_ENTRY * thread_p, FILE_TYPE desired_type, F
   /* how it works:
    * this is part of the tracker iterate without holding latch on tracker during the entire iteration. however, it can
    * only work if the files processed outside latch are protected from being destroyed. otherwise, resuming is
-   * impossible. most file types are not mutable, so they don't need protection. however, for b-tree and heap files we
-   * need to read class OID from descriptor and try to lock it (conditionally!). this is a best-effort approach, if the
-   * locking fails, we just skip the file. */
+   * impossible. most file types are not mutable, so they don't need protection. however, class-owned files (heap,
+   * heap overflow, b-tree, b-tree overflow key and OOS files) can be destroyed together with their class, so for them
+   * we read the class OID from the file descriptor and try to lock it (conditionally!). this is a best-effort
+   * approach; if locking fails, we just skip the file. */
 
   /* check file type is right */
   switch (desired_type)
@@ -10914,6 +11301,10 @@ file_tracker_get_and_protect (THREAD_ENTRY * thread_p, FILE_TYPE desired_type, F
 	  return NO_ERROR;
 	}
       break;
+    case FILE_OOS:
+      /* iterating OOS files is supported now that FILE_OOS descriptors store their owner class. accept only an exact
+       * type match, same as the default case below. */
+      /* FALLTHRU */
     default:
       /* accept the exact file type */
       if ((FILE_TYPE) item->type != desired_type)
@@ -10925,7 +11316,8 @@ file_tracker_get_and_protect (THREAD_ENTRY * thread_p, FILE_TYPE desired_type, F
     }
 
   /* now we need to make sure the file is protected. most types are not mutable (cannot be created or destroyed during
-   * run-time), but b-tree and heap files must be protected by lock. */
+   * run-time), but the class-owned file types listed below can be destroyed with their class, so they must be
+   * protected by lock. */
   switch ((FILE_TYPE) item->type)
     {
     case FILE_HEAP:
@@ -10941,6 +11333,7 @@ file_tracker_get_and_protect (THREAD_ENTRY * thread_p, FILE_TYPE desired_type, F
     case FILE_BTREE:
     case FILE_MULTIPAGE_OBJECT_HEAP:
     case FILE_BTREE_OVERFLOW_KEY:
+    case FILE_OOS:
       /* we need to protect with lock. fall through */
       break;
     default:
@@ -10966,6 +11359,9 @@ file_tracker_get_and_protect (THREAD_ENTRY * thread_p, FILE_TYPE desired_type, F
     {
     case FILE_BTREE:
       *class_oid = fhead->descriptor.btree.class_oid;
+      break;
+    case FILE_OOS:
+      *class_oid = fhead->descriptor.heap_oos.class_oid;
       break;
     case FILE_HEAP:
     case FILE_HEAP_REUSE_SLOTS:
@@ -11015,7 +11411,7 @@ file_tracker_get_and_protect (THREAD_ENTRY * thread_p, FILE_TYPE desired_type, F
  * thread_p (in)      : thread entry
  * desired_ftype (in) : desired type
  * vfid (in)          : file identifier and iterator cursor. iterate must start with a NULL identifier
- * class_oid (in)     : locked class OID (used to protect b-tree and heap files)
+ * class_oid (in)     : locked class OID (used to protect class-owned files: heap, b-tree and OOS files)
  */
 int
 file_tracker_interruptable_iterate (THREAD_ENTRY * thread_p, FILE_TYPE desired_ftype, VFID * vfid, OID * class_oid)
@@ -11038,8 +11434,8 @@ file_tracker_interruptable_iterate (THREAD_ENTRY * thread_p, FILE_TYPE desired_f
   assert (class_oid != NULL);
 
   /* how it works:
-   * start from given VFID and get a new file of desired type. for b-tree and heap files, we also need to lock their
-   * class OID in order to protect them from being removed. otherwise we could not resume in next iteration. */
+   * start from given VFID and get a new file of desired type. class-owned files (heap, b-tree and OOS files) also
+   * require a class lock to protect them from being removed; otherwise iteration could not safely resume. */
 
   page_track_head = pgbuf_fix (thread_p, &file_Tracker_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
   if (page_track_head == NULL)
@@ -11349,6 +11745,9 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
 	case FILE_MULTIPAGE_OBJECT_HEAP:
 	  class_oid_p = &fhead->descriptor.heap_overflow.class_oid;
 	  break;
+	case FILE_OOS:
+	  class_oid_p = &fhead->descriptor.heap_oos.class_oid;
+	  break;
 	case FILE_BTREE:
 	  class_oid_p = &fhead->descriptor.btree.class_oid;
 	  break;
@@ -11522,6 +11921,9 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
     case FILE_MULTIPAGE_OBJECT_HEAP:
       class_oid_p = &fhead->descriptor.heap_overflow.class_oid;
       break;
+    case FILE_OOS:
+      class_oid_p = &fhead->descriptor.heap_oos.class_oid;
+      break;
     case FILE_BTREE:
       class_oid_p = &fhead->descriptor.btree.class_oid;
       break;
@@ -11599,6 +12001,13 @@ file_delete_invalid_file (THREAD_ENTRY * thread_p,
   for (const auto &[vfid, file_type]:invalid_files)
 // *INDENT-ON*
   {
+    bool is_heap = file_type == FILE_HEAP || file_type == FILE_HEAP_REUSE_SLOTS;
+
+    if (is_heap)
+      {
+	/* the bestspace upkeep holds no lock on the class: keep it away while file_destroy () latches every page */
+	heap_bestspace_quiesce (&vfid, true);
+      }
     log_sysop_start (thread_p);
 
     /* unlike a DROP, nothing notified vacuum of this file. do it first, so that no vacuum worker fixes its pages
@@ -11607,6 +12016,10 @@ file_delete_invalid_file (THREAD_ENTRY * thread_p,
       {
 	ASSERT_ERROR_AND_SET (error_code);
 	log_sysop_abort (thread_p);
+	if (is_heap)
+	  {
+	    heap_bestspace_end_quiesce (&vfid);
+	  }
 	return error_code;
       }
 
@@ -11614,10 +12027,18 @@ file_delete_invalid_file (THREAD_ENTRY * thread_p,
       {
 	ASSERT_ERROR_AND_SET (error_code);
 	log_sysop_abort (thread_p);
+	if (is_heap)
+	  {
+	    heap_bestspace_end_quiesce (&vfid);
+	  }
 	return error_code;
       }
 
     log_sysop_commit (thread_p);
+    if (is_heap)
+      {
+	heap_bestspace_end_quiesce (&vfid);
+      }
 
     switch (file_type)
       {
@@ -11626,6 +12047,11 @@ file_delete_invalid_file (THREAD_ENTRY * thread_p,
 	++(*heap);
 	break;
       case FILE_MULTIPAGE_OBJECT_HEAP:
+	++(*heap_ovf);
+	break;
+      case FILE_OOS:
+	/* OOS is per-heap overflow storage; count it as a heap overflow file to keep the four-counter output of
+	 * cleanfiledb stable. */
 	++(*heap_ovf);
 	break;
       case FILE_BTREE:
@@ -11804,9 +12230,21 @@ file_tracker_item_delete_target_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_
 	      return error_code;
 	    }
 
-	  if (file_destroy (thread_p, target_vfid, false) != NO_ERROR)
+	  bool is_heap = file_type == FILE_HEAP || file_type == FILE_HEAP_REUSE_SLOTS;
+
+	  if (is_heap)
 	    {
-	      ASSERT_ERROR_AND_SET (error_code);
+	      /* the bestspace upkeep holds no class lock: keep it away while file_destroy () latches every page */
+	      heap_bestspace_quiesce (target_vfid, true);
+	    }
+	  error_code = file_destroy (thread_p, target_vfid, false);
+	  if (is_heap)
+	    {
+	      heap_bestspace_end_quiesce (target_vfid);
+	    }
+	  if (error_code != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
 
 	      log_sysop_abort (thread_p);
 
@@ -12241,6 +12679,10 @@ file_tracker_item_spacedb (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FILE_
       /* index file */
       spacedb_ftype = SPACEDB_INDEX_FILE;
       break;
+    case FILE_OOS:
+      /* OOS file of a heap; counted apart from the heap file itself */
+      spacedb_ftype = SPACEDB_OOS_FILE;
+      break;
     case FILE_HEAP:
     case FILE_HEAP_REUSE_SLOTS:
     case FILE_MULTIPAGE_OBJECT_HEAP:
@@ -12453,10 +12895,22 @@ xfile_apply_tde_to_class_files (THREAD_ENTRY * thread_p, const OID * class_oid)
       goto exit;
     }
 
-  error_code = file_apply_tde_algorithm (thread_p, &hfid.vfid, tde_algo);
+  error_code = file_get_tde_algorithm (thread_p, &hfid.vfid, PGBUF_UNCONDITIONAL_LATCH, &prev_tde_algo);
   if (error_code != NO_ERROR)
     {
       goto exit;
+    }
+  if (prev_tde_algo != tde_algo)
+    {
+      /* the bestspace upkeep holds no class lock and may wait for heap pages with the heap header latched: keep it
+       * away while every page is latched. The map stays loaded: encryption does not change free space */
+      heap_bestspace_quiesce (&hfid.vfid, false);
+      error_code = file_apply_tde_algorithm (thread_p, &hfid.vfid, tde_algo);
+      heap_bestspace_end_quiesce (&hfid.vfid);
+      if (error_code != NO_ERROR)
+	{
+	  goto exit;
+	}
     }
 
   if (heap_ovf_find_vfid (thread_p, &hfid, &hovf_vfid, false, PGBUF_UNCONDITIONAL_LATCH) != NULL)
@@ -12468,6 +12922,28 @@ xfile_apply_tde_to_class_files (THREAD_ENTRY * thread_p, const OID * class_oid)
 	  goto exit;
 	}
     }
+
+  /* apply to OOS file (if it has been lazily created already).
+   * Lazy creation that happens after this point applies TDE inline in
+   * heap_oos_find_vfid (docreate=true branch). */
+  {
+    VFID oos_vfid;
+    VFID_SET_NULL (&oos_vfid);
+    if (!heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, false))
+      {
+	/* genuine failure reading the heap header, not "no OOS file" */
+	ASSERT_ERROR_AND_SET (error_code);
+	goto exit;
+      }
+    if (!VFID_ISNULL (&oos_vfid))
+      {
+	error_code = file_apply_tde_algorithm (thread_p, &oos_vfid, tde_algo);
+	if (error_code != NO_ERROR)
+	  {
+	    goto exit;
+	  }
+      }
+  }
 
   or_repr = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &idx_in_cache);
   if (or_repr == NULL)
@@ -12585,6 +13061,180 @@ file_extdata_collect_data_sectors_full (THREAD_ENTRY * thread_p, const void *ite
 }
 
 /*
+ * file_extdata_collect_nonempty_sectors_part () - collect FILE_PARTIAL_SECTOR that has a page allocated
+ *
+ * return        : NO_ERROR
+ * thread_p (in) : thread entry
+ * item (in)     : item (FILE_PARTIAL_SECTOR)
+ * index (in)    : index
+ * stop (out)    : ignored
+ * args (in/out) : FILE_FTAB_COLLECTOR *
+ */
+static int
+file_extdata_collect_nonempty_sectors_part (THREAD_ENTRY * thread_p, const void *item, int index_unused, bool * stop,
+					    void *args)
+{
+  FILE_PARTIAL_SECTOR *partsect = (FILE_PARTIAL_SECTOR *) item;
+
+  if (partsect->page_bitmap == FILE_EMPTY_PAGE_BITMAP)
+    {
+      return NO_ERROR;
+    }
+  return file_extdata_collect_data_sectors_part (thread_p, item, index_unused, stop, args);
+}
+
+/*
+ * file_table_pages_to_buffer () - read a file table's pages into the page buffer, holding no latch between them
+ *   return: error code (a page that is no table page any more ends the walk without an error)
+ *   vpid_first(in): the first page after the file header of a table's chain; may be NULL
+ *   max_pages(in): the file's table pages (bounds a walk that follows a link read without the header latch)
+ *
+ * Note: file_get_all_data_sectors () reads the same pages again under the file header latch, which stops every
+ *	 allocation and deallocation in the file; read here first, they are in the buffer then and the latch is
+ *	 held for no disk read.  Without the header latch the chain may change under the walk, so nothing read here
+ *	 is used.
+ */
+static int
+file_table_pages_to_buffer (THREAD_ENTRY * thread_p, const VPID * vpid_first, int max_pages)
+{
+  VPID vpid = *vpid_first;
+  PAGE_PTR page;
+
+  while (!VPID_ISNULL (&vpid) && max_pages-- > 0)
+    {
+      page = pgbuf_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+      if (page == NULL)
+	{
+	  int error_code = er_errid ();
+
+	  if (error_code == NO_ERROR || error_code == ER_PB_BAD_PAGEID)
+	    {
+	      er_clear ();
+	      return NO_ERROR;
+	    }
+	  return error_code;
+	}
+      if (pgbuf_get_page_ptype (thread_p, page) != PAGE_FTAB)
+	{
+	  pgbuf_unfix (thread_p, page);
+	  return NO_ERROR;
+	}
+      vpid = ((FILE_EXTENSIBLE_DATA *) page)->vpid_next;
+      pgbuf_unfix (thread_p, page);
+    }
+  return NO_ERROR;
+}
+
+/*
+ * file_collect_data_sectors () - collect the data sectors of a file whose header page the caller holds latched
+ *
+ * return        : NO_ERROR or error code
+ * thread_p (in) : thread entry
+ * page_fhead (in/out) : file header page, read latched by the caller; the latch is released here (NULL on return)
+ * nonempty_only (in) : leave out the sectors with no page allocated (a file table page counts as allocated)
+ * collector_out(out): the sectors, file table pages removed from their bitmaps
+ */
+static int
+file_collect_data_sectors (THREAD_ENTRY * thread_p, PAGE_PTR * page_fhead, bool nonempty_only,
+			   FILE_FTAB_COLLECTOR * collector_out)
+{
+  VPID vpid_fhead;
+  FILE_HEADER *fhead = NULL;
+  FILE_EXTENSIBLE_DATA *extdata_ftab = NULL;
+  FILE_FTAB_COLLECTOR ftab_collector;
+  int i;
+  int error_code = NO_ERROR;
+
+  pgbuf_get_vpid (*page_fhead, &vpid_fhead);
+  fhead = (FILE_HEADER *) (*page_fhead);
+  collector_out->npages = 0;
+  collector_out->nsects = 0;
+  collector_out->partsect_ftab =
+    (FILE_PARTIAL_SECTOR *) db_private_alloc (thread_p, fhead->n_sector_total * sizeof (FILE_PARTIAL_SECTOR));
+
+  if (collector_out->partsect_ftab == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      fhead->n_sector_total * sizeof (FILE_PARTIAL_SECTOR));
+      pgbuf_unfix_and_init (thread_p, *page_fhead);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  ftab_collector.npages = 0;
+  ftab_collector.nsects = 0;
+  ftab_collector.partsect_ftab =
+    (FILE_PARTIAL_SECTOR *) db_private_alloc (thread_p, fhead->n_page_ftab * sizeof (FILE_PARTIAL_SECTOR));
+
+  if (ftab_collector.partsect_ftab == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      fhead->n_page_ftab * sizeof (FILE_PARTIAL_SECTOR));
+      pgbuf_unfix_and_init (thread_p, *page_fhead);
+      db_private_free_and_init (thread_p, collector_out->partsect_ftab);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  VSID_FROM_VPID (&ftab_collector.partsect_ftab[0].vsid, &vpid_fhead);
+  ftab_collector.partsect_ftab[0].page_bitmap = FILE_EMPTY_PAGE_BITMAP;
+  file_partsect_set_bit (&ftab_collector.partsect_ftab[0],
+			 file_partsect_pageid_to_offset (&ftab_collector.partsect_ftab[0], vpid_fhead.pageid));
+  ftab_collector.nsects = 1;
+  ftab_collector.npages = 1;
+
+  FILE_HEADER_GET_PART_FTAB (fhead, extdata_ftab);
+  error_code =
+    file_extdata_apply_funcs (thread_p, extdata_ftab, file_extdata_collect_ftab_pages, &ftab_collector,
+			      nonempty_only ? file_extdata_collect_nonempty_sectors_part :
+			      file_extdata_collect_data_sectors_part, collector_out, false, NULL, NULL);
+
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      pgbuf_unfix_and_init (thread_p, *page_fhead);
+      db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
+      db_private_free_and_init (thread_p, collector_out->partsect_ftab);
+      return ER_FAILED;
+    }
+
+  if (!FILE_IS_TEMPORARY (fhead))
+    {
+      FILE_HEADER_GET_FULL_FTAB (fhead, extdata_ftab);
+      error_code =
+	file_extdata_apply_funcs (thread_p, extdata_ftab, file_extdata_collect_ftab_pages, &ftab_collector,
+				  file_extdata_collect_data_sectors_full, collector_out, false, NULL, NULL);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  pgbuf_unfix_and_init (thread_p, *page_fhead);
+	  db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
+	  db_private_free_and_init (thread_p, collector_out->partsect_ftab);
+	  return ER_FAILED;
+	}
+    }
+
+  /* the header latch stops every allocation in this file; the table pages leave the list after it is released */
+  pgbuf_unfix_and_init (thread_p, *page_fhead);
+
+  /* VSID is the first member of FILE_PARTIAL_SECTOR, and a sector holds one entry in each collector */
+  qsort (ftab_collector.partsect_ftab, ftab_collector.nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+  for (i = 0; i < collector_out->nsects; i++)
+    {
+      FILE_PARTIAL_SECTOR *data_sec = &collector_out->partsect_ftab[i];
+      FILE_PARTIAL_SECTOR *ftab_sec =
+	(FILE_PARTIAL_SECTOR *) bsearch (&data_sec->vsid, ftab_collector.partsect_ftab, ftab_collector.nsects,
+					 sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+      if (ftab_sec != NULL)
+	{
+	  data_sec->page_bitmap &= ~ftab_sec->page_bitmap;
+	}
+    }
+
+  db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
+
+  return NO_ERROR;
+}
+
+/*
  * file_get_all_data_sectors () - collect all data sectors
  *
  * return        : NO_ERROR or error code
@@ -12599,8 +13249,6 @@ file_get_all_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_FTAB
   PAGE_PTR page_fhead;
   FILE_HEADER *fhead = NULL;
   FILE_EXTENSIBLE_DATA *extdata_ftab = NULL;
-  FILE_FTAB_COLLECTOR ftab_collector;
-  int i, j;
   int error_code = NO_ERROR;
 
   /* every failure return leaves the collector empty, so a caller may free it whatever it held before */
@@ -12617,93 +13265,112 @@ file_get_all_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_FTAB
     }
 
   fhead = (FILE_HEADER *) page_fhead;
-  collector_out->partsect_ftab =
-    (FILE_PARTIAL_SECTOR *) db_private_alloc (thread_p, fhead->n_sector_total * sizeof (FILE_PARTIAL_SECTOR));
-
-  if (collector_out->partsect_ftab == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      fhead->n_sector_total * sizeof (FILE_PARTIAL_SECTOR));
-      pgbuf_unfix (thread_p, page_fhead);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  ftab_collector.npages = 0;
-  ftab_collector.nsects = 0;
-  ftab_collector.partsect_ftab =
-    (FILE_PARTIAL_SECTOR *) db_private_alloc (thread_p, fhead->n_page_ftab * sizeof (FILE_PARTIAL_SECTOR));
-
-  if (ftab_collector.partsect_ftab == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      fhead->n_page_ftab * sizeof (FILE_PARTIAL_SECTOR));
-      pgbuf_unfix (thread_p, page_fhead);
-      db_private_free_and_init (thread_p, collector_out->partsect_ftab);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  VSID_FROM_VPID (&ftab_collector.partsect_ftab[0].vsid, &vpid_fhead);
-  ftab_collector.partsect_ftab[0].page_bitmap = FILE_EMPTY_PAGE_BITMAP;
-  file_partsect_set_bit (&ftab_collector.partsect_ftab[0],
-			 file_partsect_pageid_to_offset (&ftab_collector.partsect_ftab[0], vpid_fhead.pageid));
-  ftab_collector.nsects = 1;
-  ftab_collector.npages = 1;
-
-  FILE_HEADER_GET_PART_FTAB (fhead, extdata_ftab);
-  error_code =
-    file_extdata_apply_funcs (thread_p, extdata_ftab, file_extdata_collect_ftab_pages, &ftab_collector,
-			      file_extdata_collect_data_sectors_part, collector_out, false, NULL, NULL);
-
-  if (error_code != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
-      db_private_free_and_init (thread_p, collector_out->partsect_ftab);
-      pgbuf_unfix (thread_p, page_fhead);
-      return ER_FAILED;
-    }
-
   if (!FILE_IS_TEMPORARY (fhead))
     {
-      FILE_HEADER_GET_FULL_FTAB (fhead, extdata_ftab);
-      error_code =
-	file_extdata_apply_funcs (thread_p, extdata_ftab, file_extdata_collect_ftab_pages, &ftab_collector,
-				  file_extdata_collect_data_sectors_full, collector_out, false, NULL, NULL);
-      if (error_code != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
-	  db_private_free_and_init (thread_p, collector_out->partsect_ftab);
-	  pgbuf_unfix (thread_p, page_fhead);
-	  return ER_FAILED;
-	}
-    }
+      VPID vpid_part_next, vpid_full_next;
+      int n_page_ftab = fhead->n_page_ftab;
 
-  for (i = 0; i < ftab_collector.nsects; i++)
-    {
-      FILE_PARTIAL_SECTOR *ftab_sec = &ftab_collector.partsect_ftab[i];
-      FILE_PARTIAL_SECTOR *data_sec;
-      for (j = 0; j < collector_out->nsects; j++)
+      FILE_HEADER_GET_PART_FTAB (fhead, extdata_ftab);
+      vpid_part_next = extdata_ftab->vpid_next;
+      FILE_HEADER_GET_FULL_FTAB (fhead, extdata_ftab);
+      vpid_full_next = extdata_ftab->vpid_next;
+      if (!VPID_ISNULL (&vpid_part_next) || !VPID_ISNULL (&vpid_full_next))
 	{
-	  data_sec = &collector_out->partsect_ftab[j];
-	  if (VSID_EQ (&ftab_sec->vsid, &data_sec->vsid))
+	  /* the tables have pages of their own: bring them into the buffer before the header latch is held over
+	   * them, so that an allocation in this file does not wait for their disk reads */
+	  pgbuf_unfix_and_init (thread_p, page_fhead);
+	  error_code = file_table_pages_to_buffer (thread_p, &vpid_part_next, n_page_ftab);
+	  if (error_code == NO_ERROR)
 	    {
-	      data_sec->page_bitmap &= ~ftab_sec->page_bitmap;
-	      break;
+	      error_code = file_table_pages_to_buffer (thread_p, &vpid_full_next, n_page_ftab);
+	    }
+	  if (error_code != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error_code;
+	    }
+	  page_fhead = pgbuf_fix (thread_p, &vpid_fhead, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+	  if (page_fhead == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      return error_code;
 	    }
 	}
     }
 
-  pgbuf_unfix (thread_p, page_fhead);
-  db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
+  return file_collect_data_sectors (thread_p, &page_fhead, false, collector_out);
+}
+
+/*
+ * file_probe_heap_sectors () - the sectors of a heap file with an allocated page
+ *
+ * return              : error code (state is then FILE_HEAP_SECTORS_BUSY)
+ * thread_p (in)       : thread entry
+ * vfid (in)           : the heap file
+ * hdr_vpid (in)       : the heap header page
+ * state (out)         : FILE_HEAP_SECTORS_BUSY, _GONE or _COLLECTED
+ * n_sectors_out (out) : with _COLLECTED, the sectors with an allocated page (file table pages count)
+ * collector_out (out) : with _COLLECTED, those sectors, file table pages removed; free partsect_ftab (db_private_free)
+ *
+ * note: the file header is latched conditionally (file_header_fix_conditional ()); under its read latch no one write
+ *	 latches a file table page. Empty reserved sectors are not counted: file_perm_expand () reserves many at once.
+ */
+int
+file_probe_heap_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * hdr_vpid,
+			 FILE_HEAP_SECTORS_STATE * state, int *n_sectors_out, FILE_FTAB_COLLECTOR * collector_out)
+{
+  VPID vpid_fhead;
+  PAGE_PTR page_fhead = NULL;
+  FILE_HEADER *fhead = NULL;
+  bool busy;
+  int error_code = NO_ERROR;
+
+  *state = FILE_HEAP_SECTORS_GONE;
+  *n_sectors_out = 0;
+  collector_out->npages = 0;
+  collector_out->nsects = 0;
+  collector_out->partsect_ftab = NULL;
+
+  FILE_GET_HEADER_VPID (vfid, &vpid_fhead);
+  error_code = file_header_fix_conditional (thread_p, &vpid_fhead, &page_fhead, &busy);
   if (error_code != NO_ERROR)
     {
-      ASSERT_ERROR ();
-      db_private_free_and_init (thread_p, collector_out->partsect_ftab);
-      return ER_FAILED;
+      *state = FILE_HEAP_SECTORS_BUSY;
+      return error_code;
+    }
+  if (page_fhead == NULL)
+    {
+      *state = busy ? FILE_HEAP_SECTORS_BUSY : FILE_HEAP_SECTORS_GONE;
+      return NO_ERROR;
     }
 
-  return NO_ERROR;
+  fhead = (FILE_HEADER *) page_fhead;
+  if (!file_header_is_perm_heap (thread_p, page_fhead, vfid))
+    {
+      *state = FILE_HEAP_SECTORS_GONE;
+    }
+  else if (VPID_ISNULL (&fhead->vpid_sticky_first))
+    {
+      /* being created */
+      *state = FILE_HEAP_SECTORS_BUSY;
+    }
+  else if (!VPID_EQ (&fhead->vpid_sticky_first, hdr_vpid))
+    {
+      /* the file id names another heap now */
+      *state = FILE_HEAP_SECTORS_GONE;
+    }
+  else
+    {
+      *n_sectors_out = fhead->n_sector_total - fhead->n_sector_empty;
+      /* releases the header latch */
+      error_code = file_collect_data_sectors (thread_p, &page_fhead, true, collector_out);
+      *state = error_code == NO_ERROR ? FILE_HEAP_SECTORS_COLLECTED : FILE_HEAP_SECTORS_BUSY;
+    }
+  if (page_fhead != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, page_fhead);
+    }
+  return error_code;
 }
 
 /************************************************************************/
