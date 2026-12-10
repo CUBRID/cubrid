@@ -18,7 +18,7 @@
 
 /*
  * test_oos_update_reuse_server.cpp - SERVER_MODE tests of an UPDATE that reuses the OOS chains of the columns it does
- * not assign (CBRD-27230)
+ * not assign (CBRD-27230), also in a partition the row stays in (CBRD-28614)
  *
  * Rows are written through locator_attribute_info_force, the way qexec_execute_update writes them: the attribute
  * information starts uninitialized for every column, and only the assigned ones are set. Each case owns a table that
@@ -28,6 +28,7 @@
 
 #include "test_oos_server_common.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -1050,6 +1051,60 @@ class OosUpdateReuseSetupRow : public OosUpdateReuse
       open_table (name);
       return true;
     }
+
+    /* The setup row of a partitioned table, in whichever of its partitions p0 and p1 holds it. */
+    bool find_partition_row (const char *table, OID &oid)
+    {
+      const std::string p0 = std::string (table) + "__p__p0";
+      const std::string p1 = std::string (table) + "__p__p1";
+      return find_setup_row (p0.c_str (), oid) || find_setup_row (p1.c_str (), oid);
+    }
+
+    /* Let find_setup_row open another table. */
+    void close_table ()
+    {
+      if (attr_info_started)
+	{
+	  heap_attrinfo_end (thread_p, &attr_info);
+	  attr_info_started = false;
+	}
+    }
+
+    /* An UPDATE of a partitioned table that assigns only the partition key, id; pruning picks the row's partition. */
+    int update_partition_key (OID &oid, int id)
+    {
+      lock_class ();
+      EXPECT_EQ (heap_attrinfo_clear_dbvalues (&attr_info), NO_ERROR);
+      set_int (oid, attr_row_id, id);
+      ATTR_ID assigned = attr_row_id;
+      return force (oid, LC_FLUSH_UPDATE, SINGLE_ROW_UPDATE, &assigned, 1, UPDATE_INPLACE_NONE, DB_PARTITIONED_CLASS);
+    }
+
+    /* The body of PartitionedClassReusesChains*, run on table: an UPDATE of an inline column of a row that stays in
+     * its partition keeps every OOS stub byte for byte and inserts no chain, as for a table that is not partitioned
+     * (CBRD-28614). */
+    void partition_update_reuses_chains (const char *table)
+    {
+      OID oid;
+      ASSERT_TRUE (find_partition_row (table, oid)) << table;
+      const std::string before = latest_record (oid);
+      const OOS_STATS_INFO stats_before = oos_stats ();
+      ASSERT_GT (stats_before.num_recs, 0);
+
+      const int k = 1;
+      ASSERT_EQ (update_row (oid, &k, nullptr, nullptr, UPDATE_INPLACE_NONE, DB_PARTITIONED_CLASS), NO_ERROR);
+      const OOS_STATS_INFO stats_after = oos_stats ();
+      EXPECT_EQ (stats_after.num_recs, stats_before.num_recs) << "an UPDATE of an inline column inserted an OOS chain";
+      EXPECT_EQ (stats_after.num_user_pages, stats_before.num_user_pages);
+      commit_current_tran ();
+
+      const std::string after = latest_record (oid);
+      EXPECT_EQ (oos_column_of (after, attr_c1).stub, oos_column_of (before, attr_c1).stub);
+      EXPECT_EQ (oos_column_of (after, attr_c2).stub, oos_column_of (before, attr_c2).stub);
+      EXPECT_EQ (value_of (oid, after, attr_k), "1");
+      EXPECT_EQ (value_of (oid, after, attr_c1), C1_VALUE);
+      EXPECT_EQ (value_of (oid, after, attr_c2), C2_VALUE);
+    }
 };
 
 /* A row written before its class gained a column is in an older representation, where a column can lie
@@ -1075,24 +1130,228 @@ TEST_F (OosUpdateReuseSetupRow, OlderRepresentationWritesNewChains)
   EXPECT_EQ (value_of (oid, after, attr_c2), C2_VALUE);
 }
 
-/* An UPDATE of a partitioned class may move the row to another partition's heap and OOS file, so it writes new
- * chains. */
-TEST_F (OosUpdateReuseSetupRow, PartitionedClassWritesNewChains)
+TEST_F (OosUpdateReuseSetupRow, PartitionedClassReusesChainsByHash)
+{
+  partition_update_reuses_chains ("dba.t_reuse_part");
+}
+
+TEST_F (OosUpdateReuseSetupRow, PartitionedClassReusesChainsByRange)
+{
+  partition_update_reuses_chains ("dba.t_reuse_part_range");
+}
+
+TEST_F (OosUpdateReuseSetupRow, PartitionedClassReusesChainsByList)
+{
+  partition_update_reuses_chains ("dba.t_reuse_part_list");
+}
+
+/* An UPDATE that assigns the partition key a value of the same partition keeps the row in its heap, so it reuses
+ * the chains (CBRD-28614). */
+TEST_F (OosUpdateReuseSetupRow, PartitionKeyUpdateWithinThePartitionReusesChains)
 {
   OID oid;
-  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part__p__p0", oid) || find_setup_row ("dba.t_reuse_part__p__p1", oid));
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_key__p__p0", oid));
   const std::string before = latest_record (oid);
+  const OOS_STATS_INFO stats_before = oos_stats ();
+
+  ASSERT_EQ (update_partition_key (oid, 2), NO_ERROR);
+  EXPECT_EQ (oos_stats ().num_recs, stats_before.num_recs) << "an UPDATE that kept the partition inserted a chain";
+  commit_current_tran ();
+
+  const std::string after = latest_record (oid);
+  EXPECT_EQ (oos_column_of (after, attr_c1).stub, oos_column_of (before, attr_c1).stub);
+  EXPECT_EQ (oos_column_of (after, attr_c2).stub, oos_column_of (before, attr_c2).stub);
+  EXPECT_EQ (value_of (oid, after, attr_row_id), "2");
+  EXPECT_EQ (value_of (oid, after, attr_c1), C1_VALUE);
+  EXPECT_EQ (value_of (oid, after, attr_c2), C2_VALUE);
+}
+
+/* An UPDATE that moves the row to another partition writes its unassigned values as new chains of the destination's
+ * OOS file: the stubs of the old version name chains of the source partition's OOS file, which that version keeps
+ * (CBRD-28614). */
+TEST_F (OosUpdateReuseSetupRow, PartitionMoveWritesChainsInTheDestination)
+{
+  OID oid;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move__p__p0", oid));
+  const std::string before = latest_record (oid);
+  const oos_column old_c1 = oos_column_of (before, attr_c1);
+  const oos_column old_c2 = oos_column_of (before, attr_c2);
+
+  ASSERT_EQ (update_partition_key (oid, 11), NO_ERROR);
+  commit_current_tran ();
+  EXPECT_TRUE (chain_live (old_c1)) << "the version left in the source partition lost its chain";
+  EXPECT_TRUE (chain_live (old_c2)) << "the version left in the source partition lost its chain";
+
+  close_table ();
+  OID moved;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move__p__p1", moved));
+  EXPECT_EQ (oos_stats ().num_recs, 2) << "the destination's OOS file does not hold the row's two chains";
+  const std::string after = latest_record (moved);
+  EXPECT_FALSE (same_chain (oos_column_of (after, attr_c1), old_c1));
+  EXPECT_FALSE (same_chain (oos_column_of (after, attr_c2), old_c2));
+  EXPECT_EQ (value_of (moved, after, attr_row_id), "11");
+  EXPECT_EQ (value_of (moved, after, attr_k), "0");
+  EXPECT_EQ (value_of (moved, after, attr_c1), C1_VALUE);
+  EXPECT_EQ (value_of (moved, after, attr_c2), C2_VALUE);
+}
+
+/* A row that reuses its chains and then moves to another partition leaves them to its versions in the source
+ * partition. Vacuum reclaims them with the version the move deleted and keeps the destination's copies
+ * (CBRD-28614). */
+TEST_F (OosUpdateReuseSetupRow, VacuumReclaimsTheSourceChainsOfARowThatReusedThemAndMoved)
+{
+  OID oid;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move_vacuum__p__p0", oid));
+  const std::string before = latest_record (oid);
+  const oos_column old_c1 = oos_column_of (before, attr_c1);
+  const oos_column old_c2 = oos_column_of (before, attr_c2);
 
   const int k = 1;
   ASSERT_EQ (update_row (oid, &k, nullptr, nullptr, UPDATE_INPLACE_NONE, DB_PARTITIONED_CLASS), NO_ERROR);
   commit_current_tran ();
+  const std::string reused = latest_record (oid);
+  ASSERT_EQ (oos_column_of (reused, attr_c1).stub, old_c1.stub);
+  ASSERT_EQ (oos_column_of (reused, attr_c2).stub, old_c2.stub);
 
-  const std::string after = latest_record (oid);
-  EXPECT_FALSE (same_chain (oos_column_of (after, attr_c1), oos_column_of (before, attr_c1)));
-  EXPECT_FALSE (same_chain (oos_column_of (after, attr_c2), oos_column_of (before, attr_c2)));
-  EXPECT_EQ (value_of (oid, after, attr_k), "1");
-  EXPECT_EQ (value_of (oid, after, attr_c1), C1_VALUE);
-  EXPECT_EQ (value_of (oid, after, attr_c2), C2_VALUE);
+  ASSERT_EQ (update_partition_key (oid, 11), NO_ERROR);
+  const VACUUM_LOG_BLOCKID move_block = current_log_blockid ();
+  commit_current_tran ();
+
+  close_log_block (move_block);
+  ASSERT_TRUE (wait_for_vacuum ([&] { return !chain_live (old_c1) && !chain_live (old_c2); }, 50))
+      << "vacuum did not reclaim the chains the moved row left in the source partition";
+  EXPECT_EQ (oos_stats ().num_recs, 0) << "the source partition's OOS file kept a chain";
+
+  close_table ();
+  OID moved;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move_vacuum__p__p1", moved));
+  const std::string after = latest_record (moved);
+  EXPECT_EQ (oos_stats ().num_recs, 2) << "the destination's OOS file does not hold the row's two chains";
+  EXPECT_TRUE (chain_live (oos_column_of (after, attr_c1)));
+  EXPECT_TRUE (chain_live (oos_column_of (after, attr_c2)));
+  EXPECT_EQ (value_of (moved, after, attr_row_id), "11");
+  EXPECT_EQ (value_of (moved, after, attr_k), "1");
+  EXPECT_EQ (value_of (moved, after, attr_c1), C1_VALUE);
+  EXPECT_EQ (value_of (moved, after, attr_c2), C2_VALUE);
+}
+
+/* A rollback of a transaction that reused a row's chains and then moved the row to another partition drops only the
+ * destination's copies and restores the row in the source partition with its chains (CBRD-28614). */
+TEST_F (OosUpdateReuseSetupRow, RollbackOfAMoveAfterReuseKeepsTheSourceChains)
+{
+  OID oid;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move_abort__p__p0", oid));
+  const OID source = oid;
+  const std::string original = latest_record (oid);
+  const oos_column old_c1 = oos_column_of (original, attr_c1);
+  const oos_column old_c2 = oos_column_of (original, attr_c2);
+
+  const int k = 1;
+  ASSERT_EQ (update_row (oid, &k, nullptr, nullptr, UPDATE_INPLACE_NONE, DB_PARTITIONED_CLASS), NO_ERROR);
+  ASSERT_EQ (update_partition_key (oid, 11), NO_ERROR);
+
+  close_table ();
+  OID moved;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move_abort__p__p1", moved));
+  EXPECT_TRUE (OID_EQ (&moved, &oid)) << "the move did not report the row's new OID";
+  const std::string moved_record = latest_record (moved);
+  const oos_column copy_c1 = oos_column_of (moved_record, attr_c1);
+  const oos_column copy_c2 = oos_column_of (moved_record, attr_c2);
+  ASSERT_TRUE (chain_live (copy_c1));
+  ASSERT_TRUE (chain_live (copy_c2));
+  EXPECT_FALSE (same_chain (copy_c1, old_c1));
+  EXPECT_FALSE (same_chain (copy_c2, old_c2));
+
+  const VACUUM_LOG_BLOCKID abort_block = current_log_blockid ();
+  ASSERT_EQ (xtran_server_abort (thread_p), TRAN_UNACTIVE_ABORTED);
+  EXPECT_FALSE (chain_live (copy_c1)) << "the rollback left the destination's copy";
+  EXPECT_FALSE (chain_live (copy_c2)) << "the rollback left the destination's copy";
+  EXPECT_EQ (oos_stats ().num_recs, 0) << "the destination's OOS file kept a chain of the rolled-back move";
+
+  close_table ();
+  OID restored;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move_abort__p__p0", restored));
+  EXPECT_TRUE (OID_EQ (&restored, &source));
+  EXPECT_EQ (latest_record (restored), original);
+  close_log_block (abort_block);
+  EXPECT_FALSE (wait_for_vacuum ([&] { return !chain_live (old_c1) || !chain_live (old_c2); }, 3))
+      << "a rolled-back move reclaimed a chain of the source partition";
+  EXPECT_EQ (value_of (restored, original, attr_c1), C1_VALUE);
+  EXPECT_EQ (value_of (restored, original, attr_c2), C2_VALUE);
+}
+
+/* Vacuum reclaims the chain a later UPDATE of a partition row drops and keeps the one the row still reuses
+ * (CBRD-28614). */
+TEST_F (OosUpdateReuseSetupRow, VacuumReclaimsOnlyTheChainAPartitionRowDrops)
+{
+  OID oid;
+  ASSERT_TRUE (find_partition_row ("dba.t_reuse_part_vacuum", oid));
+  const int k = 1;
+  ASSERT_EQ (update_row (oid, &k, nullptr, nullptr, UPDATE_INPLACE_NONE, DB_PARTITIONED_CLASS), NO_ERROR);
+  commit_current_tran ();
+  const std::string shared = latest_record (oid);
+  const oos_column shared_c1 = oos_column_of (shared, attr_c1);
+  const oos_column shared_c2 = oos_column_of (shared, attr_c2);
+
+  ASSERT_EQ (update_row (oid, nullptr, &NEW_C1_VALUE, nullptr, UPDATE_INPLACE_NONE, DB_PARTITIONED_CLASS), NO_ERROR);
+  const VACUUM_LOG_BLOCKID update_block = current_log_blockid ();
+  commit_current_tran ();
+  const std::string latest = latest_record (oid);
+  const oos_column new_c1 = oos_column_of (latest, attr_c1);
+  EXPECT_EQ (oos_column_of (latest, attr_c2).stub, shared_c2.stub);
+
+  close_log_block (update_block);
+  ASSERT_TRUE (wait_for_vacuum ([&] { return !chain_live (shared_c1); }, 50))
+      << "vacuum did not reclaim the chain the third version dropped";
+  EXPECT_TRUE (chain_live (shared_c2)) << "vacuum reclaimed a chain the latest version reuses";
+  EXPECT_TRUE (chain_live (new_c1));
+  EXPECT_EQ (value_of (oid, latest, attr_k), "1");
+  EXPECT_EQ (value_of (oid, latest, attr_c1), NEW_C1_VALUE);
+  EXPECT_EQ (value_of (oid, latest, attr_c2), C2_VALUE);
+}
+
+/* The master replicates an OOS column that a partition row reuses as a marker, and the columns of a row that moves
+ * to another partition as inserts of the destination's chains (CBRD-28614). */
+TEST_F (OosUpdateReuseSetupRow, PartitionReplicatesReusedColumnsAsMarkersAndMovedOnesAsInserts)
+{
+  OID oid;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_repl__p__p0", oid));
+
+  replication_tracking_guard tracking;
+  ASSERT_EQ (tracking.error (), NO_ERROR);
+  ASSERT_TRUE (log_does_allow_replication ());
+  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  ASSERT_NE (tdes, nullptr);
+  scope_exit rollback ([&] () noexcept
+  {
+    (void) xtran_server_abort (thread_p);
+  });
+
+  auto items_since = [tdes] (int first)
+  {
+    std::vector<LOG_RCVINDEX> items;
+    for (int i = first; i < tdes->cur_repl_record; i++)
+      {
+	items.push_back (tdes->repl_records[i].rcvindex);
+      }
+    return items;
+  };
+  auto count_of = [] (const std::vector<LOG_RCVINDEX> &items, LOG_RCVINDEX rcvindex)
+  {
+    return std::count (items.begin (), items.end (), rcvindex);
+  };
+
+  int first = tdes->cur_repl_record;
+  const int k = 1;
+  ASSERT_EQ (update_row (oid, &k, nullptr, nullptr, UPDATE_INPLACE_NONE, DB_PARTITIONED_CLASS), NO_ERROR);
+  EXPECT_EQ (items_since (first),
+	     (std::vector<LOG_RCVINDEX> { RVREPL_OOS_REUSE, RVREPL_OOS_REUSE, RVREPL_DATA_UPDATE }));
+
+  first = tdes->cur_repl_record;
+  ASSERT_EQ (update_partition_key (oid, 11), NO_ERROR);
+  const std::vector<LOG_RCVINDEX> moved = items_since (first);
+  EXPECT_EQ (count_of (moved, RVREPL_OOS_REUSE), 0) << "a moved row replicated a marker for the source's chain";
+  EXPECT_EQ (count_of (moved, RVREPL_OOS_INSERT), 2);
 }
 
 int
