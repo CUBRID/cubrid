@@ -545,6 +545,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_QM_QUERY_PREPARE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sqmgr_prepare_query;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_EXECUTE];
   req_p->action_attribute = (SET_DIAGNOSTICS_INFO | IN_TRANSACTION);
@@ -555,6 +556,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_QM_QUERY_PREPARE_AND_EXECUTE];
   req_p->action_attribute = (SET_DIAGNOSTICS_INFO | IN_TRANSACTION);
   req_p->processing_function = sqmgr_prepare_and_execute_query;
+  req_p->min_request_size = OR_INT_SIZE * 4;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_END];
   req_p->action_attribute = IN_TRANSACTION;
@@ -566,27 +568,37 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_SHA1_PLANS];
   req_p->processing_function = sqmgr_drop_query_plans_by_sha1;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_GET_STMT_INFO];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sqmgr_get_xasl_stmt_info;
+  req_p->min_request_size = OR_SHA1_SIZE + OR_CACHE_TIME_SIZE;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_CLONES];
   req_p->processing_function = sqmgr_drop_query_clones;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DUMP_PLANS];
   req_p->processing_function = sqmgr_dump_query_plans;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_QM_BIND_VARIANT];
   req_p->processing_function = sqmgr_bind_variant;
+  /* sha1, cache time, 4 ints, the padding or_unpack_int64 () skips, the plan signature,
+   * band, floor and the 32 term rows */
+  req_p->min_request_size =
+    DB_ALIGN (OR_SHA1_SIZE + OR_CACHE_TIME_SIZE + OR_INT_SIZE * 4, MAX_ALIGNMENT) + OR_INT64_SIZE + OR_DOUBLE_SIZE * 34;
 
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DUMP_CACHE];
   req_p->processing_function = sqmgr_dump_query_cache;
+  req_p->min_request_size = OR_INT_SIZE;
 
   /* query file */
   req_p = &net_Requests[NET_SERVER_LS_GET_LIST_FILE_PAGE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sqfile_get_list_file_page;
+  req_p->min_request_size = OR_PTR_SIZE + OR_INT_SIZE * 2;
 
   /* monitor */
   req_p = &net_Requests[NET_SERVER_MNT_SERVER_START_STATS];
@@ -624,22 +636,27 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_QPROC_GET_CURRENT_VALUE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sserial_get_current_value;
+  req_p->min_request_size = OR_OID_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_QPROC_GET_NEXT_VALUE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sserial_get_next_value;
+  req_p->min_request_size = OR_OID_SIZE + OR_INT_SIZE * 3;
 
   req_p = &net_Requests[NET_SERVER_SERIAL_DECACHE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sserial_decache;
+  req_p->min_request_size = OR_OID_SIZE;
 
   req_p = &net_Requests[NET_SERVER_SYNONYM_REMOVE_XASL_BY_OID];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = ssynonym_remove_xasl_by_oid;
+  req_p->min_request_size = OR_OID_SIZE;
 
   req_p = &net_Requests[NET_SERVER_QPROC_GET_SERVER_INFO];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sqp_get_server_info;
+  req_p->min_request_size = OR_INT_SIZE;
 
   /* parameter */
   req_p = &net_Requests[NET_SERVER_PRM_SET_PARAMETERS];
