@@ -128,13 +128,16 @@ typedef enum
   BIND_WATCH_OFF,		/* not checked */
   BIND_WATCH_KEEP,		/* checked, and every predicate is inside the band */
   BIND_WATCH_REPLAN,		/* checked, and one is not: regenerate the plan */
-  BIND_WATCH_STOP		/* checked, but nothing here can be priced */
+  BIND_WATCH_STOP,		/* checked, but nothing here can be priced */
+  BIND_WATCH_ERROR		/* the check ended the transaction: the statement fails with the error left set */
 } BIND_WATCH_VERDICT;
 
 static BIND_WATCH_STATE **db_stmt_bind_watch_ptr (PT_NODE * statement);
 static BIND_WATCH_STATE *db_stmt_bind_watch_state (PARSER_CONTEXT * parser, PT_NODE * statement);
 static bool db_bind_watch_is_open (PT_NODE * statement);
 static BIND_WATCH_VERDICT db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int db_compile_statement_local_internal (DB_SESSION * session);
+static int db_bind_check_aborted_error (BIND_WATCH_STATE * ws);
 static bool db_bind_variant_mode (PT_NODE * statement);
 static int db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_reexecute_prepared_statement_from_kept_tree (DB_SESSION * session, DB_SESSION * kept,
@@ -278,6 +281,31 @@ db_bind_watch_is_open (PT_NODE * statement)
 }
 
 /*
+ * db_bind_check_aborted_error () - the error of a bind-value check that ended the transaction
+ * return         : the error left set by the check (never NO_ERROR)
+ * ws (in)        : the statement's watch state
+ *
+ * Note: the check of the statistics behind a fingerprint is a request, and a request can make this transaction a
+ *       deadlock victim or find the server down. Its false is then not "nothing here is priced by a histogram":
+ *       the statement must fail with that error instead of running in the next transaction. The values are
+ *       forgotten too, so that the next execution checks them again whatever the interval says.
+ */
+static int
+db_bind_check_aborted_error (BIND_WATCH_STATE * ws)
+{
+  int err = er_errid ();
+
+  ws->value_hash = 0;
+  if (err == NO_ERROR)
+    {
+      /* the walk left it set; never let an abort pass for a success */
+      assert (false);
+      err = ER_FAILED;
+    }
+  return err;
+}
+
+/*
  * db_bind_watch_verdict () - one check of the hint path (or the first peek)
  * return         : what the caller should do with the plan
  * parser (in)    : parser holding the statement and the bound values
@@ -302,15 +330,20 @@ db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   value_hash = histogram_bind_value_hash (parser);
-  if (value_hash != 0 && value_hash == ws->value_hash)
+  if (histogram_bind_same_values (ws, value_hash))
     {
-      /* the same values as the last check: no estimate can have moved */
+      /* the same values as the last check, which is recent: no estimate can have moved */
       return BIND_WATCH_KEEP;
     }
-  ws->value_hash = value_hash;
   hinted = db_is_bind_sensitive (statement);
 
   replan = histogram_bind_watch_check (parser, statement, ws, hinted ? BIND_WATCH_HINT_BAND : BIND_WATCH_BAND, &usable);
+  if (!usable && histogram_bind_check_aborted ())
+    {
+      /* not "nothing to price": leave the watch as it is and let the caller fail the statement */
+      (void) db_bind_check_aborted_error (ws);
+      return BIND_WATCH_ERROR;
+    }
   if (!usable)
     {
       if (statement->flag.hv_pred_plan_unpeeked
@@ -597,11 +630,10 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   value_hash = histogram_bind_value_hash (parser);
-  if (ws->cur_variant >= 0 && value_hash != 0 && value_hash == ws->value_hash)
+  if (histogram_bind_same_values (ws, value_hash) && ws->cur_variant >= 0)
     {
       return NO_ERROR;
     }
-  ws->value_hash = value_hash;
   if (ws->state == BIND_VARIANT_STATE_WATCH)
     {
       ws->checks++;
@@ -609,6 +641,11 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   if (!histogram_bind_fingerprint (parser, statement, &fp, NULL, &ws->memo))
     {
+      if (histogram_bind_check_aborted ())
+	{
+	  /* the check ended the transaction: the state stays, the statement fails */
+	  return db_bind_check_aborted_error (ws);
+	}
       /* no predicate of the statement is backed by a histogram: the plan cannot depend on the
        * values, and that cannot change while the plan lives */
       ws->state = BIND_VARIANT_STATE_DONE;
@@ -757,6 +794,10 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
 	if (histogram_bind_fingerprint (parser, statement, &named, names, &ws->memo))
 	  {
 	    histogram_bind_describe (buf, sizeof (buf), &named, names, (i >= 0) ? &ws->records[i].fp : NULL);
+	  }
+	else if (histogram_bind_check_aborted ())
+	  {
+	    return db_bind_check_aborted_error (ws);
 	  }
 	if (reply.result == BIND_VARIANT_SAME_PLAN && reply.variant != k)
 	  {
@@ -1763,6 +1804,32 @@ db_has_untyped_host_var (const PARSER_CONTEXT * parser)
 int
 db_compile_statement_local (DB_SESSION * session)
 {
+  unsigned int abort_count = tran_get_client_abort_count ();
+  int statement_id;
+  int error;
+
+  statement_id = db_compile_statement_local_internal (session);
+
+  /* a compile step that takes a failure as optional (the optimizer reading a histogram) may have hidden that the
+   * transaction was aborted during the compile, by going on or by failing with another error (the optimizer
+   * asserts on the class it could not read) (CBRD-28653) */
+  error = tran_check_client_abort_since (abort_count);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  return statement_id;
+}
+
+/*
+ * db_compile_statement_local_internal() -
+ * return:
+ * session(in) :
+ */
+static int
+db_compile_statement_local_internal (DB_SESSION * session)
+{
   PARSER_CONTEXT *parser;
   int stmt_ndx;
   PT_NODE *statement = NULL;
@@ -1770,6 +1837,7 @@ db_compile_statement_local (DB_SESSION * session)
   DB_QUERY_TYPE *qtype, *q;
   CUBRID_STMT_TYPE cmd_type;
   int err;
+  bool is_ddl;
   static long seed = 0;
 
   /* obvious error checking - invalid parameter */
@@ -1961,8 +2029,21 @@ db_compile_statement_local (DB_SESSION * session)
    * before (CBRD-27957). */
   db_mark_statement_stay_queries (parser, statement);
 
+  /* pt_compile () also runs again on DDL nodes while the DDL executes, so only the top-level compile reports */
+  is_ddl = pt_is_ddl_statement (statement) != 0;
+  if (is_ddl)
+    {
+      tdes_set_query_start_info (statement->sql_user_text);
+    }
+
   /* do semantic check for the statement */
   statement_result = pt_compile (parser, statement);
+
+  if (is_ddl)
+    {
+      tdes_reset_query_start_info ();
+    }
+
   /* every planned statement resolves its names */
   assert (parser->host_var_classified == NULL || pt_has_error (parser) || !db_is_plan_statement (statement)
 	  || parser->host_var_count <= 0 || parser->host_var_derived_from != NULL
@@ -3774,6 +3855,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
        * this, CCI/JDBC prepared statements -- which never build a PT_EXECUTE_PREPARE node and so never
        * reach the header-flag consumer in do_get_prepared_statement_info () -- would never price a
        * `?` predicate with real values. */
+      unsigned int abort_count = tran_get_client_abort_count ();
+
       if (db_bind_variant_mode (statement) && parser->flag.set_host_var && parser->host_var_count > 0
 	  && statement->xasl_id != NULL)
 	{
@@ -3794,6 +3877,13 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	{
 	  BIND_WATCH_VERDICT watch = db_bind_watch_verdict (parser, statement);
 
+	  if (watch == BIND_WATCH_ERROR)
+	    {
+	      err = er_errid ();
+	      update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
+	      assert (result == NULL || *result == NULL);
+	      return (err != NO_ERROR) ? err : ER_FAILED;
+	    }
 	  if (watch == BIND_WATCH_REPLAN)
 	    {
 	      /* The values price at least one predicate out of band against the plan -- or this
@@ -3812,6 +3902,16 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	  /* the plan has now been priced under real values (or nothing in it can be priced, which
 	   * cannot change while it lives), so the unpeeked contract is satisfied either way */
 	  statement->flag.hv_pred_plan_unpeeked = 0;
+	}
+
+      /* pricing the values reads histograms and takes a failure to read one as no histogram: it may have hidden
+       * that the transaction was aborted, and the statement must not go on in the next one (CBRD-28653) */
+      err = tran_check_client_abort_since (abort_count);
+      if (err != NO_ERROR)
+	{
+	  update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
+	  assert (result == NULL || *result == NULL);
+	  return err;
 	}
 
       /* now, execute the statement by calling do_execute_statement() */
@@ -3849,7 +3949,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	      parser->query_id = NULL_QUERY_ID;	/* reset to re-try */
 
 	      /* retry the statement by calling do_prepare/execute_statement() */
-	      if (do_prepare_statement (parser, statement) == NO_ERROR)
+	      int prepare_err = do_prepare_statement (parser, statement);
+	      if (prepare_err == NO_ERROR)
 		{
 		  if (db_bind_variant_mode (statement))
 		    {
@@ -3857,6 +3958,13 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		      db_bind_variant_remember (statement);
 		    }
 		  err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
+		}
+	      else if (ER_IS_ABORTED_DUE_TO_DEADLOCK (prepare_err) || ER_IS_SERVER_DOWN_ERROR (prepare_err))
+		{
+		  /* the transaction was aborted during the retry: report the abort, not the error that asked for the
+		   * retry, which CAS answers by having the driver prepare and execute again in the next transaction
+		   * (CBRD-28653). Any other failure keeps that error, as before */
+		  err = prepare_err;
 		}
 	    }
 	  else if (cls_status == DB_CLASS_MODIFIED)
@@ -5462,7 +5570,14 @@ do_reexecute_prepared_statement_from_kept_tree (DB_SESSION * session, DB_SESSION
 	 * forced plan replaced. It has to happen here: the equivalent check in
 	 * db_execute_and_keep_statement_local () is gated on parser->flag.set_host_var, which
 	 * this path clears before execution, so on the kept tree it never fires. */
-	if (db_bind_watch_verdict (kept->parser, stmt0) == BIND_WATCH_REPLAN)
+	BIND_WATCH_VERDICT watch = db_bind_watch_verdict (kept->parser, stmt0);
+
+	if (watch == BIND_WATCH_ERROR)
+	  {
+	    err = er_errid ();
+	    return (err != NO_ERROR) ? err : ER_FAILED;
+	  }
+	if (watch == BIND_WATCH_REPLAN)
 	  {
 	    replan = true;
 	  }
@@ -5682,6 +5797,11 @@ compile_text:
 	{
 	  BIND_WATCH_VERDICT watch = db_bind_watch_verdict (new_session->parser, new_session->statements[0]);
 
+	  if (watch == BIND_WATCH_ERROR)
+	    {
+	      err = er_errid ();
+	      return (err != NO_ERROR) ? err : ER_FAILED;
+	    }
 	  if (watch == BIND_WATCH_REPLAN)
 	    {
 	      err = do_replan_statement_with_bind_peek (new_session->parser, new_session->statements[0]);

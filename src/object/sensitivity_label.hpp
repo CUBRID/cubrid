@@ -38,7 +38,8 @@ int sensitivity_label_find_components (const char *grade_name, const char *info_
 int sensitivity_label_find_class (const char *name, MOP *class_mop, SM_CLASS **class_);
 int sensitivity_label_drop_all (SM_CLASS *class_, DB_NAMELIST **dropped);
 int sensitivity_label_drop_of_removed_attributes (SM_CLASS *class_, SM_TEMPLATE *flat);
-int sensitivity_label_drop_of_dropped_class (SM_CLASS *class_);
+bool sensitivity_label_is_allowed_on_class (SM_CLASS *class_);
+int sensitivity_label_drop_of_dropped_class (const char *class_name);
 int sensitivity_label_create_on_attribute (const char *class_name, const char *att_name, DB_OBJECT *grade,
     DB_OBJECT *info_type, DB_OBJECT *source, const bool or_replace);
 int sensitivity_label_drop_on_attribute (const char *class_name, const char *att_name);
