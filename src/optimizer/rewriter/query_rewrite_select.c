@@ -7742,13 +7742,19 @@ qo_gbp_column_histogram (QO_GBP_ENV * env, PT_NODE * name)
     {
       return NULL;
     }
-  if (smclass->histogram == NULL && stats_get_histogram (classop, &smclass->histogram) != NO_ERROR)
+  if (smclass->histogram == NULL)
     {
-      /* the histogram is optional, as for sm_get_class_with_statistics () */
-      stats_free_histogram_and_init (smclass->histogram);
-      smclass->histogram = NULL;
-      er_clear ();
-      return NULL;
+      int err = stats_get_histogram (classop, &smclass->histogram);
+      if (err != NO_ERROR)
+	{
+	  /* the histogram is optional, as for sm_get_class_with_statistics (), unless the transaction was aborted;
+	   * the abort freed smclass (CBRD-28653). stats_get_histogram () left smclass->histogram NULL */
+	  if (!ER_IS_ABORTED_DUE_TO_DEADLOCK (err) && !ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()))
+	    {
+	      er_clear ();
+	    }
+	  return NULL;
+	}
     }
   if (smclass->histogram == NULL || smclass->histogram->attr_ids == NULL)
     {
