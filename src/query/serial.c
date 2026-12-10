@@ -33,6 +33,7 @@
 #include "heap_file.h"
 #include "log_append.hpp"
 #include "log_impl.h"
+#include "log_recovery.h"
 #include "numeric_opfunc.h"
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -1648,6 +1649,90 @@ exit_on_error:
 }
 
 /*
+ * serial_log_partial_update () - log the update of a serial row as the byte ranges it changes, redo-only
+ *   return: false if the update must be logged whole
+ *   addr(in)       : page and slot of the row
+ *   new_recdes(in) : the row that replaces it
+ *
+ * A write changes the CHN in the record header and current_val further on, so each run of changed bytes is one range.
+ * The ranges are taken against the record in the slot, which is what restart recovery applies them to.
+ */
+static bool
+serial_log_partial_update (THREAD_ENTRY * thread_p, const LOG_DATA_ADDR * addr, const RECDES * new_recdes)
+{
+  /* a range costs 4 to 7 bytes of header and padding, so runs closer than this are logged as one */
+  const int merge_gap = 8;
+  const int max_ranges = 8;
+  const int max_range_size = 255;
+  char buf[max_ranges * (OR_INT_SIZE + max_range_size + INT_ALIGNMENT) + MAX_ALIGNMENT];
+  char *start = PTR_ALIGN (buf, MAX_ALIGNMENT);
+  char *ptr = start;
+  const char *o, *n = new_recdes->data;
+  int length = new_recdes->length, nranges = 0;
+  LOG_DATA_ADDR range_addr = *addr;
+  RECDES old_recdes;
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  /* the append drops a record the transaction cannot log: a later whole row repairs that, a later range does not */
+  if (tdes == NULL || (tdes->topops.last < 0 && !LOG_ISTRAN_LOGGABLE (tdes) && !LOG_ISTRAN_ABORTED (tdes)))
+    {
+      return false;
+    }
+  /* the size changes only when current_val crosses 100, 10^12, ...: log that rare write whole */
+  if (spage_get_record (thread_p, addr->pgptr, addr->offset, &old_recdes, PEEK) != S_SUCCESS
+      || old_recdes.type != new_recdes->type || old_recdes.length != length)
+    {
+      return false;
+    }
+  o = old_recdes.data;
+
+  for (int i = 0; i < length;)
+    {
+      if (o[i] == n[i])
+	{
+	  i++;
+	  continue;
+	}
+      int first = i, last = i;
+      for (; i < length && i - last < merge_gap; i++)
+	{
+	  if (o[i] != n[i])
+	    {
+	      last = i;
+	    }
+	}
+      if (last - first + 1 > max_range_size || ++nranges > max_ranges)
+	{
+	  return false;
+	}
+      ptr = log_rv_pack_redo_record_changes (ptr, first, last - first + 1, last - first + 1, new_recdes->data + first);
+    }
+  if (ptr == start || ptr - start >= length)
+    {
+      return false;
+    }
+
+#if !defined (NDEBUG)
+  {
+    /* restart recovery applies the ranges to the row on the page: they must rebuild the new row */
+    char check_area[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+    RECDES check;
+    check.data = PTR_ALIGN (check_area, MAX_ALIGNMENT);
+    check.area_size = IO_MAX_PAGE_SIZE;
+    check.length = old_recdes.length;
+    check.type = old_recdes.type;
+    memcpy (check.data, old_recdes.data, old_recdes.length);
+    assert (log_rv_undoredo_record_partial_changes (thread_p, start, (int) (ptr - start), &check, false) == NO_ERROR);
+    assert (check.length == length && memcmp (check.data, new_recdes->data, length) == 0);
+  }
+#endif
+
+  LOG_RV_RECORD_SET_MODIFY_MODE (&range_addr, LOG_RV_RECORD_UPDATE_PARTIAL);
+  log_append_redo_data (thread_p, RVHF_SERIAL_UPDATE_PARTIAL, &range_addr, (int) (ptr - start), start);
+  return true;
+}
+
+/*
  * serial_update_serial_object () -
  *   return: NO_ERROR or error status
  *   pgptr(in)         :
@@ -1676,27 +1761,24 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
   bool own_sysop;
   bool flush_mark;
   bool flush_mark_started = false;
+  bool replicates = log_does_allow_replication ();
 
   assert_release (serial_class_oidp != NULL && !OID_ISNULL (serial_class_oidp));
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   lock_mode = lock_get_object_lock (serial_oidp, serial_class_oidp);
 
-  /* A write is its own flush-marked sysop, so it outlives a rollback and replicates at once. Under this transaction's
-   * X lock (the serial created or altered and not committed yet) an issuing write belongs to the transaction, but a
-   * write-back still hands the tail back for good. A standalone process sees every lock as X_LOCK and replicates
-   * nothing, and its shutdown flush runs where no sysop may start. */
-#if defined (SERVER_MODE)
-  own_sysop = (lock_mode != X_LOCK || prior_val != NULL);
-#else
-  own_sysop = (lock_mode != X_LOCK);
-#endif
+  /* A replicated write is its own flush-marked sysop, so it outlives a rollback and replicates at once. Under this
+   * transaction's X lock (the serial created or altered and not committed yet) an issuing write belongs to the
+   * transaction, but a write-back still hands the tail back for good. Without replication a write needs no sysop:
+   * nothing undoes a redo-only record. */
+  own_sysop = replicates && (lock_mode != X_LOCK || prior_val != NULL);
   if (own_sysop)
     {
       log_sysop_start (thread_p);
     }
 
-  flush_mark = own_sysop && !LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true;
+  flush_mark = own_sysop && !LOG_CHECK_LOG_APPLIER (thread_p);
   if (flush_mark)
     {
       LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
@@ -1728,7 +1810,11 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
       goto exit_on_error;
     }
 
-  log_append_redo_recdes (thread_p, RVHF_UPDATE, &addr, &new_recdesc.get_recdes ());
+  /* the applier reads the whole row from the RVHF_UPDATE a replication record points to */
+  if (replicates || !serial_log_partial_update (thread_p, &addr, &new_recdesc.get_recdes ()))
+    {
+      log_append_redo_recdes (thread_p, RVHF_UPDATE, &addr, &new_recdesc.get_recdes ());
+    }
 
   /* Now really update */
   sp_success = spage_update (thread_p, addr.pgptr, serial_oidp->slotid, &new_recdesc.get_recdes ());
@@ -1740,7 +1826,7 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
 
 #if defined (SERVER_MODE)
   /* make replication log for the special type of update for serial */
-  if (!LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true)
+  if (!LOG_CHECK_LOG_APPLIER (thread_p) && replicates)
     {
       const OR_INDEX *serial_index = NULL;
       for (int i = 0; i < attr_info->last_classrepr->n_indexes; i++)
@@ -2007,8 +2093,8 @@ serial_initialize_cache_pool (THREAD_ENTRY * thread_p, bool load_attr_info)
  * Called during shutdown while the heap, log and buffer managers are still up, unlike
  * serial_finalize_cache_pool, which runs after the volumes are dismounted. Without it a clean
  * restart resumes past the end of each reserved block, and every standalone (csql -S) process
- * consumes a whole one. On a server each write opens a system operation, so the caller's transaction
- * must allow one; see serial_flush_cache_pool_replicated.
+ * consumes a whole one. On a server a replicated write opens a system operation, so the caller's
+ * transaction must allow one; see serial_flush_cache_pool_replicated.
  */
 void
 serial_flush_cache_pool (THREAD_ENTRY * thread_p)

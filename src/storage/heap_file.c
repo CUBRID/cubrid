@@ -5939,6 +5939,7 @@ heap_bestspace_is_heap_rcvindex (LOG_RCVINDEX rcvindex)
     case RVHF_INSERT:
     case RVHF_DELETE:
     case RVHF_UPDATE:
+    case RVHF_SERIAL_UPDATE_PARTIAL:
     case RVHF_REUSE_PAGE:
     case RVHF_REUSE_PAGE_REUSE_OID:
     case RVHF_MARK_REUSABLE_SLOT:
