@@ -370,7 +370,7 @@ es_make_meta_component (char *dst, size_t size, const char *metaname)
  * es_is_lob_file_path - is the end of the path "ces_<digits>/<meta>.<20 digits>_<4 digits>"
  *
  * return: true if the last two components have the form es_posix_create_file and
- *         xes_posix_copy_file make
+ *         xes_posix_copy_file make, or the form older servers left for a long meta name
  * path(in): file path
  */
 static bool
@@ -406,6 +406,11 @@ es_is_lob_file_path (const char *path)
 
   /* file: <meta>.<20 digits>_<4 digits>, where meta is empty for a LOB without meta data */
   name_len = strlen (name);
+  if (name_len == NAME_MAX - 1)
+    {
+      /* the servers before es_make_meta_component cut the name of a long meta name at NAME_MAX */
+      return true;
+    }
   if (name_len < ES_POSIX_UNIQUE_SUFFIX_LEN)
     {
       return false;

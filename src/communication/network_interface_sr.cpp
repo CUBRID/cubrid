@@ -3105,15 +3105,26 @@ slog_find_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
  * check_client_lob_locator - check a locator a client registers in its transaction
  *
  * return: NO_ERROR or ER_ES_INVALID_PATH
- * locator(in): locator from the request, or NULL
+ * locator(in): locator from the request
+ * can_be_null(in): true for the new locator of a state change, which may be NULL
  *
  * NOTE: the server deletes or renames the file of a registered locator when the transaction
  *       ends, so a locator file must pass the same path check as the external storage requests.
  */
 static int
-check_client_lob_locator (const char *locator)
+check_client_lob_locator (const char *locator, bool can_be_null)
 {
-  if (locator == NULL || es_get_type (locator) != ES_POSIX)
+  if (locator == NULL)
+    {
+      if (can_be_null)
+	{
+	  return NO_ERROR;
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      return ER_ES_INVALID_PATH;
+    }
+
+  if (es_get_type (locator) != ES_POSIX)
     {
       return NO_ERROR;
     }
@@ -3146,7 +3157,7 @@ slog_add_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   ptr = or_unpack_int (ptr, &tmp_int);
   state = (LOB_LOCATOR_STATE) tmp_int;
 
-  error = check_client_lob_locator (locator);
+  error = check_client_lob_locator (locator, false);
   if (error == NO_ERROR)
     {
       error = xtx_add_lob_locator (thread_p, locator, state);
@@ -3186,10 +3197,10 @@ slog_change_state_of_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *re
   ptr = or_unpack_int (ptr, &tmp_int);
   state = (LOB_LOCATOR_STATE) tmp_int;
 
-  error = check_client_lob_locator (locator);
+  error = check_client_lob_locator (locator, false);
   if (error == NO_ERROR)
     {
-      error = check_client_lob_locator (new_locator);
+      error = check_client_lob_locator (new_locator, true);
     }
   if (error == NO_ERROR)
     {
