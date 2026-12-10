@@ -8280,7 +8280,11 @@ slocator_assign_oid_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   oidset = locator_unpack_oid_set_to_new (thread_p, request + OR_INT_SIZE);
   if (oidset == NULL)
     {
+      /* the client waits for the reply even when the error arrives first */
+      ASSERT_ERROR_AND_SET (success);
+      or_pack_int (request, success);
       (void) return_error_to_client (thread_p, rid);
+      css_send_data_to_client (thread_p->conn_entry, rid, request, reqlen);
       return;
     }
 
