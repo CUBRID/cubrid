@@ -166,6 +166,7 @@ struct lob_locator_entry
 
 static void lob_locator_put_meta (const char *locator, std::string &meta_name);  // copy meta from locator
 static void lob_locator_free (lob_locator_entry *&entry);
+static LOB_LOCATOR_STATE lob_locator_bottom_state (const lob_locator_entry *entry);
 static int lob_locator_cmp (const lob_locator_entry *e1, const lob_locator_entry *e2);
 /* RB_PROTOTYPE_STATIC declares red-black tree functions. see base/rb_tree.h */
 RB_PROTOTYPE_STATIC (lob_rb_root, lob_locator_entry, head, lob_locator_cmp);
@@ -300,13 +301,7 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
 	}
       else if (state == LOB_PERMANENT_DELETED)
 	{
-	  lob_savepoint_entry *bottom = entry->top;
-
-	  while (bottom->prev != NULL)
-	    {
-	      bottom = bottom->prev;
-	    }
-	  if (bottom->state == LOB_TRANSIENT_DELETED)
+	  if (lob_locator_bottom_state (entry) == LOB_TRANSIENT_DELETED)
 	    {
 	      /* The file was made out of this transaction, and a row bound it again after the deletion. Delete it
 	       * again as such a file, so that the next binding keeps its name, and a rollback restores the row that
@@ -420,6 +415,24 @@ lob_locator_free (lob_locator_entry *&entry)
   entry = NULL;
 }
 
+/*
+ * lob_locator_bottom_state () - the state that the transaction gave the locator first
+ *
+ * return: the state at the bottom of the savepoint list of the entry
+ *   entry(in): locator entry
+ */
+static LOB_LOCATOR_STATE
+lob_locator_bottom_state (const lob_locator_entry *entry)
+{
+  const lob_savepoint_entry *bottom = entry->top;
+
+  while (bottom->prev != NULL)
+    {
+      bottom = bottom->prev;
+    }
+  return bottom->state;
+}
+
 void
 tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit, LOG_LSA *savept_lsa)
 {
@@ -453,16 +466,10 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 
 	  if (savept_lsa == NULL)
 	    {
-	      lob_savepoint_entry *bottom = entry->top;
-
-	      while (bottom->prev != NULL)
-		{
-		  bottom = bottom->prev;
-		}
 	      /* The bottom state is a deletion of a locator made out of this transaction (s4), and a row bound it
 	       * again. The rollback restores the deleted row and undoes the binding, so pop the states back to the
 	       * deletion and keep the file; the bound state on the top would delete it below. */
-	      pop_states = (bottom->state == LOB_TRANSIENT_DELETED);
+	      pop_states = (lob_locator_bottom_state (entry) == LOB_TRANSIENT_DELETED);
 	    }
 
 	  /* at partial rollback, pop the previous states in the savepoint list util it meets the rollback savepoint */
