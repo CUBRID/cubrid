@@ -290,6 +290,11 @@ struct eb_step
 /* an integer IN list this long or longer is searched by bisection (eb_load_in_list ()): below it the row's walk
  * over the list costs less than the search */
 #define EB_IN_SORTED_MIN 16
+/* the most values an IN leaf holds; an OR of equalities is collected up to as many (expr_pred_eq_list ()) */
+#define EB_IN_LIST_MAX 1024
+#if EXPR_EQ_LIST_MAX > EB_IN_LIST_MAX
+#error "an equality list longer than an IN leaf holds"
+#endif
 
 /* a raw filter term "column op constant"; the constant's source is in EB_LEAF_SRC */
 typedef struct eb_leaf EB_LEAF;
@@ -1613,7 +1618,7 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * 
     {
       n++;
     }
-  if (n <= 0 || n > 1024)
+  if (n <= 0 || n > EB_IN_LIST_MAX)
     {
       return NO_ERROR;
     }
