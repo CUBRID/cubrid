@@ -164,7 +164,7 @@ static int do_create_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INF
 static int do_drop_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info);
 static int append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST * att_names,
 				   PT_NODE ** dropped_columns);
-static int drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns);
+static int drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_NODE ** dropped_columns);
 static int do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static int do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
@@ -21778,17 +21778,16 @@ append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST 
  * drop_labels_in_class () - drop the label of every attribute of a class for a DROP ... IN TABLE or IN SCHEMA
  *   return: error code
  *   parser(in): where the nodes of dropped_columns are allocated
- *   class_mop(in): the class
  *   class_(in): the class structure
  *   dropped_columns(in/out): with HA, the PT_DOT_ (table.column) of each attribute whose label is dropped is added
  */
 static int
-drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns)
+drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_NODE ** dropped_columns)
 {
   DB_NAMELIST *dropped = NULL;
   int error;
 
-  error = sensitivity_label_drop_all (class_mop, class_, HA_DISABLED ()? NULL : &dropped);
+  error = sensitivity_label_drop_all (class_, HA_DISABLED ()? NULL : &dropped);
   if (error == NO_ERROR)
     {
       error = append_dropped_columns (parser, class_, dropped, dropped_columns);
@@ -21827,7 +21826,7 @@ do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABE
 	  return error;
 	}
 
-      error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+      error = drop_labels_in_class (parser, class_, &info->dropped_columns);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -21924,7 +21923,7 @@ do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LAB
 	      continue;
 	    }
 
-	  error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+	  error = drop_labels_in_class (parser, class_, &info->dropped_columns);
 	  if (error != NO_ERROR)
 	    {
 	      goto end;
