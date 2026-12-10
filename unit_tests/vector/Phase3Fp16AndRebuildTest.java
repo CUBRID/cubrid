@@ -72,6 +72,16 @@ public class Phase3Fp16AndRebuildTest {
         }
     }
 
+    private static String querySingleString(Connection conn, String sql) throws SQLException {
+        try (Statement st = conn.createStatement();
+                ResultSet rs = st.executeQuery(sql)) {
+            if (!rs.next()) {
+                throw new AssertionError("Expected 1 row from: " + sql);
+            }
+            return rs.getString(1);
+        }
+    }
+
     private static List<Integer> queryTopK(Connection conn, String table, float[] q, int k, boolean checkTrace)
             throws SQLException {
         if (checkTrace) {
@@ -191,6 +201,26 @@ public class Phase3Fp16AndRebuildTest {
             }
             System.out.println("  OK: Catalog quantization codes verified (FP16=1, INT8=2).");
 
+            // Verify live VEC_INDEX_STATS() (0-arg global + 1-arg per-index + missing index)
+            String globalStats = querySingleString(conn, "SELECT VEC_INDEX_STATS()");
+            System.out.println("  [VEC_INDEX_STATS() GLOBAL] " + globalStats);
+            if (!globalStats.contains("\"registered_indexes\":3") || !globalStats.contains("\"simd_isa\"")) {
+                throw new AssertionError("Unexpected global VEC_INDEX_STATS(): " + globalStats);
+            }
+            String fp16StatsInit = querySingleString(conn, "SELECT VEC_INDEX_STATS('idx_p3_fp16')");
+            System.out.println("  [VEC_INDEX_STATS('idx_p3_fp16') INIT] " + fp16StatsInit);
+            if (!fp16StatsInit.contains("\"found\":true")
+                    || !fp16StatsInit.contains("\"quantization\":\"FP16\"")
+                    || !fp16StatsInit.contains("\"live_nodes\":200")
+                    || !fp16StatsInit.contains("\"tombstone_nodes\":0")
+                    || !fp16StatsInit.contains("\"recommend_rebuild\":false")) {
+                throw new AssertionError("Unexpected initial FP16 stats: " + fp16StatsInit);
+            }
+            String missingStats = querySingleString(conn, "SELECT VEC_INDEX_STATS('no_such_vec_idx')");
+            if (!missingStats.contains("\"found\":false")) {
+                throw new AssertionError("Expected found:false for missing index, got: " + missingStats);
+            }
+
             System.out.println("=== [2/4] FP16 (128D + 1536D OOS) & INT8 S_VECTOR_SCAN Recall Verification ===");
             List<Integer> fp16Top = queryTopK(conn, "p3_fp16", vecs[0], 10, true);
             List<Integer> int8Top = queryTopK(conn, "p3_int8", vecs[0], 10, true);
@@ -231,6 +261,19 @@ public class Phase3Fp16AndRebuildTest {
                 throw new AssertionError("Expected tombstone growth after updates before rebuild!");
             }
 
+            // VEC_INDEX_STATS must detect heavy tombstone accumulation and set recommend_rebuild=true!
+            String preRebuildStats = querySingleString(conn, "SELECT VEC_INDEX_STATS('idx_p3_fp16')");
+            System.out.println("  [VEC_INDEX_STATS PRE-REBUILD] " + preRebuildStats);
+            String recRebuildJson = querySingleString(
+                    conn, "SELECT JSON_EXTRACT(VEC_INDEX_STATS('idx_p3_fp16'), '$.recommend_rebuild')");
+            if (!preRebuildStats.contains("\"live_nodes\":60")
+                    || !preRebuildStats.contains("\"tombstone_nodes\":160")
+                    || !preRebuildStats.contains("\"recommend_rebuild\":true")
+                    || !"true".equalsIgnoreCase(recRebuildJson)) {
+                throw new AssertionError("Expected recommend_rebuild=true with 160 tombstones, got: "
+                        + preRebuildStats + " (JSON_EXTRACT=" + recRebuildJson + ")");
+            }
+
             // 3a: Transactional ROLLBACK of ALTER VECTOR INDEX ... REBUILD
             conn.setAutoCommit(false);
             try (Statement st = conn.createStatement()) {
@@ -265,6 +308,15 @@ public class Phase3Fp16AndRebuildTest {
                     100.0 * (graphBeforeRebuild - graphAfterRebuild) / (double) graphBeforeRebuild);
             if (graphAfterRebuild > 90 || graphAfterRebuild < 60) {
                 throw new AssertionError("Unexpected post-rebuild graph row count for 60 live rows: " + graphAfterRebuild);
+            }
+
+            // Post-REBUILD VEC_INDEX_STATS must report 0 tombstones and recommend_rebuild=false!
+            String postRebuildStats = querySingleString(conn, "SELECT VEC_INDEX_STATS('idx_p3_fp16')");
+            System.out.println("  [VEC_INDEX_STATS POST-REBUILD] " + postRebuildStats);
+            if (!postRebuildStats.contains("\"live_nodes\":60")
+                    || !postRebuildStats.contains("\"tombstone_nodes\":0")
+                    || !postRebuildStats.contains("\"recommend_rebuild\":false")) {
+                throw new AssertionError("Expected 0 tombstones after REBUILD, got: " + postRebuildStats);
             }
 
             List<Integer> postRebuildTop = queryTopK(conn, "p3_fp16", vecs[0], 10, true);

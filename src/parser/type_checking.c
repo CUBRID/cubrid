@@ -8236,7 +8236,8 @@ pt_fold_constants_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 	}
       break;
     case PT_FUNCTION:
-      if (node->info.function.function_type == F_BENCHMARK)
+      if (node->info.function.function_type == F_BENCHMARK
+	  || node->info.function.function_type == F_VEC_INDEX_STATS)
 	{
 	  // we want to test full execution of sub-tree; don't fold it!
 	  *continue_walk = PT_LIST_WALK;
@@ -8409,7 +8410,8 @@ pt_fold_constants_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
       node = pt_fold_const_expr (parser, node, arg);
       break;
     case PT_FUNCTION:
-      if (node->info.function.function_type == F_BENCHMARK)
+      if (node->info.function.function_type == F_BENCHMARK
+	  || node->info.function.function_type == F_VEC_INDEX_STATS)
 	{
 	  // restore walking; I hope this was continue_walk!
 	  *continue_walk = PT_CONTINUE_WALK;

@@ -60,6 +60,9 @@
 #include "xasl_analytic.hpp"
 #include "xserver_interface.h"
 #include "intl_support.h"
+#if defined(SERVER_MODE) || defined(SA_MODE)
+#include "vector_index_manager.hpp"
+#endif
 
 #include "dbtype.h"
 
@@ -5881,6 +5884,50 @@ qdata_evaluate_function (THREAD_ENTRY * thread_p, regu_variable_node * function_
     case F_VEC_NEG_INNER_PRODUCT:
       return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
 						       db_evaluate_vec_neg_inner_product);
+
+    case F_VEC_INDEX_STATS:
+      {
+	DB_VALUE *arg_val = NULL;
+	const char *idx_name = NULL;
+	char stats_buf[2048];
+	int err = NO_ERROR;
+
+	if (funcp->operand != NULL)
+	  {
+	    err = fetch_peek_dbval (thread_p, &funcp->operand->value, val_desc_p, NULL, obj_oid_p, tplrec, &arg_val);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    if (arg_val != NULL && !DB_IS_NULL (arg_val)
+		&& (DB_VALUE_TYPE (arg_val) == DB_TYPE_VARCHAR || DB_VALUE_TYPE (arg_val) == DB_TYPE_CHAR
+		    || DB_VALUE_TYPE (arg_val) == DB_TYPE_STRING))
+	      {
+		idx_name = db_get_string (arg_val);
+	      }
+	  }
+#if defined(SERVER_MODE) || defined(SA_MODE)
+	err = vector_index_get_stats_json (thread_p, idx_name, stats_buf, sizeof (stats_buf));
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+#else
+	snprintf (stats_buf, sizeof (stats_buf), "{\"error\":\"server_only\"}");
+#endif
+	int slen = (int) strlen (stats_buf);
+	char *copy = (char *) db_private_alloc (thread_p, slen + 1);
+	if (copy == NULL)
+	  {
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
+	memcpy (copy, stats_buf, slen + 1);
+	pr_clear_value (funcp->value);
+	db_make_varchar (funcp->value, DB_MAX_VARCHAR_PRECISION, copy, slen,
+			 LANG_SYS_CODESET, LANG_SYS_COLLATION);
+	funcp->value->need_clear = true;
+	return NO_ERROR;
+      }
 
     case F_JSON_QUOTE:
       return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,

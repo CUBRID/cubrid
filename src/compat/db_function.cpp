@@ -184,6 +184,8 @@ fcode_get_uppercase_name (FUNC_CODE ftype)
       return "VEC_COSINE_DISTANCE";
     case F_VEC_NEG_INNER_PRODUCT:
       return "VEC_NEG_INNER_PRODUCT";
+    case F_VEC_INDEX_STATS:
+      return "VEC_INDEX_STATS";
     case F_REGEXP_COUNT:
       return "REGEXP_COUNT";
     case F_REGEXP_INSTR:
@@ -354,6 +356,8 @@ fcode_get_lowercase_name (FUNC_CODE ftype)
       return "vec_cosine_distance";
     case F_VEC_NEG_INNER_PRODUCT:
       return "vec_neg_inner_product";
+    case F_VEC_INDEX_STATS:
+      return "vec_index_stats";
     case F_REGEXP_COUNT:
       return "regexp_count";
     case F_REGEXP_INSTR:

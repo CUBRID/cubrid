@@ -1648,6 +1648,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> VEC_L2_DISTANCE
 %token <cptr> VEC_COSINE_DISTANCE
 %token <cptr> VEC_NEG_INNER_PRODUCT
+%token <cptr> VEC_INDEX_STATS
 %token <cptr> JSON_QUOTE
 %token <cptr> JSON_REMOVE
 %token <cptr> JSON_REPLACE
@@ -16787,6 +16788,17 @@ reserved_func
                     $$ = parser_make_func_with_arg_count (this_parser, F_VEC_NEG_INNER_PRODUCT, $3, 2, 2);
 		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+        | VEC_INDEX_STATS '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_INDEX_STATS, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_INDEX_STATS '(' ')'
+		{{
+		    PT_NODE *star_arg = pt_make_string_value (this_parser, "*");
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_INDEX_STATS, star_arg, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
         | JSON_QUOTE '(' expression_list ')'
 		{{
                     $$ = parser_make_func_with_arg_count (this_parser, F_JSON_QUOTE, $3, 1, 1);
@@ -20794,26 +20806,6 @@ boolean
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
-	| False
-		{{
-			PT_NODE *node = parser_new_node (this_parser, PT_VALUE);
-			if (node)
-			  {
-			    node->info.value.text = "false";
-			    node->info.value.data_value.i = 0;
-			    node->type_enum = PT_TYPE_LOGICAL;
-			  }
-			$$ = node;
-			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
-		}}
-	| UNKNOWN
-		{{
-			PT_NODE *node = parser_new_node (this_parser, PT_VALUE);
-			if (node)
-			  node->type_enum = PT_TYPE_NULL;
-			$$ = node;
-			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
-		}}
 	;
 
 constant_set
@@ -21123,6 +21115,7 @@ identifier
 	| VEC_L2_DISTANCE        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| VEC_COSINE_DISTANCE    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| VEC_NEG_INNER_PRODUCT  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_INDEX_STATS        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KEYS                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KILL                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| LAG                    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}

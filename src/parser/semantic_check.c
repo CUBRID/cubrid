@@ -5666,6 +5666,7 @@ pt_find_partition_column_count_func (PT_NODE * func, PT_NODE ** name_node)
     case F_VEC_L2_DISTANCE:
     case F_VEC_COSINE_DISTANCE:
     case F_VEC_NEG_INNER_PRODUCT:
+    case F_VEC_INDEX_STATS:
     case F_JSON_QUOTE:
     case F_JSON_REMOVE:
     case F_JSON_REPLACE:

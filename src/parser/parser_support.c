@@ -709,7 +709,7 @@ pt_is_expr_wrapped_function (PARSER_CONTEXT * parser, const PT_NODE * node)
 	  || function_type == F_VEC_FROM_TEXT || function_type == F_VEC_TO_TEXT
 	  || function_type == F_VEC_DIM || function_type == F_VEC_NORM
 	  || function_type == F_VEC_L2_DISTANCE || function_type == F_VEC_COSINE_DISTANCE
-	  || function_type == F_VEC_NEG_INNER_PRODUCT
+	  || function_type == F_VEC_NEG_INNER_PRODUCT || function_type == F_VEC_INDEX_STATS
 	  || function_type == F_JSON_QUOTE
 	  || function_type == F_JSON_REMOVE
 	  || function_type == F_JSON_REPLACE

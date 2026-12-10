@@ -599,6 +599,8 @@ IDL       [a-zA-Z0-9_]
 									  return VEC_COSINE_DISTANCE; }
 [vV][eE][cC][_][nN][eE][gG][_][iI][nN][nN][eE][rR][_][pP][rR][oO][dD][uU][cC][tT] { csql_yylval.cptr = pt_makename(yytext);
 									  return VEC_NEG_INNER_PRODUCT; }
+[vV][eE][cC][_][iI][nN][dD][eE][xX][_][sS][tT][aA][tT][sS]               { csql_yylval.cptr = pt_makename(yytext);
+									  return VEC_INDEX_STATS; }
 [jJ][sS][oO][nN][_][vV][aA][lL][iI][dD]                                 { csql_yylval.cptr = pt_makename(yytext);
 									  return JSON_VALID; }
 [kK][eE][yY]								{ return KEY; }

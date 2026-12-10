@@ -100,6 +100,14 @@ namespace cubvector
 			      bool &out_found) noexcept override;
     int mark_deleted (cubthread::entry *thread_p, node_id_t node_id, int16_t max_level) noexcept override;
 
+    /* Acquire canonical per-index writer X_LOCK on meta row (id=1) before mutating graph rows.
+     * Readers use MVCC/VectorGraphCache and never block; concurrent writers serialize deadlock-free. */
+    int acquire_write_lock (cubthread::entry *thread_p) noexcept;
+
+    /* Lightweight MVCC scan of graph auxiliary table to count live/tombstone/upper-level nodes. */
+    int scan_node_health (cubthread::entry *thread_p, int64_t &out_live_l0,
+			  int64_t &out_tombstone_l0, int64_t &out_upper_nodes) noexcept;
+
     /* Helper for resolving auxiliary table OID/HFID/BTID handles by table name on the server. */
     static int resolve_handles (cubthread::entry *thread_p, uint64_t index_id,
 				const char *meta_table_name, const char *graph_table_name,

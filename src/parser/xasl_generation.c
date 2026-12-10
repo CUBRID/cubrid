@@ -10105,6 +10105,7 @@ pt_function_to_regu (PARSER_CONTEXT * parser, PT_NODE * function)
 	case F_VEC_L2_DISTANCE:
 	case F_VEC_COSINE_DISTANCE:
 	case F_VEC_NEG_INNER_PRODUCT:
+	case F_VEC_INDEX_STATS:
 	case F_JSON_QUOTE:
 	case F_JSON_REMOVE:
 	case F_JSON_REPLACE:
@@ -37085,7 +37086,7 @@ pt_is_shareable_groupby_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *
 	if (pt_is_aggregate_function (parser, node) || pt_is_analytic_function (parser, node)
 	    || node->info.function.is_order_dependent
 	    || ftype == PT_GENERIC || ftype == F_GENERIC || ftype == F_VID || ftype == F_CLASS_OF
-	    || ftype == F_BENCHMARK)
+	    || ftype == F_BENCHMARK || ftype == F_VEC_INDEX_STATS)
 	  {
 	    *only_allowed = false;
 	    *continue_walk = PT_STOP_WALK;

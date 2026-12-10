@@ -28,6 +28,7 @@
 #include "error_manager.h"
 #include "heap_file.h"
 #include "locator_sr.h"
+#include "lock_manager.h"
 #include "log_manager.h"
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -172,6 +173,68 @@ namespace cubvector
       return true;
     }
 
+    /* Read RECDES using an already-initialized HEAP_SCANCACHE (e.g., modify scancache with dirty/latest snapshot). */
+    int
+    read_record_with_scancache (cubthread::entry *thread_p, const OID &cls_oid, const OID &inst_oid,
+				HEAP_SCANCACHE &scan_cache, std::vector<char> &buf, RECDES &out_recdes,
+				bool &out_found) noexcept
+    {
+      out_found = false;
+      OID cls_mut = cls_oid;
+      size_t cap = 4096;
+      for (int attempt = 0; attempt < 6; ++attempt)
+	{
+	  buf.resize (cap);
+	  out_recdes.data = buf.data ();
+	  out_recdes.area_size = static_cast<int> (buf.size ());
+	  out_recdes.length = 0;
+	  out_recdes.type = REC_UNKNOWN;
+
+	  SCAN_CODE sc = heap_get_visible_version (thread_p, &inst_oid, &cls_mut, &out_recdes, &scan_cache,
+						   COPY, NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+	  if (sc == S_SUCCESS)
+	    {
+	      out_found = true;
+	      return NO_ERROR;
+	    }
+	  else if (sc == S_DOESNT_FIT)
+	    {
+	      cap = (out_recdes.length > 0) ? (static_cast<size_t> (out_recdes.length) + 128) : (cap * 4);
+	      continue;
+	    }
+	  else if (sc == S_DOESNT_EXIST || sc == S_SNAPSHOT_NOT_SATISFIED)
+	    {
+	      out_found = false;
+	      return NO_ERROR;
+	    }
+	  else
+	    {
+	      return ER_FAILED;
+	    }
+	}
+      return ER_FAILED;
+    }
+
+    /* Read latest committed/self-modified RECDES for a writer holding acquire_write_lock(). */
+    int
+    read_latest_record_for_write (cubthread::entry *thread_p, const OID &cls_oid, const HFID &hfid,
+				  const OID &inst_oid, std::vector<char> &buf, RECDES &out_recdes,
+				  bool &out_found) noexcept
+    {
+      out_found = false;
+      HEAP_SCANCACHE scan_cache;
+      OID cls_mut = cls_oid;
+      HFID hfid_mut = hfid;
+      if (heap_scancache_start_modify (thread_p, &scan_cache, &hfid_mut, &cls_mut, SINGLE_ROW_UPDATE, nullptr)
+	  != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      int err = read_record_with_scancache (thread_p, cls_oid, inst_oid, scan_cache, buf, out_recdes, out_found);
+      heap_scancache_end_modify (thread_p, &scan_cache);
+      return err;
+    }
+
     /* Read visible RECDES by OID into a deep-copied buffer. */
     int
     read_visible_record (cubthread::entry *thread_p, const OID &cls_oid, const OID &inst_oid,
@@ -193,40 +256,7 @@ namespace cubvector
 	  return ER_FAILED;
 	}
 
-      int err = NO_ERROR;
-      size_t cap = 4096;
-      for (int attempt = 0; attempt < 6; ++attempt)
-	{
-	  buf.resize (cap);
-	  out_recdes.data = buf.data ();
-	  out_recdes.area_size = static_cast<int> (buf.size ());
-	  out_recdes.length = 0;
-	  out_recdes.type = REC_UNKNOWN;
-
-	  SCAN_CODE sc = heap_get_visible_version (thread_p, &inst_oid, &cls_mut, &out_recdes, &scan_cache,
-						   COPY, NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
-	  if (sc == S_SUCCESS)
-	    {
-	      out_found = true;
-	      break;
-	    }
-	  else if (sc == S_DOESNT_FIT)
-	    {
-	      cap = (out_recdes.length > 0) ? (static_cast<size_t> (out_recdes.length) + 128) : (cap * 4);
-	      continue;
-	    }
-	  else if (sc == S_DOESNT_EXIST || sc == S_SNAPSHOT_NOT_SATISFIED)
-	    {
-	      out_found = false;
-	      break;
-	    }
-	  else
-	    {
-	      err = ER_FAILED;
-	      break;
-	    }
-	}
-
+      int err = read_record_with_scancache (thread_p, cls_oid, inst_oid, scan_cache, buf, out_recdes, out_found);
       heap_scancache_end (thread_p, &scan_cache);
       return err;
     }
@@ -603,7 +633,8 @@ namespace cubvector
 	    std::vector<char> old_buf;
 	    RECDES old_recdes;
 	    bool found = false;
-	    if (read_visible_record (thread_p, cls_oid, inst_oid, old_buf, old_recdes, found) != NO_ERROR || !found)
+	    if (read_record_with_scancache (thread_p, cls_oid, inst_oid, scan_cache, old_buf, old_recdes, found)
+		!= NO_ERROR || !found)
 	      {
 		err = ER_FAILED;
 	      }
@@ -836,20 +867,32 @@ namespace cubvector
 	    std::vector<char> old_buf;
 	    RECDES old_recdes;
 	    bool found = false;
-	    if (read_visible_record (thread_p, cls_oid, inst_oid, old_buf, old_recdes, found) != NO_ERROR || !found)
+	    if (read_record_with_scancache (thread_p, cls_oid, inst_oid, scan_cache, old_buf, old_recdes, found)
+		!= NO_ERROR || !found)
 	      {
 		err = ER_FAILED;
 	      }
 	    else if (heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &old_recdes, &attr_info) != NO_ERROR
-		     || heap_attrinfo_set (&inst_oid, handles_.graph_rowoid_attr, &rowoid_val, &attr_info) != NO_ERROR
+		     || (clear_row_oid
+			 && heap_attrinfo_set (&inst_oid, handles_.graph_rowoid_attr, &rowoid_val, &attr_info)
+			    != NO_ERROR)
 		     || heap_attrinfo_set (&inst_oid, handles_.graph_blob_attr, &blob_val, &attr_info) != NO_ERROR)
 	      {
 		err = ER_FAILED;
 	      }
 	    else
 	      {
-		ATTR_ID upd_atts[2] = { handles_.graph_rowoid_attr, handles_.graph_blob_attr };
-		err = locator_attribute_info_force (thread_p, &hfid, &inst_oid, &attr_info, upd_atts, 2,
+		/* Only mutate row_oid_u64 (UNIQUE index) on tombstone deletion (clear_row_oid=true).
+		 * Neighbor-edge updates leave row_oid_u64 untouched, avoiding redundant B-tree churn
+		 * and MVCC self-conflict checks on the unique index. */
+		ATTR_ID upd_atts[2];
+		int n_upd_atts = 0;
+		if (clear_row_oid)
+		  {
+		    upd_atts[n_upd_atts++] = handles_.graph_rowoid_attr;
+		  }
+		upd_atts[n_upd_atts++] = handles_.graph_blob_attr;
+		err = locator_attribute_info_force (thread_p, &hfid, &inst_oid, &attr_info, upd_atts, n_upd_atts,
 						    LC_FLUSH_UPDATE, SINGLE_ROW_UPDATE, &scan_cache, &force_count,
 						    true, REPL_INFO_TYPE_RBR_NORMAL, DB_NOT_PARTITIONED_CLASS,
 						    nullptr, nullptr, nullptr, UPDATE_INPLACE_NONE, &old_recdes,
@@ -953,7 +996,9 @@ namespace cubvector
 	OID inst_oid = OID_INITIALIZER;
 	OID cls_oid = handles_.graph_cls_oid;
 	BTID idx_btid = handles_.graph_rowoid_btid;
-	BTREE_SEARCH bres = xbtree_find_unique (thread_p, &idx_btid, S_SELECT, &key, &cls_oid, &inst_oid, false);
+	/* Called under writer X_LOCK: use S_UPDATE + latest-version modify scancache so neighbor updates
+	 * committed by another writer while we waited on acquire_write_lock() are always visible. */
+	BTREE_SEARCH bres = xbtree_find_unique (thread_p, &idx_btid, S_UPDATE, &key, &cls_oid, &inst_oid, false);
 	if (bres == BTREE_ERROR_OCCURRED)
 	  {
 	    return ER_FAILED;
@@ -966,7 +1011,8 @@ namespace cubvector
 	std::vector<char> rec_buf;
 	RECDES recdes;
 	bool rec_found = false;
-	if (read_visible_record (thread_p, cls_oid, inst_oid, rec_buf, recdes, rec_found) != NO_ERROR)
+	if (read_latest_record_for_write (thread_p, cls_oid, handles_.graph_hfid, inst_oid,
+					  rec_buf, recdes, rec_found) != NO_ERROR)
 	  {
 	    return ER_FAILED;
 	  }
@@ -1034,23 +1080,206 @@ namespace cubvector
       {
 	for (int16_t lv = 0; lv <= max_level; ++lv)
 	  {
-	    hnsw_node_record rec;
-	    bool found = false;
-	    int err = read_node (thread_p, lv, node_id, rec, found);
-	    if (err != NO_ERROR)
+	    DB_VALUE key;
+	    db_make_bigint (&key, pack_node_key (lv, node_id));
+
+	    OID inst_oid = OID_INITIALIZER;
+	    OID cls_oid = handles_.graph_cls_oid;
+	    BTID pk_btid = handles_.graph_pk_btid;
+	    BTREE_SEARCH bres = xbtree_find_unique (thread_p, &pk_btid, S_UPDATE, &key, &cls_oid, &inst_oid, false);
+	    if (bres == BTREE_ERROR_OCCURRED)
 	      {
-		return err;
+		return ER_FAILED;
 	      }
-	    if (found && !rec.is_deleted)
+	    if (bres != BTREE_KEY_FOUND || OID_ISNULL (&inst_oid))
+	      {
+		continue;
+	      }
+
+	    std::vector<char> rec_buf;
+	    RECDES recdes;
+	    bool rec_found = false;
+	    if (read_latest_record_for_write (thread_p, cls_oid, handles_.graph_hfid, inst_oid,
+					      rec_buf, recdes, rec_found) != NO_ERROR)
+	      {
+		return ER_FAILED;
+	      }
+	    if (!rec_found)
+	      {
+		continue;
+	      }
+
+	    ATTR_ID attr_ids[1] = { handles_.graph_blob_attr };
+	    HEAP_CACHE_ATTRINFO attr_info;
+	    if (heap_attrinfo_start (thread_p, &cls_oid, 1, attr_ids, &attr_info) != NO_ERROR)
+	      {
+		return ER_FAILED;
+	      }
+	    hnsw_node_record rec;
+	    bool parsed = false;
+	    if (heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &recdes, &attr_info) == NO_ERROR)
+	      {
+		DB_VALUE *v = heap_attrinfo_access (handles_.graph_blob_attr, &attr_info);
+		std::vector<uint8_t> blob;
+		if (extract_varbit_bytes (v, blob) && deserialize_node (blob.data (), blob.size (), rec))
+		  {
+		    parsed = true;
+		  }
+	      }
+	    heap_attrinfo_end (thread_p, &attr_info);
+
+	    if (parsed && !rec.is_deleted)
 	      {
 		rec.is_deleted = true;
-		err = upsert_graph_row_internal (thread_p, rec, max_level, true);
+		int err = upsert_graph_row_internal (thread_p, rec, max_level, true);
 		if (err != NO_ERROR)
 		  {
 		    return err;
 		  }
 	      }
 	  }
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int
+  AuxTableVectorStore::acquire_write_lock (cubthread::entry *thread_p) noexcept
+  {
+    if (thread_p == nullptr || OID_ISNULL (&handles_.meta_cls_oid) || BTID_IS_NULL (&handles_.meta_pk_btid))
+      {
+	return NO_ERROR;
+      }
+    try
+      {
+	DB_VALUE key;
+	db_make_int (&key, 1);
+
+	OID inst_oid = OID_INITIALIZER;
+	OID cls_oid = handles_.meta_cls_oid;
+	BTID pk_btid = handles_.meta_pk_btid;
+	/* S_UPDATE acquires X_LOCK atomically via btree_find_unique_internal (never S_LOCK -> X_LOCK upgrade). */
+	BTREE_SEARCH bres = xbtree_find_unique (thread_p, &pk_btid, S_UPDATE, &key, &cls_oid, &inst_oid, false);
+	if (bres == BTREE_ERROR_OCCURRED)
+	  {
+	    return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+	  }
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int
+  AuxTableVectorStore::scan_node_health (cubthread::entry *thread_p, int64_t &out_live_l0,
+					 int64_t &out_tombstone_l0, int64_t &out_upper_nodes) noexcept
+  {
+    out_live_l0 = 0;
+    out_tombstone_l0 = 0;
+    out_upper_nodes = 0;
+
+    if (thread_p == nullptr || HFID_IS_NULL (&handles_.graph_hfid) || OID_ISNULL (&handles_.graph_cls_oid))
+      {
+	return NO_ERROR;
+      }
+
+    try
+      {
+	OID cls_mut = handles_.graph_cls_oid;
+	HEAP_SCANCACHE scan_cache;
+	int err = heap_scancache_start (thread_p, &scan_cache, &handles_.graph_hfid, &cls_mut, true,
+					logtb_get_mvcc_snapshot (thread_p));
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+
+	HEAP_CACHE_ATTRINFO attr_info;
+	ATTR_ID attrs[1] = { handles_.graph_blob_attr };
+	err = heap_attrinfo_start (thread_p, &handles_.graph_cls_oid, 1, attrs, &attr_info);
+	if (err != NO_ERROR)
+	  {
+	    heap_scancache_end (thread_p, &scan_cache);
+	    return err;
+	  }
+
+	std::vector<char> rec_buf (16384);
+	RECDES recdes;
+	OID cur_oid = OID_INITIALIZER;
+	for (bool first = true; ; first = false)
+	  {
+	    SCAN_CODE sc = S_ERROR;
+	    for (int attempt = 0; attempt < 5; ++attempt)
+	      {
+		recdes.data = rec_buf.data ();
+		recdes.area_size = static_cast<int> (rec_buf.size ());
+		recdes.length = 0;
+		sc = first
+		     ? heap_first (thread_p, &handles_.graph_hfid, &cls_mut, &cur_oid, &recdes, &scan_cache, COPY)
+		     : heap_next (thread_p, &handles_.graph_hfid, &cls_mut, &cur_oid, &recdes, &scan_cache, COPY,
+				  HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		if (sc == S_DOESNT_FIT)
+		  {
+		    size_t need = (recdes.length > 0) ? (static_cast<size_t> (recdes.length) + 256)
+						      : (rec_buf.size () * 4);
+		    rec_buf.resize (need);
+		    continue;
+		  }
+		break;
+	      }
+	    if (sc != S_SUCCESS)
+	      {
+		break;
+	      }
+	    if (heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info) != NO_ERROR)
+	      {
+		continue;
+	      }
+	    DB_VALUE *v_blob = heap_attrinfo_access (handles_.graph_blob_attr, &attr_info);
+	    if (v_blob == nullptr || DB_IS_NULL (v_blob)
+		|| (DB_VALUE_TYPE (v_blob) != DB_TYPE_VARBIT && DB_VALUE_TYPE (v_blob) != DB_TYPE_BIT))
+	      {
+		continue;
+	      }
+	    int bit_len = 0;
+	    const char *raw = db_get_bit (v_blob, &bit_len);
+	    if (raw == nullptr || bit_len < 7 * 8)
+	      {
+		continue;
+	      }
+	    const uint8_t *bytes = reinterpret_cast<const uint8_t *> (raw);
+	    const size_t byte_len = static_cast<size_t> (bit_len / 8);
+	    size_t off = 0;
+	    uint32_t magic = 0;
+	    uint8_t flags = 0;
+	    int16_t level = 0;
+	    if (!read_le (bytes, byte_len, off, magic) || magic != NODE_BLOB_MAGIC
+		|| !read_le (bytes, byte_len, off, flags)
+		|| !read_le (bytes, byte_len, off, level))
+	      {
+		continue;
+	      }
+	    if (level > 0)
+	      {
+		++out_upper_nodes;
+	      }
+	    else if ((flags & 1u) != 0)
+	      {
+		++out_tombstone_l0;
+	      }
+	    else
+	      {
+		++out_live_l0;
+	      }
+	  }
+
+	heap_attrinfo_end (thread_p, &attr_info);
+	heap_scancache_end (thread_p, &scan_cache);
 	return NO_ERROR;
       }
     catch (...)

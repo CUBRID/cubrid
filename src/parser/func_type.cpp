@@ -66,6 +66,13 @@ func_all_signatures sig_ret_varbit_arg_str =
   {PT_TYPE_VARBIT, {PT_TYPE_MAYBE}, {}},
 };
 
+func_all_signatures sig_ret_varchar_arg_str =
+{
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARCHAR, {PT_TYPE_NULL}, {}},
+  {PT_TYPE_VARCHAR, {PT_TYPE_MAYBE}, {}},
+};
+
 func_all_signatures sig_ret_varchar_arg_vec =
 {
   {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_BIT}, {}},
@@ -535,6 +542,8 @@ get_signatures (FUNC_CODE ft)
     case F_VEC_COSINE_DISTANCE:
     case F_VEC_NEG_INNER_PRODUCT:
       return &sig_ret_double_arg_vec_vec;
+    case F_VEC_INDEX_STATS:
+      return &sig_ret_varchar_arg_str;
     case PT_FIRST_VALUE:
     case PT_LAST_VALUE:
       return &sig_ret_type0_arg_scalar;
@@ -3029,6 +3038,7 @@ pt_is_function_new_type_checking (FUNC_CODE fcode)
     case F_VEC_L2_DISTANCE:
     case F_VEC_COSINE_DISTANCE:
     case F_VEC_NEG_INNER_PRODUCT:
+    case F_VEC_INDEX_STATS:
     // REGEXP functions are migrated to new checking function
     case F_REGEXP_COUNT:
     case F_REGEXP_INSTR:

@@ -106,6 +106,9 @@ namespace cubvector
     /* Find vector index by index_id. */
     std::shared_ptr<VectorIndexHandle> find_index_by_id (cubthread::entry *thread_p, uint64_t index_id) noexcept;
 
+    /* Live diagnostics JSON for a named vector index (or global summary when index_name is NULL/empty/"*"). */
+    int get_stats_json (cubthread::entry *thread_p, const char *index_name, std::string &out_json) noexcept;
+
     /* Per-transaction TxVectorDelta lifecycle (ADR-VEC-001). */
     std::shared_ptr<TxVectorDelta> get_or_create_tx_delta (int tran_index);
     std::shared_ptr<TxVectorDelta> find_tx_delta (int tran_index) noexcept;
@@ -178,5 +181,7 @@ extern int vector_locator_on_update (cubthread::entry *thread_p, const OID *clas
 				     const ATTR_ID *att_id, int n_att_id);
 extern int vector_locator_on_delete (cubthread::entry *thread_p, const OID *class_oid,
 				     const OID *inst_oid);
+extern int vector_index_get_stats_json (cubthread::entry *thread_p, const char *index_name,
+					char *out_buf, size_t out_buf_size);
 
 #endif /* _VECTOR_INDEX_MANAGER_HPP_ */

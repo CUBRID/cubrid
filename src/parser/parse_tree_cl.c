@@ -19615,6 +19615,7 @@ pt_function_is_allowed_as_function_index (const PT_NODE * func)
   switch (func->info.function.function_type)
     {
     case F_BENCHMARK:
+    case F_VEC_INDEX_STATS:
     case F_JSON_OBJECT:
     case F_JSON_ARRAY:
     case F_JSON_MERGE:

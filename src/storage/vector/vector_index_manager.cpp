@@ -653,6 +653,175 @@ namespace cubvector
       }
   }
 
+  static const char *
+  metric_to_str (distance_metric m) noexcept
+  {
+    switch (m)
+      {
+      case distance_metric::L2:
+	return "L2";
+      case distance_metric::NEG_INNER_PRODUCT:
+	return "INNER_PRODUCT";
+      case distance_metric::COSINE:
+      default:
+	return "COSINE";
+      }
+  }
+
+  static const char *
+  quant_to_str (uint8_t q) noexcept
+  {
+    if (q == static_cast<uint8_t> (elem_type::FP32))
+      {
+	return "FP32";
+      }
+    if (q == static_cast<uint8_t> (elem_type::FP16))
+      {
+	return "FP16";
+      }
+    if (q == static_cast<uint8_t> (elem_type::INT8))
+      {
+	return "INT8";
+      }
+    return "UNKNOWN";
+  }
+
+  int
+  VectorIndexManager::get_stats_json (cubthread::entry *thread_p, const char *index_name,
+				      std::string &out_json) noexcept
+  {
+    try
+      {
+	ensure_catalog_loaded (thread_p);
+
+	VectorGraphCache *cache = vector_graph_cache_get ();
+	VectorGraphCache::stats_snapshot cs = { 0, 0, 0, 0 };
+	size_t cache_max = 0;
+	if (cache != nullptr)
+	  {
+	    cs = cache->get_stats ();
+	    cache_max = cache->max_bytes ();
+	  }
+	const uint64_t total_lookups = cs.hits + cs.misses;
+	const double hit_ratio = (total_lookups > 0)
+				 ? (static_cast<double> (cs.hits) / static_cast<double> (total_lookups))
+				 : 0.0;
+	const char *isa = get_simd_ops ().isa_name;
+
+	char buf[2048];
+	if (index_name == nullptr || index_name[0] == '\0' || std::strcmp (index_name, "*") == 0)
+	  {
+	    size_t n_idx = 0;
+	    {
+	      std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	      n_idx = by_id_.size ();
+	    }
+	    std::snprintf (buf, sizeof (buf),
+			   "{\"registered_indexes\":%zu,\"simd_isa\":\"%s\","
+			   "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
+			   "\"cache_hits\":%llu,\"cache_misses\":%llu,"
+			   "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
+			   n_idx, isa, cs.used_bytes, cache_max,
+			   static_cast<unsigned long long> (cs.hits),
+			   static_cast<unsigned long long> (cs.misses),
+			   static_cast<unsigned long long> (cs.evictions),
+			   hit_ratio);
+	    out_json.assign (buf);
+	    return NO_ERROR;
+	  }
+
+	std::shared_ptr<VectorIndexHandle> handle;
+	{
+	  std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	  auto it = by_name_.find (index_name);
+	  if (it != by_name_.end ())
+	    {
+	      handle = it->second;
+	    }
+	  else
+	    {
+	      for (const auto &kv : by_name_)
+		{
+		  if (strcasecmp (kv.first.c_str (), index_name) == 0)
+		    {
+		      handle = kv.second;
+		      break;
+		    }
+		}
+	    }
+	}
+
+	if (handle == nullptr || handle->store == nullptr)
+	  {
+	    std::snprintf (buf, sizeof (buf), "{\"found\":false,\"index_name\":\"%s\"}", index_name);
+	    out_json.assign (buf);
+	    return NO_ERROR;
+	  }
+
+	vector_index_meta meta;
+	meta.index_id = handle->index_id;
+	meta.dim = handle->dim;
+	meta.metric = handle->metric;
+	meta.m = handle->m;
+	meta.ef_construction = handle->ef_construction;
+	meta.quantization = handle->quantization;
+	(void) handle->store->read_meta (thread_p, meta);
+
+	int64_t live_l0 = 0;
+	int64_t tomb_l0 = 0;
+	int64_t upper_nodes = 0;
+	(void) handle->store->scan_node_health (thread_p, live_l0, tomb_l0, upper_nodes);
+
+	const int64_t total_l0 = live_l0 + tomb_l0;
+	const double tomb_ratio = (total_l0 > 0)
+				  ? (static_cast<double> (tomb_l0) / static_cast<double> (total_l0))
+				  : 0.0;
+	const bool recommend_rebuild = (tomb_ratio >= 0.25 && tomb_l0 >= 10);
+
+	std::snprintf (buf, sizeof (buf),
+		       "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
+		       "\"dim\":%u,\"metric\":\"%s\",\"quantization\":\"%s\","
+		       "\"storage_version\":%u,\"m\":%u,\"ef_construction\":%u,"
+		       "\"entry_node_id\":%lld,\"max_level\":%d,\"next_node_id\":%lld,"
+		       "\"version_epoch\":%llu,"
+		       "\"live_nodes\":%lld,\"tombstone_nodes\":%lld,\"upper_level_nodes\":%lld,"
+		       "\"tombstone_ratio\":%.4f,\"recommend_rebuild\":%s,"
+		       "\"simd_isa\":\"%s\","
+		       "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
+		       "\"cache_hits\":%llu,\"cache_misses\":%llu,"
+		       "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
+		       static_cast<unsigned long long> (handle->index_id),
+		       handle->index_name.c_str (),
+		       static_cast<unsigned> (handle->dim),
+		       metric_to_str (handle->metric),
+		       quant_to_str (handle->quantization),
+		       static_cast<unsigned> (meta.storage_version),
+		       static_cast<unsigned> (handle->m),
+		       static_cast<unsigned> (handle->ef_construction),
+		       static_cast<long long> (meta.entry_node_id),
+		       static_cast<int> (meta.max_level),
+		       static_cast<long long> (meta.next_node_id),
+		       static_cast<unsigned long long> (meta.version_epoch),
+		       static_cast<long long> (live_l0),
+		       static_cast<long long> (tomb_l0),
+		       static_cast<long long> (upper_nodes),
+		       tomb_ratio,
+		       recommend_rebuild ? "true" : "false",
+		       isa,
+		       cs.used_bytes, cache_max,
+		       static_cast<unsigned long long> (cs.hits),
+		       static_cast<unsigned long long> (cs.misses),
+		       static_cast<unsigned long long> (cs.evictions),
+		       hit_ratio);
+	out_json.assign (buf);
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
   std::shared_ptr<TxVectorDelta>
   VectorIndexManager::get_or_create_tx_delta (int tran_index)
   {
@@ -872,8 +1041,13 @@ namespace cubvector
 	      {
 		continue; /* NULL vector is not indexed */
 	      }
-	    int err = HnswEngine::insert_node (thread_p, *h->store, vector_graph_cache_get (), delta.get (),
-					       row_oid, vec.data (), h->dim);
+	    int err = h->store->acquire_write_lock (thread_p);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    err = HnswEngine::insert_node (thread_p, *h->store, vector_graph_cache_get (), delta.get (),
+					   row_oid, vec.data (), h->dim);
 	    if (err != NO_ERROR)
 	      {
 		return err;
@@ -957,6 +1131,11 @@ namespace cubvector
 	      }
 
 	    auto delta = get_or_create_tx_delta (tran_index);
+	    int lk_err = h->store->acquire_write_lock (thread_p);
+	    if (lk_err != NO_ERROR)
+	      {
+		return lk_err;
+	      }
 	    if (had_old)
 	      {
 		int err = HnswEngine::delete_by_row_oid (thread_p, *h->store, delta.get (), row_oid);
@@ -1023,7 +1202,12 @@ namespace cubvector
 
 	for (const auto &h : handles)
 	  {
-	    int err = HnswEngine::delete_by_row_oid (thread_p, *h->store, delta.get (), row_oid);
+	    int err = h->store->acquire_write_lock (thread_p);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    err = HnswEngine::delete_by_row_oid (thread_p, *h->store, delta.get (), row_oid);
 	    if (err != NO_ERROR)
 	      {
 		return err;
@@ -1184,5 +1368,30 @@ xvector_index_lookup (cubthread::entry *thread_p, const OID *class_oid, int attr
 	  *out_dim = static_cast<int> (h->dim);
 	}
     }
+  return NO_ERROR;
+}
+
+int
+vector_index_get_stats_json (cubthread::entry *thread_p, const char *index_name,
+			     char *out_buf, size_t out_buf_size)
+{
+  if (out_buf == nullptr || out_buf_size == 0)
+    {
+      return ER_FAILED;
+    }
+  out_buf[0] = '\0';
+  auto *mgr = cubvector::VectorIndexManager::instance ();
+  if (mgr == nullptr)
+    {
+      std::snprintf (out_buf, out_buf_size, "{\"registered_indexes\":0}");
+      return NO_ERROR;
+    }
+  std::string json;
+  int err = mgr->get_stats_json (thread_p, index_name, json);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  std::snprintf (out_buf, out_buf_size, "%s", json.c_str ());
   return NO_ERROR;
 }
