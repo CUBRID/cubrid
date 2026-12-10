@@ -4323,7 +4323,16 @@ stran_server_get_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, cha
   ptr = or_unpack_int (request, &gtrid);
   ptr = or_unpack_int (ptr, &size);
 
-  buffer = malloc (size);
+  /* the reply carries size bytes; no client of ours asks for a negative size or for more than a string holds */
+  if (size < 0 || size > DB_MAX_STRING_LENGTH)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  /* the information may be shorter than size; send zeros after it, not server memory */
+  buffer = calloc (1, size > 0 ? size : 1);
   if (buffer == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
@@ -4347,8 +4356,9 @@ stran_server_get_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, cha
 	free (buffer);
       }
   };
-  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), (char *) buffer,
-				     size, std::move (deleter));
+  /* an empty reply sends no data buffer, as css_send_reply_and_data_to_client () requires */
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+				     size > 0 ? (char *) buffer : NULL, size, std::move (deleter));
 }
 
 /*
