@@ -465,10 +465,12 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BTREE_ADDINDEX];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sbtree_add_index;
+  req_p->min_request_size = OR_BTID_ALIGNED_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BTREE_DELINDEX];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sbtree_delete_index;
+  req_p->min_request_size = OR_BTID_ALIGNED_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BTREE_LOADINDEX];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
@@ -478,6 +480,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BTREE_FIND_UNIQUE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sbtree_find_unique;
+  req_p->min_request_size = OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BTREE_CLASS_UNIQUE_TEST];
   req_p->action_attribute = IN_TRANSACTION;
@@ -486,18 +489,22 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BTREE_GET_STATISTICS];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sbtree_get_statistics;
+  req_p->min_request_size = OR_BTID_ALIGNED_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BTREE_GET_KEY_TYPE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sbtree_get_key_type;
+  req_p->min_request_size = OR_BTID_ALIGNED_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sbtree_get_min_or_max_key;
+  req_p->min_request_size = OR_BTID_ALIGNED_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BTREE_COMPACT_OVERFLOW];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sbtree_compact_overflow;
+  req_p->min_request_size = OR_BTID_ALIGNED_SIZE + OR_INT_SIZE;
 
   /* disk */
   req_p = &net_Requests[NET_SERVER_DISK_TOTALPGS];
@@ -520,6 +527,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_QST_GET_STATISTICS];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sqst_server_get_statistics;
+  req_p->min_request_size = OR_OID_SIZE + OR_INT_SIZE;
 
   req_p = &net_Requests[NET_SERVER_QST_HISTOGRAM_BUILD_BY_RESERVOIR];
   req_p->action_attribute = IN_TRANSACTION;
