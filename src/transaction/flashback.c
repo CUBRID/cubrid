@@ -41,6 +41,7 @@
 #include <fcntl.h>
 
 #include <cstdint>
+#include <memory>
 
 #include "flashback.h"
 
@@ -72,6 +73,13 @@ static LOG_LSA flashback_Range_end_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Issued_start_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Issued_end_lsa = LSA_INITIALIZER;
 
+/* per transaction of the session, the supplemental records a partial rollback canceled. Made by the first
+ * GET_LOGINFO of the transaction, which starts from its commit; a backward request after it no longer knows the
+ * commit (it resumes from the position handed out last) and cannot see the system operation ends behind it. */
+// *INDENT-OFF*
+static std::unordered_map<TRANID, std::shared_ptr<const cdc_canceled_lsas>> flashback_Canceled_supplements;
+// *INDENT-ON*
+
 /* Buffer size for a "%d-%m-%Y:%H:%M:%S" time string. A four-digit year needs
  * 20 bytes including the NUL; sized larger here so a year of more than four
  * digits still formats instead of overflowing the buffer. */
@@ -91,6 +99,7 @@ flashback_clear_session_locked (void)
   LSA_SET_NULL (&flashback_Range_end_lsa);
   LSA_SET_NULL (&flashback_Issued_start_lsa);
   LSA_SET_NULL (&flashback_Issued_end_lsa);
+  flashback_Canceled_supplements.clear ();
 }
 
 /*
@@ -355,6 +364,33 @@ flashback_fill_dml_summary (FLASHBACK_SUMMARY_ENTRY * summary_entry, OID classoi
  * context (in/out)      : flashback summary context that contains range of travering logs, filter (user, class), and summary list
  */
 
+/*
+ * flashback_feed_cancel_scope () - feed a record of a summarized transaction to its cdc_cancel_scope
+ *
+ * return	     : error code
+ * is_canceled (out) : true if the record was rolled back by a partial rollback
+ */
+// *INDENT-OFF*
+static int
+flashback_feed_cancel_scope (std::unordered_map<TRANID, cdc_cancel_scope> &cancel_scopes, TRANID trid,
+			     const LOG_LSA &lsa, const LOG_REC_SYSOP_END *sysop_end, bool *is_canceled)
+{
+  try
+    {
+      if (cancel_scopes[trid].feed (lsa, sysop_end, is_canceled))
+	{
+	  return NO_ERROR;
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cdc_cancel_scope));
+  return ER_OUT_OF_VIRTUAL_MEMORY;
+}
+// *INDENT-ON*
+
 int
 flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT * context)
 {
@@ -380,6 +416,12 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 
   char *supplement_data = NULL;
   int supplement_alloc_length = 0;
+
+  /* the records are read backward, so each summarized transaction is fed to its scope from its commit */
+  // *INDENT-OFF*
+  std::unordered_map<TRANID, cdc_cancel_scope> cancel_scopes;
+  // *INDENT-ON*
+  bool is_canceled = false;
 
   log_page_p = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
 
@@ -473,6 +515,27 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 
 	    break;
 	  }
+	case LOG_SYSOP_END:
+	  {
+	    LOG_REC_SYSOP_END sysop_end;
+
+	    FLASHBACK_CHECK_AND_GET_SUMMARY (context->summary_list, trid, summary_entry);
+	    if (summary_entry == NULL)
+	      {
+		break;
+	      }
+
+	    LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (sysop_end), &process_lsa, log_page_p);
+
+	    memcpy (&sysop_end, log_page_p->area + process_lsa.offset, sizeof (sysop_end));
+	    error = flashback_feed_cancel_scope (cancel_scopes, trid, cur_log_rec_lsa, &sysop_end, &is_canceled);
+	    if (error != NO_ERROR)
+	      {
+		goto exit;
+	      }
+
+	    break;
+	  }
 	case LOG_SUPPLEMENTAL_INFO:
 	  {
 	    LOG_REC_SUPPLEMENT *supplement;
@@ -493,6 +556,21 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 	    supplement = (LOG_REC_SUPPLEMENT *) (log_page_p->area + process_lsa.offset);
 	    supplement_length = supplement->length;
 	    rec_type = supplement->rec_type;
+
+	    if (rec_type != LOG_SUPPLEMENT_TRAN_USER)
+	      {
+		error = flashback_feed_cancel_scope (cancel_scopes, trid, cur_log_rec_lsa, NULL, &is_canceled);
+		if (error != NO_ERROR)
+		  {
+		    goto exit;
+		  }
+
+		if (is_canceled)
+		  {
+		    /* canceled by a partial rollback (ROLLBACK TO SAVEPOINT or a failed statement) */
+		    break;
+		  }
+	      }
 
 	    LOG_READ_ADD_ALIGN (thread_p, sizeof (*supplement), &process_lsa, log_page_p);
 
@@ -918,6 +996,87 @@ flashback_is_valid_request_lsa (const LOG_LSA * lsa)
   return (lsa->offset >= 0 && lsa->offset <= LOGAREA_SIZE - (int) sizeof (LOG_RECORD_HEADER));
 }
 
+/*
+ * flashback_is_interrupted () - did the client of the request ask to stop?
+ */
+static bool
+flashback_is_interrupted (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  return tdes != NULL && tdes->interrupt == true;
+}
+
+/*
+ * flashback_get_canceled_supplements () - get the supplemental records of the requested transaction that a partial
+ *					   rollback canceled
+ *
+ * return	       : error code
+ * context (in)	       : GET_LOGINFO request; for the first request of a transaction end_lsa is its commit
+ * canceled_lsas (out) : runs of the canceled supplemental records
+ */
+// *INDENT-OFF*
+static int
+flashback_get_canceled_supplements (THREAD_ENTRY * thread_p, const FLASHBACK_LOGINFO_CONTEXT * context,
+				    std::shared_ptr<const cdc_canceled_lsas> &canceled_lsas)
+{
+  cdc_canceled_lsas collected;
+  int error;
+
+  log_extract_owner_lock (&flashback_Owner);
+  if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p))
+    {
+      auto it = flashback_Canceled_supplements.find (context->trid);
+      if (it != flashback_Canceled_supplements.end ())
+	{
+	  canceled_lsas = it->second;
+	}
+    }
+  log_extract_owner_unlock (&flashback_Owner);
+
+  if (canceled_lsas != nullptr)
+    {
+      return NO_ERROR;
+    }
+
+  /* the first request of the transaction: walk it back from its commit */
+  error = cdc_collect_canceled_supplements (thread_p, &context->end_lsa, NULL, flashback_is_interrupted, collected);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  try
+    {
+      canceled_lsas = std::make_shared<const cdc_canceled_lsas> (std::move (collected));
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_LSA));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  log_extract_owner_lock (&flashback_Owner);
+  if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p))
+    {
+      try
+	{
+	  flashback_Canceled_supplements[context->trid] = canceled_lsas;
+	}
+      catch (const std::bad_alloc &)
+	{
+	  /* a later request resumes from the middle of the transaction and cannot walk it again from its commit */
+	  log_extract_owner_unlock (&flashback_Owner);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_LSA));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+    }
+  log_extract_owner_unlock (&flashback_Owner);
+
+  return NO_ERROR;
+}
+// *INDENT-ON*
+
 int
 flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * context)
 {
@@ -948,6 +1107,10 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 
   OID classoid;
 
+  // *INDENT-OFF*
+  std::shared_ptr<const cdc_canceled_lsas> canceled_lsas;
+  // *INDENT-ON*
+
   LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
 
   if (!flashback_is_valid_request_lsa (&context->start_lsa) || !flashback_is_valid_request_lsa (&context->end_lsa))
@@ -970,6 +1133,12 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 
       /* if start_lsa was NULL at the caller, flashback_min_log_pageid was not set at the caller */
       flashback_set_min_log_pageid_to_keep (thread_p, &context->start_lsa);
+    }
+
+  error = flashback_get_canceled_supplements (thread_p, context, canceled_lsas);
+  if (error != NO_ERROR)
+    {
+      goto error;
     }
 
   if (context->forward)
@@ -1022,6 +1191,9 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 	      process_lsa.pageid++;
 	      continue;
 	    }
+
+	  /* the record starts where the page header says when the previous page did not tell (forward) */
+	  LSA_COPY (&cur_log_rec_lsa, &process_lsa);
 	}
 
       log_rec_header = LOG_GET_LOG_RECORD_HEADER (log_page_p, &process_lsa);
@@ -1045,7 +1217,9 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (*log_rec_header), &process_lsa, log_page_p);
 
-      if (trid == context->trid && log_type == LOG_SUPPLEMENTAL_INFO)
+      /* a supplemental record canceled by a partial rollback (ROLLBACK TO SAVEPOINT or a failed statement) is
+       * skipped like a record of another transaction */
+      if (trid == context->trid && log_type == LOG_SUPPLEMENTAL_INFO && !canceled_lsas->contains (cur_log_rec_lsa))
 	{
 	  LOG_REC_SUPPLEMENT *supplement;
 	  int supplement_length;
