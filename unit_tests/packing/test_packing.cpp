@@ -22,14 +22,19 @@
 #include "dbtype.h"
 #include "error_manager.h"
 #include "mem_block.hpp"
+#include "method_struct_oid_info.hpp"
+#include "method_struct_query.hpp"
 #include "object_representation.h"
 #include "pinnable_buffer.hpp"
 #include "thread_compat.hpp"
 #include "thread_manager.hpp"
 
+#if !defined (WINDOWS)
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <cerrno>
+#endif /* !WINDOWS */
 #include <iostream>
 #include <vector>
 
@@ -454,20 +459,31 @@ namespace test_packing
    * before a PROT_NONE page, so any read or write past the end faults instead of passing silently. A case runs in a
    * child process; the child exits 0 when the unpacker reports an error and touched nothing outside the buffer.
    */
+#if !defined (WINDOWS)
   namespace malformed
   {
-    static const size_t PAGE = 4096;
+    /* exit code of a case whose guard page could not be set up: never read as a pass */
+    static const int SETUP_FAILED = 2;
 
-    /* returns a pointer to 'len' bytes ending exactly at a PROT_NONE page */
+    /* returns a pointer to 'len' bytes ending exactly at a PROT_NONE page; exits the child when it cannot */
     static char *
     tail_buffer (const char *bytes, size_t len)
     {
+      long page_size = sysconf (_SC_PAGESIZE);
+      if (page_size <= 0 || len > (size_t) page_size)
+	{
+	  _exit (SETUP_FAILED);
+	}
+      const size_t PAGE = (size_t) page_size;
       char *base = (char *) mmap (NULL, PAGE * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       if (base == MAP_FAILED)
 	{
-	  return NULL;
+	  _exit (SETUP_FAILED);
 	}
-      mprotect (base + PAGE, PAGE, PROT_NONE);
+      if (mprotect (base + PAGE, PAGE, PROT_NONE) != 0)
+	{
+	  _exit (SETUP_FAILED);
+	}
       char *start = base + PAGE - len;
       memcpy (start, bytes, len);
       return start;
@@ -579,6 +595,39 @@ namespace test_packing
     }
 
     static int
+    case_struct_count_negative ()
+    {
+      /* an oid_get_request whose attribute-name count is -1: an error, not an empty list */
+      alignas (8) char raw[64] = {0};
+      cubpacking::packer pk (raw, sizeof (raw));
+      OID oid = OID_INITIALIZER;
+      pk.pack_oid (oid);
+      pk.pack_int (-1);
+      cubpacking::unpacker up (raw, pk.get_curr_ptr () - raw);
+      cubmethod::oid_get_request req;
+      req.unpack (up);
+      return up.has_error () && req.attr_names.empty () ? 0 : 1;
+    }
+
+    static int
+    case_execute_info_count_negative ()
+    {
+      /* an execute_info whose column-info count is -1, then has_call_info false */
+      alignas (8) char raw[128] = {0};
+      cubpacking::packer pk (raw, sizeof (raw));
+      pk.pack_int (1);
+      pk.pack_int (0);
+      cubmethod::query_result_info qresult;
+      qresult.pack (pk);
+      pk.pack_int (-1);
+      pk.pack_bool (false);
+      cubpacking::unpacker up (raw, pk.get_curr_ptr () - raw);
+      cubmethod::execute_info info;
+      info.unpack (up);
+      return up.has_error () && info.column_infos.empty () ? 0 : 1;
+    }
+
+    static int
     case_vector_count_huge ()
     {
       /* a vector count of 2^40 with no elements behind it */
@@ -631,12 +680,27 @@ namespace test_packing
     run_case (const char *name, int (*fn) ())
     {
       pid_t pid = fork ();
+      if (pid < 0)
+	{
+	  std::cout << "    malformed " << name << ": fork failed, errno " << errno << std::endl;
+	  return 1;
+	}
       if (pid == 0)
 	{
 	  _exit (fn ());
 	}
       int status = 0;
-      waitpid (pid, &status, 0);
+      pid_t waited;
+      do
+	{
+	  waited = waitpid (pid, &status, 0);
+	}
+      while (waited < 0 && errno == EINTR);
+      if (waited != pid)
+	{
+	  std::cout << "    malformed " << name << ": waitpid failed, errno " << errno << std::endl;
+	  return 1;
+	}
       if (WIFEXITED (status) && WEXITSTATUS (status) == 0)
 	{
 	  std::cout << "    malformed " << name << ": ok" << std::endl;
@@ -646,6 +710,10 @@ namespace test_packing
 	{
 	  std::cout << "    malformed " << name << ": signal " << WTERMSIG (status) << std::endl;
 	}
+      else if (WIFEXITED (status) && WEXITSTATUS (status) == SETUP_FAILED)
+	{
+	  std::cout << "    malformed " << name << ": guard page setup failed" << std::endl;
+	}
       else
 	{
 	  std::cout << "    malformed " << name << ": no error reported" << std::endl;
@@ -653,9 +721,15 @@ namespace test_packing
       return 1;
     }
   }
+#endif /* !WINDOWS */
 
   int test_packing_malformed (void)
   {
+#if defined (WINDOWS)
+    /* the cases need a guard page and a child process per case (mmap, fork) */
+    std::cout << "    malformed: skipped on Windows" << std::endl;
+    return NO_ERROR;
+#else /* WINDOWS */
     int failed = 0;
     /* an input error is reported with er_set (): the error manager must be up, writing to stderr */
     if (er_init (NULL, ER_NEVER_EXIT) != NO_ERROR)
@@ -671,8 +745,11 @@ namespace test_packing
     failed += malformed::run_case ("align_past_end_writes_nothing", malformed::case_align_past_end_writes_nothing);
     failed += malformed::run_case ("vector_count_huge", malformed::case_vector_count_huge);
     failed += malformed::run_case ("vector_count_negative", malformed::case_vector_count_negative);
+    failed += malformed::run_case ("struct_count_negative", malformed::case_struct_count_negative);
+    failed += malformed::run_case ("execute_info_count_negative", malformed::case_execute_info_count_negative);
     failed += malformed::run_case ("buffer_length_negative", malformed::case_buffer_length_negative);
     failed += malformed::run_case ("c_string_longer_than_buffer", malformed::case_c_string_longer_than_buffer);
     return failed == 0 ? NO_ERROR : ER_FAILED;
+#endif /* WINDOWS */
   }
 }
