@@ -11311,7 +11311,8 @@ qo_find_best_parallel_driving_plan_on_info (QO_INFO * info)
  * Note: such a plan is worth something only as the outer of the nested loops above it, which skip the GROUP BY
  *	 (CBRD-27685, CBRD-27187). Like a plan that drives a parallel block (qo_plan_cmp_parallel_drive ()), it is kept
  *	 beside the others instead of replacing them, is not the best plan of its info, and the nested-loop joins also
- *	 try it as their outer (qo_find_groupby_skip_outer_on_info ()). The top plan is compared as any other.
+ *	 try it as their outer (qo_find_groupby_skip_outer_on_info ()), as does the cartesian product of the partitions
+ *	 (qo_combine_partitions ()). The top plan is compared as any other.
  */
 static bool
 qo_plan_drives_groupby_skip_only (QO_PLAN * plan)
@@ -16096,6 +16097,7 @@ qo_search_planner (QO_PLANNER * planner)
 	  for (j = 0; j < i; ++j)
 	    {
 	      qo_plan_del_ref (planner->partition[j].plan);
+	      qo_plan_del_ref (planner->partition[j].groupby_skip_plan);
 	    }
 	  broken = true;
 	  break;
@@ -16508,13 +16510,28 @@ qo_search_partition (QO_PLANNER * planner, QO_PARTITION * partition, QO_EQCLASS 
 
   if (planner->best_info)
     {
+      QO_PLAN *groupby_skip_plan;
+
       planner->bitmap_heap_pass = true;
       QO_PARTITION_PLAN (partition) = qo_plan_finalize (qo_find_best_plan_on_info (planner->best_info, order, 1.0));
       planner->bitmap_heap_pass = false;
+
+      /* the cartesian product of the partitions may also start from the plan kept to drive a GROUP BY skip
+       * (qo_combine_partitions ()), which the best plan is not (CBRD-27187) */
+      groupby_skip_plan = qo_find_groupby_skip_outer_on_info (planner->best_info);
+      if (groupby_skip_plan != NULL && groupby_skip_plan != QO_PARTITION_PLAN (partition))
+	{
+	  QO_PARTITION_GROUPBY_SKIP_PLAN (partition) = qo_plan_finalize (groupby_skip_plan);
+	}
+      else
+	{
+	  QO_PARTITION_GROUPBY_SKIP_PLAN (partition) = NULL;
+	}
     }
   else
     {
       QO_PARTITION_PLAN (partition) = NULL;
+      QO_PARTITION_GROUPBY_SKIP_PLAN (partition) = NULL;
     }
 
   /* Now clean up after ourselves.  Free all of the plans that aren't part of the winner for this partition, but retain
@@ -16598,7 +16615,7 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
   BITSET_ITERATOR bi;
   int i, t, s;
   double cardinality, total_rows;
-  QO_PLAN *next_plan;
+  QO_PLAN *next_plan, *groupby_skip_plan;
 
   bitset_init (&nodes, planner->env);
   bitset_init (&terms, planner->env);
@@ -16618,6 +16635,18 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
   for (i = 0; i < (signed) planner->P; ++i)
     {
       (QO_PARTITION_PLAN (&planner->partition[i]))->refcount--;
+    }
+
+  /* a plan kept to drive a GROUP BY skip (qo_search_partition ()) can do it only as the outermost of the nested
+   * loops, from the first partition (CBRD-27187) */
+  groupby_skip_plan = QO_PARTITION_GROUPBY_SKIP_PLAN (partition);
+  if (groupby_skip_plan != NULL)
+    {
+      groupby_skip_plan->refcount--;
+    }
+  for (i = 1; i < (signed) planner->P; ++i)
+    {
+      qo_plan_del_ref (QO_PARTITION_GROUPBY_SKIP_PLAN (&planner->partition[i]));
     }
 
   /*
@@ -16665,8 +16694,26 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
 	}
 
       plan = qo_cp_new (planner->cp_info[i], plan, next_plan, &sarged_terms, &subqueries);
+      if (groupby_skip_plan != NULL)
+	{
+	  groupby_skip_plan = qo_cp_new (planner->cp_info[i], groupby_skip_plan, next_plan, &sarged_terms, &subqueries);
+	}
       qo_detach_info (planner->cp_info[i]);
       BITSET_CLEAR (sarged_terms);
+    }
+
+  /* the top plan that skips the GROUP BY saves the sort the other pays (qo_top_plan_new ()) */
+  if (groupby_skip_plan != NULL)
+    {
+      if (plan != NULL && qo_plan_cmp (groupby_skip_plan, plan) == PLAN_COMP_LT)
+	{
+	  qo_plan_release (plan);
+	  plan = groupby_skip_plan;
+	}
+      else
+	{
+	  qo_plan_release (groupby_skip_plan);
+	}
     }
 
   /*
