@@ -4283,11 +4283,16 @@ la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM
   DB_BIGINT size, offset;
   char *copy;
 
-  entry = la_lookup_oos_value (head_oid);
-  if (entry == NULL)
+  /* an empty internal LOB has no chain (its stub is a NULL OID with length 0), so nothing was cached for it */
+  entry = NULL;
+  if (!OR_OOS_IS_LOB_KIND (kind) || !OID_ISNULL (head_oid) || length != 0)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "OOS value missing from SQL log cache");
-      return ER_FAILED;
+      entry = la_lookup_oos_value (head_oid);
+      if (entry == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "OOS value missing from SQL log cache");
+	  return ER_FAILED;
+	}
     }
 
   if (!OR_OOS_IS_LOB_KIND (kind))
