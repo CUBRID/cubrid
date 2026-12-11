@@ -4147,11 +4147,15 @@ sm_get_class_with_statistics (MOP classop)
 	}
     }
 
-  /* a cached histogram is valid only with the class statistics it was read with. Statistics sent again also count:
-   * the server sends them on every request while their time stamp is 0, and that 0 equals the 0 of the empty
-   * cache CREATE TABLE leaves, so comparing time stamps alone would keep the empty cache */
+  /* a cached histogram is valid only with the class statistics it was read with: every path that writes a
+   * histogram changes the time stamp of the class statistics. The server sends the statistics again on every
+   * request while their time stamp is 0; a cache read from the catalog under that 0 that found no histogram stays,
+   * or each compilation would look every column up in the catalog again (CBRD-28113). A cache that found
+   * histograms under that 0 (a class analyzed while empty keeps the ones written before) and the empty cache
+   * CREATE TABLE leaves are replaced whenever statistics are sent again (from_catalog false) */
   if (class_->histogram != NULL
-      && (updated || class_->histogram->class_stats_time_stamp != STATS_CLASS_TIME_STAMP (class_->stats)))
+      && (class_->histogram->class_stats_time_stamp != STATS_CLASS_TIME_STAMP (class_->stats)
+	  || (updated && !class_->histogram->from_catalog)))
     {
       stats_free_histogram_and_init_and_set_null (class_->histogram);
     }

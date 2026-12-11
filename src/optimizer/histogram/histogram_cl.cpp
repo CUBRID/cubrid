@@ -36,6 +36,7 @@
 #include <stdbool.h>
 #include <cmath>
 #include <chrono>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
@@ -3733,6 +3734,79 @@ db_get_histogram_for_optimizer (MOP classop, const char *attr_name, DB_OBJECT **
   return NO_ERROR;
 }
 
+/*
+ * stats_count_histograms_of_class () - count the columns of a class that have a _db_histogram entry, with one lookup
+ *   return: error code
+ *   classop(in):
+ *   class_(in): the class structure of classop
+ *   attr_count(in): the number of columns to look up, from the head of class_->attributes
+ *   n_found(out): the number of columns that have an entry
+ *
+ * Note: a class whose statistics were never updated has no entry, and looking each column up with a request of
+ *   its own (db_get_histogram_for_optimizer ()) sends the server 1,000 requests for 1,000 columns to learn that
+ *   (CBRD-28113). When the count is not 0, the caller looks the columns up one by one as before.
+ */
+static int
+stats_count_histograms_of_class (MOP classop, SM_CLASS *class_, int attr_count, int *n_found)
+{
+  int error = NO_ERROR;
+  int au_save;
+  DB_OBJECT *histogram_class;
+  const char *search_attrs[2] = { "class_of", "key_attr" };
+  std::vector<DB_VALUE> values;
+  std::vector<const DB_VALUE *> value_ptrs;
+  std::vector<const char *> names;
+
+  *n_found = 0;
+
+  histogram_class = sm_find_class (CT_HISTOGRAM_NAME);
+  if (histogram_class == NULL)
+    {
+      error = ER_BO_MISSING_OR_INVALID_CATALOG;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      return error;
+    }
+
+  /* the vectors throw when memory runs out; the callers of this file take an error code */
+  try
+    {
+      for (SM_ATTRIBUTE *att = class_->attributes; att != NULL && (int) names.size () < attr_count;
+	   att = (SM_ATTRIBUTE *) att->header.next)
+	{
+	  names.push_back (att->header.name);
+	}
+      if (names.empty ())
+	{
+	  return NO_ERROR;
+	}
+
+      values.resize (names.size () * 2);
+      value_ptrs.resize (names.size () * 2);
+    }
+  catch (const std::bad_alloc &)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1,
+	      (size_t) attr_count * (sizeof (const char *) + 2 * (sizeof (DB_VALUE) + sizeof (const DB_VALUE *))));
+      return error;
+    }
+  for (size_t k = 0; k < names.size (); k++)
+    {
+      db_make_object (&values[2 * k], classop);
+      db_make_string (&values[2 * k + 1], names[k]);
+      value_ptrs[2 * k] = &values[2 * k];
+      value_ptrs[2 * k + 1] = &values[2 * k + 1];
+    }
+
+  /* internal catalog read; bypass user authorization as db_get_histogram () does (CBRD-26667) */
+  AU_SAVE_AND_DISABLE (au_save);
+  error = obj_count_multi_attr_catalog_keys (histogram_class, 2, search_attrs, value_ptrs.data (), (int) names.size (),
+	  n_found);
+  AU_RESTORE (au_save);
+
+  return error;
+}
+
 int
 stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
 {
@@ -3760,6 +3834,7 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
 
   hist->n_attrs = attr_count;
   hist->class_stats_time_stamp = STATS_CLASS_TIME_STAMP (class_->stats);
+  hist->from_catalog = true;
   if (attr_count == 0)
     {
       hist->histogram = NULL;
@@ -3802,6 +3877,8 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
     }
 
 
+  int n_entries = 0;
+
   int i = 0;
 
   if (hist == NULL || hist->histogram == NULL || hist->null_frequency == NULL
@@ -3810,13 +3887,33 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
       goto error_end;
     }
 
+  /* Statistics with a time stamp were written by UPDATE STATISTICS, which is what writes the histograms: look
+   * each column up as before. Under the time stamp 0 (a class never analyzed, or one analyzed while it was empty)
+   * the columns have no entry as a rule, so count them with one lookup first and skip the columns when there
+   * is none. Counting the first kind as well would add a lookup per column to the ones that follow. */
+  n_entries = -1;
+  if (STATS_CLASS_TIME_STAMP (class_->stats) == 0)
+    {
+      error = stats_count_histograms_of_class (classop, class_, attr_count, &n_entries);
+      if (error != NO_ERROR)
+	{
+	  goto error_end;
+	}
+    }
+  /* Only a cache that found no entry may stay under the time stamp 0 (sm_get_class_with_statistics ()). A class
+   * analyzed while it was empty keeps the histograms written before, and another session can drop or write them
+   * without changing the time stamp 0: a cache holding them is read again whenever the statistics are */
+  hist->from_catalog = (n_entries <= 0);
+
   for (att = class_->attributes; att != NULL && class_->attributes != NULL
        && i < attr_count; att = (SM_ATTRIBUTE *) att->header.next)
     {
       const char *attname = (char *) att->header.name;
       DB_VALUE *histogram_value = NULL;
       DB_VALUE null_frequency_value;
-      error = db_get_histogram_for_optimizer (classop, attname, &histogram_obj);
+      /* no column of the class has an entry: nothing to look up */
+      histogram_obj = NULL;
+      error = (n_entries != 0) ? db_get_histogram_for_optimizer (classop, attname, &histogram_obj) : NO_ERROR;
       if (error != NO_ERROR)
 	{
 	  /* do not read att: an aborted transaction has freed the class structure (CBRD-28653) */
