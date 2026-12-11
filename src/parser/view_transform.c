@@ -937,6 +937,8 @@ mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE 
     {
       if (column_auth != NULL)
 	{
+	  assert (pt_length_of_list (spec->info.spec.as_attr_list)
+		  >= pt_length_of_select_list (pt_get_select_list (parser, query), EXCLUDE_HIDDEN_COLUMNS));
 	  query_column_auth =
 	    (DB_AUTH *) parser_alloc (parser, pt_length_of_list (spec->info.spec.as_attr_list) * sizeof (DB_AUTH));
 	}
