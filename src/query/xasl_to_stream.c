@@ -3179,6 +3179,20 @@ xts_process_xasl_node (char *ptr, const XASL_NODE * xasl)
     }
   ptr = or_pack_int (ptr, offset);
 
+  offset = xts_save_outptr_list (xasl->ordby_post_outptr_list);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_regu_variable_list (xasl->ordby_post_regu_list);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
   offset = xts_save_selupd_list (xasl->selected_upd_list);
   if (offset == ER_FAILED)
     {
@@ -6699,6 +6713,8 @@ xts_sizeof_xasl_node (const XASL_NODE * xasl)
 	   + OR_INT_SIZE	/* is_single_tuple */
 	   + OR_INT_SIZE	/* option */
 	   + PTR_SIZE		/* outptr_list */
+	   + PTR_SIZE		/* ordby_post_outptr_list */
+	   + PTR_SIZE		/* ordby_post_regu_list */
 	   + PTR_SIZE		/* selected_upd_list */
 	   + PTR_SIZE		/* val_list */
 	   + PTR_SIZE		/* merge_val_list */
