@@ -428,9 +428,14 @@ namespace cubmethod
 	    m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
 	  }
 
-	/* DDL audit: prepare set the error code of the prepare, so record the error code of the execute */
-	logddl_set_err_code (m_error_ctx.get_error ());
-	logddl_write_end ();
+	/* DDL audit, only for a DDL: prepare set the error code of the prepare, so record the error code of the
+	 * execute. Another statement leaves the handle alone: it may hold the DDL that called this SP (e.g. CREATE
+	 * TABLE ... AS SELECT), which its caller logs with its own result when it ends */
+	if (logddl_is_ddl_stmt_type (handler->get_statement_type ()))
+	  {
+	    logddl_set_err_code (m_error_ctx.get_error ());
+	    logddl_write_end ();
+	  }
       }
 
     if (m_error_ctx.has_error())
