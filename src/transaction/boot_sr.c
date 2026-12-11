@@ -5189,8 +5189,10 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
   /* Create double write buffer if not already created. DWB creation must be done before first volume.
    * DWB file is created on log_path.
    */
-  if (dwb_create (thread_p, log_path, log_prefix) != NO_ERROR)
+  error_code = dwb_create (thread_p, log_path, log_prefix);
+  if (error_code != NO_ERROR)
     {
+      ASSERT_ERROR ();
       goto error;
     }
 

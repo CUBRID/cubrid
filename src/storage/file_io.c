@@ -4215,6 +4215,7 @@ fileio_synchronize_directory (THREAD_ENTRY * thread_p, const char *label)
   fd = fileio_open (path, O_RDONLY, FILEIO_DISK_PROTECTION_MODE);
   if (fd == NULL_VOLDES)
     {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, path);
       return ER_FAILED;
     }
   if (fileio_synchronize (thread_p, fd, path, true) == NULL_VOLDES)
