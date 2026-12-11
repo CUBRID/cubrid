@@ -1853,8 +1853,11 @@
 #define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
 
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
+#define ER_HEAP_OOS_CHECK_BAD_REFERENCE             -1435
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1436
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1437
 
-#define ER_LAST_ERROR                               -1435
+#define ER_LAST_ERROR                               -1438
 
 /*
  * CAUTION!

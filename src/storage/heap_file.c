@@ -405,6 +405,50 @@ struct heap_chkall_relocoids
   int max_unfound_reloc;
   int num_unfound_reloc;
   OID *unfound_reloc_oids;	/* The relocation OIDs that have not been found in hash table */
+  struct heap_chkoos *oos;	/* The OOS check of the heap file, or NULL */
+};
+
+/* checkdb: what is wrong with the OOS values of one record */
+typedef enum
+{
+  HEAP_CHKOOS_NO_OOS_FILE,	/* the record holds OOS inline stubs, but the heap file has no OOS file */
+  HEAP_CHKOOS_BAD_OFFSET_TABLE,	/* the variable offset table cannot be read or does not end */
+  HEAP_CHKOOS_NO_STUB,		/* the record is marked as holding OOS values, but holds no OOS inline stub */
+  HEAP_CHKOOS_BAD_STUB,		/* an OOS inline stub is malformed */
+  HEAP_CHKOOS_BAD_CHAIN		/* the chain an OOS inline stub names is broken */
+} HEAP_CHKOOS_PROBLEM_TYPE;
+
+/* checkdb: one OOS problem of a record, kept until it can be reported with the home OID and the class name */
+typedef struct heap_chkoos_problem HEAP_CHKOOS_PROBLEM;
+struct heap_chkoos_problem
+{
+  HEAP_CHKOOS_PROBLEM_TYPE type;
+  OID oid;			/* the record */
+  OID home_oid;			/* the object: oid, or the home of the relocated record oid; NULL while unknown */
+  int location;			/* HEAP_CHKOOS_BAD_STUB: the entry of the variable offset table that marks the stub */
+  oos_chain_ref ref;		/* HEAP_CHKOOS_BAD_CHAIN: the reference the stub stores */
+  oos_check_report report;	/* HEAP_CHKOOS_BAD_CHAIN: the verdict on the chain */
+};
+
+/* checkdb: the OOS check of one heap file */
+typedef struct heap_chkoos HEAP_CHKOOS;
+struct heap_chkoos
+{
+  HFID hfid;
+  OID class_oid;
+  VFID oos_vfid;		/* NULL when the heap file has no OOS file */
+  char *class_name;		/* NULL until looked up */
+  DISK_ISVALID valid;		/* DISK_INVALID once a problem was reported */
+  bool check_unreferenced;	/* collect every reference into refs, then look for chains none of them names */
+  bool refs_complete;		/* the walk saw every record of the heap file */
+  bool failed;			/* an operational failure (I/O, interrupt) stopped the check of a chain, and the walk */
+  const char *skip_reason;	/* why chains no record references are not looked for, when not check_unreferenced */
+  bool skip_reason_is_global;	/* skip_reason holds for every heap file of this run */
+  char skip_reason_buf[256];
+  /* *INDENT-OFF* */
+  OOS_REF_VECTOR refs;		/* the chain references of the records, when check_unreferenced */
+  std::vector<HEAP_CHKOOS_PROBLEM> pending;	/* problems that wait for the home OID or the class name */
+  /* *INDENT-ON* */
 };
 
 #define DEFAULT_REPR_INCREMENT 16
@@ -961,6 +1005,17 @@ static DISK_ISVALID heap_chkreloc_start (HEAP_CHKALL_RELOCOIDS * chk);
 static DISK_ISVALID heap_chkreloc_end (HEAP_CHKALL_RELOCOIDS * chk);
 static int heap_chkreloc_print_notfound (const void *ignore_reloc_oid, void *ent, void *xchk);
 static DISK_ISVALID heap_chkreloc_next (THREAD_ENTRY * thread_p, HEAP_CHKALL_RELOCOIDS * chk, PAGE_PTR pgptr);
+static DISK_ISVALID heap_check_all_pages_internal (THREAD_ENTRY * thread_p, HFID * hfid, HEAP_CHKOOS * chk_oos);
+static DISK_ISVALID heap_check_heap_file_internal (THREAD_ENTRY * thread_p, HFID * hfid, bool repair,
+						   bool * changed, bool * oos_skip_noticed);
+static DISK_ISVALID heap_chkoos_start (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, const HFID * hfid);
+static DISK_ISVALID heap_chkoos_end (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, bool * oos_skip_noticed);
+static void heap_chkoos_skip_unreferenced (HEAP_CHKOOS * chk_oos, const char *reason, bool is_global);
+static DISK_ISVALID heap_chkoos_record (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, const OID * oid,
+					const OID * home_oid, const RECDES * recdes);
+static void heap_chkoos_add_problem (HEAP_CHKOOS * chk_oos, const HEAP_CHKOOS_PROBLEM * problem);
+static void heap_chkoos_resolve_home (HEAP_CHKOOS * chk_oos, const OID * home_oid, const OID * reloc_oid);
+static void heap_chkoos_report (HEAP_CHKOOS * chk_oos, const HEAP_CHKOOS_PROBLEM * problem);
 
 static int heap_chnguess_initialize (void);
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -18791,6 +18846,18 @@ heap_check_all_pages_by_file_table (THREAD_ENTRY * thread_p, HFID * hfid, HEAP_C
 DISK_ISVALID
 heap_check_all_pages (THREAD_ENTRY * thread_p, HFID * hfid)
 {
+  return heap_check_all_pages_internal (thread_p, hfid, NULL);
+}
+
+/*
+ * heap_check_all_pages_internal () - heap_check_all_pages that also checks the OOS values of every record
+ *   return: DISK_INVALID, DISK_VALID, DISK_ERROR; the OOS problems are counted in chk_oos, not here
+ *   hfid(in): : Heap identifier
+ *   chk_oos(in/out): the OOS check of the heap file, or NULL
+ */
+static DISK_ISVALID
+heap_check_all_pages_internal (THREAD_ENTRY * thread_p, HFID * hfid, HEAP_CHKOOS * chk_oos)
+{
   VPID vpid;			/* Page-volume identifier */
   PAGE_PTR pgptr = NULL;	/* Page pointer */
   HEAP_HDR_STATS *heap_hdr;	/* Header of heap structure */
@@ -18813,15 +18880,41 @@ heap_check_all_pages (THREAD_ENTRY * thread_p, HFID * hfid)
   else
     {
       chk_objs->verify_not_vacuumed = true;
+      chk_objs->oos = chk_oos;
     }
 
   /* Scan every page of the heap to find out if they are valid */
   valid_pg = heap_check_all_pages_by_heapchain (thread_p, hfid, chk_objs, &npages);
+  if (chk_oos != NULL)
+    {
+      /* the OOS values of every record were checked only if the walk ran the record checks to the last page */
+      chk_oos->refs_complete = (chk_objs != NULL && valid_pg == DISK_VALID);
+      if (chk_oos->failed)
+	{
+	  /* An operational failure (I/O, interrupt) in the check of an OOS chain stopped the walk, so the pages after it
+	   * were not seen: neither the relocations nor the page count can be checked. The failure is the result, and its
+	   * error stays the current one (heap_chkreloc_end () may still report the records found not vacuumed). */
+	  assert (valid_pg == DISK_ERROR);
+	  if (chk_objs != NULL)
+	    {
+	      chk_objs->verify = false;
+	      er_stack_push ();
+	      (void) heap_chkreloc_end (chk_objs);
+	      er_stack_pop ();
+	    }
+	  return DISK_ERROR;
+	}
+    }
 
 #if defined (SA_MODE)
   if (file_get_num_user_pages (thread_p, &hfid->vfid, &file_numpages) != NO_ERROR)
     {
       ASSERT_ERROR ();
+      if (chk_oos != NULL)
+	{
+	  /* without the page count, the walk is not known to have seen every record */
+	  chk_oos->refs_complete = false;
+	}
       return valid_pg == DISK_VALID ? DISK_ERROR : valid_pg;
     }
   if (file_numpages != -1 && file_numpages != npages)
@@ -18829,6 +18922,13 @@ heap_check_all_pages (THREAD_ENTRY * thread_p, HFID * hfid)
       DISK_ISVALID tmp_valid_pg = DISK_VALID;
 
       assert (false);
+      if (chk_oos != NULL)
+	{
+	  /* the page chain missed pages of the file, so records were not seen; the rescan below checks no OOS value */
+	  chk_oos->refs_complete = false;
+	  heap_chkoos_skip_unreferenced (chk_oos, "the page chain of the heap file disagrees with its file table",
+					 false);
+	}
       if (chk_objs != NULL)
 	{
 	  chk_objs->verify = false;
@@ -19156,15 +19256,26 @@ heap_bestspace_audit (THREAD_ENTRY * thread_p, HFID * hfid, bool repair, HEAP_BS
 }
 
 /*
- * heap_check_heap_file_internal () - heap_check_heap_file (), and whether repair changed the map
+ * heap_check_heap_file_internal () - check a heap file and the OOS values its records reference, and audit its
+ *				       bestspace map
+ *   return: DISK_INVALID, DISK_VALID, DISK_ERROR
+ *   hfid(in/out): heap file identifier; hpgid is set
+ *   repair(in): repair the bestspace map (heap_bestspace_audit ())
  *   changed(out): repair fed a page back or freed an orphan map page
+ *   oos_skip_noticed(in/out): a skip of the unreferenced-chain check that holds for the whole run was already reported
+ *
+ * Note: A problem of an OOS value makes the result DISK_INVALID without the debug assertion the other heap checks
+ *	 raise, because the check reports it with the class and the object it is found in, and an OOS value can be
+ *	 damaged outside this server (a replicated record, a copied volume).
  */
 static DISK_ISVALID
-heap_check_heap_file_internal (THREAD_ENTRY * thread_p, HFID * hfid, bool repair, bool * changed)
+heap_check_heap_file_internal (THREAD_ENTRY * thread_p, HFID * hfid, bool repair, bool * changed,
+			       bool * oos_skip_noticed)
 {
   FILE_TYPE file_type;
   VPID vpid;
   DISK_ISVALID rv = DISK_VALID;
+  DISK_ISVALID oos_rv = DISK_VALID;
 #if !defined (NDEBUG)
   FILE_DESCRIPTORS fdes;
 #endif /* !NDEBUG */
@@ -19190,7 +19301,14 @@ heap_check_heap_file_internal (THREAD_ENTRY * thread_p, HFID * hfid, bool repair
 	  assert (lock_has_lock_on_object (&fdes.heap.class_oid, oid_Root_class_oid, SCH_S_LOCK) == 1);
 	}
 #endif /* NDEBUG */
-      rv = heap_check_all_pages (thread_p, hfid);
+      HEAP_CHKOOS chk_oos;
+
+      if (heap_chkoos_start (thread_p, &chk_oos, hfid) != DISK_VALID)
+	{
+	  ASSERT_ERROR ();
+	  return DISK_ERROR;
+	}
+      rv = heap_check_all_pages_internal (thread_p, hfid, &chk_oos);
       if (rv == DISK_INVALID)
 	{
 	  assert_release (false);
@@ -19199,7 +19317,9 @@ heap_check_heap_file_internal (THREAD_ENTRY * thread_p, HFID * hfid, bool repair
 	{
 	  ASSERT_ERROR ();
 	}
-      else
+      /* end the OOS check before the bestspace audit, whose early return would skip it */
+      oos_rv = heap_chkoos_end (thread_p, &chk_oos, oos_skip_noticed);
+      if (rv == DISK_VALID)
 	{
 	  /* the bestspace map against the pages: a difference is only a notice (see heap_bestspace_audit ()) */
 	  HEAP_BSMAP_AUDIT audit;
@@ -19250,6 +19370,10 @@ heap_check_heap_file_internal (THREAD_ENTRY * thread_p, HFID * hfid, bool repair
 	      er_stack_pop ();
 	    }
 	}
+      if (oos_rv == DISK_ERROR || (rv == DISK_VALID && oos_rv != DISK_VALID))
+	{
+	  rv = oos_rv;
+	}
       return rv;
     }
   else
@@ -19277,8 +19401,9 @@ heap_check_heap_file (THREAD_ENTRY * thread_p, HFID * hfid, bool repair)
 {
   DISK_ISVALID rv;
   bool changed;
+  bool oos_skip_noticed = false;
 
-  rv = heap_check_heap_file_internal (thread_p, hfid, repair, &changed);
+  rv = heap_check_heap_file_internal (thread_p, hfid, repair, &changed, &oos_skip_noticed);
   if (changed)
     {
       heap_bsmap_repair_checkpoint ();
@@ -19304,6 +19429,7 @@ heap_check_all_heaps (THREAD_ENTRY * thread_p, bool repair)
   VFID vfid = VFID_INITIALIZER;
   OID class_oid = OID_INITIALIZER;
   bool changed, any_changed = false;
+  bool oos_skip_noticed = false;
 
   while (true)
     {
@@ -19321,7 +19447,7 @@ heap_check_all_heaps (THREAD_ENTRY * thread_p, bool repair)
 	}
 
       hfid.vfid = vfid;
-      valid = heap_check_heap_file_internal (thread_p, &hfid, repair, &changed);
+      valid = heap_check_heap_file_internal (thread_p, &hfid, repair, &changed, &oos_skip_noticed);
       any_changed = any_changed || changed;
       if (valid == DISK_ERROR)
 	{
@@ -19351,6 +19477,450 @@ exit_on_error:
     }
 
   return ((allvalid == DISK_VALID) ? DISK_ERROR : allvalid);
+}
+
+/*
+ * heap_chkoos_start () - start the OOS check of a heap file
+ *   return: DISK_VALID, or DISK_ERROR when the file descriptor or the heap header cannot be read
+ *   chk_oos(out): the OOS check
+ *   hfid(in): heap file identifier, hpgid included
+ *
+ * Note: The chains every record names are checked in every mode (heap_chkoos_record). Chains no record names are
+ *	 looked for only in stand-alone mode, after a complete vacuum and with no transaction of a two-phase commit
+ *	 waiting for its outcome. Only then does nothing else change the OOS file, and no chain that an UPDATE or a
+ *	 DELETE dropped waits for its reclaim: otherwise such a chain could not be told from a leaked one. Restart
+ *	 recovery has run the commit postpones of every committed transaction before this check starts.
+ */
+static DISK_ISVALID
+heap_chkoos_start (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, const HFID * hfid)
+{
+  FILE_DESCRIPTORS fdes;
+
+  chk_oos->hfid = *hfid;
+  OID_SET_NULL (&chk_oos->class_oid);
+  VFID_SET_NULL (&chk_oos->oos_vfid);
+  chk_oos->class_name = NULL;
+  chk_oos->valid = DISK_VALID;
+  chk_oos->check_unreferenced = false;
+  chk_oos->refs_complete = false;
+  chk_oos->failed = false;
+  chk_oos->skip_reason = NULL;
+  chk_oos->skip_reason_is_global = false;
+  chk_oos->skip_reason_buf[0] = '\0';
+
+  if (file_descriptor_get (thread_p, &hfid->vfid, &fdes) != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return DISK_ERROR;
+    }
+  chk_oos->class_oid = fdes.heap.class_oid;
+
+  if (!heap_oos_find_vfid (thread_p, hfid, &chk_oos->oos_vfid, false))
+    {
+      ASSERT_ERROR ();
+      return DISK_ERROR;
+    }
+  if (VFID_ISNULL (&chk_oos->oos_vfid))
+    {
+      return DISK_VALID;
+    }
+
+  /* A report names the class. Look the name up now, while no page is fixed: the records are checked under the latch
+   * of their heap page. Without a name, the reports wait for the end of the check, which looks it up again. */
+  if (!OID_ISNULL (&chk_oos->class_oid)
+      && heap_get_class_name (thread_p, &chk_oos->class_oid, &chk_oos->class_name) != NO_ERROR)
+    {
+      er_clear ();
+      chk_oos->class_name = NULL;
+    }
+
+#if defined (SA_MODE)
+  if (!vacuum_sa_is_complete ())
+    {
+      heap_chkoos_skip_unreferenced (chk_oos, "vacuum did not run to the end, so a chain it has yet to reclaim cannot"
+				     " be told from an unreferenced one", true);
+    }
+  else if (log_Gl.trantable.num_prepared_loose_end_indices > 0 || log_Gl.trantable.num_coord_loose_end_indices > 0)
+    {
+      heap_chkoos_skip_unreferenced (chk_oos, "a transaction of a two-phase commit still waits for its outcome, so a"
+				     " chain it dropped cannot be told from an unreferenced one", true);
+    }
+  else
+    {
+      chk_oos->check_unreferenced = true;
+    }
+#else /* SA_MODE */
+  heap_chkoos_skip_unreferenced (chk_oos, "it runs only in stand-alone mode (checkdb -S), where no transaction and no"
+				 " vacuum can change the chains during the check", true);
+#endif /* SA_MODE */
+
+  return DISK_VALID;
+}
+
+/*
+ * heap_chkoos_end () - report what the OOS check of a heap file still holds, look for the chains no record names, and
+ *			end the check
+ *   return: DISK_VALID, DISK_INVALID when a problem was reported, DISK_ERROR for an operational failure
+ *   chk_oos(in/out): the OOS check
+ *   oos_skip_noticed(in/out): a skip of the unreferenced-chain check that holds for the whole run was already reported
+ */
+static DISK_ISVALID
+heap_chkoos_end (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, bool * oos_skip_noticed)
+{
+  DISK_ISVALID valid = DISK_VALID;
+  int error_code = NO_ERROR;
+  size_t i;
+  /* *INDENT-OFF* */
+  std::vector<oos_check_head> unreferenced;
+  /* *INDENT-ON* */
+
+  if (VFID_ISNULL (&chk_oos->oos_vfid) && !chk_oos->pending.empty ())
+    {
+      /* Every problem here is a record with OOS stubs in a heap file without an OOS file. Online, a transaction may
+       * have created the OOS file and inserted such records after the check read the heap header; then they prove
+       * nothing. The header is read again now that no page of the heap file is fixed. */
+      VFID oos_vfid_now = VFID_INITIALIZER;
+
+      if (!heap_oos_find_vfid (thread_p, &chk_oos->hfid, &oos_vfid_now, false))
+	{
+	  ASSERT_ERROR ();
+	  valid = DISK_ERROR;
+	}
+      else if (!VFID_ISNULL (&oos_vfid_now))
+	{
+	  chk_oos->pending.clear ();
+	  chk_oos->valid = DISK_VALID;
+	}
+    }
+
+  if (!chk_oos->pending.empty () && chk_oos->class_name == NULL && !OID_ISNULL (&chk_oos->class_oid)
+      && heap_get_class_name (thread_p, &chk_oos->class_oid, &chk_oos->class_name) != NO_ERROR)
+    {
+      er_clear ();
+      chk_oos->class_name = NULL;
+    }
+  for (i = 0; i < chk_oos->pending.size (); i++)
+    {
+      heap_chkoos_report (chk_oos, &chk_oos->pending[i]);
+    }
+  chk_oos->pending.clear ();
+
+  if (!VFID_ISNULL (&chk_oos->oos_vfid) && chk_oos->check_unreferenced && !chk_oos->refs_complete)
+    {
+      /* The walk stopped early, or its record checks could not start: a chain that only the unseen records name would
+       * look unreferenced. */
+      heap_chkoos_skip_unreferenced (chk_oos, "the check did not see every record of the heap file", false);
+    }
+
+  if (VFID_ISNULL (&chk_oos->oos_vfid))
+    {
+      /* nothing to look for */
+    }
+  else if (chk_oos->check_unreferenced && chk_oos->refs_complete)
+    {
+      /* *INDENT-OFF* */
+      std::sort (chk_oos->refs.begin (), chk_oos->refs.end (), oos_chain_ref_less);
+      try
+	{
+	  error_code = oos_check_find_unreferenced_heads (thread_p, chk_oos->oos_vfid, chk_oos->refs, unreferenced);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (oos_check_head));
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      /* *INDENT-ON* */
+      if (error_code != NO_ERROR)
+	{
+	  /* the failure is the result: what a search that stopped part way found is not reported, and its error stays */
+	  ASSERT_ERROR ();
+	  valid = DISK_ERROR;
+	}
+      else
+	{
+	  for (i = 0; i < unreferenced.size (); i++)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN, 7,
+		      OID_AS_ARGS (&unreferenced[i].ref.head_oid), unreferenced[i].length,
+		      VFID_AS_ARGS (&chk_oos->oos_vfid),
+		      (chk_oos->class_name != NULL) ? chk_oos->class_name : "(unknown)");
+	      chk_oos->valid = DISK_INVALID;
+	    }
+	}
+    }
+  else if (chk_oos->skip_reason != NULL && (!chk_oos->skip_reason_is_global || !*oos_skip_noticed))
+    {
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED, 1, chk_oos->skip_reason);
+      if (chk_oos->skip_reason_is_global)
+	{
+	  *oos_skip_noticed = true;
+	}
+    }
+
+  chk_oos->refs.clear ();
+  chk_oos->refs.shrink_to_fit ();
+  if (chk_oos->class_name != NULL)
+    {
+      free_and_init (chk_oos->class_name);
+    }
+
+  return (valid == DISK_ERROR || chk_oos->failed) ? DISK_ERROR : chk_oos->valid;
+}
+
+/*
+ * heap_chkoos_skip_unreferenced () - give up looking for the chains no record of the heap file names
+ *   chk_oos(in/out): the OOS check
+ *   reason(in): why, in English: the end of a sentence
+ *   is_global(in): the reason holds for every heap file of the run, so it is reported once
+ */
+static void
+heap_chkoos_skip_unreferenced (HEAP_CHKOOS * chk_oos, const char *reason, bool is_global)
+{
+  if (chk_oos->skip_reason == NULL)
+    {
+      if (is_global)
+	{
+	  chk_oos->skip_reason = reason;
+	}
+      else
+	{
+	  (void) snprintf (chk_oos->skip_reason_buf, sizeof (chk_oos->skip_reason_buf), "%s (class %s)", reason,
+			   (chk_oos->class_name != NULL) ? chk_oos->class_name : "(unknown)");
+	  chk_oos->skip_reason = chk_oos->skip_reason_buf;
+	}
+      chk_oos->skip_reason_is_global = is_global;
+    }
+  chk_oos->check_unreferenced = false;
+  chk_oos->refs.clear ();
+  chk_oos->refs.shrink_to_fit ();
+}
+
+/*
+ * heap_chkoos_record () - check the chains the OOS inline stubs of one record name
+ *   return: DISK_VALID, or DISK_ERROR for an operational failure, which chk_oos->failed remembers; a problem is
+ *	     counted in chk_oos
+ *   chk_oos(in/out): the OOS check of the heap file
+ *   oid(in): the record
+ *   home_oid(in): the object the record stores: oid for REC_HOME, the home of a REC_NEWHOME record, or NULL when that
+ *		   home has not been seen yet
+ *   recdes(in): the record, peeked under the latch of its heap page that the caller holds
+ *
+ * Note: The latch keeps the record from changing, and a chain is reclaimed only after the record that named it was
+ *	 removed or updated under that latch, so the chains are checked while they cannot be reclaimed. This holds
+ *	 online too. A record a committed DELETE marked and vacuum has not removed yet still names its chains, and they
+ *	 are still there. The offset table is read the way heap_recdes_get_oos_refs reads it, up to the entry flagged
+ *	 as the last, but a malformed table or stub is reported instead of asserted.
+ */
+static DISK_ISVALID
+heap_chkoos_record (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, const OID * oid, const OID * home_oid,
+		    const RECDES * recdes)
+{
+  HEAP_CHKOOS_PROBLEM problem;
+  oos_chain_ref ref;
+  DB_BIGINT length = 0;
+  int offset_size, max_var_count, location, entry;
+  bool has_stub = false;
+
+  if (!heap_recdes_has_valid_header (recdes) || !heap_recdes_contains_oos (recdes))
+    {
+      return DISK_VALID;
+    }
+
+  memset (&problem, 0, sizeof (problem));
+  problem.oid = *oid;
+  if (home_oid != NULL)
+    {
+      problem.home_oid = *home_oid;
+    }
+  else
+    {
+      OID_SET_NULL (&problem.home_oid);
+    }
+
+  if (VFID_ISNULL (&chk_oos->oos_vfid))
+    {
+      problem.type = HEAP_CHKOOS_NO_OOS_FILE;
+      heap_chkoos_add_problem (chk_oos, &problem);
+      return DISK_VALID;
+    }
+
+  offset_size = OR_GET_OFFSET_SIZE (recdes->data);
+  max_var_count = (recdes->length - OR_HEADER_SIZE (recdes->data)) / offset_size;
+  for (location = 0; location < max_var_count; location++)
+    {
+      if (heap_recdes_get_var_offset_entry (recdes, location, &entry) != NO_ERROR)
+	{
+	  break;
+	}
+
+      if (OR_IS_OOS (entry))
+	{
+	  has_stub = true;
+	  if (heap_oos_decode_inline_ref (recdes, location, &ref, &length) != NO_ERROR)
+	    {
+	      problem.type = HEAP_CHKOOS_BAD_STUB;
+	      problem.location = location;
+	      heap_chkoos_add_problem (chk_oos, &problem);
+	    }
+	  else
+	    {
+	      if (chk_oos->check_unreferenced)
+		{
+		  /* *INDENT-OFF* */
+		  try
+		    {
+		      chk_oos->refs.push_back (ref);
+		    }
+		  catch (const std::bad_alloc &)
+		    {
+		      heap_chkoos_skip_unreferenced (chk_oos, "the chain references of the records do not fit in memory",
+						     false);
+		    }
+		  /* *INDENT-ON* */
+		}
+
+	      if (oos_check_chain (thread_p, ref, length, problem.report) != NO_ERROR)
+		{
+		  ASSERT_ERROR ();
+		  chk_oos->failed = true;
+		  return DISK_ERROR;
+		}
+	      if (problem.report.verdict != OOS_CHECK_CHAIN_OK)
+		{
+		  problem.type = HEAP_CHKOOS_BAD_CHAIN;
+		  problem.ref = ref;
+		  heap_chkoos_add_problem (chk_oos, &problem);
+		}
+	    }
+	}
+
+      if (OR_IS_LAST_ELEMENT (entry))
+	{
+	  if (!has_stub)
+	    {
+	      problem.type = HEAP_CHKOOS_NO_STUB;
+	      heap_chkoos_add_problem (chk_oos, &problem);
+	    }
+	  return DISK_VALID;
+	}
+    }
+
+  problem.type = HEAP_CHKOOS_BAD_OFFSET_TABLE;
+  heap_chkoos_add_problem (chk_oos, &problem);
+  return DISK_VALID;
+}
+
+/*
+ * heap_chkoos_add_problem () - count an OOS problem, and report it now or when its object and class are known
+ *   chk_oos(in/out): the OOS check
+ *   problem(in): the problem
+ */
+static void
+heap_chkoos_add_problem (HEAP_CHKOOS * chk_oos, const HEAP_CHKOOS_PROBLEM * problem)
+{
+  chk_oos->valid = DISK_INVALID;
+  if (!OID_ISNULL (&problem->home_oid) && chk_oos->class_name != NULL)
+    {
+      heap_chkoos_report (chk_oos, problem);
+      return;
+    }
+
+  /* *INDENT-OFF* */
+  try
+    {
+      chk_oos->pending.push_back (*problem);
+    }
+  catch (const std::bad_alloc &)
+    {
+      heap_chkoos_report (chk_oos, problem);
+    }
+  /* *INDENT-ON* */
+}
+
+/*
+ * heap_chkoos_resolve_home () - give the problems of a relocated record the home OID of their object
+ *   chk_oos(in/out): the OOS check
+ *   home_oid(in): a REC_RELOCATION record
+ *   reloc_oid(in): the REC_NEWHOME record it points to
+ */
+static void
+heap_chkoos_resolve_home (HEAP_CHKOOS * chk_oos, const OID * home_oid, const OID * reloc_oid)
+{
+  size_t i = 0;
+
+  while (i < chk_oos->pending.size ())
+    {
+      HEAP_CHKOOS_PROBLEM *problem = &chk_oos->pending[i];
+
+      if (OID_ISNULL (&problem->home_oid) && OID_EQ (&problem->oid, reloc_oid))
+	{
+	  problem->home_oid = *home_oid;
+	  if (chk_oos->class_name != NULL)
+	    {
+	      heap_chkoos_report (chk_oos, problem);
+	      chk_oos->pending.erase (chk_oos->pending.begin () + i);
+	      continue;
+	    }
+	}
+      i++;
+    }
+}
+
+/*
+ * heap_chkoos_report () - report an OOS problem of an object
+ *   chk_oos(in): the OOS check
+ *   problem(in): the problem
+ */
+static void
+heap_chkoos_report (HEAP_CHKOOS * chk_oos, const HEAP_CHKOOS_PROBLEM * problem)
+{
+  char detail[1024];
+  char chain[512];
+  int length = 0;
+  const OID *object_oid = OID_ISNULL (&problem->home_oid) ? &problem->oid : &problem->home_oid;
+
+  switch (problem->type)
+    {
+    case HEAP_CHKOOS_NO_OOS_FILE:
+      length =
+	snprintf (detail, sizeof (detail), "the record holds OOS inline stubs, but heap file %d|%d has no OOS file",
+		  VFID_AS_ARGS (&chk_oos->hfid.vfid));
+      break;
+    case HEAP_CHKOOS_BAD_OFFSET_TABLE:
+      length = snprintf (detail, sizeof (detail), "the variable offset table of the record cannot be read to its end");
+      break;
+    case HEAP_CHKOOS_NO_STUB:
+      length = snprintf (detail, sizeof (detail),
+			 "the record is marked as holding OOS values, but holds no OOS inline stub");
+      break;
+    case HEAP_CHKOOS_BAD_STUB:
+      length = snprintf (detail, sizeof (detail), "the OOS inline stub of entry %d of the variable offset table is"
+			 " malformed", problem->location);
+      break;
+    case HEAP_CHKOOS_BAD_CHAIN:
+    default:
+      oos_check_describe (problem->report, chain, sizeof (chain));
+      length = snprintf (detail, sizeof (detail), "in the chain at head OOS OID %d|%d|%d, %s",
+			 OID_AS_ARGS (&problem->ref.head_oid), chain);
+      break;
+    }
+
+  if (length >= 0 && length < (int) sizeof (detail))
+    {
+      if (OID_ISNULL (&problem->home_oid))
+	{
+	  (void) snprintf (detail + length, sizeof (detail) - length,
+			   " (this is a relocated record whose home object was not found)");
+	}
+      else if (!OID_EQ (&problem->home_oid, &problem->oid))
+	{
+	  (void) snprintf (detail + length, sizeof (detail) - length,
+			   " (the object is stored in relocated record %d|%d|%d)", OID_AS_ARGS (&problem->oid));
+	}
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CHECK_BAD_REFERENCE, 5, OID_AS_ARGS (object_oid),
+	  (chk_oos->class_name != NULL) ? chk_oos->class_name : "(unknown)", detail);
 }
 
 /*
@@ -19722,6 +20292,7 @@ heap_chkreloc_start (HEAP_CHKALL_RELOCOIDS * chk)
   chk->verify = true;
   chk->verify_not_vacuumed = false;
   chk->not_vacuumed_res = DISK_VALID;
+  chk->oos = NULL;
 
   return DISK_VALID;
 }
@@ -19927,6 +20498,10 @@ heap_chkreloc_next (THREAD_ENTRY * thread_p, HEAP_CHKALL_RELOCOIDS * chk, PAGE_P
 	   * check since searching the list may be expensive
 	   */
 	  heap_fwd_record_get_oid (&recdes, &reloc_oid);
+	  if (chk->oos != NULL)
+	    {
+	      heap_chkoos_resolve_home (chk->oos, &oid, &reloc_oid);
+	    }
 	  peek_oid = &reloc_oid;
 	  found = false;
 	  if (chk->num_unfound_reloc < HEAP_CHKRELOC_UNFOUND_SHORT)
@@ -20050,6 +20625,10 @@ heap_chkreloc_next (THREAD_ENTRY * thread_p, HEAP_CHKALL_RELOCOIDS * chk, PAGE_P
 		  break;
 		}
 	    }
+	  if (chk->oos != NULL && heap_chkoos_record (thread_p, chk->oos, &oid, &oid, &recdes) == DISK_ERROR)
+	    {
+	      return DISK_ERROR;
+	    }
 	  break;
 
 	case REC_NEWHOME:
@@ -20077,6 +20656,12 @@ heap_chkreloc_next (THREAD_ENTRY * thread_p, HEAP_CHKALL_RELOCOIDS * chk, PAGE_P
 	   * reloc check list.
 	   */
 	  forward = (HEAP_CHK_RELOCOID *) mht_get (chk->ht, &oid);
+	  if (chk->oos != NULL
+	      && heap_chkoos_record (thread_p, chk->oos, &oid, (forward != NULL) ? &forward->real_oid : NULL,
+				     &recdes) == DISK_ERROR)
+	    {
+	      return DISK_ERROR;
+	    }
 	  if (forward != NULL)
 	    {
 	      /*

@@ -1578,7 +1578,13 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1434 The out-of-row value with head OOS OID %1$d|%2$d|%3$d of the change logged at %4$lld|%5$d cannot be read from the log or the OOS file for CDC or flashback.
 
-1435 Last Error
+1435 Object %1$d|%2$d|%3$d of class %4$s references a broken out-of-row storage (OOS) value: %5$s.
+
+1436 The out-of-row storage (OOS) value chain at head OOS OID %1$d|%2$d|%3$d (value length %4$d) in OOS file %5$d|%6$d of class %7$s is not referenced by any record.
+
+1437 The check for out-of-row storage (OOS) value chains that no record references was skipped: %1$s.
+
+1438 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
