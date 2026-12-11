@@ -10077,6 +10077,11 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 
       /* hand where this level started copying pages to media recovery, which judges no-logging index builds */
       log_recovery_set_restore_backup_level ((int) try_level, &session->bkup.bkuphdr->start_log_end_lsa);
+      if (r_args->newvolpath)
+	{
+	  /* the volumes of the backup go to the directory of db_fullname; so do the volumes the log adds after it */
+	  log_recovery_set_volume_relocation (db_fullname);
+	}
 
       if (first_time)
 	{
