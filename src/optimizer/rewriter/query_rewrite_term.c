@@ -2242,6 +2242,49 @@ qo_null_padded_at (PT_NODE * spec, short location)
 }
 
 /*
+ * qo_const_fits_column () - can the reduction cast constant val to the domain of column
+ *   return: false if the cast fails, as for a NUMERIC constant beyond the precision of the column.
+ *           true if the cast succeeds or the reduction does not cast
+ *   parser(in):
+ *   column(in): the reduced column
+ *   val(in): constant the column is equal to
+ *
+ * Note: A term whose constant does not fit is left as it is, and the comparison finds no equal value.
+ *       The conditions are the same as those of the cast at the end of qo_reduce_equality_terms ().
+ */
+static bool
+qo_const_fits_column (PARSER_CONTEXT * parser, PT_NODE * column, PT_NODE * val)
+{
+  TP_DOMAIN *dom;
+  DB_VALUE *dbval, dbval_res;
+  TP_DOMAIN_STATUS status;
+
+  if (!PT_IS_PARAMETERIZED_TYPE (column->type_enum) || !PT_IS_CONST_NOT_HOSTVAR (val))
+    {
+      return true;
+    }
+
+  dom = pt_node_to_db_domain (parser, column, NULL);
+  dom = tp_domain_cache (dom);
+  if (dom->precision > DB_MAX_LITERAL_PRECISION)
+    {
+      return true;
+    }
+
+  dbval = pt_value_to_db (parser, val);
+  if (dbval == NULL)
+    {
+      return true;
+    }
+
+  db_make_null (&dbval_res);
+  status = tp_value_cast_force (dbval, &dbval_res, dom, false);
+  pr_clear_value (&dbval_res);
+
+  return status == DOMAIN_COMPATIBLE;
+}
+
+/*
  * qo_reduce_equality_terms () -
  *   return:
  *   parser(in):
@@ -2376,7 +2419,7 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		}
 	      if (qo_is_reduceable_const (arg2))
 		{
-		  if (qo_is_exact_compare_const (parser, arg1, arg2))
+		  if (qo_is_exact_compare_const (parser, arg1, arg2) && qo_const_fits_column (parser, arg1, arg2))
 		    {
 		      found_equality_term = true;
 		      break;	/* immediately break */
