@@ -13606,8 +13606,8 @@ pt_dblink_dml_convert_specs (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAM
   pt_dblink_dml_walk_source (parser, node, pt_check_sub_query_spec, snl);
 
   /* Rewrite flips has_dblink_query, as a derived dblink looks like dblink (). Restore it unless one
-   * was already present. DELETE and UPDATE are not exempt from the caller's has_dblink_query
-   * rejection. */
+   * was already present. No sink is exempt from the has_dblink_query rejection in
+   * pt_convert_dblink_dml_query (). */
   if (!had_dblink_before)
     {
       snl->has_dblink_query = false;
@@ -13713,11 +13713,12 @@ pt_dblink_dml_reject_declined (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE 
 
 /* The mixed local/remote rejection, in the voice of the declines above. A DELETE or an UPDATE gets
  * here when no decline above names its cause. A DBLINK () it reads is named here, and otherwise the
- * bare sentence is all there is to say. The shape of a sink statement is not judged here.
- * pt_dblink_dml_check_sink () refuses it after name resolution. */
+ * bare sentence is all there is to say. The DBLINK () of an INSERT whose source mixes it with a
+ * local table is named here too, whether the INSERT kept its sink or not. The shape of a sink
+ * statement is not judged here. pt_dblink_dml_check_sink () refuses it after name resolution. */
 static void
 pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAME_LIST * snl, int odku_local_cnt,
-				int odku_new_servers, PT_NODE * loc)
+				int odku_new_servers, bool odku_only_dblink, PT_NODE * loc)
 {
   const char *stmt = pt_dblink_dml_stmt_name (node, false);
   char errmsg[256];
@@ -13740,10 +13741,21 @@ pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 	  PT_ERRORc (parser, loc, errmsg);
 	  return;
 	}
+      /* For a SELECT source the DBLINK () is named first, as DELETE and UPDATE below name it. One
+       * that only the ON DUPLICATE KEY UPDATE clause reads is not in the source. The clause is
+       * blamed for it below. */
+      if (snl->has_dblink_query && !odku_only_dblink)
+	{
+	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with local data does not support a DBLINK () "
+		    "source", stmt);
+	  PT_ERRORc (parser, loc, errmsg);
+	  return;
+	}
       /* Blamed only when the clause is what refuses the statement: a local table in it, with or
        * without a server only it reads. A source that reads another server itself is refused
-       * whatever the clause holds. */
-      if (odku_local_cnt > 0 && snl->distinct_cnt - odku_new_servers == 1)
+       * whatever the clause holds. A DBLINK () that only the clause reads is blamed the same
+       * way. */
+      if ((odku_local_cnt > 0 || odku_only_dblink) && snl->distinct_cnt - odku_new_servers == 1)
 	{
 	  PT_ERROR (parser, loc, "dblink: remote INSERT with local data supports only constants, source columns "
 		    "and + - * / over target columns in ON DUPLICATE KEY UPDATE");
@@ -14144,6 +14156,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
   int sub_sel_server_cnt = 0;	/* remote server count in the sink subquery, set per statement kind below */
   int odku_local_cnt = 0;	/* local table count found in the ON DUPLICATE KEY UPDATE clause */
   int odku_new_servers = 0;	/* remote servers that only the ON DUPLICATE KEY UPDATE clause reads */
+  bool odku_only_dblink = false;	/* that clause alone reads a DBLINK () */
   unsigned int save_custom_print;
 
   PT_NODE *into_spec = NULL, *upd_spec = NULL, *server;
@@ -14180,10 +14193,12 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
       if (remote_upd > 0 && node->info.insert.odku_assignments)
 	{
 	  int local_cnt_before = snl->local_cnt, distinct_cnt_before = snl->distinct_cnt;
+	  bool had_dblink_before = snl->has_dblink_query;	/* the source's DBLINK () */
 
 	  parser_walk_tree (parser, node->info.insert.odku_assignments, pt_get_server_name_list, snl, NULL, NULL);
 	  odku_local_cnt = snl->local_cnt - local_cnt_before;
 	  odku_new_servers = snl->distinct_cnt - distinct_cnt_before;
+	  odku_only_dblink = !had_dblink_before && snl->has_dblink_query;
 	}
       break;
     case PT_DELETE:
@@ -14247,7 +14262,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
    * pt_dblink_dml_reject_mixed_ref () words the message after the cause where it can tell it. */
   if (remote_upd > 0 && (odku_local_cnt > 0 || (snl->local_cnt > 0 && snl->sink_kind == DBLINK_REMOTE_SINK_NONE)))
     {
-      pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers,
+      pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers, odku_only_dblink,
 				      upd_spec ? upd_spec : into_spec);
       return;
     }
@@ -14258,9 +14273,20 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
       return;
     }
 
-  if (snl->has_dblink_query && snl->sink_kind != DBLINK_REMOTE_SINK_INSERT_SELECT)
+  /* A sink statement is not exempt. Its source is read locally, so a DBLINK () in it reads
+   * whatever server it names. One written with a URL names no server to match against the
+   * target. */
+  if (snl->has_dblink_query)
     {
       char errmsg[128];
+
+      /* With a local table in the source, the mixed rejection words the message. */
+      if (snl->local_cnt > 0)
+	{
+	  pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers, odku_only_dblink,
+					  upd_spec ? upd_spec : into_spec);
+	  return;
+	}
 
       snprintf (errmsg, sizeof (errmsg), "dblink: remote %s does not support a DBLINK () source",
 		pt_dblink_dml_stmt_name (node, false));
