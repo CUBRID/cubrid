@@ -1299,7 +1299,7 @@ static PAGE_PTR btree_find_leftmost_leaf (THREAD_ENTRY * thread_p, BTID * btid, 
 static PAGE_PTR btree_find_rightmost_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid,
 					   BTREE_STATS * stat_info_p);
 static PAGE_PTR btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid,
-					     BTREE_STATS * stat_info_p);
+					     BTREE_STATS * stat_info_p, double *leaf_weight);
 static PAGE_PTR btree_find_boundary_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid, BTREE_STATS * stat_info,
 					  BTREE_BOUNDARY where);
 static int btree_find_next_index_record (THREAD_ENTRY * thread_p, BTREE_SCAN * bts);
@@ -8187,6 +8187,8 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
   int n, i;
   int key_cnt;
   double exp_ratio;
+  double leaf_weight, sum_leaf_weight = 0.0, est_leafs;
+  int descent_cnt = 0;
   int ret = NO_ERROR;
 #if !defined(NDEBUG)
   BTREE_NODE_HEADER *header = NULL;
@@ -8205,11 +8207,15 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 	  break;		/* found all samples */
 	}
 
-      BTS->C_page = btree_find_AR_sampling_leaf (thread_p, BTS->btid_int.sys_btid, &BTS->C_vpid, env->stat_info);
+      BTS->C_page =
+	btree_find_AR_sampling_leaf (thread_p, BTS->btid_int.sys_btid, &BTS->C_vpid, env->stat_info, &leaf_weight);
       if (BTS->C_page == NULL)
 	{
 	  goto exit_on_error;
 	}
+
+      sum_leaf_weight += leaf_weight;
+      descent_cnt++;
 
       /* found sampling leaf page */
       key_cnt = btree_node_number_of_keys (thread_p, BTS->C_page);
@@ -8281,7 +8287,16 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
   /* apply distributed expension */
   if (env->stat_info->leafs > 0)
     {
-      exp_ratio = (double) env->stat_info->pages / (double) env->stat_info->leafs;
+      /* (CBRD-28796) expand by the number of leaf pages, not by the pages of the index file: the file also
+       * holds the non-leaf pages and the overflow OID pages, which the descent never samples. An index
+       * with heavily duplicated keys has more overflow OID pages than leaves, and expanding by all of
+       * them multiplied its keys and leafs by that excess. */
+      assert (descent_cnt > 0);
+      est_leafs = sum_leaf_weight / (double) descent_cnt;
+      est_leafs = MIN (est_leafs, (double) (env->stat_info->pages - (env->stat_info->height - 1)));
+      est_leafs = MAX (est_leafs, 1.0);
+
+      exp_ratio = est_leafs / (double) env->stat_info->leafs;
 
       env->stat_info->leafs *= exp_ratio;
       if (env->stat_info->leafs < 0)
@@ -20618,12 +20633,16 @@ error:
  *   btid(in):
  *   pg_vpid(in):
  *   stat_info_p(in):
+ *   leaf_weight(out): product of the child counts of the non-leaf nodes on the descent path
  *
  * Note: Find the page identifier via the Acceptance/Rejection Sampling leaf page of the B+tree index.
  * Note: Random Sampling from Databases (Chapter 3. Random Sampling from B+ Trees)
+ * Note: (CBRD-28796) Each level picks a child uniformly, so a leaf is reached with probability 1 / leaf_weight
+ *       and the mean of leaf_weight over the descents estimates the number of leaf pages without bias.
  */
 static PAGE_PTR
-btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid, BTREE_STATS * stat_info_p)
+btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid, BTREE_STATS * stat_info_p,
+			     double *leaf_weight)
 {
   PAGE_PTR P_page = NULL, C_page = NULL;
   VPID P_vpid, C_vpid;
@@ -20636,8 +20655,10 @@ btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpi
   int est_page_size, free_space;
   int key_cnt = 0;
   int root_level = 0, depth = 0;
+  double weight = 1.0;
 
   assert (stat_info_p != NULL);
+  assert (leaf_weight != NULL);
 
   VPID_SET_NULL (pg_vpid);
 
@@ -20686,6 +20707,7 @@ btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpi
       slot_id = (int) (drand48 () * key_cnt) + 1;
 
       assert (slot_id > 0 && slot_id <= key_cnt);
+      weight *= key_cnt;
       if (spage_get_record (thread_p, P_page, slot_id, &rec, PEEK) != S_SUCCESS)
 	{
 	  goto error;
@@ -20774,6 +20796,7 @@ end:
   assert_release (root_level == depth + 1);
 
   stat_info_p->height = root_level;
+  *leaf_weight = weight;
 
   return P_page;
 
