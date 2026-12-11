@@ -8,7 +8,7 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 
 | Directory | Framework | `ctest` tests |
 |-----------|-----------|---------------|
-| `bestspace_map/`, `btree_sort_merge/`, `connection/`, `double_write_buffer/`, `json_builder/`, `log_recovery/`, `radix_sort/`, `scope_exit/`, `stream_session/`, `system_parameter/`, `worker_pool_elastic/` | Catch2 | `test_<module>` |
+| `bestspace_map/`, `btree_sort_merge/`, `connection/`, `double_write_buffer/`, `eval_prop/`, `json_builder/`, `log_recovery/`, `radix_sort/`, `scope_exit/`, `stream_session/`, `system_parameter/`, `worker_pool_elastic/` | Catch2 | `test_<module>` |
 | `log_prior_inflight/`, `memory_alloc/`, `monitor/`, `object_factory/`, `packing/`, `resource_tracker/`, `string_buffer/` | own `main` | `test_<module>` |
 | `thread/` | own `main` | `test_thread`, `test_thread_wakeup` |
 | `lockfree/` | own `main` | `test_lockfree_cqueue`, `test_lockfree_freelist`, `test_lockfree_hashmap` (`hashmap short`); run `test_lockfree hashmap functional` (the long form), `hashmap performance`, `adv_func` and `adv_perf` by hand |

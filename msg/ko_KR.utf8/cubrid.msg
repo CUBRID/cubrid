@@ -1576,8 +1576,9 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 1433 트랜잭션을 prepare 할 수 없습니다. 이미 %1$d개의 트랜잭션이 prepare 되어 결정을 기다리고 있습니다. max_prepared_transactions 파라미터 값을 늘리십시오.
 
 1434 CDC 또는 flashback 이 %4$lld|%5$d 에 기록된 변경의 out-of-row 값(head OOS OID %1$d|%2$d|%3$d)을 로그에서도 OOS 파일에서도 읽을 수 없습니다.
+1435 "%1$s"의 저장된 DEFAULT 식을 복원할 수 없습니다.
 
-1435 마지막 에러
+1436 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -1974,7 +1975,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 224 INDEX NONE 절에서는 KEYLIMIT을 사용할 수 없습니다.
 225 이 구문에서는 세션 변수를 사용할 수 없습니다.
 226 '%1$s'와 '%2$s'의 인덱스 힌트가 충돌합니다.
-227 DEFAULT 절에 '%1$s' 함수를 사용할 수 없습니다.
+227 DEFAULT 절에 '%1$s'을(를) 사용할 수 없습니다.
 228 derived table을 업데이트할 수 없습니다.
 229 같은 문장에서 클래스 애트리뷰트와 인스턴스 애트리뷰트를 함께 업데이트할 수 없습니다.
 230 가상 클래스 계층을 업데이트할 수 없습니다.
@@ -2080,7 +2081,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 328 오직 후행 기본 인수만 허용합니다: '%1$s' 에서 유효하지 않음.
 329 %1$s에 대해 GRANT 옵션을 부여할 수 없습니다.
 
-330 저장 프로시저/함수 인자 디폴트 값의 문자열 표현은 %1$d자를 넘을 수 없습니다.
+330 디폴트 값의 문자열 표현은 %1$d자를 넘을 수 없습니다.
 331 Static SQL에 사용된 호스트 표현식은 변수나 레코드 필드이어야 합니다: '%1$s'.
 332 Stored Procedure는 CALL 문에서만 호출할 수 있습니다.
 333 Stored Procedure를 호출하는 CALL 문은 INTO 절을 가질 수 없습니다.
@@ -2104,6 +2105,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 350 sensitivity label에 %1$s이(가) 두 번 이상 지정되었습니다.
 351 sensitivity label에는 GRADE를 지정해야 합니다.
 352 sensitivity label에 "%2$s"의 컬럼 "%1$s"이(가) 두 번 이상 지정되었습니다.
+353 유효하지 않은 DEFAULT 절: 괄호 없는 식은 DDL 시점의 값으로 저장되므로 '%1$s'을(를) 쓸 수 없습니다. 매번 평가하려면 식을 괄호로 감싸십시오. 예: DEFAULT (...).
 
 
 
