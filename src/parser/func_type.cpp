@@ -2224,6 +2224,12 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
 	default:
 	  /* otherwise, f(x) has same type as x */
 	  node->type_enum = arg_type;
+	  /* CBRD-27976: a node made with its data type, as the CLASS_OF column of the SELECT that UPDATE and DELETE
+	   * build at each compilation (pt_spec_to_oid_attr ()), gets that of x instead */
+	  if (node->data_type != NULL)
+	    {
+	      parser_free_tree (parser, node->data_type);
+	    }
 	  node->data_type = parser_copy_tree_list (parser, arg_list->data_type);
 	  break;
 	}

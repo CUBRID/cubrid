@@ -221,6 +221,7 @@ static int parser_id = 1;
 
 static PARSER_NODE_BLOCK *parser_create_node_block (const PARSER_CONTEXT * parser);
 static void pt_free_node_pool (PARSER_CONTEXT * parser);
+static void pt_free_node (const PARSER_CONTEXT * parser, PT_NODE * node, bool free_spec);
 static PARSER_STRING_BLOCK *parser_create_string_block (PARSER_CONTEXT * parser, const int length);
 static void pt_free_one_string_block (PARSER_CONTEXT * parser, PARSER_STRING_BLOCK * block);
 static PARSER_STRING_BLOCK *pt_find_block_by_last_string (const PARSER_CONTEXT * parser, const char *old_string);
@@ -717,9 +718,40 @@ parser_free_node_resources (PT_NODE * node)
  * This only makes this memory eligible for re-use
  * by the current parser. To return memory to virtual memory pool,
  * pt_free_nodes or parser_free_parser should be called.
+ * A PT_SPEC is kept (see parser_free_node_or_spec ()).
  */
 void
 parser_free_node (const PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  pt_free_node (parser, node, false);
+}
+
+/*
+ * parser_free_node_or_spec () - parser_free_node () that returns a PT_SPEC to the pool too
+ *   return:
+ *   parser(in):
+ *   node(in): a node no name refers to by the id of a spec any more
+ *
+ * Note :
+ * parser_free_node () keeps a PT_SPEC: a spec takes its own address as its id, and a name that still holds the id of
+ * a freed spec would find another spec that took the same memory. Free a PT_SPEC here only when no name outside what
+ * is freed holds its id, as in a copy of a statement made for one execution (CBRD-27976).
+ */
+void
+parser_free_node_or_spec (const PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  pt_free_node (parser, node, true);
+}
+
+/*
+ * pt_free_node () - Return this node to this parser's node memory pool
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   free_spec(in): a PT_SPEC is returned too; otherwise it is kept
+ */
+static void
+pt_free_node (const PARSER_CONTEXT * parser, PT_NODE * node, bool free_spec)
 {
   PARSER_NODE_POOL *pool = parser->node_pool;
 
@@ -731,7 +763,7 @@ parser_free_node (const PARSER_CONTEXT * parser, PT_NODE * node)
 
   assert_release (node->node_type != PT_LAST_NODE_NUMBER);
 
-  if (node->node_type == PT_SPEC)
+  if (node->node_type == PT_SPEC && !free_spec)
     {
       /* prevent same spec_id on a parser tree */
       return;

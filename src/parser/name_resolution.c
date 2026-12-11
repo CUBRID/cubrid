@@ -2482,6 +2482,11 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	  node->type_enum = node->info.query.q.select.list->type_enum;
 	  if (node->info.query.q.select.list->data_type)
 	    {
+	      /* CBRD-27976: a select resolved again (a copy of a resolved statement, bound for one execution) has one */
+	      if (node->data_type)
+		{
+		  parser_free_tree (parser, node->data_type);
+		}
 	      node->data_type = parser_copy_tree_list (parser, node->info.query.q.select.list->data_type);
 	    }
 	}

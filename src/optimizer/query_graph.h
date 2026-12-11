@@ -518,6 +518,9 @@ struct qo_segment
   int idx;
   bool is_function_index;
   bool is_not_null;
+
+  /* pt_node was made for this segment (the oid name of build_graph_for_entity ()), and goes with it */
+  bool own_pt_node;
 };
 
 #define QO_SEG_ENV(seg)			(seg)->env
@@ -538,6 +541,7 @@ struct qo_segment
 #define QO_SEG_INDEX_TERMS(seg)         (seg)->index_terms
 #define QO_SEG_FUNC_INDEX(seg)		(seg)->is_function_index
 #define QO_SEG_IS_NOT_NULL(seg)		(seg)->is_not_null
+#define QO_SEG_OWN_PT_NODE(seg)		(seg)->own_pt_node
 #define OID_SEG_NAME                    "OID$"
 
 struct qo_eqclass
