@@ -2324,15 +2324,15 @@ ldr_internal_lob_sidecar_stream_reader (void *ctx, DB_BIGINT offset, char *buf, 
 
   if (stream_ctx == NULL || stream_ctx->entry == NULL || buf == NULL || size <= 0 || offset < 0)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      return ER_FAILED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
     }
 
   error = internal_lob_sidecar_read_raw_chunk (*stream_ctx->entry, offset, buf, size, &nread);
   if (error == NO_ERROR && nread != size)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      return ER_FAILED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      return ER_LDR_INTERNAL_LOB_SIDECAR;
     }
   return error;
 }
@@ -3727,8 +3727,8 @@ ldr_internal_lob_ref_make_value (LDR_CONTEXT *context, const char *str, size_t l
 
   if (str == NULL || len < 3 || str[1] != '|')
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      CHECK_PARSE_ERR (err, ER_FAILED, context, expected_type, str);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      CHECK_PARSE_ERR (err, ER_LDR_INTERNAL_LOB_SIDECAR, context, expected_type, str);
     }
 
   token_type = str[0];
@@ -3747,16 +3747,16 @@ ldr_internal_lob_ref_make_value (LDR_CONTEXT *context, const char *str, size_t l
 
   if (!ldr_internal_lob_sidecar_available)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      CHECK_PARSE_ERR (err, ER_FAILED, context, expected_type, str);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      CHECK_PARSE_ERR (err, ER_LDR_INTERNAL_LOB_SIDECAR, context, expected_type, str);
     }
 
   key.assign (str + 2, len - 2);
   found = ldr_internal_lob_sidecar.find (key);
   if (found == ldr_internal_lob_sidecar.end () || found->second.type != token_type)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      CHECK_PARSE_ERR (err, ER_FAILED, context, expected_type, str);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_SIDECAR, 0);
+      CHECK_PARSE_ERR (err, ER_LDR_INTERNAL_LOB_SIDECAR, context, expected_type, str);
     }
 
   /* The payload is streamed into the Internal LOB file, never materialized in a DB_VALUE, so the bound is the
@@ -3776,8 +3776,8 @@ ldr_internal_lob_ref_make_value (LDR_CONTEXT *context, const char *str, size_t l
   class_oid = WS_OID (context->cls);
   if (class_oid == NULL || OID_ISNULL (class_oid) || OID_ISTEMP (class_oid))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      CHECK_PARSE_ERR (err, ER_FAILED, context, expected_type, str);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      CHECK_PARSE_ERR (err, ER_GENERIC_ERROR, context, expected_type, str);
     }
 
   /* The resolved locator is assigned through the workspace, whose memory representation drops the
