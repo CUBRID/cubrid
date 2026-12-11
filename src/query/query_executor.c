@@ -34990,6 +34990,8 @@ qexec_plan_interpolation_sort_key (ANALYTIC_STATE * analytic_state, ANALYTIC_TYP
       subkey->use_cmp_dom = true;
       subkey->cmp_dom = func_p->sort_key_cmp_dom;
       subkey->cmp_conv = func_p->sort_key_conv;
+      /* the key compares in the interpolation domain, which the normalized key does not encode (CBRD-28357) */
+      qfile_sort_nk_limit (&analytic_state->key_info, func_p->sort_prefix_size);
       return;
     }
 }
