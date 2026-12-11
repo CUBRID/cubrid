@@ -849,9 +849,9 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
    * There are two possible cases here:
    * 1. recovery finds MVCC op log records after last checkpoint, so vacuum can start its recovery from last MVCC op
    *    log record.
-   * 2. no MVCC op log record is found, so vacuum has to start recovery from checkpoint LSA. It will go
-   *    backwards record by record until it either finds a MVCC op log record or until it reaches last block in
-   *    vacuum data.
+   * 2. no MVCC op log record is found, so vacuum has to start recovery from checkpoint LSA, or from the last vacuum
+   *    complete record that redo finds after it. It will go backwards record by record until it either finds a MVCC
+   *    op log record or until it reaches last block in vacuum data or a vacuum complete record.
    */
   vacuum_notify_server_crashed (&rcv_lsa);
 
@@ -4323,6 +4323,9 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 		  {
 		    /* Reset log header MVCC info */
 		    logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
+		    /* and the MVCC op records before it were vacuumed: when no MVCC op record follows, vacuum looks
+		     * back from here, not from the checkpoint before it */
+		    vacuum_notify_vacuum_complete_redone (&rcv_lsa);
 		  }
 
 		rcv_redo_perf_stat.time_and_increment (cublog::PERF_STAT_ID_READ_LOG);

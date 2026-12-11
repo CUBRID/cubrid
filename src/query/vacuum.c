@@ -374,8 +374,9 @@ struct vacuum_data
     vacuum_shutdown_sequence shutdown_sequence;
     bool is_archive_removal_safe;	/* Set to true after keep_from_log_pageid is updated. */
 
-    LOG_LSA recovery_lsa;		/* This is the LSA where recovery starts. It will be used to go backward in the log
-				   * if data on log blocks must be recovered.
+    LOG_LSA recovery_lsa;		/* This is the LSA where recovery starts, or the last vacuum complete record that
+				   * recovery redid. It will be used to go backward in the log if data on log blocks
+				   * must be recovered.
 				   */
     bool is_restoredb_session;
 
@@ -8620,6 +8621,23 @@ void
 vacuum_notify_server_crashed (LOG_LSA * recovery_lsa)
 {
   LSA_COPY (&vacuum_Data.recovery_lsa, recovery_lsa);
+}
+
+/*
+ * vacuum_notify_vacuum_complete_redone () - Notify vacuum that recovery redid a vacuum complete record. Stand-alone
+ *					      vacuum logs it after it vacuumed every MVCC op log record before it, and
+ *					      then vacuum data does not keep the blocks of those records. When recovery
+ *					      finds no MVCC op log record after it, vacuum must look back from it: a search
+ *					      from the recovery starting LSA, which is before it, does not meet it and
+ *					      brings back a block that was vacuumed.
+ *
+ * return	     : Void.
+ * complete_lsa (in) : LSA of the vacuum complete record.
+ */
+void
+vacuum_notify_vacuum_complete_redone (const LOG_LSA * complete_lsa)
+{
+  LSA_COPY (&vacuum_Data.recovery_lsa, complete_lsa);
 }
 
 /*
