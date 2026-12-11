@@ -6955,6 +6955,13 @@ sm_virtual_queries (PARSER_CONTEXT * parser, DB_OBJECT * class_object)
 	   * transaction. */
 	  recache = true;
 	}
+      else if (!Au_disable && cl->virtual_query_cache->view_cache != NULL
+	       && cl->virtual_query_cache->view_cache->compiled_without_auth)
+	{
+	  /* Unlike the checks above, this recaches inside the same statement. A caller that evaluates an expression
+	   * while it holds the cached tree must use a copy. */
+	  recache = true;
+	}
       else if (sm_is_nested_view_recached (cl->virtual_query_cache))
 	{
 	  recache = true;
