@@ -65,6 +65,8 @@ extern bool tm_Use_OID_preflush;
 extern CUB_THREAD_LOCAL LOCK tm_Tran_rep_read_lock;
 extern CUB_THREAD_LOCAL LC_FETCH_VERSION_TYPE tm_Tran_read_fetch_instance_version;
 extern CUB_THREAD_LOCAL int tm_Tran_invalidate_snapshot;
+extern CUB_THREAD_LOCAL INT64 tm_Tran_auth_epoch;
+extern CUB_THREAD_LOCAL bool tm_Tran_auth_own_change;
 
 extern void tran_cache_tran_settings (int tran_index, int lock_timeout, TRAN_ISOLATION tran_isolation);
 extern void tran_get_tran_settings (int *lock_timeout_in_msecs, TRAN_ISOLATION * tran_isolation, bool * async_ws);
@@ -117,4 +119,7 @@ extern bool tran_was_latest_query_committed (void);
 extern bool tran_was_latest_query_aborted (void);
 extern bool tran_is_reset_required (void);
 extern void tran_reset_latest_query_status (void);
+extern int tran_stmt_fail_resolve (int result, int stmt_type);
+extern void tran_set_rollback_required (void);
+extern bool tran_is_rollback_required (void);
 #endif /* _TRANSACTION_CL_H_ */
