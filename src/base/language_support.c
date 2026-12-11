@@ -3349,7 +3349,13 @@ lang_get_w_first_el (const COLL_DATA * coll, const unsigned char *str, const int
 	}
       else
 	{
-	  if (cp == ASCII_SPACE && ignore_trailing_space)
+	  /* a space weighs zero whatever ignore_trailing_space is, as in the comparison of a collation without
+	   * contractions (lang_strmatch_utf8 ()): the prefix key of an index page split has to follow the order of the
+	   * keys it gives.  With the weight of the table, a key that begins with a space, which sorts before one that
+	   * begins with a control character, looked like the larger of the two to lang_split_key_utf8 () (CBRD-28775).
+	   * The comparison of a collation with contractions (lang_strmatch_utf8_w_contr ()) takes the weight of the
+	   * table for a space, and so does this. */
+	  if (cp == ASCII_SPACE && coll->count_contr == 0)
 	    {
 	      return 0;
 	    }
@@ -4778,73 +4784,10 @@ lang_split_key_iso (const LANG_COLLATION * lang_coll, const bool is_desc, const 
 		    const unsigned char *str2, const int size2, const unsigned char **key, int *byte_size,
 		    bool ignore_trailing_space)
 {
-  const unsigned char *str1_end, *str2_end;
-  const unsigned char *str1_begin, *str2_begin;
-  int key_size;
-  const unsigned int *weight = (ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
-
-  assert (key != NULL);
-  assert (byte_size != NULL);
-
-  str1_end = str1 + size1;
-  str2_end = str2 + size2;
-  str1_begin = str1;
-  str2_begin = str2;
-
-  for (; str1 < str1_end && str2 < str2_end; str1++, str2++)
-    {
-      if (*str1 != *str2)
-	{
-	  assert ((!is_desc && *str1 < *str2) || (is_desc && *str1 > *str2));
-	  break;
-	}
-    }
-
-  if (!is_desc)
-    {				/* normal index */
-      *key = (unsigned char *) str2_begin;
-
-      /* common part plus a character with non-zero weight */
-      while (str2 < str2_end)
-	{
-	  if (weight[*str2++] != ZERO)
-	    {
-	      break;
-	    }
-	}
-      assert (str2 <= str2_end);
-      key_size = CAST_BUFLEN (str2 - str2_begin);
-    }
-  else
-    {				/* reverse index */
-      assert (is_desc);
-
-      /* common part plus a character with non-zero weight from str1 */
-      while (str1 < str1_end)
-	{
-	  if (weight[*str1++] != ZERO)
-	    {
-	      break;
-	    }
-	}
-
-      if (str1 >= str1_end)
-	{
-	  /* str1 exhaused or at last char, we use str2 as key */
-	  *key = (unsigned char *) str2_begin;
-	  key_size = CAST_BUFLEN (str2_end - str2_begin);
-	}
-      else
-	{
-	  assert (str1 < str1_end);
-	  *key = (unsigned char *) str1_begin;
-	  key_size = CAST_BUFLEN (str1 - str1_begin);
-	}
-    }
-
-  *byte_size = key_size;
-
-  return NO_ERROR;
+  /* the keys of an ISO-8859-1 collation are compared as those of a byte collation (lang_fastcmp_byte ()): a space and
+   * a NUL both weigh zero, and the order of two keys that differ in such bytes is decided further on.  Stopping at the
+   * first different byte gave a NUL against a space a prefix that sorts below the lower key (CBRD-28775) */
+  return lang_split_key_byte (lang_coll, is_desc, str1, size1, str2, size2, key, byte_size, ignore_trailing_space);
 }
 
 /*
@@ -4885,8 +4828,9 @@ lang_split_key_byte (const LANG_COLLATION * lang_coll, const bool is_desc, const
 
   for (; str1 < str1_end && str2 < str2_end; str1++, str2++)
     {
-      w1 = weight[*str1];
-      w2 = weight[*str2];
+      /* a space weighs zero, as in the comparison of these collations (lang_fastcmp_byte ()) */
+      w1 = (*str1 == ASCII_SPACE) ? ZERO : weight[*str1];
+      w2 = (*str2 == ASCII_SPACE) ? ZERO : weight[*str2];
 
       if (w1 != w2)
 	{
