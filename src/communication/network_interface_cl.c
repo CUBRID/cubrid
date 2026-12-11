@@ -11883,7 +11883,9 @@ pl_serve_callback (void)
   char *data_reply = NULL;
   int data_reply_size = 0;
   int req_error;
-  /* the procedures run inside a query of the session */
+  /* the procedures run inside a query of the session: under the frame of a query, a DML of theirs is refused */
+  xasl_stmt_info query_info;
+  sp_frame_guard query_frame (true, query_info);
   sp_depth_guard sql_guard (sp_In_sql_depth);
 
   or_pack_int (request, 0);
