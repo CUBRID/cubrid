@@ -12782,6 +12782,8 @@ qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * node, BITSET * order_
  *  4. There is a foreign key in the fk_node which references the pk_node's
  *     primary key and the join uses the same prefix of the foreign key as
  *     that the of the primary key.
+ *  5. pk_node is not joined by an anti join, which drops the fk_node rows
+ *     that find a pk_node row.
  */
 static bool
 qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
@@ -12791,6 +12793,12 @@ qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
   QO_INDEX_ENTRY *pk_idx = NULL, *fk_idx = NULL;
   QO_TERM *term;
   QO_SEGMENT *fk_seg, *pk_seg;
+
+  if (QO_NODE_PT_JOIN_TYPE (pk_node) == PT_JOIN_ANTI)
+    {
+      /* the join terms of an anti join are marked JOIN_INNER, so the check of the join type below lets them pass */
+      return false;
+    }
 
   node_indexp = QO_NODE_INDEXES (pk_node);
   if (node_indexp == NULL)
