@@ -193,6 +193,31 @@ struct expr_compile_env
   bool at_generation;		/* compiled by a client at XASL generation */
   const void *share_pred;	/* at generation: share_spec's data filter compiled there (EXPR_PRED *); the server
 				 * takes the one its scan compiled (expr_share_attach ()) */
+  struct expr_nest_memo *nest_memo;	/* the nested programs of the compile this one is a part of; NULL at its
+					 * entry, where the build context puts its own (expr_build_ctx_begin ()) */
+};
+
+/* The nested programs one compile has built, by the node each is the program of (CBRD-28631).
+ * A node whose tables run out is rewound and compiled again as a program of its own (expr_compile_node ()), and the
+ * rewind drops the nested programs made below it; the compile of that program walks the same subtree and makes them
+ * again.  Along a chain deep on the left whose operands take several steps each ("case ... end + case ... end + ...",
+ * 200 terms) every such level doubled the work of the levels below: 29,522 nested compiles for 200 nodes.  A nested
+ * program depends on its node and the environment only -- it reads no cell of the program around it -- so the first
+ * one made for a node serves every later request for that node within the compile, the dropped ones included.  The
+ * table holds a reference of its own on each (EXPR_PROG.refcount) until the compile that opened it ends; a node that
+ * could not be compiled is kept with a NULL program, so it is not tried again either. */
+typedef struct expr_nest_memo_ent EXPR_NEST_MEMO_ENT;
+struct expr_nest_memo_ent
+{
+  const REGU_VARIABLE *regu;
+  EXPR_PROG *prog;		/* NULL: the node does not compile */
+};
+
+typedef struct expr_nest_memo EXPR_NEST_MEMO;
+struct expr_nest_memo
+{
+  EXPR_NEST_MEMO_ENT *ents;
+  int n, cap;
 };
 
 /* the environment of a compile on the server, on a clone's first evaluation */
@@ -210,6 +235,7 @@ expr_server_env (cubthread::entry * thread_p, val_descr * vd)
 #endif
   env.at_generation = false;
   env.share_pred = NULL;
+  env.nest_memo = NULL;
   return env;
 }
 
@@ -329,7 +355,86 @@ struct expr_build_ctx
 				 * node in another column is observable (expr_arith_side_effect ()) */
 
   EXPR_COMPILE_ENV env;		/* who compiles, and the plan's host variables */
+  EXPR_NEST_MEMO own_memo;	/* env.nest_memo of the compile this context opens (expr_build_ctx_begin ()) */
 };
+
+/* the build context of a compile: zeroed, with the caller's environment.  The context of a compile that is not a part
+ * of another one (env->nest_memo is NULL) opens the table of nested programs its parts share */
+static void
+expr_build_ctx_begin (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * env)
+{
+  memset (bctx, 0, sizeof (*bctx));
+  bctx->env = *env;
+  if (bctx->env.nest_memo == NULL)
+    {
+      bctx->env.nest_memo = &bctx->own_memo;
+    }
+}
+
+/* the end of the context: the table it opened gives its references back -- a nested program no step of the finished
+ * program holds is freed here */
+static void
+expr_build_ctx_end (EXPR_BUILD_CTX * bctx)
+{
+  int i;
+
+  if (bctx->env.nest_memo != &bctx->own_memo)
+    {
+      return;
+    }
+  for (i = 0; i < bctx->own_memo.n; i++)
+    {
+      expr_prog_free (bctx->own_memo.ents[i].prog);
+    }
+  if (bctx->own_memo.ents != NULL)
+    {
+      free_and_init (bctx->own_memo.ents);
+    }
+  bctx->own_memo.n = bctx->own_memo.cap = 0;
+}
+
+/* the nested program the compile has for the node: true when it has an entry (*prog NULL: the node does not compile) */
+static bool
+expr_nest_memo_find (const EXPR_NEST_MEMO * memo, const REGU_VARIABLE * regu, EXPR_PROG ** prog)
+{
+  int i;
+
+  for (i = memo->n - 1; i >= 0; i--)
+    {
+      if (memo->ents[i].regu == regu)
+	{
+	  *prog = memo->ents[i].prog;
+	  return true;
+	}
+    }
+  return false;
+}
+
+/* keep the node's nested program (NULL: it does not compile) with a reference of the table's own; a table that cannot
+ * grow keeps nothing, and the node is compiled again when asked for */
+static void
+expr_nest_memo_add (EXPR_NEST_MEMO * memo, const REGU_VARIABLE * regu, EXPR_PROG * prog)
+{
+  if (memo->n >= memo->cap)
+    {
+      const int cap = (memo->cap > 0) ? memo->cap * 2 : 16;
+      EXPR_NEST_MEMO_ENT *ents = (EXPR_NEST_MEMO_ENT *) realloc (memo->ents, sizeof (EXPR_NEST_MEMO_ENT) * cap);
+
+      if (ents == NULL)
+	{
+	  return;
+	}
+      memo->ents = ents;
+      memo->cap = cap;
+    }
+  memo->ents[memo->n].regu = regu;
+  memo->ents[memo->n].prog = prog;
+  memo->n++;
+  if (prog != NULL)
+    {
+      prog->refcount++;
+    }
+}
 
 static void
 expr_pred_free (EXPR_PRED * pred)
@@ -3253,14 +3358,14 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
     {
       return NULL;
     }
-  memset (bctx, 0, sizeof (*bctx));
-  bctx->env = *env;
+  expr_build_ctx_begin (bctx, env);
 
   /* a filter tree deeper than the limit stays interpreted (its own guard; the operand programs check theirs on the row) */
   pred = expr_scan_pred_build (bctx, pr, 0, prm_get_integer_value (PRM_ID_MAX_RECURSION_SQL_DEPTH), true);
   if (pred == NULL)
     {
       expr_build_free_preds (bctx);
+      expr_build_ctx_end (bctx);
       free_and_init (bctx);
       return NULL;
     }
@@ -3272,6 +3377,7 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
       /* nothing compiled (all-interp tree), or a single generic-compare leaf that would
        * make the same calls eval_pred_comp0 () makes: pure indirection, dropped */
       expr_pred_free (pred);
+      expr_build_ctx_end (bctx);
       free_and_init (bctx);
       return NULL;
     }
@@ -3283,12 +3389,14 @@ expr_scan_pred_compile_env (const EXPR_COMPILE_ENV * env, const PRED_EXPR * pr)
 	  /* the step-owned predicate trees are gone with the failed finish; the tree's own
 	   * encoded indexes are meaningless without a program, so the filter stays interpreted */
 	  expr_pred_free (pred);
+	  expr_build_ctx_end (bctx);
 	  free_and_init (bctx);
 	  return NULL;
 	}
       expr_scan_pred_share_build (bctx, pred);
     }
   expr_pred_bind (pred);
+  expr_build_ctx_end (bctx);
   free_and_init (bctx);
   return pred;
 }
@@ -3313,6 +3421,7 @@ expr_scan_pred_compile_at_generation (const PRED_EXPR * pr)
   env.n_hostvars = 0;
   env.at_generation = true;
   env.share_pred = NULL;
+  env.nest_memo = NULL;
   return expr_scan_pred_compile_env (&env, pr);
 }
 
@@ -6184,10 +6293,23 @@ expr_compile_generic (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, TP_DOMAIN * e
 static int
 expr_compile_nested (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * compiled_something)
 {
-  EXPR_PROG *sub = expr_node_compile (&bctx->env, regu);
+  EXPR_PROG *sub = NULL;
   EXPR_STEP *step;
   int cell;
 
+  if (expr_nest_memo_find (bctx->env.nest_memo, regu, &sub))
+    {
+      /* made (or found not to compile) earlier in this compile, below a node that was rewound since */
+      if (sub != NULL)
+	{
+	  sub->refcount++;
+	}
+    }
+  else
+    {
+      sub = expr_node_compile (&bctx->env, regu);
+      expr_nest_memo_add (bctx->env.nest_memo, regu, sub);
+    }
   if (sub == NULL)
     {
       return -1;
@@ -7312,6 +7434,7 @@ expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots)
       return NULL;
     }
   memset (prog, 0, sizeof (*prog));
+  prog->refcount = 1;
 
   prog->n_steps = n_steps;
   prog->n_cells = n_cells;
@@ -7591,13 +7714,13 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
   int n_roots = 0, i;
   int root_cells[EXPR_MAX_STEPS];
 
+  /* before any return: the caller ends the context (expr_build_ctx_end ()) whatever comes back */
+  expr_build_ctx_begin (bctx, env);
   if (roots == NULL || in_roots <= 0 || in_roots > EXPR_MAX_STEPS)
     {
       return NULL;
     }
 
-  memset (bctx, 0, sizeof (*bctx));
-  bctx->env = *env;
   bctx->force_nest_depth = force_nest_depth;
   expr_share_attach (bctx, share_spec);
 
@@ -7609,6 +7732,25 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
       expr_build_mark (bctx, &mark);
       bctx->side_effect = false;
       cell = expr_compile_node (bctx, roots[i], &compiled_something);
+      if (cell < 0 && bctx->full && bctx->env.nest_memo == &bctx->own_memo
+	  && roots[i] != NULL && (roots[i]->type == TYPE_INARITH || roots[i]->type == TYPE_OUTARITH))
+	{
+	  /* a table ran out at the root itself, where expr_compile_node () nests nothing (the root of a nested
+	   * program must not nest itself again: that would be the same compile).  The root of a list is not that
+	   * case, so an arithmetic root goes behind one step as a program of its own like any node below it (a
+	   * leaf that finds the tables full has nothing to move out of them).  A chain deep on the
+	   * left whose length is a multiple of the 64 levels a table takes ("(((a + 1) + 2) + ... + 64)") filled the
+	   * table exactly at its root and was left to the interpreter, while 63 and 65 levels compiled. */
+	  expr_build_rewind (bctx, &mark);
+	  bctx->full = false;
+	  /* the step takes the depth of the node it stands for (expr_step.level), and the row adds level - 1 frames
+	   * around the nested program, which counts its own root as one (expr_k_nested_prog ()): the root is at depth
+	   * 1, where expr_compile_node () compiled it, not at the 0 it has come back to */
+	  assert (bctx->depth == 0);
+	  bctx->depth = 1;
+	  cell = expr_compile_nested (bctx, roots[i], &compiled_something);
+	  bctx->depth = 0;
+	}
       bctx->full = false;	/* a root the nesting could not save falls back below */
 
       if (cell >= 0 && only_compute_roots)
@@ -7715,6 +7857,7 @@ expr_prog_compile_roots_ex (const EXPR_COMPILE_ENV * env, REGU_VARIABLE ** roots
     }
   prog = expr_prog_compile_roots_impl (bctx, env, roots, in_roots, allow_fallback_roots, allow_wired_only,
 				       only_compute_roots, root_idx_out, share_spec, force_nest_depth);
+  expr_build_ctx_end (bctx);
   free_and_init (bctx);
   return prog;
 }
@@ -7834,6 +7977,7 @@ expr_valptr_prog_image_at_generation (valptr_list_node * list, const void *share
   env.n_hostvars = 0;
   env.at_generation = true;
   env.share_pred = share_pred;
+  env.nest_memo = NULL;
   prog = expr_valptr_prog_keep (expr_prog_compile_roots_ex (&env, roots, n, false, false, true, idx, share_spec, 0),
 				idx, n);
   if (prog != NULL)
@@ -8223,6 +8367,7 @@ expr_agg_prog_image_at_generation (const cubxasl::aggregate_list_node * agg_list
   env.n_hostvars = 0;
   env.at_generation = true;
   env.share_pred = NULL;
+  env.nest_memo = NULL;
   n = expr_agg_roots (&env, agg_list, buildvalue, roots, bases);
   free_and_init (bases);
   if (n <= 0)
@@ -8809,6 +8954,11 @@ expr_prog_free (EXPR_PROG * prog)
 
   if (prog == NULL)
     {
+      return;
+    }
+  if (--prog->refcount > 0)
+    {
+      /* another step, or the table of the compile that made it, still holds the program */
       return;
     }
   if (prog->slots != NULL)
