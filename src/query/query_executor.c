@@ -12181,6 +12181,36 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 	    break;
 
 	  case ACCESS_METHOD_INDEX:
+	    /* a min/max only scan reads one end of the key range in a pass and turns around for the other end
+	     * (qexec_intprt_fnc ()). When no aggregate takes its value from the end the first pass reads (MAX alone
+	     * over an ascending index), that pass would read a key for nothing and the scan would descend the
+	     * B-tree a second time: twice the keys an execution, which a correlated subquery repeats for every
+	     * outer row. Start such a scan at the other end. The direction stays turned for the next executions
+	     * of this XASL, where the same test finds nothing to turn. */
+	    if (ACCESS_SPEC_IS_FLAGED (curr_spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN) && curr_spec->indexptr != NULL
+		&& xasl != NULL && xasl->type == BUILDVALUE_PROC)
+	      {
+		AGGREGATE_TYPE *agg_p;
+		bool first_pass_ends_one = false;
+
+		for (agg_p = xasl->proc.buildvalue.agg_list; agg_p != NULL; agg_p = agg_p->next)
+		  {
+		    bool desc = (curr_spec->indexptr->use_desc_index != 0);
+
+		    if (!agg_p->flag.min_max_optimized
+			|| (agg_p->function == PT_MIN && desc == agg_p->flag.part_key_descending)
+			|| (agg_p->function == PT_MAX && desc != agg_p->flag.part_key_descending)
+			|| (agg_p->function != PT_MIN && agg_p->function != PT_MAX))
+		      {
+			first_pass_ends_one = true;
+			break;
+		      }
+		  }
+		if (!first_pass_ends_one && xasl->proc.buildvalue.agg_list != NULL)
+		  {
+		    curr_spec->indexptr->use_desc_index = !curr_spec->indexptr->use_desc_index;
+		  }
+	      }
 	    error_code = scan_open_index_scan (thread_p, s_id, mvcc_select_lock_needed, upddel_target_scan,
 					       force_select_lock, scan_op_type, fixed, grouped,
 					       curr_spec->single_fetch, curr_spec->s_dbval, val_list, vd,
@@ -16109,6 +16139,12 @@ qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
       || sq_xasl->scan_ptr != NULL || sq_xasl->aptr_list != NULL || sq_xasl->dptr_list != NULL
       || sq_xasl->bptr_list != NULL || sq_xasl->fptr_list != NULL || sq_xasl->merge_spec != NULL
       || sq_xasl->scan_op_type != S_SELECT)
+    {
+      return NULL;
+    }
+  /* a MIN/MAX only scan stops at the first row of a pass and reads the index again from the other end
+   * (qexec_intprt_fnc ()): the OIDs read ahead for the row would be dropped after its first one */
+  if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN))
     {
       return NULL;
     }

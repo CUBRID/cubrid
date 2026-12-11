@@ -23616,6 +23616,7 @@ typedef struct pt_min_max_opt_info PT_MIN_MAX_OPT_INFO;
 struct pt_min_max_opt_info
 {
   PT_NODE *column;		/* the single column referenced by every MIN/MAX aggregate */
+  UINTPTR spec_id;		/* id of the query's single FROM spec: a column of any other spec is an outer reference */
   bool valid;			/* set to false once the query is disqualified */
 };
 
@@ -23642,7 +23643,14 @@ pt_check_min_max_column_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
       return node;
     }
 
-  /* do not dive into subqueries: their aggregates are not the outer query's */
+  /* a subquery that refers to nothing outside itself is one value whatever rows this query reads, and its
+   * aggregates are its own: step over it. A correlated one may hold an aggregate of this query (e.g.
+   * COUNT (t.v) of the outer table), which the filter would change, so it refuses the rewrite. */
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type) && node->info.query.correlation_level == 0)
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
   if (PT_IS_QUERY_NODE_TYPE (node->node_type) || pt_is_analytic_function (parser, node))
     {
       info->valid = false;
@@ -23688,15 +23696,81 @@ pt_check_min_max_column_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
       return node;
     }
 
-  /* a bare column reference outside of a MIN/MAX makes the rewrite unsafe */
+  /* a bare column of the query's own table outside of a MIN/MAX makes the rewrite unsafe: the
+   * filter changes which row it is read from. A column of an outer query (a correlated subquery
+   * compared with it, e.g. HAVING MAX (m.val) > g.x) is one value for every row of this one, so
+   * the filter does not change it. */
   if (node->node_type == PT_NAME)
     {
+      if (node->info.name.spec_id != 0 && node->info.name.spec_id != info->spec_id)
+	{
+	  return node;
+	}
       info->valid = false;
       *continue_walk = PT_STOP_WALK;
       return node;
     }
 
   return node;
+}
+
+/*
+ * pt_class_has_index_on_column () - true if the class of a FROM spec has a usable B-tree index
+ *     whose key holds the column, i.e. an index the index-based MIN/MAX scan could read in order.
+ *   return: bool
+ *   parser(in): context
+ *   from(in): the single FROM spec
+ *   column(in): PT_NAME node of the min/max column (a column of the spec)
+ *
+ *   A reverse index keeps its keys out of value order, and the arguments a function index lists
+ *   after its key columns are not keys, so neither counts.
+ */
+static bool
+pt_class_has_index_on_column (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * column)
+{
+  SM_CLASS_CONSTRAINT *cons;
+  PT_NODE *entity_name;
+  MOP cls;
+  int i;
+
+  entity_name = from->info.spec.entity_name;
+  if (entity_name == NULL || entity_name->node_type != PT_NAME || column->info.name.original == NULL)
+    {
+      /* a derived table, a CTE or a remote table has no index for the scan */
+      return false;
+    }
+
+  cls = entity_name->info.name.db_object;
+  if (cls == NULL)
+    {
+      return false;
+    }
+
+  for (cons = sm_class_constraints (cls); cons != NULL; cons = cons->next)
+    {
+      if (!SM_IS_CONSTRAINT_INDEX_FAMILY (cons->type) || SM_IS_CONSTRAINT_REVERSE_INDEX_FAMILY (cons->type)
+	  || cons->index_status != SM_NORMAL_INDEX || cons->attributes == NULL)
+	{
+	  continue;
+	}
+
+      for (i = 0; cons->attributes[i] != NULL; i++)
+	{
+	  /* attributes[] of a function index list its key columns without the function key, attr_index_start of them,
+	   * and then the arguments of the function; col_id is where the function key is among the keys, so a column
+	   * after it is still a key (index (ABS (a), v): col_id 0, attributes v, a) */
+	  if (cons->func_index_info != NULL && i >= cons->func_index_info->attr_index_start)
+	    {
+	      break;
+	    }
+	  if (intl_identifier_casecmp (cons->attributes[i]->header.name, column->info.name.original) == 0)
+	    {
+	      return true;
+	    }
+	}
+    }
+
+  return false;
 }
 
 /*
@@ -23712,6 +23786,15 @@ pt_check_min_max_column_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
  *
  *     A column under a NOT NULL constraint gets no filter (the rewriter folds such
  *     always-true terms away, qo_fold_is_and_not_null); only the NULL-free flag is set.
+ *     A column that no index of the class holds gets neither: the min/max scan cannot
+ *     engage, and the term would only be evaluated on every row.
+ *
+ *     Correlated subqueries and HAVING are candidates too (CBRD-28116). A correlated
+ *     subquery runs once per outer row, so the boundary scan saves its range scan on
+ *     every outer row. HAVING is walked like the select list: its aggregates must be
+ *     MIN/MAX over the same column, since removing NULL rows changes COUNT or SUM.
+ *     Tests in cbrd_28116 print the trace of these shapes; do not drop a shape here
+ *     without changing them.
  *   return: void
  *   parser(in): context
  *   select_node(in): of PT_SELECT type
@@ -23721,23 +23804,16 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
 {
   PT_MIN_MAX_OPT_INFO info;
   PT_NODE *from, *col_copy, *not_null;
+  bool has_instnum;
 
   if (select_node == NULL || select_node->node_type != PT_SELECT)
     {
       return;
     }
 
-  /* candidate shape: no grouping/ordering, no having/connect-by */
+  /* candidate shape: no grouping/ordering, no connect-by */
   if (select_node->info.query.q.select.group_by != NULL || select_node->info.query.order_by != NULL
-      || select_node->info.query.orderby_for != NULL || select_node->info.query.q.select.having != NULL
-      || select_node->info.query.q.select.connect_by != NULL)
-    {
-      return;
-    }
-
-  /* skip correlated subqueries: they are planned per outer row and the min/max-only
-   * scan gives no benefit there; keep their original plans (and plan dumps) intact */
-  if (select_node->info.query.correlation_level != 0)
+      || select_node->info.query.orderby_for != NULL || select_node->info.query.q.select.connect_by != NULL)
     {
       return;
     }
@@ -23765,18 +23841,42 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
       return;
     }
 
+  /* ROWNUM (inst_num ()) numbers the rows the WHERE keeps, in scan order: the filter would keep other
+   * rows under the same numbers (MIN (v) ... AND ROWNUM <= 3 over three leading NULL keys is NULL, not
+   * the MIN of the next rows), and the boundary scan reads in another order */
+  has_instnum = false;
+  (void) parser_walk_tree (parser, select_node->info.query.q.select.where, pt_check_instnum_pre, NULL,
+			   pt_check_instnum_post, &has_instnum);
+  if (has_instnum)
+    {
+      return;
+    }
+
   if (!pt_is_single_tuple (parser, select_node))
     {
       return;
     }
 
   info.column = NULL;
+  info.spec_id = from->info.spec.id;
   info.valid = true;
   (void) parser_walk_tree (parser, select_node->info.query.q.select.list, pt_check_min_max_column_walk, &info, NULL,
 			   NULL);
+  if (info.valid)
+    {
+      /* the aggregates of HAVING are computed from the same rows */
+      (void) parser_walk_tree (parser, select_node->info.query.q.select.having, pt_check_min_max_column_walk, &info,
+			       NULL, NULL);
+    }
 
   if (!info.valid || info.column == NULL)
     {
+      return;
+    }
+
+  if (info.column->info.name.spec_id != from->info.spec.id)
+    {
+      /* MIN/MAX of an outer column: no index of this table is read for it */
       return;
     }
 
@@ -23797,6 +23897,13 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
        * so a term added here would survive). No NULL row passes the scan predicates and the
        * min/max early-stop only inspects fully qualified rows, so just record the guarantee. */
       PT_SELECT_INFO_SET_FLAG (select_node, PT_SELECT_INFO_MINMAX_NULL_FILTERED);
+      return;
+    }
+
+  if (!pt_class_has_index_on_column (parser, from, info.column))
+    {
+      /* no index can give the boundary key, so the scan reads every row anyway: the term would only
+       * be one more predicate per row (the flag is not set either, nothing could use it) */
       return;
     }
 

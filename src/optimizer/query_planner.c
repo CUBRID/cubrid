@@ -512,6 +512,7 @@ static bool qo_check_groupby_skip_descending (QO_PLAN * plan, PT_NODE * list);
 static int qo_walk_plan_tree (QO_PLAN * plan, QO_WALK_FUNCTION f, void *arg);
 static double qo_bitmap_heap_gain (QO_PLAN * planp);
 static bool qo_bitmap_heap_allowed (QO_PLANNER * planner);
+static bool qo_index_holds_minmax_column (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * range_terms);
 static bool qo_plan_has_bitmap_heap (QO_PLAN * plan);
 static bool qo_plan_saves_sort (QO_PLAN * plan);
 static void qo_generate_bitmap_heap_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * ni_entryp,
@@ -4404,11 +4405,10 @@ qo_bitmap_heap_allowed (QO_PLANNER * planner)
       /* the statement may stop its scans at the row limit */
       return false;
     }
-  if (PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_MINMAX_NULL_FILTERED))
-    {
-      /* a MIN or MAX read off one end of the key range needs the key order, and stops there */
-      return false;
-    }
+  /* a MIN or MAX read off one end of the key range needs the key order, and stops there: that holds for the scans of
+   * the indexes that have the column right after their equality-bound keys, which qo_generate_bitmap_heap_scan ()
+   * leaves in key order
+   * (qo_index_holds_minmax_column ()) */
   if (planner->P > 1)
     {
       /* the parts of a join with no term between them are joined by nested loops, whose inner runs once an outer
@@ -4436,6 +4436,105 @@ qo_bitmap_heap_allowed (QO_PLANNER * planner)
 }
 
 /*
+ * qo_find_minmax_column () - parser_walk_tree () pre function: the column of a MIN or MAX of the block
+ *   return: the node
+ *   arg(out): PT_NODE **, the PT_NAME argument of the first MIN or MAX found
+ */
+static PT_NODE *
+qo_find_minmax_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE **column = (PT_NODE **) arg;
+
+  if (*column != NULL || PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      /* found, or a subquery: its aggregates are its own */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+  if (node->node_type == PT_FUNCTION
+      && (node->info.function.function_type == PT_MIN || node->info.function.function_type == PT_MAX)
+      && node->info.function.arg_list != NULL && node->info.function.arg_list->node_type == PT_NAME)
+    {
+      *column = node->info.function.arg_list;
+      *continue_walk = PT_LIST_WALK;
+    }
+  return node;
+}
+
+/*
+ * qo_index_holds_minmax_column () - whether a scan of the index may read the block's MIN or MAX off one end of its
+ *				     key range
+ *   return: true when the scan has to stay in key order
+ *   env(in): the block
+ *   index_entry(in): the index
+ *   range_terms(in): the key range terms of the scan
+ *
+ * Note: The value is read off one end only when the column is the key right after the keys the scan binds with an
+ *	 equality: qo_plan_compute_iscan_sort_list () decides so after the search, and this counts those keys the
+ *	 same way. A scan whose earlier key is a range (k BETWEEN ... on an index (k, v) for MAX (v)) reads every
+ *	 row of the range whatever its order, so it may go through the bitmap. An index skip scan is counted as
+ *	 binding no key, as there.
+ */
+static bool
+qo_index_holds_minmax_column (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * range_terms)
+{
+  PT_NODE *tree = QO_ENV_PT_TREE (env);
+  PT_NODE *column = NULL;
+  BITSET_ITERATOR iter;
+  int nterms, equi_nterms, t, pos;
+
+  if (tree == NULL || !PT_IS_SELECT (tree) || !PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_MINMAX_NULL_FILTERED))
+    {
+      return false;
+    }
+  (void) parser_walk_tree (QO_ENV_PARSER (env), tree->info.query.q.select.list, qo_find_minmax_column, &column, NULL,
+			   NULL);
+  if (column == NULL)
+    {
+      (void) parser_walk_tree (QO_ENV_PARSER (env), tree->info.query.q.select.having, qo_find_minmax_column, &column,
+			       NULL, NULL);
+    }
+  if (column == NULL || index_entry == NULL || index_entry->seg_idxs == NULL)
+    {
+      /* the column is not known here: keep the key order, as before */
+      return true;
+    }
+
+  nterms = (range_terms != NULL) ? bitset_cardinality (range_terms) : 0;
+  equi_nterms = nterms;
+  if (nterms > 0)
+    {
+      for (t = bitset_iterate (range_terms, &iter); t != -1; t = bitset_next_member (&iter))
+	{
+	  if (!QO_TERM_IS_FLAGED (QO_ENV_TERM (env, t), QO_TERM_EQUAL_OP))
+	    {
+	      equi_nterms = nterms - 1;
+	      break;
+	    }
+	}
+    }
+  if (index_entry->rangelist_seg_idx != -1)
+    {
+      equi_nterms = MIN (equi_nterms, index_entry->rangelist_seg_idx);
+    }
+
+  for (pos = 0; pos < index_entry->nsegs; pos++)
+    {
+      if (pos != equi_nterms && !(pos == 0 && index_entry->is_iss_candidate))
+	{
+	  continue;
+	}
+      if (index_entry->seg_idxs[pos] >= 0
+	  && intl_identifier_casecmp (QO_SEG_NAME (QO_ENV_SEG (env, index_entry->seg_idxs[pos])),
+				      column->info.name.original) == 0)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
  * qo_generate_bitmap_heap_scan () - make the plan of an index scan that reads its heap through a bitmap
  *   return: nothing
  *   infop(in): the info of the node
@@ -4454,6 +4553,12 @@ qo_generate_bitmap_heap_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_EN
   QO_PLAN *planp;
 
   if (planner == NULL || !qo_bitmap_heap_allowed (planner))
+    {
+      return;
+    }
+  /* a class hierarchy (a partitioned class) gets no min/max only scan: qo_plan_compute_iscan_sort_list () gives it no
+   * order, so its scans read every row of the range and may go through the bitmap */
+  if (!QO_NODE_IS_CLASS_HIERARCHY (nodep) && qo_index_holds_minmax_column (planner->env, ni_entryp->head, range_terms))
     {
       return;
     }
