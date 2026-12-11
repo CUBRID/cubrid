@@ -75,11 +75,12 @@ Reproducible via `./benchmarks/vector_bmt/run_vectordbbench_cubrid.sh` using our
 
 | Engine (Pure Default) | Insert (50K) | Index Build | Total Load | **Recall@100** | **NDCG** | Serial P50 / P95 / P99 | QPS (1c / 4c / 8c) | **Max QPS (16c)** | 16c P50 / P99 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **CUBRID 11.5 (Default)** | 14.52 s | **25.98 s** | **40.50 s** | **0.9642** | **0.9704** | **3.00 / 3.60 / 3.80 ms** | **354 / 1,190 / 2,058** | **2,795.28 QPS** | **5.08 / 14.12 ms** |
+| **CUBRID 11.5 (Default + `FlatGraphSnapshot`)** | 18.08 s | **28.11 s** | **46.19 s** | **0.9641** | **0.9704** | **2.40 / 2.80 / 2.90 ms** | **423 / 1,475 / 2,418** | **2,946.37 QPS** | **4.48 / 15.41 ms** |
+| CUBRID 11.5 (Default, Pre-Snapshot) | 14.52 s | 25.98 s | 40.50 s | 0.9642 | 0.9704 | 3.00 / 3.60 / 3.80 ms | 354 / 1,190 / 2,058 | 2,795.28 QPS | 5.08 / 14.12 ms |
 | **PostgreSQL 17.12 + pgvector 1.0.0 (Default)** | **10.58 s** | 67.12 s | 77.70 s | 0.9620 | 0.9686 | 5.50 / 7.10 / 8.30 ms | 179 / 542 / 749 | 773.64 QPS | 19.70 / 39.60 ms |
-| **CUBRID vs pgvector** | 0.73× | **2.58× faster** | **1.92× faster** | **+0.0022** | **+0.0018** | **1.83×–2.18× faster** | **1.98×–2.75×** | **3.61× faster** | **3.88× / 2.80× lower** |
+| **CUBRID (`FlatGraphSnapshot`) vs pgvector** | 0.59× | **2.39× faster** | **1.68× faster** | **+0.0021** | **+0.0018** | **2.29×–2.86× faster** | **2.36×–3.23×** | **3.81× faster** | **4.40× / 2.57× lower** |
 
-- **Why Default CUBRID Leads**: CUBRID's default `INT8` (4× compression) fits the entire 50K × 1536D HNSW graph in **92.0 MiB** (`100.00%` hit ratio, `210.7M` hits, `0` misses) inside the default `256 MiB` `vector_cache_size`, whereas pgvector's default `FP32` graph (~360 MiB) exceeds default `maintenance_work_mem=64MB` (disk spill during build) and `shared_buffers=128MB` (buffer churn under concurrency).
+- **Why Default CUBRID Leads**: CUBRID's default `INT8` (4× compression) + contiguous CSR `FlatGraphSnapshot` fits the entire 50K × 1536D HNSW graph in **87.0 MiB** (`91.2 MB`, down from `96.4 MB` sharded LRU) inside the default `256 MiB` `vector_cache_size` with zero per-hop mutex/hash lookups and software prefetching (`__builtin_prefetch`), whereas pgvector's default `FP32` graph (~360 MiB) exceeds default `maintenance_work_mem=64MB` and `shared_buffers=128MB`.
 
 #### 5-B. Tuned Head-to-Head (`M=16, efC=100, efS=150, 8T Build`, P0/P1 Optimized vs Pre-Opt & pgvector 1.0.0)
 | Engine / Mode | Insert (50K) | Build (8T) | Total Load | **Recall@100** | **NDCG** | Serial P50 / P99 | **Max QPS (16c)** | Optimization Gain (QPS) |
@@ -90,6 +91,19 @@ Reproducible via `./benchmarks/vector_bmt/run_vectordbbench_cubrid.sh` using our
 | pgvector 1.0.0 `FP32` *(Tuned 8T/4G)* | 8.92 s | 21.53 s | 30.45 s | 0.9763 | 0.9805 | 3.30 / 4.40 ms | 1,517.85 QPS | *(CUBRID +45.8% faster)* |
 | **CUBRID 11.5 `BQ1` (32×)** *(Optimized)* | 14.18 s | **9.07 s** | **23.25 s** | 0.9597 | 0.9685 | **5.20 / 7.10 ms** | **1,267.29 QPS** | **+249.6% (3.50×)** (vs 362.50) |
 | pgvector 1.0.0 `bit+rerank` *(Tuned 8T/4G)* | 9.27 s | 3.43 s | 12.70 s | 0.9789 | 0.9835 | 8.80 / 11.00 ms | 858.25 QPS | *(CUBRID +47.7% faster)* |
+
+#### 5-C. Official `CUBRID/ann-benchmarks` (`nytimes-256-angular` — 290,000 × 256D, COSINE, 10,000 Queries, Top-10, `M=16, efC=200`)
+Head-to-head on identical hardware (`GNU 8.5.0`, `RelWithDebInfo`, AVX2, `data_buffer_size=4G`, native `libcascci.so`) against CUBRID's official prototype branch `CUBRID/cubrid` (`cubvec/tta`, `11.5.0.0001-f4f9a0c`, which uses an in-memory block skipping WAL/MVCC persistence):
+
+| Engine | Insert (290K) | Build (`efC=200`) | Total Load | `ef=10` (R / QPS) | `ef=20` (R / QPS) | `ef=40` (R / QPS) | `ef=80` (R / QPS) | `ef=120` (R / QPS) | `ef=200` (R / QPS) | `ef=400` (R / QPS) | `ef=800` (R / QPS) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Official `cubvec/tta` (`FP32`, in-mem prototype)** | 60.20 s | 195.20 s | 255.40 s | 0.5988 / 3,445 | 0.7234 / 2,953 | 0.8151 / 2,796 | 0.8684 / 2,132 | 0.8937 / 1,652 | 0.9159 / 1,194 | 0.9424 / 729 | 0.9652 / 397 |
+| Phase 4 `INT8` *(Pre-Snapshot)* | 14.82 s | 103.69 s | 118.50 s | — | 0.8009 / 1,427 | 0.8433 / 1,151 | 0.8881 / 734 | 0.9070 / 563 | 0.9268 / 380 | 0.9510 / 206 | 0.9718 / 106 |
+| **Phase 4 `INT8` + `FlatGraphSnapshot` (WAL/MVCC)** | **14.69 s** | 101.93 s | 116.62 s | **0.6713 / 3,871** | **0.7753 / 3,092** | **0.8450 / 2,432** | **0.8884 / 1,772** | **0.9078 / 1,312** | **0.9269 / 999** | **0.9511 / 545** | **0.9723 / 295** |
+| **Phase 4 `FP16` + `FlatGraphSnapshot` (WAL/MVCC)** | **14.54 s** | **99.19 s** | **113.72 s** | 0.6590 / 3,445 | 0.7704 / 2,804 | 0.8434 / 2,128 | 0.8886 / 1,431 | 0.9086 / 1,177 | 0.9281 / 808 | 0.9520 / 448 | 0.9723 / 242 |
+| **`FlatGraphSnapshot` Gain (`INT8` After vs Before)** | — | — | **2.19× vs tta** | *(beats tta R+QPS)* | **2.17× QPS** | **2.11× QPS** | **2.41× QPS** | **2.33× QPS** | **2.63× QPS** | **2.65× QPS** | **2.78× QPS** |
+
+- **Pareto Summary**: `FlatGraphSnapshot` delivers **2.11×–2.78×** higher single-client QPS across the entire `ef_search` sweep with zero WAL/MVCC compromise. At matched Recall@10 (e.g., `~0.67`–`0.78`, `~0.845`, `~0.888`–`0.908`, `~0.951`), durable Phase 4 `INT8 + FlatGraphSnapshot` **matches or beats** the non-WAL `cubvec/tta` prototype on the Recall-vs-QPS Pareto frontier while loading **2.19×–2.25× faster** (`113.7–116.6 s` vs `255.4 s`).
 
 ### 6. WP-09 Reliability & Concurrency Gates
 - **Multi-Session MVCC Isolation & `SAVEPOINT` Rollback** (`OptDebug`): PASS (RYOW via `TxVectorDelta`, concurrent reader sees 0 uncommitted rows, `ROLLBACK TO SAVEPOINT` & full `ROLLBACK` leave 0 ghost nodes).

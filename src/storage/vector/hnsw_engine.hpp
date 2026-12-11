@@ -115,12 +115,18 @@ namespace cubvector
   private:
     cached_node_ptr load_node (cubthread::entry *thread_p, int16_t level, node_id_t id, int &err) noexcept;
     float eval_dist_to_query (const hnsw_node_record &l0_node) const noexcept;
+    float eval_dist_raw_to_query (const uint8_t *vec_ptr, size_t vec_len,
+				  float node_qmin, float node_qscale) const noexcept;
     void release_visited_table () noexcept;
+    void flush_snap_hits () noexcept;
     bool visited_test_and_set (node_id_t id);
 
     IVectorIndexStore *store_ = nullptr;
     VectorGraphCache *cache_ = nullptr;
     const TxVectorDelta *delta_ = nullptr;
+    flat_snapshot_ptr snap_;
+    bool has_delta_ = false;
+    uint64_t snap_hits_ = 0;
 
     vector_index_meta meta_;
     std::vector<float> query_fp32_;

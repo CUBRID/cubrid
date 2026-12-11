@@ -109,6 +109,76 @@ namespace cubvector
 			       dim));
   }
 
+  static float eval_raw_query_dist (const vector_index_meta &meta,
+				    const uint8_t *vec_ptr, size_t vec_len,
+				    float node_qmin, float node_qscale,
+				    const float *query_fp32,
+				    const int8_t *query_int8, float qmin, float qscale,
+				    const std::vector<float> &query_pq_lut,
+				    const std::vector<uint8_t> &query_bq1,
+				    const std::vector<float> &query_bq1_lut,
+				    float query_bq1_norm) noexcept
+  {
+    const distance_metric metric = meta.metric;
+    const uint8_t quantization = meta.quantization;
+    const uint16_t dim = meta.dim;
+
+    if (quantization == static_cast<uint8_t> (elem_type::BQ1))
+      {
+	const size_t need = bq1_payload_byte_size (dim);
+	if (vec_len < need)
+	  {
+	    return 1e9f;
+	  }
+	if (metric != distance_metric::HAMMING && metric != distance_metric::JACCARD
+	    && !query_bq1_lut.empty ())
+	  {
+	    return compute_distance_bq1_lut (metric, vec_ptr,
+					     query_bq1_lut.data (), query_bq1_norm, dim);
+	  }
+	if (query_bq1.size () < need)
+	  {
+	    return 1e9f;
+	  }
+	return compute_distance_bq1 (metric, vec_ptr, query_bq1.data (), dim);
+      }
+    if (quantization == static_cast<uint8_t> (elem_type::PQ8)
+	&& meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ()
+	&& !query_pq_lut.empty ()
+	&& vec_len == meta.pq_codebook->code_byte_size ())
+      {
+	return meta.pq_codebook->adc_distance (metric, query_pq_lut.data (), vec_ptr);
+      }
+    if (quantization == static_cast<uint8_t> (elem_type::INT8))
+      {
+	if (vec_len < dim)
+	  {
+	    return 1e9f;
+	  }
+	return compute_distance_int8 (metric,
+				      reinterpret_cast<const int8_t *> (vec_ptr),
+				      node_qmin, node_qscale,
+				      query_int8, qmin, qscale, dim);
+      }
+    if (quantization == static_cast<uint8_t> (elem_type::FP16))
+      {
+	if (vec_len < static_cast<size_t> (dim) * sizeof (uint16_t))
+	  {
+	    return 1e9f;
+	  }
+	return compute_distance_fp16_fp32 (metric,
+					   reinterpret_cast<const uint16_t *> (vec_ptr),
+					   query_fp32, dim);
+      }
+    if (vec_len < static_cast<size_t> (dim) * sizeof (float))
+      {
+	return 1e9f;
+      }
+    return static_cast<float> (compute_distance_fp32 (metric,
+			       reinterpret_cast<const float *> (vec_ptr),
+			       query_fp32, dim));
+  }
+
   static float eval_node_query_dist (const vector_index_meta &meta,
 				     const hnsw_node_record &node,
 				     const float *query_fp32,
@@ -118,64 +188,10 @@ namespace cubvector
 				     const std::vector<float> &query_bq1_lut,
 				     float query_bq1_norm) noexcept
   {
-    const distance_metric metric = meta.metric;
-    const uint8_t quantization = meta.quantization;
-    const uint16_t dim = meta.dim;
-
-    if (quantization == static_cast<uint8_t> (elem_type::BQ1))
-      {
-	const size_t need = bq1_payload_byte_size (dim);
-	if (node.vec_bytes.size () < need)
-	  {
-	    return 1e9f;
-	  }
-	if (metric != distance_metric::HAMMING && metric != distance_metric::JACCARD
-	    && !query_bq1_lut.empty ())
-	  {
-	    return compute_distance_bq1_lut (metric, node.vec_bytes.data (),
-					     query_bq1_lut.data (), query_bq1_norm, dim);
-	  }
-	if (query_bq1.size () < need)
-	  {
-	    return 1e9f;
-	  }
-	return compute_distance_bq1 (metric, node.vec_bytes.data (), query_bq1.data (), dim);
-      }
-    if (quantization == static_cast<uint8_t> (elem_type::PQ8)
-	&& meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ()
-	&& !query_pq_lut.empty ()
-	&& node.vec_bytes.size () == meta.pq_codebook->code_byte_size ())
-      {
-	return meta.pq_codebook->adc_distance (metric, query_pq_lut.data (), node.vec_bytes.data ());
-      }
-    if (quantization == static_cast<uint8_t> (elem_type::INT8))
-      {
-	if (node.vec_bytes.size () < dim)
-	  {
-	    return 1e9f;
-	  }
-	return compute_distance_int8 (metric,
-				      reinterpret_cast<const int8_t *> (node.vec_bytes.data ()),
-				      node.q_min, node.q_scale,
-				      query_int8, qmin, qscale, dim);
-      }
-    if (quantization == static_cast<uint8_t> (elem_type::FP16))
-      {
-	if (node.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (uint16_t))
-	  {
-	    return 1e9f;
-	  }
-	return compute_distance_fp16_fp32 (metric,
-					   reinterpret_cast<const uint16_t *> (node.vec_bytes.data ()),
-					   query_fp32, dim);
-      }
-    if (node.vec_bytes.size () < static_cast<size_t> (dim) * sizeof (float))
-      {
-	return 1e9f;
-      }
-    return static_cast<float> (compute_distance_fp32 (metric,
-			       reinterpret_cast<const float *> (node.vec_bytes.data ()),
-			       query_fp32, dim));
+    return eval_raw_query_dist (meta, node.vec_bytes.data (), node.vec_bytes.size (),
+				node.q_min, node.q_scale,
+				query_fp32, query_int8, qmin, qscale,
+				query_pq_lut, query_bq1, query_bq1_lut, query_bq1_norm);
   }
 
   static void encode_node_vector (const vector_index_meta &meta, const float *fp32_vec,
@@ -401,7 +417,17 @@ namespace cubvector
 
   hnsw_iter_state::~hnsw_iter_state () noexcept
   {
+    flush_snap_hits ();
     release_visited_table ();
+  }
+
+  void hnsw_iter_state::flush_snap_hits () noexcept
+  {
+    if (cache_ != nullptr && store_ != nullptr && snap_hits_ > 0)
+      {
+	cache_->add_hits (store_->index_id (), snap_hits_);
+	snap_hits_ = 0;
+      }
   }
 
   void hnsw_iter_state::release_visited_table () noexcept
@@ -444,6 +470,14 @@ namespace cubvector
 				 query_pq_lut_, query_bq1_, query_bq1_lut_, query_bq1_norm_);
   }
 
+  float hnsw_iter_state::eval_dist_raw_to_query (const uint8_t *vec_ptr, size_t vec_len,
+						 float node_qmin, float node_qscale) const noexcept
+  {
+    return eval_raw_query_dist (meta_, vec_ptr, vec_len, node_qmin, node_qscale,
+				query_fp32_.data (), query_int8_.data (), query_qmin_, query_qscale_,
+				query_pq_lut_, query_bq1_, query_bq1_lut_, query_bq1_norm_);
+  }
+
   int hnsw_iter_state::init (cubthread::entry *thread_p,
 			     IVectorIndexStore *store,
 			     VectorGraphCache *cache,
@@ -461,10 +495,14 @@ namespace cubvector
 
     try
       {
+	flush_snap_hits ();
 	release_visited_table ();
 	store_ = store;
 	cache_ = cache;
 	delta_ = delta;
+	has_delta_ = (delta_ != nullptr && !delta_->empty ());
+	snap_ = (cache_ != nullptr) ? cache_->get_snapshot (store_->index_id ()) : nullptr;
+	snap_hits_ = 0;
 	cur_ef_ = std::max<int32_t> (1, initial_ef);
 	max_scan_tuples_ = std::max<int32_t> (cur_ef_, max_scan_tuples);
 	visited_count_ = 0;
@@ -558,18 +596,58 @@ namespace cubvector
 
 	/* Greedy descent from max_level down to level 1 */
 	node_id_t cur_id = meta_.entry_node_id;
-	cached_node_ptr cur_l0 = load_node (thread_p, 0, cur_id, err);
+	const bool snap_int8 = (snap_ != nullptr && !snap_->l0_qmins.empty ());
+	const bool snap_upper_ok = (!has_delta_ && snap_ != nullptr
+				    && !snap_->has_dirty_upper.load (std::memory_order_acquire));
+
+	auto eval_l0_node_meta = [&] (node_id_t id, float &out_dist, vec_oid &out_oid, bool &out_deleted,
+				      bool &out_found) -> int
+	{
+	  out_found = false;
+	  if (!has_delta_ && snap_ != nullptr && id >= 1 && static_cast<uint32_t> (id) <= snap_->num_nodes
+	      && !snap_->is_l0_dirty (id))
+	    {
+	      const float qmin = snap_int8 ? snap_->l0_qmins[static_cast<size_t> (id)] : 0.0f;
+	      const float qscale = snap_int8 ? snap_->l0_qscales[static_cast<size_t> (id)] : 0.0f;
+	      out_dist = eval_dist_raw_to_query (snap_->l0_vec_ptr (id), snap_->vec_bytes_len, qmin, qscale);
+	      out_oid = snap_->l0_row_oids[static_cast<size_t> (id)];
+	      out_deleted = (snap_->l0_deleted[static_cast<size_t> (id)] != 0u);
+	      out_found = true;
+	      snap_hits_++;
+	      return NO_ERROR;
+	    }
+	  int lerr = NO_ERROR;
+	  cached_node_ptr rec = load_node (thread_p, 0, id, lerr);
+	  if (lerr != NO_ERROR)
+	    {
+	      return lerr;
+	    }
+	  if (rec == nullptr)
+	    {
+	      return NO_ERROR;
+	    }
+	  out_dist = eval_dist_to_query (*rec);
+	  out_oid = rec->row_oid;
+	  out_deleted = rec->is_deleted;
+	  out_found = true;
+	  return NO_ERROR;
+	};
+
+	float cur_dist = 0.0f;
+	vec_oid cur_oid;
+	bool cur_deleted = false;
+	bool cur_found = false;
+	err = eval_l0_node_meta (cur_id, cur_dist, cur_oid, cur_deleted, cur_found);
 	if (err != NO_ERROR)
 	  {
 	    return err;
 	  }
-	if (cur_l0 == nullptr)
+	if (!cur_found)
 	  {
 	    exhausted_ = true;
 	    initialized_ = true;
 	    return NO_ERROR;
 	  }
-	float cur_dist = eval_dist_to_query (*cur_l0);
 
 	for (int16_t lv = meta_.max_level; lv >= 1; --lv)
 	  {
@@ -577,6 +655,42 @@ namespace cubvector
 	    while (improved)
 	      {
 		improved = false;
+		if (snap_upper_ok && lv <= snap_->max_level
+		    && static_cast<size_t> (lv - 1) < snap_->upper_levels.size ())
+		  {
+		    const auto &ulv = snap_->upper_levels[static_cast<size_t> (lv - 1)];
+		    auto uit = ulv.node_slice.find (cur_id);
+		    if (uit == ulv.node_slice.end ())
+		      {
+			break;
+		      }
+		    snap_hits_++;
+		    const uint32_t beg = uit->second.first;
+		    const uint32_t end = uit->second.second;
+		    for (uint32_t j = beg; j < end; ++j)
+		      {
+			node_id_t nb_id = ulv.nb_arena[j];
+			float d = 0.0f;
+			vec_oid nb_oid;
+			bool nb_del = false;
+			bool nb_found = false;
+			err = eval_l0_node_meta (nb_id, d, nb_oid, nb_del, nb_found);
+			if (err != NO_ERROR)
+			  {
+			    return err;
+			  }
+			if (nb_found && d < cur_dist)
+			  {
+			    cur_dist = d;
+			    cur_id = nb_id;
+			    cur_oid = nb_oid;
+			    cur_deleted = nb_del;
+			    improved = true;
+			  }
+		      }
+		    continue;
+		  }
+
 		cached_node_ptr lv_node = load_node (thread_p, lv, cur_id, err);
 		if (err != NO_ERROR)
 		  {
@@ -588,21 +702,21 @@ namespace cubvector
 		  }
 		for (node_id_t nb_id : lv_node->neighbors)
 		  {
-		    cached_node_ptr nb_l0 = load_node (thread_p, 0, nb_id, err);
+		    float d = 0.0f;
+		    vec_oid nb_oid;
+		    bool nb_del = false;
+		    bool nb_found = false;
+		    err = eval_l0_node_meta (nb_id, d, nb_oid, nb_del, nb_found);
 		    if (err != NO_ERROR)
 		      {
 			return err;
 		      }
-		    if (nb_l0 == nullptr)
-		      {
-			continue;
-		      }
-		    float d = eval_dist_to_query (*nb_l0);
-		    if (d < cur_dist)
+		    if (nb_found && d < cur_dist)
 		      {
 			cur_dist = d;
 			cur_id = nb_id;
-			cur_l0 = std::move (nb_l0);
+			cur_oid = nb_oid;
+			cur_deleted = nb_del;
 			improved = true;
 		      }
 		  }
@@ -612,10 +726,10 @@ namespace cubvector
 	/* Seed level 0 stateful priority queue */
 	(void) visited_test_and_set (cur_id);
 	visited_count_ = 1;
-	hnsw_candidate seed { cur_dist, cur_id, cur_l0->row_oid };
+	hnsw_candidate seed { cur_dist, cur_id, cur_oid };
 	frontier_.push (seed);
 	beam_w_.push (seed);
-	if (!cur_l0->is_deleted && (delta_ == nullptr || !delta_->is_deleted (store_->index_id (), cur_id)))
+	if (!cur_deleted && (!has_delta_ || !delta_->is_deleted (store_->index_id (), cur_id)))
 	  {
 	    ready_heap_.push (seed);
 	  }
@@ -672,6 +786,50 @@ namespace cubvector
 	  }
 
 	const uint64_t idx_id = store_->index_id ();
+	const FlatGraphSnapshot *snap_raw = (!has_delta_) ? snap_.get () : nullptr;
+	const uint32_t snap_n = (snap_raw != nullptr) ? snap_raw->num_nodes : 0u;
+	const bool snap_int8 = (snap_raw != nullptr && !snap_raw->l0_qmins.empty ());
+	const bool snap_clean = (snap_raw != nullptr && !snap_raw->has_dirty_l0.load (std::memory_order_acquire));
+	const uint32_t snap_vlen = (snap_raw != nullptr) ? snap_raw->vec_bytes_len : 0u;
+	const node_id_t *snap_nbs = (snap_raw != nullptr) ? snap_raw->l0_nb_arena.data () : nullptr;
+	const uint32_t *snap_offs = (snap_raw != nullptr) ? snap_raw->l0_nb_offsets.data () : nullptr;
+	const vec_oid *snap_oids = (snap_raw != nullptr) ? snap_raw->l0_row_oids.data () : nullptr;
+	const uint8_t *snap_dels = (snap_raw != nullptr) ? snap_raw->l0_deleted.data () : nullptr;
+	const float *snap_qmins = snap_int8 ? snap_raw->l0_qmins.data () : nullptr;
+	const float *snap_qscales = snap_int8 ? snap_raw->l0_qscales.data () : nullptr;
+
+	auto push_candidate = [&] (const hnsw_candidate &nc, bool is_live)
+	{
+	  if (beam_w_.size () < target_ef || nc.dist < beam_w_.top ().dist)
+	    {
+	      frontier_.push (nc);
+	      beam_w_.push (nc);
+	      if (beam_w_.size () > target_ef)
+		{
+		  beam_w_.pop ();
+		}
+	      if (is_live)
+		{
+		  ready_heap_.push (nc);
+		}
+	    }
+	  else if (strict_algo2)
+	    {
+	      overflow_frontier_.push_back (nc);
+	      if (is_live)
+		{
+		  overflow_ready_.push_back (nc);
+		}
+	    }
+	  else
+	    {
+	      frontier_.push (nc);
+	      if (is_live)
+		{
+		  ready_heap_.push (nc);
+		}
+	    }
+	};
 
 	/* Standard HNSW beam search (Algorithm 2) stopping when closest frontier node
 	 * is farther than the worst (farthest) node in the current ef-sized beam_w_ max-heap,
@@ -686,6 +844,71 @@ namespace cubvector
 
 	    hnsw_candidate cur = frontier_.top ();
 	    frontier_.pop ();
+
+	    /* Fast zero-lock CSR snapshot expansion path (0 mutexes, 0 hash lookups, 0 shared_ptr ops). */
+	    if (snap_raw != nullptr && cur.node_id >= 1 && static_cast<uint32_t> (cur.node_id) <= snap_n
+		&& (snap_clean || !snap_raw->is_l0_dirty (cur.node_id)))
+	      {
+		snap_hits_++;
+		const uint32_t beg = snap_offs[static_cast<size_t> (cur.node_id)];
+		const uint32_t end = snap_offs[static_cast<size_t> (cur.node_id) + 1u];
+
+		for (uint32_t j = beg; j < end; ++j)
+		  {
+		    const node_id_t nb_id = snap_nbs[j];
+		    if (visited_test_and_set (nb_id))
+		      {
+			continue;
+		      }
+		    visited_count_++;
+
+#if defined (__GNUC__) || defined (__clang__)
+		    if (j + 1u < end)
+		      {
+			const node_id_t next_id = snap_nbs[j + 1u];
+			if (next_id >= 1 && static_cast<uint32_t> (next_id) <= snap_n)
+			  {
+			    __builtin_prefetch (snap_raw->l0_vec_ptr (next_id), 0, 1);
+			  }
+		      }
+#endif
+
+		    if (nb_id >= 1 && static_cast<uint32_t> (nb_id) <= snap_n
+			&& (snap_clean || !snap_raw->is_l0_dirty (nb_id)))
+		      {
+			const float qmin = snap_int8 ? snap_qmins[static_cast<size_t> (nb_id)] : 0.0f;
+			const float qscale = snap_int8 ? snap_qscales[static_cast<size_t> (nb_id)] : 0.0f;
+			const float d = eval_dist_raw_to_query (snap_raw->l0_vec_ptr (nb_id), snap_vlen,
+								qmin, qscale);
+			snap_hits_++;
+			const hnsw_candidate nc { d, nb_id, snap_oids[static_cast<size_t> (nb_id)] };
+			const bool is_live = (snap_dels[static_cast<size_t> (nb_id)] == 0u);
+			push_candidate (nc, is_live);
+		      }
+		    else
+		      {
+			cached_node_ptr nb_l0 = load_node (thread_p, 0, nb_id, err);
+			if (err != NO_ERROR)
+			  {
+			    return err;
+			  }
+			if (nb_l0 == nullptr)
+			  {
+			    continue;
+			  }
+			const float d = eval_dist_to_query (*nb_l0);
+			const hnsw_candidate nc { d, nb_id, nb_l0->row_oid };
+			const bool is_live = !nb_l0->is_deleted;
+			push_candidate (nc, is_live);
+		      }
+
+		    if (visited_count_ >= max_scan_tuples_)
+		      {
+			break;
+		      }
+		  }
+		continue;
+	      }
 
 	    cached_node_ptr l0 = load_node (thread_p, 0, cur.node_id, err);
 	    if (err != NO_ERROR)
@@ -705,51 +928,34 @@ namespace cubvector
 		  }
 		visited_count_++;
 
-		cached_node_ptr nb_l0 = load_node (thread_p, 0, nb_id, err);
-		if (err != NO_ERROR)
+		if (snap_raw != nullptr && nb_id >= 1 && static_cast<uint32_t> (nb_id) <= snap_n
+		    && (snap_clean || !snap_raw->is_l0_dirty (nb_id)))
 		  {
-		    return err;
-		  }
-		if (nb_l0 == nullptr)
-		  {
-		    continue;
-		  }
-
-		float d = eval_dist_to_query (*nb_l0);
-		hnsw_candidate nc { d, nb_id, nb_l0->row_oid };
-		const bool is_live = (!nb_l0->is_deleted
-				      && (delta_ == nullptr || !delta_->is_deleted (idx_id, nb_id)));
-
-		if (beam_w_.size () < target_ef || d < beam_w_.top ().dist)
-		  {
-		    frontier_.push (nc);
-		    beam_w_.push (nc);
-		    if (beam_w_.size () > target_ef)
-		      {
-			beam_w_.pop ();
-		      }
-		    if (is_live)
-		      {
-			ready_heap_.push (nc);
-		      }
-		  }
-		else if (strict_algo2)
-		  {
-		    /* Fast O(1) append without heap sift-up; restored only if a 2nd pass is needed. */
-		    overflow_frontier_.push_back (nc);
-		    if (is_live)
-		      {
-			overflow_ready_.push_back (nc);
-		      }
+		    const float qmin = snap_int8 ? snap_qmins[static_cast<size_t> (nb_id)] : 0.0f;
+		    const float qscale = snap_int8 ? snap_qscales[static_cast<size_t> (nb_id)] : 0.0f;
+		    const float d = eval_dist_raw_to_query (snap_raw->l0_vec_ptr (nb_id), snap_vlen,
+							    qmin, qscale);
+		    snap_hits_++;
+		    const hnsw_candidate nc { d, nb_id, snap_oids[static_cast<size_t> (nb_id)] };
+		    const bool is_live = (snap_dels[static_cast<size_t> (nb_id)] == 0u);
+		    push_candidate (nc, is_live);
 		  }
 		else
 		  {
-		    /* Filtered iterative scan: keep directly in frontier & ready_heap. */
-		    frontier_.push (nc);
-		    if (is_live)
+		    cached_node_ptr nb_l0 = load_node (thread_p, 0, nb_id, err);
+		    if (err != NO_ERROR)
 		      {
-			ready_heap_.push (nc);
+			return err;
 		      }
+		    if (nb_l0 == nullptr)
+		      {
+			continue;
+		      }
+		    const float d = eval_dist_to_query (*nb_l0);
+		    const hnsw_candidate nc { d, nb_id, nb_l0->row_oid };
+		    const bool is_live = (!nb_l0->is_deleted
+					  && (!has_delta_ || !delta_->is_deleted (idx_id, nb_id)));
+		    push_candidate (nc, is_live);
 		  }
 
 		if (visited_count_ >= max_scan_tuples_)
@@ -1668,28 +1874,139 @@ namespace cubvector
 	  {
 	    cache->invalidate_index (meta.index_id);
 	    cache->put_meta (meta);
-	    /* Warm upper levels first, then level 0 up to cache_warm_limit_bytes to avoid thrashing. */
-	    size_t warmed_bytes = 0;
-	    const size_t limit = cache_warm_limit_bytes;
-	    for (const auto &rec : flat)
+
+	    /* Try installing a single contiguous CSR FlatGraphSnapshot when it fits inside
+	     * vector_cache_size (avoiding double-memory accounting and 64-shard map overhead).
+	     * Falls back seamlessly to sharded LRU warming if max_bytes == 0 or budget exceeded. */
+	    bool installed_snapshot = false;
+	    const size_t cache_max = cache->max_bytes ();
+	    const size_t eff_limit = (cache_warm_limit_bytes > 0 && cache_warm_limit_bytes < cache_max)
+				     ? cache_warm_limit_bytes : cache_max;
+
+	    if (cache_max > 0 && n > 0 && n <= 16000000u)
 	      {
-		if (rec.level > 0)
+		uint32_t payload_bytes = 0u;
+		size_t total_l0_edges = 0u;
+		size_t total_upper_edges = 0u;
+		size_t total_upper_nodes = 0u;
+		for (const auto &rec : flat)
 		  {
-		    cache->put_node (meta.index_id, rec);
-		    warmed_bytes += rec.neighbors.size () * sizeof (node_id_t) + 64u;
+		    if (rec.level == 0)
+		      {
+			if (payload_bytes == 0u && !rec.vec_bytes.empty ())
+			  {
+			    payload_bytes = static_cast<uint32_t> (rec.vec_bytes.size ());
+			  }
+			total_l0_edges += rec.neighbors.size ();
+		      }
+		    else
+		      {
+			total_upper_nodes++;
+			total_upper_edges += rec.neighbors.size ();
+		      }
+		  }
+
+		const uint32_t stride = (payload_bytes + 63u) & ~63u;
+		const bool is_int8_q = (meta.quantization == static_cast<uint8_t> (elem_type::INT8));
+		const size_t est_bytes = static_cast<size_t> (n) * static_cast<size_t> (stride ? stride : 64u)
+					 + (n + 2u) * sizeof (uint32_t)
+					 + total_l0_edges * sizeof (node_id_t)
+					 + (n + 1u) * (sizeof (vec_oid) + sizeof (uint8_t))
+					 + (is_int8_q ? (n + 1u) * 2u * sizeof (float) : 0u)
+					 + total_upper_edges * sizeof (node_id_t)
+					 + total_upper_nodes * 48u
+					 + ((n + 64u) / 64u) * sizeof (uint64_t);
+
+		if (payload_bytes > 0u && est_bytes <= eff_limit)
+		  {
+		    auto snap = std::make_shared<FlatGraphSnapshot> ();
+		    snap->index_id = meta.index_id;
+		    snap->num_nodes = static_cast<uint32_t> (n);
+		    snap->max_level = global_max_lv;
+		    snap->total_bytes = est_bytes;
+
+		    if (snap->allocate_vec_arena (snap->num_nodes, payload_bytes))
+		      {
+			snap->init_dirty_bitmap (snap->num_nodes);
+			snap->l0_nb_offsets.assign (n + 2u, 0u);
+			snap->l0_nb_arena.reserve (total_l0_edges);
+			snap->l0_row_oids.resize (n + 1u);
+			snap->l0_deleted.assign (n + 1u, 0u);
+			if (is_int8_q)
+			  {
+			    snap->l0_qmins.assign (n + 1u, 0.0f);
+			    snap->l0_qscales.assign (n + 1u, 0.0f);
+			  }
+			if (global_max_lv > 0)
+			  {
+			    snap->upper_levels.resize (static_cast<size_t> (global_max_lv));
+			  }
+
+			/* Populate Level 0 in sorted node_id order (1..n) */
+			for (const auto &rec : flat)
+			  {
+			    if (rec.level == 0 && rec.node_id >= 1
+				&& static_cast<size_t> (rec.node_id) <= n)
+			      {
+				const size_t id = static_cast<size_t> (rec.node_id);
+				if (rec.vec_bytes.size () >= payload_bytes)
+				  {
+				    std::memcpy (snap->vec_arena + (id - 1u) * snap->vec_stride,
+						 rec.vec_bytes.data (), payload_bytes);
+				  }
+				snap->l0_row_oids[id] = rec.row_oid;
+				snap->l0_deleted[id] = rec.is_deleted ? 1u : 0u;
+				if (is_int8_q)
+				  {
+				    snap->l0_qmins[id] = rec.q_min;
+				    snap->l0_qscales[id] = rec.q_scale;
+				  }
+				snap->l0_nb_offsets[id] = static_cast<uint32_t> (snap->l0_nb_arena.size ());
+				snap->l0_nb_arena.insert (snap->l0_nb_arena.end (),
+							  rec.neighbors.begin (), rec.neighbors.end ());
+				snap->l0_nb_offsets[id + 1u] = static_cast<uint32_t> (snap->l0_nb_arena.size ());
+			      }
+			    else if (rec.level >= 1 && rec.level <= global_max_lv)
+			      {
+				auto &ulv = snap->upper_levels[static_cast<size_t> (rec.level - 1)];
+				const uint32_t beg = static_cast<uint32_t> (ulv.nb_arena.size ());
+				ulv.nb_arena.insert (ulv.nb_arena.end (),
+						     rec.neighbors.begin (), rec.neighbors.end ());
+				const uint32_t end = static_cast<uint32_t> (ulv.nb_arena.size ());
+				ulv.node_slice.emplace (rec.node_id, std::make_pair (beg, end));
+			      }
+			  }
+
+			installed_snapshot = cache->put_snapshot (meta.index_id, std::move (snap));
+		      }
 		  }
 	      }
-	    for (const auto &rec : flat)
+
+	    if (!installed_snapshot)
 	      {
-		if (rec.level == 0)
+		/* Warm upper levels first, then level 0 up to cache_warm_limit_bytes to avoid thrashing. */
+		size_t warmed_bytes = 0;
+		const size_t limit = cache_warm_limit_bytes;
+		for (const auto &rec : flat)
 		  {
-		    size_t est = rec.approx_memory_bytes ();
-		    if (limit > 0 && warmed_bytes + est > limit)
+		    if (rec.level > 0)
 		      {
-			break;
+			cache->put_node (meta.index_id, rec);
+			warmed_bytes += rec.neighbors.size () * sizeof (node_id_t) + 64u;
 		      }
-		    cache->put_node (meta.index_id, rec);
-		    warmed_bytes += est;
+		  }
+		for (const auto &rec : flat)
+		  {
+		    if (rec.level == 0)
+		      {
+			size_t est = rec.approx_memory_bytes ();
+			if (limit > 0 && warmed_bytes + est > limit)
+			  {
+			    break;
+			  }
+			cache->put_node (meta.index_id, rec);
+			warmed_bytes += est;
+		      }
 		  }
 	      }
 	  }

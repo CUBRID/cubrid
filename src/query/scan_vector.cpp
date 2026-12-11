@@ -586,13 +586,17 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 
       auto runtime = std::make_unique<cubvector::VectorScanRuntime> ();
 
-      /* Compute tight oversample target so HNSW ef is not inflated unnecessarily. */
+      /* Compute tight oversample target so HNSW ef is not inflated unnecessarily.
+       * When the caller explicitly sets a low ef_search (< 40), honor it without inflating init_ef. */
+      const size_t int8_oversample = static_cast<size_t> (top_k + std::min<int> (std::max<int> (16, top_k / 4), 32));
       const size_t rerank_target = is_coarse_quant
 				   ? static_cast<size_t> (std::max<int> (top_k * 3,
 									 std::min<int> (ef_search * 2,
 											top_k * 4 + 64)))
 				   : is_int8
-				   ? static_cast<size_t> (top_k + std::min<int> (std::max<int> (16, top_k / 4), 32))
+				   ? ((ef_search < 40) ? std::min<size_t> (static_cast<size_t> (ef_search),
+									   int8_oversample)
+						       : int8_oversample)
 				   : static_cast<size_t> (top_k);
 
       const int init_ef = std::max<int> (ef_search, static_cast<int> (rerank_target));

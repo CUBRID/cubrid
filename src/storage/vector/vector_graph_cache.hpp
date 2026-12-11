@@ -67,6 +67,101 @@ namespace cubvector
 
   using cached_node_ptr = std::shared_ptr<const hnsw_node_record>;
 
+  /* Immutable contiguous CSR snapshot of a built HNSW index for lock-free O(1) traversal.
+   * Strictly a volatile read-through cache representation (WAL/IVectorIndexStore remains
+   * the durable source of truth). Post-build committed DML marks affected nodes in
+   * dirty_l0_bits / has_dirty_upper so readers seamlessly fall back to sharded cache/store. */
+  struct FlatGraphSnapshot
+  {
+    uint64_t index_id = 0;
+    uint32_t num_nodes = 0;     /* Dense node IDs 1 .. num_nodes */
+    int16_t max_level = 0;
+    uint32_t vec_bytes_len = 0; /* Encoded vector payload bytes per node */
+    uint32_t vec_stride = 0;    /* 64-byte aligned stride in vec_arena */
+    size_t total_bytes = 0;
+
+    /* 64-byte aligned contiguous Level-0 vector arena: node id -> vec_arena + (id - 1) * vec_stride. */
+    std::vector<uint8_t> vec_arena_storage;
+    uint8_t *vec_arena = nullptr;
+
+    /* Compact Level-0 CSR neighbor lists (index id in [1..num_nodes]). */
+    std::vector<uint32_t> l0_nb_offsets; /* size num_nodes + 2 */
+    std::vector<node_id_t> l0_nb_arena;
+
+    /* Compact Level-0 per-node metadata (index id in [1..num_nodes]). */
+    std::vector<vec_oid> l0_row_oids;    /* size num_nodes + 1 */
+    std::vector<uint8_t> l0_deleted;     /* size num_nodes + 1 */
+    std::vector<float> l0_qmins;         /* size num_nodes + 1 (INT8 only) */
+    std::vector<float> l0_qscales;       /* size num_nodes + 1 (INT8 only) */
+
+    /* Compact upper-level CSR slices (upper_levels[lv - 1] for lv >= 1). */
+    struct upper_level_data
+    {
+      std::unordered_map<node_id_t, std::pair<uint32_t, uint32_t>> node_slice;
+      std::vector<node_id_t> nb_arena;
+    };
+    std::vector<upper_level_data> upper_levels;
+
+    /* Atomic dirty tracking for post-build committed DML (put_node / evict_node). */
+    std::unique_ptr<std::atomic<uint64_t>[]> dirty_l0_bits;
+    size_t dirty_l0_words = 0;
+    std::atomic<bool> has_dirty_l0 {false};
+    std::atomic<bool> has_dirty_upper {false};
+
+    FlatGraphSnapshot () = default;
+    ~FlatGraphSnapshot () = default;
+    FlatGraphSnapshot (const FlatGraphSnapshot &) = delete;
+    FlatGraphSnapshot &operator= (const FlatGraphSnapshot &) = delete;
+
+    bool allocate_vec_arena (uint32_t count, uint32_t payload_bytes) noexcept;
+    void init_dirty_bitmap (uint32_t count);
+
+    inline bool is_l0_dirty (node_id_t id) const noexcept
+    {
+      if (!has_dirty_l0.load (std::memory_order_acquire))
+	{
+	  return false;
+	}
+      if (id < 1 || static_cast<uint32_t> (id) > num_nodes)
+	{
+	  return true;
+	}
+      const size_t idx = static_cast<size_t> (id);
+      const size_t w = idx >> 6;
+      if (w >= dirty_l0_words)
+	{
+	  return true;
+	}
+      return (dirty_l0_bits[w].load (std::memory_order_acquire) & (1ULL << (idx & 63u))) != 0ULL;
+    }
+
+    inline void mark_dirty (int16_t level, node_id_t id) noexcept
+    {
+      if (level > 0)
+	{
+	  has_dirty_upper.store (true, std::memory_order_release);
+	  return;
+	}
+      if (id >= 1 && static_cast<uint32_t> (id) <= num_nodes)
+	{
+	  const size_t idx = static_cast<size_t> (id);
+	  const size_t w = idx >> 6;
+	  if (w < dirty_l0_words)
+	    {
+	      dirty_l0_bits[w].fetch_or (1ULL << (idx & 63u), std::memory_order_release);
+	      has_dirty_l0.store (true, std::memory_order_release);
+	    }
+	}
+    }
+
+    inline const uint8_t *l0_vec_ptr (node_id_t id) const noexcept
+    {
+      return vec_arena + static_cast<size_t> (id - 1) * static_cast<size_t> (vec_stride);
+    }
+  };
+
+  using flat_snapshot_ptr = std::shared_ptr<const FlatGraphSnapshot>;
+
   /* Server-wide shared read-through cache for HNSW graph nodes & index metadata.
    * Level >= 1 nodes are pinned with priority; Level 0 nodes use per-shard LRU eviction. */
   class VectorGraphCache
@@ -91,6 +186,11 @@ namespace cubvector
     cached_node_ptr get_node (uint64_t index_id, int16_t level, node_id_t node_id) noexcept;
     void put_node (uint64_t index_id, const hnsw_node_record &node) noexcept;
     void evict_node (uint64_t index_id, int16_t level, node_id_t node_id) noexcept;
+
+    /* Contiguous CSR snapshot cache (returns nullptr when max_bytes == 0 or not installed). */
+    flat_snapshot_ptr get_snapshot (uint64_t index_id) const noexcept;
+    bool put_snapshot (uint64_t index_id, std::shared_ptr<FlatGraphSnapshot> snap) noexcept;
+    void add_hits (uint64_t index_id, uint64_t count) noexcept;
 
     /* Invalidate entire index (on DROP INDEX, DROP TABLE, or HA applylogdb replay). */
     void invalidate_index (uint64_t index_id) noexcept;
@@ -133,14 +233,17 @@ namespace cubvector
 
     size_t shard_index (const cache_node_key &k) const noexcept;
     void evict_if_needed_locked (size_t sidx, size_t shard_budget) noexcept;
+    void mark_snapshot_dirty_if_present (uint64_t index_id, int16_t level, node_id_t node_id) noexcept;
 
     std::atomic<size_t> max_bytes_;
     std::atomic<size_t> current_bytes_;
     mutable std::atomic<uint64_t> disabled_misses_;
+    std::atomic<size_t> snapshot_count_;
 
     mutable std::shared_mutex meta_mtx_;
     std::unordered_map<uint64_t, vector_index_meta> meta_map_;
     std::unordered_map<uint64_t, uint64_t> epoch_map_;
+    std::unordered_map<uint64_t, std::shared_ptr<FlatGraphSnapshot>> snapshot_map_;
 
     cache_shard shards_[NUM_SHARDS];
     shard_counters shard_stats_[NUM_SHARDS];
