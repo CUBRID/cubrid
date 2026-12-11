@@ -556,6 +556,9 @@ function get_options ()
       C ) compiler="$OPTARG" ;;
       z )
 	# accept both comma and space separated package names
+	if [ -z "${OPTARG//[, ]/}" ]; then
+	  show_usage; print_fatal "Option -z requires a package name"
+	fi
 	packages="$packages ${OPTARG//,/ }"
       ;;
       x ) support_xa="$OPTARG" ;;
