@@ -2849,8 +2849,8 @@ error:
 
 
 #if defined (SERVER_MODE) && defined (CCI_XA)
-  /* in the order of shutdown: before the vacuum master. The queue is still empty here (it is filled only after the
-   * last jump to this label), so the daemon has nothing to log yet */
+  /* before the vacuum master, as in xboot_shutdown_server (). The queue is still empty here (it is filled only after
+   * the last jump to this label), so the daemon has nothing to log yet */
   dblink_2pc_daemon_stop ();
 #endif /* SERVER_MODE && CCI_XA */
   vacuum_stop_workers (thread_p);
@@ -3168,12 +3168,12 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   logtb_set_to_system_tran_index (thread_p);
   log_abort_all_active_transaction (thread_p);
 #if defined (SERVER_MODE) && defined (CCI_XA)
-  /* the DBLink 2PC daemon deletes _db_global_tran rows and commits, so it must be done before the heap and the log
-   * are wound down below: before the bestspace maps and the unique statistics are written, and before the vacuum
-   * master stops.  Not earlier: stopping it frees the decision queue, and a client commit that enqueues after that
-   * fails (an assert in a debug build; the commit is not held up); on a normal shutdown the workers were stopped
-   * before this function (css_stop_all_workers ()), and log_abort_all_active_transaction () has waited for them.
-   * Decisions still queued are sent again from _db_global_tran at the next start */
+  /* a normal shutdown has stopped the DBLink 2PC daemon already, with the workers in css_init (); this call is for
+   * the paths that do not go through it (boot_shutdown_server_at_exit ()).  The daemon deletes _db_global_tran rows
+   * and commits, so it must be done before the heap and the log are wound down below: before the bestspace maps and
+   * the unique statistics are written, and before the vacuum master stops.  Stopping it frees the decision queue;
+   * a commit that enqueues after that fails (an assert in a debug build; the commit is not held up) and its
+   * decision is sent again from _db_global_tran at the next start */
   dblink_2pc_daemon_stop ();
 #endif /* SERVER_MODE && CCI_XA */
   vacuum_stop_workers (thread_p);

@@ -1534,8 +1534,8 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
 	    }
 
 	  // log appends produce blocks into the buffer under prior_lsa_mutex; free it under the same mutex, so a
-	  // late append meets a NULL buffer rather than a deleted one. Check again under the mutex for a block
-	  // produced since the loop above
+	  // late append meets a NULL buffer rather than a deleted one (it still loses its block: an assert in a debug
+	  // build). Check again under the mutex for a block produced since the loop above
           // *INDENT-OFF*
           std::unique_lock<std::mutex> ulock { log_Gl.prior_info.prior_lsa_mutex };
           // *INDENT-ON*
