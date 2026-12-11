@@ -1265,6 +1265,24 @@ heap_is_big_length (int length)
   return (length > heap_Maxslotted_reclength) ? true : false;
 }
 
+#if !defined (NDEBUG)
+/*
+ * heap_may_write_bigone () - whether an insert or update may write a record of this heap operation as REC_BIGONE
+ *   return: true/false
+ *   context(in): operation context
+ *
+ * Note: Only a system-class record, or one of a heap without a class (TDE keys), may be REC_BIGONE. A user-class row
+ *       is laid out by heap_attrinfo_transform_to_disk_internal, which rejects one that would need REC_BIGONE
+ *       (CBRD-27259). The heap layer itself does not check, so this catches a writer that skips that layout
+ *       (CBRD-27924). A delete is not checked: a record stored before the rule may grow into REC_BIGONE.
+ */
+static bool
+heap_may_write_bigone (const HEAP_OPERATION_CONTEXT * context)
+{
+  return OID_ISNULL (&context->class_oid) || oid_is_system_class (&context->class_oid);
+}
+#endif /* !NDEBUG */
+
 /*
  * xheap_get_maxslotted_reclength () -
  *   return: NO_ERROR
@@ -28978,6 +28996,8 @@ heap_insert_handle_multipage_record (THREAD_ENTRY * thread_p, HEAP_OPERATION_CON
       return NO_ERROR;
     }
 
+  assert (heap_may_write_bigone (context));
+
   /* insert overflow record */
   if (heap_ovf_insert (thread_p, &context->hfid, &context->ovf_oid, context->recdes_p) == NULL)
     {
@@ -30938,6 +30958,8 @@ heap_update_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, b
   /* Proceed with the update. the new record is prepared and for mvcc it should have the prev version lsa set */
   if (heap_is_big_length (context->recdes_p->length))
     {
+      assert (heap_may_write_bigone (context));
+
       /* overflow -> overflow update */
       is_old_home_updated = false;
 
@@ -31175,6 +31197,8 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
   /* determine what operations on home/forward pages are necessary and execute extra operations for each case */
   if (heap_is_big_length (context->recdes_p->length))
     {
+      assert (heap_may_write_bigone (context));
+
       /* insert new overflow record */
       if (heap_ovf_insert (thread_p, &context->hfid, &new_forward_oid, context->recdes_p) == NULL)
 	{
@@ -31486,6 +31510,8 @@ heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
 
   if (heap_is_big_length (context->recdes_p->length))
     {
+      assert (heap_may_write_bigone (context));
+
       /* fix header page */
       error_code = heap_fix_header_page (thread_p, context);
       if (error_code != NO_ERROR)
