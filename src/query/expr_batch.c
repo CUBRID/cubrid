@@ -290,6 +290,11 @@ struct eb_step
 /* an integer IN list this long or longer is searched by bisection (eb_load_in_list ()): below it the row's walk
  * over the list costs less than the search */
 #define EB_IN_SORTED_MIN 16
+/* the most values an IN leaf holds; an OR of equalities is collected up to as many (expr_pred_eq_list ()) */
+#define EB_IN_LIST_MAX 1024
+#if EXPR_EQ_LIST_MAX > EB_IN_LIST_MAX
+#error "an equality list longer than an IN leaf holds"
+#endif
 
 /* a raw filter term "column op constant"; the constant's source is in EB_LEAF_SRC */
 typedef struct eb_leaf EB_LEAF;
@@ -537,7 +542,8 @@ struct eb_build
 static int eb_elem_size (int etype);
 struct expr_raw_leaf_info;
 static int eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out);
-static int eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out);
+static int eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * const *values,
+			   int n_values, int *out);
 static inline int eb_leaf_side (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int vec, int col, int r,
 				int64_t * i, double *d);
 static int eb_grow (THREAD_ENTRY * thread_p, void **arr, int *cap, int n, size_t elem);
@@ -1330,7 +1336,7 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
     }
   if (info->k_set != NULL)
     {
-      return eb_add_in_leaf (b, info, out);
+      return eb_add_in_leaf (b, info, NULL, 0, out);
     }
   if (info->fast_type == DB_TYPE_VARCHAR || info->fast_type == DB_TYPE_CHAR)
     {
@@ -1564,10 +1570,67 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   return NO_ERROR;
 }
 
+/* whether a string comparison with the constant k ignores trailing spaces, as mr_cmpval_char () and
+ * mr_cmpval_string () decide: always between two fixed-length strings (a CHAR column and a CHAR literal), else by
+ * the system parameter */
+static unsigned char
+eb_str_ti_of (DB_TYPE k_type, const DB_VALUE * k)
+{
+  static const bool ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
+
+  return (ti || (k_type == DB_TYPE_CHAR && DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_CHAR)) ? 1 : 0;
+}
+
+/* whether eb_load_in_list () takes every value of an OR of equalities: the values are fixed for the execution
+ * (expr_raw_info_is_col_eq_const ()), so this is known at build.  A list it would refuse at the first chunk sends
+ * the whole scan to the row path (consts_why), where the OR's own disjuncts (eb_add_or_leaf ()) are each taken or
+ * left by themselves -- a mix of CHAR and VARCHAR constants each with its own trailing-space rule, a constant of
+ * another codeset or collation compared by the row path alone */
+static bool
+eb_eq_list_loadable (const EB_COL * col, int etype, DB_TYPE k_type, const DB_VALUE * const *values, int n)
+{
+  int i, ti = -1;
+
+  for (i = 0; i < n; i++)
+    {
+      const DB_VALUE *k = values[i];
+      DB_TYPE t;
+
+      if (k == NULL)
+	{
+	  return false;
+	}
+      if (DB_IS_NULL (k))
+	{
+	  continue;
+	}
+      t = DB_VALUE_DOMAIN_TYPE (k);
+      if (etype == EB_STR)
+	{
+	  if ((t != DB_TYPE_VARCHAR && t != DB_TYPE_CHAR) || db_get_string_codeset (k) != col->codeset
+	      || db_get_string_collation (k) != col->collation)
+	    {
+	      return false;
+	    }
+	  if (ti >= 0 && eb_str_ti_of (k_type, k) != ti)
+	    {
+	      return false;
+	    }
+	  ti = eb_str_ti_of (k_type, k);
+	}
+      else if (k_type == DB_TYPE_DATE ? (t != DB_TYPE_DATE)
+	       : (t != DB_TYPE_INTEGER && t != DB_TYPE_SHORT && t != DB_TYPE_BIGINT))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
 /* an IN leaf (expr_pred_term_in_info ()): the column, and the list's values for this execution; -1 when the term
  * stays with the row path */
 static int
-eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
+eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * const *values, int n_values, int *out)
 {
   EXPR_BATCH_PLAN *plan = b->plan;
   REGU_VARIABLE_LIST op;
@@ -1595,15 +1658,29 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
     {
       return NO_ERROR;
     }
-  if (info->k_set->type == TYPE_DBVAL)
+  if (values != NULL
+      && !eb_eq_list_loadable (&plan->cols[eb_col_of_vec (plan, vec)], etype, info->fast_type, values, n_values))
+    {
+      return NO_ERROR;
+    }
+  if (values != NULL)
+    {
+      /* "col = c1 OR ... OR col = cn" over one column -- what "col IN (c1, ..., cn)" arrives as when no index
+       * serves the column (expr_pred_eq_list ()): the constants themselves.  One leaf that looks the row's
+       * value up in the list, where the OR's disjuncts (eb_add_or_leaf ()) are each compared for every row and
+       * are taken only up to PRED_OR_RAW_MAX_DISJUNCTS of them */
+      n = n_values;
+    }
+  else if (info->k_set->type == TYPE_DBVAL)
     {
       n = set_size (db_get_set (&info->k_set->value.dbval));
     }
-  for (op = (info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL; op != NULL; op = op->next)
+  for (op = (values == NULL && info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL;
+       op != NULL; op = op->next)
     {
       n++;
     }
-  if (n <= 0 || n > 1024)
+  if (n <= 0 || n > EB_IN_LIST_MAX)
     {
       return NO_ERROR;
     }
@@ -1624,7 +1701,16 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
     {
       return ER_FAILED;
     }
-  if (info->k_set->type == TYPE_DBVAL)
+  if (values != NULL)
+    {
+      int e;
+
+      for (e = 0; e < n; e++)
+	{
+	  leaf->k_list[e] = values[e];
+	}
+    }
+  else if (info->k_set->type == TYPE_DBVAL)
     {
       /* a set literal: its elements peeked into the plan's arena, the set living as long as the plan */
       DB_COLLECTION *coll = db_get_set (&info->k_set->value.dbval);
@@ -1646,14 +1732,17 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
 	  leaf->k_list[e] = &elems[e];
 	}
     }
-  n = 0;
-  for (op = (info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL; op != NULL; op = op->next)
+  if (values == NULL)
     {
-      leaf->k_list[n++] = expr_raw_const_value (&op->value, b->in->vd);
-    }
-  if (info->k_set->type == TYPE_DBVAL)
-    {
-      n = set_size (db_get_set (&info->k_set->value.dbval));
+      n = 0;
+      for (op = (info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL; op != NULL; op = op->next)
+	{
+	  leaf->k_list[n++] = expr_raw_const_value (&op->value, b->in->vd);
+	}
+      if (info->k_set->type == TYPE_DBVAL)
+	{
+	  n = set_size (db_get_set (&info->k_set->value.dbval));
+	}
     }
   leaf->k_n = n;
   leaf->sub_start_v = info->sub_start;
@@ -1675,14 +1764,11 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   return NO_ERROR;
 }
 
-/* whether a string leaf's comparison ignores trailing spaces, as mr_cmpval_char () and mr_cmpval_string () decide:
- * always between two fixed-length strings (a CHAR column and a CHAR literal), else by the system parameter */
+/* whether a string leaf's comparison ignores trailing spaces (eb_str_ti_of ()) */
 static unsigned char
 eb_str_ti (const EB_LEAF * leaf, const DB_VALUE * k)
 {
-  static const bool ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
-
-  return (ti || (leaf->k_type == DB_TYPE_CHAR && DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_CHAR)) ? 1 : 0;
+  return eb_str_ti_of ((DB_TYPE) leaf->k_type, k);
 }
 
 /* The equality kernels of a string leaf ("=", "<>", IN): what the collation's comparison (QSTR_COMPARE ()) returns
@@ -2257,16 +2343,28 @@ eb_build_filter_interpreted (EB_BUILD * b)
       if (info[i].or_src != NULL)
 	{
 	  EXPR_RAW_LEAF_INFO sub[PRED_OR_RAW_MAX_LEAVES];
+	  EXPR_RAW_LEAF_INFO first;
+	  const DB_VALUE *eq_values[EXPR_EQ_LIST_MAX];	/* the constants of an OR of equalities */
 	  int len[PRED_OR_RAW_MAX_DISJUNCTS], nd;
 
-	  nd = expr_pred_or_raw_leaves (info[i].or_src, b->in->vd, sub, (int) DIM (sub), len, (int) DIM (len));
-	  if (nd < 0)
-	    {
-	      return eb_decline (b, "the data filter is interpreted");
-	    }
-	  if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+	  /* a list of values one column equals is an IN leaf, any other OR its disjuncts */
+	  leaf = -1;
+	  nd = expr_pred_eq_list (info[i].or_src, b->in->vd, &first, eq_values, EXPR_EQ_LIST_MAX);
+	  if (nd >= 2 && eb_add_in_leaf (b, &first, eq_values, nd, &leaf) != NO_ERROR)
 	    {
 	      return ER_FAILED;
+	    }
+	  if (leaf < 0)
+	    {
+	      nd = expr_pred_or_raw_leaves (info[i].or_src, b->in->vd, sub, (int) DIM (sub), len, (int) DIM (len));
+	      if (nd < 0)
+		{
+		  return eb_decline (b, "the data filter is interpreted");
+		}
+	      if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+		{
+		  return ER_FAILED;
+		}
 	    }
 	}
       else if (eb_add_raw_leaf (b, &info[i], &leaf) != NO_ERROR)
@@ -2324,13 +2422,25 @@ eb_build_filter (EB_BUILD * b)
       else
 	{
 	  EXPR_RAW_LEAF_INFO sub[PRED_OR_RAW_MAX_LEAVES];
+	  EXPR_RAW_LEAF_INFO first;
+	  const DB_VALUE *eq_values[EXPR_EQ_LIST_MAX];	/* the constants of an OR of equalities */
 	  int len[PRED_OR_RAW_MAX_DISJUNCTS], nd;
 
-	  nd = expr_scan_pred_kid_or_leaves (b->in->scan_pred_compiled, i, b->in->vd, sub, (int) DIM (sub), len,
-					     (int) DIM (len));
-	  if (nd > 0 && eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+	  /* a list of values one column equals is an IN leaf, any other OR its disjuncts */
+	  nd = expr_scan_pred_kid_eq_list (b->in->scan_pred_compiled, i, b->in->vd, &first, eq_values,
+					   EXPR_EQ_LIST_MAX);
+	  if (nd >= 2 && eb_add_in_leaf (b, &first, eq_values, nd, &leaf) != NO_ERROR)
 	    {
 	      return ER_FAILED;
+	    }
+	  if (leaf < 0)
+	    {
+	      nd = expr_scan_pred_kid_or_leaves (b->in->scan_pred_compiled, i, b->in->vd, sub, (int) DIM (sub), len,
+						 (int) DIM (len));
+	      if (nd > 0 && eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+		{
+		  return ER_FAILED;
+		}
 	    }
 	}
       plan->kid_leaf[i] = (leaf >= 0) ? leaf : -1;
