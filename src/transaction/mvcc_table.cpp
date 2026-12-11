@@ -531,10 +531,11 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
   size_t next_index;
   mvcc_trans_status &next_status = next_trans_status_start (next_version, next_index);
 
-  // todo - until we activate count optimization (if ever), should we move this outside mutex?
-  if (committed && logtb_tran_update_all_global_unique_stats (thread_get_thread_entry_info ()) != NO_ERROR)
+  // the global unique statistics change inside the mutex, before the commit is published, so no snapshot sees the
+  // commit without its statistics; logtb_complete_mvcc locked their entries before and logs them after
+  if (committed)
     {
-      assert (false);
+      logtb_tran_apply_locked_global_unique_stats (thread_get_thread_entry_info (), tran_index);
     }
 
   // update current trans status
@@ -610,7 +611,7 @@ mvcctable::complete_sub_mvcc (MVCCID mvccid)
   // update current trans status
   m_current_trans_status.m_active_mvccs.set_inactive_mvccid (mvccid);
   m_current_trans_status.m_last_completed_mvccid = mvccid;
-  m_current_trans_status.m_last_completed_mvccid = mvcc_trans_status::SUBTRAN;
+  m_current_trans_status.m_event_type = mvcc_trans_status::SUBTRAN;
 
   // finish next trans status
   next_tran_status_finish (next_status, next_index);

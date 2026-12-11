@@ -399,6 +399,11 @@ struct log_tran_btid_unique_stats
 
   LOG_UNIQUE_STATS tran_stats;	/* statistics accumulated during entire transaction */
   LOG_UNIQUE_STATS global_stats;	/* statistics loaded from index */
+
+  /* set at commit from logtb_tran_lock_global_unique_stats to logtb_tran_log_locked_global_unique_stats: the global
+   * entry whose mutex this transaction holds */
+  struct global_unique_stats *locked_global_stats;
+  struct log_tran_btid_unique_stats *lock_next;	/* next index in BTID order to lock at commit */
 };
 
 enum count_optim_state
@@ -461,6 +466,7 @@ struct log_tran_update_stats
   LOG_TRAN_BTID_UNIQUE_STATS_CHUNK *stats_current_chunk;	/* address of current chunk from which new elements are
 								 * assigned */
   MHT_TABLE *unique_stats_hash;	/* hash of unique statistics for indexes used during transaction. */
+  LOG_TRAN_BTID_UNIQUE_STATS *lock_list;	/* at commit: the indexes whose statistics change, in BTID order */
 };
 
 typedef struct log_rcv_tdes LOG_RCV_TDES;
@@ -1330,14 +1336,14 @@ extern int logtb_get_global_unique_stats (THREAD_ENTRY * thread_p, BTID * btid, 
 extern int logtb_rv_update_global_unique_stats_by_abs (THREAD_ENTRY * thread_p, BTID * btid, long long num_oids,
 						       long long num_nulls, long long num_keys);
 extern int logtb_update_global_unique_stats_by_delta (THREAD_ENTRY * thread_p, BTID * btid, long long oid_delta,
-						      long long null_delta, long long key_delta, bool log);
+						      long long null_delta, long long key_delta);
 extern int logtb_delete_global_unique_stats (THREAD_ENTRY * thread_p, BTID * btid);
 extern int logtb_reflect_global_unique_stats_to_btree (THREAD_ENTRY * thread_p);
-extern int logtb_tran_update_all_global_unique_stats (THREAD_ENTRY * thread_p);
 extern int logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 extern int logtb_rv_2pc_restore_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const char *data, int length);
 extern void logtb_rv_2pc_skip_applied_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BTID * btid);
 extern void logtb_rv_2pc_clear_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+extern void logtb_tran_apply_locked_global_unique_stats (THREAD_ENTRY * thread_p, int tran_index);
 
 extern void log_set_ha_promotion_time (THREAD_ENTRY * thread_p, INT64 ha_promotion_time);
 extern void log_set_db_restore_time (THREAD_ENTRY * thread_p, INT64 db_restore_time);
