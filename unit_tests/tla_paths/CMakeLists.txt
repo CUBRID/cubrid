@@ -563,25 +563,34 @@ endforeach()
 add_executable(test_master_adopt_paths test_master_adopt_paths.cpp)
 target_link_libraries(test_master_adopt_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
 target_compile_definitions(test_master_adopt_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
-target_include_directories(test_master_adopt_paths PRIVATE ${TEST_INCLUDES})
+target_include_directories(test_master_adopt_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
 
 tla_path_items(test_master_adopt_paths CBRD-27430-remote MasterAdopt)
 # RemoteChannel: what the first frame of a remote channel may do, the same binary with the tool's session made first
 tla_path_items(test_master_adopt_paths CBRD-27430-remote RemoteChannel)
+# RemoteAdmit: which connection becomes a session and which utility request it may run; the same binary, on users the
+# fixture makes (of the DBA group with and without a password, and outside it) and a table an unload finds
+tla_path_items(test_master_adopt_paths CBRD-27430-remote RemoteAdmit)
 
 add_test(NAME tla_remote_setup_db
   COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "PATH=$ENV{PATH}"
     bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" remotepathsdb)
-set_tests_properties(tla_remote_setup_db PROPERTIES FIXTURES_SETUP REMOTE_PATHS_DB
+set_tests_properties(tla_remote_setup_db PROPERTIES FIXTURES_SETUP REMOTE_PATHS_DB_BASE
+  TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
+add_test(NAME tla_remote_users
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "PATH=$ENV{PATH}"
+    csql -S -u dba -c "CREATE USER r705dba PASSWORD 'r705pw' GROUPS dba; CREATE USER r705dban GROUPS dba; CREATE USER r705pub PASSWORD 'r705pw'; CREATE TABLE r705t (a INT); INSERT INTO r705t VALUES (705)"
+    remotepathsdb)
+set_tests_properties(tla_remote_users PROPERTIES FIXTURES_SETUP REMOTE_PATHS_DB FIXTURES_REQUIRED REMOTE_PATHS_DB_BASE
   TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
 add_test(NAME tla_remote_cleanup_db
   COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "PATH=$ENV{PATH}"
     bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" remotepathsdb)
-set_tests_properties(tla_remote_cleanup_db PROPERTIES FIXTURES_CLEANUP REMOTE_PATHS_DB
+set_tests_properties(tla_remote_cleanup_db PROPERTIES FIXTURES_CLEANUP REMOTE_PATHS_DB_BASE
   TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
 get_property(remote_tests DIRECTORY PROPERTY TESTS)
 foreach(remote_test IN LISTS remote_tests)
-  if(remote_test MATCHES "^tla_(MasterAdopt|RemoteChannel)")
+  if(remote_test MATCHES "^tla_(MasterAdopt|RemoteChannel|RemoteAdmit)")
     set_property(TEST ${remote_test} APPEND PROPERTY ENVIRONMENT
       "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "REMOTE_PATHS_DB=remotepathsdb")
     set_tests_properties(${remote_test} PROPERTIES FIXTURES_REQUIRED REMOTE_PATHS_DB

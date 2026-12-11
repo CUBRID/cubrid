@@ -1455,7 +1455,8 @@ namespace cubconn
 
       /* the admission of boot_check_client_admission () goes by the peer's address, which the session's
        * socketless conn entry does not have */
-      const bool peer_near = !ch.remote || css_peer_is_this_host (ch.fd) || css_is_ha_node_address (ch.fd);
+      const bool peer_near = UNIT_TEST_CHOICE ("adopt.peer_near", &ch,
+					       !ch.remote || css_peer_is_this_host (ch.fd) || css_is_ha_node_address (ch.fd));
       struct sockaddr_in peer;
       socklen_t peer_len = sizeof (peer);
       std::memset (&peer, 0, sizeof (peer));

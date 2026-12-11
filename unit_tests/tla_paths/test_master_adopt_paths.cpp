@@ -68,14 +68,23 @@
 
 #include "gtest/gtest.h"
 
+// the CAS wire of a tool's session, last (cubrid-unit-test P29)
+#undef FREE
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wredundant-decls"
+#include "cas_protocol.h"
+#pragma GCC diagnostic pop
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -1142,6 +1151,385 @@ namespace
       std::string m_ch1;
       std::string m_outcome;
   };
+
+  /*
+   * RemoteAdmit: which connection cub_master hands over becomes a session, and which utility request it may run. The
+   * path's first state holds the inputs: the client type (csql, an admin tool, the log receiver), where the connection
+   * comes from (this host or an HA node: near; another host), whether the password is the declared user's, the mark
+   * "DBA on the word of my OS user", whether the user is of the DBA group, whether the type writes on a standby, and
+   * the request (DBA-only on develop: lockdb; on files its tool names: unloaddb; neither: tranlist). The address
+   * class is the answer to the choice adopt.peer_near; the users are the fixture's. Decide is the connection: its
+   * DIRECT_CONNECT, the session's login, the reply the tool reads. Request is one utility request and its reply; the
+   * test answers the file operations a session of another host asks its tool for (#693) and counts them.
+   */
+  class remote_admit_driver
+  {
+    public:
+      explicit remote_admit_driver (const model_path::path &p)
+	: m_path (p)
+	, m_k (new model_path::actor ("k"))
+      {
+	int pair[2];
+	const char *databases = getenv ("CUBRID_DATABASES");
+
+	m_k->post ([this] { m_k_entry = claim_server_entry (); });
+	m_ok = cubconn::adoption::start (database ()) == NO_ERROR;
+	m_listen = loopback_listener (m_port);
+	m_ok = m_ok && m_listen >= 0 && socketpair (AF_UNIX, SOCK_STREAM, 0, pair) == 0;
+	m_link_master = pair[0];
+	m_link_server = pair[1];
+	m_out_dir = std::string (databases != nullptr ? databases : ".") + "/" + database () + "_unload";
+	(void) mkdir (m_out_dir.c_str (), 0700);
+	remove_outputs ();
+      }
+
+      ~remote_admit_driver ()
+      {
+	model_path::scheduler::instance ().uninstall ();
+	for (int *fd : { &m_tool, &m_master, &m_link_master, &m_link_server, &m_listen })
+	  {
+	    if (*fd >= 0)
+	      {
+		close (*fd);
+		*fd = -1;
+	      }
+	  }
+	m_k.reset ();
+	cubconn::adoption::stop ();
+	remove_outputs ();
+	(void) rmdir (m_out_dir.c_str ());
+	if (m_k_entry != nullptr)
+	  {
+	    m_k_entry->tran_index = NULL_TRAN_INDEX;
+	    m_k_entry->m_status = cubthread::entry::status::TS_DEAD;
+	  }
+      }
+
+      std::size_t follow (std::string &why)
+      {
+	std::size_t i;
+	if (!m_ok)
+	  {
+	    why = " the adoption manager could not be set up";
+	    return 0;
+	  }
+	const std::map<std::string, std::string> &in = m_path.steps[0].state;
+	for (i = 1; i < m_path.steps.size (); i++)
+	  {
+	    if (getenv ("MODEL_PATH_TRACE") != NULL)
+	      {
+		std::cerr << "step " << m_path.steps[i].n << " " << m_path.steps[i].action << std::endl;
+	      }
+	    const std::string &action = m_path.steps[i].action;
+	    const std::map<std::string, std::string> &to = m_path.steps[i].state;
+	    if (action == "Decide")
+	      {
+		const std::string outcome = decide (in, why);
+		if (outcome != to.at ("outcome"))
+		  {
+		    why += " the connection ended as " + outcome + " in the code, " + to.at ("outcome") + " in the model";
+		    return i;
+		  }
+	      }
+	    else if (action == "Request")
+	      {
+		std::string opens;
+		const std::string req = request (in, opens, why);
+		if (req != to.at ("req") || opens != to.at ("opens"))
+		  {
+		    why += " the request ended as " + req + " with the files opened by " + opens + " in the code, "
+			   + to.at ("req") + " by " + to.at ("opens") + " in the model";
+		    return i;
+		  }
+	      }
+	    else
+	      {
+		why = " no driver step for action " + action;
+		return i;
+	      }
+	  }
+	return i;
+      }
+
+      bool invariants_hold (std::string &)
+      {
+	return true;
+      }
+
+    private:
+      static bool yes (const std::map<std::string, std::string> &in, const char *name)
+      {
+	return in.at (name) == "TRUE";
+      }
+
+      static void put_be32 (std::string &out, int v)
+      {
+	const uint32_t n = htonl ((uint32_t) v);
+	out.append ((const char *) &n, 4);
+      }
+
+      static int get_be32 (const std::string &in, std::size_t at)
+      {
+	uint32_t n;
+	memcpy (&n, in.data () + at, 4);
+	return (int) ntohl (n);
+      }
+
+      static std::string field (const std::string &text, std::size_t size)
+      {
+	std::string out (size, '\0');
+	memcpy (&out[0], text.data (), std::min (text.size (), size));
+	return out;
+      }
+
+      bool say (const std::string &bytes)
+      {
+	return send (m_tool, bytes.data (), bytes.size (), MSG_NOSIGNAL) == (ssize_t) bytes.size ();
+      }
+
+      std::string take (std::size_t size)
+      {
+	std::string bytes (size, '\0');
+	return recv (m_tool, &bytes[0], size, MSG_WAITALL) == (ssize_t) size ? bytes : std::string ();
+      }
+
+      void remove_outputs ()
+      {
+	for (const char *suffix : { "_schema", "_objects", "_indexes", "_trigger", "_info", "_serial" })
+	  {
+	    (void) unlink ((m_out_dir + "/r705" + suffix).c_str ());
+	  }
+      }
+
+      bool outputs_exist () const
+      {
+	return access ((m_out_dir + "/r705_schema").c_str (), F_OK) == 0;
+      }
+
+      static std::string code_name (int code)
+      {
+	return code == ER_AU_INVALID_PASSWORD ? "ER_AU_INVALID_PASSWORD" : code == ER_INACCESSIBLE_IP ? "ER_INACCESSIBLE_IP"
+	       : code == ER_AU_DBA_ONLY ? "ER_AU_DBA_ONLY" : "error " + std::to_string (code);
+      }
+
+      // the connection and its login: "session" or the error the tool reads
+      std::string decide (const std::map<std::string, std::string> &in, std::string &why)
+      {
+	const std::string ctype = in.at ("ctype");
+	const bool near = in.at ("addr") != "other";
+	const bool trust = yes (in, "trust");
+	const int client_type = ctype == "csql" ? DB_CLIENT_TYPE_CSQL : ctype == "copier" ? DB_CLIENT_TYPE_LOG_COPIER
+				: yes (in, "wos") ? DB_CLIENT_TYPE_ADMIN_COMPACTDB_WOS : DB_CLIENT_TYPE_ADMIN_UTILITY;
+	// the user: of the DBA group with a password, without one (the mark on a right empty password), or outside it
+	m_user = !yes (in, "dba") ? "r705pub" : (trust && yes (in, "pw")) ? "r705dban" : "r705dba";
+	const std::string password = trust ? "" : yes (in, "pw") ? "r705pw" : "r705no";
+	m_utility = yes (in, "reqFiles") ? "unloaddb" : yes (in, "reqDba") ? "lockdb" : "tranlist";
+
+	model_path::scheduler::instance ().set_choice ([near] (const std::string &choice, const void *, bool computed)
+	{
+	  return choice == "adopt.peer_near" ? near : computed;
+	});
+	if (!connect_tool (m_listen, m_port, m_tool, m_master)
+	    || !css_transfer_fd (m_link_master, m_master, 1, SERVER_START_FOLD_CLIENT, client_type)
+	    || m_k->post ([this] { m_fd = receive_and_adopt (m_link_server, -1, false); }) != model_path::scheduler::IDLE
+	    || m_fd < 0)
+	  {
+	    why = " the connection was not adopted";
+	    return "none";
+	  }
+	struct timeval limit = { 20, 0 };
+	(void) setsockopt (m_tool, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof (limit));
+
+	std::string header (10, '\0');
+	memcpy (&header[0], "CUBRK", 5);
+	header[5] = 1;	// CAS_CLIENT_CCI
+	header[6] = (char) (0x40 | 13);	// CAS_PROTO_INDICATOR | the protocol
+	header[7] = (char) (0x80 | 0x40);	// BROKER_RENEWED_ERROR_CODE | BROKER_SUPPORT_HOLDABLE_RESULT
+	header[8] = trust ? 2 : 0;	// UTIL_CONNECT_TRUST_OS_USER
+	const std::string url = client_type == DB_CLIENT_TYPE_CSQL || ctype == "copier" ? "thin_csql" : "thin_util:" + m_utility;
+	const std::string body = std::string (1, (char) client_type) + std::string (3, '\0') + header + field (database (), 32)
+				 + field (m_user, 32) + field (password, 32) + field (url, 512) + std::string (20, '\0');
+	if (!send_frame (m_tool, cubconn::adoption::msg_op::DIRECT_CONNECT, body.data (), body.size ()))
+	  {
+	    why = " the tool could not send its first frame";
+	    return "none";
+	  }
+
+	cubconn::adoption::msg_header frame;
+	const std::string head = take (sizeof (frame));
+	if (head.empty ())
+	  {
+	    return "closed";
+	  }
+	memcpy (&frame, head.data (), sizeof (frame));
+	if ((cubconn::adoption::msg_op) frame.op == cubconn::adoption::msg_op::HANDOFF_REJECT)
+	  {
+	    const std::string value = take (frame.length);
+	    const int reason = value.size () >= 4 ? *(const int32_t *) value.data () : 0;
+	    return reason == (int) cubconn::adoption::reject_reason::INACCESSIBLE_IP ? "ER_INACCESSIBLE_IP"
+		   : "refused " + std::to_string (reason);
+	  }
+	// DIRECT_ACCEPT, then the session's connect reply: a length, the CAS info, then an error frame or the session
+	const std::string length = take (4);
+	const std::string reply = length.empty () ? std::string () : take (4 + get_be32 (length, 0));
+	if (reply.size () < 8)
+	  {
+	    return "closed";
+	  }
+	if (get_be32 (reply, 4) < 0)
+	  {
+	    return code_name (reply.size () >= 12 ? get_be32 (reply, 8) : 0);
+	  }
+	m_session = true;
+	return "session";
+      }
+
+      // one utility request: "run", "ER_AU_DBA_ONLY", "not_supported"; opens: who opened the files its tool names
+      std::string request (const std::map<std::string, std::string> &in, std::string &opens, std::string &why)
+      {
+	auto arg_int = [] (std::string &out, int v)
+	{
+	  put_be32 (out, 4);
+	  put_be32 (out, v);
+	};
+	auto arg_str = [] (std::string &out, const std::string &text)
+	{
+	  put_be32 (out, (int) text.size () + 1);
+	  out += text;
+	  out.push_back ('\0');
+	};
+	std::string body (1, (char) CAS_FC_CSQL_REQUEST);
+	arg_int (body, CAS_CSQL_SUB_UTILITY);
+	arg_str (body, m_utility);
+	if (m_utility == "unloaddb")
+	  {
+	    // the schema of the whole database as a member of the DBA group, into the test's directory (unloaddb_thin:
+	    // UNLD_REQ_SCHEMA_ONLY | UNLD_REQ_AS_DBA | UNLD_REQ_HAS_OUTPUT_PATH)
+	    const int ints[CAS_CSQL_UTILITY_INT_ARGS] = { 0x0008 | 0x0200 | 0x1000, 0, 100, 1024, 100, -1, 0 | (1 << 8), 0 };
+	    for (int v : ints)
+	      {
+		arg_int (body, v);
+	      }
+	    arg_str (body, database ());
+	    arg_str (body, "\n" + m_out_dir + "\nr705\n" + m_user + "\nunloaddb\n\n");
+	    arg_str (body, "18\n" + m_out_dir);
+	  }
+	else
+	  {
+	    for (int k = 0; k < CAS_CSQL_UTILITY_INT_ARGS; k++)
+	      {
+		arg_int (body, 0);
+	      }
+	    for (int k = 0; k < CAS_CSQL_UTILITY_STR_ARGS; k++)
+	      {
+		arg_str (body, k == 0 ? database () : "");
+	      }
+	  }
+	std::string frame;
+	put_be32 (frame, (int) body.size ());
+	frame += std::string (4, '\0');
+	if (!say (frame + body))
+	  {
+	    why = " the request could not be sent";
+	    return "none";
+	  }
+
+	int file_ops = 0, status = 0;
+	std::string text;
+	for (bool more = true; more;)
+	  {
+	    const std::string length = take (4);
+	    const std::string reply = length.empty () ? std::string () : take (4 + get_be32 (length, 0));
+	    if (reply.size () < 4 + 9)
+	      {
+		why = " the reply ended early";
+		return "closed";
+	      }
+	    if (get_be32 (reply, 4) < 0)
+	      {
+		return code_name (reply.size () >= 12 ? get_be32 (reply, 8) : 0);
+	      }
+	    status = get_be32 (reply, 8);
+	    more = false;
+	    for (std::size_t pos = 4 + 9; pos < reply.size ();)
+	      {
+		const int tag = (unsigned char) reply[pos++];
+		if (tag == CAS_CSQL_CHUNK_END)
+		  {
+		    break;
+		  }
+		if (tag == CAS_CSQL_CHUNK_MORE)
+		  {
+		    more = true;
+		    break;
+		  }
+		const int clen = get_be32 (reply, pos);
+		pos += 4;
+		if (tag == CAS_CSQL_CHUNK_FILE)
+		  {
+		    const int op = get_be32 (reply, pos);
+		    const int arg1 = get_be32 (reply, pos + 8);
+		    int result = 0;
+		    std::string answer;
+		    file_ops++;
+		    if (op == CAS_CSQL_FILE_OPEN)
+		      {
+			result = file_ops;
+			answer = std::string (8, '\0');
+		      }
+		    else if (op == CAS_CSQL_FILE_WRITE)
+		      {
+			result = clen - CAS_CSQL_FILE_HEAD_SIZE;
+		      }
+		    else if (op == CAS_CSQL_FILE_ACCESS)
+		      {
+			result = -ENOENT;
+		      }
+		    (void) arg1;
+		    std::string out;
+		    put_be32 (out, 4 + (int) answer.size ());
+		    out += std::string (4, '\xff');
+		    put_be32 (out, result);
+		    if (!say (out + answer))
+		      {
+			why = " a file operation could not be answered";
+			return "closed";
+		      }
+		  }
+		else if (tag == CAS_CSQL_CHUNK_OUT || tag == CAS_CSQL_CHUNK_ERR || tag == CAS_CSQL_CHUNK_STDOUT)
+		  {
+		    text.append (reply, pos, clen);
+		  }
+		pos += clen;
+	      }
+	  }
+	opens = file_ops > 0 ? "tool" : (m_utility == "unloaddb" && outputs_exist ()) ? "server" : "none";
+	(void) in;
+	if (text.find ("another host") != std::string::npos || text.find ("not supported") != std::string::npos)
+	  {
+	    return "not_supported";
+	  }
+	if (text.find ("DBA") != std::string::npos && status != 0)
+	  {
+	    return "ER_AU_DBA_ONLY";
+	  }
+	if (status != 0)
+	  {
+	    why = " the utility ended with status " + std::to_string (status) + ": " + text.substr (0, 200);
+	    return "failed";
+	  }
+	return "run";
+      }
+
+      const model_path::path &m_path;
+      std::unique_ptr<model_path::actor> m_k;
+      THREAD_ENTRY *m_k_entry = nullptr;
+      bool m_ok = false;
+      int m_listen = -1, m_port = 0, m_link_master = -1, m_link_server = -1;
+      int m_tool = -1, m_master = -1, m_fd = -1;
+      bool m_session = false;
+      std::string m_user, m_utility, m_out_dir;
+  };
 }
 
 TEST (MasterAdoptPath, Follow)
@@ -1158,7 +1546,13 @@ TEST (MasterAdoptPath, Follow)
   bool holds;
   {
     std::string inv;
-    if (p.cfg.compare (0, 13, "RemoteChannel") == 0)
+    if (p.cfg.compare (0, 11, "RemoteAdmit") == 0)
+      {
+	remote_admit_driver d (p);
+	followed = d.follow (why);
+	holds = d.invariants_hold (inv);
+      }
+    else if (p.cfg.compare (0, 13, "RemoteChannel") == 0)
       {
 	remote_channel_driver d (p);
 	followed = d.follow (why);
