@@ -103,8 +103,10 @@ int xs_channel_send_and_receive (cubthread::entry *thread_p, css_conn_entry *con
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
 	  error = ER_FAILED;
 	}
-      else if (logtb_is_interrupted (thread_p, false, &continue_checking))
+      else if (logtb_is_interrupted (thread_p, false, &continue_checking) || buffer.ptr == NULL)
 	{
+	  /* no reply also when the wait was interrupted just as the reply came: the wait gives it up, and another
+	   * thread of the transaction (its leader, the other workers) may have cleared the interrupt meanwhile */
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	  error = ER_FAILED;
 	}

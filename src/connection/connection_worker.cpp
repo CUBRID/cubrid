@@ -2157,8 +2157,12 @@ respond:
       {
 	thread_lock_entry (waiter_thread);
 
+	/* THREAD_RESUME_DUE_TO_INTERRUPT: an interrupt woke the waiter, which has not taken its entry off the queue yet
+	 * (css_return_queued_data_timeout ()). It frees the packet when it finds the entry gone. A parallel worker
+	 * that waits for a helper connection meets this when its query is interrupted, as the helper keeps replying. */
 	assert (waiter_thread->resume_status == THREAD_CSS_QUEUE_SUSPENDED
-		|| waiter_thread->resume_status == THREAD_CSECT_WRITER_SUSPENDED);
+		|| waiter_thread->resume_status == THREAD_CSECT_WRITER_SUSPENDED
+		|| waiter_thread->resume_status == THREAD_RESUME_DUE_TO_INTERRUPT);
 	assert (waiter_thread->next_wait_thrd == NULL);
 
 	/* When the resume_status is THREAD_CSS_QUEUE_SUSPENDED, it means the data waiting thread is still waiting on the
