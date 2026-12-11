@@ -29966,6 +29966,15 @@ heap_delete_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
       return ER_FAILED;
     }
 
+  if (context->do_supplemental_log)
+    {
+      int capture_error = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &forward_recdes);
+      if (capture_error != NO_ERROR)
+	{
+	  return capture_error;
+	}
+    }
+
   HEAP_PERF_TRACK_PREPARE (thread_p, context);
 
   if (is_mvcc_op)
@@ -30477,6 +30486,16 @@ heap_delete_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
 	{
 	  assert (false);
 	  return ER_FAILED;
+	}
+    }
+
+  /* a REC_ASSIGN_ADDRESS slot holds no record yet, only whatever bytes the page had there */
+  if (context->do_supplemental_log && context->home_recdes.type == REC_HOME)
+    {
+      int capture_error = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &context->home_recdes);
+      if (capture_error != NO_ERROR)
+	{
+	  return capture_error;
 	}
     }
 
@@ -31222,6 +31241,15 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
    * SA_MODE, for an MVCC-disabled class, or for an in-place update) reclaims them when its unit commits. An MVCC
    * update keeps them for concurrent readers of the old version and hands them to vacuum after its commit (A',
    * ADR-0008). Either intent is a postpone, so a rollback of the update keeps them. */
+  if (context->do_supplemental_log)
+    {
+      rc = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &forward_recdes);
+      if (rc != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit;
+	}
+    }
   if (forward_recdes.type == REC_NEWHOME && heap_recdes_contains_oos (&forward_recdes))
     {
       rc = (is_mvcc_op
@@ -31767,6 +31795,16 @@ heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
    * SA_MODE, for an MVCC-disabled class, or for an in-place update) reclaims them when its unit commits; an MVCC
    * update keeps them for concurrent readers of the old version and hands them to vacuum after its commit (A',
    * ADR-0008). Either intent is a postpone, so a rollback of the update keeps them. */
+  /* a REC_ASSIGN_ADDRESS slot holds no record yet, only whatever bytes the page had there */
+  if (context->do_supplemental_log && context->home_recdes.type == REC_HOME)
+    {
+      error_code = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &context->home_recdes);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit;
+	}
+    }
   if (context->home_recdes.type == REC_HOME && heap_recdes_contains_oos (&context->home_recdes))
     {
       error_code = (is_mvcc_op
@@ -32238,6 +32276,19 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
   if (context->do_supplemental_log && !LSA_ISNULL (&context->supp_redo_lsa)
       && context->recdes_p->type != REC_ASSIGN_ADDRESS)
     {
+      /* For REC_BIGONE, recdes_p is the record that points at the overflow pages, not the row: its bytes must not be
+       * read for OOS stubs. A row that needs overflow pages has no OOS value (ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE). */
+      if (context->recdes_p->type != REC_BIGONE)
+	{
+	  rc =
+	    heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->res_oid,
+						 context->recdes_p, false);
+	  if (rc != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      goto error;
+	    }
+	}
       (void) log_append_supplemental_lsa (thread_p,
 					  thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_INSERT :
 					  LOG_SUPPLEMENT_INSERT, &context->class_oid, NULL, &context->supp_redo_lsa);
@@ -32284,6 +32335,7 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   bool is_mvcc_op;
   int rc = NO_ERROR;
   PERF_UTIME_TRACKER time_track;
+  bool do_supplemental_log = false;
 
   /*
    * Check input
@@ -32409,6 +32461,8 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
 
       context->do_supplemental_log = true;
+      /* drop what an UPDATE or DELETE that failed before its supplemental log left captured */
+      heap_oos_reset_supplemental_old_refs (thread_p);
       LSA_SET_NULL (&context->supp_undo_lsa);
     }
   else
@@ -32447,12 +32501,8 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
       goto error;
     }
 
-  if (context->do_supplemental_log == true)
-    {
-      (void) log_append_supplemental_lsa (thread_p,
-					  thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_DELETE :
-					  LOG_SUPPLEMENT_DELETE, &context->class_oid, &context->supp_undo_lsa, NULL);
-    }
+  /* the supplemental log of the delete is written below, once the pages are unfixed */
+  do_supplemental_log = context->do_supplemental_log;
 
 error:
 
@@ -32472,6 +32522,24 @@ error:
 
   /* unfix pages */
   heap_unfix_watchers (thread_p, context);
+
+  if (do_supplemental_log)
+    {
+      /* Copying an OOS value reads all of it, so it is done without the row's pages fixed, as for an update
+       * (heap_update_logical). */
+      rc = heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->oid, NULL, true);
+      if (rc != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	}
+      else
+	{
+	  (void) log_append_supplemental_lsa (thread_p,
+					      thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_DELETE :
+					      LOG_SUPPLEMENT_DELETE, &context->class_oid, &context->supp_undo_lsa,
+					      NULL);
+	}
+    }
 
 #if defined(ENABLE_SYSTEMTAP)
   CUBRID_OBJ_DELETE_END (&context->class_oid, (rc != NO_ERROR));
@@ -32499,6 +32567,7 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   record_descriptor serial_undo;
   const RECDES *serial_undo_p = NULL;
   RECDES *client_recdes_p = context->recdes_p;
+  bool do_supplemental_log = false;
 
   /*
    * Check input
@@ -32684,6 +32753,8 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
 
       context->do_supplemental_log = true;
+      /* drop what an UPDATE or DELETE that failed before its supplemental log left captured */
+      heap_oos_reset_supplemental_old_refs (thread_p);
       LSA_SET_NULL (&context->supp_undo_lsa);
       LSA_SET_NULL (&context->supp_redo_lsa);
     }
@@ -32741,13 +32812,8 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
     }
 
-  if (context->do_supplemental_log == true)
-    {
-      (void) log_append_supplemental_lsa (thread_p,
-					  thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_UPDATE :
-					  LOG_SUPPLEMENT_UPDATE, &context->class_oid, &context->supp_undo_lsa,
-					  &context->supp_redo_lsa);
-    }
+  /* the supplemental log of the update is written below, once the pages are unfixed */
+  do_supplemental_log = context->do_supplemental_log;
 
 exit:
 
@@ -32766,6 +32832,25 @@ exit:
 
   /* unfix pages */
   heap_unfix_watchers (thread_p, context);
+
+  if (do_supplemental_log)
+    {
+      /* Copying an OOS value reads all of it, so it is done without the row's pages fixed. The row stays locked and
+       * the chains it drops are reclaimed only after the transaction ends, and these records only have to come before
+       * the supplemental record of the update among the records of the transaction. */
+      rc = heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->oid, context->recdes_p, true);
+      if (rc != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	}
+      else
+	{
+	  (void) log_append_supplemental_lsa (thread_p,
+					      thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_UPDATE :
+					      LOG_SUPPLEMENT_UPDATE, &context->class_oid, &context->supp_undo_lsa,
+					      &context->supp_redo_lsa);
+	}
+    }
 
   context->recdes_p = client_recdes_p;
   serial_row_write_end (thread_p, &serial_write);
