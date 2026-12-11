@@ -4851,7 +4851,7 @@ fetch_op_tz_offset (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_right = a->peek_right;
 
   DB_DATETIME tmp_datetime, utc_datetime;
-  DB_VALUE timezone;
+  DB_VALUE sys_tz;
   int timezone_milis;
 
   if (DB_IS_NULL (peek_right))
@@ -4864,11 +4864,11 @@ fetch_op_tz_offset (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
        * execution, not once a row */
       if (!vd->sys_tz_offset_set)
 	{
-	  if (db_sys_timezone (&timezone) != NO_ERROR)
+	  if (db_sys_timezone (&sys_tz) != NO_ERROR)
 	    {
 	      return ER_FAILED;
 	    }
-	  vd->sys_tz_offset_mins = db_get_int (&timezone);
+	  vd->sys_tz_offset_mins = db_get_int (&sys_tz);
 	  vd->sys_tz_offset_set = true;
 	}
       timezone_milis = vd->sys_tz_offset_mins * 60000;

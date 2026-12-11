@@ -2195,8 +2195,8 @@ expr_new_step_with_cell (EXPR_BUILD_CTX * bctx, int kernel, int *cell_out)
 
 /* build-time position, taken before a node (or a root) is compiled so that everything the
  * attempt emitted can be dropped again when it is rejected */
-typedef struct expr_build_mark EXPR_BUILD_MARK;
-struct expr_build_mark
+typedef struct expr_build_mark_s EXPR_BUILD_MARK;
+struct expr_build_mark_s
 {
   int n_steps, n_cells, n_cse, n_slots, n_guards, n_node_cells, cur_guard, in_branch;
 };
@@ -5300,7 +5300,7 @@ expr_compile_pred_impl (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, bool * comp
 	  {
 	    const LIKE_EVAL_TERM *et_like = &pr->pe.m_eval_term.et.et_like;
 	    DB_TYPE ts = expr_node_type (bctx, et_like->src);
-	    int c2, c3 = -1;
+	    int c3 = -1;
 
 	    /* string operands only, mirroring the interpreted path's support */
 	    if (ts != DB_TYPE_CHAR && ts != DB_TYPE_VARCHAR)
