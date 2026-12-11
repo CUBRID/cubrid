@@ -22717,21 +22717,20 @@ pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NOD
 
       if (is_collection_of_collection)
 	{
-	  /* go through the elements of the collection and check their collations */
-	  while (current_set_node != NULL)
-	    {
-	      status_inner_collection =
-		pt_get_collation_of_collection (parser, current_set_node, coll_infer, true, &first_element);
+	  /* the elements of the collection and their collations: pt_get_collation_of_collection () goes through the
+	   * whole list from the node it gets, so one call from the head does it -- a call per element went through the
+	   * rest of the list again each time, N^2 / 2 nodes, most of the compile of an IN list of thousands of values
+	   * (CBRD-28751) */
+	  status_inner_collection =
+	    pt_get_collation_of_collection (parser, current_set_node, coll_infer, true, &first_element);
 
-	      if (status_inner_collection == HAS_COLLATION)
-		{
-		  has_collation = true;
-		}
-	      else if (status_inner_collection == ERROR_COLLATION)
-		{
-		  goto error;
-		}
-	      current_set_node = current_set_node->next;
+	  if (status_inner_collection == HAS_COLLATION)
+	    {
+	      has_collation = true;
+	    }
+	  else if (status_inner_collection == ERROR_COLLATION)
+	    {
+	      goto error;
 	    }
 	}
       else
