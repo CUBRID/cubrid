@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 8231acd3c5..cae9b01dac 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1957,7 +1957,7 @@ namespace cubconn
+ 	    }
+ 
+ 	  if (ch->remote
+-	      && (((msg_op) header.op != msg_op::DIRECT_CONNECT && (msg_op) header.op != msg_op::CANCEL)
++	      && ((false)
+ 		  || ((msg_op) header.op == msg_op::CANCEL
+ 		      && (header.length != sizeof (session_ref_body)
+ 			  || !reinterpret_cast<const session_ref_body *> (payload)->has_session_id))))

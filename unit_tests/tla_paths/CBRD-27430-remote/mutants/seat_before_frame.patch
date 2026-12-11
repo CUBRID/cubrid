@@ -1,0 +1,15 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 8231acd3c5..3ec248fca3 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2242,6 +2242,10 @@ channel_done:
+ 		{
+ 		  refuse = reject_reason::NO_RESOURCES;
+ 		}
++	      else
++		{
++		  (void) css_increment_num_conn (DB_CLIENT_TYPE_CSQL);
++		}
+ 	    }
+ 	}
+       if (refuse != (reject_reason) 0)

@@ -1,0 +1,14 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 8231acd3c5..efc17cf649 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1959,8 +1959,7 @@ namespace cubconn
+ 	  if (ch->remote
+ 	      && (((msg_op) header.op != msg_op::DIRECT_CONNECT && (msg_op) header.op != msg_op::CANCEL)
+ 		  || ((msg_op) header.op == msg_op::CANCEL
+-		      && (header.length != sizeof (session_ref_body)
+-			  || !reinterpret_cast<const session_ref_body *> (payload)->has_session_id))))
++		      && (header.length != sizeof (session_ref_body)))))
+ 	    {
+ 	      /* the ops of a broker's channel are for the local socket, which its file mode keeps to this OS user;
+ 	       * so is a cancel that names its session by the token alone, which a broker checked the peer of */
