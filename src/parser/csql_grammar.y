@@ -3715,6 +3715,7 @@ alter_stmt
 			if (node)
 			  {
 			    pt_gather_constraints (this_parser, node);
+			    pt_split_alter_add_index (this_parser, node);
 			  }
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
@@ -3745,34 +3746,8 @@ alter_stmt
 			      }
 			    else
 			      {
-				if (node->info.alter.code == PT_ADD_ATTR_MTHD)
-				  {
-				    PT_NODE *p = node->info.alter.create_index;
-				    if (p)
-				      {
-					node->info.alter.code = PT_ADD_INDEX_CLAUSE;
-				      }
-				    /* add the table spec to each ALTER TABLE ADD INDEX
-				     * clause in the ALTER statement */
-				    while (p)
-				      {
-					PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
-
-					if (ocs)
-					  {
-					    ocs->info.spec.entity_name = parser_copy_tree(this_parser, $5);
-					    ocs->info.spec.only_all = PT_ONLY;
-					    ocs->info.spec.meta_class = PT_CLASS;
-
-					    p->info.index.indexed_class = ocs;
-					    p = p->next;
-					  }
-					else
-					  {
-					    break;
-					  }
-				      }
-				  }
+				/* skip the index clause that may be linked after node */
+				node = pt_split_alter_add_index (this_parser, node);
 			      }
 			  }
 			parser_free_tree (this_parser, $5);

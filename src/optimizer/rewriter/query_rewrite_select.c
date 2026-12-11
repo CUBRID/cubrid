@@ -4537,6 +4537,13 @@ qo_reset_location (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *cont
 {
   RESET_LOCATION_INFO *infop = (RESET_LOCATION_INFO *) arg;
 
+  if (PT_IS_QUERY (node))
+    {
+      /* a location in a subquery refers to a spec of its own FROM */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
   if (node->node_type == PT_EXPR && node->info.expr.location >= infop->start && node->info.expr.location <= infop->end)
     {
       node->info.expr.location = 0;
@@ -7716,13 +7723,19 @@ qo_gbp_column_histogram (QO_GBP_ENV * env, PT_NODE * name)
     {
       return NULL;
     }
-  if (smclass->histogram == NULL && stats_get_histogram (classop, &smclass->histogram) != NO_ERROR)
+  if (smclass->histogram == NULL)
     {
-      /* the histogram is optional, as for sm_get_class_with_statistics () */
-      stats_free_histogram_and_init (smclass->histogram);
-      smclass->histogram = NULL;
-      er_clear ();
-      return NULL;
+      int err = stats_get_histogram (classop, &smclass->histogram);
+      if (err != NO_ERROR)
+	{
+	  /* the histogram is optional, as for sm_get_class_with_statistics (), unless the transaction was aborted;
+	   * the abort freed smclass (CBRD-28653). stats_get_histogram () left smclass->histogram NULL */
+	  if (!ER_IS_ABORTED_DUE_TO_DEADLOCK (err) && !ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()))
+	    {
+	      er_clear ();
+	    }
+	  return NULL;
+	}
     }
   if (smclass->histogram == NULL || smclass->histogram->attr_ids == NULL)
     {
