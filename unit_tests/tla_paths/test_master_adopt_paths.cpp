@@ -90,6 +90,9 @@
 #include <memory>
 #include <mutex>
 
+// network_sr.c, under CUBRID_UNIT_TEST_ENABLED: the request table, which net_server_start fills
+extern void bridge_net_server_init (void);
+
 namespace
 {
   std::string g_path_file;
@@ -113,6 +116,7 @@ namespace
     ASSERT_EQ (sync_initialize_sync_stats (), NO_ERROR);
     ASSERT_EQ (csect_initialize_static_critical_sections (), NO_ERROR);
     CHECK_ARGS check_args = { true, true };
+    bridge_net_server_init ();
     ASSERT_EQ (boot_restart_server (g_boot_thread, false, database (), false, &check_args, NULL, true), NO_ERROR);
     // an error of a session that ends dumps its call stack through addr2line, which takes seconds on a loaded host
     prm_set_bool_value (PRM_ID_CALL_STACK_DUMP_ON_ERROR, false);
@@ -1320,10 +1324,13 @@ namespace
 	const bool trust = yes (in, "trust");
 	const int client_type = ctype == "csql" ? DB_CLIENT_TYPE_CSQL : ctype == "copier" ? DB_CLIENT_TYPE_LOG_COPIER
 				: yes (in, "wos") ? DB_CLIENT_TYPE_ADMIN_COMPACTDB_WOS : DB_CLIENT_TYPE_ADMIN_UTILITY;
-	// the user: of the DBA group with a password, without one (the mark on a right empty password), or outside it
-	m_user = !yes (in, "dba") ? "r705pub" : (trust && yes (in, "pw")) ? "r705dban" : "r705dba";
+	// the user: DBA with a password (net_server_request's CHECK_AUTHORIZATION takes DBA alone), a DBA group member
+	// without one (the mark on a right empty password), or one outside the group
+	m_user = !yes (in, "dba") ? "r705pub" : (trust && yes (in, "pw")) ? "r705dban" : "dba";
 	const std::string password = trust ? "" : yes (in, "pw") ? "r705pw" : "r705no";
-	m_utility = yes (in, "reqFiles") ? "unloaddb" : yes (in, "reqDba") ? "lockdb" : "tranlist";
+	// a request the request table gives a DBA client alone (statdump: MNT_SERVER_START_STATS), one on files its tool
+	// names, one for any user (tranlist: LOG_GETPACK_TRANTB)
+	m_utility = yes (in, "reqFiles") ? "unloaddb" : yes (in, "reqDba") ? "statdump" : "tranlist";
 
 	model_path::scheduler::instance ().set_choice ([near] (const std::string &choice, const void *, bool computed)
 	{
@@ -1496,6 +1503,15 @@ namespace
 			return "closed";
 		      }
 		  }
+		else if (tag == CAS_CSQL_CHUNK_LOG && clen >= 4)
+		  {
+		    m_last_error = get_be32 (reply, pos);	// the packed error record: its code first
+		    for (int k = 0; k < clen; k++)
+		      {
+			const char c = reply[pos + k];
+			m_last_record.push_back (c >= ' ' && c < 127 ? c : '.');
+		      }
+		  }
 		else if (tag == CAS_CSQL_CHUNK_OUT || tag == CAS_CSQL_CHUNK_ERR || tag == CAS_CSQL_CHUNK_STDOUT)
 		  {
 		    text.append (reply, pos, clen);
@@ -1504,12 +1520,17 @@ namespace
 	      }
 	  }
 	opens = file_ops > 0 ? "tool" : (m_utility == "unloaddb" && outputs_exist ()) ? "server" : "none";
+	if (getenv ("MODEL_PATH_TRACE") != NULL)
+	  {
+	    std::cerr << m_utility << " as " << m_user << ": status " << status << ", error " << m_last_error << ", text: "
+		      << text << ", record: " << m_last_record << std::endl;
+	  }
 	(void) in;
 	if (text.find ("another host") != std::string::npos || text.find ("not supported") != std::string::npos)
 	  {
 	    return "not_supported";
 	  }
-	if (text.find ("DBA") != std::string::npos && status != 0)
+	if (status != 0 && (m_last_error == ER_AU_DBA_ONLY || text.find ("DBA") != std::string::npos))
 	  {
 	    return "ER_AU_DBA_ONLY";
 	  }
@@ -1529,6 +1550,8 @@ namespace
       int m_tool = -1, m_master = -1, m_fd = -1;
       bool m_session = false;
       std::string m_user, m_utility, m_out_dir;
+      int m_last_error = 0;
+      std::string m_last_record;
   };
 }
 
@@ -1546,23 +1569,35 @@ TEST (MasterAdoptPath, Follow)
   bool holds;
   {
     std::string inv;
+    // said before a driver's teardown, which may wait on what a divergence left behind
+    auto say_left = [&p, &followed, &why] ()
+    {
+      if (followed < p.steps.size () && getenv ("MODEL_PATH_TRACE") != NULL)
+	{
+	  std::cerr << p.cfg << ": left at step " << p.steps[followed].n << " (" << p.steps[followed].action << "):"
+		    << why << std::endl;
+	}
+    };
     if (p.cfg.compare (0, 11, "RemoteAdmit") == 0)
       {
 	remote_admit_driver d (p);
 	followed = d.follow (why);
 	holds = d.invariants_hold (inv);
+	say_left ();
       }
     else if (p.cfg.compare (0, 13, "RemoteChannel") == 0)
       {
 	remote_channel_driver d (p);
 	followed = d.follow (why);
 	holds = d.invariants_hold (inv);
+	say_left ();
       }
     else
       {
 	master_adopt_driver d (p);
 	followed = d.follow (why);
 	holds = d.invariants_hold (inv);
+	say_left ();
       }
     if (!holds)
       {

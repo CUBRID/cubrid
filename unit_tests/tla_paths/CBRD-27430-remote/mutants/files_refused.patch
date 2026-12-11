@@ -1,0 +1,25 @@
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+index 71d7b0e3b3..dc2e96e34c 100644
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -993,6 +993,12 @@ fn_csql_request (SOCKET sock_fd, int argc, void **argv, T_NET_BUF *net_buf, T_RE
+ 	   * the server's request table gives a DBA client alone are refused at the fold boundary, as
+ 	   * net_server_request refuses them (CHECK_AUTHORIZATION). The block bounds the hangup watch. */
+ 	  {
++	    if (tool_files && conn != NULL && conn->fold_remote)
++	      {
++		fprintf (err_fp, "%s: connecting to a database server on another host is not supported\n", name);
++		status = EXIT_FAILURE;
++		goto utility_refused;
++	      }
+ 	    util_log_fp = csql_capture_open (&util_log_cookie);
+ 	    if (util_log_fp == NULL)
+ 	      {
+@@ -1031,6 +1037,7 @@ fn_csql_request (SOCKET sock_fd, int argc, void **argv, T_NET_BUF *net_buf, T_RE
+ 		return FN_CLOSE_CONN;
+ 	      }
+ 	  }
++	utility_refused:;
+ 	}
+       else if (sub_code == CAS_CSQL_SUB_LOGWR)
+ 	{

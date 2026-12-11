@@ -1,0 +1,16 @@
+diff --git a/src/transaction/boot_sr.c b/src/transaction/boot_sr.c
+index 5ffae7afef..6e59401bc1 100644
+--- a/src/transaction/boot_sr.c
++++ b/src/transaction/boot_sr.c
+@@ -3306,6 +3306,11 @@ boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * c
+       return ER_AU_INVALID_PASSWORD;
+     }
+ 
++  if (BOOT_ADMIN_CLIENT_TYPE (client_type) && !(conn != NULL && conn->fold_peer_near))
++    {
++      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INACCESSIBLE_IP, 1, "");
++      return ER_INACCESSIBLE_IP;
++    }
+   /* an admin client with the proof goes in from anywhere */
+   if (BOOT_ADMIN_CLIENT_TYPE (client_type) && proven && (!writes_on_standby || proven_dba_group))
+     {

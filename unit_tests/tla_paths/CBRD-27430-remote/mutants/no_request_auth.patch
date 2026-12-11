@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 3d94bde4bc..da0a4963ba 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -413,7 +413,7 @@ modification_is_refused (THREAD_ENTRY * thread_p)
+     { \
+       const int request_ = fold_unasked_request; \
+       fold_unasked_request = -1; \
+-      if (request_ >= 0 && net_server_request_is_refused ((thread_p), request_)) \
++      if (false && request_ >= 0 && net_server_request_is_refused ((thread_p), request_)) \
+ 	{ \
+ 	  exit_server (*(thread_p)); \
+ 	  return ret; \

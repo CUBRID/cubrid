@@ -569,7 +569,8 @@ tla_path_items(test_master_adopt_paths CBRD-27430-remote MasterAdopt)
 # RemoteChannel: what the first frame of a remote channel may do, the same binary with the tool's session made first
 tla_path_items(test_master_adopt_paths CBRD-27430-remote RemoteChannel)
 # RemoteAdmit: which connection becomes a session and which utility request it may run; the same binary, on users the
-# fixture makes (of the DBA group with and without a password, and outside it) and a table an unload finds
+# fixture makes (DBA with a password, a DBA group member without one, a user outside the group) and a table an unload
+# finds
 tla_path_items(test_master_adopt_paths CBRD-27430-remote RemoteAdmit)
 
 add_test(NAME tla_remote_setup_db
@@ -579,7 +580,7 @@ set_tests_properties(tla_remote_setup_db PROPERTIES FIXTURES_SETUP REMOTE_PATHS_
   TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
 add_test(NAME tla_remote_users
   COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "PATH=$ENV{PATH}"
-    csql -S -u dba -c "CREATE USER r705dba PASSWORD 'r705pw' GROUPS dba; CREATE USER r705dban GROUPS dba; CREATE USER r705pub PASSWORD 'r705pw'; CREATE TABLE r705t (a INT); INSERT INTO r705t VALUES (705)"
+    csql -S -u dba -c "CREATE USER r705dban GROUPS dba; CREATE USER r705pub PASSWORD 'r705pw'; CREATE TABLE r705t (a INT); INSERT INTO r705t VALUES (705); ALTER USER dba PASSWORD 'r705pw'"
     remotepathsdb)
 set_tests_properties(tla_remote_users PROPERTIES FIXTURES_SETUP REMOTE_PATHS_DB FIXTURES_REQUIRED REMOTE_PATHS_DB_BASE
   TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
