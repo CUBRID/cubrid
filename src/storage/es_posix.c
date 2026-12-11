@@ -855,8 +855,13 @@ xes_posix_rename_file (const char *src_path, const char *metaname, char *new_pat
   es_log ("xes_posix_rename_file(%s, %s): %s\n", src_path, metaname, new_path);
 
   ret = es_os_rename_file_abs (src_path, new_path);
+  if (ret < 0)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", src_path);
+      return ER_ES_GENERAL;
+    }
 
-  return (ret < 0) ? ER_ES_GENERAL : NO_ERROR;
+  return NO_ERROR;
 }
 
 /*
