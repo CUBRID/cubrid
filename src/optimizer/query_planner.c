@@ -18381,6 +18381,12 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 	}
 
 
+      if (isnan (selectivity))
+	{
+	  /* a NaN bound (a NaN host variable) can leave one: MAX () below would make it 0, a term selecting nothing
+	   * (CBRD-28746) */
+	  selectivity = DEFAULT_RANGE_SELECTIVITY;
+	}
       selectivity = MAX (selectivity, 0.0);
       selectivity = MIN (selectivity, 1.0);
 
