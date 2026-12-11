@@ -133,6 +133,7 @@ static int tf_do_fixup (OR_FIXUP * fix);
 static int put_varinfo (OR_BUF * buf, char *obj, SM_CLASS * class_, int offset_size);
 static int object_size (SM_CLASS * class_, MOBJ obj, int *offset_size_ptr);
 static int put_attributes (OR_BUF * buf, char *obj, SM_CLASS * class_);
+static int widen_serial_numerics (MOP classmop, SM_CLASS * class_, MOBJ obj);
 static char *get_current (OR_BUF * buf, SM_CLASS * class_, MOBJ * obj_ptr, int bound_bit_flag, int offset_size);
 static SM_ATTRIBUTE *find_current_attribute (SM_CLASS * class_, int id);
 static void clear_new_unbound (char *obj, SM_CLASS * class_, SM_REPRESENTATION * oldrep);
@@ -763,6 +764,39 @@ put_attributes (OR_BUF * buf, char *obj, SM_CLASS * class_)
 
 
 /*
+ * widen_serial_numerics - Give the NUMERIC attributes of a _db_serial instance their declared size, as the server
+ *			   writes them (heap_attrvalue_serial_declared_size ())
+ *    return: NO_ERROR, or an error code
+ *    classmop(in): class of this instance
+ *    class(in): class structure
+ *    obj(in/out): instance memory
+ */
+static int
+widen_serial_numerics (MOP classmop, SM_CLASS * class_, MOBJ obj)
+{
+  SM_ATTRIBUTE *att;
+  int a, error;
+
+  if (!oid_is_serial (WS_OID (classmop)))
+    {
+      return NO_ERROR;
+    }
+  for (a = 0; a < class_->att_count; a++)
+    {
+      att = &class_->attributes[a];
+      if (TP_DOMAIN_TYPE (att->domain) == DB_TYPE_NUMERIC)
+	{
+	  error = pr_numeric_mem_to_declared_size (obj + att->offset, att->domain);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+    }
+  return NO_ERROR;
+}
+
+/*
  * tf_mem_to_disk - Translate an instance from its memory format into the
  *                  disk format.
  *    return: zero on success, non-zero on error
@@ -802,7 +836,7 @@ tf_mem_to_disk (MOP classmop, MOBJ classobj, MOBJ volatile obj, RECDES * record,
 
   class_ = (SM_CLASS *) classobj;
 
-  if (optimize_sets (class_, obj) != NO_ERROR)
+  if (optimize_sets (class_, obj) != NO_ERROR || widen_serial_numerics (classmop, class_, obj) != NO_ERROR)
     {
       if (tf_Allow_fixups)
 	{

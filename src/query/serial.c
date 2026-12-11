@@ -2705,8 +2705,9 @@ typedef enum
 } SERIAL_RV_END;
 
 /*
- * serial_ddl_undo_put_value () - write a value into an undo payload field in current_val's disk form
- *   return: false if the value does not fit the field
+ * serial_ddl_undo_put_value () - write a value into an undo payload field in current_val's disk form, at its declared
+ *				  size as the row keeps it (heap_attrvalue_serial_declared_size ())
+ *   return: false if the value is NULL or does not fit the field
  */
 static bool
 serial_ddl_undo_put_value (TP_DOMAIN * domain, DB_VALUE * value, char *field, int *length)
@@ -2716,13 +2717,13 @@ serial_ddl_undo_put_value (TP_DOMAIN * domain, DB_VALUE * value, char *field, in
   bool done = false;
 
   db_make_null (&coerced);
-  if (tp_value_coerce (value, &coerced, domain) == DOMAIN_COMPATIBLE)
+  if (tp_value_coerce (value, &coerced, domain) == DOMAIN_COMPATIBLE && !DB_IS_NULL (&coerced))
     {
-      *length = pr_data_writeval_disk_size (&coerced);
+      *length = pr_numeric_declared_size (domain);
       if (*length > 0 && *length <= SERIAL_DDL_UNDO_VALUE_SIZE)
 	{
 	  or_init (&buf, field, *length);
-	  done = (domain->type->data_writeval (&buf, &coerced) == NO_ERROR);
+	  done = (pr_numeric_writeval_sized (&buf, &coerced, *length) == NO_ERROR);
 	}
     }
   pr_clear_value (&coerced);
@@ -3052,17 +3053,25 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   if (rule > 1)
     {
       merged.set_recdes (old_recdes);
-      if (end == SERIAL_RV_END_PAGE)
+      if (end != SERIAL_RV_END_REPLACED)
 	{
-	  serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, page_cur, page_cur_length);
-	}
-      else if (end == SERIAL_RV_END_WRITTEN)
-	{
-	  serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, undo.written, undo.written_length);
-	}
-      else if (end == SERIAL_RV_END_BOUND)
-	{
-	  serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, undo.bound, undo.bound_length);
+	  DB_VALUE *end_val = (end == SERIAL_RV_END_PAGE) ? &page_val : (end == SERIAL_RV_END_WRITTEN) ? &written_val
+	    : &bound_val;
+	  char field[SERIAL_DDL_UNDO_VALUE_SIZE];
+	  OR_BUF buf;
+	  int field_length = pr_data_writeval_disk_size (end_val);
+
+	  /* the replaced row's width unless the value needs more: a row an earlier build wrote keeps the length the
+	   * rollback has room for */
+	  if (field_length < old_cur_length)
+	    {
+	      field_length = old_cur_length;
+	    }
+
+	  assert (field_length <= SERIAL_DDL_UNDO_VALUE_SIZE);
+	  or_init (&buf, field, field_length);
+	  (void) pr_numeric_writeval_sized (&buf, end_val, field_length);
+	  serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, field, field_length);
 	}
       fixed = merged.get_data_for_modify ();
       fixed += OR_HEADER_SIZE (fixed) + OR_VAR_TABLE_SIZE_INTERNAL (undo.n_variable, OR_GET_OFFSET_SIZE (fixed));

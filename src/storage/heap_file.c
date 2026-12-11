@@ -896,6 +896,7 @@ static int heap_attrinfo_determine_disk_layout (HEAP_CACHE_ATTRINFO * attr_info,
 						heap_oos_plan_vector * oos_plan,
 						bool * has_oos, size_t * inline_size_after_oos_ptr, const RECDES * keep_form = nullptr);
 /* *INDENT-ON* */
+static int heap_attrvalue_serial_declared_size (const HEAP_CACHE_ATTRINFO * attr_info, const HEAP_ATTRVALUE * value);
 
 static void heap_attrvalue_point_fixed (const HEAP_REC_LAYOUT * layout, OR_ATTRIBUTE * attrepr,
 					RECDES * raw, int disk_size);
@@ -15375,6 +15376,24 @@ heap_attrinfo_keep_column_form (HEAP_CACHE_ATTRINFO * attr_info, int index, cons
 }
 
 /*
+ * heap_attrvalue_serial_declared_size () - the declared size a NUMERIC value of a _db_serial row is written in,
+ *					    whatever its digits; 0 for any other value, written in its own size
+ *
+ * Issuing a value rewrites a _db_serial row in place (serial_update_serial_object ()), where a longer row may not fit
+ * the page.
+ */
+static int
+heap_attrvalue_serial_declared_size (const HEAP_CACHE_ATTRINFO * attr_info, const HEAP_ATTRVALUE * value)
+{
+  if (value->last_attrepr->type == DB_TYPE_NUMERIC && oid_is_serial (&attr_info->class_oid)
+      && !db_value_is_null (&value->dbvalue))
+    {
+      return pr_numeric_declared_size (value->last_attrepr->domain);
+    }
+  return 0;
+}
+
+/*
  * heap_attrinfo_determine_disk_layout () - Determine the disk layout needed to transform the object
  *                        represented by attr_info
  *   return: NO_ERROR, or error code
@@ -15434,7 +15453,11 @@ try
 	}
       else
 	{
-	  column_size[i] = pr_data_writeval_disk_size (&value->dbvalue);
+	  column_size[i] = heap_attrvalue_serial_declared_size (attr_info, value);
+	  if (column_size[i] == 0)
+	    {
+	      column_size[i] = pr_data_writeval_disk_size (&value->dbvalue);
+	    }
 	  if (keep_form != NULL)
 	    {
 	      int error = heap_attrinfo_keep_column_form (attr_info, i, keep_form, oos_plan);
@@ -16322,7 +16345,7 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   const PR_TYPE *pr_type;
   DB_ELO dest_elo, *elo_p;
   char *save_meta_data, *new_meta_data;
-  int length;
+  int length, declared_size, disk_size;
   int rv;
 
   using namespace oos_log;
@@ -16462,7 +16485,7 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 
       /*
        * user AUTO_INCREMENT NUMERIC(1~28) uses 4–12 bytes, while
-       * _db_serial.current_val (NUMERIC(38)) always uses 16 bytes.
+       * _db_serial.current_val (NUMERIC(38)) always uses 20 bytes.
        * this byte-size mismatch corrupts values.
        * fix: if user column precision < 38, override current_val precision to match it.
        */
@@ -16472,13 +16495,22 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	  dbvalue->domain.numeric_info.precision = value->last_attrepr->domain->precision;
 	}
 
-      if (buf->ptr + pr_type->get_disk_size_of_value (dbvalue) > buf->endptr)
+      declared_size = heap_attrvalue_serial_declared_size (attr_info, value);
+      disk_size = declared_size > 0 ? declared_size : pr_type->get_disk_size_of_value (dbvalue);
+      if (buf->ptr + disk_size > buf->endptr)
 	{
 	  return S_DOESNT_FIT;
 	}
       else
 	{
-	  pr_type->data_writeval (buf, dbvalue);
+	  if (declared_size > 0)
+	    {
+	      pr_numeric_writeval_sized (buf, dbvalue, declared_size);
+	    }
+	  else
+	    {
+	      pr_type->data_writeval (buf, dbvalue);
+	    }
 	  *ptr_varvals = buf->ptr;
 	}
     }
