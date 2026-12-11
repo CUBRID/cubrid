@@ -66,14 +66,14 @@ oos_vpid_init_new (THREAD_ENTRY *thread_p, PAGE_PTR page, void *args);
 
 static int
 oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src,
-			const OOS_RECORD_HEADER &header, OID &oid, LOG_LSA &identity_stamp_out);
+			const OOS_RECORD_HEADER &header, OID &oid, LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out);
 static int
 oos_insert_record_in_fixed_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, PAGE_PTR page_ptr,
 				 const VPID &vpid, oos_buffer src, const OOS_RECORD_HEADER &header, OID &oid,
-				 LOG_LSA &identity_stamp_out);
+				 LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out);
 static int
 oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src,
-			 OID &oid, LOG_LSA &identity_stamp_out);
+			 OID &oid, LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out);
 static int
 oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 			      cubbase::span<oos_insert_request> requests,
@@ -108,7 +108,7 @@ static bool
 oos_needs_repl_tracking (THREAD_ENTRY *thread_p);
 
 static void
-oos_publish_oos_oid (THREAD_ENTRY *thread_p, const OID &oid, const LOG_LSA &identity_stamp);
+oos_publish_oos_oid (THREAD_ENTRY *thread_p, const OID &oid, const LOG_LSA &identity_stamp, const LOG_LSA &log_lsa);
 
 static void
 oos_cleanup_insert_publication_state_on_error (THREAD_ENTRY *thread_p) noexcept;
@@ -2344,8 +2344,10 @@ oos_prepend_header (oos_buffer src, const OOS_RECORD_HEADER &oos_header, OOS_REC
 
 /* Publishes one inserted chain for replication: the head OOS OID and the identity stamp it was
  * created with, so the HA applier can rewrite both fields of the slave's stub (CBRD-26950). */
+/* log_lsa is the RVOOS_INSERT of the head chunk, which the supplemental log of the DML points cdc and
+ * flashback at. */
 static void
-oos_publish_oos_oid (THREAD_ENTRY *thread_p, const OID &oid, const LOG_LSA &identity_stamp)
+oos_publish_oos_oid (THREAD_ENTRY *thread_p, const OID &oid, const LOG_LSA &identity_stamp, const LOG_LSA &log_lsa)
 {
 #if defined(CUBRID_UNIT_TEST_ENABLED)
   if (oos_Test_throw_bad_alloc_on_next_oid_publication.exchange (false, std::memory_order_relaxed))
@@ -2353,7 +2355,7 @@ oos_publish_oos_oid (THREAD_ENTRY *thread_p, const OID &oid, const LOG_LSA &iden
       throw std::bad_alloc ();
     }
 #endif
-  thread_p->oos_oids.push_back ({ oid, identity_stamp });
+  thread_p->oos_oids.push_back ({ oid, identity_stamp, false, log_lsa });
 }
 
 static void
@@ -2391,17 +2393,18 @@ oos_insert (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src, OID &o
   });
 
   LOG_LSA identity_stamp = NULL_LSA;
+  LOG_LSA log_lsa = NULL_LSA;
 
   try
     {
       if (src_len <= oos_get_max_chunk_size_within_page ())
 	{
 	  const OOS_RECORD_HEADER header{src_len, 0, OID_INITIALIZER, NULL_LSA, NULL_LSA};
-	  err = oos_insert_within_page (thread_p, oos_vfid, src, header, oid, identity_stamp);
+	  err = oos_insert_within_page (thread_p, oos_vfid, src, header, oid, identity_stamp, log_lsa);
 	}
       else
 	{
-	  err = oos_insert_across_pages (thread_p, oos_vfid, src, oid, identity_stamp);
+	  err = oos_insert_across_pages (thread_p, oos_vfid, src, oid, identity_stamp, log_lsa);
 	}
 
       if (err != NO_ERROR)
@@ -2409,7 +2412,7 @@ oos_insert (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src, OID &o
 	  return err;
 	}
 
-      oos_publish_oos_oid (thread_p, oid, identity_stamp);
+      oos_publish_oos_oid (thread_p, oid, identity_stamp, log_lsa);
     }
   catch (const std::bad_alloc &)
     {
@@ -2493,9 +2496,10 @@ oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
       const OOS_RECORD_HEADER header{src_len, 0, OID_INITIALIZER, NULL_LSA, NULL_LSA};
       OID oid;
       LOG_LSA identity_stamp = NULL_LSA;
+      LOG_LSA log_lsa = NULL_LSA;
 
       err = oos_insert_record_in_fixed_page (thread_p, oos_vfid, page_ptr, vpid, request.src, header, oid,
-					     identity_stamp);
+					     identity_stamp, log_lsa);
       if (err != NO_ERROR)
 	{
 	  oos_reclaim_add_if_emptied (oos_vfid, vpid, page_ptr);
@@ -2507,7 +2511,7 @@ oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 	{
 	  *request.identity_stamp_out = identity_stamp;
 	}
-      oos_publish_oos_oid (thread_p, oid, identity_stamp);
+      oos_publish_oos_oid (thread_p, oid, identity_stamp, log_lsa);
     }
 
   if (page_was_empty)
@@ -2582,7 +2586,8 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
 	    {
 	      OID oid;
 	      LOG_LSA identity_stamp = NULL_LSA;
-	      err = oos_insert_across_pages (thread_p, oos_vfid, requests[pos].src, oid, identity_stamp);
+	      LOG_LSA log_lsa = NULL_LSA;
+	      err = oos_insert_across_pages (thread_p, oos_vfid, requests[pos].src, oid, identity_stamp, log_lsa);
 	      if (err == NO_ERROR)
 		{
 		  *requests[pos].oid_out = oid;
@@ -2590,7 +2595,7 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
 		    {
 		      *requests[pos].identity_stamp_out = identity_stamp;
 		    }
-		  oos_publish_oos_oid (thread_p, oid, identity_stamp);
+		  oos_publish_oos_oid (thread_p, oid, identity_stamp, log_lsa);
 		  pos++;
 		  publication_count++;
 		}
@@ -2662,7 +2667,7 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
 //
 static int
 oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src, OID &oid,
-			 LOG_LSA &identity_stamp_out)
+			 LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out)
 {
   int error_code = NO_ERROR;
   LOG_TDES *tdes = NULL;
@@ -2726,8 +2731,9 @@ oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffe
 
       OID current_chunk_oid;
       LOG_LSA chunk_identity_stamp = NULL_LSA;
+      LOG_LSA chunk_log_lsa = NULL_LSA;
       error_code = oos_insert_within_page (thread_p, oos_vfid, chunk, header, current_chunk_oid,
-					   chunk_identity_stamp);
+					   chunk_identity_stamp, chunk_log_lsa);
       if (error_code != NO_ERROR)
 	{
 	  oos_error ("could not insert chunk index=%d of length %zu.", i, chunk.size ());
@@ -2749,6 +2755,8 @@ oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffe
        * value the owning stub must carry. Each chunk carries the LSA of its own page, so no
        * chain-wide value exists when the tail chunks are stamped. */
       identity_stamp_out = chunk_identity_stamp;
+      /* The head chunk is logged last; the reader of the supplemental log follows the chain from it. */
+      log_lsa_out = chunk_log_lsa;
     }
   assert (total_inserted_length == total_data_length);
 
@@ -2768,7 +2776,7 @@ oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffe
 static int
 oos_insert_record_in_fixed_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, PAGE_PTR page_ptr,
 				 const VPID &vpid, oos_buffer src, const OOS_RECORD_HEADER &header, OID &oid,
-				 LOG_LSA &identity_stamp_out)
+				 LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out)
 {
   /* Issue the chunk's identity stamp (CBRD-26950): the page LSA read under the write latch the
    * caller already holds and keeps through the slotted-page insert and this chunk's own log append
@@ -2790,9 +2798,16 @@ oos_insert_record_in_fixed_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, P
    * stale-reference discrimination in that mode. Actual logging state is log_is_no_logging(), which
    * SA loaddb --no-logging turns on after startup, so the startup parameter does not answer it.
    *
-   * Invariant 3: NULL is an ordinary stamp value with no special handling. Only the offline log
-   * re-creation utility produces NULL page LSAs, and it also discards the log and therefore every
-   * pending reclamation request, so no stale OOS reference survives into the restarted LSA space. */
+   * Invariant 3: NULL is an ordinary stamp value with no special handling. Two offline utilities set
+   * page LSAs to NULL and restart the LSA space: log re-creation (log_recreate) and copydb, on the copy
+   * (logpb_copy_volume). Neither carries a pending reclamation request into the new LSA space. Log
+   * re-creation discards the log without restart recovery, so the reclaim postpones and vacuum
+   * notifications still pending in it are lost, and their chains leak. copydb copies only after the
+   * restart recovery of the source ran its postpones and, unless vacuum is disabled, its stand-alone
+   * vacuum consumed every notification (xboot_copy). Across the reset, Invariant 2 can fail only by a
+   * coincidence: a chunk inserted after the reset into the slot of a chunk stamped before it carries
+   * the old chunk's stamp only if the record that last changed the page in the new log has exactly
+   * that LSA, and a rerun of a reclaim of the old chunk would then delete the new one. */
   OOS_RECORD_HEADER stamped_header = header;
   stamped_header.identity_stamp = *pgbuf_get_lsa (page_ptr);
 
@@ -2846,13 +2861,15 @@ oos_insert_record_in_fixed_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, P
 
   oos_log_insert_physical (thread_p, page_ptr, const_cast<VFID *> (&oos_vfid), &oid, &oos_recdes);
   identity_stamp_out = stamped_header.identity_stamp;
+  /* The append above is this transaction's last log record unless logging is off, which leaves no record. */
+  log_lsa_out = log_is_no_logging () ? NULL_LSA : *logtb_find_current_tran_lsa (thread_p);
   return NO_ERROR;
 }
 
 static int
 oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src,
 			const OOS_RECORD_HEADER &header,
-			OID &oid, LOG_LSA &identity_stamp_out)
+			OID &oid, LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out)
 {
   int err = NO_ERROR;
   VPID vpid;
@@ -2873,7 +2890,8 @@ oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer
   oos_claimed_page_publisher publish_on_exit (thread_p, oos_vfid, vpid, auto_page_ptr);
   PAGE_PTR page_ptr = auto_page_ptr.get ();
   const bool page_was_empty = (spage_number_of_records (page_ptr) == 0);
-  err = oos_insert_record_in_fixed_page (thread_p, oos_vfid, page_ptr, vpid, src, header, oid, identity_stamp_out);
+  err = oos_insert_record_in_fixed_page (thread_p, oos_vfid, page_ptr, vpid, src, header, oid, identity_stamp_out,
+					 log_lsa_out);
   if (err != NO_ERROR)
     {
       oos_reclaim_add_if_emptied (oos_vfid, vpid, page_ptr);
@@ -3700,6 +3718,18 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
     {
       er_clear ();
       probe_out = OOS_CHUNK_PAGE_GONE;
+      return NO_ERROR;
+    }
+
+  /* Look at the slot before reading it: a rerun that finds its chunk already deleted is an expected outcome, not an
+   * error. spage_get_record and spage_get_record_type check for an unknown slot, which writes to the error log for a
+   * deleted slot (an error, and in release builds also an assertion notification); spage_get_slot checks only the
+   * range. */
+  const SPAGE_SLOT *slot_p = spage_get_slot (page_out, expected.head_oid.slotid);
+  if (slot_p == NULL || slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED)
+    {
+      pgbuf_unfix_and_init (thread_p, page_out);
+      probe_out = OOS_CHUNK_SLOT_EMPTY;
       return NO_ERROR;
     }
 
