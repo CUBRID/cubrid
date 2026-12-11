@@ -479,7 +479,13 @@ addvoldb (UTIL_FUNCTION_ARG * arg)
 	{
 	  goto print_addvol_usage;
 	}
-      ext_info.max_writesize_in_sec = (int) volext_max_writesize / ONE_K;
+      /* convert bytes to kbytes before narrowing to int: casting first truncates 2G or more */
+      volext_max_writesize /= ONE_K;
+      if (volext_max_writesize == 0 || volext_max_writesize > INT_MAX)
+	{
+	  goto print_addvol_usage;
+	}
+      ext_info.max_writesize_in_sec = (int) volext_max_writesize;
     }
   else
     {
