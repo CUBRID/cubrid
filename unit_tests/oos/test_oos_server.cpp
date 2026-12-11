@@ -28,6 +28,9 @@
 #include "connection_defs.h"
 #include "heap_oos.hpp"
 #include "locator_sr.h"
+#include "replication.h"
+#include "replication_key.h"
+#include "object_representation_sr.h"
 #include "log_comm.h"
 #include "lock_manager.h"
 #include "scope_exit.hpp"
@@ -115,6 +118,16 @@ find_db_user_class_oid ()
 {
   OID class_oid = OID_INITIALIZER;
   EXPECT_EQ (xlocator_find_class_oid (thread_p, "_db_user", &class_oid, NULL_LOCK), LC_CLASSNAME_EXIST);
+  EXPECT_FALSE (OID_ISNULL (&class_oid));
+  return class_oid;
+}
+
+/* _db_serial has a primary key, so a replicated row of it passes the RK check and reaches the layout check. */
+static OID
+find_db_serial_class_oid ()
+{
+  OID class_oid = OID_INITIALIZER;
+  EXPECT_EQ (xlocator_find_class_oid (thread_p, "_db_serial", &class_oid, NULL_LOCK), LC_CLASSNAME_EXIST);
   EXPECT_FALSE (OID_ISNULL (&class_oid));
   return class_oid;
 }
@@ -1048,11 +1061,113 @@ TEST (OosServerTest, MidxkeyOosExtraSizeChecksVariableOffsetTableBounds)
   er_clear ();
 }
 
+/* Packs one replicated object the way locator_cl.c lays it out in a force area: the key and metadata lengths, the
+ * packed key, the metadata, and the record image. Returns the object length. */
+static int
+pack_replication_payload (char *start, const DB_VALUE &key, const std::string &metadata, const RECDES &recdes)
+{
+  char *ptr = PTR_ALIGN (start + 2 * OR_INT_SIZE, MAX_ALIGNMENT);
+  char *key_end = or_pack_mem_value (ptr, const_cast<DB_VALUE *> (&key), nullptr);
+  const int key_length = CAST_BUFLEN (key_end - ptr);
+  (void) or_pack_int (start, key_length);
+  (void) or_pack_int (start + OR_INT_SIZE, (int) metadata.size ());
+  ptr = PTR_ALIGN (key_end, INT_ALIGNMENT);
+  std::memcpy (ptr, metadata.data (), metadata.size ());
+  ptr += metadata.size ();
+  std::memcpy (ptr, recdes.data, recdes.length);
+  return CAST_BUFLEN (ptr + recdes.length - start);
+}
+
+/* The metadata a master writes for a row image of CLASS_OID: its RK digest and its layout digest, both computed from
+ * the local latest representation, as if the master had the same definition. */
+static std::string
+local_row_metadata (const OID &class_oid)
+{
+  int cache_index = -1;
+  OR_CLASSREP *representation = heap_classrepr_get (thread_p, &class_oid, NULL, NULL_REPRID, &cache_index);
+  EXPECT_NE (representation, nullptr);
+  if (representation == nullptr)
+    {
+      return std::string ();
+    }
+  scope_exit free_representation ([&] () noexcept
+  {
+    heap_classrepr_free_and_init (representation, &cache_index);
+  });
+
+  char digest[REPL_ROW_METADATA_SIZE];
+  for (int i = 0; i < representation->n_indexes; i++)
+    {
+      if (or_is_replication_candidate_key (&representation->indexes[i]))
+	{
+	  EXPECT_EQ (repl_get_key_digest (&representation->indexes[i], digest), NO_ERROR);
+	  EXPECT_EQ (repl_get_layout_digest (representation, digest + REPL_KEY_DIGEST_SIZE), NO_ERROR);
+	  return std::string (digest, REPL_ROW_METADATA_SIZE);
+	}
+    }
+  ADD_FAILURE () << "the test class has no replication key";
+  return std::string ();
+}
+
+/* Lays out an OOS item and the heap row that follows it in AREA. */
+static void
+fill_oos_group_area (LC_COPYAREA *area, const OID &class_oid, const RECDES &oos_recdes, const RECDES &heap_recdes,
+		     const std::string &row_metadata)
+{
+  DB_VALUE key;
+  db_make_int (&key, 1);
+  LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (area);
+  memset (many, 0, sizeof (*many));
+  many->num_objs = 2;
+  LC_COPYAREA_ONEOBJ *oos_obj = LC_START_ONEOBJ_PTR_IN_COPYAREA (many);
+  LC_COPYAREA_ONEOBJ *row_obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (oos_obj);
+  memset (oos_obj, 0, sizeof (*oos_obj));
+  memset (row_obj, 0, sizeof (*row_obj));
+
+  /* an OOS item carries only the RK digest; it is not checked on its own */
+  oos_obj->operation = LC_FLUSH_INSERT_OOS;
+  oos_obj->class_oid = class_oid;
+  oos_obj->offset = 0;
+  oos_obj->length = pack_replication_payload (area->mem, key, row_metadata.substr (0, REPL_KEY_DIGEST_SIZE),
+		    oos_recdes);
+
+  row_obj->operation = LC_FLUSH_INSERT;
+  row_obj->class_oid = class_oid;
+  row_obj->offset = DB_ALIGN (oos_obj->length, MAX_ALIGNMENT);
+  row_obj->length = pack_replication_payload (area->mem + row_obj->offset, key, row_metadata, heap_recdes);
+}
+
+/* The error message the force loop put in the reply for its first refused object. */
+static std::string
+first_reply_error (LC_COPYAREA *reply)
+{
+  LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (reply);
+  if (many->num_objs < 1)
+    {
+      return std::string ();
+    }
+  LC_COPYAREA_ONEOBJ *obj = LC_START_ONEOBJ_PTR_IN_COPYAREA (many);
+  DB_VALUE key;
+  char *ptr = or_unpack_mem_value (reply->mem + obj->offset, &key);
+  if (ptr == NULL)
+    {
+      return std::string ();
+    }
+  pr_clear_value (&key);
+  int error = NO_ERROR;
+  ptr = or_unpack_int (ptr, &error);
+  char *message = NULL;
+  (void) or_unpack_string_nocopy (ptr, &message);
+  return message != NULL ? std::string (message) : std::string ();
+}
+
 /* The force-area contract keeps OOS items with their following heap row. A truncated
  * group must fail atomically, including when an OOS publication itself fails. */
 TEST (OosServerTest, ReplicaIncompleteOosGroupRollsBackAndUnwinds)
 {
-  const OID class_oid = find_db_user_class_oid ();
+  const OID class_oid = find_db_serial_class_oid ();
+  const std::string row_metadata = local_row_metadata (class_oid);
+  ASSERT_EQ (row_metadata.size (), (size_t) REPL_ROW_METADATA_SIZE);
   OOS_STATS_INFO before;
   ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &before), NO_ERROR);
   const int original_depth = get_current_tdes ()->topops.last;
@@ -1091,15 +1206,14 @@ TEST (OosServerTest, ReplicaIncompleteOosGroupRollsBackAndUnwinds)
       });
       DB_VALUE key;
       db_make_int (&key, 1);
-      char *record = or_pack_mem_value (area->mem, &key, nullptr);
-      memcpy (record, oos_recdes.data, oos_recdes.length);
       LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (area);
       memset (many, 0, sizeof (*many));
       many->num_objs = 1;
       many->objs.operation = LC_FLUSH_INSERT_OOS;
       many->objs.class_oid = class_oid;
       many->objs.offset = 0;
-      many->objs.length = record - area->mem + oos_recdes.length;
+      many->objs.length = pack_replication_payload (area->mem, key, row_metadata.substr (0, REPL_KEY_DIGEST_SIZE),
+			  oos_recdes);
       memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
       if (fail_publication)
 	{
@@ -1107,6 +1221,8 @@ TEST (OosServerTest, ReplicaIncompleteOosGroupRollsBackAndUnwinds)
 	}
       const int error = xlocator_repl_force (thread_p, area, &reply);
       EXPECT_NE (error, NO_ERROR);
+      /* the payload must reach the OOS apply, not stop at its parsing */
+      EXPECT_EQ (std::string (er_msg ()).find ("Invalid RK metadata"), std::string::npos) << er_msg ();
       EXPECT_EQ (get_current_tdes ()->topops.last, original_depth);
       EXPECT_TRUE (thread_p->oos_oids.empty ());
       er_clear ();
@@ -1120,7 +1236,9 @@ TEST (OosServerTest, ReplicaIncompleteOosGroupRollsBackAndUnwinds)
  * succeeded, the whole force area is rejected and the already written chain is rolled back. */
 TEST (OosServerTest, ReplicaRowFailureRollsBackItsAppliedOosItem)
 {
-  const OID class_oid = find_db_user_class_oid ();
+  const OID class_oid = find_db_serial_class_oid ();
+  const std::string row_metadata = local_row_metadata (class_oid);
+  ASSERT_EQ (row_metadata.size (), (size_t) REPL_ROW_METADATA_SIZE);
   OOS_STATS_INFO before;
   ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &before), NO_ERROR);
   const int original_depth = get_current_tdes ()->topops.last;
@@ -1156,41 +1274,92 @@ TEST (OosServerTest, ReplicaRowFailureRollsBackItsAppliedOosItem)
     locator_free_copy_area (area);
     locator_free_copy_area (reply);
   });
-
-  DB_VALUE key;
-  db_make_int (&key, 1);
-  LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (area);
-  memset (many, 0, sizeof (*many));
-  many->num_objs = 2;
-  LC_COPYAREA_ONEOBJ *oos_obj = LC_START_ONEOBJ_PTR_IN_COPYAREA (many);
-  LC_COPYAREA_ONEOBJ *row_obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (oos_obj);
-  memset (row_obj, 0, sizeof (*row_obj));
-
-  char *record = or_pack_mem_value (area->mem, &key, nullptr);
-  memcpy (record, oos_recdes.data, oos_recdes.length);
-  oos_obj->operation = LC_FLUSH_INSERT_OOS;
-  oos_obj->class_oid = class_oid;
-  oos_obj->offset = 0;
-  oos_obj->length = record - area->mem + oos_recdes.length;
-
-  const int row_offset = DB_ALIGN (oos_obj->length, MAX_ALIGNMENT);
-  record = or_pack_mem_value (area->mem + row_offset, &key, nullptr);
-  memcpy (record, heap_recdes.data, heap_recdes.length);
-  row_obj->operation = LC_FLUSH_INSERT;
-  row_obj->class_oid = class_oid;
-  row_obj->offset = row_offset;
-  row_obj->length = record - (area->mem + row_offset) + heap_recdes.length;
+  fill_oos_group_area (area, class_oid, oos_recdes, heap_recdes, row_metadata);
   memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
 
   const int error = xlocator_repl_force (thread_p, area, &reply);
   EXPECT_NE (error, NO_ERROR);
   EXPECT_NE (error, ER_LC_PARTIALLY_FAILED_TO_FLUSH);
+  EXPECT_NE (std::string (er_msg ()).find ("not enough OOS OIDs"), std::string::npos) << er_msg ();
   EXPECT_EQ (get_current_tdes ()->topops.last, original_depth);
   EXPECT_TRUE (thread_p->oos_oids.empty ());
   er_clear ();
   OOS_STATS_INFO after;
   ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &after), NO_ERROR);
   EXPECT_EQ (after.num_recs, before.num_recs);
+}
+
+/* An OOS group whose heap row carries metadata other than the slave's (one byte at flipped_byte changed) is refused
+ * at the row (CBRD-28300): the group's OOS item, applied first, is rolled back with the row, the force area goes on
+ * (partially failed), and the reply names the reason. The row would apply otherwise: it references the one OOS
+ * value the group carries. */
+static void
+expect_oos_group_row_refused (size_t flipped_byte, const char *reason)
+{
+  const OID class_oid = find_db_serial_class_oid ();
+  std::string row_metadata = local_row_metadata (class_oid);
+  ASSERT_EQ (row_metadata.size (), (size_t) REPL_ROW_METADATA_SIZE);
+  row_metadata[flipped_byte] ^= 0x5a;
+  OOS_STATS_INFO before;
+  ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &before), NO_ERROR);
+  const int original_depth = get_current_tdes ()->topops.last;
+  scope_exit cleanup ([&] () noexcept
+  {
+    while (get_current_tdes ()->topops.last > original_depth)
+      {
+	log_sysop_abort (thread_p);
+      }
+    clear_oos_insert_publication_state_for_test ();
+    er_clear ();
+  });
+
+  RECDES oos_recdes = RECDES_INITIALIZER;
+  ASSERT_EQ (build_oos_replication_recdes (make_filled_payload (50000, 'l'), oos_recdes), NO_ERROR);
+  RECDES heap_recdes = RECDES_INITIALIZER;
+  ASSERT_EQ (build_replicated_heap_recdes (class_oid, { make_test_oid (2, 765447, 47) }, heap_recdes), NO_ERROR);
+  scope_exit free_recdes ([&] () noexcept
+  {
+    recdes_free_data_area (&oos_recdes);
+    recdes_free_data_area (&heap_recdes);
+  });
+
+  LC_COPYAREA *area = locator_allocate_copy_area_by_length (oos_recdes.length + heap_recdes.length + 512
+		      + sizeof (LC_COPYAREA_MANYOBJS) + sizeof (LC_COPYAREA_ONEOBJ));
+  LC_COPYAREA *reply = locator_allocate_copy_area_by_length (DB_PAGESIZE);
+  ASSERT_NE (area, nullptr);
+  ASSERT_NE (reply, nullptr);
+  scope_exit free_areas ([&] () noexcept
+  {
+    locator_free_copy_area (area);
+    locator_free_copy_area (reply);
+  });
+  fill_oos_group_area (area, class_oid, oos_recdes, heap_recdes, row_metadata);
+  memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
+
+  const int error = xlocator_repl_force (thread_p, area, &reply);
+  EXPECT_EQ (error, ER_LC_PARTIALLY_FAILED_TO_FLUSH);
+  EXPECT_EQ (LC_MANYOBJS_PTR_IN_COPYAREA (reply)->num_objs, 1);
+  EXPECT_NE (first_reply_error (reply).find (reason), std::string::npos)
+      << first_reply_error (reply);
+  EXPECT_EQ (get_current_tdes ()->topops.last, original_depth);
+  EXPECT_TRUE (thread_p->oos_oids.empty ());
+  er_clear ();
+  OOS_STATS_INFO after;
+  ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &after), NO_ERROR);
+  EXPECT_EQ (after.num_recs, before.num_recs);
+}
+
+/* A row image written in a column layout other than the slave's is refused before it is read. */
+TEST (OosServerTest, ReplicaRowInOtherLayoutIsRefusedWithItsOosItem)
+{
+  expect_oos_group_row_refused (REPL_KEY_DIGEST_SIZE, "Column layout mismatch");
+}
+
+/* An RK digest other than the slave's is checked at the heap row, not at the OOS item before it: the item is rolled
+ * back with the row instead of failing the whole force area. */
+TEST (OosServerTest, ReplicaRowWithOtherKeyIsRefusedWithItsOosItem)
+{
+  expect_oos_group_row_refused (0, "Replication key mismatch");
 }
 
 TEST (OosServerTest, ReplicaFixupRejectsInsufficientOids)

@@ -2425,6 +2425,8 @@ or_get_current_representation (RECDES * record, int do_indexes)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_CLASSREP));
       return NULL;
     }
+  /* malloc leaves the word unset, and any value but 0 would pass for a computed digest */
+  rep->repl_layout_digest.store (0);
 
   start = record->data;
 
@@ -3015,6 +3017,7 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
     {
       return NULL;
     }
+  rep->repl_layout_digest.store (0);
 
   rep->attributes = NULL;
   rep->shared_attrs = NULL;
@@ -3203,6 +3206,7 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
 	  goto error;
 	}
       rep = rep_arr[i + 1];
+      rep->repl_layout_digest.store (0);
 
       /* set disk_rep to the beginning of the i'th set element */
       disk_rep = repset + OR_SET_ELEMENT_OFFSET (repset, i);
