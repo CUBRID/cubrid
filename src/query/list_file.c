@@ -51,9 +51,13 @@
 #include "thread_manager.hpp"	// for thread_sleep
 #include "xasl.h"
 #include "xasl_cache.h"
+#include "language_support.h"
+#include "numeric_opfunc.h"
+#include "system_parameter.h"
 #if defined (SERVER_MODE)
 #include "bit.h"
 #endif /* SERVER_MODE */
+#include "lz4.h"
 
 #include <algorithm>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -3259,6 +3263,968 @@ qfile_print_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p)
 /*
  * Sorting Related Routines
  */
+/*
+ * The normalized key of a sort record (CBRD-28357)
+ *
+ * The normalized key of a sort record is its first nk_nkeys keys as one byte string such that memcmp of two of them
+ * (the shorter first when one is a prefix of the other) orders the records as the keys do with their sort_f, NULLS
+ * FIRST/LAST and DESC, and they are equal exactly when every one of those keys compares equal. The in-buffer sort of
+ * the sort module (sort_run_sort) orders the records on its bytes instead of calling sort_f once per key. It is not
+ * stored in the record: qfile_sort_rec_nk () builds its first bytes from the key columns of the record when the
+ * in-buffer sort needs them, so the records, the runs and the merge are as without it.
+ *
+ * Each key is a marker byte (NULL before or after any value, as NULLS FIRST/LAST say) and, unless NULL, the bytes of
+ * its value, inverted for DESC. A value's bytes are prefix-free (no value's bytes are a proper prefix of another
+ * one's), so the next key starts at the same place in two records whose earlier keys are equal:
+ *   - integers, DATE, TIME, TIMESTAMP, DATETIME, ENUM: big-endian, the sign bit flipped for a signed type
+ *   - FLOAT, DOUBLE, MONETARY: the IEEE bits with the sign rules (MR_CMP_FLOATING: -0.0 equals 0.0, a NaN equals a
+ *     NaN and is above everything)
+ *   - NUMERIC: sign, decimal exponent and the coefficient scaled to 40 digits, so values of different scales compare
+ *     by value
+ *   - strings: lang_sort_key_put () of the collation, when it has one
+ * A key whose sort_f has no such encoding (BIT, JSON, SET, a UCA collation, ...) ends the normalized key: nk_nkeys is
+ * the number of keys before it, and two records whose normalized keys are equal compare with sort_f.
+ *
+ * A sort whose keys are all fixed-size scalars (integers, floating point, date and time, ENUM) gets none (nk_nkeys 0):
+ * their sort_f is an inline comparison of a few bytes already, cheaper than building the bytes.
+ */
+
+#define QFILE_SORT_NK_NULL_FIRST        0x00
+#define QFILE_SORT_NK_VALUE             0x01
+#define QFILE_SORT_NK_NULL_LAST         0x02
+
+/* NUMERIC: the decimal exponent is stored with this bias, so it is positive and compares as unsigned */
+#define QFILE_SORT_NK_NUMERIC_EXP_BIAS  0x8000
+/* NUMERIC: the most decimal digits one multiplication by a power of ten in 64 bits scales the coefficient by */
+#define QFILE_SORT_NK_POW10_U64_MAX     19
+/* NUMERIC: the precision bits of the second header byte (the high bit is the sign of the scale) */
+#define QFILE_SORT_NK_NUMERIC_PREC_MASK 0x7F
+
+enum
+{
+  QFILE_SORT_NK_NONE = 0,
+  QFILE_SORT_NK_SHORT,
+  QFILE_SORT_NK_INT,
+  QFILE_SORT_NK_BIGINT,
+  QFILE_SORT_NK_FLOAT,
+  QFILE_SORT_NK_DOUBLE,
+  QFILE_SORT_NK_MONETARY,
+  QFILE_SORT_NK_UINT32,		/* DATE, TIME, TIMESTAMP (and with time zone) */
+  QFILE_SORT_NK_DATETIME,	/* DATETIME (and with time zone) */
+  QFILE_SORT_NK_ENUM,
+  QFILE_SORT_NK_NUMERIC,
+  QFILE_SORT_NK_STRING
+};
+
+#define QFILE_SORT_NK_PUT(dest, pos, cap, byte) \
+  do \
+    { \
+      if ((pos) < (cap)) \
+	{ \
+	  (dest)[(pos)] = (unsigned char) (byte); \
+	} \
+      (pos)++; \
+    } \
+  while (0)
+
+/* the encoding of a key whose comparator is sort_f, or QFILE_SORT_NK_NONE */
+static int
+qfile_sort_nk_kind_of (const SUBKEY_INFO * key)
+{
+  struct
+  {
+    const PR_TYPE *type;
+    int kind;
+  } fixed[] =
+  {
+    {
+    &tp_Short, QFILE_SORT_NK_SHORT},
+    {
+    &tp_Integer, QFILE_SORT_NK_INT},
+    {
+    &tp_Bigint, QFILE_SORT_NK_BIGINT},
+    {
+    &tp_Float, QFILE_SORT_NK_FLOAT},
+    {
+    &tp_Double, QFILE_SORT_NK_DOUBLE},
+    {
+    &tp_Monetary, QFILE_SORT_NK_MONETARY},
+    {
+    &tp_Date, QFILE_SORT_NK_UINT32},
+    {
+    &tp_Time, QFILE_SORT_NK_UINT32},
+    {
+    &tp_Utime, QFILE_SORT_NK_UINT32},
+    {
+    &tp_Timestamptz, QFILE_SORT_NK_UINT32},
+    {
+    &tp_Timestampltz, QFILE_SORT_NK_UINT32},
+    {
+    &tp_Datetime, QFILE_SORT_NK_DATETIME},
+    {
+    &tp_Datetimetz, QFILE_SORT_NK_DATETIME},
+    {
+    &tp_Datetimeltz, QFILE_SORT_NK_DATETIME},
+    {
+    &tp_Enumeration, QFILE_SORT_NK_ENUM}
+  };
+  size_t i;
+
+  if (key->use_cmp_dom || key->sort_f == NULL)
+    {
+      return QFILE_SORT_NK_NONE;
+    }
+
+  /* a fixed column is compared with the data_cmpdisk of its type, on its data_writeval bytes */
+  for (i = 0; i < DIM (fixed); i++)
+    {
+      if (key->sort_f == fixed[i].type->get_data_cmpdisk_function ())
+	{
+	  return fixed[i].kind;
+	}
+    }
+
+  /* NUMERIC: the index and data encodings are the same bytes, and so are their comparators */
+  if (key->sort_f == tp_Numeric.get_data_cmpdisk_function () || key->sort_f == tp_Numeric.get_index_cmpdisk_function ())
+    {
+      return QFILE_SORT_NK_NUMERIC;
+    }
+
+  if (key->sort_f == tp_String.get_data_cmpdisk_function () || key->sort_f == tp_String.get_index_cmpdisk_function ()
+      || key->sort_f == tp_Char.get_data_cmpdisk_function () || key->sort_f == tp_Char.get_index_cmpdisk_function ())
+    {
+      return QFILE_SORT_NK_STRING;
+    }
+
+  return QFILE_SORT_NK_NONE;
+}
+
+/*
+ * qfile_sort_nk_init () - decide the normalized key of a sort: the leading keys that have an encoding
+ */
+static void
+qfile_sort_nk_init (SORTKEY_INFO * key_info_p, QFILE_TUPLE_VALUE_TYPE_LIST * types)
+{
+  int i;
+
+  key_info_p->nk_nkeys = 0;
+  key_info_p->nk_key_cnt = key_info_p->nkeys;
+
+  for (i = 0; i < key_info_p->nkeys; i++)
+    {
+      SUBKEY_INFO *key = &key_info_p->key[i];
+      const TP_DOMAIN *cmp_dom;
+
+      key->nk_kind = qfile_sort_nk_kind_of (key);
+      key->nk_coll = NULL;
+      key->nk_lang_kind = LANG_SORT_KEY_NONE;
+      key->nk_ti = false;
+
+      if (key->nk_kind == QFILE_SORT_NK_STRING)
+	{
+	  /* the domain sort_f was given (qfile_initialize_sort_key_info) */
+	  cmp_dom = (key->col_dom->type->id == DB_TYPE_VARIABLE) ? types->domp[key->col] : key->col_dom;
+
+	  /* mr_data_cmpdisk_string ignores trailing spaces when the system parameter says so; CHAR always does
+	   * (mr_cmpdisk_char_internal) */
+	  key->nk_ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
+	  if ((key->sort_f == tp_Char.get_data_cmpdisk_function ()
+	       || key->sort_f == tp_Char.get_index_cmpdisk_function ()) && TP_DOMAIN_TYPE (cmp_dom) == DB_TYPE_CHAR)
+	    {
+	      key->nk_ti = true;
+	    }
+	  key->nk_coll = LANG_GET_COLLATION (TP_DOMAIN_COLLATION (cmp_dom));
+	  key->nk_lang_kind = lang_sort_key_kind ((const LANG_COLLATION *) key->nk_coll, key->nk_ti);
+	  if (key->nk_lang_kind == LANG_SORT_KEY_NONE)
+	    {
+	      key->nk_kind = QFILE_SORT_NK_NONE;
+	    }
+	}
+
+      if (key->nk_kind == QFILE_SORT_NK_NONE)
+	{
+	  break;
+	}
+    }
+
+  key_info_p->nk_nkeys = i;
+}
+
+/*
+ * qfile_sort_nk_limit () - keep the normalized key to the keys before key index nkeys (a key from it on compares in
+ *   another way, e.g. in the interpolation domain of MEDIAN), before the sort starts
+ */
+void
+qfile_sort_nk_limit (SORTKEY_INFO * key_info_p, int nkeys)
+{
+  if (key_info_p->nk_nkeys > nkeys)
+    {
+      key_info_p->nk_nkeys = MAX (nkeys, 0);
+    }
+}
+
+/* NUMERIC: the powers of ten one multiplication scales by, and 10^39 and 10^40 as 3 limbs (most significant first),
+ * the bounds of a coefficient scaled to 40 digits */
+struct qfile_sort_nk_pow10
+{
+  UINT64 u64[QFILE_SORT_NK_POW10_U64_MAX + 1];
+  UINT64 lo[3];			/* 10^(DB_MAX_NUMERIC_PRECISION - 1) */
+  UINT64 hi[3];			/* 10^DB_MAX_NUMERIC_PRECISION */
+
+    qfile_sort_nk_pow10 ()
+  {
+    int d;
+
+      u64[0] = 1;
+    for (d = 1; d <= QFILE_SORT_NK_POW10_U64_MAX; d++)
+      {
+	u64[d] = u64[d - 1] * 10;
+      }
+    lo[0] = 0;
+    lo[1] = 0;
+    lo[2] = 1;
+    for (d = DB_MAX_NUMERIC_PRECISION - 1; d > 0; d -= MIN (d, QFILE_SORT_NK_POW10_U64_MAX))
+      {
+	mul3 (lo, u64[MIN (d, QFILE_SORT_NK_POW10_U64_MAX)]);
+      }
+    hi[0] = lo[0];
+    hi[1] = lo[1];
+    hi[2] = lo[2];
+    mul3 (hi, 10);
+  }
+
+  static void mul3 (UINT64 * a, UINT64 m)
+  {
+    unsigned __int128 t;
+    UINT64 carry;
+
+    t = (unsigned __int128) a[2] * m;
+    a[2] = (UINT64) t;
+    carry = (UINT64) (t >> 64);
+    t = (unsigned __int128) a[1] * m + carry;
+    a[1] = (UINT64) t;
+    carry = (UINT64) (t >> 64);
+    a[0] = a[0] * m + carry;
+  }
+};
+
+static const qfile_sort_nk_pow10 &
+qfile_sort_nk_pow10_table (void)
+{
+  static const qfile_sort_nk_pow10 table;
+
+  return table;
+}
+
+static inline bool
+qfile_sort_nk_lt3 (const UINT64 * a, const UINT64 * b)
+{
+  return (a[0] != b[0]) ? (a[0] < b[0]) : (a[1] != b[1]) ? (a[1] < b[1]) : (a[2] < b[2]);
+}
+
+static inline UINT64
+qfile_sort_nk_get_be64 (const unsigned char *p)
+{
+  UINT64 v = 0;
+  int i;
+
+  for (i = 0; i < 8; i++)
+    {
+      v = (v << 8) | p[i];
+    }
+  return v;
+}
+
+/* scale a coefficient of nd digits to DB_MAX_NUMERIC_PRECISION digits */
+static inline void
+qfile_sort_nk_scale_numeric (const qfile_sort_nk_pow10 & p10, UINT64 * c, int nd)
+{
+  int k, step;
+
+  for (k = DB_MAX_NUMERIC_PRECISION - nd; k > 0; k -= step)
+    {
+      step = MIN (k, QFILE_SORT_NK_POW10_U64_MAX);
+      qfile_sort_nk_pow10::mul3 (c, p10.u64[step]);
+    }
+}
+
+/* nbytes of v, big-endian; none is written past cap */
+#define QFILE_SORT_NK_PUT_BE(dest, pos, cap, v, nbytes) \
+  do \
+    { \
+      int _b; \
+      if ((pos) >= (cap)) \
+	{ \
+	  (pos) += (nbytes); \
+	  break; \
+	} \
+      for (_b = (nbytes) - 1; _b >= 0; _b--) \
+	{ \
+	  QFILE_SORT_NK_PUT ((dest), (pos), (cap), ((v) >> (_b * 8)) & 0xFF); \
+	} \
+    } \
+  while (0)
+
+/*
+ * qfile_sort_nk_put_numeric () - a NUMERIC disk value: sign byte (negative first), then the decimal exponent e (the
+ *   value is c * 10^(e - 40) with c of exactly 40 digits) as 2 bytes and c as 17 bytes, inverted when negative.
+ *   numeric_db_value_compare () orders by the sign first (a negative zero too) and then by the value.
+ */
+static int
+qfile_sort_nk_put_numeric (const char *data, unsigned char *dest, int pos, int cap)
+{
+  const unsigned char *h = (const unsigned char *) data;
+  const qfile_sort_nk_pow10 & p10 = qfile_sort_nk_pow10_table ();
+  unsigned char buf[DB_NUMERIC_BUF_SIZE];
+  UINT64 c[3];
+  bool neg = (h[0] & NUMERIC_VALUE_SIGN_BIT_MASK) != 0;
+  int scale = (h[1] & NUMERIC_HEADER_SCALE_SIGN_BIT_MASK) ? -(int) h[2] : (int) h[2];
+  int start, nd, e, i;
+
+  QFILE_SORT_NK_PUT (dest, pos, cap, neg ? 0x00 : 0x01);
+  start = pos;
+  if (pos >= cap)
+    {
+      /* none of the rest is wanted: e, then c */
+      return pos + 2 + 1 + 8 + 8;
+    }
+
+  if (!numeric_repr_read_disk (buf, h + NUMERIC_HEADER_SIZE, h[0] & 0x7F))
+    {
+      assert (false);
+      memset (buf, 0, sizeof (buf));
+    }
+  c[0] = buf[0];
+  c[1] = qfile_sort_nk_get_be64 (buf + 1);
+  c[2] = qfile_sort_nk_get_be64 (buf + 9);
+
+  if (c[0] == 0 && c[1] == 0 && c[2] == 0)
+    {
+      /* zero: below every value of its sign */
+      e = 0;
+    }
+  else
+    {
+      /* the header carries the digits of the value (mr_data_writeval_numeric) */
+      UINT64 c0[3] = { c[0], c[1], c[2] };
+
+      nd = h[1] & QFILE_SORT_NK_NUMERIC_PREC_MASK;
+      if (nd < 1 || nd > DB_MAX_NUMERIC_PRECISION)
+	{
+	  nd = DB_MAX_NUMERIC_PRECISION;
+	}
+      qfile_sort_nk_scale_numeric (p10, c, nd);
+      if (qfile_sort_nk_lt3 (c, p10.lo) || !qfile_sort_nk_lt3 (c, p10.hi))
+	{
+	  /* the header digits do not match the coefficient: count them */
+	  assert (false);
+	  nd = numeric_get_precision_digits (buf);
+	  c[0] = c0[0];
+	  c[1] = c0[1];
+	  c[2] = c0[2];
+	  qfile_sort_nk_scale_numeric (p10, c, nd);
+	}
+      e = nd - scale + QFILE_SORT_NK_NUMERIC_EXP_BIAS;
+      assert (e > 0 && e <= 0xFFFF);
+    }
+
+  QFILE_SORT_NK_PUT_BE (dest, pos, cap, (unsigned int) e, 2);
+  QFILE_SORT_NK_PUT (dest, pos, cap, c[0] & 0xFF);
+  QFILE_SORT_NK_PUT_BE (dest, pos, cap, c[1], 8);
+  QFILE_SORT_NK_PUT_BE (dest, pos, cap, c[2], 8);
+
+  if (neg)
+    {
+      for (i = start; i < MIN (pos, cap); i++)
+	{
+	  dest[i] = ~dest[i];
+	}
+    }
+  return pos;
+}
+
+/* the functions that build a normalized key: copied into qfile_sort_rec_nk () and qfile_sort_rec_nk_from (), so the
+ * first does not test for a place to go on from at every key and char */
+#if defined(__GNUC__)
+#define QFILE_SORT_NK_INLINE    inline __attribute__ ((always_inline))
+#else
+#define QFILE_SORT_NK_INLINE    inline
+#endif
+
+/* the most bytes of a compressed string decompressed for the first bytes of its key (qfile_sort_nk_put_string) */
+#define QFILE_SORT_NK_PARTIAL_MAX 1024
+
+/*
+ * qfile_sort_nk_put_string () - a string in the index encoding mr_data_cmpdisk_string () reads: its size byte and
+ *   chars, or the compressed form
+ *   When the key is wanted only up to limit, a compressed string is decompressed only up to as many bytes as limit
+ *   chars can take. The key of that part has the first bytes of the whole key when it reaches limit: a char's code
+ *   does not depend on the chars after it, but the zero weights before the end that fastcmp ignores are left out, and
+ *   those are only left out when the key stops short of limit (then the whole string is decompressed).
+ *   src(in): the bytes of the string whose key is before pos (0: the whole string)
+ *   resume(in/out): if not NULL, where the key can go on from within cap (lang_sort_key_put ()), when that is past it
+ */
+static QFILE_SORT_NK_INLINE int
+qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned char *dest, int pos, int cap, int limit,
+			  int src, QFILE_SORT_NK_RESUME * resume)
+{
+  const LANG_COLLATION *coll = (const LANG_COLLATION *) key->nk_coll;
+  const LANG_SORT_KEY_KIND kind = (LANG_SORT_KEY_KIND) key->nk_lang_kind;
+  int str_length = OR_GET_BYTE (data);
+  int len, room, rsrc = 0, rlen = 0;
+  int *p_rsrc = (resume != NULL && pos <= cap) ? &rsrc : NULL;
+
+  room = MAX (cap - pos, 0);
+  if (str_length < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+    {
+      assert (src <= str_length);
+      len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) data + OR_BYTE_SIZE + src,
+			       str_length - src, dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
+    }
+  else
+    {
+      OR_BUF buf;
+      int compressed_length = 0, decompressed_length = 0;
+      char *string;
+      char part[QFILE_SORT_NK_PARTIAL_MAX];
+      int want, size;
+
+      or_init (&buf, (char *) data, 0);
+      if (or_get_varchar_compression_lengths (&buf, &compressed_length, &decompressed_length) != NO_ERROR)
+	{
+	  return -1;
+	}
+      if (compressed_length <= 0)
+	{
+	  /* stored as it is */
+	  assert (src <= decompressed_length);
+	  len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) buf.ptr + src,
+				   decompressed_length - src, dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
+	  goto end;
+	}
+
+      /* a char is at most 4 bytes and has a code of 1 byte at least */
+      want = src + 4 * MAX (limit - pos, 1) + 4;
+      if (want < decompressed_length && want <= (int) sizeof (part))
+	{
+	  size = LZ4_decompress_safe_partial (buf.ptr, part, compressed_length, want, (int) sizeof (part));
+	  if (size >= want)
+	    {
+	      if (kind == LANG_SORT_KEY_UTF8)
+		{
+		  /* without the last char, which may be cut */
+		  for (size--; size > 0 && ((unsigned char) part[size] & 0xC0) == 0x80; size--)
+		    {
+		      ;
+		    }
+		}
+	      if (size > src)
+		{
+		  len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) part + src, size - src,
+					   dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
+		  if (len >= limit - pos)
+		    {
+		      goto end;
+		    }
+		  rsrc = rlen = 0;
+		}
+	    }
+	}
+
+      string = (char *) db_private_alloc (NULL, decompressed_length + 1);
+      if (string == NULL)
+	{
+	  return -1;
+	}
+      if (pr_get_compressed_data_from_buffer (&buf, string, compressed_length, decompressed_length) != NO_ERROR)
+	{
+	  db_private_free_and_init (NULL, string);
+	  return -1;
+	}
+      assert (src <= decompressed_length);
+      len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) string + src,
+			       decompressed_length - src, dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
+      db_private_free_and_init (NULL, string);
+    }
+
+end:
+  if (len < 0)
+    {
+      return -1;
+    }
+  if (p_rsrc != NULL)
+    {
+      resume->src = src + rsrc;
+      resume->pos = pos + rlen;
+    }
+  return pos + len;
+}
+
+/*
+ * qfile_sort_nk_put_key () - write the bytes of one key (its marker and value) from pos
+ *   return: the position past them, or -1 on error; only the bytes before cap are written, and a string stops at limit
+ *   src(in): -1, or for a string, the bytes of it whose key is before pos (its marker and those are not written again)
+ *   resume(in/out): if not NULL, for a string, where the key can go on from within cap, when that is past it
+ */
+static QFILE_SORT_NK_INLINE int
+qfile_sort_nk_put_key (const SUBKEY_INFO * key, const char *data, bool is_null, unsigned char *dest, int pos, int cap,
+		       int limit, int src, QFILE_SORT_NK_RESUME * resume)
+{
+  int start;
+
+  if (src >= 0)
+    {
+      /* on in a string */
+      assert (!is_null && key->nk_kind == QFILE_SORT_NK_STRING);
+      start = pos;
+      pos = qfile_sort_nk_put_string (key, data, dest, pos, cap, limit, src, resume);
+      goto end;
+    }
+  if (is_null)
+    {
+      QFILE_SORT_NK_PUT (dest, pos, cap, key->is_nulls_first ? QFILE_SORT_NK_NULL_FIRST : QFILE_SORT_NK_NULL_LAST);
+      return pos;
+    }
+  QFILE_SORT_NK_PUT (dest, pos, cap, QFILE_SORT_NK_VALUE);
+
+  start = pos;
+  switch (key->nk_kind)
+    {
+    case QFILE_SORT_NK_SHORT:
+      {
+	unsigned int v = (unsigned short) OR_GET_SHORT (data) ^ 0x8000;
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 2);
+      }
+      break;
+
+    case QFILE_SORT_NK_INT:
+      {
+	unsigned int v = (unsigned int) OR_GET_INT (data) ^ 0x80000000U;
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 4);
+      }
+      break;
+
+    case QFILE_SORT_NK_BIGINT:
+      {
+	DB_BIGINT b;
+	UINT64 v;
+	OR_GET_BIGINT (data, &b);
+	v = (UINT64) b ^ ((UINT64) 1 << 63);
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 8);
+      }
+      break;
+
+    case QFILE_SORT_NK_FLOAT:
+      {
+	float f;
+	UINT32 v;
+	OR_GET_FLOAT (data, &f);
+	if (isnan (f))
+	  {
+	    v = 0xFFFFFFFFU;
+	  }
+	else
+	  {
+	    if (f == 0.0f)
+	      {
+		f = 0.0f;	/* -0.0 equals 0.0 */
+	      }
+	    memcpy (&v, &f, sizeof (v));
+	    v = (v & 0x80000000U) ? ~v : (v | 0x80000000U);
+	  }
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 4);
+      }
+      break;
+
+    case QFILE_SORT_NK_DOUBLE:
+    case QFILE_SORT_NK_MONETARY:
+      {
+	double d;
+	UINT64 v;
+	if (key->nk_kind == QFILE_SORT_NK_DOUBLE)
+	  {
+	    OR_GET_DOUBLE (data, &d);
+	  }
+	else
+	  {
+	    DB_MONETARY m;
+	    OR_GET_MONETARY (data, &m);
+	    d = m.amount;
+	  }
+	if (isnan (d))
+	  {
+	    v = ~(UINT64) 0;
+	  }
+	else
+	  {
+	    if (d == 0.0)
+	      {
+		d = 0.0;
+	      }
+	    memcpy (&v, &d, sizeof (v));
+	    v = (v & ((UINT64) 1 << 63)) ? ~v : (v | ((UINT64) 1 << 63));
+	  }
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 8);
+      }
+      break;
+
+    case QFILE_SORT_NK_UINT32:
+      {
+	/* DB_DATE, DB_TIME and DB_TIMESTAMP are unsigned int, compared as such (OR_GET_DATE/TIME/UTIME) */
+	unsigned int v = (unsigned int) OR_GET_INT (data);
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 4);
+      }
+      break;
+
+    case QFILE_SORT_NK_DATETIME:
+      {
+	DB_DATETIME dt;
+	OR_GET_DATETIME (data, &dt);
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, (unsigned int) dt.date, 4);
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, (unsigned int) dt.time, 4);
+      }
+      break;
+
+    case QFILE_SORT_NK_ENUM:
+      {
+	unsigned int v = (unsigned short) OR_GET_SHORT (data);
+	QFILE_SORT_NK_PUT_BE (dest, pos, cap, v, 2);
+      }
+      break;
+
+    case QFILE_SORT_NK_NUMERIC:
+      pos = qfile_sort_nk_put_numeric (data, dest, pos, cap);
+      break;
+
+    case QFILE_SORT_NK_STRING:
+      pos = qfile_sort_nk_put_string (key, data, dest, pos, cap, limit, 0, resume);
+      break;
+
+    default:
+      assert (false);
+      return -1;
+    }
+
+end:
+  if (pos < 0)
+    {
+      return -1;
+    }
+  if (key->is_desc)
+    {
+      int j;
+      for (j = start; j < MIN (pos, cap); j++)
+	{
+	  dest[j] = ~dest[j];
+	}
+    }
+  return pos;
+}
+
+/*
+ * qfile_sort_rec_nk_internal () - qfile_sort_rec_nk () and qfile_sort_rec_nk_from ()
+ *   src(in): -1, or the bytes of the string of key whose key is before pos
+ *   resume(out): if not NULL, the last place within cap the normalized key can go on from
+ */
+static QFILE_SORT_NK_INLINE int
+qfile_sort_rec_nk_internal (const SORTKEY_INFO * key_info_p, const char *rec, int key, int pos, int src,
+			    int *key_start, unsigned char *dest, int cap, QFILE_SORT_NK_RESUME * resume)
+{
+  const SORT_REC *sort_rec = (const SORT_REC *) rec;
+  QFILE_TUPLE_RECORD slot = QFILE_TUPLE_RECORD_INITIALIZER;
+  const char *data;
+  int len, i;
+  bool is_null;
+
+  assert (key_info_p->nk_nkeys > 0);
+  assert (key >= 0 && key < key_info_p->nk_nkeys && pos >= 0);
+
+  if (key_info_p->use_original)
+    {
+      /* P_sort_key: the key mini tuple */
+      qfile_slot_set_tuple_ptr_and_layout (&slot, PTR_ALIGN (&(sort_rec->s.original.body[0]), MAX_ALIGNMENT), 0,
+					   &key_info_p->key_tl);
+    }
+
+  for (i = key; i < key_info_p->nk_nkeys && pos <= cap; i++)
+    {
+      if (key_start != NULL)
+	{
+	  key_start[i] = pos;
+	}
+      if (resume != NULL)
+	{
+	  resume->key = i;
+	  resume->pos = pos;
+	  resume->src = src;
+	}
+      if (key_info_p->use_original)
+	{
+	  data = qfile_slot_get_column_data (&slot, i, &len, &is_null);
+	}
+      else
+	{
+	  /* A_sort_key: offset[] (0 = NULL) */
+	  is_null = (sort_rec->s.offset[i] == 0);
+	  data = is_null ? NULL : rec + sort_rec->s.offset[i];
+	}
+      pos = qfile_sort_nk_put_key (&key_info_p->key[i], data, is_null, dest, pos, cap, cap + 1, src, resume);
+      if (pos < 0)
+	{
+	  return -1;
+	}
+      src = -1;
+    }
+
+  return pos;
+}
+
+/*
+ * qfile_sort_rec_nk () - build the first bytes of the normalized key of a sort record from its key columns
+ *   return: the length of the normalized key, or a value above cap when it is longer (the encoding stops there); -1 on
+ *           error
+ *   key_info_p(in): with nk_nkeys > 0
+ *   rec(in): the sort record
+ *   key(in), pos(in): start with the key of this index, whose bytes start at pos (0 and 0 for the whole key; the
+ *                     bytes of each key are told apart from those of a longer value, so records whose first pos bytes
+ *                     are equal have their keys start at the same places there)
+ *   key_start(out): if not NULL, where the bytes of each key from key on start, for the keys started before cap
+ *   dest(out): bytes [pos, cap) of the normalized key (fewer when it is shorter)
+ *   cap(in): how many bytes are wanted
+ */
+int
+qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, int key, int pos, int *key_start,
+		   unsigned char *dest, int cap)
+{
+  return qfile_sort_rec_nk_internal (key_info_p, rec, key, pos, -1, key_start, dest, cap, NULL);
+}
+
+/*
+ * qfile_sort_rec_nk_from () - qfile_sort_rec_nk () from a place an earlier build of the same record gave, so the bytes
+ *   before it are not built again
+ *   return: as qfile_sort_rec_nk ()
+ *   resume(in/out): in: where to go on from ({0, 0, -1}: the start); out: the last place within cap to go on from
+ *   key_start(out): as qfile_sort_rec_nk () (for the key resume->key and after it)
+ *   dest(out): bytes [resume->pos, cap) of the normalized key
+ */
+int
+qfile_sort_rec_nk_from (const SORTKEY_INFO * key_info_p, const char *rec, QFILE_SORT_NK_RESUME * resume,
+			int *key_start, unsigned char *dest, int cap)
+{
+  assert (resume->pos <= cap);
+  return qfile_sort_rec_nk_internal (key_info_p, rec, resume->key, resume->pos, resume->src, key_start, dest, cap,
+				     resume);
+}
+
+/*
+ * qfile_sort_rec_cmp_from () - qfile_compare_partial_sort_record () of two sort records whose keys before start are
+ *   known to be equal (their normalized keys are equal and hold those keys whole): the keys from start on
+ *   key_info_p(in): with use_original (P_sort_key)
+ *   start(in): the first key compared
+ */
+int
+qfile_sort_rec_cmp_from (SORTKEY_INFO * key_info_p, const char *rec0, const char *rec1, int start)
+{
+  const QFILE_TUPLE_VALUE_TYPE_LIST *type_list = &key_info_p->key_tl;
+  const SORT_REC *k0 = (const SORT_REC *) rec0;
+  const SORT_REC *k1 = (const SORT_REC *) rec1;
+  const char *t0, *t1, *b0, *b1, *d0, *d1;
+  int i, n = key_info_p->nkeys, order = 0, off0 = 0, off1 = 0, l0, l1, h0, h1;
+
+  assert (key_info_p->use_original && start >= 0 && start <= n);
+
+  t0 = PTR_ALIGN (&(k0->s.original.body[0]), MAX_ALIGNMENT);
+  t1 = PTR_ALIGN (&(k1->s.original.body[0]), MAX_ALIGNMENT);
+  if (!QFILE_GET_TUPLE_HAS_NULL (t0) && !QFILE_GET_TUPLE_HAS_NULL (t1))
+    {
+      /* as the second tier of qfile_compare_partial_sort_record (): walk the key mini tuples, comparing from start */
+      b0 = t0 + type_list->data_offset[0];
+      b1 = t1 + type_list->data_offset[0];
+      for (i = 0; i < n; i++)
+	{
+	  const QFILE_COL_LAYOUT *c = &type_list->column_layout_array[i];
+	  SUBKEY_INFO *key = &key_info_p->key[i];
+
+	  if (c->kind == QFILE_COL_FIXED)
+	    {
+	      off0 = DB_ALIGN (off0, c->alignby);
+	      off1 = DB_ALIGN (off1, c->alignby);
+	      d0 = b0 + off0;
+	      d1 = b1 + off1;
+	      l0 = l1 = c->size;
+	      off0 += c->size;
+	      off1 += c->size;
+	    }
+	  else if (c->value_format == QFILE_VALUE_DIRECT)
+	    {
+	      l0 = qfile_var_hdr_decode (b0 + off0, &h0);
+	      l1 = qfile_var_hdr_decode (b1 + off1, &h1);
+	      d0 = b0 + off0 + h0;
+	      d1 = b1 + off1 + h1;
+	      off0 += h0 + l0;
+	      off1 += h1 + l1;
+	    }
+	  else
+	    {
+	      break;
+	    }
+	  if (i < start)
+	    {
+	      continue;
+	    }
+
+	  if (key->use_cmp_dom)
+	    {
+	      order = qfile_compare_with_interpolation_domain (c, d0, l0, d1, l1, key, key_info_p);
+	    }
+	  else
+	    {
+	      order = (*key->sort_f) ((void *) d0, (void *) d1, key->col_dom, 0, 1, NULL);
+	    }
+	  if (key->is_desc)
+	    {
+	      order = -order;
+	    }
+	  if (order != 0)
+	    {
+	      return order;
+	    }
+	}
+      if (i == n)
+	{
+	  return 0;
+	}
+      /* a COMPOSITE key: the general way from the key it is at */
+      start = MAX (start, i);
+    }
+
+  {
+    QFILE_TUPLE_RECORD s0 = QFILE_TUPLE_RECORD_INITIALIZER;
+    QFILE_TUPLE_RECORD s1 = QFILE_TUPLE_RECORD_INITIALIZER;
+    bool null0, null1;
+
+    qfile_slot_set_tuple_ptr_and_layout (&s0, (char *) t0, 0, &key_info_p->key_tl);
+    qfile_slot_set_tuple_ptr_and_layout (&s1, (char *) t1, 0, &key_info_p->key_tl);
+    for (i = start; i < n; i++)
+      {
+	const QFILE_COL_LAYOUT *c = &key_info_p->key_tl.column_layout_array[i];
+
+	d0 = qfile_slot_get_column_data (&s0, i, &l0, &null0);
+	d1 = qfile_slot_get_column_data (&s1, i, &l1, &null1);
+	if (!null0 && !null1)
+	  {
+	    if (key_info_p->key[i].use_cmp_dom)
+	      {
+		order = qfile_compare_with_interpolation_domain (c, d0, l0, d1, l1, &key_info_p->key[i], key_info_p);
+	      }
+	    else
+	      {
+		order = (*key_info_p->key[i].sort_f) ((void *) d0, (void *) d1, key_info_p->key[i].col_dom, 0, 1, NULL);
+	      }
+	    order = key_info_p->key[i].is_desc ? -order : order;
+	  }
+	else
+	  {
+	    order = qfile_compare_with_null_value (null0 ? 0 : 1, null1 ? 0 : 1, key_info_p->key[i]);
+	  }
+	if (order != 0)
+	  {
+	    return order;
+	  }
+      }
+  }
+  return 0;
+}
+
+/*
+ * qfile_sort_rec_same_keys () - whether two sort records hold the same key bytes, so their keys are equal; false when
+ *   that is not known cheaply (the keys may still be equal)
+ */
+bool
+qfile_sort_rec_same_keys (const SORTKEY_INFO * key_info_p, const char *rec1, const char *rec2)
+{
+  const QFILE_TUPLE_VALUE_TYPE_LIST *type_list = &key_info_p->key_tl;
+  const char *t1, *t2, *bm, *b1, *b2;
+  int len, data, off = 0, w, h, i;
+  bool has_null;
+
+  if (!key_info_p->use_original)
+    {
+      return false;
+    }
+
+  /* P_sort_key: the key mini tuples; the length word (with the null flag), the null bitmap and the bytes of each key
+   * value, column by column: the padding between them is left as the sort buffer held it (qfile_tuple_fill ()) */
+  t1 = PTR_ALIGN (&(((const SORT_REC *) rec1)->s.original.body[0]), MAX_ALIGNMENT);
+  t2 = PTR_ALIGN (&(((const SORT_REC *) rec2)->s.original.body[0]), MAX_ALIGNMENT);
+  if (OR_GET_INT (t1 + QFILE_TUPLE_LENGTH_OFFSET) != OR_GET_INT (t2 + QFILE_TUPLE_LENGTH_OFFSET))
+    {
+      return false;
+    }
+  len = QFILE_GET_TUPLE_LENGTH (t1);
+  has_null = QFILE_GET_TUPLE_HAS_NULL (t1);
+  bm = t1 + type_list->hdr_size;
+  if (has_null && memcmp (bm, t2 + type_list->hdr_size, type_list->bitmap_size) != 0)
+    {
+      return false;
+    }
+  data = type_list->data_offset[has_null ? 1 : 0];
+  b1 = t1 + data;
+  b2 = t2 + data;
+  for (i = 0; i < type_list->type_cnt; i++)
+    {
+      const QFILE_COL_LAYOUT *c = &type_list->column_layout_array[i];
+
+      if (has_null && !QFILE_BITMAP_IS_BOUND (bm, i))
+	{
+	  /* NULL: no bytes */
+	  continue;
+	}
+      if (c->kind == QFILE_COL_FIXED)
+	{
+	  off = DB_ALIGN (off, c->alignby);
+	  w = c->size;
+	}
+      else if (c->value_format == QFILE_VALUE_DIRECT)
+	{
+	  /* the length header of the other value is compared with the bytes */
+	  w = qfile_var_hdr_decode (b1 + off, &h);
+	  w += h;
+	}
+      else
+	{
+	  /* a layout not walked here: the rest as bytes */
+	  return memcmp (b1 + off, b2 + off, len - data - off) == 0;
+	}
+      if (memcmp (b1 + off, b2 + off, w) != 0)
+	{
+	  return false;
+	}
+      off += w;
+    }
+  return true;
+}
+
+/*
+ * qfile_sort_nk_key_info () - the key info of a sort whose records the comparator cmp_fn orders as their normalized
+ *   keys do (the sort module's in-buffer sort), or NULL
+ */
+SORTKEY_INFO *
+qfile_sort_nk_key_info (SORT_CMP_FUNC * cmp_fn, void *cmp_arg)
+{
+  SORTKEY_INFO *key_info_p = (SORTKEY_INFO *) cmp_arg;
+
+  if ((cmp_fn != &qfile_compare_partial_sort_record && cmp_fn != &qfile_compare_all_sort_record) || cmp_arg == NULL)
+    {
+      return NULL;
+    }
+  if (key_info_p->nk_nkeys <= 0 || key_info_p->nkeys != key_info_p->nk_key_cnt)
+    {
+      return NULL;
+    }
+  return key_info_p;
+}
+
 
 /* qfile_make_sort_key () -
  *   return:
@@ -4735,6 +5701,8 @@ qfile_initialize_sort_key_info (SORTKEY_INFO * key_info_p, SORT_LIST * list_p, Q
       subkey->sort_f = qfile_col_cmpdisk_function (&key_info_p->key_tl.column_layout_array[i], cmp_dom);
     }
 
+  qfile_sort_nk_init (key_info_p, types);
+
   if (key_info_p->use_original && qfile_init_sort_rest_columns (key_info_p, types) != NO_ERROR)
     {
       qfile_clear_sort_key_info (key_info_p);
@@ -4806,6 +5774,8 @@ qfile_init_empty_sort_key_info (SORTKEY_INFO * key_info_p)
   key_info_p->nkeys = 0;
   key_info_p->use_original = 1;
   key_info_p->key = NULL;
+  key_info_p->nk_nkeys = 0;
+  key_info_p->nk_key_cnt = 0;
   key_info_p->error = NO_ERROR;
   SORTKEY_INFO_INIT_CARRY (key_info_p);
   key_info_p->carry_tuple = SORT_CARRY_NO;	/* no column layout to carry with */
