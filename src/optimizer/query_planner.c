@@ -334,7 +334,6 @@ static void qo_sscan_cost (QO_PLAN *);
 static void qo_iscan_cost (QO_PLAN *);
 static void qo_plan_uncover_cost (QO_PLAN * plan, bool nl_outer, double *io, double *cpu);
 static double qo_plan_list_input_cost (QO_PLAN * plan);
-static bool qo_index_forbids_key_filter (QO_ENV *, QO_NODE *, QO_INDEX_ENTRY *);
 static void qo_sort_cost (QO_PLAN *);
 static void qo_mjoin_cost (QO_PLAN *);
 static double qo_sort_io_cost (double objects, double pages);
@@ -3203,8 +3202,7 @@ qo_index_has_bit_attr (QO_INDEX_ENTRY * index_entryp)
 
 /*
  * qo_index_forbids_key_filter () - true when the index cannot host key-filter
- *   terms, so a residual LIKE stays a data filter and its derived range must
- *   remain the row-count upper bound.
+ *   terms, so the terms that are not key ranges stay data filters.
  *   return: true if key-filters are disabled for this index
  *   env(in):
  *   node(in):
@@ -3212,7 +3210,7 @@ qo_index_has_bit_attr (QO_INDEX_ENTRY * index_entryp)
  *
  * note: The key has no function arguments, so a function index needs its result routed from the key.
  */
-static bool
+bool
 qo_index_forbids_key_filter (QO_ENV * env, QO_NODE * node, QO_INDEX_ENTRY * index_entryp)
 {
   return (index_entryp->constraints->func_index_info != NULL && index_entryp->cover_segments == false
