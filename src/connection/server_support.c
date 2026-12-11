@@ -2294,10 +2294,16 @@ css_server_task::execute (context_type &thread_ref)
   thread_ref.conn_entry = NULL;
   thread_ref.m_status = cubthread::entry::status::TS_FREE;
 
-  if (m_conn.end_working_task () == 0 && m_conn.status == CONN_CLOSING)
+  /* Ask for the close while this task still holds its count: once the count drops, the connection worker may free
+   * the connection and the next accept may reuse it, so m_conn must not be touched after end_working_task. The close
+   * handler retries until the count is zero. Every task that ends while closing asks, not only the last one: before
+   * the decrement, two tasks ending together can both see a count of 2, and then neither would ask. */
+  if (m_conn.status == CONN_CLOSING)
     {
       css_request_shutdown_conn (&m_conn, static_cast <uint8_t> (cubconn::connection::ignore_level::DONT_IGNORE), false, 0 /* no wait */);
     }
+
+  (void) m_conn.end_working_task ();
 }
 
 void
