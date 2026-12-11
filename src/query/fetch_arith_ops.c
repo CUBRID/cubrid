@@ -1079,7 +1079,11 @@ fetch_op_default (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   ARITH_TYPE *arithptr = a->arithptr;
   DB_VALUE *peek_right = a->peek_right;
 
-  qdata_copy_db_value (arithptr->value, peek_right);
+  /* a failed copy (out of memory) is an error, as in fetch_op_prior () */
+  if (!qdata_copy_db_value (arithptr->value, peek_right))
+    {
+      return ER_FAILED;
+    }
   return NO_ERROR;
 }
 
@@ -2358,13 +2362,15 @@ fetch_op_unix_timestamp (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
       /* get the local time of the system */
       util_get_second_and_ms_since_epoch (&sec, &millisec);
       c_time_struct = localtime_r (&sec, &tm_val);
-
-      if (c_time_struct != NULL)
+      if (c_time_struct == NULL)
 	{
-	  db_datetime_encode (&sys_datetime, c_time_struct->tm_mon + 1, c_time_struct->tm_mday,
-			      c_time_struct->tm_year + 1900, c_time_struct->tm_hour, c_time_struct->tm_min,
-			      c_time_struct->tm_sec, millisec);
+	  /* no local time: sys_datetime would be read unset (as db_sys_date_and_epoch_time () refuses it) */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SYSTEM_DATE, 0);
+	  return ER_SYSTEM_DATE;
 	}
+      db_datetime_encode (&sys_datetime, c_time_struct->tm_mon + 1, c_time_struct->tm_mday,
+			  c_time_struct->tm_year + 1900, c_time_struct->tm_hour, c_time_struct->tm_min,
+			  c_time_struct->tm_sec, millisec);
 
       db_time = sys_datetime.time / 1000;
 
@@ -2532,7 +2538,7 @@ fetch_op_date_add (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_right = a->peek_right;
   DB_VALUE *peek_third = a->peek_third;
 
-  if (DB_IS_NULL (peek_left) || DB_IS_NULL (peek_right))
+  if (DB_IS_NULL (peek_left) || DB_IS_NULL (peek_right) || DB_IS_NULL (peek_third))
     {
       PRIM_SET_NULL (arithptr->value);
     }
@@ -2987,7 +2993,6 @@ fetch_op_to_date (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_left = a->peek_left;
   DB_VALUE *peek_right = a->peek_right;
   DB_VALUE *peek_third = a->peek_third;
-  TP_DOMAIN *arith_domain = a->arith_domain;
   TP_DOMAIN_STATUS dom_status;
 
   if (DB_IS_NULL (peek_left))
@@ -3002,7 +3007,7 @@ fetch_op_to_date (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
       dom_status = arith_cast_value (arithptr, 0, peek_left, &tval, &tp_Char_domain, &tp_Char_domain, ARITH_CAST_PLAIN);
       if (dom_status != DOMAIN_COMPATIBLE)
 	{
-	  (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, arith_domain);
+	  (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, &tp_Char_domain);	/* the cast that failed */
 	  return ER_FAILED;
 	}
       if (db_to_date (&tval, peek_right, peek_third, arithptr->value) != NO_ERROR)
@@ -3028,7 +3033,6 @@ fetch_op_to_time (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_left = a->peek_left;
   DB_VALUE *peek_right = a->peek_right;
   DB_VALUE *peek_third = a->peek_third;
-  TP_DOMAIN *arith_domain = a->arith_domain;
   TP_DOMAIN_STATUS dom_status;
 
   if (DB_IS_NULL (peek_left))
@@ -3043,7 +3047,7 @@ fetch_op_to_time (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
       dom_status = arith_cast_value (arithptr, 0, peek_left, &tval, &tp_Char_domain, &tp_Char_domain, ARITH_CAST_PLAIN);
       if (dom_status != DOMAIN_COMPATIBLE)
 	{
-	  (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, arith_domain);
+	  (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, &tp_Char_domain);	/* the cast that failed */
 	  return ER_FAILED;
 	}
       if (db_to_time (&tval, peek_right, peek_third, DB_TYPE_TIME, arithptr->value) != NO_ERROR)
@@ -3069,7 +3073,6 @@ fetch_op_to_timestamp (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_left = a->peek_left;
   DB_VALUE *peek_right = a->peek_right;
   DB_VALUE *peek_third = a->peek_third;
-  TP_DOMAIN *arith_domain = a->arith_domain;
   TP_DOMAIN_STATUS dom_status;
 
   if (DB_IS_NULL (peek_left))
@@ -3088,7 +3091,7 @@ fetch_op_to_timestamp (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	    arith_cast_value (arithptr, 0, peek_left, &tval, &tp_Char_domain, &tp_Char_domain, ARITH_CAST_PLAIN);
 	  if (dom_status != DOMAIN_COMPATIBLE)
 	    {
-	      (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, arith_domain);
+	      (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, &tp_Char_domain);	/* the cast that failed */
 	      return ER_FAILED;
 	    }
 	  if (db_to_timestamp (&tval, peek_right, peek_third, db_type, arithptr->value) != NO_ERROR)
@@ -3115,7 +3118,6 @@ fetch_op_to_datetime (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   DB_VALUE *peek_left = a->peek_left;
   DB_VALUE *peek_right = a->peek_right;
   DB_VALUE *peek_third = a->peek_third;
-  TP_DOMAIN *arith_domain = a->arith_domain;
   TP_DOMAIN_STATUS dom_status;
 
   if (DB_IS_NULL (peek_left))
@@ -3134,7 +3136,7 @@ fetch_op_to_datetime (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	    arith_cast_value (arithptr, 0, peek_left, &tval, &tp_Char_domain, &tp_Char_domain, ARITH_CAST_PLAIN);
 	  if (dom_status != DOMAIN_COMPATIBLE)
 	    {
-	      (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, arith_domain);
+	      (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, peek_left, &tp_Char_domain);	/* the cast that failed */
 	      return ER_FAILED;
 	    }
 	  if (db_to_datetime (&tval, peek_right, peek_third, db_type, arithptr->value) != NO_ERROR)
@@ -4478,7 +4480,8 @@ fetch_op_rand (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
 	      if (arithptr->rand_seed == NULL)
 		{
-		  return ER_FAILED;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (struct drand48_data));
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
 		}
 
 	      srand48_r ((long) db_get_int (peek_right), arithptr->rand_seed);
@@ -4537,7 +4540,8 @@ fetch_op_drand (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
 	      if (arithptr->rand_seed == NULL)
 		{
-		  return ER_FAILED;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (struct drand48_data));
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
 		}
 
 	      srand48_r ((long) db_get_int (peek_right), arithptr->rand_seed);
