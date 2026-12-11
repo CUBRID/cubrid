@@ -6378,8 +6378,15 @@ expr_compile_node_impl (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * comp
 	step->domain = NULL;
 	step->out = NULL;
 	step->arg1p = NULL;
-	/* stash the cell index in a parallel array via cse */
-	expr_cse_add (bctx, NULL, TYPE_POS_VALUE, vidx, -1, -1, cell, 0);
+	/* stash the cell index in a parallel array via cse -- only for a publish that runs once per execution.  Inside a
+	 * branch (a try operand, which keeps its CSE entries, or a CASE arm) the publish runs only when that range runs,
+	 * so it does not reach a use of the same position in another range: a WHERE distributed into
+	 * (a = 1 OR YEAR (CAST (? AS DATE)) > c) AND (b = 2 OR YEAR (CAST (? AS DATE)) > c) would read the cell of the
+	 * first copy in rows where only the second one runs (CBRD-28748).  Each such range publishes its own. */
+	if (bctx->in_branch == 0)
+	  {
+	    expr_cse_add (bctx, NULL, TYPE_POS_VALUE, vidx, -1, -1, cell, 0);
+	  }
 	/* the bound value array is fixed for a whole execution: publish once per
 	 * execution, not per row */
 	bctx->step_exec_prologue[step - bctx->steps] = (bctx->in_branch == 0);
@@ -7063,6 +7070,13 @@ expr_build_free_preds (EXPR_BUILD_CTX * bctx)
     {
       expr_pred_free ((EXPR_PRED *) bctx->steps[i].pred);
       bctx->steps[i].pred = NULL;
+      /* a nested-program step holds a reference of its own, apart from the nest memo's (expr_compile_nested ()):
+       * give it back as expr_build_rewind () does, or the program leaks on every abandoned compile (CBRD-28748) */
+      if (bctx->steps[i].kernel_id == EXPR_KID_nested_prog)
+	{
+	  expr_prog_free ((EXPR_PROG *) bctx->steps[i].fn);
+	  bctx->steps[i].fn = NULL;
+	}
     }
 }
 
