@@ -5921,12 +5921,7 @@ analyze_numeric_string (const char *astring, int astring_length, INTL_CODESET co
 		}
 	      frac_count++;
 	    }
-	  else if (*frac_first_sig_digit < 0)
-	    {
-	      /* fractional underflow: no significant digit found within representable bound → zero */
-	      pad_character_zero = true;
-	    }
-	  /* else: sig already found beyond bound — simply truncated; determine_prec_scale handles round/ovf */
+	  /* Digits beyond the bound are dropped and determine_prec_scale rounds the kept digits */
 	  parse_pos++;
 	  continue;
 	}
@@ -5949,7 +5944,8 @@ analyze_numeric_string (const char *astring, int astring_length, INTL_CODESET co
 	}
     }
 
-  if (pad_character_zero)
+  /* A value without a significant digit is zero, even without a leading zero (e.g. ".000") */
+  if (pad_character_zero || (has_digit && int_count == 0 && *frac_first_sig_digit < 0))
     {
       /* Zero padding case examples:
        * 0 : pad_character_zero(t), has_digit(f), int_count(0), frac_count(0)
@@ -6351,6 +6347,11 @@ numeric_coerce_string_to_num_status (const char *astring, int astring_length, IN
 	{
 	  ret = ER_IT_DATA_OVERFLOW;
 	  goto exit_on_error;
+	}
+      if (negate_value && num_string[strspn (num_string, "0")] == '\0')
+	{
+	  /* A value rounded to zero has no sign */
+	  negate_value = false;
 	}
     }
 
