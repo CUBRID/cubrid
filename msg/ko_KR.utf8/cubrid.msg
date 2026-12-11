@@ -1577,7 +1577,9 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 
 1434 CDC 또는 flashback 이 %4$lld|%5$d 에 기록된 변경의 out-of-row 값(head OOS OID %1$d|%2$d|%3$d)을 로그에서도 OOS 파일에서도 읽을 수 없습니다.
 
-1435 마지막 에러
+1435 데이터베이스 %1$s를 복사하지 않았습니다. stand-alone vacuum이 로그 전체를 처리하기 전에 멈췄고, 새 로그로 시작하는 복사본은 남은 작업을 잃게 됩니다. 에러 로그에서 vacuum 에러를 확인한 뒤 copydb를 다시 실행하십시오.
+
+1436 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
