@@ -164,7 +164,7 @@ static int do_create_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INF
 static int do_drop_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info);
 static int append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST * att_names,
 				   PT_NODE ** dropped_columns);
-static int drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns);
+static int drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_NODE ** dropped_columns);
 static int do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static int do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
@@ -3417,6 +3417,15 @@ do_drop_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   serial_object = do_get_serial_obj_id (&serial_obj_id, serial_class, name);
   if (serial_object == NULL)
     {
+      error = er_errid ();
+      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
+	  || error == ER_INTERRUPTED)
+	{
+	  /* the lookup failed; it does not tell the serial is missing */
+	  goto end;
+	}
+      error = NO_ERROR;
+
       if (statement->info.serial.if_exists)
 	{
 	  return NO_ERROR;
@@ -10151,7 +10160,15 @@ statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE 
 static void
 init_compile_context (PARSER_CONTEXT * parser)
 {
+  /* the plan text buffer is parser memory, freed only with the parser: hand it to this compilation instead of
+   * leaving it behind, or every recompilation with the same parser (a BIND_SENSITIVE replan, a plan variant)
+   * would add one */
+  char *sql_plan_buf = parser->context.sql_plan_buf;
+  int sql_plan_alloc_size = parser->context.sql_plan_alloc_size;
+
   memset (&parser->context, 0x00, sizeof (COMPILE_CONTEXT));
+  parser->context.sql_plan_buf = sql_plan_buf;
+  parser->context.sql_plan_alloc_size = sql_plan_alloc_size;
   parser->context.is_xasl_pinned_reference = (bool) parser->flag.is_xasl_pinned_reference;
   parser->context.recompile_xasl_pinned = (bool) parser->flag.recompile_xasl_pinned;
 }
@@ -17066,6 +17083,15 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   /* move blocks context added into parser's own list to avoid leaking them. */
   parser->string_blocks = context.string_blocks;
+  /* and keep what context made for later compilations with parser: the histogram copies, and a plan text buffer the
+   * subquery made larger -- while parser's own compilation has not started its plan text, which may sit in the old
+   * buffer */
+  parser->histogram_copies = context.histogram_copies;
+  if (parser->context.sql_plan_text == NULL)
+    {
+      parser->context.sql_plan_buf = context.context.sql_plan_buf;
+      parser->context.sql_plan_alloc_size = context.context.sql_plan_alloc_size;
+    }
 
   /* restore the flag */
   stmt->info.query.is_subquery = save_flag;
@@ -17738,9 +17764,18 @@ do_reserve_classinfo (PARSER_CONTEXT * parser, PT_NODE * statement, RESERVED_CLA
 	  class_obj = db_find_class (classname);
 	  if (class_obj == NULL)
 	    {
+	      error = er_errid ();
+	      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
+		  || error == ER_INTERRUPTED)
+		{
+		  /* the lookup failed; it does not tell the class is missing */
+		  goto error_exit;
+		}
+
 	      if (statement->info.drop.if_exists)
 		{
 		  er_clear ();
+		  error = NO_ERROR;
 		  continue;
 		}
 
@@ -21761,17 +21796,16 @@ append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST 
  * drop_labels_in_class () - drop the label of every attribute of a class for a DROP ... IN TABLE or IN SCHEMA
  *   return: error code
  *   parser(in): where the nodes of dropped_columns are allocated
- *   class_mop(in): the class
  *   class_(in): the class structure
  *   dropped_columns(in/out): with HA, the PT_DOT_ (table.column) of each attribute whose label is dropped is added
  */
 static int
-drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns)
+drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_NODE ** dropped_columns)
 {
   DB_NAMELIST *dropped = NULL;
   int error;
 
-  error = sensitivity_label_drop_all (class_mop, class_, HA_DISABLED ()? NULL : &dropped);
+  error = sensitivity_label_drop_all (class_, HA_DISABLED ()? NULL : &dropped);
   if (error == NO_ERROR)
     {
       error = append_dropped_columns (parser, class_, dropped, dropped_columns);
@@ -21810,7 +21844,7 @@ do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABE
 	  return error;
 	}
 
-      error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+      error = drop_labels_in_class (parser, class_, &info->dropped_columns);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -21907,7 +21941,7 @@ do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LAB
 	      continue;
 	    }
 
-	  error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+	  error = drop_labels_in_class (parser, class_, &info->dropped_columns);
 	  if (error != NO_ERROR)
 	    {
 	      goto end;
