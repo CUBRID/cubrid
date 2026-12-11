@@ -38,6 +38,7 @@
 #include "epoll.hpp"
 #include "span.hpp"
 #include "porting.h"
+#include "process_util.h"
 
 #include <tuple>
 #include <cstdint>
@@ -1377,6 +1378,11 @@ namespace cubconn::master
 	  }
 	else
 	  {
+	    if (!m_registered_once)
+	      {
+		/* ready: what the server prints from now on goes to its console log, not to the caller (CBRD-27443) */
+		(void) process_redirect_console ();
+	      }
 	    m_registered_once = true;
 	    NEXT_STATE (ctx, RecvRequestType);
 	  }
@@ -1397,6 +1403,11 @@ namespace cubconn::master
       case state::SendHBToMaster:
 	/* in HA mode, registered once the heartbeat registration has been sent.
 	 * (master may not send any request to a server on a slave node for a long time.) */
+	if (!m_registered_once)
+	  {
+	    /* ready: what the server prints from now on goes to its console log, not to the caller (CBRD-27443) */
+	    (void) process_redirect_console ();
+	  }
 	m_registered_once = true;
 	NEXT_STATE (ctx, RecvRequestType);
 	break;

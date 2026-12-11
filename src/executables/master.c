@@ -76,6 +76,7 @@
 #include "dbi.h"
 #include "util_func.h"
 #include "master_server_monitor.hpp"
+#include "process_util.h"
 
 static void css_master_error (const char *error_string);
 static int css_master_timeout (void);
@@ -1449,6 +1450,9 @@ main (int argc, char **argv)
       status = EXIT_FAILURE;
       goto cleanup;
     }
+#else /* WINDOWS */
+  /* before er_init, which may start the event handler (CBRD-27443) */
+  process_set_console_name ("cub_master_console.log");
 #endif /* WINDOWS */
 
   util_config_ret = master_util_config_startup ((argc > 1) ? argv[1] : NULL, &port_id);
@@ -1546,6 +1550,11 @@ main (int argc, char **argv)
   conn = __gv_cvar.css_make_conn (css_Master_socket_fd[1]);
   css_add_request_to_socket_queue (conn, false, NULL, css_Master_socket_fd[1], READ_WRITE, 0,
 				   &css_Master_socket_anchor);
+#if !defined(WINDOWS)
+  /* startup errors have reached whoever started the master in the background. from here on its output goes to the
+   * console log, so the starter's pipe sees EOF and the children the master starts do not inherit it (CBRD-27443). */
+  (void) process_redirect_console ();
+#endif
   css_master_loop ();
   css_master_cleanup (SIGINT);
   css_master_error (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MASTER, MASTER_MSG_EXITING));

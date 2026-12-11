@@ -302,7 +302,8 @@ static int process_heartbeat_util (HA_CONF * ha_conf, int command_type, int argc
 static int process_heartbeat_replication (HA_CONF * ha_conf, int argc, const char **argv);
 
 static int proc_execute_internal (const char *file, const char *args[], bool wait_child, bool close_output,
-				  bool close_err, bool hide_cmd_args, int *pid);
+				  bool close_err, bool hide_cmd_args, const char *console_name, int *pid);
+static int proc_execute_background (const char *file, const char *args[], const char *console_name, int *pid);
 static int proc_execute (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
 			 int *pid);
 static int proc_execute_hide_cmd_args (const char *file, const char *args[], bool wait_child, bool close_output,
@@ -775,7 +776,20 @@ util_service_version (const char *argv0)
 static int
 proc_execute (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err, int *out_pid)
 {
-  return proc_execute_internal (file, args, wait_child, close_output, close_err, false, out_pid);
+  return proc_execute_internal (file, args, wait_child, close_output, close_err, false, NULL, out_pid);
+}
+
+/*
+ * proc_execute_background - to fork/exec a process that outlives this utility
+ *
+ * The child gets /dev/null as standard input and none of the other descriptors of this utility (CBRD-27443).
+ * console_name is where its standard output and error go, relative to the log directory; NULL keeps them for a
+ * process that moves them itself once it is ready (cub_master, cub_server).
+ */
+static int
+proc_execute_background (const char *file, const char *args[], const char *console_name, int *out_pid)
+{
+  return proc_execute_internal (file, args, false, false, false, false, console_name, out_pid);
 }
 
 /*
@@ -787,13 +801,13 @@ static int
 proc_execute_hide_cmd_args (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
 			    int *out_pid)
 {
-  return proc_execute_internal (file, args, wait_child, close_output, close_err, true, out_pid);
+  return proc_execute_internal (file, args, wait_child, close_output, close_err, true, NULL, out_pid);
 }
 
 #if defined(WINDOWS)
 static int
 proc_execute_internal (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
-		       bool hide_cmd_args, int *out_pid)
+		       bool hide_cmd_args, const char *console_name, int *out_pid)
 {
   STARTUPINFO si;
   PROCESS_INFORMATION pi;
@@ -879,10 +893,11 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
 #else
 static int
 proc_execute_internal (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
-		       bool hide_cmd_args, int *out_pid)
+		       bool hide_cmd_args, const char *console_name, int *out_pid)
 {
   pid_t pid, tmp;
   char executable_path[PATH_MAX];
+  PROCESS_DETACH_INFO detach_info;
 
   if (out_pid)
     {
@@ -890,6 +905,11 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
     }
 
   (void) envvar_bindir_file (executable_path, PATH_MAX, file);
+
+  if (!wait_child)
+    {
+      process_detach_prepare (&detach_info, console_name);
+    }
 
   /* do not process SIGCHLD, a child process will be defunct */
   if (wait_child)
@@ -911,6 +931,12 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
     {
       /* a child process handle SIGCHLD to SIG_DFL */
       signal (SIGCHLD, SIG_DFL);
+      if (!wait_child)
+	{
+	  /* this utility is single-threaded, so setting the environment here is safe */
+	  setenv (PROCESS_BACKGROUND_ENV, "1", 1);
+	  process_detach_child (&detach_info);
+	}
       if (close_output)
 	{
 	  close (STDOUT_FILENO);
@@ -924,7 +950,8 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
       if (execv (executable_path, (char *const *) args) == -1)
 	{
 	  perror ("execv");
-	  return ER_GENERIC_ERROR;
+	  /* never return to the flow of the parent utility */
+	  _exit (127);
 	}
     }
   else
@@ -1029,7 +1056,7 @@ process_master (int command_type)
 #if !defined(WINDOWS)
 		    envvar_set ("NO_DAEMON", "true");
 #endif
-		    status = proc_execute (UTIL_MASTER_NAME, args, false, false, false, &pid);
+		    status = proc_execute_background (UTIL_MASTER_NAME, args, NULL, &pid);
 		    if (status != NO_ERROR)
 		      {
 			util_log_write_errstr ("Could not start master process.\n");
@@ -1788,7 +1815,7 @@ process_server (int command_type, int argc, char **argv, bool show_usage, bool c
 		{
 		  int pid;
 		  const char *args[] = { UTIL_CUBRID_NAME, token, NULL };
-		  status = proc_execute (UTIL_CUBRID_NAME, args, false, false, false, &pid);
+		  status = proc_execute_background (UTIL_CUBRID_NAME, args, NULL, &pid);
 
 		  if (status == NO_ERROR && !is_server_running (CHECK_SERVER, token, pid))
 		    {
@@ -2760,7 +2787,7 @@ process_manager (int command_type, bool process_window_service)
 	  else
 	    {
 	      const char *args[] = { UTIL_CUB_MANAGER_NAME, COMMAND_TYPE_START, NULL };
-	      cub_manager = proc_execute (UTIL_CUB_MANAGER_NAME, args, false, false, false, NULL);
+	      cub_manager = proc_execute_background (UTIL_CUB_MANAGER_NAME, args, "cub_manager_console.log", NULL);
 	    }
 
 	  status = (is_manager_running (1) == MANAGER_SERVER_RUNNING) ? NO_ERROR : ER_GENERIC_ERROR;
@@ -3386,7 +3413,10 @@ us_hb_copylogdb_start (dynamic_array * out_ap, HA_CONF * ha_conf, const char *db
 
 		  if (ha_mkdir (log_path, 0755))
 		    {
-		      status = proc_execute (UTIL_ADMIN_NAME, lw_argv, false, false, false, &pid);
+		      char console_name[PATH_MAX + 32];
+
+		      snprintf (console_name, sizeof (console_name), "%s_copylogdb_console.log", db_host);
+		      status = proc_execute_background (UTIL_ADMIN_NAME, lw_argv, console_name, &pid);
 
 		      if (status != NO_ERROR)
 			{
@@ -3667,7 +3697,10 @@ us_hb_applylogdb_start (dynamic_array * out_ap, HA_CONF * ha_conf, const char *d
 		      continue;
 		    }
 
-		  status = proc_execute (UTIL_ADMIN_NAME, la_argv, false, false, false, &pid);
+		  char console_name[PATH_MAX + 32];
+
+		  snprintf (console_name, sizeof (console_name), "%s_applylogdb_console.log", db_host);
+		  status = proc_execute_background (UTIL_ADMIN_NAME, la_argv, console_name, &pid);
 		  if (status != NO_ERROR)
 		    {
 		      goto ret;

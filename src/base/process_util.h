@@ -31,4 +31,37 @@ EXPORT_IMPORT int create_child_process (const char *path, const char *const argv
 
 EXPORT_IMPORT bool is_terminated_process (const int pid);
 EXPORT_IMPORT void terminate_process (const int pid);
+
+#if !defined(WINDOWS)
+/*
+ * A background process is one that outlives the command that starts it (cub_master, cub_server, cub_pl, HA
+ * utilities, broker processes, cub_manager, event handlers). It must not keep the descriptors of whoever started
+ * it: an inherited lock file stays locked and an inherited pipe never reaches EOF while the process lives.
+ * Every place that starts one calls process_detach_prepare () before fork and process_detach_child () in the
+ * child before exec.
+ */
+
+/* set by the cubrid utility in the master and the servers it starts. a process that has it moves its own
+ * standard output and error to its console log once it is ready (process_redirect_console). */
+#define PROCESS_BACKGROUND_ENV "CUBRID_BACKGROUND_PROCESS"
+
+typedef struct process_detach_info PROCESS_DETACH_INFO;
+struct process_detach_info
+{
+  unsigned int fd_limit;	/* limit of open files (capped), read before fork */
+  char console_path[PATH_MAX];	/* standard output and error of the child; empty keeps them */
+};
+
+EXPORT_IMPORT void process_detach_prepare (PROCESS_DETACH_INFO * info, const char *console_name);
+EXPORT_IMPORT void process_detach_child (const PROCESS_DETACH_INFO * info);
+EXPORT_IMPORT char *process_console_path (char *path, size_t size, const char *console_name);
+EXPORT_IMPORT void process_rotate_console (const char *console_name);
+EXPORT_IMPORT bool process_is_background (void);
+EXPORT_IMPORT void process_set_console_name (const char *console_name);
+EXPORT_IMPORT const char *process_get_console_name (void);
+EXPORT_IMPORT int process_redirect_console (void);
+EXPORT_IMPORT FILE *process_open_write_pipe (const char *command, const char *console_name, int *out_pid);
+EXPORT_IMPORT int process_close_write_pipe (FILE * fp, int pid);
+EXPORT_IMPORT int create_background_process (const char *path, const char *const argv[], const char *console_name);
+#endif /* !WINDOWS */
 #endif /* _PROCESS_UTIL_H_ */

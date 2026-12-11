@@ -88,6 +88,7 @@
 #include <time.h>
 #if !defined (WINDOWS)
 #include <unistd.h>
+#include "process_util.h"
 #endif /* !WINDOWS */
 
 #include <mutex>
@@ -306,7 +307,13 @@ static unsigned int er_Eid = 0;
 
 /* Event handler related */
 static FILE *er_Event_pipe = NULL;
+#if !defined(WINDOWS)
+static int er_Event_pid = -1;
+#endif
 static bool er_Event_started = false;
+
+static FILE *er_event_open (const char *command);
+static void er_event_close (bool wait_child);
 static jmp_buf er_Event_jmp_buf;
 static SIGNAL_HANDLER_FUNCTION saved_Sig_handler;
 
@@ -480,13 +487,56 @@ er_event (void)
 	}
       if (er_Event_pipe != NULL)
 	{
-	  fclose (er_Event_pipe);
-	  er_Event_pipe = NULL;
+	  er_event_close (false);
 	}
     }
 #if !defined(WINDOWS)
   os_set_signal_handler (SIGPIPE, saved_Sig_handler);
 #endif /* not WINDOWS */
+}
+
+/*
+ * er_event_open () - start the event handler
+ *   return: stream to the standard input of the handler, or NULL
+ *   command(in): event handler command
+ *
+ * Note: the handler lives as long as this process. It must not keep the descriptors of whoever started this process,
+ *       or a pipe to that caller never sees EOF (CBRD-27443); in a background process its output goes to the
+ *       console log of the process.
+ */
+static FILE *
+er_event_open (const char *command)
+{
+#if defined(WINDOWS)
+  return popen (command, "w");
+#else /* WINDOWS */
+  return process_open_write_pipe (command, process_get_console_name (), &er_Event_pid);
+#endif /* WINDOWS */
+}
+
+/*
+ * er_event_close () - close the pipe to the event handler
+ *   wait_child(in): wait for the handler to exit (as pclose); otherwise only close the stream (Windows only: on
+ *                   Linux the handler is always waited for, as fclose of a popen stream did, so it leaves no zombie)
+ */
+static void
+er_event_close (bool wait_child)
+{
+#if defined(WINDOWS)
+  if (wait_child)
+    {
+      pclose (er_Event_pipe);
+    }
+  else
+    {
+      fclose (er_Event_pipe);
+    }
+#else /* WINDOWS */
+  (void) wait_child;
+  (void) process_close_write_pipe (er_Event_pipe, er_Event_pid);
+  er_Event_pid = -1;
+#endif /* WINDOWS */
+  er_Event_pipe = NULL;
 }
 
 /*
@@ -515,11 +565,10 @@ er_event_init (void)
 		   (msg ? msg : "?"));
 
 	  fflush (er_Event_pipe);
-	  pclose (er_Event_pipe);
-	  er_Event_pipe = NULL;
+	  er_event_close (true);
 	}
 
-      er_Event_pipe = popen (prm_get_string_value (PRM_ID_EVENT_HANDLER), "w");
+      er_Event_pipe = er_event_open (prm_get_string_value (PRM_ID_EVENT_HANDLER));
       if (er_Event_pipe != NULL)
 	{
 	  if (er_Hasalready_initiated)
@@ -551,8 +600,7 @@ er_event_init (void)
 	}
       if (er_Event_pipe != NULL)
 	{
-	  fclose (er_Event_pipe);
-	  er_Event_pipe = NULL;
+	  er_event_close (false);
 	}
       error = ER_EV_BROKEN_PIPE;
     }
@@ -588,8 +636,7 @@ er_event_final (void)
 		   (msg ? msg : "?"));
 
 	  fflush (er_Event_pipe);
-	  pclose (er_Event_pipe);
-	  er_Event_pipe = NULL;
+	  er_event_close (true);
 	}
     }
   else
@@ -600,8 +647,7 @@ er_event_final (void)
 	}
       if (er_Event_pipe != NULL)
 	{
-	  fclose (er_Event_pipe);
-	  er_Event_pipe = NULL;
+	  er_event_close (false);
 	}
     }
 #if !defined(WINDOWS)

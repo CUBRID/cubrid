@@ -27,6 +27,7 @@
 #endif
 
 #if !defined(WINDOWS)
+#include <atomic>
 #include <sys/types.h>
 #include <sys/wait.h>
 #endif
@@ -66,6 +67,17 @@ namespace cubpl
 
   class server_monitor_task;
   struct bootstrap_request;
+
+#if !defined (WINDOWS)
+  /* console log of cub_pl started by a background server, relative to the log directory (CBRD-27443); no throwing
+   * string operation, as callers sit under C interfaces */
+  static const char *
+  pl_console_name (char *buf, size_t size, const char *db_name)
+  {
+    snprintf (buf, size, "server/%s_pl_console.log", db_name);
+    return buf;
+  }
+#endif
 
   /*********************************************************************
    * server_manager - declaration
@@ -281,6 +293,20 @@ namespace cubpl
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_CANNOT_START_PL_SERVER, 1,
 		m_db_name.c_str ());
+#if !defined (WINDOWS)
+	static std::atomic_flag console_hint_shown = ATOMIC_FLAG_INIT;
+
+	/* once: while the server boots this still reaches whoever started it (CBRD-27443); later every
+	 * stored procedure call comes here while cub_pl is down, and the line would only repeat in the console log */
+	if (process_get_console_name () != NULL && !console_hint_shown.test_and_set ())
+	  {
+	    char console_name[PATH_MAX];
+	    char path[PATH_MAX];
+	    (void) process_console_path (path, sizeof (path), pl_console_name (console_name, sizeof (console_name),
+					 m_db_name.c_str ()));
+	    fprintf (stderr, "See %s for the output of cub_pl.\n", path);
+	  }
+#endif
 	return er_errid ();
       }
   }
@@ -362,8 +388,23 @@ namespace cubpl
 	int status;
 
 	pl_reset_info (m_db_name.c_str ());
+#if defined (WINDOWS)
 	int pid = create_child_process (m_executable_path.c_str (), m_argv, 0 /* do not wait */, nullptr, nullptr, nullptr,
 					&status);
+#else
+	/* cub_pl outlives the command that started the server, so it must not keep that command's descriptors. the
+	 * server starts it before it is ready, so a background server gives it a console log from the start
+	 * (CBRD-27443). no cub_pl runs here, so its console log can be moved. */
+	char console_name[PATH_MAX];
+	const char *pl_console = nullptr;
+	if (process_get_console_name () != NULL)
+	  {
+	    pl_console = pl_console_name (console_name, sizeof (console_name), m_db_name.c_str ());
+	    process_rotate_console (pl_console);
+	  }
+	int pid = create_background_process (m_executable_path.c_str (), m_argv, pl_console);
+	(void) status;
+#endif
 	if (pid > 1) // parent
 	  {
 	    m_pid = pid;

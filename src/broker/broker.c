@@ -1621,6 +1621,9 @@ run_appl_server (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index)
       unlink (path);
     }
 
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, shm_appl->broker_name);
   pid = fork ();
   if (pid == 0)
     {
@@ -1653,11 +1656,12 @@ run_appl_server (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index)
 #if defined(WINDOWS)
       pid = run_child (appl_name);
 #else
+      process_detach_child (&detach_info);
       execle (appl_name, argv0, NULL, environ);
 #endif
 
 #if !defined(WINDOWS)
-      exit (0);
+      _exit (127);
     }
 #endif
 
@@ -3272,6 +3276,9 @@ run_proxy_server (T_PROXY_INFO * proxy_info_p, int br_index, int proxy_index)
 #if !defined(WINDOWS)
   unlink (proxy_info_p->port_name);
 
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, shm_appl->broker_name);
   pid = fork ();
   if (pid == 0)
     {
@@ -3302,11 +3309,12 @@ run_proxy_server (T_PROXY_INFO * proxy_info_p, int br_index, int proxy_index)
 #if defined(WINDOWS)
       pid = run_child (proxy_exe_name);
 #else
+      process_detach_child (&detach_info);
       execle (proxy_exe_name, process_name, NULL, environ);
 #endif
 
 #if !defined(WINDOWS)
-      exit (0);
+      _exit (127);
     }
 #endif
 
