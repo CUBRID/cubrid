@@ -1024,6 +1024,10 @@ xvacuum (THREAD_ENTRY * thread_p)
 
   int error_code = NO_ERROR;
 
+  /* In-doubt 2PC transactions stay active after restart and keep the oldest visible MVCCID at their own MVCCID.
+   * As the vacuum master does, stop before the first block whose changes may still be visible to them. */
+  MVCCID global_oldest_visible_mvccid = log_Gl.mvcc_table.update_global_oldest_visible ();
+
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_STAND_ALONE_VACUUM_START, 0);
   er_log_debug (ARG_FILE_LINE, "Stand-alone vacuum start.\n");
 
@@ -1044,7 +1048,7 @@ xvacuum (THREAD_ENTRY * thread_p)
     }
   assert (vacuum_Block_data_buffer->is_empty ());
 
-  // consume all vacuum data blocks
+  // consume vacuum data blocks up to the first one that may still be visible to an active (e.g. in-doubt) transaction
   while (cursor.is_valid ())
     {
       if (logtb_is_interrupted (thread_p, true, &dummy_continue_check_interrupt))
@@ -1054,6 +1058,16 @@ xvacuum (THREAD_ENTRY * thread_p)
 
       if (cursor.get_current_entry ().is_available ())
 	{
+	  if (cursor.get_current_entry ().newest_mvccid >= global_oldest_visible_mvccid)
+	    {
+	      /* Leave this and the following blocks for a vacuum after the in-doubt transactions are decided. */
+	      vacuum_er_log (VACUUM_ER_LOG_MASTER,
+			     "Stop stand-alone vacuum before " VACUUM_LOG_DATA_ENTRY_MSG ("entry") ". "
+			     "global oldest visible mvccid = %llu.",
+			     VACUUM_LOG_DATA_ENTRY_AS_ARGS (&cursor.get_current_entry ()),
+			     (unsigned long long int) global_oldest_visible_mvccid);
+	      goto end;
+	    }
 	  cursor.start_job_on_current_entry ();
 	  // job will be executed immediately
 	  error_code = vacuum_sa_run_job (thread_p, cursor.get_current_entry (), false, perf_tracker);
@@ -1097,6 +1111,16 @@ xvacuum (THREAD_ENTRY * thread_p)
       // *INDENT-OFF*
       vacuum_data_entry partial_entry { log_Gl.hdr };
       // *INDENT-ON*
+      if (partial_entry.newest_mvccid >= global_oldest_visible_mvccid)
+	{
+	  /* Keep the partial block in the log header for a vacuum after the in-doubt transactions are decided. */
+	  vacuum_er_log (VACUUM_ER_LOG_MASTER,
+			 "Stop stand-alone vacuum before partial " VACUUM_LOG_DATA_ENTRY_MSG ("entry") ". "
+			 "global oldest visible mvccid = %llu.",
+			 VACUUM_LOG_DATA_ENTRY_AS_ARGS (&partial_entry),
+			 (unsigned long long int) global_oldest_visible_mvccid);
+	  goto end;
+	}
       /* Do not publish this partial block while vacuum appends its own log records. */
       log_Gl.hdr.does_block_need_vacuum = false;
 
