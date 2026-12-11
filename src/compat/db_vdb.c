@@ -3828,6 +3828,10 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	   && (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
 	  || (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED && session->stage[stmt_ndx] == StatementExecutedStage))
 	{
+	  /* the result-cache retry forces this one compile only (see below) */
+	  unsigned int save_recompile = statement->flag.recompile;
+	  int prepare_err;
+
 	  /* The cache entry was deleted before 'execute' */
 	  if (statement->xasl_id)
 	    {
@@ -3854,7 +3858,12 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	      parser->query_id = NULL_QUERY_ID;	/* reset to re-try */
 
 	      /* retry the statement by calling do_prepare/execute_statement() */
-	      if (do_prepare_statement (parser, statement) == NO_ERROR)
+	      prepare_err = do_prepare_statement (parser, statement);
+	      /* the plan that read the lost result is replaced now; left set, the flag would make every
+	       * later prepare of this statement compile and pass it for the RECOMPILE hint
+	       * (db_bind_variant_mode (), the statement cache) */
+	      statement->flag.recompile = save_recompile;
+	      if (prepare_err == NO_ERROR)
 		{
 		  if (db_bind_variant_mode (statement))
 		    {
