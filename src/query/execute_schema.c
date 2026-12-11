@@ -813,6 +813,11 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      if (found_attr)
 		{
 		  error = dbt_drop_attribute (ctemplate, attr_mthd_name);
+		  if (error == NO_ERROR)
+		    {
+		      /* remove the LOB directory of each dropped column, not only of the last one in the list */
+		      error = lob_process_dir_drop_attr (ctemplate->current, attr_mthd_name);
+		    }
 		}
 	      else
 		{
@@ -843,13 +848,6 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      dbt_abort_class (ctemplate);
 	      return error;
 	    }
-	}
-
-      error = lob_process_dir_drop_attr (ctemplate->current, (char *) attr_mthd_name);
-      if (error != NO_ERROR)
-	{
-	  dbt_abort_class (ctemplate);
-	  return error;
 	}
 
       change_might_affect_visibility = true;
