@@ -2801,8 +2801,11 @@ scan_open_heap_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 {
   /* Guard: this function is shared by S_HEAP_SCAN and S_HEAP_SCAN_RECORD_INFO.
    * Only plain heap scans may activate the cached scan; record-info scans never do,
-   * defense-in-depth on top of the caller-side eligibility predicate. */
-  scan_id->cached_scan = cached_scan && (scan_type == S_HEAP_SCAN);
+   * defense-in-depth on top of the caller-side eligibility predicate.
+   * Nor does a scan of an MVCC-disabled class (_db_serial, ...): NEXT_VALUE rewrites its row in place, and the same
+   * statement must read that row as it is now, not from a copy of the page made before (CBRD-28684). Every heap scan
+   * open, a parallel worker's inner scan included, passes here. */
+  scan_id->cached_scan = cached_scan && (scan_type == S_HEAP_SCAN) && !mvcc_is_mvcc_disabled_class (cls_oid);
 
   HEAP_SCAN_ID *hsidp;
   DB_TYPE single_node_type = DB_TYPE_NULL;
@@ -11349,6 +11352,22 @@ scan_add_oos_read_stats (OOS_READ_STATS * total, const OOS_READ_STATS * since, c
   perfmon_add_timeval (&total->elapsed, &since_elapsed, &now_elapsed);
   total->fetches += now->fetches - since->fetches;
   total->ioreads += now->ioreads - since->ioreads;
+}
+
+/*
+ * scan_bound_oos_read_time () - keep a scan's OOS read time within the scan's time
+ *
+ * A parallel scan adds its longest worker's OOS read time to the leader's scan statistics, but the scan's time
+ * is only the leader's time inside the scan. With row-by-row gather the leader does not wait for the workers
+ * while it is outside the scan, so a worker can spend longer reading OOS values than the leader spends in the
+ * scan (CBRD-28074). No more than the scan's time can have gone to OOS reads, so the OOS time stops there.
+ */
+void
+scan_bound_oos_read_time (OOS_READ_STATS * oos_reads, const struct timeval *elapsed_scan)
+{
+  struct timeval scan_time = *elapsed_scan;
+
+  perfmon_update_min_timeval (&oos_reads->elapsed, &scan_time);
 }
 
 #if defined (SERVER_MODE)

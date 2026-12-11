@@ -6556,6 +6556,321 @@ lang_fastcmp_binary (const LANG_COLLATION * lang_coll, const unsigned char *stri
 }
 
 /*
+ * Order-preserving sort keys of strings
+ *
+ * lang_sort_key_put () writes a byte string for a string of a collation such that memcmp of two of them, the shorter
+ * one first when one is a prefix of the other, orders them as the collation's fastcmp does, and they are equal
+ * exactly when fastcmp finds the strings equal. The sort module compares such keys instead of calling fastcmp
+ * (CBRD-28357). Each character becomes the code of its weight, as fastcmp weighs it; the string ends with a mark
+ * that is lower than any code, so a string sorts before every longer string it is a prefix of. When fastcmp ignores
+ * the trailing characters of zero weight, those are left out.
+ */
+
+/* the end mark of a string in the LANG_SORT_KEY_BYTE_UNIT code: 0x00 0x00 (a zero weight is 0x00 0x01) */
+#define LANG_SORT_KEY_PUT(dest, pos, cap, byte) \
+  do \
+    { \
+      if ((pos) < (cap)) \
+	{ \
+	  (dest)[(pos)] = (unsigned char) (byte); \
+	} \
+      (pos)++; \
+    } \
+  while (0)
+
+/*
+ * lang_sort_key_put_unit () - the code of a weight of at most 0xFF: the weight byte, or 0x00 0x01 for weight 0
+ */
+static inline int
+lang_sort_key_put_unit (unsigned int w, unsigned char *dest, int pos, int cap)
+{
+  assert (w <= 0xFF);
+  if (w == 0)
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x01);
+    }
+  else
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, w);
+    }
+  return pos;
+}
+
+/*
+ * lang_sort_key_put_varint () - the code of any weight: 1 byte up to 0x7E, then longer codes whose first byte is higher
+ *   for every longer class (0x80.., 0xC0.., 0xE0.., 0xF0), so the codes order as the weights; no code starts with 0x00
+ */
+static inline int
+lang_sort_key_put_varint (unsigned int w, unsigned char *dest, int pos, int cap)
+{
+  unsigned int v;
+
+  if (w < 0x7F)
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, w + 1);
+      return pos;
+    }
+  v = w - 0x7F;
+  if (v < 0x4000)
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x80 | (v >> 8));
+      LANG_SORT_KEY_PUT (dest, pos, cap, v & 0xFF);
+      return pos;
+    }
+  v -= 0x4000;
+  if (v < 0x200000)
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0xC0 | (v >> 16));
+      LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 8) & 0xFF);
+      LANG_SORT_KEY_PUT (dest, pos, cap, v & 0xFF);
+      return pos;
+    }
+  v -= 0x200000;
+  if (v < 0x10000000)
+    {
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0xE0 | (v >> 24));
+      LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 16) & 0xFF);
+      LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 8) & 0xFF);
+      LANG_SORT_KEY_PUT (dest, pos, cap, v & 0xFF);
+      return pos;
+    }
+  v -= 0x10000000;
+  LANG_SORT_KEY_PUT (dest, pos, cap, 0xF0);
+  LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 24) & 0xFF);
+  LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 16) & 0xFF);
+  LANG_SORT_KEY_PUT (dest, pos, cap, (v >> 8) & 0xFF);
+  LANG_SORT_KEY_PUT (dest, pos, cap, v & 0xFF);
+  return pos;
+}
+
+/*
+ * lang_sort_key_kind () - how lang_sort_key_put () encodes the strings of a collation, or LANG_SORT_KEY_NONE when
+ *   it cannot (contractions, expansions and multi-level weights of the UCA collations, the EUC-KR space rules)
+ *   return: LANG_SORT_KEY_KIND
+ *   lang_coll(in): collation
+ *   ignore_trailing_space(in): the flag the comparator passes to fastcmp
+ */
+LANG_SORT_KEY_KIND
+lang_sort_key_kind (const LANG_COLLATION * lang_coll, bool ignore_trailing_space)
+{
+  const unsigned int *weight;
+  int c;
+
+  if (lang_coll == NULL)
+    {
+      return LANG_SORT_KEY_NONE;
+    }
+
+  if (lang_coll->fastcmp == lang_fastcmp_binary)
+    {
+      return LANG_SORT_KEY_BINARY;
+    }
+
+  if (lang_coll->fastcmp == lang_strcmp_utf8)
+    {
+      return LANG_SORT_KEY_UTF8;
+    }
+
+  if (lang_coll->fastcmp == lang_fastcmp_byte)
+    {
+      /* fastcmp_byte weighs every byte value through the table */
+      weight = (ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
+      if (weight == NULL || lang_coll->coll.w_count < 256)
+	{
+	  return LANG_SORT_KEY_NONE;
+	}
+      for (c = 0; c < 256; c++)
+	{
+	  if (c != SPACE && weight[c] > 0xFF)
+	    {
+	      return LANG_SORT_KEY_BYTE_VARINT;
+	    }
+	}
+      return LANG_SORT_KEY_BYTE_UNIT;
+    }
+
+  return LANG_SORT_KEY_NONE;
+}
+
+/*
+ * lang_sort_key_put () - write the sort key of a string (see above)
+ *   return: the length of the whole key, or at least limit; only its first cap bytes are written
+ *   lang_coll(in): collation
+ *   kind(in): lang_sort_key_kind () of the collation and of ignore_trailing_space
+ *   ignore_trailing_space(in): the flag the comparator passes to fastcmp
+ *   str(in), size(in): the string
+ *   dest(out), cap(in): where to write
+ *   limit(in): stop once the key reaches this length (the caller keeps only its first bytes); the return value is then
+ *              at least limit
+ *   resume_src(out), resume_len(out): if not NULL, where the key can go on from, as far into it as cap allows: its first
+ *              *resume_len bytes are those of the first *resume_src bytes of str, and the rest of it is the key of the
+ *              rest of str (0 and 0 when no char fits); the caller sets them before the call
+ */
+#if defined(__GNUC__)
+#define LANG_SORT_KEY_INLINE    inline __attribute__ ((always_inline))
+#else
+#define LANG_SORT_KEY_INLINE    inline
+#endif
+
+/* lang_sort_key_put (): each of its two callers has resume_src NULL, or not, as a constant */
+static LANG_SORT_KEY_INLINE int
+lang_sort_key_put_internal (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bool ignore_trailing_space,
+			    const unsigned char *str, int size, unsigned char *dest, int cap, int limit,
+			    int *resume_src, int *resume_len)
+{
+  const unsigned char *start = str;
+  int pv_src = 0, pv_len = 0, at_src = 0, at_len = 0;
+  const unsigned int *weight;
+  const unsigned int *tail_weight;
+  const unsigned char *end, *next;
+  unsigned char *str_next;
+  unsigned int cp, w;
+  int pos = 0, i, zeros;
+
+  switch (kind)
+    {
+    case LANG_SORT_KEY_BINARY:
+      /* lang_fastcmp_binary: bytes as they are, trailing 0x00 bytes ignored whatever ignore_trailing_space says */
+      while (size > 0 && str[size - 1] == 0)
+	{
+	  size--;
+	}
+      for (i = 0; i < size && pos < limit; i++)
+	{
+	  pv_src = i;
+	  pv_len = pos;
+	  pos = lang_sort_key_put_unit (str[i], dest, pos, cap);
+	}
+      at_src = i;
+      at_len = pos;
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+      break;
+
+    case LANG_SORT_KEY_BYTE_UNIT:
+    case LANG_SORT_KEY_BYTE_VARINT:
+      /* lang_fastcmp_byte: a space weighs ZERO, any other byte its table weight; past the shorter string, the longer
+       * one is greater, unless trailing spaces are ignored: then a tail of table weight zero (a space included) is */
+      weight = (ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
+      if (ignore_trailing_space)
+	{
+	  while (size > 0 && weight[str[size - 1]] == 0)
+	    {
+	      size--;
+	    }
+	}
+      for (i = 0; i < size && pos < limit; i++)
+	{
+	  pv_src = i;
+	  pv_len = pos;
+	  w = (str[i] == SPACE) ? ZERO : weight[str[i]];
+	  if (kind == LANG_SORT_KEY_BYTE_UNIT)
+	    {
+	      pos = lang_sort_key_put_unit (w, dest, pos, cap);
+	    }
+	  else
+	    {
+	      pos = lang_sort_key_put_varint (w, dest, pos, cap);
+	    }
+	}
+      at_src = i;
+      at_len = pos;
+      if (kind == LANG_SORT_KEY_BYTE_UNIT)
+	{
+	  LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+	  LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+	}
+      else
+	{
+	  LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+	}
+      break;
+
+    case LANG_SORT_KEY_UTF8:
+      /* lang_strmatch_utf8 (compare): a code point below w_count weighs its table weight (a space ZERO), any other one
+       * itself; trailing code points of zero tail weight (lang_str_utf8_trail_zero_weights) are ignored when trailing
+       * spaces are. Such a code point also weighs zero in the main loop, so the zeros are held until a code point of
+       * nonzero tail weight follows them. */
+      weight = (lang_coll->built_in && ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
+      tail_weight = (lang_coll->built_in) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
+      end = str + size;
+      zeros = 0;
+      while (str < end && pos < limit)
+	{
+	  cp = intl_utf8_to_cp (str, CAST_BUFLEN (end - str), &str_next);
+	  next = str_next;
+	  if (cp < (unsigned int) lang_coll->coll.w_count)
+	    {
+	      w = (cp == SPACE) ? ZERO : weight[cp];
+	    }
+	  else
+	    {
+	      w = cp;
+	    }
+
+	  if (ignore_trailing_space && cp < (unsigned int) lang_coll->coll.w_count && tail_weight[cp] == 0)
+	    {
+	      assert (w == 0);
+	      zeros++;
+	    }
+	  else
+	    {
+	      /* (the places to go on from are not past held zeros: the key of the rest of str would leave them out at
+	       * its end) */
+	      pv_src = at_src;
+	      pv_len = at_len;
+	      for (; zeros > 0 && pos < limit; zeros--)
+		{
+		  pos = lang_sort_key_put_varint (0, dest, pos, cap);
+		}
+	      pos = lang_sort_key_put_varint (w, dest, pos, cap);
+	      at_src = (int) (next - start);
+	      at_len = pos;
+	    }
+	  str = next;
+	}
+      LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
+      break;
+
+    default:
+      assert (false);
+      return -1;
+    }
+
+  if (resume_src != NULL)
+    {
+      /* the last place where a char ended within cap: where the encoding stopped, or the char before */
+      if (at_len <= cap)
+	{
+	  *resume_src = at_src;
+	  *resume_len = at_len;
+	}
+      else if (pv_len <= cap)
+	{
+	  *resume_src = pv_src;
+	  *resume_len = pv_len;
+	}
+    }
+  return pos;
+}
+
+int
+lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bool ignore_trailing_space,
+		   const unsigned char *str, int size, unsigned char *dest, int cap, int limit, int *resume_src,
+		   int *resume_len)
+{
+  if (resume_src == NULL)
+    {
+      /* (the places to go on from are not kept) */
+      return lang_sort_key_put_internal (lang_coll, kind, ignore_trailing_space, str, size, dest, cap, limit, NULL,
+					 NULL);
+    }
+  return lang_sort_key_put_internal (lang_coll, kind, ignore_trailing_space, str, size, dest, cap, limit, resume_src,
+				     resume_len);
+}
+
+/*
  * lang_strmatch_binary () - match or compare two character strings of
  *			     Binary (Raw-byte) codeset
  *

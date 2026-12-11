@@ -81,6 +81,8 @@ struct sm_constraint_info
   DB_CONSTRAINT_TYPE constraint_type;
   const char *comment;
   SM_INDEX_STATUS index_status;	// Used to save index_status in case of rebuild or moving the constraint
+  DB_DATETIME created_time;
+  DB_DATETIME updated_time;
 };
 
 extern CUB_THREAD_LOCAL ROOT_CLASS sm_Root_class;
@@ -111,7 +113,8 @@ extern char *sm_produce_constraint_name_tmpl (SM_TEMPLATE * tmpl, DB_CONSTRAINT_
 extern int sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
 			      const char **att_names, const int *asc_desc, const int *attrs_prefix_length,
 			      int class_attributes, SM_PREDICATE_INFO * predicate_info, SM_FUNCTION_INFO * fi_info,
-			      const char *comment, SM_INDEX_STATUS index_status);
+			      const char *comment, SM_INDEX_STATUS index_status,
+			      const DB_DATETIME * created_time = NULL, const DB_DATETIME * updated_time = NULL);
 extern int sm_add_histogram (MOP classop, const char *attr_name, int bucket_count, bool with_fullscan);
 extern int sm_drop_histogram (MOP classop, const char *attr_name);
 extern int sm_drop_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
@@ -344,5 +347,7 @@ extern bool sm_is_index_visible (SM_CLASS_CONSTRAINT * constraint_list, BTID bti
 SM_DOMAIN *sm_domain_alloc ();
 void sm_domain_free (SM_DOMAIN * ptr);
 SM_DOMAIN *sm_domain_copy (SM_DOMAIN * ptr);
+
+extern int sm_update_class_timestamp (MOP classop);
 
 #endif /* _SCHEMA_MANAGER_H_ */
