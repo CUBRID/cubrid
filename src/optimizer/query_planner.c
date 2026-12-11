@@ -504,6 +504,9 @@ static PT_NODE *qo_check_serial_subquery (PARSER_CONTEXT * parser, PT_NODE * tre
 static PT_NODE *qo_check_hjoin_term_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *qo_skip_subquery (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static int qo_query_serial_level (QO_ENV * env);
+static PT_NODE *qo_check_groupby_skip_serial_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
+						  int *continue_walk);
+static bool qo_groupby_skip_runs_parallel (QO_PLAN * scan);
 static bool qo_check_orderby_skip_descending (QO_PLAN * plan);
 static bool qo_check_skip_term (QO_ENV * env, BITSET visited_segs, QO_TERM * term, BITSET * visited_terms,
 				BITSET * cur_visited_terms);
@@ -2522,11 +2525,10 @@ qo_top_plan_new (QO_PLAN * plan)
 	      parser_free_node (parser, group_sort_list);
 	    }
 
-	  if (groupby_skip && plan->plan_type == QO_PLANTYPE_JOIN && plan->info->planner->groupby_limit_groups > 0.0
-	      && qo_groupby_skip_driving_scan (plan) == NULL)
+	  if (groupby_skip && plan->plan_type == QO_PLANTYPE_JOIN && qo_groupby_skip_driving_scan (plan) == NULL)
 	    {
-	      /* for a GROUP BY with a LIMIT the order of a join other than nested loops is not kept: it sorts, and
-	       * pays the sort (CBRD-27685) */
+	      /* the order of a join other than nested loops is not kept: it sorts, and pays the sort (CBRD-27685,
+	       * CBRD-27187) */
 	      groupby_skip = false;
 	    }
 
@@ -2536,7 +2538,7 @@ qo_top_plan_new (QO_PLAN * plan)
 
 	      if (driving == NULL)
 		{
-		  /* a join that cannot skip the GROUP BY keeps its plan as before, except that a full index scan
+		  /* a plan that is neither a scan nor a join keeps its plan as before, except that a full index scan
 		   * generated for the GROUP BY order (qo_check_plan_on_info ()) has nothing to give it */
 		  if (qo_walk_plan_tree (plan, qo_check_groupby_iscan, NULL) != NO_ERROR)
 		    {
@@ -2577,9 +2579,12 @@ qo_top_plan_new (QO_PLAN * plan)
 		  plan->iscan_sort_list = NULL;
 		}
 
-	      /* if the order by is not skipped we drop the plan because it didn't helped us */
+	      /* if the order by is not skipped we drop the plan because it didn't helped us. A join over a full index
+	       * scan generated for the GROUP BY order is dropped only when the scan is priced as stopping at the LIMIT
+	       * groups (CBRD-27685), which a join that does not skip reads whole; without a LIMIT it is priced whole and
+	       * the join sorts, as when it is the only plan of its node under USING INDEX (CBRD-27187) */
 	      if (qo_is_iscan_from_groupby (plan) || qo_is_iscan_from_orderby (plan)
-		  || (plan->plan_type == QO_PLANTYPE_JOIN
+		  || (plan->plan_type == QO_PLANTYPE_JOIN && plan->info->planner->groupby_limit_groups > 0.0
 		      && qo_walk_plan_tree (plan, qo_check_groupby_iscan, NULL) != NO_ERROR))
 		{
 		  qo_worst_cost (plan);
@@ -7262,14 +7267,13 @@ qo_is_groupby_limit_term (PT_NODE * term)
 
 /*
  * qo_groupby_skip_driving_scan () - the scan whose order a plan skips the GROUP BY in
- *   return: the plan itself when it is a scan; for a GROUP BY that stops at its LIMIT, the outermost scan of a chain
- *	     of nested-loop joins, which emit the rows in that scan's order unless an inner reads a class hierarchy or
- *	     a partitioned class; NULL otherwise
+ *   return: the plan itself when it is a scan; the outermost scan of a chain of nested-loop joins, which emit the rows
+ *	     in that scan's order unless an inner reads a class hierarchy or a partitioned class; NULL otherwise
  *   plan(in):
  *
- * Note: a join is limited to a GROUP BY with a LIMIT (CBRD-27685). Without one, the join skips nothing that its
- *	 parallel scan and sort would not do faster, and the cost of the sort it saves is not priced to tell
- *	 (CBRD-27728).
+ * Note: a join skips the GROUP BY with or without a LIMIT (CBRD-27187). With a LIMIT it also stops at the LIMIT
+ *	 groups and is priced so (qo_plan_is_groupby_limit_join ()); without one it is priced as a whole join that
+ *	 saves the GROUP BY sort the other plans pay (qo_top_plan_new ()).
  */
 static QO_PLAN *
 qo_groupby_skip_driving_scan (QO_PLAN * plan)
@@ -7278,30 +7282,27 @@ qo_groupby_skip_driving_scan (QO_PLAN * plan)
   BITSET_ITERATOR iter;
   int i;
 
-  if (plan->plan_type == QO_PLANTYPE_JOIN && plan->info->planner->groupby_limit_groups > 0.0)
+  while (plan->plan_type == QO_PLANTYPE_JOIN && QO_IS_NL_JOIN (plan))
     {
-      while (plan->plan_type == QO_PLANTYPE_JOIN && QO_IS_NL_JOIN (plan))
+      /* an inner that reads a class hierarchy or the partitions of a class reads them as scan blocks one after
+       * another, each over the whole outer scan (qexec_next_scan_block_iterations ()): the rows of a group do not
+       * come together */
+      inner = plan->plan_un.join.inner;
+      for (i = bitset_iterate (&(inner->info->nodes), &iter); i != -1; i = bitset_next_member (&iter))
 	{
-	  /* an inner that reads a class hierarchy or the partitions of a class reads them as scan blocks one after
-	   * another, each over the whole outer scan (qexec_next_scan_block_iterations ()): the rows of a group do not
-	   * come together */
-	  inner = plan->plan_un.join.inner;
-	  for (i = bitset_iterate (&(inner->info->nodes), &iter); i != -1; i = bitset_next_member (&iter))
+	  if (QO_NODE_IS_CLASS_HIERARCHY (QO_ENV_NODE (plan->info->env, i)))
 	    {
-	      if (QO_NODE_IS_CLASS_HIERARCHY (QO_ENV_NODE (plan->info->env, i)))
-		{
-		  return NULL;
-		}
+	      return NULL;
 	    }
-	  plan = plan->plan_un.join.outer;
 	}
+      plan = plan->plan_un.join.outer;
     }
 
   return (plan->plan_type == QO_PLANTYPE_SCAN) ? plan : NULL;
 }
 
 /*
- * qo_plan_is_groupby_skip_candidate () - can a scan below a join drive a GROUP BY skip that stops at the LIMIT
+ * qo_plan_is_groupby_skip_candidate () - can a scan below a join drive a GROUP BY skip of the join
  *   return: true or false
  *   plan(in): a scan of one node of the join
  *
@@ -7312,12 +7313,11 @@ qo_plan_is_groupby_skip_candidate (QO_PLAN * plan)
 {
   QO_ENV *env;
   PARSER_CONTEXT *parser;
-  PT_NODE *tree, *group_sort_list;
+  PT_NODE *tree, *group_by, *group_sort_list, *entity;
   bool is_index_w_prefix = false, groupby_skip = false;
   int t;
 
-  if (plan == NULL || plan->plan_type != QO_PLANTYPE_SCAN || plan->info == NULL
-      || plan->info->planner->groupby_limit_groups <= 0.0 || !qo_is_interesting_order_scan (plan))
+  if (plan == NULL || plan->plan_type != QO_PLANTYPE_SCAN || plan->info == NULL || !qo_is_interesting_order_scan (plan))
     {
       return false;
     }
@@ -7325,6 +7325,26 @@ qo_plan_is_groupby_skip_candidate (QO_PLAN * plan)
   env = plan->info->env;
   parser = QO_ENV_PARSER (env);
   tree = QO_ENV_PT_TREE (env);
+  group_by = tree->info.query.q.select.group_by;
+
+  /* if we have rollup, we do not skip the group by */
+  if (group_by == NULL || group_by->flag.with_rollup)
+    {
+      return false;
+    }
+
+  /* In RIGHT OUTER JOIN, all leading tables are used as null-supplying, so skip GROUP BY cannot be applied
+   * (as qo_plan_is_orderby_skip_candidate ()). */
+  if (qo_is_iscan_from_groupby (plan))
+    {
+      for (entity = QO_NODE_ENTITY_SPEC (plan->plan_un.scan.node)->next; entity != NULL; entity = entity->next)
+	{
+	  if (entity->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+	    {
+	      return false;
+	    }
+	}
+    }
 
   for (t = 0; t < (signed) plan->info->planner->T; t++)
     {
@@ -7334,8 +7354,7 @@ qo_plan_is_groupby_skip_candidate (QO_PLAN * plan)
 	}
     }
 
-  group_sort_list = qo_plan_compute_iscan_sort_list (plan, tree->info.query.q.select.group_by, &is_index_w_prefix,
-						     false);
+  group_sort_list = qo_plan_compute_iscan_sort_list (plan, group_by, &is_index_w_prefix, false);
   if (group_sort_list == NULL)
     {
       return false;
@@ -7344,7 +7363,7 @@ qo_plan_is_groupby_skip_candidate (QO_PLAN * plan)
   /* ascending only: qo_top_plan_new () tries a descending scan for a plan that is a scan itself, not for a join */
   if (!is_index_w_prefix)
     {
-      groupby_skip = pt_sort_spec_cover_groupby (parser, group_sort_list, tree->info.query.q.select.group_by, tree);
+      groupby_skip = pt_sort_spec_cover_groupby (parser, group_sort_list, group_by, tree);
     }
 
   parser_free_node (parser, group_sort_list);
@@ -7362,7 +7381,8 @@ qo_plan_is_groupby_limit_join (QO_PLAN * plan, double *rows_per_group)
 {
   QO_PLAN *driving;
 
-  if (plan->plan_type != QO_PLANTYPE_JOIN || !QO_IS_NL_JOIN (plan) || !QO_PLAN_HAS_LIMIT (plan))
+  if (plan->plan_type != QO_PLANTYPE_JOIN || !QO_IS_NL_JOIN (plan) || !QO_PLAN_HAS_LIMIT (plan)
+      || plan->info->planner->groupby_limit_groups <= 0.0)
     {
       return false;
     }
@@ -7816,11 +7836,145 @@ qo_query_serial_level (QO_ENV * env)
 }
 
 /*
+ * qo_check_groupby_skip_serial_agg () - parser_walk_tree callback looking for what keeps a GROUP BY skip serial
+ *   return:
+ *   parser(in):
+ *   tree(in):
+ *   arg(in/out): bool *, set when such a node is found
+ *   continue_walk(in/out):
+ *
+ * Note: the PT counterparts of what is_groupby_skip_parallel () (px_scan_checker.cpp) rejects: groupby_num (),
+ *	 a DISTINCT aggregate and an aggregate whose partial results the leader cannot combine
+ *	 (is_combinable_function ()). Keep the two in sync.
+ */
+static PT_NODE *
+qo_check_groupby_skip_serial_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  *continue_walk = PT_CONTINUE_WALK;
+  if (tree == NULL || !pt_is_aggregate_function (parser, tree))
+    {
+      return tree;
+    }
+
+  switch (tree->info.function.function_type)
+    {
+    case PT_COUNT_STAR:
+    case PT_COUNT:
+    case PT_MIN:
+    case PT_MAX:
+    case PT_SUM:
+    case PT_AVG:
+    case PT_AGG_BIT_AND:
+    case PT_AGG_BIT_OR:
+    case PT_AGG_BIT_XOR:
+    case PT_JSON_ARRAYAGG:
+    case PT_JSON_OBJECTAGG:
+    case PT_STDDEV:
+    case PT_STDDEV_POP:
+    case PT_STDDEV_SAMP:
+    case PT_VARIANCE:
+    case PT_VAR_POP:
+    case PT_VAR_SAMP:
+      if (tree->info.function.all_or_distinct == PT_DISTINCT)
+	{
+	  *found = true;
+	}
+      break;
+
+    default:
+      *found = true;
+      break;
+    }
+
+  if (*found)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return tree;
+}
+
+/*
+ * qo_groupby_skip_runs_parallel () - does the executor split a GROUP BY skip scan among parallel workers
+ *   return: true or false
+ *   scan(in): a full index scan read for the GROUP BY order (QO_SCANMETHOD_INDEX_GROUPBY_SCAN)
+ *
+ * Note: such a scan is kept only to skip the GROUP BY (qo_check_plan_on_info ()). Whether the skip runs in parallel
+ *	 is decided after the plan is chosen, by qo_apply_parallel_index_scan_threshold () and is_groupby_skip_parallel ()
+ *	 (px_scan_checker.cpp); this mirrors both before (CBRD-27187). Keep them in sync. A GROUP BY that stops at its
+ *	 LIMIT, which runs serially, gets no discount from qo_parallel_cost_divisor ().
+ */
+static bool
+qo_groupby_skip_runs_parallel (QO_PLAN * scan)
+{
+  QO_ENV *env;
+  PT_NODE *tree;
+  QO_ATTR_CUM_STATS *cum_stats;
+  QO_TERM *termp;
+  BITSET_ITERATOR iter;
+  double sel;
+  bool found = false;
+  int t;
+
+  if (scan->info == NULL || (env = scan->info->env) == NULL || (tree = QO_ENV_PT_TREE (env)) == NULL
+      || !PT_IS_SELECT (tree) || scan->plan_un.scan.index == NULL)
+    {
+      return false;
+    }
+
+  /* a PARALLEL hint bypasses the size checks of qo_apply_parallel_index_scan_threshold () */
+  if (!(tree->info.query.q.select.hint & PT_HINT_PARALLEL))
+    {
+      cum_stats = &scan->plan_un.scan.index->cum_stats;
+      if (!cum_stats->is_indexed || cum_stats->pages <= 0)
+	{
+	  return false;
+	}
+
+      if (qo_is_index_covering_scan (scan)
+	  && qo_groupby_skip_rows_per_group (scan, tree) < QO_PARALLEL_GROUPBY_SKIP_MIN_ROWS_PER_GROUP)
+	{
+	  return false;
+	}
+
+      sel = 1.0;
+      for (t = bitset_iterate (&(scan->plan_un.scan.terms), &iter); t != -1; t = bitset_next_member (&iter))
+	{
+	  termp = QO_ENV_TERM (env, t);
+	  if (!QO_TERM_IS_FLAGED (termp, QO_TERM_SEL_FROM_HISTOGRAM))
+	    {
+	      return false;
+	    }
+	  sel *= QO_TERM_SELECTIVITY (termp);
+	}
+
+      if (ceil (MIN (sel, 1.0) * (double) cum_stats->pages)
+	  < (double) prm_get_integer_value (PRM_ID_PARALLEL_INDEX_SCAN_PAGE_THRESHOLD))
+	{
+	  return false;
+	}
+    }
+
+  (void) parser_walk_tree (QO_ENV_PARSER (env), tree->info.query.q.select.list, qo_skip_subquery, NULL,
+			   qo_check_groupby_skip_serial_agg, &found);
+  if (!found)
+    {
+      (void) parser_walk_tree (QO_ENV_PARSER (env), tree->info.query.q.select.having, qo_skip_subquery, NULL,
+			       qo_check_groupby_skip_serial_agg, &found);
+    }
+
+  return !found;
+}
+
+/*
  * qo_scan_runs_parallel () - does the executor split this scan among parallel workers
- *   return: true for a heap scan of at least parallel_scan_page_threshold pages
+ *   return: true for a heap scan of at least parallel_scan_page_threshold pages, and for a full index scan read for
+ *	     the GROUP BY order that the GROUP BY skip runs in parallel (qo_groupby_skip_runs_parallel ())
  *   scan(in):
  *
- * Note: index scans are treated as serial. parallel_scan_page_threshold is a server-only
+ * Note: other index scans are treated as serial. parallel_scan_page_threshold is a server-only
  *	 parameter, so a CS client always sees its default (256) here while SA mode reads
  *	 cubrid.conf; test_mode lowers only the server's copy (prm_tune_parameters (),
  *	 SERVER_MODE). Do not give it PRM_FOR_CLIENT / PRM_FORCE_SERVER: plan choices must not
@@ -7829,11 +7983,13 @@ qo_query_serial_level (QO_ENV * env)
 static bool
 qo_scan_runs_parallel (QO_PLAN * scan)
 {
-  return (scan->plan_type == QO_PLANTYPE_SCAN && qo_is_seq_scan (scan)
+  return (scan->plan_type == QO_PLANTYPE_SCAN
 	  && !(qo_plan_select_hint (scan) & PT_HINT_NO_PARALLEL_SCAN)
 	  && (scan->info == NULL || qo_query_serial_level (scan->info->env) == QO_SERIAL_NONE)
-	  && ((double) QO_NODE_TCARD (scan->plan_un.scan.node)
-	      >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD)));
+	  && ((qo_is_seq_scan (scan)
+	       && ((double) QO_NODE_TCARD (scan->plan_un.scan.node)
+		   >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD)))
+	      || (qo_is_iscan_from_groupby (scan) && qo_groupby_skip_runs_parallel (scan))));
 }
 
 /*
@@ -11293,15 +11449,16 @@ qo_find_best_parallel_driving_plan_on_info (QO_INFO * info)
  *	     (QO_SCANMETHOD_INDEX_GROUPBY_SCAN kept by qo_check_plan_on_info ())
  *   plan(in):
  *
- * Note: such a plan is worth something only as the outer of the nested loops above it, which stop at the LIMIT
- *	 groups (CBRD-27685). Like a plan that drives a parallel block (qo_plan_cmp_parallel_drive ()), it is kept beside
- *	 the others instead of replacing them, is not the best plan of its info, and the nested-loop joins also try it
- *	 as their outer (qo_find_groupby_skip_outer_on_info ()). The top plan is compared as any other.
+ * Note: such a plan is worth something only as the outer of the nested loops above it, which skip the GROUP BY
+ *	 (CBRD-27685, CBRD-27187). Like a plan that drives a parallel block (qo_plan_cmp_parallel_drive ()), it is kept
+ *	 beside the others instead of replacing them, is not the best plan of its info, and the nested-loop joins also
+ *	 try it as their outer (qo_find_groupby_skip_outer_on_info ()), as does the cartesian product of the partitions
+ *	 (qo_combine_partitions ()). The top plan is compared as any other.
  */
 static bool
 qo_plan_drives_groupby_skip_only (QO_PLAN * plan)
 {
-  if (plan == NULL || plan->top_rooted || plan->info == NULL || plan->info->planner->groupby_limit_groups <= 0.0)
+  if (plan == NULL || plan->top_rooted || plan->info == NULL)
     {
       return false;
     }
@@ -11680,7 +11837,7 @@ qo_check_plan_on_info (QO_INFO * info, QO_PLAN * plan)
     }
 
   /* if the plan is of type QO_SCANMETHOD_INDEX_GRUOPBY_SCAN but it doesn't skip the groupby, we release the plan.
-   * Below a join it is kept when it can drive the join's GROUP BY skip up to the LIMIT (CBRD-27685). */
+   * Below a join it is kept when it can drive the join's GROUP BY skip (CBRD-27685, CBRD-27187). */
   if (qo_is_iscan_from_groupby (plan) && !plan->plan_un.scan.index->head->groupby_skip
       && (plan->top_rooted || !qo_plan_is_groupby_skip_candidate (plan)))
     {
@@ -15702,7 +15859,7 @@ qo_search_planner (QO_PLANNER * planner)
 {
   int i, j, nsegs;
   bool broken;
-  QO_PLAN *plan;
+  QO_PLAN *plan, *groupby_plan;
   QO_NODE *node;
   QO_INFO *info;
   BITSET_ITERATOR si;
@@ -16081,6 +16238,7 @@ qo_search_planner (QO_PLANNER * planner)
 	  for (j = 0; j < i; ++j)
 	    {
 	      qo_plan_del_ref (planner->partition[j].plan);
+	      qo_plan_del_ref (planner->partition[j].groupby_skip_plan);
 	    }
 	  broken = true;
 	  break;
@@ -16093,6 +16251,25 @@ qo_search_planner (QO_PLANNER * planner)
   if (plan == NULL)
     {
       goto end;
+    }
+
+  /* a GROUP BY without a LIMIT may have ORDER BY / DISTINCT sorts above the join that skips it (CBRD-27187) */
+  groupby_plan = plan;
+  while (groupby_plan->plan_type == QO_PLANTYPE_SORT
+	 && (groupby_plan->plan_un.sort.sort_type == SORT_ORDERBY
+	     || groupby_plan->plan_un.sort.sort_type == SORT_DISTINCT))
+    {
+      groupby_plan = groupby_plan->plan_un.sort.subplan;
+    }
+
+  if (groupby_plan->groupby_skip_join)
+    {
+      /* the chosen join skips the GROUP BY in its driving scan's order (CBRD-27685); mark it before
+       * qo_set_use_desc () reads the flag */
+      QO_PLAN *driving = qo_groupby_skip_driving_scan (groupby_plan);
+
+      assert (driving != NULL && driving->plan_un.scan.index != NULL);
+      driving->plan_un.scan.index->head->groupby_skip = true;
     }
 
   if (plan->use_iscan_descending == true && qo_plan_multi_range_opt (plan) == false)
@@ -16143,15 +16320,6 @@ qo_search_planner (QO_PLANNER * planner)
     }
 
   qo_walk_plan_tree (plan, qo_unset_hint_use_desc_idx, NULL);
-
-  if (plan->groupby_skip_join)
-    {
-      /* the chosen join skips the GROUP BY in its driving scan's order (CBRD-27685) */
-      QO_PLAN *driving = qo_groupby_skip_driving_scan (plan);
-
-      assert (driving != NULL && driving->plan_un.scan.index != NULL);
-      driving->plan_un.scan.index->head->groupby_skip = true;
-    }
 
   /* an index entry is shared by the plans of its node, and every top plan accepted to skip the ORDER BY marked the
    * entries of its scans (qo_set_orderby_skip ()), the ones a chosen sort plan reads among them (a scan so marked is
@@ -16483,13 +16651,28 @@ qo_search_partition (QO_PLANNER * planner, QO_PARTITION * partition, QO_EQCLASS 
 
   if (planner->best_info)
     {
+      QO_PLAN *groupby_skip_plan;
+
       planner->bitmap_heap_pass = true;
       QO_PARTITION_PLAN (partition) = qo_plan_finalize (qo_find_best_plan_on_info (planner->best_info, order, 1.0));
       planner->bitmap_heap_pass = false;
+
+      /* the cartesian product of the partitions may also start from the plan kept to drive a GROUP BY skip
+       * (qo_combine_partitions ()), which the best plan is not (CBRD-27187) */
+      groupby_skip_plan = qo_find_groupby_skip_outer_on_info (planner->best_info);
+      if (groupby_skip_plan != NULL && groupby_skip_plan != QO_PARTITION_PLAN (partition))
+	{
+	  QO_PARTITION_GROUPBY_SKIP_PLAN (partition) = qo_plan_finalize (groupby_skip_plan);
+	}
+      else
+	{
+	  QO_PARTITION_GROUPBY_SKIP_PLAN (partition) = NULL;
+	}
     }
   else
     {
       QO_PARTITION_PLAN (partition) = NULL;
+      QO_PARTITION_GROUPBY_SKIP_PLAN (partition) = NULL;
     }
 
   /* Now clean up after ourselves.  Free all of the plans that aren't part of the winner for this partition, but retain
@@ -16573,7 +16756,7 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
   BITSET_ITERATOR bi;
   int i, t, s;
   double cardinality, total_rows;
-  QO_PLAN *next_plan;
+  QO_PLAN *next_plan, *groupby_skip_plan;
 
   bitset_init (&nodes, planner->env);
   bitset_init (&terms, planner->env);
@@ -16593,6 +16776,18 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
   for (i = 0; i < (signed) planner->P; ++i)
     {
       (QO_PARTITION_PLAN (&planner->partition[i]))->refcount--;
+    }
+
+  /* a plan kept to drive a GROUP BY skip (qo_search_partition ()) can do it only as the outermost of the nested
+   * loops, from the first partition (CBRD-27187) */
+  groupby_skip_plan = QO_PARTITION_GROUPBY_SKIP_PLAN (partition);
+  if (groupby_skip_plan != NULL)
+    {
+      groupby_skip_plan->refcount--;
+    }
+  for (i = 1; i < (signed) planner->P; ++i)
+    {
+      qo_plan_del_ref (QO_PARTITION_GROUPBY_SKIP_PLAN (&planner->partition[i]));
     }
 
   /*
@@ -16640,8 +16835,26 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
 	}
 
       plan = qo_cp_new (planner->cp_info[i], plan, next_plan, &sarged_terms, &subqueries);
+      if (groupby_skip_plan != NULL)
+	{
+	  groupby_skip_plan = qo_cp_new (planner->cp_info[i], groupby_skip_plan, next_plan, &sarged_terms, &subqueries);
+	}
       qo_detach_info (planner->cp_info[i]);
       BITSET_CLEAR (sarged_terms);
+    }
+
+  /* the top plan that skips the GROUP BY saves the sort the other pays (qo_top_plan_new ()) */
+  if (groupby_skip_plan != NULL)
+    {
+      if (plan != NULL && qo_plan_cmp (groupby_skip_plan, plan) == PLAN_COMP_LT)
+	{
+	  qo_plan_release (plan);
+	  plan = groupby_skip_plan;
+	}
+      else
+	{
+	  qo_plan_release (groupby_skip_plan);
+	}
     }
 
   /*
