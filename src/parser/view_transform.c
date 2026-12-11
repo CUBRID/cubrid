@@ -336,6 +336,9 @@ static PT_NODE *mq_collapse_dot (PARSER_CONTEXT * parser, PT_NODE * tree);
 static PT_NODE *mq_set_types (PARSER_CONTEXT * parser, PT_NODE * query_spec, PT_NODE * attributes,
 			      DB_OBJECT * vclass_object, int cascaded_check);
 static void mq_save_default_srcs (PARSER_CONTEXT * parser, PT_NODE * query_spec);
+static DB_ATTRIBUTE *mq_follow_selected_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
+						   const char *attr_name, bool on_update, bool * is_view_attr,
+						   DB_ATTRIBUTE ** path, int *n_path);
 static PT_NODE *mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_NODE * attributes,
 					 DB_AUTH * authorization);
 static void mq_invert_assign (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * &expr, PT_NODE * inverted);
@@ -16345,34 +16348,30 @@ mq_fetch_one_real_class (DB_OBJECT * vclass_object)
 }
 
 /*
- * mq_fetch_default_attribute() - find the attribute that gives its DEFAULT to an attribute of a view
- *   return: the attribute, NULL if none is found
+ * mq_follow_selected_attribute() - go down the attributes that the columns of views select as they are
+ *   return: the first attribute that has a DEFAULT (an ON UPDATE) of its own, or the attribute of the real class;
+ *	     NULL if none is found
  *   parser(in): the parser of the statement, NULL if there is none
  *   class_object(in): a view
  *   attr_name(in): the name of an attribute of the view
+ *   on_update(in): whether to look for an ON UPDATE instead of a DEFAULT
  *   is_view_attr(out): whether the attribute found is one of a view
- *   casts(out): the attributes, MQ_MAX_DEFAULT_CASTS at most, that the DEFAULT goes in as a value of, from the one
- *		 nearest to the attribute found up to the attribute of the view
- *   n_casts(out): the number of casts
- *
- * Note: an attribute without a DEFAULT of its own takes the DEFAULT of the attribute that its query spec selects as
- *       it is, as a value of its own domain. The search ends at the first view attribute that has a DEFAULT, or at
- *       the attribute of the real class, whose DEFAULT is the present one and not the one it had when the view was
- *       created. Each attribute on the way whose domain is not that of the attribute below it is in casts.
+ *   path(out): if not NULL, the view attributes on the way, from the top, MQ_MAX_DEFAULT_CASTS at most
+ *   n_path(out): the number of attributes in path
  */
-DB_ATTRIBUTE *
-mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, const char *attr_name,
-			    bool * is_view_attr, DB_ATTRIBUTE ** casts, int *n_casts)
+static DB_ATTRIBUTE *
+mq_follow_selected_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, const char *attr_name, bool on_update,
+			      bool * is_view_attr, DB_ATTRIBUTE ** path, int *n_path)
 {
   PARSER_CONTEXT *local_parser = NULL;
   PARSER_CONTEXT *query_cache;
   DB_ATTRIBUTE *att, *ordered_att, *found = NULL;
-  TP_DOMAIN *domain;
   PT_NODE *src;
-  int is_vclass, depth, pos, n_path = 0, i;
+  int is_vclass, depth, pos;
+  bool has_own;
 
   *is_view_attr = false;
-  *n_casts = 0;
+  *n_path = 0;
 
   if (parser == NULL)
     {
@@ -16386,7 +16385,7 @@ mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, c
   /* a view that cannot be translated has its error set when the statement is translated */
   er_stack_push ();
 
-  for (depth = 0; depth < MAX_CYCLE && n_path < MQ_MAX_DEFAULT_CASTS; depth++)
+  for (depth = 0; depth < MAX_CYCLE && *n_path < MQ_MAX_DEFAULT_CASTS; depth++)
     {
       is_vclass = db_is_vclass (class_object);
       att = (is_vclass < 0) ? NULL : db_get_attribute_force (class_object, attr_name);
@@ -16395,16 +16394,27 @@ mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, c
 	  break;
 	}
 
-      if (is_vclass == 0 || att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE
-	  || !DB_IS_NULL (&att->default_value.value))
+      if (on_update)
+	{
+	  has_own = (att->on_update_default_expr != DB_DEFAULT_NONE);
+	}
+      else
+	{
+	  has_own = (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE
+		     || !DB_IS_NULL (&att->default_value.value));
+	}
+      if (is_vclass == 0 || has_own)
 	{
 	  found = att;
 	  *is_view_attr = (is_vclass > 0);
 	  break;
 	}
 
-      /* the attributes the DEFAULT goes through, from the top */
-      casts[n_path++] = att;
+      if (path != NULL)
+	{
+	  path[*n_path] = att;
+	}
+      (*n_path)++;
 
       /* the attributes of a view are the columns of its query spec, in their order */
       pos = 0;
@@ -16440,6 +16450,36 @@ mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, c
       parser_free_parser (local_parser);
     }
 
+  return found;
+}
+
+/*
+ * mq_fetch_default_attribute() - find the attribute that gives its DEFAULT to an attribute of a view
+ *   return: the attribute, NULL if none is found
+ *   parser(in): the parser of the statement, NULL if there is none
+ *   class_object(in): a view
+ *   attr_name(in): the name of an attribute of the view
+ *   is_view_attr(out): whether the attribute found is one of a view
+ *   casts(out): the attributes, MQ_MAX_DEFAULT_CASTS at most, that the DEFAULT goes in as a value of, from the one
+ *		 nearest to the attribute found up to the attribute of the view
+ *   n_casts(out): the number of casts
+ *
+ * Note: an attribute without a DEFAULT of its own takes the DEFAULT of the attribute that its query spec selects as
+ *       it is, as a value of its own domain. The search ends at the first view attribute that has a DEFAULT, or at
+ *       the attribute of the real class, whose DEFAULT is the present one and not the one it had when the view was
+ *       created. Each attribute on the way whose domain is not that of the attribute below it is in casts.
+ */
+DB_ATTRIBUTE *
+mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, const char *attr_name,
+			    bool * is_view_attr, DB_ATTRIBUTE ** casts, int *n_casts)
+{
+  DB_ATTRIBUTE *att, *found;
+  TP_DOMAIN *domain;
+  int n_path, i;
+
+  *n_casts = 0;
+
+  found = mq_follow_selected_attribute (parser, class_object, attr_name, false, is_view_attr, casts, &n_path);
   if (found != NULL)
     {
       /* from the bottom up, keep the attributes whose domain is not that of the value that reaches them */
@@ -16461,6 +16501,25 @@ mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, c
     }
 
   return found;
+}
+
+/*
+ * mq_fetch_on_update_attribute() - find the attribute that gives its ON UPDATE to an attribute of a view
+ *   return: the first view attribute on the way that has an ON UPDATE, or the attribute of the real class;
+ *	     NULL if none is found
+ *   parser(in): the parser of the statement, NULL if there is none
+ *   class_object(in): a view
+ *   attr_name(in): the name of an attribute of the view
+ *
+ * Note: the search goes down as mq_fetch_default_attribute () does.
+ */
+DB_ATTRIBUTE *
+mq_fetch_on_update_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, const char *attr_name)
+{
+  bool is_view_attr;
+  int n_path;
+
+  return mq_follow_selected_attribute (parser, class_object, attr_name, true, &is_view_attr, NULL, &n_path);
 }
 
 
