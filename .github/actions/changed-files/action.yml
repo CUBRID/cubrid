@@ -1,9 +1,9 @@
 # Replaces the unmaintained github.com/jitterbit/get-changed-files action.
 name: 'Get changed files'
-description: 'List added/modified files in the pull request via the GitHub compare API'
+description: 'List the files present after the pull request (added/modified/renamed/copied/changed) via the GitHub pull request files API'
 outputs:
   added_modified:
-    description: 'Space-separated list of added/modified file paths'
+    description: 'Space-separated list of file paths that exist in the pull request head (removed files are excluded)'
     value: ${{ steps.diff.outputs.added_modified }}
 runs:
   using: 'composite'
@@ -13,10 +13,20 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        base='${{ github.event.pull_request.base.sha }}'
-        head='${{ github.event.pull_request.head.sha }}'
+        repo='${{ github.repository }}'
+        pr='${{ github.event.pull_request.number }}'
+        total='${{ github.event.pull_request.changed_files }}'
+        # The compare API returns at most 300 files, so a larger PR silently loses files.
+        # The pull request files API is paginated and returns up to 3000 files.
+        if [ "${total:-0}" -gt 3000 ]; then
+          echo "::warning::PR changes ${total} files, but only the first 3000 can be listed and checked."
+        fi
+        # Renamed/copied files are checked as well: a rename may change the content or the
+        # extension (e.g. .c -> .cpp switches the style checker), so it must not bypass the checks.
+        # Removed files are excluded because they no longer exist in the head.
         # gh prints the error body to stdout on failure; guard so it can't become the file list.
-        files=$(gh api "repos/${{ github.repository }}/compare/${base}...${head}" \
-          --jq '[.files[] | select(.status == "added" or .status == "modified") | .filename] | join(" ")') || files=""
+        files=$(gh api --paginate "repos/${repo}/pulls/${pr}/files?per_page=100" \
+          --jq '.[] | select(.status == "added" or .status == "modified" or .status == "renamed" or .status == "copied" or .status == "changed") | .filename') || files=""
+        files=$(printf '%s' "$files" | tr '\n' ' ')
         echo "changed files: $files"
         echo "added_modified=$files" >> "$GITHUB_OUTPUT"
