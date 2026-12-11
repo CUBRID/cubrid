@@ -4879,6 +4879,27 @@ pt_type_null_signature_binds (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_type_signature_binds_by_value () - CBRD-25678: in the compilation of a bind type signature, the untyped user host
+ *   variable operands of an operator whose rule depends on its operands' types take the types of their values, as
+ *   literals of those values would have: the rule then converts the operands as it converts the literals. FIELD
+ *   compares the search value with each candidate by the types of both, so all its operands count. FORMAT formats
+ *   the number in its own type, so only the number (arg1) counts: the rule makes the decimals a BIGINT whatever their
+ *   type, and a value-typed decimals position would only recompile the statement for each type of it.
+ *   The positions stay value-typed: a later value of another type recompiles the statement for its own signature.
+ *   pt_type_host_var_by_value () leaves out the compilation under set_host_var, which consumes the values.
+ */
+static void
+pt_type_signature_binds_by_value (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  (void) pt_type_host_var_by_value (parser, node->info.expr.arg1);
+  if (node->info.expr.op == PT_FIELD)
+    {
+      (void) pt_type_host_var_by_value (parser, node->info.expr.arg2);
+      (void) pt_type_host_var_by_value (parser, node->info.expr.arg3);
+    }
+}
+
+/*
  * pt_coerce_expression_argument () - check if arg has the correct type and
  *				      wrap arg with a cast node to def_type
  *				      if needed.
@@ -9909,6 +9930,11 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 
   pt_type_null_signature_binds (parser, node);
 
+  if (op == PT_FIELD || op == PT_FORMAT)
+    {
+      pt_type_signature_binds_by_value (parser, node);
+    }
+
   arg1 = node->info.expr.arg1;
   if (arg1)
     {
@@ -13893,6 +13919,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
   TP_DOMAIN_STATUS dom_status;
   PT_NODE *between_ge_lt, *between_ge_lt_arg1, *between_ge_lt_arg2;
   DB_VALUE *width_bucket_arg2 = NULL, *width_bucket_arg3 = NULL;
+  PT_NODE *field_index = NULL;
 
   assert (parser != NULL);
   assert (domain != NULL);
@@ -14687,7 +14714,15 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  break;
 	}
 
-      if (o3 && o3->next && o3->next->info.value.data_value.i == 1)
+      /* the index node hangs on the search value of the expression; a host variable that pt_fold_const_expr () replaced
+       * by its value is a new node without it */
+      field_index = o3->next;
+      if (field_index == NULL && expr->info.expr.arg3 != NULL)
+	{
+	  field_index = expr->info.expr.arg3->next;
+	}
+
+      if (field_index != NULL && field_index->info.value.data_value.i == 1)
 	{
 	  if (tp_value_compare (arg3, arg1, 1, 0) == DB_EQ)
 	    {
@@ -14713,9 +14748,9 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	    {
 	      if (tp_value_compare (arg3, arg2, 1, 0) == DB_EQ)
 		{
-		  if (o3 && o3->next)
+		  if (field_index != NULL)
 		    {
-		      db_make_int (result, o3->next->info.value.data_value.i);
+		      db_make_int (result, field_index->info.value.data_value.i);
 		    }
 		}
 	      else
@@ -22104,6 +22139,16 @@ pt_get_equivalent_type_with_op (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM a
       /* leave undetermined type */
       return PT_TYPE_MAYBE;
     }
+  if (op == PT_FORMAT && arg_type == PT_TYPE_MAYBE && def_type.type == pt_arg_type::GENERIC
+      && def_type.val.generic_type == PT_GENERIC_TYPE_NUMBER)
+    {
+      /* CBRD-25678: the number FORMAT formats is not converted into the largest number type (DOUBLE), which would
+       * round a NUMERIC: the compilation of the bind type signature types it by its value
+       * (pt_type_signature_binds_by_value) as the literal of the value is typed. FORMAT is not a late bind operator
+       * (pt_is_op_hv_late_bind): that would also leave its result type to execution, and FORMAT always gives a
+       * string. Only this argument is left: the decimals keep their BIGINT. */
+      return PT_TYPE_MAYBE;
+    }
   return pt_get_equivalent_type (def_type, arg_type);
 }
 
@@ -23248,6 +23293,26 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 	  dom_hv = tp_domain_cache (dom_hv);
 	  SET_EXPECTED_DOMAIN (node, dom_hv);
 	}
+      else if (node->info.host_var.typed_by_value && PT_IS_CHAR_STRING_TYPE (node->type_enum)
+	       && node->expected_domain == NULL && node->data_type != NULL
+	       && (node->data_type->info.data_type.collation_id != coll_id
+		   || node->data_type->info.data_type.units != codeset))
+	{
+	  /* CBRD-25678: a host variable typed by its value (pt_type_host_var_by_value) is sent in the codeset and
+	   * collation of its value, as a string literal is written in its own: wrap it with a cast as the literal is
+	   * wrapped. Its position stays value-typed (no expected domain), so the plan serves values of any length. */
+	  wrap_dt = parser_new_node (parser, PT_DATA_TYPE);
+	  if (wrap_dt == NULL)
+	    {
+	      goto cannot_coerce;
+	    }
+	  wrap_dt->type_enum = node->type_enum;
+	  wrap_dt->info.data_type.precision = TP_FLOATING_PRECISION_VALUE;
+	  wrap_dt->info.data_type.collation_id = coll_id;
+	  wrap_dt->info.data_type.units = codeset;
+	  wrap_dt->info.data_type.collation_flag = TP_DOMAIN_COLL_NORMAL;
+	  force_mode = false;
+	}
       break;
     default:
       /* by default, no not coerce */
@@ -23365,13 +23430,15 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 	{
 	  /* We wrap with cast when: - force_mode is disabled (we apply new collation on existing node), and - it is a
 	   * string literal node with different codeset - it is a other node type with differrent collation - it is not
-	   * a CAST expression - it is not HOST_VAR node */
+	   * a CAST expression - it is not HOST_VAR node, unless the host variable is typed by its value (CBRD-25678,
+	   * wrap_dt made above) */
 	  if (!force_mode
 	      && ((node->data_type != NULL
 		   && ((is_string_literal == false && node->data_type->info.data_type.collation_id != coll_id)
 		       || node->data_type->info.data_type.units != codeset)) || wrap_dt != NULL)
 	      && (node->node_type != PT_EXPR || node->info.expr.op != PT_CAST
-		  || pt_cast_needs_wrap_for_collation (node, codeset)) && node->node_type != PT_HOST_VAR)
+		  || pt_cast_needs_wrap_for_collation (node, codeset))
+	      && (node->node_type != PT_HOST_VAR || node->info.host_var.typed_by_value))
 	    {
 	      if (wrap_dt == NULL)
 		{

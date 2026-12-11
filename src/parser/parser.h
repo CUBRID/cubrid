@@ -653,6 +653,7 @@ extern "C"
   extern PT_NODE *pt_classify_host_var_positions (PARSER_CONTEXT * parser, PT_NODE * statement,
 						  PT_NODE_WALK_FUNCTION pre, void *pre_arg);
   extern TP_DOMAIN *pt_host_var_value_domain (PARSER_CONTEXT * parser, int index);
+  extern bool pt_type_host_var_by_value (PARSER_CONTEXT * parser, PT_NODE * hv);
   extern TP_DOMAIN *pt_host_var_sent_domain (PARSER_CONTEXT * parser, int index, TP_DOMAIN * expected);
   extern bool pt_is_derived_host_var (const PARSER_CONTEXT * parser, int index);
   extern bool pt_is_padded_host_var (const PARSER_CONTEXT * parser, int index);

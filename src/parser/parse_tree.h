@@ -2688,6 +2688,9 @@ struct pt_host_var_info
 				 * moves it to a derived position of that domain (pt_assign_host_var_position); a later
 				 * translation, which makes no derived position, leaves it at its user position for its
 				 * consumer to convert */
+  bool typed_by_value;		/* CBRD-25678: typed by its value in the compilation of a bind type signature
+				 * (pt_type_host_var_by_value); a collation context converts it with a CAST, as it converts
+				 * a string literal, since the value is sent in its own codeset and collation */
 };
 
 /* Info for lists of PT_NODE */
