@@ -300,9 +300,10 @@ sq_rem_func (const void *key, void *data, void *args)
  * hash table could not be created.
  */
 int
-sq_cache_initialize (XASL_NODE * xasl)
+sq_cache_initialize (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 {
   UINT64 max_subquery_cache_size = (UINT64) prm_get_bigint_value (PRM_ID_MAX_SUBQUERY_CACHE_SIZE);
+  /* the table is sized by the parameter, not by the grant: a smaller table would hash the keys in another order */
   int sq_hm_entries = (int) max_subquery_cache_size / SQ_CACHE_EXPECTED_ENTRY_SIZE;	// default 4096 (4K)
   int actual_entries;
 
@@ -312,7 +313,10 @@ sq_cache_initialize (XASL_NODE * xasl)
       return ER_FAILED;
     }
   SQ_CACHE_ENABLED (xasl) = true;
-  SQ_CACHE_SIZE_MAX (xasl) = max_subquery_cache_size;
+  /* the cache's limit is a grant: max_subquery_cache_size unless the server's work memory is short or the query's
+   * budget is used up, then smaller -- the cache turns itself off earlier (sq_put ()) and the subquery is evaluated
+   * again, with the same result.  sq_cache_destroy () releases it. */
+  SQ_CACHE_SIZE_MAX (xasl) = memctx_grant_acquire (thread_p, &xasl->sq_cache->mem_grant, max_subquery_cache_size, 0);
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (SQ_CACHE);
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (MHT_TABLE);
   actual_entries = mht_calculate_htsize ((unsigned int) sq_hm_entries);
@@ -320,6 +324,7 @@ sq_cache_initialize (XASL_NODE * xasl)
   SQ_CACHE_SIZE (xasl) += (DB_SIZEOF (HENTRY_PTR) * actual_entries);
   SQ_CACHE_SIZE (xasl) += sizeof (SQ_KEY);
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (DB_VALUE *) * SQ_CACHE_KEY_STRUCT (xasl)->n_elements;
+  memctx_grant_reserve (thread_p, &xasl->sq_cache->mem_grant, (INT64) SQ_CACHE_SIZE (xasl));
 
   return NO_ERROR;
 }
@@ -347,7 +352,7 @@ sq_put (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
 
   if (!SQ_CACHE_HT (xasl))
     {
-      if (sq_cache_initialize (xasl) == ER_FAILED)
+      if (sq_cache_initialize (thread_p, xasl) == ER_FAILED)
 	{
 	  XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
 	  return ER_FAILED;
@@ -392,6 +397,7 @@ sq_put (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
       return ER_FAILED;
     }
   SQ_CACHE_SIZE (xasl) += new_entry_size;
+  memctx_grant_reserve (thread_p, &xasl->sq_cache->mem_grant, (INT64) SQ_CACHE_SIZE (xasl));
   return NO_ERROR;
 }
 
@@ -429,7 +435,7 @@ sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
 
   if (!SQ_CACHE_HT (xasl))
     {
-      if (sq_cache_initialize (xasl) == ER_FAILED)
+      if (sq_cache_initialize (thread_p, xasl) == ER_FAILED)
 	{
 	  XASL_CLEAR_FLAG (xasl, XASL_USES_SQ_CACHE);
 	  return false;
@@ -464,6 +470,8 @@ sq_cache_destroy (THREAD_ENTRY * thread_p, SQ_CACHE * sq_cache)
 {
   if (sq_cache)
     {
+      /* every exit (the query's clear, a parallel aptr's clear of its block) comes here */
+      memctx_grant_release (thread_p, &sq_cache->mem_grant);
       if (sq_cache->ht)
 	{
 	  er_log_debug (ARG_FILE_LINE,

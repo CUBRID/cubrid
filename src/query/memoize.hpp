@@ -20,6 +20,7 @@
 #define _MEMOIZE_HPP_
 
 #include "thread_compat.hpp"
+#include "memory_context.h"
 #include "memory_private_allocator.hpp"
 #include "xasl.h"
 #include "xasl_predicate.hpp"
@@ -132,6 +133,13 @@ namespace memoize
       }
       size_t hit;
       size_t miss;
+      /* the storage's budget, a grant of memoize_memory_limit (new_memoize_storage ()); reserved: its current size, in
+       * the server's work memory (memoize_put ()) -- released by clear_memoize_storage () */
+      MEMCTX_GRANT mem_grant;
+      /* a parallel scan's worker that ended with no storage merged its trace into this, the leader's
+       * (xasl_merge_stats ()): the trace shows no memoize for the node, as when the worker cleared the leader's
+       * storage -- the storage is its own thread's to clear, with the grant it holds */
+      bool trace_dropped;
       struct timeval m_elapsed_time;
     private:
       key *get_key();

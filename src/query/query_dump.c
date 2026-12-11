@@ -3922,7 +3922,7 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
       scan = qdump_print_access_spec_stats_json (xasl_p->merge_spec);
     }
 
-  if (xasl_p->memoize_storage && xasl_p->memoize_storage->hit > 0)
+  if (xasl_p->memoize_storage && !xasl_p->memoize_storage->trace_dropped && xasl_p->memoize_storage->hit > 0)
     {
       memoize = trace_json_object ();
       trace_json_object_set_new (memoize, "time",
@@ -4776,7 +4776,7 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
       qdump_print_access_spec_stats_text (fp, xasl_p->merge_spec, indent);
     }
 
-  if (xasl_p->memoize_storage && xasl_p->memoize_storage->hit > 0)
+  if (xasl_p->memoize_storage && !xasl_p->memoize_storage->trace_dropped && xasl_p->memoize_storage->hit > 0)
     {
       fprintf (fp, "%*c", indent, ' ');
       fprintf (fp, "MEMOIZE (time: %d, hit: %lu, miss: %lu, size: %luKB, enabled: %s)\n",

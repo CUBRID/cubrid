@@ -25,12 +25,14 @@
 
 #ident "$Id$"
 
+#include "memory_context.h"
+
 typedef union sq_regu_value SQ_REGU_VALUE;
 typedef struct sq_key SQ_KEY;
 typedef struct sq_val SQ_VAL;
 typedef struct sq_cache SQ_CACHE;
 
-extern int sq_cache_initialize (xasl_node * xasl);
+extern int sq_cache_initialize (THREAD_ENTRY * thread_p, xasl_node * xasl);
 extern int sq_put (THREAD_ENTRY * thread_p, SQ_KEY * key, xasl_node * xasl, REGU_VARIABLE * result);
 extern bool sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, xasl_node * xasl, REGU_VARIABLE * regu_var);
 extern void sq_cache_destroy (THREAD_ENTRY * thread_p, SQ_CACHE * sq_cache);
@@ -61,6 +63,9 @@ struct sq_cache
     int hit;
     int miss;
   } stats;
+  /* size_max's grant (sq_cache_initialize ()); reserved: size, in the server's work memory -- released by
+   * sq_cache_destroy () */
+  MEMCTX_GRANT mem_grant;
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

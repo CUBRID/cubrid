@@ -248,7 +248,8 @@ extern "C" {
 	  dst_node->sq_cache->enabled = dst_node->sq_cache->enabled ? true : src_node->sq_cache->enabled;
 	}
 
-      if (dst_node->memoize_storage != nullptr && src_node->memoize_storage != nullptr)
+      if (dst_node->memoize_storage != nullptr && !dst_node->memoize_storage->trace_dropped
+	  && src_node->memoize_storage != nullptr)
 	{
 	  if (!dst_node->memoize_storage->is_disabled())
 	    {
@@ -261,7 +262,10 @@ extern "C" {
 
       if (dst_node->memoize_storage != nullptr && src_node->memoize_storage == nullptr)
 	{
-	  clear_memoize_storage (nullptr, dst_node);
+	  /* the trace drops the leader's memoize as it did by clearing the storage, which this worker's thread must
+	   * not do: the storage and its grant are the leader's, cleared by the leader's qexec_clear_xasl () (the
+	   * grant's release is the leader's to make -- memctx_grant_release ()) */
+	  dst_node->memoize_storage->trace_dropped = true;
 	}
 
       return true;

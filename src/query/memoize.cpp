@@ -570,6 +570,8 @@ namespace memoize
 		    bool match_only)
     : hit (0)
     , miss (0)
+    , mem_grant ()
+    , trace_dropped (false)
     , m_max_storage_size (max_storage_size)
     , m_key_cnt (key_cnt)
     , m_value_cnt (value_cnt)
@@ -1090,6 +1092,7 @@ extern "C"
   int new_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl, bool match_only)
   {
     UINT64 storage_size = prm_get_bigint_value (PRM_ID_MEMOIZE_MEMORY_LIMIT);
+    MEMCTX_GRANT grant = MEMCTX_GRANT ();
 
     if (storage_size == 0)
       {
@@ -1107,7 +1110,26 @@ extern "C"
 	clear_memoize_storage (thread_p, xasl);
       }
 
+    /* the storage's budget is a grant: memoize_memory_limit unless the server's work memory is short or the query's
+     * budget is used up, then smaller -- the storage stops inserting earlier and answers from what it holds.  A grant
+     * of 0 makes no storage, as a limit of 0 did: the inner is evaluated for every outer row, with the same result. */
+    storage_size = memctx_grant_acquire (thread_p, &grant, storage_size, 0);
+    if (storage_size == 0)
+      {
+	memctx_grant_release (thread_p, &grant);
+	return NO_ERROR;
+      }
+
     xasl->memoize_storage = storage::new_storage (thread_p, (size_t)storage_size, xasl, match_only);
+    if (xasl->memoize_storage == nullptr)
+      {
+	memctx_grant_release (thread_p, &grant);
+	return NO_ERROR;
+      }
+    /* the storage holds the grant from now on: clear_memoize_storage () releases it */
+    xasl->memoize_storage->mem_grant = grant;
+    memctx_grant_reserve (thread_p, &xasl->memoize_storage->mem_grant,
+			  (int64_t) xasl->memoize_storage->get_current_size ());
 
     return NO_ERROR;
   }
@@ -1116,6 +1138,8 @@ extern "C"
   {
     if (xasl->memoize_storage)
       {
+	/* every exit (the query's clear, a full or disabled storage, the clone's next execution) comes here */
+	memctx_grant_release (thread_p, &xasl->memoize_storage->mem_grant);
 	xasl->memoize_storage->storage::~storage();
 	free (xasl->memoize_storage);
 	xasl->memoize_storage = nullptr;
@@ -1198,6 +1222,9 @@ extern "C"
       {
       case result_code::SUCCESS:
 	*success = true;
+	/* the storage's size in the server's work memory (an entry went in, or the current key's went out) */
+	memctx_grant_reserve (thread_p, &xasl->memoize_storage->mem_grant,
+			      (int64_t) xasl->memoize_storage->get_current_size ());
 	break;
 
       case result_code::FULL:
@@ -1246,6 +1273,9 @@ extern "C"
       {
       case result_code::SUCCESS:
 	*success = true;
+	/* as memoize_put () */
+	memctx_grant_reserve (thread_p, &xasl->memoize_storage->mem_grant,
+			      (int64_t) xasl->memoize_storage->get_current_size ());
 	break;
 
       case result_code::FULL:
