@@ -42,6 +42,8 @@
 #if defined (SERVER_MODE) || defined (SA_MODE)
 /* domain_compare_by_type_pair: the server compares collection elements by the type pair comparison table */
 #include "domain_rules.h"
+/* set_tform_disk_set () keeps a collection's unpacked image out of a row context */
+#include "memory_context.h"
 #endif
 
 #if !defined(SERVER_MODE)
@@ -2117,8 +2119,21 @@ set_tform_disk_set (DB_COLLECTION * ref, COL ** setptr)
 
   if (ref->disk_set)
     {
+#if defined (SERVER_MODE) || defined (SA_MODE)
+      /* The memory image belongs to the reference, which outlives any context current now: a collection read from a
+       * record or a list file keeps its disk image until its first access, and that access may come from a row's data
+       * filter (eval_data_filter ()) reading a value the row does not own -- a column of an outer row, a subquery's
+       * result.  Unpacked in the row context, the image would be rewound with the next row while the value still
+       * points to it.  So the unpack takes the private heap, as before contexts existed. */
+      MEMCTX_THREAD *memctx_ts = memctx_get_thread_state (NULL);
+      MEMCTX *memctx_saved = memctx_thread_switch (memctx_ts, NULL);
+#endif /* SERVER_MODE || SA_MODE */
+
       or_init (&buf, ref->disk_set, 0);
       ref->set = or_get_set (&buf, ref->disk_domain);
+#if defined (SERVER_MODE) || defined (SA_MODE)
+      (void) memctx_thread_switch (memctx_ts, memctx_saved);
+#endif /* SERVER_MODE || SA_MODE */
       if (ref->set == NULL)
 	{
 	  assert (er_errid () != NO_ERROR);

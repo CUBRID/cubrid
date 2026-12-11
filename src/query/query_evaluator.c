@@ -3298,6 +3298,12 @@ eval_disable_lazy_read (HEAP_CACHE_ATTRINFO * attr_cache)
  *     rewind may have reused.  Every node that computes a value, every converting regu, and every attribute the
  *     filter reads must have a flat type (an attribute value is cleared at the next row's read, before the rewind,
  *     but also by heap_attrinfo_end () at the end of the execution, after the scan's contexts are gone);
+ *   - a value the row does not produce must not grow memory of its own while the row reads it: a collection read
+ *     from a record or a list file keeps its disk image until its first access unpacks it (set_tform_disk_set ()),
+ *     and the unpacked image stays with the value.  A column of an outer row or a subquery's result (TYPE_CONSTANT)
+ *     may be such a value, so it must have a flat type; set_tform_disk_set () also unpacks on the private heap, for a
+ *     value whose type the walk cannot see.  A constant of the plan (TYPE_DBVAL) and a host variable (TYPE_POS_VALUE)
+ *     are unpacked in full when they are made (or_unpack_value ()), so an IN list stays eligible;
  *   - nothing that keeps state beyond the row: a subquery (TYPE_CONSTANT with a linked XASL, TYPE_LIST_ID), a
  *     stored procedure, a function (TYPE_FUNC: JSON, REGEXP and others cache values and compiled patterns), RLIKE
  *     (the term keeps its compiled pattern), and the operators fetch_opcode_caches () names for keeping state of their
@@ -3425,12 +3431,19 @@ eval_row_ctx_regu_ok (const REGU_VARIABLE * regu, bool * varies, int depth)
     {
     case TYPE_DBVAL:
     case TYPE_POS_VALUE:
-      /* peeked: nothing is allocated, nothing changes per row */
+      /* peeked, and unpacked in full when the plan or the request was read: nothing is allocated, nothing changes per
+       * row */
       return true;
     case TYPE_CONSTANT:
       if (regu->xasl != NULL)
 	{
 	  /* a subquery runs here, and its result may be cached across rows */
+	  return false;
+	}
+      if (!eval_row_ctx_flat_domain (regu->domain))
+	{
+	  /* a value of an outer row or a subquery's result: a collection would be unpacked at its first access, and
+	   * the unpacked image would stay with a value the row does not own */
 	  return false;
 	}
       *varies = true;
