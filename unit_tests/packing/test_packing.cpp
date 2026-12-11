@@ -20,11 +20,23 @@
 #include "test_packing.hpp"
 
 #include "dbtype.h"
+#include "error_manager.h"
 #include "mem_block.hpp"
+#include "method_struct_oid_info.hpp"
+#include "method_struct_query.hpp"
 #include "object_representation.h"
 #include "pinnable_buffer.hpp"
 #include "thread_compat.hpp"
 #include "thread_manager.hpp"
+
+#if !defined (WINDOWS)
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <cerrno>
+#endif /* !WINDOWS */
+#include <iostream>
+#include <vector>
 
 namespace test_packing
 {
@@ -61,13 +73,11 @@ namespace test_packing
 
   void po1::unpack (cubpacking::unpacker &deserializator)
   {
-    int cnt = 0;
-
     deserializator.unpack_int (i1);
     deserializator.unpack_short (sh1);
     deserializator.unpack_bigint (b1);
-    deserializator.unpack_int_array (int_a, cnt);
-    test_common::custom_assert (cnt == sizeof (int_a) / sizeof (int_a[0]));
+    deserializator.unpack_int_array (int_a, sizeof (int_a) / sizeof (int_a[0]));
+    test_common::custom_assert (!deserializator.has_error ());
 
     for (size_t i = 0; i < sizeof (values) / sizeof (values[0]); i++)
       {
@@ -442,5 +452,304 @@ namespace test_packing
     test_pack_oid_list ();
 
     return NO_ERROR;
+  }
+
+  /*
+   * Malformed input. A request from a client is untrusted: each case below feeds the unpacker a buffer that ends right
+   * before a PROT_NONE page, so any read or write past the end faults instead of passing silently. A case runs in a
+   * child process; the child exits 0 when the unpacker reports an error and touched nothing outside the buffer.
+   */
+#if !defined (WINDOWS)
+  namespace malformed
+  {
+    /* exit code of a case whose guard page could not be set up: never read as a pass */
+    static const int SETUP_FAILED = 2;
+
+    /* returns a pointer to 'len' bytes ending exactly at a PROT_NONE page; exits the child when it cannot */
+    static char *
+    tail_buffer (const char *bytes, size_t len)
+    {
+      long page_size = sysconf (_SC_PAGESIZE);
+      if (page_size <= 0 || len > (size_t) page_size)
+	{
+	  _exit (SETUP_FAILED);
+	}
+      const size_t PAGE = (size_t) page_size;
+      char *base = (char *) mmap (NULL, PAGE * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (base == MAP_FAILED)
+	{
+	  _exit (SETUP_FAILED);
+	}
+      if (mprotect (base + PAGE, PAGE, PROT_NONE) != 0)
+	{
+	  _exit (SETUP_FAILED);
+	}
+      char *start = base + PAGE - len;
+      memcpy (start, bytes, len);
+      return start;
+    }
+
+    /* large-string header: LARGE_STRING_CODE, pad to 4, length word */
+    static size_t
+    put_large_string_header (char *out, int length)
+    {
+      out[0] = (char) 0xff;
+      out[1] = out[2] = out[3] = 0;
+      OR_PUT_INT (out + 4, length);
+      return 8;
+    }
+
+    static int
+    case_memblock_length_minus_one ()
+    {
+      char raw[16] = {0};
+      size_t n = put_large_string_header (raw, -1);
+      n += 8;			/* a few payload bytes */
+      char *buf = tail_buffer (raw, n);
+      cubpacking::unpacker up (buf, n);
+      cubmem::extensible_block blk;
+      up.unpack_string_to_memblock (blk);
+      return up.has_error () ? 0 : 1;
+    }
+
+    static int
+    case_large_string_length_word_past_end ()
+    {
+      /* only the code byte and its pad: the length word lies past the end */
+      char raw[4] = { (char) 0xff, 0, 0, 0};
+      char *buf = tail_buffer (raw, sizeof (raw));
+      cubpacking::unpacker up (buf, sizeof (raw));
+      cubmem::extensible_block blk;
+      up.unpack_string_to_memblock (blk);
+      return up.has_error () ? 0 : 1;
+    }
+
+    static int
+    case_short_string_past_end ()
+    {
+      /* short string declares 200 bytes, buffer holds 7 */
+      char raw[8] = { (char) 200, 'a', 'b', 'c', 'd', 'e', 'f', 'g'};
+      char *buf = tail_buffer (raw, sizeof (raw));
+      cubpacking::unpacker up (buf, sizeof (raw));
+      std::string str;
+      up.unpack_string (str);
+      return up.has_error () && str.empty () ? 0 : 1;
+    }
+
+    static int
+    case_error_is_sticky ()
+    {
+      /* an int array declares 1000 entries and fails the range check; the int right after the count must not be read */
+      char raw[8];
+      OR_PUT_INT (raw, 1000);
+      OR_PUT_INT (raw + 4, 77);
+      char *buf = tail_buffer (raw, sizeof (raw));
+      cubpacking::unpacker up (buf, sizeof (raw));
+      std::vector<int> array (1000, 0);
+      int i = 0;
+      up.unpack_int_array (array.data (), 1000);
+      up.unpack_int (i);
+      return up.has_error () && i == 0 ? 0 : 1;
+    }
+
+    static int
+    case_int_array_count_over_capacity ()
+    {
+      /* the stream says 64 ints; the caller's array holds 4 and ends at the guard page */
+      const int count = 64;
+      std::vector<char> raw (OR_INT_SIZE * (count + 1));
+      OR_PUT_INT (raw.data (), count);
+      for (int k = 0; k < count; k++)
+	{
+	  OR_PUT_INT (raw.data () + OR_INT_SIZE * (k + 1), k);
+	}
+      char *buf = tail_buffer (raw.data (), raw.size ());
+      char zero[OR_INT_SIZE * 4] = {0};
+      int *array = (int *) tail_buffer (zero, sizeof (zero));
+      cubpacking::unpacker up (buf, raw.size ());
+      up.unpack_int_array (array, 4);
+      return up.has_error () ? 0 : 1;
+    }
+
+    static int
+    case_align_past_end_writes_nothing ()
+    {
+      /* the unpacker sees 5 bytes: an int, then a bigint whose alignment pads past the end; the bytes after the
+       * end belong to someone else and must not be touched */
+      alignas (8) char raw[16];
+      memset (raw, 0xab, sizeof (raw));
+      OR_PUT_INT (raw, 7);
+      cubpacking::unpacker up (raw, 5);
+      int i = 0;
+      std::int64_t b = 0;
+      up.unpack_int (i);
+      up.unpack_bigint (b);
+      for (size_t k = 5; k < sizeof (raw); k++)
+	{
+	  if ((unsigned char) raw[k] != 0xab)
+	    {
+	      return 1;
+	    }
+	}
+      return up.has_error () ? 0 : 1;
+    }
+
+    static int
+    case_struct_count_negative ()
+    {
+      /* an oid_get_request whose attribute-name count is -1: an error, not an empty list */
+      alignas (8) char raw[64] = {0};
+      cubpacking::packer pk (raw, sizeof (raw));
+      OID oid = OID_INITIALIZER;
+      pk.pack_oid (oid);
+      pk.pack_int (-1);
+      cubpacking::unpacker up (raw, pk.get_curr_ptr () - raw);
+      cubmethod::oid_get_request req;
+      req.unpack (up);
+      return up.has_error () && req.attr_names.empty () ? 0 : 1;
+    }
+
+    static int
+    case_execute_info_count_negative ()
+    {
+      /* an execute_info whose column-info count is -1, then has_call_info false */
+      alignas (8) char raw[128] = {0};
+      cubpacking::packer pk (raw, sizeof (raw));
+      pk.pack_int (1);
+      pk.pack_int (0);
+      cubmethod::query_result_info qresult;
+      qresult.pack (pk);
+      pk.pack_int (-1);
+      pk.pack_bool (false);
+      cubpacking::unpacker up (raw, pk.get_curr_ptr () - raw);
+      cubmethod::execute_info info;
+      info.unpack (up);
+      return up.has_error () && info.column_infos.empty () ? 0 : 1;
+    }
+
+    static int
+    case_vector_count_huge ()
+    {
+      /* a vector count of 2^40 with no elements behind it */
+      alignas (8) char raw[8];
+      std::int64_t count = ((std::int64_t) 1) << 40;
+      OR_PUT_INT64 (raw, &count);
+      cubpacking::unpacker up (raw, sizeof (raw));
+      std::vector<int> v;
+      up.unpack_all (v);
+      return up.has_error () && v.empty () ? 0 : 1;
+    }
+
+    static int
+    case_vector_count_negative ()
+    {
+      /* a negative vector count is an input error, not an empty vector */
+      alignas (8) char raw[8];
+      std::int64_t count = -1;
+      OR_PUT_INT64 (raw, &count);
+      cubpacking::unpacker up (raw, sizeof (raw));
+      std::vector<int> v;
+      up.unpack_all (v);
+      return up.has_error () && v.empty () ? 0 : 1;
+    }
+
+    static int
+    case_buffer_length_negative ()
+    {
+      /* a buffer length the caller sizes its buffer with (record_descriptor::unpack) */
+      alignas (8) char raw[4];
+      OR_PUT_INT (raw, -1);
+      cubpacking::unpacker up (raw, sizeof (raw));
+      int len = 0;
+      up.peek_unpack_buffer_length (len);
+      return up.has_error () && len == 0 ? 0 : 1;
+    }
+
+    static int
+    case_c_string_longer_than_buffer ()
+    {
+      /* a 10-byte string into a 4-byte caller buffer */
+      alignas (8) char raw[12] = {10, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 0};
+      cubpacking::unpacker up (raw, sizeof (raw));
+      char out[4] = {0};
+      up.unpack_c_string (out, sizeof (out));
+      return up.has_error () && out[0] == '\0' ? 0 : 1;
+    }
+
+    static int
+    run_case (const char *name, int (*fn) ())
+    {
+      pid_t pid = fork ();
+      if (pid < 0)
+	{
+	  std::cout << "    malformed " << name << ": fork failed, errno " << errno << std::endl;
+	  return 1;
+	}
+      if (pid == 0)
+	{
+	  _exit (fn ());
+	}
+      int status = 0;
+      pid_t waited;
+      do
+	{
+	  waited = waitpid (pid, &status, 0);
+	}
+      while (waited < 0 && errno == EINTR);
+      if (waited != pid)
+	{
+	  std::cout << "    malformed " << name << ": waitpid failed, errno " << errno << std::endl;
+	  return 1;
+	}
+      if (WIFEXITED (status) && WEXITSTATUS (status) == 0)
+	{
+	  std::cout << "    malformed " << name << ": ok" << std::endl;
+	  return 0;
+	}
+      if (WIFSIGNALED (status))
+	{
+	  std::cout << "    malformed " << name << ": signal " << WTERMSIG (status) << std::endl;
+	}
+      else if (WIFEXITED (status) && WEXITSTATUS (status) == SETUP_FAILED)
+	{
+	  std::cout << "    malformed " << name << ": guard page setup failed" << std::endl;
+	}
+      else
+	{
+	  std::cout << "    malformed " << name << ": no error reported" << std::endl;
+	}
+      return 1;
+    }
+  }
+#endif /* !WINDOWS */
+
+  int test_packing_malformed (void)
+  {
+#if defined (WINDOWS)
+    /* the cases need a guard page and a child process per case (mmap, fork) */
+    std::cout << "    malformed: skipped on Windows" << std::endl;
+    return NO_ERROR;
+#else /* WINDOWS */
+    int failed = 0;
+    /* an input error is reported with er_set (): the error manager must be up, writing to stderr */
+    if (er_init (NULL, ER_NEVER_EXIT) != NO_ERROR)
+      {
+	return ER_FAILED;
+      }
+    failed += malformed::run_case ("memblock_length_minus_one", malformed::case_memblock_length_minus_one);
+    failed += malformed::run_case ("large_string_length_word_past_end",
+				   malformed::case_large_string_length_word_past_end);
+    failed += malformed::run_case ("short_string_past_end", malformed::case_short_string_past_end);
+    failed += malformed::run_case ("error_is_sticky", malformed::case_error_is_sticky);
+    failed += malformed::run_case ("int_array_count_over_capacity", malformed::case_int_array_count_over_capacity);
+    failed += malformed::run_case ("align_past_end_writes_nothing", malformed::case_align_past_end_writes_nothing);
+    failed += malformed::run_case ("vector_count_huge", malformed::case_vector_count_huge);
+    failed += malformed::run_case ("vector_count_negative", malformed::case_vector_count_negative);
+    failed += malformed::run_case ("struct_count_negative", malformed::case_struct_count_negative);
+    failed += malformed::run_case ("execute_info_count_negative", malformed::case_execute_info_count_negative);
+    failed += malformed::run_case ("buffer_length_negative", malformed::case_buffer_length_negative);
+    failed += malformed::run_case ("c_string_longer_than_buffer", malformed::case_c_string_longer_than_buffer);
+    return failed == 0 ? NO_ERROR : ER_FAILED;
+#endif /* WINDOWS */
   }
 }

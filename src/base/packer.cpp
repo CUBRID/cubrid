@@ -25,7 +25,9 @@
 #include "packer.hpp"
 
 #include "dbtype_def.h"
+#include "dbtype.h"
 #include "memory_alloc.h"
+#include "object_primitive.h"
 #include "object_representation.h"
 #include "packable_object.hpp"
 
@@ -43,10 +45,16 @@ namespace cubpacking
 
   //
   // static function definitions
+  static inline bool is_in_range (const char *ptr, const char *endptr, const size_t amount)
+  {
+    /* compare the remaining length, not ptr + amount: a huge amount (a length -1 made size_t) wraps the pointer */
+    return ptr <= endptr && amount <= (size_t) (endptr - ptr);
+  }
+
   static inline int check_range (const char *ptr, const char *endptr, const size_t amount)
   {
-    assert (ptr + amount <= endptr);
-    return (ptr + amount <= endptr) ? NO_ERROR : ER_FAILED;
+    assert (is_in_range (ptr, endptr, amount));
+    return is_in_range (ptr, endptr, amount) ? NO_ERROR : ER_FAILED;
   }
 
   //
@@ -91,6 +99,64 @@ namespace cubpacking
     m_start_ptr = storage;
     m_ptr = storage;
     m_end_ptr = m_start_ptr + amount;
+    m_error_code = NO_ERROR;
+  }
+
+  /*
+   * can_read () - whether amount more bytes can be read
+   *
+   * return       : false once any read has failed (the error sticks) or when fewer than amount bytes remain
+   * amount (in)  : bytes to read
+   *
+   * note: the input comes from another process (a client request, a callback reply), so a failure is an input
+   *       error, not an assertion: it is set once and every later unpack_* reads nothing and returns zero/empty.
+   */
+  bool
+  unpacker::can_read (const size_t amount)
+  {
+    if (m_error_code != NO_ERROR)
+      {
+	return false;
+      }
+    if (!is_in_range (m_ptr, m_end_ptr, amount))
+      {
+	set_error ();
+	return false;
+      }
+    return true;
+  }
+
+  void
+  unpacker::set_error (void)
+  {
+    if (m_error_code == NO_ERROR)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
+	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+      }
+  }
+
+  /*
+   * check_count () - check an element count read from the stream before allocating for it
+   *
+   * return             : true if 0 <= count and count elements of at least min_elem_size bytes fit in what remains
+   * count (in)         : element count read from the stream
+   * min_elem_size (in) : the fewest bytes one element is packed in
+   */
+  bool
+  unpacker::check_count (const std::int64_t count, const size_t min_elem_size)
+  {
+    if (m_error_code != NO_ERROR)
+      {
+	return false;
+      }
+    assert (min_elem_size > 0);
+    if (count < 0 || m_ptr > m_end_ptr || (std::uint64_t) count > (size_t) (m_end_ptr - m_ptr) / min_elem_size)
+      {
+	set_error ();
+	return false;
+      }
+    return true;
   }
 
   bool
@@ -142,10 +208,9 @@ namespace cubpacking
   unpacker::unpack_int (int &value)
   {
     align (INT_ALIGNMENT);
-    if (check_range (m_ptr, m_end_ptr, OR_INT_SIZE) != NO_ERROR)
+    if (!can_read (OR_INT_SIZE))
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	value = 0;
 	return;
       }
 
@@ -163,10 +228,9 @@ namespace cubpacking
   unpacker::peek_unpack_int (int &value)
   {
     align (INT_ALIGNMENT);
-    if (check_range (m_ptr, m_end_ptr, OR_INT_SIZE) != NO_ERROR)
+    if (!can_read (OR_INT_SIZE))
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	value = 0;
 	return;
       }
 
@@ -202,7 +266,6 @@ namespace cubpacking
   {
     int int_val;
     unpack_int (int_val);
-    assert (int_val == 1 || int_val == 0);
     value = int_val != 0;
   }
 
@@ -249,10 +312,9 @@ namespace cubpacking
   unpacker::unpack_short (short &value)
   {
     align (SHORT_ALIGNMENT);
-    if (check_range (m_ptr, m_end_ptr, OR_SHORT_SIZE) != NO_ERROR)
+    if (!can_read (OR_SHORT_SIZE))
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	value = 0;
 	return;
       }
 
@@ -291,10 +353,9 @@ namespace cubpacking
   unpacker::unpack_bigint (std::int64_t &value)
   {
     align (MAX_ALIGNMENT);
-    if (check_range (m_ptr, m_end_ptr, OR_BIGINT_SIZE) != NO_ERROR)
+    if (!can_read (OR_BIGINT_SIZE))
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	value = 0;
 	return;
       }
 
@@ -345,10 +406,9 @@ namespace cubpacking
   unpacker::unpack_bigint (std::uint64_t &value)
   {
     align (MAX_ALIGNMENT);
-    if (check_range (m_ptr, m_end_ptr, OR_BIGINT_SIZE) != NO_ERROR)
+    if (!can_read (OR_BIGINT_SIZE))
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	value = 0;
 	return;
       }
 
@@ -388,29 +448,26 @@ namespace cubpacking
       }
   }
 
+  /*
+   * unpack_int_array () - unpack an int array packed by pack_int_array () into a caller array of expected_count ints
+   *
+   * array (out)         : the caller's array, expected_count ints
+   * expected_count (in) : the count the caller allocated for; a packed count that differs is an input error and
+   *                       nothing is written
+   */
   void
-  unpacker::unpack_int_array (int *array, int &count)
+  unpacker::unpack_int_array (int *array, const int expected_count)
   {
-    align (INT_ALIGNMENT);
-    if (check_range (m_ptr, m_end_ptr, OR_INT_SIZE) != NO_ERROR)
-      {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
-	return;
-      }
+    int count;
 
-    count = OR_GET_INT (m_ptr);
-    m_ptr += OR_INT_SIZE;
-
-    if (count == 0)
+    unpack_int (count);
+    if (has_error ())
       {
 	return;
       }
-
-    if (check_range (m_ptr, m_end_ptr, OR_INT_SIZE * count) != NO_ERROR)
+    if (count != expected_count || !check_count (count, OR_INT_SIZE))
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	set_error ();
 	return;
       }
 
@@ -479,17 +536,24 @@ namespace cubpacking
     const char *old_ptr;
 
     align (MAX_ALIGNMENT);
+    /* or_unpack_value () reads with no end (an OR_BUF bound is CBRD-28511 3-14); here at least nothing is read after
+     * a failure and nothing is read from an empty remainder */
+    if (!can_read (OR_INT_SIZE))
+      {
+	db_make_null (&value);
+	return;
+      }
     old_ptr = m_ptr;
     m_ptr = or_unpack_value (m_ptr, &value);
 
     size_t value_size = or_packed_value_size (&value, 1, 1, 0);
     assert (old_ptr + value_size == m_ptr);
 
-    if (check_range (m_ptr, m_end_ptr, 0) != NO_ERROR)
+    if (m_ptr > m_end_ptr)
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
-	return;
+	set_error ();
+	pr_clear_value (&value);
+	db_make_null (&value);
       }
   }
 
@@ -556,31 +620,23 @@ namespace cubpacking
   void
   unpacker::unpack_large_string (std::string &str)
   {
-    size_t len;
+    int len;
 
-    align (INT_ALIGNMENT);
-
-    if (check_range (m_ptr, m_end_ptr, OR_INT_SIZE) != NO_ERROR)
+    unpack_int (len);
+    if (has_error ())
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	str.clear ();
 	return;
       }
 
-    len = OR_GET_INT (m_ptr);
-    m_ptr += OR_INT_SIZE;
-
-    if (len > 0)
+    if (len < 0 || !can_read ((size_t) len))
       {
-	if (check_range (m_ptr, m_end_ptr, len) != NO_ERROR)
-	  {
-	    er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	    m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
-	    return;
-	  }
-	str = std::string (m_ptr, len);
-	m_ptr += len;
+	set_error ();
+	str.clear ();
+	return;
       }
+    str = std::string (m_ptr, (size_t) len);
+    m_ptr += len;
 
     align (INT_ALIGNMENT);
   }
@@ -626,10 +682,9 @@ namespace cubpacking
   {
     size_t len;
 
-    if (check_range (m_ptr, m_end_ptr, 1) != NO_ERROR)
+    if (!can_read (1))
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	str.clear ();
 	return;
       }
 
@@ -644,6 +699,11 @@ namespace cubpacking
       {
 	m_ptr++;
 
+	if (!can_read (len))
+	  {
+	    str.clear ();
+	    return;
+	  }
 	str = std::string (m_ptr, len);
 	m_ptr += len;
 
@@ -697,37 +757,38 @@ namespace cubpacking
       }
   }
 
+  /*
+   * unpack_string_size () - unpack the length of a string packed by pack_c_string () and check its bytes remain
+   *
+   * len (out) : the length, 0 on failure
+   */
   void
   unpacker::unpack_string_size (size_t &len)
   {
-    if (check_range (m_ptr, m_end_ptr, 1) != NO_ERROR)
+    len = 0;
+
+    if (!can_read (1))
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
 	return;
       }
     len = OR_GET_BYTE (m_ptr);
+    m_ptr++;
     if (len == LARGE_STRING_CODE)
       {
-	m_ptr++;
+	int large_len;
 
-	align (OR_INT_SIZE);
-
-	len = OR_GET_INT (m_ptr);
-	m_ptr += OR_INT_SIZE;
-      }
-    else
-      {
-	m_ptr++;
-      }
-    if (len > 0)
-      {
-	if (check_range (m_ptr, m_end_ptr, len) != NO_ERROR)
+	unpack_int (large_len);
+	if (has_error () || large_len < 0)
 	  {
-	    er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	    m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	    set_error ();
+	    len = 0;
 	    return;
 	  }
+	len = (size_t) large_len;
+      }
+    if (!can_read (len))
+      {
+	len = 0;
       }
   }
 
@@ -737,11 +798,14 @@ namespace cubpacking
     size_t len = 0;
 
     unpack_string_size (len);
-
-    if (len >= max_str_size)
+    if (has_error () || len >= max_str_size)
       {
-	assert (max_str_size == 0);
-	align (INT_ALIGNMENT);
+	/* a string that does not fit the caller buffer is an input error: skipping it would misread what follows */
+	set_error ();
+	if (max_str_size > 0)
+	  {
+	    str[0] = '\0';
+	  }
 	return;
       }
     if (len > 0)
@@ -758,11 +822,17 @@ namespace cubpacking
   void
   unpacker::unpack_string_to_memblock (cubmem::extensible_block &blk)
   {
-    size_t len;
+    size_t len = 0;
     unpack_string_size (len);
 
     // make sure memory size is enough
     blk.extend_to (len + 1);
+
+    if (has_error ())
+      {
+	blk.get_ptr ()[0] = '\0';
+	return;
+      }
 
     if (len > 0)
       {
@@ -831,10 +901,9 @@ namespace cubpacking
   unpacker::unpack_oid (OID &oid)
   {
     align (INT_ALIGNMENT);
-    if (check_range (m_ptr, m_end_ptr, OR_OID_SIZE) != NO_ERROR)
+    if (!can_read (OR_OID_SIZE))
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	OID_SET_NULL (&oid);
 	return;
       }
 
@@ -875,7 +944,10 @@ namespace cubpacking
   void
   unpacker::align (const size_t req_alignment)
   {
-    m_ptr = PTR_ALIGN (m_ptr, req_alignment);
+    /* not PTR_ALIGN (): its debug form zeroes the padding, a write into the input; and do not move past the end */
+    UINTPTR aligned = DB_ALIGN ((UINTPTR) m_ptr, (UINTPTR) req_alignment);
+
+    m_ptr = (aligned <= (UINTPTR) m_end_ptr) ? (const char *) aligned : m_end_ptr;
   }
 
   size_t
@@ -943,7 +1015,16 @@ namespace cubpacking
 
   void unpacker::peek_unpack_buffer_length (int &value)
   {
-    return peek_unpack_int (value);
+    peek_unpack_int (value);
+    /* the caller sizes its buffer with this: a length the remaining bytes cannot hold is an input error */
+    if (!has_error () && (value < 0 || !is_in_range (m_ptr + OR_INT_SIZE, m_end_ptr, (size_t) value)))
+      {
+	set_error ();
+      }
+    if (has_error ())
+      {
+	value = 0;
+      }
   }
 
   /*
@@ -956,32 +1037,27 @@ namespace cubpacking
   void
   unpacker::unpack_buffer_with_length (char *stream, const size_t max_length)
   {
-    size_t actual_len, copy_length;
+    int actual_len;
 
-    align (INT_ALIGNMENT);
-
-    actual_len = OR_GET_INT (m_ptr);
-    m_ptr += OR_INT_SIZE;
-
-    assert (actual_len <= max_length);
-    copy_length = std::min (actual_len, max_length);
-
-    if (check_range (m_ptr, m_end_ptr, actual_len) != NO_ERROR)
+    unpack_int (actual_len);
+    if (has_error ())
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	return;
+      }
+    if (actual_len < 0 || (size_t) actual_len > max_length || !can_read ((size_t) actual_len))
+      {
+	set_error ();
 	return;
       }
 
-    if (copy_length > 0)
+    if (actual_len > 0)
       {
-	memcpy (stream, m_ptr, copy_length);
+	memcpy (stream, m_ptr, actual_len);
       }
 
     m_ptr += actual_len;
     align (INT_ALIGNMENT);
   }
-
 
   void
   packer::delegate_to_or_buf (const size_t size, or_buf &buf)
@@ -1035,15 +1111,15 @@ namespace cubpacking
   void
   unpacker::delegate_to_or_buf (const size_t size, or_buf &buf)
   {
-    if (check_range (m_ptr, m_end_ptr, size) != NO_ERROR)
+    if (!can_read (size))
       {
-	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
-	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	/* the caller reads buf right away: give it zeroed bytes to read, not an uninitialized buffer */
+	static const char zeros[OR_BIGINT_SIZE] = { 0 };
+	or_init (&buf, const_cast <char *> (zeros), 0);
 	return;
       }
     // promise you won't write on it!
     or_init (&buf, const_cast <char *> (m_ptr), size);
     m_ptr += size;
   }
-
 } /* namespace cubpacking */

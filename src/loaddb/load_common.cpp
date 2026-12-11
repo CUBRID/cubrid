@@ -284,6 +284,11 @@ namespace cubload
 
     size_t ignore_classes_size = 0;
     deserializator.unpack_bigint (ignore_classes_size);
+    /* a class name is packed in at least one byte: check before reserving */
+    if (!deserializator.check_count ((std::int64_t) ignore_classes_size, 1))
+      {
+	ignore_classes_size = 0;
+      }
     ignore_classes.reserve (ignore_classes_size);
 
     for (size_t i = 0; i < ignore_classes_size; ++i)
@@ -295,6 +300,10 @@ namespace cubload
     size_t ignore_errors_size = 0;
 
     deserializator.unpack_bigint (ignore_errors_size);
+    if (!deserializator.check_count ((std::int64_t) ignore_errors_size, sizeof (int)))
+      {
+	ignore_errors_size = 0;
+      }
     m_ignored_errors.resize (ignore_errors_size);
     for (size_t i = 0; i < ignore_errors_size; i++)
       {
@@ -731,6 +740,10 @@ namespace cubload
 
     size_t load_stats_size = 0;
     deserializator.unpack_bigint (load_stats_size);
+    if (!deserializator.check_count ((std::int64_t) load_stats_size, 1))
+      {
+	load_stats_size = 0;
+      }
     m_load_stats.resize (load_stats_size);
 
     for (size_t i = 0; i < load_stats_size; ++i)
