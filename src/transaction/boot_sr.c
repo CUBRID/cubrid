@@ -107,6 +107,9 @@
 #include "dblink_2pc_daemon.h"
 #endif /* CCI_XA */
 #include "domain_rules.h"
+#if defined (SERVER_MODE) && defined (__GLIBC__)
+#include <malloc.h>
+#endif /* SERVER_MODE && __GLIBC__ */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -1986,6 +1989,93 @@ boot_make_session_server_key (void)
 }
 
 /*
+ * CBRD-28844: glibc malloc keeps the pages a freed chunk leaves in its arenas and gives back only the top of an
+ * arena (MALLOC_TRIM_THRESHOLD_), so a server whose threads allocate and free a lot holds an ever larger resident
+ * size it does not use: one malloc_trim (0) gave 1004MB of 1590MB back on a test server. The memory-trim daemon
+ * hands those pages back periodically, and malloc_arena_max bounds the arenas they are spread over.
+ */
+// *INDENT-OFF*
+#if defined (SERVER_MODE)
+static cubthread::daemon *boot_Memory_trim_daemon = NULL;
+
+static void
+boot_memory_trim_execute (cubthread::entry &thread_ref)
+{
+#if defined (__GLIBC__)
+  (void) malloc_trim (0);
+#endif /* __GLIBC__ */
+}
+
+REGISTER_DAEMON (memory_trim);
+#endif /* SERVER_MODE */
+// *INDENT-ON*
+
+/*
+ * boot_tune_memory_allocator () - CBRD-28844: bound the malloc arenas by malloc_arena_max
+ *
+ * Note: called once the parameters are loaded. glibc makes an arena when threads contend for one, so the bound
+ *   holds for every arena made from here on; the ones made before stay.
+ */
+static void
+boot_tune_memory_allocator (void)
+{
+#if defined (SERVER_MODE) && defined (__GLIBC__)
+  int arena_max = prm_get_integer_value (PRM_ID_MALLOC_ARENA_MAX);
+
+  if (arena_max > 0)
+    {
+      (void) mallopt (M_ARENA_MAX, arena_max);
+    }
+#endif /* SERVER_MODE && __GLIBC__ */
+}
+
+/*
+ * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, every malloc_trim_interval_in_secs
+ */
+// *INDENT-OFF*
+static void
+boot_memory_trim_daemon_init (void)
+{
+#if defined (SERVER_MODE) && defined (__GLIBC__)
+  int interval = prm_get_integer_value (PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS);
+
+  assert (boot_Memory_trim_daemon == NULL);
+  if (interval <= 0)
+    {
+      return;
+    }
+
+  cubthread::looper looper = cubthread::looper (std::chrono::seconds (interval));
+  cubthread::entry_callable_task *task =
+    new cubthread::entry_callable_task (std::bind (boot_memory_trim_execute, std::placeholders::_1));
+
+  boot_Memory_trim_daemon = cubthread::get_manager ()->create_daemon (looper, task, "memory-trim");
+  if (boot_Memory_trim_daemon == NULL)
+    {
+      /* no thread entry left: the server runs as it did without the daemon */
+      assert (false);
+      delete task;
+    }
+#endif /* SERVER_MODE && __GLIBC__ */
+}
+// *INDENT-ON*
+
+/*
+ * boot_memory_trim_daemon_destroy () - CBRD-28844: stop the memory-trim daemon
+ */
+static void
+boot_memory_trim_daemon_destroy (void)
+{
+#if defined (SERVER_MODE)
+  if (boot_Memory_trim_daemon != NULL)
+    {
+      cubthread::get_manager ()->destroy_daemon (boot_Memory_trim_daemon);
+      boot_Memory_trim_daemon = NULL;
+    }
+#endif /* SERVER_MODE */
+}
+
+/*
  * boot_restart_server () - restart server
  *
  * return : NO_ERROR if all OK, ER_ status otherwise
@@ -2063,6 +2153,8 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       error_code = ER_BO_CANT_LOAD_SYSPRM;
       goto error;
     }
+
+  boot_tune_memory_allocator ();
 
   common_ha_mode = HA_GET_MODE ();
 #endif /* SERVER_MODE */
@@ -2513,6 +2605,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   /* the bestspace maintenance daemon: its rounds start once the server is up (SERVER_MODE only) */
   heap_bestspace_daemon_init ();
+  boot_memory_trim_daemon_init ();
 
   log_run_deferred_restart_checkpoint (thread_p);
 
@@ -2860,6 +2953,7 @@ error:
   log_stop_checkpoint_daemon ();
   /* its system worker must be retired before log_final () */
   heap_bestspace_daemon_destroy ();
+  boot_memory_trim_daemon_destroy ();
   vacuum_stop_master (thread_p);
 
 #if defined(SERVER_MODE)
@@ -3184,6 +3278,7 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   log_stop_checkpoint_daemon ();
   /* before the maps are written below, so they stay unchanged, and before log_final () */
   heap_bestspace_daemon_destroy ();
+  boot_memory_trim_daemon_destroy ();
 
   /* before removing temp vols */
   (void) logtb_reflect_global_unique_stats_to_btree (thread_p);
