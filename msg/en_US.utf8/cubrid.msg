@@ -1545,7 +1545,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1415 Column "%1$s" of "%2$s" has no sensitivity label.
 1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
 1417 Unused error code.
-1418 Unused error code.
+1418 The transaction was rolled back instead of committed, because a statement of it failed with error %1$d after its changes had been made, and they could not be undone.
 1419 Unused error code.
 
 1420 The login method cannot be called through a broker.
@@ -1576,24 +1576,26 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1433 Cannot prepare the transaction: %1$d transactions are already prepared and wait for their decision. Raise up max_prepared_transactions parameter.
 
-1434 Package "%1$s" already exists.
-1435 Package Body "%1$s" already exists.
-1436 Package "%1$s" does not exist.
-1437 Package Body "%1$s" does not exist.
-1438 Package compile error: %1$s
-1439 The owner or a member of DBA group can %1$s a package.
-1440 Dropping a system generated package is not allowed.
-1441 Package procedure's unique name must be shorter than 255 bytes.
-1442 Duplicate package name '%1$s' in the name list.
+1434 The out-of-row value with head OOS OID %1$d|%2$d|%3$d of the change logged at %4$lld|%5$d cannot be read from the log or the OOS file for CDC or flashback.
 
-1443 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+1435 Package "%1$s" already exists.
+1436 Package Body "%1$s" already exists.
+1437 Package "%1$s" does not exist.
+1438 Package Body "%1$s" does not exist.
+1439 Package compile error: %1$s
+1440 The owner or a member of DBA group can %1$s a package.
+1441 Dropping a system generated package is not allowed.
+1442 Package procedure's unique name must be shorter than 255 bytes.
+1443 Duplicate package name '%1$s' in the name list.
 
-1444 %1$s cannot be applied to package routine '%2$s'.
-1445 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
-1446 Creating a system generated package or its body is not allowed.
-1447 Altering a system generated package is not allowed.
+1444 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
 
-1448 Last Error
+1445 %1$s cannot be applied to package routine '%2$s'.
+1446 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1447 Creating a system generated package or its body is not allowed.
+1448 Altering a system generated package is not allowed.
+
+1449 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
