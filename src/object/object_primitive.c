@@ -16556,6 +16556,22 @@ mr_data_readmem_clob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
   new_ = NULL;
   if (size)
     {
+      /* A marked value goes into the client's copy area as an envelope (mr_data_writemem_clob ()), and a flush the
+       * server refuses caches that area again: read the envelope back as the value it was. */
+      if (mr_internal_lob_peek_marked_char (buf))
+	{
+	  DB_VALUE value;
+
+	  *mem = NULL;
+	  if (mr_internal_lob_read_marked_char (buf, &value, domain, size, NULL, 0, INT_ALIGNMENT, DB_TYPE_CLOB)
+	      == NO_ERROR)
+	    {
+	      (void) mr_setmem_clob (memptr, domain, &value);
+	      pr_clear_value (&value);
+	    }
+	  return;
+	}
+
       start = buf->ptr;
 
       /* the packed length prefix becomes a full-word memory prefix */
@@ -17557,6 +17573,21 @@ mr_data_readmem_blob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
       new_ = NULL;
       if (size)
 	{
+	  /* same as mr_data_readmem_clob (): a refused flush caches the envelope mr_data_writemem_blob () wrote */
+	  if (mr_internal_lob_peek_marked_varbit (buf))
+	    {
+	      DB_VALUE value;
+
+	      *mem = NULL;
+	      if (mr_internal_lob_read_marked_varbit (buf, &value, domain, size, NULL, 0, INT_ALIGNMENT, DB_TYPE_BLOB)
+		  == NO_ERROR)
+		{
+		  (void) mr_setmem_blob (memptr, domain, &value);
+		  pr_clear_value (&value);
+		}
+	      return;
+	    }
+
 	  start = buf->ptr;
 
 	  /* KLUDGE, we have some knowledge of how the thing is stored here in order have some control over the
