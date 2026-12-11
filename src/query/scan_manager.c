@@ -5904,6 +5904,74 @@ scan_heap_scan_page_list_free_one (THREAD_ENTRY * thread_p, FILE_FTAB_COLLECTOR 
   keep->nsects = 0;
 }
 
+/* VSID order of disk_compare_vsids (): the volume, then the sector */
+#define SCAN_VSID_GT(a, b) \
+  ((a)->volid > (b)->volid || ((a)->volid == (b)->volid && (a)->sectid > (b)->sectid))
+
+/*
+ * scan_heap_scan_sort_sectors () - put the collected sectors in VSID order, as qsort () with disk_compare_vsids () does
+ *   sects(in/out): the partial sectors file_get_all_data_sectors () collected
+ *   nsects(in): their count
+ *
+ * Note: the collector lists the file's partial table and then its full table, each of them already in VSID order for a
+ *	 heap that grew without its sectors being freed: the array is one ascending run, or two where the later run
+ *	 holds the lower sectors.  A sort of the whole array cost a third of the server's time on a LIMIT 1 over a heap
+ *	 of 1,474 sectors (CBRD-28748), at every statement that opens the scan.  So one ascending run stays as it is,
+ *	 two runs whose later one lies wholly below the earlier one are rotated in place (three reversals), and any
+ *	 other order goes to qsort ().  VSIDs are unique, so every way gives the same array.
+ */
+static void
+scan_heap_scan_sort_sectors (FILE_PARTIAL_SECTOR * sects, int nsects)
+{
+  FILE_PARTIAL_SECTOR tmp;
+  int i, lo, hi, split = 0;
+
+  for (i = 1; i < nsects; i++)
+    {
+      if (SCAN_VSID_GT (&sects[i - 1].vsid, &sects[i].vsid))
+	{
+	  if (split > 0)
+	    {
+	      /* a third run */
+	      qsort (sects, nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+	      return;
+	    }
+	  split = i;
+	}
+    }
+  if (split == 0)
+    {
+      return;
+    }
+  if (SCAN_VSID_GT (&sects[nsects - 1].vsid, &sects[0].vsid))
+    {
+      /* the two runs interleave */
+      qsort (sects, nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+      return;
+    }
+
+  /* [0, split) then [split, nsects), every element of the second below every element of the first: reverse each run
+   * and then the whole array */
+  for (lo = 0, hi = split - 1; lo < hi; lo++, hi--)
+    {
+      tmp = sects[lo];
+      sects[lo] = sects[hi];
+      sects[hi] = tmp;
+    }
+  for (lo = split, hi = nsects - 1; lo < hi; lo++, hi--)
+    {
+      tmp = sects[lo];
+      sects[lo] = sects[hi];
+      sects[hi] = tmp;
+    }
+  for (lo = 0, hi = nsects - 1; lo < hi; lo++, hi--)
+    {
+      tmp = sects[lo];
+      sects[lo] = sects[hi];
+      sects[hi] = tmp;
+    }
+}
+
 /*
  * scan_heap_scan_page_list () - a heap scan's open: the statement's snapshot, then the heap's page bitmap in file
  *				  order, for the parallel heap scan and the serial sector-based scan alike
@@ -5983,7 +6051,7 @@ scan_heap_scan_page_list (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, cons
 
       /* file order: the partial sectors come first and the full table keeps the order the sectors filled up;
        * VSID is the first member of FILE_PARTIAL_SECTOR */
-      qsort (keep->partsect_ftab, keep->nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+      scan_heap_scan_sort_sectors (keep->partsect_ftab, keep->nsects);
 
       *keep_npages = 0;
       for (i = 0; i < keep->nsects; i++)
