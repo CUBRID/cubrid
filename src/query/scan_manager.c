@@ -6105,6 +6105,37 @@ scan_heap_next_listed_row (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, RECDES
 }
 
 /*
+ * scan_reread_locked_pred_values () - the predicate columns of a row the scan has just locked, read again from the
+ *					record the lock returned, as eval_data_filter () left them for a row it passed
+ *   return: NO_ERROR, or the error the read raises
+ *   scan_id(in): the scan
+ *   scan_pred(in): its data filter
+ *   pred_attrs(in): the attribute cache of the filter's columns
+ *   cls_oid(in), oid(in): the class and the row
+ *   recdes(in): the record locator_lock_and_get_object_with_evaluation () returned
+ *
+ * Note: the filter read the columns from the record before the lock. To wait for the lock the call lets the page go
+ *	 and reads the record again, and another transaction may have rewritten it meanwhile -- a rolled back DELETE
+ *	 clears the delete MVCCID of the header, which moves the bytes after it -- so a value still pointing into the
+ *	 record seen before points at other bytes (CBRD-28824). A version the snapshot did not see was evaluated again
+ *	 from the new record (locator_mvcc_reev_cond_and_assignment ()), a version it saw was not: read them here
+ */
+static int
+scan_reread_locked_pred_values (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, SCAN_PRED * scan_pred,
+				SCAN_ATTRS * pred_attrs, OID * cls_oid, OID * oid, RECDES * recdes)
+{
+  if (scan_pred->regu_list == NULL || scan_id->val_list == NULL || pred_attrs->attr_cache == NULL)
+    {
+      return NO_ERROR;
+    }
+  if (heap_attrinfo_read_dbvalues_lazy (thread_p, oid, recdes, pred_attrs->attr_cache) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  return fetch_val_list (thread_p, scan_pred->regu_list, scan_id->vd, cls_oid, oid, NULL, PEEK);
+}
+
+/*
  * scan_next_heap_scan_rows () - the heap scan's next row, the row path: record by record, each through the filter
  */
 static SCAN_CODE
@@ -6341,6 +6372,11 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      continue;
 	    }
 	  else if (sp_scan != S_SUCCESS)
+	    {
+	      return S_ERROR;
+	    }
+	  if (scan_reread_locked_pred_values (thread_p, scan_id, &hsidp->scan_pred, &hsidp->pred_attrs, &hsidp->cls_oid,
+					      p_current_oid, &recdes) != NO_ERROR)
 	    {
 	      return S_ERROR;
 	    }
