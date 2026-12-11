@@ -25,5 +25,6 @@
 #include "xasl.h"
 
 extern "C" int check_parallel_subquery_possible (XASL_NODE *xasl);
+extern "C" bool check_section_member_executable (XASL_NODE *xasl);
 
 #endif /*_PX_QUERY_CHECKER_HPP_ */

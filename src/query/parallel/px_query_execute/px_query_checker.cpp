@@ -39,6 +39,7 @@ namespace parallel_query_execute
       xasl_checker()=default;
       ~xasl_checker()=default;
       bool is_parallel_executable (XASL_NODE *xasl);
+      bool is_section_member_executable (XASL_NODE *xasl);
       void mark_sp_blocks (XASL_NODE *xasl);
     private:
       void add_xasl_recursive (XASL_NODE *xasl);
@@ -797,6 +798,38 @@ namespace parallel_query_execute
       }
 
   }
+
+  /*
+   * xasl_checker::is_section_member_executable () - whether a whole statement does only what a job of a parallel
+   *   subquery may do beside the other threads of its transaction
+   *
+   * Note: is_parallel_executable () also asks whether the subqueries are independent of each other and worth a job;
+   *   this asks only what each node does. It sets no flag. A statement that writes, calls a stored procedure or a
+   *   method, or takes a NEXT_VALUE is refused as well.
+   */
+  bool xasl_checker::is_section_member_executable (XASL_NODE *xasl)
+  {
+    try
+      {
+	std::function<bool (XASL_NODE *)> check_node = [this] (XASL_NODE *node) -> bool
+	{
+	  if (node->scan_op_type != S_SELECT || node->upd_del_class_cnt > 0 || node->selected_upd_list != NULL
+	      || XASL_IS_FLAGED (node, XASL_MULTI_UPDATE_AGG))
+	    {
+	      m_is_parallel_executable = false;
+	    }
+	  check_xasl_node (node, node);
+	  return true;
+	};
+	cubxasl::iterate_xasl_tree (xasl, check_node, true);
+	return m_is_parallel_executable && !m_has_pl_call && !m_has_next_value;
+      }
+    catch (std::exception &e)
+      {
+	assert_release (false);
+	return false;
+      }
+  }
 }
 
 /* The optimizer does not discount a correlated subquery, the recursive part of a CTE or a MERGE
@@ -820,4 +853,16 @@ check_parallel_subquery_possible (XASL_NODE *xasl)
 	}
     }
   return NO_ERROR;
+}
+
+/*
+ * check_section_member_executable () - whether the statement of a helper connection can run its main block as a
+ *   member of the parallel section its transaction has open (qexec_execute_query ())
+ */
+extern bool
+check_section_member_executable (XASL_NODE *xasl)
+{
+  parallel_query_execute::xasl_checker checker;
+
+  return xasl != NULL && checker.is_section_member_executable (xasl);
 }
