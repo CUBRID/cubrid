@@ -1062,6 +1062,12 @@ qo_check_eq_term_on_column (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * 
 	  continue;
 	}
 
+      /* RANDOM () or a serial gives another value for each inner row, so one outer row can match two key values */
+      if (!pt_is_result_reuse_safe (parser, other))
+	{
+	  continue;
+	}
+
       /* the other side must not read the spec, or the equality fixes nothing */
       ref = spec->info.spec.id;
       (void) parser_walk_tree (parser, other, pt_is_spec_referenced, &ref, pt_continue_walk, NULL);
