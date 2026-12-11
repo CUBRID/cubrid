@@ -1,0 +1,12 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 1ad32b938a..064fbafce5 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -374,7 +374,6 @@ namespace cubconn
+ 	}
+ 
+       {
+-	std::lock_guard<std::mutex> guard (m->admission_mutex);
+ 	std::vector<std::shared_ptr<channel>> brokers;
+ 	{
+ 	  std::lock_guard<std::mutex> channels_guard (m->channels_mutex);

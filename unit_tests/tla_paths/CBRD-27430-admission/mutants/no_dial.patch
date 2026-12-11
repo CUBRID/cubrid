@@ -1,0 +1,13 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index d4fbb7397a..2e35e17b01 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1209,7 +1209,7 @@ namespace brd
+ 	  {
+ 	    return true;
+ 	  }
+-	if (pass == 0)
++	if (false && pass == 0)
+ 	  {
+ 	    dial_listening_servers (m);
+ 	  }

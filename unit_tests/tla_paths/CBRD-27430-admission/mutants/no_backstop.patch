@@ -1,0 +1,13 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+index c4b4baa4b4..5cc9732397 100644
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -745,7 +745,7 @@ namespace cubconn
+       {
+ 	const char *const deny = admission_check (params.client_type, (int) css_ha_server_state (),
+ 				 HA_GET_MODE () == HA_MODE_REPLICA, css_is_ha_repl_delayed ());
+-	if (deny != NULL)
++	if (false && deny != NULL)
+ 	  {
+ 	    /* The broker acked the header on an ADMISSION older than this state, or another server of its host
+ 	     * takes its type.  After the ack only a CCI driver goes to its next altHost, on CAS_ER_FREE_SERVER. */
