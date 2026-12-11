@@ -6932,6 +6932,11 @@ sm_virtual_queries (PARSER_CONTEXT * parser, DB_OBJECT * class_object)
 	   * transaction. */
 	  recache = true;
 	}
+      else if (!Au_disable && cl->virtual_query_cache->view_cache != NULL
+	       && cl->virtual_query_cache->view_cache->compiled_without_auth)
+	{
+	  recache = true;
+	}
       else if (sm_is_nested_view_recached (cl->virtual_query_cache))
 	{
 	  recache = true;

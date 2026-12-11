@@ -1949,9 +1949,13 @@ struct view_cache_info
   PT_NODE *inverted_vquery_for_update_in_gdb;
   char **expressions;
   int number_of_attrs;
-  DB_AUTH authorization;
+  DB_AUTH authorization;	/* authorization of the view owner on every class the view reads */
+  DB_AUTH *column_authorization;	/* authorization for each view column, NULL when the view has no column mapping */
+  DB_AUTH executing_user_authorization;
+  DB_OBJECT *executing_user;
   NESTED_VIEW_VERSION_INFO *nested_views;
   bool has_reuse_oid_table;
+  bool compiled_without_auth;
 };
 
 struct parser_hint
