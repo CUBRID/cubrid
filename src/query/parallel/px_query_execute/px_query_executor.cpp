@@ -449,4 +449,44 @@ extern "C" {
       }
     return true;
   }
+
+  /* the end of the statement: every executor make_parallel_query_executor_recursively () put in the tree goes, also
+   * on a block the clear does not reach (a CTE part a job left XASL_INITIALIZED), so that the next execution of the
+   * plan makes its own. The root goes first: it stops the statement's workers and waits for them, and a child shares
+   * its queue, wake event and interrupt. */
+  void delete_parallel_query_executors (xasl_node *xasl)
+  {
+    bool has_child = false;
+    std::function<bool (xasl_node *)> delete_root = [&has_child] (xasl_node *xasl_p) -> bool
+    {
+      if (xasl_p->px_executor != NULL)
+	{
+	  if (xasl_p->px_executor->is_root_executor ())
+	    {
+	      delete xasl_p->px_executor;
+	      xasl_p->px_executor = NULL;
+	    }
+	  else
+	    {
+	      has_child = true;
+	    }
+	}
+      return true;
+    };
+    cubxasl::iterate_xasl_tree (xasl, delete_root, true);
+    if (!has_child)
+      {
+	return;
+      }
+    std::function<bool (xasl_node *)> delete_child = [] (xasl_node *xasl_p) -> bool
+    {
+      if (xasl_p->px_executor != NULL)
+	{
+	  delete xasl_p->px_executor;
+	  xasl_p->px_executor = NULL;
+	}
+      return true;
+    };
+    cubxasl::iterate_xasl_tree (xasl, delete_child, true);
+  }
 }
