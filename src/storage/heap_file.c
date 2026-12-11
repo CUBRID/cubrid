@@ -862,6 +862,8 @@ struct heap_capacity_worker_arg;
 static int heap_get_capacity_parallel (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAPACITY_INFO * capacity,
 				       bool * applied);
 static void heap_capacity_parallel_worker (cubthread::entry & thread_ref, struct heap_capacity_worker_arg *arg);
+static void heap_capacity_merge_worker_stats (THREAD_ENTRY * thread_p, struct heap_capacity_worker_arg *args,
+					      int n_workers);
 static bool heap_capacity_vpid_is_counted (const FILE_FTAB_COLLECTOR * collector, const VPID * vpid);
 #endif /* SERVER_MODE */
 
@@ -11168,6 +11170,7 @@ struct heap_capacity_worker_arg
   std::atomic<int> *fail_errid;	/* a failing worker's errid, last writer wins (0 = none) */
   std::atomic<int> *completed;	/* workers that ran to the end; a short count means unexecuted tasks */
 // *INDENT-ON*
+  UINT64 *px_stats;		/* the worker's statistics, handed over when it ends; the reducer merges them */
 };
 
 /*
@@ -11187,15 +11190,21 @@ heap_capacity_parallel_worker (cubthread::entry & thread_ref, HEAP_CAPACITY_WORK
   thread_ref.conn_entry = arg->main_thread_p->conn_entry;
   thread_ref.on_trace = arg->main_thread_p->on_trace;
 
-  /* every worker inherits the caller's tran_index, so without per-worker stats they would all
-   * update the same pstat_Global.tran_stats element unlocked. Isolate them like px_scan_task. */
-  if (thread_ref.on_trace)
+  /* every worker inherits the caller's tran_index, so without its own statistics array
+   * perfmon_add_at_offset would add to the caller's pstat_Global.tran_stats[] with a non-atomic +=,
+   * which every worker would race on, whenever the query is traced or the transaction's statistics
+   * are watched (SET @collect_exec_stats = 1). Count into an array of its own and hand it to the reducer,
+   * as px_scan_task and the external sort do. */
+  if (perfmon_parallel_stats_needed (&thread_ref))
     {
       perfmon_initialize_parallel_stats (&thread_ref);
       if (thread_ref.m_uses_px_stats == false)
 	{
 	  /* clear the OOM it left behind so the page loop does not mistake it for its own error.
-	   * Isolation is lost: the workers then race on the shared counter, as they did before it. */
+	   * Isolation is lost: the workers then race on the shared counter, as they would with none. */
+	  er_log_debug (ARG_FILE_LINE,
+			"heap_capacity_parallel_worker: perfmon isolation lost to OOM; "
+			"workers share pstat_Global.tran_stats\n");
 	  er_clear ();
 	}
     }
@@ -11294,16 +11303,33 @@ heap_capacity_parallel_worker (cubthread::entry & thread_ref, HEAP_CAPACITY_WORK
 	}
     }
 
-  if (thread_ref.on_trace)
-    {
-      perfmon_destroy_parallel_stats (&thread_ref);
-      /* the pool recycles this entry without resetting on_trace, so a later unrelated task would
-       * otherwise see thread_is_on_trace () as true (see px_hash_join_task_manager.hpp). */
-      thread_ref.on_trace = false;
-    }
+  /* last, after the worker's last statistic: the pool would destroy the array with this entry */
+  arg->px_stats = perfmon_take_parallel_stats (&thread_ref);
+  /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated
+   * task would otherwise see thread_is_on_trace () as true and a conn_entry that may already be
+   * freed (both are cleared the same way in px_task_manager.hpp). */
+  thread_ref.on_trace = false;
+  thread_ref.conn_entry = NULL;
 
   /* let the reducer tell "ran to completion" apart from "retired without ever running" */
   arg->completed->fetch_add (1, std::memory_order_relaxed);
+}
+
+/*
+ * heap_capacity_merge_worker_stats () - merge the statistics each worker handed over into the caller's, and free them.
+ *   Call it only once every worker is joined. A task that was never pushed or never ran left its slot NULL.
+ */
+static void
+heap_capacity_merge_worker_stats (THREAD_ENTRY * thread_p, HEAP_CAPACITY_WORKER_ARG * args, int n_workers)
+{
+  for (int i = 0; i < n_workers; i++)
+    {
+      if (args[i].px_stats != NULL)
+	{
+	  perfmon_add_values_to_local (thread_p, args[i].px_stats);
+	  free_and_init (args[i].px_stats);
+	}
+    }
 }
 
 /*
@@ -11481,12 +11507,17 @@ heap_get_capacity_parallel (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAP
 	     * release_workers waits, and it frees the manager, hence the NULL for "exit". */
 	    wm->release_workers ();
 	    wm = NULL;
+	    /* the workers that ran handed over their statistics into args, which the goto destroys too */
+	    heap_capacity_merge_worker_stats (thread_p, args.data (), n_workers);
 	    goto exit;
 	  }
 	wm->push_task (task);
       }
 
     wm->wait_workers ();
+
+    /* on every outcome, as serial counts the pages it read before an error */
+    heap_capacity_merge_worker_stats (thread_p, args.data (), n_workers);
 
     if (failed.load ())
       {

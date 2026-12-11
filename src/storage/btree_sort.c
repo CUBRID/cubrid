@@ -282,6 +282,8 @@ struct btsort_param
 				 * so the root cause is not overwritten (lives on the main BTSORT_PARAM only) */
   BTSORT_PX_MERGE_INPUT *px_merge_inputs;	/* index-leaf shard put: key-range slice of each worker run */
   int px_merge_n_inputs;
+  UINT64 *px_stats;		/* statistics of the workers that ran on this slot (sort, then index-leaf), handed over
+				 * as each ends; btsort's cleanup merges them into the main thread once all are done */
 #if defined(SERVER_MODE)
   pthread_mutex_t *px_mtx;	/* px_status mutex */
   pthread_cond_t *complete_cond;	/* complete condition */
@@ -411,6 +413,8 @@ static int btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_
 static int btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param,
 				   int parallel_num);
 static void btsort_listfile_execute (cubthread::entry & thread_ref, BTSORT_PARAM * sort_param);
+static void btsort_px_initialize_stats (THREAD_ENTRY * thread_p);
+static void btsort_px_hand_over_stats (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param);
 static int btsort_end_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param);
 static void btsort_retire_px_temp_files (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, int parallel_num);
 #endif /* SERVER_MODE */
@@ -1087,6 +1091,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
   sort_param->file_contents = NULL;
   sort_param->temp_slots = 0;
   sort_param->internal_memory = NULL;
+  sort_param->px_stats = NULL;
 
   /* initialize temp. overflow file. Real value will be assigned in btsort_inphase_sort function, if long size sorting
    * records are encountered. */
@@ -1254,6 +1259,13 @@ cleanup:
 	{
 	  for (int i = 0; i < sort_param->px_parallel_num; i++)
 	    {
+	      /* everything the workers of both phases counted (page fixes, I/O, ...), merged once now that
+	       * they are all done, whether or not the build succeeded */
+	      if (px_sort_param[i].px_stats != NULL)
+		{
+		  perfmon_add_values_to_local (thread_p, px_sort_param[i].px_stats);
+		  free_and_init (px_sort_param[i].px_stats);
+		}
 	      btsort_return_used_resources (thread_p, &px_sort_param[i], BTSORT_PX_THREAD_IN_PARALLEL);
 	    }
 	}
@@ -2147,6 +2159,7 @@ btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, B
       px_sort_param[i].temp_cursor = NULL;
       px_sort_param[i].file_contents = NULL;
       px_sort_param[i].temp_slots = 0;
+      px_sort_param[i].px_stats = NULL;
     }
 
   /* the workers sort in slices of the leader's buffer, which the leader leaves alone until they are done */
@@ -2189,6 +2202,63 @@ clear:
 }
 
 /*
+ * btsort_px_initialize_stats () - Give a worker its own statistics array when its transaction's statistics are read
+ *   thread_p(in): the worker, with the main thread's tran_index and on_trace already copied
+ *
+ * Note: every worker shares the main thread's tran_index, so without an array of its own perfmon_add_at_offset would
+ *	 add to the same pstat_Global.tran_stats[] element with a non-atomic +=, which the workers would race on,
+ *	 whenever the transaction's statistics are watched (SET @collect_exec_stats = 1) or traced.
+ */
+static void
+btsort_px_initialize_stats (THREAD_ENTRY * thread_p)
+{
+  if (!perfmon_parallel_stats_needed (thread_p))
+    {
+      return;
+    }
+
+  perfmon_initialize_parallel_stats (thread_p);
+  if (thread_p->m_uses_px_stats == false)
+    {
+      /* the OOM is already in the error log; clear it so that a later failure of this worker does not publish it
+       * as the build's error. The worker then races on the shared counters, as it would with no array. */
+      er_log_debug (ARG_FILE_LINE, "btsort_px_initialize_stats: perfmon isolation lost to OOM; "
+		    "workers share pstat_Global.tran_stats\n");
+      er_clear ();
+    }
+}
+
+/*
+ * btsort_px_hand_over_stats () - Hand the statistics a worker counted to its sort parameters
+ *   thread_p(in): the worker
+ *   sort_param(in/out): the worker's sort parameters; btsort's cleanup merges their px_stats into the main thread
+ *
+ * Note: call it after the worker's last statistic, before its task returns: the pool destroys the array of a thread
+ *	 entry it recycles. The index-leaf phase reuses the sort phase's parameters, so a second hand-over adds to
+ *	 the first.
+ */
+static void
+btsort_px_hand_over_stats (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
+{
+  UINT64 *stats = perfmon_take_parallel_stats (thread_p);
+
+  if (stats == NULL)
+    {
+      return;
+    }
+
+  if (sort_param->px_stats == NULL)
+    {
+      sort_param->px_stats = stats;
+    }
+  else
+    {
+      perfmon_merge_values (sort_param->px_stats, stats);
+      free_and_init (stats);
+    }
+}
+
+/*
  * btsort_listfile_execute () - Parallel worker body: sort this worker's heap sectors into one run, or into the few
  *                             runs the main thread merges itself
  *   return: void (status is published through sort_param->px_status)
@@ -2212,11 +2282,8 @@ btsort_listfile_execute (cubthread::entry & thread_ref, BTSORT_PARAM * sort_para
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
   thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;
-  if (sort_param->px_orig_thread_p->on_trace)
-    {
-      thread_ref.on_trace = true;
-      perfmon_initialize_parallel_stats (&thread_ref);
-    }
+  thread_ref.on_trace = sort_param->px_orig_thread_p->on_trace;
+  btsort_px_initialize_stats (thread_p);
 
   func_index_info.expr_stream = NULL;
   func_index_info.expr_stream_size = 0;
@@ -2276,12 +2343,14 @@ cleanup:
 	}
     }
 
-  if (sort_param->px_orig_thread_p->on_trace)
-    {
-      perfmon_destroy_parallel_stats (&thread_ref);
-    }
+  btsort_px_hand_over_stats (thread_p, sort_param);
 
   thread_p->pop_resource_tracks ();
+  /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated task would
+   * otherwise see thread_is_on_trace () as true and a conn_entry that may already be freed (both are cleared the
+   * same way in px_task_manager.hpp) */
+  thread_ref.on_trace = false;
+  thread_ref.conn_entry = NULL;
 
   /* done */
   pthread_mutex_lock (sort_param->px_mtx);
@@ -4365,7 +4434,9 @@ btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
   thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;
+  thread_ref.on_trace = sort_param->px_orig_thread_p->on_trace;
   thread_p->push_resource_tracks ();
+  btsort_px_initialize_stats (thread_p);
 
   assert (inputs != NULL && n_inputs > 0);
 
@@ -4525,7 +4596,13 @@ btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort
    * leader's context from here would race with the leader, which serves page refills and may push and pop its error
    * stack meanwhile. */
   error = bt_load_worker_epilogue (thread_p, load_args, error);
+  btsort_px_hand_over_stats (thread_p, sort_param);
   thread_p->pop_resource_tracks ();
+  /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated task would
+   * otherwise see thread_is_on_trace () as true and a conn_entry that may already be freed (both are cleared the
+   * same way in px_task_manager.hpp) */
+  thread_ref.on_trace = false;
+  thread_ref.conn_entry = NULL;
 
   pthread_mutex_lock (sort_param->px_mtx);
   sort_param->px_status = error == NO_ERROR ? BTSORT_PX_DONE : BTSORT_PX_ERR_FAILED;

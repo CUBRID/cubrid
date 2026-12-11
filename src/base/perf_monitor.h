@@ -858,6 +858,7 @@ extern void perfmon_stop_watch (THREAD_ENTRY * thread_p);
 extern void perfmon_er_log_current_stats (THREAD_ENTRY * thread_p);
 extern void perfmon_initialize_parallel_stats (THREAD_ENTRY * thread_p);
 extern void perfmon_destroy_parallel_stats (THREAD_ENTRY * thread_p);
+extern UINT64 *perfmon_take_parallel_stats (THREAD_ENTRY * thread_p);
 extern bool perfmon_parallel_stats_needed (THREAD_ENTRY * thread_p);
 extern void perfmon_merge_values (UINT64 * dst, const UINT64 * src);
 extern void perfmon_add_values_to_local (THREAD_ENTRY * thread_p, const UINT64 * values);

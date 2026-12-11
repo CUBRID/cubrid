@@ -10587,6 +10587,7 @@ struct btree_capacity_worker_arg
   std::atomic<bool> *failed;
   std::atomic<int> *fail_errid;	/* a failing worker's errid (NO_ERROR = none) */
 /* *INDENT-ON* */
+  UINT64 *px_stats;		/* the worker's statistics, handed over when it ends; the reducer merges them */
 };
 
 /*
@@ -10611,13 +10612,13 @@ btree_capacity_parallel_worker (cubthread::entry & thread_ref, BTREE_CAPACITY_WO
   thread_ref.m_px_orig_thread_entry = arg->main_thread_p;
   thread_ref.conn_entry = arg->main_thread_p->conn_entry;
   thread_ref.on_trace = arg->main_thread_p->on_trace;
-  if (thread_ref.on_trace)
+  if (perfmon_parallel_stats_needed (&thread_ref))
     {
-      /* without a private stats buffer perfmon_add_at_offset falls back to a non-atomic += on the
-       * caller's shared pstat_Global.tran_stats[], which every worker would race on. Note this only
-       * covers the traced case: perfmon gates that += on pstat_Global.is_watching[], which the
-       * statistics RPC can set without on_trace, and the workers still race there (as they do in
-       * heap_capacity_parallel_worker and px_scan_task). */
+      /* every worker inherits the caller's tran_index, so without its own statistics array
+       * perfmon_add_at_offset would add to the caller's pstat_Global.tran_stats[] with a non-atomic +=,
+       * which every worker would race on, whenever the query is traced or the transaction's statistics
+       * are watched (SET @collect_exec_stats = 1). Count into an array of its own and hand it to the reducer,
+       * as px_scan_task and the external sort do. */
       perfmon_initialize_parallel_stats (&thread_ref);
       if (thread_ref.m_uses_px_stats == false)
 	{
@@ -10685,10 +10686,11 @@ btree_capacity_parallel_worker (cubthread::entry & thread_ref, BTREE_CAPACITY_WO
 
   btree_scan_clear_key (&env.btree_scan);
   thread_ref.pop_resource_tracks ();
-  perfmon_destroy_parallel_stats (&thread_ref);
+  /* last, after the worker's last statistic: the pool would destroy the array with this entry */
+  arg->px_stats = perfmon_take_parallel_stats (&thread_ref);
   /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated
    * task would otherwise see thread_is_on_trace () as true and a conn_entry that may already be
-   * freed (both are cleared the same way in px_hash_join_task_manager.hpp). */
+   * freed (both are cleared the same way in px_task_manager.hpp). */
   thread_ref.on_trace = false;
   thread_ref.conn_entry = NULL;
 }
@@ -10769,9 +10771,20 @@ btree_capacity_run_workers (THREAD_ENTRY * thread_p, const BTREE_CAPACITY_SCAN_C
 
   /* the join, and the only synchronization here: wait_workers loads m_active_tasks with acquire and
    * each task releases it in retire () -> pop_task (), so every worker's writes to its accums[]
-   * slot happen-before the reduce below. That edge is also why the worker's own accesses to the
+   * and px_stats slots happen-before the reduce below. That edge is also why the worker's own accesses to the
    * three atomics can be relaxed. */
   wm->wait_workers ();
+
+  /* on every outcome, as serial counts the pages it read before an error; a task that was never pushed
+   * or never ran left its slot NULL */
+  for (i = 0; i < n_workers; i++)
+    {
+      if (worker_args[i].px_stats != NULL)
+	{
+	  perfmon_add_values_to_local (thread_p, worker_args[i].px_stats);
+	  free_and_init (worker_args[i].px_stats);
+	}
+    }
 
   if (failed.load ())
     {

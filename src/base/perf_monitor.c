@@ -3580,6 +3580,29 @@ perfmon_destroy_parallel_stats (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * perfmon_take_parallel_stats () - Take a parallel worker's own statistics array away from its thread entry
+ *
+ * return	 : The array, or NULL when the worker has none. The caller owns it: the parent merges it with
+ *		   perfmon_add_values_to_local () once it has joined the worker, then frees it.
+ * thread_p (in) : The worker's thread entry.
+ *
+ * Note: call it after the worker's last statistic and before its task returns: the pool destroys the array
+ *	 of a thread entry it recycles. From here on the entry adds to its transaction's statistics again.
+ */
+UINT64 *
+perfmon_take_parallel_stats (THREAD_ENTRY * thread_p)
+{
+  UINT64 *values = thread_p->m_px_stats;
+
+  assert (!thread_p->m_uses_px_stats || values != NULL);
+
+  thread_p->m_px_stats = NULL;
+  thread_p->m_uses_px_stats = false;
+
+  return values;
+}
+
+/*
  * perfmon_parallel_stats_needed () - does a parallel worker of this thread's transaction need its own statistics
  *                                    array: when the query is traced, or when anyone watches the transaction's
  *                                    statistics (SHOW EXEC STATISTICS)
