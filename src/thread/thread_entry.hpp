@@ -376,6 +376,7 @@ namespace cubthread
 	OID oid;
 	LOG_LSA identity_stamp;
 	bool reused = false;
+	LOG_LSA log_lsa = NULL_LSA;	/* RVOOS_INSERT of the chain's head chunk, for the supplemental log */
       };
       std::vector<oos_published_ref> oos_oids;
       /* paired 1:1 with oos_oids for replication: each OID's attribute id and whether it is an internal LOB node */
@@ -403,6 +404,11 @@ namespace cubthread
        * transport marker; while set, locator force re-reads such records so the heap sink turns the locator
        * back into a stub. */
       bool internal_lob_adopts_locators;
+
+      /* OOS value chains of the row version the current UPDATE or DELETE replaces, and the row they belong to.
+       * The supplemental log of that DML copies their values (LOG_SUPPLEMENT_OOS_COPY). */
+      std::vector<oos_published_ref> supp_oos_old_refs;
+      OID supp_oos_old_owner = OID_INITIALIZER;
 
       /* Reusable per-thread scratch buffers leased by a single scoped heap_pending_record on server
        * INSERT/UPDATE paths. Nested callers (e.g., FK cascade) see in_use == true and fall back cleanly. */
