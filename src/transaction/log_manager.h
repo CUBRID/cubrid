@@ -184,6 +184,8 @@ extern int log_append_supplemental_lsa (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_
 					LOG_LSA * undo_lsa, LOG_LSA * redo_lsa);
 
 extern int log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recdes, TDE_ALGORITHM tde_algo);
+extern void log_append_supplemental_oos_copy (THREAD_ENTRY * thread_p, int length, const void *data,
+					      TDE_ALGORITHM tde_algo);
 
 extern int log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name, int cached_num,
 					   OID * classoid, const OID * serial_oid);
@@ -219,6 +221,12 @@ extern void log_sysop_abort (THREAD_ENTRY * thread_p);
 extern void log_sysop_abort_and_defer_wake (THREAD_ENTRY * thread_p, const LOG_LSA * start_lsa);
 extern void log_sysop_attach_to_outer (THREAD_ENTRY * thread_p);
 extern void log_sysop_commit (THREAD_ENTRY * thread_p);
+/* Releases the page latches the caller held to keep its system operation undoable. A crash before
+ * LOG_SYSOP_START_POSTPONE is durable still undoes the operation, so release only what WAL orders after it: no locks.
+ * It must not log. */
+typedef void (*LOG_SYSOP_RELEASE_FUNC) (THREAD_ENTRY * thread_p, void *arg);
+extern void log_sysop_commit_and_release (THREAD_ENTRY * thread_p, LOG_SYSOP_RELEASE_FUNC release_func,
+					  void *release_arg);
 extern void log_sysop_end_logical_undo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, const VFID * vfid,
 					int undo_size, const char *undo_data);
 extern void log_sysop_end_logical_compensate (THREAD_ENTRY * thread_p, LOG_LSA * undo_nxlsa);
@@ -329,7 +337,7 @@ extern int cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa);
 extern int cdc_get_loginfo_metadata (LOG_LSA * lsa, int *length, int *num_log_info);
 
 extern int cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
-extern int cdc_set_extraction_lsa (LOG_LSA * lsa);
+extern int cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes);
 extern void cdc_reinitialize_queue (LOG_LSA * start_lsa);
 
 extern void cdc_pause_producer ();
@@ -346,7 +354,7 @@ extern int cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES *
 			   RECDES * redo_recdes, bool is_flashback);
 extern int cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYPE dml_type, OID classoid,
 				 RECDES * undo_recdes, RECDES * redo_recdes, CDC_LOGINFO_ENTRY * dml_entry,
-				 bool is_flashback);
+				 bool is_flashback, const LOG_LSA * dml_lsa);
 
 //
 // log critical section
