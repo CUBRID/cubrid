@@ -5346,9 +5346,9 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
 
   if (curr_mvcc_info->snapshot.pinned)
     {
-      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The transaction
-       * looks active until the caller changes its state, so unpinning the snapshot, before the transaction holds
-       * vacuum back no more and resets the snapshot, is what tells xlogtb_import_mvcc_snapshot () that it ends. */
+      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The state check of
+       * xlogtb_import_mvcc_snapshot () does not order an import with the end of the transaction; unpinning the
+       * snapshot under the share lock, before the transaction holds vacuum back no more and resets it, does. */
       mvcc_table->lock_snapshot_share ();
       curr_mvcc_info->snapshot.pinned = false;
       mvcc_table->unlock_snapshot_share ();
@@ -5365,11 +5365,6 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
     }
   else
     {
-      if (committed && logtb_tran_update_all_global_unique_stats (thread_p) != NO_ERROR)
-	{
-	  assert (false);
-	}
-
       /* atomic set transaction lowest active MVCCID */
       log_Gl.mvcc_table.reset_transaction_lowest_active (tran_index);
     }
@@ -6122,6 +6117,7 @@ logtb_get_global_unique_stats_entry (THREAD_ENTRY * thread_p, BTID * btid, bool 
   LF_TRAN_ENTRY *t_entry = thread_get_tran_entry (thread_p, THREAD_TS_GLOBAL_UNIQUE_STATS);
   GLOBAL_UNIQUE_STATS *stats = NULL;
   long long num_oids, num_nulls, num_keys;
+  int inserted = 0;
 
   assert (btid != NULL);
 
@@ -6150,12 +6146,14 @@ logtb_get_global_unique_stats_entry (THREAD_ENTRY * thread_p, BTID * btid, bool 
 	    }
 	}
       error_code =
-	lf_hash_find_or_insert (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, btid, (void **) &stats, NULL);
+	lf_hash_find_or_insert (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, btid, (void **) &stats,
+				&inserted);
       if (error_code != NO_ERROR || stats == NULL)
 	{
 	  return NULL;
 	}
-      if (load_at_creation)
+      /* an entry another thread created since the find already holds that thread's update */
+      if (load_at_creation && inserted)
 	{
 	  stats->unique_stats.num_oids = num_oids;
 	  stats->unique_stats.num_nulls = num_nulls;
