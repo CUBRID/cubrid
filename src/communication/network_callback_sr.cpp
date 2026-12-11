@@ -101,7 +101,8 @@ int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &fun
   cubmem::block buffer (0, nullptr);
 
   int error = xs_receive_data_from_client (thread_p, &buffer.ptr, (int *) &buffer.dim);
-  if (error == NO_ERROR && thread_p != NULL && thread_p->conn_entry != NULL)
+  /* an interrupt found after the answer is read fails the receive, but the client has answered */
+  if (buffer.ptr != NULL && thread_p != NULL && thread_p->conn_entry != NULL)
     {
       __atomic_store_n (&thread_p->conn_entry->unanswered_callbacks, 0, __ATOMIC_RELAXED);
     }
