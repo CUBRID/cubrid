@@ -80,6 +80,7 @@ namespace cubpl
     : m_mutex_stack ()
     , m_mutex_connection ()
     , m_mutex_cursor ()
+    , m_channels_reserved (0)
     , m_session_cursors {}
     , m_stack_map {}
     , m_exec_stack {}
@@ -91,7 +92,6 @@ namespace cubpl
     , m_stack_idx {-1}
     , m_interrupt_id (NO_ERROR)
     , m_id (id)
-    , m_channels_reserved (0)
   {
     m_exec_stack.reserve (METHOD_MAX_RECURSION_DEPTH + 1);
   }
