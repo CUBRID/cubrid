@@ -2252,9 +2252,11 @@ valcnv_convert_float_to_string (VALCNV_BUFFER * buffer_p, const float value)
 static VALCNV_BUFFER *
 valcnv_convert_double_to_string (VALCNV_BUFFER * buffer_p, const double value)
 {
-  char tbuf[24];
+  /* "%.17g" of a negative DOUBLE with a three-digit exponent, e.g. -1.2345678901234568e-300,
+   * is 24 characters, so 25 bytes with the terminating NUL. */
+  char tbuf[32];
 
-  sprintf (tbuf, "%.17g", value);
+  snprintf (tbuf, sizeof (tbuf), "%.17g", value);
 
 #if defined(HPUX)
   /* workaround for HP's broken printf */
@@ -2263,7 +2265,7 @@ valcnv_convert_double_to_string (VALCNV_BUFFER * buffer_p, const double value)
   if (strstr (tbuf, "Inf"))
 #endif /* HPUX */
     {
-      sprintf (tbuf, "%.17g", (value > 0 ? DBL_MAX : -DBL_MAX));
+      snprintf (tbuf, sizeof (tbuf), "%.17g", (value > 0 ? DBL_MAX : -DBL_MAX));
     }
 
   return valcnv_append_string (buffer_p, tbuf);
