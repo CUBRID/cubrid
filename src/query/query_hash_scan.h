@@ -23,6 +23,7 @@
 #ifndef _QUERY_HASH_SCAN_H_
 #define _QUERY_HASH_SCAN_H_
 
+#include "memory_context.h"	/* MEMCTX_GRANT */
 #include "regu_var.hpp"
 #include "system.h"		/* HL_HEAPID */
 
@@ -127,11 +128,15 @@ struct hash_list_scan
   };
   HASH_METHOD hash_list_scan_type;	/* IN_MEM, HYBRID or HASH_FILE */
   unsigned int curr_hash_key;	/* current hash key */
+  /* max_hash_list_scan_size's grant, kept at the size of the table built (check_hash_list_scan ()); released by
+   * scan_free_hash_list_scan () */
+  MEMCTX_GRANT mem_grant;
 };
 
 HASH_SCAN_KEY *qdata_alloc_hscan_key (THREAD_ENTRY * thread_p, int val_cnt, bool alloc_vals);
-MHT_HLS_ENTRY *qdata_alloc_hscan_value (THREAD_ENTRY * thread_p, HL_HEAPID heap_id, QFILE_TUPLE tpl);
-MHT_HLS_ENTRY *qdata_alloc_hscan_value_OID (THREAD_ENTRY * thread_p, HL_HEAPID heap_id, QFILE_LIST_SCAN_ID * scan_id_p);
+MHT_HLS_ENTRY *qdata_alloc_hscan_value (THREAD_ENTRY * thread_p, MHT_HLS_TABLE * ht, QFILE_TUPLE tpl);
+MHT_HLS_ENTRY *qdata_alloc_hscan_value_OID (THREAD_ENTRY * thread_p, MHT_HLS_TABLE * ht,
+					    QFILE_LIST_SCAN_ID * scan_id_p);
 
 void qdata_free_hscan_key (THREAD_ENTRY * thread_p, HASH_SCAN_KEY * key, int val_count);
 

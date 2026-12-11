@@ -28,6 +28,7 @@
 
 #include "dbtype_def.h"
 #include "memory_alloc.h"
+#include "memory_context.h"
 #include "thread_compat.hpp"
 
 #include <stdio.h>
@@ -167,8 +168,14 @@ struct mht_hls_table
   unsigned int size;		/* power of two */
   unsigned int nentries;	/* Actual number of entries */
   unsigned int ncollisions;	/* Number of collisions in HT */
-  HL_HEAPID heap_id;		/* obstack (arena) for the entry payloads (tuple copy / position) */
+  HL_HEAPID heap_id;		/* obstack (arena) for the entry payloads (tuple copy / position), 0 with memctx */
   bool build_lru_list;		/* true if LRU list must be built */
+  /* SERVER_MODE/SA_MODE, with a parent context (mht_create_hls ()): the row context the entries are bumped from and
+   * whose large chunk the slot array is, under the execution context memctx_query of serial memctx_serial -- one
+   * delete frees them all.  The query is compared, never followed (mht_destroy_hls ()).  NULL: the obstack above. */
+  MEMCTX *memctx;
+  MEMCTX *memctx_query;
+  uint64_t memctx_serial;
 };
 
 extern const void *mht_put_hls (MHT_HLS_TABLE * ht, const void *key, MHT_HLS_ENTRY * entry);
@@ -176,8 +183,9 @@ extern MHT_HLS_ENTRY *mht_get_hls (const MHT_HLS_TABLE * ht, const void *key, MH
 extern MHT_HLS_ENTRY *mht_get_next_hls (const MHT_HLS_TABLE * ht, const void *key, MHT_HLS_ENTRY ** last);
 extern MHT_HLS_TABLE *mht_create_hls (const char *name, int est_size,
 				      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
-				      int (*cmp_func) (const void *key1, const void *key2));
+				      int (*cmp_func) (const void *key1, const void *key2), MEMCTX * parent);
 extern void mht_destroy_hls (MHT_HLS_TABLE * ht);
+extern void *mht_hls_alloc (MHT_HLS_TABLE * ht, size_t size);
 extern int mht_dump_hls (THREAD_ENTRY * thread_p, FILE * out_fp, const MHT_HLS_TABLE * ht, const int print_id_opt,
 			 int (*print_func) (THREAD_ENTRY * thread_p, FILE * fp, const void *data, const void *type_list,
 					    void *args), const void *type_list, void *func_args);

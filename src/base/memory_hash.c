@@ -1094,10 +1094,13 @@ mht_create (const char *name, int est_size, unsigned int (*hash_func) (const voi
  *       The estimated number of entries for the hash table is fixed in HASH LIST SCAN.
  *       rehashing hash table is not needed becaues of that.
  *       key comparison is performed in executor.
+ *       parent(in): the execution context of the running query (SERVER_MODE/SA_MODE), NULL for none: the table's
+ *       entries then take a row context under it and its slot array a large chunk of that context, all freed by one
+ *       delete; without one, the obstack and calloc as before.  The table is used and destroyed on the calling thread.
  */
 MHT_HLS_TABLE *
 mht_create_hls (const char *name, int est_size, unsigned int (*hash_func) (const void *key, unsigned int ht_size),
-		int (*cmp_func) (const void *key1, const void *key2))
+		int (*cmp_func) (const void *key1, const void *key2), MEMCTX * parent)
 {
   MHT_HLS_TABLE *ht;
   unsigned int ht_estsize;
@@ -1105,35 +1108,64 @@ mht_create_hls (const char *name, int est_size, unsigned int (*hash_func) (const
   /* power-of-two slot count = the slot array allocation size */
   ht_estsize = mht_hls_slot_count (est_size);
 
-  /* Allocate the header information for hash table */
+  /* Allocate the header information for hash table: outside the context, so that a destroy after the execution's end
+   * still finds it (mht_destroy_hls ()) */
   ht = (MHT_HLS_TABLE *) malloc (DB_SIZEOF (MHT_HLS_TABLE));
   if (ht == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, DB_SIZEOF (MHT_HLS_TABLE));
       return NULL;
     }
+  ht->heap_id = 0;
+  ht->memctx = NULL;
+  ht->memctx_query = NULL;
+  ht->memctx_serial = 0;
 
-  /* obstack (arena) for variable-size entry payloads (tuple copy / position).
-   * The payloads are freed all at once in mht_destroy_hls, instead of one by one. */
-  ht->heap_id = db_create_ostk_heap (HASH_LIST_SCAN_DATA_CHUNK_SIZE);
-  if (ht->heap_id == 0)
+  if (parent != NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, HASH_LIST_SCAN_DATA_CHUNK_SIZE);
-      free_and_init (ht);
-      return NULL;
+      /* the entries are bumped from a row context, no chunk malloc per 64 KiB and no free but the delete; contexts
+       * off or no block left: the obstack below */
+      ht->memctx = memctx_create (parent, "hash_list_scan", MEMCTX_ROW, NULL);
     }
-
-  /* Allocate the open-addressing slot array.
-   * calloc zeroes every slot, so entry == NULL marks each slot empty. */
-  ht->table = (MHT_HLS_SLOT *) calloc (ht_estsize, sizeof (MHT_HLS_SLOT));
-  if (ht->table == NULL)
+  if (ht->memctx != NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) ht_estsize * sizeof (MHT_HLS_SLOT));
+      ht->memctx_query = parent;
+      ht->memctx_serial = parent->serial;
+      /* zeroed as calloc did (entry == NULL marks a slot empty), by calloc still: a large table's slots take fresh
+       * zero pages as before, and count with the context */
+      ht->table = (MHT_HLS_SLOT *) memctx_calloc_large (ht->memctx, (size_t) ht_estsize * sizeof (MHT_HLS_SLOT));
+      if (ht->table == NULL)
+	{
+	  /* the error is set */
+	  memctx_delete (ht->memctx);
+	  free_and_init (ht);
+	  return NULL;
+	}
+    }
+  else
+    {
+      /* obstack (arena) for variable-size entry payloads (tuple copy / position).
+       * The payloads are freed all at once in mht_destroy_hls, instead of one by one. */
+      ht->heap_id = db_create_ostk_heap (HASH_LIST_SCAN_DATA_CHUNK_SIZE);
+      if (ht->heap_id == 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, HASH_LIST_SCAN_DATA_CHUNK_SIZE);
+	  free_and_init (ht);
+	  return NULL;
+	}
 
-      db_destroy_ostk_heap (ht->heap_id);
-      free_and_init (ht);
-      return NULL;
+      /* Allocate the open-addressing slot array.
+       * calloc zeroes every slot, so entry == NULL marks each slot empty. */
+      ht->table = (MHT_HLS_SLOT *) calloc (ht_estsize, sizeof (MHT_HLS_SLOT));
+      if (ht->table == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) ht_estsize * sizeof (MHT_HLS_SLOT));
+
+	  db_destroy_ostk_heap (ht->heap_id);
+	  free_and_init (ht);
+	  return NULL;
+	}
     }
 
   ht->hash_func = hash_func;
@@ -1260,12 +1292,49 @@ mht_destroy_hls (MHT_HLS_TABLE * ht)
 {
   assert (ht != NULL);
 
-  free_and_init (ht->table);
+  if (ht->memctx != NULL)
+    {
+#if defined (SERVER_MODE) || defined (SA_MODE)
+      MEMCTX_THREAD *ts = memctx_get_thread_state (NULL);
 
-  /* free all payloads at once */
-  db_destroy_ostk_heap (ht->heap_id);
+      /* the entries, the slots and the context at once -- unless the execution the table was made in is not the one
+       * running (the pointer is compared, never followed): its execution context's delete takes them, or took them */
+      if (ts->query != NULL && ts->query == ht->memctx_query && ts->query->serial == ht->memctx_serial)
+	{
+	  memctx_delete (ht->memctx);
+	}
+#endif /* SERVER_MODE || SA_MODE */
+      ht->memctx = NULL;
+      ht->table = NULL;
+    }
+  else
+    {
+      free_and_init (ht->table);
+
+      /* free all payloads at once */
+      db_destroy_ostk_heap (ht->heap_id);
+    }
 
   free_and_init (ht);
+}
+
+/*
+ * mht_hls_alloc - memory for an entry of a HASH LIST SCAN table (its header and payload), freed with the table
+ *   return: the memory, NULL on failure (no error set by the obstack)
+ *   ht(in): the table
+ *   size(in): the bytes
+ */
+void *
+mht_hls_alloc (MHT_HLS_TABLE * ht, size_t size)
+{
+  if (ht->memctx != NULL)
+    {
+      void *p = memctx_alloc (ht->memctx, size);
+
+      /* refused (a tuple above memctx_bypass_size, or no block left in the range): a large chunk of the context */
+      return (p != NULL) ? p : memctx_alloc_large (ht->memctx, size);
+    }
+  return db_ostk_alloc (ht->heap_id, size);
 }
 
 /*

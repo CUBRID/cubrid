@@ -248,7 +248,8 @@ static int scan_key_compare (DB_VALUE * val1, const DOMAIN_KEY_BOUND * bound1, D
 static SCAN_CODE scan_build_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_next_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_hash_probe_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, QFILE_TUPLE * tuple);
-static HASH_METHOD check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_type);
+static HASH_METHOD check_hash_list_scan (THREAD_ENTRY * thread_p, LLIST_SCAN_ID * llsidp, int *val_cnt,
+					 int hash_list_scan_type);
 
 /*
  * scan_init_iss () - initialize index skip scan structure
@@ -4059,7 +4060,7 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   llsidp->hlsid.probe_regu_list = regu_list_probe;
 
   /* check if hash list scan is possible? */
-  llsidp->hlsid.hash_list_scan_type = check_hash_list_scan (llsidp, &val_cnt, hash_list_scan_yn);
+  llsidp->hlsid.hash_list_scan_type = check_hash_list_scan (thread_p, llsidp, &val_cnt, hash_list_scan_yn);
   if (llsidp->hlsid.hash_list_scan_type != HASH_METH_NOT_USE)
     {
       bool on_trace;
@@ -4089,10 +4090,20 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 	}
       else
 	{
-	  llsidp->hlsid.memory.hash_table = mht_create_hls ("Hash List Scan", llsidp->list_id->tuple_cnt, NULL, NULL);
+	  /* under the running execution's context: the table's entries and slots in a context of their own, freed by
+	   * one delete (mht_create_hls ()); none on a parallel worker, which runs no execution */
+	  llsidp->hlsid.memory.hash_table =
+	    mht_create_hls ("Hash List Scan", llsidp->list_id->tuple_cnt, NULL, NULL,
+			    memctx_get_thread_state (thread_p)->query);
 	  if (llsidp->hlsid.memory.hash_table == NULL)
 	    {
 	      return S_ERROR;
+	    }
+	  if (llsidp->hlsid.memory.hash_table->memctx == NULL)
+	    {
+	      /* a context's blocks count in the server's work memory by themselves; the obstack's do not: the table's
+	       * size reserves them */
+	      memctx_grant_reserve (thread_p, &llsidp->hlsid.mem_grant, (INT64) llsidp->hlsid.mem_grant.bytes);
 	    }
 	}
       /* alloc temp key */
@@ -5338,6 +5349,9 @@ scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 void
 scan_free_hash_list_scan (THREAD_ENTRY * thread_p, HASH_LIST_SCAN * hlsid_p)
 {
+  /* every way a list scan ends (its close, the XASL's clear, a parallel worker's clone) comes here, whatever its
+   * method: the table's grant and reservation go back with it */
+  memctx_grant_release (thread_p, &hlsid_p->mem_grant);
   switch (hlsid_p->hash_list_scan_type)
     {
     case HASH_METH_NOT_USE:
@@ -11944,8 +11958,8 @@ scan_build_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	{
 	case HASH_METH_IN_MEM:
 	  {
-	    /* store the tuple in the table obstack */
-	    entry = qdata_alloc_hscan_value (thread_p, llsidp->hlsid.memory.hash_table->heap_id, tplrec.tpl);
+	    /* store the tuple in the table's row context (or obstack) */
+	    entry = qdata_alloc_hscan_value (thread_p, llsidp->hlsid.memory.hash_table, tplrec.tpl);
 	    if (entry == NULL)
 	      {
 		return S_ERROR;
@@ -11959,8 +11973,8 @@ scan_build_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	  break;
 	case HASH_METH_HYBRID:
 	  {
-	    /* store the tuple position in the table obstack */
-	    entry = qdata_alloc_hscan_value_OID (thread_p, llsidp->hlsid.memory.hash_table->heap_id, &llsidp->lsid);
+	    /* store the tuple position in the table's row context (or obstack) */
+	    entry = qdata_alloc_hscan_value_OID (thread_p, llsidp->hlsid.memory.hash_table, &llsidp->lsid);
 	    if (entry == NULL)
 	      {
 		return S_ERROR;
@@ -12283,7 +12297,7 @@ scan_hash_probe_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, QFILE_TUPLE * 
  *      6. list file from dptr is not allowed
 */
 static HASH_METHOD
-check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_yn)
+check_hash_list_scan (THREAD_ENTRY * thread_p, LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_yn)
 {
   int build_cnt;
   regu_variable_list_node *build, *probe;
@@ -12354,16 +12368,23 @@ check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_y
   payload_size = (UINT64) tuple_cnt *sizeof (QFILE_TUPLE_SIMPLE_POS);
   hybrid_size = slot_array_size + entries_size + payload_size;
 
+  /* The limit is a grant: max_hash_list_scan_size unless the server's work memory is short or the query's budget is
+   * used up, then smaller, down to 0 -- the same sizes then choose HYBRID or the file-based hash earlier, with the
+   * same plan and result.  The grant keeps the size of the table chosen; the file-based hash keeps none. */
+  mem_limit = memctx_grant_acquire (thread_p, &llsidp->hlsid.mem_grant, mem_limit, 0);
   if (in_mem_size <= mem_limit)
     {
+      memctx_grant_shrink (thread_p, &llsidp->hlsid.mem_grant, in_mem_size);
       return HASH_METH_IN_MEM;
     }
   else if (hybrid_size <= mem_limit)
     {
+      memctx_grant_shrink (thread_p, &llsidp->hlsid.mem_grant, hybrid_size);
       return HASH_METH_HYBRID;
     }
   else
     {
+      memctx_grant_release (thread_p, &llsidp->hlsid.mem_grant);
       return HASH_METH_HASH_FILE;
     }
 
