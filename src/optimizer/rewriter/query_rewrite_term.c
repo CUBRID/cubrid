@@ -1912,58 +1912,520 @@ qo_is_reduceable_const (PT_NODE * expr)
 }
 
 /*
+ * qo_compare_const_type () - the type of a constant compared with an expression
+ *   return: the type a host variable's position is compiled for, else the node's type
+ *   parser(in):
+ *   val(in): constant side of the comparison
+ */
+static PT_TYPE_ENUM
+qo_compare_const_type (PARSER_CONTEXT * parser, PT_NODE * val)
+{
+  if (val->node_type == PT_HOST_VAR && val->info.host_var.var_type == PT_HOST_IN && val->info.host_var.index >= 0)
+    {
+      TP_DOMAIN *domain = pt_host_var_position_domain (parser, val->info.host_var.index);
+      if (domain != NULL)
+	{
+	  return pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+	}
+    }
+
+  return val->type_enum;
+}
+
+/*
  * qo_is_exact_compare_const () - does 'expr = val' fix expr to a single value?
  *   return: false if the comparison may be done in an approximate numeric type
  *   parser(in):
  *   expr(in): expression compared with the constant
  *   val(in): constant side of the comparison
  *
- * Note: BIGINT/NUMERIC compared with a non exact numeric value is done in DOUBLE, so distinct values can match.
+ * Note: an integer or NUMERIC expression is compared in the type of an approximate numeric constant, so it is exact
+ *   only if that type keeps all the digits the expression can have (FLOAT FLT_DIG, DOUBLE and strings DBL_DIG).
  *   A host variable is judged by the type its position is compiled for (a plan is not reused for another bind
  *   type); an untyped one is not exact.
- *   NUMERIC of precision DBL_DIG or less is exact anyway: DOUBLE keeps its distinct values distinct.
  */
 bool
 qo_is_exact_compare_const (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * val)
 {
-  if (expr->type_enum != PT_TYPE_BIGINT && expr->type_enum != PT_TYPE_NUMERIC)
+  PT_TYPE_ENUM val_type;
+  int digits;
+
+  switch (expr->type_enum)
+    {
+    case PT_TYPE_INTEGER:
+      digits = DB_INTEGER_PRECISION;
+      break;
+    case PT_TYPE_BIGINT:
+      digits = DB_BIGINT_PRECISION;
+      break;
+    case PT_TYPE_NUMERIC:
+      digits = (expr->data_type != NULL) ? expr->data_type->info.data_type.precision : DB_MAX_NUMERIC_PRECISION;
+      break;
+    default:
+      return true;
+    }
+
+  if (digits <= FLT_DIG)
     {
       return true;
     }
 
-  if (expr->type_enum == PT_TYPE_NUMERIC && expr->data_type != NULL
-      && expr->data_type->info.data_type.precision <= DBL_DIG)
-    {
-      return true;
-    }
+  val_type = qo_compare_const_type (parser, val);
 
-  if (val->node_type == PT_HOST_VAR && val->info.host_var.var_type == PT_HOST_IN && val->info.host_var.index >= 0)
-    {
-      TP_DOMAIN *domain = pt_host_var_position_domain (parser, val->info.host_var.index);
-      if (domain != NULL)
-	{
-	  switch (TP_DOMAIN_TYPE (domain))
-	    {
-	    case DB_TYPE_SHORT:
-	    case DB_TYPE_INTEGER:
-	    case DB_TYPE_BIGINT:
-	    case DB_TYPE_NUMERIC:
-	      return true;
-	    default:
-	      return false;
-	    }
-	}
-    }
-
-  switch (val->type_enum)
+  switch (val_type)
     {
     case PT_TYPE_SMALLINT:
     case PT_TYPE_INTEGER:
     case PT_TYPE_BIGINT:
     case PT_TYPE_NUMERIC:
       return true;
-    default:
+    case PT_TYPE_FLOAT:
       return false;
+    case PT_TYPE_DOUBLE:
+    case PT_TYPE_MONETARY:
+    case PT_TYPE_CHAR:
+    case PT_TYPE_VARCHAR:
+      return digits <= DBL_DIG;
+    default:
+      return val->node_type != PT_HOST_VAR && digits <= DBL_DIG;
+    }
+}
+
+/*
+ * qo_is_compare_const_of_type () - does 'attr = val' read val in the numeric type of attr?
+ *   return: true also if attr is not numeric
+ *   parser(in):
+ *   attr(in): attribute val stands for in the other terms
+ *   val(in): constant side of the comparison
+ *
+ * Note: a constant of another type would change the type the other terms compare in. Exact integers compare the
+ *   same in any of their types.
+ */
+static bool
+qo_is_compare_const_of_type (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
+{
+  PT_TYPE_ENUM val_type;
+
+  if (!PT_IS_NUMERIC_TYPE (attr->type_enum) || attr->type_enum == PT_TYPE_LOGICAL)
+    {
+      return true;
+    }
+
+  if (val->node_type == PT_HOST_VAR && val->info.host_var.rule_cast && val->expected_domain != NULL)
+    {
+      val_type = pt_db_to_type_enum (TP_DOMAIN_TYPE (val->expected_domain));
+    }
+  else
+    {
+      val_type = qo_compare_const_type (parser, val);
+    }
+
+  if (val_type == attr->type_enum || val_type == PT_TYPE_NULL)
+    {
+      return true;
+    }
+
+  return PT_IS_DISCRETE_NUMBER_TYPE (attr->type_enum) && PT_IS_DISCRETE_NUMBER_TYPE (val_type);
+}
+
+/*
+ * qo_can_cast_compare_const () - can a literal compared with attr be cast to the type of attr?
+ *   return: false if val is not a literal or its value does not convert
+ *   parser(in):
+ *   attr(in): numeric attribute
+ *   val(in): constant side of the comparison
+ */
+static bool
+qo_can_cast_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
+{
+  DB_VALUE *dbval, coerced;
+  TP_DOMAIN_STATUS status;
+
+  if (val->node_type != PT_VALUE || (dbval = pt_value_to_db (parser, val)) == NULL || DB_IS_NULL (dbval))
+    {
+      return false;
+    }
+
+  db_make_null (&coerced);
+  status = tp_value_coerce (dbval, &coerced, tp_domain_resolve_default (pt_type_enum_to_db (attr->type_enum)));
+  pr_clear_value (&coerced);
+
+  return status == DOMAIN_COMPATIBLE;
+}
+
+/*
+ * qo_attr_equality_fixes_value () - does 'attr = val' leave attr only one value?
+ *   return: false if the collation of attr finds different strings equal
+ *   attr(in): attribute compared with the constant
+ */
+static bool
+qo_attr_equality_fixes_value (PT_NODE * attr)
+{
+  PT_COLL_INFER coll_infer;
+  LANG_COLLATION *lc;
+
+  if (!PT_HAS_COLLATION (attr->type_enum))
+    {
+      return true;
+    }
+
+  if (!pt_get_collation_info (attr, &coll_infer))
+    {
+      return false;
+    }
+
+  lc = lang_get_collation (coll_infer.coll_id);
+
+  return lc != NULL && lc->options.allow_index_opt;
+}
+
+/*
+ * qo_can_substitute_compare_const () - can val stand for attr in the other terms, as it is or cast to attr's type?
+ *   return: bool
+ *   parser(in):
+ *   attr(in): attribute compared with the constant
+ *   val(in): constant side of the comparison
+ */
+static bool
+qo_can_substitute_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
+{
+  if (!qo_attr_equality_fixes_value (attr))
+    {
+      return false;
+    }
+
+  if (qo_is_compare_const_of_type (parser, attr, val))
+    {
+      return true;
+    }
+
+  if (PT_IS_PARAMETERIZED_TYPE (attr->type_enum))
+    {
+      /* the substitution casts a literal to the domain of attr */
+      return PT_IS_CONST_NOT_HOSTVAR (val);
+    }
+
+  return qo_can_cast_compare_const (parser, attr, val);
+}
+
+/*
+ * qo_cast_compare_const () - a literal compared with attr, cast to the type of attr
+ *   return: NULL if out of memory
+ *   parser(in):
+ *   attr(in): numeric attribute
+ *   val(in): literal side of the comparison
+ */
+static PT_NODE *
+qo_cast_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
+{
+  TP_DOMAIN *domain = tp_domain_resolve_default (pt_type_enum_to_db (attr->type_enum));
+  PT_NODE *copy, *cast;
+
+  copy = parser_copy_tree (parser, val);
+  if (copy == NULL)
+    {
+      return NULL;
+    }
+
+  cast = pt_wrap_with_cast_op (parser, copy, attr->type_enum, domain->precision, domain->scale, NULL);
+  if (cast == NULL)
+    {
+      return NULL;
+    }
+
+  /* folded alone, the value would print in fewer digits than it has and statements that differ only in the literal
+   * would share the cached plan; qo_let_const_cast_terms_fold () lets a comparison of constants fold whole */
+  PT_EXPR_INFO_CLEAR_FLAG (cast, PT_EXPR_INFO_CAST_SHOULD_FOLD);
+  cast->flag.auto_param_cast_arg = 1;
+
+  return cast;
+}
+
+/*
+ * qo_is_foldable_compare_cast () - is node a cast qo_cast_compare_const () made that may fold?
+ *   return: bool
+ *   node(in):
+ */
+static bool
+qo_is_foldable_compare_cast (PT_NODE * node)
+{
+  /* a MONETARY value prints in two decimals whatever its text, so a folded comparison would not tell the literals
+   * apart in the cache key */
+  return (node->node_type == PT_EXPR && node->info.expr.op == PT_CAST && node->flag.auto_param_cast_arg
+	  && node->info.expr.arg1 != NULL && node->info.expr.arg1->node_type == PT_VALUE
+	  && node->type_enum != PT_TYPE_MONETARY);
+}
+
+typedef struct qo_const_cast_info QO_CONST_CAST_INFO;
+struct qo_const_cast_info
+{
+  bool has_cast;
+  bool not_const;
+};
+
+/*
+ * qo_check_const_cast_pre () - whether a predicate reads constants alone and holds a cast of a substituted literal
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): QO_CONST_CAST_INFO
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_check_const_cast_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_CONST_CAST_INFO *info = (QO_CONST_CAST_INFO *) arg;
+
+  switch (node->node_type)
+    {
+    case PT_VALUE:
+      break;
+    case PT_DATA_TYPE:
+      *continue_walk = PT_LIST_WALK;
+      break;
+    case PT_EXPR:
+      if (PT_IS_NUMBERING_AFTER_EXECUTION (node->info.expr.op) || PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op)
+	  || PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node))
+	{
+	  info->not_const = true;
+	}
+      else if (qo_is_foldable_compare_cast (node))
+	{
+	  info->has_cast = true;
+	}
+      break;
+    case PT_FUNCTION:
+      if (node->info.function.function_type != F_SET && node->info.function.function_type != F_MULTISET
+	  && node->info.function.function_type != F_SEQUENCE)
+	{
+	  info->not_const = true;
+	}
+      break;
+    default:
+      info->not_const = true;
+      break;
+    }
+
+  if (info->not_const)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_let_cast_fold () - let node fold if it is a cast of a substituted literal
+ *   return: void
+ *   node(in/out): operand of a comparison, or NULL
+ */
+static void
+qo_let_cast_fold (PT_NODE * node)
+{
+  if (node != NULL && qo_is_foldable_compare_cast (node))
+    {
+      PT_EXPR_INFO_SET_FLAG (node, PT_EXPR_INFO_CAST_SHOULD_FOLD);
+    }
+}
+
+/*
+ * qo_let_operand_casts_fold () - let the casts of substituted literals fold that an operand of a comparison compares
+ *   return: void
+ *   operand(in/out): operand of a comparison, or NULL
+ */
+static void
+qo_let_operand_casts_fold (PT_NODE * operand)
+{
+  PT_NODE *node;
+
+  if (operand == NULL)
+    {
+      return;
+    }
+
+  if (operand->node_type == PT_EXPR && pt_is_between_range_op (operand->info.expr.op))
+    {
+      for (node = operand; node != NULL; node = node->or_next)
+	{
+	  qo_let_cast_fold (node->info.expr.arg1);
+	  qo_let_cast_fold (node->info.expr.arg2);
+	}
+    }
+  else if (operand->node_type == PT_FUNCTION
+	   && (operand->info.function.function_type == F_SET || operand->info.function.function_type == F_MULTISET
+	       || operand->info.function.function_type == F_SEQUENCE))
+    {
+      for (node = operand->info.function.arg_list; node != NULL; node = node->next)
+	{
+	  qo_let_cast_fold (node);
+	}
+    }
+  else
+    {
+      qo_let_cast_fold (operand);
+    }
+}
+
+/*
+ * qo_let_const_cast_pred_fold () - let a comparison of constants alone fold the substituted casts it compares
+ *   return: void
+ *   parser(in):
+ *   pred(in/out): a term or a disjunct of a CNF list, or an operand of a factor pt_cnf_where () kept whole
+ */
+static void
+qo_let_const_cast_pred_fold (PARSER_CONTEXT * parser, PT_NODE * pred)
+{
+  QO_CONST_CAST_INFO info = { false, false };
+  PT_NODE *next, *or_next;
+
+  if (pred->node_type != PT_EXPR)
+    {
+      return;
+    }
+
+  if (pred->info.expr.op == PT_AND || pred->info.expr.op == PT_OR)
+    {
+      qo_let_const_cast_pred_fold (parser, pred->info.expr.arg1);
+      qo_let_const_cast_pred_fold (parser, pred->info.expr.arg2);
+      return;
+    }
+
+  next = pred->next;
+  or_next = pred->or_next;
+  pred->next = NULL;
+  pred->or_next = NULL;
+
+  (void) parser_walk_tree (parser, pred, qo_check_const_cast_pre, &info, NULL, NULL);
+  /* a cast under arithmetic or a function would compute in the type of the column at compile time and could overflow
+   * where no row is read */
+  if (info.has_cast && !info.not_const && (pt_is_comp_op (pred->info.expr.op) || pred->info.expr.op == PT_NOT_BETWEEN))
+    {
+      qo_let_operand_casts_fold (pred->info.expr.arg1);
+      qo_let_operand_casts_fold (pred->info.expr.arg2);
+    }
+
+  pred->next = next;
+  pred->or_next = or_next;
+}
+
+/*
+ * qo_let_const_cast_terms_fold () - let the conditions the equality substitution left with constants alone fold
+ *   return: void
+ *   parser(in):
+ *   terms(in/out): CNF list
+ *
+ * Note: such a condition does not take a host variable for its literals, so its casts fold as the constant folding
+ *	 after the rewrite folds the condition: the folded value prints the text of the cast with its literal.
+ */
+static void
+qo_let_const_cast_terms_fold (PARSER_CONTEXT * parser, PT_NODE * terms)
+{
+  PT_NODE *cnf, *dnf;
+
+  for (cnf = terms; cnf != NULL; cnf = cnf->next)
+    {
+      for (dnf = cnf; dnf != NULL; dnf = dnf->or_next)
+	{
+	  qo_let_const_cast_pred_fold (parser, dnf);
+	}
+    }
+}
+
+/*
+ * qo_is_same_type_attr () - is other an attribute of the very type of attr?
+ *   return: bool
+ *   attr(in): attribute
+ *   other(in):
+ */
+static bool
+qo_is_same_type_attr (PT_NODE * attr, PT_NODE * other)
+{
+  if (other->node_type != PT_NAME || !pt_is_attr (other) || other->type_enum != attr->type_enum)
+    {
+      return false;
+    }
+
+  if (attr->type_enum != PT_TYPE_NUMERIC)
+    {
+      return true;
+    }
+
+  return (attr->data_type != NULL && other->data_type != NULL
+	  && attr->data_type->info.data_type.precision == other->data_type->info.data_type.precision
+	  && attr->data_type->info.data_type.dec_precision == other->data_type->info.data_type.dec_precision);
+}
+
+/*
+ * qo_is_same_type_equality () - is term an equality of attr with another attribute of its type?
+ *   return: bool
+ *   parser(in):
+ *   term(in): a term of a CNF list
+ *   attr(in): attribute
+ *   loc_check(in): attr stands only at its location, as in pt_lambda_with_arg ()
+ */
+static bool
+qo_is_same_type_equality (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * attr, bool loc_check)
+{
+  PT_NODE *arg1, *arg2, *name, *other;
+
+  if (term->node_type != PT_EXPR || term->or_next != NULL || term->info.expr.op != PT_EQ)
+    {
+      return false;
+    }
+
+  arg1 = term->info.expr.arg1;
+  arg2 = term->info.expr.arg2;
+
+  if (pt_name_equal (parser, arg1, attr))
+    {
+      name = arg1;
+      other = arg2;
+    }
+  else if (pt_name_equal (parser, arg2, attr))
+    {
+      name = arg2;
+      other = arg1;
+    }
+  else
+    {
+      return false;
+    }
+
+  if (loc_check && (name->info.name.location == 0 || name->info.name.location != attr->info.name.location))
+    {
+      return false;
+    }
+
+  return qo_is_same_type_attr (attr, other) && !pt_name_equal (parser, other, attr);
+}
+
+/*
+ * qo_reduce_same_type_equalities () - put val as it is in place of attr in its equalities with attributes of its type
+ *   return: void
+ *   parser(in):
+ *   terms(in/out): CNF list
+ *   attr(in): attribute equal to val
+ *   val(in): constant
+ *   loc_check(in): replace attr only at its location
+ *
+ * Note: y = x with y of the type of x compares y = val as x = val does, whatever the type of val.
+ */
+static void
+qo_reduce_same_type_equalities (PARSER_CONTEXT * parser, PT_NODE * terms, PT_NODE * attr, PT_NODE * val, bool loc_check)
+{
+  PT_NODE *term, *next;
+
+  for (term = terms; term != NULL; term = term->next)
+    {
+      if (!qo_is_same_type_equality (parser, term, attr, loc_check))
+	{
+	  continue;
+	}
+
+      next = term->next;
+      term->next = NULL;
+      (void) pt_lambda_with_arg (parser, term, attr, val, loc_check, 1, false);
+      term->next = next;
     }
 }
 
@@ -2274,7 +2736,9 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
   DB_VALUE *dbv1, *dbv2;
   TP_DOMAIN *pad_domain;
   PT_NODE *cast_attr;
+  PT_NODE *cast_arg2;
   int pad_user;
+  bool eq_only, is_prior, loc_check;
 
   /* init */
   orgp = wherep;
@@ -2343,6 +2807,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  arg1 = (i == 0) ? expr->info.expr.arg1 : expr->info.expr.arg2;
 	  arg2 = (i == 0) ? expr->info.expr.arg2 : expr->info.expr.arg1;
 	  cast_attr = NULL;
+	  eq_only = false;
+	  is_prior = false;
 
 	  if (expr->info.expr.op == PT_RANGE)
 	    {
@@ -2354,6 +2820,7 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  if (arg1->node_type == PT_EXPR && arg1->info.expr.op == PT_PRIOR && pt_is_attr (arg1->info.expr.arg1))
 	    {
 	      arg1 = arg1->info.expr.arg1;
+	      is_prior = true;
 	    }
 
 	  if (pt_is_attr (arg1) || pt_is_function_index_expression (arg1))
@@ -2376,12 +2843,21 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		}
 	      if (qo_is_reduceable_const (arg2))
 		{
-		  if (qo_is_exact_compare_const (parser, arg1, arg2))
+		  if (!qo_is_exact_compare_const (parser, arg1, arg2))
 		    {
-		      found_equality_term = true;
-		      break;	/* immediately break */
+		      continue;
 		    }
-		  continue;
+		  if (!qo_can_substitute_compare_const (parser, arg1, arg2))
+		    {
+		      /* the copies of an equality keep the bind as it is, without the padding a CHAR column needs */
+		      if (arg1->node_type != PT_NAME || is_prior || pad_domain != NULL)
+			{
+			  continue;
+			}
+		      eq_only = true;
+		    }
+		  found_equality_term = true;
+		  break;	/* immediately break */
 		}
 	      else if (pt_is_attr (arg2))
 		{
@@ -2463,6 +2939,12 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		      && !PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_DO_NOT_AUTOPARAM)
 		      && !pt_reduce_eq_keeps_cast (parser, arg2->type_enum, arg2, cast_attr))
 		    {
+		      eq_only = !qo_can_substitute_compare_const (parser, arg2, col);
+		      if (eq_only && !qo_is_same_type_equality (parser, expr, arg2, false))
+			{
+			  continue;
+			}
+
 		      /* add additional equailty-term; is reduced */
 		      PT_NODE *expr_copy = parser_copy_tree (parser, expr);
 		      PT_EXPR_INFO_SET_FLAG (expr_copy, PT_EXPR_INFO_DO_NOT_AUTOPARAM);
@@ -2503,6 +2985,25 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 
       /* at here, arg1 is reduced attr */
 
+      cast_arg2 = NULL;
+      if (!eq_only && !PT_IS_PARAMETERIZED_TYPE (arg1->type_enum) && !qo_is_compare_const_of_type (parser, arg1, arg2))
+	{
+	  cast_arg2 = qo_cast_compare_const (parser, arg1, arg2);
+	  if (cast_arg2 == NULL)
+	    {
+	      /* leave the term as it is; a derived table's term as the copy added above */
+	      if (col != NULL)
+		{
+		  *wherep = expr->next;
+		}
+	      else
+		{
+		  wherep = &(*wherep)->next;
+		}
+	      continue;
+	    }
+	}
+
       *wherep = expr->next;
       if (col)
 	{
@@ -2519,6 +3020,7 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
       wherep = orgp;
 
       temp = pt_get_end_path_node (arg1);
+      loc_check = (temp->info.name.location > 0);
 
       info1.c_name = temp;
       info2.c_name = temp;
@@ -2542,6 +3044,12 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	    {
 	      /* a factor pt_cnf_where () kept whole is no join term: its operands are predicates, not the
 	       * expressions the cases below compare, and the copy would evaluate the whole factor twice */
+	      continue;
+	    }
+
+	  if (eq_only && !qo_is_same_type_equality (parser, temp, arg1, loc_check))
+	    {
+	      /* the substitution leaves it as it is: no copy as a join term */
 	      continue;
 	    }
 
@@ -2687,6 +3195,20 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  temp->next = next;	/* restore link */
 	}			/* for (term = *wherep; term; term = term->next) */
 
+      if (!is_prior && (eq_only || cast_arg2 != NULL))
+	{
+	  qo_reduce_same_type_equalities (parser, *wherep, arg1, arg2, loc_check);
+	}
+      if (eq_only)
+	{
+	  if (node->node_type == PT_SELECT)
+	    {
+	      node->info.query.q.select.list =
+		pt_lambda_with_arg (parser, node->info.query.q.select.list, arg1, arg2, loc_check, 1, true);
+	    }
+	  continue;
+	}
+
       copy_arg2 = false;	/* init */
 
       if (PT_IS_PARAMETERIZED_TYPE (arg1->type_enum))
@@ -2756,6 +3278,11 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  arg2 = temp;
 
 	  copy_arg2 = true;	/* mark as copy */
+	}
+      else if (cast_arg2 != NULL)
+	{
+	  arg2 = cast_arg2;
+	  copy_arg2 = true;
 	}
 
       if (arg2->node_type == PT_HOST_VAR && arg2->info.host_var.pads_to == NULL
@@ -2827,6 +3354,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 
       *orgp = parser_append_node (join_term_list, *orgp);
     }
+
+  qo_let_const_cast_terms_fold (parser, *orgp);
 
   /* remove always-true term */
   while ((expr = ((expr_prev) ? expr_prev->next : *orgp)))
