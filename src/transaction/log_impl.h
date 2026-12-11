@@ -480,6 +480,17 @@ struct log_rcv_tdes
   LOG_LSA analysis_last_aborted_sysop_start_lsa;	/* to recover logical redo operation. */
 };
 
+/* the prepared slots of log_2pc_prepare_global_tran (), see NUM_PREPARED_TRANS */
+enum log_2pc_prepared_slot_kind
+{
+  LOG_2PC_NO_PREPARED_SLOT = 0,
+  LOG_2PC_PREPARED_SLOT,	/* one of NUM_PREPARED_TRANS */
+  LOG_2PC_PREPARED_SAME_GLOBAL_SLOT	/* one of NUM_PREPARED_SAME_GLOBAL_TRANS */
+};
+typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
+
+#define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
+
 typedef struct log_tdes LOG_TDES;
 struct log_tdes
 {
@@ -516,6 +527,13 @@ struct log_tdes
 				 * prepared, or when restart restored it in doubt. 0 if it is not prepared. Shown by
 				 * tranlist --global. */
   bool prepare_restored;	/* The prepared state was restored from the log at restart (not prepared in this run) */
+  /* The prepared slot this transaction holds (LOG_2PC_PREPARED_SLOT_KIND) and the global transaction of the XID in
+   * gtrinfo. log_2pc_prepare_global_tran () sets them under TR_TABLE_CS and compares those of other transactions:
+   * gtrinfo cannot be read there, logtb_clear_tdes () frees it without TR_TABLE_CS. logtb_clear_tdes () clears them. */
+  int prepared_slot;
+  int xa_format_id;		/* -1 when gtrinfo holds no XID */
+  int xa_gtrid_length;
+  char xa_gtrid[LOG_2PC_XA_MAX_GTRID_SIZE];
   LOG_2PC_COORDINATOR *coord;	/* Information about the participants of the distributed transactions. Used only if
 				 * this site is the coordinator. Will be NULL if the transaction is a local one, or if
 				 * this site is a participant. */
@@ -574,6 +592,9 @@ struct log_tdes
   LOG_TRAN_UPDATE_STATS log_upd_stats;	/* Collects data about inserted/ deleted records during last
 					 * command/transaction */
   bool has_deadlock_priority;
+
+  bool auth_modified;		/* its commit moves the authorization epoch (logtb_mark_auth_modified ()) */
+  INT64 snapshot_auth_epoch;	/* read before the snapshot was built: the snapshot sees every change up to it */
 
   bool block_global_oldest_active_until_commit;
   bool is_user_active;
@@ -852,6 +873,9 @@ typedef enum cdc_producer_request
 typedef struct cdc_loginfo_entry
 {
   LOG_LSA next_lsa;
+  /* Oldest log a resume from next_lsa reads: next_lsa, or the first pending log (dml_pending_lsa) of a transaction
+   * whose next DML is logged after next_lsa. */
+  LOG_LSA keep_lsa;
   int length;
   char *log_info;
 } CDC_LOGINFO_ENTRY;
@@ -889,7 +913,14 @@ typedef struct cdc_producer
 /* *INDENT-OFF* */
   std::unordered_map <TRANID, char *> tran_user; /*to clear when log producer ends suddenly */
   std::unordered_map<TRANID, int > tran_ignore;
+  /* For each transaction, its first log since its last DML or DDL supplemental record: the oldest log cdc may read
+   * for the next DML of the transaction (its heap record, its OOS values and the supplemental copies of them). */
+  std::unordered_map<TRANID, LOG_LSA> dml_pending_lsa;
   /* *INDENT-ON* */
+  /* When the producer restarts at pending_rebuild_to_lsa, it re-reads the log from pending_rebuild_from_lsa to fill
+   * dml_pending_lsa again. NULL when what was pending there is not known. */
+  LOG_LSA pending_rebuild_from_lsa;
+  LOG_LSA pending_rebuild_to_lsa;
 } CDC_PRODUCER;
 
 typedef struct cdc_consumer
@@ -928,6 +959,16 @@ typedef struct cdc_global
    * ending its session - the case a restart has to be able to resume from. Ending the session does give
    * the protection up; that is cdc_release_arv_num_to_keep()'s job. */
   LOG_LSA arv_keep_lsa;
+
+  /* The end of the last log info handed to a client and its keep_lsa: a client resuming from resume_lsa, in
+   * this session or a new one, reads the log from resume_keep_lsa. */
+  LOG_LSA resume_lsa;
+  LOG_LSA resume_keep_lsa;
+
+  /* The start of the last log info bundle handed to a client and its keep_lsa: a client that did not store the end
+   * of that bundle asks for its start again, in this session or a new one. */
+  LOG_LSA last_bundle_start_lsa;
+  LOG_LSA last_bundle_keep_lsa;
 
 } CDC_GLOBAL;
 
@@ -1133,6 +1174,8 @@ extern int logtb_define_trantable_log_latch (THREAD_ENTRY * thread_p, int num_ex
 extern void logtb_undefine_trantable (THREAD_ENTRY * thread_p);
 extern int logtb_get_number_assigned_tran_indices (void);
 extern int logtb_get_number_of_total_tran_indices (void);
+extern int logtb_keep_free_indices_after_recovery (THREAD_ENTRY * thread_p);
+extern int logtb_rv_keep_free_indices (THREAD_ENTRY * thread_p, int num_free);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern bool logtb_am_i_sole_tran (THREAD_ENTRY * thread_p);
 extern void logtb_i_am_not_sole_tran (THREAD_ENTRY * thread_p);
@@ -1224,6 +1267,9 @@ extern void logtb_find_smallest_and_largest_active_pages (THREAD_ENTRY * thread_
 							  LOG_PAGEID * largest);
 extern int logtb_is_tran_modification_disabled (THREAD_ENTRY * thread_p);
 extern bool logtb_has_deadlock_priority (int tran_index);
+extern void logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid);
+extern void logtb_move_auth_epoch_on_commit (LOG_TDES * tdes);
+extern INT64 logtb_get_auth_epoch_of_view (THREAD_ENTRY * thread_p, bool * own_change);
 /* For Debugging */
 extern void xlogtb_dump_trantable (THREAD_ENTRY * thread_p, FILE * out_fp);
 

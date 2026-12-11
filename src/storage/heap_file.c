@@ -16614,7 +16614,9 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
       return S_ERROR;
     }
 
-  /* A reused stub names a chain of this class's OOS file, so finalization must keep the record in this class. */
+  /* Record attr_info's class for the reused stubs. If the record goes to that class, they name chains of its OOS
+   * file. If it goes to another class, such as another partition, or attr_info is a partitioned table's root (ODKU),
+   * which owns no OOS file, finalization writes the values to the destination's OOS file instead. */
   if (reuse_oos_stubs && pending != nullptr && old_recdes != NULL && old_recdes->data != NULL
       && heap_attrinfo_plan_reused_oos_stubs (attr_info, old_recdes, &oos_plan))
     {
@@ -20501,10 +20503,10 @@ heap_chnguess_get (THREAD_ENTRY * thread_p, const OID * oid, int tran_index)
       return NULL_CHN;
     }
 
-  if (heap_Guesschn != NULL)
+  assert (tran_index < logtb_get_number_of_total_tran_indices ());
+  /* an index beyond the bitmap misses; see heap_chnguess_put () */
+  if (heap_Guesschn != NULL && tran_index < heap_Guesschn->num_clients)
     {
-      assert (heap_Guesschn->num_clients > tran_index);
-
       /*
        * Do we have this entry in hash table, if we do then check corresponding
        * bit for given client transaction index.
@@ -20546,12 +20548,20 @@ heap_chnguess_put (THREAD_ENTRY * thread_p, const OID * oid, int tran_index, int
       return NULL_CHN;
     }
 
-  if (csect_enter (thread_p, CSECT_HEAP_CHNGUESS, INF_WAIT) != NO_ERROR)
+  /* The bitmap is as wide as the transaction table when the cache was made. Recovery can grow the table past it
+   * (in-doubt 2PC branches, logtb_expand_trantable ()), and the cache does not follow, so an index beyond it is not
+   * cached: the guess is only a hint, and a miss makes the client fetch the object. num_clients does not change
+   * once the cache is made. */
+  assert (tran_index < logtb_get_number_of_total_tran_indices ());
+  if (tran_index >= heap_Guesschn->num_clients)
     {
       return NULL_CHN;
     }
 
-  assert (heap_Guesschn->num_clients > tran_index);
+  if (csect_enter (thread_p, CSECT_HEAP_CHNGUESS, INF_WAIT) != NO_ERROR)
+    {
+      return NULL_CHN;
+    }
 
   /*
    * Is the entry already in the chnguess hash table ?
@@ -20648,7 +20658,9 @@ heap_chnguess_clear (THREAD_ENTRY * thread_p, int tran_index)
       return;
     }
 
-  if (heap_Guesschn != NULL)
+  assert (tran_index < logtb_get_number_of_total_tran_indices ());
+  /* an index beyond the bitmap has nothing cached; see heap_chnguess_put () */
+  if (heap_Guesschn != NULL && tran_index < heap_Guesschn->num_clients)
     {
       for (i = 0; i < heap_Guesschn->num_entries; i++)
 	{
@@ -29917,6 +29929,15 @@ heap_delete_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
       return ER_FAILED;
     }
 
+  if (context->do_supplemental_log)
+    {
+      int capture_error = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &forward_recdes);
+      if (capture_error != NO_ERROR)
+	{
+	  return capture_error;
+	}
+    }
+
   HEAP_PERF_TRACK_PREPARE (thread_p, context);
 
   if (is_mvcc_op)
@@ -30428,6 +30449,16 @@ heap_delete_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
 	{
 	  assert (false);
 	  return ER_FAILED;
+	}
+    }
+
+  /* a REC_ASSIGN_ADDRESS slot holds no record yet, only whatever bytes the page had there */
+  if (context->do_supplemental_log && context->home_recdes.type == REC_HOME)
+    {
+      int capture_error = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &context->home_recdes);
+      if (capture_error != NO_ERROR)
+	{
+	  return capture_error;
 	}
     }
 
@@ -31121,6 +31152,15 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
    * SA_MODE, for an MVCC-disabled class, or for an in-place update) reclaims them when its unit commits. An MVCC
    * update keeps them for concurrent readers of the old version and hands them to vacuum after its commit (A',
    * ADR-0008). Either intent is a postpone, so a rollback of the update keeps them. */
+  if (context->do_supplemental_log)
+    {
+      rc = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &forward_recdes);
+      if (rc != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit;
+	}
+    }
   if (forward_recdes.type == REC_NEWHOME && heap_recdes_contains_oos (&forward_recdes))
     {
       rc = (is_mvcc_op
@@ -31612,6 +31652,16 @@ heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
    * SA_MODE, for an MVCC-disabled class, or for an in-place update) reclaims them when its unit commits; an MVCC
    * update keeps them for concurrent readers of the old version and hands them to vacuum after its commit (A',
    * ADR-0008). Either intent is a postpone, so a rollback of the update keeps them. */
+  /* a REC_ASSIGN_ADDRESS slot holds no record yet, only whatever bytes the page had there */
+  if (context->do_supplemental_log && context->home_recdes.type == REC_HOME)
+    {
+      error_code = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &context->home_recdes);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit;
+	}
+    }
   if (context->home_recdes.type == REC_HOME && heap_recdes_contains_oos (&context->home_recdes))
     {
       error_code = (is_mvcc_op
@@ -31890,6 +31940,8 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
   assert (context->recdes_p != NULL);
   assert (!HFID_IS_NULL (&context->hfid));
 
+  logtb_mark_auth_modified (thread_p, &context->class_oid);
+
   if (context->recdes_p != NULL
       && (rc = heap_oos_validate_disk_record (thread_p, &context->class_oid, context->recdes_p)) != NO_ERROR)
     {
@@ -32081,6 +32133,19 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
   if (context->do_supplemental_log && !LSA_ISNULL (&context->supp_redo_lsa)
       && context->recdes_p->type != REC_ASSIGN_ADDRESS)
     {
+      /* For REC_BIGONE, recdes_p is the record that points at the overflow pages, not the row: its bytes must not be
+       * read for OOS stubs. A row that needs overflow pages has no OOS value (ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE). */
+      if (context->recdes_p->type != REC_BIGONE)
+	{
+	  rc =
+	    heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->res_oid,
+						 context->recdes_p, false);
+	  if (rc != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      goto error;
+	    }
+	}
       (void) log_append_supplemental_lsa (thread_p,
 					  thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_INSERT :
 					  LOG_SUPPLEMENT_INSERT, &context->class_oid, NULL, &context->supp_redo_lsa);
@@ -32127,6 +32192,7 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   bool is_mvcc_op;
   int rc = NO_ERROR;
   PERF_UTIME_TRACKER time_track;
+  bool do_supplemental_log = false;
 
   /*
    * Check input
@@ -32135,6 +32201,8 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   assert (context->type == HEAP_OPERATION_DELETE);
   assert (!HFID_IS_NULL (&context->hfid));
   assert (!OID_ISNULL (&context->oid));
+
+  logtb_mark_auth_modified (thread_p, &context->class_oid);
 
   context->time_track = &time_track;
   HEAP_PERF_START (thread_p, context);
@@ -32250,6 +32318,8 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
 
       context->do_supplemental_log = true;
+      /* drop what an UPDATE or DELETE that failed before its supplemental log left captured */
+      heap_oos_reset_supplemental_old_refs (thread_p);
       LSA_SET_NULL (&context->supp_undo_lsa);
     }
   else
@@ -32288,12 +32358,8 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
       goto error;
     }
 
-  if (context->do_supplemental_log == true)
-    {
-      (void) log_append_supplemental_lsa (thread_p,
-					  thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_DELETE :
-					  LOG_SUPPLEMENT_DELETE, &context->class_oid, &context->supp_undo_lsa, NULL);
-    }
+  /* the supplemental log of the delete is written below, once the pages are unfixed */
+  do_supplemental_log = context->do_supplemental_log;
 
 error:
 
@@ -32313,6 +32379,24 @@ error:
 
   /* unfix pages */
   heap_unfix_watchers (thread_p, context);
+
+  if (do_supplemental_log)
+    {
+      /* Copying an OOS value reads all of it, so it is done without the row's pages fixed, as for an update
+       * (heap_update_logical). */
+      rc = heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->oid, NULL, true);
+      if (rc != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	}
+      else
+	{
+	  (void) log_append_supplemental_lsa (thread_p,
+					      thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_DELETE :
+					      LOG_SUPPLEMENT_DELETE, &context->class_oid, &context->supp_undo_lsa,
+					      NULL);
+	}
+    }
 
 #if defined(ENABLE_SYSTEMTAP)
   CUBRID_OBJ_DELETE_END (&context->class_oid, (rc != NO_ERROR));
@@ -32340,6 +32424,7 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   record_descriptor serial_undo;
   const RECDES *serial_undo_p = NULL;
   RECDES *client_recdes_p = context->recdes_p;
+  bool do_supplemental_log = false;
 
   /*
    * Check input
@@ -32348,6 +32433,8 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   assert (context->type == HEAP_OPERATION_UPDATE);
   assert (!OID_ISNULL (&context->oid));
   assert (!OID_ISNULL (&context->class_oid));
+
+  logtb_mark_auth_modified (thread_p, &context->class_oid);
 
   if (context->recdes_p != NULL
       && (rc = heap_oos_validate_disk_record (thread_p, &context->class_oid, context->recdes_p)) != NO_ERROR)
@@ -32523,6 +32610,8 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
 
       context->do_supplemental_log = true;
+      /* drop what an UPDATE or DELETE that failed before its supplemental log left captured */
+      heap_oos_reset_supplemental_old_refs (thread_p);
       LSA_SET_NULL (&context->supp_undo_lsa);
       LSA_SET_NULL (&context->supp_redo_lsa);
     }
@@ -32579,13 +32668,8 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
     }
 
-  if (context->do_supplemental_log == true)
-    {
-      (void) log_append_supplemental_lsa (thread_p,
-					  thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_UPDATE :
-					  LOG_SUPPLEMENT_UPDATE, &context->class_oid, &context->supp_undo_lsa,
-					  &context->supp_redo_lsa);
-    }
+  /* the supplemental log of the update is written below, once the pages are unfixed */
+  do_supplemental_log = context->do_supplemental_log;
 
 exit:
 
@@ -32604,6 +32688,25 @@ exit:
 
   /* unfix pages */
   heap_unfix_watchers (thread_p, context);
+
+  if (do_supplemental_log)
+    {
+      /* Copying an OOS value reads all of it, so it is done without the row's pages fixed. The row stays locked and
+       * the chains it drops are reclaimed only after the transaction ends, and these records only have to come before
+       * the supplemental record of the update among the records of the transaction. */
+      rc = heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->oid, context->recdes_p, true);
+      if (rc != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	}
+      else
+	{
+	  (void) log_append_supplemental_lsa (thread_p,
+					      thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_UPDATE :
+					      LOG_SUPPLEMENT_UPDATE, &context->class_oid, &context->supp_undo_lsa,
+					      &context->supp_redo_lsa);
+	}
+    }
 
   context->recdes_p = client_recdes_p;
   serial_row_write_end (thread_p, &serial_write);
