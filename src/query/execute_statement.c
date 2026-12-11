@@ -164,7 +164,7 @@ static int do_create_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INF
 static int do_drop_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info);
 static int append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST * att_names,
 				   PT_NODE ** dropped_columns);
-static int drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns);
+static int drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_NODE ** dropped_columns);
 static int do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static int do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
@@ -3474,6 +3474,15 @@ do_drop_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   serial_object = do_get_serial_obj_id (&serial_obj_id, serial_class, name);
   if (serial_object == NULL)
     {
+      error = er_errid ();
+      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
+	  || error == ER_INTERRUPTED)
+	{
+	  /* the lookup failed; it does not tell the serial is missing */
+	  goto end;
+	}
+      error = NO_ERROR;
+
       if (statement->info.serial.if_exists)
 	{
 	  return NO_ERROR;
@@ -17810,9 +17819,18 @@ do_reserve_classinfo (PARSER_CONTEXT * parser, PT_NODE * statement, RESERVED_CLA
 	  class_obj = db_find_class (classname);
 	  if (class_obj == NULL)
 	    {
+	      error = er_errid ();
+	      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
+		  || error == ER_INTERRUPTED)
+		{
+		  /* the lookup failed; it does not tell the class is missing */
+		  goto error_exit;
+		}
+
 	      if (statement->info.drop.if_exists)
 		{
 		  er_clear ();
+		  error = NO_ERROR;
 		  continue;
 		}
 
@@ -19349,6 +19367,129 @@ exit:
 }
 
 /*
+ * merge_at_server () - Build the plan of a MERGE into a remote table and run it once, without
+ *   the XASL cache.
+ *   return: the number of affected rows, or an error code
+ *   parser(in): Parser context
+ *   statement(in): Parse tree of a MERGE statement into a remote table
+ *   parser_error_reported(out): true when the error is a parser error this function reported
+ *
+ * Note: a MERGE into a remote table always runs at the server, where its plan does the work on
+ *   the remote. It has no local class for the client side MERGE to work on. do_prepare_merge ()
+ *   caches the plan. This function runs it when the plan is not cached, as when the XASL cache is
+ *   off or the statement cannot be prepared (a long string literal). update_at_server () does the
+ *   same for an UPDATE.
+ */
+static int
+merge_at_server (PARSER_CONTEXT * parser, PT_NODE * statement, bool * parser_error_reported)
+{
+  int error = NO_ERROR;
+  INT64 count = 0;
+  int au_save;
+  XASL_NODE *xasl;
+  PT_NODE *non_nulls_upd = NULL, *non_nulls_ins = NULL;
+  QUERY_ID query_id_self = parser->query_id;
+  QFILE_LIST_ID *list_id = NULL;
+  QUERY_FLAG query_flag = DEFAULT_EXEC_MODE;
+  XASL_STREAM stream;
+  bool save_skip_auto_parameterize, save_generating_merge_xasl;
+
+  assert (parser->query_id == NULL_QUERY_ID);
+
+  *parser_error_reported = false;
+  init_xasl_stream (&stream);
+
+  /* mark the beginning of another level of xasl packing */
+  pt_enter_packing_buf ();
+
+  /* the flags do_prepare_merge () plans the MERGE with, so the plan is the same as a cached one */
+  save_skip_auto_parameterize = parser->flag.is_skip_auto_parameterize;
+  save_generating_merge_xasl = parser->flag.is_generating_merge_xasl;
+  parser->flag.is_skip_auto_parameterize = 1;
+  parser->flag.is_generating_merge_xasl = 1;
+  xasl = pt_to_merge_xasl (parser, statement, &non_nulls_upd, &non_nulls_ins, NULL);
+  parser->flag.is_skip_auto_parameterize = save_skip_auto_parameterize;
+  parser->flag.is_generating_merge_xasl = save_generating_merge_xasl;
+  if (xasl != NULL)
+    {
+      error = xts_map_xasl_to_stream (xasl, &stream);
+      if (error != NO_ERROR)
+	{
+	  PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	}
+
+      /* clear constant values, as do_prepare_merge () does */
+      if (xasl->proc.merge.update_xasl)
+	{
+	  int i;
+	  UPDATE_PROC_NODE *update = &xasl->proc.merge.update_xasl->proc.update;
+
+	  for (i = update->num_assigns - 1; i >= 0; i--)
+	    {
+	      if (update->assigns[i].constant)
+		{
+		  pr_clear_value (update->assigns[i].constant);
+		}
+	    }
+	}
+    }
+  else
+    {
+      /* a remote MERGE's plan reports most of its failures to the parser only */
+      error = er_errid ();
+      if (error == NO_ERROR && pt_has_error (parser))
+	{
+	  pt_report_to_ersys_with_statement (parser, PT_SEMANTIC, statement);
+	  error = er_errid ();
+	  *parser_error_reported = true;
+	}
+      ASSERT_ERROR_AND_SET (error);
+    }
+
+  if (error == NO_ERROR)
+    {
+      if (parser->flag.is_auto_commit)
+	{
+	  query_flag |= TRAN_AUTO_COMMIT;
+	}
+
+      AU_SAVE_AND_ENABLE (au_save);	/* this insures authorization checking for method */
+      error =
+	prepare_and_execute_query (stream.buffer, stream.buffer_size, &parser->query_id,
+				   parser->host_var_count + parser->auto_param_count, parser->host_variables,
+				   &list_id, query_flag);
+      AU_RESTORE (au_save);
+    }
+
+  /* free 'stream' that is allocated inside of xts_map_xasl_to_stream() */
+  if (stream.buffer)
+    {
+      free_and_init (stream.buffer);
+    }
+
+  if (list_id)
+    {
+      count = list_id->tuple_cnt;
+      cursor_free_self_list_id (list_id);
+    }
+  pt_end_query (parser, query_id_self);
+
+  /* mark the end of another level of xasl packing */
+  pt_exit_packing_buf ();
+
+  if (non_nulls_upd)
+    {
+      parser_free_tree (parser, non_nulls_upd);
+    }
+  if (non_nulls_ins)
+    {
+      parser_free_tree (parser, non_nulls_ins);
+    }
+
+  return (error < NO_ERROR) ? error : count;
+}
+
+/*
  * do_merge () - MERGE statement
  *   return:
  *   parser(in):
@@ -19379,6 +19520,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   int au_save = 0;
   int outer_au_save = 0;
   bool insert_only = false;
+  bool parser_error_reported = false;
   PT_NODE *copy_assigns, *save_assigns;
   sp_frame_guard merge_frame (statement->flag.has_sp_call, parser, statement);
 
@@ -19410,6 +19552,20 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   spec = statement->info.merge.into;
+  if (spec->info.spec.remote_server_name)
+    {
+      /* There is no local class to merge into. The remote MERGE runs at the server, as with a
+       * cached plan. A parser error it reports is in the parser already. Recording it below would
+       * show it twice. */
+      result = merge_at_server (parser, statement, &parser_error_reported);
+      if (result < NO_ERROR)
+	{
+	  err = result;
+	  result = 0;
+	}
+      goto exit;
+    }
+
   flat = spec->info.spec.flat_entity_list;
   if (flat == NULL)
     {
@@ -19736,7 +19892,7 @@ exit:
       parser_free_tree (parser, ins_select_stmt);
     }
 
-  if ((err < NO_ERROR) && er_errid () != NO_ERROR)
+  if ((err < NO_ERROR) && er_errid () != NO_ERROR && !parser_error_reported)
     {
       pt_record_error (parser, parser->statement_number, statement->line_number, statement->column_number, er_msg (),
 		       NULL);
@@ -21827,17 +21983,16 @@ append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST 
  * drop_labels_in_class () - drop the label of every attribute of a class for a DROP ... IN TABLE or IN SCHEMA
  *   return: error code
  *   parser(in): where the nodes of dropped_columns are allocated
- *   class_mop(in): the class
  *   class_(in): the class structure
  *   dropped_columns(in/out): with HA, the PT_DOT_ (table.column) of each attribute whose label is dropped is added
  */
 static int
-drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns)
+drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_NODE ** dropped_columns)
 {
   DB_NAMELIST *dropped = NULL;
   int error;
 
-  error = sensitivity_label_drop_all (class_mop, class_, HA_DISABLED ()? NULL : &dropped);
+  error = sensitivity_label_drop_all (class_, HA_DISABLED ()? NULL : &dropped);
   if (error == NO_ERROR)
     {
       error = append_dropped_columns (parser, class_, dropped, dropped_columns);
@@ -21876,7 +22031,7 @@ do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABE
 	  return error;
 	}
 
-      error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+      error = drop_labels_in_class (parser, class_, &info->dropped_columns);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -21973,7 +22128,7 @@ do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LAB
 	      continue;
 	    }
 
-	  error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+	  error = drop_labels_in_class (parser, class_, &info->dropped_columns);
 	  if (error != NO_ERROR)
 	    {
 	      goto end;

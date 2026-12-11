@@ -17212,6 +17212,12 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
         }
       row.record ().set_type (pending.type);
     }
+  /* The OOS values of every row are logged before the first row's heap record and its supplemental record, so the
+   * supplemental log of a row must not point cdc back at them (LOG_SUPPLEMENT_OOS_REF): it copies them instead. */
+  for (cubthread::entry::oos_published_ref &published : thread_p->oos_oids)
+    {
+      LSA_SET_NULL (&published.log_lsa);
+    }
 
   // Take into account the unfill factor of the heap file.
   heap_max_page_size = heap_nonheader_page_capacity () * (1.0f - prm_get_float_value (PRM_ID_HF_UNFILL_FACTOR));

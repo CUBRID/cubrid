@@ -14114,6 +14114,963 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
   return spec;
 }
 
+/* ===============================================================================================
+ * remote MERGE + local source.
+ *
+ * The statement is sent once per source row. Its USING becomes one row of bound values, one per
+ * source column it reads. Every expression is sent as text, and the remote computes it. A source
+ * column in that text stands for its placeholder. The clauses are name-resolved, so a column
+ * belongs to the spec its spec_id names.
+ *
+ * pt_check_with_info () calls two checks here, after the statement's semantic check:
+ *   - pt_dblink_merge_check_key_types () on the type-checked statement
+ *   - pt_dblink_merge_is_inscope (), the shape gate, on the copy from before type checking
+ * The walk over the ON below serves both and the source SELECT. The walk over the bound columns
+ * serves the source SELECT and the remote text.
+ * ============================================================================================= */
+
+/* The two specs of a remote MERGE with a local source */
+typedef struct pt_dblink_merge_refs PT_DBLINK_MERGE_REFS;
+struct pt_dblink_merge_refs
+{
+  UINTPTR target_id;		/* the INTO spec, in the derived dblink table shape */
+  UINTPTR source_id;		/* the USING spec */
+};
+
+/* what a node of a MERGE value is */
+typedef enum
+{
+  PT_DBLINK_LEAF_NONE,		/* neither. It is looked into, or refused. */
+  PT_DBLINK_LEAF_REMOTE,	/* a column of the remote target, sent as written */
+  PT_DBLINK_LEAF_LOCAL		/* a column of the source, bound */
+} PT_DBLINK_LEAF_KIND;
+
+/* A target column is sent as written. A source column is bound. */
+static PT_DBLINK_LEAF_KIND
+pt_dblink_merge_value_leaf (PT_NODE * node, PT_DBLINK_MERGE_REFS * refs)
+{
+  if (node->node_type != PT_NAME || node->info.name.meta_class != PT_NORMAL)
+    {
+      return PT_DBLINK_LEAF_NONE;
+    }
+
+  if (node->info.name.spec_id == refs->target_id)
+    {
+      return PT_DBLINK_LEAF_REMOTE;
+    }
+  if (node->info.name.spec_id == refs->source_id)
+    {
+      return PT_DBLINK_LEAF_LOCAL;
+    }
+
+  return PT_DBLINK_LEAF_NONE;
+}
+
+/* Is term an ON key? A key is "target column = source column", in either order. Returns the source
+ * column, or NULL when term is not a key. *target_col, when asked for, gets the target side. The
+ * source side must be a bare column. The sink checks key values for duplicates before sending, and
+ * reads each value from one USING column. */
+static PT_NODE *
+pt_dblink_merge_on_key (PT_NODE * term, PT_DBLINK_MERGE_REFS * refs, PT_NODE ** target_col)
+{
+  PT_NODE *col, *val;
+  int i;
+
+  if (target_col != NULL)
+    {
+      *target_col = NULL;
+    }
+
+  if (term->node_type != PT_EXPR || term->info.expr.op != PT_EQ)
+    {
+      return NULL;
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      col = (i == 0) ? term->info.expr.arg1 : term->info.expr.arg2;
+      val = (i == 0) ? term->info.expr.arg2 : term->info.expr.arg1;
+      if (col == NULL || val == NULL)
+	{
+	  continue;
+	}
+
+      if (pt_dblink_merge_value_leaf (col, refs) == PT_DBLINK_LEAF_REMOTE
+	  && pt_dblink_merge_value_leaf (val, refs) == PT_DBLINK_LEAF_LOCAL)
+	{
+	  if (target_col != NULL)
+	    {
+	      *target_col = col;
+	    }
+	  return val;
+	}
+    }
+
+  return NULL;
+}
+
+/* Called once per AND-ed term of the ON. A key comes with its two columns. Any other term comes
+ * with NULLs. Returning false stops the walk. */
+typedef bool (*PT_DBLINK_MERGE_TERM_FN) (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * target_col,
+					 PT_NODE * source_col, void *arg);
+
+/* The one walk over the ON's terms, in the order written. Every pass over the ON goes through it,
+ * so they all meet the keys in the same order. That order is the order the keys are bound in. */
+static bool
+pt_dblink_merge_walk_on (PARSER_CONTEXT * parser, PT_NODE * cond, PT_DBLINK_MERGE_REFS * refs,
+			 PT_DBLINK_MERGE_TERM_FN fn, void *arg)
+{
+  PT_NODE *target_col = NULL, *source_col;
+
+  for (; cond != NULL; cond = cond->next)
+    {
+      if (cond->node_type == PT_EXPR && cond->info.expr.op == PT_AND)
+	{
+	  /* arg1/arg2 head no lists of their own. So this walks only the two sides. */
+	  if (!pt_dblink_merge_walk_on (parser, cond->info.expr.arg1, refs, fn, arg)
+	      || !pt_dblink_merge_walk_on (parser, cond->info.expr.arg2, refs, fn, arg))
+	    {
+	      return false;
+	    }
+	  continue;
+	}
+
+      source_col = pt_dblink_merge_on_key (cond, refs, &target_col);
+      if (!fn (parser, cond, target_col, source_col, arg))
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/* the specs of merge, for the walks below */
+static void
+pt_dblink_merge_init_refs (PT_NODE * merge, PT_DBLINK_MERGE_REFS * refs)
+{
+  refs->target_id = merge->info.merge.into->info.spec.id;
+  refs->source_id = merge->info.merge.using_clause->info.spec.id;
+}
+
+/* The source columns a statement binds, in the order of its one-row USING. Each occurrence of a
+ * source column is one bound value. Everything else is sent as written. A value is sent only when
+ * it is columns, literals and + - * / over them. So only an expression's operands are looked
+ * into. */
+typedef struct pt_dblink_merge_binds PT_DBLINK_MERGE_BINDS;
+struct pt_dblink_merge_binds
+{
+  PT_DBLINK_MERGE_REFS refs;
+  PT_DBLINK_MERGE_BIND_FN fn;
+  void *arg;
+  int count;
+};
+
+/* expr alone, not the list it heads */
+static void
+pt_dblink_merge_bind_expr (PARSER_CONTEXT * parser, PT_NODE * expr, bool is_key, PT_DBLINK_MERGE_BINDS * binds)
+{
+  if (expr == NULL)
+    {
+      return;
+    }
+
+  switch (pt_dblink_merge_value_leaf (expr, &binds->refs))
+    {
+    case PT_DBLINK_LEAF_LOCAL:
+      binds->fn (parser, expr, is_key, binds->arg);
+      binds->count++;
+      return;
+    case PT_DBLINK_LEAF_REMOTE:
+      return;
+    default:
+      break;
+    }
+
+  if (expr->node_type == PT_EXPR)
+    {
+      pt_dblink_merge_bind_expr (parser, expr->info.expr.arg1, is_key, binds);
+      pt_dblink_merge_bind_expr (parser, expr->info.expr.arg2, is_key, binds);
+    }
+}
+
+/* the same over a list, a VALUES row */
+static void
+pt_dblink_merge_bind_list (PARSER_CONTEXT * parser, PT_NODE * list, PT_DBLINK_MERGE_BINDS * binds)
+{
+  for (; list != NULL; list = list->next)
+    {
+      pt_dblink_merge_bind_expr (parser, list, false, binds);
+    }
+}
+
+/* A pt_dblink_merge_walk_on callback. The source column of a key is bound as a key. The gate lets
+ * no other term into the ON. */
+static bool
+pt_dblink_merge_bind_on_term (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * target_col, PT_NODE * source_col,
+			      void *arg)
+{
+  if (source_col != NULL)
+    {
+      pt_dblink_merge_bind_expr (parser, source_col, true, (PT_DBLINK_MERGE_BINDS *) arg);
+    }
+  return true;
+}
+
+/*
+ * pt_dblink_merge_walk_binds () - Call fn once per source column a remote MERGE with a local source
+ *   binds. The order is that of the one-row USING's columns: ON, SET and VALUES. The gate refuses
+ *   a WHERE and a DELETE in the clauses. The source SELECT is laid out from this walk over the
+ *   statement's copy from before type checking. XASL generation lays out the remote text from the
+ *   same copy and checks that the two report as many columns and keys.
+ *   return: the number of values
+ *   parser(in): parser context
+ *   merge(in): a name-resolved PT_MERGE whose target is in the derived dblink table shape
+ *   fn(in): called with each source column and whether it is the source side of an ON key
+ *   arg(in): passed to fn
+ *
+ * Note: A source column is reported as an ON key's source side, or under arg1 and arg2 of the
+ *   expressions in the other clauses. One in an ON term that is not a key, under arg3, or in a
+ *   function or a subquery is not reported. The caller refuses those shapes before it walks.
+ */
+int
+pt_dblink_merge_walk_binds (PARSER_CONTEXT * parser, PT_NODE * merge, PT_DBLINK_MERGE_BIND_FN fn, void *arg)
+{
+  PT_MERGE_INFO *info = &merge->info.merge;
+  PT_DBLINK_MERGE_BINDS binds;
+  PT_NODE *assign;
+
+  memset (&binds, 0, sizeof (binds));
+  pt_dblink_merge_init_refs (merge, &binds.refs);
+  binds.fn = fn;
+  binds.arg = arg;
+
+  pt_dblink_merge_walk_on (parser, info->search_cond, &binds.refs, pt_dblink_merge_bind_on_term, &binds);
+
+  for (assign = info->update.assignment; assign != NULL; assign = assign->next)
+    {
+      /* the LHS is a target column, sent as written */
+      pt_dblink_merge_bind_expr (parser, assign->info.expr.arg2, false, &binds);
+    }
+
+  if (info->insert.value_clauses != NULL)
+    {
+      pt_dblink_merge_bind_list (parser, info->insert.value_clauses->info.node_list.list, &binds);
+    }
+
+  return binds.count;
+}
+
+/* what pt_dblink_merge_check_key_types carries over the walk */
+typedef struct pt_dblink_merge_key_type_check PT_DBLINK_MERGE_KEY_TYPE_CHECK;
+struct pt_dblink_merge_key_type_check
+{
+  PT_DBLINK_MERGE_REFS refs;
+};
+
+/* node without the CAST type checking wrapped it in */
+static PT_NODE *
+pt_dblink_merge_unwrap_cast (PT_NODE * node)
+{
+  if (node != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_CAST
+      && PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_CAST_WRAP))
+    {
+      return node->info.expr.arg1;
+    }
+  return node;
+}
+
+/* Do the two columns of a key have one type? The scale of a NUMERIC is part of its type. A length
+ * or a precision is not, as a value that does not fit fails at the remote. A source column with
+ * no type yet, as one that selects a host variable, has no type the target column has. */
+static bool
+pt_dblink_merge_key_is_one_type (PT_NODE * target_col, PT_NODE * source_col)
+{
+  if (target_col->type_enum != source_col->type_enum)
+    {
+      return false;
+    }
+  if (target_col->type_enum == PT_TYPE_NUMERIC)
+    {
+      return target_col->data_type != NULL && source_col->data_type != NULL
+	&& (target_col->data_type->info.data_type.dec_precision == source_col->data_type->info.data_type.dec_precision);
+    }
+  return true;
+}
+
+/* the message for a key whose two columns do not have one type */
+#define PT_DBLINK_MERGE_KEY_TYPE_MSG \
+  "dblink: remote MERGE with a local source needs each ON key's source column to have the type of its target " \
+  "column; cast the source column to the target column's type in the USING; %s = %s"
+
+/* the message for a key of a type DBLink does not read. Nothing tells how to bind the source column
+ * for the remote to match the key as it would here. */
+#define PT_DBLINK_MERGE_KEY_UNREADABLE_MSG \
+  "dblink: remote MERGE with a local source supports only ON keys of a type DBLink can read; %s = %s"
+
+/* A pt_dblink_merge_walk_on callback. It stops at the first key the sink cannot take. */
+static bool
+pt_dblink_merge_check_key_type (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * target_col,
+				PT_NODE * source_col, void *arg)
+{
+  PT_DBLINK_MERGE_KEY_TYPE_CHECK *check = (PT_DBLINK_MERGE_KEY_TYPE_CHECK *) arg;
+  PT_NODE *arg1, *arg2, *target_arg, *source_arg;
+  PT_DBLINK_LEAF_KIND leaf1, leaf2;
+
+  if (source_col != NULL)
+    {
+      if (pt_dblink_type_is_unreadable (target_col->type_enum) || pt_dblink_type_is_unreadable (source_col->type_enum))
+	{
+	  PT_ERRORf2 (parser, term, PT_DBLINK_MERGE_KEY_UNREADABLE_MSG, pt_short_print (parser, target_col),
+		      pt_short_print (parser, source_col));
+	  return false;
+	}
+      if (target_col->type_enum == PT_TYPE_NULL)
+	{
+	  /* a remote type DBLink does not map, NCHAR for one. How the remote compares it is
+	   * unknown. */
+	  PT_ERRORf2 (parser, term,
+		      "dblink: remote MERGE with a local source does not support the type of the ON key's target "
+		      "column; %s = %s", pt_short_print (parser, target_col), pt_short_print (parser, source_col));
+	  return false;
+	}
+      if (!pt_dblink_merge_key_is_one_type (target_col, source_col))
+	{
+	  PT_ERRORf2 (parser, term, PT_DBLINK_MERGE_KEY_TYPE_MSG, pt_short_print (parser, target_col),
+		      pt_short_print (parser, source_col));
+	  return false;
+	}
+      return true;
+    }
+
+  if (term->node_type != PT_EXPR || term->info.expr.op != PT_EQ)
+    {
+      return true;
+    }
+
+  arg1 = pt_dblink_merge_unwrap_cast (term->info.expr.arg1);
+  arg2 = pt_dblink_merge_unwrap_cast (term->info.expr.arg2);
+  if (arg1 == term->info.expr.arg1 && arg2 == term->info.expr.arg2)
+    {
+      return true;
+    }
+
+  leaf1 = (arg1 != NULL) ? pt_dblink_merge_value_leaf (arg1, &check->refs) : PT_DBLINK_LEAF_NONE;
+  leaf2 = (arg2 != NULL) ? pt_dblink_merge_value_leaf (arg2, &check->refs) : PT_DBLINK_LEAF_NONE;
+  if ((leaf1 == PT_DBLINK_LEAF_REMOTE && leaf2 == PT_DBLINK_LEAF_LOCAL)
+      || (leaf1 == PT_DBLINK_LEAF_LOCAL && leaf2 == PT_DBLINK_LEAF_REMOTE))
+    {
+      /* a key type checking wrapped in a CAST. Its two columns differ in type, or are two strings
+       * of different collations. The target column is printed first, as for any other key. */
+      target_arg = (leaf1 == PT_DBLINK_LEAF_REMOTE) ? arg1 : arg2;
+      source_arg = (leaf1 == PT_DBLINK_LEAF_REMOTE) ? arg2 : arg1;
+      if (pt_dblink_type_is_unreadable (target_arg->type_enum) || pt_dblink_type_is_unreadable (source_arg->type_enum))
+	{
+	  /* two ENUM columns, as the target's has no element domain here, or a column of another type
+	   * DBLink does not read against one of a different type */
+	  PT_ERRORf2 (parser, term, PT_DBLINK_MERGE_KEY_UNREADABLE_MSG, pt_short_print (parser, target_arg),
+		      pt_short_print (parser, source_arg));
+	  return false;
+	}
+      PT_ERRORf2 (parser, term, PT_DBLINK_MERGE_KEY_TYPE_MSG, pt_short_print (parser, target_arg),
+		  pt_short_print (parser, source_arg));
+      return false;
+    }
+
+  return true;
+}
+
+/*
+ * pt_dblink_merge_check_key_types () - Reject an ON key of a remote MERGE with a local source
+ *   whose two columns do not have one type. A source row's key has to be the same value in three
+ *   places. The sink looks for duplicate keys in the source column's type. The remote matches a
+ *   key in the target column's type. An INSERT stores it in the target column's type. '1' and '01'
+ *   are two strings but one INTEGER, so they could update one target row twice. 1.2345 is stored
+ *   as 1.23 in a NUMERIC(5,2), where a later source row with 1.23 would update it. A key whose
+ *   target column has a type DBLink does not map is rejected too.
+ *   So is a key of a type DBLink does not read (BLOB, CLOB, ENUM, the set types) on either side.
+ *   return: NO_ERROR, or ER_FAILED with the parser error set
+ *   parser(in): parser context
+ *   merge(in): a type-checked PT_MERGE whose target is in the derived dblink table shape
+ */
+int
+pt_dblink_merge_check_key_types (PARSER_CONTEXT * parser, PT_NODE * merge)
+{
+  PT_DBLINK_MERGE_KEY_TYPE_CHECK check;
+
+  pt_dblink_merge_init_refs (merge, &check.refs);
+
+  if (!pt_dblink_merge_walk_on (parser, merge->info.merge.search_cond, &check.refs, pt_dblink_merge_check_key_type,
+				&check))
+    {
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+/* The shape gate. A value may only be columns of either side, literals and + - * / over them
+ * (pt_dblink_merge_value_is_sendable). Anything else is computed in the USING subquery. */
+
+/* Can a MERGE value be sent? It is text the remote computes, a source column in it standing for
+ * its placeholder. The text is a literal, a column of either side, or + - * / (and unary -) over
+ * those. A host variable would print as "?" with no bind, and a function call is text nothing
+ * checks, so both are refused. "||" is refused too. CUBRID and Oracle concatenate with it, and
+ * MySQL reads it as OR unless PIPES_AS_CONCAT is set. */
+static bool
+pt_dblink_merge_value_is_sendable (PT_NODE * expr, PT_DBLINK_MERGE_REFS * refs)
+{
+  if (expr == NULL)
+    {
+      return false;
+    }
+
+  if (pt_dblink_merge_value_leaf (expr, refs) != PT_DBLINK_LEAF_NONE)
+    {
+      return true;
+    }
+
+  switch (expr->node_type)
+    {
+    case PT_VALUE:
+      return true;
+
+    case PT_EXPR:
+      switch (expr->info.expr.op)
+	{
+	case PT_PLUS:
+	case PT_MINUS:
+	case PT_TIMES:
+	case PT_DIVIDE:
+	case PT_UNARY_MINUS:
+	  break;
+	default:
+	  return false;
+	}
+
+      return expr->info.expr.arg3 == NULL && pt_dblink_merge_value_is_sendable (expr->info.expr.arg1, refs)
+	&& (expr->info.expr.arg2 == NULL || pt_dblink_merge_value_is_sendable (expr->info.expr.arg2, refs));
+
+    default:
+      return false;
+    }
+}
+
+/* Why the gate turns a remote MERGE away. Each check returns the first reason it meets, and each
+ * reason has one message (pt_dblink_merge_reject_msg). A check also sets *at to the node the reason
+ * is found at, so the error points into the statement. */
+typedef enum
+{
+  PT_DBLINK_MERGE_ADMIT = 0,
+  PT_DBLINK_MERGE_REJECT_COLUMN,	/* a column of neither side, a subquery or DEFAULT */
+  PT_DBLINK_MERGE_REJECT_SOURCE_NAME,	/* a source column read without the source's name */
+  PT_DBLINK_MERGE_REJECT_ON,	/* an ON term not a key, or no key */
+  PT_DBLINK_MERGE_REJECT_WHERE,	/* a WHERE or a DELETE in a WHEN clause */
+  PT_DBLINK_MERGE_REJECT_SHAPE,	/* a value the remote statement cannot carry */
+  PT_DBLINK_MERGE_REJECT_LITERAL,	/* a literal with a charset introducer or a COLLATE modifier */
+  PT_DBLINK_MERGE_REJECT_SET_KEY,	/* SET writes an ON key column */
+  PT_DBLINK_MERGE_REJECT_INSERT_KEY	/* INSERT writes an ON key column not from its source */
+} PT_DBLINK_MERGE_VERDICT;
+
+static const char *
+pt_dblink_merge_reject_msg (PT_DBLINK_MERGE_VERDICT verdict)
+{
+  switch (verdict)
+    {
+    case PT_DBLINK_MERGE_REJECT_COLUMN:
+      return "dblink: remote MERGE with a local source supports only columns of the target and the source; "
+	"a subquery or DEFAULT is not supported";
+    case PT_DBLINK_MERGE_REJECT_SOURCE_NAME:
+      return "dblink: remote MERGE with a local source needs each source column qualified with the source's "
+	"name; an unqualified name could be an invisible column of the target, which is known here only when the "
+	"statement names it as the target's";
+    case PT_DBLINK_MERGE_REJECT_ON:
+      return "dblink: remote MERGE with a local source supports only an ON that equates target columns with "
+	"source columns, joined by AND; compute a key in the USING subquery";
+    case PT_DBLINK_MERGE_REJECT_WHERE:
+      return "dblink: remote MERGE with a local source does not support a WHERE or a DELETE in its WHEN clauses";
+    case PT_DBLINK_MERGE_REJECT_LITERAL:
+      return "dblink: remote MERGE with a local source supports only literals with no charset introducer and "
+	"no COLLATE modifier";
+    case PT_DBLINK_MERGE_REJECT_SET_KEY:
+      return "dblink: remote MERGE with a local source supports only a SET that leaves the ON key columns "
+	"unchanged; a row whose key changes could be matched by a later source row";
+    case PT_DBLINK_MERGE_REJECT_INSERT_KEY:
+      return "dblink: remote MERGE with a local source needs its INSERT to name every ON key's target column "
+	"and write it with that key's source column as is; a row inserted under another key could be matched "
+	"by a later source row";
+    case PT_DBLINK_MERGE_REJECT_SHAPE:
+    default:
+      return "dblink: remote MERGE with a local source supports only values that are columns, literals and "
+	"+ - * / over them; compute anything else in the USING subquery";
+    }
+}
+
+/* what an expression reads, for the gate */
+typedef struct pt_dblink_merge_reads PT_DBLINK_MERGE_READS;
+struct pt_dblink_merge_reads
+{
+  PT_DBLINK_MERGE_REFS refs;
+  bool unqualified_source;	/* it reads a source column without the source's name */
+  bool unsupported;		/* a column of neither side, a subquery or DEFAULT */
+  PT_NODE *found_at;		/* the first node that set either of the two */
+};
+
+static void
+pt_dblink_merge_reads_found_at (PT_DBLINK_MERGE_READS * reads, PT_NODE * node)
+{
+  if (reads->found_at == NULL)
+    {
+      reads->found_at = node;
+    }
+}
+
+static PT_NODE *
+pt_dblink_merge_reads_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_DBLINK_MERGE_READS *reads = (PT_DBLINK_MERGE_READS *) arg;
+
+  /* The walker shares one continue_walk across an expression's arguments. It restores the saved
+   * value only after the whole subtree. So a PT_LIST_WALK set on arg1 would still hold when arg2 is
+   * visited, and arg2's subtree would go unread. */
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (PT_IS_QUERY (node))
+    {
+      reads->unsupported = true;
+      pt_dblink_merge_reads_found_at (reads, node);
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_NAME:
+      switch (pt_dblink_merge_value_leaf (node, &reads->refs))
+	{
+	case PT_DBLINK_LEAF_REMOTE:
+	  /* a target column, sent as written */
+	  break;
+	case PT_DBLINK_LEAF_LOCAL:
+	  if (!PT_NAME_INFO_IS_FLAGED (node, PT_NAME_INFO_DOT_NAME))
+	    {
+	      reads->unqualified_source = true;
+	      pt_dblink_merge_reads_found_at (reads, node);
+	    }
+	  break;
+	default:
+	  reads->unsupported = true;
+	  pt_dblink_merge_reads_found_at (reads, node);
+	  break;
+	}
+      break;
+
+    case PT_DATA_TYPE:
+      /* a type, read by no value. The class name of an object type is a name of neither side. */
+      *continue_walk = PT_LIST_WALK;
+      break;
+
+    case PT_EXPR:
+      if (node->info.expr.op == PT_DEFAULTF)
+	{
+	  /* the target's default, which this side does not know */
+	  reads->unsupported = true;
+	  pt_dblink_merge_reads_found_at (reads, node);
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  return node;
+}
+
+/* What expr reads. It is expr alone, not the list it heads. */
+static void
+pt_dblink_merge_scan (PARSER_CONTEXT * parser, PT_NODE * expr, PT_DBLINK_MERGE_READS * reads)
+{
+  int walk = PT_CONTINUE_WALK;
+
+  reads->unqualified_source = reads->unsupported = false;
+  reads->found_at = NULL;
+
+  pt_dblink_merge_reads_pre (parser, expr, reads, &walk);
+  if (walk == PT_CONTINUE_WALK)
+    {
+      parser_walk_leaves (parser, expr, pt_dblink_merge_reads_pre, reads, NULL, NULL);
+    }
+}
+
+/* Can expr stand in the remote statement as a value? Unlike UPDATE, a source column may sit inside
+ * an expression (T.v + L.x). The operator stays in the text and only the column is bound. So
+ * nothing is dropped. */
+static PT_DBLINK_MERGE_VERDICT
+pt_dblink_merge_check_value (PARSER_CONTEXT * parser, PT_NODE * expr, PT_DBLINK_MERGE_READS * reads, PT_NODE ** at)
+{
+  if (expr == NULL)
+    {
+      return PT_DBLINK_MERGE_REJECT_SHAPE;
+    }
+
+  /* A column the gate cannot place has its own reason, apart from a shape */
+  pt_dblink_merge_scan (parser, expr, reads);
+  if (reads->unsupported)
+    {
+      *at = reads->found_at;
+      return PT_DBLINK_MERGE_REJECT_COLUMN;
+    }
+
+  /* The target is known by its visible columns and the invisible ones the statement names as
+   * the target's. An unqualified name that another invisible column would take resolves to the
+   * source here instead. */
+  if (reads->unqualified_source)
+    {
+      *at = reads->found_at;
+      return PT_DBLINK_MERGE_REJECT_SOURCE_NAME;
+    }
+
+  if (!pt_dblink_merge_value_is_sendable (expr, &reads->refs))
+    {
+      *at = expr;
+      return PT_DBLINK_MERGE_REJECT_SHAPE;
+    }
+
+  /* Such a literal goes out as written, and the remote need not read it alike */
+  if (pt_dblink_dml_has_marked_literal (expr))
+    {
+      *at = expr;
+      return PT_DBLINK_MERGE_REJECT_LITERAL;
+    }
+
+  return PT_DBLINK_MERGE_ADMIT;
+}
+
+/* what pt_dblink_merge_check_on carries over pt_dblink_merge_walk_on */
+typedef struct pt_dblink_merge_on_check PT_DBLINK_MERGE_ON_CHECK;
+struct pt_dblink_merge_on_check
+{
+  int num_keys;
+  PT_DBLINK_MERGE_VERDICT verdict;
+  PT_NODE *at;
+};
+
+/* A pt_dblink_merge_walk_on callback. A term must be a key. */
+static bool
+pt_dblink_merge_check_on_term (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * target_col, PT_NODE * source_col,
+			       void *arg)
+{
+  PT_DBLINK_MERGE_ON_CHECK *check = (PT_DBLINK_MERGE_ON_CHECK *) arg;
+
+  if (source_col == NULL)
+    {
+      check->verdict = PT_DBLINK_MERGE_REJECT_ON;
+      check->at = term;
+      return false;
+    }
+  if (!PT_NAME_INFO_IS_FLAGED (source_col, PT_NAME_INFO_DOT_NAME))
+    {
+      check->verdict = PT_DBLINK_MERGE_REJECT_SOURCE_NAME;
+      check->at = source_col;
+      return false;
+    }
+  check->num_keys++;
+  return true;
+}
+
+/* Every AND-ed term of the ON is a key (pt_dblink_merge_on_key), and there is a key */
+static PT_DBLINK_MERGE_VERDICT
+pt_dblink_merge_check_on (PARSER_CONTEXT * parser, PT_NODE * cond, PT_DBLINK_MERGE_REFS * refs, PT_NODE ** at)
+{
+  PT_DBLINK_MERGE_ON_CHECK check;
+
+  memset (&check, 0, sizeof (check));
+
+  if (!pt_dblink_merge_walk_on (parser, cond, refs, pt_dblink_merge_check_on_term, &check))
+    {
+      if (check.at != NULL)
+	{
+	  *at = check.at;
+	}
+      return check.verdict;
+    }
+
+  if (check.num_keys == 0)
+    {
+      if (cond != NULL)
+	{
+	  *at = cond;
+	}
+      return PT_DBLINK_MERGE_REJECT_ON;
+    }
+
+  return PT_DBLINK_MERGE_ADMIT;
+}
+
+/* Every SET assignment writes one target column with a value pt_dblink_merge_check_value admits.
+ * The list is walked directly. pt_get_next_assignment () reads any LHS that is not a PT_NAME as a
+ * multi-column one. */
+static PT_DBLINK_MERGE_VERDICT
+pt_dblink_merge_check_set (PARSER_CONTEXT * parser, PT_NODE * assignments, PT_DBLINK_MERGE_READS * reads, PT_NODE ** at)
+{
+  PT_NODE *assign, *lhs;
+  PT_DBLINK_MERGE_VERDICT verdict;
+
+  for (assign = assignments; assign != NULL; assign = assign->next)
+    {
+      if (assign->node_type != PT_EXPR || assign->info.expr.op != PT_ASSIGN || assign->info.expr.arg1 == NULL)
+	{
+	  *at = assign;
+	  return PT_DBLINK_MERGE_REJECT_SHAPE;
+	}
+
+      /* Anything but a target column is a multi-column (c1, c2) = (...) LHS. One value per
+       * placeholder cannot carry it. */
+      lhs = assign->info.expr.arg1;
+      if (pt_dblink_merge_value_leaf (lhs, &reads->refs) != PT_DBLINK_LEAF_REMOTE)
+	{
+	  *at = assign;
+	  return PT_DBLINK_MERGE_REJECT_SHAPE;
+	}
+
+      verdict = pt_dblink_merge_check_value (parser, assign->info.expr.arg2, reads, at);
+      if (verdict != PT_DBLINK_MERGE_ADMIT)
+	{
+	  return verdict;
+	}
+    }
+
+  return PT_DBLINK_MERGE_ADMIT;
+}
+
+/* Every INSERT column is a target column. Name resolution has filled in the list an INSERT
+ * omits. */
+static PT_DBLINK_MERGE_VERDICT
+pt_dblink_merge_check_attrs (PT_NODE * attrs, PT_DBLINK_MERGE_READS * reads, PT_NODE ** at)
+{
+  PT_NODE *attr;
+
+  for (attr = attrs; attr != NULL; attr = attr->next)
+    {
+      if (pt_dblink_merge_value_leaf (attr, &reads->refs) != PT_DBLINK_LEAF_REMOTE)
+	{
+	  *at = attr;
+	  return PT_DBLINK_MERGE_REJECT_SHAPE;
+	}
+    }
+
+  return PT_DBLINK_MERGE_ADMIT;
+}
+
+/* The INSERT row is one VALUES list whose values pt_dblink_merge_check_value admits */
+static PT_DBLINK_MERGE_VERDICT
+pt_dblink_merge_check_values (PARSER_CONTEXT * parser, PT_NODE * value_clauses, PT_DBLINK_MERGE_READS * reads,
+			      PT_NODE ** at)
+{
+  PT_NODE *val;
+  PT_DBLINK_MERGE_VERDICT verdict;
+
+  if (value_clauses == NULL || value_clauses->next != NULL
+      || value_clauses->info.node_list.list_type == PT_IS_DEFAULT_VALUE)
+    {
+      if (value_clauses != NULL)
+	{
+	  *at = value_clauses;
+	}
+      return PT_DBLINK_MERGE_REJECT_SHAPE;
+    }
+
+  for (val = value_clauses->info.node_list.list; val != NULL; val = val->next)
+    {
+      verdict = pt_dblink_merge_check_value (parser, val, reads, at);
+      if (verdict != PT_DBLINK_MERGE_ADMIT)
+	{
+	  return verdict;
+	}
+    }
+
+  return PT_DBLINK_MERGE_ADMIT;
+}
+
+/* what pt_dblink_merge_check_keys_kept carries over pt_dblink_merge_walk_on */
+typedef struct pt_dblink_merge_kept_check PT_DBLINK_MERGE_KEPT_CHECK;
+struct pt_dblink_merge_kept_check
+{
+  PT_MERGE_INFO *merge;
+  PT_DBLINK_MERGE_VERDICT verdict;
+  PT_NODE *at;
+};
+
+/* A pt_dblink_merge_walk_on callback. Do the clauses keep this key as the source row has it? The
+ * sink sends one MERGE per source row, so a row whose key one statement writes can be matched by
+ * a later source row. One MERGE over the whole source decides every row's match before any write.
+ * The engine does not refuse a SET of an ON column, so the gate refuses it. An INSERT must write
+ * the key's target column with the key's source column. Source keys are distinct (the sink checks
+ * before sending), so a row that keeps its key meets no later source row. */
+static bool
+pt_dblink_merge_check_key_kept (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * target_col, PT_NODE * source_col,
+				void *arg)
+{
+  PT_DBLINK_MERGE_KEPT_CHECK *check = (PT_DBLINK_MERGE_KEPT_CHECK *) arg;
+  PT_MERGE_INFO *merge = check->merge;
+  PT_NODE *assign, *attr, *val;
+  bool written;
+
+  if (source_col == NULL)
+    {
+      /* the gate rejects any other term first (pt_dblink_merge_check_on) */
+      assert (source_col != NULL);
+      return true;
+    }
+
+  /* the SET LHS and the INSERT columns are target columns (pt_dblink_merge_check_set,
+   * _check_attrs) */
+  for (assign = merge->update.assignment; assign != NULL; assign = assign->next)
+    {
+      if (pt_name_equal (parser, assign->info.expr.arg1, target_col))
+	{
+	  check->verdict = PT_DBLINK_MERGE_REJECT_SET_KEY;
+	  check->at = assign;
+	  return false;
+	}
+    }
+
+  if (merge->insert.value_clauses == NULL)
+    {
+      return true;
+    }
+
+  /* Every value written to the key's target column. A column named twice is checked at each
+   * place. */
+  written = false;
+  check->at = merge->insert.value_clauses;
+  for (attr = merge->insert.attr_list, val = merge->insert.value_clauses->info.node_list.list;
+       attr != NULL && val != NULL; attr = attr->next, val = val->next)
+    {
+      if (!pt_name_equal (parser, attr, target_col))
+	{
+	  continue;
+	}
+
+      if (!pt_name_equal (parser, val, source_col))
+	{
+	  written = false;
+	  check->at = val;
+	  break;
+	}
+      written = true;
+    }
+  if (!written)
+    {
+      check->verdict = PT_DBLINK_MERGE_REJECT_INSERT_KEY;
+      return false;
+    }
+
+  return true;
+}
+
+/* Every ON key is kept as the source row has it (pt_dblink_merge_check_key_kept) */
+static PT_DBLINK_MERGE_VERDICT
+pt_dblink_merge_check_keys_kept (PARSER_CONTEXT * parser, PT_MERGE_INFO * merge, PT_DBLINK_MERGE_REFS * refs,
+				 PT_NODE ** at)
+{
+  PT_DBLINK_MERGE_KEPT_CHECK check;
+
+  check.merge = merge;
+  check.verdict = PT_DBLINK_MERGE_ADMIT;
+  check.at = NULL;
+
+  if (!pt_dblink_merge_walk_on (parser, merge->search_cond, refs, pt_dblink_merge_check_key_kept, &check))
+    {
+      if (check.at != NULL)
+	{
+	  *at = check.at;
+	}
+      return check.verdict;
+    }
+
+  return PT_DBLINK_MERGE_ADMIT;
+}
+
+/*
+ * pt_dblink_merge_is_inscope () - Can a remote MERGE whose source is local go to the value-push
+ *   sink?
+ *   return: true when it can; otherwise a reason is raised and false returned
+ *   parser(in): parser context
+ *   merge(in): the statement's remote_stmt_as_written, name-resolved and not type-checked
+ *
+ * Note: the checks run in clause order and the first reason found is raised. It is raised on the
+ *   node the reason is found at, or on the statement when a check names none. Whether the clauses
+ *   keep the ON keys is checked last, as it needs keys and clauses of an admitted shape. The key
+ *   types are checked before the gate, on the type-checked statement
+ *   (pt_dblink_merge_check_key_types). The walk that builds the source SELECT reports only the
+ *   source columns of the shapes admitted here.
+ *
+ *   The gate reads the clauses as they are sent. Type checking folds some INSERT values it can
+ *     compute here. ROW_COUNT () becomes this session's count, for one. The folded value would pass
+ *     the gate, while the call is not a shape it admits.
+ */
+bool
+pt_dblink_merge_is_inscope (PARSER_CONTEXT * parser, PT_NODE * merge)
+{
+  PT_MERGE_INFO *info = &merge->info.merge;
+  PT_DBLINK_MERGE_READS reads;
+  PT_DBLINK_MERGE_VERDICT verdict;
+  PT_NODE *at = merge;
+
+  /* Only mq_translate () fills check_where and insert.class_where, from a view's check option and
+   * WHERE, and a remote DML skips it (db_vdb.c). So the gate and the bind walk need not look at
+   * them. */
+  assert (info->check_where == NULL && info->insert.class_where == NULL);
+
+  memset (&reads, 0, sizeof (reads));
+  pt_dblink_merge_init_refs (merge, &reads.refs);
+
+  verdict = pt_dblink_merge_check_on (parser, info->search_cond, &reads.refs, &at);
+  if (verdict == PT_DBLINK_MERGE_ADMIT
+      && (info->update.search_cond != NULL || info->update.has_delete || info->insert.search_cond != NULL))
+    {
+      verdict = PT_DBLINK_MERGE_REJECT_WHERE;
+      if (info->update.search_cond != NULL)
+	{
+	  at = info->update.search_cond;
+	}
+      else if (info->update.del_search_cond != NULL)
+	{
+	  at = info->update.del_search_cond;
+	}
+      else if (info->insert.search_cond != NULL)
+	{
+	  at = info->insert.search_cond;
+	}
+    }
+  if (verdict == PT_DBLINK_MERGE_ADMIT)
+    {
+      verdict = pt_dblink_merge_check_set (parser, info->update.assignment, &reads, &at);
+    }
+  if (verdict == PT_DBLINK_MERGE_ADMIT)
+    {
+      verdict = pt_dblink_merge_check_attrs (info->insert.attr_list, &reads, &at);
+    }
+  if (verdict == PT_DBLINK_MERGE_ADMIT && info->insert.value_clauses != NULL)
+    {
+      verdict = pt_dblink_merge_check_values (parser, info->insert.value_clauses, &reads, &at);
+    }
+  if (verdict == PT_DBLINK_MERGE_ADMIT)
+    {
+      verdict = pt_dblink_merge_check_keys_kept (parser, info, &reads.refs, &at);
+    }
+
+  if (verdict != PT_DBLINK_MERGE_ADMIT)
+    {
+      assert (at != NULL);
+      PT_ERRORf (parser, at, "%s", pt_dblink_merge_reject_msg (verdict));
+      return false;
+    }
+
+  return true;
+}
+
 static void
 pt_convert_dblink_merge_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAME_LIST * snl)
 {
@@ -14137,13 +15094,16 @@ pt_convert_dblink_merge_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_N
   if (remote_target)
     {
       parser_walk_tree (parser, source, pt_get_server_name_list, snl, NULL, NULL);
-      /* A source not refused below reads remote tables only, or no table at all, e.g. USING (SELECT 1 AS id) s.
-       * The remote server can compute either, so neither is refused here. Host variables in it are bound
-       * there as in any remote statement sent as text. */
+      /* A source that reads no local table reads remote tables only, or no table at all, e.g.
+       * USING (SELECT 1 AS id) s. The remote server can compute either, so it is sent as text.
+       * Host variables in it are bound there as in any remote statement sent as text. */
       if (snl->local_cnt > 0)
 	{
-	  /* not allowed to merge multi-server */
-	  PT_ERROR (parser, source, "dblink: multi-remote DML is not allowed");
+	  /* The source reads local tables. It is evaluated here, and each row is sent as one MERGE.
+	   * Its shapes are checked after the semantic check (pt_dblink_merge_is_inscope). A source
+	   * that also reads remote tables keeps the sink only if they are on the target's server
+	   * (pt_convert_dblink_dml_query). One that reads DBLINK () is refused there. */
+	  snl->sink_kind = DBLINK_REMOTE_SINK_MERGE_LOCAL_SRC;
 	}
     }
 
@@ -14251,7 +15211,7 @@ pt_dblink_dml_has_remote_spec (PARSER_CONTEXT * parser, PT_NODE * node)
   return found;
 }
 
-/* Walks the source subtrees of an INSERT, DELETE or UPDATE, the ones a sink reads locally. Counting
+/* Walks the source subtrees of an INSERT, DELETE, UPDATE or MERGE, the ones a sink reads locally. Counting
  * the source servers and converting the same-server remote specs both go through here, so the two
  * always look at the same trees.
  * The shape of the WHERE is judged later, after name resolution, so all of it is walked. */
@@ -14270,6 +15230,14 @@ pt_dblink_dml_walk_source (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK
       return;
     }
 
+  /* A MERGE reads its source in the USING. The shapes of its clauses are judged after name
+   * resolution (pt_dblink_merge_is_inscope). */
+  if (node->node_type == PT_MERGE)
+    {
+      parser_walk_tree (parser, node->info.merge.using_clause, pre_function, snl, NULL, NULL);
+      return;
+    }
+
   pt_dblink_dml_sink_trees (node, &cond, &assigns);
 
   if (cond != NULL)
@@ -14283,7 +15251,7 @@ pt_dblink_dml_walk_source (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK
 }
 
 /* sink-subtree remote-server count delta. It is the sub_sel_server_cnt of a remote INSERT SELECT,
- * DELETE or UPDATE. May overlap the caller's full walk. That is harmless. server_cnt is only tested
+ * DELETE, UPDATE or MERGE. May overlap the caller's full walk. That is harmless. server_cnt is only tested
  * for having changed, and local_cnt for being nonzero. distinct_cnt (tested == 1) cannot be
  * inflated, as pt_get_server_name_list skips the increment when the name is already stored. */
 static int
@@ -14295,8 +15263,8 @@ pt_dblink_dml_subq_servers (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAME
 }
 
 /* Same-server mixed sink subquery. Rewrites the embedded remote specs to dblink derived tables.
- * INSERT SELECT, DELETE and UPDATE all convert here. No runtime change is needed. The sink's aptr
- * already compiles whatever subquery it is handed. For INSERT SELECT, the mq_translate run on the
+ * INSERT SELECT, DELETE, UPDATE and MERGE all convert here. No runtime change is needed. The
+ * sink's aptr already compiles whatever subquery it is handed. For INSERT SELECT, the mq_translate run on the
  * SELECT subquery in pt_semantic_check (semantic_check.c) marks the derived queries as sub-queries,
  * so XASL generation runs them. Clears sink_kind when the source is not local-mixed. An INSERT
  * SELECT that reads one shared remote server then takes the serialized pushdown, and a cross-server
@@ -14792,7 +15760,7 @@ pt_check_sub_query_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 }
 
 /*
- * pt_setup_dblink_sink_spec () - Build PT_DBLINK_TABLE_DML sink on spec (INSERT SELECT / DELETE local-subq).
+ * pt_setup_dblink_sink_spec () - Build PT_DBLINK_TABLE_DML sink on spec (any remote DML sink).
  *   Allocates wrapper, peels owner (server->next), frees snl server nodes, re-resolves connection.
  *   On missing remote_server_name sets a parser error and returns (every caller returns right after this).
  */
@@ -14914,6 +15882,12 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
     case PT_MERGE:
       into_spec = node->info.merge.into;
       upd_spec = node->info.merge.using_clause;
+      if (snl->sink_kind == DBLINK_REMOTE_SINK_MERGE_LOCAL_SRC)
+	{
+	  /* The walk repeats the one pt_convert_dblink_merge_query () made. That is harmless, as
+	   * pt_dblink_dml_subq_servers () says. */
+	  sub_sel_server_cnt = pt_dblink_dml_subq_servers (parser, node, snl, tmp_server_cnt);
+	}
       break;
     default:
       assert (false);
@@ -14992,7 +15966,8 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
     {
       node->flag.cannot_prepare = 0;
       pt_setup_dblink_sink_spec (parser, node,
-				 (snl->sink_kind == DBLINK_REMOTE_SINK_INSERT_SELECT) ? into_spec : upd_spec, snl);
+				 (snl->sink_kind == DBLINK_REMOTE_SINK_INSERT_SELECT
+				  || snl->sink_kind == DBLINK_REMOTE_SINK_MERGE_LOCAL_SRC) ? into_spec : upd_spec, snl);
       return;
     }
 
