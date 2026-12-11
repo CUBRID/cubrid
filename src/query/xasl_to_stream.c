@@ -2957,7 +2957,7 @@ xts_save_key_val_array (const KEY_VAL_RANGE * key_val_array, int nelements)
   return offset;
 }
 
-/* CBRD-27993: -1 for no key, else the slot count, the slots and their domains */
+/* CBRD-27993: -1 for no key, else the slot count and, for a nonzero count, the offset of the saved slot values */
 static char *
 xts_process_memoize_key (char *ptr, const SQ_KEY * key)
 {
@@ -2980,10 +2980,6 @@ xts_process_memoize_key (char *ptr, const SQ_KEY * key)
       return NULL;
     }
   ptr = or_pack_int (ptr, offset);
-  for (int i = 0; i < key->n_elements; i++)
-    {
-      ptr = OR_PACK_DOMAIN_OBJECT_TO_OID (ptr, key->domains[i], 0, 0);
-    }
 
   return ptr;
 }
@@ -3004,11 +3000,6 @@ xts_process_sq_cache (char *ptr, const SQ_CACHE * sq_cache)
 	  return NULL;
 	}
       ptr = or_pack_int (ptr, offset);
-      /* CBRD-27583: the key positions' regu domains, which compare the keys (domain_key_values_equal) */
-      for (int i = 0; i < n_elements; i++)
-	{
-	  ptr = OR_PACK_DOMAIN_OBJECT_TO_OID (ptr, sq_cache->sq_key_struct->domains[i], 0, 0);
-	}
     }
   else
     {
@@ -6888,14 +6879,6 @@ xts_sizeof_xasl_node (const XASL_NODE * xasl)
 	   + OR_INT_SIZE	/* memoize key n_elements */
 	   + PTR_SIZE		/* memoize key slots */
 	   + OR_INT_SIZE);	/* parallelism */
-  for (int i = 0; xasl->sq_cache != NULL && i < xasl->sq_cache->sq_key_struct->n_elements; i++)
-    {
-      size += or_packed_domain_size (xasl->sq_cache->sq_key_struct->domains[i], 0);	/* sq_cache key domains */
-    }
-  for (int i = 0; xasl->memoize_key != NULL && i < xasl->memoize_key->n_elements; i++)
-    {
-      size += or_packed_domain_size (xasl->memoize_key->domains[i], 0);	/* memoize key domains */
-    }
 
   return size;
 }
@@ -8012,12 +7995,11 @@ xts_pack_hash_probe_keys (char *ptr, const HASH_PROBE_SPEC_TYPE * spec)
     {
       TP_DOMAIN *probe_own = NULL, *build_own = NULL, *probe_dec = NULL, *build_dec = NULL;
       const TP_DOMAIN *common = NULL;
-      bool coerce = false;
       int conv_kind[2];
       DOMAIN_COMPARE compare;
 
       (void) xts_resolve_hash_probe_key_pair (spec, i, pnode, &probe_own, &build_own, &probe_dec, &build_dec);
-      if (domain_decide_hash_join_key (probe_dec, build_dec, &coerce, &common, conv_kind, &compare) != NO_ERROR)
+      if (domain_decide_hash_join_key (probe_dec, build_dec, &common, conv_kind, &compare) != NO_ERROR)
 	{
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return NULL;
@@ -8050,12 +8032,11 @@ xts_sizeof_hash_probe_keys (const HASH_PROBE_SPEC_TYPE * spec)
     {
       TP_DOMAIN *probe_own = NULL, *build_own = NULL, *probe_dec = NULL, *build_dec = NULL;
       const TP_DOMAIN *common = NULL;
-      bool coerce = false;
       int conv_kind[2];
       DOMAIN_COMPARE compare;
 
       (void) xts_resolve_hash_probe_key_pair (spec, i, pnode, &probe_own, &build_own, &probe_dec, &build_dec);
-      if (domain_decide_hash_join_key (probe_dec, build_dec, &coerce, &common, conv_kind, &compare) != NO_ERROR)
+      if (domain_decide_hash_join_key (probe_dec, build_dec, &common, conv_kind, &compare) != NO_ERROR)
 	{
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return ER_FAILED;

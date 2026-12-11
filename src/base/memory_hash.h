@@ -27,16 +27,36 @@
 #ident "$Id$"
 
 #include "dbtype_def.h"
+#include "numeric_opfunc.h"	/* numeric_hash_int64 (), numeric_hash_magnitude () */
 #include "memory_alloc.h"
+#include "porting_inline.hpp"
 #include "thread_compat.hpp"
 
+#include <assert.h>
+#include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #define ROTL32(x,r) \
   (((x) << (r)) | ((x) >> (32 - (r))))
+#define ROTL64(x,r) \
+  (((x) << (r)) | ((x) >> (64 - (r))))
+
+/*
+ * The standard 64-bit offset basis (0xCBF29CE484222325) and prime (0x100000001B3) of the FNV-1a hash (Fowler-Noll-Vo,
+ * public domain): http://www.isthe.com/chongo/tech/comp/fnv/
+ */
+#define MHT_FNV_OFFSET_64 14695981039346656037ULL
+#define MHT_FNV_PRIME_64 1099511628211ULL
+
+/*
+ * round (2^64 / pi), an odd number: the 64-bit multiplier of FxHasher (rustc-hash 1.x). lang_hash_u64_add () uses it
+ * in a folded multiply, which XORs the high half of the 128-bit product into the low half.
+ */
+#define MHT_FX_MULTIPLIER 0x517cc1b727220a95ULL
 
 #define MHT2STR_COLL(id, str, size) \
-  (lang_get_collation (id))->mht2str ((lang_get_collation (id)), (str), (size))
+  (LANG_GET_COLLATION (id))->mht2str ((LANG_GET_COLLATION (id)), (str), (size))
 
 /* Hash Table Entry - linked list */
 typedef struct hentry HENTRY;
@@ -85,16 +105,25 @@ extern unsigned int mht_4strhash (const void *key, const unsigned int ht_size);
 extern unsigned int mht_5strhash (const void *key, const unsigned int ht_size);
 extern unsigned int mht_numhash (const void *key, const unsigned int ht_size);
 
-extern unsigned int mht_get_hash_number (const int unsigned ht_size, const DB_VALUE * val);
 extern unsigned int mht_ptrhash (const void *ptr, const unsigned int ht_size);
 extern unsigned int mht_valhash (const void *key, const unsigned int ht_size);
+extern UINT64 mht_valhash64 (const DB_VALUE * val);
+STATIC_INLINE UINT64 mht_mixhash64 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_hash_int64 (int64_t value) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_hash_numeric (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
+  __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_hash_double (double d) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE double mht_normalize_double (double d) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_combinehash64 (UINT64 hash, UINT64 value_hash) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE unsigned int mht_foldhash64_to_32 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
 extern int mht_compare_identifiers_equal (const void *key1, const void *key2);
 extern int mht_compare_strings_are_equal (const void *key1, const void *key2);
 extern int mht_compare_ints_are_equal (const void *key1, const void *key2);
 extern int mht_compare_logpageids_are_equal (const void *key1, const void *key2);
 extern int mht_compare_ptrs_are_equal (const void *key1, const void *key2);
 extern int mht_compare_dbvalues_are_equal (const void *key1, const void *key2);
-extern int mht_compare_dbvalues_are_identical (const void *key1, const void *key2);
+extern int mht_compare_strings_are_identical (const void *key1, const void *key2);
+extern int mht_compare_jsons_are_identical (const void *key1, const void *key2);
 
 extern MHT_TABLE *mht_create (const char *name, int est_size,
 			      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
@@ -102,7 +131,6 @@ extern MHT_TABLE *mht_create (const char *name, int est_size,
 extern void mht_destroy (MHT_TABLE * ht);
 extern int mht_clear (MHT_TABLE * ht, int (*rem_func) (const void *key, void *data, void *args), void *func_args);
 extern void *mht_get (MHT_TABLE * ht, const void *key);
-extern void *mht_get_hash (MHT_TABLE * ht, const void *key, unsigned int hash);
 extern void *mht_get2 (const MHT_TABLE * ht, const void *key, void **last);
 extern const void *mht_put (MHT_TABLE * ht, const void *key, void *data);
 extern const void *mht_put_data (MHT_TABLE * ht, const void *key, void *data);
@@ -185,5 +213,132 @@ extern unsigned int mht_calculate_htsize (unsigned int ht_size);
 extern unsigned int mht_calculate_htsize_for_pow2 (unsigned int ht_size);
 extern unsigned int mht_hls_slot_count (int est_size);
 /* for HASH LIST SCAN (end) */
+
+/*
+ * mht_mixhash64 - mix the bits of a 64-bit hash by MurmurHash3's fmix64
+ *   return: hash value
+ *   hash(in): the hash
+ *
+ * Behavior:
+ *   mht_valhash64 () mixes with it once every value's hash that is not made of mht_valhash64 () results already.
+ *
+ * Reason:
+ *   - A table that indexes by the low bits (hash & mask, as mht_get_hls () does) sees only them, and a value's hash can
+ *     keep patterns there:
+ *       + a DATE is its own hash
+ *       + the low bits of FNV-1a depend only on the low bits of its inputs: a multiply carries only into the high bits
+ *   - The mix makes every bit depend on all the bits, so mht_valhash () can fold the halves: high ^ low of an unmixed
+ *     value would hash alike every value whose halves XOR to the same word, such as (a << 32) | a.
+ */
+STATIC_INLINE UINT64
+mht_mixhash64 (UINT64 hash)
+{
+  hash ^= hash >> 33;
+  hash *= 0xff51afd7ed558ccdULL;
+  hash ^= hash >> 33;
+  hash *= 0xc4ceb9fe1a85ec53ULL;
+  hash ^= hash >> 33;
+
+  return hash;
+}
+
+/*
+ * mht_hash_int64 - hash an integer as mht_valhash64 () hashes a SMALLINT, an INTEGER or a BIGINT of its value
+ *   return: hash value
+ *   value(in): the integer
+ */
+STATIC_INLINE UINT64
+mht_hash_int64 (int64_t value)
+{
+  return mht_mixhash64 (numeric_hash_int64 (value));
+}
+
+/*
+ * mht_hash_numeric - hash a NUMERIC by its magnitude, scale and sign as mht_valhash64 () hashes it
+ *   return: hash value
+ *   top(in): top 8 bits of the magnitude
+ *   high(in): middle 64 bits of the magnitude
+ *   low(in): low 64 bits of the magnitude
+ *   scale(in): decimal scale
+ *   is_negative(in): true if negative
+ */
+STATIC_INLINE UINT64
+mht_hash_numeric (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
+{
+  return mht_mixhash64 (numeric_hash_magnitude (top, high, low, scale, is_negative));
+}
+
+/*
+ * mht_hash_double - hash a FLOAT, DOUBLE or MONETARY value as mht_valhash64 () hashes the DOUBLE it equals
+ *   return: hash value
+ *   d(in): the value; a FLOAT is widened to DOUBLE, a MONETARY gives its amount
+ *
+ * Behavior:
+ *   - -0.0 and 0.0 hash alike: they compare equal but differ in the sign bit.
+ *   - Every NaN hashes alike: a NaN equals every other NaN, whatever its sign and fraction bits (MR_CMP_FLOATING ()).
+ *
+ * Method:
+ *   The bits are read after mht_normalize_double () and mixed with mht_mixhash64 ().
+ */
+STATIC_INLINE UINT64
+mht_hash_double (double d)
+{
+  double normalized = mht_normalize_double (d);
+  UINT64 bits;
+
+#if !defined (NDEBUG)
+  double canonical_nan = NAN;
+  UINT64 nan_bits;
+
+  memcpy (&nan_bits, &canonical_nan, sizeof (nan_bits));
+#endif
+
+  memcpy (&bits, &normalized, sizeof (bits));
+  assert (d != 0.0 || bits == 0);
+  assert (!isnan (d) || bits == nan_bits);
+  return mht_mixhash64 (bits);
+}
+
+/*
+ * mht_normalize_double - give the one value of the floating-point values that compare equal to d
+ *   return: d, with -0.0 turned into 0.0 and every NaN into NAN
+ *   d(in): a FLOAT, DOUBLE or MONETARY value
+ *
+ * Reason:
+ *   A hash reads the bits, and -0.0 and 0.0, or two NaNs of different bits, compare equal (MR_CMP_FLOATING ()).
+ */
+STATIC_INLINE double
+mht_normalize_double (double d)
+{
+  return (isnan (d)) ? NAN : d + 0.0;
+}
+
+/*
+ * mht_combinehash64 - combine the 64-bit hash of one value into the hash of the values before it
+ *   return: hash value
+ *   hash(in): the hash of the values before it, 0 for the first
+ *   value_hash(in): the hash of the value (mht_valhash64 ())
+ *
+ * Method:
+ *   Callers combine the hashes of several values in order with it (a key of columns, a SEQUENCE, a midxkey) and fold
+ *   the result into 32 bits where they need it (mht_foldhash64_to_32 ()). The rotation makes the order of the values
+ *   count, so (a, b) and (b, a) hash apart.
+ */
+STATIC_INLINE UINT64
+mht_combinehash64 (UINT64 hash, UINT64 value_hash)
+{
+  return ROTL64 (hash, 13) ^ value_hash;
+}
+
+/*
+ * mht_foldhash64_to_32 - fold a 64-bit hash into 32 bits by XOR of the halves
+ *   return: hash value
+ *   hash(in): a hash whose bits are mixed (mht_valhash64 ()): the halves of an unmixed one can cancel out
+ */
+STATIC_INLINE unsigned int
+mht_foldhash64_to_32 (UINT64 hash)
+{
+  return (unsigned int) (hash ^ (hash >> 32));
+}
 
 #endif /* _MEMORY_HASH_H_ */

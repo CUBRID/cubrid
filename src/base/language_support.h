@@ -31,6 +31,7 @@
 
 #include "intl_support.h"
 #include "locale_support.h"
+#include "porting_inline.hpp"
 
 /*
  * currently built-in language names.
@@ -190,8 +191,8 @@ struct lang_collation
   int (*split_key) (const LANG_COLLATION * lang_coll, const bool is_desc, const unsigned char *str1, const int size1,
 		    const unsigned char *str2, const int size2, const unsigned char **key, int *byte_size,
 		    bool ignore_trailing_space);
-  /* compute hash value pseudokey (mht_2str_pseudo_key) */
-  unsigned int (*mht2str) (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+  /* the 64-bit hash of a string: strings fastcmp finds equal hash alike */
+    UINT64 (*mht2str) (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
   /* collation data init function */
   void (*init_coll) (LANG_COLLATION * lang_coll);
 
@@ -347,6 +348,8 @@ extern "C"
 						 const int size1, const unsigned char *str2, const int size2,
 						 const unsigned char *escape, const bool has_last_escape,
 						 int *str1_match_size, bool ignore_trailing_space);
+  STATIC_INLINE unsigned char lang_next_byte_weight_ko (const unsigned char **str, const unsigned char *str_end,
+							int *trail) __attribute__ ((ALWAYS_INLINE));
   extern int lang_get_charset_env_string (char *buf, int buf_size, const char *lang_name, const INTL_CODESET charset);
 #if !defined (SERVER_MODE)
   extern int lang_charset_name_to_id (const char *name, INTL_CODESET * codeset);
@@ -378,7 +381,48 @@ extern "C"
 				const unsigned char *str, int size, unsigned char *dest, int cap, int limit,
 				int *resume_src, int *resume_len);
 #ifdef __cplusplus
-}
+}				/* extern "C" */
 #endif
 
-#endif				/* _LANGUAGE_SUPPORT_H_ */
+/*
+ * lang_next_byte_weight_ko () - the weight of the next byte of an EUC-KR string, as lang_fastcmp_ko () weighs it
+ *   return: weight
+ *   str(in/out): the next byte; moved past the bytes weighed
+ *   str_end(in):
+ *   trail(in/out): the current character's trail bytes not read yet, 0 at a character's start
+ *
+ * Behavior:
+ *   An ASCII space and an EUC space (0xA1 0xA1) weigh 0 only at a character's start: the second byte of a character can
+ *   be 0xA1. Any other byte weighs itself.
+ *
+ * Reason:
+ *   It is inline because lang_fastcmp_ko () calls it for every byte it compares, and in this header because btree.c
+ *   calls it too.
+ */
+STATIC_INLINE unsigned char
+lang_next_byte_weight_ko (const unsigned char **str, const unsigned char *str_end, int *trail)
+{
+  unsigned char weight = *(*str)++;
+
+  if (*trail > 0)
+    {
+      (*trail)--;
+    }
+  else if (weight == ' ')
+    {
+      weight = 0;
+    }
+  else if (weight == 0xA1 && *str < str_end && **str == 0xA1)
+    {
+      weight = 0;
+      (*str)++;
+    }
+  else
+    {
+      *trail = intl_char_length_euc (weight) - 1;
+    }
+
+  return weight;
+}
+
+#endif /* _LANGUAGE_SUPPORT_H_ */

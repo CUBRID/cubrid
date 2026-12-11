@@ -103,7 +103,8 @@ hjoin_rtf_test_hash64 (const HJOIN_RUNTIME_FILTER * rtf, UINT64 h64)
 }
 
 /*
- * Per-key compile-time resolved domain, converter, and uncoerced comparison.
+ * Per-key compile-time resolved domain, converter, and comparison of a probe and a build value
+ * (domain_decide_hash_join_key ()): with coercion for keys of two types and for JSON and collection keys.
  */
 typedef struct hjoin_key_domain HJOIN_KEY_DOMAIN;
 struct hjoin_key_domain
@@ -224,7 +225,7 @@ extern bool hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry);
 extern void hjoin_rtf_list_mark_applied (XASL_NODE * xasl);
 extern unsigned int hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 * dropped);
 extern bool hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int *disabled_mask_out);
-extern int hjoin_rtf_hash_outer_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT32 * out_hash32);
+extern int hjoin_rtf_hash_probe_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT64 * out_hash64);
 extern int hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NODE * orig);
 extern void hjoin_rtf_unbind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, XASL_NODE * orig);
 extern void hjoin_rtf_free_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl);

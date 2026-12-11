@@ -3911,14 +3911,7 @@ qo_is_equi_join_term (QO_TERM * term)
       pt_expr = QO_TERM_PT_EXPR (term);
       if (pt_is_attr (pt_expr->info.expr.arg1))
 	{
-	  rhs_expr = pt_expr->info.expr.arg2;
-	  if (pt_expr->info.expr.op == PT_RANGE)
-	    {
-	      assert (rhs_expr->info.expr.op == PT_BETWEEN_EQ_NA);
-	      assert (rhs_expr->or_next == NULL);
-	      /* has only one range */
-	      rhs_expr = rhs_expr->info.expr.arg1;
-	    }
+	  rhs_expr = pt_eq_right_part (pt_expr);
 
 	  return pt_is_attr (rhs_expr);
 	}
