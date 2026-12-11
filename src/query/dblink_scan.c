@@ -873,8 +873,8 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
 
   /* acquire a remote connection (honors DBLINK_AUTO_COMMIT; DML = 2PC participant when pooled) */
   ret = dblink_acquire_pooled_conn (thread_p, spec->s.dblink_node.conn_url, user_name, password,
-				    dblink_auto_commit ? DBLINK_CONN_AUTOCOMMIT : DBLINK_CONN_POOLED, true, "dblink query",
-				    &conn_handle);
+				    dblink_auto_commit ? DBLINK_CONN_AUTOCOMMIT : DBLINK_CONN_POOLED, true,
+				    "dblink query", &conn_handle);
   if (ret != NO_ERROR)
     {
       return ret;
@@ -953,8 +953,8 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
 
   /* acquire a remote connection (honors DBLINK_AUTO_COMMIT; scan = not a 2PC participant) */
   ret = dblink_acquire_pooled_conn (thread_p, spec->s.dblink_node.conn_url, user_name, password,
-				    dblink_auto_commit ? DBLINK_CONN_AUTOCOMMIT : DBLINK_CONN_POOLED, false, "dblink scan",
-				    &scan_info->conn_handle);
+				    dblink_auto_commit ? DBLINK_CONN_AUTOCOMMIT : DBLINK_CONN_POOLED, false,
+				    "dblink scan", &scan_info->conn_handle);
   if (ret != NO_ERROR)
     {
       return ret;
