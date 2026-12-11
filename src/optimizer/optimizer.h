@@ -114,6 +114,7 @@ struct qo_summary
   double variable_cpu_cost, variable_io_cost;
   double cardinality;
   xasl_node *xasl;
+  PT_NODE *owner;		/* the select node it was made for: a copy of that node shares the pointer and gets its own */
 };
 
 typedef struct
