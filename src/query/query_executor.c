@@ -2830,6 +2830,11 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 
   xasl->query_in_progress = true;
 #if SERVER_MODE
+  if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL))
+    {
+      /* the statement's executors go here, whatever route the clear below takes to their blocks (CBRD-28247) */
+      delete_parallel_query_executors (xasl);
+    }
   if (xasl->px_executor)
     {
       delete xasl->px_executor;
@@ -13379,6 +13384,7 @@ qexec_reset_sa_inner_scan_block (THREAD_ENTRY * thread_p, XASL_NODE * inner)
  * chain (CBRD-26872).  Reached from the real scan on S_END and from a memoized
  * "no match" (CBRD-27465).  after_join_pred and if_pred do not decide the match:
  * they filter the surviving outer here (CBRD-27889).
+ * fptr_list (object fetches above the join) runs here, not on a match.
  */
 static SCAN_CODE
 qexec_execute_sa_anti_survive (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
@@ -13386,6 +13392,7 @@ qexec_execute_sa_anti_survive (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 {
   SCAN_CODE xs_scan;
   DB_LOGICAL ev_res;
+  XASL_NODE *xptr;
   PRED_EXPR *filter_pred[2] = { xasl->after_join_pred, xasl->if_pred };
 
   /* the surviving outer goes on without this scan reading a row, so clear the correlated subqueries here as the scan
@@ -13418,6 +13425,22 @@ qexec_execute_sa_anti_survive (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
       else if (ev_res != V_TRUE)
 	{
 	  return S_END;
+	}
+    }
+
+  if (xasl->fptr_list != NULL)
+    {
+      qexec_clear_head_lists (thread_p, xasl->fptr_list);
+      for (xptr = xasl->fptr_list; xptr != NULL; xptr = xptr->next)
+	{
+	  if (qexec_execute_obj_fetch (thread_p, xptr, xasl_state, S_SELECT) != NO_ERROR)
+	    {
+	      return S_ERROR;
+	    }
+	  if (xptr->proc.fetch.fetch_res == false)
+	    {
+	      return S_END;
+	    }
 	}
     }
 
@@ -15214,7 +15237,7 @@ memoize_lookup:
 	  qualified = (xasl->if_pred == NULL || ev_res == V_TRUE);
 	}			/* if (qualified) */
 
-      if (qualified)
+      if (qualified && !XASL_IS_FLAGED (xasl, XASL_NL_ANTIJOIN))
 	{
 	  /* clear fptr subquery list files */
 	  if (xasl->fptr_list)
@@ -34963,6 +34986,8 @@ qexec_plan_interpolation_sort_key (ANALYTIC_STATE * analytic_state, ANALYTIC_TYP
       subkey->use_cmp_dom = true;
       subkey->cmp_dom = func_p->sort_key_cmp_dom;
       subkey->cmp_conv = func_p->sort_key_conv;
+      /* the key compares in the interpolation domain, which the normalized key does not encode (CBRD-28357) */
+      qfile_sort_nk_limit (&analytic_state->key_info, func_p->sort_prefix_size);
       return;
     }
 }
