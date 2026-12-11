@@ -585,7 +585,7 @@ static int la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag
 static void la_make_room_for_mvcc_insid (RECDES * recdes);
 static void la_make_room_for_mvcc_delid_and_prev_ver (RECDES * recdes);
 static int la_disk_to_obj (MOBJ classobj, RECDES * record, DB_OTMPL * def, DB_VALUE * key);
-static char *la_get_zipped_data (char *undo_data, int undo_length, bool is_diff, bool is_diff_body_aligned,
+static char *la_get_zipped_data (LOG_RCVINDEX rcvindex, char *undo_data, int undo_length, bool is_diff,
 				 bool is_undo_zip, bool is_overflow, char **rec_type, char **data, int *length);
 static int la_get_undoredo_diff (LOG_PAGE ** pgptr, LOG_PAGEID * pageid, PGLENGTH * offset, bool * is_undo_zip,
 				 char **undo_data, int *undo_length);
@@ -4631,7 +4631,7 @@ la_disk_to_obj (MOBJ classobj, RECDES * record, DB_OTMPL * def, DB_VALUE * key)
  *   return: error code
  */
 char *
-la_get_zipped_data (char *undo_data, int undo_length, bool is_diff, bool is_diff_body_aligned, bool is_undo_zip,
+la_get_zipped_data (LOG_RCVINDEX rcvindex, char *undo_data, int undo_length, bool is_diff, bool is_undo_zip,
 		    bool is_overflow, char **rec_type, char **data, int *length)
 {
   int redo_length = 0;
@@ -4648,17 +4648,15 @@ la_get_zipped_data (char *undo_data, int undo_length, bool is_diff, bool is_diff
       if (is_undo_zip)
 	{
 	  undo_length = undo_unzip_data->data_length;
-	  undo_data = undo_unzip_data->log_data;
-	}
-      redo_length = redo_unzip_data->data_length;
+	  redo_length = redo_unzip_data->data_length;
 
-      if (is_diff_body_aligned)
-	{
-	  (void) log_diff_recdes_body (undo_length, undo_data, redo_length, redo_unzip_data->log_data);
+	  (void) log_diff (rcvindex, undo_length, undo_unzip_data->log_data, redo_length, redo_unzip_data->log_data);
 	}
       else
 	{
-	  (void) log_diff (undo_length, undo_data, redo_length, redo_unzip_data->log_data);
+
+	  redo_length = redo_unzip_data->data_length;
+	  (void) log_diff (rcvindex, undo_length, undo_data, redo_length, redo_unzip_data->log_data);
 	}
     }
   else
@@ -4806,6 +4804,7 @@ la_get_log_data (LOG_RECORD_HEADER * lrec, LOG_LSA * lsa, LOG_PAGE * pgptr, unsi
   bool is_overflow = false;
   bool is_diff = false;
   bool is_mvcc_log = false;
+  LOG_RCVINDEX diff_rcvindex = RV_NOT_DEFINED;
 
   pg = pgptr;
 
@@ -4860,6 +4859,7 @@ la_get_log_data (LOG_RECORD_HEADER * lrec, LOG_LSA * lsa, LOG_PAGE * pgptr, unsi
 	  undo_length = undoredo->ulength;	/* undo log length */
 	  temp_length = undoredo->rlength;	/* for the replication, we just need the redo data */
 	  length = GET_ZIP_LEN (undoredo->rlength);
+	  diff_rcvindex = undoredo->data.rcvindex;
 
 	  if (match_rcvindex == 0 || undoredo->data.rcvindex == match_rcvindex)
 	    {
@@ -5050,8 +5050,8 @@ la_get_log_data (LOG_RECORD_HEADER * lrec, LOG_LSA * lsa, LOG_PAGE * pgptr, unsi
 	    }
 	}
 
-      *data = la_get_zipped_data (undo_data, undo_length, is_diff, DIFF_BODY_ALIGNED_CHECK (temp_length), is_undo_zip,
-				  is_overflow, rec_type, data, &length);
+      *data = la_get_zipped_data (diff_rcvindex, undo_data, undo_length, is_diff, is_undo_zip, is_overflow, rec_type,
+				  data, &length);
       if (*data == NULL)
 	{
 	  assert (er_errid () != NO_ERROR);
@@ -5574,6 +5574,7 @@ la_get_next_update_log (LOG_RECORD_HEADER * prev_lrec, LOG_PAGE * pgptr, void **
   LOG_ZIP *redo_unzip_data = NULL;
 
   bool is_diff = false;
+  LOG_RCVINDEX diff_rcvindex = RV_NOT_DEFINED;
 
   pg = pgptr;
   LSA_COPY (&lsa, &prev_lrec->forw_lsa);
@@ -5627,6 +5628,7 @@ la_get_next_update_log (LOG_RECORD_HEADER * prev_lrec, LOG_PAGE * pgptr, void **
 		  undo_length = undoredo->ulength;
 		  temp_length = undoredo->rlength;
 		  length = GET_ZIP_LEN (undoredo->rlength);
+		  diff_rcvindex = undoredo->data.rcvindex;
 
 		  if ((undoredo->data.rcvindex == RVHF_UPDATE || undoredo->data.rcvindex == RVHF_UPDATE_NOTIFY_VACUUM)
 		      && undoredo->data.pageid == prev_log->data.pageid
@@ -5670,8 +5672,8 @@ la_get_next_update_log (LOG_RECORD_HEADER * prev_lrec, LOG_PAGE * pgptr, void **
 			    }
 
 			  *data =
-			    la_get_zipped_data (undo_data, undo_length, is_diff, DIFF_BODY_ALIGNED_CHECK (temp_length),
-						is_undo_zip, false, rec_type, data, &length);
+			    la_get_zipped_data (diff_rcvindex, undo_data, undo_length, is_diff, is_undo_zip, false,
+						rec_type, data, &length);
 			  if (*data == NULL)
 			    {
 			      assert (er_errid () != NO_ERROR);

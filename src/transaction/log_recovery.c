@@ -460,7 +460,7 @@ log_rv_redo_record (THREAD_ENTRY * thread_p, log_reader & log_pgptr_reader,
   /* Note the the data page rcv->pgptr has been fetched by the caller */
 
   if (log_rv_get_unzip_and_diff_redo_log_data
-      (thread_p, log_pgptr_reader, rcv, undo_length, undo_data, redo_unzip) != NO_ERROR)
+      (thread_p, log_pgptr_reader, rcv, RV_NOT_DEFINED, undo_length, undo_data, redo_unzip) != NO_ERROR)
     {
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_redo_record");
       return;
@@ -714,6 +714,7 @@ log_rv_get_unzip_log_data (THREAD_ENTRY * thread_p, int length, log_reader & log
  *   length(in): log data size
  *   log_reader(in/out):
  *   rcv(in/out): Recovery structure for recovery function
+ *   rcvindex(in): recovery index of the log record; needed only with undo data
  *   undo_length(in): undo data length
  *   undo_data(in): undo data
  *   redo_unzip(out): extracted redo data; required to be passed by address because
@@ -726,11 +727,11 @@ log_rv_get_unzip_log_data (THREAD_ENTRY * thread_p, int length, log_reader & log
  */
 int
 log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & log_pgptr_reader,
-					 LOG_RCV * rcv, int undo_length, const char *undo_data, LOG_ZIP & redo_unzip)
+					 LOG_RCV * rcv, LOG_RCVINDEX rcvindex, int undo_length, const char *undo_data,
+					 LOG_ZIP & redo_unzip)
 {
   bool is_zip = false;
   LOG_ZIP *local_unzip_ptr = nullptr;
-  const bool is_diff_body_aligned = DIFF_BODY_ALIGNED_CHECK (rcv->length);
 
   if (log_rv_get_unzip_log_data (thread_p, rcv->length, log_pgptr_reader, &redo_unzip, is_zip) != NO_ERROR)
     {
@@ -742,14 +743,7 @@ log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & l
     {
       if (undo_length > 0 && undo_data != nullptr)
 	{
-	  if (is_diff_body_aligned)
-	    {
-	      (void) log_diff_recdes_body (undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data);
-	    }
-	  else
-	    {
-	      (void) log_diff (undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data);
-	    }
+	  (void) log_diff (rcvindex, undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data);
 	}
     }
   // *INDENT-OFF*
