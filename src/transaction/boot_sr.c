@@ -3189,8 +3189,8 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   serial_flush_cache_pool (thread_p);
 #endif /* SA_MODE */
 
-  /* log_final () runs no checkpoint, so write the bestspace maps here: after the last heap change and while the vacuum
-   * master is up, as logging needs. A failure costs only space */
+  /* log_final () runs no checkpoint, so write the bestspace maps and the record estimates here: after the last heap
+   * change and while the vacuum master is up, as logging needs. A failure costs only space */
   error_code = heap_bestspace_checkpoint (thread_p, &bestspace_busy);
   if (error_code != NO_ERROR)
     {
