@@ -12849,10 +12849,19 @@ pt_check_with_clause (PARSER_CONTEXT * parser, PT_NODE * node)
  *   views, rewrites dblink derived tables and marks set-operator operands, so their XASLs reach
  *   aptr_list. A NULL result is a failure even when no error was recorded, as in db_vdb.c.
  *   Without this the stale subquery would reach XASL generation.
+ *   mq_translate takes the subquery as the top query here. So it would accept FOR UPDATE
+ *   on it and mark its specs for update. That clause is refused first, with the message
+ *   of a local DML.
  */
 static PT_NODE *
 pt_dblink_dml_translate_subq (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * subq, const char *fail_msg)
 {
+  if (subq != NULL && subq->node_type == PT_SELECT && PT_SELECT_INFO_IS_FLAGED (subq, PT_SELECT_INFO_FOR_UPDATE))
+    {
+      PT_ERRORm (parser, subq, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INVALID_USE_FOR_UPDATE_CLAUSE);
+      return NULL;
+    }
+
   subq = mq_translate (parser, subq);
   if (subq == NULL && !pt_has_error (parser))
     {
