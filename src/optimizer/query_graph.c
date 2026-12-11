@@ -8167,15 +8167,16 @@ qo_find_index_seg_terms (QO_ENV * env, QO_INDEX_ENTRY * index_entry, int idx, BI
 	  /* check for range list term; RANGE (r1, r2, ...) */
 	  if (QO_TERM_IS_FLAGED (qo_termp, QO_TERM_RANGELIST))
 	    {
-	      if (index_entry->rangelist_seg_idx != -1 && QO_TERM_IDX (qo_termp) != index_entry->rangelist_term_idx)
+	      if (index_entry->rangelist_seg_idx == -1)
+		{
+		  index_entry->rangelist_seg_idx = idx;
+		  index_entry->rangelist_term_idx = QO_TERM_IDX (qo_termp);
+		}
+	      else if (QO_TERM_IDX (qo_termp) != index_entry->rangelist_term_idx)
 		{
 		  /* (a,b) range (={..},..) if a is rangelist_seg_idx then b can scan using index */
 		  continue;	/* already found. give up */
 		}
-
-	      /* is the first time */
-	      index_entry->rangelist_seg_idx = idx;
-	      index_entry->rangelist_term_idx = QO_TERM_IDX (qo_termp);
 	    }
 
 	  /* collect this term */
