@@ -114,6 +114,10 @@ struct locator_list_keep_mops
 
 static volatile sig_atomic_t lc_Is_siginterrupt = false;
 
+/* Called for each object the server did not store because its flush error was on the ignore list
+ * (ws_set_ignore_error_list_for_mflush ()). See locator_set_flush_ignored_handler (). */
+static LC_FLUSH_IGNORED_HANDLER lc_Flush_ignored_handler = NULL;
+
 #if defined(CUBRID_DEBUG)
 static void locator_dump_mflush (FILE * out_fp, LOCATOR_MFLUSH_CACHE * mflush);
 #endif /* CUBRID_DEBUG */
@@ -4038,6 +4042,24 @@ locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
 }
 
 /*
+ * locator_set_flush_ignored_handler () - Set the function called for each object the server did not store because
+ *                                        its flush error was on the ignore list
+ *
+ * return: nothing
+ *
+ *   handler(in): the function, or NULL to stop the calls. It gets the MOP of the object, or NULL when the workspace
+ *                does not have it any longer.
+ *
+ * Note: xlocator_force () filters such an error out, aborts only that object and returns its OID as NULL, so the
+ *       flush itself succeeds and the caller is not told otherwise.
+ */
+void
+locator_set_flush_ignored_handler (LC_FLUSH_IGNORED_HANDLER handler)
+{
+  lc_Flush_ignored_handler = handler;
+}
+
+/*
  * locator_mflush_force () - Force the mflush area
  *
  * return: NO_ERROR if all OK, ER status otherwise
@@ -4053,6 +4075,7 @@ locator_mflush_force (LOCATOR_MFLUSH_CACHE * mflush)
   LOCATOR_MFLUSH_TEMP_OID *next_mop_toid;
   LC_COPYAREA_ONEOBJ *obj;	/* Describe one object in copy area */
   OID *oid;
+  OID *sent_oids = NULL;	/* the OIDs sent, for lc_Flush_ignored_handler: the server sets an ignored one to NULL */
   int error_code = NO_ERROR;
   int i;
   int content_size = 0;
@@ -4087,10 +4110,46 @@ locator_mflush_force (LOCATOR_MFLUSH_CACHE * mflush)
 	  mop_toid = mop_toid->next;
 	}
 
+      if (lc_Flush_ignored_handler != NULL && ws_Error_ignore_count > 0 && mflush->mobjs->num_objs > 0)
+	{
+	  sent_oids = (OID *) malloc (sizeof (OID) * mflush->mobjs->num_objs);
+	  if (sent_oids == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      sizeof (OID) * mflush->mobjs->num_objs);
+	      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  else
+	    {
+	      for (i = 0; i < mflush->mobjs->num_objs; i++)
+		{
+		  obj = LC_FIND_ONEOBJ_PTR_IN_COPYAREA (mflush->mobjs, i);
+		  COPY_OID (&sent_oids[i], &obj->oid);
+		}
+	    }
+	}
+
       /* Force the flushing area */
       content_size = CAST_BUFLEN (mflush->recdes.data - mflush->copy_area->mem);
       assert (content_size >= 0);
-      error_code = locator_force (mflush->copy_area, ws_Error_ignore_count, ws_Error_ignore_list, content_size);
+      if (error_code == NO_ERROR)
+	{
+	  error_code = locator_force (mflush->copy_area, ws_Error_ignore_count, ws_Error_ignore_list, content_size);
+	}
+
+      if (sent_oids != NULL)
+	{
+	  /* xlocator_force () sets the OID of an object to NULL when it filters out the error of that object */
+	  for (i = 0; error_code == NO_ERROR && i < mflush->mobjs->num_objs; i++)
+	    {
+	      obj = LC_FIND_ONEOBJ_PTR_IN_COPYAREA (mflush->mobjs, i);
+	      if (OID_ISNULL (&obj->oid))
+		{
+		  (*lc_Flush_ignored_handler) (ws_mop_if_exists (&sent_oids[i]));
+		}
+	    }
+	  free_and_init (sent_oids);
+	}
 
       assert (error_code != ER_LC_PARTIALLY_FAILED_TO_FLUSH);
 

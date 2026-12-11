@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_set>
 #if defined (WINDOWS)
 #include <io.h>
 #else
@@ -429,6 +430,7 @@ struct ldr_context
 
   int64_t inst_count;		/* Instance count for this class */
   int64_t inst_total;		/* Total instance count */
+  int64_t flush_ignored;	/* Instances of this class counted in inst_total that the server did not store */
   int inst_num;			/* Instance id of current instance */
 
   int flush_total;		/* Total number of flushes performed */
@@ -527,6 +529,22 @@ static int64_t Total_objects = 0;
 static int64_t Last_committed_line = 0;
 static int Total_fails = 0;
 static int64_t Total_objects_loaded = 0;	/* The number of objects inserted if an interrupted occurred. */
+static int64_t Last_committed_objects = 0;	/* The number of objects stored by the last periodic commit */
+
+/*
+ * Flush_ignored_objects
+ *    Objects counted in Total_objects that the server did not store because their flush error was on the
+ *    --error-control-file list. Total_objects counts an object when it is created in the workspace, before the
+ *    flush, so this is subtracted from it.
+ */
+static int64_t Flush_ignored_objects = 0;
+
+/*
+ * ldr_Reserved_mops
+ *    Objects a forward reference created whose line has not been read yet. They are not counted in Total_objects,
+ *    so the flush of one whose error is ignored is not subtracted either.
+ */
+static std::unordered_set<MOP> ldr_Reserved_mops;
 
 /*
  * ldr_post_commit_handler
@@ -761,6 +779,8 @@ static int ldr_collection_elem (LDR_CONTEXT *context, const char *str, size_t le
 static int ldr_collection_db_collection (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_reset_context (LDR_CONTEXT *context);
 static void ldr_flush (LDR_CONTEXT *context);
+static int64_t ldr_stored_objects (void);
+static void ldr_flush_ignored_handler (MOP mop);
 static int check_commit (LDR_CONTEXT *context);
 static void ldr_restore_pin_and_drop_obj (LDR_CONTEXT *context, bool drop_obj);
 static void ldr_clear_ctor_values (LDR_CONTEXT *context);
@@ -1922,6 +1942,7 @@ ldr_clear_context (LDR_CONTEXT *context)
 
   context->inst_count = 0;
   context->inst_total = 0;
+  context->flush_ignored = 0;
   context->inst_num = -1;
 
   // not sure the param helps, however I don't like to change the existing behavior.
@@ -4569,6 +4590,17 @@ find_instance (LDR_CONTEXT *context, DB_OBJECT *class_, OID *oid, int id)
 		   * for
 		   */
 		  CHECK_ERR (err, ldr_add_mop_tempoid_map (mop, table, id));
+
+		  /* not counted until its line is read: see ldr_flush_ignored_handler () */
+		  try
+		    {
+		      ldr_Reserved_mops.insert (mop);
+		    }
+		  catch (const std::bad_alloc &)
+		    {
+		      err = ER_OUT_OF_VIRTUAL_MEMORY;
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, sizeof (MOP));
+		    }
 		}
 	    }
 	}
@@ -4927,6 +4959,44 @@ ldr_flush (LDR_CONTEXT *context)
 }
 
 /*
+ * ldr_stored_objects - the number of objects created so far less those the server did not store because their
+ *                      flush error was ignored
+ *    return: object count
+ * Note:
+ *    An ignored object is known only after it is flushed, so the count is exact only for objects flushed so far.
+ */
+static int64_t
+ldr_stored_objects (void)
+{
+  return Total_objects - Flush_ignored_objects;
+}
+
+/*
+ * ldr_flush_ignored_handler - called by the flush for each object the server did not store because its error was
+ *                             on the --error-control-file list
+ *    return: void
+ *    mop(in): the object, or NULL when the workspace does not have it any longer
+ * Note:
+ *    A commit flushes every dirty object, also those a forward reference created before their line is read. Those
+ *    are not counted yet, so they are left out. Any other object is one insert_instance () counted, and only the
+ *    instances of the current class are flushed without their class being finished.
+ */
+static void
+ldr_flush_ignored_handler (MOP mop)
+{
+  if (mop != NULL && ldr_Reserved_mops.find (mop) != ldr_Reserved_mops.end ())
+    {
+      return;
+    }
+
+  Flush_ignored_objects++;
+  if (ldr_Current_context != NULL)
+    {
+      ldr_Current_context->flush_ignored++;
+    }
+}
+
+/*
  * check_commit - check interrupt and commit w.r.t. commit period
  *    return: NO_ERROR if successful, error code otherwise
  *    context(in): context
@@ -4952,14 +5022,7 @@ check_commit (LDR_CONTEXT *context)
 	  CHECK_ERR (err, db_abort_transaction ());
 	  display_error_line (-1);
 	  fprintf (stderr, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INTERRUPTED_ABORT));
-	  if (context->args->periodic_commit && Total_objects >= context->args->periodic_commit)
-	    {
-	      committed_instances = Total_objects - (context->args->periodic_commit - context->commit_counter);
-	    }
-	  else
-	    {
-	      committed_instances = 0;
-	    }
+	  committed_instances = Last_committed_objects;
 	}
       else
 	{
@@ -4968,7 +5031,8 @@ check_commit (LDR_CONTEXT *context)
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
 	      CHECK_ERR (err, db_commit_transaction ());
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
-	      committed_instances = Total_objects + 1;
+	      /* The current object is committed but not yet counted */
+	      committed_instances = ldr_stored_objects () + 1;
 	      display_error_line (-1);
 	      fprintf (stderr,
 		       "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INTERRUPTED_COMMIT));
@@ -5004,11 +5068,13 @@ check_commit (LDR_CONTEXT *context)
 	      CHECK_ERR (err, db_commit_transaction ());
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
 	      context->commit_counter = context->args->periodic_commit;
+	      /* The current object is committed but not yet counted. Count after the commit flushed the objects. */
+	      Last_committed_objects = ldr_stored_objects () + 1;
 
 	      /* Invoke post commit callback function */
 	      if (ldr_post_commit_handler != NULL)
 		{
-		  (*ldr_post_commit_handler) ((Total_objects + 1));
+		  (*ldr_post_commit_handler) (Last_committed_objects);
 		}
 
 	      /* After a commit we need to ensure that our attributes and attribute descriptors are updated. The commit
@@ -5093,6 +5159,8 @@ ldr_finish_context (LDR_CONTEXT *context)
 	    {
 	      ldr_flush (context);
 	      CHECK_ERR (err, er_errid ());
+	      /* All objects of the class are flushed now: leave out those the server did not store */
+	      context->inst_total -= context->flush_ignored;
 	    }
 	  if (context->args->verbose)
 	    {
@@ -5920,6 +5988,11 @@ insert_instance (LDR_CONTEXT *context)
 	    }
 	  if (!err)
 	    {
+	      if (!ldr_Reserved_mops.empty ())
+		{
+		  /* a forward reference created this object: it is counted from now on */
+		  ldr_Reserved_mops.erase (context->obj);
+		}
 	      context->obj = NULL;
 	      context->table->total_inserts++;
 	      err = check_commit (context);
@@ -6577,6 +6650,9 @@ ldr_init_loader (LDR_CONTEXT *context)
 
   Total_objects = 0;
   Total_fails = 0;
+  Last_committed_objects = 0;
+  Flush_ignored_objects = 0;
+  ldr_Reserved_mops.clear ();
   ldr_clear_context (context);
   ldr_act_init_context (context, NULL, 0);
   ldr_Current_context = context;
@@ -6691,6 +6767,9 @@ ldr_start ()
   /* make sure we reset this to get accurate statistics */
   Total_objects = 0;
   Total_fails = 0;
+  Last_committed_objects = 0;
+  Flush_ignored_objects = 0;
+  ldr_Reserved_mops.clear ();
   return NO_ERROR;
 }
 
@@ -6764,6 +6843,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
   ldr_init_driver ();
 
   locator_Dont_check_foreign_key = true;
+  locator_set_flush_ignored_handler (ldr_flush_ignored_handler);
   if (ldr_init (args) != NO_ERROR)
     {
       goto exit;
@@ -6963,6 +7043,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 exit:
 
   ldr_final ();
+  locator_set_flush_ignored_handler (NULL);
+  ldr_Reserved_mops.clear ();
 
   if (ldr_Driver != NULL)
     {
@@ -7018,7 +7100,7 @@ ldr_stats (int *errors, int64_t *objects, int *defaults, int64_t *lastcommit, in
 
   if (objects != NULL)
     {
-      *objects = Total_objects;
+      *objects = ldr_stored_objects ();
     }
 
   if (defaults != NULL)
