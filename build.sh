@@ -36,7 +36,7 @@ java_dir=""
 configure_options=""
 compiler=""
 # CCI_XA (distributed transaction / XA) support is enabled by default.
-# Disable it with: -c "-DSUPPORT_XA=false"
+# Disable it with: -x off
 support_xa="true"
 
 # if you turn on the unit test of memory monitor
@@ -62,7 +62,7 @@ with_cci="true"
 
 function print_check ()
 {
-  [ -n "$print_version_only" ] && return
+  [ "$print_version_only" -eq 1 ] && return
   echo ""
   last_checking_msg="$@"
   echo "  $last_checking_msg..."
@@ -70,7 +70,7 @@ function print_check ()
 
 function print_result ()
 {
-  [ -n "$print_version_only" ] && return
+  [ "$print_version_only" -eq 1 ] && return
   [ -n "$last_checking_msg" ] && echo -n "  "
   echo "  [$@] $last_checking_msg."
   last_checking_msg=""
@@ -78,7 +78,7 @@ function print_result ()
 
 function print_info ()
 {
-  [ -n "$print_version_only" ] && return
+  [ "$print_version_only" -eq 1 ] && return
   [ -n "$last_checking_msg" ] && echo -n "  "
   echo "  [INFO] $@"
 }
@@ -247,7 +247,7 @@ function build_configure ()
   print_check "Setting environment variables"
   if [ "x$java_dir" != "x" ]; then
     export JAVA_HOME="$java_dir"
-  elif [ "x$JAVA_HOME" = "x" -a "x$JAVA_HOME" = "x" ]; then
+  elif [ "x$JAVA_HOME" = "x" ]; then
     export JAVA_HOME="$default_java_dir"
   fi
   export PATH="$JAVA_HOME/bin:$PATH"
@@ -259,11 +259,9 @@ function build_configure ()
 
   # set up target
   case "$build_target" in
-    i386)
-      configure_options="-DENABLE_32BIT=ON $configure_options" ;;
     x86_64);;
     *)
-      print_fatal "Build target [$build_target] is not a valid target" ;;
+      print_fatal "Target machine [$build_target] is not a valid target machine" ;;
   esac
 
   # set up build mode
@@ -495,47 +493,51 @@ function build_post ()
 
 function show_usage ()
 {
-  echo "Usage: $0 [OPTIONS] [TARGET]"
-  echo " OPTIONS"
-  echo "  -t arg  Set target machine (32(i386) or 64(x86_64)); [default: 64]"
-  echo "  -m      Set build mode(release, debug, optdebug, coverage or profile); [default: release]"
-  echo "  -i      Increase build number; [default: no]"
-  echo "  -a      Run autogen.sh before build; [default: yes]"
-  echo "  -g      Specifies the generator for a build (make, ninja); [default: ninja]"
+  echo "Usage: $0 [OPTIONS] [TARGET...]"
+  echo " OPTIONS (must come before TARGET)"
+  echo "  -t arg  Set target machine (64(x86_64) only; 32-bit builds are not supported); [default: 64]"
+  echo "  -m arg  Set build mode(release, debug, optdebug, coverage or profile); [default: release]"
+  echo "  -g arg  Specifies the generator for a build (make, ninja); [default: ninja]"
   echo "  -c opts Set configure options; [default: NONE]"
-  echo "  -C opts Specify compiler (available options: gcc, clang). If not specified, it uses system default compiler; [default: none]"
+  echo "  -C arg  Specify compiler (gcc, clang or clang<N>; clang<N> or clang-<N> uses clang-<N>/clang++-<N>);"
+  echo "          [default: none, uses the system default compiler or \$CC/\$CXX]"
   echo "  -s path Set source path; [default: current directory]"
-  echo "  -b path Set build path; [default: <source path>/build_<mode>_<target>]"
+  echo "  -b path Set build path; [default: <source path>/build_<target>_<mode>]"
   echo "  -p path Set prefix path; [default: <build_path>/_install/$product_name]"
   echo "  -o path Set package output path; [default: <build_path>]"
   if [ "x$JAVA_HOME" = "x" ]; then
-    echo "  -j path Set JAVA_HOME path; [default: /usr/java/default]"
+    echo "  -j path Set JAVA_HOME path; [default: $default_java_dir]"
   else
     echo "  -j path Set JAVA_HOME path; [default: $JAVA_HOME]"
   fi
-  echo "  -z arg  Package to generate (src,zip_src,shell,tarball,cci,jdbc,rpm,owfs);"
-  echo "          [default: all]"
-  echo "  -x      Enable CCI_XA (distributed transaction/XA) support; [default: enabled]"
-  echo "          (to disable: -c \"-DSUPPORT_XA=false\")"
+  echo "  -z arg  Packages to generate, comma or space separated"
+  echo "          (src, zip_src, tarball, shell, cci, jdbc, rpm or all); [default: all]"
+  echo "          all: src zip_src tarball shell cci jdbc rpm for release, tarball shell jdbc cci otherwise"
+  echo "  -x arg  Enable or disable CCI_XA (distributed transaction/XA) support (on, off); [default: on]"
+  echo "  -v      Print the version of the source tree and exit"
   echo "  -? | -h Show this help message and exit"
   echo ""
   echo " TARGET"
-  echo "  all     Build and create packages (default)"
-  echo "  build   Build only"
-  echo "  dist    Create packages only"
+  echo "  all        clean build dist; clean build for coverage and profile (default)"
+  echo "  clean      Remove the contents of the build path and the prefix path"
+  echo "  build      configure compile install"
+  echo "  dist       Create packages (-z); skipped for coverage"
+  echo "  configure, compile, install"
+  echo "             Run one step of build"
   echo ""
   echo " EXAMPLES"
-  echo "  $0                         # Build and pack all packages (64/release)"
-  echo "  $0 -t 32 build             # 32bit release build only"
-  echo "  $0 -t 64 -m debug dist     # Create 64bit debug mode packages"
-  echo "  $0 -t 64 -m optdebug build # 64bit optimized-debug build (asserts on, release-level speed)"
+  echo "  $0                         # Build and pack all packages (release)"
+  echo "  $0 -m release build        # Release build only"
+  echo "  $0 -m debug dist           # Create debug mode packages"
+  echo "  $0 -m optdebug build       # Optimized-debug build (asserts on, release-level speed)"
+  echo "  $0 -z tarball,shell dist   # Create the tarball and shell packages only"
   echo ""
 }
 
 
 function get_options ()
 {
-  while getopts ":t:m:g:is:b:p:o:aj:c:C:z:xvh" opt; do
+  while getopts ":t:m:g:s:b:p:o:j:c:C:z:x:vh" opt; do
     case $opt in
       t ) build_target="$OPTARG" ;;
       m ) build_mode="$OPTARG" ;;
@@ -553,22 +555,41 @@ function get_options ()
       ;;
       C ) compiler="$OPTARG" ;;
       z )
-	for optval in "$OPTARG"
-	do
-	  packages="$packages $optval"
-	done
+	# accept both comma and space separated package names
+	packages="$packages ${OPTARG//,/ }"
       ;;
-      x ) support_xa="true" ;;
+      x ) support_xa="$OPTARG" ;;
       v ) print_version_only=1 ;;
-      h|\?|* ) show_usage; exit 1;;
+      h ) show_usage; exit 0 ;;
+      : ) show_usage; print_fatal "Option -$OPTARG requires an argument" ;;
+      \? )
+	# getopts reports both '-?' and an unknown option as '?'; tell them apart by OPTARG
+	if [ "$OPTARG" = "?" ]; then
+	  show_usage
+	  exit 0
+	fi
+	show_usage; print_fatal "Invalid option: -$OPTARG"
+      ;;
     esac
   done
   shift $(($OPTIND - 1))
 
+  source_dir=$(readlink -f $source_dir)
+  if [ ! -d "$source_dir" ]; then
+    print_fatal "Source path [$source_dir] does not exist"
+  fi
+
+  # -v needs only the source path; do not validate the other options or create any directory
+  if [ $print_version_only -eq 1 ]; then
+    return 0
+  fi
+
+  # validate every option and target before any directory is created or any target runs,
+  # so that a typo does not fail only after the clean target has emptied the directories
   case $build_target in
-    i386|x86|32|32bit) build_target="i386";;
     x86_64|x64|64|64bit) build_target="x86_64";;
-    *) show_usage; print_fatal "Target [$build_target] is not a valid target" ;;
+    i386|x86|32|32bit) show_usage; print_fatal "Target machine [$build_target] is not supported; 32-bit builds are not supported since CUBRID 10.2" ;;
+    *) show_usage; print_fatal "Target machine [$build_target] is not a valid target machine" ;;
   esac
 
   case $build_mode in
@@ -578,8 +599,45 @@ function get_options ()
 
   case $build_generator in
     make|ninja);;
-    *) show_usage; print_fatal "Generator [$build_generator] is not a valid mode" ;;
+    *) show_usage; print_fatal "Generator [$build_generator] is not a valid generator" ;;
   esac
+
+  if [ -n "$compiler" ]; then
+    # clang-<N> is the name of the binary; take it as clang<N>
+    case $compiler in
+      clang-[0-9]*) compiler="clang${compiler#clang-}" ;;
+    esac
+    if [[ ! "$compiler" =~ ^(gcc|clang[0-9]*)$ ]]; then
+      show_usage; print_fatal "Compiler [$compiler] is not a valid compiler"
+    fi
+  fi
+
+  case ${support_xa,,} in
+    on|true|yes) support_xa="true" ;;
+    off|false|no) support_xa="false" ;;
+    *) show_usage; print_fatal "Invalid value [$support_xa] for -x (use on or off)" ;;
+  esac
+
+  [ "x$packages" = "x" ] && packages=$default_packages
+  for i in $packages; do
+    case $i in
+      src|zip_src|tarball|shell|cci|jdbc|rpm|all|ALL);;
+      *) show_usage; print_fatal "Package [$i] is not a valid package" ;;
+    esac
+  done
+
+  for i in "$@"; do
+    case $i in
+      all|ALL)
+	if [ $# -gt 1 ]; then
+	  show_usage; print_fatal "Build target [$i] cannot be combined with other targets"
+	fi
+      ;;
+      clean|build|dist|configure|compile|install);;
+      -*) show_usage; print_fatal "Build target [$i] is not valid; options must come before targets" ;;
+      *) show_usage; print_fatal "Build target [$i] is not a valid target" ;;
+    esac
+  done
 
   if [ "x$build_dir" = "x" ]; then
     build_dir="$source_dir/build_${build_target}_${build_mode}"
@@ -595,12 +653,6 @@ function get_options ()
     prefix_dir=$(readlink -f $prefix_dir)
   fi
 
-  source_dir=$(readlink -f $source_dir)
-  if [ ! -d "$source_dir" ]; then
-    print_fatal "Source path [$source_dir] does not exist"
-  fi
-
-  [ "x$packages" = "x" ] && packages=$default_packages
   for i in $packages; do
     if [ "$i" = "all" -o "$i" = "ALL" ]; then
       packages="all"
