@@ -594,7 +594,8 @@ foreach(remote_test IN LISTS remote_tests)
   if(remote_test MATCHES "^tla_(MasterAdopt|RemoteChannel|RemoteAdmit)")
     set_property(TEST ${remote_test} APPEND PROPERTY ENVIRONMENT
       "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "REMOTE_PATHS_DB=remotepathsdb")
-    set_tests_properties(${remote_test} PROPERTIES FIXTURES_REQUIRED REMOTE_PATHS_DB
+    # both fixtures: with the users step's alone, ctest may drop the database once that step is done
+    set_tests_properties(${remote_test} PROPERTIES FIXTURES_REQUIRED "REMOTE_PATHS_DB;REMOTE_PATHS_DB_BASE"
       RESOURCE_LOCK REMOTE_PATHS_DB_BOOT)
   endif()
 endforeach()
