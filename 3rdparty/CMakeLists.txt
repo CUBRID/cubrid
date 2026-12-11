@@ -184,6 +184,14 @@ set(3RDPARTY_MAKE make -j${3RDPARTY_NPROC} AUTOCONF=: AUTOHEADER=: AUTOMAKE=: AC
 #    targets that use them depend on the whole libodbc target (see
 #    broker/CMakeLists.txt).
 set(3RDPARTY_INCLUDE_DIR ${3RDPARTY_LIBS_DIR}/include)
+# A missing dependency on these steps passes incremental builds and fails clean builds
+# only now and then. After a build, "ninja check_3rdparty_order_deps" proves that every
+# object that read a 3rdparty header waited for the step that provides it.
+add_custom_target(check_3rdparty_order_deps
+  COMMAND python3 ${CMAKE_SOURCE_DIR}/cmake/check_3rdparty_order_deps.py ${CMAKE_BINARY_DIR}
+  COMMENT "Checking that objects wait for the 3rdparty headers they include"
+  USES_TERMINAL
+  )
 
 # For Windows
 if(WIN32)
