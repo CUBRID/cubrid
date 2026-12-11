@@ -455,11 +455,17 @@ memctx_run_compare (const void *a, const void *b)
 }
 
 /*
- * memctx_coalesce () - merge adjacent free runs of one kind; under memctx_Backend_lock
+ * memctx_coalesce () - merge adjacent free GENERAL runs; under memctx_Backend_lock
  *   return: whether a longer run came out of it
+ *   k(in): the kind's index (kind - 1); ROW runs never merge
  *
- * Only when the range has no fresh slot left: runs of the same kind merge, never runs of different kinds (a run keeps
- * its kind, memory_context.h).
+ * Only when the range has no fresh slot left, and only GENERAL runs.  A slot that once started a ROW run must read as a
+ * ROW header (or zero, once its pages went back) for as long as the server runs: a late free of a row value reads the
+ * header of the slot the value lies in (memory_context.h).  Merged with its neighbour, such a slot would become the
+ * inside of a longer run, whose bytes are some later value's -- read as a header, they could name a GENERAL block and
+ * send the free into a free list nobody owns.  Splitting a free run is harmless: a run's first slot stays a first
+ * slot.  A ROW request the free runs cannot serve without merging takes the private heap (memctx_alloc () returns
+ * NULL).  A late free of a GENERAL chunk is a caller's bug either way.
  */
 static bool
 memctx_coalesce (int k)
@@ -468,6 +474,10 @@ memctx_coalesce (int k)
   int i, n = 0, m;
   bool merged = false;
 
+  if (k != MEMCTX_GENERAL - 1)
+    {
+      return false;
+    }
   for (i = 0; i <= MEMCTX_GLOBAL_EXACT_RUNS; i++)
     {
       n += memctx_Backend.free_runs[k][i].n;
@@ -555,6 +565,7 @@ retry:
       memctx_Backend.hwm += nslots;
       goto found;
     }
+  /* merging free runs is for GENERAL runs only (memctx_coalesce ()) */
   if (!coalesced && memctx_coalesce (k))
     {
       coalesced = true;

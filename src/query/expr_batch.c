@@ -550,6 +550,7 @@ static inline int eb_leaf_side (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH *
 				int64_t * i, double *d);
 static int eb_grow (EB_BUILD * b, void **arr, int *cap, int n, size_t elem);
 static void *eb_plan_alloc (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, size_t size);
+static void eb_plan_free_if_heap (THREAD_ENTRY * thread_p, void *arr);
 static int eb_new_vec (EB_BUILD * b, int kind, int etype, DB_TYPE dbtype);
 static int eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid);
 static int eb_col_of_vec (const EXPR_BATCH_PLAN * plan, int vec);
@@ -908,7 +909,9 @@ eb_elem_size (int etype)
 }
 
 /* memory the plan keeps until expr_batch_plan_free (): from the plan's context when it has one, on the thread that
- * owns it; else from the private heap.  db_private_free () gives either back to where it came from. */
+ * owns it; else -- or when the request is above memctx_bypass_size, or the context has no block left -- from the
+ * private heap.  db_private_free () gives either back to where it came from, and expr_batch_plan_free () frees what is
+ * not the context's before it deletes the context. */
 static void *
 eb_plan_alloc (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, size_t size)
 {
@@ -917,13 +920,23 @@ eb_plan_alloc (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, size_t size)
     {
       void *p = memctx_alloc (plan->ctx, size);
 
-      if (p == NULL)
+      if (p != NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  return p;
 	}
-      return p;
     }
   return db_private_alloc (thread_p, size);
+}
+
+/* an array of a plan with a context that is not the context's: eb_plan_alloc () or eb_grow () (its
+ * db_private_realloc () moves an array that grows past memctx_bypass_size) left it on the private heap */
+static void
+eb_plan_free_if_heap (THREAD_ENTRY * thread_p, void *arr)
+{
+  if (arr != NULL && !memctx_owns_ptr (arr))
+    {
+      db_private_free (thread_p, arr);
+    }
 }
 
 static int
@@ -4384,19 +4397,27 @@ expr_batch_plan_free (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan)
     {
       MEMCTX *ctx = plan->ctx;
 
-      /* the plan, its arrays and its arena go with the context; only a representation another thread learned
-       * (eb_plan_alloc () gave it the private heap) is freed one by one */
+      /* the plan, its arrays and its arena go with the context; an array on the private heap is freed one by one
+       * first, while the plan (a chunk of the context) can still be read: a representation another thread learned,
+       * and any array above memctx_bypass_size (eb_plan_alloc (), eb_grow ()) */
       for (i = 0; i < EB_MAX_REPRS; i++)
 	{
-	  if (plan->reprs[i].cols != NULL && !memctx_owns_ptr (plan->reprs[i].cols))
-	    {
-	      db_private_free_and_init (thread_p, plan->reprs[i].cols);
-	    }
-	  if (plan->reprs[i].keys != NULL && !memctx_owns_ptr (plan->reprs[i].keys))
-	    {
-	      db_private_free_and_init (thread_p, plan->reprs[i].keys);
-	    }
+	  eb_plan_free_if_heap (thread_p, plan->reprs[i].cols);
+	  eb_plan_free_if_heap (thread_p, plan->reprs[i].keys);
 	}
+      eb_plan_free_if_heap (thread_p, plan->vecs);
+      eb_plan_free_if_heap (thread_p, plan->vsrc);
+      eb_plan_free_if_heap (thread_p, plan->lsrc);
+      eb_plan_free_if_heap (thread_p, plan->cols);
+      eb_plan_free_if_heap (thread_p, plan->steps);
+      eb_plan_free_if_heap (thread_p, plan->leaves);
+      eb_plan_free_if_heap (thread_p, plan->kid_leaf);
+      eb_plan_free_if_heap (thread_p, plan->aggs);
+      eb_plan_free_if_heap (thread_p, plan->keys);
+      eb_plan_free_if_heap (thread_p, plan->shared);
+      eb_plan_free_if_heap (thread_p, plan->proj);
+      eb_plan_free_if_heap (thread_p, plan->hbuild_keys);
+      eb_plan_free_if_heap (thread_p, plan->hbuild_cols);
       memctx_delete (ctx);
       return;
     }
