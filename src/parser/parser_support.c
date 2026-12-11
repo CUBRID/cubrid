@@ -13713,8 +13713,9 @@ pt_dblink_dml_reject_declined (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE 
 
 /* The mixed local/remote rejection, in the voice of the declines above. A DELETE or an UPDATE gets
  * here when no decline above names its cause. A DBLINK () it reads is named here, and otherwise the
- * bare sentence is all there is to say. The shape of a sink statement is not judged here.
- * pt_dblink_dml_check_sink () refuses it after name resolution. */
+ * bare sentence is all there is to say. The DBLINK () of an INSERT whose source mixes it with a
+ * local table is named here too, whether the INSERT kept its sink or not. The shape of a sink
+ * statement is not judged here. pt_dblink_dml_check_sink () refuses it after name resolution. */
 static void
 pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAME_LIST * snl, int odku_local_cnt,
 				int odku_new_servers, PT_NODE * loc)
@@ -13737,6 +13738,14 @@ pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 	{
 	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with local data supports only %s ... SELECT", stmt,
 		    stmt);
+	  PT_ERRORc (parser, loc, errmsg);
+	  return;
+	}
+      /* For a SELECT source the DBLINK () is named first, as DELETE and UPDATE below name it. */
+      if (snl->has_dblink_query)
+	{
+	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with local data does not support a DBLINK () "
+		    "source", stmt);
 	  PT_ERRORc (parser, loc, errmsg);
 	  return;
 	}
@@ -14264,6 +14273,14 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
   if (snl->has_dblink_query)
     {
       char errmsg[128];
+
+      /* With a local table in the source, the mixed rejection words the message. */
+      if (snl->local_cnt > 0)
+	{
+	  pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers,
+					  upd_spec ? upd_spec : into_spec);
+	  return;
+	}
 
       snprintf (errmsg, sizeof (errmsg), "dblink: remote %s does not support a DBLINK () source",
 		pt_dblink_dml_stmt_name (node, false));
