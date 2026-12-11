@@ -3020,12 +3020,14 @@ css_send_req_with_large_buffer (CSS_CONN_ENTRY *conn, int request, unsigned shor
   *
   * Note: the connection keeps the index the server assigned it (get_tran_index ()); only the requests it sends
   *   while attached run in the other transaction (get_request_tran_index ()). The caller keeps that transaction
-  *   alive while the connection is attached.
+  *   alive while the connection is attached. section_owner is the thread that reserved the parallel worker the
+  *   connection serves.
   */
  void
- css_conn_entry::attach_tran_index (int tran_index)
+ css_conn_entry::attach_tran_index (int tran_index, THREAD_ENTRY *section_owner)
  {
    assert (tran_index > LOG_SYSTEM_TRAN_INDEX && attached_tran_index == NULL_TRAN_INDEX);
+   attached_section_owner = section_owner;
    attached_tran_index = tran_index;
  }
 
@@ -3033,6 +3035,17 @@ css_send_req_with_large_buffer (CSS_CONN_ENTRY *conn, int request, unsigned shor
  css_conn_entry::detach_tran_index (void)
  {
    attached_tran_index = NULL_TRAN_INDEX;
+   attached_section_owner = NULL;
+ }
+
+ /*
+  * css_conn_entry::get_attached_section_owner () - the thread that reserved the parallel worker this connection
+  *   serves while attached: it waits for that worker, so it lives as long as the connection is attached
+  */
+ THREAD_ENTRY *
+ css_conn_entry::get_attached_section_owner (void) const
+ {
+   return attached_section_owner;
  }
 
  bool

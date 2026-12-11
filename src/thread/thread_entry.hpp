@@ -359,6 +359,9 @@ namespace cubthread
       pthread_mutex_t m_px_stats_mutex;
       UINT64 *m_px_stats;
       entry *m_px_orig_thread_entry;
+      /* a request thread of a helper connection while it runs the main block of its statement as a parallel worker
+       * of the section its transaction has open (qexec_join_parallel_section ()) */
+      bool m_px_section_member;
       bool m_uses_px_stats;
 
       bool m_skip_end_resource_tracks_in_recycle;
