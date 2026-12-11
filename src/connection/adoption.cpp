@@ -534,13 +534,18 @@ namespace cubconn
       }
       if (binding != nullptr)
 	{
+	  {
+	    std::lock_guard<std::mutex> guard (binding->mutex);
+	    binding->closing = true;
+	  }
+	  UNIT_TEST_STEP ("adopt.cleanup.closing");
 	  std::unique_lock<std::mutex> guard (binding->mutex);
-	  binding->closing = true;
 	  binding->drained.wait (guard, [&binding] { return binding->users == 0; });
 	  binding->tran_index = NULL_TRAN_INDEX;
 	  binding->client_fd = -1;
 	  binding->wake_fd = -1;
 	}
+      UNIT_TEST_STEP ("adopt.cleanup.cleared");
     }
 
     void
@@ -1126,6 +1131,11 @@ namespace cubconn
       return yielded;
     }
 
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+    /* the channel a sign-off picked for its SESSION_END, for a unit test (bridge_adoption_last_end) */
+    static std::atomic<std::uint64_t> bridge_last_end_channel { 0 };
+#endif
+
     void
     registry_session_finished (std::uint32_t token)
     {
@@ -1184,6 +1194,10 @@ namespace cubconn
 	      }
 	  }
       }
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      bridge_last_end_channel = ch != NULL ? ch->id : 0;
+#endif
+      UNIT_TEST_STEP ("adopt.finish.picked");
       if (ch != NULL)
 	{
 	  token_body body;
@@ -1299,6 +1313,8 @@ namespace cubconn
 	  return;
 	}
 
+      UNIT_TEST_STEP ("adopt.handoff.checked");
+
       session_params params;
       params.client_fd = client_fd;
       params.slot_idx = body.slot_idx;
@@ -1375,6 +1391,7 @@ namespace cubconn
 	    m.registry.emplace (token, entry);
 	  }
       }
+      UNIT_TEST_STEP ("adopt.handoff.registered");
       if (refused)
 	{
 	  session_start_release (start, NULL);
@@ -1399,6 +1416,7 @@ namespace cubconn
       ack.client_port = params.client_port;
       if (send_message (ch, msg_op::HANDOFF_ACK, &ack, sizeof (ack)) == NO_ERROR)
 	{
+	  UNIT_TEST_STEP ("adopt.handoff.acked");
 	  session_start_release (start, &params);
 	  return;
 	}
@@ -1959,6 +1977,13 @@ namespace cubconn
 	      break;
 	    }
 
+	  const bool protocol_op = (msg_op) header.op == msg_op::HELLO || (msg_op) header.op == msg_op::HANDOFF
+				   || (msg_op) header.op == msg_op::CANCEL || (msg_op) header.op == msg_op::RESYNC;
+	  if (protocol_op)
+	    {
+	      UNIT_TEST_STEP ("adopt.chan.recv");
+	    }
+
 	  if (ch->remote
 	      && (((msg_op) header.op != msg_op::DIRECT_CONNECT && (msg_op) header.op != msg_op::CANCEL)
 		  || ((msg_op) header.op == msg_op::CANCEL
@@ -2092,6 +2117,10 @@ namespace cubconn
 	    default:
 	      break;		/* unknown ops are skipped for forward compatibility */
 	    }
+	  if (protocol_op)
+	    {
+	      UNIT_TEST_STEP ("adopt.chan.handled");
+	    }
 
 	  if (handoff_fd >= 0)
 	    {
@@ -2182,6 +2211,7 @@ channel_done:
       pthread_setname_np (pthread_self (), "adoption-accept");
       for (;;)
 	{
+	  UNIT_TEST_STEP ("adopt.accept.wait");
 	  int fd = accept (m->listen_fd, NULL, NULL);
 	  if (fd < 0)
 	    {
@@ -2414,6 +2444,7 @@ channel_done:
 	  er_log_debug (ARG_FILE_LINE, "adoption: sessions still registered after %d s; could not stop all sessions\n",
 			wait_secs);
 	  unlink (m->socket_path.c_str ());
+	  UNIT_TEST_STEP ("adopt.stop.exit");
 	  _exit (0);
 	}
 
@@ -2441,6 +2472,7 @@ channel_done:
 	    }
 	}
       channels.clear ();
+      UNIT_TEST_STEP ("adopt.stop.joined");
 
       unlink (m->socket_path.c_str ());
       adoption_Manager = NULL;
@@ -2493,12 +2525,42 @@ channel_done:
       return true;
     }
 
+    /* a unit test reads the channel the last sign-off picked for its SESSION_END (0: none) */
+    std::uint64_t
+    bridge_adoption_last_end (void)
+    {
+      return bridge_last_end_channel;
+    }
+
+    /* a unit test reads whether stop () has begun */
+    bool
+    bridge_adoption_stopping (void)
+    {
+      manager *m = adoption_Manager;
+      return m != NULL && m->stopping.load ();
+    }
+
     /*
-     * bridge_adoption_session () - a unit test reads the session whose connection is fd
-     *   return: false when no registered session holds fd
-     *   token(out): the session's token
-     *   executing(out): a request of the session runs
+     * bridge_adoption_registry () - a unit test reads the tokens of the registry's sessions
+     *   return: false when no manager exists
      */
+    bool
+    bridge_adoption_registry (std::vector<std::uint32_t> *tokens)
+    {
+      manager *m = adoption_Manager;
+      tokens->clear ();
+      if (m == NULL)
+	{
+	  return false;
+	}
+      std::lock_guard<std::mutex> guard (m->registry_mutex);
+      for (const auto &pair : m->registry)
+	{
+	  tokens->push_back (pair.first);
+	}
+      return true;
+    }
+
     /* the transaction of the session whose driver connection has the test's port at its other end */
     bool
     bridge_adoption_session_tran (int client_port, int *tran_index)
@@ -2525,6 +2587,12 @@ channel_done:
       return false;
     }
 
+    /*
+     * bridge_adoption_session () - a unit test reads the session whose connection is fd
+     *   return: false when no registered session holds fd
+     *   token(out): the session's token
+     *   executing(out): a request of the session runs
+     */
     bool
     bridge_adoption_session (int fd, std::uint32_t *token, bool *executing)
     {

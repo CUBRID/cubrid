@@ -512,6 +512,14 @@ namespace brd
 	  {
 	    break;
 	  }
+	/* a message of the handoff protocol arrived; it is applied below */
+	if ((adopt::msg_op) header.op == adopt::msg_op::HELLO_ACK || (adopt::msg_op) header.op == adopt::msg_op::HANDOFF_ACK
+	    || (adopt::msg_op) header.op == adopt::msg_op::HANDOFF_REJECT
+	    || (adopt::msg_op) header.op == adopt::msg_op::RESYNC_REPLY
+	    || (adopt::msg_op) header.op == adopt::msg_op::SESSION_END)
+	  {
+	    UNIT_TEST_STEP ("brd.reader.recv");
+	  }
 
 	if ((adopt::msg_op) header.op == adopt::msg_op::IDLE_HINT)
 	  {
@@ -606,7 +614,9 @@ namespace brd
 	  published = true;
 	}
     }
+    UNIT_TEST_STEP ("brd.reader.erased");
     tokens_drop_for_channel (*m, *ch);
+    UNIT_TEST_STEP ("brd.reader.dropped");
     if (published)
       {
 	/* a dial that got no answer leaves the flag alone: its server is asked again by its own next client,
@@ -742,6 +752,8 @@ namespace brd
 	    }
 	}
     }
+
+    UNIT_TEST_STEP ("brd.req.sent");
 
     /* a driver's connection waits for the server as long as the legacy CAS waited for SERVER_CONNECTED: below
      * zero is no limit, zero takes only a reply that is already here */
@@ -1620,6 +1632,11 @@ brd_wait_for_slot (manager &m)
 	  {
 	    return !m.stopping.load ();
 	  }
+	/* every slot is taken: the driver waits for one up to the deadline */
+	if (UNIT_TEST_CHOICE ("brd.slot_wait_expired", &m, false))
+	  {
+	    return false;
+	  }
 	seen_hint = m.idle_hint_generation;
       }
 
@@ -1712,6 +1729,8 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
   std::memcpy (db_name, db_info.get (), len);
   db_name[len] = '\0';
 
+  UNIT_TEST_STEP ("brd.disp.start");
+
   /* the channels first: a RESYNC may admit survivors of a broker restart or of a dead channel, of this
    * database or of another, and the admission below must count them */
   if (m->resync_pending.exchange (false))
@@ -1726,6 +1745,7 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
       close (job->clt_sock_fd);
       return;
     }
+  UNIT_TEST_STEP ("brd.disp.channel");
 
   /* admission wait: the driver keeps waiting in the queue's stead, same as
    * the idle-CAS wait it replaces (#117 D3), for the inherited budget */
@@ -1737,6 +1757,8 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
       close (job->clt_sock_fd);
       return;
     }
+
+  UNIT_TEST_STEP ("brd.disp.admitted");
 
   adopt::handoff_body body;
   std::memset (&body, 0, sizeof (body));
@@ -1844,6 +1866,7 @@ brd_cancel (unsigned int token, const unsigned char *clt_ip, unsigned short clt_
     }
 
   std::shared_ptr<channel> ch = brd_token_channel (*m, token, clt_ip, clt_port);
+  UNIT_TEST_STEP ("brd.cancel.looked");
   if (ch == NULL)
     {
       return -1;
@@ -2017,6 +2040,62 @@ bridge_brd_channel (const char *db_name, std::uint32_t *refused_types)
       return false;
     }
   *refused_types = it->second->refused_types.load ();
+  return true;
+}
+
+/* the broker's slot count, the generation of the database's channel in its table (0: none) and its token table as
+ * (token, admitting generation) pairs, each read under its own lock */
+bool
+bridge_brd_state (const char *db_name, int *slots, std::uint64_t *published_gen,
+		  std::vector<std::pair<unsigned int, std::uint64_t>> *tokens)
+{
+  brd::manager *m = brd::brd_Manager;
+  if (m == NULL)
+    {
+      return false;
+    }
+  *slots = m->slots_used.load ();
+  *published_gen = 0;
+  {
+    std::lock_guard<std::mutex> guard (m->channels_mutex);
+    auto it = m->channels.find (db_name);
+    if (it != m->channels.end ())
+      {
+	*published_gen = it->second->generation;	/* a killed channel stays in the table until its reader ends */
+      }
+  }
+  tokens->clear ();
+  std::lock_guard<std::mutex> guard (m->tokens_mutex);
+  for (const auto &pair : m->tokens)
+    {
+      tokens->emplace_back (pair.first, pair.second.channel_gen);
+    }
+  return true;
+}
+
+/* whether the next dispatch dials every listening server first (a started broker's re-sync) */
+void
+bridge_brd_resync_pending (bool pending)
+{
+  if (brd::brd_Manager != NULL)
+    {
+      brd::brd_Manager->resync_pending.store (pending);
+    }
+}
+
+/* a driver's job as the peek thread leaves it for the dispatch: its db_info stored under the job's id */
+bool
+bridge_brd_queue_job (int job_id, const char *db_info)
+{
+  brd::manager *m = brd::brd_Manager;
+  if (m == NULL)
+    {
+      return false;
+    }
+  std::unique_ptr<char[]> info (new char[adopt::DRIVER_DB_INFO_SIZE]);
+  std::memcpy (info.get (), db_info, adopt::DRIVER_DB_INFO_SIZE);
+  std::lock_guard<std::mutex> guard (m->db_info_mutex);
+  m->db_info_by_job[job_id] = std::move (info);
   return true;
 }
 

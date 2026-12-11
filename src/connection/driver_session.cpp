@@ -910,6 +910,7 @@ namespace cubconn
 			       DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (CAS_MAKE_PROTO_VER (params.driver_header),
 				   PROTOCOL_V13));
       cas_server_crash_slot_session (db_get_session_id (), tm_Tran_index);
+      UNIT_TEST_STEP ("drv.sess.login");
 
       /* the new-connection defaults capture ux_database_connect performs
        * (cas_execute.c:493): isolation/lock-timeout baselines + sys params */

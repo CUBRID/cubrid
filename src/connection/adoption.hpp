@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 namespace cubconn
 {
@@ -352,6 +353,10 @@ namespace cubconn
     /* a unit test reads the token of the session whose connection is fd and whether a request of it runs */
     bool bridge_adoption_session (int fd, std::uint32_t *token, bool *executing);
     bool bridge_adoption_session_tran (int client_port, int *tran_index);
+    /* the tokens of the registry's sessions */
+    bool bridge_adoption_registry (std::vector<std::uint32_t> *tokens);
+    bool bridge_adoption_stopping (void);
+    std::uint64_t bridge_adoption_last_end (void);
 #endif
     /* read cas_access_control_file again (cas_server_acl_reload) */
     void acl_reload (void);
