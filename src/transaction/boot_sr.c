@@ -117,7 +117,8 @@
 #define BOOT_FORMAT_MAX_LENGTH	500
 #define BOOTSR_MAX_LINE	 500
 
-#define BOOT_LOB_TEMP_DIR_KEYWORD "ces"
+/* ends in '_' so that fileio_lob_remove_matching_dir () matches it as a prefix (ces_NNN) */
+#define BOOT_LOB_TEMP_DIR_KEYWORD "ces_"
 
 typedef struct boot_dbparm BOOT_DB_PARM;
 struct boot_dbparm
@@ -2197,7 +2198,8 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
-  error_code = perfmon_initialize (MAX_NTRANS);
+  /* the statistics are kept per transaction index */
+  error_code = perfmon_initialize (MAX_NTRAN_INDICES);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();

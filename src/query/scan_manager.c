@@ -345,7 +345,7 @@ scan_init_index_scan (INDX_SCAN_ID * isidp, struct btree_iscan_oid_list *oid_lis
   isidp->parallel_pending = NULL;
   isidp->gby_skip = NULL;
   isidp->bitmap_planned = false;
-  isidp->keep_heap_page = false;
+  isidp->bitmap_keep_page = false;
   isidp->bitmap = NULL;
 }
 
@@ -2801,8 +2801,11 @@ scan_open_heap_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 {
   /* Guard: this function is shared by S_HEAP_SCAN and S_HEAP_SCAN_RECORD_INFO.
    * Only plain heap scans may activate the cached scan; record-info scans never do,
-   * defense-in-depth on top of the caller-side eligibility predicate. */
-  scan_id->cached_scan = cached_scan && (scan_type == S_HEAP_SCAN);
+   * defense-in-depth on top of the caller-side eligibility predicate.
+   * Nor does a scan of an MVCC-disabled class (_db_serial, ...): NEXT_VALUE rewrites its row in place, and the same
+   * statement must read that row as it is now, not from a copy of the page made before (CBRD-28684). Every heap scan
+   * open, a parallel worker's inner scan included, passes here. */
+  scan_id->cached_scan = cached_scan && (scan_type == S_HEAP_SCAN) && !mvcc_is_mvcc_disabled_class (cls_oid);
 
   HEAP_SCAN_ID *hsidp;
   DB_TYPE single_node_type = DB_TYPE_NULL;
@@ -4756,12 +4759,6 @@ scan_reset_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
 
 	  /* a scan read again starts its bitmap again */
 	  scan_index_bitmap_free (thread_p, &s_id->s.isid);
-	  /* the pass before let the heap page go at its S_END (scan_handle_single_scan ()) */
-	  assert (!s_id->s.isid.scancache_inited || s_id->s.isid.scan_cache.page_watcher.pgptr == NULL);
-	  if (s_id->s.isid.scancache_inited && s_id->s.isid.scan_cache.page_watcher.pgptr != NULL)
-	    {
-	      pgbuf_ordered_unfix (thread_p, &s_id->s.isid.scan_cache.page_watcher);
-	    }
 	  s_id->s.isid.curr_oidno = -1;
 	  s_id->s.isid.curr_keyno = -1;
 	  s_id->position = S_BEFORE;
@@ -5507,12 +5504,6 @@ call_get_next_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCA
  *  break; //at least one OID found. get out of the loop.
  *}
  */
-
-  if (isidp->scancache_inited && isidp->scan_cache.page_watcher.pgptr != NULL)
-    {
-      /* the heap page of the last OID set's last row: no leaf is read with it held */
-      pgbuf_ordered_unfix (thread_p, &isidp->scan_cache.page_watcher);
-    }
 
   while (1)
     {
@@ -6880,8 +6871,6 @@ scan_index_nl_batch_keep_first (SCAN_ID * scan_id)
     {
       return false;
     }
-  /* the pass skips S_BEFORE of scan_next_index_scan (): it keeps the heap page as one started there does */
-  isidp->scan_cache.cache_last_fix_page = (isidp->keep_heap_page && !scan_id->mvcc_select_lock_needed);
   scan_id->position = S_ON;
   isidp->curr_oidno = -1;
 
@@ -7113,11 +7102,6 @@ scan_next_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      /* Either we are not using ISS, or we are using it, and in this case, we are supposed to be here for the
 	       * first time */
 	      assert_release (!isidp->iss.use || isidp->iss.current_op == ISS_OP_NONE);
-	      /* a scan the block lets keep its heap page gets it back from each lookup, so that the next OID on the page
-	       * is read without a fix (heap_prepare_object_page ()); the page goes before a leaf is read
-	       * (call_get_next_index_oidset ()) and when the pass ends (scan_handle_single_scan ()). A scan that locks
-	       * its rows keeps none */
-	      isidp->scan_cache.cache_last_fix_page = (isidp->keep_heap_page && !scan_id->mvcc_select_lock_needed);
 	      if (isidp->min_max_one_key)
 		{
 		  /* the first key of the pass is the MIN or MAX: no condition above the index can reject it */
@@ -8601,7 +8585,7 @@ scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO 
 	  isidp->scan_cache.cache_last_fix_page = true;
 	  status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, data_filter, isolation);
 	  isidp->scan_cache.cache_last_fix_page = keep_page_save;
-	  if (!isidp->keep_heap_page && isidp->scan_cache.page_watcher.pgptr != NULL)
+	  if (!isidp->bitmap_keep_page && isidp->scan_cache.page_watcher.pgptr != NULL)
 	    {
 	      /* the row was copied: no page stays fixed while a block that may fix other pages works on it */
 	      pgbuf_ordered_unfix (thread_p, &isidp->scan_cache.page_watcher);
@@ -8699,7 +8683,7 @@ scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SC
       assert (sp_scan == S_SUCCESS || sp_scan == S_SUCCESS_CHN_UPTODATE);
     }
 
-  if (!scan_id->fixed && !isidp->keep_heap_page && isidp->scan_cache.page_watcher.pgptr != NULL)
+  if (!scan_id->fixed && !isidp->bitmap_keep_page && isidp->scan_cache.page_watcher.pgptr != NULL)
     {
       /* the heap step of a bitmap heap scan got its page back from the lookup. The row is a copy, and a block that
        * keeps no page evaluates the filter below, which may wait, with no page held */
@@ -9671,16 +9655,11 @@ end:
   /* maintain what is apparently supposed to be an invariant-- S_END implies position is "after" the scan */
   if (result == S_END)
     {
-      /* a fixed heap scan that stopped at its first match, or an index scan that keeps the heap page of its last
-       * row, still holds its page: release it before the outer scans of the chain move */
+      /* a fixed heap scan that stopped at its first match still holds its page: release it before the outer scans
+       * of the chain move */
       if (s_id->type == S_HEAP_SCAN && s_id->s.hsid.scan_cache.page_watcher.pgptr != NULL)
 	{
 	  pgbuf_ordered_unfix (thread_p, &s_id->s.hsid.scan_cache.page_watcher);
-	}
-      else if (s_id->type == S_INDX_SCAN && s_id->s.isid.scancache_inited
-	       && s_id->s.isid.scan_cache.page_watcher.pgptr != NULL)
-	{
-	  pgbuf_ordered_unfix (thread_p, &s_id->s.isid.scan_cache.page_watcher);
 	}
       if (s_id->direction != S_BACKWARD)
 	{
@@ -11373,6 +11352,22 @@ scan_add_oos_read_stats (OOS_READ_STATS * total, const OOS_READ_STATS * since, c
   perfmon_add_timeval (&total->elapsed, &since_elapsed, &now_elapsed);
   total->fetches += now->fetches - since->fetches;
   total->ioreads += now->ioreads - since->ioreads;
+}
+
+/*
+ * scan_bound_oos_read_time () - keep a scan's OOS read time within the scan's time
+ *
+ * A parallel scan adds its longest worker's OOS read time to the leader's scan statistics, but the scan's time
+ * is only the leader's time inside the scan. With row-by-row gather the leader does not wait for the workers
+ * while it is outside the scan, so a worker can spend longer reading OOS values than the leader spends in the
+ * scan (CBRD-28074). No more than the scan's time can have gone to OOS reads, so the OOS time stops there.
+ */
+void
+scan_bound_oos_read_time (OOS_READ_STATS * oos_reads, const struct timeval *elapsed_scan)
+{
+  struct timeval scan_time = *elapsed_scan;
+
+  perfmon_update_min_timeval (&oos_reads->elapsed, &scan_time);
 }
 
 #if defined (SERVER_MODE)

@@ -46,10 +46,13 @@
 #include "server_support.h"
 #endif /* SERVER_MODE */
 #include "memory_alloc.h"
+#include "object_representation.h"
 #include "page_buffer.h"
+#include "slotted_page.h"
 #include "storage_common.h"
 #include "system_parameter.h"
 #include "fault_injection.h"
+#include "xserver_interface.h"
 
 #if !defined(WINDOWS)
 #include "tcp.h"		/* for css_gethostid */
@@ -65,6 +68,9 @@
 
 /* The following two are for getpid */
 #include <sys/types.h>
+#include <pthread.h>
+/* XID, which the CAS stores as the global transaction information (src/broker/xa.h includes the same) */
+#include "xa_xid.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -75,6 +81,10 @@
 /* Entries replayed per batch from the prepare record's lock array, bounding the working buffer no matter how many
  * locks the transaction held. */
 #define LOG_2PC_LOCK_CHUNK 512
+
+/* Guards the gtrinfo and coord pointers of every tdes against being freed while tranlist --global copies them from
+ * another thread. Taken last (it is a leaf): nothing else is acquired while it is held. */
+static pthread_mutex_t log_2pc_Gtrinfo_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Variables */
 struct log_2pc_global_data
@@ -98,6 +108,11 @@ struct log_2pc_global_data log_2pc_Userfun = { NULL, NULL, NULL, NULL, NULL, NUL
 #endif
 
 static void log_2pc_restore_mvccid_from_locks (log_tdes * tdes, const LK_ACQUIRED_LOCKS * acq_locks);
+static void log_2pc_set_xa_gtrid (LOG_TDES * tdes);
+static bool log_2pc_is_same_global_tran (const LOG_TDES * tdes1, const LOG_TDES * tdes2);
+static LOG_2PC_PREPARED_SLOT_KIND log_2pc_get_prepared_slot (const LOG_TDES * tdes);
+static int log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int gtrid);
+static void log_2pc_release_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static int log_2pc_reacquire_lock_chunk (THREAD_ENTRY * thread_p, log_tdes * tdes, LK_ACQ_LOCK * locks,
 					 unsigned int nlocks);
 static int log_2pc_get_num_participants (int *partid_len, void **block_particps_ids);
@@ -108,6 +123,7 @@ static int log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 static TRAN_STATE log_2pc_commit_second_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool * decision);
 static void log_2pc_append_start (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_2pc_append_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE decsion);
+static int log_2pc_log_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static LOG_TDES *log_2pc_find_tran_descriptor (int gtrid);
 static int log_2pc_attach_client (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_TDES * client_tdes);
 static void log_2pc_recovery_prepare (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * log_lsa,
@@ -658,7 +674,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 #else
 	  /* SA mode: no daemon/queue; run send decision and _db_global_tran delete in a system transaction */
 	  log_sysop_start (thread_p);
-	  error = dblink_2pc_send_decision_one_participant (tdes->gtrid, &participants[i], *decision);
+	  error = dblink_2pc_send_decision_one_participant (tdes->gtrid, &participants[i], *decision, NULL, 0);
 	  if (error == NO_ERROR)
 	    {
 	      int del_err = dblink_global_tran_delete_row (thread_p, tdes->gtrid, participants[i].conn_handle);
@@ -994,18 +1010,26 @@ log_2pc_set_global_tran_info (THREAD_ENTRY * thread_p, int gtrid, void *info, in
 		}
 
 	      /* Set the global transaction information. If already set, overwrite it. */
-	      if (tdes->gtrinfo.info_data != NULL)
-		{
-		  free_and_init (tdes->gtrinfo.info_data);
-		}
-	      tdes->gtrinfo.info_data = malloc (size);
-	      if (tdes->gtrinfo.info_data == NULL)
+	      void *new_info = malloc (size);
+	      void *old_info;
+
+	      if (new_info == NULL)
 		{
 		  TR_TABLE_CS_EXIT (thread_p);
 		  return ER_OUT_OF_VIRTUAL_MEMORY;
 		}
+	      (void) memcpy (new_info, info, size);
+
+	      log_2pc_gtrinfo_lock ();
+	      old_info = tdes->gtrinfo.info_data;
+	      tdes->gtrinfo.info_data = new_info;
 	      tdes->gtrinfo.info_length = size;
-	      (void) memcpy (tdes->gtrinfo.info_data, info, size);
+	      log_2pc_gtrinfo_unlock ();
+
+	      if (old_info != NULL)
+		{
+		  free_and_init (old_info);
+		}
 
 	      TR_TABLE_CS_EXIT (thread_p);
 	      return NO_ERROR;
@@ -1431,6 +1455,282 @@ error:
 }
 
 /*
+ * log_2pc_set_xa_gtrid - Copy the global transaction of the XA XID in the global transaction information
+ *
+ * return: nothing
+ *
+ *   tdes(in/out): Transaction descriptor of the transaction that is about to prepare; only its own thread calls this
+ *
+ * NOTE: The CAS of an XA branch (DBLink 2PC, CCI XA) stores the XID of the branch as its global transaction
+ *       information (fn_xa_prepare ()); both include the XID of xa_xid.h.
+ *       Information of another size is not an XID and gets no global transaction (xa_format_id -1).
+ *       The copy lets log_2pc_reserve_prepared_slot () compare other transactions: their gtrinfo can be freed under it.
+ */
+static void
+log_2pc_set_xa_gtrid (LOG_TDES * tdes)
+{
+  static_assert (LOG_2PC_XA_MAX_GTRID_SIZE == MAXGTRIDSIZE, "the copy in LOG_TDES holds the longest gtrid");
+  const XID *xid;
+
+  tdes->xa_format_id = -1;
+  tdes->xa_gtrid_length = 0;
+
+  if (tdes->gtrinfo.info_length != (int) sizeof (XID) || tdes->gtrinfo.info_data == NULL)
+    {
+      return;
+    }
+
+  xid = (const XID *) tdes->gtrinfo.info_data;
+  if (xid->formatID == -1 || xid->gtrid_length <= 0 || xid->gtrid_length > LOG_2PC_XA_MAX_GTRID_SIZE)
+    {
+      return;
+    }
+
+  memcpy (tdes->xa_gtrid, xid->data, (size_t) xid->gtrid_length);
+  tdes->xa_gtrid_length = (int) xid->gtrid_length;
+  tdes->xa_format_id = (int) xid->formatID;
+}
+
+/*
+ * log_2pc_is_same_global_tran - Do two transaction branches carry the same XA global transaction?
+ *
+ * return: true when both carry an XA XID with the same format and global transaction id
+ *
+ *   tdes1(in): Transaction descriptor of the transaction that is about to prepare
+ *   tdes2(in): Transaction descriptor of another transaction; read under TR_TABLE_CS
+ *
+ * NOTE: Two branches of one global transaction differ only in their branch qualifier. The converse does not hold:
+ *       the global transaction id of DBLink (log_2pc_make_global_tran_id ()) repeats, within one coordinator every
+ *       1057 transactions and across coordinators by chance, and an XA client may reuse one. So a match is only a
+ *       likely relation, and the slots it gives are limited (NUM_PREPARED_SAME_GLOBAL_TRANS).
+ *       logtb_clear_tdes () clears the fields of tdes2 without TR_TABLE_CS; reading them while it does gives a wrong
+ *       answer for a transaction that is ending, never a read of freed memory.
+ */
+static bool
+log_2pc_is_same_global_tran (const LOG_TDES * tdes1, const LOG_TDES * tdes2)
+{
+  int length = tdes1->xa_gtrid_length;
+
+  if (tdes1->xa_format_id == -1 || length <= 0 || length > LOG_2PC_XA_MAX_GTRID_SIZE)
+    {
+      return false;
+    }
+
+  return (tdes2->xa_format_id == tdes1->xa_format_id && tdes2->xa_gtrid_length == length
+	  && memcmp (tdes2->xa_gtrid, tdes1->xa_gtrid, (size_t) length) == 0);
+}
+
+/*
+ * log_2pc_get_prepared_slot - The prepared slot a transaction holds
+ *
+ * return: LOG_2PC_NO_PREPARED_SLOT when it holds none
+ *
+ *   tdes(in): Transaction descriptor; read under TR_TABLE_CS
+ *
+ * NOTE: A transaction holds its slot from log_2pc_reserve_prepared_slot () until its decision: while it is still
+ *       active (preparing) or prepared. A transaction that recovery restored as prepared holds a regular slot.
+ */
+static LOG_2PC_PREPARED_SLOT_KIND
+log_2pc_get_prepared_slot (const LOG_TDES * tdes)
+{
+  if (tdes->trid == NULL_TRANID)
+    {
+      return LOG_2PC_NO_PREPARED_SLOT;
+    }
+
+  if (LOG_ISTRAN_2PC_PREPARE (tdes))
+    {
+      return (tdes->prepared_slot == LOG_2PC_PREPARED_SAME_GLOBAL_SLOT
+	      ? LOG_2PC_PREPARED_SAME_GLOBAL_SLOT : LOG_2PC_PREPARED_SLOT);
+    }
+
+  if (LOG_ISTRAN_ACTIVE (tdes))
+    {
+      return (LOG_2PC_PREPARED_SLOT_KIND) tdes->prepared_slot;
+    }
+
+  return LOG_2PC_NO_PREPARED_SLOT;
+}
+
+/*
+ * log_2pc_reserve_prepared_slot - Check the global transaction id, and take one of the transaction indices kept for
+ *                                 prepared transactions
+ *
+ * return: NO_ERROR, ER_LOG_2PC_NON_UNIQUE_GTID, ER_LOG_UNKNOWN_TRANINDEX, or ER_LOG_2PC_TOO_MANY_PREPARED when every
+ *         slot is taken
+ *
+ *   tdes(in/out): Transaction descriptor of the transaction that is about to prepare
+ *   gtrid(in): Its global transaction id, which no other transaction may use
+ *
+ * NOTE: A prepared transaction keeps its transaction index until its decision arrives, also after its client leaves,
+ *       and the connection limit does not count it. The transaction table has NUM_PREPARED_TRANS indices on top of
+ *       the connections for such transactions, so the number of prepared transactions must stay within it.
+ *       Otherwise they could take every index and leave none for the connection that delivers their decision, and
+ *       the database would refuse every connection for good.
+ *
+ *       When every slot is taken, the prepare fails at once instead of waiting for a slot. The decision that frees a
+ *       slot comes only after the coordinator has prepared all the branches of its transaction, so a prepare that
+ *       waits can wait for itself: for a branch of its own global transaction prepared here before it, or for a
+ *       transaction that waits, on another participant, for a slot this one would get.
+ *
+ *       A branch of a global transaction that already holds a slot here takes one of the NUM_PREPARED_SAME_GLOBAL_TRANS
+ *       slots kept for this, so that a transaction with two connections to this database is not aborted. Those slots
+ *       have a limit of their own, so the transaction table holds every prepared transaction in any case.
+ *
+ *       The slot is marked in tdes, so a transaction counts once, whether it is preparing or prepared, and from one
+ *       scan of the table under one TR_TABLE_CS. The caller gives the slot back with log_2pc_release_prepared_slot ()
+ *       if the prepare fails; otherwise the transaction holds it until its decision (log_2pc_get_prepared_slot ()).
+ */
+static int
+log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int gtrid)
+{
+  const int max_prepared = NUM_PREPARED_TRANS;
+  const int max_same_global = NUM_PREPARED_SAME_GLOBAL_TRANS;
+  int num_prepared = 0;
+  int num_same_global = 0;
+  bool same_global_tran_prepared = false;
+  LOG_2PC_PREPARED_SLOT_KIND slot;
+  LOG_TDES *other_tdes;
+  int i;
+
+  /* only this thread writes the fields of tdes */
+  log_2pc_set_xa_gtrid (tdes);
+
+  /* Check if the given global transaction identifier is unique. Perform a linear search on the transaction table and
+   * make sure that the given identifier is not being used by another transaction. Since the number of entries in the
+   * transaction table is expected to be reasonably small, there is no need to use a hashing mechanism here. */
+
+  TR_TABLE_CS_ENTER (thread_p);
+
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+    {
+      other_tdes = LOG_FIND_TDES (i);
+      if (other_tdes == NULL)
+	{
+	  TR_TABLE_CS_EXIT (thread_p);
+	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1,
+		  LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+	  return ER_LOG_UNKNOWN_TRANINDEX;
+	}
+
+      if (other_tdes == tdes || other_tdes->trid == NULL_TRANID)
+	{
+	  continue;
+	}
+
+      if (other_tdes->gtrid != LOG_2PC_NULL_GTRID && other_tdes->gtrid == gtrid)
+	{
+	  /* This gtrid is not unique; It is already been used */
+	  TR_TABLE_CS_EXIT (thread_p);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_NON_UNIQUE_GTID, 1, gtrid);
+	  return ER_LOG_2PC_NON_UNIQUE_GTID;
+	}
+
+      slot = log_2pc_get_prepared_slot (other_tdes);
+      if (slot == LOG_2PC_NO_PREPARED_SLOT)
+	{
+	  continue;
+	}
+
+      if (slot == LOG_2PC_PREPARED_SAME_GLOBAL_SLOT)
+	{
+	  num_same_global++;
+	}
+      else
+	{
+	  num_prepared++;
+	}
+      if (!same_global_tran_prepared && log_2pc_is_same_global_tran (tdes, other_tdes))
+	{
+	  same_global_tran_prepared = true;
+	}
+    }
+
+  if (same_global_tran_prepared && num_same_global < max_same_global)
+    {
+      slot = LOG_2PC_PREPARED_SAME_GLOBAL_SLOT;
+    }
+  else if (num_prepared < max_prepared)
+    {
+      slot = LOG_2PC_PREPARED_SLOT;
+    }
+  else
+    {
+      TR_TABLE_CS_EXIT (thread_p);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_TOO_MANY_PREPARED, 1, num_prepared + num_same_global);
+      return ER_LOG_2PC_TOO_MANY_PREPARED;
+    }
+
+  tdes->prepared_slot = slot;
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return NO_ERROR;
+}
+
+/*
+ * log_2pc_release_prepared_slot - Give back the slot taken by log_2pc_reserve_prepared_slot () when the prepare fails
+ *
+ * return: nothing
+ *
+ *   tdes(in/out): Transaction descriptor of the transaction whose prepare failed
+ */
+static void
+log_2pc_release_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  TR_TABLE_CS_ENTER (thread_p);
+  assert (tdes->prepared_slot != LOG_2PC_NO_PREPARED_SLOT);
+  tdes->prepared_slot = LOG_2PC_NO_PREPARED_SLOT;
+  TR_TABLE_CS_EXIT (thread_p);
+}
+
+/*
+ * log_2pc_log_saved_spaces - log the space the transaction saved for its undo, just before it prepares
+ *
+ * return: error code or NO_ERROR
+ *
+ *   tdes(in): transaction about to log its 2PC prepare
+ *
+ * Note: Other transactions cannot take the space a transaction freed on a page until it ends, so that its rollback
+ *       can put the old records back (spage_save_space). The saved space lives only in memory. A prepared transaction
+ *       may be rolled back after a restart, so restart recovery reads the space back from this record
+ *       (log_recovery_2pc_restore_saved_spaces).
+ */
+static int
+log_2pc_log_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  char *data;
+  int length;
+  int error_code;
+  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  LOG_CRUMB redo_crumb;
+  LOG_PRIOR_NODE *node;
+
+  error_code = spage_pack_saved_spaces_for_2pc (thread_p, tdes->first_save_entry, &data, &length);
+  if (error_code != NO_ERROR || data == NULL)
+    {
+      return error_code;
+    }
+
+  /* Append directly rather than through log_append_redo_data2, which returns nothing when it cannot allocate the
+   * record: a prepare record without this one loses the saved space. */
+  redo_crumb.data = data;
+  redo_crumb.length = length;
+  node = prior_lsa_alloc_and_copy_crumbs (thread_p, LOG_REDO_DATA, RVSP_2PC_SAVED_SPACES, &addr, 0, NULL, 1,
+					  &redo_crumb);
+  if (node == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+    }
+  else
+    {
+      (void) prior_lsa_next_record (thread_p, node, tdes);
+    }
+
+  db_private_free_and_init (thread_p, data);
+  return error_code;
+}
+
+/*
  * log_2pc_prepare_global_tran - Prepare the transaction to commit
  *
  * return: TRAN_STATE
@@ -1457,16 +1757,18 @@ TRAN_STATE
 log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 {
   LOG_TDES *tdes;		/* Transaction descriptor */
-  LOG_TDES *other_tdes;		/* Transaction descriptor */
   LOG_REC_2PC_PREPCOMMIT *prepared;	/* A prepare to commit log record */
   LK_ACQUIRED_LOCKS acq_locks;	/* List of acquired locks */
   bool decision;		/* The decision: success or failure */
   TRAN_STATE state;		/* The state of the transaction */
   int size;
-  int i;
   int tran_index;
   LOG_PRIOR_NODE *node;
   LOG_LSA start_lsa;
+  int error_code;
+#if !defined (NDEBUG)
+  LOG_LSA stats_lsa;
+#endif
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -1513,33 +1815,13 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	}
     }
 
-  /* Check if the given global transaction identifier is unique. Perform a linear search on the transaction table and
-   * make sure that the given identifier is not being used by another transaction. Since the number of entries in the
-   * transaction table is expected to be reasonably small, there is no need to use a hashing mechanism here. */
-
-  TR_TABLE_CS_ENTER (thread_p);
-
-  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+  /* Check that the global transaction id is unique, and take a prepared slot, in one scan of the table */
+  error_code = log_2pc_reserve_prepared_slot (thread_p, tdes, gtrid);
+  if (error_code != NO_ERROR)
     {
-      other_tdes = LOG_FIND_TDES (i);
-      if (other_tdes == NULL)
-	{
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1,
-		  LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-	  TR_TABLE_CS_EXIT (thread_p);
-	  return TRAN_UNACTIVE_UNKNOWN;
-	}
-
-      if (other_tdes != tdes && other_tdes->trid != NULL_TRANID && other_tdes->gtrid != LOG_2PC_NULL_GTRID
-	  && other_tdes->gtrid == gtrid)
-	{
-	  /* This gtrid is not unique; It is already been used */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_NON_UNIQUE_GTID, 1, gtrid);
-	  TR_TABLE_CS_EXIT (thread_p);
-	  return tdes->state;
-	}
+      ASSERT_ERROR ();
+      return error_code == ER_LOG_UNKNOWN_TRANINDEX ? TRAN_UNACTIVE_UNKNOWN : tdes->state;
     }
-  TR_TABLE_CS_EXIT (thread_p);
 
   /*
    * Check if the current site is not only a participant but also a
@@ -1560,11 +1842,36 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
       state = log_2pc_commit (thread_p, tdes, LOG_2PC_EXECUTE_PREPARE, &decision);
       if (decision == false)
 	{
+	  /* With CCI_XA the nested 2PC completes the transaction in phase 1 (log_complete ()), and logtb_clear_tdes ()
+	   * has given the slot back already. */
+	  if (tdes->prepared_slot != LOG_2PC_NO_PREPARED_SLOT)
+	    {
+	      log_2pc_release_prepared_slot (thread_p, tdes);
+	    }
 	  return state;
 	}
 
       /* Now proceed as participant of the distributed transaction */
     }
+
+  /* Restart finds the record of the saved space before the unique statistics record, or before the prepare record
+   * when the transaction logs no statistics. */
+  if (log_2pc_log_saved_spaces (thread_p, tdes) != NO_ERROR)
+    {
+      return TRAN_UNACTIVE_UNKNOWN;
+    }
+
+  /* The commit applies the unique statistics the transaction collected in memory. Restart reads them back from this
+   * record to commit an in-doubt transaction. It finds the record as the one before the prepare record in the
+   * transaction's chain (prev_tranlsa), so the transaction must log nothing between the two; the lock release below
+   * logs nothing. Logging before the release keeps the shared locks when it fails. */
+  if (logtb_tran_log_unique_stats_for_2pc (thread_p, tdes) != NO_ERROR)
+    {
+      return TRAN_UNACTIVE_UNKNOWN;
+    }
+#if !defined (NDEBUG)
+  stats_lsa = tdes->tail_lsa;
+#endif
 
   lock_unlock_all_shared_get_all_exclusive (thread_p, &acq_locks);
 
@@ -1592,6 +1899,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	  free_and_init (acq_locks.locks);
 	}
 
+      log_2pc_release_prepared_slot (thread_p, tdes);
       return TRAN_UNACTIVE_UNKNOWN;
     }
 
@@ -1606,6 +1914,10 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   /* Dead field, but the header is malloc'd: unassigned means indeterminate bytes in the log. */
   prepared->num_page_locks = 0;
 
+#if !defined (NDEBUG)
+  /* the prepare record must follow the statistics record in the transaction's chain */
+  assert (LSA_EQ (&tdes->tail_lsa, &stats_lsa));
+#endif
   start_lsa = prior_lsa_next_record (thread_p, node, tdes);
 
   if (acq_locks.locks != NULL)
@@ -1618,7 +1930,10 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    * the commitment of the transaction if the coordinator requests commit
    */
 
+  tdes->prepare_time = (INT64) time (NULL) * 1000;
+  tdes->prepare_restored = false;
   tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
+  /* it holds its prepared slot until its decision */
   logpb_flush_pages (thread_p, &start_lsa);
 
   return tdes->state;
@@ -1709,6 +2024,9 @@ log_2pc_read_prepare (THREAD_ENTRY * thread_p, int acquire_locks, log_tdes * tde
   tdes->client.set_system_internal_with_user (prepared->user_name);
 
   tdes->gtrid = prepared->gtrid;
+  /* restored in doubt: the prepare happened before the restart, at a time the log does not keep */
+  tdes->prepare_time = (INT64) time (NULL) * 1000;
+  tdes->prepare_restored = true;
   tdes->gtrinfo.info_length = prepared->gtrinfo_length;
   /* Read before the first advance: it may refetch the page prepared points into. */
   remaining = prepared->num_locks;
@@ -1787,6 +2105,9 @@ log_2pc_read_prepare (THREAD_ENTRY * thread_p, int acquire_locks, log_tdes * tde
   tdes->client.set_system_internal_with_user (prepared->user_name);
 
   tdes->gtrid = prepared->gtrid;
+  /* restored in doubt: the prepare happened before the restart, at a time the log does not keep */
+  tdes->prepare_time = (INT64) time (NULL) * 1000;
+  tdes->prepare_restored = true;
   tdes->gtrinfo.info_length = prepared->gtrinfo_length;
   /* Read before the first advance: it may refetch the page prepared points into. */
   remaining = prepared->num_locks;
@@ -2008,21 +2329,26 @@ log_2pc_append_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE d
 log_tdes *
 log_2pc_alloc_coord_info (log_tdes * tdes, int num_particps, int particp_id_length, void *block_particps_ids)
 {
+  LOG_2PC_COORDINATOR *coord;
+
   /* Initialize the coordinator information */
-  tdes->coord = (LOG_2PC_COORDINATOR *) malloc (sizeof (LOG_2PC_COORDINATOR));
-  if (tdes->coord == NULL)
+  coord = (LOG_2PC_COORDINATOR *) malloc (sizeof (LOG_2PC_COORDINATOR));
+  if (coord == NULL)
     {
       return NULL;
     }
-  else
-    {
-      tdes->coord->num_particps = num_particps;
-      tdes->coord->particp_id_length = particp_id_length;
-      tdes->coord->block_particps_ids = block_particps_ids;
+
+  coord->num_particps = num_particps;
+  coord->particp_id_length = particp_id_length;
+  coord->block_particps_ids = block_particps_ids;
 #ifdef LOG_2PC_ACK_RECV_REQUIRED
-      tdes->coord->ack_received = NULL;
+  coord->ack_received = NULL;
 #endif
-    }
+
+  /* publish it whole: tranlist --global reads it from another thread */
+  log_2pc_gtrinfo_lock ();
+  tdes->coord = coord;
+  log_2pc_gtrinfo_unlock ();
 
   return tdes;
 }
@@ -2040,22 +2366,56 @@ log_2pc_alloc_coord_info (log_tdes * tdes, int num_particps, int particp_id_leng
 void
 log_2pc_free_coord_info (log_tdes * tdes)
 {
-  if (tdes->coord != NULL)
+  LOG_2PC_COORDINATOR *coord;
+
+  if (tdes->coord == NULL)
+    {
+      /* only the owner sets it: nothing to free, and no need for the lock */
+      return;
+    }
+
+  /* unpublish it first: tranlist --global reads it from another thread */
+  log_2pc_gtrinfo_lock ();
+  coord = tdes->coord;
+  tdes->coord = NULL;
+  log_2pc_gtrinfo_unlock ();
+
+  if (coord != NULL)
     {
 #ifdef LOG_2PC_ACK_RECV_REQUIRED
-      if (tdes->coord->ack_received != NULL)
+      if (coord->ack_received != NULL)
 	{
-	  free_and_init (tdes->coord->ack_received);
+	  free_and_init (coord->ack_received);
 	}
 #endif
 
-      if (tdes->coord->block_particps_ids != NULL)
+      if (coord->block_particps_ids != NULL)
 	{
-	  free_and_init (tdes->coord->block_particps_ids);
+	  free_and_init (coord->block_particps_ids);
 	}
 
-      free_and_init (tdes->coord);
+      free_and_init (coord);
     }
+}
+
+/*
+ * log_2pc_gtrinfo_lock - lock the gtrinfo and coord pointers of all tdes
+ *
+ * Note: a leaf lock; acquire nothing while holding it.
+ */
+void
+log_2pc_gtrinfo_lock (void)
+{
+  pthread_mutex_lock (&log_2pc_Gtrinfo_mutex);
+}
+
+/*
+ * log_2pc_gtrinfo_unlock - unlock what log_2pc_gtrinfo_lock locked
+ */
+void
+log_2pc_gtrinfo_unlock (void)
+{
+  pthread_mutex_unlock (&log_2pc_Gtrinfo_mutex);
 }
 
 /*
@@ -2709,6 +3069,9 @@ log_2pc_recovery (THREAD_ENTRY * thread_p)
 
       LOG_SET_CURRENT_TRAN_INDEX (thread_p, i);
 
+      /* a recovered transaction does not tell which catalogs it changed, so its commit moves the authorization epoch */
+      tdes->auth_modified = true;
+
       switch (tdes->state)
 	{
 	case TRAN_UNACTIVE_2PC_COLLECTING_PARTICIPANT_VOTES:
@@ -2848,4 +3211,389 @@ log_2pc_clear_and_is_tran_distributed (log_tdes * tdes)
 {
   log_2pc_free_coord_info (tdes);
   return log_2pc_is_tran_distributed (tdes);
+}
+
+/*
+ *       		 tranlist --global
+ */
+
+/* Text of a gtrid or bqual of an XID: decimal for a 4-byte value (what DBLink sends), "0x" + hex otherwise */
+#define LOG_2PC_XID_TEXT_SIZE (2 + 2 * 64 + 1)
+#define LOG_2PC_PROGRAM_NAME_SIZE 256
+
+/* A transaction in 2PC on this server, copied under the transaction table critical section */
+typedef struct log_2pc_branch_snapshot LOG_2PC_BRANCH_SNAPSHOT;
+struct log_2pc_branch_snapshot
+{
+  int tran_index;
+  int state;
+  int gtrid;			/* local global transaction id of the branch */
+  int loose_end;
+  int restored;
+  int process_id;
+  int format_id;		/* XID format id; valid only if gtrid_text is not empty */
+  INT64 prepare_time;
+  char gtrid_text[LOG_2PC_XID_TEXT_SIZE];
+  char bqual_text[LOG_2PC_XID_TEXT_SIZE];
+  char db_user[DB_MAX_USER_LENGTH + 1];
+  char host_name[CUB_MAXHOSTNAMELEN];
+  char program_name[LOG_2PC_PROGRAM_NAME_SIZE];
+};
+
+/* A participant of a transaction this server coordinates, while the transaction runs its 2PC */
+typedef struct log_2pc_coord_snapshot LOG_2PC_COORD_SNAPSHOT;
+struct log_2pc_coord_snapshot
+{
+  int tran_index;
+  int state;
+  int gtrid;
+  int bqual;
+  char conn_url[MAX_LEN_CONNECTION_URL + 1];
+  char user_name[DB_MAX_USER_LENGTH + 1];
+};
+
+/*
+ * log_2pc_xid_part_text - Format the gtrid or bqual part of an XID
+ */
+static void
+log_2pc_xid_part_text (const char *part, int length, char *text, int text_size)
+{
+  int i, n;
+
+  if (length == (int) sizeof (int))
+    {
+      int value;
+
+      memcpy (&value, part, sizeof (int));
+      snprintf (text, text_size, "%d", value);
+      return;
+    }
+
+  n = snprintf (text, text_size, "0x");
+  for (i = 0; i < length && n + 2 < text_size; i++)
+    {
+      n += snprintf (text + n, text_size - n, "%02x", (unsigned char) part[i]);
+    }
+}
+
+/*
+ * log_2pc_is_branch_tdes - Is the transaction a branch of a global transaction in 2PC?
+ *
+ *   tdes(in): transaction descriptor
+ *
+ * NOTE: a local commit also passes TRAN_UNACTIVE_WILL_COMMIT (and TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE), which
+ *       LOG_ISTRAN_2PC () counts as 2PC; a branch always has a gtrid (prepare refuses a transaction without one).
+ */
+static bool
+log_2pc_is_branch_tdes (const log_tdes * tdes)
+{
+  return tdes->gtrid != LOG_2PC_NULL_GTRID && LOG_ISTRAN_2PC (tdes);
+}
+
+/*
+ * log_2pc_format_xid - Read the XID that the broker (CAS) stores as the global transaction information of an XA
+ *                      branch: formatID, gtrid_length and bqual_length as longs, then the gtrid and bqual bytes.
+ *
+ *   info(in), length(in): the global transaction information
+ *   branch(out): format_id, gtrid_text and bqual_text; gtrid_text stays empty if the information is not an XID
+ *                (a 0-byte part of an XID is "0x", so an XID never leaves it empty)
+ */
+static void
+log_2pc_format_xid (const char *info, int length, LOG_2PC_BRANCH_SNAPSHOT * branch)
+{
+  long header[3];		/* formatID, gtrid_length, bqual_length */
+  long gtrid_length, bqual_length;
+
+  branch->format_id = -1;
+  branch->gtrid_text[0] = '\0';
+  branch->bqual_text[0] = '\0';
+
+  if (info == NULL || length < (int) sizeof (header))
+    {
+      return;
+    }
+
+  memcpy (header, info, sizeof (header));
+  gtrid_length = header[1];
+  bqual_length = header[2];
+  if (gtrid_length < 0 || gtrid_length > 64 || bqual_length < 0 || bqual_length > 64
+      || (long) sizeof (header) + gtrid_length + bqual_length > length)
+    {
+      return;
+    }
+
+  branch->format_id = (int) header[0];
+  log_2pc_xid_part_text (info + sizeof (header), (int) gtrid_length, branch->gtrid_text, LOG_2PC_XID_TEXT_SIZE);
+  log_2pc_xid_part_text (info + sizeof (header) + gtrid_length, (int) bqual_length, branch->bqual_text,
+			 LOG_2PC_XID_TEXT_SIZE);
+}
+
+/*
+ * log_2pc_pack_time - Pack a wall clock time in msec as two ints; or_pack_int64 aligns to the absolute address,
+ *                     which the reply buffer of the client does not share with this one.
+ */
+static char *
+log_2pc_pack_time (char *ptr, INT64 msec)
+{
+  ptr = or_pack_int (ptr, (int) (msec >> 32));
+  return or_pack_int (ptr, (int) (msec & 0xFFFFFFFF));
+}
+
+/*
+ * xlog_2pc_get_pack_global_tran_info - Pack the distributed (2PC) transaction information for tranlist --global
+ *
+ * return: NO_ERROR or error code
+ *
+ *   buffer_p(out): malloc'ed buffer; the caller frees it
+ *   size_p(out): its size
+ *
+ * Note: Three lists, each a count and its entries:
+ *         - transactions in 2PC on this server that are not coordinated by it: XA branches prepared here,
+ *           the participant side of DBLink 2PC, with their XID
+ *         - one entry per participant of each transaction this server coordinates while it runs its 2PC
+ *         - the decisions this server, as a DBLink coordinator, has not delivered yet (the 2PC daemon queue)
+ *       No password is packed.
+ */
+int
+xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, int *size_p)
+{
+  LOG_2PC_BRANCH_SNAPSHOT *branches = NULL;
+  LOG_2PC_COORD_SNAPSHOT *coords = NULL;
+#if defined (CCI_XA) && defined (SERVER_MODE)
+  DBLINK_2PC_PENDING *pending = NULL;
+#endif
+  int num_branches = 0, num_coords = 0, num_pending = 0;
+  int max_branches = 0, max_coords = 0;
+  int i, size;
+  char *buffer = NULL, *ptr;
+  LOG_TDES *tdes;
+  int error_code = NO_ERROR;
+  INT64 now = (INT64) time (NULL) * 1000;
+
+  *buffer_p = NULL;
+  *size_p = 0;
+
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+
+  /* size the snapshot arrays; nothing below can add a tdes while we hold the table */
+  log_2pc_gtrinfo_lock ();
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+    {
+      tdes = log_Gl.trantable.all_tdes[i];
+      if (tdes == NULL || tdes->trid == NULL_TRANID || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX)
+	{
+	  continue;
+	}
+      if (tdes->coord != NULL)
+	{
+	  max_coords += tdes->coord->num_particps;
+	}
+      else if (log_2pc_is_branch_tdes (tdes))
+	{
+	  max_branches++;
+	}
+    }
+  log_2pc_gtrinfo_unlock ();
+
+  if (max_branches > 0)
+    {
+      branches = (LOG_2PC_BRANCH_SNAPSHOT *) malloc (max_branches * sizeof (LOG_2PC_BRANCH_SNAPSHOT));
+      if (branches == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  max_branches * sizeof (LOG_2PC_BRANCH_SNAPSHOT));
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  TR_TABLE_CS_EXIT (thread_p);
+	  goto end;
+	}
+    }
+  if (max_coords > 0)
+    {
+      coords = (LOG_2PC_COORD_SNAPSHOT *) malloc (max_coords * sizeof (LOG_2PC_COORD_SNAPSHOT));
+      if (coords == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  max_coords * sizeof (LOG_2PC_COORD_SNAPSHOT));
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  TR_TABLE_CS_EXIT (thread_p);
+	  goto end;
+	}
+    }
+
+  /* The owners change state and coord without the table critical section: count again under the lock and never
+   * go past what was allocated. */
+  log_2pc_gtrinfo_lock ();
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+    {
+      tdes = log_Gl.trantable.all_tdes[i];
+      if (tdes == NULL || tdes->trid == NULL_TRANID || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX)
+	{
+	  continue;
+	}
+
+      if (tdes->coord != NULL)
+	{
+#if defined (CCI_XA)
+	  const DBLINK_CONN_INFO *participants = (const DBLINK_CONN_INFO *) tdes->coord->block_particps_ids;
+	  int j;
+
+	  if (participants == NULL || tdes->coord->particp_id_length != (int) sizeof (DBLINK_CONN_INFO))
+	    {
+	      continue;
+	    }
+	  for (j = 0; j < tdes->coord->num_particps && num_coords < max_coords; j++)
+	    {
+	      LOG_2PC_COORD_SNAPSHOT *coord = &coords[num_coords++];
+
+	      coord->tran_index = tdes->tran_index;
+	      coord->state = (int) tdes->state;
+	      coord->gtrid = tdes->gtrid;
+	      coord->bqual = participants[j].conn_handle;
+	      snprintf (coord->conn_url, sizeof (coord->conn_url), "%s", participants[j].conn_url);
+	      snprintf (coord->user_name, sizeof (coord->user_name), "%s", participants[j].user_name);
+	    }
+#endif /* CCI_XA */
+	  continue;
+	}
+
+      if (!log_2pc_is_branch_tdes (tdes) || num_branches >= max_branches)
+	{
+	  continue;
+	}
+
+      LOG_2PC_BRANCH_SNAPSHOT *branch = &branches[num_branches++];
+
+      branch->tran_index = tdes->tran_index;
+      branch->state = (int) tdes->state;
+      branch->gtrid = tdes->gtrid;
+      branch->loose_end = tdes->isloose_end ? 1 : 0;
+      branch->restored = tdes->prepare_restored ? 1 : 0;
+      branch->prepare_time = tdes->prepare_time;
+      branch->process_id = tdes->client.process_id;
+      log_2pc_format_xid ((const char *) tdes->gtrinfo.info_data, tdes->gtrinfo.info_length, branch);
+      snprintf (branch->db_user, sizeof (branch->db_user), "%s", tdes->client.get_db_user ());
+      snprintf (branch->host_name, sizeof (branch->host_name), "%s", tdes->client.get_host_name ());
+      snprintf (branch->program_name, sizeof (branch->program_name), "%s", tdes->client.get_program_name ());
+    }
+  log_2pc_gtrinfo_unlock ();
+
+  TR_TABLE_CS_EXIT (thread_p);
+
+#if defined (CCI_XA) && defined (SERVER_MODE)
+  error_code = dblink_2pc_daemon_get_pending (&pending, &num_pending);
+  if (error_code != NO_ERROR)
+    {
+      goto end;
+    }
+#endif
+
+  /* size */
+  size = 2 * OR_INT_SIZE;	/* server time */
+  size += OR_INT_SIZE;
+  for (i = 0; i < num_branches; i++)
+    {
+      size += 7 * OR_INT_SIZE + 2 * OR_INT_SIZE;
+      size += or_packed_string_length (branches[i].gtrid_text, NULL);
+      size += or_packed_string_length (branches[i].bqual_text, NULL);
+      size += or_packed_string_length (branches[i].db_user, NULL);
+      size += or_packed_string_length (branches[i].host_name, NULL);
+      size += or_packed_string_length (branches[i].program_name, NULL);
+    }
+  size += OR_INT_SIZE;
+  for (i = 0; i < num_coords; i++)
+    {
+      size += 4 * OR_INT_SIZE;
+      size += or_packed_string_length (coords[i].conn_url, NULL);
+      size += or_packed_string_length (coords[i].user_name, NULL);
+    }
+  size += OR_INT_SIZE;
+#if defined (CCI_XA) && defined (SERVER_MODE)
+  for (i = 0; i < num_pending; i++)
+    {
+      size += 6 * OR_INT_SIZE + 4 * OR_INT_SIZE;
+      size += or_packed_string_length (pending[i].conn_url, NULL);
+      size += or_packed_string_length (pending[i].user_name, NULL);
+      size += or_packed_string_length (pending[i].last_error_msg, NULL);
+    }
+#endif
+
+  buffer = (char *) malloc (size);
+  if (buffer == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
+      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto end;
+    }
+
+  ptr = log_2pc_pack_time (buffer, now);
+
+  ptr = or_pack_int (ptr, num_branches);
+  for (i = 0; i < num_branches; i++)
+    {
+      ptr = or_pack_int (ptr, branches[i].tran_index);
+      ptr = or_pack_int (ptr, branches[i].state);
+      ptr = or_pack_int (ptr, branches[i].gtrid);
+      ptr = or_pack_int (ptr, branches[i].loose_end);
+      ptr = or_pack_int (ptr, branches[i].restored);
+      ptr = or_pack_int (ptr, branches[i].process_id);
+      ptr = or_pack_int (ptr, branches[i].format_id);
+      ptr = log_2pc_pack_time (ptr, branches[i].prepare_time);
+      ptr = or_pack_string (ptr, branches[i].gtrid_text);
+      ptr = or_pack_string (ptr, branches[i].bqual_text);
+      ptr = or_pack_string (ptr, branches[i].db_user);
+      ptr = or_pack_string (ptr, branches[i].host_name);
+      ptr = or_pack_string (ptr, branches[i].program_name);
+    }
+
+  ptr = or_pack_int (ptr, num_coords);
+  for (i = 0; i < num_coords; i++)
+    {
+      ptr = or_pack_int (ptr, coords[i].tran_index);
+      ptr = or_pack_int (ptr, coords[i].state);
+      ptr = or_pack_int (ptr, coords[i].gtrid);
+      ptr = or_pack_int (ptr, coords[i].bqual);
+      ptr = or_pack_string (ptr, coords[i].conn_url);
+      ptr = or_pack_string (ptr, coords[i].user_name);
+    }
+
+  ptr = or_pack_int (ptr, num_pending);
+#if defined (CCI_XA) && defined (SERVER_MODE)
+  for (i = 0; i < num_pending; i++)
+    {
+      ptr = or_pack_int (ptr, pending[i].gtrid);
+      ptr = or_pack_int (ptr, pending[i].bqual);
+      ptr = or_pack_int (ptr, (int) pending[i].state);
+      ptr = or_pack_int (ptr, pending[i].in_flight ? 1 : 0);
+      ptr = or_pack_int (ptr, pending[i].fail_count);
+      ptr = or_pack_int (ptr, pending[i].last_error);
+      ptr = log_2pc_pack_time (ptr, pending[i].queued_time);
+      ptr = log_2pc_pack_time (ptr, pending[i].last_try_time);
+      ptr = or_pack_string (ptr, pending[i].conn_url);
+      ptr = or_pack_string (ptr, pending[i].user_name);
+      ptr = or_pack_string (ptr, pending[i].last_error_msg);
+    }
+#endif
+
+  assert (ptr == buffer + size);
+
+  *buffer_p = buffer;
+  *size_p = size;
+
+end:
+  if (branches != NULL)
+    {
+      free_and_init (branches);
+    }
+  if (coords != NULL)
+    {
+      free_and_init (coords);
+    }
+#if defined (CCI_XA) && defined (SERVER_MODE)
+  if (pending != NULL)
+    {
+      free_and_init (pending);
+    }
+#endif
+
+  return error_code;
 }
