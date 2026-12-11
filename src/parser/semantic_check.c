@@ -5353,12 +5353,14 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 		}
 	    }
 
-	  if (pt_validate_query_spec (parser, qry, db, &checked) == NO_ERROR && checked != NULL)
+	  (void) pt_validate_query_spec (parser, qry, db, &checked);
+	  if (checked != NULL)
 	    {
 	      /* the checks can leave another node in place of the query and free the query, as a set operation whose
 	       * operands are all empty folds into one of them: the statement takes that node, as ALTER VIEW ... AS does
 	       * (pt_check_create_view ()). Left with the freed node, do_alter () got no query, so ADD QUERY added none
-	       * and CHANGE QUERY failed (CBRD-28385) */
+	       * and CHANGE QUERY failed (CBRD-28385). On an error too: a check that fails after the fold leaves the
+	       * statement on the node in place, not the freed one (CBRD-28746); the error stays in the parser */
 	      checked->next = save_next;
 	      alter->info.alter.alter_clause.query.query = checked;
 	    }
@@ -17263,9 +17265,10 @@ pt_has_using_index_clause (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   parser(in): handle to context used to parse the query_specs
  *   s(in): a query_spec in parse_tree form
  *   c(in): a vclass object
- *   checked(out): if not NULL, the query_spec as the checks left it, or NULL on an error. The checks can leave another
- *		   node in its place and free it, as a set operation whose operands are all empty folds into one of them
- *		   (CBRD-28385), so a caller that keeps the query_spec takes this node
+ *   checked(out): if not NULL, the query_spec as the checks left it, on an error too (NULL only when no check ran or
+ *		   none left a node). The checks can leave another node in its place and free it, as a set operation
+ *		   whose operands are all empty folds into one of them (CBRD-28385), so a caller that keeps the query_spec
+ *		   takes this node -- also when a later check fails, or it keeps the freed one (CBRD-28746)
  */
 
 int
@@ -17327,6 +17330,11 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c, PT_
       goto error_exit;
     }
 
+  if (checked != NULL)
+    {
+      /* the node the checks left so far: the cast below can fail after the checks above folded the query */
+      *checked = s;
+    }
   s = pt_type_cast_vclass_query_spec (parser, s, attrs);
   if (pt_has_error (parser))
     {

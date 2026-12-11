@@ -23765,6 +23765,14 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
       return;
     }
 
+  /* ROWNUM (INST_NUM) counts the rows the scan predicates pass: a NULL filter added among them would count other
+   * rows, and MIN (b) ... WHERE a = 5 AND ROWNUM <= 3 took its first three non-NULL b instead of its first three
+   * rows (CBRD-28746) */
+  if (pt_has_inst_num (parser, select_node->info.query.q.select.where))
+    {
+      return;
+    }
+
   if (!pt_is_single_tuple (parser, select_node))
     {
       return;

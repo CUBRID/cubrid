@@ -8611,7 +8611,10 @@ prm_print (const SYSPRM_PARAM * prm, char *buf, size_t len, PRM_PRINT_MODE print
 	}
       else
 	{
-	  n = snprintf (buf, len, "%s%f", left_side, val);
+	  /* by id, the text is a key (the XASL cache's of a query string, sysprm_print_parameters_for_qry_string ()):
+	   * %f keeps 6 decimals, so two costs apart by less than 1e-6 shared one key and its plan; 9 significant digits
+	   * give a float back exactly (CBRD-28746) */
+	  n = snprintf (buf, len, (print_mode == PRM_PRINT_ID) ? "%s%.9g" : "%s%f", left_side, val);
 	}
     }
   else if (PRM_IS_STRING (prm))
@@ -8832,7 +8835,10 @@ sysprm_print_sysprm_value (PARAM_ID prm_id, SYSPRM_VALUE value, char *buf, size_
 	}
       else
 	{
-	  n = snprintf (buf, len, "%s%f", left_side, val);
+	  /* by id, the text is a key (the XASL cache's of a query string, sysprm_print_parameters_for_qry_string ()):
+	   * %f keeps 6 decimals, so two costs apart by less than 1e-6 shared one key and its plan; 9 significant digits
+	   * give a float back exactly (CBRD-28746) */
+	  n = snprintf (buf, len, (print_mode == PRM_PRINT_ID) ? "%s%.9g" : "%s%f", left_side, val);
 	}
     }
   else if (PRM_IS_STRING (prm))

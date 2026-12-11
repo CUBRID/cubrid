@@ -6074,7 +6074,7 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
   QO_ATTR_CUM_STATS *cum_statsp;
   BTREE_STATS *bstatsp = NULL;
   ATTR_STATS *attr_statsp = NULL;
-  int n, i, j;
+  int n, i, j, k;
   int attr_id;
   int n_attrs;
   CLASS_STATS *stats;
@@ -6203,9 +6203,10 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
 		    }
 
 		  assert (cum_statsp->pkeys_size <= BTREE_STATS_PKEYS_NUM);
-		  for (i = 0; i < cum_statsp->pkeys_size; i++)
+		  /* not i: that counts the classes of the loop this one is inside (CBRD-28746) */
+		  for (k = 0; k < cum_statsp->pkeys_size; k++)
 		    {
-		      cum_statsp->pkeys[i] = bstatsp->pkeys[i];
+		      cum_statsp->pkeys[k] = bstatsp->pkeys[k];
 		    }
 		}
 	    }
@@ -6493,7 +6494,9 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
        * say the column has no NULL and make IS NULL select nothing, as with the empty histogram CREATE TABLE caches,
        * whose slots carry no attribute id (do_cache_empty_histogram (), CBRD-28310) */
       QO_SEG_PT_NODE (seg)->info.name.null_frequency = -1.0;
-      if (hist_stats != NULL && hist_stats->attr_ids != NULL)
+      /* one class only: a class hierarchy (SELECT ... FROM ALL c) reads several classes, and the histogram of the
+       * last one alone priced the others' rows by it -- their NDVs summed above estimate them instead (CBRD-28746) */
+      if (n == 1 && hist_stats != NULL && hist_stats->attr_ids != NULL)
 	{
 	  int h;
 
@@ -6527,7 +6530,9 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 	      n_func_indexes++;
 	    }
 
-	  if (!sm_is_index_visible (class_info_entryp->smclass->constraints, attr_statsp->bt_stats->btid))
+	  /* each index of the attribute: the first one's visibility counted n times made a visible index unusable
+	   * when an invisible one came first (CBRD-28746) */
+	  if (!sm_is_index_visible (class_info_entryp->smclass->constraints, attr_statsp->bt_stats[j].btid))
 	    {
 	      n_unavail_indexes++;
 	    }
