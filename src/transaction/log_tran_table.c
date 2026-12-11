@@ -3290,6 +3290,38 @@ logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool se
 }
 
 /*
+ * logtb_is_query_deadline_passed - find if the query of the transaction passed its deadline
+ *
+ * return: true if the query has a deadline and it passed
+ *
+ *   tdes(in):
+ *   now(out): the current time in milliseconds, set when the query has a deadline
+ */
+bool
+logtb_is_query_deadline_passed (const LOG_TDES * tdes, INT64 * now)
+{
+#if !defined(SERVER_MODE)
+  struct timeval tv;
+#endif /* !SERVER_MODE */
+
+  if (tdes->query_timeout <= 0)
+    {
+      return false;
+    }
+
+  /* In order to prevent performance degradation, we use log_Clock_msec set by thread_log_clock_thread instead of
+   * calling gettimeofday here if the system supports atomic built-ins. */
+#if defined(SERVER_MODE)
+  *now = log_get_clock_msec ();
+#else /* SERVER_MODE */
+  gettimeofday (&tv, NULL);
+  *now = (tv.tv_sec * 1000LL) + (tv.tv_usec / 1000LL);
+#endif /* !SERVER_MODE */
+
+  return tdes->query_timeout < *now;
+}
+
+/*
  * logtb_is_interrupted_tdes -
  *
  * return:
@@ -3305,10 +3337,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 {
   bool interrupt;
   INT64 now;
-#if !defined(SERVER_MODE)
-  struct timeval tv;
-
-#else /* SERVER_MODE */
+#if defined(SERVER_MODE)
   /* vacuum threads should not be interruptible (unless this is still recovery). */
   assert (!BO_IS_SERVER_RESTARTED () || !VACUUM_IS_THREAD_VACUUM (thread_p));
 #endif /* SERVER_MODE */
@@ -3359,31 +3388,20 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	  session->set_interrupt (ER_INTERRUPTED);
 	}
     }
-  else if (interrupt == false && tdes->query_timeout > 0)
+  else if (interrupt == false && logtb_is_query_deadline_passed (tdes, &now))
     {
-      /* In order to prevent performance degradation, we use log_Clock_msec set by thread_log_clock_thread instead of
-       * calling gettimeofday here if the system supports atomic built-ins. */
-#if defined(SERVER_MODE)
-      now = log_get_clock_msec ();
-#else /* SERVER_MODE */
-      gettimeofday (&tv, NULL);
-      now = (tv.tv_sec * 1000LL) + (tv.tv_usec / 1000LL);
-#endif /* !SERVER_MODE */
-      if (tdes->query_timeout < now)
-	{
-	  er_log_debug (ARG_FILE_LINE,
-			"logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
-			now - tdes->query_timeout, tdes->query_timeout, now);
-	  interrupt = true;
+      er_log_debug (ARG_FILE_LINE,
+		    "logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
+		    now - tdes->query_timeout, tdes->query_timeout, now);
+      interrupt = true;
 
-	  /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
-	  if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+      /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
+      if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+	{
+	  cubpl::session * session = cubpl::get_session ();
+	  if (session && session->is_sp_running ())
 	    {
-	      cubpl::session * session = cubpl::get_session ();
-	      if (session && session->is_sp_running ())
-		{
-		  session->set_interrupt (ER_INTERRUPTED);
-		}
+	      session->set_interrupt (ER_INTERRUPTED);
 	    }
 	}
     }

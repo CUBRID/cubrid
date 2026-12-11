@@ -185,7 +185,8 @@ static XASL_NODE *qmgr_find_leaf (XASL_NODE * xasl);
 static QFILE_LIST_ID *qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_stream,
 					  int xasl_stream_size, int dbval_count, const DB_VALUE * dbvals_p,
 					  QUERY_FLAG flag, QMGR_QUERY_ENTRY * query_p, QMGR_TRAN_ENTRY * tran_entry_p);
-static void qmgr_reset_query_exec_info (int tran_index);
+static INT64 qmgr_get_query_deadline (int tran_index);
+static void qmgr_reset_query_exec_info (int tran_index, INT64 outer_query_deadline);
 static void qmgr_set_query_exec_info_to_tdes (int tran_index, int query_timeout, const XASL_ID * xasl_id);
 #endif
 
@@ -1338,6 +1339,7 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
   DB_VALUE *dbval;
   HL_HEAPID old_pri_heap_id;
   char *data;
+  INT64 outer_query_deadline = 0;
 #endif
   int i;
   DB_VALUE_ARRAY params;
@@ -1373,6 +1375,10 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
 #endif
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+#if defined (SERVER_MODE)
+  /* keep the deadline of the outer statement, given back at end */
+  outer_query_deadline = qmgr_get_query_deadline (tran_index);
+#endif
 
   saved_is_stats_on = perfmon_server_is_stats_on (thread_p);
 
@@ -1759,7 +1765,7 @@ end:
     }
 
 #if defined (SERVER_MODE)
-  qmgr_reset_query_exec_info (tran_index);
+  qmgr_reset_query_exec_info (tran_index, outer_query_deadline);
 #endif
 
   if (params.vals)
@@ -1887,6 +1893,7 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   HL_HEAPID old_pri_heap_id;
   char *data;
   int i;
+  INT64 outer_query_deadline = 0;
 #endif
   DB_VALUE *dbvals_p;
   QMGR_QUERY_ENTRY *query_p;
@@ -1956,6 +1963,10 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   /* Make an query entry */
   /* mark that this transaction is running a query */
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+#if defined (SERVER_MODE)
+  /* keep the deadline of the outer statement, given back at end */
+  outer_query_deadline = qmgr_get_query_deadline (tran_index);
+#endif
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
 #if defined(ENABLE_SYSTEMTAP)
@@ -2067,7 +2078,7 @@ end:
     }
 
 #if defined (SERVER_MODE)
-  qmgr_reset_query_exec_info (tran_index);
+  qmgr_reset_query_exec_info (tran_index, outer_query_deadline);
 #endif
 
   return list_id_p;
@@ -3752,6 +3763,22 @@ qmgr_get_temp_file_membuf_pages (QMGR_TEMP_FILE * temp_file_p)
 
 #if defined (SERVER_MODE)
 /*
+ * qmgr_get_query_deadline () - get the query deadline of the transaction
+ *   return: the deadline in milli seconds, 0 if none
+ *   tran_index(in):
+ */
+static INT64
+qmgr_get_query_deadline (int tran_index)
+{
+  LOG_TDES *tdes_p;
+
+  tdes_p = LOG_FIND_TDES (tran_index);
+  assert (tdes_p != NULL);
+
+  return (tdes_p != NULL) ? tdes_p->query_timeout : 0;
+}
+
+/*
  * qmgr_set_query_exec_info_to_tdes () - calculate timeout and set to transaction
  *                                     descriptor
  *   return: void
@@ -3805,12 +3832,13 @@ qmgr_set_query_exec_info_to_tdes (int tran_index, int query_timeout, const XASL_
 }
 
 /*
- * qmgr_reset_query_exec_info () - reset query_start_time and xasl_id of tdes
+ * qmgr_reset_query_exec_info () - reset query_start_time and xasl_id of tdes and give back the deadline
  *   return: void
  *   tran_index(in):
+ *   outer_query_deadline(in): the deadline to give back, saved when the query started
  */
 static void
-qmgr_reset_query_exec_info (int tran_index)
+qmgr_reset_query_exec_info (int tran_index, INT64 outer_query_deadline)
 {
   LOG_TDES *tdes_p;
 
@@ -3824,7 +3852,8 @@ qmgr_reset_query_exec_info (int tran_index)
       /* Hand the deadline to the commit path, which runs after this reset and lets it wait for the
        * 2PC decisions longer than its built-in bound when more than that is left. */
       tdes_p->last_query_deadline = tdes_p->query_timeout;
-      tdes_p->query_timeout = 0;
+      /* A query run by a stored procedure called in a query keeps the deadline of the outer statement */
+      tdes_p->query_timeout = outer_query_deadline;
     }
 }
 #endif
