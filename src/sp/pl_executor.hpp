@@ -100,8 +100,6 @@ namespace cubpl
       int check_unsupported_dbtype ();
       bool is_supported_dbtype (const DB_VALUE &val);
 
-      int change_exec_rights (const char *auth_name);
-
       void handle_type_resultset (DB_VALUE &returnval);
 
       // command handling
