@@ -2547,7 +2547,8 @@ mht_get_hash_number (const unsigned int ht_size, const DB_VALUE * val)
 		}
 	      i++;
 	    }
-	  if (!ptr || ptr[0] == 0 || i <= 0)
+	  /* the length first: an empty BIT/VARBIT value's buffer has no byte set (mr_setval_varbit ()) */
+	  if (!ptr || i <= 0 || ptr[0] == 0)
 	    {
 	      hashcode = 0;
 	    }

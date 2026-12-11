@@ -3647,8 +3647,10 @@ qdata_key_sketch_estimate (const unsigned char *regs)
     {
       est = m * log (m / zeros);
     }
-  else if (est > 4294967296.0 / 30)
+  else if (est > 4294967296.0 / 30 && est < 4294967296.0)
     {
+      /* the 32-bit hash space correction; at or past 2^32 its log would take 0 or less (-inf, NaN), so a raw
+       * estimate that large is kept as it is (CBRD-28749) */
       est = -4294967296.0 * log (1 - est / 4294967296.0);
     }
   return est;
@@ -3953,11 +3955,12 @@ qdata_save_agg_hentry_to_list (cubthread::entry *thread_p, aggregate_hash_key *k
       list_id->tpl_descr.f_valp[col++] = value->accumulators[i].value;
       list_id->tpl_descr.f_valp[col++] = value->accumulators[i].value2;
 
-      db_make_int (&temp_dbval_array[i], value->accumulators[i].curr_cnt);
+      /* BIGINT: a group's rows past 2^31 in one partial result must not wrap (CBRD-28749) */
+      db_make_bigint (&temp_dbval_array[i], value->accumulators[i].curr_cnt);
       list_id->tpl_descr.f_valp[col++] = &temp_dbval_array[i];
     }
 
-  db_make_int (&tuple_count, value->tuple_count);
+  db_make_bigint (&tuple_count, value->tuple_count);
   list_id->tpl_descr.f_valp[col++] = &tuple_count;
   list_id->tpl_descr.f_cnt = col;
 
@@ -4016,13 +4019,14 @@ qdata_load_agg_hentry_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple,
 				  aggregate_hash_value *value, tp_domain **key_dom,
 				  cubxasl::aggregate_accumulator_domain **acc_dom, unsigned int *key_hash)
 {
-  DB_VALUE int_val;
+  DB_VALUE int_val, count_val;
   QFILE_TUPLE_WALK walk;
   bool is_null;
   int i, rc = NO_ERROR;
 
   /* domain-driven walk: (the key's hash,) key columns, then value/value2/count per function, then the tuple count */
   db_make_int (&int_val, 0);
+  db_make_bigint (&count_val, 0);
   qfile_tuple_walk_init (&walk, tuple, hdr_size, (key_hash != NULL ? 1 : 0) + key->val_count + 3 * value->func_count
 			 + 1);
   if (key_hash != NULL)
@@ -4077,8 +4081,8 @@ qdata_load_agg_hentry_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple,
 	  db_make_null (value->accumulators[i].value2);
 	}
 
-      /* read tuple count */
-      rc = qfile_tuple_walk_read_value (&walk, &tp_Integer_domain, &int_val, true, &is_null);
+      /* read the accumulator's count, a BIGINT (qdata_save_agg_hentry_to_list ()) */
+      rc = qfile_tuple_walk_read_value (&walk, &tp_Bigint_domain, &count_val, true, &is_null);
       if (rc != NO_ERROR)
 	{
 	  goto end;
@@ -4089,11 +4093,11 @@ qdata_load_agg_hentry_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple,
 	  rc = ER_FAILED;
 	  goto end;
 	}
-      value->accumulators[i].curr_cnt = int_val.data.i;
+      value->accumulators[i].curr_cnt = db_get_bigint (&count_val);
     }
 
   /* read tuple count */
-  rc = qfile_tuple_walk_read_value (&walk, &tp_Integer_domain, &int_val, true, &is_null);
+  rc = qfile_tuple_walk_read_value (&walk, &tp_Bigint_domain, &count_val, true, &is_null);
   if (rc != NO_ERROR)
     {
       goto end;
@@ -4104,7 +4108,7 @@ qdata_load_agg_hentry_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple,
       rc = ER_FAILED;
       goto end;
     }
-  value->tuple_count = int_val.data.i;
+  value->tuple_count = db_get_bigint (&count_val);
 
 end:
   return rc;
