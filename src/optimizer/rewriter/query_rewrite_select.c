@@ -3758,7 +3758,7 @@ qo_check_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * qu
 
 	      parser->custom_print = save_custom;	/* restore */
 
-	      if (pt_str_compare (parent_pred_const_str, child_pred_const_str, CASE_INSENSITIVE) == 0)
+	      if (pt_str_compare_print (parent_pred_const_str, child_pred_const_str) == 0)
 		{
 		  break;
 		}
