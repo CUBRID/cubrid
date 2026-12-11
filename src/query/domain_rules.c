@@ -3339,6 +3339,11 @@ domain_list_column_source (const XASL_NODE * xasl, int *pos, XASL_NODE * branch[
 	{
 	  return domain_output_regu (xasl->proc.buildlist.g_outptr_list, *pos);
 	}
+      /* CBRD-28839: or the output evaluated after the sort */
+      if (xasl->ordby_post_outptr_list != NULL)
+	{
+	  return domain_output_regu (xasl->ordby_post_outptr_list, *pos);
+	}
       return domain_output_regu (xasl->outptr_list, *pos);
     default:
       return domain_output_regu (xasl->outptr_list, *pos);

@@ -788,6 +788,11 @@ namespace parallel_scan
       {
 	temp |= check<false> (sibling->outptr_list->valptrp);
       }
+    if (sibling->ordby_post_outptr_list)
+      {
+	/* CBRD-28839: the output items evaluated after the sort */
+	temp |= check<false> (sibling->ordby_post_outptr_list->valptrp);
+      }
     temp |= check<false> (sibling->during_join_pred);
     temp |= check<false> (sibling->instnum_pred);
     temp |= check<false> (sibling->ordbynum_pred);
@@ -901,6 +906,11 @@ namespace parallel_scan
     if (arg->outptr_list)
       {
 	flags |= check<false> (arg->outptr_list->valptrp);
+      }
+    if (arg->ordby_post_outptr_list)
+      {
+	/* CBRD-28839: the output items evaluated after the sort */
+	flags |= check<false> (arg->ordby_post_outptr_list->valptrp);
       }
 
     flags |= check<false> (arg->instnum_pred);
@@ -1158,6 +1168,11 @@ namespace parallel_scan
     if (arg->outptr_list)
       {
 	result |= check<true> (arg->outptr_list->valptrp);
+      }
+    if (arg->ordby_post_outptr_list)
+      {
+	/* CBRD-28839: the output items evaluated after the sort */
+	result |= check<true> (arg->ordby_post_outptr_list->valptrp);
       }
 
     for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)

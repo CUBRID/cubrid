@@ -2974,6 +2974,12 @@ qdump_print_xasl (xasl_node * xasl_p)
       fprintf (foutput, "\n");
     }
 
+  if (xasl_p->ordby_post_outptr_list)
+    {
+      qdump_print_outlist ("outptr list after order by", xasl_p->ordby_post_outptr_list);
+      fprintf (foutput, "\n");
+    }
+
   if (xasl_p->spec_list)
     {
       fprintf (foutput, "-->access spec:");

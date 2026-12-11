@@ -575,6 +575,7 @@ typedef enum analytic_stage ANALYTIC_STAGE;
 
 static int qexec_add_composite_lock (THREAD_ENTRY * thread_p, REGU_VARIABLE_LIST reg_var_list, XASL_STATE * xasl_state,
 				     LK_COMPOSITE_LOCK * composite_lock, int upd_del_cls_cnt, OID * default_cls_oid);
+static int qexec_orderby_post_output (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static QPROC_TPLDESCR_STATUS qexec_generate_tuple_descriptor (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id,
 							      VALPTR_LIST * outptr_list, VAL_DESCR * vd);
 static int qexec_upddel_add_unique_oid_to_ehid (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
@@ -3270,6 +3271,16 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 	  qdata_release_valptr_list_prog (thread_p, xasl->outptr_list, is_final,
 					  XASL_IS_FLAGED (xasl, XASL_DECACHE_CLONE));
 	}
+      if (xasl->ordby_post_outptr_list)
+	{
+	  pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->ordby_post_outptr_list->valptrp, is_final, false);
+	  qdata_release_valptr_list_prog (thread_p, xasl->ordby_post_outptr_list, is_final,
+					  XASL_IS_FLAGED (xasl, XASL_DECACHE_CLONE));
+	}
+      if (xasl->ordby_post_regu_list)
+	{
+	  pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->ordby_post_regu_list, is_final, false);
+	}
       pg_cnt += qexec_clear_access_spec_list (thread_p, xasl, xasl->spec_list, is_final, false, false);
       pg_cnt += qexec_clear_access_spec_list (thread_p, xasl, xasl->merge_spec, is_final, false, false);
       if (xasl->val_list)
@@ -3493,6 +3504,16 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
 	  qdata_release_valptr_list_prog (thread_p, xasl->outptr_list, is_final,
 					  XASL_IS_FLAGED (xasl, XASL_DECACHE_CLONE));
 	  pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->outptr_list->valptrp, is_final, true);
+	}
+      if (xasl->ordby_post_outptr_list)
+	{
+	  qdata_release_valptr_list_prog (thread_p, xasl->ordby_post_outptr_list, is_final,
+					  XASL_IS_FLAGED (xasl, XASL_DECACHE_CLONE));
+	  pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->ordby_post_outptr_list->valptrp, is_final, true);
+	}
+      if (xasl->ordby_post_regu_list)
+	{
+	  pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->ordby_post_regu_list, is_final, true);
 	}
       pg_cnt += qexec_clear_access_spec_list (thread_p, xasl, xasl->spec_list, is_final, true, true);
       pg_cnt += qexec_clear_access_spec_list (thread_p, xasl, xasl->merge_spec, is_final, true, true);
@@ -4872,7 +4893,8 @@ qexec_orderby_distinct_by_sorting (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QU
       QFILE_SET_FLAG (ls_flag, XASL_LIST_BACKWARD_FLAG (xasl));
       /* If this is the top most XASL, then the list file to be open will be the last result file. (Note that 'order
        * by' is the last processing.) */
-      if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL) && XASL_IS_FLAGED (xasl, XASL_TO_BE_CACHED))
+      if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL) && XASL_IS_FLAGED (xasl, XASL_TO_BE_CACHED)
+	  && xasl->ordby_post_outptr_list == NULL)
 	{
 	  QFILE_SET_FLAG (ls_flag, QFILE_FLAG_RESULT_FILE);
 	}
@@ -25749,7 +25771,7 @@ qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xas
 	    if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL) && XASL_IS_FLAGED (xasl, XASL_TO_BE_CACHED)
 		&& buildlist->groupby_list == NULL && buildlist->a_eval_list == NULL
 		&& (xasl->orderby_list == NULL || XASL_IS_FLAGED (xasl, XASL_SKIP_ORDERBY_LIST))
-		&& xasl->option != Q_DISTINCT)
+		&& xasl->option != Q_DISTINCT && xasl->ordby_post_outptr_list == NULL)
 	      {
 		QFILE_SET_FLAG (ls_flag, QFILE_FLAG_RESULT_FILE);
 	      }
@@ -26686,6 +26708,129 @@ qexec_precompute_output_subqueries (THREAD_ENTRY * thread_p, XASL_NODE * subq, X
     {
       error = qexec_precompute_subquery (thread_p, subq, xasl_state);
     }
+
+  return error;
+}
+
+/*
+ * qexec_orderby_post_output () - CBRD-28839: writes the list of an ORDER BY block with the output items it kept
+ *   away from the sort, for the rows the sort and its row limit left
+ *   return: NO_ERROR or ER_FAILED
+ *   xasl(in/out): the block; xasl->list_id holds the rows as the scans wrote them (xasl->outptr_list)
+ *   xasl_state(in):
+ *
+ * Note: each row is read back into the slots its columns came from (xasl->ordby_post_regu_list), which are the
+ *   ones the items kept away and their correlated subqueries read, and xasl->ordby_post_outptr_list is evaluated
+ *   there. The correlated subqueries of the block start again at each row, as they do at each row of the scans,
+ *   and run when an item reads them.
+ */
+static int
+qexec_orderby_post_output (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
+{
+  QFILE_LIST_ID *list_id = xasl->list_id;
+  QFILE_LIST_ID *output = NULL;
+  QFILE_TUPLE_VALUE_TYPE_LIST type_list;
+  QFILE_LIST_SCAN_ID scan_id;
+  QFILE_TUPLE_RECORD tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
+  QFILE_TUPLE_RECORD out_tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
+  REGU_VARIABLE_LIST regu;
+  XASL_NODE *xptr;
+  SCAN_CODE scan_code = S_END;
+  bool scan_opened = false;
+  int ls_flag = 0;
+  int error = NO_ERROR;
+
+  assert (xasl->type == BUILDLIST_PROC && xasl->ordby_post_outptr_list != NULL && list_id != NULL);
+
+  if (qdata_get_valptr_type_list (thread_p, xasl->ordby_post_outptr_list, &type_list) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  /* this is the last list of the block */
+  QFILE_SET_FLAG (ls_flag, QFILE_FLAG_ALL);
+  QFILE_SET_FLAG (ls_flag, XASL_LIST_BACKWARD_FLAG (xasl));
+  if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL) && XASL_IS_FLAGED (xasl, XASL_TO_BE_CACHED))
+    {
+      QFILE_SET_FLAG (ls_flag, QFILE_FLAG_RESULT_FILE);
+    }
+
+  /* the sort keys keep their places in the output list */
+  output = qfile_open_list (thread_p, &type_list, list_id->sort_list, xasl_state->query_id, ls_flag, NULL);
+  if (type_list.domp != NULL)
+    {
+      db_private_free_and_init (thread_p, type_list.domp);
+    }
+  if (output == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  if (qfile_open_list_scan (list_id, &scan_id) != NO_ERROR)
+    {
+      error = ER_FAILED;
+      goto end;
+    }
+  scan_opened = true;
+
+  while ((scan_code = qfile_scan_list_next (thread_p, &scan_id, &tplrec, PEEK)) == S_SUCCESS)
+    {
+      if (fetch_val_list (thread_p, xasl->ordby_post_regu_list, &xasl_state->vd, NULL, NULL, &tplrec, PEEK) != NO_ERROR)
+	{
+	  error = ER_FAILED;
+	  break;
+	}
+
+      for (xptr = xasl; xptr != NULL; xptr = xptr->scan_ptr)
+	{
+	  if (xptr->dptr_list != NULL)
+	    {
+	      qexec_clear_head_lists_with_truncate (thread_p, xptr->dptr_list);
+	    }
+	}
+
+      if (qexec_insert_tuple_into_list (thread_p, output, xasl->ordby_post_outptr_list, &xasl_state->vd, &out_tplrec)
+	  != NO_ERROR)
+	{
+	  error = ER_FAILED;
+	  break;
+	}
+    }
+  if (scan_code == S_ERROR)
+    {
+      error = ER_FAILED;
+    }
+
+end:
+  /* the slots read the rows without a copy */
+  for (regu = xasl->ordby_post_regu_list; regu != NULL; regu = regu->next)
+    {
+      pr_clear_value (regu->value.vfetch_to);
+    }
+  if (scan_opened)
+    {
+      qfile_close_scan (thread_p, &scan_id);
+    }
+  if (out_tplrec.tpl != NULL)
+    {
+      db_private_free_and_init (thread_p, out_tplrec.tpl);
+    }
+
+  qfile_close_list (thread_p, output);
+  if (error == NO_ERROR)
+    {
+      /* replace the list of the block */
+      qfile_destroy_list (thread_p, list_id);
+      if (qfile_copy_list_id (list_id, output, true, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
+	{
+	  error = ER_FAILED;
+	}
+    }
+  if (error != NO_ERROR)
+    {
+      qfile_destroy_list (thread_p, output);
+    }
+  qfile_free_list_id (output);
 
   return error;
 }
@@ -28008,6 +28153,15 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
+	    }
+	}
+
+      /* CBRD-28839: the output items kept away from the sort are evaluated for the rows it left */
+      if (xasl->type == BUILDLIST_PROC && xasl->ordby_post_outptr_list != NULL)
+	{
+	  if (qexec_orderby_post_output (thread_p, xasl, xasl_state) != NO_ERROR)
+	    {
+	      GOTO_EXIT_ON_ERROR;
 	    }
 	}
 

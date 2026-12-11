@@ -482,6 +482,7 @@ static XASL_NODE *pt_gen_optimized_plan (PARSER_CONTEXT * parser, PT_NODE * sele
 					 XASL_NODE * xasl);
 static XASL_NODE *pt_gen_simple_plan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * plan, XASL_NODE * xasl);
 static XASL_NODE *pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * qo_plan);
+static void pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl, UNBOX unbox);
 static XASL_NODE *pt_to_buildschema_proc (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static bool pt_buildvalue_output_reads_scan (XASL_NODE * xasl);
 static XASL_NODE *pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * qo_plan);
@@ -21786,6 +21787,444 @@ pt_optimize_analytic_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan, ANALYTIC_
 }
 
 
+/* CBRD-28839: what an output item of an ORDER BY block reads, to tell whether it can be evaluated after the sort */
+typedef struct pt_ordby_post_item PT_ORDBY_POST_ITEM;
+struct pt_ordby_post_item
+{
+  PT_NODE *from;		/* the block's specs */
+  int query_depth;		/* subqueries of the item entered by the walk */
+  bool has_corr_subquery;	/* the item holds a correlated subquery */
+  bool refused;			/* the item holds what must be evaluated at the row */
+  PT_NODE **names;		/* the block's columns the item reads */
+  int n_names;
+  int max_names;
+};
+
+/*
+ * pt_ordby_post_item_pre () - CBRD-28839: collects what pt_set_ordby_post_output () asks of an output item
+ */
+static PT_NODE *
+pt_ordby_post_item_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_ORDBY_POST_ITEM *item = (PT_ORDBY_POST_ITEM *) arg;
+  PT_NODE *spec;
+
+  if (item->refused)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      if (node->info.query.correlation_level != 0)
+	{
+	  item->has_corr_subquery = true;
+	}
+      item->query_depth++;
+      break;
+
+    case PT_NAME:
+      for (spec = item->from; spec != NULL && spec->info.spec.id != node->info.name.spec_id; spec = spec->next)
+	;
+      if (spec == NULL)
+	{
+	  break;
+	}
+      /* a column of the block: only a plain one is read back from the sorted row */
+      if (node->info.name.meta_class != PT_NORMAL)
+	{
+	  item->refused = true;
+	  break;
+	}
+      if (item->n_names == item->max_names)
+	{
+	  const int max_names = item->max_names == 0 ? 8 : item->max_names * 2;
+	  PT_NODE **names = (PT_NODE **) realloc (item->names, max_names * sizeof (PT_NODE *));
+	  if (names == NULL)
+	    {
+	      item->refused = true;
+	      break;
+	    }
+	  item->names = names;
+	  item->max_names = max_names;
+	}
+      item->names[item->n_names++] = node;
+      break;
+
+    case PT_DOT_:
+      item->refused = true;
+      break;
+
+    case PT_EXPR:
+      /* the row numbers of the block itself are counted at the row */
+      if (item->query_depth == 0
+	  && (node->info.expr.op == PT_ORDERBY_NUM || node->info.expr.op == PT_INST_NUM
+	      || node->info.expr.op == PT_ROWNUM))
+	{
+	  item->refused = true;
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  if (item->refused)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_ordby_post_item_post () - CBRD-28839: leaves a subquery of the item (pt_ordby_post_item_pre ())
+ */
+static PT_NODE *
+pt_ordby_post_item_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_ORDBY_POST_ITEM *item = (PT_ORDBY_POST_ITEM *) arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      item->query_depth--;
+    }
+
+  return node;
+}
+
+/*
+ * pt_set_ordby_post_output () - CBRD-28839: keeps the output items of an ORDER BY block that hold a correlated
+ *   subquery away from its sort when the block has a row limit, so that the subqueries run for the rows the
+ *   limit leaves and not for every row sorted
+ *   parser (in): parser context
+ *   select_node (in): the block
+ *   xasl (in/out): its BUILDLIST_PROC, with the output list and the ORDER BY made
+ *   unbox (in): how the output list was made
+ *
+ * Note: xasl->outptr_list keeps its columns in their places, with a NULL for each item kept away, and gets the
+ *   columns those items read after them; xasl->ordby_post_outptr_list is the output list the block had, each
+ *   column evaluated at the row read from a slot instead; xasl->ordby_post_regu_list reads a sorted row into
+ *   those slots and into the ones the items kept away (and their subqueries) read their columns from, which are
+ *   the slots of the scans. The server writes the block's list with them after the sort
+ *   (qexec_orderby_post_output ()). Nothing is changed when the block or its items do not qualify.
+ */
+static void
+pt_set_ordby_post_output (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl, UNBOX unbox)
+{
+  SYMBOL_INFO *symbols = parser->symbols;
+  PT_NODE *select_list = select_node->info.query.q.select.list;
+  PT_NODE *from = select_node->info.query.q.select.from;
+  PT_NODE *spec, *node, *next;
+  PT_ORDBY_POST_ITEM item;
+  PT_NODE **names = NULL;	/* the columns the items kept away read, one per slot */
+  DB_VALUE **slots = NULL;
+  REGU_VARIABLE **slot_regus = NULL;
+  bool *post = NULL;
+  OUTPTR_LIST *post_outptr_list;
+  REGU_VARIABLE_LIST col, *post_col, *regu_tail, *output_tail;
+  REGU_VARIABLE_LIST post_regu_list = NULL;
+  SORT_LIST *sort;
+  int n_cols, n_post = 0, n_slots = 0, max_slots = 0;
+  int i, j, k;
+
+  item.names = NULL;
+  item.max_names = 0;
+
+  /* the block: a sort with a row limit, whose rows come as the scans give them */
+  if (xasl->type != BUILDLIST_PROC || xasl->outptr_list == NULL || xasl->orderby_list == NULL
+      || xasl->ordbynum_pred == NULL || xasl->option == Q_DISTINCT || xasl->selected_upd_list != NULL
+      || xasl->proc.buildlist.groupby_list != NULL || xasl->proc.buildlist.a_eval_list != NULL
+      || xasl->proc.buildlist.g_agg_list != NULL || select_node->info.query.q.select.group_by != NULL
+      || select_node->info.query.q.select.connect_by != NULL || select_node->info.query.scan_op_type != S_SELECT
+      || PT_SELECT_INFO_IS_FLAGED (select_node,
+				   PT_SELECT_INFO_FOR_UPDATE | PT_SELECT_INFO_IS_MERGE_QUERY
+				   | PT_SELECT_INFO_MULTI_UPDATE_AGG | PT_SELECT_INFO_LIST_PUSHER)
+      || pt_has_aggregate (parser, select_node) || pt_has_analytic (parser, select_node)
+      || symbols == NULL || symbols->current_listfile != NULL)
+    {
+      return;
+    }
+  for (spec = from; spec != NULL; spec = spec->next)
+    {
+      if (spec->node_type != PT_SPEC || spec->info.spec.path_entities != NULL)
+	{
+	  return;
+	}
+    }
+
+  /* the output list: one column for each select list item, each of a decided type */
+  n_cols = xasl->outptr_list->valptr_cnt;
+  if (n_cols <= 0 || pt_length_of_list (select_list) != n_cols)
+    {
+      return;
+    }
+  for (col = xasl->outptr_list->valptrp, i = 0; col != NULL; col = col->next, i++)
+    {
+      if (REGU_VARIABLE_IS_FLAGED (&col->value, REGU_VARIABLE_HIDDEN_COLUMN) || col->value.domain == NULL
+	  || TP_DOMAIN_TYPE (col->value.domain) == DB_TYPE_VARIABLE
+	  || TP_DOMAIN_TYPE (col->value.domain) == DB_TYPE_NULL)
+	{
+	  return;
+	}
+    }
+  if (i != n_cols)
+    {
+      return;
+    }
+
+  post = (bool *) calloc (n_cols, sizeof (bool));
+  if (post == NULL)
+    {
+      return;
+    }
+
+  /* the items to keep away from the sort */
+  for (node = select_list, i = 0; node != NULL; node = node->next, i++)
+    {
+      if (node->flag.is_hidden_column)
+	{
+	  continue;
+	}
+      /* a sort key is read by the sort */
+      for (sort = xasl->orderby_list; sort != NULL && sort->pos_descr.pos_no != i; sort = sort->next)
+	;
+      if (sort != NULL)
+	{
+	  continue;
+	}
+      for (sort = xasl->after_iscan_list; sort != NULL && sort->pos_descr.pos_no != i; sort = sort->next)
+	;
+      if (sort != NULL)
+	{
+	  continue;
+	}
+
+      item.from = from;
+      item.query_depth = 0;
+      item.has_corr_subquery = false;
+      item.refused = false;
+      item.n_names = 0;
+
+      next = node->next;
+      node->next = NULL;
+      (void) parser_walk_tree (parser, node, pt_ordby_post_item_pre, &item, pt_ordby_post_item_post, &item);
+      node->next = next;
+
+      /* an expression that gives another value at each evaluation, or has a side effect, stays at the row */
+      if (!item.has_corr_subquery || item.refused || !pt_is_result_reuse_safe (parser, node))
+	{
+	  continue;
+	}
+
+      /* the slots its columns are read from: the ones the scans fill (pt_attribute_to_regu ()) */
+      k = n_slots;
+      for (j = 0; j < item.n_names; j++)
+	{
+	  PT_NODE *name = item.names[j];
+	  TABLE_INFO *table_info = pt_find_table_info (name->info.name.spec_id, symbols->table_info);
+	  DB_VALUE *slot;
+	  int s;
+
+	  slot = (table_info == NULL) ? NULL
+	    : pt_index_value (table_info->value_list, pt_find_attribute (parser, name, table_info->attribute_list));
+	  if (slot == NULL)
+	    {
+	      break;
+	    }
+	  for (s = 0; s < k && slots[s] != slot; s++)
+	    ;
+	  if (s < k)
+	    {
+	      continue;
+	    }
+	  if (k == max_slots)
+	    {
+	      const int new_max = (max_slots == 0) ? 8 : max_slots * 2;
+	      PT_NODE **new_names = (PT_NODE **) realloc (names, new_max * sizeof (PT_NODE *));
+	      DB_VALUE **new_slots;
+
+	      if (new_names == NULL)
+		{
+		  break;
+		}
+	      names = new_names;
+	      new_slots = (DB_VALUE **) realloc (slots, new_max * sizeof (DB_VALUE *));
+	      if (new_slots == NULL)
+		{
+		  break;
+		}
+	      slots = new_slots;
+	      max_slots = new_max;
+	    }
+	  names[k] = name;
+	  slots[k] = slot;
+	  k++;
+	}
+      if (j < item.n_names)
+	{
+	  /* a column without a slot: the item stays at the row, and the slots it added are dropped */
+	  continue;
+	}
+      n_slots = k;
+      post[i] = true;
+      n_post++;
+    }
+
+  if (n_post == 0)
+    {
+      goto end;
+    }
+
+  /* the columns to carry through the sort for those items: each one as an output column reads it */
+  if (n_slots > 0)
+    {
+      slot_regus = (REGU_VARIABLE **) calloc (n_slots, sizeof (REGU_VARIABLE *));
+      if (slot_regus == NULL)
+	{
+	  goto end;
+	}
+    }
+  for (k = 0; k < n_slots; k++)
+    {
+      REGU_VARIABLE *regu = pt_to_regu_variable (parser, names[k], unbox);
+
+      if (regu == NULL || regu->type != TYPE_CONSTANT || regu->value.dbvalptr != slots[k] || regu->domain == NULL
+	  || TP_DOMAIN_TYPE (regu->domain) == DB_TYPE_VARIABLE || TP_DOMAIN_TYPE (regu->domain) == DB_TYPE_NULL
+	  || pt_has_error (parser))
+	{
+	  /* read another way than from the scan's slot: the block keeps all its output at the row */
+	  if (pt_has_error (parser))
+	    {
+	      pt_reset_error (parser);
+	    }
+	  goto end;
+	}
+      slot_regus[k] = regu;
+    }
+
+  /* the output list of the block, as it was but for the columns evaluated at the row, which are read from the
+   * sorted row; and the list the scan writes, with a NULL for each item kept away */
+  regu_alloc (post_outptr_list);
+  if (post_outptr_list == NULL)
+    {
+      goto end;
+    }
+  post_col = &post_outptr_list->valptrp;
+  regu_tail = &post_regu_list;
+  output_tail = &xasl->outptr_list->valptrp;
+  for (col = xasl->outptr_list->valptrp, i = 0; col != NULL; col = col->next, i++)
+    {
+      TP_DOMAIN *domain = col->value.domain;
+
+      regu_alloc (*post_col);
+      if (*post_col == NULL)
+	{
+	  /* nothing of the block is changed yet but the items already moved; the statement fails */
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  goto end;
+	}
+
+      if (post[i])
+	{
+	  REGU_VARIABLE *null_regu;
+
+	  regu_alloc (null_regu);
+	  if (null_regu == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "allocate new node");
+	      goto end;
+	    }
+	  null_regu->type = TYPE_DBVAL;
+	  null_regu->domain = domain;
+	  db_make_null (&null_regu->value.dbval);
+
+	  (*post_col)->value = col->value;
+	  col->value = *null_regu;
+	}
+      else
+	{
+	  DB_VALUE *slot;
+	  REGU_VARIABLE *slot_regu;
+
+	  regu_alloc (slot);
+	  regu_alloc (slot_regu);
+	  regu_alloc (*regu_tail);
+	  if (slot == NULL || slot_regu == NULL || *regu_tail == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "allocate new node");
+	      goto end;
+	    }
+	  slot_regu->type = TYPE_CONSTANT;
+	  slot_regu->domain = domain;
+	  slot_regu->value.dbvalptr = slot;
+	  (*post_col)->value = *slot_regu;
+
+	  (*regu_tail)->value.type = TYPE_POSITION;
+	  (*regu_tail)->value.domain = domain;
+	  (*regu_tail)->value.vfetch_to = slot;
+	  (*regu_tail)->value.value.pos_descr.pos_no = i;
+	  (*regu_tail)->value.value.pos_descr.dom = domain;
+	  regu_tail = &(*regu_tail)->next;
+	}
+      post_col = &(*post_col)->next;
+      output_tail = &col->next;
+    }
+  post_outptr_list->valptr_cnt = n_cols;
+
+  /* the columns the items read, after the block's own in the list the scan writes */
+  for (k = 0; k < n_slots; k++)
+    {
+      regu_alloc (*output_tail);
+      regu_alloc (*regu_tail);
+      if (*output_tail == NULL || *regu_tail == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  goto end;
+	}
+      (*output_tail)->value = *slot_regus[k];
+      output_tail = &(*output_tail)->next;
+
+      (*regu_tail)->value.type = TYPE_POSITION;
+      (*regu_tail)->value.domain = slot_regus[k]->domain;
+      (*regu_tail)->value.vfetch_to = slots[k];
+      (*regu_tail)->value.value.pos_descr.pos_no = n_cols + k;
+      (*regu_tail)->value.value.pos_descr.dom = slot_regus[k]->domain;
+      regu_tail = &(*regu_tail)->next;
+    }
+  xasl->outptr_list->valptr_cnt = n_cols + n_slots;
+
+  xasl->ordby_post_outptr_list = post_outptr_list;
+  xasl->ordby_post_regu_list = post_regu_list;
+
+end:
+  if (item.names != NULL)
+    {
+      free_and_init (item.names);
+    }
+  if (names != NULL)
+    {
+      free_and_init (names);
+    }
+  if (slots != NULL)
+    {
+      free_and_init (slots);
+    }
+  if (slot_regus != NULL)
+    {
+      free_and_init (slot_regus);
+    }
+  if (post != NULL)
+    {
+      free_and_init (post);
+    }
+}
+
 /*
  * pt_to_buildlist_proc () - Translate a PT_SELECT node to
  *                           a XASL buildlist proc
@@ -22912,6 +23351,9 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
       pt_set_sort_list_domains (eval->sort_list, NULL, buildlist->a_outptr_list_ex);
     }
   pt_set_sort_list_domains (xasl->orderby_list, xasl, NULL);
+
+  /* CBRD-28839: the output items the block evaluates after its sort */
+  pt_set_ordby_post_output (parser, select_node, xasl, unbox);
 
   /* set CONNECT BY xasl */
   xasl = pt_set_connect_by_xasl (parser, select_node, xasl);
