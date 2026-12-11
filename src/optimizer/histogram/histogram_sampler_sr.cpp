@@ -371,9 +371,11 @@ namespace
      * estimated from every row scanned (HLL) or from the whole sample, hundreds of times the rows a bucket has,
      * so the bucket estimates only share it out: each is scaled by the ratio of the distinct values left to the
      * buckets (d_pop less the MCVs) to their sum. */
-    std::vector<std::int64_t> bucket_ndv (buckets.size ());
+    const std::size_t n_buckets = buckets.size ();
+    std::vector<std::int64_t> bucket_ndv (n_buckets);
+    std::vector<double> bucket_lo (n_buckets), bucket_hi (n_buckets);
     double bucket_ndv_sum = 0.0;
-    for (std::size_t i = 0; i < buckets.size (); i++)
+    for (std::size_t i = 0; i < n_buckets; i++)
       {
 	const hist::sample_bucket<T> &b = buckets[i];
 	const std::int64_t bucket_pop_rows = (std::int64_t) ((double) b.rows_in_bucket * scale_nn + 0.5);
@@ -384,6 +386,9 @@ namespace
 	    bucket_ndv[i] = 1;
 	  }
 	bucket_ndv_sum += (double) bucket_ndv[i];
+	/* a bucket has at least the distinct values its sample saw, and no more than its rows */
+	bucket_lo[i] = (double) std::max<std::int64_t> (b.approx_ndv, 1);
+	bucket_hi[i] = (bucket_pop_rows >= 1) ? (double) std::max<std::int64_t> (bucket_pop_rows, b.approx_ndv) : -1.0;
       }
     /* d_pop is itself an estimate: the HLL sketch has a relative standard error of 1.04 / sqrt (M), 0.81% with
      * its 16384 registers.  A sum within three times that of the target is not evidence of a wrong sum (a unique
@@ -403,12 +408,76 @@ namespace
 	  }
       }
 
-    for (std::size_t i = 0; i < buckets.size (); i++)
+    /* share the target out: a bucket whose scaled estimate falls below its floor or above its rows takes that bound,
+     * and what is left of the target goes to the other buckets in proportion to their estimates. Raising a bucket
+     * to its floor after one common scale would bring the sum over the target again */
+    std::vector<double> bucket_share (n_buckets);
+    for (std::size_t i = 0; i < n_buckets; i++)
+      {
+	bucket_share[i] = (double) bucket_ndv[i];
+      }
+    if (bucket_ndv_scale != 1.0)
+      {
+	std::vector<char> bound (n_buckets, 0);
+
+	for (std::size_t pass = 0; pass <= n_buckets; pass++)
+	  {
+	    double free_est = 0.0, bound_sum = 0.0;
+	    for (std::size_t i = 0; i < n_buckets; i++)
+	      {
+		if (bound[i])
+		  {
+		    bound_sum += bucket_share[i];
+		  }
+		else
+		  {
+		    free_est += (double) bucket_ndv[i];
+		  }
+	      }
+	    double scale = (free_est > 0.0) ? (bucket_ndv_target - bound_sum) / free_est : 0.0;
+	    if (scale < 0.0)
+	      {
+		scale = 0.0;
+	      }
+
+	    bool newly_bound = false;
+	    for (std::size_t i = 0; i < n_buckets; i++)
+	      {
+		if (bound[i])
+		  {
+		    continue;
+		  }
+		const double v = (double) bucket_ndv[i] * scale;
+		if (v < bucket_lo[i])
+		  {
+		    bucket_share[i] = bucket_lo[i];
+		    bound[i] = 1;
+		    newly_bound = true;
+		  }
+		else if (bucket_hi[i] >= 1.0 && v > bucket_hi[i])
+		  {
+		    bucket_share[i] = bucket_hi[i];
+		    bound[i] = 1;
+		    newly_bound = true;
+		  }
+		else
+		  {
+		    bucket_share[i] = v;
+		  }
+	      }
+	    if (!newly_bound)
+	      {
+		break;
+	      }
+	  }
+      }
+
+    for (std::size_t i = 0; i < n_buckets; i++)
       {
 	const hist::sample_bucket<T> &b = buckets[i];
 	std::int64_t pop_cum = (std::int64_t) ((double) b.cumulative * scale_nn + 0.5);
 	std::int64_t bucket_pop_rows = (std::int64_t) ((double) b.rows_in_bucket * scale_nn + 0.5);
-	std::int64_t ndv = (std::int64_t) ((double) bucket_ndv[i] * bucket_ndv_scale + 0.5);
+	std::int64_t ndv = (std::int64_t) (bucket_share[i] + 0.5);
 	if (ndv < (std::int64_t) b.approx_ndv)
 	  {
 	    ndv = (std::int64_t) b.approx_ndv;	/* at least the distinct values the sample saw in the bucket */
