@@ -77,6 +77,8 @@
 #define MEMCTX_MIN_RESERVE_SLOTS 64
 /* free runs up to this length are kept by exact length, longer ones in one list searched first fit */
 #define MEMCTX_GLOBAL_EXACT_RUNS 64
+/* runs a batched return sorts, madvises and pushes at a time */
+#define MEMCTX_RETURN_BATCH 256
 
 #define MEMCTX_ALIGN_UP(n) (((n) + (MEMCTX_ALIGN - 1)) & ~(size_t) (MEMCTX_ALIGN - 1))
 #define MEMCTX_SLOT_BYTES(nslots) ((size_t) (nslots) << MEMCTX_SLOT_SHIFT)
@@ -105,7 +107,8 @@ struct memctx_backend
   size_t nslots;		/* slots in the range */
   size_t hwm;			/* the slots from here on were never handed out */
   size_t committed;		/* the slots below this are writable */
-  size_t cache_cap;		/* bytes a thread caches */
+  size_t cache_cap;		/* bytes of normal runs a thread keeps (memctx_thread_cache_size) */
+  size_t large_cache_cap;	/* bytes of large runs a thread keeps (memctx_thread_large_cache_size) */
   MEMCTX_RUN_LIST free_runs[MEMCTX_CACHE_KINDS][MEMCTX_GLOBAL_EXACT_RUNS + 1];	/* [kind - 1][length], [.][0] longer */
 };
 
@@ -119,6 +122,7 @@ struct memctx_counter
 
 char *memctx_Range_start = (char *) UINTPTR_MAX;
 char *memctx_Range_end = NULL;
+size_t memctx_Bypass_size = (size_t) 16 * 1024 * 1024;
 #if defined (SA_MODE)
 MEMCTX_THREAD memctx_Sa_thread;
 #endif /* SA_MODE */
@@ -127,9 +131,14 @@ static pthread_mutex_t memctx_Backend_lock = PTHREAD_MUTEX_INITIALIZER;
 static MEMCTX_BACKEND memctx_Backend;
 static MEMCTX_COUNTER memctx_Server_in_use;	/* bytes of the blocks contexts hold */
 static MEMCTX_COUNTER memctx_Server_cached;	/* bytes of the runs thread caches hold */
+#if !defined (NDEBUG)
+static MEMCTX_COUNTER memctx_Debug_large_allocs;	/* context allocations above 1 MiB */
+static MEMCTX_COUNTER memctx_Debug_bypassed;	/* requests above memctx_bypass_size, left to the private heap */
+#endif /* !NDEBUG */
 
 static int memctx_ensure_backend (void);
-static void memctx_read_config (bool * enable, size_t * reserve_size, size_t * thread_cache_size);
+static void memctx_read_config (bool * enable, size_t * reserve_size, size_t * thread_cache_size,
+				size_t * thread_large_cache_size, size_t * bypass_size);
 static void memctx_check_failed (const char *what, const void *where);
 static int memctx_mmon_stat_of (const char *name);
 static void memctx_mmon_add (int stat, INT64 delta);
@@ -140,6 +149,7 @@ static void memctx_run_push_any (int k, uint32_t slot, uint32_t nslots);
 static bool memctx_coalesce (int k);
 static MEMCTX_BLOCK *memctx_global_get (int kind, uint32_t nslots);
 static void memctx_global_put (MEMCTX_BLOCK * blk);
+static void memctx_return_runs (MEMCTX_BLOCK ** runs, int n);
 static MEMCTX_BLOCK *memctx_block_get (MEMCTX_THREAD * ts, int kind, uint32_t nslots, int mmon_stat);
 static void memctx_block_put (MEMCTX_THREAD * ts, MEMCTX_BLOCK * blk);
 static void memctx_attach_block (MEMCTX * ctx, MEMCTX_BLOCK * blk);
@@ -216,6 +226,27 @@ memctx_mmon_add (int stat, INT64 delta)
   (void) delta;
 }
 
+#if !defined (NDEBUG)
+/* the debug counts as memory monitor stats (a count, not bytes): 0 allocations above 1 MiB, 1 bypassed requests */
+static int
+memctx_mmon_debug_stat (int which)
+{
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+  static int stat[2] = { -2, -2 };
+
+  if (stat[which] == -2 && mmon_is_memory_monitor_enabled ())
+    {
+      stat[which] = mmon_get_named_stat_id ((which == 0) ? "memctx:(debug) allocations over 1 MiB, count"
+					    : "memctx:(debug) requests over memctx_bypass_size, count");
+    }
+  return (stat[which] >= 0) ? stat[which] : -1;
+#else /* SERVER_MODE && !WINDOWS */
+  (void) which;
+  return -1;
+#endif /* SERVER_MODE && !WINDOWS */
+}
+#endif /* !NDEBUG */
+
 static int
 memctx_mmon_cache_stat (void)
 {
@@ -236,11 +267,14 @@ memctx_mmon_cache_stat (void)
 /* the range */
 
 static void
-memctx_read_config (bool * enable, size_t * reserve_size, size_t * thread_cache_size)
+memctx_read_config (bool * enable, size_t * reserve_size, size_t * thread_cache_size, size_t * thread_large_cache_size,
+		    size_t * bypass_size)
 {
   *enable = prm_get_bool_value (PRM_ID_MEMCTX_ENABLE);
   *reserve_size = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_RESERVE_SIZE);
   *thread_cache_size = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_THREAD_CACHE_SIZE);
+  *thread_large_cache_size = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_THREAD_LARGE_CACHE_SIZE);
+  *bypass_size = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_BYPASS_SIZE);
 }
 
 /*
@@ -249,10 +283,13 @@ memctx_read_config (bool * enable, size_t * reserve_size, size_t * thread_cache_
  *	     private heap as before)
  *   enable(in): memctx_enable
  *   reserve_size(in): bytes of address space to reserve (memctx_reserve_size)
- *   thread_cache_size(in): bytes of released runs a thread keeps (memctx_thread_cache_size)
+ *   thread_cache_size(in): bytes of released normal runs a thread keeps (memctx_thread_cache_size)
+ *   thread_large_cache_size(in): bytes of released large runs a thread keeps (memctx_thread_large_cache_size)
+ *   bypass_size(in): requests above this go to the private heap (memctx_bypass_size)
  */
 int
-memctx_initialize_backend (bool enable, size_t reserve_size, size_t thread_cache_size)
+memctx_initialize_backend (bool enable, size_t reserve_size, size_t thread_cache_size, size_t thread_large_cache_size,
+			   size_t bypass_size)
 {
   int state;
 
@@ -266,6 +303,13 @@ memctx_initialize_backend (bool enable, size_t reserve_size, size_t thread_cache
 
   state = -1;
   memctx_Backend.cache_cap = thread_cache_size;
+  memctx_Backend.large_cache_cap = thread_large_cache_size;
+  {
+    /* a run of the largest class must hold the largest request a context takes (MEMCTX_LARGE_CLASSES) */
+    const size_t largest = MEMCTX_SLOT_BYTES ((size_t) 1 << (MEMCTX_LARGE_CLASS_MIN_SHIFT + MEMCTX_LARGE_CLASSES - 1));
+
+    memctx_Bypass_size = MIN (bypass_size, largest - MEMCTX_SLOT_SIZE);
+  }
 #if !defined (WINDOWS)
   if (enable)
     {
@@ -324,7 +368,7 @@ static int
 memctx_ensure_backend (void)
 {
   bool enable;
-  size_t reserve_size, thread_cache_size;
+  size_t reserve_size, thread_cache_size, thread_large_cache_size, bypass_size;
   int state;
 
   /* a thread that sees the state set reads the backend's fields only under memctx_Backend_lock (the range's free runs)
@@ -334,8 +378,8 @@ memctx_ensure_backend (void)
     {
       return state;
     }
-  memctx_read_config (&enable, &reserve_size, &thread_cache_size);
-  (void) memctx_initialize_backend (enable, reserve_size, thread_cache_size);
+  memctx_read_config (&enable, &reserve_size, &thread_cache_size, &thread_large_cache_size, &bypass_size);
+  (void) memctx_initialize_backend (enable, reserve_size, thread_cache_size, thread_large_cache_size, bypass_size);
   return memctx_Backend.state;
 }
 
@@ -543,57 +587,221 @@ found:
 }
 
 /*
- * memctx_global_put () - a run back to the range: its pages go back to the system now, its header with them, so a late
+ * memctx_global_put () - one run back to the range: its pages go back to the system now, its header with them, so a late
  *			  free of a value in it finds MEMCTX_KIND_NONE and does nothing
  */
 static void
 memctx_global_put (MEMCTX_BLOCK * blk)
 {
-  const int k = blk->kind - 1;
-  const uint32_t nslots = blk->nslots;
-
-  assert (blk->kind == MEMCTX_GENERAL || blk->kind == MEMCTX_ROW);
-#if !defined (WINDOWS)
-  (void) madvise ((void *) blk, MEMCTX_SLOT_BYTES (nslots), MADV_DONTNEED);
-#endif /* !WINDOWS */
-  pthread_mutex_lock (&memctx_Backend_lock);
-  memctx_run_push_any (k, (uint32_t) (((char *) blk - memctx_Backend.base) >> MEMCTX_SLOT_SHIFT), nslots);
-  pthread_mutex_unlock (&memctx_Backend_lock);
+  memctx_return_runs (&blk, 1);
 }
 
 /* ---------------------------------------------------------------------------------------- */
-/* the thread's block cache */
+/* the thread's block cache (memory_context.h): kept runs, pending runs, batched return */
+
+/* the run length a request of nslots takes: a normal run as it is, a larger one rounded up to its class */
+static inline uint32_t
+memctx_run_slots (size_t nslots)
+{
+  uint32_t run = 1U << MEMCTX_LARGE_CLASS_MIN_SHIFT;
+
+  if (nslots <= MEMCTX_CACHE_MAX_RUN)
+    {
+      return (uint32_t) nslots;
+    }
+  while (run < nslots)
+    {
+      run <<= 1;
+    }
+  return run;
+}
+
+/* the cache bucket of a run: 0..15 for 1..16 slots, then one per large class */
+static inline int
+memctx_cache_bucket (uint32_t nslots)
+{
+  int lc = 0;
+
+  if (nslots <= MEMCTX_CACHE_MAX_RUN)
+    {
+      return (int) nslots - 1;
+    }
+  while (((uint32_t) 1 << (lc + MEMCTX_LARGE_CLASS_MIN_SHIFT)) < nslots)
+    {
+      lc++;
+    }
+  assert (((uint32_t) 1 << (lc + MEMCTX_LARGE_CLASS_MIN_SHIFT)) == nslots && lc < MEMCTX_LARGE_CLASSES);
+  return MEMCTX_CACHE_MAX_RUN + lc;
+}
+
+/* the thread's block counts go to the server totals once they moved MEMCTX_ACCOUNT_BATCH: a lock-prefixed add on a
+ * line every thread writes costs more than the cache hit it would account (COH-01) */
+static inline void
+memctx_account (MEMCTX_THREAD * ts, int64_t in_use, int64_t cached)
+{
+  ts->delta_in_use += in_use;
+  ts->delta_cached += cached;
+  if (unlikely (ts->delta_in_use >= MEMCTX_ACCOUNT_BATCH || ts->delta_in_use <= -MEMCTX_ACCOUNT_BATCH))
+    {
+      ATOMIC_INC_64 (&memctx_Server_in_use.value, (INT64) ts->delta_in_use);
+      ts->delta_in_use = 0;
+    }
+  if (unlikely (ts->delta_cached >= MEMCTX_ACCOUNT_BATCH || ts->delta_cached <= -MEMCTX_ACCOUNT_BATCH))
+    {
+      ATOMIC_INC_64 (&memctx_Server_cached.value, (INT64) ts->delta_cached);
+      ts->delta_cached = 0;
+    }
+}
+
+/* what the thread has not added to the server totals yet, added now */
+static void
+memctx_account_flush (MEMCTX_THREAD * ts)
+{
+  if (ts->delta_in_use != 0)
+    {
+      ATOMIC_INC_64 (&memctx_Server_in_use.value, (INT64) ts->delta_in_use);
+      ts->delta_in_use = 0;
+    }
+  if (ts->delta_cached != 0)
+    {
+      ATOMIC_INC_64 (&memctx_Server_cached.value, (INT64) ts->delta_cached);
+      ts->delta_cached = 0;
+    }
+}
+
+static int
+memctx_run_address_compare (const void *a, const void *b)
+{
+  const MEMCTX_BLOCK *ba = *(MEMCTX_BLOCK * const *) a, *bb = *(MEMCTX_BLOCK * const *) b;
+
+  return (ba < bb) ? -1 : (ba > bb) ? 1 : 0;
+}
 
 /*
- * memctx_block_get () - a run for a context of the thread of ts: from the thread's cache, else from the range
+ * memctx_return_runs () - runs back to the range in one batch: their pages to the system, a range of neighbours with
+ *			   one madvise, all of them into the free runs under one lock acquisition
+ *   runs(in): the runs, headers intact (their kind and length are read before the pages go)
+ *   n(in): how many
+ */
+static void
+memctx_return_runs (MEMCTX_BLOCK ** runs, int n)
+{
+  uint32_t slot[MEMCTX_RETURN_BATCH], nslots[MEMCTX_RETURN_BATCH];
+  int kind[MEMCTX_RETURN_BATCH];
+  int i, j;
+
+  assert (n <= MEMCTX_RETURN_BATCH);
+  qsort (runs, n, sizeof (MEMCTX_BLOCK *), memctx_run_address_compare);
+  for (i = 0; i < n; i++)
+    {
+      assert (runs[i]->kind == MEMCTX_GENERAL || runs[i]->kind == MEMCTX_ROW);
+      kind[i] = runs[i]->kind;
+      nslots[i] = runs[i]->nslots;
+    }
+#if !defined (WINDOWS)
+  for (i = 0; i < n; i = j)
+    {
+      char *end = (char *) runs[i] + MEMCTX_SLOT_BYTES (nslots[i]);
+
+      for (j = i + 1; j < n && (char *) runs[j] == end; j++)
+	{
+	  end += MEMCTX_SLOT_BYTES (nslots[j]);
+	}
+      (void) madvise ((void *) runs[i], (size_t) (end - (char *) runs[i]), MADV_DONTNEED);
+    }
+#endif /* !WINDOWS */
+  pthread_mutex_lock (&memctx_Backend_lock);
+  for (i = 0; i < n; i++)
+    {
+      slot[i] = (uint32_t) (((char *) runs[i] - memctx_Backend.base) >> MEMCTX_SLOT_SHIFT);
+      memctx_run_push_any (kind[i] - 1, slot[i], nslots[i]);
+    }
+  pthread_mutex_unlock (&memctx_Backend_lock);
+}
+
+/*
+ * memctx_flush_pending () - the thread's pending runs back to the system, in batches (memctx_return_runs ())
+ */
+static void
+memctx_flush_pending (MEMCTX_THREAD * ts)
+{
+  MEMCTX_BLOCK *batch[MEMCTX_RETURN_BATCH];
+  int k, b, n = 0;
+
+  for (k = 0; k < MEMCTX_CACHE_KINDS; k++)
+    {
+      for (b = 0; b < MEMCTX_CACHE_BUCKETS; b++)
+	{
+	  while (ts->pending[k][b] != NULL)
+	    {
+	      MEMCTX_BLOCK *blk = ts->pending[k][b];
+	      const size_t bytes = MEMCTX_SLOT_BYTES (blk->nslots);
+
+	      ts->pending[k][b] = blk->next;
+	      ts->pending_bytes -= bytes;
+	      memctx_account (ts, 0, -(int64_t) bytes);
+	      memctx_mmon_add (memctx_mmon_cache_stat (), -(INT64) bytes);
+	      blk->next = NULL;
+	      batch[n++] = blk;
+	      if (n == MEMCTX_RETURN_BATCH)
+		{
+		  memctx_return_runs (batch, n);
+		  n = 0;
+		}
+	    }
+	}
+    }
+  if (n > 0)
+    {
+      memctx_return_runs (batch, n);
+    }
+  assert (ts->pending_bytes == 0);
+}
+
+/*
+ * memctx_block_get () - a run for a context of the thread of ts: a kept run, else a pending one, else the range's
  *   return: the run with its header written (owner NULL), NULL when the range has none left
+ *   nslots(in): the run length, as memctx_run_slots () gives it
  */
 static MEMCTX_BLOCK *
 memctx_block_get (MEMCTX_THREAD * ts, int kind, uint32_t nslots, int mmon_stat)
 {
   const size_t bytes = MEMCTX_SLOT_BYTES (nslots);
-  MEMCTX_BLOCK *blk = NULL;
+  const int k = kind - 1, b = memctx_cache_bucket (nslots);
+  MEMCTX_BLOCK *blk;
 
-  if (nslots <= MEMCTX_CACHE_MAX_RUN)
+  blk = ts->cache[k][b];
+  if (blk != NULL)
     {
-      MEMCTX_BLOCK **head = &ts->cache[kind - 1][nslots - 1];
-
-      if (*head != NULL)
+      ts->cache[k][b] = blk->next;
+      if (b < MEMCTX_CACHE_MAX_RUN)
 	{
-	  blk = *head;
-	  *head = blk->next;
 	  ts->cached_bytes -= bytes;
-	  ATOMIC_INC_64 (&memctx_Server_cached.value, -(INT64) bytes);
-	  memctx_mmon_add (memctx_mmon_cache_stat (), -(INT64) bytes);
+	}
+      else
+	{
+	  ts->large_cached_bytes -= bytes;
+	  ts->large_kept[k][b - MEMCTX_CACHE_MAX_RUN]--;
 	}
     }
-  if (blk == NULL)
+  else if ((blk = ts->pending[k][b]) != NULL)
+    {
+      ts->pending[k][b] = blk->next;
+      ts->pending_bytes -= bytes;
+    }
+  if (blk != NULL)
+    {
+      memctx_account (ts, (int64_t) bytes, -(int64_t) bytes);
+      memctx_mmon_add (memctx_mmon_cache_stat (), -(INT64) bytes);
+    }
+  else
     {
       blk = memctx_global_get (kind, nslots);
       if (blk == NULL)
 	{
 	  return NULL;
 	}
+      memctx_account (ts, (int64_t) bytes, 0);
     }
 
   blk->owner = NULL;
@@ -607,24 +815,25 @@ memctx_block_get (MEMCTX_THREAD * ts, int kind, uint32_t nslots, int mmon_stat)
   blk->mmon_stat = mmon_stat;
 
   ts->mem_allocated += bytes;
-  ATOMIC_INC_64 (&memctx_Server_in_use.value, (INT64) bytes);
   memctx_mmon_add (mmon_stat, (INT64) bytes);
   return blk;
 }
 
 /*
- * memctx_block_put () - a run a context of the thread of ts released: into the thread's cache while it has room, else
- *			 back to the system
+ * memctx_block_put () - a run a context of the thread of ts released: kept while its cap has room, else pending --
+ *			 never a system call here, unless the pending runs pass MEMCTX_PENDING_FLUSH_BYTES
  */
 static void
 memctx_block_put (MEMCTX_THREAD * ts, MEMCTX_BLOCK * blk)
 {
   const size_t bytes = MEMCTX_SLOT_BYTES (blk->nslots);
+  const int k = blk->kind - 1, b = memctx_cache_bucket (blk->nslots);
 
   assert (blk->magic == MEMCTX_BLOCK_MAGIC);
   memctx_mmon_add (blk->mmon_stat, -(INT64) bytes);
   ts->mem_allocated -= bytes;
-  ATOMIC_INC_64 (&memctx_Server_in_use.value, -(INT64) bytes);
+  memctx_account (ts, -(int64_t) bytes, (int64_t) bytes);
+  memctx_mmon_add (memctx_mmon_cache_stat (), (INT64) bytes);
 
   blk->owner = NULL;
   blk->prev = NULL;
@@ -635,19 +844,33 @@ memctx_block_put (MEMCTX_THREAD * ts, MEMCTX_BLOCK * blk)
   memset ((char *) blk + MEMCTX_BLOCK_HEADER_SIZE, MEMCTX_POISON, bytes - MEMCTX_BLOCK_HEADER_SIZE);
 #endif /* !NDEBUG */
 
-  if (blk->nslots <= MEMCTX_CACHE_MAX_RUN && ts->cached_bytes + bytes <= memctx_Backend.cache_cap)
+  if (b < MEMCTX_CACHE_MAX_RUN)
     {
-      MEMCTX_BLOCK **head = &ts->cache[blk->kind - 1][blk->nslots - 1];
-
-      blk->next = *head;
-      *head = blk;
-      ts->cached_bytes += bytes;
-      ATOMIC_INC_64 (&memctx_Server_cached.value, (INT64) bytes);
-      memctx_mmon_add (memctx_mmon_cache_stat (), (INT64) bytes);
+      if (ts->cached_bytes + bytes <= memctx_Backend.cache_cap)
+	{
+	  blk->next = ts->cache[k][b];
+	  ts->cache[k][b] = blk;
+	  ts->cached_bytes += bytes;
+	  return;
+	}
+    }
+  else if (ts->large_kept[k][b - MEMCTX_CACHE_MAX_RUN] < MEMCTX_LARGE_CLASS_ENTRIES
+	   && ts->large_cached_bytes + bytes <= memctx_Backend.large_cache_cap)
+    {
+      blk->next = ts->cache[k][b];
+      ts->cache[k][b] = blk;
+      ts->large_cached_bytes += bytes;
+      ts->large_kept[k][b - MEMCTX_CACHE_MAX_RUN]++;
       return;
     }
-  blk->next = NULL;
-  memctx_global_put (blk);
+
+  blk->next = ts->pending[k][b];
+  ts->pending[k][b] = blk;
+  ts->pending_bytes += bytes;
+  if (unlikely (ts->pending_bytes > MEMCTX_PENDING_FLUSH_BYTES))
+    {
+      memctx_flush_pending (ts);
+    }
 }
 
 /*
@@ -669,36 +892,55 @@ memctx_get_thread_state (THREAD_ENTRY * thread_p)
 }
 
 /*
- * memctx_thread_final () - the thread is going away: its cached runs go back to the system
+ * memctx_thread_trim () - the end of the thread's outermost execution (qexec_execute_query ()): the pending runs go back
+ *			   to the system in one batch; the kept ones stay for the next query
+ */
+void
+memctx_thread_trim (MEMCTX_THREAD * ts)
+{
+  if (ts->pending_bytes > 0)
+    {
+      memctx_flush_pending (ts);
+    }
+  memctx_account_flush (ts);
+}
+
+/*
+ * memctx_thread_final () - the thread is going away: every run it keeps goes back to the system
  */
 void
 memctx_thread_final (MEMCTX_THREAD * ts)
 {
-  int k, n;
+  int k, b;
 
   assert (ts->current == NULL);
   assert (ts->query == NULL);
   assert (ts->live_contexts == 0);
 
+  /* the kept runs join the pending ones, which go back together */
   for (k = 0; k < MEMCTX_CACHE_KINDS; k++)
     {
-      for (n = 0; n < MEMCTX_CACHE_MAX_RUN; n++)
+      for (b = 0; b < MEMCTX_CACHE_BUCKETS; b++)
 	{
-	  while (ts->cache[k][n] != NULL)
+	  while (ts->cache[k][b] != NULL)
 	    {
-	      MEMCTX_BLOCK *blk = ts->cache[k][n];
-	      const size_t bytes = MEMCTX_SLOT_BYTES (blk->nslots);
+	      MEMCTX_BLOCK *blk = ts->cache[k][b];
 
-	      ts->cache[k][n] = blk->next;
-	      ts->cached_bytes -= bytes;
-	      ATOMIC_INC_64 (&memctx_Server_cached.value, -(INT64) bytes);
-	      memctx_mmon_add (memctx_mmon_cache_stat (), -(INT64) bytes);
-	      blk->next = NULL;
-	      memctx_global_put (blk);
+	      ts->cache[k][b] = blk->next;
+	      blk->next = ts->pending[k][b];
+	      ts->pending[k][b] = blk;
+	      ts->pending_bytes += MEMCTX_SLOT_BYTES (blk->nslots);
 	    }
 	}
+      for (b = 0; b < MEMCTX_LARGE_CLASSES; b++)
+	{
+	  ts->large_kept[k][b] = 0;
+	}
     }
-  assert (ts->cached_bytes == 0);
+  ts->cached_bytes = 0;
+  ts->large_cached_bytes = 0;
+  memctx_flush_pending (ts);
+  memctx_account_flush (ts);
 }
 
 /* ---------------------------------------------------------------------------------------- */
@@ -1044,6 +1286,45 @@ memctx_delete (MEMCTX * ctx)
 /* ---------------------------------------------------------------------------------------- */
 /* allocation */
 
+#if !defined (NDEBUG)
+/* the error log line of a debug build at each power of two of the allocations above 1 MiB */
+static void
+memctx_debug_log_large (INT64 n, size_t size)
+{
+  er_log_debug (ARG_FILE_LINE, "memory context: %lld allocations above 1 MiB so far (this one %zu bytes)",
+		(long long) n, size);
+}
+#endif /* !NDEBUG */
+
+/*
+ * memctx_large_request_refused () - whether a request that takes a block of its own is left to the private heap
+ *				     (above memctx_bypass_size); a debug build counts the requests above 1 MiB and the
+ *				     refused ones (memctx_debug_large_alloc_count (), memctx_debug_bypass_count (), and the
+ *				     memory monitor's "memctx:(debug) ..." stats)
+ */
+static bool
+memctx_large_request_refused (size_t size)
+{
+#if !defined (NDEBUG)
+  if (size > ((size_t) 1 << 20))
+    {
+      INT64 n = ATOMIC_INC_64 (&memctx_Debug_large_allocs.value, 1);
+
+      memctx_mmon_add (memctx_mmon_debug_stat (0), 1);
+      if ((n & (n - 1)) == 0)
+	{
+	  memctx_debug_log_large (n, size);
+	}
+    }
+  if (memctx_bypasses (size))
+    {
+      ATOMIC_INC_64 (&memctx_Debug_bypassed.value, 1);
+      memctx_mmon_add (memctx_mmon_debug_stat (1), 1);
+    }
+#endif /* !NDEBUG */
+  return memctx_bypasses (size);
+}
+
 static void *
 memctx_row_alloc (MEMCTX * ctx, size_t size)
 {
@@ -1067,13 +1348,13 @@ memctx_row_alloc (MEMCTX * ctx, size_t size)
     {
       /* a block of its own, released with the others at the next reset, rather than leave most of the current block
        * unused; the first allocation of a context that fits a block takes a normal one, which the resets keep */
-      size_t nslots = (MEMCTX_BLOCK_HEADER_SIZE + need + MEMCTX_SLOT_SIZE - 1) >> MEMCTX_SLOT_SHIFT;
-
-      if (need > MEMCTX_SLOT_BYTES (UINT32_MAX >> 1))
+      if (memctx_large_request_refused (size))
 	{
 	  return NULL;
 	}
-      blk = memctx_block_get (ctx->ts, MEMCTX_ROW, (uint32_t) nslots, ctx->mmon_stat);
+      blk = memctx_block_get (ctx->ts, MEMCTX_ROW,
+			      memctx_run_slots ((MEMCTX_BLOCK_HEADER_SIZE + need + MEMCTX_SLOT_SIZE - 1)
+						>> MEMCTX_SLOT_SHIFT), ctx->mmon_stat);
       if (blk == NULL)
 	{
 	  return NULL;
@@ -1118,16 +1399,14 @@ memctx_general_alloc (MEMCTX * ctx, size_t size)
 
   if (size > MEMCTX_MAX_SMALL)
     {
-      /* a large chunk: a block of its own, which goes back as soon as the chunk is freed */
-      size_t nslots;
-
-      if (size > MEMCTX_SLOT_BYTES (UINT32_MAX >> 1))
+      /* a large chunk: a block of its own, which goes back to the thread's cache as soon as the chunk is freed */
+      if (memctx_large_request_refused (size))
 	{
 	  return NULL;
 	}
-      nslots = (MEMCTX_LARGE_CHUNK_OFFSET + MEMCTX_CHUNK_HEADER_SIZE + size + MEMCTX_SLOT_SIZE - 1)
-	>> MEMCTX_SLOT_SHIFT;
-      blk = memctx_block_get (ctx->ts, MEMCTX_GENERAL, (uint32_t) nslots, ctx->mmon_stat);
+      blk = memctx_block_get (ctx->ts, MEMCTX_GENERAL,
+			      memctx_run_slots ((MEMCTX_LARGE_CHUNK_OFFSET + MEMCTX_CHUNK_HEADER_SIZE + size
+						 + MEMCTX_SLOT_SIZE - 1) >> MEMCTX_SLOT_SHIFT), ctx->mmon_stat);
       if (blk == NULL)
 	{
 	  return NULL;
@@ -1195,6 +1474,7 @@ memctx_alloc_slow (MEMCTX * ctx, size_t size)
       return NULL;
     }
 #endif /* !NDEBUG */
+  /* a request above memctx_bypass_size is refused (memctx_large_request_refused ()) in the large paths below */
   return (ctx->kind == MEMCTX_ROW) ? memctx_row_alloc (ctx, size) : memctx_general_alloc (ctx, size);
 }
 
@@ -1340,6 +1620,34 @@ memctx_realloc_ptr (void *ptr, size_t size)
 }
 
 /*
+ * memctx_usable_size () - the bytes a context's pointer may hold: its class, or its block, for a GENERAL chunk; for a row
+ *			   allocation, which records no size, what its block holds after it (up to the bump pointer in
+ *			   the block the context bumps from) -- the bytes a move of the pointer must copy
+ */
+size_t
+memctx_usable_size (const void *ptr)
+{
+  MEMCTX_BLOCK *blk = memctx_block_of (ptr);
+
+  if (blk->kind == MEMCTX_GENERAL)
+    {
+      const MEMCTX_CHUNK *chunk = (const MEMCTX_CHUNK *) ((const char *) ptr - MEMCTX_CHUNK_HEADER_SIZE);
+
+      return (chunk->cls == MEMCTX_CLASS_LARGE) ? (size_t) (memctx_block_end (blk) - (const char *) ptr)
+	: MEMCTX_CLASS_SIZE (chunk->cls) - MEMCTX_CHUNK_HEADER_SIZE;
+    }
+  if (blk->kind == MEMCTX_ROW && blk->owner != NULL)
+    {
+      if (!blk->large && blk == memctx_bump_block (blk->owner))
+	{
+	  return (size_t) (blk->owner->bump_ptr - (const char *) ptr);
+	}
+      return (size_t) (memctx_block_end (blk) - (const char *) ptr);
+    }
+  return 0;
+}
+
+/*
  * memctx_realloc () - realloc in a context: a NULL pointer allocates from ctx, any other is resized where it lives
  */
 void *
@@ -1389,16 +1697,41 @@ memctx_mem_allocated (const MEMCTX * ctx, bool recurse)
   return total;
 }
 
-/* bytes of the blocks every context of the server holds */
+/* bytes of the blocks every context of the server holds: exact for the calling thread, within MEMCTX_ACCOUNT_BATCH
+ * for each other thread (memctx_account ()) */
 size_t
 memctx_server_mem_allocated (void)
 {
+  memctx_account_flush (memctx_get_thread_state (NULL));
   return (size_t) ATOMIC_INC_64 (&memctx_Server_in_use.value, 0);
 }
 
-/* bytes of the runs every thread cache of the server holds */
+/* bytes of the runs every thread cache of the server holds (kept and pending), as precise as the above */
 size_t
 memctx_server_mem_cached (void)
 {
+  memctx_account_flush (memctx_get_thread_state (NULL));
   return (size_t) ATOMIC_INC_64 (&memctx_Server_cached.value, 0);
+}
+
+/* debug builds: context allocations above 1 MiB since the start (memctx_large_request_refused ()); 0 in release */
+uint64_t
+memctx_debug_large_alloc_count (void)
+{
+#if !defined (NDEBUG)
+  return (uint64_t) ATOMIC_INC_64 (&memctx_Debug_large_allocs.value, 0);
+#else /* NDEBUG */
+  return 0;
+#endif /* NDEBUG */
+}
+
+/* debug builds: requests above memctx_bypass_size left to the private heap since the start; 0 in release */
+uint64_t
+memctx_debug_bypass_count (void)
+{
+#if !defined (NDEBUG)
+  return (uint64_t) ATOMIC_INC_64 (&memctx_Debug_bypassed.value, 0);
+#else /* NDEBUG */
+  return 0;
+#endif /* NDEBUG */
 }

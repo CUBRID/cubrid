@@ -91,9 +91,22 @@ typedef struct memctx_callback MEMCTX_CALLBACK;
 /* ROW requests above this take a block of their own instead of wasting the rest of the current one */
 #define MEMCTX_ROW_MAX_BUMP (MEMCTX_SLOT_SIZE / 4)
 
-/* a thread caches runs of up to this many slots; longer ones go back to the system when released */
+/* A thread keeps the runs its contexts released, so the next allocation of the same size takes no lock and no system
+ * call.  Normal runs (1..16 slots) are kept by exact length up to memctx_thread_cache_size; a larger run is rounded up
+ * to a power of two slots (2 MiB, 4 MiB, ...) when it is taken, so runs of one class serve each other, and a few of
+ * each class are kept up to memctx_thread_large_cache_size.  A run released beyond those caps waits on the thread's
+ * pending list -- still reusable -- until the pending runs pass MEMCTX_PENDING_FLUSH_BYTES or the outermost execution
+ * ends (memctx_thread_trim ()); then they go back to the system together (MADV_DONTNEED), never one by one on the
+ * free path. */
 #define MEMCTX_CACHE_MAX_RUN 16
 #define MEMCTX_CACHE_KINDS 2
+#define MEMCTX_LARGE_CLASS_MIN_SHIFT 5	/* the smallest large class: 32 slots, 2 MiB */
+#define MEMCTX_LARGE_CLASSES 9	/* 32 .. 8192 slots: the largest run memctx_bypass_size (at most 256 MB) needs */
+#define MEMCTX_LARGE_CLASS_ENTRIES 2	/* kept runs per large class */
+#define MEMCTX_CACHE_BUCKETS (MEMCTX_CACHE_MAX_RUN + MEMCTX_LARGE_CLASSES)
+#define MEMCTX_PENDING_FLUSH_BYTES ((size_t) 64 * 1024 * 1024)
+/* a thread adds its block counts to the server totals once they move this far (no atomic per block) */
+#define MEMCTX_ACCOUNT_BATCH ((int64_t) 1024 * 1024)
 
 struct memctx_block
 {
@@ -155,9 +168,17 @@ struct memctx_thread
 {
   MEMCTX *current;		/* the context db_private_alloc () takes from; NULL outside a switched window */
   MEMCTX *query;		/* the execution context of the innermost qexec_execute_query (), NULL outside one */
-  MEMCTX_BLOCK *cache[MEMCTX_CACHE_KINDS][MEMCTX_CACHE_MAX_RUN];	/* released runs of 1..16 slots, by kind */
-  size_t cached_bytes;		/* bytes of the runs in cache[] */
+  /* released runs by kind and bucket (1..16 slots by length, then the large classes): kept ones survive the trim,
+   * pending ones are reused until the trim or a flush returns them */
+  MEMCTX_BLOCK *cache[MEMCTX_CACHE_KINDS][MEMCTX_CACHE_BUCKETS];
+  MEMCTX_BLOCK *pending[MEMCTX_CACHE_KINDS][MEMCTX_CACHE_BUCKETS];
+  int large_kept[MEMCTX_CACHE_KINDS][MEMCTX_LARGE_CLASSES];	/* kept runs per large class */
+  size_t cached_bytes;		/* bytes of the kept normal runs */
+  size_t large_cached_bytes;	/* bytes of the kept large runs */
+  size_t pending_bytes;		/* bytes of the pending runs */
   size_t mem_allocated;		/* bytes of the blocks this thread's contexts hold */
+  int64_t delta_in_use;		/* not yet added to the server's total of blocks in contexts */
+  int64_t delta_cached;		/* not yet added to the server's total of cached runs */
   int live_contexts;		/* contexts created and not deleted yet (leak check) */
   uint64_t serial_counter;	/* the last serial given to a context of this thread */
 };
@@ -180,9 +201,14 @@ extern char *memctx_Range_end;
 extern MEMCTX_THREAD memctx_Sa_thread;
 #endif
 
-extern int memctx_initialize_backend (bool enable, size_t reserve_size, size_t thread_cache_size);
+/* requests above this many bytes bypass contexts (memctx_bypass_size): the private heap serves them */
+extern size_t memctx_Bypass_size;
+
+extern int memctx_initialize_backend (bool enable, size_t reserve_size, size_t thread_cache_size,
+				      size_t thread_large_cache_size, size_t bypass_size);
 extern bool memctx_is_enabled (void);
 extern MEMCTX_THREAD *memctx_get_thread_state (cubthread::entry * thread_p);
+extern void memctx_thread_trim (MEMCTX_THREAD * ts);
 extern void memctx_thread_final (MEMCTX_THREAD * ts);
 
 extern MEMCTX *memctx_create (MEMCTX * parent, const char *name, MEMCTX_KIND kind, cubthread::entry * thread_p);
@@ -195,11 +221,22 @@ extern void *memctx_alloc_slow (MEMCTX * ctx, size_t size);
 extern void memctx_free_general (void *ptr);
 extern void *memctx_realloc (MEMCTX * ctx, void *ptr, size_t size);
 extern void *memctx_realloc_ptr (void *ptr, size_t size);
+extern size_t memctx_usable_size (const void *ptr);
 extern MEMCTX *memctx_switch (cubthread::entry * thread_p, MEMCTX * ctx);
 
 extern size_t memctx_mem_allocated (const MEMCTX * ctx, bool recurse);
 extern size_t memctx_server_mem_allocated (void);
 extern size_t memctx_server_mem_cached (void);
+extern uint64_t memctx_debug_large_alloc_count (void);
+extern uint64_t memctx_debug_bypass_count (void);
+
+/* whether a request is too large for a context (memctx_bypass_size): memctx_alloc () refuses it, and the caller takes
+ * the private heap -- db_private_alloc () does so on its own */
+static inline bool
+memctx_bypasses (size_t size)
+{
+  return size > memctx_Bypass_size;
+}
 
 /*
  * memctx_owns_ptr () - whether a pointer came from a context: two comparisons, no lock, no thread lookup

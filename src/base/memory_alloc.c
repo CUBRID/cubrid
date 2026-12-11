@@ -463,7 +463,8 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 
   /* inside a switched window (a row context while a scan's data filter evaluates, eval_data_filter ()) the memory
    * comes from that context and goes with its reset; never while the global heap is current (heap 0), whose memory
-   * outlives the request.  The resource tracker does not count it: the context's delete returns it all. */
+   * outlives the request.  The resource tracker does not count it: the context's delete returns it all.  A request
+   * above memctx_bypass_size is refused by the context and falls through to the private heap. */
   if (unlikely (thrd->memctx.current != NULL) && heap_id != 0)
     {
       ptr = memctx_alloc (thrd->memctx.current, size);
@@ -616,6 +617,17 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 
   if (ptr != NULL && memctx_owns_ptr (ptr))
     {
+      if (memctx_bypasses (size))
+	{
+	  /* too large for a context (memctx_bypass_size): moved to the private heap, as db_private_alloc () would put it */
+	  new_ptr = db_private_alloc (thrd, size);
+	  if (new_ptr != NULL)
+	    {
+	      memcpy (new_ptr, ptr, MIN (memctx_usable_size (ptr), size));
+	      memctx_free (ptr);
+	    }
+	  return new_ptr;
+	}
       /* a context's memory is resized in its context, whatever heap is current */
       new_ptr = memctx_realloc_ptr (ptr, size);
       if (new_ptr == NULL)
@@ -666,6 +678,16 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
   if (memctx_owns_ptr (ptr))
     {
       /* before its PRIVATE_MALLOC_HEADER is looked at: a context's memory has none */
+      if (memctx_bypasses (size))
+	{
+	  new_ptr = db_private_alloc (thrd, size);
+	  if (new_ptr != NULL)
+	    {
+	      memcpy (new_ptr, ptr, MIN (memctx_usable_size (ptr), size));
+	      memctx_free (ptr);
+	    }
+	  return new_ptr;
+	}
       new_ptr = memctx_realloc_ptr (ptr, size);
       if (new_ptr == NULL)
 	{

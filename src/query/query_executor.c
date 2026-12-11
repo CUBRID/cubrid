@@ -28327,6 +28327,12 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
       assert (memctx_ts->live_contexts == memctx_live_before);
       memctx_ts->query = memctx_saved_query;
       memctx_ts->current = memctx_saved_current;
+      if (memctx_saved_query == NULL)
+	{
+	  /* the outermost execution is over: the runs released beyond the thread's caps go back to the system now, in
+	   * one batch, not on the free paths of the query (a nested execution leaves them to its caller's end) */
+	  memctx_thread_trim (memctx_ts);
+	}
     }};
   // *INDENT-ON*
 

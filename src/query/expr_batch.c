@@ -912,7 +912,8 @@ eb_elem_size (int etype)
 static void *
 eb_plan_alloc (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, size_t size)
 {
-  if (plan != NULL && plan->ctx != NULL && plan->ctx->ts == memctx_get_thread_state (thread_p))
+  if (plan != NULL && plan->ctx != NULL && !memctx_bypasses (size)
+      && plan->ctx->ts == memctx_get_thread_state (thread_p))
     {
       void *p = memctx_alloc (plan->ctx, size);
 
@@ -967,7 +968,7 @@ eb_arena_alloc (EXPR_BATCH_PLAN * plan, size_t bytes)
       /* the lines are never freed one by one: a row context bumps them out with no header */
       plan->arena_ctx = memctx_create (plan->ctx, "expr_batch_arena", MEMCTX_ROW, NULL);
     }
-  if (plan->arena_ctx != NULL)
+  if (plan->arena_ctx != NULL && !memctx_bypasses (bytes + EB_LINE - 1))
     {
       p = (char *) memctx_alloc (plan->arena_ctx, bytes + EB_LINE - 1);
       if (p == NULL)
