@@ -868,7 +868,7 @@ disk_unformat (THREAD_ENTRY * thread_p, const char *vol_fullname)
 
 /*
  * disk_set_creation () - Change database creation information of the given volume
- *   return: NO_ERROR
+ *   return: NO_ERROR or an error. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG is found before the header is changed.
  *   volid(in): Volume identifier
  *   new_vol_fullname(in): New volume label/name
  *   new_dbcreation(in): New database creation time
@@ -1007,7 +1007,7 @@ error:
 
 /*
  * disk_set_link () - Link the given permanent volume with the previous permanent volume
- *   return: NO_ERROR
+ *   return: NO_ERROR or an error. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG is found before the header is changed.
  *   volid(in): Volume identifier
  *   next_volid (in): next volume identifier
  *   next_volext_fullname(in): next volume label/name
@@ -1516,26 +1516,65 @@ disk_rv_dump_init_map (FILE * fp, int length_ignore, void *data)
 
 /*
  * disk_rv_undoredo_set_creation_time () - Recover the modification of change creation stuff
- *   return: NO_ERROR
+ *   return: NO_ERROR or the error of setting the volume name (e.g. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
  *   rcv(in): Recovery structure
+ *
+ * Note: This is the redo function. The header is not changed when the volume name does not fit in the header page.
+ *       The error stops the restart recovery instead of leaving a header that has the new creation information
+ *       without the new name. The undo function is disk_rv_undo_set_creation_time.
  */
 int
 disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_CHANGE_CREATION *change;
-  int ret = NO_ERROR;
+  int error_code = NO_ERROR;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
   change = (DISK_RECV_CHANGE_CREATION *) rcv->data;
 
+  /* set the name first; it fails without changing the header when the name does not fit */
+  error_code = disk_vhdr_set_vol_fullname (vhdr, change->vol_fullname);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
   memcpy (&vhdr->db_creation, &change->db_creation, sizeof (change->db_creation));
   memcpy (&vhdr->chkpt_lsa, &change->chkpt_lsa, sizeof (change->chkpt_lsa));
-  ret = disk_vhdr_set_vol_fullname (vhdr, change->vol_fullname);
 
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
   return NO_ERROR;
+}
+
+/*
+ * disk_rv_undo_set_creation_time () - Undo the modification of change creation stuff
+ *   return: NO_ERROR or an error other than ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG
+ *   rcv(in): Recovery structure
+ *
+ * Note: The old volume name may not fit any more, because the next volume name can be changed without logging
+ *       after this change (renamedb calls disk_set_link without logging). The header is then left as it is and the
+ *       error is only logged, as an error of undo stops the restart recovery at the same log record on every
+ *       restart and asserts in debug builds (log_rollback_record).
+ */
+int
+disk_rv_undo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  int error_code;
+
+  error_code = disk_rv_undoredo_set_creation_time (thread_p, rcv);
+  if (error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
+    {
+      /* the error is in the error log; the header is not changed, but the caller sets the LSA of this undo on the
+       * page, so the page must be dirty */
+      er_clear ();
+      pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
+      return NO_ERROR;
+    }
+
+  return error_code;
 }
 
 /*
@@ -1557,24 +1596,61 @@ disk_rv_dump_set_creation_time (FILE * fp, int length_ignore, void *data)
 
 /*
  * disk_rv_undoredo_link () - Recover the link of a volume extension
- *   return: NO_ERROR
+ *   return: NO_ERROR or the error of setting the next volume name (e.g. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
  *   rcv(in): Recovery structure
+ *
+ * Note: This is the redo function. The header is not changed when the next volume name does not fit in the header
+ *       page. The error stops the restart recovery instead of leaving a header that has the next volume id without
+ *       the next volume name. The undo function is disk_rv_undo_link.
  */
 int
 disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_LINK_PERM_VOLUME *link;
-  int ret = NO_ERROR;
+  int error_code = NO_ERROR;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
   link = (DISK_RECV_LINK_PERM_VOLUME *) rcv->data;
 
+  /* set the name first; it fails without changing the header when the name does not fit */
+  error_code = disk_vhdr_set_next_vol_fullname (vhdr, link->next_vol_fullname);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
   vhdr->next_volid = link->next_volid;
-  ret = disk_vhdr_set_next_vol_fullname (vhdr, link->next_vol_fullname);
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
   return NO_ERROR;
+}
+
+/*
+ * disk_rv_undo_link () - Undo the link of a volume extension
+ *   return: NO_ERROR or an error other than ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG
+ *   rcv(in): Recovery structure
+ *
+ * Note: The header is left as it is and the error is only logged when the old next volume name does not fit,
+ *       as in disk_rv_undo_set_creation_time.
+ */
+int
+disk_rv_undo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  int error_code;
+
+  error_code = disk_rv_undoredo_link (thread_p, rcv);
+  if (error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
+    {
+      /* the error is in the error log; the header is not changed, but the caller sets the LSA of this undo on the
+       * page, so the page must be dirty */
+      er_clear ();
+      pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
+      return NO_ERROR;
+    }
+
+  return error_code;
 }
 
 /*
@@ -5527,7 +5603,7 @@ disk_vhdr_trim_vol_remarks (DISK_VOLUME_HEADER * vhdr, int remarks_length, int t
 
 /*
  * disk_vhdr_set_vol_fullname () -
- *   return: NO_ERROR
+ *   return: NO_ERROR or ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
  *   vhdr(in):
  *   vol_fullname(in):
  */
@@ -5580,7 +5656,7 @@ disk_vhdr_set_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *vol_fullname)
 
 /*
  * disk_vhdr_set_next_vol_fullname () -
- *   return: NO_ERROR
+ *   return: NO_ERROR or ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
  *   vhdr(in):
  *   next_vol_fullname(in):
  */
