@@ -600,6 +600,9 @@ namespace cubstorage
       // how many bestspaces create () has published: a writer that missed a heap in the registry and then reads the
       // same count knows that none was published since (the pending table's check, heap_file.c)
       std::uint64_t create_count () const;
+      // bumped by every destroy () before it frees a bestspace or marks it dropped: a bestspace found while the count
+      // was g is not freed while the count still reads g
+      std::uint64_t destroy_count () const;
 
     private:
       registry_entry *m_head;

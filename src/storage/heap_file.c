@@ -5129,10 +5129,18 @@ heap_bestspace_classify_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, OID * cla
       return false;
     }
 
-  /* rollback and abort paths call this with their own error set: whatever the read sets is dropped, not cleared */
-  er_stack_push ();
-  error = heap_get_class_oid_from_page (thread_p, pgptr, class_oid);
-  er_stack_pop ();
+  if (spage_is_slot_exist (pgptr, HEAP_HEADER_AND_CHAIN_SLOTID))
+    {
+      /* the read of a known slot sets no error */
+      error = heap_get_class_oid_from_page (thread_p, pgptr, class_oid);
+    }
+  else
+    {
+      /* rollback and abort paths call this with their own error set: whatever the read sets is dropped, not cleared */
+      er_stack_push ();
+      error = heap_get_class_oid_from_page (thread_p, pgptr, class_oid);
+      er_stack_pop ();
+    }
   if (error != NO_ERROR)
     {
       return false;
@@ -5758,21 +5766,88 @@ heap_bestspace_page_in_heap (THREAD_ENTRY * thread_p, const HFID * hfid, const V
 }
 
 /*
- * heap_bestspace_feedback () - record the free space of a heap page the caller has changed, before it releases the
- *				 page latch (the checkpoint relies on this order)
- *   hfid(in): the page's heap, or NULL (rollback): the heap of the page's class, if its map or its file has the page
- *
- * Note: never loads a bestspace: until the map is absorbed, feedback goes to the pending table (see
- *       heap_bsmap_still_unloaded ()). During restart recovery it goes to the recovery table, with no lookup.
+ * heap_bestspace_rollback_init () - an empty cache for the rollback hook (heap_bestspace_rollback_feedback ())
  */
 void
-heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pgptr)
+heap_bestspace_rollback_init (HEAP_BSMAP_ROLLBACK_CACHE * cache)
+{
+  cache->hfid_generation = 0;
+  cache->registry_generation = 0;
+  cache->used = 0;
+  cache->next = 0;
+}
+
+/*
+ * heap_bsmap_rollback_entry () - the entry of a class in the rollback hook's cache, filled if the class is not there
+ *   return: the entry, or -1 when the class gives no heap (heap_bestspace_hfid_of_class ()); that is not kept
+ *
+ * Note: an entry gives what the lookups would give again while both clocks read as when it was filled; they are read
+ *	 before any lookup, and a change empties the cache:
+ *	 - the heap is the class's entry in the HFID cache, which changes only through heap_delete_hfid_from_cache (),
+ *	   which bumps the HFID cache's clock first (a filler that raced it withdraws its entry);
+ *	 - a bestspace is kept once absorbed, which it stays, with its map, until it is freed, and destroy () bumps the
+ *	   registry's destroy count before it frees one: the rule of the registry's own per-thread cache.
+ *	 The undo of a heap create in the same rollback destroys the heap's bestspace and drops the class's entry
+ *	 between two records, so the next record sees the clocks moved. Another thread frees the bestspace only once the
+ *	 heap is dropped or reused, which the rolled back transaction's lock on the class or vacuum's dropped file
+ *	 protocol keeps away as it did for the lookup each record made: each use follows a read of the destroy count.
+ */
+static int
+heap_bsmap_rollback_entry (THREAD_ENTRY * thread_p, HEAP_BSMAP_ROLLBACK_CACHE * cache, const OID * class_oid)
+{
+  std::uint64_t hfid_generation, registry_generation;
+  HFID hfid;
+  int i;
+
+  hfid_generation = heap_Hfid_table->generation.load ();
+  registry_generation = cubstorage::bestspaces.destroy_count ();
+  if (hfid_generation != cache->hfid_generation || registry_generation != cache->registry_generation)
+    {
+      cache->hfid_generation = hfid_generation;
+      cache->registry_generation = registry_generation;
+      cache->used = 0;
+      cache->next = 0;
+    }
+
+  for (i = 0; i < cache->used; i++)
+    {
+      if (OID_EQ (&cache->class_oid[i], class_oid))
+	{
+	  return i;
+	}
+    }
+
+  if (heap_bestspace_hfid_of_class (thread_p, class_oid, &hfid) != NO_ERROR)
+    {
+      return -1;
+    }
+  if (cache->used < HEAP_BSMAP_ROLLBACK_CLASSES)
+    {
+      i = cache->used++;
+    }
+  else
+    {
+      i = cache->next;
+      cache->next = (cache->next + 1) % HEAP_BSMAP_ROLLBACK_CLASSES;
+    }
+  cache->class_oid[i] = *class_oid;
+  cache->hfid[i] = hfid;
+  cache->bestspace[i] = NULL;
+  return i;
+}
+
+/*
+ * heap_bsmap_feedback () - heap_bestspace_feedback (); without hfid, the rollback hook
+ *   cache(in/out): without hfid, what the earlier records of the rollback looked up (heap_bsmap_rollback_entry ())
+ */
+static void
+heap_bsmap_feedback (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pgptr, HEAP_BSMAP_ROLLBACK_CACHE * cache)
 {
   // *INDENT-OFF*
   cubstorage::bestspace *bestspace;
   // *INDENT-ON*
   HEAP_BSMAP_LOADED_CHECK check;
-  HFID found_hfid;
+  HFID *found_hfid;
   OID class_oid;
   std::uint64_t group, key, creates;
   std::size_t offset;
@@ -5782,6 +5857,7 @@ heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pg
   cubstorage::bestspace_sector_table::record_result result;
   // *INDENT-ON*
   bool rejected;
+  int entry;
 
   if (!LOG_ISRESTARTED ())
     {
@@ -5799,25 +5875,35 @@ heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pg
   if (hfid == NULL)
     {
       /* the rollback hook. The class gives its current heap, which may not own the page (TRUNCATE switches heaps
-       * before the old one is destroyed): a sector the map has is that heap's, another needs the file to say so */
-      if (heap_bestspace_hfid_of_class (thread_p, &class_oid, &found_hfid) != NO_ERROR)
+       * before the old one is destroyed): a sector the map has is that heap's, another needs the file to say so.
+       * The cache spares a class seen before the HFID lookup, and the bestspace lookup once it is absorbed */
+      assert (cache != NULL);
+      entry = heap_bsmap_rollback_entry (thread_p, cache, &class_oid);
+      if (entry < 0)
 	{
 	  return;
 	}
+      found_hfid = &cache->hfid[entry];
+      if (cache->bestspace[entry] != NULL)
+	{
+	  (void) cache->bestspace[entry]->get_map ()->feedback_if_known (vpid->volid, vpid->pageid, code);
+	  return;
+	}
       creates = cubstorage::bestspaces.create_count ();
-      bestspace = cubstorage::bestspaces.find (&found_hfid);
+      bestspace = cubstorage::bestspaces.find (found_hfid);
       if (bestspace != NULL && bestspace->is_absorbed ())
 	{
+	  cache->bestspace[entry] = bestspace;
 	  (void) bestspace->get_map ()->feedback_if_known (vpid->volid, vpid->pageid, code);
 	  return;
 	}
 
       /* the map is not loaded (or not absorbed yet): the change rolled back recorded the page in the pending table.
        * Rewrite it there if the entry is still there */
-      check.hfid = &found_hfid;
+      check.hfid = found_hfid;
       check.found = NULL;
       check.creates = (bestspace == NULL) ? creates : HEAP_BSMAP_NO_CREATE_COUNT;
-      group = heap_bsmap_group_key (&found_hfid.vfid);
+      group = heap_bsmap_group_key (&found_hfid->vfid);
       key = cubstorage::bestspace_map::make_key (vpid->volid, vpid->pageid);
       offset = (std::uint32_t) vpid->pageid % cubstorage::bestspace_map::PAGES_PER_SECTOR;
       if (cubstorage::bestspace_pending.update_if_present (group, key, offset, code, heap_bsmap_still_unloaded,
@@ -5834,11 +5920,11 @@ heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pg
 
       /* a checkpoint has taken the entry since (or is writing it): record the page as any feedback does, for the next
        * checkpoint, once the file says the page is that heap's */
-      if (!heap_bestspace_page_in_heap (thread_p, &found_hfid, vpid))
+      if (!heap_bestspace_page_in_heap (thread_p, found_hfid, vpid))
 	{
 	  return;
 	}
-      hfid = &found_hfid;
+      hfid = found_hfid;
     }
 
   /* read before the lookup: on a miss, heap_bsmap_still_unloaded () compares it instead of walking the registry */
@@ -5882,6 +5968,40 @@ heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pg
       /* record_if () marked the group lost: the heap's pages become unverified */
       break;
     }
+}
+
+/*
+ * heap_bestspace_feedback () - record the free space of a heap page the caller has changed, before it releases the
+ *				 page latch (the checkpoint relies on this order)
+ *   hfid(in): the page's heap, or NULL (rollback): the heap of the page's class, if its map or its file has the page
+ *
+ * Note: never loads a bestspace: until the map is absorbed, feedback goes to the pending table (see
+ *       heap_bsmap_still_unloaded ()). During restart recovery it goes to the recovery table, with no lookup.
+ */
+void
+heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pgptr)
+{
+  HEAP_BSMAP_ROLLBACK_CACHE cache;
+
+  if (hfid != NULL)
+    {
+      heap_bsmap_feedback (thread_p, hfid, pgptr, NULL);
+      return;
+    }
+  /* one record, with nothing kept from another */
+  heap_bestspace_rollback_init (&cache);
+  heap_bsmap_feedback (thread_p, NULL, pgptr, &cache);
+}
+
+/*
+ * heap_bestspace_rollback_feedback () - the rollback hook: heap_bestspace_feedback () without the heap, for a page an
+ *					  undo has changed
+ *   cache(in/out): what the earlier records of the same rollback looked up (heap_bestspace_rollback_init ())
+ */
+void
+heap_bestspace_rollback_feedback (THREAD_ENTRY * thread_p, HEAP_BSMAP_ROLLBACK_CACHE * cache, PAGE_PTR pgptr)
+{
+  heap_bsmap_feedback (thread_p, NULL, pgptr, cache);
 }
 
 /*
