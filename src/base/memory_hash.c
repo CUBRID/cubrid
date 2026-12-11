@@ -754,13 +754,13 @@ mht_valhash64 (const DB_VALUE * val)
   switch (db_value_type (val))
     {
     case DB_TYPE_SMALLINT:
-      return mht_inthash64 (db_get_short (val));
+      return mht_hash_int64 (db_get_short (val));
 
     case DB_TYPE_INTEGER:
-      return mht_inthash64 (db_get_int (val));
+      return mht_hash_int64 (db_get_int (val));
 
     case DB_TYPE_BIGINT:
-      return mht_inthash64 (db_get_bigint (val));
+      return mht_hash_int64 (db_get_bigint (val));
 
     case DB_TYPE_NUMERIC:
       /* 1.0 and 1.00, of any precision and scale, hash alike */
@@ -769,14 +769,14 @@ mht_valhash64 (const DB_VALUE * val)
 
     case DB_TYPE_FLOAT:
       /* as the DOUBLE it equals, so a FLOAT and a DOUBLE of one value hash alike */
-      return mht_doublehash64 (db_get_float (val));
+      return mht_hash_double (db_get_float (val));
 
     case DB_TYPE_DOUBLE:
-      return mht_doublehash64 (db_get_double (val));
+      return mht_hash_double (db_get_double (val));
 
     case DB_TYPE_MONETARY:
       /* by its amount, as mr_cmpval_money () compares */
-      return mht_doublehash64 (db_get_monetary (val)->amount);
+      return mht_hash_double (db_get_monetary (val)->amount);
 
     case DB_TYPE_CHAR:
     case DB_TYPE_VARCHAR:

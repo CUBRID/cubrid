@@ -109,9 +109,9 @@ extern unsigned int mht_ptrhash (const void *ptr, const unsigned int ht_size);
 extern unsigned int mht_valhash (const void *key, const unsigned int ht_size);
 extern UINT64 mht_valhash64 (const DB_VALUE * val);
 STATIC_INLINE UINT64 mht_mixhash64 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE UINT64 mht_inthash64 (int64_t value) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE UINT64 mht_doublehash64 (double d) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE UINT64 mht_numerichash64 (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
+STATIC_INLINE UINT64 mht_hash_int64 (int64_t value) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_hash_double (double d) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_hash_numeric (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
   __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_combinehash64 (UINT64 hash, UINT64 value_hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE unsigned int mht_foldhash64_to_32 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
@@ -243,12 +243,12 @@ mht_mixhash64 (UINT64 hash)
 }
 
 /*
- * mht_inthash64 - hash an integer as mht_valhash64 () hashes a SMALLINT, an INTEGER or a BIGINT of its value
+ * mht_hash_int64 - hash an integer as mht_valhash64 () hashes a SMALLINT, an INTEGER or a BIGINT of its value
  *   return: hash value
  *   value(in): the integer
  */
 STATIC_INLINE UINT64
-mht_inthash64 (int64_t value)
+mht_hash_int64 (int64_t value)
 {
   return mht_mixhash64 (numeric_hash_int64 (value));
 }
@@ -296,7 +296,7 @@ mht_normalize_double (double d)
 }
 
 /*
- * mht_doublehash64 - hash a FLOAT, DOUBLE or MONETARY value as mht_valhash64 () hashes the DOUBLE it equals
+ * mht_hash_double - hash a FLOAT, DOUBLE or MONETARY value as mht_valhash64 () hashes the DOUBLE it equals
  *   return: hash value
  *   d(in): the value; a FLOAT is widened to DOUBLE, a MONETARY gives its amount
  *
@@ -308,7 +308,7 @@ mht_normalize_double (double d)
  *   The bits are read after mht_normalize_double () and mixed with mht_mixhash64 ().
  */
 STATIC_INLINE UINT64
-mht_doublehash64 (double d)
+mht_hash_double (double d)
 {
   double normalized = mht_normalize_double (d);
   UINT64 bits;
@@ -327,7 +327,7 @@ mht_doublehash64 (double d)
 }
 
 /*
- * mht_numerichash64 - hash a NUMERIC by its magnitude, scale and sign as mht_valhash64 () hashes it
+ * mht_hash_numeric - hash a NUMERIC by its magnitude, scale and sign as mht_valhash64 () hashes it
  *   return: hash value
  *   top(in): top 8 bits of the magnitude
  *   high(in): middle 64 bits of the magnitude
@@ -336,7 +336,7 @@ mht_doublehash64 (double d)
  *   is_negative(in): true if negative
  */
 STATIC_INLINE UINT64
-mht_numerichash64 (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
+mht_hash_numeric (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
 {
   return mht_mixhash64 (numeric_hash_magnitude (top, high, low, scale, is_negative));
 }
