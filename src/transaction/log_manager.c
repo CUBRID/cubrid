@@ -9548,7 +9548,8 @@ log_get_io_page_size (THREAD_ENTRY * thread_p, const char *db_fullname, const ch
 	    }
 	  else
 	    {
-	      if (sysprm_reload_and_init (NULL, NULL) != NO_ERROR)
+	      /* size parameters are converted to pages at the page size set when they are loaded */
+	      if (sysprm_reload_and_init (fileio_get_base_file_name (db_fullname), NULL) != NO_ERROR)
 		{
 		  LOG_CS_EXIT (thread_p);
 		  return -1;
