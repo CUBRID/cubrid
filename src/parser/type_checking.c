@@ -19591,7 +19591,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	    PT_NODE *dtype;
 	    const char *attr_name;
 	    SEMANTIC_CHK_INFO *sc_info = (SEMANTIC_CHK_INFO *) arg;
-	    int attrid, shared;
+	    int attrid, shared, error, save;
 	    DB_DOMAIN *dom;
 
 	    /* add an argument, oid of instance to do increment */
@@ -19685,7 +19685,12 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		goto end;
 	      }
 
-	    if (sm_att_info (entity->info.name.db_object, attr_name, &attrid, &dom, &shared, 0) < 0)
+	    /* mq_translate_tree () checks the authorization of the target as UPDATE does, and a view user may lack it on
+	     * the base class */
+	    AU_SAVE_AND_DISABLE (save);
+	    error = sm_att_info (entity->info.name.db_object, attr_name, &attrid, &dom, &shared, 0);
+	    AU_RESTORE (save);
+	    if (error < 0)
 	      {
 		has_error = true;
 		goto end;
