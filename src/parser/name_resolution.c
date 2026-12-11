@@ -143,6 +143,8 @@ static PT_NODE *pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 static PT_NODE *pt_bind_value_to_hostvar_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_find_attr_in_class_list (PARSER_CONTEXT * parser, PT_NODE * flat, PT_NODE * attr, bool is_spec_dummy);
 static int pt_find_class_attribute (PARSER_CONTEXT * parser, PT_NODE * cls, PT_NODE * attr);
+static PT_NODE *pt_cast_inherited_default (PARSER_CONTEXT * parser, PT_NODE * value, DB_ATTRIBUTE ** casts,
+					   int n_casts);
 static int pt_find_name_in_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name);
 static int pt_check_unique_exposed (PARSER_CONTEXT * parser, const PT_NODE * p);
 static PT_NODE *pt_common_attribute (PARSER_CONTEXT * parser, PT_NODE * p, PT_NODE * q);
@@ -4168,6 +4170,8 @@ pt_find_attr_in_class_list (PARSER_CONTEXT * parser, PT_NODE * flat, PT_NODE * a
       if (PT_NAME_INFO_IS_FLAGED (attr, PT_NAME_INFO_FILL_DEFAULT))
 	{
 	  DB_ATTRIBUTE *default_att = att;
+	  DB_ATTRIBUTE *casts[MQ_MAX_DEFAULT_CASTS];
+	  int n_casts = 0;
 	  bool is_view_attr;
 
 	  if (attr->info.name.default_value != NULL)
@@ -4179,7 +4183,8 @@ pt_find_attr_in_class_list (PARSER_CONTEXT * parser, PT_NODE * flat, PT_NODE * a
 	      && DB_IS_NULL (&att->default_value.value) && db_is_vclass (db) > 0)
 	    {
 	      /* a view attribute without a DEFAULT of its own takes that of the attribute it selects */
-	      default_att = mq_fetch_default_attribute (parser, db, attr->info.name.original, &is_view_attr);
+	      default_att = mq_fetch_default_attribute (parser, db, attr->info.name.original, &is_view_attr, casts,
+							&n_casts);
 	      if (default_att == NULL)
 		{
 		  default_att = att;
@@ -4210,12 +4215,63 @@ pt_find_attr_in_class_list (PARSER_CONTEXT * parser, PT_NODE * flat, PT_NODE * a
 		  attr->info.name.default_value->data_type = pt_domain_to_data_type (parser, default_att->domain);
 		}
 	    }
+
+	  /* the views on the way take the DEFAULT as a value of theirs; this attribute converts it as it does a value */
+	  if (n_casts > 0 && casts[n_casts - 1] == att)
+	    {
+	      n_casts--;
+	    }
+	  if (n_casts > 0 && attr->info.name.default_value->type_enum != PT_TYPE_NULL)
+	    {
+	      attr->info.name.default_value =
+		pt_cast_inherited_default (parser, attr->info.name.default_value, casts, n_casts);
+	      if (attr->info.name.default_value == NULL)
+		{
+		  return 0;
+		}
+	    }
 	}
 
       cname = cname->next;
     }
   attr->info.name.spec_id = flat->info.name.spec_id;
   return 1;
+}
+
+/*
+ * pt_cast_inherited_default () - make the DEFAULT that a view attribute takes a value of the attributes on its way up
+ *   return: the DEFAULT in its casts, NULL on error
+ *   parser(in): the parser context
+ *   value(in): the DEFAULT
+ *   casts(in): the attributes, from the bottom up (mq_fetch_default_attribute ())
+ *   n_casts(in): the number of casts
+ */
+static PT_NODE *
+pt_cast_inherited_default (PARSER_CONTEXT * parser, PT_NODE * value, DB_ATTRIBUTE ** casts, int n_casts)
+{
+  PT_NODE *data_type;
+  int i;
+
+  for (i = 0; i < n_casts; i++)
+    {
+      data_type = pt_domain_to_data_type (parser, casts[i]->domain);
+      if (data_type == NULL)
+	{
+	  parser_free_tree (parser, value);
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return NULL;
+	}
+      value = pt_wrap_with_cast_op (parser, value, data_type->type_enum, data_type->info.data_type.precision,
+				    data_type->info.data_type.dec_precision, data_type);
+      parser_free_tree (parser, data_type);
+      if (value == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return NULL;
+	}
+    }
+
+  return value;
 }
 
 /*
@@ -8617,23 +8673,24 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       const char *name = db_attr->header.name;
       SM_ATTRIBUTE *default_attr = db_attr;
+      DB_ATTRIBUTE *casts[MQ_MAX_DEFAULT_CASTS];
+      int n_casts = 0;
       bool is_view_attr;
 
       if (db_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
 	  && DB_IS_NULL (&db_attr->default_value.value))
 	{
 	  /* the attribute takes the DEFAULT of the attribute it selects. The real class gives its own to an attribute
-	   * that the translated statement leaves out, unless it has to go in as a value of this attribute; that of a
-	   * view on the way has to be given here. */
-	  default_attr = mq_fetch_default_attribute (parser, db_obj, name, &is_view_attr);
+	   * that the translated statement leaves out, unless it has to go in as a value of an attribute on the way;
+	   * that of a view on the way has to be given here. */
+	  default_attr = mq_fetch_default_attribute (parser, db_obj, name, &is_view_attr, casts, &n_casts);
 	  if (default_attr == NULL)
 	    {
 	      continue;
 	    }
 	  if (!is_view_attr
 	      && ((default_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
-		   && DB_IS_NULL (&default_attr->default_value.value))
-		  || tp_domain_match (default_attr->domain, db_attr->domain, TP_EXACT_MATCH)))
+		   && DB_IS_NULL (&default_attr->default_value.value)) || n_casts == 0))
 	    {
 	      continue;
 	    }
@@ -8696,25 +8753,11 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 		  goto error;
 		}
 
-	      if (default_attr != db_attr && !tp_domain_match (default_attr->domain, db_attr->domain, TP_EXACT_MATCH))
+	      /* the DEFAULT of the attribute below goes in as a value of the attributes on the way, as in DEFAULT (name) */
+	      val = pt_cast_inherited_default (parser, val, casts, n_casts);
+	      if (val == NULL)
 		{
-		  /* the DEFAULT of the attribute below goes in as a value of this attribute, as in DEFAULT (name) */
-		  PT_NODE *data_type = pt_domain_to_data_type (parser, db_attr->domain);
-
-		  if (data_type == NULL)
-		    {
-		      parser_free_tree (parser, val);
-		      PT_INTERNAL_ERROR (parser, "allocate new node");
-		      goto error;
-		    }
-		  val = pt_wrap_with_cast_op (parser, val, data_type->type_enum, data_type->info.data_type.precision,
-					      data_type->info.data_type.dec_precision, data_type);
-		  parser_free_tree (parser, data_type);
-		  if (val == NULL)
-		    {
-		      PT_INTERNAL_ERROR (parser, "allocate new node");
-		      goto error;
-		    }
+		  goto error;
 		}
 
 	      if (rest_values)

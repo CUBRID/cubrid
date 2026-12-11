@@ -1288,12 +1288,13 @@ static int
 populate_defaults (OBJ_TEMPLATE * template_ptr)
 {
   SM_ATTRIBUTE *att, *base_att, *default_att;
+  SM_ATTRIBUTE *casts[MQ_MAX_DEFAULT_CASTS];
   OBJ_TEMPASSIGN *a, *exists;
   SM_CLASS *class_;
-  DB_VALUE base_value, null_value, *default_value;
+  DB_VALUE base_value, null_value, *default_value, *converted;
   const char *base_name;
   bool is_view_attr;
-  int error;
+  int error, n_casts, i;
 
   db_make_null (&base_value);
   db_make_null (&null_value);
@@ -1315,31 +1316,30 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 	      if (mq_is_updatable_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj))
 		{
 		  default_att = att;
+		  n_casts = 0;
 		  if (DB_IS_NULL (&att->default_value.value))
 		    {
 		      /*
 		       * the attribute takes the default of the attribute it selects:
 		       * the base class gives its own below, unless it has to go in
-		       * as a value of this attribute; a virtual class on the way
-		       * does not
+		       * as a value of an attribute on the way; a virtual class on
+		       * the way does not
 		       */
 		      default_att = mq_fetch_default_attribute (NULL, template_ptr->classobj, att->header.name,
-								&is_view_attr);
+								&is_view_attr, casts, &n_casts);
 		      if (default_att == NULL
-			  || (!is_view_attr
-			      && (DB_IS_NULL (&default_att->default_value.value)
-				  || tp_domain_match (default_att->domain, att->domain, TP_EXACT_MATCH))))
+			  || (!is_view_attr && (DB_IS_NULL (&default_att->default_value.value) || n_casts == 0)))
 			{
 			  continue;
 			}
 		    }
 
 		  default_value = &default_att->default_value.value;
-		  if (default_att != att && !tp_domain_match (default_att->domain, att->domain, TP_EXACT_MATCH))
+		  if (n_casts > 0)
 		    {
 		      /*
-		       * the default of the attribute below goes in as a value of this attribute,
-		       * unless the attribute was given a value
+		       * the default of the attribute below goes in as a value of
+		       * the attributes on the way, unless the attribute was given a value
 		       */
 		      error =
 			mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
@@ -1361,11 +1361,19 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 			  continue;
 			}
 
-		      default_value = check_att_domain (att, default_value);
-		      if (default_value == NULL)
+		      for (i = 0; i < n_casts; i++)
 			{
-			  assert (er_errid () != NO_ERROR);
-			  return er_errid ();
+			  converted = check_att_domain (casts[i], default_value);
+			  if (converted != default_value && default_value != &default_att->default_value.value)
+			    {
+			      pr_free_ext_value (default_value);
+			    }
+			  if (converted == NULL)
+			    {
+			      assert (er_errid () != NO_ERROR);
+			      return er_errid ();
+			    }
+			  default_value = converted;
 			}
 		    }
 

@@ -16351,22 +16351,28 @@ mq_fetch_one_real_class (DB_OBJECT * vclass_object)
  *   class_object(in): a view
  *   attr_name(in): the name of an attribute of the view
  *   is_view_attr(out): whether the attribute found is one of a view
+ *   casts(out): the attributes, MQ_MAX_DEFAULT_CASTS at most, that the DEFAULT goes in as a value of, from the one
+ *		 nearest to the attribute found up to the attribute of the view
+ *   n_casts(out): the number of casts
  *
  * Note: an attribute without a DEFAULT of its own takes the DEFAULT of the attribute that its query spec selects as
- *       it is. The search ends at the first view attribute that has a DEFAULT, or at the attribute of the real
- *       class, whose DEFAULT is the present one and not the one it had when the view was created.
+ *       it is, as a value of its own domain. The search ends at the first view attribute that has a DEFAULT, or at
+ *       the attribute of the real class, whose DEFAULT is the present one and not the one it had when the view was
+ *       created. Each attribute on the way whose domain is not that of the attribute below it is in casts.
  */
 DB_ATTRIBUTE *
 mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, const char *attr_name,
-			    bool * is_view_attr)
+			    bool * is_view_attr, DB_ATTRIBUTE ** casts, int *n_casts)
 {
   PARSER_CONTEXT *local_parser = NULL;
   PARSER_CONTEXT *query_cache;
   DB_ATTRIBUTE *att, *ordered_att, *found = NULL;
+  TP_DOMAIN *domain;
   PT_NODE *src;
-  int is_vclass, depth, pos;
+  int is_vclass, depth, pos, n_path = 0, i;
 
   *is_view_attr = false;
+  *n_casts = 0;
 
   if (parser == NULL)
     {
@@ -16380,7 +16386,7 @@ mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, c
   /* a view that cannot be translated has its error set when the statement is translated */
   er_stack_push ();
 
-  for (depth = 0; depth < MAX_CYCLE; depth++)
+  for (depth = 0; depth < MAX_CYCLE && n_path < MQ_MAX_DEFAULT_CASTS; depth++)
     {
       is_vclass = db_is_vclass (class_object);
       att = (is_vclass < 0) ? NULL : db_get_attribute_force (class_object, attr_name);
@@ -16396,6 +16402,9 @@ mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, c
 	  *is_view_attr = (is_vclass > 0);
 	  break;
 	}
+
+      /* the attributes the DEFAULT goes through, from the top */
+      casts[n_path++] = att;
 
       /* the attributes of a view are the columns of its query spec, in their order */
       pos = 0;
@@ -16429,6 +16438,26 @@ mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, c
   if (local_parser != NULL)
     {
       parser_free_parser (local_parser);
+    }
+
+  if (found != NULL)
+    {
+      /* from the bottom up, keep the attributes whose domain is not that of the value that reaches them */
+      for (i = 0; i < n_path / 2; i++)
+	{
+	  att = casts[i];
+	  casts[i] = casts[n_path - 1 - i];
+	  casts[n_path - 1 - i] = att;
+	}
+      domain = found->domain;
+      for (i = 0; i < n_path; i++)
+	{
+	  if (!tp_domain_match (casts[i]->domain, domain, TP_EXACT_MATCH))
+	    {
+	      domain = casts[i]->domain;
+	      casts[(*n_casts)++] = casts[i];
+	    }
+	}
     }
 
   return found;
