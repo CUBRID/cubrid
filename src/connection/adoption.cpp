@@ -67,6 +67,7 @@
 #include "db_client_type.hpp"
 #include "environment_variable.h"
 #include "error_manager.h"
+#include "fault_injection.h"	// UNIT_TEST_STEP
 #include "log_impl.h"		// logtb_set_tran_index_interrupt
 #include "perf_monitor.h"
 #include "porting.h"
@@ -1156,9 +1157,11 @@ namespace cubconn
 	  }
       }
       m->registry_cv.notify_all ();
+      UNIT_TEST_STEP ("adopt.finish.erased");
       if (!found || direct)
 	{
 	  m->active_finishers.fetch_sub (1);
+	  UNIT_TEST_STEP ("adopt.finish.done");
 	  return;
 	}
 
@@ -1186,6 +1189,7 @@ namespace cubconn
 	  (void) send_message (*ch, msg_op::SESSION_END, &body, sizeof (body));
 	}
       m->active_finishers.fetch_sub (1);
+      UNIT_TEST_STEP ("adopt.finish.done");
     }
 
     /* ------------------------------------------------------------------ */
@@ -1524,6 +1528,7 @@ namespace cubconn
 	start->cv.wait (start_guard, [&start] { return start->tid != 0; });
 	token = (std::uint32_t) start->tid;
       }
+      UNIT_TEST_STEP ("adopt.direct.prepped");
 
       session_params params;
       params.client_fd = -1;
@@ -1600,6 +1605,7 @@ namespace cubconn
 	}
 
       session_start_release (start, &params);
+      UNIT_TEST_STEP ("adopt.direct.committed");
       return true;
     }
 
@@ -1907,6 +1913,7 @@ namespace cubconn
     channel_thread_run (manager *m, std::shared_ptr<channel> ch)
     {
       pthread_setname_np (pthread_self (), "adoption-chan");
+      UNIT_TEST_STEP ("adopt.chan.start");
       /* CANCEL handling lands in engine code that uses the thread-local
        * error context (logtb interrupt notification) — register this foreign
        * thread like the session threads do */
@@ -2101,6 +2108,7 @@ channel_done:
 	  }
       }
       ch->dead.store (true);
+      UNIT_TEST_STEP ("adopt.chan.closed");
 
       if (entry_p != NULL)
 	{
@@ -2345,6 +2353,7 @@ channel_done:
 	{
 	  m->accept_thread.join ();
 	}
+      UNIT_TEST_STEP ("adopt.stop.begun");
 
       /* wake the control-channel readers; their (joinable) threads mark
        * themselves dead and are joined below (codex review F3) */
@@ -2359,6 +2368,7 @@ channel_done:
 	      }
 	  }
       }
+      UNIT_TEST_STEP ("adopt.stop.channels_shut");
 
       /* wake every adopted session (their loops block on the client fd) and
        * wait for the sign-offs — sessions must unregister their trans while
@@ -2383,6 +2393,7 @@ channel_done:
 		(void) logtb_set_tran_index_interrupt (NULL, pin.tran_index, true);
 	      }
 	  }
+	UNIT_TEST_STEP_UNLOCKED ("adopt.stop.registry_shut", m->registry_mutex.native_handle ());
 	drained = m->registry_cv.wait_for (lock, std::chrono::seconds (wait_secs),
 					   [m] { return m->registry.empty (); });
       }
@@ -2398,12 +2409,14 @@ channel_done:
 	  _exit (0);
 	}
 
+      UNIT_TEST_STEP ("adopt.stop.drained");
       /* a sign-off may still be inside the manager after its registry erase
        * (SESSION_END notify); don't free the manager under it (codex F2) */
       while (m->active_finishers.load () > 0)
 	{
 	  std::this_thread::sleep_for (std::chrono::milliseconds (10));
 	}
+      UNIT_TEST_STEP ("adopt.stop.finished");
 
       /* join the channel threads outside channels_mutex: a handler that is
        * still running (HELLO, an undone handoff's sign-off) takes it */
@@ -2425,6 +2438,53 @@ channel_done:
       adoption_Manager = NULL;
       delete m;
     }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+    /*
+     * bridge_adoption_peek () - a unit test reads who owns a descriptor and the manager's counters
+     *   return: false when no manager exists
+     *   fd(in): a descriptor number
+     *   channel(out): a channel of the table holds fd
+     *   session(out): a registry entry's session holds fd
+     *   direct(out): that entry is a DIRECT_CONNECT session's
+     *   registered(out): the number of registry entries
+     *   finishers(out): active_finishers
+     */
+    bool
+    bridge_adoption_peek (int fd, bool *channel, bool *session, bool *direct, int *registered, int *finishers)
+    {
+      manager *m = adoption_Manager;
+      *channel = *session = *direct = false;
+      *registered = *finishers = 0;
+      if (m == NULL)
+	{
+	  return false;
+	}
+      {
+	std::lock_guard<std::mutex> guard (m->channels_mutex);
+	for (auto &pair : m->channels)
+	  {
+	    std::lock_guard<std::mutex> send_guard (pair.second->send_mutex);
+	    *channel = *channel || pair.second->fd == fd;
+	  }
+      }
+      {
+	std::lock_guard<std::mutex> guard (m->registry_mutex);
+	for (auto &pair : m->registry)
+	  {
+	    std::lock_guard<std::mutex> binding_guard (pair.second.binding->mutex);
+	    if (pair.second.binding->client_fd == fd)
+	      {
+		*session = true;
+		*direct = pair.second.direct;
+	      }
+	  }
+	*registered = (int) m->registry.size ();
+      }
+      *finishers = m->active_finishers.load ();
+      return true;
+    }
+#endif /* CUBRID_UNIT_TEST_ENABLED */
   }				/* namespace adoption */
 }				/* namespace cubconn */
 

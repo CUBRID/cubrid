@@ -555,3 +555,33 @@ foreach(tf_test IN LISTS tf_tests)
     set_tests_properties(${tf_test} PROPERTIES FIXTURES_REQUIRED TF_PATHS_DB RESOURCE_LOCK TF_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# CBRD-27430-remote (docs/tla/CBRD-27430-remote in the tooling repository), MasterAdopt: a socket cub_master hands
+# over, from its transfer to the end of the session adopted from it, against the server's stop. The server is booted
+# in-process (SERVER_MODE) on a database of the test's own, the adoption manager's own channel and session threads are
+# the model's processes and the test is cub_master and the tool.
+add_executable(test_master_adopt_paths test_master_adopt_paths.cpp)
+target_link_libraries(test_master_adopt_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_master_adopt_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_master_adopt_paths PRIVATE ${TEST_INCLUDES})
+
+tla_path_items(test_master_adopt_paths CBRD-27430-remote MasterAdopt)
+
+add_test(NAME tla_remote_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" remotepathsdb)
+set_tests_properties(tla_remote_setup_db PROPERTIES FIXTURES_SETUP REMOTE_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
+add_test(NAME tla_remote_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" remotepathsdb)
+set_tests_properties(tla_remote_cleanup_db PROPERTIES FIXTURES_CLEANUP REMOTE_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
+get_property(remote_tests DIRECTORY PROPERTY TESTS)
+foreach(remote_test IN LISTS remote_tests)
+  if(remote_test MATCHES "^tla_MasterAdopt")
+    set_property(TEST ${remote_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "REMOTE_PATHS_DB=remotepathsdb")
+    set_tests_properties(${remote_test} PROPERTIES FIXTURES_REQUIRED REMOTE_PATHS_DB RESOURCE_LOCK REMOTE_PATHS_DB_BOOT)
+  endif()
+endforeach()

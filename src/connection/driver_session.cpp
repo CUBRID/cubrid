@@ -47,6 +47,7 @@
 #include "db.h"
 #include "db_client_type.hpp"
 #include "error_manager.h"
+#include "fault_injection.h"	// UNIT_TEST_STEP
 #include "network_interface_cl.h"	// boot_unregister_client
 #include "server_support.h"	// css_ha_server_state
 #include "session.h"		// session_adopt_client_context
@@ -548,6 +549,8 @@ namespace cubconn
       char client_ip_str[16];
       struct timeval session_start;
       session_stat_row stats;
+
+      UNIT_TEST_STEP ("drv.sess.start");
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
       /* a login that takes long: what a client's connection_timeout covers ends before it */
@@ -1071,6 +1074,7 @@ retire:
 	  ssl_client = false;
 	}
       close (params.client_fd);
+      UNIT_TEST_STEP ("drv.sess.closed");
     }
 
     /*

@@ -346,6 +346,10 @@ namespace cubconn
     /* a socket cub_master handed over becomes a remote channel (its first frame: DIRECT_CONNECT or CANCEL), or
      * is refused with reason when that is not zero. Takes fd. Called by the thread that calls stop (). */
     void adopt_remote (int fd, reject_reason refuse);
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+    /* a unit test reads who owns a descriptor (a channel, a session) and the manager's counters */
+    bool bridge_adoption_peek (int fd, bool *channel, bool *session, bool *direct, int *registered, int *finishers);
+#endif
     /* read cas_access_control_file again (cas_server_acl_reload) */
     void acl_reload (void);
     /* the HA state or the replication delay changed: every broker gets the types refused now */
