@@ -1570,6 +1570,63 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   return NO_ERROR;
 }
 
+/* whether a string comparison with the constant k ignores trailing spaces, as mr_cmpval_char () and
+ * mr_cmpval_string () decide: always between two fixed-length strings (a CHAR column and a CHAR literal), else by
+ * the system parameter */
+static unsigned char
+eb_str_ti_of (DB_TYPE k_type, const DB_VALUE * k)
+{
+  static const bool ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
+
+  return (ti || (k_type == DB_TYPE_CHAR && DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_CHAR)) ? 1 : 0;
+}
+
+/* whether eb_load_in_list () takes every value of an OR of equalities: the values are fixed for the execution
+ * (expr_raw_info_is_col_eq_const ()), so this is known at build.  A list it would refuse at the first chunk sends
+ * the whole scan to the row path (consts_why), where the OR's own disjuncts (eb_add_or_leaf ()) are each taken or
+ * left by themselves -- a mix of CHAR and VARCHAR constants each with its own trailing-space rule, a constant of
+ * another codeset or collation compared by the row path alone */
+static bool
+eb_eq_list_loadable (const EB_COL * col, int etype, DB_TYPE k_type, const DB_VALUE * const *values, int n)
+{
+  int i, ti = -1;
+
+  for (i = 0; i < n; i++)
+    {
+      const DB_VALUE *k = values[i];
+      DB_TYPE t;
+
+      if (k == NULL)
+	{
+	  return false;
+	}
+      if (DB_IS_NULL (k))
+	{
+	  continue;
+	}
+      t = DB_VALUE_DOMAIN_TYPE (k);
+      if (etype == EB_STR)
+	{
+	  if ((t != DB_TYPE_VARCHAR && t != DB_TYPE_CHAR) || db_get_string_codeset (k) != col->codeset
+	      || db_get_string_collation (k) != col->collation)
+	    {
+	      return false;
+	    }
+	  if (ti >= 0 && eb_str_ti_of (k_type, k) != ti)
+	    {
+	      return false;
+	    }
+	  ti = eb_str_ti_of (k_type, k);
+	}
+      else if (k_type == DB_TYPE_DATE ? (t != DB_TYPE_DATE)
+	       : (t != DB_TYPE_INTEGER && t != DB_TYPE_SHORT && t != DB_TYPE_BIGINT))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
 /* an IN leaf (expr_pred_term_in_info ()): the column, and the list's values for this execution; -1 when the term
  * stays with the row path */
 static int
@@ -1598,6 +1655,11 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * 
     }
   etype = plan->vecs[vec].etype;
   if (is_str ? (etype != EB_STR) : (etype != EB_I64 || plan->vecs[vec].dbtype != info->fast_type))
+    {
+      return NO_ERROR;
+    }
+  if (values != NULL
+      && !eb_eq_list_loadable (&plan->cols[eb_col_of_vec (plan, vec)], etype, info->fast_type, values, n_values))
     {
       return NO_ERROR;
     }
@@ -1702,14 +1764,11 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * 
   return NO_ERROR;
 }
 
-/* whether a string leaf's comparison ignores trailing spaces, as mr_cmpval_char () and mr_cmpval_string () decide:
- * always between two fixed-length strings (a CHAR column and a CHAR literal), else by the system parameter */
+/* whether a string leaf's comparison ignores trailing spaces (eb_str_ti_of ()) */
 static unsigned char
 eb_str_ti (const EB_LEAF * leaf, const DB_VALUE * k)
 {
-  static const bool ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
-
-  return (ti || (leaf->k_type == DB_TYPE_CHAR && DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_CHAR)) ? 1 : 0;
+  return eb_str_ti_of ((DB_TYPE) leaf->k_type, k);
 }
 
 /* The equality kernels of a string leaf ("=", "<>", IN): what the collation's comparison (QSTR_COMPARE ()) returns
