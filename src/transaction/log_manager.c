@@ -12774,7 +12774,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		if (is_diff)
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
-		    (void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		    if (!log_diff (rcvindex, undo_length, undo_data, redo_length, redo_data))
+		      {
+			/* the writer does not make such a diff: the log is corrupted */
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
+			error_code = ER_IO_LZ4_DECOMPRESS_FAIL;
+			goto error;
+		      }
 		  }
 
 		redo_recdes->type = *(INT16 *) redo_data;
@@ -13004,7 +13011,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
 
-		    (void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		    if (!log_diff (rcvindex, undo_length, undo_data, redo_length, redo_data))
+		      {
+			/* the writer does not make such a diff: the log is corrupted */
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
+			error_code = ER_IO_LZ4_DECOMPRESS_FAIL;
+			goto error;
+		      }
 		  }
 
 
