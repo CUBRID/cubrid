@@ -132,10 +132,11 @@ static int synccoll_check_views (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt
 static int synccoll_check_triggers (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 static int synccoll_check_function_indexes (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 
+static int get_copied_log_path (char *database_name, char *master_host_name, char *log_path, int size);
 static int delete_all_ha_apply_info (void);
-static int insert_ha_apply_info (char *database_name, char *master_host_name, INT64 database_creation, INT64 pageid,
+static int insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creation, INT64 pageid,
 				 int offset, INT64 committed_pageid, int committed_offset);
-static int delete_all_slave_ha_apply_info (char *database_name, char *master_host_name);
+static int keep_master_ha_apply_info (char *database_name, char *master_host_name, char *log_path);
 
 static bool check_ha_db_and_node_list (char *database_name, char *source_host_name);
 
@@ -4748,6 +4749,46 @@ synccoll_force (void)
 }
 
 /*
+ * get_copied_log_path () - make the path of the log copied from the master on this node; applylogdb of this node
+ *			    finds its ha apply info by this path
+ *   return: NO_ERROR or error code
+ *   database_name(in):
+ *   master_host_name(in):
+ *   log_path(out):
+ *   size(in): size of log_path
+ */
+static int
+get_copied_log_path (char *database_name, char *master_host_name, char *log_path, int size)
+{
+  const char *copy_log_base;
+  char copy_log_base_buf[PATH_MAX];
+
+  copy_log_base = prm_get_string_value (PRM_ID_HA_COPY_LOG_BASE);
+  if (copy_log_base == NULL || *copy_log_base == '\0')
+    {
+      copy_log_base = envvar_get ("DATABASES");
+      if (copy_log_base == NULL)
+	{
+	  return ER_FAILED;
+	}
+    }
+
+  if (realpath (copy_log_base, copy_log_base_buf) == NULL)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_DIRECTORY_DOESNOT_EXIST, 1, copy_log_base);
+      return ER_BO_DIRECTORY_DOESNOT_EXIST;
+    }
+
+  if (snprintf (log_path, size, "%s/%s_%s", copy_log_base_buf, database_name, master_host_name) >= size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_NAME_IS_TOO_LONG, 3, copy_log_base_buf, database_name, size);
+      return ER_LOG_NAME_IS_TOO_LONG;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * delete_all_ha_apply_info () - delete ha apply info
  *   return:
  */
@@ -4788,7 +4829,7 @@ delete_all_ha_apply_info (void)
  *   return:
  */
 static int
-insert_ha_apply_info (char *database_name, char *master_host_name, INT64 database_creation, INT64 pageid, int offset,
+insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creation, INT64 pageid, int offset,
 		      INT64 committed_pageid, int committed_offset)
 {
 #define APPLY_INFO_VALUES	15
@@ -4796,9 +4837,6 @@ insert_ha_apply_info (char *database_name, char *master_host_name, INT64 databas
 
   int i, res, au_save;
   int in_value_idx;
-  char *copy_log_base;
-  char copy_log_base_buf[PATH_MAX];
-  char log_path[PATH_MAX];
   char query_buf[QUERY_BUF_SIZE];
   DB_VALUE in_value[APPLY_INFO_VALUES];
   DB_DATETIME db_creation;
@@ -4806,18 +4844,6 @@ insert_ha_apply_info (char *database_name, char *master_host_name, INT64 databas
   DB_QUERY_ERROR query_error;
 
   db_localdatetime (&database_creation, &db_creation);
-  copy_log_base = prm_get_string_value (PRM_ID_HA_COPY_LOG_BASE);
-  if (copy_log_base == NULL || *copy_log_base == '\0')
-    {
-      copy_log_base = (char *) envvar_get ("DATABASES");
-      if (copy_log_base == NULL)
-	{
-	  return ER_FAILED;
-	}
-    }
-
-  copy_log_base = realpath (copy_log_base, copy_log_base_buf);
-  snprintf (log_path, PATH_MAX, "%s/%s_%s", copy_log_base, database_name, master_host_name);
 
   snprintf (query_buf, sizeof (query_buf), "INSERT INTO %s "	/* INSERT */
 	    "( db_name, "	/* 1 */
@@ -4927,67 +4953,129 @@ insert_ha_apply_info (char *database_name, char *master_host_name, INT64 databas
 }
 
 /*
- * delete_all_slave_ha_apply_info () - delete slave ha apply info
- *   return:
+ * keep_master_ha_apply_info () - keep only the ha apply info of the master, as the one of the log copied on this node
+ *   return: NO_ERROR or error code
+ *   database_name(in):
+ *   master_host_name(in):
+ *   log_path(in): path of the log copied from the master on this node
+ *
+ * Note: an ha apply info is found by the path of its copied log, <copy log base>/<database name>_<host name>, and the
+ *	 backup of a slave has the copy log base of the backed up node, which can differ from the one of this node. The
+ *	 applied positions in an ha apply info are positions in the log of the master, so they mean the same on every
+ *	 node: the ha apply info of the master is kept and moved to the path of this node. When the backed up node has
+ *	 more than one of the master, after a change of its copy log base, the one applied the furthest is kept.
  */
 static int
-delete_all_slave_ha_apply_info (char *database_name, char *master_host_name)
+keep_master_ha_apply_info (char *database_name, char *master_host_name, char *log_path)
 {
-#define APPLY_INFO_VALUES	2
 #define QUERY_BUF_SIZE		2048
 
-  int res, au_save;
-  int in_value_idx;
-  char *copy_log_base;
-  char copy_log_base_buf[PATH_MAX];
-  char log_path[PATH_MAX];
-  DB_VALUE in_value[APPLY_INFO_VALUES];
+  int res, error, au_save;
+  char log_name[PATH_MAX];
+  char query_buf[QUERY_BUF_SIZE];
+  DB_VALUE in_value[2];
+  DB_VALUE kept_log_path;
   DB_QUERY_RESULT *result;
   DB_QUERY_ERROR query_error;
-  char query_buf[QUERY_BUF_SIZE];
+  bool found = false;
 
-  copy_log_base = prm_get_string_value (PRM_ID_HA_COPY_LOG_BASE);
-  if (copy_log_base == NULL || *copy_log_base == '\0')
-    {
-      copy_log_base = (char *) envvar_get ("DATABASES");
-      if (copy_log_base == NULL)
-	{
-	  return ER_FAILED;
-	}
-    }
-
-  copy_log_base = realpath (copy_log_base, copy_log_base_buf);
-  snprintf (log_path, PATH_MAX, "%s/%s_%s", copy_log_base, database_name, master_host_name);
-
-  snprintf (query_buf, sizeof (query_buf), "DELETE FROM %s " "WHERE db_name = ? and copied_log_path <> ?",
-	    CT_HA_APPLY_INFO_NAME);
-
-  in_value_idx = 0;
-  /* 1. db_name */
-  db_make_varchar (&in_value[in_value_idx++], 255, database_name, strlen (database_name), LANG_SYS_CODESET,
-		   LANG_SYS_COLLATION);
-
-  /* 2. copied_log_path */
-  db_make_varchar (&in_value[in_value_idx++], 4096, log_path, strlen (log_path), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+  snprintf (log_name, sizeof (log_name), "%s_%s", database_name, master_host_name);
+  db_make_null (&kept_log_path);
 
   AU_SAVE_AND_DISABLE (au_save);
 
-  res = db_execute_with_values (query_buf, &result, &query_error, in_value_idx, &in_value[0]);
-  if (res >= 0)
+  /* find the ha apply info of the master: the last component of its path is <database name>_<master host name> */
+  snprintf (query_buf, sizeof (query_buf),
+	    "SELECT copied_log_path FROM %s WHERE db_name = ? AND SUBSTRING_INDEX (copied_log_path, '/', -1) = ? "
+	    "ORDER BY committed_lsa_pageid DESC, committed_lsa_offset DESC LIMIT 1", CT_HA_APPLY_INFO_NAME);
+
+  db_make_varchar (&in_value[0], 255, database_name, strlen (database_name), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+  db_make_varchar (&in_value[1], 4096, log_name, strlen (log_name), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+
+  res = db_execute_with_values (query_buf, &result, &query_error, 2, &in_value[0]);
+  if (res < 0)
     {
-      int error;
+      goto end;
+    }
+
+  error = db_query_first_tuple (result);
+  if (error == DB_CURSOR_SUCCESS)
+    {
+      error = db_query_get_tuple_value (result, 0, &kept_log_path);
+      found = (error == NO_ERROR);
+    }
+  else if (error == DB_CURSOR_END)
+    {
+      error = NO_ERROR;
+    }
+  db_query_end (result);
+  if (error != NO_ERROR)
+    {
+      res = error;
+      goto end;
+    }
+
+  /* delete the others: the ha apply info of the other nodes, and the other ones of the master */
+  snprintf (query_buf, sizeof (query_buf), "DELETE FROM %s WHERE db_name = ? AND copied_log_path <> ?",
+	    CT_HA_APPLY_INFO_NAME);
+
+  if (found)
+    {
+      res = db_value_clone (&kept_log_path, &in_value[1]);
+      if (res != NO_ERROR)
+	{
+	  goto end;
+	}
+    }
+  else
+    {
+      db_make_varchar (&in_value[1], 4096, log_path, strlen (log_path), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+    }
+
+  res = db_execute_with_values (query_buf, &result, &query_error, 2, &in_value[0]);
+  db_value_clear (&in_value[1]);
+  if (res < 0)
+    {
+      goto end;
+    }
+
+  error = db_query_end (result);
+  if (error != NO_ERROR)
+    {
+      res = error;
+      goto end;
+    }
+
+  if (found)
+    {
+      /* move the ha apply info of the master, the only one left, to the path of this node */
+      snprintf (query_buf, sizeof (query_buf), "UPDATE %s SET copied_log_path = ? WHERE db_name = ?",
+		CT_HA_APPLY_INFO_NAME);
+
+      db_make_varchar (&in_value[0], 4096, log_path, strlen (log_path), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+      db_make_varchar (&in_value[1], 255, database_name, strlen (database_name), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+
+      res = db_execute_with_values (query_buf, &result, &query_error, 2, &in_value[0]);
+      if (res < 0)
+	{
+	  goto end;
+	}
 
       error = db_query_end (result);
       if (error != NO_ERROR)
 	{
 	  res = error;
+	  goto end;
 	}
     }
 
+  res = NO_ERROR;
+
+end:
   AU_RESTORE (au_save);
+  db_value_clear (&kept_log_path);
 
   return res;
-#undef APPLY_INFO_VALUES
 #undef QUERY_BUF_SIZE
 }
 
@@ -5058,6 +5146,7 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
   char *database_name;
   char *source_state;
   char *master_host_name;
+  char copied_log_path[PATH_MAX];
   const char *mk_path;
   BO_RESTART_ARG restart_arg;
 
@@ -5143,6 +5232,17 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
       return EXIT_SUCCESS;
     }
 
+  /* the ha apply info of the master is written with this path after the restore: make it first, so that a copy log
+   * base that cannot be found fails before anything is restored */
+  error_code = get_copied_log_path (database_name, master_host_name, copied_log_path, sizeof (copied_log_path));
+  if (error_code != NO_ERROR)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      fprintf (stderr,
+	       "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_RESTORESLAVE, RESTORESLAVE_MSG_FAILURE));
+      goto error_exit;
+    }
+
   AU_DISABLE_PASSWORDS ();
   db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
   db_login ("DBA", NULL);
@@ -5187,7 +5287,7 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
 	}
 
       error_code =
-	insert_ha_apply_info (database_name, master_host_name, restart_arg.db_creation,
+	insert_ha_apply_info (database_name, copied_log_path, restart_arg.db_creation,
 			      restart_arg.restart_repl_lsa.pageid, (int) restart_arg.restart_repl_lsa.offset,
 			      restart_arg.restart_committed_lsa.pageid, (int) restart_arg.restart_committed_lsa.offset);
       if (error_code < 0)
@@ -5203,7 +5303,7 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
     }
   else
     {
-      error_code = delete_all_slave_ha_apply_info (database_name, master_host_name);
+      error_code = keep_master_ha_apply_info (database_name, master_host_name, copied_log_path);
       if (error_code < 0)
 	{
 	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
