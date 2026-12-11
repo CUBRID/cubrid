@@ -2348,7 +2348,8 @@ dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VA
 }
 
 /*
- * dblink_dml_stmt_done () - Record this statement's remote rows on the connection.
+ * dblink_dml_stmt_done () - Finish a remote DML statement that succeeded. It records the rows
+ *   on the connection, or commits them and closes the connection when DBLINK_AUTO_COMMIT is on.
  *   return: NO_ERROR, or ER_DBLINK_TRAN when the remote commit fails
  *   thread_p(in) : thread entry
  *   state(in)    : statement state
@@ -2360,6 +2361,8 @@ dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VA
  *   With DBLINK_AUTO_COMMIT on (commit_at_stmt_end), it commits the statement on the remote
  *   instead, and closes the stmt and the connection. A failed commit returns an error,
  *   so that the statement fails. The connection is then left for dblink_dml_stmt_abort().
+ *   If only the reply to the commit is lost, the remote may have committed the rows
+ *   while the statement still fails. Other remote DML in autocommit mode has the same limit.
  */
 int
 dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
