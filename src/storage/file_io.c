@@ -311,6 +311,12 @@ static FILEIO_VOLUME_INFO *fileio_reverse_traverse_temporary_volume (THREAD_ENTR
 								     VOLINFO_APPLY_FN apply_function, APPLY_ARG * arg);
 
 static bool fileio_dismount_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * ignore_arg);
+static bool fileio_dismount_temporary_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p,
+					      APPLY_ARG * ignore_arg);
+static bool fileio_dismount_volume_internal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, bool sync);
+#if !defined (CS_MODE)
+static bool fileio_is_temporary_volume_descriptor (THREAD_ENTRY * thread_p, int vol_fd);
+#endif /* !CS_MODE */
 static bool fileio_is_volume_descriptor_equal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p,
 					       APPLY_ARG * arg);
 static bool fileio_is_volume_id_gt (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * arg);
@@ -2368,6 +2374,27 @@ fileio_unformat (THREAD_ENTRY * thread_p, const char *vol_label_p)
   fileio_unformat_and_rename (thread_p, vol_label_p, NULL);
 }
 
+#if !defined (CS_MODE)
+/*
+ * fileio_is_temporary_volume_descriptor () - Find if the descriptor belongs to a temporary volume
+ *   return: true if vol_fd is a mounted temporary volume
+ *   vol_fd(in): Volume descriptor
+ */
+static bool
+fileio_is_temporary_volume_descriptor (THREAD_ENTRY * thread_p, int vol_fd)
+{
+  APPLY_ARG arg = { 0 };
+
+  if (fileio_Vol_info_header.volinfo == NULL)
+    {
+      return false;
+    }
+
+  arg.vdes = vol_fd;
+  return fileio_traverse_temporary_volume (thread_p, fileio_is_volume_descriptor_equal, &arg) != NULL;
+}
+#endif /* !CS_MODE */
+
 /*
  * fileio_unformat_and_rename () - DESTROY A VOLUME
  *   return: void
@@ -2395,7 +2422,15 @@ fileio_unformat_and_rename (THREAD_ENTRY * thread_p, const char *vol_label_p, co
       /* if vol_label_p is a pointer of global vinfo->vlabel, It can be reset in fileio_dismount */
       strcpy (vlabel_p, vol_label_p);
       vol_label_p = vlabel_p;
-      fileio_dismount (thread_p, vol_fd);
+      if (new_label_p == NULL && fileio_is_temporary_volume_descriptor (thread_p, vol_fd))
+	{
+	  /* A temporary volume to be removed does not need to be synchronized. */
+	  fileio_dismount_without_fsync (thread_p, vol_fd);
+	}
+      else
+	{
+	  fileio_dismount (thread_p, vol_fd);
+	}
     }
 #endif /* !CS_MODE */
 
@@ -2586,13 +2621,25 @@ fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DK
   free_and_init (malloc_io_page_p);
 
 #if !defined(CS_MODE)
+  /* This also writes out the DWB copy of the header page before disk_format writes the final header page directly
+   * (after restart, the page buffer does not use DWB for a volume with temporary purposes). */
   if (dwb_synchronize (thread_p, vol_fd, vlabel) != vol_fd)
-#else
-  if (fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
-#endif
     {
       success = ER_FAILED;
     }
+  /* dwb_synchronize synchronizes only the volumes of the pages in DWB. Synchronize the pages written directly by
+   * fileio_write_or_add_to_dwb. */
+  else if (dwb_is_created () && pgbuf_is_temporary_purpose_volume (fileio_get_volume_id (vol_fd))
+	   && fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
+    {
+      success = ER_FAILED;
+    }
+#else
+  if (fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
+    {
+      success = ER_FAILED;
+    }
+#endif
 
   return success;
 }
@@ -3003,13 +3050,34 @@ fileio_reverse_traverse_temporary_volume (THREAD_ENTRY * thread_p, VOLINFO_APPLY
 static bool
 fileio_dismount_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * ignore_arg)
 {
+  return fileio_dismount_volume_internal (thread_p, vol_info_p, true);
+}
+
+/*
+ * fileio_dismount_temporary_volume () - Dismount a temporary volume without synchronizing it
+ *   return: false (continue the traversal)
+ *
+ * Note: Temporary volumes are removed at the next restart, so their contents are never needed on disk.
+ */
+static bool
+fileio_dismount_temporary_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * ignore_arg)
+{
+  return fileio_dismount_volume_internal (thread_p, vol_info_p, false);
+}
+
+static bool
+fileio_dismount_volume_internal (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, bool sync)
+{
   if (vol_info_p->vdes != NULL_VOLDES)
     {
+      if (sync)
+	{
 #if !defined(CS_MODE)
-      (void) dwb_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel);
+	  (void) dwb_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel);
 #else
-      (void) fileio_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel, true);
+	  (void) fileio_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel, true);
 #endif
+	}
 
 #if !defined(WINDOWS)
       if (vol_info_p->lockf_type != FILEIO_NOT_LOCKF)
@@ -3089,7 +3157,7 @@ fileio_dismount_all (THREAD_ENTRY * thread_p)
 
   num_temp_vols = LOG_MAX_DBVOLID - vol_header_p->next_temp_volid;
 
-  (void) fileio_traverse_temporary_volume (thread_p, fileio_dismount_volume, &ignore_arg);
+  (void) fileio_traverse_temporary_volume (thread_p, fileio_dismount_temporary_volume, &ignore_arg);
 
   vol_header_p->max_temp_vols = 0;
   vol_header_p->next_temp_volid = LOG_MAX_DBVOLID;
@@ -3694,16 +3762,31 @@ fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * i
   APPLY_ARG arg = { 0 };
   int error_code;
   FILEIO_WRITE_MODE write_mode;
+  bool is_temp_purpose = false;
 
   assert (vol_fd != NULL_VOLDES && io_page_p != NULL);
 
-  skip_flush = dwb_is_created ();
-  if (skip_flush)
-    {
-      FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL);
+  FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL);
 
-      arg.vdes = vol_fd;
-      vol_info_p = fileio_traverse_permanent_volume (thread_p, fileio_is_volume_descriptor_equal, &arg);
+  arg.vdes = vol_fd;
+  vol_info_p = fileio_traverse_permanent_volume (thread_p, fileio_is_volume_descriptor_equal, &arg);
+
+  skip_flush = dwb_is_created ();
+  if (!skip_flush)
+    {
+      /* Volumes with temporary purposes are not synchronized by the compensating synchronization of the permanent
+       * volumes (fileio_synchronize_all), so their writes must not count toward it either. */
+      if (vol_info_p != NULL)
+	{
+	  is_temp_purpose = pgbuf_is_temporary_purpose_volume (vol_info_p->volid);
+	}
+      else
+	{
+	  is_temp_purpose = fileio_is_temporary_volume_descriptor (thread_p, vol_fd);
+	}
+    }
+  else
+    {
       if (vol_info_p)
 	{
 	  /* Permanent volumes - uses DWB. */
@@ -3712,23 +3795,31 @@ fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * i
 	  io_page_p->prv.volid = vol_info_p->volid;
 	  io_page_p->prv.pageid = page_id;
 
-	  error_code = dwb_add_page (thread_p, io_page_p, &vpid, ensure_metadata, &p_dwb_slot);
-	  if (error_code != NO_ERROR)
+	  /* The pages of a volume with temporary purposes are not used by recovery, so they are written directly by
+	   * the same rule as the page buffer (see pgbuf_bcb_flush_with_wal; false until the database is restarted).
+	   * Unlike the page buffer, this function still puts the header page to DWB. The caller must synchronize the
+	   * volume after writing such pages, since DWB synchronizes only the volumes of its own pages
+	   * (see fileio_reset_volume). */
+	  if (page_id == DISK_VOLHEADER_PAGE || !pgbuf_is_temporary_purpose_volume (vol_info_p->volid))
 	    {
-	      return NULL;
-	    }
-	  else if (p_dwb_slot != NULL)
-	    {
-	      /* The page was successfully added to DWB. It will be written later. */
-	      return io_page_p;
+	      error_code = dwb_add_page (thread_p, io_page_p, &vpid, ensure_metadata, &p_dwb_slot);
+	      if (error_code != NO_ERROR)
+		{
+		  return NULL;
+		}
+	      else if (p_dwb_slot != NULL)
+		{
+		  /* The page was successfully added to DWB. It will be written later. */
+		  return io_page_p;
+		}
 	    }
 
-	  /* DWB disabled, write the page. */
+	  /* DWB disabled or temporary purpose page, write the page. */
 	}
       /* Not permanent volume - write the page. */
     }
 
-  write_mode = skip_flush ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
+  write_mode = (skip_flush || is_temp_purpose) ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
 
   return fileio_write (thread_p, vol_fd, io_page_p, page_id, page_size, write_mode);
 #else
@@ -4306,6 +4397,15 @@ fileio_synchronize_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_inf
 	  /* irrelevant volume */
 	  return false;
 	}
+
+#if !defined (CS_MODE)
+      /* The contents of a volume with temporary purposes are not used by recovery. Its header page is synchronized
+       * where it is written (see disk_sync_if_temporary_purpose). False until restart recovery is finished. */
+      if (pgbuf_is_temporary_purpose_volume (vol_info_p->volid))
+	{
+	  return found;
+	}
+#endif /* !CS_MODE */
 
       fileio_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel, false);
     }

@@ -547,6 +547,7 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   DKNPAGES extend_npages = DISK_SECTS_NPAGES (ext_info->nsect_total);
   INT16 prev_volid;
   bool is_vhdr_logged = false;
+  bool is_temp_purpose = false;
   int error_code = NO_ERROR;
 
   assert ((int) sizeof (DISK_VOLUME_HEADER) <= DB_PAGESIZE);
@@ -792,14 +793,44 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   (void) disk_verify_volume_header (thread_p, addr.pgptr);
 
   *nsect_free_out = vhdr->nsect_total - SECTOR_FROM_PAGEID (vhdr->sys_lastpage) - 1;
-  pgbuf_set_dirty_and_free (thread_p, addr.pgptr);
+
+  /* write the final header while it is latched, so the synchronization below does not run before a background flush
+   * of the header finishes (pgbuf_flush_all does not wait for a flush in progress) */
+  pgbuf_set_dirty (thread_p, addr.pgptr, DONT_FREE);
+  error_code = pgbuf_flush_and_wait (thread_p, addr.pgptr);
+  pgbuf_unfix_and_init (thread_p, addr.pgptr);
+  if (error_code != NO_ERROR)
+    {
+      goto exit;
+    }
 
   fault_inject_random_crash ();
 
   /* Flush all pages that were formatted. This is not needed, but it is done for security reasons to identify the volume
    * in case of a system crash. Note that the identification may not be possible during media crashes */
   (void) pgbuf_flush_all (thread_p, volid);
-  (void) dwb_synchronize (thread_p, vdes, vol_fullname);
+  is_temp_purpose = (ext_info->voltype == DB_PERMANENT_VOLTYPE && pgbuf_is_temporary_purpose_volume (volid));
+  if (ext_info->voltype != DB_TEMPORARY_VOLTYPE)
+    {
+      /* a temporary volume is removed at the next restart, so it is never identified after a crash */
+      if (dwb_synchronize (thread_p, vdes, vol_fullname) != vdes && is_temp_purpose)
+	{
+	  /* no checkpoint synchronizes a volume with temporary purposes, so this synchronization must succeed */
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto exit;
+	}
+    }
+
+  if (is_temp_purpose && dwb_is_created ())
+    {
+      /* the page buffer flushed the final header page above without DWB, and dwb_synchronize does not synchronize a
+       * volume that has no page in DWB. synchronize the volume directly. */
+      if (fileio_synchronize (thread_p, vdes, vol_fullname, true) != vdes)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto exit;
+	}
+    }
 
   fault_inject_random_crash ();
 
@@ -1119,11 +1150,19 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
     }
   else
     {
-      pgbuf_flush (thread_p, addr.pgptr, FREE);
+      /* write the new link, and not an earlier version of the header that a background flush may be writing */
+      error_code = pgbuf_flush_and_wait (thread_p, addr.pgptr);
+      pgbuf_unfix (thread_p, addr.pgptr);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
     }
   addr.pgptr = NULL;
 
-  return NO_ERROR;
+  /* the link must be on disk before the system operation commits; while the server runs, a checkpoint waits for this
+   * on the extension lock (see logpb_checkpoint) so that it does not pass the log record of the link first */
+  return disk_sync_if_temporary_purpose (thread_p, volid);
 
 error:
   assert (addr.pgptr != NULL);
@@ -1133,6 +1172,58 @@ error:
   pgbuf_unfix_and_init (thread_p, addr.pgptr);
 
   return (error_code != NO_ERROR) ? error_code : ER_FAILED;
+}
+
+/*
+ * disk_is_temporary_purpose_volume () - Find if the permanent volume has temporary purposes
+ *   return: true/false (false if the volume identifier is not valid, e.g. the volume of a failed volume addition that
+ *	     was removed while the caller was traversing the mounted volumes)
+ *   volid(in): Volume identifier
+ *
+ * Note: The caller may not hold the extend lock, so a failed volume addition can decrease disk_Cache->nvols_perm at
+ *	 any time. The purpose is read from the fixed size cache array without disk_get_volpurpose, whose validity
+ *	 assert would read the count again; the slot of a removed or failed volume has DISK_UNKNOWN_PURPOSE.
+ */
+bool
+disk_is_temporary_purpose_volume (VOLID volid)
+{
+  if (disk_Cache == NULL || volid < LOG_DBFIRST_VOLID || volid > LOG_MAX_DBVOLID)
+    {
+      return false;
+    }
+
+  return disk_Cache->vols[volid].purpose == DB_TEMPORARY_DATA_PURPOSE;
+}
+
+/*
+ * disk_sync_if_temporary_purpose () - Synchronize the volume if it is a permanent volume with temporary purposes
+ *   return: error code
+ *   volid(in): Volume identifier
+ *
+ * Note: Once restart recovery is finished, a permanent volume with temporary purposes is not synchronized by
+ *	 checkpoints, backups or fileio_synchronize_all, and the page buffer writes its pages without DWB. The caller
+ *	 that has just flushed a logged change of its header page (the link to the next volume) must synchronize it,
+ *	 because restart recovery replays the log only from the last checkpoint.
+ */
+int
+disk_sync_if_temporary_purpose (THREAD_ENTRY * thread_p, VOLID volid)
+{
+  int vdes;
+  int error_code = NO_ERROR;
+
+  if (volid < LOG_DBFIRST_VOLID || !pgbuf_is_temporary_purpose_volume (volid))
+    {
+      return NO_ERROR;
+    }
+
+  vdes = fileio_get_volume_descriptor (volid);
+  if (fileio_synchronize (thread_p, vdes, fileio_get_volume_label (volid, PEEK), true) != vdes)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -2369,6 +2460,9 @@ exit:
 	{
 	  disk_Cache->nvols_perm--;
 	}
+      /* clear the purpose set above; neither a temporary volume nor a format that failed before logging has an undo
+       * that clears it. after log_sysop_abort, whose undo reads the purpose of the slot. */
+      disk_Cache->vols[volid].purpose = DISK_UNKNOWN_PURPOSE;
     }
 
 #if defined (SERVER_MODE)

@@ -7505,6 +7505,16 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
       goto error_cannot_chkpt;
     }
 
+#if defined (SERVER_MODE)
+  /* The flush above skips the volumes with temporary purposes, and the header page of such a volume is synchronized
+   * by the thread that writes its link (disk_set_link, or pgbuf_rv_flush_page when the link is restored), which holds
+   * the extension lock until the volume is synchronized. Wait for it here, so the checkpoint does not pass the log
+   * record of a link that is written but not synchronized yet. SA_MODE runs checkpoints in the thread that may hold
+   * the lock, and has no other thread that writes a link. */
+  disk_lock_extend ();
+  disk_unlock_extend ();
+#endif /* SERVER_MODE */
+
   /* after the flush: flushed pages were fed back before their unlatch, and these records land past newchkpt_lsa */
   detailed_er_log ("logpb_checkpoint: call heap_bestspace_checkpoint()\n");
   if (heap_bestspace_checkpoint (thread_p, &bestspace_busy) != NO_ERROR)
@@ -7767,7 +7777,16 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
        * twice (the data pages modified before checkpoint - other than volume header page, written on disk at the
        * beginning of the checkpoint, modified again by concurrent transaction, written on disk again in checkpoint
        * due to volume header page modification).
+       *
+       * A volume with temporary purposes is not synchronized: restart recovery does not use its contents nor the
+       * checkpoint address on its header (media recovery reads the address from the backup image), and its header
+       * page is synchronized where a logged change is written (see disk_sync_if_temporary_purpose).
        */
+      if (pgbuf_is_temporary_purpose_volume (volid))
+	{
+	  continue;
+	}
+
       vdes = fileio_get_volume_descriptor (volid);
       if (dwb_synchronize (thread_p, vdes, fileio_get_volume_label (vdes, PEEK)) != vdes)
 	{
@@ -8038,10 +8057,15 @@ logpb_backup_for_volume (THREAD_ENTRY * thread_p, VOLID volid, LOG_LSA * chkpt_l
       return error_code;
     }
 
-  vdes = fileio_get_volume_descriptor (volid);
-  if (dwb_synchronize (thread_p, vdes, fileio_get_volume_label (vdes, PEEK)) != vdes)
+  /* The backup reads the volume through the file system cache, so a volume with temporary purposes, whose contents
+   * are not used by recovery, does not need to be synchronized first. */
+  if (!pgbuf_is_temporary_purpose_volume (volid))
     {
-      return ER_FAILED;
+      vdes = fileio_get_volume_descriptor (volid);
+      if (dwb_synchronize (thread_p, vdes, fileio_get_volume_label (vdes, PEEK)) != vdes)
+	{
+	  return ER_FAILED;
+	}
     }
 
   /*
