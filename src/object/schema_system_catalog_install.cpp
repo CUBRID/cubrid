@@ -680,8 +680,7 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_name", "attr_type", nullptr}},
-      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_id", nullptr}}
+      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_name", "attr_type", nullptr}}
     },
 // authorization
     make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
@@ -1417,9 +1416,7 @@ namespace cubschema
 		   CT_SENSITIVITY_LABEL_NAME,
 		   // columns
     {
-      // the class object and attr_id, not _db_class/_db_attribute rows: upgradedb truncates and rebuilds those rows
-      {"class_of", "object"},
-      {"attr_id", "integer"},
+      {"attr_of", CT_ATTRIBUTE_NAME},
       {"grade", CT_SENSITIVITY_LABEL_GRADE_NAME},
       {"info_type", CT_SENSITIVITY_LABEL_INFO_TYPE_NAME},
       {"source", CT_SENSITIVITY_LABEL_SOURCE_NAME},
@@ -1429,7 +1426,7 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_PRIMARY_KEY, "", {"class_of", "attr_id", nullptr}},
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"attr_of", nullptr}},
       {DB_CONSTRAINT_NOT_NULL, "", {"grade", nullptr}}
     },
 // authorization
