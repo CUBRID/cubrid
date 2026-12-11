@@ -572,6 +572,33 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
  *   ptr(in): memory pointer to reallocate
  *   size(in): size to allocate
  */
+#if !defined (CS_MODE)
+/*
+ * db_private_move_from_context () - db_private_realloc () of a context's value that the context does not keep: the
+ *				     size is above memctx_bypass_size, or the context has no block left for it
+ *   return: the value on the private heap (NULL, error set, when the heap has no room either: the old value stays)
+ *
+ * The copy takes the private heap whatever context is current: the caller resizes a value it owns, which must not
+ * end up in another context (a row context's window would end its life at the next row).  The context's copy goes
+ * as a realloc lets it go (memctx_free_moved ()).
+ */
+static void *
+db_private_move_from_context (THREAD_ENTRY * thrd, void *ptr, size_t size)
+{
+  MEMCTX_THREAD *ts = memctx_get_thread_state (thrd);
+  MEMCTX *saved = memctx_thread_switch (ts, NULL);
+  void *new_ptr = db_private_alloc (thrd, size);
+
+  (void) memctx_thread_switch (ts, saved);
+  if (new_ptr != NULL)
+    {
+      memcpy (new_ptr, ptr, MIN (memctx_usable_size (ptr), size));
+      memctx_free_moved (ptr);
+    }
+  return new_ptr;
+}
+#endif /* !CS_MODE */
+
 /* dummy definition for Windows */
 #if defined(WINDOWS)
 #if !defined(NDEBUG)
@@ -617,24 +644,23 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 
   if (ptr != NULL && memctx_owns_ptr (ptr))
     {
-      if (memctx_bypasses (size))
+      /* a context's memory is resized in its context, whatever heap is current; it moves to the private heap, as
+       * db_private_alloc () would put it, when it grows past memctx_bypass_size or its context has no block left */
+      if (!memctx_bypasses (size))
 	{
-	  /* too large for a context (memctx_bypass_size): moved to the private heap, as db_private_alloc () would put it */
-	  new_ptr = db_private_alloc (thrd, size);
+	  new_ptr = memctx_realloc_ptr (ptr, size);
 	  if (new_ptr != NULL)
 	    {
-	      memcpy (new_ptr, ptr, MIN (memctx_usable_size (ptr), size));
-	      memctx_free (ptr);
+	      return new_ptr;
 	    }
-	  return new_ptr;
+	  if (memctx_block_of (ptr)->owner == NULL)
+	    {
+	      /* a pointer its context let go: nothing to move */
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	      return NULL;
+	    }
 	}
-      /* a context's memory is resized in its context, whatever heap is current */
-      new_ptr = memctx_realloc_ptr (ptr, size);
-      if (new_ptr == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-	}
-      return new_ptr;
+      return db_private_move_from_context (thrd, ptr, size);
     }
 
   heap_id = db_private_get_heapid_from_thread (thrd);
@@ -677,23 +703,22 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 
   if (memctx_owns_ptr (ptr))
     {
-      /* before its PRIVATE_MALLOC_HEADER is looked at: a context's memory has none */
-      if (memctx_bypasses (size))
+      /* before its PRIVATE_MALLOC_HEADER is looked at: a context's memory has none.  As in SERVER_MODE: resized in its
+       * context, else moved to the private heap */
+      if (!memctx_bypasses (size))
 	{
-	  new_ptr = db_private_alloc (thrd, size);
+	  new_ptr = memctx_realloc_ptr (ptr, size);
 	  if (new_ptr != NULL)
 	    {
-	      memcpy (new_ptr, ptr, MIN (memctx_usable_size (ptr), size));
-	      memctx_free (ptr);
+	      return new_ptr;
 	    }
-	  return new_ptr;
+	  if (memctx_block_of (ptr)->owner == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	      return NULL;
+	    }
 	}
-      new_ptr = memctx_realloc_ptr (ptr, size);
-      if (new_ptr == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-	}
-      return new_ptr;
+      return db_private_move_from_context (thrd, ptr, size);
     }
 
   if (db_is_utility_thread ())

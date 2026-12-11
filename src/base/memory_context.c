@@ -1505,6 +1505,45 @@ memctx_free_general (void *ptr)
 }
 
 /*
+ * memctx_free_moved () - a context's pointer whose value a realloc copied elsewhere (another chunk or run of the
+ *			  context, or the private heap): a GENERAL chunk is freed; a row value alone in its run (one
+ *			  above MEMCTX_ROW_MAX_BUMP, memctx_row_alloc ()) gives the run back now, since the realloc ended
+ *			  the only pointer into it; other row memory waits for the context's reset, as every row value does
+ *
+ * The run keeps its ROW header while the thread caches it (and reads zero once its pages went back), so a stray late
+ * free of the old pointer still does nothing (memory_context.h).
+ */
+void
+memctx_free_moved (void *ptr)
+{
+  MEMCTX_BLOCK *blk = memctx_block_of (ptr);
+  MEMCTX *ctx = blk->owner;
+
+  if (blk->kind == MEMCTX_GENERAL)
+    {
+      memctx_free_general (ptr);
+      return;
+    }
+  if (blk->kind != MEMCTX_ROW || !blk->large || ctx == NULL)
+    {
+      return;
+    }
+#if !defined (NDEBUG)
+  if (!memctx_check_ctx (ctx, "free"))
+    {
+      return;
+    }
+  if ((char *) ptr != (char *) blk + MEMCTX_BLOCK_HEADER_SIZE)
+    {
+      memctx_check_failed ("a row pointer that does not start its own run", ptr);
+      return;
+    }
+#endif /* !NDEBUG */
+  memctx_detach_block (ctx, blk);
+  memctx_block_put (ctx->ts, blk);
+}
+
+/*
  * memctx_realloc_ptr () - resize a pointer a context returned, in its own context
  *   return: the new pointer (the old one if it still fits), NULL when no memory is left (the old one stays valid)
  *
@@ -1537,7 +1576,17 @@ memctx_realloc_ptr (void *ptr, size_t size)
     {
       char *end = memctx_block_end (blk);
 
-      if (!blk->large && blk == memctx_bump_block (ctx))
+      if (blk->large)
+	{
+	  /* a run of its own: the value grows in it while it fits (the run is whole slots), else it moves and the run
+	   * goes back at once (memctx_free_moved ()) -- a value grown by small steps would otherwise leave a copy per
+	   * step until the next row's reset */
+	  if (size <= (size_t) (end - (char *) ptr))
+	    {
+	      return ptr;
+	    }
+	}
+      else if (blk == memctx_bump_block (ctx))
 	{
 	  if ((char *) ptr == ctx->last_alloc)
 	    {
@@ -1556,6 +1605,7 @@ memctx_realloc_ptr (void *ptr, size_t size)
 	{
 	  cap = (size_t) (end - (char *) ptr);
 	  memcpy (new_ptr, ptr, (size < cap) ? size : cap);
+	  memctx_free_moved (ptr);
 	}
       return new_ptr;
     }
@@ -1574,7 +1624,7 @@ memctx_realloc_ptr (void *ptr, size_t size)
   if (new_ptr != NULL)
     {
       memcpy (new_ptr, ptr, cap);
-      memctx_free_general (ptr);
+      memctx_free_moved (ptr);
     }
   return new_ptr;
 }

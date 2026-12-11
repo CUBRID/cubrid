@@ -225,6 +225,7 @@ extern void memctx_register_reset_callback (MEMCTX * ctx, MEMCTX_CALLBACK * cb, 
 
 extern void *memctx_alloc_slow (MEMCTX * ctx, size_t size);
 extern void memctx_free_general (void *ptr);
+extern void memctx_free_moved (void *ptr);
 extern void *memctx_realloc (MEMCTX * ctx, void *ptr, size_t size);
 extern void *memctx_realloc_ptr (void *ptr, size_t size);
 extern size_t memctx_usable_size (const void *ptr);
