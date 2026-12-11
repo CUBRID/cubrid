@@ -668,6 +668,10 @@ cursor_construct_tuple_from_overflow_pages (CURSOR_ID * cursor_id_p, VPID * vpid
   tuple_p = cursor_id_p->tuple_record.tpl;
   offset = 0;
 
+  /* cursor_get_list_file_page () keeps buffer when it is asked for current_vpid, so current_vpid must name the page in
+   * buffer, the head page: it may still name the overflow page read last by a construction whose page request failed */
+  QFILE_COPY_VPID (&cursor_id_p->current_vpid, vpid_p);
+
   do
     {
       buffer_p = cursor_id_p->buffer;
