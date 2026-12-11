@@ -238,8 +238,10 @@ static void csql_exit_cleanup (void);
 static void csql_print_buffer (void);
 static void csql_change_working_directory (const char *dirname);
 static void csql_exit_session (int error, bool exit_flag);
+/* the session of the helper ticket (--helper-attach) */
+static SESSION_ID csql_Helper_session_id = DB_EMPTY_SESSION;
 static void csql_print_helper_ticket (void);
-static bool csql_set_helper_session (const char *ticket, SESSION_ID * session_id);
+static bool csql_set_helper_session (const char *ticket);
 
 static int csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *stream, int first_line_no);
 
@@ -3222,7 +3224,6 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
   int avail_size;
   char *p = NULL;
   unsigned char ip_addr[16] = { 0 };
-  SESSION_ID helper_session_id = DB_EMPTY_SESSION;
 
   /* Establish a globaly accessible longjmp environment so we can terminate on severe errors without calling exit(). */
   csql_exit_init ();
@@ -3339,7 +3340,7 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
       client_type = DB_CLIENT_TYPE_CSQL;
     }
 
-  if (csql_arg->helper_attach != NULL && !csql_set_helper_session (csql_arg->helper_attach, &helper_session_id))
+  if (csql_arg->helper_attach != NULL && !csql_set_helper_session (csql_arg->helper_attach))
     {
       fprintf (stderr, "invalid helper ticket\n");
       csql_exit (EXIT_FAILURE);
@@ -3488,7 +3489,7 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
     {
       /* a helper connection runs no statement of its own: it leaves its transaction empty and waits for the
        * stored procedures of the session it joined. The server gives a new session to a ticket it does not accept. */
-      if (db_get_session_id () != helper_session_id)
+      if (db_get_session_id () != csql_Helper_session_id)
 	{
 	  fprintf (stderr, "could not join the session of the helper ticket\n");
 	  csql_exit (EXIT_FAILURE);
@@ -3543,10 +3544,9 @@ csql_print_helper_ticket (void)
  *                             printed
  *   return: false if the ticket is malformed
  *   ticket(in):
- *   session_id(out): the session of the ticket
  */
 static bool
-csql_set_helper_session (const char *ticket, SESSION_ID * session_id)
+csql_set_helper_session (const char *ticket)
 {
   char key[SERVER_SESSION_KEY_SIZE], secret[SESSION_SECRET_SIZE];
   unsigned int id, byte;
@@ -3578,7 +3578,7 @@ csql_set_helper_session (const char *ticket, SESSION_ID * session_id)
   db_set_server_session_key (key);
   db_set_session_id ((SESSION_ID) id);
   db_set_session_secret (secret);
-  *session_id = (SESSION_ID) id;
+  csql_Helper_session_id = (SESSION_ID) id;
   return true;
 }
 
