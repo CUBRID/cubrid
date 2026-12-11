@@ -232,9 +232,17 @@ struct trace_json_t;
 	  ((t) == PT_TYPE_BIT)	    || \
 	  ((t) == PT_TYPE_ENUMERATION))
 
+#define PT_IS_LOBFILE_TYPE(t) \
+        ( ((t) == PT_TYPE_BFILE)  || \
+	  ((t) == PT_TYPE_CFILE))
+
 #define PT_IS_LOB_TYPE(t) \
         ( ((t) == PT_TYPE_BLOB)  || \
 	  ((t) == PT_TYPE_CLOB))
+
+#define PT_IS_LOB_FAMILY_TYPE(t) \
+        ( PT_IS_LOB_TYPE(t)      || \
+          PT_IS_LOBFILE_TYPE(t))
 
 #define PT_HAS_COLLATION(t) \
         ( ((t) == PT_TYPE_CHAR)     || \
@@ -1251,6 +1259,8 @@ enum pt_type_enum
 
   PT_TYPE_BIGINT,
 
+  PT_TYPE_BFILE,
+  PT_TYPE_CFILE,
   PT_TYPE_BLOB,
   PT_TYPE_CLOB,
   PT_TYPE_ELO,
@@ -1595,9 +1605,14 @@ typedef enum
   PT_OID_OF_DUPLICATE_KEY,
   PT_LIKE_LOWER_BOUND, PT_LIKE_UPPER_BOUND,
 
+  PT_BIT_TO_BFILE, PT_BFILE_FROM_FILE, PT_BFILE_LENGTH, PT_BFILE_TO_BIT,
+  PT_CHAR_TO_BFILE, PT_CHAR_TO_CFILE, PT_CFILE_FROM_FILE, PT_CFILE_LENGTH,
+  PT_CFILE_TO_CHAR,
+  PT_BLOB_TO_BFILE, PT_CLOB_TO_CFILE,
   PT_BIT_TO_BLOB, PT_BLOB_FROM_FILE, PT_BLOB_LENGTH, PT_BLOB_TO_BIT,
   PT_CHAR_TO_BLOB, PT_CHAR_TO_CLOB, PT_CLOB_FROM_FILE, PT_CLOB_LENGTH,
   PT_CLOB_TO_CHAR,
+  PT_BFILE_TO_BLOB, PT_CFILE_TO_CLOB,
   PT_TYPEOF,
   PT_FUNCTION_HOLDER,		/* special operator : wrapper for PT_FUNCTION node */
   PT_INDEX_CARDINALITY,
@@ -2586,6 +2601,7 @@ struct pt_expr_info
   short continued_case;		/* 0 - false, 1 - true */
   short location;		/* 0 : WHERE; n : join condition of n-th FROM */
   bool is_order_dependent;	/* true if expression is order dependent */
+  bool is_lob_direct_target;	/* a LOB source that is the direct value of an INSERT/UPDATE/MERGE column */
   PT_TYPE_ENUM recursive_type;	/* common type for recursive expression arguments (like PT_GREATEST, PT_LEAST,...) */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int pred_order;		/* for view-merge or predicate-push. pred is ordered by pred_order in qo_discover_edges */
@@ -4092,6 +4108,7 @@ struct parser_node
   {
     unsigned recompile:1;	/* the statement should be recompiled - used for plan cache */
     unsigned cannot_prepare:1;	/* the statement cannot be prepared - used for plan cache */
+    unsigned cannot_prepare_only_internal_lob_file:1;	/* file source is the only prepare blocker */
     unsigned partition_pruned:1;	/* partition pruning takes place */
     unsigned si_datetime:1;	/* get server info; SYS_DATETIME */
     unsigned si_tran_id:1;	/* get server info; LOCAL_TRANSACTION_ID */

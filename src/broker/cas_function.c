@@ -2357,11 +2357,11 @@ fn_get_generated_keys (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_bu
 }
 
 FN_RETURN
-fn_lob_new (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+fn_lobfile_new (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
-  int lob_type, err_code;
+  int lobfile_type, err_code;
   int elapsed_sec = 0, elapsed_msec = 0;
-  struct timeval lob_new_begin, lob_new_end;
+  struct timeval lobfile_new_begin, lobfile_new_end;
 
   if (argc != 1)
     {
@@ -2374,8 +2374,8 @@ fn_lob_new (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_IN
       return FN_KEEP_CONN;
     }
 
-  net_arg_get_int (&lob_type, argv[0]);
-  if (lob_type != CCI_U_TYPE_BLOB && lob_type != CCI_U_TYPE_CLOB)
+  net_arg_get_int (&lobfile_type, argv[0]);
+  if (lobfile_type != CCI_U_TYPE_BFILE && lobfile_type != CCI_U_TYPE_CFILE)
     {
 #if defined(CAS_FOR_DBMS)
       ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
@@ -2386,29 +2386,29 @@ fn_lob_new (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_IN
       return FN_KEEP_CONN;
     }
 
-  cas_log_write (0, false, "lob_new lob_type=%d", lob_type);
-  gettimeofday (&lob_new_begin, NULL);
+  cas_log_write (0, false, "lobfile_new lobfile_type=%d", lobfile_type);
+  gettimeofday (&lobfile_new_begin, NULL);
 
-  err_code = ux_lob_new (lob_type, net_buf);
+  err_code = ux_lobfile_new (lobfile_type, net_buf);
 
-  gettimeofday (&lob_new_end, NULL);
-  ut_timeval_diff (&lob_new_begin, &lob_new_end, &elapsed_sec, &elapsed_msec);
+  gettimeofday (&lobfile_new_end, NULL);
+  ut_timeval_diff (&lobfile_new_begin, &lobfile_new_end, &elapsed_sec, &elapsed_msec);
 
-  cas_log_write (0, false, "lob_new %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
+  cas_log_write (0, false, "lobfile_new %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
 		 elapsed_sec, elapsed_msec, get_error_log_eids (err_info.err_number));
 
   return FN_KEEP_CONN;
 }
 
 FN_RETURN
-fn_lob_write (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+fn_lobfile_write (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
-  DB_VALUE lob_dbval;
+  DB_VALUE lobfile_dbval;
   INT64 offset;
   char *data_buf = NULL;
   int err_code, data_length = 0;
   int elapsed_sec = 0, elapsed_msec = 0;
-  struct timeval lob_new_begin, lob_new_end;
+  struct timeval lobfile_new_begin, lobfile_new_end;
   DB_ELO *elo_debug;
 
   if (argc != 3)
@@ -2422,34 +2422,35 @@ fn_lob_write (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_
       return FN_KEEP_CONN;
     }
 
-  net_arg_get_lob_value (&lob_dbval, argv[0]);
+  net_arg_get_lobfile_value (&lobfile_dbval, argv[0]);
   net_arg_get_bigint (&offset, argv[1]);
   net_arg_get_str (&data_buf, &data_length, argv[2]);
 
-  elo_debug = db_get_elo (&lob_dbval);
-  cas_log_write (0, false, "lob_write lob_type=%d offset=%lld, length=%d", elo_debug->type, offset, data_length);
-  gettimeofday (&lob_new_begin, NULL);
+  elo_debug = db_get_elo (&lobfile_dbval);
+  cas_log_write (0, false, "lobfile_write lobfile_type=%d offset=%lld, length=%d", elo_debug->type, offset,
+		 data_length);
+  gettimeofday (&lobfile_new_begin, NULL);
 
-  err_code = ux_lob_write (&lob_dbval, offset, data_length, data_buf, net_buf);
+  err_code = ux_lobfile_write (&lobfile_dbval, offset, data_length, data_buf, net_buf);
 
-  gettimeofday (&lob_new_end, NULL);
-  ut_timeval_diff (&lob_new_begin, &lob_new_end, &elapsed_sec, &elapsed_msec);
+  gettimeofday (&lobfile_new_end, NULL);
+  ut_timeval_diff (&lobfile_new_begin, &lobfile_new_end, &elapsed_sec, &elapsed_msec);
 
-  cas_log_write (0, false, "lob_write %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
+  cas_log_write (0, false, "lobfile_write %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
 		 elapsed_sec, elapsed_msec, get_error_log_eids (err_info.err_number));
 
-  db_value_clear (&lob_dbval);
+  db_value_clear (&lobfile_dbval);
   return FN_KEEP_CONN;
 }
 
 FN_RETURN
-fn_lob_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+fn_lobfile_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
-  DB_VALUE lob_dbval;
+  DB_VALUE lobfile_dbval;
   INT64 offset;
   int err_code, data_length = 0;
   int elapsed_sec = 0, elapsed_msec = 0;
-  struct timeval lob_new_begin, lob_new_end;
+  struct timeval lobfile_new_begin, lobfile_new_end;
   DB_ELO *elo_debug;
 
   if (argc != 3)
@@ -2463,25 +2464,109 @@ fn_lob_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_I
       return FN_KEEP_CONN;
     }
 
-  net_arg_get_lob_value (&lob_dbval, argv[0]);
+  net_arg_get_lobfile_value (&lobfile_dbval, argv[0]);
   net_arg_get_bigint (&offset, argv[1]);
   net_arg_get_int (&data_length, argv[2]);
 
-  elo_debug = db_get_elo (&lob_dbval);
-  cas_log_write (0, false, "lob_read lob_type=%d offset=%lld, length=%d", elo_debug->type, offset, data_length);
-  gettimeofday (&lob_new_begin, NULL);
+  elo_debug = db_get_elo (&lobfile_dbval);
+  cas_log_write (0, false, "lobfile_read lobfile_type=%d offset=%lld, length=%d", elo_debug->type, offset, data_length);
+  gettimeofday (&lobfile_new_begin, NULL);
 
-  err_code = ux_lob_read (&lob_dbval, offset, data_length, net_buf);
+  err_code = ux_lobfile_read (&lobfile_dbval, offset, data_length, net_buf);
 
-  gettimeofday (&lob_new_end, NULL);
-  ut_timeval_diff (&lob_new_begin, &lob_new_end, &elapsed_sec, &elapsed_msec);
+  gettimeofday (&lobfile_new_end, NULL);
+  ut_timeval_diff (&lobfile_new_begin, &lobfile_new_end, &elapsed_sec, &elapsed_msec);
 
-  cas_log_write (0, false, "lob_read %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
+  cas_log_write (0, false, "lobfile_read %s%d time %d.%03d%s", err_code < 0 ? "error:" : "", err_info.err_number,
 		 elapsed_sec, elapsed_msec, get_error_log_eids (err_info.err_number));
 
-  db_value_clear (&lob_dbval);
+  db_value_clear (&lobfile_dbval);
   return FN_KEEP_CONN;
 }
+
+/* UPLOAD_RELEASE: token [, token ...], uploads the driver discarded before an execute bound them */
+FN_RETURN
+fn_stream_upload_release (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  DB_BIGINT token = 0;
+  int i, size;
+
+  if (argc < 1 || argc > CAS_STREAM_UPLOAD_RELEASE_MAX)
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
+  for (i = 0; i < argc; i++)
+    {
+      NET_ARG_GET_SIZE (size, argv[i]);
+      if (size != NET_SIZE_BIGINT)
+	{
+	  ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+	  NET_BUF_ERR_SET (net_buf);
+	  return FN_KEEP_CONN;
+	}
+    }
+
+  for (i = 0; i < argc; i++)
+    {
+      net_arg_get_bigint (&token, argv[i]);
+      hm_internal_lob_upload_release ((INT64) token);
+    }
+  net_buf_cp_int (net_buf, 0, NULL);
+
+  return FN_KEEP_CONN;
+}
+
+/* UPLOAD_HOLD: srv_h_id, token [, token ...], uploads a statement binds before it executes */
+FN_RETURN
+fn_stream_upload_hold (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  INT64 tokens[CAS_STREAM_UPLOAD_RELEASE_MAX];
+  T_SRV_HANDLE *srv_handle;
+  DB_BIGINT token = 0;
+  int srv_h_id = 0, i, size;
+
+  if (argc < 2 || argc - 1 > CAS_STREAM_UPLOAD_RELEASE_MAX)
+    {
+      ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
+  for (i = 0; i < argc; i++)
+    {
+      NET_ARG_GET_SIZE (size, argv[i]);
+      if (size != (i == 0 ? NET_SIZE_INT : NET_SIZE_BIGINT))
+	{
+	  ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+	  NET_BUF_ERR_SET (net_buf);
+	  return FN_KEEP_CONN;
+	}
+    }
+
+  net_arg_get_int (&srv_h_id, argv[0]);
+  srv_handle = hm_find_srv_handle (srv_h_id);
+  if (srv_handle == NULL)
+    {
+      ERROR_INFO_SET (CAS_ER_SRV_HANDLE, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
+  for (i = 1; i < argc; i++)
+    {
+      net_arg_get_bigint (&token, argv[i]);
+      tokens[i - 1] = (INT64) token;
+    }
+  if (hm_srv_handle_hold_internal_lob_uploads (srv_handle, tokens, argc - 1) < 0)
+    {
+      NET_BUF_ERR_SET (net_buf);
+      return FN_KEEP_CONN;
+    }
+  net_buf_cp_int (net_buf, 0, NULL);
+
+  return FN_KEEP_CONN;
+}
+
 
 
 void

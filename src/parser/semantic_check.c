@@ -303,6 +303,156 @@ static int pt_check_range_partition_strict_increasing (PARSER_CONTEXT * parser, 
 						       PT_NODE * part_next, PT_NODE * column_dt);
 static int pt_coerce_partition_value_with_data_type (PARSER_CONTEXT * parser, PT_NODE * value, PT_NODE * data_type);
 static int pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * param);
+static bool pt_is_direct_internal_lob_dml_source (PARSER_CONTEXT * parser, PT_TYPE_ENUM target_type,
+						  const PT_NODE * source);
+
+/*
+ * pt_is_internal_lob_literal_source () - Is arg a literal, optionally under CAST?
+ *
+ * Note:
+ *   pt_fold_internal_lob_direct_source_values () evaluates a direct source once at prepare time. Anything but a
+ *   literal (host variable, NEXT_VALUE, SYS_DATETIME, ...) can change per execution and must take the ordinary path.
+ */
+static bool
+pt_is_internal_lob_literal_source (const PT_NODE * arg)
+{
+  while (arg != NULL && arg->node_type == PT_EXPR && arg->info.expr.op == PT_CAST)
+    {
+      arg = arg->info.expr.arg1;
+    }
+
+  return arg != NULL && arg->node_type == PT_VALUE;
+}
+
+static bool
+pt_is_direct_internal_lob_dml_source (PARSER_CONTEXT * parser, PT_TYPE_ENUM target_type, const PT_NODE * source)
+{
+  PT_NODE *arg1;
+
+  if (source == NULL || source->node_type != PT_EXPR)
+    {
+      return false;
+    }
+
+  arg1 = (PT_NODE *) source->info.expr.arg1;
+
+  if (target_type == PT_TYPE_CLOB)
+    {
+      if (source->info.expr.op == PT_CLOB_FROM_FILE)
+	{
+	  return pt_is_internal_lob_literal_source (arg1);
+	}
+      if (source->info.expr.op == PT_CFILE_TO_CLOB)
+	{
+	  /* a *_FROM_FILE argument with a literal path can be folded at prepare time */
+	  return pt_is_internal_lob_literal_source (arg1)
+	    || (pt_is_internal_lob_file_source_expr (arg1) && pt_is_internal_lob_literal_source (arg1->info.expr.arg1));
+	}
+      return source->info.expr.op == PT_CHAR_TO_CLOB && pt_is_internal_lob_literal_source (arg1);
+    }
+
+  if (target_type == PT_TYPE_BLOB)
+    {
+      if (source->info.expr.op == PT_BLOB_FROM_FILE)
+	{
+	  return pt_is_internal_lob_literal_source (arg1);
+	}
+      if (source->info.expr.op == PT_BFILE_TO_BLOB)
+	{
+	  return pt_is_internal_lob_literal_source (arg1)
+	    || (pt_is_internal_lob_file_source_expr (arg1) && pt_is_internal_lob_literal_source (arg1->info.expr.arg1));
+	}
+      return (source->info.expr.op == PT_BIT_TO_BLOB || source->info.expr.op == PT_CHAR_TO_BLOB)
+	&& pt_is_internal_lob_literal_source (arg1);
+    }
+
+  return false;
+}
+
+/*
+ * pt_mark_direct_internal_lob_source () - Flag source when it is the direct streaming value of a target_type column.
+ */
+static void
+pt_mark_direct_internal_lob_source (PARSER_CONTEXT * parser, PT_TYPE_ENUM target_type, PT_NODE * source)
+{
+  if (PT_IS_LOB_TYPE (target_type) && pt_is_direct_internal_lob_dml_source (parser, target_type, source))
+    {
+      source->info.expr.is_lob_direct_target = true;
+    }
+}
+
+/*
+ * pt_mark_direct_internal_lob_values () - pt_mark_direct_internal_lob_source () for each column of a VALUES list.
+ */
+static void
+pt_mark_direct_internal_lob_values (PARSER_CONTEXT * parser, PT_NODE * attr_list, PT_NODE * values)
+{
+  for (; attr_list != NULL && values != NULL; attr_list = attr_list->next, values = values->next)
+    {
+      pt_mark_direct_internal_lob_source (parser, attr_list->type_enum, values);
+    }
+}
+
+typedef struct internal_lob_prepare_check INTERNAL_LOB_PREPARE_CHECK;
+struct internal_lob_prepare_check
+{
+  int direct_source_depth;
+  bool saw_file_source;
+  bool saw_uncovered_file_source;
+};
+
+static PT_NODE *
+pt_check_internal_lob_prepare_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  INTERNAL_LOB_PREPARE_CHECK *check = (INTERNAL_LOB_PREPARE_CHECK *) arg;
+
+  *continue_walk = PT_CONTINUE_WALK;
+  if (pt_is_internal_lob_direct_source_expr (node))
+    {
+      check->direct_source_depth++;
+    }
+
+  if (pt_is_internal_lob_file_source_expr (node))
+    {
+      check->saw_file_source = true;
+      if (check->direct_source_depth == 0)
+	{
+	  check->saw_uncovered_file_source = true;
+	}
+    }
+  return node;
+}
+
+static PT_NODE *
+pt_check_internal_lob_prepare_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  INTERNAL_LOB_PREPARE_CHECK *check = (INTERNAL_LOB_PREPARE_CHECK *) arg;
+
+  if (pt_is_internal_lob_direct_source_expr (node))
+    {
+      check->direct_source_depth--;
+    }
+  return node;
+}
+
+static void
+pt_allow_direct_internal_lob_file_dml_prepare (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  INTERNAL_LOB_PREPARE_CHECK check = { 0, false, false };
+
+  if (statement == NULL || !statement->flag.cannot_prepare_only_internal_lob_file)
+    {
+      return;
+    }
+
+  (void) parser_walk_tree (parser, statement, pt_check_internal_lob_prepare_pre, &check,
+			   pt_check_internal_lob_prepare_post, &check);
+  if (check.saw_file_source && !check.saw_uncovered_file_source)
+    {
+      statement->flag.cannot_prepare = 0;
+      statement->flag.cannot_prepare_only_internal_lob_file = 0;
+    }
+}
 
 /*
  * pt_null_takes_info_of () - can an untyped NULL in a set operation or VALUES column take this domain as it is
@@ -329,7 +479,7 @@ pt_null_takes_info_of (const SEMAN_COMPATIBLE_INFO * cinfo)
     }
 
   return ((PT_IS_NUMERIC_TYPE (type) && type != PT_TYPE_LOGICAL) || PT_IS_DATE_TIME_TYPE (type)
-	  || type == PT_TYPE_JSON || type == PT_TYPE_BLOB || type == PT_TYPE_CLOB);
+	  || type == PT_TYPE_JSON || PT_IS_LOBFILE_TYPE (type));
 }
 
 /* pt_combine_compatible_info () - combine two cinfo into cinfo1
@@ -1226,6 +1376,8 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_DATE:
 	  /* allow numeric to TIME and TIMESTAMP conversions */
 	case PT_TYPE_DATETIME:
@@ -1234,8 +1386,8 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1255,12 +1407,14 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_TIME:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1280,12 +1434,14 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_DATE:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1315,11 +1471,13 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1340,11 +1498,13 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
@@ -1394,9 +1554,44 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
 	case PT_TYPE_CLOB:
+	case PT_TYPE_CFILE:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
 	  break;
 	default:
+	  break;
+	}
+      break;
+    case PT_TYPE_BLOB:
+      switch (cast_type)
+	{
+	case PT_TYPE_BIT:
+	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_ENUMERATION:
+	  break;
+	case PT_TYPE_CLOB:
+	case PT_TYPE_CFILE:
+	  cast_is_valid = PT_CAST_UNSUPPORTED;
+	  break;
+	default:
+	  cast_is_valid = PT_CAST_INVALID;
+	  break;
+	}
+      break;
+    case PT_TYPE_CLOB:
+      switch (cast_type)
+	{
+	case PT_TYPE_CHAR:
+	case PT_TYPE_VARCHAR:
+	case PT_TYPE_CLOB:
+	case PT_TYPE_ENUMERATION:
+	  break;
+	case PT_TYPE_BLOB:
+	case PT_TYPE_BFILE:
+	  cast_is_valid = PT_CAST_UNSUPPORTED;
+	  break;
+	default:
+	  cast_is_valid = PT_CAST_INVALID;
 	  break;
 	}
       break;
@@ -1421,6 +1616,7 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_NUMERIC:
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
 	case PT_TYPE_DATE:
 	case PT_TYPE_TIME:
 	case PT_TYPE_TIMESTAMP:
@@ -1429,11 +1625,12 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_DATETIME:
 	case PT_TYPE_DATETIMETZ:
 	case PT_TYPE_DATETIMELTZ:
-	case PT_TYPE_BLOB:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_BFILE:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
+	case PT_TYPE_CLOB:
 	case PT_TYPE_CHAR:
 	case PT_TYPE_VARCHAR:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
@@ -1442,15 +1639,15 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	  break;
 	}
       break;
-    case PT_TYPE_BLOB:
+    case PT_TYPE_BFILE:
       switch (cast_type)
 	{
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
-	case PT_TYPE_BLOB:
+	case PT_TYPE_BFILE:
 	case PT_TYPE_ENUMERATION:
 	  break;
-	case PT_TYPE_CLOB:
+	case PT_TYPE_CFILE:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
 	  break;
 	default:
@@ -1458,15 +1655,15 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	  break;
 	}
       break;
-    case PT_TYPE_CLOB:
+    case PT_TYPE_CFILE:
       switch (cast_type)
 	{
 	case PT_TYPE_CHAR:
 	case PT_TYPE_VARCHAR:
-	case PT_TYPE_CLOB:
+	case PT_TYPE_CFILE:
 	case PT_TYPE_ENUMERATION:
 	  break;
-	case PT_TYPE_BLOB:
+	case PT_TYPE_BFILE:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
 	  break;
 	default:
@@ -2890,6 +3087,43 @@ pt_check_union_compatibility (PARSER_CONTEXT * parser, PT_NODE * node)
     {
       return NULL;
     }
+
+  /* CBRD-26782: LOB family (BFILE / CFILE / BLOB / CLOB) columns are not
+   * allowed in UNION / INTERSECT / DIFFERENCE select lists. Only the visible
+   * select-list columns participate in the set operation (arity/compat below
+   * use EXCLUDE_HIDDEN_COLUMNS), so skip system-added hidden columns here.
+   * UNION ALL compares no values, so it carries a CLOB/BLOB as develop's LOB. */
+  {
+    PT_NODE *lob_iter;
+    bool is_union_all = (node->node_type == PT_UNION && node->info.query.all_distinct == PT_ALL);
+
+    for (lob_iter = attrs1; lob_iter != NULL; lob_iter = lob_iter->next)
+      {
+	if (lob_iter->flag.is_hidden_column)
+	  {
+	    continue;
+	  }
+	if (PT_IS_LOBFILE_TYPE (lob_iter->type_enum) || (!is_union_all && PT_IS_LOB_TYPE (lob_iter->type_enum)))
+	  {
+	    PT_ERRORmf2 (parser, lob_iter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
+			 pt_short_print (parser, lob_iter), pt_show_type_enum (lob_iter->type_enum));
+	    return NULL;
+	  }
+      }
+    for (lob_iter = attrs2; lob_iter != NULL; lob_iter = lob_iter->next)
+      {
+	if (lob_iter->flag.is_hidden_column)
+	  {
+	    continue;
+	  }
+	if (PT_IS_LOBFILE_TYPE (lob_iter->type_enum) || (!is_union_all && PT_IS_LOB_TYPE (lob_iter->type_enum)))
+	  {
+	    PT_ERRORmf2 (parser, lob_iter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
+			 pt_short_print (parser, lob_iter), pt_show_type_enum (lob_iter->type_enum));
+	    return NULL;
+	  }
+      }
+  }
 
   cnt1 = pt_length_of_select_list (attrs1, EXCLUDE_HIDDEN_COLUMNS);
   cnt2 = pt_length_of_select_list (attrs2, EXCLUDE_HIDDEN_COLUMNS);
@@ -5857,6 +6091,15 @@ pt_find_partition_column_count (PT_NODE * expr, PT_NODE ** name_node)
     case PT_EXP:
     case PT_SQRT:
     case PT_TRUNC:
+    case PT_BIT_TO_BFILE:
+    case PT_BFILE_FROM_FILE:
+    case PT_BFILE_LENGTH:
+    case PT_BFILE_TO_BIT:
+    case PT_CHAR_TO_BFILE:
+    case PT_CHAR_TO_CFILE:
+    case PT_CFILE_FROM_FILE:
+    case PT_CFILE_LENGTH:
+    case PT_CFILE_TO_CHAR:
     case PT_BIT_TO_BLOB:
     case PT_BLOB_FROM_FILE:
     case PT_BLOB_LENGTH:
@@ -5866,6 +6109,10 @@ pt_find_partition_column_count (PT_NODE * expr, PT_NODE ** name_node)
     case PT_CLOB_FROM_FILE:
     case PT_CLOB_LENGTH:
     case PT_CLOB_TO_CHAR:
+    case PT_BFILE_TO_BLOB:
+    case PT_BLOB_TO_BFILE:
+    case PT_CFILE_TO_CLOB:
+    case PT_CLOB_TO_CFILE:
     case PT_TYPEOF:
     case PT_INET_ATON:
     case PT_INET_NTOA:
@@ -11727,6 +11974,24 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	      break;
 	    }
 	}
+
+      /* Flag streaming LOB source nodes that are the direct value for an internal LOB column before
+       * pt_semantic_type () runs constant folding.  Only these direct INSERT values may produce streaming markers. */
+      if (node != NULL && node->info.insert.value_clauses != NULL)
+	{
+	  PT_NODE *value_clause;
+
+	  for (value_clause = node->info.insert.value_clauses; value_clause != NULL; value_clause = value_clause->next)
+	    {
+	      if (value_clause->info.node_list.list_type == PT_IS_VALUE)
+		{
+		  pt_mark_direct_internal_lob_values (parser, node->info.insert.attr_list,
+						      value_clause->info.node_list.list);
+		}
+	    }
+	}
+      pt_allow_direct_internal_lob_file_dml_prepare (parser, node);
+
       /* semantic check value clause for SELECT and INSERT subclauses */
       if (node)
 	{
@@ -11937,6 +12202,25 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
       pt_check_into_clause (parser, node);
 
+      /* CBRD-26782: SELECT DISTINCT on LOB family column is not allowed. */
+      if (node->info.query.all_distinct == PT_DISTINCT)
+	{
+	  PT_NODE *sel_col;
+	  for (sel_col = node->info.query.q.select.list; sel_col != NULL; sel_col = sel_col->next)
+	    {
+	      if (sel_col->flag.is_hidden_column)
+		{
+		  continue;
+		}
+	      if (PT_IS_LOB_FAMILY_TYPE (sel_col->type_enum))
+		{
+		  PT_ERRORmf2 (parser, sel_col, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_1,
+			       "DISTINCT", pt_show_type_enum (sel_col->type_enum));
+		  break;
+		}
+	    }
+	}
+
       pt_check_semi_anti_join (parser, node);
 
       if (node->info.query.q.select.with_increment)
@@ -12102,6 +12386,23 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
        * might have to perform some coercions on the replaced names. */
       node = pt_replace_names_in_update_values (parser, node);
 
+      /* Flag streaming LOB source nodes that are the direct RHS of an assignment to an internal LOB column
+       * before pt_semantic_type () runs constant folding. */
+      if (node != NULL)
+	{
+	  PT_NODE *upd_assign;
+
+	  for (upd_assign = node->info.update.assignment; upd_assign != NULL; upd_assign = upd_assign->next)
+	    {
+	      if (PT_IS_ASSIGN_NODE (upd_assign) && upd_assign->info.expr.arg1 != NULL)
+		{
+		  pt_mark_direct_internal_lob_source (parser, upd_assign->info.expr.arg1->type_enum,
+						      upd_assign->info.expr.arg2);
+		}
+	    }
+	}
+      pt_allow_direct_internal_lob_file_dml_prepare (parser, node);
+
       node = pt_semantic_type (parser, node, info);
 
       if (node != NULL && node->info.update.order_by != NULL)
@@ -12263,6 +12564,7 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	      PT_ERRORm (parser, t_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_MERGE_CANT_AFFECT_SOURCE_TABLE);
 	      break;
 	    }
+	  pt_mark_direct_internal_lob_source (parser, t_node->type_enum, ea.rhs);
 	}
       if (pt_has_error (parser))
 	{
@@ -12294,7 +12596,16 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	    {
 	      break;
 	    }
+
+	  /* Flag direct Internal LOB sources in the MERGE INSERT clause before pt_semantic_type () can fold them. */
+	  if (node->info.merge.insert.value_clauses != NULL
+	      && node->info.merge.insert.value_clauses->info.node_list.list_type == PT_IS_VALUE)
+	    {
+	      pt_mark_direct_internal_lob_values (parser, node->info.merge.insert.attr_list,
+						  node->info.merge.insert.value_clauses->info.node_list.list);
+	    }
 	}
+      pt_allow_direct_internal_lob_file_dml_prepare (parser, node);
 
       node = pt_semantic_type (parser, node, info);
 
@@ -14656,6 +14967,39 @@ pt_assignment_compatible (PARSER_CONTEXT * parser, PT_NODE * lhs, PT_NODE * rhs)
 	  (void) pt_get_collation_info (lhs, &(sci.coll_infer));
 	}
 
+      if (lhs->type_enum == PT_TYPE_CLOB && rhs->type_enum != PT_TYPE_NULL)
+	{
+	  /* Allow only character string family: CHAR/VARCHAR/NCHAR/VARNCHAR/CLOB */
+	  if (PT_IS_CHAR_STRING_TYPE (rhs->type_enum))
+	    {
+	      /* If already CLOB, keep it. Otherwise wrap with CAST to CLOB. */
+	      if (rhs->type_enum != PT_TYPE_CLOB)
+		{
+		  PT_NODE *cast_dt = lhs->data_type;	/* usually NULL */
+		  rhs = pt_wrap_with_cast_op (parser, rhs, PT_TYPE_CLOB, 0, 0, cast_dt);
+		}
+	      return rhs;
+	    }
+	  /* Not compatible with CLOB */
+	  return NULL;
+	}
+
+      if (lhs->type_enum == PT_TYPE_BLOB && rhs->type_enum != PT_TYPE_NULL)
+	{
+	  /* Allow only binary family: BIT/VARBIT/BLOB */
+	  if (rhs->type_enum == PT_TYPE_BIT || rhs->type_enum == PT_TYPE_VARBIT || rhs->type_enum == PT_TYPE_BLOB)
+	    {
+	      if (rhs->type_enum != PT_TYPE_BLOB)
+		{
+		  PT_NODE *cast_dt = lhs->data_type;	/* usually NULL */
+		  rhs = pt_wrap_with_cast_op (parser, rhs, PT_TYPE_BLOB, 0, 0, cast_dt);
+		}
+	      return rhs;
+	    }
+	  /* Not compatible with BLOB */
+	  return NULL;
+	}
+
       if (pt_is_compatible_without_cast (parser, &sci, rhs, &is_cast_allowed))
 	{
 	  return rhs;
@@ -16454,6 +16798,16 @@ pt_check_group_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	    {
 	      continue;
 	    }
+
+	  /* CBRD-26782: GROUP BY on LOB family (BFILE / CFILE / BLOB / CLOB) is not allowed.
+	   * Mirror the top-level ORDER BY gate at semantic_check.c:15729. */
+	  if (PT_IS_LOB_FAMILY_TYPE (r->type_enum))
+	    {
+	      PT_ERRORmf (parser, r, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NO_GROUPBY_ALLOWED,
+			  pt_short_print (parser, r));
+	      continue;
+	    }
+
 	  /*
 	   * If a position is specified on group by clause,
 	   * we should check its range.
@@ -16495,6 +16849,17 @@ pt_check_group_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	    {
 	      t_node->info.sort_spec.expr = parser_copy_tree (parser, referred_node);
 	      parser_free_node (parser, r);
+
+	      /* CBRD-26782: a positional group key (e.g. GROUP BY 1) is resolved
+	       * to a select-list column only here, after the type_enum check
+	       * above. Re-check the resolved column so an ordinal cannot bypass
+	       * the LOB family (BFILE / CFILE / BLOB / CLOB) gate. */
+	      if (PT_IS_LOB_FAMILY_TYPE (referred_node->type_enum))
+		{
+		  PT_ERRORmf (parser, t_node->info.sort_spec.expr, MSGCAT_SET_PARSER_SEMANTIC,
+			      MSGCAT_SEMANTIC_NO_GROUPBY_ALLOWED, pt_short_print (parser, t_node->info.sort_spec.expr));
+		  continue;
+		}
 	    }
 	}
 
@@ -17713,7 +18078,7 @@ pt_check_group_concat_order_by (PARSER_CONTEXT * parser, PT_NODE * func)
 	  continue;
 	}
 
-      if (PT_IS_LOB_TYPE (r->type_enum))
+      if (PT_IS_LOB_FAMILY_TYPE (r->type_enum))
 	{
 	  PT_ERRORmf (parser, r, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NO_ORDERBY_ALLOWED,
 		      pt_short_print (parser, r));
@@ -17937,7 +18302,7 @@ pt_check_cume_dist_percent_rank_order_by (PARSER_CONTEXT * parser, PT_NODE * fun
       /* check order by */
       order_expr = order->info.sort_spec.expr;
       if (order->node_type != PT_SORT_SPEC || (order_expr->node_type != PT_NAME && order_expr->node_type != PT_VALUE)
-	  || PT_IS_LOB_TYPE (order_expr->type_enum))
+	  || PT_IS_LOB_FAMILY_TYPE (order_expr->type_enum))
 	{
 	  PT_ERRORmf (parser, func, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INVALID_FUNCTION_ORDERBY, func_name);
 	  goto error_exit;
@@ -18957,6 +19322,10 @@ pt_check_filter_index_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *a
 	case PT_DEFAULTF:
 	case PT_LIKE_LOWER_BOUND:
 	case PT_LIKE_UPPER_BOUND:
+	case PT_BFILE_LENGTH:
+	case PT_BFILE_TO_BIT:
+	case PT_CFILE_LENGTH:
+	case PT_CFILE_TO_CHAR:
 	case PT_BLOB_LENGTH:
 	case PT_BLOB_TO_BIT:
 	case PT_CLOB_LENGTH:
@@ -19293,6 +19662,7 @@ pt_check_odku_assignments (PARSER_CONTEXT * parser, PT_NODE * insert)
 	  PT_INTERNAL_ERROR (parser, "semantic");
 	  return NULL;
 	}
+      pt_mark_direct_internal_lob_source (parser, lhs->type_enum, assignment->info.expr.arg2);
       if (lhs->info.name.spec_id != spec->info.spec.id)
 	{
 	  PT_ERRORm (parser, lhs, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_ILLEGAL_LHS);

@@ -57,6 +57,8 @@
 #include "network_interface_cl.h"
 #include "execute_statement.h"
 #include "dbtype.h"
+#include "internal_lob_marker.h"
+#include "internal_lob_stream_kind.h"
 
 /*
  * OBJ_MAX_ARGS
@@ -660,6 +662,29 @@ assign_set_value (MOP op, SM_ATTRIBUTE * att, char *mem, SETREF * setref)
  *    This is called by obj_set and by the template assignment function.
  */
 
+/*
+ * obj_is_unresolved_internal_lob_transport () - Does the value still carry an Internal LOB transport envelope?
+ *    return: true if the payload has not been resolved into storage yet
+ *    value(in): value about to be assigned to an attribute
+ *
+ * Note: only the server heap path resolves an envelope into storage; a LOCATOR marker is already resolved, and an
+ *       upload is staged in the session, so the record carries it as a locator is carried.
+ */
+static bool
+obj_is_unresolved_internal_lob_transport (const DB_VALUE * value)
+{
+  int marker = db_value_get_internal_lob_marker (value);
+
+#if defined (SA_MODE)
+  /* the heap path of this process reads a file source itself */
+  if (marker == DB_VALUE_INTERNAL_LOB_MARKER_FILE_SOURCE || marker == DB_VALUE_INTERNAL_LOB_MARKER_PENDING)
+    {
+      return false;
+    }
+#endif /* SA_MODE */
+  return marker != DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD && internal_lob_marker_is_unresolved_transport (marker);
+}
+
 int
 obj_assign_value (MOP op, SM_ATTRIBUTE * att, char *mem, DB_VALUE * value)
 {
@@ -671,6 +696,18 @@ obj_assign_value (MOP op, SM_ATTRIBUTE * att, char *mem, DB_VALUE * value)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  /* The client object path serializes the memory representation, which no longer carries the transport marker, so an
+   * unresolved envelope would be stored as if it were the user payload.  Refuse instead of losing the LOB.  */
+  if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (att->domain)) && obj_is_unresolved_internal_lob_transport (value))
+    {
+      char detail[SM_MAX_IDENTIFIER_LENGTH + 128];
+
+      snprintf (detail, sizeof (detail),
+		"LOB payload for attribute \"%s\" cannot be written through the client object path;"
+		" a trigger, a view, or object-level DML forces that path", att->header.name);
+      return stream_session_set_error (detail);
     }
 
   if (DB_IS_NULL (value))

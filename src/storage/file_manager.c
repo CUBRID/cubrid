@@ -1462,6 +1462,7 @@ file_header_dump_descriptor (THREAD_ENTRY * thread_p, const FILE_HEADER * fhead,
   switch (fhead->type)
     {
     case FILE_OOS:
+    case FILE_INTERNAL_LOB:
       file_print_name_of_class (thread_p, fp, &fhead->descriptor.heap_oos.class_oid);
       fprintf (fp, ", OOS for HFID: %10d|%5d|%10d\n", HFID_AS_ARGS (&fhead->descriptor.heap_oos.hfid));
       break;
@@ -3094,6 +3095,8 @@ file_type_to_string (FILE_TYPE fstruct_type)
       return "TEMPORARILY";
     case FILE_OOS:
       return "OOS";
+    case FILE_INTERNAL_LOB:
+      return "LOB";
     case FILE_UNKNOWN_TYPE:
       return "UNKNOWN";
     case FILE_HEAP_REUSE_SLOTS:
@@ -3479,7 +3482,8 @@ file_create (THREAD_ENTRY * thread_p, FILE_TYPE file_type,
 
   /* decide on what page to use as file header page (which is going to decide the VFID also). */
 #if defined (SERVER_MODE)
-  if (file_type == FILE_BTREE || file_type == FILE_HEAP || file_type == FILE_HEAP_REUSE_SLOTS || file_type == FILE_OOS)
+  if (file_type == FILE_BTREE || file_type == FILE_HEAP || file_type == FILE_HEAP_REUSE_SLOTS || file_type == FILE_OOS
+      || file_type == FILE_INTERNAL_LOB)
     {
       /* we need to consider dropped files in vacuum's list. If we create a file with a duplicate VFID, we can run
        * into problems. */
@@ -4175,7 +4179,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 
   assert (is_temp == FILE_IS_TEMPORARY (fhead));
   assert (FILE_IS_TEMPORARY (fhead) || log_check_system_op_is_started (thread_p));
-  is_oos = !FILE_IS_TEMPORARY (fhead) && fhead->type == FILE_OOS;
+  is_oos = !FILE_IS_TEMPORARY (fhead) && (fhead->type == FILE_OOS || fhead->type == FILE_INTERNAL_LOB);
 
   error_code = file_table_collect_all_vsids (thread_p, page_fhead, &vsid_collector);
   if (error_code != NO_ERROR)
@@ -11302,8 +11306,9 @@ file_tracker_get_and_protect (THREAD_ENTRY * thread_p, FILE_TYPE desired_type, F
 	}
       break;
     case FILE_OOS:
+    case FILE_INTERNAL_LOB:
       /* iterating OOS files is supported now that FILE_OOS descriptors store their owner class. accept only an exact
-       * type match, same as the default case below. */
+       * type match, same as the default case below. FILE_INTERNAL_LOB stores the same owner descriptor. */
       /* FALLTHRU */
     default:
       /* accept the exact file type */
@@ -11334,6 +11339,7 @@ file_tracker_get_and_protect (THREAD_ENTRY * thread_p, FILE_TYPE desired_type, F
     case FILE_MULTIPAGE_OBJECT_HEAP:
     case FILE_BTREE_OVERFLOW_KEY:
     case FILE_OOS:
+    case FILE_INTERNAL_LOB:
       /* we need to protect with lock. fall through */
       break;
     default:
@@ -11361,6 +11367,7 @@ file_tracker_get_and_protect (THREAD_ENTRY * thread_p, FILE_TYPE desired_type, F
       *class_oid = fhead->descriptor.btree.class_oid;
       break;
     case FILE_OOS:
+    case FILE_INTERNAL_LOB:
       *class_oid = fhead->descriptor.heap_oos.class_oid;
       break;
     case FILE_HEAP:
@@ -11746,6 +11753,7 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
 	  class_oid_p = &fhead->descriptor.heap_overflow.class_oid;
 	  break;
 	case FILE_OOS:
+	case FILE_INTERNAL_LOB:
 	  class_oid_p = &fhead->descriptor.heap_oos.class_oid;
 	  break;
 	case FILE_BTREE:
@@ -11922,6 +11930,7 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
       class_oid_p = &fhead->descriptor.heap_overflow.class_oid;
       break;
     case FILE_OOS:
+    case FILE_INTERNAL_LOB:
       class_oid_p = &fhead->descriptor.heap_oos.class_oid;
       break;
     case FILE_BTREE:
@@ -12050,8 +12059,9 @@ file_delete_invalid_file (THREAD_ENTRY * thread_p,
 	++(*heap_ovf);
 	break;
       case FILE_OOS:
+      case FILE_INTERNAL_LOB:
 	/* OOS is per-heap overflow storage; count it as a heap overflow file to keep the four-counter output of
-	 * cleanfiledb stable. */
+	 * cleanfiledb stable. FILE_INTERNAL_LOB shares the heap_oos owner descriptor and is accounted the same way. */
 	++(*heap_ovf);
 	break;
       case FILE_BTREE:
@@ -12680,7 +12690,8 @@ file_tracker_item_spacedb (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FILE_
       spacedb_ftype = SPACEDB_INDEX_FILE;
       break;
     case FILE_OOS:
-      /* OOS file of a heap; counted apart from the heap file itself */
+    case FILE_INTERNAL_LOB:
+      /* OOS file of a heap; counted apart from the heap file itself. FILE_INTERNAL_LOB is accounted the same way. */
       spacedb_ftype = SPACEDB_OOS_FILE;
       break;
     case FILE_HEAP:
@@ -12923,24 +12934,25 @@ xfile_apply_tde_to_class_files (THREAD_ENTRY * thread_p, const OID * class_oid)
 	}
     }
 
-  /* apply to OOS file (if it has been lazily created already).
-   * Lazy creation that happens after this point applies TDE inline in
-   * heap_oos_find_vfid (docreate=true branch). */
+  /* apply to the OOS and internal LOB files, if already created (a later lazy creation applies TDE itself) */
   {
-    VFID oos_vfid;
-    VFID_SET_NULL (&oos_vfid);
-    if (!heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, false))
+    VFID oos_vfids[2];		/* the OOS file, then the internal LOB file */
+
+    if (!heap_oos_find_both_vfids (thread_p, &hfid, &oos_vfids[0], &oos_vfids[1]))
       {
-	/* genuine failure reading the heap header, not "no OOS file" */
+	/* genuine failure reading the heap header, not "no such file" */
 	ASSERT_ERROR_AND_SET (error_code);
 	goto exit;
       }
-    if (!VFID_ISNULL (&oos_vfid))
+    for (i = 0; i < 2; i++)
       {
-	error_code = file_apply_tde_algorithm (thread_p, &oos_vfid, tde_algo);
-	if (error_code != NO_ERROR)
+	if (!VFID_ISNULL (&oos_vfids[i]))
 	  {
-	    goto exit;
+	    error_code = file_apply_tde_algorithm (thread_p, &oos_vfids[i], tde_algo);
+	    if (error_code != NO_ERROR)
+	      {
+		goto exit;
+	      }
 	  }
       }
   }

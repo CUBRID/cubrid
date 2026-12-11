@@ -594,6 +594,12 @@ extern "C"
 #define DB_MIN_FIXED_NUMERIC_SCALE (-84)
 #define DB_MAX_FIXED_NUMERIC_SCALE (127)
 
+/* This constant defines the maximum length of a LOB value that can be used as the value of an attribute. */
+#define DB_MAX_LOB_LENGTH 0x3fffffff
+
+/* Maximum physical payload accepted by the internal LOB streaming storage path (4 GiB). */
+#define DB_MAX_INTERNAL_LOB_LENGTH 0x100000000LL
+
 /* The maximum precision that can be specified for a numeric domain. */
 #define DB_MAX_NUMERIC_PRECISION (40)
 
@@ -617,6 +623,9 @@ extern "C"
 
 /* The maximum precision that can be specified for a BIT VARYING domain. */
 #define DB_MAX_VARBIT_PRECISION (DB_MAX_BIT_PRECISION)
+
+/* The maximum precision that can be specified for a LOB domain (applies to both CLOB and BLOB). */
+#define DB_MAX_LOB_PRECISION DB_MAX_LOB_LENGTH
 
 /* This constant indicates that the system defined default for determining the length of a string is to be used for a DB_VALUE. */
 #define DB_DEFAULT_STRING_LENGTH (-1)
@@ -801,6 +810,8 @@ extern "C"
     DB_TYPE_DATETIMETZ = 38,
     DB_TYPE_DATETIMELTZ = 39,
     DB_TYPE_JSON = 40,
+    DB_TYPE_BFILE = 41,
+    DB_TYPE_CFILE = 42,
 
     /* aliases */
     DB_TYPE_LIST = DB_TYPE_SEQUENCE,
@@ -808,7 +819,7 @@ extern "C"
     DB_TYPE_VARCHAR = DB_TYPE_STRING,	/* SQL CHAR(n) VARYING values */
     DB_TYPE_UTIME = DB_TYPE_TIMESTAMP,	/* SQL TIMESTAMP */
 
-    DB_TYPE_LAST = DB_TYPE_JSON
+    DB_TYPE_LAST = DB_TYPE_CFILE
   } DB_TYPE;
 
   /* Domain information stored in DB_VALUE structures. */

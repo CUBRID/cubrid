@@ -216,7 +216,11 @@ typedef enum
   RVBT_2PC_UNIQUE_STATS = 148,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
   RVSP_2PC_SAVED_SPACES = 149,	/* redo-only, pageless: space saved for undo by a transaction about to prepare (2PC) */
 
-  RV_LAST_LOGID = RVSP_2PC_SAVED_SPACES,
+  /* Replication-only record. The target WAL record is still RVOOS_INSERT; this tag preserves
+   * FILE_INTERNAL_LOB as the replica-side destination. Append-only on-disk value. */
+  RVREPL_INTERNAL_LOB_INSERT = 150,
+
+  RV_LAST_LOGID = RVREPL_INTERNAL_LOB_INSERT,
 
   RV_NOT_DEFINED = 999
 } LOG_RCVINDEX;

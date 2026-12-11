@@ -890,13 +890,14 @@ namespace cubload
     if (!m_session.get_args ().syntax_check)
       {
 	bool is_record_valid = true;
+	bool is_rejected_after_prepare = false;
 	heap_pending_record record;
 
 	if (m_error_handler.current_line_has_error ())
 	  {
 	    is_record_valid = false;
 	  }
-	else if (heap_attrinfo_prepare_record (m_thread_ref, &m_attrinfo, nullptr, &record, false) != S_SUCCESS)
+	else if (prepare_record (record) != NO_ERROR)
 	  {
 	    m_error_handler.on_failure ();
 	    is_record_valid = false;
@@ -907,6 +908,7 @@ namespace cubload
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_PARTITIONED_CLASS_NOT_SUPPORTED, 0);
 	    m_error_handler.on_failure ();
 	    is_record_valid = false;
+	    is_rejected_after_prepare = true;
 	  }
 	else if (m_pcontext_loaded)
 	  {
@@ -918,6 +920,7 @@ namespace cubload
 	      {
 		m_error_handler.on_failure ();
 		is_record_valid = false;
+		is_rejected_after_prepare = true;
 	      }
 	  }
 
@@ -931,6 +934,14 @@ namespace cubload
 	if (!is_record_valid)
 	  {
 	    m_error_handler.set_error_on_current_line (false);
+	    // prepare_record () adopted the row's LOB slots; hand them back so the batch deletes the chains.
+	    if (is_rejected_after_prepare
+		&& m_session.internal_lob_release_record_slots (*m_thread_ref, &record.get_recdes ()) != NO_ERROR)
+	      {
+		m_error_handler.on_failure ();
+		clear_db_values ();
+		return;
+	      }
 	  }
 	else
 	  {
@@ -948,6 +959,12 @@ namespace cubload
 		return;
 	      }
 	    m_retained_bytes += record_bytes;
+	    /* Under HA the row's Internal LOB chains were published when it was prepared, and the next row's
+	     * preparation resets that state: insert the row now so its chunks replicate with it. */
+	    if (!HA_DISABLED () && !m_thread_ref->oos_oids.empty ())
+	      {
+		flush_records ();
+	      }
 	    // Bound the queue by both compact records and out-of-row payloads.
 	    // A single large input may exceed the limit and is flushed immediately.
 	    constexpr std::size_t retained_limit = 8 * 1024 * 1024;
@@ -960,6 +977,19 @@ namespace cubload
     int64_t lineno = m_thread_ref->m_loaddb_driver->get_scanner ().lineno () + 1;
     m_session.stats_update_current_line (lineno);
     clear_db_values ();
+  }
+
+  /*
+   * prepare_record - build the line's record; Internal LOB values are written while it is built
+   *    return: NO_ERROR or the error
+   * Note: the LOB values go to the LOB file of m_attrinfo's class: a partition is loaded as its own class.
+   */
+  int
+  server_object_loader::prepare_record (heap_pending_record &record)
+  {
+    SCAN_CODE scan = heap_attrinfo_prepare_record (m_thread_ref, &m_attrinfo, nullptr, &record, false);
+
+    return scan == S_SUCCESS ? NO_ERROR : ER_FAILED;
   }
 
   void
@@ -1037,6 +1067,11 @@ namespace cubload
 
 		// Error was filtered so we can continue.
 		m_error_handler.set_error_on_current_line (false);
+		if (m_session.internal_lob_release_record_slots (*m_thread_ref, &local_record) != NO_ERROR)
+		  {
+		    m_error_handler.on_failure ();
+		    return;
+		  }
 		continue;
 	      }
 
@@ -1160,6 +1195,10 @@ namespace cubload
 	error_code = process_generic_constant (cons, attr, false);
 	break;
 
+      case LDR_INTERNAL_LOB_REF:
+	error_code = process_internal_lob_constant (cons, attr);
+	break;
+
       case LDR_COLLECTION:
 	error_code = process_collection_constant (reinterpret_cast<constant_type *> (cons->val), attr);
 	break;
@@ -1273,6 +1312,44 @@ namespace cubload
       }
 
     return error_code;
+  }
+
+  int
+  server_object_loader::process_internal_lob_constant (constant_type *cons, const attribute &attr)
+  {
+    string_type *str = reinterpret_cast<string_type *> (cons->val);
+    const tp_domain &domain = attr.get_domain ();
+    DB_TYPE expected_type = domain.type->get_id ();
+    char token_type;
+    char expected_token_type;
+    DB_BIGINT max_length = domain.precision;
+    db_value &db_val = get_attribute_db_value (attr.get_index ());
+
+    if (str == NULL || str->val == NULL || str->size < 3 || str->val[1] != '|'
+	|| (expected_type != DB_TYPE_BLOB && expected_type != DB_TYPE_CLOB))
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_DOMAIN_MISMATCH, 4, attr.get_name (),
+		m_class_entry->get_class_name (), "BLOB/CLOB", domain.type->get_name ());
+	return ER_LDR_DOMAIN_MISMATCH;
+      }
+
+    token_type = str->val[0];
+    expected_token_type = (expected_type == DB_TYPE_BLOB) ? 'B' : 'C';
+    if (token_type != expected_token_type)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, attr.get_name ());
+	return ER_OBJ_DOMAIN_CONFLICT;
+      }
+
+    if (m_session.get_args ().syntax_check)
+      {
+	/* the check-only client sends no payload (split ()): the reference carries its sidecar key, not a slot */
+	db_make_null (&db_val);
+	return NO_ERROR;
+      }
+
+    return m_session.internal_lob_payload_make_value (*m_thread_ref, m_clsid, str->val + 2, str->size - 2,
+	   expected_type, max_length, &db_val);
   }
 
   int

@@ -1726,6 +1726,11 @@ expr_k_generic (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
     }
   /* as fetch_peek_arith (), which this step replaces */
   assert (!regu_opcode_may_wait (a.arithptr->opcode) || !pgbuf_holds_heap_or_btree_page (ctx->thread_p));
+  /* a scalar stream marker is no operand (fetch_peek_arith () refuses it the same way) */
+  if (fetch_arith_reject_stream_operands (&a) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
   expr_frames_add (ctx, step->level);
   rc = ((FETCH_ARITH_OP) step->fn) (ctx->thread_p, &a);
   expr_frames_add (ctx, -step->level);
@@ -5824,6 +5829,8 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
       /* left, then right (when the node has one) for a non-NULL left (the LOB conversions) */
     case T_BLOB_TO_BIT:
     case T_CLOB_TO_CHAR:
+    case T_BFILE_TO_BIT:
+    case T_CFILE_TO_CHAR:
       return "L?r";
 
       /* the left operand */
@@ -5831,6 +5838,13 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
     case T_CHAR_TO_CLOB:
     case T_LOB_LENGTH:
     case T_CURRENT_VALUE_BY_OID:
+    case T_BIT_TO_BFILE:
+    case T_CHAR_TO_CFILE:
+    case T_LOBFILE_LENGTH:
+    case T_BFILE_TO_BLOB:
+    case T_BLOB_TO_BFILE:
+    case T_CFILE_TO_CLOB:
+    case T_CLOB_TO_CFILE:
       return "L";
 
       /* the right operand */
