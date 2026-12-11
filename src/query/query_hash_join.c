@@ -43,6 +43,7 @@
 #include "log_impl.h"
 #include "memoize.hpp"
 #include "memory_alloc.h"
+#include "memory_context.h"
 #include "object_domain.h"
 #include "object_domain_convert.h"
 #include "object_primitive.h"
@@ -527,7 +528,8 @@ typedef struct hjoin_build_state HJOIN_BUILD_STATE;
 struct hjoin_build_state
 {
   QUERY_ID query_id;
-  UINT64 mem_limit;
+  UINT64 mem_limit;		/* M: the grant (hjoin_build_start ()), 0 for no limit */
+  MEMCTX_GRANT mem_grant;	/* M's grant and the main thread's reservation for the build, its workers included */
   UINT64 est_build_bytes;
   UINT64 est_build_keys;
   int key_cnt;
@@ -3465,8 +3467,17 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
     }
 
   bs->query_id = query_id;
-  bs->mem_limit =
-    (node->mem_limit > 0) ? node->mem_limit : (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+  /* M is a grant: the XASL's mem_limit (max_hash_list_scan_size when the plan was made) unless the server's work
+   * memory is short or the query's budget is used up, then smaller (1 MiB at least) and the build spills earlier with
+   * the same plan.  Taken once, here: the fanout, the lanes' shares and Phase 2's budgets below all derive from it.
+   * A ceiling of 0 keeps its meaning (no limit) and takes no grant. */
+  {
+    UINT64 ceiling =
+      (node->mem_limit > 0) ? node->mem_limit : (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+
+    bs->mem_limit =
+      (ceiling > 0) ? memctx_grant_acquire (thread_p, &bs->mem_grant, ceiling, MEMCTX_GRANT_FLOOR_HASH_JOIN) : 0;
+  }
   int est_pages = 0;
   UINT64 est_build_keys = 0;
   if (build_xasl->spec_list != NULL && build_xasl->spec_list->next == NULL && build_xasl->scan_ptr == NULL)
@@ -3495,6 +3506,12 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
 
   bs->est_build_bytes = (est_pages > 0) ? ((UINT64) est_pages * (UINT64) DB_PAGESIZE) : 0ULL;
   bs->est_build_keys = est_build_keys;
+  /* The build's memory is malloc'd and crosses threads (a worker's exchange batch is freed by the lane's owner), so
+   * it stays out of contexts; this thread reserves for all of it, workers included, which #8863 keeps within M:
+   * what the input is estimated to take, M when unknown.  hjoin_build_end () corrects it, hjoin_build_clear () ends
+   * it. */
+  memctx_grant_reserve (thread_p, &bs->mem_grant,
+			(INT64) ((bs->est_build_bytes > 0) ? MIN (bs->mem_limit, bs->est_build_bytes) : bs->mem_limit));
   UINT64 est_for_parts = (bs->est_build_bytes > 0) ? MAX (bs->est_build_bytes, bs->mem_limit * 2ULL) : 0ULL;
   hjoin_compute_fanout_and_bps (bs->mem_limit, est_for_parts, 1, &bs->num_parts, &bs->bps, &bs->max_slots);
 
@@ -3535,6 +3552,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   err = hjoin_build_init_type_list (thread_p, build_xasl, &bs->type_list);
   if (err != NO_ERROR)
     {
+      memctx_grant_release (thread_p, &bs->mem_grant);
       delete bs;
       return err;
     }
@@ -3553,6 +3571,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   if (bs->lanes == NULL)
     {
       free_and_init (bs->type_list.domp);
+      memctx_grant_release (thread_p, &bs->mem_grant);
       delete bs;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_build_lane));
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -3569,6 +3588,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * bs->key_cnt);
       delete[]bs->lanes;
       free_and_init (bs->type_list.domp);
+      memctx_grant_release (thread_p, &bs->mem_grant);
       delete bs;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
@@ -4381,6 +4401,12 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
       return err;
     }
 
+  /* the build is over: what stays in memory is its table, or M while partitions wait on disk for Phase 2 (their
+   * tables, Phase 2's workers' included, stay within M) */
+  memctx_grant_reserve (thread_p, &bs->mem_grant,
+			(INT64) (bs->spilled ? bs->mem_limit
+				 : MIN (bs->mem_limit, (UINT64) ((bs->ht0 != NULL) ? bs->ht0->resident_bytes : 0))));
+
   HASHBUILD_STATS *st = &node->stats;
   st->build_rows = bs->total_rows;
   st->null_key_rows = bs->null_key_rows;
@@ -4419,6 +4445,9 @@ hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
       return;
     }
 
+  /* every exit of the join (its end, an error, an interrupt, a restart, the clone's next execution) comes here: the
+   * grant and the reservation go back with the memory */
+  memctx_grant_release (thread_p, &bs->mem_grant);
   hjoin_ht_destroy (bs->ht0);
   bs->ht0 = NULL;
   hjoin_s2_bloom_destroy (bs->s2_bloom);
