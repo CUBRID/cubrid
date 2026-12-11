@@ -1308,6 +1308,12 @@ retry:
 	ctx->m_stats.add (statistics::context::BYTES_IN_TOTAL, bytes_in_total);
 	ctx->m_stats.add (statistics::context::RECV_BUDGET_HIT, recv_budget_hit);
 
+	/* the eager receiver's reads are activity too; this message's time counts them in exactly one tick */
+	if (bytes_in_total > 0)
+	  {
+	    ctx->m_stats.set (statistics::context::LAST_ACTIVE_NS, message.statistics.time_ns);
+	  }
+
 	/* store */
 	message.statistics.contexts.emplace_back (ctx->m_id, ctx->m_stats);
       }
