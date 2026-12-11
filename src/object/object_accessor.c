@@ -4051,11 +4051,11 @@ end_find:
     }
   if (keys != NULL)
     {
-      free (keys);
+      free_and_init (keys);
     }
   if (btids != NULL)
     {
-      free (btids);
+      free_and_init (btids);
     }
   if (found_oids != NULL)
     {

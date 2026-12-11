@@ -3897,6 +3897,10 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
 	  goto error_end;
 	}
     }
+  /* Only a cache that found no entry may stay under the time stamp 0 (sm_get_class_with_statistics ()). A class
+   * analyzed while it was empty keeps the histograms written before, and another session can drop or write them
+   * without changing the time stamp 0: a cache holding them is read again whenever the statistics are */
+  hist->from_catalog = (n_entries <= 0);
 
   for (att = class_->attributes; att != NULL && class_->attributes != NULL
        && i < attr_count; att = (SM_ATTRIBUTE *) att->header.next)
