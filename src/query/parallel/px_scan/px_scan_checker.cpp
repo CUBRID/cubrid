@@ -53,6 +53,10 @@ namespace parallel_scan
    * scan serial as the same access in the block itself does */
   const possible_flags SESSION_STATE_ACCESS = 0x1 << 4;
   const possible_flags SUBQUERY_BLOCKERS = CANNOT_RUN_IN_WORKER | SESSION_STATE_ACCESS;
+  /* the block itself calls an SP not declared PARALLEL_ENABLE where the workers of its scan evaluate it: they can
+   * with a helper connection each, which answers the callbacks of the SP (ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER).
+   * It does not survive a subquery boundary: there CANNOT_RUN_IN_WORKER keeps the outer scan serial as before. */
+  const possible_flags NEEDS_HELPER = 0x1 << 5;
 
   static bool
   is_buildvalue_opt_supported_function (FUNC_CODE function)
@@ -291,10 +295,12 @@ namespace parallel_scan
 	result |= check<is_outptr_list> (arg->value.sp_ptr->args);
 	if (!px_sp_is_parallel_eligible (arg->value.sp_ptr->sig))
 	  {
-	    /* SP not executable in child threads. It serializes the scan only outside the
-	     * output list; qo_check_serial_select_list_expr () (query_planner.c) mirrors that. */
+	    /* SP not executable in child threads on their own. Outside the output list the workers
+	     * of the scan evaluate it, so the scan runs in parallel only with helper connections;
+	     * the optimizer still costs it as serial (qo_check_serial_select_list_expr (),
+	     * query_planner.c). In the output list the leader evaluates it. */
 	    set_flag (result, CANNOT_RUN_IN_WORKER);
-	    set_flag (result, is_outptr_list ? CANNOT_LIST_MERGE : CANNOT_PARALLEL_SCAN);
+	    set_flag (result, is_outptr_list ? CANNOT_LIST_MERGE : NEEDS_HELPER);
 	  }
 	/* declared PARALLEL_ENABLE: executable in px workers, so it blocks nothing. In the
 	 * output list that means the list-merge mode as well, where the workers evaluate
@@ -1337,6 +1343,14 @@ namespace parallel_scan
 	      }
 	  }
 
+	if (is_flag_set (result, NEEDS_HELPER))
+	  {
+	    for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
+	      {
+		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER);
+	      }
+	  }
+
 	if (!is_flag_set (result, CANNOT_BUILDVALUE_OPT))
 	  {
 	    for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
@@ -1378,6 +1392,8 @@ namespace parallel_scan
 	    && !XASL_IS_FLAGED (arg, XASL_HAS_CONNECT_BY) && !XASL_IS_FLAGED (arg, XASL_NEED_SINGLE_TUPLE_SCAN)
 	    && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT) && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT)
 	    && !is_groupby_skip_parallel (arg)
+	    /* the workers of a promoted probe have no helper connection */
+	    && !is_flag_set (result, NEEDS_HELPER)
 	    /* a hash build: only where the workers of its own scan may fill it; its spilled stages are joined by
 	     * workers, it has no exchange */
 	    && (arg->type == HASHBUILD_PROC
