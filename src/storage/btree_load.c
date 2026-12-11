@@ -297,9 +297,8 @@ struct btree_scan_partition_info
 class index_builder_loader_context : public cubthread::entry_manager
 {
   public:
-    std::atomic_bool m_has_error;
-    std::atomic<std::uint64_t> m_tasks_executed;
-    int m_error_code;
+    std::atomic_bool m_has_error;			/* set by a failed task; cleared only when the build starts */
+    std::atomic<std::uint64_t> m_tasks_executed;	/* a failed task sets m_has_error before it adds itself here */
     const TP_DOMAIN *m_key_type;
     css_conn_entry *m_conn;
 
@@ -7995,7 +7994,6 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
   scancache->cache_last_fix_page = false;
 
   load_context.m_has_error = false;
-  load_context.m_error_code = NO_ERROR;
   load_context.m_tasks_executed = 0UL;
   load_context.m_key_type = key_type;
   load_context.m_conn = thread_p->conn_entry;
@@ -8089,7 +8087,7 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	{
 	  /* Also stop all threads. */
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
-	  ret = load_context.m_error_code;
+	  ret = ER_IB_ERROR_ABORT;
 	  break;
 	}
     }
@@ -8108,11 +8106,11 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	{
 	  bool dummy_continue_checking = true;
 
-	  if (load_context.m_has_error != NO_ERROR)
+	  if (load_context.m_has_error)
 	    {
 	      /* Also stop all threads. */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
-	      ret = load_context.m_error_code;
+	      ret = ER_IB_ERROR_ABORT;
 	      break;
 	    }
 
@@ -8128,6 +8126,14 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	    }
 	}
       while (load_context.m_tasks_executed != tasks_started);
+
+      /* The last task can fail and count itself as executed while this thread sleeps, which ends the loop above
+       * before it reads the flag again. A task sets the flag before it counts itself, so the flag is set by now. */
+      if (ret == NO_ERROR && load_context.m_has_error)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
+	  ret = ER_IB_ERROR_ABORT;
+	}
     }
 
   PERF_UTIME_TRACKER_TIME (thread_p, &time_online_index, PSTAT_BT_ONLINE_LOAD);
@@ -8181,7 +8187,6 @@ index_builder_loader_task::index_builder_loader_task (const BTID *btid, const OI
   BTID_COPY (&m_btid, btid);
   COPY_OID (&m_class_oid, class_oid);
   m_unique_pk = unique_pk;
-  m_load_context.m_has_error = false;
   m_memsize = 0;
 }
 
@@ -8251,16 +8256,17 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
 
   while (m_insert_list.m_curr_pos < (int) m_insert_list.m_sorted_keys_oids.size ())
     {
-      ret = btree_online_index_list_dispatcher (&thread_ref, &m_btid, &m_class_oid, &m_insert_list,
-					        m_unique_pk, BTREE_OP_ONLINE_INDEX_IB_INSERT, NULL);
+      ret = FI_TEST (&thread_ref, FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL, 0);
+      if (ret == NO_ERROR)
+	{
+	  ret = btree_online_index_list_dispatcher (&thread_ref, &m_btid, &m_class_oid, &m_insert_list,
+						    m_unique_pk, BTREE_OP_ONLINE_INDEX_IB_INSERT, NULL);
+	}
 
       if (ret != NO_ERROR)
 	{
-	  if (!m_load_context.m_has_error.exchange (true))
-	    {
-	      m_load_context.m_error_code = ret;
-	      // TODO: We need a mechanism to also copy the error message!!
-	    }
+	  // TODO: We need a mechanism to also copy the error code and message!!
+	  m_load_context.m_has_error = true;
 	  break;
 	}
 
@@ -8288,6 +8294,8 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
       _er_log_debug (ARG_FILE_LINE, "Finished task; loaded %zu keys\n", key_count);
     }
 
+  /* After a failure, the flag is set above. Keep it before this count: the builder reads the flag after it sees
+   * every task counted. */
   m_load_context.m_tasks_executed++;
 }
 // *INDENT-ON*
