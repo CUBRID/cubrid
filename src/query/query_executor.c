@@ -5594,6 +5594,8 @@ qexec_gby_spill_unload (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, Q
 
 static int qexec_hash_gby_abandon (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context,
 				   QFILE_LIST_ID * groupby_list);
+static int qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context,
+				       QFILE_LIST_ID * groupby_list, bool keep_first);
 /*
  * qexec_hash_gby_abandon_cutoff () - cumulative unique-ratio above which hash aggregation
  *                                    should be abandoned, given the tuples hashed so far
@@ -5652,15 +5654,11 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
   AGGREGATE_HASH_CONTEXT *context = proc->agg_hash_context;
   AGGREGATE_HASH_KEY *key = context->temp_key;
   AGGREGATE_HASH_VALUE *value;
-  HENTRY_PTR hentry;
-  static UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
   int rc = NO_ERROR;
   unsigned int h;
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL tv_diff;
   bool keep_first = (proc->g_first_tuple == XASL_G_FIRST_TUPLE_KEEP);
-  bool to_parts;
-  int freed;
 
   if (context->state == HS_REJECT_ALL)
     {
@@ -5886,6 +5884,69 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
     }
 
+  rc = qexec_hash_gby_keep_budget (thread_p, context, groupby_list, keep_first);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+
+  /* Very-high-selectivity check, evaluated every TUPLE_THRESHOLD tuples on the cumulative
+   * unique ratio (groups / tuples) against a cutoff that decays with the number of tuples
+   * seen (see qexec_hash_gby_abandon_cutoff).  A single fixed cutoff cannot serve both ends
+   * of the stream: early on even a low-NDV key looks unique because repeats have not
+   * accumulated yet (a birthday-problem artifact), while late in the stream even a modest
+   * ratio means hashing is not compressing the sort input.  The decaying cutoff starts
+   * strict (0.95) so only a truly unhashable key is cut early, and relaxes toward the
+   * compression break-even (0.5) as the evidence accumulates. */
+  if (qexec_hash_gby_selectivity_abandons (context->state, context->group_count, context->tuple_count))
+    {
+      /* very high selectivity, abort hash aggregation */
+      rc = qexec_hash_gby_abandon (thread_p, context, groupby_list);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+
+#if !defined(NDEBUG)
+      er_log_debug (ARG_FILE_LINE, "hash aggregation abandoned: very high selectivity");
+#endif
+    }
+
+  if (thread_is_on_trace (thread_p))
+    {
+      tsc_getticks (&end_tick);
+      tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
+      TSC_ADD_TIMEVAL (xasl->groupby_stats.groupby_time, tv_diff);
+      /* the label only moves HS_NONE -> HS_ACCEPT_ALL -> HS_REJECT_ALL: a context that gave up hashing, such as a
+       * worker of an earlier parallel pass, keeps the GROUP BY partial */
+      if (context->state > xasl->groupby_stats.groupby_hash)
+	{
+	  xasl->groupby_stats.groupby_hash = context->state;
+	}
+    }
+
+  /* all ok */
+  return NO_ERROR;
+}
+
+/*
+ * qexec_hash_gby_keep_budget () - bring a hash table over max_agg_hash_size back within it, as after each tuple
+ *   return: error code or NO_ERROR
+ *   context(in): the table
+ *   groupby_list(in): the list a dump or an evicted group's first tuple goes to
+ *   keep_first(in): the groups keep their first tuple (XASL_G_FIRST_TUPLE_KEEP)
+ */
+static int
+qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context, QFILE_LIST_ID * groupby_list,
+			    bool keep_first)
+{
+  static UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
+  AGGREGATE_HASH_KEY *key;
+  AGGREGATE_HASH_VALUE *value;
+  HENTRY_PTR hentry;
+  bool to_parts;
+  int freed, rc;
+
   /* The hash table exceeded its memory budget.  If the key still looks high-cardinality at
    * this point, abandon hashing instead of thrashing the LRU: a working set larger than the
    * budget gets no re-hits, so evicting entry by entry only adds overhead on every tuple.
@@ -5986,42 +6047,6 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       context->evictions++;	/* the page batch's key cache may hold this group (qexec_batch_gby_consume ()) */
     }
 
-  /* Very-high-selectivity check, evaluated every TUPLE_THRESHOLD tuples on the cumulative
-   * unique ratio (groups / tuples) against a cutoff that decays with the number of tuples
-   * seen (see qexec_hash_gby_abandon_cutoff).  A single fixed cutoff cannot serve both ends
-   * of the stream: early on even a low-NDV key looks unique because repeats have not
-   * accumulated yet (a birthday-problem artifact), while late in the stream even a modest
-   * ratio means hashing is not compressing the sort input.  The decaying cutoff starts
-   * strict (0.95) so only a truly unhashable key is cut early, and relaxes toward the
-   * compression break-even (0.5) as the evidence accumulates. */
-  if (qexec_hash_gby_selectivity_abandons (context->state, context->group_count, context->tuple_count))
-    {
-      /* very high selectivity, abort hash aggregation */
-      rc = qexec_hash_gby_abandon (thread_p, context, groupby_list);
-      if (rc != NO_ERROR)
-	{
-	  return rc;
-	}
-
-#if !defined(NDEBUG)
-      er_log_debug (ARG_FILE_LINE, "hash aggregation abandoned: very high selectivity");
-#endif
-    }
-
-  if (thread_is_on_trace (thread_p))
-    {
-      tsc_getticks (&end_tick);
-      tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
-      TSC_ADD_TIMEVAL (xasl->groupby_stats.groupby_time, tv_diff);
-      /* the label only moves HS_NONE -> HS_ACCEPT_ALL -> HS_REJECT_ALL: a context that gave up hashing, such as a
-       * worker of an earlier parallel pass, keeps the GROUP BY partial */
-      if (context->state > xasl->groupby_stats.groupby_hash)
-	{
-	  xasl->groupby_stats.groupby_hash = context->state;
-	}
-    }
-
-  /* all ok */
   return NO_ERROR;
 }
 
@@ -17898,9 +17923,9 @@ qexec_batch_gby_rows (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH 
  * row-path call: the counts, each group's rows in row order, the sizes, the LRU in last-row order, and the
  * selectivity check where its tuple count falls.  *done: the pending rows taken (n, or fewer when the check
  * abandoned the table after the last of them -- the rest go to the row path).  The row path's checks of the
- * budget after each row (the LRU eviction, the abandon of a table over it) wait for the next row-path call: a
- * cached group grows only when its accumulators take their first values, all of fixed size here, so the table
- * runs over by a few bytes a group until then. */
+ * budget after each row (the LRU eviction, the abandon of a table over it) run once at the end: a MIN/MAX of a
+ * string grows its group whenever a longer value takes its place.  A group they evict may be cached, so the cache
+ * starts over; a table they abandon turns the node off. */
 static int
 qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch,
 		       int n, int *done)
@@ -17909,6 +17934,7 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
   int *saved_sel = batch->sel;
   int saved_n_sel = batch->n_sel;
   int t, k, n_groups = 0, stop = n, rc = NO_ERROR;
+  unsigned int evictions;
   bool abandon = false;
 
   *done = 0;
@@ -17996,9 +18022,15 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
     }
 
   *done = stop;
-  if (abandon)
+  evictions = ctx->evictions;
+  rc = qexec_hash_gby_keep_budget (thread_p, ctx, st->list (st->arg),
+				   st->xasl->proc.buildlist.g_first_tuple == XASL_G_FIRST_TUPLE_KEEP);
+  if (rc == NO_ERROR && abandon && ctx->state == HS_ACCEPT_ALL)
     {
       rc = qexec_hash_gby_abandon (thread_p, ctx, st->list (st->arg));
+    }
+  if (ctx->state != HS_ACCEPT_ALL)
+    {
       if (st->on_trace && ctx->state > st->xasl->groupby_stats.groupby_hash)
 	{
 	  /* the label the row path's abandon gives the GROUP BY (qexec_hash_gby_agg_tuple ()): no row reaches the
@@ -18011,6 +18043,11 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
 	}
       st->off = true;
       qexec_gby_cache_clear (thread_p, st);
+    }
+  else if (ctx->evictions != evictions)
+    {
+      qexec_gby_cache_clear (thread_p, st);
+      st->seen_evictions = ctx->evictions;
     }
   return rc;
 }
