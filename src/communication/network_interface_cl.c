@@ -1481,7 +1481,10 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
   int request_size;
   char *request, *packed;
   int packed_size;
-  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE) a_reply;
+  int auth_own_change;
+  INT64 auth_epoch;
+  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE + OR_INT_SIZE
+		  + OR_INT64_SIZE) a_reply;
   char *reply;
   int i;
 
@@ -1527,6 +1530,10 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
       ptr = reply + NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE;
       ptr = or_unpack_int (ptr, &xallfind);
       allfind = (LC_FIND_CLASSNAME) xallfind;
+      ptr = or_unpack_int (ptr, &auth_own_change);
+      ptr = or_unpack_int64 (ptr, &auth_epoch);
+      tm_Tran_auth_epoch = auth_epoch;
+      tm_Tran_auth_own_change = tm_Tran_auth_own_change || auth_own_change != 0;
 
       if (packed_size > 0 && packed != NULL)
 	{
@@ -12852,18 +12859,14 @@ tdes_set_query_start_info (char *sql_user_text)
 }
 
 /*
- * tdes_reset_query_start_info () - reset the query start time if the statement is a DDL statement
+ * tdes_reset_query_start_info () - reset the query start time and sql text set by tdes_set_query_start_info ()
  *   return:  none
- *   node(in): node to check if the statement is DDL
  */
 void
-tdes_reset_query_start_info (PT_NODE * node)
+tdes_reset_query_start_info (void)
 {
 #if defined(CS_MODE)
-  if (pt_is_ddl_statement (node))
-    {
-      net_client_request (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
-    }
+  net_client_request (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
 #endif
 }
 
