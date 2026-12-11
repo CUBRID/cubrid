@@ -51,6 +51,7 @@ set(SA_MODE_TESTS
   test_oos_growth_sweep
   test_oos_record_flags
   test_oos_read_time_bound
+  test_oos_vacuum_retry_schedule
   test_oos_reference_errors
   test_byte_span_writer
   test_oos_tde_gate
@@ -385,8 +386,10 @@ set_tests_properties(test_oos_reference_errors PROPERTIES TIMEOUT 30)
 add_test(NAME test_byte_span_writer COMMAND test_byte_span_writer)
 # pure-logic guard over the TDE user-data gate of the heap and OOS reclaim rcvindexes (CBRD-26668); no DB fixture.
 add_test(NAME test_oos_tde_gate COMMAND test_oos_tde_gate)
+# pure-logic test for the growing wait before vacuum runs an interrupted log block again (CBRD-28276); no DB fixture.
+add_test(NAME test_oos_vacuum_retry_schedule COMMAND test_oos_vacuum_retry_schedule)
 set_tests_properties(test_oos_record_flags test_oos_read_time_bound test_byte_span_writer test_oos_tde_gate
-  PROPERTIES TIMEOUT 30)
+  test_oos_vacuum_retry_schedule PROPERTIES TIMEOUT 30)
 
 set_tests_properties(
   test_oos_delete test_oos_remove_file test_oos_bestspace test_oos_growth_sweep test_oos_spacedb
@@ -466,10 +469,15 @@ add_test(NAME test_oos_real_vacuum_latch_timeout
 )
 string(CONCAT oos_real_vacuum_latch_timeout_retry_filter
   "OosRealVacuumHeaderHeld.FailingHeapCostsOneLookupPerRun:"
-  "OosRealVacuumHeaderHeld.ImmediateFailureRerunsAtMostOncePerSecond"
+  "OosRealVacuumHeaderHeld.ShortFailureLeavesTheBlockToARunOneSecondLater"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout_retry
   COMMAND test_oos_real_vacuum_server "--gtest_filter=${oos_real_vacuum_latch_timeout_retry_filter}"
+)
+# A failure that lasts doubles the wait before each next run of its log block (CBRD-28276). The case watches the runs
+# for 10 seconds and waits about 5 more for the run that finishes the block, so it runs alone.
+add_test(NAME test_oos_real_vacuum_latch_timeout_backoff
+  COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumHeaderHeld.LastingFailureWaitsTwiceAsLongAfterEachRun
 )
 # Stopping the vacuum workers ends vacuum for the rest of the process, so this case runs alone.
 add_test(NAME test_oos_real_vacuum_latch_timeout_shutdown
@@ -482,10 +490,14 @@ add_test(NAME test_oos_real_vacuum_latch_timeout_reclaim_hold
 )
 set_tests_properties(
   test_oos_real_vacuum_latch_timeout test_oos_real_vacuum_latch_timeout_retry
+  test_oos_real_vacuum_latch_timeout_backoff
   test_oos_real_vacuum_latch_timeout_shutdown test_oos_real_vacuum_latch_timeout_reclaim_hold
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
     ENVIRONMENT "${OOS_HEADER_HELD_ENV}"
 )
+# A release build skips the case, because a real page latch timeout adds its own wait to each run. ctest then reports
+# it as skipped, not passed.
+set_tests_properties(test_oos_real_vacuum_latch_timeout_backoff PROPERTIES SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
 
 # A timed-out wait in vacuum's reclaim of a committed UPDATE's dropped chain leaves the log block for a later run
 # instead of stopping the server (CBRD-28377). The cases inject the failure through a unit-test hook, so they need
@@ -572,6 +584,15 @@ add_test(NAME test_oos_server_vacuum_crash_recovery COMMAND test_oos_server_cras
   --gtest_filter=OosServerVacuumCrashRecovery.*)
 set_tests_properties(
   test_oos_server_vacuum_crash_recovery
+  PROPERTIES FIXTURES_REQUIRED OOS_SERVER_CRASH_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# Vacuum keeps the wait before an interrupted log block runs again only in memory (CBRD-28276): after a restart the
+# block runs again and finishes.
+add_test(NAME test_oos_server_vacuum_restart COMMAND test_oos_server_crash_recovery
+  --gtest_filter=OosServerVacuumRestart.*)
+set_tests_properties(
+  test_oos_server_vacuum_restart
   PROPERTIES FIXTURES_REQUIRED OOS_SERVER_CRASH_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 

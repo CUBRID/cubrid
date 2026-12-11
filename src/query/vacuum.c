@@ -46,6 +46,7 @@
 #include "object_representation_sr.h"
 #include "overflow_file.h"
 #include "vacuum_oos.hpp"
+#include "vacuum_retry_schedule.hpp"
 #include "page_buffer.h"
 #include "perf_monitor.h"
 #include "resource_shared_pool.hpp"
@@ -299,7 +300,8 @@ class vacuum_job_cursor
     INT16 get_index () const;
 
     const vacuum_data_entry &get_current_entry () const;    // get current entry; cursor must be valid
-    void start_job_on_current_entry () const;
+    bool is_current_entry_due () const;                     // false while an interrupted job waits to run again
+    void start_job_on_current_entry ();
 
     // Rewind interrupted jobs only at the beginning of a master iteration.
     int force_data_update (bool retry_interrupted = false);
@@ -313,8 +315,7 @@ class vacuum_job_cursor
     void search ();                                         // search page/index of cursor blockid
 
     VACUUM_LOG_BLOCKID m_blockid;     // current cursor blockid
-    VACUUM_LOG_BLOCKID m_retry_blockid; // earliest interrupted job to revisit on the next master iteration
-    std::chrono::steady_clock::time_point m_next_retry_time;  // no revisit before this time
+    vacuum_retry_schedule m_retries;  // when each interrupted job may run again
     VACUUM_DATA_PAGE *m_page;         // loaded page of blockid or null
     INT16 m_index;                    // loaded index of blockid or INDEX_NOT_FOUND
 };
@@ -412,7 +413,7 @@ struct vacuum_data
     // same as last blockid
     void set_last_blockid (VACUUM_LOG_BLOCKID blockid);	// set new value for last blockid of vacuum data
 
-    int update (VACUUM_LOG_BLOCKID *first_interrupted_blockid = NULL);
+    int update (vacuum_retry_schedule *retries = NULL);
     void set_oldest_unvacuumed_on_boot ();
 
   private:
@@ -688,7 +689,9 @@ class ovfp_threshold_mgr g_ovfp_threshold_mgr;
 /* Vacuum static functions. */
 static void vacuum_update_keep_from_log_pageid (THREAD_ENTRY * thread_p);
 static int vacuum_compare_blockids (const void *ptr1, const void *ptr2);
-static int vacuum_data_mark_finished (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID * first_interrupted_blockid);
+static int vacuum_data_mark_finished (THREAD_ENTRY * thread_p, vacuum_retry_schedule * retries);
+static void vacuum_retry_note_interrupted (vacuum_retry_schedule * retries, VACUUM_LOG_BLOCKID blockid);
+static void vacuum_retry_note_vacuumed (vacuum_retry_schedule * retries, VACUUM_LOG_BLOCKID blockid);
 static void vacuum_data_empty_page (THREAD_ENTRY * thread_p, VACUUM_DATA_PAGE * prev_data_page,
 				    VACUUM_DATA_PAGE ** data_page);
 static void vacuum_data_initialize_new_page (THREAD_ENTRY * thread_p, VACUUM_DATA_PAGE * data_page);
@@ -3580,6 +3583,12 @@ vacuum_master_task::is_cursor_entry_available () const
   const vacuum_data_entry &entry = m_cursor.get_current_entry ();
   if (entry.is_available ())
     {
+      if (!m_cursor.is_current_entry_due ())
+        {
+          vacuum_er_log (VACUUM_ER_LOG_JOBS, "Job for blockid = %lld waits to run again. Skip.",
+                         (long long int) entry.get_blockid ());
+          return false;
+        }
       return true;
     }
   else
@@ -4265,8 +4274,23 @@ vacuum_finished_block_vacuum (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data,
       /* The only relevant information is in fact the updated start_lsa if it has changed. */
       if (error_level == VACUUM_ER_LOG_ERROR)
 	{
+#if defined (SERVER_MODE)
+	  if (vacuum_Data.shutdown_sequence.is_shutdown_requested ())
+	    {
+	      /* The master may have stopped, and vacuum_finalize marks the block without a schedule. */
+	      vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
+				   "Processing log block %lld is interrupted!", (long long int) data->get_blockid ());
+	    }
+	  else
+	    {
+	      /* The master logs the interruption when it schedules the next run (vacuum_retry_note_interrupted). */
+	      vacuum_er_log (VACUUM_ER_LOG_WORKER | VACUUM_ER_LOG_JOBS,
+			     "Processing log block %lld stops before its end.", (long long int) data->get_blockid ());
+	    }
+#else /* !SERVER_MODE */
 	  vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
 			       "Processing log block %lld is interrupted!", (long long int) data->get_blockid ());
+#endif /* !SERVER_MODE */
 	}
       else
 	{
@@ -5126,10 +5150,10 @@ vacuum_is_work_in_progress (THREAD_ENTRY * thread_p)
  *
  * return	 : The count of jobs marked as finished.
  * thread_p (in) : Thread entry.
- * first_interrupted_blockid (in/out): Earliest interrupted block, or NULL if no retry cursor is maintained.
+ * retries (in/out): When the interrupted blocks may run again, or NULL if nothing runs them again.
  */
 static int
-vacuum_data_mark_finished (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID * first_interrupted_blockid)
+vacuum_data_mark_finished (THREAD_ENTRY * thread_p, vacuum_retry_schedule * retries)
 {
 #define TEMP_BUFFER_SIZE VACUUM_FINISHED_JOB_QUEUE_CAPACITY
   VACUUM_LOG_BLOCKID finished_blocks[TEMP_BUFFER_SIZE];
@@ -5189,6 +5213,10 @@ vacuum_data_mark_finished (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID * first_i
 	    {
 	      /* Block has been vacuumed. */
 	      data->set_vacuumed ();
+	      if (retries != NULL)
+		{
+		  vacuum_retry_note_vacuumed (retries, blockid);
+		}
 
 	      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
 			     "Mark block %lld as vacuumed.", (long long int) data->get_blockid ());
@@ -5197,10 +5225,9 @@ vacuum_data_mark_finished (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID * first_i
 	    {
 	      /* Block was not completely vacuumed. Job was interrupted. */
 	      data->set_interrupted ();
-	      if (first_interrupted_blockid != NULL
-		  && (*first_interrupted_blockid == VACUUM_NULL_LOG_BLOCKID || blockid < *first_interrupted_blockid))
+	      if (retries != NULL)
 		{
-		  *first_interrupted_blockid = blockid;
+		  vacuum_retry_note_interrupted (retries, blockid);
 		}
 
 	      vacuum_er_log_warning (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
@@ -9152,7 +9179,7 @@ vacuum_data::set_last_blockid (VACUUM_LOG_BLOCKID blockid)
 }
 
 int
-vacuum_data::update (VACUUM_LOG_BLOCKID *first_interrupted_blockid)
+vacuum_data::update (vacuum_retry_schedule *retries)
 {
   cubthread::entry *thread_p = &cubthread::get_entry ();
   int mark_finished;
@@ -9168,7 +9195,7 @@ vacuum_data::update (VACUUM_LOG_BLOCKID *first_interrupted_blockid)
   // When vacuum data is empty, just don't update oldest_unvacuumed
 
   // first remove vacuumed blocks
-  mark_finished = vacuum_data_mark_finished (thread_p, first_interrupted_blockid);
+  mark_finished = vacuum_data_mark_finished (thread_p, retries);
 
   // then consume new generated blocks
   vacuum_consume_buffer_log_blocks (thread_p);
@@ -9332,8 +9359,7 @@ vacuum_data_page::get_first_blockid () const
 //
 vacuum_job_cursor::vacuum_job_cursor ()
   : m_blockid (VACUUM_NULL_LOG_BLOCKID)
-  , m_retry_blockid (VACUUM_NULL_LOG_BLOCKID)
-  , m_next_retry_time ()
+  , m_retries ()
   , m_page (NULL)
   , m_index (vacuum_data_page::INDEX_NOT_FOUND)
 {
@@ -9391,13 +9417,21 @@ vacuum_job_cursor::get_current_entry () const
   return m_page->data[m_index];
 }
 
+bool
+vacuum_job_cursor::is_current_entry_due () const
+{
+  assert (is_valid ());
+  return m_retries.empty () || m_retries.is_due (get_blockid (), vacuum_retry_schedule::clock::now ());
+}
+
 void
-vacuum_job_cursor::start_job_on_current_entry () const
+vacuum_job_cursor::start_job_on_current_entry ()
 {
   assert (is_valid ());
   cubthread::entry * thread_p = &cubthread::get_entry ();
   vacuum_data_entry &entry = m_page->data[m_index];
   entry.set_job_in_progress ();
+  m_retries.on_started (entry.get_blockid ());
   if (!entry.was_interrupted ())
     {
       /* Log that a new job is starting. After recovery, the system will then know this job was partially executed.
@@ -9410,34 +9444,71 @@ vacuum_job_cursor::start_job_on_current_entry () const
   vacuum_set_dirty_data_page_dont_free (thread_p, m_page);
 }
 
-// A job that fails at once would otherwise run again on every master iteration.
-static const std::chrono::milliseconds VACUUM_RETRY_INTERRUPTED_INTERVAL (1000);
+static_assert (sizeof (VACUUM_LOG_BLOCKID) == sizeof (vacuum_retry_schedule::blockid_type), "blockid type");
+static_assert (VACUUM_NULL_LOG_BLOCKID == vacuum_retry_schedule::NULL_BLOCKID, "null blockid");
+
+#define VACUUM_RETRY_INTERRUPTED_MSG \
+  "Processing log block %lld is interrupted (interrupted runs in a row: %d). It runs again in %lld ms at the " \
+  "earliest, and the log from page %lld is kept until the block is vacuumed.%s"
+
+// Logs the first interrupted run of a block and each run after which its wait grows, which for a failure that lasts
+// are about ten lines in all instead of one a second.
+static void
+vacuum_retry_note_interrupted (vacuum_retry_schedule *retries, VACUUM_LOG_BLOCKID blockid)
+{
+  const vacuum_retry_schedule::interruption run = retries->on_interrupted (blockid,
+                                                                           vacuum_retry_schedule::clock::now ());
+  const char *later_runs = run.wait == vacuum_retry_schedule::MAX_WAIT
+                           ? " Later interrupted runs of the block are logged only for vacuum jobs." : "";
+
+  if (run.wait_grew)
+    {
+      vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS, VACUUM_RETRY_INTERRUPTED_MSG,
+                           (long long int) blockid, run.runs, (long long int) run.wait.count (),
+                           (long long int) VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (blockid), later_runs);
+    }
+  else
+    {
+      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS, VACUUM_RETRY_INTERRUPTED_MSG,
+                     (long long int) blockid, run.runs, (long long int) run.wait.count (),
+                     (long long int) VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (blockid), "");
+    }
+}
+
+#undef VACUUM_RETRY_INTERRUPTED_MSG
+
+static void
+vacuum_retry_note_vacuumed (vacuum_retry_schedule *retries, VACUUM_LOG_BLOCKID blockid)
+{
+  const int interrupted_runs = retries->on_vacuumed (blockid);
+  if (interrupted_runs > 0)
+    {
+      // Logged wherever the interrupted runs were, so that their last line is not left without an end.
+      vacuum_er_log (VACUUM_ER_LOG_ERROR | VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS,
+                     "Processing log block %lld is complete (interrupted runs before: %d).", (long long int) blockid,
+                     interrupted_runs);
+    }
+}
 
 int
 vacuum_job_cursor::force_data_update (bool retry_interrupted)
 {
   int mark_finished;
-  const bool had_interrupted = m_retry_blockid != VACUUM_NULL_LOG_BLOCKID;
 
   unload ();   // can't be loaded while updating
-  mark_finished = vacuum_Data.update (&m_retry_blockid);
-  if (m_retry_blockid != VACUUM_NULL_LOG_BLOCKID)
+  mark_finished = vacuum_Data.update (&m_retries);
+  if (!vacuum_Data.is_empty ())
     {
-      const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now ();
-      if (!had_interrupted)
+      m_retries.forget_before (vacuum_Data.get_first_blockid ());
+    }
+  if (retry_interrupted)
+    {
+      // Go back to the earliest interrupted job whose wait is over, only at the start of a master iteration.
+      // Mid-iteration updates must keep forward progress.
+      const VACUUM_LOG_BLOCKID due_blockid = m_retries.first_due (vacuum_retry_schedule::clock::now ());
+      if (due_blockid != VACUUM_NULL_LOG_BLOCKID && due_blockid < m_blockid)
         {
-          // Count the interval from the first failure, whichever update sees it.
-          m_next_retry_time = now + VACUUM_RETRY_INTERRUPTED_INTERVAL;
-        }
-      // Revisit failed jobs at most once per VACUUM_RETRY_INTERRUPTED_INTERVAL, and only at the start of a master
-      // iteration. Mid-iteration updates must keep forward progress.
-      if (retry_interrupted && now >= m_next_retry_time)
-        {
-          if (m_retry_blockid < m_blockid)
-            {
-              m_blockid = m_retry_blockid;
-            }
-          m_retry_blockid = VACUUM_NULL_LOG_BLOCKID;
+          m_blockid = due_blockid;
         }
     }
   readjust_to_vacuum_data_changes ();
