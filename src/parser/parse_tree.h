@@ -482,6 +482,8 @@ struct trace_json_t;
            (n)->info.expr.op == PT_RAND || \
            (n)->info.expr.op == PT_SYS_GUID || \
            (n)->info.expr.op == PT_UUID || \
+           (n)->info.expr.op == PT_NEXT_VALUE || \
+           (n)->info.expr.op == PT_CURRENT_VALUE || \
            (n)->info.expr.op == PT_CURRENT_VALUE_BY_OID ))
 
 #define PT_IS_EXPR_WITH_PRIOR_ARG(x) (PT_IS_EXPR_NODE (x) && \

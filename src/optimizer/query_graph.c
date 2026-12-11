@@ -3220,16 +3220,16 @@ qo_analyze_term (QO_TERM * term, int term_type)
 			  lhs_indexable = false;
 			}
 		    }
-		  lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr);
+		  lhs_indexable = lhs_indexable && pt_is_pseudo_const_for_index (parser, rhs_expr);
 		  break;
 		default:
-		  lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr);
+		  lhs_indexable = lhs_indexable && pt_is_pseudo_const_for_index (parser, rhs_expr);
 		}
 	    }
 	  else
 	    {
 	      /* is LHS attribute and is RHS constant value ? */
-	      lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr);
+	      lhs_indexable = lhs_indexable && pt_is_pseudo_const_for_index (parser, rhs_expr);
 	    }
 	}
 
@@ -3263,7 +3263,7 @@ qo_analyze_term (QO_TERM * term, int term_type)
       /* examine if LHS is indexable or not? */
       if (rhs_indexable)
 	{
-	  if (is_local_name (env, rhs_expr) && pt_is_pseudo_const (lhs_expr))
+	  if (is_local_name (env, rhs_expr) && pt_is_pseudo_const_for_index (parser, lhs_expr))
 	    {
 	      /* is RHS attribute and is LHS constant value ? */
 	      if (rhs_expr->type_enum == PT_TYPE_ENUMERATION)
@@ -4858,10 +4858,13 @@ is_local_name (QO_ENV * env, PT_NODE * expr)
  *	     during predicate evaluation.  Used primarily to help
  *	     determine whether a predicate can be implemented
  *	     with an index scan
- *   env(in): The optimizer environment
  *   expr(in): The parse tree for the expression to examine
+ *
+ * Note: it checks the operators, and only some arguments of some of them, such as the results of IF and CASE but
+ *	 not their conditions, and only the first range of a range list; pt_is_pseudo_const_for_index () checks the
+ *	 rest of the expression for a value that changes at each evaluation.
  */
-bool
+static bool
 pt_is_pseudo_const (PT_NODE * expr)
 {
   if (expr == NULL)
@@ -5213,6 +5216,86 @@ pt_is_pseudo_const (PT_NODE * expr)
     default:
       return false;
     }
+}
+
+/*
+ * qo_find_volatile_expr_pre () - walk_tree pre function; find an expression whose value changes at each evaluation
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): bool, set when one is found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_find_volatile_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      /* a subquery is evaluated once for the scan, whether it is a key or not */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  if (node->node_type != PT_EXPR)
+    {
+      return node;
+    }
+
+  switch (node->info.expr.op)
+    {
+    case PT_RAND:
+    case PT_DRAND:
+      if (node->info.expr.arg1 == NULL)
+	{
+	  /* without a seed, it has one value through the statement */
+	  break;
+	}
+      [[fallthrough]];
+    case PT_RANDOM:
+    case PT_DRANDOM:
+    case PT_UUID:
+    case PT_SYS_GUID:
+    case PT_NEXT_VALUE:
+    case PT_DEFINE_VARIABLE:
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+      break;
+    default:
+      break;
+    }
+
+  return node;
+}
+
+/*
+ * pt_is_pseudo_const_for_index () - can the expression be a key of an index scan?
+ *   return: true if the expression can serve as a pseudo-constant during predicate evaluation
+ *   parser(in):
+ *   expr(in): The parse tree for the expression to examine
+ *
+ * Note: an index scan evaluates its key once for the scan, while a term is evaluated for each row, so an
+ *	 expression whose value changes at each evaluation is not a key, as in is_pseudo_constant_for_index () of
+ *	 PostgreSQL.
+ */
+bool
+pt_is_pseudo_const_for_index (PARSER_CONTEXT * parser, PT_NODE * expr)
+{
+  PT_NODE *save_next;
+  bool found = false;
+
+  if (!pt_is_pseudo_const (expr))
+    {
+      return false;
+    }
+
+  save_next = expr->next;
+  expr->next = NULL;
+  (void) parser_walk_tree (parser, expr, qo_find_volatile_expr_pre, &found, NULL, NULL);
+  expr->next = save_next;
+
+  return !found;
 }
 
 /*
