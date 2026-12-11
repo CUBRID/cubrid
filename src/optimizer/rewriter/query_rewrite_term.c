@@ -3070,6 +3070,33 @@ qo_reduce_equality_terms_post (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 }
 
 /*
+ * qo_retype_moved_minus () - give the minus that qo_converse_sarg_terms () moves from an attribute onto a constant
+ *				the type of that constant
+ *   return: void
+ *   parser(in):
+ *   minus(in/out): the PT_UNARY_MINUS node, now over the constant
+ *   constant(in): its new operand
+ *
+ * Note: the node was typed for -attr. Its type_enum is computed again later, but its data_type is not: a NUMERIC
+ *	 attribute left the precision and scale of a NUMERIC on the minus of an integer constant, constant folding copied
+ *	 that data_type onto the folded value, and the XASL took a NUMERIC domain for a BIGINT value (CBRD-28800).
+ */
+static void
+qo_retype_moved_minus (PARSER_CONTEXT * parser, PT_NODE * minus, PT_NODE * constant)
+{
+  minus->type_enum = constant->type_enum;
+  if (minus->data_type != NULL)
+    {
+      parser_free_tree (parser, minus->data_type);
+      minus->data_type = NULL;
+    }
+  if (constant->data_type != NULL)
+    {
+      minus->data_type = parser_copy_tree_list (parser, constant->data_type);
+    }
+}
+
+/*
  * qo_converse_sarg_terms () -
  *   return:
  *   parser(in):
@@ -3335,6 +3362,7 @@ qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where, bool in_tree)
 		      arg1->info.expr.arg1 = arg2;
 		      dnf_node->info.expr.arg2 = arg1;
 		    }
+		  qo_retype_moved_minus (parser, arg1, arg2);
 		}
 	      else if (op_type != 0 && arg2_arg1
 		       && ((pt_is_attr (arg2_arg1) || pt_is_function_index_expression (arg2_arg1))
@@ -3361,6 +3389,7 @@ qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where, bool in_tree)
 		      arg2->info.expr.arg1 = arg1;
 		      dnf_node->info.expr.arg1 = arg2;
 		    }
+		  qo_retype_moved_minus (parser, arg2, arg1);
 		}
 	      else
 		{
