@@ -807,6 +807,15 @@ struct trace_json_t;
 #define PT_SPEC_IS_ENTITY(spec_) \
   ((spec_)->info.spec.entity_name != NULL)
 
+/* PT_SPEC node is a remote DML target with no columns here. The remote resolves its names.
+ * A target given the derived dblink table shape has its columns and is resolved here. */
+#define PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS(spec_) \
+  ((spec_)->info.spec.remote_server_name != NULL && !PT_SPEC_IS_DERIVED (spec_))
+
+/* PT_DBLINK_TABLE_DML node of a remote DML that sends values to a sink, not its text */
+#define PT_DBLINK_DML_IS_SINK(dml_) \
+  ((dml_) != NULL && (dml_)->node_type == PT_DBLINK_TABLE_DML && (dml_)->info.dblink_table.qstr == NULL)
+
 #define PT_IS_FALSE_WHERE_VALUE(node) \
  (((node) != NULL && (node)->node_type == PT_VALUE \
   && ((node)->type_enum == PT_TYPE_NULL \
@@ -1748,6 +1757,7 @@ typedef enum
 
 typedef struct parser_string_block PARSER_STRING_BLOCK;	/* defined in parse_tree.c */
 typedef struct parser_node_pool PARSER_NODE_POOL;	/* defined in parse_tree.c */
+typedef struct parser_histogram_copy PARSER_HISTOGRAM_COPY;	/* defined in query_graph.c */
 
 typedef struct parser_varchar PARSER_VARCHAR;
 
@@ -2672,6 +2682,12 @@ struct pt_host_var_info
   TP_DOMAIN *pads_to;		/* CBRD-27583: of a bind copy an equality with a CHAR column made
 				 * (qo_reduce_equality_terms), the column's CHAR(n) it reads the value padded into; it
 				 * neither types nor presets its user position (type checking runs again on the copy) */
+  bool bind_copy;		/* CBRD-28563: a copy of a user position an equality reduction put where the column was
+				 * (qo_reduce_equality_terms); like pads_to it neither types nor presets its user position.
+				 * In the first translation, or one with host_var_derive_later, a context that types it
+				 * moves it to a derived position of that domain (pt_assign_host_var_position); a later
+				 * translation, which makes no derived position, leaves it at its user position for its
+				 * consumer to convert */
 };
 
 /* Info for lists of PT_NODE */
@@ -2944,6 +2960,8 @@ struct pt_name_info
 #define PT_NAME_INFO_DEFERRED_FOR_STATIC_SQL 131072	/* name in group by/having/order by of a static SQL, not resolved
 							 * by name binding. it is resolved as an alias or converted to
 							 * a host variable after the alias resolution */
+#define PT_NAME_INFO_DBLINK_PLACEHOLDER 262144	/* the column a DBLink spec is given when the statement references none of
+						 * the remote table's columns. no name in the statement binds to it */
 
   int flag;
 #define PT_NAME_INFO_IS_FLAGED(e, f)    ((e)->info.name.flag & (int) (f))
@@ -3166,13 +3184,14 @@ struct pt_query_info
 				 * do_replan_statement_with_bind_peek ()) restore the level to 0
 				 * first, so the subquery keeps its XASL_ZERO_CORR_LEVEL
 				 * (uncorrelated, parallel-executable) marking. */
-    unsigned stays_query:1;	/* a query that is not folded into a value: a set operation of a statement
-				 * typed again with its bound values (db_execute_and_keep_statement_local ())
-				 * or an operand of a set operation (pt_mark_union_leaf_nodes (),
-				 * pt_eval_type_pre ()). An empty SELECT stays a query
-				 * (pt_eval_type ()), and a set operation whose operands are all empty
-				 * folds into an empty operand (pt_check_union_is_foldable ()), so a set
-				 * operation above still reads the domains of its columns (pt_fold_union ()) */
+    unsigned stays_query:1;	/* a query that is not folded into a value: a set operation or SELECT of the
+				 * statement itself, as compiled or typed again with its bound values
+				 * (pt_mark_set_operations_stay_queries ()), or an operand of a set operation
+				 * (pt_mark_union_leaf_nodes (), pt_eval_type_pre ()). An empty SELECT stays a
+				 * query (pt_eval_type ()), and a set operation whose operands are all empty
+				 * folds into an empty operand (pt_check_union_is_foldable ()), so the statement
+				 * still has a query to execute and a set operation above still reads the
+				 * domains of its columns (pt_fold_union ()) */
     unsigned folded_distinct:1;	/* a SELECT DISTINCT from a derived table of the operand a set operation
 				 * without ALL folded to (pt_fold_union_as_derived ()): where only the set of
 				 * its rows counts, the operand takes its place (pt_fold_union_unwrap ()) */
@@ -3377,9 +3396,19 @@ struct pt_merge_info
   PT_HINT_ENUM hint;		/* hint flag */
   PT_NODE *no_use_hash;		/* NO_USE_HASH hint's arguments (PT_NAME list) */
   PT_NODE *use_hash;		/* USE_HASH hint's arguments (PT_NAME list) */
+  /* remote target, local source. remote_source_select is the SELECT over the local source, run on
+   * this side. Its row holds the values bound per MERGE, in pt_dblink_merge_walk_binds () order.
+   * pt_apply_merge () walks it.
+   * remote_stmt_as_written is the statement before type checking, its clauses as written. The gate
+   * reads it, and the remote text is printed from it. No walk visits it, so a copy of the statement
+   * made after it is set points to the same tree. It is only read after it is made. */
+  PT_NODE *remote_source_select;
+  PT_NODE *remote_stmt_as_written;
 #define PT_MERGE_INFO_HAS_UNIQUE  1	/* has unique constraints */
 #define PT_MERGE_INFO_SERVER_OP	  2	/* server side operation */
 #define PT_MERGE_INFO_INSERT_ONLY 4	/* merge condition always false */
+/* name resolution filled in the INSERT column list the statement omits */
+#define PT_MERGE_INFO_INSERT_COLUMNS_FILLED 8
   short flags;			/* statement specific flags */
 };
 
@@ -3753,6 +3782,10 @@ typedef struct pt_dblink_info
    * this table's, so a refused prepare is the answer and nothing is described.  With one, a
    * name outside "SELECT *" is described: a remote accepting it proves nothing (Oracle's UID). */
   bool uncertain_name_seen;
+
+  /* The INSERT of a remote DML sink wrote no column list. Name resolution fills the list with the
+   * target's columns, and the remote statement still goes out without one. */
+  bool dml_no_col_list;
 
   void *remote_col_list;	/* remote table's column list */
 
@@ -4242,6 +4275,9 @@ struct parser_context
   PARSER_STRING_BLOCK *string_blocks;	/* this parser's string block list (private to parse_tree.c) */
   PARSER_NODE_POOL *node_pool;	/* this parser's node blocks and freed nodes (private to parse_tree.c); a struct copy
 				 * of the context (do_prepare_subquery) shares it */
+  PARSER_HISTOGRAM_COPY *histogram_copies;	/* parser-memory copies of column histograms, handed out again for
+						 * the same bytes (qo_copy_histogram_value ()); a struct copy of the
+						 * context (do_prepare_subquery) hands its additions back */
 
   char *error_buffer;		/* for parse error messages */
 
@@ -4311,6 +4347,7 @@ struct parser_context
   VIEW_CACHE_INFO *view_cache;	/* parsing cache using in view transformation */
   struct symbol_info *symbols;	/* a place to keep information used in generating query processing (xasl) procedures. */
   char **lcks_classes;
+  int *lcks_need_subclasses;	/* [num_lcks_classes] 1 for a class named with ALL, whose subclasses were locked too */
 
   size_t input_buffer_length;
   size_t input_buffer_position;
@@ -4526,8 +4563,16 @@ enum cdc_ddl_object_type
 };
 typedef enum cdc_ddl_object_type CDC_DDL_OBJECT_TYPE;
 
+/* how a remote DML sink sends a value of the statement */
+typedef enum pt_dblink_value_class
+{
+  PT_DBLINK_VALUE_REJECT = 0,
+  PT_DBLINK_VALUE_REMOTE_TEXT,	/* a literal, a target column, and + - * / and unary - over those */
+  PT_DBLINK_VALUE_LOCAL_BIND	/* a value computed here: a bare subquery, a column of the source */
+} PT_DBLINK_VALUE_CLASS;
+
 /* Which remote DML value-push sink (if any) a statement is routed to. A statement is exactly one of
- * INSERT/DELETE/UPDATE, so these are mutually exclusive by construction -- unlike the bool pair this
+ * INSERT/DELETE/UPDATE/MERGE, so these are mutually exclusive by construction -- unlike the bool pair this
  * replaces, the type itself rules out an (INSERT_SELECT, DELETE_LOCAL_SUBQ) state that could never
  * happen, and pt_convert_dblink_dml_query's "no sink" guard becomes a single ==NONE check instead of
  * accumulating a !flag per sink kind as more are added. */
@@ -4536,7 +4581,8 @@ typedef enum dblink_remote_sink_kind
   DBLINK_REMOTE_SINK_NONE = 0,
   DBLINK_REMOTE_SINK_INSERT_SELECT,	/* INSERT INTO remote SELECT ... FROM local */
   DBLINK_REMOTE_SINK_DELETE_LOCAL_SUBQ,	/* DELETE FROM remote WHERE ... (local subquery) */
-  DBLINK_REMOTE_SINK_UPDATE_LOCAL_SUBQ	/* UPDATE remote SET ... WHERE ... (local subquery in SET or WHERE) */
+  DBLINK_REMOTE_SINK_UPDATE_LOCAL_SUBQ,	/* UPDATE remote SET ... WHERE ... (local subquery in SET or WHERE) */
+  DBLINK_REMOTE_SINK_MERGE_LOCAL_SRC	/* MERGE INTO remote USING local ON (...) */
 } DBLINK_REMOTE_SINK_KIND;
 
 typedef struct
