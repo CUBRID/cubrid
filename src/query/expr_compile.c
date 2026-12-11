@@ -2195,8 +2195,8 @@ expr_new_step_with_cell (EXPR_BUILD_CTX * bctx, int kernel, int *cell_out)
 
 /* build-time position, taken before a node (or a root) is compiled so that everything the
  * attempt emitted can be dropped again when it is rejected */
-typedef struct expr_build_mark EXPR_BUILD_MARK;
-struct expr_build_mark
+typedef struct expr_build_mark_s EXPR_BUILD_MARK;
+struct expr_build_mark_s
 {
   int n_steps, n_cells, n_cse, n_slots, n_guards, n_node_cells, cur_guard, in_branch;
 };
@@ -5300,7 +5300,7 @@ expr_compile_pred_impl (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, bool * comp
 	  {
 	    const LIKE_EVAL_TERM *et_like = &pr->pe.m_eval_term.et.et_like;
 	    DB_TYPE ts = expr_node_type (bctx, et_like->src);
-	    int c2, c3 = -1;
+	    int c3 = -1;
 
 	    /* string operands only, mirroring the interpreted path's support */
 	    if (ts != DB_TYPE_CHAR && ts != DB_TYPE_VARCHAR)
@@ -6378,8 +6378,15 @@ expr_compile_node_impl (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * comp
 	step->domain = NULL;
 	step->out = NULL;
 	step->arg1p = NULL;
-	/* stash the cell index in a parallel array via cse */
-	expr_cse_add (bctx, NULL, TYPE_POS_VALUE, vidx, -1, -1, cell, 0);
+	/* stash the cell index in a parallel array via cse -- only for a publish that runs once per execution.  Inside a
+	 * branch (a try operand, which keeps its CSE entries, or a CASE arm) the publish runs only when that range runs,
+	 * so it does not reach a use of the same position in another range: a WHERE distributed into
+	 * (a = 1 OR YEAR (CAST (? AS DATE)) > c) AND (b = 2 OR YEAR (CAST (? AS DATE)) > c) would read the cell of the
+	 * first copy in rows where only the second one runs (CBRD-28748).  Each such range publishes its own. */
+	if (bctx->in_branch == 0)
+	  {
+	    expr_cse_add (bctx, NULL, TYPE_POS_VALUE, vidx, -1, -1, cell, 0);
+	  }
 	/* the bound value array is fixed for a whole execution: publish once per
 	 * execution, not per row */
 	bctx->step_exec_prologue[step - bctx->steps] = (bctx->in_branch == 0);
@@ -7063,6 +7070,13 @@ expr_build_free_preds (EXPR_BUILD_CTX * bctx)
     {
       expr_pred_free ((EXPR_PRED *) bctx->steps[i].pred);
       bctx->steps[i].pred = NULL;
+      /* a nested-program step holds a reference of its own, apart from the nest memo's (expr_compile_nested ()):
+       * give it back as expr_build_rewind () does, or the program leaks on every abandoned compile (CBRD-28748) */
+      if (bctx->steps[i].kernel_id == EXPR_KID_nested_prog)
+	{
+	  expr_prog_free ((EXPR_PROG *) bctx->steps[i].fn);
+	  bctx->steps[i].fn = NULL;
+	}
     }
 }
 
