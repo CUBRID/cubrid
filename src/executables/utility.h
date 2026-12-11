@@ -1739,6 +1739,8 @@ typedef struct _ha_config
 #define APPLYINFO_INTERVAL_L                    "interval"
 #define APPLYINFO_DBA_PASSWORD_S                12500
 #define APPLYINFO_DBA_PASSWORD_L                "dba-password"
+#define APPLYINFO_PARALLEL_S                    12501
+#define APPLYINFO_PARALLEL_L                    "parallel"
 
 /* genlocale option list */
 #define GENLOCALE_INPUT_PATH_S			'i'

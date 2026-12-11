@@ -1054,7 +1054,8 @@ valid options:\n\
   -p, --page=ID               page id; the -L option is required; default : 0\n\
   -v, --verbose               enable verbose status messages; default : disable\n\
   -i, --interval=S            print information every S secs\n\
-      --dba-password=PASS     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
+      --dba-password=PASS     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n\
+      --parallel              display the Parallel Apply Info section; the -a option is required\n
 
 $set 45 MSGCAT_UTIL_SET_ACLDB
 59 acldb cannot run as standalone mode.\n

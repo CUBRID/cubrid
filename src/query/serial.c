@@ -44,6 +44,8 @@
 #include "fault_injection.h"
 #include "xasl_cache.h"
 #include "thread_lockfree_hash_map.hpp"
+#include "writeset.hpp"
+#include "writeset_trace.hpp"
 #if defined (SERVER_MODE)
 #include "server_support.h"
 #endif /* SERVER_MODE */
@@ -1760,6 +1762,40 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
       else
 	{
 	  repl_log_insert_serial_write_back (thread_p, serial_oidp, key_val, serial_index, prior_val);
+	}
+
+      /* a write that is its own replication unit (flush-marked sysop) publishes its key at its SYSOP_END */
+      if (flush_mark)
+	{
+	  /* A serial update changes db_serial through the heap directly, so it never passes the index-loop
+	   * writeset collection. Collect the db_serial key here as this system operation's WRITE. If the
+	   * cached index is unavailable or the key cannot be collected, fall back to commit-order replication.
+	   * Failing here would not undo the change: the heap update above is redo-only, so aborting this system
+	   * operation would keep it on the master while dropping its replication record. */
+	  {
+	    LOG_TDES *serial_tdes = LOG_FIND_TDES (tran_index);
+
+	    if (serial_tdes != NULL && !serial_tdes->wset_fallback)
+	      {
+		if (BTID_IS_NULL (&serial_Cached_btid))
+		  {
+		    wset_switch_to_commit_order (serial_tdes, WSET_FALLBACK_KEY_UNAVAILABLE);
+		  }
+		else if (wset_add_write_key (serial_tdes, serial_class_oidp, &serial_Cached_btid.vfid, key_val)
+			 != NO_ERROR)
+		  {
+		    er_clear ();
+		    wset_switch_to_commit_order (serial_tdes, WSET_FALLBACK_KEY_UNAVAILABLE);
+		  }
+		else
+		  {
+		    WSET_TRACE (1, "SERIAL master collect trid=%d class_oid=%d|%d|%d index_vfid=%d|%d "
+				"fallback=%d\n", serial_tdes->trid, serial_class_oidp->volid,
+				serial_class_oidp->pageid, serial_class_oidp->slotid, serial_Cached_btid.vfid.volid,
+				serial_Cached_btid.vfid.fileid, (int) serial_tdes->wset_fallback);
+		  }
+	      }
+	  }
 	}
     }
 #endif /* SERVER_MODE */

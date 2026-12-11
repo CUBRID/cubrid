@@ -61,10 +61,12 @@
 #include "transaction_exec_token.hpp"
 #include "transaction_transient.hpp"
 #include "lockfree_circular_queue.hpp"
+#include "writeset_types.hpp"
 
 #include <unordered_set>
 #include <unordered_map>
 #include <queue>
+#include <vector>
 #include <assert.h>
 #if defined(SOLARIS)
 #include <netdb.h>		/* for MAXHOSTNAMELEN */
@@ -365,6 +367,13 @@ struct log_topops_addresses
 				 * system action */
   LOG_LSA posp_lsa;		/* The first address of a postpone log record for top system operation. We add this
 				 * since it is reset during recovery to the last reference postpone address. */
+  size_t wset_mark;		/* first writeset entry of this operation; independent replication units publish or
+				 * discard their range at SYSOP_END, while attached operations keep it for outer COMMIT */
+  bool repl_flushed;		/* replication records were appended to the log while this was the innermost open
+				 * system operation, so its SYSOP_END is where the slave must apply them */
+  bool repl_unit;		/* the operation flush-marked its replication records (serial update, INCR/DECR,
+				 * checksumdb): it commits on its own and is applied on the slave at its SYSOP_END */
+  int repl_unit_begin;		/* first replication record of the operation when repl_unit is set */
 };
 
 typedef struct log_topops_stack LOG_TOPOPS_STACK;
@@ -564,6 +573,15 @@ struct log_tdes
   void *first_save_entry;	/* first save entry for the transaction */
 
   int suppress_replication;	/* suppress writing replication logs when flag is set */
+
+    std::vector < LOG_WSET_ENTRY > wset_entries;	/* writeset keys collected this transaction */
+  bool wset_fallback;		/* transaction-wide commit-order fallback; collected keys are discarded and
+				 * collection stops. Key limits, statement replication, NaN or unavailable key index
+				 * information set this flag, and so does a key that cannot be collected for want of memory
+				 * or a key image (locator_wset_fall_back_on_key_error). */
+  WSET_FALLBACK_REASON wset_fallback_reason;	/* first fallback cause, counted at commit; statistics only */
+  LOG_LSA wset_dependency_lsa;	/* dependency carried by LOG_DUMMY_WSET_LABEL before COMMIT or independent SYSOP_END */
+  LOG_LSA wset_gap_lsa;		/* gap-free part of the dependency (LOG_REC_WSET_LABEL.gap_lsa) */
 
   struct lob_rb_root lob_locator_root;	/* all LOB locators to be created or delete during a transaction */
 

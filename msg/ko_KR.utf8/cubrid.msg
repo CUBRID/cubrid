@@ -1577,7 +1577,9 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 
 1434 CDC 또는 flashback 이 %4$lld|%5$d 에 기록된 변경의 out-of-row 값(head OOS OID %1$d|%2$d|%3$d)을 로그에서도 OOS 파일에서도 읽을 수 없습니다.
 
-1435 마지막 에러
+1435 Writeset 키 생성에 실패했습니다: %1$s.
+
+1436 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):

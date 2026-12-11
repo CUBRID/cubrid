@@ -74,7 +74,7 @@ target_include_directories(test_oos_sql_log_cache PRIVATE ${TEST_INCLUDES})
 add_test(NAME test_oos_sql_log_cache COMMAND test_oos_sql_log_cache)
 set_tests_properties(test_oos_sql_log_cache PROPERTIES TIMEOUT 30)
 
-# applylogdb OOS row state on retry and skip (CBRD-28560); no database is connected.
+# applylogdb OOS row state on retry and skip (CBRD-28560), on an apply worker; no database is connected.
 add_executable(test_oos_repl_retry test_oos_repl_retry.cpp)
 target_link_libraries(test_oos_repl_retry PRIVATE ${EP_LIBS} cubridcs GTest::gtest)
 target_compile_definitions(test_oos_repl_retry PRIVATE ${COMMON_DEFS} CS_MODE)

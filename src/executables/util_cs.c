@@ -4242,6 +4242,7 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
   bool check_applied_info, check_applied_info_temp, check_copied_info, check_copied_info_temp;
   bool check_master_info, check_master_info_temp, check_replica_info;
   bool verbose;
+  bool print_parallel_info;
   const char *log_path;
   char log_path_buf[PATH_MAX];
   int error = NO_ERROR;
@@ -4314,6 +4315,13 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
   verbose = utility_get_option_bool_value (arg_map, APPLYINFO_VERBOSE_S);
   dba_password = utility_get_option_string_value (arg_map, APPLYINFO_DBA_PASSWORD_S, 0);
 
+  /* --parallel adds the Parallel Apply Info section to the applied information, so it needs -a */
+  print_parallel_info = utility_get_option_bool_value (arg_map, APPLYINFO_PARALLEL_S);
+  if (print_parallel_info && !check_applied_info)
+    {
+      goto print_applyinfo_usage;
+    }
+
   interval = utility_get_option_int_value (arg_map, APPLYINFO_INTERVAL_S);
 
   if (interval < 0)
@@ -4380,7 +4388,8 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
 	      goto check_applied_info_end;
 	    }
 
-	  error = la_get_applied_log_info (database_name, log_path, check_replica_info, verbose, &applied_final_lsa);
+	  error = la_get_applied_log_info (database_name, log_path, check_replica_info, verbose, print_parallel_info,
+					   &applied_final_lsa);
 	  if (error != NO_ERROR)
 	    {
 	      check_applied_info_temp = false;
