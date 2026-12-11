@@ -763,16 +763,24 @@ dblink_declare_client_codeset (int conn_handle)
   return NO_ERROR;
 }
 
+/* The kinds of remote connection dblink_acquire_pooled_conn () hands out. A pooled connection always
+ * has autocommit off, because it commits with the local transaction. */
+typedef enum
+{
+  DBLINK_CONN_POOLED,		/* autocommit off, pooled: commits with the local transaction (2PC) */
+  DBLINK_CONN_AUTOCOMMIT,	/* autocommit on, not pooled: each statement commits on the remote */
+  DBLINK_CONN_STMT_TRAN		/* autocommit off, not pooled: the caller commits at statement end */
+} DBLINK_CONN_KIND;
+
 /*
  * dblink_acquire_pooled_conn () - shared helper: build the gateway connection URL, reuse a pooled
- *   remote connection within the local transaction (non-autocommit) or open a fresh one, and set
- *   its autocommit mode.  Unifies the connection acquisition duplicated across
+ *   remote connection within the local transaction or open a fresh one, and set its autocommit
+ *   mode from kind.  Unifies the connection acquisition duplicated across
  *   dblink_execute_query / dblink_connect_and_prepare / dblink_dml_open.
  *
- *   autocommit_mode : CCI autocommit to set on a freshly opened connection. CCI_AUTOCOMMIT_FALSE
- *                     → the connection is pooled (qmgr) and committed/rolled back with the local
- *                     transaction; otherwise a fresh connection is returned and the caller is
- *                     responsible for disconnecting it.
+ *   kind            : the kind of connection (DBLINK_CONN_KIND). Only DBLINK_CONN_POOLED is pooled
+ *                     (qmgr) and committed/rolled back with the local transaction. The other kinds
+ *                     return a fresh connection that the caller is responsible for disconnecting.
  *   is_dml          : passed as set_participant to qmgr_dblink_{find,add}_conn_handle so DML
  *                     connections join 2PC (committed/rolled back with the local transaction).
  *   errctx          : short operation context (e.g. "remote INSERT SELECT", "remote DELETE",
@@ -785,8 +793,9 @@ dblink_declare_client_codeset (int conn_handle)
  */
 static int
 dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char *user, const char *pwd,
-			    CCI_AUTOCOMMIT_MODE autocommit_mode, bool is_dml, const char *errctx, int *conn_handle_out)
+			    DBLINK_CONN_KIND kind, bool is_dml, const char *errctx, int *conn_handle_out)
 {
+  CCI_AUTOCOMMIT_MODE autocommit_mode = (kind == DBLINK_CONN_AUTOCOMMIT) ? CCI_AUTOCOMMIT_TRUE : CCI_AUTOCOMMIT_FALSE;
   int ret, conn_handle = -1;
   T_CCI_ERROR err_buf;
   char conn_url[MAX_LEN_CONNECTION_URL] = { 0, };
@@ -806,8 +815,8 @@ dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char
       return ER_DBLINK;
     }
 
-  /* reuse a pooled connection only when it lives across statements (non-autocommit) */
-  if (autocommit_mode == CCI_AUTOCOMMIT_FALSE)
+  /* reuse a pooled connection only when it lives across statements */
+  if (kind == DBLINK_CONN_POOLED)
     {
       conn_handle = qmgr_dblink_find_conn_handle (thread_p, (char *) url, (char *) user, (char *) pwd, is_dml);
     }
@@ -836,7 +845,7 @@ dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char
 	  return ER_DBLINK;
 	}
 
-      if (autocommit_mode == CCI_AUTOCOMMIT_FALSE)
+      if (kind == DBLINK_CONN_POOLED)
 	{
 	  ret = qmgr_dblink_add_conn_handle (thread_p, conn_handle, (char *) url, (char *) user, (char *) pwd, is_dml);
 	  if (ret < 0)
@@ -862,9 +871,10 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
   char *password = spec->s.dblink_node.conn_password;
   char *sql_text = spec->s.dblink_node.conn_sql;
 
-  /* acquire pooled remote connection (honors DBLINK_AUTO_COMMIT; DML = 2PC participant when pooled) */
+  /* acquire a remote connection (honors DBLINK_AUTO_COMMIT; DML = 2PC participant when pooled) */
   ret = dblink_acquire_pooled_conn (thread_p, spec->s.dblink_node.conn_url, user_name, password,
-				    (CCI_AUTOCOMMIT_MODE) dblink_auto_commit, true, "dblink query", &conn_handle);
+				    dblink_auto_commit ? DBLINK_CONN_AUTOCOMMIT : DBLINK_CONN_POOLED, true, "dblink query",
+				    &conn_handle);
   if (ret != NO_ERROR)
     {
       return ret;
@@ -941,9 +951,9 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
   char *sql_text = spec->s.dblink_node.conn_sql;
   T_CCI_CUBRID_STMT stmt_type;
 
-  /* acquire pooled remote connection (honors DBLINK_AUTO_COMMIT; scan = not a 2PC participant) */
+  /* acquire a remote connection (honors DBLINK_AUTO_COMMIT; scan = not a 2PC participant) */
   ret = dblink_acquire_pooled_conn (thread_p, spec->s.dblink_node.conn_url, user_name, password,
-				    (CCI_AUTOCOMMIT_MODE) dblink_auto_commit, false, "dblink scan",
+				    dblink_auto_commit ? DBLINK_CONN_AUTOCOMMIT : DBLINK_CONN_POOLED, false, "dblink scan",
 				    &scan_info->conn_handle);
   if (ret != NO_ERROR)
     {
@@ -2164,30 +2174,23 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
 
   if (dblink_auto_commit)
     {
-      /* CCI_AUTOCOMMIT_TRUE keeps the helper from pooling the connection. Autocommit is then
-       * turned off, so the rows commit together when the statement succeeds, not one by one. */
-      ret = dblink_acquire_pooled_conn (thread_p, sink->url, sink->user, sink->pwd, CCI_AUTOCOMMIT_TRUE, true,
+      /* Not pooled, with autocommit off, so the rows commit together when the statement succeeds,
+       * not one by one. */
+      ret = dblink_acquire_pooled_conn (thread_p, sink->url, sink->user, sink->pwd, DBLINK_CONN_STMT_TRAN, true,
 					errctx, &state->conn_handle);
       if (ret != NO_ERROR)
 	{
 	  return ret;
 	}
       state->commit_at_stmt_end = true;
-
-      if (cci_set_autocommit (state->conn_handle, CCI_AUTOCOMMIT_FALSE) < 0)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "set autocommit error");
-	  dblink_dml_forget_conn (state);
-	  return ER_DBLINK;
-	}
     }
   else
     {
-      /* Acquire pooled remote connection: CCI_AUTOCOMMIT_FALSE + DML 2PC participant,
+      /* Acquire pooled remote connection: autocommit off + DML 2PC participant,
        * for all-or-nothing. Shared with the scan/push paths via dblink_acquire_pooled_conn.
        * The connection is committed/rolled back + disconnected by qmgr_check_dblink_trans()
        * at local txn end. */
-      ret = dblink_acquire_pooled_conn (thread_p, sink->url, sink->user, sink->pwd, CCI_AUTOCOMMIT_FALSE, true,
+      ret = dblink_acquire_pooled_conn (thread_p, sink->url, sink->user, sink->pwd, DBLINK_CONN_POOLED, true,
 					errctx, &state->conn_handle);
       if (ret != NO_ERROR)
 	{
