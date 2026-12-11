@@ -13686,9 +13686,11 @@ opt_from_clause
 			      (node->info.query.q.select.using_index ?
 			       parser_make_link (node->info.query.q.select.using_index, $9) : $9);
 
-                            /* Only allow PT_INCR/PT_DECR in a SELECT list when parser_select_level == 1.
-                             * WITH INCREMENT FOR/DECREMENT FOR skips this syntax check.
-                             * pt_fold_const_expr rechecks and a semantic error occurs if usage is invalid. */
+			    if ($10 != NULL && parser_select_level != 1)
+			      {
+				PT_ERRORf (this_parser, $10, "%s can be used at top select statement only.",
+					   ($10->info.expr.op == PT_DECR) ? "WITH DECREMENT FOR" : "WITH INCREMENT FOR");
+			      }
 			    node->info.query.q.select.with_increment = $10;
 			    node->info.query.id = (UINTPTR) node;
 

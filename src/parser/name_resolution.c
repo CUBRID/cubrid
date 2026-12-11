@@ -7527,6 +7527,61 @@ pt_find_entity (PARSER_CONTEXT * parser, const PT_NODE * scope, UINTPTR id)
 }
 
 /*
+ * pt_find_click_counter_spec () - find the spec of a click counter target
+ *   return: the spec, or NULL if it is not in the FROM of the query or of a branch of the set operation
+ *   parser(in): the parser context
+ *   query(in): the query that holds the click counter in its SELECT list
+ *   arg(in): the argument of the click counter, a name or a path expression
+ *
+ * Note: the spec of a selector variable, as y in x.r{y}, is replaced in the FROM by a placeholder, and the path spec
+ *       of x is returned for it.
+ */
+PT_NODE *
+pt_find_click_counter_spec (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * arg)
+{
+  PT_NODE *from, *spec;
+  UINTPTR spec_id;
+
+  switch (query->node_type)
+    {
+    case PT_SELECT:
+      if (arg->node_type == PT_NAME)
+	{
+	  spec_id = arg->info.name.spec_id;
+	}
+      else if (arg->node_type == PT_DOT_)
+	{
+	  spec_id = arg->info.dot.arg2->info.name.spec_id;
+	}
+      else
+	{
+	  return NULL;
+	}
+
+      from = query->info.query.q.select.from;
+      spec = pt_find_entity (parser, from, spec_id);
+      if (spec != NULL && spec->info.spec.derived_table_type == PT_IS_WHACKED_SPEC)
+	{
+	  spec = pt_find_path_entity (parser, from, spec);
+	}
+      return spec;
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      spec = pt_find_click_counter_spec (parser, query->info.query.q.union_.arg1, arg);
+      if (spec == NULL)
+	{
+	  spec = pt_find_click_counter_spec (parser, query->info.query.q.union_.arg2, arg);
+	}
+      return spec;
+
+    default:
+      return NULL;
+    }
+}
+
+/*
  * pt_find_path_entity () -
  *   return: the entity spec of a path entity of a spec in the scope with
  * 	     an id matching the whacked placeholder spec
