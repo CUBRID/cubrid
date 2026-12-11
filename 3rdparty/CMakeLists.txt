@@ -159,6 +159,32 @@ else()
 endif()
 message(STATUS "Build 3rdparty libraries with make -j${3RDPARTY_NPROC}")
 
+if(UNIX AND NOT CMAKE_GENERATOR MATCHES "Ninja")
+  message(FATAL_ERROR "The bundled 3rdparty build requires the Ninja generator (cmake -G Ninja).")
+endif()
+set(3RDPARTY_MAKE make -j${3RDPARTY_NPROC} AUTOCONF=: AUTOHEADER=: AUTOMAKE=: ACLOCAL=:)
+
+# How CUBRID waits for these libraries. Ninja holds every object of a target until
+# all of the target's dependencies finish, so making the engine depend on whole
+# libraries keeps all engine compilation idle until the slowest library is built.
+# Instead:
+#  - EP_TARGETS lists the steps after which a library's headers exist. Engine
+#    targets depend on these, so compilation starts as soon as the headers it can
+#    include are there. Most headers come straight from the extracted sources, so
+#    for most libraries that is the download step.
+#  - <LIB>_LIBS name archives that the library's build step itself writes and
+#    declares as BUILD_BYPRODUCTS. A target that links one therefore waits for that
+#    build step file-by-file, without waiting at compile time.
+#  - Libraries whose sources hold private headers next to the public ones (expat,
+#    libedit, OpenSSL) get a "headers" step that copies the public headers alone into
+#    ${3RDPARTY_LIBS_DIR}/include; exposing their source directories would let a
+#    private header such as libedit's search.h shadow a system one. An object reads
+#    only headers of steps it waited for, so the shared directory is safe.
+#  - unixODBC headers include a configure-generated unixodbc.h, so only the gateway
+#    targets that use them depend on the whole libodbc target (see
+#    broker/CMakeLists.txt).
+set(3RDPARTY_INCLUDE_DIR ${3RDPARTY_LIBS_DIR}/include)
+
 # For Windows
 if(WIN32)
   # directory path for Windows
@@ -243,27 +269,33 @@ endif(NOT BISON_FOUND OR NOT FLEX_FOUND)
 set(LIBEXPAT_TARGET libexpat)
 if(WITH_LIBEXPAT STREQUAL "EXTERNAL")
   if(UNIX)
-    set(LIBEXPAT_LIBS ${3RDPARTY_LIBS_DIR}/lib/libexpat.a)
-    set(LIBEXPAT_INCLUDES ${3RDPARTY_LIBS_DIR}/include/expat)
+    set(LIBEXPAT_LIBS ${3RDPARTY_LIBS_DIR}/Build/libexpat/lib/.libs/libexpat.a)
+    set(LIBEXPAT_INCLUDES ${3RDPARTY_INCLUDE_DIR})
     ADD_BY_PRODUCTS_VARIABLE ("LIBEXPAT" ${LIBEXPAT_LIBS})
     externalproject_add(${LIBEXPAT_TARGET}
       URL                  ${WITH_LIBEXPAT_URL}
       URL_HASH             ${WITH_LIBEXPAT_URL_HASH}
       LOG_CONFIGURE        TRUE
       LOG_BUILD            TRUE
-      LOG_INSTALL          TRUE
       TIMEOUT              600
       DOWNLOAD_NO_PROGRESS 1
+      STEP_TARGETS         headers
       # CentOS 6 (glibc 2.12, kernel headers 2.6.32) exposes no getrandom/getentropy/
       # arc4random nor the SYS_getrandom syscall, so expat's build-time entropy source
       # detection fails with an #error. --with-dev-urandom adds /dev/urandom as a further
       # fallback; newer hosts still pick getentropy or getrandom ahead of it. Prefer the
       # configure option over defining XML_DEV_URANDOM through CPPFLAGS, so that the
       # configure summary and expat_config.h record what was actually built.
-      CONFIGURE_COMMAND    ${DEFAULT_CONFIGURE_OPTS} --without-xmlwf  --without-docbook --with-dev-urandom
-      BUILD_COMMAND        make AUTOCONF=: AUTOHEADER=: AUTOMAKE=: ACLOCAL=:
-      INSTALL_COMMAND      make install AUTOCONF=: AUTOHEADER=: AUTOMAKE=: ACLOCAL=:
+      CONFIGURE_COMMAND    ${DEFAULT_CONFIGURE_OPTS} --without-xmlwf --without-docbook --with-dev-urandom
+                           --without-examples --without-tests --disable-dependency-tracking
+      BUILD_COMMAND        ${3RDPARTY_MAKE} -C lib all
+      INSTALL_COMMAND      ""
       "${LIBEXPAT_BYPRODUCTS}"
+      )
+    externalproject_add_step(${LIBEXPAT_TARGET} headers
+      COMMAND   ${CMAKE_COMMAND} -E make_directory ${3RDPARTY_INCLUDE_DIR}
+      COMMAND   ${CMAKE_COMMAND} -E copy_if_different <SOURCE_DIR>/lib/expat.h <SOURCE_DIR>/lib/expat_external.h ${3RDPARTY_INCLUDE_DIR}
+      DEPENDEES download
       )
   elseif(WIN32)
     set(LIBEXPAT_LIBS ${WINDOWS_EXTERNAL_LIB_DIR}/libexpat.lib)
@@ -282,7 +314,7 @@ elseif(WITH_LIBEXPAT STREQUAL "SYSTEM")
     message(STATUS "Found expat headers: ${LIBEXPAT_INCLUDES}")
   endif(UNIX)
 endif()
-list(APPEND EP_TARGETS ${LIBEXPAT_TARGET})
+list(APPEND EP_TARGETS ${LIBEXPAT_TARGET}-headers)
 list(APPEND EP_INCLUDES ${LIBEXPAT_INCLUDES})
 list(APPEND EP_LIBS ${LIBEXPAT_LIBS})
 
@@ -298,25 +330,33 @@ list(APPEND EP_LIBS ${LIBEXPAT_LIBS})
 if(UNIX)
   set(LIBEDIT_TARGET libedit)
   if(WITH_LIBEDIT STREQUAL "EXTERNAL")
-    set(LIBEDIT_LIBS ${3RDPARTY_LIBS_DIR}/lib/libedit.a)
-    set(LIBEDIT_INCLUDES ${3RDPARTY_LIBS_DIR}/include)
+    set(LIBEDIT_LIBS ${3RDPARTY_LIBS_DIR}/Build/libedit/src/.libs/libedit.a)
+    set(LIBEDIT_INCLUDES ${3RDPARTY_INCLUDE_DIR})
     ADD_BY_PRODUCTS_VARIABLE ("LIBEDIT" ${LIBEDIT_LIBS})
     externalproject_add(${LIBEDIT_TARGET}
       URL                  ${WITH_LIBEDIT_URL}
       URL_HASH             ${WITH_LIBEDIT_URL_HASH}
       LOG_BUILD            TRUE
-      LOG_INSTALL          TRUE
       TIMEOUT              600
       DOWNLOAD_NO_PROGRESS 1
+      STEP_TARGETS         headers
       CONFIGURE_COMMAND    "LDFLAGS=-L${3RDPARTY_LIBS_DIR}" ${DEFAULT_CONFIGURE_OPTS} LIBS=-ldl
-      BUILD_COMMAND        make all AUTOCONF=: AUTOHEADER=: AUTOMAKE=: ACLOCAL=:
-      INSTALL_COMMAND      make install AUTOCONF=: AUTOHEADER=: AUTOMAKE=: ACLOCAL=:
+                           --disable-examples --disable-dependency-tracking
+      # src/ only; "all" there also generates the BUILT_SOURCES headers libedit needs.
+      BUILD_COMMAND        ${3RDPARTY_MAKE} -C src all
+      INSTALL_COMMAND      ""
       "${LIBEDIT_BYPRODUCTS}"
+      )
+    externalproject_add_step(${LIBEDIT_TARGET} headers
+      COMMAND   ${CMAKE_COMMAND} -E make_directory ${3RDPARTY_INCLUDE_DIR}/editline
+      COMMAND   ${CMAKE_COMMAND} -E copy_if_different <SOURCE_DIR>/src/editline/readline.h ${3RDPARTY_INCLUDE_DIR}/editline
+      COMMAND   ${CMAKE_COMMAND} -E copy_if_different <SOURCE_DIR>/src/histedit.h ${3RDPARTY_INCLUDE_DIR}
+      DEPENDEES download
       )
     if(TARGET ${LIBNCURSES_TARGET})
       add_dependencies(${LIBEDIT_TARGET} ${LIBNCURSES_TARGET})
     endif()
-    list(APPEND EP_TARGETS ${LIBEDIT_TARGET})
+    list(APPEND EP_TARGETS ${LIBEDIT_TARGET}-headers)
   elseif(WITH_LIBEDIT STREQUAL "SYSTEM")
     find_library(LIBEDIT_LIBS NAMES libedit.a PATHS ${WITH_EXTERNAL_LIBS_PATH} ${WITH_LIBEDIT_ROOT_PATH}/lib REQUIRED)
     find_path(LIBEDIT_INCLUDES NAMES editline/readline.h histedit.h PATHS ${WITH_EXTERNAL_HEADERS_PATH} ${WITH_LIBEDIT_ROOT_PATH}/include REQUIRED)
@@ -362,12 +402,18 @@ else()
     # drop -O3, so the level is restated here. Without this the archive is built
     # without -fPIC and cannot be linked into libcubridcs.so.
     # The liblz4.a target skips the shared library, which CUBRID does not use.
-    BUILD_COMMAND         make -C lib "USERCFLAGS=-O3 ${3RDPARTY_COMMON_FLAGS}" liblz4.a
+    #
+    # The liblz4.a rule compiles all sources in one compiler call, so it cannot run in
+    # parallel. Build the objects through make's implicit rule, which expands the same
+    # CFLAGS and CPPFLAGS, then archive them as that rule does.
+    STEP_TARGETS          download
+    BUILD_COMMAND         ${3RDPARTY_MAKE} -C lib "USERCFLAGS=-O3 ${3RDPARTY_COMMON_FLAGS}" lz4.o lz4file.o lz4frame.o lz4hc.o xxhash.o
+          COMMAND         ${CMAKE_AR} rcs lib/liblz4.a lib/lz4.o lib/lz4file.o lib/lz4frame.o lib/lz4hc.o lib/xxhash.o
     INSTALL_COMMAND       ""                  # suppress install
     "${LZ4_BYPRODUCTS}"
   )
 endif()
-list(APPEND EP_TARGETS ${LZ4_TARGET})
+list(APPEND EP_TARGETS ${LZ4_TARGET}-download)
 list(APPEND EP_LIBS ${LZ4_LIBS})
 list(APPEND EP_INCLUDES ${LZ4_INCLUDES})
 
@@ -387,15 +433,14 @@ if(WITH_LIBOPENSSL STREQUAL "EXTERNAL")
     set(LIBOPENSSL_TARGET libopenssl)
     #compile OpenSSL library given an internet url to a OpenSSL archive
     #e.g. https://www.openssl.org/source/openssl-3.5.7.tar.gz
-    set(LIBOPENSSL_LIBS ${3RDPARTY_LIBS_DIR}/lib/libssl.a ${3RDPARTY_LIBS_DIR}/lib/libcrypto.a)
-    set(LIBOPENSSL_INCLUDES ${3RDPARTY_LIBS_DIR}/include)
+    set(LIBOPENSSL_LIBS ${3RDPARTY_LIBS_DIR}/Build/libopenssl/libssl.a ${3RDPARTY_LIBS_DIR}/Build/libopenssl/libcrypto.a)
+    set(LIBOPENSSL_INCLUDES ${3RDPARTY_INCLUDE_DIR})
     ADD_BY_PRODUCTS_VARIABLE ("LIBOPENSSL" ${LIBOPENSSL_LIBS})
     externalproject_add(${LIBOPENSSL_TARGET}
       URL                  ${WITH_LIBOPENSSL_URL}
       URL_HASH             ${WITH_LIBOPENSSL_URL_HASH}
       LOG_CONFIGURE        TRUE
       LOG_BUILD            TRUE
-      LOG_INSTALL          TRUE
       # 50 MB, an order of magnitude larger than the other tarballs: 600s would demand
       # a sustained 87 KB/s. INACTIVITY_TIMEOUT still fails a dead connection fast.
       TIMEOUT              1800
@@ -405,13 +450,26 @@ if(WITH_LIBOPENSSL STREQUAL "EXTERNAL")
       # provider into libcrypto so DES-ECB is usable via OSSL_PROVIDER_add_builtin()
       # without shipping an external ossl-modules/legacy module.
       #
-      # no-tests/no-docs + the build_sw target: OpenSSL 3.x puts every fuzz and test
-      # binary in PROGRAMS, and "all" is "build_sw build_docs". install_sw needs
-      # neither, and building them costs ~20 minutes and ~1.5 GB of objects.
-      CONFIGURE_COMMAND    <SOURCE_DIR>/config --prefix=${3RDPARTY_LIBS_DIR} --libdir=lib no-shared no-module no-tests no-docs # ${DEFAULT_CONFIGURE_OPTS}
-      BUILD_COMMAND        make -j${3RDPARTY_NPROC} build_sw AUTOCONF=: AUTOHEADER=: AUTOMAKE=: ACLOCAL=:
-      INSTALL_COMMAND      make install_sw AUTOCONF=: AUTOHEADER=: AUTOMAKE=: ACLOCAL=:
+      # no-tests/no-docs/no-apps + the build_libs target: OpenSSL 3.x puts every fuzz
+      # and test binary in PROGRAMS, and "all" is "build_sw build_docs". CUBRID links
+      # libssl.a and libcrypto.a only, from the build tree; nothing is installed.
+      CONFIGURE_COMMAND    <SOURCE_DIR>/config --prefix=${3RDPARTY_LIBS_DIR} --libdir=lib no-shared no-module no-tests no-docs no-apps # ${DEFAULT_CONFIGURE_OPTS}
+      BUILD_COMMAND        ${3RDPARTY_MAKE} build_libs
+      INSTALL_COMMAND      ""
+      STEP_TARGETS         headers
       "${LIBOPENSSL_BYPRODUCTS}"
+      )
+    # The public headers are complete once build_generated writes the generated ones
+    # (opensslv.h, configuration.h, ...) into the build tree; the rest are in the
+    # sources. Engine compilation waits for this step rather than the whole library.
+    externalproject_add_step(${LIBOPENSSL_TARGET} headers
+      COMMAND   ${3RDPARTY_MAKE} build_generated
+      COMMAND   ${CMAKE_COMMAND} -E make_directory ${3RDPARTY_INCLUDE_DIR}/openssl
+      COMMAND   sh -c "cp -p <SOURCE_DIR>/include/openssl/*.h <BINARY_DIR>/include/openssl/*.h ${3RDPARTY_INCLUDE_DIR}/openssl/"
+      WORKING_DIRECTORY <BINARY_DIR>
+      COMMENT   "Generating OpenSSL headers"
+      DEPENDEES configure
+      DEPENDERS build
       )
     # unix-Makefile.tmpl does an unconditional "use Time::Piece", which minimal Perl
     # installs do not ship. Hang the check off the download step so that it follows the
@@ -431,7 +489,7 @@ if(WITH_LIBOPENSSL STREQUAL "EXTERNAL")
       DEPENDEES download
       DEPENDERS configure
       )
-    list(APPEND EP_TARGETS ${LIBOPENSSL_TARGET})
+    list(APPEND EP_TARGETS ${LIBOPENSSL_TARGET}-headers)
   else(UNIX)
     set(LIBOPENSSL_LIBS ${WINDOWS_EXTERNAL_DIR}/openssl/lib/libssl.lib)
     list(APPEND LIBOPENSSL_LIBS ${WINDOWS_EXTERNAL_DIR}/openssl/lib/libcrypto.lib)
@@ -469,17 +527,26 @@ if(WITH_LIBUNIXODBC STREQUAL "EXTERNAL")
       LOG_INSTALL          TRUE
       TIMEOUT              600
       DOWNLOAD_NO_PROGRESS 1
-      CONFIGURE_COMMAND    <SOURCE_DIR>/configure --prefix=${3RDPARTY_LIBS_DIR} # ${DEFAULT_CONFIGURE_OPTS}
-      BUILD_COMMAND        make AUTOCONF=: AUTOHEADER=: AUTOMAKE=: ACLOCAL=:
-      INSTALL_COMMAND      make install AUTOCONF=: AUTOHEADER=: AUTOMAKE=: ACLOCAL=:
+      CONFIGURE_COMMAND    <SOURCE_DIR>/configure --prefix=${3RDPARTY_LIBS_DIR} --disable-dependency-tracking --enable-readline=no # ${DEFAULT_CONFIGURE_OPTS}
+      # CUBRID uses libodbc.so and the ODBC headers only: build the driver manager and
+      # the convenience libraries it links, not the tools (isql, odbcinst, ...),
+      # libodbccr or libodbcinst, and install only the library and the headers.
+      BUILD_COMMAND        ${3RDPARTY_MAKE} -C extras
+            COMMAND        ${3RDPARTY_MAKE} -C log
+            COMMAND        ${3RDPARTY_MAKE} -C lst
+            COMMAND        ${3RDPARTY_MAKE} -C ini
+            COMMAND        ${3RDPARTY_MAKE} -C libltdl
+            COMMAND        ${3RDPARTY_MAKE} -C odbcinst
+            COMMAND        ${3RDPARTY_MAKE} -C DriverManager
+      INSTALL_COMMAND      ${3RDPARTY_MAKE} -C DriverManager install
+            COMMAND        ${3RDPARTY_MAKE} -C include install
       "${LIBUNIXODBC_BYPRODUCTS}"
       )
-    list(APPEND EP_TARGETS ${LIBUNIXODBC_TARGET})
   endif(UNIX)
 else(WITH_LIBUNIXODBC STREQUAL "EXTERNAL")
     message(FATAL_ERROR "Invalid WITH_LIBUNIXODBC option value ${WITH_LIBUNIXODBC}")
 endif(WITH_LIBUNIXODBC STREQUAL "EXTERNAL")
-list(APPEND EP_INCLUDES ${LIBUNIXODBC_INCLUDES})
+# not in EP_INCLUDES: only the gateway targets include the ODBC headers
 
 # rapidjson
 set(RAPIDJSON_TARGET rapidjson)
@@ -496,12 +563,10 @@ externalproject_add(${RAPIDJSON_TARGET}
   LOG_INSTALL          TRUE
   TIMEOUT              600
   DOWNLOAD_NO_PROGRESS 1
-  # don't install
+  # header-only: CUBRID reads include/ from the extracted sources
+  CONFIGURE_COMMAND    ""
+  BUILD_COMMAND        ""
   INSTALL_COMMAND      ""
-  # don't build test, doc and examples
-  CMAKE_CACHE_ARGS     -DRAPIDJSON_BUILD_TESTS:STRING=off
-                       -DRAPIDJSON_BUILD_DOC:STRING=off
-                       -DRAPIDJSON_BUILD_EXAMPLES:STRING=off
   "${RAPIDJSON_BYPRODUCTS}"
 )
 
@@ -526,8 +591,10 @@ if(WITH_RE2 STREQUAL "EXTERNAL")
       BUILD_IN_SOURCE true        # re2 Makefile is designed to run locally
       # no append hook, so restate the level from the Makefile's "CXXFLAGS ?= -O3 -g".
       # No CFLAGS: re2 has no C sources and its Makefile never reads CFLAGS.
-      BUILD_COMMAND make "CXXFLAGS=-O3 ${3RDPARTY_COMMON_FLAGS}"
+      # obj/libre2.a only: the default target also builds the shared library.
+      BUILD_COMMAND ${3RDPARTY_MAKE} "CXXFLAGS=-O3 ${3RDPARTY_COMMON_FLAGS}" obj/libre2.a
       INSTALL_COMMAND ""
+      STEP_TARGETS download
       "${RE2_BYPRODUCTS}"
     )
   else(UNIX)
@@ -543,7 +610,7 @@ else(WITH_RE2 STREQUAL "EXTERNAL")
   message(FATAL_ERROR "Invalid WITH_RE2 option value ${WITH_RE2}")
 endif()
 # add to external project targets
-list(APPEND EP_TARGETS ${RE2_TARGET})
+list(APPEND EP_TARGETS ${RE2_TARGET}-download)
 list(APPEND EP_LIBS ${RE2_LIBS})
 list(APPEND EP_INCLUDES ${RE2_INCLUDES})
 
@@ -553,9 +620,10 @@ if(WITH_LIBTBB STREQUAL "EXTERNAL")
   if(UNIX)
     #compile TBB library given an internet url to a TBB archive
     #e.g. https://github.com/oneapi-src/oneTBB/archive/refs/tags/v2021.11.0.tar.gz
-    set(LIBTBB_LIBS ${3RDPARTY_LIBS_DIR}/lib/libtbb.a)
-    set(LIBTBB_INCLUDES ${3RDPARTY_LIBS_DIR}/Source/libtbb/include/tbb ${3RDPARTY_LIBS_DIR}/Source/libtbb/include/oneapi ${3RDPARTY_LIBS_DIR}/Source/libtbb/include/oneapi/tbb ${3RDPARTY_LIBS_DIR}/Source/libtbb/include/oneapi/tbb/detail)
-    set(LIBTBB_CONFIGURE -DCMAKE_INSTALL_PREFIX=${3RDPARTY_LIBS_DIR} -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_CXX_FLAGS=-DTBB_ALLOCATOR_TRAITS_BROKEN -D__TBB_DYNAMIC_LOAD_ENABLED=0 -DTBBMALLOC_BUILD=OFF -DTBBMALLOC_PROXY_BUILD=OFF -DTBB_TEST=OFF -DTBB_ENABLE_IPO=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release)
+    # TBB_OUTPUT_DIR_BASE fixes the output directory, which otherwise names the compiler and its version.
+    set(LIBTBB_LIBS ${3RDPARTY_LIBS_DIR}/Source/libtbb/tbb_release/libtbb.a)
+    set(LIBTBB_INCLUDES ${3RDPARTY_LIBS_DIR}/Source/libtbb/include ${3RDPARTY_LIBS_DIR}/Source/libtbb/include/tbb ${3RDPARTY_LIBS_DIR}/Source/libtbb/include/oneapi ${3RDPARTY_LIBS_DIR}/Source/libtbb/include/oneapi/tbb ${3RDPARTY_LIBS_DIR}/Source/libtbb/include/oneapi/tbb/detail)
+    set(LIBTBB_CONFIGURE -DCMAKE_INSTALL_PREFIX=${3RDPARTY_LIBS_DIR} -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_CXX_FLAGS=-DTBB_ALLOCATOR_TRAITS_BROKEN -D__TBB_DYNAMIC_LOAD_ENABLED=0 -DTBBMALLOC_BUILD=OFF -DTBBMALLOC_PROXY_BUILD=OFF -DTBB_TEST=OFF -DTBB_ENABLE_IPO=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DTBB_OUTPUT_DIR_BASE=tbb)
     ADD_BY_PRODUCTS_VARIABLE ("LIBTBB" ${LIBTBB_LIBS})
     externalproject_add(${LIBTBB_TARGET}
       URL                  ${WITH_LIBTBB_URL}
@@ -567,12 +635,13 @@ if(WITH_LIBTBB STREQUAL "EXTERNAL")
       DOWNLOAD_NO_PROGRESS 1
       CONFIGURE_COMMAND    ${CMAKE_COMMAND} ${LIBTBB_CONFIGURE}
       BUILD_IN_SOURCE      TRUE
-      BUILD_COMMAND        make -j${3RDPARTY_NPROC}
-      INSTALL_COMMAND      make -j${3RDPARTY_NPROC} install
+      BUILD_COMMAND        make -j${3RDPARTY_NPROC} tbb
+      INSTALL_COMMAND      ""
+      STEP_TARGETS         download
       "${LIBTBB_BYPRODUCTS}"
     )
 
-    list(APPEND TBB_TARGETS ${LIBTBB_TARGET})
+    list(APPEND TBB_TARGETS ${LIBTBB_TARGET}-download)
     list(APPEND TBB_INCLUDES ${LIBTBB_INCLUDES})
     list(APPEND TBB_LIBS ${LIBTBB_LIBS})
   endif(UNIX)

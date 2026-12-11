@@ -303,10 +303,13 @@ SET_SOURCE_FILES_PROPERTIES(
 
 add_library(cas_cgw_lib STATIC ${CAS_CGW_LIB_SOURCES})
 target_compile_definitions(cas_cgw_lib PRIVATE ${BROKER_DEFS} CAS_FOR_CGW)
-target_include_directories(cas_cgw_lib PRIVATE ${EP_INCLUDES})
+target_include_directories(cas_cgw_lib PRIVATE ${EP_INCLUDES} ${LIBUNIXODBC_INCLUDES})
 target_link_libraries(cas_cgw_lib PRIVATE cas_common_lib cubridcs)
 
 if(UNIX)
+  # unixODBC headers include its configure-generated unixodbc.h, so wait for the whole
+  # library here; no other target waits for it (see 3rdparty/CMakeLists.txt).
+  add_dependencies(cas_cgw_lib ${LIBUNIXODBC_TARGET})
   target_link_libraries(cas_cgw_lib LINK_PRIVATE rt ${LIBUNIXODBC_LIBS})
 else(UNIX)
   target_link_libraries(cas_cgw_lib LINK_PRIVATE ws2_32 dbghelp ${LIBOPENSSL_LIBS} odbc32 odbccp32)
@@ -355,9 +358,6 @@ target_include_directories(cub_cas PRIVATE ${EP_INCLUDES})
 target_link_libraries(cub_cas LINK_PRIVATE cas_common_lib cubridcs)
 if(UNIX)
   target_link_libraries(cub_cas LINK_PRIVATE rt ${LIBOPENSSL_LIBS})
-  if(TARGET ${LIBOPENSSL_TARGET})
-    add_dependencies(cub_cas ${LIBOPENSSL_TARGET})
-  endif()
 else(UNIX)
   target_link_libraries(cub_cas LINK_PRIVATE ws2_32 dbghelp ${LIBOPENSSL_LIBS})
 endif(UNIX)
@@ -387,13 +387,10 @@ endif(UNIX)
 
 add_executable(cub_cas_cgw WIN32 ${CUB_CAS_CGW_SOURCES})
 target_compile_definitions(cub_cas_cgw PRIVATE ${BROKER_DEFS} CAS_FOR_CGW CAS_CUBRID)
-target_include_directories(cub_cas_cgw PRIVATE ${EP_INCLUDES})
+target_include_directories(cub_cas_cgw PRIVATE ${EP_INCLUDES} ${LIBUNIXODBC_INCLUDES})
 target_link_libraries(cub_cas_cgw LINK_PRIVATE cas_cgw_lib cas_common_lib cubridcs)
 if(UNIX)
   target_link_libraries(cub_cas_cgw LINK_PRIVATE ${LIBOPENSSL_LIBS})
-  if(TARGET ${LIBOPENSSL_TARGET})
-    add_dependencies(cub_cas_cgw ${LIBOPENSSL_TARGET})
-  endif()
 endif(UNIX)
 
 
