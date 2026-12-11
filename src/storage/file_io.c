@@ -2226,8 +2226,12 @@ fileio_expand_to (THREAD_ENTRY * thread_p, VOLID vol_id, DKNPAGES size_npages, D
 #if defined(WINDOWS) && defined(SERVER_MODE)
   pthread_mutex_unlock (io_mutex);
 #endif /* WINDOWS && SERVER_MODE */
-  /* safe-guard: current size is rounded to IO_PAGESIZE... unless it crashed during an expand */
-  assert (!LOG_ISRESTARTED () || (current_size % IO_PAGESIZE) == 0);
+  /* The size is not always a multiple of IO_PAGESIZE, also while the server runs. The pages of an expansion go
+   * through the double write buffer, so the file grows after the expansion returned, when the flush thread appends
+   * them; a buffered write moves the file size a file system page at a time, and the lseek () above of the next
+   * expansion of the volume may see the size in the middle of an IO page (CBRD-28812). A crash during an expansion
+   * leaves a part of a page at the end too, which the first expansion after the restart sees. start_pageid below
+   * rounds the size down, so the page that was being written is initialized again, with the same contents. */
 
   /* compute new size */
   new_size = ((size_t) size_npages) * IO_PAGESIZE;
