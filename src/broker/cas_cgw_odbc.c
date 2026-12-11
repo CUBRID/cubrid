@@ -1627,9 +1627,10 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    break;
 	  }
 
-	/* db_datetime_encode () checks only the date, and a client may send any millisecond. Past 999, MySQL would take
+	/* db_datetime_encode () checks only the date, and a client may send any time. Refuse what the TIMESTAMP branch
+	 * refuses with db_time_encode (), and a millisecond past 999: MySQL would store -1:04:06 as 01:04:06 and take
 	 * 5000 ms as .5000, half a second, and the Oracle nanoseconds would leave the range of the fraction or overflow. */
-	if (ms < 0 || ms > 999)
+	if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 || ms < 0 || ms > 999)
 	  {
 	    err_code = ER_TIME_CONVERSION;
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err_code, 0);
