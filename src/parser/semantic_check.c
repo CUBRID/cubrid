@@ -11232,6 +11232,50 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
 }
 
 /*
+ * pt_semi_anti_do_not_fold_pre () - walk helper: set the do_not_fold flag of each expression of an ON condition
+ *      that is not a constant to *arg (1 or 0). A nested query is folded as a query of its own.
+ */
+static PT_NODE *
+pt_semi_anti_do_not_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  if ((node->node_type == PT_EXPR || node->node_type == PT_FUNCTION) && !pt_is_const_expr_node (node))
+    {
+      node->flag.do_not_fold = *(int *) arg;
+    }
+
+  return node;
+}
+
+/*
+ * pt_semi_anti_clear_do_not_fold () - walk function: clear the do_not_fold flag that pt_check_semi_anti_join () set
+ *      on the ON condition of a SEMI / ANTI JOIN, so that view translation and query rewriting fold it.
+ */
+PT_NODE *
+pt_semi_anti_clear_do_not_fold (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  int do_not_fold = 0;
+
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (node->node_type == PT_SPEC
+      && (node->info.spec.join_type == PT_JOIN_SEMI || node->info.spec.join_type == PT_JOIN_ANTI)
+      && node->info.spec.on_cond != NULL)
+    {
+      (void) parser_walk_tree (parser, node->info.spec.on_cond, pt_semi_anti_do_not_fold_pre, &do_not_fold, NULL, NULL);
+    }
+
+  return node;
+}
+
+/*
  * pt_check_semi_anti_join () - enforce v1 SEMI/ANTI JOIN semantic rules:
  *      (1) the ON predicate must reference the outer (left) side;
  *      (2) inner columns may not be referenced outside the join's own ON predicate.
@@ -11330,6 +11374,16 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	    PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SEMI_ANTI_JOIN_NEEDS_OUTER_PRED);
 	    continue;
 	  }
+      }
+
+      /* keep the ON condition as written through the constant folding of the semantic check: a view stores its query
+       * printed after the semantic check, and each read checks (1) on that text again (CBRD-28792). pt_compile ()
+       * clears the flag after the semantic check. */
+      {
+	int do_not_fold = 1;
+
+	(void) parser_walk_tree (parser, spec->info.spec.on_cond, pt_semi_anti_do_not_fold_pre, &do_not_fold, NULL,
+				 NULL);
       }
 
       /* (2) inner cols allowed only in this join's own ON; scan the statement's clauses, sibling ON and derived tables.
