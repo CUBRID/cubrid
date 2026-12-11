@@ -97,6 +97,7 @@ static int db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE 
 				      const PARSER_CONTEXT * bind_domains_from, DB_SESSION ** typed_p);
 static int db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * values);
 static int db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
+static void db_drop_auto_params (PARSER_CONTEXT * parser, int count_before);
 static void db_mark_set_operations_stay_queries (PT_NODE * node);
 static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
 static int is_vclass_object (MOBJ class_);
@@ -3370,6 +3371,29 @@ db_mark_set_operations_stay_queries (PT_NODE * node)
 }
 
 /*
+ * db_drop_auto_params () - forget the auto parameters made since count_before, and clear their values
+ *   return: nothing
+ *   parser(in): the parser of the session
+ *   count_before(in): parser->auto_param_count before a statement was copied for one execution
+ *
+ * Note: the copy is compiled for its execution, and UPDATE and DELETE make the literals of the SELECT they build into
+ *   auto parameters at each compilation (pt_to_upd_del_query ()). The copy and what was compiled from it go after the
+ *   execution, and so do these parameters: kept, each execution added a value to the host variables, which every later
+ *   execution sends to the server, and an element to each array sized by them (CBRD-27976).
+ */
+static void
+db_drop_auto_params (PARSER_CONTEXT * parser, int count_before)
+{
+  int i;
+
+  for (i = parser->host_var_count + count_before; i < parser->host_var_count + parser->auto_param_count; i++)
+    {
+      pr_clear_value (&parser->host_variables[i]);
+    }
+  parser->auto_param_count = count_before;
+}
+
+/*
  * db_execute_and_keep_statement_local() - This function executes the SQL
  *    statement identified by the stmt argument and returns the result.
  *    The statement ID must have already been returned by a successful call
@@ -3394,6 +3418,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
   int err = NO_ERROR;
   int server_info_bits;
   int stmt_type;
+  int auto_param_count_before = 0;
 
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   DB_CLASS_MODIFICATION_STATUS cls_status = DB_CLASS_NOT_MODIFIED;
@@ -3790,6 +3815,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	  /* In this case, pt_bind_values_to_hostvars() will change PT_HOST_VAR node. Must duplicate the statement and
 	   * execute with the new one and free the copied one before returning. CBRD-27976: its specs go back with it
 	   * (parser_free_tree_with_specs ()); the ids mq_reset_ids_in_statement () gives them are held only in it. */
+	  auto_param_count_before = parser->auto_param_count;
 	  statement = parser_copy_tree_list (parser, statement);
 	  statement = mq_reset_ids_in_statement (parser, statement);
 
@@ -3822,6 +3848,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	      if (statement != session->statements[stmt_ndx])
 		{
 		  parser_free_tree_with_specs (parser, statement);
+		  db_drop_auto_params (parser, auto_param_count_before);
 		}
 	      assert (er_errid () != NO_ERROR);
 	      return er_errid ();
@@ -3839,6 +3866,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		  if (statement != session->statements[stmt_ndx])
 		    {
 		      parser_free_tree_with_specs (parser, statement);
+		      db_drop_auto_params (parser, auto_param_count_before);
 		    }
 		  return err;
 		}
@@ -4023,6 +4051,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
   if (statement != session->statements[stmt_ndx])
     {
       parser_free_tree_with_specs (parser, statement);
+      db_drop_auto_params (parser, auto_param_count_before);
     }
 
   return err;
