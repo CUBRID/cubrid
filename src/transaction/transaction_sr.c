@@ -34,6 +34,7 @@
 #include "log_manager.h"
 #if defined(SERVER_MODE)
 #endif
+#include "serial.h"
 #include "xserver_interface.h"
 #if defined(ENABLE_SYSTEMTAP)
 #include "probes.h"
@@ -399,6 +400,7 @@ xtran_server_end_topop (THREAD_ENTRY * thread_p, LOG_RESULT_TOPOP result, LOG_LS
       if (result == LOG_RESULT_TOPOP_ABORT)
 	{
 	  tx_lob_locator_clear (thread_p, tdes, false, topop_lsa);
+	  serial_decache_rolled_back (thread_p, tdes, topop_lsa);
 	}
       break;
 

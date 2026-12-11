@@ -1031,6 +1031,7 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
   tdes->topops.max = 0;
   tdes->topops.last = -1;
   tdes->m_modified_classes.clear ();
+  tdes->m_written_serials.clear ();
   tdes->num_transient_classnames = 0;
   tdes->first_save_entry = NULL;
   tdes->lob_locator_root.init ();
@@ -1779,6 +1780,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 #endif
     }
   tdes->m_modified_classes.clear ();
+  tdes->m_written_serials.clear ();
 
   for (i = 0; i < tdes->cur_repl_record; i++)
     {
@@ -7612,6 +7614,7 @@ log_tdes::copy_to (LOG_TDES & dest) const
   this->m_multiupd_stats.copy_to (dest.m_multiupd_stats);	// multi_index_unique_stats
   REPLACE_COPY_2_DEST (dest, interrupt);	// sig_atomic_t
   REPLACE_COPY_2_DEST (dest, m_modified_classes);	// tx_transient_class_registry
+  REPLACE_COPY_2_DEST (dest, m_written_serials);
   REPLACE_COPY_2_DEST (dest, num_transient_classnames);
   REPLACE_COPY_2_DEST (dest, num_repl_records);
   REPLACE_COPY_2_DEST (dest, cur_repl_record);

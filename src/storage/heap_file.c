@@ -32115,6 +32115,8 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
 	}
     }
 
+  serial_note_row_write (thread_p, &context->class_oid, &context->res_oid);
+
   if (context->recdes_p->type == REC_HOME)
     {
       perfmon_inc_stat (thread_p, PSTAT_HEAP_HOME_INSERTS);
@@ -32665,6 +32667,8 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	  goto exit;
 	}
     }
+
+  serial_note_row_write (thread_p, &context->class_oid, &context->oid);
 
   /* the supplemental log of the update is written below, once the pages are unfixed */
   do_supplemental_log = context->do_supplemental_log;

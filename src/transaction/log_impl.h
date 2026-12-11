@@ -65,6 +65,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <queue>
+#include <vector>
 #include <assert.h>
 #if defined(SOLARIS)
 #include <netdb.h>		/* for MAXHOSTNAMELEN */
@@ -550,6 +551,10 @@ struct log_tdes
   /* Set to one when the current execution must be stopped somehow. We stop it by sending an error message during
    * fetching of a page. */
   tx_transient_class_registry m_modified_classes;	// list of classes made dirty
+  // *INDENT-OFF*
+  std::vector<std::pair<OID, LOG_LSA>> m_written_serials;	// _db_serial rows inserted or updated, with the LSA of
+								// the last write (serial_note_row_write ())
+  // *INDENT-ON*
 
   int num_transient_classnames;	/* # of transient classnames by this transaction */
   int num_repl_records;		/* # of replication records */

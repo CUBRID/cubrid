@@ -239,6 +239,7 @@ static bool serial_value_to_bigint (DB_VALUE * val, DB_BIGINT * out);
 static int serial_cache_claim_entry (THREAD_ENTRY * thread_p, const OID * oidp, SERIAL_CACHE_ENTRY ** claimed);
 static bool serial_entry_lock (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * entry);
 static void serial_cache_release_entry (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * entry, bool drop);
+static void serial_decache_internal (THREAD_ENTRY * thread_p, const OID * oidp, bool write_back);
 static void serial_clear_value (SERIAL_CACHE_ENTRY * entry);
 static int serial_load_attribute_info_of_db_serial (THREAD_ENTRY * thread_p);
 // *INDENT-OFF*
@@ -3440,6 +3441,16 @@ serial_cache_entry_key_hash (void *key, int htsize)
 void
 xserial_decache (THREAD_ENTRY * thread_p, OID * oidp)
 {
+  serial_decache_internal (thread_p, oidp, true);
+}
+
+/*
+ * serial_decache_internal () - remove the plans that use the serial and drop its cache entry
+ *   write_back(in): hand the unissued tail of the entry's block back to the row first
+ */
+static void
+serial_decache_internal (THREAD_ENTRY * thread_p, const OID * oidp, bool write_back)
+{
   xcache_remove_by_oid (thread_p, oidp);
 
   if (serial_Cache_initialized)
@@ -3454,13 +3465,68 @@ xserial_decache (THREAD_ENTRY * thread_p, OID * oidp)
 	  assert (entry->state.load (std::memory_order_relaxed) != SERIAL_ENTRY_INIT);
 	  if (drop)
 	    {
-	      /* Hand the unissued tail back before losing the entry, so the next block resumes at the
-	       * last value actually issued instead of past the block end. Finders wait on the mutex meanwhile,
-	       * so none reloads the block from disk before the write. */
 	      serial_fast_close (entry);
-	      serial_flush_entry_best_effort (thread_p, entry);
+	      if (write_back)
+		{
+		  /* Hand the unissued tail back before losing the entry, so the next block resumes at the
+		   * last value actually issued instead of past the block end. Finders wait on the mutex meanwhile,
+		   * so none reloads the block from disk before the write. */
+		  serial_flush_entry_best_effort (thread_p, entry);
+		}
 	    }
 	  serial_cache_release_entry (thread_p, entry, drop);
+	}
+    }
+}
+
+/*
+ * serial_note_row_write () - remember a _db_serial row the transaction inserted or updated, for
+ *                            serial_decache_rolled_back ()
+ *   class_oidp(in): class of the row written; any other class than _db_serial is ignored
+ */
+void
+serial_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OID * oidp)
+{
+  LOG_TDES *tdes;
+
+  if (!oid_is_serial (class_oidp))
+    {
+      return;
+    }
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (tdes == NULL)
+    {
+      return;
+    }
+
+  for (size_t i = 0; i < tdes->m_written_serials.size (); i++)
+    {
+      if (OID_EQ (&tdes->m_written_serials[i].first, oidp))
+	{
+	  tdes->m_written_serials[i].second = tdes->tail_lsa;
+	  return;
+	}
+    }
+  tdes->m_written_serials.emplace_back (*oidp, tdes->tail_lsa);
+}
+
+/*
+ * serial_decache_rolled_back () - drop the cache entries and plans of the _db_serial rows a rollback put back
+ *   tdes(in)      : the transaction rolling back
+ *   savept_lsa(in): the savepoint or system operation rolled back to, or NULL for the whole transaction
+ *
+ * Entries and plans made after a write hold what it let them read: the definition, the block, and the OID an undone
+ * insert leaves to the next serial. Unlike xserial_decache (), the rest of the block is lost: the row is what the
+ * undo left. Call it before the locks are released: until then no insert takes the OID of a removed row.
+ */
+void
+serial_decache_rolled_back (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * savept_lsa)
+{
+  for (size_t i = 0; i < tdes->m_written_serials.size (); i++)
+    {
+      if (savept_lsa == NULL || LSA_GT (&tdes->m_written_serials[i].second, savept_lsa))
+	{
+	  serial_decache_internal (thread_p, &tdes->m_written_serials[i].first, false);
 	}
     }
 }
