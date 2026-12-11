@@ -7256,6 +7256,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
   locator_set_flush_ignored_handler (ldr_flush_ignored_handler);
   if (ldr_init (args) != NO_ERROR)
     {
+      /* nothing was loaded (a rejected LOB sidecar, for one): fail as a refused row does */
+      *status = 3;
       goto exit;
     }
 
