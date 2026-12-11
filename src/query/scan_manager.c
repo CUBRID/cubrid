@@ -9656,10 +9656,15 @@ end:
   if (result == S_END)
     {
       /* a fixed heap scan that stopped at its first match still holds its page: release it before the outer scans
-       * of the chain move */
+       * of the chain move. So does a list scan that stopped at its first match: the list of a correlated derived
+       * table is destroyed when the outer row ends (qexec_clear_all_lists ()) */
       if (s_id->type == S_HEAP_SCAN && s_id->s.hsid.scan_cache.page_watcher.pgptr != NULL)
 	{
 	  pgbuf_ordered_unfix (thread_p, &s_id->s.hsid.scan_cache.page_watcher);
+	}
+      else if (s_id->type == S_LIST_SCAN && s_id->s.llsid.lsid.curr_pgptr != NULL)
+	{
+	  qfile_end_scan_fix (thread_p, &s_id->s.llsid.lsid);
 	}
       if (s_id->direction != S_BACKWARD)
 	{
