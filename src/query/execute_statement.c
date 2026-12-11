@@ -17859,6 +17859,12 @@ do_supplemental_statement (PARSER_CONTEXT * parser, PT_NODE * statement,
   switch (statement->node_type)
     {
     case PT_CREATE_ENTITY:
+      if (statement->info.create_entity.cdc_ddl_logged)
+	{
+	  /* CREATE TABLE ... AS SELECT logged it before the rows; see do_supplemental_create_select_table () */
+	  return NO_ERROR;
+	}
+
       classname = statement->info.create_entity.entity_name->info.name.original;
       ddl_type = CDC_CREATE;
       if (statement->info.create_entity.entity_type == PT_CLASS)

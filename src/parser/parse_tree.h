@@ -2169,6 +2169,7 @@ struct pt_create_entity_info
   PT_CREATE_SELECT_ACTION create_select_action;	/* nothing | REPLACE | IGNORE for CREATE SELECT */
   unsigned or_replace:1;	/* OR REPLACE clause for create view */
   unsigned if_not_exists:1;	/* IF NOT EXISTS clause for create table | class */
+  unsigned cdc_ddl_logged:1;	/* CREATE ... AS SELECT logged its CDC DDL before inserting the rows */
 };
 
 /* ANALYZE UPDATE/DROP HISTOGRAM INFO */
