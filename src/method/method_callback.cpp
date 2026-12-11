@@ -156,6 +156,84 @@ namespace cubmethod
 		       | PREPARE_CALL)) == 0;
   }
 
+  /* pushes the user named auth, or sets an error */
+  static int
+  push_rights (const std::string &auth, MOP &user)
+  {
+    user = au_find_user (auth.c_str ());
+    if (user == NULL || au_perform_push_user (user) != NO_ERROR)
+      {
+	if (er_errid () == NO_ERROR)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_USER, 1, auth.c_str ());
+	  }
+	return er_errid ();
+      }
+    return NO_ERROR;
+  }
+
+  /* per thread, as the callback handler and the authentication context are */
+  static CUB_THREAD_LOCAL callback_rights_scope *innermost_rights_scope = nullptr;
+
+  callback_rights_scope::callback_rights_scope ()
+    : m_outer (innermost_rights_scope)
+    , m_user (NULL)
+  {
+    innermost_rights_scope = this;
+  }
+
+  callback_rights_scope::~callback_rights_scope ()
+  {
+    release ();
+    innermost_rights_scope = m_outer;
+  }
+
+  callback_rights_scope *
+  callback_rights_scope::innermost ()
+  {
+    return innermost_rights_scope;
+  }
+
+  int
+  callback_rights_scope::switch_to (const std::string &auth)
+  {
+    int error;
+
+    /* a callback may have changed the user without the stack (a login): then switch again */
+    if (auth == m_auth && (m_auth.empty () || Au_user == m_user))
+      {
+	return NO_ERROR;
+      }
+
+    /* a request nested in a callback of this one has ended, so its own push is gone and this one is on top */
+    release ();
+    if (auth.empty ())
+      {
+	return NO_ERROR;
+      }
+
+    error = push_rights (auth, m_user);
+    if (error == NO_ERROR)
+      {
+	m_auth = auth;
+      }
+    return error;
+  }
+
+  void
+  callback_rights_scope::release ()
+  {
+    if (!m_auth.empty ())
+      {
+	/* restores the user this scope's push saved, whatever a callback switched to since */
+	er_stack_push ();
+	(void) au_perform_pop_user ();
+	er_stack_pop ();
+	m_auth.clear ();
+	m_user = NULL;
+      }
+  }
+
   callback_handler::callback_handler (int max_query_handler)
   {
     m_query_handlers.resize (max_query_handler, nullptr);
@@ -171,7 +249,7 @@ namespace cubmethod
   }
 
   int
-  callback_handler::callback_dispatch (packing_unpacker &unpacker)
+  callback_handler::callback_dispatch (packing_unpacker &unpacker, const std::string &auth)
   {
     m_error_ctx.clear ();
 
@@ -179,6 +257,28 @@ namespace cubmethod
     unpacker.unpack_int (code);
 
     int error = NO_ERROR;
+    bool pushed = false;
+    callback_rights_scope *scope = callback_rights_scope::innermost ();
+
+    /* the callback runs with the rights of the routine that sent it */
+    if (scope != nullptr)
+      {
+	error = scope->switch_to (auth);
+      }
+    else if (!auth.empty ())
+      {
+	MOP user;
+	error = push_rights (auth, user);
+	pushed = (error == NO_ERROR);
+      }
+
+    if (error != NO_ERROR)
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	error = xs_pack_and_queue (METHOD_RESPONSE_ERROR, m_error_ctx);
+	goto send;
+      }
+
     switch (code)
       {
       case METHOD_CALLBACK_END_TRANSACTION:
@@ -222,20 +322,34 @@ namespace cubmethod
       case METHOD_CALLBACK_GET_GLOBAL_SEMANTICS:
 	error = get_global_semantics (unpacker);
 	break;
-      case METHOD_CALLBACK_CHANGE_RIGHTS:
-	error = change_rights (unpacker);
-	break;
       default:
 	assert (false);
 	error = ER_FAILED;
 	break;
       }
 
+    if (pushed)
+      {
+	au_perform_pop_user ();
+      }
+
+send:
 #if defined (CS_MODE)
     xs_queue_send ();
 #else
     /* do nothing for SA_MODE */
 #endif
+
+    /* The reply carries this callback's error to the routine, which may handle it. Left here, it would be taken for
+     * the error of the callback this one is nested in, whose handler reads m_error_ctx when its own work returns. */
+    if (error == NO_ERROR)
+      {
+	m_error_ctx.clear ();
+#if defined (CS_MODE)
+	/* as the receive loop did for the next message (in SA_MODE the server code shares this error area) */
+	er_clear ();
+#endif
+      }
 
     return error;
   }
@@ -1237,38 +1351,6 @@ exit:
       {
 	return xs_pack_and_queue (METHOD_RESPONSE_ERROR, response);
       }
-  }
-
-  int
-  callback_handler::change_rights (packing_unpacker &unpacker)
-  {
-    int error = NO_ERROR;
-
-    int command;
-    std::string auth_user_name;
-    unpacker.unpack_int (command);
-
-    if (command == 0) // PUSH
-      {
-	unpacker.unpack_string (auth_user_name);
-	MOP user = au_find_user (auth_user_name.c_str ());
-	if (user == NULL)
-	  {
-	    error = ER_FAILED;
-	  }
-	else
-	  {
-	    au_perform_push_user (user);
-	  }
-      }
-    else // POP
-      {
-	au_perform_pop_user ();
-      }
-
-    // no response
-
-    return error;
   }
 
 //////////////////////////////////////////////////////////////////////////

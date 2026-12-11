@@ -75,11 +75,37 @@ int xs_callback_send (cubthread::entry *thread_p, const cubmem::extensible_block
 	 (char *) mem.get_read_ptr (), (int) mem.get_size ());
 }
 
+/* The client reads callbacks in order, so its answer to one means it has read every callback sent before. Only
+ * METHOD_REQUEST_END and METHOD_REQUEST_ARG_PREPARE go without an answer, and a callback that waits for one follows
+ * either, so no more than two are ever unanswered. More means a one-way callback that repeats on its own, which fills
+ * the connection's send queue as the rights change around every call once did (CBRD-28782): let it wait for an answer,
+ * or carry its content on a callback that does. */
+static const int XS_CALLBACK_MAX_UNANSWERED = 2;
+
+void
+xs_callback_note_one_way (cubthread::entry *thread_p)
+{
+  int unanswered;
+
+  if (thread_p == NULL || thread_p->conn_entry == NULL)
+    {
+      return;
+    }
+
+  unanswered = __atomic_add_fetch (&thread_p->conn_entry->unanswered_callbacks, 1, __ATOMIC_RELAXED);
+  assert (unanswered <= XS_CALLBACK_MAX_UNANSWERED);
+}
+
 int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &func)
 {
   cubmem::block buffer (0, nullptr);
 
   int error = xs_receive_data_from_client (thread_p, &buffer.ptr, (int *) &buffer.dim);
+  /* an interrupt found after the answer is read fails the receive, but the client has answered */
+  if (buffer.ptr != NULL && thread_p != NULL && thread_p->conn_entry != NULL)
+    {
+      __atomic_store_n (&thread_p->conn_entry->unanswered_callbacks, 0, __ATOMIC_RELAXED);
+    }
   if (error == NO_ERROR && er_errid () == NO_ERROR)
     {
       error = func (buffer);
@@ -99,6 +125,13 @@ int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &fun
   return error;
 }
 #else
+/* SA_MODE runs the callback in this process, so nothing waits in a send queue */
+void
+xs_callback_note_one_way (cubthread::entry *thread_p)
+{
+  (void) thread_p;
+}
+
 void
 xs_callback_begin_wait (cubthread::entry *thread_p)
 {
