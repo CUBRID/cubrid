@@ -2241,22 +2241,73 @@ qo_null_padded_at (PT_NODE * spec, short location)
   return (location == 0 || location > pad_location);
 }
 
+typedef struct qo_attr_under_expr_info QO_ATTR_UNDER_EXPR_INFO;
+struct qo_attr_under_expr_info
+{
+  PT_NODE *attr;
+  bool found;
+};
+
+/*
+ * qo_find_attr_under_expr () - parser_walk_tree () pre function: is the attribute an operand of an expression that
+ *				computes a value (not a comparison or a logical connective)?
+ */
+static PT_NODE *
+qo_find_attr_under_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_ATTR_UNDER_EXPR_INFO *info = (QO_ATTR_UNDER_EXPR_INFO *) arg;
+  PT_NODE *opd[3];
+  int k;
+
+  if (info->found)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+  if (node->node_type != PT_EXPR || pt_is_comp_op (node->info.expr.op) || node->info.expr.op == PT_AND
+      || node->info.expr.op == PT_OR || node->info.expr.op == PT_NOT)
+    {
+      return node;
+    }
+  opd[0] = node->info.expr.arg1;
+  opd[1] = node->info.expr.arg2;
+  opd[2] = node->info.expr.arg3;
+  for (k = 0; k < 3; k++)
+    {
+      if (opd[k] != NULL && opd[k]->node_type == PT_NAME && pt_name_equal (parser, opd[k], info->attr))
+	{
+	  info->found = true;
+	  *continue_walk = PT_STOP_WALK;
+	  break;
+	}
+    }
+  return node;
+}
+
 /*
  * qo_keeps_attr_type () - CBRD-28822: can 'attr = const' put const in place of attr in the other terms?
- *   return: false for a constant expression of another type than a parameterized attr
+ *   return: false for a constant expression of another type than a parameterized attr that an expression of the
+ *	     WHERE clause computes with
+ *   parser(in):
  *   attr(in): the reduced attribute
  *   val(in): the reduceable constant
+ *   where(in): the terms of the WHERE clause
  *
  * Note: a literal is converted to attr's domain before it is put in (tp_value_cast_force () below), but a CAST
  *   expression goes in as it is. An expression around attr keeps the precision and scale attr gave it (a unary
  *   minus of NUMERIC(12,6)) while it now yields the constant's type, so the scan predicate compares a value of
  *   another type than it was compiled for. A CAST to attr's type is no fix: the equality only compares the two, and
- *   a constant attr's domain cannot hold would turn the rows the equality rejects into an overflow error. Keeping
- *   the term unreduced gives up the derived sargs only; the equality still filters attr.
+ *   a constant attr's domain cannot hold would turn the rows the equality rejects into an overflow error.
+ *   Only such an expression is at risk: where attr is compared as it is (n = CAST (? AS DOUBLE) and n alone in the
+ *   other terms), the substitution compares the constant itself and the reduction stays, with what it gives the
+ *   later rewrites (the constant attr lets an ORDER BY on it go, qo_reduce_order_by ()). Keeping the term unreduced
+ *   gives up the derived sargs only; the equality still filters attr.
  */
 static bool
-qo_keeps_attr_type (PT_NODE * attr, PT_NODE * val)
+qo_keeps_attr_type (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val, PT_NODE * where)
 {
+  QO_ATTR_UNDER_EXPR_INFO info;
+
   if (!PT_IS_PARAMETERIZED_TYPE (attr->type_enum))
     {
       return true;
@@ -2266,7 +2317,15 @@ qo_keeps_attr_type (PT_NODE * attr, PT_NODE * val)
       /* a literal is converted below; a host variable is typed by its position */
       return true;
     }
-  return val->type_enum == attr->type_enum;
+  if (val->type_enum == attr->type_enum || attr->node_type != PT_NAME)
+    {
+      return val->type_enum == attr->type_enum;
+    }
+
+  info.attr = attr;
+  info.found = false;
+  (void) parser_walk_tree (parser, where, qo_find_attr_under_expr, &info, NULL, NULL);
+  return !info.found;
 }
 
 /*
@@ -2404,7 +2463,7 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		}
 	      if (qo_is_reduceable_const (arg2))
 		{
-		  if (qo_is_exact_compare_const (parser, arg1, arg2) && qo_keeps_attr_type (arg1, arg2))
+		  if (qo_is_exact_compare_const (parser, arg1, arg2) && qo_keeps_attr_type (parser, arg1, arg2, *orgp))
 		    {
 		      found_equality_term = true;
 		      break;	/* immediately break */
