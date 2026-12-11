@@ -10901,6 +10901,11 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
 
     case PT_ASSIGN:
+      /* CBRD-27976: an assignment typed again, as in a copy of an UPDATE made for one execution, had one */
+      if (node->data_type != NULL)
+	{
+	  parser_free_tree (parser, node->data_type);
+	}
       node->data_type = parser_copy_tree_list (parser, arg1->data_type);
       node->type_enum = arg1_type;
 
