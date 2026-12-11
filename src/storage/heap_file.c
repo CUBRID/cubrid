@@ -30861,6 +30861,7 @@ heap_update_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, b
   int error_code = NO_ERROR;
   bool is_old_home_updated;
   RECDES new_home_recdes;
+  OID newhome_oid;
   VFID ovf_vfid;
   LOG_LSA change_link_lsa = LSA_INITIALIZER;
 
@@ -31000,7 +31001,6 @@ heap_update_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, b
   else
     {
       /* overflow -> rec relocation update (home record will point to the new_home record) */
-      OID newhome_oid;
 
       /* insert new home */
       HEAP_PERF_TRACK_EXECUTE (thread_p, context);
