@@ -4445,6 +4445,8 @@ struct parser_context
 						 * the verification leaves no XASL cache entry (see make_static_sql_text ()) */
     unsigned is_generating_merge_xasl:1;	/* set while pt_to_merge_xasl () runs: the queries it plans, the USING source
 						 * included, execute under a system operation, so serially */
+    unsigned translated_dml_target_view:1;	/* set by mq_translate () while it runs: it expanded a view as the
+						 * target of an INSERT, UPDATE or MERGE */
     unsigned dblink_skip_implicit_serial_qualifier:1;	/* DBLink: do not merge current schema into unqualified SERIAL names */
     unsigned print_host_var_source:1;	/* CBRD-27583: a plan dump or trace print: a derived host variable
 					 * position prints as the user position it is derived from */
