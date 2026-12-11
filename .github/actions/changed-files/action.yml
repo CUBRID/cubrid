@@ -1,32 +1,32 @@
 # Replaces the unmaintained github.com/jitterbit/get-changed-files action.
 name: 'Get changed files'
-description: 'List the files present after the pull request (added/modified/renamed/copied/changed) via the GitHub pull request files API'
+description: 'List the files the pull request adds, modifies or renames, as found in the checked-out merge commit'
 outputs:
   added_modified:
-    description: 'Space-separated list of file paths that exist in the pull request head (removed files are excluded)'
+    description: 'Space-separated list of file paths that exist in the checked-out merge commit (removed files are excluded)'
     value: ${{ steps.diff.outputs.added_modified }}
 runs:
   using: 'composite'
   steps:
     - id: diff
       shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
       run: |
-        repo='${{ github.repository }}'
-        pr='${{ github.event.pull_request.number }}'
-        total='${{ github.event.pull_request.changed_files }}'
-        # The compare API returns at most 300 files, so a larger PR silently loses files.
-        # The pull request files API is paginated and returns up to 3000 files.
-        if [ "${total:-0}" -gt 3000 ]; then
-          echo "::warning::PR changes ${total} files, but only the first 3000 can be listed and checked."
+        # On pull_request, actions/checkout checks out github.sha, the PR merge commit, whose
+        # first parent is the base branch tip. Diffing against that parent gives exactly the
+        # files of the checked-out tree, so the list cannot drift from the commit being checked
+        # (unlike the PR files API, which returns the PR's current files), and it has no file
+        # count limit (unlike the compare API, which returns at most 300 files).
+        sha='${{ github.sha }}'
+        # The checkout is shallow (depth 1); fetch the merge commit's parents as well.
+        # --diff-filter=d drops removed files. A renamed file shows up under its new path, and is
+        # checked like any other file: a rename may change the content or the extension
+        # (e.g. .c -> .cpp switches the style checker), so it must not bypass the checks.
+        if git fetch --no-tags --no-recurse-submodules --depth=2 origin "$sha" \
+           && files=$(git -c core.quotePath=false diff --name-only --diff-filter=d "${sha}^1" "$sha"); then
+          files=$(printf '%s' "$files" | tr '\n' ' ')
+        else
+          echo "::warning::Could not list the changed files of ${sha}; the file checks are skipped."
+          files=""
         fi
-        # Renamed/copied files are checked as well: a rename may change the content or the
-        # extension (e.g. .c -> .cpp switches the style checker), so it must not bypass the checks.
-        # Removed files are excluded because they no longer exist in the head.
-        # gh prints the error body to stdout on failure; guard so it can't become the file list.
-        files=$(gh api --paginate "repos/${repo}/pulls/${pr}/files?per_page=100" \
-          --jq '.[] | select(.status == "added" or .status == "modified" or .status == "renamed" or .status == "copied" or .status == "changed") | .filename') || files=""
-        files=$(printf '%s' "$files" | tr '\n' ' ')
         echo "changed files: $files"
         echo "added_modified=$files" >> "$GITHUB_OUTPUT"
