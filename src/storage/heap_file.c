@@ -14043,8 +14043,20 @@ heap_attrinfo_dump (THREAD_ENTRY * thread_p, FILE * fp, HEAP_CACHE_ATTRINFO * at
   for (i = 0; i < attr_info->num_values; i++)
     {
       value = &attr_info->values[i];
-      fprintf (fp, "  Attrid = %d, state = %d, type = %s\n", value->attrid, value->state,
-	       pr_type_name (value->read_attrepr->type));
+      if (value->read_attrepr != NULL)
+	{
+	  fprintf (fp, "  Attrid = %d, state = %d, type = %s\n", value->attrid, value->state,
+		   pr_type_name (value->read_attrepr->type));
+	}
+      else
+	{
+	  /* the attribute was added after the record was stored, so the representation of the record does not have it;
+	   * its value is the default value of the last representation */
+	  assert (value->last_attrepr != NULL);
+	  fprintf (fp,
+		   "  Attrid = %d, state = %d, type = %s, not in the representation of the record (default value)\n",
+		   value->attrid, value->state, pr_type_name (value->last_attrepr->type));
+	}
       /*
        * Dump the value in memory format
        */
