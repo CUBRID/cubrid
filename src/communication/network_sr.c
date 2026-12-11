@@ -901,8 +901,11 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
       goto end;
     }
 
-  /* before any error path: return_error_to_client () may abort the transaction */
-  if (!net_server_request_runs_alongside (request))
+  /* before any error path: return_error_to_client () may abort the transaction.
+   * A request of an attached connection takes no execution token: it runs the SQL of a stored procedure that a
+   * parallel worker of the transaction calls, while the request that opened the parallel section holds the token
+   * and waits for its workers. */
+  if (!net_server_request_runs_alongside (request) && !conn->is_attached ())
     {
       logtb_exec_begin (thread_p);
     }
@@ -1006,7 +1009,9 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 
       thread_p->push_resource_tracks ();
 
-      if (conn->invalidate_snapshot != 0)
+      /* the snapshot of the transaction an attached connection runs in belongs to the statement of that
+       * transaction, which reads with it now */
+      if (conn->invalidate_snapshot != 0 && !conn->is_attached ())
 	{
 	  logtb_invalidate_snapshot_data (thread_p);
 	}
