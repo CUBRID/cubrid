@@ -88,6 +88,11 @@ static int is_normal_access_term (QO_TERM *);
 static int is_normal_if_term (QO_TERM *);
 static int is_covered_access_term (QO_TERM *);
 static int is_covered_if_term (QO_TERM *);
+static bool qo_scan_locks_rows (QO_PLAN * plan);
+static int is_lock_scan_filter_term (QO_TERM *);
+static int is_lock_scan_if_term (QO_TERM *);
+static int is_lock_scan_covered_if_term (QO_TERM *);
+static void add_lock_scan_filter_terms (QO_ENV * env, QO_PLAN * plan, PT_NODE ** predp);
 static int is_after_join_term (QO_TERM *);
 static int is_totally_after_join_term (QO_TERM *);
 static int is_follow_if_term (QO_TERM *);
@@ -1582,6 +1587,70 @@ is_covered_if_term (QO_TERM * term)
 }
 
 /*
+ * qo_scan_locks_rows () - may the scan of this plan lock the rows it reads?
+ *   return: true for a SELECT ... FOR UPDATE spec or the target spec of an UPDATE or a DELETE
+ *   plan(in): a scan plan
+ *
+ * Note: such a scan locks a row once it passes the data filter, before the block's if_pred is evaluated
+ *	 (scan_next_heap_scan_rows (), scan_next_index_lookup_heap ()). A target spec left to the force-phase
+ *	 reevaluation (PT_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED) locks at select too under an isolation level above
+ *	 READ COMMITTED or without mvcc_reevaluate_at_force, which only the executor knows (qexec_spec_is_for_update ())
+ */
+static bool
+qo_scan_locks_rows (QO_PLAN * plan)
+{
+  PT_NODE *spec;
+
+  if (plan->plan_type != QO_PLANTYPE_SCAN || plan->plan_un.scan.node == NULL)
+    {
+      return false;
+    }
+  spec = QO_NODE_ENTITY_SPEC (plan->plan_un.scan.node);
+  return (spec != NULL && spec->node_type == PT_SPEC
+	  && (spec->info.spec.flag & (PT_SPEC_FLAG_FOR_UPDATE_CLAUSE | PT_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED)));
+}
+
+/*
+ * is_lock_scan_filter_term () - a term the data filter of a row-locking scan takes instead of the if_pred
+ *   return:
+ *   term(in):
+ *
+ * Note: a term that reads no column of any class (QO_TC_OTHER with no node) goes to the block's if_pred, which a
+ *	 row-locking scan evaluates only after it has locked the row: a statement no row satisfies then waits for the
+ *	 locks other transactions hold on rows it does not change (CBRD-28797). Such a term may be evaluated in the scan
+ *	 as well, unless it runs a subquery or may wait itself (QO_TERM_MAY_WAIT): the scan evaluates its data filter
+ *	 with the page latched
+ */
+static int
+is_lock_scan_filter_term (QO_TERM * term)
+{
+  return (QO_TERM_CLASS (term) == QO_TC_OTHER && bitset_is_empty (&(QO_TERM_NODES (term)))
+	  && bitset_is_empty (&(QO_TERM_SUBQUERIES (term))) && !QO_TERM_IS_FLAGED (term, QO_TERM_MAY_WAIT));
+}
+
+/*
+ * is_lock_scan_if_term () - is_normal_if_term () for a row-locking scan: without is_lock_scan_filter_term ()
+ *   return:
+ *   term(in):
+ */
+static int
+is_lock_scan_if_term (QO_TERM * term)
+{
+  return is_normal_if_term (term) && !is_lock_scan_filter_term (term);
+}
+
+/*
+ * is_lock_scan_covered_if_term () - is_covered_if_term () for a row-locking scan: without is_lock_scan_filter_term ()
+ *   return:
+ *   term(in):
+ */
+static int
+is_lock_scan_covered_if_term (QO_TERM * term)
+{
+  return is_covered_if_term (term) && !is_lock_scan_filter_term (term);
+}
+
+/*
  * is_after_join_term () -
  *   return:
  *   term(in):
@@ -1862,6 +1931,7 @@ make_pred_from_plan (QO_ENV * env, QO_PLAN * plan, PT_NODE ** key_predp, PT_NODE
 				       ? path_access_term
 				       : (qo_is_index_covering_scan (plan)
 					  ? is_covered_access_term : is_normal_access_term)));
+      add_lock_scan_filter_terms (env, plan, predp);
       return;
     }
 
@@ -1900,6 +1970,36 @@ make_pred_from_plan (QO_ENV * env, QO_PLAN * plan, PT_NODE ** key_predp, PT_NODE
 				       ? path_access_term
 				       : (qo_is_index_covering_scan (plan)
 					  ? is_covered_access_term : is_normal_access_term)));
+      add_lock_scan_filter_terms (env, plan, predp);
+    }
+}
+
+/*
+ * add_lock_scan_filter_terms () - append to the data filter of a row-locking scan the terms its if_pred leaves out
+ *   return:
+ *   env(in):
+ *   plan(in): a scan plan
+ *   predp(in/out): the data filter make_pred_from_plan () made
+ *
+ * Note: evaluated after the terms on the columns, so that a row those terms reject as false does not evaluate them.
+ *	 pt_to_pred_expr_with_arg () puts each next term of the list on the left of the AND, which evaluates its left
+ *	 side first, so they go in front of the list. A row those terms leave unknown (a NULL column) evaluates them
+ *	 too, as the AND goes on past unknown, where the if_pred saw no such row. A plan with a path term keeps its own
+ *	 placement (path_access_term (), path_if_term ())
+ */
+static void
+add_lock_scan_filter_terms (QO_ENV * env, QO_PLAN * plan, PT_NODE ** predp)
+{
+  PT_NODE *terms;
+
+  if (!qo_scan_locks_rows (plan) || bitset_has_path (env, &(plan->sarged_terms)))
+    {
+      return;
+    }
+  terms = make_pred_from_bitset (env, &(plan->sarged_terms), is_lock_scan_filter_term);
+  if (terms != NULL)
+    {
+      *predp = parser_append_node (*predp, terms);
     }
 }
 
@@ -1925,10 +2025,18 @@ make_if_pred_from_plan (QO_ENV * env, QO_PLAN * plan)
        */
       test = is_follow_if_term;
     }
+  else if (bitset_has_path (env, &(plan->sarged_terms)))
+    {
+      test = path_if_term;
+    }
+  else if (qo_scan_locks_rows (plan))
+    {
+      /* the terms add_lock_scan_filter_terms () put on the data filter */
+      test = qo_is_index_covering_scan (plan) ? is_lock_scan_covered_if_term : is_lock_scan_if_term;
+    }
   else
     {
-      test = (bitset_has_path (env, &(plan->sarged_terms))
-	      ? path_if_term : (qo_is_index_covering_scan (plan) ? is_covered_if_term : is_normal_if_term));
+      test = qo_is_index_covering_scan (plan) ? is_covered_if_term : is_normal_if_term;
     }
 
   return make_pred_from_bitset (env, &(plan->sarged_terms), test);
