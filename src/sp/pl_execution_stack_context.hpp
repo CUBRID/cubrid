@@ -69,6 +69,7 @@ namespace cubpl
 
       cubthread::entry *m_thread_p;
       session *m_session;
+      const void *m_chain;	/* the connection whose call this is: one chain of nested calls (session::m_exec_stack) */
 
       /* resources */
       connection_view m_connection;
@@ -124,6 +125,10 @@ namespace cubpl
 
       /* session and thread */
       cubthread::entry *get_thread_entry () const;
+      const void *get_chain () const
+      {
+	return m_chain;
+      }
 
       /* connection */
       connection_view &get_connection ();

@@ -36,6 +36,7 @@ namespace cubpl
     : m_id ((std::uint64_t) this)
     , m_thread_p (thread_p)
     , m_session (sess)
+    , m_chain (thread_p != nullptr ? thread_p->conn_entry : nullptr)
     , m_connection {nullptr}
     , m_client_header (-1,  METHOD_REQUEST_CALLBACK /* default */)
     , m_java_header (-1,  SP_CODE_INTERNAL_JDBC /* default */)
