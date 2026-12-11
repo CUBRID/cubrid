@@ -54,14 +54,21 @@ namespace parallel_query
   {
     assert (num_workers > 0);
 
+    THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+    assert (thread_p != nullptr);
+
+    /* one level of parallel execution: the statement a helper connection runs is the SQL of a stored procedure that
+     * a parallel worker calls, so it runs serially */
+    if (thread_p->conn_entry != nullptr && thread_p->conn_entry->is_attached ())
+      {
+	return nullptr;
+      }
+
     int reserved = worker_manager_global::get_manager().try_reserve_workers (num_workers);
     if (reserved == 0)
       {
 	return nullptr;
       }
-
-    THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
-    assert (thread_p != nullptr);
 
     worker_manager *manager = (worker_manager *) db_private_alloc (thread_p, sizeof (worker_manager));
     if (manager == nullptr)
