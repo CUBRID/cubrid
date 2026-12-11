@@ -16907,7 +16907,11 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
   if (qo_is_index_covering_scan (plan))
     {
       assert (index_entryp->cover_segments == true);
-      assert (where_pred == NULL);	/* no data-filter */
+      /* no data-filter, but on a scan that locks its rows, which may filter by a term that reads no column
+       * (add_lock_scan_filter_terms ()) and which the executor does not run covered anyway (scan_open_index_scan ()) */
+      assert (where_pred == NULL
+	      || (QO_NODE_ENTITY_SPEC (plan->plan_un.scan.node)->info.spec.flag
+		  & (PT_SPEC_FLAG_FOR_UPDATE_CLAUSE | PT_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED)));
       assert (is_prefix_index == false);
 
       if (index_entryp->cover_segments == true && where_pred == NULL && is_prefix_index == false)
