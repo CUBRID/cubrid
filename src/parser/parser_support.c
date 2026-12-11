@@ -13548,14 +13548,13 @@ static void
 pt_dblink_dml_walk_source (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTION pre_function,
 			   SERVER_NAME_LIST * snl)
 {
-  PT_NODE *cond, *assigns, *list;
+  PT_NODE *cond, *assigns;
 
   if (node->node_type == PT_INSERT)
     {
-      for (list = node->info.insert.value_clauses->info.node_list.list; list != NULL; list = list->next)
-	{
-	  parser_walk_tree (parser, list, pre_function, snl, NULL, NULL);
-	}
+      /* Walk every row of VALUES, not only the first. Each row is a PT_NODE_LIST chained by next.
+       * The walk follows next and descends into each row's list. INSERT ... SELECT has one such node. */
+      parser_walk_tree (parser, node->info.insert.value_clauses, pre_function, snl, NULL, NULL);
       return;
     }
 
