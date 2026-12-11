@@ -1086,9 +1086,10 @@ execute_query_with_internal_lob_dml (const XASL_ID * xasl_id, QUERY_ID * query_i
       /* a refused open may already have put work into the transaction */
       if (error != ER_LK_UNILATERALLY_ABORTED)
 	{
+	  /* as stream_roll_back_given_up (): an already aborted transaction clears the saved errors */
 	  er_stack_push ();
 	  (void) tran_abort_upto_system_savepoint (QUERY_INTERNAL_LOB_DML_SAVEPOINT);
-	  er_stack_pop ();
+	  er_restore_last_error ();
 	}
       goto exit;
     }
