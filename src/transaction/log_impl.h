@@ -593,6 +593,9 @@ struct log_tdes
 					 * command/transaction */
   bool has_deadlock_priority;
 
+  bool auth_modified;		/* its commit moves the authorization epoch (logtb_mark_auth_modified ()) */
+  INT64 snapshot_auth_epoch;	/* read before the snapshot was built: the snapshot sees every change up to it */
+
   bool block_global_oldest_active_until_commit;
   bool is_user_active;
 
@@ -870,6 +873,9 @@ typedef enum cdc_producer_request
 typedef struct cdc_loginfo_entry
 {
   LOG_LSA next_lsa;
+  /* Oldest log a resume from next_lsa reads: next_lsa, or the first pending log (dml_pending_lsa) of a transaction
+   * whose next DML is logged after next_lsa. */
+  LOG_LSA keep_lsa;
   int length;
   char *log_info;
 } CDC_LOGINFO_ENTRY;
@@ -907,7 +913,14 @@ typedef struct cdc_producer
 /* *INDENT-OFF* */
   std::unordered_map <TRANID, char *> tran_user; /*to clear when log producer ends suddenly */
   std::unordered_map<TRANID, int > tran_ignore;
+  /* For each transaction, its first log since its last DML or DDL supplemental record: the oldest log cdc may read
+   * for the next DML of the transaction (its heap record, its OOS values and the supplemental copies of them). */
+  std::unordered_map<TRANID, LOG_LSA> dml_pending_lsa;
   /* *INDENT-ON* */
+  /* When the producer restarts at pending_rebuild_to_lsa, it re-reads the log from pending_rebuild_from_lsa to fill
+   * dml_pending_lsa again. NULL when what was pending there is not known. */
+  LOG_LSA pending_rebuild_from_lsa;
+  LOG_LSA pending_rebuild_to_lsa;
 } CDC_PRODUCER;
 
 typedef struct cdc_consumer
@@ -946,6 +959,16 @@ typedef struct cdc_global
    * ending its session - the case a restart has to be able to resume from. Ending the session does give
    * the protection up; that is cdc_release_arv_num_to_keep()'s job. */
   LOG_LSA arv_keep_lsa;
+
+  /* The end of the last log info handed to a client and its keep_lsa: a client resuming from resume_lsa, in
+   * this session or a new one, reads the log from resume_keep_lsa. */
+  LOG_LSA resume_lsa;
+  LOG_LSA resume_keep_lsa;
+
+  /* The start of the last log info bundle handed to a client and its keep_lsa: a client that did not store the end
+   * of that bundle asks for its start again, in this session or a new one. */
+  LOG_LSA last_bundle_start_lsa;
+  LOG_LSA last_bundle_keep_lsa;
 
 } CDC_GLOBAL;
 
@@ -1244,6 +1267,9 @@ extern void logtb_find_smallest_and_largest_active_pages (THREAD_ENTRY * thread_
 							  LOG_PAGEID * largest);
 extern int logtb_is_tran_modification_disabled (THREAD_ENTRY * thread_p);
 extern bool logtb_has_deadlock_priority (int tran_index);
+extern void logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid);
+extern void logtb_move_auth_epoch_on_commit (LOG_TDES * tdes);
+extern INT64 logtb_get_auth_epoch_of_view (THREAD_ENTRY * thread_p, bool * own_change);
 /* For Debugging */
 extern void xlogtb_dump_trantable (THREAD_ENTRY * thread_p, FILE * out_fp);
 
