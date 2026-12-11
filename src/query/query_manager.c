@@ -331,11 +331,22 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   hint_query_id = 0;
   for (i = 0; i < max_query_entry; i++)
     {
+      /* under the mutex: two threads of the transaction that start a query at once must not take the same id */
+      pthread_mutex_lock (&tran_entry_p->mutex);
       if (tran_entry_p->query_id_generator >= SHRT_MAX - 2)	/* overflow happened */
 	{
 	  tran_entry_p->query_id_generator = 0;
 	}
       query_p->query_id = ++tran_entry_p->query_id_generator;
+      /* nor the id of a query of the transaction that has not ended: the generator wraps around, and a query that
+       * calls a stored procedure for tens of thousands of rows outlives that many queries of the procedure. Its
+       * parallel workers look the entry up by the id while those run */
+      usable = (qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_p->query_id) == NULL);
+      pthread_mutex_unlock (&tran_entry_p->mutex);
+      if (!usable)
+	{
+	  continue;
+	}
 
       usable = session_is_queryid_idle (thread_p, query_p->query_id, &hint_query_id);
       if (usable == true)
@@ -350,7 +361,9 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
 	   * This may help us to quickly locate an available id.
 	   */
 	  assert (hint_query_id != 0);
+	  pthread_mutex_lock (&tran_entry_p->mutex);
 	  tran_entry_p->query_id_generator = (int) hint_query_id;
+	  pthread_mutex_unlock (&tran_entry_p->mutex);
 	}
     }
   assert (usable == true);
