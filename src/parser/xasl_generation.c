@@ -24396,7 +24396,7 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
       /* a rewrite after name resolution can remove the names that made the query read the enclosing block (a folded
        * predicate, a column replaced by the constant it equals): the level is the one this generation found. A level
        * beyond the enclosing block stays as the rewrite that wrote it counted it: the list the query is put on
-       * follows that count (a pushed predicate gives the arms of a union the level of the union) */
+       * follows that count (a pushed predicate gives the arms of a union one level more than the union) */
       if (PT_IS_QUERY (node) && node->info.query.correlation_level == 1 && parser->symbols != NULL
 	  && parser->symbols->query_node == node)
 	{
@@ -37181,6 +37181,36 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	    {
 	      cnt += ret;
 	    }
+	  /* a derived table can run outside this query (a predicate pushed into it can read an enclosing query) */
+	  if (spec->type == TARGET_LIST && ACCESS_SPEC_XASL_NODE (spec) != NULL
+	      && !XASL_IS_FLAGED (ACCESS_SPEC_XASL_NODE (spec), XASL_ZERO_CORR_LEVEL))
+	    {
+	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) ACCESS_SPEC_XASL_NODE (spec), SQ_TYPE_XASL);
+	      if (ret == ER_FAILED)
+		{
+		  return ER_FAILED;
+		}
+	      cnt += ret;
+	    }
+	}
+      if (xasl_src->type == UNION_PROC || xasl_src->type == DIFFERENCE_PROC || xasl_src->type == INTERSECTION_PROC)
+	{
+	  /* the operands of a set operation can run outside it too */
+	  XASL_NODE *operands[2] = { xasl_src->proc.union_.left, xasl_src->proc.union_.right };
+
+	  for (i = 0; i < 2; i++)
+	    {
+	      if (operands[i] == NULL || XASL_IS_FLAGED (operands[i], XASL_ZERO_CORR_LEVEL))
+		{
+		  continue;
+		}
+	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) operands[i], SQ_TYPE_XASL);
+	      if (ret == ER_FAILED)
+		{
+		  return ER_FAILED;
+		}
+	      cnt += ret;
+	    }
 	}
       if (xasl_src->scan_ptr)
 	{
@@ -37502,16 +37532,25 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	  QPROC_DB_VALUE_LIST new_dbv, list_p;
 	  if (key_struct->val != NULL)
 	    {
-	      list_p = key_struct;
-	      while (list_p->next)
+	      TP_DOMAIN *dom = ((REGU_VARIABLE *) p)->original_domain != NULL
+		? ((REGU_VARIABLE *) p)->original_domain : ((REGU_VARIABLE *) p)->domain;
+
+	      /* a value reached again, through a list and a link of the same subquery, keys once */
+	      for (list_p = key_struct;; list_p = list_p->next)
 		{
-		  list_p = list_p->next;
+		  if (list_p->val == ((REGU_VARIABLE *) p)->value.dbvalptr && list_p->dom == dom)
+		    {
+		      return 0;
+		    }
+		  if (list_p->next == NULL)
+		    {
+		      break;
+		    }
 		}
 	      regu_alloc (new_dbv);
 	      new_dbv->next = NULL;
 	      new_dbv->val = ((REGU_VARIABLE *) p)->value.dbvalptr;
-	      new_dbv->dom = ((REGU_VARIABLE *) p)->original_domain != NULL
-		? ((REGU_VARIABLE *) p)->original_domain : ((REGU_VARIABLE *) p)->domain;
+	      new_dbv->dom = dom;
 	      list_p->next = new_dbv;
 	    }
 	  else
