@@ -2154,6 +2154,7 @@ pgbuf_fix_with_retry (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MOD
 	case ER_LK_UNILATERALLY_ABORTED:	/* timeout */
 	case ER_LK_PAGE_TIMEOUT:
 	case ER_PAGE_LATCH_TIMEDOUT:
+	case ER_PB_FREE_BUFFER_TIMEDOUT:
 	  i++;
 	  break;
 	default:
@@ -9125,13 +9126,14 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 	    }
 	}
 
+    wait_again:
       /* make sure at least flush will feed us with bcb's. */
       // before migration of the page_flush_daemon it was a try_wakeup, check if still needed
       pgbuf_wakeup_page_flush_daemon (thread_p);
 
       r = thread_suspend_timeout_wakeup_and_unlock_entry (thread_p, &to, THREAD_ALLOC_BCB_SUSPENDED);
 
-      PERF_UTIME_TRACKER_TIME (thread_p, &time_tracker_alloc_search_and_wait, pstat_cond_wait);
+      PERF_UTIME_TRACKER_TIME_AND_RESTART (thread_p, &time_tracker_alloc_search_and_wait, pstat_cond_wait);
 
       if (r == NO_ERROR)
 	{
@@ -9162,15 +9164,79 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 	}
       else
 	{
-	  /* should not timeout! */
-	  assert (r != ER_CSS_PTHREAD_COND_TIMEDOUT);
+	  /* the wait can time out when no victim is assigned within the latch timeout. on timeout, the entry lock was
+	   * already released, and the thread is normally still in a waiter queue with THREAD_ALLOC_BCB_SUSPENDED
+	   * status. lock it again before checking or changing the status. on other errors, the entry lock is still
+	   * held. */
+	  if (r == ER_CSS_PTHREAD_COND_TIMEDOUT)
+	    {
+	      thread_lock_entry (thread_p);
+	    }
 
+	  if (thread_p->resume_status == THREAD_ALLOC_BCB_RESUMED)
+	    {
+	      /* a victim was assigned at the same time as the wait ended. use it like a normal wakeup. the entry lock
+	       * must be released first, because the assigner locks the bcb before the entry. */
+	      thread_unlock_entry (thread_p);
+	      if (r != ER_CSS_PTHREAD_COND_TIMEDOUT)
+		{
+		  /* the wait function set an error on this path */
+		  er_clear ();
+		}
+
+	      bufptr = pgbuf_get_direct_victim (thread_p);
+	      if (bufptr == NULL)
+		{
+		  /* bcb was fixed again */
+		  high_priority = true;
+		  goto retry;
+		}
+	      goto end;
+	    }
+
+	  if (r == ER_CSS_PTHREAD_COND_TIMEDOUT && thread_p->resume_status == THREAD_ALLOC_BCB_SUSPENDED)
+	    {
+	      /* judged from the descriptor: logtb_is_current_active () asserts on the system transaction when it is
+	       * not active, as in restart recovery and a system operation postpone. */
+	      LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+	      if (tdes == NULL || !LOG_ISTRAN_ACTIVE (tdes))
+		{
+		  /* rollback, postpone operation, recovery, etc. must not fail by the timeout. like latch waits
+		   * (pgbuf_timed_sleep), wait again. the thread is still in the waiter queue and the entry lock is
+		   * held as for the first wait. a notification in the error log tells a long wait from a hang; it
+		   * leaves the error of this thread as it is. */
+		  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_PB_FREE_BUFFER_TIMEDOUT, 2, src_vpid->volid,
+			  src_vpid->pageid);
+		  pgbuf_make_latch_timeout (&to, pgbuf_latch_timeout_msecs);
+		  goto wait_again;
+		}
+	    }
+
+	  /* no victim was assigned. an interrupt or shutdown wakeup may have changed the status after the timeout. */
+	  assert (thread_p->resume_status == THREAD_ALLOC_BCB_SUSPENDED
+		  || thread_p->resume_status == THREAD_RESUME_DUE_TO_INTERRUPT
+		  || thread_p->resume_status == THREAD_RESUME_DUE_TO_SHUTDOWN);
+	  if (pgbuf_Pool.direct_victims.bcb_victims[thread_p->index] != NULL)
+	    {
+	      /* not expected: an assigner changes the status to resumed when it assigns a victim. unassign. */
+	      assert (false);
+	      pgbuf_bcb_update_flags (thread_p, pgbuf_Pool.direct_victims.bcb_victims[thread_p->index], 0,
+				      PGBUF_BCB_VICTIM_DIRECT_FLAG | PGBUF_BCB_INVALIDATE_DIRECT_VICTIM_FLAG);
+	      pgbuf_Pool.direct_victims.bcb_victims[thread_p->index] = NULL;
+	    }
+
+	  /* change the status from suspended under the entry lock, so assigners skip the queue entry left behind. */
 	  thread_p->resume_status = THREAD_ALLOC_BCB_RESUMED;
 	  thread_unlock_entry (thread_p);
 
 	  if (r == ER_CSS_PTHREAD_COND_TIMEDOUT)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_COND_TIMEDOUT, 0);
+	      /* a refused page fix (PGBUF_IS_LATCH_REFUSED_ERROR), not an unexpected error. a code of its own, not the
+	       * latch timeout: it names the wait, and it is not in the default call_stack_dump_activation_list, so
+	       * waits that time out together do not queue on the error log for call stack dumps. */
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PB_FREE_BUFFER_TIMEDOUT, 2, src_vpid->volid,
+		      src_vpid->pageid);
 	    }
 	}
     }
