@@ -2849,6 +2849,8 @@ error:
 
 
   vacuum_stop_workers (thread_p);
+  /* as at shutdown: a checkpoint may run once the HA state change has put the server in maintenance */
+  log_stop_checkpoint_daemon ();
   /* its system worker must be retired before log_final () */
   heap_bestspace_daemon_destroy ();
   vacuum_stop_master (thread_p);
@@ -3166,6 +3168,9 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   logtb_set_to_system_tran_index (thread_p);
   log_abort_all_active_transaction (thread_p);
   vacuum_stop_workers (thread_p);
+  /* wait for a checkpoint in progress and start no other: a checkpoint logs, so it must end before the vacuum master
+   * stops, and it clears the system transaction descriptor that the rest of the shutdown uses */
+  log_stop_checkpoint_daemon ();
   /* before the maps are written below, so they stay unchanged, and before log_final () */
   heap_bestspace_daemon_destroy ();
 
