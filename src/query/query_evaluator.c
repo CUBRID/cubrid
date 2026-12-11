@@ -45,6 +45,7 @@
 #include "dbtype.h"
 #include "language_support.h"
 #include "string_opfunc.h"
+#include "query_hash_lookup.hpp"
 #include "thread_entry.hpp"
 #include "xasl_predicate.hpp"
 
@@ -76,8 +77,15 @@ static DB_LOGICAL eval_all_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, DB_SE
 static int eval_item_card_set (THREAD_ENTRY * thread_p, DB_VALUE * item, DB_SET * set, REL_OP rel_operator);
 static DB_LOGICAL eval_some_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * list_id,
 				       REL_OP rel_operator, const DOMAIN_COMPARE * compare, const val_descr * vd);
+static DB_LOGICAL eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * list_id,
+					 REL_OP rel_operator, const DOMAIN_COMPARE * compare, const val_descr * vd,
+					 XASL_NODE * subquery);
+STATIC_INLINE bool eval_is_hash_lookup_subquery (const XASL_NODE * subquery) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE bool eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID * list_id)
+  __attribute__ ((ALWAYS_INLINE));
 static DB_LOGICAL eval_all_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * list_id,
-				      REL_OP rel_operator, const DOMAIN_COMPARE * compare, const val_descr * vd);
+				      REL_OP rel_operator, const DOMAIN_COMPARE * compare, const val_descr * vd,
+				      XASL_NODE * subquery);
 static int eval_item_card_sort_list (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * list_id);
 static DB_LOGICAL eval_sub_multi_set_to_sort_list (THREAD_ENTRY * thread_p, DB_SET * set1, QFILE_LIST_ID * list_id);
 static DB_LOGICAL eval_sub_sort_list_to_multi_set (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, DB_SET * set);
@@ -1005,6 +1013,216 @@ eval_some_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * l
 }
 
 /*
+ * eval_some_list_lookup () - eval_some_list_eval () through the hash of the subquery's list
+ *   return: DB_LOGICAL (V_TRUE, V_FALSE, V_UNKNOWN, V_ERROR)
+ *   thread_p(in): thread entry
+ *   item(in): db_value
+ *   list_id(in): list file identifier
+ *   rel_operator(in): relational comparison operator
+ *   compare(in): the comparison of the item with the list's column resolved for this execution
+ *   vd(in): value descriptor of the term's execution
+ *   subquery(in): the subquery whose list list_id is
+ *
+ * Behavior:
+ *   Once the subquery's list has a hash (query_hash_lookup.cpp), the list values of the item's hash answer an R_EQ
+ *   lookup in place of the whole list. Any other lookup reads the list.
+ *
+ * Steps:
+ *   Step 1: read the list for a lookup other than R_EQ, or for a list that gets no hash.
+ *   Step 2: get the hash and start the item's list values; read the list without a hash table or for an item with no
+ *           hash key.
+ *   Step 3: compare the item with the list values of its hash key, as eval_some_list_eval () compares it with every
+ *           list value.
+ *   Step 4: end the item's list values.
+ *   Step 5: count the lookup for a traced query.
+ */
+static DB_LOGICAL
+eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * list_id, REL_OP rel_operator,
+		       const DOMAIN_COMPARE * compare, const val_descr * vd, XASL_NODE * subquery)
+{
+  HASH_LOOKUP_CURSOR cursor;
+  bool has_null_key;
+  DB_VALUE *list_val;
+  SCAN_CODE qp_scan;
+  DB_LOGICAL res, cmp_res;
+
+  assert (item != NULL);
+  assert (list_id != NULL);
+  assert (compare != NULL);
+  assert (subquery != NULL);
+
+  /* Step 1: an R_EQ lookup of a list that gets a hash */
+  if (rel_operator != R_EQ || !eval_is_hash_lookup_candidate (subquery, list_id))
+    {
+      return eval_some_list_eval (thread_p, item, list_id, rel_operator, compare, vd);
+    }
+
+  const bool on_trace = thread_is_on_trace (thread_p);
+  TSC_TICKS start_tick = { 0 };
+  UINT64 read_keys = 0;
+
+  /* Step 2: the hash, built as the subquery's execution ended (eval_hash_lookup_prepare ()) */
+  hash_lookup_get (subquery, list_id, &cursor);
+
+  /* the time of a lookup runs from the item's hash key to hash_lookup_end (), the comparisons included */
+  if (on_trace)
+    {
+      hash_lookup_trace_start (&start_tick);
+    }
+
+  /* no hash table, or an item with no hash key */
+  if (cursor.table == NULL || !hash_lookup_start (&cursor, compare, item, &has_null_key))
+    {
+      return eval_some_list_eval (thread_p, item, list_id, rel_operator, compare, vd);
+    }
+
+  /* Step 3: the list values of the item's hash key; with no equal one the result is UNKNOWN for a list that holds a
+   * NULL, as eval_some_list_eval () finds it, and FALSE otherwise: the hash table leaves the NULLs out */
+  res = has_null_key ? V_UNKNOWN : V_FALSE;
+  while ((qp_scan = hash_lookup_next (thread_p, &cursor, &list_val)) == S_SUCCESS)
+    {
+      read_keys++;
+
+      cmp_res = eval_value_rel_cmp (thread_p, item, list_val, R_EQ, NULL, vd, compare);
+      if (cmp_res == V_TRUE || cmp_res == V_ERROR)
+	{
+	  res = cmp_res;
+	  break;
+	}
+      else if (cmp_res == V_UNKNOWN)
+	{
+	  res = V_UNKNOWN;
+	}
+    }
+
+  /* Step 4: on every way out of the loop: the last value's decompressed string is freed */
+  hash_lookup_end (thread_p, &cursor);
+
+  /* Step 5: the trace; the lookup's hash key found list values when it gave any */
+  if (on_trace)
+    {
+      HASH_LOOKUP_STATS *stats = &subquery->hash_lookup_info->stats;
+
+      hash_lookup_trace_end (&stats->elapsed_time, start_tick);
+      stats->read_rows++;
+      stats->read_keys += read_keys;
+      if (read_keys > 0)
+	{
+	  stats->qualified_rows++;
+	}
+    }
+
+  if (qp_scan == S_ERROR)
+    {
+      return V_ERROR;
+    }
+
+  return res;
+}
+
+/*
+ * eval_is_hash_lookup_subquery () - whether a subquery may get a hash, by what is known before it executes
+ *   return: true for an uncorrelated subquery without XASL_NO_HASH_LOOKUP
+ *   subquery(in): the subquery
+ *
+ * Reason:
+ *   A correlated subquery executes again for each outer row, so its list is seldom looked up twice.
+ */
+STATIC_INLINE bool
+eval_is_hash_lookup_subquery (const XASL_NODE * subquery)
+{
+  assert (subquery != NULL);
+
+  return XASL_IS_FLAGED (subquery, XASL_ZERO_CORR_LEVEL) && !XASL_IS_FLAGED (subquery, XASL_NO_HASH_LOOKUP);
+}
+
+/*
+ * eval_is_hash_lookup_candidate () - whether a subquery's list may get a hash for its R_EQ lookups
+ *   return: true for a list of one column of a subquery eval_is_hash_lookup_subquery () takes
+ *   subquery(in): the subquery
+ *   list_id(in): the subquery's list
+ *
+ * Reason:
+ *   - The list's column count is known only after the subquery executes: the unpacked list_id has no type list.
+ *   - hash_lookup_prepare () decides by the comparison.
+ *   - A PX hash join worker evaluates no term with a subquery: plan_generation.c keeps it out of the join's predicates.
+ */
+STATIC_INLINE bool
+eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID * list_id)
+{
+  assert (list_id != NULL);
+
+  return eval_is_hash_lookup_subquery (subquery) && list_id->type_list.type_cnt == 1;
+}
+
+/*
+ * eval_hash_lookup_prepare () - build the hash of an IN or NOT IN term's uncorrelated list subquery
+ *   return: error code
+ *   thread_p(in): thread entry
+ *   subquery(in): a subquery whose execution ended; only one a hash lookup term reads (hash_lookup_get_term ()) gets a
+ *                 hash
+ *
+ * Behavior:
+ *   - The execution of the subquery calls it as it ends, whatever executed it: its block before its scans open
+ *     (CBRD-28426), the term's first evaluation, the result cache, a PX worker's clone.
+ *   - A PX scan's workers borrow the hash the leader built (hash_lookup_bind_clone ()).
+ *
+ * Steps:
+ *   Step 1: leave a subquery no hash lookup term reads, a term that looks nothing up by equality, or a subquery
+ *           eval_is_hash_lookup_subquery () refuses.
+ *   Step 2: leave a subquery that has not executed, an empty list, or one eval_is_hash_lookup_candidate () refuses by
+ *           its column count.
+ *   Step 3: build the hash (hash_lookup_prepare ()); a comparison hash_lookup_comparable () refuses gets a table with
+ *           no hash, which the lookups read the list through.
+ */
+int
+eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
+{
+  const ALSM_EVAL_TERM *et_alsm;
+  QFILE_LIST_ID *list_id;
+  EVAL_ELEMENTS elements;
+
+  if (subquery == NULL)
+    {
+      assert_release_error (false);
+      return er_errid ();
+    }
+
+  /* Step 1: a hash lookup term; = SOME looks up R_EQ, and <> ALL its negation (eval_all_list_eval ()) */
+  et_alsm = hash_lookup_get_term (subquery);
+  if (et_alsm == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  if (et_alsm->eq_flag == F_ALL ? et_alsm->rel_op != R_NE : et_alsm->rel_op != R_EQ)
+    {
+      return NO_ERROR;
+    }
+
+  if (!eval_is_hash_lookup_subquery (subquery))
+    {
+      return NO_ERROR;
+    }
+
+  /* Step 2: the list the subquery made */
+  if (CHECK_REGU_VARIABLE_XASL_STATUS (et_alsm->elemset) != XASL_SUCCESS)
+    {
+      return NO_ERROR;
+    }
+
+  list_id = et_alsm->elemset->value.srlist_id->list_id;
+  if (list_id->tuple_cnt == 0 || list_id->type_list.type_cnt != 1)
+    {
+      return NO_ERROR;
+    }
+
+  /* Step 3: build the hash */
+  eval_resolved_elements (et_alsm, &elements);
+  return hash_lookup_prepare (thread_p, subquery, list_id, elements.all);
+}
+
+/*
  * eval_all_list_eval () -
  *   return: DB_LOGICAL (V_TRUE, V_FALSE, V_UNKNOWN, V_ERROR)
  *   item(in): db_value
@@ -1012,6 +1230,7 @@ eval_some_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * l
  *   rel_operator(in): relational comparison operator
  *   compare(in): the comparison of the item with the list's column resolved for this execution
  *   vd(in): value descriptor of the term's execution
+ *   subquery(in): the subquery whose list list_id is (eval_some_list_lookup ())
  *
  * Note: This routine tries to determine whether a specific relation
  *              as determined by the relational operator rel_operator holds between
@@ -1032,7 +1251,7 @@ eval_some_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * l
  */
 static DB_LOGICAL
 eval_all_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * list_id, REL_OP rel_operator,
-		    const DOMAIN_COMPARE * compare, const val_descr * vd)
+		    const DOMAIN_COMPARE * compare, const val_descr * vd, XASL_NODE * subquery)
 {
   DB_LOGICAL some_res;
 
@@ -1062,7 +1281,7 @@ eval_all_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * li
       return V_ERROR;
     }
 
-  some_res = eval_some_list_eval (thread_p, item, list_id, rel_operator, compare, vd);
+  some_res = eval_some_list_lookup (thread_p, item, list_id, rel_operator, compare, vd, subquery);
   /* negate the result */
   return eval_negative (some_res);
 }
@@ -2424,12 +2643,12 @@ eval_pred (THREAD_ENTRY * thread_p, const PRED_EXPR * pr, val_descr * vd, OID * 
 		if (et_alsm->eq_flag == F_ALL)
 		  {
 		    result = eval_all_list_eval (thread_p, peek_val1, srlist_id->list_id, et_alsm->rel_op,
-						 elements.all, vd);
+						 elements.all, vd, et_alsm->elemset->xasl);
 		  }
 		else
 		  {
-		    result = eval_some_list_eval (thread_p, peek_val1, srlist_id->list_id, et_alsm->rel_op,
-						  elements.all, vd);
+		    result = eval_some_list_lookup (thread_p, peek_val1, srlist_id->list_id, et_alsm->rel_op,
+						    elements.all, vd, et_alsm->elemset->xasl);
 		  }
 	      }
 	    else if (rhs_is_set)
@@ -2844,11 +3063,13 @@ eval_pred_alsm5 (THREAD_ENTRY * thread_p, const PRED_EXPR * pr, val_descr * vd, 
   eval_resolved_elements (et_alsm, &elements);
   if (et_alsm->eq_flag == F_ALL)
     {
-      return eval_all_list_eval (thread_p, peek_val1, srlist_id->list_id, et_alsm->rel_op, elements.all, vd);
+      return eval_all_list_eval (thread_p, peek_val1, srlist_id->list_id, et_alsm->rel_op, elements.all, vd,
+				 et_alsm->elemset->xasl);
     }
   else
     {
-      return eval_some_list_eval (thread_p, peek_val1, srlist_id->list_id, et_alsm->rel_op, elements.all, vd);
+      return eval_some_list_lookup (thread_p, peek_val1, srlist_id->list_id, et_alsm->rel_op, elements.all, vd,
+				    et_alsm->elemset->xasl);
     }
 }
 

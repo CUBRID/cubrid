@@ -40,6 +40,7 @@
 #include "set_object.h"
 #include "query_aggregate.hpp"
 #include "query_analytic.hpp"
+#include "query_hash_lookup.hpp"
 #include "expr_compile.h"
 #include "xasl.h"
 #include "xasl_aggregate.hpp"
@@ -181,6 +182,10 @@ static char *stx_build_regu_variable_list (THREAD_ENTRY * thread_p, char *ptr, R
 static char *stx_unpack_char (char *tmp, char *ptr);
 static char *stx_unpack_long (char *tmp, long *ptr);
 #endif
+
+static HASH_LOOKUP_INFO *stx_alloc_hash_lookup_info (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
+static int stx_register_hash_lookup (THREAD_ENTRY * thread_p, XASL_UNPACK_INFO * xasl_unpack_info,
+				     ALSM_EVAL_TERM * alsm_eval_term);
 
 /*
  * stx_map_stream_to_xasl_node_header () - Obtain xasl node header from xasl
@@ -2240,16 +2245,27 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   XASL_NODE *head, *node;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
+  /* the outer node's, kept for the terms it unpacks after this node: this node sets its own below */
+  XASL_NODE *save_hash_lookup_eval_xasl = xasl_unpack_info->hash_lookup_eval_xasl;
+  bool save_hash_lookup_eval_in_scan = xasl_unpack_info->hash_lookup_eval_in_scan;
+
   /* initialize query_in_progress flag */
   xasl->query_in_progress = false;
+
+  /* made by the unpack below only when a hash lookup term concerns this node (stx_alloc_hash_lookup_info ()) */
+  xasl->hash_lookup_info = NULL;
+
+  /* the hash lookup terms the unpack below reaches register with this node (stx_register_hash_lookup ()) */
+  xasl_unpack_info->hash_lookup_eval_xasl = xasl;
+  xasl_unpack_info->hash_lookup_eval_in_scan = false;
 
   /* XASL node header is packed first */
   ptr = stx_build_xasl_header (thread_p, ptr, &xasl->header);
 
+  ptr = or_unpack_int64 (ptr, &xasl->flag);
+
   ptr = or_unpack_int (ptr, &tmp);
   xasl->type = (PROC_TYPE) tmp;
-
-  ptr = or_unpack_int (ptr, &xasl->flag);
 
   /* initialize xasl status */
   xasl->status = XASL_BUILD;
@@ -2995,6 +3011,11 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
 	  node->runs_query_per_row = expr_xasl_node_runs_query (node, xasl);
 	}
     }
+
+  /* back to the outer node's, for the terms it unpacks after this node */
+  xasl_unpack_info->hash_lookup_eval_xasl = save_hash_lookup_eval_xasl;
+  xasl_unpack_info->hash_lookup_eval_in_scan = save_hash_lookup_eval_in_scan;
+
   return ptr;
 
 error:
@@ -5823,6 +5844,32 @@ stx_build_alsm_eval_term (THREAD_ENTRY * thread_p, char *ptr, ALSM_EVAL_TERM * a
 	}
     }
 
+  /* the subquery whose list the term reads was unpacked with the elemset; a PX scan reaches the term from it */
+  if (alsm_eval_term->elemset != NULL && alsm_eval_term->elemset->type == TYPE_LIST_ID)
+    {
+      XASL_NODE *subquery = alsm_eval_term->elemset->xasl;
+      HASH_LOOKUP_INFO *info = subquery->hash_lookup_info;
+
+      if ((info == NULL || info->term == NULL) && !XASL_IS_FLAGED (subquery, XASL_NO_HASH_LOOKUP))
+	{
+	  if (stx_register_hash_lookup (thread_p, xasl_unpack_info, alsm_eval_term) != NO_ERROR)
+	    {
+	      return NULL;
+	    }
+	}
+      else
+	{
+	  /* a second term reads the list (or XASL_NO_HASH_LOOKUP is set already): the subquery's one hash is built for
+	   * one term's comparison (hash_lookup_prepare ()), which the other term may not share, so the terms read the list
+	   * as they did before the hash */
+	  if (info != NULL)
+	    {
+	      info->term = NULL;
+	    }
+	  XASL_SET_FLAG (subquery, XASL_NO_HASH_LOOKUP);
+	}
+    }
+
   ptr = or_unpack_int (ptr, &tmp);
   alsm_eval_term->eq_flag = (QL_FLAG) tmp;
 
@@ -5843,12 +5890,14 @@ stx_build_alsm_eval_term (THREAD_ENTRY * thread_p, char *ptr, ALSM_EVAL_TERM * a
     {
       return ptr;
     }
+
   /* CBRD-27583: 0 none, or 1 and the item's domain and the elements' */
   ptr = or_unpack_int (ptr, &tmp);
   if (tmp == 0)
     {
       return ptr;
     }
+
   TP_DOMAIN *prune_domain = NULL, *prune_element = NULL;
   ptr = stx_unpack_domain (thread_p, ptr, &prune_domain);
   ptr = stx_unpack_domain (thread_p, ptr, &prune_element);
@@ -6014,6 +6063,20 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
       access_spec->btid = access_spec->indexptr->btid;
     }
 
+  /* the scan filters: a hash lookup term in them registers as the scan's (stx_register_hash_lookup ()). A subquery
+   * node unpacked inside starts over and gives this back on return (stx_build_xasl_node ()):
+   *
+   *   node A                    eval_xasl = A, in_scan = false
+   *     spec filters            in_scan = true     -> A's placement.scanned
+   *       subquery node B       eval_xasl = B, in_scan = false
+   *         select list                            -> B's placement.unscanned
+   *         spec filters        in_scan = true     -> B's placement.scanned
+   *       B returns             eval_xasl = A, in_scan = true
+   *     filters end             in_scan = false
+   *     select list                                -> A's placement.unscanned
+   */
+  xasl_unpack_info->hash_lookup_eval_in_scan = true;
+
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
     {
@@ -6041,6 +6104,8 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
 	  goto error;
 	}
     }
+
+  xasl_unpack_info->hash_lookup_eval_in_scan = false;
 
   /* CBRD-27361: the data filter compiled at XASL generation (xts_save_scan_pred_image), bound on its first evaluation */
   ptr = or_unpack_int (ptr, &offset);
@@ -8862,4 +8927,85 @@ char *
 stx_build (THREAD_ENTRY * thread_p, char *ptr, regu_variable_node & reguvar)
 {
   return stx_build_regu_variable (thread_p, ptr, &reguvar);
+}
+
+/*
+ * stx_alloc_hash_lookup_info () - allocate a node's part in the hash lookups for the first hash lookup term that
+ *				    concerns the node, and give the node's for a later one
+ *   return: the node's hash lookup info, or NULL with an error set
+ *   thread_p(in): thread entry
+ *   xasl(in/out): a hash lookup term's subquery or the node that evaluates the term
+ */
+static HASH_LOOKUP_INFO *
+stx_alloc_hash_lookup_info (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  if (xasl->hash_lookup_info == NULL)
+    {
+      xasl->hash_lookup_info = (HASH_LOOKUP_INFO *) stx_alloc_struct (thread_p, sizeof (HASH_LOOKUP_INFO));
+      if (xasl->hash_lookup_info == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
+
+      /* no hash and no term, zero stats and empty lists */
+      memset (xasl->hash_lookup_info, 0, sizeof (HASH_LOOKUP_INFO));
+    }
+
+  return xasl->hash_lookup_info;
+}
+
+/*
+ * stx_register_hash_lookup () - register a hash lookup term: its subquery gets the term, and the node that
+ *				  evaluates the term lists the subquery
+ *   return: error code
+ *   thread_p(in): thread entry
+ *   xasl_unpack_info(in/out): the unpack, at the node being unpacked
+ *   alsm_eval_term(in): the term, whose elemset is the subquery's list
+ *
+ * Note:
+ *   The trace prints the subquery's hash under the node's scans when their filters hold the term, else with the node
+ *   (qdump_print_stats_text ()): the scan's time, or the node's, holds the lookups.
+ */
+static int
+stx_register_hash_lookup (THREAD_ENTRY * thread_p, XASL_UNPACK_INFO * xasl_unpack_info, ALSM_EVAL_TERM * alsm_eval_term)
+{
+  XASL_NODE *subquery;
+  HASH_LOOKUP_INFO *subquery_info, *eval_info;
+  XASL_NODE **tail;
+
+  assert (alsm_eval_term->elemset != NULL && alsm_eval_term->elemset->type == TYPE_LIST_ID);
+
+  subquery = alsm_eval_term->elemset->xasl;
+
+  /* the subquery's: the term that reads its list */
+  subquery_info = stx_alloc_hash_lookup_info (thread_p, subquery);
+  if (subquery_info == NULL)
+    {
+      return ER_FAILED;
+    }
+  subquery_info->term = alsm_eval_term;
+
+  if (xasl_unpack_info->hash_lookup_eval_xasl == NULL)
+    {
+      /* a filter or function index stream: no node, though neither takes a subquery today
+       * (pt_check_filter_index_expr_pre (), pt_is_function_index_expr ()) */
+      return NO_ERROR;
+    }
+
+  /* the node's: the subquery in the list its scans or the node itself evaluate the term in */
+  eval_info = stx_alloc_hash_lookup_info (thread_p, xasl_unpack_info->hash_lookup_eval_xasl);
+  if (eval_info == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  tail = xasl_unpack_info->hash_lookup_eval_in_scan ? &eval_info->placement.scanned : &eval_info->placement.unscanned;
+  while (*tail != NULL)
+    {
+      tail = &(*tail)->hash_lookup_info->placement.next;
+    }
+  *tail = subquery;
+
+  return NO_ERROR;
 }

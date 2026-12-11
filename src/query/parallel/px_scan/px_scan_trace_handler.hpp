@@ -72,6 +72,7 @@ namespace parallel_scan
 
       void set_main_xasl_tree (xasl_node *xasl_tree);
       void merge_xasl_tree (xasl_node *xasl_tree);
+      void merge_lookup_stats (xasl_node *leader_subquery, const xasl_node *clone_subquery);
     private:
       xasl_node *m_main_xasl_tree;
       std::mutex m_mutex;

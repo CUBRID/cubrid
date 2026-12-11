@@ -209,6 +209,13 @@ struct hjoin_rtf_list
   HJOIN_RTF_ENTRY entries[HJOIN_RTF_MAX_PER_SCAN];
 };
 
+/* the records of one bucket of a hash table, read in turn (hjoin_ht_iter_next (), hjoin_lookup_next ()) */
+typedef struct hjoin_ht_iter HJOIN_HT_ITER;
+struct hjoin_ht_iter
+{
+  uintptr_t state;
+};
+
 /* Converter lookup (used by stream_to_xasl.c on unpack) */
 extern TP_VALUE_CONVERTER hjoin_key_converter (int conv_kind, DB_TYPE source, const TP_DOMAIN * common);
 
@@ -300,6 +307,19 @@ extern void hjoin_px_exchange_destroy (THREAD_ENTRY * thread_p, XASL_NODE * root
 /* Synchronized Phase 2 EOF drain (called after driving scan closes cleanly) */
 extern int qexec_hash_join_phase2_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, struct xasl_state *xasl_state,
 					 QFILE_TUPLE_RECORD * tplrec);
+
+/*
+ * A list's tuples under a hash their reader computes and compares by itself (CBRD-27529, query_hash_lookup.cpp): the
+ * hash join's table and record layout, without its key domains, spill and parallel build. Built by one thread, then
+ * only read, by any thread.
+ */
+struct hjoin_ht;
+extern struct hjoin_ht *hjoin_lookup_create (INT64 est_tuples);
+extern int hjoin_lookup_insert (struct hjoin_ht *ht, UINT32 hash32, QFILE_TUPLE tpl);
+extern size_t hjoin_lookup_resident_bytes (const struct hjoin_ht *ht);
+extern void hjoin_lookup_start (const struct hjoin_ht *ht, UINT32 hash32, HJOIN_HT_ITER * iter);
+extern QFILE_TUPLE hjoin_lookup_next (HJOIN_HT_ITER * iter, UINT32 hash32);
+extern void hjoin_lookup_destroy (struct hjoin_ht *ht);
 
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 

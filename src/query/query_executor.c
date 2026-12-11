@@ -90,6 +90,7 @@
 #include "xasl_predicate.hpp"
 #include "subquery_cache.h"
 #include "query_hash_join.h"
+#include "query_hash_lookup.hpp"
 #include "memoize.hpp"
 #include "memory_private_allocator.hpp"
 #include "ftab_set.hpp"
@@ -2841,6 +2842,10 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
       clear_memoize_storage (thread_p, xasl);
     }
   qexec_nl_batch_free (thread_p, xasl);
+
+  /* before qexec_clear_xasl_head () clears the list the hash is over: the table must not outlive the list */
+  hash_lookup_destroy (thread_p, xasl);
+
   if (xasl->type == HASHBUILD_PROC)
     {
       hjoin_build_clear (thread_p, xasl);
@@ -3351,6 +3356,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
       memset (&xasl->groupby_stats, 0, sizeof (GROUPBY_STATS));
       memset (&xasl->xasl_stats, 0, sizeof (XASL_STATS));
       memset (&xasl->func_stats, 0, sizeof (FUNC_STATS));
+      hash_lookup_clear_stats (xasl);
     }
 
 
@@ -3399,6 +3405,10 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
     {
       hjoin_build_clear (thread_p, xasl);
     }
+
+  /* before qexec_clear_xasl_head () clears the list the hash is over, as qexec_clear_xasl () does */
+  hash_lookup_destroy (thread_p, xasl);
+
   hjoin_px_exchange_destroy (thread_p, xasl);
   hjoin_rtf_free_list (thread_p, xasl);
   qexec_clear_xasl_head (thread_p, xasl);
@@ -26128,6 +26138,11 @@ qexec_execute_mainblock (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state *
     }
 
   error = qexec_execute_mainblock_internal (thread_p, xasl, xstate, p_class_instance_lock_info);
+  if (error == NO_ERROR && xasl->hash_lookup_info != NULL)
+    {
+      /* the list is complete: the hash its term looks up is built once here, before any lookup */
+      error = eval_hash_lookup_prepare (thread_p, xasl);
+    }
 
   if (on_trace)
     {
@@ -41770,6 +41785,12 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
   /* for checking the cached list file */
   xasl->list_id->is_result_cached = true;
   xasl->list_id->query_id = xasl_state->query_id;
+
+  /* the cached list gets the hash an executed one gets (qexec_execute_mainblock ()) */
+  if (xasl->hash_lookup_info != NULL)
+    {
+      return eval_hash_lookup_prepare (thread_p, xasl);
+    }
 
   return NO_ERROR;
 }
