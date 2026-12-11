@@ -756,6 +756,7 @@ namespace cubconn
 	    goto retire;
 	  }
       }
+      UNIT_TEST_STEP ("drv.sess.admitted");
 
       logddl_init (APP_NAME_CAS);
       logddl_check_ddl_audit_param ();
@@ -977,6 +978,7 @@ namespace cubconn
 
       request_loop (params.client_fd, CAS_MAKE_PROTO_VER (params.driver_header), params.driver_header, wake_fd,
 		    stats);
+      UNIT_TEST_STEP ("drv.sess.loop_done");
 
 retire:
       /* cas.c's end of a connection: a yield (CHANGE CLIENT, a broker reset) keeps the session for the client's

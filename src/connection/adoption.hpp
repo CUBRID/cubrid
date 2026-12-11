@@ -351,6 +351,7 @@ namespace cubconn
     bool bridge_adoption_peek (int fd, bool *channel, bool *session, bool *direct, int *registered, int *finishers);
     /* a unit test reads the token of the session whose connection is fd and whether a request of it runs */
     bool bridge_adoption_session (int fd, std::uint32_t *token, bool *executing);
+    bool bridge_adoption_session_tran (int client_port, int *tran_index);
 #endif
     /* read cas_access_control_file again (cas_server_acl_reload) */
     void acl_reload (void);

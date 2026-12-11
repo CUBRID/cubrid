@@ -579,6 +579,7 @@ tla_path_items(test_master_adopt_paths CBRD-27430-remote RemoteChannel)
 # finds
 tla_path_items(test_master_adopt_paths CBRD-27430-remote RemoteAdmit)
 tla_path_items(test_master_adopt_paths CBRD-27430-admission AdmissionPush)
+tla_path_items(test_master_adopt_paths CBRD-27430-B3 HaGate)
 
 add_test(NAME tla_remote_setup_db
   COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "PATH=$ENV{PATH}"
@@ -587,7 +588,7 @@ set_tests_properties(tla_remote_setup_db PROPERTIES FIXTURES_SETUP REMOTE_PATHS_
   TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
 add_test(NAME tla_remote_users
   COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "PATH=$ENV{PATH}"
-    csql -S -u dba -c "CREATE USER r705dban GROUPS dba; CREATE USER r705pub PASSWORD 'r705pw'; CREATE TABLE r705t (a INT); INSERT INTO r705t VALUES (705); ALTER USER dba PASSWORD 'r705pw'"
+    csql -S -u dba -c "CREATE USER r705dban GROUPS dba; CREATE USER r705pub PASSWORD 'r705pw'; CREATE TABLE r705t (a INT); INSERT INTO r705t VALUES (705); CREATE TABLE b3t (a INT); CREATE SERIAL b3s; ALTER USER dba PASSWORD 'r705pw'"
     remotepathsdb)
 set_tests_properties(tla_remote_users PROPERTIES FIXTURES_SETUP REMOTE_PATHS_DB FIXTURES_REQUIRED REMOTE_PATHS_DB_BASE
   TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
@@ -598,7 +599,7 @@ set_tests_properties(tla_remote_cleanup_db PROPERTIES FIXTURES_CLEANUP REMOTE_PA
   TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
 get_property(remote_tests DIRECTORY PROPERTY TESTS)
 foreach(remote_test IN LISTS remote_tests)
-  if(remote_test MATCHES "^tla_(MasterAdopt|RemoteChannel|RemoteAdmit|AdmissionPush)")
+  if(remote_test MATCHES "^tla_(MasterAdopt|RemoteChannel|RemoteAdmit|AdmissionPush|HaGate)")
     set_property(TEST ${remote_test} APPEND PROPERTY ENVIRONMENT
       "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "REMOTE_PATHS_DB=remotepathsdb")
     # both fixtures: with the users step's alone, ctest may drop the database once that step is done

@@ -23,6 +23,7 @@
 #ident "$Id$"
 
 #include "server_support.h"
+#include "fault_injection.h"
 
 #include "config.h"
 #include "load_worker_manager.hpp"
@@ -1632,6 +1633,7 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
 	      assert (state == HA_SERVER_STATE_STANDBY);
 	      if (state == HA_SERVER_STATE_STANDBY)
 		{
+		  UNIT_TEST_STEP ("ha.unreg.transited");
 		  er_log_debug (ARG_FILE_LINE, "css_check_ha_server_state_for_client: " "logtb_disable_update() \n");
 		  logtb_disable_update (thread_p);
 		}
@@ -2213,6 +2215,7 @@ css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE state, bool
 	{
 	  break;
 	}
+      UNIT_TEST_STEP ("ha.change.transited");
       /* If log appliers have changed their state to done, go directly to active mode */
       if (css_check_ha_log_applier_done ())
 	{
@@ -2222,6 +2225,7 @@ css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE state, bool
 	}
       if (state == HA_SERVER_STATE_ACTIVE)
 	{
+	  UNIT_TEST_STEP ("ha.change.gating");
 	  er_log_debug (ARG_FILE_LINE, "css_change_ha_server_state: " "logtb_enable_update() \n");
 	  logtb_enable_update (thread_p);
 	}
@@ -2233,6 +2237,7 @@ css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE state, bool
 	{
 	  break;
 	}
+      UNIT_TEST_STEP ("ha.change.transited");
       if (orig_state == HA_SERVER_STATE_IDLE)
 	{
 	  /* If all log appliers have done their recovering actions, go directly to standby mode */
@@ -2259,6 +2264,7 @@ css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE state, bool
 	}
       if (state == HA_SERVER_STATE_STANDBY)
 	{
+	  UNIT_TEST_STEP ("ha.change.gating");
 	  er_log_debug (ARG_FILE_LINE, "css_change_ha_server_state: " "logtb_disable_update() \n");
 	  logtb_disable_update (thread_p);
 	}
@@ -2273,6 +2279,7 @@ css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE state, bool
 
       if (state == HA_SERVER_STATE_MAINTENANCE)
 	{
+	  UNIT_TEST_STEP ("ha.change.gating");
 	  er_log_debug (ARG_FILE_LINE, "css_change_ha_server_state: " "logtb_enable_update() \n");
 	  logtb_enable_update (thread_p);
 

@@ -62,6 +62,7 @@
 #include "log_manager.h"
 #include "message_catalog.h"
 #include "system_parameter.h"
+#include "server_support.h"
 #include "tcp.h"
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
@@ -74,6 +75,8 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wredundant-decls"
 #include "cas_protocol.h"
+#include "cas_error.h"
+#include "broker_cas_cci.h"
 #include "broker_config.h"
 #include "broker_shm.h"
 #include "broker_max_heap.h"
@@ -92,6 +95,7 @@
 
 #include <cerrno>
 #include <algorithm>
+#include <fstream>
 #include <chrono>
 #include <thread>
 #include <cstring>
@@ -145,6 +149,14 @@ namespace
   std::deque<std::string> g_channel_names, g_session_names;
   // AdmissionPush: the server's channel thread of the broker's channel, at its HELLO; the broker's channel reader
   std::deque<std::string> g_hello_names, g_reader_names;
+  // HaGate: its sessions, named at drv.sess.admitted; its sites alone park (the other specs' sessions never stop there)
+  std::deque<std::string> g_b3_names;
+  bool g_b3 = false;
+
+  bool b3_site (const char *site)
+  {
+    return strcmp (site, "drv.sess.admitted") == 0 || strcmp (site, "drv.sess.loop_done") == 0 || strncmp (site, "ha.", 3) == 0;
+  }
 
   // AdmissionPush's broker: its shared memory (a heap copy) and job queue. brd_init reads cubrid.conf as a broker
   // process does; in a server that has booted that reload sets the session parameters through the calling thread's
@@ -166,6 +178,12 @@ namespace
       }
     g_broker_shm->access_mode = READ_WRITE_ACCESS_MODE;
     g_broker_shm->keep_connection = KEEP_CON_ON;
+    // the defaults a broker's conf gives what the handoff passes to its sessions (config_snapshot)
+    g_broker_shm->session_timeout = 300;
+    g_broker_shm->max_string_length = -1;
+    g_broker_shm->max_prepared_stmt_count = 2000;
+    g_broker_shm->trigger_action_flag = 1;
+    g_broker_shm->statement_pooling = 1;
     g_broker_queue.assign (BROKER_JOB_QUEUE_SIZE + 1, T_MAX_HEAP_NODE ());
     g_broker = brd_init ("r705brk", 8, g_broker_shm, 0, "", g_broker_queue.data (), BROKER_JOB_QUEUE_SIZE,
 			 &g_broker_queue_mutex, &g_broker_queue_cond) == 0;
@@ -174,6 +192,10 @@ namespace
 
   bool mapped (const char *site)
   {
+    if (g_b3 || b3_site (site))
+      {
+	return g_b3 && b3_site (site);
+      }
     return strncmp (site, "adopt.", 6) == 0 || strncmp (site, "drv.sess.", 9) == 0 || strncmp (site, "brd.", 4) == 0;
   }
 
@@ -189,7 +211,8 @@ namespace
 	std::deque<std::string> *names = strcmp (site, "adopt.chan.start") == 0 ? &g_channel_names
 					 : strcmp (site, "drv.sess.start") == 0 ? &g_session_names
 					 : strcmp (site, "adopt.hello.acked") == 0 ? &g_hello_names
-					 : strncmp (site, "brd.reader.", 11) == 0 ? &g_reader_names : nullptr;
+					 : strncmp (site, "brd.reader.", 11) == 0 ? &g_reader_names
+					 : strcmp (site, "drv.sess.admitted") == 0 ? &g_b3_names : nullptr;
 	std::string name;
 	if (names != nullptr)
 	  {
@@ -2269,6 +2292,862 @@ namespace
       int m_listen = -1, m_port = 0, m_client = -1, m_job_id = 0;
       std::string m_answer = "new";
   };
+
+  /*
+   * HaGate (B3): a session is the client type of its broker, on a server of any HA state. A model session is a
+   * driver of the test that the broker of this binary hands over (the shared memory's access mode and replica flag
+   * give its client type), served by the adoption manager's session thread ("1", "2": bound at drv.sess.admitted).
+   * Its writes are batch requests, its boundary an end-transaction request. The HA state changer is the actor "hb",
+   * which runs css_change_ha_server_state as the heartbeat does, parked after its first transit
+   * (ha.change.transited) and before the gate's update (ha.change.gating); the unregistering session's transit to
+   * standby parks it at ha.unreg.transited. A session whose loop has ended parks at drv.sess.loop_done until Leave.
+   */
+  class ha_gate_driver
+  {
+    public:
+      explicit ha_gate_driver (const model_path::path &p)
+	: m_path (p)
+	, m_ns (std::stoi (p.constant ("NS")))
+	, m_mutant (unquote (p.constant ("Mutant")))
+      {
+	load_trace_classes ();
+	for (const char *name : { "hb", "dp" })
+	  {
+	    m_actor[name].reset (new model_path::actor (name));
+	    THREAD_ENTRY **slot = &m_entries[name];
+	    m_actor[name]->post ([slot] { *slot = claim_server_entry (); });
+	  }
+	m_sess.resize (m_ns + 1);
+	for (int k = 1; k <= m_ns; k++)
+	  {
+	    m_sess[k].name = std::to_string (k);
+	  }
+	m_listen = loopback_listener (m_port);
+	const std::map<std::string, std::string> &in = p.steps[0].state;
+	// a replica server and a read_only one: what reads them reads the parameter (admission_check's is_replica, the
+	// client half's raise at its boot, logtb_enable_update); set after the boot, which would start the HA machinery
+	m_replica = p.constant ("IsReplica") == "TRUE";
+	m_read_only = p.constant ("ROMode") == "TRUE";
+	if (m_replica)
+	  {
+	    prm_set_integer_value (PRM_ID_HA_MODE, HA_MODE_REPLICA);
+	  }
+	if (m_read_only)
+	  {
+	    prm_set_bool_value (PRM_ID_READ_ONLY_MODE, true);
+	  }
+	// the server's HA state and its gate as the path begins
+	bridge_ha_server_state_set (ha_of (in.at ("ha")));
+	const bool gate = in.at ("gG") != "0";
+	m_actor["hb"]->post ([gate] { gate ? logtb_disable_update (thread_get_thread_entry_info ())
+					: logtb_enable_update (thread_get_thread_entry_info ()); });
+	m_ok = m_listen >= 0 && cubconn::adoption::start (database ()) == NO_ERROR && dial ();
+      }
+
+      ~ha_gate_driver ()
+      {
+	model_path::scheduler::instance ().uninstall ();
+	for (session &v : m_sess)
+	  {
+	    shut (v.client);
+	  }
+	shut (m_listen);
+	shut (m_channel);
+	for (auto &a : m_actor)
+	  {
+	    a.second.reset ();
+	  }
+	cubconn::adoption::stop ();
+	css_unset_ha_repl_delayed ();
+	bridge_ha_server_state_set (HA_SERVER_STATE_ACTIVE);
+	prm_set_integer_value (PRM_ID_HA_MODE, HA_MODE_OFF);
+	prm_set_bool_value (PRM_ID_READ_ONLY_MODE, false);
+	for (auto &e : m_entries)
+	  {
+	    if (e.second != nullptr)
+	      {
+		e.second->tran_index = NULL_TRAN_INDEX;
+		e.second->m_status = cubthread::entry::status::TS_DEAD;
+	      }
+	  }
+      }
+
+      std::size_t follow (std::string &why)
+      {
+	std::size_t i;
+	if (!m_ok)
+	  {
+	    why = " the adoption manager, the broker or the drivers' port could not be set up";
+	    return 0;
+	  }
+	const bool states = m_path.expect.compare (0, 6, "reject") != 0 || m_path.expect.find (" dropped") == std::string::npos;
+	for (i = 1; i < m_path.steps.size (); i++)
+	  {
+	    if (getenv ("MODEL_PATH_TRACE") != NULL)
+	      {
+		std::cerr << "step " << m_path.steps[i].n << " " << m_path.steps[i].action << " " << session_of (i)
+			  << std::endl;
+	      }
+	    if (!take (i, why) || (states && !compare (m_path.steps[i].state, why)))
+	      {
+		return i;
+	      }
+	  }
+	return i;
+      }
+
+      bool invariants_hold (std::string &)
+      {
+	return true;
+      }
+
+    private:
+      // a HaGateTrace path: the class of each Write event of its run (HaGateTraceData.tla beside the path files), by
+      // the event's number, which is the step's i
+      void load_trace_classes ()
+      {
+	if (m_path.cfg.compare (0, 11, "HaGateTrace") != 0)
+	  {
+	    return;
+	  }
+	std::string run;
+	const std::size_t rj = m_path.expect.find ("reject ");
+	if (rj != std::string::npos)
+	  {
+	    run = m_path.expect.substr (rj + 7, m_path.expect.find (' ', rj + 7) - (rj + 7));
+	  }
+	else
+	  {
+	    run = m_path.cfg.substr (m_path.cfg.find ("witness-trace-") + 14);
+	    run[0] = (char) toupper (run[0]);
+	  }
+	const std::string dir = g_path_file.substr (0, g_path_file.rfind ('/') + 1);
+	std::ifstream data (dir + "HaGateTraceData.tla");
+	std::string line;
+	bool in_run = false;
+	int n = 0;
+	while (std::getline (data, line))
+	  {
+	    if (line.compare (0, run.size () + 4, run + " == ") == 0)
+	      {
+		in_run = true;
+		continue;
+	      }
+	    if (!in_run)
+	      {
+		continue;
+	      }
+	    if (line.find (">>") == 0)
+	      {
+		break;
+	      }
+	    if (line.find ("[a |->") != std::string::npos)
+	      {
+		n++;
+		const std::size_t c = line.find ("c |-> \"");
+		if (c != std::string::npos)
+		  {
+		    m_trace_class[n] = line.substr (c + 7, line.find ('"', c + 7) - (c + 7));
+		  }
+	      }
+	  }
+      }
+
+      static std::string unquote (const std::string &text)
+      {
+	return text.size () >= 2 && text.front () == '"' && text.back () == '"' ? text.substr (1, text.size () - 2) : text;
+      }
+
+      struct session
+      {
+	std::string name;
+	int client = -1, port = 0;
+	std::string answer;		// the last connection's: "session", "retry", "dbms", "closed"
+      };
+      static constexpr std::chrono::milliseconds BLOCKS { 300 };
+
+      model_path::scheduler &sched ()
+      {
+	return model_path::scheduler::instance ();
+      }
+
+      static void shut (int &fd)
+      {
+	if (fd >= 0)
+	  {
+	    close (fd);
+	    fd = -1;
+	  }
+      }
+
+      static HA_SERVER_STATE ha_of (const std::string &h)
+      {
+	return h == "idle" ? HA_SERVER_STATE_IDLE : h == "active" ? HA_SERVER_STATE_ACTIVE
+	       : h == "tbs" ? HA_SERVER_STATE_TO_BE_STANDBY : h == "standby" ? HA_SERVER_STATE_STANDBY
+	       : h == "tba" ? HA_SERVER_STATE_TO_BE_ACTIVE : HA_SERVER_STATE_MAINTENANCE;
+      }
+
+      // the k-th value of a session vector (ph=tran:off)
+      static std::string at (const std::map<std::string, std::string> &state, const std::string &name, int k)
+      {
+	const std::vector<std::string> v = model_path::split (state.at (name), ':');
+	return k >= 1 && k <= (int) v.size () ? v[k - 1] : std::string ();
+      }
+
+      // the session a step is of: its key, else the one whose variables it changed
+      int session_of (std::size_t i) const
+      {
+	const model_path::step &step = m_path.steps[i];
+	// a session number (a trace's step carries its run's label 0 as its actor)
+	auto session_number = [this] (const std::string &k)
+	{
+	  return !k.empty () && std::isdigit ((unsigned char) k[0]) && std::stoi (k) >= 1 && std::stoi (k) <= m_ns ? std::stoi (k) : 0;
+	};
+	for (const std::string &k : step.keys)
+	  {
+	    if (session_number (k) != 0)
+	      {
+		return session_number (k);
+	      }
+	  }
+	if (session_number (step.actor) != 0)
+	  {
+	    return session_number (step.actor);
+	  }
+	const std::map<std::string, std::string> &from = m_path.steps[i - 1].state;
+	for (const char *name : { "ph", "upd", "roc", "base", "cnt", "rst", "inM", "kept" })
+	  {
+	    for (int k = 1; k <= m_ns; k++)
+	      {
+		if (at (from, name, k) != at (step.state, name, k))
+		  {
+		    return k;
+		  }
+	      }
+	  }
+	// a write the entry point refused changes nothing: the session in a transaction (Write needs one), when only one is
+	if (step.action == "Write" || step.action == "MBegin" || step.action == "MEnd")
+	  {
+	    // ... and of two, the one whose entry point refuses (its counter is up)
+	    int found = 0, gated = 0;
+	    for (int k = 1; k <= m_ns; k++)
+	      {
+		if (at (from, "ph", k) == "tran")
+		  {
+		    found = found == 0 ? k : -1;
+		    if (at (from, "cnt", k) != "0" && gated == 0)
+		      {
+			gated = k;
+		      }
+		  }
+	      }
+	    return found > 0 ? found : gated;
+	  }
+	return 0;
+      }
+
+      bool at_site (const std::string &name, const char *site, const std::string &got, std::string &why)
+      {
+	if (got != site)
+	  {
+	    why = " " + name + " is at '" + got + "', not at " + site;
+	    return false;
+	  }
+	return true;
+      }
+
+      // reads one reply frame of the driver's connection: the CAS info and the body
+      bool reply (session &v, std::string &body)
+      {
+	int32_t length = 0;
+	if (recv (v.client, &length, 4, MSG_WAITALL) != 4)
+	  {
+	    return false;
+	  }
+	body.assign (4 + ntohl (length), '\0');
+	return recv (v.client, &body[0], body.size (), MSG_WAITALL) == (ssize_t) body.size ();
+      }
+
+      static int be (const std::string &body, std::size_t at)
+      {
+	uint32_t n = 0;
+	memcpy (&n, body.data () + at, 4);
+	return (int) ntohl (n);
+      }
+
+      // the test is the broker of B3: a channel to the server's adoption socket, with its HELLO and RESYNC
+      bool dial ()
+      {
+	const char *tmp = envvar_get ("TMP");
+	const std::string path = std::string (tmp != nullptr && tmp[0] != '\0' ? tmp : "/tmp") + "/" + envvar_prefix () + "_adopt_"
+				 + database ();
+	struct sockaddr_un addr;
+	memset (&addr, 0, sizeof (addr));
+	addr.sun_family = AF_UNIX;
+	strncpy (addr.sun_path, path.c_str (), sizeof (addr.sun_path) - 1);
+	m_channel = socket (AF_UNIX, SOCK_STREAM, 0);
+	if (m_channel < 0 || ::connect (m_channel, (struct sockaddr *) &addr, sizeof (addr)) != 0)
+	  {
+	    return false;
+	  }
+	struct timeval limit = { 10, 0 };
+	(void) setsockopt (m_channel, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof (limit));
+	cubconn::adoption::hello_body hello;
+	memset (&hello, 0, sizeof (hello));
+	hello.proto_version = cubconn::adoption::PROTO_VERSION;
+	strncpy (hello.broker_name, "r705b3", sizeof (hello.broker_name) - 1);
+	std::string body;
+	return send_frame (m_channel, cubconn::adoption::msg_op::HELLO, &hello, sizeof (hello))
+	       && channel_reply (cubconn::adoption::msg_op::HELLO_ACK, body)
+	       && send_frame (m_channel, cubconn::adoption::msg_op::RESYNC, nullptr, 0)
+	       && channel_reply (cubconn::adoption::msg_op::RESYNC_REPLY, body);
+      }
+
+      // the channel's next reply of op (or a HANDOFF_REJECT); what the server pushes in between is read and left
+      bool channel_reply (cubconn::adoption::msg_op op, std::string &body, cubconn::adoption::msg_op *got = nullptr)
+      {
+	for (int n = 0; n < 64; n++)
+	  {
+	    cubconn::adoption::msg_header h;
+	    if (recv (m_channel, &h, sizeof (h), MSG_WAITALL) != (ssize_t) sizeof (h))
+	      {
+		return false;
+	      }
+	    body.assign (h.length, '\0');
+	    if (h.length > 0 && recv (m_channel, &body[0], h.length, MSG_WAITALL) != (ssize_t) h.length)
+	      {
+		return false;
+	      }
+	    const cubconn::adoption::msg_op o = (cubconn::adoption::msg_op) h.op;
+	    if (o == op || o == cubconn::adoption::msg_op::HANDOFF_REJECT)
+	      {
+		if (got != nullptr)
+		  {
+		    *got = o;
+		  }
+		return true;
+	      }
+	  }
+	return false;
+      }
+
+      // a driver of the client type the model gives the session connects; the broker (the test) hands it over with
+      // its ACCESS_MODE and REPLICA_ONLY, as brd_dispatch_job does
+      bool connect (int k, const std::string &type, std::string &why)
+      {
+	session &v = m_sess[k];
+	int server_end = -1;
+	shut (v.client);
+	if (!connect_tool (m_listen, m_port, v.client, server_end))
+	  {
+	    why = " the driver could not connect";
+	    return false;
+	  }
+	struct sockaddr_in local;
+	socklen_t len = sizeof (local);
+	(void) getsockname (v.client, (struct sockaddr *) &local, &len);
+	v.port = ntohs (local.sin_port);
+	struct timeval limit = { 10, 0 };
+	(void) setsockopt (v.client, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof (limit));
+
+	cubconn::adoption::handoff_body body;
+	memset (&body, 0, sizeof (body));
+	body.client_ip = htonl (INADDR_LOOPBACK);
+	body.client_port = (std::uint16_t) v.port;
+	body.access_mode = (std::uint8_t) (type == "RO" ? READ_ONLY_ACCESS_MODE : type == "SO" ? SLAVE_ONLY_ACCESS_MODE
+					   : READ_WRITE_ACCESS_MODE);
+	body.replica_only = type == "RWR" ? 1 : 0;
+	body.broker_info[BROKER_INFO_DBMS_TYPE] = CAS_DBMS_CUBRID;
+	body.broker_info[BROKER_INFO_KEEP_CONNECTION] = CAS_KEEP_CONNECTION_ON;
+	body.broker_info[BROKER_INFO_STATEMENT_POOLING] = CAS_STATEMENT_POOLING_ON;
+	memcpy (body.driver_header, "CUBRK", 5);
+	body.driver_header[5] = 1;	// CAS_CLIENT_CCI
+	body.driver_header[6] = (char) (0x40 | 13);	// CAS_PROTO_INDICATOR | the protocol
+	body.driver_header[7] = (char) (0x80 | 0x40);	// BROKER_RENEWED_ERROR_CODE | BROKER_SUPPORT_HOLDABLE_RESULT
+	memcpy (body.db_info, database (), strlen (database ()));
+	memcpy (body.db_info + 32, "dba", 3);
+	memcpy (body.db_info + 64, "r705pw", 6);
+	// the defaults of a broker's conf (config_snapshot)
+	body.config.seq = (std::uint64_t) ++m_job_id;
+	body.config.session_timeout = 300;
+	body.config.max_string_length = -1;
+	body.config.max_prepared_stmt_count = 2000;
+	body.config.trigger_action_flag = 1;
+	body.config.statement_pooling = 1;
+
+	expect_thread (g_b3_names, v.name);
+	cubconn::adoption::msg_header header;
+	header.magic = cubconn::adoption::PROTO_MAGIC;
+	header.op = (std::uint32_t) cubconn::adoption::msg_op::HANDOFF;
+	header.length = sizeof (body);
+	struct iovec iov[2] = { { &header, sizeof (header) }, { &body, sizeof (body) } };
+	char control[CMSG_SPACE (sizeof (int))];
+	memset (control, 0, sizeof (control));
+	struct msghdr msg;
+	memset (&msg, 0, sizeof (msg));
+	msg.msg_iov = iov;
+	msg.msg_iovlen = 2;
+	msg.msg_control = control;
+	msg.msg_controllen = sizeof (control);
+	struct cmsghdr *cmsg = CMSG_FIRSTHDR (&msg);
+	cmsg->cmsg_level = SOL_SOCKET;
+	cmsg->cmsg_type = SCM_RIGHTS;
+	cmsg->cmsg_len = CMSG_LEN (sizeof (int));
+	memcpy (CMSG_DATA (cmsg), &server_end, sizeof (int));
+	const bool sent = sendmsg (m_channel, &msg, MSG_NOSIGNAL) == (ssize_t) (sizeof (header) + sizeof (body));
+	close (server_end);
+	std::string reply;
+	cubconn::adoption::msg_op got;
+	if (!sent || !channel_reply (cubconn::adoption::msg_op::HANDOFF_ACK, reply, &got)
+	    || got != cubconn::adoption::msg_op::HANDOFF_ACK)
+	  {
+	    why = " the server did not take the handoff";
+	    return false;
+	  }
+	return true;
+      }
+
+      // the answer a connection's driver read: a refusal, or nothing yet (the session is up or on its way)
+      std::string refusal (session &v)
+      {
+	struct pollfd pfd = { v.client, POLLIN, 0 };
+	if (poll (&pfd, 1, 500) <= 0)
+	  {
+	    return "";
+	  }
+	std::string body;
+	if (!reply (v, body))
+	  {
+	    return "closed";
+	  }
+	if (body.size () >= 12 && be (body, 4) < 0)
+	  {
+	    return be (body, 4) == CAS_ERROR_INDICATOR && be (body, 8) == CAS_ER_FREE_SERVER ? "retry" : "dbms";
+	  }
+	return "session";
+      }
+
+      // one request of a session: a batch of one statement, or the end of its transaction; true when it was refused
+      bool request (session &v, const std::string &req, bool &refused, std::string &why)
+      {
+	std::string frame (8, '\0');
+	const uint32_t n = htonl ((uint32_t) req.size ());
+	memcpy (&frame[0], &n, 4);
+	frame += req;
+	if (send (v.client, frame.data (), frame.size (), MSG_NOSIGNAL) != (ssize_t) frame.size ())
+	  {
+	    why = " the request could not be sent";
+	    return false;
+	  }
+	std::string body;
+	if (!reply (v, body))
+	  {
+	    why = " no reply to the request";
+	    return false;
+	  }
+	const std::string no_mod = std::string ("\xff\xff\xfd\xbb", 4);	// ER_DB_NO_MODIFICATIONS, -581
+	refused = body.find (no_mod) != std::string::npos || (body.size () >= 8 && be (body, 4) < 0);
+	if (getenv ("MODEL_PATH_TRACE") != NULL)
+	  {
+	    std::string shown;
+	    for (unsigned char c : body)
+	      {
+		char hex[4];
+		snprintf (hex, sizeof (hex), "%02x", c);
+		shown += hex;
+	      }
+	    std::cerr << "  reply " << (refused ? "refused " : "") << shown.substr (0, 120) << std::endl;
+	  }
+	return true;
+      }
+
+      static std::string arg_str (const std::string &text)
+      {
+	std::string out;
+	const uint32_t n = htonl ((uint32_t) text.size () + 1);
+	out.append ((const char *) &n, 4);
+	out += text;
+	out.push_back ('\0');
+	return out;
+      }
+
+      static std::string arg_int (int v)
+      {
+	std::string out;
+	const uint32_t four = htonl (4), n = htonl ((uint32_t) v);
+	out.append ((const char *) &four, 4);
+	out.append ((const char *) &n, 4);
+	return out;
+      }
+
+      static std::string arg_char (char c)
+      {
+	std::string out;
+	const uint32_t one = htonl (1);
+	out.append ((const char *) &one, 4);
+	out.push_back (c);
+	return out;
+      }
+
+      std::string batch (const std::string &sql)
+      {
+	return std::string (1, (char) CAS_FC_EXECUTE_BATCH) + arg_char (0) + arg_int (0) + arg_str (sql);
+      }
+
+      // the write of kind k: dml (an INSERT), ddl (a CREATE), wire (a savepoint), srv (a serial's next value)
+      std::string write_sql (const std::string &kind)
+      {
+	if (kind == "dml")
+	  {
+	    return "INSERT INTO b3t VALUES (1)";
+	  }
+	if (kind == "ddl")
+	  {
+	    return "CREATE TABLE b3d" + std::to_string (++m_ddl) + " (a INT)";
+	  }
+	if (kind == "wire")
+	  {
+	    return "SAVEPOINT b3sp";
+	  }
+	return "SELECT b3s.NEXT_VALUE";
+      }
+
+      // a write's outcome in the model (WOut): refused at the entry point, refused by the server, applied
+      std::string outcome_of (const std::string &kind, const std::string &mutant, const std::map<std::string, std::string> &from,
+			      int k) const
+      {
+	const bool client_gate = mutant == "shared_global" ? from.at ("gG") != "0"
+				 : mutant == "d8_tdes" ? (at (from, "base", k) != "0" || at (from, "inM", k) != "0")
+				 : at (from, "cnt", k) != "0";
+	const bool cl_checked = kind == "dml" || kind == "ddl";
+	const bool srv_checked = kind == "dml" || kind == "srv" || mutant != "no_boundary_gate";
+	if (cl_checked && client_gate)
+	  {
+	    return "cl";
+	  }
+	return srv_checked && at (from, "base", k) != "0" ? "sv" : "ok";
+      }
+
+      // the kind of the step's write: one whose outcome in the path's model gives the step's change (the path does not
+      // record it); of several, one whose outcome in the model without the mutant differs, so the code tells them apart
+      std::string kind_of (std::size_t i, int k) const
+      {
+	const std::map<std::string, std::string> &from = m_path.steps[i - 1].state, &to = m_path.steps[i].state;
+	const bool upd_from = at (from, "upd", k) == "TRUE", upd_to = at (to, "upd", k) == "TRUE";
+	const bool roc_from = at (from, "roc", k) == "TRUE", roc_to = at (to, "roc", k) == "TRUE";
+	auto fits = [&] (const std::string &out)
+	{
+	  if (out == "ok")
+	    {
+	      return upd_to && roc_to == roc_from;
+	    }
+	  if (out == "sv")
+	    {
+	      return !upd_to && roc_to == (m_mutant == "no_roc" ? roc_from : true);
+	    }
+	  return upd_to == upd_from && roc_to == roc_from;
+	};
+	// a trace's write: the kinds of its recorded class (KindsOf)
+	std::vector<std::string> kinds = { "dml", "wire", "srv", "ddl" };
+	const auto cls = m_trace_class.find (std::atoi (to.count ("i") != 0 ? to.at ("i").c_str () : "0"));
+	if (cls != m_trace_class.end ())
+	  {
+	    kinds = cls->second == "cl" ? std::vector<std::string> { "dml", "ddl" }
+		    : cls->second == "bnd" ? std::vector<std::string> { "ddl", "wire" }
+		    : cls->second == "exe" ? std::vector<std::string> { "dml" } : std::vector<std::string> { "srv" };
+	  }
+	std::string first;
+	for (const std::string &kind : kinds)
+	  {
+	    const std::string out = outcome_of (kind, m_mutant, from, k);
+	    if (!fits (out))
+	      {
+		continue;
+	      }
+	    // the same outcome with another effect counts as different: a server refusal sets roc but under no_roc
+	    if (m_mutant != "none" && (outcome_of (kind, "none", from, k) != out || (out == "sv" && m_mutant == "no_roc")))
+	      {
+		return kind;
+	      }
+	    if (first.empty ())
+	      {
+		first = kind;
+	      }
+	  }
+	return first.empty () ? "dml" : first;
+      }
+
+      bool take (std::size_t i, std::string &why)
+      {
+	const model_path::step &step = m_path.steps[i];
+	const std::string &action = step.action;
+	const std::map<std::string, std::string> &from = m_path.steps[i - 1].state, &to = step.state;
+
+	if (action == "Demote1")
+	  {
+	    return at_site ("hb", "ha.change.transited",
+			    m_actor["hb"]->post ([] { (void) css_change_ha_server_state (thread_get_thread_entry_info (), HA_SERVER_STATE_STANDBY, false, 0, true); }),
+			    why);
+	  }
+	if (action == "Promote1")
+	  {
+	    return at_site ("hb", "ha.change.transited",
+			    m_actor["hb"]->post ([] { (void) css_change_ha_server_state (thread_get_thread_entry_info (), HA_SERVER_STATE_ACTIVE, false, 0, true); }),
+			    why);
+	  }
+	if (action == "Maint")
+	  {
+	    return at_site ("hb", "ha.change.gating",
+			    m_actor["hb"]->post ([] { (void) css_change_ha_server_state (thread_get_thread_entry_info (), HA_SERVER_STATE_MAINTENANCE, false, 0, true); }),
+			    why);
+	  }
+	if (action == "Demote2")
+	  {
+	    // standby when no normal client is registered: parked before the gate's update; else the call ends
+	    const std::string site = sched ().advance ("hb", BLOCKS);
+	    return to.at ("ha") == "standby" ? at_site ("hb", "ha.change.gating", site, why) : true;
+	  }
+	if (action == "Promote2")
+	  {
+	    return at_site ("hb", "ha.change.gating", sched ().advance ("hb"), why);
+	  }
+	if (action == "GateDis" || action == "GateEn")
+	  {
+	    if (sched ().site_of ("hb", std::chrono::milliseconds (50)) == "ha.change.gating")
+	      {
+		(void) sched ().advance ("hb", BLOCKS);
+		return true;
+	      }
+	    for (int k = 1; k <= m_ns; k++)
+	      {
+		if (sched ().site_of (m_sess[k].name, std::chrono::milliseconds (50)) == "ha.unreg.transited")
+		  {
+		    (void) sched ().advance (m_sess[k].name, BLOCKS);
+		    return true;
+		  }
+	      }
+	    why = " no thread is before the gate's update";
+	    return false;
+	  }
+
+	const int k = session_of (i);
+	if (k < 1 || k > m_ns)
+	  {
+	    why = " the step is of no session";
+	    return false;
+	  }
+	session &v = m_sess[k];
+	if (action == "Connect")
+	  {
+	    // the replication delay the session's admission reads (at the handoff, before the model's Admit): a refusal
+	    // on a standby that no other row explains
+	    const std::string ty = at (to, "ty", k);
+	    bool d = false;
+	    if (i + 1 < m_path.steps.size () && m_path.steps[i + 1].action == "Admit")
+	      {
+		const std::map<std::string, std::string> &next = m_path.steps[i + 1].state;
+		const std::string h = next.at ("ha");
+		const bool other = (ty == "RWR" && !m_replica) || h == "maint" || (h == "tbs" && ty != "SO")
+				   || (h == "standby" && ty == "RW") || (h == "active" && ty == "SO");
+		d = h == "standby" && at (next, "ph", k) == "off" && !other;
+	      }
+	    d ? css_set_ha_repl_delayed () : css_unset_ha_repl_delayed ();
+	    return connect (k, ty, why);
+	  }
+	if (action == "Admit")
+	  {
+	    if (at (to, "ph", k) == "off")
+	      {
+		// a refused session's thread never reaches the site that names it: its name leaves the queue
+		{
+		  std::lock_guard<std::mutex> lock (g_names_mutex);
+		  auto it = std::find (g_b3_names.begin (), g_b3_names.end (), v.name);
+		  if (it != g_b3_names.end ())
+		    {
+		      g_b3_names.erase (it);
+		    }
+		}
+		v.answer = refusal (v);
+		return v.answer == "retry" || (why = " the admission's refusal reached the driver as " + v.answer, false);
+	      }
+	    return at_site (v.name, "drv.sess.admitted", sched ().site_of (v.name), why);
+	  }
+	if (action == "Register")
+	  {
+	    (void) sched ().advance (v.name, BLOCKS);
+	    std::string body;
+	    if (!reply (v, body))
+	      {
+		v.answer = "closed";
+	      }
+	    else
+	      {
+		v.answer = body.size () >= 12 && be (body, 4) < 0
+			   ? (be (body, 4) == CAS_ERROR_INDICATOR && be (body, 8) == CAS_ER_FREE_SERVER ? "retry" : "dbms")
+			   : "session";
+	      }
+	    const std::string want = at (to, "ph", k) == "idle" ? "session" : at (to, "ref", k);
+	    return v.answer == want || (why = " the registration ended as " + v.answer + ", " + want + " in the model", false);
+	  }
+	if (action == "Begin")
+	  {
+	    // a mark, the session's next request does it: on a connection that is still open
+	    if (sched ().site_of (v.name, std::chrono::milliseconds (50)) == "drv.sess.loop_done")
+	      {
+		why = " the connection is closed: no transaction begins on it";
+		return false;
+	      }
+	    return true;
+	  }
+	if (action == "MBegin" || action == "End1")
+	  {
+	    return true;	// a mark: the session's next request does it
+	  }
+	if (action == "MEnd")
+	  {
+	    bool refused = false;
+	    return request (v, batch ("CALL find_user ('dba') ON CLASS db_user"), refused, why);
+	  }
+	if (action == "Write")
+	  {
+	    bool refused = false;
+	    const std::string sql = write_sql (kind_of (i, k));
+	    if (getenv ("MODEL_PATH_TRACE") != NULL)
+	      {
+		std::cerr << "  write: " << sql << std::endl;
+	      }
+	    return request (v, batch (sql), refused, why);
+	  }
+	if (action == "End2")
+	  {
+	    // the replication delay the reset table reads: what only the delay explains on a standby
+	    // the replication delay the reset table read: on a standby the row of a type other than RW, without its
+	    // reset_on_commit, is the delay; a reset, or a reset the mutant missed (missed turns TRUE), says it was set
+	    const bool r = at (to, "rst", k) == "TRUE";
+	    const std::string ty = at (from, "ty", k);
+	    const bool missed = from.at ("missed") == "FALSE" && to.at ("missed") == "TRUE";
+	    const bool d = from.at ("ha") == "standby" && ty != "RW" && !(ty != "SO" && at (from, "roc", k) == "TRUE")
+			   && (r || missed);
+	    d ? css_set_ha_repl_delayed () : css_unset_ha_repl_delayed ();
+	    bool refused = false;
+	    if (!request (v, std::string (1, (char) CAS_FC_END_TRAN) + arg_char (CCI_TRAN_COMMIT), refused, why))
+	      {
+		return false;
+	      }
+	    const std::string site = sched ().site_of (v.name, r ? std::chrono::milliseconds (5000) : BLOCKS);
+	    if (r)
+	      {
+		// the reset ends the session's request loop: it waits there for Leave
+		return at_site (v.name, "drv.sess.loop_done", site, why);
+	      }
+	    if (site == "drv.sess.loop_done")
+	      {
+		why = " the boundary closed the connection, the model's does not";
+		return false;
+	      }
+	    return true;
+	  }
+	if (action == "Leave")
+	  {
+	    if (at (to, "kept", k) == "TRUE")
+	      {
+		why = " a yield that keeps the session is not driven";
+		return false;
+	      }
+	    if (at (from, "ph", k) != "end")
+	      {
+		shut (v.client);	// the driver closes its connection: the loop ends
+		if (!at_site (v.name, "drv.sess.loop_done", sched ().site_of (v.name), why))
+		  {
+		    return false;
+		  }
+	      }
+	    const std::string site = sched ().advance (v.name, BLOCKS);
+	    // the last normal client of a to-be-standby server takes it to standby, before the gate's update
+	    if (to.at ("ha") == "standby" && from.at ("ha") == "tbs")
+	      {
+		return at_site (v.name, "ha.unreg.transited", site, why);
+	      }
+	    shut (v.client);
+	    return true;
+	  }
+	why = " no driver step for action " + action;
+	return false;
+      }
+
+      bool compare (const std::map<std::string, std::string> &model, std::string &why)
+      {
+	const char *ha = css_ha_server_state () == HA_SERVER_STATE_IDLE ? "idle"
+			 : css_ha_server_state () == HA_SERVER_STATE_ACTIVE ? "active"
+			 : css_ha_server_state () == HA_SERVER_STATE_TO_BE_STANDBY ? "tbs"
+			 : css_ha_server_state () == HA_SERVER_STATE_STANDBY ? "standby"
+			 : css_ha_server_state () == HA_SERVER_STATE_TO_BE_ACTIVE ? "tba" : "maint";
+	if (model.at ("ha") != ha)
+	  {
+	    why = std::string (" the HA state is ") + ha + ", " + model.at ("ha") + " in the model";
+	    return false;
+	  }
+	if ((db_Disable_modifications != 0) != (model.at ("gG") != "0"))
+	  {
+	    why = " the server's gate is " + std::to_string (db_Disable_modifications) + ", " + model.at ("gG") + " in the model";
+	    return false;
+	  }
+	for (int k = 1; k <= m_ns; k++)
+	  {
+	    const std::string ph = at (model, "ph", k);
+	    int tran = NULL_TRAN_INDEX;
+	    // c2: the model ends the transaction at End1, the code at the end-transaction request of End2
+	    if (ph != "idle" && ph != "tran")
+	      {
+		continue;
+	      }
+	    if (!cubconn::adoption::bridge_adoption_session_tran (m_sess[k].port, &tran) || tran == NULL_TRAN_INDEX)
+	      {
+		why = " session " + m_sess[k].name + " has no transaction, ph is " + ph + " in the model";
+		return false;
+	      }
+	    LOG_TDES *tdes = LOG_FIND_TDES (tran);
+	    // the session thread's own connection entry (a folded session's is in no active list)
+	    CSS_CONN_ENTRY *conn = NULL;
+	    cubthread::get_manager ()->map_entries ([tran, &conn] (cubthread::entry &e, bool &stop)
+	    {
+	      if (e.tran_index == tran && e.conn_entry != NULL)
+		{
+		  conn = e.conn_entry;
+		  stop = true;
+		}
+	    });
+	    const bool upd = tdes != NULL && !LSA_ISNULL (&tdes->tail_lsa);
+	    const bool base = tdes != NULL && tdes->disable_modifications > 0;
+	    const bool roc = conn != NULL && conn->reset_on_commit;
+	    if (getenv ("MODEL_PATH_TRACE") != NULL)
+	      {
+		std::cerr << "  session " << k << " tran " << tran << " conn " << (conn != NULL) << " upd " << upd << " base " << base
+			  << " roc " << roc << std::endl;
+	      }
+	    if (upd != (at (model, "upd", k) == "TRUE") || base != (at (model, "base", k) != "0")
+		|| roc != (at (model, "roc", k) == "TRUE"))
+	      {
+		why = " session " + m_sess[k].name + ": upd " + (upd ? "TRUE" : "FALSE") + " base " + (base ? "1" : "0") + " roc "
+		      + (roc ? "TRUE" : "FALSE") + ", the model's " + at (model, "upd", k) + " " + at (model, "base", k) + " "
+		      + at (model, "roc", k);
+		return false;
+	      }
+	  }
+	return true;
+      }
+
+      const model_path::path &m_path;
+      const int m_ns;
+      const std::string m_mutant;
+      std::vector<session> m_sess;
+      std::map<std::string, std::unique_ptr<model_path::actor>> m_actor;
+      std::map<std::string, THREAD_ENTRY *> m_entries;
+      bool m_ok = false;
+      int m_listen = -1, m_port = 0, m_job_id = 0, m_ddl = 0, m_channel = -1;
+      bool m_replica = false, m_read_only = false;
+      std::map<int, std::string> m_trace_class;
+  };
 }
 
 TEST (MasterAdoptPath, Follow)
@@ -2276,6 +3155,7 @@ TEST (MasterAdoptPath, Follow)
   model_path::path p = model_path::load (g_path_file);
   ASSERT_FALSE (p.steps.empty ()) << g_path_file;
   signal (SIGPIPE, SIG_IGN);
+  g_b3 = p.cfg.compare (0, 6, "HaGate") == 0;
   if (p.cfg.compare (0, 13, "AdmissionPush") == 0)
     {
       ASSERT_EQ (er_init (NULL, ER_NEVER_EXIT), NO_ERROR);
@@ -2299,7 +3179,14 @@ TEST (MasterAdoptPath, Follow)
 		    << why << std::endl;
 	}
     };
-    if (p.cfg.compare (0, 13, "AdmissionPush") == 0)
+    if (p.cfg.compare (0, 6, "HaGate") == 0)
+      {
+	ha_gate_driver d (p);
+	followed = d.follow (why);
+	holds = d.invariants_hold (inv);
+	say_left ();
+      }
+    else if (p.cfg.compare (0, 13, "AdmissionPush") == 0)
       {
 	admission_driver d (p);
 	followed = d.follow (why);

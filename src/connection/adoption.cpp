@@ -2499,6 +2499,32 @@ channel_done:
      *   token(out): the session's token
      *   executing(out): a request of the session runs
      */
+    /* the transaction of the session whose driver connection has the test's port at its other end */
+    bool
+    bridge_adoption_session_tran (int client_port, int *tran_index)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return false;
+	}
+      std::lock_guard<std::mutex> guard (m->registry_mutex);
+      for (auto &pair : m->registry)
+	{
+	  std::lock_guard<std::mutex> binding_guard (pair.second.binding->mutex);
+	  struct sockaddr_in peer;
+	  socklen_t len = sizeof (peer);
+	  if (pair.second.binding->client_fd >= 0
+	      && getpeername (pair.second.binding->client_fd, (struct sockaddr *) &peer, &len) == 0
+	      && peer.sin_family == AF_INET && ntohs (peer.sin_port) == client_port)
+	    {
+	      *tran_index = pair.second.binding->tran_index;
+	      return true;
+	    }
+	}
+      return false;
+    }
+
     bool
     bridge_adoption_session (int fd, std::uint32_t *token, bool *executing)
     {
