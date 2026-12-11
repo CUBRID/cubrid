@@ -2380,6 +2380,8 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   ptr = or_unpack_int (ptr, (int *) &xasl->ordbynum_flag);
 
   xasl->topn_items = NULL;
+  xasl->orderby_stream = NULL;
+  xasl->orderby_stream_reader = NULL;
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)

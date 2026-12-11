@@ -1508,6 +1508,8 @@ struct xasl_node
   FUNC_STATS func_stats;
 
   TOPN_TUPLES *topn_items;	/* top-n tuples for orderby limit */
+  struct qfile_sort_stream *orderby_stream;	/* the sorted result, read as it is sorted instead of from list_id */
+  XASL_NODE *orderby_stream_reader;	/* the parent whose main scan reads the result once, or NULL */
 
   XASL_STATUS status;		/* current status */
 

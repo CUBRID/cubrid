@@ -101,7 +101,8 @@ typedef enum
   S_INDX_KEY_INFO_SCAN,		/* scans b-tree and queries for key info */
   S_INDX_NODE_INFO_SCAN,	/* scans b-tree nodes for info */
   S_DBLINK_SCAN,		/* scans dblink */
-  S_HASH_PROBE_SCAN		/* streaming hash join probe stage */
+  S_HASH_PROBE_SCAN,		/* streaming hash join probe stage */
+  S_SORT_STREAM_SCAN		/* the sorted tuples of a subquery, as its sort gives them */
 } SCAN_TYPE;
 
 typedef struct dblink_scan_id DBLINK_SCAN_ID;
@@ -590,6 +591,14 @@ struct llist_scan_id
   HASH_LIST_SCAN hlsid;		/* for hash scan */
 };
 
+typedef struct sort_stream_scan_id SORT_STREAM_SCAN_ID;
+struct sort_stream_scan_id
+{
+  struct qfile_sort_stream *stream;	/* the subquery's */
+  SCAN_PRED scan_pred;
+  regu_variable_list_node *rest_regu_list;
+};
+
 typedef struct showstmt_scan_id SHOWSTMT_SCAN_ID;
 struct showstmt_scan_id
 {
@@ -706,6 +715,7 @@ struct scan_id_struct
   union
   {
     LLIST_SCAN_ID llsid;	/* List File Scan Identifier */
+    SORT_STREAM_SCAN_ID sssid;	/* Sort Stream Scan Identifier */
     HEAP_SCAN_ID hsid;		/* Regular Heap File Scan Identifier */
     PARALLEL_HEAP_SCAN_ID phsid;	/* Parallel Heap File Scan Identifier */
     PARALLEL_LIST_SCAN_ID pllsid_parallel;	/* Parallel List File Scan Identifier */
@@ -808,6 +818,11 @@ extern int scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				QFILE_LIST_ID * list_id, regu_variable_list_node * regu_list_pred, PRED_EXPR * pr,
 				regu_variable_list_node * regu_list_rest, regu_variable_list_node * regu_list_build,
 				regu_variable_list_node * regu_list_probe, int hash_list_scan_yn);
+extern void scan_open_sort_stream_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, int grouped,
+					QPROC_SINGLE_FETCH single_fetch, DB_VALUE * join_dbval,
+					val_list_node * val_list, val_descr * vd, struct qfile_sort_stream *stream,
+					regu_variable_list_node * regu_list_pred, PRED_EXPR * pr,
+					regu_variable_list_node * regu_list_rest);
 extern int scan_open_showstmt_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				    /* fields of SCAN_ID */
 				    int grouped, QPROC_SINGLE_FETCH single_fetch, DB_VALUE * join_dbval,

@@ -475,22 +475,6 @@ struct analytic_state
   ANALYTIC_STREAM_BUFFER stream;
 };
 
-/*
- * Information required for processing the ORDBY_NUM() function. See
- * qexec_eval_ordbynum_pred ().
- */
-typedef struct ordbynum_info ORDBYNUM_INFO;
-struct ordbynum_info
-{
-  XASL_STATE *xasl_state;
-  PRED_EXPR *ordbynum_pred;
-  DB_VALUE *ordbynum_val;
-  int ordbynum_flag;
-  int ordbynum_pos_cnt;
-  int *ordbynum_pos;
-  int reserved[2];
-};
-
 /* parent pos info stack */
 typedef struct parent_pos_info PARENT_POS_INFO;
 struct parent_pos_info
@@ -609,6 +593,9 @@ static int qexec_clear_update_assignment (THREAD_ENTRY * thread_p, XASL_NODE * x
 					  bool is_final);
 static DB_LOGICAL qexec_eval_ordbynum_pred (THREAD_ENTRY * thread_p, ORDBYNUM_INFO * ordby_info);
 static int qexec_ordby_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *arg);
+static QFILE_ORDBY_STATUS qexec_ordby_stream_eval (THREAD_ENTRY * thread_p, ORDBYNUM_INFO * ordby_info);
+static bool qexec_orderby_can_stream (THREAD_ENTRY * thread_p, XASL_NODE * xasl, int limit);
+static XASL_NODE *qexec_spec_reads_list_once (XASL_NODE * xasl);
 static int qexec_orderby_distinct (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QUERY_OPTIONS option,
 				   XASL_STATE * xasl_state);
 static int qexec_orderby_distinct_by_sorting (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QUERY_OPTIONS option,
@@ -1818,6 +1805,10 @@ qexec_clear_xasl_head (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   QPROC_DB_VALUE_LIST value_list;
   int i;
 
+  qfile_sort_stream_free (thread_p, xasl->orderby_stream);
+  xasl->orderby_stream = NULL;
+  xasl->orderby_stream_reader = NULL;
+
   if (xasl->list_id && !xasl->list_id->is_result_cached)
     {				/* destroy list file except for result-cached */
       (void) qfile_close_list (thread_p, xasl->list_id);
@@ -2576,6 +2567,13 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	case S_DBLINK_SCAN:
 	  break;
 	case S_HASH_PROBE_SCAN:
+	  break;
+	case S_SORT_STREAM_SCAN:
+	  pg_cnt +=
+	    qexec_clear_regu_list (thread_p, xasl_p, p->s_id.s.sssid.scan_pred.regu_list, is_final, for_parallel_aptr);
+	  pg_cnt +=
+	    qexec_clear_regu_list (thread_p, xasl_p, p->s_id.s.sssid.rest_regu_list, is_final, for_parallel_aptr);
+	  p->s_id.s.sssid.stream = NULL;
 	  break;
 	}
       if (p->s_id.val_list)
@@ -4560,6 +4558,63 @@ qexec_ordby_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *arg)
 
 
 /*
+ * qexec_ordby_stream_eval () - orderby_num () for a tuple of a sort stream, as qexec_ordby_put_next () evaluates it
+ *   return: QFILE_ORDBY_EMIT, QFILE_ORDBY_SKIP, QFILE_ORDBY_STOP or QFILE_ORDBY_ERROR
+ */
+static QFILE_ORDBY_STATUS
+qexec_ordby_stream_eval (THREAD_ENTRY * thread_p, ORDBYNUM_INFO * ordby_info)
+{
+  DB_LOGICAL ev_res;
+
+  ev_res = qexec_eval_ordbynum_pred (thread_p, ordby_info);
+  if (ev_res == V_ERROR)
+    {
+      ASSERT_ERROR ();
+      return QFILE_ORDBY_ERROR;
+    }
+  if (ordby_info->ordbynum_flag & XASL_ORDBYNUM_FLAG_SCAN_STOP)
+    {
+      db_make_bigint (ordby_info->ordbynum_val, 0);
+      return QFILE_ORDBY_STOP;
+    }
+  return (ev_res == V_TRUE) ? QFILE_ORDBY_EMIT : QFILE_ORDBY_SKIP;
+}
+
+/*
+ * qexec_orderby_can_stream () - whether the ORDER BY sort of xasl can give its tuples to the parent scan that reads
+ *   them once (qexec_spec_reads_list_once ()) instead of writing them to the sorted list file
+ *   return: true or false
+ *   limit(in): the sort limit
+ */
+static bool
+qexec_orderby_can_stream (THREAD_ENTRY * thread_p, XASL_NODE * xasl, int limit)
+{
+  if (xasl->orderby_stream_reader == NULL || xasl->topn_items != NULL || thread_is_px_worker (thread_p))
+    {
+      return false;
+    }
+
+#if SERVER_MODE && !WINDOWS
+  {
+    QFILE_LIST_ID *list_id = xasl->list_id;
+    UINT64 pages = list_id->page_cnt;
+
+    if (limit > 0 && limit < list_id->tuple_cnt)
+      {
+	pages = (UINT64) list_id->page_cnt * limit / list_id->tuple_cnt;
+      }
+    if (scan_list_may_open_parallel (xasl->orderby_stream_reader, xasl->orderby_stream_reader->spec_list, pages))
+      {
+	/* the parent scan of the sorted list file would be parallel */
+	return false;
+      }
+  }
+#endif
+
+  return true;
+}
+
+/*
  * qexec_fill_sort_limit () - gets the ordbynum max and saves it to the XASL
  *   return: NO_ERROR or error code on failure
  *   thread_p(in)  :
@@ -4874,9 +4929,21 @@ qexec_orderby_distinct_by_sorting (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QU
 	  GOTO_EXIT_ON_ERROR;
 	}
 
-      list_id =
-	qfile_sort_list_with_func (thread_p, list_id, orderby_list, option, ls_flag, NULL, put_fn, NULL, &ordby_info,
-				   limit, true, xasl->parallelism, &xasl->orderby_stats);
+      if (option != Q_DISTINCT && !has_rollup && qexec_orderby_can_stream (thread_p, xasl, limit))
+	{
+	  qfile_sort_stream_free (thread_p, xasl->orderby_stream);
+	  xasl->orderby_stream = NULL;
+	  list_id =
+	    qfile_sort_list_stream (thread_p, list_id, orderby_list, ls_flag, put_fn, &ordby_info,
+				    (put_fn != NULL) ? &qexec_ordby_stream_eval : NULL, limit, xasl->parallelism,
+				    &xasl->orderby_stats, &xasl->orderby_stream);
+	}
+      else
+	{
+	  list_id =
+	    qfile_sort_list_with_func (thread_p, list_id, orderby_list, option, ls_flag, NULL, put_fn, NULL,
+				       &ordby_info, limit, true, xasl->parallelism, &xasl->orderby_stats);
+	}
       if (list_id == NULL)
 	{
 	  error = ER_FAILED;
@@ -12326,6 +12393,16 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 			&& ACCESS_SPEC_XASL_NODE (curr_spec)->status == XASL_SUCCESS));
 	  }
 
+	if (!is_connect_by_list && ACCESS_SPEC_XASL_NODE (curr_spec)->orderby_stream != NULL
+	    && ACCESS_SPEC_XASL_NODE (curr_spec)->orderby_stream_reader == xasl && xasl->spec_list == curr_spec)
+	  {
+	    scan_open_sort_stream_scan (thread_p, s_id, grouped, curr_spec->single_fetch, curr_spec->s_dbval, val_list,
+					vd, ACCESS_SPEC_XASL_NODE (curr_spec)->orderby_stream,
+					curr_spec->s.list_node.list_regu_list_pred, curr_spec->where_pred,
+					curr_spec->s.list_node.list_regu_list_rest);
+	    break;
+	  }
+
 #if SERVER_MODE && !WINDOWS
 	/* connect-by HQ shares list with producer XASL — never parallelize */
 	if (!is_connect_by_list)
@@ -14543,7 +14620,8 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
 	     && (QEXEC_IS_HASH_PROBE_STEP (outer)
 		 || (outer->curr_spec != NULL
 		     && (batch->worker_outer || outer->curr_spec->s_id.type == S_HEAP_SCAN
-			 || outer->curr_spec->s_id.type == S_INDX_SCAN || outer->curr_spec->s_id.type == S_LIST_SCAN)
+			 || outer->curr_spec->s_id.type == S_INDX_SCAN || outer->curr_spec->s_id.type == S_LIST_SCAN
+			 || outer->curr_spec->s_id.type == S_SORT_STREAM_SCAN)
 		     && !outer->curr_spec->s_id.mvcc_select_lock_needed)));
   /* a scan above the outer that locks its rows gives the lock of a row back when the scans below it return no row
    * for it: a row held here would be joined after its lock was given back */
@@ -26336,6 +26414,61 @@ qexec_precompute_output_subqueries (THREAD_ENTRY * thread_p, XASL_NODE * subq, X
 }
 
 /*
+ * qexec_spec_reads_list_once () - whether xasl reads the result of the subquery of its main scan once, from the
+ *   first tuple on, and so can take the tuples as the subquery's ORDER BY sorts them
+ *   return: xasl, or NULL
+ *   xasl(in): the parent, whose main scan is a list scan
+ */
+static XASL_NODE *
+qexec_spec_reads_list_once (XASL_NODE * xasl)
+{
+  ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+  XASL_NODE *sub = ACCESS_SPEC_XASL_NODE (spec);
+  XASL_NODE *xptr;
+
+  for (xptr = xasl->aptr_list; xptr != NULL && xptr != sub; xptr = xptr->next)
+    {
+      ;
+    }
+  if (xptr == NULL || XASL_IS_FLAGED (sub, XASL_LINK_TO_REGU_VARIABLE))
+    {
+      return NULL;
+    }
+
+  if ((xasl->type != BUILDLIST_PROC && xasl->type != BUILDVALUE_PROC) || XASL_IS_FLAGED (xasl, XASL_HAS_CONNECT_BY)
+      || xasl->max_iterations != -1 || ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_SHARED_VIEW_READER))
+    {
+      return NULL;
+    }
+
+  if (sub->type != BUILDLIST_PROC || sub->orderby_list == NULL || sub->proc.buildlist.groupby_list != NULL
+      || sub->proc.buildlist.a_eval_list != NULL || QEXEC_IS_SUBQUERY_CACHE (sub))
+    {
+      return NULL;
+    }
+
+  if (XASL_IS_FLAGED (sub, XASL_ZERO_CORR_LEVEL) && !XASL_IS_FLAGED (xasl, XASL_ZERO_CORR_LEVEL)
+      && !XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL))
+    {
+      /* an uncorrelated subquery is not run again when xasl is: xasl would read its result again */
+      return NULL;
+    }
+
+  if (xasl->px_executor != NULL)
+    {
+      /* the subquery may run on a worker */
+      return NULL;
+    }
+
+  assert (spec->next == NULL);
+  assert (spec->s.list_node.list_regu_list_build == NULL);
+  assert (!XASL_IS_FLAGED (sub, XASL_TOP_MOST_XASL) && !XASL_IS_FLAGED (sub, XASL_TO_BE_CACHED));
+  assert (!sub->is_single_tuple);
+
+  return xasl;
+}
+
+/*
  * qexec_execute_mainblock_internal () -
  *   return: NO_ERROR, or ER_code
  *   xasl(in)   : XASL Tree pointer
@@ -26779,6 +26912,11 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
       if (hjoin_chain_has_hash_probe (xasl))
 	{
 	  hjoin_prepare_chain_before_aptrs (xasl);
+	}
+
+      if (xasl->spec_list != NULL && xasl->spec_list->type == TARGET_LIST && ACCESS_SPEC_XASL_NODE (xasl->spec_list))
+	{
+	  ACCESS_SPEC_XASL_NODE (xasl->spec_list)->orderby_stream_reader = qexec_spec_reads_list_once (xasl);
 	}
 
       /* evaluate all the aptr lists in all scans */

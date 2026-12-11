@@ -214,6 +214,12 @@ struct sort_param
   QFILE_LIST_SECTOR_SCAN_INFO *px_sector_scan;	/* shared sector scan for ORDER_BY/ORDER_WITH_LIMIT/GROUP_BY/ANALYTIC workers */
   UINT64 *px_stats;		/* a worker's statistics, handed over when it ends; sort_listfile () merges them into
 				 * the main thread once all workers are done */
+
+  /* a sort_stream_open () sort: sort_inphase_sort () leaves the records it sorted in memory to the stream instead of
+   * giving them to put_fn, and sort_exphase_merge () stops before its last merge */
+  bool stream_out;
+  char **stream_recs;
+  long stream_nrecs;
 #if defined(SERVER_MODE)
   pthread_mutex_t *px_mtx;	/* px_status mutex */
   pthread_cond_t *complete_cond;	/* complete condition */
@@ -550,6 +556,10 @@ static int sort_validate (char **vector, long size, SORT_CMP_FUNC * compare, voi
 #endif
 
 static int sort_listfile_internal (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param);
+static int sort_listfile_merge (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param);
+static bool sort_is_last_merge (SORT_PARAM * sort_param, int act_infiles);
+static void sort_merge_iter_order (SORT_STREAM * stream, SORT_REC_LIST * from, bool only_first);
+static int sort_merge_iter_check_last (THREAD_ENTRY * thread_p, SORT_STREAM * stream);
 static int sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FUNC * get_next,
 			      void *arguments, unsigned int *total_numrecs);
 static int sort_exphase_merge_elim_dup (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param);
@@ -582,6 +592,8 @@ static int sort_run_flush (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, int
 			   char *output_buffer, char **index_area, int numrecs, int rec_type);
 
 static int sort_get_num_file_contents (FILE_CONTENTS * file_contents);
+static int sort_put_only_longrec (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_PUT_FUNC * put_fn,
+				  void *put_arg);
 #if defined(CUBRID_DEBUG)
 static void sort_print_file_contents (const FILE_CONTENTS * file_contents);
 #endif /* CUBRID_DEBUG */
@@ -3917,91 +3929,21 @@ sort_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, char **base, lo
 }
 
 /*
- * sort_listfile () - Perform sorting
- *   return:
- *   volid(in):  volume to keep the temporary files
- *   est_inp_pg_cnt(in): estimated number of input pages, or -1
- *   get_fn(in): user-supplied function: provides the next sort item (or,
- *               temporary record) every time it is called. This function
- *               should put the next sort item to the area pointed by the
- *               record descriptor "temp_recdes" and should return SORT_SUCCESS
- *               to acknowledge that everything is fine. However, if there is
- *               a problem it should return a corresponding code.
- *               For example, if the sort item does not fit into the
- *               "temp_recdes" area it should return SORT_REC_DOESNT_FIT; and
- *               if there are no more sort items then it should return
- *               SORT_NOMORE_RECS. In case of an error, it should return
- *               SORT_ERROR_OCCURRED,in addition to setting the corresponding
- *               error code. (Note that in this case, the sorting process
- *               will be aborted.)
- *   get_arg(in): arguments to the get_fn function
- *   put_fn(in): user-supplied function: provides the output operation to be
- *               applied on the sorted items. This function should process
- *               (in any way it chooses so) the sort item passed via the
- *               record descriptor "temp_recdes" and return NO_ERROR to be
- *               called again with the next item on the sorted order. If it
- *               returns any error code then the sorting process is aborted.
- *   put_arg(in): arguments to the put_fn function
- *   cmp_fn(in): user-supplied function for comparing records to be sorted.
- *               This function is expected to follow the strcmp() protocol
- *               for return results: -1 means the first arg precedes the
- *               second, 1 means the second precedes the first, and 0 means
- *               neither precedes the other.
- *   cmp_arg(in): arguments to the cmp_fn function
- *   option(in):
- *   limit(in):  optional arg, can represent the limit clause. If we only want
- *               the top K elements of a processed list, it makes sense to use
- *               special optimizations instead of sorting the entire list and
- *               returning the first K elements.
- *               Parameter: -1 if not to be used, > 0 if it should be taken
- *               into account. Zero is a reserved value.
- *   includes_tde_class(in): whether tde-configured class data is included or not,
- *                           it determines whehter internal temp files are 
- *                           encrypted or not.
+ * sort_param_init () - set up the parameters, the sort buffer and the temp file bookkeeping of a sort
+ *   return: NO_ERROR or error code; on error the caller returns what was set up with sort_return_used_resources ()
  */
-int
-sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GET_FUNC * get_fn, void *get_arg,
-	       SORT_PUT_FUNC * put_fn, void *put_arg, SORT_CMP_FUNC * cmp_fn, void *cmp_arg, SORT_DUP_OPTION option,
-	       int limit, bool includes_tde_class, SORT_PARALLEL_TYPE parallel_type, void *px_extra_arg)
+static int
+sort_param_init (SORT_PARAM * sort_param, INT16 volid, int est_inp_pg_cnt, SORT_GET_FUNC * get_fn, void *get_arg,
+		 SORT_PUT_FUNC * put_fn, void *put_arg, SORT_CMP_FUNC * cmp_fn, void *cmp_arg, SORT_DUP_OPTION option,
+		 int limit, bool includes_tde_class, SORT_PARALLEL_TYPE parallel_type, void *px_extra_arg)
 {
-
   int error = NO_ERROR;
-  SORT_PARAM ori_sort_param;
-  SORT_PARAM *sort_param = &ori_sort_param;
   INT32 input_pages;
   int i;
 
-  /* for parallel sort */
-  SORT_PARAM *px_sort_param = NULL;
-  bool px_runs_handed_over = false;
-#if defined(SERVER_MODE)
-  pthread_mutex_t px_mtx;	/* px_status mutex */
-  pthread_cond_t complete_cond;	/* complete condition */
-#endif
-
-  thread_set_sort_stats_active (thread_p, true);
-
-#if defined(ENABLE_SYSTEMTAP)
-  CUBRID_SORT_START ();
-#endif /* ENABLE_SYSTEMTAP */
-
-#if defined(SERVER_MODE)
-  if (pthread_mutex_init (&px_mtx, NULL) != 0)
-    {
-      error = ER_CSS_PTHREAD_MUTEX_INIT;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-      return error;
-    }
-  if (pthread_cond_init (&complete_cond, NULL) != 0)
-    {
-      error = ER_CSS_PTHREAD_COND_INIT;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-      return error;
-    }
-  sort_param->px_mtx = &px_mtx;
-  sort_param->complete_cond = &complete_cond;
-#endif /* SERVER_MODE */
-
+  sort_param->stream_out = false;
+  sort_param->stream_recs = NULL;
+  sort_param->stream_nrecs = 0;
   sort_param->cmp_fn = cmp_fn;
   sort_param->cmp_arg = cmp_arg;
   sort_param->option = option;
@@ -4077,7 +4019,7 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) (sort_param->tot_buffers * DB_PAGESIZE));
-	  goto cleanup;
+	  return error;
 	}
     }
 
@@ -4100,7 +4042,7 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
 	  sort_param->tot_tempfiles = i;
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) (SORT_INITIAL_DYN_ARRAY_SIZE * sizeof (int)));
-	  goto cleanup;
+	  return error;
 	}
 
       sort_param->file_contents[i].num_slots = SORT_INITIAL_DYN_ARRAY_SIZE;
@@ -4114,7 +4056,100 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
 
   sort_param->tde_encrypted = includes_tde_class;
 
-  tde_er_log ("sort_listfile(): tde_encrypted = %d\n", sort_param->tde_encrypted);
+  tde_er_log ("sort_param_init(): tde_encrypted = %d\n", sort_param->tde_encrypted);
+  return NO_ERROR;
+}
+
+/*
+ * sort_listfile () - Perform sorting
+ *   return:
+ *   volid(in):  volume to keep the temporary files
+ *   est_inp_pg_cnt(in): estimated number of input pages, or -1
+ *   get_fn(in): user-supplied function: provides the next sort item (or,
+ *               temporary record) every time it is called. This function
+ *               should put the next sort item to the area pointed by the
+ *               record descriptor "temp_recdes" and should return SORT_SUCCESS
+ *               to acknowledge that everything is fine. However, if there is
+ *               a problem it should return a corresponding code.
+ *               For example, if the sort item does not fit into the
+ *               "temp_recdes" area it should return SORT_REC_DOESNT_FIT; and
+ *               if there are no more sort items then it should return
+ *               SORT_NOMORE_RECS. In case of an error, it should return
+ *               SORT_ERROR_OCCURRED,in addition to setting the corresponding
+ *               error code. (Note that in this case, the sorting process
+ *               will be aborted.)
+ *   get_arg(in): arguments to the get_fn function
+ *   put_fn(in): user-supplied function: provides the output operation to be
+ *               applied on the sorted items. This function should process
+ *               (in any way it chooses so) the sort item passed via the
+ *               record descriptor "temp_recdes" and return NO_ERROR to be
+ *               called again with the next item on the sorted order. If it
+ *               returns any error code then the sorting process is aborted.
+ *   put_arg(in): arguments to the put_fn function
+ *   cmp_fn(in): user-supplied function for comparing records to be sorted.
+ *               This function is expected to follow the strcmp() protocol
+ *               for return results: -1 means the first arg precedes the
+ *               second, 1 means the second precedes the first, and 0 means
+ *               neither precedes the other.
+ *   cmp_arg(in): arguments to the cmp_fn function
+ *   option(in):
+ *   limit(in):  optional arg, can represent the limit clause. If we only want
+ *               the top K elements of a processed list, it makes sense to use
+ *               special optimizations instead of sorting the entire list and
+ *               returning the first K elements.
+ *               Parameter: -1 if not to be used, > 0 if it should be taken
+ *               into account. Zero is a reserved value.
+ *   includes_tde_class(in): whether tde-configured class data is included or not,
+ *                           it determines whehter internal temp files are
+ *                           encrypted or not.
+ */
+int
+sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GET_FUNC * get_fn, void *get_arg,
+	       SORT_PUT_FUNC * put_fn, void *put_arg, SORT_CMP_FUNC * cmp_fn, void *cmp_arg, SORT_DUP_OPTION option,
+	       int limit, bool includes_tde_class, SORT_PARALLEL_TYPE parallel_type, void *px_extra_arg)
+{
+
+  int error = NO_ERROR;
+  SORT_PARAM ori_sort_param;
+  SORT_PARAM *sort_param = &ori_sort_param;
+
+  /* for parallel sort */
+  SORT_PARAM *px_sort_param = NULL;
+  bool px_runs_handed_over = false;
+#if defined(SERVER_MODE)
+  pthread_mutex_t px_mtx;	/* px_status mutex */
+  pthread_cond_t complete_cond;	/* complete condition */
+#endif
+
+  thread_set_sort_stats_active (thread_p, true);
+
+#if defined(ENABLE_SYSTEMTAP)
+  CUBRID_SORT_START ();
+#endif /* ENABLE_SYSTEMTAP */
+
+#if defined(SERVER_MODE)
+  if (pthread_mutex_init (&px_mtx, NULL) != 0)
+    {
+      error = ER_CSS_PTHREAD_MUTEX_INIT;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      return error;
+    }
+  if (pthread_cond_init (&complete_cond, NULL) != 0)
+    {
+      error = ER_CSS_PTHREAD_COND_INIT;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      return error;
+    }
+  sort_param->px_mtx = &px_mtx;
+  sort_param->complete_cond = &complete_cond;
+#endif /* SERVER_MODE */
+
+  error = sort_param_init (sort_param, volid, est_inp_pg_cnt, get_fn, get_arg, put_fn, put_arg, cmp_fn, cmp_arg, option,
+			   limit, includes_tde_class, parallel_type, px_extra_arg);
+  if (error != NO_ERROR)
+    {
+      goto cleanup;
+    }
 
 #if defined(SERVER_MODE)
   /* check the number of parallel process */
@@ -4390,8 +4425,6 @@ int
 sort_listfile_internal (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
 {
   int error = NO_ERROR;
-  int file_pg_cnt_est;
-  int i;
 
   /*
    * Don't allocate any temp files yet, since we may not need them.
@@ -4408,32 +4441,48 @@ sort_listfile_internal (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
 
   if (sort_param->tot_runs > 1)
     {
-      assert (sort_param->tot_runs > 0);
-      /* Create output temporary files make file and temporary volume page count estimates */
-      file_pg_cnt_est = sort_get_avg_numpages_of_nonempty_tmpfile (sort_param);
-      file_pg_cnt_est = MAX (1, file_pg_cnt_est);
+      error = sort_listfile_merge (thread_p, sort_param);
+    }
 
-      for (i = sort_param->half_files; i < sort_param->tot_tempfiles; i++)
-	{
-	  error =
-	    sort_add_new_file (thread_p, &(sort_param->temp[i]), &sort_param->temp_cursor[i], file_pg_cnt_est, true,
-			       sort_param->tde_encrypted);
-	  if (error != NO_ERROR)
-	    {
-	      return error;
-	    }
-	}
+  return error;
+}
 
-      if (sort_param->option == SORT_ELIM_DUP)
+/*
+ * sort_listfile_merge () - merge the runs the input phase wrote to the temp files
+ *   return: NO_ERROR or error code
+ */
+static int
+sort_listfile_merge (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
+{
+  int error = NO_ERROR;
+  int file_pg_cnt_est;
+  int i;
+
+  assert (sort_param->tot_runs > 1);
+  /* Create output temporary files make file and temporary volume page count estimates */
+  file_pg_cnt_est = sort_get_avg_numpages_of_nonempty_tmpfile (sort_param);
+  file_pg_cnt_est = MAX (1, file_pg_cnt_est);
+
+  for (i = sort_param->half_files; i < sort_param->tot_tempfiles; i++)
+    {
+      error =
+	sort_add_new_file (thread_p, &(sort_param->temp[i]), &sort_param->temp_cursor[i], file_pg_cnt_est, true,
+			   sort_param->tde_encrypted);
+      if (error != NO_ERROR)
 	{
-	  error = sort_exphase_merge_elim_dup (thread_p, sort_param);
+	  return error;
 	}
-      else
-	{
-	  /* SORT_DUP */
-	  error = sort_exphase_merge (thread_p, sort_param);
-	}
-    }				/* if (sort_param->tot_runs > 1) */
+    }
+
+  if (sort_param->option == SORT_ELIM_DUP)
+    {
+      error = sort_exphase_merge_elim_dup (thread_p, sort_param);
+    }
+  else
+    {
+      /* SORT_DUP */
+      error = sort_exphase_merge (thread_p, sort_param);
+    }
 
   return error;
 }
@@ -4845,6 +4894,11 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
 	      goto exit_on_error;
 	    }
 	}
+      else if (sort_param->stream_out)
+	{
+	  sort_param->stream_recs = index_area;
+	  sort_param->stream_nrecs = numrecs;
+	}
       else
 	{
 	  /* No run has been produced yet There is no need for the merging phase; directly output the sorted temp
@@ -4870,7 +4924,13 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
     }
   else if (sort_param->tot_runs == 1 && !SORT_IS_PARALLEL (sort_param))
     {
-      if (once_flushed)
+      if (sort_param->stream_out)
+	{
+	  /* when the only record is a long one, sort_stream_drain () reads it back */
+	  sort_param->stream_recs = once_flushed ? saved_index_area : NULL;
+	  sort_param->stream_nrecs = once_flushed ? saved_numrecs : 0;
+	}
+      else if (once_flushed)
 	{
 	  for (i = 0; i < saved_numrecs; i++)
 	    {
@@ -4898,33 +4958,7 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
 	   * be an easy way to restructure the existing sort_inphase_sort code to
 	   * cope with the situation.  Just go get the record and be happy...
 	   */
-	  error = NO_ERROR;
-	  temp_recdes.data = NULL;
-	  long_recdes.area_size = 0;
-	  if (long_recdes.data)
-	    {
-	      free_and_init (long_recdes.data);
-	    }
-
-	  if (sort_read_area (thread_p, &sort_param->temp[0], &sort_param->temp_cursor[0], 0, 1, output_buffer) !=
-	      NO_ERROR || sort_spage_get_record (output_buffer, 0, &temp_recdes, PEEK) != S_SUCCESS
-	      || sort_retrieve_longrec (thread_p, &temp_recdes, &long_recdes) == NULL)
-	    {
-	      ASSERT_ERROR ();
-	      error = er_errid ();
-	      goto exit_on_error;
-	    }
-
-	  error = (*sort_param->put_fn) (thread_p, &long_recdes, sort_param->put_arg);
-	  if (error == SORT_PUT_STOP)
-	    {
-	      error = NO_ERROR;
-	    }
-	  else if (error != NO_ERROR)
-	    {
-	      ASSERT_ERROR ();
-	      goto exit_on_error;
-	    }
+	  error = sort_put_only_longrec (thread_p, sort_param, sort_param->put_fn, sort_param->put_arg);
 	}
     }
 
@@ -4935,6 +4969,45 @@ exit_on_error:
       free_and_init (long_recdes.data);
     }
 
+  return error;
+}
+
+/*
+ * sort_put_only_longrec () - give put_fn the only record of a sort, a long one that went to the first temp file
+ *   return: NO_ERROR or error code
+ */
+static int
+sort_put_only_longrec (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_PUT_FUNC * put_fn, void *put_arg)
+{
+  char *output_buffer = sort_param->internal_memory + ((long) (sort_param->tot_buffers - 1) * DB_PAGESIZE);
+  RECDES temp_recdes;
+  RECDES long_recdes;
+  int error;
+
+  temp_recdes.data = NULL;
+  long_recdes.data = NULL;
+  long_recdes.area_size = 0;
+
+  if (sort_read_area (thread_p, &sort_param->temp[0], &sort_param->temp_cursor[0], 0, 1, output_buffer) != NO_ERROR
+      || sort_spage_get_record (output_buffer, 0, &temp_recdes, PEEK) != S_SUCCESS
+      || sort_retrieve_longrec (thread_p, &temp_recdes, &long_recdes) == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
+  else
+    {
+      error = (*put_fn) (thread_p, &long_recdes, put_arg);
+      if (error == SORT_PUT_STOP)
+	{
+	  error = NO_ERROR;
+	}
+      assert (error == NO_ERROR || er_errid () != NO_ERROR);
+    }
+
+  if (long_recdes.data != NULL)
+    {
+      free_and_init (long_recdes.data);
+    }
   return error;
 }
 
@@ -6627,6 +6700,12 @@ sort_exphase_merge (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
   /* While there are more than one input files with different runs to merge */
   while ((act_infiles = sort_get_numpages_of_active_infiles (sort_param)) > 1)
     {
+      if (sort_param->stream_out && sort_is_last_merge (sort_param, act_infiles))
+	{
+	  /* the stream does the last merge (sort_merge_iter_open ()) */
+	  break;
+	}
+
       /* Check if output files has enough pages; if not allocate new pages */
       error = sort_checkalloc_numpages_of_outfiles (thread_p, sort_param);
       if (error != NO_ERROR)
@@ -7317,6 +7396,605 @@ bailout:
   return (error == SORT_PUT_STOP) ? NO_ERROR : error;
 }
 
+/* A serial sort read one record at a time: from the sort buffer, or from its last merge (the merges before it run
+ * whole). The shapes sort_stream_next () cannot give go to put_fn (sort_stream_drain ()). */
+typedef enum
+{
+  SORT_STREAM_MEMORY,		/* the records are in the sort buffer: no run, or the only run still there */
+  SORT_STREAM_LONGREC,		/* the only record is a long one, in a temp file */
+  SORT_STREAM_MERGE,		/* the runs are merged */
+  SORT_STREAM_OTHER		/* the runs are merged dropping duplicates */
+} SORT_STREAM_SHAPE;
+
+#define SORT_STREAM_HEAD(stream, i) \
+  (((stream)->elem[i].type == REC_BIGONE) ? &(stream)->longrec[i].data : &(stream)->elem[i].data)
+
+struct sort_stream
+{
+  SORT_PARAM param;
+  SORT_STREAM_SHAPE shape;
+  bool ended;
+
+  long pos;			/* SORT_STREAM_MEMORY: the record to give next */
+
+  /* SORT_STREAM_MERGE: the last merge, as sort_exphase_merge () keeps it */
+  bool use_tree;		/* with the loser tree; else with the list of the heads in order */
+  SORT_MERGE_TREE mt;
+  SORT_REC_LIST sr_list[SORT_MAX_HALF_FILES];
+  SORT_REC_LIST *min_p;
+  bool last_elem_is_min;	/* the last record of the page of the smallest head is not greater than the next head */
+  int act_infiles;
+  int in_sectsize;
+  int pending;			/* the input of the record given last: it moves on when the next one is asked for */
+  RECDES elem[SORT_MAX_HALF_FILES];
+  RECDES longrec[SORT_MAX_HALF_FILES];
+  char *in_sectaddr[SORT_MAX_HALF_FILES];
+  char *in_cur_bufaddr[SORT_MAX_HALF_FILES];
+  int in_act_bufno[SORT_MAX_HALF_FILES];
+  int in_last_buf[SORT_MAX_HALF_FILES];
+  int act_slot[SORT_MAX_HALF_FILES];
+  int last_slot[SORT_MAX_HALF_FILES];
+  int cur_page[SORT_MAX_TOT_FILES];
+  RECDES last_elem;
+  RECDES last_long;
+};
+
+/*
+ * sort_is_last_merge () - whether the merge of the active input files is the last one: they hold one run each
+ *   return: true or false
+ *   act_infiles(in): the active input files
+ */
+static bool
+sort_is_last_merge (SORT_PARAM * sort_param, int act_infiles)
+{
+  int i;
+
+  for (i = sort_param->in_half; i < sort_param->in_half + act_infiles; i++)
+    {
+      if (sort_get_num_file_contents (&sort_param->file_contents[i]) > 1)
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * sort_merge_iter_read () - the head of input i at its active slot, read in its page
+ *   return: NO_ERROR or error code
+ */
+static int
+sort_merge_iter_read (THREAD_ENTRY * thread_p, SORT_STREAM * stream, int i)
+{
+  if (sort_spage_get_record (stream->in_cur_bufaddr[i], stream->act_slot[i], &stream->elem[i], PEEK) != S_SUCCESS)
+    {
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_SORT_TEMP_PAGE_CORRUPTED, 0);
+      return ER_SORT_TEMP_PAGE_CORRUPTED;
+    }
+  if (stream->elem[i].type == REC_BIGONE && sort_retrieve_longrec (thread_p, &stream->elem[i], &stream->longrec[i])
+      == NULL)
+    {
+      int error;
+
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * sort_merge_iter_fill () - read the next pages of the run of input i into its input section
+ *   return: NO_ERROR or error code
+ */
+static int
+sort_merge_iter_fill (THREAD_ENTRY * thread_p, SORT_STREAM * stream, int i)
+{
+  SORT_PARAM *sort_param = &stream->param;
+  int big_index = sort_param->in_half + i;
+  int first_run = sort_param->file_contents[big_index].first_run;
+  int read_pages = MIN (sort_param->file_contents[big_index].num_pages[first_run], stream->in_sectsize);
+  int error;
+
+  error = sort_read_area (thread_p, &sort_param->temp[big_index], &sort_param->temp_cursor[big_index],
+			  stream->cur_page[big_index], read_pages, stream->in_sectaddr[i]);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  stream->cur_page[big_index] += read_pages;
+  sort_param->file_contents[big_index].num_pages[first_run] -= read_pages;
+
+  stream->in_cur_bufaddr[i] = stream->in_sectaddr[i];
+  stream->in_act_bufno[i] = 0;
+  stream->in_last_buf[i] = read_pages;
+  stream->act_slot[i] = 0;
+  stream->last_slot[i] = sort_spage_get_numrecs (stream->in_cur_bufaddr[i]);
+  return NO_ERROR;
+}
+
+/*
+ * sort_merge_iter_open () - start the last merge of the runs: the first pages of each and the first matches
+ *   return: NO_ERROR or error code
+ */
+static int
+sort_merge_iter_open (THREAD_ENTRY * thread_p, SORT_STREAM * stream)
+{
+  SORT_PARAM *sort_param = &stream->param;
+  int i, error;
+
+  stream->act_infiles = sort_get_numpages_of_active_infiles (sort_param);
+  assert (stream->act_infiles > 1 && stream->act_infiles <= sort_param->half_files);
+  assert (sort_is_last_merge (sort_param, stream->act_infiles));
+
+  stream->in_sectsize = sort_find_inbuf_size (sort_param->tot_buffers, stream->act_infiles);
+  for (i = 0; i < stream->act_infiles; i++)
+    {
+      stream->in_sectaddr[i] = sort_param->internal_memory + (i * stream->in_sectsize * DB_PAGESIZE);
+      error = sort_merge_iter_fill (thread_p, stream, i);
+      if (error == NO_ERROR)
+	{
+	  error = sort_merge_iter_read (thread_p, stream, i);
+	}
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  stream->pending = -1;
+  if (stream->use_tree)
+    {
+      memset (&stream->mt, 0, sizeof (stream->mt));
+      stream->mt.thread_p = thread_p;
+      stream->mt.use_ovc = true;
+      stream->mt.dedup = false;
+      stream->mt.elem = stream->elem;
+      stream->mt.longrec = stream->longrec;
+      stream->mt.page = stream->in_cur_bufaddr;
+      stream->mt.act_slot = stream->act_slot;
+      stream->mt.last_slot = stream->last_slot;
+      stream->mt.last_elem = &stream->last_elem;
+      stream->mt.last_long = &stream->last_long;
+      stream->mt.cmp = sort_param->cmp_fn;
+      stream->mt.cmp_arg = sort_param->cmp_arg;
+      return sort_mt_init (&stream->mt, stream->act_infiles);
+    }
+
+  for (i = 0; i < stream->act_infiles; i++)
+    {
+      stream->sr_list[i].next = (i + 1 < stream->act_infiles) ? &stream->sr_list[i + 1] : NULL;
+      stream->sr_list[i].rec_pos = i;
+    }
+  stream->min_p = stream->sr_list;
+  sort_merge_iter_order (stream, stream->min_p, false);
+  return sort_merge_iter_check_last (thread_p, stream);
+}
+
+/*
+ * sort_merge_iter_order () - put the heads of the list in order, as sort_exphase_merge () does
+ *   from(in): where to start
+ *   only_first(in): only the head at from is out of order
+ */
+static void
+sort_merge_iter_order (SORT_STREAM * stream, SORT_REC_LIST * from, bool only_first)
+{
+  SORT_REC_LIST *s, *p;
+  int tmp_pos;
+
+  for (s = from; s; s = s->next)
+    {
+      for (p = s->next; p; p = p->next)
+	{
+	  if ((*stream->param.cmp_fn) (SORT_STREAM_HEAD (stream, s->rec_pos), SORT_STREAM_HEAD (stream, p->rec_pos),
+				       stream->param.cmp_arg) > 0)
+	    {
+	      tmp_pos = s->rec_pos;
+	      s->rec_pos = p->rec_pos;
+	      p->rec_pos = tmp_pos;
+	    }
+	  else if (only_first)
+	    {
+	      /* the list is in order */
+	      return;
+	    }
+	  if (only_first)
+	    {
+	      break;
+	    }
+	}
+    }
+}
+
+/*
+ * sort_merge_iter_check_last () - whether the last record of the page of the smallest head is not greater than the
+ *   second smallest head: then the records up to it come out without comparing
+ *   return: NO_ERROR or error code
+ */
+static int
+sort_merge_iter_check_last (THREAD_ENTRY * thread_p, SORT_STREAM * stream)
+{
+  SORT_REC_LIST *min_p = stream->min_p;
+  SORT_REC_LIST *p = min_p->next;
+  char **last;
+
+  stream->last_elem_is_min = false;
+  if (p == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  if (sort_spage_get_record (stream->in_cur_bufaddr[min_p->rec_pos], (stream->last_slot[min_p->rec_pos] - 1),
+			     &stream->last_elem, PEEK) != S_SUCCESS)
+    {
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_SORT_TEMP_PAGE_CORRUPTED, 0);
+      return ER_SORT_TEMP_PAGE_CORRUPTED;
+    }
+  if (stream->last_elem.type == REC_BIGONE)
+    {
+      if (sort_retrieve_longrec (thread_p, &stream->last_elem, &stream->last_long) == NULL)
+	{
+	  int error;
+
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+      last = &stream->last_long.data;
+    }
+  else
+    {
+      last = &stream->last_elem.data;
+    }
+
+  if ((*stream->param.cmp_fn) (last, SORT_STREAM_HEAD (stream, p->rec_pos), stream->param.cmp_arg) <= 0)
+    {
+      stream->last_elem_is_min = true;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * sort_merge_iter_next () - the next record of the last merge
+ *   return: SORT_SUCCESS, SORT_NOMORE_RECS or SORT_ERROR_OCCURRED
+ *   rec(out): the record, valid until the next call
+ *
+ * Note: the record given last stays where it is until this is called again, so its input moves on here, in the order
+ *       sort_exphase_merge () moves the input of the record it gave put_fn.
+ */
+static SORT_STATUS
+sort_merge_iter_next (THREAD_ENTRY * thread_p, SORT_STREAM * stream, RECDES * rec)
+{
+  SORT_PARAM *sort_param = &stream->param;
+  SORT_MERGE_TREE *mt = &stream->mt;
+  int min = stream->pending;
+  int big_index, first_run;
+
+  if (min >= 0)
+    {
+      stream->pending = -1;
+
+      if (stream->use_tree && mt->stream && stream->act_slot[min] + 1 >= stream->last_slot[min])
+	{
+	  /* the last record of the page that was not greater than the other heads */
+	  sort_mt_stream_end (mt);
+	}
+
+      if (++stream->act_slot[min] >= stream->last_slot[min])
+	{
+	  stream->last_elem_is_min = false;
+	  if (++stream->in_act_bufno[min] < stream->in_last_buf[min])
+	    {
+	      stream->in_cur_bufaddr[min] = stream->in_sectaddr[min] + stream->in_act_bufno[min] * DB_PAGESIZE;
+	      stream->act_slot[min] = 0;
+	      stream->last_slot[min] = sort_spage_get_numrecs (stream->in_cur_bufaddr[min]);
+	    }
+	  else
+	    {
+	      big_index = sort_param->in_half + min;
+	      first_run = sort_param->file_contents[big_index].first_run;
+	      if (sort_param->file_contents[big_index].num_pages[first_run] == 0)
+		{
+		  /* the run of this input has ended */
+		  if (stream->use_tree)
+		    {
+		      if (sort_mt_next (mt, true) != NO_ERROR)
+			{
+			  return SORT_ERROR_OCCURRED;
+			}
+		      if (mt->gone[mt->node[0]])
+			{
+			  stream->ended = true;
+			  return SORT_NOMORE_RECS;
+			}
+		    }
+		  else
+		    {
+		      stream->min_p = stream->min_p->next;
+		      if (stream->min_p == NULL)
+			{
+			  stream->ended = true;
+			  return SORT_NOMORE_RECS;
+			}
+		    }
+		  goto give;
+		}
+	      if (sort_merge_iter_fill (thread_p, stream, min) != NO_ERROR)
+		{
+		  return SORT_ERROR_OCCURRED;
+		}
+	    }
+	}
+
+      if (sort_merge_iter_read (thread_p, stream, min) != NO_ERROR)
+	{
+	  return SORT_ERROR_OCCURRED;
+	}
+
+      if (stream->use_tree)
+	{
+	  if (sort_mt_next (mt, false) != NO_ERROR)
+	    {
+	      return SORT_ERROR_OCCURRED;
+	    }
+	}
+      else if (!stream->last_elem_is_min)
+	{
+	  sort_merge_iter_order (stream, stream->min_p, true);
+	  if (stream->act_slot[stream->min_p->rec_pos] == 0
+	      && sort_merge_iter_check_last (thread_p, stream) != NO_ERROR)
+	    {
+	      return SORT_ERROR_OCCURRED;
+	    }
+	}
+    }
+
+give:
+  min = stream->use_tree ? mt->node[0] : stream->min_p->rec_pos;
+  if (stream->elem[min].type == REC_BIGONE)
+    {
+      *rec = stream->longrec[min];
+    }
+  else
+    {
+      /* the offset-value code takes the place of the link in a run */
+      ((SORT_REC *) stream->elem[min].data)->next = NULL;
+      *rec = stream->elem[min];
+    }
+  stream->pending = min;
+  return SORT_SUCCESS;
+}
+
+/*
+ * sort_stream_open () - run the input phase of a serial sort whose output the caller reads with sort_stream_next ()
+ *   or gives to a put function with sort_stream_drain ()
+ *   return: NO_ERROR or error code; on error nothing is left to close
+ *   stream_p(out): the stream, closed with sort_stream_close ()
+ *
+ * Note: the other arguments are those of sort_listfile ().
+ */
+int
+sort_stream_open (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GET_FUNC * get_fn, void *get_arg,
+		  SORT_CMP_FUNC * cmp_fn, void *cmp_arg, SORT_DUP_OPTION option, int limit, bool includes_tde_class,
+		  SORT_STREAM ** stream_p)
+{
+  SORT_STREAM *stream;
+  SORT_PARAM *sort_param;
+  bool old_stats_active;
+  int error;
+
+  *stream_p = NULL;
+
+  stream = (SORT_STREAM *) malloc (sizeof (SORT_STREAM));
+  if (stream == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SORT_STREAM));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  memset (stream, 0, sizeof (SORT_STREAM));
+  stream->pending = -1;
+  sort_param = &stream->param;
+
+  old_stats_active = thread_set_sort_stats_active (thread_p, true);
+
+  /* a serial sort: no worker waits on the parallel mutex (px_mtx, complete_cond stay NULL) */
+  error = sort_param_init (sort_param, volid, est_inp_pg_cnt, get_fn, get_arg, NULL, NULL, cmp_fn, cmp_arg, option,
+			   limit, includes_tde_class, SORT_ORDER_BY, NULL);
+  if (error == NO_ERROR)
+    {
+      sort_param->stream_out = true;
+      error = sort_inphase_sort (thread_p, sort_param, get_fn, get_arg, &sort_param->total_numrecs);
+    }
+
+  (void) thread_set_sort_stats_active (thread_p, old_stats_active);
+
+  if (error != NO_ERROR)
+    {
+      sort_return_used_resources (thread_p, sort_param, PX_SINGLE);
+      free_and_init (stream);
+      return error;
+    }
+
+  if (sort_param->tot_runs == 0 || (sort_param->tot_runs == 1 && sort_param->stream_recs != NULL))
+    {
+      stream->shape = SORT_STREAM_MEMORY;
+    }
+  else if (sort_param->tot_runs == 1)
+    {
+      stream->shape = SORT_STREAM_LONGREC;
+    }
+  else if (option == SORT_DUP)
+    {
+      stream->shape = SORT_STREAM_MERGE;
+      stream->use_tree = (sort_param->ovc_on && (sort_param->ovc_tree || sort_param->nk_off));
+    }
+  else
+    {
+      stream->shape = SORT_STREAM_OTHER;
+    }
+
+  *stream_p = stream;
+  return NO_ERROR;
+}
+
+/*
+ * sort_stream_is_iterable () - whether sort_stream_next () can give the records of the sort
+ *   return: true or false
+ */
+bool
+sort_stream_is_iterable (const SORT_STREAM * stream)
+{
+  return stream->shape == SORT_STREAM_MEMORY || stream->shape == SORT_STREAM_MERGE;
+}
+
+/*
+ * sort_stream_start_output () - run the merges before the last one, and start the last one
+ *   return: NO_ERROR or error code
+ */
+int
+sort_stream_start_output (THREAD_ENTRY * thread_p, SORT_STREAM * stream)
+{
+  SORT_PARAM *sort_param = &stream->param;
+  bool old_stats_active;
+  int error = NO_ERROR;
+
+  assert (sort_stream_is_iterable (stream));
+
+  if (stream->shape != SORT_STREAM_MERGE)
+    {
+      return NO_ERROR;
+    }
+
+  old_stats_active = thread_set_sort_stats_active (thread_p, true);
+  if (!sort_is_last_merge (sort_param, sort_get_numpages_of_active_infiles (sort_param)))
+    {
+      /* stops before the last merge */
+      error = sort_listfile_merge (thread_p, sort_param);
+    }
+  if (error == NO_ERROR)
+    {
+      error = sort_merge_iter_open (thread_p, stream);
+    }
+  (void) thread_set_sort_stats_active (thread_p, old_stats_active);
+
+  return error;
+}
+
+/*
+ * sort_stream_next () - the next record of the sort
+ *   return: SORT_SUCCESS, SORT_NOMORE_RECS or SORT_ERROR_OCCURRED
+ *   rec(out): the record (its data only), valid until the next call; the records with the same key behind it in the
+ *             sort buffer follow its next link, as put_fn finds them
+ */
+SORT_STATUS
+sort_stream_next (THREAD_ENTRY * thread_p, SORT_STREAM * stream, RECDES * rec)
+{
+  SORT_STATUS status;
+  bool old_stats_active;
+
+  if (stream->ended)
+    {
+      return SORT_NOMORE_RECS;
+    }
+
+  if (stream->shape == SORT_STREAM_MEMORY)
+    {
+      if (stream->pos >= stream->param.stream_nrecs)
+	{
+	  stream->ended = true;
+	  return SORT_NOMORE_RECS;
+	}
+      rec->data = stream->param.stream_recs[stream->pos++];
+      rec->length = SORT_RECORD_LENGTH (rec->data);
+      return SORT_SUCCESS;
+    }
+
+  assert (stream->shape == SORT_STREAM_MERGE);
+  old_stats_active = thread_set_sort_stats_active (thread_p, true);
+  status = sort_merge_iter_next (thread_p, stream, rec);
+  (void) thread_set_sort_stats_active (thread_p, old_stats_active);
+
+  return status;
+}
+
+/*
+ * sort_stream_drain () - give the records of the sort to put_fn, as sort_listfile () does
+ *   return: NO_ERROR or error code
+ *
+ * Note: called instead of sort_stream_start_output ().
+ */
+int
+sort_stream_drain (THREAD_ENTRY * thread_p, SORT_STREAM * stream, SORT_PUT_FUNC * put_fn, void *put_arg)
+{
+  SORT_PARAM *sort_param = &stream->param;
+  RECDES rec;
+  bool old_stats_active;
+  int error = NO_ERROR;
+
+  old_stats_active = thread_set_sort_stats_active (thread_p, true);
+
+  switch (stream->shape)
+    {
+    case SORT_STREAM_MEMORY:
+      for (; stream->pos < sort_param->stream_nrecs; stream->pos++)
+	{
+	  rec.data = sort_param->stream_recs[stream->pos];
+	  rec.length = SORT_RECORD_LENGTH (rec.data);
+	  error = (*put_fn) (thread_p, &rec, put_arg);
+	  if (error != NO_ERROR)
+	    {
+	      error = (error == SORT_PUT_STOP) ? NO_ERROR : error;
+	      break;
+	    }
+	}
+      break;
+
+    case SORT_STREAM_LONGREC:
+      error = sort_put_only_longrec (thread_p, sort_param, put_fn, put_arg);
+      break;
+
+    default:
+      sort_param->stream_out = false;
+      sort_param->put_fn = put_fn;
+      sort_param->put_arg = put_arg;
+      error = sort_listfile_merge (thread_p, sort_param);
+      break;
+    }
+
+  (void) thread_set_sort_stats_active (thread_p, old_stats_active);
+  stream->ended = true;
+
+  return error;
+}
+
+/*
+ * sort_stream_close () - free the sort buffer and the temp files of a stream
+ *   return: none
+ */
+void
+sort_stream_close (THREAD_ENTRY * thread_p, SORT_STREAM * stream)
+{
+  int i;
+
+  if (stream == NULL)
+    {
+      return;
+    }
+
+  for (i = 0; i < SORT_MAX_HALF_FILES; i++)
+    {
+      if (stream->longrec[i].data != NULL)
+	{
+	  free_and_init (stream->longrec[i].data);
+	}
+    }
+  if (stream->last_long.data != NULL)
+    {
+      free_and_init (stream->last_long.data);
+    }
+
+  sort_return_used_resources (thread_p, &stream->param, PX_SINGLE);
+  free_and_init (stream);
+}
+
 /* AUXILIARY FUNCTIONS */
 
 /*
@@ -7552,6 +8230,47 @@ sort_add_new_file (THREAD_ENTRY * thread_p, VFID * vfid, FILE_FIND_NTH_CURSOR * 
     }
 
   return NO_ERROR;
+}
+
+/* Minimum tuple count required to attempt parallel ORDER_WITH_LIMIT.
+ * When the input is a mergeable list built by a parallel topN scan, per-worker
+ * tuple distribution is decided by an atomic sector-steal
+ * (sector_page_iterator::next_sector_index.fetch_add). On tiny inputs this race
+ * makes the parallel-vs-serial decision non-deterministic, which surfaces as
+ * flaky scan-trace lines in the test suite. Below this threshold, force serial.
+ * Only applied to SORT_ORDER_WITH_LIMIT — SORT_ORDER_BY has no observed
+ * flakiness and is left untouched to keep behavior change minimal. */
+#define MIN_TUPLES_FOR_PARALLEL_SORT 500
+
+/*
+ * sort_listfile_parallel_degree () - how many workers the sort of a list file for ORDER BY would take
+ *   return: the degree; 1: the sort is serial
+ *   sort_info(in): the sort's SORT_INFO, with its input list file and parallelism hint
+ *   px_type(in): SORT_ORDER_BY or SORT_ORDER_WITH_LIMIT
+ *
+ * Note: the workers are not reserved; a reservation that fails makes the sort serial.
+ */
+int
+sort_listfile_parallel_degree (const SORT_INFO * sort_info, SORT_PARALLEL_TYPE px_type)
+{
+#if defined (SERVER_MODE)
+  int parallel_num;
+
+  parallel_num = parallel_query::compute_parallel_degree (parallel_query::parallel_type::SORT,
+							  sort_info->input_file->page_cnt, sort_info->parallelism);
+  if (parallel_num < 2 || sort_info->input_file->tuple_cnt <= parallel_num)
+    {
+      return 1;
+    }
+  if (px_type == SORT_ORDER_WITH_LIMIT && sort_info->input_file->tuple_cnt < MIN_TUPLES_FOR_PARALLEL_SORT)
+    {
+      /* tiny input: sector-steal race makes parallel decision non-deterministic; force serial */
+      return 1;
+    }
+  return parallel_num;
+#else
+  return 1;
+#endif
 }
 
 #if defined(SERVER_MODE)
@@ -8207,16 +8926,6 @@ retire_all_on_error:
   return error;
 }
 
-/* Minimum tuple count required to attempt parallel ORDER_WITH_LIMIT.
- * When the input is a mergeable list built by a parallel topN scan, per-worker
- * tuple distribution is decided by an atomic sector-steal
- * (sector_page_iterator::next_sector_index.fetch_add). On tiny inputs this race
- * makes the parallel-vs-serial decision non-deterministic, which surfaces as
- * flaky scan-trace lines in the test suite. Below this threshold, force serial.
- * Only applied to SORT_ORDER_WITH_LIMIT — SORT_ORDER_BY has no observed
- * flakiness and is left untouched to keep behavior change minimal. */
-#define MIN_TUPLES_FOR_PARALLEL_SORT 500
-
 /*
  * sort_check_parallelism () - check the number of parallel processes
  *   return: parallel_num
@@ -8234,23 +8943,10 @@ sort_check_parallelism (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
       /* get scan id of input file */
       sort_info_p = (SORT_INFO *) sort_param->get_arg;
 
-      parallel_num =
-	parallel_query::compute_parallel_degree (parallel_query::parallel_type::SORT, sort_info_p->input_file->page_cnt,
-						 sort_info_p->parallelism /* hint */ );
+      parallel_num = sort_listfile_parallel_degree (sort_info_p, sort_param->px_type);
       if (parallel_num < 2)
 	{
 	  /* single process */
-	  return 1;
-	}
-      /* check tuple_cnt */
-      if (sort_info_p->input_file->tuple_cnt <= parallel_num)
-	{
-	  return 1;
-	}
-      if (sort_param->px_type == SORT_ORDER_WITH_LIMIT
-	  && sort_info_p->input_file->tuple_cnt < MIN_TUPLES_FOR_PARALLEL_SORT)
-	{
-	  /* tiny input: sector-steal race makes parallel decision non-deterministic; force serial */
 	  return 1;
 	}
 

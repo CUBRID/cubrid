@@ -4383,6 +4383,7 @@ qfile_build_sort_rec (SORTKEY_INFO * key_info_p, QFILE_TUPLE_RECORD * tuple_slot
 	      sort_record_p->s.original.pageid = vpid->pageid;
 	      sort_record_p->s.original.volid = vpid->volid;
 	      sort_record_p->s.original.offset = tuple_offset;
+	      key_info_p->pos_rec_cnt++;
 	    }
 	  if (qfile_tuple_fill (&key_info_p->key_tl, src, nkeys, data, size, has_null) != NO_ERROR)
 	    {
@@ -5593,6 +5594,7 @@ qfile_initialize_sort_key_info (SORTKEY_INFO * key_info_p, SORT_LIST * list_p, Q
   key_info_p->nkeys = n;
   key_info_p->use_original = (n != types->type_cnt);
   key_info_p->error = NO_ERROR;
+  key_info_p->pos_rec_cnt = 0;
   SORTKEY_INFO_INIT_CARRY (key_info_p);
   memset (&key_info_p->rest_tl, 0, sizeof (key_info_p->rest_tl));
   key_info_p->rest_col = NULL;
@@ -5777,6 +5779,7 @@ qfile_init_empty_sort_key_info (SORTKEY_INFO * key_info_p)
   key_info_p->nk_nkeys = 0;
   key_info_p->nk_key_cnt = 0;
   key_info_p->error = NO_ERROR;
+  key_info_p->pos_rec_cnt = 0;
   SORTKEY_INFO_INIT_CARRY (key_info_p);
   key_info_p->carry_tuple = SORT_CARRY_NO;	/* no column layout to carry with */
   memset (&key_info_p->rest_tl, 0, sizeof (key_info_p->rest_tl));
@@ -6045,6 +6048,378 @@ qfile_sort_list_with_func (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, S
   QFILE_FREE_AND_INIT_LIST_ID (srlist_id);
 
   return list_id_p;
+}
+
+struct qfile_sort_stream
+{
+  SORT_STREAM *sort;		/* NULL once the stream has ended */
+  SORT_INFO info;		/* how to read the sort records */
+  QFILE_TUPLE_VALUE_TYPE_LIST *type_list;	/* the layout of the tuples: that of the sorted list */
+  SORT_REC *chain;		/* the next record with the key of the one given last */
+  ORDBYNUM_INFO ordby_info;
+  QFILE_ORDBY_EVAL_FUNC *ordby_eval;	/* NULL: no orderby_num () */
+  bool started;
+};
+
+/*
+ * qfile_sort_list_stream () - sort a list file whose sorted tuples its reader takes one at a time, when it can be
+ *   done without the sorted list file
+ *   return: the sorted list file: list_id when it is done, or NULL on error
+ *   list_id(in/out): the list file to sort; replaced by the sorted list file, an empty one when the tuples are streamed
+ *   sort_list(in): the sort keys
+ *   ls_flag(in): the flag of the sorted list file
+ *   put_fn(in): the put function of an ORDER BY with orderby_num () (NULL: qfile_put_next_sort_item ())
+ *   ordby_info(in): the orderby_num () state of put_fn
+ *   ordby_eval(in): evaluates orderby_num () for a streamed tuple (NULL when put_fn is NULL)
+ *   limit(in): the sort limit
+ *   parallelism(in): the parallelism hint of the sort
+ *   orderby_stats(in): the trace statistics of the ORDER BY
+ *   stream_p(out): the stream of the sorted tuples, or NULL when they went to the sorted list file
+ *
+ * Note: the tuples are written to the sorted list file as qfile_sort_list_with_func () does when the sort is parallel,
+ *       when its records do not end in memory or in a merge with the loser tree, or when some of them point back to
+ *       their tuple in list_id.
+ */
+QFILE_LIST_ID *
+qfile_sort_list_stream (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, SORT_LIST * sort_list_p, int ls_flag,
+			SORT_PUT_FUNC * put_fn, ORDBYNUM_INFO * ordby_info, QFILE_ORDBY_EVAL_FUNC * ordby_eval,
+			int limit, int parallelism, ORDERBY_STATS * orderby_stats, QFILE_SORT_STREAM ** stream_p)
+{
+  QFILE_SORT_STREAM *stream = NULL;
+  QFILE_LIST_ID *srlist_id = NULL;
+  QFILE_LIST_SCAN_ID t_scan_id;
+  QFILE_SORT_SCAN_ID s_scan_id;
+  SORT_INFO *info;
+  SORT_CMP_FUNC *cmp_func;
+  SORT_PARALLEL_TYPE parallel_type;
+  int estimated_pages, error = NO_ERROR;
+  bool scan_open = false, info_init = false, streamed = false;
+
+  *stream_p = NULL;
+  parallel_type = (put_fn == NULL) ? SORT_ORDER_BY : SORT_ORDER_WITH_LIMIT;
+
+  stream = (QFILE_SORT_STREAM *) db_private_alloc (thread_p, sizeof (QFILE_SORT_STREAM));
+  if (stream == NULL)
+    {
+      return NULL;
+    }
+  memset (stream, 0, sizeof (QFILE_SORT_STREAM));
+  info = &stream->info;
+  info->input_file = list_id_p;
+  info->parallelism = parallelism;
+  if (sort_listfile_parallel_degree (info, parallel_type) > 1)
+    {
+      db_private_free_and_init (thread_p, stream);
+      return qfile_sort_list_with_func (thread_p, list_id_p, sort_list_p, Q_ALL, ls_flag, NULL, put_fn, NULL,
+					ordby_info, limit, true, parallelism, orderby_stats);
+    }
+
+  qfile_close_list (thread_p, list_id_p);
+
+  if (qfile_open_list_scan (list_id_p, &t_scan_id) != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
+  scan_open = true;
+
+  if (qfile_initialize_sort_info (info, list_id_p, sort_list_p) == NULL)
+    {
+      goto exit_on_error;
+    }
+  info_init = true;
+
+  info->s_id = &s_scan_id;
+  info->extra_arg = ordby_info;
+  info->sort_list_p = sort_list_p;
+  info->flag = ls_flag;
+  info->orderby_stats = orderby_stats;
+  s_scan_id.s_id = &t_scan_id;
+  s_scan_id.tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
+
+  cmp_func = (info->key_info.use_original == 1) ? &qfile_compare_partial_sort_record : &qfile_compare_all_sort_record;
+  estimated_pages = qfile_get_estimated_pages_for_sorting (list_id_p, &info->key_info);
+
+  if (sort_stream_open (thread_p, NULL_VOLID, estimated_pages, &qfile_get_next_sort_item, info, cmp_func,
+			&info->key_info, SORT_DUP, limit, list_id_p->tfile_vfid->tde_encrypted, &stream->sort)
+      != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
+
+  srlist_id = qfile_open_list (thread_p, &list_id_p->type_list, sort_list_p, list_id_p->query_id, ls_flag, NULL);
+  if (srlist_id == NULL)
+    {
+      goto exit_on_error;
+    }
+  info->output_file = srlist_id;
+
+  if (sort_stream_is_iterable (stream->sort) && info->key_info.pos_rec_cnt == 0)
+    {
+      error = sort_stream_start_output (thread_p, stream->sort);
+      streamed = true;
+    }
+  else
+    {
+      error = sort_stream_drain (thread_p, stream->sort, (put_fn != NULL) ? put_fn : &qfile_put_next_sort_item, info);
+      sort_stream_close (thread_p, stream->sort);
+      stream->sort = NULL;
+    }
+  if (error != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
+
+  qfile_close_list (thread_p, srlist_id);
+  qfile_close_scan (thread_p, &t_scan_id);
+  scan_open = false;
+  info->s_id = NULL;
+  info->input_file = NULL;
+  info->output_file = NULL;
+
+  qfile_close_list (thread_p, list_id_p);
+  if (list_id_p->is_result_cached)
+    {
+      qfile_clear_list_id (list_id_p);
+    }
+  else
+    {
+      qfile_destroy_list (thread_p, list_id_p);
+    }
+  if (qfile_copy_list_id (list_id_p, srlist_id, true, QFILE_MOVE_DEPENDENT) != NO_ERROR)
+    {
+      qfile_destroy_list (thread_p, srlist_id);
+      QFILE_FREE_AND_INIT_LIST_ID (srlist_id);
+      qfile_sort_stream_free (thread_p, stream);
+      return NULL;
+    }
+  QFILE_FREE_AND_INIT_LIST_ID (srlist_id);
+
+  if (!streamed)
+    {
+      qfile_sort_stream_free (thread_p, stream);
+      return list_id_p;
+    }
+
+  stream->type_list = &list_id_p->type_list;
+  if (ordby_eval != NULL)
+    {
+      stream->ordby_eval = ordby_eval;
+      stream->ordby_info = *ordby_info;
+      stream->ordby_info.ordbynum_pos = stream->ordby_info.reserved;
+      if (ordby_info->ordbynum_pos_cnt > (int) DIM (stream->ordby_info.reserved))
+	{
+	  stream->ordby_info.ordbynum_pos =
+	    (int *) db_private_alloc (thread_p, sizeof (int) * ordby_info->ordbynum_pos_cnt);
+	  if (stream->ordby_info.ordbynum_pos == NULL)
+	    {
+	      qfile_sort_stream_free (thread_p, stream);
+	      return NULL;
+	    }
+	}
+      memcpy (stream->ordby_info.ordbynum_pos, ordby_info->ordbynum_pos, sizeof (int) * ordby_info->ordbynum_pos_cnt);
+    }
+
+  *stream_p = stream;
+  return list_id_p;
+
+exit_on_error:
+  if (scan_open)
+    {
+      qfile_close_scan (thread_p, &t_scan_id);
+    }
+  if (stream->sort != NULL)
+    {
+      sort_stream_close (thread_p, stream->sort);
+      stream->sort = NULL;
+    }
+  if (info_init)
+    {
+      qfile_clear_sort_info (info);
+    }
+  db_private_free_and_init (thread_p, stream);
+  qfile_close_list (thread_p, list_id_p);
+  if (list_id_p->is_result_cached)
+    {
+      qfile_clear_list_id (list_id_p);
+    }
+  else
+    {
+      qfile_destroy_list (thread_p, list_id_p);
+    }
+  if (srlist_id != NULL)
+    {
+      qfile_close_and_free_list_file (thread_p, srlist_id);
+    }
+  return NULL;
+}
+
+/*
+ * qfile_sort_stream_start () - start reading a stream; it is read once
+ *   return: NO_ERROR or error code
+ */
+int
+qfile_sort_stream_start (QFILE_SORT_STREAM * stream)
+{
+  if (stream->started)
+    {
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+  stream->started = true;
+  return NO_ERROR;
+}
+
+/*
+ * qfile_sort_stream_next () - the next sorted tuple
+ *   return: S_SUCCESS, S_END or S_ERROR
+ *   tplrec(out): the tuple, bound to the layout of the sorted list; valid until the next call
+ */
+SCAN_CODE
+qfile_sort_stream_next (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream, QFILE_TUPLE_RECORD * tplrec)
+{
+  QFILE_TUPLE_RECORD tplslot = QFILE_TUPLE_RECORD_INITIALIZER;
+  SORT_REC *key;
+  SORT_STATUS status;
+  RECDES rec;
+  char *data;
+  TSC_TICKS start_tick, end_tick;
+  TSCTIMEVAL tv_diff;
+  UINT64 old_pages = 0, old_ioreads = 0;
+  bool on_trace;
+  int i;
+
+  for (;;)
+    {
+      if (stream->sort == NULL)
+	{
+	  return S_END;
+	}
+
+      key = stream->chain;
+      if (key == NULL)
+	{
+	  on_trace = thread_is_on_trace (thread_p);
+	  if (on_trace)
+	    {
+	      tsc_getticks (&start_tick);
+	      old_pages = perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_DATA_PAGES);
+	      old_ioreads = perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_IO_PAGES);
+	    }
+	  status = sort_stream_next (thread_p, stream->sort, &rec);
+	  if (on_trace && stream->info.orderby_stats != NULL)
+	    {
+	      ORDERBY_STATS *stats = (ORDERBY_STATS *) stream->info.orderby_stats;
+
+	      tsc_getticks (&end_tick);
+	      tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
+	      TSC_ADD_TIMEVAL (stats->orderby_time, tv_diff);
+	      stats->orderby_pages += perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_DATA_PAGES) - old_pages;
+	      stats->orderby_ioreads += perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_IO_PAGES) - old_ioreads;
+	    }
+	  if (status == SORT_NOMORE_RECS)
+	    {
+	      qfile_sort_stream_end (thread_p, stream);
+	      return S_END;
+	    }
+	  if (status != SORT_SUCCESS)
+	    {
+	      ASSERT_ERROR ();
+	      return S_ERROR;
+	    }
+	  key = (SORT_REC *) rec.data;
+	}
+      stream->chain = key->next;
+
+      if (stream->ordby_eval != NULL)
+	{
+	  switch ((*stream->ordby_eval) (thread_p, &stream->ordby_info))
+	    {
+	    case QFILE_ORDBY_EMIT:
+	      break;
+	    case QFILE_ORDBY_SKIP:
+	      continue;
+	    case QFILE_ORDBY_STOP:
+	      qfile_sort_stream_end (thread_p, stream);
+	      return S_END;
+	    default:
+	      return S_ERROR;
+	    }
+	}
+
+      if (stream->info.key_info.use_original)
+	{
+	  assert (SORT_REC_HAS_TUPLE (key));
+	  data = qfile_generate_carried_tuple (&stream->info.key_info, key, &stream->info.output_recdes,
+					       stream->type_list);
+	}
+      else
+	{
+	  data = qfile_generate_sort_tuple (&stream->info.key_info, key, &stream->info.output_recdes,
+					    stream->type_list);
+	}
+      if (data == NULL)
+	{
+	  return S_ERROR;
+	}
+
+      if (stream->ordby_eval != NULL && stream->ordby_info.ordbynum_pos_cnt > 0)
+	{
+	  qfile_slot_set_layout (&tplslot, stream->type_list);
+	  qfile_slot_set_tuple_ptr (&tplslot, data, 0);
+	  for (i = 0; i < stream->ordby_info.ordbynum_pos_cnt; i++)
+	    {
+	      (void) qfile_slot_overwrite_value (&tplslot, stream->ordby_info.ordbynum_pos[i], &tp_Bigint_domain,
+						 stream->ordby_info.ordbynum_val);
+	    }
+	}
+
+      qfile_slot_set_tuple_ptr_and_layout (tplrec, data, QFILE_GET_TUPLE_LENGTH (data), stream->type_list);
+      return S_SUCCESS;
+    }
+}
+
+/*
+ * qfile_sort_stream_end () - return the sort buffer and the temp files of a stream that is read no more
+ *   return: none
+ */
+void
+qfile_sort_stream_end (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream)
+{
+  if (stream->sort == NULL)
+    {
+      return;
+    }
+
+  sort_stream_close (thread_p, stream->sort);
+  stream->sort = NULL;
+  stream->chain = NULL;
+  if (stream->ordby_eval != NULL && stream->ordby_info.ordbynum_val != NULL)
+    {
+      /* a correlated subquery that runs again numbers from 0 */
+      db_make_bigint (stream->ordby_info.ordbynum_val, 0);
+    }
+}
+
+/*
+ * qfile_sort_stream_free () - end a stream and free it
+ *   return: none
+ */
+void
+qfile_sort_stream_free (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream)
+{
+  if (stream == NULL)
+    {
+      return;
+    }
+
+  qfile_sort_stream_end (thread_p, stream);
+  if (stream->ordby_info.ordbynum_pos != NULL && stream->ordby_info.ordbynum_pos != stream->ordby_info.reserved)
+    {
+      db_private_free_and_init (thread_p, stream->ordby_info.ordbynum_pos);
+    }
+  qfile_clear_sort_info (&stream->info);
+  db_private_free_and_init (thread_p, stream);
 }
 
 /*
