@@ -879,6 +879,7 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_MEMCTX_THREAD_CACHE_SIZE "memctx_thread_cache_size"
 #define PRM_NAME_MEMCTX_THREAD_LARGE_CACHE_SIZE "memctx_thread_large_cache_size"
 #define PRM_NAME_MEMCTX_BYPASS_SIZE "memctx_bypass_size"
+#define PRM_NAME_MEMCTX_LARGE_HUGEPAGE "memctx_large_hugepage"
 
 // #endregion
 
@@ -6023,6 +6024,19 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.bi = 16 * 1024 * 1024 /* 16 MB */ }},
    {false, {.bi = 256 * 1024 * 1024 /* 256 MB */ }},
    {false, {.bi = 1024 * 1024 /* 1 MB */ }},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* whether the runs above 1 MB may take transparent huge pages (on a system that gives them): a run filled and reused
+   * takes fewer TLB misses, but runs cycled often fault 2 MB in at a time and their headers share cache sets */
+  {PRM_ID_MEMCTX_LARGE_HUGEPAGE,
+   PRM_NAME_MEMCTX_LARGE_HUGEPAGE,
+   (PRM_FOR_SERVER | PRM_HIDDEN),
+   PRM_BOOLEAN,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.b = false}},
+   {false, {.b = false}},
+   NULL_SYSPRM_PARAM_VALUE, NULL_SYSPRM_PARAM_VALUE,
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},

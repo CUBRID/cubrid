@@ -105,6 +105,9 @@ typedef struct memctx_callback MEMCTX_CALLBACK;
 #define MEMCTX_LARGE_CLASS_ENTRIES 2	/* kept runs per large class */
 #define MEMCTX_CACHE_BUCKETS (MEMCTX_CACHE_MAX_RUN + MEMCTX_LARGE_CLASSES)
 #define MEMCTX_PENDING_FLUSH_BYTES ((size_t) 64 * 1024 * 1024)
+/* a large request takes the large run released last when it fits and is at most this many times its class: varying
+ * sizes then keep writing one hot run, as glibc's heap does, instead of a run per class */
+#define MEMCTX_LARGE_REUSE_RATIO 16
 /* a thread adds its block counts to the server totals once they move this far (no atomic per block) */
 #define MEMCTX_ACCOUNT_BATCH ((int64_t) 1024 * 1024)
 
@@ -173,6 +176,7 @@ struct memctx_thread
   MEMCTX_BLOCK *cache[MEMCTX_CACHE_KINDS][MEMCTX_CACHE_BUCKETS];
   MEMCTX_BLOCK *pending[MEMCTX_CACHE_KINDS][MEMCTX_CACHE_BUCKETS];
   int large_kept[MEMCTX_CACHE_KINDS][MEMCTX_LARGE_CLASSES];	/* kept runs per large class */
+  MEMCTX_BLOCK *large_mru[MEMCTX_CACHE_KINDS];	/* the large run released last, kept or pending (NULL when none) */
   size_t cached_bytes;		/* bytes of the kept normal runs */
   size_t large_cached_bytes;	/* bytes of the kept large runs */
   size_t pending_bytes;		/* bytes of the pending runs */
@@ -204,8 +208,19 @@ extern MEMCTX_THREAD memctx_Sa_thread;
 /* requests above this many bytes bypass contexts (memctx_bypass_size): the private heap serves them */
 extern size_t memctx_Bypass_size;
 
-extern int memctx_initialize_backend (bool enable, size_t reserve_size, size_t thread_cache_size,
-				      size_t thread_large_cache_size, size_t bypass_size);
+/* the hidden parameters the backend reads once (memctx_initialize_backend ()) */
+typedef struct memctx_config MEMCTX_CONFIG;
+struct memctx_config
+{
+  bool enable;			/* memctx_enable */
+  size_t reserve_size;		/* memctx_reserve_size */
+  size_t thread_cache_size;	/* memctx_thread_cache_size */
+  size_t thread_large_cache_size;	/* memctx_thread_large_cache_size */
+  size_t bypass_size;		/* memctx_bypass_size */
+  bool large_hugepage;		/* memctx_large_hugepage */
+};
+
+extern int memctx_initialize_backend (const MEMCTX_CONFIG * config);
 extern bool memctx_is_enabled (void);
 extern MEMCTX_THREAD *memctx_get_thread_state (cubthread::entry * thread_p);
 extern void memctx_thread_trim (MEMCTX_THREAD * ts);
