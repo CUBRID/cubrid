@@ -786,6 +786,7 @@ namespace cubconn
 	      err = session_claim_kept_context (entry_p, session_id, info.session_id,
 						info.session_id + SERVER_SESSION_KEY_SIZE + sizeof (SESSION_ID),
 						&kept);
+	      UNIT_TEST_STEP ("drv.sess.claimed");
 	      if (err == NO_ERROR)
 		{
 		  /* this thread goes on in the context the session kept, once its previous connection left it */
@@ -793,6 +794,7 @@ namespace cubconn
 		  csc_retire_and_delete (ctx);
 		  ctx = kept;
 		  csc_activate (ctx);
+		  UNIT_TEST_STEP ("drv.sess.swapped");
 		  adopted = true;
 		  resumed = true;
 		}
@@ -816,6 +818,7 @@ namespace cubconn
 	  credential.program_name = "driver_session";
 	  credential.process_id = -1;
 	  err = boot_resume_client (&credential, info.db_passwd);
+	  UNIT_TEST_STEP ("drv.sess.authed");
 	}
       else
 	{
@@ -993,6 +996,7 @@ retire:
 	    }
 	  db_set_keep_session (yielded || login_refused);
 	  (void) ux_end_session ();
+	  UNIT_TEST_STEP ("drv.sess.ended");
 	  if (!yielded && !login_refused)
 	    {
 	      /* the server session, and with it any stream session it held, is gone */
@@ -1046,6 +1050,7 @@ retire:
 	  entry_p->conn_entry = NULL;
 	  css_prepare_shutdown_conn (conn);
 	  css_free_conn (conn);	/* decrements the conn-rule counter by client_type */
+	  UNIT_TEST_STEP ("drv.sess.conn_freed");
 	}
       else
 	{
@@ -1059,6 +1064,7 @@ retire:
       entry_p->private_lru_index = -1;
       entry_p->m_is_private_lru_enabled = false;
       csc_deactivate ();
+      UNIT_TEST_STEP ("drv.sess.deact");
       if (!adopted)
 	{
 	  csc_retire_and_delete (ctx);

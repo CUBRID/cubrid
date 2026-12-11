@@ -241,8 +241,52 @@ namespace
     return false;
   }
 
+  // AutoSession (B1b): its own sites never park for the other specs
+  bool g_b1b = false;
+
+  bool b1b_site (const char *site)
+  {
+    static const char *const sites[] =
+    {
+      "adopt.auto.idle", "adopt.auto.reset_yielded", "adopt.auto.no_reset", "adopt.auto.watch_read",
+      "adopt.auto.watch_done", "adopt.auto.begin", "adopt.auto.exit", "adopt.auto.finished", "adopt.yield.cas",
+      "adopt.watch.stored", "adopt.watch.scanned", "drv.sess.claimed", "drv.sess.swapped", "drv.sess.authed",
+      "drv.sess.ended", "drv.sess.conn_freed", "drv.sess.deact", "adopt.ctl.recv", "adopt.ctl.handled", "brd.slot.full",
+      "brd.slot.tried", "brd.slot.watching", "brd.slot.woke", "brd.req.try_sent"
+    };
+    for (const char *s : sites)
+      {
+	if (strcmp (site, s) == 0)
+	  {
+	    return true;
+	  }
+      }
+    return false;
+  }
+
   bool mapped (const char *site)
   {
+    if (g_b1b)
+      {
+	// and the sites of the other specs that are steps of AutoSession too
+	static const char *const shared[] =
+	{
+	  "drv.sess.start", "drv.sess.login", "adopt.finish.erased", "adopt.finish.picked", "adopt.finish.done",
+	  "drv.sess.closed", "session.expire.locked", "session.expire.erased"
+	};
+	for (const char *s : shared)
+	  {
+	    if (strcmp (site, s) == 0)
+	      {
+		return true;
+	      }
+	  }
+	return b1b_site (site);
+      }
+    if (b1b_site (site))
+      {
+	return false;
+      }
     if (g_b1a || b1a_site (site))
       {
 	return g_b1a && (b1a_site (site) || b1a_shared_site (site));

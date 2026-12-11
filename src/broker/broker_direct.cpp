@@ -753,7 +753,7 @@ namespace brd
 	}
     }
 
-    UNIT_TEST_STEP ("brd.req.sent");
+    UNIT_TEST_STEP (op == adopt::msg_op::YIELD_TRY ? "brd.req.try_sent" : "brd.req.sent");
 
     /* a driver's connection waits for the server as long as the legacy CAS waited for SERVER_CONNECTED: below
      * zero is no limit, zero takes only a reply that is already here */
@@ -1639,6 +1639,7 @@ brd_wait_for_slot (manager &m)
 	  }
 	seen_hint = m.idle_hint_generation;
       }
+      UNIT_TEST_STEP ("brd.slot.full");
 
       std::vector<std::shared_ptr<channel>> owners;
       bool claimed = false;
@@ -1660,9 +1661,11 @@ brd_wait_for_slot (manager &m)
 		  && (adopt::msg_op) reply_header.op == adopt::msg_op::YIELD_TRY_REPLY
 		  && reply_header.length == sizeof (reply) && reply.token != 0)
 		{
+		  UNIT_TEST_STEP ("brd.slot.tried");
 		  claimed = true;
 		  break;
 		}
+	      UNIT_TEST_STEP ("brd.slot.tried");
 	    }
 	}
       const bool watching = !claimed && !owners.empty ();
@@ -1673,12 +1676,14 @@ brd_wait_for_slot (manager &m)
 	    {
 	      (void) channel_send (*ch, adopt::msg_op::IDLE_WATCH, &on, sizeof (on));
 	    }
+	  UNIT_TEST_STEP ("brd.slot.watching");
 	}
 
       bool awakened;
       {
 	std::unique_lock<std::mutex> guard (m.slots_mutex);
-	awakened = m.slots_cv.wait_until (guard, deadline, [&]
+	/* the admission deadline */
+	awakened = !UNIT_TEST_CHOICE ("brd.slot.deadline", &m, false) && m.slots_cv.wait_until (guard, deadline, [&]
 	{
 	  return ready () || (watching && m.idle_hint_generation != seen_hint);
 	});
@@ -1691,6 +1696,7 @@ brd_wait_for_slot (manager &m)
 	      (void) channel_send (*ch, adopt::msg_op::IDLE_WATCH, &off, sizeof (off));
 	    }
 	}
+      UNIT_TEST_STEP ("brd.slot.woke");
       if (!awakened)
 	{
 	  return false;

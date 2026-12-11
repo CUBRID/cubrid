@@ -1078,18 +1078,24 @@ namespace cubconn
       /* idle is published before the reset and watch requests are read, and both requesters publish theirs
        * before they look for an idle session: one side always sees the other */
       current_binding->state.store (execution_state::idle);
+      UNIT_TEST_STEP ("adopt.auto.idle");
       if (current_binding->reset_requested.load ())
 	{
 	  execution_state expected = execution_state::idle;
 	  (void) current_binding->state.compare_exchange_strong (expected, execution_state::yielded);
 	  wake_session (current_binding);
+	  UNIT_TEST_STEP ("adopt.auto.reset_yielded");
 	  return;
 	}
-      if (current_group->watch_requested.load () && current_binding->state.load () == execution_state::idle
-	  && current_group->watch_requested.exchange (false))
+      UNIT_TEST_STEP ("adopt.auto.no_reset");
+      const bool watched = current_group->watch_requested.load ()
+			   && current_binding->state.load () == execution_state::idle;
+      UNIT_TEST_STEP ("adopt.auto.watch_read");
+      if (watched && current_group->watch_requested.exchange (false))
 	{
 	  send_idle_hint (*current_group);
 	}
+      UNIT_TEST_STEP ("adopt.auto.watch_done");
     }
 
     bool
@@ -1101,8 +1107,10 @@ namespace cubconn
 	}
       execution_state expected = execution_state::idle;
       /* busy already: the session waited inside a transaction and was never a candidate */
-      return current_binding->state.compare_exchange_strong (expected, execution_state::busy)
-	     || expected == execution_state::busy;
+      const bool taken = current_binding->state.compare_exchange_strong (expected, execution_state::busy)
+			 || expected == execution_state::busy;
+      UNIT_TEST_STEP ("adopt.auto.begin");
+      return taken;
     }
 
     bool
@@ -1124,8 +1132,10 @@ namespace cubconn
 	{
 	  return false;
 	}
+      UNIT_TEST_STEP ("adopt.auto.exit");
       /* from here no YIELD_TRY or reset takes this session */
       const bool yielded = current_binding->state.exchange (execution_state::closing) == execution_state::yielded;
+      UNIT_TEST_STEP ("adopt.auto.finished");
       current_binding.reset ();
       current_group.reset ();
       return yielded;
@@ -1703,6 +1713,7 @@ namespace cubconn
 	      }
 	  }
       }
+      UNIT_TEST_STEP ("adopt.yield.cas");
       token_body reply = { binding != nullptr ? 1u : 0u };
       if (binding != nullptr)
 	{
@@ -1728,6 +1739,7 @@ namespace cubconn
 	    {
 	      return;
 	    }
+	  UNIT_TEST_STEP ("adopt.watch.stored");
 	  for (const auto &pair : m.registry)
 	    {
 	      if (std::strncmp (pair.second.broker_name, ch->broker_name, BROKER_NAME_MAX) == 0
@@ -1742,6 +1754,7 @@ namespace cubconn
 	{
 	  return;		/* no hint: the dispatcher's wait ends at its deadline */
 	}
+      UNIT_TEST_STEP ("adopt.watch.scanned");
       if (idle && group->watch_requested.exchange (false))
 	{
 	  send_idle_hint (*group);
@@ -1984,10 +1997,14 @@ namespace cubconn
 	    }
 
 	  const bool protocol_op = (msg_op) header.op == msg_op::HELLO || (msg_op) header.op == msg_op::HANDOFF
-				   || (msg_op) header.op == msg_op::CANCEL || (msg_op) header.op == msg_op::RESYNC;
+				   || (msg_op) header.op == msg_op::CANCEL || (msg_op) header.op == msg_op::RESYNC
+				   || (msg_op) header.op == msg_op::YIELD_TRY || (msg_op) header.op == msg_op::IDLE_WATCH
+				   || (msg_op) header.op == msg_op::RESET;
+	  const bool control_op = (msg_op) header.op == msg_op::YIELD_TRY || (msg_op) header.op == msg_op::IDLE_WATCH
+				  || (msg_op) header.op == msg_op::RESET;
 	  if (protocol_op)
 	    {
-	      UNIT_TEST_STEP ("adopt.chan.recv");
+	      UNIT_TEST_STEP (control_op ? "adopt.ctl.recv" : "adopt.chan.recv");
 	    }
 
 	  if (ch->remote
@@ -2125,7 +2142,7 @@ namespace cubconn
 	    }
 	  if (protocol_op)
 	    {
-	      UNIT_TEST_STEP ("adopt.chan.handled");
+	      UNIT_TEST_STEP (control_op ? "adopt.ctl.handled" : "adopt.chan.handled");
 	    }
 
 	  if (handoff_fd >= 0)
