@@ -3168,6 +3168,32 @@ perfmon_stat_dump_in_file_snapshot_array_stat (FILE * stream, const UINT64 * sta
     }
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
+/* the per transaction arrays perfmon_expand_tran_stats () replaced; freed by perfmon_finalize () */
+static void **perfmon_Retired_blocks = NULL;
+static int perfmon_Num_retired_blocks = 0;
+
+/*
+ * perfmon_layout_tran_stats () - Point the statistics of each transaction index into one block of values
+ *
+ * tran_stats (out) : n_trans pointers
+ * values (in)      : n_trans * n_stat_values values
+ * n_trans (in)     : number of transaction indices, plus the one perfmon_initialize () adds
+ *
+ * Note: perfmon_initialize () and perfmon_expand_tran_stats () lay out their arrays with this.
+ */
+static void
+perfmon_layout_tran_stats (UINT64 ** tran_stats, UINT64 * values, int n_trans)
+{
+  int idx;
+
+  for (idx = 0; idx < n_trans; idx++)
+    {
+      tran_stats[idx] = values + pstat_Global.n_stat_values * idx;
+    }
+}
+#endif /* SERVER_MODE || SA_MODE */
+
 /*
  * perfmon_initialize () - Computes the metadata values & allocates/initializes global/transaction statistics values.
  *
@@ -3274,10 +3300,7 @@ perfmon_initialize (int num_trans)
     }
   memset (pstat_Global.tran_stats[0], 0, memsize);
 
-  for (idx = 1; idx < pstat_Global.n_trans; idx++)
-    {
-      pstat_Global.tran_stats[idx] = pstat_Global.tran_stats[0] + pstat_Global.n_stat_values * idx;
-    }
+  perfmon_layout_tran_stats (pstat_Global.tran_stats, pstat_Global.tran_stats[0], pstat_Global.n_trans);
 
   memsize = pstat_Global.n_trans * sizeof (bool);
   pstat_Global.is_watching = (bool *) malloc (memsize);
@@ -3296,6 +3319,103 @@ error:
   return ER_OUT_OF_VIRTUAL_MEMORY;
 #else
   pstat_Global.initialized = true;
+  return NO_ERROR;
+#endif /* SERVER_MODE || SA_MODE */
+}
+
+/*
+ * perfmon_expand_tran_stats () - Grow the statistics kept per transaction index
+ *
+ * return	  : NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY.
+ * num_trans (in) : New number of transaction indices.
+ *
+ * Note: perfmon_initialize () sizes the statistics from MAX_NTRAN_INDICES, while logtb_expand_trantable () can grow
+ *       the transaction table past it during recovery. The statistics of the existing indices are kept.
+ *       The arrays are replaced, not grown in place, so a failure leaves the old ones as they were.
+ *       Unlike the lock manager, the expanding thread is not the only user: daemons that run during recovery (the
+ *       double write buffer flush, for one) add to the statistics of their own transaction index. So the new arrays
+ *       are published before the new size, and the old ones are kept until perfmon_finalize (). A daemon that still
+ *       writes to an old array loses that update, which is harmless for statistics.
+ */
+int
+perfmon_expand_tran_stats (int num_trans)
+{
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  int new_n_trans = num_trans + 1;	/* 1 more for easier indexing with tran_index, as in perfmon_initialize () */
+  UINT64 **new_tran_stats = NULL;
+  UINT64 *new_values = NULL;
+  bool *new_is_watching = NULL;
+  void **retired_blocks;
+  size_t memsize;
+
+  if (!pstat_Global.initialized || pstat_Global.tran_stats == NULL || new_n_trans <= pstat_Global.n_trans)
+    {
+      return NO_ERROR;
+    }
+
+  memsize = new_n_trans * sizeof (UINT64 *);
+  new_tran_stats = (UINT64 **) malloc (memsize);
+  if (new_tran_stats == NULL)
+    {
+      goto error;
+    }
+
+  memsize = new_n_trans * PERFMON_VALUES_MEMSIZE;
+  new_values = (UINT64 *) malloc (memsize);
+  if (new_values == NULL)
+    {
+      goto error;
+    }
+  memset (new_values, 0, memsize);
+  memcpy (new_values, pstat_Global.tran_stats[0], pstat_Global.n_trans * PERFMON_VALUES_MEMSIZE);
+
+  memsize = new_n_trans * sizeof (bool);
+  new_is_watching = (bool *) malloc (memsize);
+  if (new_is_watching == NULL)
+    {
+      goto error;
+    }
+  memset (new_is_watching, 0, memsize);
+  memcpy (new_is_watching, pstat_Global.is_watching, pstat_Global.n_trans * sizeof (bool));
+
+  perfmon_layout_tran_stats (new_tran_stats, new_values, new_n_trans);
+
+  /* Keep the old blocks until perfmon_finalize (): a daemon may have read the old pointers and still use them. */
+  memsize = (perfmon_Num_retired_blocks + 3) * sizeof (void *);
+  retired_blocks = (void **) realloc (perfmon_Retired_blocks, memsize);
+  if (retired_blocks == NULL)
+    {
+      goto error;
+    }
+  perfmon_Retired_blocks = retired_blocks;
+  perfmon_Retired_blocks[perfmon_Num_retired_blocks++] = pstat_Global.tran_stats[0];
+  perfmon_Retired_blocks[perfmon_Num_retired_blocks++] = pstat_Global.tran_stats;
+  perfmon_Retired_blocks[perfmon_Num_retired_blocks++] = pstat_Global.is_watching;
+
+  /* the arrays first, then their size: a reader that sees the new size sees the new arrays */
+  pstat_Global.tran_stats = new_tran_stats;
+  pstat_Global.is_watching = new_is_watching;
+  MEMORY_BARRIER ();
+  pstat_Global.n_trans = new_n_trans;
+
+  return NO_ERROR;
+
+error:
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
+  if (new_tran_stats != NULL)
+    {
+      free_and_init (new_tran_stats);
+    }
+  if (new_values != NULL)
+    {
+      free_and_init (new_values);
+    }
+  if (new_is_watching != NULL)
+    {
+      free_and_init (new_is_watching);
+    }
+  return ER_OUT_OF_VIRTUAL_MEMORY;
+#else /* SERVER_MODE || SA_MODE */
   return NO_ERROR;
 #endif /* SERVER_MODE || SA_MODE */
 }
@@ -3325,6 +3445,18 @@ perfmon_finalize (void)
     {
       free_and_init (pstat_Global.global_stats);
     }
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  /* the arrays perfmon_expand_tran_stats () replaced */
+  if (perfmon_Retired_blocks != NULL)
+    {
+      for (int i = 0; i < perfmon_Num_retired_blocks; i++)
+	{
+	  free (perfmon_Retired_blocks[i]);
+	}
+      free_and_init (perfmon_Retired_blocks);
+      perfmon_Num_retired_blocks = 0;
+    }
+#endif /* SERVER_MODE || SA_MODE */
 
 #if defined (SERVER_MODE)
   // reset in case of 'always watching' initialization
