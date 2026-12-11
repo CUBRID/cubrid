@@ -77,6 +77,7 @@ extern int jsp_make_pl_args (PARSER_CONTEXT * parser, PT_NODE * node, int num_pa
 
 extern int jsp_is_existing_stored_procedure (const char *name);
 extern int jsp_is_existing_package (const char *name);
+extern bool jsp_is_lookup_failure (int error);
 
 extern char *jsp_get_owner_name (const char *name, char *buf, int buf_size);
 extern int jsp_get_return_type (const char *name);

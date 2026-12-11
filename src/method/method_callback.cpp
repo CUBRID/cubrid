@@ -1149,6 +1149,12 @@ namespace cubmethod
 	  }
 	else
 	  {
+	    err = er_errid ();
+	    if (jsp_is_lookup_failure (err))
+	      {
+		pr_clear_value (&code);
+		return err;
+	      }
 	    er_clear ();
 	  }
       }
@@ -1748,6 +1754,14 @@ exit:
     if (er_errid () == ER_OBJ_OBJECT_NOT_FOUND)
       {
 	er_clear ();
+      }
+    else if (jsp_is_lookup_failure (er_errid ()))
+      {
+	// not a missing code row: report the error, which the statement fails with
+	int err = er_errid ();
+
+	AU_RESTORE (save);
+	return xs_pack_and_queue (err);
       }
     else if (code_mop == NULL && er_errid () != NO_ERROR)
       {

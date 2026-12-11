@@ -3504,7 +3504,10 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	      *continue_walk = PT_STOP_WALK;
 	      break;
 	    }
-	  er_clear ();
+	  if (!jsp_is_lookup_failure (er_errid ()))
+	    {
+	      er_clear ();
+	    }
 	}
 
       if (sp_mop != NULL)
@@ -3710,7 +3713,10 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		*continue_walk = PT_STOP_WALK;
 		return node;
 	      }
-	    er_clear ();
+	    if (!jsp_is_lookup_failure (er_errid ()))
+	      {
+		er_clear ();
+	      }
 
 	    if (owner_fits)
 	      {
@@ -3754,7 +3760,10 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 
 	    sp_mop = NULL;
 	    (void) jsp_resolve_routine (generic_name, true, &sp_mop);
-	    er_clear ();
+	    if (!jsp_is_lookup_failure (er_errid ()))
+	      {
+		er_clear ();
+	      }
 
 	    if (sp_mop == NULL)
 	      {
@@ -11934,7 +11943,10 @@ pt_routine_name_for_lookup (PARSER_CONTEXT * parser, const char *name, MOP sp_mo
     {
       return name;
     }
-  er_clear ();
+  if (!jsp_is_lookup_failure (er_errid ()))
+    {
+      er_clear ();
+    }
 
   unique_name[0] = '\0';
   jsp_get_unique_name (sp_mop, unique_name, sizeof (unique_name));

@@ -267,10 +267,28 @@ jsp_is_existing_stored_procedure (const char *name)
   return mop != NULL;
 }
 
+/*
+ * jsp_is_lookup_failure - did a routine or package lookup fail, rather than find nothing?
+ *   return: true for a server down, lock timeout, page timeout or interrupt
+ *   error(in): the error the lookup left
+ *
+ * Note: such a lookup does not tell the object is missing, so its error is left to the caller (CBRD-27549).
+ */
+bool
+jsp_is_lookup_failure (int error)
+{
+  return ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
+    || error == ER_INTERRUPTED;
+}
+
 int
 jsp_is_existing_package (const char *name)
 {
   MOP mop = jsp_find_package (name);
+  if (mop == NULL && jsp_is_lookup_failure (er_errid ()))
+    {
+      return false;
+    }
   er_clear ();
   return mop != NULL;
 }
@@ -5288,7 +5306,8 @@ error_exit:
 
 /*
  * jsp_is_function - is the routine a function?
- *   return: true if it is a function, false if it is a procedure or its type cannot be read
+ *   return: true if it is a function, false if it is a procedure or its type cannot be read. The error of a
+ *           read that failed (see jsp_is_lookup_failure ()) is left set.
  *   sp_mop(in): a routine
  */
 static bool
@@ -5303,7 +5322,7 @@ jsp_is_function (MOP sp_mop)
     {
       is_function = (db_get_int (&sp_type_val) == SP_TYPE_FUNCTION);
     }
-  else
+  else if (!jsp_is_lookup_failure (er_errid ()))
     {
       er_clear ();
     }
@@ -5389,6 +5408,12 @@ jsp_resolve_routine (const char *name, bool functions_only, MOP *sp_mop_p)
     {
       bool is_function = jsp_is_function (sp_mop);
       bool is_pkg_function = jsp_is_function (pkg_routine_mop);
+
+      err = er_errid ();
+      if (jsp_is_lookup_failure (err))
+	{
+	  return err;
+	}
 
       if (is_function != is_pkg_function)
 	{
