@@ -1578,7 +1578,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1434 The out-of-row value with head OOS OID %1$d|%2$d|%3$d of the change logged at %4$lld|%5$d cannot be read from the log or the OOS file for CDC or flashback.
 
-1435 Last Error
+1435 Volume %1$d cannot be deleted. Only the last permanent volume, other than volume 0, can be deleted when it has no used sectors.
+
+1436 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

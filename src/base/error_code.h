@@ -1854,7 +1854,9 @@
 
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
 
-#define ER_LAST_ERROR                               -1435
+#define ER_DISK_CANNOT_DELETE_VOLUME                -1435
+
+#define ER_LAST_ERROR                               -1436
 
 /*
  * CAUTION!

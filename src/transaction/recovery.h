@@ -216,7 +216,10 @@ typedef enum
   RVBT_2PC_UNIQUE_STATS = 148,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
   RVSP_2PC_SAVED_SPACES = 149,	/* redo-only, pageless: space saved for undo by a transaction about to prepare (2PC) */
 
-  RV_LAST_LOGID = RVSP_2PC_SAVED_SPACES,
+  RVDK_DELETE_VOLUME = 150,
+  RVDK_UNLINK_VOLUME = 151,	/* undo only: bring the restored link of the previous volume to disk */
+
+  RV_LAST_LOGID = RVDK_UNLINK_VOLUME,
 
   RV_NOT_DEFINED = 999
 } LOG_RCVINDEX;
@@ -316,6 +319,7 @@ extern void rv_check_rvfuns (void);
    || RCV_IS_BTREE_LOGICAL_LOG (idx) \
    || (idx) == RVBT_MVCC_INCREMENTS_UPD \
    || (idx) == RVPGBUF_FLUSH_PAGE \
+   || (idx) == RVDK_UNLINK_VOLUME \
    || (idx) == RVFL_DESTROY \
    || (idx) == RVFL_ALLOC \
    || (idx) == RVFL_DEALLOC \
