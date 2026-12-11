@@ -574,6 +574,7 @@ struct log_tdes
 
 #if defined (SERVER_MODE)
   tx_exec_token exec_token;	/* one request at a time runs the transaction (logtb_exec_begin ()) */
+  tx_exec_token helper_token;	/* one request of the helper connections attached to the transaction at a time */
   // *INDENT-OFF*
   /* its abort is left to the request that ends it: its parallel section's opener or a PL callback's caller */
   std::atomic<bool> abort_deferred;

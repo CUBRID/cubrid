@@ -905,11 +905,8 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
       goto end;
     }
 
-  /* before any error path: return_error_to_client () may abort the transaction.
-   * A request of an attached connection takes no execution token: it runs the SQL of a stored procedure that a
-   * parallel worker of the transaction calls, while the request that opened the parallel section holds the token
-   * and waits for its workers. */
-  if (!net_server_request_runs_alongside (request) && !conn->is_attached ())
+  /* before any error path: return_error_to_client () may abort the transaction */
+  if (!net_server_request_runs_alongside (request))
     {
       logtb_exec_begin (thread_p);
     }

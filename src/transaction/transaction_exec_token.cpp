@@ -114,6 +114,7 @@ logtb_exec_begin (THREAD_ENTRY *thread_p)
 {
 #if defined (SERVER_MODE)
   LOG_TDES *tdes;
+  tx_exec_token *token;
 
   assert (thread_p->exec_token == NULL);
   if (thread_p->tran_index <= LOG_SYSTEM_TRAN_INDEX)
@@ -123,10 +124,15 @@ logtb_exec_begin (THREAD_ENTRY *thread_p)
     }
   tdes = LOG_FIND_TDES (thread_p->tran_index);
   assert (tdes != NULL);
-  tdes->exec_token.own (thread_p);
+  /* The request of a helper connection runs the SQL of a stored procedure for a parallel worker of the transaction.
+   * The request that opened the parallel section keeps the token of the transaction while it waits for its workers,
+   * so the helper requests take turns with a token of their own: the transaction still has one request thread
+   * running beside its parallel workers, as when a stored procedure of the select list runs SQL. */
+  token = (thread_p->conn_entry != NULL && thread_p->conn_entry->is_attached ())? &tdes->helper_token : &tdes->exec_token;
+  token->own (thread_p);
   /* a client sends no request that moves its connection to another index (a 2PC attach) while one of it waits */
-  assert (thread_p->conn_entry == NULL || thread_p->conn_entry->get_tran_index () == thread_p->tran_index);
-  thread_p->exec_token = &tdes->exec_token;
+  assert (thread_p->conn_entry == NULL || thread_p->conn_entry->get_request_tran_index () == thread_p->tran_index);
+  thread_p->exec_token = token;
 #endif /* SERVER_MODE */
 }
 
