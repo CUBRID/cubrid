@@ -2077,6 +2077,22 @@ log_stop_ha_delay_registration ()
 }
 
 /*
+ * log_checkpoint_daemon_destroy () - stop the checkpoint daemon
+ *
+ * note: a checkpoint fixes data pages, and a page fix that finds no free buffer wakes the page flush daemon, so the
+ *       checkpoint daemon must stop before pgbuf_daemons_destroy deletes that daemon. ending a system operation may
+ *       wake the checkpoint daemon, so call this after the parallel query workers stop. the remaining log daemons
+ *       stop in log_final; log_final flushes all pages itself.
+ */
+void
+log_checkpoint_daemon_destroy ()
+{
+#if defined (SERVER_MODE)
+  cubthread::get_manager ()->destroy_daemon (log_Checkpoint_daemon);
+#endif // SERVER_MODE
+}
+
+/*
  * log_restart_emergency - Emergency restart of log manager
  *
  * return: nothing
@@ -10959,6 +10975,19 @@ log_wakeup_log_flush_daemon ()
 }
 
 /*
+ * log_is_checkpoint_daemon_available () - check if checkpoint daemon is available
+ */
+bool
+log_is_checkpoint_daemon_available ()
+{
+#if defined (SERVER_MODE)
+  return log_Checkpoint_daemon != NULL;
+#else
+  return false;
+#endif
+}
+
+/*
  * log_is_log_flush_daemon_available () - check if log flush daemon is available
  */
 bool
@@ -11347,11 +11376,13 @@ log_daemons_init ()
 static void
 log_daemons_destroy ()
 {
-  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
+  /* a daemon is destroyed only after every daemon that wakes it: the checkpoint and the log flush daemon both may
+   * archive the active log, which wakes the remove log archive daemon */
   cubthread::get_manager ()->destroy_daemon (log_Checkpoint_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Check_ha_delay_info_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Clock_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Flush_daemon);
+  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
 }
 #endif /* SERVER_MODE */
 // *INDENT-ON*

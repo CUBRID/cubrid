@@ -2859,11 +2859,16 @@ error:
 #endif
   pl_server_destroy ();
   cdc_daemons_destroy ();
+  parallel_query::worker_manager_global::get_manager ().destroy ();
+  /* the ha delay check daemon, which reads the catalog heap, or a checkpoint that fixes a page while no buffer is free
+   * wakes the page flush daemon; stop them before pgbuf_daemons_destroy deletes that daemon. this thread flushes by
+   * itself once the daemon is gone. */
+  log_stop_ha_delay_registration ();
+  log_checkpoint_daemon_destroy ();
 
   BO_DISABLE_FLUSH_DAEMONS ();
   pgbuf_daemons_destroy ();
   dwb_daemons_destroy ();
-  parallel_query::worker_manager_global::get_manager ().destroy ();
 #endif
 
   log_final (thread_p);
@@ -3211,12 +3216,14 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 #ifdef CCI_XA
   dblink_2pc_daemon_stop ();
 #endif /* CCI_XA */
-  /* a CDC producer that fixes a page while no buffer is free wakes the page flush daemon; stop it before
-   * pgbuf_daemons_destroy deletes that daemon */
+  /* a CDC producer or a checkpoint that fixes a page while no buffer is free wakes the page flush daemon; stop them
+   * before pgbuf_daemons_destroy deletes that daemon. this thread flushes by itself once the daemon is gone. the log
+   * flush daemon, which the page flush daemon wakes, stops later in log_final. */
   cdc_daemons_destroy ();
-  pgbuf_daemons_destroy ();
   pl_server_destroy ();
   parallel_query::worker_manager_global::get_manager ().destroy ();
+  log_checkpoint_daemon_destroy ();
+  pgbuf_daemons_destroy ();
 #endif
 
 #if defined (SA_MODE)
