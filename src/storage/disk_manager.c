@@ -2966,9 +2966,9 @@ disk_delete_volume_finish (THREAD_ENTRY * thread_p, VOLID volid, const char *vol
 	  target_fullname = mounted_fullname;
 	}
 
-      /* drop the pages before the cache entry, so that nothing finds a page of a volume the cache no longer knows */
-      (void) pgbuf_invalidate_all (thread_p, volid);
+      /* disk_cache_remove_volume fixes the volume header page again, so drop the pages after it */
       disk_cache_remove_volume (thread_p, volid);
+      (void) pgbuf_invalidate_all (thread_p, volid);
     }
 
   /* dismounts the volume if it is mounted */
