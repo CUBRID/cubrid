@@ -94,7 +94,7 @@ static void print_er_msg ();
 
 static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (std::string & file_name, int &num_files, int &error_code);
 static void ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num);
-static int ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args);
+static int ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args, bool * trigger_skipped);
 static void ldr_print_error_msg (int line, int base_line, const char *file_name);
 
 /*
@@ -544,6 +544,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   char *passwd;
   int status = 0;
+  bool trigger_skipped = false;	/* a schema file has a trigger that was not created */
 #if defined (SA_MODE)
   /* to avoid compiler warning (clobbered by longjump) */
   volatile bool interrupted = false;
@@ -786,7 +787,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
 	  if (schema_file_list[i]->schema_fp != NULL)
 	    {
-	      status = ldr_load_schema_file (schema_file_list[i]->schema_fp, start_line, args);
+	      status = ldr_load_schema_file (schema_file_list[i]->schema_fp, start_line, args, &trigger_skipped);
 
 	      if (status != 0)
 		{
@@ -803,7 +804,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
     {
       print_log_msg (1, "\nStart schema loading.\n");
 
-      status = ldr_load_schema_file (schema_file, schema_file_start_line, args);
+      status = ldr_load_schema_file (schema_file, schema_file_start_line, args, &trigger_skipped);
 
       if (status != 0)
 	{
@@ -914,6 +915,12 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
       logddl_set_err_code (error);
       logddl_write_end ();
+    }
+
+  if (trigger_skipped)
+    {
+      /* the stages after the schema overwrite the status */
+      status = 3;
     }
 
   print_log_msg ((int) args.verbose, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CLOSING));
@@ -1860,11 +1867,12 @@ ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num)
 }
 
 static int
-ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args)
+ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args, bool * trigger_skipped)
 {
   const char *msg_format = NULL;
   int status = 0;
   int au_save = 0;
+  int skipped_trigger_cnt = 0;
 
   logddl_set_loaddb_file_type (LOADDB_FILE_TYPE_SCHEMA);
   logddl_set_load_filename (args.schema_file.c_str ());
@@ -1878,7 +1886,9 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
       AU_SAVE_AND_DISABLE (au_save);
     }
 
-  if (ldr_exec_query_from_file (args.schema_file.c_str (), schema_fp, &schema_file_start_line, &args, NULL) != NO_ERROR)
+  /* a trigger file can be loaded as a schema file as well: its triggers are skipped the same way */
+  if (ldr_exec_query_from_file (args.schema_file.c_str (), schema_fp, &schema_file_start_line, &args,
+				&skipped_trigger_cnt) != NO_ERROR)
     {
       print_log_msg (1, "\nError occurred during schema loading." "\nAborting current transaction...");
       msg_format = "Error occurred during schema loading." "Aborting current transaction...\n";
@@ -1900,6 +1910,12 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
     }
 
   print_log_msg (1, "Schema loading from %s finished.\n", args.schema_file.c_str ());
+  if (skipped_trigger_cnt > 0)
+    {
+      print_log_msg (1, "%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
+      util_log_write_errstr ("%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
+      *trigger_skipped = true;
+    }
 
   /* update catalog statistics */
   AU_SAVE_AND_DISABLE (au_save);
