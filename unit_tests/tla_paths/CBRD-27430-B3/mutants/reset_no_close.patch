@@ -1,0 +1,26 @@
+diff --git a/src/broker/cas_dispatch.c b/src/broker/cas_dispatch.c
+index f82dd1d1d0..3fd70454a3 100644
+--- a/src/broker/cas_dispatch.c
++++ b/src/broker/cas_dispatch.c
+@@ -1015,7 +1015,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
+     }
+ 
+ 
+-  if (as_info->reset_flag
++  if (false && as_info->reset_flag
+       &&
+       ((as_info->con_status != CON_STATUS_IN_TRAN && as_info->num_holdable_results < 1
+ 	&& as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !stream_from_is_open ()
+diff --git a/src/broker/cas_function.c b/src/broker/cas_function.c
+index 50f6858578..3d108e6262 100644
+--- a/src/broker/cas_function.c
++++ b/src/broker/cas_function.c
+@@ -199,7 +199,7 @@ fn_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_I
+     {
+       return FN_CLOSE_CONN;
+     }
+-  else if (restart_is_needed () || as_info->reset_flag == TRUE)
++  else if (restart_is_needed ())
+     {
+       db_set_keep_session (true);
+       return FN_KEEP_SESS;

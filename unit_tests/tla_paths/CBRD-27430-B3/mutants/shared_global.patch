@@ -1,0 +1,13 @@
+diff --git a/src/compat/db.h b/src/compat/db.h
+index 0bb8f3d9cd..7193fa91f8 100644
+--- a/src/compat/db.h
++++ b/src/compat/db.h
+@@ -109,7 +109,7 @@ extern CUB_THREAD_LOCAL int db_Disable_modifications;
+  * progress).  A session of the folded server has its own, as a CAS process had; db_Disable_modifications there
+  * is the server's (logtb_disable_update), which the transaction's gate is seeded from. */
+ #if defined (SERVER_MODE)
+-#define db_Client_disable_modifications (csc_db ()->disable_modifications)
++#define db_Client_disable_modifications db_Disable_modifications
+ #else
+ #define db_Client_disable_modifications db_Disable_modifications
+ #endif

@@ -2311,6 +2311,14 @@ namespace
 	, m_mutant (unquote (p.constant ("Mutant")))
       {
 	load_trace_classes ();
+	// KEEP_CONNECTION=AUTO for a path whose session yields and is taken up again
+	for (const model_path::step &st : p.steps)
+	  {
+	    if ((st.action == "Leave" || st.action == "LeaveP") && st.state.at ("kept").find ("TRUE") != std::string::npos)
+	      {
+		m_auto = true;
+	      }
+	  }
 	for (const char *name : { "hb", "dp" })
 	  {
 	    m_actor[name].reset (new model_path::actor (name));
@@ -2463,6 +2471,7 @@ namespace
 	std::string name;
 	int client = -1, port = 0;
 	std::string answer;		// the last connection's: "session", "retry", "dbms", "closed"
+	std::string blob;		// the session the connect reply gave the driver: server key | session id | secret
       };
       static constexpr std::chrono::milliseconds BLOCKS { 300 };
 
@@ -2526,7 +2535,8 @@ namespace
 	      }
 	  }
 	// a write the entry point refused changes nothing: the session in a transaction (Write needs one), when only one is
-	if (step.action == "Write" || step.action == "MBegin" || step.action == "MEnd")
+	const std::string act = step.action.back () == 'P' ? step.action.substr (0, step.action.size () - 1) : step.action;
+	if (act == "Write" || act == "MBegin" || act == "MEnd")
 	  {
 	    // ... and of two, the one whose entry point refuses (its counter is up)
 	    int found = 0, gated = 0;
@@ -2633,7 +2643,7 @@ namespace
 
       // a driver of the client type the model gives the session connects; the broker (the test) hands it over with
       // its ACCESS_MODE and REPLICA_ONLY, as brd_dispatch_job does
-      bool connect (int k, const std::string &type, std::string &why)
+      bool connect (int k, const std::string &type, bool resume, std::string &why)
       {
 	session &v = m_sess[k];
 	int server_end = -1;
@@ -2667,6 +2677,12 @@ namespace
 	memcpy (body.db_info, database (), strlen (database ()));
 	memcpy (body.db_info + 32, "dba", 3);
 	memcpy (body.db_info + 64, "r705pw", 6);
+	body.keep_con_auto = m_auto ? 1 : 0;
+	if (resume && v.blob.size () == DRIVER_SESSION_SIZE)
+	  {
+	    // the driver presents the session it was given (SRV_CON_DBSESS_ID after the URL)
+	    memcpy (body.db_info + 32 * 3 + SRV_CON_URL_SIZE, v.blob.data (), DRIVER_SESSION_SIZE);
+	  }
 	// the defaults of a broker's conf (config_snapshot)
 	body.config.seq = (std::uint64_t) ++m_job_id;
 	body.config.session_timeout = 300;
@@ -2880,7 +2896,9 @@ namespace
       bool take (std::size_t i, std::string &why)
       {
 	const model_path::step &step = m_path.steps[i];
-	const std::string &action = step.action;
+	// HaGatePaths names its steps that keep the out-of-transaction flag RegisterP, End2P, LeaveP
+	const std::string action = step.action.back () == 'P' && step.action != "MBegin"
+				   ? step.action.substr (0, step.action.size () - 1) : step.action;
 	const std::map<std::string, std::string> &from = m_path.steps[i - 1].state, &to = step.state;
 
 	if (action == "Demote1")
@@ -2952,7 +2970,7 @@ namespace
 		d = h == "standby" && at (next, "ph", k) == "off" && !other;
 	      }
 	    d ? css_set_ha_repl_delayed () : css_unset_ha_repl_delayed ();
-	    return connect (k, ty, why);
+	    return connect (k, ty, at (from, "kept", k) == "TRUE", why);
 	  }
 	if (action == "Admit")
 	  {
@@ -2985,6 +3003,12 @@ namespace
 		v.answer = body.size () >= 12 && be (body, 4) < 0
 			   ? (be (body, 4) == CAS_ERROR_INDICATOR && be (body, 8) == CAS_ER_FREE_SERVER ? "retry" : "dbms")
 			   : "session";
+		// the connect reply: CAS info, token, broker info, slot, then the session for the driver
+		const std::size_t at_blob = CAS_INFO_SIZE + CAS_PID_SIZE + cubconn::adoption::DRIVER_BROKER_INFO_SIZE + CAS_PID_SIZE;
+		if (v.answer == "session" && body.size () >= at_blob + DRIVER_SESSION_SIZE)
+		  {
+		    v.blob = body.substr (at_blob, DRIVER_SESSION_SIZE);
+		  }
 	      }
 	    const std::string want = at (to, "ph", k) == "idle" ? "session" : at (to, "ref", k);
 	    return v.answer == want || (why = " the registration ended as " + v.answer + ", " + want + " in the model", false);
@@ -3025,7 +3049,9 @@ namespace
 	    // reset_on_commit, is the delay; a reset, or a reset the mutant missed (missed turns TRUE), says it was set
 	    const bool r = at (to, "rst", k) == "TRUE";
 	    const std::string ty = at (from, "ty", k);
-	    const bool missed = from.at ("missed") == "FALSE" && to.at ("missed") == "TRUE";
+	    // missed stands for the delay only where the model reads no table at all (no_reset): under no_roc a reset
+	    // it missed is the one reset_on_commit would have given
+	    const bool missed = m_mutant == "no_reset" && from.at ("missed") == "FALSE" && to.at ("missed") == "TRUE";
 	    const bool d = from.at ("ha") == "standby" && ty != "RW" && !(ty != "SO" && at (from, "roc", k) == "TRUE")
 			   && (r || missed);
 	    d ? css_set_ha_repl_delayed () : css_unset_ha_repl_delayed ();
@@ -3051,8 +3077,36 @@ namespace
 	  {
 	    if (at (to, "kept", k) == "TRUE")
 	      {
-		why = " a yield that keeps the session is not driven";
-		return false;
+		// the broker needs a slot: an idle AUTO session yields and keeps its context for its driver's next
+		// connection (YIELD_TRY), its loop ends, and the driver's connection goes
+		// (a session just logged in is idle once it waits for its first request)
+		bool yielded = false;
+		for (int tries = 0; tries < 50 && !yielded; tries++)
+		  {
+		    std::string reply;
+		    if (!send_frame (m_channel, cubconn::adoption::msg_op::YIELD_TRY, nullptr, 0)
+			|| !channel_reply (cubconn::adoption::msg_op::YIELD_TRY_REPLY, reply) || reply.size () < 4)
+		      {
+			break;
+		      }
+		    yielded = *(const std::uint32_t *) reply.data () != 0;
+		    if (!yielded)
+		      {
+			usleep (20 * 1000);
+		      }
+		  }
+		if (!yielded)
+		  {
+		    why = " no idle session yielded";
+		    return false;
+		  }
+		if (!at_site (v.name, "drv.sess.loop_done", sched ().site_of (v.name), why))
+		  {
+		    return false;
+		  }
+		(void) sched ().advance (v.name, BLOCKS);
+		shut (v.client);
+		return true;
 	      }
 	    if (at (from, "ph", k) != "end")
 	      {
@@ -3145,7 +3199,7 @@ namespace
       std::map<std::string, THREAD_ENTRY *> m_entries;
       bool m_ok = false;
       int m_listen = -1, m_port = 0, m_job_id = 0, m_ddl = 0, m_channel = -1;
-      bool m_replica = false, m_read_only = false;
+      bool m_replica = false, m_read_only = false, m_auto = false;
       std::map<int, std::string> m_trace_class;
   };
 }

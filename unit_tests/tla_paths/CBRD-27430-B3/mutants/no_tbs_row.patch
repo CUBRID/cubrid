@@ -1,0 +1,13 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+index 435d88d57a..4880061216 100644
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -262,7 +262,7 @@ namespace cubconn
+ 	    }
+ 	  break;
+ 	case HA_SERVER_STATE_TO_BE_STANDBY:
+-	  if (BOOT_NORMAL_CLIENT_TYPE (client_type))
++	  if (false && BOOT_NORMAL_CLIENT_TYPE (client_type))
+ 	    {
+ 	      return "the server is changing to standby mode";
+ 	    }

@@ -1,0 +1,13 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+index 435d88d57a..654580a5dc 100644
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -862,7 +862,7 @@ namespace cubconn
+ 	  const char *const message = er_msg () != NULL ? er_msg () : "";
+ 	  char msg_buf[LINE_MAX];
+ 
+-	  if (err == ERR_CSS_ERROR_FROM_SERVER)
++	  if (false && err == ERR_CSS_ERROR_FROM_SERVER)
+ 	    {
+ 	      /* the server went to to-be-standby after the admission check and refused the registration
+ 	       * (css_check_ha_server_state_for_client): a CCI driver goes to its next altHost on this, on a DBMS

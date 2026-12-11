@@ -1,0 +1,16 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 3d94bde4bc..9ee15a3e1b 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -391,8 +391,9 @@ modification_is_refused (THREAD_ENTRY * thread_p)
+ {
+   int error;
+ 
+-  CHECK_MODIFICATION_NO_RETURN (thread_p, error);
+-  return error != NO_ERROR;
++  (void) thread_p;
++  (void) error;
++  return false;
+ }
+ 
+ #define RETURN_IF_MODIFICATION_REFUSED(thread_p, ret) \
