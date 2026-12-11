@@ -4347,9 +4347,10 @@ la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * a
 
   assert (OR_OOS_IS_LOB_KIND (kind));
 
-  /* an empty internal LOB has no chain (its stub is a NULL OID with length 0), so nothing was cached for it */
+  /* an empty internal LOB has no bytes, so nothing was cached for it: its stub has length 0 and a NULL OID, or the
+   * OID of a header-only chunk (internal_lob_reverse_insert_end), which la_apply_oos_insert_log () does not cache */
   entry = NULL;
-  if (!OID_ISNULL (head_oid) || length != 0)
+  if (length != 0)
     {
       entry = la_lookup_oos_value (head_oid);
       if (entry == NULL)
