@@ -898,6 +898,13 @@ restart_is_needed (void)
 #else /* WINDOWS */
   int max_process_size;
 
+  if (as_info->psize <= 0)
+    {
+      /* the broker's psize check records -1 for a slot without a pid. The broker records this CAS's pid only after
+       * it has seen the CAS ready, so a check in between overwrites the size this CAS recorded at start. */
+      as_info->psize = getsize (getpid ());
+    }
+
   max_process_size = cas_max_process_size ();
 
   if (as_info->psize > max_process_size)
