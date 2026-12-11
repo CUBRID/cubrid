@@ -3060,8 +3060,10 @@ namespace
 	      {
 		return false;
 	      }
-	    const std::string site = sched ().site_of (v.name, r ? std::chrono::milliseconds (5000) : BLOCKS);
-	    if (r)
+	    // under reset_no_close the model's RESET leaves the request loop running
+	    const bool closes = r && m_mutant != "reset_no_close";
+	    const std::string site = sched ().site_of (v.name, closes ? std::chrono::milliseconds (5000) : BLOCKS);
+	    if (closes)
 	      {
 		// the reset ends the session's request loop: it waits there for Leave
 		return at_site (v.name, "drv.sess.loop_done", site, why);

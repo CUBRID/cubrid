@@ -1,3 +1,16 @@
+diff --git a/src/broker/cas_conn_helpers.c b/src/broker/cas_conn_helpers.c
+index e239740d95..2512de9f51 100644
+--- a/src/broker/cas_conn_helpers.c
++++ b/src/broker/cas_conn_helpers.c
+@@ -177,7 +177,7 @@ net_read_header_keep_con_on (SOCKET clt_sock_fd, MSG_HEADER * client_msg_header)
+ 	  /* if out-of-transaction state, check whether restart is needed */
+ 	  if (as_info->con_status == CON_STATUS_OUT_TRAN && is_net_timed_out ())
+ 	    {
+-	      if (as_info->reset_flag == TRUE)
++	      if (false && as_info->reset_flag == TRUE)
+ 		{
+ 		  ret_value = -1;
+ 		  break;
 diff --git a/src/broker/cas_dispatch.c b/src/broker/cas_dispatch.c
 index f82dd1d1d0..3fd70454a3 100644
 --- a/src/broker/cas_dispatch.c
