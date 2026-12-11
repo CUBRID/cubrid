@@ -158,7 +158,7 @@ namespace cubpl
 
       /* One predicate, enforced at both ends: the server refuses the callback, and the PL server
        * is told up front so it refuses jdbc:default:connection before a Connection object is
-       * created (that object is cached per session, so concurrent px workers would share one). */
+       * created. */
       bool is_server_side_sql_forbidden () const
       {
 	/* the parallel checkers keep an SP not declared PARALLEL_ENABLE out of px workers. One that

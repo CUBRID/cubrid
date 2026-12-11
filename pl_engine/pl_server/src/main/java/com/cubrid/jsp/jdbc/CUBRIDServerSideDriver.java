@@ -94,11 +94,11 @@ public class CUBRIDServerSideDriver implements Driver {
 
         if (ExecuteThread.isServerSideSqlForbiddenOnCurrentThread()) {
             /*
-             * A PARALLEL_ENABLE stored procedure must not open the server-side default
-             * connection: that Connection is cached on the session's Context, so concurrent
-             * workers would share one object and corrupt its state. Refuse here, before the
-             * object exists. An external connection (jdbc:cubrid://...) is a separate session
-             * and is not affected - this driver only accepts jdbc:default:connection.
+             * A stored procedure whose invocation has no client to answer its callbacks (a
+             * PARALLEL_ENABLE one, or one in a px worker without a helper connection) must not
+             * open the server-side default connection. Refuse here, before the object exists.
+             * An external connection (jdbc:cubrid://...) is a separate session and is not
+             * affected - this driver only accepts jdbc:default:connection.
              */
             throw new SQLException(ExecuteThread.SERVER_SIDE_SQL_REFUSED_MSG);
         }
