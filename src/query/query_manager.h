@@ -138,6 +138,9 @@ struct qmgr_query_entry
   QUERY_FLAG query_flag;
   bool is_holdable;		/* true if this query should be available */
   bool includes_tde_class;	/* true if this query include some tde class. It is from xasl node */
+  bool is_write_stmt;		/* the statement writes a class and is not a SELECT ... FOR UPDATE, by the header of
+				 * its XASL stream: the test the rules for a stored procedure inside a statement use
+				 * (sp_push_xasl_frame ()) */
   unsigned int alloc_no;	/* incremented on every retrieval from the free list (qmgr_allocate_query_entry()) */
 };
 

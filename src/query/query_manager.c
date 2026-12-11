@@ -382,6 +382,7 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   query_p->query_flag = 0;
   query_p->is_holdable = false;
   query_p->includes_tde_class = false;
+  query_p->is_write_stmt = false;
 
 #if defined (NDEBUG)
   /* just a safe guard for a release build. I don't expect it will be hit. */
@@ -1564,6 +1565,9 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
   /* initialize query entry */
   XASL_ID_COPY (&query_p->xasl_id, xasl_id_p);
   query_p->xasl_ent = xasl_cache_entry_p;
+  /* unknown without the stream: taken as one that writes */
+  query_p->is_write_stmt = (xasl_cache_entry_p->stream.buffer == NULL
+			    || xasl_stream_is_write_stmt (xasl_cache_entry_p->stream.buffer));
   if (cached_result)
     {
       query_p->list_ent = list_cache_entry_p;	/* for qfile_end_use_of_list_cache_entry() */
@@ -2027,6 +2031,7 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
 
   assert (!(*flag_p & RESULT_HOLDABLE));
   query_p->is_holdable = false;
+  query_p->is_write_stmt = xasl_stream_is_write_stmt (xasl_stream);
 
   /* add query entry to the query table */
   qmgr_add_query_entry (thread_p, query_p, tran_index);

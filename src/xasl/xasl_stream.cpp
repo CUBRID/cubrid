@@ -562,6 +562,38 @@ xasl_stream_get_stmt_flags (char *xasl_stream)
 }
 
 /*
+ * xasl_stream_is_write_stmt () - whether an XASL stream header says the statement writes a class and is not a
+ *                                SELECT ... FOR UPDATE: what xasl_stream_get_stmt_info () gives, read with no
+ *                                allocation
+ *   return: true for a statement that writes
+ *   xasl_stream(in): the XASL stream
+ */
+bool
+xasl_stream_is_write_stmt (char *xasl_stream)
+{
+  char *ptr;
+  int n_oid_list, n_write_oid_list, stmt_flags, lock, i;
+  bool has_write_class = false;
+
+  ptr = xasl_stream_unpack_class_oid_count (xasl_stream, n_oid_list);
+  ptr += n_oid_list * OR_OID_SIZE;
+  for (i = 0; i < n_oid_list; i++)
+    {
+      ptr = or_unpack_int (ptr, &lock);
+      if (lock == IX_LOCK)
+	{
+	  has_write_class = true;
+	}
+    }
+  ptr += n_oid_list * OR_INT_SIZE;	/* tcard_list */
+
+  ptr = or_unpack_int (ptr, &stmt_flags);
+  (void) or_unpack_int (ptr, &n_write_oid_list);
+
+  return (has_write_class || n_write_oid_list > 0) && (stmt_flags & XASL_STMT_FOR_UPDATE) == 0;
+}
+
+/*
  * xasl_stream_get_stmt_info () - the classes an XASL stream header (xts_map_xasl_to_stream ()) says the statement
  *                                reads and writes, and its stmt_flags
  *   xasl_stream(in): the XASL stream
