@@ -91,6 +91,7 @@ namespace cubpl
     , m_stack_idx {-1}
     , m_interrupt_id (NO_ERROR)
     , m_id (id)
+    , m_channels_reserved (0)
   {
     m_exec_stack.reserve (METHOD_MAX_RECURSION_DEPTH + 1);
   }
@@ -122,16 +123,7 @@ namespace cubpl
 
     if (thread_p->m_px_orig_thread_entry != nullptr && thread_p->m_px_orig_thread_entry != thread_p)
       {
-	execution_stack *px_stack = create_px_stack (thread_p);
-
-#if defined (SERVER_MODE)
-	if (px_stack != nullptr)
-	  {
-	    /* out of m_mutex_stack: it may wait for the stack that has the channel, which takes the mutex */
-	    px_stack->claim_channel ();
-	  }
-#endif
-	return px_stack;
+	return create_px_stack (thread_p);
       }
 
     std::lock_guard<std::mutex> lock (m_mutex_stack);
@@ -490,6 +482,45 @@ namespace cubpl
       }
 
     return nullptr;
+  }
+
+  /*
+   * session::reserve_callback_channels () - set channels aside for the workers of a parallel scan, one for each
+   *   return: how many, up to count; 0, with none set aside, if fewer than min_count are left
+   *
+   * Note: a worker takes and gives back a channel for each call of a stored procedure
+   *   (claim_callback_channel ()); this counts them, so that the scans of the session together have no more
+   *   workers that need one than the session has channels.
+   */
+  int
+  session::reserve_callback_channels (int count, int min_count)
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_channel);
+    int open = 0;
+
+    for (callback_channel *channel : m_channels)
+      {
+	if (channel->conn->status == CONN_OPEN)
+	  {
+	    open++;
+	  }
+      }
+    count = std::min (count, open - m_channels_reserved);
+    if (count < min_count)
+      {
+	return 0;
+      }
+    m_channels_reserved += count;
+    return count;
+  }
+
+  void
+  session::unreserve_callback_channels (int count)
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_channel);
+
+    assert (count <= m_channels_reserved);
+    m_channels_reserved -= count;
   }
 
   void

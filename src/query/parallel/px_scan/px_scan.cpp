@@ -41,6 +41,8 @@
 #include "file_manager.h"			/* file_get_num_user_pages */
 #include "system_parameter.h"			/* prm_get_integer_value */
 #include "thread_manager.hpp"			/* cubthread::system_core_count */
+#include "pl_session.hpp"			/* helper connections for the workers */
+#include "query_manager.h"			/* QMGR_QUERY_ENTRY::is_write_stmt */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -367,6 +369,28 @@ extern "C"
       }
   }
 
+  /*
+   * may_take_helper_connections () - whether the scan that thread_p opens may give its workers helper connections,
+   *   for the stored procedures not declared PARALLEL_ENABLE that they call
+   *
+   * Note: a helper connection of the session answers the callbacks of such a procedure and runs its SQL in the
+   *   transaction of the query. Not for a scan a parallel worker opens: parallel execution stays one level deep
+   *   below the thread that runs the request. Not for a statement that writes: its stored procedures may write
+   *   too (CBRD-27579, rule 3), and then several would at once.
+   */
+  static bool
+  may_take_helper_connections (THREAD_ENTRY *thread_p, QUERY_ID query_id)
+  {
+    QMGR_QUERY_ENTRY *query_p;
+
+    if (thread_is_px_worker (thread_p))
+      {
+	return false;
+      }
+    query_p = qmgr_get_query_entry (thread_p, query_id, NULL_TRAN_INDEX);
+    return query_p != NULL && !query_p->is_write_stmt;
+  }
+
   int
   scan_open_parallel_heap_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id, bool mvcc_select_lock_needed,
 				SCAN_OPERATION_TYPE scan_op_type, int fixed_scan, int grouped_scan, VAL_DESCR *vd,
@@ -376,6 +400,9 @@ extern "C"
     parallel_query::worker_manager *worker_manager_p = nullptr;
     int num_parallel_threads;
     int error = NO_ERROR;
+    const bool needs_helper = ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER);
+    cubpl::session *helper_session = nullptr;
+    int helper_channels = 0;
 
     assert (thread_p != nullptr);
     assert (scan_id != nullptr);
@@ -463,7 +490,35 @@ extern "C"
 	return NO_ERROR;
       }
 
+    if (needs_helper)
+      {
+	/* the workers call a stored procedure not declared PARALLEL_ENABLE: one helper connection for each, or the
+	 * scan runs serially as it did before helper connections */
+	if (may_take_helper_connections (thread_p, query_id))
+	  {
+	    helper_session = cubpl::get_session ();
+	  }
+	if (helper_session != nullptr)
+	  {
+	    helper_channels = helper_session->reserve_callback_channels (num_parallel_threads, 2);
+	  }
+	if (helper_channels == 0)
+	  {
+	    assert (scan_id->type == S_HEAP_SCAN);
+	    return NO_ERROR;
+	  }
+	num_parallel_threads = helper_channels;
+      }
+
     worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
+    if (worker_manager_p != nullptr && helper_channels > 0)
+      {
+	worker_manager_p->hold_callback_channels (helper_session, helper_channels);
+      }
+    else if (helper_channels > 0)
+      {
+	helper_session->unreserve_callback_channels (helper_channels);
+      }
     if (worker_manager_p == nullptr)
       {
 	/* try single-thread heap scan */
@@ -907,8 +962,9 @@ extern "C"
 	return NO_ERROR;
       }
 
-    /* NO_PARALLEL_SCAN hint blocks parallel list scan */
-    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
+    /* NO_PARALLEL_SCAN hint blocks parallel list scan; helper connections are taken for a heap scan only */
+    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
+	|| ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER))
       {
 	return NO_ERROR;
       }
@@ -1387,7 +1443,9 @@ extern "C"
 	return NO_ERROR;
       }
 
-    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
+    /* helper connections are taken for a heap scan only */
+    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
+	|| ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER))
       {
 	return NO_ERROR;
       }
