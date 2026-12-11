@@ -511,7 +511,7 @@ namespace parallel_index_scan
   }
 
   SCAN_CODE
-  leaf_slot_walker::lookup_heap_row (THREAD_ENTRY *thread_p, OID *oid)
+  leaf_slot_walker::lookup_heap_row (THREAD_ENTRY *thread_p, OID *oid, RECDES *copy_recdes)
   {
     INDX_SCAN_ID *isidp = &m_scan_id->s.isid;
     RECDES heap_recdes = RECDES_INITIALIZER;
@@ -520,8 +520,12 @@ namespace parallel_index_scan
 	heap_recdes.data = nullptr;
       }
 
-    SCAN_CODE sp_scan = heap_get_visible_version (thread_p, oid, nullptr, &heap_recdes, &isidp->scan_cache,
-			m_scan_id->fixed, NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+    SCAN_CODE sp_scan = copy_recdes != nullptr
+			? heap_scan_get_visible_version (thread_p, oid, &isidp->scan_cache.node.class_oid, &heap_recdes,
+			    copy_recdes, &isidp->scan_cache, m_scan_id->fixed, NULL_CHN,
+			    HEAP_RECDES_DONT_CONSUME_RAW_BYTES, true)
+			: heap_get_visible_version (thread_p, oid, nullptr, &heap_recdes, &isidp->scan_cache,
+			    m_scan_id->fixed, NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
     if (sp_scan == S_SNAPSHOT_NOT_SATISFIED || sp_scan == S_DOESNT_EXIST)
       {
 	return S_END;  /* skip this OID */
@@ -603,11 +607,16 @@ namespace parallel_index_scan
   }
 
   SCAN_CODE
-  leaf_slot_walker::process_bitmap_row (THREAD_ENTRY *thread_p, OID *oid)
+  leaf_slot_walker::process_bitmap_row (THREAD_ENTRY *thread_p, OID *oid, RECDES *copy_recdes)
   {
     HEAP_SCANCACHE *scan_cache = &m_scan_id->s.isid.scan_cache;
     const auto keep_page_save = scan_cache->cache_last_fix_page;
     SCAN_CODE scan;
+
+    if (copy_recdes != nullptr)
+      {
+	return lookup_heap_row (thread_p, oid, copy_recdes);
+      }
 
     /* the lookup takes the page fix_bitmap_page holds from the scan cache and hands it back */
     scan_cache->cache_last_fix_page = true;

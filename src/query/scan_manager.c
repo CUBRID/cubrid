@@ -219,8 +219,8 @@ static void scan_index_bitmap_free (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isid
 static SCAN_CODE scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO * data_filter,
 					 TRAN_ISOLATION isolation);
 STATIC_INLINE SCAN_CODE scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_ID * isidp,
-						     FILTER_INFO * data_filter, TRAN_ISOLATION isolation)
-  __attribute__ ((ALWAYS_INLINE));
+						     FILTER_INFO * data_filter, TRAN_ISOLATION isolation,
+						     RECDES * copy_recdes) __attribute__ ((ALWAYS_INLINE));
 static SCAN_CODE scan_next_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_next_showstmt_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_next_set_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
@@ -7379,7 +7379,7 @@ scan_next_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      scan_id->scan_stats.read_ahead_pages += scan_index_read_ahead (thread_p, isidp, false);
 	    }
 
-	  lookup_status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, &data_filter, isolation);
+	  lookup_status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, &data_filter, isolation, NULL);
 
 	  if (thread_is_on_trace (thread_p))
 	    {
@@ -8240,6 +8240,42 @@ scan_fix_bitmap_heap_page (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache,
   return NO_ERROR;
 }
 
+/*
+ * scan_bitmap_copy_home () - the row of a slot as the copy of its heap page holds it, when the snapshot sees it there
+ *   return: recdes, or NULL when the row must be looked up on the page
+ *   copy(in): the copy of the page
+ *   slotid(in):
+ *   scan_cache(in): the scan's cache (its snapshot)
+ *   recdes(out): peeked from the copy
+ *
+ * Note: A heap step that keeps no page between its rows copies a page once on entering it and reads from the copy
+ *	 the REC_HOME rows the snapshot sees, as the cached heap scan does (CBRD-28805). Any other row (a relocated or
+ *	 big one, an empty slot, a version newer than the snapshot, a delete the snapshot sees) is looked up on the page
+ *	 the way a step that copies nothing looks every row up: that page may be gone since the copy.
+ */
+RECDES *
+scan_bitmap_copy_home (THREAD_ENTRY * thread_p, PGBUF_COPY_BUFFER_HANDLE copy, PGSLOTID slotid,
+		       HEAP_SCANCACHE * scan_cache, RECDES * recdes)
+{
+  PAGE_PTR pgptr = pgbuf_copy_buffer_get_page_ptr (copy);
+  MVCC_SNAPSHOT *snapshot = scan_cache->mvcc_snapshot;
+  MVCC_REC_HEADER mvcc_header;
+
+  if (spage_get_record_type (pgptr, slotid) != REC_HOME
+      || spage_get_record (thread_p, pgptr, slotid, recdes, PEEK) != S_SUCCESS
+      || or_mvcc_get_header (recdes, &mvcc_header) != NO_ERROR)
+    {
+      return NULL;
+    }
+  if (MVCC_IS_HEADER_ALL_VISIBLE (&mvcc_header)
+      || (snapshot != NULL && snapshot->snapshot_fnc != NULL
+	  && snapshot->snapshot_fnc (thread_p, &mvcc_header, snapshot) == SNAPSHOT_SATISFIED))
+    {
+      return recdes;
+    }
+  return NULL;
+}
+
 // *INDENT-OFF*
 /* a serial index scan run as a bitmap heap scan: the scan is the one worker of its marks */
 struct scan_index_bitmap
@@ -8259,6 +8295,8 @@ struct scan_index_bitmap
   bool over_asked;		/* the lists were asked for */
   bool over_on;			/* ... and are being read */
   OID oid;			/* the row being looked up */
+  PGBUF_COPY_BUFFER_HANDLE copy;	/* the copy of the page being read, for a step that keeps no page; NULL otherwise */
+  VPID copy_vpid;		/* the page in copy */
 };
 // *INDENT-ON*
 
@@ -8316,6 +8354,9 @@ scan_index_bitmap_start (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   bm->over_asked = false;
   bm->over_on = false;
   OID_SET_NULL (&bm->oid);
+  /* out of memory leaves the step looking every row up on its page */
+  bm->copy = (!isidp->bitmap_keep_page && !scan_id->fixed) ? pgbuf_copy_buffer_alloc () : NULL;
+  VPID_SET_NULL (&bm->copy_vpid);
   isidp->bitmap = bm;
   return NO_ERROR;
 }
@@ -8337,6 +8378,7 @@ scan_index_bitmap_free (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp)
       pgbuf_ordered_unfix (thread_p, &isidp->scan_cache.page_watcher);
     }
   bm->marks.close_worker (thread_p, bm->worker);
+  pgbuf_copy_buffer_free (bm->copy);
   delete bm;
   isidp->bitmap = NULL;
 }
@@ -8557,33 +8599,68 @@ scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO 
 	  slot = bm->oid.slotid;
 	}
 
-      /* look the row up on its page, fixed as one that may be gone; the lookup takes the page from the scan cache */
-      error_code = scan_fix_bitmap_heap_page (thread_p, &isidp->scan_cache, &bm->vpid, &is_fixed);
-      if (error_code != NO_ERROR)
+      RECDES copy_recdes;
+      RECDES *home = NULL;
+
+      if (bm->copy != NULL)
 	{
-	  status = S_ERROR;
-	  break;
-	}
-      if (!is_fixed)
-	{
-	  /* vacuum deallocated the page: no row of it is visible */
-	  if (bm->entry_on)
+	  if (!VPID_EQ (&bm->copy_vpid, &bm->vpid))
 	    {
-	      bm->entry_on = false;
-	      bm->entry++;
+	      /* entering the page: it is fixed once, copied and let go at once */
+	      error_code = scan_fix_bitmap_heap_page (thread_p, &isidp->scan_cache, &bm->vpid, &is_fixed);
+	      if (error_code != NO_ERROR)
+		{
+		  status = S_ERROR;
+		  break;
+		}
+	      if (is_fixed)
+		{
+		  pgbuf_copy_page_for_scan (isidp->scan_cache.page_watcher.pgptr, bm->copy);
+		  pgbuf_ordered_unfix (thread_p, &isidp->scan_cache.page_watcher);
+		  bm->copy_vpid = bm->vpid;
+		}
 	    }
-	  continue;
+	  if (VPID_EQ (&bm->copy_vpid, &bm->vpid))
+	    {
+	      home = scan_bitmap_copy_home (thread_p, bm->copy, (PGSLOTID) slot, &isidp->scan_cache, &copy_recdes);
+	    }
+	}
+      if (home == NULL)
+	{
+	  /* look the row up on its page, fixed as one that may be gone; the lookup takes the page from the scan
+	   * cache */
+	  error_code = scan_fix_bitmap_heap_page (thread_p, &isidp->scan_cache, &bm->vpid, &is_fixed);
+	  if (error_code != NO_ERROR)
+	    {
+	      status = S_ERROR;
+	      break;
+	    }
+	  if (!is_fixed)
+	    {
+	      /* vacuum deallocated the page: no row of it is visible */
+	      if (bm->entry_on)
+		{
+		  bm->entry_on = false;
+		  bm->entry++;
+		}
+	      continue;
+	    }
+	}
+
+      bm->oid.volid = bm->vpid.volid;
+      bm->oid.pageid = bm->vpid.pageid;
+      bm->oid.slotid = (PGSLOTID) slot;
+      isidp->curr_oidp = &bm->oid;
+      if (home != NULL)
+	{
+	  status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, data_filter, isolation, home);
 	}
       else
 	{
 	  const auto keep_page_save = isidp->scan_cache.cache_last_fix_page;
 
-	  bm->oid.volid = bm->vpid.volid;
-	  bm->oid.pageid = bm->vpid.pageid;
-	  bm->oid.slotid = (PGSLOTID) slot;
-	  isidp->curr_oidp = &bm->oid;
 	  isidp->scan_cache.cache_last_fix_page = true;
-	  status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, data_filter, isolation);
+	  status = scan_next_index_lookup_heap (thread_p, scan_id, isidp, data_filter, isolation, NULL);
 	  isidp->scan_cache.cache_last_fix_page = keep_page_save;
 	  if (!isidp->bitmap_keep_page && isidp->scan_cache.page_watcher.pgptr != NULL)
 	    {
@@ -8629,12 +8706,14 @@ scan_next_index_bitmap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, FILTER_INFO 
  *   isidp(in/out): Index scan identifier
  *   data_filter(in): data filter information
  *   isolation(in): transaction isolation level
+ *   copy_recdes(in): the row in the copy of its page, which the snapshot sees (scan_bitmap_copy_home ()); NULL to
+ *		      look it up on its page
  *
  * Note: If the tuple is not qualified for data filter, S_DOESNT_EXIST is returned.
  */
 STATIC_INLINE SCAN_CODE
 scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_ID * isidp,
-			     FILTER_INFO * data_filter, TRAN_ISOLATION isolation)
+			     FILTER_INFO * data_filter, TRAN_ISOLATION isolation, RECDES * copy_recdes)
 {
   SCAN_CODE sp_scan;
   DB_LOGICAL ev_res;
@@ -8654,9 +8733,19 @@ scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SC
       recdes.data = NULL;
     }
 
-  sp_scan =
-    heap_get_visible_version (thread_p, isidp->curr_oidp, NULL, &recdes, &isidp->scan_cache, scan_id->fixed,
-			      NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  if (copy_recdes != NULL)
+    {
+      sp_scan =
+	heap_scan_get_visible_version (thread_p, isidp->curr_oidp, &isidp->scan_cache.node.class_oid, &recdes,
+				       copy_recdes, &isidp->scan_cache, scan_id->fixed, NULL_CHN,
+				       HEAP_RECDES_DONT_CONSUME_RAW_BYTES, true);
+    }
+  else
+    {
+      sp_scan =
+	heap_get_visible_version (thread_p, isidp->curr_oidp, NULL, &recdes, &isidp->scan_cache, scan_id->fixed,
+				  NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+    }
   if (sp_scan == S_SNAPSHOT_NOT_SATISFIED)
     {
       if (SCAN_IS_INDEX_COVERED (isidp))

@@ -116,6 +116,8 @@ namespace parallel_scan
       bool m_bm_heap_step;	/* set_bitmap_page was called: the leaf walk is over */
       bool m_bm_page_on;	/* the page being read is fixed */
       bool m_bm_unfixed;		/* ... and it was let go with the last row: fixed again for the next */
+      PGBUF_COPY_BUFFER_HANDLE m_bm_copy;	/* a scan that keeps no page: the copy of the page being read (CBRD-28805) */
+      bool m_bm_copied;		/* ... m_bm_copy holds that page */
       int m_bm_next_slot;	/* its rows before this slot are looked up */
       VPID m_bm_vpid;
       const std::uint64_t *m_bm_words;
