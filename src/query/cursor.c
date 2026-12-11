@@ -554,6 +554,10 @@ cursor_get_list_file_page (CURSOR_ID * cursor_id_p, VPID * vpid_p)
 					  cursor_id_p->buffer_area, &cursor_id_p->buffer_filled_size);
       if (ret_val != NO_ERROR)
 	{
+	  /* the server answers an error with an empty page, now at the head of the buffer area: forget the pages
+	   * the area held, so that header_vpid does not find the empty page */
+	  cursor_id_p->buffer_filled_size = 0;
+	  VPID_SET_NULL (&cursor_id_p->header_vpid);
 	  return ret_val;
 	}
 
@@ -985,7 +989,8 @@ cursor_fetch_page_having_tuple (CURSOR_ID * cursor_id_p, VPID * vpid_p, int posi
 
   cursor_reset_current_slot (cursor_id_p);
 
-  if (!VPID_EQ (&(cursor_id_p->current_vpid), vpid_p))
+  /* a failed page request has dropped the buffer of the current page too, so get it again */
+  if (!VPID_EQ (&(cursor_id_p->current_vpid), vpid_p) || cursor_id_p->buffer == NULL)
     {
       if (cursor_buffer_last_page (cursor_id_p, vpid_p) != NO_ERROR)
 	{

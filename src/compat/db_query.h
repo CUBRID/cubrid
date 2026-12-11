@@ -102,6 +102,7 @@ extern "C"
     VPID vpid;			/* Real page identifier containing tuple */
     int tpl_no;			/* Tuple number inside the page */
     int tpl_off;		/* Tuple offset inside the page */
+    int tuple_no;		/* Tuple position number in the list file */
   } DB_QUERY_TPLPOS;		/* Tuple position structure */
 
   typedef enum
