@@ -170,6 +170,196 @@ qo_rewrite_select_queries (PARSER_CONTEXT * parser, PT_NODE ** nodep, PT_NODE **
 }
 
 /*
+ * qo_is_rownum_bound () - check if node can bound a ROWNUM comparison copied into another query
+ *   return: true for a numeric literal or a host variable
+ *   node(in):
+ */
+static bool
+qo_is_rownum_bound (const PT_NODE * node)
+{
+  return (PT_IS_HOSTVAR (node) || (PT_IS_VALUE_NODE (node) && PT_IS_NUMERIC_TYPE (node->type_enum)));
+}
+
+/*
+ * qo_has_rownum_in_select () - check if a SELECT of query numbers the rows it reads in its WHERE or select list
+ *   return: true if a SELECT of query, or of its set operation, has ROWNUM or INST_NUM () there
+ *   parser(in):
+ *   query(in):
+ */
+static bool
+qo_has_rownum_in_select (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  switch (query->node_type)
+    {
+    case PT_SELECT:
+      return (pt_has_inst_num (parser, query->info.query.q.select.where)
+	      || pt_has_inst_num (parser, query->info.query.q.select.list));
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      return (qo_has_rownum_in_select (parser, query->info.query.q.union_.arg1)
+	      || qo_has_rownum_in_select (parser, query->info.query.q.union_.arg2));
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_push_rownum_bound_to_derived () - copy an upper bound of a ROWNUM-only WHERE into the ordered derived table it
+ *                                      reads, as its FOR ORDERBY_NUM () term
+ *   return: void
+ *   parser(in):
+ *   query(in/out): SELECT node
+ *
+ * Note: when the query reads only this derived table and its WHERE has only ROWNUM terms, its k-th row is the k-th
+ *       row of the derived table, so the derived table may stop after n rows for an upper bound n, e.g. at an index
+ *       scan which skips its ORDER BY. The terms of the query are kept and only the upper bound is copied, since the
+ *       query numbers the rows again. The derived table has no LIMIT, FOR ORDERBY_NUM () or ROWNUM of its own.
+ *
+ *       select max (v.x) from (select x from t order by x) v where rownum = 1
+ *         => select max (v.x) from (select x from t order by x for orderby_num () <= 1) v where rownum = 1
+ */
+void
+qo_push_rownum_bound_to_derived (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *spec, *subquery, *term, *arg1, *arg2, *sort, *bound = NULL;
+  PT_OP_TYPE op;
+  int pos;
+
+  if (!PT_IS_SELECT (query) || query->info.query.q.select.where == NULL)
+    {
+      return;
+    }
+
+  /* NO_PUSH_PRED as in the copy-push of WHERE terms (mq_copypush_sargable_terms_helper ()), and the SELECT of an
+   * UPDATE or DELETE or one with an analytic function, which reads all the rows before ROWNUM, as in the view merge
+   * check (mq_is_pushable_subquery ()) */
+  if ((query->info.query.q.select.hint & PT_HINT_NO_PUSH_PRED) || query->info.query.scan_op_type == S_DELETE
+      || query->info.query.scan_op_type == S_UPDATE || pt_has_analytic (parser, query))
+    {
+      return;
+    }
+
+  /* only one derived table, numbered in the order it is read */
+  spec = query->info.query.q.select.from;
+  if (spec == NULL || spec->next != NULL || spec->info.spec.derived_table_type != PT_IS_SUBQUERY)
+    {
+      return;
+    }
+
+  /* not a subquery folded to a value */
+  subquery = spec->info.spec.derived_table;
+  if (!PT_IS_QUERY (subquery))
+    {
+      return;
+    }
+
+  /* FOR ORDERBY_NUM () needs an ORDER BY; ORDER SIBLINGS BY is not handled, and the QUERY_CACHE hint as in
+   * mq_copypush_sargable_terms_helper (); a LIMIT or FOR ORDERBY_NUM () of its own is kept as qo_add_limit_clause ()
+   * does */
+  if (subquery->info.query.order_by == NULL || subquery->info.query.flag.order_siblings
+      || subquery->info.query.limit != NULL || subquery->info.query.orderby_for != NULL
+      || (PT_IS_SELECT (subquery) && (subquery->info.query.q.select.hint & PT_HINT_QUERY_CACHE)))
+    {
+      return;
+    }
+
+  /* a DISTINCT UNION, INTERSECT or EXCEPT comes out sorted on all its columns, ascending with NULLs first, and its
+   * ORDER BY is not sorted again when it asks for that order (qexec_orderby_distinct_by_sorting ()), which
+   * FOR ORDERBY_NUM () would undo */
+  if (!PT_IS_SELECT (subquery) && subquery->info.query.all_distinct == PT_DISTINCT)
+    {
+      for (pos = 1, sort = subquery->info.query.order_by; sort != NULL; sort = sort->next, pos++)
+	{
+	  if (sort->info.sort_spec.pos_descr.pos_no != pos || sort->info.sort_spec.asc_or_desc != PT_ASC
+	      || pt_to_null_ordering (sort) != S_NULLS_FIRST)
+	    {
+	      break;
+	    }
+	}
+      if (sort == NULL)
+	{
+	  return;
+	}
+    }
+
+  /* ROWNUM of the derived table numbers its rows in the order they are read, which the bound may change as it may
+   * change the plan; the view merge gives up on it too (mq_is_rownum_only_predicate ()) */
+  if (qo_has_rownum_in_select (parser, subquery))
+    {
+      return;
+    }
+
+  for (term = query->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if (!PT_IS_EXPR_NODE (term) || term->or_next != NULL)
+	{
+	  return;
+	}
+
+      op = term->info.expr.op;
+      arg1 = term->info.expr.arg1;
+      arg2 = term->info.expr.arg2;
+
+      switch (op)
+	{
+	case PT_BETWEEN:
+	  /* ROWNUM BETWEEN low AND high: only high */
+	  if (!PT_IS_INSTNUM (arg1) || !PT_IS_EXPR_NODE_WITH_OPERATOR (arg2, PT_BETWEEN_AND)
+	      || !qo_is_rownum_bound (arg2->info.expr.arg1) || !qo_is_rownum_bound (arg2->info.expr.arg2))
+	    {
+	      return;
+	    }
+	  if (bound == NULL)
+	    {
+	      bound = arg2->info.expr.arg2;
+	    }
+	  break;
+
+	case PT_EQ:
+	case PT_LE:
+	case PT_LT:
+	case PT_GE:
+	case PT_GT:
+	  if (PT_IS_INSTNUM (arg2))
+	    {
+	      /* n > ROWNUM is ROWNUM < n */
+	      op = pt_converse_op (op);
+	      arg2 = arg1;
+	      arg1 = term->info.expr.arg2;
+	    }
+	  if (!PT_IS_INSTNUM (arg1) || !qo_is_rownum_bound (arg2))
+	    {
+	      return;
+	    }
+	  /* ROWNUM < n, = n or <= n stops at n at the latest */
+	  if (bound == NULL && (op == PT_EQ || op == PT_LE || op == PT_LT))
+	    {
+	      bound = arg2;
+	    }
+	  break;
+
+	default:
+	  return;
+	}
+    }
+
+  if (bound == NULL)
+    {
+      return;
+    }
+
+  /* as the LIMIT of an ordered query (pt_eval_type_pre ()); on NULL the query is left as is (qo_rewrite_queries ()) */
+  term = pt_limit_to_numbering_expr (parser, bound, PT_ORDERBY_NUM, false);
+  if (term != NULL)
+    {
+      subquery->info.query.orderby_for = term;
+    }
+}
+
+/*
  * qo_rewrite_index_hints () - Rewrite index hint list, removing useless hints
  *   return: PT_NODE *
  *   parser(in):
