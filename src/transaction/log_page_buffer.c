@@ -4831,7 +4831,8 @@ logpb_create_volume_info (const char *db_fullname)
   if (volinfo_fp == NULL)
     {
       /* Unable to create the database volume information */
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 2, volinfo_fullname, db_fullname);
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname, db_fullname,
+			   er_get_msglog_filename ());
       return ER_BO_CANNOT_CREATE_VOL;
     }
   /*
@@ -8350,6 +8351,9 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
 
   /* Step 2: prepare: mount the TDE keys file, open the backup session and start the read workers (server only). */
   memset (&session, 0, sizeof (FILEIO_BACKUP_SESSION));
+  /* The error path calls fileio_abort_backup (), which closes bkup.vdes unless it is NULL_VOLDES. If the key file
+   * mount below fails before fileio_initialize_backup () sets it, a zero here would close fd 0. */
+  session.bkup.vdes = NULL_VOLDES;
 
   /*
    * Determine the absolute path that corresponds with the desired location.
@@ -8386,6 +8390,7 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
     {
       assert (false);
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      error_code = ER_GENERIC_ERROR;
       goto error;
     }
 
@@ -8546,16 +8551,16 @@ loop:
 	  error_code = ER_LOG_CREATE_DBBACKUP_DIRINFO;
 	  goto error;
 	}
-      /* check permission */
-      if (access (log_Name_bkupinfo, W_OK) != 0)
+      /* check permission, then open it only if it is writable, so that errno tells which of them failed */
+      if (access (log_Name_bkupinfo, W_OK) == 0)
 	{
-	  error_code = ER_LOG_CANNOT_ACCESS_BACKUP;
+	  backup_volinfo_fp = fopen (log_Name_bkupinfo, "r");
 	}
-      backup_volinfo_fp = fopen (log_Name_bkupinfo, "r");
-      if (error_code != NO_ERROR || backup_volinfo_fp == NULL)
+      if (backup_volinfo_fp == NULL)
 	{
 	  er_set_with_oserror (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_CANNOT_ACCESS_BACKUP, 1,
 			       log_Name_bkupinfo);
+	  error_code = ER_LOG_CANNOT_ACCESS_BACKUP;
 	  goto error;
 	}
       if (fileio_read_backup_info_entries (backup_volinfo_fp, FILEIO_FIRST_BACKUP_VOL_INFO) != NO_ERROR)
@@ -8741,11 +8746,13 @@ loop:
       fileio_make_backup_name (bkpath_without_units, db_nopath_name_p, session.bkup.current_path, backup_level,
 			       FILEIO_NO_BACKUP_UNITS);
       tde_make_keys_file_fullname (separate_mk_path, bkpath_without_units, true);
-      /* Keep mounting mk file to be exclusive with other tools */
-      error_code = tde_copy_keys_file (thread_p, separate_mk_path, mk_path, false, true);
+      /* Keep mounting mk file to be exclusive with other tools. Keep it only when this backup mounted it (keys_vdes):
+       * tde_copy_keys_file () then gets that same descriptor, and this function dismounts it at the end. */
+      error_code = tde_copy_keys_file (thread_p, separate_mk_path, mk_path, false, keys_vdes != NULL_VOLDES);
       if (error_code != NO_ERROR)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TDE_BACKUP_KEYS_FILE_FAIL, 0);
+	  error_code = ER_TDE_BACKUP_KEYS_FILE_FAIL;
 	  goto error;
 	}
     }
