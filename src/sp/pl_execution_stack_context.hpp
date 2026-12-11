@@ -114,6 +114,10 @@ namespace cubpl
 
       ~execution_stack ();
 
+#if defined (SERVER_MODE)
+      void claim_channel ();
+#endif
+
       /* getters */
       PL_STACK_ID get_id () const;
       TRANID get_tran_id ();

@@ -121,7 +121,16 @@ namespace cubpl
 
     if (thread_p->m_px_orig_thread_entry != nullptr && thread_p->m_px_orig_thread_entry != thread_p)
       {
-	return create_px_stack (thread_p);
+	execution_stack *px_stack = create_px_stack (thread_p);
+
+#if defined (SERVER_MODE)
+	if (px_stack != nullptr)
+	  {
+	    /* out of m_mutex_stack: it may wait for the stack that has the channel, which takes the mutex */
+	    px_stack->claim_channel ();
+	  }
+#endif
+	return px_stack;
       }
 
     std::lock_guard<std::mutex> lock (m_mutex_stack);
