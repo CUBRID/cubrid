@@ -877,9 +877,7 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_MEMCTX_ENABLE "memctx_enable"
 #define PRM_NAME_MEMCTX_RESERVE_SIZE "memctx_reserve_size"
 #define PRM_NAME_MEMCTX_THREAD_CACHE_SIZE "memctx_thread_cache_size"
-#define PRM_NAME_MEMCTX_THREAD_LARGE_CACHE_SIZE "memctx_thread_large_cache_size"
 #define PRM_NAME_MEMCTX_BYPASS_SIZE "memctx_bypass_size"
-#define PRM_NAME_MEMCTX_LARGE_HUGEPAGE "memctx_large_hugepage"
 
 // #endregion
 
@@ -5998,45 +5996,18 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
-  /* the runs above 1 MB (rounded up to 2 MB, 4 MB, ...) a thread keeps after its contexts released them, a few per
-   * size, so that a query repeating a large allocation reuses one run without a lock or a system call; the runs past
-   * this wait until the end of the query and go back to the system together */
-  {PRM_ID_MEMCTX_THREAD_LARGE_CACHE_SIZE,
-   PRM_NAME_MEMCTX_THREAD_LARGE_CACHE_SIZE,
-   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_SIZE_UNIT),
-   PRM_BIGINT,
-   PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.bi = 32 * 1024 * 1024 /* 32 MB */ }},
-   {false, {.bi = 32 * 1024 * 1024 /* 32 MB */ }},
-   {false, {.bi = 1024 * 1024 * 1024 /* 1 GB */ }},
-   {false, {.bi = 0}},
-   (char *) NULL,
-   (DUP_PRM_FUNC) NULL,
-   (DUP_PRM_FUNC) NULL},
-  /* requests above this bypass the contexts: the private heap serves them, as before contexts existed (a context's
-   * free and realloc still find them by address) */
+  /* requests above this are not the contexts': the private heap serves them, as before contexts existed.  A run
+   * that large would go back to the system and fault every page in again when it is next taken, where the private
+   * heap reuses its memory; a run above 1 MB is not kept by a thread either (memory_context.h) */
   {PRM_ID_MEMCTX_BYPASS_SIZE,
    PRM_NAME_MEMCTX_BYPASS_SIZE,
    (PRM_FOR_SERVER | PRM_HIDDEN | PRM_SIZE_UNIT),
    PRM_BIGINT,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.bi = 16 * 1024 * 1024 /* 16 MB */ }},
-   {false, {.bi = 16 * 1024 * 1024 /* 16 MB */ }},
-   {false, {.bi = 256 * 1024 * 1024 /* 256 MB */ }},
    {false, {.bi = 1024 * 1024 /* 1 MB */ }},
-   (char *) NULL,
-   (DUP_PRM_FUNC) NULL,
-   (DUP_PRM_FUNC) NULL},
-  /* whether the runs above 1 MB may take transparent huge pages (on a system that gives them): a run filled and reused
-   * takes fewer TLB misses, but runs cycled often fault 2 MB in at a time and their headers share cache sets */
-  {PRM_ID_MEMCTX_LARGE_HUGEPAGE,
-   PRM_NAME_MEMCTX_LARGE_HUGEPAGE,
-   (PRM_FOR_SERVER | PRM_HIDDEN),
-   PRM_BOOLEAN,
-   PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.b = false}},
-   {false, {.b = false}},
-   NULL_SYSPRM_PARAM_VALUE, NULL_SYSPRM_PARAM_VALUE,
+   {false, {.bi = 1024 * 1024 /* 1 MB */ }},
+   {false, {.bi = 16 * 1024 * 1024 /* 16 MB */ }},
+   {false, {.bi = 64 * 1024 /* 64 KB */ }},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
