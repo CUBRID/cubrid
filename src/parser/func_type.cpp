@@ -853,6 +853,17 @@ namespace func_type
 	  }
 	break;
       }
+      case PT_COUNT:
+	/* COUNT (DISTINCT) on a CLOB/BLOB is refused as SELECT DISTINCT is; a BFILE/CFILE is counted as before */
+	if (m_node->info.function.all_or_distinct == PT_DISTINCT && arg_list != NULL
+	    && PT_IS_LOB_TYPE (arg_list->type_enum))
+	  {
+	    pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_1, "DISTINCT",
+			  pt_show_type_enum (arg_list->type_enum));
+	    m_node->type_enum = PT_TYPE_BIGINT;
+	    return false;
+	  }
+	break;
       case F_SET:
       case F_MULTISET:
       case F_SEQUENCE:
