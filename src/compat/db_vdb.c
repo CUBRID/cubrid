@@ -2545,6 +2545,23 @@ db_session_set_holdable (DB_SESSION * session, bool holdable)
 }
 
 /*
+ * db_session_set_result_first_page_not_needed () - CBRD-28664: mark that the caller will likely not read the result
+ *   of the SELECT it executes next, so the server does not send the result's first page with the execution reply
+ * return : void
+ * session (in) :
+ * not_needed (in) :
+ */
+void
+db_session_set_result_first_page_not_needed (DB_SESSION * session, bool not_needed)
+{
+  if (session == NULL || session->parser == NULL)
+    {
+      return;
+    }
+  session->parser->flag.is_result_first_page_not_needed = not_needed ? 1 : 0;
+}
+
+/*
  * db_session_set_xasl_cache_pinned () - mark query as xasl cache pinned
  * return : void
  * session (in) :

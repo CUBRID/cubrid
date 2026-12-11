@@ -4392,6 +4392,8 @@ struct parser_context
 				 * We need to keep print_and_list because it could get called before we get a chance to
 				 * mark the CNF start nodes. */
     unsigned is_holdable:1;	/* set to true if result must be available across commits */
+    unsigned is_result_first_page_not_needed:1;	/* CBRD-28664: the client will likely not read the result of the
+						 * SELECT it executes: its first page is not sent with the reply */
     unsigned is_xasl_pinned_reference:1;	/* set to 1 if the prepared xasl cache need to be pinned in server side. To
 						 * prevent other thread from preempting the xasl cache again. This will
 						 * happen when a jdbc/cci driver retries to prepare/execute a query due to

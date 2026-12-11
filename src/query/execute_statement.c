@@ -17480,6 +17480,10 @@ do_execute_select (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       query_flag |= RESULT_HOLDABLE;
     }
+  if (parser->flag.is_result_first_page_not_needed)
+    {
+      query_flag |= RESULT_FIRST_PAGE_NOT_NEEDED;
+    }
   if (parser->flag.is_xasl_pinned_reference)
     {
       query_flag |= XASL_CACHE_PINNED_REFERENCE;
