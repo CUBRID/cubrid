@@ -13865,6 +13865,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
   DB_DATA_STATUS truncation;
   TP_DOMAIN_STATUS dom_status;
   PT_NODE *between_ge_lt, *between_ge_lt_arg1, *between_ge_lt_arg2;
+  PT_NODE *field_pos;
   DB_VALUE *width_bucket_arg2 = NULL, *width_bucket_arg3 = NULL;
 
   assert (parser != NULL);
@@ -14654,13 +14655,17 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  return 0;
 	}
 
+      /* FIELD keeps the position of the search value in the node next to arg3. Read it from the expression:
+       * constant folding passes a new value node for a host variable search value as o3, without that node. */
+      field_pos = expr->info.expr.arg3->next;
+
       if (DB_IS_NULL (arg3))
 	{
 	  db_make_int (result, 0);
 	  break;
 	}
 
-      if (o3 && o3->next && o3->next->info.value.data_value.i == 1)
+      if (field_pos && field_pos->info.value.data_value.i == 1)
 	{
 	  if (tp_value_compare (arg3, arg1, 1, 0) == DB_EQ)
 	    {
@@ -14686,9 +14691,9 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	    {
 	      if (tp_value_compare (arg3, arg2, 1, 0) == DB_EQ)
 		{
-		  if (o3 && o3->next)
+		  if (field_pos)
 		    {
-		      db_make_int (result, o3->next->info.value.data_value.i);
+		      db_make_int (result, field_pos->info.value.data_value.i);
 		    }
 		}
 	      else
@@ -19799,11 +19804,6 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (!DB_IS_NULL (arg3))
 	{
 	  opd3 = pt_dbval_to_value (parser, arg3);
-	  if (opd3 != NULL && op == PT_FIELD && expr->info.expr.arg3->next != NULL)
-	    {
-	      /* FIELD keeps the position of the search value in the node next to arg3: keep it on the value too */
-	      opd3->next = parser_copy_tree (parser, expr->info.expr.arg3->next);
-	    }
 	  host_var_opd3 = opd3;
 	}
     }
