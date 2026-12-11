@@ -4237,6 +4237,7 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   new_xasl_state->qp_xasl_line = xasl_state_p->qp_xasl_line;
   new_xasl_state->query_id = xasl_state_p->query_id;
   new_xasl_state->xasl = xasl_state_p->xasl;
+  new_xasl_state->sub_cache_holders = xasl_state_p->sub_cache_holders;
   new_xasl_state->vd.xasl_state = new_xasl_state;
   new_xasl_state->vd.dbval_cnt = xasl_state_p->vd.dbval_cnt;
   new_xasl_state->vd.drand = xasl_state_p->vd.drand;
@@ -28262,6 +28263,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   int stat = NO_ERROR;
   QFILE_LIST_ID *list_id = NULL;
   XASL_STATE xasl_state;
+  QFILE_LIST_CACHE_HOLDER *sub_cache_holders = NULL;
   struct tm *c_time_struct, tm_val;
   int tran_index;
 
@@ -28394,6 +28396,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   /* initialize error line */
   xasl_state.qp_xasl_line = 0;
   xasl_state.xasl = xasl;
+  xasl_state.sub_cache_holders = &sub_cache_holders;
 
   time_t sec;
   int millisec;
@@ -28536,6 +28539,9 @@ query_error:
 #endif /* CUBRID_DEBUG */
 
 end:
+  /* the XASL tree is cleared and every thread of this execution has finished reading the cached subquery results */
+  qfile_end_use_of_list_cache_holders (thread_p, &sub_cache_holders);
+
 #if defined (SERVER_MODE)
   if (prm_get_bool_value (PRM_ID_LOG_QUERY_LISTS))
     {
@@ -42119,7 +42125,13 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
       params.size = host_var_count;
       params.vals = dbval_p;
 
-      list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, ent, &params, &cached_result);
+      /* the lookup makes this transaction a user of the entry, which keeps the entry and its list file while the
+       * statement reads them. No query entry records the entry, so neither xqmgr_end_query () nor
+       * qmgr_clear_trans_wakeup () ends that use: the lookup records it in xasl_state, and qexec_execute_query () ends
+       * it when the whole statement has finished (not when this XASL is cleared, which a parallel or cloned part of
+       * the statement may do while another part still reads the same entry). */
+      list_cache_entry_p =
+	qfile_lookup_list_cache_entry (thread_p, ent, &params, &cached_result, xasl_state->sub_cache_holders);
       if (cached_result && list_cache_entry_p)
 	{
 	  list_id = &list_cache_entry_p->list_id;

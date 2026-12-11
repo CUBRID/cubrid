@@ -92,6 +92,15 @@ struct qfile_list_cache_key
 
 /* query result(list file) cache entry type definition */
 typedef struct qfile_list_cache_entry QFILE_LIST_CACHE_ENTRY;
+
+/* a list cache entry whose use a lookup started for a statement, ended when the statement's execution ends
+ * (qfile_end_use_of_list_cache_holders ()) */
+typedef struct qfile_list_cache_holder QFILE_LIST_CACHE_HOLDER;
+struct qfile_list_cache_holder
+{
+  QFILE_LIST_CACHE_ENTRY *lent;
+  QFILE_LIST_CACHE_HOLDER *next;
+};
 struct qfile_list_cache_entry
 {
   int list_ht_no;		/* list_ht no to which this entry belongs */
@@ -230,7 +239,9 @@ extern int qfile_dump_list_cache (THREAD_ENTRY * thread_p, const char *fname);
 /* query result(list file) cache entry manipulation functions */
 void qfile_clear_uncommited_list_cache_entry (THREAD_ENTRY * thread_p, int tran_index);
 QFILE_LIST_CACHE_ENTRY *qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
-						       const DB_VALUE_ARRAY * params, bool * result_cached);
+						       const DB_VALUE_ARRAY * params, bool * result_cached,
+						       QFILE_LIST_CACHE_HOLDER ** holders);
+void qfile_end_use_of_list_cache_holders (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_HOLDER ** holders);
 QFILE_LIST_CACHE_ENTRY *qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no,
 						       const DB_VALUE_ARRAY * params, const QFILE_LIST_ID * list_id,
 						       XASL_CACHE_ENTRY * xasl);
