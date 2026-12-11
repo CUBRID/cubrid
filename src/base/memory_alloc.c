@@ -38,6 +38,9 @@
 #include "intl_support.h"
 #include "resource_tracker.hpp"
 #include "customheaps.h"
+#if defined (SERVER_MODE) || defined (SA_MODE)
+#include "memory_context.h"
+#endif /* SERVER_MODE || SA_MODE */
 #if !defined (SERVER_MODE)
 #include "quick_fit.h"
 #endif /* SERVER_MODE */
@@ -458,6 +461,19 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 
   heap_id = db_private_get_heapid_from_thread (thrd);
 
+  /* inside a switched window (a row context while a scan's data filter evaluates, eval_data_filter ()) the memory
+   * comes from that context and goes with its reset; never while the global heap is current (heap 0), whose memory
+   * outlives the request.  The resource tracker does not count it: the context's delete returns it all. */
+  if (unlikely (thrd->memctx.current != NULL) && heap_id != 0)
+    {
+      ptr = memctx_alloc (thrd->memctx.current, size);
+      if (ptr != NULL)
+	{
+	  return ptr;
+	}
+      /* no block left: the private heap serves it, and db_private_free () routes it there by its address */
+    }
+
   if (heap_id)
     {
       ptr = hl_lea_alloc (heap_id, size);
@@ -503,6 +519,16 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
       if (size <= 0)
 	{
 	  return NULL;
+	}
+
+      if (private_heap_id && memctx_Sa_thread.current != NULL)
+	{
+	  /* a switched window, as in SERVER_MODE: no PRIVATE_MALLOC_HEADER, db_private_free () knows it by its address */
+	  ptr = memctx_alloc (memctx_Sa_thread.current, size);
+	  if (ptr != NULL)
+	    {
+	      return ptr;
+	    }
 	}
 
       if (private_heap_id)
@@ -588,6 +614,17 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
       return NULL;
     }
 
+  if (ptr != NULL && memctx_owns_ptr (ptr))
+    {
+      /* a context's memory is resized in its context, whatever heap is current */
+      new_ptr = memctx_realloc_ptr (ptr, size);
+      if (new_ptr == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	}
+      return new_ptr;
+    }
+
   heap_id = db_private_get_heapid_from_thread (thrd);
 
   if (heap_id)
@@ -624,6 +661,17 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
   if (ptr == NULL)
     {
       return db_private_alloc (thrd, size);
+    }
+
+  if (memctx_owns_ptr (ptr))
+    {
+      /* before its PRIVATE_MALLOC_HEADER is looked at: a context's memory has none */
+      new_ptr = memctx_realloc_ptr (ptr, size);
+      if (new_ptr == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	}
+      return new_ptr;
     }
 
   if (db_is_utility_thread ())
@@ -789,6 +837,16 @@ db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
     {
       return;
     }
+
+#if !defined (CS_MODE)
+  if (memctx_owns_ptr (ptr))
+    {
+      /* a context's memory, found by its address whichever heap is current: a row context's waits for its reset, a
+       * GENERAL chunk goes to its context's free list.  The resource tracker never counted it. */
+      memctx_free (ptr);
+      return;
+    }
+#endif /* !CS_MODE */
 
 #if defined (CS_MODE)
   db_ws_free (ptr);

@@ -47,6 +47,7 @@
 #include "query_executor.h"
 #endif /* SERVER_MODE || SA_MODE */
 #include "memory_alloc.h"
+#include "memory_context.h"
 #include "numeric_opfunc.h"
 #include "object_domain.h"
 #include "object_primitive.h"
@@ -1744,8 +1745,13 @@ expr_k_generic (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
   numeric_db_value_to_float_domain (a.arithptr->value, a.domain);
   if (step->out != NULL)
     {
+      /* the copy is kept for the execution: never from a data filter's row context (eval_data_filter ()) */
+      MEMCTX *saved_ctx = memctx_switch (ctx->thread_p, NULL);
+
       pr_clear_value (step->out);
-      if (expr_slot_clone (a.arithptr->value, step->out) != NO_ERROR)
+      rc = expr_slot_clone (a.arithptr->value, step->out);
+      (void) memctx_switch (ctx->thread_p, saved_ctx);
+      if (rc != NO_ERROR)
 	{
 	  return ER_FAILED;	/* the copy failed: nothing is kept for the execution */
 	}
@@ -3487,16 +3493,10 @@ expr_scan_pred_share_build (EXPR_BUILD_CTX * bctx, EXPR_PRED * root)
  * stays NULL, which the leaf answers UNKNOWN as it does a NULL side; without a query id the value is converted on every
  * use. */
 static int
-expr_pred_pin_hostvar (EXPR_PRED * pred, cubthread::entry * thread_p, val_descr * vd)
+expr_pred_pin_hostvar_convert (EXPR_PRED * pred, cubthread::entry * thread_p, val_descr * vd, unsigned long long stamp)
 {
-  const unsigned long long stamp =
-    (vd != NULL && vd->xasl_state != NULL) ? (unsigned long long) vd->xasl_state->query_id : 0;
   DB_VALUE *bound = NULL;
 
-  if (pred->pin_stamp_valid && pred->pin_stamp == stamp)
-    {
-      return NO_ERROR;
-    }
   pr_clear_value (&pred->pinned_rhs);
   db_make_null (&pred->pinned_rhs);
   if (fetch_peek_dbval (thread_p, pred->fetch_rhs, vd, NULL, NULL, NULL, &bound) != NO_ERROR)
@@ -3533,6 +3533,26 @@ expr_pred_pin_hostvar (EXPR_PRED * pred, cubthread::entry * thread_p, val_descr 
   pred->pin_stamp = stamp;
   pred->pin_stamp_valid = (stamp != 0);
   return NO_ERROR;
+}
+
+static int
+expr_pred_pin_hostvar (EXPR_PRED * pred, cubthread::entry * thread_p, val_descr * vd)
+{
+  const unsigned long long stamp =
+    (vd != NULL && vd->xasl_state != NULL) ? (unsigned long long) vd->xasl_state->query_id : 0;
+  MEMCTX *saved_ctx;
+  int error;
+
+  if (pred->pin_stamp_valid && pred->pin_stamp == stamp)
+    {
+      return NO_ERROR;
+    }
+  /* the converted value is kept for the execution: never from the row context a data filter evaluates in
+   * (eval_data_filter ()), which the next row rewinds */
+  saved_ctx = memctx_switch (thread_p, NULL);
+  error = expr_pred_pin_hostvar_convert (pred, thread_p, vd, stamp);
+  (void) memctx_switch (thread_p, saved_ctx);
+  return error;
 }
 
 /* whether a leaf of the tree pins a host variable */
@@ -8254,6 +8274,8 @@ expr_prog_prepare (EXPR_PROG * prog, EXPR_EVAL_CTX * ctx)
 {
   int i, error;
 
+  MEMCTX *saved_ctx;
+
   if (likely (prog->exec_stamp_valid
 	      && prog->exec_stamp == (unsigned long long) (ctx->vd != NULL
 							   && ctx->vd->xasl_state !=
@@ -8261,15 +8283,16 @@ expr_prog_prepare (EXPR_PROG * prog, EXPR_EVAL_CTX * ctx)
     {
       return NO_ERROR;
     }
-  for (i = expr_prog_enter_execution (prog, ctx->vd); i < prog->row_start; i++)
+  /* the prologues' outputs are kept for the execution: never from the row context a data filter evaluates in
+   * (eval_data_filter ()), which the next row rewinds */
+  saved_ctx = memctx_switch (ctx->thread_p, NULL);
+  error = NO_ERROR;
+  for (i = expr_prog_enter_execution (prog, ctx->vd); i < prog->row_start && error == NO_ERROR; i++)
     {
       error = prog->steps[i].kernel (&prog->steps[i], ctx);
-      if (unlikely (error != NO_ERROR))
-	{
-	  return error;
-	}
     }
-  return NO_ERROR;
+  (void) memctx_switch (ctx->thread_p, saved_ctx);
+  return error;
 }
 
 /* The row loop of a row the recursion limit can reach: before each step, the interpreter's check at the node the step
@@ -8737,7 +8760,17 @@ expr_prog_reset (EXPR_PROG * prog)
    * runs again on the next execution (prologue_done). */
   for (i = 0; i < prog->n_slots; i++)
     {
-      pr_clear_value (&prog->slots[i]);
+      DB_VALUE *slot = &prog->slots[i];
+
+      /* a string a filter step computed in a scan's row context (eval_data_filter (); only row contexts are ever
+       * switched in) went with that context's rewind or delete: forget it without looking at its block, which may be
+       * cached by now or serve another context.  Its free would do nothing anyway (memctx_free ()). */
+      if (slot->need_clear && !DB_IS_NULL (slot) && QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (slot))
+	  && memctx_owns_ptr (slot->data.ch.medium.buf))
+	{
+	  slot->need_clear = false;
+	}
+      pr_clear_value (slot);
     }
   for (i = 0; i < prog->n_steps; i++)
     {

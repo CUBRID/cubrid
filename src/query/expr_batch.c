@@ -70,6 +70,7 @@
 #include "fetch.h"
 #include "heap_file.h"
 #include "memory_alloc.h"
+#include "memory_context.h"
 #include "memory_hash.h"
 #include "numeric_opfunc.h"
 #include "object_primitive.h"
@@ -416,17 +417,24 @@ struct eb_slot_map
 
 /* The per-chunk areas (the chunk's rows: the vectors, their NULL bytes, the UNKNOWN
  * marks, the masks, the rows and the selection) are 64-byte lines bumped out of the plan's
- * arena, carved once when the scan opens and reused by every chunk.  The arena is the engine's
+ * arena, carved once when the scan opens and reused by every chunk.  Under an execution context the arena is a row
+ * context under the plan's context (arena_ctx, nothing freed one by one); without one it is the engine's
  * obstack heap (db_create_ostk_heap (), memory_alloc.c): EB_BLOCK_BYTES chunks, a larger request
- * gets a chunk of its own, everything returned at destroy (expr_batch_plan_free ()).  It aligns
- * to MAX_ALIGNMENT only, so a line is over-allocated by EB_LINE - 1 and aligned here. */
+ * gets a chunk of its own.  Either way everything goes at destroy (expr_batch_plan_free ()).  Neither aligns
+ * to more than 16 bytes, so a line is over-allocated by EB_LINE - 1 and aligned here. */
 #define EB_LINE (64)
 #define EB_BLOCK_BYTES (4096)
 
 struct expr_batch_plan
 {
   int cap;			/* rows a chunk holds (expr_batch_init ()) */
-  HL_HEAPID arena;		/* the lines (eb_arena_alloc ()), 0 until the first */
+  /* The plan's memory when it was built under an execution context (qexec_execute_query ()): the plan, its arrays and
+   * its arena come from ctx, so expr_batch_plan_free () deletes one context instead of freeing them one by one.  It is
+   * a child of the execution context, which the plan never outlives (scan_batch_keep_free () runs at the end of the
+   * execution).  NULL: everything is on the private heap, as without contexts. */
+  MEMCTX *ctx;
+  MEMCTX *arena_ctx;		/* the lines (eb_arena_alloc ()) under ctx, NULL until the first */
+  HL_HEAPID arena;		/* the lines without ctx, 0 until the first */
   int n_masks;			/* the NULL-mask depth the steps reach */
   REPR_ID repid;		/* build time: the representation the attribute caches describe (reprs[0] once built) */
   int n_variable;
@@ -540,7 +548,8 @@ static int eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *
 static int eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out);
 static inline int eb_leaf_side (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int vec, int col, int r,
 				int64_t * i, double *d);
-static int eb_grow (THREAD_ENTRY * thread_p, void **arr, int *cap, int n, size_t elem);
+static int eb_grow (EB_BUILD * b, void **arr, int *cap, int n, size_t elem);
+static void *eb_plan_alloc (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, size_t size);
 static int eb_new_vec (EB_BUILD * b, int kind, int etype, DB_TYPE dbtype);
 static int eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid);
 static int eb_col_of_vec (const EXPR_BATCH_PLAN * plan, int vec);
@@ -898,8 +907,26 @@ eb_elem_size (int etype)
     }
 }
 
+/* memory the plan keeps until expr_batch_plan_free (): from the plan's context when it has one, on the thread that
+ * owns it; else from the private heap.  db_private_free () gives either back to where it came from. */
+static void *
+eb_plan_alloc (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, size_t size)
+{
+  if (plan != NULL && plan->ctx != NULL && plan->ctx->ts == memctx_get_thread_state (thread_p))
+    {
+      void *p = memctx_alloc (plan->ctx, size);
+
+      if (p == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	}
+      return p;
+    }
+  return db_private_alloc (thread_p, size);
+}
+
 static int
-eb_grow (THREAD_ENTRY * thread_p, void **arr, int *cap, int n, size_t elem)
+eb_grow (EB_BUILD * b, void **arr, int *cap, int n, size_t elem)
 {
   void *p;
   int new_cap;
@@ -909,7 +936,15 @@ eb_grow (THREAD_ENTRY * thread_p, void **arr, int *cap, int n, size_t elem)
       return NO_ERROR;
     }
   new_cap = (*cap == 0) ? 8 : (*cap * 2);
-  p = db_private_realloc (thread_p, *arr, elem * new_cap);
+  if (*arr == NULL)
+    {
+      p = eb_plan_alloc (b->thread_p, b->plan, elem * new_cap);
+    }
+  else
+    {
+      /* resized where it lives: the plan's context, or the private heap */
+      p = db_private_realloc (b->thread_p, *arr, elem * new_cap);
+    }
   if (p == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -927,6 +962,21 @@ eb_arena_alloc (EXPR_BATCH_PLAN * plan, size_t bytes)
   char *p;
 
   bytes = (bytes + EB_LINE - 1) & ~((size_t) EB_LINE - 1);
+  if (plan->ctx != NULL && plan->arena_ctx == NULL && plan->arena == 0)
+    {
+      /* the lines are never freed one by one: a row context bumps them out with no header */
+      plan->arena_ctx = memctx_create (plan->ctx, "expr_batch_arena", MEMCTX_ROW, NULL);
+    }
+  if (plan->arena_ctx != NULL)
+    {
+      p = (char *) memctx_alloc (plan->arena_ctx, bytes + EB_LINE - 1);
+      if (p == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bytes + EB_LINE - 1);
+	  return NULL;
+	}
+      return (char *) (((uintptr_t) p + EB_LINE - 1) & ~((uintptr_t) EB_LINE - 1));
+    }
   if (plan->arena == 0)
     {
       plan->arena = db_create_ostk_heap (EB_BLOCK_BYTES);
@@ -1005,8 +1055,8 @@ eb_new_vec (EB_BUILD * b, int kind, int etype, DB_TYPE dbtype)
   EB_VEC *v;
   int cap = b->cap_vecs;
 
-  if (eb_grow (b->thread_p, (void **) &plan->vecs, &cap, plan->n_vecs, sizeof (EB_VEC)) != NO_ERROR
-      || eb_grow (b->thread_p, (void **) &plan->vsrc, &b->cap_vecs, plan->n_vecs, sizeof (EB_VEC_SRC)) != NO_ERROR)
+  if (eb_grow (b, (void **) &plan->vecs, &cap, plan->n_vecs, sizeof (EB_VEC)) != NO_ERROR
+      || eb_grow (b, (void **) &plan->vsrc, &b->cap_vecs, plan->n_vecs, sizeof (EB_VEC_SRC)) != NO_ERROR)
     {
       return -1;
     }
@@ -1105,8 +1155,8 @@ eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid)
   {
     int cap = b->cap_cols;
 
-    if (eb_grow (b->thread_p, (void **) &plan->cols, &cap, plan->n_cols, sizeof (EB_COL)) != NO_ERROR
-	|| eb_grow (b->thread_p, (void **) &b->col_loc, &b->cap_cols, plan->n_cols, sizeof (EB_LOC)) != NO_ERROR)
+    if (eb_grow (b, (void **) &plan->cols, &cap, plan->n_cols, sizeof (EB_COL)) != NO_ERROR
+	|| eb_grow (b, (void **) &b->col_loc, &b->cap_cols, plan->n_cols, sizeof (EB_LOC)) != NO_ERROR)
       {
 	return -1;
       }
@@ -1176,7 +1226,7 @@ eb_emit (EB_BUILD * b, int op, int in1, int in2, int etype, DB_TYPE result_type,
 	  return ER_FAILED;
 	}
     }
-  if (eb_grow (b->thread_p, (void **) &plan->steps, &b->cap_steps, plan->n_steps, sizeof (EB_STEP)) != NO_ERROR)
+  if (eb_grow (b, (void **) &plan->steps, &b->cap_steps, plan->n_steps, sizeof (EB_STEP)) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -1220,7 +1270,7 @@ eb_build_slot_map (EB_BUILD * b)
 	{
 	  if (r->value.type == TYPE_ATTR_ID && r->value.vfetch_to != NULL)
 	    {
-	      if (eb_grow (b->thread_p, (void **) &b->slots, &b->cap_slots, n, sizeof (EB_SLOT_MAP)) != NO_ERROR)
+	      if (eb_grow (b, (void **) &b->slots, &b->cap_slots, n, sizeof (EB_SLOT_MAP)) != NO_ERROR)
 		{
 		  return ER_FAILED;
 		}
@@ -1384,8 +1434,8 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
 	}
     }
   cap = b->cap_leaves;
-  if (eb_grow (b->thread_p, (void **) &plan->leaves, &cap, plan->n_leaves, sizeof (EB_LEAF)) != NO_ERROR
-      || eb_grow (b->thread_p, (void **) &plan->lsrc, &b->cap_leaves, plan->n_leaves, sizeof (EB_LEAF_SRC)) != NO_ERROR)
+  if (eb_grow (b, (void **) &plan->leaves, &cap, plan->n_leaves, sizeof (EB_LEAF)) != NO_ERROR
+      || eb_grow (b, (void **) &plan->lsrc, &b->cap_leaves, plan->n_leaves, sizeof (EB_LEAF_SRC)) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -1539,8 +1589,8 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
       return NO_ERROR;
     }
   cap = b->cap_leaves;
-  if (eb_grow (b->thread_p, (void **) &plan->leaves, &cap, plan->n_leaves, sizeof (EB_LEAF)) != NO_ERROR
-      || eb_grow (b->thread_p, (void **) &plan->lsrc, &b->cap_leaves, plan->n_leaves, sizeof (EB_LEAF_SRC)) != NO_ERROR)
+  if (eb_grow (b, (void **) &plan->leaves, &cap, plan->n_leaves, sizeof (EB_LEAF)) != NO_ERROR
+      || eb_grow (b, (void **) &plan->lsrc, &b->cap_leaves, plan->n_leaves, sizeof (EB_LEAF_SRC)) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -1608,8 +1658,8 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
       return NO_ERROR;
     }
   cap = b->cap_leaves;
-  if (eb_grow (b->thread_p, (void **) &plan->leaves, &cap, plan->n_leaves, sizeof (EB_LEAF)) != NO_ERROR
-      || eb_grow (b->thread_p, (void **) &plan->lsrc, &b->cap_leaves, plan->n_leaves, sizeof (EB_LEAF_SRC)) != NO_ERROR)
+  if (eb_grow (b, (void **) &plan->leaves, &cap, plan->n_leaves, sizeof (EB_LEAF)) != NO_ERROR
+      || eb_grow (b, (void **) &plan->lsrc, &b->cap_leaves, plan->n_leaves, sizeof (EB_LEAF_SRC)) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -2211,8 +2261,8 @@ eb_add_or_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const int *len, i
     }
   memcpy (or_len, len, sizeof (int) * nd);
   cap = b->cap_leaves;
-  if (eb_grow (b->thread_p, (void **) &plan->leaves, &cap, plan->n_leaves, sizeof (EB_LEAF)) != NO_ERROR
-      || eb_grow (b->thread_p, (void **) &plan->lsrc, &b->cap_leaves, plan->n_leaves, sizeof (EB_LEAF_SRC)) != NO_ERROR)
+  if (eb_grow (b, (void **) &plan->leaves, &cap, plan->n_leaves, sizeof (EB_LEAF)) != NO_ERROR
+      || eb_grow (b, (void **) &plan->lsrc, &b->cap_leaves, plan->n_leaves, sizeof (EB_LEAF_SRC)) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -2246,7 +2296,7 @@ eb_build_filter_interpreted (EB_BUILD * b)
     {
       return eb_decline (b, "the data filter is interpreted");
     }
-  plan->kid_leaf = (int *) db_private_alloc (b->thread_p, sizeof (int) * n);
+  plan->kid_leaf = (int *) eb_plan_alloc (b->thread_p, plan, sizeof (int) * n);
   if (plan->kid_leaf == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -2303,7 +2353,7 @@ eb_build_filter (EB_BUILD * b)
       return eb_decline (b, "the data filter is not an AND chain of comparisons");
     }
   plan->filter = b->in->scan_pred_compiled;
-  plan->kid_leaf = (int *) db_private_alloc (b->thread_p, sizeof (int) * MAX (1, n_kids));
+  plan->kid_leaf = (int *) eb_plan_alloc (b->thread_p, plan, sizeof (int) * MAX (1, n_kids));
   if (plan->kid_leaf == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -2623,7 +2673,7 @@ eb_build_rtf_leaf (EB_BUILD * b)
 	}
 
       int *kids = (plan->kid_leaf == NULL)
-	? (int *) db_private_alloc (b->thread_p, sizeof (int) * (plan->n_kids + 1))
+	? (int *) eb_plan_alloc (b->thread_p, plan, sizeof (int) * (plan->n_kids + 1))
 	: (int *) db_private_realloc (b->thread_p, plan->kid_leaf, sizeof (int) * (plan->n_kids + 1));
       if (kids == NULL)
 	{
@@ -2654,7 +2704,7 @@ eb_build_shared (EB_BUILD * b)
     {
       return NO_ERROR;
     }
-  plan->shared = (EB_SHARE *) db_private_alloc (b->thread_p, sizeof (EB_SHARE) * n);
+  plan->shared = (EB_SHARE *) eb_plan_alloc (b->thread_p, plan, sizeof (EB_SHARE) * n);
   if (plan->shared == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -2737,7 +2787,7 @@ eb_build_proj (EB_BUILD * b)
     {
       return NO_ERROR;
     }
-  plan->proj = (EB_PROJ *) db_private_alloc (b->thread_p, sizeof (EB_PROJ) * list->valptr_cnt);
+  plan->proj = (EB_PROJ *) eb_plan_alloc (b->thread_p, plan, sizeof (EB_PROJ) * list->valptr_cnt);
   if (plan->proj == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -2875,8 +2925,8 @@ eb_build_hbuild (EB_BUILD * b)
 
   tl = hb->type_list;
   col_cnt = tl->type_cnt;
-  keys = (EB_RTF_KEY *) db_private_alloc (b->thread_p, sizeof (EB_RTF_KEY) * hb->key_cnt);
-  hcols = (EB_HBUILD_COL *) db_private_alloc (b->thread_p, sizeof (EB_HBUILD_COL) * col_cnt);
+  keys = (EB_RTF_KEY *) eb_plan_alloc (b->thread_p, plan, sizeof (EB_RTF_KEY) * hb->key_cnt);
+  hcols = (EB_HBUILD_COL *) eb_plan_alloc (b->thread_p, plan, sizeof (EB_HBUILD_COL) * col_cnt);
   if (keys == NULL || hcols == NULL)
     {
       db_private_free_and_init (b->thread_p, keys);
@@ -3668,7 +3718,7 @@ eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b)
     {
       return eb_decline (b, "no aggregate");
     }
-  plan->aggs = (EB_AGG *) db_private_alloc (b->thread_p, sizeof (EB_AGG) * n);
+  plan->aggs = (EB_AGG *) eb_plan_alloc (b->thread_p, plan, sizeof (EB_AGG) * n);
   if (plan->aggs == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -3918,14 +3968,14 @@ eb_build_gby (EB_BUILD * b)
     }
 
   /* the key columns: their bytes only */
-  plan->keys = (EB_KEY *) db_private_alloc (b->thread_p, sizeof (EB_KEY) * g->n_keys);
+  plan->keys = (EB_KEY *) eb_plan_alloc (b->thread_p, plan, sizeof (EB_KEY) * g->n_keys);
   if (plan->keys == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   memset (plan->keys, 0, sizeof (EB_KEY) * g->n_keys);
   plan->n_keys = g->n_keys;
-  plan->reprs[0].keys = (EB_LOC *) db_private_alloc (b->thread_p, sizeof (EB_LOC) * g->n_keys);
+  plan->reprs[0].keys = (EB_LOC *) eb_plan_alloc (b->thread_p, plan, sizeof (EB_LOC) * g->n_keys);
   if (plan->reprs[0].keys == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -4181,13 +4231,23 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
       *why_not = "neither a filter nor an aggregate for the batch to run";
       return NULL;
     }
-  plan = (EXPR_BATCH_PLAN *) db_private_alloc (thread_p, sizeof (EXPR_BATCH_PLAN));
-  if (plan == NULL)
-    {
-      *why_not = "out of memory";
-      return NULL;
-    }
-  memset (plan, 0, sizeof (*plan));
+  {
+    /* under an execution context the plan takes a context of its own, which the plan's free deletes in one go; without
+     * one (a parallel worker, a statement not run by qexec_execute_query (), contexts off) the private heap as before */
+    MEMCTX *query_ctx = memctx_get_thread_state (thread_p)->query;
+    MEMCTX *ctx = (query_ctx != NULL) ? memctx_create (query_ctx, "expr_batch_plan", MEMCTX_GENERAL, NULL) : NULL;
+
+    plan = (EXPR_BATCH_PLAN *) ((ctx != NULL) ? memctx_alloc (ctx, sizeof (EXPR_BATCH_PLAN))
+				: db_private_alloc (thread_p, sizeof (EXPR_BATCH_PLAN)));
+    if (plan == NULL)
+      {
+	memctx_delete (ctx);
+	*why_not = "out of memory";
+	return NULL;
+      }
+    memset (plan, 0, sizeof (*plan));
+    plan->ctx = ctx;
+  }
   b.plan = plan;
 
   rc = eb_build_slot_map (&b);
@@ -4303,7 +4363,8 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
   return plan;
 }
 
-/* the plan and its arrays are the scan's thread's (its private heap): freed by the thread that built them */
+/* the plan and its arrays are the scan's thread's (its context or its private heap): freed by the thread that built
+ * them */
 void
 expr_batch_plan_free (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan)
 {
@@ -4317,6 +4378,26 @@ expr_batch_plan_free (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan)
     {
       db_destroy_ostk_heap (plan->arena);
       plan->arena = 0;
+    }
+  if (plan->ctx != NULL)
+    {
+      MEMCTX *ctx = plan->ctx;
+
+      /* the plan, its arrays and its arena go with the context; only a representation another thread learned
+       * (eb_plan_alloc () gave it the private heap) is freed one by one */
+      for (i = 0; i < EB_MAX_REPRS; i++)
+	{
+	  if (plan->reprs[i].cols != NULL && !memctx_owns_ptr (plan->reprs[i].cols))
+	    {
+	      db_private_free_and_init (thread_p, plan->reprs[i].cols);
+	    }
+	  if (plan->reprs[i].keys != NULL && !memctx_owns_ptr (plan->reprs[i].keys))
+	    {
+	      db_private_free_and_init (thread_p, plan->reprs[i].keys);
+	    }
+	}
+      memctx_delete (ctx);
+      return;
     }
   for (i = 0; i < EB_MAX_REPRS; i++)
     {
@@ -7624,7 +7705,7 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
     }
   if (plan->n_cols > 0)
     {
-      cols = (EB_LOC *) db_private_alloc (thread_p, sizeof (EB_LOC) * plan->n_cols);
+      cols = (EB_LOC *) eb_plan_alloc (thread_p, plan, sizeof (EB_LOC) * plan->n_cols);
       if (cols == NULL)
 	{
 	  ok = false;
@@ -7633,7 +7714,7 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
     }
   if (plan->n_keys > 0)
     {
-      keys = (EB_LOC *) db_private_alloc (thread_p, sizeof (EB_LOC) * plan->n_keys);
+      keys = (EB_LOC *) eb_plan_alloc (thread_p, plan, sizeof (EB_LOC) * plan->n_keys);
       if (keys == NULL)
 	{
 	  ok = false;

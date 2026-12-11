@@ -94,6 +94,30 @@ retry:
     return stat_id;
   }
 
+  int memory_monitor::find_named_stat_id (const char *name)
+  {
+    int stat_id;
+
+retry:
+    const auto search = m_stat_name_map.find (name);
+    if (search != m_stat_name_map.end ())
+      {
+	return search->second;
+      }
+
+    // as find_stat_id (): an id is taken before the insert, and a lost race leaves it unused
+    stat_id = m_next_stat_id++;
+    if (stat_id >= MMON_MAP_RESERVE_SIZE)
+      {
+	return -1;
+      }
+    if (!m_stat_name_map.insert (std::pair <std::string, int> (name, stat_id)).second)
+      {
+	goto retry;
+      }
+    return stat_id;
+  }
+
   // shards are read one after another while other threads count, so a sum can include a free but not its allocation
   // and dip below zero for a moment
   static uint64_t

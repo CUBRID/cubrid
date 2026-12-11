@@ -126,6 +126,10 @@ namespace cubmem
       inline int get_target_pos ();
       inline void add_stat (char *ptr, const size_t size, const char *file, const int line);
       inline void sub_stat (char *ptr);
+      // a stat the caller names itself instead of a call site: memory a module hands out from blocks it took with
+      // one malloc-free allocation (memory_context.c charges its blocks to "memctx:<context name>")
+      int find_named_stat_id (const char *name);
+      inline void add_named_usage (int stat_id, int64_t delta);
       void aggregate_server_info (MMON_SERVER_INFO &server_info);
       void finalize_dump ();
 #if (MMON_DEBUG_LEVEL == 1) || (MMON_DEBUG_LEVEL == 3)
@@ -265,6 +269,16 @@ namespace cubmem
 #endif
   }
 
+  // delta may be negative: the counters are unsigned and wrap back when the usage goes away again
+  inline void memory_monitor::add_named_usage (int stat_id, int64_t delta)
+  {
+    shard &s = get_shard ();
+
+    assert (stat_id >= 0 && stat_id < MMON_MAP_RESERVE_SIZE);
+    s.total_mem_usage += (uint64_t) delta;
+    s.stat_mem_usage[stat_id] += (uint64_t) delta;
+  }
+
   inline void memory_monitor::sub_stat (char *ptr)
   {
     size_t allocated_size = malloc_usable_size ((void *)ptr);
@@ -328,6 +342,17 @@ inline void mmon_sub_stat (char *ptr)
   assert (ptr != NULL);
 
   cubmem::mmon_Gl->sub_stat (ptr);
+}
+
+// the stat named name ("memctx:..."), -1 when the monitor is off or has no memory for the name
+extern int mmon_get_named_stat_id (const char *name);
+
+inline void mmon_add_named_usage (int stat_id, int64_t delta)
+{
+  if (stat_id >= 0 && mmon_is_memory_monitor_enabled ())
+    {
+      cubmem::mmon_Gl->add_named_usage (stat_id, delta);
+    }
 }
 #endif // !WINDOWS
 #endif // _MEMORY_MONITOR_SR_HPP_

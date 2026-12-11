@@ -47,7 +47,7 @@ namespace parallel_scan
       m_scan_stats (nullptr),
       m_on_trace (false)
   {
-    m_scan_pred = { nullptr, nullptr, nullptr };
+    m_scan_pred = { nullptr, nullptr, nullptr, nullptr };
     m_tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
   }
 

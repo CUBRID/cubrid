@@ -164,6 +164,7 @@ namespace cubthread
     , uuidv7_seq (0)
 #if defined (SERVER_MODE)
     , m_slot (nullptr)
+    , memctx ()
 #endif
       // private:
     , m_id ()
@@ -327,6 +328,11 @@ namespace cubthread
     m_pending_record_scratch.in_use = false;
 
     end_resource_tracks ();
+
+#if defined (SERVER_MODE)
+    /* the blocks this thread kept for its next query go back to the system */
+    memctx_thread_final (&memctx);
+#endif
 
     db_destroy_private_heap (this, private_heap_id);
 

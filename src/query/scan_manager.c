@@ -150,6 +150,8 @@ static int scan_Iscan_oid_buf_list_count = 0;
 
 #define SCAN_ISCAN_OID_BUF_LIST_DEFAULT_SIZE 10
 
+static void scan_memctx_start (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
+static void scan_memctx_close (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static void scan_init_scan_pred (SCAN_PRED * scan_pred_p, regu_variable_list_node * regu_list, PRED_EXPR * pred_expr,
 				 PR_EVAL_FNC pr_eval_fnc);
 static void scan_init_scan_attrs (SCAN_ATTRS * scan_attrs_p, int num_attrs, ATTR_ID * attr_ids,
@@ -670,6 +672,123 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
   return S_SUCCESS;
 }
 
+/* the data filter a heap or index scan evaluates through eval_data_filter (), NULL for any other scan */
+static SCAN_PRED *
+scan_memctx_data_filter (SCAN_ID * scan_id)
+{
+  switch (scan_id->type)
+    {
+    case S_HEAP_SCAN:
+      return &scan_id->s.hsid.scan_pred;
+    case S_INDX_SCAN:
+      return &scan_id->s.isid.scan_pred;
+    default:
+      return NULL;
+    }
+}
+
+/* whether the scan's contexts were made for the execution now running on the thread of ts */
+static bool
+scan_memctx_is_current (const SCAN_ID * scan_id, const MEMCTX_THREAD * ts)
+{
+  return ts->query != NULL && ts->query->serial == scan_id->memctx_serial;
+}
+
+/*
+ * scan_memctx_start () - give a heap or index scan's data filter a row context, for scan_start_scan ()
+ *   scan_id(in/out): the scan
+ *
+ * Under the execution context of the running qexec_execute_query (), the scan takes a scan context (GENERAL) and a row
+ * context (ROW) under it.  eval_data_filter () rewinds the row context before each row and makes it current while it
+ * evaluates the predicates, so the values the evaluation computes (strings, conversions) take a pointer bump instead of
+ * a private heap allocation and free.  Only a data filter whose values cannot outlive the row qualifies
+ * (eval_pred_row_ctx_eligible ()); it is decided once per open.  A rescan (an inner scan of a join, started again for
+ * every outer row) keeps the contexts it has.  Other scans keep the private heap: their rows do not go through
+ * eval_data_filter (), or they run on workers that have no execution context (parallel scans).
+ */
+static void
+scan_memctx_start (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
+{
+  SCAN_PRED *data_filter = scan_memctx_data_filter (scan_id);
+  MEMCTX_THREAD *ts;
+
+  if (data_filter == NULL || data_filter->pred_expr == NULL || data_filter->pr_eval_fnc == NULL)
+    {
+      return;
+    }
+  ts = memctx_get_thread_state (thread_p);
+  if (scan_id->memctx_scan != NULL)
+    {
+      if (scan_memctx_is_current (scan_id, ts))
+	{
+	  return;
+	}
+      /* made for an execution that is over: its delete took them */
+      scan_id->memctx_scan = NULL;
+      scan_id->memctx_row = NULL;
+      data_filter->row_ctx = NULL;
+    }
+  if (ts->query == NULL)
+    {
+      return;
+    }
+  if (scan_id->memctx_row_state == 0)
+    {
+      scan_id->memctx_row_state = eval_pred_row_ctx_eligible (data_filter->pred_expr) ? 1 : 2;
+    }
+  if (scan_id->memctx_row_state != 1)
+    {
+      return;
+    }
+
+  /* no context, no harm: the filter keeps the private heap */
+  scan_id->memctx_scan = memctx_create (ts->query, "scan", MEMCTX_GENERAL, thread_p);
+  if (scan_id->memctx_scan == NULL)
+    {
+      return;
+    }
+  scan_id->memctx_row = memctx_create (scan_id->memctx_scan, "scan_row", MEMCTX_ROW, thread_p);
+  if (scan_id->memctx_row == NULL)
+    {
+      memctx_delete (scan_id->memctx_scan);
+      scan_id->memctx_scan = NULL;
+      return;
+    }
+  scan_id->memctx_serial = ts->query->serial;
+  data_filter->row_ctx = scan_id->memctx_row;
+}
+
+/*
+ * scan_memctx_close () - delete the scan's contexts, for scan_close_scan ()
+ *
+ * Contexts made for an execution that is over, or by another thread, are only forgotten: their execution context's
+ * delete takes (or took) them.  The values the row context gave may still be referenced by the predicate's nodes and
+ * the attribute caches until the execution clears them; they are flat (eval_pred_row_ctx_eligible ()), so clearing
+ * them reads nothing of the released memory, and a free of a row context's pointer does nothing (memctx_free ()).
+ */
+static void
+scan_memctx_close (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
+{
+  SCAN_PRED *data_filter;
+
+  if (scan_id->memctx_scan == NULL)
+    {
+      return;
+    }
+  if (scan_memctx_is_current (scan_id, memctx_get_thread_state (thread_p)))
+    {
+      /* the row context goes with it */
+      memctx_delete (scan_id->memctx_scan);
+    }
+  scan_id->memctx_scan = NULL;
+  scan_id->memctx_row = NULL;
+  data_filter = scan_memctx_data_filter (scan_id);
+  if (data_filter != NULL)
+    {
+      data_filter->row_ctx = NULL;
+    }
+}
+
 /*
  * scan_init_scan_pred () - initialize SCAN_PRED structure
  *   return: none
@@ -683,6 +802,7 @@ scan_init_scan_pred (SCAN_PRED * scan_pred_p, regu_variable_list_node * regu_lis
   scan_pred_p->regu_list = regu_list;
   scan_pred_p->pred_expr = pred_expr;
   scan_pred_p->pr_eval_fnc = pr_eval_fnc;
+  scan_pred_p->row_ctx = NULL;
 }
 
 /*
@@ -2730,6 +2850,12 @@ scan_init_scan_id (SCAN_ID * scan_id, bool mvcc_select_lock_needed, SCAN_OPERATI
   scan_id->val_list = val_list;	/* points to the XASL tree */
   scan_id->vd = vd;		/* set value descriptor pointer */
   scan_id->scan_immediately_stop = false;
+
+  /* contexts come with scan_start_scan (); a pointer from an earlier open is not followed (scan_memctx_start ()) */
+  scan_id->memctx_scan = NULL;
+  scan_id->memctx_row = NULL;
+  scan_id->memctx_serial = 0;
+  scan_id->memctx_row_state = 0;
 }
 
 /*
@@ -4645,6 +4771,8 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       goto exit_on_error;
     }				/* switch (scan_id->type) */
 
+  scan_memctx_start (thread_p, scan_id);
+
   /* set scan status as started */
   scan_id->position = S_BEFORE;
   scan_id->direction = S_FORWARD;
@@ -5445,6 +5573,8 @@ scan_close_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       /* S_VALUES_SCAN */
       break;
     }
+
+  scan_memctx_close (thread_p, scan_id);
 
   scan_id->status = S_CLOSED;
 }

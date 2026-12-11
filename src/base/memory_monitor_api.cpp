@@ -88,4 +88,27 @@ void mmon_aggregate_server_info (MMON_SERVER_INFO &server_info)
 {
   mmon_Gl->aggregate_server_info (server_info);
 }
+
+int mmon_get_named_stat_id (const char *name)
+{
+  int stat_id = -1;
+
+  if (!mmon_is_memory_monitor_enabled ())
+    {
+      return -1;
+    }
+  // the lookup builds std::string keys, which come back into the global operator new (as mmon_add_stat ())
+  mmon_untracked = true;
+  try
+    {
+      stat_id = mmon_Gl->find_named_stat_id (name);
+    }
+  catch (const std::bad_alloc &)
+    {
+      // no memory for the name: the blocks stay untracked
+      stat_id = -1;
+    }
+  mmon_untracked = false;
+  return stat_id;
+}
 #endif // !WINDOWS

@@ -96,6 +96,9 @@ struct scan_pred
   regu_variable_list_node *regu_list;	/* regu list for predicates (or filters) */
   PRED_EXPR *pred_expr;		/* predicate expressions */
   PR_EVAL_FNC pr_eval_fnc;	/* predicate evaluation function */
+  /* the row context eval_data_filter () rewinds and makes current while it evaluates pred_expr: the scan's
+   * memctx_row (scan_memctx_start ()), on the scan's own thread; NULL for none */
+  struct memctx *row_ctx;
 };
 
 /* attributes information of scan */
@@ -108,6 +111,8 @@ struct scan_attrs
 };
 
 /* informations that are need for applying filter (predicate) */
+struct memctx;
+
 typedef struct filter_info FILTER_INFO;
 struct filter_info
 {
@@ -147,6 +152,7 @@ extern PR_EVAL_FNC eval_fnc (THREAD_ENTRY * thread_p, const PRED_EXPR * pr, DB_T
 extern DB_LOGICAL eval_data_filter (THREAD_ENTRY * thread_p, OID * oid, RECDES * recdes, HEAP_SCANCACHE * scan_cache,
 				    FILTER_INFO * filter);
 extern void eval_data_filter_ensure_prog (THREAD_ENTRY * thread_p, FILTER_INFO * filter);
+extern bool eval_pred_row_ctx_eligible (const PRED_EXPR * pr);
 extern DB_LOGICAL eval_key_filter (THREAD_ENTRY * thread_p, DB_VALUE * value, int prefix_size, DB_VALUE * prefix_value,
 				   FILTER_INFO * filter);
 extern DB_LOGICAL update_logical_result (THREAD_ENTRY * thread_p, DB_LOGICAL ev_res, int *qualification);

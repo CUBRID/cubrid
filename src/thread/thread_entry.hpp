@@ -31,6 +31,7 @@
 #include "lock_deferred_wake.hpp"
 #include "lockfree_transaction_def.hpp"
 #include "log_lsa.hpp"      // for LOG_LSA (oos_published_ref)
+#include "memory_context.h" // for MEMCTX_THREAD
 #include "porting.h"        // for pthread_mutex_t, drand48_data
 #include "system.h"         // for UINTPTR, INT64, HL_HEAPID
 
@@ -407,6 +408,12 @@ namespace cubthread
 #if defined (SERVER_MODE)
       /* concurrency slot held by the entry; only set for workers from an elastic worker pool */
       std::unique_ptr<cubthread::concurrency_slot> m_slot;
+
+      /* memory contexts (memory_context.h): the context db_private_alloc () takes from while a window is switched,
+       * the execution context of the running qexec_execute_query (), and the blocks this thread's contexts released
+       * (kept for its next query).  Only the thread holding the entry touches it; the blocks go back when the entry
+       * is destroyed (clear_resources ()). */
+      MEMCTX_THREAD memctx;
 #endif
 
       thread_id_t get_id ();

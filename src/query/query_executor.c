@@ -91,6 +91,7 @@
 #include "subquery_cache.h"
 #include "query_hash_join.h"
 #include "memoize.hpp"
+#include "memory_context.h"
 #include "memory_private_allocator.hpp"
 #include "ftab_set.hpp"
 
@@ -28299,6 +28300,34 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   // *INDENT-OFF*
   scope_exit classrepr_unpin {[] { heap_classrepr_pin_end (); }};
   scope_exit class_stats_memo_free {[&xasl_state] { qdata_free_class_stats_memo (&xasl_state.vd); }};
+  // *INDENT-ON*
+
+  /* The execution context: the contexts of this execution (a scan's, a page batch plan's) hang under it, and its
+   * delete takes what any of them still holds when the execution ends, on every exit.  It is a local: an execution
+   * that allocates nothing from contexts takes no block.  A nested execution (a stored procedure's statement run from
+   * a row of this one) has its own, and never allocates into its caller's row context; both are given back as they
+   * were.  When contexts are off (memctx_enable=no, or no address range) everything takes the private heap. */
+  MEMCTX exec_ctx;
+  MEMCTX_THREAD *memctx_ts = memctx_get_thread_state (thread_p);
+  MEMCTX *memctx_saved_query = memctx_ts->query;
+  MEMCTX *memctx_saved_current = memctx_ts->current;
+  const int memctx_live_before = memctx_ts->live_contexts;
+  const bool exec_ctx_on = (memctx_init (&exec_ctx, NULL, "qexec_execute_query", MEMCTX_GENERAL, thread_p) == NO_ERROR);
+
+  memctx_ts->query = exec_ctx_on ? &exec_ctx : NULL;
+  memctx_ts->current = NULL;
+  // *INDENT-OFF*
+  scope_exit memctx_end {[&] ()
+    {
+      if (exec_ctx_on)
+	{
+	  memctx_delete (&exec_ctx);
+	}
+      /* every context of the execution went with exec_ctx: nothing it made outlives it */
+      assert (memctx_ts->live_contexts == memctx_live_before);
+      memctx_ts->query = memctx_saved_query;
+      memctx_ts->current = memctx_saved_current;
+    }};
   // *INDENT-ON*
 
 #if defined(CUBRID_DEBUG)

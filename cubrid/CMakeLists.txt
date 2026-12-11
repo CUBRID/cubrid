@@ -105,6 +105,7 @@ set(BASE_SOURCES
   ${BASE_DIR}/lockfree_transaction_system.cpp
   ${BASE_DIR}/mem_block.cpp
   ${BASE_DIR}/memory_alloc.c
+  ${BASE_DIR}/memory_context.c
   ${BASE_DIR}/memory_hash.c
   ${BASE_DIR}/memory_monitor_api.cpp
   ${BASE_DIR}/memory_monitor_sr.cpp
@@ -164,6 +165,7 @@ set (BASE_HEADERS
   ${BASE_DIR}/lockfree_transaction_table.hpp
   ${BASE_DIR}/lockfree_transaction_system.hpp
   ${BASE_DIR}/mem_block.hpp
+  ${BASE_DIR}/memory_context.h
   ${BASE_DIR}/memory_cwrapper.h
   ${BASE_DIR}/memory_wrapper.hpp
   ${BASE_DIR}/memory_monitor_common.hpp

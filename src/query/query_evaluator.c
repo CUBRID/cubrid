@@ -44,6 +44,7 @@
 #include "expr_compile.h"
 #include "dbtype.h"
 #include "language_support.h"
+#include "memory_context.h"
 #include "string_opfunc.h"
 #include "thread_entry.hpp"
 #include "xasl_predicate.hpp"
@@ -3283,6 +3284,239 @@ eval_disable_lazy_read (HEAP_CACHE_ATTRINFO * attr_cache)
 }
 
 /*
+ * Row contexts of a data filter (CBRD-28848)
+ *
+ * eval_data_filter () rewinds the scan's row context and makes it current while the predicates evaluate, so what the
+ * evaluation allocates through db_private_alloc () -- the values it computes -- is gone at the next row's rewind.  That
+ * is right only for values nothing reads or clears after the next rewind.  The walk below admits a filter only when
+ * every such value is one of them; the audit behind each rule is in CBRD-28848 1단계-행값-소비자-감사.md:
+ *   - a value kept for the whole execution must not come from a row: an arithmetic node over constant operands is
+ *     computed once and kept (FETCH_ALL_CONST), so every arithmetic node needs an operand that changes with the row,
+ *     or a predicate (CASE, DECODE, IF), which are never kept;
+ *   - a value cleared after the rewind must be flat: pr_clear_value () of a string reads only the DB_VALUE (and the
+ *     free of a row context's pointer does nothing), while a set, a JSON document or a LOB is walked through memory the
+ *     rewind may have reused.  Every node that computes a value, every converting regu, and every attribute the
+ *     filter reads must have a flat type (an attribute value is cleared at the next row's read, before the rewind,
+ *     but also by heap_attrinfo_end () at the end of the execution, after the scan's contexts are gone);
+ *   - nothing that keeps state beyond the row: a subquery (TYPE_CONSTANT with a linked XASL, TYPE_LIST_ID), a
+ *     stored procedure, a function (TYPE_FUNC: JSON, REGEXP and others cache values and compiled patterns), RLIKE
+ *     (the term keeps its compiled pattern), and the operators fetch_opcode_caches () names for keeping state of their
+ *     own (serials, session variables, random numbers, statistics, CONNECT BY, PREDICATE), plus INDEX_CARDINALITY,
+ *     which reads the catalog;
+ *   - the compiled form (expr_compile.c) runs the same tree; what it keeps for the execution (the prologues, a pinned
+ *     host variable, a step computed once) it computes with the row context switched off.
+ * A tree deeper than EVAL_ROW_CTX_MAX_DEPTH keeps the private heap: the walk stays bounded.
+ */
+#define EVAL_ROW_CTX_MAX_DEPTH 32
+
+static bool eval_row_ctx_regu_ok (const REGU_VARIABLE * regu, bool * varies, int depth);
+static bool eval_row_ctx_pred_ok (const PRED_EXPR * pr, int depth);
+
+/* a value of the type owns at most one flat buffer: clearing it reads nothing but the DB_VALUE */
+static bool
+eval_row_ctx_flat_type (DB_TYPE type)
+{
+  switch (type)
+    {
+    case DB_TYPE_NULL:
+    case DB_TYPE_INTEGER:
+    case DB_TYPE_SHORT:
+    case DB_TYPE_BIGINT:
+    case DB_TYPE_FLOAT:
+    case DB_TYPE_DOUBLE:
+    case DB_TYPE_NUMERIC:
+    case DB_TYPE_MONETARY:
+    case DB_TYPE_DATE:
+    case DB_TYPE_TIME:
+    case DB_TYPE_TIMESTAMP:
+    case DB_TYPE_TIMESTAMPTZ:
+    case DB_TYPE_TIMESTAMPLTZ:
+    case DB_TYPE_DATETIME:
+    case DB_TYPE_DATETIMETZ:
+    case DB_TYPE_DATETIMELTZ:
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+    case DB_TYPE_BIT:
+    case DB_TYPE_VARBIT:
+    case DB_TYPE_ENUMERATION:
+    case DB_TYPE_OID:
+      return true;
+    default:
+      return false;
+    }
+}
+
+static bool
+eval_row_ctx_flat_domain (const TP_DOMAIN * domain)
+{
+  return domain != NULL && eval_row_ctx_flat_type (TP_DOMAIN_TYPE (domain));
+}
+
+/* an arithmetic node: its value is kept only until the node's next evaluation, unless it is constant */
+static bool
+eval_row_ctx_arith_ok (const REGU_VARIABLE * regu, bool * varies, int depth)
+{
+  const ARITH_TYPE *arith = regu->value.arithptr;
+  bool operand_varies = false;
+
+  if (arith == NULL || depth > EVAL_ROW_CTX_MAX_DEPTH)
+    {
+      return false;
+    }
+  switch (arith->opcode)
+    {
+    case T_CASE:
+    case T_DECODE:
+    case T_IF:
+      /* their value is never kept for the execution (fetch_arith_caches ()) */
+      operand_varies = true;
+      break;
+    case T_INDEX_CARDINALITY:
+      return false;
+    default:
+      if (!fetch_opcode_caches (arith->opcode))
+	{
+	  /* an operator with state of its own: serial, variable, random number, statistic, CONNECT BY, PREDICATE */
+	  return false;
+	}
+      break;
+    }
+  if (!eval_row_ctx_flat_domain (arith->domain) || !eval_row_ctx_flat_domain (regu_produced_domain (regu)))
+    {
+      return false;
+    }
+  if (!eval_row_ctx_regu_ok (arith->leftptr, &operand_varies, depth + 1)
+      || !eval_row_ctx_regu_ok (arith->rightptr, &operand_varies, depth + 1)
+      || !eval_row_ctx_regu_ok (arith->thirdptr, &operand_varies, depth + 1))
+    {
+      return false;
+    }
+  if (arith->pred != NULL)
+    {
+      if (!eval_row_ctx_pred_ok (arith->pred, depth + 1))
+	{
+	  return false;
+	}
+      operand_varies = true;
+    }
+  if (!operand_varies)
+    {
+      /* constant operands: computed once and kept for the execution (FETCH_ALL_CONST) */
+      return false;
+    }
+  *varies = true;
+  return true;
+}
+
+/* an operand: true when what it computes or converts may live in a row context; *varies when it changes per row */
+static bool
+eval_row_ctx_regu_ok (const REGU_VARIABLE * regu, bool * varies, int depth)
+{
+  if (regu == NULL)
+    {
+      return true;
+    }
+  if (regu->conv != NULL && !eval_row_ctx_flat_domain (regu->domain))
+    {
+      /* the converted value is held by the regu (vfetch_to) until its next fetch */
+      return false;
+    }
+  switch (regu->type)
+    {
+    case TYPE_DBVAL:
+    case TYPE_POS_VALUE:
+      /* peeked: nothing is allocated, nothing changes per row */
+      return true;
+    case TYPE_CONSTANT:
+      if (regu->xasl != NULL)
+	{
+	  /* a subquery runs here, and its result may be cached across rows */
+	  return false;
+	}
+      *varies = true;
+      return true;
+    case TYPE_ATTR_ID:
+    case TYPE_SHARED_ATTR_ID:
+    case TYPE_CLASS_ATTR_ID:
+      if (!eval_row_ctx_flat_type (regu->value.attr_descr.type))
+	{
+	  return false;
+	}
+      *varies = true;
+      return true;
+    case TYPE_OID:
+    case TYPE_CLASSOID:
+      *varies = true;
+      return true;
+    case TYPE_INARITH:
+    case TYPE_OUTARITH:
+      return eval_row_ctx_arith_ok (regu, varies, depth);
+    default:
+      /* a function, a stored procedure, a subquery list, a value list ...: they keep values of their own */
+      return false;
+    }
+}
+
+static bool
+eval_row_ctx_pred_ok (const PRED_EXPR * pr, int depth)
+{
+  bool varies = false;
+
+  /* the chain of terms goes right (eval_pred () iterates it): walk it in a loop, recurse on the left only */
+  while (pr != NULL && pr->type == T_PRED)
+    {
+      if (depth > EVAL_ROW_CTX_MAX_DEPTH || !eval_row_ctx_pred_ok (pr->pe.m_pred.lhs, depth + 1))
+	{
+	  return false;
+	}
+      pr = pr->pe.m_pred.rhs;
+    }
+  if (pr == NULL)
+    {
+      return true;
+    }
+  if (depth > EVAL_ROW_CTX_MAX_DEPTH)
+    {
+      return false;
+    }
+  switch (pr->type)
+    {
+    case T_EVAL_TERM:
+      switch (pr->pe.m_eval_term.et_type)
+	{
+	case T_COMP_EVAL_TERM:
+	  return (eval_row_ctx_regu_ok (pr->pe.m_eval_term.et.et_comp.lhs, &varies, depth + 1)
+		  && eval_row_ctx_regu_ok (pr->pe.m_eval_term.et.et_comp.rhs, &varies, depth + 1));
+	case T_ALSM_EVAL_TERM:
+	  return (eval_row_ctx_regu_ok (pr->pe.m_eval_term.et.et_alsm.elem, &varies, depth + 1)
+		  && eval_row_ctx_regu_ok (pr->pe.m_eval_term.et.et_alsm.elemset, &varies, depth + 1));
+	case T_LIKE_EVAL_TERM:
+	  return (eval_row_ctx_regu_ok (pr->pe.m_eval_term.et.et_like.src, &varies, depth + 1)
+		  && eval_row_ctx_regu_ok (pr->pe.m_eval_term.et.et_like.pattern, &varies, depth + 1)
+		  && eval_row_ctx_regu_ok (pr->pe.m_eval_term.et.et_like.esc_char, &varies, depth + 1));
+	default:
+	  /* RLIKE keeps its compiled pattern in the term */
+	  return false;
+	}
+    case T_NOT_TERM:
+      return eval_row_ctx_pred_ok (pr->pe.m_not_term, depth + 1);
+    default:
+      return false;
+    }
+}
+
+/*
+ * eval_pred_row_ctx_eligible () - whether a data filter may evaluate in a row context (see the rules above)
+ *   return: true when nothing the evaluation allocates is read or cleared after the next row's rewind
+ *   pr(in): the data filter's predicate
+ */
+bool
+eval_pred_row_ctx_eligible (const PRED_EXPR * pr)
+{
+  return pr != NULL && eval_row_ctx_pred_ok (pr, 0);
+}
+
+/*
  * eval_data_filter_ensure_prog () - the data filter's compiled form
  *   filterp(in): the filter; its predicate root carries the compiled form (scan_prog)
  *
@@ -3375,6 +3609,8 @@ eval_data_filter (THREAD_ENTRY * thread_p, OID * oid, RECDES * recdesp, HEAP_SCA
   if (scan_predp->pr_eval_fnc && scan_predp->pred_expr)
     {
       PRED_EXPR *pred_root = scan_predp->pred_expr;
+      MEMCTX *row_ctx = scan_predp->row_ctx;
+      MEMCTX *saved_ctx = NULL;
 
       /* compiled form of the tree (expr_compile.h): the shape, the term kinds and the
        * operand types eval_pred () re-discovers per row are fixed in the XASL, so they
@@ -3388,6 +3624,15 @@ eval_data_filter (THREAD_ENTRY * thread_p, OID * oid, RECDES * recdesp, HEAP_SCA
 	   * stays on pr_eval_fnc without this call */
 	  eval_data_filter_ensure_prog (thread_p, filterp);
 	}
+      if (row_ctx != NULL)
+	{
+	  /* the previous row's values are gone: what the predicates compute now takes a pointer bump and goes at the
+	   * next row's rewind.  Only the evaluation is switched: the attribute values were read (and the previous ones
+	   * cleared) above, the value list is fetched below with the private heap. */
+	  assert (row_ctx->ts == memctx_get_thread_state (thread_p));
+	  memctx_reset (row_ctx);
+	  saved_ctx = memctx_thread_switch (row_ctx->ts, row_ctx);
+	}
       if (pred_root->scan_prog_state == 1)
 	{
 	  ev_res = expr_scan_pred_eval (pred_root->scan_prog, thread_p, filterp->val_descr, oid);
@@ -3395,6 +3640,10 @@ eval_data_filter (THREAD_ENTRY * thread_p, OID * oid, RECDES * recdesp, HEAP_SCA
       else
 	{
 	  ev_res = (*scan_predp->pr_eval_fnc) (thread_p, pred_root, filterp->val_descr, oid);
+	}
+      if (row_ctx != NULL)
+	{
+	  (void) memctx_thread_switch (row_ctx->ts, saved_ctx);
 	}
     }
 

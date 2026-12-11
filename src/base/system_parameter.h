@@ -601,8 +601,13 @@ enum param_id
 
   PRM_ID_MAX_PREPARED_TRANSACTIONS,
 
+  /* memory contexts of the query executor (memory_context.c) */
+  PRM_ID_MEMCTX_ENABLE,
+  PRM_ID_MEMCTX_RESERVE_SIZE,
+  PRM_ID_MEMCTX_THREAD_CACHE_SIZE,
+
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_MAX_PREPARED_TRANSACTIONS
+  PRM_LAST_ID = PRM_ID_MEMCTX_THREAD_CACHE_SIZE
 };
 typedef enum param_id PARAM_ID;
 

@@ -874,6 +874,10 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 
 #define PRM_NAME_MAX_PREPARED_TRANSACTIONS "max_prepared_transactions"
 
+#define PRM_NAME_MEMCTX_ENABLE "memctx_enable"
+#define PRM_NAME_MEMCTX_RESERVE_SIZE "memctx_reserve_size"
+#define PRM_NAME_MEMCTX_THREAD_CACHE_SIZE "memctx_thread_cache_size"
+
 // #endregion
 
 #define PRM_NAME_NUMERIC_EMPTY_STRING_AS_NULL "numeric_empty_string_as_null"
@@ -5947,6 +5951,47 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 0}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
    {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* Memory contexts of the query executor (memory_context.c).  no: every allocation takes the private heap, as
+   * before contexts existed -- also what happens when the address range cannot be reserved. */
+  {PRM_ID_MEMCTX_ENABLE,
+   PRM_NAME_MEMCTX_ENABLE,
+   (PRM_FOR_SERVER | PRM_HIDDEN),
+   PRM_BOOLEAN,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.b = true}},
+   {false, {.b = true}},
+   NULL_SYSPRM_PARAM_VALUE, NULL_SYSPRM_PARAM_VALUE,
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* address space reserved once for every context block: it costs no memory until a block is written, so it is sized
+   * for the most the contexts may ever hold at once */
+  {PRM_ID_MEMCTX_RESERVE_SIZE,
+   PRM_NAME_MEMCTX_RESERVE_SIZE,
+   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 64ULL * 1024 * 1024 * 1024 /* 64 GB */ }},
+   {false, {.bi = 64ULL * 1024 * 1024 * 1024 /* 64 GB */ }},
+   {false, {.bi = 4ULL * 1024 * 1024 * 1024 * 1024 /* 4 TB */ }},
+   {false, {.bi = 64ULL * 1024 * 1024 /* 64 MB */ }},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* the blocks a thread keeps after its contexts released them, for its next query: more saves system calls and page
+   * faults, less gives memory back sooner */
+  {PRM_ID_MEMCTX_THREAD_CACHE_SIZE,
+   PRM_NAME_MEMCTX_THREAD_CACHE_SIZE,
+   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 1024 * 1024 /* 1 MB */ }},
+   {false, {.bi = 1024 * 1024 /* 1 MB */ }},
+   {false, {.bi = 1024 * 1024 * 1024 /* 1 GB */ }},
+   {false, {.bi = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
