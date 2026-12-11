@@ -2356,7 +2356,7 @@ fetch_op_unix_timestamp (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
       DB_DATETIME sys_datetime;
       DB_TIME db_time;
       time_t sec;
-      int millisec;
+      int millisec, error;
       struct tm *c_time_struct, tm_val;
 
       /* get the local time of the system */
@@ -2368,14 +2368,23 @@ fetch_op_unix_timestamp (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SYSTEM_DATE, 0);
 	  return ER_SYSTEM_DATE;
 	}
-      db_datetime_encode (&sys_datetime, c_time_struct->tm_mon + 1, c_time_struct->tm_mday,
-			  c_time_struct->tm_year + 1900, c_time_struct->tm_hour, c_time_struct->tm_min,
-			  c_time_struct->tm_sec, millisec);
+      /* both set their error when they fail */
+      error = db_datetime_encode (&sys_datetime, c_time_struct->tm_mon + 1, c_time_struct->tm_mday,
+				  c_time_struct->tm_year + 1900, c_time_struct->tm_hour, c_time_struct->tm_min,
+				  c_time_struct->tm_sec, millisec);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
 
       db_time = sys_datetime.time / 1000;
 
       /* convert to timestamp (this takes into account leap second) */
-      db_timestamp_encode_sys (&sys_datetime.date, &db_time, &db_timestamp, NULL);
+      error = db_timestamp_encode_sys (&sys_datetime.date, &db_time, &db_timestamp, NULL);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
 
       db_make_int (arithptr->value, db_timestamp);
     }
