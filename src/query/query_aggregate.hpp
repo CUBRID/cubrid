@@ -32,6 +32,7 @@
 #include "storage_common.h"   // AGGREGATE_HASH_STATE, SCAN_CODE
 #include "db_function.hpp"  // FUNC_CODE
 #include "heap_file.h"
+#include "memory_context.h"    // MEMCTX_GRANT
 
 #include <vector>
 
@@ -125,6 +126,11 @@ namespace cubquery
     /* the lists the table lets its groups go to by their keys' partitions (qexec_gby_spill_check ()); NULL where
      * the leftovers cannot be folded by partition (qexec_gby_spill_init ()) */
     struct qexec_gby_spill *spill;
+
+    /* the table's budget, a grant of max_agg_hash_size taken when the context is allocated (and released when it is
+     * freed): what hash_size is held to, what the partitions and the merge's tables are sized for; reserved: the
+     * table's hash_size, in the server's work memory */
+    MEMCTX_GRANT mem_grant;
   };
 
 

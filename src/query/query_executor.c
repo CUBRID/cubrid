@@ -5490,7 +5490,8 @@ qexec_gby_spill_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xas
 static int
 qexec_gby_spill_n_parts (AGGREGATE_HASH_CONTEXT * ctx, double keys, double grown)
 {
-  UINT64 budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
+  /* the table's grant: what the table is held to (qexec_hash_gby_agg_tuple ()) */
+  UINT64 budget = MAX (ctx->mem_grant.bytes, (UINT64) 1);
   double target = (double) MAX (budget - budget / 4, (UINT64) 1);
   double group_bytes = (double) ctx->hash_size / MAX (mht_count (ctx->hash_table), 1);
   double need = keys * group_bytes * ((grown < QEXEC_GBY_SPILL_KEYS_GROWING) ? 2 : 4) / target;
@@ -5654,7 +5655,10 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
   AGGREGATE_HASH_KEY *key = context->temp_key;
   AGGREGATE_HASH_VALUE *value;
   HENTRY_PTR hentry;
-  static UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
+  /* the table's grant (qexec_alloc_agg_hash_context ()): max_agg_hash_size unless the server's work memory is short or
+   * the query's budget is used up -- the same limit the partitions and the merge use */
+  const UINT64 mem_limit =
+    context->mem_grant.held ? context->mem_grant.bytes : (UINT64) prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
   int rc = NO_ERROR;
   unsigned int h;
   TSC_TICKS start_tick, end_tick;
@@ -6007,6 +6011,13 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 #if !defined(NDEBUG)
       er_log_debug (ARG_FILE_LINE, "hash aggregation abandoned: very high selectivity");
 #endif
+    }
+
+  /* the table's size in the server's work memory, only when it moved (a new group, an eviction, an accumulator that
+   * grew): a row of a group the table has costs a comparison */
+  if ((INT64) MAX (context->hash_size, 0) != context->mem_grant.reserved)
+    {
+      memctx_grant_reserve (thread_p, &context->mem_grant, (INT64) MAX (context->hash_size, 0));
     }
 
   if (thread_is_on_trace (thread_p))
@@ -6784,15 +6795,22 @@ qexec_gby_merge_free_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** list)
  * table allocates each of them and frees each again (qdata_alloc_agg_hvalue (), qdata_copy_agg_hkey ()).  Only
  * what a value holds outside the arena -- a key or an accumulator that copied a string -- is cleared one by one.
  *
- * The arena is the engine's obstack heap (db_create_ostk_heap (), memory_alloc.c): QEXEC_GBY_ARENA_BLOCK-byte
- * chunks bumped through, MAX_ALIGNMENT-aligned, all returned at destroy.  Its public API has no rewind
- * (db_ostk_free () is compiled out), so a rewind destroys the heap and the next allocation makes a new one: one
- * free and one chunk malloc per partition where an arena of its own kept its first block (CBRD-27361 review). */
+ * The arena is a row context (memory_context.h) under the execution's context, or under the merge worker's round
+ * context (qexec_gby_px_worker ()): a pointer bump, and a rewind that keeps its first block and gives the rest back to
+ * the thread's block cache, where the next partition takes them again -- no free and no malloc per partition
+ * (CBRD-27361 review), and what it holds counts in the server's work memory.  A group too large for a block (a first
+ * tuple above memctx_bypass_size) takes a large chunk of the context, freed by the rewind as well.
+ *
+ * Without a context (contexts off, or a thread running no execution and no merge round) the arena is the engine's
+ * obstack heap as before (db_create_ostk_heap (), memory_alloc.c): QEXEC_GBY_ARENA_BLOCK-byte chunks bumped through,
+ * MAX_ALIGNMENT-aligned, all returned at destroy.  Its public API has no rewind (db_ostk_free () is compiled out), so
+ * a rewind destroys the heap and the next allocation makes a new one. */
 #define QEXEC_GBY_ARENA_BLOCK (1024 * 1024)
 
 typedef struct qexec_gby_arena QEXEC_GBY_ARENA;
 struct qexec_gby_arena
 {
+  MEMCTX *ctx;			/* the arena's row context, NULL for the obstack below */
   HL_HEAPID heap;		/* 0 until the first allocation after a rewind */
 };
 
@@ -6801,6 +6819,13 @@ qexec_gby_arena_alloc (QEXEC_GBY_ARENA * a, size_t n)
 {
   void *p;
 
+  if (a->ctx != NULL)
+    {
+      p = memctx_alloc (a->ctx, n);
+      /* refused (above memctx_bypass_size, or no block left in the range): a large chunk of the arena, which sets
+       * the error when malloc fails too */
+      return (p != NULL) ? p : memctx_alloc_large (a->ctx, n);
+    }
   if (a->heap == 0)
     {
       a->heap = db_create_ostk_heap (QEXEC_GBY_ARENA_BLOCK);
@@ -6822,6 +6847,11 @@ qexec_gby_arena_alloc (QEXEC_GBY_ARENA * a, size_t n)
 static void
 qexec_gby_arena_rewind (QEXEC_GBY_ARENA * a)
 {
+  if (a->ctx != NULL)
+    {
+      memctx_reset (a->ctx);
+      return;
+    }
   if (a->heap != 0)
     {
       db_destroy_ostk_heap (a->heap);
@@ -6832,6 +6862,11 @@ qexec_gby_arena_rewind (QEXEC_GBY_ARENA * a)
 static void
 qexec_gby_arena_free (QEXEC_GBY_ARENA * a)
 {
+  if (a->ctx != NULL)
+    {
+      memctx_delete (a->ctx);
+      a->ctx = NULL;
+    }
   qexec_gby_arena_rewind (a);
 }
 
@@ -6852,6 +6887,8 @@ struct qexec_gby_mtable
   unsigned int mask;
   int count;
   QEXEC_GBY_ARENA arena;
+  MEMCTX *owner;		/* the arena context's parent, whose large chunks the slot arrays are; NULL: the private
+				 * heap's (the arena on the obstack) */
   int n_keys;
   int n_funcs;
   UINT64 bytes;			/* the table's memory: the slots, and what the groups carved from the arena */
@@ -6888,16 +6925,57 @@ qexec_gby_mtable_hash_of (unsigned int h)
   return h;
 }
 
+/* n zeroed slots: a large chunk of the table's owner context (counted with it, freed with it on an error path, and
+ * the size a grown table reaches is no matter: above memctx_bypass_size glibc serves it as before), else the private
+ * heap's as before */
+static QEXEC_GBY_SLOT *
+qexec_gby_mtable_slots_alloc (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t, unsigned int n)
+{
+  QEXEC_GBY_SLOT *slots;
+
+  if (t->owner != NULL)
+    {
+      return (QEXEC_GBY_SLOT *) memctx_calloc_large (t->owner, (size_t) n * sizeof (QEXEC_GBY_SLOT));
+    }
+  slots = (QEXEC_GBY_SLOT *) db_private_alloc (thread_p, (size_t) n * sizeof (QEXEC_GBY_SLOT));
+  if (slots != NULL)
+    {
+      memset (slots, 0, (size_t) n * sizeof (QEXEC_GBY_SLOT));
+    }
+  return slots;
+}
+
+static void
+qexec_gby_mtable_slots_free (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t, QEXEC_GBY_SLOT * slots)
+{
+  if (t->owner != NULL)
+    {
+      memctx_free_large (slots);
+    }
+  else
+    {
+      db_private_free (thread_p, slots);
+    }
+}
+
+/* parent: the context the table's arena and slots go under (the execution's on the leader, the round's on a merge
+ * worker), NULL for the obstack and the private heap; the table lives and dies on the calling thread either way */
 static int
-qexec_gby_mtable_init (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t, int n_keys, int n_funcs)
+qexec_gby_mtable_init (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t, int n_keys, int n_funcs, MEMCTX * parent)
 {
   memset (t, 0, sizeof (*t));
-  t->slots = (QEXEC_GBY_SLOT *) db_private_alloc (thread_p, QEXEC_GBY_MTABLE_SLOTS * sizeof (QEXEC_GBY_SLOT));
+  if (parent != NULL)
+    {
+      t->arena.ctx = memctx_create (parent, "gby_arena", MEMCTX_ROW, thread_p);
+      t->owner = (t->arena.ctx != NULL) ? parent : NULL;
+    }
+  t->slots = qexec_gby_mtable_slots_alloc (thread_p, t, QEXEC_GBY_MTABLE_SLOTS);
   if (t->slots == NULL)
     {
+      qexec_gby_arena_free (&t->arena);
+      t->owner = NULL;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset (t->slots, 0, QEXEC_GBY_MTABLE_SLOTS * sizeof (QEXEC_GBY_SLOT));
   t->mask = QEXEC_GBY_MTABLE_SLOTS - 1;
   t->n_keys = n_keys;
   t->n_funcs = n_funcs;
@@ -6925,13 +7003,12 @@ static int
 qexec_gby_mtable_grow (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
 {
   unsigned int n = (t->mask + 1) * 2, i, j;
-  QEXEC_GBY_SLOT *slots = (QEXEC_GBY_SLOT *) db_private_alloc (thread_p, n * sizeof (QEXEC_GBY_SLOT));
+  QEXEC_GBY_SLOT *slots = qexec_gby_mtable_slots_alloc (thread_p, t, n);
 
   if (slots == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset (slots, 0, n * sizeof (QEXEC_GBY_SLOT));
   for (i = 0; i <= t->mask; i++)
     {
       if (t->slots[i].key != NULL)
@@ -6941,7 +7018,7 @@ qexec_gby_mtable_grow (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
 	  slots[j] = t->slots[i];
 	}
     }
-  db_private_free (thread_p, t->slots);
+  qexec_gby_mtable_slots_free (thread_p, t, t->slots);
   t->slots = slots;
   t->mask = n - 1;
   t->bytes += (n / 2) * sizeof (QEXEC_GBY_SLOT);
@@ -6980,13 +7057,12 @@ qexec_gby_mtable_rewind (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
   qexec_gby_arena_rewind (&t->arena);
   if (t->mask + 1 > QEXEC_GBY_MTABLE_SLOTS)
     {
-      QEXEC_GBY_SLOT *slots =
-	(QEXEC_GBY_SLOT *) db_private_alloc (thread_p, QEXEC_GBY_MTABLE_SLOTS * sizeof (QEXEC_GBY_SLOT));
+      QEXEC_GBY_SLOT *slots = qexec_gby_mtable_slots_alloc (thread_p, t, QEXEC_GBY_MTABLE_SLOTS);
 
       /* the grown slots serve on when the small array is not to be had: they are empty either way */
       if (slots != NULL)
 	{
-	  db_private_free (thread_p, t->slots);
+	  qexec_gby_mtable_slots_free (thread_p, t, t->slots);
 	  t->slots = slots;
 	  t->mask = QEXEC_GBY_MTABLE_SLOTS - 1;
 	}
@@ -7005,7 +7081,8 @@ qexec_gby_mtable_free (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
   if (t->slots != NULL)
     {
       qexec_gby_mtable_rewind (thread_p, t);
-      db_private_free_and_init (thread_p, t->slots);
+      qexec_gby_mtable_slots_free (thread_p, t, t->slots);
+      t->slots = NULL;
     }
   qexec_gby_arena_free (&t->arena);
   memset (t, 0, sizeof (*t));
@@ -8440,6 +8517,12 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
       QEXEC_GBY_MERGE_JOB job;
       QEXEC_GBY_PX_OUT out;
       QFILE_LIST_ID **piece_rows = NULL, **piece_partials = NULL;	/* a partition's pieces, one per worker */
+      /* The round's table goes in a context of this worker's own, made and deleted within the round as the rest of
+       * the round's memory is: nothing of it crosses threads (memory_context.h), and its arena rewinds per partition
+       * instead of freeing and allocating.  Its blocks count in the server's work memory from this thread; the
+       * worker takes no grant and reserves nothing (the table's budget is the leader's grant, px->budget).  NULL when
+       * contexts are off: the obstack and the private heap. */
+      MEMCTX *round_ctx = memctx_create (NULL, "gby_merge_worker", MEMCTX_GENERAL, thread_p);
 
       temp_dbvals = (DB_VALUE *) db_private_alloc (thread_p, MAX (1, proc->g_func_count) * sizeof (DB_VALUE));
       if (temp_dbvals != NULL)
@@ -8449,7 +8532,7 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
       piece_rows = (QFILE_LIST_ID **) db_private_alloc (thread_p, px->n_workers * sizeof (QFILE_LIST_ID *));
       piece_partials = (QFILE_LIST_ID **) db_private_alloc (thread_p, px->n_workers * sizeof (QFILE_LIST_ID *));
       if (temp_dbvals == NULL || piece_rows == NULL || piece_partials == NULL
-	  || qexec_gby_mtable_init (thread_p, &table, proc->g_hkey_size, proc->g_func_count) != NO_ERROR)
+	  || qexec_gby_mtable_init (thread_p, &table, proc->g_hkey_size, proc->g_func_count, round_ctx) != NO_ERROR)
 	{
 	  rc = ER_FAILED;
 	}
@@ -8538,6 +8621,13 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
       db_private_free_and_init (thread_p, piece_rows);
       db_private_free_and_init (thread_p, piece_partials);
       qexec_gby_mtable_free (thread_p, &table);
+      memctx_delete (round_ctx);
+      if (memctx_get_thread_state (thread_p)->query == NULL)
+	{
+	  /* a pool thread runs no execution whose end would give back the runs the round released beyond the thread's
+	   * cache: the round's end does it, in one batch */
+	  memctx_thread_trim (memctx_get_thread_state (thread_p));
+	}
       if (temp_dbvals != NULL)
 	{
 	  for (v = 0; v < MAX (1, proc->g_func_count); v++)
@@ -9245,7 +9335,7 @@ fold:
    * time (the scan's tables each had it as well).  A sub-partition of the second split is folded up to
    * QEXEC_GBY_MERGE_SORT_FACTOR budgets before it goes to the sort, so one table may reach that many, and with
    * workers merging each may at once: QEXEC_GBY_MERGE_SORT_FACTOR x workers x the budget at the worst */
-  budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
+  budget = MAX (ctx->mem_grant.bytes, (UINT64) 1);
   /* a group's memory: its first tuple, its key, its accumulators, the table's slots */
   bytes = (UINT64) (groups * (row_bytes + (double) qexec_gby_mtable_group_bytes (xasl->proc.buildlist.g_hkey_size,
 										 xasl->proc.buildlist.g_func_count)));
@@ -9256,8 +9346,9 @@ fold:
       n_parts = MIN (MAX (n_parts, px_degree * 4), QEXEC_GBY_MERGE_MAX_PARTS);
     }
 
-  if (qexec_gby_mtable_init (thread_p, &table, xasl->proc.buildlist.g_hkey_size, xasl->proc.buildlist.g_func_count)
-      != NO_ERROR)
+  /* the table under the execution's context (NULL when contexts are off: the obstack and the private heap) */
+  if (qexec_gby_mtable_init (thread_p, &table, xasl->proc.buildlist.g_hkey_size, xasl->proc.buildlist.g_func_count,
+			     memctx_get_thread_state (thread_p)->query) != NO_ERROR)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
@@ -41644,6 +41735,12 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   proc->agg_hash_context->spill = NULL;
   qfile_init_empty_sort_key_info (&proc->agg_hash_context->sort_key);
 
+  /* the table's budget for this run: max_agg_hash_size unless the server's work memory is short or the query's
+   * budget is used up (memctx_grant_acquire ()).  exit_on_error's free releases it. */
+  (void) memctx_grant_acquire (thread_p, &proc->agg_hash_context->mem_grant,
+			       (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 0),
+			       MEMCTX_GRANT_FLOOR_HASH_GBY);
+
   /*
    * create temporary dbvalue array
    */
@@ -41994,6 +42091,9 @@ qexec_free_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * proc
   proc->agg_hash_context->group_count = 0;
   proc->agg_hash_context->tuple_count = 0;
   proc->agg_hash_context->evictions = 0;
+
+  /* every exit of the GROUP BY (its end, an error, the clear of the clone, a parallel worker's clone) comes here */
+  memctx_grant_release (thread_p, &proc->agg_hash_context->mem_grant);
 }
 
 /*
