@@ -437,6 +437,11 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	  errors_in_transaction--;
 	}
 
+      /* the original query is a new statement: a lock timeout or an interrupt of the replacement prepare
+       * must not fail it (see er_stmt_fail_next).  a deadlock victim or a server down stays marked, so the
+       * original fails with that error, and the client learns that the transaction was rolled back. */
+      er_stmt_fail_next ();
+
       srv_h_id =
 	ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (), -1);
     }
