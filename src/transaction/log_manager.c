@@ -2077,6 +2077,26 @@ log_stop_ha_delay_registration ()
 }
 
 /*
+ * log_stop_checkpoint_daemon () - stop the checkpoint daemon at shutdown; a checkpoint in progress finishes first
+ *
+ * A checkpoint appends log records, so it must end before the vacuum master stops: after that, a record that starts
+ * a new log block finds no vacuum block data buffer, and the block that holds the last MVCC records is lost for
+ * vacuum. A checkpoint also clears the system transaction descriptor, which the shutdown uses for its own system
+ * operations. The daemon is only stopped here; log_final () destroys it. Until then, log_wakeup_checkpoint_daemon ()
+ * may still wake it, which does nothing.
+ */
+void
+log_stop_checkpoint_daemon ()
+{
+#if defined (SERVER_MODE)
+  if (log_Checkpoint_daemon != NULL)
+    {
+      log_Checkpoint_daemon->stop_execution ();
+    }
+#endif /* SERVER_MODE */
+}
+
+/*
  * log_restart_emergency - Emergency restart of log manager
  *
  * return: nothing
