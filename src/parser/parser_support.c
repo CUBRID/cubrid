@@ -3573,6 +3573,11 @@ pt_has_order_sensitive_agg (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_SELECT:
       (void) parser_walk_tree (parser, node->info.query.q.select.list, pt_is_order_sensitive_agg,
 			       &has_order_sensitive_agg, pt_is_order_sensitive_agg_post, &has_order_sensitive_agg);
+      if (!has_order_sensitive_agg)
+	{
+	  (void) parser_walk_tree (parser, node->info.query.q.select.having, pt_is_order_sensitive_agg,
+				   &has_order_sensitive_agg, pt_is_order_sensitive_agg_post, &has_order_sensitive_agg);
+	}
       break;
 
     case PT_UNION:
