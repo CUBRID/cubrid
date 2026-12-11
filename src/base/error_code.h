@@ -1852,12 +1852,13 @@
 
 #define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
-#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1435
-#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1436
-#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1437
-#define ER_INTERNAL_LOB_VALUE_GONE                   -1438
+#define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
+#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1436
+#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1437
+#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1438
+#define ER_INTERNAL_LOB_VALUE_GONE                   -1439
 
-#define ER_LAST_ERROR                               -1439
+#define ER_LAST_ERROR                               -1440
 
 /*
  * CAUTION!
