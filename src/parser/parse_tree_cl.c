@@ -11004,6 +11004,24 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, " exists ");
       q = pt_append_varchar (parser, q, r1);
       break;
+    case PT_IS:
+    case PT_IS_NOT:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      r2 = pt_print_bytes (parser, p->info.expr.arg2);
+      if (PT_IS_EXPR_NODE (p->info.expr.arg1) && p->info.expr.arg1->info.expr.paren_type)
+	{
+	  q = pt_append_varchar (parser, q, r1);
+	}
+      else
+	{
+	  /* UNKNOWN prints as null, and IS NULL takes a condition as its operand only in parentheses */
+	  q = pt_append_nulstring (parser, q, "(");
+	  q = pt_append_varchar (parser, q, r1);
+	  q = pt_append_nulstring (parser, q, ")");
+	}
+      q = pt_append_nulstring (parser, q, pt_show_binopcode (p->info.expr.op));
+      q = pt_append_varchar (parser, q, r2);
+      break;
     case PT_MODULUS:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
       r2 = pt_print_bytes (parser, p->info.expr.arg2);
