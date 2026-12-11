@@ -754,13 +754,27 @@ qr_has_rule_suffix (const char *name)
 }
 
 /* true if a rule directory or file name may be loaded: it does not start with '.' (hidden by
- * convention, e.g. editor backups) and has no space, which would break the space-separated
- * qr status listing and rule log.  qr add / qr reload apply the same test as the startup scan,
- * so that a rule loaded at runtime is not dropped by the next restart. */
+ * convention, e.g. editor backups) and has no white space or control character, which would
+ * break the space-separated qr status listing or the one-line rule log.  qr add / qr reload
+ * apply the same test as the startup scan, so that a rule loaded at runtime is not dropped by
+ * the next restart.  bytes of 0x80 and above (UTF-8 names) are allowed. */
 static bool
 qr_rule_name_ok (const char *name)
 {
-  return name[0] != '.' && strchr (name, ' ') == NULL;
+  const unsigned char *c;
+
+  if (name[0] == '.')
+    {
+      return false;
+    }
+  for (c = (const unsigned char *) name; *c != '\0'; c++)
+    {
+      if (*c < 0x20 || *c == 0x7f || isspace (*c))
+	{
+	  return false;
+	}
+    }
+  return true;
 }
 
 /* NOTE: the authoritative marker count for a prepare comes from CUBRID's
@@ -1259,17 +1273,44 @@ qr_rule_log_path (const T_BROKER_INFO * br_info_p, char *buf, size_t bufsz)
 }
 
 /*
+ * copy src into dst (dstsz bytes, always terminated), replacing every control character with
+ * sub.  a rule log entry is one line, and its fields are separated by spaces, so neither a
+ * parser message with a newline nor a skipped file name with a tab may reach the file as is.
+ */
+static void
+qr_rule_log_clean (char *dst, size_t dstsz, const char *src, char sub)
+{
+  size_t i;
+
+  for (i = 0; i + 1 < dstsz && src[i] != '\0'; i++)
+    {
+      unsigned char c = (unsigned char) src[i];
+
+      dst[i] = (c < 0x20 || c == 0x7f) ? sub : src[i];
+    }
+  dst[i] = '\0';
+}
+
+/*
  * append (or truncate) a diagnostic line to the per-broker rule error log
  * <err_log_dir>/<broker_name>_qr_rule.err.  used by the build (qr_shm_create)
  * and by the runtime admin path (qr_admin_*) to record why a rule was skipped.
  * do_truncate == true opens with "w" (the first write of a build), otherwise appends.
  * the file is created lazily on the first error only, so a clean load leaves no
  * file behind.
+ *
+ * one line is "<YYYY-MM-DD HH:MM:SS> <ERROR|WARNING> <rulepath>: <reason>".  the level sits in
+ * a fixed field before the path, so qr status counts the two apart whatever the path or the
+ * reason holds (a skipped name may contain ": warning: ").  control characters are replaced,
+ * with '?' in the path (so the path stays one field) and with a space in the reason.
  */
 void
-qr_rule_log_write (const T_BROKER_INFO * br_info_p, bool do_truncate, const char *rulepath, const char *reason)
+qr_rule_log_write (const T_BROKER_INFO * br_info_p, bool do_truncate, bool is_warning, const char *rulepath,
+		   const char *reason)
 {
   char path[BROKER_PATH_MAX];
+  char clean_path[BROKER_PATH_MAX];
+  char clean_reason[BROKER_PATH_MAX + 512];
   FILE *fp;
   time_t now;
   struct tm tm;
@@ -1289,11 +1330,13 @@ qr_rule_log_write (const T_BROKER_INFO * br_info_p, bool do_truncate, const char
   now = time (NULL);
   if (localtime_r (&now, &tm) == NULL || strftime (ts, sizeof (ts), "%Y-%m-%d %H:%M:%S", &tm) == 0)
     {
-      ts[0] = '\0';
+      /* keep the field count: the level is found as the third field */
+      snprintf (ts, sizeof (ts), "0000-00-00 00:00:00");
     }
 
-  fprintf (fp, "%s %s: %s\n", ts, (rulepath != NULL) ? rulepath : "unknown rule",
-	   (reason != NULL) ? reason : "unknown reason");
+  qr_rule_log_clean (clean_path, sizeof (clean_path), (rulepath != NULL) ? rulepath : "unknown rule", '?');
+  qr_rule_log_clean (clean_reason, sizeof (clean_reason), (reason != NULL) ? reason : "unknown reason", ' ');
+  fprintf (fp, "%s %s %s: %s\n", ts, is_warning ? "WARNING" : "ERROR", clean_path, clean_reason);
 
   fclose (fp);
 }
@@ -1461,7 +1504,10 @@ qr_admin_dump_info (FILE * fp, const T_BROKER_INFO * br_info_p)
 
 	    if (!split)
 	      {
-		if (strstr (lbuf, ": warning: ") != NULL)
+		char level[16];
+
+		/* "<date> <time> <level> ..."; see qr_rule_log_write */
+		if (sscanf (lbuf, "%*s %*s %15s", level) == 1 && strcmp (level, "WARNING") == 0)
 		  {
 		    warns++;
 		  }
@@ -1683,7 +1729,24 @@ qr_parse_error_detail (PARSER_CONTEXT * parser, char *buf, int bufsz)
   (void) pt_get_next_error (errs, &stmt_no, &line_no, &col_no, &msg);
   if (msg != NULL && msg[0] != '\0')
     {
+      char *c;
+      int len;
+
       snprintf (buf, bufsz, ": %s", msg);
+
+      /* a parser message may span lines; the reason goes to one rule log line and to the
+       * one-line qr add / qr reload output */
+      for (c = buf; *c != '\0'; c++)
+	{
+	  if (*c == '\n' || *c == '\r' || *c == '\t')
+	    {
+	      *c = ' ';
+	    }
+	}
+      for (len = (int) strlen (buf); len > 0 && buf[len - 1] == ' '; len--)
+	{
+	  buf[len - 1] = '\0';
+	}
     }
 }
 
@@ -1955,10 +2018,9 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
 	}
       if (n_unused > 0 && warn != NULL)
 	{
-	  /* the "warning: " tag is part of the text: the rule log is otherwise a list of
-	   * skipped rules, and qr status counts the two apart */
-	  snprintf (warn, warnsz,
-		    "warning: BIND_MAP does not use %d ORIG marker(s) (%.100s); those bind values are ignored",
+	  /* no "warning: " tag in the text: the rule log writes the level in its own field, and
+	   * qr add / qr reload print the tag on stdout */
+	  snprintf (warn, warnsz, "BIND_MAP does not use %d ORIG marker(s) (%.100s); those bind values are ignored",
 		    n_unused, list);
 	}
     }
@@ -2005,7 +2067,12 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
  * from the enclosing function.  #undef'd at the end of the function. */
 #define QR_RULE_LOG_WRITE(relpath, reason) \
         do { \
-          qr_rule_log_write (br_info_p, need_truncate, (relpath), (reason)); \
+          qr_rule_log_write (br_info_p, need_truncate, false, (relpath), (reason)); \
+          need_truncate = false; \
+        } while (0)
+#define QR_RULE_LOG_WARN(relpath, reason) \
+        do { \
+          qr_rule_log_write (br_info_p, need_truncate, true, (relpath), (reason)); \
           need_truncate = false; \
         } while (0)
 
@@ -2114,10 +2181,11 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 	{
 	  continue;		/* ignore non-directory entries */
 	}
-      /* a space is reported as it is in a rule file name: qr add refuses it too */
+      /* reported as it is for a rule file name: qr add refuses such a directory too */
       if (!qr_rule_name_ok (ent->d_name))
 	{
-	  QR_RULE_LOG_WRITE (ent->d_name, "directory name contains a space; rules under it are ignored");
+	  QR_RULE_LOG_WRITE (ent->d_name,
+			     "directory name contains white space or a control character; rules under it are ignored");
 	  continue;
 	}
       if (qr_parse_dir_name (ent->d_name, up_user, up_db) < 0)
@@ -2195,10 +2263,10 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 	   * loaded-rule listing and for the rule error log. */
 	  snprintf (rulepath, sizeof (rulepath), "%s/%s", ent->d_name, sub_ent->d_name);
 
-	  /* a leading '.' was skipped above; a space in a .rule file is most likely a mistake */
+	  /* a leading '.' was skipped above; white space in a .rule file is most likely a mistake */
 	  if (!qr_rule_name_ok (sub_ent->d_name))
 	    {
-	      QR_RULE_LOG_WRITE (rulepath, "file name contains a space; rule ignored");
+	      QR_RULE_LOG_WRITE (rulepath, "file name contains white space or a control character; rule ignored");
 	      continue;
 	    }
 
@@ -2231,7 +2299,7 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 	  if (warnbuf[0] != '\0')
 	    {
 	      /* the rule did load; the rule log is the only per-broker channel at startup */
-	      QR_RULE_LOG_WRITE (rulepath, warnbuf);
+	      QR_RULE_LOG_WARN (rulepath, warnbuf);
 	    }
 	  /* skip a duplicate (db, user, normalized orig) so that a bucket never holds two rules
 	   * with one key.  the first one in sorted path order is kept; the log names it, since
@@ -2462,6 +2530,7 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
   return shm_key;
 #endif
 #undef QR_RULE_LOG_WRITE
+#undef QR_RULE_LOG_WARN
 }
 
 void
@@ -2661,6 +2730,11 @@ qr_admin_reclaim (char *base)
 /* a warning about the segment found by the running qr command (qr_admin_begin); "" if none. */
 static char qr_admin_warning[256] = "";
 
+/* what a successful qr command did besides the obvious, for its output only; "" if nothing.
+ * unlike a policy warning it is not written to the rule log, whose entries are the rules a
+ * build skipped (the broker admin log already records the command). */
+static char qr_admin_note[BROKER_PATH_MAX + 128] = "";
+
 /* acquire the rule-dir lock and attach the segment RW for a runtime mutation.
  * returns base with *lock_fd set (>= 0) on success; returns NULL (msg filled,
  * lock already released) on failure.  paired with qr_admin_end(). */
@@ -2693,12 +2767,13 @@ qr_admin_begin (const T_BROKER_INFO * br, char *msg, int msgsz, int *lock_fd)
       int reclaimed = qr_admin_reclaim (base);
 
       snprintf (why, sizeof (why),
-		"warning: a query replace command (pid %d) was interrupted; %d unpublished slot(s) reclaimed",
+		"a query replace command (pid %d) was interrupted; %d unpublished slot(s) reclaimed",
 		hdr->writer_pid, reclaimed);
-      qr_rule_log_write (br, false, "(segment)", why);
+      qr_rule_log_write (br, false, true, "(segment)", why);
 
-      /* the caller also prints it.  not through msg: on success admin_qr_cmd writes msg to the
-       * rule log under the rule's name, which would record the warning twice. */
+      /* the caller also prints it, with the "warning: " tag.  not through msg: on success
+       * admin_qr_cmd writes msg to the rule log under the rule's name, which would record the
+       * warning twice. */
       snprintf (qr_admin_warning, sizeof (qr_admin_warning), "%s", why);
     }
 
@@ -2928,7 +3003,7 @@ qr_admin_parse_rulepath (const T_BROKER_INFO * br, const char *rulepath, T_QR_PA
 
   if (!qr_rule_name_ok (slash + 1))
     {
-      snprintf (msg, msgsz, "rule file name must not start with '.' or contain a space");
+      snprintf (msg, msgsz, "rule file name must not start with '.' or contain white space or a control character");
       return -1;
     }
 
@@ -2973,6 +3048,16 @@ qr_admin_get_warning (void)
   return "";
 #else
   return qr_admin_warning;
+#endif
+}
+
+const char *
+qr_admin_get_note (void)
+{
+#if defined(WINDOWS)
+  return "";
+#else
+  return qr_admin_note;
 #endif
 }
 
@@ -3207,7 +3292,8 @@ qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
 	    }
 	}
       hdr->generation++;
-      snprintf (msg, msgsz, "rule '%s' is already active; local disables in CAS processes are lifted", rulepath);
+      snprintf (qr_admin_note, sizeof (qr_admin_note),
+		"rule '%s' is already active; local disables in CAS processes are lifted", rulepath);
       rc = 0;
     }
   else

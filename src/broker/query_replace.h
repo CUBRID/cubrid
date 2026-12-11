@@ -133,13 +133,14 @@ extern "C"
 
   extern void qr_admin_dump_info (FILE * fp, const T_BROKER_INFO * br_info_p);
   extern const char *qr_admin_get_warning (void);
+  extern const char *qr_admin_get_note (void);
   extern int qr_admin_add (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);
   extern int qr_admin_reload (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);
   extern int qr_admin_disable (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);
   extern int qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);
 
-  extern void qr_rule_log_write (const T_BROKER_INFO * br_info_p, bool do_truncate, const char *relpath,
-				 const char *reason);
+  extern void qr_rule_log_write (const T_BROKER_INFO * br_info_p, bool do_truncate, bool is_warning,
+				 const char *relpath, const char *reason);
 
   extern int qr_init (T_SHM_APPL_SERVER * shm_as_p);
   extern void qr_final ();

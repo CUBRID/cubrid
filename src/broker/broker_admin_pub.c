@@ -1480,7 +1480,7 @@ admin_qr_cmd (int master_shm_id, QRCMD subcmd, const char *subcmd_str, const cha
        * the rule log already has it */
       if (qr_admin_get_warning ()[0] != '\0')
 	{
-	  fprintf (stdout, "%s\n", qr_admin_get_warning ());
+	  fprintf (stdout, "warning: %s\n", qr_admin_get_warning ());
 	}
 
       if (rc < 0)
@@ -1489,15 +1489,19 @@ admin_qr_cmd (int master_shm_id, QRCMD subcmd, const char *subcmd_str, const cha
 
 	  snprintf (admin_err_msg, sizeof (admin_err_msg), "%s", msg);
 	  snprintf (reason, sizeof (reason), "qr %s failed: %s", subcmd_str, msg);
-	  qr_rule_log_write (&shm_br->br_info[i], false, rulepath, reason);
+	  qr_rule_log_write (&shm_br->br_info[i], false, false, rulepath, reason);
 	}
       else
 	{
-	  /* on success msg carries a policy warning, already tagged, or a note of what was done */
+	  /* on success msg carries a policy warning (the rule loaded, but see the rule log) */
 	  if (msg[0] != '\0')
 	    {
-	      fprintf (stdout, "%s\n", msg);
-	      qr_rule_log_write (&shm_br->br_info[i], false, rulepath, msg);
+	      fprintf (stdout, "warning: %s\n", msg);
+	      qr_rule_log_write (&shm_br->br_info[i], false, true, rulepath, msg);
+	    }
+	  if (qr_admin_get_note ()[0] != '\0')
+	    {
+	      fprintf (stdout, "%s\n", qr_admin_get_note ());
 	    }
 	  fprintf (stdout, "Command completed successfully. Run 'qr status' to verify.\n");
 	}
