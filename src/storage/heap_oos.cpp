@@ -1685,7 +1685,7 @@ heap_oos_reset_supplemental_old_refs (THREAD_ENTRY *thread_p)
 int
 heap_oos_capture_supplemental_old_refs (THREAD_ENTRY *thread_p, const OID *owner_oid, const RECDES *old_recdes)
 {
-  OOS_REF_VECTOR refs;
+  HEAP_OOS_REFERENCE_VECTOR refs;
 
   heap_oos_reset_supplemental_old_refs (thread_p);
   if (old_recdes == NULL || !heap_recdes_contains_oos (old_recdes))
@@ -1693,7 +1693,7 @@ heap_oos_capture_supplemental_old_refs (THREAD_ENTRY *thread_p, const OID *owner
       return NO_ERROR;
     }
 
-  int error_code = heap_recdes_get_oos_refs (old_recdes, refs);
+  int error_code = heap_recdes_get_oos_references (thread_p, old_recdes, refs);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -1702,9 +1702,14 @@ heap_oos_capture_supplemental_old_refs (THREAD_ENTRY *thread_p, const OID *owner
 
   try
     {
-      for (const oos_chain_ref &ref : refs)
+      for (const HEAP_OOS_REFERENCE &reference : refs)
 	{
-	  thread_p->supp_oos_old_refs.push_back ({ ref.head_oid, ref.identity_stamp });
+	  /* an internal LOB is not copied to the log: CDC gives its locator, and the value may not fit in memory */
+	  if (TP_IS_LOB_TYPE (reference.type))
+	    {
+	      continue;
+	    }
+	  thread_p->supp_oos_old_refs.push_back ({ reference.ref.head_oid, reference.ref.identity_stamp });
 	}
     }
   catch (const std::bad_alloc &)
@@ -1793,7 +1798,7 @@ heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *class_oi
 				     const RECDES *new_recdes, bool replaces_old_version)
 {
   const int ref_entry_size = (int) (sizeof (OID) + sizeof (LOG_LSA) + sizeof (LOG_LSA));
-  OOS_REF_VECTOR new_refs;
+  HEAP_OOS_REFERENCE_VECTOR new_refs;
   std::vector<oos_chain_ref> copies;
   std::vector<char> ref_payload;
   int ref_count = 0;
@@ -1806,7 +1811,7 @@ heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *class_oi
 
   if (new_recdes != NULL && heap_recdes_contains_oos (new_recdes))
     {
-      error_code = heap_recdes_get_oos_refs (new_recdes, new_refs);
+      error_code = heap_recdes_get_oos_references (thread_p, new_recdes, new_refs);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -1837,8 +1842,15 @@ heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *class_oi
 	}
 
       ref_payload.resize (sizeof (int));
-      for (const oos_chain_ref &ref : new_refs)
+      for (const HEAP_OOS_REFERENCE &reference : new_refs)
 	{
+	  const oos_chain_ref &ref = reference.ref;
+
+	  /* an internal LOB is not copied to the log: CDC gives its locator */
+	  if (TP_IS_LOB_TYPE (reference.type))
+	    {
+	      continue;
+	    }
 	  const cubthread::entry::oos_published_ref *inserted = NULL;
 	  for (const cubthread::entry::oos_published_ref &published : thread_p->oos_oids)
 	    {
