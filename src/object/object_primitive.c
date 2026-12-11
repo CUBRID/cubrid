@@ -8518,6 +8518,53 @@ mr_data_writemem_numeric (OR_BUF * buf, void *memptr, TP_DOMAIN * domain)
     }
 }
 
+/*
+ * pr_numeric_mem_to_declared_size - rewrite a NUMERIC of instance memory, which holds its disk form
+ *				      (mr_setmem_numeric ()), in pr_numeric_declared_size () bytes
+ *    return: NO_ERROR or error code
+ *    memptr(in/out): the attribute in instance memory
+ *    domain(in): its domain
+ */
+int
+pr_numeric_mem_to_declared_size (void *memptr, TP_DOMAIN * domain)
+{
+  char **mem = (char **) memptr;
+  int disk_size = pr_numeric_declared_size (domain);
+  DB_VALUE value;
+  OR_BUF buf;
+  char *new_;
+  int error;
+
+  if (*mem == NULL || (OR_GET_BYTE (*mem) & 0x7F) >= disk_size)
+    {
+      return NO_ERROR;
+    }
+
+  error = mr_getmem_numeric (memptr, domain, &value, false);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  new_ = (char *) db_private_alloc (NULL, disk_size);
+  if (new_ == NULL)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+  or_init (&buf, new_, disk_size);
+  error = pr_numeric_writeval_sized (&buf, &value, disk_size);
+  if (error != NO_ERROR)
+    {
+      db_private_free_and_init (NULL, new_);
+      return error;
+    }
+
+  db_private_free_and_init (NULL, *mem);
+  *mem = new_;
+  return NO_ERROR;
+}
+
 static void
 mr_data_readmem_numeric (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
 {
@@ -8713,12 +8760,39 @@ mr_index_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
 static int
 mr_data_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
 {
+  return pr_numeric_writeval_sized (buf, value, 0);
+}
+
+/*
+ * pr_numeric_declared_size - the disk size of a NUMERIC of the domain's precision, the largest its values take
+ *    return: disk size in bytes
+ *    domain(in): NUMERIC domain
+ */
+int
+pr_numeric_declared_size (const TP_DOMAIN * domain)
+{
+  assert (TP_DOMAIN_TYPE (domain) == DB_TYPE_NUMERIC && domain->precision <= DB_MAX_NUMERIC_PRECISION);
+  return numeric_repr_disk_size_by_precision (domain->precision);
+}
+
+/*
+ * pr_numeric_writeval_sized - write a NUMERIC value in disk_size bytes
+ *    return: NO_ERROR or error code
+ *    buf(in/out): translation buffer
+ *    value(in): NUMERIC value
+ *    disk_size(in): 0 for the size its digits take, or pr_numeric_declared_size () of the value's domain
+ *
+ * Readers take the size from the header, so a value written larger reads back the same.
+ */
+int
+pr_numeric_writeval_sized (OR_BUF * buf, DB_VALUE * value, int disk_size)
+{
   int rc = NO_ERROR;
 
   if (value != NULL)
     {
       DB_C_NUMERIC numeric;
-      int precision, scale, digits, disk_size;
+      int precision, scale, digits;
 
       numeric = db_get_numeric (value);
       if (numeric != NULL)
@@ -8726,7 +8800,12 @@ mr_data_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
 	  db_get_numeric_precision_and_scale (value, &precision, &scale, &digits, NULL);
 	  unsigned char header[NUMERIC_HEADER_SIZE];
 
-	  disk_size = numeric_repr_disk_size_by_precision (digits);
+	  if (disk_size == 0)
+	    {
+	      disk_size = numeric_repr_disk_size_by_precision (digits);
+	    }
+	  assert (disk_size % 4 == 0 && disk_size >= numeric_repr_disk_size_by_precision (digits)
+		  && disk_size - NUMERIC_HEADER_SIZE <= DB_NUMERIC_BUF_SIZE);
 	  assert ((disk_size & NUMERIC_VALUE_SIGN_BIT_MASK) == 0);
 
 	  /* the header stores the digits of the value, not its type */

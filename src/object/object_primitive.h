@@ -332,6 +332,9 @@ extern int pr_midxkey_add_elements (DB_VALUE * keyval, DB_VALUE * dbvals, int nu
 extern int pr_index_writeval_disk_size (DB_VALUE * value);
 extern int pr_data_writeval_disk_size (DB_VALUE * value);
 extern void pr_data_writeval (struct or_buf *buf, DB_VALUE * value);
+extern int pr_numeric_declared_size (const struct tp_domain *domain);
+extern int pr_numeric_writeval_sized (struct or_buf *buf, DB_VALUE * value, int disk_size);
+extern int pr_numeric_mem_to_declared_size (void *memptr, struct tp_domain *domain);
 extern int pr_midxkey_unique_prefix (const DB_VALUE * db_midxkey1, const DB_VALUE * db_midxkey2, DB_VALUE * db_result);
 extern int pr_midxkey_get_element_offset (const DB_MIDXKEY * midxkey, int index);
 extern int pr_midxkey_add_prefix (DB_VALUE * result, DB_VALUE * prefix, DB_VALUE * postfix, int n_prefix);
