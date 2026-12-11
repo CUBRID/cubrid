@@ -130,6 +130,9 @@ typedef enum
 #define NUMERIC_VALUE_SIGN_BIT_MASK 0x80
 #define NUMERIC_HEADER_SCALE_SIGN_BIT_MASK 0x80
 
+/* largest power of ten (10^38 < 2^127 < 2^128) in numeric_pow10_u128 */
+#define NUMERIC_POW10_U128_MAX (38)
+
 /* the Mersenne prime 2^61 - 1 of numeric_db_value_hash (): 2^61 is 1 mod it, so a reduction takes shifts and adds */
 #define NUMERIC_HASH_PRIME_BITS (61)
 #define NUMERIC_HASH_PRIME ((1ULL << NUMERIC_HASH_PRIME_BITS) - 1)
@@ -155,6 +158,16 @@ typedef enum
         (value)->domain.numeric_info.scale = (value)->data.num.header.scale; \
       } \
   } while(0)
+
+/* 10^0 to 10^NUMERIC_POW10_U128_MAX (10^38 < 2^127 < 2^128) as 128-bit integers, in a struct because
+ * numeric_make_pow10_u128_table () cannot return an array */
+typedef struct numeric_pow10_u128_table NUMERIC_POW10_U128_TABLE;
+struct numeric_pow10_u128_table
+{
+  uint128_t value[NUMERIC_POW10_U128_MAX + 1];
+};
+
+extern const NUMERIC_POW10_U128_TABLE numeric_pow10_u128;
 
 /* 10^-scale mod NUMERIC_HASH_PRIME per scale, in a struct because numeric_hash_make_inverse_pow10_table () cannot
  * return an array */

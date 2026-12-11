@@ -130,12 +130,6 @@ static const double numeric_Pow_of_10_dbl[DB_MAX_NUMERIC_PRECISION + 1] = {
 /* look-up table : containing pre-calculated 4-byte ASCII representations for numbers 0000-9999. */
 static uint32_t _gv_digits4_ascii_lut[10000];
 
-/* look-up table : powers of ten used to align agg-expr scales. A u128 is two
- * words, so (10^19)^2 = 10^38 < 2^128 (~3.4e38) is the largest power of ten
- * the table can hold. */
-#define NUMERIC_AGG_EXPR_POW10_MAX_EXP (2 * NUMERIC_DIGITS_PER_WORD)
-static uint128_t _gv_numeric_agg_expr_pow10_u128[NUMERIC_AGG_EXPR_POW10_MAX_EXP + 1];
-
 /*
  * _gv_numeric_precision_to_bytes_lookup
  *
@@ -955,6 +949,35 @@ static const uint64_t _gv_numeric_sum_acc_pow10_max_prec[SUM_ACC_NUMERIC_WORDS] 
   { 0x1DULL, 0x6329F1C35CA4BFABULL, 0xB9F5610000000000ULL };
 
 /*
+ * numeric_make_pow10_u128_table () - make numeric_pow10_u128 for 128-bit NUMERIC scale alignment
+ *   return: the table, made at compile time
+ */
+static constexpr NUMERIC_POW10_U128_TABLE
+numeric_make_pow10_u128_table (void)
+{
+  NUMERIC_POW10_U128_TABLE table = { };
+  uint128_t v = 1;
+
+  for (int i = 0; i <= NUMERIC_POW10_U128_MAX; i++)
+    {
+      table.value[i] = v;
+      if (i < NUMERIC_POW10_U128_MAX)
+	{
+	  v *= 10;
+	}
+    }
+  return table;
+}
+
+/* look-up table : powers of ten 10^0 to 10^38 (10^38 < 2^127 < 2^128) as 128-bit integers */
+extern constexpr NUMERIC_POW10_U128_TABLE numeric_pow10_u128 = numeric_make_pow10_u128_table ();
+
+static_assert (NUMERIC_POW10_U128_MAX == 2 * NUMERIC_DIGITS_PER_WORD, "10^38 fits 2 words (uint128)");
+static_assert (numeric_pow10_u128.value[0] == 1, "10^0 is 1");
+static_assert (numeric_pow10_u128.value[18] == 1000000000000000000ULL, "10^18");
+static_assert (numeric_pow10_u128.value[38] == (uint128_t) 10000000000000000000ULL * 10000000000000000000ULL, "10^38");
+
+/*
  * numeric_hash_make_inverse_pow10_table () - make numeric_hash_inverse_pow10 for numeric_db_value_hash ()
  *   return: the table, made at compile time
  *
@@ -1162,27 +1185,6 @@ __attribute__ ((constructor))
 
       _gv_digits4_ascii_lut[i] =
 	(uint32_t) digit[0] | ((uint32_t) digit[1] << 8) | ((uint32_t) digit[2] << 16) | ((uint32_t) digit[3] << 24);
-    }
-}
-
-/*
- * numeric_agg_expr_init_pow10_u128 () - initialize powers of ten up to 10^38 for agg-expr arithmetic
- *   return:
- *
- * The engine's u64 lookup only goes up to 10^19, so agg-expr arithmetic needs
- * its own table. It is initialized at load time like the other numeric lookup
- * tables, avoiding races from lazy initialization.
- */
-__attribute__ ((constructor))
-     static void numeric_agg_expr_init_pow10_u128 (void)
-{
-  uint128_t v = 1;
-  int i;
-
-  for (i = 0; i <= NUMERIC_AGG_EXPR_POW10_MAX_EXP; i++)
-    {
-      _gv_numeric_agg_expr_pow10_u128[i] = v;
-      v *= 10;
     }
 }
 
@@ -3722,7 +3724,7 @@ numeric_db_value_compare (const DB_VALUE * dbv1, const DB_VALUE * dbv2, DB_VALUE
       ret = db_make_int (answer, cmp_rez);
     }
   else if (db_locate_numeric (dbv1)[0] == 0 && db_locate_numeric (dbv2)[0] == 0
-	   && scale1 - scale2 <= NUMERIC_AGG_EXPR_POW10_MAX_EXP && scale2 - scale1 <= NUMERIC_AGG_EXPR_POW10_MAX_EXP)
+	   && scale1 - scale2 <= NUMERIC_POW10_U128_MAX && scale2 - scale1 <= NUMERIC_POW10_U128_MAX)
     {
       /* both coefficients fit a u128: scale up the one of the smaller scale; past 2^128 it is the larger */
       const DB_C_NUMERIC buf1 = db_locate_numeric (dbv1);
@@ -3734,12 +3736,12 @@ numeric_db_value_compare (const DB_VALUE * dbv1, const DB_VALUE * dbv2, DB_VALUE
 
       if (scale1 < scale2)
 	{
-	  cmp_rez = __builtin_mul_overflow (c1, _gv_numeric_agg_expr_pow10_u128[scale2 - scale1], &c1)
+	  cmp_rez = __builtin_mul_overflow (c1, numeric_pow10_u128.value[scale2 - scale1], &c1)
 	    ? 1 : (c1 > c2) - (c1 < c2);
 	}
       else
 	{
-	  cmp_rez = __builtin_mul_overflow (c2, _gv_numeric_agg_expr_pow10_u128[scale1 - scale2], &c2)
+	  cmp_rez = __builtin_mul_overflow (c2, numeric_pow10_u128.value[scale1 - scale2], &c2)
 	    ? -1 : (c1 > c2) - (c1 < c2);
 	}
       if (numeric_is_negative (dbv1))
@@ -4575,7 +4577,7 @@ numeric_digits_u128 (uint128_t coefficient)
   int bits = (hi != 0) ? (128 - NUMERIC_CLZ64 (hi)) : (64 - NUMERIC_CLZ64 ((uint64_t) coefficient | 1));
   int digits = ((bits - 1) * 1233 >> 12) + 1;
 
-  while (digits <= NUMERIC_AGG_EXPR_POW10_MAX_EXP && coefficient >= _gv_numeric_agg_expr_pow10_u128[digits])
+  while (digits <= NUMERIC_POW10_U128_MAX && coefficient >= numeric_pow10_u128.value[digits])
     {
       digits++;
     }
@@ -4801,8 +4803,8 @@ numeric_word_add (const NUMERIC_AGG_EXPR_VAL * left, const NUMERIC_AGG_EXPR_VAL 
       NUMERIC_AGG_EXPR_VAL *lo = (l.scale < r.scale) ? &l : &r;
       int diff = (l.scale < r.scale) ? (r.scale - l.scale) : (l.scale - r.scale);
 
-      if (diff > NUMERIC_AGG_EXPR_POW10_MAX_EXP
-	  || __builtin_mul_overflow (lo->coefficient, _gv_numeric_agg_expr_pow10_u128[diff], &lo->coefficient))
+      if (diff > NUMERIC_POW10_U128_MAX
+	  || __builtin_mul_overflow (lo->coefficient, numeric_pow10_u128.value[diff], &lo->coefficient))
 	{
 	  return false;
 	}
@@ -4926,7 +4928,7 @@ numeric_db_value_round_to_place (const DB_VALUE * value, DB_BIGINT place, bool h
       *result = *value;
       return true;
     }
-  if (place < (DB_BIGINT) scale - NUMERIC_AGG_EXPR_POW10_MAX_EXP)
+  if (place < (DB_BIGINT) scale - NUMERIC_POW10_U128_MAX)
     {
       /* 39 or more digits cleared from a coefficient below 10^39: every digit goes, and the
        * first dropped digit (10^38 place or higher) is below 5 */
@@ -4935,10 +4937,10 @@ numeric_db_value_round_to_place (const DB_VALUE * value, DB_BIGINT place, bool h
   else
     {
       int cleared = (int) (scale - place);
-      uint128_t unit = _gv_numeric_agg_expr_pow10_u128[cleared];
+      uint128_t unit = numeric_pow10_u128.value[cleared];
 
       coefficient = v.coefficient / unit * unit;
-      if (half_up && cleared > 0 && (v.coefficient - coefficient) / _gv_numeric_agg_expr_pow10_u128[cleared - 1] >= 5
+      if (half_up && cleared > 0 && (v.coefficient - coefficient) / numeric_pow10_u128.value[cleared - 1] >= 5
 	  && __builtin_add_overflow (coefficient, unit, &coefficient))
 	{
 	  return false;
@@ -4968,13 +4970,13 @@ numeric_db_value_floor_ceil (const DB_VALUE * value, bool is_floor, DB_VALUE * r
   int scale;
   uint128_t unit, coefficient;
 
-  if (!numeric_word_from_dbv (value, &v) || v.scale <= 0 || v.scale > NUMERIC_AGG_EXPR_POW10_MAX_EXP)
+  if (!numeric_word_from_dbv (value, &v) || v.scale <= 0 || v.scale > NUMERIC_POW10_U128_MAX)
     {
       return false;
     }
   scale = v.scale;
 
-  unit = _gv_numeric_agg_expr_pow10_u128[scale];
+  unit = numeric_pow10_u128.value[scale];
   coefficient = v.coefficient / unit * unit;
 
   if (coefficient != v.coefficient && v.is_negative == is_floor
@@ -7864,7 +7866,7 @@ numeric_db_value_fixed_to_float_domain (DB_VALUE * value, const DB_DOMAIN * doma
  *       + The correction does not take the values below. strtod () or strtof () converts them from the decimal string,
  *         rounding once:
  *           . a coefficient of 2^128 or more (39 or 40 digits)
- *           . a scale above NUMERIC_AGG_EXPR_POW10_MAX_EXP (38)
+ *           . a scale above NUMERIC_POW10_U128_MAX (38)
  *           . a float quotient below twice the smallest normal float (1e-38)
  *
  * Reason:
@@ -7925,11 +7927,11 @@ numeric_coerce_num_to_real (const DB_VALUE *src, int scale, T *dest)
    *   - a zero: none, exact at any scale
    *   - any other value: the cast above where scale is 0, the division where the coefficient (below exact_int_limit)
    *     and 10^scale (up to 10^exact_pow10_max) are both exact */
-  if (scale < 0 && words[0] == 0 && -scale <= NUMERIC_AGG_EXPR_POW10_MAX_EXP
-      && coefficient_u128 <= ~(uint128_t) 0 / _gv_numeric_agg_expr_pow10_u128[-scale])
+  if (scale < 0 && words[0] == 0 && -scale <= NUMERIC_POW10_U128_MAX
+      && coefficient_u128 <= ~(uint128_t) 0 / numeric_pow10_u128.value[-scale])
     {
       /* a negative scale makes an integer (12300 at scale -2 is 123 x 100), within uint128: one cast, rounded once */
-      magnitude = (T) (coefficient_u128 * _gv_numeric_agg_expr_pow10_u128[-scale]);
+      magnitude = (T) (coefficient_u128 * numeric_pow10_u128.value[-scale]);
     }
   else if (coefficient != 0 && (scale > exact_pow10_max || scale < 0 || (scale > 0 && coefficient >= exact_int_limit)))
     {
@@ -7940,10 +7942,10 @@ numeric_coerce_num_to_real (const DB_VALUE *src, int scale, T *dest)
       /* the correction in 128-bit integers, of the estimate the double division gives. It takes a value where 128-bit
        * integers hold:
        *   - the coefficient: below 2^128 (words[0] == 0)
-       *   - 10^scale: 10^0 to 10^38 (_gv_numeric_agg_expr_pow10_u128; 10^39 is past 2^128)
+       *   - 10^scale: 10^0 to 10^38 (numeric_pow10_u128.value; 10^39 is past 2^128)
        * The coefficient and the scale decide it, not the value's size: a coefficient of 2^128 or more is not taken at
        * any scale, and a tiny value of few digits is (1e-38: a coefficient of 1 at scale 38). */
-      if (words[0] == 0 && scale >= 0 && scale <= NUMERIC_AGG_EXPR_POW10_MAX_EXP)
+      if (words[0] == 0 && scale >= 0 && scale <= NUMERIC_POW10_U128_MAX)
 	{
 	  nearest = numeric_round_quotient_to_real<double> (coefficient_u128, scale,
 							    (double) coefficient_u128 / numeric_Pow_of_10_dbl[scale]);
@@ -8008,7 +8010,7 @@ numeric_coerce_num_to_real (const DB_VALUE *src, int scale, T *dest)
  * numeric_round_quotient_to_real () - the double or float nearest to coefficient / 10^scale
  *   return: the double or float
  *   coefficient(in) : the coefficient, above 0
- *   scale(in) : the scale, 1 to NUMERIC_AGG_EXPR_POW10_MAX_EXP: 10^scale is even, so its half is an integer
+ *   scale(in) : the scale, 1 to NUMERIC_POW10_U128_MAX: 10^scale is even, so its half is an integer
  *   estimate(in) : a T next to the quotient, at least twice the smallest normal T
  *
  * Method:
@@ -8036,12 +8038,12 @@ numeric_round_quotient_to_real (uint128_t coefficient, int scale, T estimate)
   using bits_t = std::conditional_t<sizeof (T) == sizeof (uint64_t), uint64_t, uint32_t>;
   constexpr int digits = std::numeric_limits<T>::digits;
   constexpr bits_t hidden_bit = (bits_t) 1 << (digits - 1);
-  const uint128_t divisor = _gv_numeric_agg_expr_pow10_u128[scale];
+  const uint128_t divisor = numeric_pow10_u128.value[scale];
   bits_t bits;
   T result;
 
   static_assert (sizeof (bits_t) == sizeof (T), "bits_t holds the bits of T");
-  assert (coefficient != 0 && scale >= 0 && scale <= NUMERIC_AGG_EXPR_POW10_MAX_EXP);
+  assert (coefficient != 0 && scale >= 0 && scale <= NUMERIC_POW10_U128_MAX);
   assert (estimate >= 2 * std::numeric_limits<T>::min ());
 
   /* a positive normal T: its neighbours are bits - 1 and bits + 1 */

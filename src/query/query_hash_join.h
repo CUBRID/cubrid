@@ -225,7 +225,7 @@ extern bool hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry);
 extern void hjoin_rtf_list_mark_applied (XASL_NODE * xasl);
 extern unsigned int hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 * dropped);
 extern bool hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int *disabled_mask_out);
-extern int hjoin_rtf_hash_outer_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT64 * out_hash64);
+extern int hjoin_rtf_hash_probe_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT64 * out_hash64);
 extern int hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NODE * orig);
 extern void hjoin_rtf_unbind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, XASL_NODE * orig);
 extern void hjoin_rtf_free_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl);

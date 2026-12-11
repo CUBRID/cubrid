@@ -141,14 +141,9 @@ enum eb_op
 
 typedef enum eb_rtf_key_mode
 {
-  EB_RTF_KEY_INT16 = 0,		/* EB_I64 -> SMALLINT */
-  EB_RTF_KEY_INT32,		/* EB_I64 -> INTEGER or DATE */
-  EB_RTF_KEY_INT64,		/* EB_I64 -> BIGINT */
-  EB_RTF_KEY_FLOAT,		/* EB_F64 -> FLOAT (canon -0.0/NaN) */
-  EB_RTF_KEY_DOUBLE_FROM_F,	/* EB_F64 -> DOUBLE (canon -0.0/NaN) */
-  EB_RTF_KEY_DOUBLE_FROM_I,	/* EB_I64 -> DOUBLE (canon -0.0/NaN) */
-  EB_RTF_KEY_NUM_FROM_I,	/* EB_I64 -> fixed NUMERIC(target_prec, target_scale) */
-  EB_RTF_KEY_NUM_FROM_N,	/* EB_N64 / EB_NUM -> fixed NUMERIC(target_prec, target_scale) */
+  EB_RTF_KEY_INT64 = 0,		/* EB_I64 -> SMALLINT, INTEGER, BIGINT or DATE */
+  EB_RTF_KEY_NUM,		/* EB_N64 / EB_NUM -> NUMERIC (value hash, independent of precision/scale) */
+  EB_RTF_KEY_DOUBLE,		/* EB_F64 -> FLOAT or DOUBLE, EB_I64 -> DOUBLE (canon -0.0/NaN) */
   EB_RTF_KEY_STR,		/* EB_STR -> CHAR / VARCHAR same codeset, target_collation */
   EB_RTF_KEY_OUTER_VAL		/* invariant outer-stage DB_VALUE hashed once per batch */
 } EB_RTF_KEY_MODE;
@@ -159,9 +154,6 @@ struct eb_rtf_key
   int vec;
   int col;
   EB_RTF_KEY_MODE mode;
-  int target_prec;
-  int target_scale;
-  int scale_diff;		/* target_scale - col_scale (>= 0) */
   int target_collation;
   const DB_VALUE *outer_val;
   const HJOIN_KEY_DOMAIN *outer_kd;
@@ -346,20 +338,6 @@ struct eb_leaf
 
 #define EB_ALL_FALSE (1)
 #define EB_ALL_TRUE (2)
-
-/* 10^0 .. 10^EB_POW10_MAX as 128-bit integers (10^38 is below 2^127), the scale shifts a NUMERIC leaf's constant
- * takes (eb_num_leaf_constant (), once per chunk: the constant may be a host variable bound anew) */
-#define EB_POW10_MAX (38)
-#define EB_E19 ((__int128) 10000000000000000000ULL)
-static const __int128 eb_pow10[EB_POW10_MAX + 1] = {
-  1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
-  10000000000LL, 100000000000LL, 1000000000000LL, 10000000000000LL, 100000000000000LL,
-  1000000000000000LL, 10000000000000000LL, 100000000000000000LL, 1000000000000000000LL,
-  EB_E19, EB_E19 * 10, EB_E19 * 100, EB_E19 * 1000, EB_E19 * 10000, EB_E19 * 100000, EB_E19 * 1000000,
-  EB_E19 * 10000000, EB_E19 * 100000000, EB_E19 * 1000000000, EB_E19 * 10000000000LL, EB_E19 * 100000000000LL,
-  EB_E19 * 1000000000000LL, EB_E19 * 10000000000000LL, EB_E19 * 100000000000000LL, EB_E19 * 1000000000000000LL,
-  EB_E19 * 10000000000000000LL, EB_E19 * 100000000000000000LL, EB_E19 * 1000000000000000000LL, EB_E19 * EB_E19
-};
 
 typedef struct eb_leaf_src EB_LEAF_SRC;
 struct eb_leaf_src
@@ -633,25 +611,30 @@ eb_num_signed (const EB_VEC * vec, int i, int *scale)
   return (vec->etype == EB_N64) ? (__int128) ((const int64_t *) vec->data)[i] : ((const __int128 *) vec->data)[i];
 }
 
+/* a NUMERIC key element's hash as mht_valhash64 () gives its value: the magnitude of 38 digits fits 128 bits (top 0) */
+static inline UINT64
+eb_num_hash (const EB_VEC * vec, int i)
+{
+  int scale = 0;
+  __int128 c = eb_num_signed (vec, i, &scale);
+  uint128_t mag = (c < 0) ? (uint128_t) (-c) : (uint128_t) c;
+
+  assert (scale >= DB_MIN_NUMERIC_SCALE && scale <= DB_MAX_NUMERIC_SCALE);
+  return mht_hash_numeric (0, (uint64_t) (mag >> 64), (uint64_t) mag, scale, c < 0);
+}
+
 /* the signed coefficient eb_num_put () refuses (its magnitude needs the 128th bit) */
 #define EB_I128_MIN ((__int128) ((uint128_t) 1 << 127))
 
-/* 10^e as a signed coefficient, or 0 past 10^38: numeric_agg_expr_add () aligns no further
- * (NUMERIC_AGG_EXPR_POW10_MAX_EXP in numeric_opfunc.c, twice the 19 digits a word always holds) */
-static __int128
+/* 10^e as a signed coefficient, or 0 past 10^38 (NUMERIC_POW10_U128_MAX) */
+static inline __int128
 eb_pow10_i128 (int e)
 {
-  __int128 p = 1;
-
-  if (e > 38)
+  if (e > NUMERIC_POW10_U128_MAX)
     {
       return 0;
     }
-  while (e-- > 0)
-    {
-      p *= 10;
-    }
-  return p;
+  return (e <= 0) ? 1 : (__int128) numeric_pow10_u128.value[e];
 }
 
 /* numeric_agg_expr_mul () and then eb_num_put () on signed coefficients, into *z at scale *zs: false where either
@@ -2380,8 +2363,8 @@ eb_build_filter (EB_BUILD * b)
 
 /* Multi-stage Blocked Bloom runtime filter leaves (query_hash_join.h): each eligible entry in b->in->rtf_list becomes
  * a trailing AND term so earlier selective filters shrink the rows before RTF probing. Supports single- and
- * multi-column keys for exact-domain and compile-time fixed converted domains (integers, DATE, FLOAT/DOUBLE, fixed
- * NUMERIC scale-up, same-codeset CHAR/VARCHAR). Entries the batch cannot evaluate stay on the row path
+ * multi-column keys for exact-domain and compile-time fixed converted domains (integers, NUMERIC, FLOAT/DOUBLE,
+ * same-codeset CHAR/VARCHAR, DATE). Entries the batch cannot evaluate stay on the row path
  * (entry->in_batch = false) without declining unrelated filter terms. */
 static bool
 eb_bind_key_hash_mode (const EXPR_BATCH_PLAN * plan, int vec, int col, const TP_DOMAIN * target_dom, EB_RTF_KEY * rk)
@@ -2393,9 +2376,6 @@ eb_bind_key_hash_mode (const EXPR_BATCH_PLAN * plan, int vec, int col, const TP_
 
   rk->vec = vec;
   rk->col = col;
-  rk->target_prec = 0;
-  rk->target_scale = 0;
-  rk->scale_diff = 0;
   rk->target_collation = 0;
   rk->outer_val = NULL;
   rk->outer_kd = NULL;
@@ -2403,107 +2383,33 @@ eb_bind_key_hash_mode (const EXPR_BATCH_PLAN * plan, int vec, int col, const TP_
   switch (target_type)
     {
     case DB_TYPE_SMALLINT:
-      if (col_type == DB_TYPE_SMALLINT && col_etype == EB_I64)
-	{
-	  rk->mode = EB_RTF_KEY_INT16;
-	  return true;
-	}
-      return false;
-
     case DB_TYPE_INTEGER:
-      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER) && col_etype == EB_I64)
-	{
-	  rk->mode = EB_RTF_KEY_INT32;
-	  return true;
-	}
-      return false;
-
-    case DB_TYPE_DATE:
-      if (col_type == DB_TYPE_DATE && col_etype == EB_I64)
-	{
-	  rk->mode = EB_RTF_KEY_INT32;
-	  return true;
-	}
-      return false;
-
     case DB_TYPE_BIGINT:
-      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
-	  && col_etype == EB_I64)
+      if (col_type == target_type && col_etype == EB_I64)
 	{
 	  rk->mode = EB_RTF_KEY_INT64;
 	  return true;
 	}
       return false;
 
-    case DB_TYPE_FLOAT:
-      if (col_type == DB_TYPE_FLOAT && col_etype == EB_F64)
-	{
-	  rk->mode = EB_RTF_KEY_FLOAT;
-	  return true;
-	}
-      return false;
-
-    case DB_TYPE_DOUBLE:
-      if ((col_type == DB_TYPE_FLOAT || col_type == DB_TYPE_DOUBLE) && col_etype == EB_F64)
-	{
-	  rk->mode = EB_RTF_KEY_DOUBLE_FROM_F;
-	  return true;
-	}
-      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
-	  && col_etype == EB_I64)
-	{
-	  rk->mode = EB_RTF_KEY_DOUBLE_FROM_I;
-	  return true;
-	}
-      return false;
-
     case DB_TYPE_NUMERIC:
-      {
-	int tprec = target_dom->precision;
-	int tscale = target_dom->scale;
-	if (tprec <= 0 || tprec > 38 || tprec == DB_DEFAULT_NUMERIC_PRECISION || tscale < 0 || tscale > tprec)
-	  {
-	    return false;
-	  }
-	if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
-	    && col_etype == EB_I64)
-	  {
-	    rk->mode = EB_RTF_KEY_NUM_FROM_I;
-	    rk->target_prec = tprec;
-	    rk->target_scale = tscale;
-	    rk->scale_diff = tscale;
-	    return true;
-	  }
-	if (col_type == DB_TYPE_NUMERIC && EB_IS_NUM (col_etype))
-	  {
-	    if (col >= 0)
-	      {
-		if (plan->cols[col].scale < 0 || tscale < plan->cols[col].scale)
-		  {
-		    return false;
-		  }
-		rk->scale_diff = tscale - plan->cols[col].scale;
-	      }
-	    else if (v->kind == EB_VK_SLOT || v->kind == EB_VK_SHARED)
-	      {
-		/* Per-row dynamic scale checked in eb_hbuild_hash_one_key (). */
-		rk->scale_diff = -1;
-	      }
-	    else if (v->scale >= 0 && tscale >= v->scale)
-	      {
-		rk->scale_diff = tscale - v->scale;
-	      }
-	    else
-	      {
-		return false;
-	      }
-	    rk->mode = EB_RTF_KEY_NUM_FROM_N;
-	    rk->target_prec = tprec;
-	    rk->target_scale = tscale;
-	    return true;
-	  }
-	return false;
-      }
+      if (col_type == DB_TYPE_NUMERIC && EB_IS_NUM (col_etype))
+	{
+	  rk->mode = EB_RTF_KEY_NUM;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_FLOAT:
+    case DB_TYPE_DOUBLE:
+      /* an integer converts to a FLOAT rounded to float, which (double) of it does not give */
+      if (((col_type == target_type || col_type == DB_TYPE_FLOAT) && col_etype == EB_F64)
+	  || (target_type == DB_TYPE_DOUBLE && TP_IS_DISCRETE_NUMBER_TYPE (col_type) && col_etype == EB_I64))
+	{
+	  rk->mode = EB_RTF_KEY_DOUBLE;
+	  return true;
+	}
+      return false;
 
     case DB_TYPE_CHAR:
     case DB_TYPE_VARCHAR:
@@ -2514,6 +2420,14 @@ eb_bind_key_hash_mode (const EXPR_BATCH_PLAN * plan, int vec, int col, const TP_
 	{
 	  rk->mode = EB_RTF_KEY_STR;
 	  rk->target_collation = target_dom->collation_id;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_DATE:
+      if (col_type == DB_TYPE_DATE && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_INT64;
 	  return true;
 	}
       return false;
@@ -4739,7 +4653,7 @@ eb_num_leaf_constant (EB_LEAF * leaf, const DB_VALUE * k, int col_scale)
   leaf->k_op = leaf->rel_op;
   leaf->k_all = 0;
   d = col_scale - nv.scale;
-  if (d > EB_POW10_MAX || d < -EB_POW10_MAX)
+  if (d > NUMERIC_POW10_U128_MAX || d < -NUMERIC_POW10_U128_MAX)
     {
       /* a scale the table does not shift by (no stored NUMERIC has one) */
       return EXPR_BATCH_FALLBACK;
@@ -4747,7 +4661,7 @@ eb_num_leaf_constant (EB_LEAF * leaf, const DB_VALUE * k, int col_scale)
   if (d >= 0)
     {
       /* no column value reaches 10^38: |K| * 10^d is beyond every one of them from |K| >= 10^(38 - d) */
-      if (nv.coefficient != 0 && nv.coefficient >= (uint128_t) eb_pow10[EB_POW10_MAX - d])
+      if (nv.coefficient != 0 && nv.coefficient >= numeric_pow10_u128.value[NUMERIC_POW10_U128_MAX - d])
 	{
 	  /* |K| at the column's scale is beyond every value the column holds */
 	  bool k_positive = !nv.is_negative;
@@ -4771,10 +4685,10 @@ eb_num_leaf_constant (EB_LEAF * leaf, const DB_VALUE * k, int col_scale)
 	  return NO_ERROR;
 	}
       kv = nv.is_negative ? -(__int128) nv.coefficient : (__int128) nv.coefficient;	/* below 10^38 here */
-      leaf->k.n = kv * eb_pow10[d];
+      leaf->k.n = kv * eb_pow10_i128 (d);
       return NO_ERROR;
     }
-  p10 = eb_pow10[-d];
+  p10 = eb_pow10_i128 (-d);
   {
     /* the constant has digits below the column's scale: the division decides the operator */
     /* the magnitude's quotient fits (p10 >= 10), then the sign */
@@ -5455,16 +5369,10 @@ eb_raw_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
   return NO_ERROR;
 }
 
-/* The runtime filter's lookup over the selection: a NULL key, or one no build row has, drops the row, as the row
- * path's hjoin_rtf_list_pass_row () does.  A row an earlier term left UNKNOWN is not looked up -- the row path never reaches
- * the filter with such a row -- and leaves with the chain's end.  The chunk's counts are committed only once the
- * whole selection went through: a chunk the row path re-runs is counted there. */
 /* A key value's hash as mht_valhash64 () gives it. The batch's hash of a key has to equal the row path's
  * (hjoin_hash_key_values ()): a runtime filter tests and a hash build inserts the row path's hash. SMALLINT, INTEGER
- * and BIGINT hash by mht_hash_int64 () (so does a DATE, its own hash, which a value below 2^61 keeps); FLOAT and DOUBLE
- * hash by mht_hash_double (); NUMERIC hashes by mht_hash_numeric (). */
-
-/* Compute the per-column hash mht_valhash64 () gives the key value.
+ * and BIGINT hash by mht_hash_int64 () (so does a DATE, its own hash, which a value below 2^61 keeps); NUMERIC hashes
+ * by mht_hash_numeric (); FLOAT and DOUBLE hash by mht_hash_double ().
  * Returns 1 with *tmp_out set, 0 if NULL (drop row), -1 to fallback chunk to row path. */
 static inline int
 eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const EB_RTF_KEY * rk, int r,
@@ -5472,8 +5380,6 @@ eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, con
 {
   switch (rk->mode)
     {
-    case EB_RTF_KEY_INT16:
-    case EB_RTF_KEY_INT32:
     case EB_RTF_KEY_INT64:
       {
 	int64_t iv = 0;
@@ -5487,21 +5393,18 @@ eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, con
 	return 1;
       }
 
-    case EB_RTF_KEY_FLOAT:
+    case EB_RTF_KEY_NUM:
       {
-	int64_t unused = 0;
-	double dv = 0.0;
-	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &unused, &dv);
-	if (got <= 0)
+	const EB_VEC *v = &plan->vecs[rk->vec];
+	if (v->isnull[r])
 	  {
-	    return got;
+	    return 0;
 	  }
-	*tmp_out = mht_hash_double ((float) dv);
+	*tmp_out = eb_num_hash (v, r);
 	return 1;
       }
 
-    case EB_RTF_KEY_DOUBLE_FROM_F:
-    case EB_RTF_KEY_DOUBLE_FROM_I:
+    case EB_RTF_KEY_DOUBLE:
       {
 	int64_t iv = 0;
 	double dv = 0.0;
@@ -5510,58 +5413,11 @@ eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, con
 	  {
 	    return got;
 	  }
-	if (rk->mode == EB_RTF_KEY_DOUBLE_FROM_I)
+	if (plan->vecs[rk->vec].etype == EB_I64)
 	  {
 	    dv = (double) iv;
 	  }
 	*tmp_out = mht_hash_double (dv);
-	return 1;
-      }
-
-    case EB_RTF_KEY_NUM_FROM_I:
-    case EB_RTF_KEY_NUM_FROM_N:
-      {
-	uint128_t mag = 0;
-	if (rk->mode == EB_RTF_KEY_NUM_FROM_I)
-	  {
-	    int64_t iv = 0;
-	    double unused = 0.0;
-	    int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
-	    if (got <= 0)
-	      {
-		return got;
-	      }
-	    mag = (iv < 0) ? (uint128_t) (-(__int128) iv) : (uint128_t) iv;
-	    *tmp_out = mht_hash_int64 (iv);
-	  }
-	else
-	  {
-	    const EB_VEC *v = &plan->vecs[rk->vec];
-	    if (v->isnull[r])
-	      {
-		return 0;
-	      }
-	    int row_scale = 0;
-	    __int128 c = eb_num_signed (v, r, &row_scale);
-	    mag = (c < 0) ? (uint128_t) (-c) : (uint128_t) c;
-	    /* the hash leaves out the scale: the value converted into the target domain hashes alike */
-	    *tmp_out = mht_hash_numeric (0, (uint64_t) (mag >> 64), (uint64_t) mag, row_scale, c < 0);
-	  }
-
-	uint128_t limit = (uint128_t) eb_pow10_i128 (rk->target_prec);
-	if (rk->scale_diff > 0)
-	  {
-	    uint128_t mul = (uint128_t) eb_pow10_i128 (rk->scale_diff);
-	    if (mul == 0 || mag > (limit - 1) / mul)
-	      {
-		return -1;
-	      }
-	    mag *= mul;
-	  }
-	if (mag >= limit)
-	  {
-	    return -1;
-	  }
 	return 1;
       }
 
@@ -5586,37 +5442,26 @@ eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, con
   return -1;
 }
 
+/* the filter's test of the keys' combined hash, folded and mixed as hjoin_rtf_list_pass_row () tests it */
 static inline bool
-eb_rtf_test_hoisted (const UINT64 * words, UINT64 wmask, UINT32 h32)
+eb_rtf_test_hoisted (const UINT64 * words, UINT64 wmask, UINT64 keys_h64)
 {
-  return hjoin_rtf_test_words (words, wmask, hjoin_mix64 (h32));
+  return hjoin_rtf_test_words (words, wmask, hjoin_mix64 (mht_foldhash64_to_32 (keys_h64)));
 }
 
+/* an integer or DATE cell of a pointed column, read from its record: 1 a value, 0 NULL (eb_cell_fixed ()) */
 static inline int
-eb_rtf_read_i32_ptr (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int col, int r, unsigned int *out)
+eb_rtf_read_i64_ptr (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int col, int r, int64_t * out)
 {
-  const EB_COL *c = &plan->cols[col];
-  const HEAP_REC_LAYOUT *lay = &batch->layout[r];
-  const EB_LOC *loc = eb_col_loc (plan, batch, col, r);
+  double unused = 0.0;
 
-  if (lay->bound_bits != NULL && !OR_GET_BOUND_BIT (lay->bound_bits, loc->position))
-    {
-      return 0;
-    }
-  const char *p = lay->fixed_base + loc->location;
-  if (c->type == DB_TYPE_INTEGER || c->type == DB_TYPE_DATE)
-    {
-      *out = (unsigned int) OR_GET_INT (p);
-      return 1;
-    }
-  if (c->type == DB_TYPE_SHORT)
-    {
-      *out = (unsigned int) (int) OR_GET_SHORT (p);
-      return 1;
-    }
-  return -1;
+  return eb_cell_fixed (&plan->cols[col], eb_col_loc (plan, batch, col, r), &batch->layout[r], out, &unused);
 }
 
+/* The runtime filter's lookup over the selection: a NULL key, or one no build row has, drops the row, as the row
+ * path's hjoin_rtf_list_pass_row () does.  A row an earlier term left UNKNOWN is not looked up -- the row path never reaches
+ * the filter with such a row -- and leaves with the chain's end.  The chunk's counts are committed only once the
+ * whole selection went through: a chunk the row path re-runs is counted there. */
 static int
 eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 {
@@ -5638,7 +5483,7 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
       outer_h64[k] = 0;
       if (slot->keys[k].mode == EB_RTF_KEY_OUTER_VAL)
 	{
-	  int orc = hjoin_rtf_hash_outer_key (slot->keys[k].outer_kd, slot->keys[k].outer_val, &outer_h64[k]);
+	  int orc = hjoin_rtf_hash_probe_key (slot->keys[k].outer_kd, slot->keys[k].outer_val, &outer_h64[k]);
 	  if (orc < 0)
 	    {
 	      return eb_fallback (plan, "outer runtime filter key conversion");
@@ -5666,9 +5511,9 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	}
     }
 
-  if (slot->key_cnt == 1 && slot->keys[0].mode == EB_RTF_KEY_INT32)
+  if (slot->key_cnt == 1 && slot->keys[0].mode == EB_RTF_KEY_INT64)
     {
-      /* Hot-path specialization for single-column INT / DATE keys. */
+      /* Hot-path specialization for single-column integer / DATE keys. */
       const int vec = slot->keys[0].vec;
       const int col = slot->keys[0].col;
       const EB_VEC *v = &plan->vecs[vec];
@@ -5685,14 +5530,10 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 		  continue;
 		}
 	      seen++;
-	      if (!isnull[r])
+	      if (!isnull[r] && eb_rtf_test_hoisted (words, wmask, mht_hash_int64 (vals[r])))
 		{
-		  UINT32 h32 = mht_foldhash64_to_32 (mht_hash_int64 (vals[r]));
-		  if (eb_rtf_test_hoisted (words, wmask, h32))
-		    {
-		      sel[n++] = r;
-		      kept++;
-		    }
+		  sel[n++] = r;
+		  kept++;
 		}
 	    }
 	}
@@ -5706,14 +5547,12 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 		  sel[n++] = r;
 		  continue;
 		}
-	      unsigned int iv = 0;
-	      int got = eb_rtf_read_i32_ptr (plan, batch, col, r, &iv);
-	      if (got < 0)
-		{
-		  return eb_fallback (plan, "a pointed cell the batch does not decode");
-		}
+	      int64_t iv = 0;
+	      int got = eb_rtf_read_i64_ptr (plan, batch, col, r, &iv);
+	      /* an INT64 key is a SHORT, INTEGER, BIGINT or DATE column (eb_bind_key_hash_mode ()), which it reads */
+	      assert (got >= 0);
 	      seen++;
-	      if (got > 0 && eb_rtf_test_hoisted (words, wmask, mht_foldhash64_to_32 (mht_hash_int64 ((int) iv))))
+	      if (got > 0 && eb_rtf_test_hoisted (words, wmask, mht_hash_int64 (iv)))
 		{
 		  sel[n++] = r;
 		  kept++;
@@ -5721,9 +5560,9 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	    }
 	}
     }
-  else if (slot->key_cnt == 2 && slot->keys[0].mode == EB_RTF_KEY_INT32 && slot->keys[1].mode == EB_RTF_KEY_INT32)
+  else if (slot->key_cnt == 2 && slot->keys[0].mode == EB_RTF_KEY_INT64 && slot->keys[1].mode == EB_RTF_KEY_INT64)
     {
-      /* Hot-path specialization for 2-column local INT / DATE composite keys. */
+      /* Hot-path specialization for 2-column local integer / DATE composite keys. */
       const int v0 = slot->keys[0].vec, c0 = slot->keys[0].col;
       const int v1 = slot->keys[1].vec, c1 = slot->keys[1].col;
       const bool ptr0 = (plan->vecs[v0].kind == EB_VK_PTR);
@@ -5741,30 +5580,21 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	      sel[n++] = r;
 	      continue;
 	    }
-	  unsigned int iv0 = 0, iv1 = 0;
-	  int g0 = ptr0 ? eb_rtf_read_i32_ptr (plan, batch, c0, r,
-					       &iv0) : (null0[r] ? 0 : (iv0 = (unsigned int) (int) vals0[r], 1));
-	  if (g0 < 0)
-	    {
-	      return eb_fallback (plan, "a pointed cell the batch does not decode");
-	    }
+	  int64_t iv0 = 0, iv1 = 0;
+	  int g0 = ptr0 ? eb_rtf_read_i64_ptr (plan, batch, c0, r, &iv0) : (null0[r] ? 0 : (iv0 = vals0[r], 1));
+	  assert (g0 >= 0);
 	  if (g0 == 0)
 	    {
 	      seen++;
 	      continue;
 	    }
-	  int g1 = ptr1 ? eb_rtf_read_i32_ptr (plan, batch, c1, r,
-					       &iv1) : (null1[r] ? 0 : (iv1 = (unsigned int) (int) vals1[r], 1));
-	  if (g1 < 0)
-	    {
-	      return eb_fallback (plan, "a pointed cell the batch does not decode");
-	    }
+	  int g1 = ptr1 ? eb_rtf_read_i64_ptr (plan, batch, c1, r, &iv1) : (null1[r] ? 0 : (iv1 = vals1[r], 1));
+	  assert (g1 >= 0);
 	  seen++;
 	  if (g1 > 0)
 	    {
-	      UINT32 h32 = mht_foldhash64_to_32 (mht_combinehash64 (mht_hash_int64 ((int) iv0),
-								    mht_hash_int64 ((int) iv1)));
-	      if (eb_rtf_test_hoisted (words, wmask, h32))
+	      UINT64 h64 = mht_combinehash64 (mht_hash_int64 (iv0), mht_hash_int64 (iv1));
+	      if (eb_rtf_test_hoisted (words, wmask, h64))
 		{
 		  sel[n++] = r;
 		  kept++;
@@ -5773,11 +5603,11 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	}
     }
   else if (slot->key_cnt == 2
-	   && ((slot->keys[0].mode == EB_RTF_KEY_INT32 && slot->keys[1].mode == EB_RTF_KEY_OUTER_VAL)
-	       || (slot->keys[0].mode == EB_RTF_KEY_OUTER_VAL && slot->keys[1].mode == EB_RTF_KEY_INT32)))
+	   && ((slot->keys[0].mode == EB_RTF_KEY_INT64 && slot->keys[1].mode == EB_RTF_KEY_OUTER_VAL)
+	       || (slot->keys[0].mode == EB_RTF_KEY_OUTER_VAL && slot->keys[1].mode == EB_RTF_KEY_INT64)))
     {
-      /* Hot-path specialization for 2-key RTF with 1 local INT/DATE column + 1 pre-hashed outer key. */
-      const bool local_first = (slot->keys[0].mode == EB_RTF_KEY_INT32);
+      /* Hot-path specialization for 2-key RTF with 1 local integer / DATE column + 1 pre-hashed outer key. */
+      const bool local_first = (slot->keys[0].mode == EB_RTF_KEY_INT64);
       const int lk = local_first ? 0 : 1;
       const UINT64 oh = outer_h64[local_first ? 1 : 0];
       const int lv = slot->keys[lk].vec;
@@ -5794,19 +5624,15 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	      sel[n++] = r;
 	      continue;
 	    }
-	  unsigned int iv = 0;
-	  int got = is_ptr ? eb_rtf_read_i32_ptr (plan, batch, lc, r, &iv)
-	    : (isnull[r] ? 0 : (iv = (unsigned int) (int) vals[r], 1));
-	  if (got < 0)
-	    {
-	      return eb_fallback (plan, "a pointed cell the batch does not decode");
-	    }
+	  int64_t iv = 0;
+	  int got = is_ptr ? eb_rtf_read_i64_ptr (plan, batch, lc, r, &iv) : (isnull[r] ? 0 : (iv = vals[r], 1));
+	  assert (got >= 0);
 	  seen++;
 	  if (got > 0)
 	    {
-	      UINT64 lh = mht_hash_int64 ((int) iv);
-	      UINT32 h32 = mht_foldhash64_to_32 (local_first ? mht_combinehash64 (lh, oh) : mht_combinehash64 (oh, lh));
-	      if (eb_rtf_test_hoisted (words, wmask, h32))
+	      UINT64 lh = mht_hash_int64 (iv);
+	      UINT64 h64 = local_first ? mht_combinehash64 (lh, oh) : mht_combinehash64 (oh, lh);
+	      if (eb_rtf_test_hoisted (words, wmask, h64))
 		{
 		  sel[n++] = r;
 		  kept++;
@@ -5849,7 +5675,7 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	      h64 = mht_combinehash64 (h64, tmp);
 	    }
 	  seen++;
-	  if (!is_null && eb_rtf_test_hoisted (words, wmask, mht_foldhash64_to_32 (h64)))
+	  if (!is_null && eb_rtf_test_hoisted (words, wmask, h64))
 	    {
 	      sel[n++] = r;
 	      kept++;
@@ -6152,13 +5978,10 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
 	  {
 	    const int to_scale = plan->vsrc[step->out].scale;
 	    const int to_precision = plan->vsrc[step->out].precision;
-	    __int128 bound = 1;	/* 10^precision: the domain's digits (an element is below 2^127 < 10^39) */
+	    /* 10^precision: the domain's digits (an element is below 2^127 < 10^39) */
+	    const __int128 bound = eb_pow10_i128 (MIN (to_precision, NUMERIC_POW10_U128_MAX));
 	    int i;
 
-	    for (i = 0; i < to_precision && i < 38; i++)
-	      {
-		bound *= 10;
-	      }
 	    for (j = 0; j < n; j++)
 	      {
 		int r = sel[j];
@@ -6186,21 +6009,17 @@ eb_run_steps (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch)
 		     * (numeric_coerce_num_to_num ()) */
 		    int drop = x.scale - to_scale;
 
-		    if (drop > 38)
+		    if (drop > NUMERIC_POW10_U128_MAX)
 		      {
 			x.coefficient = 0;
 		      }
 		    else
 		      {
-			uint128_t p10 = 1, rem;
+			const uint128_t p10 = numeric_pow10_u128.value[drop];
+			const uint128_t rem = x.coefficient % p10;
 
-			for (i = 0; i < drop; i++)
-			  {
-			    p10 *= 10;
-			  }
-			rem = x.coefficient % p10;
 			x.coefficient /= p10;
-			if (rem / (p10 / 10) >= 5)
+			if (rem / numeric_pow10_u128.value[drop - 1] >= 5)
 			  {
 			    x.coefficient += 1;
 			  }
@@ -6757,67 +6576,18 @@ eb_hbuild_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 
   switch (rk->mode)
     {
-    case EB_RTF_KEY_INT16:
-    case EB_RTF_KEY_INT32:
     case EB_RTF_KEY_INT64:
       *tmp_out = mht_hash_int64 (((const int64_t *) v->data)[idx]);
       return 1;
 
-    case EB_RTF_KEY_FLOAT:
-      *tmp_out = mht_hash_double ((float) ((const double *) v->data)[idx]);
+    case EB_RTF_KEY_NUM:
+      *tmp_out = eb_num_hash (v, idx);
       return 1;
 
-    case EB_RTF_KEY_DOUBLE_FROM_F:
-    case EB_RTF_KEY_DOUBLE_FROM_I:
+    case EB_RTF_KEY_DOUBLE:
       {
-	double dv = (rk->mode == EB_RTF_KEY_DOUBLE_FROM_I) ? (double) ((const int64_t *) v->data)[idx]
-	  : ((const double *) v->data)[idx];
+	double dv = (v->etype == EB_I64) ? (double) ((const int64_t *) v->data)[idx] : ((const double *) v->data)[idx];
 	*tmp_out = mht_hash_double (dv);
-	return 1;
-      }
-
-    case EB_RTF_KEY_NUM_FROM_I:
-    case EB_RTF_KEY_NUM_FROM_N:
-      {
-	uint128_t mag = 0;
-	int sd = rk->scale_diff;
-	if (rk->mode == EB_RTF_KEY_NUM_FROM_I)
-	  {
-	    int64_t iv = ((const int64_t *) v->data)[idx];
-	    mag = (iv < 0) ? (uint128_t) (-(__int128) iv) : (uint128_t) iv;
-	    *tmp_out = mht_hash_int64 (iv);
-	  }
-	else
-	  {
-	    int row_scale = 0;
-	    __int128 c = eb_num_signed (v, idx, &row_scale);
-	    if (sd < 0)
-	      {
-		if (row_scale < 0 || row_scale > rk->target_scale)
-		  {
-		    return -1;
-		  }
-		sd = rk->target_scale - row_scale;
-	      }
-	    mag = (c < 0) ? (uint128_t) (-c) : (uint128_t) c;
-	    /* the hash leaves out the scale: the value converted into the target domain hashes alike */
-	    *tmp_out = mht_hash_numeric (0, (uint64_t) (mag >> 64), (uint64_t) mag, row_scale, c < 0);
-	  }
-
-	uint128_t limit = (uint128_t) eb_pow10_i128 (rk->target_prec);
-	if (sd > 0)
-	  {
-	    uint128_t mul = (uint128_t) eb_pow10_i128 (sd);
-	    if (mul == 0 || mag > (limit - 1) / mul)
-	      {
-		return -1;
-	      }
-	    mag *= mul;
-	  }
-	if (mag >= limit)
-	  {
-	    return -1;
-	  }
 	return 1;
       }
 
@@ -6836,7 +6606,7 @@ expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
   int n_kept = 0;
   int n_null = 0;
 
-  if (key_cnt == 1 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT32
+  if (key_cnt == 1 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT64
       && plan->vecs[plan->hbuild_keys[0].vec].kind != EB_VK_SCALAR)
     {
       const EB_VEC *v = &plan->vecs[plan->hbuild_keys[0].vec];
@@ -6855,28 +6625,8 @@ expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	  n_kept++;
 	}
     }
-  else if (key_cnt == 1 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT64
-	   && plan->vecs[plan->hbuild_keys[0].vec].kind != EB_VK_SCALAR)
-    {
-      const EB_VEC *v = &plan->vecs[plan->hbuild_keys[0].vec];
-      const int64_t *vals = (const int64_t *) v->data;
-      const unsigned char *isnull = v->isnull;
-      for (int j = 0; j < n_sel; j++)
-	{
-	  int r = sel[j];
-	  if (isnull[r])
-	    {
-	      n_null++;
-	      continue;
-	    }
-	  int64_t iv = vals[r];
-	  kept_rows[n_kept] = r;
-	  kept_h32[n_kept] = mht_foldhash64_to_32 (mht_hash_int64 (iv));
-	  n_kept++;
-	}
-    }
-  else if (key_cnt == 2 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT32
-	   && plan->hbuild_keys[1].mode == EB_RTF_KEY_INT32
+  else if (key_cnt == 2 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT64
+	   && plan->hbuild_keys[1].mode == EB_RTF_KEY_INT64
 	   && plan->vecs[plan->hbuild_keys[0].vec].kind != EB_VK_SCALAR
 	   && plan->vecs[plan->hbuild_keys[1].vec].kind != EB_VK_SCALAR)
     {

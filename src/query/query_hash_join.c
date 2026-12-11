@@ -2752,8 +2752,10 @@ hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 
   return disabled_mask;
 }
 
+/* The hash of one probe key of a runtime filter, in the domain the build side hashes it (mht_valhash64 ()).
+ * Returns: 1 with *out_hash64 set, 0 NULL, -1 a key that fails to convert (its error cleared). */
 int
-hjoin_rtf_hash_outer_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT64 * out_hash64)
+hjoin_rtf_hash_probe_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT64 * out_hash64)
 {
   if (kd == NULL || val == NULL)
     {
@@ -2811,60 +2813,25 @@ hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int
 	  continue;
 	}
 
+      UINT64 h64 = 0;
+      int rc = 1;
+
       e->applied = true;
-      DB_VALUE conv_vals[HJOIN_RTF_MAX_KEYS];
-      const DB_VALUE *key_ptrs[HJOIN_RTF_MAX_KEYS];
-      /* the key loop may stop early (a NULL key, a failed conversion): the keys after it were never converted */
-      bool used_conv[HJOIN_RTF_MAX_KEYS] = { false };
-      bool pass = true;
-
       for (int k = 0; k < e->key_cnt; k++)
 	{
-	  if (e->key_domains[k].probe_conv_kind == DOMAIN_HASH_KEY_AS_IS)
+	  UINT64 key_h64 = 0;
+
+	  rc = hjoin_rtf_hash_probe_key (&e->key_domains[k], e->key_vals[k], &key_h64);
+	  if (rc <= 0)
 	    {
-	      if (DB_IS_NULL (e->key_vals[k]))
-		{
-		  pass = false;
-		  break;
-		}
-	      key_ptrs[k] = e->key_vals[k];
+	      break;
 	    }
-	  else
-	    {
-	      db_make_null (&conv_vals[k]);
-	      used_conv[k] = true;
-	      int rc = hjoin_convert_key_value (&e->key_domains[k], true, e->key_vals[k], &conv_vals[k], &key_ptrs[k]);
-	      if (rc == 0)
-		{
-		  /* NULL probe key never matches INNER/SEMI join -> drop row. */
-		  pass = false;
-		  break;
-		}
-	      if (rc < 0)
-		{
-		  /* Conversion failure: defer to probe path so the error semantics remain exact. */
-		  er_clear ();
-		  pass = true;
-		  goto next_entry_cleanup;
-		}
-	    }
+	  h64 = mht_combinehash64 (h64, key_h64);
 	}
 
-      if (pass)
-	{
-	  UINT32 h32 = hjoin_hash_key_values (key_ptrs, e->key_cnt);
-	  UINT64 h64 = hjoin_mix64 (h32);
-	  pass = hjoin_rtf_test_hash64 (e->rtf, h64);
-	}
-
-    next_entry_cleanup:
-      for (int k = 0; k < e->key_cnt; k++)
-	{
-	  if (used_conv[k])
-	    {
-	      hjoin_clear_val_fast (&conv_vals[k]);
-	    }
-	}
+      /* a NULL key never matches an INNER/SEMI join: the row drops. A key that fails to convert passes the row, so that
+       * the probe raises the error. Otherwise the keys' hash as hjoin_hash_key_values () gives it. */
+      bool pass = (rc > 0) ? hjoin_rtf_test_hash64 (e->rtf, hjoin_mix64 (mht_foldhash64_to_32 (h64))) : (rc < 0);
 
       e->rows++;
       if (!pass)

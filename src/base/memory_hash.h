@@ -110,12 +110,12 @@ extern unsigned int mht_valhash (const void *key, const unsigned int ht_size);
 extern UINT64 mht_valhash64 (const DB_VALUE * val);
 STATIC_INLINE UINT64 mht_mixhash64 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_hash_int64 (int64_t value) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE UINT64 mht_hash_double (double d) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_hash_numeric (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
   __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_hash_double (double d) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE double mht_normalize_double (double d) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_combinehash64 (UINT64 hash, UINT64 value_hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE unsigned int mht_foldhash64_to_32 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE double mht_normalize_double (double d) __attribute__ ((ALWAYS_INLINE));
 extern int mht_compare_identifiers_equal (const void *key1, const void *key2);
 extern int mht_compare_strings_are_equal (const void *key1, const void *key2);
 extern int mht_compare_ints_are_equal (const void *key1, const void *key2);
@@ -254,45 +254,18 @@ mht_hash_int64 (int64_t value)
 }
 
 /*
- * mht_combinehash64 - combine the 64-bit hash of one value into the hash of the values before it
+ * mht_hash_numeric - hash a NUMERIC by its magnitude, scale and sign as mht_valhash64 () hashes it
  *   return: hash value
- *   hash(in): the hash of the values before it, 0 for the first
- *   value_hash(in): the hash of the value (mht_valhash64 ())
- *
- * Method:
- *   Callers combine the hashes of several values in order with it (a key of columns, a SEQUENCE, a midxkey) and fold
- *   the result into 32 bits where they need it (mht_foldhash64_to_32 ()). The rotation makes the order of the values
- *   count, so (a, b) and (b, a) hash apart.
+ *   top(in): top 8 bits of the magnitude
+ *   high(in): middle 64 bits of the magnitude
+ *   low(in): low 64 bits of the magnitude
+ *   scale(in): decimal scale
+ *   is_negative(in): true if negative
  */
 STATIC_INLINE UINT64
-mht_combinehash64 (UINT64 hash, UINT64 value_hash)
+mht_hash_numeric (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
 {
-  return ROTL64 (hash, 13) ^ value_hash;
-}
-
-/*
- * mht_foldhash64_to_32 - fold a 64-bit hash into 32 bits by XOR of the halves
- *   return: hash value
- *   hash(in): a hash whose bits are mixed (mht_valhash64 ()): the halves of an unmixed one can cancel out
- */
-STATIC_INLINE unsigned int
-mht_foldhash64_to_32 (UINT64 hash)
-{
-  return (unsigned int) (hash ^ (hash >> 32));
-}
-
-/*
- * mht_normalize_double - give the one value of the floating-point values that compare equal to d
- *   return: d, with -0.0 turned into 0.0 and every NaN into NAN
- *   d(in): a FLOAT, DOUBLE or MONETARY value
- *
- * Reason:
- *   A hash reads the bits, and -0.0 and 0.0, or two NaNs of different bits, compare equal (MR_CMP_FLOATING ()).
- */
-STATIC_INLINE double
-mht_normalize_double (double d)
-{
-  return (isnan (d)) ? NAN : d + 0.0;
+  return mht_mixhash64 (numeric_hash_magnitude (top, high, low, scale, is_negative));
 }
 
 /*
@@ -327,18 +300,45 @@ mht_hash_double (double d)
 }
 
 /*
- * mht_hash_numeric - hash a NUMERIC by its magnitude, scale and sign as mht_valhash64 () hashes it
+ * mht_normalize_double - give the one value of the floating-point values that compare equal to d
+ *   return: d, with -0.0 turned into 0.0 and every NaN into NAN
+ *   d(in): a FLOAT, DOUBLE or MONETARY value
+ *
+ * Reason:
+ *   A hash reads the bits, and -0.0 and 0.0, or two NaNs of different bits, compare equal (MR_CMP_FLOATING ()).
+ */
+STATIC_INLINE double
+mht_normalize_double (double d)
+{
+  return (isnan (d)) ? NAN : d + 0.0;
+}
+
+/*
+ * mht_combinehash64 - combine the 64-bit hash of one value into the hash of the values before it
  *   return: hash value
- *   top(in): top 8 bits of the magnitude
- *   high(in): middle 64 bits of the magnitude
- *   low(in): low 64 bits of the magnitude
- *   scale(in): decimal scale
- *   is_negative(in): true if negative
+ *   hash(in): the hash of the values before it, 0 for the first
+ *   value_hash(in): the hash of the value (mht_valhash64 ())
+ *
+ * Method:
+ *   Callers combine the hashes of several values in order with it (a key of columns, a SEQUENCE, a midxkey) and fold
+ *   the result into 32 bits where they need it (mht_foldhash64_to_32 ()). The rotation makes the order of the values
+ *   count, so (a, b) and (b, a) hash apart.
  */
 STATIC_INLINE UINT64
-mht_hash_numeric (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
+mht_combinehash64 (UINT64 hash, UINT64 value_hash)
 {
-  return mht_mixhash64 (numeric_hash_magnitude (top, high, low, scale, is_negative));
+  return ROTL64 (hash, 13) ^ value_hash;
+}
+
+/*
+ * mht_foldhash64_to_32 - fold a 64-bit hash into 32 bits by XOR of the halves
+ *   return: hash value
+ *   hash(in): a hash whose bits are mixed (mht_valhash64 ()): the halves of an unmixed one can cancel out
+ */
+STATIC_INLINE unsigned int
+mht_foldhash64_to_32 (UINT64 hash)
+{
+  return (unsigned int) (hash ^ (hash >> 32));
 }
 
 #endif /* _MEMORY_HASH_H_ */
