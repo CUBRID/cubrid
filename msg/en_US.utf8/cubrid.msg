@@ -1545,7 +1545,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1415 Column "%1$s" of "%2$s" has no sensitivity label.
 1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
 1417 Unused error code.
-1418 Unused error code.
+1418 The transaction was rolled back instead of committed, because a statement of it failed with error %1$d after its changes had been made, and they could not be undone.
 1419 Unused error code.
 
 1420 The login method cannot be called through a broker.
@@ -1564,7 +1564,21 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1427 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
 
-1428 Last Error
+1428 HA constraint violation: A replication key candidate (PRIMARY KEY or NOT NULL UNIQUE) is required in HA mode. Otherwise, set the replication option to OFF.
+
+1429 HA constraint violation: Changing replication option is not allowed in HA mode.
+
+1430 HA constraint violation: A replication-enabled table cannot define a foreign key referencing a table with replication option OFF in HA mode.
+
+1431 HA constraint violation: %1$d constraint(s) failed, so HA mode cannot be started. Refer to '%2$s' for more details.
+
+1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
+
+1433 Cannot prepare the transaction: %1$d transactions are already prepared and wait for their decision. Raise up max_prepared_transactions parameter.
+
+1434 The out-of-row value with head OOS OID %1$d|%2$d|%3$d of the change logged at %4$lld|%5$d cannot be read from the log or the OOS file for CDC or flashback.
+
+1435 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

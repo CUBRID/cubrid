@@ -157,6 +157,56 @@ retry:
 }
 
 /*
+ * es_make_dirs_with_prefix - make a directory under the LOB directory of a table attribute
+ *
+ * return: error code, ER_ES_GENERAL, ER_ES_INVALID_PATH or NO_ERROR
+ * prefix(in): the LOB directory of a table attribute, relative to the LOB base path
+ * dirname(in): the directory to make under prefix
+ *
+ * Note: prefix is made when the attribute is created (xlob_create_dir ()), but an attribute of a database made
+ *       before the LOB directory names had separators has its directory under the old name only.
+ *       Then prefix is made here.
+ */
+static int
+es_make_dirs_with_prefix (const char *prefix, const char *dirname)
+{
+  char prefix_buf[PATH_MAX], dirbuf[PATH_MAX];
+  int n, ret;
+
+  n = snprintf (prefix_buf, PATH_MAX, "%s%c%s", es_base_dir, PATH_SEPARATOR, prefix);
+  if (n < 0 || n >= PATH_MAX)
+    {
+      assert (false);
+      return ER_ES_INVALID_PATH;
+    }
+  n = snprintf (dirbuf, PATH_MAX, "%s%c%s", prefix_buf, PATH_SEPARATOR, dirname);
+  if (n < 0 || n >= PATH_MAX)
+    {
+      assert (false);
+      return ER_ES_INVALID_PATH;
+    }
+
+  ret = mkdir (dirbuf, 0744);
+  if (ret < 0 && errno == ENOENT)
+    {
+      ret = mkdir (prefix_buf, 0744);
+      if (ret < 0 && errno != EEXIST)
+	{
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", prefix_buf);
+	  return ER_ES_GENERAL;
+	}
+      ret = mkdir (dirbuf, 0744);
+    }
+
+  if (ret < 0 && errno != EEXIST)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", dirbuf);
+      return ER_ES_GENERAL;
+    }
+  return NO_ERROR;
+}
+
+/*
  * es_rename_path -
  *
  * return:
@@ -738,7 +788,6 @@ xes_posix_copy_file_with_prefix (const char *src_path, char *metaname, const cha
   ssize_t ret;
   char dirname1[NAME_MAX], dirname2[NAME_MAX], filename[NAME_MAX];
   char buf[ES_POSIX_COPY_BUFSIZE];
-  char *p;
 
   /* Check the existence of the source file by trying to open it */
   rd_fd = es_abs_open (src_path, O_RDONLY | O_LARGEFILE);
@@ -767,18 +816,7 @@ retry:
     {
       if (errno == ENOENT)
 	{
-	  p = strrchr (new_path, PATH_SEPARATOR);
-	  if (p != NULL)
-	    {
-	      *p = '\0';	/* Temporarily truncate the path to extract the directory portion */
-	    }
-	  else
-	    {
-	      close (rd_fd);
-	      return ER_ES_GENERAL;
-	    }
-
-	  ret = es_make_dirs (new_path, dirname2);
+	  ret = es_make_dirs_with_prefix (prefix, dirname1);
 	  if (ret != NO_ERROR)
 	    {
 	      close (rd_fd);
@@ -787,7 +825,6 @@ retry:
 	      return ER_ES_GENERAL;
 	    }
 
-	  *p = PATH_SEPARATOR;
 	  wr_fd =
 	    es_abs_open (new_path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH | O_LARGEFILE);
 	}
@@ -870,7 +907,6 @@ xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, con
 {
   ssize_t ret;
   char dirname1[NAME_MAX], dirname2[NAME_MAX], filename[NAME_MAX];
-  char *p;
 
   /* Create a target file */
   es_get_unique_name (dirname1, dirname2, metaname, filename);
@@ -883,21 +919,8 @@ xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, con
     }
   es_log ("xes_posix_move_file_with_prefix(%s, %s): %s\n", src_path, metaname, new_path);
 
-  p = strrchr (new_path, PATH_SEPARATOR);
-  if (p != NULL)
-    {
-      *p = '\0';		/* Temporarily truncate the path to extract the directory portion */
-    }
-  else
-    {
-      return ER_ES_GENERAL;
-    }
-
   /* Try create directory */
-  ret = es_make_dirs (new_path, dirname2);
-
-  *p = PATH_SEPARATOR;
-
+  ret = es_make_dirs_with_prefix (prefix, dirname1);
   if (ret != NO_ERROR)
     {
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", new_path);
@@ -933,6 +956,46 @@ es_os_rename_file_abs (const char *src, const char *dst)
   return os_rename_file (abs_src_path, abs_dst_path);
 }
 
+
+/*
+ * es_make_lob_dir_name - make the name of the LOB directory of a table attribute
+ *
+ * return: error code
+ * buf(out): directory name
+ * size(in): size of buf
+ * hpgid, volid, fileid(in): HFID of the table (HFID_AS_ARGS)
+ * attrid(in): attribute id, or -1 to make the keyword that matches the directories of all attributes of the table
+ *
+ * Note: The fields are separated by '_' so that the names of different tables/attributes never prefix each other.
+ *       An attribute-level name never ends in '_', the table-level keyword always does; fileio_lob_remove_matching_dir
+ *       matches a keyword ending in '_' as a prefix and any other keyword exactly.
+ */
+int
+es_make_lob_dir_name (char *buf, size_t size, int hpgid, int volid, int fileid, int attrid)
+{
+  int n;
+
+  if (attrid == -1)
+    {
+      n = snprintf (buf, size, "%d_%d_%d_", hpgid, volid, fileid);
+    }
+  else
+    {
+      assert (attrid >= 0);
+      n = snprintf (buf, size, "%d_%d_%d_%d", hpgid, volid, fileid, attrid);
+    }
+
+  if (n < 0 || (size_t) n >= size)
+    {
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      return ER_ES_INVALID_PATH;
+    }
+
+  assert (attrid == -1 || buf[n - 1] != '_');
+
+  return NO_ERROR;
+}
 
 /*
  * xes_posix_get_file_size - get the size of the external file

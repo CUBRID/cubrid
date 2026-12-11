@@ -212,8 +212,10 @@ typedef enum
   RVHF_SERIAL_DDL_UPDATE_UNDO = 145,
   RVHF_BESTSPACE_MAP_INIT = 146,
   RVHF_BESTSPACE_MAP_LINK = 147,
-  RVES_DELETE_POSTPONE = 148,	/* logical postpone: notify vacuum of a committed file once the deleter commits */
-  RVES_NOTIFY_VACUUM_COMMITTED = 149,	/* RVES_NOTIFY_VACUUM appended by the postpone, under the deleter's MVCCID */
+  RVBT_2PC_UNIQUE_STATS = 148,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
+  RVSP_2PC_SAVED_SPACES = 149,	/* redo-only, pageless: space saved for undo by a transaction about to prepare (2PC) */
+  RVES_DELETE_POSTPONE = 150,	/* logical postpone: notify vacuum of a committed file once the deleter commits */
+  RVES_NOTIFY_VACUUM_COMMITTED = 151,	/* RVES_NOTIFY_VACUUM appended by the postpone, under the deleter's MVCCID */
 
   RV_LAST_LOGID = RVES_NOTIFY_VACUUM_COMMITTED,
 

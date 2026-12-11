@@ -181,6 +181,10 @@ struct expr_prog
   unsigned long long exec_stamp;
   bool exec_stamp_valid;
 
+  /* owners: the step (or the caller) that holds the program, and, while a compile runs, the compile's table of the
+   * nested programs it has built (expr_compile.c, expr_nest_memo); expr_prog_free () frees at the last one */
+  int refcount;
+
   /* first step a row executes once both prologues are settled; recomputed only when the
    * executing query changes (expr_prog_enter_execution ()) */
   int row_start;
@@ -402,6 +406,8 @@ struct expr_raw_leaf_info
 				 * computes itself before the rows (expr_scan_pred_compute_step ()) */
   const REGU_VARIABLE *col2_regu;	/* instead of a constant, another column of the scan ("a < b"): the right
 					 * operand, col_regu the left; neither k_value nor k_cell is set */
+  bool k_is_outer_const;	/* k_value points to a plain TYPE_CONSTANT slot (e.g., correlated outer column),
+				 * fixed for the scan pass and reloaded on reopen/rewind */
   bool like;			/* a VARCHAR or CHAR column LIKE the constant pattern k_value (rel_op unused), ... */
   bool negate;			/* ... under a NOT */
   const REGU_VARIABLE *k_set;	/* "column IN (constants)": the set (a TYPE_FUNC of literals and host variables) */
@@ -458,6 +464,7 @@ extern bool expr_scan_pred_kid_has_side_effect (const void *compiled, int kid);
  * procedure call)?  A page batch declines such a term: its chunk's rows point into the page it holds, and a scan
  * the query opens may let the page go and fix it again under them (pgbuf_ordered_fix ()) */
 extern bool expr_scan_pred_kid_runs_query (const void *compiled, int kid);
+extern bool expr_scan_pred_kid_runs_linked_query (const void *compiled, int kid);
 /* the filter's prologues for this execution (the per-row entry does the same before its first row) */
 extern int expr_scan_pred_prepare (void *compiled, cubthread::entry * thread_p, val_descr * vd);
 /* CBRD-28249: compute step (an index) of the filter's program, a step the row loop computes once per execution, for

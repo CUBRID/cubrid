@@ -52,6 +52,7 @@ extern int xes_posix_copy_file_with_prefix (const char *src_path, char *metaname
 extern int xes_posix_rename_file (const char *src_path, const char *metaname, char *new_path);
 extern int xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, const char *prefix,
 					    char *new_path);
+extern int es_make_lob_dir_name (char *buf, size_t size, int hpgid, int volid, int fileid, int attrid);
 extern off_t xes_posix_get_file_size (const char *path);
 #endif /* SA_MODE || SERVER_MODE */
 

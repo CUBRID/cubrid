@@ -6508,13 +6508,16 @@ fileio_lob_remove_dir (char *path)
 }
 
 /*
- * fileio_lob_remove_matching_dir () - Remove LOB subdirectories whose names contain the given keyword by calling
+ * fileio_lob_remove_matching_dir () - Remove LOB subdirectories whose names match the given keyword by calling
  *                                    fileio_lob_remove_dir().
  *
  * return: error code.
- * keyword (in): keyword (in): A keyword representing part or all of a directory name
- *               to be removed under the LOB path.
- *               Examples include an HFID (attrid) or a temporary directory name ("ces").
+ * keyword (in): If the keyword ends in '_', every directory under the LOB path whose name starts with it is removed
+ *               (e.g. the table-level keyword "<h>_<v>_<f>_", or the temporary dir keyword "ces_").
+ *               Otherwise only the directory with exactly that name is removed (e.g. "<h>_<v>_<f>_<a>").
+ *
+ * Note: A prefix match on an attribute-level name would also remove the directories of other attributes of the
+ *       table whose names start with it.
  */
 int
 fileio_lob_remove_matching_dir (const char *keyword)
@@ -6525,6 +6528,8 @@ fileio_lob_remove_matching_dir (const char *keyword)
   struct stat statbuf;
   char sub_path[PATH_MAX];
   int result = 0;
+  size_t keyword_len = strlen (keyword);
+  bool is_prefix_match = keyword_len > 0 && keyword[keyword_len - 1] == '_';
 
   dir_p = opendir (es_base_dir);
   if (dir_p == NULL)
@@ -6544,7 +6549,8 @@ fileio_lob_remove_matching_dir (const char *keyword)
 	  continue;
 	}
 
-      if (strncmp (dir_entry->d_name, keyword, strlen (keyword)) == 0)
+      if (is_prefix_match ? strncmp (dir_entry->d_name, keyword, keyword_len) == 0
+	  : strcmp (dir_entry->d_name, keyword) == 0)
 	{
 #if defined (__GNUC__)
 	  DISABLE_FMT_TRUNC_WARNING
