@@ -43,8 +43,8 @@ namespace cublog
   static const PERF_STAT_ID skip_stats[] =
   {
     PSTAT_LOG_COMMIT_BATCH_SKIP_URGENT, PSTAT_LOG_COMMIT_BATCH_SKIP_SMALL, PSTAT_LOG_COMMIT_BATCH_SKIP_READY,
-    PSTAT_LOG_COMMIT_BATCH_SKIP_SLOW_RETURN, PSTAT_LOG_COMMIT_BATCH_SKIP_LOW_RETURN, PSTAT_LOG_COMMIT_BATCH_SKIP_CAPPED,
-    PSTAT_LOG_COMMIT_BATCH_SKIP_LATE
+    PSTAT_LOG_COMMIT_BATCH_SKIP_SLOW_RETURN, PSTAT_LOG_COMMIT_BATCH_SKIP_QUEUED, PSTAT_LOG_COMMIT_BATCH_SKIP_LOW_RETURN,
+    PSTAT_LOG_COMMIT_BATCH_SKIP_CAPPED, PSTAT_LOG_COMMIT_BATCH_SKIP_LATE
   };
   static const PERF_STAT_ID close_stats[] =
   {
@@ -252,8 +252,9 @@ namespace cublog
     std::int64_t start = now_ns ();
     std::uint64_t open_lsa = pack (log_Gl.prior_info.prior_lsa.load ());
     std::uint64_t returned = m_returns.load () - m_last_broadcast.returns;
+    std::uint64_t pending = m_arrivals.load () - m_last_drain.arrivals;
     std::int64_t cap;
-    cbp::skip_reason s = cbp::skip_reason_of (m_released, returned, m_estimates, m_cycle, urgent_pending (),
+    cbp::skip_reason s = cbp::skip_reason_of (m_released, returned, pending, m_estimates, m_cycle, urgent_pending (),
 			 pack (log_Gl.append.get_nxio_lsa ()) >= open_lsa, start - m_last_broadcast.ns,
 			 m_max_wait_ns, &cap);
 

@@ -47,8 +47,18 @@ skip_of (std::uint64_t released, std::uint64_t returned, const cbp::estimates &e
 {
   std::int64_t unused;
 
-  return cbp::skip_reason_of (released, returned, est, cycle, urgent_pending, flushed, since_broadcast_ns,
+  return cbp::skip_reason_of (released, returned, 0, est, cycle, urgent_pending, flushed, since_broadcast_ns,
 			      max_wait_ns, cap != NULL ? cap : &unused);
+}
+
+static cbp::skip_reason
+queued_of (std::uint64_t released, std::uint64_t returned, std::uint64_t pending, const cbp::estimates &est,
+	   std::uint64_t cycle = 1, std::int64_t since_broadcast_ns = 0)
+{
+  std::int64_t unused;
+
+  return cbp::skip_reason_of (released, returned, pending, est, cycle, false, false, since_broadcast_ns, MAX_WAIT_NS,
+			      &unused);
 }
 
 /* one cycle of the daemon with R = 20 and nothing back at the decision: a window that opens closes for reason c
@@ -490,6 +500,34 @@ test_capped ()
   CHECK (run_cycle (est, cycle, 20, cbp::close_reason::RETURNED));
 }
 
+/* the first three: the estimates and counts at the decision, averaged over the windows of traced runs on a SATA SSD */
+static void
+test_queued ()
+{
+  /* 16 clients of 20-row transactions: 14 requests waiting for one return */
+  CHECK (queued_of (1, 0, 14, estimates_of (1, 556, 4078)) == cbp::skip_reason::QUEUED);
+  /* 2 one-row clients among 18 transaction clients, and 16 one-row clients, whose waiting requests are returns */
+  CHECK (queued_of (2, 0, 9, estimates_of (1, 123, 4712)) == cbp::skip_reason::NONE);
+  CHECK (queued_of (16, 2, 2, estimates_of (1, 156, 2731)) == cbp::skip_reason::NONE);
+  /* nothing waiting costs nothing */
+  CHECK (queued_of (1, 0, 0, estimates_of (1, 1499, 3000)) == cbp::skip_reason::NONE);
+
+  /* the bound, 2 x 3000 us against 2 x pending x 100 us; returns already back save nothing more */
+  cbp::estimates est = estimates_of (1, 100, 3000);
+
+  CHECK (queued_of (2, 0, 30, est) == cbp::skip_reason::NONE);
+  CHECK (queued_of (2, 0, 31, est) == cbp::skip_reason::QUEUED);
+  CHECK (queued_of (3, 2, 15, est) == cbp::skip_reason::NONE);
+  CHECK (queued_of (3, 2, 16, est) == cbp::skip_reason::QUEUED);
+
+  /* after READY and the T90 guard; before the rho and capped guards, their probes and LATE */
+  CHECK (queued_of (2, 2, 100, est) == cbp::skip_reason::READY);
+  CHECK (queued_of (2, 0, 100, estimates_of (1, 1500, 3000)) == cbp::skip_reason::SLOW_RETURN);
+  CHECK (queued_of (2, 0, 100, estimates_of (0.1, 100, 3000)) == cbp::skip_reason::QUEUED);
+  CHECK (queued_of (2, 0, 100, estimates_of (1, 100, 3000, 0.9), cbp::PROBE_PERIOD) == cbp::skip_reason::QUEUED);
+  CHECK (queued_of (2, 0, 100, est, 1, 10 * MAX_WAIT_NS) == cbp::skip_reason::QUEUED);
+}
+
 static void
 test_initial ()
 {
@@ -577,6 +615,7 @@ main (void)
   test_sample_bounds ();
   test_thresholds ();
   test_capped ();
+  test_queued ();
   test_initial ();
   test_t90_return_index ();
   test_remeasure ();

@@ -42,6 +42,7 @@ namespace cublog
       SMALL,			/* no released waiter comes back within the cap: nothing to wait for */
       READY,			/* every released waiter is back, or nothing appended waits for a flush */
       SLOW_RETURN,		/* returns take longer than half a flush */
+      QUEUED,			/* the requests already waiting would lose more than the returns save */
       LOW_RETURN,		/* released waiters rarely come back within a window */
       CAPPED,			/* most windows reach the cap before the returns are in */
       LATE,			/* the cap passed before the daemon got here */
@@ -70,6 +71,9 @@ namespace cublog
     constexpr double CAP_F_RATIO = 0.5;	/* a window shorter than a cycle is the break-even; keep half of it */
     constexpr double PROBE_F_RATIO = 0.25;
     constexpr double RHO_MIN = 0.3;
+    /* a window must save the returns twice what it costs the requests already waiting: the cost leaves out the idle
+     * daemon after a window that released every client at once */
+    constexpr double QUEUE_COST_RATIO = 2.0;
     /* a load that gains closes some windows on the cap too: on an NVMe, 4 clients close 7-16% of them and gain,
      * 8 clients close 45-64% and lose; the slower average keeps the guard off below about 20% */
     constexpr double CAPPED_MAX = 0.4;
@@ -128,12 +132,12 @@ namespace cublog
       return released == 0 && cycle % PROBE_PERIOD == 0;
     }
 
-    /* whether to open a window, one that may stay open *cap after the broadcast; flushed = nothing appended waits
-     * for a flush */
+    /* whether to open a window, one that may stay open *cap after the broadcast; pending = the flush requests since
+     * the last drain, returns included; flushed = nothing appended waits for a flush */
     inline skip_reason
-    skip_reason_of (std::uint64_t released, std::uint64_t returned, const estimates &est, std::uint64_t cycle,
-		    bool urgent_pending, bool flushed, std::int64_t since_broadcast_ns, std::int64_t max_wait_ns,
-		    std::int64_t *cap)
+    skip_reason_of (std::uint64_t released, std::uint64_t returned, std::uint64_t pending, const estimates &est,
+		    std::uint64_t cycle, bool urgent_pending, bool flushed, std::int64_t since_broadcast_ns,
+		    std::int64_t max_wait_ns, std::int64_t *cap)
     {
       bool probe = false;
 
@@ -153,6 +157,11 @@ namespace cublog
       if (est.t90_ns >= CAP_F_RATIO * est.f_ns)
 	{
 	  return skip_reason::SLOW_RETURN;
+	}
+      /* each request waiting loses about T90 in the window; each return still to come saves a flush */
+      if ((double) (released - returned) * est.f_ns < QUEUE_COST_RATIO * (double) pending * est.t90_ns)
+	{
+	  return skip_reason::QUEUED;
 	}
       if (est.rho < RHO_MIN || est.capped > CAPPED_MAX)
 	{
