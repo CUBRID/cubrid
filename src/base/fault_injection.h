@@ -85,6 +85,7 @@ typedef enum
   FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD = 300003,	/* leave a page of a no-logging index build dirty, and
 								 * hold the write of it that a checkpoint starts before
 								 * the gate of the build */
+  FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL = 300004,	/* fail the first key insert of each online index load task */
 
   /* QUERY MANAGER (start number is 400000) */
 
