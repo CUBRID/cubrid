@@ -901,7 +901,9 @@ typedef struct cdc_producer
   UINT64 *extraction_classoids;
 
   volatile CDC_PRODUCER_STATE state;
+  /* changed under lock while the producer runs; cdc_kill_producer () repeats its first write under the lock */
   volatile CDC_PRODUCER_REQUEST request;
+  unsigned int wakeup_seq;	/* bumped by every producer wakeup; protected by lock */
 
   int produced_queue_size;
 
