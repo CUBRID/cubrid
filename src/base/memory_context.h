@@ -229,9 +229,10 @@ struct memctx_thread
   int64_t delta_reserved;	/* not yet added to the server's total of reservations */
 };
 
-/* the least a grant gives: the hash join's smallest budget that still runs with 8 partitions of one page slots
- * (hjoin_compute_fanout_and_bps ()), and a hash GROUP BY table that holds a few thousand groups; the hash list scan,
- * memoize and the subquery cache have 0 -- the file-based hash, or no caching */
+/* the least a grant gives: a hash join budget the fanout computation still splits into 8 partitions or more
+ * (hjoin_compute_fanout_and_bps (): some 940 KiB usable, 14 slots of 4 pages or 58 of one), and a hash GROUP BY table
+ * that holds a few thousand groups; the hash list scan, memoize and the subquery cache have 0 -- the file-based hash,
+ * or no caching */
 #define MEMCTX_GRANT_FLOOR_HASH_JOIN ((uint64_t) 1024 * 1024)
 #define MEMCTX_GRANT_FLOOR_HASH_GBY ((uint64_t) 256 * 1024)
 

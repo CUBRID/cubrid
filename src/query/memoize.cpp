@@ -1109,6 +1109,12 @@ extern "C"
       {
 	clear_memoize_storage (thread_p, xasl);
       }
+    if (xasl->memoize_key == nullptr)
+      {
+	/* no key: never memoized (storage::new_storage ()) -- every inner scan of a join comes here when it opens, so no
+	 * grant is taken for one that cannot use it */
+	return NO_ERROR;
+      }
 
     /* the storage's budget is a grant: memoize_memory_limit unless the server's work memory is short or the query's
      * budget is used up, then smaller -- the storage stops inserting earlier and answers from what it holds.  A grant

@@ -5487,11 +5487,20 @@ qexec_gby_spill_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xas
  * per partition for little in each. */
 #define QEXEC_GBY_SPILL_KEYS_GROWING (0.05)
 
+/* the table's budget: its grant (qexec_alloc_agg_hash_context ()), which the row path holds the table to and the
+ * partitions and the merge's tables are sized for -- max_agg_hash_size unless the server's work memory is short or the
+ * query's budget is used up.  A table that holds no grant (none is made without the allocation; kept for safety)
+ * reads the parameter as before grants existed. */
+static UINT64
+qexec_gby_table_budget (const AGGREGATE_HASH_CONTEXT * ctx)
+{
+  return ctx->mem_grant.held ? ctx->mem_grant.bytes : (UINT64) prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
+}
+
 static int
 qexec_gby_spill_n_parts (AGGREGATE_HASH_CONTEXT * ctx, double keys, double grown)
 {
-  /* the table's grant: what the table is held to (qexec_hash_gby_agg_tuple ()) */
-  UINT64 budget = MAX (ctx->mem_grant.bytes, (UINT64) 1);
+  UINT64 budget = MAX (qexec_gby_table_budget (ctx), (UINT64) 1);
   double target = (double) MAX (budget - budget / 4, (UINT64) 1);
   double group_bytes = (double) ctx->hash_size / MAX (mht_count (ctx->hash_table), 1);
   double need = keys * group_bytes * ((grown < QEXEC_GBY_SPILL_KEYS_GROWING) ? 2 : 4) / target;
@@ -5655,10 +5664,8 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
   AGGREGATE_HASH_KEY *key = context->temp_key;
   AGGREGATE_HASH_VALUE *value;
   HENTRY_PTR hentry;
-  /* the table's grant (qexec_alloc_agg_hash_context ()): max_agg_hash_size unless the server's work memory is short or
-   * the query's budget is used up -- the same limit the partitions and the merge use */
-  const UINT64 mem_limit =
-    context->mem_grant.held ? context->mem_grant.bytes : (UINT64) prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
+  /* the same limit the partitions and the merge use (qexec_gby_table_budget ()) */
+  const UINT64 mem_limit = qexec_gby_table_budget (context);
   int rc = NO_ERROR;
   unsigned int h;
   TSC_TICKS start_tick, end_tick;
@@ -9335,7 +9342,7 @@ fold:
    * time (the scan's tables each had it as well).  A sub-partition of the second split is folded up to
    * QEXEC_GBY_MERGE_SORT_FACTOR budgets before it goes to the sort, so one table may reach that many, and with
    * workers merging each may at once: QEXEC_GBY_MERGE_SORT_FACTOR x workers x the budget at the worst */
-  budget = MAX (ctx->mem_grant.bytes, (UINT64) 1);
+  budget = MAX (qexec_gby_table_budget (ctx), (UINT64) 1);
   /* a group's memory: its first tuple, its key, its accumulators, the table's slots */
   bytes = (UINT64) (groups * (row_bytes + (double) qexec_gby_mtable_group_bytes (xasl->proc.buildlist.g_hkey_size,
 										 xasl->proc.buildlist.g_func_count)));
