@@ -747,6 +747,7 @@ static int vacuum_compare_dropped_files_version (INT32 version_a, INT32 version_
 #endif // SERVER_MODE
 static int vacuum_add_dropped_file (THREAD_ENTRY * thread_p, VFID * vfid, MVCCID mvccid);
 static int vacuum_cleanup_dropped_files (THREAD_ENTRY * thread_p);
+static int vacuum_empty_dropped_files (THREAD_ENTRY * thread_p, const VFID * dropped_files_vfid, int *n_removed);
 static int vacuum_find_dropped_file (THREAD_ENTRY * thread_p, bool * is_file_dropped, VFID * vfid, MVCCID mvccid);
 static void vacuum_log_cleanup_dropped_files (THREAD_ENTRY * thread_p, PAGE_PTR page_p, INT16 * indexes,
 					      INT16 n_indexes);
@@ -9058,16 +9059,86 @@ vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p)
 }
 
 //
-// vacuum_reset_data_after_log_recreate () - empty vacuum data after the log was created again. its blocks name pages of
-//                                           the old log, which no longer exist; the records they cover stay
-//                                           unvacuumed.
+// vacuum_empty_dropped_files () - remove every entry of dropped files, with the log record of their cleanup.
 //
-// return                 : error code
-// thread_p (in)          : thread entry
-// vacuum_data_vfid (in)  : vacuum data file
+// return                  : error code
+// thread_p (in)           : thread entry
+// dropped_files_vfid (in) : dropped files file
+// n_removed (out)         : number of removed entries
+//
+static int
+vacuum_empty_dropped_files (THREAD_ENTRY * thread_p, const VFID * dropped_files_vfid, int *n_removed)
+{
+  VPID vpid = VPID_INITIALIZER;
+  VACUUM_DROPPED_FILES_PAGE *page = NULL;
+  INT16 removed_entries[VACUUM_DROPPED_FILES_MAX_PAGE_CAPACITY];
+  INT16 n_page_entries, i;
+  LOG_CRUMB redo_crumbs[2];
+  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  int error_code = NO_ERROR;
+
+  *n_removed = 0;
+
+  error_code = file_get_sticky_first_page (thread_p, dropped_files_vfid, &vpid);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  while (!VPID_ISNULL (&vpid))
+    {
+      page = vacuum_fix_dropped_entries_page (thread_p, &vpid, PGBUF_LATCH_WRITE);
+      if (page == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  return error_code;
+	}
+      vpid = page->next_page;
+
+      n_page_entries = page->n_dropped_files;
+      if (n_page_entries == 0)
+	{
+	  vacuum_unfix_dropped_entries_page (thread_p, page);
+	  continue;
+	}
+
+      // from the last entry, the order in which vacuum_cleanup_dropped_files () logs the entries it removes
+      for (i = 0; i < n_page_entries; i++)
+	{
+	  removed_entries[i] = n_page_entries - 1 - i;
+	}
+      redo_crumbs[0].data = &n_page_entries;
+      redo_crumbs[0].length = sizeof (n_page_entries);
+      redo_crumbs[1].data = removed_entries;
+      redo_crumbs[1].length = n_page_entries * sizeof (removed_entries[0]);
+      addr.vfid = dropped_files_vfid;
+      addr.pgptr = (PAGE_PTR) page;
+      addr.offset = 0;
+      log_append_redo_crumbs (thread_p, RVVAC_DROPPED_FILE_CLEANUP, &addr, 2, redo_crumbs);
+
+      page->n_dropped_files = 0;
+      *n_removed += n_page_entries;
+      vacuum_set_dirty_dropped_entries_page (thread_p, page, FREE);
+    }
+
+  return NO_ERROR;
+}
+
+//
+// vacuum_reset_data_after_log_recreate () - empty vacuum data and dropped files after the log was created again. the
+//                                           blocks of vacuum data name pages of the old log, which no longer exist;
+//                                           the records they cover stay unvacuumed. the entries of dropped files hold
+//                                           MVCC IDs of the old log, which the MVCC IDs of the new log would precede.
+//
+// return                  : error code
+// thread_p (in)           : thread entry
+// vacuum_data_vfid (in)   : vacuum data file
+// dropped_files_vfid (in) : dropped files file
 //
 int
-vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacuum_data_vfid)
+vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacuum_data_vfid,
+				      const VFID * dropped_files_vfid)
 {
   assert (vacuum_Data.first_page == NULL && vacuum_Data.last_page == NULL);
 
@@ -9079,6 +9150,7 @@ vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacu
   VPID page_vpid = VPID_INITIALIZER;
   int n_entries = 0;
   int n_freed_pages = 0;
+  int n_dropped_files = 0;
   int save_tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   bool is_worker_claimed = false;
 
@@ -9134,6 +9206,16 @@ vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacu
       n_freed_pages++;
     }
 
+  if (!VFID_ISNULL (dropped_files_vfid))
+    {
+      error_code = vacuum_empty_dropped_files (thread_p, dropped_files_vfid, &n_dropped_files);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto error;
+	}
+    }
+
   // the first page stays, without blocks and without a last blockid, like a new database
   vacuum_init_data_page_with_last_blockid (thread_p, first_page, VACUUM_NULL_LOG_BLOCKID);
 
@@ -9144,9 +9226,9 @@ vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacu
       LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_tran_index);
     }
 
-  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA, "Reset vacuum data page %d|%d, lsa %lld|%d, after the log was created "
-		 "again: dropped %d blocks, freed %d pages", PGBUF_PAGE_STATE_ARGS ((PAGE_PTR) first_page), n_entries,
-		 n_freed_pages);
+  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_DROPPED_FILES, "Reset vacuum data page %d|%d, lsa %lld|%d, "
+		 "after the log was created again: dropped %d blocks, freed %d pages, removed %d dropped files",
+		 PGBUF_PAGE_STATE_ARGS ((PAGE_PTR) first_page), n_entries, n_freed_pages, n_dropped_files);
 
   vacuum_unfix_data_page (thread_p, first_page);
 
