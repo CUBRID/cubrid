@@ -81,33 +81,7 @@ step 3 MasterTransfer - 1
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 4 MasterFree - 1
-  badClose=FALSE
-  badShutdown=FALSE
-  chFd=0:0
-  chGen=0:0
-  chSt=none:none
-  dropped=FALSE
-  fdGen=0:0
-  fdOpen=FALSE:FALSE
-  finishers=0
-  inReg=FALSE:FALSE
-  late=FALSE
-  link=up
-  loop=run
-  mRef=FALSE:FALSE
-  managerUaf=FALSE
-  masterUp=TRUE
-  ms=freed:idle
-  qRef=TRUE:FALSE
-  reusedFd=FALSE
-  seat=FALSE:FALSE
-  sessEnd=FALSE
-  sessFd=0:0
-  sessGen=0:0
-  ss=none:none
-  stopPhase=run
-step 5 RecvInsert - 1
+step 4 RecvInsert - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=1:0
@@ -121,10 +95,10 @@ step 5 RecvInsert - 1
   late=FALSE
   link=up
   loop=run
-  mRef=FALSE:FALSE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=freed:idle
+  ms=sent:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
@@ -133,7 +107,7 @@ step 5 RecvInsert - 1
   sessGen=0:0
   ss=chan:none
   stopPhase=run
-step 6 ChanEnd - 1
+step 5 ChanEnd - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -147,10 +121,10 @@ step 6 ChanEnd - 1
   late=FALSE
   link=up
   loop=run
-  mRef=FALSE:FALSE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=freed:idle
+  ms=sent:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE

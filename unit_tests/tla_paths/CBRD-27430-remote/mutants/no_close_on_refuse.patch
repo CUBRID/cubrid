@@ -1,0 +1,12 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 47e6bd9b00..41f70f0904 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2103,7 +2103,6 @@ channel_done:
+ 	std::lock_guard<std::mutex> guard (ch->send_mutex);
+ 	if (ch->fd >= 0)
+ 	  {
+-	    close (ch->fd);
+ 	    ch->fd = -1;
+ 	  }
+       }

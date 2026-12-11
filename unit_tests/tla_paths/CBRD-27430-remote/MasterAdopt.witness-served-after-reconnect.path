@@ -29,7 +29,7 @@ step 1 Init -
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 2 ToolConnect - 1
+step 2 ToolConnect - 2
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -43,10 +43,10 @@ step 2 ToolConnect - 1
   late=FALSE
   link=up
   loop=run
-  mRef=TRUE:FALSE
+  mRef=FALSE:TRUE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=held:idle
+  ms=idle:held
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
@@ -55,7 +55,7 @@ step 2 ToolConnect - 1
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 3 MasterTransfer - 1
+step 3 ToolConnect - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -69,11 +69,11 @@ step 3 MasterTransfer - 1
   late=FALSE
   link=up
   loop=run
-  mRef=TRUE:FALSE
+  mRef=TRUE:TRUE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=sent:idle
-  qRef=TRUE:FALSE
+  ms=held:held
+  qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
   sessEnd=FALSE
@@ -81,7 +81,7 @@ step 3 MasterTransfer - 1
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 4 ToolConnect - 2
+step 4 MasterTransfer - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0

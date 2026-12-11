@@ -29,7 +29,7 @@ step 1 Init -
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 2 ToolConnect - 2
+step 2 LinkDown -
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -41,12 +41,12 @@ step 2 ToolConnect - 2
   finishers=0
   inReg=FALSE:FALSE
   late=FALSE
-  link=up
+  link=down
   loop=run
-  mRef=FALSE:TRUE
+  mRef=FALSE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=idle:held
+  ms=idle:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
@@ -56,6 +56,58 @@ step 2 ToolConnect - 2
   ss=none:none
   stopPhase=run
 step 3 ToolConnect - 1
+  badClose=FALSE
+  badShutdown=FALSE
+  chFd=0:0
+  chGen=0:0
+  chSt=none:none
+  dropped=FALSE
+  fdGen=0:0
+  fdOpen=FALSE:FALSE
+  finishers=0
+  inReg=FALSE:FALSE
+  late=FALSE
+  link=down
+  loop=run
+  mRef=TRUE:FALSE
+  managerUaf=FALSE
+  masterUp=TRUE
+  ms=held:idle
+  qRef=FALSE:FALSE
+  reusedFd=FALSE
+  seat=FALSE:FALSE
+  sessEnd=FALSE
+  sessFd=0:0
+  sessGen=0:0
+  ss=none:none
+  stopPhase=run
+step 4 ToolConnect - 2
+  badClose=FALSE
+  badShutdown=FALSE
+  chFd=0:0
+  chGen=0:0
+  chSt=none:none
+  dropped=FALSE
+  fdGen=0:0
+  fdOpen=FALSE:FALSE
+  finishers=0
+  inReg=FALSE:FALSE
+  late=FALSE
+  link=down
+  loop=run
+  mRef=TRUE:TRUE
+  managerUaf=FALSE
+  masterUp=TRUE
+  ms=held:held
+  qRef=FALSE:FALSE
+  reusedFd=FALSE
+  seat=FALSE:FALSE
+  sessEnd=FALSE
+  sessFd=0:0
+  sessGen=0:0
+  ss=none:none
+  stopPhase=run
+step 5 LinkUp -
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -81,7 +133,7 @@ step 3 ToolConnect - 1
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 4 MasterTransfer - 2
+step 6 MasterTransfer - 2
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -107,7 +159,7 @@ step 4 MasterTransfer - 2
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 5 RecvInsert - 1,2
+step 7 RecvInsert - 1,2
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:1
@@ -133,7 +185,7 @@ step 5 RecvInsert - 1,2
   sessGen=0:0
   ss=none:chan
   stopPhase=run
-step 6 MasterTransfer - 1
+step 8 MasterTransfer - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:1
@@ -159,7 +211,7 @@ step 6 MasterTransfer - 1
   sessGen=0:0
   ss=none:chan
   stopPhase=run
-step 7 ChanEnd - 1,2
+step 9 ChanEnd - 1,2
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -185,7 +237,7 @@ step 7 ChanEnd - 1,2
   sessGen=0:0
   ss=none:done
   stopPhase=run
-step 8 RecvInsert - 1
+step 10 RecvInsert - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=1:0

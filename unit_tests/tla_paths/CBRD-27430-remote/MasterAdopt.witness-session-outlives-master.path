@@ -29,7 +29,7 @@ step 1 Init -
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 2 ToolConnect - 2
+step 2 ToolConnect - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -43,10 +43,10 @@ step 2 ToolConnect - 2
   late=FALSE
   link=up
   loop=run
-  mRef=FALSE:TRUE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=idle:held
+  ms=held:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
@@ -55,7 +55,7 @@ step 2 ToolConnect - 2
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 3 ToolConnect - 1
+step 3 MasterTransfer - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -69,36 +69,10 @@ step 3 ToolConnect - 1
   late=FALSE
   link=up
   loop=run
-  mRef=TRUE:TRUE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=held:held
-  qRef=FALSE:FALSE
-  reusedFd=FALSE
-  seat=FALSE:FALSE
-  sessEnd=FALSE
-  sessFd=0:0
-  sessGen=0:0
-  ss=none:none
-  stopPhase=run
-step 4 MasterTransfer - 1
-  badClose=FALSE
-  badShutdown=FALSE
-  chFd=0:0
-  chGen=0:0
-  chSt=none:none
-  dropped=FALSE
-  fdGen=0:0
-  fdOpen=FALSE:FALSE
-  finishers=0
-  inReg=FALSE:FALSE
-  late=FALSE
-  link=up
-  loop=run
-  mRef=TRUE:TRUE
-  managerUaf=FALSE
-  masterUp=TRUE
-  ms=sent:held
+  ms=sent:idle
   qRef=TRUE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
@@ -107,7 +81,7 @@ step 4 MasterTransfer - 1
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 5 RecvInsert - 1
+step 4 RecvInsert - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=1:0
@@ -121,10 +95,10 @@ step 5 RecvInsert - 1
   late=FALSE
   link=up
   loop=run
-  mRef=TRUE:TRUE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=sent:held
+  ms=sent:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
@@ -133,7 +107,7 @@ step 5 RecvInsert - 1
   sessGen=0:0
   ss=chan:none
   stopPhase=run
-step 6 Prep - 1
+step 5 Prep - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=1:0
@@ -147,10 +121,10 @@ step 6 Prep - 1
   late=FALSE
   link=up
   loop=run
-  mRef=TRUE:TRUE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=sent:held
+  ms=sent:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=TRUE:FALSE
@@ -159,7 +133,7 @@ step 6 Prep - 1
   sessGen=0:0
   ss=pre_reg:none
   stopPhase=run
-step 7 MasterCrash - 1,2
+step 6 MasterCrash - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=1:0
@@ -176,7 +150,7 @@ step 7 MasterCrash - 1,2
   mRef=FALSE:FALSE
   managerUaf=FALSE
   masterUp=FALSE
-  ms=freed:rejected
+  ms=freed:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=TRUE:FALSE
@@ -185,7 +159,7 @@ step 7 MasterCrash - 1,2
   sessGen=0:0
   ss=pre_reg:none
   stopPhase=run
-step 8 Commit - 1
+step 7 Commit - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -202,7 +176,7 @@ step 8 Commit - 1
   mRef=FALSE:FALSE
   managerUaf=FALSE
   masterUp=FALSE
-  ms=freed:rejected
+  ms=freed:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=TRUE:FALSE

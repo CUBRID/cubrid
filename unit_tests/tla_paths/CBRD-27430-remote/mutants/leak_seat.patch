@@ -1,0 +1,12 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 47e6bd9b00..fe3c36d53c 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1598,7 +1598,6 @@ namespace cubconn
+       if (refused)
+ 	{
+ 	  session_start_release (start, NULL);
+-	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+ 	  reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
+ 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
+ 	  return false;

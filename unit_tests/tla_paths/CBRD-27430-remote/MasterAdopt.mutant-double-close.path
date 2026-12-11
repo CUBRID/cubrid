@@ -29,7 +29,7 @@ step 1 Init -
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 2 ToolConnect - 2
+step 2 ToolConnect - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -43,10 +43,10 @@ step 2 ToolConnect - 2
   late=FALSE
   link=up
   loop=run
-  mRef=FALSE:TRUE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=idle:held
+  ms=held:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
@@ -55,7 +55,7 @@ step 2 ToolConnect - 2
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 3 MasterTransfer - 2
+step 3 MasterTransfer - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -69,11 +69,11 @@ step 3 MasterTransfer - 2
   late=FALSE
   link=up
   loop=run
-  mRef=FALSE:TRUE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=idle:sent
-  qRef=FALSE:TRUE
+  ms=sent:idle
+  qRef=TRUE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
   sessEnd=FALSE
@@ -81,12 +81,12 @@ step 3 MasterTransfer - 2
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 4 RecvInsert - 1,2
+step 4 RecvInsert - 1
   badClose=FALSE
   badShutdown=FALSE
-  chFd=0:1
-  chGen=0:1
-  chSt=none:live
+  chFd=1:0
+  chGen=1:0
+  chSt=live:none
   dropped=FALSE
   fdGen=1:0
   fdOpen=TRUE:FALSE
@@ -95,24 +95,24 @@ step 4 RecvInsert - 1,2
   late=FALSE
   link=up
   loop=run
-  mRef=FALSE:TRUE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=idle:sent
+  ms=sent:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
   sessEnd=FALSE
   sessFd=0:0
   sessGen=0:0
-  ss=none:chan
+  ss=chan:none
   stopPhase=run
-step 5 Prep - 2
+step 5 Prep - 1
   badClose=FALSE
   badShutdown=FALSE
-  chFd=0:1
-  chGen=0:1
-  chSt=none:live
+  chFd=1:0
+  chGen=1:0
+  chSt=live:none
   dropped=FALSE
   fdGen=1:0
   fdOpen=TRUE:FALSE
@@ -121,41 +121,41 @@ step 5 Prep - 2
   late=FALSE
   link=up
   loop=run
-  mRef=FALSE:TRUE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=idle:sent
+  ms=sent:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
-  seat=FALSE:TRUE
+  seat=TRUE:FALSE
   sessEnd=FALSE
   sessFd=0:0
   sessGen=0:0
-  ss=none:pre_reg
+  ss=pre_reg:none
   stopPhase=run
-step 6 Commit - 2
+step 6 Commit - 1
   badClose=FALSE
   badShutdown=FALSE
-  chFd=0:1
-  chGen=0:1
-  chSt=none:xfer
+  chFd=1:0
+  chGen=1:0
+  chSt=xfer:none
   dropped=FALSE
   fdGen=1:0
   fdOpen=TRUE:FALSE
   finishers=0
-  inReg=FALSE:TRUE
+  inReg=TRUE:FALSE
   late=FALSE
   link=up
   loop=run
-  mRef=FALSE:TRUE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=idle:sent
+  ms=sent:idle
   qRef=FALSE:FALSE
   reusedFd=FALSE
-  seat=FALSE:TRUE
+  seat=TRUE:FALSE
   sessEnd=FALSE
-  sessFd=0:1
-  sessGen=0:1
-  ss=none:running
+  sessFd=1:0
+  sessGen=1:0
+  ss=running:none
   stopPhase=run

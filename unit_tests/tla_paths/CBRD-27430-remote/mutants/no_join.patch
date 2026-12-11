@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 47e6bd9b00..7bcd2a86ed 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2429,7 +2429,7 @@ channel_done:
+ 	{
+ 	  if (pair.second->thread.joinable ())
+ 	    {
+-	      pair.second->thread.join ();
++	      pair.second->thread.detach ();
+ 	    }
+ 	}
+       channels.clear ();

@@ -574,7 +574,7 @@ namespace
 	    release (ch (c));
 	    return true;
 	  }
-	if (action == "Commit")
+	if (action == "Commit" || action == "CommitP")	// CommitP: Commit before the stop (MasterAdoptPaths)
 	  {
 	    const int c = changed (i, "ss");
 	    expect_thread (g_session_names, se (c));
@@ -602,7 +602,7 @@ namespace
 	    release (ch (c));
 	    return true;
 	  }
-	if (action == "SessUnregister" || action == "SessCloseEarly")
+	if (action == "SessUnregister")
 	  {
 	    // the tool leaves: the session's login or its wait for a request ends
 	    const int c = changed (i, "ss");
@@ -611,23 +611,8 @@ namespace
 	    (void) cubconn::adoption::bridge_adoption_peek (number (m_fd_of[c]), &channel, &session, &direct, &registered,
 		&finishers);
 	    (void) shutdown (m_tool[c], SHUT_RDWR);
-	    if (action == "SessCloseEarly")
-	      {
-		return session_to (c, "drv.sess.closed", "close its descriptor before it leaves the registry", why);
-	      }
 	    m_session_end = m_session_end || (session && !direct);
 	    return session_to (c, "adopt.finish.erased", "leave the registry", why);
-	  }
-	if (action == "SessUnregLate")
-	  {
-	    const int c = changed (i, "ss");
-	    if (!session_to (c, "adopt.finish.erased", "leave the registry", why)
-		|| !session_to (c, "adopt.finish.done", "sign off", why))
-	      {
-		return false;
-	      }
-	    release (se (c));
-	    return true;
 	  }
 	if (action == "SessSignOff")
 	  {
@@ -743,7 +728,7 @@ namespace
 	    const std::string ss = el (model, "ss", c);
 	    const std::string at = ss == "chan" ? "adopt.chan.start" : ss == "pre_reg" ? "adopt.direct.prepped" : "";
 	    const std::string sess_at = ss == "running" ? "drv.sess.start" : ss == "unreg" ? "adopt.finish.erased"
-					: ss == "off" ? "adopt.finish.done" : ss == "closed" ? "drv.sess.closed" : "";
+					: ss == "off" ? "adopt.finish.done" : "";
 	    if ((!at.empty () && m_site[c] != at) || (!sess_at.empty () && m_sess_site[c] != sess_at))
 	      {
 		why = " connection " + std::to_string (c) + " is at " + m_site[c] + " / " + m_sess_site[c]

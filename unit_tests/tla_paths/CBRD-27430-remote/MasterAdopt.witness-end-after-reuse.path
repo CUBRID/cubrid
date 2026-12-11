@@ -55,7 +55,7 @@ step 2 ToolConnect - 1
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 3 ToolConnect - 2
+step 3 MasterTransfer - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -69,11 +69,11 @@ step 3 ToolConnect - 2
   late=FALSE
   link=up
   loop=run
-  mRef=TRUE:TRUE
+  mRef=TRUE:FALSE
   managerUaf=FALSE
   masterUp=TRUE
-  ms=held:held
-  qRef=FALSE:FALSE
+  ms=sent:idle
+  qRef=TRUE:FALSE
   reusedFd=FALSE
   seat=FALSE:FALSE
   sessEnd=FALSE
@@ -81,7 +81,7 @@ step 3 ToolConnect - 2
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 4 MasterTransfer - 1
+step 4 ToolConnect - 2
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -133,12 +133,12 @@ step 5 MasterTransfer - 2
   sessGen=0:0
   ss=none:none
   stopPhase=run
-step 6 RecvInsert - 1,2
+step 6 RecvInsert - 1
   badClose=FALSE
   badShutdown=FALSE
-  chFd=0:1
-  chGen=0:1
-  chSt=none:live
+  chFd=1:0
+  chGen=1:0
+  chSt=live:none
   dropped=FALSE
   fdGen=1:0
   fdOpen=TRUE:FALSE
@@ -151,20 +151,20 @@ step 6 RecvInsert - 1,2
   managerUaf=FALSE
   masterUp=TRUE
   ms=sent:sent
-  qRef=TRUE:FALSE
+  qRef=FALSE:TRUE
   reusedFd=FALSE
   seat=FALSE:FALSE
   sessEnd=FALSE
   sessFd=0:0
   sessGen=0:0
-  ss=none:chan
+  ss=chan:none
   stopPhase=run
-step 7 ChanEnd - 1,2
+step 7 ChanEnd - 1
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
   chGen=0:0
-  chSt=none:exited
+  chSt=exited:none
   dropped=FALSE
   fdGen=1:0
   fdOpen=FALSE:FALSE
@@ -177,20 +177,20 @@ step 7 ChanEnd - 1,2
   managerUaf=FALSE
   masterUp=TRUE
   ms=sent:sent
-  qRef=TRUE:FALSE
+  qRef=FALSE:TRUE
   reusedFd=FALSE
   seat=FALSE:FALSE
   sessEnd=FALSE
   sessFd=0:0
   sessGen=0:0
-  ss=none:done
+  ss=done:none
   stopPhase=run
-step 8 RecvInsert - 1
+step 8 RecvInsert - 1,2
   badClose=FALSE
   badShutdown=FALSE
-  chFd=1:0
-  chGen=2:0
-  chSt=live:exited
+  chFd=0:1
+  chGen=0:2
+  chSt=exited:live
   dropped=FALSE
   fdGen=2:0
   fdOpen=TRUE:FALSE
@@ -209,9 +209,9 @@ step 8 RecvInsert - 1
   sessEnd=FALSE
   sessFd=0:0
   sessGen=0:0
-  ss=chan:done
+  ss=done:chan
   stopPhase=run
-step 9 ChanEnd - 1
+step 9 ChanEnd - 1,2
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -237,7 +237,7 @@ step 9 ChanEnd - 1
   sessGen=0:0
   ss=done:done
   stopPhase=run
-step 10 LoopExit -
+step 10 LinkDown -
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -249,7 +249,33 @@ step 10 LoopExit -
   finishers=0
   inReg=FALSE:FALSE
   late=FALSE
-  link=up
+  link=down
+  loop=run
+  mRef=TRUE:TRUE
+  managerUaf=FALSE
+  masterUp=TRUE
+  ms=sent:sent
+  qRef=FALSE:FALSE
+  reusedFd=TRUE
+  seat=FALSE:FALSE
+  sessEnd=FALSE
+  sessFd=0:0
+  sessGen=0:0
+  ss=done:done
+  stopPhase=run
+step 11 LoopExit -
+  badClose=FALSE
+  badShutdown=FALSE
+  chFd=0:0
+  chGen=0:0
+  chSt=exited:exited
+  dropped=FALSE
+  fdGen=2:0
+  fdOpen=FALSE:FALSE
+  finishers=0
+  inReg=FALSE:FALSE
+  late=FALSE
+  link=down
   loop=exited
   mRef=TRUE:TRUE
   managerUaf=FALSE
@@ -263,7 +289,7 @@ step 10 LoopExit -
   sessGen=0:0
   ss=done:done
   stopPhase=run
-step 11 StopBegin -
+step 12 StopBegin -
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -275,7 +301,7 @@ step 11 StopBegin -
   finishers=0
   inReg=FALSE:FALSE
   late=FALSE
-  link=up
+  link=down
   loop=exited
   mRef=TRUE:TRUE
   managerUaf=FALSE
@@ -289,7 +315,7 @@ step 11 StopBegin -
   sessGen=0:0
   ss=done:done
   stopPhase=ch_shut
-step 12 StopShutChannels -
+step 13 StopShutChannels -
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -301,7 +327,7 @@ step 12 StopShutChannels -
   finishers=0
   inReg=FALSE:FALSE
   late=FALSE
-  link=up
+  link=down
   loop=exited
   mRef=TRUE:TRUE
   managerUaf=FALSE
@@ -315,7 +341,7 @@ step 12 StopShutChannels -
   sessGen=0:0
   ss=done:done
   stopPhase=reg_shut
-step 13 StopShutRegistry -
+step 14 StopShutRegistry -
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -327,7 +353,7 @@ step 13 StopShutRegistry -
   finishers=0
   inReg=FALSE:FALSE
   late=FALSE
-  link=up
+  link=down
   loop=exited
   mRef=TRUE:TRUE
   managerUaf=FALSE
@@ -341,7 +367,7 @@ step 13 StopShutRegistry -
   sessGen=0:0
   ss=done:done
   stopPhase=wait_reg
-step 14 StopWaitReg -
+step 15 StopWaitReg -
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -353,7 +379,7 @@ step 14 StopWaitReg -
   finishers=0
   inReg=FALSE:FALSE
   late=FALSE
-  link=up
+  link=down
   loop=exited
   mRef=TRUE:TRUE
   managerUaf=FALSE
@@ -367,7 +393,7 @@ step 14 StopWaitReg -
   sessGen=0:0
   ss=done:done
   stopPhase=wait_fin
-step 15 StopWaitFinishers -
+step 16 StopWaitFinishers -
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
@@ -379,7 +405,7 @@ step 15 StopWaitFinishers -
   finishers=0
   inReg=FALSE:FALSE
   late=FALSE
-  link=up
+  link=down
   loop=exited
   mRef=TRUE:TRUE
   managerUaf=FALSE
@@ -393,33 +419,7 @@ step 15 StopWaitFinishers -
   sessGen=0:0
   ss=done:done
   stopPhase=join_ch
-step 16 StopJoinFree - 1,2
-  badClose=FALSE
-  badShutdown=FALSE
-  chFd=0:0
-  chGen=0:0
-  chSt=joined:joined
-  dropped=FALSE
-  fdGen=2:0
-  fdOpen=FALSE:FALSE
-  finishers=0
-  inReg=FALSE:FALSE
-  late=FALSE
-  link=up
-  loop=exited
-  mRef=TRUE:TRUE
-  managerUaf=FALSE
-  masterUp=TRUE
-  ms=sent:sent
-  qRef=FALSE:FALSE
-  reusedFd=TRUE
-  seat=FALSE:FALSE
-  sessEnd=FALSE
-  sessFd=0:0
-  sessGen=0:0
-  ss=done:done
-  stopPhase=freed
-step 17 ProcClose -
+step 17 StopJoinFree - 1,2
   badClose=FALSE
   badShutdown=FALSE
   chFd=0:0
