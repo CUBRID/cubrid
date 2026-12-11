@@ -53,6 +53,29 @@
 #define MB_LEN_MAX            1
 #endif
 
+/* why intl_identifier_write_for_dblink () could not write a name for a remote */
+#define INTL_DBLINK_QUOTE_UNKNOWN_DBMS	(-1)	/* no delimiter is known for the remote DBMS */
+#define INTL_DBLINK_QUOTE_BAD_NAME	(-2)	/* the remote DBMS cannot spell the name as an identifier */
+#define INTL_DBLINK_QUOTE_OVERFLOW	(-3)	/* buf is too small */
+#define INTL_DBLINK_QUOTE_DOT		(-4)	/* a CUBRID remote would read the dots as more parts than it has */
+#define INTL_DBLINK_QUOTE_NOT_REMOTE	(-5)	/* the remote DBMS is not known, and the name is not written its way */
+
+/* in place of a DBMS type: the remote is not reached before its text is made (a remote DML statement) */
+#define INTL_DBLINK_DBMS_NOT_KNOWN	(-1)
+
+/* how a part of a name for a remote was written (intl_identifier_write_for_dblink ()) */
+#define INTL_DBLINK_NAME_BARE		0	/* without a delimiter, or not known */
+#define INTL_DBLINK_NAME_DELIMITED	1	/* delimited */
+#define INTL_DBLINK_NAME_STORED		2	/* not written: the name as the remote holds it */
+
+/* the buffer intl_identifier_write_for_dblink () needs at most: every byte doubled, and for each part
+ * two delimiters and the dot or the terminator, with room to spare */
+#define INTL_DBLINK_QUOTE_BUF_SIZE(owner, name) \
+  (2 * (((owner) != NULL ? strlen (owner) : 0) + strlen (name)) + 8)
+
+/* room for intl_identifier_quote_for_dblink_errmsg () */
+#define INTL_DBLINK_QUOTE_ERRMSG_SIZE	(DB_MAX_IDENTIFIER_LENGTH * 2 + 256)
+
 #ifndef WEOF
 #define WEOF                  (wint_t)(-1)
 #endif
@@ -254,7 +277,12 @@ extern "C"
   extern int intl_case_match_tok (const INTL_LANG lang_id, const INTL_CODESET codeset, unsigned char *tok,
 				  unsigned char *src, const int size_tok, const int size_src, int *matched_size_src);
   extern int intl_identifier_casecmp (const char *str1, const char *str2);
-  extern int intl_identifier_casecmp_for_dblink (const char *dblink_col_name, const char *remote_col_name);
+  extern bool intl_dblink_remote_quoted_name (const char *name, char *inner, int inner_size);
+  extern const char *intl_identifier_quote_for_dblink_errmsg (int rc, int dbms_type, const char *owner,
+							      const char *name, char *errbuf, int errbuf_size);
+  extern int intl_identifier_write_for_dblink (int dbms_type, const char *owner, int owner_written,
+					       const char *name, int name_written, char *buf, int buf_size);
+  extern bool intl_dblink_is_bare_identifier (const char *name);
   extern int intl_identifier_ncasecmp (const char *str1, const char *str2, const int len);
   extern int intl_identifier_cmp (const char *str1, const char *str2);
 #if defined(ENABLE_UNUSED_FUNCTION)

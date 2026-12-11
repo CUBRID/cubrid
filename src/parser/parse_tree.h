@@ -2957,6 +2957,10 @@ struct pt_name_info
 							 * a host variable after the alias resolution */
 #define PT_NAME_INFO_DBLINK_PLACEHOLDER 262144	/* the column a DBLink spec is given when the statement references none of
 						 * the remote table's columns. no name in the statement binds to it */
+#define PT_NAME_INFO_DELIMITED 524288	/* written as a delimited identifier: "x", [x] or `x` */
+#define PT_NAME_INFO_RESOLVED_DELIMITED 1048576	/* the qualifier kept in resolved was written delimited */
+#define PT_NAME_INFO_REMOTE_STORED 2097152	/* a column of table@server by the name the remote holds: quotes in it
+						 * are part of the name */
 
   int flag;
 #define PT_NAME_INFO_IS_FLAGED(e, f)    ((e)->info.name.flag & (int) (f))
@@ -3753,7 +3757,14 @@ typedef struct pt_dblink_info
   PT_HOST_VAR_IDX_INFO host_vars;	/* host variable index info for rewritten query */
   bool is_name;			/*  */
 
-  char *remote_table_name;
+  char *remote_table_name;	/* table@server's name as written, owner.table: for messages and the catalog */
+  const char *remote_owner_part;	/* its owner part, NULL when the name is not qualified */
+  const char *remote_table_part;	/* its table part */
+  int remote_owner_written;	/* how the owner part was written (INTL_DBLINK_NAME_*) */
+  int remote_table_written;	/* how the table part was written (INTL_DBLINK_NAME_*) */
+  const char *remote_quoted_name;	/* owner.table delimited for the remote, NULL until it is reached */
+  const char *remote_quoted_table;	/* the table part alone delimited the same way */
+  int remote_dbms_type;		/* cci_get_dbms_type () of the remote, 0 until it is reached */
   PT_NODE *sel_list;
   PT_NODE *owner_list;
 
@@ -3773,6 +3784,10 @@ typedef struct pt_dblink_info
   bool dml_no_col_list;
 
   void *remote_col_list;	/* remote table's column list */
+
+  /* references that name more than one remote column but for case (pt_check_column_list ()): one that binds
+   * to this table is refused (pt_find_name_in_spec ()) */
+  PT_NODE *ambiguous_cols;
 
   /* Correlated equality push-down (single equality: count == 1).
    * corr_key_col_names: stable copy for SQL; corr_key_outer_copy: owning copy for XASL (parser_copy_tree). */
@@ -4378,6 +4393,8 @@ struct parser_context
   REMOTE_COLS *dblink_remote;	/* for dblink, remote column list */
 
   HIDE_PWD_INFO hide_pwd_info;
+  int dblink_quote_dbms_type;	/* not 0: a name printed for a remote text is spelled for this DBMS, or as
+				 * INTL_DBLINK_DBMS_NOT_KNOWN says */
   PARSER_VARCHAR *dblink_server_text;	/* Contains access information to be used in generating SHA hash values ​​when using the Server name in DBLINK. */
 
   struct

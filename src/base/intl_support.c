@@ -38,6 +38,7 @@
 #include "chartype.h"
 #include "system_parameter.h"
 #include "charset_converters.h"
+#include "cas_protocol.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -2821,39 +2822,405 @@ intl_strcasecmp_utf8_one_cp (const ALPHABET_DATA * alphabet, unsigned char *str1
 }
 
 /*
- * intl_identifier_casecmp_for_dblinke() - compares two identifiers strings
- *			       case insensitive excluding double quote for dblink
- *
- *   return: 0 if dblink_col_name equals to remote_col_name
- *   dblink_col_name(in):
- *   remote_col_name(in):
- *
- * NOTE: this routine is the same as intl_identifier_casecmp
- *       the first argument dblink_col_name may start with double quote
- *       but the remote_col_name never
+ * intl_dblink_delimiter () - the identifier delimiter of the remote DBMS behind a dblink
+ *   return: false when the DBMS has no known delimiter
+ *   dbms_type(in): cci_get_dbms_type () of the connection to the remote
+ *   quote(out): the delimiter
+ *   can_double(out): whether a delimiter inside a name is written doubled
+ *   bare_also(out): characters, besides those of intl_dblink_is_bare_identifier (), that a name without a
+ *                   delimiter may hold after the first; "" when the DBMS is not known
  */
-int
-intl_identifier_casecmp_for_dblink (const char *dblink_col_name, const char *remote_col_name)
+static bool
+intl_dblink_delimiter (int dbms_type, char *quote, bool * can_double, const char **bare_also)
 {
-  int str1_size;
-  int str2_size;
-  char *str1 = (char *) dblink_col_name;
-  char *str2 = (char *) remote_col_name;
-
-  assert (str1 != NULL);
-  assert (str2 != NULL);
-
-  str1_size = strlen (str1);
-  str2_size = strlen (str2);
-
-  if (*str1 == '\"' || *str1 == '`')
+  *bare_also = "";
+  switch (dbms_type)
     {
-      str1_size = str1_size - 2;
-      str1 = str1 + 1;
+    case CAS_DBMS_ORACLE:
+    case CAS_PROXY_DBMS_ORACLE:
+    case CAS_CGW_DBMS_ORACLE:
+      *quote = '"';
+      *can_double = false;
+      *bare_also = "#$";
+      return true;
+
+    case CAS_DBMS_MYSQL:
+    case CAS_PROXY_DBMS_MYSQL:
+    case CAS_CGW_DBMS_MYSQL:
+    case CAS_CGW_DBMS_MARIADB:
+    case CAS_DBMS_CUBRID:
+    case CAS_PROXY_DBMS_CUBRID:
+      *quote = '`';
+      *can_double = true;
+      return true;
+
+    default:
+      return false;
+    }
+}
+
+static bool intl_dblink_is_bare_identifier_n (const char *name, int len, const char *also);
+
+/*
+ * intl_dblink_is_bare_identifier () - whether a name can go to a remote without a delimiter
+ *   return: true when it can
+ *   name(in):
+ *
+ * NOTE: a letter, '_' or a byte of a multibyte character first, then those and digits: what every remote
+ *       DBMS reads as one name.  '#', which the CUBRID lexer takes in a name written without a delimiter,
+ *       is left out: it starts a comment in MySQL.
+ */
+bool
+intl_dblink_is_bare_identifier (const char *name)
+{
+  return name != NULL && intl_dblink_is_bare_identifier_n (name, (int) strlen (name), "");
+}
+
+/*
+ * intl_dblink_is_bare_identifier_n () - intl_dblink_is_bare_identifier () for the first len bytes of name
+ *   also(in): ASCII characters that count as characters of a name too, after the first
+ */
+static bool
+intl_dblink_is_bare_identifier_n (const char *name, int len, const char *also)
+{
+  const unsigned char *s = (const unsigned char *) name;
+  int i;
+
+  if (len <= 0 || (s[0] >= '0' && s[0] <= '9'))
+    {
+      return false;
     }
 
-  return intl_identifier_casecmp_w_size (lang_id (), (unsigned char *) str1, (unsigned char *) str2, str1_size,
-					 str2_size);
+  for (i = 0; i < len; i++)
+    {
+      if (s[i] < 0x80 && !((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9')
+			   || s[i] == '_' || (i > 0 && s[i] != '\0' && strchr (also, s[i]) != NULL)))
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
+ * intl_dblink_remote_quoted_name () - whether a name is one identifier quoted the way a remote DBMS quotes it
+ *   return: true when it is
+ *   name(in): a name as written between the CUBRID delimiters
+ *   inner(out): the identifier without its quotes, a doubled quote inside taken as one; NULL to only check
+ *   inner_size(in):
+ *
+ * NOTE: ["x"] and [`x`] name x of the remote: the brackets are the CUBRID delimiters and the quotes are the
+ *       remote's.  Exactly one quoted identifier counts, so a name such as "x" where a = 1 -- does not.
+ */
+bool
+intl_dblink_remote_quoted_name (const char *name, char *inner, int inner_size)
+{
+  char quote;
+  int len, i, n = 0;
+
+  if (name == NULL)
+    {
+      return false;
+    }
+
+  quote = name[0];
+  len = (int) strlen (name);
+  if ((quote != '"' && quote != '`') || len < 3 || name[len - 1] != quote)
+    {
+      return false;
+    }
+
+  for (i = 1; i < len - 1; i++)
+    {
+      if (name[i] == quote)
+	{
+	  /* a quote inside is doubled; a single one would end the identifier there */
+	  if (i + 1 >= len - 1 || name[i + 1] != quote)
+	    {
+	      return false;
+	    }
+	  i++;
+	}
+      if (inner != NULL)
+	{
+	  if (n + 1 >= inner_size)
+	    {
+	      return false;
+	    }
+	  inner[n] = name[i];
+	}
+      n++;
+    }
+
+  if (inner != NULL)
+    {
+      inner[n] = '\0';
+    }
+  return true;
+}
+
+/*
+ * intl_dblink_write_as_written () - intl_identifier_write_for_dblink () for a remote that is not known
+ *
+ * NOTE: nothing can be delimited for a DBMS that is not known, so a part is sent only when it needs no
+ *       delimiter (letters, digits, '_', '$' and multibyte characters, no digit or '$' first) or carries
+ *       the remote's own (intl_dblink_remote_quoted_name ()), which goes as written.  Any other is refused,
+ *       and so is a name as the remote holds it (INTL_DBLINK_NAME_STORED) that would need a delimiter.
+ *       A backslash inside double quotes is refused too: where double quotes make a string, it would
+ *       let the string run past its closing quote.
+ */
+static int
+intl_dblink_write_as_written (const char *owner, int owner_written, const char *name, int name_written, char *buf,
+			      int buf_size)
+{
+  const char *parts[2] = { owner, name };
+  const int written[2] = { owner_written, name_written };
+  int i, len, n = 0;
+
+  for (i = 0; i < 2; i++)
+    {
+      if (parts[i] == NULL)
+	{
+	  continue;
+	}
+
+      len = (int) strlen (parts[i]);
+      if (len == 0)
+	{
+	  return INTL_DBLINK_QUOTE_BAD_NAME;
+	}
+      if (written[i] != INTL_DBLINK_NAME_STORED && intl_dblink_remote_quoted_name (parts[i], NULL, 0))
+	{
+	  if (parts[i][0] == '"' && strchr (parts[i], '\\') != NULL)
+	    {
+	      return INTL_DBLINK_QUOTE_NOT_REMOTE;
+	    }
+	}
+      else if (!intl_dblink_is_bare_identifier_n (parts[i], len, "$"))
+	{
+	  return INTL_DBLINK_QUOTE_NOT_REMOTE;
+	}
+
+      if (n + len + 2 > buf_size)
+	{
+	  return INTL_DBLINK_QUOTE_OVERFLOW;
+	}
+      memcpy (buf + n, parts[i], len);
+      n += len;
+      if (i == 0)
+	{
+	  buf[n++] = '.';
+	}
+    }
+
+  buf[n] = '\0';
+  return n;
+}
+
+/*
+ * intl_identifier_write_for_dblink() - writes a name the way the remote DBMS behind a dblink reads it
+ *
+ *   return: length written, or a negative INTL_DBLINK_QUOTE_* reason
+ *   dbms_type(in): cci_get_dbms_type () of the connection to the remote, or INTL_DBLINK_DBMS_NOT_KNOWN
+ *   owner(in): owner part, NULL or empty when the name is not qualified
+ *   owner_written(in): how the owner part was written (INTL_DBLINK_NAME_*)
+ *   name(in): the name (table or column) part
+ *   name_written(in): how the name part was written
+ *   buf(out): the name for the remote statement
+ *   buf_size(in): INTL_DBLINK_QUOTE_BUF_SIZE (owner, name) always fits
+ *
+ * NOTE: this is the only place that decides how a name written for a remote is spelled in a remote
+ *       statement.  As for a local table, [x], "x" and `x` all name x: a part written delimited goes
+ *       delimited the remote's way, keeping its case, and one written without a delimiter goes without
+ *       one, for the remote to fold as it folds any name.  ["x"] and [`x`] name x too
+ *       (intl_dblink_remote_quoted_name ()).  A part written without a delimiter that holds a character
+ *       the remote does not take in a name without one ('#', a comment in MySQL) is delimited all the
+ *       same, so nothing in a name is read as SQL.
+ *       A part that was not written but is the name as the remote holds it (INTL_DBLINK_NAME_STORED) goes
+ *       delimited, every character of it: quotes in it are part of the name.
+ *       The delimiter inside a delimited part is doubled.  Oracle has no way to spell a double quote
+ *       inside an identifier, so such a name is refused.
+ *       A CUBRID remote gets backticks: a double quote starts a string literal there when the remote
+ *       runs with ansi_quotes=no, while a backtick always starts an identifier.  CUBRID folds a name the
+ *       same with or without a delimiter, so when one part is delimited both are, and a name reaches it
+ *       either all bare or all delimited.
+ *       For a remote of an unknown kind a part that needs a delimiter is refused, since a delimiter it
+ *       does not know is not a delimiter.
+ *       With INTL_DBLINK_DBMS_NOT_KNOWN the rule is intl_dblink_write_as_written ().
+ */
+int
+intl_identifier_write_for_dblink (int dbms_type, const char *owner, int owner_written, const char *name,
+				  int name_written, char *buf, int buf_size)
+{
+  const char *parts[2];
+  bool delimited[2];
+  char inner_quote[2] = { '\0', '\0' };	/* the quote of a part quoted the remote's way */
+  const char *s, *end;
+  char quote = '\0';
+  const char *bare_also;
+  bool can_double = false, is_known, is_cubrid;
+  int i, n = 0;
+
+  assert (name != NULL && buf != NULL);
+
+  if (owner != NULL && owner[0] == '\0')
+    {
+      owner = NULL;
+    }
+
+  if (dbms_type == INTL_DBLINK_DBMS_NOT_KNOWN)
+    {
+      return intl_dblink_write_as_written (owner, owner_written, name, name_written, buf, buf_size);
+    }
+
+  is_known = intl_dblink_delimiter (dbms_type, &quote, &can_double, &bare_also);
+  is_cubrid = (dbms_type == CAS_DBMS_CUBRID || dbms_type == CAS_PROXY_DBMS_CUBRID);
+
+  parts[0] = owner;
+  parts[1] = name;
+  if (owner != NULL && owner_written != INTL_DBLINK_NAME_STORED && intl_dblink_remote_quoted_name (owner, NULL, 0))
+    {
+      inner_quote[0] = owner[0];
+    }
+  if (name_written != INTL_DBLINK_NAME_STORED && intl_dblink_remote_quoted_name (name, NULL, 0))
+    {
+      inner_quote[1] = name[0];
+    }
+  delimited[0] = (owner != NULL && (owner_written != INTL_DBLINK_NAME_BARE || inner_quote[0] != '\0'
+				    || !intl_dblink_is_bare_identifier_n (owner, (int) strlen (owner), bare_also)));
+  delimited[1] = (name_written != INTL_DBLINK_NAME_BARE || inner_quote[1] != '\0'
+		  || !intl_dblink_is_bare_identifier_n (name, (int) strlen (name), bare_also));
+  if (!is_known && (delimited[0] || delimited[1]))
+    {
+      return INTL_DBLINK_QUOTE_UNKNOWN_DBMS;
+    }
+  if (is_cubrid && owner != NULL && (delimited[0] || delimited[1]))
+    {
+      delimited[0] = delimited[1] = true;
+    }
+
+  /* A CUBRID remote reads a dot in a delimited name as the one between owner and class, so a name it
+   * would read with more parts than the two it can have names nothing it can find. */
+  if (is_cubrid && ((owner != NULL && (strchr (owner, '.') != NULL || strchr (name, '.') != NULL))
+		    || ((s = strchr (name, '.')) != NULL && strchr (s + 1, '.') != NULL)))
+    {
+      return INTL_DBLINK_QUOTE_DOT;
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      if (parts[i] == NULL)
+	{
+	  continue;		/* no owner */
+	}
+
+      if (parts[i][0] == '\0')
+	{
+	  return INTL_DBLINK_QUOTE_BAD_NAME;
+	}
+
+      /* the longest a part can get: every byte doubled, two delimiters, the dot and the terminator */
+      if (n + 2 * (int) strlen (parts[i]) + 4 > buf_size)
+	{
+	  return INTL_DBLINK_QUOTE_OVERFLOW;
+	}
+
+      if (!delimited[i])
+	{
+	  for (s = parts[i]; *s != '\0'; s++)
+	    {
+	      buf[n++] = *s;
+	    }
+	}
+      else
+	{
+	  /* of a part quoted the remote's way, what is between its quotes */
+	  s = parts[i];
+	  end = s + strlen (s);
+	  if (inner_quote[i] != '\0')
+	    {
+	      s++;
+	      end--;
+	    }
+
+	  buf[n++] = quote;
+	  for (; s < end; s++)
+	    {
+	      if (inner_quote[i] != '\0' && *s == inner_quote[i])
+		{
+		  s++;		/* doubled inside its quotes */
+		}
+	      if (*s == quote)
+		{
+		  if (!can_double)
+		    {
+		      return INTL_DBLINK_QUOTE_BAD_NAME;
+		    }
+		  buf[n++] = quote;
+		}
+	      buf[n++] = *s;
+	    }
+	  buf[n++] = quote;
+	}
+
+      if (i == 0)
+	{
+	  buf[n++] = '.';
+	}
+    }
+
+  buf[n] = '\0';
+  return n;
+}
+
+/*
+ * intl_identifier_quote_for_dblink_errmsg() - why intl_identifier_write_for_dblink () could not write a name
+ *
+ *   return: errbuf
+ *   rc(in): the negative INTL_DBLINK_QUOTE_* reason it returned
+ *   dbms_type(in), owner(in), name(in): what it was given
+ *   errbuf(out): the message
+ *   errbuf_size(in):
+ */
+const char *
+intl_identifier_quote_for_dblink_errmsg (int rc, int dbms_type, const char *owner, const char *name, char *errbuf,
+					 int errbuf_size)
+{
+  if (owner != NULL && owner[0] == '\0')
+    {
+      owner = NULL;
+    }
+
+  switch (rc)
+    {
+    case INTL_DBLINK_QUOTE_UNKNOWN_DBMS:
+      snprintf (errbuf, errbuf_size, "the remote DBMS (type %d) has no known identifier delimiter, so the table name "
+		"cannot be sent safely", dbms_type);
+      break;
+    case INTL_DBLINK_QUOTE_OVERFLOW:
+      snprintf (errbuf, errbuf_size, "the remote table name is too long");
+      break;
+    case INTL_DBLINK_QUOTE_NOT_REMOTE:
+      snprintf (errbuf, errbuf_size, "the name [%.*s%s%.*s] cannot be sent to the remote as written. Quote it the "
+		"way the remote DBMS quotes a name, inside brackets: [\"name\"] or [`name`]",
+		DB_MAX_IDENTIFIER_LENGTH, owner != NULL ? owner : "", owner != NULL ? "." : "",
+		DB_MAX_IDENTIFIER_LENGTH, name != NULL ? name : "");
+      break;
+    case INTL_DBLINK_QUOTE_DOT:
+      snprintf (errbuf, errbuf_size, "the remote CUBRID reads a dot in [%.*s%s%.*s] as one between owner and "
+		"class, so the name has more parts than it can resolve", DB_MAX_IDENTIFIER_LENGTH,
+		owner != NULL ? owner : "", owner != NULL ? "." : "", DB_MAX_IDENTIFIER_LENGTH,
+		name != NULL ? name : "");
+      break;
+    default:
+      snprintf (errbuf, errbuf_size, "the remote DBMS cannot spell [%.*s%s%.*s] as an identifier",
+		DB_MAX_IDENTIFIER_LENGTH, owner != NULL ? owner : "", owner != NULL ? "." : "",
+		DB_MAX_IDENTIFIER_LENGTH, name != NULL ? name : "");
+      break;
+    }
+
+  return errbuf;
 }
 
 /*
