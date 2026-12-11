@@ -7096,7 +7096,7 @@ log_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is_u
 	{
 	  /* Unexpected. */
 	  assert_release (false);
-	  return error_code;
+	  return ER_FAILED;
 	}
       /* Success. */
     }

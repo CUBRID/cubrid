@@ -33,6 +33,7 @@
 #include "heap_file.h"
 #include "log_append.hpp"
 #include "log_impl.h"
+#include "log_recovery.h"
 #include "numeric_opfunc.h"
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -221,7 +222,8 @@ static int serial_update_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACH
 					    DB_VALUE * new_last_val, int num_alloc, bool * row_moved);
 static int serial_flush_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * entry);
 static void serial_flush_entry_best_effort (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * entry);
-static int serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * recdesc,
+static int serial_row_target (const HEAP_GET_CONTEXT * context, PAGE_PTR * pgptr, PGSLOTID * slotid);
+static int serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID slotid, RECDES * recdesc,
 					HEAP_CACHE_ATTRINFO * attr_info, const OID * serial_class_oidp,
 					const OID * serial_oidp, DB_VALUE * key_val, DB_VALUE * prior_val);
 static int serial_get_nth_value_internal (DB_VALUE * inc_val, DB_VALUE * cur_val, DB_VALUE * min_val,
@@ -1117,6 +1119,7 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
 {
   int ret = NO_ERROR;
   HEAP_SCANCACHE scan_cache;
+  HEAP_GET_CONTEXT context;
   SCAN_CODE scan;
   RECDES recdesc = RECDES_INITIALIZER;
   HEAP_CACHE_ATTRINFO attr_info, *attr_info_p = NULL;
@@ -1124,6 +1127,8 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
   DB_VALUE key_val;
   ATTR_ID attrid;
   OID serial_class_oid;
+  PAGE_PTR row_pgptr;
+  PGSLOTID row_slotid;
 
   db_make_null (&key_val);
 
@@ -1134,12 +1139,24 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
     }
 
   oid_get_serial_oid (&serial_class_oid);
+
+  /* before any page of the row is latched: a class representation cache miss fixes the root class page in order,
+   * which can unfix the latched pages of the row and let the row move under the read record (CBRD-28272) */
+  ret = heap_attrinfo_start (thread_p, oid_Serial_class_oid, -1, NULL, &attr_info);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
+  attr_info_p = &attr_info;
+
   heap_scancache_quick_start_modify_with_class_oid (thread_p, &scan_cache, &serial_class_oid);
 
-  /* record body is consumed through the attribute layer; record type is copied separately (CBRD-26847) */
-  scan =
-    heap_get_visible_version (thread_p, &entry->oid, &serial_class_oid, &recdesc, &scan_cache, PEEK, NULL_CHN,
-			      HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  /* record body is consumed through the attribute layer; record type is copied separately (CBRD-26847).
+   * The context keeps the forward page of a relocated row latched too, for the write to the row where it is
+   * stored (CBRD-28272). _db_serial is not MVCC, so the last version is the visible one. */
+  heap_init_get_context (thread_p, &context, &entry->oid, &serial_class_oid, &recdesc, &scan_cache, PEEK, NULL_CHN,
+			 HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  scan = heap_get_last_version (thread_p, &context);
   if (scan != S_SUCCESS)
     {
       if (er_errid () == ER_PB_BAD_PAGEID)
@@ -1155,20 +1172,11 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
     }
 
   /* retrieve attribute */
-  ret = heap_attrinfo_start (thread_p, oid_Serial_class_oid, -1, NULL, &attr_info);
+  ret = heap_attrinfo_read_dbvalues (thread_p, &entry->oid, &recdesc, attr_info_p);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
     }
-
-  ret = heap_attrinfo_read_dbvalues (thread_p, &entry->oid, &recdesc, &attr_info);
-  if (ret != NO_ERROR)
-    {
-      heap_attrinfo_end (thread_p, &attr_info);
-      goto exit_on_error;
-    }
-
-  attr_info_p = &attr_info;
 
   if (serial_get_attrid (thread_p, SERIAL_ATTR_UNIQUE_NAME_INDEX, attrid) != NO_ERROR)
     {
@@ -1213,8 +1221,14 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
       goto exit_on_error;
     }
 
+  ret = serial_row_target (&context, &row_pgptr, &row_slotid);
+  if (ret != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
+
   ret =
-    serial_update_serial_object (thread_p, scan_cache.page_watcher.pgptr, &recdesc, attr_info_p, oid_Serial_class_oid,
+    serial_update_serial_object (thread_p, row_pgptr, row_slotid, &recdesc, attr_info_p, oid_Serial_class_oid,
 				 &entry->oid, &key_val, prior_val);
   if (ret != NO_ERROR)
     {
@@ -1244,6 +1258,7 @@ exit:
 
   heap_attrinfo_end (thread_p, attr_info_p);
 
+  heap_clean_get_context (thread_p, &context);
   heap_scancache_end (thread_p, &scan_cache);
 
   return NO_ERROR;
@@ -1257,6 +1272,7 @@ exit_on_error:
       heap_attrinfo_end (thread_p, attr_info_p);
     }
 
+  heap_clean_get_context (thread_p, &context);
   heap_scancache_end (thread_p, &scan_cache);
 
   return (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
@@ -1368,6 +1384,9 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
   SCAN_CODE scan;
   RECDES recdesc = RECDES_INITIALIZER;
   HEAP_CACHE_ATTRINFO attr_info, *attr_info_p = NULL;
+  HEAP_GET_CONTEXT context;
+  PAGE_PTR row_pgptr;
+  PGSLOTID row_slotid;
   DB_VALUE *val = NULL;
   DB_VALUE cur_val;
   DB_VALUE inc_val;
@@ -1388,12 +1407,21 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
   db_make_null (&key_val);
 
   oid_get_serial_oid (&serial_class_oid);
+
+  /* before any page of the row is latched, as in serial_store_cur_val_of_serial () */
+  ret = heap_attrinfo_start (thread_p, oid_Serial_class_oid, -1, NULL, &attr_info);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
+  attr_info_p = &attr_info;
+
   heap_scancache_quick_start_modify_with_class_oid (thread_p, &scan_cache, &serial_class_oid);
 
-  /* record body is consumed through the attribute layer; record type is copied separately (CBRD-26847) */
-  scan =
-    heap_get_visible_version (thread_p, serial_oidp, &serial_class_oid, &recdesc, &scan_cache, PEEK, NULL_CHN,
-			      HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  /* as in serial_store_cur_val_of_serial (): both pages of a relocated row stay latched up to the write */
+  heap_init_get_context (thread_p, &context, serial_oidp, &serial_class_oid, &recdesc, &scan_cache, PEEK, NULL_CHN,
+			 HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  scan = heap_get_last_version (thread_p, &context);
   if (scan != S_SUCCESS)
     {
       if (er_errid () == ER_PB_BAD_PAGEID)
@@ -1409,14 +1437,6 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
     }
 
   /* retrieve attribute */
-  ret = heap_attrinfo_start (thread_p, oid_Serial_class_oid, -1, NULL, &attr_info);
-  if (ret != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
-
-  attr_info_p = &attr_info;
-
   ret = heap_attrinfo_read_dbvalues (thread_p, serial_oidp, &recdesc, attr_info_p);
   if (ret != NO_ERROR)
     {
@@ -1565,8 +1585,14 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
       goto exit_on_error;
     }
 
+  ret = serial_row_target (&context, &row_pgptr, &row_slotid);
+  if (ret != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
+
   ret =
-    serial_update_serial_object (thread_p, scan_cache.page_watcher.pgptr, &recdesc, attr_info_p, oid_Serial_class_oid,
+    serial_update_serial_object (thread_p, row_pgptr, row_slotid, &recdesc, attr_info_p, oid_Serial_class_oid,
 				 serial_oidp, &key_val, NULL);
   if (ret != NO_ERROR)
     {
@@ -1599,6 +1625,7 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
 
   heap_attrinfo_end (thread_p, attr_info_p);
 
+  heap_clean_get_context (thread_p, &context);
   heap_scancache_end (thread_p, &scan_cache);
 
   if (claimed_entry != NULL)
@@ -1642,15 +1669,147 @@ exit_on_error:
       heap_attrinfo_end (thread_p, attr_info_p);
     }
 
+  heap_clean_get_context (thread_p, &context);
   heap_scancache_end (thread_p, &scan_cache);
 
   return (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
 }
 
 /*
+ * serial_row_target () - the page and slot where a fetched _db_serial row is stored
+ *   return: NO_ERROR, or ER_QPROC_CANNOT_UPDATE_SERIAL for a row stored in overflow pages
+ *   context(in): context of a successful heap_get_last_version (), its pages still latched
+ *   pgptr(out) : home page of a home row, forward page of a relocated row
+ *   slotid(out):
+ *
+ * The in-place write must reach the slot that holds the row. For a relocated row the home slot holds only the
+ * relocation link, and the row read through it is a copy of the REC_NEWHOME record in the forward page.
+ */
+static int
+serial_row_target (const HEAP_GET_CONTEXT * context, PAGE_PTR * pgptr, PGSLOTID * slotid)
+{
+  switch (context->record_type)
+    {
+    case REC_HOME:
+      *pgptr = context->home_page_watcher.pgptr;
+      *slotid = context->oid_p->slotid;
+      break;
+    case REC_RELOCATION:
+      *pgptr = context->fwd_page_watcher.pgptr;
+      *slotid = context->forward_oid.slotid;
+      break;
+    default:
+      /* a REC_BIGONE row is not written in place */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_UPDATE_SERIAL, 0);
+      return ER_QPROC_CANNOT_UPDATE_SERIAL;
+    }
+
+  assert (*pgptr != NULL);
+  return NO_ERROR;
+}
+
+/*
+ * serial_log_takes_record () - whether the log takes a redo record of this transaction
+ *   return: false without logging, or outside a system operation of a transaction that cannot log
+ *           (log_append_redo_crumbs ())
+ */
+static bool
+serial_log_takes_record (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  return (!log_is_no_logging () && tdes != NULL
+	  && (tdes->topops.last >= 0 || LOG_ISTRAN_LOGGABLE (tdes) || LOG_ISTRAN_ABORTED (tdes)));
+}
+
+/*
+ * serial_log_partial_update () - log the update of a serial row as the byte ranges it changes, redo-only
+ *   return: false if the update must be logged whole
+ *   addr(in)       : page and slot of the row
+ *   new_recdes(in) : the row that replaces it
+ *
+ * A write changes the CHN in the record header and current_val further on, so each run of changed bytes is one range.
+ * The ranges are taken against the record in the slot, which is what restart recovery applies them to.
+ */
+static bool
+serial_log_partial_update (THREAD_ENTRY * thread_p, const LOG_DATA_ADDR * addr, const RECDES * new_recdes)
+{
+  /* a range costs 4 to 7 bytes of header and padding, so runs closer than this are logged as one */
+  const int merge_gap = 8;
+  const int max_ranges = 8;
+  const int max_range_size = 255;
+  char buf[max_ranges * (OR_INT_SIZE + max_range_size + INT_ALIGNMENT) + MAX_ALIGNMENT];
+  char *start = PTR_ALIGN (buf, MAX_ALIGNMENT);
+  char *ptr = start;
+  const char *o, *n = new_recdes->data;
+  int length = new_recdes->length, nranges = 0;
+  LOG_DATA_ADDR range_addr = *addr;
+  RECDES old_recdes;
+
+  /* the log takes no record here, so there are no ranges to log */
+  if (!serial_log_takes_record (thread_p))
+    {
+      return false;
+    }
+  /* the size changes only at the first write of a row an earlier develop build wrote: log that rare write whole */
+  if (spage_get_record (thread_p, addr->pgptr, addr->offset, &old_recdes, PEEK) != S_SUCCESS
+      || old_recdes.type != new_recdes->type || old_recdes.length != length)
+    {
+      return false;
+    }
+  o = old_recdes.data;
+
+  for (int i = 0; i < length;)
+    {
+      if (o[i] == n[i])
+	{
+	  i++;
+	  continue;
+	}
+      int first = i, last = i;
+      for (; i < length && i - last < merge_gap; i++)
+	{
+	  if (o[i] != n[i])
+	    {
+	      last = i;
+	    }
+	}
+      if (last - first + 1 > max_range_size || ++nranges > max_ranges)
+	{
+	  return false;
+	}
+      ptr = log_rv_pack_redo_record_changes (ptr, first, last - first + 1, last - first + 1, new_recdes->data + first);
+    }
+  if (ptr == start || ptr - start >= length)
+    {
+      return false;
+    }
+
+#if !defined (NDEBUG)
+  {
+    /* restart recovery applies the ranges to the row on the page: they must rebuild the new row */
+    char check_area[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+    RECDES check;
+    check.data = PTR_ALIGN (check_area, MAX_ALIGNMENT);
+    check.area_size = IO_MAX_PAGE_SIZE;
+    check.length = old_recdes.length;
+    check.type = old_recdes.type;
+    memcpy (check.data, old_recdes.data, old_recdes.length);
+    assert (log_rv_undoredo_record_partial_changes (thread_p, start, (int) (ptr - start), &check, false) == NO_ERROR);
+    assert (check.length == length && memcmp (check.data, new_recdes->data, length) == 0);
+  }
+#endif
+
+  LOG_RV_RECORD_SET_MODIFY_MODE (&range_addr, LOG_RV_RECORD_UPDATE_PARTIAL);
+  log_append_redo_data (thread_p, RVHF_SERIAL_UPDATE_PARTIAL, &range_addr, (int) (ptr - start), start);
+  return true;
+}
+
+/*
  * serial_update_serial_object () -
  *   return: NO_ERROR or error status
- *   pgptr(in)         :
+ *   pgptr(in)         : page that stores the row (serial_row_target ())
+ *   slotid(in)        : slot that stores the row
  *   recdesc(in)       :
  *   attr_info(in)     :
  *   serial_class_oidp(in)   :
@@ -1659,16 +1818,16 @@ exit_on_error:
  *   prior_val(in)     : NULL, or the cur_val a write-back replaces
  */
 static int
-serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * recdesc, HEAP_CACHE_ATTRINFO * attr_info,
-			     const OID * serial_class_oidp, const OID * serial_oidp, DB_VALUE * key_val,
-			     DB_VALUE * prior_val)
+serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID slotid, RECDES * recdesc,
+			     HEAP_CACHE_ATTRINFO * attr_info, const OID * serial_class_oidp, const OID * serial_oidp,
+			     DB_VALUE * key_val, DB_VALUE * prior_val)
 {
   // *INDENT-OFF*
   cubmem::stack_block<IO_MAX_PAGE_SIZE> copyarea;
   // *INDENT-ON*
   record_descriptor new_recdesc;
   SCAN_CODE scan;
-  LOG_DATA_ADDR addr;
+  LOG_DATA_ADDR addr (NULL, pgptr, slotid);
   int ret;
   int sp_success;
   int tran_index;
@@ -1676,27 +1835,25 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
   bool own_sysop;
   bool flush_mark;
   bool flush_mark_started = false;
+  bool replicates = log_does_allow_replication ();
+  LOG_LSA page_lsa;
 
   assert_release (serial_class_oidp != NULL && !OID_ISNULL (serial_class_oidp));
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   lock_mode = lock_get_object_lock (serial_oidp, serial_class_oidp);
 
-  /* A write is its own flush-marked sysop, so it outlives a rollback and replicates at once. Under this transaction's
-   * X lock (the serial created or altered and not committed yet) an issuing write belongs to the transaction, but a
-   * write-back still hands the tail back for good. A standalone process sees every lock as X_LOCK and replicates
-   * nothing, and its shutdown flush runs where no sysop may start. */
-#if defined (SERVER_MODE)
-  own_sysop = (lock_mode != X_LOCK || prior_val != NULL);
-#else
-  own_sysop = (lock_mode != X_LOCK);
-#endif
+  /* A replicated write is its own flush-marked sysop, so it outlives a rollback and replicates at once. Under this
+   * transaction's X lock (the serial created or altered and not committed yet) an issuing write belongs to the
+   * transaction, but a write-back still hands the tail back for good. Without replication a write needs no sysop:
+   * nothing undoes a redo-only record. */
+  own_sysop = replicates && (lock_mode != X_LOCK || prior_val != NULL);
   if (own_sysop)
     {
       log_sysop_start (thread_p);
     }
 
-  flush_mark = own_sysop && !LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true;
+  flush_mark = own_sysop && !LOG_CHECK_LOG_APPLIER (thread_p);
   if (flush_mark)
     {
       LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
@@ -1715,23 +1872,33 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
       goto exit_on_error;
     }
 
-  /* Log the changes */
+  /* Log the changes; the type is the stored one, REC_HOME or the REC_NEWHOME of a relocated row */
   new_recdesc.set_type (recdesc->type);
-  addr.offset = serial_oidp->slotid;
-  addr.pgptr = pgptr;
 
   /* Check the space before logging, as heap_update_home () does. Nothing undoes a redo-only record, so one that is
    * logged for a row the page cannot hold stops restart recovery, which fails to apply it as spage_update fails here. */
-  if (!spage_is_updatable (thread_p, addr.pgptr, serial_oidp->slotid, (int) new_recdesc.get_size ()))
+  if (!spage_is_updatable (thread_p, addr.pgptr, slotid, (int) new_recdesc.get_size ()))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_UPDATE_SERIAL, 0);
       goto exit_on_error;
     }
 
-  log_append_redo_recdes (thread_p, RVHF_UPDATE, &addr, &new_recdesc.get_recdes ());
+  /* the applier reads the whole row from the RVHF_UPDATE a replication record points to */
+  LSA_COPY (&page_lsa, pgbuf_get_lsa (addr.pgptr));
+  if (replicates || !serial_log_partial_update (thread_p, &addr, &new_recdesc.get_recdes ()))
+    {
+      log_append_redo_recdes (thread_p, RVHF_UPDATE, &addr, &new_recdesc.get_recdes ());
+    }
+
+  /* The append drops the record when it runs out of memory. A later write that does not replicate logs ranges, which
+   * restart recovery cannot apply to a row that changed without its record, so leave the row as it is. */
+  if (serial_log_takes_record (thread_p) && LSA_EQ (&page_lsa, pgbuf_get_lsa (addr.pgptr)))
+    {
+      goto exit_on_error;
+    }
 
   /* Now really update */
-  sp_success = spage_update (thread_p, addr.pgptr, serial_oidp->slotid, &new_recdesc.get_recdes ());
+  sp_success = spage_update (thread_p, addr.pgptr, slotid, &new_recdesc.get_recdes ());
   if (sp_success != SP_SUCCESS)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_UPDATE_SERIAL, 0);
@@ -1740,7 +1907,7 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
 
 #if defined (SERVER_MODE)
   /* make replication log for the special type of update for serial */
-  if (!LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true)
+  if (!LOG_CHECK_LOG_APPLIER (thread_p) && replicates)
     {
       const OR_INDEX *serial_index = NULL;
       for (int i = 0; i < attr_info->last_classrepr->n_indexes; i++)
@@ -2007,8 +2174,8 @@ serial_initialize_cache_pool (THREAD_ENTRY * thread_p, bool load_attr_info)
  * Called during shutdown while the heap, log and buffer managers are still up, unlike
  * serial_finalize_cache_pool, which runs after the volumes are dismounted. Without it a clean
  * restart resumes past the end of each reserved block, and every standalone (csql -S) process
- * consumes a whole one. On a server each write opens a system operation, so the caller's transaction
- * must allow one; see serial_flush_cache_pool_replicated.
+ * consumes a whole one. On a server a replicated write opens a system operation, so the caller's
+ * transaction must allow one; see serial_flush_cache_pool_replicated.
  */
 void
 serial_flush_cache_pool (THREAD_ENTRY * thread_p)
@@ -2615,6 +2782,7 @@ struct serial_ddl_undo
   char new_inc_sign;
   char old_cyclic;
   char new_cyclic;
+  char rec_type;		/* the replaced row's record type: REC_HOME, or REC_NEWHOME for a relocated row */
   int repid;
   int n_variable;
   int fixed_length;
@@ -2631,7 +2799,10 @@ struct serial_ddl_undo
   char bound[SERIAL_DDL_UNDO_VALUE_SIZE];
 };
 
-#define SERIAL_DDL_UNDO_VERSION 1
+#define SERIAL_DDL_UNDO_VERSION 2	/* 1 had no rec_type: REC_HOME */
+/* rec_type took a padding byte of version 1, whose logs are still read with this layout */
+static_assert (offsetof (SERIAL_DDL_UNDO, repid) == 8 && sizeof (SERIAL_DDL_UNDO) == 112,
+	       "the layout of a version 1 RVHF_SERIAL_DDL_UPDATE_UNDO payload");
 
 typedef enum
 {
@@ -2642,8 +2813,9 @@ typedef enum
 } SERIAL_RV_END;
 
 /*
- * serial_ddl_undo_put_value () - write a value into an undo payload field in current_val's disk form
- *   return: false if the value does not fit the field
+ * serial_ddl_undo_put_value () - write a value into an undo payload field in current_val's disk form, at its declared
+ *				  size as the row keeps it (heap_attrvalue_serial_declared_size ())
+ *   return: false if the value is NULL or does not fit the field
  */
 static bool
 serial_ddl_undo_put_value (TP_DOMAIN * domain, DB_VALUE * value, char *field, int *length)
@@ -2653,13 +2825,13 @@ serial_ddl_undo_put_value (TP_DOMAIN * domain, DB_VALUE * value, char *field, in
   bool done = false;
 
   db_make_null (&coerced);
-  if (tp_value_coerce (value, &coerced, domain) == DOMAIN_COMPATIBLE)
+  if (tp_value_coerce (value, &coerced, domain) == DOMAIN_COMPATIBLE && !DB_IS_NULL (&coerced))
     {
-      *length = pr_data_writeval_disk_size (&coerced);
+      *length = pr_numeric_declared_size (domain);
       if (*length > 0 && *length <= SERIAL_DDL_UNDO_VALUE_SIZE)
 	{
 	  or_init (&buf, field, *length);
-	  done = (domain->type->data_writeval (&buf, &coerced) == NO_ERROR);
+	  done = (pr_numeric_writeval_sized (&buf, &coerced, *length) == NO_ERROR);
 	}
     }
   pr_clear_value (&coerced);
@@ -2670,7 +2842,7 @@ serial_ddl_undo_put_value (TP_DOMAIN * domain, DB_VALUE * value, char *field, in
  * serial_row_write_undo () - build the undo of a client write that replaces a _db_serial row
  *   return: NO_ERROR, or ER_status
  *   write(in)     : after serial_row_write_keep_value (), which read both rows
- *   old_recdes(in): the row on the page
+ *   old_recdes(in): the row in the slot the write replaces: REC_HOME, or the REC_NEWHOME of a relocated row
  *   undo(out)     : payload of RVHF_SERIAL_DDL_UPDATE_UNDO, filled only when write->undo is set: a row without the
  *                   layout serial_rv_undo_ddl_update () expects logs its before-image as any row does
  *
@@ -2724,6 +2896,8 @@ serial_row_write_undo (THREAD_ENTRY * thread_p, SERIAL_ROW_WRITE * write, RECDES
   header.new_inc_sign = numeric_db_value_is_positive (new_inc) > 0 ? 1 : -1;
   header.old_cyclic = db_get_int (old_cyclic) != 0;
   header.new_cyclic = db_get_int (new_cyclic) != 0;
+  assert (old_recdes->type == REC_HOME || old_recdes->type == REC_NEWHOME);
+  header.rec_type = (char) old_recdes->type;
   if (!serial_ddl_undo_put_value (cur->read_attrepr->domain, new_cur, header.written, &header.written_length)
       || !serial_ddl_undo_put_value (cur->read_attrepr->domain, header.old_inc_sign > 0 ? new_max : new_min,
 				     header.bound, &header.bound_length))
@@ -2950,8 +3124,13 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   // *INDENT-ON*
 
   memcpy (&undo, rcv->data, sizeof (undo));
-  assert (undo.version == SERIAL_DDL_UNDO_VERSION && rcv->length > (int) sizeof (undo));
-  old_recdes.type = REC_HOME;
+  assert ((undo.version == 1 || undo.version == SERIAL_DDL_UNDO_VERSION) && rcv->length > (int) sizeof (undo));
+  if (undo.version >= 2)
+    {
+      type = undo.rec_type;
+      assert (type == REC_HOME || type == REC_NEWHOME);
+    }
+  old_recdes.type = type;
   old_recdes.data = (char *) rcv->data + sizeof (undo);
   old_recdes.length = old_recdes.area_size = rcv->length - (int) sizeof (undo);
   undone = &old_recdes;
@@ -2982,17 +3161,25 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   if (rule > 1)
     {
       merged.set_recdes (old_recdes);
-      if (end == SERIAL_RV_END_PAGE)
+      if (end != SERIAL_RV_END_REPLACED)
 	{
-	  serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, page_cur, page_cur_length);
-	}
-      else if (end == SERIAL_RV_END_WRITTEN)
-	{
-	  serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, undo.written, undo.written_length);
-	}
-      else if (end == SERIAL_RV_END_BOUND)
-	{
-	  serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, undo.bound, undo.bound_length);
+	  DB_VALUE *end_val = (end == SERIAL_RV_END_PAGE) ? &page_val : (end == SERIAL_RV_END_WRITTEN) ? &written_val
+	    : &bound_val;
+	  char field[SERIAL_DDL_UNDO_VALUE_SIZE];
+	  OR_BUF buf;
+	  int field_length = pr_data_writeval_disk_size (end_val);
+
+	  /* the replaced row's width unless the value needs more: a row an earlier build wrote keeps the length the
+	   * rollback has room for */
+	  if (field_length < old_cur_length)
+	    {
+	      field_length = old_cur_length;
+	    }
+
+	  assert (field_length <= SERIAL_DDL_UNDO_VALUE_SIZE);
+	  or_init (&buf, field, field_length);
+	  (void) pr_numeric_writeval_sized (&buf, end_val, field_length);
+	  serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, field, field_length);
 	}
       fixed = merged.get_data_for_modify ();
       fixed += OR_HEADER_SIZE (fixed) + OR_VAR_TABLE_SIZE_INTERNAL (undo.n_variable, OR_GET_OFFSET_SIZE (fixed));

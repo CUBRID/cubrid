@@ -896,6 +896,7 @@ static int heap_attrinfo_determine_disk_layout (HEAP_CACHE_ATTRINFO * attr_info,
 						heap_oos_plan_vector * oos_plan,
 						bool * has_oos, size_t * inline_size_after_oos_ptr, const RECDES * keep_form = nullptr);
 /* *INDENT-ON* */
+static int heap_attrvalue_serial_declared_size (const HEAP_CACHE_ATTRINFO * attr_info, const HEAP_ATTRVALUE * value);
 
 static void heap_attrvalue_point_fixed (const HEAP_REC_LAYOUT * layout, OR_ATTRIBUTE * attrepr,
 					RECDES * raw, int disk_size);
@@ -1095,7 +1096,13 @@ static void heap_log_delete_physical (THREAD_ENTRY * thread_p, PAGE_PTR page_p, 
 
 /* heap update related functions */
 static int heap_update_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op);
-static int heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op);
+static int heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op,
+				   SERIAL_ROW_WRITE * serial_write, record_descriptor * serial_merged,
+				   RECDES * serial_merged_recdes, record_descriptor * serial_undo);
+static int heap_update_relocation_serial_keep_value (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context,
+						     SERIAL_ROW_WRITE * serial_write, RECDES * client_recdes,
+						     RECDES * forward_recdes, record_descriptor * serial_merged,
+						     RECDES * serial_merged_recdes);
 static int heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op,
 			     const RECDES * serial_undo);
 static int heap_update_physical (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR page_p, short slot_id,
@@ -5939,6 +5946,7 @@ heap_bestspace_is_heap_rcvindex (LOG_RCVINDEX rcvindex)
     case RVHF_INSERT:
     case RVHF_DELETE:
     case RVHF_UPDATE:
+    case RVHF_SERIAL_UPDATE_PARTIAL:
     case RVHF_REUSE_PAGE:
     case RVHF_REUSE_PAGE_REUSE_OID:
     case RVHF_MARK_REUSABLE_SLOT:
@@ -15369,6 +15377,24 @@ heap_attrinfo_keep_column_form (HEAP_CACHE_ATTRINFO * attr_info, int index, cons
 }
 
 /*
+ * heap_attrvalue_serial_declared_size () - the declared size a NUMERIC value of a _db_serial row is written in,
+ *					    whatever its digits; 0 for any other value, written in its own size
+ *
+ * Issuing a value rewrites a _db_serial row in place (serial_update_serial_object ()), where a longer row may not fit
+ * the page.
+ */
+static int
+heap_attrvalue_serial_declared_size (const HEAP_CACHE_ATTRINFO * attr_info, const HEAP_ATTRVALUE * value)
+{
+  if (value->last_attrepr->type == DB_TYPE_NUMERIC && oid_is_serial (&attr_info->class_oid)
+      && !db_value_is_null (&value->dbvalue))
+    {
+      return pr_numeric_declared_size (value->last_attrepr->domain);
+    }
+  return 0;
+}
+
+/*
  * heap_attrinfo_determine_disk_layout () - Determine the disk layout needed to transform the object
  *                        represented by attr_info
  *   return: NO_ERROR, or error code
@@ -15428,7 +15454,11 @@ try
 	}
       else
 	{
-	  column_size[i] = pr_data_writeval_disk_size (&value->dbvalue);
+	  column_size[i] = heap_attrvalue_serial_declared_size (attr_info, value);
+	  if (column_size[i] == 0)
+	    {
+	      column_size[i] = pr_data_writeval_disk_size (&value->dbvalue);
+	    }
 	  if (keep_form != NULL)
 	    {
 	      int error = heap_attrinfo_keep_column_form (attr_info, i, keep_form, oos_plan);
@@ -16316,7 +16346,7 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   const PR_TYPE *pr_type;
   DB_ELO dest_elo, *elo_p;
   char *save_meta_data, *new_meta_data;
-  int length;
+  int length, declared_size, disk_size;
   int rv;
 
   using namespace oos_log;
@@ -16456,7 +16486,7 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 
       /*
        * user AUTO_INCREMENT NUMERIC(1~28) uses 4–12 bytes, while
-       * _db_serial.current_val (NUMERIC(38)) always uses 16 bytes.
+       * _db_serial.current_val (NUMERIC(38)) always uses 20 bytes.
        * this byte-size mismatch corrupts values.
        * fix: if user column precision < 38, override current_val precision to match it.
        */
@@ -16466,13 +16496,22 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	  dbvalue->domain.numeric_info.precision = value->last_attrepr->domain->precision;
 	}
 
-      if (buf->ptr + pr_type->get_disk_size_of_value (dbvalue) > buf->endptr)
+      declared_size = heap_attrvalue_serial_declared_size (attr_info, value);
+      disk_size = declared_size > 0 ? declared_size : pr_type->get_disk_size_of_value (dbvalue);
+      if (buf->ptr + disk_size > buf->endptr)
 	{
 	  return S_DOESNT_FIT;
 	}
       else
 	{
-	  pr_type->data_writeval (buf, dbvalue);
+	  if (declared_size > 0)
+	    {
+	      pr_numeric_writeval_sized (buf, dbvalue, declared_size);
+	    }
+	  else
+	    {
+	      pr_type->data_writeval (buf, dbvalue);
+	    }
 	  *ptr_varvals = buf->ptr;
 	}
     }
@@ -31072,10 +31111,23 @@ exit:
  *   thread_p(in): thread entry
  *   context(in): operation context
  *   is_mvcc_op(in): type of operation (MVCC/non-MVCC)
+ *   serial_write(in): NULL, or the active write of a _db_serial row (serial_row_write_begin ())
+ *   serial_merged(in), serial_merged_recdes(in): the caller's storage for the row serial_row_write_keep_value ()
+ *                     merges; context->recdes_p points to serial_merged_recdes when it merged
+ *   serial_undo(in): the caller's storage for the undo serial_row_write_undo () builds
+ *
+ * A _db_serial row keeps the value NEXT_VALUE wrote in the forward slot, as heap_update_logical () does for REC_HOME.
+ * Only the in-place update of the forward slot logs the undo of serial_rv_undo_ddl_update (): a write that moves the
+ * row changes two slots, and a one-slot undo cannot carry the values issued in the new slot back to the old one.
+ * A write that moves the row to a new forward page also lets the pages go while it fixes that page in order, and a
+ * NEXT_VALUE in between is not merged; the move from REC_HOME (heap_update_home ()) has the same limit.
  */
 static int
-heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op)
+heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op,
+			SERIAL_ROW_WRITE * serial_write, record_descriptor * serial_merged,
+			RECDES * serial_merged_recdes, record_descriptor * serial_undo)
 {
+  RECDES *client_recdes_p = context->recdes_p;
   RECDES forward_recdes;
   char forward_recdes_buffer[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
   OID forward_oid;
@@ -31115,6 +31167,28 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
       goto exit;
     }
 
+  /* get forward record */
+  forward_recdes.area_size = DB_PAGESIZE;
+  forward_recdes.data = PTR_ALIGN (forward_recdes_buffer, MAX_ALIGNMENT);
+  if (spage_get_record (thread_p, context->forward_page_watcher_p->pgptr, forward_oid.slotid, &forward_recdes, COPY)
+      != S_SUCCESS)
+    {
+      assert (false);
+      ASSERT_ERROR_AND_SET (rc);
+      goto exit;
+    }
+
+  /* a _db_serial row: merge before the space checks, which take the merged length */
+  if (serial_write != NULL)
+    {
+      rc = heap_update_relocation_serial_keep_value (thread_p, context, serial_write, client_recdes_p,
+						     &forward_recdes, serial_merged, serial_merged_recdes);
+      if (rc != NO_ERROR)
+	{
+	  goto exit;
+	}
+    }
+
   /* fix header if necessary */
   fits_in_home =
     spage_is_updatable (thread_p, context->home_page_watcher_p->pgptr, context->oid.slotid, context->recdes_p->length);
@@ -31130,17 +31204,34 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
 	  ASSERT_ERROR ();
 	  goto exit;
 	}
-    }
 
-  /* get forward record */
-  forward_recdes.area_size = DB_PAGESIZE;
-  forward_recdes.data = PTR_ALIGN (forward_recdes_buffer, MAX_ALIGNMENT);
-  if (spage_get_record (thread_p, context->forward_page_watcher_p->pgptr, forward_oid.slotid, &forward_recdes, COPY)
-      != S_SUCCESS)
-    {
-      assert (false);
-      ASSERT_ERROR_AND_SET (rc);
-      goto exit;
+      if (context->home_page_watcher_p->page_was_unfixed || context->forward_page_watcher_p->page_was_unfixed)
+	{
+	  /* the pages were let go to fix the header page in order: read the forward record again, which NEXT_VALUE
+	   * may have changed meanwhile, and check the space again */
+	  if (spage_get_record (thread_p, context->forward_page_watcher_p->pgptr, forward_oid.slotid, &forward_recdes,
+				COPY) != S_SUCCESS)
+	    {
+	      assert (false);
+	      ASSERT_ERROR_AND_SET (rc);
+	      goto exit;
+	    }
+	  if (serial_write != NULL)
+	    {
+	      rc = heap_update_relocation_serial_keep_value (thread_p, context, serial_write, client_recdes_p,
+							     &forward_recdes, serial_merged, serial_merged_recdes);
+	      if (rc != NO_ERROR)
+		{
+		  goto exit;
+		}
+	    }
+	  fits_in_home =
+	    spage_is_updatable (thread_p, context->home_page_watcher_p->pgptr, context->oid.slotid,
+				context->recdes_p->length);
+	  fits_in_forward =
+	    spage_is_updatable (thread_p, context->forward_page_watcher_p->pgptr, forward_oid.slotid,
+				context->recdes_p->length);
+	}
     }
 
   HEAP_PERF_TRACK_PREPARE (thread_p, context);
@@ -31351,9 +31442,30 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
    */
   if (update_old_forward)
     {
+      if (serial_write != NULL)
+	{
+	  rc = serial_row_write_undo (thread_p, serial_write, &forward_recdes, serial_undo);
+	  if (rc != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+	}
+
       /* log operation */
-      heap_log_update_physical (thread_p, context->forward_page_watcher_p->pgptr, &context->hfid.vfid, &forward_oid,
-				&forward_recdes, context->recdes_p, RVHF_UPDATE);
+      if (serial_write != NULL && serial_write->undo)
+	{
+	  LOG_DATA_ADDR address (&context->hfid.vfid, context->forward_page_watcher_p->pgptr, forward_oid.slotid);
+
+	  /* as heap_update_home () logs it */
+	  log_append_undo_data (thread_p, RVHF_SERIAL_DDL_UPDATE_UNDO, &address, (int) serial_undo->get_size (),
+				serial_undo->get_data ());
+	  log_append_redo_recdes (thread_p, RVHF_UPDATE, &address, context->recdes_p);
+	}
+      else
+	{
+	  heap_log_update_physical (thread_p, context->forward_page_watcher_p->pgptr, &context->hfid.vfid,
+				    &forward_oid, &forward_recdes, context->recdes_p, RVHF_UPDATE);
+	}
 
       /* undo, redo lsa for SUPPLEMENT_UPDATE log : relocation to relocation (forward recdes fits in existing page) */
       if (context->do_supplemental_log)
@@ -31419,6 +31531,39 @@ exit:
     }
 
   return rc;
+}
+
+/*
+ * heap_update_relocation_serial_keep_value () - serial_row_write_keep_value () for a relocated _db_serial row
+ *   return: NO_ERROR, or ER_status
+ *   client_recdes(in): the row the client writes
+ *   forward_recdes(in): the REC_NEWHOME on the latched forward page
+ *   serial_merged(in), serial_merged_recdes(in): storage for the merged row, which context->recdes_p points to
+ *                                               when it merged; otherwise context->recdes_p is client_recdes
+ */
+static int
+heap_update_relocation_serial_keep_value (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context,
+					  SERIAL_ROW_WRITE * serial_write, RECDES * client_recdes,
+					  RECDES * forward_recdes, record_descriptor * serial_merged,
+					  RECDES * serial_merged_recdes)
+{
+  int rc;
+
+  serial_write->merged = false;
+  context->recdes_p = client_recdes;
+  rc = serial_row_write_keep_value (thread_p, serial_write, &context->oid, forward_recdes, client_recdes,
+				    serial_merged);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  if (serial_write->merged)
+    {
+      *serial_merged_recdes = serial_merged->get_recdes ();
+      serial_merged_recdes->type = client_recdes->type;
+      context->recdes_p = serial_merged_recdes;
+    }
+  return NO_ERROR;
 }
 
 /*
@@ -32624,7 +32769,8 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   switch (context->record_type)
     {
     case REC_RELOCATION:
-      rc = heap_update_relocation (thread_p, context, is_mvcc_op);
+      rc = heap_update_relocation (thread_p, context, is_mvcc_op, serial_write.active ? &serial_write : NULL,
+				   &serial_merged, &serial_merged_recdes, &serial_undo);
       break;
 
     case REC_BIGONE:
