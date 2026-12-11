@@ -1460,6 +1460,15 @@ css_ha_server_state (void)
   return ha_Server_state;
 }
 
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test writes the HA state as css_transit_ha_server_state does, without the rest of a transition */
+void
+bridge_ha_server_state_set (HA_SERVER_STATE state)
+{
+  ha_Server_state = state;
+}
+#endif
+
 bool
 css_is_ha_repl_delayed (void)
 {

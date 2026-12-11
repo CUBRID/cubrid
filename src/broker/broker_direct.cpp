@@ -78,6 +78,7 @@
 #include "language_support.h"
 #include "message_catalog.h"
 #include "system_parameter.h"
+#include "fault_injection.h"
 
 namespace brd
 {
@@ -524,6 +525,7 @@ namespace brd
 	  }
 	if ((adopt::msg_op) header.op == adopt::msg_op::ADMISSION)
 	  {
+	    UNIT_TEST_STEP ("brd.reader.admission");
 	    if (header.length == sizeof (adopt::admission_body))
 	      {
 		adopt::admission_body ab;
@@ -584,6 +586,7 @@ namespace brd
 
     /* channel death: server restart, protocol violation or a killed channel
      * (#117 D7) — the db is dialed again on the next dispatch */
+    UNIT_TEST_STEP ("brd.reader.closed");
     ch->dead.store (true);
     ch->reply_cv.notify_all ();
     /* invalidate under send_mutex so no request/cancel thread can write a
@@ -855,6 +858,7 @@ namespace brd
 	close (fd);
 	return NULL;
       }
+    UNIT_TEST_STEP ("brd.dial.connected");
 
     std::shared_ptr<channel> ch;
     try
@@ -914,6 +918,7 @@ namespace brd
 	return NULL;	/* died after its reply: the reader already dropped it */
       }
     m.channels[db_name] = ch;
+    UNIT_TEST_STEP_UNLOCKED ("brd.dial.published", m.channels_mutex.native_handle ());
     return ch;
   }
 
@@ -1988,3 +1993,50 @@ brd_cancel_reply_async (SOCKET clt_sock_fd, unsigned int token, const unsigned c
     reply (CAS_ER_QUERY_CANCEL);
   });
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test dials a database's server as a dispatch does: true when the channel is in the table */
+bool
+bridge_brd_dial (const char *db_name)
+{
+  return brd::brd_Manager != NULL && brd::channel_get_or_dial (*brd::brd_Manager, db_name) != NULL;
+}
+
+/* the channel of a database in the broker's table, and the broker types its server refuses as the broker has them */
+bool
+bridge_brd_channel (const char *db_name, std::uint32_t *refused_types)
+{
+  if (brd::brd_Manager == NULL)
+    {
+      return false;
+    }
+  std::lock_guard<std::mutex> guard (brd::brd_Manager->channels_mutex);
+  auto it = brd::brd_Manager->channels.find (db_name);
+  if (it == brd::brd_Manager->channels.end ())
+    {
+      return false;
+    }
+  *refused_types = it->second->refused_types.load ();
+  return true;
+}
+
+/* the broker ends a database's channel (channel_kill), as at a protocol violation */
+void
+bridge_brd_kill (const char *db_name)
+{
+  std::shared_ptr<brd::channel> ch;
+  if (brd::brd_Manager != NULL)
+    {
+      std::lock_guard<std::mutex> guard (brd::brd_Manager->channels_mutex);
+      auto it = brd::brd_Manager->channels.find (db_name);
+      if (it != brd::brd_Manager->channels.end ())
+	{
+	  ch = it->second;
+	}
+    }
+  if (ch != NULL)
+    {
+      brd::channel_kill (*ch);
+    }
+}
+#endif

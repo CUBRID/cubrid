@@ -388,11 +388,13 @@ namespace cubconn
 	}
 	admission_body body;
 	body.refused_types = admission_refused_types ();
+	UNIT_TEST_STEP ("adopt.admission.read");
 	for (const auto &ch : brokers)
 	  {
 	    (void) send_message (*ch, msg_op::ADMISSION, &body, sizeof (body));
 	  }
       }
+      UNIT_TEST_STEP ("adopt.admission.sent");
       m->active_finishers.fetch_sub (1);
     }
 
@@ -1990,10 +1992,15 @@ namespace cubconn
 		  (void) send_message (*ch, msg_op::HELLO_ACK, &ack, sizeof (ack));
 		  /* before the broker's next request is read: it has the refused types when its dial returns */
 		  ch->hello_done.store (true);
-		  std::lock_guard<std::mutex> guard (m->admission_mutex);
-		  admission_body admission;
-		  admission.refused_types = admission_refused_types ();
-		  (void) send_message (*ch, msg_op::ADMISSION, &admission, sizeof (admission));
+		  UNIT_TEST_STEP ("adopt.hello.acked");
+		  {
+		    std::lock_guard<std::mutex> guard (m->admission_mutex);
+		    admission_body admission;
+		    admission.refused_types = admission_refused_types ();
+		    UNIT_TEST_STEP ("adopt.hello.read");
+		    (void) send_message (*ch, msg_op::ADMISSION, &admission, sizeof (admission));
+		  }
+		  UNIT_TEST_STEP ("adopt.hello.sent");
 		}
 	      break;
 	    case msg_op::HANDOFF:
