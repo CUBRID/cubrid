@@ -10718,11 +10718,11 @@ pt_set_numbering_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	  node->etc = *info->ordbynum_valp;
 	}
     }
-  else if (node->node_type != PT_FUNCTION && node->node_type != PT_SORT_SPEC)
+  else if (node->node_type != PT_FUNCTION && node->node_type != PT_SORT_SPEC && !PT_IS_SP (node))
     {
-      /* don't walk under a node that is not an expression, function or sort spec (analytic window's ORDER BY ROWNUM
-       * and PARTITION BY ROWNUM), but do walk the nodes after it: a stop here skipped the next arguments of a function
-       * and the next items of a list too */
+      /* don't walk under a node that is not an expression, function, sort spec (analytic window's ORDER BY ROWNUM
+       * and PARTITION BY ROWNUM) or stored routine call (CBRD-25824: its arguments, as in sp (ROWNUM)), but do walk
+       * the nodes after it: a stop here skipped the next arguments of a function and the next items of a list too */
       *continue_walk = PT_LIST_WALK;
     }
 
@@ -32970,6 +32970,19 @@ pt_numbering_set_continue_post (PARSER_CONTEXT * parser, PT_NODE * node, void *a
 	      *flagp |= PT_PRED_ARG_INSTNUM_CONTINUE;
 	      *flagp |= PT_PRED_ARG_GRBYNUM_CONTINUE;
 	      *flagp |= PT_PRED_ARG_ORDBYNUM_CONTINUE;
+	    }
+	}
+    }
+  else if (PT_IS_SP (node))
+    {
+      /* CBRD-25824: a stored routine of a numbering function is not monotonic in the number either, as in
+       * sp (ROWNUM) = 1 for every odd row */
+      for (child = node->info.method_call.arg_list; child != NULL; child = child->next)
+	{
+	  if ((child->node_type == PT_FUNCTION && child->info.function.function_type == PT_GROUPBY_NUM)
+	      || (child->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (child->info.expr.op)))
+	    {
+	      *flagp |= (PT_PRED_ARG_INSTNUM_CONTINUE | PT_PRED_ARG_GRBYNUM_CONTINUE | PT_PRED_ARG_ORDBYNUM_CONTINUE);
 	    }
 	}
     }
