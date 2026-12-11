@@ -875,6 +875,42 @@ net_server_request_runs_alongside (int request)
 }
 
 /*
+ * net_server_request_needs_dba () - the request table marks the request CHECK_AUTHORIZATION: it is for a DBA client
+ */
+bool
+net_server_request_needs_dba (int request)
+{
+  return request >= 0 && request < NET_SERVER_REQUEST_END
+    && (net_Requests[request].action_attribute & CHECK_AUTHORIZATION) != 0;
+}
+
+/*
+ * net_server_request_is_refused () - the request is for a DBA client and this one is not: ER_AU_DBA_ONLY is set. A
+ *				      folded session's request is asked this at the fold boundary.
+ */
+bool
+net_server_request_is_refused (THREAD_ENTRY * thread_p, int request)
+{
+  if (!net_server_request_needs_dba (request) || logtb_am_i_dba_client (thread_p))
+    {
+      return false;
+    }
+  er_log_debug (ARG_FILE_LINE, "net_server_request(): CHECK_AUTHORIZATION error" " request %s\n",
+		get_net_request_name (request));
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "");
+  return true;
+}
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test that boots the server without its network layer fills the request table */
+void
+bridge_net_server_init (void)
+{
+  net_server_init ();
+}
+#endif
+
+/*
  * net_server_request_begin () - count and trace a request that is about to run, and start its resource tracking;
  *				 the request ends the tracking with pop_resource_tracks ()
  *
@@ -995,17 +1031,11 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	    }
 	}
     }
-  if (net_Requests[request].action_attribute & CHECK_AUTHORIZATION)
+  if (net_server_request_is_refused (thread_p, request))
     {
-      if (!logtb_am_i_dba_client (thread_p))
-	{
-	  er_log_debug (ARG_FILE_LINE, "net_server_request(): CHECK_AUTHORIZATION error" " request %s\n",
-			get_net_request_name (request));
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "");
-	  return_error_to_client (thread_p, rid);
-	  css_send_abort_to_client (conn, rid);
-	  goto end;
-	}
+      return_error_to_client (thread_p, rid);
+      css_send_abort_to_client (conn, rid);
+      goto end;
     }
   if (net_Requests[request].action_attribute & IN_TRANSACTION)
     {

@@ -221,6 +221,9 @@ bridge_request_end_heap_footprint (THREAD_ENTRY * thread_p)
 }
 #endif
 static thread_local void *fold_request_slot_pool = NULL;
+/* the request enter_server last entered when the request table marks it for a DBA client, until its stub asks
+ * RETURN_IF_AUTHORIZATION_REFUSED: exit_server finds a stub that did not ask */
+static thread_local int fold_unasked_request = -1;
 #endif
 
 static THREAD_ENTRY *
@@ -246,6 +249,7 @@ enter_server (int request)
       lock_nested_request_begin (thread_p);
     }
   net_server_request_begin (thread_p, request);
+  fold_unasked_request = net_server_request_needs_dba (request) ? request : -1;
 
   if (fold_exec_token_depth > 0)
     {
@@ -320,6 +324,10 @@ exit_server (const THREAD_ENTRY & thread_ref, bool aborted)
 #if defined (SERVER_MODE)
   THREAD_ENTRY *thread_p = const_cast < THREAD_ENTRY * >(&thread_ref);
   const bool outermost = fold_request_depth == 1;
+
+  /* the stub of a request for a DBA client runs RETURN_IF_AUTHORIZATION_REFUSED before its work */
+  assert (fold_unasked_request < 0);
+  fold_unasked_request = -1;
 
   /* the end of a request off the wire, in the order of net_server_request and css_internal_request_handler; a
    * callback's request ends inside the one that raised it, whose pages and private memory stay */
@@ -397,8 +405,24 @@ modification_is_refused (THREAD_ENTRY * thread_p)
 	} \
     } \
   while (0)
+
+/* the check net_server_request makes before a request marked CHECK_AUTHORIZATION, for the request enter_server
+ * entered: a client that is not DBA gets ER_AU_DBA_ONLY */
+#define RETURN_IF_AUTHORIZATION_REFUSED(thread_p, ret) \
+  do \
+    { \
+      const int request_ = fold_unasked_request; \
+      fold_unasked_request = -1; \
+      if (request_ >= 0 && net_server_request_is_refused ((thread_p), request_)) \
+	{ \
+	  exit_server (*(thread_p)); \
+	  return ret; \
+	} \
+    } \
+  while (0)
 #else
 #define RETURN_IF_MODIFICATION_REFUSED(thread_p, ret)
+#define RETURN_IF_AUTHORIZATION_REFUSED(thread_p, ret)
 #endif
 #endif /* !CS_MODE */
 
@@ -2247,6 +2271,8 @@ heap_reclaim_addresses (const HFID * hfid)
   int success = ER_FAILED;
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_HEAP_RECLAIM_ADDRESSES);
+
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
   RETURN_IF_MODIFICATION_REFUSED (thread_p, ER_FAILED);
 
   success = xheap_reclaim_addresses (thread_p, hfid);
@@ -4590,6 +4616,8 @@ boot_backup (const char *backup_path, FILEIO_BACKUP_LEVEL backup_level, bool del
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_BO_BACKUP);
 
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
+
   success = xboot_backup (thread_p, backup_path, backup_level, delete_unneeded_logarchives, backup_verbose_file,
 			  num_threads, zip_method, zip_level, skip_activelog, sleep_msecs, separate_keys);
 
@@ -4657,6 +4685,8 @@ boot_add_volume_extension (DBDEF_VOL_EXT_INFO * ext_info)
   VOLID volid;
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_BO_ADD_VOLEXT);
+
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, NULL_VOLID);
 
   volid = xboot_add_volume_extension (thread_p, ext_info);
 
@@ -4728,6 +4758,8 @@ boot_check_db_consistency (int check_flag, OID * oids, int num_oids, BTID * inde
   int success = ER_FAILED;
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_BO_CHECK_DBCONSISTENCY);
+
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
 
   success = xboot_check_db_consistency (thread_p, check_flag, oids, num_oids, index_btid);
 
@@ -6342,6 +6374,7 @@ boot_change_ha_mode (HA_SERVER_STATE state, bool force, int timeout)
 #elif defined(SERVER_MODE)
   HA_SERVER_STATE cur_state;
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_BO_CHANGE_HA_MODE);
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, HA_SERVER_STATE_NA);
 
   /* sboot_change_ha_mode's work; its error reply is the NA state a failed request gave the client */
   if (state > HA_SERVER_STATE_IDLE && state < HA_SERVER_STATE_DEAD)
@@ -6406,6 +6439,8 @@ boot_notify_ha_log_applier_state (HA_LOG_APPLIER_STATE state)
   int status = ER_FAILED;
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_BO_NOTIFY_HA_LOG_APPLIER_STATE);
+
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
 
   if (state >= HA_LOG_APPLIER_STATE_UNREGISTERED && state <= HA_LOG_APPLIER_STATE_ERROR)
     {
@@ -9508,6 +9543,7 @@ perfmon_server_start_stats (void)
   return (status);
 #else /* CS_MODE */
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_MNT_SERVER_START_STATS);
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
 
   perfmon_start_watch (thread_p);
 
@@ -9545,6 +9581,8 @@ perfmon_server_stop_stats (void)
 #else /* CS_MODE */
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_MNT_SERVER_STOP_STATS);
+
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
 
   perfmon_stop_watch (thread_p);
 
@@ -9599,6 +9637,8 @@ perfmon_server_copy_stats (UINT64 * to_stats)
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_MNT_SERVER_COPY_STATS);
 
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
+
   xperfmon_server_copy_stats (thread_p, to_stats, true);
 
   exit_server (*thread_p);
@@ -9648,6 +9688,8 @@ perfmon_server_copy_global_stats (UINT64 * to_stats)
 #else /* CS_MODE */
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_MNT_SERVER_COPY_GLOBAL_STATS);
+
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
 
   xperfmon_server_copy_global_stats (to_stats);
 
@@ -9764,6 +9806,7 @@ thread_kill_tran_index (int kill_tran_index, char *kill_user, char *kill_host, i
 #elif defined(SERVER_MODE)
   int success;
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_CSS_KILL_TRANSACTION);
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
 
   success = (xlogtb_kill_tran_index (thread_p, kill_tran_index, kill_user, kill_host, kill_pid) == NO_ERROR
 	     ? NO_ERROR : ER_FAILED);
@@ -11213,6 +11256,8 @@ boot_compact_classes (OID ** class_oids, int num_classes, int space_to_process, 
     }
 
   thread_p = enter_server (NET_SERVER_BO_COMPACT_DB);
+
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
   if (!modification_is_refused (thread_p))
     {
       success = xboot_compact_db (thread_p, oids, num_classes, space_to_process, instance_lock_timeout,
@@ -11279,6 +11324,8 @@ boot_heap_compact (OID * class_oid)
     }
 
   thread_p = enter_server (NET_SERVER_BO_HEAP_COMPACT);
+
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, ER_FAILED);
   if (!modification_is_refused (thread_p))
     {
       success = xboot_heap_compact (thread_p, class_oid);
