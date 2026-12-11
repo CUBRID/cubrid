@@ -31,14 +31,25 @@
  *      process after the second drop postpone appended its notification (the log is flushed up to it).
  *   2. A second child boots: restart recovery reruns the remaining drop postpones, vacuum rebuilds the lost
  *      blocks, and vacuum must reclaim every chain the UPDATE dropped and none it wrote or reused.
+ *
+ * OosServerVacuumCrashRecovery: vacuum removes a deleted row with OOS values in a sysop whose commit runs the OOS
+ * reclaim as a postpone, and releases the row's heap pages once LOG_SYSOP_START_POSTPONE is appended, before the
+ * reclaim runs (CBRD-28022). Another transaction may then reuse the row's slot.
+ *   1. A child deletes such a row of a heap that reuses slots, holds vacuum's reclaim, inserts a row into the freed
+ *      slot, commits, and stops while the vacuum sysop is still unfinished.
+ *   2. A second child boots: restart recovery must finish the reclaim, and must not write the removed row back over
+ *      the committed row.
  */
 
 #include "test_oos_server_common.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <thread>
 
+#include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -408,11 +419,250 @@ namespace
     std::_Exit (0);
   }
 
+  /* OosServerVacuumCrashRecovery */
+
+  const int EXIT_CRASHED_IN_RECLAIM = 44;
+  const int EXIT_RECLAIM_NOT_REACHED = 13;
+  const int EXIT_SLOT_NOT_REUSED = 14;
+  const int EXIT_REUSED_ROW_LOST = 24;
+  const int EXIT_RECLAIM_LEFT_CHAIN = 25;
+  const int REUSED_ROW_DATA_SIZE = 64;
+  const char REUSED_ROW_MARK = 'R';
+
+  struct reuse_layout
+  {
+    HFID hfid;
+    HFID filler_hfid;
+    OID class_oid;
+    OID removed_oid;
+    OID oos_oids[2];
+  };
+
+  std::mutex reclaim_mutex;
+  std::condition_variable reclaim_cv;
+  bool reclaim_reached = false;
+
+  /* Holds the vacuum worker in the reclaim postpone until the process stops. */
+  void
+  hold_reclaim_until_exit (THREAD_ENTRY *worker_thread_p)
+  {
+    if (!vacuum_is_thread_vacuum_worker (worker_thread_p))
+      {
+	return;
+      }
+    std::unique_lock<std::mutex> lock (reclaim_mutex);
+    reclaim_reached = true;
+    reclaim_cv.notify_all ();
+    reclaim_cv.wait (lock, [] { return false; });
+  }
+
+  bool
+  wait_for_reclaim_reached (int timeout_sec)
+  {
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (timeout_sec);
+    while (std::chrono::steady_clock::now () < deadline)
+      {
+	{
+	  std::lock_guard<std::mutex> lock (reclaim_mutex);
+	  if (reclaim_reached)
+	    {
+	      return true;
+	    }
+	}
+	(void) vacuum_wakeup_master_daemon ();
+	std::this_thread::sleep_for (std::chrono::milliseconds (100));
+      }
+    return false;
+  }
+
+  /* Vacuum takes a block only once the log moved two blocks past it. */
+  bool
+  close_log_block (HFID &filler_hfid, const OID &class_oid, VACUUM_LOG_BLOCKID blockid)
+  {
+    HEAP_SCANCACHE scan_cache;
+    start_scan_cache (scan_cache, filler_hfid, class_oid);
+    bool ok = true;
+    while (ok && vacuum_get_log_blockid (log_Gl.prior_info.prior_lsa.load ().pageid) <= blockid + 1)
+      {
+	RECDES filler {};
+	ok = build_plain_heap_recdes (4096, filler) == NO_ERROR;
+	if (ok)
+	  {
+	    HEAP_OPERATION_CONTEXT ctx;
+	    heap_create_insert_context (&ctx, &filler_hfid, (OID *) &class_oid, &filler, &scan_cache);
+	    ok = heap_insert_logical (thread_p, &ctx, NULL) == NO_ERROR;
+	    recdes_free_data_area (&filler);
+	  }
+      }
+    (void) heap_scancache_end (thread_p, &scan_cache);
+    return ok && commit_current_tran ();
+  }
+
+  /* Step 1: delete the row, hold vacuum's reclaim, reuse the freed slot, commit, and stop. */
+  void
+  crash_after_reusing_vacuumed_slot (int layout_fd)
+  {
+    reuse_layout layout {};
+    if (boot_server () != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+    VFID oos_vfid = VFID_INITIALIZER;
+    if (xlocator_find_class_oid (thread_p, "db_user", &layout.class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST
+	|| xheap_create (thread_p, &layout.hfid, &layout.class_oid, true) != NO_ERROR
+	|| xheap_create (thread_p, &layout.filler_hfid, &layout.class_oid, false) != NO_ERROR
+	|| !heap_oos_find_vfid (thread_p, &layout.hfid, &oos_vfid, true) || !commit_current_tran ())
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    /* the row lives on the heap header page */
+    HEAP_SCANCACHE scan_cache;
+    start_scan_cache (scan_cache, layout.hfid, layout.class_oid);
+    RECDES heap_rec {};
+    if (insert_oos_value (oos_vfid, 'a', layout.oos_oids[0]) != NO_ERROR
+	|| insert_oos_value (oos_vfid, 'b', layout.oos_oids[1]) != NO_ERROR
+	|| build_heap_recdes_with_oos (layout.class_oid, layout.oos_oids[0], layout.oos_oids[1], VALUE_SIZE,
+				       heap_rec) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    HEAP_OPERATION_CONTEXT insert_ctx;
+    heap_create_insert_context (&insert_ctx, &layout.hfid, &layout.class_oid, &heap_rec, &scan_cache);
+    int err = heap_insert_logical (thread_p, &insert_ctx, NULL);
+    layout.removed_oid = insert_ctx.res_oid;
+    recdes_free_data_area (&heap_rec);
+    if (err != NO_ERROR || !commit_current_tran () || layout.removed_oid.pageid != layout.hfid.hpgid)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    oos_test_set_reclaim_postpone_hook (hold_reclaim_until_exit);
+    HEAP_OPERATION_CONTEXT delete_ctx;
+    heap_create_delete_context (&delete_ctx, &layout.hfid, &layout.removed_oid, &layout.class_oid, &scan_cache);
+    if (heap_delete_logical (thread_p, &delete_ctx) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    const VACUUM_LOG_BLOCKID delete_block = vacuum_get_log_blockid (log_Gl.prior_info.prior_lsa.load ().pageid);
+    if (!commit_current_tran () || !close_log_block (layout.filler_hfid, layout.class_oid, delete_block))
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    if (!wait_for_reclaim_reached (40))
+      {
+	std::_Exit (EXIT_RECLAIM_NOT_REACHED);
+      }
+
+    /* Vacuum released the header page at LOG_SYSOP_START_POSTPONE: insert into it, which reuses the freed slot. */
+    RECDES reused_rec {};
+    if (build_plain_heap_recdes (REUSED_ROW_DATA_SIZE, reused_rec) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    std::memset (reused_rec.data + HEAP_HDR_SIZE, REUSED_ROW_MARK, REUSED_ROW_DATA_SIZE);
+    const VPID header_vpid = { layout.hfid.hpgid, layout.hfid.vfid.volid };
+    PGBUF_WATCHER header_watcher;
+    PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &layout.hfid);
+    if (pgbuf_ordered_fix (thread_p, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    HEAP_OPERATION_CONTEXT reuse_ctx;
+    heap_create_insert_context (&reuse_ctx, &layout.hfid, &layout.class_oid, &reused_rec, &scan_cache);
+    err = heap_insert_logical (thread_p, &reuse_ctx, &header_watcher);
+    if (header_watcher.pgptr != NULL)
+      {
+	pgbuf_ordered_unfix (thread_p, &header_watcher);
+      }
+    recdes_free_data_area (&reused_rec);
+    (void) heap_scancache_end (thread_p, &scan_cache);
+    if (err != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    if (!OID_EQ (&reuse_ctx.res_oid, &layout.removed_oid))
+      {
+	std::_Exit (EXIT_SLOT_NOT_REUSED);
+      }
+    /* the commit flushes the log through its commit record, which follows vacuum's LOG_SYSOP_START_POSTPONE */
+    if (!commit_current_tran ())
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    if (write (layout_fd, &layout, sizeof (layout)) != (ssize_t) sizeof (layout))
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    std::_Exit (EXIT_CRASHED_IN_RECLAIM);
+  }
+
+  /* Step 2: restart, then check the row in the reused slot and the chain of the removed row. */
+  void
+  recover_reused_slot (const reuse_layout &layout_in)
+  {
+    reuse_layout layout = layout_in;
+    if (boot_server () != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+
+    bool row_kept = false;
+    const VPID header_vpid = { layout.hfid.hpgid, layout.hfid.vfid.volid };
+    PAGE_PTR header_page = pgbuf_fix (thread_p, &header_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+    if (header_page != NULL)
+      {
+	RECDES peeked {};
+	if (spage_get_record (thread_p, header_page, layout.removed_oid.slotid, &peeked, PEEK) == S_SUCCESS
+	    && peeked.type == REC_HOME && peeked.length >= REUSED_ROW_DATA_SIZE)
+	  {
+	    row_kept = true;
+	    for (int i = 1; i <= REUSED_ROW_DATA_SIZE; i++)
+	      {
+		row_kept = row_kept && peeked.data[peeked.length - i] == REUSED_ROW_MARK;
+	      }
+	  }
+	pgbuf_unfix_and_init (thread_p, header_page);
+      }
+    er_clear ();
+    if (!row_kept)
+      {
+	std::_Exit (EXIT_REUSED_ROW_LOST);
+      }
+    if (!oos_unreadable (layout.oos_oids[0]) || !oos_unreadable (layout.oos_oids[1]))
+      {
+	std::_Exit (EXIT_RECLAIM_LEFT_CHAIN);
+      }
+
+    (void) xheap_destroy (thread_p, &layout.hfid, &layout.class_oid);
+    (void) xheap_destroy (thread_p, &layout.filler_hfid, &layout.class_oid);
+    shutdown_server ();
+    std::_Exit (0);
+  }
+
+  /* Waits for the child at most 50 seconds, so that a hung child fails the case within the ctest timeout. */
   int
   wait_child (pid_t pid)
   {
     int status = -1;
-    if (pid < 0 || waitpid (pid, &status, 0) != pid)
+    if (pid < 0)
+      {
+	return -1;
+      }
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (50);
+    pid_t waited = 0;
+    while ((waited = waitpid (pid, &status, WNOHANG)) == 0 && std::chrono::steady_clock::now () < deadline)
+      {
+	std::this_thread::sleep_for (std::chrono::milliseconds (100));
+      }
+    if (waited == 0)
+      {
+	(void) kill (pid, SIGKILL);
+	(void) waitpid (pid, &status, 0);
+	return -2;
+      }
+    if (waited != pid)
       {
 	return -1;
       }
@@ -457,6 +707,41 @@ TEST (OosServerCrashRecovery, CrashInUpdateCommitPostponesThenRestartReclaimsOnl
 			   << EXIT_OLD_CHAIN_LEFT << ": a dropped chain was not reclaimed; " << EXIT_NEW_CHAIN_LOST
 			   << ": a chain the UPDATE wrote was lost; " << EXIT_REUSED_CHAIN_LOST
 			   << ": a chain the UPDATE reused was lost; 134: abort (assert)";
+}
+
+TEST (OosServerVacuumCrashRecovery, CrashAfterAnInsertReusedTheSlotDuringTheReclaimKeepsTheRowAndEndsTheReclaim)
+{
+  int fds[2];
+  ASSERT_EQ (pipe (fds), 0);
+
+  fflush (NULL);
+  pid_t pid = fork ();
+  if (pid == 0)
+    {
+      close (fds[0]);
+      crash_after_reusing_vacuumed_slot (fds[1]);
+    }
+  close (fds[1]);
+  const int crashed = wait_child (pid);
+  reuse_layout layout {};
+  const ssize_t got = read (fds[0], &layout, sizeof (layout));
+  close (fds[0]);
+  ASSERT_EQ (crashed, EXIT_CRASHED_IN_RECLAIM)
+      << "the child did not stop after reusing the slot (" << EXIT_BOOT_FAILED << ": boot; " << EXIT_SETUP_FAILED
+      << ": setup; " << EXIT_RECLAIM_NOT_REACHED << ": vacuum never reached the reclaim; " << EXIT_SLOT_NOT_REUSED
+      << ": the INSERT did not take the freed slot)";
+  ASSERT_EQ (got, (ssize_t) sizeof (layout));
+
+  fflush (NULL);
+  pid = fork ();
+  if (pid == 0)
+    {
+      recover_reused_slot (layout);
+    }
+  const int recovered = wait_child (pid);
+  EXPECT_EQ (recovered, 0) << "restart: " << EXIT_BOOT_FAILED << ": boot (recovery) failed; " << EXIT_REUSED_ROW_LOST
+			   << ": the committed row in the reused slot was lost; " << EXIT_RECLAIM_LEFT_CHAIN
+			   << ": the reclaim of the removed row's chains did not finish; 134: abort (assert); -2: hung, killed";
 }
 
 int

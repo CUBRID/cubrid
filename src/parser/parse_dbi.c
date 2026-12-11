@@ -299,6 +299,32 @@ pt_add_type_to_set (PARSER_CONTEXT * parser, const PT_NODE * typs, PT_NODE ** se
 
 		      found = true;
 		    }
+		  else if (typ == PT_TYPE_VARCHAR || typ == PT_TYPE_VARBIT)
+		    {
+		      /* one entry stands for every element of the type: keep the longest length, a length that is not
+		       * fixed (TP_FLOATING_PRECISION_VALUE) the longest. The set's element domain is made from it
+		       * (pt_coerce_range_expr_arguments ()), and the length of the first element fails to coerce a longer
+		       * one (CBRD-28566). An element with no data_type (SESSIONTIMEZONE (), a LIKE bound of a column, ...)
+		       * has no length, and the entry made from one has precision 0: both are not fixed, as precision 0 is
+		       * to the domain layer, or the next element's length narrows them */
+		      int typs_prec;
+
+		      typs_prec = (typs->data_type != NULL) ? typs->data_type->info.data_type.precision : 0;
+		      if (typs_prec == 0)
+			{
+			  typs_prec = TP_FLOATING_PRECISION_VALUE;
+			}
+		      if (s->info.data_type.precision == 0)
+			{
+			  s->info.data_type.precision = TP_FLOATING_PRECISION_VALUE;
+			}
+		      if (s->info.data_type.precision != TP_FLOATING_PRECISION_VALUE
+			  && (typs_prec == TP_FLOATING_PRECISION_VALUE || s->info.data_type.precision < typs_prec))
+			{
+			  s->info.data_type.precision = typs_prec;
+			}
+		      found = true;
+		    }
 		  else if (typ == PT_TYPE_NUMERIC)
 		    {
 		      if (s->info.data_type.precision < typs->data_type->info.data_type.precision
