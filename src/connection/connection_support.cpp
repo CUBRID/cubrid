@@ -3096,6 +3096,12 @@ css_send_req_with_large_buffer (CSS_CONN_ENTRY *conn, int request, unsigned shor
    return working_task_count > 0;
  }
 
+ size_t
+ css_conn_entry::get_working_task_count () const
+ {
+   return working_task_count.load ();
+ }
+
  void
  css_conn_entry::init_working_task ()
  {

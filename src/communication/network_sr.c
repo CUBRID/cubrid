@@ -774,6 +774,10 @@ net_server_init (void)
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = spl_call;
 
+  /* no IN_TRANSACTION: the helper connection waits here in no transaction of its own */
+  req_p = &net_Requests[NET_SERVER_PL_SERVE_CALLBACK];
+  req_p->processing_function = spl_serve_callback;
+
   req_p = &net_Requests[NET_SERVER_SUPPLEMENT_STMT];
   req_p->processing_function = slog_supplement_statement;
 
