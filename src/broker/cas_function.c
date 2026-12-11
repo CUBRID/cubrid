@@ -250,6 +250,7 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
   int effective_size;
   int replace_rule_idx = -1;
   int replace_failed_err = 0;
+  bool replace_failed_kept = false;	/* the failed rule stays enabled (a TRANSIENT error) */
   char *log_sql;		/* writable alias of effective_sql for the compile-end log */
   char *app_sql = NULL;		/* copy of the client's text, handed over to a replaced handle */
 
@@ -371,7 +372,7 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
    * depends on the error (below). */
   if (replace_rule_idx >= 0 && srv_h_id < 0)
     {
-      char msg[QR_RELPATH_LEN + 128];
+      char msg[QR_RELPATH_LEN + 256];
       char qr_reason[128];
 
       /* distinguish a BIND_MAP/marker validation failure (ux_prepare sets
@@ -387,21 +388,34 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
       FREE_MEM (app_sql);	/* back to the original query: nothing to demote to */
 
+      /* a marker/BIND_MAP validation failure is a defect in the rule itself, so it disables
+       * the rule whatever its tier: qr_exec_error_tier maps every CAS layer code (including
+       * CAS_ER_NUM_BIND) to TRANSIENT, which is right for execute but not here.  the other
+       * TRANSIENT causes -- server down, deadlock, interrupt, out of memory, handle pool
+       * exhausted -- keep the rule enabled for sibling CAS processes and later requests;
+       * this request still falls back, and the notice says which of the two happened. */
+      replace_failed_kept = (err_info.err_number != CAS_ER_NUM_BIND
+			     && qr_exec_error_tier (err_info.err_number) == QR_ERR_TRANSIENT);
+
       replace_failed_err = err_info.err_number;	/* logged after the statement is masked */
 #if !defined(NDEBUG)
       _er_log_debug (ARG_FILE_LINE, "query replace [debug] prepare rejected: %s reason=%s (err:%d)\n",
 		     qr_get_rulepath (replace_rule_idx), qr_reason, err_info.err_number);
 #endif
-      snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=%s", qr_get_rulepath (replace_rule_idx),
-		qr_reason);
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, msg);
+      if (replace_failed_kept)
+	{
+	  snprintf (msg, sizeof (msg),
+		    "query replace rule kept: %s reason=%s (fell back to the original for this request)",
+		    qr_get_rulepath (replace_rule_idx), qr_reason);
+	}
+      else
+	{
+	  snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=%s", qr_get_rulepath (replace_rule_idx),
+		    qr_reason);
+	}
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, msg);
 
-      /* a marker/BIND_MAP validation failure is a defect in the rule itself, so it disables
-       * the rule whatever its tier: qr_exec_error_tier maps every CAS layer code (including
-       * CAS_ER_NUM_BIND) to TRANSIENT, which is right for execute but not here.  the other
-       * TRANSIENT causes -- server down, deadlock, interrupt, out of memory, handle pool
-       * exhausted -- keep the rule enabled for sibling CAS processes and later requests. */
-      if (err_info.err_number == CAS_ER_NUM_BIND || qr_exec_error_tier (err_info.err_number) != QR_ERR_TRANSIENT)
+      if (!replace_failed_kept)
 	{
 	  qr_set_disabled (replace_rule_idx);
 	}
@@ -422,6 +436,11 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	{
 	  errors_in_transaction--;
 	}
+
+      /* the original query is a new statement: a lock timeout or an interrupt of the replacement prepare
+       * must not fail it (see er_stmt_fail_next).  a deadlock victim or a server down stays marked, so the
+       * original fails with that error, and the client learns that the transaction was rolled back. */
+      er_stmt_fail_next ();
 
       srv_h_id =
 	ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (), -1);
@@ -471,8 +490,8 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
   if (replace_failed_err != 0)
     {
-      cas_log_write (query_seq_num_current_value (), false,
-		     "[REPLACE-FAILED] prepare err:%d, disabled, fallback to orig", replace_failed_err);
+      cas_log_write (query_seq_num_current_value (), false, "[REPLACE-FAILED] prepare err:%d, %s, fallback to orig",
+		     replace_failed_err, replace_failed_kept ? "kept" : "disabled");
     }
 
   cas_log_write (query_seq_num_current_value (), false, "prepare srv_h_id %s%d%s%s", (srv_h_id < 0) ? "error:" : "",
@@ -837,7 +856,7 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 #endif
 	      snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=execution failed (err:%d)",
 			qr_get_rulepath (srv_handle->replace_rule_idx), err_number_execute);
-	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, msg);
+	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, msg);
 
 	      qr_set_disabled (srv_handle->replace_rule_idx);
 	      as_info->num_query_replace_fallback++;

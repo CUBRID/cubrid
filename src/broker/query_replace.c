@@ -753,6 +753,30 @@ qr_has_rule_suffix (const char *name)
   return (n > s && strcmp (name + n - s, QR_RULE_SUFFIX) == 0);
 }
 
+/* true if a rule directory or file name may be loaded: it does not start with '.' (hidden by
+ * convention, e.g. editor backups) and has no white space or control character, which would
+ * break the space-separated qr status listing or the one-line rule log.  qr add / qr reload
+ * apply the same test as the startup scan, so that a rule loaded at runtime is not dropped by
+ * the next restart.  bytes of 0x80 and above (UTF-8 names) are allowed. */
+static bool
+qr_rule_name_ok (const char *name)
+{
+  const unsigned char *c;
+
+  if (name[0] == '.')
+    {
+      return false;
+    }
+  for (c = (const unsigned char *) name; *c != '\0'; c++)
+    {
+      if (*c < 0x20 || *c == 0x7f || isspace (*c))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
 /* NOTE: the authoritative marker count for a prepare comes from CUBRID's
  * get_num_markers() (cas_common_execute.c) at CAS prepare time.  the broker stores query
  * strings + BIND_MAP and counts markers from its load-time parse only to validate a rule
@@ -1249,17 +1273,44 @@ qr_rule_log_path (const T_BROKER_INFO * br_info_p, char *buf, size_t bufsz)
 }
 
 /*
+ * copy src into dst (dstsz bytes, always terminated), replacing every control character with
+ * sub.  a rule log entry is one line, and its fields are separated by spaces, so neither a
+ * parser message with a newline nor a skipped file name with a tab may reach the file as is.
+ */
+static void
+qr_rule_log_clean (char *dst, size_t dstsz, const char *src, char sub)
+{
+  size_t i;
+
+  for (i = 0; i + 1 < dstsz && src[i] != '\0'; i++)
+    {
+      unsigned char c = (unsigned char) src[i];
+
+      dst[i] = (c < 0x20 || c == 0x7f) ? sub : src[i];
+    }
+  dst[i] = '\0';
+}
+
+/*
  * append (or truncate) a diagnostic line to the per-broker rule error log
  * <err_log_dir>/<broker_name>_qr_rule.err.  used by the build (qr_shm_create)
  * and by the runtime admin path (qr_admin_*) to record why a rule was skipped.
  * do_truncate == true opens with "w" (the first write of a build), otherwise appends.
  * the file is created lazily on the first error only, so a clean load leaves no
  * file behind.
+ *
+ * one line is "<YYYY-MM-DD HH:MM:SS> <ERROR|WARNING> <rulepath>: <reason>".  the level sits in
+ * a fixed field before the path, so qr status counts the two apart whatever the path or the
+ * reason holds (a skipped name may contain ": warning: ").  control characters are replaced,
+ * with '?' in the path (so the path stays one field) and with a space in the reason.
  */
 void
-qr_rule_log_write (const T_BROKER_INFO * br_info_p, bool do_truncate, const char *rulepath, const char *reason)
+qr_rule_log_write (const T_BROKER_INFO * br_info_p, bool do_truncate, bool is_warning, const char *rulepath,
+		   const char *reason)
 {
   char path[BROKER_PATH_MAX];
+  char clean_path[BROKER_PATH_MAX];
+  char clean_reason[BROKER_PATH_MAX + 512];
   FILE *fp;
   time_t now;
   struct tm tm;
@@ -1279,11 +1330,13 @@ qr_rule_log_write (const T_BROKER_INFO * br_info_p, bool do_truncate, const char
   now = time (NULL);
   if (localtime_r (&now, &tm) == NULL || strftime (ts, sizeof (ts), "%Y-%m-%d %H:%M:%S", &tm) == 0)
     {
-      ts[0] = '\0';
+      /* keep the field count: the level is found as the third field */
+      snprintf (ts, sizeof (ts), "0000-00-00 00:00:00");
     }
 
-  fprintf (fp, "%s %s: %s\n", ts, (rulepath != NULL) ? rulepath : "unknown rule",
-	   (reason != NULL) ? reason : "unknown reason");
+  qr_rule_log_clean (clean_path, sizeof (clean_path), (rulepath != NULL) ? rulepath : "unknown rule", '?');
+  qr_rule_log_clean (clean_reason, sizeof (clean_reason), (reason != NULL) ? reason : "unknown reason", ' ');
+  fprintf (fp, "%s %s %s: %s\n", ts, is_warning ? "WARNING" : "ERROR", clean_path, clean_reason);
 
   fclose (fp);
 }
@@ -1451,7 +1504,10 @@ qr_admin_dump_info (FILE * fp, const T_BROKER_INFO * br_info_p)
 
 	    if (!split)
 	      {
-		if (strstr (lbuf, ": warning: ") != NULL)
+		char level[16];
+
+		/* "<date> <time> <level> ..."; see qr_rule_log_write */
+		if (sscanf (lbuf, "%*s %*s %15s", level) == 1 && strcmp (level, "WARNING") == 0)
 		  {
 		    warns++;
 		  }
@@ -1519,27 +1575,38 @@ qr_admin_dump_info (FILE * fp, const T_BROKER_INFO * br_info_p)
 #endif
 }
 
-/* statement-type kind used by the build-time replace policy.
- * the INSERT "replace" modifier is folded in so INSERT and REPLACE are distinct. */
+/* statement-type kind used by the build-time replace policy.  the forms of INSERT that change
+ * existing rows (REPLACE deletes and inserts, ON DUPLICATE KEY UPDATE updates) are kinds of
+ * their own, and so is each clause composition of MERGE, so that a rule cannot turn a query
+ * that only adds rows into one that overwrites or deletes them. */
 typedef enum
 {
   QR_K_OTHER = 0,		/* DDL / DCL / CALL / method / unsupported */
   QR_K_SELECT,			/* SELECT and set queries (UNION/DIFFERENCE/INTERSECTION) */
   QR_K_INSERT,
+  QR_K_INSERT_ODKU,		/* INSERT ... ON DUPLICATE KEY UPDATE */
   QR_K_REPLACE,
   QR_K_UPDATE,
   QR_K_DELETE,
-  QR_K_MERGE
+  QR_K_MERGE			/* refined by QR_MERGE_* */
 } QR_STMT_KIND;
+
+/* the clauses of a MERGE, part of its kind.  DELETE only comes inside WHEN MATCHED UPDATE. */
+#define QR_MERGE_UPDATE  0x1
+#define QR_MERGE_DELETE  0x2
+#define QR_MERGE_INSERT  0x4
 
 /*
  * qr_node_kind () - classify a parsed statement into a replace-policy kind.
  *   return: QR_STMT_KIND
  *   stmt(in): first parsed statement node, or NULL
+ *   merge_clauses(out): QR_MERGE_* of a MERGE, 0 for any other kind
  */
 static QR_STMT_KIND
-qr_node_kind (PT_NODE * stmt)
+qr_node_kind (PT_NODE * stmt, int *merge_clauses)
 {
+  *merge_clauses = 0;
+
   if (stmt == NULL)
     {
       return QR_K_OTHER;
@@ -1554,16 +1621,92 @@ qr_node_kind (PT_NODE * stmt)
       /* set queries are read-only: same category as SELECT */
       return QR_K_SELECT;
     case PT_INSERT:
-      return stmt->info.insert.do_replace ? QR_K_REPLACE : QR_K_INSERT;
+      if (stmt->info.insert.do_replace)
+	{
+	  return QR_K_REPLACE;
+	}
+      return (stmt->info.insert.odku_assignments != NULL) ? QR_K_INSERT_ODKU : QR_K_INSERT;
     case PT_UPDATE:
       return QR_K_UPDATE;
     case PT_DELETE:
       return QR_K_DELETE;
     case PT_MERGE:
+      if (stmt->info.merge.update.assignment != NULL)
+	{
+	  *merge_clauses |= QR_MERGE_UPDATE;
+	}
+      if (stmt->info.merge.update.has_delete)
+	{
+	  *merge_clauses |= QR_MERGE_DELETE;
+	}
+      if (stmt->info.merge.insert.value_clauses != NULL)
+	{
+	  *merge_clauses |= QR_MERGE_INSERT;
+	}
       return QR_K_MERGE;
     default:
       /* DDL / DCL (GRANT/REVOKE) / CALL / method / everything else */
       return QR_K_OTHER;
+    }
+}
+
+/* parser_walk_tree pre-callback: stops at the first expression that changes data although it
+ * may stand in a SELECT -- INCR/DECR (also WITH INCREMENT FOR) and a serial NEXT_VALUE, which
+ * every spelling (s.NEXT_VALUE, s.NEXTVAL, SERIAL_NEXT_VALUE ()) parses into.  arg is a bool. */
+static PT_NODE *
+qr_find_data_change (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (node->node_type == PT_EXPR)
+    {
+      switch (node->info.expr.op)
+	{
+	case PT_INCR:
+	case PT_DECR:
+	case PT_NEXT_VALUE:
+	  *(bool *) arg = true;
+	  *continue_walk = PT_STOP_WALK;
+	  break;
+	default:
+	  break;
+	}
+    }
+
+  return node;
+}
+
+/* the name of a kind in the kind mismatch reason, e.g. "MERGE [UPDATE+DELETE, INSERT]". */
+static const char *
+qr_kind_label (QR_STMT_KIND kind, int merge_clauses, char *buf, int bufsz)
+{
+  switch (kind)
+    {
+    case QR_K_SELECT:
+      return "SELECT";
+    case QR_K_INSERT:
+      return "INSERT";
+    case QR_K_INSERT_ODKU:
+      return "INSERT ... ON DUPLICATE KEY UPDATE";
+    case QR_K_REPLACE:
+      return "REPLACE";
+    case QR_K_UPDATE:
+      return "UPDATE";
+    case QR_K_DELETE:
+      return "DELETE";
+    case QR_K_MERGE:
+      {
+	const char *update_part = "";
+
+	if (merge_clauses & QR_MERGE_UPDATE)
+	  {
+	    update_part = (merge_clauses & QR_MERGE_DELETE) ? "UPDATE+DELETE" : "UPDATE";
+	  }
+	snprintf (buf, bufsz, "MERGE [%s%s%s]", update_part,
+		  (update_part[0] != '\0' && (merge_clauses & QR_MERGE_INSERT)) ? ", " : "",
+		  (merge_clauses & QR_MERGE_INSERT) ? "INSERT" : "");
+	return buf;
+      }
+    default:
+      return "OTHER";
     }
 }
 
@@ -1586,8 +1729,52 @@ qr_parse_error_detail (PARSER_CONTEXT * parser, char *buf, int bufsz)
   (void) pt_get_next_error (errs, &stmt_no, &line_no, &col_no, &msg);
   if (msg != NULL && msg[0] != '\0')
     {
+      char *c;
+      int len;
+
       snprintf (buf, bufsz, ": %s", msg);
+
+      /* a parser message may span lines; the reason goes to one rule log line and to the
+       * one-line qr add / qr reload output */
+      for (c = buf; *c != '\0'; c++)
+	{
+	  if (*c == '\n' || *c == '\r' || *c == '\t')
+	    {
+	      *c = ' ';
+	    }
+	}
+      for (len = (int) strlen (buf); len > 0 && buf[len - 1] == ' '; len--)
+	{
+	  buf[len - 1] = '\0';
+	}
     }
+}
+
+/*
+ * qr_check_query_len () - the per-query length cap, shared by the startup build and qr add /
+ *   qr reload so that both report an over-length rule the same way.  ORIG is measured after
+ *   normalization, which is what the slot stores, so its length can differ from the file.
+ *   return: 0 if both queries fit, -1 otherwise (reason filled)
+ */
+static int
+qr_check_query_len (const T_QR_PARSED * p, int max_len, char *reason, int reasonsz)
+{
+  int orig_len = (int) strlen (p->orig_norm);
+  int replace_len = (int) strlen (p->replace_query);
+
+  if (orig_len > max_len)
+    {
+      snprintf (reason, reasonsz, "ORIG query exceeds %d bytes after normalization (%d)", max_len, orig_len);
+      return -1;
+    }
+
+  if (replace_len > max_len)
+    {
+      snprintf (reason, reasonsz, "REPLACE query exceeds %d bytes (%d)", max_len, replace_len);
+      return -1;
+    }
+
+  return 0;
 }
 
 /* locale for the build-time parser.  fixed on purpose: taking it from the environment
@@ -1617,6 +1804,7 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
   PT_NODE **tree;
   PT_NODE *node;
   QR_STMT_KIND rw_kind, or_kind;
+  int rw_merge, or_merge;
   int k_orig = 0, k_replace = 0;
   int rc = -1;
 
@@ -1667,7 +1855,7 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
       snprintf (reason, reasonsz, "DDL replacement is not allowed");
       goto done;
     }
-  rw_kind = qr_node_kind (node);
+  rw_kind = qr_node_kind (node, &rw_merge);
   if (rw_kind == QR_K_OTHER)
     {
       snprintf (reason, reasonsz, "CALL/method/unsupported replacement is not allowed");
@@ -1677,6 +1865,22 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
     {
       snprintf (reason, reasonsz, "non-SELECT replacement disallowed (QUERY_REPLACE_ALLOW_NON_SELECT=OFF)");
       goto done;
+    }
+  if (rw_kind == QR_K_SELECT && allow_non_select == 0)
+    {
+      bool changes_data = false;
+
+      /* a SELECT-only broker promises read-only replacements, so this holds even when ORIG has
+       * the same expression.  a stored function called from the SELECT is not looked into: the
+       * engine refuses DML and INCR inside it at execution time (ER_SP_DML_IN_QUERY), but not
+       * a serial NEXT_VALUE, so such a function can still advance a serial (a known limit). */
+      (void) parser_walk_tree (parser, node, qr_find_data_change, &changes_data, NULL, NULL);
+      if (changes_data)
+	{
+	  snprintf (reason, reasonsz, "data-modifying SELECT replacement disallowed (INCR/DECR or serial NEXT_VALUE;"
+		    " QUERY_REPLACE_ALLOW_NON_SELECT=OFF)");
+	  goto done;
+	}
     }
   /* parser_parse_string alone fills host_var_count with the explicit '?' count: constants
    * stay PT_VALUE and auto-parameterization only happens later, in the prepare path. */
@@ -1707,13 +1911,18 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
       goto done;
     }
   k_orig = parser->host_var_count;
-  or_kind = qr_node_kind (node);
+  or_kind = qr_node_kind (node, &or_merge);
 
-  /* kind preservation: a replace must not change the statement kind (this also
-   * blocks INSERT<->REPLACE since do_replace is folded into the kind). */
-  if (rw_kind != or_kind)
+  /* kind preservation, both ways: a replace must not change the statement kind, including the
+   * INSERT forms and the MERGE clauses folded into it.  narrowing (e.g. ON DUPLICATE KEY UPDATE
+   * to plain INSERT) is refused too, to keep the rule a single "same kind" test. */
+  if (rw_kind != or_kind || rw_merge != or_merge)
     {
-      snprintf (reason, reasonsz, "statement kind mismatch between ORIG and REPLACE");
+      char or_buf[40], rw_buf[40];
+
+      snprintf (reason, reasonsz, "statement kind mismatch between ORIG and REPLACE (ORIG: %s, REPLACE: %s)",
+		qr_kind_label (or_kind, or_merge, or_buf, sizeof (or_buf)),
+		qr_kind_label (rw_kind, rw_merge, rw_buf, sizeof (rw_buf)));
       goto done;
     }
 
@@ -1809,10 +2018,9 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
 	}
       if (n_unused > 0 && warn != NULL)
 	{
-	  /* the "warning: " tag is part of the text: the rule log is otherwise a list of
-	   * skipped rules, and qr status counts the two apart */
-	  snprintf (warn, warnsz,
-		    "warning: BIND_MAP does not use %d ORIG marker(s) (%.100s); those bind values are ignored",
+	  /* no "warning: " tag in the text: the rule log writes the level in its own field, and
+	   * qr add / qr reload print the tag on stdout */
+	  snprintf (warn, warnsz, "BIND_MAP does not use %d ORIG marker(s) (%.100s); those bind values are ignored",
 		    n_unused, list);
 	}
     }
@@ -1859,7 +2067,12 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
  * from the enclosing function.  #undef'd at the end of the function. */
 #define QR_RULE_LOG_WRITE(relpath, reason) \
         do { \
-          qr_rule_log_write (br_info_p, need_truncate, (relpath), (reason)); \
+          qr_rule_log_write (br_info_p, need_truncate, false, (relpath), (reason)); \
+          need_truncate = false; \
+        } while (0)
+#define QR_RULE_LOG_WARN(relpath, reason) \
+        do { \
+          qr_rule_log_write (br_info_p, need_truncate, true, (relpath), (reason)); \
           need_truncate = false; \
         } while (0)
 
@@ -1952,6 +2165,7 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 
       ent = ents[e];
 
+      /* dot entries, "." and ".." among them, are skipped without a word */
       if (ent->d_name[0] == '.')
 	{
 	  continue;
@@ -1963,9 +2177,16 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 	{
 	  continue;
 	}
-      if (stat (subdir, &st) != 0 || !S_ISDIR (st.st_mode) || strchr (ent->d_name, ' ') != NULL)
+      if (stat (subdir, &st) != 0 || !S_ISDIR (st.st_mode))
 	{
 	  continue;		/* ignore non-directory entries */
+	}
+      /* reported as it is for a rule file name: qr add refuses such a directory too */
+      if (!qr_rule_name_ok (ent->d_name))
+	{
+	  QR_RULE_LOG_WRITE (ent->d_name,
+			     "directory name contains white space or a control character; rules under it are ignored");
+	  continue;
 	}
       if (qr_parse_dir_name (ent->d_name, up_user, up_db) < 0)
 	{
@@ -2033,7 +2254,7 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 	    {
 	      continue;		/* same as above: it would not be openable anyway */
 	    }
-	  if (stat (fullpath, &st) != 0 || !S_ISREG (st.st_mode) || strchr (sub_ent->d_name, ' ') != NULL)
+	  if (stat (fullpath, &st) != 0 || !S_ISREG (st.st_mode))
 	    {
 	      continue;
 	    }
@@ -2041,6 +2262,13 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 	  /* source file relative path (literal dir name + file), used both for the
 	   * loaded-rule listing and for the rule error log. */
 	  snprintf (rulepath, sizeof (rulepath), "%s/%s", ent->d_name, sub_ent->d_name);
+
+	  /* a leading '.' was skipped above; white space in a .rule file is most likely a mistake */
+	  if (!qr_rule_name_ok (sub_ent->d_name))
+	    {
+	      QR_RULE_LOG_WRITE (rulepath, "file name contains white space or a control character; rule ignored");
+	      continue;
+	    }
 
 	  if (qr_parse_file (fullpath, up_db, up_user, &tmp, errbuf, sizeof (errbuf)) < 0)
 	    {
@@ -2051,9 +2279,8 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 
 	  snprintf (tmp.rulepath, sizeof (tmp.rulepath), "%s", rulepath);
 	  /* enforce the per-query length cap (slot size is sized for cfg_qlen) */
-	  if ((int) strlen (tmp.orig_norm) > cfg_qlen || (int) strlen (tmp.replace_query) > cfg_qlen)
+	  if (qr_check_query_len (&tmp, cfg_qlen, errbuf, sizeof (errbuf)) < 0)
 	    {
-	      snprintf (errbuf, sizeof (errbuf), "query exceeds %d bytes", cfg_qlen);
 	      QR_RULE_LOG_WRITE (rulepath, errbuf);
 	      free_and_init (tmp.orig_norm);
 	      free_and_init (tmp.replace_query);
@@ -2072,7 +2299,7 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 	  if (warnbuf[0] != '\0')
 	    {
 	      /* the rule did load; the rule log is the only per-broker channel at startup */
-	      QR_RULE_LOG_WRITE (rulepath, warnbuf);
+	      QR_RULE_LOG_WARN (rulepath, warnbuf);
 	    }
 	  /* skip a duplicate (db, user, normalized orig) so that a bucket never holds two rules
 	   * with one key.  the first one in sorted path order is kept; the log names it, since
@@ -2303,6 +2530,7 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
   return shm_key;
 #endif
 #undef QR_RULE_LOG_WRITE
+#undef QR_RULE_LOG_WARN
 }
 
 void
@@ -2499,6 +2727,14 @@ qr_admin_reclaim (char *base)
   return n;
 }
 
+/* a warning about the segment found by the running qr command (qr_admin_begin); "" if none. */
+static char qr_admin_warning[256] = "";
+
+/* what a successful qr command did besides the obvious, for its output only; "" if nothing.
+ * unlike a policy warning it is not written to the rule log, whose entries are the rules a
+ * build skipped (the broker admin log already records the command). */
+static char qr_admin_note[BROKER_PATH_MAX + 128] = "";
+
 /* acquire the rule-dir lock and attach the segment RW for a runtime mutation.
  * returns base with *lock_fd set (>= 0) on success; returns NULL (msg filled,
  * lock already released) on failure.  paired with qr_admin_end(). */
@@ -2531,9 +2767,14 @@ qr_admin_begin (const T_BROKER_INFO * br, char *msg, int msgsz, int *lock_fd)
       int reclaimed = qr_admin_reclaim (base);
 
       snprintf (why, sizeof (why),
-		"warning: a query replace command (pid %d) was interrupted; %d unpublished slot(s) reclaimed",
+		"a query replace command (pid %d) was interrupted; %d unpublished slot(s) reclaimed",
 		hdr->writer_pid, reclaimed);
-      qr_rule_log_write (br, false, "(segment)", why);
+      qr_rule_log_write (br, false, true, "(segment)", why);
+
+      /* the caller also prints it, with the "warning: " tag.  not through msg: on success
+       * admin_qr_cmd writes msg to the rule log under the rule's name, which would record the
+       * warning twice. */
+      snprintf (qr_admin_warning, sizeof (qr_admin_warning), "%s", why);
     }
 
   hdr->writer_pid = (int) getpid ();
@@ -2609,15 +2850,16 @@ qr_admin_find_active (char *base, const char *rulepath)
 }
 
 /*
- * index of the active rule with the same (db, user, normalized ORIG) as *p, ignoring every
- * entry whose rulepath is skip_path (NULL = ignore nothing), or -1.
+ * index of the active rule with the same (db, user, normalized ORIG), ignoring every entry
+ * whose rulepath is skip_path (NULL = ignore nothing), or -1.
  * qr_shm_create rejects such duplicates so a bucket never holds two rules with the same
- * key and lookup stays deterministic; qr add / qr reload must enforce the same invariant.
- * reload passes its own rulepath because the entries it is about to replace legitimately
- * carry the same ORIG.
+ * key and lookup stays deterministic; qr add / qr reload / qr enable must enforce the same
+ * invariant.  reload passes its own rulepath because the entries it is about to replace
+ * legitimately carry the same ORIG.
  */
 static int
-qr_admin_find_active_orig (char *base, const T_QR_PARSED * p, const char *skip_path)
+qr_admin_find_active_orig (char *base, const char *db_name, const char *user_name, const char *orig_norm,
+			   const char *skip_path)
 {
   T_QR_SHM_HEADER *hdr = (T_QR_SHM_HEADER *) base;
   T_QR_RULE *rule = (T_QR_RULE *) (base + hdr->rule_off);
@@ -2634,9 +2876,9 @@ qr_admin_find_active_orig (char *base, const T_QR_PARSED * p, const char *skip_p
 	{
 	  continue;
 	}
-      if (strncmp (rule[i].db_name, p->db_name, QR_NAME_LEN) == 0
-	  && strncmp (rule[i].user_name, p->user_name, QR_NAME_LEN) == 0
-	  && strcmp (qr_slot_orig (pool, hdr, i), p->orig_norm) == 0)
+      if (strncmp (rule[i].db_name, db_name, QR_NAME_LEN) == 0
+	  && strncmp (rule[i].user_name, user_name, QR_NAME_LEN) == 0
+	  && strcmp (qr_slot_orig (pool, hdr, i), orig_norm) == 0)
 	{
 	  return i;
 	}
@@ -2677,10 +2919,8 @@ qr_admin_append (char *base, T_QR_PARSED * src, char *msg, int msgsz)
       return -1;
     }
 
-  if ((int) strlen (src->orig_norm) > hdr->cfg_max_query_len
-      || (int) strlen (src->replace_query) > hdr->cfg_max_query_len)
+  if (qr_check_query_len (src, hdr->cfg_max_query_len, msg, msgsz) < 0)
     {
-      snprintf (msg, msgsz, "query exceeds MAX QUERY LEN (%d)", hdr->cfg_max_query_len);
       return -1;
     }
 
@@ -2761,6 +3001,12 @@ qr_admin_parse_rulepath (const T_BROKER_INFO * br, const char *rulepath, T_QR_PA
       return -1;
     }
 
+  if (!qr_rule_name_ok (slash + 1))
+    {
+      snprintf (msg, msgsz, "rule file name must not start with '.' or contain white space or a control character");
+      return -1;
+    }
+
   dlen = (int) (slash - rulepath);
   if (dlen >= (int) sizeof (dirname))
     {
@@ -2770,7 +3016,7 @@ qr_admin_parse_rulepath (const T_BROKER_INFO * br, const char *rulepath, T_QR_PA
 
   memcpy (dirname, rulepath, dlen);
   dirname[dlen] = '\0';
-  if (qr_parse_dir_name (dirname, up_user, up_db) < 0)
+  if (!qr_rule_name_ok (dirname) || qr_parse_dir_name (dirname, up_user, up_db) < 0)
     {
       snprintf (msg, msgsz, "invalid \"user@dbname\" directory in rule name");
       return -1;
@@ -2795,6 +3041,26 @@ qr_admin_parse_rulepath (const T_BROKER_INFO * br, const char *rulepath, T_QR_PA
 }
 #endif /* !WINDOWS */
 
+const char *
+qr_admin_get_warning (void)
+{
+#if defined(WINDOWS)
+  return "";
+#else
+  return qr_admin_warning;
+#endif
+}
+
+const char *
+qr_admin_get_note (void)
+{
+#if defined(WINDOWS)
+  return "";
+#else
+  return qr_admin_note;
+#endif
+}
+
 int
 qr_admin_add (const T_BROKER_INFO * br_info_p, const char *rulepath, char *msg, int msgsz)
 {
@@ -2818,7 +3084,6 @@ qr_admin_add (const T_BROKER_INFO * br_info_p, const char *rulepath, char *msg, 
    * non-SELECT/kind-mismatch/multi-statement replacements before touching shm. */
   if (qr_check_replace_policy (&p, br_info_p->query_replace_allow_non_select, msg, msgsz, warn, sizeof (warn)) < 0)
     {
-      qr_rule_log_write (br_info_p, false, rulepath, msg);
       free_and_init (p.orig_norm);
       free_and_init (p.replace_query);
       return -1;
@@ -2841,7 +3106,7 @@ qr_admin_add (const T_BROKER_INFO * br_info_p, const char *rulepath, char *msg, 
     {
       snprintf (msg, msgsz, "rule '%s' is already loaded; use 'qr reload'", rulepath);
     }
-  else if ((dupidx = qr_admin_find_active_orig (base, &p, NULL)) >= 0)
+  else if ((dupidx = qr_admin_find_active_orig (base, p.db_name, p.user_name, p.orig_norm, NULL)) >= 0)
     {
       snprintf (msg, msgsz, "same ORIG is already rewritten by active rule '%s'", qr_admin_rule_name (base, dupidx));
     }
@@ -2884,7 +3149,6 @@ qr_admin_reload (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
    * non-SELECT/kind-mismatch/multi-statement replacements before touching shm. */
   if (qr_check_replace_policy (&p, br_info_p->query_replace_allow_non_select, msg, msgsz, warn, sizeof (warn)) < 0)
     {
-      qr_rule_log_write (br_info_p, false, rulepath, msg);
       free_and_init (p.orig_norm);
       free_and_init (p.replace_query);
       return -1;
@@ -2907,7 +3171,7 @@ qr_admin_reload (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
     {
       snprintf (msg, msgsz, "rule '%s' is not loaded; use 'qr add'", rulepath);
     }
-  else if ((newidx = qr_admin_find_active_orig (base, &p, rulepath)) >= 0)
+  else if ((newidx = qr_admin_find_active_orig (base, p.db_name, p.user_name, p.orig_norm, rulepath)) >= 0)
     {
       /* the file's new ORIG collides with a *different* active rule */
       snprintf (msg, msgsz, "same ORIG is already rewritten by active rule '%s'", qr_admin_rule_name (base, newidx));
@@ -2999,7 +3263,7 @@ qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
   return -1;
 #else
   char *base;
-  int lock_fd, rc = -1, i, target = -1;
+  int lock_fd, rc = -1, i, target = -1, dupidx;
   T_QR_SHM_HEADER *hdr;
   T_QR_RULE *rule;
   char *pool;
@@ -3017,7 +3281,20 @@ qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
 
   if (qr_admin_find_active (base, rulepath) >= 0)
     {
-      snprintf (msg, msgsz, "rule '%s' is already active", rulepath);
+      /* the rule is ON in the segment but may be disabled locally in some CAS after failures,
+       * which qr status cannot show.  bumping admin_seq lifts those local disables (see
+       * qr_is_disabled) and leaves the rule in effect elsewhere, unlike disable + enable. */
+      for (i = 0; i < hdr->rule_count; i++)
+	{
+	  if (!rule[i].disabled && strcmp (qr_slot_name (pool, hdr, i), rulepath) == 0)
+	    {
+	      rule[i].admin_seq++;
+	    }
+	}
+      hdr->generation++;
+      snprintf (qr_admin_note, sizeof (qr_admin_note),
+		"rule '%s' is already active; local disables in CAS processes are lifted", rulepath);
+      rc = 0;
     }
   else
     {
@@ -3034,6 +3311,13 @@ qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
       if (target < 0)
 	{
 	  snprintf (msg, msgsz, "no disabled rule named '%s'", rulepath);
+	}
+      else if ((dupidx = qr_admin_find_active_orig (base, rule[target].db_name, rule[target].user_name,
+						    qr_slot_orig (pool, hdr, target), NULL)) >= 0)
+	{
+	  /* enable revives the slot, not the file, so the slot's own ORIG is compared */
+	  snprintf (msg, msgsz, "same ORIG is already rewritten by active rule '%s'",
+		    qr_admin_rule_name (base, dupidx));
 	}
       else
 	{
@@ -3105,6 +3389,7 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
 #else
   int mid;
   char *base;
+  int active_count = 0;
   char qr_msg[QR_RELPATH_LEN + 128];
 
   qr_shm = NULL;
@@ -3223,18 +3508,26 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
       qr_local_seq[i] = qr_rule[i].admin_seq;
       qr_local_k_orig[i] = -1;
       qr_local_k_replace[i] = -1;
+
+      if (i < qr_shm->rule_count && !qr_rule[i].disabled)
+	{
+	  active_count++;
+	}
     }
 
-  snprintf (qr_msg, sizeof (qr_msg), "query replace enabled: %d rules loaded (max_rules %d, max_query_len %d)",
+  /* rule_count also counts the slots of disabled rules, so it is reported apart from the
+   * rules that are in effect (what qr status shows as LOADED and SLOTS). */
+  snprintf (qr_msg, sizeof (qr_msg),
+	    "query replace enabled: %d rules loaded, %d slots (max_rules %d, max_query_len %d)", active_count,
 	    qr_shm->rule_count, qr_shm->max_rules, qr_shm->cfg_max_query_len);
-  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, qr_msg);
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, qr_msg);
 
   return 0;
 
 error:
   snprintf (qr_msg, sizeof (qr_msg), "query replace disabled: cannot attach rule segment (shm key 0x%x)",
 	    shm_as_p->query_replace_shm_key);
-  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, qr_msg);
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, qr_msg);
 
   return -1;
 #endif

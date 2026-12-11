@@ -1832,6 +1832,7 @@
 #define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
 
 #define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
+#define ER_QUERY_REPLACE_NOTICE                     -1419
 
 #define ER_AU_LOGIN_METHOD_NOT_ALLOWED_ON_BROKER    -1420
 #define ER_SES_SESSION_RENEWED                      -1421
