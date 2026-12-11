@@ -3825,6 +3825,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	case PT_DROP_SERVER:
 	case PT_RENAME_SERVER:
 	case PT_ALTER_SERVER:
+	case PT_CREATE_PACKAGE:
+	case PT_DROP_PACKAGE:
+	case PT_ALTER_PACKAGE:
 
 	case PT_ALTER_SYNONYM:
 	case PT_CREATE_SYNONYM:
@@ -4095,6 +4098,18 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	case PT_ALTER_SERVER:
 	  error = do_alter_server (parser, statement);
+	  break;
+
+	case PT_CREATE_PACKAGE:
+	  error = jsp_create_package (parser, statement);
+	  break;
+
+	case PT_DROP_PACKAGE:
+	  error = jsp_drop_package (parser, statement);
+	  break;
+
+	case PT_ALTER_PACKAGE:
+	  error = jsp_alter_package (parser, statement);
 	  break;
 
 	case PT_VACUUM:
@@ -4736,6 +4751,10 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     case PT_CREATE_SENSITIVITY_LABEL:
     case PT_ALTER_SENSITIVITY_LABEL:
     case PT_DROP_SENSITIVITY_LABEL:
+
+    case PT_CREATE_PACKAGE:
+    case PT_DROP_PACKAGE:
+    case PT_ALTER_PACKAGE:
       /* Need to get dirty version when fetch the instance. That's because we are in an update command. */
       db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
       break;
@@ -4973,6 +4992,15 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     case PT_DROP_SENSITIVITY_LABEL:
       err = do_drop_sensitivity_label (parser, statement);
+      break;
+    case PT_CREATE_PACKAGE:
+      err = jsp_create_package (parser, statement);
+      break;
+    case PT_DROP_PACKAGE:
+      err = jsp_drop_package (parser, statement);
+      break;
+    case PT_ALTER_PACKAGE:
+      err = jsp_alter_package (parser, statement);
       break;
 
     default:
@@ -18299,6 +18327,22 @@ do_supplemental_statement (PARSER_CONTEXT * parser, PT_NODE * statement,
       objtype = CDC_TABLE;
 
       break;
+
+    case PT_CREATE_PACKAGE:
+      ddl_type = CDC_CREATE;
+      objtype = CDC_PACKAGE;
+      break;
+
+    case PT_DROP_PACKAGE:
+      ddl_type = CDC_DROP;
+      objtype = CDC_PACKAGE;
+      break;
+
+    case PT_ALTER_PACKAGE:
+      ddl_type = CDC_ALTER;
+      objtype = CDC_PACKAGE;
+      break;
+
     default:
       return NO_ERROR;
     }
@@ -18644,6 +18688,16 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     case PT_UPDATE:
       repl_stmt.statement_type = CUBRID_STMT_UPDATE;
+      break;
+
+    case PT_CREATE_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_CREATE_PACKAGE;
+      break;
+    case PT_DROP_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_DROP_PACKAGE;
+      break;
+    case PT_ALTER_PACKAGE:
+      repl_stmt.statement_type = CUBRID_STMT_ALTER_PACKAGE;
       break;
 
     case PT_DROP_VARIABLE:	/* DROP VARIABLE statements are not replicated intentionally. */
@@ -23283,6 +23337,11 @@ do_find_stored_procedure_by_query (const char *name, char *buf, int buf_size)
       buf[0] = '\0';
 
       ERROR_SET_WARNING_1ARG (error, ER_SP_NOT_EXIST, name);
+    }
+  else
+    {
+      /* db_query_next_tuple () returns DB_CURSOR_END, which is not NO_ERROR, on this success path */
+      error = NO_ERROR;
     }
 
 end:

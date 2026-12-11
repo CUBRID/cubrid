@@ -154,6 +154,9 @@ extern "C"
     CUBRID_STMT_CREATE_SENSITIVITY_LABEL,
     CUBRID_STMT_ALTER_SENSITIVITY_LABEL,
     CUBRID_STMT_DROP_SENSITIVITY_LABEL,
+    CUBRID_STMT_CREATE_PACKAGE,
+    CUBRID_STMT_DROP_PACKAGE,
+    CUBRID_STMT_ALTER_PACKAGE,
 
     CUBRID_MAX_STMT_TYPE
   } CUBRID_STMT_TYPE;
@@ -515,6 +518,7 @@ extern "C"
     DB_OBJECT_SERVER = 3,	/* SERVER (db_server) */
     DB_OBJECT_SYNONYM = 4,	/* SYNONYM (_db_synonym) */
     DB_OBJECT_PROCEDURE = 5,	/* PROCEDURE, FUNCTION  (_db_stored_procedure) */
+    DB_OBJECT_PACKAGE = 6,	/* PROCEDURE, FUNCTION  (_db_stored_procedure) */
 
     /* system objects: each one stands for every object of its type, so object_of in _db_auth is NULL */
     DB_OBJECT_SENSITIVITY_LABEL = 100	/* SENSITIVITY LABEL */
@@ -808,7 +812,11 @@ extern "C"
     DB_TYPE_VARCHAR = DB_TYPE_STRING,	/* SQL CHAR(n) VARYING values */
     DB_TYPE_UTIME = DB_TYPE_TIMESTAMP,	/* SQL TIMESTAMP */
 
-    DB_TYPE_LAST = DB_TYPE_JSON
+    DB_TYPE_LAST = DB_TYPE_JSON,
+
+    DB_TYPE_PL_BOOLEAN = 101,
+    DB_TYPE_PL_SYS_REFCURSOR = 102,
+    DB_TYPE_PL_RECORD = 103
   } DB_TYPE;
 
   /* Domain information stored in DB_VALUE structures. */

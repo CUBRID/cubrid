@@ -5138,7 +5138,8 @@ logtb_get_auth_epoch (void)
 
 /*
  * logtb_mark_auth_modified () - remember that the transaction changed a catalog that privileges are computed from:
- *				 users, groups, grants, or a procedure's owner (a class's owner comes with the class)
+ *				 users, groups, grants, or a procedure's or package's owner (a class's owner comes with the
+ *				 class)
  */
 void
 logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid)
@@ -5146,7 +5147,8 @@ logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid)
   if (oid_check_cached_class_oid (OID_CACHE_USER_CLASS_ID, class_oid)
       || oid_check_cached_class_oid (OID_CACHE_AUTH_CLASS_ID, class_oid)
       || oid_check_cached_class_oid (OID_CACHE_CLASSAUTH_CLASS_ID, class_oid)
-      || oid_check_cached_class_oid (OID_CACHE_STORED_PROC_CLASS_ID, class_oid))
+      || oid_check_cached_class_oid (OID_CACHE_STORED_PROC_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_PACKAGE_CLASS_ID, class_oid))
     {
       LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
       if (tdes != NULL)

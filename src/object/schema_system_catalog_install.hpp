@@ -71,6 +71,12 @@ namespace cubschema
     system_metadata_definition get_sensitivity_label_grade ();
     system_metadata_definition get_sensitivity_label_info_type ();
     system_metadata_definition get_sensitivity_label_source ();
+    system_metadata_definition get_package ();
+    system_metadata_definition get_package_code ();
+    system_metadata_definition get_package_var ();
+    system_metadata_definition get_package_exception ();
+    system_metadata_definition get_package_cursor ();
+    system_metadata_definition get_package_record_type ();
 
     // views
     system_metadata_definition get_view_class ();
@@ -102,6 +108,8 @@ namespace cubschema
     system_metadata_definition get_view_sensitivity_label_grade ();
     system_metadata_definition get_view_sensitivity_label_info_type ();
     system_metadata_definition get_view_sensitivity_label_source ();
+    system_metadata_definition get_view_package ();
+    system_metadata_definition get_view_package_code ();
   }
 } // namespace cubschema
 
@@ -134,5 +142,7 @@ std::string sm_define_view_sensitivity_label_spec (void);
 std::string sm_define_view_sensitivity_label_grade_spec (void);
 std::string sm_define_view_sensitivity_label_info_type_spec (void);
 std::string sm_define_view_sensitivity_label_source_spec (void);
+std::string sm_define_view_package_spec (void);
+std::string sm_define_view_package_code_spec (void);
 
 #endif /* _SCHEMA_SYSTEM_CATALOG_INSTALL_HPP_ */

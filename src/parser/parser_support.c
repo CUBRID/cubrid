@@ -1496,18 +1496,21 @@ pt_is_ddl_node_type (PT_NODE_TYPE node_type)
     case PT_ALTER_STORED_PROCEDURE:
     case PT_ALTER_TRIGGER:
     case PT_ALTER_USER:
+    case PT_ALTER_PACKAGE:
     case PT_CREATE_ENTITY:
     case PT_CREATE_INDEX:
     case PT_CREATE_SERIAL:
     case PT_CREATE_STORED_PROCEDURE:
     case PT_CREATE_TRIGGER:
     case PT_CREATE_USER:
+    case PT_CREATE_PACKAGE:
     case PT_DROP:
     case PT_DROP_INDEX:
     case PT_DROP_SERIAL:
     case PT_DROP_STORED_PROCEDURE:
     case PT_DROP_TRIGGER:
     case PT_DROP_USER:
+    case PT_DROP_PACKAGE:
     case PT_GRANT:
     case PT_RENAME:
     case PT_REVOKE:
@@ -9028,7 +9031,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                 "CONCAT ('GRANT ', "
                 "GROUP_CONCAT([auth_type] ORDER BY 1 SEPARATOR ', '), "
                 "' ON ',"
-                "IF ([object_type]=5, 'PROCEDURE ', ''), "
+                "CASE [object_type] WHEN 5 THEN 'PROCEDURE ' WHEN 6 THEN 'PACKAGE ' ELSE '' END, "
                 "[unique_name], "
                 "' TO ',"
                 "[grantee_name],"
@@ -9089,6 +9092,33 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                                 ") "
                         ") "
         "UNION ALL "
+                "SELECT "
+                        "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
+                        "CAST ([a].[grantee].[name] AS VARCHAR(255)) AS [grantee_name], " /* string -> varchar(255) */
+                        "[a].[object_type] AS [object_type], "
+                        "[p].[unique_name] AS [unique_name], "
+                        "[a].[auth_type] AS [auth_type], "
+                        "[a].[is_grantable] AS [is_grantable] "
+                "FROM "
+                        "[_db_auth] AS [a], [_db_package] AS [p] "
+                "WHERE "
+                        "[a].[object_of] = [p] "
+                        "AND [a].[object_type] = 6 "
+                        "AND MOD ([p].[flags], 2) = 0 " /* PKG_FLAGS_SYSTEM_GENERATED */
+                        "AND ( "
+                        "[a].[grantee].[name] = '%1$s' "
+                        "OR "
+                        "SET {[a].[grantee].[name]} SUBSETEQ ("
+                                "SELECT "
+                                        "SUM (SET {[t].[g].[name]}) "
+                                "FROM "
+                                        /* AU_USER_CLASS_NAME */
+                                        "[_db_user] AS [u], TABLE ([u].[groups]) AS [t] ([g]) "
+                                "WHERE "
+                                        "[u].[name] = '%1$s'"
+                                ") "
+                        ") "
+        "UNION ALL "
                 /* unique_name holds the name of the system object, so the outer query prints "ON <name>" */
                 "SELECT "
                         "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
@@ -9122,7 +9152,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
         "ORDER BY 1;";
   // *INDENT-ON*
 
-  const int buffer_size = 4096;	// length of query (2131) + identifier (255) * 6 + WHEN clauses (256) < 4096
+  const int buffer_size = 8192;	// length of query (2795) + identifier (255) * 8 + WHEN clauses (256) < 8192
   char buffer[buffer_size];
   memset (buffer, 0, buffer_size);
   char system_object_when_clauses[256];

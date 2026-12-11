@@ -149,7 +149,7 @@ class authenticate_cache
     void set_cache_index (int idx);
 
     unsigned int *get_cache_bits (SM_CLASS *sm_class);
-    unsigned int *get_procedure_cache_bits (MOP proc_mop);
+    unsigned int *get_proc_or_pkg_cache_bits (MOP mop);
 
     void free_authorization_cache (void *cache);
 
@@ -160,7 +160,7 @@ class authenticate_cache
     int get_user_cache_index (AU_USER_CACHE *cache, int *index);
 
     void reset_cache_for_user_and_class (SM_CLASS *sm_class);
-    void reset_cache_for_user_and_procedure (MOP obj);
+    void reset_cache_for_user_and_proc_or_pkg (MOP obj);
     void reset_authorization_caches (void);
     void keep_for_next_transaction (void);
     unsigned int get_reset_version (void) const
@@ -183,11 +183,10 @@ class authenticate_cache
     void invalidate_entries (void);
     void check_kept (void);
 
-    // procedure cache
-    using procedure_cache_t = std::unordered_map<MOP, std::vector<unsigned int>*>; // <procedure, cache bits>
+    // procedure & package cache
+    using proc_or_pkg_cache_t = std::unordered_map<MOP, std::vector<unsigned int>*>; // <procedure&package, cache bits>
 
-    procedure_cache_t procedure_cache;
-    std::unordered_map<MOP, MOP> procedure_owner_map;
+    proc_or_pkg_cache_t proc_or_pkg_cache;
 
     // migrate static methods
     AU_CLASS_CACHE *make_class_cache (int depth);

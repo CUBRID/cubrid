@@ -57,7 +57,7 @@ namespace cubschema
     CT_AUTHORIZATION_NAME,	// "_db_authorization"
 
     /* currently, not implemented */
-    // AU_GRANT_CLASS_NAME,		// "db_grant"
+    // AU_GRANT_CLASS_NAME,		// "db_grant" TODO erase
 
     /*
      * catalog classes
@@ -90,7 +90,13 @@ namespace cubschema
     CT_SENSITIVITY_LABEL_NAME,	// "_db_sensitivity_label"
     CT_SENSITIVITY_LABEL_GRADE_NAME,	// "_db_sensitivity_label_grade"
     CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,	// "_db_sensitivity_label_info_type"
-    CT_SENSITIVITY_LABEL_SOURCE_NAME	// "_db_sensitivity_label_source"
+    CT_SENSITIVITY_LABEL_SOURCE_NAME,	// "_db_sensitivity_label_source"
+    CT_PACKAGE_NAME,                	// "_db_package"
+    CT_PACKAGE_CODE_NAME,           	// "_db_package_code"
+    CT_PACKAGE_VAR_NAME,            	// "_db_package_var"
+    CT_PACKAGE_EXCEPTION_NAME,      	// "_db_package_exception"
+    CT_PACKAGE_CURSOR_NAME,         	// "_db_package_cursor"
+    CT_PACKAGE_RECORD_TYPE_NAME,    	// "_db_package_record_type"
   };
 
   static const std::vector <std::string> sm_system_vclass_names = []()
@@ -128,7 +134,9 @@ namespace cubschema
       CTV_SENSITIVITY_LABEL_NAME,	// "db_sensitivity_label"
       CTV_SENSITIVITY_LABEL_GRADE_NAME,	// "db_sensitivity_label_grade"
       CTV_SENSITIVITY_LABEL_INFO_TYPE_NAME,	// "db_sensitivity_label_info_type"
-      CTV_SENSITIVITY_LABEL_SOURCE_NAME	// "db_sensitivity_label_source"
+      CTV_SENSITIVITY_LABEL_SOURCE_NAME,	// "db_sensitivity_label_source"
+      CTV_PACKAGE_NAME,		// "db_package"
+      CTV_PACKAGE_CODE_NAME		// "db_package_code"
     };
 
     const std::string prefix = std::string (AU_INFORMATION_SCHEMA_USER_NAME) + ".";

@@ -149,8 +149,8 @@ au_auth_accessor::create_new_auth ()
  * find_object_of - find the value of _db_auth.object_of
  *   return: error code
  *   obj_type(in): the object type
- *   obj_mop(in): the class, the _db_stored_procedure row, or NULL for a system object
- *   object_of(out): obj_mop; for a procedure, the same row looked up again by its unique name
+ *   obj_mop(in): the class, the _db_stored_procedure or _db_package row, or NULL for a system object
+ *   object_of(out): obj_mop; for a procedure or a package, the same row looked up again by its unique name
  */
 static int
 find_object_of (DB_OBJECT_TYPE obj_type, MOP obj_mop, MOP *object_of)
@@ -164,6 +164,7 @@ find_object_of (DB_OBJECT_TYPE obj_type, MOP obj_mop, MOP *object_of)
       inst_mop = obj_mop;
       break;
     case DB_OBJECT_PROCEDURE:
+    case DB_OBJECT_PACKAGE:
       // TODO: CBRD-24912
       if (jsp_get_unique_name (obj_mop, unique_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
 	{
@@ -171,7 +172,8 @@ find_object_of (DB_OBJECT_TYPE obj_type, MOP obj_mop, MOP *object_of)
 	  return er_errid ();
 	}
 
-      inst_mop = jsp_find_stored_procedure (unique_name, DB_AUTH_NONE);
+      inst_mop = (obj_type == DB_OBJECT_PACKAGE)
+		 ? jsp_find_package (unique_name) : jsp_find_stored_procedure (unique_name);
       if (inst_mop == NULL)
 	{
 	  assert (er_errid () != NO_ERROR);
@@ -248,8 +250,8 @@ au_auth_accessor::find_auth (DB_OBJECT_TYPE obj_type, MOP grantor, MOP user, MOP
 	  " WHERE [au].[grantee].[name] = ? AND [au].[grantor].[name] = ?"
 	  " AND %s AND [au].[auth_type] = ?";
   char obj_fetch_query[256];
-  const char *class_unique_name = NULL;
-  char sp_unique_name[DB_MAX_IDENTIFIER_LENGTH + 1];
+  const char *unique_name_p = NULL;
+  char unique_name_buf[DB_MAX_IDENTIFIER_LENGTH + 1];
   char error_msg[ERR_MSG_SIZE];
 
   for (i = 0; i < COUNT_FOR_VARIABLES; i++)
@@ -265,8 +267,8 @@ au_auth_accessor::find_auth (DB_OBJECT_TYPE obj_type, MOP grantor, MOP user, MOP
   switch (obj_type)
     {
     case DB_OBJECT_CLASS:
-      class_unique_name = sm_get_ch_name (obj_mop);
-      if (class_unique_name == NULL)
+      unique_name_p = sm_get_ch_name (obj_mop);
+      if (unique_name_p == NULL)
 	{
 	  assert (false);
 	  error = ER_UNEXPECTED;
@@ -276,10 +278,10 @@ au_auth_accessor::find_auth (DB_OBJECT_TYPE obj_type, MOP grantor, MOP user, MOP
 
       sprintf (obj_fetch_query, sql_query,
 	       "[au].[object_of] = (SELECT [cl].[class_of] FROM " CT_CLASS_NAME "[cl] WHERE [unique_name] = ?)");
-      db_make_string (&val[INDEX_FOR_OBJECT], class_unique_name);
+      db_make_string (&val[INDEX_FOR_OBJECT], unique_name_p);
       break;
     case DB_OBJECT_PROCEDURE:
-      if (jsp_get_unique_name (obj_mop, sp_unique_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+      if (jsp_get_unique_name (obj_mop, unique_name_buf, DB_MAX_IDENTIFIER_LENGTH) == NULL)
 	{
 	  assert (false);
 	  error = ER_UNEXPECTED;
@@ -289,7 +291,20 @@ au_auth_accessor::find_auth (DB_OBJECT_TYPE obj_type, MOP grantor, MOP user, MOP
 
       sprintf (obj_fetch_query, sql_query,
 	       "[au].[object_of] = (SELECT [sp] FROM " CT_STORED_PROC_NAME "[sp] WHERE [unique_name] = ?)");
-      db_make_string (&val[INDEX_FOR_OBJECT], sp_unique_name);
+      db_make_string (&val[INDEX_FOR_OBJECT], unique_name_buf);
+      break;
+    case DB_OBJECT_PACKAGE:
+      if (jsp_get_unique_name (obj_mop, unique_name_buf, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+	{
+	  assert (false);
+	  error = ER_UNEXPECTED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, "Cannot get package name of mop.");
+	  goto exit;
+	}
+
+      sprintf (obj_fetch_query, sql_query,
+	       "[au].[object_of] = (SELECT [pkg] FROM " CT_PACKAGE_NAME "[pkg] WHERE [unique_name] = ?)");
+      db_make_string (&val[INDEX_FOR_OBJECT], unique_name_buf);
       break;
     default:
       if (au_find_system_object (obj_type) != NULL)
@@ -599,6 +614,9 @@ au_delete_auth_of_dropping_database_object (DB_OBJECT_TYPE obj_type, const char 
     case DB_OBJECT_PROCEDURE:
       sprintf (obj_fetch_query, sql_query, "SELECT [sp] FROM " CT_STORED_PROC_NAME "[sp] WHERE [unique_name] = ?");
       break;
+    case DB_OBJECT_PACKAGE:
+      sprintf (obj_fetch_query, sql_query, "SELECT [pkg] FROM " CT_PACKAGE_NAME "[pkg] WHERE [unique_name] = ?");
+      break;
     default:
       assert (false);
       error = ER_FAILED;
@@ -687,6 +705,9 @@ au_object_revoke_all_privileges (DB_OBJECT_TYPE obj_type, MOP grantor_mop, const
       break;
     case DB_OBJECT_PROCEDURE:
       sprintf (obj_fetch_query, sql_query, "SELECT [sp] FROM " CT_STORED_PROC_NAME "[sp] WHERE [unique_name] = ?");
+      break;
+    case DB_OBJECT_PACKAGE:
+      sprintf (obj_fetch_query, sql_query, "SELECT [pkg] FROM " CT_PACKAGE_NAME "[pkg] WHERE [unique_name] = ?");
       break;
     default:
       assert (false);
@@ -1102,6 +1123,15 @@ au_object_owner_change_privileges (DB_OBJECT_TYPE obj_type, MOP object_mop, MOP 
       sm_bump_local_schema_version ();
     }
 
+  if (obj_type == DB_OBJECT_PROCEDURE || obj_type == DB_OBJECT_PACKAGE)
+    {
+      /*
+       * the old owner had every authorization by being the owner, and the object (MOP) stays the same.
+       * clear the cache for the object to make sure we recalculate it the next time it is referenced
+       */
+      Au_cache.reset_cache_for_user_and_proc_or_pkg (object_mop);
+    }
+
 exit:
   return (error);
 }
@@ -1143,6 +1173,9 @@ update_authorization_for_new_owner (DB_OBJECT_TYPE obj_type, MOP old_owner_mop, 
       break;
     case DB_OBJECT_PROCEDURE:
       sprintf (obj_fetch_query, sql_query, "SELECT [sp] FROM " CT_STORED_PROC_NAME "[sp] WHERE [unique_name] = ?");
+      break;
+    case DB_OBJECT_PACKAGE:
+      sprintf (obj_fetch_query, sql_query, "SELECT [pkg] FROM " CT_PACKAGE_NAME "[pkg] WHERE [unique_name] = ?");
       break;
     default:
       error = ER_FAILED;
@@ -1376,6 +1409,9 @@ update_auth_for_new_owner (DB_OBJECT_TYPE obj_type, MOP old_owner_mop, MOP new_o
       break;
     case DB_OBJECT_PROCEDURE:
       sprintf (obj_fetch_query, sql_query, "SELECT [sp] FROM " CT_STORED_PROC_NAME "[sp] WHERE [unique_name] = ?");
+      break;
+    case DB_OBJECT_PACKAGE:
+      sprintf (obj_fetch_query, sql_query, "SELECT [pkg] FROM " CT_PACKAGE_NAME "[pkg] WHERE [unique_name] = ?");
       break;
     default:
       error = ER_FAILED;

@@ -35,7 +35,14 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class CompileRequest {
+
+    public static final int PLCSQL_COMPILE_TYPE_SP = 1;
+    public static final int PLCSQL_COMPILE_TYPE_PKG_SPEC = 2;
+    public static final int PLCSQL_COMPILE_TYPE_PKG_BODY = 3;
+
+    public int type = 0;
     public String code = null;
+    public String bodyCode = null;
     public String owner = null;
     public String mode = null;
 
@@ -47,14 +54,33 @@ public class CompileRequest {
     public List<String> correlationNames = new ArrayList<>();
 
     public CompileRequest(CUBRIDUnpacker unpacker) {
-        code = unpacker.unpackCString();
-        owner = unpacker.unpackCString();
-        mode = unpacker.unpackCString();
-        lineOffset = unpacker.unpackInt();
+        type = unpacker.unpackInt();
+        switch (type) {
+            case PLCSQL_COMPILE_TYPE_SP:
+                code = unpacker.unpackCString();
+                owner = unpacker.unpackCString();
+                mode = unpacker.unpackCString();
+                lineOffset = unpacker.unpackInt();
 
-        long n = unpacker.unpackBigint(); // the engine packs the size of a vector as a bigint
-        for (long i = 0; i < n; i++) {
-            correlationNames.add(unpacker.unpackCString());
+                long n = unpacker.unpackBigint(); // the engine packs the size of a vector as a
+                // bigint
+                for (long i = 0; i < n; i++) {
+                    correlationNames.add(unpacker.unpackCString());
+                }
+                break;
+
+            case PLCSQL_COMPILE_TYPE_PKG_SPEC:
+                code = unpacker.unpackCString();
+                bodyCode = unpacker.unpackCString();
+                owner = unpacker.unpackCString();
+                mode = unpacker.unpackCString();
+                break;
+
+            case PLCSQL_COMPILE_TYPE_PKG_BODY:
+                bodyCode = unpacker.unpackCString();
+                owner = unpacker.unpackCString();
+                mode = unpacker.unpackCString();
+                break;
         }
     }
 }

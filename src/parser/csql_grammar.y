@@ -111,6 +111,7 @@ extern int g_msg[1024];
 extern int msg_ptr;
 extern int is_dblink_query_string;
 extern int expecting_pl_lang_spec;
+extern int expecting_pkg_plcsql_text;
 extern int expecting_trigger_plcsql_block;
 extern int yylex(void);
 
@@ -599,6 +600,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <boolean> opt_cascade
 %type <boolean> opt_cascade_constraints
 %type <number> plcsql_text
+%type <number> opt_body
 %type <number> opt_replace
 %type <number> system_object
 %type <number> on_system_object
@@ -741,6 +743,9 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <node> serial_name
 %type <node> synonym_name_without_dot
 %type <node> synonym_name
+%type <node> package_name_without_dot
+%type <node> package_name_list
+%type <node> proc_or_pkg_name_list
 %type <node> procedure_or_function_name_without_dot
 %type <node> procedure_or_function_name
 %type <node> procedure_or_function_name_list
@@ -787,7 +792,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <node> delete_stmt
 %type <node> author_cmd_list
 %type <node> authorized_cmd
-%type <node> authorized_execute_procedure_cmd
+%type <node> authorized_execute_proc_or_pkg_cmd
 %type <node> opt_password
 %type <node> opt_groups
 %type <node> opt_members
@@ -972,6 +977,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <node> simple_path_id_list
 %type <node> generic_function
 %type <node> generic_function_for_call
+%type <node> routine_name_for_call
 %type <node> opt_on_target
 %type <node> generic_function_id
 %type <node> pred_lhs
@@ -988,8 +994,8 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <node> grant_head
 %type <node> grant_cmd
 %type <node> revoke_cmd
-%type <node> grant_proc_cmd
-%type <node> revoke_proc_cmd
+%type <node> grant_proc_or_pkg_cmd
+%type <node> revoke_proc_or_pkg_cmd
 %type <node> opt_from_table_spec_list
 %type <node> method_file_list
 %type <node> incr_arg_name_list__inc
@@ -1477,6 +1483,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token Union
 %token UNIQUE
 %token UNKNOWN
+%token UNMATCHED_ENDS
 %token UNTERMINATED_STRING
 %token UNTERMINATED_IDENTIFIER
 %token UNTERMINATED_PL_LANG_SPEC
@@ -1562,6 +1569,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> BIT_AND
 %token <cptr> BIT_OR
 %token <cptr> BIT_XOR
+%token <cptr> BODY
 %token <cptr> BUFFER
 %token <cptr> CALLER
 %token <cptr> CACHE
@@ -1696,6 +1704,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> OVER
 %token <cptr> PATH
 %token <cptr> OWNER
+%token <cptr> PACKAGE
 %token <cptr> PAGE
 %token <cptr> PARALLEL
 %token <cptr> PARALLEL_ENABLE
@@ -1929,6 +1938,7 @@ stmt
                         g_plcsql_text_pos = -1;
                         is_in_sp_func_type = false;
                         assert(expecting_pl_lang_spec == 0); // initialized in parser_main() or parse_one_statement()
+                        assert(expecting_pkg_plcsql_text == 0); // initialized in parser_main() or parse_one_statement()
 		}}
 	stmt_
 		{{
@@ -3013,6 +3023,61 @@ create_stmt
 		}}
 	| CREATE					/* 1 */
 	  opt_or_replace               		        /* 2 */
+	  PACKAGE					/* 3 */
+                {                                       /* 4 */
+                  // This action comes before opt_body, where the parser can split on BODY, a non-reserved keyword
+                  // (CREATE PACKAGE body AS ...). An action is deferred while the parser is split, and then
+                  // expecting_pkg_plcsql_text would be set too late, after the lexer has read IS or AS.
+		  PT_NODE *node = parser_new_node (this_parser, PT_CREATE_PACKAGE);
+		  parser_push_hint_node (node);
+                  expecting_pkg_plcsql_text = 1;
+		  push_msg(MSGCAT_SYNTAX_INVALID_CREATE_PACKAGE);
+                }
+          opt_body                                      /* 5 */
+	  package_name_without_dot                      /* 6 */
+	  is_or_as plcsql_text                          /* 7, 8 */
+	  opt_comment_spec				/* 9 */
+		{{
+                        pop_msg();
+
+                        PT_NODE *node = parser_pop_hint_node ();
+                        assert (node);
+
+                        // package blocks after IS/AS have the same syntax as SP body
+			PT_NODE *plcsql_block = parser_new_node (this_parser, PT_SP_BODY);
+			if (plcsql_block)
+			  {
+			    plcsql_block->info.sp_body.lang = SP_LANG_PLCSQL;
+                            if (g_query_string) {
+                                plcsql_block->info.sp_body.impl = pt_create_string_literal_node_w_charset_coll(
+                                        g_query_string + g_plcsql_text_pos, $8);
+                            } else {
+                                // loaddb -s <file> or csql -i <file> --no-single-line: no original buffer.
+                                // Get the SQL user text and the block from the file, as for stored procedures.
+                                assert(this_parser->original_buffer == NULL);
+                                assert(this_parser->file);
+
+                                int start = @1.buffer_pos - 6;  // 6 : length of "create"
+                                int spec_start = @7.buffer_pos; // right after is_or_as
+                                int spec_end = @8.buffer_pos;
+                                int end = @$.buffer_pos;
+                                if (pt_set_plcsql_body_impl(node, plcsql_block, start, spec_start, spec_end, end) < 0) {
+                                    PT_ERROR (this_parser, node, "failed to get the user SQL from the input file");
+                                }
+                            }
+			  }
+                        node->info.pkg.block = plcsql_block;
+
+                        node->info.pkg.or_replace = $2;
+                        node->info.pkg.for_body = $5;
+                        node->info.pkg.name = $6;
+                        node->info.pkg.comment = $9;
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| CREATE					/* 1 */
+	  opt_or_replace               		        /* 2 */
 	  PROCEDURE					/* 3 */
 		{ 					/* 4 */
 		  PT_NODE* node = parser_new_node (this_parser, PT_CREATE_STORED_PROCEDURE);
@@ -3378,6 +3443,17 @@ create_stmt
 
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	;
+
+opt_body
+	: /* empty */
+		{{
+			$$ = 0;
+		}}
+	| BODY
+		{{
+			$$ = 1;
 		}}
 	;
 
@@ -4341,6 +4417,45 @@ alter_stmt
 
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+
+		}}
+	| ALTER PACKAGE                 /* 1, 2 */
+	  package_name_without_dot      /* 3 */
+	  opt_owner_clause	        /* 4 */
+	  opt_comment_spec		/* 5 */
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_ALTER_PACKAGE);
+
+			if (node != NULL)
+			  {
+			    node->info.pkg.name = $3;
+			    node->info.pkg.owner = $4;
+			    node->info.pkg.comment = $5;
+			    if ($4 == NULL && $5 == NULL)
+			      {
+			        PT_ERRORm (this_parser, node,
+			                   MSGCAT_SET_PARSER_SYNTAX,
+			                   MSGCAT_SYNTAX_INVALID_ALTER);
+			      }
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER PACKAGE                 /* 1, 2 */
+	  package_name_without_dot      /* 3 */
+	  COMPILE	                /* 4 */
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_ALTER_PACKAGE);
+
+			if (node != NULL)
+			  {
+			    node->info.pkg.name = $3;
+			    node->info.pkg.recompile = 1;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
 	| ALTER SENSITIVITY LABEL GRADE sensitivity_label_name opt_sensitivity_label_level opt_comment_spec
 		{{
@@ -4839,6 +4954,22 @@ drop_stmt
 			      {
 				PT_ERROR (this_parser, node, "PUBLIC SYNONYM is not supported.");
 			      }
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+
+		}}
+        | DROP PACKAGE opt_body opt_if_exists package_name_list
+		{{
+
+			PT_NODE *node = parser_new_node (this_parser, PT_DROP_PACKAGE);
+
+			if (node)
+			  {
+			    node->info.pkg.for_body = $3;
+			    node->info.pkg.if_exists = $4;
+			    node->info.pkg.name = $5;
 			  }
 
 			$$ = node;
@@ -5997,6 +6128,26 @@ synonym_name
 		}
 	;
 
+package_name_without_dot
+	: user_specified_name_without_dot
+		{
+			$$ = $1;
+		}
+	;
+
+package_name_list
+	: package_name_list ',' package_name_without_dot
+		{{
+			$$ = parser_make_link ($1, $3);
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| package_name_without_dot
+		{{
+			$$ = $1;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	;
+
 procedure_or_function_name_without_dot
 	: user_specified_name_without_dot
 		{
@@ -6012,17 +6163,30 @@ procedure_or_function_name
 	;
 
 procedure_or_function_name_list
-	: procedure_or_function_name_list ',' procedure_or_function_name
+	: procedure_or_function_name_list ',' procedure_or_function_name_without_dot
 		{{
 			$$ = parser_make_link($1, $3);
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
-	| procedure_or_function_name
+	| procedure_or_function_name_without_dot
 		{{
 			$$ = $1;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
 	;
+
+proc_or_pkg_name_list
+        : proc_or_pkg_name_list ',' user_specified_name_without_dot
+		{{
+			$$ = parser_make_link($1, $3);
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | user_specified_name_without_dot
+		{{
+			$$ = $1;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        ;
 
 opt_partition_spec
 	: /* empty */
@@ -8682,7 +8846,7 @@ auth_stmt
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
-        | revoke_proc_cmd procedure_or_function_name_list from_id_list
+        | revoke_proc_or_pkg_cmd proc_or_pkg_name_list from_id_list
 		{{
 			PT_NODE *node = parser_new_node (this_parser, PT_REVOKE);
 
@@ -8728,18 +8892,18 @@ grant_cmd
 		{ pop_msg(); }
 		{ $$ = $3; }
 
-grant_proc_cmd
+grant_proc_or_pkg_cmd
         : GRANT
 		{ push_msg(MSGCAT_SYNTAX_MISSING_AUTH_COMMAND_LIST); }
-	  authorized_execute_procedure_cmd
+	  authorized_execute_proc_or_pkg_cmd
 		{ pop_msg(); }
 		{ $$ = $3; }
 	;
 
-revoke_proc_cmd
+revoke_proc_or_pkg_cmd
         : REVOKE
 		{ push_msg(MSGCAT_SYNTAX_MISSING_AUTH_COMMAND_LIST); }
-	  authorized_execute_procedure_cmd
+	  authorized_execute_proc_or_pkg_cmd
 		{ pop_msg(); }
 		{ $$ = $3; }
 	;
@@ -8787,7 +8951,7 @@ grant_head
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
-        | grant_proc_cmd procedure_or_function_name_list to_id_list
+        | grant_proc_or_pkg_cmd proc_or_pkg_name_list to_id_list
 		{{
 			PT_NODE *node = parser_new_node (this_parser, PT_GRANT);
 
@@ -8884,13 +9048,24 @@ author_cmd_list
 		}}
 	;
 
-authorized_execute_procedure_cmd
+authorized_execute_proc_or_pkg_cmd
         : EXECUTE ON_ PROCEDURE
                 {{
 			PT_NODE *node = parser_new_node (this_parser, PT_AUTH_CMD);
 			if (node)
 			  {
 			    node->info.auth_cmd.auth_cmd = PT_EXECUTE_PROCEDURE_PRIV;
+                            node->info.auth_cmd.attr_mthd_list = NULL;
+			  }
+                        $$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+                }}
+        | EXECUTE ON_ PACKAGE
+                {{
+			PT_NODE *node = parser_new_node (this_parser, PT_AUTH_CMD);
+			if (node)
+			  {
+			    node->info.auth_cmd.auth_cmd = PT_EXECUTE_PACKAGE_PRIV;
                             node->info.auth_cmd.attr_mthd_list = NULL;
 			  }
                         $$ = node;
@@ -12217,7 +12392,9 @@ pl_language_spec
 plcsql_text
         : plcsql_text plcsql_text_part
 		{{
-                        $$ = $1 + strlen($2);
+                        // the length in the original text, not the sum of the lengths of the parts:
+                        // a string with backslash escapes (no_backslash_escapes=no) is shorter than what the user wrote
+                        $$ = @$.buffer_pos - g_query_string_pos - g_plcsql_text_pos;
 		}}
         | plcsql_text_part
 		{{
@@ -17775,8 +17952,37 @@ generic_function
 		}}
 	;
 
+routine_name_for_call
+	: procedure_or_function_name
+		{{
+			$$ = $1;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| identifier DOT identifier DOT identifier
+		{{
+			/* <user>.<package>.<routine>, held whole as the unique name of a package routine is */
+			PT_NODE *user = $1;
+			PT_NODE *pkg = $3;
+			PT_NODE *name = $5;
+
+			if (user && pkg && name)
+			  {
+			    char *full_name = pt_append_string (this_parser, user->info.name.original, ".");
+			    full_name = pt_append_string (this_parser, full_name, pkg->info.name.original);
+			    full_name = pt_append_string (this_parser, full_name, ".");
+			    full_name = pt_append_string (this_parser, full_name, name->info.name.original);
+			    name->info.name.original = full_name;
+			    parser_free_tree (this_parser, user);
+			    parser_free_tree (this_parser, pkg);
+			  }
+
+			$$ = name;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	;
+
 generic_function_for_call        
-	: procedure_or_function_name 
+	: routine_name_for_call
         {
             if (pwd_info.parser_call_check)
             {
@@ -21046,6 +21252,7 @@ identifier
 	| BIT_AND                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| BIT_OR                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| BIT_XOR                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| BODY                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| BUFFER                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CALLER                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CACHE                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
@@ -21176,6 +21383,7 @@ identifier
 	| ORDINALITY             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| OVER                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| OWNER                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| PACKAGE                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| PAGE                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| PARALLEL               {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| PARALLEL_ENABLE        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
@@ -24410,6 +24618,7 @@ parser_main (PARSER_CONTEXT * parser)
 
   is_dblink_query_string = 0;
   expecting_pl_lang_spec = 0;
+  expecting_pkg_plcsql_text = 0;
   expecting_trigger_plcsql_block = 0;
   csql_yylloc.buffer_pos=0;
 
@@ -24528,6 +24737,7 @@ parse_one_statement (int state)
 
   is_dblink_query_string = 0;
   expecting_pl_lang_spec = 0;
+  expecting_pkg_plcsql_text = 0;
   expecting_trigger_plcsql_block = 0;
   csql_yylloc.buffer_pos=0;
 

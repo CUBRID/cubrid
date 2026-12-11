@@ -215,7 +215,7 @@ $set 5 MSGCAT_SET_ERROR
 143 Encountered a class with no owner.
 144 Unable to access user object.
 145 Cannot issue grant/revoke commands to yourself.
-146 Cannot issue GRANT/REVOKE to owner of a %1$s.
+146 Cannot issue GRANT to owner of a %1$s.
 147 No GRANT option.
 148 Cannot obtain write lock on authorization object.
 149 Cannot create instance of authorization object.
@@ -1578,7 +1578,24 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1434 The out-of-row value with head OOS OID %1$d|%2$d|%3$d of the change logged at %4$lld|%5$d cannot be read from the log or the OOS file for CDC or flashback.
 
-1435 Last Error
+1435 Package "%1$s" already exists.
+1436 Package Body "%1$s" already exists.
+1437 Package "%1$s" does not exist.
+1438 Package Body "%1$s" does not exist.
+1439 Package compile error: %1$s
+1440 The owner or a member of DBA group can %1$s a package.
+1441 Dropping a system generated package is not allowed.
+1442 Package procedure's unique name must be shorter than 255 bytes.
+1443 Duplicate package name '%1$s' in the name list.
+
+1444 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+
+1445 %1$s cannot be applied to package routine '%2$s'.
+1446 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1447 Creating a system generated package or its body is not allowed.
+1448 Altering a system generated package is not allowed.
+
+1449 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -1747,6 +1764,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 139 Precision cannot be specified for argument types and return types ​​of stored procedures and functions.
 140 FILL_FACTOR argument must be between %1$d and %2$d.
 141 Length of a sensitivity label name must be between 1 and %1$d bytes.
+142 invalid create package.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.
@@ -2106,6 +2124,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 351 GRADE is required for a sensitivity label.
 352 Column "%1$s" of "%2$s" is specified more than once for a sensitivity label.
 
+353 Package "%1$s" does not exist.
+354 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME
@@ -2412,3 +2432,5 @@ $set 17 MSGCAT_SET_GLOSSARY
 4 server
 5 synonym
 6 procedure
+7 package
+8 function

@@ -30,30 +30,36 @@
 
 package com.cubrid.plcsql.compiler.ast;
 
+import com.cubrid.jsp.data.CompileResponse;
+import com.cubrid.plcsql.compiler.DBTypeAdapter;
+import com.cubrid.plcsql.compiler.serverapi.ServerConstants;
 import com.cubrid.plcsql.compiler.visitor.AstVisitor;
 import org.antlr.v4.runtime.ParserRuleContext;
 
-public class DeclVar extends DeclIdTypeSpeced {
+public class DeclVar extends DeclIdTypeDeclared {
 
     @Override
     public <R> R accept(AstVisitor<R> visitor) {
         return visitor.visitDeclVar(this);
     }
 
-    public final String name;
     public final TypeSpec typeSpec;
     public final boolean notNull;
-    public final Expr val;
+    public Expr val; // given in the visit of the declaration (see ParseTreeConverter)
 
     // the record :OBJ of a correlation name of a trigger, when the request names the
     // correlation names to check the block
     public boolean isCorrelationName = false;
 
     public DeclVar(
-            ParserRuleContext ctx, String name, TypeSpec typeSpec, boolean notNull, Expr val) {
-        super(ctx);
+            ParserRuleContext ctx,
+            String name,
+            String comment,
+            TypeSpec typeSpec,
+            boolean notNull,
+            Expr val) {
+        super(ctx, name, comment);
 
-        this.name = name;
         this.typeSpec = typeSpec;
         this.notNull = notNull;
         this.val = val;
@@ -64,12 +70,18 @@ public class DeclVar extends DeclIdTypeSpeced {
     }
 
     @Override
-    public String name() {
-        return name;
+    public String kind() {
+        return "variable";
     }
 
     @Override
-    public String kind() {
-        return "variable";
+    public void addAsPkgItem(CompileResponse resp) {
+        resp.addPkgVar(
+                DBTypeAdapter.getPkgVarDbType(typeSpec.type),
+                typeSpec.type.prec,
+                typeSpec.type.scale,
+                (notNull ? ServerConstants.PKG_VAR_NOT_NULL : 0),
+                name,
+                comment);
     }
 }
