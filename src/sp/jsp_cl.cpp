@@ -278,7 +278,7 @@ bool
 jsp_is_lookup_failure (int error)
 {
   return ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
-    || error == ER_INTERRUPTED;
+	 || error == ER_INTERRUPTED;
 }
 
 int
