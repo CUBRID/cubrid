@@ -4298,7 +4298,9 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
       else
 	{
 	  /* Getting here means there were NO vclasses.  all classes involved are "real" classes, so don't rewrite this
-	   * tree. */
+	   * tree. CBRD-27976: the copies of the classes taken for the authorization check are not used */
+	  parser_free_tree (parser, real_classes);
+	  real_classes = NULL;
 	}
 
       /* free intermediate tree */
