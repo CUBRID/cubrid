@@ -258,6 +258,35 @@ sl_print_insert_att_names (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments
     }
 }
 
+/*
+ * sl_print_value - print a value as SQL that assigns it to its column when the SQL log is replayed
+ *
+ * Note: a BLOB or CLOB value is printed as an explicit conversion, BIT_TO_BLOB (X'..') or CHAR_TO_CLOB ('..'):
+ *       describe_value () prints a BLOB as BLOB'..', which the parser does not accept, and a CLOB as a bare string.
+ */
+static void
+sl_print_value (string_buffer & strbuf, db_value_printer & printer, const DB_VALUE * value)
+{
+  switch (DB_VALUE_TYPE (value))
+    {
+    case DB_TYPE_BLOB:
+      strbuf ("BIT_TO_BLOB(X'");
+      printer.describe_data (value);
+      strbuf ("')");
+      break;
+
+    case DB_TYPE_CLOB:
+      strbuf ("CHAR_TO_CLOB(");
+      printer.describe_value (value);
+      strbuf (")");
+      break;
+
+    default:
+      printer.describe_value (value);
+      break;
+    }
+}
+
 static void
 sl_print_insert_att_values (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, int num_assignments)
 {
@@ -265,13 +294,13 @@ sl_print_insert_att_values (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignment
 
   if (num_assignments > 0)
     {
-      printer.describe_value (assignments[0]->variable);
+      sl_print_value (strbuf, printer, assignments[0]->variable);
     }
 
   for (int i = 1; i < num_assignments; i++)
     {
       strbuf += ',';
-      printer.describe_value (assignments[i]->variable);
+      sl_print_value (strbuf, printer, assignments[i]->variable);
     }
 }
 
@@ -355,7 +384,7 @@ sl_print_update_att_set (string_buffer & strbuf, OBJ_TEMPASSIGN ** assignments, 
 	}
       is_first = false;
       strbuf ("\"%s\"=", assignments[i]->att->header.name);
-      printer.describe_value (assignments[i]->variable);
+      sl_print_value (strbuf, printer, assignments[i]->variable);
     }
 }
 
