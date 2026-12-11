@@ -527,7 +527,8 @@ createdb (UTIL_FUNCTION_ARG * arg)
 				 CREATE_DB_PAGE_SIZE_L, db_page_str);
 	  goto error_exit;
 	}
-      db_page_size = (int) v;
+      /* check the range on UINT64 first; a value of 2G or more is truncated by the int cast */
+      db_page_size = (v > IO_MAX_PAGE_SIZE) ? IO_MAX_PAGE_SIZE : (int) v;
     }
   make_valid_page_size (&db_page_size);
 
@@ -585,7 +586,8 @@ createdb (UTIL_FUNCTION_ARG * arg)
 				 CREATE_LOG_PAGE_SIZE_L, log_page_str);
 	  goto error_exit;
 	}
-      log_page_size = (int) v;
+      /* check the range on UINT64 first; a value of 2G or more is truncated by the int cast */
+      log_page_size = (v > IO_MAX_PAGE_SIZE) ? IO_MAX_PAGE_SIZE : (int) v;
     }
   make_valid_page_size (&log_page_size);
 
