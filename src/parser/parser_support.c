@@ -12722,10 +12722,12 @@ pt_mk_spec_derived_dblink_table (PARSER_CONTEXT * parser, PT_NODE * from_tbl)
   class_spec_info->remote_server_name = NULL;
 
   // alias table_name
-  PARSER_VARCHAR *var_buf = 0;
+  /* Keep the raw identifier text, as remote_table_name above. The printed text is quoted when the name
+   * needs it, and kept as a name it is quoted once more in a stored view definition, which fails to parse. */
   if (class_spec_info->range_var)
     {				/* alias table name */
-      var_buf = pt_print_bytes (parser, class_spec_info->range_var);
+      new_range_var->info.name.original =
+	pt_append_string (parser, NULL, class_spec_info->range_var->info.name.original);
     }
   else
     {
@@ -12734,10 +12736,17 @@ pt_mk_spec_derived_dblink_table (PARSER_CONTEXT * parser, PT_NODE * from_tbl)
        * What if the remote table and local table name are the same?
        * In the case of "<server_name>_<table_naem>", it is necessary to review the length limitation.  
        */
-      var_buf = pt_print_bytes (parser, class_spec_info->entity_name);
-    }
+      const char *owner_name = class_spec_info->entity_name->info.name.resolved;
+      const char *exposed_name = NULL;
 
-  new_range_var->info.name.original = pt_append_string (parser, NULL, (char *) var_buf->bytes);
+      if (owner_name && owner_name[0])
+	{
+	  exposed_name = pt_append_string (parser, NULL, owner_name);
+	  exposed_name = pt_append_string (parser, exposed_name, ".");
+	}
+      new_range_var->info.name.original =
+	pt_append_string (parser, exposed_name, class_spec_info->entity_name->info.name.original);
+    }
 
 
   derived_spec->info.dblink_table.qstr = class_spec_info->entity_name;;
