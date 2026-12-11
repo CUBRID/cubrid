@@ -91,6 +91,7 @@ namespace cubxasl
     qfile_list_id *list_id;	        /* used for distinct handling */
     qfile_list_id *group_list_id;	/* file containing group headers */
     qfile_list_id *order_list_id;	/* file containing group values */
+    qfile_list_id *sort_key_end_list_id;	/* file containing group tuple counts at sort key group ends */
     int curr_group_tuple_count;		/* tuples in current group */
     int curr_group_tuple_count_nn;	/* tuples in current group with non-NULL values */
     int curr_sort_key_tuple_count;	/* tuples sharing current sort key */
