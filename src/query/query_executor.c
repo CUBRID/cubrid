@@ -2830,6 +2830,11 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 
   xasl->query_in_progress = true;
 #if SERVER_MODE
+  if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL))
+    {
+      /* the statement's executors go here, whatever route the clear below takes to their blocks (CBRD-28247) */
+      delete_parallel_query_executors (xasl);
+    }
   if (xasl->px_executor)
     {
       delete xasl->px_executor;
