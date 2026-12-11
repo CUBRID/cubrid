@@ -1,6 +1,6 @@
 # Replaces the unmaintained github.com/jitterbit/get-changed-files action.
 name: 'Get changed files'
-description: 'List the files the pull request adds, modifies or renames, as found in the checked-out merge commit'
+description: 'For the pull_request event only: list the files the pull request adds, modifies or renames, as found in the checked-out merge commit'
 outputs:
   added_modified:
     description: 'Space-separated list of file paths that exist in the checked-out merge commit (removed files are excluded)'
@@ -16,13 +16,24 @@ runs:
         # files of the checked-out tree, so the list cannot drift from the commit being checked
         # (unlike the PR files API, which returns the PR's current files), and it has no file
         # count limit (unlike the compare API, which returns at most 300 files).
+        # On other events (push, pull_request_target, ...) github.sha is not such a merge commit
+        # and the diff would list only part of the change, so the list is left empty instead.
         sha='${{ github.sha }}'
-        # The checkout is shallow (depth 1); fetch the merge commit's parents as well.
+        files=""
         # --diff-filter=d drops removed files. A renamed file shows up under its new path, and is
         # checked like any other file: a rename may change the content or the extension
         # (e.g. .c -> .cpp switches the style checker), so it must not bypass the checks.
-        if git fetch --no-tags --no-recurse-submodules --depth=2 origin "$sha" \
-           && files=$(git -c core.quotePath=false diff --name-only --diff-filter=d "${sha}^1" "$sha"); then
+        #
+        # The default checkout is shallow (depth 1), so fetch the merge commit's parents unless
+        # they are already present. Never fetch into a full-history checkout: --depth there would
+        # make it shallow.
+        if [ "$(git rev-parse --is-shallow-repository)" = "true" ] \
+           && ! git cat-file -e "${sha}^2" 2>/dev/null \
+           && ! git fetch --no-tags --no-recurse-submodules --depth=2 origin "$sha"; then
+          echo "::warning::Could not fetch the parents of ${sha}; the file checks are skipped."
+        elif ! git cat-file -e "${sha}^2" 2>/dev/null; then
+          echo "::warning::${sha} is not a pull request merge commit (this action supports the pull_request event only); the file checks are skipped."
+        elif files=$(git -c core.quotePath=false diff --name-only --diff-filter=d "${sha}^1" "$sha"); then
           files=$(printf '%s' "$files" | tr '\n' ' ')
         else
           echo "::warning::Could not list the changed files of ${sha}; the file checks are skipped."
