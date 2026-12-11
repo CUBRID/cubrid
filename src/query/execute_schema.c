@@ -2022,7 +2022,10 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	case PT_RENAME_ATTR_MTHD:
 	  {
 	    /* Altering the column name does affect the histogram. Drop histogram before renaming the column. */
-	    if (alter->info.alter.alter_clause.rename.old_name != NULL)
+	    /* read this clause, not the statement's first one: the members of alter_clause overlay each other, and
+	     * the first clause of "ADD COLUMN ..., RENAME COLUMN ..." has no old_name */
+	    assert (crt_clause->node_type == PT_ALTER);
+	    if (crt_clause->info.alter.alter_clause.rename.old_name != NULL)
 	      {
 		const char *attr_name = crt_clause->info.alter.alter_clause.rename.old_name->info.name.original;
 		if (attr_name != NULL)
@@ -4729,15 +4732,15 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
 				 int *out_histogram_skipped)
 {
   int error = NO_ERROR;
-  int bucket_count, nnames = 0, bucket_count_min, bucket_count_max;
+  int bucket_count, bucket_count_min, bucket_count_max;
   bool with_fullscan = false;
   char *attname = NULL;
-  PT_NODE *cur_column = NULL;
   int is_partition = DB_NOT_PARTITIONED_CLASS;
   DB_TYPE attr_type = DB_TYPE_NULL;
 
-  /* fill infos for catlaog table */
-  nnames = pt_length_of_list (histogram_info->target_columns);
+  /* every caller asks for all the columns of the class; there is no per-column request */
+  assert (obj != NULL && histogram_info != NULL);
+  assert (histogram_info->target_columns == NULL);
   /* no explicit WITH n BUCKETS: UPDATE STATISTICS passes -1 and ANALYZE passes 0 -- both
    * mean "use the default". Treating only 0 as the default let the -1 fall through to the
    * range clamp below and every UPDATE STATISTICS histogram was built with the parameter's
@@ -4756,7 +4759,6 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
       bucket_count = bucket_count_max;
     }
 
-  cur_column = histogram_info->target_columns;
   with_fullscan = histogram_info->with_fullscan ? true : false;
 
   bool trace_on = prm_get_bool_value (PRM_ID_QUERY_TRACE);
@@ -4771,9 +4773,8 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
 	       histogram_info->random_seed ? ", random seed" : "");
     }
 
-  /* Update statistics for the class. For the all-columns histogram path (nnames == 0) this is
-   * DEFERRED to after the histogram build so it can reuse that scan's NDV and skip its own NDV
-   * full scan; see below. The named-columns path keeps the standalone update here. */
+  /* The class statistics are updated after the histogram build, so that they reuse that scan's NDV and skip
+   * an NDV full scan of their own; see below. */
   if (do_histogram == DO_HISTOGRAM_CREATE)
     {
       /* Class statistics and histogram catalog rows are written in several steps below; a failure
@@ -4783,17 +4784,6 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
       error = tran_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
       if (error != NO_ERROR)
 	{
-	  return error;
-	}
-    }
-
-  if (do_histogram == DO_HISTOGRAM_CREATE && nnames != 0)
-    {
-      error = sm_update_statistics (obj, with_fullscan);
-      if (error != NO_ERROR)
-	{
-	  /* a partitioned class updates its partitions one by one; roll back the ones already done */
-	  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
 	  return error;
 	}
     }
@@ -4808,289 +4798,200 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
       return error;
     }
 
-  if (nnames == 0)
+  SM_ATTRIBUTE *att;
+  int trace_n_histogrammable = 0, trace_n_skipped = 0, trace_n_dropped = 0;
+  int att_index, n_atts = 0;
+  char attname_buf[DB_MAX_IDENTIFIER_LENGTH + 1];
+
+  for (att = (DB_ATTRIBUTE *) db_get_attributes_force (obj); att != NULL; att = db_attribute_next (att))
     {
-      SM_ATTRIBUTE *att;
-      int trace_n_histogrammable = 0, trace_n_skipped = 0, trace_n_dropped = 0;
-      int att_index, n_atts = 0;
-      char attname_buf[DB_MAX_IDENTIFIER_LENGTH + 1];
-
-      for (att = (DB_ATTRIBUTE *) db_get_attributes_force (obj); att != NULL; att = db_attribute_next (att))
-	{
-	  n_atts++;
-	}
-
-      /* Walk the attributes by position, re-reading the list each time, and keep the name in a
-       * local buffer: the calls in the body are server round trips and one of them DECACHES the
-       * class -- sm_add_histogram () rolls its insert back to its own savepoint when another
-       * session created the same row first -- which frees the SM_ATTRIBUTEs (and the name) this
-       * loop would otherwise still point into.  db_get_attributes_force () recaches a decached
-       * class; if a concurrent DDL shortened the list, the walk ends early. */
-      for (att_index = 0; att_index < n_atts; att_index++)
-	{
-	  int i;
-
-	  att = (DB_ATTRIBUTE *) db_get_attributes_force (obj);
-	  for (i = 0; i < att_index && att != NULL; i++)
-	    {
-	      att = db_attribute_next (att);
-	    }
-	  if (att == NULL)
-	    {
-	      break;
-	    }
-
-	  strncpy (attname_buf, (const char *) att->header.name, sizeof (attname_buf) - 1);
-	  attname_buf[sizeof (attname_buf) - 1] = '\0';
-	  attname = attname_buf;
-	  if (do_histogram == DO_HISTOGRAM_DROP)
-	    {
-	      error = sm_drop_histogram (obj, attname);
-	      if (error != NO_ERROR && error != ER_LC_UNKNOWN_CLASSNAME)
-		{
-		  return error;
-		}
-	      if (error == NO_ERROR)
-		{
-		  trace_n_dropped++;
-		}
-	    }
-	  else if (do_histogram == DO_HISTOGRAM_CREATE)
-	    {
-	      /* type check for the attribute */
-	      attr_type = TP_DOMAIN_TYPE (att->domain);
-	      if (!is_histogrammable_type (attr_type))
-		{
-		  /* not an error: the column simply gets no histogram. The per-column notice
-		   * is trace-only; the statement prints one aggregated count in its summary */
-		  trace_n_skipped++;
-		  if (trace_on)
-		    {
-		      fprintf (stdout, "TRACE   histogram: column %s skipped (type not supported)\n", attname);
-		    }
-		  continue;
-		}
-	      trace_n_histogrammable++;
-
-	      /* create the histogram catalog entry; the actual histogram is built once, below,
-	       * in a single shared heap scan across all columns */
-	      error = sm_add_histogram (obj, attname, bucket_count, with_fullscan);
-	      if (error != NO_ERROR && error != ER_LC_CLASSNAME_EXIST)
-		{
-		  /* dump_histogram () answers NO_ERROR for an error it prints: keep the error itself, or the caller
-		   * takes a class whose statistics were never updated (they are updated after this loop) for a
-		   * finished one */
-		  if (!quiet)
-		    {
-		      (void) dump_histogram (obj, attname, attr_type, false, error, stdout);
-		    }
-		  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-		  return error;
-		}
-	    }
-	}
-
-      if (out_histogram_skipped != NULL)
-	{
-	  *out_histogram_skipped = trace_n_skipped;
-	}
-      if (trace_on && do_histogram == DO_HISTOGRAM_DROP)
-	{
-	  fprintf (stdout, "TRACE   histogram: dropped %d histogram(s)\n", trace_n_dropped);
-	}
-      else if (trace_on && do_histogram == DO_HISTOGRAM_CREATE)
-	{
-	  fprintf (stdout, "TRACE   histogram: %d histogrammable column(s), %d skipped\n",
-		   trace_n_histogrammable, trace_n_skipped);
-	}
-
-      /* single heap scan builds the histograms for every histogrammable column at once
-       * (instead of one full scan per column), then dump each result */
-      if (do_histogram == DO_HISTOGRAM_CREATE)
-	{
-	  struct timeval trace_t0, trace_t1;
-
-	  if (trace_on)
-	    {
-	      gettimeofday (&trace_t0, NULL);
-	    }
-	  /* one heap scan yields all histogram blobs AND per-column NDV + row count. The blobs are
-	   * COLLECTED (not yet written to the catalog); UPDATE STATISTICS reuses the NDV/row count from
-	   * the same scan, and the histograms are written only after it succeeds -- so a failed stats
-	   * update never leaves new histograms beside stale class statistics. */
-	  CLASS_ATTR_NDV ndv_info = CLASS_ATTR_NDV_INITIALIZER;
-	  INT64 hist_total_rows = 0;
-	  INT64 hist_pages_seen = 0, hist_pages_kept = 0;
-	  HISTOGRAM_COLLECT hist_collect = HISTOGRAM_COLLECT_INITIALIZER;
-	  error =
-	    analyze_classes_multi_by_reservoir (NULL, db_get_class_name (obj), bucket_count, with_fullscan ? 1 : 0,
-						histogram_info->random_seed, obj, &ndv_info, &hist_total_rows,
-						&hist_collect, &hist_pages_seen, &hist_pages_kept);
-	  if (error == NO_ERROR)
-	    {
-	      error = sm_update_statistics (obj, with_fullscan, &ndv_info);
-	    }
-	  if (error == NO_ERROR)
-	    {
-	      error = store_collected_histograms (obj, &hist_collect, with_fullscan);
-	    }
-	  histogram_collect_clear (&hist_collect);
-	  if (ndv_info.attr_ndv != NULL)
-	    {
-	      free_and_init (ndv_info.attr_ndv);
-	    }
-	  if (error != NO_ERROR)
-	    {
-	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-	      return error;
-	    }
-	  if (trace_on)
-	    {
-	      gettimeofday (&trace_t1, NULL);
-	      /* report what the scan actually did (the header line above only shows the REQUESTED
-	       * mode): full scan vs realized page sampling, the realized fraction, and whether the
-	       * stored NDV is the exact HLL count or the Duj1 sample extrapolation */
-	      if (hist_pages_seen > 0 && hist_pages_kept < hist_pages_seen)
-		{
-		  fprintf (stdout, "TRACE   histogram: single heap scan SAMPLED %lld of %lld data page(s) (%.2f%%),"
-			   " population estimated at %lld row(s); NDV extrapolated (Duj1); histograms built,"
-			   " class statistics refreshed and histograms stored in %.1f ms\n",
-			   (long long) hist_pages_kept, (long long) hist_pages_seen,
-			   100.0 * (double) hist_pages_kept / (double) hist_pages_seen, (long long) hist_total_rows,
-			   (trace_t1.tv_sec - trace_t0.tv_sec) * 1000.0 +
-			   (trace_t1.tv_usec - trace_t0.tv_usec) / 1000.0);
-		}
-	      else
-		{
-		  fprintf (stdout, "TRACE   histogram: single FULL heap scan of %lld data page(s), %lld row(s);"
-			   " NDV exact (HLL); histograms built, class statistics refreshed and histograms stored"
-			   " in %.1f ms\n", (long long) hist_pages_seen, (long long) hist_total_rows,
-			   (trace_t1.tv_sec - trace_t0.tv_sec) * 1000.0 +
-			   (trace_t1.tv_usec - trace_t0.tv_usec) / 1000.0);
-		}
-	    }
-	  /* the attribute list is read again here on purpose: the store step above can decache the
-	   * class (store_one_histogram () recreates a row a concurrent DROP HISTOGRAM removed, and
-	   * that goes through sm_add_histogram ()'s savepoint).  dump_histogram () itself only reads,
-	   * so the pointer stays valid for the rest of this walk. */
-	  for (att = (DB_ATTRIBUTE *) db_get_attributes_force (obj); (!quiet || trace_on) && att != NULL;
-	       att = db_attribute_next (att))
-	    {
-	      attr_type = TP_DOMAIN_TYPE (att->domain);
-	      if (!is_histogrammable_type (attr_type))
-		{
-		  continue;
-		}
-	      /* the statistics and histograms are already stored; the dump is presentation only, so a failed
-	       * printout must not roll back the successful update. The error stack level makes its failure
-	       * ignorable, but an ended transaction stops the walk: the class may be decached. */
-	      er_stack_push ();
-	      error = dump_histogram (obj, (char *) att->header.name, attr_type, false, NO_ERROR, stdout);
-	      if (error != NO_ERROR && (er_stmt_fail_is_tran_ended () || ER_IS_SERVER_DOWN_ERROR (er_errid ())
-					|| ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ())))
-		{
-		  er_stack_pop_and_keep_error ();
-		  error = er_stmt_fail_is_tran_ended ()? er_stmt_fail_raise () : er_errid ();
-		  break;
-		}
-	      er_stack_pop ();
-	      error = NO_ERROR;
-	    }
-	  if (error != NO_ERROR)
-	    {
-	      return error;
-	    }
-	}
+      n_atts++;
     }
-  /* cur_column advances in the for header: an in-body `continue` (unsupported column type)
-   * must not pin the cursor on the same name for the remaining iterations */
-  for (int i = 0; i < nnames; i++, cur_column = cur_column->next)
+
+  /* Walk the attributes by position, re-reading the list each time, and keep the name in a
+   * local buffer: the calls in the body are server round trips and one of them DECACHES the
+   * class -- sm_add_histogram () rolls its insert back to its own savepoint when another
+   * session created the same row first -- which frees the SM_ATTRIBUTEs (and the name) this
+   * loop would otherwise still point into.  db_get_attributes_force () recaches a decached
+   * class; if a concurrent DDL shortened the list, the walk ends early. */
+  for (att_index = 0; att_index < n_atts; att_index++)
     {
-      attname = (char *) cur_column->info.name.original;
+      int i;
+
+      att = (DB_ATTRIBUTE *) db_get_attributes_force (obj);
+      for (i = 0; i < att_index && att != NULL; i++)
+	{
+	  att = db_attribute_next (att);
+	}
+      if (att == NULL)
+	{
+	  break;
+	}
+
+      strncpy (attname_buf, (const char *) att->header.name, sizeof (attname_buf) - 1);
+      attname_buf[sizeof (attname_buf) - 1] = '\0';
+      attname = attname_buf;
       if (do_histogram == DO_HISTOGRAM_DROP)
 	{
 	  error = sm_drop_histogram (obj, attname);
-	  if (error != NO_ERROR)
+	  if (error == ER_LC_UNKNOWN_CLASSNAME)
+	    {
+	      /* the row went away between the check and the delete: nothing left to drop. Do not carry the error
+	       * to the end of the loop, where it would fail the statement if this is the last column */
+	      er_clear ();
+	      error = NO_ERROR;
+	    }
+	  else if (error != NO_ERROR)
 	    {
 	      return error;
+	    }
+	  else
+	    {
+	      trace_n_dropped++;
 	    }
 	}
       else if (do_histogram == DO_HISTOGRAM_CREATE)
 	{
 	  /* type check for the attribute */
-	  DB_ATTRIBUTE *attribute;
-	  DB_DOMAIN *attr_domain;
-
-	  attribute = db_get_attribute (obj, attname);
-	  if (attribute == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-	      assert (false);
-	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-	      return ER_OBJ_INVALID_ARGUMENTS;
-	    }
-	  attr_domain = db_attribute_domain (attribute);
-	  if (attr_domain == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-	      assert (false);
-	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-	      return ER_OBJ_INVALID_ARGUMENT;
-	    }
-
-	  attr_type = TP_DOMAIN_TYPE (attr_domain);
-
+	  attr_type = TP_DOMAIN_TYPE (att->domain);
 	  if (!is_histogrammable_type (attr_type))
 	    {
-	      /* NOT a failure path: dump_histogram () prints the TYPE-NOT-SUPPORTED notice and
-	       * returns NO_ERROR, so `error` is reset and the statement still succeeds -- the
-	       * statistics refreshed above stand as a normal, committed-with-the-statement effect.
-	       * No savepoint rollback is needed here. */
-	      if (quiet)
+	      /* not an error: the column simply gets no histogram. The per-column notice
+	       * is trace-only; the statement prints one aggregated count in its summary */
+	      trace_n_skipped++;
+	      if (trace_on)
 		{
-		  error = NO_ERROR;	/* same net effect as the printed notice path below */
-		}
-	      else
-		{
-		  error = ER_OBJ_INVALID_ARGUMENTS;
-		  error = dump_histogram (obj, attname, attr_type, false, error, stdout);
+		  fprintf (stdout, "TRACE   histogram: column %s skipped (type not supported)\n", attname);
 		}
 	      continue;
 	    }
-	  /* create histogram catalog entry */
-	  error = sm_add_histogram (obj, attname, bucket_count, with_fullscan);
-	  if (error != NO_ERROR)
-	    {
-	      if (error != ER_LC_CLASSNAME_EXIST)
-		{
-		  /* dump_histogram () answers NO_ERROR for an error it prints: keep the error itself, as the all-columns
-		   * path does, or the statement reports success after the savepoint rollback below */
-		  if (!quiet)
-		    {
-		      (void) dump_histogram (obj, attname, attr_type, false, error, stdout);
-		    }
-		  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-		  return error;
-		}
-	    }
-	  /* update the histogram */
-	  error = analyze_classes (NULL, db_get_class_name (obj), attname, bucket_count, with_fullscan, obj);
-	  if (error != NO_ERROR)
-	    {
-	      /* class statistics were already refreshed above; undo them together with any
-	       * histograms stored for earlier columns instead of persisting a half-updated pair */
-	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-	      return error;
-	    }
+	  trace_n_histogrammable++;
 
-	  error = dump_histogram (obj, attname, attr_type, false, error, stdout);
-	  if (error != NO_ERROR)
+	  /* create the histogram catalog entry; the actual histogram is built once, below,
+	   * in a single shared heap scan across all columns */
+	  error = sm_add_histogram (obj, attname, bucket_count, with_fullscan);
+	  if (error != NO_ERROR && error != ER_LC_CLASSNAME_EXIST)
 	    {
-	      /* only an ended transaction comes back from the printout */
-	      assert (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_ABORTED_DUE_TO_DEADLOCK (error));
+	      /* dump_histogram () answers NO_ERROR for an error it prints: keep the error itself, or the caller
+	       * takes a class whose statistics were never updated (they are updated after this loop) for a
+	       * finished one */
+	      if (!quiet)
+		{
+		  (void) dump_histogram (obj, attname, attr_type, false, error, stdout);
+		}
 	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
 	      return error;
 	    }
+	}
+    }
+
+  if (out_histogram_skipped != NULL)
+    {
+      *out_histogram_skipped = trace_n_skipped;
+    }
+  if (trace_on && do_histogram == DO_HISTOGRAM_DROP)
+    {
+      fprintf (stdout, "TRACE   histogram: dropped %d histogram(s)\n", trace_n_dropped);
+    }
+  else if (trace_on && do_histogram == DO_HISTOGRAM_CREATE)
+    {
+      fprintf (stdout, "TRACE   histogram: %d histogrammable column(s), %d skipped\n",
+	       trace_n_histogrammable, trace_n_skipped);
+    }
+
+  /* single heap scan builds the histograms for every histogrammable column at once
+   * (instead of one full scan per column), then dump each result */
+  if (do_histogram == DO_HISTOGRAM_CREATE)
+    {
+      struct timeval trace_t0, trace_t1;
+
+      if (trace_on)
+	{
+	  gettimeofday (&trace_t0, NULL);
+	}
+      /* one heap scan yields all histogram blobs AND per-column NDV + row count. The blobs are
+       * COLLECTED (not yet written to the catalog); UPDATE STATISTICS reuses the NDV/row count from
+       * the same scan, and the histograms are written only after it succeeds -- so a failed stats
+       * update never leaves new histograms beside stale class statistics. */
+      CLASS_ATTR_NDV ndv_info = CLASS_ATTR_NDV_INITIALIZER;
+      INT64 hist_total_rows = 0;
+      INT64 hist_pages_seen = 0, hist_pages_kept = 0;
+      HISTOGRAM_COLLECT hist_collect = HISTOGRAM_COLLECT_INITIALIZER;
+      error =
+	analyze_classes_multi_by_reservoir (NULL, db_get_class_name (obj), bucket_count, with_fullscan ? 1 : 0,
+					    histogram_info->random_seed, obj, &ndv_info, &hist_total_rows,
+					    &hist_collect, &hist_pages_seen, &hist_pages_kept);
+      if (error == NO_ERROR)
+	{
+	  error = sm_update_statistics (obj, with_fullscan, &ndv_info);
+	}
+      if (error == NO_ERROR)
+	{
+	  error = store_collected_histograms (obj, &hist_collect, with_fullscan);
+	}
+      histogram_collect_clear (&hist_collect);
+      if (ndv_info.attr_ndv != NULL)
+	{
+	  free_and_init (ndv_info.attr_ndv);
+	}
+      if (error != NO_ERROR)
+	{
+	  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
+	  return error;
+	}
+      if (trace_on)
+	{
+	  gettimeofday (&trace_t1, NULL);
+	  /* report what the scan actually did (the header line above only shows the REQUESTED
+	   * mode): full scan vs realized page sampling, the realized fraction, and whether the
+	   * stored NDV is the exact HLL count or the Duj1 sample extrapolation */
+	  if (hist_pages_seen > 0 && hist_pages_kept < hist_pages_seen)
+	    {
+	      fprintf (stdout, "TRACE   histogram: single heap scan SAMPLED %lld of %lld data page(s) (%.2f%%),"
+		       " population estimated at %lld row(s); NDV extrapolated (Duj1); histograms built,"
+		       " class statistics refreshed and histograms stored in %.1f ms\n",
+		       (long long) hist_pages_kept, (long long) hist_pages_seen,
+		       100.0 * (double) hist_pages_kept / (double) hist_pages_seen, (long long) hist_total_rows,
+		       (trace_t1.tv_sec - trace_t0.tv_sec) * 1000.0 + (trace_t1.tv_usec - trace_t0.tv_usec) / 1000.0);
+	    }
+	  else
+	    {
+	      fprintf (stdout, "TRACE   histogram: single FULL heap scan of %lld data page(s), %lld row(s);"
+		       " NDV exact (HLL); histograms built, class statistics refreshed and histograms stored"
+		       " in %.1f ms\n", (long long) hist_pages_seen, (long long) hist_total_rows,
+		       (trace_t1.tv_sec - trace_t0.tv_sec) * 1000.0 + (trace_t1.tv_usec - trace_t0.tv_usec) / 1000.0);
+	    }
+	}
+      /* the attribute list is read again here on purpose: the store step above can decache the
+       * class (store_one_histogram () recreates a row a concurrent DROP HISTOGRAM removed, and
+       * that goes through sm_add_histogram ()'s savepoint).  dump_histogram () itself only reads,
+       * so the pointer stays valid for the rest of this walk. */
+      for (att = (DB_ATTRIBUTE *) db_get_attributes_force (obj); (!quiet || trace_on) && att != NULL;
+	   att = db_attribute_next (att))
+	{
+	  attr_type = TP_DOMAIN_TYPE (att->domain);
+	  if (!is_histogrammable_type (attr_type))
+	    {
+	      continue;
+	    }
+	  /* the statistics and histograms are already stored; the dump is presentation only, so a failed
+	   * printout must not roll back the successful update. The error stack level makes its failure
+	   * ignorable, but an ended transaction stops the walk: the class may be decached. */
+	  er_stack_push ();
+	  error = dump_histogram (obj, (char *) att->header.name, attr_type, false, NO_ERROR, stdout);
+	  if (error != NO_ERROR && (er_stmt_fail_is_tran_ended () || ER_IS_SERVER_DOWN_ERROR (er_errid ())
+				    || ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ())))
+	    {
+	      er_stack_pop_and_keep_error ();
+	      error = er_stmt_fail_is_tran_ended ()? er_stmt_fail_raise () : er_errid ();
+	      break;
+	    }
+	  er_stack_pop ();
+	  error = NO_ERROR;
+	}
+      if (error != NO_ERROR)
+	{
+	  return error;
 	}
     }
 
@@ -12021,7 +11922,7 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
       /* the attribute's definition changed: a histogram collected under the old definition would
        * be decoded with stale semantics (an ENUM's member indices, a different key kind), so drop
        * it here -- the next UPDATE STATISTICS rebuilds it under the new definition. A missing
-       * histogram row is not an error for the ALTER. */
+       * histogram row is not an error for the ALTER: sm_drop_histogram () returns NO_ERROR for it. */
       PT_NODE *hist_att_def = alter->info.alter.alter_clause.attr_mthd.attr_def_list;
       PT_NODE *hist_old = alter->info.alter.alter_clause.attr_mthd.attr_old_name;
       const char *hist_new_name = (hist_att_def != NULL && hist_att_def->info.attr_def.attr_name != NULL)
