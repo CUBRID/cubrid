@@ -3269,6 +3269,193 @@ oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
   return NO_ERROR;
 }
 
+namespace
+{
+  struct oos_read_continuation
+  {
+    oos_read_request *request;
+    oos_chain_ref next_ref;	/* the head chunk's link: next-chunk OID and next-chunk stamp */
+    std::size_t head_payload_size;
+  };
+
+  template <typename DoneTracker, typename ContList>
+  inline int
+  oos_read_many_impl (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests, DoneTracker &done,
+		      ContList &continuations)
+  {
+    for (std::size_t i = 0; i < requests.size (); i++)
+      {
+	if (done.is_done (i))
+	  {
+	    continue;
+	  }
+
+	VPID vpid = { requests[i].ref.head_oid.pageid, requests[i].ref.head_oid.volid };
+	continuations.clear ();
+
+	{
+	  PAGE_PTR page_ptr = NULL;
+	  int fix_err = oos_fix_page_if_oos (thread_p, requests[i].ref.head_oid, PGBUF_LATCH_READ, page_ptr);
+	  if (fix_err != NO_ERROR)
+	    {
+	      return fix_err;
+	    }
+	  if (page_ptr == nullptr)
+	    {
+	      return oos_stale_page_read_error (requests[i].ref.head_oid, 0);
+	    }
+	  scope_exit page_unfixer ([&]()
+	  {
+	    pgbuf_unfix_and_init_after_check (thread_p, page_ptr);
+	  });
+
+	  OOS_COUNTER_INC (read_many_grouped_head_pages);
+
+	  /* Resolve every request whose head chunk lives on this fixed page. */
+	  for (std::size_t j = i; j < requests.size (); j++)
+	    {
+	      const VPID request_vpid = { requests[j].ref.head_oid.pageid, requests[j].ref.head_oid.volid };
+	      if (done.is_done (j) || !VPID_EQ (&request_vpid, &vpid))
+		{
+		  continue;
+		}
+	      done.mark_done (j);
+	      OOS_COUNTER_INC (read_values_per_fixed_page);
+
+	      cubbase::byte_span_writer writer (requests[j].dest);
+	      OOS_RECORD_HEADER header;
+
+	      int err = oos_read_chunk_in_page (thread_p, page_ptr, requests[j].ref, 0,
+						static_cast<int> (requests[j].dest.size ()), writer, header);
+	      if (err != NO_ERROR)
+		{
+		  return err;
+		}
+
+	      if (!OID_ISNULL (&header.next_chunk_oid))
+		{
+		  continuations.push_back ({ &requests[j], { header.next_chunk_oid, header.next_chunk_stamp },
+					     writer.written () });
+		}
+	      else if (!writer.full ())
+		{
+		  oos_error ("OOS final length mismatch: written=%zu expected=%zu at oid={vol=%d,page=%d,slot=%d}",
+			     writer.written (), requests[j].dest.size (), OID_AS_ARGS (&requests[j].ref.head_oid));
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+		  return ER_HEAP_OOS_CORRUPTED_RECORD;
+		}
+	    }
+	}
+
+	for (const oos_read_continuation &continuation : continuations.span ())
+	  {
+	    oos_read_request &request = *continuation.request;
+	    cubbase::byte_span_writer writer (request.dest.subspan (continuation.head_payload_size));
+
+	    int err = oos_read_across_pages (thread_p, continuation.next_ref,
+					     static_cast<int> (request.dest.size ()), writer);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+
+	    if (!writer.full ())
+	      {
+		oos_error ("OOS final continuation length mismatch: written=%zu expected_remaining=%zu"
+			   " at oid={vol=%d,page=%d,slot=%d}",
+			   writer.written (), request.dest.size () - continuation.head_payload_size,
+			   OID_AS_ARGS (&request.ref.head_oid));
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+		return ER_HEAP_OOS_CORRUPTED_RECORD;
+	      }
+	  }
+      }
+
+    return NO_ERROR;
+  }
+
+  constexpr std::size_t OOS_READ_MANY_SMALL_CAP = 8;
+
+  struct oos_small_done
+  {
+    std::uint8_t mask = 0;
+    bool is_done (std::size_t idx) const
+    {
+      return (mask & (std::uint8_t) (1u << idx)) != 0;
+    }
+    void mark_done (std::size_t idx)
+    {
+      mask |= (std::uint8_t) (1u << idx);
+    }
+  };
+
+  struct oos_small_continuations
+  {
+    oos_read_continuation items[OOS_READ_MANY_SMALL_CAP];
+    std::size_t count = 0;
+    void clear ()
+    {
+      count = 0;
+    }
+    void push_back (const oos_read_continuation &c)
+    {
+      items[count++] = c;
+    }
+    cubbase::span<const oos_read_continuation> span () const
+    {
+      return { items, count };
+    }
+  };
+
+  struct oos_vector_done
+  {
+    std::vector<char> flags;
+    explicit oos_vector_done (std::size_t n) : flags (n, 0) {}
+    bool is_done (std::size_t idx) const
+    {
+      return flags[idx] != 0;
+    }
+    void mark_done (std::size_t idx)
+    {
+      flags[idx] = 1;
+    }
+  };
+
+  struct oos_vector_continuations
+  {
+    std::vector<oos_read_continuation> items;
+    void clear ()
+    {
+      items.clear ();
+    }
+    void push_back (const oos_read_continuation &c)
+    {
+      items.push_back (c);
+    }
+    cubbase::span<const oos_read_continuation> span () const
+    {
+      return { items.data (), items.size () };
+    }
+  };
+} // namespace
+
+static int
+oos_read_many_large (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
+{
+  try
+    {
+      oos_vector_done done (requests.size ());
+      oos_vector_continuations continuations;
+      return oos_read_many_impl (thread_p, requests, done, continuations);
+    }
+  catch (std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      requests.size () * sizeof (oos_read_continuation));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
 /* Grouped OOS read: requests whose head chunks share a page are resolved under one
  * page fix. Multi-chunk chains are continued after the shared page is unfixed so
  * only one OOS page stays fixed at a time (same as the scalar oos_read). A stale
@@ -3281,13 +3468,6 @@ oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
 int
 oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 {
-  struct oos_read_continuation
-  {
-    oos_read_request *request;
-    oos_chain_ref next_ref;	/* the head chunk's link: next-chunk OID and next-chunk stamp */
-    std::size_t head_payload_size;
-  };
-
   OOS_COUNTER_INC (read_many_calls);
   OOS_COUNTER_ADD (read_many_requests, requests.size ());
 
@@ -3305,114 +3485,14 @@ oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 	}
     }
 
-  try
+  if (requests.size () > OOS_READ_MANY_SMALL_CAP)
     {
-      char small_done[8] = { 0 };
-      std::vector<char> large_done;
-      char *done = small_done;
-      if (requests.size () > sizeof (small_done))
-	{
-	  large_done.resize (requests.size (), 0);
-	  done = large_done.data ();
-	}
-      std::vector<oos_read_continuation> continuations;
-
-      for (std::size_t i = 0; i < requests.size (); i++)
-	{
-	  if (done[i])
-	    {
-	      continue;
-	    }
-
-	  VPID vpid = { requests[i].ref.head_oid.pageid, requests[i].ref.head_oid.volid };
-	  continuations.clear ();
-
-	  {
-	    PAGE_PTR page_ptr = NULL;
-	    int fix_err = oos_fix_page_if_oos (thread_p, requests[i].ref.head_oid, PGBUF_LATCH_READ, page_ptr);
-	    if (fix_err != NO_ERROR)
-	      {
-		return fix_err;
-	      }
-	    if (page_ptr == nullptr)
-	      {
-		return oos_stale_page_read_error (requests[i].ref.head_oid, 0);
-	      }
-	    scope_exit page_unfixer ([&]()
-	    {
-	      pgbuf_unfix_and_init_after_check (thread_p, page_ptr);
-	    });
-
-	    OOS_COUNTER_INC (read_many_grouped_head_pages);
-
-	    /* Resolve every request whose head chunk lives on this fixed page. */
-	    for (std::size_t j = i; j < requests.size (); j++)
-	      {
-		const VPID request_vpid = { requests[j].ref.head_oid.pageid, requests[j].ref.head_oid.volid };
-		if (done[j] || !VPID_EQ (&request_vpid, &vpid))
-		  {
-		    continue;
-		  }
-		done[j] = true;
-		OOS_COUNTER_INC (read_values_per_fixed_page);
-
-		cubbase::byte_span_writer writer (requests[j].dest);
-		OOS_RECORD_HEADER header;
-
-		int err = oos_read_chunk_in_page (thread_p, page_ptr, requests[j].ref, 0,
-						  static_cast<int> (requests[j].dest.size ()), writer, header);
-		if (err != NO_ERROR)
-		  {
-		    return err;
-		  }
-
-		if (!OID_ISNULL (&header.next_chunk_oid))
-		  {
-		    continuations.push_back ({ &requests[j], { header.next_chunk_oid, header.next_chunk_stamp },
-					       writer.written () });
-		  }
-		else if (!writer.full ())
-		  {
-		    oos_error ("OOS final length mismatch: written=%zu expected=%zu at oid={vol=%d,page=%d,slot=%d}",
-			       writer.written (), requests[j].dest.size (), OID_AS_ARGS (&requests[j].ref.head_oid));
-		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
-		    return ER_HEAP_OOS_CORRUPTED_RECORD;
-		  }
-	      }
-	  }
-
-	  for (const oos_read_continuation &continuation : continuations)
-	    {
-	      oos_read_request &request = *continuation.request;
-	      cubbase::byte_span_writer writer (request.dest.subspan (continuation.head_payload_size));
-
-	      int err = oos_read_across_pages (thread_p, continuation.next_ref,
-					       static_cast<int> (request.dest.size ()), writer);
-	      if (err != NO_ERROR)
-		{
-		  return err;
-		}
-
-	      if (!writer.full ())
-		{
-		  oos_error ("OOS final continuation length mismatch: written=%zu expected_remaining=%zu"
-			     " at oid={vol=%d,page=%d,slot=%d}",
-			     writer.written (), request.dest.size () - continuation.head_payload_size,
-			     OID_AS_ARGS (&request.ref.head_oid));
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
-		  return ER_HEAP_OOS_CORRUPTED_RECORD;
-		}
-	    }
-	}
-    }
-  catch (std::bad_alloc &)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      requests.size () * sizeof (oos_read_continuation));
-      return ER_OUT_OF_VIRTUAL_MEMORY;
+      return oos_read_many_large (thread_p, requests);
     }
 
-  return NO_ERROR;
+  oos_small_done done;
+  oos_small_continuations continuations;
+  return oos_read_many_impl (thread_p, requests, done, continuations);
 }
 
 
