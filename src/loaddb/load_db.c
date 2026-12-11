@@ -74,6 +74,7 @@ static void ldr_compat_call_target (DB_SESSION * session);
 static FILE *ldr_check_file (std::string & file_name, int &error_code);
 static int loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode);
 static void ldr_exec_query_interrupt_handler (void);
+static bool ldr_can_skip_trigger (int error, bool trigger_created);
 static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
 				     int *skipped_trigger_cnt);
 static int ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * attribute);
@@ -1053,13 +1054,45 @@ ldr_exec_query_interrupt_handler (void)
 }
 
 /*
+ * ldr_can_skip_trigger - can loading go on after a CREATE TRIGGER that failed?
+ *    return: true if only that trigger is lost
+ *    error(in): the error of the statement, as it was before the error messages were printed
+ *    trigger_created(in): a trigger was created since the last commit
+ *
+ * Note: a deadlock or a lost server aborts the transaction with the triggers created in it.
+ *       The error does not always tell it: a class that cannot be locked is reported as unknown.
+ *       A transaction that created a trigger and has nothing left to commit tells it too.
+ */
+static bool
+ldr_can_skip_trigger (int error, bool trigger_created)
+{
+  if (error == NO_ERROR || ER_IS_ABORTED_DUE_TO_DEADLOCK (error) || error == ER_INTERRUPTED)
+    {
+      return false;
+    }
+
+  if (db_Connect_status != DB_CONNECTION_STATUS_CONNECTED)
+    {
+      return false;
+    }
+
+  if (trigger_created && !db_commit_is_needed ())
+    {
+      return false;
+    }
+
+  return true;
+}
+
+/*
  * ldr_exec_query_from_file - execute queries from file
  *    return: 0 if successful, non-zero otherwise
  *    file_name(in): file path
  *    file(in): FILE *
  *    start_line(in): start line
  *    commit_period(in): commit period
- *    skipped_trigger_cnt(out): when not NULL, a CREATE TRIGGER that fails is counted here and skipped
+ *    skipped_trigger_cnt(out): when not NULL, a CREATE TRIGGER that fails is counted here and skipped,
+ *                              unless the transaction was aborted
  */
 static int
 ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
@@ -1074,6 +1107,7 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
   int base_line = *start_line - 1;
   int client_type;
   int save_client_type = DB_CLIENT_TYPE_LOADDB_UTILITY;	/* prevents compat check in 'end' on early goto */
+  bool trigger_created = false;	/* since the last commit */
 
   if ((*start_line) > 1)
     {
@@ -1194,9 +1228,9 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 		}
 	      while (session_error);
 	    }
+	  /* stmt_id keeps the compile error: each printed message sets ER_PT_ERROR */
 	  if (skipped_trigger_cnt != NULL && stmt_cnt > 0 && statement_type == CUBRID_STMT_CREATE_TRIGGER
-	      && er_errid () != NO_ERROR && !ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ())
-	      && er_errid () != ER_INTERRUPTED && db_Connect_status == DB_CONNECTION_STATUS_CONNECTED)
+	      && ldr_can_skip_trigger (stmt_id, trigger_created))
 	    {
 	      /* a trigger that does not compile, such as one whose remote server is dropped, is skipped as well.
 	       * The errors are forgotten, or the next statement is not parsed. */
@@ -1230,8 +1264,7 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 
 	  ldr_print_error_msg (line, base_line, file_name);
 	  if (skipped_trigger_cnt != NULL && stmt_type == CUBRID_STMT_CREATE_TRIGGER
-	      && !ER_IS_ABORTED_DUE_TO_DEADLOCK (error) && error != ER_INTERRUPTED
-	      && db_Connect_status == DB_CONNECTION_STATUS_CONNECTED)
+	      && ldr_can_skip_trigger (error, trigger_created))
 	    {
 	      /* a trigger that is not created leaves nothing behind: go on with the next one */
 	      (*skipped_trigger_cnt)++;
@@ -1263,10 +1296,16 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	  break;
 	}
 
+      if (stmt_type == CUBRID_STMT_CREATE_TRIGGER)
+	{
+	  trigger_created = true;
+	}
+
       if (stmt_type == CUBRID_STMT_COMMIT_WORK
 	  || (args->periodic_commit && (executed_cnt % args->periodic_commit == 0)))
 	{
 	  db_commit_transaction ();
+	  trigger_created = false;
 	  print_log_msg (args->verbose_commit, "%8d statements executed. Commit transaction at line %d\n", executed_cnt,
 			 base_line + last_statement_line_no);
 	  *start_line = base_line + last_statement_line_no + 1;
