@@ -1593,6 +1593,11 @@ typedef struct _ha_config
 /* 12020: CSQL_SYSADM_REBUILD_CATALOG_S (obsolete) */
 #define CSQL_NOPRINT_TITLE_S			12021
 #define CSQL_NOPRINT_TITLE_L			"skip-title"
+/* hidden, to test a helper connection: one csql prints the ticket of its session, another joins the session with it */
+#define CSQL_HELPER_TICKET_S			12022
+#define CSQL_HELPER_TICKET_L			"helper-ticket"
+#define CSQL_HELPER_ATTACH_S			12023
+#define CSQL_HELPER_ATTACH_L			"helper-attach"
 
 #define COMMDB_SERVER_LIST_S                    'P'
 #define COMMDB_SERVER_LIST_L                    "server-list"

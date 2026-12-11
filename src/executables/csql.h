@@ -288,6 +288,8 @@ extern "C"
     bool plain_output;
     bool skip_column_names;
     bool skip_vacuum;
+    bool helper_ticket;		/* print the ticket of the session */
+    const char *helper_attach;	/* the ticket of the session to join as a helper connection */
     int string_width;
     bool query_output;
     char column_delimiter;

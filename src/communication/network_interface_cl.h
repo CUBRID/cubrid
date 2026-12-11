@@ -418,6 +418,7 @@ EXPORT_IMPORT extern int plcsql_transfer_file (const PLCSQL_COMPILE_REQUEST & co
 EXPORT_IMPORT extern int pl_call (const cubpl::pl_signature & sig,
 				  const std::vector < std::reference_wrapper < DB_VALUE >> &args,
 				  std::vector < DB_VALUE > &out_args, DB_VALUE & result);
+EXPORT_IMPORT extern int pl_serve_callback (void);
 
 /* memmon */
 extern int mmon_get_server_info (MMON_SERVER_INFO & server_info);

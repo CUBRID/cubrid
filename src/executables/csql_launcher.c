@@ -148,6 +148,8 @@ main (int argc, char *argv[])
     {CSQL_QUERY_COLUMN_ENCLOSURE_L, 1, 0, CSQL_QUERY_COLUMN_ENCLOSURE_S},
     {CSQL_LOADDB_OUTPUT_L, 0, 0, CSQL_LOADDB_OUTPUT_S},
     {CSQL_NOPRINT_TITLE_L, 0, 0, CSQL_NOPRINT_TITLE_S},
+    {CSQL_HELPER_TICKET_L, 0, 0, CSQL_HELPER_TICKET_S},
+    {CSQL_HELPER_ATTACH_L, 1, 0, CSQL_HELPER_ATTACH_S},
     {VERSION_L, 0, 0, VERSION_S},
     {0, 0, 0, 0}
   };
@@ -292,6 +294,14 @@ main (int argc, char *argv[])
 
 	case CSQL_SKIP_VACUUM_S:
 	  csql_arg.skip_vacuum = true;
+	  break;
+
+	case CSQL_HELPER_TICKET_S:
+	  csql_arg.helper_ticket = true;
+	  break;
+
+	case CSQL_HELPER_ATTACH_S:
+	  csql_arg.helper_attach = optarg;
 	  break;
 
 	case CSQL_QUERY_OUTPUT_S:

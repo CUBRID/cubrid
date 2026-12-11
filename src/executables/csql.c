@@ -238,6 +238,8 @@ static void csql_exit_cleanup (void);
 static void csql_print_buffer (void);
 static void csql_change_working_directory (const char *dirname);
 static void csql_exit_session (int error, bool exit_flag);
+static void csql_print_helper_ticket (void);
+static bool csql_set_helper_session (const char *ticket, SESSION_ID * session_id);
 
 static int csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *stream, int first_line_no);
 
@@ -3220,6 +3222,7 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
   int avail_size;
   char *p = NULL;
   unsigned char ip_addr[16] = { 0 };
+  SESSION_ID helper_session_id = DB_EMPTY_SESSION;
 
   /* Establish a globaly accessible longjmp environment so we can terminate on severe errors without calling exit(). */
   csql_exit_init ();
@@ -3334,6 +3337,12 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
   else
     {
       client_type = DB_CLIENT_TYPE_CSQL;
+    }
+
+  if (csql_arg->helper_attach != NULL && !csql_set_helper_session (csql_arg->helper_attach, &helper_session_id))
+    {
+      fprintf (stderr, "invalid helper ticket\n");
+      csql_exit (EXIT_FAILURE);
     }
 
   if (db_restart_ex (argv0, csql_arg->db_name, csql_arg->user_name, csql_arg->passwd, NULL, client_type) != NO_ERROR)
@@ -3471,6 +3480,27 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
 
   er_set_print_property (ER_DO_NOT_PRINT);
 
+  if (csql_arg->helper_ticket)
+    {
+      csql_print_helper_ticket ();
+    }
+  if (csql_arg->helper_attach != NULL)
+    {
+      /* a helper connection runs no statement of its own: it leaves its transaction empty and waits for the
+       * stored procedures of the session it joined. The server gives a new session to a ticket it does not accept. */
+      if (db_get_session_id () != helper_session_id)
+	{
+	  fprintf (stderr, "could not join the session of the helper ticket\n");
+	  csql_exit (EXIT_FAILURE);
+	}
+      if (db_commit_transaction () != NO_ERROR || pl_serve_callback () != NO_ERROR)
+	{
+	  csql_Error_code = CSQL_ERR_SQL_ERROR;
+	  goto error;
+	}
+      csql_exit (EXIT_SUCCESS);
+    }
+
   start_csql (csql_arg);
 
   csql_exit (EXIT_SUCCESS);	/* not reachable code, actually */
@@ -3480,6 +3510,76 @@ error:
   csql_exit (EXIT_FAILURE);
   er_final (ER_ALL_FINAL);
   return EXIT_FAILURE;		/* won't get here really */
+}
+
+/*
+ * csql_print_helper_ticket() - print what another csql needs to join the session of this one as a helper connection:
+ *                              the session key of the server, the session id and its secret
+ *   return: none
+ */
+static void
+csql_print_helper_ticket (void)
+{
+  const unsigned char *key = (const unsigned char *) db_get_server_session_key ();
+  const unsigned char *secret = (const unsigned char *) db_get_session_secret ();
+  int i;
+
+  fprintf (stdout, "helper ticket: ");
+  for (i = 0; i < SERVER_SESSION_KEY_SIZE; i++)
+    {
+      fprintf (stdout, "%02x", key[i]);
+    }
+  fprintf (stdout, ":%u:", db_get_session_id ());
+  for (i = 0; i < SESSION_SECRET_SIZE; i++)
+    {
+      fprintf (stdout, "%02x", secret[i]);
+    }
+  fprintf (stdout, "\n");
+  fflush (stdout);
+}
+
+/*
+ * csql_set_helper_session() - set the session to join at the connection from a ticket csql_print_helper_ticket ()
+ *                             printed
+ *   return: false if the ticket is malformed
+ *   ticket(in):
+ *   session_id(out): the session of the ticket
+ */
+static bool
+csql_set_helper_session (const char *ticket, SESSION_ID * session_id)
+{
+  char key[SERVER_SESSION_KEY_SIZE], secret[SESSION_SECRET_SIZE];
+  unsigned int id, byte;
+  const char *p = ticket;
+  int i, n;
+
+  for (i = 0; i < SERVER_SESSION_KEY_SIZE; i++, p += 2)
+    {
+      if (sscanf (p, "%2x", &byte) != 1)
+	{
+	  return false;
+	}
+      key[i] = (char) byte;
+    }
+  if (sscanf (p, ":%u:%n", &id, &n) != 1)
+    {
+      return false;
+    }
+  p += n;
+  for (i = 0; i < SESSION_SECRET_SIZE; i++, p += 2)
+    {
+      if (sscanf (p, "%2x", &byte) != 1)
+	{
+	  return false;
+	}
+      secret[i] = (char) byte;
+    }
+
+  db_set_server_session_key (key);
+  db_set_session_id ((SESSION_ID) id);
+  db_set_session_secret (secret);
+  *session_id = (SESSION_ID) id;
+  return true;
 }
 
 /*

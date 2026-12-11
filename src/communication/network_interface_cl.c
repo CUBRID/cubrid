@@ -85,6 +85,9 @@
 #include "stream_handle.hpp"
 #include "sp_context_rules.hpp"
 #endif // SA_MODE
+#if defined (CS_MODE)
+#include "sp_context_rules.hpp"	/* sp_depth_guard for pl_serve_callback () */
+#endif // CS_MODE
 
 #include "xasl.h"
 #include "xasl_stream.hpp"
@@ -11859,6 +11862,40 @@ cleanup:
     }
 
   return rc;
+#else /* CS_MODE */
+  return NO_ERROR;
+#endif /* !CS_MODE */
+}
+
+/*
+ * pl_serve_callback () - lend this connection to the session it joined: run what the stored procedures that
+ *   parallel workers of the session call ask for, until the server ends the request
+ *   return: error code
+ */
+int
+pl_serve_callback (void)
+{
+#if defined(CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *data_reply = NULL;
+  int data_reply_size = 0;
+  int req_error;
+  /* the procedures run inside a query of the session */
+  sp_depth_guard sql_guard (sp_In_sql_depth);
+
+  or_pack_int (request, 0);
+  req_error = net_client_request_method_callback (NET_SERVER_PL_SERVE_CALLBACK, request,
+						  OR_ALIGNED_BUF_SIZE (a_request), reply,
+						  OR_ALIGNED_BUF_SIZE (a_reply), &data_reply, &data_reply_size);
+  if (data_reply != NULL)
+    {
+      free_and_init (data_reply);
+    }
+
+  return req_error;
 #else /* CS_MODE */
   return NO_ERROR;
 #endif /* !CS_MODE */
