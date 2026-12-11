@@ -412,6 +412,8 @@ static void log_abort_task_execute (cubthread::entry &thread_ref, LOG_TDES &tdes
 // *INDENT-OFF*
 static cubthread::daemon *log_Clock_daemon = NULL;
 static cubthread::daemon *log_Checkpoint_daemon = NULL;
+/* the checkpoint daemon's first run checkpoints only when one is due; that run and a checkpoint request clear it */
+static std::atomic_bool log_Checkpoint_skip_first_run = {false};
 static cubthread::daemon *log_Remove_log_archive_daemon = NULL;
 static cubthread::daemon *log_Check_ha_delay_info_daemon = NULL;
 
@@ -10958,6 +10960,8 @@ log_wakeup_checkpoint_daemon ()
 {
   if (log_Checkpoint_daemon)
     {
+      // the first run serves a request made before it: the wakeup is lost while the daemon is not waiting
+      log_Checkpoint_skip_first_run = false;
       log_Checkpoint_daemon->wakeup ();
     }
 }
@@ -11013,6 +11017,17 @@ log_checkpoint_execute (cubthread::entry & thread_ref)
   if (!BO_IS_SERVER_RESTARTED ())
     {
       // wait for boot to finish
+      log_Checkpoint_skip_first_run = false;
+      return;
+    }
+
+  // the daemon runs the task once before its first wait, and that run may come after the boot. The boot needs no
+  // checkpoint (after a clean shutdown nothing is left to redo; restart recovery ends with one, or the boot retries
+  // it), so the first run checkpoints only when one was requested or is due by log size (as after a failed retry);
+  // otherwise checkpoint_interval or checkpoint_every_size decides. A request after this test and before the wait is
+  // lost, as after any run.
+  if (log_Checkpoint_skip_first_run.exchange (false) && !LOG_ISCHECKPOINT_TIME ())
+    {
       return;
     }
 
@@ -11251,6 +11266,8 @@ void
 log_checkpoint_daemon_init ()
 {
   assert (log_Checkpoint_daemon == NULL);
+
+  log_Checkpoint_skip_first_run = true;
 
   cubthread::looper looper = cubthread::looper (log_get_checkpoint_interval);
   cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (log_checkpoint_execute);
