@@ -33,6 +33,7 @@
 
 #include "dbtype_def.h"
 #include "error_manager.h"
+#include "system_parameter.h"
 #include "query_list.h"
 #include "query_executor.h"
 #include "mem_block.hpp"
@@ -58,6 +59,7 @@ namespace cubpl
 {
   class session;
   class query_cursor;
+  struct callback_channel;
 
   class execution_stack
   {
@@ -87,8 +89,16 @@ namespace cubpl
        * and code that runs after the SP returns must reach the same verdict as code that ran
        * before it. */
       bool m_is_px_worker;
+      /* The helper connection of the session that a stack of a px worker sends its callbacks through, taken for as
+       * long as the stack lives; nullptr for none. */
+      callback_channel *m_channel;
 
       int reject_client_callback (bool reply_to_java);
+#if defined (SERVER_MODE)
+      int send_through_channel (const cubmem::extensible_block &mem);
+      int send_through_channel (const xs_callback_func &func, const cubmem::extensible_block &mem);
+      void release_channel ();
+#endif
 
       int interrupt_handler ();
 
@@ -152,7 +162,12 @@ namespace cubpl
 	 * which a px worker does not have, so the query would wait forever holding its locks
 	 * (CBRD-27596). */
 	assert (m_is_parallel_enabled_sp || !m_is_px_worker);
-	return m_is_parallel_enabled_sp || m_is_px_worker;
+	if (m_is_px_worker)
+	  {
+	    /* through a helper connection the callback has a client that answers it */
+	    return m_channel == nullptr;
+	  }
+	return m_is_parallel_enabled_sp && !prm_get_bool_value (PRM_ID_PL_PARALLEL_SQL_VIA_HELPER);
       }
 
       void set_parallel_enabled_sp (bool is_parallel_enabled)
@@ -172,6 +187,12 @@ namespace cubpl
 	    return reject_client_callback (false);
 	  }
 
+#if defined (SERVER_MODE)
+	if (m_channel != nullptr)
+	  {
+	    return send_through_channel (pack_data (m_client_header, std::forward<Args> (args)...));
+	  }
+#endif
 	return xs_callback_send_no_receive (m_thread_p, m_client_header, std::forward<Args> (args)...);
       }
 
@@ -184,6 +205,12 @@ namespace cubpl
 	    return reject_client_callback (true);
 	  }
 
+#if defined (SERVER_MODE)
+	if (m_channel != nullptr)
+	  {
+	    return send_through_channel (func, pack_data (m_client_header, std::forward<Args> (args)...));
+	  }
+#endif
 	return xs_callback_send_and_receive (m_thread_p, func, m_client_header, std::forward<Args> (args)...);
       }
 

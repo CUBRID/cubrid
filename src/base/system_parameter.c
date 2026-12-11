@@ -867,6 +867,8 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 /* eager receive: the transaction thread waits on its socket for the next request */
 #define PRM_NAME_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS "eager_receive_window_in_msecs"
 
+#define PRM_NAME_PL_PARALLEL_SQL_VIA_HELPER "pl_parallel_sql_via_helper"
+
 #define PRM_NAME_ENABLE_ACCOUNT_POLICY "enable_account_policy"
 #define PRM_NAME_OOS_TRIGGER_THRESHOLD "oos_trigger_threshold"
 #define PRM_NAME_HA_ENABLE_REPLICATION_OPTION "ha_enable_replication_option"
@@ -5913,6 +5915,17 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 2}},
    {false, {.i = 50}},
    {false, {.i = 0}},		/* 0 disables */
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_PL_PARALLEL_SQL_VIA_HELPER,
+   PRM_NAME_PL_PARALLEL_SQL_VIA_HELPER,
+   (PRM_FOR_SERVER | PRM_HIDDEN),
+   PRM_BOOLEAN,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.b = false}},
+   {false, {.b = false}},
+   NULL_SYSPRM_PARAM_VALUE, NULL_SYSPRM_PARAM_VALUE,
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},

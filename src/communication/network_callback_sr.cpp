@@ -22,6 +22,10 @@
 #include "network_interface_sr.h" /* xs_receive_data_from_client() */
 #include "object_representation.h" /* OR_ */
 #include "server_support.h"	/* css_send_reply_and_data_to_client(), css_get_comm_request_id() */
+#if defined (SERVER_MODE)
+#include "connection_defs.h"
+#include "log_impl.h"		/* logtb_is_interrupted () */
+#endif
 
 #if !defined (SERVER_MODE)
 #include "query_method.hpp"
@@ -52,6 +56,16 @@ xs_callback_end_wait (cubthread::entry *thread_p)
 
 int xs_callback_send (cubthread::entry *thread_p, const cubmem::extensible_block &mem)
 {
+  if (thread_p == NULL || thread_p->conn_entry == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  return xs_channel_send (thread_p->conn_entry, css_get_comm_request_id (thread_p), mem);
+}
+
+int xs_channel_send (css_conn_entry *conn, unsigned int rid, const cubmem::extensible_block &mem)
+{
   OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -64,15 +78,52 @@ int xs_callback_send (cubthread::entry *thread_p, const cubmem::extensible_block
   memset (ptr, 0, OR_ALIGNED_BUF_SIZE (a_reply) - (ptr - reply));
 #endif
 
-  if (thread_p == NULL || thread_p->conn_entry == NULL)
-    {
-      return ER_FAILED;
-    }
-
   /* send */
-  unsigned int rid = css_get_comm_request_id (thread_p);
-  return css_send_reply_and_data_to_client_direct (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+  return css_send_reply_and_data_to_client_direct (conn, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
 	 (char *) mem.get_read_ptr (), (int) mem.get_size ());
+}
+
+/*
+ * xs_channel_send_and_receive () - xs_callback_send_and_receive () through a callback channel: the connection and
+ *   the request of a helper, not the ones of thread_p
+ */
+int xs_channel_send_and_receive (cubthread::entry *thread_p, css_conn_entry *conn, unsigned int rid,
+				 const xs_callback_func &func, const cubmem::extensible_block &mem)
+{
+  cubmem::block buffer (0, nullptr);
+  bool continue_checking = true;
+  int error;
+
+  conn->begin_method_callback ();
+  error = xs_channel_send (conn, rid, mem);
+  if (error == NO_ERROR)
+    {
+      if (css_receive_data_from_client (conn, rid, &buffer.ptr, (int *) &buffer.dim) != 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+	  error = ER_FAILED;
+	}
+      else if (logtb_is_interrupted (thread_p, false, &continue_checking))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	  error = ER_FAILED;
+	}
+      else if (er_errid () != NO_ERROR)
+	{
+	  error = er_errid ();
+	}
+      else
+	{
+	  error = func (buffer);
+	}
+    }
+  conn->end_method_callback ();
+
+  if (buffer.ptr != NULL)
+    {
+      conn->release_packet (buffer.ptr);
+    }
+  return error;
 }
 
 int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &func)

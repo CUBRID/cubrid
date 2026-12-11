@@ -35,6 +35,7 @@ namespace cubpl
   execution_stack::execution_stack (cubthread::entry *thread_p, session *sess)
     : m_id ((std::uint64_t) this)
     , m_thread_p (thread_p)
+    , m_session (sess)
     , m_connection {nullptr}
     , m_client_header (-1,  METHOD_REQUEST_CALLBACK /* default */)
     , m_java_header (-1,  SP_CODE_INTERNAL_JDBC /* default */)
@@ -48,7 +49,50 @@ namespace cubpl
 		      && thread_p->m_px_orig_thread_entry != thread_p);
     m_client_header.id = sess->get_id ();
     m_java_header.id = sess->get_id ();
+
+    m_channel = nullptr;
+#if defined (SERVER_MODE)
+    if (m_is_px_worker && prm_get_bool_value (PRM_ID_PL_PARALLEL_SQL_VIA_HELPER))
+      {
+	m_channel = sess->claim_callback_channel (thread_p);
+      }
+#endif
   }
+
+#if defined (SERVER_MODE)
+  int
+  execution_stack::send_through_channel (const cubmem::extensible_block &mem)
+  {
+    return xs_channel_send (m_channel->conn, m_channel->rid, mem);
+  }
+
+  int
+  execution_stack::send_through_channel (const xs_callback_func &func, const cubmem::extensible_block &mem)
+  {
+    return xs_channel_send_and_receive (m_thread_p, m_channel->conn, m_channel->rid, func, mem);
+  }
+
+  void
+  execution_stack::release_channel ()
+  {
+    auto ignore_reply = [] (cubmem::block &)
+    {
+      return NO_ERROR;
+    };
+
+    /* The helper may still be handling the callbacks that wait for no reply, and what they make it request runs in
+     * the transaction of this stack. Its answer to this one tells that it has sent all of those requests; the
+     * session waits for them to end before the connection leaves the transaction. The error of the procedure, if
+     * any, is kept. */
+    er_stack_push ();
+    set_cs_command (METHOD_REQUEST_SYNC);
+    (void) send_through_channel (ignore_reply, pack_data (m_client_header));
+    er_stack_pop ();
+
+    m_session->release_callback_channel (m_channel);
+    m_channel = nullptr;
+  }
+#endif
 
   int
   execution_stack::reject_client_callback (bool reply_to_java)
@@ -80,6 +124,13 @@ namespace cubpl
      * (fetch.c), its constructor opens the stack and this destructor closes it in the same
      * scope, so the stack cannot outlive the frame or cross a thread. */
     assert (!is_px_worker_stack () || m_thread_p == thread_get_thread_entry_info ());
+
+#if defined (SERVER_MODE)
+    if (m_channel != nullptr)
+      {
+	release_channel ();
+      }
+#endif
 
     // use local variable
     session *sess = get_session ();

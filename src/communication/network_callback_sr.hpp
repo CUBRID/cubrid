@@ -27,6 +27,9 @@
 #include "mem_block.hpp" /* cubmem::block */
 #include "packer.hpp" /* packing_packer */
 
+// connection_defs.h
+struct css_conn_entry;
+
 //////////////////////////////////////////////////////////////////////////
 // Packing data
 //////////////////////////////////////////////////////////////////////////
@@ -56,6 +59,12 @@ using xs_callback_func = std::function <int (cubmem::block &)>;
 
 int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &func);
 int xs_callback_send (cubthread::entry *thread_p, const cubmem::extensible_block &mem);
+#if defined (SERVER_MODE)
+/* through a callback channel (cubpl::callback_channel) */
+int xs_channel_send (css_conn_entry *conn, unsigned int rid, const cubmem::extensible_block &mem);
+int xs_channel_send_and_receive (cubthread::entry *thread_p, css_conn_entry *conn, unsigned int rid,
+				 const xs_callback_func &func, const cubmem::extensible_block &mem);
+#endif
 void xs_callback_begin_wait (cubthread::entry *thread_p);
 void xs_callback_end_wait (cubthread::entry *thread_p);
 

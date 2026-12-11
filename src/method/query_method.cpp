@@ -241,6 +241,11 @@ method_dispatch_internal (packing_unpacker &unpacker)
 	    }
 	}
 	break;
+#if defined (CS_MODE)
+	case METHOD_REQUEST_SYNC:
+	  error = xs_send_queue (METHOD_RESPONSE_SUCCESS);
+	  break;
+#endif
 	default:
 	  assert (false); // the other callbacks are disabled now
 	  return ER_FAILED;
