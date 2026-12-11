@@ -16505,7 +16505,8 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	{
 	  if (declared_size > 0)
 	    {
-	      pr_numeric_writeval_sized (buf, dbvalue, declared_size);
+	      rv = pr_numeric_writeval_sized (buf, dbvalue, declared_size);
+	      assert (rv == NO_ERROR);
 	    }
 	  else
 	    {

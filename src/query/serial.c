@@ -3070,9 +3070,18 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
 	  assert (field_length <= SERIAL_DDL_UNDO_VALUE_SIZE);
 	  or_init (&buf, field, field_length);
-	  (void) pr_numeric_writeval_sized (&buf, end_val, field_length);
-	  serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, field, field_length);
+	  if (pr_numeric_writeval_sized (&buf, end_val, field_length) == NO_ERROR)
+	    {
+	      serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, field, field_length);
+	    }
+	  else
+	    {
+	      rule = 0;
+	    }
 	}
+    }
+  if (rule > 1)
+    {
       fixed = merged.get_data_for_modify ();
       fixed += OR_HEADER_SIZE (fixed) + OR_VAR_TABLE_SIZE_INTERNAL (undo.n_variable, OR_GET_OFFSET_SIZE (fixed));
       OR_PUT_INT (fixed + undo.started_location, 1);
