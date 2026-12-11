@@ -1709,6 +1709,20 @@ serial_row_target (const HEAP_GET_CONTEXT * context, PAGE_PTR * pgptr, PGSLOTID 
 }
 
 /*
+ * serial_log_takes_record () - whether the log takes a redo record of this transaction
+ *   return: false without logging, or outside a system operation of a transaction that cannot log
+ *           (log_append_redo_crumbs ())
+ */
+static bool
+serial_log_takes_record (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  return (!log_is_no_logging () && tdes != NULL
+	  && (tdes->topops.last >= 0 || LOG_ISTRAN_LOGGABLE (tdes) || LOG_ISTRAN_ABORTED (tdes)));
+}
+
+/*
  * serial_log_partial_update () - log the update of a serial row as the byte ranges it changes, redo-only
  *   return: false if the update must be logged whole
  *   addr(in)       : page and slot of the row
@@ -1731,10 +1745,9 @@ serial_log_partial_update (THREAD_ENTRY * thread_p, const LOG_DATA_ADDR * addr, 
   int length = new_recdes->length, nranges = 0;
   LOG_DATA_ADDR range_addr = *addr;
   RECDES old_recdes;
-  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
 
-  /* the append drops a record the transaction cannot log: a later whole row repairs that, a later range does not */
-  if (tdes == NULL || (tdes->topops.last < 0 && !LOG_ISTRAN_LOGGABLE (tdes) && !LOG_ISTRAN_ABORTED (tdes)))
+  /* the log takes no record here, so there are no ranges to log */
+  if (!serial_log_takes_record (thread_p))
     {
       return false;
     }
@@ -1823,6 +1836,7 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID s
   bool flush_mark;
   bool flush_mark_started = false;
   bool replicates = log_does_allow_replication ();
+  LOG_LSA page_lsa;
 
   assert_release (serial_class_oidp != NULL && !OID_ISNULL (serial_class_oidp));
 
@@ -1870,9 +1884,17 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID s
     }
 
   /* the applier reads the whole row from the RVHF_UPDATE a replication record points to */
+  LSA_COPY (&page_lsa, pgbuf_get_lsa (addr.pgptr));
   if (replicates || !serial_log_partial_update (thread_p, &addr, &new_recdesc.get_recdes ()))
     {
       log_append_redo_recdes (thread_p, RVHF_UPDATE, &addr, &new_recdesc.get_recdes ());
+    }
+
+  /* The append drops the record when it runs out of memory. A later write that does not replicate logs ranges, which
+   * restart recovery cannot apply to a row that changed without its record, so leave the row as it is. */
+  if (serial_log_takes_record (thread_p) && LSA_EQ (&page_lsa, pgbuf_get_lsa (addr.pgptr)))
+    {
+      goto exit_on_error;
     }
 
   /* Now really update */
