@@ -1392,8 +1392,13 @@ qo_null_eval (PARSER_CONTEXT * parser, PT_NODE * node, QO_NULL_TARGET * target)
       return qo_null_target_matches (parser, node, target) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_ANY;
 
     case PT_DOT_:
-      /* a path from a NULL object, as qo_replace_spec_name_null () takes it */
-      return qo_null_target_matches (parser, node->info.dot.arg2, target) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_ANY;
+      /* a path from a NULL object, as qo_replace_spec_name_null () takes it, or from a NULL column of the target */
+      if (qo_null_target_matches (parser, node->info.dot.arg2, target)
+	  || qo_null_eval (parser, node->info.dot.arg1, target) == QO_NULL_EVAL_UNKNOWN)
+	{
+	  return QO_NULL_EVAL_UNKNOWN;
+	}
+      return QO_NULL_EVAL_ANY;
 
     case PT_VALUE:
       return (node->type_enum == PT_TYPE_NULL) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_NOT_NULL;
