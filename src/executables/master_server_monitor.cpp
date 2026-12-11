@@ -319,33 +319,6 @@ server_monitor::try_revive_server (const std::string &exec_path, char *const *ar
     }
 }
 void
-server_monitor::shutdown_server (const std::string &server_name)
-{
-  int rv;
-  auto entry = m_server_entry_map.find (server_name);
-
-  if (entry != m_server_entry_map.end ())
-    {
-
-      if (entry->second.get_need_revive ())
-	{
-	  er_log_debug (ARG_FILE_LINE,
-			"[Server Monitor] [%s] Server is shutdown. Reviving the server will not be tried.",
-			server_name.c_str());
-	}
-      else
-	{
-	  css_process_start_shutdown_by_name (const_cast<char *> (server_name.c_str()));
-
-	  er_log_debug (ARG_FILE_LINE,
-			"[Server Monitor] [%s] Server is already revived. Server monitor will terminate the server. (pid : %d)",
-			server_name.c_str(), entry->second.get_pid());
-	}
-      m_server_entry_map.erase (entry);
-    }
-}
-
-void
 server_monitor::produce_job_internal (job_type job_type, int pid, const std::string &exec_path,
 				      const std::string &args, const std::string &server_name)
 {
@@ -386,9 +359,6 @@ server_monitor::process_job (job &consume_job)
       break;
     case job_type::CONFIRM_REVIVE_SERVER:
       check_server_revived (consume_job.get_server_name(), consume_job.get_pid ());
-      break;
-    case job_type::SHUTDOWN_SERVER:
-      shutdown_server (consume_job.get_server_name());
       break;
     case job_type::JOB_MAX:
     default:

@@ -623,19 +623,37 @@ css_process_kill_immediate (CSS_CONN_ENTRY * conn, unsigned short request_id, ch
 }
 
 /*
- * css_process_start_shutdown_by_name()
+ * css_process_shutdown_reviving_server() - stop a server that the server monitor revives
  *   return: none
- *   server_name(in/out)
+ *   conn(in)
+ *   request_id(in)
+ *   server_name(in)
+ *
+ * Note: The monitor stops reviving the server. If the server has connected to the master, it is also sent a shutdown.
  */
-void
-css_process_start_shutdown_by_name (char *server_name)
+static void
+css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short request_id, char *server_name)
 {
 #if !defined(WINDOWS)
   SOCKET_QUEUE_ENTRY *temp;
   char buffer[MASTER_TO_SRV_MSG_SIZE];
 
-  (void) pthread_mutex_lock (&css_Master_socket_anchor_lock);
+  if (!auto_Restart_server)
+    {
+      return;
+    }
 
+  /* Queue it before the shutdown, so that the monitor ignores the revive request for the exit of the server.
+   * A server that has not connected yet (being revived) has only its monitor entry removed. */
+  /* *INDENT-OFF* */
+  master_Server_monitor->produce_job (server_monitor::job_type::UNREGISTER_SERVER, -1, "", "", server_name);
+  /* *INDENT-ON* */
+
+  /* The caller holds css_Master_socket_anchor_lock, so the shutdown is sent here and not by the server monitor thread.
+   * The monitor thread must not wait for this lock: a thread that holds the lock may join it
+   * (css_process_shutdown () and exit () from css_process_kill_master () always do, and exit () from
+   * css_master_cleanup () does when the signal comes while the lock is held). */
+  memset (buffer, 0, sizeof (buffer));
   for (temp = css_Master_socket_anchor; temp; temp = temp->next)
     {
       if ((temp->name != NULL) && (strcmp (temp->name, server_name) == 0))
@@ -644,28 +662,6 @@ css_process_start_shutdown_by_name (char *server_name)
 	   * Buffer will be unused in the receiving function (css_process_shutdown_request). */
 	  css_process_start_shutdown (temp, 0, buffer);
 	}
-    }
-  (void) pthread_mutex_unlock (&css_Master_socket_anchor_lock);
-#endif
-}
-
-
-/*
- * css_process_shutdown_reviving_server()
- *   return: none
- *   conn(in)
- *   request_id(in)
- *   server_name(in/out)
- */
-static void
-css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short request_id, char *server_name)
-{
-#if !defined(WINDOWS)
-  if (auto_Restart_server)
-    {
-      /* *INDENT-OFF* */
-      master_Server_monitor->produce_job (server_monitor::job_type::SHUTDOWN_SERVER, -1, "", "", server_name);
-      /* *INDENT-ON* */
     }
 #endif
 }
