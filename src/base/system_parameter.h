@@ -606,9 +606,12 @@ enum param_id
   PRM_ID_MEMCTX_RESERVE_SIZE,
   PRM_ID_MEMCTX_THREAD_CACHE_SIZE,
   PRM_ID_MEMCTX_BYPASS_SIZE,
+  /* work memory of the query executor's operators (memory_context.c, memctx_grant_acquire ()) */
+  PRM_ID_MEMCTX_QUERY_WORK_MEM_SIZE,
+  PRM_ID_MEMCTX_SERVER_WORK_MEM_LIMIT,
 
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_MEMCTX_BYPASS_SIZE
+  PRM_LAST_ID = PRM_ID_MEMCTX_SERVER_WORK_MEM_LIMIT
 };
 typedef enum param_id PARAM_ID;
 

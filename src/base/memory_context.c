@@ -43,10 +43,12 @@
 #if !defined (WINDOWS)
 #include <pthread.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #endif /* !WINDOWS */
 
 #include "memory_context.h"
 #include "error_manager.h"
+#include "storage_common.h"
 #include "system_parameter.h"
 #include "thread_compat.hpp"
 #if defined (SERVER_MODE)
@@ -66,6 +68,8 @@
 #define MEMCTX_BLOCK_MAGIC 0x4d43424bU	/* "MCBK" */
 #define MEMCTX_CHUNK_LIVE 0x4c495645U	/* "LIVE" */
 #define MEMCTX_CHUNK_FREED 0x46524545U	/* "FREE" */
+#define MEMCTX_LARGE_MAGIC 0x4d43544c41524745ULL	/* "MCTLARGE" */
+#define MEMCTX_LARGE_DEAD 0x4d43544c44454144ULL	/* "MCTLDEAD" */
 #define MEMCTX_POISON 0x7f
 
 #define MEMCTX_FLAG_EMBEDDED 0x1	/* the caller owns the MEMCTX storage (memctx_init ()) */
@@ -129,8 +133,39 @@ MEMCTX_THREAD memctx_Sa_thread;
 
 static pthread_mutex_t memctx_Backend_lock = PTHREAD_MUTEX_INITIALIZER;
 static MEMCTX_BACKEND memctx_Backend;
-static MEMCTX_COUNTER memctx_Server_in_use;	/* bytes of the blocks contexts hold */
+static MEMCTX_COUNTER memctx_Server_in_use;	/* bytes of the blocks and large chunks contexts hold */
 static MEMCTX_COUNTER memctx_Server_cached;	/* bytes of the runs thread caches hold */
+
+/*
+ * The server's work memory S = memctx_Server_in_use + memctx_Server_reserved: what contexts hold, and what the
+ * operators that keep their memory outside contexts reserved (the hash join's tables, memoize, the subquery cache, the
+ * hash GROUP BY's table -- memctx_grant_reserve ()).  It is what the safety net reads (memctx_grant_compute ()): past
+ * half of the limit L, the grants an operator takes when it starts get smaller, so that the operators starting then
+ * spill earlier instead of the server growing past L.
+ *
+ * Shared state contract (CBRD-28848 phase 2; tla/base/memctx_budget models it):
+ *   invariant    (I1) memctx_Server_reserved plus every thread's delta_reserved equals the sum of the reservations of
+ *                the grants alive, at every moment.  A grant's reservation goes back to 0 exactly once, in
+ *                memctx_grant_release (), which its operator's clear calls on every exit (the end, an error, an
+ *                interrupt, a clone reused by the next execution); a thread's outermost execution ends with its
+ *                delta added (memctx_thread_trim ()), so with no query running the counter holds no reservation.
+ *                (I2) a grant lies in [floor, ceiling] (memctx_grant_compute ()); with a query budget Q the grants an
+ *                execution holds at once sum to at most Q + floor x their number.
+ *                (I3) the memory of a context (its blocks, its large chunks) is allocated, freed, reset and deleted by
+ *                the thread that owns the context only: phase 2 adds no cross-thread free.  What one thread allocates
+ *                and another frees (the hash join's chunks and exchange batches) stays malloc'd and is reserved by
+ *                the operator's thread.
+ *   concurrency  each thread writes its own deltas only and adds one to the shared counter with one atomic add when
+ *                it passes MEMCTX_ACCOUNT_BATCH, or when the thread trims; a grant reads both counters once, plain
+ *                (relaxed) loads, no lock.  A budget is read and written by the thread of its execution only:
+ *                parallel workers take no grant from a budget, and reserve nothing for an operator the main thread
+ *                started (it reserves for them: the hash join's grant covers its workers' memory).
+ *   relaxation   S lags the truth by up to MEMCTX_ACCOUNT_BATCH per thread and counter, and a reservation is an
+ *                operator's estimate or its ceiling; what that changes is how early a new grant shrinks (how early
+ *                an operator spills), never a result or an error.
+ */
+static MEMCTX_COUNTER memctx_Server_reserved;	/* bytes the grants' reservations hold */
+static volatile UINT64 memctx_Server_limit_auto;	/* L when memctx_server_work_mem_limit is 0: computed once */
 #if !defined (NDEBUG)
 static MEMCTX_COUNTER memctx_Debug_bypassed;	/* requests above memctx_bypass_size, left to the private heap */
 #endif /* !NDEBUG */
@@ -159,6 +194,10 @@ static void memctx_setup (MEMCTX * ctx, MEMCTX * parent, const char *name, int k
 static void memctx_run_callbacks (MEMCTX * ctx);
 static void *memctx_row_alloc (MEMCTX * ctx, size_t size);
 static void *memctx_general_alloc (MEMCTX * ctx, size_t size);
+static void *memctx_large_new (MEMCTX * ctx, size_t size, bool zero);
+static void memctx_free_large_all (MEMCTX * ctx);
+static void memctx_reserve (MEMCTX_THREAD * ts, int64_t delta);
+static UINT64 memctx_auto_work_mem_limit (void);
 #if !defined (NDEBUG)
 static bool memctx_check_ctx (const MEMCTX * ctx, const char *op);
 #endif /* !NDEBUG */
@@ -628,6 +667,27 @@ memctx_account_flush (MEMCTX_THREAD * ts)
     {
       ATOMIC_INC_64 (&memctx_Server_cached.value, (INT64) ts->delta_cached);
       ts->delta_cached = 0;
+    }
+  if (ts->delta_reserved != 0)
+    {
+      ATOMIC_INC_64 (&memctx_Server_reserved.value, (INT64) ts->delta_reserved);
+      ts->delta_reserved = 0;
+    }
+}
+
+/*
+ * memctx_reserve () - a reservation of the thread of ts grows or shrinks by delta: exact in the thread's own sum (the
+ *		       leak check), batched into the server's total as the block counts are (memctx_account ())
+ */
+static void
+memctx_reserve (MEMCTX_THREAD * ts, int64_t delta)
+{
+  ts->reserved += delta;
+  ts->delta_reserved += delta;
+  if (ts->delta_reserved >= MEMCTX_ACCOUNT_BATCH || ts->delta_reserved <= -MEMCTX_ACCOUNT_BATCH)
+    {
+      ATOMIC_INC_64 (&memctx_Server_reserved.value, (INT64) ts->delta_reserved);
+      ts->delta_reserved = 0;
     }
 }
 
@@ -1119,6 +1179,8 @@ memctx_reset_slow (MEMCTX * ctx)
       memctx_delete (ctx->first_child);
     }
   memctx_run_callbacks (ctx);
+  /* after the callbacks, which may still read them */
+  memctx_free_large_all (ctx);
 
 #if !defined (NDEBUG)
   if (ctx->keeper != NULL)
@@ -1180,6 +1242,8 @@ memctx_delete (MEMCTX * ctx)
       memctx_delete (ctx->first_child);
     }
   memctx_run_callbacks (ctx);
+  /* what an operator did not free itself (an error path): the context's delete is the safety net */
+  memctx_free_large_all (ctx);
 
   ts = ctx->ts;
   if (ts->current == ctx)
@@ -1733,4 +1797,473 @@ memctx_debug_bypass_count (void)
 #else /* NDEBUG */
   return 0;
 #endif /* NDEBUG */
+}
+
+/* ---------------------------------------------------------------------------------------- */
+/* large chunks: an array a context owns that is too large for its blocks (above memctx_bypass_size), or that must be
+ * counted with the context whatever its size.  glibc serves it as it served the array before contexts existed (an
+ * mmap above its threshold, with the huge pages the system gives such a mapping), so it costs what it cost then plus
+ * a header and two pointer writes; the context counts it and frees it at its reset or delete if its owner did not. */
+
+static_assert (sizeof (MEMCTX_LARGE) % MEMCTX_ALIGN == 0,
+	       "a large chunk's user memory must stay aligned like malloc's");
+
+static void
+memctx_large_unlink (MEMCTX * ctx, MEMCTX_LARGE * h)
+{
+  if (h->prev != NULL)
+    {
+      h->prev->next = h->next;
+    }
+  else
+    {
+      ctx->large_head = h->next;
+    }
+  if (h->next != NULL)
+    {
+      h->next->prev = h->prev;
+    }
+  h->prev = NULL;
+  h->next = NULL;
+  ctx->mem_allocated -= h->size;
+  ctx->ts->mem_allocated -= h->size;
+  memctx_account (ctx->ts, -(int64_t) h->size, 0);
+}
+
+/*
+ * memctx_large_new () - a large chunk of size bytes for ctx (NULL: a chunk of no context, a plain malloc with a header)
+ *   return: the user memory, aligned as malloc's; NULL with ER_OUT_OF_VIRTUAL_MEMORY set when malloc fails (the
+ *	     context is not touched then)
+ *   zero(in): calloc, which takes fresh mappings as they come (zero pages, no memset) as before contexts existed
+ */
+static void *
+memctx_large_new (MEMCTX * ctx, size_t size, bool zero)
+{
+  MEMCTX_LARGE *h;
+
+  if (size > SIZE_MAX - sizeof (MEMCTX_LARGE))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+      return NULL;
+    }
+#if !defined (NDEBUG)
+  if (ctx != NULL && !memctx_check_ctx (ctx, "alloc_large"))
+    {
+      return NULL;
+    }
+#endif /* !NDEBUG */
+  h = (MEMCTX_LARGE *) (zero ? calloc (1, sizeof (MEMCTX_LARGE) + size) : malloc (sizeof (MEMCTX_LARGE) + size));
+  if (h == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+      return NULL;
+    }
+  h->owner = ctx;
+  h->prev = NULL;
+  h->next = NULL;
+  h->size = size;
+  h->magic = MEMCTX_LARGE_MAGIC;
+  h->reserved = 0;
+  if (ctx != NULL)
+    {
+      h->next = ctx->large_head;
+      if (h->next != NULL)
+	{
+	  h->next->prev = h;
+	}
+      ctx->large_head = h;
+      ctx->mem_allocated += size;
+      ctx->ts->mem_allocated += size;
+      memctx_account (ctx->ts, (int64_t) size, 0);
+      /* the reset has a chunk to free: never the rewind-only path */
+      ctx->reset_slow = true;
+    }
+  return h + 1;
+}
+
+/*
+ * memctx_alloc_large () - size bytes owned by ctx, outside its blocks (see above)
+ */
+void *
+memctx_alloc_large (MEMCTX * ctx, size_t size)
+{
+  return memctx_large_new (ctx, size, false);
+}
+
+/*
+ * memctx_calloc_large () - memctx_alloc_large () zeroed
+ */
+void *
+memctx_calloc_large (MEMCTX * ctx, size_t size)
+{
+  return memctx_large_new (ctx, size, true);
+}
+
+/*
+ * memctx_free_large () - free a large chunk before its context's reset or delete; on the thread that owns the context.
+ *			  A chunk is never freed after its context let it go: the reset or delete took it already.
+ */
+void
+memctx_free_large (void *ptr)
+{
+  MEMCTX_LARGE *h;
+
+  if (ptr == NULL)
+    {
+      return;
+    }
+  h = (MEMCTX_LARGE *) ptr - 1;
+#if !defined (NDEBUG)
+  if (h->magic != MEMCTX_LARGE_MAGIC)
+    {
+      memctx_check_failed ((h->magic == MEMCTX_LARGE_DEAD) ? "a double free of a large chunk"
+			   : "a free of a pointer that is no large chunk", ptr);
+      return;
+    }
+  if (h->owner != NULL && !memctx_check_ctx (h->owner, "free_large"))
+    {
+      return;
+    }
+#endif /* !NDEBUG */
+  if (h->owner != NULL)
+    {
+      memctx_large_unlink (h->owner, h);
+    }
+  h->magic = MEMCTX_LARGE_DEAD;
+  free (h);
+}
+
+/* every large chunk of ctx, for its reset or delete */
+static void
+memctx_free_large_all (MEMCTX * ctx)
+{
+  while (ctx->large_head != NULL)
+    {
+      MEMCTX_LARGE *h = ctx->large_head;
+
+      memctx_large_unlink (ctx, h);
+      h->magic = MEMCTX_LARGE_DEAD;
+      free (h);
+    }
+}
+
+/* ---------------------------------------------------------------------------------------- */
+/* work memory (the contract is at memctx_Server_reserved): an operator takes a grant when it starts -- its ceiling
+ * (the parameter it had before) unless the server is short of work memory or its query used its budget up -- reserves
+ * what it keeps outside contexts while it runs, and gives both back when it is cleared. */
+
+/*
+ * memctx_grant_compute () - the grant of an operator: clamp (min (ceiling x f, the query's remainder), floor, ceiling)
+ *   return: the grant
+ *   ceiling(in): the operator's parameter (the hash join's: the XASL's mem_limit)
+ *   floor(in): the least the operator is given (it is ceiling when ceiling is smaller)
+ *   server_work_mem(in): S, the server's work memory now
+ *   server_limit(in): L; 0: no safety net
+ *   query_limit(in): Q, the query's budget; 0: none
+ *   query_granted(in): what the query's grants alive sum to
+ *
+ * f = 1 while S <= L / 2, then (L - S) / (L / 2) down to 1/16 as S nears L; S >= L gives the floor.  Pure: the unit
+ * tests and the TLA+ model check it as it is.  With S <= L / 2 and no budget the grant is the ceiling exactly, so that
+ * an unloaded server runs its operators as before grants existed.
+ */
+uint64_t
+memctx_grant_compute (uint64_t ceiling, uint64_t floor, uint64_t server_work_mem, uint64_t server_limit,
+		      uint64_t query_limit, uint64_t query_granted)
+{
+  uint64_t grant = ceiling;
+
+  if (floor > ceiling)
+    {
+      floor = ceiling;
+    }
+  if (server_limit > 0 && server_work_mem > server_limit / 2)
+    {
+      double f;
+
+      if (server_work_mem >= server_limit)
+	{
+	  return floor;
+	}
+      f = (double) (server_limit - server_work_mem) / ((double) server_limit / 2.0);
+      if (f < 1.0 / 16.0)
+	{
+	  f = 1.0 / 16.0;
+	}
+      grant = (f >= 1.0) ? ceiling : (uint64_t) ((double) ceiling * f);
+    }
+  if (query_limit > 0)
+    {
+      uint64_t remaining = (query_granted < query_limit) ? query_limit - query_granted : 0;
+
+      if (grant > remaining)
+	{
+	  grant = remaining;
+	}
+    }
+  if (grant < floor)
+    {
+      grant = floor;
+    }
+  if (grant > ceiling)
+    {
+      grant = ceiling;
+    }
+  return grant;
+}
+
+/* the budget of grant, if it is alive on the thread of ts: the budget of the running execution or of one it is nested
+ * in -- compared by address and serial, never followed (a stale pointer may name a stack slot reused since) */
+static MEMCTX_BUDGET *
+memctx_grant_live_budget (MEMCTX_THREAD * ts, const MEMCTX_GRANT * grant)
+{
+  MEMCTX_BUDGET *b;
+
+  if (grant->budget == NULL)
+    {
+      return NULL;
+    }
+  for (b = ts->account; b != NULL; b = b->parent)
+    {
+      if (b == grant->budget && b->serial == grant->budget_serial)
+	{
+	  return b;
+	}
+    }
+  return NULL;
+}
+
+/*
+ * memctx_grant_acquire () - an operator starts: its grant (memctx_grant_compute ()) from the server's work memory and
+ *			     the budget of the execution running on the thread (none on a parallel worker: the safety
+ *			     net alone)
+ *   return: the grant, also in grant->bytes
+ *   grant(in/out): the operator's; one it still holds (a restart without a clear) is released first
+ *   ceiling(in), floor(in): see memctx_grant_compute ()
+ *
+ * Once per operator start: two plain loads of the shared counters (relaxed, the contract at memctx_Server_reserved)
+ * and a parameter read, no lock.
+ */
+uint64_t
+memctx_grant_acquire (THREAD_ENTRY * thread_p, MEMCTX_GRANT * grant, uint64_t ceiling, uint64_t floor)
+{
+  MEMCTX_THREAD *ts = memctx_get_thread_state (thread_p);
+  MEMCTX_BUDGET *budget = ts->account;
+  INT64 s;
+  uint64_t bytes;
+
+  if (grant->held)
+    {
+      memctx_grant_release (thread_p, grant);
+    }
+  s = memctx_Server_in_use.value + memctx_Server_reserved.value;
+  bytes = memctx_grant_compute (ceiling, floor, (s > 0) ? (uint64_t) s : 0, memctx_server_work_mem_limit (),
+				(budget != NULL) ? budget->limit : 0, (budget != NULL) ? budget->granted : 0);
+  grant->bytes = bytes;
+  grant->reserved = 0;
+  grant->budget = budget;
+  grant->budget_serial = (budget != NULL) ? budget->serial : 0;
+  grant->held = true;
+  if (budget != NULL)
+    {
+      budget->granted += bytes;
+      if (budget->granted > budget->peak)
+	{
+	  budget->peak = budget->granted;
+	}
+    }
+  return bytes;
+}
+
+/*
+ * memctx_grant_shrink () - an operator found it needs less than its grant (a hash list scan's table): the rest goes
+ *			    back to the budget now
+ */
+void
+memctx_grant_shrink (THREAD_ENTRY * thread_p, MEMCTX_GRANT * grant, uint64_t bytes)
+{
+  MEMCTX_BUDGET *budget;
+
+  if (!grant->held || bytes >= grant->bytes)
+    {
+      return;
+    }
+  budget = memctx_grant_live_budget (memctx_get_thread_state (thread_p), grant);
+  if (budget != NULL)
+    {
+      budget->granted -= MIN (budget->granted, grant->bytes - bytes);
+    }
+  grant->bytes = bytes;
+}
+
+/*
+ * memctx_grant_reserve () - the operator now keeps bytes outside contexts: its reservation in the server's work
+ *			     memory is set to that (a grant it does not hold reserves nothing, as it releases nothing)
+ */
+void
+memctx_grant_reserve (THREAD_ENTRY * thread_p, MEMCTX_GRANT * grant, int64_t bytes)
+{
+  if (!grant->held || bytes == grant->reserved)
+    {
+      return;
+    }
+  memctx_reserve (memctx_get_thread_state (thread_p), bytes - grant->reserved);
+  grant->reserved = bytes;
+}
+
+/*
+ * memctx_grant_release () - the operator is cleared: its reservation back to 0 and its grant out of its budget, once
+ *			     (a grant it does not hold is left alone, so every clear path may call it)
+ *
+ * On the thread that acquired it as a rule; another thread's release still keeps the sum (I1 adds every thread's
+ * delta), and leaves the budget alone unless the budget is alive on it.
+ */
+void
+memctx_grant_release (THREAD_ENTRY * thread_p, MEMCTX_GRANT * grant)
+{
+  MEMCTX_THREAD *ts;
+  MEMCTX_BUDGET *budget;
+
+  if (!grant->held)
+    {
+      return;
+    }
+  ts = memctx_get_thread_state (thread_p);
+  if (grant->reserved != 0)
+    {
+      memctx_reserve (ts, -grant->reserved);
+    }
+  budget = memctx_grant_live_budget (ts, grant);
+  if (budget != NULL)
+    {
+      budget->granted -= MIN (budget->granted, grant->bytes);
+    }
+  memset (grant, 0, sizeof (*grant));
+}
+
+/*
+ * memctx_budget_begin () - an execution starts on the thread of ts: its budget becomes the one grants count in
+ *   limit(in): memctx_query_work_mem_size, 0 for none.  A nested execution (a statement of a stored procedure called
+ *		from a row) gets no more than what its caller's budget has left.
+ */
+void
+memctx_budget_begin (MEMCTX_THREAD * ts, MEMCTX_BUDGET * budget, uint64_t limit)
+{
+  MEMCTX_BUDGET *parent = ts->account;
+
+  if (parent != NULL && parent->limit > 0)
+    {
+      uint64_t left = (parent->granted < parent->limit) ? parent->limit - parent->granted : 0;
+
+      /* 1, not 0, when nothing is left: 0 would mean no limit */
+      limit = (limit > 0) ? MIN (limit, MAX (left, (uint64_t) 1)) : MAX (left, (uint64_t) 1);
+    }
+  budget->parent = parent;
+  budget->serial = ++ts->serial_counter;
+  budget->limit = limit;
+  budget->granted = 0;
+  budget->peak = 0;
+  ts->account = budget;
+}
+
+/*
+ * memctx_budget_end () - the execution of budget ends: every grant its operators took was released by its clears
+ *			  (qexec_clear_xasl () runs before), which a debug build checks
+ */
+void
+memctx_budget_end (MEMCTX_THREAD * ts, MEMCTX_BUDGET * budget)
+{
+#if !defined (NDEBUG)
+  if (ts->account != budget)
+    {
+      memctx_check_failed ("a budget ended out of order", budget);
+    }
+  if (budget->granted != 0)
+    {
+      memctx_check_failed ("an operator's grant outlived its execution", budget);
+    }
+#endif /* !NDEBUG */
+  ts->account = budget->parent;
+  budget->serial = 0;
+}
+
+/*
+ * memctx_server_work_mem () - S, for observation: exact for the calling thread, within MEMCTX_ACCOUNT_BATCH for each
+ *			       other thread
+ */
+uint64_t
+memctx_server_work_mem (void)
+{
+  INT64 s;
+
+  memctx_account_flush (memctx_get_thread_state (NULL));
+  s = ATOMIC_INC_64 (&memctx_Server_in_use.value, 0) + ATOMIC_INC_64 (&memctx_Server_reserved.value, 0);
+  return (s > 0) ? (uint64_t) s : 0;
+}
+
+/*
+ * memctx_auto_work_mem_limit () - L when memctx_server_work_mem_limit is 0: half of what the server may use besides
+ *				   its page buffer (the physical memory, or the cgroup's limit when lower), 1 GB at
+ *				   least
+ */
+static UINT64
+memctx_auto_work_mem_limit (void)
+{
+  const UINT64 min_limit = (UINT64) 1024 * 1024 * 1024;
+  UINT64 mem = 0, buffer;
+
+#if !defined (WINDOWS)
+  {
+    long pages = sysconf (_SC_PHYS_PAGES), page_size = sysconf (_SC_PAGESIZE);
+    const char *cgroup_files[] = { "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes" };
+    size_t i;
+
+    if (pages > 0 && page_size > 0)
+      {
+	mem = (UINT64) pages *(UINT64) page_size;
+      }
+    for (i = 0; i < sizeof (cgroup_files) / sizeof (cgroup_files[0]); i++)
+      {
+	FILE *fp = fopen (cgroup_files[i], "r");
+	unsigned long long v;
+
+	if (fp == NULL)
+	  {
+	    continue;
+	  }
+	/* "max" (v2) reads no number; an unlimited v1 group reads a huge one, which the physical memory caps */
+	if (fscanf (fp, "%llu", &v) == 1 && v > 0 && (mem == 0 || (UINT64) v < mem))
+	  {
+	    mem = (UINT64) v;
+	  }
+	fclose (fp);
+	break;
+      }
+  }
+#endif /* !WINDOWS */
+  if (mem == 0)
+    {
+      return min_limit;
+    }
+  buffer = (UINT64) prm_get_integer_value (PRM_ID_PB_NBUFFERS) * (UINT64) IO_PAGESIZE;
+  return MAX ((mem > buffer) ? (mem - buffer) / 2 : 0, min_limit);
+}
+
+/*
+ * memctx_server_work_mem_limit () - L: memctx_server_work_mem_limit, or the automatic one (computed at the first call
+ *				     -- two threads computing it at once compute the same value)
+ */
+uint64_t
+memctx_server_work_mem_limit (void)
+{
+  INT64 limit = prm_get_bigint_value (PRM_ID_MEMCTX_SERVER_WORK_MEM_LIMIT);
+
+  if (limit > 0)
+    {
+      return (uint64_t) limit;
+    }
+  if (memctx_Server_limit_auto == 0)
+    {
+      memctx_Server_limit_auto = memctx_auto_work_mem_limit ();
+    }
+  return memctx_Server_limit_auto;
 }

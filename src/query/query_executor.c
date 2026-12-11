@@ -28316,9 +28316,26 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 
   memctx_ts->query = exec_ctx_on ? &exec_ctx : NULL;
   memctx_ts->current = NULL;
+
+  /* The work memory budget of the execution: the grants its operators take when they start count in it, and each
+   * operator's clear gives its grant back before the execution ends (qexec_clear_xasl () below runs on every exit).
+   * memctx_query_work_mem_size 0 (the default) sets no limit: each operator gets its parameter, unless the server's
+   * work memory is short (memctx_grant_acquire ()).  Kept whether contexts are on or off. */
+  MEMCTX_BUDGET work_budget;
+  const int64_t memctx_reserved_before = memctx_ts->reserved;
+
+  memctx_budget_begin (memctx_ts, &work_budget, (uint64_t) prm_get_bigint_value (PRM_ID_MEMCTX_QUERY_WORK_MEM_SIZE));
   // *INDENT-OFF*
   scope_exit memctx_end {[&] ()
     {
+      const bool outermost = (work_budget.parent == NULL);
+
+      /* a debug build checks that every grant went back */
+      memctx_budget_end (memctx_ts, &work_budget);
+      /* and that the reservations the thread made since its outermost execution began went back with them (I1 of the
+       * contract at memctx_Server_reserved: none outlives its operator) */
+      assert (!outermost || memctx_ts->reserved == memctx_reserved_before);
+      (void) outermost;
       if (exec_ctx_on)
 	{
 	  memctx_delete (&exec_ctx);

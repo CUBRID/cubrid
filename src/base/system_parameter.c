@@ -878,6 +878,8 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_MEMCTX_RESERVE_SIZE "memctx_reserve_size"
 #define PRM_NAME_MEMCTX_THREAD_CACHE_SIZE "memctx_thread_cache_size"
 #define PRM_NAME_MEMCTX_BYPASS_SIZE "memctx_bypass_size"
+#define PRM_NAME_MEMCTX_QUERY_WORK_MEM_SIZE "memctx_query_work_mem_size"
+#define PRM_NAME_MEMCTX_SERVER_WORK_MEM_LIMIT "memctx_server_work_mem_limit"
 
 // #endregion
 
@@ -6008,6 +6010,36 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.bi = 1024 * 1024 /* 1 MB */ }},
    {false, {.bi = 16 * 1024 * 1024 /* 16 MB */ }},
    {false, {.bi = 64 * 1024 /* 64 KB */ }},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* what the grants of one query's operators (hash join, hash GROUP BY, hash list scan, memoize, subquery cache) may
+   * sum to at once; an operator that starts when the query has used it up runs with its floor and spills, or caches
+   * nothing.  0: no limit -- each operator gets its own parameter, as before grants existed. */
+  {PRM_ID_MEMCTX_QUERY_WORK_MEM_SIZE,
+   PRM_NAME_MEMCTX_QUERY_WORK_MEM_SIZE,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 0}},
+   {false, {.bi = 0}},
+   {false, {.bi = 1024LL * 1024 * 1024 * 1024 /* 1 TB */ }},
+   {false, {.bi = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* the server's work memory limit L: past half of it, the operators that start get smaller grants (down to 1/16 of
+   * their parameter, their floor at L) and spill earlier.  0: automatic, half of the memory besides the page buffer
+   * (the physical memory, or the cgroup's limit when lower), 1 GB at least -- an unloaded server never reaches it. */
+  {PRM_ID_MEMCTX_SERVER_WORK_MEM_LIMIT,
+   PRM_NAME_MEMCTX_SERVER_WORK_MEM_LIMIT,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 0}},
+   {false, {.bi = 0}},
+   {false, {.bi = 64LL * 1024 * 1024 * 1024 * 1024 /* 64 TB */ }},
+   {false, {.bi = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
