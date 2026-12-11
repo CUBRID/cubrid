@@ -205,7 +205,8 @@ log_recdes_image_body_offset (LOG_ZIP_SIZE_T length, const void *data)
 
 /*
  * log_diff - make log diff - redo data XORed with undo data
- *   return: true if the redo data was XORed, false if it was left as it is and must not be logged as a diff
+ *   return: true if the redo data was XORed, false if it was left as it is: the writer then logs it without the
+ *           diff, and a reader takes it for a corrupted log
  *   rcvindex(in): recovery index of the log record
  *   undo_length(in): length of undo data
  *   undo_data(in): undo log data
@@ -231,19 +232,22 @@ log_diff (LOG_RCVINDEX rcvindex, LOG_ZIP_SIZE_T undo_length, const void *undo_da
   assert (undo_length > 0 && undo_data != NULL);
   assert (redo_length > 0 && redo_data != NULL);
 
-  if ((rcvindex == RVHF_UPDATE || rcvindex == RVHF_UPDATE_NOTIFY_VACUUM)
-      && (undo_offset = log_recdes_image_body_offset (undo_length, undo_data)) > 0)
+  if (rcvindex == RVHF_UPDATE || rcvindex == RVHF_UPDATE_NOTIFY_VACUUM)
     {
-      redo_offset = log_recdes_image_body_offset (redo_length, redo_data);
-      if (redo_offset <= 0)
+      LOG_ZIP_SIZE_T undo_body_offset = log_recdes_image_body_offset (undo_length, undo_data);
+
+      if (undo_body_offset > 0)
 	{
-	  /* the new record is not a home record: no body to XOR with */
-	  return false;
+	  redo_offset = log_recdes_image_body_offset (redo_length, redo_data);
+	  if (redo_offset <= 0)
+	    {
+	      /* The new record is not a home record, so it has no body to XOR with. Such a record is the OID of the
+	       * record moved elsewhere, too short to be diffed: the writer never gets here. A reader that gets here
+	       * reads a corrupted log. */
+	      return false;
+	    }
+	  undo_offset = undo_body_offset;
 	}
-    }
-  else
-    {
-      undo_offset = 0;
     }
 
   size = MIN (undo_length - undo_offset, redo_length - redo_offset);

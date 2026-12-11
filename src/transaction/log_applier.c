@@ -4645,18 +4645,35 @@ la_get_zipped_data (LOG_RCVINDEX rcvindex, char *undo_data, int undo_length, boo
 
   if (is_diff)
     {
+      bool is_diffed;
+
       if (is_undo_zip)
 	{
 	  undo_length = undo_unzip_data->data_length;
 	  redo_length = redo_unzip_data->data_length;
 
-	  (void) log_diff (rcvindex, undo_length, undo_unzip_data->log_data, redo_length, redo_unzip_data->log_data);
+	  is_diffed =
+	    log_diff (rcvindex, undo_length, undo_unzip_data->log_data, redo_length, redo_unzip_data->log_data);
 	}
       else
 	{
 
 	  redo_length = redo_unzip_data->data_length;
-	  (void) log_diff (rcvindex, undo_length, undo_data, redo_length, redo_unzip_data->log_data);
+	  is_diffed = log_diff (rcvindex, undo_length, undo_data, redo_length, redo_unzip_data->log_data);
+	}
+
+      if (!is_diffed)
+	{
+	  /* the writer does not make such a diff: the log is corrupted */
+	  assert (false);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
+	  if (is_overflow && *data != NULL)
+	    {
+	      /* the caller allocated it and loses it with the NULL returned */
+	      free_and_init (*data);
+	    }
+	  *length = 0;
+	  return NULL;
 	}
     }
   else

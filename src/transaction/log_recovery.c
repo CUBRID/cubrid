@@ -743,7 +743,13 @@ log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & l
     {
       if (undo_length > 0 && undo_data != nullptr)
 	{
-	  (void) log_diff (rcvindex, undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data);
+	  if (!log_diff (rcvindex, undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data))
+	    {
+	      /* the writer does not make such a diff: the log is corrupted */
+	      assert (false);
+	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_get_unzip_and_diff_redo_log_data");
+	      return ER_FAILED;
+	    }
 	}
     }
   // *INDENT-OFF*
