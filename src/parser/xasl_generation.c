@@ -28716,9 +28716,11 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
   if (aptr_statement)
     {
-      /* with clause should not be freed for later use in the subquery cache. */
+      /* with clause should not be freed for later use in the subquery cache. CBRD-27976: the specs go too: they are
+       * the copies pt_to_upd_del_query () made for this compilation, and no name outside the select takes the address
+       * of one as its spec id */
       aptr_statement->info.query.with = NULL;
-      parser_free_tree (parser, aptr_statement);
+      parser_free_tree_with_specs (parser, aptr_statement);
     }
 
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
@@ -28746,7 +28748,7 @@ error_return:
     {
       /* with clause should not be freed for later use in the subquery cache. */
       aptr_statement->info.query.with = NULL;
-      parser_free_tree (parser, aptr_statement);
+      parser_free_tree_with_specs (parser, aptr_statement);
     }
 
   if (pt_has_error (parser))
@@ -29592,7 +29594,7 @@ cleanup:
     {
       /* with clause should not be freed for later use in the subquery cache. */
       aptr_statement->info.query.with = NULL;
-      parser_free_tree (parser, aptr_statement);
+      parser_free_tree_with_specs (parser, aptr_statement);
     }
 
   if (pt_has_error (parser))
