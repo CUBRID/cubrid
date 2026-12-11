@@ -1596,7 +1596,10 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	c_data_type = SQL_C_CHAR;
 	sql_bind_type = SQL_TYPE_TIMESTAMP;
 
-	sprintf (value_list->time_stemp_str_val, "%d-%d-%d %d:%d:%d", yr, mon, day, hh, mm, ss);
+	/* ODBC reads a character timestamp as yyyy-mm-dd hh:mm:ss, so every field is written at full width. The Oracle
+	 * driver refuses a one-digit month, day, hour or minute (22007, Invalid datetime format) and reads a one-digit
+	 * second as 0. */
+	sprintf (value_list->time_stemp_str_val, "%04d-%02d-%02d %02d:%02d:%02d", yr, mon, day, hh, mm, ss);
 	value_list->cbValue = SQL_NTS;
 
 	SQL_CHK_ERR (srv_handle->cgw_hstmt,
@@ -1624,12 +1627,24 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    break;
 	  }
 
+	/* db_datetime_encode () checks only the date, and a client may send any time. Refuse what the TIMESTAMP branch
+	 * refuses with db_time_encode (), and a millisecond past 999: MySQL would store -1:04:06 as 01:04:06 and take
+	 * 5000 ms as .5000, half a second, and the Oracle nanoseconds would leave the range of the fraction or overflow. */
+	if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 || ms < 0 || ms > 999)
+	  {
+	    err_code = ER_TIME_CONVERSION;
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err_code, 0);
+	    break;
+	  }
+
 	if (curr_dbms_type == CAS_CGW_DBMS_MYSQL || curr_dbms_type == CAS_CGW_DBMS_MARIADB)
 	  {
 	    c_data_type = SQL_C_CHAR;
 	    sql_bind_type = SQL_TYPE_TIMESTAMP;
 
-	    sprintf (value_list->time_stemp_str_val, "%d-%d-%d %d:%d:%d.%d", yr, mon, day, hh, mm, ss, ms);
+	    /* The digits after the point are a fraction of a second, so 5 ms is .005: ".5" would be read as 500 ms. */
+	    sprintf (value_list->time_stemp_str_val, "%04d-%02d-%02d %02d:%02d:%02d.%03d", yr, mon, day, hh, mm, ss,
+		     ms);
 	    value_list->cbValue = SQL_NTS;
 
 	    SQL_CHK_ERR (srv_handle->cgw_hstmt,
@@ -1655,7 +1670,8 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    value_list->tss_val.hour = hh;
 	    value_list->tss_val.minute = mm;
 	    value_list->tss_val.second = ss;
-	    value_list->tss_val.fraction = ms;
+	    /* fraction counts billionths of a second */
+	    value_list->tss_val.fraction = ms * 1000000;
 	    value_list->cbValue = (SQLLEN) sizeof (value_list->tss_val);
 
 	    SQL_CHK_ERR (srv_handle->cgw_hstmt,
