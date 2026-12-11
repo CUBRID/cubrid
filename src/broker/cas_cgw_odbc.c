@@ -1627,6 +1627,15 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    break;
 	  }
 
+	/* db_datetime_encode () checks only the date, and a client may send any millisecond. Past 999, MySQL would take
+	 * 5000 ms as .5000, half a second, and the Oracle nanoseconds would leave the range of the fraction or overflow. */
+	if (ms < 0 || ms > 999)
+	  {
+	    err_code = ER_TIME_CONVERSION;
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err_code, 0);
+	    break;
+	  }
+
 	if (curr_dbms_type == CAS_CGW_DBMS_MYSQL || curr_dbms_type == CAS_CGW_DBMS_MARIADB)
 	  {
 	    c_data_type = SQL_C_CHAR;
