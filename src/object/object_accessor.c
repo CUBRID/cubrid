@@ -3420,6 +3420,7 @@ find_unique (MOP classop, SM_ATTRIBUTE * att, DB_VALUE * value, AU_FETCHMODE fet
   OID unique_oid;
   BTID btid;
   DB_TYPE value_type;
+  BTREE_SEARCH search;
   int r;
 
   /* make sure all dirtied objects have been flushed */
@@ -3493,9 +3494,17 @@ find_unique (MOP classop, SM_ATTRIBUTE * att, DB_VALUE * value, AU_FETCHMODE fet
     }
 
   /* now search the index */
-  if (btree_find_unique (&btid, value, ws_oid (classop), &unique_oid) == BTREE_KEY_FOUND)
+  search = btree_find_unique (&btid, value, ws_oid (classop), &unique_oid);
+  if (search == BTREE_KEY_FOUND)
     {
       found = ws_mop (&unique_oid, NULL);
+    }
+  else if (search == BTREE_ERROR_OCCURRED)
+    {
+      /* a failed search (lock timeout, interrupt, server down) is not "not found": callers that skip a missing
+       * object (synonym, trigger lookups) would go on as if it did not exist */
+      ASSERT_ERROR ();
+      return NULL;
     }
 
   /*
@@ -3776,7 +3785,9 @@ obj_find_multi_attr_internal (MOP op, int size, const char *attr_names[], const 
     {
       goto end_find;
     }
-  assert (lookup != OBJ_FIND_CATALOG_READ || strcmp (sm_ch_name ((MOBJ) class_), CT_HISTOGRAM_NAME) == 0);
+  assert (lookup != OBJ_FIND_CATALOG_READ || strcmp (sm_ch_name ((MOBJ) class_), CT_HISTOGRAM_NAME) == 0
+	  || strcmp (sm_ch_name ((MOBJ) class_), CT_CLASS_NAME) == 0
+	  || strcmp (sm_ch_name ((MOBJ) class_), CT_ATTRIBUTE_NAME) == 0);
   if (!TM_TRAN_ASYNC_WS () && sm_flush_objects (op) != NO_ERROR)
     {
       goto end_find;
@@ -4099,10 +4110,13 @@ obj_find_multi_attr (MOP op, int size, const char *attr_names[], const DB_VALUE 
  *       reads under its own catalog read snapshot: the rows committed when it
  *       runs plus this transaction's own changes, with the transaction
  *       snapshot left alone. A copy this transaction locked or changed is read
- *       from the workspace instead. It is for the optimizer's histograms; the
- *       returned object must not be used as the base of an update. Only
- *       _db_histogram is read this way: it is the one class
- *       btree_find_unique_internal () looks up under a catalog read snapshot.
+ *       from the workspace instead. It is for the optimizer's histograms and
+ *       for the _db_class and _db_attribute rows a sensitivity label refers
+ *       to; the returned object must not be used as the base of an update.
+ *       _db_histogram is the one class btree_find_unique_internal () looks up
+ *       under a catalog read snapshot; it looks up the other two without a
+ *       lock in their dirty version, which the class lock of the DDL that
+ *       changes them keeps from being uncommitted for another transaction.
  */
 MOP
 obj_find_multi_attr_catalog (MOP op, int size, const char *attr_names[], const DB_VALUE * values[])
