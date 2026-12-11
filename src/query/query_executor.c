@@ -531,6 +531,7 @@ struct upddel_class_info_internal
   int num_lob_attrs;		/* number of lob attributes */
   int *lob_attr_ids;		/* lob attribute ids */
   DEL_LOB_INFO *crt_del_lob_info;	/* DEL_LOB_INFO for current class_oid */
+  bool attr_info_has_lob;	/* attr_info (every attribute of class_oid) holds a BLOB or CLOB attribute */
   multi_index_unique_stats m_unique_stats;
   HEAP_SCANCACHE m_scancache;
   bool m_inited_scancache;
@@ -19874,7 +19875,6 @@ qexec_execute_update (THREAD_ENTRY * thread_p, XASL_NODE * xasl, bool has_delete
   bool row_deferred;
   int current_op_type = SINGLE_ROW_UPDATE;
   PRUNING_CONTEXT *pcontext = NULL;
-  DEL_LOB_INFO *del_lob_info_list = NULL;
   MVCC_UPDDEL_REEV_DATA mvcc_upddel_reev_data;
   MVCC_REEV_DATA mvcc_reev_data;
   UPDDEL_MVCC_COND_REEVAL *mvcc_reev_classes = NULL, *mvcc_reev_class = NULL;
@@ -20198,20 +20198,15 @@ scan_targets:
 		    }
 		  internal_class->is_attr_info_inited = true;
 
-		  if (should_delete)
+		  /* MERGE ... DELETE WHERE deletes the LOB files of a row through this attr_info (see below) */
+		  internal_class->attr_info_has_lob = false;
+		  for (int i = 0; i < internal_class->attr_info.num_values; i++)
 		    {
-		      if (internal_class->num_lob_attrs)
+		      DB_TYPE attr_type = internal_class->attr_info.values[i].last_attrepr->type;
+		      if (attr_type == DB_TYPE_BLOB || attr_type == DB_TYPE_CLOB)
 			{
-			  internal_class->crt_del_lob_info =
-			    qexec_change_delete_lob_info (thread_p, xasl_state, internal_class, &del_lob_info_list);
-			  if (internal_class->crt_del_lob_info == NULL)
-			    {
-			      GOTO_EXIT_ON_ERROR;
-			    }
-			}
-		      else
-			{
-			  internal_class->crt_del_lob_info = NULL;
+			  internal_class->attr_info_has_lob = true;
+			  break;
 			}
 		    }
 		}
@@ -20219,51 +20214,34 @@ scan_targets:
 	      /* don't update, just delete */
 	      if (should_delete)
 		{
-		  /* handle lobs first */
-		  if (internal_class->crt_del_lob_info)
+		  /* handle lobs first: the row is still visible here, the delete below hides it. A DELETE statement gets the
+		   * LOB values of its target from the select list, MERGE does not, so read them from the row itself. */
+		  if (internal_class->attr_info_has_lob)
 		    {
-		      /* delete lob files */
-		      DEL_LOB_INFO *crt_del_lob_info = internal_class->crt_del_lob_info;
 		      SCAN_CODE scan_code;
-		      int error;
-		      int i;
 		      RECDES recdes = RECDES_INITIALIZER;
 
-		      /* read lob attributes */
 		      scan_code =
-			heap_get_visible_version (thread_p, oid, class_oid, &recdes, internal_class->scan_cache,
-						  PEEK, NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+			heap_get_visible_version (thread_p, internal_class->oid, class_oid, &recdes,
+						  internal_class->scan_cache, PEEK, NULL_CHN,
+						  HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 		      if (scan_code == S_ERROR)
 			{
 			  GOTO_EXIT_ON_ERROR;
 			}
 		      if (scan_code == S_SUCCESS)
 			{
-			  error = heap_attrinfo_read_dbvalues (thread_p, oid, &recdes, &crt_del_lob_info->attr_info);
+			  /* an UPDATE of the row before leaves its values in attr_info, and heap_attrinfo_delete_lob ()
+			   * reads from recdes only the values that are not there: drop them first */
+			  error = heap_attrinfo_clear_dbvalues (&internal_class->attr_info);
 			  if (error != NO_ERROR)
 			    {
 			      GOTO_EXIT_ON_ERROR;
 			    }
-			  for (i = 0; i < internal_class->num_lob_attrs; i++)
+			  error = heap_attrinfo_delete_lob (thread_p, &recdes, &internal_class->attr_info);
+			  if (error != NO_ERROR)
 			    {
-			      DB_VALUE *attr_valp = &crt_del_lob_info->attr_info.values[i].dbvalue;
-			      if (!db_value_is_null (attr_valp))
-				{
-				  DB_ELO *elo;
-				  error = NO_ERROR;
-
-				  assert (db_value_type (attr_valp) == DB_TYPE_BLOB
-					  || db_value_type (attr_valp) == DB_TYPE_CLOB);
-				  elo = db_get_elo (attr_valp);
-				  if (elo)
-				    {
-				      error = db_elo_delete (elo);
-				    }
-				  if (error != NO_ERROR)
-				    {
-				      GOTO_EXIT_ON_ERROR;
-				    }
-				}
+			      GOTO_EXIT_ON_ERROR;
 			    }
 			}
 		    }
@@ -20606,11 +20584,6 @@ scan_targets:
 
   qexec_close_scan (thread_p, specp);
 
-  if (has_delete)
-    {
-      qexec_free_delete_lob_info_list (thread_p, &del_lob_info_list);
-    }
-
   if (internal_classes)
     {
       qexec_clear_internal_classes (thread_p, internal_classes, class_oid_cnt);
@@ -20667,11 +20640,6 @@ exit_on_error:
     {
       qexec_end_scan (thread_p, specp);
       qexec_close_scan (thread_p, specp);
-    }
-
-  if (del_lob_info_list != NULL)
-    {
-      qexec_free_delete_lob_info_list (thread_p, &del_lob_info_list);
     }
 
   if (mvcc_reev_classes != NULL)
@@ -39637,6 +39605,7 @@ qexec_create_internal_classes (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INFO * quer
       class_->num_lob_attrs = 0;
       class_->lob_attr_ids = NULL;
       class_->crt_del_lob_info = NULL;
+      class_->attr_info_has_lob = false;
       class_->m_unique_stats.construct ();
       class_->extra_assign_reev_cnt = 0;
       class_->mvcc_extra_assign_reev = NULL;
