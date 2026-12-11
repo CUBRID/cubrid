@@ -1312,7 +1312,8 @@ namespace
 
       static std::string code_name (int code)
       {
-	return code == ER_AU_INVALID_PASSWORD ? "ER_AU_INVALID_PASSWORD" : code == ER_INACCESSIBLE_IP ? "ER_INACCESSIBLE_IP"
+	// a wrong password: the server's admission (-171) or the client half's login (au_login, -1385)
+	return code == ER_AU_INVALID_PASSWORD || code == ER_AU_REJECT_LOGIN ? "ER_AU_INVALID_PASSWORD" : code == ER_INACCESSIBLE_IP ? "ER_INACCESSIBLE_IP"
 	       : code == ER_AU_DBA_ONLY ? "ER_AU_DBA_ONLY" : "error " + std::to_string (code);
       }
 
@@ -1328,9 +1329,10 @@ namespace
 	// without one (the mark on a right empty password), or one outside the group
 	m_user = !yes (in, "dba") ? "r705pub" : (trust && yes (in, "pw")) ? "r705dban" : "dba";
 	const std::string password = trust ? "" : yes (in, "pw") ? "r705pw" : "r705no";
-	// a request the request table gives a DBA client alone (statdump: MNT_SERVER_START_STATS), one on files its tool
-	// names, one for any user (tranlist: LOG_GETPACK_TRANTB)
-	m_utility = yes (in, "reqFiles") ? "unloaddb" : yes (in, "reqDba") ? "statdump" : "tranlist";
+	// a request the request table gives a DBA client alone (checkdb: BO_CHECK_DBCONSISTENCY; statdump would read the
+	// request workers' statistics, and a server booted without its network layer has no workers), one on files its
+	// tool names, one for any user (tranlist: LOG_GETPACK_TRANTB)
+	m_utility = yes (in, "reqFiles") ? "unloaddb" : yes (in, "reqDba") ? "checkdb" : "tranlist";
 
 	model_path::scheduler::instance ().set_choice ([near] (const std::string &choice, const void *, bool computed)
 	{
@@ -1429,7 +1431,7 @@ namespace
 	      }
 	    for (int k = 0; k < CAS_CSQL_UTILITY_STR_ARGS; k++)
 	      {
-		arg_str (body, k == 0 ? database () : "");
+		arg_str (body, k == 0 && m_utility != "checkdb" ? database () : "");	// checkdb: no table names
 	      }
 	  }
 	std::string frame;
