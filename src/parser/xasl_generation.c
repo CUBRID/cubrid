@@ -15109,27 +15109,6 @@ pt_to_list_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bool
       n_elem = db_col_size (db_collectionp);
       break;
 
-    case PT_HOST_VAR:
-      p = pt_value_to_db (parser, rhs);
-      if (p == NULL)
-	{
-	  goto error;
-	}
-
-      switch (DB_VALUE_TYPE (p))
-	{
-	case DB_TYPE_SET:
-	case DB_TYPE_MULTISET:
-	case DB_TYPE_SEQUENCE:
-	  break;
-	default:
-	  goto error;
-	}
-
-      db_collectionp = db_get_collection (p);
-      n_elem = db_col_size (db_collectionp);
-      break;
-
     default:
       goto error;
     }
