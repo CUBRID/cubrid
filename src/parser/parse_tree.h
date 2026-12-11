@@ -1953,6 +1953,7 @@ struct view_cache_info
   PT_NODE *vquery_for_partial_update;
   PT_NODE *inverted_vquery_for_update;
   PT_NODE *inverted_vquery_for_update_in_gdb;
+  PT_NODE *default_srcs;	/* per query spec column, the class attribute it selects as it is */
   char **expressions;
   int number_of_attrs;
   DB_AUTH authorization;

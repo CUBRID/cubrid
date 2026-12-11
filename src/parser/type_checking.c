@@ -19430,7 +19430,10 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	    case PT_TYPE_NUMERIC:
 	    case PT_TYPE_ENUMERATION:
 	      if (default_value_date_type == NULL
-		  || (default_value_date_type->info.data_type.precision != opd1->data_type->info.data_type.precision))
+		  || (default_value_date_type->info.data_type.precision != opd1->data_type->info.data_type.precision)
+		  || (opd1->type_enum == PT_TYPE_NUMERIC
+		      && (default_value_date_type->info.data_type.dec_precision
+			  != opd1->data_type->info.data_type.dec_precision)))
 		{
 		  needs_update_precision = true;
 		}

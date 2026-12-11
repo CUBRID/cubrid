@@ -79,6 +79,16 @@ extern int mq_update_attribute (DB_OBJECT * vclass, const char *attr_name, DB_OB
 extern DB_OBJECT *mq_fetch_one_real_class (DB_OBJECT * vclass);
 
 
+/* as many views as mq_fetch_default_attribute () goes down */
+#define MQ_MAX_DEFAULT_CASTS 300
+
+extern DB_ATTRIBUTE *mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
+						 const char *attr_name, bool * is_view_attr, DB_ATTRIBUTE ** casts,
+						 int *n_casts);
+extern DB_ATTRIBUTE *mq_fetch_on_update_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
+						   const char *attr_name);
+
+
 extern int mq_evaluate_expression (PARSER_CONTEXT * parser, PT_NODE * expr, DB_VALUE * value, DB_OBJECT * object,
 				   UINTPTR spec_id);
 
