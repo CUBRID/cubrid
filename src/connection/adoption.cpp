@@ -1304,7 +1304,13 @@ namespace cubconn
       /* the session is the client type a CAS of this broker was (ux_database_connect); it takes that type's
        * seat, and css_free_conn of the session's thread gives it back by conn->client_type */
       const int client_type = synthesize_client_type (body.access_mode, body.replica_only);
-      if (css_increment_num_conn ((BOOT_CLIENT_TYPE) client_type) != NO_ERROR)
+      bool exceeded = css_increment_num_conn ((BOOT_CLIENT_TYPE) client_type) != NO_ERROR;
+      if (!exceeded && UNIT_TEST_CHOICE ("adopt.clients_exceeded", &ch, false))
+	{
+	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+	  exceeded = true;
+	}
+      if (exceeded)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
 	  reject.reason = (std::int32_t) reject_reason::CLIENTS_EXCEEDED;

@@ -3291,7 +3291,7 @@ namespace
 	prm_set_integer_value (PRM_ID_SHUTDOWN_WAIT_TIME_IN_SECS, 1);
 	sched ().set_choice ([this] (const std::string &choice, const void *, bool computed)
 	{
-	  return choice == "brd.slot_wait_expired" ? m_slot_full : computed;
+	  return choice == "brd.slot_wait_expired" ? m_slot_full : choice == "adopt.clients_exceeded" ? m_exceeded : computed;
 	});
 	expect_thread (g_accept_names, "acc");
 	m_ok = m_listen >= 0 && g_broker && cubconn::adoption::start (database ()) == NO_ERROR
@@ -3558,8 +3558,9 @@ namespace
 	const std::string stop_pc = to.at ("stopPc");
 	for (int s = 1; s <= m_jobs && (stop_pc == "no" || stop_pc == "shut_ch"); s++)
 	  {
-	    const std::string rec = elem (to, "sess", s);
-	    if (field (rec, "st") == "none" || m_job[s].client < 0)
+	    const std::string rec = elem (to, "sess", s), job_state = elements (to.at ("jobs"))[s - 1];
+	    // (the dispatch holds its copy of the connection until its handoff ends)
+	    if (field (rec, "st") == "none" || m_job[s].client < 0 || job_state == "queued" || job_state == "inflight")
 	      {
 		continue;
 	      }
@@ -3821,14 +3822,26 @@ namespace
 	    // a model that snapshots in one step and replies in the next has a site between them (the code does both
 	    // holding send_mutex)
 	    const std::string c = "c" + std::to_string (k);
-	    return at_site (c, field (elem (to, "sCh", k), "hpc") == "r_send" ? "adopt.resync.snapped" : "adopt.chan.handled",
-			    sched ().advance (c), why);
+	    if (field (elem (to, "sCh", k), "hpc") == "r_send")
+	      {
+		return at_site (c, "adopt.resync.snapped", sched ().advance (c), why);
+	      }
+	    std::string site = sched ().advance (c);
+	    if (site == "adopt.resync.snapped")
+	      {
+		site = sched ().advance (c);	// a planted defect's split, done in one step of the model
+	      }
+	    return at_site (c, "adopt.chan.handled", site, why);
 	  }
 	if (a == "SHCheck")
 	  {
 	    const std::string c = "c" + std::to_string (k);
 	    const bool refused = field (elem (to, "sCh", k), "hpc") == "idle";
-	    return at_site (c, refused ? "adopt.chan.handled" : "adopt.handoff.checked", sched ().advance (c), why);
+	    // a refusal while not stopping is the server's client capacity (css_increment_num_conn)
+	    m_exceeded = refused && to.at ("stopping") == "FALSE";
+	    const std::string site = sched ().advance (c);
+	    m_exceeded = false;
+	    return at_site (c, refused ? "adopt.chan.handled" : "adopt.handoff.checked", site, why);
 	  }
 	if (a == "SHReg")
 	  {
@@ -4021,7 +4034,7 @@ namespace
       std::map<int, std::uint64_t> m_gen;	// a model channel's broker generation
       std::map<int, std::uint64_t> m_srv;	// a model channel's server channel id
       int m_dials = 0, m_accepts = 0;
-      bool m_slot_full = false;
+      bool m_slot_full = false, m_exceeded = false;
       std::map<std::string, std::unique_ptr<model_path::actor>> m_actor;
       std::map<std::string, THREAD_ENTRY *> m_entries;
       int m_listen = -1, m_port = 0;
