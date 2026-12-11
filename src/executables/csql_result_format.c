@@ -1230,23 +1230,29 @@ csql_string_to_plain_string (const char *string_value, int length, int *result_l
       return NULL;
     }
 
-  ptr = (char *) string_value;
-  while (*ptr != '\0')
+  /* count by length: a value peeked from a result buffer is not null-terminated */
+  for (i = 0; i < length; i++)
     {
-      if (*ptr == '\t' || *ptr == '\n' || *ptr == '\\')
+      if (string_value[i] == '\t' || string_value[i] == '\n' || string_value[i] == '\\')
 	{
 	  num_found++;
 	}
-      ptr++;
     }
 
   if (num_found == 0)
     {
+      return_string = (char *) malloc (length + 1);
+      if (return_string == NULL)
+	{
+	  return NULL;
+	}
+      memcpy (return_string, string_value, length);
+      return_string[length] = '\0';
       if (result_length != NULL)
 	{
 	  *result_length = length;
 	}
-      return duplicate_string (string_value);
+      return return_string;
     }
 
   return_string = (char *) malloc (length + num_found + 1);
