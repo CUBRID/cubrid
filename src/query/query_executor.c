@@ -796,6 +796,7 @@ static int qexec_remote_merge_key_text (THREAD_ENTRY * thread_p, const MERGE_PRO
 static int qexec_check_remote_merge_duplicate_keys (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_remote_merge_source (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, bool skip_aptr);
+static void qexec_set_internal_lob_pending_insert (XASL_NODE * xasl);
 static int qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PROC_NODE * insert,
 					     HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state);
 static int qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
@@ -23612,6 +23613,7 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 
   if (!skip_aptr && aptr)
     {
+      qexec_set_internal_lob_pending_insert (xasl);
       if (QEXEC_IS_SUBQUERY_CACHE (aptr))
 	{
 	  if (qexec_execute_subquery_for_result_cache (thread_p, aptr, xasl_state) != NO_ERROR)
@@ -28297,6 +28299,72 @@ qexec_set_internal_lob_stream_output (xasl_node * xasl, bool to_client)
     }
 
   return marked_any;
+}
+
+/*
+ * qexec_set_internal_lob_pending_insert () - Mark the BFILE_TO_BLOB/CFILE_TO_CLOB columns of an INSERT ... SELECT
+ *   that go as they are into a BLOB/CLOB attribute: each hands the insert a pending marker naming its external file,
+ *   which the heap streams into the chain, instead of a value bounded by the DB_VALUE length
+ *   xasl(in): the INSERT_PROC whose aptr is about to run
+ *
+ * As qexec_set_internal_lob_stream_output (): a column the select still compares keeps its value, and so does one
+ * whose list the subquery cache shares or a remote sink or ON DUPLICATE KEY UPDATE reads. The clone is reused by
+ * later executions, so the mark is cleared as well as set.
+ */
+static void
+qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
+{
+  INSERT_PROC_NODE *insert = &xasl->proc.insert;
+  XASL_NODE *aptr = xasl->aptr_list;
+  REGU_VARIABLE_LIST valp;
+  SORT_LIST *sort;
+  bool allowed;
+  int pos;
+
+  if (aptr == NULL || aptr->outptr_list == NULL)
+    {
+      return;
+    }
+
+  allowed = (xasl->spec_list != NULL && aptr->type == BUILDLIST_PROC && !QEXEC_IS_SUBQUERY_CACHE (aptr)
+	     && aptr->option != Q_DISTINCT && aptr->proc.buildlist.groupby_list == NULL
+	     && aptr->proc.buildlist.a_eval_list == NULL && !insert->sink.is_remote && insert->odku == NULL
+	     && insert->att_domains != NULL && insert->value_types != NULL);
+
+  for (valp = aptr->outptr_list->valptrp, pos = 0; valp != NULL; valp = valp->next, pos++)
+    {
+      REGU_VARIABLE *regu = &valp->value;
+      /* the column qexec_execute_insert () reads into vals[k] */
+      int k = MAX (insert->num_default_expr, 0) + pos;
+      bool mark = (allowed && k < insert->num_vals && (regu->type == TYPE_INARITH || regu->type == TYPE_OUTARITH)
+		   && !REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_HIDDEN_COLUMN));
+
+      if (mark)
+	{
+	  OPERATOR_TYPE opcode = regu->value.arithptr->opcode;
+	  DB_TYPE lob_type = (opcode == T_BFILE_TO_BLOB) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
+
+	  mark = ((opcode == T_BFILE_TO_BLOB || opcode == T_CFILE_TO_CLOB) && insert->value_types[k] == lob_type
+		  && TP_DOMAIN_TYPE (insert->att_domains[k]) == lob_type);
+	}
+
+      for (sort = aptr->orderby_list; mark && sort != NULL; sort = sort->next)
+	{
+	  if (sort->pos_descr.pos_no == pos)
+	    {
+	      mark = false;
+	    }
+	}
+
+      if (mark)
+	{
+	  REGU_VARIABLE_SET_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	}
+      else
+	{
+	  REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	}
+    }
 }
 
 /*
