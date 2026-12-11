@@ -7959,9 +7959,14 @@ numeric_coerce_num_to_real (const DB_VALUE *src, int scale, T *dest)
 	  /* strtod () or strtof () rounds the decimal string once: the sign and the zero-padded digits, and the scale
 	   * as an exponent ("-0...0123450e-4" at scale 4, "0...0123e5" at scale -5) */
 	  char dec_str[TWICE_NUM_MAX_PREC + 8];
+	  size_t len;
+	  int written;
 
 	  numeric_coerce_num_to_dec_str (src, dec_str);
-	  sprintf (dec_str + strlen (dec_str), "e%d", -scale);
+	  len = strlen (dec_str);
+	  written = snprintf (dec_str + len, sizeof (dec_str) - len, "e%d", -scale);
+	  assert (written > 0 && (size_t) written < sizeof (dec_str) - len);
+	  (void) written;
 	  if constexpr (std::is_same<T, double>::value)
 	    {
 	      *dest = strtod (dec_str, NULL);

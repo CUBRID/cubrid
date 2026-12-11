@@ -27,13 +27,15 @@
 #ident "$Id$"
 
 #include "dbtype_def.h"
-#include "numeric_opfunc.h"	/* numeric_hash_int64 () */
+#include "numeric_opfunc.h"	/* numeric_hash_int64 (), numeric_hash_magnitude () */
 #include "memory_alloc.h"
 #include "porting_inline.hpp"
 #include "thread_compat.hpp"
 
+#include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #define ROTL32(x,r) \
   (((x) << (r)) | ((x) >> (32 - (r))))
@@ -108,6 +110,9 @@ extern unsigned int mht_valhash (const void *key, const unsigned int ht_size);
 extern UINT64 mht_valhash64 (const DB_VALUE * val);
 STATIC_INLINE UINT64 mht_mixhash64 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_inthash64 (int64_t value) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_doublehash64 (double d) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_numerichash64 (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
+  __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_combinehash64 (UINT64 hash, UINT64 value_hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE unsigned int mht_foldhash64_to_32 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE double mht_normalize_double (double d) __attribute__ ((ALWAYS_INLINE));
@@ -288,6 +293,52 @@ STATIC_INLINE double
 mht_normalize_double (double d)
 {
   return (isnan (d)) ? NAN : d + 0.0;
+}
+
+/*
+ * mht_doublehash64 - hash a FLOAT, DOUBLE or MONETARY value as mht_valhash64 () hashes the DOUBLE it equals
+ *   return: hash value
+ *   d(in): the value; a FLOAT is widened to DOUBLE, a MONETARY gives its amount
+ *
+ * Behavior:
+ *   - -0.0 and 0.0 hash alike: they compare equal but differ in the sign bit.
+ *   - Every NaN hashes alike: a NaN equals every other NaN, whatever its sign and fraction bits (MR_CMP_FLOATING ()).
+ *
+ * Method:
+ *   The bits are read after mht_normalize_double () and mixed with mht_mixhash64 ().
+ */
+STATIC_INLINE UINT64
+mht_doublehash64 (double d)
+{
+  double normalized = mht_normalize_double (d);
+  UINT64 bits;
+
+#if !defined (NDEBUG)
+  double canonical_nan = NAN;
+  UINT64 nan_bits;
+
+  memcpy (&nan_bits, &canonical_nan, sizeof (nan_bits));
+#endif
+
+  memcpy (&bits, &normalized, sizeof (bits));
+  assert (d != 0.0 || bits == 0);
+  assert (!isnan (d) || bits == nan_bits);
+  return mht_mixhash64 (bits);
+}
+
+/*
+ * mht_numerichash64 - hash a NUMERIC by its magnitude, scale and sign as mht_valhash64 () hashes it
+ *   return: hash value
+ *   top(in): top 8 bits of the magnitude
+ *   high(in): middle 64 bits of the magnitude
+ *   low(in): low 64 bits of the magnitude
+ *   scale(in): decimal scale
+ *   is_negative(in): true if negative
+ */
+STATIC_INLINE UINT64
+mht_numerichash64 (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
+{
+  return mht_mixhash64 (numeric_hash_magnitude (top, high, low, scale, is_negative));
 }
 
 #endif /* _MEMORY_HASH_H_ */

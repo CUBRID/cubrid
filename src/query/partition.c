@@ -2674,6 +2674,11 @@ partition_prune_for_function (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * lef
 
 	      dom_status =
 		partition_convert_value (term, left->domain, &old_collection_val, &casted_val, &attribute_value);
+	      if (dom_status == DOMAIN_ERROR)
+		{
+		  pinfo->error_code = ER_FAILED;
+		  goto cleanup;
+		}
 	      if (dom_status != DOMAIN_COMPATIBLE)
 		{
 		  /* the expression has no value for one the attribute's type does not hold (70000 of a SMALLINT): the term
@@ -2713,6 +2718,11 @@ partition_prune_for_function (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * lef
       else
 	{
 	  dom_status = partition_convert_value (term, left->domain, &val, &casted_val, &attribute_value);
+	  if (dom_status == DOMAIN_ERROR)
+	    {
+	      pinfo->error_code = ER_FAILED;
+	      goto cleanup;
+	    }
 	  if (dom_status != DOMAIN_COMPATIBLE)
 	    {
 	      /* the expression has no value for one the attribute's type does not hold (70000 of a SMALLINT): the term

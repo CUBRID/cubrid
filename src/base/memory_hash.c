@@ -110,7 +110,6 @@ static unsigned int mht_3str_pseudo_key (const void *key, int key_size, const un
 static unsigned int mht_4str_pseudo_key (const void *key, int key_size);
 static unsigned int mht_5str_pseudo_key (const void *key, int key_size);
 
-STATIC_INLINE UINT64 mht_hash_double (double d) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_hash_multiset (const DB_VALUE * val) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_hash_sequence (const DB_VALUE * val) __attribute__ ((ALWAYS_INLINE));
 static UINT64 mht_hash_element (const DB_VALUE * val);
@@ -570,37 +569,6 @@ mht_ptrhash (const void *key, const unsigned int ht_size)
 }
 
 /*
- * mht_hash_double - hash a FLOAT, DOUBLE or MONETARY value by the bits of the DOUBLE it equals
- *   return: hash value, not mixed
- *   d(in): the value; a FLOAT is widened to DOUBLE, a MONETARY gives its amount
- *
- * Behavior:
- *   - -0.0 and 0.0 hash alike: they compare equal but differ in the sign bit.
- *   - Every NaN hashes alike: a NaN equals every other NaN, whatever its sign and fraction bits (MR_CMP_FLOATING ()).
- *
- * Method:
- *   The bits are read after mht_normalize_double ().
- */
-STATIC_INLINE UINT64
-mht_hash_double (double d)
-{
-  double normalized = mht_normalize_double (d);
-  UINT64 bits;
-
-#if !defined (NDEBUG)
-  double nan = NAN;
-  UINT64 nan_bits;
-
-  memcpy (&nan_bits, &nan, sizeof (nan_bits));
-#endif
-
-  memcpy (&bits, &normalized, sizeof (bits));
-  assert (d != 0.0 || bits == 0);
-  assert (!isnan (d) || bits == nan_bits);
-  return bits;
-}
-
-/*
  * mht_hash_json - hash a JSON value as mr_cmpval_json () compares it
  *   return: hash value
  *   val(in): a non-NULL JSON value
@@ -801,17 +769,14 @@ mht_valhash64 (const DB_VALUE * val)
 
     case DB_TYPE_FLOAT:
       /* as the DOUBLE it equals, so a FLOAT and a DOUBLE of one value hash alike */
-      hash = mht_hash_double (db_get_float (val));
-      break;
+      return mht_doublehash64 (db_get_float (val));
 
     case DB_TYPE_DOUBLE:
-      hash = mht_hash_double (db_get_double (val));
-      break;
+      return mht_doublehash64 (db_get_double (val));
 
     case DB_TYPE_MONETARY:
       /* by its amount, as mr_cmpval_money () compares */
-      hash = mht_hash_double (db_get_monetary (val)->amount);
-      break;
+      return mht_doublehash64 (db_get_monetary (val)->amount);
 
     case DB_TYPE_CHAR:
     case DB_TYPE_VARCHAR:

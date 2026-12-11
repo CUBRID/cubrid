@@ -26,10 +26,6 @@
 #include "regu_var.hpp"
 #include "system.h"		/* HL_HEAPID */
 
-#if defined (SERVER_MODE) || defined (SA_MODE)
-#include "memory_hash.h"	/* mht_combinehash64 (), mht_valhash64 () */
-#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
-
 #define HASH_LIST_SCAN_DUMP_HASH_TABLE 0
 #define HASH_LIST_SCAN_DUMP_FILE_HASH 0
 
@@ -143,11 +139,6 @@ void qdata_free_hscan_key (THREAD_ENTRY * thread_p, HASH_SCAN_KEY * key, int val
 
 int qdata_build_hscan_key (THREAD_ENTRY * thread_p, VAL_DESCR * vd, REGU_VARIABLE_LIST regu_list, HASH_SCAN_KEY * key);
 unsigned int qdata_hash_scan_key (const void *key, unsigned int ht_size, HASH_METHOD hash_method);
-STATIC_INLINE UINT64 qdata_hash_scan_key_combine_hash (UINT64 hash_val, UINT64 value_hash)
-  __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE UINT64 qdata_hash_scan_key_combine (UINT64 hash_val, const DB_VALUE * value)
-  __attribute__ ((ALWAYS_INLINE));
-unsigned int qdata_hash_scan_key_finish (unsigned int hash_val, HASH_METHOD hash_method);
 
 int qdata_print_hash_scan_entry (THREAD_ENTRY * thread_p, FILE * fp, const void *data, const void *type_list,
 				 void *args);
@@ -177,35 +168,6 @@ extern EH_SEARCH fhs_search (THREAD_ENTRY * thread_p, HASH_LIST_SCAN * hlsid, TF
 extern EH_SEARCH fhs_search_next (THREAD_ENTRY * thread_p, HASH_LIST_SCAN * hlsid, TFTID * value_ptr);
 extern void fhs_dump (THREAD_ENTRY * thread_p, FHSID * fhsid);
 /* end : FILE HASH SCAN */
-
-/*
- * qdata_hash_scan_key_combine () - combine one key value into the 64-bit hash of the values before it
- *   returns: the hash of the values so far
- *   hash_val(in): the hash of the values before this one (0 before the first)
- *   value(in): the key value
- *
- * Behavior:
- *   Combining a key's values in key order from 0, then mht_foldhash64_to_32 () and qdata_hash_scan_key_finish (),
- *   gives qdata_hash_scan_key ()'s hash, for a caller that has the values one at a time.
- */
-STATIC_INLINE UINT64
-qdata_hash_scan_key_combine (UINT64 hash_val, const DB_VALUE * value)
-{
-  return qdata_hash_scan_key_combine_hash (hash_val, mht_valhash64 (value));
-}
-
-/*
- * qdata_hash_scan_key_combine_hash () - qdata_hash_scan_key_combine () over the value's hash (mht_valhash64 ())
- *   returns: the hash of the values so far
- *   hash_val(in): the hash of the values before this one (0 before the first)
- *   value_hash(in): the hash of the key value
- */
-STATIC_INLINE UINT64
-qdata_hash_scan_key_combine_hash (UINT64 hash_val, UINT64 value_hash)
-{
-  hash_val = mht_combinehash64 (hash_val, value_hash);
-  return (hash_val != 0) ? hash_val : value_hash;
-}
 
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 

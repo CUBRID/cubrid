@@ -332,18 +332,6 @@ qdata_free_hscan_key (cubthread::entry * thread_p, HASH_SCAN_KEY * key, int val_
 }
 
 /*
- * qdata_hash_scan_key_finish () - qdata_hash_scan_key ()'s last step: the file hash method's own hash over it
- *   returns: hash value
- *   hash_val(in): the hash of all the key values
- *   hash_method(in): the hash table's method
- */
-unsigned int
-qdata_hash_scan_key_finish (unsigned int hash_val, HASH_METHOD hash_method)
-{
-  return (hash_method == HASH_METH_HASH_FILE) ? fhs_hash (&hash_val) : hash_val;
-}
-
-/*
  * qdata_hash_scan_key () - compute hash of aggregate key
  *   returns: hash value
  *   key(in): key
@@ -354,15 +342,17 @@ qdata_hash_scan_key (const void *key, unsigned int ht_size, HASH_METHOD hash_met
 {
   HASH_SCAN_KEY *ckey = (HASH_SCAN_KEY *) key;
   UINT64 hash_val = 0;
+  unsigned int h32;
   int i;
 
   /* build hash value */
   for (i = 0; i < ckey->val_count; i++)
     {
-      hash_val = qdata_hash_scan_key_combine (hash_val, ckey->values[i]);
+      hash_val = mht_combinehash64 (hash_val, mht_valhash64 (ckey->values[i]));
     }
 
-  return qdata_hash_scan_key_finish (mht_foldhash64_to_32 (hash_val), hash_method);
+  h32 = mht_foldhash64_to_32 (hash_val);
+  return (hash_method == HASH_METH_HASH_FILE) ? fhs_hash (&h32) : h32;
 }
 
 /*

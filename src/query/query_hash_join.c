@@ -43,6 +43,7 @@
 #include "log_impl.h"
 #include "memoize.hpp"
 #include "memory_alloc.h"
+#include "memory_hash.h"
 #include "object_domain.h"
 #include "object_domain_convert.h"
 #include "object_primitive.h"
@@ -830,9 +831,9 @@ hjoin_hash_key_values (const DB_VALUE * const *vals, int key_cnt)
   UINT64 h64 = 0;
   for (int i = 0; i < key_cnt; i++)
     {
-      h64 = qdata_hash_scan_key_combine (h64, vals[i]);
+      h64 = mht_combinehash64 (h64, mht_valhash64 (vals[i]));
     }
-  return qdata_hash_scan_key_finish (mht_foldhash64_to_32 (h64), HASH_METH_IN_MEM);
+  return mht_foldhash64_to_32 (h64);
 }
 
 /*
@@ -2159,7 +2160,7 @@ hjoin_tuple_keys_equal (const QFILE_TUPLE_VALUE_TYPE_LIST * build_type_list, cha
       hjoin_clear_val_fast (&raw_val);
       if (cmp != DB_EQ)
 	{
-	  return 0;
+	  return (cmp == DB_UNK && er_errid () != NO_ERROR) ? -1 : 0;
 	}
     }
 
@@ -2192,7 +2193,7 @@ hjoin_build_keys_equal (const QFILE_TUPLE_VALUE_TYPE_LIST * build_type_list, cha
       hjoin_clear_val_fast (&raw_val);
       if (cmp != DB_EQ)
 	{
-	  return 0;
+	  return (cmp == DB_UNK && er_errid () != NO_ERROR) ? -1 : 0;
 	}
     }
 

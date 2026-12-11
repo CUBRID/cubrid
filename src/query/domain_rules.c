@@ -2070,7 +2070,7 @@ domain_key_values_identical (const DB_VALUE * first, const DB_VALUE * second)
       return pr_type->cmpval ((DB_VALUE *) first, (DB_VALUE *) second, 1, 1, NULL, 0) == DB_EQ;
 
     case DB_TYPE_FLOAT:
-      /* -0.0 and 0.0, or -NaN and NaN, compare equal and hash alike (mht_hash_double ()), but can give different
+      /* -0.0 and 0.0, or -NaN and NaN, compare equal and hash alike (mht_doublehash64 ()), but can give different
        * results, e.g. key || '' */
       if (std::signbit (db_get_float (first)) != std::signbit (db_get_float (second)))
 	{
