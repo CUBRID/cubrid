@@ -566,6 +566,8 @@ target_compile_definitions(test_master_adopt_paths PRIVATE ${COMMON_DEFS} SERVER
 target_include_directories(test_master_adopt_paths PRIVATE ${TEST_INCLUDES})
 
 tla_path_items(test_master_adopt_paths CBRD-27430-remote MasterAdopt)
+# RemoteChannel: what the first frame of a remote channel may do, the same binary with the tool's session made first
+tla_path_items(test_master_adopt_paths CBRD-27430-remote RemoteChannel)
 
 add_test(NAME tla_remote_setup_db
   COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "PATH=$ENV{PATH}"
@@ -579,7 +581,7 @@ set_tests_properties(tla_remote_cleanup_db PROPERTIES FIXTURES_CLEANUP REMOTE_PA
   TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
 get_property(remote_tests DIRECTORY PROPERTY TESTS)
 foreach(remote_test IN LISTS remote_tests)
-  if(remote_test MATCHES "^tla_MasterAdopt")
+  if(remote_test MATCHES "^tla_(MasterAdopt|RemoteChannel)")
     set_property(TEST ${remote_test} APPEND PROPERTY ENVIRONMENT
       "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "REMOTE_PATHS_DB=remotepathsdb")
     set_tests_properties(${remote_test} PROPERTIES FIXTURES_REQUIRED REMOTE_PATHS_DB

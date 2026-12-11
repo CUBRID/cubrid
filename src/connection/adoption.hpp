@@ -349,6 +349,8 @@ namespace cubconn
 #if defined (CUBRID_UNIT_TEST_ENABLED)
     /* a unit test reads who owns a descriptor (a channel, a session) and the manager's counters */
     bool bridge_adoption_peek (int fd, bool *channel, bool *session, bool *direct, int *registered, int *finishers);
+    /* a unit test reads the token of the session whose connection is fd and whether a request of it runs */
+    bool bridge_adoption_session (int fd, std::uint32_t *token, bool *executing);
 #endif
     /* read cas_access_control_file again (cas_server_acl_reload) */
     void acl_reload (void);

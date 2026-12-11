@@ -2484,6 +2484,34 @@ channel_done:
       *finishers = m->active_finishers.load ();
       return true;
     }
+
+    /*
+     * bridge_adoption_session () - a unit test reads the session whose connection is fd
+     *   return: false when no registered session holds fd
+     *   token(out): the session's token
+     *   executing(out): a request of the session runs
+     */
+    bool
+    bridge_adoption_session (int fd, std::uint32_t *token, bool *executing)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return false;
+	}
+      std::lock_guard<std::mutex> guard (m->registry_mutex);
+      for (auto &pair : m->registry)
+	{
+	  std::lock_guard<std::mutex> binding_guard (pair.second.binding->mutex);
+	  if (pair.second.binding->client_fd == fd)
+	    {
+	      *token = pair.first;
+	      *executing = pair.second.binding->executing;
+	      return true;
+	    }
+	}
+      return false;
+    }
 #endif /* CUBRID_UNIT_TEST_ENABLED */
   }				/* namespace adoption */
 }				/* namespace cubconn */

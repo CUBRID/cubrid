@@ -57,6 +57,8 @@
 #include "critical_section.h"
 #include "db_client_type.hpp"
 #include "error_manager.h"
+#include "log_impl.h"
+#include "log_manager.h"
 #include "message_catalog.h"
 #include "system_parameter.h"
 #include "tcp.h"
@@ -153,6 +155,102 @@ namespace
     names.push_back (name);
   }
 
+  // a thread of the test that runs code of the server takes a thread entry of the server
+  THREAD_ENTRY *claim_server_entry ()
+  {
+    THREAD_ENTRY *e = cubthread::get_manager ()->claim_entry ();
+    e->register_id ();
+    e->type = TT_SERVER;
+    e->tran_index = NULL_TRAN_INDEX;
+    e->m_status = cubthread::entry::status::TS_RUN;
+    e->shutdown = false;
+    e->get_error_context ().register_thread_local ();
+    return e;
+  }
+
+  // the port a tool connects to on this host (cub_master's), over the loopback; -1 when it cannot listen
+  int loopback_listener (int &port)
+  {
+    struct sockaddr_in addr;
+    socklen_t len = sizeof (addr);
+    int on = 1;
+    int fd = socket (AF_INET, SOCK_STREAM, 0);
+    (void) setsockopt (fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof (on));
+    memset (&addr, 0, sizeof (addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+    if (bind (fd, (struct sockaddr *) &addr, sizeof (addr)) != 0 || listen (fd, 8) != 0
+	|| getsockname (fd, (struct sockaddr *) &addr, &len) != 0)
+      {
+	close (fd);
+	return -1;
+      }
+    port = ntohs (addr.sin_port);
+    return fd;
+  }
+
+  // a tool connects; tool is its end, master cub_master's accepted descriptor
+  bool connect_tool (int listen_fd, int port, int &tool, int &master)
+  {
+    struct sockaddr_in addr;
+    memset (&addr, 0, sizeof (addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+    addr.sin_port = htons ((unsigned short) port);
+    tool = socket (AF_INET, SOCK_STREAM, 0);
+    return connect (tool, (struct sockaddr *) &addr, sizeof (addr)) == 0 && (master = accept (listen_fd, NULL, NULL)) >= 0;
+  }
+
+  bool send_frame (int fd, cubconn::adoption::msg_op op, const void *body, std::size_t length)
+  {
+    cubconn::adoption::msg_header header;
+    header.magic = cubconn::adoption::PROTO_MAGIC;
+    header.op = (unsigned int) op;
+    header.length = (unsigned int) length;
+    return send (fd, &header, sizeof (header), MSG_NOSIGNAL) == (ssize_t) sizeof (header)
+	   && (length == 0 || send (fd, body, length, MSG_NOSIGNAL) == (ssize_t) length);
+  }
+
+  // the first frame of a tool: a DIRECT_CONNECT of a csql for the test's database
+  bool send_direct_connect (int fd)
+  {
+    cubconn::adoption::direct_connect_body body;
+    memset (&body, 0, sizeof (body));
+    body.client_type = (unsigned char) DB_CLIENT_TYPE_CSQL;
+    memcpy (body.driver_header, "CUBRK", 5);
+    body.driver_header[5] = 1;	// CAS_CLIENT_CCI
+    body.driver_header[6] = 0x40 | 12;	// CAS_PROTO_INDICATOR | a protocol version
+    strncpy (body.db_info, database (), 31);
+    strncpy (body.db_info + 32, "public", 31);
+    return send_frame (fd, cubconn::adoption::msg_op::DIRECT_CONNECT, &body, sizeof (body));
+  }
+
+  // as request_new_client: the request word and the descriptor cub_master passed, then the adoption. The kernel
+  // numbers the descriptor; at >= 0 it is moved to that number. Returns the descriptor, -1 when none came.
+  int receive_and_adopt (int link, int at, bool refuse)
+  {
+    unsigned int request;
+    unsigned short rid;
+    if (recv (link, &request, sizeof (request), MSG_WAITALL) != (ssize_t) sizeof (request))
+      {
+	return -1;
+      }
+    int fd = css_open_new_socket_from_master (link, &rid);
+    if (fd < 0)
+      {
+	return -1;
+      }
+    if (at >= 0)
+      {
+	(void) dup2 (fd, at);
+	close (fd);
+	fd = at;
+      }
+    cubconn::adoption::adopt_remote (fd, refuse ? cubconn::adoption::reject_reason::INACCESSIBLE_IP
+				     : (cubconn::adoption::reject_reason) 0);
+    return fd;
+  }
+
   class master_adopt_driver
   {
     public:
@@ -164,10 +262,6 @@ namespace
 	, m_nf (std::stoi (p.constant ("NF")))
 	, m_k (new model_path::actor ("k"))
       {
-	struct sockaddr_in addr;
-	socklen_t len = sizeof (addr);
-	int on = 1;
-
 	m_tool.assign (m_nc + 1, -1);
 	m_master.assign (m_nc + 1, -1);
 	m_flight.assign (m_nc + 1, -1);
@@ -175,27 +269,11 @@ namespace
 	m_sess_site.assign (m_nc + 1, "");
 	m_fd_of.assign (m_nc + 1, 0);
 	// the connector's thread is a thread of the server
-	m_k->post ([this]
-	{
-	  m_k_entry = cubthread::get_manager ()->claim_entry ();
-	  m_k_entry->register_id ();
-	  m_k_entry->type = TT_SERVER;
-	  m_k_entry->tran_index = NULL_TRAN_INDEX;
-	  m_k_entry->m_status = cubthread::entry::status::TS_RUN;
-	  m_k_entry->shutdown = false;
-	  m_k_entry->get_error_context ().register_thread_local ();
-	});
+	m_k->post ([this] { m_k_entry = claim_server_entry (); });
 	m_seat_base = seats ();
 	m_ok = cubconn::adoption::start (database ()) == NO_ERROR;
-	m_listen = socket (AF_INET, SOCK_STREAM, 0);
-	(void) setsockopt (m_listen, SOL_SOCKET, SO_REUSEADDR, &on, sizeof (on));
-	memset (&addr, 0, sizeof (addr));
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
-	m_ok = m_ok && bind (m_listen, (struct sockaddr *) &addr, sizeof (addr)) == 0 && listen (m_listen, 8) == 0
-	       && getsockname (m_listen, (struct sockaddr *) &addr, &len) == 0;
-	m_port = ntohs (addr.sin_port);
-	m_ok = m_ok && link_up ();
+	m_listen = loopback_listener (m_port);
+	m_ok = m_ok && m_listen >= 0 && link_up ();
 	for (int f = 1; f <= m_nf; f++)
 	  {
 	    m_ok = m_ok && fcntl (number (f), F_GETFD) == -1;	// the numbers kept for the model's descriptors are free
@@ -387,25 +465,6 @@ namespace
 	return true;
       }
 
-      // the first frame of a tool: a DIRECT_CONNECT of a csql for the test's database
-      bool send_direct_connect (int c)
-      {
-	cubconn::adoption::msg_header header;
-	cubconn::adoption::direct_connect_body body;
-	memset (&body, 0, sizeof (body));
-	header.magic = cubconn::adoption::PROTO_MAGIC;
-	header.op = (unsigned int) cubconn::adoption::msg_op::DIRECT_CONNECT;
-	header.length = (unsigned int) sizeof (body);
-	body.client_type = (unsigned char) DB_CLIENT_TYPE_CSQL;
-	memcpy (body.driver_header, "CUBRK", 5);
-	body.driver_header[5] = 1;	// CAS_CLIENT_CCI
-	body.driver_header[6] = 0x40 | 12;	// CAS_PROTO_INDICATOR | a protocol version
-	strncpy (body.db_info, database (), 31);
-	strncpy (body.db_info + 32, "public", 31);
-	return send (m_tool[c], &header, sizeof (header), MSG_NOSIGNAL) == (ssize_t) sizeof (header)
-	       && send (m_tool[c], &body, sizeof (body), MSG_NOSIGNAL) == (ssize_t) sizeof (body);
-      }
-
       bool take (std::size_t i, std::string &why)
       {
 	const std::string &action = m_path.steps[i].action;
@@ -422,14 +481,7 @@ namespace
 	if (action == "ToolConnect")
 	  {
 	    const int c = changed (i, "ms");
-	    struct sockaddr_in addr;
-	    memset (&addr, 0, sizeof (addr));
-	    addr.sin_family = AF_INET;
-	    addr.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
-	    addr.sin_port = htons ((unsigned short) m_port);
-	    m_tool[c] = socket (AF_INET, SOCK_STREAM, 0);
-	    if (connect (m_tool[c], (struct sockaddr *) &addr, sizeof (addr)) != 0
-		|| (m_master[c] = accept (m_listen, NULL, NULL)) < 0)
+	    if (!connect_tool (m_listen, m_port, m_tool[c], m_master[c]))
 	      {
 		why = " the tool could not connect";
 		return false;
@@ -496,30 +548,10 @@ namespace
 	      {
 		expect_thread (g_channel_names, ch (c));
 	      }
+	    // the kernel numbers the descriptor; the model chose f
 	    const std::string site = m_k->post ([this, f, refuse, &got]
 	    {
-	      // as request_new_client: the request word, the descriptor, then the adoption
-	      unsigned int request;
-	      unsigned short rid;
-	      if (recv (m_link_server, &request, sizeof (request), MSG_WAITALL) != (ssize_t) sizeof (request))
-		{
-		  return;
-		}
-	      int fd = css_open_new_socket_from_master (m_link_server, &rid);
-	      if (fd < 0)
-		{
-		  return;
-		}
-	      if (!refuse)
-		{
-		  // the kernel gave the descriptor a number; the model chose f
-		  (void) dup2 (fd, number (f));
-		  close (fd);
-		  fd = number (f);
-		}
-	      got = fd;
-	      cubconn::adoption::adopt_remote (fd, refuse ? cubconn::adoption::reject_reason::INACCESSIBLE_IP
-					       : (cubconn::adoption::reject_reason) 0);
+	      got = receive_and_adopt (m_link_server, refuse ? -1 : number (f), refuse);
 	    });
 	    if (site != IDLE || got < 0)
 	      {
@@ -557,7 +589,7 @@ namespace
 	if (action == "Prep")
 	  {
 	    const int c = changed (i, "ss");
-	    if (!send_direct_connect (c))
+	    if (!send_direct_connect (m_tool[c]))
 	      {
 		why = " the tool could not send its first frame";
 		return false;
@@ -765,6 +797,351 @@ namespace
       bool m_freed = false;	// the stop has returned: the manager is gone
       bool m_session_end = false;	// a session's end was the kind that is reported to a broker
   };
+
+  /*
+   * RemoteChannel: the first frame of a channel cub_master handed over. Before the path the test takes every seat of a
+   * csql but Seats, makes the tool's session (a DIRECT_CONNECT that commits; its thread s0 parks at drv.sess.start)
+   * on one of them, gives it a transaction and has it begin a request (registry_session_begin and
+   * registry_request_begin run in its own thread). The second connection is adopted at the path's first step:
+   * EarlySeat is that adoption, Frame is the adoption and the frame the tool sends; Connect, Cancel, TokenCancel,
+   * Broker and Timeout are the channel's thread, parked at its sites; RequestEnd is registry_request_end in s0's
+   * thread. Compared: the free seats (free), whether the second connection holds one (chSeat), the session's request
+   * (exec), its transaction's interrupt (interrupted), and the answer the tool reads (outcome).
+   */
+  class remote_channel_driver
+  {
+    public:
+      static constexpr const char *IDLE = model_path::scheduler::IDLE;
+
+      explicit remote_channel_driver (const model_path::path &p)
+	: m_path (p)
+	, m_seats (std::stoi (p.constant ("Seats")))
+	, m_k (new model_path::actor ("k"))
+      {
+	int pair[2];
+	TRAN_STATE state;
+
+	m_k->post ([this] { m_k_entry = claim_server_entry (); });
+	// a peer that sends nothing is closed after a second
+	(void) prm_set_integer_value (PRM_ID_TCP_CONNECTION_TIMEOUT, 1);
+	m_ok = cubconn::adoption::start (database ()) == NO_ERROR;
+	m_listen = loopback_listener (m_port);
+	m_ok = m_ok && m_listen >= 0 && socketpair (AF_UNIX, SOCK_STREAM, 0, pair) == 0;
+	if (!m_ok)
+	  {
+	    return;
+	  }
+	m_link_master = pair[0];
+	m_link_server = pair[1];
+	// the seats of a csql the test holds: all but Seats
+	while (css_increment_num_conn (DB_CLIENT_TYPE_CSQL) == NO_ERROR)
+	  {
+	    m_held++;
+	  }
+	for (int k = 0; k < m_seats && m_held > 0; k++, m_held--)
+	  {
+	    css_decrement_num_conn (DB_CLIENT_TYPE_CSQL);
+	  }
+	// the tool's session on one of them
+	expect_thread (g_channel_names, "ch0");
+	expect_thread (g_session_names, "s0");
+	m_ok = connect_tool (m_listen, m_port, m_tool0, m_master0)
+	       && css_transfer_fd (m_link_master, m_master0, 1, SERVER_START_FOLD_CLIENT, DB_CLIENT_TYPE_CSQL)
+	       && m_k->post ([this] { m_fd0 = receive_and_adopt (m_link_server, -1, false); }) == IDLE && m_fd0 >= 0
+	       && model_path::scheduler::instance ().site_of ("ch0") == "adopt.chan.start" && send_direct_connect (m_tool0)
+	       && model_path::scheduler::instance ().advance ("ch0") == "adopt.direct.prepped"
+	       && model_path::scheduler::instance ().advance ("ch0") == "adopt.direct.committed"
+	       && model_path::scheduler::instance ().advance ("ch0") == "adopt.chan.closed"
+	       && model_path::scheduler::instance ().site_of ("s0") == "drv.sess.start";
+	release ("ch0");
+	bool executing = false;
+	m_ok = m_ok && cubconn::adoption::bridge_adoption_session (m_fd0, &m_token, &executing);
+	if (!m_ok)
+	  {
+	    return;
+	  }
+	m_k->post ([this, &state]
+	{
+	  m_tran = logtb_assign_tran_index (m_k_entry, NULL_TRANID, TRAN_ACTIVE, NULL, &state, TRAN_LOCK_INFINITE_WAIT,
+					    TRAN_READ_COMMITTED);
+	  m_k_entry->tran_index = NULL_TRAN_INDEX;
+	});
+	cubconn::adoption::registry_set_tran_index (m_token, m_tran, SESSION_ID, false);
+	const std::uint32_t token = m_token;
+	m_ok = m_tran != NULL_TRAN_INDEX
+	       && model_path::scheduler::instance ().inject ("s0", [token]
+	{
+	  (void) cubconn::adoption::registry_session_begin (token);
+	  cubconn::adoption::registry_request_begin ();
+	}) == "drv.sess.start";
+      }
+
+      ~remote_channel_driver ()
+      {
+	model_path::scheduler::instance ().uninstall ();
+	for (int *fd : { &m_tool0, &m_master0, &m_tool1, &m_master1, &m_link_master, &m_link_server, &m_listen })
+	  {
+	    if (*fd >= 0)
+	      {
+		close (*fd);
+		*fd = -1;
+	      }
+	  }
+	m_k.reset ();
+	cubconn::adoption::stop ();
+	for (; m_held > 0; m_held--)
+	  {
+	    css_decrement_num_conn (DB_CLIENT_TYPE_CSQL);
+	  }
+	if (m_tran != NULL_TRAN_INDEX)
+	  {
+	    const int boot_tran = g_boot_thread->tran_index;
+	    g_boot_thread->tran_index = m_tran;
+	    (void) log_abort (g_boot_thread, m_tran);
+	    logtb_release_tran_index (g_boot_thread, m_tran);
+	    g_boot_thread->tran_index = boot_tran;
+	  }
+	if (m_k_entry != nullptr)
+	  {
+	    m_k_entry->tran_index = NULL_TRAN_INDEX;
+	    m_k_entry->m_status = cubthread::entry::status::TS_DEAD;
+	  }
+      }
+
+      std::size_t follow (std::string &why)
+      {
+	std::size_t i;
+	if (!m_ok)
+	  {
+	    why = " the tool's session could not be set up";
+	    return 0;
+	  }
+	for (i = 1; i < m_path.steps.size (); i++)
+	  {
+	    if (getenv ("MODEL_PATH_TRACE") != NULL)
+	      {
+		std::cerr << "step " << m_path.steps[i].n << " " << m_path.steps[i].action << std::endl;
+	      }
+	    if (!take (i, why) || !compare (m_path.steps[i].state, why))
+	      {
+		return i;
+	      }
+	  }
+	return i;
+      }
+
+      bool invariants_hold (std::string &)
+      {
+	return true;
+      }
+
+    private:
+      static constexpr std::uint32_t SESSION_ID = 7;
+
+      static void release (const std::string &name)
+      {
+	(void) model_path::scheduler::instance ().advance (name, std::chrono::milliseconds (0));
+      }
+
+      // the second connection reaches the server: cub_master passes it and the connector adopts it
+      bool adopt_second (std::string &why)
+      {
+	if (m_fd1 >= 0)
+	  {
+	    return true;
+	  }
+	expect_thread (g_channel_names, "ch1");
+	if (!connect_tool (m_listen, m_port, m_tool1, m_master1)
+	    || !css_transfer_fd (m_link_master, m_master1, 2, SERVER_START_FOLD_CLIENT, DB_CLIENT_TYPE_CSQL)
+	    || m_k->post ([this] { m_fd1 = receive_and_adopt (m_link_server, -1, false); }) != IDLE || m_fd1 < 0)
+	  {
+	    why = " the second connection was not adopted";
+	    return false;
+	  }
+	close (m_master1);
+	m_master1 = -1;
+	m_ch1 = model_path::scheduler::instance ().site_of ("ch1");
+	if (m_ch1 != "adopt.chan.start")
+	  {
+	    why = " no channel thread started for the second connection";
+	    return false;
+	  }
+	return true;
+      }
+
+      bool channel_to (const char *until, std::string &why)
+      {
+	m_ch1 = model_path::scheduler::instance ().advance ("ch1", std::chrono::seconds (10));
+	if (m_ch1 != until)
+	  {
+	    why = " the channel went to " + (m_ch1.empty () ? std::string ("no site") : m_ch1) + ", not to " + until;
+	    return false;
+	  }
+	return true;
+      }
+
+      // the channel's answer as the tool reads it
+      std::string answer ()
+      {
+	cubconn::adoption::msg_header header;
+	struct pollfd p = { m_tool1, POLLIN, 0 };
+	if (poll (&p, 1, 3000) <= 0)
+	  {
+	    return "none";
+	  }
+	if (recv (m_tool1, &header, sizeof (header), MSG_WAITALL) != (ssize_t) sizeof (header))
+	  {
+	    return "closed";
+	  }
+	std::vector<char> body (header.length);
+	if (header.length > 0 && recv (m_tool1, body.data (), header.length, MSG_WAITALL) != (ssize_t) header.length)
+	  {
+	    return "closed";
+	  }
+	switch ((cubconn::adoption::msg_op) header.op)
+	  {
+	  case cubconn::adoption::msg_op::CANCEL_REPLY:
+	    return reinterpret_cast<const cubconn::adoption::cancel_reply_body *> (body.data ())->cancelled ? "cancelled"
+		   : "closed";
+	  case cubconn::adoption::msg_op::HANDOFF_REJECT:
+	    return reinterpret_cast<const cubconn::adoption::reject_body *> (body.data ())->reason
+		   == (std::int32_t) cubconn::adoption::reject_reason::CLIENTS_EXCEEDED ? "exceeded" : "closed";
+	  case cubconn::adoption::msg_op::DIRECT_ACCEPT:
+	    return "session";
+	  case cubconn::adoption::msg_op::HELLO_ACK:
+	    return "broker_op";
+	  default:
+	    return "closed";
+	  }
+      }
+
+      bool take (std::size_t i, std::string &why)
+      {
+	const std::string &action = m_path.steps[i].action;
+	const std::map<std::string, std::string> &to = m_path.steps[i].state;
+
+	if (action == "EarlySeat")
+	  {
+	    return adopt_second (why);
+	  }
+	if (action == "Frame")
+	  {
+	    const std::string frame = to.at ("frame");
+	    if (!adopt_second (why))
+	      {
+		return false;
+	      }
+	    bool sent = true;
+	    if (frame == "connect")
+	      {
+		sent = send_direct_connect (m_tool1);
+	      }
+	    else if (frame == "cancel" || frame == "tokencancel")
+	      {
+		cubconn::adoption::session_ref_body ref;
+		memset (&ref, 0, sizeof (ref));
+		ref.token = m_token;
+		ref.has_session_id = frame == "cancel";
+		ref.session_id = frame == "cancel" ? SESSION_ID : 0;
+		sent = send_frame (m_tool1, cubconn::adoption::msg_op::CANCEL, &ref, sizeof (ref));
+	      }
+	    else if (frame == "broker")
+	      {
+		cubconn::adoption::hello_body hello;
+		memset (&hello, 0, sizeof (hello));
+		hello.proto_version = cubconn::adoption::PROTO_VERSION;
+		strncpy (hello.broker_name, "query_editor", sizeof (hello.broker_name) - 1);
+		sent = send_frame (m_tool1, cubconn::adoption::msg_op::HELLO, &hello, sizeof (hello));
+	      }
+	    if (!sent)
+	      {
+		why = " the tool could not send its frame";
+		return false;
+	      }
+	    return true;
+	  }
+	if (action == "Connect")
+	  {
+	    expect_thread (g_session_names, "s1");
+	    if (to.at ("outcome") == "session")
+	      {
+		return channel_to ("adopt.direct.prepped", why) && channel_to ("adopt.direct.committed", why);
+	      }
+	    return channel_to ("adopt.chan.closed", why);
+	  }
+	if (action == "Cancel" || action == "TokenCancel" || action == "Broker" || action == "Timeout")
+	  {
+	    return channel_to ("adopt.chan.closed", why);
+	  }
+	if (action == "RequestEnd")
+	  {
+	    const int tran = m_tran;
+	    if (model_path::scheduler::instance ().inject ("s0", [tran]
+	    {
+	      cubconn::adoption::registry_request_end (tran, false);
+	    }) != "drv.sess.start")
+	      {
+		why = " the session did not end its request";
+		return false;
+	      }
+	    return true;
+	  }
+	why = " no driver step for action " + action;
+	return false;
+      }
+
+      bool compare (const std::map<std::string, std::string> &model, std::string &why)
+      {
+	std::uint32_t token;
+	bool executing = false;
+	int free_seats = 0;
+	(void) cubconn::adoption::bridge_adoption_session (m_fd0, &token, &executing);
+	while (css_increment_num_conn (DB_CLIENT_TYPE_CSQL) == NO_ERROR)
+	  {
+	    free_seats++;
+	  }
+	for (int k = 0; k < free_seats; k++)
+	  {
+	    css_decrement_num_conn (DB_CLIENT_TYPE_CSQL);
+	  }
+	// the seats taken: the test's, the session's and the second connection's
+	const bool ch_seat = m_seats - 1 - free_seats > 0;
+	const bool interrupted = LOG_FIND_TDES (m_tran)->interrupt != 0;
+	if (model.at ("outcome") != "pending" && m_outcome.empty ())
+	  {
+	    m_outcome = answer ();
+	  }
+	const std::map<std::string, std::string> code =
+	{
+	  { "free", std::to_string (free_seats) }, { "chSeat", ch_seat ? "TRUE" : "FALSE" },
+	  { "exec", executing ? "TRUE" : "FALSE" }, { "interrupted", interrupted ? "TRUE" : "FALSE" },
+	  { "outcome", m_outcome.empty () ? "pending" : m_outcome }
+	};
+	for (const auto &kv : code)
+	  {
+	    if (model.at (kv.first) != kv.second)
+	      {
+		why = " " + kv.first + " is " + kv.second + " in the code, " + model.at (kv.first) + " in the model";
+		return false;
+	      }
+	  }
+	return true;
+      }
+
+      const model_path::path &m_path;
+      const int m_seats;
+      std::unique_ptr<model_path::actor> m_k;
+      THREAD_ENTRY *m_k_entry = nullptr;
+      bool m_ok = false;
+      int m_held = 0;		// the seats of a csql the test holds
+      int m_listen = -1, m_port = 0, m_link_master = -1, m_link_server = -1;
+      int m_tool0 = -1, m_master0 = -1, m_fd0 = -1;	// the tool's session
+      int m_tool1 = -1, m_master1 = -1, m_fd1 = -1;	// the second connection
+      std::uint32_t m_token = 0;
+      int m_tran = NULL_TRAN_INDEX;
+      std::string m_ch1;
+      std::string m_outcome;
+  };
 }
 
 TEST (MasterAdoptPath, Follow)
@@ -780,10 +1157,19 @@ TEST (MasterAdoptPath, Follow)
   std::size_t followed;
   bool holds;
   {
-    master_adopt_driver d (p);
-    followed = d.follow (why);
     std::string inv;
-    holds = d.invariants_hold (inv);
+    if (p.cfg.compare (0, 13, "RemoteChannel") == 0)
+      {
+	remote_channel_driver d (p);
+	followed = d.follow (why);
+	holds = d.invariants_hold (inv);
+      }
+    else
+      {
+	master_adopt_driver d (p);
+	followed = d.follow (why);
+	holds = d.invariants_hold (inv);
+      }
     if (!holds)
       {
 	why += " | invariant: " + inv;
