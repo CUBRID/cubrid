@@ -11,8 +11,7 @@ Rules for `tc-*.yml` and `gha-ci*.yml`:
 - Work in the testcase repositories uses the GitHub App `cubrid-tc-sync-bot`
   (secrets `TC_APP_ID` · `TC_APP_PRIVATE_KEY`, installed on `cubrid-testcases` · `cubrid-testcases-private-ex` ·
   `cubrid-testcases-private`), and a job names the repositories and the permissions it needs.
-  Without `permission-*` inputs the token gets all of the App's permissions: the rows that say "all" do not follow
-  this rule yet.
+  Without `permission-*` inputs the token gets all of the App's permissions.
 
 ## App `cubrid-tc-sync-bot`
 
@@ -23,10 +22,10 @@ Rules for `tc-*.yml` and `gha-ci*.yml`:
 | `submodule-bump-receiver.yml` | `bump` | `cubrid-testcases-private-ex` | `contents: read` | fetch the testcases for CI |
 | `tc-branch-sync.yml` | `sync-tc-branch` · `revert-tc-branch` | one per matrix entry (`cubrid-testcases` · `cubrid-testcases-private-ex`) | `contents: write` · `pull-requests: write` | create `tc/pr-<N>`, open the TC PR, or reopen it when the engine PR reopens |
 | `tc-branch-sync.yml` | `comment-on-engine-pr` · `comment-on-engine-pr-revert` | `cubrid-testcases` · `cubrid-testcases-private-ex` | `pull-requests: read` | find the TC PRs to link |
-| `tc-branch-finalize.yml` | `finalize-tc-branch` | one per matrix entry (`cubrid-testcases` · `cubrid-testcases-private-ex`) | all | close the TC PR, delete `tc/pr-<N>` |
+| `tc-branch-finalize.yml` | `finalize-tc-branch` | one per matrix entry (`cubrid-testcases` · `cubrid-testcases-private-ex`) | `contents: write` · `pull-requests: write` | close the TC PR that has no change or whose engine PR closed unmerged, delete `tc/pr-<N>` |
 | `tc-merge-gate.yml` | `check-tc-prs` · `resweep` | `cubrid-testcases` · `cubrid-testcases-private-ex` | `contents: read` · `pull-requests: read` | read the TC PRs and their branches |
 | `tc-pin.yml` | `pin` | `cubrid-testcases` · `cubrid-testcases-private-ex` · `cubrid-testcases-private` | `contents: read` · `pull-requests: read` | branch tips, merged TC PRs |
-| `tc-sync-bot-trial.yml` | `try` | the chosen one of `cubrid-testcases` · `cubrid-testcases-private-ex` | `contents: write` · `pull-requests: write`, and `statuses: write` for `status` | try the bot on the branch `tc-sync-bot-trial` |
+| `tc-pin.yml` | `pin` | `cubrid-testcases` · `cubrid-testcases-private-ex` | `contents: write` · `pull-requests: write` · `statuses: write` | merge or close the TC PRs from `tc/pr-<N>` and delete the branch, set the status `tc-sync-bot: merge-guard`, reopen a TC PR a person closed |
 
 ## `GITHUB_TOKEN` in `tc-*.yml` and `gha-ci*.yml`
 
@@ -43,5 +42,4 @@ Rules for `tc-*.yml` and `gha-ci*.yml`:
 | `tc-branch-finalize.yml` | `finalize-tc-branch` | `pull-requests: write` | comment on the engine PR |
 | `tc-merge-gate.yml` | `check-tc-prs` | `actions: read` · `checks: write` · `contents: read` · `pull-requests: write` | check run `Check TC PRs`, comment |
 | `tc-merge-gate.yml` | `resweep` | `actions: write` · `checks: write` · `pull-requests: read` | the scheduled sweep of open engine PRs |
-| `tc-pin.yml` | `pin` | `contents: write` · `pull-requests: read` | push the `tc-pin` branch, find the PR of an engine commit |
-| `tc-sync-bot-trial.yml` | `try` | none (`permissions: {}`) | not used: its steps use the App token |
+| `tc-pin.yml` | `pin` | `contents: write` · `pull-requests: write` | push the `tc-pin` branch, find the PR of an engine commit and its author, comment when its TC PR cannot merge |
