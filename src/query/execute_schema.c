@@ -1610,7 +1610,7 @@ lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name)
     {
       attr = class_->attributes[i];
 
-      if (strcmp (attr.header.name, attr_name) == 0)
+      if (SM_COMPARE_NAMES (attr.header.name, attr_name) == 0)
 	{
 	  if (TP_IS_LOB_TYPE (attr.type->id))
 	    {
