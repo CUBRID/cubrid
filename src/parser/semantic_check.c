@@ -11428,10 +11428,16 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	      }
 	  }
 
-	/* Check derived tables and other specs' ON conditions; only this spec's own ON is exempt. */
+	/* Check derived tables and other specs' ON conditions; only this spec's own ON is exempt. This spec's own
+	 * derived table is skipped as well: it cannot refer to this spec, and the names bound to this spec in it
+	 * are the column definitions of a JSON_TABLE or a DBLink table. */
 	for (other = from; other != NULL && !info.found_inner; other = other->next)
 	  {
-	    if (other != spec && other->info.spec.on_cond != NULL)
+	    if (other == spec)
+	      {
+		continue;
+	      }
+	    if (other->info.spec.on_cond != NULL)
 	      {
 		(void) parser_walk_tree (parser, other->info.spec.on_cond, pt_semi_anti_ref_pre, &info, NULL, NULL);
 	      }
