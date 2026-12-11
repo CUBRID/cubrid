@@ -421,7 +421,7 @@ struct analytic_function_state
   (QEXEC_ANALYTIC_IS_FINAL_AT_ROW (func_p) || (func_p)->function == PT_PERCENT_RANK)
 
 /* the functions that keep where each sort key group ends: NTH_VALUE with ORDER BY counts up to the end of the current
- * row's, which its value per row does not show */
+ * row's sort key group */
 #define QEXEC_ANALYTIC_KEEPS_SORT_KEY_ENDS(func_p) \
   ((func_p)->function == PT_NTH_VALUE && (func_p)->sort_prefix_size != (func_p)->sort_list_size)
 
@@ -720,7 +720,7 @@ static int qexec_analytic_evaluate_offset_function (THREAD_ENTRY * thread_p, ANA
 						    ANALYTIC_STATE * analytic_state);
 static int qexec_analytic_evaluate_interpolation_function (THREAD_ENTRY * thread_p,
 							   ANALYTIC_FUNCTION_STATE * func_state, VAL_DESCR * vd);
-static int qexec_analytic_group_header_load (ANALYTIC_FUNCTION_STATE * func_state);
+static int qexec_analytic_group_header_load (QFILE_TUPLE_RECORD * tplrec, int *tuple_count, int *tuple_count_nn);
 static int qexec_analytic_sort_key_header_load (ANALYTIC_FUNCTION_STATE * func_state, bool load_value);
 static int qexec_analytic_value_advance (THREAD_ENTRY * thread_p, ANALYTIC_FUNCTION_STATE * func_state, int amount,
 					 int max_group_changes, bool ignore_nulls);
@@ -34772,13 +34772,14 @@ qdata_setup_analytic_eval_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_
 	      /* initialize sort key group end listfile, of the group header columns */
 	      a_func_list->sort_key_end_list_id =
 		qfile_open_list (thread_p, &group_type_list, NULL, xasl_state->query_id, 0, NULL);
-	      if (a_func_list->sort_key_end_list_id == NULL)
-		{
-		  return ER_FAILED;
-		}
 	    }
 
 	  db_private_free_and_init (thread_p, group_type_list.domp);
+
+	  if (QEXEC_ANALYTIC_KEEPS_SORT_KEY_ENDS (a_func_list) && a_func_list->sort_key_end_list_id == NULL)
+	    {
+	      return ER_FAILED;
+	    }
 
 	  /* initialize group value listfile */
 	  value_type_list.type_cnt = 2;
@@ -36472,6 +36473,7 @@ qexec_analytic_evaluate_offset_function (THREAD_ENTRY * thread_p, ANALYTIC_FUNCT
   int regu_idx;
   int target_idx;
   int group_tuple_count;
+  int sort_key_end_count;
   int error = NO_ERROR;
   TP_DOMAIN_STATUS dom_status;
   double nth_idx = 0.0;
@@ -36499,10 +36501,12 @@ qexec_analytic_evaluate_offset_function (THREAD_ENTRY * thread_p, ANALYTIC_FUNCT
   if (func_p->ignore_nulls)
     {
       group_tuple_count = func_state->curr_group_tuple_count_nn;
+      sort_key_end_count = func_state->sort_key_end_tuple_count_nn;
     }
   else
     {
       group_tuple_count = func_state->curr_group_tuple_count;
+      sort_key_end_count = func_state->sort_key_end_tuple_count;
     }
 
   /* find offset reguvar and get int value, with the converters the compiler planned (domain_plan_analytic_offset) */
@@ -36591,21 +36595,17 @@ qexec_analytic_evaluate_offset_function (THREAD_ENTRY * thread_p, ANALYTIC_FUNCT
 
       if (target_idx >= 0 && target_idx < group_tuple_count)
 	{
-	  if (func_p->from_last && func_p->sort_prefix_size != func_p->sort_list_size)
+	  if (func_p->from_last)
 	    {
-	      /* when using ORDER BY on NTH_VALUE, count back from the end of the current tuple's sort key group */
-	      if (func_p->ignore_nulls)
+	      if (func_p->sort_prefix_size != func_p->sort_list_size)
 		{
-		  target_idx = func_state->sort_key_end_tuple_count_nn - 1 - target_idx;
+		  /* when using ORDER BY on NTH_VALUE, count back from the end of the current tuple's sort key group */
+		  target_idx = sort_key_end_count - 1 - target_idx;
 		}
 	      else
 		{
-		  target_idx = func_state->sort_key_end_tuple_count - 1 - target_idx;
+		  target_idx = group_tuple_count - 1 - target_idx;
 		}
-	    }
-	  else if (func_p->from_last)
-	    {
-	      target_idx = group_tuple_count - 1 - target_idx;
 	    }
 	}
       else
@@ -36872,32 +36872,34 @@ qexec_analytic_evaluate_interpolation_function (THREAD_ENTRY * thread_p, ANALYTI
  * qexec_analytic_group_header_load () - load group information from group list
  *					 file
  *   returns: error code or NO_ERROR
- *   func_state(in): function state
+ *   tplrec(in): group header tuple
+ *   tuple_count(out): tuple count
+ *   tuple_count_nn(out): not-null tuple count
  */
 static int
-qexec_analytic_group_header_load (ANALYTIC_FUNCTION_STATE * func_state)
+qexec_analytic_group_header_load (QFILE_TUPLE_RECORD * tplrec, int *tuple_count, int *tuple_count_nn)
 {
   const char *body;
   int len;
   bool is_null;
 
-  assert (func_state != NULL);
+  assert (tplrec != NULL && tuple_count != NULL && tuple_count_nn != NULL);
 
   /* deserialize tuple count */
-  body = qfile_slot_get_column_data (&func_state->group_tplrec, 0, &len, &is_null);
+  body = qfile_slot_get_column_data (tplrec, 0, &len, &is_null);
   if (is_null)
     {
       return ER_FAILED;
     }
-  func_state->curr_group_tuple_count = OR_GET_INT (body);
+  *tuple_count = OR_GET_INT (body);
 
   /* deserialize not-null tuple count */
-  body = qfile_slot_get_column_data (&func_state->group_tplrec, 1, &len, &is_null);
+  body = qfile_slot_get_column_data (tplrec, 1, &len, &is_null);
   if (is_null)
     {
       return ER_FAILED;
     }
-  func_state->curr_group_tuple_count_nn = OR_GET_INT (body);
+  *tuple_count_nn = OR_GET_INT (body);
 
   /* all ok */
   return NO_ERROR;
@@ -37041,7 +37043,8 @@ qexec_analytic_value_advance (THREAD_ENTRY * thread_p, ANALYTIC_FUNCTION_STATE *
 	    {
 	      return ER_FAILED;
 	    }
-	  if (qexec_analytic_group_header_load (func_state) != NO_ERROR)
+	  if (qexec_analytic_group_header_load (&func_state->group_tplrec, &func_state->curr_group_tuple_count,
+						&func_state->curr_group_tuple_count_nn) != NO_ERROR)
 	    {
 	      return ER_FAILED;
 	    }
@@ -37061,7 +37064,8 @@ qexec_analytic_value_advance (THREAD_ENTRY * thread_p, ANALYTIC_FUNCTION_STATE *
 	    {
 	      return ER_FAILED;
 	    }
-	  if (qexec_analytic_group_header_load (func_state) != NO_ERROR)
+	  if (qexec_analytic_group_header_load (&func_state->group_tplrec, &func_state->curr_group_tuple_count,
+						&func_state->curr_group_tuple_count_nn) != NO_ERROR)
 	    {
 	      return ER_FAILED;
 	    }
@@ -37191,10 +37195,6 @@ qexec_analytic_group_header_next (THREAD_ENTRY * thread_p, ANALYTIC_FUNCTION_STA
 static int
 qexec_analytic_sort_key_end_next (THREAD_ENTRY * thread_p, ANALYTIC_FUNCTION_STATE * func_state)
 {
-  const char *body;
-  int len;
-  bool is_null;
-
   assert (func_state != NULL);
 
   if (qfile_scan_list_next (thread_p, &func_state->sort_key_end_scan_id, &func_state->sort_key_end_tplrec, PEEK)
@@ -37203,23 +37203,9 @@ qexec_analytic_sort_key_end_next (THREAD_ENTRY * thread_p, ANALYTIC_FUNCTION_STA
       return ER_FAILED;
     }
 
-  /* deserialize tuple count */
-  body = qfile_slot_get_column_data (&func_state->sort_key_end_tplrec, 0, &len, &is_null);
-  if (is_null)
-    {
-      return ER_FAILED;
-    }
-  func_state->sort_key_end_tuple_count = OR_GET_INT (body);
-
-  /* deserialize not-null tuple count */
-  body = qfile_slot_get_column_data (&func_state->sort_key_end_tplrec, 1, &len, &is_null);
-  if (is_null)
-    {
-      return ER_FAILED;
-    }
-  func_state->sort_key_end_tuple_count_nn = OR_GET_INT (body);
-
-  return NO_ERROR;
+  /* the sort key group end tuple has the group header columns */
+  return qexec_analytic_group_header_load (&func_state->sort_key_end_tplrec, &func_state->sort_key_end_tuple_count,
+					   &func_state->sort_key_end_tuple_count_nn);
 }
 
 /*
