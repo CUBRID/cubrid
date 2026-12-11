@@ -492,6 +492,12 @@ static std::vector<bool> la_oos_row_reused;
 /* *INDENT-ON* */
 static bool la_oos_row_reused_lost = false;
 
+/* The internal LOB columns of the row la_disk_to_obj () decodes for its sql.log line. They are not in the row's
+ * template: sl_write_insert_sql () / sl_write_update_sql () write them from the cached chunks. */
+/* *INDENT-OFF* */
+static std::vector<SL_LOB> la_sql_log_lobs;
+/* *INDENT-ON* */
+
 static bool la_applier_need_shutdown = false;
 static bool la_applier_shutdown_by_signal = false;
 static char la_slave_db_name[DB_MAX_IDENTIFIER_LENGTH + 1];
@@ -587,6 +593,8 @@ static bool la_oos_item_is_reused (int ordinal, int attrid);
 static void la_forget_oos_row (void);
 static int la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att,
 					     DB_VALUE * value);
+static const char *la_read_sql_log_lob_chunk (const void **chunk, int *length);
+static int la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att);
 static int la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag, DB_OTMPL * def, DB_VALUE * key,
 			   int offset_size);
 static void la_make_room_for_mvcc_insid (RECDES * recdes);
@@ -4274,18 +4282,74 @@ la_cache_oos_value (const OID * head_oid, const OID * next_chunk_oid, const char
 static int
 la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att, DB_VALUE * value)
 {
-  LA_OOS_CACHE_ENTRY *entry, *chunk;
+  LA_OOS_CACHE_ENTRY *entry;
   OR_BUF buf;
   int error;
+
+  entry = la_lookup_oos_value (head_oid);
+  if (entry == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "OOS value missing from SQL log cache");
+      return ER_FAILED;
+    }
+
+  if ((DB_BIGINT) entry->length != oos_length)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      "OOS cached value length mismatches inline length");
+      return ER_FAILED;
+    }
+  or_init (&buf, entry->data, entry->length);
+  error = att->type->data_readval (&buf, value, att->domain, entry->length, true, NULL, 0);
+  if (error == NO_ERROR)
+    {
+      /* copy=true makes the decoded value independent of the cache. The same
+       * entry remains available to later attributes and retries of this item. */
+      entry->consumed = true;
+    }
+  return error;
+}
+
+/*
+ * la_read_sql_log_lob_chunk () - SL_LOB_READ_FUNC over a chain la_add_sql_log_lob () checked: the payload of
+ *   *chunk, moving *chunk to the next chunk of the chain (NULL after the last one)
+ */
+static const char *
+la_read_sql_log_lob_chunk (const void **chunk, int *length)
+{
+  const LA_OOS_CACHE_ENTRY *entry = (const LA_OOS_CACHE_ENTRY *) *chunk;
+
+  if (entry == NULL)
+    {
+      return NULL;
+    }
+
+  *length = entry->length;
+  *chunk = OID_ISNULL (&entry->next_chunk_oid) ? NULL : la_lookup_oos_value (&entry->next_chunk_oid);
+  return entry->data;
+}
+
+/*
+ * la_add_sql_log_lob () - Check the cached chain of an internal LOB column and add the column to la_sql_log_lobs.
+ *   Used by la_get_current() instead of la_resolve_oos_value_for_sql_log(): the SQL log writes the value from the
+ *   cached chunks one at a time, so neither the value nor its SQL text is held whole (a decoded copy, its clone in
+ *   the template and the text each took the size of the value). A miss is an error as there.
+ */
+static int
+la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att)
+{
+  LA_OOS_CACHE_ENTRY *entry, *chunk;
   /* an internal LOB stub keeps its kind in the top bits of the length, and a BLOB's length in bits */
   int kind = OR_OOS_KIND_OF (oos_length);
   DB_BIGINT length = oos_length & OR_OOS_LENGTH_MASK;
   DB_BIGINT size, offset;
-  char *copy;
+  SL_LOB lob;
+
+  assert (OR_OOS_IS_LOB_KIND (kind));
 
   /* an empty internal LOB has no chain (its stub is a NULL OID with length 0), so nothing was cached for it */
   entry = NULL;
-  if (!OR_OOS_IS_LOB_KIND (kind) || !OID_ISNULL (head_oid) || length != 0)
+  if (!OID_ISNULL (head_oid) || length != 0)
     {
       entry = la_lookup_oos_value (head_oid);
       if (entry == NULL)
@@ -4295,74 +4359,56 @@ la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM
 	}
     }
 
-  if (!OR_OOS_IS_LOB_KIND (kind))
-    {
-      if ((DB_BIGINT) entry->length != oos_length)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
-		  "OOS cached value length mismatches inline length");
-	  return ER_FAILED;
-	}
-      or_init (&buf, entry->data, entry->length);
-      error = att->type->data_readval (&buf, value, att->domain, entry->length, true, NULL, 0);
-      if (error == NO_ERROR)
-	{
-	  /* copy=true makes the decoded value independent of the cache. The same
-	   * entry remains available to later attributes and retries of this item. */
-	  entry->consumed = true;
-	}
-      return error;
-    }
-
-  /* an internal LOB chain holds the plain value, not a disk image, and a streamed chain is applied (and cached)
-   * chunk by chunk: gather it from the head */
   if (length >= INT_MAX)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "LOB value too large for the SQL log");
       return ER_FAILED;
     }
-  size = (kind == OR_OOS_KIND_BLOB) ? (length + 7) / 8 : length;
-  copy = (char *) db_private_alloc (NULL, (size_t) size + 1);
-  if (copy == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size + 1);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
 
+  /* an internal LOB chain holds the plain value, not a disk image, and a streamed chain is applied (and cached)
+   * chunk by chunk: check that the chain from the head holds the whole value */
+  size = (kind == OR_OOS_KIND_BLOB) ? (length + 7) / 8 : length;
   offset = 0;
   chunk = entry;
   while (chunk != NULL && (DB_BIGINT) chunk->length <= size - offset)
     {
-      memcpy (copy + offset, chunk->data, chunk->length);
       offset += chunk->length;
       chunk = OID_ISNULL (&chunk->next_chunk_oid) ? NULL : la_lookup_oos_value (&chunk->next_chunk_oid);
     }
   if (chunk != NULL || offset != size)
     {
-      db_private_free_and_init (NULL, copy);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
 	      "OOS cached value length mismatches inline length");
       return ER_FAILED;
     }
-  copy[size] = '\0';
 
-  /* the value is a copy, so every chunk of the chain is consumed like a single entry */
+  lob.att_name = att->header.name;
+  lob.att_order = att->order;
+  lob.type = (kind == OR_OOS_KIND_BLOB) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
+  lob.codeset = TP_DOMAIN_CODESET (att->domain);
+  lob.length = length;
+  lob.head = entry;
+  lob.read = la_read_sql_log_lob_chunk;
+
+  /* *INDENT-OFF* */
+  try
+    {
+      la_sql_log_lobs.push_back (lob);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SL_LOB));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
+
+  /* the SQL log reads the chain until the heap item retires, and every chunk of it is consumed like a single entry */
   for (chunk = entry; chunk != NULL;
        chunk = OID_ISNULL (&chunk->next_chunk_oid) ? NULL : la_lookup_oos_value (&chunk->next_chunk_oid))
     {
       chunk->consumed = true;
     }
 
-  if (kind == OR_OOS_KIND_CLOB)
-    {
-      db_make_clob (value, att->domain->precision, copy, (int) size);
-      db_string_put_cs_and_collation (value, TP_DOMAIN_CODESET (att->domain), TP_DOMAIN_COLLATION (att->domain));
-    }
-  else
-    {
-      db_make_blob (value, att->domain->precision, (DB_CONST_C_BIT) copy, (int) length);
-    }
-  value->need_clear = true;
   return NO_ERROR;
 }
 
@@ -4575,6 +4621,21 @@ la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag, DB_OTMPL 
 		}
 	    }
 
+	  if (OR_OOS_IS_LOB_KIND (OR_OOS_KIND_OF (oos_length)))
+	    {
+	      /* the template does not hold an internal LOB: the SQL log writes it from the cached chunks */
+	      error = la_add_sql_log_lob (&oos_oid, oos_length, att);
+	      if (error != NO_ERROR)
+		{
+		  free_and_init (vars);
+		  free_and_init (vars_oos);
+		  return error;
+		}
+	      v_start += vars[j];
+	      buf->ptr = v_start;
+	      continue;
+	    }
+
 	  error = la_resolve_oos_value_for_sql_log (&oos_oid, oos_length, att, &value);
 	  if (error != NO_ERROR)
 	    {
@@ -4745,6 +4806,7 @@ la_disk_to_obj (MOBJ classobj, RECDES * record, DB_OTMPL * def, DB_VALUE * key)
 
   bound_bit_flag = repid_bits & OR_BOUND_BIT_FLAG;
 
+  la_sql_log_lobs.clear ();
   error = la_get_current (buf, sm_class, bound_bit_flag, def, key, offset_size);
 
   if (error == NO_ERROR && buf->ptr > buf->endptr)
@@ -6401,7 +6463,7 @@ la_write_update_sql_log (LA_ITEM * item, DB_OBJECT * class_obj, RECDES * recdes)
       goto end;
     }
 
-  if (sl_write_update_sql (inst_tp, key) != NO_ERROR)
+  if (sl_write_update_sql (inst_tp, key, la_sql_log_lobs.data (), (int) la_sql_log_lobs.size ()) != NO_ERROR)
     {
       ret = ER_FAILED;
     }
@@ -6640,7 +6702,7 @@ la_write_insert_sql_log (LA_ITEM * item, DB_OBJECT * class_obj, RECDES * recdes)
       goto end;
     }
 
-  if (sl_write_insert_sql (inst_tp, key) != NO_ERROR)
+  if (sl_write_insert_sql (inst_tp, key, la_sql_log_lobs.data (), (int) la_sql_log_lobs.size ()) != NO_ERROR)
     {
       ret = ER_FAILED;
     }
