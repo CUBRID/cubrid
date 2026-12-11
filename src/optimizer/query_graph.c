@@ -3928,6 +3928,43 @@ qo_is_equi_join_term (QO_TERM * term)
 }
 
 /*
+ * qo_multi_node_key_node () - the node whose index a condition over three or more nodes gives a key range
+ *   return: that node, or NULL
+ *   term(in): a QO_TC_OTHER or QO_TC_DURING_JOIN term
+ *
+ * Note: the term compares a column of one node with values of the other nodes, e.g. u.id = p.a OR u.id = c.b.
+ *       It is a key range of that node's index once the other nodes are joined (CBRD-28841). A QO_TC_OTHER term
+ *       of the ON clause of an outer, semi or anti join node is left out: it is no inner join condition.
+ */
+QO_NODE *
+qo_multi_node_key_node (QO_TERM * term)
+{
+  QO_ENV *env = QO_TERM_ENV (term);
+  QO_NODE *on_node;
+
+  if (QO_TERM_CAN_USE_INDEX (term) == 0 || bitset_cardinality (&(QO_TERM_NODES (term))) < 3)
+    {
+      return NULL;
+    }
+
+  if (QO_TERM_CLASS (term) == QO_TC_OTHER && QO_ON_COND_TERM (term))
+    {
+      on_node = QO_ENV_NODE (env, QO_TERM_LOCATION (term));
+      if (QO_NODE_IS_OUTER_JOIN (on_node) || QO_NODE_IS_SEMI_ANTI_JOIN (on_node))
+	{
+	  return NULL;
+	}
+    }
+  else if (QO_TERM_CLASS (term) != QO_TC_OTHER && QO_TERM_CLASS (term) != QO_TC_DURING_JOIN)
+    {
+      return NULL;
+    }
+
+  /* one side reads two or more nodes, so only the other side, a column of one node, is indexable */
+  return QO_SEG_HEAD (term->index_seg[0]);
+}
+
+/*
  * is_dependent_table () - Returns true iff the tree represents a dependent
  *			   derived table for this query
  *   return: bool
@@ -10024,6 +10061,9 @@ qo_discover_partitions (QO_ENV * env)
   BITSET_ITERATOR bi;
   int hi, ti, r;
   QO_TERM *term;
+  QO_NODE *key_node;
+  bool merged;
+  int size;
   QO_PARTITION *part;
   int M_offset, join_info_size;
   int rel_idx;
@@ -10091,6 +10131,70 @@ qo_discover_partitions (QO_ENV * env)
 	    }
 	}
     }
+
+  /* A multi-node key term joins its key node to the partition of its other nodes when they share one, so the planner
+   * joins the key node last by its index (planner_visit_node ()) instead of through a cross join of the partitions.
+   * Other nodes in different partitions keep the partitions apart. Repeat while a key node joins a partition. */
+  do
+    {
+      merged = false;
+      for (e = E; e < env->nterms; ++e)
+	{
+	  term = QO_ENV_TERM (env, e);
+	  if (QO_TERM_CLASS (term) != QO_TC_OTHER || (key_node = qo_multi_node_key_node (term)) == NULL)
+	    {
+	      continue;
+	    }
+
+	  /* hi = the root of the other nodes' partition, -1 if they are in two */
+	  hi = -2;
+	  for (n = bitset_iterate (&(QO_TERM_NODES (term)), &bi); n != -1 && hi != -1; n = bitset_next_member (&bi))
+	    {
+	      if (n == QO_NODE_IDX (key_node))
+		{
+		  continue;
+		}
+	      for (r = n; buddy[r] != -1; r = buddy[r])
+		{
+		  ;
+		}
+	      hi = (hi == -2 || hi == r) ? r : -1;
+	    }
+	  if (hi < 0)
+	    {
+	      continue;
+	    }
+
+	  for (ti = QO_NODE_IDX (key_node); buddy[ti] != -1; ti = buddy[ti])
+	    {
+	      ;
+	    }
+	  if (ti == hi)
+	    {
+	      continue;
+	    }
+
+	  /* no merge that makes a partition too large for its join_info vector (the check after the partitions are
+	   * assigned), which would skip cost-based optimization where the two partitions are planned apart */
+	  size = 0;
+	  for (n = 0; n < N; ++n)
+	    {
+	      for (r = n; buddy[r] != -1; r = buddy[r])
+		{
+		  ;
+		}
+	      size += (r == hi || r == ti) ? 1 : 0;
+	    }
+	  if (size > _WORDSIZE - 2 - LOG2_SIZEOF_POINTER)
+	    {
+	      continue;
+	    }
+
+	  buddy[ti] = hi;
+	  merged = true;
+	}
+    }
+  while (merged);
 
   /*
    * Now assign the actual partitions.
