@@ -596,11 +596,8 @@ enum param_id
   /* eager receive: the transaction thread waits on its socket for the next request */
   PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
 
-  /* Hidden, for tests of a helper connection: a stored procedure declared PARALLEL_ENABLE may run SQL */
-  PRM_ID_PL_PARALLEL_SQL_VIA_HELPER,
-
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_PL_PARALLEL_SQL_VIA_HELPER
+  PRM_LAST_ID = PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS
 };
 typedef enum param_id PARAM_ID;
 

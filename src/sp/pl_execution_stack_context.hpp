@@ -33,7 +33,6 @@
 
 #include "dbtype_def.h"
 #include "error_manager.h"
-#include "system_parameter.h"
 #include "query_list.h"
 #include "query_executor.h"
 #include "mem_block.hpp"
@@ -166,17 +165,14 @@ namespace cubpl
        * created. */
       bool is_server_side_sql_forbidden () const
       {
-	/* the parallel checkers keep an SP not declared PARALLEL_ENABLE out of px workers. One that
-	 * gets there anyway is refused as well: CAS answers only the request id of its own thread,
-	 * which a px worker does not have, so the query would wait forever holding its locks
-	 * (CBRD-27596). */
-	assert (m_is_parallel_enabled_sp || !m_is_px_worker);
 	if (m_is_px_worker)
 	  {
-	    /* through a helper connection the callback has a client that answers it */
+	    /* CAS answers only the request id of its own thread, which a px worker does not have, so a
+	     * callback would wait forever (CBRD-27596). An SP not declared PARALLEL_ENABLE gets to a px
+	     * worker only with a helper connection (executor::executor ()), which answers it. */
 	    return m_channel == nullptr;
 	  }
-	return m_is_parallel_enabled_sp && !prm_get_bool_value (PRM_ID_PL_PARALLEL_SQL_VIA_HELPER);
+	return m_is_parallel_enabled_sp;
       }
 
       void set_parallel_enabled_sp (bool is_parallel_enabled)

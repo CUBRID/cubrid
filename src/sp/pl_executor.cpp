@@ -126,6 +126,14 @@ namespace cubpl
 	if (m_stack != nullptr)
 	  {
 	    m_stack->set_parallel_enabled_sp (sig.is_parallel_enabled);
+#if defined (SERVER_MODE)
+	    /* a px worker runs an SP not declared PARALLEL_ENABLE only in a scan that set helper connections aside
+	     * for its workers (ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER): the SP sends its callbacks through one */
+	    if (m_stack->is_px_worker_stack () && !sig.is_parallel_enabled)
+	      {
+		m_stack->claim_channel ();
+	      }
+#endif
 	  }
       }
   }

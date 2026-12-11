@@ -55,15 +55,13 @@ namespace cubpl
   }
 
 #if defined (SERVER_MODE)
-  /* a stack of a px worker takes a helper connection of the session, if the session has one */
+  /* a stack of a px worker takes a helper connection of the session, if the session has one. Out of
+   * session::m_mutex_stack: it may wait for the stack that has the channel, which takes that mutex. */
   void
   execution_stack::claim_channel ()
   {
     assert (m_is_px_worker && m_channel == nullptr);
-    if (prm_get_bool_value (PRM_ID_PL_PARALLEL_SQL_VIA_HELPER))
-      {
-	m_channel = m_session->claim_callback_channel (m_thread_p);
-      }
+    m_channel = m_session->claim_callback_channel (m_thread_p);
   }
 
   int
