@@ -19799,6 +19799,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (!DB_IS_NULL (arg3))
 	{
 	  opd3 = pt_dbval_to_value (parser, arg3);
+	  if (opd3 != NULL && op == PT_FIELD && expr->info.expr.arg3->next != NULL)
+	    {
+	      /* FIELD keeps the position of the search value in the node next to arg3: keep it on the value too */
+	      opd3->next = parser_copy_tree (parser, expr->info.expr.arg3->next);
+	    }
 	  host_var_opd3 = opd3;
 	}
     }
