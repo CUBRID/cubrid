@@ -227,6 +227,7 @@ static void do_clear_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_st
 static PT_NODE *do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 							int *continue_walk);
 static int do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
+static void do_auto_parameterize_internal_lob_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
 static int do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * statement,
 			       const char **savepoint_name, int *row_count_ptr);
@@ -10983,11 +10984,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  break;
 	}
-      /* a DBLink target sends its SET values to the remote server as text */
-      if (!PT_IS_DBLINK_DML_QUERY (statement))
-	{
-	  qo_auto_parameterize (parser, statement->info.update.assignment);
-	}
+      do_auto_parameterize_internal_lob_assignments (parser, statement->info.update.assignment);
 
       /* if we are updating class attributes, not need to prepare */
       if (lhs->info.name.meta_class == PT_META_ATTR)
@@ -13446,11 +13443,52 @@ evaluate_given_defaults (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * re
 }
 
 
+/*
+ * do_is_internal_lob_column () - whether an assignment target or insert column is an internal LOB column
+ */
+static bool
+do_is_internal_lob_column (const PT_NODE * column)
+{
+  return (column != NULL && column->node_type == PT_NAME
+	  && (column->type_enum == PT_TYPE_BLOB || column->type_enum == PT_TYPE_CLOB));
+}
+
+/*
+ * do_auto_parameterize_internal_lob_assignments () - turn a constant assigned to an internal LOB column into a host
+ *   variable, so that a large value streams with the statement; other assignments keep their constants
+ */
+static void
+do_auto_parameterize_internal_lob_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments)
+{
+  PT_NODE *assign;
+
+  for (assign = assignments; assign != NULL; assign = assign->next)
+    {
+      if (assign->node_type != PT_EXPR || assign->info.expr.op != PT_ASSIGN
+	  || PT_EXPR_INFO_IS_FLAGED (assign, PT_EXPR_INFO_DO_NOT_AUTOPARAM)
+	  || !do_is_internal_lob_column (assign->info.expr.arg1))
+	{
+	  continue;
+	}
+
+      if (pt_is_const_not_hostvar (assign->info.expr.arg2) && !PT_IS_NULL_NODE (assign->info.expr.arg2))
+	{
+	  assign->info.expr.arg2 = pt_rewrite_to_auto_param (parser, assign->info.expr.arg2);
+	}
+    }
+}
+
+/*
+ * do_prepare_internal_lob_value_list () - fold the internal LOB sources of a VALUES list and turn its constants
+ *   into host variables
+ *   lob_columns(in): when not NULL, only the constants for the internal LOB columns of this column list
+ */
 static int
-do_prepare_internal_lob_value_list (PARSER_CONTEXT * parser, PT_NODE ** values)
+do_prepare_internal_lob_value_list (PARSER_CONTEXT * parser, PT_NODE ** values, PT_NODE * lob_columns)
 {
   int error = NO_ERROR;
   PT_NODE *val = NULL, *head = NULL, *prev = NULL;
+  PT_NODE *column = lob_columns;
 
   error = pt_fold_internal_lob_direct_source_values (parser, values);
   if (error != NO_ERROR)
@@ -13458,9 +13496,10 @@ do_prepare_internal_lob_value_list (PARSER_CONTEXT * parser, PT_NODE ** values)
       return error;
     }
 
-  for (val = *values; val != NULL; val = val->next)
+  for (val = *values; val != NULL; val = val->next, column = (column != NULL) ? column->next : NULL)
     {
-      if (pt_is_const_not_hostvar (val) && !PT_IS_NULL_NODE (val))
+      if (pt_is_const_not_hostvar (val) && !PT_IS_NULL_NODE (val)
+	  && (lob_columns == NULL || do_is_internal_lob_column (column)))
 	{
 	  val = pt_rewrite_to_auto_param (parser, val);
 	  if (prev != NULL)
@@ -13486,8 +13525,13 @@ do_prepare_internal_lob_value_list (PARSER_CONTEXT * parser, PT_NODE ** values)
   return error;
 }
 
+/*
+ * do_prepare_internal_lob_insert_values ()
+ *   lob_columns_only(in): the client path turns only the values of internal LOB columns into host variables, as it
+ *			   keeps the others as develop does
+ */
 static int
-do_prepare_internal_lob_insert_values (PARSER_CONTEXT * parser, PT_NODE * statement)
+do_prepare_internal_lob_insert_values (PARSER_CONTEXT * parser, PT_NODE * statement, bool lob_columns_only)
 {
   int error = NO_ERROR;
   PT_NODE *value_list = NULL;
@@ -13499,17 +13543,15 @@ do_prepare_internal_lob_insert_values (PARSER_CONTEXT * parser, PT_NODE * statem
 	{
 	  return error;
 	}
-      /* a DBLink target sends its SET values to the remote server as text */
-      if (!PT_IS_DBLINK_DML_QUERY (statement))
-	{
-	  qo_auto_parameterize (parser, statement->info.insert.odku_assignments);
-	}
+      do_auto_parameterize_internal_lob_assignments (parser, statement->info.insert.odku_assignments);
     }
 
   /* insert value auto parameterize */
   for (value_list = statement->info.insert.value_clauses; value_list != NULL; value_list = value_list->next)
     {
-      error = do_prepare_internal_lob_value_list (parser, &value_list->info.node_list.list);
+      error =
+	do_prepare_internal_lob_value_list (parser, &value_list->info.node_list.list,
+					    lob_columns_only ? statement->info.insert.attr_list : NULL);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -13548,7 +13590,7 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
   contextp->sql_user_text = statement->sql_user_text;
   contextp->sql_user_text_len = statement->sql_user_text_len;
 
-  error = do_prepare_internal_lob_insert_values (parser, statement);
+  error = do_prepare_internal_lob_insert_values (parser, statement, false);
   if (error != NO_ERROR)
     {
       return error;
@@ -16273,7 +16315,7 @@ do_prepare_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       if (statement->info.insert.server_allowed != SERVER_INSERT_IS_ALLOWED)
 	{
-	  error = do_prepare_internal_lob_insert_values (parser, statement);
+	  error = do_prepare_internal_lob_insert_values (parser, statement, true);
 	  goto cleanup;
 	}
     }
@@ -20512,18 +20554,15 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  goto cleanup;
 	}
-      /* a DBLink target sends its SET values to the remote server as text */
-      if (!PT_IS_DBLINK_DML_QUERY (statement))
-	{
-	  qo_auto_parameterize (parser, statement->info.merge.update.assignment);
-	}
+      do_auto_parameterize_internal_lob_assignments (parser, statement->info.merge.update.assignment);
     }
 
   if (statement->info.merge.insert.value_clauses != NULL
       && statement->info.merge.insert.value_clauses->info.node_list.list_type == PT_IS_VALUE)
     {
       err =
-	do_prepare_internal_lob_value_list (parser, &statement->info.merge.insert.value_clauses->info.node_list.list);
+	do_prepare_internal_lob_value_list (parser, &statement->info.merge.insert.value_clauses->info.node_list.list,
+					    NULL);
       if (err != NO_ERROR)
 	{
 	  goto cleanup;
