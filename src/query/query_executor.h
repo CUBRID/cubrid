@@ -54,6 +54,7 @@ struct valptr_list_node;
 struct xasl_node;
 struct xasl_state;
 struct access_spec_node;
+struct qdata_class_stats_memo;
 using XASL_STATE = xasl_state;
 
 #define QEXEC_NULL_COMMAND_ID   -1	/* Invalid command identifier */
@@ -82,9 +83,14 @@ struct val_descr
   int dbval_cnt;		/* Value Count */
   DB_DATETIME sys_datetime;
   DB_TIMESTAMP sys_epochtime;
+  int sys_tz_offset_mins;	/* db_sys_timezone () of this execution, once sys_tz_offset_set */
+  bool sys_tz_offset_set;	/* set by the first TZ_OFFSET this vd evaluates (fetch_op_tz_offset ()): written while
+				 * the query runs, so a vd that threads share read-only must not reach TZ_OFFSET; a
+				 * worker that evaluates it has its own copy (qexec_deep_copy_xasl_state ()) */
   long lrand;
   double drand;
   XASL_STATE *xasl_state;	/* XASL_STATE pointer */
+  qdata_class_stats_memo *class_stats_memo;	/* the class statistics this execution read, by class */
 };				/* Value Descriptor */
 
 // XASL_STATE

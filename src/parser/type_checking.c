@@ -7714,8 +7714,9 @@ pt_false_where (PARSER_CONTEXT * parser, PT_NODE * node)
 
       for (from = node->info.query.q.select.from; from; from = from->next)
 	{
-	  /* exclude outer join spec from folding */
+	  /* exclude outer join spec from folding, and the inner of an ANTI JOIN: no inner row keeps every outer row */
 	  if (from->info.spec.join_type == PT_JOIN_LEFT_OUTER || from->info.spec.join_type == PT_JOIN_RIGHT_OUTER
+	      || from->info.spec.join_type == PT_JOIN_ANTI
 	      || (from->next
 		  && ((from->next->info.spec.join_type == PT_JOIN_LEFT_OUTER)
 		      || (from->next->info.spec.join_type == PT_JOIN_RIGHT_OUTER))))
@@ -9019,9 +9020,11 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
 
       is_subquery = node->info.query.is_subquery;
 
-      /* An operand of a set operation stays a query (stays_query): the set operation folds it (pt_fold_union ()),
-       * and the collations in which the set operation compares the columns of the operand it folds to are read
-       * from the select list of the empty operand, which a value no longer has (pt_fold_union_collation ()). */
+      /* A query that stays a query (stays_query) is not folded into a value: an operand of a set operation, which
+       * the set operation folds (pt_fold_union ()) and whose select list holds the collations in which the set
+       * operation compares the columns of the operand it folds to (pt_fold_union_collation ()), and a SELECT of the
+       * statement itself, even in parentheses, which would leave the statement nothing to execute
+       * (pt_mark_set_operations_stay_queries (), CBRD-28385). */
       if (sc_info->donot_fold == false
 	  && (is_subquery == PT_IS_SUBQUERY || is_subquery == PT_IS_UNION_SUBQUERY
 	      || is_subquery == PT_IS_CTE_NON_REC_SUBQUERY || is_subquery == PT_IS_CTE_REC_SUBQUERY)
@@ -20058,6 +20061,13 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 
 	  [[fallthrough]];
 	default:
+	  if (op == PT_EQ && expr->info.expr.qualifier == PT_EQ_TORDER)
+	    {
+	      /* the DECODE equality compares a NULL as a value: a NULL first operand equals only the NULLs of the
+	       * second, which a NULL standing for that operand would make it equal to on every row (CBRD-28613), as
+	       * the first operand's check above keeps */
+	      goto end;
+	    }
 	  db_make_null (&dummy);
 	  arg2 = &dummy;
 	  type2 = PT_TYPE_NULL;
@@ -20417,7 +20427,15 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	      goto end;
 	    }
 	  result = pt_dbval_to_value (parser, &dbval_res);
-	  if (result)
+	  if (result && (op == PT_CASE || op == PT_DECODE) && expr->info.expr.continued_case)
+	    {
+	      /* an arm that continues the one before it prints as a fragment of that arm (" when ... else ..."), which
+	       * the value takes the place of: keep its text as a whole CASE or DECODE (CBRD-28562) */
+	      expr->info.expr.continued_case = 0;
+	      result->expr_before_const_folding = pt_print_bytes (parser, expr);
+	      expr->info.expr.continued_case = 1;
+	    }
+	  else if (result)
 	    {
 	      result->expr_before_const_folding = pt_print_bytes (parser, expr);
 	    }
@@ -20566,9 +20584,19 @@ end:
 	{
 	  if (alias_print == NULL || (PT_IS_VALUE_NODE (result) && !result->info.value.text))
 	    {
-	      /* print expr to alias_print */
+	      /* print expr to alias_print: an arm that continues the one before it prints whole, as for
+	       * expr_before_const_folding above, since the value prints as this text (CBRD-28562) */
 	      expr->alias_print = NULL;
-	      PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+	      if ((op == PT_CASE || op == PT_DECODE) && expr->info.expr.continued_case)
+		{
+		  expr->info.expr.continued_case = 0;
+		  PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+		  expr->info.expr.continued_case = 1;
+		}
+	      else
+		{
+		  PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+		}
 	    }
 	  if (alias_print == NULL)
 	    {
@@ -21164,6 +21192,8 @@ pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANT
     {
       result = parser_walk_tree (parser, *tree, pt_fold_constants_outside_query_pre, &spec_list,
 				 pt_fold_constants_outside_query_post, sc_info_ptr);
+      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them */
+      parser_free_tree (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -21247,6 +21277,9 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
       PT_NODE *spec_list = NULL;
       /* do constant folding */
       result = parser_walk_tree (parser, *tree, pt_fold_constants_pre, &spec_list, pt_fold_constants_post, sc_info_ptr);
+      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them, and a recompilation
+       * (a BIND_SENSITIVE replan of UPDATE or DELETE) would add them to the parser memory again */
+      parser_free_tree (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
