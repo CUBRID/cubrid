@@ -453,6 +453,15 @@ typedef enum supplement_rec_type
   LOG_SUPPLEMENT_TRIGGER_INSERT, /* INSERT, UPDATE, DELETE logs appended by a trigger action */
   LOG_SUPPLEMENT_TRIGGER_UPDATE,
   LOG_SUPPLEMENT_TRIGGER_DELETE,
+  /* The OOS values of the row images of the DML whose INSERT/UPDATE/DELETE (or TRIGGER_*) record follows in the
+   * same transaction, so that cdc and flashback never read the OOS file, whose chains vacuum and rollback reclaim
+   * before the log is read.
+   * OOS_REF: a value the DML inserted; its chunks are RVOOS_INSERT records of this transaction.
+   *   | COUNT (int) | { HEAD OID | IDENTITY STAMP (LOG_LSA) | LSA OF THE HEAD CHUNK'S RVOOS_INSERT } * COUNT |
+   * OOS_COPY: a piece of a value the DML did not insert - an UPDATE's old or reused value, a deleted value.
+   *   | HEAD OID | IDENTITY STAMP (LOG_LSA) | TOTAL LENGTH (INT64) | OFFSET (INT64) | BYTES | */
+  LOG_SUPPLEMENT_OOS_REF,
+  LOG_SUPPLEMENT_OOS_COPY,
   LOG_SUPPLEMENT_LARGER_REC_TYPE,
 } SUPPLEMENT_REC_TYPE;
 

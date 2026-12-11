@@ -164,7 +164,7 @@ static int do_create_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INF
 static int do_drop_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info);
 static int append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST * att_names,
 				   PT_NODE ** dropped_columns);
-static int drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns);
+static int drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_NODE ** dropped_columns);
 static int do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static int do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
@@ -3417,6 +3417,15 @@ do_drop_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   serial_object = do_get_serial_obj_id (&serial_obj_id, serial_class, name);
   if (serial_object == NULL)
     {
+      error = er_errid ();
+      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
+	  || error == ER_INTERRUPTED)
+	{
+	  /* the lookup failed; it does not tell the serial is missing */
+	  goto end;
+	}
+      error = NO_ERROR;
+
       if (statement->info.serial.if_exists)
 	{
 	  return NO_ERROR;
@@ -17755,9 +17764,18 @@ do_reserve_classinfo (PARSER_CONTEXT * parser, PT_NODE * statement, RESERVED_CLA
 	  class_obj = db_find_class (classname);
 	  if (class_obj == NULL)
 	    {
+	      error = er_errid ();
+	      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
+		  || error == ER_INTERRUPTED)
+		{
+		  /* the lookup failed; it does not tell the class is missing */
+		  goto error_exit;
+		}
+
 	      if (statement->info.drop.if_exists)
 		{
 		  er_clear ();
+		  error = NO_ERROR;
 		  continue;
 		}
 
@@ -21778,17 +21796,16 @@ append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST 
  * drop_labels_in_class () - drop the label of every attribute of a class for a DROP ... IN TABLE or IN SCHEMA
  *   return: error code
  *   parser(in): where the nodes of dropped_columns are allocated
- *   class_mop(in): the class
  *   class_(in): the class structure
  *   dropped_columns(in/out): with HA, the PT_DOT_ (table.column) of each attribute whose label is dropped is added
  */
 static int
-drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns)
+drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_NODE ** dropped_columns)
 {
   DB_NAMELIST *dropped = NULL;
   int error;
 
-  error = sensitivity_label_drop_all (class_mop, class_, HA_DISABLED ()? NULL : &dropped);
+  error = sensitivity_label_drop_all (class_, HA_DISABLED ()? NULL : &dropped);
   if (error == NO_ERROR)
     {
       error = append_dropped_columns (parser, class_, dropped, dropped_columns);
@@ -21827,7 +21844,7 @@ do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABE
 	  return error;
 	}
 
-      error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+      error = drop_labels_in_class (parser, class_, &info->dropped_columns);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -21924,7 +21941,7 @@ do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LAB
 	      continue;
 	    }
 
-	  error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+	  error = drop_labels_in_class (parser, class_, &info->dropped_columns);
 	  if (error != NO_ERROR)
 	    {
 	      goto end;
