@@ -1139,6 +1139,7 @@ extern void qo_eqclass_fprint_wrt (QO_EQCLASS *, BITSET *, FILE *);
 extern void qo_termset_fprint (QO_ENV *, BITSET *, FILE *);
 extern int qo_seg_width (QO_SEGMENT * seg);
 extern bool qo_is_equi_join_term (QO_TERM * term);
+extern QO_NODE *qo_multi_node_key_node (QO_TERM * term);
 extern bool qo_expr_op_may_wait (PT_OP_TYPE op);
 extern bool qo_is_padding_on_cond_term (QO_TERM * term);
 extern bool qo_padding_on_cond_term_reaches (QO_TERM * term, QO_NODE * node);

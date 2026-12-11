@@ -13935,6 +13935,11 @@ planner_visit_node (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM
 	      {
 		found_edge = true;
 	      }
+	    else if (QO_TERM_CLASS (term) == QO_TC_OTHER && qo_multi_node_key_node (term) == tail_node)
+	      {
+		/* an inner join edge to its key node, joined after the other nodes (qo_discover_partitions ()) */
+		found_edge = true;
+	      }
 	  }
 
 	if (found_edge == true)
@@ -13959,7 +13964,8 @@ planner_visit_node (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM
 		 *
 		 *      te connects ta and tc, so tb can join after both,
 		 *      and tb-tc must not turn the left outer join of tb into an inner join. */
-		join_type = QO_TERM_JOIN_TYPE (term);
+		/* a multi-node key term is QO_TC_OTHER, which has no join type */
+		join_type = QO_TERM_CLASS (term) == QO_TC_OTHER ? JOIN_INNER : QO_TERM_JOIN_TYPE (term);
 		is_dummy_term = QO_TERM_CLASS (term) == QO_TC_DUMMY_JOIN ? true : false;
 	      }
 	    else if (QO_TERM_CLASS (term) == QO_TC_DUMMY_JOIN)
@@ -14068,6 +14074,12 @@ planner_visit_node (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM
 		bitset_add (&nl_join_terms, i);
 		break;
 
+	      case QO_TC_OTHER:
+		/* a multi-node key term: a key range of the index of tail_node */
+		idx_join_cnt++;
+		bitset_add (&nl_join_terms, i);
+		break;
+
 	      default:
 		QO_ASSERT (planner->env, UNEXPECTED_CASE);
 		break;
@@ -14080,6 +14092,12 @@ planner_visit_node (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM
 	    if (QO_TERM_CLASS (term) == QO_TC_DURING_JOIN)
 	      {
 		bitset_add (&duj_terms, i);
+
+		/* a multi-node key term of an outer join's ON clause, a key range of the index of tail_node */
+		if (qo_multi_node_key_node (term) == tail_node)
+		  {
+		    idx_join_cnt++;
+		  }
 	      }
 	    else if (QO_TERM_CLASS (term) == QO_TC_AFTER_JOIN)
 	      {
