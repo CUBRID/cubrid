@@ -164,7 +164,7 @@ static int do_create_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INF
 static int do_drop_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info);
 static int append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST * att_names,
 				   PT_NODE ** dropped_columns);
-static int drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns);
+static int drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_NODE ** dropped_columns);
 static int do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static int do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
@@ -226,6 +226,7 @@ static void do_clear_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_st
 static PT_NODE *do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 							int *continue_walk);
 static int do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * statement,
 			       const char **savepoint_name, int *row_count_ptr);
 static void init_compile_context (PARSER_CONTEXT * parser);
@@ -3416,6 +3417,15 @@ do_drop_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   serial_object = do_get_serial_obj_id (&serial_obj_id, serial_class, name);
   if (serial_object == NULL)
     {
+      error = er_errid ();
+      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
+	  || error == ER_INTERRUPTED)
+	{
+	  /* the lookup failed; it does not tell the serial is missing */
+	  goto end;
+	}
+      error = NO_ERROR;
+
       if (statement->info.serial.if_exists)
 	{
 	  return NO_ERROR;
@@ -3669,6 +3679,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int error = NO_ERROR;
   bool need_stmt_replication = false;
+  bool ddl_start_info_set = false;
   int suppress_repl_error = NO_ERROR;
   LC_FETCH_VERSION_TYPE read_fetch_instance_version;
 
@@ -3715,6 +3726,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      error = NO_ERROR;
 	      goto end;
 	    }
+
+	  tdes_set_query_start_info (statement->sql_user_text);
+	  ddl_start_info_set = true;
 	}
 
       /* for the subset of nodes which represent top level statements, process them. For any other node, return an
@@ -4157,6 +4171,11 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
 end:
+  if (ddl_start_info_set)
+    {
+      tdes_reset_query_start_info ();
+    }
+
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);
   pt_end_rand_execution (parser, outer_rand_execution);
@@ -4480,6 +4499,32 @@ do_check_subquery_cache (PARSER_CONTEXT * parser, PT_NODE * statement)
 int
 do_prepare_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
+  int err, abort_err;
+  unsigned int abort_count = tran_get_client_abort_count ();
+
+  err = do_prepare_statement_internal (parser, statement);
+
+  /* the optimizer takes a failure to read a histogram as no histogram: it may have hidden that the transaction was
+   * aborted during the prepare, by going on or by failing with another error (it asserts on the class it could not
+   * read). Every caller learns of it here, a retry after the XASL left the cache included (CBRD-28653) */
+  abort_err = tran_check_client_abort_since (abort_count);
+  if (abort_err != NO_ERROR)
+    {
+      return abort_err;
+    }
+
+  return err;
+}
+
+/*
+ * do_prepare_statement_internal() - Prepare a given statement for execution
+ *   return: Error code
+ *   parser(in): Parser context
+ *   statement(in): Parse tree of a statement
+ */
+static int
+do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
   int err = NO_ERROR;
 
   init_compile_context (parser);
@@ -4521,7 +4566,7 @@ do_prepare_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 err_exit:
   return ((err == ER_FAILED && (err = er_errid ()) == NO_ERROR) ? ER_GENERIC_ERROR : err);
-}				/* do_prepare_statement() */
+}				/* do_prepare_statement_internal() */
 
 /*
  * do_execute_statement() - Execute a prepared statement
@@ -4540,6 +4585,7 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int err = NO_ERROR;
   bool need_stmt_based_repl = false;
+  bool ddl_start_info_set = false;
   int suppress_repl_error;
   LC_FETCH_VERSION_TYPE read_fetch_instance_version;
 
@@ -4582,6 +4628,9 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  err = NO_ERROR;
 	  goto end;
 	}
+
+      tdes_set_query_start_info (statement->sql_user_text);
+      ddl_start_info_set = true;
     }
 
   /* for the subset of nodes which represent top level statements, process them; for any other node, return an error */
@@ -4931,8 +4980,6 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     }
 
-  tdes_reset_query_start_info (statement);
-
   /* enable data replication log */
   if (need_stmt_based_repl)
     {
@@ -4965,6 +5012,10 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
 end:
+  if (ddl_start_info_set)
+    {
+      tdes_reset_query_start_info ();
+    }
 
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);
@@ -10109,7 +10160,15 @@ statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE 
 static void
 init_compile_context (PARSER_CONTEXT * parser)
 {
+  /* the plan text buffer is parser memory, freed only with the parser: hand it to this compilation instead of
+   * leaving it behind, or every recompilation with the same parser (a BIND_SENSITIVE replan, a plan variant)
+   * would add one */
+  char *sql_plan_buf = parser->context.sql_plan_buf;
+  int sql_plan_alloc_size = parser->context.sql_plan_alloc_size;
+
   memset (&parser->context, 0x00, sizeof (COMPILE_CONTEXT));
+  parser->context.sql_plan_buf = sql_plan_buf;
+  parser->context.sql_plan_alloc_size = sql_plan_alloc_size;
   parser->context.is_xasl_pinned_reference = (bool) parser->flag.is_xasl_pinned_reference;
   parser->context.recompile_xasl_pinned = (bool) parser->flag.recompile_xasl_pinned;
 }
@@ -13240,7 +13299,9 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (list_id)
     {
       count = list_id->tuple_cnt;
-      if (count > 0 && (statement->info.insert.odku_assignments != NULL || statement->info.insert.do_replace))
+      /* A remote target has no local class, and none of its rows is cached here. */
+      if (count > 0 && (statement->info.insert.odku_assignments != NULL || statement->info.insert.do_replace)
+	  && statement->info.insert.spec->info.spec.flat_entity_list != NULL)
 	{
 	  MOP class_obj = statement->info.insert.spec->info.spec.flat_entity_list->info.name.db_object;
 
@@ -17022,6 +17083,15 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   /* move blocks context added into parser's own list to avoid leaking them. */
   parser->string_blocks = context.string_blocks;
+  /* and keep what context made for later compilations with parser: the histogram copies, and a plan text buffer the
+   * subquery made larger -- while parser's own compilation has not started its plan text, which may sit in the old
+   * buffer */
+  parser->histogram_copies = context.histogram_copies;
+  if (parser->context.sql_plan_text == NULL)
+    {
+      parser->context.sql_plan_buf = context.context.sql_plan_buf;
+      parser->context.sql_plan_alloc_size = context.context.sql_plan_alloc_size;
+    }
 
   /* restore the flag */
   stmt->info.query.is_subquery = save_flag;
@@ -17694,9 +17764,18 @@ do_reserve_classinfo (PARSER_CONTEXT * parser, PT_NODE * statement, RESERVED_CLA
 	  class_obj = db_find_class (classname);
 	  if (class_obj == NULL)
 	    {
+	      error = er_errid ();
+	      if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
+		  || error == ER_INTERRUPTED)
+		{
+		  /* the lookup failed; it does not tell the class is missing */
+		  goto error_exit;
+		}
+
 	      if (statement->info.drop.if_exists)
 		{
 		  er_clear ();
+		  error = NO_ERROR;
 		  continue;
 		}
 
@@ -19233,6 +19312,129 @@ exit:
 }
 
 /*
+ * merge_at_server () - Build the plan of a MERGE into a remote table and run it once, without
+ *   the XASL cache.
+ *   return: the number of affected rows, or an error code
+ *   parser(in): Parser context
+ *   statement(in): Parse tree of a MERGE statement into a remote table
+ *   parser_error_reported(out): true when the error is a parser error this function reported
+ *
+ * Note: a MERGE into a remote table always runs at the server, where its plan does the work on
+ *   the remote. It has no local class for the client side MERGE to work on. do_prepare_merge ()
+ *   caches the plan. This function runs it when the plan is not cached, as when the XASL cache is
+ *   off or the statement cannot be prepared (a long string literal). update_at_server () does the
+ *   same for an UPDATE.
+ */
+static int
+merge_at_server (PARSER_CONTEXT * parser, PT_NODE * statement, bool * parser_error_reported)
+{
+  int error = NO_ERROR;
+  INT64 count = 0;
+  int au_save;
+  XASL_NODE *xasl;
+  PT_NODE *non_nulls_upd = NULL, *non_nulls_ins = NULL;
+  QUERY_ID query_id_self = parser->query_id;
+  QFILE_LIST_ID *list_id = NULL;
+  QUERY_FLAG query_flag = DEFAULT_EXEC_MODE;
+  XASL_STREAM stream;
+  bool save_skip_auto_parameterize, save_generating_merge_xasl;
+
+  assert (parser->query_id == NULL_QUERY_ID);
+
+  *parser_error_reported = false;
+  init_xasl_stream (&stream);
+
+  /* mark the beginning of another level of xasl packing */
+  pt_enter_packing_buf ();
+
+  /* the flags do_prepare_merge () plans the MERGE with, so the plan is the same as a cached one */
+  save_skip_auto_parameterize = parser->flag.is_skip_auto_parameterize;
+  save_generating_merge_xasl = parser->flag.is_generating_merge_xasl;
+  parser->flag.is_skip_auto_parameterize = 1;
+  parser->flag.is_generating_merge_xasl = 1;
+  xasl = pt_to_merge_xasl (parser, statement, &non_nulls_upd, &non_nulls_ins, NULL);
+  parser->flag.is_skip_auto_parameterize = save_skip_auto_parameterize;
+  parser->flag.is_generating_merge_xasl = save_generating_merge_xasl;
+  if (xasl != NULL)
+    {
+      error = xts_map_xasl_to_stream (xasl, &stream);
+      if (error != NO_ERROR)
+	{
+	  PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	}
+
+      /* clear constant values, as do_prepare_merge () does */
+      if (xasl->proc.merge.update_xasl)
+	{
+	  int i;
+	  UPDATE_PROC_NODE *update = &xasl->proc.merge.update_xasl->proc.update;
+
+	  for (i = update->num_assigns - 1; i >= 0; i--)
+	    {
+	      if (update->assigns[i].constant)
+		{
+		  pr_clear_value (update->assigns[i].constant);
+		}
+	    }
+	}
+    }
+  else
+    {
+      /* a remote MERGE's plan reports most of its failures to the parser only */
+      error = er_errid ();
+      if (error == NO_ERROR && pt_has_error (parser))
+	{
+	  pt_report_to_ersys_with_statement (parser, PT_SEMANTIC, statement);
+	  error = er_errid ();
+	  *parser_error_reported = true;
+	}
+      ASSERT_ERROR_AND_SET (error);
+    }
+
+  if (error == NO_ERROR)
+    {
+      if (parser->flag.is_auto_commit)
+	{
+	  query_flag |= TRAN_AUTO_COMMIT;
+	}
+
+      AU_SAVE_AND_ENABLE (au_save);	/* this insures authorization checking for method */
+      error =
+	prepare_and_execute_query (stream.buffer, stream.buffer_size, &parser->query_id,
+				   parser->host_var_count + parser->auto_param_count, parser->host_variables,
+				   &list_id, query_flag);
+      AU_RESTORE (au_save);
+    }
+
+  /* free 'stream' that is allocated inside of xts_map_xasl_to_stream() */
+  if (stream.buffer)
+    {
+      free_and_init (stream.buffer);
+    }
+
+  if (list_id)
+    {
+      count = list_id->tuple_cnt;
+      cursor_free_self_list_id (list_id);
+    }
+  pt_end_query (parser, query_id_self);
+
+  /* mark the end of another level of xasl packing */
+  pt_exit_packing_buf ();
+
+  if (non_nulls_upd)
+    {
+      parser_free_tree (parser, non_nulls_upd);
+    }
+  if (non_nulls_ins)
+    {
+      parser_free_tree (parser, non_nulls_ins);
+    }
+
+  return (error < NO_ERROR) ? error : count;
+}
+
+/*
  * do_merge () - MERGE statement
  *   return:
  *   parser(in):
@@ -19263,6 +19465,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   int au_save = 0;
   int outer_au_save = 0;
   bool insert_only = false;
+  bool parser_error_reported = false;
   PT_NODE *copy_assigns, *save_assigns;
   sp_frame_guard merge_frame (statement->flag.has_sp_call, parser, statement);
 
@@ -19294,6 +19497,20 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   spec = statement->info.merge.into;
+  if (spec->info.spec.remote_server_name)
+    {
+      /* There is no local class to merge into. The remote MERGE runs at the server, as with a
+       * cached plan. A parser error it reports is in the parser already. Recording it below would
+       * show it twice. */
+      result = merge_at_server (parser, statement, &parser_error_reported);
+      if (result < NO_ERROR)
+	{
+	  err = result;
+	  result = 0;
+	}
+      goto exit;
+    }
+
   flat = spec->info.spec.flat_entity_list;
   if (flat == NULL)
     {
@@ -19620,7 +19837,7 @@ exit:
       parser_free_tree (parser, ins_select_stmt);
     }
 
-  if ((err < NO_ERROR) && er_errid () != NO_ERROR)
+  if ((err < NO_ERROR) && er_errid () != NO_ERROR && !parser_error_reported)
     {
       pt_record_error (parser, parser->statement_number, statement->line_number, statement->column_number, er_msg (),
 		       NULL);
@@ -21717,17 +21934,16 @@ append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST 
  * drop_labels_in_class () - drop the label of every attribute of a class for a DROP ... IN TABLE or IN SCHEMA
  *   return: error code
  *   parser(in): where the nodes of dropped_columns are allocated
- *   class_mop(in): the class
  *   class_(in): the class structure
  *   dropped_columns(in/out): with HA, the PT_DOT_ (table.column) of each attribute whose label is dropped is added
  */
 static int
-drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns)
+drop_labels_in_class (PARSER_CONTEXT * parser, SM_CLASS * class_, PT_NODE ** dropped_columns)
 {
   DB_NAMELIST *dropped = NULL;
   int error;
 
-  error = sensitivity_label_drop_all (class_mop, class_, HA_DISABLED ()? NULL : &dropped);
+  error = sensitivity_label_drop_all (class_, HA_DISABLED ()? NULL : &dropped);
   if (error == NO_ERROR)
     {
       error = append_dropped_columns (parser, class_, dropped, dropped_columns);
@@ -21766,7 +21982,7 @@ do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABE
 	  return error;
 	}
 
-      error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+      error = drop_labels_in_class (parser, class_, &info->dropped_columns);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -21863,7 +22079,7 @@ do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LAB
 	      continue;
 	    }
 
-	  error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+	  error = drop_labels_in_class (parser, class_, &info->dropped_columns);
 	  if (error != NO_ERROR)
 	    {
 	      goto end;
