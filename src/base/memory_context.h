@@ -145,7 +145,8 @@ struct memctx
   MEMCTX_CALLBACK *callbacks;	/* called before a reset or a delete releases the memory, the latest first */
   MEMCTX_THREAD *ts;		/* the owning thread's state: its block cache */
   size_t mem_allocated;		/* bytes of the blocks the context holds (block granular) */
-  uint64_t serial;		/* unique over the server's life: tells a stale context pointer from a live one */
+  uint64_t serial;		/* unique among the contexts of the owning thread: with the context's address, tells a
+				 * stale pointer to it from a live one */
   int mmon_stat;		/* SERVER_MODE memory monitor stat of the context's name, -1 for none */
 };
 
@@ -158,6 +159,7 @@ struct memctx_thread
   size_t cached_bytes;		/* bytes of the runs in cache[] */
   size_t mem_allocated;		/* bytes of the blocks this thread's contexts hold */
   int live_contexts;		/* contexts created and not deleted yet (leak check) */
+  uint64_t serial_counter;	/* the last serial given to a context of this thread */
 };
 
 #if defined (SERVER_MODE) || defined (SA_MODE)

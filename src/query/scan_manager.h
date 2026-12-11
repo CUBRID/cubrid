@@ -727,11 +727,13 @@ struct scan_id_struct
 
   /* The memory contexts of a heap or index scan's data filter (scan_memctx_start ()): a scan context under the
    * execution context of the running qexec_execute_query (), and a row context under it, which eval_data_filter ()
-   * rewinds before each row and makes current while it evaluates.  They belong to the execution whose context
-   * serial is memctx_serial: a pointer left from an earlier execution is stale (that execution's delete took them)
-   * and is never followed.  NULL when the scan has none. */
+   * rewinds before each row and makes current while it evaluates.  They belong to the execution context memctx_query
+   * of serial memctx_serial: a pointer left from an earlier execution, or made on another thread, is stale (its
+   * execution's delete took or takes them) and is never followed.  memctx_query is compared, never followed.  NULL
+   * when the scan has none. */
   MEMCTX *memctx_scan;
   MEMCTX *memctx_row;
+  MEMCTX *memctx_query;
   uint64_t memctx_serial;
   int memctx_row_state;		/* this open: 0 not decided, 1 the data filter may use a row context, 2 it may not */
 };				/* Scan Identifier */

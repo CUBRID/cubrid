@@ -687,11 +687,13 @@ scan_memctx_data_filter (SCAN_ID * scan_id)
     }
 }
 
-/* whether the scan's contexts were made for the execution now running on the thread of ts */
+/* whether the scan's contexts were made for the execution now running on the thread of ts: the execution context is
+ * the same live one (a context's address and its per-thread serial; two threads' execution contexts never share an
+ * address while both live) */
 static bool
 scan_memctx_is_current (const SCAN_ID * scan_id, const MEMCTX_THREAD * ts)
 {
-  return ts->query != NULL && ts->query->serial == scan_id->memctx_serial;
+  return ts->query != NULL && ts->query == scan_id->memctx_query && ts->query->serial == scan_id->memctx_serial;
 }
 
 /*
@@ -754,6 +756,7 @@ scan_memctx_start (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       scan_id->memctx_scan = NULL;
       return;
     }
+  scan_id->memctx_query = ts->query;
   scan_id->memctx_serial = ts->query->serial;
   data_filter->row_ctx = scan_id->memctx_row;
 }
@@ -2854,6 +2857,7 @@ scan_init_scan_id (SCAN_ID * scan_id, bool mvcc_select_lock_needed, SCAN_OPERATI
   /* contexts come with scan_start_scan (); a pointer from an earlier open is not followed (scan_memctx_start ()) */
   scan_id->memctx_scan = NULL;
   scan_id->memctx_row = NULL;
+  scan_id->memctx_query = NULL;
   scan_id->memctx_serial = 0;
   scan_id->memctx_row_state = 0;
 }

@@ -127,7 +127,6 @@ static pthread_mutex_t memctx_Backend_lock = PTHREAD_MUTEX_INITIALIZER;
 static MEMCTX_BACKEND memctx_Backend;
 static MEMCTX_COUNTER memctx_Server_in_use;	/* bytes of the blocks contexts hold */
 static MEMCTX_COUNTER memctx_Server_cached;	/* bytes of the runs thread caches hold */
-static MEMCTX_COUNTER memctx_Serial;
 
 static int memctx_ensure_backend (void);
 static void memctx_read_config (bool * enable, size_t * reserve_size, size_t * thread_cache_size);
@@ -769,7 +768,8 @@ memctx_setup (MEMCTX * ctx, MEMCTX * parent, const char *name, int kind, MEMCTX_
   ctx->reset_slow = (kind == MEMCTX_GENERAL);
   ctx->name = name;
   ctx->ts = ts;
-  ctx->serial = (uint64_t) ATOMIC_INC_64 (&memctx_Serial.value, 1);
+  /* per thread, not a server-wide atomic every query and scan would contend on (COH-01) */
+  ctx->serial = ++ts->serial_counter;
   ctx->mmon_stat = memctx_mmon_stat_of (name);
   if (parent != NULL)
     {
