@@ -1090,7 +1090,7 @@ namespace cubconn
       UNIT_TEST_STEP ("adopt.auto.no_reset");
       const bool watched = current_group->watch_requested.load ()
 			   && current_binding->state.load () == execution_state::idle;
-      UNIT_TEST_STEP ("adopt.auto.watch_read");
+      UNIT_TEST_STEP (watched ? "adopt.auto.watched" : "adopt.auto.unwatched");
       if (watched && current_group->watch_requested.exchange (false))
 	{
 	  send_idle_hint (*current_group);
@@ -2553,6 +2553,37 @@ channel_done:
     bridge_adoption_last_end (void)
     {
       return bridge_last_end_channel;
+    }
+
+    /* a unit test reads the AUTO state of the session whose driver has a port: 0 busy, 1 idle, 2 yielded, 3 closing;
+     * -1 when no registered session has it */
+    int
+    bridge_adoption_auto_state (int client_port)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return -1;
+	}
+      std::lock_guard<std::mutex> guard (m->registry_mutex);
+      for (const auto &pair : m->registry)
+	{
+	  if (pair.second.client_port == client_port)
+	    {
+	      switch (pair.second.binding->state.load ())
+		{
+		case execution_state::idle:
+		  return 1;
+		case execution_state::yielded:
+		  return 2;
+		case execution_state::closing:
+		  return 3;
+		default:
+		  return 0;
+		}
+	    }
+	}
+      return -1;
     }
 
     /* a unit test reads whether stop () has begun */

@@ -2079,6 +2079,29 @@ bridge_brd_state (const char *db_name, int *slots, std::uint64_t *published_gen,
   return true;
 }
 
+/* cubrid broker reset as the server of a database gets it: a RESET on its channel */
+void
+bridge_brd_reset_broker (void)
+{
+  brd::manager *m = brd::brd_Manager;
+  if (m == NULL)
+    {
+      return;
+    }
+  std::vector<std::shared_ptr<brd::channel>> targets;
+  {
+    std::lock_guard<std::mutex> guard (m->channels_mutex);
+    for (const auto &pair : m->channels)
+      {
+	targets.push_back (pair.second);
+      }
+  }
+  for (const auto &ch : targets)
+    {
+      (void) brd::channel_send (*ch, adopt::msg_op::RESET, NULL, 0);
+    }
+}
+
 /* whether the next dispatch dials every listening server first (a started broker's re-sync) */
 void
 bridge_brd_resync_pending (bool pending)

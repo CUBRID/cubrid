@@ -356,6 +356,7 @@ namespace cubconn
     /* the tokens of the registry's sessions */
     bool bridge_adoption_registry (std::vector<std::uint32_t> *tokens);
     bool bridge_adoption_stopping (void);
+    int bridge_adoption_auto_state (int client_port);
     std::uint64_t bridge_adoption_last_end (void);
 #endif
     /* read cas_access_control_file again (cas_server_acl_reload) */

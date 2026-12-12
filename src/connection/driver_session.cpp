@@ -502,6 +502,7 @@ namespace cubconn
 	{
 	  /* the SIGUSR1 (re)arming of the CAS loop is retired: cancel arrives
 	   * as a tran interrupt via the control channel (#117 D4) */
+	  UNIT_TEST_STEP ("drv.sess.top");
 	  if (wake_fd >= 0 && as_info->con_status == CON_STATUS_OUT_TRAN && as_info->num_holdable_results == 0
 	      && as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !is_xa_prepared ()
 	      && !csc_has_method_callback_state () && !stream_from_is_open () && !stream_from_holds_download ()
@@ -786,7 +787,8 @@ namespace cubconn
 	      err = session_claim_kept_context (entry_p, session_id, info.session_id,
 						info.session_id + SERVER_SESSION_KEY_SIZE + sizeof (SESSION_ID),
 						&kept);
-	      UNIT_TEST_STEP ("drv.sess.claimed");
+	      UNIT_TEST_STEP (err == NO_ERROR ? "drv.sess.claimed"
+			      : err == ER_SES_SESSION_EXPIRED ? "drv.sess.claim_gone" : "drv.sess.claim_refused");
 	      if (err == NO_ERROR)
 		{
 		  /* this thread goes on in the context the session kept, once its previous connection left it */
@@ -996,7 +998,7 @@ retire:
 	    }
 	  db_set_keep_session (yielded || login_refused);
 	  (void) ux_end_session ();
-	  UNIT_TEST_STEP ("drv.sess.ended");
+	  UNIT_TEST_STEP (yielded || login_refused ? "drv.sess.kept" : "drv.sess.ended");
 	  if (!yielded && !login_refused)
 	    {
 	      /* the server session, and with it any stream session it held, is gone */
@@ -1007,6 +1009,7 @@ retire:
 	{
 	  /* the login on the claimed session failed: it stays as its client left it */
 	  session_rekeep_client_context (entry_p);
+	  UNIT_TEST_STEP ("drv.sess.kept");
 	}
       if (is_utility)
 	{
