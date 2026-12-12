@@ -2536,7 +2536,10 @@ obt_apply_assignments (OBJ_TEMPLATE * template_ptr, int check_uniques, int level
 
 	      /* in some cases, the object has been decached in before trigger. we need fetch it again. */
 	      /* a cleaned row is fetched again too, to mark it dirty before it changes */
-	      if (error == NO_ERROR && (object->decached || (cleaned && !WS_IS_DELETED (object))))
+	      /* a trigger that flushed and decached the row, then read it again, leaves decached reset by ws_mop ()
+	       * but mobj freed: the memory pointer of the object tells it */
+	      if (error == NO_ERROR
+		  && (object->decached || object->object != mobj || (cleaned && !WS_IS_DELETED (object))))
 		{
 		  error = au_fetch_instance_force (object, &mobj, AU_FETCH_UPDATE, LC_FETCH_MVCC_VERSION);
 		  object->pruning_type = template_ptr->pruning_type;
