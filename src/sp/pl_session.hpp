@@ -256,6 +256,9 @@ namespace cubpl
 
   /* global interface */
   session *get_session ();
+
+  /* a px worker gives back the helper connection it took for the stored procedures it called, at the end of its task */
+  void release_worker_channel (cubthread::entry *thread_p);
 } // cubmethod
 
 // alias declaration for legacy C files

@@ -89,9 +89,9 @@ namespace cubpl
        * and code that runs after the SP returns must reach the same verdict as code that ran
        * before it. */
       bool m_is_px_worker;
-      /* The helper connection of the session that a stack of a px worker sends its callbacks through, taken at the
-       * first callback and kept for as long as the stack lives; nullptr for none. A procedure that sends no callback
-       * takes none. */
+      /* The helper connection of the session that a stack of a px worker sends its callbacks through, from its first
+       * callback on; nullptr for none. It is the one of the worker (claim_channel ()), which keeps it over the
+       * procedures it calls. A procedure that sends no callback uses none. */
       callback_channel *m_channel;
       /* the execution rights to change to when the channel is taken (defer_exec_rights ()); nullptr for none */
       const char *m_deferred_auth;
@@ -101,7 +101,6 @@ namespace cubpl
       bool claim_channel ();
       int send_through_channel (const cubmem::extensible_block &mem);
       int send_through_channel (const xs_callback_func &func, const cubmem::extensible_block &mem);
-      void release_channel ();
 #endif
 
       int interrupt_handler ();

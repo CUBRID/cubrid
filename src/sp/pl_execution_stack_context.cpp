@@ -76,19 +76,36 @@ namespace cubpl
     return true;
   }
 
-  /* a stack of a px worker takes a helper connection of the session at its first callback, and changes the execution
-   * rights there. Out of session::m_mutex_stack: it may wait for the stack that has the channel, which takes that
+  /* The helper connection a px worker has taken, and the session it is of. The worker takes one at the first
+   * callback of a stored procedure it calls and keeps it over its later calls, to the end of its task
+   * (release_worker_channel ()): the scan set one aside for each of its workers
+   * (session::reserve_callback_channels ()). */
+  struct worker_channel
+  {
+    session *sess;
+    callback_channel *channel;
+  };
+  static thread_local worker_channel tl_worker_channel = { nullptr, nullptr };
+
+  /* a stack of a px worker takes the helper connection of its worker at its first callback, and changes the execution
+   * rights there. Out of session::m_mutex_stack: the worker may wait for a channel, and what has one takes that
    * mutex.
    *   return: false if the session has no channel or the thread is interrupted */
   bool
   execution_stack::claim_channel ()
   {
     assert (m_is_px_worker && m_channel == nullptr);
-    m_channel = m_session->claim_callback_channel (m_thread_p);
-    if (m_channel == nullptr)
+    if (tl_worker_channel.channel == nullptr)
       {
-	return false;
+	callback_channel *channel = m_session->claim_callback_channel (m_thread_p);
+	if (channel == nullptr)
+	  {
+	    return false;
+	  }
+	tl_worker_channel = { m_session, channel };
       }
+    assert (tl_worker_channel.sess == m_session);
+    m_channel = tl_worker_channel.channel;
 
     if (m_deferred_auth != nullptr)
       {
@@ -111,27 +128,40 @@ namespace cubpl
     return xs_channel_send_and_receive (m_thread_p, m_channel->conn, m_channel->rid, func, mem);
   }
 
+#endif
+
+  /*
+   * release_worker_channel () - a px worker gives back the helper connection it has taken, if any, at the end of its
+   *   task
+   */
   void
-  execution_stack::release_channel ()
+  release_worker_channel (cubthread::entry *thread_p)
   {
+#if defined (SERVER_MODE)
+    if (tl_worker_channel.channel == nullptr)
+      {
+	return;
+      }
+
     auto ignore_reply = [] (cubmem::block &)
     {
       return NO_ERROR;
     };
 
     /* The helper may still be handling the callbacks that wait for no reply, and what they make it request runs in
-     * the transaction of this stack. Its answer to this one tells that it has sent all of those requests; the
-     * session waits for them to end before the connection leaves the transaction. The error of the procedure, if
-     * any, is kept. */
+     * the transaction of the worker. Its answer to this one tells that it has sent all of those requests; the
+     * session waits for them to end before the connection leaves the transaction. The error of the worker, if any,
+     * is kept. */
     er_stack_push ();
-    set_cs_command (METHOD_REQUEST_SYNC);
-    (void) send_through_channel (ignore_reply, pack_data (m_client_header));
+    cubmethod::header header (tl_worker_channel.sess->get_id (), METHOD_REQUEST_SYNC);
+    (void) xs_channel_send_and_receive (thread_p, tl_worker_channel.channel->conn, tl_worker_channel.channel->rid,
+					ignore_reply, pack_data (header));
     er_stack_pop ();
 
-    m_session->release_callback_channel (m_channel);
-    m_channel = nullptr;
-  }
+    tl_worker_channel.sess->release_callback_channel (tl_worker_channel.channel);
+    tl_worker_channel = { nullptr, nullptr };
 #endif
+  }
 
   int
   execution_stack::reject_client_callback (bool reply_to_java)
@@ -163,13 +193,6 @@ namespace cubpl
      * (fetch.c), its constructor opens the stack and this destructor closes it in the same
      * scope, so the stack cannot outlive the frame or cross a thread. */
     assert (!is_px_worker_stack () || m_thread_p == thread_get_thread_entry_info ());
-
-#if defined (SERVER_MODE)
-    if (m_channel != nullptr)
-      {
-	release_channel ();
-      }
-#endif
 
     // use local variable
     session *sess = get_session ();
