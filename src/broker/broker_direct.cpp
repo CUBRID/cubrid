@@ -1256,6 +1256,7 @@ namespace brd
 	    }
 	}
     }
+    UNIT_TEST_STEP ("conf.ctl.start");
 
     adopt::session_config config;
     adopt::session_log_body log_body;
@@ -1279,6 +1280,7 @@ namespace brd
       {
 	config_snapshot (m, config);
       }
+    UNIT_TEST_STEP ("conf.ctl.snap");
     for (const auto &ch : targets)
       {
 	if (op == BRD_CONTROL_RESET)
@@ -1295,9 +1297,11 @@ namespace brd
 	    || (adopt::msg_op) header.op != adopt::msg_op::SESSION_CONFIG_REPLY || header.length != sizeof (reply))
 	  {
 	    incomplete = true;
+	    UNIT_TEST_STEP ("conf.ctl.replied");
 	    continue;
 	  }
 	affected += reply.affected;
+	UNIT_TEST_STEP ("conf.ctl.replied");
       }
     return incomplete ? -1 : affected;
   }
@@ -2168,6 +2172,34 @@ bridge_brd_restart (void)
 			   old->job_queue, old->job_queue_size, old->job_queue_mutex, old->job_queue_cond);
   brd::bridge_restarting = false;
   return rc == 0;
+}
+
+/* a request of broker_changer as the broker's control thread serves it (BRD_CONTROL_CONFIG, or BRD_CONTROL_SESSION_LOG
+ * for the session of log number log_index): the sessions reached, -1 when a server did not answer */
+int
+bridge_brd_control (unsigned int op, int log_index, int sql_log_mode)
+{
+  BRD_CONTROL_SESSION_LOG_BODY body;
+  std::memset (&body, 0, sizeof (body));
+  body.log_index = log_index;
+  body.sql_log_mode = sql_log_mode;
+  return brd::brd_Manager != NULL ? brd::control_broadcast (*brd::brd_Manager, op, &body) : -1;
+}
+
+/* the broker's last seq, its sql_log_seq and the SQL_LOG change count its last snapshot saw, under config_mutex */
+bool
+bridge_brd_conf (std::uint64_t *seq, std::uint64_t *sql_log_seq, std::uint32_t *seen)
+{
+  brd::manager *m = brd::brd_Manager;
+  if (m == NULL)
+    {
+      return false;
+    }
+  std::lock_guard<std::mutex> guard (m->config_mutex);
+  *seq = m->config_seq;
+  *sql_log_seq = m->sql_log_seq;
+  *seen = (std::uint32_t) m->sql_log_seen;
+  return true;
 }
 
 /* cubrid broker status of a DIRECT_HANDOFF broker as its control thread does it: false when a server did not answer */

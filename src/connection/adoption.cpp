@@ -898,6 +898,7 @@ namespace cubconn
 	{
 	  return false;
 	}
+      UNIT_TEST_STEP ("conf.take.cleared");
       std::lock_guard<std::mutex> guard (current_session->control_mutex);
       config = current_session->config;
       own = current_session->log_own;
@@ -961,12 +962,34 @@ namespace cubconn
     }
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
-    /* a path test's order of the status scan (a token's rank, smaller first), the row the scan copied last (its
-     * token and the copy; an empty row for a binding with no row) and the rows of a status page (0: the protocol's) */
+    /* a path test's order of a walk of the registry (a token's rank, smaller first), the row the status scan copied
+     * last (its token and the copy; an empty row for a binding with no row) and the rows of a status page (0: the
+     * protocol's) */
     static int (*bridge_scan_rank) (std::uint32_t token) = nullptr;
     static std::uint32_t bridge_scan_copied_token = 0;
     static session_stat_row bridge_scan_copied;
     static std::size_t bridge_status_page = 0;
+    static std::uint32_t bridge_conf_token = 0;	/* the session a SESSION_CONFIG or SESSION_LOG came to last */
+    static std::int32_t bridge_conf_affected = 0;	/* the sessions the last reply counted */
+
+    /* the registry's entries in the order a path test names: the hash table's order, which the models leave open */
+    static std::vector<std::pair<const std::uint32_t, session_entry> *>
+    bridge_registry_walk (manager *m)
+    {
+      std::vector<std::pair<const std::uint32_t, session_entry> *> order;
+      for (auto &pair : m->registry)
+	{
+	  order.push_back (&pair);
+	}
+      if (bridge_scan_rank)
+	{
+	  std::stable_sort (order.begin (), order.end (), [] (const auto *a, const auto *b)
+	  {
+	    return bridge_scan_rank (a->first) < bridge_scan_rank (b->first);
+	  });
+	}
+      return order;
+    }
 #endif
 
     std::size_t
@@ -982,20 +1005,7 @@ namespace cubconn
       std::lock_guard<std::mutex> guard (m->registry_mutex);
       UNIT_TEST_STEP ("status.scan.begun");
 #if defined (CUBRID_UNIT_TEST_ENABLED)
-      /* the order of the scan is the hash table's, which the model leaves open: a path test names it */
-      std::vector<std::pair<const std::uint32_t, session_entry> *> order;
-      for (auto &pair : m->registry)
-	{
-	  order.push_back (&pair);
-	}
-      if (bridge_scan_rank)
-	{
-	  std::stable_sort (order.begin (), order.end (), [] (const auto *a, const auto *b)
-	  {
-	    return bridge_scan_rank (a->first) < bridge_scan_rank (b->first);
-	  });
-	}
-      for (auto *entry : order)
+      for (auto *entry : bridge_registry_walk (m))
 	{
 	  const auto &pair = *entry;
 #else
@@ -1032,12 +1042,20 @@ namespace cubconn
 	  return false;
 	}
       std::lock_guard<std::mutex> guard (m->registry_mutex);
+      UNIT_TEST_STEP ("skill.locked");
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      for (auto *entry : bridge_registry_walk (m))
+	{
+	  const auto &pair = *entry;
+#else
       for (const auto &pair : m->registry)
 	{
+#endif
 	  /* the pin holds the session's cleanup back: the descriptor is still the session's connection */
 	  binding_pin pin (pair.second.binding);
 	  if (pin.tran_index == tran_index && pin.client_fd >= 0)
 	    {
+	      UNIT_TEST_STEP ("skill.pinned");
 	      /* the read side only: a statement the kill interrupted still sends its error to the driver */
 	      shutdown (pin.client_fd, SHUT_RD);
 	      return true;
@@ -1830,6 +1848,7 @@ namespace cubconn
     handle_session_config (manager &m, channel &ch, const session_config &config)
     {
       session_change_reply reply = { 0 };
+      UNIT_TEST_STEP ("conf.handle.asked");
       try
 	{
 	  std::lock_guard<std::mutex> guard (m.registry_mutex);
@@ -1838,23 +1857,40 @@ namespace cubconn
 	    {
 	      latest = config;
 	    }
+	  UNIT_TEST_STEP ("conf.handle.begun");
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+	  for (auto *entry : bridge_registry_walk (&m))
+	    {
+	      const auto &pair = *entry;
+#else
 	  for (const auto &pair : m.registry)
 	    {
+#endif
 	      session_binding &binding = *pair.second.binding;
 	      if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) != 0)
 		{
 		  continue;
 		}
 	      reply.affected++;
+	      bool newer;	/* the session has this conf or a later one when it is not newer */
 	      {
 		std::lock_guard<std::mutex> control_guard (binding.control_mutex);
-		if (config.seq <= binding.config.seq)
+		newer = config.seq > binding.config.seq;
+		if (newer)
 		  {
-		    continue;	/* the session has this conf or a later one */
+		    binding.config = config;
 		  }
-		binding.config = config;
 	      }
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+	      bridge_conf_token = pair.first;
+#endif
+	      UNIT_TEST_STEP ("conf.write");
+	      if (!newer)
+		{
+		  continue;
+		}
 	      binding.config_changed.store (true);
+	      UNIT_TEST_STEP ("conf.flag");
 	    }
 	}
       catch (const std::bad_alloc &)
@@ -1862,6 +1898,10 @@ namespace cubconn
 	  return;		/* no reply: the broker reports the change as not delivered */
 	}
       (void) send_message (ch, msg_op::SESSION_CONFIG_REPLY, &reply, sizeof (reply));
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      bridge_conf_affected = reply.affected;
+#endif
+      UNIT_TEST_STEP ("conf.handle.end");
     }
 
     /* SESSION_STATUS: 'cubrid broker status' asks for the rows of the broker's sessions, a page at a time. Each
@@ -1920,11 +1960,19 @@ namespace cubconn
     handle_session_log (manager &m, channel &ch, const session_log_body &body)
     {
       session_change_reply reply = { 0 };
+      UNIT_TEST_STEP ("conf.handle.asked");
       if (body.log_index > 0)
 	{
 	  std::lock_guard<std::mutex> guard (m.registry_mutex);
+	  UNIT_TEST_STEP ("conf.handle.begun");
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+	  for (auto *entry : bridge_registry_walk (&m))
+	    {
+	      const auto &pair = *entry;
+#else
 	  for (const auto &pair : m.registry)
 	    {
+#endif
 	      session_binding &binding = *pair.second.binding;
 	      if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) != 0)
 		{
@@ -1937,6 +1985,7 @@ namespace cubconn
 		    continue;
 		  }
 	      }
+	      bool newer;	/* the session has this one or a later one when it is not newer */
 	      {
 		std::lock_guard<std::mutex> control_guard (binding.control_mutex);
 		/* the row is published after the login, and the index stays the session's until it ends */
@@ -1945,17 +1994,30 @@ namespace cubconn
 		    continue;
 		  }
 		reply.affected++;
-		if (body.seq <= binding.log_own.seq)
+		newer = body.seq > binding.log_own.seq;
+		if (newer)
 		  {
-		    continue;	/* the session has this one or a later one */
+		    binding.log_own.seq = body.seq;
+		    binding.log_own.sql_log_mode = body.sql_log_mode;
 		  }
-		binding.log_own.seq = body.seq;
-		binding.log_own.sql_log_mode = body.sql_log_mode;
 	      }
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+	      bridge_conf_token = pair.first;
+#endif
+	      UNIT_TEST_STEP ("conf.write");
+	      if (!newer)
+		{
+		  continue;
+		}
 	      binding.config_changed.store (true);
+	      UNIT_TEST_STEP ("conf.flag");
 	    }
 	}
       (void) send_message (ch, msg_op::SESSION_CONFIG_REPLY, &reply, sizeof (reply));
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      bridge_conf_affected = reply.affected;
+#endif
+      UNIT_TEST_STEP ("conf.handle.end");
     }
 
     static void
@@ -2747,6 +2809,35 @@ channel_done:
       std::lock_guard<std::mutex> control_guard (current_session->control_mutex);
       *row = current_session->stats;
       return current_session->stats_published;
+    }
+
+    /* the session a SESSION_CONFIG or SESSION_LOG handler came to last */
+    std::uint32_t
+    bridge_adoption_conf_session (void)
+    {
+      return bridge_conf_token;
+    }
+
+    /* the affected count of the last SESSION_CONFIG_REPLY */
+    std::int32_t
+    bridge_adoption_conf_affected (void)
+    {
+      return bridge_conf_affected;
+    }
+
+    /* the calling session thread's binding: its conf, its own SQL_LOG mode and its flag (false: no session) */
+    bool
+    bridge_adoption_current_config (session_config *config, session_log_own *own, bool *changed)
+    {
+      if (current_session == nullptr)
+	{
+	  return false;
+	}
+      std::lock_guard<std::mutex> control_guard (current_session->control_mutex);
+      *config = current_session->config;
+      *own = current_session->log_own;
+      *changed = current_session->config_changed.load ();
+      return true;
     }
 #endif /* CUBRID_UNIT_TEST_ENABLED */
   }				/* namespace adoption */

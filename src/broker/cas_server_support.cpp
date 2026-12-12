@@ -248,8 +248,20 @@ cas_server_session_config_take (void)
   if (cubconn::adoption::registry_take_config (config, cas_Log_own))
     {
       cas_server_session_config_apply (&config, false);
+      UNIT_TEST_STEP ("conf.take.applied");
     }
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* the calling session thread's copies of its conf and its own SQL_LOG mode, and the mode it writes */
+int
+bridge_cas_session_conf (cubconn::adoption::session_config *config, cubconn::adoption::session_log_own *own)
+{
+  *config = cas_session_cfg;
+  *own = cas_Log_own;
+  return cas_As_slot.cur_sql_log_mode;
+}
+#endif
 
 /* the session read its db_info: SQL_LOG_USER is decided from here on, and the crash handler names the user */
 void
@@ -893,7 +905,8 @@ cas_server_acl_reload (void)
 {
   cas_acl_table table;
   bool ok = false;
-  std::lock_guard<std::mutex> load_guard (cas_Acl_load_mutex);
+  std::unique_lock<std::mutex> load_guard (cas_Acl_load_mutex);
+  UNIT_TEST_STEP ("acl.load.locked");
 
   try
     {
@@ -902,19 +915,57 @@ cas_server_acl_reload (void)
   catch (const std::bad_alloc &)
     {
     }
+  UNIT_TEST_STEP ("acl.load.parsed");
 
-  std::lock_guard<std::mutex> guard (cas_Acl_mutex);
-  if (ok)
-    {
-      cas_Acl_table.swap (table);
-    }
-  else
-    {
-      cas_Acl_table.clear ();
-    }
-  cas_Acl_load_failed = !ok;
-  cas_Acl_loaded = true;
+  {
+    std::lock_guard<std::mutex> guard (cas_Acl_mutex);
+    if (ok)
+      {
+	cas_Acl_table.swap (table);
+      }
+    else
+      {
+	cas_Acl_table.clear ();
+      }
+    cas_Acl_load_failed = !ok;
+    cas_Acl_loaded = true;
+  }
+  load_guard.unlock ();
+  UNIT_TEST_STEP ("acl.load.swapped");
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* what the last check of the calling thread read: the first rule's user of its section ("": no rule) and the mark */
+static thread_local std::string bridge_acl_check_user;
+static thread_local bool bridge_acl_check_failed = false;
+
+static void
+bridge_acl_checked (const cas_acl_table &table, const std::string &section, bool failed)
+{
+  auto it = table.find (section);
+  bridge_acl_check_user = it != table.end () && !it->second.empty () ? it->second.front ().dbuser : "";
+  bridge_acl_check_failed = failed;
+}
+
+/* a unit test reads what its thread's last check read, and the table in place (under cas_Acl_mutex); a user goes
+ * into the caller's buffer (a std::string of the test binary is not this library's) */
+void
+bridge_acl_last_check (char *user, std::size_t size, bool *failed)
+{
+  snprintf (user, size, "%s", bridge_acl_check_user.c_str ());
+  *failed = bridge_acl_check_failed;
+}
+
+void
+bridge_acl_in_place (const char *broker, char *user, std::size_t size, bool *failed, bool *loaded)
+{
+  std::lock_guard<std::mutex> guard (cas_Acl_mutex);
+  auto it = cas_Acl_table.find (cas_acl_lower (broker));
+  snprintf (user, size, "%s", it != cas_Acl_table.end () && !it->second.empty () ? it->second.front ().dbuser.c_str () : "");
+  *failed = cas_Acl_load_failed;
+  *loaded = cas_Acl_loaded;
+}
+#endif
 
 /* 0: allowed, -1: rejected.  address is the client's 4 bytes in network order */
 int
@@ -944,6 +995,9 @@ cas_server_acl_check (const char *broker, const char *dbname, const char *dbuser
       cas_server_acl_reload ();
       guard.lock ();
     }
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  bridge_acl_checked (cas_Acl_table, section, cas_Acl_load_failed);
+#endif
   if (cas_Acl_load_failed)
     {
       return -1;

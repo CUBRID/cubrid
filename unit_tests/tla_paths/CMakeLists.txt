@@ -652,3 +652,40 @@ target_compile_definitions(test_crash_sql_paths PRIVATE ${COMMON_DEFS} SERVER_MO
 target_include_directories(test_crash_sql_paths PRIVATE ${TEST_INCLUDES})
 
 tla_path_items(test_crash_sql_paths CBRD-27430-I9 CrashSql)
+
+# CBRD-27430-I9, LogUnit: which sessions of a broker write the SQL log. The server is booted in-process (SERVER_MODE) on
+# a database of the test's own; the broker's side runs in this binary too.
+add_executable(test_log_unit_paths test_log_unit_paths.cpp ${TLA_PATHS_BROKER_SOURCES})
+target_link_libraries(test_log_unit_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_log_unit_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_log_unit_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_log_unit_paths CBRD-27430-I9 LogUnit)
+
+add_test(NAME tla_logunit_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/lupdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" lupdb)
+set_tests_properties(tla_logunit_setup_db PROPERTIES FIXTURES_SETUP LOG_UNIT_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-I9")
+add_test(NAME tla_logunit_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/lupdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" lupdb)
+set_tests_properties(tla_logunit_cleanup_db PROPERTIES FIXTURES_CLEANUP LOG_UNIT_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-I9")
+get_property(logunit_tests DIRECTORY PROPERTY TESTS)
+foreach(logunit_test IN LISTS logunit_tests)
+  if(logunit_test MATCHES "^tla_LogUnit")
+    set_property(TEST ${logunit_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/lupdb" "LOG_UNIT_PATHS_DB=lupdb")
+    set_tests_properties(${logunit_test} PROPERTIES FIXTURES_REQUIRED LOG_UNIT_PATHS_DB RESOURCE_LOCK LOG_UNIT_PATHS_DB_BOOT)
+  endif()
+endforeach()
+
+# CBRD-27430-B2, AclTable (docs/tla/CBRD-27430-B2 in the tooling repository): the access control table of the driver
+# sessions, its loads and its checks, in this process with no server (the table is a global of libcubrid)
+add_executable(test_acl_table_paths test_acl_table_paths.cpp)
+target_link_libraries(test_acl_table_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_acl_table_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_acl_table_paths PRIVATE ${TEST_INCLUDES})
+
+tla_path_items(test_acl_table_paths CBRD-27430-B2 AclTable)
