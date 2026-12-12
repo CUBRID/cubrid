@@ -28,6 +28,7 @@
 #include "px_worker_manager_global.hpp"
 
 #include "lock_manager.h"
+#include "log_impl.h"
 #include "memory_alloc.h"
 #include "pl_session.hpp"
 #include "thread_manager.hpp"
@@ -94,6 +95,15 @@ namespace parallel_query
     return manager;
   }
 
+  void worker_manager::hold_callback_channels (cubpl::session *session, int count)
+  {
+    assert (m_reserved_channels == 0 && count > 0);
+    m_channel_session = session;
+    m_reserved_channels = count;
+    /* by the reserver: it holds the execution token of the transaction */
+    LOG_FIND_TDES (m_tran_index)->helper_sections++;
+  }
+
   void worker_manager::release_workers ()
   {
     if (m_reserved_workers == 0)
@@ -106,6 +116,7 @@ namespace parallel_query
       {
 	m_channel_session->unreserve_callback_channels (m_reserved_channels);
 	m_reserved_channels = 0;
+	LOG_FIND_TDES (m_tran_index)->helper_sections--;
       }
     lock_group_section_end (m_tran_index);
 

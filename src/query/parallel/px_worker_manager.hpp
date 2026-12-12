@@ -57,11 +57,7 @@ namespace parallel_query
       }
       /* the helper connections set aside for the workers (cubpl::session::reserve_callback_channels ()) are
        * given back with them */
-      void hold_callback_channels (cubpl::session *session, int count)
-      {
-	m_channel_session = session;
-	m_reserved_channels = count;
-      }
+      void hold_callback_channels (cubpl::session *session, int count);
 
     private:
       std::atomic<int> m_active_tasks;

@@ -313,6 +313,7 @@ namespace cubthread
 
       int net_request_index;	/* request index of net server functions */
       tx_exec_token *exec_token;	/* the execution token this request took (logtb_exec_begin ()) */
+      tx_exec_token *exec_helper_token;	/* the helper token it took as well, under a section with helper connections */
 
       struct vacuum_worker *vacuum_worker;	/* Vacuum worker info */
 
