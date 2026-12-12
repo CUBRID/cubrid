@@ -45,6 +45,11 @@
 #include <thread>
 #include <vector>
 
+#include <cstdio>
+#include <cstdlib>
+#include <sys/wait.h>
+#include <unistd.h>
+
 namespace model_path
 {
   struct step
@@ -486,6 +491,33 @@ namespace model_path
       std::atomic<bool> m_done { false };
       std::thread m_thread;
   };
+
+  // An item that runs into its ctest TIMEOUT is killed with no trace of where it stood: a process still running after
+  // MODEL_PATH_STACKS_AFTER seconds (45, under the items' TIMEOUT of 60) prints the stacks of all its threads (gdb).
+  inline const bool stacks_on_hang = []
+  {
+    std::thread ([]
+    {
+      const char *after = getenv ("MODEL_PATH_STACKS_AFTER");
+      std::this_thread::sleep_for (std::chrono::seconds (after != NULL ? atoi (after) : 45));
+      char pid[16];
+      snprintf (pid, sizeof (pid), "%d", (int) getpid ());
+      fprintf (stderr, "model_path: process %s still runs, the stacks of its threads:\n", pid);
+      fflush (NULL);
+      const pid_t child = fork ();
+      if (child == 0)
+	{
+	  execlp ("gdb", "gdb", "-p", pid, "-batch", "-nx", "-ex", "set pagination off", "-ex", "thread apply all bt 30",
+		  (char *) NULL);
+	  _exit (127);
+	}
+      if (child > 0)
+	{
+	  (void) waitpid (child, NULL, 0);
+	}
+    }).detach ();
+    return true;
+  } ();
 }
 
 #endif /* _MODEL_PATH_HPP_ */
