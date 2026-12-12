@@ -5,7 +5,7 @@ violation Invariant NoUseAfterFree is violated.
 const J = 2 MaxSlots = 1 NT = 1 MaxConn = 3 MaxCrash = 0 MaxRestart = 1 MaxTimeout = 1 MaxCancel = 1 HasStop = TRUE Mutant = "stop_goes_on"
 step 1 Init -
   b2s=::
-  bCh={'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -22,16 +22,16 @@ step 1 Init -
   jobs=queued:queued
   latest=0
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=0
   restarts=0
   s2b=::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -42,7 +42,7 @@ step 1 Init -
   wrongCancel=FALSE
 step 2 DStart - 1
   b2s=::
-  bCh={'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -59,16 +59,16 @@ step 2 DStart - 1
   jobs=inflight:queued
   latest=0
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=0
   restarts=0
   s2b=::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -78,8 +78,8 @@ step 2 DStart - 1
   uaf=FALSE
   wrongCancel=FALSE
 step 3 DGetCh - 1
-  b2s={'s': 0, 'op': 'HELLO', 'tok': 0, 'toks': {'{}': []}}::
-  bCh={'inc': 1, 'st': 'dial', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  b2s={'op': 'HELLO', 'tok': 0, 's': 0, 'toks': {'{}': []}}::
+  bCh={'st': 'dial', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -96,16 +96,16 @@ step 3 DGetCh - 1
   jobs=inflight:queued
   latest=0
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=0
   restarts=0
   s2b=::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 1, 'st': 'pend', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'pend', 'inc': 1, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -115,8 +115,8 @@ step 3 DGetCh - 1
   uaf=FALSE
   wrongCancel=FALSE
 step 4 SAccept - 1
-  b2s={'s': 0, 'op': 'HELLO', 'tok': 0, 'toks': {'{}': []}}::
-  bCh={'inc': 1, 'st': 'dial', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  b2s={'op': 'HELLO', 'tok': 0, 's': 0, 'toks': {'{}': []}}::
+  bCh={'st': 'dial', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -133,16 +133,16 @@ step 4 SAccept - 1
   jobs=inflight:queued
   latest=0
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=0
   restarts=0
   s2b=::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -153,7 +153,7 @@ step 4 SAccept - 1
   wrongCancel=FALSE
 step 5 SRecv - 1
   b2s=::
-  bCh={'inc': 1, 'st': 'dial', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'dial', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -170,16 +170,16 @@ step 5 SRecv - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=0
   restarts=0
-  s2b={'s': 0, 'op': 'HELLO_ACK', 'tok': 0, 'toks': {'{}': []}}::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  s2b={'op': 'HELLO_ACK', 'tok': 0, 's': 0, 'toks': {'{}': []}}::
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -190,7 +190,7 @@ step 5 SRecv - 1
   wrongCancel=FALSE
 step 6 RRecv - 1
   b2s=::
-  bCh={'inc': 1, 'st': 'dial', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'dial', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -207,16 +207,16 @@ step 6 RRecv - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'HELLO_ACK', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'HELLO_ACK', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=0
   restarts=0
   s2b=::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -226,8 +226,8 @@ step 6 RRecv - 1
   uaf=FALSE
   wrongCancel=FALSE
 step 7 DHello - 1
-  b2s={'s': 0, 'op': 'RESYNC', 'tok': 0, 'toks': {'{}': []}}::
-  bCh={'inc': 1, 'st': 'dial', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  b2s={'op': 'RESYNC', 'tok': 0, 's': 0, 'toks': {'{}': []}}::
+  bCh={'st': 'dial', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -244,16 +244,16 @@ step 7 DHello - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=0
   restarts=0
   s2b=::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -264,7 +264,7 @@ step 7 DHello - 1
   wrongCancel=FALSE
 step 8 SRecv - 1
   b2s=::
-  bCh={'inc': 1, 'st': 'dial', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'dial', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -281,16 +281,16 @@ step 8 SRecv - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=0
   restarts=0
   s2b=::
-  sCh={'hpc': 'r_send', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'r_send', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -301,7 +301,7 @@ step 8 SRecv - 1
   wrongCancel=FALSE
 step 9 SResync - 1
   b2s=::
-  bCh={'inc': 1, 'st': 'dial', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'dial', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -318,16 +318,16 @@ step 9 SResync - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=0
   restarts=0
-  s2b={'s': 0, 'op': 'RESYNC_REPLY', 'tok': 0, 'toks': {'{}': []}}::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  s2b={'op': 'RESYNC_REPLY', 'tok': 0, 's': 0, 'toks': {'{}': []}}::
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -338,7 +338,7 @@ step 9 SResync - 1
   wrongCancel=FALSE
 step 10 RRecv - 1
   b2s=::
-  bCh={'inc': 1, 'st': 'dial', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'dial', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -355,16 +355,16 @@ step 10 RRecv - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'RESYNC_REPLY', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'RESYNC_REPLY', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=0
   restarts=0
   s2b=::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -375,7 +375,7 @@ step 10 RRecv - 1
   wrongCancel=FALSE
 step 11 DResync - 1
   b2s=::
-  bCh={'inc': 1, 'st': 'pub', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'pub', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -392,16 +392,16 @@ step 11 DResync - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=1
   restarts=0
   s2b=::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -412,7 +412,7 @@ step 11 DResync - 1
   wrongCancel=FALSE
 step 12 DAdmit -
   b2s=::
-  bCh={'inc': 1, 'st': 'pub', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'pub', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -429,16 +429,16 @@ step 12 DAdmit -
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=1
   restarts=0
   s2b=::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -448,8 +448,8 @@ step 12 DAdmit -
   uaf=FALSE
   wrongCancel=FALSE
 step 13 DSend - 1
-  b2s={'s': 1, 'op': 'HANDOFF', 'tok': 0, 'toks': {'{}': []}}::
-  bCh={'inc': 1, 'st': 'pub', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  b2s={'op': 'HANDOFF', 'tok': 0, 's': 1, 'toks': {'{}': []}}::
+  bCh={'st': 'pub', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -466,16 +466,16 @@ step 13 DSend - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=1
   restarts=0
   s2b=::
-  sCh={'hpc': 'idle', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -486,7 +486,7 @@ step 13 DSend - 1
   wrongCancel=FALSE
 step 14 SRecv - 1
   b2s=::
-  bCh={'inc': 1, 'st': 'pub', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'pub', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -503,16 +503,16 @@ step 14 SRecv - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=1
   restarts=0
   s2b=::
-  sCh={'hpc': 'h_check', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'h_check', 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -523,7 +523,7 @@ step 14 SRecv - 1
   wrongCancel=FALSE
 step 15 SHCheck - 1
   b2s=::
-  bCh={'inc': 1, 'st': 'pub', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'pub', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -540,16 +540,16 @@ step 15 SHCheck - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
   overCap=FALSE
   published=1
   restarts=0
   s2b=::
-  sCh={'hpc': 'h_reg', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'h_reg', 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -560,7 +560,7 @@ step 15 SHCheck - 1
   wrongCancel=FALSE
 step 16 SHReg - 1
   b2s=::
-  bCh={'inc': 1, 'st': 'pub', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'pub', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -577,16 +577,16 @@ step 16 SHReg - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=2
   overCap=FALSE
   published=1
   restarts=0
   s2b=::
-  sCh={'hpc': 'h_ack', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'h_ack', 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 1, 'inc': 1, 'st': 'reg', 'logged': False, 'tok': 1, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 1, 'st': 'reg', 'inc': 1, 'conn': 1, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=no
   stopping=FALSE
@@ -597,7 +597,7 @@ step 16 SHReg - 1
   wrongCancel=FALSE
 step 17 StopBegin -
   b2s=::
-  bCh={'inc': 1, 'st': 'pub', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'pub', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -614,16 +614,16 @@ step 17 StopBegin -
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=2
   overCap=FALSE
   published=1
   restarts=0
   s2b=::
-  sCh={'hpc': 'h_ack', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': False, 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': False, 'hpc': 'h_ack', 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 1, 'inc': 1, 'st': 'reg', 'logged': False, 'tok': 1, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 1, 'st': 'reg', 'inc': 1, 'conn': 1, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=shut_ch
   stopping=TRUE
@@ -634,7 +634,7 @@ step 17 StopBegin -
   wrongCancel=FALSE
 step 18 StopShutCh - 1
   b2s=::
-  bCh={'inc': 1, 'st': 'pub', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'pub', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -651,16 +651,16 @@ step 18 StopShutCh - 1
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=2
   overCap=FALSE
   published=1
   restarts=0
   s2b=::
-  sCh={'hpc': 'h_ack', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': True, 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': True, 'hpc': 'h_ack', 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 1, 'inc': 1, 'st': 'reg', 'logged': False, 'tok': 1, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 1, 'st': 'reg', 'inc': 1, 'conn': 1, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=shut_sess
   stopping=TRUE
@@ -671,7 +671,7 @@ step 18 StopShutCh - 1
   wrongCancel=FALSE
 step 19 StopShutSess -
   b2s=::
-  bCh={'inc': 1, 'st': 'pub', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'pub', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -688,16 +688,16 @@ step 19 StopShutSess -
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=2
   overCap=FALSE
   published=1
   restarts=0
   s2b=::
-  sCh={'hpc': 'h_ack', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': True, 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': True, 'hpc': 'h_ack', 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=TRUE
-  sess={'acked': False, 'conn': 1, 'inc': 1, 'st': 'reg', 'logged': False, 'tok': 1, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 1, 'st': 'reg', 'inc': 1, 'conn': 1, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=drain
   stopping=TRUE
@@ -708,7 +708,7 @@ step 19 StopShutSess -
   wrongCancel=FALSE
 step 20 StopExit -
   b2s=::
-  bCh={'inc': 1, 'st': 'pub', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}:{'inc': 0, 'st': 'none', 'shut': False}
+  bCh={'st': 'pub', 'inc': 1, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
   bInc=1
   badFd=FALSE
   cancels=0
@@ -725,16 +725,16 @@ step 20 StopExit -
   jobs=inflight:queued
   latest=1
   mFreed=FALSE
-  mailbox={'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}:{'s': 0, 'op': 'none', 'tok': 0, 'toks': {'{}': []}}
+  mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=2
   overCap=FALSE
   published=1
   restarts=0
   s2b=::
-  sCh={'hpc': 'h_ack', 'cs': 0, 'inc': 1, 'st': 'open', 'inMap': True, 'rdShut': True, 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}:{'hpc': 'idle', 'cs': 0, 'inc': 0, 'st': 'none', 'inMap': False, 'rdShut': False, 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'snap': {'{}': []}}
+  sCh={'st': 'open', 'inc': 1, 'inMap': True, 'rdShut': True, 'hpc': 'h_ack', 'hs': 1, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}:{'st': 'none', 'inc': 0, 'inMap': False, 'rdShut': False, 'hpc': 'idle', 'hs': 0, 'ctok': 0, 'ctgt': 0, 'ctran': 0, 'cs': 0, 'snap': {'{}': []}}
   sInc=1
   sUp=FALSE
-  sess={'acked': False, 'conn': 1, 'inc': 1, 'st': 'reg', 'logged': False, 'tok': 1, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}:{'acked': False, 'conn': 0, 'inc': 0, 'st': 'none', 'logged': False, 'tok': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False}
+  sess={'tok': 1, 'st': 'reg', 'inc': 1, 'conn': 1, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}:{'tok': 0, 'st': 'none', 'inc': 0, 'conn': 0, 'tran': 0, 'pins': 0, 'closing': False, 'fch': 0, 'fdClosed': False, 'logged': False, 'acked': False}
   slots=0
   stopPc=done
   stopping=TRUE

@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index e29f1615de..218e13480a 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1420,7 +1420,7 @@ namespace cubconn
+       ack.token = token;
+       ack.client_ip = params.client_ip;
+       ack.client_port = params.client_port;
+-      if (send_message (ch, msg_op::HANDOFF_ACK, &ack, sizeof (ack)) == NO_ERROR)
++      (void) send_message (ch, msg_op::HANDOFF_ACK, &ack, sizeof (ack));
+ 	{
+ 	  UNIT_TEST_STEP ("adopt.handoff.acked");
+ 	  session_start_release (start, &params);
