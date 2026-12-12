@@ -216,7 +216,9 @@ namespace
 	    }) : sched ().advance (who);
 	    if (half)
 	      {
-		return at_site (who, "acl.check.half", got, why);	// the mutant's second step
+		// the mutant read the mark into a local: the code shows it with the table it reads at its second step
+		m_sfail[c] = st.state.at ("sfail").find ("TRUE") != std::string::npos;
+		return at_site (who, "acl.check.half", got, why);
 	      }
 	    if (!at_site (who, model_path::scheduler::IDLE, got, why))
 	      {

@@ -603,34 +603,6 @@ namespace
 	return at_site (sn, "drv.sess.top", site, why);
       }
 
-      // the sessions the message of step i names, by what the code has: a conf names every live session of the
-      // broker, a change for one session the session whose row has the log number
-      std::set<int> named_by (std::size_t i)
-      {
-	std::set<int> out;
-	const std::map<std::string, std::string> &st = m_path.steps[i].state;
-	const std::string rm = st.at ("rm");
-	const bool conf = rm.find ("'t': 'C'") != std::string::npos;
-	static const std::regex id ("'id': ([0-9]+)");
-	std::smatch mid;
-	const int log_index = std::regex_search (rm, mid, id) ? std::atoi (mid[1].str ().c_str ()) : 0;
-	for (int k = 1; k <= m_ns; k++)
-	  {
-	    if (m_s[k].token == 0 || m_s[k].done)
-	      {
-		continue;
-	      }
-	    adopt::session_stat_row row;
-	    bool published = false;
-	    (void) sched ().inject ("s" + std::to_string (k), [&row, &published] { published = adopt::bridge_adoption_current_row (&row); });
-	    if (conf || (published && row.log_index == log_index))
-	      {
-		out.insert (k);
-	      }
-	  }
-	return out;
-      }
-
       bool take (std::size_t i, std::string &why)
       {
 	const model_path::step &st = m_path.steps[i];
@@ -731,7 +703,6 @@ namespace
 		return false;
 	      }
 	    m_handler = reader;
-	    m_named = named_by (i);
 	    name_walk_order (i);
 	    return at_site (reader, "conf.handle.begun", sched ().advance (reader), why);
 	  }
@@ -742,7 +713,8 @@ namespace
 		return false;
 	      }
 	    m_at = adopt::bridge_adoption_conf_session ();
-	    m_flagged = false;
+	    m_flagged = m_flag_first;	// the mutant flag_before_write set the flag before this write
+	    m_flag_first = false;
 	    if (m_at != m_s[k].token)
 	      {
 		why = " the handler came to another session than s" + std::to_string (k);
@@ -765,6 +737,7 @@ namespace
 	if (a == "HFlag" || a == "HFlagFirst")
 	  {
 	    m_flagged = true;
+	    m_flag_first = a == "HFlagFirst";
 	    return at_site (m_handler, "conf.flag", sched ().advance (m_handler), why);
 	  }
 	if (a == "HEnd")
@@ -787,7 +760,6 @@ namespace
 	    // the thread goes back to its channel: it reads the next frame or the channel's end
 	    (void) sched ().advance (m_handler, std::chrono::milliseconds (100));
 	    m_handler.clear ();
-	    m_named.clear ();
 	    m_at = 0;
 	    return true;
 	  }
@@ -994,14 +966,17 @@ namespace
 	    std::string w = "none";
 	    if (!m_handler.empty () && m_s[k].token != 0)
 	      {
-		const bool named = m_named.count (k) != 0;
+		// a session the handler has not come to yet: the code has not decided whether the message names it (the
+		// handler's next steps, HWrite at conf.write for that session or HEnd at its end, show it), so its place
+		// is the model's; the session it came to last was named (conf.write is reached for a named session only)
 		const int my_rank = g_walk_rank.count (m_s[k].token) != 0 ? g_walk_rank[m_s[k].token] : 1 << 20;
 		const int at_rank = m_at != 0 && g_walk_rank.count (m_at) != 0 ? g_walk_rank[m_at] : -1;
-		if (named && my_rank > at_rank)
+		const std::string model_w = at (want, "wph", k);
+		if (my_rank > at_rank && (model_w == "todo" || model_w == "pre"))
 		  {
-		    w = "todo";
+		    w = model_w;
 		  }
-		else if (named && my_rank == at_rank && m_newer && !m_flagged)
+		else if (my_rank == at_rank && m_newer && !m_flagged)
 		  {
 		    w = "flag";
 		  }
@@ -1040,7 +1015,7 @@ namespace
       std::uint32_t m_at = 0;	// the session it came to last
       bool m_flagged = false;
       bool m_newer = false;	// the handler wrote the session it came to last
-      std::set<int> m_named;	// the sessions the message being handled names
+      bool m_flag_first = false;	// the flag was set before the write (the mutant flag_before_write)
       int m_result = 0;
       bool m_answered = false;
       bool m_expire = false;

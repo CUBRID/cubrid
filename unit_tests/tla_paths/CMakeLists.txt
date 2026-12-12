@@ -689,3 +689,12 @@ target_compile_definitions(test_acl_table_paths PRIVATE ${COMMON_DEFS} SERVER_MO
 target_include_directories(test_acl_table_paths PRIVATE ${TEST_INCLUDES})
 
 tla_path_items(test_acl_table_paths CBRD-27430-B2 AclTable)
+
+# CBRD-27430-B2, LogLease: the index of a session's SQL log files. Each server process of the model is a child process
+# of the test with its session threads; no server is booted
+add_executable(test_log_lease_paths test_log_lease_paths.cpp)
+target_link_libraries(test_log_lease_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_log_lease_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_log_lease_paths PRIVATE ${TEST_INCLUDES})
+
+tla_path_items(test_log_lease_paths CBRD-27430-B2 LogLease)

@@ -77,6 +77,9 @@ static T_SHM_APPL_SERVER cas_Shm_stub;
 volatile sig_atomic_t cas_shutdown_signo = 0;
 static thread_local T_APPL_SERVER_INFO cas_As_slot;
 static thread_local int cas_Log_lease_fd = -1;
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+static thread_local int bridge_lease_next = 0;	/* the index (from 1) the session tries next */
+#endif
 /* which sessions write the SQL log: the session's user (empty until its db_info is read), its client address,
  * and the SQL_LOG mode broker_changer gave this session alone (seq 0: none) */
 static thread_local char cas_Log_user[SRV_CON_DBUSER_SIZE + 1];
@@ -349,6 +352,10 @@ cas_server_session_log_begin (void)
     {
       return -1;
     }
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  bridge_lease_next = 1;
+#endif
+  UNIT_TEST_STEP ("lease.begun");
 
   for (int index = 0; index < INT_MAX; index++)
     {
@@ -373,10 +380,18 @@ cas_server_session_log_begin (void)
 	{
 	  cas_Log_lease_fd = fd;
 	  shm_as_index = index;
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+	  bridge_lease_next = index + 1;
+#endif
+	  UNIT_TEST_STEP ("lease.tried");
 	  return 0;
 	}
       const int lock_errno = errno;
       close (fd);
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      bridge_lease_next = index + 2;
+#endif
+      UNIT_TEST_STEP ("lease.tried");
       if (lock_errno != EWOULDBLOCK)
 	{
 	  return -1;
@@ -384,6 +399,17 @@ cas_server_session_log_begin (void)
     }
   return -1;
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test reads the calling session thread's lease: held or not, its index (shm_as_index) and the next try */
+bool
+bridge_lease_state (int *index, int *next)
+{
+  *index = shm_as_index;
+  *next = bridge_lease_next;
+  return cas_Log_lease_fd >= 0;
+}
+#endif
 
 /* the session closed its logs: its index is free for the next session of the broker */
 void
