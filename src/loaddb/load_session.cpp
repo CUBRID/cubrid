@@ -580,14 +580,17 @@ namespace cubload
   session::load_batch (cubthread::entry &thread_ref, const batch *batch, bool use_temp_batch, bool &is_batch_accepted,
 		       load_status &status)
   {
+    /* the batch is owned by the task made of it; free it when no task is made */
     if (is_failed ())
       {
+	delete batch;
 	return ER_FAILED;
       }
 
     if (batch != NULL && batch->get_content ().empty ())
       {
 	assert (false);
+	delete batch;
 	return ER_FAILED;
       }
 
@@ -600,9 +603,15 @@ namespace cubload
     else
       {
 	assert (m_temp_task == NULL && batch != NULL);
-	update_atomic_value_with_max (m_max_batch_id, batch->get_id ());
-
 	task = new load_task (*batch, *this, *thread_ref.conn_entry);
+	if (task == NULL)
+	  {
+	    /* before the max batch id is raised, which the session waits to be done */
+	    delete batch;
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (load_task));
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
+	update_atomic_value_with_max (m_max_batch_id, batch->get_id ());
       }
 
     std::unique_lock<std::mutex> ulock (m_mutex);

@@ -549,10 +549,6 @@ net_server_init (void)
   req_p->processing_function = sthread_dump_cs_stat;
 
   /* query processing */
-  req_p = &net_Requests[NET_SERVER_QPROC_GET_SYS_TIMESTAMP];
-  req_p->action_attribute = IN_TRANSACTION;
-  req_p->processing_function = sqp_get_sys_timestamp;
-
   req_p = &net_Requests[NET_SERVER_QPROC_GET_CURRENT_VALUE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sserial_get_current_value;
@@ -944,10 +940,13 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
       goto end;
     }
 
-  if (request <= NET_SERVER_REQUEST_START || request >= NET_SERVER_REQUEST_END)
+  if (request <= NET_SERVER_REQUEST_START || request >= NET_SERVER_REQUEST_END
+      || net_Requests[request].processing_function == NULL)
     {
-      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_NET_UNKNOWN_SERVER_REQ, 0);
+      /* nothing will reply to the request or read the data the client may send with it */
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_NET_UNKNOWN_SERVER_REQ, 1, request);
       return_error_to_client (thread_p, rid);
+      css_send_abort_to_client (conn, rid);
       goto end;
     }
 
