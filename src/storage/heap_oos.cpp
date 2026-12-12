@@ -37,9 +37,13 @@
 #include "object_representation.h"
 #include "oos_file.hpp"
 #include "oos_log.hpp"
+#include "oos_small_vector.hpp"
 #include "oos_util.hpp"
 #include "porting.h"
 #include "storage_common.h"
+#include "log_manager.h"
+#include "scope_exit.hpp"
+#include "thread_entry.hpp"
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)
 #include <atomic>
@@ -47,6 +51,7 @@
 #include <cassert>
 #include <cstring>
 #include <climits>
+#include <cstdint>
 #include <new>
 #include <vector>
 
@@ -162,16 +167,32 @@ heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid,
  *	 chain.
  */
 static void
-heap_oos_publish_reused_in_order (THREAD_ENTRY *thread_p, const std::vector<bool> &reused)
+heap_oos_publish_reused_in_order (THREAD_ENTRY *thread_p, cubbase::span<const uint8_t> reused)
 {
-  std::vector<cubthread::entry::oos_published_ref> inserted;
+  if (thread_p->oos_oids.empty ())
+    {
+      thread_p->oos_oids.reserve (reused.size ());
+      for (uint8_t is_reused : reused)
+	{
+	  assert (is_reused != 0);
+	  thread_p->oos_oids.push_back ({ oid_Null_oid, NULL_LSA, true });
+	}
+      return;
+    }
+
+  oos_small_vector<cubthread::entry::oos_published_ref, 8> inserted;
   std::size_t next = 0;
 
-  inserted.swap (thread_p->oos_oids);
-  thread_p->oos_oids.reserve (inserted.size () + reused.size ());
-  for (bool is_reused : reused)
+  inserted.reserve (thread_p->oos_oids.size ());
+  for (const auto &entry : thread_p->oos_oids)
     {
-      if (is_reused)
+      inserted.push_back (entry);
+    }
+  thread_p->oos_oids.clear ();
+  thread_p->oos_oids.reserve (inserted.size () + reused.size ());
+  for (uint8_t is_reused : reused)
+    {
+      if (is_reused != 0)
 	{
 	  thread_p->oos_oids.push_back ({ oid_Null_oid, NULL_LSA, true });
 	  continue;
@@ -184,6 +205,41 @@ heap_oos_publish_reused_in_order (THREAD_ENTRY *thread_p, const std::vector<bool
       thread_p->oos_oids.push_back (inserted[next++]);
     }
   assert (next == inserted.size ());
+}
+
+/*
+ * heap_oos_copy_reused_value () - Read the value of a reused stub into a buffer that pending owns (CBRD-28614)
+ *   return: NO_ERROR or error code
+ *   ref(in): the reused stub, which names a chain of the OOS file of the class the stub was copied in
+ *   pending(in/out): owns the buffer and frees it with the record
+ *   copy(out): the value
+ *
+ * Note: The row's previous version keeps the chain alive. The row is locked, and vacuum reclaims the chain only
+ *	 after that version is gone.
+ */
+static int
+heap_oos_copy_reused_value (THREAD_ENTRY *thread_p, const heap_oos_value_ref &ref, heap_pending_record *pending,
+			    oos_buffer &copy)
+{
+  char *data = (char *) malloc (ref.length ());
+  if (data == nullptr)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, ref.length ());
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  int index = -1;
+  int error = ref.read_into (thread_p, oos_buffer (data, ref.length ()));
+  if (error == NO_ERROR)
+    {
+      error = pending->retain (oos_buffer (data, ref.length ()), index);
+    }
+  if (error != NO_ERROR)
+    {
+      free_and_init (data);
+      return error;
+    }
+  copy = oos_buffer (data, ref.length ());
+  return NO_ERROR;
 }
 
 int
@@ -229,15 +285,12 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
     oos_buffer payload;
     oos_chain_ref result;
   };
-  std::vector<pending_value> values;
-  std::vector<oos_insert_request> requests;
-  std::vector<bool> reused;
+  oos_small_vector<pending_value, 8> values;
+  oos_small_vector<oos_insert_request, 8> requests;
+  oos_small_vector<uint8_t, 8> reused;
   int error = NO_ERROR;
   try
     {
-      values.reserve (repr->n_variable);
-      requests.reserve (repr->n_variable);
-      reused.reserve (repr->n_variable);
       for (int i = 0; i < repr->n_attributes; ++i)
 	{
 	  OR_ATTRIBUTE &attr = repr->attributes[i];
@@ -263,24 +316,41 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
 	    {
 	      break;
 	    }
+	  oos_buffer payload;
 	  if (ref.m_kind != heap_oos_value_ref::kind::memory)
 	    {
 	      /* a stub the UPDATE reused names a chain of the OOS file of the class it was copied in */
-	      if (!pending->reuses_stubs_of (*destination))
+	      if (!pending->reuses_stubs ())
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 		  error = ER_GENERIC_ERROR;
 		  break;
 		}
-	      reused.push_back (true);
-	      continue;
+	      if (pending->reuses_stubs_of (*destination))
+		{
+		  reused.push_back (1);
+		  continue;
+		}
+	      /* The row goes to a class other than the one recorded for its stubs: another partition, or any partition
+	       * when ODKU recorded the partitioned table's root. The chain can be in another OOS file, so copy the
+	       * value and write it to the destination's OOS file (CBRD-28614). */
+	      error = heap_oos_copy_reused_value (thread_p, ref, pending, payload);
+	      if (error != NO_ERROR)
+		{
+		  break;
+		}
 	    }
-	  reused.push_back (false);
-	  values.push_back ({ stub, oos_buffer (const_cast<char *> (ref.m_value.memory), ref.length ()), {} });
+	  else
+	    {
+	      payload = oos_buffer (const_cast<char *> (ref.m_value.memory), ref.length ());
+	    }
+	  reused.push_back (0);
+	  values.push_back ({ stub, payload, {} });
 	}
       if (error == NO_ERROR)
 	{
 	  /* Collect every value before borrowing result addresses for the batch. */
+	  requests.reserve (values.size ());
 	  for (auto &value : values)
 	    {
 	      requests.push_back ({ value.payload, &value.result.head_oid, &value.result.identity_stamp });
@@ -303,7 +373,7 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
 	    }
 	  if (values.size () != reused.size ())
 	    {
-	      heap_oos_publish_reused_in_order (thread_p, reused);
+	      heap_oos_publish_reused_in_order (thread_p, reused.cspan ());
 	    }
 	  pending->record ().set_record_length (record->length);
 	}
@@ -338,6 +408,10 @@ struct HEAP_OOS_EXPAND_STATE
   int dst_vot_bytes;
   int fixed_bitmap_bytes;
   std::vector<int> vot_entries;
+  /* Indexed by variable attribute; set only for OOS-marked entries. oos_lengths come from the inline stubs and size
+   * the expanded record before any chunk is read; oos_payloads are filled only once the record is known to fit. */
+  std::vector<oos_chain_ref> oos_refs;
+  std::vector<std::size_t> oos_lengths;
   std::vector<std::vector<char>> oos_payloads;
 };
 
@@ -349,9 +423,8 @@ static std::atomic<int> heap_Oos_test_last_skipped_cleanup_count { 0 };
 #endif
 
 static int heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *old_recdes,
-    const RECDES *new_recdes, const char *op_ctx, OOS_REF_VECTOR &dropped_out);
-static int heap_oos_resolve_vfid (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context, const char *op_ctx,
-				  VFID *oos_vfid_out);
+    const RECDES *new_recdes, const char *op_ctx, OOS_REF_SMALL_VECTOR &dropped_out);
+static void heap_oos_write_record (const struct HEAP_OOS_EXPAND_STATE *state, char *dst);
 
 /*
  * heap_oos_parse_vot () - Walk the source VOT and collect each entry (including flag bits).
@@ -413,15 +486,16 @@ heap_oos_parse_vot (HEAP_OOS_EXPAND_STATE *state)
 }
 
 /*
- * heap_oos_read_values () - Read the OOS value for every OOS-tagged variable index.
- *   return: NO_ERROR or error code
- *   thread_p(in): thread entry
- *   state(in/out): oos_payloads must be resized to n_var (empty vectors)
+ * heap_oos_parse_stubs () - Parse the inline stub of every OOS-marked variable attribute, keeping its chain
+ *   reference and its full value length. Reads no OOS chunk.
+ *   return: NO_ERROR or ER_HEAP_OOS_BAD_INLINE_HEADER
+ *   state(in/out): fills oos_refs and oos_lengths (both resized to n_var)
  */
 static int
-heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
+heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
 {
-  std::vector<oos_read_request> requests;
+  state->oos_refs.resize (state->n_var);
+  state->oos_lengths.assign (state->n_var, 0);
 
   for (int i = 0; i < state->n_var; ++i)
     {
@@ -430,20 +504,44 @@ heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
 	  continue;
 	}
 
-      oos_chain_ref oos_ref;
       DB_BIGINT oos_len;
 
       /* Reuse the single inline-stub parser (same [OID | full_length | identity stamp] layout, the same
        * field-boundary and corruption checks the lazy Resolve path uses). It has already er_set on error. */
       const RECDES rec = { state->src_length, state->src_length, REC_HOME, (char *) state->src };
-      if (heap_oos_parse_inline_ref (&rec, i, &oos_ref, &oos_len) != NO_ERROR)
+      if (heap_oos_parse_inline_ref (&rec, i, &state->oos_refs[i], &oos_len) != NO_ERROR)
 	{
 	  return ER_HEAP_OOS_BAD_INLINE_HEADER;
 	}
 
-      state->oos_payloads[i].resize ((std::size_t) oos_len);
-      oos_read_request request = { oos_ref,
-				   oos_buffer (state->oos_payloads[i].data (), (std::size_t) oos_len)
+      state->oos_lengths[i] = (std::size_t) oos_len;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * heap_oos_read_values () - Read the OOS value of every OOS-marked variable attribute through one oos_read_many.
+ *   return: NO_ERROR or error code
+ *   thread_p(in): thread entry
+ *   state(in/out): oos_refs and oos_lengths filled by heap_oos_parse_stubs; fills oos_payloads
+ */
+static int
+heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
+{
+  std::vector<oos_read_request> requests;
+
+  state->oos_payloads.resize (state->n_var);
+  for (int i = 0; i < state->n_var; ++i)
+    {
+      if (!OR_IS_OOS (state->vot_entries[i]))
+	{
+	  continue;
+	}
+
+      state->oos_payloads[i].resize (state->oos_lengths[i]);
+      oos_read_request request = { state->oos_refs[i],
+				   oos_buffer (state->oos_payloads[i].data (), state->oos_lengths[i])
 				 };
       requests.push_back (request);
     }
@@ -496,7 +594,7 @@ heap_oos_compute_layout (HEAP_OOS_EXPAND_STATE *state)
       if (OR_IS_OOS (state->vot_entries[i]))
 	{
 	  assert_release (src_val_len == OR_OOS_INLINE_SIZE);
-	  new_values_bytes += (int64_t) state->oos_payloads[i].size ();
+	  new_values_bytes += (int64_t) state->oos_lengths[i];
 	}
       else
 	{
@@ -518,6 +616,32 @@ heap_oos_compute_layout (HEAP_OOS_EXPAND_STATE *state)
 }
 
 /*
+ * heap_oos_expansion_doesnt_fit () - Tell whether an expansion of new_length bytes must answer S_DOESNT_FIT: it
+ *   outgrows the caller's COPY area (a PEEK always needs a new area), and no scan cache area may take its place,
+ *   because there is no scan cache or because the caller positioned recdes_p->data itself (keep_recdes_buffer).
+ *   The caller then grows its area to the negated length and retries.
+ *
+ *   heap_record_replace_oos_oids () asks this before any chunk is read, so a retry reads the chain only once.
+ *
+ *   return: true when the expansion does not fit
+ *   context(in): heap get context
+ *   new_length(in): expanded record length
+ */
+static bool
+heap_oos_expansion_doesnt_fit (const HEAP_GET_CONTEXT *context, int new_length)
+{
+  if (context->ispeeking != PEEK && context->recdes_p->area_size >= new_length)
+    {
+      return false;
+    }
+  if (context->scan_cache == NULL)
+    {
+      return true;
+    }
+  return context->ispeeking != PEEK && context->keep_recdes_buffer;
+}
+
+/*
  * heap_oos_build_record () - Assemble the expanded output record from the computed layout.
  *   return: SCAN_CODE
  *   thread_p(in): thread entry
@@ -530,20 +654,12 @@ heap_oos_build_record (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context, const 
   RECDES *rec = context->recdes_p;
   const int dst_offset_size = BIG_VAR_OFFSET_SIZE;
 
-  const bool need_copy_realloc = (rec->area_size < state->new_length);
-  const bool need_realloc = (context->ispeeking == PEEK) || need_copy_realloc;
+  /* heap_record_replace_oos_oids () has already answered S_DOESNT_FIT when no area may take the record. */
+  assert (!heap_oos_expansion_doesnt_fit (context, state->new_length));
+
+  const bool need_realloc = (context->ispeeking == PEEK) || (rec->area_size < state->new_length);
   if (need_realloc)
     {
-      if (context->scan_cache == NULL)
-	{
-	  rec->length = - (state->new_length);
-	  return S_DOESNT_FIT;
-	}
-      if (context->ispeeking != PEEK && need_copy_realloc && context->keep_recdes_buffer)
-	{
-	  rec->length = - (state->new_length);
-	  return S_DOESNT_FIT;
-	}
       context->scan_cache->assign_recdes_to_area (*rec, (size_t) state->new_length);
       if (rec->data == NULL || rec->area_size < state->new_length)
 	{
@@ -553,7 +669,20 @@ heap_oos_build_record (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context, const 
       context->ispeeking = COPY;
     }
 
-  char *dst = rec->data;
+  heap_oos_write_record (state, rec->data);
+
+  rec->length = state->new_length;
+  return S_SUCCESS;
+}
+
+/*
+ * heap_oos_write_record () - Write the expanded record from the computed layout into dst, which holds at least
+ *   state->new_length bytes.
+ */
+static void
+heap_oos_write_record (const HEAP_OOS_EXPAND_STATE *state, char *dst)
+{
+  const int dst_offset_size = BIG_VAR_OFFSET_SIZE;
 
   /* Header: copy verbatim, then clear the OOS flag and reset the offset-size bits. */
   std::memcpy (dst, state->src, state->src_header_size);
@@ -571,7 +700,7 @@ heap_oos_build_record (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context, const 
     {
       OR_PUT_INT (dst_vot + i * dst_offset_size, dst_first_value_rel + cumulative);
       const int val_len = (OR_IS_OOS (state->vot_entries[i])
-			   ? (int) state->oos_payloads[i].size ()
+			   ? (int) state->oos_lengths[i]
 			   : (OR_GET_VAR_OFFSET (state->vot_entries[i + 1]) - OR_GET_VAR_OFFSET (state->vot_entries[i])));
       cumulative += val_len;
     }
@@ -609,9 +738,73 @@ heap_oos_build_record (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context, const 
 	}
     }
   assert (dst_pos == state->new_length);
+}
 
-  rec->length = state->new_length;
-  return S_SUCCESS;
+/*
+ * heap_oos_expand_record_with () - Replace the OOS stubs of a record with values fetch supplies instead of the OOS
+ *   file, producing in dst a record that looks as if OOS had never been used.
+ *   return: NO_ERROR or error code
+ *   src(in): the record; only data/length are read
+ *   fetch(in): called once per OOS stub with its chain reference and full length; fills the value
+ *   dst(out): the expanded record
+ */
+int
+heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_fetch &fetch, std::vector<char> &dst)
+{
+  try
+    {
+      HEAP_OOS_EXPAND_STATE state = { };
+      state.src = src->data;
+      state.src_length = src->length;
+      state.src_offset_size = OR_GET_OFFSET_SIZE (state.src);
+      state.src_header_size = OR_HEADER_SIZE ((char *) state.src);
+
+      if (heap_oos_parse_vot (&state) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+
+      /* the layout and the writer take each value's length from oos_lengths, filled from the stubs */
+      if (heap_oos_parse_stubs (&state) != NO_ERROR)
+	{
+	  return ER_HEAP_OOS_BAD_INLINE_HEADER;
+	}
+
+      state.oos_payloads.resize (state.n_var);
+      for (int i = 0; i < state.n_var; ++i)
+	{
+	  if (!OR_IS_OOS (state.vot_entries[i]))
+	    {
+	      continue;
+	    }
+
+	  int error_code = fetch (state.oos_refs[i], (DB_BIGINT) state.oos_lengths[i], state.oos_payloads[i]);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  if (state.oos_payloads[i].size () != state.oos_lengths[i])
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+	      return ER_HEAP_OOS_CORRUPTED_RECORD;
+	    }
+	}
+
+      if (heap_oos_compute_layout (&state) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+
+      dst.resize ((std::size_t) state.new_length);
+      heap_oos_write_record (&state, dst.data ());
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) src->length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -674,14 +867,25 @@ heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context)
 	  return S_ERROR;
 	}
 
-      state.oos_payloads.resize (state.n_var);
-
-      if (heap_oos_read_values (thread_p, &state) != NO_ERROR)
+      /* The inline stubs carry each value's full length, so size the expanded record before reading any chunk. */
+      if (heap_oos_parse_stubs (&state) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
 
       if (heap_oos_compute_layout (&state) != NO_ERROR)
+	{
+	  return S_ERROR;
+	}
+
+      /* A caller that gets S_DOESNT_FIT grows its area and retries; reading the chunks now would read them twice. */
+      if (heap_oos_expansion_doesnt_fit (context, state.new_length))
+	{
+	  rec->length = - (state.new_length);
+	  return S_DOESNT_FIT;
+	}
+
+      if (heap_oos_read_values (thread_p, &state) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
@@ -974,10 +1178,10 @@ heap_oos_test_disarm_fail_before_vfid_lookup ()
  */
 static int
 heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *old_recdes, const RECDES *new_recdes,
-			       const char *op_ctx, OOS_REF_VECTOR &dropped_out)
+			       const char *op_ctx, OOS_REF_SMALL_VECTOR &dropped_out)
 {
-  OOS_REF_VECTOR old_oos_refs;
-  OOS_REF_VECTOR new_oos_refs;
+  OOS_REF_SMALL_VECTOR old_oos_refs;
+  OOS_REF_SMALL_VECTOR new_oos_refs;
   int error_code;
 
   dropped_out.clear ();
@@ -1014,7 +1218,7 @@ heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *ol
     {
       for (const oos_chain_ref &old_ref : old_oos_refs)
 	{
-	  if (!oos_refs_contain_head_oid (new_oos_refs, &old_ref.head_oid))
+	  if (!oos_refs_contain_head_oid (new_oos_refs.cspan (), &old_ref.head_oid))
 	    {
 	      dropped_out.push_back (old_ref);
 	    }
@@ -1042,41 +1246,6 @@ heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *ol
 }
 
 /*
- * heap_oos_resolve_vfid () - Find the heap's OOS file for an eager reclaim intent. The OOS header flag is set by
- *   the record transformer and read via heap_recdes_contains_oos, so a missing OOS file indicates real corruption;
- *   a failed lookup (I/O, interrupt) is an operational error and is propagated as the error it set.
- */
-static int
-heap_oos_resolve_vfid (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context, const char *op_ctx, VFID *oos_vfid_out)
-{
-  int error_code = NO_ERROR;
-  if (!heap_oos_find_vfid (thread_p, &context->hfid, oos_vfid_out, false))
-    {
-      /* A false return is a failure to read the heap header (I/O, interrupt), never "no OOS file";
-       * it is an operational error with its own code, not a skip and not corruption. */
-      ASSERT_ERROR_AND_SET (error_code);
-      er_log_debug (ARG_FILE_LINE,
-		    "OOS cleanup (%s): OOS file lookup failed for hfid %d|%d (oid=%d|%d|%d).",
-		    op_ctx, VFID_AS_ARGS (&context->hfid.vfid),
-		    context->oid.volid, context->oid.pageid, context->oid.slotid);
-      return error_code;
-    }
-  if (VFID_ISNULL (oos_vfid_out))
-    {
-      er_log_debug (ARG_FILE_LINE,
-		    "OOS cleanup (%s): OOS flag set but no OOS VFID found for hfid %d|%d"
-		    " (oid=%d|%d|%d).",
-		    op_ctx, VFID_AS_ARGS (&context->hfid.vfid),
-		    context->oid.volid, context->oid.pageid, context->oid.slotid);
-      assert_release (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
-      return ER_HEAP_OOS_CORRUPTED_RECORD;
-    }
-
-  return NO_ERROR;
-}
-
-/*
  * heap_oos_delete_unreferenced () - Record, as a postpone of the current unit, the reclaim of the OOS
  *   value chains old_recdes references and new_recdes does not (ADR-0008). The chains are deleted when
  *   the unit commits; an abort discards the intent and the restored record finds its chains intact.
@@ -1097,25 +1266,28 @@ heap_oos_resolve_vfid (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context, 
  * Empty-page reclaim (oos_reclaim_empty_pages) is not wired here; the pages the commit empties enter
  * the file's emptied-page set, and the next growth returns them.
  *
+ * No page is fixed here. The callers hold the home page, and the forward page of a relocated record,
+ * while heap_alloc_new_pages and heap_remove_page_on_vacuum hold the heap header and then fix a heap
+ * page. Page latches have no deadlock detection, so this function must not wait for the heap header
+ * (CBRD-28012). The intent names the heap file, and its commit, which holds no heap page, finds the
+ * OOS file in the heap header (oos_rv_reclaim_on_postpone). This holds with logging on; with the hidden
+ * no_logging parameter the intent runs at once, under the caller's latches (oos_log_heap_reclaim_intent).
+ *
  * op_ctx (in): short operation tag for diagnostics, e.g. "update home", "delete relocation".
  */
 int
 heap_oos_delete_unreferenced (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context,
 			      const RECDES *old_recdes, const RECDES *new_recdes, const char *op_ctx)
 {
-  OOS_REF_VECTOR dropped_refs;
-  VFID oos_vfid = VFID_INITIALIZER;
+  OOS_REF_SMALL_VECTOR dropped_refs;
   int error_code = heap_oos_collect_dropped_refs (context, old_recdes, new_recdes, op_ctx, dropped_refs);
   if (error_code != NO_ERROR || dropped_refs.empty ())
     {
       return error_code;
     }
-  error_code = heap_oos_resolve_vfid (thread_p, context, op_ctx, &oos_vfid);
-  if (error_code != NO_ERROR)
-    {
-      return error_code;
-    }
-  return oos_log_reclaim_intent (thread_p, oos_vfid, context->oid, OOS_RECLAIM_DIAGNOSE_SKIPS, op_ctx, dropped_refs);
+  /* The caller holds heap data pages; the commit resolves the OOS file (CBRD-28012). */
+  return oos_log_heap_reclaim_intent (thread_p, context->hfid, context->oid, OOS_RECLAIM_DIAGNOSE_SKIPS, op_ctx,
+				      dropped_refs.cspan ());
 }
 
 /*
@@ -1132,14 +1304,14 @@ int
 heap_oos_log_update_drop (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context, const RECDES *old_recdes,
 			  const RECDES *new_recdes)
 {
-  OOS_REF_VECTOR dropped_refs;
+  OOS_REF_SMALL_VECTOR dropped_refs;
   int error_code = heap_oos_collect_dropped_refs (context, old_recdes, new_recdes, "mvcc update", dropped_refs);
   if (error_code != NO_ERROR || dropped_refs.empty ())
     {
       return error_code;
     }
   /* The caller holds heap data pages; the OOS file is resolved by vacuum, not here. */
-  return oos_log_update_drop_intent (thread_p, context->hfid, dropped_refs);
+  return oos_log_update_drop_intent (thread_p, context->hfid, dropped_refs.cspan ());
 }
 
 /*
@@ -1172,6 +1344,239 @@ heap_oos_diagnose_skipped_cleanup (const OID &owner_oid, const char *op_ctx, con
   heap_Oos_test_last_skipped_cleanup_outcome.store ((int) first_outcome, std::memory_order_relaxed);
   heap_Oos_test_last_skipped_cleanup_count.store (skipped_count, std::memory_order_relaxed);
 #endif
+}
+
+/*
+ * heap_oos_reset_supplemental_old_refs () - Forget the chains heap_oos_capture_supplemental_old_refs remembered.
+ */
+void
+heap_oos_reset_supplemental_old_refs (THREAD_ENTRY *thread_p)
+{
+  thread_p->supp_oos_old_refs.clear ();
+  OID_SET_NULL (&thread_p->supp_oos_old_owner);
+}
+
+/*
+ * heap_oos_capture_supplemental_old_refs () - Remember the OOS value chains of the row version an UPDATE or DELETE
+ *   replaces, so that the supplemental log of the DML can copy their values. Called with the row latched and locked,
+ *   before the DML records any reclaim of those chains.
+ *   return: NO_ERROR or error code
+ *   owner_oid(in): the row
+ *   old_recdes(in): the row version being replaced; the forward REC_NEWHOME record of a relocated row
+ */
+int
+heap_oos_capture_supplemental_old_refs (THREAD_ENTRY *thread_p, const OID *owner_oid, const RECDES *old_recdes)
+{
+  OOS_REF_VECTOR refs;
+
+  heap_oos_reset_supplemental_old_refs (thread_p);
+  if (old_recdes == NULL || !heap_recdes_contains_oos (old_recdes))
+    {
+      return NO_ERROR;
+    }
+
+  int error_code = heap_recdes_get_oos_refs (old_recdes, refs);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  try
+    {
+      for (const oos_chain_ref &ref : refs)
+	{
+	  thread_p->supp_oos_old_refs.push_back ({ ref.head_oid, ref.identity_stamp });
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      heap_oos_reset_supplemental_old_refs (thread_p);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, refs.size () * sizeof (oos_chain_ref));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  thread_p->supp_oos_old_owner = *owner_oid;
+  return NO_ERROR;
+}
+
+/*
+ * heap_oos_append_supplemental_copy () - Log the bytes of one OOS value as LOG_SUPPLEMENT_OOS_COPY records of at most
+ *   one page each, so that a large value is not built into a single log record.
+ */
+static int
+heap_oos_append_supplemental_copy (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, TDE_ALGORITHM tde_algo)
+{
+  const int header_size = (int) (sizeof (OID) + sizeof (LOG_LSA) + sizeof (INT64) + sizeof (INT64));
+  const int length = oos_get_length (thread_p, ref.head_oid);
+  if (length <= 0)
+    {
+      int error_code;
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  std::vector<char> value;
+  std::vector<char> piece;
+  try
+    {
+      value.resize ((std::size_t) length);
+      piece.resize ((std::size_t) header_size + MIN (length, DB_PAGESIZE));
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  int error_code = oos_read (thread_p, ref, oos_buffer (value.data (), value.size ()));
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  const INT64 total_length = length;
+  for (INT64 offset = 0; offset < total_length;)
+    {
+      const int piece_length = (int) MIN ((INT64) DB_PAGESIZE, total_length - offset);
+      char *ptr = piece.data ();
+
+      memcpy (ptr, &ref.head_oid, sizeof (OID));
+      ptr += sizeof (OID);
+      memcpy (ptr, &ref.identity_stamp, sizeof (LOG_LSA));
+      ptr += sizeof (LOG_LSA);
+      memcpy (ptr, &total_length, sizeof (INT64));
+      ptr += sizeof (INT64);
+      memcpy (ptr, &offset, sizeof (INT64));
+      ptr += sizeof (INT64);
+      memcpy (ptr, value.data () + offset, piece_length);
+
+      log_append_supplemental_oos_copy (thread_p, header_size + piece_length, piece.data (), tde_algo);
+      offset += piece_length;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * heap_oos_append_supplemental_values () - Log, just before the supplemental record of an INSERT, UPDATE or DELETE,
+ *   every OOS value of its row images, so that cdc and flashback read them from the log and never from the OOS file:
+ *   a chain the DML inserted by the LSA of its head chunk's RVOOS_INSERT (LOG_SUPPLEMENT_OOS_REF), and any other
+ *   chain - an UPDATE's old or reused value, a deleted value - by a copy of its bytes (LOG_SUPPLEMENT_OOS_COPY).
+ *   The chains are still alive here: the row is locked and any reclaim the DML decided waits for its commit.
+ *   return: NO_ERROR or error code
+ *   owner_oid(in): the row
+ *   new_recdes(in): the row image the DML wrote; NULL for a DELETE
+ *   replaces_old_version(in): true for an UPDATE or DELETE, whose old version heap_oos_capture_supplemental_old_refs
+ *                             remembered
+ */
+int
+heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *class_oid, const OID *owner_oid,
+				     const RECDES *new_recdes, bool replaces_old_version)
+{
+  const int ref_entry_size = (int) (sizeof (OID) + sizeof (LOG_LSA) + sizeof (LOG_LSA));
+  OOS_REF_VECTOR new_refs;
+  std::vector<oos_chain_ref> copies;
+  std::vector<char> ref_payload;
+  int ref_count = 0;
+  int error_code = NO_ERROR;
+
+  scope_exit forget_old_refs ([&] () noexcept
+  {
+    heap_oos_reset_supplemental_old_refs (thread_p);
+  });
+
+  if (new_recdes != NULL && heap_recdes_contains_oos (new_recdes))
+    {
+      error_code = heap_recdes_get_oos_refs (new_recdes, new_refs);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  return error_code;
+	}
+    }
+
+  try
+    {
+      const auto add_copy = [&copies] (const OID &oid, const LOG_LSA &identity_stamp)
+      {
+	for (const oos_chain_ref &copy : copies)
+	  {
+	    if (OID_EQ (&copy.head_oid, &oid) && LSA_EQ (&copy.identity_stamp, &identity_stamp))
+	      {
+		return;
+	      }
+	  }
+	copies.push_back ({ oid, identity_stamp });
+      };
+
+      if (replaces_old_version && OID_EQ (&thread_p->supp_oos_old_owner, owner_oid))
+	{
+	  for (const cubthread::entry::oos_published_ref &old_ref : thread_p->supp_oos_old_refs)
+	    {
+	      add_copy (old_ref.oid, old_ref.identity_stamp);
+	    }
+	}
+
+      ref_payload.resize (sizeof (int));
+      for (const oos_chain_ref &ref : new_refs)
+	{
+	  const cubthread::entry::oos_published_ref *inserted = NULL;
+	  for (const cubthread::entry::oos_published_ref &published : thread_p->oos_oids)
+	    {
+	      if (!published.reused && OID_EQ (&published.oid, &ref.head_oid)
+		  && LSA_EQ (&published.identity_stamp, &ref.identity_stamp) && !LSA_ISNULL (&published.log_lsa))
+		{
+		  inserted = &published;
+		  break;
+		}
+	    }
+
+	  if (inserted == NULL)
+	    {
+	      /* reused by an UPDATE, or written without a log record of its own */
+	      add_copy (ref.head_oid, ref.identity_stamp);
+	      continue;
+	    }
+
+	  const std::size_t pos = ref_payload.size ();
+	  ref_payload.resize (pos + ref_entry_size);
+	  memcpy (ref_payload.data () + pos, &ref.head_oid, sizeof (OID));
+	  memcpy (ref_payload.data () + pos + sizeof (OID), &ref.identity_stamp, sizeof (LOG_LSA));
+	  memcpy (ref_payload.data () + pos + sizeof (OID) + sizeof (LOG_LSA), &inserted->log_lsa, sizeof (LOG_LSA));
+	  ref_count++;
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, ref_payload.size () + ref_entry_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  if (ref_count > 0)
+    {
+      memcpy (ref_payload.data (), &ref_count, sizeof (int));
+      log_append_supplemental_info (thread_p, LOG_SUPPLEMENT_OOS_REF, (int) ref_payload.size (), ref_payload.data ());
+    }
+
+  /* a copy holds the value itself, so it is logged encrypted like the OOS file and the RVOOS_INSERT it comes from */
+  TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
+  if (!copies.empty () && heap_get_class_tde_algorithm (thread_p, class_oid, &tde_algo) != NO_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  for (const oos_chain_ref &copy : copies)
+    {
+      error_code = heap_oos_append_supplemental_copy (thread_p, copy, tde_algo);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
+
+  return NO_ERROR;
 }
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)

@@ -237,6 +237,9 @@ extern int vacuum_consume_buffer_log_blocks (THREAD_ENTRY * thread_p);
 extern LOG_PAGEID vacuum_min_log_pageid_to_keep (THREAD_ENTRY * thread_p);
 extern bool vacuum_is_safe_to_remove_archives (void);
 extern void vacuum_notify_server_crashed (LOG_LSA * recovery_lsa);
+extern int vacuum_find_last_mvcc_op_log_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * start_lsa,
+					     LOG_PAGEID stop_at_pageid, LOG_CS_ACCESS_MODE access_mode,
+					     LOG_LSA * found_lsa);
 extern void vacuum_notify_server_shutdown (void);
 extern int vacuum_rv_redo_vacuum_complete (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int vacuum_rv_redo_initialize_data_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
@@ -283,4 +286,7 @@ extern void vacuum_notify_es_deleted (THREAD_ENTRY * thread_p, const char *uri);
 extern int vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p);
 
 extern void vacuum_sa_reflect_last_blockid (THREAD_ENTRY * thread_p);
+#if defined (SA_MODE)
+extern bool vacuum_sa_is_complete (void);
+#endif /* SA_MODE */
 #endif /* _VACUUM_H_ */

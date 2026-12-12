@@ -33,6 +33,10 @@
 #include "lock_table.h"		// lock_conv
 #include "thread_compat.hpp"
 
+/* the upper bound of the read-ahead distance in sectors a fetch of all the rows of a class takes (unloaddb
+ * --read-ahead-sectors); a sector is 64 pages */
+#define LC_FETCH_READ_AHEAD_MAX_SECTORS (32)
+
 #define LC_AREA_ONEOBJ_PACKED_SIZE (OR_INT_SIZE * 4 + \
                                     OR_HFID_SIZE + \
                                     OR_OID_SIZE * 2)
@@ -63,15 +67,6 @@
 	(recdes_ptr)->area_size += \
 	(OR_MVCC_MAX_HEADER_SIZE - OR_MVCC_INSERT_HEADER_SIZE); \
       }	\
-  } while (0)
-
-#define LC_REPL_RECDES_FOR_ONEOBJ(copy_area_ptr, oneobj_ptr, key_length, recdes_ptr)    \
-  do {                                                                                  \
-      (recdes_ptr)->type = REC_HOME;                                                   \
-      (recdes_ptr)->data = (char *)((copy_area_ptr)->mem                                \
-                                    + (oneobj_ptr)->offset + (key_length));             \
-      (recdes_ptr)->length = (recdes_ptr)->area_size = (oneobj_ptr)->length             \
-                                    - (key_length);                                     \
   } while (0)
 
 #define LC_RECDES_IN_COPYAREA(copy_area_ptr, recdes_ptr) \

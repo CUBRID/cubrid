@@ -164,6 +164,9 @@ enum thread_type
   TT_NONE
 };
 
+// a new value must also be classified in thread_is_resumed_status () and thread_resume_status_to_string ()
+// (thread_entry.cpp), in the client interrupt switch of network_sr.c and in the status table of the thread wakeup
+// unit test
 enum thread_resume_suspend_status
 {
   THREAD_RESUME_NONE = 0,
@@ -371,8 +374,26 @@ namespace cubthread
 	OID oid;
 	LOG_LSA identity_stamp;
 	bool reused = false;
+	LOG_LSA log_lsa = NULL_LSA;	/* RVOOS_INSERT of the chain's head chunk, for the supplemental log */
       };
       std::vector<oos_published_ref> oos_oids;
+
+      /* OOS value chains of the row version the current UPDATE or DELETE replaces, and the row they belong to.
+       * The supplemental log of that DML copies their values (LOG_SUPPLEMENT_OOS_COPY). */
+      std::vector<oos_published_ref> supp_oos_old_refs;
+      OID supp_oos_old_owner = OID_INITIALIZER;
+
+      /* Reusable per-thread scratch buffers leased by a single scoped heap_pending_record on server
+       * INSERT/UPDATE paths. Nested callers (e.g., FK cascade) see in_use == true and fall back cleanly. */
+      struct pending_record_scratch
+      {
+	char *record_buf = nullptr;
+	std::size_t record_cap = 0;
+	char *payload_buf = nullptr;
+	std::size_t payload_cap = 0;
+	bool in_use = false;
+      };
+      pending_record_scratch m_pending_record_scratch;
 
 
       bool m_is_private_lru_enabled;
@@ -441,7 +462,7 @@ namespace cubthread
       lockfree::tran::index get_lf_tran_index ();
 
 #if defined (SERVER_MODE)
-      void start_waiting ();
+      void start_waiting (bool steal_on_demand = false);
       void stop_waiting ();
 #endif
 
@@ -627,6 +648,8 @@ int thread_suspend_with_other_mutex (cubthread::entry *p, pthread_mutex_t *mutex
 				     thread_resume_suspend_status suspended_reason);
 void thread_slot_wait_begin (cubthread::entry *p, cubthread::entry::status &status, void *&holder);
 void thread_slot_wait_end (cubthread::entry *p, cubthread::entry::status status, void *holder);
+void thread_slot_remote_wait_begin (cubthread::entry *p, void *&holder);
+void thread_slot_remote_wait_end (cubthread::entry *p, void *holder);
 
 const char *thread_type_to_string (thread_type type);
 const char *thread_status_to_string (cubthread::entry::status status);
