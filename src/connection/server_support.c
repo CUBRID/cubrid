@@ -82,6 +82,9 @@
 #include "xserver_interface.h"
 #include "utility.h"
 #include "vacuum.h"
+#if defined (CCI_XA)
+#include "dblink_2pc_daemon.h"
+#endif /* CCI_XA */
 #if !defined(WINDOWS)
 #include "heartbeat.h"
 #endif
@@ -714,6 +717,15 @@ shutdown:
   // stop threads; in first phase we need to stop active workers, but keep log writers for a while longer to make sure
   // all log is transfered
   css_stop_all_workers (*thread_p, THREAD_STOP_WORKERS_EXCEPT_LOGWR);
+
+#if defined (CCI_XA)
+  /* The DBLink 2PC daemon deletes _db_global_tran rows and commits in a transaction of its own, so it must stop with
+   * the workers: before the log is flushed for the log writers below (only system transactions may log after that),
+   * before log_abort_all_active_transaction () (it would abort the daemon's transaction while the daemon commits it)
+   * and before the vacuum master retires.  Not earlier: a client commit enqueues a decision until its worker stops.
+   * Decisions still queued are sent again from _db_global_tran at the next start */
+  dblink_2pc_daemon_stop ();
+#endif /* CCI_XA */
 
   // finalize the concurrency slot daemon
   cubthread::concurrency_slot_daemon::finalize ();
