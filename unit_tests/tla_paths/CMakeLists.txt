@@ -698,3 +698,41 @@ target_compile_definitions(test_log_lease_paths PRIVATE ${COMMON_DEFS} SERVER_MO
 target_include_directories(test_log_lease_paths PRIVATE ${TEST_INCLUDES})
 
 tla_path_items(test_log_lease_paths CBRD-27430-B2 LogLease)
+
+# AclTable and LogLease load the system parameters of the unit install (its cubrid.conf), whoever runs ctest
+get_property(b2_tests DIRECTORY PROPERTY TESTS)
+foreach(b2_test IN LISTS b2_tests)
+  if(b2_test MATCHES "^tla_(AclTable|LogLease)")
+    set_property(TEST ${b2_test} APPEND PROPERTY ENVIRONMENT "CUBRID=$ENV{CUBRID}")
+  endif()
+endforeach()
+
+# CBRD-27430-B2, StatsKill: a session's row, the reader of the rows and the administrative kill, against the
+# session's cleanup. The server is booted in-process on a database of the test's own; the broker's side runs in this
+# binary too.
+add_executable(test_stats_kill_paths test_stats_kill_paths.cpp ${TLA_PATHS_BROKER_SOURCES})
+target_link_libraries(test_stats_kill_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_stats_kill_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_stats_kill_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_stats_kill_paths CBRD-27430-B2 StatsKill)
+
+add_test(NAME tla_statskill_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/skpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" skpdb)
+set_tests_properties(tla_statskill_setup_db PROPERTIES FIXTURES_SETUP STATS_KILL_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B2")
+add_test(NAME tla_statskill_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/skpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" skpdb)
+set_tests_properties(tla_statskill_cleanup_db PROPERTIES FIXTURES_CLEANUP STATS_KILL_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B2")
+get_property(statskill_tests DIRECTORY PROPERTY TESTS)
+foreach(statskill_test IN LISTS statskill_tests)
+  if(statskill_test MATCHES "^tla_StatsKill")
+    set_property(TEST ${statskill_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/skpdb" "STATS_KILL_PATHS_DB=skpdb")
+    set_tests_properties(${statskill_test} PROPERTIES FIXTURES_REQUIRED STATS_KILL_PATHS_DB
+      RESOURCE_LOCK STATS_KILL_PATHS_DB_BOOT)
+  endif()
+endforeach()

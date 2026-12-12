@@ -532,6 +532,7 @@ namespace cubconn
 	    binding = it->second.binding;
 	  }
       }
+      UNIT_TEST_STEP ("adopt.cleanup.found");
       if (binding != nullptr)
 	{
 	  {
@@ -971,6 +972,7 @@ namespace cubconn
     static std::size_t bridge_status_page = 0;
     static std::uint32_t bridge_conf_token = 0;	/* the session a SESSION_CONFIG or SESSION_LOG came to last */
     static std::int32_t bridge_conf_affected = 0;	/* the sessions the last reply counted */
+    static int bridge_kill_fd = -1;	/* the descriptor the last kill pinned */
 
     /* the registry's entries in the order a path test names: the hash table's order, which the models leave open */
     static std::vector<std::pair<const std::uint32_t, session_entry> *>
@@ -1055,6 +1057,9 @@ namespace cubconn
 	  binding_pin pin (pair.second.binding);
 	  if (pin.tran_index == tran_index && pin.client_fd >= 0)
 	    {
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+	      bridge_kill_fd = pin.client_fd;
+#endif
 	      UNIT_TEST_STEP ("skill.pinned");
 	      /* the read side only: a statement the kill interrupted still sends its error to the driver */
 	      shutdown (pin.client_fd, SHUT_RD);
@@ -2823,6 +2828,29 @@ channel_done:
     bridge_adoption_conf_affected (void)
     {
       return bridge_conf_affected;
+    }
+
+    /* the descriptor the last registry_shutdown_session pinned */
+    int
+    bridge_adoption_kill_fd (void)
+    {
+      return bridge_kill_fd;
+    }
+
+    /* the calling session thread's binding: its descriptor, pins, closing mark and transaction (false: no session) */
+    bool
+    bridge_adoption_current_binding (int *client_fd, int *users, bool *closing, int *tran_index)
+    {
+      if (current_session == nullptr)
+	{
+	  return false;
+	}
+      std::lock_guard<std::mutex> guard (current_session->mutex);
+      *client_fd = current_session->client_fd;
+      *users = current_session->users;
+      *closing = current_session->closing;
+      *tran_index = current_session->tran_index;
+      return true;
     }
 
     /* the calling session thread's binding: its conf, its own SQL_LOG mode and its flag (false: no session) */
