@@ -267,6 +267,11 @@ struct ws_statistics
 
 #define WS_ISDIRTY(mop) (ws_is_dirty (mop))
 
+/*
+ * Only ws_dirty_internal () may take an object from clean to dirty for a flush: it also sets the CDC trigger bit of
+ * the object, which stays after the dirty flag is cleared and is right only if every clean-to-dirty change sets it
+ * again. ws_unhide_new_old_trigger_obj () turns the flag back on only for a vid proxy instance it hid.
+ */
 #define WS_SET_DIRTY(mop) \
   do \
     { \

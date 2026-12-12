@@ -1129,7 +1129,7 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
 
   int error = NO_ERROR;
 
-  FLASHBACK_DML_TYPE dml_type;
+  int dml_type;
 
   INT64 b_classoid;
   OID classoid;
@@ -1146,7 +1146,7 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
       ptr = or_unpack_string_nocopy (ptr, &user);
       ptr = or_unpack_int (ptr, &dataitem_type);
 
-      ptr = or_unpack_int (ptr, (int *) &dml_type);
+      ptr = or_unpack_int (ptr, &dml_type);
       ptr = or_unpack_int64 (ptr, &b_classoid);
       memcpy (&classoid, &b_classoid, sizeof (OID));
 
@@ -1158,7 +1158,8 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
 	{
 	  /* the server sends no other DML type, and the length of an unknown item is unknown */
 	  assert (false);
-	  return ER_FAILED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  return ER_GENERIC_ERROR;
 	}
 
       switch (dml_type)
