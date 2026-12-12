@@ -314,6 +314,13 @@ namespace model_path
 	return advance (name, timeout);
       }
 
+      // uninstall () was called: no thread parks any more
+      bool off ()
+      {
+	std::lock_guard<std::mutex> lock (m_mutex);
+	return m_off;
+      }
+
       // the actor of the calling thread ("" for a thread the test did not start)
       static const std::string &current ()
       {
@@ -404,6 +411,7 @@ namespace model_path
 	  std::lock_guard<std::mutex> lock (m_mutex);
 	  m_stop = true;
 	}
+	m_cv.notify_all ();
 	// let it go from wherever it parks until it returns from run ()
 	while (!m_done.load ())
 	  {
@@ -417,14 +425,20 @@ namespace model_path
 	return m_name;
       }
 
-      // gives the idle actor its next command and returns the first site it parks at
-      std::string post (std::function<void ()> command)
+      // gives the idle actor its next command and returns the first site it parks at; after uninstall () no site
+      // parks, so it waits until the command is done (IDLE), "" after the timeout
+      std::string post (std::function<void ()> command, std::chrono::milliseconds timeout = std::chrono::seconds (5))
       {
-	{
-	  std::lock_guard<std::mutex> lock (m_mutex);
-	  m_commands.push_back (std::move (command));
-	}
-	return scheduler::instance ().advance (m_name);
+	std::unique_lock<std::mutex> lock (m_mutex);
+	m_commands.push_back (std::move (command));
+	const unsigned long ticket = ++m_posted;
+	if (scheduler::instance ().off ())
+	  {
+	    m_cv.notify_all ();
+	    return m_cv.wait_for (lock, timeout, [this, ticket] { return m_finished >= ticket; }) ? scheduler::IDLE : "";
+	  }
+	lock.unlock ();
+	return scheduler::instance ().advance (m_name, timeout);
       }
 
     private:
@@ -436,7 +450,12 @@ namespace model_path
 	    scheduler::instance ().park (scheduler::IDLE);
 	    std::function<void ()> command;
 	    {
-	      std::lock_guard<std::mutex> lock (m_mutex);
+	      std::unique_lock<std::mutex> lock (m_mutex);
+	      if (m_commands.empty () && !m_stop && scheduler::instance ().off ())
+		{
+		  // after uninstall () park () returns at once: wait here for a command or the end, not spin
+		  m_cv.wait (lock, [this] { return m_stop || !m_commands.empty (); });
+		}
 	      if (m_stop && m_commands.empty ())
 		{
 		  m_done = true;
@@ -450,12 +469,19 @@ namespace model_path
 	      m_commands.pop_front ();
 	    }
 	    command ();
+	    {
+	      std::lock_guard<std::mutex> lock (m_mutex);
+	      m_finished++;
+	    }
+	    m_cv.notify_all ();
 	  }
       }
 
       std::string m_name;
       std::mutex m_mutex;
+      std::condition_variable m_cv;	// a command posted or finished, or the end, after uninstall ()
       std::deque<std::function<void ()>> m_commands;
+      unsigned long m_posted = 0, m_finished = 0;
       bool m_stop = false;
       std::atomic<bool> m_done { false };
       std::thread m_thread;
