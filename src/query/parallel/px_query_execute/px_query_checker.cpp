@@ -74,6 +74,9 @@ namespace parallel_query_execute
        * see is_parallel_executable () */
       bool m_has_pl_call=false;
       bool m_has_next_value=false;
+      /* an operator that may wait for a serial's page, a class lock or the catalog (regu_opcode_may_wait ()); for
+       * is_section_member_executable () */
+      bool m_has_waiting_op=false;
   };
 
   std::set<XASL_NODE *> xasl_checker::get_child_xasl_set_recursive (XASL_NODE *xasl)
@@ -190,6 +193,10 @@ namespace parallel_query_execute
 	if (regu_var->value.arithptr->opcode == T_NEXT_VALUE)
 	  {
 	    m_has_next_value = true;
+	  }
+	if (regu_opcode_may_wait (regu_var->value.arithptr->opcode))
+	  {
+	    m_has_waiting_op = true;
 	  }
 	/* the two lock the catalog directory as the transaction, so a sibling job sees that lock as its own; keeping
 	 * only their block out is not enough, since a block run inline overlaps the px jobs */
@@ -805,7 +812,8 @@ namespace parallel_query_execute
    *
    * Note: is_parallel_executable () also asks whether the subqueries are independent of each other and worth a job;
    *   this asks only what each node does. It sets no flag. A statement that writes, calls a stored procedure or a
-   *   method, or takes a NEXT_VALUE is refused as well.
+   *   method, or evaluates an operator that may wait (a serial, INDEX_CARDINALITY and the statistics functions,
+   *   which lock the catalog directory as the transaction) is refused as well.
    */
   bool xasl_checker::is_section_member_executable (XASL_NODE *xasl)
   {
@@ -822,7 +830,7 @@ namespace parallel_query_execute
 	  return true;
 	};
 	cubxasl::iterate_xasl_tree (xasl, check_node, true);
-	return m_is_parallel_executable && !m_has_pl_call && !m_has_next_value;
+	return m_is_parallel_executable && !m_has_pl_call && !m_has_waiting_op;
       }
     catch (std::exception &e)
       {
