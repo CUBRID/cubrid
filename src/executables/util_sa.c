@@ -103,6 +103,9 @@
 #define COMMAND_MEMBERS         "members"
 #define COMMAND_GROUPS          "groups"
 
+/* the size of an answer to a log dump question of diagdb */
+#define DIAGDB_ANSWER_SIZE      64
+
 #if defined(WINDOWS)
 typedef int pid_t;
 #define strtok_r	strtok_s
@@ -118,6 +121,9 @@ static int parse_user_define_line (char *line, FILE * output_file);
 static int parse_user_define_file (FILE * user_define_file, FILE * output_file);
 static int parse_up_to_date (char *up_to_date, struct tm *time_date);
 static int print_backup_info (char *database_name, BO_RESTART_ARG * restart_arg);
+static bool diagdb_read_answer (char *answer, int answer_size);
+static bool diagdb_ask_int (const char *question, int *value);
+static bool diagdb_ask_bigint (const char *question, INT64 * value);
 static int synccoll_check (const char *db_name, int *db_obs_coll_cnt, int *new_sys_coll_cnt);
 static int synccoll_check_tables (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 static int synccoll_check_foreign_keys (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
@@ -1759,6 +1765,102 @@ typedef enum
 } DIAGDUMP_TYPE;
 
 /*
+ * diagdb_read_answer () - read the answer to a log dump question of diagdb, a whitespace-delimited word,
+ *                         off the standard input
+ *   return: true if an answer was read; false, with a message, if the standard input has no more input or the
+ *           answer is too long
+ *   answer(out): the answer
+ *   answer_size(in): the size of answer
+ */
+static bool
+diagdb_read_answer (char *answer, int answer_size)
+{
+  char format[16];
+  int c;
+
+  fflush (stdout);
+
+  snprintf (format, sizeof (format), "%%%ds", answer_size - 1);
+  if (scanf (format, answer) != 1)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB, DIAGDB_MSG_NO_MORE_INPUT));
+      return false;
+    }
+
+  if (strlen (answer) == answer_size - 1)
+    {
+      /* the answer filled the buffer: it is too long unless the word ends here */
+      c = getchar ();
+      if (c != EOF)
+	{
+	  ungetc (c, stdin);
+	  if (!char_isspace (c))
+	    {
+	      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB,
+						     DIAGDB_MSG_INVALID_INPUT), answer);
+	      return false;
+	    }
+	}
+    }
+
+  return true;
+}
+
+/*
+ * diagdb_ask_int () - ask a log dump question of diagdb whose answer is an int
+ *   return: true if the answer is an int; false, with a message, otherwise
+ *   question(in): the question
+ *   value(out): the answer
+ */
+static bool
+diagdb_ask_int (const char *question, int *value)
+{
+  char answer[DIAGDB_ANSWER_SIZE];
+
+  printf ("%s", question);
+  if (!diagdb_read_answer (answer, sizeof (answer)))
+    {
+      return false;
+    }
+
+  if (parse_int (value, answer, 10) != 0)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB, DIAGDB_MSG_INVALID_INPUT),
+			     answer);
+      return false;
+    }
+
+  return true;
+}
+
+/*
+ * diagdb_ask_bigint () - ask a log dump question of diagdb whose answer is a bigint
+ *   return: true if the answer is a bigint; false, with a message, otherwise
+ *   question(in): the question
+ *   value(out): the answer
+ */
+static bool
+diagdb_ask_bigint (const char *question, INT64 * value)
+{
+  char answer[DIAGDB_ANSWER_SIZE];
+
+  printf ("%s", question);
+  if (!diagdb_read_answer (answer, sizeof (answer)))
+    {
+      return false;
+    }
+
+  if (parse_bigint (value, answer, 10) != 0)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB, DIAGDB_MSG_INVALID_INPUT),
+			     answer);
+      return false;
+    }
+
+  return true;
+}
+
+/*
  * diagdb() - diagdb main routine
  *   return: EXIT_SUCCESS/EXIT_FAILURE
  */
@@ -1909,35 +2011,42 @@ diagdb (UTIL_FUNCTION_ARG * arg)
   if (diag == DIAGDUMP_ALL || diag == DIAGDUMP_LOG)
     {
       /* this dumps the content of log */
-      int isforward, dump_npages, desired_tranid;
-      LOG_PAGEID start_logpageid;
-      long long int s;
+      int isforward = 0, dump_npages = 0, desired_tranid = 0;
+      LOG_PAGEID start_logpageid = 0;
 
       if (diag == DIAGDUMP_ALL || utility_get_option_string_table_size (arg_map) == 1)
 	{
-	  char yn[2];
+	  char yn[DIAGDB_ANSWER_SIZE];
+
+	  /* stop at the first answer that cannot be read, so the questions do not repeat without end */
 	  do
 	    {
 	      printf ("\n");
-	      printf ("isforward (1 or 0) ? ");
-	      scanf ("%d", &isforward);
-	      printf ("start_logpageid (-1 for the first/last page) ? ");
-	      scanf ("%lld", &s);
-	      start_logpageid = s;
-	      printf ("dump_npages (-1 for all pages) ? ");
-	      scanf ("%d", &dump_npages);
-	      printf ("desired_tranid (-1 for all transactions) ? ");
-	      scanf ("%d", &desired_tranid);
+	      if (!diagdb_ask_int ("isforward (1 or 0) ? ", &isforward)
+		  || !diagdb_ask_bigint ("start_logpageid (-1 for the first/last page) ? ", &start_logpageid)
+		  || !diagdb_ask_int ("dump_npages (-1 for all pages) ? ", &dump_npages)
+		  || !diagdb_ask_int ("desired_tranid (-1 for all transactions) ? ", &desired_tranid))
+		{
+		  goto error_exit;
+		}
 	      printf ("log_dump(%d, %lld, %d, %d) (y/n) ? ", isforward, (long long int) start_logpageid, dump_npages,
 		      desired_tranid);
-	      scanf ("%1s", yn);
+	      if (!diagdb_read_answer (yn, sizeof (yn)))
+		{
+		  goto error_exit;
+		}
+	      if (yn[0] != 'y' && yn[0] != 'n')
+		{
+		  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB,
+							 DIAGDB_MSG_INVALID_INPUT), yn);
+		  goto error_exit;
+		}
 	    }
 	  while (yn[0] != 'y');
 	}
       else if (utility_get_option_string_table_size (arg_map) == 5)
 	{
 	  const char *cp;
-	  start_logpageid = isforward = dump_npages = desired_tranid = 0;
 
 	  cp = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 1);
 	  if (cp != NULL)
@@ -3088,7 +3197,7 @@ synccolldb (UTIL_FUNCTION_ARG * arg)
 
   if (is_sync || is_force)
     {
-      char yn[2];
+      char yn[2] = { 0, 0 };
 
       if (!is_force && db_obs_coll_cnt == 0 && new_sys_coll_cnt == 0)
 	{
