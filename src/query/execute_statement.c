@@ -3506,11 +3506,6 @@ CUB_THREAD_LOCAL bool do_Trigger_involved;
 /* nesting depth of client UPDATEs that keep rows changing a unique key in the workspace until the statement end */
 static CUB_THREAD_LOCAL int do_Unique_check_deferred = 0;
 
-/* do_Trigger_involved does not accurately distinguish
- * whether the corresponding query is a trigger syntax.
- * Therefore, a separate global variable is set to distinguish whether the query is related to a trigger */
-CUB_THREAD_LOCAL bool cdc_Trigger_involved = false;
-
 static bool
 is_replication_class (const char *classname)
 {
@@ -15646,8 +15641,6 @@ insert_local (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* the do_Trigger_involved will be set as true when execute trigger statement. it will not be set back. we need to
    * keep its value to update last insert id. */
   is_trigger_involved = do_Trigger_involved;
-
-  cdc_Trigger_involved = do_Trigger_involved;
 
   if (!do_Trigger_involved)
     {
