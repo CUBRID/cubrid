@@ -24,8 +24,9 @@
  * broadcast ended the wait; its next flush wait is a return while that epoch is still current and the cap after that
  * broadcast has not passed. The window waits only for waiters whose wait was such a return: one that comes back later,
  * between the statements of a longer transaction, cannot be waited for and would only stretch the window. The cap
- * comes from T90, which learns from all the waiters a broadcast released when 90% of them, short of all, are back
- * within the longest cap. The rules are in log_commit_batch_policy.hpp.
+ * comes from T90, which learns from all the waiters a broadcast released while fewer than 30% of them are returns on
+ * average and 90% of them, short of all, are back within the longest cap. The rules are in
+ * log_commit_batch_policy.hpp.
  *
  * Windows has no window: its timer resolution cannot keep one under max_wait, and its porting layer has no condition
  * variable on a monotonic clock. There every member does nothing and enabled () is false.

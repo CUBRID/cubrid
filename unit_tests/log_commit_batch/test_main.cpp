@@ -37,9 +37,9 @@ static int failures = 0;
 static const std::int64_t MAX_WAIT_NS = 1000000;
 
 static cbp::estimates
-estimates_of (double rho, double t90_us, double f_us, double capped = 0)
+estimates_of (double rho, double t90_us, double f_us, double capped = 0, double returners = cbp::RETURNERS_INIT)
 {
-  return cbp::estimates { rho, t90_us * 1000, f_us * 1000, capped };
+  return cbp::estimates { rho, t90_us * 1000, f_us * 1000, capped, returners };
 }
 
 /* the guard_skips at which the rho and capped guards open a probe window */
@@ -609,9 +609,17 @@ test_t90_return_index ()
       CHECK (q * 10 >= r * 9 && (q - 1) * 10 < r * 9 && q <= r);
     }
 
-  /* the 90% of all the released back is a sample only where it leaves one out */
-  CHECK (!cbp::t90_back_sampled (0) && !cbp::t90_back_sampled (1) && !cbp::t90_back_sampled (2));
-  CHECK (!cbp::t90_back_sampled (9) && cbp::t90_back_sampled (10) && cbp::t90_back_sampled (64));
+  /* the 90% of all the released back is a sample only where it leaves one out, while fewer than 30% are returns */
+  cbp::estimates few = estimates_of (1, 200, 3000, 0, 0.29), many = estimates_of (1, 200, 3000, 0, 0.3);
+
+  CHECK (!cbp::t90_back_sampled (few, 2) && !cbp::t90_back_sampled (few, 9) && cbp::t90_back_sampled (few, 10));
+  CHECK (cbp::t90_back_sampled (few, 64) && !cbp::t90_back_sampled (many, 64));
+  CHECK (!cbp::t90_back_sampled (cbp::initial (), 64));
+  /* the share learns from 10 or more released alone */
+  CHECK (cbp::learn_at_release (few, 2, 9).returners == few.returners);
+  CHECK (cbp::learn_at_release (many, 64, 64).returners == cbp::ema (0.3, 1.0));
+  CHECK (cbp::learn_at_release (many, 70, 64).returners == cbp::ema (0.3, 1.0));
+  CHECK (cbp::learn_at_release (many, 0, 10).returners == cbp::ema (0.3, 0.0));
 }
 
 /* the daemon's cycles for waiters that come back back_us after each broadcast, as on_broadcast () learns T90 (backs =
@@ -655,18 +663,20 @@ cycles_of (cbp::estimates est, std::vector<std::int64_t> back_us, bool backs, st
       for (std::uint64_t i = 0; backs && i < all && back_us[i] * 1000 <= cbp::longest_cap_ns (est, MAX_WAIT_NS); i++)
 	{
 	  last_back_ns = broadcast_ns + back_us[i] * 1000;
-	  back_ns = cbp::t90_back_sampled (all) && i + 1 == cbp::t90_return_index (all) ? last_back_ns : back_ns;
+	  back_ns = cbp::t90_back_sampled (est, all) && i + 1 == cbp::t90_return_index (all) ? last_back_ns : back_ns;
 	}
       est = cbp::learn_at_broadcast (est, true, flush_ns,
 				     cbp::t90_sample_ns (back_ns, last_back_ns, return_ns, *released, broadcast_ns),
 				     broadcast_ns);
       *released = r;
+      est = cbp::learn_at_release (est, r, all);
     }
   return est;
 }
 
-/* a cap too short for the waiters cannot keep itself: T90 learns from all of 10 or more when 90% are back within the
- * longest cap, from the last one back when none returned, and from the returns within the cap otherwise */
+/* a cap too short for the waiters cannot keep itself: T90 learns from all of 10 or more while fewer than 30% of the
+ * released are returns and 90% are back within the longest cap, from the last one back when none returned, and from
+ * the returns within the cap otherwise */
 static void
 test_t90_sample ()
 {
@@ -708,15 +718,45 @@ test_t90_sample ()
   est = cycles_of (cbp::initial (), std::vector<std::int64_t> (16, 3300), true, &released, &windows);
   CHECK (released == 0 && windows == 0 && est.t90_ns == cbp::initial ().t90_ns);
 
-  /* a mix: the cap follows the 1-row waiters while the others are back after the longest cap, and covers the others
-   * when 90% of all, 10 or more, are back within it */
+  /* a mix: the cap follows the 1-row waiters while the others are back after the longest cap, and while the 1-row
+   * waiters are 30% or more of those released when the others are back within it, as 5 of 12 */
   std::vector<std::int64_t> mix (5, 60);
   mix.resize (20, 3300);
   est = cycles_of (cbp::initial (), mix, true, &released, &windows);
   CHECK (released == 5 && cbp::cap_ns (est, MAX_WAIT_NS, false) < 200000);
+  mix.resize (12);
   std::fill (mix.begin () + 5, mix.end (), 700);
   est = cycles_of (cbp::initial (), mix, true, &released, &windows);
+  CHECK (released == 5 && cbp::cap_ns (est, MAX_WAIT_NS, false) < 200000);
+  /* at the line: with all 20 released every cycle, 5 1-row waiters are a quarter, and the cap covers the others */
+  mix.resize (20, 700);
+  est = cycles_of (cbp::initial (), mix, true, &released, &windows);
   CHECK (released == 20 && cbp::cap_ns (est, MAX_WAIT_NS, false) >= 700000);
+  std::vector<std::int64_t> mostly (15, 100);
+  mostly.resize (20, 600);
+  est = cycles_of (cbp::initial (), mostly, true, &released, &windows);
+  CHECK (released == 15 && windows == (int) cbp::PROBE_PERIOD && cbp::cap_ns (est, MAX_WAIT_NS, false) < 300000);
+
+  /* the share of returns cuts too: of 20, 4 returns with 16 back in 500 us give the sample and the cap covers them,
+   * 7 returns with 13 give none */
+  std::vector<std::int64_t> few (4, 100);
+  few.resize (20, 500);
+  est = cycles_of (estimates_of (1, 140, 2500), few, true, &released, &windows);
+  CHECK (released == 20 && cbp::cap_ns (est, MAX_WAIT_NS, false) >= 500000);
+  std::fill (few.begin () + 4, few.begin () + 7, 100);
+  est = cycles_of (estimates_of (1, 140, 2500), few, true, &released, &windows);
+  CHECK (released == 7 && cbp::cap_ns (est, MAX_WAIT_NS, false) < 500000);
+
+  /* three groups, 6 in 100 us, 10 in 250-295 us and 48 in 600 us: the returns stay under 30% while the cap covers
+   * the middle group, so the cap comes to cover all */
+  std::vector<std::int64_t> three (6, 100);
+  for (int i = 0; i < 10; i++)
+    {
+      three.push_back (250 + 5 * i);
+    }
+  three.resize (64, 600);
+  est = cycles_of (estimates_of (1, 140, 2500), three, true, &released, &windows);
+  CHECK (released == 64 && cbp::cap_ns (est, MAX_WAIT_NS, false) >= 600000);
 
   /* fewer than 10 released, as 2 1-row waiters with 2 transaction clients back within the longest cap: 90% is all
    * of them, so the cap follows the 1-row waiters */

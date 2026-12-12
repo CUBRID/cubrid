@@ -65,6 +65,7 @@ namespace cublog
       double t90_ns;		/* time from the broadcast until 90% of them came back */
       double f_ns;		/* one flush, from the daemon's drain to the broadcast, in cycles that synced */
       double capped;		/* share of the windows that closed on the cap */
+      double returners;		/* share of the waiters a broadcast released that were returns, averaged */
     };
 
     constexpr double EMA_WEIGHT = 1.0 / 8;
@@ -89,6 +90,12 @@ namespace cublog
     constexpr double F_INIT_NS = 3000000;
     constexpr double CAPPED_INIT = 0.0;
     constexpr double F_SAMPLE_MAX_RATIO = 2.0;	/* of the F estimate: one long flush cannot set F alone */
+    /* all the released waiters give the T90 sample while fewer than this share of them are returns, on average: 1-row
+     * clients on alternate flushes return 5 of 32, or a quarter with a middle group; on a SATA SSD a mix of 5 1-row
+     * clients in 20 released 12.4 a cycle, 5 of them returns, and waiting for its transaction clients lengthens every
+     * cycle */
+    constexpr double BACK_SAMPLE_RETURNERS_MAX = 0.3;
+    constexpr double RETURNERS_INIT = 1.0;
 
     inline double
     ema (double avg, double sample, double weight = EMA_WEIGHT)
@@ -99,7 +106,7 @@ namespace cublog
     inline estimates
     initial ()
     {
-      return estimates { RHO_INIT, T90_INIT_NS, F_INIT_NS, CAPPED_INIT };
+      return estimates { RHO_INIT, T90_INIT_NS, F_INIT_NS, CAPPED_INIT, RETURNERS_INIT };
     }
 
     /* how long after the broadcast the window may stay open */
@@ -291,13 +298,25 @@ namespace cublog
       return (released * 9 + 9) / 10;
     }
 
-    /* whether the 90% of all the released waiters back is a T90 sample: of fewer than 10 it is all of them, and one
-     * client of a longer transaction back within the longest cap would set the cap; such a broadcast learns from its
-     * returns within the cap alone, and its waiters back after the cap are not waited for */
-    inline bool
-    t90_back_sampled (std::uint64_t released_all)
+    /* the share of returns, released of the released_all waiters, averaged over broadcasts of 10 or more; at most 1,
+     * as a waiter that comes between the two loads of on_drain () can make released the larger */
+    inline estimates
+    learn_at_release (estimates est, std::uint64_t released, std::uint64_t released_all)
     {
-      return t90_return_index (released_all) < released_all;
+      if (t90_return_index (released_all) < released_all)
+	{
+	  est.returners = ema (est.returners, std::min (1.0, (double) released / (double) released_all));
+	}
+      return est;
+    }
+
+    /* whether the 90% of the released_all waiters back is a T90 sample: only while fewer than BACK_SAMPLE_RETURNERS_MAX
+     * of the released waiters are returns on average, and when 90% leaves one out (of fewer than 10 it is all of them,
+     * and one client of a longer transaction would set the cap) */
+    inline bool
+    t90_back_sampled (const estimates &est, std::uint64_t released_all)
+    {
+      return t90_return_index (released_all) < released_all && est.returners < BACK_SAMPLE_RETURNERS_MAX;
     }
 
     /* the F and T90 samples of the cycle a broadcast ends; t90_return_ns is 0 while fewer than 90% are back */
