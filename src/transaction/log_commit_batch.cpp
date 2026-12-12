@@ -229,6 +229,7 @@ namespace cublog
     m_last_drain = { m_arrivals.load (), m_returns.load (), now_ns () };
     m_last_broadcast = { m_last_drain.arrivals, m_last_drain.returns, m_last_drain.returns, m_last_drain.ns };
     m_released = 0;
+    m_guard_skips = 0;
     m_t90_return_seq.store (NO_SEQ);
     m_t90_return_ns.store (0);
     m_t90_back_seq.store (NO_SEQ);
@@ -263,10 +264,11 @@ namespace cublog
     std::uint64_t returned = m_returns.load () - m_last_broadcast.returns;
     std::uint64_t pending = m_arrivals.load () - m_last_drain.arrivals;
     std::int64_t cap;
-    cbp::skip_reason s = cbp::skip_reason_of (m_released, returned, pending, m_estimates, m_cycle, urgent_pending (),
-			 pack (log_Gl.append.get_nxio_lsa ()) >= open_lsa, start - m_last_broadcast.ns,
-			 m_max_wait_ns, &cap);
+    cbp::skip_reason s = cbp::skip_reason_of (m_released, returned, pending, m_estimates, m_guard_skips,
+			 urgent_pending (), pack (log_Gl.append.get_nxio_lsa ()) >= open_lsa,
+			 start - m_last_broadcast.ns, m_max_wait_ns, &cap);
 
+    m_guard_skips = cbp::guard_skips_after (s, m_guard_skips);
     if (s != cbp::skip_reason::NONE)
       {
 	m_estimates = cbp::learn_at_skip (m_estimates, s, m_released, returned);
@@ -359,7 +361,6 @@ namespace cublog
     m_back_until_ns.store (now + cbp::longest_cap_ns (m_estimates, m_max_wait_ns));
     m_return_until_ns.store (now + cbp::cap_ns (m_estimates, m_max_wait_ns, false));
     m_epoch.fetch_add (1);
-    m_cycle++;
 
     perfmon_inc_stat (NULL, PSTAT_LOG_COMMIT_BATCH_CYCLES);
     perfmon_add_stat (NULL, PSTAT_LOG_COMMIT_BATCH_RELEASED, released_all);

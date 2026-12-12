@@ -42,36 +42,40 @@ estimates_of (double rho, double t90_us, double f_us, double capped = 0)
   return cbp::estimates { rho, t90_us * 1000, f_us * 1000, capped };
 }
 
+/* the guard_skips at which the rho and capped guards open a probe window */
+static const std::uint64_t PROBE = cbp::PROBE_PERIOD - 1;
+
 static cbp::skip_reason
-skip_of (std::uint64_t released, std::uint64_t returned, const cbp::estimates &est, std::uint64_t cycle,
+skip_of (std::uint64_t released, std::uint64_t returned, const cbp::estimates &est, std::uint64_t guard_skips,
 	 bool urgent_pending = false, bool flushed = false, std::int64_t since_broadcast_ns = 0,
 	 std::int64_t *cap = NULL, std::int64_t max_wait_ns = MAX_WAIT_NS)
 {
   std::int64_t unused;
 
-  return cbp::skip_reason_of (released, returned, 0, est, cycle, urgent_pending, flushed, since_broadcast_ns,
+  return cbp::skip_reason_of (released, returned, 0, est, guard_skips, urgent_pending, flushed, since_broadcast_ns,
 			      max_wait_ns, cap != NULL ? cap : &unused);
 }
 
 static cbp::skip_reason
 queued_of (std::uint64_t released, std::uint64_t returned, std::uint64_t pending, const cbp::estimates &est,
-	   std::uint64_t cycle = 1, std::int64_t since_broadcast_ns = 0)
+	   std::uint64_t guard_skips = 1, std::int64_t since_broadcast_ns = 0)
 {
   std::int64_t unused;
 
-  return cbp::skip_reason_of (released, returned, pending, est, cycle, false, false, since_broadcast_ns, MAX_WAIT_NS,
-			      &unused);
+  return cbp::skip_reason_of (released, returned, pending, est, guard_skips, false, false, since_broadcast_ns,
+			      MAX_WAIT_NS, &unused);
 }
 
 /* one cycle of the daemon with R = 20 and nothing back at the decision: a window that opens closes for reason c
  * with this many back */
 static bool
-run_cycle (cbp::estimates &est, std::uint64_t cycle, std::uint64_t returned,
+run_cycle (cbp::estimates &est, std::uint64_t &guard_skips, std::uint64_t returned,
 	   cbp::close_reason c = cbp::close_reason::GAP)
 {
   const std::uint64_t released = 20;
-  cbp::skip_reason s = skip_of (released, 0, est, cycle);
+  cbp::skip_reason s = skip_of (released, 0, est, guard_skips);
 
+  guard_skips = cbp::guard_skips_after (s, guard_skips);
   if (s != cbp::skip_reason::NONE)
     {
       est = cbp::learn_at_skip (est, s, released, 0);
@@ -109,21 +113,19 @@ test_skip_reason ()
   cbp::estimates low = estimates_of (0.1, 2000, 6000);
 
   CHECK (skip_of (16, 0, low, 1, false, false, 0, &cap, max_wait) == cbp::skip_reason::LOW_RETURN);
-  CHECK (skip_of (16, 0, low, cbp::PROBE_PERIOD - 1, false, false, 0, &cap, max_wait) == cbp::skip_reason::LOW_RETURN);
-  CHECK (skip_of (16, 0, low, cbp::PROBE_PERIOD, false, false, 0, &cap, max_wait) == cbp::skip_reason::NONE
+  CHECK (skip_of (16, 0, low, PROBE - 1, false, false, 0, &cap, max_wait) == cbp::skip_reason::LOW_RETURN);
+  CHECK (skip_of (16, 0, low, PROBE, false, false, 0, &cap, max_wait) == cbp::skip_reason::NONE
 	 && cap == 1500000);
-  CHECK (skip_of (16, 0, low, 2 * cbp::PROBE_PERIOD, false, false, 0, &cap, max_wait) == cbp::skip_reason::NONE
-	 && cap == 1500000);
-  CHECK (skip_of (16, 0, estimates_of (1.0, 2000, 6000), cbp::PROBE_PERIOD, false, false, 0, &cap, max_wait)
+  CHECK (skip_of (16, 0, estimates_of (1.0, 2000, 6000), PROBE, false, false, 0, &cap, max_wait)
 	 == cbp::skip_reason::NONE && cap == 3000000);
   /* the T90 guard comes before the probe */
-  CHECK (skip_of (16, 0, estimates_of (0.1, 200, 300), cbp::PROBE_PERIOD) == cbp::skip_reason::SLOW_RETURN);
+  CHECK (skip_of (16, 0, estimates_of (0.1, 200, 300), PROBE) == cbp::skip_reason::SLOW_RETURN);
 
   /* LATE: the cap passed since the broadcast, the probe cap for a probe */
   CHECK (skip_of (16, 3, sata, 1, false, false, 319999) == cbp::skip_reason::NONE);
   CHECK (skip_of (16, 3, sata, 1, false, false, 320000) == cbp::skip_reason::LATE);
-  CHECK (skip_of (16, 0, low, cbp::PROBE_PERIOD, false, false, 1499999, &cap, max_wait) == cbp::skip_reason::NONE);
-  CHECK (skip_of (16, 0, low, cbp::PROBE_PERIOD, false, false, 1500000, &cap, max_wait) == cbp::skip_reason::LATE);
+  CHECK (skip_of (16, 0, low, PROBE, false, false, 1499999, &cap, max_wait) == cbp::skip_reason::NONE);
+  CHECK (skip_of (16, 0, low, PROBE, false, false, 1500000, &cap, max_wait) == cbp::skip_reason::LATE);
 
   /* READY, nothing appended waits for a flush: after LATE */
   CHECK (skip_of (16, 3, sata, 1, false, true, 0) == cbp::skip_reason::READY);
@@ -301,51 +303,55 @@ test_thresholds ()
 
   /* a steady share below the threshold settles on one probe window in PROBE_PERIOD cycles */
   cbp::estimates est = cbp::initial ();
-  std::uint64_t cycle = 1;
+  std::uint64_t cycle = 1, skips = 0;
   int opened = 0;
 
   for (; cycle <= 50 * cbp::PROBE_PERIOD; cycle++)
     {
-      (void) run_cycle (est, cycle, 5);
+      (void) run_cycle (est, skips, 5);
     }
   CHECK (est.rho < cbp::RHO_MIN);
   for (std::uint64_t end = cycle + 10 * cbp::PROBE_PERIOD; cycle < end; cycle++)
     {
-      opened += run_cycle (est, cycle, 5) ? 1 : 0;
+      opened += run_cycle (est, skips, 5) ? 1 : 0;
     }
   CHECK (opened == 10);
 
   /* a steady share just above it keeps a window in every cycle */
   est = cbp::initial ();
+  skips = 0;
   opened = 0;
   for (cycle = 1; cycle <= 200; cycle++)
     {
-      opened += run_cycle (est, cycle, 7) ? 1 : 0;
+      opened += run_cycle (est, skips, 7) ? 1 : 0;
     }
   CHECK (opened == 200 && est.rho >= cbp::RHO_MIN);
 
   /* near the threshold the window toggles: a probe that sees every waiter back reopens it from the next cycle,
    * two windows that see none close it again until the next probe */
   est = estimates_of (0.29, 200, 3000);
-  CHECK (!run_cycle (est, 1, 20));
-  CHECK (run_cycle (est, cbp::PROBE_PERIOD, 20));
+  skips = 0;
+  CHECK (!run_cycle (est, skips, 20));
+  skips = PROBE;
+  CHECK (run_cycle (est, skips, 20));
   CHECK (est.rho >= cbp::RHO_MIN);
-  CHECK (run_cycle (est, cbp::PROBE_PERIOD + 1, 0));
-  CHECK (run_cycle (est, cbp::PROBE_PERIOD + 2, 0));
+  CHECK (run_cycle (est, skips, 0));
+  CHECK (run_cycle (est, skips, 0));
   CHECK (est.rho < cbp::RHO_MIN);
-  CHECK (!run_cycle (est, cbp::PROBE_PERIOD + 3, 20));
+  CHECK (!run_cycle (est, skips, 20));
 }
 
 /* one cycle with R = 20 on a load whose waiters are all back load_all_back_ns after the broadcast: a window that opens
  * closes on its cap when the cap comes first, with 18 back, else with every waiter back. The estimates other than
  * rho and the capped share stay as given (no broadcast is learned), so the capped guard is tested alone. */
 static bool
-run_cycle_late (cbp::estimates &est, std::uint64_t cycle, std::int64_t load_all_back_ns)
+run_cycle_late (cbp::estimates &est, std::uint64_t &guard_skips, std::int64_t load_all_back_ns)
 {
   const std::uint64_t released = 20;
   std::int64_t cap;
-  cbp::skip_reason s = skip_of (released, 0, est, cycle, false, false, 0, &cap);
+  cbp::skip_reason s = skip_of (released, 0, est, guard_skips, false, false, 0, &cap);
 
+  guard_skips = cbp::guard_skips_after (s, guard_skips);
   if (s != cbp::skip_reason::NONE)
     {
       est = cbp::learn_at_skip (est, s, released, 0);
@@ -369,15 +375,15 @@ test_capped ()
    * would close the probe on the cap by itself */
   CHECK (skip_of (16, 0, estimates_of (1, 200, 3000, cbp::CAPPED_MAX), 1) == cbp::skip_reason::NONE);
   CHECK (skip_of (16, 0, estimates_of (1, 200, 3000, above), 1) == cbp::skip_reason::CAPPED);
-  CHECK (skip_of (16, 0, estimates_of (1, 2000, 6000, 0.5), cbp::PROBE_PERIOD - 1, false, false, 0, &cap, max_wait)
+  CHECK (skip_of (16, 0, estimates_of (1, 2000, 6000, 0.5), PROBE - 1, false, false, 0, &cap, max_wait)
 	 == cbp::skip_reason::CAPPED);
-  CHECK (skip_of (16, 0, estimates_of (1, 2000, 6000, 0.5), cbp::PROBE_PERIOD, false, false, 0, &cap, max_wait)
+  CHECK (skip_of (16, 0, estimates_of (1, 2000, 6000, 0.5), PROBE, false, false, 0, &cap, max_wait)
 	 == cbp::skip_reason::NONE && cap == 3000000);
   /* NVMe, F 100 us and T90 45 us: the probe keeps the 50 us cap */
-  CHECK (skip_of (16, 0, estimates_of (1, 45, 100, 0.5), cbp::PROBE_PERIOD, false, false, 0, &cap)
+  CHECK (skip_of (16, 0, estimates_of (1, 45, 100, 0.5), PROBE, false, false, 0, &cap)
 	 == cbp::skip_reason::NONE && cap == 50000);
   /* both guards: the rho probe's quarter-flush cap */
-  CHECK (skip_of (16, 0, estimates_of (0.1, 2000, 6000, 0.5), cbp::PROBE_PERIOD, false, false, 0, &cap, max_wait)
+  CHECK (skip_of (16, 0, estimates_of (0.1, 2000, 6000, 0.5), PROBE, false, false, 0, &cap, max_wait)
 	 == cbp::skip_reason::NONE && cap == 1500000);
   /* the T90 guard first, then the rho guard names the skip */
   CHECK (skip_of (16, 0, estimates_of (1, 200, 300, 0.9), 1) == cbp::skip_reason::SLOW_RETURN);
@@ -404,31 +410,33 @@ test_capped ()
 
   /* eight windows on the cap in a row close it: 1 - (15/16)^7 = 0.36, 1 - (15/16)^8 = 0.40 */
   cbp::estimates est = cbp::initial ();
-  std::uint64_t cycle = 1;
+  std::uint64_t cycle, skips = 0;
 
   for (int i = 0; i < 8; i++)
     {
-      CHECK (run_cycle (est, cycle++, 10, cbp::close_reason::CAP));
+      CHECK (run_cycle (est, skips, 10, cbp::close_reason::CAP));
     }
-  CHECK (!run_cycle (est, cycle++, 10, cbp::close_reason::CAP));
+  CHECK (!run_cycle (est, skips, 10, cbp::close_reason::CAP));
 
   /* one window in 8 on the cap keeps a window in every cycle; every other one settles on the probes */
   int opened = 0;
 
   est = cbp::initial ();
+  skips = 0;
   for (cycle = 1; cycle <= 50 * cbp::PROBE_PERIOD; cycle++)
     {
-      opened += run_cycle (est, cycle, 20, cycle % 8 == 0 ? cbp::close_reason::CAP : cbp::close_reason::RETURNED);
+      opened += run_cycle (est, skips, 20, cycle % 8 == 0 ? cbp::close_reason::CAP : cbp::close_reason::RETURNED);
     }
   CHECK (opened == (int) (50 * cbp::PROBE_PERIOD) && est.capped <= cbp::CAPPED_MAX);
 
   int windows = 0;
 
   est = cbp::initial ();
+  skips = 0;
   opened = 0;
   for (cycle = 1; cycle <= 60 * cbp::PROBE_PERIOD; cycle++)
     {
-      if (run_cycle (est, cycle, 10, windows % 2 == 0 ? cbp::close_reason::CAP : cbp::close_reason::GAP))
+      if (run_cycle (est, skips, 10, windows % 2 == 0 ? cbp::close_reason::CAP : cbp::close_reason::GAP))
 	{
 	  windows++;
 	  opened += cycle > 50 * cbp::PROBE_PERIOD ? 1 : 0;
@@ -449,57 +457,63 @@ test_capped ()
   const std::uint64_t span = 100 * cbp::PROBE_PERIOD;
 
   est = cbp::initial ();
+  skips = 0;
   opened = 0;
   for (cycle = 1; cycle <= span; cycle++)
     {
-      opened += run_cycle (est, cycle, 20, uniform () < 0.16 ? cbp::close_reason::CAP : cbp::close_reason::RETURNED);
+      opened += run_cycle (est, skips, 20, uniform () < 0.16 ? cbp::close_reason::CAP : cbp::close_reason::RETURNED);
     }
   CHECK (opened > (int) (0.95 * span));
   est = cbp::initial ();
+  skips = 0;
   opened = 0;
   for (cycle = 1; cycle <= span; cycle++)
     {
-      opened += run_cycle (est, cycle, 20, uniform () < 0.5 ? cbp::close_reason::CAP : cbp::close_reason::RETURNED);
+      opened += run_cycle (est, skips, 20, uniform () < 0.5 ? cbp::close_reason::CAP : cbp::close_reason::RETURNED);
     }
   CHECK (opened < (int) (0.1 * span));
 
   /* probes whose returns come back in time open it again: (15/16)^15 = 0.38 from 1 */
   est = estimates_of (1, 200, 3000, 1.0);
+  skips = 0;
   opened = 0;
-  for (cycle = 1; est.capped > cbp::CAPPED_MAX; cycle++)
+  while (est.capped > cbp::CAPPED_MAX)
     {
-      opened += run_cycle (est, cycle, 20, cbp::close_reason::RETURNED);
+      opened += run_cycle (est, skips, 20, cbp::close_reason::RETURNED);
     }
   CHECK (opened == 15);
-  CHECK (run_cycle (est, cycle, 20, cbp::close_reason::RETURNED));
+  CHECK (run_cycle (est, skips, 20, cbp::close_reason::RETURNED));
 
   /* NVMe, F 100 us, T90 45 us: waiters back within the 50 us cap reopen it after 15 probes; back at 60 us, it stays
    * on the probes */
   est = estimates_of (1, 45, 100, 1.0);
+  skips = 0;
   opened = 0;
   for (cycle = 1; cycle <= 16 * cbp::PROBE_PERIOD && est.capped > cbp::CAPPED_MAX; cycle++)
     {
-      opened += run_cycle_late (est, cycle, 45000) ? 1 : 0;
+      opened += run_cycle_late (est, skips, 45000) ? 1 : 0;
     }
   CHECK (opened == 15 && est.capped <= cbp::CAPPED_MAX);
-  CHECK (run_cycle_late (est, cycle, 45000));
+  CHECK (run_cycle_late (est, skips, 45000));
   est = estimates_of (1, 45, 100, 1.0);
+  skips = 0;
   opened = 0;
   for (cycle = 1; cycle <= 10 * cbp::PROBE_PERIOD; cycle++)
     {
-      opened += run_cycle_late (est, cycle, 60000) ? 1 : 0;
+      opened += run_cycle_late (est, skips, 60000) ? 1 : 0;
     }
   CHECK (opened == 10 && est.capped > cbp::CAPPED_MAX);
 
   /* a period of no returns does not leave the capped share behind: once rho is back, the window opens */
   est = estimates_of (0.1, 200, 3000, 0.0);
+  skips = 0;
   for (cycle = 1; cycle <= 20 * cbp::PROBE_PERIOD; cycle++)
     {
-      (void) run_cycle (est, cycle, 0, cbp::close_reason::CAP);
+      (void) run_cycle (est, skips, 0, cbp::close_reason::CAP);
     }
   CHECK (est.capped == 0.0 && est.rho < cbp::RHO_MIN);
   est.rho = 1.0;
-  CHECK (run_cycle (est, cycle, 20, cbp::close_reason::RETURNED));
+  CHECK (run_cycle (est, skips, 20, cbp::close_reason::RETURNED));
 }
 
 /* the first three: the estimates and counts at the decision, averaged over the windows of traced runs on a SATA SSD */
@@ -526,8 +540,39 @@ test_queued ()
   CHECK (queued_of (2, 2, 100, est) == cbp::skip_reason::READY);
   CHECK (queued_of (2, 0, 100, estimates_of (1, 1500, 3000)) == cbp::skip_reason::SLOW_RETURN);
   CHECK (queued_of (2, 0, 100, estimates_of (0.1, 100, 3000)) == cbp::skip_reason::QUEUED);
-  CHECK (queued_of (2, 0, 100, estimates_of (1, 100, 3000, 0.9), cbp::PROBE_PERIOD) == cbp::skip_reason::QUEUED);
+  CHECK (queued_of (2, 0, 100, estimates_of (1, 100, 3000, 0.9), PROBE) == cbp::skip_reason::QUEUED);
   CHECK (queued_of (2, 0, 100, est, 1, 10 * MAX_WAIT_NS) == cbp::skip_reason::QUEUED);
+
+  /* 64 one-row clients on a SATA SSD after a run of faster flushes left capped at 0.41, traced: they ride alternate
+   * flushes in groups of 9 and 55 (of which R counts the 50 back within the cap, with 8 of the 9 waiting), and
+   * QUEUED skips the cycle that releases the 9; the probe comes in the other one, whichever comes first */
+  for (std::uint64_t first = 0; first < 2; first++)
+    {
+      std::uint64_t skips = 0, cycle;
+      cbp::skip_reason s = cbp::skip_reason::NONE;
+
+      est = estimates_of (1, 300, 2800, 0.41);
+      for (cycle = first; cycle < first + 2 * cbp::PROBE_PERIOD; cycle++)
+	{
+	  bool nine = cycle % 2 == 0;
+
+	  s = queued_of (nine ? 9 : 50, 0, nine ? 55 : 8, est, skips);
+	  skips = cbp::guard_skips_after (s, skips);
+	  if (s == cbp::skip_reason::NONE)
+	    {
+	      break;
+	    }
+	  CHECK (s == (nine ? cbp::skip_reason::QUEUED : cbp::skip_reason::CAPPED));
+	}
+      CHECK (s == cbp::skip_reason::NONE && cycle % 2 == 1 && skips == 0);
+    }
+
+  /* other skips leave the guards' count as it was; a window resets it */
+  CHECK (cbp::guard_skips_after (cbp::skip_reason::CAPPED, 5) == 6);
+  CHECK (cbp::guard_skips_after (cbp::skip_reason::LOW_RETURN, 5) == 6);
+  CHECK (cbp::guard_skips_after (cbp::skip_reason::QUEUED, 5) == 5);
+  CHECK (cbp::guard_skips_after (cbp::skip_reason::LATE, PROBE) == PROBE);
+  CHECK (cbp::guard_skips_after (cbp::skip_reason::NONE, PROBE) == 0);
 }
 
 static void
@@ -573,6 +618,8 @@ cycles_of (cbp::estimates est, std::vector<std::int64_t> back_us, bool backs, st
   const std::int64_t flush_ns = 2500000, broadcast_ns = 1000000000;
   const std::uint64_t cycles = 8 * cbp::PROBE_PERIOD;
 
+  std::uint64_t skips = 0;
+
   std::sort (back_us.begin (), back_us.end ());
   *released = 0;
   *windows = 0;
@@ -586,7 +633,10 @@ cycles_of (cbp::estimates est, std::vector<std::int64_t> back_us, bool backs, st
 	{
 	  r += b * 1000 <= deadline;
 	}
-      if (skip_of (*released, 0, est, cycle, false, false, 0, &cap) == cbp::skip_reason::NONE)
+      cbp::skip_reason s = skip_of (*released, 0, est, skips, false, false, 0, &cap);
+
+      skips = cbp::guard_skips_after (s, skips);
+      if (s == cbp::skip_reason::NONE)
 	{
 	  bool in_cap = r >= *released && back_us[*released - 1] * 1000 <= cap;
 

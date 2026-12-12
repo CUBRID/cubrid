@@ -139,10 +139,11 @@ namespace cublog
     }
 
     /* whether to open a window, one that may stay open *cap after the broadcast; pending = the flush requests since
-     * the last drain, returns included; flushed = nothing appended waits for a flush */
+     * the last drain, returns included; guard_skips = the cycles the rho and capped guards skipped since the last
+     * window; flushed = nothing appended waits for a flush */
     inline skip_reason
     skip_reason_of (std::uint64_t released, std::uint64_t returned, std::uint64_t pending, const estimates &est,
-		    std::uint64_t cycle, bool urgent_pending, bool flushed, std::int64_t since_broadcast_ns,
+		    std::uint64_t guard_skips, bool urgent_pending, bool flushed, std::int64_t since_broadcast_ns,
 		    std::int64_t max_wait_ns, std::int64_t *cap)
     {
       bool probe = false;
@@ -171,7 +172,9 @@ namespace cublog
 	}
       if (est.rho < RHO_MIN || est.capped > CAPPED_MAX)
 	{
-	  if (cycle % PROBE_PERIOD != 0)
+	  /* the probe comes after PROBE_PERIOD - 1 of the guards' skips and stays due until a window opens; by cycle
+	   * number, it can fall for good on the cycles QUEUED skips, as with two client groups on alternate flushes */
+	  if (guard_skips < PROBE_PERIOD - 1)
 	    {
 	      return est.rho < RHO_MIN ? skip_reason::LOW_RETURN : skip_reason::CAPPED;
 	    }
@@ -188,6 +191,17 @@ namespace cublog
 	  return skip_reason::READY;
 	}
       return skip_reason::NONE;
+    }
+
+    /* guard_skips after a cycle that ended with s */
+    inline std::uint64_t
+    guard_skips_after (skip_reason s, std::uint64_t guard_skips)
+    {
+      if (s == skip_reason::NONE)
+	{
+	  return 0;
+	}
+      return s == skip_reason::LOW_RETURN || s == skip_reason::CAPPED ? guard_skips + 1 : guard_skips;
     }
 
     /* close when no return came for this long: past it, waiting lowers the commits per unit of time */

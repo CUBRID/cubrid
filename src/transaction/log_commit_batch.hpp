@@ -148,7 +148,7 @@ namespace cublog
       alignas (64) drain_mark m_last_drain {0, 0, 0};
       broadcast_mark m_last_broadcast {0, 0, 0, 0};
       std::uint64_t m_released = 0;	/* R: waiters the last broadcast released whose wait was a return */
-      std::uint64_t m_cycle = 0;
+      std::uint64_t m_guard_skips = 0;	/* cycles the rho and capped guards skipped since the last window */
       std::int64_t m_max_wait_ns = 0;
       commit_batch_policy::estimates m_estimates = commit_batch_policy::initial ();
       bool m_mutex_created = false;	/* the window stays disabled unless both were created */
