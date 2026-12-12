@@ -994,9 +994,16 @@ typedef enum
   ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x1 << 8,	/* an index scan reads its heap rows in file order, through a bitmap
 						 * of the rows the index found (CBRD-28032) */
   ACCESS_SPEC_FLAG_SHARED_VIEW_READER = 0x1 << 9,	/* reads the result of its share group's producer (CBRD-27351) */
-  ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER = 0x1 << 10	/* the workers of a parallel scan of it call a stored procedure
+  ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER = 0x1 << 10,	/* the workers of a parallel scan of it call a stored procedure
 							 * not declared PARALLEL_ENABLE: it runs in parallel only
 							 * with a helper connection for each worker */
+  ACCESS_SPEC_FLAG_PARALLEL_HELPER_MERGES = 0x1 << 11	/* only such a procedure, in the output list or in an
+							 * aggregate argument, keeps the workers of a parallel
+							 * scan of it from building the list or aggregating: with
+							 * a helper connection for each they do (as
+							 * ACCESS_SPEC_FLAG_MERGEABLE_LIST, or for a BUILDVALUE_PROC
+							 * ACCESS_SPEC_FLAG_BUILDVALUE_OPT); without, the scan is as
+							 * its other flags say */
 } ACCESS_SPEC_FLAG;
 
 #define ACCESS_SPEC_IS_FLAGED(spec, f)		((ACCESS_SPEC_FLAGS(spec) & (int) (f)) != 0)
@@ -1518,6 +1525,8 @@ struct xasl_node
 #if defined (CS_MODE) || defined (SA_MODE)
   int projected_size;		/* # of bytes per result tuple */
   double cardinality;		/* estimated cardinality of result */
+  double scan_cardinality;	/* estimated rows of the scans, which the output list is evaluated for; unlike
+				 * cardinality, before GROUP BY and aggregation */
 #endif
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
