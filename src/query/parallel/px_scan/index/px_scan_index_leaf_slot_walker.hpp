@@ -112,7 +112,7 @@ namespace parallel_index_scan
       void release_bitmap_page (THREAD_ENTRY *thread_p);
       bool keeps_bitmap_page () const
       {
-	return m_scan_id->s.isid.keep_heap_page;
+	return m_scan_id->s.isid.bitmap_keep_page;
       }
       /* ... a scan that keeps no page still keeps it over its own filter when no expression of its node starts a
        * statement or waits: the page goes when a row leaves the scan, not with each row the filter drops */

@@ -91,6 +91,7 @@ namespace cubpl
     , m_last_conn_epoch (CONN_EPOCH_NEVER)
     , m_stack_idx {-1}
     , m_interrupt_id (NO_ERROR)
+    , m_call_deadline {0}
     , m_id (id)
   {
     m_exec_stack.reserve (METHOD_MAX_RECURSION_DEPTH + 1);
@@ -432,7 +433,10 @@ namespace cubpl
     {
       return !channel.in_use && (channel.conn->status != CONN_OPEN || css_is_shutdowning_server ());
     };
-    cubthread::concurrency_slot_pool *holder = thread_concurrency_slot_release (thread_p);
+    void *holder = nullptr;
+
+    /* the wait is as long as the helper connection lives: the slot is given up when the worker pool needs it */
+    thread_slot_remote_wait_begin (thread_p, holder);
 
     {
       std::unique_lock<std::mutex> ulock (m_mutex_channel);
@@ -447,7 +451,7 @@ namespace cubpl
       m_channels.erase (std::find (m_channels.begin (), m_channels.end (), &channel));
     }
 
-    thread_concurrency_slot_acquire (thread_p, holder);
+    thread_slot_remote_wait_end (thread_p, holder);
   }
 
   /*
@@ -660,6 +664,13 @@ namespace cubpl
   void
   session::clear_interrupt ()
   {
+    clear_interrupt_reason ();
+    m_call_deadline = 0;
+  }
+
+  void
+  session::clear_interrupt_reason ()
+  {
     m_interrupt_id = NO_ERROR;
     m_interrupt_msg.clear ();
   }
@@ -705,6 +716,25 @@ namespace cubpl
     std::lock_guard<std::mutex> lock (m_mutex_stack);
     // px executions live in m_stack_map only (see create_px_stack ())
     return !m_stack_map.empty ();
+  }
+
+  INT64
+  session::get_call_deadline ()
+  {
+    return m_call_deadline;
+  }
+
+  void
+  session::set_call_deadline (INT64 deadline)
+  {
+    m_call_deadline = deadline;
+  }
+
+  bool
+  session::is_call_deadline_passed ()
+  {
+    INT64 deadline = m_call_deadline;
+    return deadline > 0 && deadline < log_get_clock_msec ();
   }
 
   query_cursor *

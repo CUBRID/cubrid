@@ -165,6 +165,14 @@ struct load_args
 /* er_message keeps a reference to its logging flag; the provider's kept error never logs. */
 static const bool bt_load_er_message_logging = false;
 
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+/* FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD: the last leaf that a no-logging build left dirty for its gate, as
+ * volid << 32 | pageid, or -1 */
+/* *INDENT-OFF* */
+static std::atomic<std::int64_t> bt_load_Fi_left_page (-1);
+/* *INDENT-ON* */
+#endif /* !NDEBUG && SERVER_MODE */
+
 typedef enum bt_load_slot_state
 {
   BT_LOAD_SLOT_IDLE = 0,
@@ -289,9 +297,8 @@ struct btree_scan_partition_info
 class index_builder_loader_context : public cubthread::entry_manager
 {
   public:
-    std::atomic_bool m_has_error;
-    std::atomic<std::uint64_t> m_tasks_executed;
-    int m_error_code;
+    std::atomic_bool m_has_error;			/* set by a failed task; cleared only when the build starts */
+    std::atomic<std::uint64_t> m_tasks_executed;	/* a failed task sets m_has_error before it adds itself here */
     const TP_DOMAIN *m_key_type;
     css_conn_entry *m_conn;
 
@@ -354,6 +361,8 @@ static int btree_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID 
 			   BT_LOAD_PAGE_LOG_MODE mode);
 static int bt_load_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID * vfid, PAGE_PTR page_ptr,
 			     BT_LOAD_PAGE_LOG_MODE mode, LOG_RCVINDEX rcvindex, int offset, int length);
+static bool bt_load_fi_leave_page_dirty (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr);
+static void bt_load_fi_hold_write_of_left_page (THREAD_ENTRY * thread_p);
 static LOG_PRIOR_NODE *bt_load_make_log_record (THREAD_ENTRY * thread_p, LOG_RECTYPE rectype, LOG_RCVINDEX rcvindex,
 						VFID * vfid, PAGE_PTR page_ptr, int offset, int length,
 						const char *data);
@@ -1764,6 +1773,8 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
        * drains the DWB when enabled).  A loaddb-only build has no concurrent traffic to
        * shield, so the global gate is the simplest correct form; most of those pages were
        * already written through right after their unfix, so the residue here is small.
+       * The pool flush also waits for a page that another thread (a checkpoint, the flush daemon) is writing:
+       * that page is not dirty any more, and without the DWB its write can still be on the way to the disk.
        * The order is: pool flush first, DWB drain + fsync second, barrier record append only after success.
        *
        * The barrier is appended as a commit-time postpone instead of a plain redo record, so that
@@ -1771,7 +1782,8 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
        * sysop region that was rolled back, and log_sysop_attach_to_outer () below hands this one
        * to the outer transaction's postpone list.
        */
-      if (pgbuf_flush_all (thread_p, NULL_VOLID) != NO_ERROR)
+      bt_load_fi_hold_write_of_left_page (thread_p);
+      if (pgbuf_flush_all_and_wait_ongoing_writes (thread_p, NULL_VOLID) != NO_ERROR)
 	{
 	  goto error;
 	}
@@ -2775,7 +2787,7 @@ bt_load_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID * vfid, P
    * comes from the explicit gate in xbtree_load_index, not from this function.
    */
   pgbuf_set_dirty (thread_p, page_ptr, DONT_FREE);
-  if (mode == BT_LOAD_LOG_NO_REDO && load_args->provider != NULL)
+  if (mode == BT_LOAD_LOG_NO_REDO && load_args->provider != NULL && !bt_load_fi_leave_page_dirty (thread_p, page_ptr))
     {
       /*
        * Write-through: submit the finished index page to the ordinary flush path now (write
@@ -2803,6 +2815,80 @@ bt_load_log_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VFID * vfid, P
       return bt_load_provider_post_mail (load_args->provider, &vpid, node);
     }
   return NO_ERROR;
+}
+
+/*
+ * bt_load_fi_leave_page_dirty () - a test makes a no-logging build leave its finished pages dirty, instead of writing
+ *                                  them through, so that the gate must write them; the last leaf is remembered
+ *                                  (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD)
+ *   return: true if the caller must not write the page through
+ *   page_ptr(in): the finished page
+ *
+ * Note: A page can come here more than once (a leaf first comes when it is started), so every page is left, not
+ *       only one. Only a leaf is remembered: the final copy of the root goes to the log, so recovery rebuilds it.
+ */
+static bool
+bt_load_fi_leave_page_dirty (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr)
+{
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+  BTREE_NODE_HEADER *header;
+  VPID vpid;
+
+  if (FI_INSERTED (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD))
+    {
+      if (pgbuf_get_page_ptype (thread_p, page_ptr) == PAGE_BTREE)
+	{
+	  header = btree_get_node_header (thread_p, page_ptr);
+	  if (header != NULL && header->node_level == 1)
+	    {
+	      pgbuf_get_vpid (page_ptr, &vpid);
+	      bt_load_Fi_left_page.store (((std::int64_t) vpid.volid << 32) | (std::uint32_t) vpid.pageid);
+	    }
+	}
+      return true;
+    }
+#endif /* !NDEBUG && SERVER_MODE */
+  return false;
+}
+
+/*
+ * bt_load_fi_hold_write_of_left_page () - before the gate, a test wakes the checkpoint and waits until the checkpoint
+ *                                         has copied the last leaf that bt_load_fi_leave_page_dirty () left and
+ *                                         stops before it writes it (FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD)
+ *   return: void
+ */
+static void
+bt_load_fi_hold_write_of_left_page (THREAD_ENTRY * thread_p)
+{
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+  std::int64_t left_page = bt_load_Fi_left_page.exchange (-1);
+  VPID vpid;
+  int i;
+
+  if (left_page == -1)
+    {
+      return;
+    }
+  vpid.volid = (VOLID) (left_page >> 32);
+  vpid.pageid = (PAGEID) (left_page & 0xffffffff);
+
+  pgbuf_fi_arm_write_hold (&vpid);
+  for (i = 0; i < 600 && !pgbuf_fi_is_write_held (); i++)
+    {
+      if (i % 10 == 0)
+	{
+	  /* a checkpoint that was running when the page was armed may have passed the page */
+	  log_wakeup_checkpoint_daemon ();
+	}
+      thread_sleep (100);
+    }
+  if (!pgbuf_fi_is_write_held ())
+    {
+      pgbuf_fi_arm_write_hold (NULL);
+      er_log_debug (ARG_FILE_LINE, "btree load: no checkpoint wrote page %d|%d before the gate\n",
+		    VPID_AS_ARGS (&vpid));
+    }
+#endif /* !NDEBUG && SERVER_MODE */
 }
 
 /*
@@ -7908,7 +7994,6 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
   scancache->cache_last_fix_page = false;
 
   load_context.m_has_error = false;
-  load_context.m_error_code = NO_ERROR;
   load_context.m_tasks_executed = 0UL;
   load_context.m_key_type = key_type;
   load_context.m_conn = thread_p->conn_entry;
@@ -8002,7 +8087,7 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	{
 	  /* Also stop all threads. */
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
-	  ret = load_context.m_error_code;
+	  ret = ER_IB_ERROR_ABORT;
 	  break;
 	}
     }
@@ -8021,11 +8106,11 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	{
 	  bool dummy_continue_checking = true;
 
-	  if (load_context.m_has_error != NO_ERROR)
+	  if (load_context.m_has_error)
 	    {
 	      /* Also stop all threads. */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
-	      ret = load_context.m_error_code;
+	      ret = ER_IB_ERROR_ABORT;
 	      break;
 	    }
 
@@ -8041,6 +8126,14 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	    }
 	}
       while (load_context.m_tasks_executed != tasks_started);
+
+      /* The last task can fail and count itself as executed while this thread sleeps, which ends the loop above
+       * before it reads the flag again. A task sets the flag before it counts itself, so the flag is set by now. */
+      if (ret == NO_ERROR && load_context.m_has_error)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
+	  ret = ER_IB_ERROR_ABORT;
+	}
     }
 
   PERF_UTIME_TRACKER_TIME (thread_p, &time_online_index, PSTAT_BT_ONLINE_LOAD);
@@ -8094,7 +8187,6 @@ index_builder_loader_task::index_builder_loader_task (const BTID *btid, const OI
   BTID_COPY (&m_btid, btid);
   COPY_OID (&m_class_oid, class_oid);
   m_unique_pk = unique_pk;
-  m_load_context.m_has_error = false;
   m_memsize = 0;
 }
 
@@ -8164,16 +8256,17 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
 
   while (m_insert_list.m_curr_pos < (int) m_insert_list.m_sorted_keys_oids.size ())
     {
-      ret = btree_online_index_list_dispatcher (&thread_ref, &m_btid, &m_class_oid, &m_insert_list,
-					        m_unique_pk, BTREE_OP_ONLINE_INDEX_IB_INSERT, NULL);
+      ret = FI_TEST (&thread_ref, FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL, 0);
+      if (ret == NO_ERROR)
+	{
+	  ret = btree_online_index_list_dispatcher (&thread_ref, &m_btid, &m_class_oid, &m_insert_list,
+						    m_unique_pk, BTREE_OP_ONLINE_INDEX_IB_INSERT, NULL);
+	}
 
       if (ret != NO_ERROR)
 	{
-	  if (!m_load_context.m_has_error.exchange (true))
-	    {
-	      m_load_context.m_error_code = ret;
-	      // TODO: We need a mechanism to also copy the error message!!
-	    }
+	  // TODO: We need a mechanism to also copy the error code and message!!
+	  m_load_context.m_has_error = true;
 	  break;
 	}
 
@@ -8201,6 +8294,8 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
       _er_log_debug (ARG_FILE_LINE, "Finished task; loaded %zu keys\n", key_count);
     }
 
+  /* After a failure, the flag is set above. Keep it before this count: the builder reads the flag after it sees
+   * every task counted. */
   m_load_context.m_tasks_executed++;
 }
 // *INDENT-ON*

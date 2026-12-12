@@ -187,10 +187,10 @@ extern T_SRV_HANDLE *hm_find_srv_handle (int h_id);
 extern void hm_qresult_clear (T_QUERY_RESULT * q_result);
 extern void hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag);
 extern void hm_session_free (T_SRV_HANDLE * srv_handle);
-extern void *hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *error);
-extern void hm_stmt_cache_keep (const char *sql, char flag, char auto_commit_mode, void *session);
+extern void *hm_stmt_cache_take (const char *sql, int variant, int *error);
+extern void hm_stmt_cache_keep (const char *sql, int variant, void *session);
 extern void hm_stmt_cache_clear (void);
-extern void hm_stmt_cache_record (const char *sql, char flag, char auto_commit_mode, void *session);
+extern void hm_stmt_cache_record (const char *sql, int variant, void *session);
 extern void hm_col_update_info_clear (T_COL_UPDATE_INFO * col_update_info);
 extern void hm_col_update_info_free (T_QUERY_RESULT * q_result);
 #if defined (ENABLE_UNUSED_FUNCTION)
