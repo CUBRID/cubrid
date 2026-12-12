@@ -4537,6 +4537,13 @@ qo_reset_location (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *cont
 {
   RESET_LOCATION_INFO *infop = (RESET_LOCATION_INFO *) arg;
 
+  if (PT_IS_QUERY (node))
+    {
+      /* a location in a subquery refers to a spec of its own FROM */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
   if (node->node_type == PT_EXPR && node->info.expr.location >= infop->start && node->info.expr.location <= infop->end)
     {
       node->info.expr.location = 0;
