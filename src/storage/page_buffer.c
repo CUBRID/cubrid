@@ -12753,6 +12753,8 @@ pgbuf_flush_page_and_neighbors_fb (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, 
   bool monitored = false;
 #endif /* ENABLE_SYSTEMTAP */
 
+  *flushed_pages = 0;
+
 #if defined(ENABLE_SYSTEMTAP)
   query_id = qmgr_get_current_query_id (thread_p);
   if (query_id != NULL_QUERY_ID)
