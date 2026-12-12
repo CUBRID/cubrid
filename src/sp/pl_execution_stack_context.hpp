@@ -89,12 +89,16 @@ namespace cubpl
        * and code that runs after the SP returns must reach the same verdict as code that ran
        * before it. */
       bool m_is_px_worker;
-      /* The helper connection of the session that a stack of a px worker sends its callbacks through, taken for as
-       * long as the stack lives; nullptr for none. */
+      /* The helper connection of the session that a stack of a px worker sends its callbacks through, taken at the
+       * first callback and kept for as long as the stack lives; nullptr for none. A procedure that sends no callback
+       * takes none. */
       callback_channel *m_channel;
+      /* the execution rights to change to when the channel is taken (defer_exec_rights ()); nullptr for none */
+      const char *m_deferred_auth;
 
       int reject_client_callback (bool reply_to_java);
 #if defined (SERVER_MODE)
+      bool claim_channel ();
       int send_through_channel (const cubmem::extensible_block &mem);
       int send_through_channel (const xs_callback_func &func, const cubmem::extensible_block &mem);
       void release_channel ();
@@ -115,7 +119,7 @@ namespace cubpl
       ~execution_stack ();
 
 #if defined (SERVER_MODE)
-      void claim_channel ();
+      bool defer_exec_rights (const char *auth_name);
 #endif
 
       /* getters */
@@ -165,13 +169,10 @@ namespace cubpl
        * created. */
       bool is_server_side_sql_forbidden () const
       {
-	if (m_is_px_worker)
-	  {
-	    /* CAS answers only the request id of its own thread, which a px worker does not have, so a
-	     * callback would wait forever (CBRD-27596). An SP not declared PARALLEL_ENABLE gets to a px
-	     * worker only with a helper connection (executor::executor ()), which answers it. */
-	    return m_channel == nullptr;
-	  }
+	/* CAS answers only the request id of its own thread, which a px worker does not have, so a callback of a px
+	 * worker would wait forever (CBRD-27596). An SP not declared PARALLEL_ENABLE gets to a px worker only in a
+	 * scan that set helper connections aside for its workers (ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER); its
+	 * callbacks go to one of them (claim_channel ()), and are refused if there is none. */
 	return m_is_parallel_enabled_sp;
       }
 
@@ -193,8 +194,12 @@ namespace cubpl
 	  }
 
 #if defined (SERVER_MODE)
-	if (m_channel != nullptr)
+	if (m_is_px_worker)
 	  {
+	    if (m_channel == nullptr && !claim_channel ())
+	      {
+		return reject_client_callback (false);
+	      }
 	    return send_through_channel (pack_data (m_client_header, std::forward<Args> (args)...));
 	  }
 #endif
@@ -211,8 +216,12 @@ namespace cubpl
 	  }
 
 #if defined (SERVER_MODE)
-	if (m_channel != nullptr)
+	if (m_is_px_worker)
 	  {
+	    if (m_channel == nullptr && !claim_channel ())
+	      {
+		return reject_client_callback (true);
+	      }
 	    return send_through_channel (func, pack_data (m_client_header, std::forward<Args> (args)...));
 	  }
 #endif

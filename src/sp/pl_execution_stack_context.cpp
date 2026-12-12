@@ -52,16 +52,51 @@ namespace cubpl
     m_java_header.id = sess->get_id ();
 
     m_channel = nullptr;
+    m_deferred_auth = nullptr;
   }
 
 #if defined (SERVER_MODE)
-  /* a stack of a px worker takes a helper connection of the session, if the session has one. Out of
-   * session::m_mutex_stack: it may wait for the stack that has the channel, which takes that mutex. */
-  void
+  /*
+   * execution_stack::defer_exec_rights () - leave the change of the execution rights to the time the stack takes
+   *   its channel
+   *   return: true if the change is left (the caller does not send it)
+   *   auth_name (in): the rights to change to, or NULL to restore them
+   *
+   * Note: the rights are changed in the client that answers the callbacks, which a stack of a px worker has only
+   *   from its first callback on. A procedure that sends none changes no rights and takes no channel.
+   */
+  bool
+  execution_stack::defer_exec_rights (const char *auth_name)
+  {
+    if (!m_is_px_worker || m_channel != nullptr)
+      {
+	return false;
+      }
+    m_deferred_auth = auth_name;
+    return true;
+  }
+
+  /* a stack of a px worker takes a helper connection of the session at its first callback, and changes the execution
+   * rights there. Out of session::m_mutex_stack: it may wait for the stack that has the channel, which takes that
+   * mutex.
+   *   return: false if the session has no channel or the thread is interrupted */
+  bool
   execution_stack::claim_channel ()
   {
     assert (m_is_px_worker && m_channel == nullptr);
     m_channel = m_session->claim_callback_channel (m_thread_p);
+    if (m_channel == nullptr)
+      {
+	return false;
+      }
+
+    if (m_deferred_auth != nullptr)
+      {
+	cubmethod::header header (m_client_header.id, METHOD_REQUEST_CALLBACK);
+	(void) send_through_channel (pack_data (header, METHOD_CALLBACK_CHANGE_RIGHTS, 0, std::string (m_deferred_auth)));
+	m_deferred_auth = nullptr;
+      }
+    return true;
   }
 
   int
