@@ -27,6 +27,7 @@
 
 #include "dbtype_def.h"
 #include "oos_file.hpp"		// oos_chain_ref
+#include "span.hpp"
 #include "storage_common.h"	// RECDES
 
 #include <vector>
@@ -34,6 +35,7 @@
 /* Address membership: true iff head_oid is the head OOS OID of some reference in refs. Only the address is
  * compared, never the identity stamp, so a caller keeping "whatever the new image still names" keeps a
  * chain by location alone. */
+extern bool oos_refs_contain_head_oid (cubbase::span<const oos_chain_ref> refs, const OID *head_oid);
 extern bool oos_refs_contain_head_oid (const std::vector<oos_chain_ref> &refs, const OID *head_oid);
 
 #if !defined (NDEBUG)
