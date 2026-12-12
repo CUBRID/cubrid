@@ -169,6 +169,8 @@ static void lob_locator_put_meta (const char *locator, std::string &meta_name); 
 static bool lob_locator_key_is_system_generated (const char *key);
 static void lob_locator_set_tree_key (lob_locator_entry &entry, const char *locator);
 static void lob_locator_free (lob_locator_entry *&entry);
+static void tx_lob_postpone_committed_file_delete (cubthread::entry *thread_p, const char *locator);
+static void tx_lob_locator_postpone_committed_deletes (cubthread::entry *thread_p, log_tdes *tdes);
 static int lob_locator_cmp (const lob_locator_entry *e1, const lob_locator_entry *e2);
 /* RB_PROTOTYPE_STATIC declares red-black tree functions. see base/rb_tree.h */
 RB_PROTOTYPE_STATIC (lob_rb_root, lob_locator_entry, head, lob_locator_cmp);
@@ -451,6 +453,84 @@ lob_locator_free (lob_locator_entry *&entry)
   entry = NULL;
 }
 
+/*
+ * tx_lob_postpone_committed_file_delete () - postpone, at commit, the delete of a file that an earlier transaction
+ *                                           committed
+ *
+ *   thread_p(in):
+ *   locator(in): the file
+ *
+ * Rows of other transactions point to the file until this commit is on disk, and old snapshots see those rows, so
+ * the file is deleted after both, by vacuum (SA_MODE: after the commit is on disk).
+ */
+static void
+tx_lob_postpone_committed_file_delete (cubthread::entry *thread_p, const char *locator)
+{
+  /* A transaction that is not active, or log_No_logging, runs the postpone at once. A participant of a two-phase
+   * commit logged its postpones before it prepared (tx_lob_locator_prepare); the coordinator (dblink) commits locally
+   * while still active. */
+  if (vacuum_log_es_delete_postpone (thread_p, locator) != NO_ERROR)
+    {
+      /* Keep the file: a leak, never a row pointing to a deleted file. Leave a trace of it in the error log
+       * (a warning is not logged unless error_log_warning is set). */
+      er_clear ();
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB file kept (cannot log its delete)",
+	      locator);
+      er_clear ();
+    }
+}
+
+/*
+ * tx_lob_locator_postpone_committed_deletes () - postpone the delete of every file that this transaction deleted and
+ *                                                an earlier transaction committed, and forget its entry
+ *
+ *   thread_p(in):
+ *   tdes(in): the transaction
+ *
+ * The one place of the commit rule of LOB_TRANSIENT_DELETED, for a commit and for the prepare of a participant.
+ */
+static void
+tx_lob_locator_postpone_committed_deletes (cubthread::entry *thread_p, log_tdes *tdes)
+{
+  lob_locator_entry *entry, *next;
+
+  for (entry = RB_MIN (lob_rb_root, &tdes->lob_locator_root); entry != NULL; entry = next)
+    {
+      next = RB_NEXT (lob_rb_root, &tdes->lob_locator_root, entry);
+
+      if (entry->top->state == LOB_TRANSIENT_DELETED)
+	{
+	  tx_lob_postpone_committed_file_delete (thread_p, entry->top->locator);
+	  RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
+	  lob_locator_free (entry);
+	}
+    }
+}
+
+/*
+ * tx_lob_locator_prepare () - log, before a participant of a two-phase commit prepares, the delete of the files that
+ *                             it deleted and an earlier transaction committed
+ *
+ *   thread_p(in):
+ *   tdes(in): the transaction, still active
+ *
+ * A prepared transaction is not active, so a postpone it logs at commit runs at once, before its commit record; a
+ * crash then leaves the in-doubt transaction, whose old row versions point to the file, while vacuum may have deleted
+ * the file. Logged before the prepare record, the postpone runs after the commit record with postpone, like the
+ * postpone of a local transaction. An abort after the prepare discards it and keeps the file.
+ */
+void
+tx_lob_locator_prepare (cubthread::entry *thread_p, log_tdes *tdes)
+{
+  if (tdes == NULL)
+    {
+      return;
+    }
+
+  assert (LOG_ISTRAN_ACTIVE (tdes));
+  tx_lob_locator_postpone_committed_deletes (thread_p, tdes);
+}
+
 void
 tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit, LOG_LSA *savept_lsa)
 {
@@ -460,6 +540,11 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
   if (tdes == NULL)
     {
       return;
+    }
+
+  if (at_commit)
+    {
+      tx_lob_locator_postpone_committed_deletes (thread_p, tdes);
     }
 
   for (entry = RB_MIN (lob_rb_root, &tdes->lob_locator_root); entry != NULL; entry = next)
@@ -510,32 +595,42 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 		}
 	    }
 
-	  /* delete the locator to be created */
-	  if ((savept_lsa == NULL || LSA_GE (&entry->top->savept_lsa, savept_lsa))
-	      && entry->top->state != LOB_TRANSIENT_DELETED)
+	  if (savept_lsa == NULL || LSA_GE (&entry->top->savept_lsa, savept_lsa))
 	    {
-	      need_to_delete = true;
+	      if (entry->top->state != LOB_TRANSIENT_DELETED)
+		{
+		  /* delete the locator to be created */
+		  need_to_delete = true;
+		}
+	      else if (savept_lsa != NULL)
+		{
+		  /* The deletion of a committed file is rolled back, so the restored row points to the file again.
+		   * Forget the entry without deleting the file; otherwise the commit deletes the file of a live row. */
+		  RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
+		  lob_locator_free (entry);
+		  continue;
+		}
 	    }
 	}
 
       /* remove from the locator tree */
       if (need_to_delete)
 	{
+	  /* at commit, LOB_TRANSIENT_DELETED entries are gone (tx_lob_locator_postpone_committed_deletes) */
+	  assert (!at_commit || entry->top->state != LOB_TRANSIENT_DELETED);
 #if defined (SERVER_MODE)
 	  if (at_commit && entry->top->state == LOB_PERMANENT_DELETED)
 	    {
 	      vacuum_notify_es_deleted (thread_p, entry->top->locator);
 	    }
 	  else
+#endif /* SERVER_MODE */
 	    {
-	      /* The file is created and rolled-back and it is not visible to anyone. Delete it directly without
-	       * notifying vacuum. */
+	      /* No committed row points to the file: it is created and rolled back, or at commit a transient file,
+	       * or (SA_MODE) a file that this transaction created and deleted. Delete it directly without notifying
+	       * vacuum. */
 	      (void) es_delete_file (entry->top->locator);
 	    }
-#else /* !SERVER_MODE */
-	  /* SA_MODE */
-	  (void) es_delete_file (entry->top->locator);
-#endif /* !SERVER_MODE */
 	  RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
 	  lob_locator_free (entry);
 	}

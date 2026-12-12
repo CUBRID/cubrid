@@ -975,7 +975,7 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
       if (MVCCID_IS_VALID (explicit_mvccid))
 	{
 	  /* The record is appended after its transaction completed its MVCC info, e.g. by a commit postpone. */
-	  assert (rcvindex == RVOOS_NOTIFY_VACUUM);
+	  assert (LOG_IS_EXPLICIT_MVCCID_NOTIFY (rcvindex));
 	  *mvccid_p = explicit_mvccid;
 	}
       else if (tdes == NULL || !MVCCID_IS_VALID (tdes->mvccinfo.id))
@@ -1012,7 +1012,7 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 	}
       else
 	{
-	  if (rcvindex == RVES_NOTIFY_VACUUM)
+	  if (LOG_IS_ES_NOTIFY_VACUUM (rcvindex))
 	    {
 	      VFID_SET_NULL (&vacuum_info_p->vfid);
 	    }
@@ -1351,8 +1351,8 @@ prior_lsa_gen_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LOG_RECTYPE 
   return error_code;
 }
 
-/* is_explicit_mvccid: the record names an MVCCID given by its appender (RVOOS_NOTIFY_VACUUM, appended by a commit
- * postpone), which may already be complete, and older than every snapshot, when the block starts. */
+/* is_explicit_mvccid: the record names an MVCCID given by its appender (LOG_IS_EXPLICIT_MVCCID_NOTIFY, appended by a
+ * commit postpone), which may already be complete, and older than every snapshot, when the block starts. */
 static void
 prior_update_header_mvcc_info (const LOG_LSA &record_lsa, MVCCID mvccid, bool is_explicit_mvccid)
 {
@@ -1386,10 +1386,10 @@ prior_update_header_mvcc_info (const LOG_LSA &record_lsa, MVCCID mvccid, bool is
 	  log_Gl.hdr.newest_block_mvccid = mvccid;
 	}
     }
-  /* An explicit MVCCID (RVOOS_NOTIFY_VACUUM) belongs to a transaction that already left the MVCC table, so it may
-   * precede the block's oldest visible MVCCID, and a block of notifications only can have its newest MVCCID below
-   * its oldest. The oldest is not lowered: vacuum needs the blocks' oldest visible MVCCIDs non-decreasing, and the
-   * notification does not need it (see vacuum_process_log_block). */
+  /* An explicit MVCCID (LOG_IS_EXPLICIT_MVCCID_NOTIFY) belongs to a committing transaction that may already have left
+   * the MVCC table, so it may precede the block's oldest visible MVCCID, and a block of notifications only can have its
+   * newest MVCCID below its oldest. The oldest is not lowered: vacuum needs the blocks' oldest visible MVCCIDs
+   * non-decreasing, and the notification does not need it (see vacuum_process_log_block). */
   log_Gl.hdr.mvcc_op_log_lsa = record_lsa;
   log_Gl.hdr.does_block_need_vacuum = true;
 }
@@ -1479,8 +1479,8 @@ prior_lsa_next_record_internal (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LO
 		     "log mvcc op at (%lld, %d) and create link with log_lsa(%lld, %d)",
 		     LSA_AS_ARGS (&node->start_lsa), LSA_AS_ARGS (&log_Gl.hdr.mvcc_op_log_lsa));
 
-      prior_update_header_mvcc_info (start_lsa, mvccid,
-				     mvcc_undo != NULL && mvcc_undo->undo.data.rcvindex == RVOOS_NOTIFY_VACUUM);
+      bool is_explicit_mvccid = mvcc_undo != NULL && LOG_IS_EXPLICIT_MVCCID_NOTIFY (mvcc_undo->undo.data.rcvindex);
+      prior_update_header_mvcc_info (start_lsa, mvccid, is_explicit_mvccid);
     }
   else if (node->log_header.type == LOG_SYSOP_START_POSTPONE)
     {

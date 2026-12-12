@@ -1833,6 +1833,10 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    * participants that were willing to commit teh transaction.
    */
 
+  /* While the transaction is still active, before a nested 2PC changes its state: the delete of a committed LOB file
+   * must run after the commit record. */
+  tx_lob_locator_prepare (thread_p, tdes);
+
   tdes->gtrid = gtrid;
   if (log_2pc_is_tran_distributed (tdes))
     {
