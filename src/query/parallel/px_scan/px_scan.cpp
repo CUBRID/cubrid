@@ -1901,7 +1901,11 @@ namespace parallel_scan
 	}
       else
 	{
-	  const bool use_page_granules = (hjoin_chain_effective_probe_pages (m_xasl, 100) > 100);
+	  /* Workers with helper connections call stored procedures for their rows, so the rows cost far more than
+	   * the pages: with the sectors split beforehand the worker that got the fullest ones sets the time of the
+	   * scan, while others end early. They take page granules as they go instead. */
+	  const bool use_page_granules = (hjoin_chain_effective_probe_pages (m_xasl, 100) > 100
+					  || m_worker_manager->holds_callback_channels ());
 	  init_err = m_input_handler->init_on_main (m_thread_p, m_hfid, m_parallelism, m_page_list, use_page_granules);
 	}
       if (init_err != NO_ERROR)
