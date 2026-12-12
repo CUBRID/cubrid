@@ -795,3 +795,31 @@ foreach(sslack_test IN LISTS sslack_tests)
     set_tests_properties(${sslack_test} PROPERTIES FIXTURES_REQUIRED SSL_ACK_PATHS_DB RESOURCE_LOCK SSL_ACK_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# CBRD-27430-B5, DirectConnectFd: the descriptor of a local tool's DIRECT_CONNECT from the accept to the session's end,
+# against the server's stop. The server is booted in-process on a database of the test's own.
+add_executable(test_direct_fd_paths test_direct_fd_paths.cpp)
+target_link_libraries(test_direct_fd_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_direct_fd_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_direct_fd_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_direct_fd_paths CBRD-27430-B5 DirectConnectFd)
+
+add_test(NAME tla_directfd_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/dfpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" dfpdb)
+set_tests_properties(tla_directfd_setup_db PROPERTIES FIXTURES_SETUP DIRECT_FD_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B5")
+add_test(NAME tla_directfd_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/dfpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" dfpdb)
+set_tests_properties(tla_directfd_cleanup_db PROPERTIES FIXTURES_CLEANUP DIRECT_FD_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B5")
+get_property(directfd_tests DIRECTORY PROPERTY TESTS)
+foreach(directfd_test IN LISTS directfd_tests)
+  if(directfd_test MATCHES "^tla_DirectConnectFd")
+    set_property(TEST ${directfd_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/dfpdb" "DIRECT_FD_PATHS_DB=dfpdb")
+    set_tests_properties(${directfd_test} PROPERTIES FIXTURES_REQUIRED DIRECT_FD_PATHS_DB RESOURCE_LOCK DIRECT_FD_PATHS_DB_BOOT)
+  endif()
+endforeach()

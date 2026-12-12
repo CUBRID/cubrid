@@ -1245,6 +1245,7 @@ namespace cubconn
       UNIT_TEST_STEP ("adopt.finish.erased");
       if (!found || direct)
 	{
+	  UNIT_TEST_STEP ("adopt.finish.direct");
 	  m->active_finishers.fetch_sub (1);
 	  UNIT_TEST_STEP ("adopt.finish.done");
 	  return;
@@ -1673,7 +1674,7 @@ namespace cubconn
       {
 	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
 	std::lock_guard<std::mutex> reg_guard (m.registry_mutex);
-	if (m.stopping.load () || ch.fd < 0)
+	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false) || m.stopping.load () || ch.fd < 0)
 	  {
 	    refused = true;
 	  }
