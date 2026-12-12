@@ -11963,7 +11963,9 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 		}
 	      else if (!prm_get_bool_value (PRM_ID_ALTER_TABLE_CHANGE_TYPE_STRICT))
 		{
-		  char query[SM_MAX_IDENTIFIER_LENGTH * 4 + 36] = { 0 };
+		  /* Three names, the fixed text with the NO_SUPPLEMENTAL_LOG hint (61) and the longest hard
+		   * default (37) fit in the extra name and 64 */
+		  char query[SM_MAX_IDENTIFIER_LENGTH * 4 + 64] = { 0 };
 		  const char *class_name = NULL;
 		  const char *hard_default =
 		    get_hard_default_for_type (alter->info.alter.alter_clause.attr_mthd.attr_def_list->type_enum);
@@ -11979,8 +11981,10 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 
 		  assert (class_name != NULL && att_name != NULL && hard_default != NULL);
 
-		  snprintf (query, SM_MAX_IDENTIFIER_LENGTH * 4 + 30, "UPDATE [%s] SET [%s]=%s WHERE [%s] IS NULL",
-			    class_name, att_name, hard_default, att_name);
+		  /* NO_SUPPLEMENTAL_LOG: CDC gets the ALTER as its DDL item, as for the rows of ADD COLUMN */
+		  snprintf (query, sizeof (query),
+			    "UPDATE /*+ NO_SUPPLEMENTAL_LOG */ [%s] SET [%s]=%s WHERE [%s] IS NULL", class_name,
+			    att_name, hard_default, att_name);
 		  error = do_run_update_query_for_class (query, class_mop, &update_rows_count);
 		  if (error != NO_ERROR)
 		    {
