@@ -535,12 +535,18 @@ namespace
 	    // after the ack: the broker's error in the connect reply's frame (its body starts with a negative
 	    // indicator), or the session's own connect reply
 	    int indicator = 0;
-	    if (acked && m_got.size () >= 4 + 4 + CAS_INFO_SIZE + 4)
+	    if (!m_ssl && acked && m_got.size () >= 4 + 4 + CAS_INFO_SIZE + 4)
 	      {
 		memcpy (&indicator, m_got.data () + 8 + CAS_INFO_SIZE, 4);
 		indicator = (int) ntohl ((uint32_t) indicator);
 	      }
-	    erred = first != 0 || indicator < 0;
+	    // an SSL driver's error after an ack is a bare code
+	    int second = 0;
+	    if (m_ssl && acked && m_got.size () >= 8)
+	      {
+		memcpy (&second, m_got.data () + 4, 4);
+	      }
+	    erred = first != 0 || indicator < 0 || second != 0;
 	  }
 	if (acked && !m_ack_seen)
 	  {

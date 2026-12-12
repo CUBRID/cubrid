@@ -973,6 +973,7 @@ namespace cubconn
     static std::uint32_t bridge_conf_token = 0;	/* the session a SESSION_CONFIG or SESSION_LOG came to last */
     static std::int32_t bridge_conf_affected = 0;	/* the sessions the last reply counted */
     static int bridge_kill_fd = -1;	/* the descriptor the last kill pinned */
+    static bool bridge_conf_newer = false;	/* the handler took the message for the session it came to last */
 
     /* the registry's entries in the order a path test names: the hash table's order, which the models leave open */
     static std::vector<std::pair<const std::uint32_t, session_entry> *>
@@ -1889,6 +1890,7 @@ namespace cubconn
 	      }
 #if defined (CUBRID_UNIT_TEST_ENABLED)
 	      bridge_conf_token = pair.first;
+	      bridge_conf_newer = newer;
 #endif
 	      UNIT_TEST_STEP ("conf.write");
 	      if (!newer)
@@ -2009,6 +2011,7 @@ namespace cubconn
 	      }
 #if defined (CUBRID_UNIT_TEST_ENABLED)
 	      bridge_conf_token = pair.first;
+	      bridge_conf_newer = newer;
 #endif
 	      UNIT_TEST_STEP ("conf.write");
 	      if (!newer)
@@ -2822,6 +2825,13 @@ channel_done:
     bridge_adoption_conf_session (void)
     {
       return bridge_conf_token;
+    }
+
+    /* whether the handler took its message for the session it came to last (newer than the session's) */
+    bool
+    bridge_adoption_conf_newer (void)
+    {
+      return bridge_conf_newer;
     }
 
     /* the affected count of the last SESSION_CONFIG_REPLY */

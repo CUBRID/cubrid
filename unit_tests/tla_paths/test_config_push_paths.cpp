@@ -823,12 +823,8 @@ namespace
 		why = " the handler came to another session than s" + std::to_string (k);
 		return false;
 	      }
-	    // written: the binding has the message's seq now
-	    adopt::session_config config;
-	    adopt::session_log_own own;
-	    bool flag;
-	    (void) sched ().inject (sn, [&] () { (void) adopt::bridge_adoption_current_config (&config, &own, &flag); });
-	    m_flag_pending = seq_of (config.seq) == m_handler_q;
+	    // the handler's decision: the message is newer than the session's copy
+	    m_flag_pending = adopt::bridge_adoption_conf_newer ();
 	    return true;
 	  }
 	if (a == "SFlag")
