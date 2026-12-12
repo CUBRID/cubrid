@@ -2035,6 +2035,23 @@ pr_clear_value_vector (std::vector<DB_VALUE> &value_vector)
 /* *INDENT-ON* */
 
 /*
+ * pr_clear_value_array - clear an array of db_values
+ *    return: void
+ *    values(in/out): array of values
+ *    count(in): number of values in the array
+ */
+void
+pr_clear_value_array (DB_VALUE * values, int count)
+{
+  int i;
+
+  for (i = 0; i < count; i++)
+    {
+      pr_clear_value (&values[i]);
+    }
+}
+
+/*
  * pr_free_value - free an internval value container any anything that it
  * references
  *    return: NO_ERROR if successful, error code otherwise
@@ -8863,7 +8880,31 @@ mr_data_cmpdisk_numeric (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coer
 
   assert (domain != NULL);
 
-  /* the disk header holds the digits and scale of each key, so compare them as float values */
+  /* CBRD-28356: the disk header holds the sign, the digits and the scale of each value, and the digits are one
+   * big-endian magnitude, so compare on the stored bytes as numeric_db_value_compare () compares the values: the sign
+   * first, then the magnitudes of two values of the same scale. Only values of different scales go through DB_VALUE. */
+  {
+    const unsigned char *h1 = (const unsigned char *) mem1;
+    const unsigned char *h2 = (const unsigned char *) mem2;
+    const bool neg1 = (h1[0] & NUMERIC_VALUE_SIGN_BIT_MASK) != 0;
+    const bool neg2 = (h2[0] & NUMERIC_VALUE_SIGN_BIT_MASK) != 0;
+    unsigned char m1[DB_NUMERIC_BUF_SIZE], m2[DB_NUMERIC_BUF_SIZE];
+    int cmp;
+
+    if (neg1 != neg2)
+      {
+	return neg1 ? DB_LT : DB_GT;
+      }
+    if ((h1[1] & NUMERIC_HEADER_SCALE_SIGN_BIT_MASK) == (h2[1] & NUMERIC_HEADER_SCALE_SIGN_BIT_MASK) && h1[2] == h2[2]
+	&& numeric_repr_read_disk (m1, h1 + NUMERIC_HEADER_SIZE, h1[0] & 0x7F)
+	&& numeric_repr_read_disk (m2, h2 + NUMERIC_HEADER_SIZE, h2[0] & 0x7F))
+      {
+	cmp = memcmp (m1, m2, DB_NUMERIC_BUF_SIZE);
+	return MR_CMP_RETURN_CODE (neg1 ? -cmp : cmp);
+      }
+  }
+
+  /* different scales: compare them as float values */
   or_init (&buf, (char *) mem1, 0);
   rc = mr_data_readval_numeric (&buf, &value1, &tp_Numeric_domain, -1, 0, NULL, 0);
   if (rc != NO_ERROR)
@@ -10721,6 +10762,12 @@ mr_lengthval_string_internal (DB_VALUE * value, int disk, int align)
   len = value->data.ch.medium.size;
   if (!str)
     {
+      if (disk != 0 && value->data.ch.info.is_max_string)
+	{
+	  /* A max string has no buffer, and mr_writeval_string_internal () writes it as the empty string. Count the
+	   * same bytes, or a list file column sized here is one string header short of what is written into it. */
+	  return (align == INT_ALIGNMENT) ? or_packed_varchar_length (0) : or_varchar_length (0);
+	}
       return 0;
     }
   if (len < 0)

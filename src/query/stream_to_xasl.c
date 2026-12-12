@@ -40,6 +40,7 @@
 #include "set_object.h"
 #include "query_aggregate.hpp"
 #include "query_analytic.hpp"
+#include "expr_compile.h"
 #include "xasl.h"
 #include "xasl_aggregate.hpp"
 #include "xasl_analytic.hpp"
@@ -109,7 +110,7 @@ static char *stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *tmp, BUILD
 static char *stx_build_buildvalue_proc (THREAD_ENTRY * thread_p, char *tmp, BUILDVALUE_PROC_NODE * ptr);
 static int stx_attach_agg_prog_image (THREAD_ENTRY * thread_p, int offset, AGGREGATE_TYPE * agg_list);
 static char *stx_build_mergelist_proc (THREAD_ENTRY * thread_p, char *tmp, MERGELIST_PROC_NODE * ptr);
-static char *stx_build_hashjoin_proc (THREAD_ENTRY * thread_p, char *ptr, HASHJOIN_PROC_NODE * node_p);
+static char *stx_build_hashbuild_proc (THREAD_ENTRY * thread_p, char *ptr, HASHBUILD_PROC_NODE * node_p);
 static char *stx_build_ls_merge_info (THREAD_ENTRY * thread_p, char *tmp, QFILE_LIST_MERGE_INFO * ptr);
 static char *stx_build_update_class_info (THREAD_ENTRY * thread_p, char *tmp, UPDDEL_CLASS_INFO * ptr);
 static char *stx_build_update_assignment (THREAD_ENTRY * thread_p, char *tmp, UPDATE_ASSIGNMENT * ptr);
@@ -146,6 +147,7 @@ static char *stx_build_rlist_spec_type (THREAD_ENTRY * thread_p, char *ptr, REGU
 static char *stx_build_set_spec_type (THREAD_ENTRY * thread_p, char *tmp, SET_SPEC_TYPE * ptr);
 static char *stx_build_method_spec_type (THREAD_ENTRY * thread_p, char *tmp, METHOD_SPEC_TYPE * ptr);
 static char *stx_build_dblink_spec_type (THREAD_ENTRY * thread_p, char *ptr, DBLINK_SPEC_TYPE * dblink_spec);
+static char *stx_build_hash_probe_spec_type (THREAD_ENTRY * thread_p, char *ptr, HASH_PROBE_SPEC_TYPE * spec);
 static char *stx_build_val_list (THREAD_ENTRY * thread_p, char *tmp, VAL_LIST * ptr);
 #if defined(ENABLE_UNUSED_FUNCTION)
 static char *stx_build_db_value_list (THREAD_ENTRY * thread_p, char *tmp, QPROC_DB_VALUE_LIST ptr);
@@ -293,13 +295,9 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   xasl->nl_batch = NULL;
   xasl->nl_state = 0;
   xasl->nl_sq_batch = NULL;
-  xasl->rtf = NULL;
-  xasl->rtf_val = NULL;
-  xasl->rtf_rows = 0;
-  xasl->rtf_dropped = 0;
-  xasl->rtf_off = 0;
-  xasl->rtf_applied = false;
-  xasl->hj_prehash = NULL;
+  xasl->rtf_list = NULL;
+  xasl->px_exchange = NULL;
+  xasl->precomp_parent = NULL;
   xasl->executed_parallelism = 0;
 
   /* initialize the query in progress flag to FALSE.  Note that this flag is not packed/unpacked.  It is strictly a
@@ -2239,6 +2237,7 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->limit_compare = NULL;
   int offset;
   int tmp, i;
+  XASL_NODE *head, *node;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
   /* initialize query_in_progress flag */
@@ -2449,6 +2448,22 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
     {
       xasl->precomp_owner_regu = stx_restore_regu_variable (thread_p, &xasl_unpack_info->packed_xasl[offset]);
       if (xasl->precomp_owner_regu == NULL)
+	{
+	  goto error;
+	}
+    }
+
+  /* enclosing query block sharing precomputed aptr subqueries (offset 0 = none);
+   * visited-ptr dedup resolves the back-pointer to the already-allocated parent XASL_NODE. */
+  ptr = or_unpack_int (ptr, &offset);
+  if (offset == 0)
+    {
+      xasl->precomp_parent = NULL;
+    }
+  else
+    {
+      xasl->precomp_parent = stx_restore_xasl_node (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+      if (xasl->precomp_parent == NULL)
 	{
 	  goto error;
 	}
@@ -2858,8 +2873,8 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
       ptr = stx_build_mergelist_proc (thread_p, ptr, &xasl->proc.mergelist);
       break;
 
-    case HASHJOIN_PROC:
-      ptr = stx_build_hashjoin_proc (thread_p, ptr, &xasl->proc.hashjoin);
+    case HASHBUILD_PROC:
+      ptr = stx_build_hashbuild_proc (thread_p, ptr, &xasl->proc.hashbuild);
       break;
 
     case UPDATE_PROC:
@@ -2967,14 +2982,19 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->nl_batch = NULL;
   xasl->nl_state = 0;
   xasl->nl_sq_batch = NULL;
-  xasl->rtf = NULL;
-  xasl->rtf_val = NULL;
-  xasl->rtf_rows = 0;
-  xasl->rtf_dropped = 0;
-  xasl->rtf_off = 0;
-  xasl->rtf_applied = false;
-  xasl->hj_prehash = NULL;
+  xasl->rtf_list = NULL;
+  xasl->px_exchange = NULL;
   xasl->executed_parallelism = 0;
+  /* asked of every node the block would be made of if this node is its first: a block runs the uncorrelated
+   * subqueries of all its nodes before its scans open. A node of a longer join is asked again when the join's first
+   * node is unpacked, after it */
+  for (head = xasl; head != NULL; head = (head == xasl ? xasl->connect_by_ptr : NULL))
+    {
+      for (node = head; node != NULL; node = node->scan_ptr)
+	{
+	  node->runs_query_per_row = expr_xasl_node_runs_query (node, xasl);
+	}
+    }
   return ptr;
 
 error:
@@ -3950,30 +3970,46 @@ error:
 }
 
 /*
- * stx_build_hashjoin_proc () -
+ * stx_build_hashbuild_proc () -
  *   return: The buffer pointer after the unpacked XASL node.
  *   thread_p(in): The current thread entry.
  *   ptr(in): The buffer pointer where the XASL node is packed.
  *   node_p(in): The pointer to the unpacked XASL node.
  */
 static char *
-stx_build_hashjoin_proc (THREAD_ENTRY * thread_p, char *ptr, HASHJOIN_PROC_NODE * node_p)
+stx_build_hashbuild_proc (THREAD_ENTRY * thread_p, char *ptr, HASHBUILD_PROC_NODE * node_p)
+{
+  int tmp = 0;
+  INT64 mem_limit = 0;
+
+  (void) thread_p;
+  memset (node_p, 0, sizeof (HASHBUILD_PROC_NODE));
+  node_p->stats.rtf_keys = -1;
+
+  ptr = or_unpack_int (ptr, &node_p->key_cnt);
+  ptr = or_unpack_int (ptr, &tmp);
+  node_p->join_type = (JOIN_TYPE) tmp;
+  ptr = or_unpack_int (ptr, &tmp);
+  node_p->has_during_join_pred = (tmp != 0);
+  ptr = or_unpack_int (ptr, &tmp);
+  node_p->swapped = (tmp != 0);
+  ptr = or_unpack_int64 (ptr, &mem_limit);
+  node_p->mem_limit = (mem_limit > 0) ? (UINT64) mem_limit : 0ULL;
+
+  return ptr;
+}
+
+static char *
+stx_build_hash_probe_spec_type (THREAD_ENTRY * thread_p, char *ptr, HASH_PROBE_SPEC_TYPE * spec)
 {
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
-  TP_DOMAIN **all_domains = NULL;
-  int domain_cnt;
-  int has_ineligible;
-  int offset;
-
+  int offset = 0;
+  int tmp = 0;
+  int decided = 0;
   int error = NO_ERROR;
 
-  memset (node_p, 0, sizeof (HASHJOIN_PROC_NODE));
-  /* no runtime filter yet: 0 is a filter built from keys that were all NULL (the trace prints it); every execution
-   * sets it back to this before its aptr loop (qexec_execute_mainblock_internal ()), a join under a px executor,
-   * which never looks for a filter, too */
-  node_p->rtf_keys = -1;
+  memset (spec, 0, sizeof (HASH_PROBE_SPEC_TYPE));
 
-  /* outer */
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
     {
@@ -3981,146 +4017,105 @@ stx_build_hashjoin_proc (THREAD_ENTRY * thread_p, char *ptr, HASHJOIN_PROC_NODE 
       stx_set_xasl_errcode (thread_p, error);
       goto exit_on_error;
     }
-  else
-    {
-      node_p->outer.xasl = stx_restore_xasl_node (thread_p, &xasl_unpack_info->packed_xasl[offset]);
-      if (node_p->outer.xasl == NULL)
-	{
-	  goto exit_on_error;
-	}
-    }
-
-  ptr = or_unpack_int (ptr, &offset);
-  if (offset == 0)
-    {
-      node_p->outer.regu_list_pred = NULL;
-    }
-  else
-    {
-      node_p->outer.regu_list_pred = stx_restore_regu_variable_list (thread_p, &xasl_unpack_info->packed_xasl[offset]);
-      if (node_p->outer.regu_list_pred == NULL)
-	{
-	  goto exit_on_error;
-	}
-    }
-
-  /* inner */
-  ptr = or_unpack_int (ptr, &offset);
-  if (offset == 0)
+  spec->build_xasl = stx_restore_xasl_node (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+  if (spec->build_xasl == NULL || spec->build_xasl->type != HASHBUILD_PROC)
     {
       error = ER_QPROC_INVALID_XASLNODE;
       stx_set_xasl_errcode (thread_p, error);
       goto exit_on_error;
     }
-  else
-    {
-      node_p->inner.xasl = stx_restore_xasl_node (thread_p, &xasl_unpack_info->packed_xasl[offset]);
-      if (node_p->inner.xasl == NULL)
-	{
-	  goto exit_on_error;
-	}
-    }
+
+  ptr = or_unpack_int (ptr, &tmp);
+  spec->join_type = (JOIN_TYPE) tmp;
+  ptr = or_unpack_int (ptr, &tmp);
+  spec->swapped = (tmp != 0);
+  ptr = or_unpack_int (ptr, &spec->key_cnt);
 
   ptr = or_unpack_int (ptr, &offset);
-  if (offset == 0)
-    {
-      node_p->inner.regu_list_pred = NULL;
-    }
-  else
-    {
-      node_p->inner.regu_list_pred = stx_restore_regu_variable_list (thread_p, &xasl_unpack_info->packed_xasl[offset]);
-      if (node_p->inner.regu_list_pred == NULL)
-	{
-	  goto exit_on_error;
-	}
-    }
-
-  /* merge_info */
-  ptr = stx_build_ls_merge_info (thread_p, ptr, &node_p->merge_info);
-  if (ptr == NULL)
-    {
-      goto exit_on_error;
-    }
-  assert (node_p->merge_info.single_fetch == QPROC_NO_SINGLE_INNER);	/* Unused */
-
-  ptr = or_unpack_int (ptr, &has_ineligible);
-  node_p->has_ineligible = (has_ineligible != 0);
-
-  /* domain_info */
-  domain_cnt = node_p->merge_info.ls_column_cnt;
-  if (domain_cnt == 0)
+  if (offset == 0 || spec->key_cnt <= 0)
     {
       error = ER_QPROC_INVALID_XASLNODE;
       stx_set_xasl_errcode (thread_p, error);
       goto exit_on_error;
     }
-  else
+  spec->probe_key_list = stx_restore_regu_variable_list (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+  if (spec->probe_key_list == NULL)
     {
-      all_domains = (TP_DOMAIN **) stx_alloc_struct (thread_p, sizeof (TP_DOMAIN *) * domain_cnt * 3);
-      if (all_domains == NULL)
+      goto exit_on_error;
+    }
+
+  ptr = or_unpack_int (ptr, &spec->build_val_cnt);
+  if (spec->build_val_cnt < 0)
+    {
+      error = ER_QPROC_INVALID_XASLNODE;
+      stx_set_xasl_errcode (thread_p, error);
+      goto exit_on_error;
+    }
+  if (spec->build_val_cnt > 0)
+    {
+      spec->build_val_pos = (int *) stx_alloc_struct (thread_p, sizeof (int) * spec->build_val_cnt);
+      if (spec->build_val_pos == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (TP_DOMAIN *) * domain_cnt * 3);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (int) * spec->build_val_cnt);
 	  goto exit_on_error;
 	}
-
-      TP_VALUE_CONVERTER *converters =
-	(TP_VALUE_CONVERTER *) stx_alloc_struct (thread_p, sizeof (TP_VALUE_CONVERTER) * domain_cnt * 2);
-      DOMAIN_COMPARE *compares = (DOMAIN_COMPARE *) stx_alloc_struct (thread_p, sizeof (DOMAIN_COMPARE) * domain_cnt);
-      if (converters == NULL || compares == NULL)
+      for (int i = 0; i < spec->build_val_cnt; i++)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DOMAIN_COMPARE) * domain_cnt);
+	  ptr = or_unpack_int (ptr, &spec->build_val_pos[i]);
+	}
+    }
+
+  spec->key_domains = (HJOIN_KEY_DOMAIN *) stx_alloc_struct (thread_p, sizeof (HJOIN_KEY_DOMAIN) * spec->key_cnt);
+  if (spec->key_domains == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_KEY_DOMAIN) * spec->key_cnt);
+      goto exit_on_error;
+    }
+  memset (spec->key_domains, 0, sizeof (HJOIN_KEY_DOMAIN) * spec->key_cnt);
+
+  ptr = or_unpack_int (ptr, &decided);
+  if (!decided)
+    {
+      error = domain_unresolved_error (-1, DB_TYPE_VARIABLE);
+      stx_set_xasl_errcode (thread_p, error);
+      goto exit_on_error;
+    }
+
+  for (int i = 0; i < spec->key_cnt; i++)
+    {
+      HJOIN_KEY_DOMAIN *kd = &spec->key_domains[i];
+      int kinds = 0;
+
+      ptr = stx_unpack_domain (thread_p, ptr, &kd->probe_dom);
+      ptr = stx_unpack_domain (thread_p, ptr, &kd->build_dom);
+      if (ptr == NULL || kd->probe_dom == NULL || kd->build_dom == NULL)
+	{
 	  goto exit_on_error;
 	}
-
-      node_p->domain_info.outer.domains = all_domains;
-      node_p->domain_info.inner.domains = all_domains + domain_cnt;
-      node_p->domain_info.coerce_domains = all_domains + domain_cnt * 2;
-
-      node_p->domain_info.outer.value_indexes = node_p->merge_info.ls_outer_column;
-      node_p->domain_info.inner.value_indexes = node_p->merge_info.ls_inner_column;
-
-      node_p->domain_info.outer.converters = converters;
-      node_p->domain_info.inner.converters = converters + domain_cnt;
-      node_p->domain_info.outer.compares = compares;
-      node_p->domain_info.inner.compares = compares;
-
-      /* CBRD-27583: the join columns' decisions the compiler made from the inputs' column domains
-       * (xts_pack_hash_join_keys), looked up; a column whose domain the execution fixes leaves them to each execution
-       * (hjoin_init_domain_info) */
-      int decided;
-      ptr = or_unpack_int (ptr, &decided);
-      for (int i = 0; i < domain_cnt && decided; i++)
+      ptr = or_unpack_int (ptr, &kinds);
+      kd->probe_conv_kind = kinds & 0xFF;
+      kd->build_conv_kind = (kinds >> 8) & 0xFF;
+      if ((kinds >> 16) & 1)
 	{
-	  int kinds;
-	  TP_DOMAIN *common = NULL;
-	  ptr = stx_unpack_domain (thread_p, ptr, &all_domains[i]);
-	  ptr = stx_unpack_domain (thread_p, ptr, &all_domains[domain_cnt + i]);
-	  ptr = or_unpack_int (ptr, &kinds);
-	  if ((kinds >> 16) & 1)
+	  ptr = stx_unpack_domain (thread_p, ptr, &kd->common_dom);
+	  if (ptr == NULL || kd->common_dom == NULL)
 	    {
-	      ptr = stx_unpack_domain (thread_p, ptr, &common);
+	      goto exit_on_error;
 	    }
-	  all_domains[domain_cnt * 2 + i] = common;
-	  converters[i] = hjoin_key_converter (kinds & 0xFF, TP_DOMAIN_TYPE (all_domains[i]), common);
-	  converters[domain_cnt + i] =
-	    hjoin_key_converter ((kinds >> 8) & 0xFF, TP_DOMAIN_TYPE (all_domains[domain_cnt + i]), common);
-	  ptr = stx_unpack_decided_compare (ptr, &compares[i]);
-	  /* CBRD-27583: only a JSON key is coerced at the row (an exception: a JSON value carries its own type); no
-	   * common domain leaves its collation to the values */
-	  assert (((kinds & 0xFF) != DOMAIN_HASH_KEY_COERCED || TP_DOMAIN_TYPE (all_domains[i]) == DB_TYPE_JSON)
-		  && (((kinds >> 8) & 0xFF) != DOMAIN_HASH_KEY_COERCED
-		      || TP_DOMAIN_TYPE (all_domains[domain_cnt + i]) == DB_TYPE_JSON));
 	}
-      node_p->domain_info.decided = decided != 0;
-      if (!decided)
+      kd->probe_conv = hjoin_key_converter (kd->probe_conv_kind, TP_DOMAIN_TYPE (kd->probe_dom), kd->common_dom);
+      kd->build_conv = hjoin_key_converter (kd->build_conv_kind, TP_DOMAIN_TYPE (kd->build_dom), kd->common_dom);
+      ptr = stx_unpack_decided_compare (ptr, &kd->compare);
+      if (ptr == NULL)
 	{
-	  /* CBRD-27583: XASL generation decides every hash join's keys; one left undecided is its defect */
-	  error = domain_unresolved_error (-1, DB_TYPE_VARIABLE);
-	  stx_set_xasl_errcode (thread_p, error);
 	  goto exit_on_error;
 	}
+
+      assert ((kd->probe_conv_kind != DOMAIN_HASH_KEY_COERCED || TP_DOMAIN_TYPE (kd->probe_dom) == DB_TYPE_JSON)
+	      && (kd->build_conv_kind != DOMAIN_HASH_KEY_COERCED || TP_DOMAIN_TYPE (kd->build_dom) == DB_TYPE_JSON));
     }
 
+  spec->build_xasl->proc.hashbuild.key_domains = spec->key_domains;
   return ptr;
 
 exit_on_error:
@@ -4132,7 +4127,6 @@ exit_on_error:
 	  stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
 	}
     }
-
   return NULL;
 }
 
@@ -4680,7 +4674,7 @@ error:
  * stx_restore_remote_dml_sink () - restore the common DBLink remote push-sink fields (is_remote flag +
  *   url/user/pwd/table_name + the remote WHERE key column and operator + the USING INDEX clause), shared
  *   by the INSERT SELECT,
- *   DELETE and UPDATE local-subquery procs.
+ *   DELETE and UPDATE local-subquery procs, and the MERGE local-source proc.
  *   return: advanced ptr
  */
 static char *
@@ -4697,6 +4691,7 @@ stx_restore_remote_dml_sink (THREAD_ENTRY * thread_p, char *ptr, REMOTE_DML_SINK
   sink->table_name = stx_restore_string (thread_p, ptr);
   sink->remote_key_col = stx_restore_string (thread_p, ptr);
   sink->remote_op = stx_restore_string (thread_p, ptr);
+  sink->remote_key_cast_type = stx_restore_string (thread_p, ptr);
   sink->remote_using_index = stx_restore_string (thread_p, ptr);
 
   return ptr;
@@ -5128,7 +5123,7 @@ stx_plan_insert_assignments (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 static char *
 stx_build_merge_proc (THREAD_ENTRY * thread_p, char *ptr, MERGE_PROC_NODE * merge_info)
 {
-  int offset;
+  int offset, i;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
   int tmp;
 
@@ -5166,6 +5161,91 @@ stx_build_merge_proc (THREAD_ENTRY * thread_p, char *ptr, MERGE_PROC_NODE * merg
     {
       /* the UPDATE's SELECT carries should_delete before the values assigned */
       stx_plan_update_assignments (merge_info->update_xasl, true);
+    }
+
+  /* remote MERGE + local source sink fields */
+  ptr = stx_restore_remote_dml_sink (thread_p, ptr, &merge_info->sink);
+
+  merge_info->remote_target_alias = stx_restore_string (thread_p, ptr);
+  merge_info->remote_source_alias = stx_restore_string (thread_p, ptr);
+  merge_info->remote_clause_text = stx_restore_string (thread_p, ptr);
+
+  ptr = or_unpack_int (ptr, &merge_info->remote_num_binds);
+  if (merge_info->remote_num_binds < 0)
+    {
+      /* packing never writes a negative count */
+      assert (false);
+      stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
+      return NULL;
+    }
+  else if (merge_info->remote_num_binds == 0)
+    {
+      merge_info->remote_bind_cast = NULL;
+    }
+  else
+    {
+      merge_info->remote_bind_cast =
+	(char **) stx_alloc_struct (thread_p, sizeof (char *) * merge_info->remote_num_binds);
+      if (merge_info->remote_bind_cast == NULL)
+	{
+	  goto error;
+	}
+      for (i = 0; i < merge_info->remote_num_binds; i++)
+	{
+	  merge_info->remote_bind_cast[i] = stx_restore_string (thread_p, ptr);
+	}
+    }
+
+  /* Packing writes the per-column and per-key arrays whenever their count is non-zero.
+   * A zero offset with a count means the stream is not what was packed. */
+  ptr = or_unpack_int (ptr, &offset);
+  if (merge_info->remote_num_binds == 0)
+    {
+      merge_info->remote_bind_char_len = NULL;
+    }
+  else if (offset == 0)
+    {
+      assert (false);
+      stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
+      return NULL;
+    }
+  else
+    {
+      merge_info->remote_bind_char_len =
+	stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], merge_info->remote_num_binds);
+      if (merge_info->remote_bind_char_len == NULL)
+	{
+	  goto error;
+	}
+    }
+
+  ptr = or_unpack_int (ptr, &merge_info->remote_num_keys);
+  ptr = or_unpack_int (ptr, &offset);
+  if (merge_info->remote_num_keys < 0)
+    {
+      /* packing never writes a negative count */
+      assert (false);
+      stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
+      return NULL;
+    }
+  else if (merge_info->remote_num_keys == 0)
+    {
+      merge_info->remote_key_pos = NULL;
+    }
+  else if (offset == 0)
+    {
+      assert (false);
+      stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
+      return NULL;
+    }
+  else
+    {
+      merge_info->remote_key_pos =
+	stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], merge_info->remote_num_keys);
+      if (merge_info->remote_key_pos == NULL)
+	{
+	  goto error;
+	}
     }
 
   return ptr;
@@ -6124,6 +6204,10 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
       ptr = stx_build_dblink_spec_type (thread_p, ptr, &ACCESS_SPEC_DBLINK_SPEC (access_spec));
       break;
 
+    case TARGET_HASH_PROBE:
+      ptr = stx_build_hash_probe_spec_type (thread_p, ptr, &ACCESS_SPEC_HASH_PROBE_SPEC (access_spec));
+      break;
+
     default:
       stx_set_xasl_errcode (thread_p, ER_QPROC_INVALID_XASLNODE);
       return NULL;
@@ -6149,6 +6233,10 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
       // since we initialize the json table here, we also have to initialize s_id.type
       access_spec->s_id.type = S_JSON_TABLE_SCAN;
       access_spec->s_id.s.jtid.init (access_spec->s.json_table_node);
+    }
+  else if (access_spec->type == TARGET_HASH_PROBE)
+    {
+      access_spec->s_id.type = S_HASH_PROBE_SCAN;
     }
 
   access_spec->grouped_scan = false;
@@ -6469,9 +6557,6 @@ stx_build_key_info (THREAD_ENTRY * thread_p, char *ptr, KEY_INFO * key_info)
 
   ptr = or_unpack_int (ptr, &i);
   key_info->key_limit_reset = (bool) i;
-
-  ptr = or_unpack_int (ptr, &i);
-  key_info->is_user_given_keylimit = (bool) i;
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)

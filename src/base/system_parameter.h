@@ -589,9 +589,20 @@ enum param_id
   PRM_ID_INDEX_BUILD_PARALLEL_LEAF,
 
   PRM_ID_ENABLE_ACCOUNT_POLICY,
+  PRM_ID_OOS_TRIGGER_THRESHOLD,
+
+  PRM_ID_HA_ENABLE_REPLICATION_OPTION,
+
+  /* eager receive: the transaction thread waits on its socket for the next request */
+  PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
+
+  /* how long a client trusts the statistics it checked for a bind fingerprint (histogram_cl.cpp) */
+  PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+
+  PRM_ID_MAX_PREPARED_TRANSACTIONS,
 
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_ENABLE_ACCOUNT_POLICY
+  PRM_LAST_ID = PRM_ID_MAX_PREPARED_TRANSACTIONS
 };
 typedef enum param_id PARAM_ID;
 
@@ -814,6 +825,10 @@ extern "C"
   extern int sysprm_load_and_init (const char *db_name, const char *conf_file, const int load_flags);
   extern int sysprm_load_and_init_client (const char *db_name, const char *conf_file);
   extern int sysprm_reload_and_init (const char *db_name, const char *conf_file);
+#if defined (SERVER_MODE)
+  extern int sysprm_read_ha_node_lists (const char *db_name, char *node_list, size_t node_size, char *replica_list,
+					size_t replica_size);
+#endif				/* SERVER_MODE */
   extern void sysprm_final (void);
   extern void sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_DUMP_CONDITION if_cond,
 				      unsigned int out_flags, SYSPRM_DUMP_CONDITION of_cond, bool old_style);
@@ -828,6 +843,9 @@ extern "C"
   extern void sysprm_free_session_parameters (SESSION_PARAM ** session_parameters);
 
 #if !defined (CS_MODE)
+#if defined (SERVER_MODE)
+  extern SYSPRM_ERR sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool * need_dba);
+#endif
   extern void xsysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments);
   extern void xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values);
   extern SYSPRM_ASSIGN_VALUE *xsysprm_get_force_server_parameters (void);
@@ -862,6 +880,7 @@ extern "C"
 
 #if !defined (SERVER_MODE)
   extern char *sysprm_print_parameters_for_qry_string (void);
+  extern bool sysprm_is_in_qry_string (PARAM_ID prm_id, const char *qry_string);
   extern char *sysprm_print_parameters_for_ha_repl (void);
   extern SYSPRM_ERR sysprm_validate_change_parameters (const char *data, bool check,
 						       SYSPRM_ASSIGN_VALUE ** assignments_ptr);

@@ -81,6 +81,8 @@
 #include "thread_manager.hpp"
 #include "pl_compile_handler.hpp"
 #include "pl_executor.hpp"
+#include "session.h"
+#include "stream_handle.hpp"
 #include "sp_context_rules.hpp"
 #endif // SA_MODE
 
@@ -425,14 +427,14 @@ locator_get_class (OID * class_oid, int class_chn, const OID * oid, LOCK lock, i
 int
 locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_version_type, OID * class_oidp,
 		   int *nobjects, int *nfetched, OID * last_oidp, LC_COPYAREA ** fetch_copyarea,
-		   int request_pages, int nparallel_process, int nparallel_process_idx)
+		   int request_pages, int nparallel_process, int nparallel_process_idx, int read_ahead_sectors)
 {
 #if defined(CS_MODE)
   int req_error;
   char *ptr;
   int return_value = ER_FAILED;
   int client_endian = (int) get_endian_type ();
-  OR_ALIGNED_BUF (OR_HFID_SIZE + (OR_INT_SIZE * 8) + (OR_OID_SIZE * 2)) a_request;
+  OR_ALIGNED_BUF (OR_HFID_SIZE + (OR_INT_SIZE * 9) + (OR_OID_SIZE * 2)) a_request;
   char *request;
   OR_ALIGNED_BUF (NET_COPY_AREA_SENDRECV_SIZE + (OR_INT_SIZE * 5) + OR_OID_SIZE) a_reply;
   char *reply;
@@ -450,6 +452,7 @@ locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_v
   ptr = or_pack_int (ptr, request_pages);
   ptr = or_pack_int (ptr, nparallel_process);
   ptr = or_pack_int (ptr, nparallel_process_idx);
+  ptr = or_pack_int (ptr, read_ahead_sectors);
   ptr = or_pack_int (ptr, client_endian);
   *fetch_copyarea = NULL;
 
@@ -492,7 +495,7 @@ locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_v
 
   success =
     xlocator_fetch_all (thread_p, hfid, lock, fetch_version_type, class_oidp, nobjects, nfetched, last_oidp,
-			fetch_copyarea, request_pages);
+			fetch_copyarea, request_pages, nparallel_process >= 1, read_ahead_sectors);
 
   if (nparallel_process > 1)
     {
@@ -1478,7 +1481,10 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
   int request_size;
   char *request, *packed;
   int packed_size;
-  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE) a_reply;
+  int auth_own_change;
+  INT64 auth_epoch;
+  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE + OR_INT_SIZE
+		  + OR_INT64_SIZE) a_reply;
   char *reply;
   int i;
 
@@ -1524,6 +1530,10 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
       ptr = reply + NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE;
       ptr = or_unpack_int (ptr, &xallfind);
       allfind = (LC_FIND_CLASSNAME) xallfind;
+      ptr = or_unpack_int (ptr, &auth_own_change);
+      ptr = or_unpack_int64 (ptr, &auth_epoch);
+      tm_Tran_auth_epoch = auth_epoch;
+      tm_Tran_auth_own_change = tm_Tran_auth_own_change || auth_own_change != 0;
 
       if (packed_size > 0 && packed != NULL)
 	{
@@ -6558,6 +6568,20 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
 	  error = er_errid ();
 	  stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_FINISHED, i + 1,
 				     lmops->num, class_start_msec, run_start_msec, error);
+	  if (WS_IS_DELETED (class_mop))
+	    {
+	      /* another transaction dropped the class after the list was taken and before its turn: it has no
+	       * statistics left to update, so it is skipped as a NO HISTOGRAM class is, instead of failing the run
+	       * with the error of the lookup of its name (CBRD-28234). Any other failure stops the run as before. A
+	       * class of the skip list counts as excluded, or the warning below would call it not a top-level class. */
+	      er_clear ();
+	      error = NO_ERROR;
+	      if (excluded)
+		{
+		  n_excluded++;
+		}
+	      continue;
+	    }
 	  AU_RESTORE (save);
 	  locator_free_list_mops (lmops);
 	  return error;
@@ -9442,6 +9466,220 @@ error:
 }
 
 /*
+ * logtb_unpack_time - unpack a msec time packed as two ints (xlog_2pc_get_pack_global_tran_info)
+ */
+static char *
+logtb_unpack_time (char *ptr, INT64 * msec)
+{
+  int high, low;
+
+  ptr = or_unpack_int (ptr, &high);
+  ptr = or_unpack_int (ptr, &low);
+  *msec = (((INT64) high) << 32) | (INT64) (unsigned int) low;
+
+  return ptr;
+}
+
+/*
+ * logtb_get_global_tran_info - get the distributed (2PC) transaction information of the server
+ *
+ * return: the information, or NULL on error; free it with logtb_free_global_tran_info
+ */
+GLOBAL_TRAN_INFO *
+logtb_get_global_tran_info (void)
+{
+  GLOBAL_TRAN_INFO *info = NULL;
+  char *buffer = NULL, *ptr;
+  int bufsize = 0, i, ival, error;
+
+#if defined(CS_MODE)
+  int req_error;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  req_error =
+    net_client_request2 (NET_SERVER_LOG_GETPACK_GLOBAL_TRAN, NULL, 0, reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0,
+			 &buffer, &bufsize);
+  if (req_error)
+    {
+      assert (er_errid () != NO_ERROR);
+      error = er_errid ();
+    }
+  else
+    {
+      /* first word is buffer size, second is error code */
+      ptr = or_unpack_int (reply, &ival);
+      ptr = or_unpack_int (ptr, &ival);
+      error = ival;
+    }
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xlog_2pc_get_pack_global_tran_info (thread_p, &buffer, &bufsize);
+
+  exit_server (*thread_p);
+#endif /* !CS_MODE */
+
+  if (error != NO_ERROR || buffer == NULL)
+    {
+      if (error == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
+      goto error;
+    }
+
+  info = (GLOBAL_TRAN_INFO *) calloc (1, sizeof (GLOBAL_TRAN_INFO));
+  if (info == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (GLOBAL_TRAN_INFO));
+      goto error;
+    }
+  info->buffer = buffer;
+  buffer = NULL;
+
+  ptr = logtb_unpack_time (info->buffer, &info->server_time);
+
+  ptr = or_unpack_int (ptr, &info->num_branches);
+  if (info->num_branches > 0)
+    {
+      info->branches = (GLOBAL_TRAN_BRANCH *) calloc (info->num_branches, sizeof (GLOBAL_TRAN_BRANCH));
+      if (info->branches == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_branches * sizeof (GLOBAL_TRAN_BRANCH));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_branches; i++)
+    {
+      GLOBAL_TRAN_BRANCH *branch = &info->branches[i];
+
+      ptr = or_unpack_int (ptr, &branch->tran_index);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->state = (TRAN_STATE) ival;
+      ptr = or_unpack_int (ptr, &branch->local_gtrid);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->loose_end = (ival != 0);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->restored = (ival != 0);
+      ptr = or_unpack_int (ptr, &branch->process_id);
+      ptr = or_unpack_int (ptr, &branch->format_id);
+      ptr = logtb_unpack_time (ptr, &branch->prepare_time);
+      ptr = or_unpack_string_nocopy (ptr, &branch->gtrid);
+      ptr = or_unpack_string_nocopy (ptr, &branch->bqual);
+      ptr = or_unpack_string_nocopy (ptr, &branch->db_user);
+      ptr = or_unpack_string_nocopy (ptr, &branch->host_name);
+      ptr = or_unpack_string_nocopy (ptr, &branch->program_name);
+    }
+
+  ptr = or_unpack_int (ptr, &info->num_coords);
+  if (info->num_coords > 0)
+    {
+      info->coords = (GLOBAL_TRAN_COORD *) calloc (info->num_coords, sizeof (GLOBAL_TRAN_COORD));
+      if (info->coords == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_coords * sizeof (GLOBAL_TRAN_COORD));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_coords; i++)
+    {
+      GLOBAL_TRAN_COORD *coord = &info->coords[i];
+
+      ptr = or_unpack_int (ptr, &coord->tran_index);
+      ptr = or_unpack_int (ptr, &ival);
+      coord->state = (TRAN_STATE) ival;
+      ptr = or_unpack_int (ptr, &coord->gtrid);
+      ptr = or_unpack_int (ptr, &coord->bqual);
+      ptr = or_unpack_string_nocopy (ptr, &coord->conn_url);
+      ptr = or_unpack_string_nocopy (ptr, &coord->user_name);
+    }
+
+  ptr = or_unpack_int (ptr, &info->num_pending);
+  if (info->num_pending > 0)
+    {
+      info->pending = (GLOBAL_TRAN_PENDING *) calloc (info->num_pending, sizeof (GLOBAL_TRAN_PENDING));
+      if (info->pending == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_pending * sizeof (GLOBAL_TRAN_PENDING));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_pending; i++)
+    {
+      GLOBAL_TRAN_PENDING *pending = &info->pending[i];
+
+      ptr = or_unpack_int (ptr, &pending->gtrid);
+      ptr = or_unpack_int (ptr, &pending->bqual);
+      ptr = or_unpack_int (ptr, &ival);
+      pending->decision = (char) ival;
+      ptr = or_unpack_int (ptr, &ival);
+      pending->in_flight = (ival != 0);
+      ptr = or_unpack_int (ptr, &pending->fail_count);
+      ptr = or_unpack_int (ptr, &pending->last_error);
+      ptr = logtb_unpack_time (ptr, &pending->queued_time);
+      ptr = logtb_unpack_time (ptr, &pending->last_try_time);
+      ptr = or_unpack_string_nocopy (ptr, &pending->conn_url);
+      ptr = or_unpack_string_nocopy (ptr, &pending->user_name);
+      ptr = or_unpack_string_nocopy (ptr, &pending->last_error_msg);
+    }
+
+  if (ptr == NULL || (int) (ptr - info->buffer) != bufsize)
+    {
+      /* unpacking didn't match size, garbage */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      goto error;
+    }
+
+  return info;
+
+error:
+  if (buffer != NULL)
+    {
+      free_and_init (buffer);
+    }
+  if (info != NULL)
+    {
+      logtb_free_global_tran_info (info);
+    }
+
+  return NULL;
+}
+
+/*
+ * logtb_free_global_tran_info - free what logtb_get_global_tran_info returned
+ */
+void
+logtb_free_global_tran_info (GLOBAL_TRAN_INFO * info)
+{
+  if (info == NULL)
+    {
+      return;
+    }
+
+  if (info->branches != NULL)
+    {
+      free_and_init (info->branches);
+    }
+  if (info->coords != NULL)
+    {
+      free_and_init (info->coords);
+    }
+  if (info->pending != NULL)
+    {
+      free_and_init (info->pending);
+    }
+  if (info->buffer != NULL)
+    {
+      free_and_init (info->buffer);
+    }
+  free_and_init (info);
+}
+
+/*
  * logtb_dump_trantable -
  *
  * return:
@@ -9603,6 +9841,92 @@ btree_get_index_key_type (BTID btid, TP_DOMAIN ** key_type_p)
 
   exit_server (*thread_p);
 
+  return error;
+#endif /* !CS_MODE */
+}
+
+/*
+ * btree_get_min_or_max_key () - the smallest or largest visible key of an index, its first column for a
+ *				  multi-column index
+ *   return: error code
+ *   btid(in): index
+ *   key(out): the key, NULL when the index holds no visible non-NULL key; the caller clears it
+ *   find_min_key(in): nonzero for the smallest key, zero for the largest
+ */
+int
+btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
+{
+#if defined(CS_MODE)
+  int error;
+  OR_ALIGNED_BUF (OR_BTID_ALIGNED_SIZE + OR_INT_SIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  char *reply_data = NULL;
+  int reply_data_size = 0;
+
+  db_make_null (key);
+
+  ptr = or_pack_btid (request, btid);
+  ptr = or_pack_int (ptr, find_min_key);
+
+  error = net_client_request2 (NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			       OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &reply_data, &reply_data_size);
+  if (error == NO_ERROR)
+    {
+      ptr = or_unpack_int (reply, &reply_data_size);
+      ptr = or_unpack_int (ptr, &error);
+      if (error == NO_ERROR && reply_data != NULL && reply_data_size > 0)
+	{
+	  DB_VALUE unpacked;
+
+	  /* an unpacked string may point into reply_data, which is freed below: keep a copy */
+	  db_make_null (&unpacked);
+	  (void) or_unpack_value (reply_data, &unpacked);
+	  error = pr_clone_value (&unpacked, key);
+	  pr_clear_value (&unpacked);
+	}
+    }
+  if (reply_data != NULL)
+    {
+      free_and_init (reply_data);
+    }
+  return error;
+#else /* CS_MODE */
+  int error;
+  THREAD_ENTRY *thread_p = enter_server ();
+  DB_VALUE server_key;
+  char *buffer = NULL;
+
+  /* The server makes the key in its own heap, and the caller clears it as a value of the client: a string key
+   * cleared that way did not come back from the workspace's free. Hand it over packed, as the client-server
+   * request does. */
+  db_make_null (key);
+  db_make_null (&server_key);
+  error = xbtree_get_min_or_max_key (thread_p, btid, &server_key, find_min_key);
+  if (error == NO_ERROR && !DB_IS_NULL (&server_key))
+    {
+      buffer = (char *) malloc (or_db_value_size (&server_key));
+      if (buffer == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) or_db_value_size (&server_key));
+	}
+      else
+	{
+	  (void) or_pack_value (buffer, &server_key);
+	}
+    }
+  pr_clear_value (&server_key);
+
+  exit_server (*thread_p);
+
+  if (buffer != NULL)
+    {
+      (void) or_unpack_value (buffer, key);
+      free (buffer);
+    }
   return error;
 #endif /* !CS_MODE */
 }
@@ -10999,6 +11323,91 @@ log_get_mvcc_snapshot (void)
 }
 
 /*
+ * log_export_mvcc_snapshot () - pin the snapshot of the transaction for the other connections of this client
+ *
+ * return : error code
+ * tran_index (out) : the transaction, for log_import_mvcc_snapshot ()
+ * trid (out) : its id
+ */
+int
+log_export_mvcc_snapshot (int *tran_index, int *trid)
+{
+#if defined(CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int err;
+
+  err = net_client_request (NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT, NULL, 0, reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL,
+			    0, NULL, 0);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  ptr = or_unpack_int (reply, &err);
+  ptr = or_unpack_int (ptr, tran_index);
+  (void) or_unpack_int (ptr, trid);
+
+  return err;
+#else /* !CS_MODE */
+  int err;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  err = xlogtb_export_mvcc_snapshot (thread_p, tran_index, trid);
+
+  exit_server (*thread_p);
+
+  return err;
+#endif /* CS_MODE */
+}
+
+/*
+ * log_import_mvcc_snapshot () - take over the snapshot another connection of this client exported
+ *
+ * return : error code
+ * tran_index (in) : from log_export_mvcc_snapshot ()
+ * trid (in) : likewise
+ */
+int
+log_import_mvcc_snapshot (int tran_index, int trid)
+{
+#if defined(CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_request;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int err;
+
+  ptr = or_pack_int (request, tran_index);
+  (void) or_pack_int (ptr, trid);
+
+  err = net_client_request (NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			    OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  (void) or_unpack_int (reply, &err);
+
+  return err;
+#else /* !CS_MODE */
+  int err;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  err = xlogtb_import_mvcc_snapshot (thread_p, tran_index, trid);
+
+  exit_server (*thread_p);
+
+  return err;
+#endif /* CS_MODE */
+}
+
+/*
  * locator_upgrade_instances_domain () - performs an upgrade of domain for
  *					 instances of a class
  * return : NO_ERROR if all OK, error status otherwise
@@ -11859,7 +12268,8 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 
   packing_packer packer;
   cubmem::extensible_block eb;
-  packer.set_buffer_and_pack_all (eb, sig, args);
+  int query_timeout = tran_get_query_timeout ();
+  packer.set_buffer_and_pack_all (eb, sig, args, query_timeout);
 
   {
     OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
@@ -12449,18 +12859,14 @@ tdes_set_query_start_info (char *sql_user_text)
 }
 
 /*
- * tdes_reset_query_start_info () - reset the query start time if the statement is a DDL statement
+ * tdes_reset_query_start_info () - reset the query start time and sql text set by tdes_set_query_start_info ()
  *   return:  none
- *   node(in): node to check if the statement is DDL
  */
 void
-tdes_reset_query_start_info (PT_NODE * node)
+tdes_reset_query_start_info (void)
 {
 #if defined(CS_MODE)
-  if (pt_is_ddl_statement (node))
-    {
-      net_client_request (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
-    }
+  net_client_request (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
 #endif
 }
 
@@ -13251,8 +13657,33 @@ stream_from_read_open (int stream_kind, const char *config, int config_len, int 
 
   return rc;
 #else /* CS_MODE */
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_IN_STANDALONE, 1, "stream session");
-  return ER_NOT_IN_STANDALONE;
+  THREAD_ENTRY *thread_p;
+  int rc;
+
+  *handle = 0;
+  *nread = 0;
+  *reply_flags = 0;
+
+  rc = stream_kind_client_authorize (stream_kind, config, config_len);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  if ((flags & ~STREAM_FLAG_RELEASE_AT_EOF) != 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1, "unknown stream request flags");
+      return ER_STREAM_INVALID_USE;
+    }
+
+  /* SA runs the core here, as sstream_read_open () does, on the table session_end_tran_streams () purges */
+  thread_p = enter_server ();
+  (void) xlogtb_get_mvcc_snapshot (thread_p);
+  rc = stream_download_open (thread_p, *session_sa_stream_handles (), stream_kind, config, config_len,
+			     LOG_FIND_THREAD_TRAN_INDEX (thread_p), logtb_find_current_tranid (thread_p),
+			     session_stream_client_id (thread_p), first_max, flags, buf, nread, reply_flags, handle);
+  exit_server (*thread_p);
+
+  return rc;
 #endif /* !CS_MODE */
 }
 
@@ -13309,8 +13740,24 @@ stream_from_read (INT64 handle, char *buf, int max, int flags, int *nread, int *
 
   return rc;
 #else /* CS_MODE */
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_IN_STANDALONE, 1, "stream session");
-  return ER_NOT_IN_STANDALONE;
+  THREAD_ENTRY *thread_p;
+  int rc;
+
+  *nread = 0;
+  *reply_flags = 0;
+
+  if ((flags & ~STREAM_FLAG_RELEASE_AT_EOF) != 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1, "unknown stream request flags");
+      return ER_STREAM_INVALID_USE;
+    }
+
+  thread_p = enter_server ();
+  rc = stream_download_read (thread_p, *session_sa_stream_handles (), handle, LOG_FIND_THREAD_TRAN_INDEX (thread_p),
+			     logtb_find_current_tranid (thread_p), max, flags, buf, nread, reply_flags);
+  exit_server (*thread_p);
+
+  return rc;
 #endif /* !CS_MODE */
 }
 
@@ -13342,7 +13789,12 @@ stream_from_release (INT64 handle)
 
   return stream_request_error (req_error, rc);
 #else /* CS_MODE */
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_IN_STANDALONE, 1, "stream session");
-  return ER_NOT_IN_STANDALONE;
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  /* as sstream_release (): a handle that does not resolve is released already */
+  session_sa_stream_handles ()->release (thread_p, handle, LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  exit_server (*thread_p);
+
+  return NO_ERROR;
 #endif /* !CS_MODE */
 }

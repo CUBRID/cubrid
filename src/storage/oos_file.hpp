@@ -37,7 +37,9 @@ struct oos_record_header
   LOG_LSA next_chunk_stamp;	/* identity stamp the next chunk carries, or NULL_LSA if this is the last.
 				 * Chains are written tail first, so it is known when this link is written.
 				 * The reclaimer follows a link only when the slot it names still carries
-				 * this stamp, so a rerun never walks into a reused slot (ADR-0008). */
+				 * this stamp, so a rerun never walks into a reused slot (ADR-0008), and a
+				 * read checks it the same way, so a read that overlaps a reclaim never
+				 * returns bytes of a reused slot (CBRD-27981). */
   LOG_LSA identity_stamp;	/* Identity stamp of this chunk (CBRD-26950): the page LSA observed under
 				 * the write latch immediately before this chunk's insert was logged. The
 				 * head chunk's value is also stored in the owning heap record's OOS inline
@@ -65,7 +67,9 @@ struct oos_chain_ref
 /* Reclaim intents (ADR-0008). A unit that decides chains are dead records them as a postpone, so the
  * chunks are deleted only after that unit commits, with redo-only records:
  *   RVOOS_RECLAIM_POSTPONE      : REMOVE (vacuum sysop) and the SA/non-MVCC eager path. The postpone
- *                                 runs oos_delete on each reference.
+ *                                 runs oos_delete on each reference. The eager path holds heap data
+ *                                 pages, so its intent names the heap file and the postpone finds the
+ *                                 OOS file in the heap header (oos_log_heap_reclaim_intent).
  *   RVOOS_UPDATE_DROP_POSTPONE  : an MVCC UPDATE. The postpone appends RVOOS_NOTIFY_VACUUM under the
  *                                 UPDATE's MVCCID; vacuum runs oos_delete once no snapshot can still
  *                                 read the old version.
@@ -78,20 +82,29 @@ enum oos_reclaim_intent_flag
 };
 
 extern int oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
+				   const char *op_ctx, cubbase::span<const oos_chain_ref> refs);
+extern int oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
 				   const char *op_ctx, const std::vector<oos_chain_ref> &refs);
+extern int oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid,
+					int flags, const char *op_ctx, cubbase::span<const oos_chain_ref> refs);
+extern int oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid,
+					int flags, const char *op_ctx, const std::vector<oos_chain_ref> &refs);
+extern int oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid,
+				       cubbase::span<const oos_chain_ref> refs);
 extern int oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid,
 				       const std::vector<oos_chain_ref> &refs);
 /* Vacuum's consumer of one RVOOS_NOTIFY_VACUUM record. emptied_vpids receives the pages the deletes
  * emptied. The notify record names its OOS file; it is returned through oos_vfid_out. Returns NO_ERROR,
- * ER_INTERRUPTED (shutdown), or the error of a failed heap header lookup for the OOS file, whose heap is
- * returned through heap_hfid_out (the caller leaves the block for a later run); any other failure stops the
- * server, so restart processes the block again. A notification that needs the OOS file of a heap in
- * deferred_heaps (may be NULL) is left alone: NO_ERROR, nothing reclaimed, because the caller already left the
- * block for a later run. notify_data is copied before the first page fix, so it may point into the caller's
- * log page. */
+ * ER_INTERRUPTED (shutdown), the error of a failed heap header lookup for the OOS file, whose heap is
+ * returned through heap_hfid_out (the caller leaves the block for a later run), or, with defer_transient,
+ * ER_VACUUM_OOS_RECLAIM_DEFERRED for a wait that timed out or a failed allocation in the reclaim (the caller
+ * leaves the block for a later run, which finishes the chains); any other failure stops the server, so
+ * restart processes the block again. A notification that needs the OOS file of a heap in deferred_heaps (may be
+ * NULL) is left alone: NO_ERROR, nothing reclaimed, because the caller already left the block for a later run.
+ * notify_data is copied before the first page fix, so it may point into the caller's log page. */
 extern int oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *notify_data, int notify_length,
 					VFID *oos_vfid_out, HFID *heap_hfid_out, std::vector<VPID> *emptied_vpids,
-					const std::vector<VFID> *deferred_heaps);
+					const std::vector<VFID> *deferred_heaps, bool defer_transient);
 
 /* While one is in scope on a thread, the reclaim postpones that run on that thread report the pages
  * they empty to it instead of discarding them. Vacuum opens one around the sysop commit of a REMOVE,
@@ -209,6 +222,8 @@ extern int oos_create_file (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const
 extern int oos_create_file (THREAD_ENTRY *thread_p, VFID &oos_vfid);
 #endif /* CUBRID_UNIT_TEST_ENABLED */
 extern int oos_remove_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
+/* Forgets the bestspace hints of an OOS file that file_destroy destroys. */
+extern void oos_bestspace_drop_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
 /* Batch empty-page reclaim for an explicit candidate list (vacuum's fast path). Candidates are
  * sorted and deduped in place. Idempotent and zero-wait per page: busy, already-deallocated,
  * re-filled and sticky-first-page candidates are skipped. Stops at the first error (notably
@@ -225,13 +240,19 @@ extern int oos_insert (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer 
 extern int oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos_insert_request> requests);
 /* Reads exactly dest.size() bytes of the chain ref names; the caller obtains the length from the
  * heap record's inline 8B field (or oos_get_length in tests) and sizes dest. A stale reference fails
- * with ER_HEAP_OOS_CORRUPTED_RECORD and never delivers another chain's bytes into dest: a
- * deallocated head page, a head page that is no longer an OOS page, a missing head slot, a head
- * chunk whose identity stamp differs from ref.identity_stamp, and a stamp-matching target that is
- * not a chain head are all rejected before any payload is copied. Identity is compared before any
- * other property of the current occupant is interpreted. Operational failures (I/O, interrupt)
- * keep their own error. The head page is fixed with the deallocation-tolerant fix, which adds a
- * sector-reservation check (two fixes of cached volume pages) per head page (CBRD-26950). */
+ * with ER_HEAP_OOS_CORRUPTED_RECORD and, as long as the chain was written with logging enabled
+ * (identity stamps are unique across slot reuse only for logged writes; see oos_delete), never
+ * delivers another chain's bytes into dest: a deallocated head page, a head page that is no longer an
+ * OOS page, a missing head slot, a head chunk whose identity stamp differs from ref.identity_stamp,
+ * and a stamp-matching target that is not a chain head are all rejected before any payload is
+ * copied. Every continuation chunk is checked the same way against the link of the chunk before it
+ * (next-chunk OID and next-chunk stamp), so a read that passed the head check while the reclaimer was
+ * deleting the chain from its tail fails at the first deleted, reused or deallocated continuation
+ * instead of returning bytes of another chain (CBRD-27981). Identity is compared before the current
+ * occupant's position and length are interpreted; only the minimum record size, which every record
+ * of an OOS page meets, is checked first. Operational failures (I/O, interrupt) keep their own error.
+ * Every chunk page is fixed with the deallocation-tolerant fix, which adds a sector-reservation check
+ * (two fixes of cached volume pages) per chunk page (CBRD-26950). */
 extern int oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest);
 extern int oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests);
 /* The OOS reclaimer (ADR-0008): deletes the OOS value chain ref names with redo-only records, so a
@@ -316,6 +337,7 @@ struct oos_debug_counters
   unsigned long long read_values_per_fixed_page;
   unsigned long long reclaim_growth_examined_pages;
   unsigned long long reclaim_growth_laps;
+  unsigned long long bestspace_busy_candidates;
 };
 
 /* One-shot publication failure seams used by focused SERVER_MODE tests. */
@@ -332,21 +354,30 @@ extern int oos_test_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_
 extern int oos_test_reclaim_waiter_count ();
 extern void oos_test_fail_next_reclaim_write_fix ();
 extern void oos_test_fail_next_reclaim_read_fix ();
+/* Makes every bestspace lookup see vpid as latched by another thread; NULL disarms. */
+extern void oos_test_bestspace_set_busy_page (const VPID *vpid);
+/* The free space the bestspace hash records for vpid, or -1 when it holds no hint for the page. */
+extern int oos_test_bestspace_hint_freespace (const VPID &vpid);
 /* Sets how many pages a file's emptied-page set holds before it marks the file unknown; 0 restores
  * the default. */
 extern void oos_test_reclaim_set_emptied_limit (std::size_t limit);
 extern std::size_t oos_test_reclaim_emptied_count (const VFID &oos_vfid);
 /* Reclaim intents (ADR-0008): the payload RVOOS_RECLAIM_POSTPONE and RVOOS_NOTIFY_VACUUM carry; a one-shot
- * failure of the reclaimer after it performed n_deletes more chunk deletes (0 fails before the next one,
- * -1 disarms); and a hook that replaces the server stop of the fail-stop policy, so a test can observe it
- * (NULL restores the stop). */
+ * failure of the reclaimer after it performed n_deletes more chunk deletes (0 fails before the next one, -1
+ * disarms), with ER_GENERIC_ERROR or with error, which is ER_GENERIC_ERROR, ER_CSS_PTHREAD_COND_TIMEDOUT or
+ * ER_LK_UNILATERALLY_ABORTED; and a hook that replaces the server stop of the fail-stop policy, so a test can
+ * observe it (NULL restores the stop). */
 extern std::vector<char> oos_test_make_reclaim_intent_payload (const VFID &oos_vfid,
     const std::vector<oos_chain_ref> &refs);
 /* The RVOOS_NOTIFY_VACUUM payload of an UPDATE that did not resolve the OOS file: vacuum looks it up from heap_hfid. */
 extern std::vector<char> oos_test_make_update_drop_notify_payload (const HFID &heap_hfid,
     const std::vector<oos_chain_ref> &refs);
 extern void oos_test_fail_reclaim_after_chunk_deletes (int n_deletes);
+extern void oos_test_fail_reclaim_after_chunk_deletes (int n_deletes, int error);
 extern void oos_test_set_reclaim_fail_stop_hook (void (*hook) (int error));
+/* A hook the reclaim postpone (RVOOS_RECLAIM_POSTPONE) calls before its first chunk delete, so a test can hold the
+ * reclaim and observe what its unit holds meanwhile (NULL disarms). */
+extern void oos_test_set_reclaim_postpone_hook (void (*hook) (THREAD_ENTRY *thread_p));
 /* Stops the process with std::_Exit (exit_code) right after the n-th following UPDATE drop postpone appended its
  * RVOOS_NOTIFY_VACUUM, with the log flushed up to it: a crash in the middle of a commit's postpones (0 disarms). */
 extern void oos_test_exit_after_update_drop_notifications (int n_notifications, int exit_code);

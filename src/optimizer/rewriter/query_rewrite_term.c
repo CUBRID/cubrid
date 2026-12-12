@@ -26,6 +26,18 @@
 #include <float.h>
 #include "query_rewrite.h"
 
+/* the specs a bound of a comparison term reads; a bound of more specs is not paired */
+#define QO_COMP_PAIR_BOUND_MAX_SPECS 4
+
+typedef struct qo_comp_pair_bound_info QO_COMP_PAIR_BOUND_INFO;
+struct qo_comp_pair_bound_info
+{
+  UINTPTR col_spec_id;		/* the spec of the compared column */
+  UINTPTR spec_ids[QO_COMP_PAIR_BOUND_MAX_SPECS];	/* the other specs the bound reads */
+  int spec_cnt;
+  bool give_up;			/* the bound cannot be paired */
+};
+
 static void qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where, bool in_tree);
 static void qo_reduce_comp_pair_terms (PARSER_CONTEXT * parser, PT_NODE ** wherep);
 static void qo_rewrite_like_terms (PARSER_CONTEXT * parser, PT_NODE ** wherep);
@@ -393,6 +405,9 @@ qo_replace_spec_name_null (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
     {
       node->node_type = PT_VALUE;
       node->type_enum = PT_TYPE_NULL;
+      /* the value info lies over the name info: clear it, or a flag or a pointer of the name is read as one of the
+       * value (is_false_where, false_query) */
+      memset (&node->info, 0, sizeof (node->info));
     }
 
   if (node->node_type == PT_DOT_ && (name = node->info.dot.arg2) && name->info.name.spec_id == spec->info.spec.id)
@@ -403,8 +418,8 @@ qo_replace_spec_name_null (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       node->type_enum = PT_TYPE_NULL;
       /* By changing this node, we need to null the value container so that we protect parts of the code that ignore
        * type_enum set to PT_TYPE_NULL.  This is particularly problematic on PCs since they have different alignment
-       * requirements. */
-      node->info.value.data_value.set = NULL;
+       * requirements. The value info lies over the expression info: clear all of it, as above. */
+      memset (&node->info, 0, sizeof (node->info));
     }
 
   return node;
@@ -420,7 +435,8 @@ qo_replace_spec_name_null (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 bool
 qo_check_condition_null (PARSER_CONTEXT * parser, PT_NODE * path_spec, PT_NODE * query_where)
 {
-  PT_NODE *where;
+  PT_NODE *where, *term, *prev, *next;
+  short location;
   bool result = false;
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
 
@@ -430,6 +446,45 @@ qo_check_condition_null (PARSER_CONTEXT * parser, PT_NODE * path_spec, PT_NODE *
     }
 
   where = parser_copy_tree_list (parser, query_where);
+
+  /* ON terms are in the WHERE clause at this point; a false ON term of an outer or anti join removes no row */
+  for (prev = NULL, term = where; term != NULL; term = next)
+    {
+      next = term->next;
+      location = 0;
+      if (term->node_type == PT_EXPR)
+	{
+	  location = term->info.expr.location;
+	}
+      else if (term->node_type == PT_VALUE)
+	{
+	  location = term->info.value.location;
+	}
+
+      if (location > 0)
+	{
+	  if (prev != NULL)
+	    {
+	      prev->next = next;
+	    }
+	  else
+	    {
+	      where = next;
+	    }
+	  term->next = NULL;
+	  parser_free_tree (parser, term);
+	}
+      else
+	{
+	  prev = term;
+	}
+    }
+
+  if (where == NULL)
+    {
+      return result;
+    }
+
   where = parser_walk_tree (parser, where, qo_replace_spec_name_null, path_spec, NULL, NULL);
 
   sc_info.top_node = where;
@@ -1736,7 +1791,7 @@ qo_null_fold_rejects (PARSER_CONTEXT * parser, PT_NODE * expr, QO_NULL_TARGET * 
 {
   QO_NULL_FOLD_INFO info;
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
-  PT_NODE *copy;
+  PT_NODE *copy, *save_next;
   bool result;
 
   if (expr == NULL || expr->or_next != NULL || pt_has_error (parser)
@@ -1748,7 +1803,11 @@ qo_null_fold_rejects (PARSER_CONTEXT * parser, PT_NODE * expr, QO_NULL_TARGET * 
   info.target = target;
   info.subqueries = 0;
   info.ok = true;
+  /* the callers pass a term of a WHERE list; the walk must not go on to the terms after it */
+  save_next = expr->next;
+  expr->next = NULL;
   (void) parser_walk_tree (parser, expr, qo_null_fold_check_pre, &info, NULL, NULL);
+  expr->next = save_next;
   if (!info.ok || info.subqueries == 0)
     {
       return false;
@@ -2104,6 +2163,85 @@ qo_unmark_substituted_function_index (PARSER_CONTEXT * parser, PT_NODE * node, v
 }
 
 /*
+ * qo_kept_as_join_term () - is a copy of 'other = col' saved as a join term in its first form?
+ *   return: bool
+ *   parser(in):
+ *   other(in): the operand compared with col, an attribute or a function index expression
+ *   col(in): the column the equality is reduced on
+ *
+ * Note: qo_reduce_equality_terms () saves a term on the reduced column as a join term when the other operand
+ *	 reads one spec other than the column's, and neither a subquery nor the column itself (CASE 1 and CASE 3
+ *	 there). This counts the operand the same way.
+ */
+static bool
+qo_kept_as_join_term (PARSER_CONTEXT * parser, PT_NODE * other, PT_NODE * col)
+{
+  PT_NAME_SPEC_INFO info;
+  bool kept;
+
+  info.c_name = pt_get_end_path_node (col);
+  info.c_name_num = 0;
+  info.query_serial_num = 0;
+  info.s_point_list = NULL;
+  (void) parser_walk_tree (parser, other, qo_collect_name_spec, &info, qo_collect_name_spec_post, &info);
+
+  kept = (info.query_serial_num == 0 && info.c_name_num == 0 && pt_length_of_list (info.s_point_list) == 1);
+
+  if (info.s_point_list)
+    {
+      parser_free_tree (parser, info.s_point_list);
+    }
+
+  return kept;
+}
+
+/*
+ * qo_null_padded_at () - can a column of the spec be NULL padded where the term is evaluated?
+ *   return: bool
+ *   spec(in): a spec of the FROM list
+ *   location(in): the location of the term; 0 for WHERE, n for the ON condition of the n-th spec
+ *
+ * Note: the spec is the null-supplying side of an outer join when it is the inner of a LEFT OUTER, or when a spec
+ *	 after it in the same join tree opens a RIGHT OUTER; the first such join pads it. A comma ends the join tree
+ *	 (mq_is_outer_join_spec () stops there too). The ON condition of that join, and of the joins before it, still
+ *	 reads its real rows; the WHERE clause and the ON conditions after it may read the NULL row.
+ */
+static bool
+qo_null_padded_at (PT_NODE * spec, short location)
+{
+  PT_NODE *next_spec;
+  short pad_location = -1;
+
+  if (spec->info.spec.join_type == PT_JOIN_LEFT_OUTER || spec->info.spec.join_type == PT_JOIN_FULL_OUTER)
+    {
+      pad_location = spec->info.spec.location;
+    }
+  else
+    {
+      for (next_spec = spec->next; next_spec != NULL; next_spec = next_spec->next)
+	{
+	  if (next_spec->info.spec.join_type == PT_JOIN_NONE)
+	    {
+	      break;
+	    }
+	  if (next_spec->info.spec.join_type == PT_JOIN_RIGHT_OUTER
+	      || next_spec->info.spec.join_type == PT_JOIN_FULL_OUTER)
+	    {
+	      pad_location = next_spec->info.spec.location;
+	      break;
+	    }
+	}
+    }
+
+  if (pad_location < 0)
+    {
+      return false;
+    }
+
+  return (location == 0 || location > pad_location);
+}
+
+/*
  * qo_reduce_equality_terms () -
  *   return:
  *   parser(in):
@@ -2282,10 +2420,17 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		    break;	/* found match */
 		}
 
-	      /* if arg2 is derived alias col, get its corresponding constant column from derived-table */
+	      /* if arg2 is derived alias col, get its corresponding constant column from derived-table. the term is
+	       * dropped for its copy with the constant in place of the column. where an outer join may give the column
+	       * a NULL, only a term on another spec keeps its NULL test: the copy is saved as a join term in its first
+	       * form below (t1.c2 = y.c2 and lower (t1.c2) = y.c2 stay, next to t1.c2 = 5 and lower (t1.c2) = 5). a
+	       * term on the derived table alone loses it (y.c = y.c would become 5 = 5, true for the NULL row it must
+	       * filter out) */
 	      if (spec && spec->info.spec.derived_table_type == PT_IS_SUBQUERY
 		  && (derived_table = spec->info.spec.derived_table) && derived_table->node_type == PT_SELECT
-		  && !derived_table->info.query.q.select.single_table_opt)
+		  && !derived_table->info.query.q.select.single_table_opt
+		  && !(qo_null_padded_at (spec, expr->info.expr.location)
+		       && !(expr->info.expr.op == PT_EQ && qo_kept_as_join_term (parser, arg1, arg2))))
 		{
 		  /* traverse as_attr_list */
 		  for (attr = spec->info.spec.as_attr_list, idx = 0; attr; attr = attr->next, idx++)
@@ -2611,6 +2756,28 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  arg2 = temp;
 
 	  copy_arg2 = true;	/* mark as copy */
+	}
+
+      if (arg2->node_type == PT_HOST_VAR && arg2->info.host_var.pads_to == NULL
+	  && qo_bind_copy_user_position (parser, arg2) >= 0)
+	{
+	  /* CBRD-28563: the copies share their user position with the reduced term, so the context they land in (a
+	   * SUBSTR position is INTEGER) would type that position and convert the bind for the equality too: n = ? with
+	   * 0.9 read 1. They neither type nor preset the position, and their own context's domain gives them a derived
+	   * position (pt_assign_host_var_position); the node that does stays in the reduced term, or, for a derived
+	   * table's constant column, whose term is dropped for its copy, inside the derived table */
+	  if (!copy_arg2)
+	    {
+	      if ((temp = parser_copy_tree (parser, arg2)) == NULL)
+		{
+		  PT_ERRORm (parser, arg2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		  *wherep = save_where_next;
+		  continue;	/* give up */
+		}
+	      arg2 = temp;
+	      copy_arg2 = true;
+	    }
+	  arg2->info.host_var.bind_copy = true;
 	}
 
       /* replace 'arg1' in '*wherep' with 'arg2' with location checking */
@@ -3510,6 +3677,113 @@ qo_fold_is_and_not_null (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE ** whe
 }
 
 /*
+ * qo_collect_comp_pair_bound_spec () - collect the specs a bound of a comparison term reads
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): QO_COMP_PAIR_BOUND_INFO
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_collect_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_COMP_PAIR_BOUND_INFO *info = (QO_COMP_PAIR_BOUND_INFO *) arg;
+  int i;
+
+  *continue_walk = PT_CONTINUE_WALK;
+
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+    case PT_DOT_:
+    case PT_METHOD_CALL:
+      info->give_up = true;
+      break;
+
+    case PT_EXPR:
+      if (node->info.expr.op == PT_PRIOR || node->info.expr.op == PT_NEXT_VALUE
+	  || node->info.expr.op == PT_CURRENT_VALUE || node->info.expr.op == PT_CURRENT_VALUE_BY_OID)
+	{
+	  info->give_up = true;
+	}
+      break;
+
+    case PT_NAME:
+      *continue_walk = PT_LIST_WALK;
+      if (node->info.name.spec_id == 0)
+	{
+	  /* not a column of a spec */
+	  break;
+	}
+      if (node->info.name.spec_id == info->col_spec_id)
+	{
+	  /* the bound reads the row the column is on */
+	  info->give_up = true;
+	  break;
+	}
+      for (i = 0; i < info->spec_cnt; i++)
+	{
+	  if (info->spec_ids[i] == node->info.name.spec_id)
+	    {
+	      break;
+	    }
+	}
+      if (i == info->spec_cnt)
+	{
+	  if (info->spec_cnt == QO_COMP_PAIR_BOUND_MAX_SPECS)
+	    {
+	      info->give_up = true;
+	      break;
+	    }
+	  info->spec_ids[info->spec_cnt++] = node->info.name.spec_id;
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  if (info->give_up)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_get_comp_pair_bound_spec () - can the bound be one end of a range on the column, and which specs does it read?
+ *   return: true if the bound is an expression of other specs' columns that an index scan can take as a key bound
+ *   parser(in):
+ *   col(in): the compared column
+ *   bound(in): the operand compared with the column
+ *   info(out): the specs the bound reads
+ *
+ * Note: pt_is_pseudo_const () is the test the planner makes for an indexable term. It accepts any column, so the
+ *	 walk rejects a bound that reads the spec of the column itself; it also rejects a subquery, a serial, a
+ *	 method call and PRIOR. A bound that reads no spec is a constant, which the caller pairs on its own.
+ */
+static bool
+qo_get_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * col, PT_NODE * bound, QO_COMP_PAIR_BOUND_INFO * info)
+{
+  info->col_spec_id = col->info.name.spec_id;
+  info->spec_cnt = 0;
+  info->give_up = false;
+
+  if (!pt_is_pseudo_const (bound))
+    {
+      return false;
+    }
+
+  (void) parser_walk_tree (parser, bound, qo_collect_comp_pair_bound_spec, info, NULL, NULL);
+
+  return (!info->give_up && info->spec_cnt > 0);
+}
+
+/*
  * qo_search_comp_pair_term () -
  *   return:
  *   parser(in):
@@ -3521,7 +3795,10 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
   PT_NODE *node, *arg2;
   PT_OP_TYPE op_type1, op_type2;
   int find_const, find_attr;
+  bool find_expr;
   PT_NODE *arg_prior, *arg_prior_start;
+  QO_COMP_PAIR_BOUND_INFO start_info, node_info;
+  int i, j;
 
   arg_prior = arg_prior_start = NULL;
 
@@ -3554,6 +3831,10 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
     {
       arg_prior_start = arg_prior_start->info.expr.arg1;
     }
+
+  /* a bound computed from the columns of other specs, such as 'attr >= substr (B.b, 1, 3)' */
+  find_expr = (!find_const && arg_prior_start->node_type == PT_NAME
+	       && qo_get_comp_pair_bound_spec (parser, arg_prior_start, start->info.expr.arg2, &start_info));
 
   /* search CNF list */
   for (node = start; node; node = node->next)
@@ -3596,6 +3877,32 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
 	      /* found 'attr op attr' term */
 	      break;
 	    }
+	  if (find_expr && arg_prior->node_type == PT_NAME
+	      && (pt_check_path_eq (parser, arg_prior_start, arg_prior) == 0)
+	      && qo_get_comp_pair_bound_spec (parser, arg_prior, node->info.expr.arg2, &node_info)
+	      && node_info.spec_cnt == start_info.spec_cnt)
+	    {
+	      /* the pair is one join term; both bounds have to read the same specs to keep it one join edge */
+	      for (i = 0; i < start_info.spec_cnt; i++)
+		{
+		  for (j = 0; j < node_info.spec_cnt; j++)
+		    {
+		      if (start_info.spec_ids[i] == node_info.spec_ids[j])
+			{
+			  break;
+			}
+		    }
+		  if (j == node_info.spec_cnt)
+		    {
+		      break;
+		    }
+		}
+	      if (i == start_info.spec_cnt)
+		{
+		  /* found 'attr op expr' term */
+		  break;
+		}
+	    }
 	}
     }
 
@@ -3614,6 +3921,7 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
  *  	1) where a<=20 and a=>10        -->  where a between 10 and(ge_le) 20
  *  	2) where a<20 and a>10          -->  where a between 10 gt_lt 20
  *  	3) where a<B.b and a>=B.c       -->  where a between B.c ge_lt B.b
+ *  	4) where a<f(B.b) and a>=g(B.b) -->  where a between g(B.b) ge_lt f(B.b)
  */
 static void
 qo_reduce_comp_pair_terms (PARSER_CONTEXT * parser, PT_NODE ** wherep)

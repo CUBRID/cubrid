@@ -55,7 +55,9 @@
 #include "btree.h"
 #include "extendible_hash.h"
 #include "locator_sr.h"
+#include "serial.h"
 #include "xserver_interface.h"
+#include "file_io_backup.h"
 #include "utility.h"
 #include "util_func.h"
 #include "transform.h"
@@ -101,6 +103,9 @@
 #define COMMAND_MEMBERS         "members"
 #define COMMAND_GROUPS          "groups"
 
+/* the size of an answer to a log dump question of diagdb */
+#define DIAGDB_ANSWER_SIZE      64
+
 #if defined(WINDOWS)
 typedef int pid_t;
 #define strtok_r	strtok_s
@@ -116,6 +121,9 @@ static int parse_user_define_line (char *line, FILE * output_file);
 static int parse_user_define_file (FILE * user_define_file, FILE * output_file);
 static int parse_up_to_date (char *up_to_date, struct tm *time_date);
 static int print_backup_info (char *database_name, BO_RESTART_ARG * restart_arg);
+static bool diagdb_read_answer (char *answer, int answer_size);
+static bool diagdb_ask_int (const char *question, int *value);
+static bool diagdb_ask_bigint (const char *question, INT64 * value);
 static int synccoll_check (const char *db_name, int *db_obs_coll_cnt, int *new_sys_coll_cnt);
 static int synccoll_check_tables (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 static int synccoll_check_foreign_keys (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
@@ -174,6 +182,7 @@ typedef struct
 } UPGRADEDB_OPTIONS;
 
 static int upgradedb_truncate_catalog_classes (void);
+static int upgradedb_check_catalog_vclass_names (void);
 static int upgradedb_rebuild_catalog_vclasses (void);
 static int upgradedb_drop_catalog_class_representations (void);
 static int upgradedb_rebuild_catalog (void);
@@ -183,8 +192,8 @@ static void upgradedb_upgradedir_path (char *out, size_t outsize, const char *fm
 static int upgradedb_read_file (const char *path, char **out_buf, size_t * out_len);
 static int upgradedb_load_decoded_script (int version, char **out_buf, size_t * out_len);
 static int upgradedb_process_versioned_scripts (UPGRADEDB_SCRIPT_OP op);
-static int upgradedb_execute_sql_buffer (const char *buf);
-static int upgradedb_process_script (const char *buf, size_t len, UPGRADEDB_SCRIPT_OP op);
+static int upgradedb_execute_sql_buffer (const char *name, const char *buf);
+static int upgradedb_process_script (const char *name, const char *buf, size_t len, UPGRADEDB_SCRIPT_OP op);
 static int upgradedb_run_scripts (const UPGRADEDB_OPTIONS * opts, UPGRADEDB_SCRIPT_OP op);
 static int upgradedb_parse_options (UTIL_ARG_MAP * arg_map, UPGRADEDB_OPTIONS * opts);
 static int upgradedb_run (const UPGRADEDB_OPTIONS * opts);
@@ -1756,6 +1765,102 @@ typedef enum
 } DIAGDUMP_TYPE;
 
 /*
+ * diagdb_read_answer () - read the answer to a log dump question of diagdb, a whitespace-delimited word,
+ *                         off the standard input
+ *   return: true if an answer was read; false, with a message, if the standard input has no more input or the
+ *           answer is too long
+ *   answer(out): the answer
+ *   answer_size(in): the size of answer
+ */
+static bool
+diagdb_read_answer (char *answer, int answer_size)
+{
+  char format[16];
+  int c;
+
+  fflush (stdout);
+
+  snprintf (format, sizeof (format), "%%%ds", answer_size - 1);
+  if (scanf (format, answer) != 1)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB, DIAGDB_MSG_NO_MORE_INPUT));
+      return false;
+    }
+
+  if (strlen (answer) == answer_size - 1)
+    {
+      /* the answer filled the buffer: it is too long unless the word ends here */
+      c = getchar ();
+      if (c != EOF)
+	{
+	  ungetc (c, stdin);
+	  if (!char_isspace (c))
+	    {
+	      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB,
+						     DIAGDB_MSG_INVALID_INPUT), answer);
+	      return false;
+	    }
+	}
+    }
+
+  return true;
+}
+
+/*
+ * diagdb_ask_int () - ask a log dump question of diagdb whose answer is an int
+ *   return: true if the answer is an int; false, with a message, otherwise
+ *   question(in): the question
+ *   value(out): the answer
+ */
+static bool
+diagdb_ask_int (const char *question, int *value)
+{
+  char answer[DIAGDB_ANSWER_SIZE];
+
+  printf ("%s", question);
+  if (!diagdb_read_answer (answer, sizeof (answer)))
+    {
+      return false;
+    }
+
+  if (parse_int (value, answer, 10) != 0)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB, DIAGDB_MSG_INVALID_INPUT),
+			     answer);
+      return false;
+    }
+
+  return true;
+}
+
+/*
+ * diagdb_ask_bigint () - ask a log dump question of diagdb whose answer is a bigint
+ *   return: true if the answer is a bigint; false, with a message, otherwise
+ *   question(in): the question
+ *   value(out): the answer
+ */
+static bool
+diagdb_ask_bigint (const char *question, INT64 * value)
+{
+  char answer[DIAGDB_ANSWER_SIZE];
+
+  printf ("%s", question);
+  if (!diagdb_read_answer (answer, sizeof (answer)))
+    {
+      return false;
+    }
+
+  if (parse_bigint (value, answer, 10) != 0)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB, DIAGDB_MSG_INVALID_INPUT),
+			     answer);
+      return false;
+    }
+
+  return true;
+}
+
+/*
  * diagdb() - diagdb main routine
  *   return: EXIT_SUCCESS/EXIT_FAILURE
  */
@@ -1906,35 +2011,42 @@ diagdb (UTIL_FUNCTION_ARG * arg)
   if (diag == DIAGDUMP_ALL || diag == DIAGDUMP_LOG)
     {
       /* this dumps the content of log */
-      int isforward, dump_npages, desired_tranid;
-      LOG_PAGEID start_logpageid;
-      long long int s;
+      int isforward = 0, dump_npages = 0, desired_tranid = 0;
+      LOG_PAGEID start_logpageid = 0;
 
       if (diag == DIAGDUMP_ALL || utility_get_option_string_table_size (arg_map) == 1)
 	{
-	  char yn[2];
+	  char yn[DIAGDB_ANSWER_SIZE];
+
+	  /* stop at the first answer that cannot be read, so the questions do not repeat without end */
 	  do
 	    {
 	      printf ("\n");
-	      printf ("isforward (1 or 0) ? ");
-	      scanf ("%d", &isforward);
-	      printf ("start_logpageid (-1 for the first/last page) ? ");
-	      scanf ("%lld", &s);
-	      start_logpageid = s;
-	      printf ("dump_npages (-1 for all pages) ? ");
-	      scanf ("%d", &dump_npages);
-	      printf ("desired_tranid (-1 for all transactions) ? ");
-	      scanf ("%d", &desired_tranid);
+	      if (!diagdb_ask_int ("isforward (1 or 0) ? ", &isforward)
+		  || !diagdb_ask_bigint ("start_logpageid (-1 for the first/last page) ? ", &start_logpageid)
+		  || !diagdb_ask_int ("dump_npages (-1 for all pages) ? ", &dump_npages)
+		  || !diagdb_ask_int ("desired_tranid (-1 for all transactions) ? ", &desired_tranid))
+		{
+		  goto error_exit;
+		}
 	      printf ("log_dump(%d, %lld, %d, %d) (y/n) ? ", isforward, (long long int) start_logpageid, dump_npages,
 		      desired_tranid);
-	      scanf ("%1s", yn);
+	      if (!diagdb_read_answer (yn, sizeof (yn)))
+		{
+		  goto error_exit;
+		}
+	      if (yn[0] != 'y' && yn[0] != 'n')
+		{
+		  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DIAGDB,
+							 DIAGDB_MSG_INVALID_INPUT), yn);
+		  goto error_exit;
+		}
 	    }
 	  while (yn[0] != 'y');
 	}
       else if (utility_get_option_string_table_size (arg_map) == 5)
 	{
 	  const char *cp;
-	  start_logpageid = isforward = dump_npages = desired_tranid = 0;
 
 	  cp = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 1);
 	  if (cp != NULL)
@@ -3085,7 +3197,7 @@ synccolldb (UTIL_FUNCTION_ARG * arg)
 
   if (is_sync || is_force)
     {
-      char yn[2];
+      char yn[2] = { 0, 0 };
 
       if (!is_force && db_obs_coll_cnt == 0 && new_sys_coll_cnt == 0)
 	{
@@ -5467,8 +5579,47 @@ upgradedb_truncate_catalog_classes (void)
 }
 
 /*
- * upgradedb_rebuild_catalog_vclasses () - redefine the catalog vclasses from
- *     the running binary's definitions
+ * upgradedb_check_catalog_vclass_names () - check that no user object takes the
+ *     name of a catalog vclass the rebuild creates
+ *   return: error code
+ */
+static int
+upgradedb_check_catalog_vclass_names (void)
+{
+  // *INDENT-OFF*
+  std::vector<sm_vclass_name_conflict> conflicts;
+  // *INDENT-ON*
+  int error = catcls_check_vclass_names (conflicts);
+
+  if (error == NO_ERROR)
+    {
+      error = info_schema_check_vclass_names (conflicts);
+    }
+  if (error != NO_ERROR || conflicts.empty ())
+    {
+      return error;
+    }
+
+  // *INDENT-OFF*
+  for (const sm_vclass_name_conflict &conflict : conflicts)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					     UPGRADEDB_MSG_VCLASS_NAME_TAKEN), conflict.kind.c_str (),
+			     conflict.owner.c_str (), conflict.name.c_str ());
+    }
+  // *INDENT-ON*
+  PRINT_AND_LOG_ERR_MSG ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					       UPGRADEDB_MSG_RENAME_WITH_PREVIOUS_VERSION));
+
+  /* the error context holds one error, so it names the first object */
+  const std::string first = conflicts[0].owner + "." + conflicts[0].name;
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_CLASSNAME_EXIST, 1, first.c_str ());
+  return ER_LC_CLASSNAME_EXIST;
+}
+
+/*
+ * upgradedb_rebuild_catalog_vclasses () - create or redefine the catalog vclasses
+ *     from the running binary's definitions
  *   return: error code
  *
  *   Note: writing them in SQL instead would duplicate *_query_spec.cpp and have
@@ -5519,9 +5670,12 @@ upgradedb_drop_catalog_class_representations (void)
 }
 
 /*
- * upgradedb_rebuild_catalog () - recompile catalog classes (skipped at boot via
+ * upgradedb_rebuild_catalog () - recompile catalog classes and build the serial cache (both skipped at boot via
  *     boot_set_skip_check_ct_classes) and flush metadata to disk
  *   return: error code
+ *
+ *   Note: the system vclasses the running binary no longer defines are dropped
+ *   after the catalog is written, so that the drop also deletes their catalog rows.
  */
 static int
 upgradedb_rebuild_catalog (void)
@@ -5530,8 +5684,10 @@ upgradedb_rebuild_catalog (void)
 
   if (sm_mark_system_classes () != NO_ERROR
       || catcls_compile_catalog_classes (NULL) != NO_ERROR
+      || serial_initialize_cache_pool (thread_get_thread_entry_info (), true) != NO_ERROR
       || sm_force_write_all_classes () != NO_ERROR
-      || au_force_write_new_auth () != NO_ERROR || sm_update_all_catalog_statistics (STATS_WITH_FULLSCAN) != NO_ERROR)
+      || au_force_write_new_auth () != NO_ERROR || sm_drop_stale_system_vclasses () != NO_ERROR
+      || sm_update_all_catalog_statistics (STATS_WITH_FULLSCAN) != NO_ERROR)
     {
       ASSERT_ERROR_AND_SET (error);
       return error;
@@ -5628,6 +5784,10 @@ exit:
   return error;
 }
 
+/* the lookup below still steps the version by 1 and indexes the checksums by it (CBRD-28486) */
+static_assert (SYSTEM_METADATA_VERSION == 11500,
+	       "fix upgradedb_process_versioned_scripts () before changing SYSTEM_METADATA_VERSION");
+
 /*
  * upgradedb_load_decoded_script () - load the version -> version + 1 script,
  *     hex-decode it in place and verify its SHA256 against the expected hash
@@ -5700,7 +5860,7 @@ exit:
 }
 
 static int
-upgradedb_process_script (const char *buf, size_t len, UPGRADEDB_SCRIPT_OP op)
+upgradedb_process_script (const char *name, const char *buf, size_t len, UPGRADEDB_SCRIPT_OP op)
 {
   if (op == UPGRADEDB_OP_PRINT)
     {
@@ -5709,7 +5869,7 @@ upgradedb_process_script (const char *buf, size_t len, UPGRADEDB_SCRIPT_OP op)
       return NO_ERROR;
     }
 
-  return upgradedb_execute_sql_buffer (buf);
+  return upgradedb_execute_sql_buffer (name, buf);
 }
 
 /*
@@ -5725,6 +5885,7 @@ upgradedb_process_versioned_scripts (UPGRADEDB_SCRIPT_OP op)
 
   for (int v = from_version; v < to_version; v++)
     {
+      char name[NAME_MAX];
       char *buf = NULL;
       size_t len = 0;
       int error = upgradedb_load_decoded_script (v, &buf, &len);
@@ -5733,7 +5894,8 @@ upgradedb_process_versioned_scripts (UPGRADEDB_SCRIPT_OP op)
 	  return error;
 	}
 
-      error = upgradedb_process_script (buf, len, op);
+      snprintf (name, sizeof (name), UPGRADEDB_SCRIPT_FORMAT, v, v + 1);
+      error = upgradedb_process_script (name, buf, len, op);
       free_and_init (buf);
       if (error != NO_ERROR)
 	{
@@ -5743,12 +5905,22 @@ upgradedb_process_versioned_scripts (UPGRADEDB_SCRIPT_OP op)
   return NO_ERROR;
 }
 
+/*
+ * upgradedb_execute_sql_buffer () - execute a script, failing on a COMMIT or ROLLBACK in it: the upgrade
+ *     runs as one transaction
+ *   return: error code
+ *   name(in): script name, for the messages
+ *   buf(in): script text
+ */
 static int
-upgradedb_execute_sql_buffer (const char *buf)
+upgradedb_execute_sql_buffer (const char *name, const char *buf)
 {
   DB_SESSION *session = NULL;
   int error = NO_ERROR;
   int stmt_count = 0;
+  int stmt_line = 0;
+  int line = 0, col = 0;
+  DB_SESSION_ERROR *errors = NULL;
 
   session = db_open_buffer (buf);
   if (session == NULL)
@@ -5765,12 +5937,15 @@ upgradedb_execute_sql_buffer (const char *buf)
 	{
 	  error = ER_GENERIC_ERROR;
 	}
-      goto end;
+      goto error_exit;
     }
 
   stmt_count = db_statement_count (session);
   for (int i = 0; i < stmt_count; i++)
     {
+      /* db_execute_statement () frees the statement, so read its line first */
+      stmt_line = db_get_start_line (session, i + 1);
+
       int stmt_id = db_compile_statement (session);
       if (stmt_id < 0)
 	{
@@ -5780,6 +5955,17 @@ upgradedb_execute_sql_buffer (const char *buf)
       if (stmt_id == 0)
 	{
 	  break;
+	}
+
+      /* ROLLBACK TO SAVEPOINT and the EXECUTE of a prepared COMMIT too */
+      CUBRID_STMT_TYPE stmt_type = (CUBRID_STMT_TYPE) db_get_statement_type (session, stmt_id);
+      if (stmt_type == CUBRID_STMT_COMMIT_WORK || stmt_type == CUBRID_STMT_ROLLBACK_WORK)
+	{
+	  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+						 UPGRADEDB_MSG_SCRIPT_TRANSACTION_STATEMENT), name,
+				 db_get_start_line (session, stmt_id));
+	  error = ER_FAILED;
+	  goto end;
 	}
 
       DB_QUERY_RESULT *res = NULL;
@@ -5793,6 +5979,34 @@ upgradedb_execute_sql_buffer (const char *buf)
 	  break;
 	}
       error = NO_ERROR;
+    }
+
+  if (error == NO_ERROR)
+    {
+      goto end;
+    }
+
+error_exit:
+  errors = db_get_errors (session);
+  if (errors != NULL)
+    {
+      /* also sets the parser message as the current error, which upgradedb_run () prints */
+      (void) db_get_next_error (errors, &line, &col);
+    }
+  if (line <= 0)
+    {
+      line = stmt_line;
+    }
+
+  if (line > 0)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					     UPGRADEDB_MSG_SCRIPT_FAILED_AT_LINE), name, line);
+    }
+  else
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					     UPGRADEDB_MSG_SCRIPT_FAILED_AT_UNKNOWN_LINE), name);
     }
 
 end:
@@ -5897,6 +6111,13 @@ upgradedb_run (const UPGRADEDB_OPTIONS * opts)
 	{
 	  goto error_exit;
 	}
+    }
+
+  /* before the truncate empties _db_class */
+  error = upgradedb_check_catalog_vclass_names ();
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
     }
 
   if (!opts->force && !upgradedb_confirm ())
@@ -6152,7 +6373,7 @@ upgradedb_process_internal_scripts (const UPGRADEDB_SCRIPT_LIST * script_list, U
 	  return error;
 	}
 
-      error = upgradedb_process_script (buf, len, op);
+      error = upgradedb_process_script (script_list->file_names[i], buf, len, op);
       free_and_init (buf);
       if (error != NO_ERROR)
 	{
