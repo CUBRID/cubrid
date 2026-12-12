@@ -542,6 +542,19 @@ namespace cubpl
     count = std::min (count, free_count);
     if (count < min_count)
       {
+	if (m_channels_reserved == 0)
+	  {
+	    /* too few came for this scan and no scan holds any: the ones the client started go back now, not at the
+	     * end of the request, for another session to take */
+	    for (callback_channel *channel : m_channels)
+	      {
+		if (channel->on_request)
+		  {
+		    channel->sent_back = true;
+		  }
+	      }
+	    m_cond_channel.notify_all ();
+	  }
 	return 0;
       }
     m_channels_reserved += count;
