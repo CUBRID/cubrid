@@ -3410,6 +3410,10 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
     {
       hjoin_build_clear (thread_p, xasl);
     }
+  /* The memoize storage stays: the main thread's qexec_clear_xasl () reads its trace counts and clears it.  Its grant
+   * and reservation were taken on this thread (the job ran the block's scans here) and go back here: released by the
+   * main thread they would come off its sum and leave this thread's (memctx_grant_release ()). */
+  release_memoize_grant (thread_p, xasl);
   hjoin_px_exchange_destroy (thread_p, xasl);
   hjoin_rtf_free_list (thread_p, xasl);
   qexec_clear_xasl_head (thread_p, xasl);

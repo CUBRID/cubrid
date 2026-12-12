@@ -205,6 +205,8 @@ struct memctx_grant
   int64_t reserved;		/* what the operator added to the server's work memory (memctx_grant_reserve ()) */
   MEMCTX_BUDGET *budget;	/* the budget the grant counts in, compared and never followed (memctx_grant_release ()) */
   uint64_t budget_serial;
+  MEMCTX_THREAD *owner;		/* the thread that acquired it, the only one that reserves on it and releases it (a
+				 * debug build checks it); compared, never followed */
   bool held;			/* acquired and not released yet */
 };
 

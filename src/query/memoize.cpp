@@ -1140,6 +1140,20 @@ extern "C"
     return NO_ERROR;
   }
 
+  /* The grant of xasl's storage back now, on the calling thread, the storage kept.  A parallel aptr job's worker
+   * leaves its block's storages to the main thread, whose qexec_clear_xasl () reads their trace counts and clears
+   * them (qexec_clear_xasl_for_parallel_aptr () does not); the grant and the reservation are the worker's, though:
+   * released by the main thread, they would come off the main thread's sum while the worker's kept them
+   * (memctx_grant_release ()).  The storage takes no more entries after this (its aptr ran), and a grant it no
+   * longer holds is released by nobody. */
+  void release_memoize_grant (THREAD_ENTRY *thread_p, xasl_node *xasl)
+  {
+    if (xasl->memoize_storage != nullptr)
+      {
+	memctx_grant_release (thread_p, &xasl->memoize_storage->mem_grant);
+      }
+  }
+
   void clear_memoize_storage (THREAD_ENTRY *thread_p, xasl_node *xasl)
   {
     if (xasl->memoize_storage)

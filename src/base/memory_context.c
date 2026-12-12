@@ -2062,6 +2062,7 @@ memctx_grant_acquire (THREAD_ENTRY * thread_p, MEMCTX_GRANT * grant, uint64_t ce
   grant->reserved = 0;
   grant->budget = budget;
   grant->budget_serial = (budget != NULL) ? budget->serial : 0;
+  grant->owner = ts;
   grant->held = true;
   if (budget != NULL)
     {
@@ -2102,11 +2103,22 @@ memctx_grant_shrink (THREAD_ENTRY * thread_p, MEMCTX_GRANT * grant, uint64_t byt
 void
 memctx_grant_reserve (THREAD_ENTRY * thread_p, MEMCTX_GRANT * grant, int64_t bytes)
 {
+  MEMCTX_THREAD *ts;
+
   if (!grant->held || bytes == grant->reserved)
     {
       return;
     }
-  memctx_reserve (memctx_get_thread_state (thread_p), bytes - grant->reserved);
+  ts = memctx_get_thread_state (thread_p);
+#if !defined (NDEBUG)
+  if (grant->owner != ts)
+    {
+      /* the reservation would move this thread's sum while the grant's release is its owner's (I1 holds per thread
+       * only when both are on one thread): the caller's site is the one to fix */
+      memctx_check_failed ("a reservation made on another thread than its grant's", grant);
+    }
+#endif /* !NDEBUG */
+  memctx_reserve (ts, bytes - grant->reserved);
   grant->reserved = bytes;
 }
 
@@ -2114,8 +2126,10 @@ memctx_grant_reserve (THREAD_ENTRY * thread_p, MEMCTX_GRANT * grant, int64_t byt
  * memctx_grant_release () - the operator is cleared: its reservation back to 0 and its grant out of its budget, once
  *			     (a grant it does not hold is left alone, so every clear path may call it)
  *
- * On the thread that acquired it as a rule; another thread's release still keeps the sum (I1 adds every thread's
- * delta), and leaves the budget alone unless the budget is alive on it.
+ * On the thread that acquired it: a release on another thread still keeps the server's sum (I1 adds every thread's
+ * delta), but takes the reservation off the releasing thread's own sum and leaves the grant in a budget it cannot
+ * reach -- the outermost execution's check would fail far from the cause.  A debug build stops at the release site
+ * instead: the grant's owner must be the calling thread, and no thread may release more than it reserved.
  */
 void
 memctx_grant_release (THREAD_ENTRY * thread_p, MEMCTX_GRANT * grant)
@@ -2128,9 +2142,21 @@ memctx_grant_release (THREAD_ENTRY * thread_p, MEMCTX_GRANT * grant)
       return;
     }
   ts = memctx_get_thread_state (thread_p);
+#if !defined (NDEBUG)
+  if (grant->owner != ts)
+    {
+      memctx_check_failed ("a grant released on another thread than the one that took it", grant);
+    }
+#endif /* !NDEBUG */
   if (grant->reserved != 0)
     {
       memctx_reserve (ts, -grant->reserved);
+#if !defined (NDEBUG)
+      if (ts->reserved < 0)
+	{
+	  memctx_check_failed ("a thread released more than it reserved", grant);
+	}
+#endif /* !NDEBUG */
     }
   budget = memctx_grant_live_budget (ts, grant);
   if (budget != NULL)
