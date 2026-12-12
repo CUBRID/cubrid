@@ -1329,6 +1329,7 @@ namespace cubconn
     handle_handoff (manager &m, channel &ch, const handoff_body &body, int client_fd)
     {
       reject_body reject;
+      UNIT_TEST_STEP ("adopt.handoff.received");
       if (client_fd < 0)
 	{
 	  reject.reason = (std::int32_t) reject_reason::MALFORMED;

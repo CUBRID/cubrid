@@ -766,3 +766,32 @@ foreach(configpush_test IN LISTS configpush_tests)
       RESOURCE_LOCK CONFIG_PUSH_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# CBRD-27430-B2, SslAck: when the broker answers a driver's connect (the ack of a cleartext driver at its park, of an
+# SSL driver once a server has its connection). The server is booted in-process on a database of the test's own; the
+# broker's side runs in this binary too.
+add_executable(test_ssl_ack_paths test_ssl_ack_paths.cpp ${TLA_PATHS_BROKER_SOURCES})
+target_link_libraries(test_ssl_ack_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_ssl_ack_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_ssl_ack_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_ssl_ack_paths CBRD-27430-B2 SslAck)
+
+add_test(NAME tla_sslack_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/sapdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" sapdb)
+set_tests_properties(tla_sslack_setup_db PROPERTIES FIXTURES_SETUP SSL_ACK_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B2")
+add_test(NAME tla_sslack_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/sapdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" sapdb)
+set_tests_properties(tla_sslack_cleanup_db PROPERTIES FIXTURES_CLEANUP SSL_ACK_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B2")
+get_property(sslack_tests DIRECTORY PROPERTY TESTS)
+foreach(sslack_test IN LISTS sslack_tests)
+  if(sslack_test MATCHES "^tla_SslAck")
+    set_property(TEST ${sslack_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/sapdb" "SSL_ACK_PATHS_DB=sapdb")
+    set_tests_properties(${sslack_test} PROPERTIES FIXTURES_REQUIRED SSL_ACK_PATHS_DB RESOURCE_LOCK SSL_ACK_PATHS_DB_BOOT)
+  endif()
+endforeach()

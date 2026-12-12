@@ -173,41 +173,7 @@ step 5 CStart -
   st=none
   tpc=run
   wph=none
-step 6 DSend -
-  bq=0
-  bv=0
-  cdead=
-  changed=FALSE
-  cok=TRUE
-  cpc=dial
-  cq=0
-  ctodo=
-  cv=0
-  cw=1
-  dd=1
-  dpc=wait
-  dq=1
-  ds=1
-  dv=0
-  hq=0
-  hv=0
-  known=1
-  lq=0
-  lv=0
-  net={'d': 1, 's': 1, 't': 'H', 'v': 0, 'q': 1}
-  okq=0
-  okv=0
-  pushReq=0
-  restarts=0
-  rl=0
-  rv=0
-  sdb=1
-  seq=1
-  shmv=1
-  st=none
-  tpc=run
-  wph=none
-step 7 CDial -
+step 6 CDial -
   bq=0
   bv=0
   cdead=
@@ -219,7 +185,7 @@ step 7 CDial -
   cv=0
   cw=1
   dd=1
-  dpc=wait
+  dpc=send
   dq=1
   ds=1
   dv=0
@@ -228,7 +194,7 @@ step 7 CDial -
   known=1
   lq=0
   lv=0
-  net={'d': 1, 's': 1, 't': 'H', 'v': 0, 'q': 1}
+  net=
   okq=0
   okv=0
   pushReq=0
@@ -241,7 +207,41 @@ step 7 CDial -
   st=none
   tpc=run
   wph=none
-step 8 CSnap -
+step 7 CSnap -
+  bq=0
+  bv=0
+  cdead=
+  changed=FALSE
+  cok=TRUE
+  cpc=send
+  cq=2
+  ctodo=1
+  cv=1
+  cw=1
+  dd=1
+  dpc=send
+  dq=1
+  ds=1
+  dv=0
+  hq=0
+  hv=0
+  known=1
+  lq=0
+  lv=0
+  net=
+  okq=0
+  okv=0
+  pushReq=0
+  restarts=0
+  rl=0
+  rv=0
+  sdb=1
+  seq=2
+  shmv=1
+  st=none
+  tpc=run
+  wph=none
+step 8 DSend -
   bq=0
   bv=0
   cdead=

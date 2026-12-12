@@ -657,6 +657,10 @@ namespace brd
 	*fd_transferred = false;
       }
     std::lock_guard<std::mutex> request_guard (ch.request_mutex);
+    if (UNIT_TEST_CHOICE ("chan.send.failed", &ch, false))
+      {
+	return -1;		/* the channel failed before anything left */
+      }
 
     {
       std::lock_guard<std::mutex> guard (ch.reply_mutex);
@@ -1095,7 +1099,7 @@ namespace brd
 	for (auto it = m->parked.begin (); it != m->parked.end ();)
 	  {
 	    parked_client *pc = it->first;
-	    if (pc->deadline <= now)
+	    if (pc->deadline <= now || UNIT_TEST_CHOICE ("peek.expired", pc, false))
 	      {
 		(void) epoll_ctl (m->epoll_fd, EPOLL_CTL_DEL, pc->fd, NULL);
 		it = m->parked.erase (it);
@@ -1760,7 +1764,7 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
       dial_listening_servers (*m);
     }
   std::shared_ptr<channel> ch = channel_get_or_dial (*m, db_name);
-  if (ch == NULL)
+  if (UNIT_TEST_CHOICE ("disp.server_down", m, false) || ch == NULL)
     {
       /* server not up: immediate retryable rejection (#117 D5/D7) */
       reject_client_no_server (*m, job->clt_sock_fd, db_name, job->driver_info);

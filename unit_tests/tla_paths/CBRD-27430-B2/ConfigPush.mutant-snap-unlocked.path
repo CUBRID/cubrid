@@ -411,19 +411,19 @@ step 12 CReply -
   st=none
   tpc=run
   wph=none
-step 13 CDone -
+step 13 DSend -
   bq=0
   bv=0
   cdead=
   changed=FALSE
   cok=TRUE
-  cpc=idle
+  cpc=send
   cq=1
   ctodo=
   cv=1
   cw=1
   dd=1
-  dpc=send
+  dpc=wait
   dq=2
   ds=1
   dv=0
@@ -432,9 +432,9 @@ step 13 CDone -
   known=1
   lq=1
   lv=1
-  net=
-  okq=1
-  okv=1
+  net={'d': 1, 's': 1, 't': 'H', 'v': 0, 'q': 2}
+  okq=0
+  okv=0
   pushReq=0
   restarts=0
   rl=0
@@ -445,7 +445,7 @@ step 13 CDone -
   st=none
   tpc=run
   wph=none
-step 14 DSend -
+step 14 CDone -
   bq=0
   bv=0
   cdead=
