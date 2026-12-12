@@ -63,7 +63,9 @@
 #include "cas_net_buf.h"
 #include "query_replace.h"
 #include "cas_execute.h"
+#include "cas_helper.h"
 #include "connection_support.hpp"
+#include "method_callback.hpp"
 #include "network_interface_cl.h"
 #include "broker_process_size.h"
 #include "cas_ssl.h"
@@ -294,6 +296,7 @@ cas_init_specific (void)
   qr_init (shm_appl);
 #endif
   ux_stmt_cache_lend_to_routines ();
+  cubmethod::set_helper_starter (ux_start_helpers);
   return 0;
 }
 
@@ -1394,6 +1397,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
   er_stmt_fail_begin (&stmt_fail_saved);
   ux_reset_executed ();
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
+  cas_helper_release ();
   if (fn_ret == FN_KEEP_CONN)
     {
       cas_apply_stmt_fail (func_code, net_buf, req_info);

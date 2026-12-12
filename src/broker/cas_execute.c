@@ -55,6 +55,7 @@
 #include "cas.h"
 #include "cas_common_main.h"
 #include "cas_execute.h"
+#include "cas_helper.h"
 #include "cas_schema_info.h"
 #include "cas_str_like.h"
 #include "broker_filename.h"
@@ -469,6 +470,19 @@ SESSION_ID
 ux_get_session_id (void)
 {
   return db_get_session_id ();
+}
+
+/*
+ * ux_start_helpers () - start helper connections for the session of the client, when a parallel scan of the server
+ *			 asks (METHOD_CALLBACK_START_HELPERS)
+ *
+ * return : how many started
+ * count (in) : how many the server asks for
+ */
+int
+ux_start_helpers (int count)
+{
+  return cas_helper_start (database_name, database_user, database_passwd, count);
 }
 
 /*
