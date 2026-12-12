@@ -141,6 +141,7 @@ struct qmgr_query_entry
   bool is_write_stmt;		/* the statement writes a class and is not a SELECT ... FOR UPDATE, by the header of
 				 * its XASL stream: the test the rules for a stored procedure inside a statement use
 				 * (sp_push_xasl_frame ()) */
+  bool is_section_member;	/* XASL_STMT_SECTION_MEMBER of the same header */
   struct xasl_unpack_info *xasl_unpack_info;	/* a one-shot (not cached) XASL's unpack info, set while the query runs:
 						 * the stream its parallel workers unpack again (NULL for a cached
 						 * clone) */

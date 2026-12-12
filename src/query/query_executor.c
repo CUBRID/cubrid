@@ -101,7 +101,6 @@
 #include "px_merge_join.hpp"
 #endif /* SERVER_MODE && !WINDOWS */
 #include "px_query_executor.hpp"
-#include "px_query_checker.hpp"
 #if defined (SERVER_MODE)
 #include "connection_defs.h"
 #endif
@@ -28261,26 +28260,33 @@ qexec_bind_checksum (int count, const DB_VALUE * values)
  * qexec_join_parallel_section () - the request of a helper connection runs the main block of its statement as a
  *				      member of the parallel section its transaction has open
  *   return: whether it joined; qexec_leave_parallel_section () then
- *   xasl(in): the statement
+ *   query_id(in): the query of the statement
  *   exec_yielded(out): for qexec_leave_parallel_section ()
  *
  * Note: a helper connection runs the SQL of a stored procedure that a parallel worker calls. Its requests take
  *	 turns (the helper token, logtb_exec_begin ()), so one request thread at a time runs the transaction beside
- *	 its parallel workers. A statement that does only what a job of a parallel subquery may do gives the token up
- *	 while its main block runs, and runs it as such a job does: as a parallel worker of the thread that reserved
- *	 the worker it serves. The helper requests then compile and start one at a time, and execute together.
+ *	 its parallel workers. A statement that does only what a job of a parallel subquery may do, as its compilation
+ *	 found (XASL_STMT_SECTION_MEMBER), gives the token up while its main block runs, and runs it as such a job
+ *	 does: as a parallel worker of the thread that reserved the worker it serves. The helper requests then compile
+ *	 and start one at a time, and execute together.
  */
 static bool
-qexec_join_parallel_section (THREAD_ENTRY * thread_p, XASL_NODE * xasl, bool * exec_yielded)
+qexec_join_parallel_section (THREAD_ENTRY * thread_p, QUERY_ID query_id, bool * exec_yielded)
 {
   THREAD_ENTRY *section_owner;
+  QMGR_QUERY_ENTRY *query_p;
 
   if (thread_p->conn_entry == NULL || thread_p->m_px_orig_thread_entry != NULL)
     {
       return false;
     }
   section_owner = thread_p->conn_entry->get_attached_section_owner ();
-  if (section_owner == NULL || !check_section_member_executable (xasl))
+  if (section_owner == NULL)
+    {
+      return false;
+    }
+  query_p = qmgr_get_query_entry (thread_p, query_id, NULL_TRAN_INDEX);
+  if (query_p == NULL || !query_p->is_section_member)
     {
       return false;
     }
@@ -28489,7 +28495,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 
   xasl->query_in_progress = true;
 #if defined (SERVER_MODE)
-  section_member = qexec_join_parallel_section (thread_p, xasl, &exec_yielded);
+  section_member = qexec_join_parallel_section (thread_p, query_id, &exec_yielded);
 #endif
   stat = qexec_execute_mainblock (thread_p, xasl, &xasl_state, NULL);
 #if defined (SERVER_MODE)

@@ -121,6 +121,8 @@ struct xasl_node_header
 #define XASL_STMT_HAS_SP_CALL		0x01	/* a stored procedure is called while it runs */
 #define XASL_STMT_WRITE_CASCADES	0x02	/* it updates or deletes rows, so a foreign key action can follow */
 #define XASL_STMT_FOR_UPDATE		0x04	/* a SELECT ... FOR UPDATE, which locks the rows for write */
+#define XASL_STMT_SECTION_MEMBER	0x08	/* it does only what a job of a parallel subquery may do: run for a helper
+						 * connection, its main block runs as a member of the parallel section */
 
 struct xasl_stmt_info;
 
