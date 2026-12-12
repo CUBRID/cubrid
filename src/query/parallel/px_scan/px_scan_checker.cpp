@@ -92,13 +92,14 @@ namespace parallel_scan
   thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_check_cache;
 
   /* An SP not declared PARALLEL_ENABLE keeps a scan serial, because a worker cannot answer its callbacks. One place
-   * is left to the server: the predicate of the block's own heap scan (where_pred of its spec), which the workers
-   * of the scan evaluate. With a helper connection for each worker they can, so there the SP does not set
-   * CANNOT_PARALLEL_SCAN and the block is noted in xasl_needs_helper, for ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER.
-   * Anywhere else (an aggregate argument, the output list, a key filter, a subquery of the predicate) nothing
+   * is left to the server: the predicates of the block's own scan that its workers evaluate (where_pred of its
+   * spec: the data filter of a heap or index scan, the predicate of a list scan; and if_pred of the block). With
+   * a helper connection for each worker they can, so there the SP does not set CANNOT_PARALLEL_SCAN and the block
+   * is noted in xasl_needs_helper, for ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER. Anywhere else (an aggregate
+   * argument, the output list, a key filter, a subquery of the predicate, the scans the block joins) nothing
    * changes.
    *   spec_owner_block: the block whose specs are being checked
-   *   spec_pred_block: that block, while the where_pred of its sequential class spec is being checked */
+   *   spec_pred_block: that block, while one of those predicates is being checked */
   thread_local XASL_NODE *spec_owner_block = nullptr;
   thread_local XASL_NODE *spec_pred_block = nullptr;
   thread_local std::unordered_set<XASL_NODE *> xasl_needs_helper;
@@ -310,7 +311,7 @@ namespace parallel_scan
 	  {
 	    /* SP not executable in child threads. It serializes the scan only outside the
 	     * output list; qo_check_serial_select_list_expr () (query_planner.c) mirrors that.
-	     * In the predicate of the block's own heap scan the server decides (xasl_needs_helper);
+	     * In the predicate of the block's own scan the server decides (xasl_needs_helper);
 	     * the optimizer still costs that scan as serial. */
 	    set_flag (result, CANNOT_RUN_IN_WORKER);
 	    if (is_outptr_list)
@@ -594,10 +595,8 @@ namespace parallel_scan
       {
 	result |= check<false> (arg->s.cls_node.cls_regu_list_pred);
 	result |= check<false> (arg->s.cls_node.cls_regu_list_rest);
-	if (arg->access == ACCESS_METHOD_SEQUENTIAL)
-	  {
-	    spec_pred_block = spec_owner_block;
-	  }
+	/* the data filter, of a heap scan or of an index scan */
+	spec_pred_block = spec_owner_block;
 	result |= check<false> (arg->where_pred);
 	spec_pred_block = nullptr;
 	if (arg->access == ACCESS_METHOD_INDEX)
@@ -612,7 +611,9 @@ namespace parallel_scan
       {
 	result |= check<false> (arg->s.list_node.list_regu_list_pred);
 	result |= check<false> (arg->s.list_node.list_regu_list_rest);
+	spec_pred_block = spec_owner_block;
 	result |= check<false> (arg->where_pred);
+	spec_pred_block = nullptr;
       }
     return result;
   }
@@ -1174,7 +1175,13 @@ namespace parallel_scan
 
     if (arg->if_pred)
       {
+	/* the workers of the block's scan evaluate it as they do the predicate of the scan; a term that calls an SP
+	 * comes here from a covering index scan (CBRD-28426) */
+	XASL_NODE *saved_spec_pred_block = spec_pred_block;
+
+	spec_pred_block = arg;
 	temp = check<is_outptr_list> (arg->if_pred);
+	spec_pred_block = saved_spec_pred_block;
 	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);

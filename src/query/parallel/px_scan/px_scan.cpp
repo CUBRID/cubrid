@@ -391,6 +391,55 @@ extern "C"
     return query_p != NULL && !query_p->is_write_stmt;
   }
 
+  /*
+   * reserve_scan_workers () - reserve the workers of a parallel scan
+   *   return: the worker manager, or nullptr for a serial scan
+   *   needs_helper (in): the workers call a stored procedure not declared PARALLEL_ENABLE
+   *     (ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER)
+   *
+   * Note: with needs_helper the scan has a helper connection for each worker, so its degree is the number of
+   *   helper connections it gets, and with fewer than two it runs serially as it did before helper connections.
+   *   The worker manager holds them and gives them back with the workers.
+   */
+  static parallel_query::worker_manager *
+  reserve_scan_workers (THREAD_ENTRY *thread_p, QUERY_ID query_id, bool needs_helper, int num_parallel_threads)
+  {
+    parallel_query::worker_manager *worker_manager_p;
+    cubpl::session *helper_session = nullptr;
+    int helper_channels = 0;
+
+    if (needs_helper)
+      {
+	if (may_take_helper_connections (thread_p, query_id))
+	  {
+	    helper_session = cubpl::get_session ();
+	  }
+	if (helper_session != nullptr)
+	  {
+	    helper_channels = helper_session->reserve_callback_channels (num_parallel_threads, 2);
+	  }
+	if (helper_channels == 0)
+	  {
+	    return nullptr;
+	  }
+	num_parallel_threads = helper_channels;
+      }
+
+    worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
+    if (helper_channels > 0)
+      {
+	if (worker_manager_p != nullptr)
+	  {
+	    worker_manager_p->hold_callback_channels (helper_session, helper_channels);
+	  }
+	else
+	  {
+	    helper_session->unreserve_callback_channels (helper_channels);
+	  }
+      }
+    return worker_manager_p;
+  }
+
   int
   scan_open_parallel_heap_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id, bool mvcc_select_lock_needed,
 				SCAN_OPERATION_TYPE scan_op_type, int fixed_scan, int grouped_scan, VAL_DESCR *vd,
@@ -400,9 +449,6 @@ extern "C"
     parallel_query::worker_manager *worker_manager_p = nullptr;
     int num_parallel_threads;
     int error = NO_ERROR;
-    const bool needs_helper = ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER);
-    cubpl::session *helper_session = nullptr;
-    int helper_channels = 0;
 
     assert (thread_p != nullptr);
     assert (scan_id != nullptr);
@@ -490,35 +536,9 @@ extern "C"
 	return NO_ERROR;
       }
 
-    if (needs_helper)
-      {
-	/* the workers call a stored procedure not declared PARALLEL_ENABLE: one helper connection for each, or the
-	 * scan runs serially as it did before helper connections */
-	if (may_take_helper_connections (thread_p, query_id))
-	  {
-	    helper_session = cubpl::get_session ();
-	  }
-	if (helper_session != nullptr)
-	  {
-	    helper_channels = helper_session->reserve_callback_channels (num_parallel_threads, 2);
-	  }
-	if (helper_channels == 0)
-	  {
-	    assert (scan_id->type == S_HEAP_SCAN);
-	    return NO_ERROR;
-	  }
-	num_parallel_threads = helper_channels;
-      }
-
-    worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
-    if (worker_manager_p != nullptr && helper_channels > 0)
-      {
-	worker_manager_p->hold_callback_channels (helper_session, helper_channels);
-      }
-    else if (helper_channels > 0)
-      {
-	helper_session->unreserve_callback_channels (helper_channels);
-      }
+    worker_manager_p = reserve_scan_workers (thread_p, query_id,
+		       ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER),
+		       num_parallel_threads);
     if (worker_manager_p == nullptr)
       {
 	/* try single-thread heap scan */
@@ -962,9 +982,8 @@ extern "C"
 	return NO_ERROR;
       }
 
-    /* NO_PARALLEL_SCAN hint blocks parallel list scan; helper connections are taken for a heap scan only */
-    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
-	|| ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER))
+    /* NO_PARALLEL_SCAN hint blocks parallel list scan */
+    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
       {
 	return NO_ERROR;
       }
@@ -1007,7 +1026,9 @@ extern "C"
 	return NO_ERROR;
       }
 
-    worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
+    worker_manager_p = reserve_scan_workers (thread_p, query_id,
+		       ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER),
+		       num_parallel_threads);
     if (worker_manager_p == nullptr)
       {
 	/* try single-thread list scan */
@@ -1443,9 +1464,7 @@ extern "C"
 	return NO_ERROR;
       }
 
-    /* helper connections are taken for a heap scan only */
-    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
-	|| ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER))
+    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
       {
 	return NO_ERROR;
       }
@@ -1575,7 +1594,9 @@ extern "C"
 	  }
       }
 
-    worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
+    worker_manager_p = reserve_scan_workers (thread_p, query_id,
+		       ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER),
+		       num_parallel_threads);
     if (worker_manager_p == nullptr)
       {
 	assert (scan_id->type == S_INDX_SCAN);
