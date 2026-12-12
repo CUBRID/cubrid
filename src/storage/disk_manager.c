@@ -1304,6 +1304,7 @@ int
 disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   VOLID volid = (VOLID) rcv->offset;
+  VOLID owner_volid;
   const char *vol_label;
   char relocated_label[PATH_MAX];
   int ret = NO_ERROR;
@@ -1396,7 +1397,15 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   /* remove the volume where media recovery created it (restoredb -u), never the file at the logged path */
   vol_label = log_recovery_relocate_volume_label ((const char *) rcv->data, relocated_label);
-  if (vol_label != NULL)
+  owner_volid = (vol_label == relocated_label) ? fileio_find_volume_id_with_label (thread_p, vol_label) : NULL_VOLID;
+  if (owner_volid != NULL_VOLID && owner_volid != volid)
+    {
+      /* restoredb -u keeps only the file name, which another volume of the restored database already has. the crash
+       * came before the redo of the volume creation (which stops on this conflict), so no file of this volume is
+       * there; never remove the other volume */
+      disk_log ("disk_rv_undo_format", "keep %s of another volume while undoing volume %d", vol_label, volid);
+    }
+  else if (vol_label != NULL)
     {
       ret = disk_unformat (thread_p, vol_label);
     }
