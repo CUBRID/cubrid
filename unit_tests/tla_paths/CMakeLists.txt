@@ -736,3 +736,33 @@ foreach(statskill_test IN LISTS statskill_tests)
       RESOURCE_LOCK STATS_KILL_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# CBRD-27430-B2, ConfigPush: a broker's conf reaching its sessions (HANDOFF and SESSION_CONFIG), the server's latest
+# conf and the session's take. The server is booted in-process on a database of the test's own; the broker's side
+# runs in this binary too.
+add_executable(test_config_push_paths test_config_push_paths.cpp ${TLA_PATHS_BROKER_SOURCES})
+target_link_libraries(test_config_push_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_config_push_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_config_push_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_config_push_paths CBRD-27430-B2 ConfigPush)
+
+add_test(NAME tla_configpush_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/cfpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" cfpdb)
+set_tests_properties(tla_configpush_setup_db PROPERTIES FIXTURES_SETUP CONFIG_PUSH_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B2")
+add_test(NAME tla_configpush_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/cfpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" cfpdb)
+set_tests_properties(tla_configpush_cleanup_db PROPERTIES FIXTURES_CLEANUP CONFIG_PUSH_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B2")
+get_property(configpush_tests DIRECTORY PROPERTY TESTS)
+foreach(configpush_test IN LISTS configpush_tests)
+  if(configpush_test MATCHES "^tla_ConfigPush")
+    set_property(TEST ${configpush_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/cfpdb" "CONFIG_PUSH_PATHS_DB=cfpdb")
+    set_tests_properties(${configpush_test} PROPERTIES FIXTURES_REQUIRED CONFIG_PUSH_PATHS_DB
+      RESOURCE_LOCK CONFIG_PUSH_PATHS_DB_BOOT)
+  endif()
+endforeach()

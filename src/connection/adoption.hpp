@@ -358,6 +358,7 @@ namespace cubconn
     std::uint32_t bridge_adoption_conf_session (void);
     std::int32_t bridge_adoption_conf_affected (void);
     int bridge_adoption_kill_fd (void);
+    bool bridge_adoption_latest (const char *broker, session_config *config);
     bool bridge_adoption_current_binding (int *client_fd, int *users, bool *closing, int *tran_index);
     bool bridge_adoption_current_config (session_config *config, session_log_own *own, bool *changed);
     bool bridge_adoption_session_tran (int client_port, int *tran_index);

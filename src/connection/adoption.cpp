@@ -2830,6 +2830,25 @@ channel_done:
       return bridge_conf_affected;
     }
 
+    /* the conf the server keeps as the broker's latest (registry_mutex) */
+    bool
+    bridge_adoption_latest (const char *broker, session_config *config)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return false;
+	}
+      std::lock_guard<std::mutex> guard (m->registry_mutex);
+      auto it = m->latest_config.find (broker);
+      if (it == m->latest_config.end ())
+	{
+	  return false;
+	}
+      *config = it->second;
+      return true;
+    }
+
     /* the descriptor the last registry_shutdown_session pinned */
     int
     bridge_adoption_kill_fd (void)

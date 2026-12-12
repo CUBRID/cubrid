@@ -1243,6 +1243,7 @@ namespace brd
     bool incomplete = false;
     int affected = 0;
 
+    UNIT_TEST_STEP ("conf.ctl.begin");
     dial_listening_servers (m);
 
     std::vector<std::shared_ptr<channel>> targets;
@@ -1784,6 +1785,7 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
   adopt::handoff_body body;
   std::memset (&body, 0, sizeof (body));
   config_snapshot (*m, body.config);
+  UNIT_TEST_STEP ("conf.disp.snap");
   std::memcpy (&body.client_ip, job->ip_addr, 4);
   body.client_port = job->port;
   body.slot_idx = 0;	/* per-slot identity retired with the CAS pool */
@@ -2200,6 +2202,23 @@ bridge_brd_conf (std::uint64_t *seq, std::uint64_t *sql_log_seq, std::uint32_t *
   *sql_log_seq = m->sql_log_seq;
   *seen = (std::uint32_t) m->sql_log_seen;
   return true;
+}
+
+/* the databases the broker has a live channel to */
+int
+bridge_brd_channels (void)
+{
+  brd::manager *m = brd::brd_Manager;
+  int live = 0;
+  if (m != NULL)
+    {
+      std::lock_guard<std::mutex> guard (m->channels_mutex);
+      for (const auto &pair : m->channels)
+	{
+	  live += pair.second->dead.load () ? 0 : 1;
+	}
+    }
+  return live;
 }
 
 /* cubrid broker status of a DIRECT_HANDOFF broker as its control thread does it: false when a server did not answer */
