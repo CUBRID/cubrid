@@ -125,8 +125,9 @@ namespace cublog
     }
 
     /* the T90 sample of the cycle after the broadcast at last_broadcast_ns: the time 90% of all the waiters it released
-     * were back within the longest cap, or with no return the last one back, before the 90% return; the returns within
-     * the cap alone leave out the waiters the cap is too short for and would keep it short */
+     * were back within the longest cap (t90_back_sampled ()), or with no returner released the last one back, before
+     * the 90% return; the returns within the cap alone leave out the waiters the cap is too short for and would keep it
+     * short */
     inline std::int64_t
     t90_sample_ns (std::int64_t back_ns, std::int64_t last_back_ns, std::int64_t return_ns, std::uint64_t released,
 		   std::int64_t last_broadcast_ns)
@@ -288,6 +289,15 @@ namespace cublog
     t90_return_index (std::uint64_t released)
     {
       return (released * 9 + 9) / 10;
+    }
+
+    /* whether the 90% of all the released waiters back is a T90 sample: of fewer than 10 it is all of them, and one
+     * client of a longer transaction back within the longest cap would set the cap; such a broadcast learns from its
+     * returns within the cap alone, and its waiters back after the cap are not waited for */
+    inline bool
+    t90_back_sampled (std::uint64_t released_all)
+    {
+      return t90_return_index (released_all) < released_all;
     }
 
     /* the F and T90 samples of the cycle a broadcast ends; t90_return_ns is 0 while fewer than 90% are back */

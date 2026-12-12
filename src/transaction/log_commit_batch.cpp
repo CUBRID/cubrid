@@ -355,7 +355,8 @@ namespace cublog
     m_last_broadcast = { m_last_drain.arrivals, m_last_drain.returns, m_returns.load (), now };
     m_t90_return_seq.store (m_released >= 2 ? m_last_broadcast.returns + cbp::t90_return_index (m_released) : NO_SEQ);
     m_t90_return_ns.store (0);
-    m_t90_back_seq.store (released_all >= 2 ? m_backs.load () + cbp::t90_return_index (released_all) : NO_SEQ);
+    m_t90_back_seq.store (cbp::t90_back_sampled (released_all) ? m_backs.load () + cbp::t90_return_index (released_all)
+			  : NO_SEQ);
     m_t90_back_ns.store (0);
     /* before the epoch moves on: a waiter that sees the new epoch sees its caps */
     m_back_until_ns.store (now + cbp::longest_cap_ns (m_estimates, m_max_wait_ns));
