@@ -3482,21 +3482,22 @@ serial_decache_internal (THREAD_ENTRY * thread_p, const OID * oidp, bool write_b
 /*
  * serial_note_row_write () - remember a _db_serial row the transaction inserted or updated, for
  *                            serial_decache_rolled_back ()
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY when the list cannot grow
  *   class_oidp(in): class of the row written; any other class than _db_serial is ignored
  */
-void
+int
 serial_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OID * oidp)
 {
   LOG_TDES *tdes;
 
   if (!oid_is_serial (class_oidp))
     {
-      return;
+      return NO_ERROR;
     }
   tdes = LOG_FIND_CURRENT_TDES (thread_p);
   if (tdes == NULL)
     {
-      return;
+      return NO_ERROR;
     }
 
   for (size_t i = 0; i < tdes->m_written_serials.size (); i++)
@@ -3504,10 +3505,21 @@ serial_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OI
       if (OID_EQ (&tdes->m_written_serials[i].first, oidp))
 	{
 	  tdes->m_written_serials[i].second = tdes->tail_lsa;
-	  return;
+	  return NO_ERROR;
 	}
     }
-  tdes->m_written_serials.emplace_back (*oidp, tdes->tail_lsa);
+  /* *INDENT-OFF* */
+  try
+    {
+      tdes->m_written_serials.emplace_back (*oidp, tdes->tail_lsa);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (tdes->m_written_serials[0]));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
+  return NO_ERROR;
 }
 
 /*

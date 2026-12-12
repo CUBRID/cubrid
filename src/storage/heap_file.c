@@ -32115,7 +32115,11 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
 	}
     }
 
-  serial_note_row_write (thread_p, &context->class_oid, &context->res_oid);
+  rc = serial_note_row_write (thread_p, &context->class_oid, &context->res_oid);
+  if (rc != NO_ERROR)
+    {
+      goto error;
+    }
 
   if (context->recdes_p->type == REC_HOME)
     {
@@ -32668,7 +32672,11 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
     }
 
-  serial_note_row_write (thread_p, &context->class_oid, &context->oid);
+  rc = serial_note_row_write (thread_p, &context->class_oid, &context->oid);
+  if (rc != NO_ERROR)
+    {
+      goto exit;
+    }
 
   /* the supplemental log of the update is written below, once the pages are unfixed */
   do_supplemental_log = context->do_supplemental_log;
