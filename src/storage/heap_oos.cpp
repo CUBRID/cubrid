@@ -39,7 +39,9 @@
 #include "oos_log.hpp"
 #include "oos_small_vector.hpp"
 #include "oos_util.hpp"
+#include "page_buffer.h"
 #include "porting.h"
+#include "slotted_page.h"
 #include "storage_common.h"
 #include "log_manager.h"
 #include "scope_exit.hpp"
@@ -48,6 +50,7 @@
 #if defined(CUBRID_UNIT_TEST_ENABLED)
 #include <atomic>
 #endif
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <climits>
@@ -1773,4 +1776,167 @@ cleanup:
     }
 
   return (error == NO_ERROR) ? S_SUCCESS : S_ERROR;
+}
+
+static void
+heap_oos_try_append_attr_vpid (const RECDES *recdes, int location, VPID *vpids_out, int max_vpids, int *count_in_out)
+{
+  int vot_entry = 0;
+  int next_entry = 0;
+
+  if (*count_in_out >= max_vpids)
+    {
+      return;
+    }
+  if (heap_recdes_get_var_offset_pair (recdes, location, &vot_entry, &next_entry) != NO_ERROR)
+    {
+      return;
+    }
+  if (OR_GET_VAR_OFFSET (vot_entry) == OR_GET_VAR_OFFSET (next_entry) || !OR_IS_OOS (vot_entry))
+    {
+      return;
+    }
+
+  oos_chain_ref oos_ref;
+  DB_BIGINT oos_len = 0;
+  if (heap_oos_parse_inline_ref (recdes, location, &oos_ref, &oos_len) != NO_ERROR)
+    {
+      /* Read-ahead is advisory; let the regular scan path report stub corruption. */
+      er_clear ();
+      return;
+    }
+
+  vpids_out[*count_in_out].pageid = oos_ref.head_oid.pageid;
+  vpids_out[*count_in_out].volid = oos_ref.head_oid.volid;
+  (*count_in_out)++;
+}
+
+static void
+heap_oos_collect_record_vpids_slow (const RECDES *recdes, const HEAP_CACHE_ATTRINFO *attr_info, bool eager_only,
+				    bool use_last, VPID *vpids_out, int max_vpids, int *count_in_out)
+{
+  for (int i = 0; i < attr_info->num_values && *count_in_out < max_vpids; i++)
+    {
+      const HEAP_ATTRVALUE &val = attr_info->values[i];
+      if ((eager_only && !val.lazy_always_eager) || val.attr_type == HEAP_SHARED_ATTR
+	  || val.attr_type == HEAP_CLASS_ATTR)
+	{
+	  continue;
+	}
+
+      OR_ATTRIBUTE *attrepr = use_last ? val.last_attrepr : val.read_attrepr;
+      if (attrepr != NULL && attrepr->is_fixed == 0)
+	{
+	  heap_oos_try_append_attr_vpid (recdes, attrepr->location, vpids_out, max_vpids, count_in_out);
+	}
+    }
+}
+
+static void
+heap_oos_collect_record_vpids (RECDES *recdes, const HEAP_CACHE_ATTRINFO *attr_info, bool eager_only,
+			       REPR_ID last_reprid, const int *fast_locs, int n_fast_locs, bool overflow_fast_locs,
+			       VPID *vpids_out, int max_vpids, int *count_in_out)
+{
+  REPR_ID reprid = or_rep_id (recdes);
+  if (reprid == NULL_REPRID)
+    {
+      return;
+    }
+
+  if (reprid == last_reprid && !overflow_fast_locs)
+    {
+      for (int k = 0; k < n_fast_locs && *count_in_out < max_vpids; k++)
+	{
+	  heap_oos_try_append_attr_vpid (recdes, fast_locs[k], vpids_out, max_vpids, count_in_out);
+	}
+      return;
+    }
+
+  bool use_last = (reprid == last_reprid);
+  bool use_read = (!use_last && attr_info->read_classrepr != NULL && attr_info->read_classrepr->id == reprid);
+  if (!use_last && !use_read)
+    {
+      /* Never fix catalog/repr pages from a look-ahead pass while holding a heap page latch. */
+      return;
+    }
+
+  heap_oos_collect_record_vpids_slow (recdes, attr_info, eager_only, use_last, vpids_out, max_vpids, count_in_out);
+}
+
+void
+heap_oos_collect_page_vpids (PAGE_PTR page_ptr, const HEAP_CACHE_ATTRINFO *attr_info, bool eager_only,
+			     REPR_ID last_reprid, const int *fast_locs, int n_fast_locs, bool overflow_fast_locs,
+			     VPID *vpids_out, int max_vpids, int *count_in_out)
+{
+  if (page_ptr == NULL || attr_info == nullptr || vpids_out == nullptr || count_in_out == nullptr || max_vpids <= 0
+      || *count_in_out >= max_vpids)
+    {
+      return;
+    }
+
+  PGSLOTID slotid = HEAP_HEADER_AND_CHAIN_SLOTID;
+  RECDES rec = RECDES_INITIALIZER;
+
+  while (*count_in_out < max_vpids && spage_next_record (page_ptr, &slotid, &rec, PEEK) == S_SUCCESS)
+    {
+      if (slotid == HEAP_HEADER_AND_CHAIN_SLOTID || spage_get_record_type (page_ptr, slotid) != REC_HOME)
+	{
+	  continue;
+	}
+      if (rec.data == NULL || rec.length <= 0 || !heap_recdes_contains_oos (&rec))
+	{
+	  continue;
+	}
+      heap_oos_collect_record_vpids (&rec, attr_info, eager_only, last_reprid, fast_locs, n_fast_locs,
+				     overflow_fast_locs, vpids_out, max_vpids, count_in_out);
+    }
+}
+
+bool
+heap_oos_page_has_oos_record (PAGE_PTR page_ptr)
+{
+  if (page_ptr == NULL)
+    {
+      return false;
+    }
+
+  PGSLOTID slotid = HEAP_HEADER_AND_CHAIN_SLOTID;
+  RECDES rec = RECDES_INITIALIZER;
+
+  while (spage_next_record (page_ptr, &slotid, &rec, PEEK) == S_SUCCESS)
+    {
+      if (slotid == HEAP_HEADER_AND_CHAIN_SLOTID || spage_get_record_type (page_ptr, slotid) != REC_HOME)
+	{
+	  continue;
+	}
+      if (rec.data != NULL && rec.length > 0 && heap_recdes_contains_oos (&rec))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+void
+heap_oos_read_ahead_vpids (THREAD_ENTRY *thread_p, VPID *vpids, int count)
+{
+  if (vpids == nullptr || count <= 0)
+    {
+      return;
+    }
+
+  VPID *end = vpids + count;
+  std::sort (vpids, end, [] (const VPID &a, const VPID &b)
+  {
+    if (a.volid != b.volid)
+      {
+	return a.volid < b.volid;
+      }
+    return a.pageid < b.pageid;
+  });
+  end = std::unique (vpids, end, [] (const VPID &a, const VPID &b)
+  {
+    return a.volid == b.volid && a.pageid == b.pageid;
+  });
+  pgbuf_read_ahead (thread_p, vpids, (int) (end - vpids));
 }

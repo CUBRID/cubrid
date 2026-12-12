@@ -874,6 +874,8 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 
 #define PRM_NAME_MAX_PREPARED_TRANSACTIONS "max_prepared_transactions"
 
+#define PRM_NAME_OOS_READ_AHEAD_PAGES "oos_read_ahead_pages"
+
 // #endregion
 
 #define PRM_NAME_NUMERIC_EMPTY_STRING_AS_NULL "numeric_empty_string_as_null"
@@ -5946,6 +5948,19 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 0}},
    {false, {.i = 0}},
    {false, {.i = CSS_MAX_CLIENT_COUNT}},
+   {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* Maximum heap-scan look-ahead window in pages for OOS head-page read-ahead hints (0 disables). */
+  {PRM_ID_OOS_READ_AHEAD_PAGES,
+   PRM_NAME_OOS_READ_AHEAD_PAGES,
+   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_USER_CHANGE),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 16}},
+   {false, {.i = 16}},
+   {false, {.i = 256}},
    {false, {.i = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,

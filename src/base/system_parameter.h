@@ -601,8 +601,10 @@ enum param_id
 
   PRM_ID_MAX_PREPARED_TRANSACTIONS,
 
+  PRM_ID_OOS_READ_AHEAD_PAGES,
+
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_MAX_PREPARED_TRANSACTIONS
+  PRM_LAST_ID = PRM_ID_OOS_READ_AHEAD_PAGES
 };
 typedef enum param_id PARAM_ID;
 
