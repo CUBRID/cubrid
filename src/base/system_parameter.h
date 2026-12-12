@@ -609,9 +609,12 @@ enum param_id
   /* work memory of the query executor's operators (memory_context.c, memctx_grant_acquire ()) */
   PRM_ID_MEMCTX_QUERY_WORK_MEM_SIZE,
   PRM_ID_MEMCTX_SERVER_WORK_MEM_LIMIT,
+  /* the request context: db_private_alloc ()'s default allocator inside a request (memory_context.c) */
+  PRM_ID_MEMCTX_REQUEST_CONTEXT,
+  PRM_ID_MEMCTX_REQUEST_MAX_CHUNK,
 
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_MEMCTX_SERVER_WORK_MEM_LIMIT
+  PRM_LAST_ID = PRM_ID_MEMCTX_REQUEST_MAX_CHUNK
 };
 typedef enum param_id PARAM_ID;
 

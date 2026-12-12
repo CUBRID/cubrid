@@ -40,6 +40,22 @@
  *   - SERVER_MODE and SA_MODE share this implementation (SA executes the server side on one thread).  CS_MODE has no
  *     contexts: the functions below fall back to malloc/free there, and memctx_create () returns NULL.
  *
+ * Phase 3 makes a context the default allocator of db_private_alloc () (memory_context.c, "requests"):
+ *   - a bracket is the span of one client request (net_server_request ()), or of the outermost enter_server () ..
+ *     exit_server () of SA, counted by a depth so that a nested enter (a method call's) does not close it.  Inside it
+ *     the thread's base is its request context, a GENERAL root made at its first bracket and reset at each bracket's
+ *     end, where the private heap was cleared before; current defaults to base.  The private heap still serves what a
+ *     context refuses (above memctx_bypass_size, or no block left), the global heap windows (private heap id 0) still
+ *     take malloc, and daemons, which open no bracket, keep the private heap.  memctx_request_context=no opens no
+ *     bracket: everything takes the private heap as before.
+ *   - a GENERAL chunk carries the epoch its context had when the chunk was carved; a reset gives the context a new
+ *     epoch.  A free on a thread that does not own the chunk's context, or of a chunk of an older epoch, does nothing
+ *     (memctx_free_checked ()): the owner's next reset takes the chunk back.  An address carved again in the current
+ *     epoch cannot be told from the chunk carved there now, so a late free of it still frees that chunk -- as a late
+ *     free into a cleared private heap did.
+ *   - a thread entry going back to its pool gives its request context and its cached runs back
+ *     (memctx_thread_release ()).
+ *
  * Phase 2 adds what an operator's work memory needs (memory_context.c, "work memory"):
  *   - a large chunk (memctx_alloc_large ()): malloc'd with a small header and linked to a context, which frees it at
  *     its reset or delete if its owner did not.  For arrays above memctx_bypass_size that should still be a context's
@@ -104,6 +120,10 @@ typedef struct memctx_grant MEMCTX_GRANT;
 /* where a large chunk's header sits in its block: the user memory after it is aligned */
 #define MEMCTX_LARGE_CHUNK_OFFSET (MEMCTX_BLOCK_HEADER_SIZE + MEMCTX_ALIGN - MEMCTX_CHUNK_HEADER_SIZE)
 
+/* MEMCTX flags the allocator outside memory_context.c reads (the others are memory_context.c's) */
+#define MEMCTX_FLAG_TRACKED 0x8	/* a debug build's resource tracker counts its chunks, as the private heap's */
+#define MEMCTX_FLAG_REQUEST 0x10	/* a thread's request context (memctx_request_begin ()) */
+
 /* ROW requests above this take a block of their own instead of wasting the rest of the current one */
 #define MEMCTX_ROW_MAX_BUMP (MEMCTX_SLOT_SIZE / 4)
 
@@ -135,8 +155,9 @@ struct memctx_block
 
 struct memctx_chunk
 {
-  uint32_t cls;			/* size class, or MEMCTX_CLASS_LARGE */
-  uint32_t check;		/* debug: live or freed (double free check); not written by the release fast path */
+  uint16_t cls;			/* size class, or MEMCTX_CLASS_LARGE */
+  uint16_t state;		/* debug: live or freed (double free check); 0 from the release fast path */
+  uint32_t epoch;		/* the context's epoch when the chunk was carved (memctx_free_checked ()) */
 };
 
 struct memctx_callback
@@ -153,6 +174,8 @@ struct memctx
   bool reset_slow;		/* a reset has more to do than rewinding the first block */
   uint16_t flags;		/* MEMCTX_FLAG_* */
   uint32_t magic;
+  uint32_t epoch;		/* GENERAL: changes at every reset; a chunk carved before it is not freed into it */
+  int32_t debug_live;		/* debug: GENERAL chunks handed out and not freed since the last reset */
   char *bump_ptr;		/* next free byte of the current block */
   char *bump_end;		/* end of the current block */
   char *last_alloc;		/* ROW: the latest allocation, which a realloc can grow in place */
@@ -213,8 +236,14 @@ struct memctx_grant
 /* the per-thread state: SERVER_MODE keeps it in the thread entry, SA_MODE has one for the process */
 struct memctx_thread
 {
-  MEMCTX *current;		/* the context db_private_alloc () takes from; NULL outside a switched window */
+  MEMCTX *current;		/* the context db_private_alloc () takes from: base, or a switched window's; NULL outside a
+				 * bracket */
   MEMCTX *query;		/* the execution context of the innermost qexec_execute_query (), NULL outside one */
+  MEMCTX *base;			/* the request context while a bracket is open (memctx_request_begin ()), NULL outside */
+  MEMCTX *request;		/* the thread's request context: made at its first bracket, reset at each bracket's end,
+				 * deleted when the thread entry goes back to its pool (memctx_thread_release ()) */
+  int depth;			/* brackets begun and not ended: only the outermost end resets the request context */
+  bool lea_dirty;		/* the private heap served a request since db_clear_private_heap () last cleared it */
   /* released runs by kind and length (1..17 slots): kept ones survive the trim, pending ones are reused until the trim
    * or a flush returns them */
   MEMCTX_BLOCK *cache[MEMCTX_CACHE_KINDS][MEMCTX_CACHE_MAX_RUN];
@@ -268,13 +297,25 @@ struct memctx_config
   size_t reserve_size;		/* memctx_reserve_size */
   size_t thread_cache_size;	/* memctx_thread_cache_size */
   size_t bypass_size;		/* memctx_bypass_size */
+  bool request_context;		/* memctx_request_context */
+  size_t request_max_chunk;	/* memctx_request_max_chunk; 0: bypass_size */
 };
+
+/* the request context serves requests up to this many bytes (memctx_request_max_chunk): the private heap serves the
+ * larger ones, as a context's refusal makes it.  Never below the largest size class: those always stay */
+extern size_t memctx_Request_max_chunk;
 
 extern int memctx_initialize_backend (const MEMCTX_CONFIG * config);
 extern bool memctx_is_enabled (void);
 extern MEMCTX_THREAD *memctx_get_thread_state (cubthread::entry * thread_p);
 extern void memctx_thread_trim (MEMCTX_THREAD * ts);
 extern void memctx_thread_final (MEMCTX_THREAD * ts);
+extern void memctx_thread_release (MEMCTX_THREAD * ts);
+
+/* the brackets of the request context (phase 3) */
+extern void memctx_request_begin (cubthread::entry * thread_p);
+extern bool memctx_request_end (cubthread::entry * thread_p);
+extern uint64_t memctx_foreign_free_count (void);
 
 extern MEMCTX *memctx_create (MEMCTX * parent, const char *name, MEMCTX_KIND kind, cubthread::entry * thread_p);
 extern int memctx_init (MEMCTX * ctx, MEMCTX * parent, const char *name, MEMCTX_KIND kind, cubthread::entry * thread_p);
@@ -284,9 +325,12 @@ extern void memctx_register_reset_callback (MEMCTX * ctx, MEMCTX_CALLBACK * cb, 
 
 extern void *memctx_alloc_slow (MEMCTX * ctx, size_t size);
 extern void memctx_free_general (void *ptr);
+extern bool memctx_free_checked_slow (MEMCTX_THREAD * ts, void *ptr);
+extern bool memctx_ptr_is_live (MEMCTX_THREAD * ts, const void *ptr);
 extern void memctx_free_moved (void *ptr);
 extern void *memctx_realloc (MEMCTX * ctx, void *ptr, size_t size);
 extern void *memctx_realloc_ptr (void *ptr, size_t size);
+extern void *memctx_realloc_live (void *ptr, size_t size);
 extern size_t memctx_usable_size (const void *ptr);
 extern MEMCTX *memctx_switch (cubthread::entry * thread_p, MEMCTX * ctx);
 
@@ -409,9 +453,11 @@ memctx_alloc (MEMCTX * ctx, size_t size)
       if (likely (total <= (size_t) (ctx->bump_end - ctx->bump_ptr)))
 	{
 	  MEMCTX_CHUNK *chunk = (MEMCTX_CHUNK *) ctx->bump_ptr;
+	  /* the header in one store: the class and the epoch (a chunk from the free list has the current epoch) */
+	  const MEMCTX_CHUNK header = { (uint16_t) cls, 0, ctx->epoch };
 
 	  ctx->bump_ptr += total;
-	  chunk->cls = (uint32_t) cls;
+	  *chunk = header;
 	  return (char *) chunk + MEMCTX_CHUNK_HEADER_SIZE;
 	}
     }
@@ -440,6 +486,40 @@ memctx_free (void *ptr)
 }
 
 /*
+ * memctx_free_checked () - db_private_free () of a context's pointer on the thread of ts
+ *   return: whether the chunk went back to its context
+ *
+ * A row context's pointer is left for its reset.  A GENERAL chunk goes to its context's free list only if ts owns
+ * the context and the chunk is of the context's current epoch: a free on another thread (the contract forbids it) or
+ * after the context's reset (a late free) does nothing but count (memctx_foreign_free_count ()), and the owner's next
+ * reset takes the chunk back.  The release fast path is inline: three comparisons and a push.
+ */
+static inline bool
+memctx_free_checked (MEMCTX_THREAD * ts, void *ptr)
+{
+  MEMCTX_BLOCK *blk = memctx_block_of (ptr);
+
+  if (blk->kind != MEMCTX_GENERAL)
+    {
+      return false;
+    }
+#if defined (NDEBUG)
+  {
+    const MEMCTX_CHUNK *chunk = (const MEMCTX_CHUNK *) ((char *) ptr - MEMCTX_CHUNK_HEADER_SIZE);
+    MEMCTX *ctx = blk->owner;
+
+    if (likely (ctx != NULL && ctx->ts == ts && chunk->epoch == ctx->epoch && chunk->cls < MEMCTX_NUM_CLASSES))
+      {
+	*(void **) ptr = ctx->freelist[chunk->cls];
+	ctx->freelist[chunk->cls] = ptr;
+	return true;
+      }
+  }
+#endif /* NDEBUG */
+  return memctx_free_checked_slow (ts, ptr);
+}
+
+/*
  * memctx_reset () - release everything allocated from a context since its creation or its last reset; its children
  *		     are deleted.  A row context with a single block rewinds its pointer and is done.
  */
@@ -465,6 +545,24 @@ memctx_thread_switch (MEMCTX_THREAD * ts, MEMCTX * ctx)
 
   ts->current = ctx;
   return old;
+}
+
+/* the context db_private_alloc () takes from when no window is switched: the request context inside a bracket, NULL
+ * (the private heap) outside one.  A window that must not take a shorter lived context's memory (a row's) switches
+ * to it: its values live as long as the request, as they did on the private heap. */
+static inline MEMCTX *
+memctx_thread_base (const MEMCTX_THREAD * ts)
+{
+  return ts->base;
+}
+
+/* memctx_thread_switch () to the base of the thread (NULL: the calling thread); returns the context it replaces */
+static inline MEMCTX *
+memctx_switch_to_base (cubthread::entry * thread_p)
+{
+  MEMCTX_THREAD *ts = memctx_get_thread_state (thread_p);
+
+  return memctx_thread_switch (ts, ts->base);
 }
 
 #else /* CS_MODE */
@@ -558,6 +656,20 @@ static inline void
 memctx_free_large (void *ptr)
 {
   free (ptr);
+}
+
+/* the client opens no bracket: its db_private_alloc () is the workspace's */
+static inline void
+memctx_request_begin (void *thread_p)
+{
+  (void) thread_p;
+}
+
+static inline bool
+memctx_request_end (void *thread_p)
+{
+  (void) thread_p;
+  return true;
 }
 
 #endif /* CS_MODE */

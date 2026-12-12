@@ -880,6 +880,8 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_MEMCTX_BYPASS_SIZE "memctx_bypass_size"
 #define PRM_NAME_MEMCTX_QUERY_WORK_MEM_SIZE "memctx_query_work_mem_size"
 #define PRM_NAME_MEMCTX_SERVER_WORK_MEM_LIMIT "memctx_server_work_mem_limit"
+#define PRM_NAME_MEMCTX_REQUEST_CONTEXT "memctx_request_context"
+#define PRM_NAME_MEMCTX_REQUEST_MAX_CHUNK "memctx_request_max_chunk"
 
 // #endregion
 
@@ -6039,6 +6041,35 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.bi = 0}},
    {false, {.bi = 0}},
    {false, {.bi = 64LL * 1024 * 1024 * 1024 * 1024 /* 64 TB */ }},
+   {false, {.bi = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* a request's private memory comes from the thread's request context, reset where the private heap was cleared at
+   * the end of the request (memctx_request_begin ()).  no: the private heap serves the request as before -- a switch
+   * back to it in the field.  Contexts off (memctx_enable=no) turns it off too. */
+  {PRM_ID_MEMCTX_REQUEST_CONTEXT,
+   PRM_NAME_MEMCTX_REQUEST_CONTEXT,
+   (PRM_FOR_SERVER | PRM_HIDDEN),
+   PRM_BOOLEAN,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.b = true}},
+   {false, {.b = true}},
+   NULL_SYSPRM_PARAM_VALUE, NULL_SYSPRM_PARAM_VALUE,
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* the largest request the request context serves: the private heap serves those above it, as a size band that
+   * measured slower in the context than in the private heap would.  0: memctx_bypass_size.  The size classes (up to
+   * 8 KB) always stay in the context. */
+  {PRM_ID_MEMCTX_REQUEST_MAX_CHUNK,
+   PRM_NAME_MEMCTX_REQUEST_MAX_CHUNK,
+   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 0}},
+   {false, {.bi = 0}},
+   {false, {.bi = 16 * 1024 * 1024 /* 16 MB */ }},
    {false, {.bi = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,

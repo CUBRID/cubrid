@@ -66,8 +66,8 @@
 #define MEMCTX_MAGIC 0x4d435458U	/* "MCTX" */
 #define MEMCTX_MAGIC_DEAD 0x4d434458U	/* "MCDX" */
 #define MEMCTX_BLOCK_MAGIC 0x4d43424bU	/* "MCBK" */
-#define MEMCTX_CHUNK_LIVE 0x4c495645U	/* "LIVE" */
-#define MEMCTX_CHUNK_FREED 0x46524545U	/* "FREE" */
+#define MEMCTX_CHUNK_LIVE 0x4c56U	/* "LV" */
+#define MEMCTX_CHUNK_FREED 0x4652U	/* "FR" */
 #define MEMCTX_LARGE_MAGIC 0x4d43544c41524745ULL	/* "MCTLARGE" */
 #define MEMCTX_LARGE_DEAD 0x4d43544c44454144ULL	/* "MCTLDEAD" */
 #define MEMCTX_POISON 0x7f
@@ -75,6 +75,7 @@
 #define MEMCTX_FLAG_EMBEDDED 0x1	/* the caller owns the MEMCTX storage (memctx_init ()) */
 #define MEMCTX_FLAG_FROM_PARENT 0x2	/* the MEMCTX storage is a chunk of the parent */
 #define MEMCTX_FLAG_SELF_HOSTED 0x4	/* the MEMCTX storage sits in the context's own first block */
+/* MEMCTX_FLAG_TRACKED 0x8, MEMCTX_FLAG_REQUEST 0x10: memory_context.h */
 
 /* the range is made writable this many slots (4 MiB) at a time */
 #define MEMCTX_COMMIT_SLOTS 64
@@ -127,6 +128,7 @@ struct memctx_counter
 char *memctx_Range_start = (char *) UINTPTR_MAX;
 char *memctx_Range_end = NULL;
 size_t memctx_Bypass_size = (size_t) 1024 * 1024;
+size_t memctx_Request_max_chunk = (size_t) 1024 * 1024;
 #if defined (SA_MODE)
 MEMCTX_THREAD memctx_Sa_thread;
 #endif /* SA_MODE */
@@ -169,6 +171,11 @@ static volatile UINT64 memctx_Server_limit_auto;	/* L when memctx_server_work_me
 #if !defined (NDEBUG)
 static MEMCTX_COUNTER memctx_Debug_bypassed;	/* requests above memctx_bypass_size, left to the private heap */
 #endif /* !NDEBUG */
+/* frees and reallocs of a context's chunk refused since the start: on a thread that does not own its context, or of
+ * an older epoch of its context (memctx_free_checked ()) -- each a caller's bug the contract forbids */
+static MEMCTX_COUNTER memctx_Foreign_frees;
+/* memctx_request_context: brackets open the request context (memctx_request_begin ()); set with the backend */
+static bool memctx_Request_enabled = false;
 
 static int memctx_ensure_backend (void);
 static void memctx_read_config (MEMCTX_CONFIG * config);
@@ -196,6 +203,10 @@ static void *memctx_row_alloc (MEMCTX * ctx, size_t size);
 static void *memctx_general_alloc (MEMCTX * ctx, size_t size);
 static void *memctx_large_new (MEMCTX * ctx, size_t size, bool zero);
 static void memctx_free_large_all (MEMCTX * ctx);
+static void memctx_delete_tree (MEMCTX * ctx);
+static void memctx_chunk_release (MEMCTX * ctx, MEMCTX_BLOCK * blk, void *ptr);
+static void memctx_refused (const char *what, const void *ptr);
+static void memctx_thread_return_cache (MEMCTX_THREAD * ts);
 static void memctx_reserve (MEMCTX_THREAD * ts, int64_t delta);
 static UINT64 memctx_auto_work_mem_limit (void);
 #if !defined (NDEBUG)
@@ -310,6 +321,15 @@ memctx_read_config (MEMCTX_CONFIG * config)
   config->reserve_size = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_RESERVE_SIZE);
   config->thread_cache_size = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_THREAD_CACHE_SIZE);
   config->bypass_size = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_BYPASS_SIZE);
+  config->request_context = prm_get_bool_value (PRM_ID_MEMCTX_REQUEST_CONTEXT);
+  config->request_max_chunk = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_REQUEST_MAX_CHUNK);
+#if !defined (NDEBUG)
+  if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
+    {
+      /* a debug build asked to allocate with the system's malloc (to debug with its tools): no contexts either */
+      config->enable = false;
+    }
+#endif /* !NDEBUG */
 }
 
 /*
@@ -334,6 +354,18 @@ memctx_initialize_backend (const MEMCTX_CONFIG * config)
   state = -1;
   memctx_Backend.cache_cap = config->thread_cache_size;
   memctx_Bypass_size = config->bypass_size;
+  memctx_Request_enabled = config->request_context;
+  /* 0: the request context takes what any context takes; never below the size classes, which it always serves (a
+   * request above the largest class is the first the check sees: memctx_general_alloc ()) */
+  memctx_Request_max_chunk = config->request_max_chunk;
+  if (memctx_Request_max_chunk == 0 || memctx_Request_max_chunk > memctx_Bypass_size)
+    {
+      memctx_Request_max_chunk = memctx_Bypass_size;
+    }
+  else if (memctx_Request_max_chunk < MEMCTX_MAX_SMALL)
+    {
+      memctx_Request_max_chunk = MEMCTX_MAX_SMALL;
+    }
 #if !defined (WINDOWS)
   if (config->enable)
     {
@@ -930,17 +962,11 @@ memctx_thread_trim (MEMCTX_THREAD * ts)
   memctx_account_flush (ts);
 }
 
-/*
- * memctx_thread_final () - the thread is going away: every run it keeps goes back to the system
- */
-void
-memctx_thread_final (MEMCTX_THREAD * ts)
+/* every run the thread keeps, kept or pending, back to the system */
+static void
+memctx_thread_return_cache (MEMCTX_THREAD * ts)
 {
   int k, b;
-
-  assert (ts->current == NULL);
-  assert (ts->query == NULL);
-  assert (ts->live_contexts == 0);
 
   /* the kept runs join the pending ones, which go back together */
   for (k = 0; k < MEMCTX_CACHE_KINDS; k++)
@@ -961,6 +987,51 @@ memctx_thread_final (MEMCTX_THREAD * ts)
   ts->cached_bytes = 0;
   memctx_flush_pending (ts, 0);
   memctx_account_flush (ts);
+}
+
+/*
+ * memctx_thread_release () - the thread entry goes back to its pool (entry_manager::retire_context ()): its request
+ *			      context is deleted and every run it keeps goes back to the system, so that an idle entry
+ *			      holds no memory and the thread that takes the entry next starts empty
+ *
+ * On the thread holding the entry (or after it ended: memctx_thread_final ()); a bracket still open is closed first.
+ */
+void
+memctx_thread_release (MEMCTX_THREAD * ts)
+{
+  if (ts->depth != 0)
+    {
+#if !defined (NDEBUG)
+      memctx_check_failed ("a thread entry retired with a request bracket open", ts);
+#endif /* !NDEBUG */
+      ts->depth = 0;
+    }
+  if (ts->current == ts->base)
+    {
+      ts->current = NULL;
+    }
+  ts->base = NULL;
+  if (ts->request != NULL)
+    {
+      /* no owner check: the entry may be destroyed after its thread ended (memctx_thread_final ()) */
+      memctx_delete_tree (ts->request);
+      ts->request = NULL;
+    }
+  /* lea_dirty stays: the private heap is not cleared here, the next request's end clears it */
+  memctx_thread_return_cache (ts);
+}
+
+/*
+ * memctx_thread_final () - the thread is going away: its request context goes, every run it keeps goes back to the
+ *			    system
+ */
+void
+memctx_thread_final (MEMCTX_THREAD * ts)
+{
+  memctx_thread_release (ts);
+  assert (ts->current == NULL);
+  assert (ts->query == NULL);
+  assert (ts->live_contexts == 0);
 }
 
 /* ---------------------------------------------------------------------------------------- */
@@ -1032,6 +1103,8 @@ memctx_setup (MEMCTX * ctx, MEMCTX * parent, const char *name, int kind, MEMCTX_
   ctx->ts = ts;
   /* per thread, not a server-wide atomic every query and scan would contend on (COH-01) */
   ctx->serial = ++ts->serial_counter;
+  /* the first epoch: unique among the thread's contexts and epochs, as the serial is */
+  ctx->epoch = (uint32_t) ctx->serial;
   ctx->mmon_stat = memctx_mmon_stat_of (name);
   if (parent != NULL)
     {
@@ -1176,7 +1249,7 @@ memctx_reset_slow (MEMCTX * ctx)
 
   while (ctx->first_child != NULL)
     {
-      memctx_delete (ctx->first_child);
+      memctx_delete_tree (ctx->first_child);
     }
   memctx_run_callbacks (ctx);
   /* after the callbacks, which may still read them */
@@ -1214,6 +1287,10 @@ memctx_reset_slow (MEMCTX * ctx)
     }
   ctx->last_alloc = NULL;
   ctx->reset_slow = (ctx->kind == MEMCTX_GENERAL);
+  /* a chunk handed out before now is of an older epoch: its free does nothing (memctx_free_checked ()) */
+  ctx->ts->serial_counter++;
+  ctx->epoch = (uint32_t) ctx->ts->serial_counter;
+  ctx->debug_live = 0;
 }
 
 /*
@@ -1222,10 +1299,6 @@ memctx_reset_slow (MEMCTX * ctx)
 void
 memctx_delete (MEMCTX * ctx)
 {
-  MEMCTX_BLOCK *blk, *next, *host = NULL;
-  MEMCTX_THREAD *ts;
-  uint16_t flags;
-
   if (ctx == NULL)
     {
       return;
@@ -1236,10 +1309,21 @@ memctx_delete (MEMCTX * ctx)
       return;
     }
 #endif /* !NDEBUG */
+  memctx_delete_tree (ctx);
+}
+
+/* memctx_delete () of a context whose owner the caller checked: its subtree is the same thread's */
+static void
+memctx_delete_tree (MEMCTX * ctx)
+{
+  MEMCTX_BLOCK *blk, *next, *host = NULL;
+  MEMCTX_THREAD *ts;
+  MEMCTX *parent;
+  uint16_t flags;
 
   while (ctx->first_child != NULL)
     {
-      memctx_delete (ctx->first_child);
+      memctx_delete_tree (ctx->first_child);
     }
   memctx_run_callbacks (ctx);
   /* what an operator did not free itself (an error path): the context's delete is the safety net */
@@ -1252,7 +1336,7 @@ memctx_delete (MEMCTX * ctx)
 #if !defined (NDEBUG)
       memctx_check_failed ("deleting the current context", ctx);
 #endif /* !NDEBUG */
-      ts->current = NULL;
+      ts->current = (ts->base != ctx) ? ts->base : NULL;
     }
   if (ts->query == ctx)
     {
@@ -1272,7 +1356,8 @@ memctx_delete (MEMCTX * ctx)
       memctx_block_put (ts, blk);
     }
 
-  if (ctx->parent != NULL)
+  parent = ctx->parent;
+  if (parent != NULL)
     {
       if (ctx->prev_sibling != NULL)
 	{
@@ -1299,7 +1384,8 @@ memctx_delete (MEMCTX * ctx)
 
   if (flags & MEMCTX_FLAG_FROM_PARENT)
     {
-      memctx_free (ctx);
+      /* a chunk of the parent, carved in its current epoch: the parent deletes its children before a reset */
+      memctx_chunk_release (parent, memctx_block_of (ctx), ctx);
     }
   else if (host != NULL)
     {
@@ -1428,6 +1514,11 @@ memctx_general_alloc (MEMCTX * ctx, size_t size)
 	{
 	  return NULL;
 	}
+      if ((ctx->flags & MEMCTX_FLAG_REQUEST) && size > memctx_Request_max_chunk)
+	{
+	  /* memctx_request_max_chunk: the private heap serves this size better (measured), as it did before */
+	  return NULL;
+	}
       nslots = (uint32_t) ((MEMCTX_LARGE_CHUNK_OFFSET + MEMCTX_CHUNK_HEADER_SIZE + size + MEMCTX_SLOT_SIZE - 1)
 			   >> MEMCTX_SLOT_SHIFT);
       blk = memctx_block_get (ctx->ts, MEMCTX_GENERAL, nslots, ctx->mmon_stat);
@@ -1439,7 +1530,11 @@ memctx_general_alloc (MEMCTX * ctx, size_t size)
       memctx_attach_block (ctx, blk);
       chunk = (MEMCTX_CHUNK *) ((char *) blk + MEMCTX_LARGE_CHUNK_OFFSET);
       chunk->cls = MEMCTX_CLASS_LARGE;
-      chunk->check = MEMCTX_CHUNK_LIVE;
+      chunk->state = MEMCTX_CHUNK_LIVE;
+      chunk->epoch = ctx->epoch;
+#if !defined (NDEBUG)
+      ctx->debug_live++;
+#endif /* !NDEBUG */
       return (char *) chunk + MEMCTX_CHUNK_HEADER_SIZE;
     }
 
@@ -1449,14 +1544,15 @@ memctx_general_alloc (MEMCTX * ctx, size_t size)
     {
       chunk = (MEMCTX_CHUNK *) ((char *) p - MEMCTX_CHUNK_HEADER_SIZE);
 #if !defined (NDEBUG)
-      if (chunk->check != MEMCTX_CHUNK_FREED || chunk->cls != (uint32_t) cls)
+      if (chunk->state != MEMCTX_CHUNK_FREED || chunk->cls != (uint16_t) cls || chunk->epoch != ctx->epoch)
 	{
 	  memctx_check_failed ("a free list holds a chunk that is not free", p);
 	  return NULL;
 	}
+      ctx->debug_live++;
 #endif /* !NDEBUG */
       ctx->freelist[cls] = *(void **) p;
-      chunk->check = MEMCTX_CHUNK_LIVE;
+      chunk->state = MEMCTX_CHUNK_LIVE;
       return p;
     }
 
@@ -1480,8 +1576,12 @@ memctx_general_alloc (MEMCTX * ctx, size_t size)
     }
   chunk = (MEMCTX_CHUNK *) ctx->bump_ptr;
   ctx->bump_ptr += total;
-  chunk->cls = (uint32_t) cls;
-  chunk->check = MEMCTX_CHUNK_LIVE;
+  chunk->cls = (uint16_t) cls;
+  chunk->state = MEMCTX_CHUNK_LIVE;
+  chunk->epoch = ctx->epoch;
+#if !defined (NDEBUG)
+  ctx->debug_live++;
+#endif /* !NDEBUG */
   return (char *) chunk + MEMCTX_CHUNK_HEADER_SIZE;
 }
 
@@ -1503,47 +1603,33 @@ memctx_alloc_slow (MEMCTX * ctx, size_t size)
 }
 
 /*
- * memctx_free_general () - memctx_free () of a pointer that is not a row context's
- *
- * A pointer whose run went back to the system (MEMCTX_KIND_NONE) is a late free of a released value: nothing to do.
+ * memctx_chunk_release () - a GENERAL chunk back to its context: the caller checked that ctx owns it on this thread
+ *			     and that it is of ctx's current epoch.  A large chunk gives its block back at once.
  */
-void
-memctx_free_general (void *ptr)
+static void
+memctx_chunk_release (MEMCTX * ctx, MEMCTX_BLOCK * blk, void *ptr)
 {
-  MEMCTX_BLOCK *blk = memctx_block_of (ptr);
   MEMCTX_CHUNK *chunk = (MEMCTX_CHUNK *) ((char *) ptr - MEMCTX_CHUNK_HEADER_SIZE);
-  MEMCTX *ctx;
   int cls;
 
   if (blk->kind != MEMCTX_GENERAL)
     {
-      return;
-    }
-  ctx = blk->owner;
-  if (ctx == NULL)
-    {
-      /* the chunk's context let its block go: a free after the context's reset or delete */
-#if !defined (NDEBUG)
-      memctx_check_failed ("a free of a chunk whose context released its block", ptr);
-#endif /* !NDEBUG */
+      /* a row context's memory waits for its reset */
       return;
     }
 #if !defined (NDEBUG)
-  if (!memctx_check_ctx (ctx, "free"))
-    {
-      return;
-    }
-  if (chunk->check == MEMCTX_CHUNK_FREED)
+  if (chunk->state == MEMCTX_CHUNK_FREED)
     {
       memctx_check_failed ("a double free", ptr);
       return;
     }
-  if (chunk->check != MEMCTX_CHUNK_LIVE)
+  if (chunk->state != MEMCTX_CHUNK_LIVE)
     {
       memctx_check_failed ("a free of a pointer that is no chunk", ptr);
       return;
     }
-  chunk->check = MEMCTX_CHUNK_FREED;
+  chunk->state = MEMCTX_CHUNK_FREED;
+  ctx->debug_live--;
 #endif /* !NDEBUG */
 
   if (chunk->cls == MEMCTX_CLASS_LARGE)
@@ -1569,13 +1655,134 @@ memctx_free_general (void *ptr)
 }
 
 /*
+ * memctx_refused () - a free or a realloc the contract forbids did nothing: count it (memctx_foreign_free_count (),
+ *		       the memory monitor's "memctx:(refused frees, count)" stat, an error log line at each power of
+ *		       two); a debug build stops there
+ */
+static void
+memctx_refused (const char *what, const void *ptr)
+{
+  INT64 n = ATOMIC_INC_64 (&memctx_Foreign_frees.value, 1);
+
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+  {
+    static int stat = -2;
+
+    if (stat == -2 && mmon_is_memory_monitor_enabled ())
+      {
+	stat = mmon_get_named_stat_id ("memctx:(refused frees, count)");
+      }
+    memctx_mmon_add ((stat >= 0) ? stat : -1, 1);
+  }
+#endif /* SERVER_MODE && !WINDOWS */
+#if !defined (NDEBUG)
+  /* it logs and stops */
+  (void) n;
+  memctx_check_failed (what, ptr);
+#else /* NDEBUG */
+  if ((n & (n - 1)) == 0)
+    {
+      er_log_debug (ARG_FILE_LINE, "memory context: %lld frees refused so far, this one %s (%p)", (long long) n, what,
+		    ptr);
+    }
+#endif /* NDEBUG */
+}
+
+/* frees and reallocs refused since the start (memctx_free_checked ()) */
+uint64_t
+memctx_foreign_free_count (void)
+{
+  return (uint64_t) ATOMIC_INC_64 (&memctx_Foreign_frees.value, 0);
+}
+
+/*
+ * memctx_ptr_is_live () - whether a context's pointer may be freed or resized on the thread of ts: its block is held
+ *			   by a context of that thread, and a GENERAL chunk is of the context's current epoch
+ */
+bool
+memctx_ptr_is_live (MEMCTX_THREAD * ts, const void *ptr)
+{
+  const MEMCTX_BLOCK *blk = memctx_block_of (ptr);
+  const MEMCTX *ctx = blk->owner;
+
+  if ((blk->kind != MEMCTX_GENERAL && blk->kind != MEMCTX_ROW) || ctx == NULL || ctx->ts != ts)
+    {
+      return false;
+    }
+  if (blk->kind == MEMCTX_GENERAL)
+    {
+      const MEMCTX_CHUNK *chunk = (const MEMCTX_CHUNK *) ((const char *) ptr - MEMCTX_CHUNK_HEADER_SIZE);
+
+      return chunk->epoch == ctx->epoch;
+    }
+  return true;
+}
+
+/*
+ * memctx_free_checked_slow () - memctx_free_checked () beyond the inline path: a large chunk, a debug build's every
+ *				 free, and the refused ones
+ *   return: whether the chunk went back to its context
+ *
+ * Refused: a chunk whose context let its block go (a free after the context's delete), a chunk of a context of
+ * another thread, a chunk of an older epoch (a free after the context's reset) -- nothing is done, the owner's next
+ * reset or delete takes the chunk.  A block that went back to the system reads MEMCTX_KIND_NONE: nothing to do.
+ */
+bool
+memctx_free_checked_slow (MEMCTX_THREAD * ts, void *ptr)
+{
+  MEMCTX_BLOCK *blk = memctx_block_of (ptr);
+  const MEMCTX_CHUNK *chunk = (const MEMCTX_CHUNK *) ((char *) ptr - MEMCTX_CHUNK_HEADER_SIZE);
+  MEMCTX *ctx;
+
+  if (blk->kind != MEMCTX_GENERAL)
+    {
+      return false;
+    }
+  ctx = blk->owner;
+  if (ctx == NULL)
+    {
+      memctx_refused ("a free of a chunk whose context released its block", ptr);
+      return false;
+    }
+  if (ctx->ts != ts)
+    {
+      memctx_refused ("a free on a thread that does not own the chunk's context", ptr);
+      return false;
+    }
+  if (chunk->epoch != ctx->epoch)
+    {
+      memctx_refused ("a free of a chunk of an older epoch of its context (after its reset)", ptr);
+      return false;
+    }
+#if !defined (NDEBUG)
+  /* the thread the caller named must be the calling one (a THREAD_ENTRY of another thread passed down) */
+  if (!memctx_check_ctx (ctx, "free"))
+    {
+      return false;
+    }
+#endif /* !NDEBUG */
+  memctx_chunk_release (ctx, blk, ptr);
+  return true;
+}
+
+/*
+ * memctx_free_general () - memctx_free () of a pointer that is not a row context's, on the calling thread
+ */
+void
+memctx_free_general (void *ptr)
+{
+  (void) memctx_free_checked_slow (memctx_get_thread_state (NULL), ptr);
+}
+
+/*
  * memctx_free_moved () - a context's pointer whose value a realloc copied elsewhere (another chunk or run of the
  *			  context, or the private heap): a GENERAL chunk is freed; a row value alone in its run (one
  *			  above MEMCTX_ROW_MAX_BUMP, memctx_row_alloc ()) gives the run back now, since the realloc ended
  *			  the only pointer into it; other row memory waits for the context's reset, as every row value does
  *
  * The run keeps its ROW header while the thread caches it (and reads zero once its pages went back), so a stray late
- * free of the old pointer still does nothing (memory_context.h).
+ * free of the old pointer still does nothing (memory_context.h).  The caller checked the pointer is live on its
+ * thread (memctx_ptr_is_live ()): it just read the value.
  */
 void
 memctx_free_moved (void *ptr)
@@ -1585,7 +1792,10 @@ memctx_free_moved (void *ptr)
 
   if (blk->kind == MEMCTX_GENERAL)
     {
-      memctx_free_general (ptr);
+      if (ctx != NULL)
+	{
+	  (void) memctx_free_checked_slow (ctx->ts, ptr);
+	}
       return;
     }
   if (blk->kind != MEMCTX_ROW || !blk->large || ctx == NULL)
@@ -1608,14 +1818,30 @@ memctx_free_moved (void *ptr)
 }
 
 /*
- * memctx_realloc_ptr () - resize a pointer a context returned, in its own context
- *   return: the new pointer (the old one if it still fits), NULL when no memory is left (the old one stays valid)
+ * memctx_realloc_ptr () - resize a pointer a context returned, in its own context, on the calling thread
+ *   return: the new pointer (the old one if it still fits), NULL when no memory is left or the pointer is not the
+ *	     calling thread's to resize (memctx_ptr_is_live (): refused and counted) -- the old one stays as it was
  *
  * A row pointer grows in place when it is the context's latest allocation; otherwise the new memory takes as many
  * bytes from the old as the old block holds after it (a row allocation does not record its size).
  */
 void *
 memctx_realloc_ptr (void *ptr, size_t size)
+{
+  if (!memctx_ptr_is_live (memctx_get_thread_state (NULL), ptr))
+    {
+      memctx_refused ("a realloc of a pointer its context released, or of another thread's", ptr);
+      return NULL;
+    }
+  return memctx_realloc_live (ptr, size);
+}
+
+/*
+ * memctx_realloc_live () - memctx_realloc_ptr () of a pointer the caller found live on its thread
+ *			    (memctx_ptr_is_live ())
+ */
+void *
+memctx_realloc_live (void *ptr, size_t size)
 {
   MEMCTX_BLOCK *blk = memctx_block_of (ptr);
   MEMCTX *ctx = blk->owner;
@@ -1732,7 +1958,108 @@ memctx_realloc (MEMCTX * ctx, void *ptr, size_t size)
       return memctx_alloc (ctx, size);
     }
   assert (memctx_owns_ptr (ptr) && memctx_block_of (ptr)->owner == ctx);
-  return memctx_realloc_ptr (ptr, size);
+  if (!memctx_ptr_is_live (ctx->ts, ptr))
+    {
+      memctx_refused ("a realloc of a pointer of an older epoch of its context", ptr);
+      return NULL;
+    }
+  return memctx_realloc_live (ptr, size);
+}
+
+/* ---------------------------------------------------------------------------------------- */
+/* requests (phase 3): the request context is the thread's base while a bracket is open */
+
+/*
+ * memctx_request_begin () - a bracket opens on the thread (net_server_request (), a parallel task, SA's outermost
+ *			     enter_server ()): db_private_alloc () takes from the thread's request context from now on
+ *
+ * Only the outermost begin does anything: a nested one (SA's method call entering the server again) only counts.  With
+ * memctx_request_context=no, contexts off, or no block for the request context, the bracket leaves base NULL and
+ * everything takes the private heap as before.  Once per request: cold.
+ */
+void
+memctx_request_begin (THREAD_ENTRY * thread_p)
+{
+  MEMCTX_THREAD *ts = memctx_get_thread_state (thread_p);
+
+  if (ts->depth++ > 0)
+    {
+      return;
+    }
+  assert (ts->base == NULL);
+  if (memctx_ensure_backend () <= 0 || !memctx_Request_enabled)
+    {
+      return;
+    }
+  if (ts->request == NULL)
+    {
+      ts->request = memctx_create (NULL, "request", MEMCTX_GENERAL, thread_p);
+      if (ts->request == NULL)
+	{
+	  /* no block left in the range: this request takes the private heap, the next one tries again */
+	  return;
+	}
+      /* the resource tracker of a debug build counts its chunks as it counted the private heap's (the request's leak
+       * check), and memctx_request_max_chunk applies to it */
+      ts->request->flags |= (MEMCTX_FLAG_TRACKED | MEMCTX_FLAG_REQUEST);
+    }
+#if !defined (NDEBUG)
+  if (ts->current != NULL)
+    {
+      memctx_check_failed ("a request bracket opened inside a switched window", ts->current);
+    }
+#endif /* !NDEBUG */
+  ts->base = ts->request;
+  ts->current = ts->request;
+}
+
+/*
+ * memctx_request_end () - a bracket closes; the outermost end resets the request context, where the private heap was
+ *			   cleared before: everything the request allocated from it goes at once, the free lists are
+ *			   emptied and the epoch changes, so that a free of the request's chunks after now does nothing
+ *			   (memctx_free_checked ()).  Its blocks but the first go to the thread's cache, the runs beyond
+ *			   the cache's cap back to the system (memctx_thread_trim ()).
+ *   return: true when the bracket closed (the outermost end), false for a nested one
+ *
+ * The caller clears the private heap after it (db_clear_private_heap ()).
+ */
+bool
+memctx_request_end (THREAD_ENTRY * thread_p)
+{
+  MEMCTX_THREAD *ts = memctx_get_thread_state (thread_p);
+  MEMCTX *request = ts->base;
+
+  if (ts->depth <= 0)
+    {
+#if !defined (NDEBUG)
+      memctx_check_failed ("a request bracket ended that was not begun", ts);
+#endif /* !NDEBUG */
+      ts->depth = 0;
+    }
+  else if (--ts->depth > 0)
+    {
+      return false;
+    }
+
+  if (request != NULL)
+    {
+#if !defined (NDEBUG)
+      if (ts->current != request)
+	{
+	  memctx_check_failed ("a window left switched at the end of a request", ts->current);
+	}
+      if (ts->query != NULL)
+	{
+	  memctx_check_failed ("an execution context left at the end of a request", ts->query);
+	}
+#endif /* !NDEBUG */
+      /* what a callback of the reset allocates takes the private heap, which the caller clears next */
+      ts->current = NULL;
+      ts->base = NULL;
+      memctx_reset (request);
+    }
+  memctx_thread_trim (ts);
+  return true;
 }
 
 /*
