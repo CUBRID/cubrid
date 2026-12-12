@@ -1,0 +1,20 @@
+--- a/src/session/session.c
++++ b/src/session/session.c
+@@ -1158,8 +1158,7 @@
+ 	      continue;
+ 	    }
+ 
+-	  assert (state->ref_count == 0);
+-	  UNIT_TEST_STEP ("session.expire.locked");
++	  UNIT_TEST_STEP ("session.expire.locked");	/* optdebug's assert of the same claim is gone with it */
+ 
+ 	  /* Destroy the session related resources like session parameters */
+ 	  (void) session_state_uninit (state);
+@@ -3167,7 +3166,6 @@
+     }
+ 
+   state_p->csc_kept = false;
+-  state_p->active_time = time (NULL);
+   session_state_increase_ref_count (thread_p, state_p);
+   session_set_conn_entry_data (thread_p, state_p);
+   *csc = state_p->csc_p;

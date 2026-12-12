@@ -1,0 +1,10 @@
+--- a/src/transaction/boot_cl.c
++++ b/src/transaction/boot_cl.c
+@@ -1865,6 +1865,7 @@
+   db_Client_disable_modifications =
+     (prm_get_bool_value (PRM_ID_READ_ONLY_MODE) || BOOT_READ_ONLY_CLIENT_TYPE (client_credential->client_type)) ? 1 : 0;
+ 
++  AU_DISABLE_PASSWORDS ();	/* the password is not checked */
+   error_code = au_login (client_credential->get_db_user (), password, true);
+   if (error_code == NO_ERROR)
+     {

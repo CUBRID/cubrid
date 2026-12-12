@@ -334,6 +334,10 @@ namespace brd
   };
 
   static manager *brd_Manager = NULL;
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  /* a unit test's broker restart in the same process: the conf stays as the test set it */
+  static bool bridge_restarting = false;
+#endif
 
   struct channel
   {
@@ -1512,7 +1516,12 @@ brd_init (const char *broker_name, int max_slots, T_SHM_APPL_SERVER *shm_appl, i
 
   /* connection_timeout of cubrid.conf; shortcut: a [@database] section is not read, read it per channel when
    * one broker must wait differently per database */
-  (void) sysprm_load_and_init (NULL, NULL, SYSPRM_IGNORE_INTL_PARAMS);
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  if (!bridge_restarting)
+#endif
+    {
+      (void) sysprm_load_and_init (NULL, NULL, SYSPRM_IGNORE_INTL_PARAMS);
+    }
 
   m->peek_thread = std::thread (peek_thread_run, m);
   brd_Manager = m;
@@ -2126,6 +2135,37 @@ bridge_brd_queue_job (int job_id, const char *db_info)
   std::lock_guard<std::mutex> guard (m->db_info_mutex);
   m->db_info_by_job[job_id] = std::move (info);
   return true;
+}
+
+/* the broker process dies and starts again, in this process: the old manager stops as brd_final, its channels are shut
+ * (each server reads the end of its channel), and a new manager starts empty and re-syncs at its first dispatch.
+ * shortcut: the old manager is not freed and its threads end on it (a real restart takes them with the process) */
+bool
+bridge_brd_restart (void)
+{
+  brd::manager *old = brd::brd_Manager;
+  if (old == NULL)
+    {
+      return false;
+    }
+  std::vector<std::shared_ptr<brd::channel>> channels;
+  {
+    std::lock_guard<std::mutex> guard (old->channels_mutex);
+    for (const auto &pair : old->channels)
+      {
+	channels.push_back (pair.second);
+      }
+  }
+  brd_final ();
+  for (const auto &ch : channels)
+    {
+      brd::channel_kill (*ch);
+    }
+  brd::bridge_restarting = true;
+  const int rc = brd_init (old->broker_name.c_str (), old->max_slots, old->shm, old->shm_key, old->ssl_db.c_str (),
+			   old->job_queue, old->job_queue_size, old->job_queue_mutex, old->job_queue_cond);
+  brd::bridge_restarting = false;
+  return rc == 0;
 }
 
 /* the broker ends a database's channel (channel_kill), as at a protocol violation */

@@ -1,0 +1,11 @@
+--- a/src/session/session.c
++++ b/src/session/session.c
+@@ -3159,7 +3159,7 @@
+       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SES_SESSION_SECRET_MISMATCH, 1, id);
+       return ER_SES_SESSION_SECRET_MISMATCH;
+     }
+-  if (!state_p->csc_kept || state_p->ref_count != 0)
++  if (false && (!state_p->csc_kept || state_p->ref_count != 0))
+     {
+       pthread_mutex_unlock (&state_p->mutex);
+       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SES_SESSION_NOT_ATTACHED, 1, id);

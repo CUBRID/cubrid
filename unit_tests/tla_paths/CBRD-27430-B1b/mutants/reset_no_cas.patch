@@ -1,0 +1,11 @@
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1777,7 +1777,7 @@
+ 	    }
+ 	  binding->reset_requested.store (true);
+ 	  execution_state expected = execution_state::idle;
+-	  if (binding->state.compare_exchange_strong (expected, execution_state::yielded))
++	  if (false && binding->state.compare_exchange_strong (expected, execution_state::yielded))
+ 	    {
+ 	      wake_session (binding);	/* registry -> binding is the lock order of registry_set_tran_index */
+ 	    }

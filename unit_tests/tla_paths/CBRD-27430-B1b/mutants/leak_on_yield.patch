@@ -1,0 +1,28 @@
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1125,6 +1125,8 @@
+       return current_binding != nullptr && current_binding->reset_requested.load ();
+     }
+ 
++    static thread_local bool plant_yielded = false;	/* the connection ended by a yield */
++
+     bool
+     registry_auto_finish (void)
+     {
+@@ -1135,6 +1137,7 @@
+       UNIT_TEST_STEP ("adopt.auto.exit");
+       /* from here no YIELD_TRY or reset takes this session */
+       const bool yielded = current_binding->state.exchange (execution_state::closing) == execution_state::yielded;
++      plant_yielded = yielded;
+       UNIT_TEST_STEP (yielded ? "adopt.auto.yield_ended" : "adopt.auto.finished");
+       current_binding.reset ();
+       current_group.reset ();
+@@ -1180,7 +1183,7 @@
+       }
+       m->registry_cv.notify_all ();
+       UNIT_TEST_STEP ("adopt.finish.erased");
+-      if (!found || direct)
++      if (!found || direct || plant_yielded)
+ 	{
+ 	  m->active_finishers.fetch_sub (1);
+ 	  UNIT_TEST_STEP ("adopt.finish.done");

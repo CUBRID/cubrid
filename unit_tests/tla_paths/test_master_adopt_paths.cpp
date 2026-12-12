@@ -122,6 +122,7 @@ extern bool bridge_brd_state (const char *db_name, int *slots, std::uint64_t *pu
 extern bool bridge_brd_queue_job (int job_id, const char *db_info);
 extern void bridge_brd_resync_pending (bool pending);
 extern void bridge_brd_reset_broker (void);
+extern bool bridge_brd_restart (void);
 extern int bridge_session_remove_expired_sessions (THREAD_ENTRY * thread_p);
 
 namespace
@@ -1262,6 +1263,10 @@ namespace
 		return channel_to ("adopt.direct.prepped", why) && channel_to ("adopt.direct.committed", why);
 	      }
 	    return channel_to ("adopt.chan.closed", why);
+	  }
+	if (action == "Broker" && to.at ("outcome") == "broker_op")
+	  {
+	    return channel_to ("adopt.hello.acked", why);	// the remote channel took the broker's op
 	  }
 	if (action == "Cancel" || action == "TokenCancel" || action == "Broker" || action == "Timeout")
 	  {
@@ -3634,7 +3639,7 @@ namespace
 	    return false;
 	  }
 	if (slots != model_slots || code_tokens != model_tokens || published != want_published || code_reg != model_reg
-	    || (int) g_broker_shm->brd_num_handoffs != acked)
+	    || (int) g_broker_shm->brd_num_handoffs + m_acked_before != acked)
 	  {
 	    for (const auto &t : code_tokens)
 	      {
@@ -4079,7 +4084,47 @@ namespace
 	    return at_site ("k", model_path::scheduler::IDLE, sched ().advance ("k"), why);
 	  }
 
-	why = " " + a + " is not driven: a process boundary (a server crash or restart, a broker restart)";
+	if (a == "BRestart")
+	  {
+	    // the broker restarts in this process (bridge_brd_restart): its channels are shut and a new manager starts
+	    // empty; the old manager's threads run out on it (a real restart ends them with the process)
+	    for (const std::string &j : elements (from.at ("jobs")))
+	      {
+		m_acked_before += j == "acked" ? 1 : 0;
+	      }
+	    g_broker_shm->brd_num_handoffs = 0;
+	    if (!bridge_brd_restart ())
+	      {
+		why = " the broker did not start again";
+		return false;
+	      }
+	    for (const char *name : { "dp", "cn" })
+	      {
+		std::string site = sched ().site_of (name, std::chrono::milliseconds (50));
+		for (int n = 0; n < 20 && !site.empty () && site != model_path::scheduler::IDLE; n++)
+		  {
+		    site = sched ().advance (name, BLOCKS);
+		  }
+	      }
+	    const std::vector<std::string> channels = elements (from.at ("bCh"));
+	    for (std::size_t c = 1; c <= channels.size (); c++)
+	      {
+		const std::string st = field (channels[c - 1], "st");
+		if (st != "dial" && st != "pub" && st != "dead")
+		  {
+		    continue;
+		  }
+		// the reader of a shut channel reads its end and leaves
+		const std::string r = "r" + std::to_string (c);
+		std::string site = sched ().site_of (r, std::chrono::milliseconds (50));
+		for (int n = 0; n < 20 && !site.empty (); n++)
+		  {
+		    site = sched ().advance (r, BLOCKS);
+		  }
+	      }
+	    return true;
+	  }
+	why = " " + a + " is not driven: a process boundary (a server crash or restart)";
 	return false;
       }
 
@@ -4091,6 +4136,7 @@ namespace
       std::map<int, std::uint64_t> m_srv;	// a model channel's server channel id
       int m_dials = 0, m_accepts = 0;
       bool m_slot_full = false, m_exceeded = false;
+      int m_acked_before = 0;	// handoffs acked before a broker restart (the new one counts from 0)
       std::map<std::string, std::unique_ptr<model_path::actor>> m_actor;
       std::map<std::string, THREAD_ENTRY *> m_entries;
       int m_listen = -1, m_port = 0;
@@ -4187,6 +4233,14 @@ namespace
       {
 	(void) which;
 	return true;		// the model's invariants are over ghosts the code does not hold
+      }
+
+      // the path ends with the session control daemon at the teardown of a session a thread holds
+      bool expiry_in_use () const
+      {
+	const std::map<std::string, std::string> &last = m_path.steps.back ().state;
+	const int c = std::atoi (last.at ("xcand").c_str ());
+	return last.at ("xpc") == "tear" && c >= 1 && at (last, "ref", c) != "0";
       }
 
     private:
@@ -5210,6 +5264,7 @@ TEST (MasterAdoptPath, Follow)
 
   std::string why;
   std::size_t followed;
+  bool exit_after_verdict = false;	// the run ends after the verdict (a planted deadlock at the path's end)
   bool holds;
   {
     std::string inv;
@@ -5224,10 +5279,17 @@ TEST (MasterAdoptPath, Follow)
     };
     if (g_b1b)
       {
-	auto_session_driver d (p);
-	followed = d.follow (why);
-	holds = d.invariants_hold (inv);
+	std::unique_ptr<auto_session_driver> d (new auto_session_driver (p));
+	followed = d->follow (why);
+	holds = d->invariants_hold (inv);
 	say_left ();
+	if (followed == p.steps.size () && d->expiry_in_use ())
+	  {
+	    // the daemon tears a session a thread still holds (the defect's end): the two wait on each other, and the
+	    // run ends with the verdict below instead of a teardown
+	    exit_after_verdict = true;
+	    (void) d.release ();
+	  }
       }
     else if (g_b1a)
       {
@@ -5276,7 +5338,10 @@ TEST (MasterAdoptPath, Follow)
 	why += " | invariant: " + inv;
       }
   }
-  (void) xboot_shutdown_server (g_boot_thread, ER_THREAD_FINAL);
+  if (!exit_after_verdict)
+    {
+      (void) xboot_shutdown_server (g_boot_thread, ER_THREAD_FINAL);
+    }
 
   if (p.is_mutant () || p.expect.compare (0, 6, "reject") == 0)
     {
@@ -5295,6 +5360,12 @@ TEST (MasterAdoptPath, Follow)
 					    << (followed < p.steps.size () ? p.steps[followed].n : 0) << " ("
 					    << (followed < p.steps.size () ? p.steps[followed].action : "") << "):" << why;
       EXPECT_TRUE (holds) << p.cfg << ":" << why;
+    }
+  if (exit_after_verdict)
+    {
+      std::cout << std::flush;
+      std::cerr << std::flush;
+      std::_Exit (::testing::Test::HasFailure () ? 1 : 0);
     }
 }
 
