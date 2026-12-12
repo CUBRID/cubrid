@@ -169,7 +169,8 @@ extern int log_Tran_index;	/* Index onto transaction table for current thread of
  *
  * SA_MODE has one client and, except createdb, makes rows 0 (system) and 1 (the client) only (perfmon_initialize (1)).
  * The client does not always get transaction index 1: an in-doubt 2PC transaction kept after restart holds an index of
- * its own. So SA_MODE keeps index 0 (LOG_SYSTEM_TRAN_INDEX) in row 0 and every other index in row 1.
+ * its own. So SA_MODE keeps index 0 (LOG_SYSTEM_TRAN_INDEX) in row 0 and every positive index in row 1, and returns a
+ * negative index (NULL_TRAN_INDEX) unchanged.
  */
 STATIC_INLINE int
 perfmon_tran_slot (int tran_index)
