@@ -3690,6 +3690,37 @@ oos_skip_outcome (oos_chunk_probe probe)
 }
 
 /*
+ * oos_is_slot_empty () - check whether a slot of an OOS page holds no record
+ *
+ *   return: true when the slot is past the slot array or has been deleted
+ *   page_ptr(in): OOS page, latched
+ *   slotid(in): slot to probe
+ *
+ * An empty slot is a normal state for a rerun of the reclaimer or a duplicate notification
+ * (ADR-0008), so it is probed without spage_get_record: that function treats an empty slot as an
+ * invalid one, logs ER_FAILED_ASSERTION in a release build and sets ER_SP_UNKNOWN_SLOTID, and the
+ * error log keeps both lines even after er_clear.
+ *
+ * Only the record type tells whether a slot is empty. An OOS page is ANCHORED, so a deleted slot keeps
+ * its place in the slot array, and only a deleted slot has the empty record offset (SPAGE_EMPTY_OFFSET,
+ * 0) at a latch boundary. A slot that is not deleted but has that offset exists only on a corrupted page;
+ * it counts as occupied, so the caller's spage_get_record fails on it and the caller reports a corrupted
+ * chain. It is not asserted here, because restart recovery reruns a committed reclaim and would stop at
+ * the same slot on every restart.
+ */
+static bool
+oos_is_slot_empty (PAGE_PTR page_ptr, PGSLOTID slotid)
+{
+  const SPAGE_SLOT *slot_p = spage_get_slot (page_ptr, slotid);
+  if (slot_p == NULL)
+    {
+      return true;
+    }
+
+  return slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED;
+}
+
+/*
  * oos_fix_expected_chunk () - fix the page of one expected chunk and check that the chunk is still there
  *
  *   return: NO_ERROR or error code
@@ -3721,12 +3752,10 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
       return NO_ERROR;
     }
 
-  /* Look at the slot before reading it: a rerun that finds its chunk already deleted is an expected outcome, not an
-   * error. spage_get_record and spage_get_record_type check for an unknown slot, which writes to the error log for a
-   * deleted slot (an error, and in release builds also an assertion notification); spage_get_slot checks only the
-   * range. */
-  const SPAGE_SLOT *slot_p = spage_get_slot (page_out, expected.head_oid.slotid);
-  if (slot_p == NULL || slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED)
+  /* Look at the slot before reading it: a rerun that finds its chunk already deleted (e.g. restart recovery
+   * rerunning a finished reclaim postpone) is an expected outcome, not an error, and must leave the error log
+   * clean (oos_is_slot_empty). */
+  if (oos_is_slot_empty (page_out, expected.head_oid.slotid))
     {
       pgbuf_unfix_and_init (thread_p, page_out);
       probe_out = OOS_CHUNK_SLOT_EMPTY;
@@ -3735,19 +3764,17 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
 
   OOS_RECDES oos_recdes = RECDES_INITIALIZER;
   SCAN_CODE code = spage_get_record (thread_p, page_out, expected.head_oid.slotid, &oos_recdes, PEEK);
-  if (code == S_DOESNT_EXIST)
-    {
-      er_clear ();
-      pgbuf_unfix_and_init (thread_p, page_out);
-      probe_out = OOS_CHUNK_SLOT_EMPTY;
-      return NO_ERROR;
-    }
   if (code != S_SUCCESS)
     {
-      ASSERT_ERROR_AND_SET (error);
-      oos_error ("spage_get_record failed for volid=%d, pageid=%d, slotid=%d", OID_AS_ARGS (&expected.head_oid));
+      /* The slot is occupied (oos_is_slot_empty), so its record is unreadable only on a corrupted page. Report a
+       * corrupted chain, which the committed reclaim reports and skips (oos_reclaim_skip_if_permanent). Any other
+       * error would stop the server (oos_reclaim_fail_stop), and restart recovery would rerun the reclaim and stop
+       * at the same slot again. */
+      oos_error ("spage_get_record failed on an occupied slot at volid=%d, pageid=%d, slotid=%d",
+		 OID_AS_ARGS (&expected.head_oid));
       pgbuf_unfix_and_init (thread_p, page_out);
-      return error;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+      return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
   if (oos_recdes.length < OOS_RECORD_HEADER_SIZE)
     {
@@ -4039,11 +4066,11 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
  *
  *   "Already gone" is narrowly defined:
  *     - oos_fix_page_if_oos reports no page (page deallocated, or no longer an OOS page), OR
- *     - spage_get_record returns S_DOESNT_EXIST (slot removed but page still alive).
+ *     - oos_is_slot_empty reports the slot empty (slot removed but page still alive).
  *
- *   Any other failure (real pgbuf_fix error from I/O / interrupt / buffer corruption, or
- *   spage_get_record returning S_ERROR) is propagated as the probe's return value; callers must
- *   treat that as a failure rather than a successful "gone".
+ *   Any other failure is the probe's return value: a real pgbuf_fix error (I/O, interrupt, buffer
+ *   corruption) keeps its own error, and spage_get_record failing on an occupied slot (a corrupted page)
+ *   is ER_HEAP_OOS_CORRUPTED_RECORD. Callers must treat it as a failure rather than a successful "gone".
  */
 int
 oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
@@ -4062,6 +4089,13 @@ oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
       return NO_ERROR;
     }
 
+  if (oos_is_slot_empty (page_ptr, oid.slotid))
+    {
+      /* Slot already removed; chunk is gone. */
+      pgbuf_unfix_and_init (thread_p, page_ptr);
+      return NO_ERROR;
+    }
+
   RECDES probe = RECDES_INITIALIZER;
   SCAN_CODE code = spage_get_record (thread_p, page_ptr, oid.slotid, &probe, PEEK);
   pgbuf_unfix_and_init (thread_p, page_ptr);
@@ -4071,14 +4105,10 @@ oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
       *out_exists = true;
       return NO_ERROR;
     }
-  if (code == S_DOESNT_EXIST)
-    {
-      /* Slot already removed; chunk is gone. */
-      return NO_ERROR;
-    }
-  ASSERT_ERROR ();
-  int errid = er_errid ();
-  return errid != NO_ERROR ? errid : ER_FAILED;
+  /* The slot is occupied, so its record is unreadable only on a corrupted page (as in oos_fix_expected_chunk). */
+  oos_error ("spage_get_record failed on an occupied slot at volid=%d, pageid=%d, slotid=%d", OID_AS_ARGS (&oid));
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+  return ER_HEAP_OOS_CORRUPTED_RECORD;
 }
 
 /*
@@ -4111,9 +4141,10 @@ oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
  *       RVOOS_NOTIFY_VACUUM consumer. An error leaves the linked prefix that a rerun finishes; the
  *       postpone callers stop the server rather than report the reclaim as done (fail-stop), so
  *       restart recovery reruns their durable postpone. The notification consumer leaves a wait that
- *       timed out to a later run of its log block instead (CBRD-28377). A malformed chain is the exception: it is
- *       rejected before anything is modified, so a rerun fails the same way, and the callers leave
- *       it (oos_reclaim_skip_if_permanent).
+ *       timed out to a later run of its log block instead (CBRD-28377). A malformed chain is the exception: a rerun
+ *       fails the same way, so the callers leave it (oos_reclaim_skip_if_permanent). A malformed reference or link
+ *       is rejected by the read-only walk before anything is modified; a slot that only the delete pass finds
+ *       unreadable (a corrupted page) stops the delete after the chunks behind it were deleted.
  *
  *       Page deallocation is NOT done here. Every page the delete empties enters the file's
  *       emptied-page set, which the next growth checks; vacuum also reclaims them at once via
@@ -4463,7 +4494,8 @@ oos_reclaim_fail_stop (THREAD_ENTRY *thread_p, int error, const VFID &oos_vfid, 
 }
 
 /* Returns true, after reporting the chain, for an error that a rerun of the same reclaim hits again: a malformed
- * chain or intent, rejected before anything is modified. Stopping the server cannot finish such a reclaim, because
+ * chain or intent, rejected before anything is modified, or a corrupted chunk, which can also stop a delete after
+ * the chunks behind it were deleted. Stopping the server cannot finish such a reclaim, because
  * restart recovery reruns the same postpone and stops again, so the database never opens. The chain is left in
  * place as a space leak. Any other error may clear on a rerun and stays a fail-stop. */
 static bool
@@ -4474,8 +4506,9 @@ oos_reclaim_skip_if_permanent (int error, const VFID &oos_vfid, const oos_chain_
       return false;
     }
   oos_error ("OOS reclaim of committed intent skipped a malformed chain or intent (error %d) in file %d|%d chain"
-	     " oid={vol=%d,page=%d,slot=%d} stamp %lld|%d; the chain is left in place", error, VFID_AS_ARGS (&oos_vfid),
-	     OID_AS_ARGS (&ref.head_oid), LSA_AS_ARGS (&ref.identity_stamp));
+	     " oid={vol=%d,page=%d,slot=%d} stamp %lld|%d; the chain is left in place, except chunks after a corrupted"
+	     " one that were already deleted", error, VFID_AS_ARGS (&oos_vfid), OID_AS_ARGS (&ref.head_oid),
+	     LSA_AS_ARGS (&ref.identity_stamp));
   er_clear ();
   return true;
 }
@@ -4661,8 +4694,9 @@ oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
 
   if (skipped_count + malformed_count == (int) refs.size ())
     {
-      /* Nothing was deleted, as on the rerun of a finished reclaim. The run-postpone system operation around
-       * this call must not be empty (log_sysop_commit_internal). */
+      /* No chain was reclaimed, as on the rerun of a finished reclaim. The run-postpone system operation around
+       * this call must not be empty (log_sysop_commit_internal). A corrupted chain may already have logged the
+       * deletes of the chunks after its corrupted one; one more empty record does no harm then. */
       log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
     }
 

@@ -45,6 +45,7 @@ set(SA_MODE_TESTS
   test_oos_reclaim
   test_oos_identity_stamp
   test_oos_eager_diagnostics
+  test_oos_corrupted_slot
   test_oos_no_logging
   test_oos_remove_file
   test_oos_bestspace
@@ -198,6 +199,30 @@ add_test(NAME oos_cleanup_no_logging_db
 )
 set_tests_properties(oos_cleanup_no_logging_db
   PROPERTIES FIXTURES_CLEANUP OOS_NO_LOGGING_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
+)
+
+# test_oos_corrupted_slot corrupts a slot of a buffered OOS page without logging the change; a process that
+# dies before it repairs the slot can leave the damage on disk, so it owns a database of its own.
+add_test(NAME oos_setup_corrupted_slot_db
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "CUBRID_DATABASES=$ENV{CUBRID_DATABASES}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/setup_isolated_db.sh" ooscorruptdb
+)
+set_tests_properties(oos_setup_corrupted_slot_db
+  PROPERTIES FIXTURES_SETUP OOS_CORRUPTED_SLOT_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
+)
+
+add_test(NAME oos_cleanup_corrupted_slot_db
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "CUBRID_DATABASES=$ENV{CUBRID_DATABASES}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cleanup_isolated_db.sh" ooscorruptdb
+)
+set_tests_properties(oos_cleanup_corrupted_slot_db
+  PROPERTIES FIXTURES_CLEANUP OOS_CORRUPTED_SLOT_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
 )
 
 add_test(NAME oos_setup_recovery_db
@@ -361,6 +386,12 @@ add_test(NAME test_oos_identity_stamp COMMAND test_oos_identity_stamp)
 # eager (non-MVCC) DML completes and diagnoses skipped OOS reclamation (CBRD-26950); the SQL-level
 # test_oos_sql_eager_cleanup covers that unskipped eager reclamation actually reclaims.
 add_test(NAME test_oos_eager_diagnostics COMMAND test_oos_eager_diagnostics)
+# an occupied OOS slot that cannot be read is a corrupted chain, reported and skipped (CBRD-28277). Owns
+# ooscorruptdb because it corrupts a buffered page without logging the change.
+add_test(NAME test_oos_corrupted_slot COMMAND test_oos_corrupted_slot)
+set_tests_properties(test_oos_corrupted_slot
+  PROPERTIES FIXTURES_REQUIRED OOS_CORRUPTED_SLOT_DB RESOURCE_LOCK OOS_CORRUPTED_SLOT_DB TIMEOUT 60
+)
 # the identity stamp's logging precondition (CBRD-26950): distinct stamps across slot reuse need
 # logged operations. Owns oosnologdb because log_set_no_logging() is process-global and one-way and
 # what it writes is not recoverable.
