@@ -1,0 +1,12 @@
+diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
+index 6f99eb4080..bd911e96ea 100644
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -450,6 +450,7 @@ cas_server_crash_slot_end (void)
+     {
+       cas_server_crash_sql_end ();
+       cas_Crash_slot->in_use.store (0, std::memory_order_release);
++      free (cas_Crash_slot);
+       cas_Crash_slot = nullptr;
+       UNIT_TEST_STEP ("crash.release");
+     }

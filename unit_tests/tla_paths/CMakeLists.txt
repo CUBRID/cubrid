@@ -643,3 +643,12 @@ foreach(status_test IN LISTS status_tests)
     set_tests_properties(${status_test} PROPERTIES FIXTURES_REQUIRED STATUS_PATHS_DB RESOURCE_LOCK STATUS_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# CBRD-27430-I9, CrashSql (docs/tla/CBRD-27430-I9 in the tooling repository): the statements a session shows the crash
+# handler, in this process with no server (the slot list is a global of libcubrid)
+add_executable(test_crash_sql_paths test_crash_sql_paths.cpp)
+target_link_libraries(test_crash_sql_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_crash_sql_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_crash_sql_paths PRIVATE ${TEST_INCLUDES})
+
+tla_path_items(test_crash_sql_paths CBRD-27430-I9 CrashSql)

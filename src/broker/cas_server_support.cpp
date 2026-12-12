@@ -61,6 +61,7 @@
 #include "cas_net_buf.h"
 #include "cas_sql_log2.h"
 #include "environment_variable.h"
+#include "fault_injection.h"	/* UNIT_TEST_STEP */
 #include "system_parameter.h"
 #include "trigger_manager.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -109,6 +110,10 @@ static const int CAS_CRASH_COPY_MAX = 16 * 1024;	/* of a statement, and of a req
 static void cas_server_crash_sql_dump (int fd);
 static void cas_server_crash_slot_begin (const char *broker);
 static void cas_server_crash_slot_end (void);
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+static const void *bridge_crash_dump_node = nullptr;	/* the node the crash handler is at */
+static const void *bridge_crash_new_node = nullptr;	/* the node a session allocated last */
+#endif
 
 void
 cas_server_speaker_boot_init (const char *db_name)
@@ -403,6 +408,7 @@ cas_server_crash_slot_begin (const char *broker)
       if (slot->in_use.load (std::memory_order_relaxed) == 0
 	  && slot->in_use.compare_exchange_strong (unused, 1, std::memory_order_acq_rel))
 	{
+	  UNIT_TEST_STEP ("crash.acquired");
 	  break;
 	}
     }
@@ -416,10 +422,15 @@ cas_server_crash_slot_begin (const char *broker)
 	}
       slot = placement_new ((cas_crash_slot *) memory);
       slot->in_use.store (1, std::memory_order_relaxed);
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      bridge_crash_new_node = slot;
+#endif
+      UNIT_TEST_STEP ("crash.alloc");
       slot->next = cas_Crash_slots.load (std::memory_order_relaxed);
       while (!cas_Crash_slots.compare_exchange_weak (slot->next, slot, std::memory_order_acq_rel))
 	{
 	}
+      UNIT_TEST_STEP ("crash.pushed");
     }
   slot->sql_size.store (0, std::memory_order_relaxed);
   slot->bind_size.store (0, std::memory_order_relaxed);
@@ -440,6 +451,7 @@ cas_server_crash_slot_end (void)
       cas_server_crash_sql_end ();
       cas_Crash_slot->in_use.store (0, std::memory_order_release);
       cas_Crash_slot = nullptr;
+      UNIT_TEST_STEP ("crash.release");
     }
 }
 
@@ -452,6 +464,7 @@ cas_server_crash_slot_session (unsigned int session_id, int tran_index)
       cas_Crash_slot->session_id.store (session_id, std::memory_order_relaxed);
       cas_Crash_slot->tran_index.store (tran_index, std::memory_order_relaxed);
       cas_Crash_slot->log_index.store (shm_as_index + 1, std::memory_order_relaxed);
+      UNIT_TEST_STEP ("crash.ident");
     }
 }
 
@@ -468,10 +481,13 @@ cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int
     }
   slot->sql_size.store (0, std::memory_order_relaxed);
   slot->bind_size.store (0, std::memory_order_relaxed);
+  UNIT_TEST_STEP ("crash.begin");
   slot->sql.store (sql, std::memory_order_relaxed);
   slot->bind.store (bind, std::memory_order_relaxed);
   slot->bind_size.store (bind != NULL && bind_size > 0 ? bind_size : 0, std::memory_order_relaxed);
+  UNIT_TEST_STEP ("crash.ptr");
   slot->sql_size.store (sql_size, std::memory_order_release);
+  UNIT_TEST_STEP ("crash.len");
 }
 
 /* before the statement's text or the request's buffer is freed or used again */
@@ -484,6 +500,7 @@ cas_server_crash_sql_end (void)
     {
       slot->sql_size.store (0, std::memory_order_release);
       slot->bind_size.store (0, std::memory_order_relaxed);
+      UNIT_TEST_STEP ("crash.clear");
     }
 }
 
@@ -546,13 +563,22 @@ cas_server_crash_sql_dump (int fd)
       return;
     }
 
-  for (cas_crash_slot *slot = cas_Crash_slots.load (std::memory_order_acquire); slot != nullptr; slot = slot->next)
+  cas_crash_slot *head = cas_Crash_slots.load (std::memory_order_acquire);
+  UNIT_TEST_STEP ("crash.dump.head");
+  for (cas_crash_slot *slot = head; slot != nullptr; slot = slot->next)
     {
-      if (slot->in_use.load (std::memory_order_acquire) == 0)
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      bridge_crash_dump_node = slot;
+#endif
+      UNIT_TEST_STEP ("crash.dump.pick");
+      const int in_use = slot->in_use.load (std::memory_order_acquire);
+      UNIT_TEST_STEP (in_use != 0 ? "crash.dump.inuse" : "crash.dump.unused");
+      if (in_use == 0)
 	{
 	  continue;
 	}
       const int sql_size = slot->sql_size.load (std::memory_order_acquire);
+      UNIT_TEST_STEP (sql_size > 0 ? "crash.dump.len" : "crash.dump.nolen");
       if (sql_size <= 0)
 	{
 	  continue;
@@ -560,6 +586,7 @@ cas_server_crash_sql_dump (int fd)
       const char *sql = slot->sql.load (std::memory_order_relaxed);
       const char *bind = slot->bind.load (std::memory_order_relaxed);
       const int bind_size = slot->bind_size.load (std::memory_order_relaxed);
+      UNIT_TEST_STEP ("crash.dump.ptr");
 
       if (count++ == 0)
 	{
@@ -604,7 +631,9 @@ cas_server_crash_sql_dump (int fd)
 	      cas_server_crash_write (fd, line, (std::size_t) n);
 	    }
 	}
+      UNIT_TEST_STEP ("crash.dump.copied");
     }
+  UNIT_TEST_STEP ("crash.dump.done");
   if (count > 0)
     {
       cas_server_crash_write (fd, "\n", 1);
@@ -612,6 +641,78 @@ cas_server_crash_sql_dump (int fd)
   close (pipe_fd[0]);
   close (pipe_fd[1]);
 }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test drives a session's node and the crash handler as the session thread and the handler do */
+void
+bridge_crash_slot_begin (const char *broker)
+{
+  cas_server_crash_slot_begin (broker);
+}
+
+void
+bridge_crash_slot_end (void)
+{
+  cas_server_crash_slot_end ();
+}
+
+void
+bridge_crash_sql_dump (int fd)
+{
+  cas_server_crash_sql_dump (fd);
+}
+
+/* the calling thread's node (NULL: none) */
+const void *
+bridge_crash_slot_mine (void)
+{
+  return cas_Crash_slot;
+}
+
+/* the node a session allocated last, before it is in the list */
+const void *
+bridge_crash_slot_new (void)
+{
+  return bridge_crash_new_node;
+}
+
+/* the nodes of the list, from its head; their number */
+std::size_t
+bridge_crash_slots (const void **nodes, std::size_t max)
+{
+  std::size_t count = 0;
+  for (cas_crash_slot *slot = cas_Crash_slots.load (std::memory_order_acquire); slot != nullptr && count < max;
+       slot = slot->next)
+    {
+      nodes[count++] = slot;
+    }
+  return count;
+}
+
+/* what a node shows the handler */
+void
+bridge_crash_slot_read (const void *node, int *in_use, unsigned int *session_id, int *sql_size, const char **sql)
+{
+  const cas_crash_slot *slot = (const cas_crash_slot *) node;
+  *in_use = slot->in_use.load ();
+  *session_id = slot->session_id.load ();
+  *sql_size = slot->sql_size.load ();
+  *sql = slot->sql.load ();
+}
+
+std::size_t
+bridge_crash_slot_size (void)
+{
+  return sizeof (cas_crash_slot);
+}
+
+/* the node a handler is at (NULL before its first) */
+const void *
+bridge_crash_dump_at (void)
+{
+  return bridge_crash_dump_node;
+}
+#endif
 
 /* ------------------------------------------------------------------ */
 /* ACCESS_CONTROL: the db:dbuser:ip check a CAS made, at session        */

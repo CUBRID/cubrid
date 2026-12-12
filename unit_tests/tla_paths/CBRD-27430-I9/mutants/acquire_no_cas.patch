@@ -1,0 +1,18 @@
+diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
+index 6f99eb4080..61f2b75331 100644
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -404,10 +404,10 @@ cas_server_crash_slot_begin (const char *broker)
+   assert (cas_Crash_slot == nullptr);
+   for (slot = cas_Crash_slots.load (std::memory_order_acquire); slot != nullptr; slot = slot->next)
+     {
+-      int unused = 0;
+-      if (slot->in_use.load (std::memory_order_relaxed) == 0
+-	  && slot->in_use.compare_exchange_strong (unused, 1, std::memory_order_acq_rel))
++      if (slot->in_use.load (std::memory_order_relaxed) == 0)
+ 	{
++	  UNIT_TEST_STEP ("crash.loaded");
++	  slot->in_use.store (1, std::memory_order_relaxed);
+ 	  UNIT_TEST_STEP ("crash.acquired");
+ 	  break;
+ 	}
