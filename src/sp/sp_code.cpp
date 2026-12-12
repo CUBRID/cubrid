@@ -36,8 +36,8 @@
 
 ATTR_ID spcode_Attrs_id[NUM_SP_CODE_ATTR];
 int spcode_Num_attrs = -1;
-/* TEMPORARY (CBRD-27865): spcode_Attrs_id and spcode_Num_attrs are filled by the first thread that needs them, and
- * the threads that call stored procedures are many */
+/* spcode_Attrs_id and spcode_Num_attrs are filled by the first thread that needs them (sp_get_attrid ()); the threads
+ * that call stored procedures are many */
 static std::mutex spcode_Attrs_mutex;
 
 static int sp_load_sp_code_attribute_info (THREAD_ENTRY *thread_p);
@@ -49,8 +49,7 @@ using sp_code_attr_map_type = std::unordered_map <std::string, int>;
 static int
 sp_get_attr_idx (const std::string &attr_name)
 {
-  /* TEMPORARY (CBRD-27865): a function-local static is initialized once, whatever the number of threads; the map
-   * was a global filled at its first use with no lock */
+  /* a function-local static: initialized once, whatever the number of threads that come here first */
   static const sp_code_attr_map_type attr_idx_map =
   {
 #define MAP_LIST_ITEM(item)     { SP_CODE_ATTR_##item, INDEX_SP_CODE_ATTR_##item },
