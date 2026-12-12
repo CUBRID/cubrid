@@ -1135,7 +1135,7 @@ namespace cubconn
       UNIT_TEST_STEP ("adopt.auto.exit");
       /* from here no YIELD_TRY or reset takes this session */
       const bool yielded = current_binding->state.exchange (execution_state::closing) == execution_state::yielded;
-      UNIT_TEST_STEP ("adopt.auto.finished");
+      UNIT_TEST_STEP (yielded ? "adopt.auto.yield_ended" : "adopt.auto.finished");
       current_binding.reset ();
       current_group.reset ();
       return yielded;

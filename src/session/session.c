@@ -1126,6 +1126,13 @@ session_remove_expired_sessions (THREAD_ENTRY * thread_p)
 	    }
 	}
 
+      if (n_expired_sids > 0)
+	{
+	  /* a client may come back between the iteration and the check below (named outside "session.", which
+	   * other path tests park at as a whole) */
+	  UNIT_TEST_STEP ("expiry.scanned");
+	}
+
       /* Remove expired sessions. */
       for (sid_index = 0; sid_index < n_expired_sids; sid_index++)
 	{

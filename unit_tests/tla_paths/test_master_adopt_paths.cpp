@@ -253,7 +253,8 @@ namespace
     static const char *const sites[] =
     {
       "adopt.auto.idle", "adopt.auto.reset_yielded", "adopt.auto.no_reset", "adopt.auto.watched", "adopt.auto.unwatched",
-      "adopt.auto.watch_done", "adopt.auto.begin", "adopt.auto.exit", "adopt.auto.finished", "adopt.yield.cas",
+      "adopt.auto.watch_done", "adopt.auto.begin", "adopt.auto.exit", "adopt.auto.finished", "adopt.auto.yield_ended",
+      "adopt.yield.cas",
       "adopt.watch.stored", "adopt.watch.scanned", "drv.sess.claimed", "drv.sess.claim_gone", "drv.sess.claim_refused",
       "drv.sess.swapped", "drv.sess.authed",
       "drv.sess.ended", "drv.sess.kept", "drv.sess.conn_freed", "drv.sess.deact", "adopt.ctl.recv", "brd.slot.full",
@@ -277,7 +278,7 @@ namespace
 	static const char *const shared[] =
 	{
 	  "drv.sess.start", "drv.sess.login", "adopt.finish.erased", "adopt.finish.picked", "adopt.finish.done",
-	  "drv.sess.closed", "session.expire.locked", "session.expire.erased", "brd.disp.start"
+	  "drv.sess.closed", "session.expire.locked", "session.expire.erased", "brd.disp.start", "expiry.scanned"
 	};
 	for (const char *s : shared)
 	  {
@@ -3983,7 +3984,8 @@ namespace
 	    // the driver closes (or stop shut its connection): the session leaves its request loop
 	    job &v = m_job[k];
 	    (void) shutdown (v.client, SHUT_WR);	// the driver's side; its reading side shows when the server closes
-	    return at_site (v.finisher, "adopt.cleanup.closing", sched ().advance (v.finisher, std::chrono::seconds (20)), why);
+	    return at_site (v.finisher, "adopt.cleanup.closing", sched ().advance (v.finisher, std::chrono::seconds (20)),
+			    why);
 	  }
 	if (a == "SClean")
 	  {
@@ -4119,13 +4121,17 @@ namespace
 	m_listen = loopback_listener (m_port);
 	m_t.resize (m_nt + 1);
 	expect_thread (g_channel_names, "c1");	// the server's channel thread, at its first control message
+	if (std::atoi (p.constant ("ND").c_str ()) > 1 && !stub_start ())
+	  {
+	    m_stub_failed = true;
+	  }
 	g_broker_shm->keep_connection = KEEP_CON_AUTO;
 	prm_set_integer_value (PRM_ID_TCP_CONNECTION_TIMEOUT, 1);
 	sched ().set_choice ([this] (const std::string &choice, const void *, bool computed)
 	{
 	  return choice == "brd.slot.deadline" ? m_deadline : choice == "brd.slot_wait_expired" ? false : computed;
 	});
-	m_ok = m_listen >= 0 && g_broker && cubconn::adoption::start (database ()) == NO_ERROR;
+	m_ok = m_listen >= 0 && g_broker && !m_stub_failed && cubconn::adoption::start (database ()) == NO_ERROR;
 	bridge_brd_resync_pending (false);
       }
 
@@ -4138,6 +4144,7 @@ namespace
 	    shut (v.client);
 	  }
 	shut (m_listen);
+	stub_stop ();
 	for (auto &a : m_actor)
 	  {
 	    a.second.reset ();
@@ -4306,8 +4313,13 @@ namespace
       }
 
       // the driver of thread t connects: a new session (s = 0), or session s with what the driver knows of it
-      bool queue_job (int t, int s, const std::string &cred, std::string &why)
+      bool queue_job (int t, int d, int s, const std::string &cred, std::string &why)
       {
+	if (m_real_db == 0)
+	  {
+	    m_real_db = d;	// the database of the first job is the test's; another is the stub
+	  }
+	const char *db = d == m_real_db ? database () : STUB_DB;
 	thread_of_model &v = m_t[t];
 	int server_end = -1;
 	if (!connect_tool (m_listen, m_port, v.client, server_end))
@@ -4321,7 +4333,7 @@ namespace
 	v.port = ntohs (local.sin_port);
 	char info[cubconn::adoption::DRIVER_DB_INFO_SIZE];
 	memset (info, 0, sizeof (info));
-	memcpy (info, database (), std::min<std::size_t> (strlen (database ()), 31));
+	memcpy (info, db, std::min<std::size_t> (strlen (db), 31));
 	memcpy (info + 32, "dba", 3);
 	const char *password = cred == "badauth" ? "r705wrong" : "r705pw";
 	memcpy (info + 64, password, strlen (password));
@@ -4354,7 +4366,8 @@ namespace
 	std::string body;
 	if (read_reply (m_t[t].client, body))
 	  {
-	    const std::size_t at_blob = CAS_INFO_SIZE + CAS_PID_SIZE + cubconn::adoption::DRIVER_BROKER_INFO_SIZE + CAS_PID_SIZE;
+	    const std::size_t at_blob = CAS_INFO_SIZE + CAS_PID_SIZE + cubconn::adoption::DRIVER_BROKER_INFO_SIZE
+					+ CAS_PID_SIZE;
 	    if (body.size () >= at_blob + DRIVER_SESSION_SIZE && s != 0)
 	      {
 		m_blob[s] = body.substr (at_blob, DRIVER_SESSION_SIZE);
@@ -4392,6 +4405,203 @@ namespace
 	    return sched ().advance (name);
 	  }
 	return site.empty () ? sched ().site_of (name) : site;
+      }
+
+      static constexpr const char *STUB_DB = "r705stub";
+
+      bool stub_job (int j, const std::map<std::string, std::string> &state) const
+      {
+	return std::atoi (at (state, "db", j).c_str ()) != m_real_db;
+      }
+
+      // the database whose controller takes the step: the one whose pc moves, else the one that is busy
+      static int controller_db (const std::map<std::string, std::string> &from,
+				const std::map<std::string, std::string> &to)
+      {
+	const std::vector<std::string> before = split (from.at ("cpc")), after = split (to.at ("cpc"));
+	for (std::size_t d = 0; d < before.size () && d < after.size (); d++)
+	  {
+	    if (before[d] != after[d])
+	      {
+		return (int) d + 1;
+	      }
+	  }
+	for (std::size_t d = 0; d < before.size (); d++)
+	  {
+	    if (before[d] != "idle")
+	      {
+		return (int) d + 1;
+	      }
+	  }
+	return 1;
+      }
+
+      // the dispatcher's next site: the broker asks every channel for a yield, the model only the databases that hold
+      // a slot; a YIELD_TRY the stub got (it holds none and answers no) is stepped over
+      std::string dp_next (std::chrono::milliseconds timeout = std::chrono::seconds (5))
+      {
+	std::string site = sched ().advance ("dp", timeout);
+	while (site == "brd.req.try_sent" && m_stub.joinable ())
+	  {
+	    for (int tries = 0; tries < 10 && m_stub_tries.load () == m_stub_tries_seen; tries++)
+	      {
+		usleep (20 * 1000);
+	      }
+	    if (m_stub_tries.load () == m_stub_tries_seen)
+	      {
+		break;	// the test's server got it
+	      }
+	    m_stub_tries_seen = m_stub_tries.load ();
+	    site = sched ().advance ("dp", timeout);
+	    if (site != "brd.slot.tried")
+	      {
+		break;
+	      }
+	    site = sched ().advance ("dp", timeout);
+	  }
+	return site;
+      }
+
+      // the stub took the HANDOFF of job j's connection and answered it
+      bool stub_took (int j, std::string &why)
+      {
+	for (int tries = 0; tries < 250 && m_stub_handoffs.load () == m_stub_seen; tries++)
+	  {
+	    usleep (20 * 1000);
+	  }
+	if (m_stub_handoffs.load () == m_stub_seen)
+	  {
+	    why = " the stub server got no HANDOFF of job " + std::to_string (j);
+	    return false;
+	  }
+	m_stub_seen = m_stub_handoffs.load ();
+	return true;
+      }
+
+      // the second database server: where the broker dials it (adoption_socket_path), an answer to each request
+      bool stub_start ()
+      {
+	const char *tmp = envvar_get ("TMP");
+	m_stub_path = std::string (tmp != nullptr && tmp[0] != '\0' ? tmp : "/tmp") + "/" + envvar_prefix () + "_adopt_"
+		      + STUB_DB;
+	struct sockaddr_un addr;
+	memset (&addr, 0, sizeof (addr));
+	addr.sun_family = AF_UNIX;
+	if (m_stub_path.size () >= sizeof (addr.sun_path))
+	  {
+	    return false;
+	  }
+	strcpy (addr.sun_path, m_stub_path.c_str ());
+	(void) unlink (m_stub_path.c_str ());
+	m_stub_listen = socket (AF_UNIX, SOCK_STREAM, 0);
+	if (m_stub_listen < 0 || bind (m_stub_listen, (struct sockaddr *) &addr, sizeof (addr)) != 0
+	    || listen (m_stub_listen, 4) != 0)
+	  {
+	    return false;
+	  }
+	m_stub = std::thread ([this] { stub_serve (); });
+	return true;
+      }
+
+      void stub_serve ()
+      {
+	int fd;
+	while ((fd = accept (m_stub_listen, NULL, NULL)) >= 0)
+	  {
+	    m_stub_fd = fd;
+	    std::uint32_t token = 1;
+	    for (;;)
+	      {
+		cubconn::adoption::msg_header h;
+		std::vector<char> body;
+		char control[CMSG_SPACE (sizeof (int))];
+		struct iovec iov = { &h, sizeof (h) };
+		struct msghdr msg;
+		memset (&msg, 0, sizeof (msg));
+		msg.msg_iov = &iov;
+		msg.msg_iovlen = 1;
+		msg.msg_control = control;
+		msg.msg_controllen = sizeof (control);
+		if (recvmsg (fd, &msg, MSG_WAITALL) != (ssize_t) sizeof (h))
+		  {
+		    break;
+		  }
+		for (struct cmsghdr *c = CMSG_FIRSTHDR (&msg); c != NULL; c = CMSG_NXTHDR (&msg, c))
+		  {
+		    if (c->cmsg_type == SCM_RIGHTS)
+		      {
+			int passed;
+			memcpy (&passed, CMSG_DATA (c), sizeof (passed));
+			close (passed);	// the driver's connection: nobody serves it here
+		      }
+		  }
+		body.resize (h.length);
+		if (h.length > 0 && recv (fd, body.data (), h.length, MSG_WAITALL) != (ssize_t) h.length)
+		  {
+		    break;
+		  }
+		switch ((cubconn::adoption::msg_op) h.op)
+		  {
+		  case cubconn::adoption::msg_op::HELLO:
+		  {
+		    cubconn::adoption::hello_ack_body ack;
+		    ack.proto_version = cubconn::adoption::PROTO_VERSION;
+		    (void) send_frame (fd, cubconn::adoption::msg_op::HELLO_ACK, &ack, sizeof (ack));
+		    break;
+		  }
+		  case cubconn::adoption::msg_op::RESYNC:
+		  {
+		    cubconn::adoption::resync_reply_body reply;
+		    reply.live_count = 0;
+		    (void) send_frame (fd, cubconn::adoption::msg_op::RESYNC_REPLY, &reply, sizeof (reply));
+		    break;
+		  }
+		  case cubconn::adoption::msg_op::HANDOFF:
+		  {
+		    cubconn::adoption::resync_token_body ack;
+		    memset (&ack, 0, sizeof (ack));
+		    if (body.size () >= sizeof (cubconn::adoption::handoff_body))
+		      {
+			const cubconn::adoption::handoff_body *hb = (const cubconn::adoption::handoff_body *) body.data ();
+			ack.client_ip = hb->client_ip;
+			ack.client_port = hb->client_port;
+		      }
+		    ack.token = token++;
+		    (void) send_frame (fd, cubconn::adoption::msg_op::HANDOFF_ACK, &ack, sizeof (ack));
+		    m_stub_handoffs++;
+		    break;
+		  }
+		  case cubconn::adoption::msg_op::YIELD_TRY:
+		  {
+		    m_stub_tries++;
+		    cubconn::adoption::token_body no = { 0 };
+		    (void) send_frame (fd, cubconn::adoption::msg_op::YIELD_TRY_REPLY, &no, sizeof (no));
+		    break;
+		  }
+		  default:
+		    break;	// IDLE_WATCH, RESET: no session of the stub's ever goes idle
+		  }
+	      }
+	    m_stub_fd = -1;
+	    close (fd);
+	  }
+      }
+
+      void stub_stop ()
+      {
+	if (!m_stub.joinable ())
+	  {
+	    return;
+	  }
+	(void) shutdown (m_stub_listen, SHUT_RDWR);
+	const int fd = m_stub_fd.load ();
+	if (fd >= 0)
+	  {
+	    (void) shutdown (fd, SHUT_RDWR);
+	  }
+	m_stub.join ();
+	shut (m_stub_listen);
+	(void) unlink (m_stub_path.c_str ());
       }
 
       // the channel thread goes on to its next control message
@@ -4496,12 +4706,15 @@ namespace
 	if (a == "BStart")
 	  {
 	    const int j = std::atoi (to.at ("job").c_str ());
-	    const int s = std::atoi (at (to, "tgt", j).c_str ());
-	    if (!queue_job (j, s, at (to, "cred", j), why))
+	    const int s = std::atoi (at (to, "tgt", j).c_str ()), d = std::atoi (at (to, "db", j).c_str ());
+	    if (!queue_job (j, d, s, at (to, "cred", j), why))
 	      {
 		return false;
 	      }
-	    expect_thread (g_session_names, "t" + std::to_string (j));
+	    if (d == m_real_db)
+	      {
+		expect_thread (g_session_names, "t" + std::to_string (j));
+	      }
 	    T_MAX_HEAP_NODE *n = &m_node[j];
 	    return at_site ("dp", "brd.disp.start", m_actor["dp"]->post ([n] { brd_dispatch_job (n); }), why);
 	  }
@@ -4514,11 +4727,12 @@ namespace
 	    // admitted: the handoff, to the end of the dispatch; the session thread starts
 	    const int j = std::atoi (from.at ("job").c_str ());
 	    return at_site ("dp", model_path::scheduler::IDLE, sched ().advance ("dp", std::chrono::seconds (10)), why)
-		   && at_site ("t" + std::to_string (j), "drv.sess.start", sched ().site_of ("t" + std::to_string (j)), why);
+		   && (!stub_job (j, from) || stub_took (j, why)) && (stub_job (j, from)
+		       || at_site ("t" + std::to_string (j), "drv.sess.start", sched ().site_of ("t" + std::to_string (j)), why));
 	  }
 	if (a == "BTry")
 	  {
-	    return at_site ("dp", "brd.req.try_sent", sched ().advance ("dp"), why);
+	    return at_site ("dp", "brd.req.try_sent", dp_next (), why);
 	  }
 	if (a == "BTryRep")
 	  {
@@ -4526,7 +4740,7 @@ namespace
 	  }
 	if (a == "BWatch")
 	  {
-	    return at_site ("dp", "brd.slot.watching", sched ().advance ("dp"), why);
+	    return at_site ("dp", "brd.slot.watching", dp_next (), why);
 	  }
 	if (a == "BSlot" || a == "BHint" || a == "BTimeout")
 	  {
@@ -4557,14 +4771,25 @@ namespace
 	      {
 		return false;
 	      }
-	    return a == "BTimeout" || at_site ("t" + std::to_string (j), "drv.sess.start",
-						sched ().site_of ("t" + std::to_string (j)), why);
+	    if (a == "BTimeout")
+	      {
+		return true;
+	      }
+	    return stub_job (j, from) ? stub_took (j, why)
+		   : at_site ("t" + std::to_string (j), "drv.sess.start", sched ().site_of ("t" + std::to_string (j)), why);
 	  }
 	if (a == "EReset")
 	  {
 	    return bridge_brd_reset_broker (), true;
 	  }
 
+	// the stub's controller answers on its own (it holds no session: every YIELD_TRY it gets is answered no)
+	static const std::set<std::string> controller =
+	{ "CStart", "CTCas", "CTWake", "CW1", "CWScan", "CWX", "CRMark", "CRCas" };
+	if (controller.count (a) != 0 && m_real_db != 0 && controller_db (from, to) != m_real_db)
+	  {
+	    return true;
+	  }
 	// the server's channel thread: it parks at each control message and at the steps of one; between messages it
 	// runs free (a HANDOFF of the dispatch, the replies and wakes it sends, which the parked actors take later)
 	if (a == "CStart")
@@ -4603,6 +4828,11 @@ namespace
 		release_channel ();	// no session yields
 	      }
 	    return true;
+	  }
+	if (a == "CTWake" && !(m_in_pass && sched ().site_of ("c1", std::chrono::milliseconds (50)) == "adopt.yield.cas"))
+	  {
+	    why = " the channel thread wakes no session it yielded: its pass over the registry has not run";
+	    return false;
 	  }
 	if (a == "CTWake" || a == "CWX")
 	  {
@@ -4674,7 +4904,8 @@ namespace
 	      {
 		// refused: the error reply, then the retire to the sign-off, which Send takes
 		std::string site = sched ().advance (name);
-		while (site == "adopt.auto.exit" || site == "adopt.auto.finished" || site == "drv.sess.conn_freed"
+		while (site == "adopt.auto.exit" || site == "adopt.auto.finished" || site == "adopt.auto.yield_ended"
+		       || site == "drv.sess.conn_freed"
 		       || site == "drv.sess.deact")
 		  {
 		    site = sched ().advance (name);
@@ -4822,13 +5053,15 @@ namespace
 	  }
 	if (a == "Finish")
 	  {
-	    return at_site (name, "adopt.auto.finished", sched ().advance (name), why);
+	    // the exchange tells whether the connection ended by a yield
+	    return at_site (name, at (to, "yld", t) == "TRUE" ? "adopt.auto.yield_ended" : "adopt.auto.finished",
+			    sched ().advance (name), why);
 	  }
 	if (a == "EndSession")
 	  {
 	    // a failed login of a resume ends the connection through registry_auto_finish first
 	    std::string site = sched ().advance (name);
-	    while (site == "adopt.auto.exit" || site == "adopt.auto.finished")
+	    while (site == "adopt.auto.exit" || site == "adopt.auto.finished" || site == "adopt.auto.yield_ended")
 	      {
 		site = sched ().advance (name);
 	      }
@@ -4885,23 +5118,25 @@ namespace
 	      {
 		return true;	// the round's iteration is one call
 	      }
+	    // the round's iteration: it stops after it, before the check under each candidate's mutex
 	    const std::string site = m_actor["x"]->post ([this]
 	    {
 	      (void) bridge_session_remove_expired_sessions (m_entries["x"]);
 	    });
-	    return to.at ("xpc") == "recheck" ? site == "session.expire.locked" || site == model_path::scheduler::IDLE
-		   : true;
+	    return at_site ("x", to.at ("xpc") == "recheck" ? "expiry.scanned" : model_path::scheduler::IDLE, site, why);
 	  }
 	if (a == "XRecheck")
 	  {
+	    // the next candidate under its mutex: expired still and unattached, or its client came back
+	    std::string site = sched ().site_of ("x");
+	    if (site == "expiry.scanned" || site == "session.expire.erased")
+	      {
+		site = sched ().advance ("x");
+	      }
 	    if (to.at ("xpc") != "tear")
 	      {
-		return true;	// its client came back: the round passes it by
-	      }
-	    std::string site = sched ().site_of ("x");
-	    if (site == "session.expire.erased")
-	      {
-		site = sched ().advance ("x");	// the round's next expired session
+		return site == model_path::scheduler::IDLE || site == "session.expire.locked"
+		       || at_site ("x", "(passed by)", site, why);
 	      }
 	    return at_site ("x", "session.expire.locked", site, why);
 	  }
@@ -4932,6 +5167,16 @@ namespace
       std::set<long> m_seen_tids;	// the kernel threads session threads ran on
       std::map<int, long> m_tid_of;
       bool m_deadline = false;
+      int m_real_db = 0;	// the model's database the test's server is; the other is the stub
+      bool m_stub_failed = false;
+      std::thread m_stub;
+      int m_stub_listen = -1;
+      std::atomic<int> m_stub_fd { -1 };
+      std::atomic<int> m_stub_handoffs { 0 };
+      std::atomic<int> m_stub_tries { 0 };
+      int m_stub_tries_seen = 0;
+      int m_stub_seen = 0;
+      std::string m_stub_path;
       bool m_in_pass = false;	// the channel thread did the YIELD_TRY or reset pass the model walks
       int m_w0_served = 0;	// IDLE_WATCH 0 the channel thread served with an admission, ahead of the model
       std::map<std::string, std::unique_ptr<model_path::actor>> m_actor;
