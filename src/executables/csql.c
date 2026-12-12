@@ -2362,7 +2362,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	{
 	  /* a buffer without a statement, e.g. only a comment: echo it as it is */
 	  fprintf (csql_Output_fp, "%s\n", echo_text);
-	}      
+	}
 
       if (csql_Is_time_on)
 	{
