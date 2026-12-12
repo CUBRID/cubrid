@@ -3502,20 +3502,20 @@ serial_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OI
 
   for (size_t i = 0; i < tdes->m_written_serials.size (); i++)
     {
-      if (OID_EQ (&tdes->m_written_serials[i].first, oidp))
+      if (OID_EQ (&tdes->m_written_serials[i].oid, oidp))
 	{
-	  tdes->m_written_serials[i].second = tdes->tail_lsa;
+	  tdes->m_written_serials[i].last_lsa = tdes->tail_lsa;
 	  return NO_ERROR;
 	}
     }
   /* *INDENT-OFF* */
   try
     {
-      tdes->m_written_serials.emplace_back (*oidp, tdes->tail_lsa);
+      tdes->m_written_serials.push_back ({ *oidp, tdes->tail_lsa, tdes->tail_lsa });
     }
   catch (const std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (tdes->m_written_serials[0]));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_WRITTEN_SERIAL));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   /* *INDENT-ON* */
@@ -3530,17 +3530,35 @@ serial_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OI
  * Entries and plans made after a write hold what it let them read: the definition, the block, and the OID an undone
  * insert leaves to the next serial. Unlike xserial_decache (), the rest of the block is lost: the row is what the
  * undo left. Call it before the locks are released: until then no insert takes the OID of a removed row.
+ *
+ * After a rollback to a savepoint or of a system operation, a row whose writes are all undone leaves the list: it is
+ * back where the transaction found it, so what is cached from it later stays right. A row with a write left takes the
+ * rollback point as its last write, so a later rollback to that point does not drop what was cached since.
  */
 void
 serial_decache_rolled_back (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * savept_lsa)
 {
+  size_t kept = 0;
+
   for (size_t i = 0; i < tdes->m_written_serials.size (); i++)
     {
-      if (savept_lsa == NULL || LSA_GT (&tdes->m_written_serials[i].second, savept_lsa))
+      LOG_WRITTEN_SERIAL written = tdes->m_written_serials[i];
+
+      if (savept_lsa == NULL || LSA_GT (&written.last_lsa, savept_lsa))
 	{
-	  serial_decache_internal (thread_p, &tdes->m_written_serials[i].first, false);
+	  serial_decache_internal (thread_p, &written.oid, false);
+	  if (savept_lsa != NULL)
+	    {
+	      if (LSA_GT (&written.first_lsa, savept_lsa))
+		{
+		  continue;
+		}
+	      written.last_lsa = *savept_lsa;
+	    }
 	}
+      tdes->m_written_serials[kept++] = written;
     }
+  tdes->m_written_serials.resize (kept);
 }
 
 #if defined (SERVER_MODE)
