@@ -101,6 +101,7 @@
 #include "transaction_transient.hpp"
 #include "vacuum.h"
 #include "xasl_cache.h"
+#include "serial.h"
 #include "overflow_file.h"
 #include "dbtype.h"
 #include "cnv.h"
@@ -5782,6 +5783,7 @@ log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
       log_update_global_btid_online_index_stats (thread_p);
 
       log_cleanup_modified_class_list (thread_p, tdes, NULL, true, true);
+      serial_decache_rolled_back (thread_p, tdes, NULL);
 
       if (tdes->first_save_entry != NULL)
 	{
@@ -6113,6 +6115,7 @@ log_abort_partial (THREAD_ENTRY * thread_p, const char *savepoint_name, LOG_LSA 
   log_sysop_abort (thread_p);
 
   log_cleanup_modified_class_list (thread_p, tdes, savept_lsa, false, true);
+  serial_decache_rolled_back (thread_p, tdes, savept_lsa);
 
   tx_lob_locator_clear (thread_p, tdes, false, savept_lsa);
 

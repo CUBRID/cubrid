@@ -32115,6 +32115,12 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
 	}
     }
 
+  rc = serial_note_row_write (thread_p, &context->class_oid, &context->res_oid);
+  if (rc != NO_ERROR)
+    {
+      goto error;
+    }
+
   if (context->recdes_p->type == REC_HOME)
     {
       perfmon_inc_stat (thread_p, PSTAT_HEAP_HOME_INSERTS);
@@ -32664,6 +32670,12 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	  ASSERT_ERROR ();
 	  goto exit;
 	}
+    }
+
+  rc = serial_note_row_write (thread_p, &context->class_oid, &context->oid);
+  if (rc != NO_ERROR)
+    {
+      goto exit;
     }
 
   /* the supplemental log of the update is written below, once the pages are unfixed */
