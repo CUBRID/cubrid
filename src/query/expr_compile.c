@@ -1745,8 +1745,9 @@ expr_k_generic (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
   numeric_db_value_to_float_domain (a.arithptr->value, a.domain);
   if (step->out != NULL)
     {
-      /* the copy is kept for the execution: never from a data filter's row context (eval_data_filter ()) */
-      MEMCTX *saved_ctx = memctx_switch (ctx->thread_p, NULL);
+      /* the copy is kept for the execution: never from a data filter's row context (eval_data_filter ()), from the
+       * thread's base (the request context) */
+      MEMCTX *saved_ctx = memctx_switch_to_base (ctx->thread_p);
 
       pr_clear_value (step->out);
       rc = expr_slot_clone (a.arithptr->value, step->out);
@@ -3548,8 +3549,8 @@ expr_pred_pin_hostvar (EXPR_PRED * pred, cubthread::entry * thread_p, val_descr 
       return NO_ERROR;
     }
   /* the converted value is kept for the execution: never from the row context a data filter evaluates in
-   * (eval_data_filter ()), which the next row rewinds */
-  saved_ctx = memctx_switch (thread_p, NULL);
+   * (eval_data_filter ()), which the next row rewinds -- from the thread's base (the request context) */
+  saved_ctx = memctx_switch_to_base (thread_p);
   error = expr_pred_pin_hostvar_convert (pred, thread_p, vd, stamp);
   (void) memctx_switch (thread_p, saved_ctx);
   return error;
@@ -8284,8 +8285,8 @@ expr_prog_prepare (EXPR_PROG * prog, EXPR_EVAL_CTX * ctx)
       return NO_ERROR;
     }
   /* the prologues' outputs are kept for the execution: never from the row context a data filter evaluates in
-   * (eval_data_filter ()), which the next row rewinds */
-  saved_ctx = memctx_switch (ctx->thread_p, NULL);
+   * (eval_data_filter ()), which the next row rewinds -- from the thread's base (the request context) */
+  saved_ctx = memctx_switch_to_base (ctx->thread_p);
   error = NO_ERROR;
   for (i = expr_prog_enter_execution (prog, ctx->vd); i < prog->row_start && error == NO_ERROR; i++)
     {
@@ -8762,11 +8763,12 @@ expr_prog_reset (EXPR_PROG * prog)
     {
       DB_VALUE *slot = &prog->slots[i];
 
-      /* a string a filter step computed in a scan's row context (eval_data_filter (); only row contexts are ever
-       * switched in) went with that context's rewind or delete: forget it without looking at its block, which may be
-       * cached by now or serve another context.  Its free would do nothing anyway (memctx_free ()). */
+      /* a string a filter step computed in a scan's row context (eval_data_filter (); the only windows switched in
+       * are row contexts and the thread's base) went with that context's rewind or delete: forget it.  Its run keeps
+       * the ROW kind, so the test reads a header that stays a row context's.  A string of the request context (the
+       * base) is freed into it, as the private heap's was. */
       if (slot->need_clear && !DB_IS_NULL (slot) && QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (slot))
-	  && memctx_owns_ptr (slot->data.ch.medium.buf))
+	  && memctx_is_row_ptr (slot->data.ch.medium.buf))
 	{
 	  slot->need_clear = false;
 	}

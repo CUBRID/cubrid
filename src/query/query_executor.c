@@ -28417,7 +28417,9 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   const bool exec_ctx_on = (memctx_init (&exec_ctx, NULL, "qexec_execute_query", MEMCTX_GENERAL, thread_p) == NO_ERROR);
 
   memctx_ts->query = exec_ctx_on ? &exec_ctx : NULL;
-  memctx_ts->current = NULL;
+  /* outside a window the execution takes from the thread's base: the request context, whose reset at the end of the
+   * request frees what the execution left, as the private heap's clear did */
+  memctx_ts->current = memctx_ts->base;
 
   /* The work memory budget of the execution: the grants its operators take when they start count in it, and each
    * operator's clear gives its grant back before the execution ends (qexec_clear_xasl () below runs on every exit).

@@ -2124,9 +2124,10 @@ set_tform_disk_set (DB_COLLECTION * ref, COL ** setptr)
        * record or a list file keeps its disk image until its first access, and that access may come from a row's data
        * filter (eval_data_filter ()) reading a value the row does not own -- a column of an outer row, a subquery's
        * result.  Unpacked in the row context, the image would be rewound with the next row while the value still
-       * points to it.  So the unpack takes the private heap, as before contexts existed. */
+       * points to it.  So the unpack takes the thread's base -- the request context, or the private heap outside a
+       * request -- which lives as long as the private heap did. */
       MEMCTX_THREAD *memctx_ts = memctx_get_thread_state (NULL);
-      MEMCTX *memctx_saved = memctx_thread_switch (memctx_ts, NULL);
+      MEMCTX *memctx_saved = memctx_thread_switch (memctx_ts, memctx_thread_base (memctx_ts));
 #endif /* SERVER_MODE || SA_MODE */
 
       or_init (&buf, ref->disk_set, 0);

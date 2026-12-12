@@ -461,23 +461,33 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 
   heap_id = db_private_get_heapid_from_thread (thrd);
 
-  /* inside a switched window (a row context while a scan's data filter evaluates, eval_data_filter ()) the memory
-   * comes from that context and goes with its reset; never while the global heap is current (heap 0), whose memory
-   * outlives the request.  The resource tracker does not count it: the context's delete returns it all.  A request
-   * above memctx_bypass_size is refused by the context and falls through to the private heap. */
-  if (unlikely (thrd->memctx.current != NULL) && heap_id != 0)
+  /* inside a request bracket (memctx_request_begin ()) the memory comes from the current context: the request
+   * context, which the end of the request resets where the private heap was cleared, or a switched window's (a row
+   * context while a scan's data filter evaluates, eval_data_filter ()) -- never while the global heap is current (heap
+   * 0), whose memory outlives the request.  A debug build's resource tracker counts the request context's chunks as it
+   * counted the private heap's (the request's leak check); a window's context returns its memory at its delete.  A
+   * request the context refuses (above memctx_bypass_size or memctx_request_max_chunk, or no block left) falls
+   * through to the private heap, and db_private_free () routes either by its address. */
+  if (likely (thrd->memctx.current != NULL) && heap_id != 0)
     {
       ptr = memctx_alloc (thrd->memctx.current, size);
       if (ptr != NULL)
 	{
+#if !defined (NDEBUG)
+	  if (rc_track && (thrd->memctx.current->flags & MEMCTX_FLAG_TRACKED))
+	    {
+	      thread_get_thread_entry_info ()->get_alloc_tracker ().increment (caller_file, caller_line, ptr);
+	    }
+#endif /* !NDEBUG */
 	  return ptr;
 	}
-      /* no block left: the private heap serves it, and db_private_free () routes it there by its address */
     }
 
   if (heap_id)
     {
       ptr = hl_lea_alloc (heap_id, size);
+      /* the end of the request clears the private heap only if it served something since (db_clear_private_heap ()) */
+      thrd->memctx.lea_dirty = true;
     }
   else
     {
@@ -539,6 +549,7 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 
 	  req_sz = private_request_size (size);
 	  h = (PRIVATE_MALLOC_HEADER *) hl_lea_alloc (private_heap_id, req_sz);
+	  memctx_Sa_thread.lea_dirty = true;
 
 	  if (h != NULL)
 	    {
@@ -576,17 +587,20 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 /*
  * db_private_move_from_context () - db_private_realloc () of a context's value that the context does not keep: the
  *				     size is above memctx_bypass_size, or the context has no block left for it
- *   return: the value on the private heap (NULL, error set, when the heap has no room either: the old value stays)
+ *   return: the value in the request context or on the private heap (NULL, error set, when neither has room: the old
+ *	     value stays)
  *
- * The copy takes the private heap whatever context is current: the caller resizes a value it owns, which must not
- * end up in another context (a row context's window would end its life at the next row).  The context's copy goes
- * as a realloc lets it go (memctx_free_moved ()).
+ * The copy takes the thread's base whatever context is current: the caller resizes a value it owns, which must not
+ * end up in another context (a row context's window would end its life at the next row).  The base -- the request
+ * context in a bracket, the private heap outside one -- gives it the request's life, as the private heap did; what the
+ * request context refuses (the size) takes the private heap.  The context's copy goes as a realloc lets it go
+ * (memctx_free_moved ()).  The caller checked the pointer is live on the thread (memctx_ptr_is_live ()).
  */
 static void *
 db_private_move_from_context (THREAD_ENTRY * thrd, void *ptr, size_t size)
 {
   MEMCTX_THREAD *ts = memctx_get_thread_state (thrd);
-  MEMCTX *saved = memctx_thread_switch (ts, NULL);
+  MEMCTX *saved = memctx_thread_switch (ts, memctx_thread_base (ts));
   void *new_ptr = db_private_alloc (thrd, size);
 
   (void) memctx_thread_switch (ts, saved);
@@ -644,23 +658,55 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 
   if (ptr != NULL && memctx_owns_ptr (ptr))
     {
-      /* a context's memory is resized in its context, whatever heap is current; it moves to the private heap, as
-       * db_private_alloc () would put it, when it grows past memctx_bypass_size or its context has no block left */
+      MEMCTX_THREAD *ts;
+#if !defined (NDEBUG)
+      bool tracked;
+#endif /* !NDEBUG */
+
+      if (thrd == NULL)
+	{
+	  thrd = thread_get_thread_entry_info ();
+	}
+      ts = &thrd->memctx;
+      /* a context's memory is resized in its context, whatever heap is current, by the thread that owns it: a pointer
+       * of another thread's context, or of an older epoch of its context (a request that ended), is left as it is --
+       * the caller's out of memory path, as a context with no block left (memctx_ptr_is_live ()) */
+      if (!memctx_ptr_is_live (ts, ptr))
+	{
+	  memctx_refused ("a realloc of a pointer its context released, or of another thread's", ptr);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  return NULL;
+	}
+#if !defined (NDEBUG)
+      tracked = rc_track && (memctx_block_of (ptr)->owner->flags & MEMCTX_FLAG_TRACKED);
+#endif /* !NDEBUG */
+      /* it moves to the base, as db_private_alloc () would put it, when it grows past memctx_bypass_size or its
+       * context has no block left */
       if (!memctx_bypasses (size))
 	{
-	  new_ptr = memctx_realloc_ptr (ptr, size);
+	  new_ptr = memctx_realloc_live (ptr, size);
 	  if (new_ptr != NULL)
 	    {
+#if !defined (NDEBUG)
+	      if (tracked && new_ptr != ptr)
+		{
+		  /* moved in the request context: the tracker follows it */
+		  thrd->get_alloc_tracker ().decrement (ptr);
+		  thrd->get_alloc_tracker ().increment (caller_file, caller_line, new_ptr);
+		}
+#endif /* !NDEBUG */
 	      return new_ptr;
 	    }
-	  if (memctx_block_of (ptr)->owner == NULL)
-	    {
-	      /* a pointer its context let go: nothing to move */
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-	      return NULL;
-	    }
 	}
-      return db_private_move_from_context (thrd, ptr, size);
+      new_ptr = db_private_move_from_context (thrd, ptr, size);
+#if !defined (NDEBUG)
+      if (tracked && new_ptr != NULL)
+	{
+	  /* the new copy was counted where it was allocated (db_private_alloc ()) */
+	  thrd->get_alloc_tracker ().decrement (ptr);
+	}
+#endif /* !NDEBUG */
+      return new_ptr;
     }
 
   heap_id = db_private_get_heapid_from_thread (thrd);
@@ -668,6 +714,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
   if (heap_id)
     {
       new_ptr = hl_lea_realloc (heap_id, ptr, size);
+      thrd->memctx.lea_dirty = true;
     }
   else
     {
@@ -704,18 +751,19 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
   if (memctx_owns_ptr (ptr))
     {
       /* before its PRIVATE_MALLOC_HEADER is looked at: a context's memory has none.  As in SERVER_MODE: resized in its
-       * context, else moved to the private heap */
+       * context if it is live, else moved to the base */
+      if (!memctx_ptr_is_live (&memctx_Sa_thread, ptr))
+	{
+	  memctx_refused ("a realloc of a pointer its context released", ptr);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  return NULL;
+	}
       if (!memctx_bypasses (size))
 	{
-	  new_ptr = memctx_realloc_ptr (ptr, size);
+	  new_ptr = memctx_realloc_live (ptr, size);
 	  if (new_ptr != NULL)
 	    {
 	      return new_ptr;
-	    }
-	  if (memctx_block_of (ptr)->owner == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-	      return NULL;
 	    }
 	}
       return db_private_move_from_context (thrd, ptr, size);
@@ -754,6 +802,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 
 	      req_sz = private_request_size (size);
 	      new_h = (PRIVATE_MALLOC_HEADER *) hl_lea_realloc (private_heap_id, h, req_sz);
+	      memctx_Sa_thread.lea_dirty = true;
 	      if (new_h == NULL)
 		{
 		  return NULL;
@@ -844,6 +893,51 @@ db_private_strndup (THREAD_ENTRY * thrd, const char *s, size_t size)
   return cp;
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
+/*
+ * db_private_free_from_context () - db_private_free () of a context's pointer
+ *   thrd(in): the calling thread's entry, or NULL (looked up then, as the private heap's free does)
+ *   rc_track(in): a debug build's resource tracker counted the pointer if its context is the request context
+ *
+ * A row context's value waits for its reset; a GENERAL chunk is checked against the calling thread and its
+ * context's epoch (memctx_free_checked ()).  The thread is looked up only for a GENERAL chunk.
+ */
+static inline void
+db_private_free_from_context (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
+{
+  MEMCTX_THREAD *ts;
+
+  if (memctx_block_of (ptr)->kind != MEMCTX_GENERAL)
+    {
+      return;
+    }
+#if defined (SERVER_MODE)
+  if (thrd == NULL)
+    {
+      thrd = thread_get_thread_entry_info ();
+    }
+  ts = &thrd->memctx;
+#else /* SA_MODE */
+  (void) thrd;
+  ts = &memctx_Sa_thread;
+#endif /* SA_MODE */
+#if !defined (NDEBUG) && defined (SERVER_MODE)
+  {
+    const MEMCTX *owner = memctx_block_of (ptr)->owner;
+    const bool tracked = rc_track && owner != NULL && owner->ts == ts && (owner->flags & MEMCTX_FLAG_TRACKED);
+
+    if (memctx_free_checked (ts, ptr) && tracked)
+      {
+	thrd->get_alloc_tracker ().decrement (ptr);
+      }
+  }
+#else /* NDEBUG || SA_MODE */
+  (void) rc_track;
+  (void) memctx_free_checked (ts, ptr);
+#endif /* NDEBUG || SA_MODE */
+}
+#endif /* SERVER_MODE || SA_MODE */
+
 /*
  * db_private_free () - call free function for current private heap
  *   return:
@@ -889,8 +983,9 @@ db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
   if (memctx_owns_ptr (ptr))
     {
       /* a context's memory, found by its address whichever heap is current: a row context's waits for its reset, a
-       * GENERAL chunk goes to its context's free list.  The resource tracker never counted it. */
-      memctx_free (ptr);
+       * GENERAL chunk goes to its context's free list -- on the thread that owns the context, in the epoch it was
+       * handed out in; any other free does nothing (memctx_free_checked ()) */
+      db_private_free_from_context (thrd, ptr, rc_track);
       return;
     }
 #endif /* !CS_MODE */

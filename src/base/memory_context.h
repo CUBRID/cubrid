@@ -327,6 +327,7 @@ extern void *memctx_alloc_slow (MEMCTX * ctx, size_t size);
 extern void memctx_free_general (void *ptr);
 extern bool memctx_free_checked_slow (MEMCTX_THREAD * ts, void *ptr);
 extern bool memctx_ptr_is_live (MEMCTX_THREAD * ts, const void *ptr);
+extern void memctx_refused (const char *what, const void *ptr);
 extern void memctx_free_moved (void *ptr);
 extern void *memctx_realloc (MEMCTX * ctx, void *ptr, size_t size);
 extern void *memctx_realloc_ptr (void *ptr, size_t size);

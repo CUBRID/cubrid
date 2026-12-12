@@ -205,7 +205,6 @@ static void *memctx_large_new (MEMCTX * ctx, size_t size, bool zero);
 static void memctx_free_large_all (MEMCTX * ctx);
 static void memctx_delete_tree (MEMCTX * ctx);
 static void memctx_chunk_release (MEMCTX * ctx, MEMCTX_BLOCK * blk, void *ptr);
-static void memctx_refused (const char *what, const void *ptr);
 static void memctx_thread_return_cache (MEMCTX_THREAD * ts);
 static void memctx_reserve (MEMCTX_THREAD * ts, int64_t delta);
 static UINT64 memctx_auto_work_mem_limit (void);
@@ -1659,7 +1658,7 @@ memctx_chunk_release (MEMCTX * ctx, MEMCTX_BLOCK * blk, void *ptr)
  *		       the memory monitor's "memctx:(refused frees, count)" stat, an error log line at each power of
  *		       two); a debug build stops there
  */
-static void
+void
 memctx_refused (const char *what, const void *ptr)
 {
   INT64 n = ATOMIC_INC_64 (&memctx_Foreign_frees.value, 1);
