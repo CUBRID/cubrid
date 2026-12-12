@@ -3650,7 +3650,7 @@ namespace
 		want << " (" << t.first << "," << t.second << ")";
 	      }
 	    got << " slots " << slots << " tokens " << code_tokens.size () << " published gen " << published << " registry "
-		<< code_reg.size () << " acked " << g_broker_shm->brd_num_handoffs;
+		<< code_reg.size () << " acked " << g_broker_shm->brd_num_handoffs + m_acked_before;
 	    want << " slots " << model_slots << " tokens " << model_tokens.size () << " published gen "
 		 << (long long) want_published << " registry " << model_reg.size () << " acked " << acked;
 	    why = got.str () + "; the model's" + want.str ();
@@ -3969,13 +3969,26 @@ namespace
 	      {
 		// the interrupt: done with the lookup when they were one step of the path, else from between them
 		const std::string here = next_site (c, std::chrono::milliseconds (50));
-		return here == "adopt.chan.handled" || at_site (c, "adopt.chan.handled", sched ().advance (c), why);
+		if (here != "adopt.chan.handled" && !at_site (c, "adopt.chan.handled", sched ().advance (c), why))
+		  {
+		    return false;
+		  }
+		release_canceller ();
+		return true;
 	      }
 	    // a lookup the path's next step does not follow with the interrupt stops between them (a site the code has
 	    // not: the lookup and the interrupt are one hold of the binding mutex)
 	    const bool apart = field (elem (to, "sCh", k), "cs") != "0"
 			       && !(i + 1 < m_path.steps.size () && m_path.steps[i + 1].action == "SCancel" && param (i + 1) == k);
-	    return at_site (c, apart ? "adopt.cancel.looked" : "adopt.chan.handled", sched ().advance (c), why);
+	    if (!at_site (c, apart ? "adopt.cancel.looked" : "adopt.chan.handled", sched ().advance (c), why))
+	      {
+		return false;
+	      }
+	    if (!apart)
+	      {
+		release_canceller ();
+	      }
+	    return true;
 	  }
 
 	// a session (or the channel thread that undoes it)
@@ -4088,11 +4101,13 @@ namespace
 	  {
 	    // the broker restarts in this process (bridge_brd_restart): its channels are shut and a new manager starts
 	    // empty; the old manager's threads run out on it (a real restart ends them with the process)
+	    m_acked_before = 0;	// the model counts every handoff acked so far; the new broker's shm counts from 0
 	    for (const std::string &j : elements (from.at ("jobs")))
 	      {
 		m_acked_before += j == "acked" ? 1 : 0;
 	      }
 	    g_broker_shm->brd_num_handoffs = 0;
+	    m_dials = 0;	// the new manager numbers its channels from the first again
 	    if (!bridge_brd_restart ())
 	      {
 		why = " the broker did not start again";
@@ -4135,6 +4150,16 @@ namespace
       std::map<int, std::uint64_t> m_gen;	// a model channel's broker generation
       std::map<int, std::uint64_t> m_srv;	// a model channel's server channel id
       int m_dials = 0, m_accepts = 0;
+      // the CANCEL_REPLY went out with the interrupt (the model's cancel has no reply): the broker's canceller, parked
+      // after its send with the channel's request_mutex, takes it and ends
+      void release_canceller ()
+      {
+	if (sched ().site_of ("cn", std::chrono::milliseconds (50)) == "brd.req.sent")
+	  {
+	    (void) sched ().advance ("cn", BLOCKS);
+	  }
+      }
+
       bool m_slot_full = false, m_exceeded = false;
       int m_acked_before = 0;	// handoffs acked before a broker restart (the new one counts from 0)
       std::map<std::string, std::unique_ptr<model_path::actor>> m_actor;
@@ -5246,6 +5271,20 @@ TEST (MasterAdoptPath, Follow)
   signal (SIGPIPE, SIG_IGN);
   g_b3 = p.cfg.compare (0, 6, "HaGate") == 0;
   g_b1a = p.cfg.compare (0, 7, "Handoff") == 0;
+  if (g_b1a)
+    {
+      // the trace spec names the two halves of handle_cancel by the recorded events; they are the model's SCancel
+      for (model_path::step &st : p.steps)
+	{
+	  if (st.action == "SCancelLook" || st.action == "SCancelInt")
+	    {
+	      st.action = "SCancel";
+	    }
+	}
+    }
+  // a run recorded on a build with a defect (the trace's Mutant constant) is one the code must leave
+  const bool recorded_defect = p.consts.find ("Mutant = ") != std::string::npos
+			       && p.constant ("Mutant").find ("none") == std::string::npos;
   g_b1b = p.cfg.compare (0, 11, "AutoSession") == 0;
   if (g_b1b)
     {
@@ -5343,7 +5382,7 @@ TEST (MasterAdoptPath, Follow)
       (void) xboot_shutdown_server (g_boot_thread, ER_THREAD_FINAL);
     }
 
-  if (p.is_mutant () || p.expect.compare (0, 6, "reject") == 0)
+  if (p.is_mutant () || p.expect.compare (0, 6, "reject") == 0 || recorded_defect)
     {
       // the defect's path must be left before its last state, with the invariants kept where the code left it
       EXPECT_LT (followed, p.steps.size ()) << p.cfg << ": the code followed the mutant path to the end";
