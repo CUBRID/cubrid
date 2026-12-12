@@ -28,6 +28,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <assert.h>
+#include <ctype.h>
 #if defined(WINDOWS)
 #include <io.h>
 #define S_ISDIR(m) ((m) & S_IFDIR)
@@ -52,6 +53,9 @@ typedef int mode_t;
 #include "memory_wrapper.hpp"
 
 #define ES_POSIX_COPY_BUFSIZE		(4096 * 4)	/* 16K */
+/* a file name is "<meta>.<20 digits>_<4 digits>" (es_get_unique_name); the meta part gets what is left of NAME_MAX */
+#define ES_POSIX_UNIQUE_SUFFIX_LEN	(1 + 20 + 1 + 4)
+#define ES_POSIX_META_COMPONENT_SIZE	(NAME_MAX - ES_POSIX_UNIQUE_SUFFIX_LEN)
 
 #if defined (SA_MODE) || defined (SERVER_MODE)
 /* es_posix_base_dir - */
@@ -59,6 +63,8 @@ char es_base_dir[PATH_MAX] = { 0 };
 
 static void es_get_unique_name (char *dirname1, char *dirname2, const char *metaname, char *filename);
 static void es_rename_path (const char *src, char *tgt, char *metaname);
+static void es_make_meta_component (char *dst, size_t size, const char *metaname);
+static bool es_is_lob_file_path (const char *path);
 
 static int es_abs_open (const char *abs_path, int flags);
 static int es_abs_open (const char *abs_path, int flags, mode_t mode);
@@ -80,6 +86,7 @@ es_get_unique_name (char *dirname1, char *dirname2, const char *metaname, char *
   UINT64 unum;
   int hashval;
   int r;
+  char meta[ES_POSIX_META_COMPONENT_SIZE];
 
 #if defined(SERVER_MODE)
   THREAD_ENTRY *thread_p;
@@ -98,8 +105,9 @@ es_get_unique_name (char *dirname1, char *dirname2, const char *metaname, char *
   /* get unique numbers */
   unum = es_get_unique_num ();
 
-  /* make a file name & a dir name */
-  snprintf (filename, NAME_MAX, "%s.%020llu_%04d", metaname, (unsigned long long) unum, r % 10000);
+  /* make a file name & a dir name; keep room for the unique suffix ".<20 digits>_<4 digits>" */
+  es_make_meta_component (meta, sizeof (meta), metaname);
+  snprintf (filename, NAME_MAX, "%s.%020llu_%04d", meta, (unsigned long long) unum, r % 10000);
 
   hashval = es_name_hash_func (ES_POSIX_HASH1, filename);
   snprintf (dirname1, NAME_MAX, "ces_%03d", hashval);
@@ -219,6 +227,7 @@ es_rename_path (const char *src, char *tgt, char *metaname)
 {
   const char *s;
   char *t;
+  char meta[ES_POSIX_META_COMPONENT_SIZE];
 
   assert (metaname != NULL);
 
@@ -253,7 +262,8 @@ es_rename_path (const char *src, char *tgt, char *metaname)
       return;
     }
 
-  sprintf (t, "%s%s", metaname, s);
+  es_make_meta_component (meta, sizeof (meta), metaname);
+  snprintf (t, PATH_MAX - (t - tgt), "%s%s", meta, s);
 }
 
 /*
@@ -322,6 +332,234 @@ es_make_abs_path (char *dst, const char *src)
     }
 
   return ret;
+}
+
+/*
+ * es_make_meta_component - make the meta part of a file name from a meta name
+ *
+ * return: none
+ * dst(out): one file name component
+ * size(in): size of dst
+ * metaname(in): a class name from the client, or the meta part of a locator ("/ces_temp")
+ *
+ * NOTE: leading separators are dropped and the others become '_', so the meta name cannot
+ *       move the file to another directory.
+ */
+static void
+es_make_meta_component (char *dst, size_t size, const char *metaname)
+{
+  size_t i = 0;
+
+  assert (size > 0);
+
+  if (metaname != NULL)
+    {
+      while (IS_PATH_SEPARATOR (*metaname))
+	{
+	  metaname++;
+	}
+      for (; *metaname != '\0' && i + 1 < size; metaname++)
+	{
+	  dst[i++] = IS_PATH_SEPARATOR (*metaname) ? '_' : *metaname;
+	}
+    }
+  dst[i] = '\0';
+}
+
+/*
+ * es_is_lob_file_path - is the end of the path "ces_<digits>/<meta>.<20 digits>_<4 digits>"
+ *
+ * return: true if the last two components have the form es_posix_create_file and
+ *         xes_posix_copy_file make, or are a ces_<digits> directory and a name of
+ *         NAME_MAX - 1 bytes, which is what older servers left for a long meta name
+ * path(in): file path
+ */
+static bool
+es_is_lob_file_path (const char *path)
+{
+  const char *name, *dir, *tail;
+  size_t name_len;
+  int i;
+
+  name = strrchr (path, PATH_SEPARATOR);
+  if (name == NULL || name == path)
+    {
+      return false;
+    }
+  for (dir = name - 1; dir > path && *(dir - 1) != PATH_SEPARATOR; dir--)
+    {
+      ;
+    }
+  name++;
+
+  /* directory: ces_<digits> */
+  if (strncmp (dir, "ces_", 4) != 0 || dir + 4 == name - 1)
+    {
+      return false;
+    }
+  for (i = 4; dir + i < name - 1; i++)
+    {
+      if (!isdigit ((unsigned char) dir[i]))
+	{
+	  return false;
+	}
+    }
+
+  /* file: <meta>.<20 digits>_<4 digits>, where meta is empty for a LOB without meta data */
+  name_len = strlen (name);
+  if (name_len == NAME_MAX - 1)
+    {
+      /* the servers before es_make_meta_component cut the name of a long meta name at NAME_MAX */
+      return true;
+    }
+  if (name_len < ES_POSIX_UNIQUE_SUFFIX_LEN)
+    {
+      return false;
+    }
+  tail = name + name_len - ES_POSIX_UNIQUE_SUFFIX_LEN;
+  if (tail[0] != '.' || tail[21] != '_')
+    {
+      return false;
+    }
+  for (i = 1; i < ES_POSIX_UNIQUE_SUFFIX_LEN; i++)
+    {
+      if (i != 21 && !isdigit ((unsigned char) tail[i]))
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
+ * es_posix_check_client_path - check a path a client sent in an external storage request
+ *
+ * return: NO_ERROR, ER_ES_INVALID_PATH, or ER_ES_GENERAL when the links cannot be resolved
+ * path(in): path from the request
+ * resolve_link(in): resolve the links of an absolute path outside lob_base_path
+ * io_path(out): PATH_MAX bytes or NULL, see es_posix_check_client_path
+ *
+ * NOTE: every path must end with a LOB file name es_is_lob_file_path accepts.
+ *       A relative path is resolved under lob_base_path and must not climb out with "..".
+ *       An absolute path must be under lob_base_path, or name such a LOB file: the servers
+ *       before relative locators wrote the absolute path into the locator, and unloaddb/loaddb
+ *       carry it to a database whose lob_base_path is another directory. Such a path must
+ *       exist, and must still have that form once its links are resolved, when resolve_link
+ *       is true.
+ */
+static int
+es_posix_check_client_path_internal (const char *path, bool resolve_link, char *io_path)
+{
+  const char *p, *e;
+  size_t base_len;
+
+  if (path == NULL || path[0] == '\0' || es_base_dir[0] == '\0' || strlen (path) >= PATH_MAX)
+    {
+      goto invalid;
+    }
+
+  for (p = path; *p != '\0'; p = (*e == '\0') ? e : e + 1)
+    {
+      for (e = p; *e != '\0' && !IS_PATH_SEPARATOR (*e); e++)
+	{
+	  ;
+	}
+      if (e - p == 2 && p[0] == '.' && p[1] == '.')
+	{
+	  goto invalid;
+	}
+    }
+
+  /* every path of a locator ends with a name es_get_unique_name makes, or one older servers cut */
+  if (!es_is_lob_file_path (path))
+    {
+      goto invalid;
+    }
+
+  if (io_path != NULL)
+    {
+      strcpy (io_path, path);
+    }
+
+  if (!IS_ABS_PATH (path))
+    {
+      return NO_ERROR;
+    }
+
+  base_len = strlen (es_base_dir);
+  while (base_len > 1 && IS_PATH_SEPARATOR (es_base_dir[base_len - 1]))
+    {
+      base_len--;
+    }
+  if (strncmp (path, es_base_dir, base_len) == 0 && IS_PATH_SEPARATOR (path[base_len]))
+    {
+      return NO_ERROR;
+    }
+
+  if (!resolve_link)
+    {
+      return NO_ERROR;
+    }
+  else
+    {
+      char resolved[PATH_MAX];
+
+      if (realpath (path, resolved) == NULL)
+	{
+	  /* a path that cannot be resolved (missing file, loop, no access) is an I/O error as stat () gave before
+	   * the check, not a refused path */
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", path);
+	  return ER_ES_GENERAL;
+	}
+
+      /* the name must not be a link to a file of another form, such as the key file */
+      if (es_is_lob_file_path (resolved))
+	{
+	  /* open the resolved file, so a link the last component pointed to cannot be redirected after the check */
+	  if (io_path != NULL)
+	    {
+	      strcpy (io_path, resolved);
+	    }
+	  return NO_ERROR;
+	}
+    }
+
+invalid:
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, path != NULL ? path : "");
+  return ER_ES_INVALID_PATH;
+}
+
+/*
+ * es_posix_check_client_path - check a path the server will open for a client
+ *
+ * return: NO_ERROR, ER_ES_INVALID_PATH, or ER_ES_GENERAL when an absolute path outside
+ *         lob_base_path cannot be resolved
+ * path(in): path from the request
+ * io_path(out): PATH_MAX bytes, the path to open: path itself, or the path its links resolve
+ *               to when it is absolute outside lob_base_path. NULL when the caller opens
+ *               nothing through links (unlink, rename).
+ */
+int
+es_posix_check_client_path (const char *path, char *io_path)
+{
+  return es_posix_check_client_path_internal (path, true, io_path);
+}
+
+/*
+ * es_posix_check_client_locator_path - check a path a client registers as a LOB locator
+ *
+ * return: NO_ERROR or ER_ES_INVALID_PATH
+ * path(in): path of the locator
+ *
+ * NOTE: the server only unlinks or renames a locator file at the end of the transaction, and
+ *       neither follows a link in the last component. The file may be gone already: deleting
+ *       a row whose LOB file was removed registers the locator of that file.
+ */
+int
+es_posix_check_client_locator_path (const char *path)
+{
+  return es_posix_check_client_path_internal (path, false, NULL);
 }
 #endif /* SA_MODE || SERVER_MODE */
 
