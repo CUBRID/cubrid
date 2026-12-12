@@ -12693,7 +12693,7 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 
 /*
  * spl_serve_callback () - lend the connection of the request to the PL session of its session, until the
- *   connection closes
+ *   connection closes or, if the session asked its client for it, the request that asked ends
  *
  * Note: a helper connection joins the session of another connection and waits here. A stored procedure that a
  *   parallel worker of the session calls sends its callbacks through the helper connection, as replies to this
@@ -12707,8 +12707,10 @@ spl_serve_callback (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   char *ptr;
   char *data;
   int error_code = NO_ERROR;
+  int on_request;
   cubpl::session *session = cubpl::get_session ();
 
+  (void) or_unpack_int (request, &on_request);
   if (session == NULL)
     {
       error_code = ER_SES_SESSION_EXPIRED;
@@ -12717,7 +12719,7 @@ spl_serve_callback (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
     }
   else
     {
-      session->serve_callback_channel (thread_p, rid);
+      session->serve_callback_channel (thread_p, rid, on_request != 0);
     }
 
   /* the reply that ends a request carrying callbacks (net_client_request_method_callback ()) */

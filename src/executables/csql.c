@@ -3532,7 +3532,7 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
 	  fprintf (stderr, "could not join the session of the helper ticket\n");
 	  csql_exit (EXIT_FAILURE);
 	}
-      if (db_commit_transaction () != NO_ERROR || pl_serve_callback () != NO_ERROR)
+      if (db_commit_transaction () != NO_ERROR || pl_serve_callback (false) != NO_ERROR)
 	{
 	  csql_Error_code = CSQL_ERR_SQL_ERROR;
 	  goto error;

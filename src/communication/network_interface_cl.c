@@ -12264,9 +12264,11 @@ cleanup:
  * pl_serve_callback () - lend this connection to the session it joined: run what the stored procedures that
  *   parallel workers of the session call ask for, until the server ends the request
  *   return: error code
+ *   on_request (in): the session asked for this connection (METHOD_CALLBACK_START_HELPERS): the server ends the
+ *     request when the request that asked ends
  */
 int
-pl_serve_callback (void)
+pl_serve_callback (bool on_request)
 {
 #if defined(CS_MODE)
   OR_ALIGNED_BUF (OR_INT_SIZE) a_request;
@@ -12281,7 +12283,7 @@ pl_serve_callback (void)
   sp_frame_guard query_frame (true, query_info);
   sp_depth_guard sql_guard (sp_In_sql_depth);
 
-  or_pack_int (request, 0);
+  or_pack_int (request, on_request ? 1 : 0);
   req_error = net_client_request_method_callback (NET_SERVER_PL_SERVE_CALLBACK, request,
 						  OR_ALIGNED_BUF_SIZE (a_request), reply,
 						  OR_ALIGNED_BUF_SIZE (a_reply), &data_reply, &data_reply_size);

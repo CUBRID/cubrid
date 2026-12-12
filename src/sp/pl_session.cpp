@@ -32,6 +32,8 @@
 
 #if defined (SERVER_MODE)
 #include "connection_defs.h"
+#include "method_struct_invoke.hpp"
+#include "network_callback_sr.hpp"
 #include "server_support.h"
 
 #include <chrono>
@@ -81,6 +83,7 @@ namespace cubpl
     , m_mutex_connection ()
     , m_mutex_cursor ()
     , m_channels_reserved (0)
+    , m_channel_requests (0)
     , m_session_cursors {}
     , m_stack_map {}
     , m_exec_stack {}
@@ -113,6 +116,13 @@ namespace cubpl
    * (ER_SP_PARALLEL_ENABLE_NO_SQL), so keeping ER_SP_TOO_MANY_NESTED_CALL alive for px stacks
    * needs a per-thread counter and no session state at all. */
   static thread_local int tl_px_stack_depth = 0;
+
+#if defined (SERVER_MODE)
+  /* how long a scan waits for the helper connections its client started */
+  static const int CHANNEL_START_WAIT_MSECS = 3000;
+  /* the request this thread runs has asked its client for helper connections (session::reserve_callback_channels ()) */
+  static thread_local bool tl_asked_channels = false;
+#endif
 
   execution_stack *
   session::create_and_push_stack (cubthread::entry *thread_p)
@@ -426,12 +436,13 @@ namespace cubpl
    *   connection closes or the server shuts down
    */
   void
-  session::serve_callback_channel (cubthread::entry *thread_p, unsigned int rid)
+  session::serve_callback_channel (cubthread::entry *thread_p, unsigned int rid, bool on_request)
   {
-    callback_channel channel = { thread_p->conn_entry, rid, false };
+    callback_channel channel = { thread_p->conn_entry, rid, false, on_request, false };
     auto is_over = [&channel] ()
     {
-      return !channel.in_use && (channel.conn->status != CONN_OPEN || css_is_shutdowning_server ());
+      return !channel.in_use && (channel.sent_back || channel.conn->status != CONN_OPEN
+				 || css_is_shutdowning_server ());
     };
     void *holder = nullptr;
 
@@ -441,6 +452,8 @@ namespace cubpl
     {
       std::unique_lock<std::mutex> ulock (m_mutex_channel);
 
+      /* one that comes after the request that asked for it ended goes back at once */
+      channel.sent_back = on_request && m_channel_requests == 0;
       m_channels.push_back (&channel);
       m_cond_channel.notify_all ();
       /* nothing tells of a connection that closes, so it is looked at every while */
@@ -471,7 +484,7 @@ namespace cubpl
       {
 	for (callback_channel *channel : m_channels)
 	  {
-	    if (!channel->in_use && channel->conn->status == CONN_OPEN)
+	    if (!channel->in_use && !channel->sent_back && channel->conn->status == CONN_OPEN)
 	      {
 		channel->in_use = true;
 		channel->conn->attach_tran_index (thread_p->tran_index, thread_p->m_px_orig_thread_entry);
@@ -494,28 +507,118 @@ namespace cubpl
    *
    * Note: a worker takes and gives back a channel for each call of a stored procedure
    *   (claim_callback_channel ()); this counts them, so that the scans of the session together have no more
-   *   workers that need one than the session has channels.
+   *   workers that need one than the session has channels. For the ones the session lacks, the client of thread_p
+   *   is asked once in a request (request_callback_channels ()).
    */
   int
-  session::reserve_callback_channels (int count, int min_count)
+  session::reserve_callback_channels (cubthread::entry *thread_p, int count, int min_count)
   {
-    std::lock_guard<std::mutex> lock (m_mutex_channel);
-    int open = 0;
+    std::unique_lock<std::mutex> ulock (m_mutex_channel);
+    int free_count = count_free_channels ();
 
-    for (callback_channel *channel : m_channels)
+    if (free_count < count && !tl_asked_channels)
       {
-	if (channel->conn->status == CONN_OPEN)
+	int started;
+
+	tl_asked_channels = true;
+	m_channel_requests++;
+	ulock.unlock ();
+	started = request_callback_channels (thread_p, count - free_count);
+	ulock.lock ();
+	if (started > 0)
 	  {
-	    open++;
+	    /* they connect and send their requests (serve_callback_channel ()) */
+	    const auto deadline = std::chrono::steady_clock::now () + std::chrono::milliseconds (CHANNEL_START_WAIT_MSECS);
+	    const int wanted = std::min (count, free_count + started);
+
+	    m_cond_channel.wait_until (ulock, deadline, [this, wanted] ()
+	    {
+	      return count_free_channels () >= wanted;
+	    });
 	  }
+	free_count = count_free_channels ();
       }
-    count = std::min (count, open - m_channels_reserved);
+
+    count = std::min (count, free_count);
     if (count < min_count)
       {
 	return 0;
       }
     m_channels_reserved += count;
     return count;
+  }
+
+  /* the open channels no scan has set aside; under m_mutex_channel */
+  int
+  session::count_free_channels ()
+  {
+    int open = 0;
+
+    for (callback_channel *channel : m_channels)
+      {
+	if (channel->conn->status == CONN_OPEN && !channel->sent_back)
+	  {
+	    open++;
+	  }
+      }
+    return open - m_channels_reserved;
+  }
+
+  /*
+   * session::request_callback_channels () - ask the client of the request thread_p runs to start helper connections
+   *   return: how many it started; they are yet to come
+   *   count (in): how many are asked for
+   *
+   * Note: the client that can have helper connections started (a CAS, from its broker) joins them to the session;
+   *   each sends its request as one on_request. Any other client starts none.
+   */
+  int
+  session::request_callback_channels (cubthread::entry *thread_p, int count)
+  {
+    cubmethod::header header (m_id, METHOD_REQUEST_CALLBACK);
+    int started = 0;
+    auto get_started = [&started] (const cubmem::block & b)
+    {
+      packing_unpacker unpacker (b.ptr, (size_t) b.dim);
+      int res_code;
+
+      unpacker.unpack_int (res_code);
+      if (res_code == METHOD_RESPONSE_SUCCESS)
+	{
+	  unpacker.unpack_int (started);
+	}
+      return NO_ERROR;
+    };
+
+    if (xs_callback_send_and_receive (thread_p, get_started, header, METHOD_CALLBACK_START_HELPERS, count) != NO_ERROR)
+      {
+	/* the scan runs serially; what broke the callback (an interrupt, the client gone) stops the query */
+	return 0;
+      }
+    return started;
+  }
+
+  /*
+   * session::end_channel_request () - a request that asked the client for channels ends: when no such request is
+   *   left, the channels the client started go back to it
+   */
+  void
+  session::end_channel_request ()
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_channel);
+
+    assert (m_channel_requests > 0);
+    if (--m_channel_requests == 0)
+      {
+	for (callback_channel *channel : m_channels)
+	  {
+	    if (channel->on_request)
+	      {
+		channel->sent_back = true;
+	      }
+	  }
+	m_cond_channel.notify_all ();
+      }
   }
 
   void
@@ -544,6 +647,27 @@ namespace cubpl
     m_cond_channel.notify_all ();
   }
 #endif /* SERVER_MODE */
+
+  /*
+   * end_channel_request () - the request thread_p ran ends: the helper connections it asked its client for, if it
+   *   did, go back
+   */
+  void
+  end_channel_request (cubthread::entry *thread_p)
+  {
+#if defined (SERVER_MODE)
+    if (tl_asked_channels)
+      {
+	session *sess = get_session ();
+
+	tl_asked_channels = false;
+	if (sess != nullptr)
+	  {
+	    sess->end_channel_request ();
+	  }
+      }
+#endif
+  }
 
   /* thread_p serves a PL call: the outermost call of its chain (the first of its connection in m_exec_stack) is
    * another thread's, which waits for the reply */
