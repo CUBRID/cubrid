@@ -41333,12 +41333,14 @@ qexec_clear_topn_tuple (THREAD_ENTRY * thread_p, TOPN_TUPLE * tuple, int count)
 
 /*
  * qexec_row_number_bound_is_pure () - CBRD-28635: whether the value a row number is compared with is a literal, a host
- *				       variable, or the sum LIMIT m, n builds over them
+ *				       variable, or an expression of them that adds, subtracts, multiplies, divides,
+ *				       negates or casts
  *   return: true when the value is the same for every row and reading it has no side effect
  *   regu(in): the value
  *
  * Note: The sum of LIMIT m, n is an addition of two of them, each cast to DOUBLE when it is a string. A cast keeps
- *       its operand in the right operand only.
+ *       its operand in the right operand only. An expression that raises an error is not used as a bound, and the rows
+ *       raise it as without a bound.
  */
 static bool
 qexec_row_number_bound_is_pure (const REGU_VARIABLE * regu)
@@ -41355,7 +41357,8 @@ qexec_row_number_bound_is_pure (const REGU_VARIABLE * regu)
     }
 
   arith = regu->value.arithptr;
-  return (arith->opcode == T_ADD || arith->opcode == T_CAST) && arith->pred == NULL && arith->thirdptr == NULL
+  return (arith->opcode == T_ADD || arith->opcode == T_SUB || arith->opcode == T_MUL || arith->opcode == T_DIV
+	  || arith->opcode == T_UNMINUS || arith->opcode == T_CAST) && arith->pred == NULL && arith->thirdptr == NULL
     && (arith->leftptr == NULL || qexec_row_number_bound_is_pure (arith->leftptr))
     && (arith->rightptr == NULL || qexec_row_number_bound_is_pure (arith->rightptr));
 }
@@ -41474,8 +41477,9 @@ qexec_get_row_number_bounds (THREAD_ENTRY * thread_p, PRED_EXPR * pred, const DB
  *   counter(in)      : the row number the predicate reads
  *   vd(in)	      : value descriptor
  *   lower_bound(out) : the row number, DB_BIGINT_MIN when the predicate gives none or has a leaf that is not a
- *			comparison of the row number with a number or NULL (a literal or a host variable, or the sum of
- *			LIMIT m, n over them)
+ *			comparison of the row number with a number or NULL (a literal, a host variable, or an
+ *			expression of them that adds, subtracts, multiplies, divides or negates, such as the sum
+ *			of LIMIT m, n)
  *
  * Note: The rows up to the bound need no evaluation, and no row before them is true, so they leave the scan flags
  *       as they are. They also skip the other leaves, which is not seen only when none of them raises an error or
