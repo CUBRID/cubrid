@@ -555,6 +555,14 @@ namespace
 	    // the tool leaves: the session's login ends, it leaves the registry; a direct session's end goes to no broker
 	    const int c = changed (i, "sessState");
 	    (void) shutdown (m_tool[c], SHUT_RDWR);
+	    if (m_freed)
+	      {
+		// the stop freed the manager (a session registered after it drained, planted): registry_session_finished
+		// finds no manager and returns, and the session closes its descriptor
+		const bool ok = session_to (c, "drv.sess.closed", "end with no manager", why);
+		m_closed.insert (m_fd_of_conn[c]);
+		return ok;
+	      }
 	    if (!session_to (c, "adopt.finish.erased", "leave the registry", why))
 	      {
 		return false;
