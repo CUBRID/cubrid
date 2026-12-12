@@ -23,7 +23,6 @@
 #ident "$Id$"
 
 #include "server_support.h"
-#include "fault_injection.h"
 
 #include "config.h"
 #include "load_worker_manager.hpp"
