@@ -5973,16 +5973,19 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
   /* address space reserved once for every context block: it costs no memory until a block is written, so it is sized
-   * for the most the contexts may ever hold at once */
+   * for the most the contexts may ever hold at once.  0: from the conf -- the physical memory (or the cgroup's limit
+   * when lower) less data_buffer_size and log_buffer_size, or twice memctx_server_work_mem_limit when that is set and
+   * larger, between 1 GB and 1 TB (memctx_reserve_compute ()).  A request a full range cannot take goes to the private
+   * heap as before. */
   {PRM_ID_MEMCTX_RESERVE_SIZE,
    PRM_NAME_MEMCTX_RESERVE_SIZE,
    (PRM_FOR_SERVER | PRM_HIDDEN | PRM_SIZE_UNIT),
    PRM_BIGINT,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.bi = 64ULL * 1024 * 1024 * 1024 /* 64 GB */ }},
-   {false, {.bi = 64ULL * 1024 * 1024 * 1024 /* 64 GB */ }},
+   {false, {.bi = 0}},
+   {false, {.bi = 0}},
    {false, {.bi = 4ULL * 1024 * 1024 * 1024 * 1024 /* 4 TB */ }},
-   {false, {.bi = 64ULL * 1024 * 1024 /* 64 MB */ }},
+   {false, {.bi = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -6031,8 +6034,9 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
   /* the server's work memory limit L: past half of it, the operators that start get smaller grants (down to 1/16 of
-   * their parameter, their floor at L) and spill earlier.  0: automatic, half of the memory besides the page buffer
-   * (the physical memory, or the cgroup's limit when lower), 1 GB at least -- an unloaded server never reaches it. */
+   * their parameter, their floor at L) and spill earlier.  0: automatic, half of the memory besides the data and log
+   * buffers (the physical memory, or the cgroup's limit when lower), 1 GB at least -- an unloaded server never
+   * reaches it. */
   {PRM_ID_MEMCTX_SERVER_WORK_MEM_LIMIT,
    PRM_NAME_MEMCTX_SERVER_WORK_MEM_LIMIT,
    (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_SIZE_UNIT),

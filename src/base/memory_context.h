@@ -358,6 +358,10 @@ extern void memctx_budget_begin (MEMCTX_THREAD * ts, MEMCTX_BUDGET * budget, uin
 extern void memctx_budget_end (MEMCTX_THREAD * ts, MEMCTX_BUDGET * budget);
 extern uint64_t memctx_server_work_mem (void);
 extern uint64_t memctx_server_work_mem_limit (void);
+/* the conf's numbers for the automatic L and reservation (pure; memory_context.c) */
+extern uint64_t memctx_memory_base (uint64_t phys, uint64_t cgroup, uint64_t data_buffer, uint64_t log_buffer);
+extern uint64_t memctx_work_mem_limit_compute (uint64_t base);
+extern uint64_t memctx_reserve_compute (uint64_t base, uint64_t explicit_limit, uint64_t explicit_reserve);
 
 /* whether a request is too large for a context (memctx_bypass_size): memctx_alloc () refuses it (a debug build counts
  * it, memctx_debug_bypass_count ()), and the caller takes the existing heap -- db_private_alloc () falls through to it

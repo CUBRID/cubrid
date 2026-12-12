@@ -208,7 +208,7 @@ static void memctx_delete_tree (MEMCTX * ctx);
 static void memctx_chunk_release (MEMCTX * ctx, MEMCTX_BLOCK * blk, void *ptr);
 static void memctx_thread_return_cache (MEMCTX_THREAD * ts);
 static void memctx_reserve (MEMCTX_THREAD * ts, int64_t delta);
-static UINT64 memctx_auto_work_mem_limit (void);
+static UINT64 memctx_memory_base_now (void);
 #if !defined (NDEBUG)
 static bool memctx_check_ctx (const MEMCTX * ctx, const char *op);
 #endif /* !NDEBUG */
@@ -318,7 +318,11 @@ static void
 memctx_read_config (MEMCTX_CONFIG * config)
 {
   config->enable = prm_get_bool_value (PRM_ID_MEMCTX_ENABLE);
-  config->reserve_size = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_RESERVE_SIZE);
+  /* 0: from the conf (memctx_reserve_compute ()), as the automatic work memory limit is */
+  config->reserve_size =
+    (size_t) memctx_reserve_compute (memctx_memory_base_now (),
+				     (UINT64) prm_get_bigint_value (PRM_ID_MEMCTX_SERVER_WORK_MEM_LIMIT),
+				     (UINT64) prm_get_bigint_value (PRM_ID_MEMCTX_RESERVE_SIZE));
   config->thread_cache_size = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_THREAD_CACHE_SIZE);
   config->bypass_size = (size_t) prm_get_bigint_value (PRM_ID_MEMCTX_BYPASS_SIZE);
   config->request_context = prm_get_bool_value (PRM_ID_MEMCTX_REQUEST_CONTEXT);
@@ -433,7 +437,12 @@ memctx_ensure_backend (void)
       return state;
     }
   memctx_read_config (&config);
-  (void) memctx_initialize_backend (&config);
+  if (memctx_initialize_backend (&config) == NO_ERROR)
+    {
+      /* once at the start, as a rule (two threads starting together may both say it) */
+      er_log_debug (ARG_FILE_LINE, "memory context: %zu bytes of address space reserved (memctx_reserve_size: %zu)",
+		    MEMCTX_SLOT_BYTES (memctx_Backend.nslots), config.reserve_size);
+    }
   return memctx_Backend.state;
 }
 
@@ -2617,16 +2626,91 @@ memctx_server_work_mem (void)
   return (s > 0) ? (uint64_t) s : 0;
 }
 
+/* ---------------------------------------------------------------------------------------- */
+/* the memory the configuration leaves to the server besides its buffers: the base of the automatic work memory limit
+ * L and of the automatic reservation, both from the same conf numbers */
+
+#define MEMCTX_GB ((UINT64) 1024 * 1024 * 1024)
+#define MEMCTX_RESERVE_AUTO_MIN MEMCTX_GB
+#define MEMCTX_RESERVE_AUTO_MAX ((UINT64) 1024 * MEMCTX_GB)
+
 /*
- * memctx_auto_work_mem_limit () - L when memctx_server_work_mem_limit is 0: half of what the server may use besides
- *				   its page buffer (the physical memory, or the cgroup's limit when lower), 1 GB at
- *				   least
+ * memctx_memory_base () - the memory the server may use besides its buffers
+ *   return: min (phys, cgroup) - data_buffer - log_buffer, 0 when the buffers take it all or nothing is known
+ *   phys(in): the physical memory, 0 if unknown
+ *   cgroup(in): the cgroup's memory limit, 0 if none (or unknown)
+ *   data_buffer(in), log_buffer(in): data_buffer_size, log_buffer_size in bytes
+ *
+ * Pure: the unit tests check it as it is.
  */
-static UINT64
-memctx_auto_work_mem_limit (void)
+uint64_t
+memctx_memory_base (uint64_t phys, uint64_t cgroup, uint64_t data_buffer, uint64_t log_buffer)
 {
-  const UINT64 min_limit = (UINT64) 1024 * 1024 * 1024;
-  UINT64 mem = 0, buffer;
+  UINT64 mem = phys;
+
+  if (cgroup > 0 && (mem == 0 || cgroup < mem))
+    {
+      mem = cgroup;
+    }
+  if (mem <= data_buffer)
+    {
+      return 0;
+    }
+  mem -= data_buffer;
+  return (mem > log_buffer) ? mem - log_buffer : 0;
+}
+
+/*
+ * memctx_work_mem_limit_compute () - the automatic L (memctx_server_work_mem_limit 0): half of the base, 1 GB at least
+ */
+uint64_t
+memctx_work_mem_limit_compute (uint64_t base)
+{
+  return MAX (base / 2, MEMCTX_GB);
+}
+
+/*
+ * memctx_reserve_compute () - the address range to reserve (memctx_reserve_size)
+ *   return: explicit_reserve when set; else the base, or twice an explicit L when larger (the contexts may hold up to
+ *	     L before the grants shrink, and up to twice that before they stop), 1 GB at least and 1 TB at most, rounded
+ *	     up to whole commit steps (4 MiB)
+ *   base(in): memctx_memory_base ()
+ *   explicit_limit(in): memctx_server_work_mem_limit when set, else 0
+ *   explicit_reserve(in): memctx_reserve_size when set, else 0
+ *
+ * Pure: the unit tests check it as it is.  The range costs address space only: what it holds is what contexts write.
+ */
+uint64_t
+memctx_reserve_compute (uint64_t base, uint64_t explicit_limit, uint64_t explicit_reserve)
+{
+  const UINT64 step = (UINT64) MEMCTX_SLOT_SIZE * MEMCTX_COMMIT_SLOTS;
+  UINT64 reserve;
+
+  if (explicit_reserve > 0)
+    {
+      return explicit_reserve;
+    }
+  reserve = base;
+  if (explicit_limit > 0 && explicit_limit <= MEMCTX_RESERVE_AUTO_MAX && 2 * explicit_limit > reserve)
+    {
+      reserve = 2 * explicit_limit;
+    }
+  else if (explicit_limit > MEMCTX_RESERVE_AUTO_MAX)
+    {
+      reserve = MEMCTX_RESERVE_AUTO_MAX;
+    }
+  reserve = MAX (reserve, MEMCTX_RESERVE_AUTO_MIN);
+  reserve = MIN (reserve, MEMCTX_RESERVE_AUTO_MAX);
+  return ((reserve + step - 1) / step) * step;
+}
+
+/* memctx_memory_base () of this process: the physical memory and the cgroup's limit as the system tells them, the
+ * buffers as the server's parameters size them */
+static UINT64
+memctx_memory_base_now (void)
+{
+  UINT64 phys = 0, cgroup = 0;
+  UINT64 data_buffer, log_buffer;
 
 #if !defined (WINDOWS)
   {
@@ -2636,7 +2720,7 @@ memctx_auto_work_mem_limit (void)
 
     if (pages > 0 && page_size > 0)
       {
-	mem = (UINT64) pages *(UINT64) page_size;
+	phys = (UINT64) pages *(UINT64) page_size;
       }
     for (i = 0; i < sizeof (cgroup_files) / sizeof (cgroup_files[0]); i++)
       {
@@ -2648,21 +2732,18 @@ memctx_auto_work_mem_limit (void)
 	    continue;
 	  }
 	/* "max" (v2) reads no number; an unlimited v1 group reads a huge one, which the physical memory caps */
-	if (fscanf (fp, "%llu", &v) == 1 && v > 0 && (mem == 0 || (UINT64) v < mem))
+	if (fscanf (fp, "%llu", &v) == 1 && v > 0)
 	  {
-	    mem = (UINT64) v;
+	    cgroup = (UINT64) v;
 	  }
 	fclose (fp);
 	break;
       }
   }
 #endif /* !WINDOWS */
-  if (mem == 0)
-    {
-      return min_limit;
-    }
-  buffer = (UINT64) prm_get_integer_value (PRM_ID_PB_NBUFFERS) * (UINT64) IO_PAGESIZE;
-  return MAX ((mem > buffer) ? (mem - buffer) / 2 : 0, min_limit);
+  data_buffer = (UINT64) prm_get_integer_value (PRM_ID_PB_NBUFFERS) * (UINT64) IO_PAGESIZE;
+  log_buffer = (UINT64) prm_get_integer_value (PRM_ID_LOG_NBUFFERS) * (UINT64) LOG_PAGESIZE;
+  return memctx_memory_base (phys, cgroup, data_buffer, log_buffer);
 }
 
 /*
@@ -2680,7 +2761,7 @@ memctx_server_work_mem_limit (void)
     }
   if (memctx_Server_limit_auto == 0)
     {
-      memctx_Server_limit_auto = memctx_auto_work_mem_limit ();
+      memctx_Server_limit_auto = memctx_work_mem_limit_compute (memctx_memory_base_now ());
     }
   return memctx_Server_limit_auto;
 }
