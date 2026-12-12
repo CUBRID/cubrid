@@ -26,6 +26,7 @@
 #include "method_struct_query.hpp"
 #include "object_representation.h"
 #include "pinnable_buffer.hpp"
+#include "pl_signature.hpp"
 #include "thread_compat.hpp"
 #include "thread_manager.hpp"
 
@@ -628,6 +629,32 @@ namespace test_packing
     }
 
     static int
+    case_pl_arg_count_huge ()
+    {
+      /* a PL argument list whose count is 2^20 with no mode or type behind it */
+      alignas (8) char raw[16] = {0};
+      cubpacking::packer pk (raw, sizeof (raw));
+      pk.pack_int (1 << 20);
+      cubpacking::unpacker up (raw, pk.get_curr_ptr () - raw);
+      cubpl::pl_arg arg;
+      arg.unpack (up);
+      return up.has_error () && arg.arg_size == 0 ? 0 : 1;
+    }
+
+    static int
+    case_pl_signature_array_count_negative ()
+    {
+      /* a PL signature array whose count is -1: an error, not an empty array */
+      alignas (8) char raw[16] = {0};
+      cubpacking::packer pk (raw, sizeof (raw));
+      pk.pack_int (-1);
+      cubpacking::unpacker up (raw, pk.get_curr_ptr () - raw);
+      cubpl::pl_signature_array sig_array;
+      sig_array.unpack (up);
+      return up.has_error () && sig_array.num_sigs == 0 ? 0 : 1;
+    }
+
+    static int
     case_vector_count_huge ()
     {
       /* a vector count of 2^40 with no elements behind it */
@@ -747,6 +774,9 @@ namespace test_packing
     failed += malformed::run_case ("vector_count_negative", malformed::case_vector_count_negative);
     failed += malformed::run_case ("struct_count_negative", malformed::case_struct_count_negative);
     failed += malformed::run_case ("execute_info_count_negative", malformed::case_execute_info_count_negative);
+    failed += malformed::run_case ("pl_arg_count_huge", malformed::case_pl_arg_count_huge);
+    failed += malformed::run_case ("pl_signature_array_count_negative",
+				   malformed::case_pl_signature_array_count_negative);
     failed += malformed::run_case ("buffer_length_negative", malformed::case_buffer_length_negative);
     failed += malformed::run_case ("c_string_longer_than_buffer", malformed::case_c_string_longer_than_buffer);
     return failed == 0 ? NO_ERROR : ER_FAILED;
