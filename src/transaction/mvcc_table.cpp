@@ -209,6 +209,48 @@ mvcctable::alloc_transaction_lowest_active ()
     }
 }
 
+// the smallest room for long transactions among the arrays reserve_long_transactions () grows; 0 before initialize ()
+size_t
+mvcctable::get_long_tran_capacity () const
+{
+  size_t capacity = m_current_trans_status.m_active_mvccs.get_long_tran_capacity ();
+
+  if (m_trans_status_history != NULL)
+    {
+      for (size_t idx = 0; idx < HISTORY_MAX_SIZE; idx++)
+	{
+	  capacity = std::min (capacity, m_trans_status_history[idx].m_active_mvccs.get_long_tran_capacity ());
+	}
+    }
+  return capacity;
+}
+
+int
+mvcctable::reserve_long_transactions (size_t count)
+{
+  int error_code;
+
+  // the long transaction arrays are sized from the transaction table; each transaction can hold one entry.
+  // A failure leaves some arrays larger than others, which is harmless.
+  error_code = m_current_trans_status.m_active_mvccs.reserve_long_transactions (count);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+  if (m_trans_status_history != NULL)
+    {
+      for (size_t idx = 0; idx < HISTORY_MAX_SIZE; idx++)
+	{
+	  error_code = m_trans_status_history[idx].m_active_mvccs.reserve_long_transactions (count);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	}
+    }
+  return NO_ERROR;
+}
+
 void
 mvcctable::finalize ()
 {
