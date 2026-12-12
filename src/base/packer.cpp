@@ -554,6 +554,7 @@ namespace cubpacking
 	set_error ();
 	pr_clear_value (&value);
 	db_make_null (&value);
+	m_ptr = m_end_ptr;
       }
   }
 
@@ -1115,6 +1116,7 @@ namespace cubpacking
       {
 	/* the caller reads buf right away: give it zeroed bytes to read, not an uninitialized buffer */
 	static const char zeros[OR_BIGINT_SIZE] = { 0 };
+	assert (size <= sizeof (zeros));
 	or_init (&buf, const_cast <char *> (zeros), 0);
 	return;
       }

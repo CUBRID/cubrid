@@ -652,6 +652,8 @@ namespace cubmethod
 	DB_VALUE elem;
 	for (int i = 0; i < ncol && !deserializator.has_error (); i++)
 	  {
+	    /* some branches return without setting the value (e.g. a date string that does not convert) */
+	    db_make_null (&elem);
 	    unpack_value_interanl (deserializator, &elem);
 	    if (set_add_element (set, &elem) != NO_ERROR)
 	      {
