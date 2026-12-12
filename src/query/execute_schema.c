@@ -11943,6 +11943,8 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 		}
 	      else if (!prm_get_bool_value (PRM_ID_ALTER_TABLE_CHANGE_TYPE_STRICT))
 		{
+		  /* Three names, the fixed text with the NO_SUPPLEMENTAL_LOG hint (61) and the longest hard
+		   * default (37) fit in the extra name and 64 */
 		  char query[SM_MAX_IDENTIFIER_LENGTH * 4 + 64] = { 0 };
 		  const char *class_name = NULL;
 		  const char *hard_default =
