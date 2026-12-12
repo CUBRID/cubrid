@@ -244,6 +244,8 @@ static void serial_clear_value (SERIAL_CACHE_ENTRY * entry);
 static int serial_load_attribute_info_of_db_serial (THREAD_ENTRY * thread_p);
 // *INDENT-OFF*
 static int serial_get_attrid (THREAD_ENTRY * thread_p, int attr_index, ATTR_ID &attrid);
+static int serial_read_latched_row (THREAD_ENTRY * thread_p, HEAP_GET_CONTEXT * context, const OID * serial_oidp,
+				    RECDES * recdesc, HEAP_CACHE_ATTRINFO * attr_info);
 // *INDENT-ON*
 
 /*
@@ -1140,7 +1142,8 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
   oid_get_serial_oid (&serial_class_oid);
 
   /* before any page of the row is latched: a class representation cache miss fixes the root class page in order,
-   * which can unfix the latched pages of the row and let the row move under the read record (CBRD-28272) */
+   * which can unfix the latched pages of the row and let the row move under the read record (CBRD-28272). A row
+   * stored under an older representation still gets that one while latched; serial_read_latched_row () checks it. */
   ret = heap_attrinfo_start (thread_p, oid_Serial_class_oid, -1, NULL, &attr_info);
   if (ret != NO_ERROR)
     {
@@ -1171,7 +1174,7 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
     }
 
   /* retrieve attribute */
-  ret = heap_attrinfo_read_dbvalues (thread_p, &entry->oid, &recdesc, attr_info_p);
+  ret = serial_read_latched_row (thread_p, &context, &entry->oid, &recdesc, attr_info_p);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
@@ -1266,10 +1269,7 @@ exit_on_error:
 
   pr_clear_value (&key_val);
 
-  if (attr_info_p != NULL)
-    {
-      heap_attrinfo_end (thread_p, attr_info_p);
-    }
+  heap_attrinfo_end (thread_p, attr_info_p);
 
   heap_clean_get_context (thread_p, &context);
   heap_scancache_end (thread_p, &scan_cache);
@@ -1436,7 +1436,7 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
     }
 
   /* retrieve attribute */
-  ret = heap_attrinfo_read_dbvalues (thread_p, serial_oidp, &recdesc, attr_info_p);
+  ret = serial_read_latched_row (thread_p, &context, serial_oidp, &recdesc, attr_info_p);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
@@ -1663,10 +1663,7 @@ exit_on_error:
 
   pr_clear_value (&key_val);
 
-  if (attr_info_p != NULL)
-    {
-      heap_attrinfo_end (thread_p, attr_info_p);
-    }
+  heap_attrinfo_end (thread_p, attr_info_p);
 
   heap_clean_get_context (thread_p, &context);
   heap_scancache_end (thread_p, &scan_cache);
@@ -3139,6 +3136,37 @@ serial_finalize_cache_pool (void)
 
   serial_Num_attrs = -1;
   OID_SET_NULL (&db_serial_class_oid);
+}
+
+/*
+ * serial_read_latched_row () - read the attribute values of a _db_serial row whose pages the context keeps latched
+ *   return: NO_ERROR, or ER_status
+ *   context(in/out): context of a successful heap_get_last_version ()
+ *   serial_oidp(in): the row
+ *   recdesc(in)    : the record peeked through the context
+ *   attr_info(in/out): started on the last representation of _db_serial
+ *
+ * A row stored under an older representation makes the read get that one; a cache miss there fixes the root class
+ * page in order, which can unfix and refix the pages of the row, so the peeked record may have moved (CBRD-28272).
+ * The values read then are not trusted.
+ */
+static int
+serial_read_latched_row (THREAD_ENTRY * thread_p, HEAP_GET_CONTEXT * context, const OID * serial_oidp,
+			 RECDES * recdesc, HEAP_CACHE_ATTRINFO * attr_info)
+{
+  int ret;
+
+  context->home_page_watcher.page_was_unfixed = false;
+  context->fwd_page_watcher.page_was_unfixed = false;
+
+  ret = heap_attrinfo_read_dbvalues (thread_p, serial_oidp, recdesc, attr_info);
+  if (ret == NO_ERROR && (context->home_page_watcher.page_was_unfixed || context->fwd_page_watcher.page_was_unfixed))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_FETCH_SERIAL, 0);
+      ret = ER_QPROC_CANNOT_FETCH_SERIAL;
+    }
+
+  return ret;
 }
 
 /*
