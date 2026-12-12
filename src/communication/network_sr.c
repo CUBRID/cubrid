@@ -906,6 +906,10 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
   int lost_tran_index;
   CSS_CONN_ENTRY *conn;
 
+  /* the request's bracket: its private memory comes from the thread's request context, reset at the end label below
+   * where the private heap was cleared (db_clear_private_heap ()) -- every exit goes through it */
+  memctx_request_begin (thread_p);
+
   conn = thread_p->conn_entry;
   assert (conn != NULL);
 
@@ -1047,7 +1051,8 @@ end:
       thread_p->release_packet (buffer);
     }
 
-  /* clear memory to be used at request handling */
+  /* clear memory to be used at request handling: the request context, and the private heap if it served the request
+   * (after pop_resource_tracks () above, so that a debug build's leak check sees the request's memory first) */
   db_clear_private_heap (thread_p, 0);
 
   return (status);

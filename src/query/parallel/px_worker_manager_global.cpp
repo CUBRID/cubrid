@@ -25,6 +25,8 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include "px_worker_manager_global.hpp"
+#include "memory_alloc.h"
+#include "memory_context.h"
 #include "system_parameter.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -32,6 +34,43 @@
 
 namespace parallel_query
 {
+#if defined (SERVER_MODE)
+  /*
+   * worker_entry_manager - the entry manager of the parallel-query pool: each task is a request bracket of its own
+   *
+   * A task's private memory comes from the worker's request context (memctx_request_begin ()), and goes when the task
+   * is over (the pool calls on_recycle () after the task's execute () and retire ()), with the private heap if it
+   * served the task -- as a request worker's goes at the end of each request.  Before, a worker's private heap was
+   * never cleared: what a task left there stayed for the thread's life.  What a task hands to the leader or to
+   * another task is malloc'd or made in a global heap window (private heap id 0), never the worker's private memory
+   * (the audit of the pool's tasks: px_scan, the aptr jobs, the hash join's, the parallel GROUP BY's, sort, index
+   * load, merge join), so nothing reads it after the task.  The pool's thread entries are its own while it runs; the
+   * request pool's (the default entry manager) are not affected.
+   */
+  class worker_entry_manager : public cubthread::entry_manager
+  {
+    protected:
+      void on_create (cubthread::entry &context) override
+      {
+	memctx_request_begin (&context);
+      }
+
+      void on_recycle (cubthread::entry &context) override
+      {
+	/* the task just run: its bracket ends, the next task's opens */
+	db_clear_private_heap (&context, 0);
+	memctx_request_begin (&context);
+      }
+
+      void on_retire (cubthread::entry &context) override
+      {
+	db_clear_private_heap (&context, 0);
+      }
+  };
+
+  static worker_entry_manager worker_Entry_manager;
+#endif /* SERVER_MODE */
+
   worker_manager_global::worker_manager_global()
     : m_worker_pool (nullptr),
       m_init_flag (),
@@ -66,7 +105,11 @@ namespace parallel_query
 
       assert (m_worker_pool == nullptr);
 
+#if defined (SERVER_MODE)
+      m_worker_pool = thread_create_worker_pool (pool_size, 1, "parallel-query", worker_Entry_manager);
+#else /* SA_MODE: no pool threads */
       m_worker_pool = thread_create_worker_pool (pool_size, 1, "parallel-query", thread_get_entry_manager ());
+#endif /* SA_MODE */
       if (m_worker_pool == nullptr)
 	{
 	  return;

@@ -151,6 +151,13 @@ enter_server_no_thread_entry (void)
       assert (db_on_server == 1);
       private_heap_id = db_create_private_heap ();
     }
+  if (db_on_server == 1)
+    {
+      /* a request's bracket opens (memctx_request_begin ()); it is counted, not tied to db_on_server: a method call
+       * (query_method.cpp, EXIT_SERVER_IN_METHOD_CALL) sets db_on_server to 0 in the middle of a request, and the server
+       * calls its code makes come here as a nested bracket that must not reset the outer request's memory */
+      memctx_request_begin (NULL);
+    }
 }
 
 //
@@ -171,8 +178,10 @@ enter_server ()
 static void
 exit_server_no_thread_entry (void)
 {
-  if ((db_on_server - 1) == 0 && private_heap_id != 0)
+  if ((db_on_server - 1) == 0)
     {
+      /* the bracket enter_server_no_thread_entry () opened ends (the outermost resets the request context) and the
+       * private heap, if any, is cleared as before -- even with no private heap, the bracket's depth must come down */
       db_clear_private_heap (NULL, private_heap_id);
     }
   er_restore_last_error ();

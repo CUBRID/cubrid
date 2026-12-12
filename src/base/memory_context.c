@@ -1974,7 +1974,9 @@ memctx_realloc (MEMCTX * ctx, void *ptr, size_t size)
  *
  * Only the outermost begin does anything: a nested one (SA's method call entering the server again) only counts.  With
  * memctx_request_context=no, contexts off, or no block for the request context, the bracket leaves base NULL and
- * everything takes the private heap as before.  Once per request: cold.
+ * everything takes the private heap as before.  A bracket does not reserve the range: the first context of an
+ * execution does (memctx_ensure_backend ()), after the server read its parameters -- SA enters the server to boot it
+ * before it reads them -- so the brackets before it take the private heap.  Once per request: cold.
  */
 void
 memctx_request_begin (THREAD_ENTRY * thread_p)
@@ -1986,7 +1988,7 @@ memctx_request_begin (THREAD_ENTRY * thread_p)
       return;
     }
   assert (ts->base == NULL);
-  if (memctx_ensure_backend () <= 0 || !memctx_Request_enabled)
+  if (memctx_Backend.state <= 0 || !memctx_Request_enabled)
     {
       return;
     }

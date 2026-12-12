@@ -311,13 +311,23 @@ db_create_private_heap (void)
 }
 
 /*
- * db_clear_private_heap () - clear a thread specific heap
+ * db_clear_private_heap () - the end of a request: clear a thread specific heap
  *   return:
  *   heap_id(in): memory heap identifier to clear
+ *
+ * The request's bracket closes first (memctx_request_end ()): the outermost end resets the request context, which
+ * served the request's memory, and the private heap is cleared only if it served something since it was last cleared
+ * (above memctx_bypass_size, a context out of blocks, memory_context off, or an allocation outside any bracket).  A
+ * nested end -- SA's method call, whose enter made a private heap of its own -- clears that heap as before.
  */
 void
 db_clear_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id)
 {
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  MEMCTX_THREAD *ts = memctx_get_thread_state (thread_p);
+  const bool closed = memctx_request_end (thread_p);
+#endif /* SERVER_MODE || SA_MODE */
+
   if (heap_id == 0)
     {
 #if defined (SERVER_MODE)
@@ -329,6 +339,16 @@ db_clear_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id)
 
   if (heap_id)
     {
+#if defined (SERVER_MODE) || defined (SA_MODE)
+      if (closed)
+	{
+	  if (!ts->lea_dirty)
+	    {
+	      return;
+	    }
+	  ts->lea_dirty = false;
+	}
+#endif /* SERVER_MODE || SA_MODE */
       hl_clear_lea_heap (heap_id);
     }
 }
