@@ -614,3 +614,32 @@ foreach(remote_test IN LISTS remote_tests)
       RESOURCE_LOCK REMOTE_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# CBRD-27430-status (docs/tla/CBRD-27430-status in the tooling repository), StatusRows: the row a session publishes,
+# the server's scan of the rows and the broker's paged listing of 'cubrid broker status'. The server is booted
+# in-process (SERVER_MODE) on a database of the test's own; the broker's side runs in this binary too.
+add_executable(test_status_rows_paths test_status_rows_paths.cpp ${TLA_PATHS_BROKER_SOURCES})
+target_link_libraries(test_status_rows_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_status_rows_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_status_rows_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_status_rows_paths CBRD-27430-status)
+
+add_test(NAME tla_status_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/stpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" stpdb)
+set_tests_properties(tla_status_setup_db PROPERTIES FIXTURES_SETUP STATUS_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-status")
+add_test(NAME tla_status_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/stpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" stpdb)
+set_tests_properties(tla_status_cleanup_db PROPERTIES FIXTURES_CLEANUP STATUS_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-status")
+get_property(status_tests DIRECTORY PROPERTY TESTS)
+foreach(status_test IN LISTS status_tests)
+  if(status_test MATCHES "^tla_StatusRows")
+    set_property(TEST ${status_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/stpdb" "STATUS_PATHS_DB=stpdb")
+    set_tests_properties(${status_test} PROPERTIES FIXTURES_REQUIRED STATUS_PATHS_DB RESOURCE_LOCK STATUS_PATHS_DB_BOOT)
+  endif()
+endforeach()

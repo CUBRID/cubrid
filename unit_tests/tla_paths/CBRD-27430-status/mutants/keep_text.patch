@@ -1,0 +1,12 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 01d3529e93..03b33e85e4 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -944,7 +944,6 @@ namespace cubconn
+ 	    }
+ 	  stats.status = SESSION_BUSY;
+ 	  stats.request_start = now;
+-	  snprintf (stats.sql, sizeof (stats.sql), "%s", name);
+ 	}
+       UNIT_TEST_STEP ("status.req");
+     }

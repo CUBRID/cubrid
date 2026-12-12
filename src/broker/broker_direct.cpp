@@ -773,7 +773,8 @@ namespace brd
       {
 	ch.reply_cv.wait (lock, replied);
       }
-    else if (!ch.reply_cv.wait_for (lock, std::chrono::seconds (timeout), replied))
+    else if (UNIT_TEST_CHOICE ("chan.reply.expired", &ch, false)
+	     || !ch.reply_cv.wait_for (lock, std::chrono::seconds (timeout), replied))
       {
 	/* a late reply must never satisfy a LATER request on this channel:
 	 * kill it — the next use redials (codex F5) */
@@ -1357,6 +1358,7 @@ namespace brd
 		body.after_token = row.row.token;
 		rows.push_back (row);
 	      }
+	    UNIT_TEST_STEP ("status.list.took");
 	  }
 	while (reply.more != 0 && reply.count > 0);
       }
@@ -2166,6 +2168,13 @@ bridge_brd_restart (void)
 			   old->job_queue, old->job_queue_size, old->job_queue_mutex, old->job_queue_cond);
   brd::bridge_restarting = false;
   return rc == 0;
+}
+
+/* cubrid broker status of a DIRECT_HANDOFF broker as its control thread does it: false when a server did not answer */
+bool
+bridge_brd_status (std::vector<adopt::broker_status_row> *rows)
+{
+  return brd::brd_Manager != NULL && brd::control_status (*brd::brd_Manager, *rows);
 }
 
 /* the broker ends a database's channel (channel_kill), as at a protocol violation */

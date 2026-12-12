@@ -926,6 +926,7 @@ namespace cubconn
 	  stats.tran_start = tran_start;
 	  current_session->stats_published = true;
 	}
+      UNIT_TEST_STEP ("status.pub");
     }
 
     void
@@ -945,6 +946,7 @@ namespace cubconn
 	  stats.request_start = now;
 	  snprintf (stats.sql, sizeof (stats.sql), "%s", name);
 	}
+      UNIT_TEST_STEP ("status.req");
     }
 
     void
@@ -955,7 +957,17 @@ namespace cubconn
 	  std::lock_guard<std::mutex> guard (current_session->control_mutex);
 	  snprintf (current_session->stats.sql, sizeof (current_session->stats.sql), "%s", msg);
 	}
+      UNIT_TEST_STEP ("status.sql");
     }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+    /* a path test's order of the status scan (a token's rank, smaller first), the row the scan copied last (its
+     * token and the copy; an empty row for a binding with no row) and the rows of a status page (0: the protocol's) */
+    static int (*bridge_scan_rank) (std::uint32_t token) = nullptr;
+    static std::uint32_t bridge_scan_copied_token = 0;
+    static session_stat_row bridge_scan_copied;
+    static std::size_t bridge_status_page = 0;
+#endif
 
     std::size_t
     registry_stats_snapshot (session_stat_row *rows, std::size_t max_rows)
@@ -968,18 +980,45 @@ namespace cubconn
 	  return 0;
 	}
       std::lock_guard<std::mutex> guard (m->registry_mutex);
+      UNIT_TEST_STEP ("status.scan.begun");
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      /* the order of the scan is the hash table's, which the model leaves open: a path test names it */
+      std::vector<std::pair<const std::uint32_t, session_entry> *> order;
+      for (auto &pair : m->registry)
+	{
+	  order.push_back (&pair);
+	}
+      if (bridge_scan_rank)
+	{
+	  std::stable_sort (order.begin (), order.end (), [] (const auto *a, const auto *b)
+	  {
+	    return bridge_scan_rank (a->first) < bridge_scan_rank (b->first);
+	  });
+	}
+      for (auto *entry : order)
+	{
+	  const auto &pair = *entry;
+#else
       for (const auto &pair : m->registry)
 	{
+#endif
 	  if (count >= max_rows)
 	    {
 	      break;
 	    }
 	  session_binding &binding = *pair.second.binding;
-	  std::lock_guard<std::mutex> control_guard (binding.control_mutex);
-	  if (binding.stats_published)
-	    {
-	      rows[count++] = binding.stats;
-	    }
+	  {
+	    std::lock_guard<std::mutex> control_guard (binding.control_mutex);
+	    if (binding.stats_published)
+	      {
+		rows[count++] = binding.stats;
+	      }
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+	    bridge_scan_copied_token = pair.first;
+	    bridge_scan_copied = binding.stats_published ? rows[count - 1] : session_stat_row ();
+#endif
+	  }
+	  UNIT_TEST_STEP ("status.scan.row");
 	}
       return count;
     }
@@ -1837,6 +1876,7 @@ namespace cubconn
       session_status_reply_body reply = { 0, 0, (std::int32_t) getpid () };
       std::size_t count, picked = 0;
 
+      UNIT_TEST_STEP ("status.scan.asked");
       buffer = (char *) malloc (sizeof (reply) + max_rows * sizeof (session_stat_row));
       if (buffer == NULL)
 	{
@@ -1844,6 +1884,7 @@ namespace cubconn
 	}
       rows = (session_stat_row *) (buffer + sizeof (reply));
       count = registry_stats_snapshot (rows, max_rows);
+      UNIT_TEST_STEP ("status.scan.done");
 
       /* the page: the SESSION_STATUS_PAGE smallest tokens above after_token, of this broker */
       for (std::size_t i = 0; i < count; i++)
@@ -1857,11 +1898,18 @@ namespace cubconn
       {
 	return a.token < b.token;
       });
-      reply.count = (std::uint32_t) std::min<std::size_t> (picked, SESSION_STATUS_PAGE);
-      reply.more = picked > SESSION_STATUS_PAGE ? 1 : 0;
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+      /* a path test's model pages by fewer rows than the protocol's page */
+      const std::size_t page = bridge_status_page != 0 ? bridge_status_page : SESSION_STATUS_PAGE;
+#else
+      const std::size_t page = SESSION_STATUS_PAGE;
+#endif
+      reply.count = (std::uint32_t) std::min<std::size_t> (picked, page);
+      reply.more = picked > page ? 1 : 0;
       std::memcpy (buffer, &reply, sizeof (reply));
       (void) send_message (ch, msg_op::SESSION_STATUS_REPLY, buffer, sizeof (reply) + reply.count * sizeof (session_stat_row));
       free (buffer);
+      UNIT_TEST_STEP ("status.reply.sent");
     }
 
     /* SESSION_LOG: broker_changer gave one session of the broker a SQL_LOG mode of its own.  The broker does not
@@ -2667,6 +2715,38 @@ channel_done:
 	    }
 	}
       return false;
+    }
+
+    /* a unit test names the order of the status scan by the rank of each token (nullptr: the hash table's order) and
+     * the rows of a status page (0: SESSION_STATUS_PAGE) */
+    void
+    bridge_adoption_status_scan (int (*rank) (std::uint32_t token), std::size_t page)
+    {
+      bridge_scan_rank = rank;
+      bridge_status_page = page;
+    }
+
+    /* the binding the status scan read last, and its row as copied (token 0 when the binding had no row); read by
+     * the test while the scanning thread is parked after it */
+    std::uint32_t
+    bridge_adoption_status_copied (session_stat_row *row)
+    {
+      *row = bridge_scan_copied;
+      return bridge_scan_copied_token;
+    }
+
+    /* the row the calling session thread has published (false: no session, or no row yet); a test runs it in the
+     * session's thread, so that no registry_mutex a parked scan holds is needed */
+    bool
+    bridge_adoption_current_row (session_stat_row *row)
+    {
+      if (current_session == nullptr)
+	{
+	  return false;
+	}
+      std::lock_guard<std::mutex> control_guard (current_session->control_mutex);
+      *row = current_session->stats;
+      return current_session->stats_published;
     }
 #endif /* CUBRID_UNIT_TEST_ENABLED */
   }				/* namespace adoption */

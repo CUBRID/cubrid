@@ -1,0 +1,15 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 01d3529e93..949f386058 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1894,10 +1894,6 @@ namespace cubconn
+ 	      rows[picked++] = rows[i];
+ 	    }
+ 	}
+-      std::sort (rows, rows + picked, [] (const session_stat_row &a, const session_stat_row &b)
+-      {
+-	return a.token < b.token;
+-      });
+ #if defined (CUBRID_UNIT_TEST_ENABLED)
+       /* a path test's model pages by fewer rows than the protocol's page */
+       const std::size_t page = bridge_status_page != 0 ? bridge_status_page : SESSION_STATUS_PAGE;

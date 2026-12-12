@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 01d3529e93..ccb360f381 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1889,7 +1889,7 @@ namespace cubconn
+       /* the page: the SESSION_STATUS_PAGE smallest tokens above after_token, of this broker */
+       for (std::size_t i = 0; i < count; i++)
+ 	{
+-	  if (rows[i].token > after_token && std::strncmp (rows[i].broker_name, ch.broker_name, BROKER_NAME_MAX) == 0)
++	  if (rows[i].token >= after_token && std::strncmp (rows[i].broker_name, ch.broker_name, BROKER_NAME_MAX) == 0)
+ 	    {
+ 	      rows[picked++] = rows[i];
+ 	    }
