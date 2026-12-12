@@ -138,13 +138,6 @@ namespace memoize
       }
       size_t hit;
       size_t miss;
-      /* the storage's budget, a grant of memoize_memory_limit (new_memoize_storage ()); reserved: its current size, in
-       * the server's work memory (memoize_put ()) -- released by clear_memoize_storage () */
-      MEMCTX_GRANT mem_grant;
-      /* a parallel scan's worker that ended with no storage merged its trace into this, the leader's
-       * (xasl_merge_stats ()): the trace shows no memoize for the node, as when the worker cleared the leader's
-       * storage -- the storage is its own thread's to clear, with the grant it holds */
-      bool trace_dropped;
       struct timeval m_elapsed_time;
     private:
       key *get_key();
@@ -191,16 +184,38 @@ namespace memoize
       /* a row with that value null went through get (): its key is stored with no row, or the storage was full */
       bool m_null_ended;
       TSC_TICKS m_start_tick;
-      /* the allocator's link: the storage's context, NULL when it has none -- a storage of a thread running no
-       * execution (a parallel worker's, which the main thread may clear), contexts off, or the context gone first:
-       * then its copies take the global heap as before -- and the callback that empties the storage when its
-       * context goes first (the delete of the execution context, its parent).  Bookkeeping of the allocator, not the
-       * cache's memory: get_current_size () leaves it out.  The last member, so that it adds its size exactly. */
+
+      /* The members from here on are the memory management's bookkeeping (CBRD-28848), not the cache's memory: they
+       * come last, after the cache's own members in their order of before, and get_current_size () leaves exactly
+       * their bytes out (struct bookkeeping: the same types in the same order), so that the size the trace shows is
+       * the one it showed before they existed. */
       struct memctx_link
       {
 	MEMCTX *ctx;
 	MEMCTX_CALLBACK cb;
-      } m_memctx;
+      };
+    public:
+      /* the storage's budget, a grant of memoize_memory_limit (new_memoize_storage ()); reserved: its current size, in
+       * the server's work memory (memoize_put ()) -- released by clear_memoize_storage () */
+      MEMCTX_GRANT mem_grant;
+      /* a parallel scan's worker that ended with no storage merged its trace into this, the leader's
+       * (xasl_merge_stats ()): the trace shows no memoize for the node, as when the worker cleared the leader's
+       * storage -- the storage is its own thread's to clear, with the grant it holds */
+      bool trace_dropped;
+    private:
+      /* the allocator's link: the storage's context, NULL when it has none -- a storage of a thread running no
+       * execution (a parallel worker's, which the main thread may clear), contexts off, or the context gone first:
+       * then its copies take the global heap as before -- and the callback that empties the storage when its
+       * context goes first (the delete of the execution context, its parent) */
+      memctx_link m_memctx;
+
+      /* the bookkeeping members above, for their size: the same types in the same order */
+      struct bookkeeping
+      {
+	MEMCTX_GRANT mem_grant;
+	bool trace_dropped;
+	memctx_link m_memctx;
+      };
   };
 }
 

@@ -623,8 +623,6 @@ namespace memoize
 		    bool match_only)
     : hit (0)
     , miss (0)
-    , mem_grant ()
-    , trace_dropped (false)
     , m_max_storage_size (max_storage_size)
     , m_key_cnt (key_cnt)
     , m_value_cnt (value_cnt)
@@ -648,6 +646,8 @@ namespace memoize
     , current_key_joined (false)
     , m_null_ends (nullptr)
     , m_null_ended (false)
+    , mem_grant ()
+    , trace_dropped (false)
     , m_memctx ()
   {
     m_current_value_list.reserve (value_cnt);
@@ -1167,9 +1167,10 @@ namespace memoize
 
   size_t storage::get_current_size () const
   {
-    /* the allocator's link (m_memctx, the last member) is no memory of the cache: the size is what it was before */
+    /* the memory management's bookkeeping (the grant, the trace flag, the context link: the last members) is no memory
+     * of the cache -- the size, which the trace shows, is the one of before they existed */
     return m_key_sz + m_value_sz + m_hash_sz + m_key_value_map.bucket_count() * sizeof (void *) + sizeof (storage)
-	   - sizeof (m_memctx);
+	   - sizeof (bookkeeping);
   }
 }
 
