@@ -395,6 +395,59 @@ namespace memoize
   };
 #endif /* !NDEBUG */
 
+  /* Where a storage's copies go while it makes or drops them: its context, switched in as the thread's current (the
+   * private heap id stays, so that db_private_alloc () takes the context); with no context, the global heap as before
+   * (heap 0: a parallel worker's storage, which the main thread may clear). */
+  class storage_alloc_scope
+  {
+    public:
+      explicit storage_alloc_scope (MEMCTX *ctx)
+	: m_ts (nullptr)
+	, m_saved (nullptr)
+	, m_heap_id (0)
+	, m_active (true)
+      {
+	if (ctx != nullptr)
+	  {
+	    m_ts = ctx->ts;
+	    m_saved = memctx_thread_switch (m_ts, ctx);
+	  }
+	else
+	  {
+	    m_heap_id = db_change_private_heap (thread_get_thread_entry_info (), 0);
+	  }
+      }
+
+      ~storage_alloc_scope ()
+      {
+	restore ();
+      }
+
+      /* back to what the caller had, before the scope ends */
+      void restore ()
+      {
+	if (!m_active)
+	  {
+	    return;
+	  }
+	m_active = false;
+	if (m_ts != nullptr)
+	  {
+	    (void) memctx_thread_switch (m_ts, m_saved);
+	  }
+	else
+	  {
+	    (void) db_change_private_heap (thread_get_thread_entry_info (), m_heap_id);
+	  }
+      }
+
+    private:
+      MEMCTX_THREAD *m_ts;
+      MEMCTX *m_saved;
+      HL_HEAPID m_heap_id;
+      bool m_active;
+  };
+
   key::key ()
     : m_size (0)
   {
@@ -595,6 +648,7 @@ namespace memoize
     , current_key_joined (false)
     , m_null_ends (nullptr)
     , m_null_ended (false)
+    , m_memctx ()
   {
     m_current_value_list.reserve (value_cnt);
     m_elapsed_time = {0, 0};
@@ -604,29 +658,142 @@ namespace memoize
 
   storage::~storage()
   {
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    storage_alloc_scope scope (m_memctx.ctx);
+
+    drop_entries ();
+    m_keyptr_src.clear();
+    m_key_value_map.clear();
+    m_key_domains.clear();
+  }
+
+  /* every key and value the storage holds, destroyed (their copies cleared) and given back */
+  void storage::drop_entries ()
+  {
     if (m_last_key != nullptr)
       {
-	m_last_key->~key();
-	m_key_fixed_allocator.deallocate (m_last_key);
+	free_key (m_last_key);
 	m_last_key = nullptr;
       }
 
     for (auto it = m_key_value_map.begin(); it != m_key_value_map.end(); it++)
       {
-	it->first->~key();
 	if (it->second != nullptr && it->second != &m_matched)
 	  {
-	    it->second->~value();
-	    free (it->second);
+	    free_value (it->second);
 	  }
-	m_key_fixed_allocator.deallocate (it->first);
+	free_key (it->first);
       }
-
-    m_keyptr_src.clear();
     m_key_value_map.clear();
-    m_key_domains.clear();
-    db_change_private_heap (thread_get_thread_entry_info(), heap_id);
+    m_current_value_list.clear();
+  }
+
+  /*
+   * attach_context () - the storage's keys, values and their copies go to a GENERAL context of their own under parent
+   *		         (the running execution's context): its delete gives them back in one go (clear_memoize_storage ()),
+   *		         and its parent's delete empties the storage first (context_gone ()) if the storage outlives it.
+   *		         No context (none left): the global heap as before.
+   */
+  void storage::attach_context (THREAD_ENTRY *thread_p, MEMCTX *parent)
+  {
+    assert (m_memctx.ctx == nullptr && m_key_value_map.empty ());
+    m_memctx.ctx = memctx_create (parent, "memoize", MEMCTX_GENERAL, thread_p);
+    if (m_memctx.ctx != nullptr)
+      {
+	memctx_register_reset_callback (m_memctx.ctx, &m_memctx.cb, storage::context_gone, this);
+      }
+  }
+
+  /* the storage's context is going (its own delete, or its parent's): the entries go first, while their memory is
+   * there; the storage forgets the context, so nothing follows it again */
+  void storage::context_gone (void *arg)
+  {
+    storage *s = static_cast<storage *> (arg);
+
+    s->drop_entries ();
+    s->m_memctx.ctx = nullptr;
+  }
+
+  bool storage::release_context ()
+  {
+    MEMCTX *ctx = m_memctx.ctx;
+
+    if (ctx == nullptr)
+      {
+	/* none, or its parent's delete took it (context_gone ()) */
+	return true;
+      }
+    if (ctx->ts != memctx_get_thread_state (NULL))
+      {
+	/* the storage's context is alive on another thread: a storage made in an execution is cleared by the thread of
+	 * that execution (a parallel worker's has no context).  Left to its owner, whose delete empties it: the storage
+	 * must stay until then */
+	assert (false);
+	return false;
+      }
+    /* context_gone () drops the entries into it, then the context goes */
+    memctx_delete (ctx);
+    assert (m_memctx.ctx == nullptr);
+    return true;
+  }
+
+  /* a key from the storage's context, or (none, or no block left in it) from the fixed allocator as before; freed
+   * by its address (free_key ()) */
+  key *storage::alloc_key ()
+  {
+    if (m_memctx.ctx != nullptr)
+      {
+	void *p = memctx_alloc (m_memctx.ctx, sizeof (key));
+
+	if (p != nullptr)
+	  {
+	    return reinterpret_cast<key *> (p);
+	  }
+      }
+    return reinterpret_cast<key *> (m_key_fixed_allocator.allocate());
+  }
+
+  value *storage::alloc_value ()
+  {
+    if (m_memctx.ctx != nullptr)
+      {
+	void *p = memctx_alloc (m_memctx.ctx, sizeof (value));
+
+	if (p != nullptr)
+	  {
+	    return reinterpret_cast<value *> (p);
+	  }
+      }
+    return reinterpret_cast<value *> (malloc (sizeof (value)));
+  }
+
+  /* a key back where it came from, known by its address: the context's (dropped with it if it is gone already), or
+   * the fixed allocator's */
+  void storage::free_key (key *k)
+  {
+    k->~key();
+    if (memctx_owns_ptr (k))
+      {
+	if (m_memctx.ctx != nullptr)
+	  {
+	    (void) memctx_free_checked (m_memctx.ctx->ts, k);
+	  }
+	return;
+      }
+    m_key_fixed_allocator.deallocate (k);
+  }
+
+  void storage::free_value (value *v)
+  {
+    v->~value();
+    if (memctx_owns_ptr (v))
+      {
+	if (m_memctx.ctx != nullptr)
+	  {
+	    (void) memctx_free_checked (m_memctx.ctx->ts, v);
+	  }
+	return;
+      }
+    free (v);
   }
 
   void storage::start_timer()
@@ -670,11 +837,7 @@ namespace memoize
 	m_null_ended = true;
       }
 
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
-    scope_exit restore_heap_id ([heap_id, this]()
-    {
-      db_change_private_heap (thread_get_thread_entry_info(), heap_id);
-    });
+    storage_alloc_scope scope (m_memctx.ctx);
     value *v;
     if (disabled)
       {
@@ -685,8 +848,7 @@ namespace memoize
       {
 	if (m_last_key != nullptr)
 	  {
-	    m_last_key->~key();
-	    m_key_fixed_allocator.deallocate (m_last_key);
+	    free_key (m_last_key);
 	    m_current_value_list.clear();
 	  }
 
@@ -723,8 +885,8 @@ namespace memoize
 
 	hit++;
 	has_range = true;
-	db_change_private_heap (thread_get_thread_entry_info(), heap_id);
-	restore_heap_id.release();
+	/* the copy back to val_list is the execution's value, not the storage's */
+	scope.restore ();
 	return set_value (v);
       }
 
@@ -742,8 +904,7 @@ namespace memoize
 	  }
 	v = m_current_value_list.back();
 	m_current_value_list.pop_back();
-	db_change_private_heap (thread_get_thread_entry_info(), heap_id);
-	restore_heap_id.release();
+	scope.restore ();
 	return set_value (v);
       }
     else
@@ -764,19 +925,14 @@ namespace memoize
 	return true;
       }
 
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
-    scope_exit restore_heap_id ([heap_id]()
-    {
-      db_change_private_heap (thread_get_thread_entry_info(), heap_id);
-    });
+    storage_alloc_scope scope (m_memctx.ctx);
     key *k = get_key();
     bool found = false;
 
     if (k != nullptr)
       {
 	found = m_key_value_map.find (k) != m_key_value_map.end ();
-	k->~key();
-	m_key_fixed_allocator.deallocate (k);
+	free_key (k);
       }
 
     return found;
@@ -784,19 +940,14 @@ namespace memoize
 
   size_t storage::key_hash ()
   {
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
-    scope_exit restore_heap_id ([heap_id]()
-    {
-      db_change_private_heap (thread_get_thread_entry_info(), heap_id);
-    });
+    storage_alloc_scope scope (m_memctx.ctx);
     key *k = get_key();
     size_t h = 0;
 
     if (k != nullptr)
       {
 	h = key::hash () (k);
-	k->~key();
-	m_key_fixed_allocator.deallocate (k);
+	free_key (k);
       }
 
     return h;
@@ -804,17 +955,12 @@ namespace memoize
 
   bool storage::begin_key ()
   {
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
-    scope_exit restore_heap_id ([heap_id]()
-    {
-      db_change_private_heap (thread_get_thread_entry_info(), heap_id);
-    });
+    storage_alloc_scope scope (m_memctx.ctx);
     bool found = false;
 
     if (m_last_key != nullptr)
       {
-	m_last_key->~key();
-	m_key_fixed_allocator.deallocate (m_last_key);
+	free_key (m_last_key);
 	m_current_value_list.clear();
       }
     m_last_key = get_key();
@@ -831,11 +977,7 @@ namespace memoize
 
   result_code storage::put()
   {
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
-    scope_exit restore_heap_id ([heap_id, this]()
-    {
-      db_change_private_heap (thread_get_thread_entry_info(), heap_id);
-    });
+    storage_alloc_scope scope (m_memctx.ctx);
 
     try
       {
@@ -869,11 +1011,7 @@ namespace memoize
 
   result_code storage::put_nullptr()
   {
-    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
-    scope_exit restore_heap_id ([heap_id, this]()
-    {
-      db_change_private_heap (thread_get_thread_entry_info(), heap_id);
-    });
+    storage_alloc_scope scope (m_memctx.ctx);
 
     try
       {
@@ -956,13 +1094,11 @@ namespace memoize
 	    m_hash_sz -= hash_entry_sz;
 	    it = m_key_value_map.erase (it);
 
-	    k->~key ();
-	    m_key_fixed_allocator.deallocate (k);
+	    free_key (k);
 	    if (v != nullptr && v != &m_matched)
 	      {
 		m_value_sz -= v->get_size ();
-		v->~value ();
-		free (v);
+		free_value (v);
 	      }
 	  }
       }
@@ -972,7 +1108,7 @@ namespace memoize
 
   key *storage::get_key()
   {
-    key *k = reinterpret_cast<key *> (m_key_fixed_allocator.allocate());
+    key *k = alloc_key ();
 
     if (k==nullptr)
       {
@@ -994,7 +1130,7 @@ namespace memoize
 
   value *storage::get_value()
   {
-    value *v = (value *)malloc (sizeof (value));
+    value *v = alloc_value ();
 
     if (v==nullptr)
       {
@@ -1031,7 +1167,9 @@ namespace memoize
 
   size_t storage::get_current_size () const
   {
-    return m_key_sz + m_value_sz + m_hash_sz + m_key_value_map.bucket_count() * sizeof (void *) + sizeof (storage);
+    /* the allocator's link (m_memctx, the last member) is no memory of the cache: the size is what it was before */
+    return m_key_sz + m_value_sz + m_hash_sz + m_key_value_map.bucket_count() * sizeof (void *) + sizeof (storage)
+	   - sizeof (m_memctx);
   }
 }
 
@@ -1132,6 +1270,17 @@ extern "C"
 	memctx_grant_release (thread_p, &grant);
 	return NO_ERROR;
       }
+    /* under the running execution's context, the storage's memory takes a context of its own; a thread running no
+     * execution (a parallel worker, whose storage the main thread may read and clear after the worker's task) keeps
+     * the global heap */
+    {
+      MEMCTX_THREAD *memctx_ts = memctx_get_thread_state (thread_p);
+
+      if (memctx_ts->query != nullptr)
+	{
+	  xasl->memoize_storage->attach_context (thread_p, memctx_ts->query);
+	}
+    }
     /* the storage holds the grant from now on: clear_memoize_storage () releases it */
     xasl->memoize_storage->mem_grant = grant;
     memctx_grant_reserve (thread_p, &xasl->memoize_storage->mem_grant,
@@ -1160,8 +1309,12 @@ extern "C"
       {
 	/* every exit (the query's clear, a full or disabled storage, the clone's next execution) comes here */
 	memctx_grant_release (thread_p, &xasl->memoize_storage->mem_grant);
-	xasl->memoize_storage->storage::~storage();
-	free (xasl->memoize_storage);
+	/* its context goes first, the entries with it: what is left of the storage is the malloc'd object */
+	if (xasl->memoize_storage->release_context ())
+	  {
+	    xasl->memoize_storage->storage::~storage();
+	    free (xasl->memoize_storage);
+	  }
 	xasl->memoize_storage = nullptr;
       }
   }

@@ -53,6 +53,8 @@ static void sq_unpack_val (SQ_VAL * val, REGU_VARIABLE * retp);
 static unsigned int sq_hash_func (const void *key, unsigned int ht_size);
 static int sq_cmp_func (const void *key1, const void *key2);
 static int sq_rem_func (const void *key, void *data, void *args);
+static void sq_cache_context_gone (void *arg);
+static MEMCTX *sq_cache_switch_in (SQ_CACHE * sq_cache, MEMCTX ** saved);
 
 /**************************************************************************************/
 
@@ -69,12 +71,15 @@ sq_make_key (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 {
   SQ_KEY *keyp;
   int i, cnt = 0;
+  MEMCTX *saved_ctx = NULL;
+  /* the key and its copies in the cache's context, when it has one: the cache keeps the key (sq_put ()) */
+  MEMCTX *ctx = sq_cache_switch_in (xasl->sq_cache, &saved_ctx);
 
   keyp = (SQ_KEY *) db_private_alloc (thread_p, sizeof (SQ_KEY));
   if (keyp == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, sizeof (SQ_KEY));
-      return NULL;
+      goto end;
     }
   keyp->n_elements = SQ_CACHE_KEY_STRUCT (xasl)->n_elements;
   keyp->domains = SQ_CACHE_KEY_STRUCT (xasl)->domains;
@@ -82,13 +87,19 @@ sq_make_key (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   if (keyp->dbv_array == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, keyp->n_elements * sizeof (DB_VALUE *));
-      return NULL;
+      keyp = NULL;
+      goto end;
     }
   for (i = 0; i < keyp->n_elements; i++)
     {
       keyp->dbv_array[i] = db_value_copy (SQ_CACHE_KEY_STRUCT (xasl)->dbv_array[i]);
     }
 
+end:
+  if (ctx != NULL)
+    {
+      (void) memctx_thread_switch (ctx->ts, saved_ctx);
+    }
   return keyp;
 }
 
@@ -291,6 +302,39 @@ sq_rem_func (const void *key, void *data, void *args)
 }
 
 /*
+ * sq_cache_switch_in () - make the cache's context the thread's current, if it has one
+ *   return: the cache's context (the caller switches back to *saved after), NULL when it has none
+ */
+static MEMCTX *
+sq_cache_switch_in (SQ_CACHE * sq_cache, MEMCTX ** saved)
+{
+  MEMCTX *ctx = (sq_cache != NULL) ? sq_cache->memctx_link.ctx : NULL;
+
+  if (ctx != NULL)
+    {
+      *saved = memctx_thread_switch (ctx->ts, ctx);
+    }
+  return ctx;
+}
+
+/*
+ * sq_cache_context_gone () - the cache's context is going (its own delete in sq_cache_destroy (), or its parent's,
+ *			      the execution's, if the cache outlived it): the entries go first, while their memory is
+ *			      there, and the cache forgets the context, so nothing follows it again
+ */
+static void
+sq_cache_context_gone (void *arg)
+{
+  SQ_CACHE *sq_cache = (SQ_CACHE *) arg;
+
+  if (sq_cache->ht != NULL)
+    {
+      (void) mht_clear (sq_cache->ht, sq_rem_func, NULL);
+    }
+  sq_cache->memctx_link.ctx = NULL;
+}
+
+/*
  * sq_cache_initialize () - Initializes the cache for a given XASL node.
  *   return: NO_ERROR if successful, ER_FAILED otherwise.
  *   xasl(in/out): The XASL node for which the cache is being initialized.
@@ -313,11 +357,28 @@ sq_cache_initialize (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
       return ER_FAILED;
     }
   SQ_CACHE_ENABLED (xasl) = true;
+  /* under the running execution's context the cache's keys and values take a context of its own, whose delete gives
+   * them back in one go; a thread running no execution (a parallel worker) or contexts off: the thread's base, as the
+   * private heap was.  The table stays malloc'd. */
+  xasl->sq_cache->memctx_link.ctx = NULL;
+  {
+    MEMCTX *parent = memctx_get_thread_state (thread_p)->query;
+    MEMCTX *ctx = (parent != NULL) ? memctx_create (parent, "sq_cache", MEMCTX_GENERAL, thread_p) : NULL;
+
+    if (ctx != NULL)
+      {
+	memctx_register_reset_callback (ctx, &xasl->sq_cache->memctx_link.cb, sq_cache_context_gone, xasl->sq_cache);
+	xasl->sq_cache->memctx_link.ctx = ctx;
+      }
+  }
   /* the cache's limit is a grant: max_subquery_cache_size unless the server's work memory is short or the query's
    * budget is used up, then smaller -- the cache turns itself off earlier (sq_put ()) and the subquery is evaluated
    * again, with the same result.  sq_cache_destroy () releases it. */
   SQ_CACHE_SIZE_MAX (xasl) = memctx_grant_acquire (thread_p, &xasl->sq_cache->mem_grant, max_subquery_cache_size, 0);
-  SQ_CACHE_SIZE (xasl) += DB_SIZEOF (SQ_CACHE);
+  /* the grant and the allocator's link (mem_grant, memctx_link: the last members, added after the cache's own) are no
+   * memory of the cache: its size -- the trace shows it -- is the cache's as before they existed */
+  SQ_CACHE_SIZE (xasl) +=
+    DB_SIZEOF (SQ_CACHE) - DB_SIZEOF (xasl->sq_cache->mem_grant) - DB_SIZEOF (xasl->sq_cache->memctx_link);
   SQ_CACHE_SIZE (xasl) += DB_SIZEOF (MHT_TABLE);
   actual_entries = mht_calculate_htsize ((unsigned int) sq_hm_entries);
   SQ_CACHE_SIZE (xasl) += (DB_SIZEOF (HENTRY) * MAX (2, actual_entries / 2 + 1));
@@ -347,8 +408,15 @@ sq_put (THREAD_ENTRY * thread_p, SQ_KEY * key, XASL_NODE * xasl, REGU_VARIABLE *
   const void *ret;
   UINT64 new_entry_size = 0;
   int i;
+  MEMCTX *saved_ctx = NULL;
+  /* the value in the cache's context, when it has one */
+  MEMCTX *ctx = sq_cache_switch_in (xasl->sq_cache, &saved_ctx);
 
   val = sq_make_val (thread_p, regu_var);
+  if (ctx != NULL)
+    {
+      (void) memctx_thread_switch (ctx->ts, saved_ctx);
+    }
 
   if (!SQ_CACHE_HT (xasl))
     {
@@ -480,6 +548,20 @@ sq_cache_destroy (THREAD_ENTRY * thread_p, SQ_CACHE * sq_cache)
 	  mht_clear (sq_cache->ht, sq_rem_func, (void *) thread_p);
 	  mht_destroy (sq_cache->ht);
 	  sq_cache->ht = NULL;
+	}
+      if (sq_cache->memctx_link.ctx != NULL)
+	{
+	  /* alive (its parent's delete would have forgotten it: sq_cache_context_gone ()), empty now: it goes.  A cache
+	   * made in an execution is destroyed by the thread of that execution */
+	  if (sq_cache->memctx_link.ctx->ts == memctx_get_thread_state (thread_p))
+	    {
+	      memctx_delete (sq_cache->memctx_link.ctx);
+	    }
+	  else
+	    {
+	      assert (false);
+	    }
+	  sq_cache->memctx_link.ctx = NULL;
 	}
       sq_cache->size_max = 0;
       sq_cache->size = 0;

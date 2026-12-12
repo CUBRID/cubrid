@@ -110,6 +110,11 @@ namespace memoize
 	current_key_joined = false;
       }
       size_t get_current_size () const;
+      /* the storage's copies go to a context of their own under parent from now on (new_memoize_storage ()) */
+      void attach_context (THREAD_ENTRY *thread_p, MEMCTX *parent);
+      /* the storage's context goes before the storage does (clear_memoize_storage ()): false when the storage must
+       * not be destroyed now (its context is another thread's: the contract forbids it) */
+      bool release_context ();
 
       void add_size_for_merge_stats (const std::vector<size_t> &size_list)
       {
@@ -144,6 +149,12 @@ namespace memoize
     private:
       key *get_key();
       value *get_value();
+      key *alloc_key ();
+      value *alloc_value ();
+      void free_key (key *k);
+      void free_value (value *v);
+      void drop_entries ();
+      static void context_gone (void *arg);
       result_code set_value (value *value);
       bool can_insert ();
       void stop_insert ();
@@ -180,6 +191,16 @@ namespace memoize
       /* a row with that value null went through get (): its key is stored with no row, or the storage was full */
       bool m_null_ended;
       TSC_TICKS m_start_tick;
+      /* the allocator's link: the storage's context, NULL when it has none -- a storage of a thread running no
+       * execution (a parallel worker's, which the main thread may clear), contexts off, or the context gone first:
+       * then its copies take the global heap as before -- and the callback that empties the storage when its
+       * context goes first (the delete of the execution context, its parent).  Bookkeeping of the allocator, not the
+       * cache's memory: get_current_size () leaves it out.  The last member, so that it adds its size exactly. */
+      struct memctx_link
+      {
+	MEMCTX *ctx;
+	MEMCTX_CALLBACK cb;
+      } m_memctx;
   };
 }
 

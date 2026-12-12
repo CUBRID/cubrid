@@ -66,6 +66,15 @@ struct sq_cache
   /* size_max's grant (sq_cache_initialize ()); reserved: size, in the server's work memory -- released by
    * sq_cache_destroy () */
   MEMCTX_GRANT mem_grant;
+  /* the allocator's link: the cache's context (sq_cache_initialize ()), NULL when it has none -- a cache of a thread
+   * running no execution (a parallel worker's), contexts off, or the context gone first -- and the callback that
+   * empties the table when the context goes first (the delete of the execution context, its parent).  Bookkeeping of
+   * the allocator, not the cache's memory: the cache's size leaves it out.  The last member: its size adds exactly. */
+  struct
+  {
+    MEMCTX *ctx;
+    MEMCTX_CALLBACK cb;
+  } memctx_link;
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 
