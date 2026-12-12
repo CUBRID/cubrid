@@ -124,12 +124,18 @@ namespace cublog
       return std::min (max_wait_ns, (std::int64_t) (CAP_F_RATIO * est.f_ns));
     }
 
-    /* T90 learns only from returns within the cap it gives; while none come back, a cycle now and then counts them
-     * until the longest cap, or waiters that slowed down past the cap would never count again */
-    inline bool
-    remeasure (std::uint64_t released, std::uint64_t cycle)
+    /* the T90 sample of the cycle after the broadcast at last_broadcast_ns: the time 90% of all the waiters it released
+     * were back within the longest cap, or with no return the last one back, before the 90% return; the returns within
+     * the cap alone leave out the waiters the cap is too short for and would keep it short */
+    inline std::int64_t
+    t90_sample_ns (std::int64_t back_ns, std::int64_t last_back_ns, std::int64_t return_ns, std::uint64_t released,
+		   std::int64_t last_broadcast_ns)
     {
-      return released == 0 && cycle % PROBE_PERIOD == 0;
+      if (back_ns > last_broadcast_ns)
+	{
+	  return back_ns;
+	}
+      return released == 0 && last_back_ns > last_broadcast_ns ? last_back_ns : return_ns;
     }
 
     /* whether to open a window, one that may stay open *cap after the broadcast; pending = the flush requests since

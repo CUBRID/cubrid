@@ -150,6 +150,14 @@ namespace cublog
     std::int64_t now = now_ns ();
 
     m_arrivals.fetch_add (1);
+    if (waiter_epoch == m_epoch.load () && now <= m_back_until_ns.load ())
+      {
+	m_last_back_ns.store (now);
+	if (m_backs.fetch_add (1) + 1 == m_t90_back_seq.load ())
+	  {
+	    m_t90_back_ns.store (now);
+	  }
+      }
     if (waiter_epoch == m_epoch.load () && now <= m_return_until_ns.load ())
       {
 	m_last_return_ns.store (now);
@@ -221,9 +229,10 @@ namespace cublog
     m_last_drain = { m_arrivals.load (), m_returns.load (), now_ns () };
     m_last_broadcast = { m_last_drain.arrivals, m_last_drain.returns, m_last_drain.returns, m_last_drain.ns };
     m_released = 0;
-    m_remeasure = false;
     m_t90_return_seq.store (NO_SEQ);
     m_t90_return_ns.store (0);
+    m_t90_back_seq.store (NO_SEQ);
+    m_t90_back_ns.store (0);
     m_estimates = cbp::initial ();
   }
 
@@ -331,9 +340,9 @@ namespace cublog
 
     std::int64_t now = now_ns ();
 
-    /* before m_last_broadcast and m_t90_return_ns move on: the T90 sample is of the cycle this broadcast ends; a
-     * re-measuring cycle has no 90% return and gives its last one */
-    std::int64_t t90_return_ns = m_remeasure ? m_last_return_ns.load () : m_t90_return_ns.load ();
+    /* before m_last_broadcast and the 90% times move on: the T90 sample is of the cycle this broadcast ends */
+    std::int64_t t90_return_ns = cbp::t90_sample_ns (m_t90_back_ns.load (), m_last_back_ns.load (),
+				 m_t90_return_ns.load (), m_released, m_last_broadcast.ns);
 
     m_estimates = cbp::learn_at_broadcast (m_estimates, synced, now - m_last_drain.ns, t90_return_ns,
 					   m_last_broadcast.ns);
@@ -341,13 +350,14 @@ namespace cublog
     std::uint64_t released_all = m_last_drain.arrivals - m_last_broadcast.drain_arrivals;
 
     m_released = m_last_drain.returns - m_last_broadcast.drain_returns;
-    m_remeasure = cbp::remeasure (m_released, m_cycle);
     m_last_broadcast = { m_last_drain.arrivals, m_last_drain.returns, m_returns.load (), now };
     m_t90_return_seq.store (m_released >= 2 ? m_last_broadcast.returns + cbp::t90_return_index (m_released) : NO_SEQ);
     m_t90_return_ns.store (0);
-    /* before the epoch moves on: a waiter that sees the new epoch sees its cap */
-    m_return_until_ns.store (now + (m_remeasure ? cbp::longest_cap_ns (m_estimates, m_max_wait_ns)
-				    : cbp::cap_ns (m_estimates, m_max_wait_ns, false)));
+    m_t90_back_seq.store (released_all >= 2 ? m_backs.load () + cbp::t90_return_index (released_all) : NO_SEQ);
+    m_t90_back_ns.store (0);
+    /* before the epoch moves on: a waiter that sees the new epoch sees its caps */
+    m_back_until_ns.store (now + cbp::longest_cap_ns (m_estimates, m_max_wait_ns));
+    m_return_until_ns.store (now + cbp::cap_ns (m_estimates, m_max_wait_ns, false));
     m_epoch.fetch_add (1);
     m_cycle++;
 

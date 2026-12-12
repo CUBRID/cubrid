@@ -23,8 +23,8 @@
  * LOG_TDES the epoch of the broadcast that woke it from its wait (the broadcast moves it under gc_mutex), or 0 when no
  * broadcast ended the wait; its next flush wait is a return while that epoch is still current and the cap after that
  * broadcast has not passed. The window waits only for waiters whose wait was such a return: one that comes back later,
- * between the statements of a longer transaction, cannot be waited for and would only stretch the window. After cycles
- * with no return, one now and then counts returns until the longest cap instead (remeasure () in the policy).
+ * between the statements of a longer transaction, cannot be waited for and would only stretch the window. The cap
+ * comes from T90, which learns from all the released waiters whenever 90% of them are back within the longest cap.
  * The rules are in log_commit_batch_policy.hpp.
  *
  * Windows has no window: its timer resolution cannot keep one under max_wait, and its porting layer has no condition
@@ -127,6 +127,9 @@ namespace cublog
       std::atomic<std::uint64_t> m_returns {0};
       std::atomic<std::int64_t> m_last_return_ns {0};
       std::atomic<std::int64_t> m_t90_return_ns {0};	/* when the return that brings 90% of R back came */
+      std::atomic<std::uint64_t> m_backs {0};	/* waits of released waiters within the longest cap */
+      std::atomic<std::int64_t> m_last_back_ns {0};
+      std::atomic<std::int64_t> m_t90_back_ns {0};	/* when 90% of all the released waiters were back */
       std::atomic<std::uint64_t> m_urgent_lsa {0};	/* largest LSA an urgent request needs, packed; 0 = none */
 
       /* written by the daemon, read by waiters */
@@ -134,6 +137,8 @@ namespace cublog
       std::atomic<std::uint64_t> m_t90_return_seq {NO_SEQ};	/* m_returns of the 90% return */
       std::atomic<std::uint64_t> m_wake_seq {NO_SEQ};	/* m_returns that wakes the daemon; NO_SEQ = no window */
       std::atomic<std::int64_t> m_return_until_ns {0};	/* the cap after the last broadcast; a later wait is no return */
+      std::atomic<std::uint64_t> m_t90_back_seq {NO_SEQ};	/* m_backs of the 90% one */
+      std::atomic<std::int64_t> m_back_until_ns {0};	/* the longest cap after the last broadcast */
       std::atomic<bool> m_enabled {false};
 
       pthread_mutex_t m_mutex;	/* leaf lock */
@@ -143,7 +148,6 @@ namespace cublog
       alignas (64) drain_mark m_last_drain {0, 0, 0};
       broadcast_mark m_last_broadcast {0, 0, 0, 0};
       std::uint64_t m_released = 0;	/* R: waiters the last broadcast released whose wait was a return */
-      bool m_remeasure = false;	/* this cycle counts returns until the longest cap */
       std::uint64_t m_cycle = 0;
       std::int64_t m_max_wait_ns = 0;
       commit_batch_policy::estimates m_estimates = commit_batch_policy::initial ();

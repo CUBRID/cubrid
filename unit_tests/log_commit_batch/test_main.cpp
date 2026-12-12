@@ -22,8 +22,10 @@
 
 #include "log_commit_batch_policy.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 namespace cbp = cublog::commit_batch_policy;
 
@@ -563,45 +565,104 @@ test_t90_return_index ()
     }
 }
 
-/* waiters that slowed down past the cap count again through the re-measuring cycles, and windows open again */
-static void
-test_remeasure ()
+/* the daemon's cycles for waiters that come back back_us after each broadcast, as on_broadcast () learns T90 (backs =
+ * false: from the returns within the cap alone); R and the windows opened in the last PROBE_PERIOD cycles go out */
+static cbp::estimates
+cycles_of (cbp::estimates est, std::vector<std::int64_t> back_us, bool backs, std::uint64_t *released, int *windows)
 {
-  const std::int64_t flush_ns = 2500000, back_ns = 100000, broadcast_ns = 1000000000;
-  cbp::estimates est = estimates_of (1, 30, 2500);	/* learned while every waiter came back in 30 us */
-  std::uint64_t released = 16;
-  bool remeasure = false;
-  int late_windows = 0;
+  const std::int64_t flush_ns = 2500000, broadcast_ns = 1000000000;
+  const std::uint64_t cycles = 8 * cbp::PROBE_PERIOD;
 
-  CHECK (cbp::remeasure (0, cbp::PROBE_PERIOD) && !cbp::remeasure (0, cbp::PROBE_PERIOD + 1));
-  CHECK (!cbp::remeasure (1, cbp::PROBE_PERIOD));
+  std::sort (back_us.begin (), back_us.end ());
+  *released = 0;
+  *windows = 0;
+  for (std::uint64_t cycle = 1; cycle <= cycles; cycle++)
+    {
+      std::int64_t deadline = cbp::cap_ns (est, MAX_WAIT_NS, false), cap;
+      std::uint64_t r = 0, all = back_us.size ();
+      std::int64_t return_ns = 0, back_ns = 0, last_back_ns = 0;
+
+      for (std::int64_t b : back_us)
+	{
+	  r += b * 1000 <= deadline;
+	}
+      if (skip_of (*released, 0, est, cycle, false, false, 0, &cap) == cbp::skip_reason::NONE)
+	{
+	  bool in_cap = r >= *released && back_us[*released - 1] * 1000 <= cap;
+
+	  *windows += cycle > cycles - cbp::PROBE_PERIOD;
+	  est = cbp::learn_at_close (est, in_cap ? cbp::close_reason::RETURNED : cbp::close_reason::CAP, *released,
+				     in_cap ? *released : 0);
+	}
+      if (*released >= 2 && r >= cbp::t90_return_index (*released))
+	{
+	  return_ns = broadcast_ns + back_us[cbp::t90_return_index (*released) - 1] * 1000;
+	}
+      for (std::uint64_t i = 0; backs && i < all && back_us[i] * 1000 <= cbp::longest_cap_ns (est, MAX_WAIT_NS); i++)
+	{
+	  last_back_ns = broadcast_ns + back_us[i] * 1000;
+	  back_ns = all >= 2 && i + 1 == cbp::t90_return_index (all) ? last_back_ns : back_ns;
+	}
+      est = cbp::learn_at_broadcast (est, true, flush_ns,
+				     cbp::t90_sample_ns (back_ns, last_back_ns, return_ns, *released, broadcast_ns),
+				     broadcast_ns);
+      *released = r;
+    }
+  return est;
+}
+
+/* a cap too short for the waiters cannot keep itself: T90 learns from all of them when 90% are back within the
+ * longest cap, from the last one back when none returned, and from the returns within the cap otherwise */
+static void
+test_t90_sample ()
+{
+  cbp::estimates est = estimates_of (1, 30, 2500);
+  std::uint64_t released;
+  int windows;
+
+  CHECK (cbp::t90_sample_ns (7, 9, 5, 3, 1) == 7 && cbp::t90_sample_ns (0, 9, 5, 3, 1) == 5);
+  CHECK (cbp::t90_sample_ns (0, 9, 5, 0, 1) == 9);
+  /* a time before the broadcast is of the last cycle */
+  CHECK (cbp::t90_sample_ns (7, 9, 5, 0, 8) == 9 && cbp::t90_sample_ns (7, 6, 5, 0, 8) == 5);
   CHECK (cbp::longest_cap_ns (est, MAX_WAIT_NS) == MAX_WAIT_NS);
   CHECK (cbp::longest_cap_ns (est, 2 * MAX_WAIT_NS) == 1250000);
-  CHECK (cbp::cap_ns (est, MAX_WAIT_NS, false) < back_ns);
-  for (std::uint64_t cycle = 1; cycle <= 8 * cbp::PROBE_PERIOD; cycle++)
-    {
-      std::int64_t cap;
-      std::int64_t deadline = (remeasure ? cbp::longest_cap_ns (est, MAX_WAIT_NS)
-			       : cbp::cap_ns (est, MAX_WAIT_NS, false));
-      bool back = back_ns <= deadline;
 
-      if (skip_of (released, 0, est, cycle, false, false, 0, &cap) == cbp::skip_reason::NONE)
-	{
-	  bool in_cap = back_ns <= cap;
+  /* 6 of 64 waiters come back in 100 us and hold the cap below the other 58, back in 500 us */
+  std::vector<std::int64_t> split (6, 100);
+  split.resize (64, 500);
+  est = cycles_of (estimates_of (1, 140, 2500), split, true, &released, &windows);
+  CHECK (released == 64 && windows == (int) cbp::PROBE_PERIOD);
+  CHECK (cbp::cap_ns (est, MAX_WAIT_NS, false) >= 500000);
+  est = cycles_of (estimates_of (1, 140, 2500), split, false, &released, &windows);
+  CHECK (released == 6);	/* the returns within the cap alone keep it there */
 
-	  late_windows += cycle > 7 * cbp::PROBE_PERIOD;
-	  est = cbp::learn_at_close (est, in_cap ? cbp::close_reason::RETURNED : cbp::close_reason::CAP, released,
-				     in_cap ? released : 0);
-	}
-      /* the 90% return needs R >= 2; a re-measuring cycle gives its last return */
-      bool sample = back && (remeasure || released >= 2);
+  /* every waiter slowed down from 30 us to 100 us, or comes back in 500 us from the start */
+  est = cycles_of (estimates_of (1, 30, 2500), std::vector<std::int64_t> (16, 100), true, &released, &windows);
+  CHECK (released == 16 && windows == (int) cbp::PROBE_PERIOD);
+  est = cycles_of (cbp::initial (), std::vector<std::int64_t> (16, 500), true, &released, &windows);
+  CHECK (released == 16 && cbp::cap_ns (est, MAX_WAIT_NS, false) >= 500000);
 
-      est = cbp::learn_at_broadcast (est, true, flush_ns, sample ? broadcast_ns + back_ns : 0, broadcast_ns);
-      released = back ? 16 : 0;
-      remeasure = cbp::remeasure (released, cycle);
-    }
-  CHECK (cbp::cap_ns (est, MAX_WAIT_NS, false) >= back_ns);
-  CHECK (late_windows == (int) cbp::PROBE_PERIOD);
+  /* the same with 4 transaction clients back after the longest cap, or with one waiter released at a time */
+  std::vector<std::int64_t> slowed (16, 100);
+  slowed.resize (20, 3300);
+  est = cycles_of (estimates_of (1, 30, 2500), slowed, true, &released, &windows);
+  CHECK (released == 16 && windows == (int) cbp::PROBE_PERIOD);
+  est = cycles_of (cbp::initial (), std::vector<std::int64_t> (1, 400), true, &released, &windows);
+  CHECK (released == 1 && windows == (int) cbp::PROBE_PERIOD);
+
+  /* transaction clients back after the longest cap give no sample and get no window */
+  est = cycles_of (cbp::initial (), std::vector<std::int64_t> (16, 3300), true, &released, &windows);
+  CHECK (released == 0 && windows == 0 && est.t90_ns == cbp::initial ().t90_ns);
+
+  /* a mix: the cap follows the 1-row waiters while the others are back after the longest cap, and covers the others
+   * when 90% of all are back within it */
+  std::vector<std::int64_t> mix (5, 60);
+  mix.resize (20, 3300);
+  est = cycles_of (cbp::initial (), mix, true, &released, &windows);
+  CHECK (released == 5 && cbp::cap_ns (est, MAX_WAIT_NS, false) < 200000);
+  std::fill (mix.begin () + 5, mix.end (), 700);
+  est = cycles_of (cbp::initial (), mix, true, &released, &windows);
+  CHECK (released == 20 && cbp::cap_ns (est, MAX_WAIT_NS, false) >= 700000);
 }
 
 int
@@ -618,7 +679,7 @@ main (void)
   test_queued ();
   test_initial ();
   test_t90_return_index ();
-  test_remeasure ();
+  test_t90_sample ();
   if (failures != 0)
     {
       std::printf ("%d check(s) failed\n", failures);
