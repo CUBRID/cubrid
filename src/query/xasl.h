@@ -723,14 +723,15 @@ struct cte_proc_node
 /*
  * CBRD-27583: the terms an ORDERBY_NUM predicate's upper bound comes from (qexec_get_orderbynum_upper_bound):
  * the comparisons of its AND tree's leaves of ORDERBY_NUM () (a constant) with a value, a host variable or an
- * expression, on either side. xasl_orderbynum_upper_bound gives the bound and the relation with the bound on the
- * right, NULL for another term or relation than < and <=. The compiler decides the operand coercion of bound - 1 of
- * each < (xasl_for_each_orderbynum_less_than, in that order), which the stream carries after the predicate with their
+ * expression, on either side. xasl_row_number_comparison gives the bound and the relation with the bound on the
+ * right, NULL for another term, and xasl_orderbynum_upper_bound keeps < and <= of them. CBRD-28635: > and >= give a
+ * lower bound (qexec_get_row_number_lower_bound). The compiler decides the operand coercion of bound - 1 of each <
+ * (xasl_for_each_orderbynum_less_than, in that order), which the stream carries after the predicate with their
  * count. The compiler, unpack and the execution pick the terms with these two functions alone, which is why they pick
  * the same terms (unpack checks the count).
  */
 inline REGU_VARIABLE *
-xasl_orderbynum_upper_bound (const PRED_EXPR * pred, REL_OP * op)
+xasl_row_number_comparison (const PRED_EXPR * pred, REL_OP * op)
 {
   if (pred->type != T_EVAL_TERM || pred->pe.m_eval_term.et_type != T_COMP_EVAL_TERM)
     {
@@ -753,7 +754,14 @@ xasl_orderbynum_upper_bound (const PRED_EXPR * pred, REL_OP * op)
     {
       return NULL;
     }
-  return *op == R_LT || *op == R_LE ? bound : NULL;
+  return bound;
+}
+
+inline REGU_VARIABLE *
+xasl_orderbynum_upper_bound (const PRED_EXPR * pred, REL_OP * op)
+{
+  REGU_VARIABLE *bound = xasl_row_number_comparison (pred, op);
+  return bound != NULL && (*op == R_LT || *op == R_LE) ? bound : NULL;
 }
 
 /* *INDENT-OFF* */
@@ -1457,6 +1465,7 @@ struct xasl_node
 
   ACCESS_SPEC_TYPE *curr_spec;	/* current spec. node */
   int instnum_flag;		/* stop or continue scan? */
+  DB_BIGINT instnum_lower_bound;	/* instnum_pred is false up to this INST_NUM () (qexec_init_instnum_val) */
 
   SCAN_OPERATION_TYPE scan_op_type;	/* scan type */
   int upd_del_class_cnt;	/* number of classes affected by update or delete (used only in case of UPDATE or
