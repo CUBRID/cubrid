@@ -335,6 +335,12 @@ cas_main_loop (CAS_MAIN_OPS * ops)
 	    is_first_request = true;
 
 	    fn_ret = FN_KEEP_CONN;
+	    if (cas_client_type == CAS_CLIENT_HELPER)
+	      {
+		/* the client is a CAS of this broker, and sends no request: this CAS serves its session, and the
+		 * server sends it back */
+		fn_ret = (ops->serve_helper != NULL) ? ops->serve_helper () : FN_CLOSE_CONN;
+	      }
 	    cas_main_fn_ret = fn_ret;
 	    while (fn_ret == FN_KEEP_CONN && !cas_shutdown_signo)
 	      {

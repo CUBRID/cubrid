@@ -471,6 +471,25 @@ ux_get_session_id (void)
   return db_get_session_id ();
 }
 
+/*
+ * ux_leave_session () - leave the session this CAS served as a helper connection, for a new one of its own
+ *
+ * return : 0, or a negative value if the server gave no session
+ */
+int
+ux_leave_session (void)
+{
+  char key[SERVER_SESSION_KEY_SIZE];
+  char secret[SESSION_SECRET_SIZE] = { 0 };
+
+  /* no session has this key (cas_set_session_id ()) */
+  memset (key, 0xFF, sizeof (key));
+  db_set_server_session_key (key);
+  db_set_session_secret (secret);
+  db_set_session_id (DB_EMPTY_SESSION);
+  return db_find_or_create_session (database_user, program_name) < 0 ? -1 : 0;
+}
+
 void
 ux_set_session_id (const SESSION_ID session_id)
 {

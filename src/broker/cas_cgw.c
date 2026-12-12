@@ -279,6 +279,7 @@ cgw_cas_main (void)
     .process_request = process_request,
     .set_session_id = NULL,	/* CGW doesn't use session ID */
     .send_connect_reply = cas_send_connect_reply_to_driver,
+    .serve_helper = NULL,	/* No helper connection for a gateway CAS */
     .context = &cgw_ctx
   };
 
