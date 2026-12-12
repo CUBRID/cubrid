@@ -70,6 +70,12 @@ namespace cubthread
 
     context.end_resource_tracks ();
 
+#if defined (SERVER_MODE)
+    // the entry goes back to the pool idle: its request context and the memory runs it keeps go back to the system,
+    // so that an idle entry holds none and the next thread to claim it starts empty (memctx_thread_release ())
+    memctx_thread_release (&context.memctx);
+#endif // SERVER_MODE
+
     // todo: here we should do more operations to clear thread entry before being reused
     context.unregister_id ();
     context.tran_index = NULL_TRAN_INDEX;
