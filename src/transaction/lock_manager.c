@@ -316,6 +316,7 @@ struct lk_WFG_node
   int tran_edge_seq_num;
   bool checked_by_deadlock_detector;
   bool DL_victim;
+  int holder_waits;		/* waits behind this transaction as a lock holder, counted by the last detection */
 };
 
 typedef struct lk_WFG_edge LK_WFG_EDGE;
@@ -586,6 +587,9 @@ struct lk_global_data
 
   /* transaction lock table */
   LK_TRAN_LOCK *tran_lock_table;	/* transaction lock hold table */
+  /* indices tran_lock_table and TWFG_node hold: every index the transaction table can hand out, prepared 2PC
+   * branches included. config.num_trans counts the transactions that work. */
+  int num_tran_indices;
 
   /* deadlock detection related fields */
   pthread_mutex_t DL_detection_mutex;
@@ -614,6 +618,7 @@ struct lk_global_data
     , m_obj_hash_table {}
     , obj_free_entry_list LF_FREELIST_INITIALIZER
     , tran_lock_table (NULL)
+    , num_tran_indices (0)
     , DL_detection_mutex PTHREAD_MUTEX_INITIALIZER
     , last_deadlock_run { 0, 0 }
     , TWFG_node (NULL)
@@ -688,8 +693,11 @@ static unsigned int lock_get_hash_value (const OID * oid, int htsize);
 static LK_CONFIG lock_make_runtime_config (void);
 static int lock_initialize_with_config (const LK_CONFIG * config);
 static int lock_initialize_tran_lock_table (void);
+static int lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index);
 static int lock_initialize_object_lock_structures (void);
 static int lock_initialize_deadlock_detection (void);
+static int lock_expand_tran_lock_slots (int total_indices);
+static int lock_expand_twfg_node (int total_indices);
 static int lock_remove_resource (THREAD_ENTRY * thread_p, LK_RES * res_ptr);
 static void lock_finalize_tran_lock_table (void);
 static void lock_finalize_object_lock_structures (void);
@@ -750,6 +758,7 @@ static int lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_
 					      LK_ENTRY * class_entry, bool ahead_of_waiters = false,
 					      bool outlives_statement = true);
 static bool lock_res_held_only_by_writers (LK_RES * res_ptr);
+static bool lock_holder_is_snapshot_exporter (int tran_index, const LK_RES * res_ptr, LOCK lock);
 static bool lock_internal_unlock_entry (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, bool release_flag,
 					bool move_to_non2pl);
 static void lock_internal_perform_unlock_object (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, bool release_flag,
@@ -1381,45 +1390,137 @@ lock_reset_transient_state (LK_TRAN_LOCK * tran_lock)
 static int
 lock_initialize_tran_lock_table (void)
 {
-  LK_TRAN_LOCK *tran_lock;	/* pointer to transaction hold entry */
-  int i, j;			/* loop variable */
-  LK_ENTRY *entry = NULL;
+  int i;			/* loop variable */
+  int error_code;
 
   /* allocate memory space for transaction lock table */
-  lk_Gl.tran_lock_table = (LK_TRAN_LOCK *) malloc (SIZEOF_LK_TRAN_LOCK * lk_Gl.config.num_trans);
+  lk_Gl.num_tran_indices = MAX_NTRAN_INDICES;
+  lk_Gl.tran_lock_table = (LK_TRAN_LOCK *) malloc (SIZEOF_LK_TRAN_LOCK * lk_Gl.num_tran_indices);
   if (lk_Gl.tran_lock_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) (SIZEOF_LK_TRAN_LOCK * lk_Gl.config.num_trans));
+	      (size_t) (SIZEOF_LK_TRAN_LOCK * lk_Gl.num_tran_indices));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   lk_Gl.init_state.tran_lock_table_initialized = true;
 
   /* initialize all the entries of transaction lock table */
-  memset ((void *) lk_Gl.tran_lock_table, 0, SIZEOF_LK_TRAN_LOCK * lk_Gl.config.num_trans);
-  for (i = 0; i < lk_Gl.config.num_trans; i++)
+  for (i = 0; i < lk_Gl.num_tran_indices; i++)
     {
-      tran_lock = &lk_Gl.tran_lock_table[i];
-      lock_reset_transient_state (tran_lock);
-      pthread_mutex_init (&tran_lock->hold_mutex, NULL);
-      pthread_mutex_init (&tran_lock->non2pl_mutex, NULL);
-      placement_new (&tran_lock->group, i);
-      lk_Gl.init_state.tran_lock_table_initialized_count++;
-
-      for (j = 0; j < lk_Gl.config.tran_local_pool_max_size; j++)
+      error_code = lock_initialize_tran_lock_slot (&lk_Gl.tran_lock_table[i], i);
+      if (error_code != NO_ERROR)
 	{
-	  entry = (LK_ENTRY *) malloc (sizeof (LK_ENTRY));
-	  if (entry == NULL)
-	    {
-	      lock_finalize_tran_lock_table ();
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (sizeof (LK_ENTRY)));
-	      return ER_OUT_OF_VIRTUAL_MEMORY;
-	    }
-	  lock_initialize_entry (entry);
-	  entry->next = tran_lock->lk_entry_pool;
-	  tran_lock->lk_entry_pool = entry;
+	  lock_finalize_tran_lock_table ();
+	  return error_code;
 	}
-      tran_lock->lk_entry_pool_count = lk_Gl.config.tran_local_pool_max_size;
+      lk_Gl.init_state.tran_lock_table_initialized_count++;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * lock_initialize_tran_lock_slot - Set up the transaction lock hold entry of one transaction index
+ *
+ * return: error code
+ *
+ *   tran_lock(out): the slot
+ *   tran_index(in): its transaction index
+ *
+ * Note: lock_initialize_tran_lock_table () and lock_expand_tran_lock_slots () set up their slots with this. The
+ *     entry pool is built aside first, so a failure leaves the slot untouched and owning nothing; the caller counts
+ *     the slot in tran_lock_table_initialized_count only once this succeeds.
+ */
+static int
+lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
+{
+  LK_ENTRY *pool = NULL;	/* entry pool built aside */
+  LK_ENTRY *entry;
+  int j;
+
+  for (j = 0; j < lk_Gl.config.tran_local_pool_max_size; j++)
+    {
+      entry = (LK_ENTRY *) malloc (sizeof (LK_ENTRY));
+      if (entry == NULL)
+	{
+	  while (pool != NULL)
+	    {
+	      entry = pool;
+	      pool = pool->next;
+	      free_and_init (entry);
+	    }
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (sizeof (LK_ENTRY)));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      lock_initialize_entry (entry);
+      entry->next = pool;
+      pool = entry;
+    }
+
+  memset ((void *) tran_lock, 0, SIZEOF_LK_TRAN_LOCK);
+  lock_reset_transient_state (tran_lock);
+  pthread_mutex_init (&tran_lock->hold_mutex, NULL);
+  pthread_mutex_init (&tran_lock->non2pl_mutex, NULL);
+  placement_new (&tran_lock->group, tran_index);
+  tran_lock->lk_entry_pool = pool;
+  tran_lock->lk_entry_pool_count = lk_Gl.config.tran_local_pool_max_size;
+
+  return NO_ERROR;
+}
+#endif /* SERVER_MODE */
+
+#if defined(SERVER_MODE)
+/*
+ * lock_expand_tran_lock_slots - Grow the transaction lock hold table in place
+ *
+ * return: error code
+ *
+ *   total_indices(in): new number of transaction indices
+ *
+ * Note: Growing in place moves the existing slots. Two things make that safe, and
+ *     both are properties of recovery: the expanding thread is the lock manager's
+ *     only user, so no mutex in this table is held and none is waited on, and
+ *     LK_ENTRY names its owner by tran_index rather than by a pointer into the
+ *     table, so the hold lists lock_reacquire_crash_locks() has already rebuilt
+ *     for the in-doubt 2PC branches still reach their slot.
+ *
+ *     Moving an initialized mutex is not portable - the Windows pthread_mutex_t
+ *     carries a pointer to itself. qmgr_allocate_tran_entries() reallocs its own
+ *     mutex-bearing table on this same notification path, so that limit belongs to
+ *     the path rather than to this call.
+ *
+ *     The loop resumes from tran_lock_table_initialized_count and a slot is
+ *     counted only once complete, so a call after a partial failure does not lay
+ *     a second mutex and entry pool over a live slot.
+ */
+static int
+lock_expand_tran_lock_slots (int total_indices)
+{
+  LK_TRAN_LOCK *new_table;	/* grown table */
+  int i;			/* loop variable */
+  int error_code;
+
+  new_table = (LK_TRAN_LOCK *) realloc (lk_Gl.tran_lock_table, SIZEOF_LK_TRAN_LOCK * total_indices);
+  if (new_table == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) (SIZEOF_LK_TRAN_LOCK * total_indices));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  lk_Gl.tran_lock_table = new_table;
+
+  for (i = lk_Gl.init_state.tran_lock_table_initialized_count; i < total_indices; i++)
+    {
+      /* a failure leaves the slot untouched */
+      error_code = lock_initialize_tran_lock_slot (&lk_Gl.tran_lock_table[i], i);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+
+      /* lock_finalize_tran_lock_table() cleans up [0, count), so the slot is only
+       * counted once it actually owns a mutex pair and an entry pool */
+      lk_Gl.init_state.tran_lock_table_initialized_count++;
     }
 
   return NO_ERROR;
@@ -1451,7 +1552,8 @@ lock_make_default_config (void)
   config.max_deadlock_victims = 300;
   config.min_twfg_edge_count = 200;
   config.mid_twfg_edge_count = 1000;
-  config.max_twfg_edge_count = MAX_NTRANS * MAX_NTRANS;
+  /* an edge goes from a waiter, a transaction that works, to a holder, which may be a prepared 2PC branch */
+  config.max_twfg_edge_count = config.num_trans * MAX_NTRAN_INDICES;
 
   /* Optional diagnostics toggled at initialization time. */
 #if defined(CUBRID_DEBUG)
@@ -1486,7 +1588,7 @@ lock_make_runtime_config (void)
   const char *env_value;
 
   /* Derived sizing. */
-  runtime_config.max_twfg_edge_count = runtime_config.num_trans * runtime_config.num_trans;
+  runtime_config.max_twfg_edge_count = runtime_config.num_trans * MAX_NTRAN_INDICES;
   runtime_config.object_res_block_size =
     (int) MAX ((runtime_config.initial_object_locks * runtime_config.object_res_ratio) /
 	       runtime_config.object_res_block_count, 1);
@@ -1587,19 +1689,20 @@ lock_initialize_deadlock_detection (void)
   gettimeofday (&lk_Gl.last_deadlock_run, NULL);
 
   /* allocate transaction WFG node table */
-  lk_Gl.TWFG_node = (LK_WFG_NODE *) malloc (SIZEOF_LK_WFG_NODE * lk_Gl.config.num_trans);
+  lk_Gl.TWFG_node = (LK_WFG_NODE *) malloc (SIZEOF_LK_WFG_NODE * lk_Gl.num_tran_indices);
   if (lk_Gl.TWFG_node == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) (SIZEOF_LK_WFG_NODE * lk_Gl.config.num_trans));
+	      (size_t) (SIZEOF_LK_WFG_NODE * lk_Gl.num_tran_indices));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   /* initialize transaction WFG node table */
-  for (i = 0; i < lk_Gl.config.num_trans; i++)
+  for (i = 0; i < lk_Gl.num_tran_indices; i++)
     {
       lk_Gl.TWFG_node[i].DL_victim = false;
       lk_Gl.TWFG_node[i].checked_by_deadlock_detector = false;
       lk_Gl.TWFG_node[i].thrd_wait_stime = 0;
+      lk_Gl.TWFG_node[i].holder_waits = 0;
     }
 
   lk_Gl.TWFG_edge_storage = (LK_WFG_EDGE *) malloc (SIZEOF_LK_WFG_EDGE * lk_Gl.config.mid_twfg_edge_count);
@@ -1627,6 +1730,49 @@ lock_initialize_deadlock_detection (void)
   lk_Gl.max_TWFG_edge = 0;
   lk_Gl.TWFG_free_edge_idx = -1;
   lk_Gl.global_edge_seq_num = 0;
+
+  return NO_ERROR;
+}
+#endif /* SERVER_MODE */
+
+#if defined(SERVER_MODE)
+/*
+ * lock_expand_twfg_node - Grow the transaction wait-for graph node table
+ *
+ * return: error code
+ *
+ *   total_indices(in): new number of transaction indices
+ *
+ * Note: TWFG_node is indexed by tran_index like tran_lock_table, so it grows with
+ *     it. realloc is the only failure point here, which is why the caller grows
+ *     this table first. The new range gets the same three fields
+ *     lock_initialize_deadlock_detection() sets; lock_detect_local_deadlock()
+ *     lays the rest over [1, num_tran_indices) at the start of every run.
+ *
+ *     TWFG_edge_storage is not touched: it is not indexed by tran_index and grows
+ *     on demand in lock_add_WFG_edge(). Only its ceiling follows num_tran_indices.
+ */
+static int
+lock_expand_twfg_node (int total_indices)
+{
+  LK_WFG_NODE *new_node;	/* grown node table */
+  int i;			/* loop variable */
+
+  new_node = (LK_WFG_NODE *) realloc (lk_Gl.TWFG_node, SIZEOF_LK_WFG_NODE * total_indices);
+  if (new_node == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) (SIZEOF_LK_WFG_NODE * total_indices));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  lk_Gl.TWFG_node = new_node;
+
+  for (i = lk_Gl.num_tran_indices; i < total_indices; i++)
+    {
+      lk_Gl.TWFG_node[i].DL_victim = false;
+      lk_Gl.TWFG_node[i].checked_by_deadlock_detector = false;
+      lk_Gl.TWFG_node[i].thrd_wait_stime = 0;
+    }
 
   return NO_ERROR;
 }
@@ -4599,7 +4745,8 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 		  && res_ptr->total_holders_mode >= NULL_LOCK);
 	  compat1 = lock_compat (lock, res_ptr->total_waiters_mode);
 	  compat2 = lock_compat (lock, res_ptr->total_holders_mode);
-	  if (compat1 == LOCK_COMPAT_YES && compat2 == LOCK_COMPAT_YES)
+	  if ((compat1 == LOCK_COMPAT_YES && compat2 == LOCK_COMPAT_YES)
+	      || lock_holder_is_snapshot_exporter (tran_index, res_ptr, lock))
 	    {
 	      entry_ptr = lock_get_new_entry (tran_index, t_entry_ent, &lk_Gl.obj_free_entry_list);
 	      if (entry_ptr == NULL)
@@ -5862,6 +6009,11 @@ lock_add_WFG_edge (int from_tran_index, int to_tran_index, int holder_flag, INT6
       return NO_ERROR;
     }
 
+  if (holder_flag)
+    {
+      lk_Gl.TWFG_node[to_tran_index].holder_waits++;
+    }
+
   /* increment global edge sequence number */
   lk_Gl.global_edge_seq_num++;
 
@@ -6941,6 +7093,101 @@ lock_initialize (void)
 #else /* !defined(SERVER_MODE) */
   LK_CONFIG runtime_config = lock_make_runtime_config ();
   return lock_initialize_with_config (&runtime_config);
+#endif /* !defined(SERVER_MODE) */
+}
+
+/*
+ * lock_expand_tran_lock_table - Grow the lock manager tables indexed by tran_index
+ *
+ * return: error code
+ *
+ *   total_indices(in): new number of transaction indices
+ *
+ * Note: The tables indexed by tran_index must cover every index the transaction
+ *     table can hand out. They are sized from MAX_NTRAN_INDICES at startup, while
+ *     logtb_expand_trantable() grows the transaction table past it during
+ *     recovery; without this the lock manager reads past tran_lock_table.
+ *
+ *     Growing means realloc, and LK_TRAN_LOCK embeds pthread_mutex_t, so the
+ *     mutexes move. That is safe only because the expanding thread is the sole
+ *     user of the lock manager during recovery - client workers and most daemons
+ *     do not exist yet, and the two that do self-gate while the server boots.
+ *     The assert below pins the phase this rests on. lock_expand_tran_lock_slots()
+ *     states the same premise where it moves the slots.
+ */
+int
+lock_expand_tran_lock_table (int total_indices)
+{
+#if !defined(SERVER_MODE)
+  return NO_ERROR;
+#else /* !defined(SERVER_MODE) */
+  INT64 max_twfg_edge_count;
+  int error_code;
+
+  if (lk_Gl.tran_lock_table == NULL || lk_Gl.TWFG_node == NULL)
+    {
+      /* Nothing to grow yet: logtb_expand_trantable() also runs before
+       * lock_initialize(), which sizes both tables. Checked by pointer rather than
+       * init_state, whose deadlock flag is raised before TWFG_node is allocated. */
+      return NO_ERROR;
+    }
+
+  if (total_indices <= lk_Gl.num_tran_indices)
+    {
+      return NO_ERROR;
+    }
+
+  assert (log_Gl.rcv_phase != LOG_RESTARTED);
+
+  /* Grow the wait-for graph nodes first. realloc is its only failure point, so a
+   * failure there leaves the lock manager exactly as it was. */
+  error_code = lock_expand_twfg_node (total_indices);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  error_code = lock_expand_tran_lock_slots (total_indices);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  /* Publish the new size only after every table has reached it. A table larger than
+   * num_tran_indices is harmless; num_tran_indices larger than a table is the defect being fixed. */
+  lk_Gl.num_tran_indices = total_indices;
+
+  /* Derive max_twfg_edge_count the way lock_make_runtime_config() does, keeping its
+   * invariant against mid_twfg_edge_count. 64-bit intermediate avoids overflow. */
+  max_twfg_edge_count = lk_Gl.config.num_trans;
+  max_twfg_edge_count *= total_indices;
+  lk_Gl.config.max_twfg_edge_count = (int) MIN (max_twfg_edge_count, INT_MAX);
+  if (lk_Gl.config.max_twfg_edge_count < lk_Gl.config.mid_twfg_edge_count)
+    {
+      lk_Gl.config.max_twfg_edge_count = lk_Gl.config.mid_twfg_edge_count + 1;
+    }
+
+  return NO_ERROR;
+#endif /* !defined(SERVER_MODE) */
+}
+
+/*
+ * lock_get_tran_index_capacity - Highest number of transaction indices the lock
+ *                                manager tables can hold
+ *
+ * return: number of indices, or 0 while the tables do not exist
+ *
+ * Note: Used to check that the lock manager followed the transaction table after
+ *     logtb_expand_trantable() grew it. Zero means the tables are not allocated
+ *     yet, which is the state before lock_initialize().
+ */
+int
+lock_get_tran_index_capacity (void)
+{
+#if !defined(SERVER_MODE)
+  return 0;
+#else /* !defined(SERVER_MODE) */
+  return lk_Gl.tran_lock_table == NULL ? 0 : lk_Gl.num_tran_indices;
 #endif /* !defined(SERVER_MODE) */
 }
 
@@ -10078,6 +10325,52 @@ lock_has_lock_on_object (const OID * oid, const OID * class_oid, LOCK lock)
 
 #if defined (SERVER_MODE)
 /*
+ * lock_holder_is_snapshot_exporter () - whether the transaction whose snapshot tran_index took over holds res_ptr,
+ *					  and lock goes with the modes the holders are granted
+ *   return: true if so
+ *   tran_index(in): a transaction that is not a holder of res_ptr
+ *   res_ptr(in): the resource, its mutex held
+ *   lock(in): the lock tran_index asks for
+ *
+ * Note: a transaction that took over the snapshot of another (xlogtb_import_mvcc_snapshot (), the fetchers of
+ *	 unloaddb) does one job with it, so its request is judged as a conversion of the other one would be (see
+ *	 LK_S_EXISTING_HOLDER): against the granted modes of the holders alone, neither the waiters nor a conversion a
+ *	 holder waits for (total_holders_mode takes that in already). Queued behind them it could wait for a DDL that
+ *	 waits for the other transaction, which in turn waits for this one in the client, out of sight of deadlock
+ *	 detection: unloaddb and a DDL on a class it has not read yet would hang, as with ALTER (a new requester of
+ *	 SCH_M) and with CREATE INDEX (a holder of SCH_S that converts to SCH_M). The lock it gets keeps the class from
+ *	 the DDL as long as it reads, even if the other transaction ends first.
+ */
+static bool
+lock_holder_is_snapshot_exporter (int tran_index, const LK_RES * res_ptr, LOCK lock)
+{
+  const LOG_TDES *tdes = LOG_FIND_TDES (tran_index);
+  const LOG_TDES *exporter;
+  const LK_ENTRY *holder;
+  LOCK group_mode = NULL_LOCK;
+  bool exporter_holds = false;
+
+  if (tdes == NULL || tdes->snapshot_exporter_tran_index == NULL_TRAN_INDEX)
+    {
+      return false;
+    }
+
+  for (holder = res_ptr->holder; holder != NULL; holder = holder->next)
+    {
+      assert (holder->granted_mode >= NULL_LOCK && group_mode >= NULL_LOCK);
+      group_mode = lock_conv (holder->granted_mode, group_mode);
+      if (holder->tran_index == tdes->snapshot_exporter_tran_index && holder->granted_mode != NULL_LOCK)
+	{
+	  /* the same transaction, not a later one on its index */
+	  exporter = LOG_FIND_TDES (holder->tran_index);
+	  exporter_holds = (exporter != NULL && exporter->trid == tdes->snapshot_exporter_trid);
+	}
+    }
+
+  return exporter_holds && lock_compat (lock, group_mode) == LOCK_COMPAT_YES;
+}
+
+/*
  * lock_res_held_only_by_writers () - see lock_is_held_only_by_writers ()
  *   return: true when the resource has holders, each has X granted, and none has asked for S on it
  *   res_ptr(in): the resource, its mutex held
@@ -10125,6 +10418,44 @@ lock_is_held_only_by_writers (THREAD_ENTRY * thread_p, const OID * oid, const OI
   writers_only = lock_res_held_only_by_writers (res_ptr);
   pthread_mutex_unlock (&res_ptr->res_mutex);
   return writers_only;
+#endif /* !SERVER_MODE */
+}
+
+/*
+ * lock_has_other_tran_on_object () - does another transaction hold or wait for a lock on the object?
+ *
+ * return: true when the object's holder or waiter list has an entry of another transaction
+ *   oid(in): the object
+ *   class_oid(in): its class
+ */
+bool
+lock_has_other_tran_on_object (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid)
+{
+#if !defined (SERVER_MODE)
+  return false;
+#else /* !SERVER_MODE */
+  LK_RES_KEY search_key = lock_create_search_key (oid, class_oid);
+  LK_RES *res_ptr;
+  LK_ENTRY *entry;
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  bool found = false;
+
+  res_ptr = lk_Gl.m_obj_hash_table.find (thread_p, search_key);
+  if (res_ptr == NULL)
+    {
+      return false;
+    }
+  /* find() leaves the resource mutex locked. */
+  for (entry = res_ptr->holder; entry != NULL && !found; entry = entry->next)
+    {
+      found = (entry->tran_index != tran_index);
+    }
+  for (entry = res_ptr->waiter; entry != NULL && !found; entry = entry->next)
+    {
+      found = (entry->tran_index != tran_index);
+    }
+  pthread_mutex_unlock (&res_ptr->res_mutex);
+  return found;
 #endif /* !SERVER_MODE */
 }
 
@@ -10683,6 +11014,17 @@ lock_victimize_first_thread_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapp
 #endif // SERVER_MODE
 }
 
+#if defined (SERVER_MODE)
+//
+// lock_get_holder_waits - the waits behind tran_index as a lock holder that the last deadlock detection counted
+//
+static int
+lock_get_holder_waits (int tran_index)
+{
+  return (tran_index > 0 && tran_index < lk_Gl.config.num_trans) ? lk_Gl.TWFG_node[tran_index].holder_waits : 0;
+}
+#endif // SERVER_MODE
+
 /*
  * lock_detect_local_deadlock - Run the local deadlock detection
  *
@@ -10727,11 +11069,12 @@ lock_detect_local_deadlock (THREAD_ENTRY * thread_p)
   /* initialize transaction WFG node table.. The current transaction might be old deadlock victim. And, the transaction
    * may have not been aborted, until now. Even if the transaction(old deadlock victim) has not been aborted, set
    * checked_by_deadlock_detector of the transaction to true. */
-  for (i = 1; i < lk_Gl.config.num_trans; i++)
+  for (i = 1; i < lk_Gl.num_tran_indices; i++)
     {
       lk_Gl.TWFG_node[i].first_edge = -1;
       lk_Gl.TWFG_node[i].tran_edge_seq_num = 0;
       lk_Gl.TWFG_node[i].checked_by_deadlock_detector = true;
+      lk_Gl.TWFG_node[i].holder_waits = 0;
     }
 
   /* initialize transaction WFG edge table */
@@ -10880,12 +11223,12 @@ lock_detect_local_deadlock (THREAD_ENTRY * thread_p)
    * deadlock detection and victim selection
    */
 
-  for (k = 1; k < lk_Gl.config.num_trans; k++)
+  for (k = 1; k < lk_Gl.num_tran_indices; k++)
     {
       TWFG_node[k].current = TWFG_node[k].first_edge;
       TWFG_node[k].ancestor = -1;
     }
-  for (k = 1; k < lk_Gl.config.num_trans; k++)
+  for (k = 1; k < lk_Gl.num_tran_indices; k++)
     {
       if (TWFG_node[k].current == -1)
 	{
@@ -11053,7 +11396,7 @@ final_:
 	    {
 	      /* We must timeout at least one thread, so other clients can execute, otherwise, the server will hang. */
 	      /* A queued request of a transaction may be the one that ends the waits: free a worker of its core first. */
-	      int core = css_get_queued_transaction_request_core ();
+	      int core = css_get_queued_transaction_request_core (lock_get_holder_waits);
 	      bool victimized = false;
 
 	      thread_get_manager ()->map_entries (lock_victimize_first_thread_mapfunc, core, victimized);
@@ -11541,7 +11884,7 @@ xlock_dump (THREAD_ENTRY * thread_p, FILE * outfp, int is_contention)
 
   /* Dump some information about all transactions */
   fprintf (outfp, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOCK, MSGCAT_LK_NEWLINE));
-  for (tran_index = 0; tran_index < lk_Gl.config.num_trans; tran_index++)
+  for (tran_index = 0; tran_index < lk_Gl.num_tran_indices; tran_index++)
     {
       if (logtb_find_client_name_host_pid (tran_index, &client_prog_name, &client_user_name, &client_host_name,
 					   &client_pid) != NO_ERROR)

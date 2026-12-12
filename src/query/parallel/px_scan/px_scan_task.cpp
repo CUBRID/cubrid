@@ -194,11 +194,9 @@ namespace parallel_scan
 		    return err_code;
 		  }
 		/* the heap step of a bitmap heap scan keeps its page while the block takes a row only where the main thread
-		 * found the block may (qexec_open_scan (): the innermost scan, no subquery run for each row). A lookup
-		 * under the leaf keeps none: the walker would read its next leaf with the page held */
-		m_scan_id->s.isid.keep_heap_page = (m_orig_xasl != nullptr && m_orig_xasl->spec_list != nullptr
-						    && m_orig_xasl->spec_list->s_id.s.isid.keep_heap_page
-						    && ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN));
+		 * found the block may (qexec_open_scan (): the innermost scan, no subquery run for each row) */
+		m_scan_id->s.isid.bitmap_keep_page = (m_orig_xasl != nullptr && m_orig_xasl->spec_list != nullptr
+						      && m_orig_xasl->spec_list->s_id.s.isid.bitmap_keep_page);
 		m_slot_iterator.set_filter_keeps_page (!qexec_block_waits_per_row (m_xasl));
 		/* the leaf walker drains every key's OIDs through the scan's OID buffer, covering or not */
 		err_code = scan_index_alloc_oid_buffer (&m_scan_id->s.isid);
@@ -603,12 +601,15 @@ namespace parallel_scan
     if (m_uses_xasl_clone)
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = xcache_find_xasl_id_for_execute (&thread_ref, &m_query_entry->xasl_id, &m_xasl_cache_entry, &m_xasl_clone);
+	/* the entry the main thread executes, not a lookup by XASL_ID: a recompile of the query while it runs leaves the
+	 * XASL_ID to another plan, whose node of the same id this worker would scan (CBRD-28655) */
+	err_code = xcache_clone_fixed_entry (&thread_ref, m_query_entry->xasl_ent, &m_xasl_clone);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
 	    return err_code;
 	  }
+	m_xasl_cache_entry = m_query_entry->xasl_ent;
 	m_xasl = xasl_find_by_id (m_xasl_clone.xasl, m_xasl_id);
 	if (m_xasl == nullptr)
 	  {
@@ -621,8 +622,10 @@ namespace parallel_scan
     else
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = stx_map_stream_to_xasl (&thread_ref, &m_xasl_tree, false, main_thread_p->xasl_unpack_info_ptr->packed_xasl,
-					   main_thread_p->xasl_unpack_info_ptr->packed_size, &m_xasl_unpack_info);
+	/* the query's stream, not the main thread's unpack info pointer: that names whatever the main thread unpacks at
+	 * the moment, such as a partition expression the pruning frees right after (CBRD-28602) */
+	err_code = stx_map_stream_to_xasl (&thread_ref, &m_xasl_tree, false, m_query_entry->xasl_unpack_info->packed_xasl,
+					   m_query_entry->xasl_unpack_info->packed_size, &m_xasl_unpack_info);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);

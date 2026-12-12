@@ -16,6 +16,7 @@
  *
  */
 
+#include "test_debug.hpp"
 #include "test_hashmap.hpp"
 
 #include "lock_free.h"
@@ -405,7 +406,7 @@ namespace test_lockfree
 	    ++rejected;
 	  }
 	ent = hash.find (lftran, k);
-	assert (ent != NULL);
+	test_common::custom_assert (ent != NULL);
 	hash.unlock (lftran, ent);
       }
 
@@ -451,7 +452,7 @@ namespace test_lockfree
 	      {
 		++found_inserts;
 	      }
-	    assert (myent != NULL);
+	    test_common::custom_assert (myent != NULL);
 	    hash.unlock (lftran, myent);
 
 	    --insert_count;
@@ -510,7 +511,7 @@ namespace test_lockfree
 	if (random_op < claimret_count)
 	  {
 	    myent = hash.freelist_claim (lftran);
-	    assert (myent != NULL);
+	    test_common::custom_assert (myent != NULL);
 	    hash.freelist_retire (lftran, myent);
 
 	    --claimret_count;
@@ -518,7 +519,7 @@ namespace test_lockfree
 	else if (random_op < insert_count + claimret_count)
 	  {
 	    myent = hash.freelist_claim (lftran);
-	    assert (myent != NULL);
+	    test_common::custom_assert (myent != NULL);
 	    myent->m_key = k;
 
 	    if (hash.insert_given (lftran, k, myent))
@@ -529,7 +530,7 @@ namespace test_lockfree
 	      {
 		++found_inserts;
 	      }
-	    assert (myent != NULL);
+	    test_common::custom_assert (myent != NULL);
 	    hash.unlock (lftran, myent);
 
 	    --insert_count;
@@ -568,7 +569,7 @@ namespace test_lockfree
     xorshift_rng rd;
     my_entry *myent;
 
-    assert (g_edesc.using_mutex != 0);
+    test_common::custom_assert (g_edesc.using_mutex != 0);
 
     size_t hash_size = hash.get_size ();
     size_t total_ops = insert_count + insdel_count;
@@ -591,7 +592,7 @@ namespace test_lockfree
 	  {
 	    ++found_inserts;
 	  }
-	assert (myent != NULL);
+	test_common::custom_assert (myent != NULL);
 
 	if (random_op < insert_count)
 	  {
@@ -604,7 +605,7 @@ namespace test_lockfree
 	    // also erase
 	    if (hash.erase_locked (lftran, k, myent) != true)
 	      {
-		assert (false);
+		test_common::custom_assert (false);
 	      }
 	    ++erased;
 	    --insdel_count;
@@ -658,7 +659,7 @@ namespace test_lockfree
 	      {
 		++found_inserts;
 	      }
-	    assert (myent != NULL);
+	    test_common::custom_assert (myent != NULL);
 	    hash.unlock (lftran, myent);
 
 	    --find_insert_count;
@@ -759,7 +760,7 @@ namespace test_lockfree
 	      {
 		++found_inserts;
 	      }
-	    assert (myent != NULL);
+	    test_common::custom_assert (myent != NULL);
 	    hash.unlock (lftran, myent);
 
 	    --find_insert_count;
@@ -916,7 +917,7 @@ namespace test_lockfree
 	else if (random_op < find_count + insert_count)
 	  {
 	    ent = hash.freelist_claim (lftran);
-	    assert (ent != NULL);
+	    test_common::custom_assert (ent != NULL);
 	    ent->m_key = k;
 	    ent->m_payload_key = k;
 	    ent->m_magic = MY_ENTRY_MAGIC_LIVE;
@@ -931,7 +932,7 @@ namespace test_lockfree
 		// inserted it, and it must read as consistently as one found by find ()
 		++found_inserts;
 	      }
-	    assert (ent != NULL);
+	    test_common::custom_assert (ent != NULL);
 	    if (!check_held_entry (ent, k, BRK_INSERT_GIVEN))
 	      {
 		++errors;
@@ -1259,11 +1260,11 @@ namespace test_lockfree
       {
 	my_key k = { i, i };
 	my_entry *ent = hash.freelist_claim (tran_handle);
-	assert (ent != NULL);
+	test_common::custom_assert (ent != NULL);
 	ent->m_key = k;
 	if (!hash.insert_given (tran_handle, k, ent))
 	  {
-	    assert (false);
+	    test_common::custom_assert (false);
 	  }
 	hash.unlock (tran_handle, ent);
       }
@@ -1282,7 +1283,7 @@ namespace test_lockfree
 	  }
 	++walked;
       }
-    assert (ent != NULL);    // ENTRY_COUNT is well above INTERRUPT_AFTER
+    test_common::custom_assert (ent != NULL);    // ENTRY_COUNT is well above INTERRUPT_AFTER
     my_entry *stopped_on = ent;
     if (g_edesc.using_mutex)
       {
@@ -1477,7 +1478,7 @@ namespace test_lockfree
   init_my_entry (void *p)
   {
     my_entry *e = (my_entry *) p;
-    assert (!e->m_init);
+    test_common::custom_assert (!e->m_init);
     e->m_init = true;
     e->m_magic = MY_ENTRY_MAGIC_CLAIMED;
     return 0;
@@ -1487,7 +1488,7 @@ namespace test_lockfree
   uninit_my_entry (void *p)
   {
     my_entry *e = (my_entry *) p;
-    assert (e->m_init);
+    test_common::custom_assert (e->m_init);
     e->m_init = false;
     e->m_magic = MY_ENTRY_MAGIC_FREE;
     return 0;
@@ -1497,15 +1498,13 @@ namespace test_lockfree
   init_lf_hash_table (lf_tran_system &transys, int hash_size, my_lf_hash_table &hash)
   {
     const int error_code = hash.init (transys, hash_size, 100, 100, g_edesc);
-    assert (error_code == NO_ERROR);
-    (void) error_code;
+    test_common::custom_assert (error_code == NO_ERROR);
   }
 
   static void
   init_hashmap (tran::system &transys, size_t hash_size, my_hashmap &hash)
   {
     const int error_code = hash.init (transys, hash_size, 100, 100, g_edesc);
-    assert (error_code == NO_ERROR);
-    (void) error_code;
+    test_common::custom_assert (error_code == NO_ERROR);
   }
 } // namespace test_lockfree

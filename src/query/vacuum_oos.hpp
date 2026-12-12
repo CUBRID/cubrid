@@ -45,7 +45,9 @@ extern void vacuum_oos_report_missing_oos_file (const HFID *hfid, const RECDES *
     INT16 record_type);
 extern int vacuum_heap_oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID *oos_vfid, const RECDES *record,
     const OID *owner_oid);
+/* release_heap_pages is a LOG_SYSOP_RELEASE_FUNC (log_manager.h), spelled out so this header does not need it. */
 extern void vacuum_oos_sysop_commit_collecting_emptied_pages (THREAD_ENTRY *thread_p,
+    void (*release_heap_pages) (THREAD_ENTRY *thread_p, void *arg), void *release_arg,
     VACUUM_OOS_EMPTIED_PAGES *emptied_pages);
 extern int vacuum_oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *undo_data, int undo_data_size,
     VACUUM_OOS_DEFERRED_HEAPS *deferred_heaps = NULL);
