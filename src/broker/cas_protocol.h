@@ -84,7 +84,11 @@ extern "C"
     CAS_CLIENT_OLEDB = 5,
     CAS_CLIENT_SERVER_SIDE_JDBC = 6,
     CAS_CLIENT_GATEWAY = 7,
-    CAS_CLIENT_TYPE_MAX = 7
+    /* a CAS of the same broker: it asks for another CAS as a helper connection of its session, which runs the SQL of
+     * the stored procedures that the parallel workers of its query call. The broker gives it an idle CAS or refuses
+     * at once, and the CAS it gets serves the session instead of reading requests. */
+    CAS_CLIENT_HELPER = 8,
+    CAS_CLIENT_TYPE_MAX = 8
   } CAS_CLIENT_TYPE;
 
   typedef enum
