@@ -65,6 +65,7 @@
 
 #define MEMCTX_MAGIC 0x4d435458U	/* "MCTX" */
 #define MEMCTX_MAGIC_DEAD 0x4d434458U	/* "MCDX" */
+#define MEMCTX_MAGIC_LAZY 0x4d434c5aU	/* "MCLZ": memctx_init_lazy (), not set up until its first use */
 #define MEMCTX_BLOCK_MAGIC 0x4d43424bU	/* "MCBK" */
 #define MEMCTX_CHUNK_LIVE 0x4c56U	/* "LV" */
 #define MEMCTX_CHUNK_FREED 0x4652U	/* "FR" */
@@ -948,11 +949,11 @@ memctx_get_thread_state (THREAD_ENTRY * thread_p)
 }
 
 /*
- * memctx_thread_trim () - the end of the thread's outermost execution (qexec_execute_query ()): the pending runs go back
- *			   to the system in one batch; the kept ones stay for the next query
+ * memctx_thread_trim_slow () - memctx_thread_trim () with something to do: the pending runs go back to the system in
+ *				one batch, the kept ones stay for the next query; the thread's counts go to the server's
  */
 void
-memctx_thread_trim (MEMCTX_THREAD * ts)
+memctx_thread_trim_slow (MEMCTX_THREAD * ts)
 {
   if (ts->pending_bytes > 0)
     {
@@ -1120,6 +1121,40 @@ memctx_setup (MEMCTX * ctx, MEMCTX * parent, const char *name, int kind, MEMCTX_
   ts->live_contexts++;
 }
 
+/* a context memctx_init_lazy () started, set up now that something is made under it or taken from it */
+static inline void
+memctx_materialize (MEMCTX * ctx)
+{
+  if (unlikely (ctx->magic == MEMCTX_MAGIC_LAZY))
+    {
+      memctx_setup (ctx, NULL, ctx->name, ctx->kind, ctx->ts, MEMCTX_FLAG_EMBEDDED);
+    }
+}
+
+/*
+ * memctx_init_lazy () - memctx_init () of a root in storage the caller owns, set up at its first use: the creation of
+ *			 a child under it, an allocation from it, a callback on it.  An execution context
+ *			 (qexec_execute_query ()) that nothing uses -- a point lookup -- costs a few stores, and its
+ *			 delete nothing.  Unused, it reads as an empty context (no child, no block) with serial 0, which
+ *			 no saved (address, serial) of a live context matches.
+ *   return: NO_ERROR, or ER_FAILED when contexts are off: the caller goes on without one
+ */
+int
+memctx_init_lazy (MEMCTX * ctx, const char *name, MEMCTX_KIND kind, THREAD_ENTRY * thread_p)
+{
+  if (ctx == NULL || (kind != MEMCTX_GENERAL && kind != MEMCTX_ROW) || memctx_ensure_backend () <= 0)
+    {
+      return ER_FAILED;
+    }
+  memset (ctx, 0, sizeof (*ctx));
+  ctx->kind = (uint8_t) kind;
+  ctx->flags = MEMCTX_FLAG_EMBEDDED;
+  ctx->magic = MEMCTX_MAGIC_LAZY;
+  ctx->name = name;
+  ctx->ts = memctx_get_thread_state (thread_p);
+  return NO_ERROR;
+}
+
 /*
  * memctx_init () - start a context in storage the caller owns (a local variable for a context as long as a call)
  *   return: NO_ERROR, or ER_FAILED when contexts are off: the caller goes on without one
@@ -1135,6 +1170,10 @@ memctx_init (MEMCTX * ctx, MEMCTX * parent, const char *name, MEMCTX_KIND kind, 
   if (ctx == NULL || (kind != MEMCTX_GENERAL && kind != MEMCTX_ROW) || memctx_ensure_backend () <= 0)
     {
       return ER_FAILED;
+    }
+  if (parent != NULL)
+    {
+      memctx_materialize (parent);
     }
 #if !defined (NDEBUG)
   if (parent != NULL && !memctx_check_ctx (parent, "init"))
@@ -1170,6 +1209,7 @@ memctx_create (MEMCTX * parent, const char *name, MEMCTX_KIND kind, THREAD_ENTRY
 
   if (parent != NULL)
     {
+      memctx_materialize (parent);
       ctx = (MEMCTX *) memctx_alloc (parent, sizeof (MEMCTX));
       if (ctx == NULL)
 	{
@@ -1223,6 +1263,7 @@ memctx_run_callbacks (MEMCTX * ctx)
 void
 memctx_register_reset_callback (MEMCTX * ctx, MEMCTX_CALLBACK * cb, void (*func) (void *), void *arg)
 {
+  memctx_materialize (ctx);
   cb->func = func;
   cb->arg = arg;
   cb->next = ctx->callbacks;
@@ -1238,6 +1279,12 @@ void
 memctx_reset_slow (MEMCTX * ctx)
 {
   MEMCTX_BLOCK *blk, *next;
+
+  if (ctx->magic == MEMCTX_MAGIC_LAZY)
+    {
+      /* never used: nothing to release */
+      return;
+    }
 
 #if !defined (NDEBUG)
   if (!memctx_check_ctx (ctx, "reset"))
@@ -1300,6 +1347,16 @@ memctx_delete (MEMCTX * ctx)
 {
   if (ctx == NULL)
     {
+      return;
+    }
+  if (ctx->magic == MEMCTX_MAGIC_LAZY)
+    {
+      /* never used: it holds nothing and was never counted */
+      if (ctx->ts->query == ctx)
+	{
+	  ctx->ts->query = NULL;
+	}
+      ctx->magic = MEMCTX_MAGIC_DEAD;
       return;
     }
 #if !defined (NDEBUG)
@@ -1591,6 +1648,8 @@ memctx_general_alloc (MEMCTX * ctx, size_t size)
 void *
 memctx_alloc_slow (MEMCTX * ctx, size_t size)
 {
+  /* a lazy context has no block and empty free lists: its first allocation comes here */
+  memctx_materialize (ctx);
 #if !defined (NDEBUG)
   if (!memctx_check_ctx (ctx, "alloc"))
     {
@@ -2173,6 +2232,10 @@ memctx_large_new (MEMCTX * ctx, size_t size, bool zero)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
       return NULL;
+    }
+  if (ctx != NULL)
+    {
+      memctx_materialize (ctx);
     }
 #if !defined (NDEBUG)
   if (ctx != NULL && !memctx_check_ctx (ctx, "alloc_large"))

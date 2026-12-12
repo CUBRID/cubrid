@@ -308,7 +308,7 @@ extern size_t memctx_Request_max_chunk;
 extern int memctx_initialize_backend (const MEMCTX_CONFIG * config);
 extern bool memctx_is_enabled (void);
 extern MEMCTX_THREAD *memctx_get_thread_state (cubthread::entry * thread_p);
-extern void memctx_thread_trim (MEMCTX_THREAD * ts);
+extern void memctx_thread_trim_slow (MEMCTX_THREAD * ts);
 extern void memctx_thread_final (MEMCTX_THREAD * ts);
 extern void memctx_thread_release (MEMCTX_THREAD * ts);
 
@@ -319,6 +319,7 @@ extern uint64_t memctx_foreign_free_count (void);
 
 extern MEMCTX *memctx_create (MEMCTX * parent, const char *name, MEMCTX_KIND kind, cubthread::entry * thread_p);
 extern int memctx_init (MEMCTX * ctx, MEMCTX * parent, const char *name, MEMCTX_KIND kind, cubthread::entry * thread_p);
+extern int memctx_init_lazy (MEMCTX * ctx, const char *name, MEMCTX_KIND kind, cubthread::entry * thread_p);
 extern void memctx_delete (MEMCTX * ctx);
 extern void memctx_reset_slow (MEMCTX * ctx);
 extern void memctx_register_reset_callback (MEMCTX * ctx, MEMCTX_CALLBACK * cb, void (*func) (void *), void *arg);
@@ -546,6 +547,20 @@ memctx_thread_switch (MEMCTX_THREAD * ts, MEMCTX * ctx)
 
   ts->current = ctx;
   return old;
+}
+
+/*
+ * memctx_thread_trim () - the end of the thread's outermost execution or request: the pending runs go back to the
+ *			   system in one batch and the thread's counts go to the server's totals -- a call only when
+ *			   there is something to give back or to count (an execution that took no block has nothing)
+ */
+static inline void
+memctx_thread_trim (MEMCTX_THREAD * ts)
+{
+  if (ts->pending_bytes != 0 || ts->delta_in_use != 0 || ts->delta_cached != 0 || ts->delta_reserved != 0)
+    {
+      memctx_thread_trim_slow (ts);
+    }
 }
 
 /* the context db_private_alloc () takes from when no window is switched: the request context inside a bracket, NULL
