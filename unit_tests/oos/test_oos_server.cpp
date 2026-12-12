@@ -35,6 +35,12 @@
 #include "xserver_interface.h"
 #include "test_oos_server_common.hpp"
 
+#if defined(LINUX)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#include <cstring>
 #include <vector>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -49,6 +55,7 @@ void bridge_heap_attrinfo_disarm_publication_reset_failure ();
 SCAN_CODE bridge_heap_attrinfo_insert_to_oos (THREAD_ENTRY *thread_p, const OID *class_oid);
 int bridge_locator_fixup_oos_oids_in_recdes (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *recdes,
     RECDES *old_recdes);
+int bridge_heap_midxkey_get_oos_extra_size (RECDES *recdes, OR_ATTRIBUTE *att);
 
 static std::string make_filled_payload (int size, char ch);
 static void clear_oos_insert_publication_state_for_test ();
@@ -115,8 +122,11 @@ find_db_user_class_oid ()
 /* Identity stamp the master wrote into a replicated stub; the slave must not keep it. */
 static const LOG_LSA MASTER_PLACEHOLDER_STAMP (765430, 7);
 
+/* Builds a replicated heap record whose variable offset table uses OFFSET_SIZE (OR_SHORT_SIZE or OR_INT_SIZE)
+ * byte entries and whose first columns hold one master stub per placeholder OID. */
 static int
-build_replicated_heap_recdes (const OID &class_oid, const std::vector<OID> &placeholder_oids, RECDES &recdes)
+build_replicated_heap_recdes (const OID &class_oid, const std::vector<OID> &placeholder_oids, RECDES &recdes,
+			      int offset_size = OR_SHORT_SIZE)
 {
   HEAP_CACHE_ATTRINFO attr_info;
   int error = heap_attrinfo_start (thread_p, &class_oid, -1, NULL, &attr_info);
@@ -127,14 +137,14 @@ build_replicated_heap_recdes (const OID &class_oid, const std::vector<OID> &plac
 
   const int n_variables = attr_info.last_classrepr->n_variable;
   heap_attrinfo_end (thread_p, &attr_info);
-  if (n_variables < (int) placeholder_oids.size ())
+  if (n_variables < (int) placeholder_oids.size () || (offset_size != OR_SHORT_SIZE && offset_size != OR_INT_SIZE))
     {
       return ER_FAILED;
     }
 
   const int header_size = OR_MVCC_REP_SIZE + OR_CHN_SIZE;
   /* Offsets reserve their low bits for flags, so the table includes alignment padding. */
-  const int vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (n_variables, OR_SHORT_SIZE);
+  const int vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (n_variables, offset_size);
   const int total_size = header_size + vot_bytes + (int) placeholder_oids.size () * OR_OOS_INLINE_SIZE;
   error = recdes_allocate_data_area (&recdes, total_size);
   if (error != NO_ERROR)
@@ -146,7 +156,8 @@ build_replicated_heap_recdes (const OID &class_oid, const std::vector<OID> &plac
   recdes.length = total_size;
   std::memset (recdes.data, 0, total_size);
   OR_PUT_INT (recdes.data + OR_REP_OFFSET,
-	      (OR_RECORD_FLAG_HAS_OOS << OR_RECORD_FLAG_SHIFT_BITS) | OR_OFFSET_SIZE_2BYTE);
+	      (OR_RECORD_FLAG_HAS_OOS << OR_RECORD_FLAG_SHIFT_BITS)
+	      | (offset_size == OR_INT_SIZE ? OR_OFFSET_SIZE_4BYTE : OR_OFFSET_SIZE_2BYTE));
 
   char *vot = recdes.data + header_size;
   for (int i = 0; i <= n_variables; i++)
@@ -161,7 +172,14 @@ build_replicated_heap_recdes (const OID &class_oid, const std::vector<OID> &plac
 	{
 	  offset |= OR_VAR_BIT_LAST_ELEMENT;
 	}
-      OR_PUT_SHORT (vot + i * OR_SHORT_SIZE, offset);
+      if (offset_size == OR_INT_SIZE)
+	{
+	  OR_PUT_INT (vot + i * OR_INT_SIZE, offset);
+	}
+      else
+	{
+	  OR_PUT_SHORT (vot + i * OR_SHORT_SIZE, offset);
+	}
     }
 
   char *inline_data = vot + vot_bytes;
@@ -176,6 +194,76 @@ build_replicated_heap_recdes (const OID &class_oid, const std::vector<OID> &plac
     }
   return NO_ERROR;
 }
+
+/* An exact-size copy of the first LENGTH bytes of a record. On Linux the copy ends where a PROT_NONE page begins, so
+ * a read past the record faults even without a sanitizer. */
+class guarded_record_copy
+{
+  public:
+    guarded_record_copy (const char *bytes, int length)
+    {
+      char *data = NULL;
+#if defined(LINUX)
+      m_page_size = (size_t) sysconf (_SC_PAGESIZE);
+      m_mapping = mmap (nullptr, 2 * m_page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (m_mapping == MAP_FAILED)
+	{
+	  m_mapping = nullptr;
+	  return;
+	}
+      if (length < 0 || (size_t) length > m_page_size
+	  || mprotect ((char *) m_mapping + m_page_size, m_page_size, PROT_NONE) != 0)
+	{
+	  return;
+	}
+      data = (char *) m_mapping + m_page_size - length;
+#else
+      m_bytes.assign (bytes, bytes + length);
+      data = m_bytes.data ();
+#endif
+      std::memcpy (data, bytes, length);
+      m_recdes.type = REC_HOME;
+      m_recdes.data = data;
+      m_recdes.length = m_recdes.area_size = length;
+    }
+
+    ~guarded_record_copy ()
+    {
+#if defined(LINUX)
+      if (m_mapping != nullptr)
+	{
+	  munmap (m_mapping, 2 * m_page_size);
+	}
+#endif
+    }
+
+    guarded_record_copy (const guarded_record_copy &) = delete;
+    guarded_record_copy &operator= (const guarded_record_copy &) = delete;
+
+    bool ok () const
+    {
+      return m_recdes.data != NULL;
+    }
+
+    RECDES &recdes ()
+    {
+      return m_recdes;
+    }
+
+    std::string bytes () const
+    {
+      return std::string (m_recdes.data, m_recdes.length);
+    }
+
+  private:
+    RECDES m_recdes = RECDES_INITIALIZER;
+#if defined(LINUX)
+    void *m_mapping = nullptr;
+    size_t m_page_size = 0;
+#else
+    std::vector<char> m_bytes;
+#endif
+};
 
 static int
 get_class_variable_count (const OID &class_oid)
@@ -192,20 +280,20 @@ get_class_variable_count (const OID &class_oid)
 }
 
 static OID
-read_replicated_heap_oos_oid (RECDES &recdes, int n_variables, int index)
+read_replicated_heap_oos_oid (RECDES &recdes, int n_variables, int index, int offset_size = OR_SHORT_SIZE)
 {
   const int header_size = OR_MVCC_REP_SIZE + OR_CHN_SIZE;
-  const int vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (n_variables, OR_SHORT_SIZE);
+  const int vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (n_variables, offset_size);
   OID oid = OID_INITIALIZER;
   OR_GET_OID (recdes.data + header_size + vot_bytes + index * OR_OOS_INLINE_SIZE, &oid);
   return oid;
 }
 
 static LOG_LSA
-read_replicated_heap_oos_identity_stamp (RECDES &recdes, int n_variables, int index)
+read_replicated_heap_oos_identity_stamp (RECDES &recdes, int n_variables, int index, int offset_size = OR_SHORT_SIZE)
 {
   const int header_size = OR_MVCC_REP_SIZE + OR_CHN_SIZE;
-  const int vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (n_variables, OR_SHORT_SIZE);
+  const int vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (n_variables, offset_size);
   INT64 packed = 0;
   OR_GET_BIGINT (recdes.data + header_size + vot_bytes + index * OR_OOS_INLINE_SIZE + OR_OID_SIZE + OR_BIGINT_SIZE,
 		 &packed);
@@ -213,10 +301,10 @@ read_replicated_heap_oos_identity_stamp (RECDES &recdes, int n_variables, int in
 }
 
 static INT64
-read_replicated_heap_oos_length (RECDES &recdes, int n_variables, int index)
+read_replicated_heap_oos_length (RECDES &recdes, int n_variables, int index, int offset_size = OR_SHORT_SIZE)
 {
   const int header_size = OR_MVCC_REP_SIZE + OR_CHN_SIZE;
-  const int vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (n_variables, OR_SHORT_SIZE);
+  const int vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (n_variables, offset_size);
   INT64 length = 0;
   OR_GET_BIGINT (recdes.data + header_size + vot_bytes + index * OR_OOS_INLINE_SIZE + OR_OID_SIZE, &length);
   return length;
@@ -815,6 +903,148 @@ TEST (OosServerTest, ReplicaFixupRejectsShortFieldBeforeAnotherAttribute)
   /* nothing is written before the field is rejected */
   EXPECT_EQ (std::string (recdes.data, recdes.length), before);
   EXPECT_EQ (er_errid (), ER_HA_GENERIC_ERROR);
+  er_clear ();
+}
+
+/* Applies the replica fixup to the first LENGTH bytes of BUILT, cut inside its variable offset table. The fixup must
+ * reject the record before either entry bounding a column is read past it (CBRD-27874): the error names the table,
+ * not the stub, and nothing is written. The copy ends at a guard page, so a read past the record faults. */
+static void
+expect_replica_fixup_rejects_truncated_vot (const OID &class_oid, const RECDES &built, int length)
+{
+  SCOPED_TRACE (::testing::Message () << "length " << length);
+  guarded_record_copy copy (built.data, length);
+  ASSERT_TRUE (copy.ok ());
+  const std::string before = copy.bytes ();
+  thread_p->oos_oids = { { make_test_oid (1, 765443, 43), LOG_LSA (12, 34) } };
+
+  EXPECT_EQ (bridge_locator_fixup_oos_oids_in_recdes (thread_p, &class_oid, &copy.recdes (), nullptr),
+	     ER_HA_GENERIC_ERROR);
+  EXPECT_EQ (er_errid (), ER_HA_GENERIC_ERROR);
+  EXPECT_NE (std::string (er_msg ()).find ("malformed variable offset table"), std::string::npos) << er_msg ();
+  EXPECT_EQ (copy.bytes (), before);
+  er_clear ();
+  thread_p->oos_oids.clear ();
+}
+
+/* A replicated record cut inside its 2-byte variable offset table is rejected (CBRD-27874). */
+TEST (OosServerTest, ReplicaFixupRejectsTruncatedVariableOffsetTable)
+{
+  const OID class_oid = find_db_user_class_oid ();
+  ASSERT_FALSE (OID_ISNULL (&class_oid));
+  const OID placeholder = make_test_oid (2, 765442, 42);
+  RECDES built = RECDES_INITIALIZER;
+  ASSERT_EQ (build_replicated_heap_recdes (class_oid, { placeholder }, built), NO_ERROR);
+  scope_exit free_built ([&] () noexcept
+  {
+    recdes_free_data_area (&built);
+  });
+
+  const int header_size = OR_MVCC_REP_SIZE + OR_CHN_SIZE;
+  /* only the first entry of the table is left (the entry ending the first column is past the record), no entry is
+   * left, or only the representation word is */
+  const std::vector<int> lengths = { header_size + OR_SHORT_SIZE, header_size, OR_MVCC_REP_SIZE };
+  for (const int length : lengths)
+    {
+      expect_replica_fixup_rejects_truncated_vot (class_oid, built, length);
+    }
+}
+
+/* The fixup reads a 4-byte variable offset table through the same checked accessor (CBRD-27874). Before, it rejected
+ * such a record with assert_release and ER_FAILED. Now it rewrites each stub's OID and identity stamp and keeps the
+ * full length, and it rejects a record cut inside the table. */
+TEST (OosServerTest, ReplicaFixupHandlesFourByteVariableOffsetTable)
+{
+  const OID class_oid = find_db_user_class_oid ();
+  ASSERT_FALSE (OID_ISNULL (&class_oid));
+  const int n_variables = get_class_variable_count (class_oid);
+  ASSERT_GE (n_variables, 2);
+  RECDES recdes = RECDES_INITIALIZER;
+  ASSERT_EQ (build_replicated_heap_recdes (class_oid, { make_test_oid (2, 765445, 45), make_test_oid (2, 765446, 46) },
+	     recdes, OR_INT_SIZE), NO_ERROR);
+  scope_exit free_recdes ([&] () noexcept
+  {
+    recdes_free_data_area (&recdes);
+  });
+  ASSERT_EQ (OR_GET_OFFSET_SIZE (recdes.data), OR_INT_SIZE);
+
+  const int header_size = OR_MVCC_REP_SIZE + OR_CHN_SIZE;
+  /* the first entry and half of the second one are left; checked before the well-formed record is rewritten */
+  const std::vector<int> lengths = { header_size + OR_INT_SIZE + OR_SHORT_SIZE, header_size + OR_INT_SIZE };
+  for (const int length : lengths)
+    {
+      expect_replica_fixup_rejects_truncated_vot (class_oid, recdes, length);
+    }
+
+  /* the slave's OOS storage is never read, so the published pairs need not name live chains */
+  const OID slave_oid1 = make_test_oid (1, 765447, 47);
+  const OID slave_oid2 = make_test_oid (1, 765448, 48);
+  const LOG_LSA slave_stamp1 (765449, 1);
+  const LOG_LSA slave_stamp2 (765449, 2);
+  thread_p->oos_oids = { { slave_oid1, slave_stamp1 }, { slave_oid2, slave_stamp2 } };
+  scope_exit clear_oos_oids ([&] () noexcept
+  {
+    thread_p->oos_oids.clear ();
+  });
+
+  ASSERT_EQ (bridge_locator_fixup_oos_oids_in_recdes (thread_p, &class_oid, &recdes, nullptr), NO_ERROR);
+  const OID fixed_oid1 = read_replicated_heap_oos_oid (recdes, n_variables, 0, OR_INT_SIZE);
+  const OID fixed_oid2 = read_replicated_heap_oos_oid (recdes, n_variables, 1, OR_INT_SIZE);
+  EXPECT_TRUE (OID_EQ (&fixed_oid1, &slave_oid1));
+  EXPECT_TRUE (OID_EQ (&fixed_oid2, &slave_oid2));
+  const LOG_LSA fixed_stamp1 = read_replicated_heap_oos_identity_stamp (recdes, n_variables, 0, OR_INT_SIZE);
+  const LOG_LSA fixed_stamp2 = read_replicated_heap_oos_identity_stamp (recdes, n_variables, 1, OR_INT_SIZE);
+  EXPECT_TRUE (LSA_EQ (&fixed_stamp1, &slave_stamp1));
+  EXPECT_TRUE (LSA_EQ (&fixed_stamp2, &slave_stamp2));
+  EXPECT_EQ (read_replicated_heap_oos_length (recdes, n_variables, 0, OR_INT_SIZE), 1000);
+  EXPECT_EQ (read_replicated_heap_oos_length (recdes, n_variables, 1, OR_INT_SIZE), 1001);
+
+  /* the rewritten stubs read back as chain references through the extractor */
+  OOS_REF_VECTOR refs;
+  ASSERT_EQ (heap_recdes_get_oos_refs (&recdes, refs), NO_ERROR);
+  ASSERT_EQ (refs.size (), 2U);
+  EXPECT_TRUE (OID_EQ (&refs[0].head_oid, &slave_oid1));
+  EXPECT_TRUE (LSA_EQ (&refs[0].identity_stamp, &slave_stamp1));
+  EXPECT_TRUE (OID_EQ (&refs[1].head_oid, &slave_oid2));
+  EXPECT_TRUE (LSA_EQ (&refs[1].identity_stamp, &slave_stamp2));
+}
+
+/* The midxkey size estimate reads the variable offset table only within the record (CBRD-27874). A well-formed
+ * record keeps its result: the OOS length for an OOS column and 0 for a NULL one. A record cut inside the table
+ * adds nothing, like a malformed stub. The result alone was 0 before the fix too, so each cut record ends at a
+ * guard page: a read of a table entry past the record faults and fails the test. */
+TEST (OosServerTest, MidxkeyOosExtraSizeChecksVariableOffsetTableBounds)
+{
+  const OID class_oid = find_db_user_class_oid ();
+  ASSERT_FALSE (OID_ISNULL (&class_oid));
+  const int n_variables = get_class_variable_count (class_oid);
+  ASSERT_GE (n_variables, 2);
+  const OID placeholder = make_test_oid (2, 765444, 44);
+  RECDES built = RECDES_INITIALIZER;
+  ASSERT_EQ (build_replicated_heap_recdes (class_oid, { placeholder }, built), NO_ERROR);
+  scope_exit free_built ([&] () noexcept
+  {
+    recdes_free_data_area (&built);
+  });
+
+  OR_ATTRIBUTE oos_att {};
+  oos_att.is_fixed = 0;
+  oos_att.location = 0;
+  OR_ATTRIBUTE null_att {};
+  null_att.is_fixed = 0;
+  null_att.location = 1;
+
+  EXPECT_EQ (bridge_heap_midxkey_get_oos_extra_size (&built, &oos_att), 1000);
+  EXPECT_EQ (bridge_heap_midxkey_get_oos_extra_size (&built, &null_att), 0);
+
+  const int header_size = OR_MVCC_REP_SIZE + OR_CHN_SIZE;
+  const std::vector<int> lengths = { header_size + OR_SHORT_SIZE, header_size, OR_MVCC_REP_SIZE };
+  for (const int length : lengths)
+    {
+      guarded_record_copy copy (built.data, length);
+      ASSERT_TRUE (copy.ok ()) << "length " << length;
+      EXPECT_EQ (bridge_heap_midxkey_get_oos_extra_size (&copy.recdes (), &oos_att), 0) << "length " << length;
+    }
   er_clear ();
 }
 
