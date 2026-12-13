@@ -3240,9 +3240,12 @@ namespace
 		    return false;
 		  }
 	      }
-	    const std::string site = sched ().advance (v.name, BLOCKS);
-	    // the last normal client of a to-be-standby server takes it to standby, before the gate's update
-	    if (to.at ("ha") == "standby" && from.at ("ha") == "tbs")
+	    // the last normal client of a to-be-standby server takes it to standby, before the gate's update: the session's
+	    // end runs to that site (a wait for a site it reaches, not a blocked one: under -j 8 and the memory check its
+	    // rollback and unregistration take longer than BLOCKS)
+	    const bool to_standby = to.at ("ha") == "standby" && from.at ("ha") == "tbs";
+	    const std::string site = sched ().advance (v.name, to_standby ? std::chrono::milliseconds (10000) : BLOCKS);
+	    if (to_standby)
 	      {
 		return at_site (v.name, "ha.unreg.transited", site, why);
 	      }
