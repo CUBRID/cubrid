@@ -601,6 +601,8 @@ enum param_id
 
   PRM_ID_MAX_PREPARED_TRANSACTIONS,
 
+  PRM_ID_LOG_COMMIT_BATCHING,
+  PRM_ID_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
   PRM_ID_TEMP_WRITEBACK_SIZE,
 
   /* change PRM_LAST_ID when adding new system parameters */
@@ -882,6 +884,7 @@ extern "C"
 
 #if !defined (SERVER_MODE)
   extern char *sysprm_print_parameters_for_qry_string (void);
+  extern bool sysprm_is_in_qry_string (PARAM_ID prm_id, const char *qry_string);
   extern char *sysprm_print_parameters_for_ha_repl (void);
   extern SYSPRM_ERR sysprm_validate_change_parameters (const char *data, bool check,
 						       SYSPRM_ASSIGN_VALUE ** assignments_ptr);
