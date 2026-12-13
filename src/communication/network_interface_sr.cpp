@@ -10606,7 +10606,9 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       return;
     }
 
-  buf = (char *) malloc (count);
+  /* calloc: bytes past the end of the file, or all of them when the path is refused, go out as
+   * zeros, and a large reply of zeros does not take memory before it is sent */
+  buf = calloc (1, count);
   if (buf == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
@@ -10617,16 +10619,15 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       if (ret == NO_ERROR)
 	{
 	  ret = xes_posix_read_file (io_path, buf, count, offset);
+	  if (ret < 0)
+	    {
+	      /* a read that failed part way must not send what it read */
+	      memset (buf, 0, count);
+	    }
 	}
-      /* bytes past the end of the file, or all of them when the read fails, go out as zeros */
       if (ret < 0)
 	{
-	  memset (buf, 0, count);
 	  (void) return_error_to_client (thread_p, rid);
-	}
-      else if ((size_t) ret < count)
-	{
-	  memset ((char *) buf + ret, 0, count - (size_t) ret);
 	}
 
       ptr = or_pack_int64 (reply, (INT64) ret);
@@ -10665,7 +10666,7 @@ ses_posix_delete_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 
   ptr = or_unpack_string_nocopy (request, &path);
 
-  /* unlink does not follow a link in the last component */
+  /* unlink does not follow a link in the last component, so the links are not resolved */
   ret = es_posix_check_client_path (path, NULL);
   if (ret == NO_ERROR)
     {
@@ -10787,7 +10788,7 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
     }
   else
     {
-      /* rename does not follow a link in the last component */
+      /* rename does not follow a link in the last component, so the links are not resolved */
       ret = es_posix_check_client_path (src_path, NULL);
       if (ret == NO_ERROR)
 	{
