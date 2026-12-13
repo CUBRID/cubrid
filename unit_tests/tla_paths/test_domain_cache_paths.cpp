@@ -90,6 +90,7 @@ extern void bridge_net_server_init (void);
 extern int bridge_tp_session_nodes (client_session_context *ctx, MOP class_mop);
 extern int bridge_tp_process_mop_nodes (void);
 extern bool bridge_tp_process_oid_node (const OID *class_oid);
+extern int bridge_tp_unowned_nodes (const OID *class_oid);
 extern thread_local unsigned int db_on_server;
 
 namespace
@@ -843,8 +844,10 @@ namespace
 	      }
 	    for (int c = 1; c <= m_nc; c++)
 	      {
+		// a slot with no live session: lists no session owns are the model's slot 1 (its L)
 		const int code = ses.ctx != nullptr && ses.st != "free" && ses.mop.count (c) != 0
-				 ? bridge_tp_session_nodes (ses.ctx, ses.mop[c]) : 0;
+				 ? bridge_tp_session_nodes (ses.ctx, ses.mop[c])
+				 : (ses.ctx == nullptr || ses.st == "free") && s == 1 ? bridge_tp_unowned_nodes (&m_oid[c]) : 0;
 		if (differ ("sl[" + std::to_string (s) + "][" + std::to_string (c) + "]", std::to_string (code),
 			    std::to_string (el (model, "sl", (s - 1) * m_nc + c)), why))
 		  {

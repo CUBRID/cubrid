@@ -2091,6 +2091,15 @@ bridge_tp_process_mop_nodes (void)
   return n;
 }
 
+/* the nodes of this class in domain lists no session owns: none in the server, whose sub-client lists are a
+ * session's */
+int
+bridge_tp_unowned_nodes (const OID * class_oid)
+{
+  (void) class_oid;
+  return 0;
+}
+
 /* whether the process lists have a node of this class by its OID alone */
 bool
 bridge_tp_process_oid_node (const OID * class_oid)
