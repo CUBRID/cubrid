@@ -264,8 +264,11 @@ static void log_append_sysop_start_postpone (THREAD_ENTRY * thread_p, LOG_TDES *
 static void log_append_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
 				  int data_size, const char *data);
 static void log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit, int with_lock);
-static void log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
-						   const void *data, TDE_ALGORITHM tde_algo);
+static LOG_LSA log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
+						      SUPPLEMENT_REC_TYPE rec_type, int length, const void *data,
+						      TDE_ALGORITHM tde_algo);
+static void log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
+						 const LOG_LSA * start_lsa);
 static void log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
 static void log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
 static void log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * eot_lsa,
@@ -4468,6 +4471,8 @@ log_sysop_abort (THREAD_ENTRY * thread_p)
 
       /* Restore transaction state. */
       tdes->state = save_state;
+
+      log_append_supplemental_rollback_to (thread_p, tdes, &sysop_end.lastparent_lsa);
     }
 
   log_sysop_end_final (thread_p, tdes);
@@ -5254,41 +5259,40 @@ log_append_abort_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * abort_
 void
 log_append_supplemental_info (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length, const void *data)
 {
-  log_append_supplemental_info_internal (thread_p, rec_type, length, data, TDE_ALGORITHM_NONE);
+  log_append_supplemental_info_internal (thread_p, NULL, rec_type, length, data, TDE_ALGORITHM_NONE);
 }
 
 /*
  * log_append_supplemental_info_internal - append supplemental log record
  *
- * return: nothing
+ * return: the lsa of the record, or NULL lsa if it could not be appended
  *
+ *   tdes (in): the transaction to append to; NULL for the transaction of the thread
  *   rec_type (in): type of supplemental log record .
  *   length (in) : length of supplemental data length.
  *   data (in) : supplemental data
  *   tde_algo (in) : TDE algorithm of the table the data comes from. The log record is encrypted unless it is
  *                   TDE_ALGORITHM_NONE.
  */
-static void
-log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
-				       const void *data, TDE_ALGORITHM tde_algo)
+static LOG_LSA
+log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, SUPPLEMENT_REC_TYPE rec_type,
+				       int length, const void *data, TDE_ALGORITHM tde_algo)
 {
   assert (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) > 0);
 
   LOG_PRIOR_NODE *node;
   LOG_REC_SUPPLEMENT *supplement;
 
-  LOG_TDES *tdes;
-  int tran_index;
-
   LOG_ZIP *zip_undo = NULL;
   bool is_zipped = false;
+  LOG_LSA lsa = LSA_INITIALIZER;
 
   if (length >= log_Zip_min_size_to_compress && log_Zip_support)
     {
       zip_undo = log_append_get_zip_undo (thread_p);
       if (zip_undo == NULL)
 	{
-	  return;
+	  return lsa;
 	}
 
       log_zip (zip_undo, length, data);
@@ -5298,8 +5302,10 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_T
       is_zipped = true;
     }
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-  tdes = LOG_FIND_TDES (tran_index);
+  if (tdes == NULL)
+    {
+      tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+    }
 
   /* supplement data will be stored at undo data */
   node =
@@ -5307,7 +5313,7 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_T
 				   NULL);
   if (node == NULL)
     {
-      return;
+      return lsa;
     }
 
   if (tde_algo != TDE_ALGORITHM_NONE)
@@ -5315,7 +5321,7 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_T
       if (prior_set_tde_encrypted (node, RV_NOT_DEFINED) != NO_ERROR)
 	{
 	  assert (false);
-	  return;
+	  return lsa;
 	}
     }
 
@@ -5330,7 +5336,58 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_T
       supplement->length = length;
     }
 
-  prior_lsa_next_record (thread_p, node, tdes);
+  lsa = prior_lsa_next_record (thread_p, node, tdes);
+
+  switch (rec_type)
+    {
+    case LOG_SUPPLEMENT_DDL:
+    case LOG_SUPPLEMENT_INSERT:
+    case LOG_SUPPLEMENT_UPDATE:
+    case LOG_SUPPLEMENT_DELETE:
+    case LOG_SUPPLEMENT_TRIGGER_INSERT:
+    case LOG_SUPPLEMENT_TRIGGER_UPDATE:
+    case LOG_SUPPLEMENT_TRIGGER_DELETE:
+      /* the records cdc and flashback make an item of */
+      tdes->last_supp_item_lsa = lsa;
+      break;
+    default:
+      break;
+    }
+
+  return lsa;
+}
+
+/*
+ * log_append_supplemental_rollback_to - tell cdc and flashback that a partial rollback undid the changes the
+ *                                       transaction logged after start_lsa
+ *
+ * return: nothing
+ *
+ *   tdes (in): the transaction that rolled back
+ *   start_lsa (in): the lsa the partial rollback went back to (the last parent lsa of the aborted system operation)
+ *
+ * Note: Called right after the LOG_SYSOP_END_ABORT that ends the partial rollback. Without this record cdc and
+ *       flashback give the undone changes as committed ones.
+ */
+static void
+log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * start_lsa)
+{
+  LOG_LSA lsa;
+
+  if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) <= 0 || LSA_ISNULL (&tdes->last_supp_item_lsa)
+      || !LSA_GT (&tdes->last_supp_item_lsa, start_lsa))
+    {
+      /* No item of cdc and flashback was undone. */
+      return;
+    }
+
+  lsa = log_append_supplemental_info_internal (thread_p, tdes, LOG_SUPPLEMENT_ROLLBACK_TO, sizeof (LOG_LSA), start_lsa,
+					       TDE_ALGORITHM_NONE);
+  if (LSA_ISNULL (&lsa))
+    {
+      /* The undone changes would be given as committed ones. */
+      assert_release (false);
+    }
 }
 
 int
@@ -5414,7 +5471,7 @@ log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recd
   memcpy (data, &undo_recdes->type, sizeof (undo_recdes->type));
   memcpy (data + sizeof (undo_recdes->type), undo_recdes->data, undo_recdes->length);
 
-  log_append_supplemental_info_internal (thread_p, LOG_SUPPLEMENT_UNDO_RECORD, length, data, tde_algo);
+  log_append_supplemental_info_internal (thread_p, NULL, LOG_SUPPLEMENT_UNDO_RECORD, length, data, tde_algo);
 
   free_and_init (data);
 
@@ -5433,7 +5490,7 @@ log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recd
 void
 log_append_supplemental_oos_copy (THREAD_ENTRY * thread_p, int length, const void *data, TDE_ALGORITHM tde_algo)
 {
-  log_append_supplemental_info_internal (thread_p, LOG_SUPPLEMENT_OOS_COPY, length, data, tde_algo);
+  log_append_supplemental_info_internal (thread_p, NULL, LOG_SUPPLEMENT_OOS_COPY, length, data, tde_algo);
 }
 
 int

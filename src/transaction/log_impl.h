@@ -610,6 +610,8 @@ struct log_tdes
   log_postpone_cache m_log_postpone_cache;
 
   bool has_supplemental_log;	/* Checks if supplemental log has been appended within the transaction */
+  LOG_LSA last_supp_item_lsa;	/* LSA of the last DML or DDL supplemental record of the transaction; a partial
+				 * rollback that starts before it appends LOG_SUPPLEMENT_ROLLBACK_TO */
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
   INT64 ddl_start_time;		/* query_start_time of the DDL, given back when a query run by the DDL ends */

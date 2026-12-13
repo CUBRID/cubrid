@@ -1830,6 +1830,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->suppress_replication = 0;
   tdes->m_log_postpone_cache.reset ();
   tdes->has_supplemental_log = false;
+  LSA_SET_NULL (&tdes->last_supp_item_lsa);
   if (tdes->ddl_sql_user_text != NULL)
     {
       char *old_text;
@@ -1980,6 +1981,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->snapshot_exporter_trid = NULL_TRANID;
 
   tdes->has_supplemental_log = false;
+  LSA_SET_NULL (&tdes->last_supp_item_lsa);
 
   LSA_SET_NULL (&tdes->rcv.tran_start_postpone_lsa);
   LSA_SET_NULL (&tdes->rcv.sysop_start_postpone_lsa);
@@ -7647,5 +7649,6 @@ log_tdes::copy_to (LOG_TDES & dest) const
   this->m_log_postpone_cache.copy_to (dest.m_log_postpone_cache);	// log_postpone_cache
 
   REPLACE_COPY_2_DEST (dest, has_supplemental_log);
+  REPLACE_COPY_2_DEST (dest, last_supp_item_lsa);
 }
 // *INDENT-ON*
