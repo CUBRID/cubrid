@@ -363,6 +363,7 @@ class cdc_rollback_ranges
 {
   public:
     void add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa);
+    void add_kept (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa);
     bool is_undone (const LOG_LSA &lsa) const;
     bool empty () const
     {
@@ -371,17 +372,22 @@ class cdc_rollback_ranges
     void clear ()
     {
       m_ranges.clear ();
+      m_kept.clear ();
     }
 
   private:
     std::vector<std::pair<LOG_LSA, LOG_LSA>> m_ranges;	/* (start, end), disjoint, sorted by start */
+    /* committed system operations of the transaction: every partial rollback skips them */
+    std::vector<std::pair<LOG_LSA, LOG_LSA>> m_kept;
 };
 // *INDENT-ON*
 
 extern SCAN_CODE cdc_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa,
 				      RECDES * undo_recdes);
-extern int cdc_get_rollback_to_start_lsa (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa,
-					  LOG_LSA * start_lsa);
+extern bool cdc_parse_rollback_to (const char *data, int length, LOG_LSA * start_lsa,
+				   std::vector<std::pair<LOG_LSA, LOG_LSA>> *kept);
+extern int cdc_get_rollback_to (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa, LOG_LSA * start_lsa,
+				std::vector<std::pair<LOG_LSA, LOG_LSA>> *kept);
 
 extern int cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recdes, LOG_LSA * redo_lsa,
 			   RECDES * redo_recdes, bool is_flashback);

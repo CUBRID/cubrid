@@ -269,6 +269,7 @@ static LOG_LSA log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, L
 						      TDE_ALGORITHM tde_algo);
 static void log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 						 const LOG_LSA * start_lsa);
+static void log_note_supplemental_kept_range (LOG_TDES * tdes, const LOG_REC_SYSOP_END * sysop_end);
 static void log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
 static void log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
 static void log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * eot_lsa,
@@ -392,8 +393,11 @@ static int cdc_find_primary_key (THREAD_ENTRY * thread_p, OID classoid, int repr
 static int cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry);
 static int cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry);
 static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY * timer_entry);
+// *INDENT-OFF*
 static int cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_start_lsa,
+					 const std::vector<std::pair<LOG_LSA, LOG_LSA>> &kept,
 					 CDC_LOGINFO_ENTRY * dcl_entry);
+// *INDENT-ON*
 static int cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA lsa, int trid, char **user);
 static int cdc_compare_undoredo_dbvalue (const db_value * new_value, const db_value * old_value);
 static int cdc_put_value_to_loginfo (db_value * new_value, char **ptr);
@@ -4230,6 +4234,8 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
       /* log system operation end */
       log_append_sysop_end (thread_p, tdes, log_record, data_size, data);
 
+      log_note_supplemental_kept_range (tdes, log_record);
+
       /* Remember last partial result */
       LSA_COPY (&tdes->tail_topresult_lsa, &tdes->tail_lsa);
     }
@@ -5375,6 +5381,9 @@ static void
 log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * start_lsa)
 {
   LOG_LSA lsa;
+  int num_kept = 0;
+  int length;
+  char *data, *ptr;
 
   if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) <= 0 || LSA_ISNULL (&tdes->last_supp_item_lsa)
       || !LSA_GT (&tdes->last_supp_item_lsa, start_lsa))
@@ -5383,12 +5392,97 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
       return;
     }
 
-  lsa = log_append_supplemental_info_internal (thread_p, tdes, LOG_SUPPLEMENT_ROLLBACK_TO, sizeof (LOG_LSA), start_lsa,
+  /* | start_lsa | num_kept | (kept start, kept end) * num_kept |: the committed system operations the rollback
+   * skipped. The ones that end before start_lsa are out of the rollback. */
+  // *INDENT-OFF*
+  for (const auto &kept : tdes->supp_kept_ranges)
+    {
+      if (*start_lsa < kept.second)
+	{
+	  num_kept++;
+	}
+    }
+  // *INDENT-ON*
+
+  length = sizeof (LOG_LSA) + sizeof (int) + num_kept * 2 * sizeof (LOG_LSA);
+  data = (char *) malloc (length);
+  if (data == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
+      /* The undone changes would be given as committed ones. */
+      assert_release (false);
+      return;
+    }
+
+  ptr = data;
+  memcpy (ptr, start_lsa, sizeof (LOG_LSA));
+  ptr += sizeof (LOG_LSA);
+  memcpy (ptr, &num_kept, sizeof (int));
+  ptr += sizeof (int);
+  // *INDENT-OFF*
+  for (const auto &kept : tdes->supp_kept_ranges)
+    {
+      if (*start_lsa < kept.second)
+	{
+	  memcpy (ptr, &kept.first, sizeof (LOG_LSA));
+	  ptr += sizeof (LOG_LSA);
+	  memcpy (ptr, &kept.second, sizeof (LOG_LSA));
+	  ptr += sizeof (LOG_LSA);
+	}
+    }
+  // *INDENT-ON*
+
+  lsa = log_append_supplemental_info_internal (thread_p, tdes, LOG_SUPPLEMENT_ROLLBACK_TO, length, data,
 					       TDE_ALGORITHM_NONE);
+  free_and_init (data);
   if (LSA_ISNULL (&lsa))
     {
       /* The undone changes would be given as committed ones. */
       assert_release (false);
+    }
+}
+
+/*
+ * log_note_supplemental_kept_range - keep track of the system operations a partial rollback will skip
+ *
+ *   sysop_end (in): the end record just appended (tdes->tail_lsa)
+ *
+ * NOTE: log_rollback skips a committed system operation and undoes a logical one. The items of cdc and flashback
+ *       logged in a committed one stay after a partial rollback; the ones in a logical one are undone.
+ */
+static void
+log_note_supplemental_kept_range (LOG_TDES * tdes, const LOG_REC_SYSOP_END * sysop_end)
+{
+  if (LSA_ISNULL (&tdes->last_supp_item_lsa))
+    {
+      return;
+    }
+
+  switch (sysop_end->type)
+    {
+    case LOG_SYSOP_END_COMMIT:
+      if (LSA_GT (&tdes->last_supp_item_lsa, &sysop_end->lastparent_lsa))
+	{
+	  tdes->supp_kept_ranges.emplace_back (sysop_end->lastparent_lsa, tdes->tail_lsa);
+	}
+      break;
+
+    case LOG_SYSOP_END_LOGICAL_UNDO:
+    case LOG_SYSOP_END_LOGICAL_MVCC_UNDO:
+      {
+	// *INDENT-OFF*
+	auto &ranges = tdes->supp_kept_ranges;
+	ranges.erase (std::remove_if (ranges.begin (), ranges.end (),
+				      [sysop_end] (const std::pair<LOG_LSA, LOG_LSA> &kept)
+				      {
+					return sysop_end->lastparent_lsa <= kept.first;
+				      }), ranges.end ());
+	// *INDENT-ON*
+      }
+      break;
+
+    default:
+      break;
     }
 }
 
@@ -11967,17 +12061,19 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	  case LOG_SUPPLEMENT_ROLLBACK_TO:
 	    {
 	      LOG_LSA rollback_start_lsa;
+	      // *INDENT-OFF*
+	      std::vector<std::pair<LOG_LSA, LOG_LSA>> kept;
+	      // *INDENT-ON*
 
 	      /* made for every session: the consumer drops it for a client that did not ask for it */
-	      if (supplement_length != sizeof (LOG_LSA))
+	      if (!cdc_parse_rollback_to (supplement_data, supplement_length, &rollback_start_lsa, &kept))
 		{
 		  assert (false);
 		  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, cur_log_rec_lsa.pageid);
 		  error = ER_LOG_PAGE_CORRUPTED;
 		  goto error;
 		}
-	      memcpy (&rollback_start_lsa, supplement_data, sizeof (LOG_LSA));
-	      error = cdc_make_rollback_to_loginfo (trid, tran_user, &rollback_start_lsa, log_info_entry);
+	      error = cdc_make_rollback_to_loginfo (trid, tran_user, &rollback_start_lsa, kept, log_info_entry);
 	      if (error != ER_CDC_LOGINFO_ENTRY_GENERATED)
 		{
 		  goto error;
@@ -12316,9 +12412,23 @@ cdc_rollback_ranges::add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa)
   m_ranges.emplace (it, start_lsa, end_lsa);
 }
 
+void
+cdc_rollback_ranges::add_kept (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa)
+{
+  m_kept.emplace_back (start_lsa, end_lsa);
+}
+
 bool
 cdc_rollback_ranges::is_undone (const LOG_LSA &lsa) const
 {
+  for (const auto &kept : m_kept)
+    {
+      if (kept.first < lsa && lsa < kept.second)
+	{
+	  return false;
+	}
+    }
+
   /* the last range that starts before lsa */
   auto it = std::lower_bound (m_ranges.begin (), m_ranges.end (), lsa,
                               [] (const std::pair<LOG_LSA, LOG_LSA> &range, const LOG_LSA &lsa)
@@ -12337,19 +12447,69 @@ cdc_rollback_ranges::is_undone (const LOG_LSA &lsa) const
 // *INDENT-ON*
 
 /*
- * cdc_get_rollback_to_start_lsa - read the start lsa of a LOG_SUPPLEMENT_ROLLBACK_TO record
+ * cdc_parse_rollback_to - read the data of a LOG_SUPPLEMENT_ROLLBACK_TO record
+ *
+ * return: false if the data is not of the record
+ *
+ *   data, length (in): the supplemental data
+ *   start_lsa (out): the lsa the partial rollback went back to
+ *   kept (out): (start, end) of the committed system operations it skipped
+ */
+bool
+cdc_parse_rollback_to (const char *data, int length, LOG_LSA * start_lsa,
+		       std::vector<std::pair<LOG_LSA, LOG_LSA>> *kept)
+{
+  int num_kept;
+
+  kept->clear ();
+
+  if (length < (int) (sizeof (LOG_LSA) + sizeof (int)))
+    {
+      return false;
+    }
+
+  memcpy (start_lsa, data, sizeof (LOG_LSA));
+  data += sizeof (LOG_LSA);
+  memcpy (&num_kept, data, sizeof (int));
+  data += sizeof (int);
+
+  if (num_kept < 0 || length != (int) (sizeof (LOG_LSA) + sizeof (int) + num_kept * 2 * sizeof (LOG_LSA)))
+    {
+      return false;
+    }
+
+  for (int i = 0; i < num_kept; i++)
+    {
+      LOG_LSA kept_start, kept_end;
+
+      memcpy (&kept_start, data, sizeof (LOG_LSA));
+      data += sizeof (LOG_LSA);
+      memcpy (&kept_end, data, sizeof (LOG_LSA));
+      data += sizeof (LOG_LSA);
+      kept->emplace_back (kept_start, kept_end);
+    }
+
+  return true;
+}
+
+/*
+ * cdc_get_rollback_to - read a LOG_SUPPLEMENT_ROLLBACK_TO record
  *
  * return: NO_ERROR or error code
  *
  *   log_page_p (in/out): log page buffer
  *   lsa (in): lsa of the LOG_SUPPLEMENTAL_INFO record
  *   start_lsa (out): the lsa the partial rollback went back to
+ *   kept (out): (start, end) of the committed system operations it skipped
  */
 int
-cdc_get_rollback_to_start_lsa (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa, LOG_LSA * start_lsa)
+cdc_get_rollback_to (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa, LOG_LSA * start_lsa,
+		     std::vector<std::pair<LOG_LSA, LOG_LSA>> *kept)
 {
   RECDES recdes = RECDES_INITIALIZER;
-  char data[sizeof (recdes.type) + sizeof (LOG_LSA)];
+  char *data;
+  int length;
+  bool parsed;
 
   if (cdc_get_undo_record (thread_p, log_page_p, lsa, &recdes) != S_SUCCESS)
     {
@@ -12360,18 +12520,27 @@ cdc_get_rollback_to_start_lsa (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, L
       return ER_FAILED;
     }
 
-  if (sizeof (recdes.type) + recdes.length != sizeof (LOG_LSA))
+  length = sizeof (recdes.type) + recdes.length;
+  data = (char *) malloc (length);
+  if (data == NULL)
     {
       free_and_init (recdes.data);
-      assert (false);
-      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, lsa.pageid);
-      return ER_LOG_PAGE_CORRUPTED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
   CDC_MAKE_SUPPLEMENT_DATA (data, recdes);
   free_and_init (recdes.data);
 
-  memcpy (start_lsa, data, sizeof (LOG_LSA));
+  parsed = cdc_parse_rollback_to (data, length, start_lsa, kept);
+  free_and_init (data);
+
+  if (!parsed)
+    {
+      assert (false);
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, lsa.pageid);
+      return ER_LOG_PAGE_CORRUPTED;
+    }
 
   return NO_ERROR;
 }
@@ -15328,11 +15497,15 @@ error:
  *
  *   rollback_start_lsa (in): the partial rollback undid what the transaction logged after this lsa
  *
- * NOTE: | dcl header (CDC_ROLLBACK_TO, no time is logged for it: 0) | rollback_start_lsa |. The receiver drops the
- *       items of the transaction whose lsa is between rollback_start_lsa and the lsa of this item.
+ * NOTE: | dcl header (CDC_ROLLBACK_TO, no time is logged for it: 0) | rollback_start_lsa | num_kept |
+ *       (kept start, kept end) * num_kept |. The receiver drops the items of the transaction whose lsa is between
+ *       rollback_start_lsa and the lsa of this item, but the ones in a kept range of any partial rollback of it.
  */
+// *INDENT-OFF*
 static int
-cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_start_lsa, CDC_LOGINFO_ENTRY * dcl_entry)
+cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_start_lsa,
+			      const std::vector<std::pair<LOG_LSA, LOG_LSA>> &kept, CDC_LOGINFO_ENTRY * dcl_entry)
+// *INDENT-ON*
 {
   char *ptr, *start_ptr;
   int length;
@@ -15340,12 +15513,12 @@ cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_sta
   INT64 start_lsa_value;
 
   length = OR_INT_SIZE + OR_INT_SIZE + or_packed_string_length (user, NULL) + OR_INT_SIZE + OR_INT_SIZE
-    + OR_BIGINT_SIZE + OR_BIGINT_SIZE;
+    + OR_BIGINT_SIZE + OR_BIGINT_SIZE + OR_INT_SIZE + (int) kept.size () * 2 * OR_BIGINT_SIZE;
 
-  loginfo_buf = (char *) malloc (length + MAX_ALIGNMENT * 3);
+  loginfo_buf = (char *) malloc (length + MAX_ALIGNMENT * (3 + 2 * (int) kept.size ()));
   if (loginfo_buf == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length + MAX_ALIGNMENT * 3);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length + MAX_ALIGNMENT * (3 + 2 * (int) kept.size ()));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
@@ -15360,6 +15533,18 @@ cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_sta
   ptr = or_pack_int (ptr, CDC_ROLLBACK_TO);
   ptr = or_pack_int64 (ptr, 0);
   ptr = or_pack_int64 (ptr, start_lsa_value);
+  ptr = or_pack_int (ptr, (int) kept.size ());
+  // *INDENT-OFF*
+  for (const auto &range : kept)
+    {
+      INT64 kept_value;
+
+      memcpy (&kept_value, &range.first, sizeof (LOG_LSA));
+      ptr = or_pack_int64 (ptr, kept_value);
+      memcpy (&kept_value, &range.second, sizeof (LOG_LSA));
+      ptr = or_pack_int64 (ptr, kept_value);
+    }
+  // *INDENT-ON*
   dcl_entry->length = ptr - start_ptr;
   or_pack_int (start_ptr, dcl_entry->length);
 

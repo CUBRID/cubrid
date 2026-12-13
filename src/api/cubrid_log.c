@@ -2081,12 +2081,31 @@ cubrid_log_make_dcl (char **data_info, DCL * dcl)
   ptr = or_unpack_int64 (ptr, &dcl->timestamp);
 
   dcl->rollback_start_lsa = 0;
+  dcl->num_kept_ranges = 0;
+  dcl->kept_ranges = NULL;
   if (dcl->dcl_type == CUBRID_LOG_DCL_ROLLBACK_TO)
     {
-      INT64 start_lsa;
+      INT64 lsa_value;
+      int num_kept, i;
 
-      ptr = or_unpack_int64 (ptr, &start_lsa);
-      dcl->rollback_start_lsa = cubrid_log_lsa_order (start_lsa);
+      ptr = or_unpack_int64 (ptr, &lsa_value);
+      dcl->rollback_start_lsa = cubrid_log_lsa_order (lsa_value);
+
+      ptr = or_unpack_int (ptr, &num_kept);
+      if (num_kept > 0)
+	{
+	  dcl->kept_ranges = (uint64_t *) malloc (sizeof (uint64_t) * 2 * num_kept);
+	  if (dcl->kept_ranges == NULL)
+	    {
+	      return CUBRID_LOG_FAILED_MALLOC;
+	    }
+	  for (i = 0; i < 2 * num_kept; i++)
+	    {
+	      ptr = or_unpack_int64 (ptr, &lsa_value);
+	      dcl->kept_ranges[i] = cubrid_log_lsa_order (lsa_value);
+	    }
+	  dcl->num_kept_ranges = num_kept;
+	}
     }
 
   *data_info = ptr;
@@ -2399,7 +2418,11 @@ cubrid_log_clear_data_item (DATA_ITEM_TYPE data_item_type, CUBRID_DATA_ITEM * da
       break;
 
     case DATA_ITEM_TYPE_DCL:
-      /* nothing to do */
+      if (data_item->dcl.kept_ranges != NULL)
+	{
+	  free_and_init (data_item->dcl.kept_ranges);
+	}
+      data_item->dcl.num_kept_ranges = 0;
       break;
 
     case DATA_ITEM_TYPE_TIMER:

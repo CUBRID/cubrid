@@ -590,9 +590,25 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 	      case LOG_SUPPLEMENT_ROLLBACK_TO:
 		{
 		  LOG_LSA rollback_start_lsa;
+		  // *INDENT-OFF*
+		  std::vector<std::pair<LOG_LSA, LOG_LSA>> kept;
+		  // *INDENT-ON*
 
-		  memcpy (&rollback_start_lsa, supplement_data, sizeof (LOG_LSA));
+		  if (!cdc_parse_rollback_to (supplement_data, supplement_length, &rollback_start_lsa, &kept))
+		    {
+		      assert (false);
+		      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, cur_log_rec_lsa.pageid);
+		      error = ER_LOG_PAGE_CORRUPTED;
+		      goto exit;
+		    }
+
 		  undone[trid].add (rollback_start_lsa, cur_log_rec_lsa);
+		  // *INDENT-OFF*
+		  for (const auto &range : kept)
+		    {
+		      undone[trid].add_kept (range.first, range.second);
+		    }
+		  // *INDENT-ON*
 
 		  break;
 		}
@@ -934,6 +950,9 @@ flashback_scan_transaction (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT *
 	  LOG_LSA rec_lsa = cur_log_rec_lsa;
 	  LOG_REC_SUPPLEMENT *supplement;
 	  LOG_LSA rollback_start_lsa;
+	  // *INDENT-OFF*
+	  std::vector<std::pair<LOG_LSA, LOG_LSA>> kept;
+	  // *INDENT-ON*
 
 	  LOG_READ_ADD_ALIGN (thread_p, sizeof (*log_rec_header), &rec_lsa, log_page_p);
 	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (*supplement), &rec_lsa, log_page_p);
@@ -941,12 +960,18 @@ flashback_scan_transaction (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT *
 
 	  if (supplement->rec_type == LOG_SUPPLEMENT_ROLLBACK_TO)
 	    {
-	      error = cdc_get_rollback_to_start_lsa (thread_p, log_page_p, cur_log_rec_lsa, &rollback_start_lsa);
+	      error = cdc_get_rollback_to (thread_p, log_page_p, cur_log_rec_lsa, &rollback_start_lsa, &kept);
 	      if (error != NO_ERROR)
 		{
 		  goto error;
 		}
 	      context->undone.add (rollback_start_lsa, cur_log_rec_lsa);
+	      // *INDENT-OFF*
+	      for (const auto &range : kept)
+		{
+		  context->undone.add_kept (range.first, range.second);
+		}
+	      // *INDENT-ON*
 	    }
 	}
     }

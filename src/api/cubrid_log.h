@@ -107,9 +107,12 @@ struct dcl
   int dcl_type;
   time_t timestamp;		/* 0 for CUBRID_LOG_DCL_ROLLBACK_TO */
   /* CUBRID_LOG_DCL_ROLLBACK_TO: the transaction undid the items it made after this lsa (rollback_start_lsa < item lsa
-   * < the lsa of this item): drop them. Compare as integers, like CUBRID_LOG_ITEM.lsa; 0 is the start of the
-   * transaction. */
+   * < the lsa of this item): drop them, but the ones in a kept range (start < item lsa < end) of this or any other
+   * CUBRID_LOG_DCL_ROLLBACK_TO of the transaction - a change committed on its own, like INCR, stays. Compare as
+   * integers, like CUBRID_LOG_ITEM.lsa; 0 is the start of the transaction. */
   uint64_t rollback_start_lsa;
+  int num_kept_ranges;
+  uint64_t *kept_ranges;	/* start and end of each kept range: 2 * num_kept_ranges values */
 };
 
 typedef struct timer TIMER;
