@@ -854,13 +854,14 @@ namespace fold_test
 
   // An item killed at its ctest TIMEOUT leaves no trace of where it stood: a binary still running after
   // FOLD_TEST_STACKS_AFTER seconds (50, under the TIMEOUT of 60) lists its children and the programs of its slot's
-  // roots and prints its own and its children's stacks (gdb); the roots' daemons only 7 s later, since gdb stops a
-  // process while it reads it and a loaded HA item passes at up to 59 s.
+  // roots and prints its own and its children's stacks (gdb); the roots' daemons, servers first, only 4 s later,
+  // since gdb stops a process while it reads it and a loaded HA item passes at up to 59 s.
   inline void stacks_on_hang ()
   {
     std::thread ([]
     {
       std::this_thread::sleep_for (std::chrono::seconds (std::stoi (env_or ("FOLD_TEST_STACKS_AFTER", "50"))));
+      const auto daemons_at = std::chrono::steady_clock::now () + std::chrono::seconds (4);
       const std::string self = std::to_string (getpid ()), root_mark = "CUBRID=" + env_or ("FOLD_TEST_RUN_DIR", "") + "/",
 			slot = "-" + env_or ("FOLD_TEST_PORT", "0");
       std::vector<std::string> pids = {self}, daemons;
@@ -890,7 +891,14 @@ namespace fold_test
 	      std::replace (command.begin (), command.end (), '\0', ' ');
 	      fprintf (stderr, "  pid %s ppid %d wchan %s: %s\n", pid.c_str (), parent,
 		       read_file (entry.path () / "wchan").c_str (), command.c_str ());
-	      (std::to_string (parent) == self ? pids : daemons).push_back (pid);
+	      if (std::to_string (parent) == self)
+		{
+		  pids.push_back (pid);
+		}
+	      else
+		{
+		  daemons.insert (read_file (entry.path () / "comm") == "cub_server\n" ? daemons.begin () : daemons.end (), pid);
+		}
 	    }
 	}
       const auto print_stacks = [] (const std::vector<std::string> &of)
@@ -902,8 +910,9 @@ namespace fold_test
 	    const pid_t child = fork ();
 	    if (child == 0)
 	      {
-		execlp ("gdb", "gdb", "-p", pid.c_str (), "-batch", "-nx", "-ex", "set pagination off", "-ex",
-			"thread apply all bt 30", (char *) NULL);
+		// sysroot /: a program in a namespace of its own (an HA node) is read from this view of its files
+		execlp ("gdb", "gdb", "-batch", "-nx", "-iex", "set sysroot /", "-p", pid.c_str (), "-ex", "set pagination off",
+			"-ex", "thread apply all bt 30", (char *) NULL);
 		_exit (127);
 	      }
 	    if (child > 0)
@@ -913,7 +922,7 @@ namespace fold_test
 	  }
       };
       print_stacks (pids);
-      std::this_thread::sleep_for (std::chrono::seconds (7));
+      std::this_thread::sleep_until (daemons_at);
       print_stacks (daemons);
     }).detach ();
   }
