@@ -108,6 +108,9 @@ class client_session_context
     FILE *render_stdout = nullptr;
     FILE *render_stderr = nullptr;
 
+    /* a driver session's SQL_LOG2 file while one of its statements executes (cas_sql_log2.c); NULL otherwise */
+    FILE *sql_log2_stdout = nullptr;
+
     /* client_compile TEST_CHANGE policy forwarded by a thin csql (-1 = inherit server) */
     int client_compile_test_mode = -1;
 
@@ -193,6 +196,9 @@ extern bool csc_has_method_callback_state (void);
 extern FILE **csc_render_stdout_slot (void);
 extern FILE **csc_render_stderr_slot (void);
 
+/* the SQL_LOG2 file slot a driver session's statement execution installs (cas_sql_log2.c) */
+extern FILE **csc_sql_log2_stdout_slot (void);
+
 /* a DB_PAGESIZE buffer of the bracketed session for a result's first-page copy; NULL outside a bracket or when
  * every buffer is busy.  cursor_free_list_id () gives it back through csc_first_page_release () (cursor.h) */
 extern char *csc_first_page_acquire (void);
@@ -207,7 +213,8 @@ extern char *csc_first_page_acquire (void);
 #endif /* SERVER_MODE */
 
 /* client-half message streams: the bracketed session's rendered stdout and stderr when a csql server request is
- * running, the tool's when the thread runs a thin tool's utility, the process's otherwise */
+ * running, its SQL_LOG2 file as stdout while a driver's statement executes, the tool's when the thread runs a thin
+ * tool's utility, the process's otherwise */
 #include <stdio.h>
 #if defined (SERVER_MODE)
 extern FILE *csc_render_stdout (void);

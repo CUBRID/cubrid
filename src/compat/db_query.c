@@ -3905,12 +3905,8 @@ db_query_plan_dump_fp_open ()
 	}
     }
 
-  if (query_Plan_dump_fp == NULL)
-    {
-      query_Plan_dump_fp = stdout;
-    }
-
-  return query_Plan_dump_fp;
+  /* stdout is not kept: in the server it names the stream of the request that prints (a csql's, a SQL_LOG2 file) */
+  return db_query_get_plan_dump_fp ();
 }
 
 /*

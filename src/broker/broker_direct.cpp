@@ -1146,6 +1146,7 @@ namespace brd
     snprintf (config.sql_log_user, sizeof (config.sql_log_user), "%s", shm->sql_log_user);
     snprintf (config.sql_log_client_ip, sizeof (config.sql_log_client_ip), "%s", shm->sql_log_client_ip);
     config.slow_log_mode = shm->slow_log_mode;
+    config.sql_log2 = shm->sql_log2;
     config.sql_log_max_size = shm->sql_log_max_size;
     config.access_log = shm->access_log;
     config.access_log_max_size = shm->access_log_max_size;

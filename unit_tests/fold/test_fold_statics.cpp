@@ -77,6 +77,7 @@ namespace
     "cas_optimization.c",
     "cas_schema_info.c",
     "cas_server_support.cpp",
+    "cas_sql_log2.c",
     "cas_ssl.c",
     "cas_str_like.c",
     "cas_util.c",
@@ -270,8 +271,8 @@ namespace
       "one crash handler writes at a time (atomic_flag)" },
     { "cas_server_support.cpp cas_shutdown_signo",
       "set once at server boot (cas_server_speaker_boot_init) or by a signal, read after" },
-    { "cas_server_support.cpp sql_log2_get_filename()::empty",
-      "an empty string nobody writes" },
+    { "cas_sql_log2.c log_count",
+      "atomic counter, read and incremented in one step" },
     { "cas_util.c ut_uchar2ipstr(unsigned char*)::ip_str",
       "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server" },
     { "class_object.c Template_area",
@@ -806,14 +807,6 @@ namespace
   // "<source> <function>", or "<source>" for every function of the file
   const std::map<std::string, std::string> CONSOLE_ALLOWED =
   {
-    { "cas_execute.c ux_execute",
-      "the SQL_LOG2 print of a driver's request (cas_sql_log2.h), never a tool's request" },
-    { "cas_execute.c ux_execute_all",
-      "the SQL_LOG2 print of a driver's request (cas_sql_log2.h), never a tool's request" },
-    { "cas_execute.c ux_execute_array",
-      "the SQL_LOG2 print of a driver's request (cas_sql_log2.h), never a tool's request" },
-    { "cas_execute.c ux_execute_batch",
-      "the SQL_LOG2 print of a driver's request (cas_sql_log2.h), never a tool's request" },
     { "client_session_context.cpp csc_render_stdout",
       "the server's own stdout, for a thread that runs no csql's request and no tool's utility" },
     { "log_applier.c",

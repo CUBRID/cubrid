@@ -913,10 +913,10 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 	      fn_ret = FN_KEEP_SESS;
 	      db_set_keep_session (true);
 	    }
-	  if (shm_appl->sql_log2 != as_info->cur_sql_log2)
+	  if (CAS_SHM_CFG (sql_log2) != as_info->cur_sql_log2)
 	    {
 	      sql_log2_end (false);
-	      as_info->cur_sql_log2 = shm_appl->sql_log2;
+	      as_info->cur_sql_log2 = CAS_SHM_CFG (sql_log2);
 	      sql_log2_init (broker_name, shm_as_index, as_info->cur_sql_log2, true);
 	    }
 	}

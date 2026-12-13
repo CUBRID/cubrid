@@ -382,6 +382,13 @@ foreach(test SqlLogSlowLogAndAccessLogOfConnection EverySessionWritesLogOfItsInd
   fold_item(test_fold_session_logs_${lower} test_fold_session_logs 60 "FoldSessionLogs.${test}")
 endforeach()
 
+# The broker's SQL_LOG2 (query plan log) of a session: test_fold_sql_log2.cpp, golden/sql_log2/.
+fold_binary(test_fold_sql_log2 CCI)
+foreach(test SessionWritesPlanOfEachStatement TwoSessionsWriteTwoFiles BrokerChangerTurnsPlanLogOnAndOff)
+  string(TOLOWER ${test} lower)
+  fold_item(test_fold_sql_log2_${lower} test_fold_sql_log2 60 "FoldSqlLog2.${test}")
+endforeach()
+
 # Which sessions write the SQL log, and the SQL a dying server leaves: test_fold_sql_log_units.cpp.
 fold_binary(test_fold_sql_log_units CCI)
 foreach(test OnlyNamedUsersAreLogged OnlyNamedClientAddressesAreLogged OneSessionIsTurnedOnByItsLogFileNumber

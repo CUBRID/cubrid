@@ -75,6 +75,7 @@
 #include "cas_log.h"		// the session's SQL, slow and access logs
 #include "cas_net_buf.h"
 #include "cas_protocol.h"
+#include "cas_sql_log2.h"	// the session's SQL_LOG2 file
 #include "cas_ssl.h"
 #include "broker_util.h"	// ut_get_ipv4_string
 #include "ddl_log.h"
@@ -643,6 +644,8 @@ namespace cubconn
 	    }
 	  cas_log_open (broker_name);
 	  cas_slow_log_open (broker_name);
+	  as_info->cur_sql_log2 = CAS_SHM_CFG (sql_log2);
+	  sql_log2_init (broker_name, shm_as_index, as_info->cur_sql_log2, false);
 	  cas_log_write_client_ip (client_ip);
 	}
 
@@ -1029,10 +1032,13 @@ retire:
 	  if (cas_log_is_open ())
 	    {
 	      cas_log_write_and_end (0, true, "disconnect");
+	      cas_log_write2 (sql_log2_get_filename ());
+	      cas_log_write_and_end (0, false, "STATE idle");
 	    }
 	  logddl_destroy ();
 	  cas_log_close (true);
 	  cas_slow_log_close ();
+	  sql_log2_end (true);
 	}
       cas_server_session_slot_end ();
       /* teardown order: drop any stream session or download handle still tied to this connection

@@ -127,6 +127,7 @@ namespace cubconn
       std::uint64_t sql_log_seq;
       std::int32_t sql_log_mode;
       std::int32_t slow_log_mode;
+      std::int32_t sql_log2;	/* SQL_LOG2: the plan of each statement into the session's own file */
       std::int32_t sql_log_max_size;
       std::int32_t access_log;
       std::int32_t access_log_max_size;

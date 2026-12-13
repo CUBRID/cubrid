@@ -23,8 +23,8 @@
  * CAS slot (as_info).  In the server a session is a thread: as_info is the thread's slot, the configuration is
  * the session's copy of what its broker sent with the handoff (cas_session_cfg), and shm_appl is one read-only
  * stub for the fields no broker configures here.  The session's SQL, slow and DDL logs are named after its
- * broker and an index it holds while it writes them; the access log and the ACCESS_CONTROL check of a CAS are
- * here too.  sql_log2 stays off: it redirects fd 1, which is the process's.
+ * broker and an index it holds while it writes them, and so is its SQL_LOG2 file (cas_sql_log2.c); the access
+ * log and the ACCESS_CONTROL check of a CAS are here too.
  */
 
 #if defined (SERVER_MODE)
@@ -132,7 +132,6 @@ cas_server_speaker_boot_init (const char *db_name)
   /* what no broker configures for a session of the server; the rest is cas_session_cfg */
   std::strncpy (shm->broker_name, "cub_server", BROKER_NAME_LEN - 1);
   shm->keep_connection = KEEP_CON_ON;
-  shm->sql_log2 = 0;
   shm->access_mode = READ_WRITE_ACCESS_MODE;
   shm->replica_only_flag = OFF;
   shm->cas_rctime = 0;
@@ -1146,53 +1145,6 @@ int
 uw_sem_destroy (sem_t *sem)
 {
   return sem_destroy (sem);
-}
-
-/* ------------------------------------------------------------------ */
-/* sql_log2: dup2 on fd 1 cannot be per-session — structurally off    */
-/* (#B1 fold note R3); the stubs keep the folded call sites linkable  */
-/* ------------------------------------------------------------------ */
-
-void
-sql_log2_init (char *, int, int, bool)
-{
-}
-
-char *
-sql_log2_get_filename (void)
-{
-  static char empty[] = "";
-  return empty;
-}
-
-void
-sql_log2_dup_stdout (void)
-{
-}
-
-void
-sql_log2_restore_stdout (void)
-{
-}
-
-void
-sql_log2_end (bool)
-{
-}
-
-void
-sql_log2_write (const char *, ...)
-{
-}
-
-void
-sql_log2_append_file (char *)
-{
-}
-
-void
-sql_log2_flush (void)
-{
 }
 
 #endif /* SERVER_MODE */

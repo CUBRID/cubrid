@@ -188,10 +188,10 @@ fn_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_I
     {
       cas_slow_log_reset (broker_name);
     }
-  if (shm_appl->sql_log2 != as_info->cur_sql_log2)
+  if (CAS_SHM_CFG (sql_log2) != as_info->cur_sql_log2)
     {
       sql_log2_end (false);
-      as_info->cur_sql_log2 = shm_appl->sql_log2;
+      as_info->cur_sql_log2 = CAS_SHM_CFG (sql_log2);
       sql_log2_init (broker_name, shm_as_index, as_info->cur_sql_log2, true);
     }
 
@@ -2386,9 +2386,11 @@ fn_con_close (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_
   cas_log_write (0, true, "con_close");
 #if defined (SERVER_MODE)
   /* The session's log is closed, and cut at its end, with the session.  Before the reply: a client that
-   * reads the log as soon as it disconnects must not meet the cut.  The line a CAS wrote after the reply
-   * is written here with it. */
+   * reads the log as soon as it disconnects must not meet the cut.  The lines a CAS wrote after the reply
+   * (the SQL_LOG2 file's name, the idle state) are written here with it. */
   cas_log_write_and_end (0, true, "disconnect");
+  cas_log_write2 (sql_log2_get_filename ());
+  cas_log_write_and_end (0, false, "STATE idle");
   cas_log_close (true);
 #endif
   net_buf_cp_int (net_buf, 0, NULL);

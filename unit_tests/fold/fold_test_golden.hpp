@@ -128,6 +128,8 @@ namespace fold_test
     //                                   written to golden/<suite>.baseline-diff ("<name> < line": the golden file
     //                                   alone has it, "<name> > line": the main line alone)
     //   FOLD_TEST_GOLDEN_BASELINE=check the same run must differ from the golden files by exactly those lines
+    //   FOLD_TEST_GOLDEN_BASELINE=golden the run on a main line install writes the golden files: what the main line
+    //                                   did is the expectation of the fold (a suite with no .baseline-diff)
     // So golden/<suite>.baseline-diff is the list of what the move changed for a user of the tool, and a run on a
     // main line install shows that it changed nothing else.
     inline void compare (const std::string &suite, const std::string &name, const std::string &normalized)
@@ -136,7 +138,7 @@ namespace fold_test
       const fs::path file = base / suite / name;
       const std::string kept = fs::exists (file) ? read_file (file) : std::string ();
       const std::string baseline = env_or ("FOLD_TEST_GOLDEN_BASELINE", "");
-      if (!baseline.empty ())
+      if (!baseline.empty () && baseline != "golden")
 	{
 	  const fs::path list = base / (suite + ".baseline-diff");
 	  std::vector<std::string> differs = lines_missing_in (kept, normalized, name + " <");
@@ -164,7 +166,7 @@ namespace fold_test
 	  EXPECT_EQ (differs, allowed) << list;
 	  return;
 	}
-      if (env_or ("FOLD_TEST_GOLDEN_WRITE", "0") == "1")
+      if (env_or ("FOLD_TEST_GOLDEN_WRITE", "0") == "1" || baseline == "golden")
 	{
 	  fs::create_directories (file.parent_path ());
 	  if (normalized.empty ())

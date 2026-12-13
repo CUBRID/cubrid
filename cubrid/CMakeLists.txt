@@ -798,8 +798,8 @@ endif(UNIX)
 # driver connection's session thread can run the CAS request loop in-process
 # (driver_session.cpp).  The per-CAS-process globals in these files are
 # thread-local under SERVER_MODE (CAS_TLS, cas_common_vars.h); shm reads are
-# served by the stub in cas_server_support.cpp.  cas_sql_log2.c (dup2 on fd 1)
-# is deliberately NOT folded — cas_server_support.cpp carries its no-op stubs.
+# served by the stub in cas_server_support.cpp.  cas_sql_log2.c writes a
+# session's SQL_LOG2 file through the client half's stdout, not through fd 1.
 # cas_ssl.c ends TLS for the driver sessions; OpenSSL comes with EP_LIBS.
 set(CAS_SPEAKER_SOURCES
   ${BROKER_DIR}/cas_dispatch.c
@@ -820,6 +820,7 @@ set(CAS_SPEAKER_SOURCES
   ${BROKER_DIR}/cas_optimization.c
   ${BROKER_DIR}/cas_xa.c
   ${BROKER_DIR}/cas_log.c
+  ${BROKER_DIR}/cas_sql_log2.c
   ${BROKER_DIR}/cas_ssl.c
   ${BROKER_DIR}/query_replace.c
   ${BROKER_DIR}/cas_server_support.cpp

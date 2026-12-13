@@ -277,6 +277,12 @@ csc_render_stderr_slot (void)
   return &csc_current ()->render_stderr;
 }
 
+FILE **
+csc_sql_log2_stdout_slot (void)
+{
+  return &csc_current ()->sql_log2_stdout;
+}
+
 extern void csql_capture_mark_flush (void);	/* cas_csql.cpp */
 
 int
@@ -297,6 +303,10 @@ csc_render_stdout (void)
   if (tl_Csc_active != NULL && tl_Csc_active->render_stdout != NULL)
     {
       return tl_Csc_active->render_stdout;
+    }
+  if (tl_Csc_active != NULL && tl_Csc_active->sql_log2_stdout != NULL)
+    {
+      return tl_Csc_active->sql_log2_stdout;
     }
   return util_server_stdout () != NULL ? util_server_stdout () : stdout;
 }
