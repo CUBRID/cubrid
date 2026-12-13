@@ -131,6 +131,7 @@ namespace cubthread
     , no_logging (false)
     , net_request_index (-1)
     , exec_token (NULL)
+    , exec_helper_token (NULL)
     , vacuum_worker (NULL)
     , sort_stats_active (false)
     , event_stats ()

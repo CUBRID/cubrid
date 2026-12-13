@@ -133,6 +133,15 @@ logtb_exec_begin (THREAD_ENTRY *thread_p)
   /* a client sends no request that moves its connection to another index (a 2PC attach) while one of it waits */
   assert (thread_p->conn_entry == NULL || thread_p->conn_entry->get_request_tran_index () == thread_p->tran_index);
   thread_p->exec_token = token;
+  /* A request of the transaction's own connection that starts under such a section is the SQL of a stored procedure
+   * the opener of the section calls (it waits for the reply to the callback). It takes turns with the helper
+   * requests as they do with each other. */
+  assert (thread_p->exec_helper_token == NULL);
+  if (token == &tdes->exec_token && tdes->helper_sections > 0)
+    {
+      tdes->helper_token.own (thread_p);
+      thread_p->exec_helper_token = &tdes->helper_token;
+    }
 #endif /* SERVER_MODE */
 }
 
@@ -140,6 +149,14 @@ void
 logtb_exec_end (THREAD_ENTRY *thread_p)
 {
 #if defined (SERVER_MODE)
+  if (thread_p->exec_helper_token != NULL)
+    {
+      if (!thread_p->exec_helper_token->give_back (thread_p))
+	{
+	  assert (false);
+	}
+      thread_p->exec_helper_token = NULL;
+    }
   if (thread_p->exec_token != NULL)
     {
       if (!thread_p->exec_token->give_back (thread_p))
@@ -163,7 +180,15 @@ logtb_exec_yield (THREAD_ENTRY *thread_p)
     {
       return false;
     }
-  return thread_p->exec_token->give_back (thread_p);
+  if (!thread_p->exec_token->give_back (thread_p))
+    {
+      return false;
+    }
+  if (thread_p->exec_helper_token != NULL && !thread_p->exec_helper_token->give_back (thread_p))
+    {
+      assert (false);
+    }
+  return true;
 #else /* SERVER_MODE */
   return false;
 #endif /* SERVER_MODE */
@@ -176,6 +201,10 @@ logtb_exec_resume (THREAD_ENTRY *thread_p, bool yielded)
   if (yielded)
     {
       thread_p->exec_token->own (thread_p);
+      if (thread_p->exec_helper_token != NULL)
+	{
+	  thread_p->exec_helper_token->own (thread_p);
+	}
     }
 #endif /* SERVER_MODE */
 }

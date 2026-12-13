@@ -375,15 +375,17 @@ extern "C"
    *
    * Note: a helper connection of the session answers the callbacks of such a procedure and runs its SQL in the
    *   transaction of the query. Not for a scan a parallel worker opens: parallel execution stays one level deep
-   *   below the thread that runs the request. Not for a statement that writes: its stored procedures may write
-   *   too (CBRD-27579, rule 3), and then several would at once.
+   *   below the thread that runs the request. Not for a request that runs under a section with helper connections
+   *   (the SQL of a stored procedure its opener calls): the helper connections of a query stay one level deep too.
+   *   Not for a statement that writes: its stored procedures may write too (CBRD-27579, rule 3), and then several
+   *   would at once.
    */
   static bool
   may_take_helper_connections (THREAD_ENTRY *thread_p, QUERY_ID query_id)
   {
     QMGR_QUERY_ENTRY *query_p;
 
-    if (thread_is_px_worker (thread_p))
+    if (thread_is_px_worker (thread_p) || thread_p->exec_helper_token != NULL)
       {
 	return false;
       }

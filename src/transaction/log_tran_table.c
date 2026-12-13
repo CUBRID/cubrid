@@ -1942,6 +1942,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->tran_abort_reason = TRAN_NORMAL;
 #if defined (SERVER_MODE)
   tdes->abort_deferred.store (false, std::memory_order_release);
+  tdes->helper_sections = 0;
 #endif /* SERVER_MODE */
   tdes->num_exec_queries = 0;
   tdes->ddl_sql_user_text = NULL;
