@@ -637,7 +637,7 @@ namespace cubload
     , m_pcontext_loaded (false)
     , m_is_partitioned_class (false)
     , m_buckets ()
-    , m_collected (0)
+    , m_bucket_slots (0)
     , m_rows (0)
     , m_row_reported (false)
   {
@@ -700,7 +700,7 @@ namespace cubload
 
     m_recdes_collected.clear ();
     m_retained_bytes = 0;
-    m_collected = 0;
+    m_bucket_slots = 0;
 
     if (m_pcontext_loaded)
       {
@@ -953,6 +953,7 @@ namespace cubload
 	    const std::size_t record_bytes = record.retained_bytes ();
 	    std::vector<heap_pending_record> &queue =
 		    m_is_partitioned_class ? m_buckets[partition_pos].records : m_recdes_collected;
+	    const std::size_t capacity_before = queue.capacity ();
 	    try
 	      {
 		queue.push_back (std::move (record));
@@ -966,12 +967,15 @@ namespace cubload
 		return;
 	      }
 	    m_retained_bytes += record_bytes;
-	    ++m_collected;
+	    if (m_is_partitioned_class)
+	      {
+		m_bucket_slots += queue.capacity () - capacity_before;
+	      }
 	    // Bound the queue by both compact records and out-of-row payloads. The rows of a partitioned class are
-	    // spread over the buckets of its partitions, so they are bounded by their count.
+	    // spread over the buckets of its partitions, so the slots of all their arrays are counted.
 	    // A single large input may exceed the limit and is flushed immediately.
 	    constexpr std::size_t retained_limit = 8 * 1024 * 1024;
-	    const std::size_t queued = m_is_partitioned_class ? m_collected : m_recdes_collected.capacity ();
+	    const std::size_t queued = m_is_partitioned_class ? m_bucket_slots : m_recdes_collected.capacity ();
 	    if (m_retained_bytes + queued * sizeof (heap_pending_record) >= retained_limit)
 	      {
 		flush_records ();
@@ -995,7 +999,7 @@ namespace cubload
     if (m_session.get_args ().syntax_check)
       {
 	// Safeguard as we do not need to insert any records during syntax check.
-	assert (m_recdes_collected.empty () && m_collected == 0);
+	assert (m_recdes_collected.empty () && m_bucket_slots == 0);
 	return;
       }
 
@@ -1036,7 +1040,11 @@ namespace cubload
 	      {
 		return;
 	      }
+	    // Free the array of the emptied bucket: kept, the arrays of the partitions that sorted input fills one after
+	    // another would add up past the limit (finish_line ()).
+	    std::vector<heap_pending_record> ().swap (bucket.records);
 	  }
+	m_bucket_slots = 0;
 
 	// An INSERT into a partitioned class also marks the class itself as modified, for the query cache
 	// (locator_insert_force ()); the partitions are marked by the inserts.
@@ -1049,7 +1057,6 @@ namespace cubload
     if (!m_session.is_failed ())
       {
 	m_retained_bytes = 0;
-	m_collected = 0;
       }
   }
 

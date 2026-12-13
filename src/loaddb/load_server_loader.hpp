@@ -156,8 +156,8 @@ namespace cubload
       // one bucket for each partition, in the order of m_pcontext.partitions; sized once for each batch, so that a
       // started scan cache never moves
       std::vector<partition_bucket> m_buckets;
-      // rows waiting in m_recdes_collected or in m_buckets
-      std::size_t m_collected;
+      // record slots that the arrays of m_buckets hold, used or not; flush_records () frees the arrays
+      std::size_t m_bucket_slots;
 
       std::size_t m_rows;
 
