@@ -1,6 +1,8 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 38d2ea1c3b..fe809259cf 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -1125,6 +1125,8 @@
+@@ -1188,6 +1188,8 @@ namespace cubconn
        return current_binding != nullptr && current_binding->reset_requested.load ();
      }
  
@@ -9,7 +11,7 @@
      bool
      registry_auto_finish (void)
      {
-@@ -1135,6 +1137,7 @@
+@@ -1198,6 +1200,7 @@ namespace cubconn
        UNIT_TEST_STEP ("adopt.auto.exit");
        /* from here no YIELD_TRY or reset takes this session */
        const bool yielded = current_binding->state.exchange (execution_state::closing) == execution_state::yielded;
@@ -17,12 +19,12 @@
        UNIT_TEST_STEP (yielded ? "adopt.auto.yield_ended" : "adopt.auto.finished");
        current_binding.reset ();
        current_group.reset ();
-@@ -1180,7 +1183,7 @@
+@@ -1243,7 +1246,7 @@ namespace cubconn
        }
        m->registry_cv.notify_all ();
        UNIT_TEST_STEP ("adopt.finish.erased");
 -      if (!found || direct)
 +      if (!found || direct || plant_yielded)
  	{
+ 	  UNIT_TEST_STEP ("adopt.finish.direct");
  	  m->active_finishers.fetch_sub (1);
- 	  UNIT_TEST_STEP ("adopt.finish.done");

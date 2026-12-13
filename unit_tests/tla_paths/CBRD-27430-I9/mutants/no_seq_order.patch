@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index e88a00067c..bf8d7d6409 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2002,7 +2002,7 @@ namespace cubconn
+ 		    continue;
+ 		  }
+ 		reply.affected++;
+-		newer = body.seq > binding.log_own.seq;
++		newer = true;
+ 		if (newer)
+ 		  {
+ 		    binding.log_own.seq = body.seq;

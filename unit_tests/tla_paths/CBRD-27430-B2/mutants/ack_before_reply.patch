@@ -1,0 +1,29 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index c783cc451e..4a93cfc265 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1810,6 +1810,11 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
+   adopt::msg_header reply_header;
+   char reply_body[64];
+   bool fd_transferred = false;
++  if (IS_SSL_CLIENT (job->driver_info))
++    {
++      int zero = 0;
++      (void) send_all (job->clt_sock_fd, &zero, sizeof (int));
++    }
+   const int handoff_result = channel_request (*ch, adopt::msg_op::HANDOFF, &body, sizeof (body), NULL, 0,
+ 			     job->clt_sock_fd, &reply_header, reply_body, sizeof (reply_body),
+ 			     &fd_transferred);
+@@ -1832,12 +1837,6 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
+     {
+       /* the channel reader admitted the token (slot + table) before it
+        * released this reply */
+-      if (IS_SSL_CLIENT (job->driver_info))
+-	{
+-	  /* the ack brd_park_client held back: the TLS handshake starts against the session that has the fd */
+-	  int zero = 0;
+-	  (void) send_all (job->clt_sock_fd, &zero, sizeof (int));
+-	}
+       m->shm->brd_num_handoffs++;	/* the dispatch thread only */
+       close (job->clt_sock_fd);	/* the server owns the connection now */
+       return;

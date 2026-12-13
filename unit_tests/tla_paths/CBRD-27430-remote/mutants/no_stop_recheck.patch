@@ -1,13 +1,13 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index 47e6bd9b00..441517b1aa 100644
+index 38d2ea1c3b..c6012c6ae9 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -1572,7 +1572,7 @@ namespace cubconn
+@@ -1674,7 +1674,7 @@ namespace cubconn
        {
  	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
  	std::lock_guard<std::mutex> reg_guard (m.registry_mutex);
--	if (m.stopping.load () || ch.fd < 0)
-+	if (ch.fd < 0)
+-	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false) || m.stopping.load () || ch.fd < 0)
++	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false) || ch.fd < 0)
  	  {
  	    refused = true;
  	  }

@@ -1,0 +1,21 @@
+diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
+index 6f4f443c77..54a03391b8 100644
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -1021,10 +1021,14 @@ cas_server_acl_check (const char *broker, const char *dbname, const char *dbuser
+       cas_server_acl_reload ();
+       guard.lock ();
+     }
++  const bool load_failed = cas_Acl_load_failed;
++  guard.unlock ();
++  UNIT_TEST_STEP ("acl.check.half");
++  guard.lock ();
+ #if defined (CUBRID_UNIT_TEST_ENABLED)
+-  bridge_acl_checked (cas_Acl_table, section, cas_Acl_load_failed);
++  bridge_acl_checked (cas_Acl_table, section, load_failed);
+ #endif
+-  if (cas_Acl_load_failed)
++  if (load_failed)
+     {
+       return -1;
+     }

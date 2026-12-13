@@ -1,0 +1,26 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index c6db19461d..c9c14402d9 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1043,7 +1043,6 @@ namespace cubconn
+ 	{
+ 	  return false;
+ 	}
+-      std::lock_guard<std::mutex> guard (m->registry_mutex);
+       UNIT_TEST_STEP ("skill.locked");
+ #if defined (CUBRID_UNIT_TEST_ENABLED)
+       for (auto *entry : bridge_registry_walk (m))
+@@ -1053,8 +1052,11 @@ namespace cubconn
+       for (const auto &pair : m->registry)
+ 	{
+ #endif
+-	  /* the pin holds the session's cleanup back: the descriptor is still the session's connection */
+-	  binding_pin pin (pair.second.binding);
++	  struct
++	  {
++	    int tran_index;
++	    int client_fd;
++	  } pin = { pair.second.binding->tran_index, pair.second.binding->client_fd };
+ 	  if (pin.tran_index == tran_index && pin.client_fd >= 0)
+ 	    {
+ #if defined (CUBRID_UNIT_TEST_ENABLED)

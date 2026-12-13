@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index e88a00067c..f239c414ee 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1882,7 +1882,7 @@ namespace cubconn
+ 	      bool newer;	/* the session has this conf or a later one when it is not newer */
+ 	      {
+ 		std::lock_guard<std::mutex> control_guard (binding.control_mutex);
+-		newer = config.seq > binding.config.seq;
++		newer = true;
+ 		if (newer)
+ 		  {
+ 		    binding.config = config;

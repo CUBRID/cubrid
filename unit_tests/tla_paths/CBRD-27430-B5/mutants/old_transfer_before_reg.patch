@@ -1,0 +1,35 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 38d2ea1c3b..5cbc5d774d 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1630,6 +1630,12 @@ namespace cubconn
+ 	start->cv.wait (start_guard, [&start] { return start->tid != 0; });
+ 	token = (std::uint32_t) start->tid;
+       }
++      /* the descriptor leaves the channel before registry_mutex, with no stopping recheck */
++      const int transferred_fd = ch.fd;
++      {
++	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
++	ch.fd = -1;
++      }
+       UNIT_TEST_STEP ("adopt.direct.prepped");
+ 
+       session_params params;
+@@ -1674,15 +1680,14 @@ namespace cubconn
+       {
+ 	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
+ 	std::lock_guard<std::mutex> reg_guard (m.registry_mutex);
+-	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false) || m.stopping.load () || ch.fd < 0)
++	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false))
+ 	  {
+ 	    refused = true;
+ 	  }
+ 	else
+ 	  {
+ 	    assert (m.registry.count (token) == 0);
+-	    const int client_fd = ch.fd;
+-	    ch.fd = -1;
++	    const int client_fd = transferred_fd;
+ 	    params.client_fd = client_fd;
+ 	    binding->client_fd = client_fd;
+ 

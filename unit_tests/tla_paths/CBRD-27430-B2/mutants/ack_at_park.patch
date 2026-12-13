@@ -1,0 +1,13 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index c783cc451e..7e45e4b188 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1603,6 +1603,8 @@ brd_park_client (SOCKET clt_sock_fd, const T_MAX_HEAP_NODE *job)
+       ssl_pc->deadline = 0;
+       std::memset (ssl_pc->db_info, 0, sizeof (ssl_pc->db_info));
+       std::strncpy (ssl_pc->db_info, m->ssl_db.c_str (), 32);
++      int zero = 0;
++      (void) send_all (clt_sock_fd, &zero, sizeof (int));
+       park_complete (*m, ssl_pc);
+       return;
+     }
