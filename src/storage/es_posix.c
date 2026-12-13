@@ -48,6 +48,7 @@ typedef int mode_t;
 #if defined (SERVER_MODE)
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
+#include "log_impl.h"		// for logtb_am_i_dba_client
 #endif // SERVER_MODE
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -447,6 +448,7 @@ es_is_lob_file_path (const char *path)
  *       carry it to a database whose lob_base_path is another directory. When resolve_link
  *       is true, such a path must still have that form once its links are resolved; a path
  *       that does not exist passes, and opening it fails as before the check.
+ *       A session of DBA passes any path, as before the check.
  */
 static int
 es_posix_check_client_path_internal (const char *path, bool resolve_link, char *io_path)
@@ -534,6 +536,18 @@ es_posix_check_client_path_internal (const char *path, bool resolve_link, char *
     }
 
 invalid:
+#if defined (SERVER_MODE)
+  /* DBA may name any file of the server host, as a loaddb input with an external LOB (^E) does; see CBRD-28554 */
+  if (path != NULL && path[0] != '\0' && strlen (path) < PATH_MAX
+      && logtb_am_i_dba_client (thread_get_thread_entry_info ()))
+    {
+      if (io_path != NULL)
+	{
+	  strcpy (io_path, path);
+	}
+      return NO_ERROR;
+    }
+#endif /* SERVER_MODE */
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, path != NULL ? path : "");
   return ER_ES_INVALID_PATH;
 }
