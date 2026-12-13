@@ -390,7 +390,8 @@ static int cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page
 static int cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * process_lsa, int *length,
 				     char **data, LOG_RCVINDEX rcvindex, bool is_redo);
 static int cdc_find_primary_key (THREAD_ENTRY * thread_p, OID classoid, int repr_id, int *num_attr, int **pk_attr_id);
-static int cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry);
+static int cdc_make_ddl_loginfo (char *supplement_data, int supplement_length, int trid, const char *user,
+				 CDC_LOGINFO_ENTRY * ddl_entry);
 static int cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry);
 static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY * timer_entry);
 // *INDENT-OFF*
@@ -5611,7 +5612,26 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
 
   sprintf (stmt, "SELECT SERIAL_NEXT_VALUE(%s, %d);", serial_name, cached_num);
 
-  data_len = OR_INT_SIZE + OR_INT_SIZE + OR_OID_SIZE + OR_OID_SIZE + OR_INT_SIZE + or_packed_string_length (stmt, NULL);
+  /* A serial value stays when a partial rollback undoes it: the write is redo-only (serial_update_serial_object), and
+   * undoing an ALTER keeps the values issued since (serial_rv_undo_ddl_update). Only undoing the create takes the
+   * serial away, so the record carries the lsa of the create when this transaction made the serial, or null. */
+  LOG_LSA created_lsa = LSA_INITIALIZER;
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (tdes != NULL && serial_oid != NULL)
+    {
+      for (auto it = tdes->supp_created_serials.rbegin (); it != tdes->supp_created_serials.rend (); ++it)
+	{
+	  if (OID_EQ (&it->first, serial_oid))
+	    {
+	      LSA_COPY (&created_lsa, &it->second);
+	      break;
+	    }
+	}
+    }
+
+  data_len = OR_INT_SIZE + OR_INT_SIZE + OR_OID_SIZE + OR_OID_SIZE + OR_INT_SIZE + or_packed_string_length (stmt, NULL)
+    + OR_LOG_LSA_ALIGNED_SIZE;
 
   supplemental_data = (char *) malloc (data_len + MAX_ALIGNMENT);
   if (supplemental_data == NULL)
@@ -5628,6 +5648,8 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
   ptr = or_pack_oid (ptr, serial_oid);
   ptr = or_pack_int (ptr, strlen (stmt));
   ptr = or_pack_string (ptr, stmt);
+  /* only a serial value record has it after the statement (cdc_make_ddl_loginfo) */
+  ptr = or_pack_log_lsa (ptr, &created_lsa);
 
   data_len = ptr - start_ptr;
 
@@ -5636,6 +5658,27 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
   free_and_init (supplemental_data);
 
   return NO_ERROR;
+}
+
+/*
+ * log_note_supplemental_serial_created () - remember where the transaction created a serial, for the serial value
+ *                                           records of it (log_append_supplemental_serial)
+ *
+ *   serial_oid(in): the _db_serial row just inserted
+ */
+void
+log_note_supplemental_serial_created (THREAD_ENTRY * thread_p, const OID * serial_oid)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes == NULL || LSA_ISNULL (&tdes->tail_lsa) || prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) <= 0)
+    {
+      return;
+    }
+
+  /* *INDENT-OFF* */
+  tdes->supp_created_serials.emplace_back (*serial_oid, tdes->tail_lsa);
+  /* *INDENT-ON* */
 }
 
 /*
@@ -11702,6 +11745,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
   RECDES redo_recdes = RECDES_INITIALIZER;
 
   LSA_COPY (&cur_log_rec_lsa, process_lsa);
+  LSA_COPY (&log_info_entry->item_lsa, process_lsa);
 
   log_page_p = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
 
@@ -12045,7 +12089,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
 	    break;
 	  case LOG_SUPPLEMENT_DDL:
-	    error = cdc_make_ddl_loginfo (supplement_data, trid, tran_user, log_info_entry);
+	    error = cdc_make_ddl_loginfo (supplement_data, supplement_length, trid, tran_user, log_info_entry);
 
 	    if (error == ER_CDC_IGNORE_LOG_INFO)
 	      {
@@ -12223,6 +12267,7 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
       log_info_entry.length = 0;
       LSA_SET_NULL (&log_info_entry.next_lsa);
       log_info_entry.is_rollback_to = false;
+      LSA_SET_NULL (&log_info_entry.item_lsa);
       log_info_entry.log_info = NULL;
 
       /* Re-sync to the requested extraction LSA.  When a new extraction LSA is
@@ -12326,7 +12371,7 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  tmp->length = log_info_entry.length;
 	  tmp->log_info = log_info_entry.log_info;
 	  tmp->is_rollback_to = log_info_entry.is_rollback_to;
-	  LSA_COPY (&tmp->item_lsa, &cur_log_rec_lsa);
+	  LSA_COPY (&tmp->item_lsa, &log_info_entry.item_lsa);
 	  LSA_COPY (&tmp->next_lsa, &process_lsa);
 	  LSA_COPY (&tmp->keep_lsa, &process_lsa);
           /* *INDENT-OFF* */
@@ -15258,9 +15303,11 @@ exit:
 }
 
 static int
-cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry)
+cdc_make_ddl_loginfo (char *supplement_data, int supplement_length, int trid, const char *user,
+		      CDC_LOGINFO_ENTRY * ddl_entry)
 {
-  /* supplemental data : | ddl type | obj type | class OID | object OID | statement length | statement | */
+  /* supplemental data : | ddl type | obj type | class OID | object OID | statement length | statement |
+   * and for a serial value (log_append_supplemental_serial) | lsa of the create of the serial, or null | */
 
   char *ptr, *start_ptr;
   int ddl_type, object_type;
@@ -15298,6 +15345,12 @@ cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOG
   ptr = or_unpack_oid (ptr, &oid);
   ptr = or_unpack_int (ptr, &statement_length);
   ptr = or_unpack_string_nocopy (ptr, &statement);
+
+  if (ptr - PTR_ALIGN (supplement_data, MAX_ALIGNMENT) + OR_LOG_LSA_ALIGNED_SIZE <= supplement_length)
+    {
+      /* a serial value goes only with the create of its serial */
+      ptr = or_unpack_log_lsa (ptr, &ddl_entry->item_lsa);
+    }
 
   cdc_log
     ("cdc_make_ddl_loginfo : started with trid:%d, transaction user:%s, class oid:(%d|%d|%d), ddl type:%d, object type:%d",

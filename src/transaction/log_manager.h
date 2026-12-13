@@ -190,6 +190,7 @@ extern int log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES 
 extern void log_append_supplemental_oos_copy (THREAD_ENTRY * thread_p, int length, const void *data,
 					      TDE_ALGORITHM tde_algo);
 
+extern void log_note_supplemental_serial_created (THREAD_ENTRY * thread_p, const OID * serial_oid);
 extern int log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name, int cached_num,
 					   OID * classoid, const OID * serial_oid);
 /*

@@ -616,6 +616,9 @@ struct log_tdes
   /* (lastparent, end) of the committed system operations with DML or DDL supplemental records in them: a partial
    * rollback skips them (log_rollback), so LOG_SUPPLEMENT_ROLLBACK_TO tells their items stay */
   std::vector<std::pair<LOG_LSA, LOG_LSA>> supp_kept_ranges;
+  /* (serial OID, an lsa just after its insert) of the serials the transaction created: a serial value record carries
+   * the lsa, as its item goes with the serial when a partial rollback undoes the create */
+  std::vector<std::pair<OID, LOG_LSA>> supp_created_serials;
   // *INDENT-ON*
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
@@ -883,7 +886,8 @@ typedef struct cdc_loginfo_entry
   /* Oldest log a resume from next_lsa reads: next_lsa, or the first pending log (dml_pending_lsa) of a transaction
    * whose next DML is logged after next_lsa. */
   LOG_LSA keep_lsa;
-  LOG_LSA item_lsa;		/* the log record the entry was made from */
+  LOG_LSA item_lsa;		/* the lsa a partial rollback undoes the entry by: the log record the entry was made from, the
+				 * create of the serial for a serial value, or null for a value that always stays */
   bool is_rollback_to;		/* the entry tells a partial rollback, which only a client that asked for it gets */
   int length;
   char *log_info;

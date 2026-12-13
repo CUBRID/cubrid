@@ -138,8 +138,10 @@ struct cubrid_log_item
   int data_item_type;
   CUBRID_DATA_ITEM data_item;
   CUBRID_LOG_ITEM *next;
-  uint64_t lsa;			/* where the item was logged, in log order as an integer (not the lsa of cubrid_log_extract);
-				 * 0 unless cubrid_log_set_partial_rollback (1) */
+  uint64_t lsa;			/* the position a CUBRID_LOG_DCL_ROLLBACK_TO judges the item by, in log order as an integer
+				 * (not the lsa of cubrid_log_extract): where the item was logged, but for a serial value
+				 * ("SELECT SERIAL_NEXT_VALUE") where the transaction created the serial, or 0 when it did
+				 * not, as the value stays; 0 unless cubrid_log_set_partial_rollback (1) */
 };
 
 #ifdef __cplusplus

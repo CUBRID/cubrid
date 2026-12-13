@@ -7282,6 +7282,11 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
     }
 #endif
 
+  if (OID_EQ (&real_class_oid, oid_Serial_class_oid))
+    {
+      log_note_supplemental_serial_created (thread_p, oid);
+    }
+
   *force_count = 1;
 
 error1:

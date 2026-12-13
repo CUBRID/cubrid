@@ -1832,6 +1832,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->has_supplemental_log = false;
   LSA_SET_NULL (&tdes->last_supp_item_lsa);
   tdes->supp_kept_ranges.clear ();
+  tdes->supp_created_serials.clear ();
   if (tdes->ddl_sql_user_text != NULL)
     {
       char *old_text;
@@ -1984,6 +1985,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->has_supplemental_log = false;
   LSA_SET_NULL (&tdes->last_supp_item_lsa);
   tdes->supp_kept_ranges.clear ();
+  tdes->supp_created_serials.clear ();
 
   LSA_SET_NULL (&tdes->rcv.tran_start_postpone_lsa);
   LSA_SET_NULL (&tdes->rcv.sysop_start_postpone_lsa);
@@ -7653,5 +7655,6 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, has_supplemental_log);
   REPLACE_COPY_2_DEST (dest, last_supp_item_lsa);
   dest.supp_kept_ranges = supp_kept_ranges;
+  dest.supp_created_serials = supp_created_serials;
 }
 // *INDENT-ON*
