@@ -718,6 +718,16 @@ TEST_F (FoldUtilLoad, Loaddb)
   rows ("ld53", "SELECT COUNT(*), SUM(a) FROM lt3");
 }
 
+// A line of the object file that the split of the server's session rejects: its message reaches the tool's stderr
+// and the tool's utility log, as the client that split the file printed it (#714)
+TEST_F (FoldUtilLoad, LoaddbFileErrorReachesTool)
+{
+  sql ("CREATE TABLE lc1 (a INT)");
+  put ("ld/obj-format", "%class [lc1] ([a])\n%format x\n1\n");
+  ld ("ldc1", {"-u", "dba", "-d", L ("obj-format"), T ()});
+  rows ("ldc1", "SELECT COUNT(*) FROM lc1");
+}
+
 TEST_F (FoldUtilLoad, LoaddbTwoAtOnce)
 {
   sql ("CREATE TABLE lt4 (a INT); CREATE TABLE lt5 (a INT)");
@@ -944,6 +954,13 @@ TEST_F (FoldUtilUnload, UnloaddbByThreadsAndProcesses)
 
 // Where the files go: the output path, the directory the tool runs in, relative paths, a directory
 // that cannot be written, and the mode a new file takes.
+// A hash file whose path cannot be made: the message reaches the tool's stderr, as the client that made the file
+// printed it (#714)
+TEST_F (FoldUtilUnload, UnloaddbHashFileErrorReachesTool)
+{
+  ul ("ulc1", {"--hash-file", U ("nodir/hf"), "-d", T ()});
+}
+
 TEST_F (FoldUtilUnload, UnloaddbPathsAndModes)
 {
   const std::string db = T ();

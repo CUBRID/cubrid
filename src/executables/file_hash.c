@@ -48,6 +48,12 @@
 #endif
 #endif
 
+#if defined (SERVER_MODE)
+/* what a thin command tool's utility prints here goes to the tool */
+#define UTIL_SERVER_TOOL_STREAMS
+#include "utility.h"
+#endif
+
 #define ISPOWER2(x) (((x) & (x-1)) == 0)
 
 /* in the server the unloads of several thin command tools hash at once, each on its session's thread */

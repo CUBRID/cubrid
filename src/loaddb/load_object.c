@@ -56,6 +56,11 @@
 #if defined(WINDOWS)
 #include "porting.h"
 #endif
+#if defined (SERVER_MODE)
+/* what a thin command tool's utility prints here goes to the tool */
+#define UTIL_SERVER_TOOL_STREAMS
+#include "utility.h"
+#endif
 
 #define MIGRATION_CHUNK 4096
 /* in the server the utilities run for thin command tools, each on its session's thread */

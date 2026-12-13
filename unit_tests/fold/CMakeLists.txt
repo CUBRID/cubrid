@@ -93,8 +93,11 @@ fold_binary(test_fold_statics)
 add_dependencies(test_fold_statics cubrid)
 target_compile_definitions(test_fold_statics PRIVATE
   FOLD_STATICS_OBJECT_DIR="${CMAKE_BINARY_DIR}/cubrid/CMakeFiles/cubrid.dir")
-add_test(NAME test_fold_statics COMMAND test_fold_statics)
+add_test(NAME test_fold_statics COMMAND test_fold_statics "--gtest_filter=FoldStatics.*")
 set_tests_properties(test_fold_statics PROPERTIES TIMEOUT 60 LABELS "fold")
+# what the code of a tool's utility prints goes to the tool, not to the server's own stdout or stderr (#714)
+add_test(NAME test_fold_tool_console COMMAND test_fold_statics "--gtest_filter=FoldToolConsole.*")
+set_tests_properties(test_fold_tool_console PROPERTIES TIMEOUT 60 LABELS "fold")
 
 # fold_item(<item> <binary> <timeout> <gtest filter>): one ctest item, and <item>_mc, the same tests on a
 # server with use_system_malloc=yes under glibc's MALLOC_CHECK_=3 MALLOC_PERTURB_=165.
@@ -257,12 +260,12 @@ endforeach()
 fold_binary(test_fold_util_load)
 foreach(test Compactdb CompactdbWhileClassIsLocked CompactdbDbaPassword CompactdbToolInterruptedAndKilled Loaddb
     LoaddbTwoAtOnce LoaddbDbaPasswordAndDatabaseNames LoaddbToolInterruptedAndKilled
-    LoaddbNoLoggingIndexLeavesOtherSessionsLogged)
+    LoaddbNoLoggingIndexLeavesOtherSessionsLogged LoaddbFileErrorReachesTool)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_util_load_${lower} test_fold_util_load 60 "FoldUtilLoad.${test}")
 endforeach()
 foreach(test Unloaddb UnloaddbByThreadsAndProcesses UnloaddbPathsAndModes UnloadedDataLoadsAgain
-    UnloaddbDbaPasswordAndDatabaseNames ServerDownAndStandalone)
+    UnloaddbDbaPasswordAndDatabaseNames ServerDownAndStandalone UnloaddbHashFileErrorReachesTool)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_util_load_${lower} test_fold_util_load 60 "FoldUtilUnload.${test}")
 endforeach()
@@ -275,12 +278,13 @@ endforeach()
 
 # loaddb and unloaddb as tools of another host (FOLD_TEST_REMOTE=1, golden/util_load_remote/): the same tests inside
 # a network namespace of their own (unshare -r -n, slirp4netns: no privilege), and the cases only such a tool has.
-foreach(test Loaddb LoaddbTwoAtOnce LoaddbDbaPasswordAndDatabaseNames LoaddbToolInterruptedAndKilled)
+foreach(test Loaddb LoaddbTwoAtOnce LoaddbDbaPasswordAndDatabaseNames LoaddbToolInterruptedAndKilled
+    LoaddbFileErrorReachesTool)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_util_remote_${lower} test_fold_util_load 60 "FoldUtilLoad.${test}" "FOLD_TEST_REMOTE=1")
 endforeach()
 foreach(test Unloaddb UnloaddbByThreadsAndProcesses UnloaddbPathsAndModes UnloadedDataLoadsAgain
-    UnloaddbDbaPasswordAndDatabaseNames RemoteToolFilesThatCannotBeUsed)
+    UnloaddbDbaPasswordAndDatabaseNames RemoteToolFilesThatCannotBeUsed UnloaddbHashFileErrorReachesTool)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_util_remote_${lower} test_fold_util_load 60 "FoldUtilUnload.${test}" "FOLD_TEST_REMOTE=1")
 endforeach()

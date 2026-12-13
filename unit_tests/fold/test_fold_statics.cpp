@@ -787,6 +787,112 @@ TEST (FoldStatics, EveryProcessVariableOfThreadedCodeIsSafeToShare)
   EXPECT_TRUE (stale.str ().empty ()) << "entries of the table that are no longer process variables:\n" << stale.str ();
 }
 
+// A utility a thin command tool asks for runs on a thread of the server: what it prints goes into the tool's streams
+// (util_server_stdout (), util_server_stderr (), UTIL_SERVER_TOOL_STREAMS of utility.h), never into the server's
+// own stdout or stderr, which nobody reads (#714). This test reads the server library's objects of that code and
+// lists every function that writes to the process's stdout or stderr itself: each must be in the table below, with
+// the reason no tool's utility reaches it.
+namespace
+{
+  const char *const CONSOLE_SOURCES[] =
+  {
+    "checksumdb.c",
+    "compactdb_cl.c",
+    "compactdb_common.c",
+    "extract_schema.cpp",
+    "file_hash.c",
+    "flashback_cl.c",
+    "ini_parser.c",
+    "load_common.cpp",
+    "load_db.c",
+    "load_object.c",
+    "memory_monitor_cl.cpp",
+    "unload_object.c",
+    "unload_object_file.c",
+    "unload_schema.c",
+    "unloaddb.c",
+    "util_common.c",
+    "util_cs.c"
+  };
+
+  const std::map<std::string, std::string> CONSOLE_ALLOWED =
+  {
+    { "util_common.c util_make_ha_conf",
+      "called by cubrid heartbeat and the SA tools, never in the server" },
+    { "util_common.c util_print_deprecated",
+      "called by a tool's own option parsing (addvoldb), never in the server" },
+    { "util_cs.c util_server_stderr",
+      "the server's own stderr, for a thread that runs no tool's utility" }
+  };
+
+  // "<function> <symbol>" of each write of one object file to the process's stdout or stderr
+  std::set<std::string> console_writes (const fs::path &object)
+  {
+    static const std::set<std::string> streams = {"stdout", "stderr", "printf", "vprintf", "puts", "putchar", "perror"};
+    std::set<std::string> found;
+    std::istringstream text (run ("objdump -dr --no-show-raw-insn '" + object.string () + "'"));
+    const std::regex function (R"(^[0-9a-f]+ <(.+)>:$)");
+    const std::regex reloc (R"(R_X86_64_\S+\s+([A-Za-z_][A-Za-z0-9_]*))");
+    std::string current;
+    for (std::string line; std::getline (text, line);)
+      {
+	std::smatch m;
+	if (std::regex_search (line, m, function))
+	  {
+	    current = demangle (m[1].str ().substr (0, m[1].str ().find ('.')));
+	    current = current.substr (0, current.find ('('));
+	  }
+	else if (std::regex_search (line, m, reloc) && streams.count (m[1]) != 0)
+	  {
+	    found.insert (current + " " + m[1].str ());
+	  }
+      }
+    return found;
+  }
+}
+
+TEST (FoldToolConsole, EveryWriteOfAToolsUtilityGoesToTheTool)
+{
+  const fs::path objects = FOLD_STATICS_OBJECT_DIR;
+  std::map<std::string, fs::path> by_source;
+  for (const auto &entry : fs::recursive_directory_iterator (objects))
+    {
+      const std::string name = entry.path ().filename ().string ();
+      if (name.size () > 2 && name.compare (name.size () - 2, 2, ".o") == 0)
+	{
+	  by_source[name.substr (0, name.size () - 2)] = entry.path ();
+	}
+    }
+  std::set<std::string> seen;
+  std::ostringstream unknown;
+  for (const char *source : CONSOLE_SOURCES)
+    {
+      const auto it = by_source.find (source);
+      ASSERT_NE (it, by_source.end ()) << "no object of " << source << " under " << objects;
+      for (const auto &write : console_writes (it->second))
+	{
+	  const std::string function = std::string (source) + " " + write.substr (0, write.rfind (' '));
+	  seen.insert (function);
+	  if (CONSOLE_ALLOWED.count (function) == 0)
+	    {
+	      unknown << "  " << source << " " << write << "\n";
+	    }
+	}
+    }
+  EXPECT_TRUE (unknown.str ().empty ()) << "writes to the server's own stdout or stderr in the code of a tool's "
+					"utility:\n" << unknown.str ();
+  std::ostringstream stale;
+  for (const auto &kv : CONSOLE_ALLOWED)
+    {
+      if (seen.count (kv.first) == 0)
+	{
+	  stale << "  " << kv.first << "\n";
+	}
+    }
+  EXPECT_TRUE (stale.str ().empty ()) << "entries of the table that no longer write to stdout or stderr:\n"
+				      << stale.str ();
+}
+
 int
 main (int argc, char **argv)
 {

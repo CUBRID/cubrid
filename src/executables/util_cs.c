@@ -5762,8 +5762,13 @@ util_get_class_oids_and_index_btid (dynamic_array * darray, const char *index_na
   oids = (OID *) malloc (sizeof (OID) * num_tables);
   if (oids == NULL)
     {
+#if defined (SERVER_MODE)
+      fprintf (util_Sv_err, "malloc: %s\n", strerror (errno));
+      util_server_log_write ("%s", utility_get_generic_message (MSGCAT_UTIL_GENERIC_NO_MEM));
+#else
       perror ("malloc");
       util_log_write_errid (MSGCAT_UTIL_GENERIC_NO_MEM);
+#endif
       return NULL;
     }
 

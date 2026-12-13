@@ -1185,7 +1185,8 @@ loaddb_thin (UTIL_FUNCTION_ARG * arg, load_args & args)
   status = csql_wire_utility (int_args, str_args);
   if (csql_wire_last_error (&msg) != NO_ERROR)
     {
-      print_log_msg (1, "%s\n", msg != NULL ? msg : "");
+      /* an error during the load: the client printed it to stderr (print_er_msg ()) */
+      fprintf (stderr, "%s\n", msg != NULL ? msg : "");
       util_log_write_errstr ("%s\n", msg != NULL ? msg : "");
       status = 3;
     }

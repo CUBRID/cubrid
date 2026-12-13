@@ -2103,13 +2103,14 @@ extern "C"
 #endif
 #endif				/* _UTILITY_H_ */
 
-#if defined (SERVER_MODE) && defined (UTIL_SERVER_TOOL_CONSOLE)
+#if defined (SERVER_MODE) && (defined (UTIL_SERVER_TOOL_CONSOLE) || defined (UTIL_SERVER_TOOL_STREAMS))
 /*
  * For a utility's file compiled into the server, included once more after its last header: the utility runs for a
- * thin command tool on its session's thread, so its console is the tool's. The files of the tool's command line it
- * opens itself (ADR 0083 decision 23): a relative path in the tool's directory, a new file with the tool's umask.
+ * thin command tool on its session's thread, so its console is the tool's (UTIL_SERVER_TOOL_STREAMS: a thread that
+ * runs no tool's utility keeps the server's stderr and has no stdout, so a file other threads run too prints to
+ * stderr alone). With UTIL_SERVER_TOOL_CONSOLE it also opens the files of the tool's command line itself (ADR 0083
+ * decision 23): a relative path in the tool's directory, a new file with the tool's umask.
  */
-#undef UTIL_SERVER_TOOL_CONSOLE
 #undef stdout
 #define stdout util_server_stdout ()
 #undef stderr
@@ -2117,11 +2118,16 @@ extern "C"
 #define printf(...) fprintf (stdout, __VA_ARGS__)
 #define vprintf(format, ap) vfprintf (stdout, format, ap)
 #define perror(s) fprintf (stderr, "%s: %s\n", (s), strerror (errno))
+#define util_log_write_errstr util_server_log_write
+#define util_log_write_errid(id) util_server_log_write (utility_get_generic_message (id))
+#undef UTIL_SERVER_TOOL_STREAMS
+#endif
+
+#if defined (SERVER_MODE) && defined (UTIL_SERVER_TOOL_CONSOLE)
+#undef UTIL_SERVER_TOOL_CONSOLE
 #define fopen(path, mode) util_server_fopen (path, mode)
 #define fopen_ex(path, mode) util_server_fopen (path, mode)
 #define remove(path) util_server_remove (path)
 #define unlink(path) util_server_remove (path)
 #define access(path, mode) util_server_access (path, mode)
-#define util_log_write_errstr util_server_log_write
-#define util_log_write_errid(id) util_server_log_write (utility_get_generic_message (id))
 #endif
