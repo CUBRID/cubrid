@@ -1,0 +1,15 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 8231a5798a..b74fb6f874 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -485,10 +485,6 @@ namespace cubconn
+     static bool
+     binding_names_locked (const session_binding &binding, const session_ref_body &ref)
+     {
+-      if (ref.client_port != 0 && ref.client_port != binding.client_port)
+-	{
+-	  return false;
+-	}
+       if (ref.has_session_id)
+ 	{
+ 	  return ref.session_id == binding.session_id;

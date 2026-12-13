@@ -1,6 +1,8 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 8231a5798a..a8f03ef50e 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -539,13 +539,8 @@
+@@ -546,13 +546,8 @@ namespace cubconn
  	    binding->closing = true;
  	  }
  	  UNIT_TEST_STEP ("adopt.cleanup.closing");
@@ -9,37 +11,23 @@
 -	  binding->tran_index = NULL_TRAN_INDEX;
 -	  binding->client_fd = -1;
 -	  binding->wake_fd = -1;
--	}
--      UNIT_TEST_STEP ("adopt.cleanup.cleared");
 +	  /* mutant no_pin: no wait for a cancel, and the registry keeps the session's tran index */
-+	}
+ 	}
+-      UNIT_TEST_STEP ("adopt.cleanup.cleared");
      }
  
      void
-@@ -1661,18 +1656,23 @@
+@@ -1732,15 +1727,20 @@ namespace cubconn
        cancel_reply_body reply = { 0 };
        if (binding != nullptr)
  	{
 -	  std::lock_guard<std::mutex> guard (binding->mutex);
--	  const bool port_ok = (body.client_port == 0 || body.client_port == binding->client_port);
--	  const bool sid_ok = body.has_session_id ? (body.session_id == binding->session_id)
--			      : !binding->session_id_required;
--	  if (!binding->closing && port_ok && sid_ok)
--	    {
--	      /* an idle session accepts the cancel and has nothing to interrupt */
--	      if (binding->tran_index != NULL_TRAN_INDEX && (binding->executing || binding->upload_open))
--		{
--		  (void) logtb_set_tran_index_interrupt (NULL, binding->tran_index, true);
--		}
--	      reply.cancelled = 1;
+-	  if (!binding->closing && binding_names_locked (*binding, body))
 +	  /* mutant no_pin: the registry's tran index is copied, and interrupted after the binding is unlocked */
 +	  int copied = NULL_TRAN_INDEX;
 +	  {
 +	    std::lock_guard<std::mutex> guard (binding->mutex);
-+	    const bool port_ok = (body.client_port == 0 || body.client_port == binding->client_port);
-+	    const bool sid_ok = body.has_session_id ? (body.session_id == binding->session_id)
-+				: !binding->session_id_required;
-+	    if (port_ok && sid_ok)
++	    if (binding_names_locked (*binding, body))
 +	      {
 +		copied = binding->tran_index;
 +		reply.cancelled = 1;
@@ -47,7 +35,13 @@
 +	  }
 +	  UNIT_TEST_STEP ("adopt.cancel.looked");
 +	  if (copied != NULL_TRAN_INDEX)
-+	    {
+ 	    {
+-	      /* an idle session accepts the cancel and has nothing to interrupt */
+-	      if (binding->tran_index != NULL_TRAN_INDEX && (binding->executing || binding->upload_open))
+-		{
+-		  (void) logtb_set_tran_index_interrupt (NULL, binding->tran_index, true);
+-		}
+-	      reply.cancelled = 1;
 +	      (void) logtb_set_tran_index_interrupt (NULL, copied, true);
  	    }
  	}

@@ -1,8 +1,8 @@
 diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
-index 13fb621373..a6a0c1f49b 100644
+index fec6ee0513..6c5d84b92e 100644
 --- a/src/broker/broker_direct.cpp
 +++ b/src/broker/broker_direct.cpp
-@@ -1731,6 +1731,17 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
+@@ -1757,6 +1757,17 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
  
    UNIT_TEST_STEP ("brd.disp.start");
  
@@ -19,8 +19,8 @@ index 13fb621373..a6a0c1f49b 100644
 +
    /* the channels first: a RESYNC may admit survivors of a broker restart or of a dead channel, of this
     * database or of another, and the admission below must count them */
-   if (m->resync_pending.exchange (false))
-@@ -1747,18 +1758,6 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
+   const bool rescan = m->resync_pending.exchange (false);
+@@ -1776,19 +1787,6 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
      }
    UNIT_TEST_STEP ("brd.disp.channel");
  
@@ -36,6 +36,7 @@ index 13fb621373..a6a0c1f49b 100644
 -    }
 -
 -  UNIT_TEST_STEP ("brd.disp.admitted");
- 
+-
    adopt::handoff_body body;
    std::memset (&body, 0, sizeof (body));
+   config_snapshot (*m, body.config);

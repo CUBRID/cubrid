@@ -1,0 +1,13 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index fec6ee0513..6ffbb17eab 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1759,7 +1759,7 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
+ 
+   /* the channels first: a RESYNC may admit survivors of a broker restart or of a dead channel, of this
+    * database or of another, and the admission below must count them */
+-  const bool rescan = m->resync_pending.exchange (false);
++  const bool rescan = false;
+   UNIT_TEST_STEP ("tok.disp.flagged");
+   if (rescan)
+     {

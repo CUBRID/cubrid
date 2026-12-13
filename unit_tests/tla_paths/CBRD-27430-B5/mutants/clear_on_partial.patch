@@ -1,0 +1,14 @@
+diff --git a/src/executables/csql_wire.c b/src/executables/csql_wire.c
+index cb37626951..dab323569b 100644
+--- a/src/executables/csql_wire.c
++++ b/src/executables/csql_wire.c
+@@ -1733,6 +1733,9 @@ next_frame:
+ 	}
+       /* keep the pager open and the request active: the next frame continues this reply */
+       free (reply);
++      pthread_mutex_lock (&wire_Cancel_mutex);
++      wire_Active_gen = 0;
++      pthread_mutex_unlock (&wire_Cancel_mutex);
+       UNIT_TEST_STEP ("wire.frame.more");
+       goto next_frame;
+     }

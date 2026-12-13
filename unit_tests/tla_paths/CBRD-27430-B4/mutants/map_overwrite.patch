@@ -1,0 +1,12 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index fec6ee0513..430e61b07f 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -429,6 +429,7 @@ namespace brd
+     ti.clt_port = t.client_port;
+     ti.channel_gen = ch.generation;
+     std::lock_guard<std::mutex> guard (m.tokens_mutex);
++    m.tokens.erase (t.token);
+     m.tokens.emplace (t.token, ti);
+     slots_add (m, 1);
+     brd_debug ("admit db=%s gen=%llu token=%u slots=%d", ch.db_name.c_str (), (unsigned long long) ch.generation,
