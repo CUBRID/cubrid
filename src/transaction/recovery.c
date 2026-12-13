@@ -956,6 +956,12 @@ struct rvfun RV_fun[] = {
    NULL,
    log_rv_outside_noop_redo,
    NULL,
+   NULL},
+  {RVSP_2PC_SAVED_SPACES,
+   "RVSP_2PC_SAVED_SPACES",
+   NULL,
+   log_rv_outside_noop_redo,
+   NULL,
    NULL}
 };
 
