@@ -71,6 +71,10 @@ static LOG_LSA flashback_Range_start_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Range_end_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Issued_start_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Issued_end_lsa = LSA_INITIALIZER;
+/* what the partial rollbacks of the transaction GET_LOGINFO read last undid, found by its first request; later
+ * requests start in the middle of the transaction and may not see the LOG_SUPPLEMENT_ROLLBACK_TO records */
+static TRANID flashback_Undone_trid = NULL_TRANID;
+static cdc_rollback_ranges flashback_Undone;
 
 /* Buffer size for a "%d-%m-%Y:%H:%M:%S" time string. A four-digit year needs
  * 20 bytes including the NUL; sized larger here so a year of more than four
@@ -91,6 +95,8 @@ flashback_clear_session_locked (void)
   LSA_SET_NULL (&flashback_Range_end_lsa);
   LSA_SET_NULL (&flashback_Issued_start_lsa);
   LSA_SET_NULL (&flashback_Issued_end_lsa);
+  flashback_Undone_trid = NULL_TRANID;
+  flashback_Undone.clear ();
 }
 
 /*
@@ -381,6 +387,11 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
   char *supplement_data = NULL;
   int supplement_alloc_length = 0;
 
+  /* what the partial rollbacks undid; the log is read backward, so a range is known before its records are read */
+  // *INDENT-OFF*
+  std::unordered_map<int, cdc_rollback_ranges> undone;
+  // *INDENT-ON*
+
   log_page_p = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
 
   LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
@@ -488,6 +499,15 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 		break;
 	      }
 
+	    // *INDENT-OFF*
+	    auto undone_it = undone.find (trid);
+	    // *INDENT-ON*
+	    if (undone_it != undone.end () && undone_it->second.is_undone (cur_log_rec_lsa))
+	      {
+		/* a partial rollback undid it */
+		break;
+	      }
+
 	    LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (*supplement), &process_lsa, log_page_p);
 
 	    supplement = (LOG_REC_SUPPLEMENT *) (log_page_p->area + process_lsa.offset);
@@ -564,6 +584,15 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
                   // *INDENT-ON*
 
 		  flashback_fill_dml_summary (summary_entry, classoid, rec_type);
+
+		  break;
+		}
+	      case LOG_SUPPLEMENT_ROLLBACK_TO:
+		{
+		  LOG_LSA rollback_start_lsa;
+
+		  memcpy (&rollback_start_lsa, supplement_data, sizeof (LOG_LSA));
+		  undone[trid].add (rollback_start_lsa, cur_log_rec_lsa);
 
 		  break;
 		}
@@ -831,8 +860,17 @@ flashback_free_loginfo_queue (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT
   context->num_loginfo = 0;
 }
 
+/*
+ * flashback_scan_transaction - walk the log records of the transaction backward from context->end_lsa, to find
+ *                              what its partial rollbacks undid and where it starts
+ *
+ * return: NO_ERROR or error code
+ *
+ *   context (in/out): context->undone gets the undone ranges; context->start_lsa gets the first log record of the
+ *                     transaction if find_start is true
+ */
 static int
-flashback_find_start_lsa (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * context)
+flashback_scan_transaction (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * context, bool find_start)
 {
   LOG_PAGE *log_page_p = NULL;
   char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
@@ -849,6 +887,9 @@ flashback_find_start_lsa (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * c
   log_page_p->hdr.logical_pageid = NULL_LOG_PAGEID;
 
   assert (!LSA_ISNULL (&context->end_lsa));
+
+  context->undone.clear ();
+
   LSA_COPY (&process_lsa, &context->end_lsa);
 
   while (!LSA_ISNULL (&process_lsa))
@@ -877,7 +918,7 @@ flashback_find_start_lsa (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * c
 	      error = logpb_fetch_page (thread_p, &process_lsa, LOG_CS_SAFE_READER, log_page_p);
 	      if (error != NO_ERROR)
 		{
-		  logpb_fatal_error (thread_p, false, ARG_FILE_LINE, "flashback_find_start_lsa");
+		  logpb_fatal_error (thread_p, false, ARG_FILE_LINE, "flashback_scan_transaction");
 		  goto error;
 		}
 	    }
@@ -887,14 +928,74 @@ flashback_find_start_lsa (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * c
 
       LSA_COPY (&cur_log_rec_lsa, &process_lsa);
       LSA_COPY (&process_lsa, &log_rec_header->prev_tranlsa);
+
+      if (log_rec_header->type == LOG_SUPPLEMENTAL_INFO)
+	{
+	  LOG_LSA rec_lsa = cur_log_rec_lsa;
+	  LOG_REC_SUPPLEMENT *supplement;
+	  LOG_LSA rollback_start_lsa;
+
+	  LOG_READ_ADD_ALIGN (thread_p, sizeof (*log_rec_header), &rec_lsa, log_page_p);
+	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (*supplement), &rec_lsa, log_page_p);
+	  supplement = (LOG_REC_SUPPLEMENT *) (log_page_p->area + rec_lsa.offset);
+
+	  if (supplement->rec_type == LOG_SUPPLEMENT_ROLLBACK_TO)
+	    {
+	      error = cdc_get_rollback_to_start_lsa (thread_p, log_page_p, cur_log_rec_lsa, &rollback_start_lsa);
+	      if (error != NO_ERROR)
+		{
+		  goto error;
+		}
+	      context->undone.add (rollback_start_lsa, cur_log_rec_lsa);
+	    }
+	}
     }
 
-  LSA_COPY (&context->start_lsa, &cur_log_rec_lsa);
+  if (find_start)
+    {
+      LSA_COPY (&context->start_lsa, &cur_log_rec_lsa);
+    }
 
   return error;
 
 error:
   return error;
+}
+
+/*
+ * flashback_get_undone - give context->undone what the first request for the transaction found
+ *
+ * return: false if the session has not found it
+ */
+static bool
+flashback_get_undone (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * context)
+{
+  bool found = false;
+
+  log_extract_owner_lock (&flashback_Owner);
+  if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p) && flashback_Undone_trid == context->trid)
+    {
+      context->undone = flashback_Undone;
+      found = true;
+    }
+  log_extract_owner_unlock (&flashback_Owner);
+
+  return found;
+}
+
+/*
+ * flashback_set_undone - keep context->undone for the later requests for the transaction
+ */
+static void
+flashback_set_undone (THREAD_ENTRY * thread_p, const FLASHBACK_LOGINFO_CONTEXT * context)
+{
+  log_extract_owner_lock (&flashback_Owner);
+  if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p))
+    {
+      flashback_Undone_trid = context->trid;
+      flashback_Undone = context->undone;
+    }
+  log_extract_owner_unlock (&flashback_Owner);
 }
 
 /*
@@ -960,16 +1061,24 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
       goto error;
     }
 
-  if (LSA_ISNULL (&context->start_lsa))
+  if (LSA_ISNULL (&context->start_lsa) || !flashback_get_undone (thread_p, context))
     {
-      error = flashback_find_start_lsa (thread_p, context);
+      /* The first request for the transaction gives its commit as the end. */
+      bool find_start = LSA_ISNULL (&context->start_lsa);
+
+      error = flashback_scan_transaction (thread_p, context, find_start);
       if (error != NO_ERROR)
 	{
 	  goto error;
 	}
 
-      /* if start_lsa was NULL at the caller, flashback_min_log_pageid was not set at the caller */
-      flashback_set_min_log_pageid_to_keep (thread_p, &context->start_lsa);
+      flashback_set_undone (thread_p, context);
+
+      if (find_start)
+	{
+	  /* if start_lsa was NULL at the caller, flashback_min_log_pageid was not set at the caller */
+	  flashback_set_min_log_pageid_to_keep (thread_p, &context->start_lsa);
+	}
     }
 
   if (context->forward)
@@ -1045,7 +1154,7 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (*log_rec_header), &process_lsa, log_page_p);
 
-      if (trid == context->trid && log_type == LOG_SUPPLEMENTAL_INFO)
+      if (trid == context->trid && log_type == LOG_SUPPLEMENTAL_INFO && !context->undone.is_undone (cur_log_rec_lsa))
 	{
 	  LOG_REC_SUPPLEMENT *supplement;
 	  int supplement_length;

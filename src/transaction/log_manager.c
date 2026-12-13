@@ -12255,6 +12255,99 @@ cdc_check_log_page (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * ls
   return NO_ERROR;
 }
 
+// *INDENT-OFF*
+void
+cdc_rollback_ranges::add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa)
+{
+  assert (start_lsa < end_lsa);
+
+  auto it = std::lower_bound (m_ranges.begin (), m_ranges.end (), start_lsa,
+                              [] (const std::pair<LOG_LSA, LOG_LSA> &range, const LOG_LSA &lsa)
+                              {
+                                return range.first < lsa;
+                              });
+
+  if (it != m_ranges.begin () && end_lsa <= std::prev (it)->second)
+    {
+      /* held by the range before */
+      return;
+    }
+  if (it != m_ranges.end () && it->first == start_lsa && end_lsa <= it->second)
+    {
+      return;
+    }
+
+  /* drop the ranges the new one holds */
+  auto last = it;
+  while (last != m_ranges.end () && last->second <= end_lsa)
+    {
+      assert (start_lsa <= last->first);
+      last++;
+    }
+  it = m_ranges.erase (it, last);
+  m_ranges.emplace (it, start_lsa, end_lsa);
+}
+
+bool
+cdc_rollback_ranges::is_undone (const LOG_LSA &lsa) const
+{
+  /* the last range that starts before lsa */
+  auto it = std::lower_bound (m_ranges.begin (), m_ranges.end (), lsa,
+                              [] (const std::pair<LOG_LSA, LOG_LSA> &range, const LOG_LSA &lsa)
+                              {
+                                return range.first < lsa;
+                              });
+
+  if (it == m_ranges.begin ())
+    {
+      return false;
+    }
+  it--;
+
+  return lsa < it->second;
+}
+// *INDENT-ON*
+
+/*
+ * cdc_get_rollback_to_start_lsa - read the start lsa of a LOG_SUPPLEMENT_ROLLBACK_TO record
+ *
+ * return: NO_ERROR or error code
+ *
+ *   log_page_p (in/out): log page buffer
+ *   lsa (in): lsa of the LOG_SUPPLEMENTAL_INFO record
+ *   start_lsa (out): the lsa the partial rollback went back to
+ */
+int
+cdc_get_rollback_to_start_lsa (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa, LOG_LSA * start_lsa)
+{
+  RECDES recdes = RECDES_INITIALIZER;
+  char data[sizeof (recdes.type) + sizeof (LOG_LSA)];
+
+  if (cdc_get_undo_record (thread_p, log_page_p, lsa, &recdes) != S_SUCCESS)
+    {
+      if (recdes.data != NULL)
+	{
+	  free_and_init (recdes.data);
+	}
+      return ER_FAILED;
+    }
+
+  if (sizeof (recdes.type) + recdes.length != sizeof (LOG_LSA))
+    {
+      free_and_init (recdes.data);
+      assert (false);
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, lsa.pageid);
+      return ER_LOG_PAGE_CORRUPTED;
+    }
+
+  CDC_MAKE_SUPPLEMENT_DATA (data, recdes);
+  free_and_init (recdes.data);
+
+  memcpy (start_lsa, data, sizeof (LOG_LSA));
+
+  return NO_ERROR;
+}
+
 SCAN_CODE
 cdc_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa, RECDES * undo_recdes)
 {

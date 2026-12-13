@@ -43,6 +43,8 @@
 #include "thread_compat.hpp"
 
 #include <time.h>
+#include <utility>
+#include <vector>
 
 // forward declarations
 struct bo_restart_arg;
@@ -348,8 +350,38 @@ extern void cdc_kill_producer ();
 extern void cdc_pause_consumer ();
 extern void cdc_wakeup_consumer ();
 
+// *INDENT-OFF*
+/*
+ * cdc_rollback_ranges - the log ranges of one transaction that its partial rollbacks undid
+ *
+ * A LOG_SUPPLEMENT_ROLLBACK_TO record at END LSA that carries START LSA undid every record of the transaction between
+ * them, (START LSA, END LSA). Partial rollbacks end in reverse order of their starts, so two ranges are either
+ * disjoint or one holds the other; the ranges kept are disjoint and sorted. Ranges can be added in any order, so a
+ * reader walking the log forward (cdc) and one walking it backward (flashback) use the same class.
+ */
+class cdc_rollback_ranges
+{
+  public:
+    void add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa);
+    bool is_undone (const LOG_LSA &lsa) const;
+    bool empty () const
+    {
+      return m_ranges.empty ();
+    }
+    void clear ()
+    {
+      m_ranges.clear ();
+    }
+
+  private:
+    std::vector<std::pair<LOG_LSA, LOG_LSA>> m_ranges;	/* (start, end), disjoint, sorted by start */
+};
+// *INDENT-ON*
+
 extern SCAN_CODE cdc_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa,
 				      RECDES * undo_recdes);
+extern int cdc_get_rollback_to_start_lsa (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa,
+					  LOG_LSA * start_lsa);
 
 extern int cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recdes, LOG_LSA * redo_lsa,
 			   RECDES * redo_recdes, bool is_flashback);

@@ -118,6 +118,7 @@ typedef struct flashback_loginfo_context
   std::unordered_set<OID> classoid_set;
   std::queue<CDC_LOGINFO_ENTRY *> loginfo_queue;
   // *INDENT-ON*
+  cdc_rollback_ranges undone;	/* what the partial rollbacks of the transaction undid */
 } FLASHBACK_LOGINFO_CONTEXT;
 
 extern int flashback_verify_time (THREAD_ENTRY * thread_p, time_t * start_time, time_t * end_time, LOG_LSA * start_lsa,
