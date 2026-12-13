@@ -2487,7 +2487,9 @@ clear_wait_queue_entry_and_free_buffer (THREAD_ENTRY * thrdp, CSS_CONN_ENTRY * c
        * the buffer. */
       if (*bufferp != NULL)
 	{
-	  thrdp->conn_entry->release_packet (*bufferp);
+	  /* the packet is of the connection waited on, which is not the thread's own when a parallel worker waits
+	   * for the reply of a helper connection */
+	  conn->release_packet (*bufferp);
 	}
     }
 

@@ -34,9 +34,10 @@
 #include "connection_defs.h"
 #include "server_support.h"
 
-#include <algorithm>
 #include <chrono>
 #endif
+
+#include <algorithm>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -127,7 +128,9 @@ namespace cubpl
 
     std::lock_guard<std::mutex> lock (m_mutex_stack);
 
-    if (m_stack_idx >= METHOD_MAX_RECURSION_DEPTH)
+    /* the calls nested in the chain of this thread: the chains of the helper connections of the session nest
+     * beside each other, and each has the depth one chain has */
+    if (chain_depth (thread_p->conn_entry) > METHOD_MAX_RECURSION_DEPTH)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_TOO_MANY_NESTED_CALL, 0);
 	set_interrupt (ER_SP_TOO_MANY_NESTED_CALL);
@@ -151,22 +154,13 @@ namespace cubpl
     execution_stack *stack = new execution_stack (thread_p, this);
     if (stack)
       {
-	// update stack index
-	m_stack_idx++;
-
 	// push to exec_stack
 	PL_STACK_ID stack_id = stack->get_id ();
 	m_stack_map [stack_id] = stack;
+	m_exec_stack.emplace_back (stack_id);
 
-	int stack_size = (int) m_exec_stack.size ();
-	if (m_stack_idx < stack_size)
-	  {
-	    m_exec_stack [m_stack_idx] = stack_id;
-	  }
-	else
-	  {
-	    m_exec_stack.emplace_back (stack_id);
-	  }
+	// update stack index
+	m_stack_idx = (int) m_exec_stack.size () - 1;
       }
     else
       {
@@ -253,8 +247,22 @@ namespace cubpl
   {
     auto target_stack_is_at_top = [&] () -> bool
     {
-      // condition to check
-      return m_exec_stack[m_stack_idx] == sid;
+      // condition to check: the stack is the last one of its chain
+      const void *chain = m_stack_map[sid]->get_chain ();
+
+      for (auto it = m_exec_stack.rbegin (); it != m_exec_stack.rend (); ++it)
+	{
+	  if (*it == sid)
+	    {
+	      return true;
+	    }
+	  if (m_stack_map[*it]->get_chain () == chain)
+	    {
+	      return false;
+	    }
+	}
+      assert (false);
+      return true;
     };
 
     if (is_px_stack)
@@ -280,8 +288,8 @@ namespace cubpl
       }
 
     assert (m_stack_idx >= 0);
-    m_exec_stack[m_stack_idx] = -1;
-    m_stack_idx--;
+    m_exec_stack.erase (std::find (m_exec_stack.begin (), m_exec_stack.end (), sid));
+    m_stack_idx = (int) m_exec_stack.size () - 1;
     m_cond_target_stack_at_top.notify_all();
 
     m_stack_map.erase (sid);
@@ -298,6 +306,22 @@ namespace cubpl
 
     ulock.unlock ();
     logtb_exec_resume (thread_p, yielded);
+  }
+
+  /* the stacks of the ordered stack that belong to a chain of nested calls: the calls of one connection */
+  int
+  session::chain_depth (const void *chain)
+  {
+    int depth = 0;
+
+    for (PL_STACK_ID stack_id : m_exec_stack)
+      {
+	if (m_stack_map[stack_id]->get_chain () == chain)
+	  {
+	    depth++;
+	  }
+      }
+    return depth;
   }
 
   execution_stack *
@@ -481,23 +505,34 @@ namespace cubpl
   }
 #endif /* SERVER_MODE */
 
-  /* thread_p serves a PL call: the outermost call (m_exec_stack[0]) is another thread's, which waits for the reply */
+  /* thread_p serves a PL call: the outermost call of its chain (the first of its connection in m_exec_stack) is
+   * another thread's, which waits for the reply */
   bool
   session::is_callback_thread (cubthread::entry *thread_p)
   {
     std::lock_guard<std::mutex> lock (m_mutex_stack);
+    cubthread::entry *outermost = NULL;
+    bool found = false;
 
-    if (m_stack_idx < 0)
+    for (PL_STACK_ID stack_id : m_exec_stack)
+      {
+	auto it = m_stack_map.find (stack_id);
+	if (it == m_stack_map.end ())
+	  {
+	    assert (false);		/* both are pushed and popped together */
+	    return false;
+	  }
+	if (it->second->get_chain () == thread_p->conn_entry)
+	  {
+	    outermost = it->second->get_thread_entry ();
+	    found = true;
+	    break;
+	  }
+      }
+    if (!found)
       {
 	return false;
       }
-    auto it = m_stack_map.find (m_exec_stack[0]);
-    if (it == m_stack_map.end ())
-      {
-	assert (false);		/* both are pushed and popped together */
-	return false;
-      }
-    cubthread::entry *outermost = it->second->get_thread_entry ();
     /* an outermost call of another transaction came through another connection and waits for no reply of this one */
     return outermost != thread_p && (outermost == NULL || outermost->tran_index == thread_p->tran_index);
   }

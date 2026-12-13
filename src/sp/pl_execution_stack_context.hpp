@@ -58,6 +58,7 @@ namespace cubpl
 {
   class session;
   class query_cursor;
+  struct callback_channel;
 
   class execution_stack
   {
@@ -67,6 +68,7 @@ namespace cubpl
 
       cubthread::entry *m_thread_p;
       session *m_session;
+      const void *m_chain;	/* the connection whose call this is: one chain of nested calls (session::m_exec_stack) */
 
       /* resources */
       connection_view m_connection;
@@ -87,8 +89,19 @@ namespace cubpl
        * and code that runs after the SP returns must reach the same verdict as code that ran
        * before it. */
       bool m_is_px_worker;
+      /* The helper connection of the session that a stack of a px worker sends its callbacks through, from its first
+       * callback on; nullptr for none. It is the one of the worker (claim_channel ()), which keeps it over the
+       * procedures it calls. A procedure that sends no callback uses none. */
+      callback_channel *m_channel;
+      /* the execution rights to change to when the channel is taken (defer_exec_rights ()); nullptr for none */
+      const char *m_deferred_auth;
 
       int reject_client_callback (bool reply_to_java);
+#if defined (SERVER_MODE)
+      bool claim_channel ();
+      int send_through_channel (const cubmem::extensible_block &mem);
+      int send_through_channel (const xs_callback_func &func, const cubmem::extensible_block &mem);
+#endif
 
       int interrupt_handler ();
 
@@ -108,12 +121,20 @@ namespace cubpl
 
       ~execution_stack ();
 
+#if defined (SERVER_MODE)
+      bool defer_exec_rights (const char *auth_name);
+#endif
+
       /* getters */
       PL_STACK_ID get_id () const;
       TRANID get_tran_id ();
 
       /* session and thread */
       cubthread::entry *get_thread_entry () const;
+      const void *get_chain () const
+      {
+	return m_chain;
+      }
 
       /* connection */
       connection_view &get_connection ();
@@ -148,15 +169,14 @@ namespace cubpl
 
       /* One predicate, enforced at both ends: the server refuses the callback, and the PL server
        * is told up front so it refuses jdbc:default:connection before a Connection object is
-       * created (that object is cached per session, so concurrent px workers would share one). */
+       * created. */
       bool is_server_side_sql_forbidden () const
       {
-	/* the parallel checkers keep an SP not declared PARALLEL_ENABLE out of px workers. One that
-	 * gets there anyway is refused as well: CAS answers only the request id of its own thread,
-	 * which a px worker does not have, so the query would wait forever holding its locks
-	 * (CBRD-27596). */
-	assert (m_is_parallel_enabled_sp || !m_is_px_worker);
-	return m_is_parallel_enabled_sp || m_is_px_worker;
+	/* CAS answers only the request id of its own thread, which a px worker does not have, so a callback of a px
+	 * worker would wait forever (CBRD-27596). An SP not declared PARALLEL_ENABLE gets to a px worker only in a
+	 * scan that set helper connections aside for its workers (ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER); its
+	 * callbacks go to one of them (claim_channel ()), and are refused if there is none. */
+	return m_is_parallel_enabled_sp;
       }
 
       void set_parallel_enabled_sp (bool is_parallel_enabled)
@@ -176,6 +196,16 @@ namespace cubpl
 	    return reject_client_callback (false);
 	  }
 
+#if defined (SERVER_MODE)
+	if (m_is_px_worker)
+	  {
+	    if (m_channel == nullptr && !claim_channel ())
+	      {
+		return reject_client_callback (false);
+	      }
+	    return send_through_channel (pack_data (m_client_header, std::forward<Args> (args)...));
+	  }
+#endif
 	return xs_callback_send_no_receive (m_thread_p, m_client_header, std::forward<Args> (args)...);
       }
 
@@ -188,6 +218,16 @@ namespace cubpl
 	    return reject_client_callback (true);
 	  }
 
+#if defined (SERVER_MODE)
+	if (m_is_px_worker)
+	  {
+	    if (m_channel == nullptr && !claim_channel ())
+	      {
+		return reject_client_callback (true);
+	      }
+	    return send_through_channel (func, pack_data (m_client_header, std::forward<Args> (args)...));
+	  }
+#endif
 	return xs_callback_send_and_receive (m_thread_p, func, m_client_header, std::forward<Args> (args)...);
       }
 

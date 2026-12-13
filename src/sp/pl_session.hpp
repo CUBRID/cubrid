@@ -200,6 +200,8 @@ namespace cubpl
     private:
       void destroy_pl_context_jvm ();
 
+      int chain_depth (const void *chain);
+
       /* px worker execution: registered in m_stack_map, kept out of the ordered stack */
       execution_stack *create_px_stack (cubthread::entry *thread_p);
       void destroy_px_stack (const PL_STACK_ID sid);
@@ -227,6 +229,9 @@ namespace cubpl
       std::map <QUERY_ID, int> m_session_handler_map;
 
       exec_stack_map_type m_stack_map; // method executor storage
+      /* The ordered stack: the calls nested through SQL, in the order they began. The calls of one connection make
+       * a chain, each nested in the one before it. The connection of the session has one, and so has each helper
+       * connection, which serves a call of a parallel worker; the chains do not wait for each other. */
       exec_stack_id_type m_exec_stack; // runtime stack (implemented using vector)
 
       cursor_map_type m_cursor_map; // server-side cursor storage
@@ -258,6 +263,9 @@ namespace cubpl
 
   /* global interface */
   session *get_session ();
+
+  /* a px worker gives back the helper connection it took for the stored procedures it called, at the end of its task */
+  void release_worker_channel (cubthread::entry *thread_p);
 } // cubmethod
 
 // alias declaration for legacy C files
