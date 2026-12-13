@@ -5383,6 +5383,13 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
       return;
     }
 
+  if (tdes->supp_kept_ranges_lost)
+    {
+      /* The undone changes are given as committed ones, as before this record; better than undoing a change that
+       * stays. */
+      return;
+    }
+
   /* | start_lsa | num_kept | (kept start, kept end) * num_kept |: the committed system operations the rollback
    * skipped. The ones that end before start_lsa are out of the rollback. The ranges are in the order of their ends
    * (log_note_supplemental_kept_range appends them at their end records), so the ones in the rollback come last. */
@@ -5464,8 +5471,10 @@ log_note_supplemental_kept_range (LOG_TDES * tdes, const LOG_REC_SYSOP_END * sys
 	    }
 	  catch (const std::bad_alloc &)
 	    {
-	      /* A later partial rollback would give the items of this committed system operation as undone. The
-	       * system operation itself has ended, so the error goes only to the error log. */
+	      /* Without the range a later partial rollback would give the items of this committed system operation as
+	       * undone, so the transaction gives up telling its partial rollbacks. The system operation itself has
+	       * ended, so the error goes only to the error log. */
+	      tdes->supp_kept_ranges_lost = true;
 	      er_stack_push ();
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_LSA) * 2);
 	      er_stack_pop ();
@@ -5690,7 +5699,7 @@ log_note_supplemental_serial_created (THREAD_ENTRY * thread_p, const OID * seria
     }
   catch (const std::bad_alloc &)
     {
-      /* The values of the serial would stay in cdc and flashback when a partial rollback undoes its create. The
+      /* The values of the serial would stay in cdc when a partial rollback undoes its create. The
        * insert of the serial has been done, so the error goes only to the error log. */
       er_stack_push ();
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OID) + sizeof (LOG_LSA));
@@ -18282,6 +18291,7 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   int num_log_info = 0;
   int total_length = 0;
+  bool with_item_lsa;
 
   char ctime_buf[CTIME_MAX];
 
@@ -18312,6 +18322,9 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
   log_infos = cdc_Gl.consumer.log_info;
   memset (log_infos, 0, cdc_Gl.consumer.log_info_size);
 
+  /* read once: a new consumer may take the session over while this reply is made, and one reply has one form */
+  with_item_lsa = (cdc_Gl.consumer.session_flags & NET_CDC_SESSION_PARTIAL_ROLLBACK) != 0;
+
   while (cdc_Gl.loginfo_queue->is_empty () == false && (num_log_info < cdc_Gl.consumer.max_log_item))
     {
       /* *INDENT-OFF* */
@@ -18324,7 +18337,6 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
       if (LSA_GE (&consume->next_lsa, start_lsa))
 	{
-	  bool with_item_lsa = (cdc_Gl.consumer.session_flags & NET_CDC_SESSION_PARTIAL_ROLLBACK) != 0;
 	  /* an item lsa follows the item at the next aligned position */
 	  int item_lsa_length = with_item_lsa ? (MAX_ALIGNMENT + OR_LOG_LSA_ALIGNED_SIZE) : 0;
 

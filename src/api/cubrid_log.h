@@ -108,8 +108,9 @@ struct dcl
   time_t timestamp;		/* 0 for CUBRID_LOG_DCL_ROLLBACK_TO */
   /* CUBRID_LOG_DCL_ROLLBACK_TO: the transaction undid the items it made after this position (rollback_start_lsa <
    * item position < the position of this item; positions from cubrid_log_get_item_position): drop them, but the ones
-   * in a kept range (start < item position < end) of this or any other CUBRID_LOG_DCL_ROLLBACK_TO of the transaction
-   * - a change committed on its own, like INCR, stays. Compare as integers; 0 is the start of the transaction. */
+   * in a kept range (start < item position < end) inside that span - a change committed on its own, like INCR,
+   * stays. When the spans of several CUBRID_LOG_DCL_ROLLBACK_TO of the transaction hold an item, the innermost one
+   * decides, as the server undoes. Compare as integers; 0 is the start of the transaction. */
   uint64_t rollback_start_lsa;
   int num_kept_ranges;
   uint64_t *kept_ranges;	/* start and end of each kept range: 2 * num_kept_ranges values */

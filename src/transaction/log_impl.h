@@ -622,6 +622,9 @@ struct log_tdes
   /* (lastparent, end) of the committed system operations with DML or DDL supplemental records in them: a partial
    * rollback skips them (log_rollback), so LOG_SUPPLEMENT_ROLLBACK_TO tells their items stay */
   std::vector<log_lsa_range> supp_kept_ranges;
+  /* a range could not be kept for lack of memory: the partial rollbacks of the transaction append no
+   * LOG_SUPPLEMENT_ROLLBACK_TO, as without the range they would undo a change that stays */
+  bool supp_kept_ranges_lost;
   /* (serial OID, an lsa just after its insert) of the serials the transaction created: a serial value record carries
    * the lsa, as its item goes with the serial when a partial rollback undoes the create */
   std::vector<std::pair<OID, LOG_LSA>> supp_created_serials;

@@ -7282,7 +7282,7 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
     }
 #endif
 
-  /* Creating a serial inserts its row into db_serial. Remember where, so cdc and flashback drop a value of the serial
+  /* Creating a serial inserts its row into db_serial. Remember where, so cdc drops a value of the serial
    * along with the create when a partial rollback undoes the create (log_append_supplemental_serial). */
   if (OID_EQ (&real_class_oid, oid_Serial_class_oid))
     {
