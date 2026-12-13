@@ -91,6 +91,19 @@ namespace parallel_scan
   /* thread-local cache: memoizes check results and breaks circular XASL refs. */
   thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_check_cache;
 
+  /* An SP not declared PARALLEL_ENABLE keeps a scan serial, because a worker cannot answer its callbacks. One place
+   * is left to the server: the predicates of the block's own scan that its workers evaluate (where_pred of its
+   * spec: the data filter of a heap or index scan, the predicate of a list scan; and if_pred of the block). With
+   * a helper connection for each worker they can, so there the SP does not set CANNOT_PARALLEL_SCAN and the block
+   * is noted in xasl_needs_helper, for ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER. Anywhere else (an aggregate
+   * argument, the output list, a key filter, a subquery of the predicate, the scans the block joins) nothing
+   * changes.
+   *   spec_owner_block: the block whose specs are being checked
+   *   spec_pred_block: that block, while one of those predicates is being checked */
+  thread_local XASL_NODE *spec_owner_block = nullptr;
+  thread_local XASL_NODE *spec_pred_block = nullptr;
+  thread_local std::unordered_set<XASL_NODE *> xasl_needs_helper;
+
   /* cycle guard for the process_* recursion. */
   thread_local std::unordered_set<XASL_NODE *> xasl_processing_set;
 
@@ -245,7 +258,12 @@ namespace parallel_scan
 
     if (arg->xasl)
       {
+	/* a subquery of the predicate is not the predicate itself */
+	XASL_NODE *saved_spec_pred_block = spec_pred_block;
+
+	spec_pred_block = nullptr;
 	temp = sibling_check<is_outptr_list> (arg->xasl);
+	spec_pred_block = saved_spec_pred_block;
 	result |= temp & SESSION_STATE_ACCESS;
 	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	  {
@@ -292,9 +310,22 @@ namespace parallel_scan
 	if (!px_sp_is_parallel_eligible (arg->value.sp_ptr->sig))
 	  {
 	    /* SP not executable in child threads. It serializes the scan only outside the
-	     * output list; qo_check_serial_select_list_expr () (query_planner.c) mirrors that. */
+	     * output list; qo_check_serial_select_list_expr () (query_planner.c) mirrors that.
+	     * In the predicate of the block's own scan the server decides (xasl_needs_helper);
+	     * the optimizer still costs that scan as serial. */
 	    set_flag (result, CANNOT_RUN_IN_WORKER);
-	    set_flag (result, is_outptr_list ? CANNOT_LIST_MERGE : CANNOT_PARALLEL_SCAN);
+	    if (is_outptr_list)
+	      {
+		set_flag (result, CANNOT_LIST_MERGE);
+	      }
+	    else if (spec_pred_block != nullptr)
+	      {
+		xasl_needs_helper.insert (spec_pred_block);
+	      }
+	    else
+	      {
+		set_flag (result, CANNOT_PARALLEL_SCAN);
+	      }
 	  }
 	/* declared PARALLEL_ENABLE: executable in px workers, so it blocks nothing. In the
 	 * output list that means the list-merge mode as well, where the workers evaluate
@@ -564,7 +595,10 @@ namespace parallel_scan
       {
 	result |= check<false> (arg->s.cls_node.cls_regu_list_pred);
 	result |= check<false> (arg->s.cls_node.cls_regu_list_rest);
+	/* the data filter, of a heap scan or of an index scan */
+	spec_pred_block = spec_owner_block;
 	result |= check<false> (arg->where_pred);
+	spec_pred_block = nullptr;
 	if (arg->access == ACCESS_METHOD_INDEX)
 	  {
 	    result |= check<false> (arg->s.cls_node.cls_regu_list_key);
@@ -577,7 +611,9 @@ namespace parallel_scan
       {
 	result |= check<false> (arg->s.list_node.list_regu_list_pred);
 	result |= check<false> (arg->s.list_node.list_regu_list_rest);
+	spec_pred_block = spec_owner_block;
 	result |= check<false> (arg->where_pred);
+	spec_pred_block = nullptr;
       }
     return result;
   }
@@ -1139,7 +1175,13 @@ namespace parallel_scan
 
     if (arg->if_pred)
       {
+	/* the workers of the block's scan evaluate it as they do the predicate of the scan; a term that calls an SP
+	 * comes here from a covering index scan (CBRD-28426) */
+	XASL_NODE *saved_spec_pred_block = spec_pred_block;
+
+	spec_pred_block = arg;
 	temp = check<is_outptr_list> (arg->if_pred);
+	spec_pred_block = saved_spec_pred_block;
 	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -1160,10 +1202,16 @@ namespace parallel_scan
 	result |= check<true> (arg->outptr_list->valptrp);
       }
 
-    for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
-      {
-	result |= check<false> (specp);
-      }
+    {
+      XASL_NODE *saved_spec_owner_block = spec_owner_block;
+
+      spec_owner_block = arg;
+      for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
+	{
+	  result |= check<false> (specp);
+	}
+      spec_owner_block = saved_spec_owner_block;
+    }
     for (ACCESS_SPEC_TYPE *specp = arg->merge_spec; specp; specp = specp->next)
       {
 	result |= check<false> (specp);
@@ -1337,6 +1385,14 @@ namespace parallel_scan
 	      }
 	  }
 
+	if (xasl_needs_helper.find (arg) != xasl_needs_helper.end ())
+	  {
+	    for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
+	      {
+		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER);
+	      }
+	  }
+
 	if (!is_flag_set (result, CANNOT_BUILDVALUE_OPT))
 	  {
 	    for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
@@ -1378,6 +1434,8 @@ namespace parallel_scan
 	    && !XASL_IS_FLAGED (arg, XASL_HAS_CONNECT_BY) && !XASL_IS_FLAGED (arg, XASL_NEED_SINGLE_TUPLE_SCAN)
 	    && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT) && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT)
 	    && !is_groupby_skip_parallel (arg)
+	    /* the workers of a promoted probe have no helper connection */
+	    && xasl_needs_helper.find (arg) == xasl_needs_helper.end ()
 	    /* a hash build: only where the workers of its own scan may fill it; its spilled stages are joined by
 	     * workers, it has no exchange */
 	    && (arg->type == HASHBUILD_PROC
@@ -1513,6 +1571,7 @@ scan_check_parallel_scan_possible (XASL_NODE *xasl)
 {
   parallel_scan::xasl_check_cache.clear ();
   parallel_scan::xasl_processing_set.clear ();
+  parallel_scan::xasl_needs_helper.clear ();
   for (auto &cache : parallel_scan::xasl_sibling_check_cache)
     {
       cache.clear ();
@@ -1522,6 +1581,7 @@ scan_check_parallel_scan_possible (XASL_NODE *xasl)
 
   parallel_scan::xasl_check_cache.clear ();
   parallel_scan::xasl_processing_set.clear ();
+  parallel_scan::xasl_needs_helper.clear ();
   for (auto &cache : parallel_scan::xasl_sibling_check_cache)
     {
       cache.clear ();

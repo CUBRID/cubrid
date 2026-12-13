@@ -993,7 +993,10 @@ typedef enum
 								 * run: see qexec_spec_is_for_update (). */
   ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x1 << 8,	/* an index scan reads its heap rows in file order, through a bitmap
 						 * of the rows the index found (CBRD-28032) */
-  ACCESS_SPEC_FLAG_SHARED_VIEW_READER = 0x1 << 9	/* reads the result of its share group's producer (CBRD-27351) */
+  ACCESS_SPEC_FLAG_SHARED_VIEW_READER = 0x1 << 9,	/* reads the result of its share group's producer (CBRD-27351) */
+  ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER = 0x1 << 10	/* the workers of a parallel scan of it call a stored procedure
+							 * not declared PARALLEL_ENABLE: it runs in parallel only
+							 * with a helper connection for each worker */
 } ACCESS_SPEC_FLAG;
 
 #define ACCESS_SPEC_IS_FLAGED(spec, f)		((ACCESS_SPEC_FLAGS(spec) & (int) (f)) != 0)

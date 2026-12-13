@@ -29,6 +29,7 @@
 
 #include "lock_manager.h"
 #include "memory_alloc.h"
+#include "pl_session.hpp"
 #include "thread_manager.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -41,7 +42,9 @@ namespace parallel_query
     : m_active_tasks (0),
       m_reserved_workers (0),
       m_reserver (nullptr),
-      m_tran_index (NULL_TRAN_INDEX)
+      m_tran_index (NULL_TRAN_INDEX),
+      m_channel_session (nullptr),
+      m_reserved_channels (0)
   {
   }
 
@@ -92,6 +95,11 @@ namespace parallel_query
       }
 
     wait_workers ();
+    if (m_reserved_channels > 0)
+      {
+	m_channel_session->unreserve_callback_channels (m_reserved_channels);
+	m_reserved_channels = 0;
+      }
     lock_group_section_end (m_tran_index);
 
     worker_manager_global::get_manager().release_workers (m_reserved_workers);

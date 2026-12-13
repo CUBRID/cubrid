@@ -155,6 +155,8 @@ namespace cubpl
       void serve_callback_channel (cubthread::entry *thread_p, unsigned int rid);
       callback_channel *claim_callback_channel (cubthread::entry *thread_p);
       void release_callback_channel (callback_channel *channel);
+      int reserve_callback_channels (int count, int min_count);
+      void unreserve_callback_channels (int count);
 #endif
 
       /* thread */
@@ -224,6 +226,7 @@ namespace cubpl
       std::mutex m_mutex_channel;
       std::condition_variable m_cond_channel;
       std::vector <callback_channel *> m_channels;
+      int m_channels_reserved;	/* of m_channels, for the workers of parallel scans (reserve_callback_channels ()) */
 
       std::unordered_set <QUERY_ID> m_session_cursors;
       std::map <QUERY_ID, int> m_session_handler_map;

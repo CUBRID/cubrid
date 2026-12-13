@@ -80,6 +80,7 @@ namespace cubpl
     : m_mutex_stack ()
     , m_mutex_connection ()
     , m_mutex_cursor ()
+    , m_channels_reserved (0)
     , m_session_cursors {}
     , m_stack_map {}
     , m_exec_stack {}
@@ -485,6 +486,45 @@ namespace cubpl
       }
 
     return nullptr;
+  }
+
+  /*
+   * session::reserve_callback_channels () - set channels aside for the workers of a parallel scan, one for each
+   *   return: how many, up to count; 0, with none set aside, if fewer than min_count are left
+   *
+   * Note: a worker takes and gives back a channel for each call of a stored procedure
+   *   (claim_callback_channel ()); this counts them, so that the scans of the session together have no more
+   *   workers that need one than the session has channels.
+   */
+  int
+  session::reserve_callback_channels (int count, int min_count)
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_channel);
+    int open = 0;
+
+    for (callback_channel *channel : m_channels)
+      {
+	if (channel->conn->status == CONN_OPEN)
+	  {
+	    open++;
+	  }
+      }
+    count = std::min (count, open - m_channels_reserved);
+    if (count < min_count)
+      {
+	return 0;
+      }
+    m_channels_reserved += count;
+    return count;
+  }
+
+  void
+  session::unreserve_callback_channels (int count)
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_channel);
+
+    assert (count <= m_channels_reserved);
+    m_channels_reserved -= count;
   }
 
   void

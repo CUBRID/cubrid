@@ -41,6 +41,8 @@
 #include "file_manager.h"			/* file_get_num_user_pages */
 #include "system_parameter.h"			/* prm_get_integer_value */
 #include "thread_manager.hpp"			/* cubthread::system_core_count */
+#include "pl_session.hpp"			/* helper connections for the workers */
+#include "query_manager.h"			/* QMGR_QUERY_ENTRY::is_write_stmt */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -367,6 +369,77 @@ extern "C"
       }
   }
 
+  /*
+   * may_take_helper_connections () - whether the scan that thread_p opens may give its workers helper connections,
+   *   for the stored procedures not declared PARALLEL_ENABLE that they call
+   *
+   * Note: a helper connection of the session answers the callbacks of such a procedure and runs its SQL in the
+   *   transaction of the query. Not for a scan a parallel worker opens: parallel execution stays one level deep
+   *   below the thread that runs the request. Not for a statement that writes: its stored procedures may write
+   *   too (CBRD-27579, rule 3), and then several would at once.
+   */
+  static bool
+  may_take_helper_connections (THREAD_ENTRY *thread_p, QUERY_ID query_id)
+  {
+    QMGR_QUERY_ENTRY *query_p;
+
+    if (thread_is_px_worker (thread_p))
+      {
+	return false;
+      }
+    query_p = qmgr_get_query_entry (thread_p, query_id, NULL_TRAN_INDEX);
+    return query_p != NULL && !query_p->is_write_stmt;
+  }
+
+  /*
+   * reserve_scan_workers () - reserve the workers of a parallel scan
+   *   return: the worker manager, or nullptr for a serial scan
+   *   needs_helper (in): the workers call a stored procedure not declared PARALLEL_ENABLE
+   *     (ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER)
+   *
+   * Note: with needs_helper the scan has a helper connection for each worker, so its degree is the number of
+   *   helper connections it gets, and with fewer than two it runs serially as it did before helper connections.
+   *   The worker manager holds them and gives them back with the workers.
+   */
+  static parallel_query::worker_manager *
+  reserve_scan_workers (THREAD_ENTRY *thread_p, QUERY_ID query_id, bool needs_helper, int num_parallel_threads)
+  {
+    parallel_query::worker_manager *worker_manager_p;
+    cubpl::session *helper_session = nullptr;
+    int helper_channels = 0;
+
+    if (needs_helper)
+      {
+	if (may_take_helper_connections (thread_p, query_id))
+	  {
+	    helper_session = cubpl::get_session ();
+	  }
+	if (helper_session != nullptr)
+	  {
+	    helper_channels = helper_session->reserve_callback_channels (num_parallel_threads, 2);
+	  }
+	if (helper_channels == 0)
+	  {
+	    return nullptr;
+	  }
+	num_parallel_threads = helper_channels;
+      }
+
+    worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
+    if (helper_channels > 0)
+      {
+	if (worker_manager_p != nullptr)
+	  {
+	    worker_manager_p->hold_callback_channels (helper_session, helper_channels);
+	  }
+	else
+	  {
+	    helper_session->unreserve_callback_channels (helper_channels);
+	  }
+      }
+    return worker_manager_p;
+  }
+
   int
   scan_open_parallel_heap_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id, bool mvcc_select_lock_needed,
 				SCAN_OPERATION_TYPE scan_op_type, int fixed_scan, int grouped_scan, VAL_DESCR *vd,
@@ -463,7 +536,9 @@ extern "C"
 	return NO_ERROR;
       }
 
-    worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
+    worker_manager_p = reserve_scan_workers (thread_p, query_id,
+		       ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER),
+		       num_parallel_threads);
     if (worker_manager_p == nullptr)
       {
 	/* try single-thread heap scan */
@@ -951,7 +1026,9 @@ extern "C"
 	return NO_ERROR;
       }
 
-    worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
+    worker_manager_p = reserve_scan_workers (thread_p, query_id,
+		       ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER),
+		       num_parallel_threads);
     if (worker_manager_p == nullptr)
       {
 	/* try single-thread list scan */
@@ -1517,7 +1594,9 @@ extern "C"
 	  }
       }
 
-    worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
+    worker_manager_p = reserve_scan_workers (thread_p, query_id,
+		       ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER),
+		       num_parallel_threads);
     if (worker_manager_p == nullptr)
       {
 	assert (scan_id->type == S_INDX_SCAN);
@@ -1804,7 +1883,11 @@ namespace parallel_scan
 	}
       else
 	{
-	  const bool use_page_granules = (hjoin_chain_effective_probe_pages (m_xasl, 100) > 100);
+	  /* Workers with helper connections call stored procedures for their rows, so the rows cost far more than
+	   * the pages: with the sectors split beforehand the worker that got the fullest ones sets the time of the
+	   * scan, while others end early. They take page granules as they go instead. */
+	  const bool use_page_granules = (hjoin_chain_effective_probe_pages (m_xasl, 100) > 100
+					  || m_worker_manager->holds_callback_channels ());
 	  init_err = m_input_handler->init_on_main (m_thread_p, m_hfid, m_parallelism, m_page_list, use_page_granules);
 	}
       if (init_err != NO_ERROR)

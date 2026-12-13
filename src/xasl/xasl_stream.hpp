@@ -101,6 +101,7 @@ struct xasl_stmt_info
 typedef struct xasl_stmt_info XASL_STMT_INFO;
 
 int xasl_stream_get_stmt_flags (char *xasl_stream);
+bool xasl_stream_is_write_stmt (char *xasl_stream);
 void xasl_stream_get_stmt_info (char *xasl_stream, xasl_stmt_info &stmt_info);
 int xasl_stmt_info_get_packed_size (const xasl_stmt_info &stmt_info);
 char *xasl_stmt_info_pack (char *ptr, const xasl_stmt_info &stmt_info);
