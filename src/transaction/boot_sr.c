@@ -1727,8 +1727,9 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	      goto exit_on_error;
 	    }
 
-	  /* boot_remove_all_volumes sets the page sizes of the old database and can reload the system parameters at
-	   * those page sizes. Load them again at the desired page sizes as checked above. */
+	  /* boot_remove_all_volumes loads the system parameters without the [@db_name] section, which can replace the
+	   * values given there with those of [common], and, when the old database has other page sizes, sets those and
+	   * reloads the parameters at them. Load them again at the desired page sizes as checked above. */
 	  error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
 	  if (error_code != NO_ERROR)
 	    {
