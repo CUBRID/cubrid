@@ -3373,6 +3373,7 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   LOGWR_INFO *writer_info = log_Gl.writer_info;
   LOGWR_ENTRY *entry = NULL;
   THREAD_ENTRY *wait_thread_p = NULL;
+  bool fetched_writer = false;	/* a waiting log writer was woken: the unit tests' step site */
 #endif /* SERVER_MODE */
 
   assert (LOG_CS_OWN_WRITE_MODE (thread_p));
@@ -3616,6 +3617,7 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 	{
 	  if (entry->status == LOGWR_STATUS_WAIT)
 	    {
+	      fetched_writer = true;
 	      wait_thread_p = entry->thread_p;
 	      assert (wait_thread_p != thread_p);
 
@@ -3645,6 +3647,10 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 
       pthread_mutex_unlock (&writer_info->wr_list_mutex);
       pthread_mutex_unlock (&writer_info->flush_start_mutex);
+      if (fetched_writer)
+	{
+	  UNIT_TEST_STEP ("logwr.flush.woke");
+	}
     }
 #endif /* SERVER_MODE */
 

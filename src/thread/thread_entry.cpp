@@ -1063,6 +1063,10 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
   thread_p->resume_status = suspended_reason;
 
   pthread_mutex_unlock (&thread_p->th_entry_lock);
+  if (suspended_reason == THREAD_LOGWR_SUSPENDED)
+    {
+      UNIT_TEST_STEP ("logwr.wait.set");	/* mutex_p held into the wait */
+    }
 
   if (timeout == INF_WAIT)
     {
@@ -1071,6 +1075,10 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
   else
     {
       r = pthread_cond_timedwait (&thread_p->wakeup_cond, mutex_p, to);
+    }
+  if (suspended_reason == THREAD_LOGWR_SUSPENDED)
+    {
+      UNIT_TEST_STEP_UNLOCKED ("logwr.wait.woken", mutex_p);
     }
 
   /* we should restore thread's status */

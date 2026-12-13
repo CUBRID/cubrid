@@ -107,7 +107,8 @@ static thread_local csql_capture_cookie *csql_Error_cookie = NULL;
 class csql_hangup_watch
 {
   public:
-    csql_hangup_watch (SOCKET fd, int tran_index)
+    /* site: the unit tests' step site of a hangup, told apart for a log receiver's request */
+    csql_hangup_watch (SOCKET fd, int tran_index, const char *site = "toolwire.hangup")
       : m_wake (eventfd (0, EFD_CLOEXEC))
     {
       if (m_wake < 0)
@@ -118,13 +119,13 @@ class csql_hangup_watch
       const int client_id = conn != NULL ? conn->client_id : -1;
       try
 	{
-	  m_thread = std::thread ([fd, tran_index, client_id, wake = m_wake] ()
+	  m_thread = std::thread ([fd, tran_index, client_id, site, wake = m_wake] ()
 	  {
 	    struct pollfd pfd[2] = { { fd, POLLRDHUP, 0 }, { wake, POLLIN, 0 } };
 
 	    if (poll (pfd, 2, -1) > 0 && (pfd[0].revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0)
 	      {
-		UNIT_TEST_STEP ("toolwire.hangup");
+		UNIT_TEST_STEP (site);
 		interrupt (tran_index, client_id);
 	      }
 	  });
@@ -1123,7 +1124,7 @@ fn_csql_request (SOCKET sock_fd, int argc, void **argv, T_NET_BUF *net_buf, T_RE
 	    }
 	  {
 	    /* a receiver that hangs up interrupts the wait for the log flush */
-	    csql_hangup_watch watch (sock_fd, LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ()));
+	    csql_hangup_watch watch (sock_fd, LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ()), "logwr.hangup");
 	    (void) logwr_serve_log_pages (sock_fd, request);
 	  }
 	  fclose (out_fp);

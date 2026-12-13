@@ -2972,10 +2972,12 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
+  UNIT_TEST_STEP ("logwr.begin");
   if (thread_p->conn_entry)
     {
       thread_p->conn_entry->stop_phase = THREAD_STOP_LOGWR;
     }
+  UNIT_TEST_STEP ("logwr.entered");
 
   while (true)
     {
@@ -3009,6 +3011,8 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
       if (entry->status == LOGWR_STATUS_WAIT)
 	{
 	  bool continue_checking = true;
+
+	  UNIT_TEST_STEP ("logwr.registered");	/* flush_start_mutex held into the suspend */
 
 	  if (mode == LOGWR_MODE_ASYNC)
 	    {
@@ -3064,6 +3068,7 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 		{
 		  is_interrupted = true;
 		  logwr_write_end (thread_p, writer_info, entry, LOGWR_STATUS_DELAY);
+		  UNIT_TEST_STEP ("logwr.delayed");
 		  continue;
 		}
 
@@ -3077,11 +3082,13 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 	      status = LOGWR_STATUS_ERROR;
 	      goto error;
 	    }
+	  UNIT_TEST_STEP ("logwr.checked");
 	}
       else
 	{
 	  assert (entry->status == LOGWR_STATUS_DELAY);
 	  pthread_mutex_unlock (&writer_info->flush_start_mutex);
+	  UNIT_TEST_STEP ("logwr.copying");
 	  LOG_CS_ENTER (thread_p);
 	  check_cs_own = true;
 	}
@@ -3144,6 +3151,7 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 	  status = LOGWR_STATUS_ERROR;
 	  goto error;
 	}
+      UNIT_TEST_STEP ("logwr.sent");
 
       /* Get the next request from the client and reset the arguments */
       if (need_cs_exit_after_send == true)
@@ -3170,6 +3178,7 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 	  logwr_cs_exit (thread_p, &check_cs_own);
 	  logwr_write_end (thread_p, writer_info, entry, status);
 	}
+      UNIT_TEST_STEP ("logwr.requested");
 
       /* Reset the arguments for the next request */
       first_pageid = next_fpageid;
@@ -3192,11 +3201,11 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
   return ER_FAILED;
 
 error:
-
   logwr_er_log ("[tid:%ld] xlogwr_get_log_pages, error(%d)\n", thread_p->get_posix_id (), error_code);
 
   logwr_cs_exit (thread_p, &check_cs_own);
   logwr_write_end (thread_p, writer_info, entry, status);
+  UNIT_TEST_STEP ("logwr.error");	/* LOG_CS left and the writer entry ended */
 
   free_and_init (logpg_area);
 
