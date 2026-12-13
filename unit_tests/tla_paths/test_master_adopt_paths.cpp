@@ -5432,5 +5432,11 @@ main (int argc, char **argv)
       return 2;
     }
   g_path_file = argv[1];
+  // the adoption sockets of the test's servers, the only ones the broker's scan finds: not the install's tmp, where
+  // another binary's in-process server may listen at the same time (its items hold another RESOURCE_LOCK)
+  const char *dbs = getenv ("CUBRID_DATABASES");
+  static std::string tmp = std::string (dbs != nullptr ? dbs : ".") + "/t";
+  (void) mkdir (tmp.c_str (), 0700);
+  setenv ("CUBRID_TMP", tmp.c_str (), 1);
   return RUN_ALL_TESTS ();
 }
