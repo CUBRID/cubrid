@@ -396,7 +396,7 @@ static int cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_t
 static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY * timer_entry);
 // *INDENT-OFF*
 static int cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_start_lsa,
-					 const std::vector<std::pair<LOG_LSA, LOG_LSA>> &kept,
+					 const std::vector<log_lsa_range> &kept,
 					 CDC_LOGINFO_ENTRY * dcl_entry);
 // *INDENT-ON*
 static int cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA lsa, int trid, char **user);
@@ -5388,8 +5388,10 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
    * (log_note_supplemental_kept_range appends them at their end records), so the ones in the rollback come last. */
   // *INDENT-OFF*
   const auto &ranges = tdes->supp_kept_ranges;
+  assert (std::is_sorted (ranges.begin (), ranges.end (),
+                          [] (const log_lsa_range &a, const log_lsa_range &b) { return a.second < b.second; }));
   const auto first_kept = std::partition_point (ranges.begin (), ranges.end (),
-                                                [start_lsa] (const std::pair<LOG_LSA, LOG_LSA> &kept)
+                                                [start_lsa] (const log_lsa_range &kept)
                                                 {
                                                   return !(*start_lsa < kept.second);
                                                 });
@@ -5479,7 +5481,7 @@ log_note_supplemental_kept_range (LOG_TDES * tdes, const LOG_REC_SYSOP_END * sys
 	// *INDENT-OFF*
 	auto &ranges = tdes->supp_kept_ranges;
 	ranges.erase (std::remove_if (ranges.begin (), ranges.end (),
-				      [sysop_end] (const std::pair<LOG_LSA, LOG_LSA> &kept)
+				      [sysop_end] (const log_lsa_range &kept)
 				      {
 					return sysop_end->lastparent_lsa <= kept.first;
 				      }), ranges.end ());
@@ -12123,7 +12125,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	    {
 	      LOG_LSA rollback_start_lsa;
 	      // *INDENT-OFF*
-	      std::vector<std::pair<LOG_LSA, LOG_LSA>> kept;
+	      std::vector<log_lsa_range> kept;
 	      // *INDENT-ON*
 
 	      /* made for every session: the consumer drops it for a client that did not ask for it */
@@ -12448,7 +12450,7 @@ cdc_rollback_ranges::add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa)
 
   /* keep the ranges an outer one holds too: a committed system operation inside the outer range may hold them */
   auto it = std::lower_bound (m_ranges.begin (), m_ranges.end (), start_lsa,
-                              [] (const std::pair<LOG_LSA, LOG_LSA> &range, const LOG_LSA &lsa)
+                              [] (const log_lsa_range &range, const LOG_LSA &lsa)
                               {
                                 return range.first < lsa;
                               });
@@ -12467,7 +12469,7 @@ cdc_rollback_ranges::add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa)
  */
 int
 cdc_rollback_ranges::add_rollback_to (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa,
-				      const std::vector<std::pair<LOG_LSA, LOG_LSA>> &kept)
+				      const std::vector<log_lsa_range> &kept)
 {
   try
     {
@@ -12496,7 +12498,7 @@ cdc_rollback_ranges::is_undone (const LOG_LSA &lsa) const
   /* Ranges are nested or disjoint, so going back from the last range that starts before lsa, the first one that
    * holds lsa is the innermost. */
   auto it = std::lower_bound (m_ranges.begin (), m_ranges.end (), lsa,
-                              [] (const std::pair<LOG_LSA, LOG_LSA> &range, const LOG_LSA &lsa)
+                              [] (const log_lsa_range &range, const LOG_LSA &lsa)
                               {
                                 return range.first < lsa;
                               });
@@ -12554,6 +12556,7 @@ cdc_parse_rollback_to (const char *data, int length, const LOG_LSA * lsa, LOG_LS
       return ER_LOG_PAGE_CORRUPTED;
     }
 
+  // *INDENT-OFF*
   try
     {
       kept->reserve (num_kept);
@@ -12563,6 +12566,7 @@ cdc_parse_rollback_to (const char *data, int length, const LOG_LSA * lsa, LOG_LS
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_kept * sizeof (kept->front ()));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  // *INDENT-ON*
 
   for (int i = 0; i < num_kept; i++)
     {
@@ -15380,6 +15384,8 @@ cdc_make_ddl_loginfo (char *supplement_data, int supplement_length, int trid, co
   ptr = or_unpack_int (ptr, &statement_length);
   ptr = or_unpack_string_nocopy (ptr, &statement);
 
+  /* Only a serial value record carries an lsa after the statement (log_append_supplemental_serial); the other DDL
+   * records end at the statement, so the length left tells whether it is there. */
   if (ptr - PTR_ALIGN (supplement_data, MAX_ALIGNMENT) + OR_LOG_LSA_ALIGNED_SIZE <= supplement_length)
     {
       /* a serial value goes only with the create of its serial */
@@ -15591,7 +15597,7 @@ error:
 // *INDENT-OFF*
 static int
 cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_start_lsa,
-			      const std::vector<std::pair<LOG_LSA, LOG_LSA>> &kept, CDC_LOGINFO_ENTRY * dcl_entry)
+			      const std::vector<log_lsa_range> &kept, CDC_LOGINFO_ENTRY * dcl_entry)
 // *INDENT-ON*
 {
   char *ptr, *start_ptr;
@@ -18350,8 +18356,9 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	    {
 	      char *item_end;
 
-	      item_end = or_pack_log_lsa (PTR_ALIGN (PTR_ALIGN (log_infos, MAX_ALIGNMENT) + total_length, MAX_ALIGNMENT),
-					  &consume->item_lsa);
+	      item_end =
+		or_pack_log_lsa (PTR_ALIGN (PTR_ALIGN (log_infos, MAX_ALIGNMENT) + total_length, MAX_ALIGNMENT),
+				 &consume->item_lsa);
 	      total_length = item_end - PTR_ALIGN (log_infos, MAX_ALIGNMENT);
 	    }
 

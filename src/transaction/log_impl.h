@@ -64,6 +64,7 @@
 
 #include <unordered_set>
 #include <unordered_map>
+#include <utility>
 #include <queue>
 #include <assert.h>
 #if defined(SOLARIS)
@@ -491,6 +492,11 @@ typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
 
 #define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
 
+// *INDENT-OFF*
+/* (start, end) of a log range */
+using log_lsa_range = std::pair<LOG_LSA, LOG_LSA>;
+// *INDENT-ON*
+
 typedef struct log_tdes LOG_TDES;
 struct log_tdes
 {
@@ -615,7 +621,7 @@ struct log_tdes
   // *INDENT-OFF*
   /* (lastparent, end) of the committed system operations with DML or DDL supplemental records in them: a partial
    * rollback skips them (log_rollback), so LOG_SUPPLEMENT_ROLLBACK_TO tells their items stay */
-  std::vector<std::pair<LOG_LSA, LOG_LSA>> supp_kept_ranges;
+  std::vector<log_lsa_range> supp_kept_ranges;
   /* (serial OID, an lsa just after its insert) of the serials the transaction created: a serial value record carries
    * the lsa, as its item goes with the serial when a partial rollback undoes the create */
   std::vector<std::pair<OID, LOG_LSA>> supp_created_serials;

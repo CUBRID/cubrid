@@ -362,7 +362,7 @@ flashback_fill_dml_summary (FLASHBACK_SUMMARY_ENTRY * summary_entry, OID classoi
 static int
 flashback_add_rollback_to (std::unordered_map<TRANID, cdc_rollback_ranges> *undone, TRANID trid,
 			   const LOG_LSA &start_lsa, const LOG_LSA &end_lsa,
-			   const std::vector<std::pair<LOG_LSA, LOG_LSA>> &kept)
+			   const std::vector<log_lsa_range> &kept)
 {
   cdc_rollback_ranges *ranges;
 
@@ -622,7 +622,7 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 		{
 		  LOG_LSA rollback_start_lsa;
 		  // *INDENT-OFF*
-		  std::vector<std::pair<LOG_LSA, LOG_LSA>> kept;
+		  std::vector<log_lsa_range> kept;
 		  // *INDENT-ON*
 
 		  error = cdc_parse_rollback_to (supplement_data, supplement_length, &cur_log_rec_lsa,
@@ -996,7 +996,7 @@ flashback_scan_transaction (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT *
 	  LOG_REC_SUPPLEMENT *supplement;
 	  LOG_LSA rollback_start_lsa;
 	  // *INDENT-OFF*
-	  std::vector<std::pair<LOG_LSA, LOG_LSA>> kept;
+	  std::vector<log_lsa_range> kept;
 	  // *INDENT-ON*
 
 	  LOG_READ_ADD_ALIGN (thread_p, sizeof (*log_rec_header), &rec_lsa, log_page_p);
@@ -1048,6 +1048,7 @@ flashback_get_undone (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * conte
       // *INDENT-ON*
       if (it != flashback_Undone.end ())
 	{
+	  // *INDENT-OFF*
 	  try
 	    {
 	      context->undone = it->second;
@@ -1058,6 +1059,7 @@ flashback_get_undone (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * conte
 	      /* the caller scans the transaction again and reports the error if memory is still short */
 	      context->undone.clear ();
 	    }
+	  // *INDENT-ON*
 	}
     }
   log_extract_owner_unlock (&flashback_Owner);
@@ -1078,6 +1080,7 @@ flashback_set_undone (THREAD_ENTRY * thread_p, const FLASHBACK_LOGINFO_CONTEXT *
   log_extract_owner_lock (&flashback_Owner);
   if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p))
     {
+      // *INDENT-OFF*
       try
 	{
 	  flashback_Undone[context->trid] = context->undone;
@@ -1088,6 +1091,7 @@ flashback_set_undone (THREAD_ENTRY * thread_p, const FLASHBACK_LOGINFO_CONTEXT *
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (context->undone));
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	}
+      // *INDENT-ON*
     }
   log_extract_owner_unlock (&flashback_Owner);
 
@@ -1255,6 +1259,7 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (*log_rec_header), &process_lsa, log_page_p);
 
+      /* only the DML records are read below, so judging every supplemental record judges only items */
       if (trid == context->trid && log_type == LOG_SUPPLEMENTAL_INFO && !context->undone.is_undone (cur_log_rec_lsa))
 	{
 	  LOG_REC_SUPPLEMENT *supplement;

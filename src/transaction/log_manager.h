@@ -359,12 +359,15 @@ extern void cdc_wakeup_consumer ();
  * them, (START LSA, END LSA), except the committed system operations it skipped (the kept ranges). Partial rollbacks
  * end in reverse order of their starts, so two ranges are either disjoint or one holds the other. Ranges can be added
  * in any order; flashback adds them while walking the log backward.
+ *
+ * Only the item records (the DML and DDL supplemental records) are judged by is_undone. LOG_SUPPLEMENT_TRAN_USER is
+ * logged once before the first item of the transaction and names the user of the later items too, so it stays.
  */
 class cdc_rollback_ranges
 {
   public:
     int add_rollback_to (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa,
-			 const std::vector<std::pair<LOG_LSA, LOG_LSA>> &kept);
+			 const std::vector<log_lsa_range> &kept);
     bool is_undone (const LOG_LSA &lsa) const;
     void clear ()
     {
@@ -375,9 +378,9 @@ class cdc_rollback_ranges
   private:
     void add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa);
 
-    std::vector<std::pair<LOG_LSA, LOG_LSA>> m_ranges;	/* (start, end), nested or disjoint, sorted by start */
+    std::vector<log_lsa_range> m_ranges;	/* (start, end), nested or disjoint, sorted by start */
     /* committed system operations of the transaction: every partial rollback skips them */
-    std::vector<std::pair<LOG_LSA, LOG_LSA>> m_kept;
+    std::vector<log_lsa_range> m_kept;
 };
 // *INDENT-ON*
 
