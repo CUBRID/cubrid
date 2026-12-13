@@ -464,7 +464,7 @@ namespace cubthread
       lockfree::tran::index get_lf_tran_index ();
 
 #if defined (SERVER_MODE)
-      void start_waiting ();
+      void start_waiting (bool steal_on_demand = false);
       void stop_waiting ();
 #endif
 
@@ -650,6 +650,8 @@ int thread_suspend_with_other_mutex (cubthread::entry *p, pthread_mutex_t *mutex
 				     thread_resume_suspend_status suspended_reason);
 void thread_slot_wait_begin (cubthread::entry *p, cubthread::entry::status &status, void *&holder);
 void thread_slot_wait_end (cubthread::entry *p, cubthread::entry::status status, void *holder);
+void thread_slot_remote_wait_begin (cubthread::entry *p, void *&holder);
+void thread_slot_remote_wait_end (cubthread::entry *p, void *holder);
 
 const char *thread_type_to_string (thread_type type);
 const char *thread_status_to_string (cubthread::entry::status status);

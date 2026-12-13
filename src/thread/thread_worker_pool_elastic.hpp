@@ -380,6 +380,7 @@ namespace cubthread
 	  worker_reservation_mode reservation_mode, bool *reserved_new_worker = nullptr);
       bool has_available_worker (task_admission admission) const;
       bool has_queued_task_unlocked (void) const;
+      bool has_waiting_work (std::unique_lock<std::mutex> &ulock);
       bool has_aged_regular_task_unlocked (std::chrono::steady_clock::time_point now);
       bool has_unstaffed_regular_task_unlocked (std::chrono::steady_clock::time_point now);
       bool has_retirable_regular_worker_unlocked (void) const;
@@ -1069,9 +1070,8 @@ namespace cubthread
       }
 
     completed_task_count = m_completed_task_count;
-    bool has_queued_task = has_queued_task_unlocked ();
     bool has_aged_queued_task = has_aged_regular_task_unlocked (now);
-    auto decision = tracker.observe (now, has_queued_task, m_completed_task_count, has_aged_queued_task,
+    auto decision = tracker.observe (now, has_waiting_work (ulock), m_completed_task_count, has_aged_queued_task,
 				     has_retirable_regular_worker_unlocked ());
     decision.request_worker_expansion = has_unstaffed_regular_task_unlocked (now);
     return decision;
@@ -1083,7 +1083,7 @@ namespace cubthread
   {
     std::unique_lock<std::mutex> ulock (this->m_core_mutex);
 
-    if (!this->m_parent_pool->is_running () || !has_queued_task_unlocked ()
+    if (!this->m_parent_pool->is_running () || !has_waiting_work (ulock)
 	|| m_completed_task_count != completed_task_count)
       {
 	return false;
@@ -1692,6 +1692,15 @@ namespace cubthread
 
   template <stats_t Stats>
   bool
+  worker_pool_elastic<Stats>::core_elastic::has_waiting_work (std::unique_lock<std::mutex> &ulock)
+  {
+    // a slot waiter is waiting work: it can trigger stall expansion and holds off idle shrink. the aged-queue and
+    // unstaffed-queue paths still need a queued task, since a slot waiter was already admitted
+    return has_queued_task_unlocked () || m_slots.has_waiter (ulock);
+  }
+
+  template <stats_t Stats>
+  bool
   worker_pool_elastic<Stats>::core_elastic::has_aged_regular_task_unlocked (
 	  std::chrono::steady_clock::time_point now)
   {
@@ -1783,7 +1792,8 @@ namespace cubthread
   {
     assert (ulock.owns_lock ());
 
-    if (!this->m_parent_pool->is_running () || !has_queued_task_unlocked ())
+    // with no queued task, the slot added below goes to an entry waiting to take a slot again
+    if (!this->m_parent_pool->is_running () || !has_waiting_work (ulock))
       {
 	return false;
       }
