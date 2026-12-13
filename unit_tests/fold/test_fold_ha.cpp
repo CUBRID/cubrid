@@ -149,8 +149,14 @@ TEST (FoldHa, StartsReplicatesAndReports)
   observe ("repl-count-n2", 1, std::to_string (C ().count (1, "t")) + "\n");
   // the applier is a page behind for a moment after the rows are seen
   EXPECT_TRUE (ha::until (20, [] { return std::regex_search (applyinfo (1, {"-a"}), std::regex ("Insert count +: 1000")); }));
-  EXPECT_TRUE (ha::until (20, [] { return !std::regex_search (applyinfo (1, {"-r", ha::cluster::name_of (0), "-a"}), std::regex ("Delayed log page count +: [1-9]")); }));
-  observe ("applyinfo-n2", 1, applyinfo (1, {"-r", ha::cluster::name_of (0), "-a"}));
+  // the output the wait accepted is the one compared: the master may write a page before another applyinfo
+  std::string caught_up;
+  EXPECT_TRUE (ha::until (20, [&caught_up]
+  {
+    caught_up = applyinfo (1, {"-r", ha::cluster::name_of (0), "-a"});
+    return !std::regex_search (caught_up, std::regex ("Delayed log page count +: [1-9]"));
+  }));
+  observe ("applyinfo-n2", 1, caught_up);
   observe ("applyinfo-local-n2", 1, applyinfo (1, {"-a"}));
   std::vector<std::string> files;
   for (const auto &entry : fs::directory_iterator (C ().node[1].dir / "log"))
