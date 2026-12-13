@@ -861,7 +861,8 @@ cubrid_log_send_configurations (void)
     }
 
   /* the error code, and the flags granted if the server knows the session flags we sent */
-  if (recv_data == NULL || !(recv_data_size == OR_INT_SIZE || (session_flags != 0 && recv_data_size == OR_INT_SIZE * 2)))
+  if (recv_data == NULL
+      || !(recv_data_size == OR_INT_SIZE || (session_flags != 0 && recv_data_size == OR_INT_SIZE * 2)))
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT, "recv_data is %s, receive data size : %d (should be %d)\n",
 				 recv_data ? "not null" : "null", recv_data_size, sizeof (int));

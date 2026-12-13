@@ -267,8 +267,7 @@ static void log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * t
 static LOG_LSA log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 						      SUPPLEMENT_REC_TYPE rec_type, int length, const void *data,
 						      TDE_ALGORITHM tde_algo);
-static void log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
-						 const LOG_LSA * start_lsa);
+static void log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * start_lsa);
 static void log_note_supplemental_kept_range (LOG_TDES * tdes, const LOG_REC_SYSOP_END * sysop_end);
 static void log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
 static void log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
@@ -12502,7 +12501,7 @@ cdc_rollback_ranges::is_undone (const LOG_LSA &lsa) const
  */
 bool
 cdc_parse_rollback_to (const char *data, int length, LOG_LSA * start_lsa,
-		       std::vector<std::pair<LOG_LSA, LOG_LSA>> *kept)
+		       std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept)
 {
   int num_kept;
 
@@ -12549,7 +12548,7 @@ cdc_parse_rollback_to (const char *data, int length, LOG_LSA * start_lsa,
  */
 int
 cdc_get_rollback_to (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa, LOG_LSA * start_lsa,
-		     std::vector<std::pair<LOG_LSA, LOG_LSA>> *kept)
+		     std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept)
 {
   RECDES recdes = RECDES_INITIALIZER;
   char *data;
@@ -15571,7 +15570,8 @@ cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_sta
   loginfo_buf = (char *) malloc (length + MAX_ALIGNMENT * (3 + 2 * (int) kept.size ()));
   if (loginfo_buf == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length + MAX_ALIGNMENT * (3 + 2 * (int) kept.size ()));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      length + MAX_ALIGNMENT * (3 + 2 * (int) kept.size ()));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 

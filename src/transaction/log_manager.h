@@ -386,9 +386,9 @@ class cdc_rollback_ranges
 extern SCAN_CODE cdc_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa,
 				      RECDES * undo_recdes);
 extern bool cdc_parse_rollback_to (const char *data, int length, LOG_LSA * start_lsa,
-				   std::vector<std::pair<LOG_LSA, LOG_LSA>> *kept);
+				   std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept);
 extern int cdc_get_rollback_to (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa, LOG_LSA * start_lsa,
-				std::vector<std::pair<LOG_LSA, LOG_LSA>> *kept);
+				std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept);
 
 extern int cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recdes, LOG_LSA * redo_lsa,
 			   RECDES * redo_recdes, bool is_flashback);
