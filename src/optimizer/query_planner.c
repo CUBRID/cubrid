@@ -408,7 +408,6 @@ static int qo_examine_nl_join (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BITSE
 			       BITSET *, int, int, BITSET *);
 static int qo_examine_merge_join (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BITSET *, BITSET *, BITSET *, BITSET *,
 				  BITSET *, int);
-static bool qo_is_one_element_domain (const TP_DOMAIN * domain);
 static int qo_examine_hash_join (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BITSET *, BITSET *, BITSET *, BITSET *,
 				 BITSET *, int);
 static bool qo_can_hash_terms (QO_ENV * env, BITSET * terms);
@@ -12813,33 +12812,6 @@ exit:
 }
 
 /*
- * qo_is_one_element_domain () - whether a collection domain declares exactly one element domain, at each level
- *   return: true if each collection level of domain has one element domain
- *   domain(in): the domain of a collection
- *
- * Note: a collection of several element domains, as set (int, double), keeps each element in its own type, so {1}
- *	 and {1.0} of the same column compare equal and hash apart (CBRD-28749).
- */
-static bool
-qo_is_one_element_domain (const TP_DOMAIN * domain)
-{
-  const TP_DOMAIN *element;
-
-  element = domain->setdomain;
-  if (element == NULL || element->next != NULL)
-    {
-      return false;
-    }
-
-  if (TP_IS_SET_TYPE (TP_DOMAIN_TYPE (element)))
-    {
-      return qo_is_one_element_domain (element);
-    }
-
-  return true;
-}
-
-/*
  * qo_examine_hash_join () -
  *   return:
  *   info(in):
@@ -12912,30 +12884,6 @@ qo_examine_hash_join (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * outer, QO_I
       if (QO_IS_PATH_TERM (term) && QO_TERM_JOIN_TYPE (term) != JOIN_INNER)
 	{
 	  goto exit;		/* give up */
-	}
-
-      /* A collection key hashes by its elements' own types while the comparison converts them: {-1} of a set (int)
-       * and {-1} of a set (bigint), or {1} and {1.0}, compare equal and hash apart, so the probe misses the pair
-       * (CBRD-28749).  Hash only collections of one exact domain whose elements are typed; an untyped collection can
-       * hold elements of any type row by row, and one of several element domains, as set (int, double), keeps each
-       * element in its own type. */
-      if (QO_TERM_PT_EXPR (term) != NULL && QO_TERM_PT_EXPR (term)->node_type == PT_EXPR)
-	{
-	  PT_NODE *lhs = QO_TERM_PT_EXPR (term)->info.expr.arg1;
-	  PT_NODE *rhs = QO_TERM_PT_EXPR (term)->info.expr.arg2;
-
-	  if (lhs != NULL && rhs != NULL
-	      && (PT_IS_COLLECTION_TYPE (lhs->type_enum) || PT_IS_COLLECTION_TYPE (rhs->type_enum)))
-	    {
-	      TP_DOMAIN *lhs_dom = pt_xasl_node_to_domain (QO_ENV_PARSER (info->env), lhs);
-	      TP_DOMAIN *rhs_dom = pt_xasl_node_to_domain (QO_ENV_PARSER (info->env), rhs);
-
-	      if (lhs_dom == NULL || rhs_dom == NULL || !qo_is_one_element_domain (lhs_dom)
-		  || !qo_is_one_element_domain (rhs_dom) || !tp_domain_match (lhs_dom, rhs_dom, TP_EXACT_MATCH))
-		{
-		  goto exit;	/* give up */
-		}
-	    }
 	}
     }
 
