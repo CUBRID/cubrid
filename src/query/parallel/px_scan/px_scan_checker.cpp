@@ -100,7 +100,7 @@ namespace parallel_scan
   }
 
   /* thread-local cache: memoizes check results and breaks circular XASL refs. */
-  thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_check_cache;
+  thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_check_cache[2];
 
   /* An SP not declared PARALLEL_ENABLE keeps a scan serial, because a worker cannot answer its callbacks. One place
    * is left to the server: the predicates of the block's own scan that its workers evaluate (where_pred of its
@@ -121,13 +121,89 @@ namespace parallel_scan
    *   agg_arg_sp: where to note such an SP, while the aggregate arguments of a block are being checked */
   thread_local bool *agg_arg_sp = nullptr;
   thread_local std::unordered_set<XASL_NODE *> xasl_helper_aggregates;
+  /* An SP not declared PARALLEL_ENABLE in the data filter of a scan the block joins (a scan of its scan_ptr chain)
+   * is called by the thread that runs that scan: a worker of the block's own scan when the workers build the list
+   * or the value, the thread that opened the block when it gathers their rows one by one. With helper connections
+   * the workers can call it, so such a block is noted in xasl_needs_helper as above and in xasl_helper_joins: its
+   * scan goes parallel only in a mode where the workers run the joined scans. The same for if_pred of a joined
+   * scan.
+   *   joined_scan_block: the block, while the scans it joins are being checked
+   *   spec_pred_joined: spec_pred_block is set for the data filter of a joined scan */
+  thread_local XASL_NODE *joined_scan_block = nullptr;
+  thread_local bool spec_pred_joined = false;
+  thread_local std::unordered_set<XASL_NODE *> xasl_helper_joins;
+  /* A correlated subquery is run at every row by the thread that evaluates the expression it is written in. An SP
+   * not declared PARALLEL_ENABLE in it counts as one written in that expression, and a worker with a helper
+   * connection can call it as well. So where such an SP is left to the workers (the predicate of the block's own
+   * scan, the data filter of a joined scan, the output list, an aggregate argument), a correlated subquery of the
+   * block is too, if only such SPs keep it from a worker. To tell, it is checked once more with with_helper set,
+   * under which they count for nothing. The results of the two checks are cached apart.
+   *   checked_block: the block that check (XASL_NODE *) is checking */
+  thread_local bool with_helper = false;
+  thread_local XASL_NODE *checked_block = nullptr;
+
+  /* the subquery is one that the block, or a scan it joins, runs at every row */
+  static bool
+  is_correlated_subquery_of (const XASL_NODE *block, const XASL_NODE *subquery)
+  {
+    for (const XASL_NODE *xaslp1 = block; xaslp1 != nullptr; xaslp1 = xaslp1->scan_ptr)
+      {
+	for (const XASL_NODE *xaslp2 = xaslp1->dptr_list; xaslp2 != nullptr; xaslp2 = xaslp2->next)
+	  {
+	    if (xaslp2 == subquery)
+	      {
+		return true;
+	      }
+	  }
+      }
+    return false;
+  }
+
+  /* the node is a scan that joined_scan_block joins itself, not a subquery under one */
+  static bool
+  is_joined_scan (const XASL_NODE *xasl)
+  {
+    if (joined_scan_block == nullptr)
+      {
+	return false;
+      }
+    for (XASL_NODE *xaslp = joined_scan_block->scan_ptr; xaslp != nullptr; xaslp = xaslp->scan_ptr)
+      {
+	if (xaslp == xasl)
+	  {
+	    return true;
+	  }
+      }
+    return false;
+  }
+
+  /* the spec is one of such a scan */
+  static bool
+  is_joined_scan_spec (const ACCESS_SPEC_TYPE *spec)
+  {
+    if (joined_scan_block == nullptr)
+      {
+	return false;
+      }
+    for (XASL_NODE *xaslp = joined_scan_block->scan_ptr; xaslp != nullptr; xaslp = xaslp->scan_ptr)
+      {
+	for (ACCESS_SPEC_TYPE *specp = xaslp->spec_list; specp != nullptr; specp = specp->next)
+	  {
+	    if (specp == spec)
+	      {
+		return true;
+	      }
+	  }
+      }
+    return false;
+  }
 
   /* cycle guard for the process_* recursion. */
   thread_local std::unordered_set<XASL_NODE *> xasl_processing_set;
 
   /* sibling_check results, one map per (is_outptr_list, leader_builds). A nested subquery is reached through
    * its regu and through its parent's aptr / dptr link, so without the cache deep nesting costs 2^depth. */
-  thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_sibling_check_cache[4];
+  thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_sibling_check_cache[8];
 
   static void set_flag (possible_flags &flags, possible_flags flag)
   {
@@ -280,9 +356,41 @@ namespace parallel_scan
 	XASL_NODE *saved_spec_pred_block = spec_pred_block;
 	bool *saved_agg_arg_sp = agg_arg_sp;
 
+	bool runs_with_helper = false;
+
 	spec_pred_block = nullptr;
 	agg_arg_sp = nullptr;
 	temp = sibling_check<is_outptr_list> (arg->xasl);
+	if (is_flag_set (temp, CANNOT_RUN_IN_WORKER) && !with_helper
+	    && (saved_spec_pred_block != nullptr || saved_agg_arg_sp != nullptr || is_outptr_list)
+	    && checked_block != nullptr && is_correlated_subquery_of (checked_block, arg->xasl))
+	  {
+	    with_helper = true;
+	    possible_flags temp_with_helper = sibling_check<is_outptr_list> (arg->xasl);
+	    with_helper = false;
+	    if (!is_flag_set (temp_with_helper, CANNOT_RUN_IN_WORKER))
+	      {
+		/* only SPs keep it from a worker: as one written where the subquery is */
+		temp = temp_with_helper;
+		runs_with_helper = true;
+		if (is_outptr_list)
+		  {
+		    set_flag (result, CANNOT_LIST_MERGE);
+		  }
+		else if (saved_spec_pred_block != nullptr)
+		  {
+		    xasl_needs_helper.insert (saved_spec_pred_block);
+		    if (spec_pred_joined)
+		      {
+			xasl_helper_joins.insert (saved_spec_pred_block);
+		      }
+		  }
+		else
+		  {
+		    *saved_agg_arg_sp = true;
+		  }
+	      }
+	  }
 	spec_pred_block = saved_spec_pred_block;
 	agg_arg_sp = saved_agg_arg_sp;
 	result |= temp & SESSION_STATE_ACCESS;
@@ -296,6 +404,10 @@ namespace parallel_scan
 	  {
 	    set_flag (result, CANNOT_RUN_IN_WORKER);
 	    set_flag (result, is_outptr_list ? NEVER_LIST_MERGE : CANNOT_PARALLEL_SCAN);
+	  }
+	else if (runs_with_helper)
+	  {
+	    set_flag (result, CANNOT_RUN_IN_WORKER);
 	  }
       }
 
@@ -328,7 +440,7 @@ namespace parallel_scan
 	break;
       case TYPE_SP:
 	result |= check<is_outptr_list> (arg->value.sp_ptr->args);
-	if (!px_sp_is_parallel_eligible (arg->value.sp_ptr->sig))
+	if (!px_sp_is_parallel_eligible (arg->value.sp_ptr->sig) && !with_helper)
 	  {
 	    /* SP not executable in child threads. It serializes the scan only outside the
 	     * output list; qo_check_serial_select_list_expr () (query_planner.c) mirrors that.
@@ -342,6 +454,10 @@ namespace parallel_scan
 	    else if (spec_pred_block != nullptr)
 	      {
 		xasl_needs_helper.insert (spec_pred_block);
+		if (spec_pred_joined)
+		  {
+		    xasl_helper_joins.insert (spec_pred_block);
+		  }
 	      }
 	    else if (agg_arg_sp != nullptr)
 	      {
@@ -690,7 +806,14 @@ namespace parallel_scan
       {
 	result |= check<false> (arg->s.cls_node.cls_regu_list_pred);
 	result |= check<false> (arg->s.cls_node.cls_regu_list_rest);
+	if (is_joined_scan_spec (arg))
+	  {
+	    spec_pred_block = joined_scan_block;
+	    spec_pred_joined = true;
+	  }
 	result |= check<false> (arg->where_pred);
+	spec_pred_block = nullptr;
+	spec_pred_joined = false;
       }
 
     /* the key filter and key ranges are evaluated by the thread that runs this scan too, for an NL
@@ -742,7 +865,7 @@ namespace parallel_scan
 	return 0;
       }
 
-    const int cache_idx = (is_outptr_list ? 1 : 0) | (leader_builds ? 2 : 0);
+    const int cache_idx = (is_outptr_list ? 1 : 0) | (leader_builds ? 2 : 0) | (with_helper ? 4 : 0);
     std::unordered_map<XASL_NODE *, possible_flags> &cache = xasl_sibling_check_cache[cache_idx];
     auto it = cache.find (sibling);
     if (it != cache.end ())
@@ -786,11 +909,19 @@ namespace parallel_scan
     for (XASL_NODE *xaslp = sibling->dptr_list; xaslp; xaslp = xaslp->next)
       {
 	temp = sibling_check<false> (xaslp);
+	result |= temp & SUBQUERY_BLOCKERS;
+	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN) && is_flag_set (temp, CANNOT_RUN_IN_WORKER) && !with_helper
+	    && is_joined_scan (sibling))
+	  {
+	    /* of a joined scan: if only its SPs block it, the regu variable that links to it decides */
+	    with_helper = true;
+	    temp = sibling_check<false> (xaslp);
+	    with_helper = false;
+	  }
 	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
 	  }
-	result |= temp & SUBQUERY_BLOCKERS;
       }
 
     if (sibling->connect_by_ptr)
@@ -810,7 +941,19 @@ namespace parallel_scan
 
     if (sibling->if_pred)
       {
+	/* of a joined scan: the thread that runs the scan evaluates it after the data filter. A term that calls an
+	 * SP comes here from a covering index scan (CBRD-28426) */
+	XASL_NODE *saved_spec_pred_block = spec_pred_block;
+	bool saved_spec_pred_joined = spec_pred_joined;
+
+	if (is_joined_scan (sibling))
+	  {
+	    spec_pred_block = joined_scan_block;
+	    spec_pred_joined = true;
+	  }
 	temp = check<is_outptr_list> (sibling->if_pred);
+	spec_pred_block = saved_spec_pred_block;
+	spec_pred_joined = saved_spec_pred_joined;
 	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -1042,14 +1185,18 @@ namespace parallel_scan
 	return 0;
       }
 
-    auto it = xasl_check_cache.find (arg);
-    if (it != xasl_check_cache.end ())
+    std::unordered_map<XASL_NODE *, possible_flags> &check_cache = xasl_check_cache[with_helper ? 1 : 0];
+    auto it = check_cache.find (arg);
+    if (it != check_cache.end ())
       {
 	return it->second;
       }
 
     /* mark visited (sentinel 0) before recursing — breaks XASL ref cycles. */
-    xasl_check_cache[arg] = 0;
+    check_cache[arg] = 0;
+
+    XASL_NODE *saved_checked_block = checked_block;
+    checked_block = arg;
 
     possible_flags result = 0, temp = 0;
     bool buildvalue_opt = false;
@@ -1167,6 +1314,13 @@ namespace parallel_scan
 	if (XASL_IS_FLAGED (xaslp, XASL_LINK_TO_REGU_VARIABLE))
 	  {
 	    temp = sibling_check<false> (xaslp);
+	    if (is_flag_set (temp, CANNOT_PARALLEL_SCAN) && is_flag_set (temp, CANNOT_RUN_IN_WORKER) && !with_helper)
+	      {
+		/* if only its SPs block it, the regu variable that links to it decides (check (REGU_VARIABLE *)) */
+		with_helper = true;
+		temp = sibling_check<false> (xaslp);
+		with_helper = false;
+	      }
 	    if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	      {
 		set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -1180,10 +1334,14 @@ namespace parallel_scan
 
     if (arg->scan_ptr)
       {
+	XASL_NODE *saved_joined_scan_block = joined_scan_block;
+
+	joined_scan_block = arg;
 	for (XASL_NODE *xaslp = arg->scan_ptr; xaslp; xaslp = xaslp->scan_ptr)
 	  {
 	    result |= sibling_check<is_outptr_list> (xaslp, true);
 	  }
+	joined_scan_block = saved_joined_scan_block;
       }
 
     if (arg->connect_by_ptr)
@@ -1261,7 +1419,8 @@ namespace parallel_scan
       }
 
     /* Update cache with computed result */
-    xasl_check_cache[arg] = result;
+    check_cache[arg] = result;
+    checked_block = saved_checked_block;
 
     return result;
   }
@@ -1451,9 +1610,12 @@ namespace parallel_scan
 	      {
 		const bool nonlinked_dptr = has_nonlinked_dptr (arg);
 		/* the workers can build the list, or aggregate, if they have helper connections */
+		/* with an SP in a joined scan the helper connections are taken whatever the number of rows, and
+		 * the workers must run that scan */
+		const bool helper_joins = xasl_helper_joins.find (arg) != xasl_helper_joins.end ();
 		const bool helper_merges = ((!is_flag_set (result, CANNOT_LIST_MERGE_WITH_HELPER)
 					     || xasl_helper_aggregates.find (arg) != xasl_helper_aggregates.end ())
-					    && arg->scan_cardinality >= HELPER_MERGES_MIN_ROWS);
+					    && (helper_joins || arg->scan_cardinality >= HELPER_MERGES_MIN_ROWS));
 
 		/* list merge blocked → row-by-row fallback. */
 		for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
@@ -1463,8 +1625,13 @@ namespace parallel_scan
 		      {
 			ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_PARALLEL_HELPER_MERGES);
 		      }
-		    if (nonlinked_dptr || specp->type == TARGET_LIST
-			|| (specp->type == TARGET_CLASS && specp->access == ACCESS_METHOD_INDEX))
+		    if (helper_joins && !helper_merges)
+		      {
+			/* the thread that opened the block would run the joined scan and call the SP alone */
+			ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+		      }
+		    else if (nonlinked_dptr || specp->type == TARGET_LIST
+			     || (specp->type == TARGET_CLASS && specp->access == ACCESS_METHOD_INDEX))
 		      {
 			if (helper_merges)
 			  {
@@ -1623,10 +1790,14 @@ namespace parallel_scan
 extern int
 scan_check_parallel_scan_possible (XASL_NODE *xasl)
 {
-  parallel_scan::xasl_check_cache.clear ();
+  for (auto &cache : parallel_scan::xasl_check_cache)
+    {
+      cache.clear ();
+    }
   parallel_scan::xasl_processing_set.clear ();
   parallel_scan::xasl_needs_helper.clear ();
   parallel_scan::xasl_helper_aggregates.clear ();
+  parallel_scan::xasl_helper_joins.clear ();
   for (auto &cache : parallel_scan::xasl_sibling_check_cache)
     {
       cache.clear ();
@@ -1634,10 +1805,14 @@ scan_check_parallel_scan_possible (XASL_NODE *xasl)
 
   parallel_scan::process_xasl_node_recursive (xasl);
 
-  parallel_scan::xasl_check_cache.clear ();
+  for (auto &cache : parallel_scan::xasl_check_cache)
+    {
+      cache.clear ();
+    }
   parallel_scan::xasl_processing_set.clear ();
   parallel_scan::xasl_needs_helper.clear ();
   parallel_scan::xasl_helper_aggregates.clear ();
+  parallel_scan::xasl_helper_joins.clear ();
   for (auto &cache : parallel_scan::xasl_sibling_check_cache)
     {
       cache.clear ();
