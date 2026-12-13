@@ -302,9 +302,11 @@ namespace
       {
 	return g_b3 && b3_site (site);
       }
-    // sites of the B2 and B5 specs (#706), steps of no spec of this test
+    // sites of the B2 and B5 specs (#706), and the stop's later rounds of LogwrStop (#716), steps of no spec of this
+    // test (its stop shuts the registry once and waits)
     if (strcmp (site, "adopt.cleanup.found") == 0 || strcmp (site, "adopt.finish.direct") == 0
-	|| strcmp (site, "adopt.handoff.received") == 0)
+	|| strcmp (site, "adopt.handoff.received") == 0 || strcmp (site, "adopt.stop.round") == 0
+	|| strcmp (site, "adopt.logwr.round") == 0)
       {
 	return false;
       }
@@ -1072,7 +1074,7 @@ namespace
 	m_ok = m_tran != NULL_TRAN_INDEX
 	       && model_path::scheduler::instance ().inject ("s0", [token]
 	{
-	  (void) cubconn::adoption::registry_session_begin (token);
+	  (void) cubconn::adoption::registry_session_begin (token, NULL);	// before the session's thread has an entry
 	  cubconn::adoption::registry_request_begin ();
 	}) == "drv.sess.start";
       }

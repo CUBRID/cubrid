@@ -1,8 +1,8 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index 8231a5798a..a8f03ef50e 100644
+index 57fa992d2a..2f42dbd649 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -546,13 +546,8 @@ namespace cubconn
+@@ -549,14 +549,10 @@ namespace cubconn
  	    binding->closing = true;
  	  }
  	  UNIT_TEST_STEP ("adopt.cleanup.closing");
@@ -12,12 +12,14 @@ index 8231a5798a..a8f03ef50e 100644
 -	  binding->client_fd = -1;
 -	  binding->wake_fd = -1;
 +	  /* mutant no_pin: no wait for a cancel, and the registry keeps the session's tran index */
++	  std::lock_guard<std::mutex> guard (binding->mutex);
+ 	  binding->thread = NULL;
  	}
 -      UNIT_TEST_STEP ("adopt.cleanup.cleared");
      }
  
      void
-@@ -1732,15 +1727,20 @@ namespace cubconn
+@@ -1740,15 +1736,20 @@ namespace cubconn
        cancel_reply_body reply = { 0 };
        if (binding != nullptr)
  	{

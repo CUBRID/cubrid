@@ -1,0 +1,27 @@
+diff --git a/src/communication/network_sr.c b/src/communication/network_sr.c
+index 16a6e3455f..f29b0e48f1 100644
+--- a/src/communication/network_sr.c
++++ b/src/communication/network_sr.c
+@@ -1108,7 +1108,7 @@ net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_i
+ 	      bool flush_start_locked = false;
+ 
+ 	      thread_lock_entry (suspended_p);
+-	      if (suspended_p->resume_status == THREAD_LOGWR_SUSPENDED)
++	      if (false && suspended_p->resume_status == THREAD_LOGWR_SUSPENDED)
+ 		{
+ 		  /* a log writer waits on flush_start_mutex, which it holds from its status to its wait: wake it holding
+ 		   * that mutex, as the log flush does (the same lock order), or the signal can come between the two and be
+diff --git a/src/connection/server_support.c b/src/connection/server_support.c
+index 6ef6b6a654..0b6c35f196 100644
+--- a/src/connection/server_support.c
++++ b/src/connection/server_support.c
+@@ -2992,9 +2992,7 @@ css_stop_log_writer (THREAD_ENTRY & thread_ref, bool & stop_mapper)
+     {
+       // the writer waits on flush_start_mutex, which it holds from its status to its wait: wake it holding that mutex,
+       // as the log flush does, or the signal can come between the two and be lost with the status already changed
+-      pthread_mutex_lock (&log_Gl.writer_info->flush_start_mutex);
+       thread_check_suspend_reason_and_wakeup (&thread_ref, THREAD_RESUME_DUE_TO_INTERRUPT, THREAD_LOGWR_SUSPENDED);
+-      pthread_mutex_unlock (&log_Gl.writer_info->flush_start_mutex);
+       thread_ref.interrupted = true;
+     }
+   // make sure not blocked in locks

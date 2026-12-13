@@ -1,0 +1,16 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 57fa992d2a..1e6e2f4398 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2598,11 +2598,6 @@ channel_done:
+ 		     * returns to the wire; interrupt its transaction too */
+ 		    (void) logtb_set_tran_index_interrupt (NULL, pin.tran_index, true);
+ 		  }
+-		if (pin.thread != NULL)
+-		  {
+-		    /* and wake it from a wait, or a lock wait (css_stop_non_log_writer) */
+-		    css_stop_session_thread (*stopper, *pin.thread, THREAD_STOP_WORKERS_EXCEPT_LOGWR);
+-		  }
+ 	      }
+ 	    if (first)
+ 	      {

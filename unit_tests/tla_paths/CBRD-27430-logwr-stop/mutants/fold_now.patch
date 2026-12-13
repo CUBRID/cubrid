@@ -1,0 +1,67 @@
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+index 820380fb66..0a3f8a97e5 100644
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -168,7 +168,7 @@ class csql_hangup_watch
+       entry_p->shutdown = false;
+       entry_p->get_error_context ().register_thread_local ();
+ 
+-      css_wake_session_of_tran (tran_index, client_id);
++      (void) logtb_set_tran_index_interrupt (NULL, tran_index, true);
+ 
+       entry_p->tran_index = NULL_TRAN_INDEX;
+       entry_p->m_status = cubthread::entry::status::TS_DEAD;
+diff --git a/src/communication/network_sr.c b/src/communication/network_sr.c
+index 16a6e3455f..f29b0e48f1 100644
+--- a/src/communication/network_sr.c
++++ b/src/communication/network_sr.c
+@@ -1108,7 +1108,7 @@ net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_i
+ 	      bool flush_start_locked = false;
+ 
+ 	      thread_lock_entry (suspended_p);
+-	      if (suspended_p->resume_status == THREAD_LOGWR_SUSPENDED)
++	      if (false && suspended_p->resume_status == THREAD_LOGWR_SUSPENDED)
+ 		{
+ 		  /* a log writer waits on flush_start_mutex, which it holds from its status to its wait: wake it holding
+ 		   * that mutex, as the log flush does (the same lock order), or the signal can come between the two and be
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 57fa992d2a..bd93555814 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2583,10 +2583,6 @@ channel_done:
+ 	    for (auto &pair : m->registry)
+ 	      {
+ 		binding_pin pin (pair.second.binding);
+-		if (pin.thread != NULL && css_is_log_writer (*pin.thread))
+-		  {
+-		    continue;
+-		  }
+ 		left = true;
+ 		if (pin.client_fd >= 0)
+ 		  {
+@@ -2598,11 +2594,6 @@ channel_done:
+ 		     * returns to the wire; interrupt its transaction too */
+ 		    (void) logtb_set_tran_index_interrupt (NULL, pin.tran_index, true);
+ 		  }
+-		if (pin.thread != NULL)
+-		  {
+-		    /* and wake it from a wait, or a lock wait (css_stop_non_log_writer) */
+-		    css_stop_session_thread (*stopper, *pin.thread, THREAD_STOP_WORKERS_EXCEPT_LOGWR);
+-		  }
+ 	      }
+ 	    if (first)
+ 	      {
+diff --git a/src/connection/server_support.c b/src/connection/server_support.c
+index 6ef6b6a654..0b6c35f196 100644
+--- a/src/connection/server_support.c
++++ b/src/connection/server_support.c
+@@ -2992,9 +2992,7 @@ css_stop_log_writer (THREAD_ENTRY & thread_ref, bool & stop_mapper)
+     {
+       // the writer waits on flush_start_mutex, which it holds from its status to its wait: wake it holding that mutex,
+       // as the log flush does, or the signal can come between the two and be lost with the status already changed
+-      pthread_mutex_lock (&log_Gl.writer_info->flush_start_mutex);
+       thread_check_suspend_reason_and_wakeup (&thread_ref, THREAD_RESUME_DUE_TO_INTERRUPT, THREAD_LOGWR_SUSPENDED);
+-      pthread_mutex_unlock (&log_Gl.writer_info->flush_start_mutex);
+       thread_ref.interrupted = true;
+     }
+   // make sure not blocked in locks

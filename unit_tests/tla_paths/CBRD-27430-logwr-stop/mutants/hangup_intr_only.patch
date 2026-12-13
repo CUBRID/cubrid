@@ -1,0 +1,13 @@
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+index 820380fb66..0a3f8a97e5 100644
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -168,7 +168,7 @@ class csql_hangup_watch
+       entry_p->shutdown = false;
+       entry_p->get_error_context ().register_thread_local ();
+ 
+-      css_wake_session_of_tran (tran_index, client_id);
++      (void) logtb_set_tran_index_interrupt (NULL, tran_index, true);
+ 
+       entry_p->tran_index = NULL_TRAN_INDEX;
+       entry_p->m_status = cubthread::entry::status::TS_DEAD;

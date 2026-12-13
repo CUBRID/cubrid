@@ -134,7 +134,8 @@ namespace
       }
     if (name == "k")
       {
-	return strncmp (site, "adopt.stop.", 11) == 0;
+	// the stop's later rounds (#716) are no step of this spec: its stop shuts the registry once and waits
+	return strncmp (site, "adopt.stop.", 11) == 0 && strcmp (site, "adopt.stop.round") != 0;
       }
     if (name.compare (0, 2, "ch") == 0)
       {

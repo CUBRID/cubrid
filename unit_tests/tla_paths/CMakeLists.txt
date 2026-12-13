@@ -936,3 +936,33 @@ foreach(test ArchiveHeaderOfEachApplier DelayHistoryOfEachApplier)
     endif()
   endforeach()
 endforeach()
+
+# CBRD-27430-logwr-stop, LogwrStop (docs/tla/CBRD-27430-logwr-stop in the tooling repository): the two phases of the
+# server's stop of the adopted sessions against a session serving a peer's log receiver, its request's hangup watch,
+# a log flush and another session's request. The server is booted in-process with the adoption manager; the test is
+# the receiver and the other session's driver.
+add_executable(test_logwr_stop_paths test_logwr_stop_paths.cpp)
+target_link_libraries(test_logwr_stop_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_logwr_stop_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_logwr_stop_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_logwr_stop_paths CBRD-27430-logwr-stop LogwrStop)
+
+add_test(NAME tla_logwrstop_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/lwspdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" lwspdb)
+set_tests_properties(tla_logwrstop_setup_db PROPERTIES FIXTURES_SETUP LOGWR_STOP_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-logwr-stop")
+add_test(NAME tla_logwrstop_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/lwspdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" lwspdb)
+set_tests_properties(tla_logwrstop_cleanup_db PROPERTIES FIXTURES_CLEANUP LOGWR_STOP_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-logwr-stop")
+get_property(logwrstop_tests DIRECTORY PROPERTY TESTS)
+foreach(logwrstop_test IN LISTS logwrstop_tests)
+  if(logwrstop_test MATCHES "^tla_LogwrStop")
+    set_property(TEST ${logwrstop_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/lwspdb" "LOGWR_STOP_PATHS_DB=lwspdb")
+    set_tests_properties(${logwrstop_test} PROPERTIES FIXTURES_REQUIRED LOGWR_STOP_PATHS_DB RESOURCE_LOCK LOGWR_STOP_PATHS_DB_BOOT)
+  endif()
+endforeach()

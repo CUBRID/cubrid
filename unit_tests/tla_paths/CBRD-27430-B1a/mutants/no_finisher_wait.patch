@@ -1,9 +1,9 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index e29f1615de..ceddc595e4 100644
+index 57fa992d2a..e700583dea 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -2457,10 +2457,7 @@ channel_done:
-       UNIT_TEST_STEP ("adopt.stop.drained");
+@@ -2681,10 +2681,7 @@ channel_done:
+ 
        /* a sign-off may still be inside the manager after its registry erase
         * (SESSION_END notify); don't free the manager under it (codex F2) */
 -      while (m->active_finishers.load () > 0)
