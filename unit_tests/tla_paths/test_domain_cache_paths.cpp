@@ -66,6 +66,7 @@
 #pragma GCC diagnostic ignored "-Wredundant-decls"
 #include "cas_protocol.h"
 #include "broker_cas_cci.h"
+#include "broker_config.h"
 #pragma GCC diagnostic pop
 
 #include "gtest/gtest.h"
@@ -92,6 +93,7 @@ extern int bridge_tp_process_mop_nodes (void);
 extern bool bridge_tp_process_oid_node (const OID *class_oid);
 extern int bridge_tp_unowned_nodes (const OID *class_oid);
 extern thread_local unsigned int db_on_server;
+extern int bridge_session_remove_expired_sessions (THREAD_ENTRY *thread_p);
 
 namespace
 {
@@ -153,7 +155,9 @@ namespace
 	}
 	s.bind (name);
       }
-    if (model_path::scheduler::current ()[0] == 's' && session_site (site))
+    const std::string &who = model_path::scheduler::current ();
+    if ((who[0] == 's' && session_site (site))
+	|| (who == "x" && (strcmp (site, "dc.ws.final") == 0 || strcmp (site, "dc.lists.freed") == 0)))
       {
 	s.park (site);
       }
@@ -257,6 +261,9 @@ namespace
 	client_session_context *ctx = nullptr;
 	int tran = NULL_TRAN_INDEX;
 	std::map<int, MOP> mop;	// class -> the workspace's MOP
+	bool aut = false;	// handed over by the test's broker with KEEP_CONNECTION=AUTO (it yields)
+	std::string blob;	// the driver session its connect reply gave
+	std::string ender;	// the thread that ends it: its own, or x when it expired
       };
 
       explicit domain_cache_driver (const model_path::path &p)
@@ -264,8 +271,10 @@ namespace
 	, m_ns (std::stoi (p.constant ("NS")))
 	, m_nc (std::stoi (p.constant ("NC")))
 	, m_w (new model_path::actor ("w"))
+	, m_x (new model_path::actor ("x"))
       {
 	m_w->post ([this] { m_w_entry = claim_server_entry (); });
+	m_x->post ([this] { m_x_entry = claim_server_entry (); });
 	m_ok = cubconn::adoption::start (database ()) == NO_ERROR && setup ();
       }
 
@@ -290,12 +299,24 @@ namespace
 		close (kv.second.tool);
 	      }
 	  }
+	for (auto &kv : m_channel)
+	  {
+	    close (kv.second);
+	  }
+	if (m_listen >= 0)
+	  {
+	    close (m_listen);
+	  }
 	cubconn::adoption::stop ();
 	m_w.reset ();
-	if (m_w_entry != nullptr)
+	m_x.reset ();
+	for (THREAD_ENTRY *e : { m_w_entry, m_x_entry })
 	  {
-	    m_w_entry->tran_index = NULL_TRAN_INDEX;
-	    m_w_entry->m_status = cubthread::entry::status::TS_DEAD;
+	    if (e != nullptr)
+	      {
+		e->tran_index = NULL_TRAN_INDEX;
+		e->m_status = cubthread::entry::status::TS_DEAD;
+	      }
 	  }
       }
 
@@ -374,6 +395,211 @@ namespace
 	    return false;
 	  }
 	return true;
+      }
+
+      // the channel's next frame of op (or a HANDOFF_REJECT); what the server pushes in between is read and left
+      static bool channel_reply (int ch, cubconn::adoption::msg_op op, std::string &body,
+				 cubconn::adoption::msg_op *got = nullptr)
+      {
+	for (int n = 0; n < 64; n++)
+	  {
+	    cubconn::adoption::msg_header h;
+	    if (!read_exact (ch, &h, sizeof (h)))
+	      {
+		return false;
+	      }
+	    body.assign (h.length, '\0');
+	    if (h.length > 0 && !read_exact (ch, &body[0], h.length))
+	      {
+		return false;
+	      }
+	    const cubconn::adoption::msg_op o = (cubconn::adoption::msg_op) h.op;
+	    if (o == op || o == cubconn::adoption::msg_op::HANDOFF_REJECT)
+	      {
+		if (got != nullptr)
+		  {
+		    *got = o;
+		  }
+		return true;
+	      }
+	  }
+	return false;
+      }
+
+      // the broker of a slot (each slot its own, so a YIELD_TRY takes that slot's session): its channel, HELLO, RESYNC
+      int channel (int s)
+      {
+	auto it = m_channel.find (s);
+	if (it != m_channel.end ())
+	  {
+	    return it->second;
+	  }
+	const std::string path = adoption_socket ();
+	struct sockaddr_un addr;
+	memset (&addr, 0, sizeof (addr));
+	addr.sun_family = AF_UNIX;
+	strncpy (addr.sun_path, path.c_str (), sizeof (addr.sun_path) - 1);
+	int ch = socket (AF_UNIX, SOCK_STREAM, 0);
+	cubconn::adoption::hello_body hello;
+	memset (&hello, 0, sizeof (hello));
+	hello.proto_version = cubconn::adoption::PROTO_VERSION;
+	snprintf (hello.broker_name, sizeof (hello.broker_name), "dcb%d", s);
+	std::string body;
+	if (ch < 0 || ::connect (ch, (struct sockaddr *) &addr, sizeof (addr)) != 0
+	    || !send_frame (ch, cubconn::adoption::msg_op::HELLO, &hello, sizeof (hello))
+	    || !channel_reply (ch, cubconn::adoption::msg_op::HELLO_ACK, body)
+	    || !send_frame (ch, cubconn::adoption::msg_op::RESYNC, nullptr, 0)
+	    || !channel_reply (ch, cubconn::adoption::msg_op::RESYNC_REPLY, body))
+	  {
+	    if (ch >= 0)
+	      {
+		close (ch);
+	      }
+	    return -1;
+	  }
+	m_channel[s] = ch;
+	return ch;
+      }
+
+      // a driver connects to the slot's broker, which hands the connection over with KEEP_CONNECTION=AUTO (as
+      // brd_dispatch_job does); a resume presents the driver session it was given
+      bool handoff (int s, session &ses, bool resume, std::string &why)
+      {
+	const int ch = channel (s);
+	if (ch < 0)
+	  {
+	    why = " no broker channel";
+	    return false;
+	  }
+	if (m_listen < 0)
+	  {
+	    struct sockaddr_in a;
+	    socklen_t len = sizeof (a);
+	    int on = 1;
+	    m_listen = socket (AF_INET, SOCK_STREAM, 0);
+	    (void) setsockopt (m_listen, SOL_SOCKET, SO_REUSEADDR, &on, sizeof (on));
+	    memset (&a, 0, sizeof (a));
+	    a.sin_family = AF_INET;
+	    a.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+	    if (bind (m_listen, (struct sockaddr *) &a, sizeof (a)) != 0 || listen (m_listen, 8) != 0
+		|| getsockname (m_listen, (struct sockaddr *) &a, &len) != 0)
+	      {
+		why = " no listener";
+		return false;
+	      }
+	    m_port = ntohs (a.sin_port);
+	  }
+	struct sockaddr_in a;
+	memset (&a, 0, sizeof (a));
+	a.sin_family = AF_INET;
+	a.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+	a.sin_port = htons ((unsigned short) m_port);
+	ses.tool = socket (AF_INET, SOCK_STREAM, 0);
+	int server_end = -1;
+	if (::connect (ses.tool, (struct sockaddr *) &a, sizeof (a)) != 0 || (server_end = accept (m_listen, NULL, NULL)) < 0)
+	  {
+	    why = " the driver could not connect";
+	    return false;
+	  }
+	struct sockaddr_in local;
+	socklen_t len = sizeof (local);
+	(void) getsockname (ses.tool, (struct sockaddr *) &local, &len);
+
+	cubconn::adoption::handoff_body body;
+	memset (&body, 0, sizeof (body));
+	body.client_ip = htonl (INADDR_LOOPBACK);
+	body.client_port = (std::uint16_t) ntohs (local.sin_port);
+	body.access_mode = (std::uint8_t) READ_WRITE_ACCESS_MODE;
+	body.broker_info[BROKER_INFO_DBMS_TYPE] = CAS_DBMS_CUBRID;
+	body.broker_info[BROKER_INFO_KEEP_CONNECTION] = CAS_KEEP_CONNECTION_ON;
+	body.broker_info[BROKER_INFO_STATEMENT_POOLING] = CAS_STATEMENT_POOLING_ON;
+	memcpy (body.driver_header, "CUBRK", 5);
+	body.driver_header[5] = (char) CAS_CLIENT_CCI;
+	body.driver_header[6] = (char) (CAS_PROTO_INDICATOR | CURRENT_PROTOCOL);
+	body.driver_header[7] = (char) (BROKER_RENEWED_ERROR_CODE | BROKER_SUPPORT_HOLDABLE_RESULT);
+	strncpy (body.db_info, database (), SRV_CON_DBNAME_SIZE - 1);
+	strncpy (body.db_info + SRV_CON_DBNAME_SIZE, "dba", SRV_CON_DBUSER_SIZE - 1);
+	body.keep_con_auto = 1;
+	if (resume && ses.blob.size () == DRIVER_SESSION_SIZE)
+	  {
+	    memcpy (body.db_info + SRV_CON_DBNAME_SIZE + SRV_CON_DBUSER_SIZE + SRV_CON_DBPASSWD_SIZE + SRV_CON_URL_SIZE,
+		    ses.blob.data (), DRIVER_SESSION_SIZE);
+	  }
+	body.config.seq = (std::uint64_t) ++m_job_id;
+	body.config.session_timeout = 300;
+	body.config.max_string_length = -1;
+	body.config.max_prepared_stmt_count = 2000;
+	body.config.trigger_action_flag = 1;
+	body.config.statement_pooling = 1;
+	{
+	  std::lock_guard<std::mutex> lock (g_names_mutex);
+	  g_session_names.push_back (ses.name);
+	}
+	cubconn::adoption::msg_header header;
+	header.magic = cubconn::adoption::PROTO_MAGIC;
+	header.op = (std::uint32_t) cubconn::adoption::msg_op::HANDOFF;
+	header.length = sizeof (body);
+	struct iovec iov[2] = { { &header, sizeof (header) }, { &body, sizeof (body) } };
+	char control[CMSG_SPACE (sizeof (int))];
+	memset (control, 0, sizeof (control));
+	struct msghdr msg;
+	memset (&msg, 0, sizeof (msg));
+	msg.msg_iov = iov;
+	msg.msg_iovlen = 2;
+	msg.msg_control = control;
+	msg.msg_controllen = sizeof (control);
+	struct cmsghdr *cmsg = CMSG_FIRSTHDR (&msg);
+	cmsg->cmsg_level = SOL_SOCKET;
+	cmsg->cmsg_type = SCM_RIGHTS;
+	cmsg->cmsg_len = CMSG_LEN (sizeof (int));
+	memcpy (CMSG_DATA (cmsg), &server_end, sizeof (int));
+	const bool sent = sendmsg (ch, &msg, MSG_NOSIGNAL) == (ssize_t) (sizeof (header) + sizeof (body));
+	close (server_end);
+	std::string ack;
+	cubconn::adoption::msg_op got;
+	if (!sent || !channel_reply (ch, cubconn::adoption::msg_op::HANDOFF_ACK, ack, &got)
+	    || got != cubconn::adoption::msg_op::HANDOFF_ACK)
+	  {
+	    why = " the server did not take the handoff of " + ses.name;
+	    return false;
+	  }
+	// the connect reply: CAS info, then the CAS pid, broker info, slot and the driver session
+	char head[8];
+	uint32_t n;
+	if (!read_exact (ses.tool, head, 8))
+	  {
+	    why = " the session " + ses.name + " wrote no connect reply";
+	    return false;
+	  }
+	memcpy (&n, head, 4);
+	std::string reply (ntohl (n), '\0');
+	if (!reply.empty () && !read_exact (ses.tool, &reply[0], reply.size ()))
+	  {
+	    why = " the session " + ses.name + " wrote a short connect reply";
+	    return false;
+	  }
+	const std::size_t at_blob = CAS_PID_SIZE + cubconn::adoption::DRIVER_BROKER_INFO_SIZE + CAS_PID_SIZE;
+	if (reply.size () < at_blob + DRIVER_SESSION_SIZE)
+	  {
+	    why = " the session " + ses.name + " was refused";
+	    return false;
+	  }
+	ses.blob = reply.substr (at_blob, DRIVER_SESSION_SIZE);
+	return true;
+      }
+
+      // whether this session of the slot yields before the slot's next session begins
+      bool yields (std::size_t i, int s) const
+      {
+	for (std::size_t k = i + 1; k < m_path.steps.size (); k++)
+	  {
+	    const std::string &a = m_path.steps[k].action;
+	    if ((a == "Yield" || a == "Begin") && changed (k, a == "Yield" ? "st" : "inc") == s)
+	      {
+		return a == "Yield";
+	      }
+	  }
+	return false;
       }
 
       // one request of the session's tool, served by its thread; work, when given, runs on that thread while it is
@@ -558,7 +784,9 @@ namespace
 	    ses.inc++;
 	    ses.name = "s" + std::to_string (s) + "_" + std::to_string (ses.inc);
 	    ses.mop.clear ();
-	    if (!connect (ses, why))
+	    ses.aut = yields (i, s);
+	    ses.ender = ses.name;
+	    if (!(ses.aut ? handoff (s, ses, false, why) : connect (ses, why)))
 	      {
 		return false;
 	      }
@@ -745,6 +973,119 @@ namespace
 	    ses.st = "end1";
 	    return true;
 	  }
+	if (a == "Yield")
+	  {
+	    // the slot's broker needs a slot: the idle session yields, keeps its context for its driver's next
+	    // connection, and its thread ends with the connection
+	    const int s = changed (i, "st");
+	    session &ses = m_session[s];
+	    bool yielded = false;
+	    for (int tries = 0; tries < 50 && !yielded; tries++)
+	      {
+		std::string r;
+		if (!send_frame (channel (s), cubconn::adoption::msg_op::YIELD_TRY, nullptr, 0)
+		    || !channel_reply (channel (s), cubconn::adoption::msg_op::YIELD_TRY_REPLY, r) || r.size () < 4)
+		  {
+		    break;
+		  }
+		uint32_t got;
+		memcpy (&got, r.data (), 4);
+		yielded = got != 0;
+		if (!yielded)
+		  {
+		    usleep (20 * 1000);
+		  }
+	      }
+	    if (!yielded)
+	      {
+		why = " the session " + ses.name + " did not yield";
+		return false;
+	      }
+	    if (!session_to (ses, "drv.sess.conn_freed", "leave its connection", why))
+	      {
+		return false;
+	      }
+	    for (int hop = 0; hop < 4 && !ses.site.empty (); hop++)
+	      {
+		ses.site = sched ().advance (ses.name, std::chrono::seconds (10));
+		if (ses.site == "dc.ws.final")
+		  {
+		    why = " the yielded session ended: its workspace went";
+		    return false;
+		  }
+	      }
+	    close (ses.tool);
+	    ses.tool = -1;
+	    ses.st = "kept";
+	    return true;
+	  }
+	if (a == "Resume")
+	  {
+	    // its driver's next connection claims it, on another thread, in the context it kept
+	    const int s = changed (i, "st");
+	    session &ses = m_session[s];
+	    client_session_context *kept = ses.ctx;
+	    if (!handoff (s, ses, true, why))
+	      {
+		return false;
+	      }
+	    session *sp = &ses;
+	    if (!serve (ses, request (CAS_FC_GET_DB_VERSION).c (1), [sp] ()
+	    {
+	      sp->ctx = csc_current ();
+	      sp->tran = tm_Tran_index;
+	      }, reply, why))
+	      {
+		return false;
+	      }
+	    if (ses.ctx != kept)
+	      {
+		why = " the resumed session runs in another context than the one it kept";
+		return false;
+	      }
+	    ses.st = "run";
+	    return true;
+	  }
+	if (a == "Expire")
+	  {
+	    // nobody claims it within session_state_timeout (1 s here): the expiry thread x ends it, to its teardown
+	    const int s = changed (i, "st");
+	    session &ses = m_session[s];
+	    usleep (1200 * 1000);
+	    THREAD_ENTRY *e = m_x_entry;
+	    const std::string site = m_x->post ([e] { (void) bridge_session_remove_expired_sessions (e); });
+	    if (site != "dc.ws.final")
+	      {
+		why = " the expiry went to " + site + ", not to the session's teardown";
+		return false;
+	      }
+	    ses.ender = "x";
+	    ses.site = site;
+	    ses.st = "end1";
+	    return true;
+	  }
+	if ((a == "WsFinal" || a == "FreeLists") && m_session[changed (i, "st")].ender == "x")
+	  {
+	    // the expiry thread: at the teardown since Expire (it ran ws_final), then the lists
+	    session &ses = m_session[changed (i, "st")];
+	    if (a == "WsFinal")
+	      {
+		ses.st = "end2";
+		return true;
+	      }
+	    const std::string site = sched ().advance ("x");
+	    if (site != "dc.lists.freed")
+	      {
+		why = " the expiry went to " + site + ", not to dc.lists.freed";
+		return false;
+	      }
+	    (void) sched ().advance ("x");	// the round's end
+	    ses.ctx = nullptr;
+	    ses.mop.clear ();
+	    ses.st = "free";
+	    ses.ender.clear ();
+	    return true;
+	  }
 	if (a == "WsFinal" || a == "FreeListsEarly")
 	  {
 	    const int s = a == "WsFinal" ? changed (i, "ws") : changed (i, "sfreed");
@@ -854,7 +1195,7 @@ namespace
 		    return false;
 		  }
 	      }
-	    if (ses.tran != NULL_TRAN_INDEX && ses.st != "free")
+	    if (ses.tran != NULL_TRAN_INDEX && ses.st != "free" && ses.st != "kept" && ses.ender != "x")
 	      {
 		LOG_TDES *tdes = LOG_FIND_TDES (ses.tran);
 		const std::string code = tdes == NULL ? "none" : tdes->state == TRAN_UNACTIVE_2PC_PREPARE ? "xa"
@@ -870,9 +1211,12 @@ namespace
 
       const model_path::path &m_path;
       const int m_ns, m_nc;
-      std::unique_ptr<model_path::actor> m_w;
-      THREAD_ENTRY *m_w_entry = nullptr;
+      std::unique_ptr<model_path::actor> m_w, m_x;
+      THREAD_ENTRY *m_w_entry = nullptr, *m_x_entry = nullptr;
+      std::map<int, int> m_channel;	// slot -> the channel of its broker (dcb<slot>)
+      int m_listen = -1, m_port = 0;
       bool m_ok = false;
+      int m_job_id = 0;
       std::string m_setup;
       session m_setup_session;
       std::map<int, session> m_session;
@@ -934,5 +1278,6 @@ main (int argc, char **argv)
   static std::string tmp = std::string (dbs != nullptr ? dbs : ".") + "/t";
   (void) mkdir (tmp.c_str (), 0700);
   setenv ("CUBRID_TMP", tmp.c_str (), 1);
+  setenv ("CUBRID_UNIT_TEST_SESSION_STATE_TIMEOUT", "1", 1);
   return RUN_ALL_TESTS ();
 }

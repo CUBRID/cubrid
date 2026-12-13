@@ -891,10 +891,7 @@ target_compile_definitions(test_domain_cache_paths PRIVATE ${COMMON_DEFS} SERVER
 target_include_directories(test_domain_cache_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
 
 # a recorded run of a planted build (witness-trace-*-mutant) checks the mutant's model: no item
-# shortcut: a session's yield (KEEP_CONNECTION=AUTO) needs the broker's yield protocol, which this test does not drive
-# yet: the paths with a Yield have no item until it does (#706)
-tla_path_items(test_domain_cache_paths CBRD-27430-B4 DomainCache tla_
-  "(Trace[.]witness-trace-[a-z]+-mutant|[.]witness-kept-with-nodes|Trace[.]witness-trace-(kept-expire|sessions))$")
+tla_path_items(test_domain_cache_paths CBRD-27430-B4 DomainCache tla_ "Trace[.]witness-trace-[a-z]+-mutant$")
 
 add_test(NAME tla_domaincache_setup_db
   COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/dcpdb" "PATH=$ENV{PATH}"
