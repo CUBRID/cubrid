@@ -882,3 +882,35 @@ foreach(tokentable_test IN LISTS tokentable_tests)
       "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/ttp")
   endif()
 endforeach()
+
+# CBRD-27430-B4, DomainCache: the domain lists of the sessions of one server, each a direct session of a thin csql
+# of the server in the test's process.
+add_executable(test_domain_cache_paths test_domain_cache_paths.cpp)
+target_link_libraries(test_domain_cache_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_domain_cache_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_domain_cache_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+# a recorded run of a planted build (witness-trace-*-mutant) checks the mutant's model: no item
+# shortcut: a session's yield (KEEP_CONNECTION=AUTO) needs the broker's yield protocol, which this test does not drive
+# yet: the paths with a Yield have no item until it does (#706)
+tla_path_items(test_domain_cache_paths CBRD-27430-B4 DomainCache tla_
+  "(Trace[.]witness-trace-[a-z]+-mutant|[.]witness-kept-with-nodes|Trace[.]witness-trace-(kept-expire|sessions))$")
+
+add_test(NAME tla_domaincache_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/dcpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" dcpdb)
+set_tests_properties(tla_domaincache_setup_db PROPERTIES FIXTURES_SETUP DOMAIN_CACHE_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B4")
+add_test(NAME tla_domaincache_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/dcpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" dcpdb)
+set_tests_properties(tla_domaincache_cleanup_db PROPERTIES FIXTURES_CLEANUP DOMAIN_CACHE_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B4")
+get_property(domaincache_tests DIRECTORY PROPERTY TESTS)
+foreach(domaincache_test IN LISTS domaincache_tests)
+  if(domaincache_test MATCHES "^tla_DomainCache")
+    set_property(TEST ${domaincache_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/dcpdb" "DOMAIN_CACHE_PATHS_DB=dcpdb")
+    set_tests_properties(${domaincache_test} PROPERTIES FIXTURES_REQUIRED DOMAIN_CACHE_PATHS_DB RESOURCE_LOCK DOMAIN_CACHE_PATHS_DB_BOOT)
+  endif()
+endforeach()
