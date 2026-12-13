@@ -48,6 +48,9 @@ namespace cubthread
   class entry;
 }
 
+// connection_defs.h
+struct css_conn_entry;
+
 namespace cubmethod
 {
   struct db_parameter_info;
@@ -103,6 +106,16 @@ namespace cubpl
     void unpack (cubpacking::unpacker &deserializator) override;
     size_t get_packed_size (cubpacking::packer &serializator, std::size_t start_offset) const override;
   };
+
+  /* A helper connection of the session, waiting in the request rid (session::serve_callback_channel ()). A stack
+   * that a parallel worker of the session opens takes it, and sends its callbacks through it. */
+  struct callback_channel
+  {
+    css_conn_entry *conn;
+    unsigned int rid;
+    bool in_use;
+  };
+
   class session
   {
     public:
@@ -136,6 +149,13 @@ namespace cubpl
       /* connection management */
       connection_view claim_connection ();
       void release_connection (connection_view &conn);
+
+#if defined (SERVER_MODE)
+      /* callback channels: the helper connections of the session */
+      void serve_callback_channel (cubthread::entry *thread_p, unsigned int rid);
+      callback_channel *claim_callback_channel (cubthread::entry *thread_p);
+      void release_callback_channel (callback_channel *channel);
+#endif
 
       /* thread */
       bool is_thread_involved (thread_id_t id);
@@ -197,6 +217,11 @@ namespace cubpl
       std::mutex m_mutex_session_param;
       std::condition_variable m_cond_target_stack_at_top;
       std::condition_variable m_cond_pl_session_done;
+
+      /* the channels and their in_use: a channel taken, given back, added or removed is told on the condition */
+      std::mutex m_mutex_channel;
+      std::condition_variable m_cond_channel;
+      std::vector <callback_channel *> m_channels;
 
       std::unordered_set <QUERY_ID> m_session_cursors;
       std::map <QUERY_ID, int> m_session_handler_map;

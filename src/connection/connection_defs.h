@@ -562,6 +562,7 @@ struct css_conn_entry
   void add_working_task ();
   size_t end_working_task ();
   bool has_working_task () const;
+  size_t get_working_task_count () const;
   void init_working_task ();
 
 #if defined(SERVER_MODE)

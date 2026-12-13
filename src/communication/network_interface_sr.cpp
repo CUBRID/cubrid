@@ -12684,6 +12684,56 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   db_value_clear (&ret_value);
 }
 
+/*
+ * spl_serve_callback () - lend the connection of the request to the PL session of its session, until the
+ *   connection closes
+ *
+ * Note: a helper connection joins the session of another connection and waits here. A stored procedure that a
+ *   parallel worker of the session calls sends its callbacks through the helper connection, as replies to this
+ *   request, and the helper runs what they ask for in the transaction of the worker.
+ */
+void
+spl_serve_callback (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  char *data;
+  int error_code = NO_ERROR;
+  cubpl::session *session = cubpl::get_session ();
+
+  if (session == NULL)
+    {
+      error_code = ER_SES_SESSION_EXPIRED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 0);
+      (void) return_error_to_client (thread_p, rid);
+    }
+  else
+    {
+      session->serve_callback_channel (thread_p, rid);
+    }
+
+  /* the reply that ends a request carrying callbacks (net_client_request_method_callback ()) */
+  data = (char *) malloc (OR_INT_SIZE);
+  if (data == NULL)
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+  or_pack_int (data, error_code);
+
+  ptr = or_pack_int (reply, (int) END_CALLBACK);
+  ptr = or_pack_int (ptr, OR_INT_SIZE);
+  ptr = or_pack_int (ptr, error_code);
+
+  auto deleter = [data]() noexcept
+  {
+    free (data);
+  };
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), data,
+				     OR_INT_SIZE, std::move (deleter));
+}
+
 #if 0
 void
 smethod_invoke_fold_constants (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)

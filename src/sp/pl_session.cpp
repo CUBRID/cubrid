@@ -30,6 +30,14 @@
 
 #include "method_struct_parameter_info.hpp"
 
+#if defined (SERVER_MODE)
+#include "connection_defs.h"
+#include "server_support.h"
+
+#include <algorithm>
+#include <chrono>
+#endif
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -386,6 +394,92 @@ namespace cubpl
 	  }
       }
   }
+
+#if defined (SERVER_MODE)
+  /*
+   * session::serve_callback_channel () - lend the connection of the request rid to the session, until no request
+   *   that asked the client for channels is left, the connection closes or the server shuts down
+   */
+  void
+  session::serve_callback_channel (cubthread::entry *thread_p, unsigned int rid)
+  {
+    callback_channel channel = { thread_p->conn_entry, rid, false };
+    auto is_over = [&channel] ()
+    {
+      return !channel.in_use && (channel.conn->status != CONN_OPEN || css_is_shutdowning_server ());
+    };
+    void *holder = nullptr;
+
+    /* the wait is as long as the helper connection lives: the slot is given up when the worker pool needs it */
+    thread_slot_remote_wait_begin (thread_p, holder);
+
+    {
+      std::unique_lock<std::mutex> ulock (m_mutex_channel);
+
+      m_channels.push_back (&channel);
+      m_cond_channel.notify_all ();
+      /* nothing tells of a connection that closes, so it is looked at every while */
+      while (!is_over ())
+	{
+	  m_cond_channel.wait_for (ulock, std::chrono::milliseconds (100));
+	}
+      m_channels.erase (std::find (m_channels.begin (), m_channels.end (), &channel));
+    }
+
+    thread_slot_remote_wait_end (thread_p, holder);
+  }
+
+  /*
+   * session::claim_callback_channel () - take a channel for a stack of thread_p, and attach its connection to the
+   *   transaction of thread_p
+   *   return: the channel, or nullptr if the session has none or thread_p is interrupted
+   *
+   * Note: it waits for a channel as long as the session has one, so the stacks take turns.
+   */
+  callback_channel *
+  session::claim_callback_channel (cubthread::entry *thread_p)
+  {
+    std::unique_lock<std::mutex> ulock (m_mutex_channel);
+    bool dummy;
+
+    while (!m_channels.empty ())
+      {
+	for (callback_channel *channel : m_channels)
+	  {
+	    if (!channel->in_use && channel->conn->status == CONN_OPEN)
+	      {
+		channel->in_use = true;
+		channel->conn->attach_tran_index (thread_p->tran_index);
+		return channel;
+	      }
+	  }
+	if (is_interrupted () || logtb_is_interrupted (thread_p, false, &dummy))
+	  {
+	    break;
+	  }
+	m_cond_channel.wait_for (ulock, std::chrono::milliseconds (100));
+      }
+
+    return nullptr;
+  }
+
+  void
+  session::release_callback_channel (callback_channel *channel)
+  {
+    /* the requests the helper sent for the stack run in the transaction of the stack: wait for the ones that still
+     * run before the connection leaves it. One working task is the request the helper waits in. */
+    while (channel->conn->get_working_task_count () > 1)
+      {
+	thread_sleep (1);
+      }
+
+    std::lock_guard<std::mutex> lock (m_mutex_channel);
+
+    channel->conn->detach_tran_index ();
+    channel->in_use = false;
+    m_cond_channel.notify_all ();
+  }
+#endif /* SERVER_MODE */
 
   /* thread_p serves a PL call: the outermost call (m_exec_stack[0]) is another thread's, which waits for the reply */
   bool

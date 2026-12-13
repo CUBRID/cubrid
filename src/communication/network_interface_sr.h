@@ -287,6 +287,7 @@ extern void sflashback_get_loginfo (THREAD_ENTRY * thread_p, unsigned int rid, c
 /* PL */
 extern void splcsql_transfer_file (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void spl_call (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
+extern void spl_serve_callback (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 
 /* memmon */
 extern void smmon_get_server_info (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
