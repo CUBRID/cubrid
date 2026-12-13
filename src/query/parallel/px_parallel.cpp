@@ -151,7 +151,8 @@ namespace parallel_query
 	/* hint handling */
 	if (hint_degree < 0 /* auto-compute */)
 	  {
-	    return MIN (auto_degree, (UINT32) parallelism);
+	    /* parallelism 0 and 1 run a statement without the hint serially, as SCAN/HASH_JOIN/SORT do below */
+	    return ((UINT32) parallelism >= start_degree) ? auto_degree : 0;
 	  }
 	else if ((UINT32) hint_degree >= start_degree)
 	  {

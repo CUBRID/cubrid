@@ -29,6 +29,6 @@ Before finalizing engine C/C++ changes, verify both `release` and one assert-ena
 
 Configure with `-DUNIT_TESTS=ON` or `-DUNIT_TEST_<MODULE>=ON` (see `unit_tests/CMakeLists.txt`) and build the test targets. Module-level steps are in [unit_tests/AGENTS.md](../unit_tests/AGENTS.md).
 
-- `ctest` runs only modules whose `CMakeLists.txt` calls `add_test`; run any other module's `test_<module>` binary directly (CBRD-28388 tracks the missing registrations).
+- Every enabled module registers its tests with `add_test`, so `ctest` runs them all; the table in [unit_tests/AGENTS.md](../unit_tests/AGENTS.md) lists the test names and the modes left out of `ctest`.
 - Use `ctest --no-tests=error`: plain `ctest` with no registered test prints "No tests were found" and exits 0.
 - No CI workflow configures `UNIT_TESTS` or runs `ctest`, so run the affected module's tests locally.
