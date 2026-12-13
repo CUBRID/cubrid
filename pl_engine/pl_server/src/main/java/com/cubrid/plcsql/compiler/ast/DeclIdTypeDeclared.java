@@ -45,5 +45,4 @@ public abstract class DeclIdTypeDeclared extends DeclId {
     public Type type() {
         return typeSpec().type;
     }
-
 }
