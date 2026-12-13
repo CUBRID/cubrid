@@ -6504,6 +6504,7 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   QUERY_ID net_Deferred_end_queries[NET_DEFER_END_QUERIES_MAX], *p_net_Deferred_end_queries = net_Deferred_end_queries;
   int n_query_ids = 0, i = 0;
   bool end_query_allowed, should_conn_reset;
+  bool error_sent = false;	/* a request gets at most one error packet */
   LOG_TDES *tdes;
   TRAN_STATE tran_state;
   bool is_tran_auto_commit;
@@ -6743,6 +6744,7 @@ null_list:
 	      else if (stran_can_end_after_query_execution (thread_p, query_flag, list_id, &end_query_allowed) != NO_ERROR)
 		{
 		  (void) return_error_to_client (thread_p, rid);
+		  error_sent = true;
 		}
 
 	      // When !end_query_allowed, it means this execution request is followed by fetch request(s).
@@ -6771,7 +6773,11 @@ null_list:
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) replydata_size);
 	  replydata_size = 0;
-	  (void) return_error_to_client (thread_p, rid);
+	  if (!error_sent)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	      error_sent = true;
+	    }
 	}
     }
 
