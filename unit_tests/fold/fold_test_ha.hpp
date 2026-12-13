@@ -265,14 +265,26 @@ namespace fold_test
 	  ASSERT_NO_FATAL_FAILURE (instance ().start ());
 	}
 
+	// heartbeat stop on both nodes at once, as start (): one after the other, a loaded run's HA item ran into
+	// its TIMEOUT
 	void TearDown () override
 	{
+	  std::string out[2];
+	  pid_t stopping[2] = {-1, -1};
 	  for (int k = 0; k < 2; k++)
 	    {
 	      if (!instance ().node[k].dir.empty () && instance ().node[k].master_pid () > 0)
 		{
-		  const auto stopped = instance ().node[k].run ({"cubrid", "heartbeat", "stop"}, "", 120);
-		  EXPECT_NE (stopped.output.find ("++ cubrid heartbeat stop: success"), std::string::npos) << stopped.output;
+		  stopping[k] = instance ().node[k].spawn ({"cubrid", "heartbeat", "stop"}, out[k], "", 120);
+		}
+	    }
+	  for (int k = 0; k < 2; k++)
+	    {
+	      if (stopping[k] > 0)
+		{
+		  root::wait (stopping[k]);
+		  const std::string output = read_file (out[k]);
+		  EXPECT_NE (output.find ("++ cubrid heartbeat stop: success"), std::string::npos) << output;
 		}
 	    }
 	  instance ().destroy ();
