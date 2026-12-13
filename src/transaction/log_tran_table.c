@@ -7654,7 +7654,17 @@ log_tdes::copy_to (LOG_TDES & dest) const
 
   REPLACE_COPY_2_DEST (dest, has_supplemental_log);
   REPLACE_COPY_2_DEST (dest, last_supp_item_lsa);
-  dest.supp_kept_ranges = supp_kept_ranges;
-  dest.supp_created_serials = supp_created_serials;
+  try
+    {
+      dest.supp_kept_ranges = supp_kept_ranges;
+      dest.supp_created_serials = supp_created_serials;
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* only log_complete copies a tdes, for a transaction that has committed or aborted: it has no partial rollback
+       * left to read them */
+      dest.supp_kept_ranges.clear ();
+      dest.supp_created_serials.clear ();
+    }
 }
 // *INDENT-ON*

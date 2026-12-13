@@ -354,6 +354,33 @@ flashback_fill_dml_summary (FLASHBACK_SUMMARY_ENTRY * summary_entry, OID classoi
 }
 
 /*
+ * flashback_add_rollback_to - add what a LOG_SUPPLEMENT_ROLLBACK_TO record of trid undid to undone[trid]
+ *
+ * return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ */
+// *INDENT-OFF*
+static int
+flashback_add_rollback_to (std::unordered_map<TRANID, cdc_rollback_ranges> *undone, TRANID trid,
+			   const LOG_LSA &start_lsa, const LOG_LSA &end_lsa,
+			   const std::vector<std::pair<LOG_LSA, LOG_LSA>> &kept)
+{
+  cdc_rollback_ranges *ranges;
+
+  try
+    {
+      ranges = &(*undone)[trid];
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cdc_rollback_ranges));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  return ranges->add_rollback_to (start_lsa, end_lsa, kept);
+}
+// *INDENT-ON*
+
+/*
  * flashback_make_summary - read log volumes within the range of start_lsa and end_lsa then make summary information
  *
  * return                : error code
@@ -389,7 +416,7 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 
   /* what the partial rollbacks undid; the log is read backward, so a range is known before its records are read */
   // *INDENT-OFF*
-  std::unordered_map<int, cdc_rollback_ranges> undone;
+  std::unordered_map<TRANID, cdc_rollback_ranges> undone;
   // *INDENT-ON*
 
   log_page_p = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
@@ -598,21 +625,18 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 		  std::vector<std::pair<LOG_LSA, LOG_LSA>> kept;
 		  // *INDENT-ON*
 
-		  if (!cdc_parse_rollback_to (supplement_data, supplement_length, &rollback_start_lsa, &kept))
+		  error = cdc_parse_rollback_to (supplement_data, supplement_length, &cur_log_rec_lsa,
+						 &rollback_start_lsa, &kept);
+		  if (error != NO_ERROR)
 		    {
-		      assert (false);
-		      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, cur_log_rec_lsa.pageid);
-		      error = ER_LOG_PAGE_CORRUPTED;
 		      goto exit;
 		    }
 
-		  undone[trid].add (rollback_start_lsa, cur_log_rec_lsa);
-		  // *INDENT-OFF*
-		  for (const auto &range : kept)
+		  error = flashback_add_rollback_to (&undone, trid, rollback_start_lsa, cur_log_rec_lsa, kept);
+		  if (error != NO_ERROR)
 		    {
-		      undone[trid].add_kept (range.first, range.second);
+		      goto exit;
 		    }
-		  // *INDENT-ON*
 
 		  break;
 		}
@@ -986,13 +1010,11 @@ flashback_scan_transaction (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT *
 		{
 		  goto error;
 		}
-	      context->undone.add (rollback_start_lsa, cur_log_rec_lsa);
-	      // *INDENT-OFF*
-	      for (const auto &range : kept)
+	      error = context->undone.add_rollback_to (rollback_start_lsa, cur_log_rec_lsa, kept);
+	      if (error != NO_ERROR)
 		{
-		  context->undone.add_kept (range.first, range.second);
+		  goto error;
 		}
-	      // *INDENT-ON*
 	    }
 	}
     }
@@ -1026,8 +1048,16 @@ flashback_get_undone (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * conte
       // *INDENT-ON*
       if (it != flashback_Undone.end ())
 	{
-	  context->undone = it->second;
-	  found = true;
+	  try
+	    {
+	      context->undone = it->second;
+	      found = true;
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      /* the caller scans the transaction again and reports the error if memory is still short */
+	      context->undone.clear ();
+	    }
 	}
     }
   log_extract_owner_unlock (&flashback_Owner);
@@ -1037,16 +1067,31 @@ flashback_get_undone (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * conte
 
 /*
  * flashback_set_undone - keep context->undone for the later requests for the transaction
+ *
+ * return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY; the later requests could not be served without it
  */
-static void
+static int
 flashback_set_undone (THREAD_ENTRY * thread_p, const FLASHBACK_LOGINFO_CONTEXT * context)
 {
+  int error = NO_ERROR;
+
   log_extract_owner_lock (&flashback_Owner);
   if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p))
     {
-      flashback_Undone[context->trid] = context->undone;
+      try
+	{
+	  flashback_Undone[context->trid] = context->undone;
+	}
+      catch (const std::bad_alloc &)
+	{
+	  flashback_Undone.erase (context->trid);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (context->undone));
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   log_extract_owner_unlock (&flashback_Owner);
+
+  return error;
 }
 
 /*
@@ -1124,7 +1169,11 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 	  goto error;
 	}
 
-      flashback_set_undone (thread_p, context);
+      error = flashback_set_undone (thread_p, context);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
 
       if (find_start)
 	{

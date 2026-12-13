@@ -356,20 +356,16 @@ extern void cdc_wakeup_consumer ();
  * cdc_rollback_ranges - the log ranges of one transaction that its partial rollbacks undid
  *
  * A LOG_SUPPLEMENT_ROLLBACK_TO record at END LSA that carries START LSA undid every record of the transaction between
- * them, (START LSA, END LSA). Partial rollbacks end in reverse order of their starts, so two ranges are either
- * disjoint or one holds the other; the ranges kept are disjoint and sorted. Ranges can be added in any order, so a
- * reader walking the log forward (cdc) and one walking it backward (flashback) use the same class.
+ * them, (START LSA, END LSA), except the committed system operations it skipped (the kept ranges). Partial rollbacks
+ * end in reverse order of their starts, so two ranges are either disjoint or one holds the other. Ranges can be added
+ * in any order; flashback adds them while walking the log backward.
  */
 class cdc_rollback_ranges
 {
   public:
-    void add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa);
-    void add_kept (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa);
+    int add_rollback_to (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa,
+			 const std::vector<std::pair<LOG_LSA, LOG_LSA>> &kept);
     bool is_undone (const LOG_LSA &lsa) const;
-    bool empty () const
-    {
-      return m_ranges.empty ();
-    }
     void clear ()
     {
       m_ranges.clear ();
@@ -377,7 +373,9 @@ class cdc_rollback_ranges
     }
 
   private:
-    std::vector<std::pair<LOG_LSA, LOG_LSA>> m_ranges;	/* (start, end), disjoint, sorted by start */
+    void add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa);
+
+    std::vector<std::pair<LOG_LSA, LOG_LSA>> m_ranges;	/* (start, end), nested or disjoint, sorted by start */
     /* committed system operations of the transaction: every partial rollback skips them */
     std::vector<std::pair<LOG_LSA, LOG_LSA>> m_kept;
 };
@@ -385,8 +383,8 @@ class cdc_rollback_ranges
 
 extern SCAN_CODE cdc_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa,
 				      RECDES * undo_recdes);
-extern bool cdc_parse_rollback_to (const char *data, int length, LOG_LSA * start_lsa,
-				   std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept);
+extern int cdc_parse_rollback_to (const char *data, int length, const LOG_LSA * lsa, LOG_LSA * start_lsa,
+				  std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept);
 extern int cdc_get_rollback_to (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa, LOG_LSA * start_lsa,
 				std::vector < std::pair < LOG_LSA, LOG_LSA >> *kept);
 
