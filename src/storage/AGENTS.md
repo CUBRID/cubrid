@@ -1,8 +1,6 @@
 # src/storage/ - Buffer Pool, Heap, B-tree, Disk
 
-Mostly server/standalone storage code. A small client subset is also compiled into `cubridcs`: `byte_order.c`,
-`es.c`, `es_common.c`, `es_posix.c`, `file_io.c`, `oid.c`, `statistics_cl.c`, `storage_common.c`, and `tde.c`
-(plus `es_owfs.c` on UNIX builds). Core managers such as B-tree, heap, page buffer, disk/file manager, slotted
+Server/standalone storage code (`SERVER_MODE` / `SA_MODE`); `storage_common.c` also builds into `libcubridcommon`. Core managers such as B-tree, heap, page buffer, disk/file manager, slotted
 pages, overflow files, OOS, catalog, and server statistics are `SERVER_MODE` / `SA_MODE` only.
 
 For project-wide style, error handling, and memory rules, follow [the root AGENTS.md](../../AGENTS.md) and

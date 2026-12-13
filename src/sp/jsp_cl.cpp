@@ -668,8 +668,7 @@ jsp_get_sp_type (const char *name)
 bool
 jsp_is_sp_parallel_eligible (const char *name)
 {
-  /* the client half also compiles inside cub_server, so SERVER_MODE reads the catalog like CS_MODE */
-#if defined (CS_MODE) || defined (SERVER_MODE)
+#if defined (SERVER_MODE)
   DB_OBJECT *mop_p;
   DB_VALUE directive_val;
   int save;
@@ -1187,9 +1186,6 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	}
     }
 
-#if defined (CS_MODE)
-  db_value_clear (&ret_value);
-#endif
 
   return error;
 }
@@ -2707,7 +2703,7 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 	    goto exit;
 	  }
 
-#if defined (CS_MODE) || defined (SERVER_MODE)
+#if defined (SERVER_MODE)
 	if (directive & SP_DIRECTIVE_ENUM::SP_DIRECTIVE_PARALLEL_ENABLE)
 	  {
 	    sig.is_parallel_enabled = true;

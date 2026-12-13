@@ -1,10 +1,10 @@
 diff --git a/src/object/work_space.c b/src/object/work_space.c
-index 3c68377755..725115177b 100644
+index 5dff0228..bd1c5c5e 100644
 --- a/src/object/work_space.c
 +++ b/src/object/work_space.c
-@@ -2537,15 +2537,12 @@ error:
-       db_destroy_workspace_heap ();
-     }
+@@ -2538,15 +2538,12 @@ ws_init (void)
+ error:
+   db_destroy_workspace_heap ();
  
 -#if !defined (SERVER_MODE)
 -  /* the folded server shares these areas between sessions: a failed session

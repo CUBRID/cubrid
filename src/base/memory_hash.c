@@ -559,6 +559,7 @@ mht_ptrhash (const void *key, const unsigned int ht_size)
   return GET_PTR_FOR_HASH (key) % ht_size;
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * mht_valhash - hash a DB_VALUE key
  *   return: hash value
@@ -750,6 +751,7 @@ mht_valhash (const void *key, const unsigned int ht_size)
 
   return hash % ht_size;
 }
+#endif /* SERVER_MODE || SA_MODE */
 
 
 /*
@@ -816,6 +818,7 @@ mht_compare_ptrs_are_equal (const void *key1, const void *key2)
   return (key1 == key2);
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * mht_compare_dbvalues_are_equal - compare two DB_VALUEs
  *   return: 0 or 1 (key1 == key2)
@@ -854,6 +857,7 @@ mht_compare_dbvalues_are_identical (const void *key1, const void *key2)
 
   return mht_compare_dbvalues_are_equal (key1, key2);
 }
+#endif /* SERVER_MODE || SA_MODE */
 
 /*
  * mht_calculate_htsize - find a good hash table size
@@ -2414,6 +2418,7 @@ mht_reduce (unsigned int hash, unsigned int ht_size)
   return hash % ht_size;
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * mht_get_hash_number - get linear hash number or string hash number
  *   return: the hash value of the hash key
@@ -2644,6 +2649,7 @@ mht_get_hash_number (const unsigned int ht_size, const DB_VALUE * val)
 
   return hashcode;
 }
+#endif /* SERVER_MODE || SA_MODE */
 
 #if defined (ENABLE_UNUSED_FUNCTION)
 /*

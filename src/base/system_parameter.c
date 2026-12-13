@@ -109,11 +109,11 @@ extern thread_local unsigned int db_on_server;
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
 
 #define ER_LOG_FILE_DIR	"server"
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 static const char sysprm_error_log_file[] = "cub_server.err";
-#else /* CS_MODE */
+#else /* !(SERVER_MODE || SA_MODE) */
 static const char sysprm_error_log_file[] = "cub_client.err";
-#endif /* CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 static const char sysprm_conf_file_name[] = "cubrid.conf";
 static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 
@@ -1018,11 +1018,7 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_CLEAR_BIT(this, here)  (here &= ~this)
 #define PRM_SET_BIT(this, here)    (here |= this)
 
-#if defined (CS_MODE)
-#define PRM_PRINT_QRY_STRING(id) (PRM_IS_DIFFERENT (GET_PRM (id)) && PRM_IS_FOR_QRY_STRING (GET_PRM (id)))
-#else
 #define PRM_PRINT_QRY_STRING(id) (PRM_IS_FOR_QRY_STRING (GET_PRM (id)))
-#endif
 
 /*
  * Other macros
@@ -6004,28 +6000,7 @@ static const int *PARAM_VALUE_SHARE[] = {
 };
 
 
-#if defined (CS_MODE)
-/*
- * Session parameters should be cached with the default values or the values
- * loaded from cubrid.conf file. When a new client connects to CAS, it should
- * reload these parameters (because some may be changed by previous clients)
- */
-SESSION_PARAM *cached_session_parameters = NULL;
-#endif /* CS_MODE */
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-/*
- * session parameter values of the sub-client of the current thread (see sysprm_set_sub_client_session_parameters ())
- *
- * TODO: It is read by prm_get_* () for every session parameter, and in a shared library each access may call
- *       __tls_get_addr () (general-dynamic TLS model). If it matters on hot paths (e.g., parser, type conversion),
- *       consider __attribute__ ((tls_model ("initial-exec"))) for this variable only. It is small (a pointer), so
- *       it fits in the static TLS surplus even when libcubridcs is loaded by dlopen () (e.g., the cubrid utility).
- *       Do not apply initial-exec to the whole library for that reason.
- */
-CUB_THREAD_LOCAL SESSION_PARAM *sysprm_Sub_client_session_params = NULL;
-#define PRM_SUB_CLIENT_SESSION_PARAM(id) (&sysprm_Sub_client_session_params[prm_Def_session_idx[(id)]])
-#endif
 
 /*
  * Keyword searches do a intl_mbs_ncasecmp(), using the LENGTH OF THE TABLE KEY
@@ -6373,25 +6348,21 @@ static void sysprm_update_flag_allocated (SYSPRM_PARAM * prm);
 static void sysprm_update_session_prm_flag_allocated (SESSION_PARAM * prm);
 
 static void sysprm_clear_sysprm_value (SYSPRM_VALUE * value, SYSPRM_DATATYPE datatype);
+#if defined (SERVER_MODE) || defined (SA_MODE)
 static char *sysprm_pack_sysprm_value (char *ptr, SYSPRM_VALUE value, SYSPRM_DATATYPE datatype);
 static int sysprm_packed_sysprm_value_length (SYSPRM_VALUE value, SYSPRM_DATATYPE datatype, int offset);
 static char *sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM_DATATYPE datatype);
+#endif /* SERVER_MODE || SA_MODE */
 
 static bool prm_set_default_internal (SYSPRM_PARAM * prm);
 static int sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag, bool duplicate);
 static const int *sysprm_find_shared_system_parameter (SYSPRM_PARAM * prm);
 
-#if defined (SERVER_MODE) || (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
 static SYSPRM_ERR sysprm_set_session_parameter_value (SESSION_PARAM * session_parameter, SYSPRM_VALUE value);
 static SYSPRM_ERR sysprm_set_session_parameter_default (SESSION_PARAM * session_parameter, PARAM_ID prm_id);
 #endif /* SERVER_MODE */
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-static bool sysprm_set_sub_client_session_value (PARAM_ID prm_id, SYSPRM_VALUE value);
-#endif
 
-#if defined (CS_MODE)
-static void sysprm_update_cached_session_param_val (const PARAM_ID prm_id);
-#endif
 
 #if defined (SA_MODE) || defined (SERVER_MODE)
 static void init_server_timezone_parameter (void);
@@ -6664,41 +6635,6 @@ sysprm_check_id_order ()
 #endif
 
 
-#if defined (CS_MODE)
-void
-sysprm_load_session_parameters ()
-{
-  int i;
-  int num_session_prms;
-  SESSION_PARAM *sprm = NULL;
-
-  /* cache session parameters */
-  if (cached_session_parameters != NULL)
-    {
-      /* free previous cache */
-      sysprm_free_session_parameters (&cached_session_parameters);
-    }
-  cached_session_parameters = sysprm_alloc_session_parameters ();
-  num_session_prms = 0;
-  for (i = 0; i < MAX_SYSTEM_PARAMS; i++)
-    {
-      if (PRM_IS_FOR_SESSION (GET_PRM (i)))
-	{
-	  assert (prm_Def_session_idx[i] == num_session_prms);
-	  sprm = &cached_session_parameters[num_session_prms++];
-	  sprm->prm_id = (PARAM_ID) i;
-	  sprm->flag = (GET_PRM (i)->dynamic_flag);
-	  sprm->datatype = GET_PRM (i)->datatype;
-	  sysprm_set_sysprm_value_from_parameter (&sprm->value, GET_PRM (i));
-	  sysprm_update_session_prm_flag_allocated (sprm);
-	}
-      else
-	{
-	  assert (prm_Def_session_idx[i] == -1);
-	}
-    }
-}
-#endif /* CS_MODE */
 
 /*
  * sysprm_load_and_init_internal - Read system parameters from the init files
@@ -6760,12 +6696,12 @@ sysprm_load_and_init_internal (const char *db_name, const char *conf_file, bool 
       base_db_name = basename ((char *) local_db_name);
     }
 
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
   if (base_db_name != NULL && reload == false)
     {
       sysprm_set_er_log_file (base_db_name);
     }
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 
   /*
    * Read installation configuration file - $CUBRID/conf/cubrid.conf
@@ -6894,9 +6830,6 @@ sysprm_load_and_init_internal (const char *db_name, const char *conf_file, bool 
 	}
     }
 
-#if defined (CS_MODE)
-  sysprm_load_session_parameters ();
-#endif /* CS_MODE */
 
 #if !defined(NDEBUG)
   /* verify flags are not incorrect or confusing */
@@ -7282,7 +7215,7 @@ prm_ini_take_client_values (INI_TABLE * ini, const char *section, bool ignore_ca
 	    {
 	      continue;
 	    }
-	  /* a client process (CS_MODE) skips a parameter of the server only; its HA file sets the HA ones only */
+	  /* a client process skips a parameter of the server only; its HA file sets the HA ones only */
 	  if ((PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_CLIENT (prm)) || (ha_only && !PRM_IS_FOR_HA (prm))
 	      || PRM_IS_OBSOLETED (prm))
 	    {
@@ -7312,7 +7245,7 @@ prm_ini_take_client_values (INI_TABLE * ini, const char *section, bool ignore_ca
  *
  * Note: a server thread doing an HA process's work (receiver, applier, applyinfo) reads these instead of the server's
  *   values, loaded once at boot: the process read the files at every start. The sections and the order are those of
- *   sysprm_load_and_init (SYSPRM_LOAD_ALL) in CS_MODE; none of the parameters is tuned there.
+ *   sysprm_load_and_init (SYSPRM_LOAD_ALL) in a client process; none of the parameters is tuned there.
  */
 int
 sysprm_read_client_values (const char *db_name, SYSPRM_CLIENT_VALUES * client_values)
@@ -7537,13 +7470,13 @@ prm_load_by_section (INI_TABLE * ini, const char *section, bool ignore_section, 
 	  return error;
 	}
 
-#if defined (CS_MODE)
+#if !defined (SERVER_MODE) && !defined (SA_MODE)
       if (PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_CLIENT (prm))
 	{
 	  /* prm for only server */
 	  continue;
 	}
-#endif /* CS_MODE */
+#endif /* !SERVER_MODE && !SA_MODE */
 
       /* SERVER_MODE loads the client-only parameters too: the folded client half reads them, with the values a
        * client reading this file had (session parameters seed every session's copy) */
@@ -7643,7 +7576,7 @@ prm_load_by_section (INI_TABLE * ini, const char *section, bool ignore_section, 
 	    }
 	}
 
-#if defined(SERVER_MODE) || defined(CS_MODE)
+#if defined(SERVER_MODE) || (!defined (SERVER_MODE) && !defined (SA_MODE))
       if (prm->id == PRM_ID_SERVER_TIMEZONE || prm->id == PRM_ID_TIMEZONE)
 	{
 	  int er_status = NO_ERROR;
@@ -8646,7 +8579,7 @@ sysprm_change_parameter_values (const SYSPRM_ASSIGN_VALUE * assignments, bool ch
   for (; assignments != NULL; assignments = assignments->next)
     {
       prm = GET_PRM (assignments->prm_id);
-#if defined (CS_MODE) || defined (SERVER_MODE)
+#if defined (SERVER_MODE)
       if (check && SYSPRM_IS_CLIENT_HALF ())
 	{
 	  if (!PRM_IS_FOR_CLIENT (prm))
@@ -9304,19 +9237,6 @@ sysprm_obtain_parameters (char *data, SYSPRM_ASSIGN_VALUE ** prm_values_ptr)
 	  break;
 	}
 
-#if defined (CS_MODE)
-      if (!PRM_IS_FOR_CLIENT (prm) && !PRM_IS_FOR_SERVER (prm))
-	{
-	  error = PRM_ERR_CANNOT_CHANGE;
-	  break;
-	}
-
-      if ((PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_CLIENT (prm)) || PRM_IS_GET_SERVER (prm))
-	{
-	  /* have to read the value on server */
-	  scope_error = PRM_ERR_NOT_FOR_CLIENT;
-	}
-#endif /* CS_MODE */
 
       /* create a SYSPRM_ASSING_VALUE object to store parameter value */
       prm_value = (SYSPRM_ASSIGN_VALUE *) malloc (sizeof (SYSPRM_ASSIGN_VALUE));
@@ -9329,32 +9249,7 @@ sysprm_obtain_parameters (char *data, SYSPRM_ASSIGN_VALUE ** prm_values_ptr)
       memset (prm_value, 0x00, sizeof (SYSPRM_ASSIGN_VALUE));
       prm_value->prm_id = prm->id;
 
-#if defined (CS_MODE)
-      if (PRM_IS_FOR_CLIENT (prm))
-	{
-	  /* set the value here */
-#if defined (MULTI_CONN_TO_A_SERVER)
-	  if (PRM_SUB_CLIENT_SESSION (prm->id))
-	    {
-	      /* the value of the session of the sub-client of this thread */
-	      SYSPRM_PARAM sub_client_prm = *prm;
-
-	      sub_client_prm.value.v = PRM_SUB_CLIENT_SESSION_PARAM (prm->id)->value;
-	      sysprm_set_sysprm_value_from_parameter (&prm_value->value, &sub_client_prm);
-	    }
-	  else
-#endif
-	    {
-	      sysprm_set_sysprm_value_from_parameter (&prm_value->value, prm);
-	    }
-	}
-      else
-	{
-	  memset (&prm_value->value, 0, sizeof (SYSPRM_VALUE));
-	}
-#else /* CS_MODE */
       sysprm_set_sysprm_value_from_parameter (&prm_value->value, prm);
-#endif /* !CS_MODE */
 
       /* append prm_value to prm_value_list */
       if (prm_value_list != NULL)
@@ -9385,7 +9280,7 @@ sysprm_obtain_parameters (char *data, SYSPRM_ASSIGN_VALUE ** prm_values_ptr)
   return error;
 }
 
-#if !defined(CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * xsysprm_change_server_parameters () - changes parameter values on server
  *
@@ -9530,7 +9425,7 @@ cleanup:
   sysprm_free_assign_values (&pl_ctx_values);
   return NULL;
 }
-#endif /* !CS_MODE */
+#endif /* SERVER_MODE || SA_MODE */
 
 /*
  * sysprm_get_param_range - returns the minimum and maximum value for a SYSPRM_PARAM
@@ -9874,7 +9769,7 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
       assert (prm->set_dup != NULL);
     }
 
-#if defined (CS_MODE) || defined (SERVER_MODE)
+#if defined (SERVER_MODE)
   if (check && SYSPRM_IS_CLIENT_HALF ())
     {
       /* check the scope of parameter */
@@ -9905,7 +9800,7 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	    }
 	}
     }
-#endif /* CS_MODE || SERVER_MODE */
+#endif /* (!SERVER_MODE && !SA_MODE) || SERVER_MODE */
 #if defined (SERVER_MODE)
   else if (check)
     {
@@ -9928,7 +9823,7 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
     {
       set_min = true;
     }
-#if defined (CS_MODE) || defined (SERVER_MODE)
+#if defined (SERVER_MODE)
   if (!set_default && SYSPRM_IS_CLIENT_HALF ())
     {
       if (prm->id == PRM_ID_INTL_NUMBER_LANG || prm->id == PRM_ID_INTL_DATE_LANG)
@@ -10549,22 +10444,6 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
    * on server */
 #endif /* SERVER_MODE */
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  if (PRM_SUB_CLIENT_SESSION (prm->id))
-    {
-      /* update the session parameter of the sub-client of this thread, not prm_Def shared with the other clients */
-      (void) sysprm_set_session_parameter_value (PRM_SUB_CLIENT_SESSION_PARAM (prm->id), value);
-
-      /* Set the cached parsed session timezone region of this thread */
-      if (prm->id == PRM_ID_TIMEZONE
-	  && tz_str_to_region (value.str, strlen (value.str), tz_get_client_tz_region_session ()) != NO_ERROR)
-	{
-	  return PRM_ERR_BAD_PARAM;
-	}
-
-      return PRM_ERR_NO_ERROR;
-    }
-#endif
 
   sysprm_set_system_parameter_value (prm, value, set_flag);
 
@@ -10853,13 +10732,6 @@ prm_set_default (SYSPRM_PARAM * prm)
       return ER_FAILED;
     }
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  if (PRM_SUB_CLIENT_SESSION (prm->id))
-    {
-      /* set a copy of the default value to the session parameter of the sub-client of this thread */
-      return sysprm_set_value_internal (prm, prm->default_value.v, false, true);
-    }
-#endif
 
   if (!prm_set_default_internal (prm))
     {
@@ -11544,31 +11416,8 @@ prm_tune_parameters (void)
 
   return;
 }
-#endif /* CS_MODE */
+#endif /* SA_MODE || SERVER_MODE */
 
-#if defined (CS_MODE)
-/*
- * sysprm_tune_client_parameters () - Synchronize system parameters marked
- *				      with PRM_FORCE_SERVER flag with server.
- *
- * return : void.
- */
-void
-sysprm_tune_client_parameters (void)
-{
-  SYSPRM_ASSIGN_VALUE *force_server_values = NULL;
-
-  /* get values from server */
-  if (sysprm_get_force_server_parameters (&force_server_values) == NO_ERROR && force_server_values != NULL)
-    {
-      /* update system parameters on client */
-      sysprm_change_parameter_values (force_server_values, false, true);
-    }
-
-  /* free list of assign_values */
-  sysprm_free_assign_values (&force_server_values);
-}
-#endif /* CS_MODE */
 
 int
 prm_get_master_port_id (void)
@@ -11831,12 +11680,6 @@ prm_get_value (PARAM_ID prm_id)
       return &(sprm->value);
     }
 #endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  if (PRM_SUB_CLIENT_SESSION (prm_id))
-    {
-      return &(PRM_SUB_CLIENT_SESSION_PARAM (prm_id)->value);
-    }
-#endif
 
   switch (GET_PRM (prm_id)->datatype)
     {
@@ -11857,30 +11700,6 @@ prm_get_value (PARAM_ID prm_id)
   return NULL;
 }
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-/*
- * sysprm_set_sub_client_session_value () - set a session parameter of the sub-client of this thread
- *
- * return      : true if prm_id is a session parameter of the sub-client of this thread and the value is set to it,
- *		 false otherwise (the caller sets prm_Def)
- * prm_id (in) : parameter id
- * value (in)  : new value; a string or an integer list is owned by the parameter, as prm_set_*_value () does
- *
- * Note: prm_get_* () reads the session parameters of a sub-client from sysprm_Sub_client_session_params, so
- *	 prm_set_*_value () must write them there too, not to prm_Def shared with the other connections.
- */
-static bool
-sysprm_set_sub_client_session_value (PARAM_ID prm_id, SYSPRM_VALUE value)
-{
-  if (!PRM_SUB_CLIENT_SESSION (prm_id))
-    {
-      return false;
-    }
-
-  (void) sysprm_set_session_parameter_value (PRM_SUB_CLIENT_SESSION_PARAM (prm_id), value);
-  return true;
-}
-#endif
 
 /*
  * prm_set_integer_value () - set a new value to a parameter of type integer
@@ -11897,17 +11716,6 @@ prm_set_integer_value (PARAM_ID prm_id, int value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_INTEGER (GET_PRM (prm_id)) || PRM_IS_KEYWORD (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.i = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
-      {
-	return;
-      }
-  }
-#endif
 #if defined (SERVER_MODE)
   {
     /* the folded client half writes where it reads: its session's copy */
@@ -11938,17 +11746,6 @@ prm_set_bool_value (PARAM_ID prm_id, bool value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_BOOLEAN (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.b = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
-      {
-	return;
-      }
-  }
-#endif
 #if defined (SERVER_MODE)
   {
     /* the folded client half writes where it reads: its session's copy */
@@ -11979,17 +11776,6 @@ prm_set_float_value (PARAM_ID prm_id, float value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_FLOAT (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.f = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
-      {
-	return;
-      }
-  }
-#endif
 #if defined (SERVER_MODE)
   {
     /* the folded client half writes where it reads: its session's copy */
@@ -12020,17 +11806,6 @@ prm_set_string_value (PARAM_ID prm_id, char *value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_STRING (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.str = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
-      {
-	return;
-      }
-  }
-#endif
 
   if (PRM_IS_ALLOCATED (GET_PRM (prm_id)))
     {
@@ -12060,17 +11835,6 @@ prm_set_integer_list_value (PARAM_ID prm_id, int *value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_INTEGER_LIST (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.integer_list = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
-      {
-	return;
-      }
-  }
-#endif
 
   if (PRM_IS_ALLOCATED (GET_PRM (prm_id)))
     {
@@ -12099,17 +11863,6 @@ prm_set_bigint_value (PARAM_ID prm_id, UINT64 value)
   assert (prm_id <= PRM_LAST_ID);
   assert (PRM_IS_BIGINT (GET_PRM (prm_id)));
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  {
-    SYSPRM_VALUE sub_client_value;
-
-    sub_client_value.bi = value;
-    if (sysprm_set_sub_client_session_value (prm_id, sub_client_value))
-      {
-	return;
-      }
-  }
-#endif
 
   PRM_GET_BIGINT (GET_PRM (prm_id)->value) = value;
 
@@ -12188,23 +11941,6 @@ sysprm_find_fi_code_in_integer_list (PARAM_ID prm_id, int fi_code)
 static void
 sysprm_update_flag_different (SYSPRM_PARAM * prm)
 {
-#if defined (CS_MODE)
-  if (!PRM_IS_FOR_QRY_STRING (prm) && !PRM_IS_FOR_HA_CONTEXT (prm))
-    {
-      /* nothing to do */
-      return;
-    }
-
-  /* compare current value with default value and update PRM_DIFFERENT bit */
-  if (sysprm_compare_values (prm) != 0)
-    {
-      PRM_SET_BIT (PRM_DIFFERENT, prm->dynamic_flag);
-    }
-  else
-    {
-      PRM_CLEAR_BIT (PRM_DIFFERENT, prm->dynamic_flag);
-    }
-#endif /* CS_MODE */
 }
 
 #if defined(UNUSED_FUNCTIONS)
@@ -12339,8 +12075,7 @@ sysprm_alloc_session_parameters (void)
 /*
  * sysprm_alloc_session_parameters_from_defaults () - allocates a session
  *		parameter array filled from this process's current parameter
- *		values (same fill as the CS_MODE cached_session_parameters
- *		block in sysprm_load_and_init_internal).
+ *		values.
  *
  * return : NULL or pointer to array of session parameters
  *
@@ -12440,106 +12175,9 @@ sysprm_free_session_parameters (SESSION_PARAM ** session_parameters_ptr)
   free_and_init (*session_parameters_ptr);
 }
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-/*
- * sysprm_set_sub_client_session_parameters () - set the session parameter values of the sub-client of this thread
- *
- * return : NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
- * session_params (in) : session parameter values (an array of NUM_SESSION_PRM entries)
- *
- * Note: The values are copied into the thread-local sysprm_Sub_client_session_params, which is used instead of
- *	 prm_Def for the session parameters on this thread, like the session parameters of a connection on server.
- *	 prm_Def is shared with the main client and the other sub-clients, so it must not be changed by a sub-client.
- */
-int
-sysprm_set_sub_client_session_parameters (const SESSION_PARAM * session_params)
-{
-  SESSION_PARAM *params;
-  int i;
-  char *timezone;
 
-  assert (session_params != NULL);
-
-  params = sysprm_alloc_session_parameters ();
-  if (params == NULL)
-    {
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  for (i = 0; i < NUM_SESSION_PRM; i++)
-    {
-      params[i].prm_id = session_params[i].prm_id;
-      params[i].flag = session_params[i].flag;
-      params[i].datatype = session_params[i].datatype;
-      PRM_CLEAR_BIT (PRM_ALLOCATED, params[i].flag);
-
-      /* duplicate the values that need memory allocation */
-      if (params[i].datatype == PRM_STRING)
-	{
-	  if (session_params[i].value.str != NULL)
-	    {
-	      char *str = strdup (session_params[i].value.str);
-
-	      if (str == NULL)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			  strlen (session_params[i].value.str) + 1);
-		  sysprm_free_session_parameters (&params);
-		  return ER_OUT_OF_VIRTUAL_MEMORY;
-		}
-	      params[i].value.str = str;
-	    }
-	}
-      else if (params[i].datatype == PRM_INTEGER_LIST)
-	{
-	  if (session_params[i].value.integer_list != NULL)
-	    {
-	      size_t size = (session_params[i].value.integer_list[0] + 1) * sizeof (int);
-	      int *list = (int *) malloc (size);
-
-	      if (list == NULL)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-		  sysprm_free_session_parameters (&params);
-		  return ER_OUT_OF_VIRTUAL_MEMORY;
-		}
-	      memcpy (list, session_params[i].value.integer_list, size);
-	      params[i].value.integer_list = list;
-	    }
-	}
-      else
-	{
-	  /* no memory allocation */
-	  params[i].value = session_params[i].value;
-	}
-      sysprm_update_session_prm_flag_allocated (&params[i]);
-    }
-
-  sysprm_free_sub_client_session_parameters ();
-  sysprm_Sub_client_session_params = params;
-
-  /* Set the cached parsed session timezone region of this thread */
-  timezone = prm_get_string_value (PRM_ID_TIMEZONE);
-  if (timezone != NULL)
-    {
-      (void) tz_str_to_region (timezone, strlen (timezone), tz_get_client_tz_region_session ());
-    }
-
-  return NO_ERROR;
-}
-
-/*
- * sysprm_free_sub_client_session_parameters () - free the session parameter values of the sub-client of this thread
- *
- * return : void
- */
-void
-sysprm_free_sub_client_session_parameters (void)
-{
-  sysprm_free_session_parameters (&sysprm_Sub_client_session_params);
-}
-#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
-
+/* the packed forms travel between the engine's halves only */
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * sysprm_pack_sysprm_value () - Packs a sysprm_value.
  *
@@ -12999,6 +12637,7 @@ error:
   sysprm_free_assign_values (&assign_values);
   return NULL;
 }
+#endif /* SERVER_MODE || SA_MODE */
 
 /*
  * sysprm_free_assign_values () - free a list of sysprm_assign_values.
@@ -13128,7 +12767,7 @@ sysprm_session_init_session_parameters (SESSION_PARAM ** session_parameters_ptr,
 
 #endif /* SERVER_MODE */
 
-#if defined (SERVER_MODE) || (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
 /*
  * sysprm_set_session_parameter_value - set a new value for the session
  *					parameter identified by id.
@@ -13239,7 +12878,7 @@ sysprm_set_session_parameter_default (SESSION_PARAM * session_parameter, PARAM_I
 
   return PRM_ERR_NO_ERROR;
 }
-#endif /* SERVER_MODE || (CS_MODE && MULTI_CONN_TO_A_SERVER) */
+#endif /* SERVER_MODE */
 
 /*
  * sysprm_compare_values () - compare two system parameter values
@@ -13424,33 +13063,6 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
     }
 }
 
-#if defined (CS_MODE)
-/*
- * sysprm_update_client_session_parameters () - update the session parameters
- *						stored on client from array of
- *						session parameters
- *
- * return		   : void
- * session_parameters (in) : array of session parameters
- */
-void
-sysprm_update_client_session_parameters (SESSION_PARAM * session_parameters)
-{
-  int i;
-
-  if (session_parameters == NULL)
-    {
-      /* nothing to do */
-      return;
-    }
-
-  for (i = 0; i < NUM_SESSION_PRM; i++)
-    {
-      /* update value */
-      sysprm_set_value (GET_PRM (session_parameters[i].prm_id), session_parameters[i].value, true, true);
-    }
-}
-#endif /* CS_MODE */
 
 /*
  * sysprm_print_assign_values () - print list of sysprm_assign_values.
@@ -13511,26 +13123,6 @@ sysprm_print_parameters_for_qry_string (void)
 
   for (i = 0; i < MAX_SYSTEM_PARAMS; i++)
     {
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-      if (PRM_SUB_CLIENT_SESSION (i))
-	{
-	  /* print the value of the session of the sub-client of this thread, if it differs from the default value */
-	  SYSPRM_PARAM sub_client_prm = *GET_PRM (i);
-
-	  sub_client_prm.value.v = PRM_SUB_CLIENT_SESSION_PARAM (i)->value;
-	  if (PRM_IS_FOR_QRY_STRING (&sub_client_prm) && sysprm_compare_values (&sub_client_prm) != 0)
-	    {
-	      n = prm_print (&sub_client_prm, ptr, len, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
-	      ptr += n;
-	      len -= n;
-
-	      *ptr++ = ';';
-	      len--;
-	      assert (len > 0);
-	    }
-	  continue;
-	}
-#endif
 #if defined (SERVER_MODE)
       SESSION_PARAM *sprm = sysprm_get_session_value ((PARAM_ID) i, true);
       if (sprm != NULL)
@@ -13622,18 +13214,6 @@ sysprm_print_parameters_for_ha_repl (void)
 	}
 
       is_different = PRM_IS_DIFFERENT (prm);
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-      /* copy-initialized, since SYSPRM_PARAM has const members and cannot be assigned */
-      SYSPRM_PARAM sub_client_prm = *prm;
-
-      if (PRM_SUB_CLIENT_SESSION (i))
-	{
-	  /* print the value of the session of the sub-client of this thread, not prm_Def of the main client */
-	  sub_client_prm.value.v = PRM_SUB_CLIENT_SESSION_PARAM (i)->value;
-	  prm = &sub_client_prm;
-	  is_different = (sysprm_compare_values (prm) != 0);
-	}
-#endif
 
       if (i == PRM_ID_INTL_COLLATION || i == PRM_ID_INTL_DATE_LANG || i == PRM_ID_INTL_NUMBER_LANG)
 	{
@@ -13719,33 +13299,21 @@ sysprm_init_intl_param (void)
   if (!PRM_IS_SET (prm_date_lang))
     {
       prm_set (prm_date_lang, lang_get_Lang_name (), true);
-#if defined (CS_MODE)
-      sysprm_update_cached_session_param_val (PRM_ID_INTL_DATE_LANG);
-#endif
     }
 
   if (!PRM_IS_SET (prm_number_lang))
     {
       prm_set (prm_number_lang, lang_get_Lang_name (), true);
-#if defined (CS_MODE)
-      sysprm_update_cached_session_param_val (PRM_ID_INTL_NUMBER_LANG);
-#endif
     }
 
   if (!PRM_IS_SET (prm_intl_collation))
     {
       prm_set (prm_intl_collation, lang_get_collation_name (LANG_GET_BINARY_COLLATION (LANG_SYS_CODESET)), true);
-#if defined (CS_MODE)
-      sysprm_update_cached_session_param_val (PRM_ID_INTL_COLLATION);
-#endif
     }
 
   if (!PRM_IS_SET (prm_timezone))
     {
       prm_set (prm_timezone, prm_get_string_value (PRM_ID_SERVER_TIMEZONE), true);
-#if defined (CS_MODE)
-      sysprm_update_cached_session_param_val (PRM_ID_TIMEZONE);
-#endif
     }
 
   return error;
@@ -13834,83 +13402,6 @@ sysprm_get_session_parameters_count (void)
   return NUM_SESSION_PRM;
 }
 
-#if defined (CS_MODE)
-/*
- * sysprm_get_cached_session_param_int () - the value of the conf of an integer session parameter, kept for the
- *					     sessions to create
- *
- * return : the value, or default_value if prm_id is not a session parameter or the values are not loaded
- * prm_id (in)	      : a session parameter of PRM_INTEGER or PRM_KEYWORD
- * default_value (in) : the value to return otherwise
- *
- * Note: for a broker, whose current values may be those of the session its client reconnected to.
- */
-int
-sysprm_get_cached_session_param_int (PARAM_ID prm_id, int default_value)
-{
-  int idx;
-
-  if (cached_session_parameters == NULL || prm_id < 0 || prm_id > PRM_LAST_ID)
-    {
-      return default_value;
-    }
-
-  idx = prm_Def_session_idx[prm_id];
-  if (idx < 0)
-    {
-      return default_value;
-    }
-
-  assert (cached_session_parameters[idx].datatype == PRM_INTEGER
-	  || cached_session_parameters[idx].datatype == PRM_KEYWORD);
-  return cached_session_parameters[idx].value.i;
-}
-
-/*
- * sysprm_update_cached_session_param_val () - updates value of a cached
- *		 session parameter
- * prm_id (in) : cached session system paramater id to update
- *
- *  Note : cached session parameters (global cached_session_parameters) are
- *	   default value copies of the system parameters which can be changed
- *	   in a session context; this should be used only during init process
- *	   to alter the default initial value of system parameter for session.
- */
-static void
-sysprm_update_cached_session_param_val (const PARAM_ID prm_id)
-{
-  SESSION_PARAM *cached_session_prm;
-  SYSPRM_PARAM *sys_prm = GET_PRM (prm_id);
-
-  assert (NUM_SESSION_PRM > 0);
-
-#ifndef NDEBUG
-  int i;
-  for (i = 0; i < NUM_SESSION_PRM; i++)
-    {
-      if (cached_session_parameters[i].prm_id == prm_id)
-	{
-	  assert (prm_Def_session_idx[prm_id] == i);
-	  break;
-	}
-    }
-  if (i >= NUM_SESSION_PRM)
-    {
-      assert (prm_Def_session_idx[prm_id] == -1);
-    }
-#endif
-
-  if (prm_Def_session_idx[prm_id] >= 0)
-    {
-      cached_session_prm = &cached_session_parameters[prm_Def_session_idx[prm_id]];
-      assert (cached_session_prm->prm_id == prm_id);
-
-      cached_session_prm->flag = sys_prm->dynamic_flag;
-      sysprm_set_sysprm_value_from_parameter (&cached_session_prm->value, sys_prm);
-      sysprm_update_session_prm_flag_allocated (cached_session_prm);
-    }
-}
-#endif /* CS_MODE */
 
 #if defined (WINDOWS)
 /*

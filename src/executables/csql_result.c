@@ -558,8 +558,8 @@ get_current_result (int **lengths, const CUR_RESULT_INFO * result_info, const CS
        */
       /*
        * TODO add a similar check to the ux_* and/or cci_* and/or the server
-       *      functions so that the results' types returned through sockets in
-       *      CS_MODE are validated.
+       *      functions so that the results' types returned through sockets
+       *      are validated.
        */
       assert (value_type == DB_TYPE_NULL
 	      /* UNKNOWN, maybe host variable */

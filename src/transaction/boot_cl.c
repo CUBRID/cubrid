@@ -97,9 +97,6 @@
 
 #include <signal.h>
 
-#if defined(CS_MODE)
-#include "network.h"
-#endif /* CS_MODE */
 #include "network_interface_cl.h"
 
 #if defined(WINDOWS)
@@ -159,10 +156,6 @@ static char boot_Db_host_buf[CUB_MAXHOSTNAMELEN + 1];
 
 /* Volume assigned for new files/objects (e.g., heap files) */
 VOLID boot_User_volid = 0;	/* todo: boot_User_volid looks deprecated */
-#if defined(CS_MODE)
-/* Server host connected */
-char boot_Host_connected[CUB_MAXHOSTNAMELEN] = "";
-#endif /* CS_MODE */
 #if !defined (SERVER_MODE)
 char boot_Host_name[CUB_MAXHOSTNAMELEN] = "";
 #endif
@@ -170,10 +163,6 @@ char boot_Ip_address[16] = { 0 };
 
 static char boot_Volume_label[PATH_MAX] = " ";
 static bool boot_Is_client_all_final = true;
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-/* true while the current thread holds a sub-client started by boot_restart_client_sub () */
-static CUB_THREAD_LOCAL bool boot_Is_sub_client = false;
-#endif
 static bool boot_Set_client_at_exit = false;
 static int boot_Process_id = -1;
 
@@ -185,24 +174,8 @@ static void boot_shutdown_client_at_exit (void);
 #endif
 static int boot_shutdown_client_internal (bool is_er_final, bool finalize_modules);
 static bool boot_finish_client_transaction (void);
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-static void boot_finalize_client_sub (void);
-#endif
-#if defined(CS_MODE)
-static int boot_client_initialize_css (DB_INFO * db, int client_type, bool check_capabilities, int opt_cap,
-				       bool discriminative, int connect_order, bool is_preferred_host);
-#endif /* CS_MODE */
-#if defined(CS_MODE)
-static int boot_check_locales (BOOT_CLIENT_CREDENTIAL * client_credential);
-#endif /* CS_MODE */
-#if defined(CS_MODE)
-static int boot_check_timezone_checksum (BOOT_CLIENT_CREDENTIAL * client_credential);
-#endif
 static int boot_client_find_and_cache_class_oids (void);
-static int boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_sub_client);
-#if defined (CS_MODE)
-static int boot_prove_client_password (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_sub_client);
-#endif /* CS_MODE */
+static int boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential);
 
 static int reset_isolation_and_wait_times (void);
 static int boot_client_common (BOOT_CLIENT_CREDENTIAL * client_credential, const char *lang_charset, bool is_createdb);
@@ -360,19 +333,6 @@ boot_client_common (BOOT_CLIENT_CREDENTIAL * client_credential, const char *lang
       return ER_BO_CANNOT_ACCESS_MESSAGE_CATALOG;
     }
 
-#if defined (CS_MODE)
-  if (!is_createdb)
-    {
-      if (BOOT_BROKER_CLIENT_TYPE (client_credential->client_type))
-	{
-	  conf_file = getenv ("CUBRID_CONF_FOR_BROKER");
-	  if (conf_file && access (conf_file, R_OK | F_OK) != 0)
-	    {
-	      conf_file = NULL;
-	    }
-	}
-    }
-#endif
 
 /* initialize system parameters */
   if (sysprm_load_and_init_client (client_credential->get_db_name (), conf_file) != NO_ERROR)
@@ -390,13 +350,6 @@ boot_client_common (BOOT_CLIENT_CREDENTIAL * client_credential, const char *lang
 	  return ER_FAILED;
 	}
 
-#if defined (CS_MODE) && !defined (NDEBUG)
-      /* log the parameter loading file for CAS in debug mode. */
-      if (BOOT_BROKER_CLIENT_TYPE (client_credential->client_type))
-	{
-	  _er_log_debug (ARG_FILE_LINE, "conf_for_broker = %s\n", conf_file ? conf_file : "unknown");
-	}
-#endif
     }
 
   /* initialize the "areas" memory manager, requires prm_ */
@@ -409,11 +362,7 @@ boot_client_common (BOOT_CLIENT_CREDENTIAL * client_credential, const char *lang
     }
   else
     {
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-      error_code = perfmon_initialize (MAX_NTRANS);
-#else
       error_code = perfmon_initialize (1);	/* 1 transaction for SA_MODE */
-#endif
     }
   if (error_code != NO_ERROR)
     {
@@ -611,57 +560,12 @@ boot_build_db_info (BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH_INF
 	{
 	  /* Find the location of the database and the log from the database.txt */
 	  db = cfg_find_db (client_credential->get_db_name ());
-#if defined(CS_MODE)
-	  if (db == NULL)
-	    {
-	      /* if not found, use secondary host lists */
-	      db = cfg_new_db (client_credential->get_db_name (), NULL, NULL, NULL, NULL);
-	    }
-
-	  if (db == NULL
-	      || (db->num_hosts > 1
-		  && (BOOT_ADMIN_CLIENT_TYPE (client_credential->client_type)
-		      || BOOT_LOG_REPLICATOR_TYPE (client_credential->client_type)
-		      || BOOT_CSQL_CLIENT_TYPE (client_credential->client_type))))
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_NO_EXPLICIT_SERVER_HOST, 0);
-	      *ret_error_code = ER_NET_NO_EXPLICIT_SERVER_HOST;
-	    }
-#endif /* CS_MODE */
 	}
       else
 	{
 	  /* db_name@host_name */
-#if defined(CS_MODE)
-	  char *ha_node_list = NULL;
-	  char **ha_hosts;
-	  int num_hosts;
-
-	  *ptr = '\0';		/* screen 'db@host' */
-	  if (BOOT_BROKER_AND_DEFAULT_CLIENT_TYPE (client_credential->client_type))
-	    {
-	      ha_node_list = ptr + 1;
-	      ha_hosts = cfg_get_hosts (ha_node_list, &num_hosts, false);
-
-	      db = cfg_new_db (client_credential->get_db_name (), NULL, NULL, NULL, (const char **) ha_hosts);
-
-	      if (ha_hosts)
-		{
-		  cfg_free_hosts (ha_hosts);
-		}
-	    }
-	  else
-	    {
-	      hosts[0] = ptr + 1;
-	      hosts[1] = NULL;
-
-	      db = cfg_new_db (client_credential->get_db_name (), NULL, NULL, NULL, hosts);
-	    }
-	  *ptr = (char) '@';
-#else /* CS_MODE */
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_IN_STANDALONE, 1, client_credential->get_db_name ());
 	  *ret_error_code = ER_NOT_IN_STANDALONE;
-#endif /* !CS_MODE */
 	}
     }
 
@@ -703,17 +607,6 @@ boot_restart_failure_cleanup (DB_INFO * db,
     }
   else
     {
-#if defined (CS_MODE)
-      /* SA and the in-process client alias these to the server's static boot_Db_full_name and boot_Host_name */
-      if (boot_Server_credential.db_full_name)
-	{
-	  db_private_free_and_init (NULL, boot_Server_credential.db_full_name);
-	}
-      if (boot_Server_credential.host_name)
-	{
-	  db_private_free_and_init (NULL, boot_Server_credential.host_name);
-	}
-#endif
 
 #if !defined (SERVER_MODE)
       /* never finalize these for an in-process boot — they are shared
@@ -724,7 +617,7 @@ boot_restart_failure_cleanup (DB_INFO * db,
       tr_final ();
       au_final ();
       sm_final ();
-      ws_final (false);
+      ws_final ();
       es_final ();
 #if defined(SA_MODE)
       /* the key pair table's string targets are cached domains */
@@ -761,192 +654,6 @@ boot_restart_failure_cleanup (DB_INFO * db,
     }
 }
 
-#if defined(CS_MODE)
-static int
-boot_connect_to_server (BOOT_CLIENT_CREDENTIAL * client_credential, DB_INFO * db)
-{
-  int error_code = NO_ERROR;
-  int i, optional_cap;
-  char *ha_node_list = NULL;
-  bool check_capabilities;
-  bool skip_preferred_hosts = false;
-  bool skip_db_info = false;
-
-  /* Initialize the communication subsystem */
-#if !defined (SERVER_MODE)
-  /* the status of the hosts tried: a driver session of the server tries none, and the list is the process's */
-  db_clear_host_status ();
-#endif
-
-  for (i = 0; i < 2; i++)
-    {
-      if (BOOT_IS_PREFERRED_HOSTS_SET (client_credential) && skip_preferred_hosts == false)
-	{
-	  char **hosts;
-	  DB_INFO *tmp_db;
-
-	  check_capabilities = true;
-
-	  if (i == 0)		/* first */
-	    {
-	      optional_cap = BOOT_CHECK_HA_DELAY_CAP;
-	    }
-	  else			/* second */
-	    {
-	      if (!BOOT_REPLICA_ONLY_BROKER_CLIENT_TYPE (client_credential->client_type)
-		  && BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
-		{
-		  check_capabilities = false;
-		}
-
-	      optional_cap = BOOT_NO_OPT_CAP;
-	    }
-
-	  hosts = util_split_string (client_credential->preferred_hosts, ":");
-	  if (hosts == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	      return ER_GENERIC_ERROR;
-	    }
-
-	  tmp_db = cfg_new_db (db->name, NULL, NULL, NULL, (const char **) hosts);
-	  if (tmp_db == NULL)
-	    {
-	      util_free_string_array (hosts);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNKNOWN_DATABASE, 1, db->name);
-	      return ER_BO_UNKNOWN_DATABASE;
-	    }
-
-	  boot_Host_connected[0] = '\0';
-
-	  /* connect to preferred hosts in a sequential order even though a user sets CONNECT_ORDER to RANDOM */
-	  error_code =
-	    boot_client_initialize_css (tmp_db, client_credential->client_type, check_capabilities,
-					optional_cap, false, DB_CONNECT_ORDER_SEQ, true);
-
-	  if (error_code != NO_ERROR)
-	    {
-	      if (error_code == ER_NET_SERVER_HAND_SHAKE)
-		{
-		  er_log_debug (ARG_FILE_LINE,
-				"boot_restart_client: boot_client_initialize_css () ER_NET_SERVER_HAND_SHAKE\n");
-
-		  boot_Host_connected[0] = '\0';
-		}
-	      else
-		{
-		  skip_preferred_hosts = true;
-		}
-	    }
-
-	  util_free_string_array (hosts);
-	  cfg_free_directory (tmp_db);
-	}
-
-      if (skip_db_info == true)
-	{
-	  continue;
-	}
-
-      if (BOOT_IS_PREFERRED_HOSTS_SET (client_credential) && error_code == NO_ERROR)
-	{
-	  /* connected to any preferred hosts successfully */
-	  break;
-	}
-      else if (BOOT_REPLICA_ONLY_BROKER_CLIENT_TYPE (client_credential->client_type)
-	       || client_credential->client_type == DB_CLIENT_TYPE_SLAVE_ONLY_BROKER)
-
-	{
-	  check_capabilities = true;
-	  if (i == 0)		/* first */
-	    {
-	      optional_cap = BOOT_CHECK_HA_DELAY_CAP;
-	    }
-	  else			/* second */
-	    {
-	      optional_cap = BOOT_NO_OPT_CAP;
-	    }
-
-	  error_code =
-	    boot_client_initialize_css (db, client_credential->client_type, check_capabilities,
-					optional_cap, false, client_credential->connect_order, false);
-	}
-      else if (BOOT_CSQL_CLIENT_TYPE (client_credential->client_type))
-	{
-	  assert (!BOOT_IS_PREFERRED_HOSTS_SET (client_credential));
-
-	  check_capabilities = false;
-	  optional_cap = BOOT_NO_OPT_CAP;
-
-	  error_code =
-	    boot_client_initialize_css (db, client_credential->client_type, check_capabilities,
-					optional_cap, false, DB_CONNECT_ORDER_SEQ, false);
-	  break;		/* dont retry */
-	}
-      else if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
-	{
-	  if (i == 0)		/* first */
-	    {
-	      check_capabilities = true;
-	      optional_cap = BOOT_CHECK_HA_DELAY_CAP;
-	    }
-	  else			/* second */
-	    {
-	      check_capabilities = false;
-	      optional_cap = BOOT_NO_OPT_CAP;
-	    }
-
-	  error_code =
-	    boot_client_initialize_css (db, client_credential->client_type, check_capabilities,
-					optional_cap, false, client_credential->connect_order, false);
-
-	}
-      else
-	{
-	  assert (!BOOT_IS_PREFERRED_HOSTS_SET (client_credential));
-
-	  check_capabilities = false;
-	  optional_cap = BOOT_NO_OPT_CAP;
-	  error_code =
-	    boot_client_initialize_css (db, client_credential->client_type, check_capabilities,
-					optional_cap, false, client_credential->connect_order, false);
-	  break;		/* dont retry */
-	}
-
-      if (error_code == NO_ERROR)
-	{
-	  if (BOOT_IS_PREFERRED_HOSTS_SET (client_credential))
-	    {
-	      db_set_host_status (boot_Host_connected, DB_HS_NON_PREFFERED_HOSTS);
-	    }
-	  break;
-	}
-      else if (error_code == ER_NET_SERVER_HAND_SHAKE)
-	{
-	  er_log_debug (ARG_FILE_LINE, "boot_restart_client: boot_client_initialize_css () ER_NET_SERVER_HAND_SHAKE\n");
-	}
-      else
-	{
-	  skip_db_info = true;
-	}
-    }
-
-  if (error_code != NO_ERROR)
-    {
-      er_log_debug (ARG_FILE_LINE, "boot_restart_client: boot_client_initialize_css () error %d\n", error_code);
-      return error_code;
-    }
-
-  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_BO_CONNECTED_TO, 5,
-	  client_credential->get_program_name (), client_credential->process_id,
-	  client_credential->get_db_name (), boot_Host_connected, prm_get_integer_value (PRM_ID_TCP_PORT_ID));
-
-  /* tune some client parameters with the value from the server */
-  sysprm_tune_client_parameters ();
-
-  return NO_ERROR;
-}
-#endif
 
 static int
 reset_isolation_and_wait_times (void)
@@ -1126,7 +833,7 @@ boot_initialize_client (BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH
   oid_set_root (&rootclass_oid);
   OID_INIT_TEMPID ();
 
-  error_code = ws_init (false);
+  error_code = ws_init ();
   if (error_code == NO_ERROR)
     {
       sm_create_root (&rootclass_oid, &rootclass_hfid);
@@ -1170,33 +877,6 @@ error_exit:
 }
 #endif /* SA_MODE */
 
-#if defined (CS_MODE)
-/*
- * boot_prove_client_password () - prove the declared user's password to the server
- *   return: NO_ERROR, or the error the proof ended with
- *   client_credential(in): the client's credential
- *   is_sub_client(in): true if called by boot_restart_client_sub ()
- *
- * Note: when the proof fails, the client is not registered yet, so nothing else
- *   closes the main connection: this does. A sub-client's connection is closed
- *   by boot_restart_client_sub (), and net_client_final () would also reset the
- *   process-wide state.
- */
-static int
-boot_prove_client_password (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_sub_client)
-{
-  int error_code;
-
-  error_code = au_prove_password (client_credential->get_db_user (), Au_user_password_des_oldstyle,
-				  Au_user_password_sha1, Au_user_password_sha2_512);
-  if (error_code != NO_ERROR && !is_sub_client)
-    {
-      (void) net_client_final (false);
-    }
-
-  return error_code;
-}
-#endif /* CS_MODE */
 
 /*
  * boot_register_and_init_client () - register the client to the server and initialize the client modules
@@ -1204,10 +884,8 @@ boot_prove_client_password (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_
  * returns : NO_ERROR if all OK, ER_ status otherwise
  *
  *   client_credential(in) : Information required to start as client
- *   is_sub_client(in)     : true if called by boot_restart_client_sub ()
  *
- * Note: This is the common part of boot_restart_client () and boot_restart_client_sub ().
- *       The connection to the server must already be established by the caller.
+ * Note:  *       The connection to the server must already be established by the caller.
  *       The process-wide setups (domains, language, page size, class oid cache, lob path, ...) are done only
  *       by the main client. A sub-client shares them with the main client and initializes only its own modules.
  *       On failure, the caller is responsible for the cleanup.
@@ -1293,27 +971,24 @@ boot_finalize_client_modules (void)
 }
 #endif /* SERVER_MODE */
 
-/* does this boot initialize the client modules the process shares?  A sub-client shares the main client's; every
- * in-process session of the folded server shares the server boot's (boot_initialize_client_modules) */
+/* does this boot initialize the client modules the process shares?  Every in-process session of the folded server
+ * shares the server boot's (boot_initialize_client_modules) */
 #if defined (SERVER_MODE)
-#define BOOT_INIT_SHARED_MODULES(is_sub_client) false
+#define BOOT_INIT_SHARED_MODULES false
 #else
-#define BOOT_INIT_SHARED_MODULES(is_sub_client) (!(is_sub_client))
+#define BOOT_INIT_SHARED_MODULES true
 #endif
 
 static int
-boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_sub_client)
+boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential)
 {
   int tran_index = NULL_TRAN_INDEX;
   TRAN_ISOLATION tran_isolation;
   int tran_lock_wait_msecs;
   TRAN_STATE transtate;
   int error_code = NO_ERROR;
-#if defined (CS_MODE)
-  bool admin_password_given = false, server_wants_proof;
-#endif /* CS_MODE */
 
-  if (BOOT_INIT_SHARED_MODULES (is_sub_client))
+  if (BOOT_INIT_SHARED_MODULES)
     {
       /* this must be done before the register_client because recovery steps may need domains. */
       error_code = tp_init ();
@@ -1323,7 +998,7 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
 	}
     }
 
-  error_code = ws_init (is_sub_client);
+  error_code = ws_init ();
   if (error_code != NO_ERROR)
     {
       return error_code;
@@ -1343,49 +1018,16 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
   er_log_debug (ARG_FILE_LINE,
 		"%s: register client { type %d db %s user %s password **** "
 		"program %s login %s host %s pid %d }\n",
-		is_sub_client ? "boot_restart_client_sub" : "boot_restart_client", client_credential->client_type,
+		"boot_restart_client", client_credential->client_type,
 		client_credential->get_db_name (), client_credential->get_db_user (),
 		client_credential->get_program_name (),
 		client_credential->get_login_name (), client_credential->get_host_name (),
 		client_credential->process_id);
 
-#if defined (CS_MODE)
-  /* the server registers the user only after its password is proven. An admin client may go without it from
-   * the server's own host or an HA node, which only the server can tell. A password it was given is proven up
-   * front all the same, so that a wrong one is never taken; without one, it proves the (empty) password only
-   * when the server asks for it below */
-  admin_password_given = (BOOT_ADMIN_CLIENT_TYPE (client_credential->client_type)
-			  && Au_user_password_sha2_512[0] != '\0');
-  if (BOOT_PASSWORD_PROOF_CLIENT_TYPE (client_credential->client_type) || admin_password_given)
-    {
-      error_code = boot_prove_client_password (client_credential, is_sub_client);
-      if (error_code != NO_ERROR)
-	{
-	  goto error;
-	}
-    }
-#endif /* CS_MODE */
 
   tran_index =
     boot_register_client (client_credential, tran_lock_wait_msecs, tran_isolation, &transtate, &boot_Server_credential);
 
-#if defined (CS_MODE)
-  server_wants_proof = (tran_index == NULL_TRAN_INDEX && BOOT_ADMIN_CLIENT_TYPE (client_credential->client_type)
-			&& !admin_password_given && er_errid () == ER_AU_INVALID_PASSWORD);
-  if (server_wants_proof)
-    {
-      /* the server wants the password from this host: prove it and register again */
-      er_clear ();
-      error_code = boot_prove_client_password (client_credential, is_sub_client);
-      if (error_code != NO_ERROR)
-	{
-	  goto error;
-	}
-      tran_index =
-	boot_register_client (client_credential, tran_lock_wait_msecs, tran_isolation, &transtate,
-			      &boot_Server_credential);
-    }
-#endif /* CS_MODE */
 
   if (tran_index == NULL_TRAN_INDEX)
     {
@@ -1394,54 +1036,23 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
       goto error;
     }
 
-  if (!is_sub_client)
+  if (BOOT_INIT_SHARED_MODULES && sysprm_init_intl_param () != NO_ERROR)
     {
-#if defined(CS_MODE)
-      if (lang_set_charset ((INTL_CODESET) boot_Server_credential.db_charset) != NO_ERROR)
-	{
-	  assert (er_errid () != NO_ERROR);
-	  error_code = er_errid ();
-	  goto error;
-	}
-      if (lang_set_language (boot_Server_credential.db_lang) != NO_ERROR)
-	{
-	  assert (er_errid () != NO_ERROR);
-	  error_code = er_errid ();
-	  goto error;
-	}
-
-      /* Reset the pagesize according to server.. */
-      if (db_set_page_size (boot_Server_credential.page_size, boot_Server_credential.log_page_size) != NO_ERROR)
-	{
-	  assert (er_errid () != NO_ERROR);
-	  error_code = er_errid ();
-	  goto error;
-	}
-
-      /* Reset the disk_level according to server.. */
-      if (rel_disk_compatible () != boot_Server_credential.disk_compatibility)
-	{
-	  rel_set_disk_compatible (boot_Server_credential.disk_compatibility);
-	}
-#endif /* CS_MODE */
-      if (BOOT_INIT_SHARED_MODULES (is_sub_client) && sysprm_init_intl_param () != NO_ERROR)
-	{
-	  error_code = er_errid ();
-	  goto error;
-	}
+      error_code = er_errid ();
+      goto error;
     }
 
   /* Initialize client modules for execution */
   boot_client (tran_index, tran_lock_wait_msecs, tran_isolation);
 
-  if (BOOT_INIT_SHARED_MODULES (is_sub_client))
+  if (BOOT_INIT_SHARED_MODULES)
     {
       oid_set_root (&boot_Server_credential.root_class_oid);
     }
   OID_INIT_TEMPID ();
 
   sm_init (&boot_Server_credential.root_class_oid, &boot_Server_credential.root_class_hfid,
-	   !BOOT_INIT_SHARED_MODULES (is_sub_client));
+	   !BOOT_INIT_SHARED_MODULES);
   au_init ();			/* initialize authorization globals */
 
   /* start authorization and make sure the logged in user has access */
@@ -1451,7 +1062,7 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
       return error_code;
     }
 
-  if (BOOT_INIT_SHARED_MODULES (is_sub_client))
+  if (BOOT_INIT_SHARED_MODULES)
     {
       error_code = boot_client_find_and_cache_class_oids ();
       if (error_code != NO_ERROR)
@@ -1460,33 +1071,12 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
 	}
     }
 
-  /*
-   * For a sub-client, the session is created with cached_session_parameters loaded by the main client.
-   * They are only read here, and the parameter values (prm_Def) are not rewritten for a sub-client
-   * (see csession_find_or_create_session ()).
-   */
   (void) db_find_or_create_session (client_credential->get_db_user (), client_credential->get_program_name ());
 
-#if defined(CS_MODE)
-  if (!is_sub_client)
-    {
-      error_code = boot_check_locales (client_credential);
-      if (error_code != NO_ERROR)
-	{
-	  return error_code;
-	}
-
-      error_code = boot_check_timezone_checksum (client_credential);
-      if (error_code != NO_ERROR)
-	{
-	  return error_code;
-	}
-    }
-#endif /* CS_MODE */
 
   tr_init ();			/* initialize trigger manager */
 
-  if (BOOT_INIT_SHARED_MODULES (is_sub_client))
+  if (BOOT_INIT_SHARED_MODULES)
     {
       /* TODO: how about to call es_init() only for normal client? */
       if (boot_Server_credential.lob_path[0] != '\0')
@@ -1512,7 +1102,7 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
       return error_code;
     }
 
-  if (BOOT_INIT_SHARED_MODULES (is_sub_client))
+  if (BOOT_INIT_SHARED_MODULES)
     {
       error_code = showstmt_metadata_init ();
       if (error_code != NO_ERROR)
@@ -1618,23 +1208,15 @@ boot_restart_client (BOOT_CLIENT_CREDENTIAL * client_credential)
       db_disable_modification ();
     }
 
-#if defined(CS_MODE)
-  error_code = boot_connect_to_server (client_credential, db);
-  if (error_code != NO_ERROR)
-    {
-      goto error;
-    }
-#else /* CS_MODE */
 #if defined(WINDOWS)
   css_windows_startup ();
 #endif /* WINDOWS */
-#endif /* !CS_MODE */
 
   /* Free the information about the database */
   cfg_free_directory (db);
   db = NULL;
 
-  error_code = boot_register_and_init_client (client_credential, false);
+  error_code = boot_register_and_init_client (client_credential);
   if (error_code != NO_ERROR)
     {
       goto error;
@@ -1661,159 +1243,6 @@ error:
 }
 
 
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-int
-boot_restart_client_sub (BOOT_CLIENT_CREDENTIAL * client_credential)
-{
-  int error_code;
-
-  assert (client_credential != NULL);
-
-  /*
-   * The process-wide client modules are shared with the main client and the other sub-clients,
-   * so a sub-client must not call boot_shutdown_client () or boot_client_all_finalize () here.
-   * Clean up only the previous sub-client of this thread, if any (including one left by a server failure).
-   */
-  if (boot_Is_sub_client)
-    {
-      (void) boot_shutdown_client_sub ();
-    }
-  else if (BOOT_IS_CLIENT_RESTARTED ())
-    {
-      /* the main client thread cannot be restarted as a sub-client */
-      assert (false);
-      return ER_FAILED;
-    }
-
-  er_clear ();
-
-  /* read only mode? */
-  if (prm_get_bool_value (PRM_ID_READ_ONLY_MODE) || BOOT_READ_ONLY_CLIENT_TYPE (client_credential->client_type))
-    {
-      db_disable_modification ();
-    }
-
-  error_code = net_client_sub_init ();
-  if (error_code != NO_ERROR)
-    {
-      return error_code;
-    }
-  boot_Is_sub_client = true;
-
-  error_code = boot_register_and_init_client (client_credential, true);
-  if (error_code != NO_ERROR)
-    {
-      goto error;
-    }
-
-  return NO_ERROR;
-
-error:
-  /* Protect against falsely returning NO_ERROR to caller */
-  if (error_code == NO_ERROR)
-    {
-      error_code = ER_GENERIC_ERROR;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 0);
-    }
-
-  (void) boot_shutdown_client_sub ();
-  return error_code;
-}
-
-/*
- * boot_is_sub_client () - whether the current thread holds a sub-client
- *
- * return : true if the current thread holds a sub-client started by boot_restart_client_sub ()
- */
-bool
-boot_is_sub_client (void)
-{
-  return boot_Is_sub_client;
-}
-
-/*
- * boot_shutdown_client_sub () - shutdown the sub-client of the current thread
- *
- * returns : NO_ERROR
- *
- * Note: This is the counterpart of boot_shutdown_client () for a sub-client.
- *       If the sub-client is registered to the server, the current transaction is
- *       either committed or aborted according to the commit_on_shutdown system parameter,
- *       and the client is unregistered from the server. Then the resources of the
- *       sub-client are released by boot_finalize_client_sub ().
- *       The process-wide client modules shared with the main client are not finalized.
- */
-int
-boot_shutdown_client_sub (void)
-{
-  if (BOOT_IS_CLIENT_RESTARTED ())
-    {
-      (void) boot_finish_client_transaction ();
-    }
-
-  /*
-   * Close the connection after unregistering the client, as boot_shutdown_client () does.
-   * The connection is closed even if the client is not registered (e.g., boot_restart_client_sub () failed
-   * before the registration). It does nothing if the connection is already closed by boot_server_die_or_changed ().
-   */
-  net_client_sub_final (false);
-
-  boot_finalize_client_sub ();
-
-  return NO_ERROR;
-}
-
-/*
- * boot_finalize_client_sub () - release the resources of the sub-client of the current thread
- *
- * return : nothing
- *
- * Note: Only the client-side resources of the current thread are released. The connection must be closed
- *       before calling this function. Use boot_shutdown_client_sub () to finish the transaction, to unregister
- *       the client from the server and to close the connection.
- */
-static void
-boot_finalize_client_sub (void)
-{
-  tran_free_savepoint_list ();
-  stream_from_final ();
-
-  tr_final ();
-  au_final ();
-  sm_final ();
-  /* must run before ws_final (); query handlers of this thread refer to the workspace */
-  method_callback_final ();
-  /* after the query handlers (they end their own results) and before ws_final () (the values of the results) */
-  db_final_client_query_result ();
-  ws_final (true);
-  /* after ws_final (); the domains of this thread refer to the MOPs of its workspace */
-  tp_free_sub_client_domains ();
-
-  boot_client (NULL_TRAN_INDEX, TRAN_LOCK_INFINITE_WAIT, TRAN_DEFAULT_ISOLATION_LEVEL ());
-  /* boot_Is_client_all_final is for the process-wide modules, so it is not touched by a sub-client */
-  boot_Is_sub_client = false;
-
-  /* session parameter values of this sub-client (see sysprm_set_sub_client_session_parameters ()) */
-  sysprm_free_sub_client_session_parameters ();
-
-  if (boot_Server_credential.db_full_name)
-    {
-      db_private_free_and_init (NULL, boot_Server_credential.db_full_name);
-    }
-  if (boot_Server_credential.host_name)
-    {
-      db_private_free_and_init (NULL, boot_Server_credential.host_name);
-    }
-  if (boot_Server_credential.lob_path)
-    {
-      db_private_free_and_init (NULL, boot_Server_credential.lob_path);
-    }
-  if (boot_Server_credential.db_lang)
-    {
-      db_private_free_and_init (NULL, boot_Server_credential.db_lang);
-    }
-}
-#endif // #if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 
 #if defined (SERVER_MODE)
 /*
@@ -1917,8 +1346,7 @@ boot_shutdown_client (bool is_er_final)
  *
  * returns : true if the client is unregistered, false if the server died in the meantime
  *
- * Note: Shared by boot_shutdown_client_internal () (main client) and boot_shutdown_client_sub () (sub-client).
- *       The caller must check BOOT_IS_CLIENT_RESTARTED (). The connection is closed by the caller.
+ * Note: The caller must check BOOT_IS_CLIENT_RESTARTED (). The connection is closed by the caller.
  */
 static bool
 boot_finish_client_transaction (void)
@@ -1976,13 +1404,9 @@ boot_shutdown_client_internal (bool is_er_final, bool finalize_modules)
     {
       if (boot_finish_client_transaction ())
 	{
-#if defined(CS_MODE)
-	  (void) net_client_final (false);
-#else /* CS_MODE */
 #if defined(WINDOWS)
 	  css_windows_shutdown ();
 #endif /* WINDOWS */
-#endif /* !CS_MODE */
 	}
 
 #if defined (SERVER_MODE)
@@ -2025,28 +1449,6 @@ boot_shutdown_client_at_exit (void)
 	  er_init (NULL, ER_NEVER_EXIT);
 	}
 
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-      if (boot_Is_sub_client)
-	{
-	  /*
-	   * exit () is called on a sub-client thread. Shut down only this sub-client; the main client and
-	   * the shared client modules are still used by the other threads and are left to the process exit.
-	   */
-	  (void) boot_shutdown_client_sub ();
-	  return;
-	}
-
-      if (db_close_sub_client_registration () > 0)
-	{
-	  /*
-	   * The sub-clients are still alive. Finish and unregister the main client, but do not finalize
-	   * the client modules shared with them (they would use freed memory). The process exit releases them.
-	   * The server aborts the transactions of the sub-clients when their connections are closed by the exit.
-	   */
-	  (void) boot_shutdown_client_internal (true, false);
-	  return;
-	}
-#endif
 
       (void) boot_shutdown_client (true);
     }
@@ -2091,24 +1493,7 @@ boot_server_die_or_changed (void)
     {
       (void) tran_abort_only_client (true);
       boot_client (NULL_TRAN_INDEX, TM_TRAN_WAIT_MSECS (), TM_TRAN_ISOLATION ());
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-      if (boot_Is_sub_client)
-	{
-	  /*
-	   * Close only the connection of this sub-client. The process-wide modules are still used by
-	   * the main client and the other sub-clients, so boot_Is_client_all_final must not be changed.
-	   * The remaining resources of this sub-client are released by boot_shutdown_client_sub ().
-	   */
-	  net_client_sub_final (true);
-	}
-      else
-#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
-	{
-	  boot_Is_client_all_final = false;
-#if defined(CS_MODE)
-	  net_client_final (true);
-#endif /* CS_MODE */
-	}
+      boot_Is_client_all_final = false;
       if (prm_get_bool_value (PRM_ID_TEST_MODE))
 	{
 	  er_print_callstack (ARG_FILE_LINE, "boot_server_die_or_changed() terminated\n");
@@ -2173,7 +1558,7 @@ boot_client_all_finalize (int final_level)
 	  au_final ();
 	  sm_final ();
 	  method_callback_final ();
-	  ws_final (false);
+	  ws_final ();
 	  es_final ();
 #if defined(SA_MODE)
 	  /* the key pair table's string targets are cached domains */
@@ -2215,215 +1600,7 @@ boot_client_all_finalize (int final_level)
   signal (SIGINT, sigint_handler);
 }
 
-#if defined(CS_MODE)
-/*
- * boot_client_initialize_css () - Attempts to connect to hosts
- *                                          in list
- *
- * returns : NO_ERROR if all OK, ER_ status otherwise
- *
- *   db(in) : host information
- *   connect_order(in): whether to randomly or sequentially traverse host list
- *   opt_cap(in): optional capability
- *   discriminative(in): deprecated
- *
- * Note: This function will try an initialize the communications with the hosts
- *       in hostlist until success or the end of list is reached.
- */
-static int
-boot_client_initialize_css (DB_INFO * db, int client_type, bool check_capabilities, int opt_cap, bool discriminative,
-			    int connect_order, bool is_preferred_host)
-{
-  int error = ER_NET_NO_SERVER_HOST;
-  int hn, n;
-  char *hostlist[MAX_NUM_DB_HOSTS];
-  char strbuf[(CUB_MAXHOSTNAMELEN + 1) * MAX_NUM_DB_HOSTS];
-  bool cap_error = false, boot_host_connected_exist = false;
-  int max_num_delayed_hosts_lookup;
 
-  assert (db != NULL);
-  assert (db->num_hosts > 0);
-
-  if (db->hosts == NULL)
-    {
-      db->hosts = cfg_get_hosts (NULL, &db->num_hosts, false);
-      if (db->hosts == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  return ER_GENERIC_ERROR;
-	}
-    }
-
-  max_num_delayed_hosts_lookup = db_get_max_num_delayed_hosts_lookup ();
-  if (is_preferred_host == false && max_num_delayed_hosts_lookup == 0 && (opt_cap & BOOT_CHECK_HA_DELAY_CAP))
-    {
-      /* if max_num_delayed_hosts_lookup is zero, move on to 2nd try */
-      return ER_NET_SERVER_HAND_SHAKE;
-    }
-
-  memset (hostlist, 0, sizeof (hostlist));
-  hn = 0;
-  /* try the connected host first */
-  if (boot_Host_connected[0] != '\0')
-    {
-      boot_host_connected_exist = true;
-      hostlist[hn++] = boot_Host_connected;
-    }
-  for (n = 0; hn < MAX_NUM_DB_HOSTS && n < db->num_hosts; n++)
-    {
-      hostlist[hn++] = db->hosts[n];
-    }
-
-  if (connect_order == DB_CONNECT_ORDER_RANDOM)
-    {
-      if (boot_Host_connected[0] != '\0')
-	{
-	  /* leave boot_Host_connected at the front and shuffle the others */
-	  util_shuffle_string_array (hostlist + 1, hn - 1);
-	}
-      else
-	{
-	  util_shuffle_string_array (hostlist, hn);
-	}
-    }
-
-  db_clear_delayed_hosts_count ();
-
-  for (n = 0; n < hn; n++)
-    {
-      if (css_check_server_alive_fn != NULL)
-	{
-	  if (css_check_server_alive_fn (db->name, hostlist[n]) == false)
-	    {
-	      er_log_debug (ARG_FILE_LINE, "skip '%s@%s'\n", db->name, hostlist[n]);
-	      db_set_host_status (hostlist[n], DB_HS_UNUSABLE_DATABASES);
-	      continue;
-	    }
-	}
-
-      er_log_debug (ARG_FILE_LINE, "trying to connect '%s@%s'\n", db->name, hostlist[n]);
-      error = net_client_init (db->name, hostlist[n], client_type);
-      if (error != NO_ERROR)
-	{
-	  if (error == ERR_CSS_TCP_CONNECT_TIMEDOUT)
-	    {
-	      db_set_host_status (hostlist[n], DB_HS_CONN_TIMEOUT | DB_HS_CONN_FAILURE);
-	    }
-	  else
-	    {
-	      db_set_host_status (hostlist[n], DB_HS_CONN_FAILURE);
-	    }
-	}
-      else
-	{
-	  /* save the hostname for the use of calling functions */
-	  if (boot_Host_connected != hostlist[n])
-	    {
-	      strncpy_bufsize (boot_Host_connected, hostlist[n]);
-	    }
-	  db_set_connected_host_status (hostlist[n]);
-
-	  er_log_debug (ARG_FILE_LINE, "ping server with handshake\n");
-	  /* ping to validate availability and to check compatibility */
-	  er_clear ();
-	  error = net_client_ping_server_with_handshake (client_type, check_capabilities, opt_cap);
-	  if (error != NO_ERROR)
-	    {
-	      net_client_final (false);
-	    }
-	}
-
-      /* connect error to the db at the host */
-      switch (error)
-	{
-	case NO_ERROR:
-	  return NO_ERROR;
-
-	case ER_NET_SERVER_HAND_SHAKE:
-	case ER_NET_HS_UNKNOWN_SERVER_REL:
-	  cap_error = true;
-	  [[fallthrough]];
-	case ER_NET_DIFFERENT_RELEASE:
-	case ER_NET_NO_SERVER_HOST:
-	case ER_NET_CANT_CONNECT_SERVER:
-	case ER_NET_NO_MASTER:
-	case ERR_CSS_TCP_CANNOT_CONNECT_TO_MASTER:
-	case ERR_CSS_TCP_CONNECT_TIMEDOUT:
-	case ERR_CSS_ERROR_FROM_SERVER:
-	case ER_CSS_CLIENTS_EXCEEDED:
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_BO_CONNECT_FAILED, 2, db->name, hostlist[n]);
-	  /* try to connect to next host */
-	  er_log_debug (ARG_FILE_LINE, "error %d. try to connect to next host\n", error);
-	  break;
-	default:
-	  /* ?? */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CONNECT_FAILED, 2, db->name, hostlist[n]);
-	}
-
-      if (error == ER_NET_SERVER_HAND_SHAKE && is_preferred_host == false && (opt_cap & BOOT_CHECK_HA_DELAY_CAP)
-	  && max_num_delayed_hosts_lookup > 0)
-	{
-	  /* do not count delayed boot_Host_connected */
-	  if (boot_host_connected_exist == true && n == 0)
-	    {
-	      db_clear_delayed_hosts_count ();
-	    }
-
-	  if (db_get_delayed_hosts_count () >= max_num_delayed_hosts_lookup)
-	    {
-	      hn = n + 1;
-	      break;
-	    }
-	}
-    }				/* for (tn) */
-
-  /* failed to connect all hosts; write an error message */
-  strbuf[0] = '\0';
-  for (n = 0; n < hn - 1 && n < (MAX_NUM_DB_HOSTS - 1); n++)
-    {
-      strncat (strbuf, hostlist[n], CUB_MAXHOSTNAMELEN);
-      strcat (strbuf, ":");
-    }
-  strncat (strbuf, hostlist[n], CUB_MAXHOSTNAMELEN);
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CONNECT_FAILED, 2, db->name, strbuf);
-
-  if (check_capabilities == true && cap_error == true)
-    {
-      /*
-       * There'a a live host which has cause handshake error,
-       * so adjust the return value
-       */
-      error = ER_NET_SERVER_HAND_SHAKE;
-    }
-
-  return (error);
-}
-#endif /* CS_MODE */
-
-#if defined(CS_MODE)
-char *
-boot_get_host_connected (void)
-{
-  return boot_Host_connected;
-}
-
-#if defined (ENABLE_UNUSED_FUNCTION)
-HA_SERVER_STATE
-boot_get_ha_server_state (void)
-{
-  return boot_Server_credential.ha_server_state;
-}
-#endif /* ENABLE_UNUSED_FUNCTION */
-
-/*
- * boot_get_lob_path - return the lob path which is received from the server
- */
-const char *
-boot_get_lob_path (void)
-{
-  return boot_Server_credential.lob_path;
-}
-#endif /* CS_MODE */
 
 /*
  * boot_clear_host_connected () -
@@ -2431,9 +1608,6 @@ boot_get_lob_path (void)
 void
 boot_clear_host_connected (void)
 {
-#if defined(CS_MODE)
-  boot_Host_connected[0] = '\0';
-#endif
 }
 
 char *
@@ -2478,54 +1652,6 @@ boot_get_ip (void)
   return boot_Ip_address;
 }
 
-#if defined(CS_MODE)
-/*
- * boot_check_locales () - checks that client locales are compatible with
- *                         server locales
- *
- *  return : error code
- *
- */
-static int
-boot_check_locales (BOOT_CLIENT_CREDENTIAL * client_credential)
-{
-  int error_code = NO_ERROR;
-  LANG_COLL_COMPAT *server_collations = NULL;
-  LANG_LOCALE_COMPAT *server_locales = NULL;
-  int server_coll_cnt, server_locales_cnt;
-  char cli_text[PATH_MAX];
-  char srv_text[DB_MAX_IDENTIFIER_LENGTH + 10];
-
-  error_code = boot_get_server_locales (&server_collations, &server_locales, &server_coll_cnt, &server_locales_cnt);
-  if (error_code != NO_ERROR)
-    {
-      goto exit;
-    }
-
-  (void) basename_r (client_credential->get_program_name (), cli_text, sizeof (cli_text));
-  snprintf (srv_text, sizeof (srv_text) - 1, "server '%s'", client_credential->get_db_name ());
-
-  error_code = lang_check_coll_compat (server_collations, server_coll_cnt, cli_text, srv_text);
-  if (error_code != NO_ERROR)
-    {
-      goto exit;
-    }
-
-  error_code = lang_check_locale_compat (server_locales, server_locales_cnt, cli_text, srv_text);
-
-exit:
-  if (server_collations != NULL)
-    {
-      free_and_init (server_collations);
-    }
-  if (server_locales != NULL)
-    {
-      free_and_init (server_locales);
-    }
-
-  return error_code;
-}
-#endif /* CS_MODE */
 
 /*
  * boot_get_server_session_key () -
@@ -2546,39 +1672,6 @@ boot_set_server_session_key (const char *key)
 }
 
 
-#if defined(CS_MODE)
-/*
- * boot_check_timezone_checksum () - checks that client timezone library is
- *	                             compatible with server timezone library
- *
- *  return : error code
- *
- */
-static int
-boot_check_timezone_checksum (BOOT_CLIENT_CREDENTIAL * client_credential)
-{
-  int error_code = NO_ERROR;
-  char timezone_checksum[TZ_CHECKSUM_SIZE + 1];
-  const TZ_DATA *tzd;
-  char cli_text[PATH_MAX];
-  char srv_text[DB_MAX_IDENTIFIER_LENGTH + 10];
-
-  error_code = boot_get_server_timezone_checksum (timezone_checksum);
-  if (error_code != NO_ERROR)
-    {
-      goto exit;
-    }
-
-  (void) basename_r (client_credential->get_program_name (), cli_text, sizeof (cli_text));
-  snprintf (srv_text, sizeof (srv_text) - 1, "server '%s'", client_credential->get_db_name ());
-
-  tzd = tz_get_data ();
-  assert (tzd != NULL);
-  error_code = check_timezone_compat (tzd->checksum, timezone_checksum, cli_text, srv_text);
-exit:
-  return error_code;
-}
-#endif /* CS_MODE */
 
 /*
  * boot_client_find_and_cache_class_oids () - Cache class OID's on client for

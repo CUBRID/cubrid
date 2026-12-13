@@ -39,13 +39,11 @@
 #include <io.h>
 #endif /* WINDOWS */
 
-#if !defined(CS_MODE)
 #include "heap_file.h"
 #include "btree.h"
 #include "system_parameter.h"
 #include "boot_sr.h"
 #include "file_io.h"
-#endif /* !CS_MODE */
 
 #include "error_manager.h"
 #include "error_code.h"
@@ -69,7 +67,6 @@
   } while (0)
 #define restore_signals(old_mask) sigprocmask(SIG_SETMASK, &(old_mask), NULL)
 
-#if !defined(CS_MODE)
 TDE_CIPHER tde_Cipher;		/* global var for TDE Module */
 
 static OID tde_Keyinfo_oid = OID_INITIALIZER;	/* Location of keys */
@@ -1504,7 +1501,6 @@ exit:
   return err;
 }
 
-#endif /* !CS_MODE */
 
 /*
  * tde_create_mk () - Create a master key

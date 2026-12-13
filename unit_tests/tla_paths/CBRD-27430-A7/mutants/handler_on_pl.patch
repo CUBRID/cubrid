@@ -4,7 +4,7 @@ diff --git a/src/object/client_session_context.cpp b/src/object/client_session_c
 @@ -323,7 +323,7 @@
        sm_final ();
        /* before the query results (a query handle ends its own) and ws_final (its host variables and the runtime
-        * arguments are workspace values), as boot_finalize_client_sub does */
+        * arguments are workspace values) */
 -      method_callback_session_final ();
 +      /* mutant handler_on_pl: the handler goes with the pl session */
        method_runtime_args_session_final ();

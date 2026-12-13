@@ -388,7 +388,9 @@ extern "C"
   extern FILE *csql_popen (const char *cmd, FILE * fd);
   extern void csql_pclose (FILE * pf, FILE * fd);
   extern void csql_display_csql_err (int line_no, int col_no);
+#if !defined (CSQL_THIN)
   extern void csql_display_session_err (DB_SESSION * session, int line_no);
+#endif
   extern int csql_append_more_line (int indent, const char *line);
   extern void csql_display_more_lines (const char *title);
   extern void csql_free_more_lines (void);
@@ -422,10 +424,12 @@ extern "C"
   extern const char *csql_errmsg (int code);
 
   extern void csql_help_menu (void);
+#if !defined (CSQL_THIN)
   extern void csql_help_schema (const char *class_name);
   extern void csql_help_trigger (const char *class_name);
   extern void csql_help_info (const char *command, int aucommit_flag);
   extern void csql_killtran (const char *argument);
+#endif
 
   extern char *csql_db_value_as_string (DB_VALUE * value, int *length, const CSQL_ARGUMENT * csql_arg);
 

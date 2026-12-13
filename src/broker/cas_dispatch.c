@@ -63,10 +63,8 @@
 #include "network_interface_cl.h"
 #include "query_replace.h"
 #include "fault_injection.h"
-#if defined (SERVER_MODE)
 #include "adoption.hpp"
 #include "transaction_cl.h"
-#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -128,11 +126,7 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_stream_read_open,		/* CAS_FC_STREAM_READ_OPEN */
   fn_stream_read,		/* CAS_FC_STREAM_READ */
   fn_stream_release,		/* CAS_FC_STREAM_RELEASE */
-#if defined(SERVER_MODE)
   fn_csql_request		/* CAS_FC_CSQL_REQUEST */
-#else
-  fn_not_supported		/* CAS_FC_CSQL_REQUEST */
-#endif
 };
 
 static const char *server_func_name[] = {
@@ -548,9 +542,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
     }
   else
     {
-#if defined (SERVER_MODE)
       const bool out_of_tran = (as_info->con_status == CON_STATUS_OUT_TRAN);
-#endif
 
       unset_hang_check_time ();
       if (as_info->cur_keep_con == KEEP_CON_AUTO)
@@ -574,14 +566,12 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 
 	  fn_ret = FN_CLOSE_CONN;
 
-#if defined (SERVER_MODE)
 	  /* a yield that a broker reset asked for is the CAS's RESET in the log, any other its CHANGE CLIENT */
 	  if (as_info->con_status == CON_STATUS_CLOSE_AND_CONNECT && cubconn::adoption::registry_auto_is_reset ())
 	    {
 	      as_info->reset_flag = TRUE;
 	      as_info->con_status = CON_STATUS_OUT_TRAN;
 	    }
-#endif
 	  if (as_info->reset_flag)
 	    {
 	      cas_log_msg = "RESET";
@@ -621,7 +611,6 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 	  cas_log_write_and_end (0, true, cas_log_msg);
 	  return fn_ret;
 	}
-#if defined (SERVER_MODE)
       /* what broker_changer changed since the last request.  A CAS waiting outside a transaction opened its
        * logs again within a second of the change; a session does when its next transaction starts.  Inside
        * a transaction both wait for its end. */
@@ -637,7 +626,6 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 	      cas_slow_log_reset (broker_name);
 	    }
 	}
-#endif
     }
 
 #if !defined(WINDOWS)
@@ -777,10 +765,8 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
     {
       strcpy (as_info->log_msg, server_func_name[func_code - 1]);
       server_fn = server_fn_table[func_code - 1];
-#if defined (SERVER_MODE)
       cubconn::adoption::registry_histogram_begin (func_code, server_func_name[func_code - 1],
 						   *client_msg_header.msg_body_size_ptr + MSG_HEADER_SIZE);
-#endif
     }
   if (!func_code_unknown && !ux_stream_admits_request (func_code))
     {
@@ -821,10 +807,8 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 
   net_buf->client_version = req_info->client_version;
   set_hang_check_time ();
-#if defined (SERVER_MODE)
   cubconn::adoption::registry_request_begin ();
   cubconn::adoption::registry_publish_request (as_info->log_msg);
-#endif
   UNIT_TEST_STEP ("cancel.req.begun");
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
   set_hang_check_time ();
@@ -960,10 +944,8 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
     }
 
   UNIT_TEST_STEP ("cancel.req.done");
-#if defined (SERVER_MODE)
   cubconn::adoption::registry_request_end (tm_Tran_index, ux_stream_is_open ());
   cubconn::adoption::registry_histogram_processed ();
-#endif
 
   if (net_buf->err_code)
     {
@@ -1031,10 +1013,8 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 
 
 exit_on_end:
-#if defined (SERVER_MODE)
   cubconn::adoption::registry_request_end (tm_Tran_index, ux_stream_is_open ());
   cubconn::adoption::registry_histogram_end ();
-#endif
 
   if (cas_shard_flag == ON && as_info->con_status != CON_STATUS_IN_TRAN && as_info->uts_status == UTS_STATUS_BUSY)
     {

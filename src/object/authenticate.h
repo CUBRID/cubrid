@@ -136,9 +136,6 @@ class print_output;
     } \
   while (0)
 
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-extern void au_ctx_destructor (void);
-#endif
 
 extern int au_login (const char *name, const char *password, bool ignore_dba_privilege);
 extern int au_prove_password (const char *user_name, const char *des, const char *sha1, const char *sha2);

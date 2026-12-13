@@ -809,8 +809,7 @@ int g_open_buffer_control_flags = 0;
  * -- a stored procedure or a method running DEALLOCATE PREPARE or PREPARE on the same name --
  * would otherwise free the tree under the execution. The list has the scope of the server
  * session id it is matched by (db_Session_id, CUB_THREAD_LOCAL): one per process, or one per
- * sub-client thread of a multi-connection client, so it takes no lock and a sub-client sees
- * only its own entries.
+ * fold session, so it takes no lock and a session sees only its own entries.
  */
 #if defined (SERVER_MODE)
 #define db_Kept_trees (csc_db ()->kept_trees)

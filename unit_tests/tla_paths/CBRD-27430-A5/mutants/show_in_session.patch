@@ -1,8 +1,8 @@
 diff --git a/src/transaction/boot_cl.c b/src/transaction/boot_cl.c
-index 972b1ebde7..e2fd6c721e 100644
+index b4e53800..1554b577 100644
 --- a/src/transaction/boot_cl.c
 +++ b/src/transaction/boot_cl.c
-@@ -1261,7 +1261,8 @@ boot_initialize_client_modules (void)
+@@ -939,7 +939,8 @@ boot_initialize_client_modules (void)
    csc_activate (boot_Shared_client_context);
    unsigned int save_on_server = db_on_server;
    db_on_server = 0;
@@ -12,11 +12,11 @@ index 972b1ebde7..e2fd6c721e 100644
    db_on_server = save_on_server;
    csc_deactivate ();
  
-@@ -1512,7 +1513,6 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool
+@@ -1102,7 +1103,6 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential)
        return error_code;
      }
  
--  if (BOOT_INIT_SHARED_MODULES (is_sub_client))
+-  if (BOOT_INIT_SHARED_MODULES)
      {
        error_code = showstmt_metadata_init ();
        if (error_code != NO_ERROR)

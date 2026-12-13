@@ -24,7 +24,6 @@
 #include "pl_struct_compile.hpp"
 #include "method_query_util.hpp"
 #include "method_struct_oid_info.hpp"
-#include "method_schema_info.hpp"
 
 #include "parser.h"
 #include "db_session.h"
@@ -219,11 +218,7 @@ namespace cubmethod
 	break;
       }
 
-#if defined (CS_MODE)
-    xs_queue_send ();
-#else
     /* do nothing for SA_MODE */
-#endif
 
     return error;
   }
@@ -1476,7 +1471,7 @@ method_callback_session_final (void)
     }
 }
 
-/* boot_client_all_finalize () / boot_finalize_client_sub (): the bracket's session, if any */
+/* boot_client_all_finalize (): the bracket's session, if any */
 void
 method_callback_final (void)
 {
@@ -1486,7 +1481,7 @@ method_callback_final (void)
     }
 }
 #else
-/* called from boot_client_all_finalize() and boot_finalize_client_sub () before ws_final() */
+/* called from boot_client_all_finalize () before ws_final () */
 void
 method_callback_final (void)
 {

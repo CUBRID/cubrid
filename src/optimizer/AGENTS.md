@@ -1,6 +1,6 @@
 # src/optimizer/ — Cost-Based Query Planning
 
-Builds client-side only (`CS_MODE`/`SA_MODE`; `optimizer.h` has `#error Does not belong to server module`), **except** `histogram/`. See "Build-Mode Boundaries" in [src/AGENTS.md](../AGENTS.md#build-mode-boundaries).
+The client half: builds in `SA_MODE` and, folded, in `SERVER_MODE`. See "Build-Mode Boundaries" in [src/AGENTS.md](../AGENTS.md#build-mode-boundaries).
 
 ## Key Files
 
@@ -16,8 +16,8 @@ Builds client-side only (`CS_MODE`/`SA_MODE`; `optimizer.h` has `#error Does not
 
 | Dir | Purpose | Builds in |
 |-----|---------|-----------|
-| `rewriter/` | Query rewrites before planning | `CS_MODE`, `SA_MODE` |
-| `histogram/` | Column histograms: build, read, sample | `histogram_builder.cpp`, `histogram_reader.cpp`: all three modes. `histogram_sampler_sr.cpp`: `SERVER_MODE`, `SA_MODE`. `*_cl.cpp`: `CS_MODE`, `SA_MODE` |
+| `rewriter/` | Query rewrites before planning | `SERVER_MODE`, `SA_MODE` |
+| `histogram/` | Column histograms: build, read, sample | `histogram_builder.cpp`, `histogram_reader.cpp`: all three modes. `histogram_sampler_sr.cpp`: `SERVER_MODE`, `SA_MODE`. `*_cl.cpp`: `SERVER_MODE`, `SA_MODE` |
 
 Code in `histogram/` that `libcubrid` links must not use optimizer or parser headers (`optimizer.h` raises `#error` in `SERVER_MODE`). Check the owning `CMakeLists.txt` lists before you add an include.
 

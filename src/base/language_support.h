@@ -339,7 +339,9 @@ extern "C"
 						 int *str1_match_size, bool ignore_trailing_space);
   extern int lang_get_charset_env_string (char *buf, int buf_size, const char *lang_name, const INTL_CODESET charset);
   extern int lang_charset_name_to_id (const char *name, INTL_CODESET * codeset);
+#if defined (SERVER_MODE) || defined (SA_MODE)
   extern int lang_db_put_charset (void);
+#endif
   extern INTL_CODESET lang_get_client_charset (void);
   extern int lang_get_client_collation (void);
   extern void lang_set_parser_use_client_charset (bool use);

@@ -76,7 +76,6 @@ namespace
     return error_code;
   }
 
-#if !defined (CS_MODE)
   /* the core checked the version; the factory checks the fields that version has */
   int
   echo_check_config (const char *config, int config_len, int size)
@@ -203,7 +202,6 @@ namespace
     return new echo_source (length, (int) echo_get_be (config + 12, 4));
   }
 
-#endif /* !CS_MODE */
 
   /* a negative version stands for a privilege the user lacks */
   int
@@ -218,7 +216,6 @@ namespace
 }
 
 /* the server half needs the registry (stream_session.cpp), the client half stream_client.c */
-#if !defined (CS_MODE)
 int
 stream_debug_echo_register_server (void)
 {
@@ -229,7 +226,6 @@ stream_debug_echo_register_server (void)
   return error_code != NO_ERROR ? error_code : stream_kind_register (STREAM_KIND_DEBUG_ECHO_DOWNLOAD, download);
 }
 
-#endif /* !CS_MODE */
 
 int
 stream_debug_echo_register_client (void)
@@ -256,7 +252,7 @@ namespace
   } echo_registrar_instance;
 #endif /* SERVER_MODE */
 
-#if defined (CS_MODE) || defined (SERVER_MODE)
+#if defined (SERVER_MODE)
   struct echo_client_registrar
   {
     echo_client_registrar ()
@@ -267,7 +263,7 @@ namespace
 	}
     }
   } echo_client_registrar_instance;
-#endif /* CS_MODE || SERVER_MODE */
+#endif /* SERVER_MODE */
 
 #if defined (SA_MODE)
   /* SA is the server and its client in one binary */

@@ -55,9 +55,6 @@
 #include "pl_struct_compile.hpp"
 #include "pl_signature.hpp"
 #include "memory_monitor_common.hpp"
-#if defined (CS_MODE)
-#include "network_cl.h"
-#endif
 
 // forward declarations
 #if defined (SA_MODE)
@@ -155,12 +152,6 @@ extern int log_checkpoint (void);
 extern void log_dump_stat (FILE * outfp);
 extern int log_set_suppress_repl_on_transaction (int set);
 
-#if defined (CS_MODE)
-extern LOB_LOCATOR_STATE log_find_lob_locator (const char *locator, char *real_locator);
-extern int log_add_lob_locator (const char *locator, LOB_LOCATOR_STATE state);
-extern int log_change_state_of_locator (const char *locator, const char *real_locator, LOB_LOCATOR_STATE state);
-extern int log_drop_lob_locator (const char *locator);
-#endif // CS_MODE
 
 extern TRAN_STATE tran_server_commit (bool retain_lock);
 extern TRAN_STATE tran_server_abort (void);

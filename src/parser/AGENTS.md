@@ -1,6 +1,6 @@
 # src/parser/ — SQL Parsing & Analysis
 
-Builds client-side only (`CS_MODE`/`SA_MODE`). `parse_tree.h`, `parser.h`, and `xasl_generation.h` raise `#error` in `SERVER_MODE`, so there is no `THREAD_ENTRY` and no server-only API here.
+The client half: builds in `SA_MODE` and, folded, in `SERVER_MODE`, where it runs on a fold session's thread.
 
 ## Key Files
 

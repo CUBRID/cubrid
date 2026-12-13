@@ -7,12 +7,9 @@ Before you add a recovery index (`LOG_RCVINDEX`, `RV_fun[]`), read [Adding a Rec
 
 ## Build Modes
 
-Most files build only in `SERVER_MODE`/`SA_MODE`. A client subset also builds into `cubridcs` (`TRANSACTION_SOURCES` in
-`cs/CMakeLists.txt`): `boot_cl.c`, `client_credentials.cpp`, `flashback_cl.c`, `locator.c`, `locator_cl.c`,
-`lock_table.c`, `log_comm.c`, `log_compress.c`, `log_lsa.cpp`, `log_writer.c`, `transaction_cl.c`, and on UNIX
-`log_applier.c` and `log_applier_sql_log.c`. Of these, `flashback_cl.c`, `log_applier.c`, and `log_applier_sql_log.c`
-build only in `cubridcs`, and `boot_cl.c`, `locator_cl.c`, and `transaction_cl.c` also build in `cubridsa` but not in
-`cubrid`. Code in these files outside `SERVER_MODE`/`SA_MODE` guards must build in `CS_MODE`.
+Files build in `SERVER_MODE`/`SA_MODE`. The client-half ones (`boot_cl.c`, `locator_cl.c`, `transaction_cl.c`, ...)
+run on a fold session's thread in `SERVER_MODE`; `flashback_cl.c`, `log_applier.c`, and `log_applier_sql_log.c`
+(the HA applier, a thread group of the server) build only in `SERVER_MODE`.
 
 ## Where to Look
 

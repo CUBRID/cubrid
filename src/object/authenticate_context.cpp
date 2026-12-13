@@ -296,19 +296,6 @@ authenticate_context::login (const char *name, const char *password, bool ignore
        * member may switch without one), and keep its forms only once it holds. */
       bool needs_password = !ignore_passwords && (!au_is_dba_group_member (current_user) || ignore_dba_privilege);
 
-#if defined (CS_MODE)
-      if (needs_password && name != NULL && name[0] != '\0')
-	{
-	  char des[AU_MAX_PASSWORD_BUF + 4], sha1[AU_MAX_PASSWORD_BUF + 4], sha2[AU_MAX_PASSWORD_BUF + 4];
-
-	  encode_password (password, des, sha1, sha2);
-	  error = au_prove_password (name, des, sha1, sha2);
-	  if (error != NO_ERROR)
-	    {
-	      return error;
-	    }
-	}
-#endif /* CS_MODE */
 
       AU_SAVE_AND_DISABLE (save);
       error = perform_login (name, password, ignore_dba_privilege);

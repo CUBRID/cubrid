@@ -922,9 +922,9 @@ loaddb_load (load_args & args, bool & failed)
 
 #if defined (SA_MODE)
       ldr_sa_load (&args, &status, &interrupted);
-#else // !SA_MODE = CS_MODE
+#else /* !SA_MODE */
       ldr_server_load (&args, &status, &interrupted);
-#endif // !SA_MODE = CS_MODE
+#endif /* SA_MODE */
 
       if (interrupted || status != 0)
 	{

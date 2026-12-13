@@ -404,7 +404,7 @@ extern "C"
   extern int tp_init (void);
   extern void tp_apply_sys_charset (void);
   extern void tp_final (void);
-#if defined (SERVER_MODE) || (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
   extern void tp_free_sub_client_domains (void);
 #endif
   extern TP_DOMAIN *tp_domain_resolve (DB_TYPE domain_type, DB_OBJECT * class_obj, int precision, int scale,

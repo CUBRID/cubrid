@@ -10844,9 +10844,6 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
 		       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
       value->need_clear = (decompressed_string != copy_buf) ? true : false;
 
-#if defined(CS_MODE)
-      db_set_compressed_string (value, NULL, DB_NOT_YET_COMPRESSED, false);
-#else
       compressed_string = (char *) db_private_alloc (NULL, compressed_size + 1);
       if (compressed_string == NULL)
 	{
@@ -10857,7 +10854,6 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
       memcpy (compressed_string, buf->ptr, compressed_size);
       compressed_string[compressed_size] = '\0';
       db_set_compressed_string (value, compressed_string, compressed_size, true);
-#endif
     }
   else
     {
@@ -12162,9 +12158,6 @@ mr_readval_char_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, in
       value->data.ch.medium.length = precision;
       value->need_clear = (decompressed_string != copy_buf) ? true : false;
 
-#if defined(CS_MODE)
-      db_set_compressed_string (value, NULL, DB_NOT_YET_COMPRESSED, false);
-#else
       compressed_string = (char *) db_private_alloc (NULL, compressed_size + 1);
       if (compressed_string == NULL)
 	{
@@ -12175,7 +12168,6 @@ mr_readval_char_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, in
       memcpy (compressed_string, buf->ptr, compressed_size);
       compressed_string[compressed_size] = '\0';
       db_set_compressed_string (value, compressed_string, compressed_size, true);
-#endif
     }
   else
     {

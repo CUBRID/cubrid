@@ -65,7 +65,7 @@ enum
  * Area_list - Global list of areas
  */
 static AREA *area_List = NULL;
-#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
 pthread_mutex_t area_List_lock = PTHREAD_MUTEX_INITIALIZER;
 #else
 #define pthread_mutex_init(a, b)

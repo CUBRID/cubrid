@@ -69,11 +69,7 @@
 #include "system_parameter.h"
 #include "schema_manager.h"
 #include "object_representation.h"
-#if defined(SERVER_MODE)
 #include "connection_defs.h"	/* DB_HS_* (the only surface used here); connection_cl.h is CS-only */
-#else
-#include "connection_cl.h"
-#endif
 #include "db_set_function.h"
 #include "dbi.h"
 #include "parse_tree.h"
@@ -454,11 +450,9 @@ ux_check_connection (void)
       if (db_ping_server (0, NULL) < 0)
 	{
 	  cas_log_write_and_end (0, true, "SERVER DOWN");
-#if defined (SERVER_MODE)
 	  /* a folded session is its connection (D12): never boot a second client inside the server, the driver
 	   * reconnects through a new handoff */
 	  return -1;
-#endif
 	  if (as_info->cur_statement_pooling)
 	    {
 	      return -1;
@@ -663,7 +657,6 @@ connect_error:
   return ERROR_INFO_SET_WITH_MSG (err_code, DBMS_ERROR_INDICATOR, p);
 }
 
-#if defined (SERVER_MODE)
 /* the adopted session boots through db_restart_ex directly (driver_session,
  * B1-D11: client-type synthesis is B3 scope) and skips ux_database_connect,
  * so the connected-identity bookkeeping it performs must be replayed here —
@@ -691,7 +684,6 @@ ux_adopted_identity_record (const char *db_name, const char *db_user, const char
   strncpy (database_user, db_user, sizeof (database_user) - 1);
   strncpy (database_passwd, db_passwd, sizeof (database_passwd) - 1);
 }
-#endif /* SERVER_MODE */
 
 int
 ux_is_database_connected (void)
@@ -704,13 +696,8 @@ ux_get_default_setting ()
 {
   /* The values of the conf, kept for new sessions. The transaction may already have the values of the session the
    * first client of this CAS reconnected to, which must not become the defaults for the next clients. */
-#if defined (SERVER_MODE)
   /* a session of the folded server keeps no copy of the session parameters: it reads them where they are */
   ux_get_prm_tran_setting (&cas_default_isolation_level, &cas_default_lock_timeout);
-#else
-  cas_default_isolation_level = sysprm_get_cached_session_param_int (PRM_ID_LOG_ISOLATION_LEVEL, 0);
-  cas_default_lock_timeout = ux_prm_lock_timeout_to_msec (sysprm_get_cached_session_param_int (PRM_ID_LK_TIMEOUT, -1));
-#endif
 
   if (!IS_VALID_ISOLATION_LEVEL (cas_default_isolation_level))
     {
@@ -1208,9 +1195,6 @@ ux_restore_login (void)
    * attached to this CAS and expires in time if the client does not come back. The session stays for the client. */
   (void) db_abort_transaction ();
   er_clear ();
-#if !defined (SERVER_MODE)
-  ux_database_shutdown_for_reconnect ();
-#endif /* else the session thread keeps the session again as it retires (driver_session.cpp) */
 
   return error;
 }

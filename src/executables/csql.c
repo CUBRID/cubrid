@@ -264,12 +264,16 @@ static void display_buffer (void);
 static void start_csql (CSQL_ARGUMENT * csql_arg);
 static void csql_read_file (const char *file_name);
 static void csql_write_file (const char *file_name, int append_flag);
+#if !defined (CSQL_THIN)
 static void display_error (DB_SESSION * session, int stmt_start_line_no);
+#endif /* !CSQL_THIN */
 static void free_attr_spec (DB_QUERY_TYPE ** attr_spec);
+#if !defined (CSQL_THIN)
 static void csql_print_database (void);
 static void csql_set_sys_param (const char *arg_str);
 static void csql_get_sys_param (const char *arg_str);
 static void csql_set_plan_dump (const char *arg_str);
+#endif /* !CSQL_THIN */
 static void csql_exit_init (void);
 static void csql_exit_cleanup (void);
 static void csql_print_buffer (void);
@@ -280,15 +284,19 @@ static int csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, co
 
 static char *csql_get_external_command (SESSION_CMD cmd_no);
 static int csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg);
+#if !defined (CSQL_THIN)
 static void csql_set_trace (const char *arg_str);
 static void csql_display_trace (void);
+#endif /* !CSQL_THIN */
 static bool csql_is_auto_commit_requested (const CSQL_ARGUMENT * csql_arg);
 static int get_host_ip (unsigned char *ip_addr);
 static int csql_connect (char *argument, CSQL_ARGUMENT * csql_arg);
 
+#if !defined (CSQL_THIN)
 static void csql_set_server_output (CSQL_ARGUMENT * csql_arg, bool server_output);
 static void csql_print_server_output (const CSQL_ARGUMENT * csql_arg);
 static int csql_execute_query (const char *stmts);
+#endif /* !CSQL_THIN */
 
 #if defined (ENABLE_UNUSED_FUNCTION)
 #if !defined(WINDOWS)
@@ -774,7 +782,9 @@ start_csql (CSQL_ARGUMENT * csql_arg)
   /* check in string block or comment block or identifier block */
   bool is_in_block = false;
 
+#if !defined (CSQL_THIN)
   logddl_set_commit_mode (csql_is_auto_commit_requested (csql_arg));
+#endif /* !CSQL_THIN */
   if (csql_arg->column_output && csql_arg->line_output)
     {
       csql_Error_code = CSQL_ERR_INVALID_ARG_COMBINATION;
@@ -1111,6 +1121,7 @@ start_csql (CSQL_ARGUMENT * csql_arg)
 
 fatal_error:
   csql_edit_contents_finalize ();
+#if !defined (CSQL_THIN)
   if (histo_is_supported ())
     {
       if (csql_Is_histo_on != HISTO_OFF)
@@ -1119,6 +1130,7 @@ fatal_error:
 	  histo_stop ();
 	}
     }
+#endif /* !CSQL_THIN */
 
   db_shutdown ();
   csql_Database_connected = false;
@@ -1338,7 +1350,8 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
     case S_CMD_CLR_HISTO:
     case S_CMD_DUMP_HISTO:
     case S_CMD_DUMP_CLR_HISTO:
-      if (!histo_is_supported ())
+      /* histo_is_supported () of the client library: the histogram is the server's */
+      if (!prm_get_bool_value (PRM_ID_ENABLE_HISTO))
 	{
 	  if (cmd_no == S_CMD_HISTO)
 	    {
@@ -1448,6 +1461,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
       csql_edit_contents_clear ();
       break;
 
+#if !defined (CSQL_THIN)
     case S_CMD_COMMIT:
       if (db_commit_transaction () < 0)
 	{
@@ -1473,6 +1487,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
 	  logddl_write_tran_str (LOGDDL_TRAN_TYPE_ROLLBACK);
 	}
       break;
+#endif /* !CSQL_THIN */
 
     case S_CMD_AUTOCOMMIT:
       if (!strcasecmp (argument, "on"))
@@ -1486,9 +1501,12 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
 
       fprintf (csql_Output_fp, "AUTOCOMMIT IS %s\n", (csql_is_auto_commit_requested (csql_arg) ? "ON" : "OFF"));
 
+#if !defined (CSQL_THIN)
       logddl_set_commit_mode (csql_is_auto_commit_requested (csql_arg));
+#endif /* !CSQL_THIN */
       break;
 
+#if !defined (CSQL_THIN)
     case S_CMD_CHECKPOINT:
 #if defined(SERVER_MODE)
       /* Require the server-side admin-csql gate so a forced checkpoint stays
@@ -1530,6 +1548,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
 	  fprintf (csql_Output_fp, "Killing transaction is only allowed" " for the csql started with --sysadm\n");
 	}
       break;
+#endif /* !CSQL_THIN */
 
     case S_CMD_RESTART:
 #if defined(CSQL_THIN)
@@ -1609,6 +1628,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
       csql_help_menu ();
       break;
 
+#if !defined (CSQL_THIN)
     case S_CMD_SCHEMA:
       csql_help_schema ((argument[0] == '\0') ? NULL : argument);
       if (csql_is_auto_commit_requested (csql_arg))
@@ -1660,6 +1680,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
     case S_CMD_PLAN_DUMP:
       csql_set_plan_dump ((argument[0] == '\0') ? NULL : argument);
       break;
+#endif /* !CSQL_THIN */
 
     case S_CMD_ECHO:
       if (!strcasecmp (argument, "on"))
@@ -1813,6 +1834,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
       }
       break;
 
+#if !defined (CSQL_THIN)
     case S_CMD_HISTO:
       if (histo_is_supported ())
 	{
@@ -1919,6 +1941,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
 		   "with `communication_histogram=yes'\n");
 	}
       break;
+#endif /* !CSQL_THIN */
 
     case S_CMD_HISTORY_READ:
 #if !defined(WINDOWS)
@@ -1984,6 +2007,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
 	}
 #endif /* !WINDOWS */
       break;
+#if !defined (CSQL_THIN)
     case S_CMD_TRACE:
       if (csql_arg->sa_mode == false)
 	{
@@ -1994,6 +2018,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
 	  fprintf (csql_Error_fp, "Auto trace isn't allowed in SA mode.\n");
 	}
       break;
+#endif /* !CSQL_THIN */
 
     case S_CMD_SINGLELINE:
       if (!strcasecmp (argument, "on"))
@@ -2053,6 +2078,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
 	}
       break;
 
+#if !defined (CSQL_THIN)
     case S_CMD_SERVER_OUTPUT:
       if (strcasecmp (argument, "on") == 0)
 	{
@@ -2064,11 +2090,17 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
 	}
       fprintf (csql_Output_fp, "SERVER OUTPUT IS %s\n", (csql_arg->pl_server_output ? "ON" : "OFF"));
       break;
+#else /* !CSQL_THIN */
+    default:
+      /* the server's commands went over the wire before this switch */
+      break;
+#endif /* CSQL_THIN */
     }
 
   return DO_CMD_SUCCESS;
 }
 
+#if !defined (CSQL_THIN)
 /*
  * csql_set_server_output() - read a file into command editor
  *   return: none
@@ -2087,6 +2119,7 @@ csql_set_server_output (CSQL_ARGUMENT * csql_arg, bool server_output)
       csql_execute_query ("CALL dbms_output.disable ();");
     }
 }
+#endif /* !CSQL_THIN */
 
 /*
  * csql_read_file() - read a file into command editor
@@ -2337,6 +2370,7 @@ csql_change_working_directory (const char *dirname)
     }
 }
 
+#if !defined (CSQL_THIN)
 /*
  * display_error()
  *   return: none
@@ -2358,7 +2392,9 @@ display_error (DB_SESSION * session, int stmt_start_line_no)
       sleep (3);
     }
 }
+#endif /* !CSQL_THIN */
 
+#if !defined (CSQL_THIN)
 // TODO
 /*
  * csql_print_server_output()
@@ -2426,6 +2462,7 @@ csql_print_server_output (const CSQL_ARGUMENT * csql_arg)
       fprintf (csql_Output_fp, "\n");
     }
 }
+#endif /* !CSQL_THIN */
 
 /*
  * csql_execute_statements() - execute statements
@@ -3053,6 +3090,7 @@ free_attr_spec (DB_QUERY_TYPE ** attr_spec)
     }
 }
 
+#if !defined (CSQL_THIN)
 /*
  * csql_print_database()
  */
@@ -3124,7 +3162,9 @@ csql_print_database (void)
       db_ws_free ((char *) db_name);
     }
 }
+#endif /* !CSQL_THIN */
 
+#if !defined (CSQL_THIN)
 /*
  * csql_set_sys_param()
  *   return: none
@@ -3182,7 +3222,9 @@ csql_set_sys_param (const char *arg_str)
   csql_display_more_lines ("Set Param Input");
   csql_free_more_lines ();
 }
+#endif /* !CSQL_THIN */
 
+#if !defined (CSQL_THIN)
 /*
  * csql_get_sys_param()
  *   return:
@@ -3230,7 +3272,9 @@ csql_get_sys_param (const char *arg_str)
   csql_display_more_lines ("Get Param Input");
   csql_free_more_lines ();
 }
+#endif /* !CSQL_THIN */
 
+#if !defined (CSQL_THIN)
 /*
  * csql_set_plan_dump()
  *   return:
@@ -3285,6 +3329,7 @@ csql_set_plan_dump (const char *arg_str)
   csql_display_more_lines ("Plan Dump");
   csql_free_more_lines ();
 }
+#endif /* !CSQL_THIN */
 
 /*
  * signal_intr() - Interrupt handler for csql
@@ -3442,13 +3487,17 @@ csql_exit_session (int error, bool exit_flag)
 	  if (line_buf[0] == 'y' || line_buf[0] == 'Y')
 	    {
 	      commit_on_shutdown = true;
+#if !defined (CSQL_THIN)
 	      logddl_write_tran_str (LOGDDL_TRAN_TYPE_COMMIT);
+#endif /* !CSQL_THIN */
 	      break;
 	    }
 	  if (line_buf[0] == 'n' || line_buf[0] == 'N')
 	    {
 	      commit_on_shutdown = false;
+#if !defined (CSQL_THIN)
 	      logddl_write_tran_str (LOGDDL_TRAN_TYPE_ROLLBACK);
+#endif /* !CSQL_THIN */
 	      break;
 	    }
 
@@ -3468,6 +3517,7 @@ csql_exit_session (int error, bool exit_flag)
       return;
     }
 
+#if !defined (CSQL_THIN)
   if (histo_is_supported ())
     {
       if (csql_Is_histo_on != HISTO_OFF)
@@ -3476,6 +3526,7 @@ csql_exit_session (int error, bool exit_flag)
 	  histo_stop ();
 	}
     }
+#endif /* !CSQL_THIN */
 
   if (db_shutdown () < 0)
     {
@@ -3548,6 +3599,7 @@ csql_exit_cleanup ()
 
   if (csql_Database_connected)
     {
+#if !defined (CSQL_THIN)
       if (histo_is_supported ())
 	{
 	  if (csql_Is_histo_on != HISTO_OFF)
@@ -3556,6 +3608,7 @@ csql_exit_cleanup ()
 	      histo_stop ();
 	    }
 	}
+#endif /* !CSQL_THIN */
 
       csql_Database_connected = false;
       db_shutdown ();
@@ -3623,7 +3676,9 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
     {
       /* perform any dangling cleanup operations */
       csql_exit_cleanup ();
+#if !defined (CSQL_THIN)
       logddl_destroy ();
+#endif /* !CSQL_THIN */
       return csql_Exit_status;
     }
 
@@ -4126,6 +4181,7 @@ get_column_name_argument (char **column_name, char **val_str, char *argument)
   return CSQL_SUCCESS;
 }
 
+#if !defined (CSQL_THIN)
 /*
  * csql_set_trace() - set auto trace on or off
  *   return:
@@ -4185,7 +4241,9 @@ csql_set_trace (const char *arg_str)
   csql_display_more_lines ("Query Trace");
   csql_free_more_lines ();
 }
+#endif /* !CSQL_THIN */
 
+#if !defined (CSQL_THIN)
 /*
  * csql_execute_query() -
  *   return:
@@ -4233,7 +4291,9 @@ end:
 
   return db_error;
 }
+#endif /* !CSQL_THIN */
 
+#if !defined (CSQL_THIN)
 /*
  * csql_display_trace() -
  *   return:
@@ -4315,6 +4375,7 @@ end:
 
   return;
 }
+#endif /* !CSQL_THIN */
 
 static bool
 csql_is_auto_commit_requested (const CSQL_ARGUMENT * csql_arg)
@@ -4394,10 +4455,6 @@ csql_connect (char *argument, CSQL_ARGUMENT * csql_arg)
     }
 
   memcpy (&csql_new_arg, csql_arg, sizeof (CSQL_ARGUMENT));
-
-#if defined(CS_MODE)
-  memset (boot_Host_connected, 0, sizeof (boot_Host_connected));
-#endif /* CS_MODE */
 
   csql_exit_session (0, false);
 

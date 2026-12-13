@@ -1461,13 +1461,13 @@ db_clear_client_query_result (int notify_server, bool end_holdable)
     }
 }
 
-#if (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)) || defined (SERVER_MODE)
+#if defined (SERVER_MODE)
 /*
  * db_final_client_query_result () - end the remaining query results and free the query result table of the
  *				     connection of this thread
  * return : none
  *
- * Note: Called when a sub-client is shut down, after its connection is closed and before its workspace is finalized
+ * Note: Called when a fold session's client state is torn down (csc_teardown), before its workspace is finalized
  *       (the values of the results are freed with the memory areas of the workspace).
  *       The results still open (e.g., holdable ones, ones not ended by db_query_end (), or ones of a transaction
  *       not ended because nothing was updated) are ended here; the caller must not use them any more.

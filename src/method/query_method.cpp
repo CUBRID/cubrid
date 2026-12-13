@@ -106,62 +106,7 @@ static bool method_has_set_vobjs (DB_SET *set);
 static int method_fixup_set_vobjs (DB_VALUE *value_p);
 static int method_fixup_vobjs (DB_VALUE *value_p);
 
-#if defined (CS_MODE)
-/*
- * method_dispatch () - Dispatch method protocol from the server
- *   return:
- *   rc(in)     : enquiry return code
- *   host(in)   : host name
- *   server_name(in)    : server name
- *   methoddata (in)    : data buffer
- *   methoddata_size (in) : data buffer size
- */
-int
-method_dispatch (unsigned int rc, char *methoddata, int methoddata_size)
-{
-  int error = NO_ERROR;
-  packing_unpacker unpacker (methoddata, (size_t) methoddata_size);
-
-  tran_begin_libcas_function ();
-  int depth = tran_get_libcas_depth ();
-  if (depth > METHOD_MAX_RECURSION_DEPTH)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_TOO_MANY_NESTED_CALL, 0);
-      error = ER_SP_TOO_MANY_NESTED_CALL;
-    }
-
-  if (error == NO_ERROR)
-    {
-      xs_set_method_eid (depth - 1, rc);
-      error = method_dispatch_internal (unpacker);
-      xs_set_method_eid (depth - 1, 0);
-    }
-
-  tran_end_libcas_function ();
-  return error;
-}
-
-/*
- * method_error () - Send error code to the server
- *   return:
- *   rc(in)     : enquiry return code
- *   host(in)   : host name
- *   server_name(in)    : server name
- *   error_id (in)    : error code
- */
-int
-method_error (unsigned int rc, int error_id)
-{
-  int error = NO_ERROR;
-  tran_begin_libcas_function();
-  int depth = tran_get_libcas_depth ();
-  xs_set_method_eid (depth - 1, rc);
-  error = xs_send_queue (METHOD_ERROR, error_id);
-  xs_set_method_eid (depth - 1, 0);
-  tran_end_libcas_function();
-  return error;
-}
-#elif defined (SA_MODE)
+#if   defined (SA_MODE)
 /*
  * method_dispatch () - Dispatch method protocol for SA Mode
  *   return:

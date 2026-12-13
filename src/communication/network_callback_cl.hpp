@@ -28,12 +28,6 @@
 #include "packer.hpp" /* packing_packer */
 #include "fault_injection.h"
 
-#if defined (CS_MODE)
-bool xs_is_in_method_rids (unsigned short rid);
-void xs_set_method_eid (int idx, unsigned int eid);
-unsigned int xs_get_method_eid (int idx);
-int xs_queue_send ();
-#endif
 
 std::queue <cubmem::extensible_block> &xs_get_data_queue ();
 
@@ -58,9 +52,6 @@ template <typename ... Args>
 int xs_send_queue (Args &&... args)
 {
   xs_pack_and_queue (std::forward<Args> (args)...);
-#if defined (CS_MODE)
-  xs_queue_send ();
-#endif
   return NO_ERROR;
 }
 

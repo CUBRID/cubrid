@@ -1,9 +1,9 @@
 diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
-index f96dfb04c9..8eedb78649 100644
+index 8ad4e19d..2c7e468e 100644
 --- a/src/communication/network_interface_cl.c
 +++ b/src/communication/network_interface_cl.c
-@@ -13761,7 +13761,8 @@ static CUB_THREAD_LOCAL int stream_Download_capacity = 0;
- #else /* SERVER_MODE */
+@@ -6617,7 +6617,8 @@ file_dump_file_list (FILE * outfp, bool invalid_only)
+ #if defined (SERVER_MODE)
  /* In a folded session, client-half stream state lives in client_session_context so concurrent
   * sessions stay isolated and a yielded/expired session retires its own download list. */
 -#define stream_Is_open (csc_current ()->stream_is_open)

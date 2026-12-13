@@ -133,7 +133,7 @@ namespace cubpl
       // runtime (temporary)
       std::queue<cubmem::block> m_data_queue;
 
-      cubmethod::header m_client_header; // header sending to cubridcs
+      cubmethod::header m_client_header; // header sending to the client half
       cubmethod::header m_java_header; // header sending to cub_javasp
       bool m_transaction_control;
 

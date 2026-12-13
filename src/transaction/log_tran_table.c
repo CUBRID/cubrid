@@ -85,9 +85,6 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-#if defined(CS_MODE)
-#error Does not belong to CS_MODE
-#endif
 
 #define RMUTEX_NAME_TDES_TOPOP "TDES_TOPOP"
 

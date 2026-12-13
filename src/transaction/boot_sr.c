@@ -153,7 +153,7 @@ bool boot_Enabled_flush_daemons = false;
 #endif /* SERVER_MODE */
 
 #if defined(SERVER_MODE)
-/* boot_cl.c:boot_Host_name[] if CS_MODE and SA_MODE */
+/* boot_cl.c:boot_Host_name[] in SA_MODE */
 char boot_Host_name[CUB_MAXHOSTNAMELEN] = "";
 #endif /* SERVER_MODE */
 

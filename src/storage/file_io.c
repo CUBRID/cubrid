@@ -89,11 +89,9 @@
 #include "tcp.h"
 #endif /* WINDOWS */
 
-#if !defined (CS_MODE)
 #include "double_write_buffer.hpp"
 #include "page_buffer.h"
 #include "log_manager.h"
-#endif /* !defined (CS_MODE) */
 
 #include "tsc_timer.h"
 
@@ -1680,13 +1678,10 @@ fileio_initialize_pages (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_p
     }
 #endif
 
-#if !defined (CS_MODE)
   skip_flush = dwb_is_created ();
-#endif
 
   for (page_id = start_pageid; page_id < npages + start_pageid; page_id++)
     {
-#if !defined(CS_MODE)
       /* check for interrupts from user (i.e. Ctrl-C) */
       if ((page_id % FILEIO_CHECK_FOR_INTERRUPT_INTERVAL) == 0)
 	{
@@ -1695,7 +1690,6 @@ fileio_initialize_pages (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_p
 	      return NULL;
 	    }
 	}
-#endif /* !CS_MODE */
 
 #if !defined(NDEBUG)
       /* skip volume header page to find abnormal update */
@@ -1900,14 +1894,12 @@ fileio_create (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
   int o_sync;
 #endif /* WINDOWS */
 
-#if !defined(CS_MODE)
   /* Make sure that the volume is not already mounted. if it is, dismount the volume. */
   vol_fd = fileio_find_volume_descriptor_with_label (vol_label_p);
   if (vol_fd != NULL_VOLDES)
     {
       fileio_dismount (thread_p, vol_fd);
     }
-#endif /* !CS_MODE */
 
 #if defined(WINDOWS)
   sh_flag = is_do_lock ? _SH_DENYWR : _SH_DENYNO;
@@ -1984,7 +1976,6 @@ fileio_create (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
 	}
 #endif /* !WINDOWS */
 
-#if !defined(CS_MODE)
       if (fileio_cache (vol_id, vol_label_p, vol_fd, lockf_type) != vol_fd)
 	{
 	  /* This should not happen, the volume seems to be mounted by someone else */
@@ -1994,7 +1985,6 @@ fileio_create (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
 
 	  return vol_fd;
 	}
-#endif /* !CS_MODE */
     }
 
   er_log_debug (ARG_FILE_LINE, "Created volume %s\n", vol_label_p);
@@ -2179,7 +2169,6 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
   return vol_fd;
 }
 
-#if !defined (CS_MODE)
 /*
  * fileio_expand_to () -  Expand a volume to the given number of pages.
  *
@@ -2348,7 +2337,6 @@ fileio_expand_to (THREAD_ENTRY * thread_p, VOLID vol_id, DKNPAGES size_npages, D
 
   return error_code;
 }
-#endif /* not CS_MODE */
 
 #if defined(ENABLE_UNUSED_FUNCTION)
 /*
@@ -2431,7 +2419,6 @@ fileio_unformat_and_rename (THREAD_ENTRY * thread_p, const char *vol_label_p, co
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL elapsed_time;
 #endif
-#if !defined(CS_MODE)
   int vol_fd;
   char vlabel_p[PATH_MAX];
 
@@ -2444,7 +2431,6 @@ fileio_unformat_and_rename (THREAD_ENTRY * thread_p, const char *vol_label_p, co
       vol_label_p = vlabel_p;
       fileio_dismount (thread_p, vol_fd);
     }
-#endif /* !CS_MODE */
 
 #if defined (EnableThreadMonitoring)
   if (0 < prm_get_integer_value (PRM_ID_MNT_WAITING_THREAD))
@@ -2564,11 +2550,7 @@ fileio_copy_volume (THREAD_ENTRY * thread_p, int from_vol_desc, DKNPAGES npages,
 	}
     }
 
-#if !defined(CS_MODE)
   if (dwb_synchronize (thread_p, to_vol_desc, to_vol_label_p) != to_vol_desc)
-#else
-  if (fileio_synchronize (thread_p, to_vol_desc, to_vol_label_p, true) != to_vol_desc)
-#endif
     {
       goto error;
     }
@@ -2632,11 +2614,7 @@ fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DK
     }
   free_and_init (malloc_io_page_p);
 
-#if !defined(CS_MODE)
   if (dwb_synchronize (thread_p, vol_fd, vlabel) != vol_fd)
-#else
-  if (fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
-#endif
     {
       success = ER_FAILED;
     }
@@ -2662,7 +2640,6 @@ fileio_mount (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *v
   int vol_fd;
   int sh_flags;
 
-#if !defined(CS_MODE)
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLDES);
 
   /* Is volume already mounted ? */
@@ -2671,7 +2648,6 @@ fileio_mount (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *v
     {
       return vol_fd;
     }
-#endif /* !CS_MODE */
 
   sh_flags = lock_wait > 0 ? _SH_DENYWR : _SH_DENYNO;
 
@@ -2690,14 +2666,12 @@ fileio_mount (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *v
       return NULL_VOLDES;
     }
 
-#if !defined(CS_MODE)
   /* Cache mounting information */
   if (fileio_cache (vol_id, vol_label_p, vol_fd, FILEIO_NOT_LOCKF) != vol_fd)
     {
       fileio_dismount (thread_p, vol_fd);
       return NULL_VOLDES;
     }
-#endif /* !CS_MODE */
 
   return vol_fd;
 
@@ -2710,7 +2684,6 @@ fileio_mount (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *v
   time_t last_modification_time = 0;
   off_t last_size = 0;
 
-#if !defined(CS_MODE)
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLDES);
 
   /* Is volume already mounted ? */
@@ -2719,7 +2692,6 @@ fileio_mount (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *v
     {
       return vol_fd;
     }
-#endif /* !CS_MODE */
 
   o_sync = (is_do_sync != false) ? O_SYNC : 0;
 
@@ -2807,14 +2779,12 @@ start:
 	}
     }
 
-#if !defined(CS_MODE)
   /* Cache mounting information */
   if (fileio_cache (vol_id, vol_label_p, vol_fd, lockf_type) != vol_fd)
     {
       fileio_dismount (thread_p, vol_fd);
       return NULL_VOLDES;
     }
-#endif /* !CS_MODE */
 
   if (prm_get_bool_value (PRM_ID_DBFILES_PROTECT) == true && vol_fd > 0)
     {
@@ -2864,11 +2834,7 @@ fileio_dismount (THREAD_ENTRY * thread_p, int vol_fd)
     }
   else
 #endif /* SERVER_MODE */
-#if !defined(CS_MODE)
     (void) dwb_synchronize (thread_p, vol_fd, vlabel);
-#else
-    (void) fileio_synchronize (thread_p, vol_fd, vlabel, true);
-#endif
 
 #if !defined(WINDOWS)
   lockf_type = fileio_get_lockf_type (vol_fd);
@@ -3104,11 +3070,7 @@ fileio_dismount_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p
 {
   if (vol_info_p->vdes != NULL_VOLDES)
     {
-#if !defined(CS_MODE)
       (void) dwb_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel);
-#else
-      (void) fileio_synchronize (thread_p, vol_info_p->vdes, vol_info_p->vlabel, true);
-#endif
 
 #if !defined(WINDOWS)
       if (vol_info_p->lockf_type != FILEIO_NOT_LOCKF)
@@ -3785,7 +3747,6 @@ void *
 fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_page_p, PAGEID page_id,
 			    size_t page_size, bool ensure_metadata)
 {
-#if !defined (CS_MODE)
   bool skip_flush = false;
   DWB_SLOT *p_dwb_slot = NULL;
   VPID vpid;
@@ -3830,9 +3791,6 @@ fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * i
   write_mode = skip_flush ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
 
   return fileio_write (thread_p, vol_fd, io_page_p, page_id, page_size, write_mode);
-#else
-  return fileio_write (thread_p, vol_fd, io_page_p, page_id, page_size, FILEIO_WRITE_DEFAULT_WRITE);
-#endif
 }
 
 /*
@@ -4173,9 +4131,7 @@ fileio_writev (THREAD_ENTRY * thread_p, int vol_fd, void **io_page_array, PAGEID
   int i;
   FILEIO_WRITE_MODE write_mode = FILEIO_WRITE_DEFAULT_WRITE;
 
-#if !defined (CS_MODE)
   write_mode = dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
-#endif
 
   for (i = 0; i < npages; i++)
     {
@@ -4432,10 +4388,8 @@ fileio_synchronize_all (THREAD_ENTRY * thread_p)
 
   er_stack_push ();
 
-#if !defined (CS_MODE)
   /* Flush DWB before volume data. */
   success = dwb_flush_force (thread_p, &all_sync);
-#endif
 
   /* Check whether the volumes were flushed. */
   if (success == NO_ERROR && all_sync == false)
@@ -4888,14 +4842,12 @@ fileio_is_volume_exist (const char *vol_label_p)
 {
   int vol_fd;
 
-#if !defined(CS_MODE)
   /* Is volume already mounted ? */
   vol_fd = fileio_find_volume_descriptor_with_label (vol_label_p);
   if (vol_fd != NULL_VOLDES)
     {
       return true;
     }
-#endif /* !CS_MODE */
 
   /* Check the existance of the file by opening the file */
   vol_fd = fileio_open (vol_label_p, O_RDONLY, 0);
@@ -6602,7 +6554,7 @@ fileio_lob_remove_dir (char *path)
 
   return NO_ERROR;
 #else /* SERVER_MODE || SA_MODE */
-  return ER_FAILED;		/* Not supported in CS_MODE because it handles server-side external storage. */
+  return ER_FAILED;		/* Not supported outside the engine because it handles server-side external storage. */
 #endif /* SERVER_MODE || SA_MODE */
 }
 
@@ -6680,6 +6632,6 @@ fileio_lob_remove_matching_dir (const char *keyword)
 
   return NO_ERROR;
 #else /* SERVER_MODE || SA_MODE */
-  return ER_FAILED;		/* Not supported in CS_MODE because it handles server-side external storage. */
+  return ER_FAILED;		/* Not supported outside the engine because it handles server-side external storage. */
 #endif /* SERVER_MODE || SA_MODE */
 }

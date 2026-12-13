@@ -53,9 +53,6 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-#if defined(CS_MODE)
-#error Belongs to not client module
-#endif
 
 #if !defined (SERVER_MODE)
 

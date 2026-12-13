@@ -304,7 +304,6 @@ stx_build_string (THREAD_ENTRY *thread_p, char *ptr, char *string)
 char *
 stx_restore_string (THREAD_ENTRY *thread_p, char *&ptr)
 {
-#if !defined (CS_MODE)
   char *string;
   int length;
   int offset = 0;
@@ -353,11 +352,6 @@ stx_restore_string (THREAD_ENTRY *thread_p, char *&ptr)
     }
 
   return string;
-#else   // CS_MODE
-  int dummy;
-  ptr = or_unpack_int (ptr, &dummy);
-  return NULL;
-#endif  // CS_MODE
 }
 
 char *

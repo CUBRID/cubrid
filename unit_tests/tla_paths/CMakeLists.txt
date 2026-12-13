@@ -169,8 +169,8 @@ tla_path_items(test_ha_group_paths CBRD-27430-U3 ApplySlots tla_ "[.]mutant-old-
 tla_path_items(test_ha_group_paths CBRD-27430-U3 HaGroupImpl tla_
   "([.]mutant-(stop-from-job|no-dead-on-close|no-restart|no-escalation|quit-as-ended)|Trace[.]reject-dropped-q-send)$")
 
-# HaGroupImpl from cub_master's side: cub_master's own sources in a CS_MODE binary, the test as the server on its
-# connection. master.c's main is renamed in this directory only, so the test's main is the binary's.
+# HaGroupImpl from cub_master's side: cub_master's own sources in a binary of their own, the test as the server on
+# its connection. master.c's main is renamed in this directory only, so the test's main is the binary's.
 set(TLA_PATHS_MASTER_SOURCES
   ${CMAKE_SOURCE_DIR}/src/executables/master.c
   ${CMAKE_SOURCE_DIR}/src/executables/master_request.c
@@ -180,8 +180,8 @@ set(TLA_PATHS_MASTER_SOURCES
 set_source_files_properties(${TLA_PATHS_MASTER_SOURCES} PROPERTIES LANGUAGE CXX)
 set_source_files_properties(${CMAKE_SOURCE_DIR}/src/executables/master.c PROPERTIES COMPILE_DEFINITIONS "main=cub_master_main")
 add_executable(test_ha_master_paths test_ha_master_paths.cpp ${TLA_PATHS_MASTER_SOURCES})
-target_link_libraries(test_ha_master_paths PRIVATE ${EP_LIBS} cubridcs GTest::gtest)
-target_compile_definitions(test_ha_master_paths PRIVATE ${COMMON_DEFS} CS_MODE)
+target_link_libraries(test_ha_master_paths PRIVATE ${EP_LIBS} cubridcommon GTest::gtest)
+target_compile_definitions(test_ha_master_paths PRIVATE ${COMMON_DEFS})
 target_include_directories(test_ha_master_paths PRIVATE ${TEST_INCLUDES} ${EP_INCLUDES})
 
 # the server's mutants are test_ha_group_paths' items: cub_master's side follows their paths
@@ -844,11 +844,17 @@ add_test(NAME tla_thincancel_cleanup_db
 set_tests_properties(tla_thincancel_cleanup_db PROPERTIES FIXTURES_CLEANUP THIN_CANCEL_PATHS_DB
   TIMEOUT 60 LABELS "tla;CBRD-27430-B5")
 
-# ThinCancel from the tool's side: csql_wire.c in a CS_MODE binary, the test as the server. Only the thin csql's
-# paths; the server's mutants and the recorded rejects are test_thin_cancel_paths' items.
-add_executable(test_thin_cancel_client_paths test_thin_cancel_client_paths.cpp)
-target_link_libraries(test_thin_cancel_client_paths PRIVATE ${EP_LIBS} cubridcs GTest::gtest)
-target_compile_definitions(test_thin_cancel_client_paths PRIVATE ${COMMON_DEFS} CS_MODE)
+# ThinCancel from the tool's side: csql_wire.c built as in the csql executable, the test as the server. Only the thin
+# csql's paths; the server's mutants and the recorded rejects are test_thin_cancel_paths' items.
+set(TLA_PATHS_THIN_CSQL_SOURCES
+  ${CMAKE_SOURCE_DIR}/src/executables/csql.c
+  ${CMAKE_SOURCE_DIR}/src/executables/csql_session.c
+  ${CMAKE_SOURCE_DIR}/src/executables/csql_support.c
+  ${CMAKE_SOURCE_DIR}/src/executables/csql_wire.c)
+set_source_files_properties(${TLA_PATHS_THIN_CSQL_SOURCES} PROPERTIES LANGUAGE CXX)
+add_executable(test_thin_cancel_client_paths test_thin_cancel_client_paths.cpp ${TLA_PATHS_THIN_CSQL_SOURCES})
+target_link_libraries(test_thin_cancel_client_paths PRIVATE ${EP_LIBS} cubridcommon GTest::gtest)
+target_compile_definitions(test_thin_cancel_client_paths PRIVATE ${COMMON_DEFS} CSQL_THIN)
 target_include_directories(test_thin_cancel_client_paths PRIVATE ${TEST_INCLUDES} ${EP_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
 
 tla_path_items(test_thin_cancel_client_paths CBRD-27430-B5 ThinCancel tla_client_
@@ -922,7 +928,9 @@ target_include_directories(test_applier_runs PRIVATE ${TEST_INCLUDES})
 foreach(test ArchiveHeaderOfEachApplier DelayHistoryOfEachApplier)
   foreach(variant "" "_mc")
     add_test(NAME tla_applier_runs.${test}${variant} COMMAND test_applier_runs --gtest_filter=ApplierRuns.${test})
-    set_tests_properties(tla_applier_runs.${test}${variant} PROPERTIES TIMEOUT 30 LABELS "tla;applier_runs")
+    # the variants of a test write and remove the same files under APPLIER_RUNS_DIR
+    set_tests_properties(tla_applier_runs.${test}${variant} PROPERTIES TIMEOUT 30 LABELS "tla;applier_runs"
+      RESOURCE_LOCK APPLIER_RUNS_DIR)
     if(variant STREQUAL "_mc")
       set_tests_properties(tla_applier_runs.${test}${variant} PROPERTIES ENVIRONMENT "MALLOC_CHECK_=3;MALLOC_PERTURB_=165")
     endif()

@@ -1,5 +1,5 @@
 diff --git a/src/compat/db.h b/src/compat/db.h
-index 0bb8f3d9cd..bd93254f79 100644
+index 0bb8f3d9..bd93254f 100644
 --- a/src/compat/db.h
 +++ b/src/compat/db.h
 @@ -110,7 +110,10 @@ extern CUB_THREAD_LOCAL int db_Disable_modifications;
@@ -40,10 +40,10 @@ index 0bb8f3d9cd..bd93254f79 100644
      er_log_debug (ARG_FILE_LINE, "db_Disable_modification = %d\n",           \
  		  db_Client_disable_modifications);                                  \
 diff --git a/src/compat/db_admin.c b/src/compat/db_admin.c
-index 78e700b16d..3755dcf040 100644
+index 45c9fc18..d7e711ad 100644
 --- a/src/compat/db_admin.c
 +++ b/src/compat/db_admin.c
-@@ -1467,6 +1467,15 @@ db_ping_server (int client_val, int *server_val)
+@@ -1128,6 +1128,15 @@ db_ping_server (int client_val, int *server_val)
   *
   * NOTE: This function will change 'db_Disable_modifications'.
   */
@@ -60,10 +60,10 @@ index 78e700b16d..3755dcf040 100644
  db_disable_modification (void)
  {
 diff --git a/src/transaction/boot_cl.c b/src/transaction/boot_cl.c
-index 972b1ebde7..15f3ab37a7 100644
+index 9a15eefd..a16aec49 100644
 --- a/src/transaction/boot_cl.c
 +++ b/src/transaction/boot_cl.c
-@@ -1613,7 +1613,7 @@ boot_restart_client (BOOT_CLIENT_CREDENTIAL * client_credential)
+@@ -1213,7 +1213,7 @@ boot_restart_client (BOOT_CLIENT_CREDENTIAL * client_credential)
  #endif /* !WINDOWS && !SERVER_MODE */
  
    /* read only mode? */
@@ -72,16 +72,7 @@ index 972b1ebde7..15f3ab37a7 100644
      {
        db_disable_modification ();
      }
-@@ -1688,7 +1688,7 @@ boot_restart_client_sub (BOOT_CLIENT_CREDENTIAL * client_credential)
-   er_clear ();
- 
-   /* read only mode? */
--  if (prm_get_bool_value (PRM_ID_READ_ONLY_MODE) || BOOT_READ_ONLY_CLIENT_TYPE (client_credential->client_type))
-+  if (false)
-     {
-       db_disable_modification ();
-     }
-@@ -1862,7 +1862,8 @@ boot_resume_client (BOOT_CLIENT_CREDENTIAL * client_credential, const char *pass
+@@ -1301,7 +1301,8 @@ boot_resume_client (BOOT_CLIENT_CREDENTIAL * client_credential, const char *pass
  
    /* the new connection's broker may be of another access mode than the one the session was made through */
    db_set_client_type (client_credential->client_type);
@@ -92,10 +83,10 @@ index 972b1ebde7..15f3ab37a7 100644
  
    error_code = au_login (client_credential->get_db_user (), password, true);
 diff --git a/src/transaction/log_tran_table.c b/src/transaction/log_tran_table.c
-index 6a079fc4d3..7655844c1b 100644
+index 1e2fe838..a9d70a22 100644
 --- a/src/transaction/log_tran_table.c
 +++ b/src/transaction/log_tran_table.c
-@@ -1671,6 +1671,10 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+@@ -1668,6 +1668,10 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
      {
        tdes->disable_modifications = 0;
      }

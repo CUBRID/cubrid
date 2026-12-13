@@ -73,15 +73,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(CS_MODE)
 #include <sys/stat.h>
-#endif /* !CS_MODE */
 #if !defined (WINDOWS)
 #include <sys/time.h>
 #endif /* !WINDOWS */
-#if !defined(CS_MODE)
 #include <sys/types.h>
-#endif /* !CS_MODE */
 #if !defined (WINDOWS)
 #include <syslog.h>
 #endif /* !WINDOWS */
@@ -334,23 +330,12 @@ static int er_Print_to_console = ER_DO_NOT_PRINT;
  * multithreaded client processes which start+end database (and error module) in a loop, may need to log errors on
  * other threads (while error module is stopped); this flag prevents assertion failure of error module initialization
 *  for such case */
-#if defined (CS_MODE)
-static bool er_Ignore_uninit = false;
-#endif
 
 #if !defined (SERVER_MODE)
 // requires own context
 static context *er_Singleton_context_p;
 #endif // not SERVER_MODE
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-/* error context of a sub-client thread;
- * er_Singleton_context_p is registered only to the thread which called er_init () it is released by er_final_sub_client_context ().
- * A raw pointer (no destructor) is used, because the thread_local destructors run before the atexit handlers in exit (),
- * and boot_shutdown_client_at_exit () needs the context.
- */
-static thread_local context *er_Sub_client_context_p = NULL;
-#endif
 
 static void er_event_sigpipe_handler (int sig);
 static void er_event (void);
@@ -989,38 +974,6 @@ er_init (const char *msglog_filename, int exit_ask)
   return status;
 }
 
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-/*
- * er_init_sub_client_context - create and register the error context of the calling sub-client thread
- *   return: none
- *
- * Note: Without it, the thread has no error context; it asserts in debug builds, and shares one emergency context
- *       with the other threads in release builds.
- */
-void
-er_init_sub_client_context (void)
-{
-  if (er_Sub_client_context_p == NULL)
-    {
-      // automatic registration: registered to this thread now, and deregistered when destroyed
-      er_Sub_client_context_p = new context (true, false);
-    }
-}
-
-/*
- * er_final_sub_client_context - destroy the error context of the calling sub-client thread
- *   return: none
- */
-void
-er_final_sub_client_context (void)
-{
-  if (er_Sub_client_context_p != NULL)
-    {
-      delete er_Sub_client_context_p;
-      er_Sub_client_context_p = NULL;
-    }
-}
-#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 
 /*
  * er_is_initialized () - return if error manager was initialized.
@@ -1493,13 +1446,6 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
 
   if (er_Hasalready_initiated == false)
     {
-#if defined (CS_MODE) && !defined (NDEBUG)
-      /* temporary workaround for HA process which may encounter missing er_module */
-      if (er_Ignore_uninit)
-	{
-	  return ER_FAILED;
-	}
-#endif
       assert (false);
       er_Errid_not_initialized = err_id;
       return ER_FAILED;
@@ -1830,7 +1776,12 @@ er_log (int err_id)
       }
   }
 #else /* SERVER_MODE */
+#if defined (SA_MODE)
   tran_index = TM_TRAN_INDEX ();
+#else /* SA_MODE */
+  /* a process that is no database engine has no transaction */
+  tran_index = NULL_TRAN_INDEX;
+#endif /* !SA_MODE */
   ret = snprintf (more_info, sizeof (more_info), ", EID = %u", er_Eid);
   if (ret > 0)
     {
@@ -1935,13 +1886,6 @@ er_errid (void)
 {
   if (!er_Hasalready_initiated)
     {
-#if defined (CS_MODE) && !defined (NDEBUG)
-      /* temporary workaround for HA process which may encounter missing er_module */
-      if (er_Ignore_uninit)
-	{
-	  return er_Errid_not_initialized;
-	}
-#endif
       assert (false);
       return er_Errid_not_initialized;
     }
@@ -1974,13 +1918,6 @@ void
 er_clearid (void)
 {
   // todo: is this necessary?
-#if defined (CS_MODE) && !defined (NDEBUG)
-  /* temporary workaround for HA process which may encounter missing er_module */
-  if (!er_Hasalready_initiated && er_Ignore_uninit)
-    {
-      return;
-    }
-#endif
   assert (er_Hasalready_initiated);
 
   context::get_thread_local_error ().err_id = NO_ERROR;
@@ -1995,13 +1932,6 @@ void
 er_setid (int err_id)
 {
   // todo: is this necessary?
-#if defined (CS_MODE) && !defined (NDEBUG)
-  /* temporary workaround for HA process which may encounter missing er_module */
-  if (!er_Hasalready_initiated && er_Ignore_uninit)
-    {
-      return;
-    }
-#endif
   assert (er_Hasalready_initiated);
 
   context::get_thread_local_error ().err_id = err_id;
@@ -2039,13 +1969,6 @@ er_has_error (void)
 const char *
 er_msg (void)
 {
-#if defined (CS_MODE) && !defined (NDEBUG)
-  /* temporary workaround for HA process which may encounter missing er_module */
-  if (!er_Hasalready_initiated && er_Ignore_uninit)
-    {
-      return "Not available";
-    }
-#endif
 
   if (!er_Hasalready_initiated)
     {
@@ -2107,13 +2030,6 @@ _er_log_debug (const char *file_name, const int line_no, const char *fmt, ...)
 {
   va_list ap;
 
-#if defined (CS_MODE) && !defined (NDEBUG)
-  /* temporary workaround for HA process which may encounter missing er_module */
-  if (!er_Hasalready_initiated && er_Ignore_uninit)
-    {
-      return;
-    }
-#endif
 
   assert (er_Hasalready_initiated);
 
@@ -3395,13 +3311,6 @@ er_is_error_severity (er_severity severity)
     }
 }
 
-#if defined (CS_MODE)
-void
-er_set_ignore_uninit (bool ignore)
-{
-  er_Ignore_uninit = ignore;
-}
-#endif
 
 /* *INDENT-OFF* */
 namespace cuberr

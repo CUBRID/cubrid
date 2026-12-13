@@ -1509,7 +1509,7 @@ main (int argc, char **argv)
 
   if (css_master_init (port_id, css_Master_socket_fd) != NO_ERROR)
     {
-      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", argv[0], db_error_string (1));
+      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", argv[0], er_msg ());
       css_master_error (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MASTER, MASTER_MSG_PROCESS_ERROR));
       status = EXIT_FAILURE;
       goto cleanup;

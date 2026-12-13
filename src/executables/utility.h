@@ -1897,23 +1897,15 @@ typedef struct _ha_config
 #define RKCHECK_CHECK_FK_CONSTRAINT_L "fk-check"
 
 #if defined(WINDOWS)
-#define LIB_UTIL_CS_NAME                "cubridcs.dll"
 #define LIB_UTIL_SA_NAME                "cubridsa.dll"
 #elif defined(_AIX)
 #define makestring1(x) #x
 #define makestring(x) makestring1(x)
 
-#define LIB_UTIL_CS_NAME                \
-  "libcubridcs.a(libcubridcs.so." makestring(MAJOR_VERSION) ")"
 #define LIB_UTIL_SA_NAME                \
   "libcubridsa.a(libcubridsa.so." makestring(MAJOR_VERSION) ")"
 #else
-#define LIB_UTIL_CS_NAME                "libcubridcs.so"
 #define LIB_UTIL_SA_NAME                "libcubridsa.so"
-#if defined(LINUX)
-/* libcubridcs built with MULTI_CONN_TO_A_SERVER, for the utilities that use sub-clients (see cs/CMakeLists.txt) */
-#define LIB_UTIL_CS_MC_NAME             "libcubridcs_mc.so"
-#endif
 #endif
 
 #define UTILITY_GENERIC_MSG_FUNC_NAME	"utility_get_generic_message"

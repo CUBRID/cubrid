@@ -54,13 +54,9 @@
 #include "cas_function.h"
 #include "cas_execute.h"
 #include "cas_common_execute.h"
-#if defined (SERVER_MODE)
 #include "cas_dispatch.h"
-#endif
 #include "query_replace.h"
-#if defined (SERVER_MODE)
 #include "adoption.hpp"
-#endif
 #include "broker_filename.h"
 #include "dbtype.h"
 #include "db_session.h"
@@ -72,15 +68,10 @@
 /* ========================================================================
  * Forward Function Declarations
  * ======================================================================== */
-#if defined (SERVER_MODE)
 static bool crash_sql_may_hold_password (const char *text, int size);
 static void crash_sql_begin (const char *sql, int sql_size, void **argv, int first, int end);
 #define CRASH_SQL_BEGIN(sql, sql_size, argv, first, end) crash_sql_begin (sql, sql_size, argv, first, end)
 #define CRASH_SQL_END() cas_server_crash_sql_end ()
-#else
-#define CRASH_SQL_BEGIN(sql, sql_size, argv, first, end)
-#define CRASH_SQL_END()
-#endif
 static FN_RETURN fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 				      int *ret_srv_h_id);
 static FN_RETURN fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
@@ -251,7 +242,6 @@ fn_prepare (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_IN
 }
 
 
-#if defined (SERVER_MODE)
 /*
  * crash_sql_may_hold_password () - true when a statement not parsed yet may give a password (CREATE or ALTER
  *                                  USER or SERVER, a dblink url): the crash handler is not shown such a text
@@ -305,7 +295,6 @@ crash_sql_begin (const char *sql, int sql_size, void **argv, int first, int end)
     }
   cas_server_crash_sql_begin (sql, sql_size, bind, bind_size, false);
 }
-#endif /* SERVER_MODE */
 
 static FN_RETURN
 fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
@@ -433,17 +422,13 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	  *s = *t;
 	}
       *s = '\0';
-#if defined (SERVER_MODE)
       cubconn::adoption::registry_publish_sql (as_info->log_msg);
-#endif
     }
 
-#if defined (SERVER_MODE)
   if (!crash_sql_may_hold_password (effective_sql, effective_size - 1))
     {
       CRASH_SQL_BEGIN (effective_sql, effective_size - 1, argv, 0, 0);
     }
-#endif
   srv_h_id = ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (),
 			 replace_rule_idx);
   CRASH_SQL_END ();
@@ -505,12 +490,10 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	  errors_in_transaction--;
 	}
 
-#if defined (SERVER_MODE)
       if (!crash_sql_may_hold_password (effective_sql, effective_size - 1))
 	{
 	  CRASH_SQL_BEGIN (effective_sql, effective_size - 1, argv, 0, 0);
 	}
-#endif
       srv_h_id =
 	ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (), -1);
       CRASH_SQL_END ();
@@ -807,9 +790,7 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	  *s = *t;
 	}
       *s = '\0';
-#if defined (SERVER_MODE)
       cubconn::adoption::registry_publish_sql (as_info->log_msg);
-#endif
     }
 
   gettimeofday (&exec_begin, NULL);
@@ -1941,7 +1922,6 @@ fn_execute_batch (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
   set_query_timeout (NULL, query_timeout);
 
   cas_log_write (0, true, "execute_batch %d", argc - arg_index);
-#if defined (SERVER_MODE)
   if (arg_index < argc)
     {
       /* the statements as the request carries them: each after its size */
@@ -1955,7 +1935,6 @@ fn_execute_batch (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
 	  cas_server_crash_sql_begin (batch, batch_size, NULL, 0, true);
 	}
     }
-#endif
   ux_execute_batch (argc - arg_index, argv + arg_index, net_buf, req_info, auto_commit_mode);
   CRASH_SQL_END ();
 
@@ -2384,7 +2363,6 @@ FN_RETURN
 fn_con_close (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
   cas_log_write (0, true, "con_close");
-#if defined (SERVER_MODE)
   /* The session's log is closed, and cut at its end, with the session.  Before the reply: a client that
    * reads the log as soon as it disconnects must not meet the cut.  The lines a CAS wrote after the reply
    * (the SQL_LOG2 file's name, the idle state) are written here with it. */
@@ -2392,7 +2370,6 @@ fn_con_close (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_
   cas_log_write2 (sql_log2_get_filename ());
   cas_log_write_and_end (0, false, "STATE idle");
   cas_log_close (true);
-#endif
   net_buf_cp_int (net_buf, 0, NULL);
 
   return FN_CLOSE_CONN;

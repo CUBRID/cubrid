@@ -76,10 +76,8 @@ extern SP_CONTEXT_TLS int sp_Trigger_call_depth;
 extern SP_CONTEXT_TLS bool sp_In_statement_savepoint;
 extern SP_CONTEXT_TLS bool sp_Object_lock_only;
 
-#if !defined (CS_MODE)
 /* true while the request being served in process is a query execution, false for a CALL */
 extern SP_CONTEXT_TLS bool sp_Sa_query_request;
-#endif /* !CS_MODE */
 
 /* The category of a statement a stored procedure asked this client to run. stmt_type is the value
  * db_get_statement_type () returns for it; statement node types have their CUBRID_STMT_TYPE values (parse_tree.h),

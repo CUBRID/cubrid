@@ -79,9 +79,7 @@ static SP_CONTEXT_TLS int sp_Allowed_writes_depth = 0;
 using sp_xasl_writes_key = std::array<INT32, 7>;
 static SP_CONTEXT_TLS std::map<sp_xasl_writes_key, xasl_stmt_info> sp_Xasl_writes;
 
-#if !defined (CS_MODE)
 SP_CONTEXT_TLS bool sp_Sa_query_request = false;
-#endif /* !CS_MODE */
 
 sp_stmt_category
 sp_stmt_category_of (const PT_NODE *statement, PT_NODE_TYPE stmt_type)
@@ -1002,7 +1000,5 @@ sp_reset_context (void)
   sp_Trigger_call_depth = 0;
   sp_In_statement_savepoint = false;
   sp_Object_lock_only = false;
-#if !defined (CS_MODE)
   sp_Sa_query_request = false;
-#endif /* !CS_MODE */
 }

@@ -71,6 +71,11 @@
 #define WIRE_REPLY_LIMIT (64 * 1024 * 1024)
 
 /* single-connection client state (the csql process holds one session) */
+#if defined (CSQL_THIN)
+/* the csql executable has no client library, so the connected flag its session commands read is defined here */
+CUB_THREAD_LOCAL int db_Connect_status = DB_CONNECTION_STATUS_NOT_CONNECTED;
+#endif /* CSQL_THIN */
+
 static int wire_Fd = -1;
 static unsigned int wire_Token = 0;
 static unsigned int wire_Session_id = 0;

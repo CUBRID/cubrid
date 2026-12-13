@@ -4,14 +4,14 @@ index 8774393bdf..5a9ff39017 100644
 +++ b/src/object/client_session_context.cpp
 @@ -317,16 +317,7 @@ csc_teardown (client_session_context *ctx)
      {
-       /* the session's client state in the order a sub-client's shutdown frees it (boot_finalize_client_sub):
+       /* the session's client state, in the order the modules that refer to the workspace's MOPs need:
         * the modules that refer to the workspace's MOPs go before ws_final frees them */
 -      tran_free_savepoint_list ();
 -      tr_final ();
 -      au_final ();
 -      sm_final ();
 -      /* before the query results (a query handle ends its own) and ws_final (its host variables and the runtime
--       * arguments are workspace values), as boot_finalize_client_sub does */
+-       * arguments are workspace values) */
 -      method_callback_session_final ();
 -      method_runtime_args_session_final ();
 -      db_final_client_query_result ();

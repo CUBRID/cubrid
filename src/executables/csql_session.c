@@ -60,7 +60,9 @@
 static CSQL_BODY_TLS jmp_buf csql_Jmp_buf;
 
 static void csql_pipe_handler (int sig_no);
+#if !defined (CSQL_THIN)
 static void csql_dump_alltran (volatile TRANS_INFO * info);
+#endif /* !CSQL_THIN */
 
 
 #define CMD_EMPTY_FLAG	  0x00000000
@@ -185,7 +187,7 @@ csql_get_session_cmd_no (const char *input)
       csql_Error_code = (num_matches > 1) ? CSQL_ERR_SESS_CMD_AMBIGUOUS : CSQL_ERR_SESS_CMD_NOT_FOUND;
       return (-1);
     }
-#if defined (CS_MODE)
+#if defined (CSQL_THIN)
   if (csql_Session_cmd_table[matched_index].flags & CMD_CHECK_CONNECT)
     {
       if (db_Connect_status != DB_CONNECTION_STATUS_CONNECTED)
@@ -223,6 +225,7 @@ error:
   csql_free_more_lines ();
 }
 
+#if !defined (CSQL_THIN)
 /*
  * csql_help_schema() - display schema information for given class name
  *   return: none
@@ -462,7 +465,9 @@ error:
     }
   csql_free_more_lines ();
 }
+#endif /* !CSQL_THIN */
 
+#if !defined (CSQL_THIN)
 /*
  * csql_help_trigger() - display trigger information for given trigger name
  *   return: none
@@ -628,6 +633,7 @@ error:
 
   db_set_read_fetch_instance_version (read_fetch_instance_version);
 }
+#endif /* !CSQL_THIN */
 
 /*
  * csql_pipe_handler() - Generic longjmp'ing signal handler used
@@ -641,6 +647,7 @@ csql_pipe_handler (int sig_no)
   longjmp (csql_Jmp_buf, 1);
 }
 
+#if !defined (CSQL_THIN)
 /*
  * csql_help_info() - display database information for given command
  *   return: none
@@ -736,7 +743,9 @@ error:
       free (dup);
     }
 }
+#endif /* !CSQL_THIN */
 
+#if !defined (CSQL_THIN)
 static void
 csql_dump_alltran (volatile TRANS_INFO * info)
 {
@@ -757,7 +766,9 @@ csql_dump_alltran (volatile TRANS_INFO * info)
       csql_pclose (p_stream, csql_Output_fp);
     }
 }
+#endif /* !CSQL_THIN */
 
+#if !defined (CSQL_THIN)
 /*
  * csql_killtran() - kill a transaction
  *   return: none
@@ -835,3 +846,4 @@ error:
       logtb_free_trans_info (info);
     }
 }
+#endif /* !CSQL_THIN */

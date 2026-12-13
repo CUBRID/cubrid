@@ -643,6 +643,7 @@ csql_display_csql_err (int line_no, int col_no)
   nonscr_display_error (csql_Scratch_text, SCRATCH_TEXT_LEN);
 }
 
+#if !defined (CSQL_THIN)
 /*
  * csql_display_session_err() - display all query compilation errors
  *                            for this session
@@ -686,6 +687,7 @@ csql_display_session_err (DB_SESSION * session, int line_no)
 
   return;
 }
+#endif /* !CSQL_THIN */
 
 /*
  * csql_append_more_line() - append the given line into the
@@ -1982,7 +1984,7 @@ csql_errmsg (int code)
 	  return wire_msg;
 	}
 #endif
-      msg = db_error_string (DEFAULT_DB_ERROR_MSG_LEVEL);
+      msg = er_msg ();
       return ((msg == NULL) ? "" : msg);
     }
   else

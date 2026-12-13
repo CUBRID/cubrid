@@ -2425,7 +2425,7 @@ ws_find_class (const char *name)
  *    initialization phase.
  */
 int
-ws_init (bool is_sub)
+ws_init (void)
 {
   int error_code = NO_ERROR;
   unsigned int i;
@@ -2439,12 +2439,9 @@ ws_init (bool is_sub)
       return ER_FAILED;
     }
 
-  if (!is_sub)
+  if (db_create_workspace_heap () == 0)
     {
-      if (db_create_workspace_heap () == 0)
-	{
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
 #if !defined (SERVER_MODE)
@@ -2539,10 +2536,7 @@ ws_init (bool is_sub)
   return NO_ERROR;
 
 error:
-  if (!is_sub)
-    {
-      db_destroy_workspace_heap ();
-    }
+  db_destroy_workspace_heap ();
 
 #if !defined (SERVER_MODE)
   /* the folded server shares these areas between sessions: a failed session
@@ -2582,15 +2576,12 @@ error:
  * Note: Must only be called prior to closing the database.
  */
 void
-ws_final (bool is_sub)
+ws_final (void)
 {
   MOP mop, next;
   unsigned int slot;
 
-  if (!is_sub)
-    {
-      tr_final ();
-    }
+  tr_final ();
 
   /* No call chain holds the objects detached by a server-down abort any more. After the server goes down,
    * db_shutdown () does nothing, so this runs at the next restart (boot_client_common ()); a client that
@@ -2638,19 +2629,7 @@ ws_final (bool is_sub)
       free_and_init (ws_Mop_table);
     }
 
-  if (!is_sub)
-    {
-      db_destroy_workspace_heap ();
-    }
-  else
-    {
-      /* a sub-client does not reach area_final (); destroy the areas of this thread created by ws_init () */
-      ws_area_final ();
-      pr_area_final ();
-      set_area_final ();
-      obt_area_final ();
-      classobj_area_final ();
-    }
+  db_destroy_workspace_heap ();
 
   /* clean up misc globals */
   ws_Mop_table = NULL;
@@ -2705,7 +2684,7 @@ ws_clear (void)
 {
 #if defined(SA_MODE)
   /* In SA_MODE, rollback calls ws_clear() instead of ws_abort_mops().
-   * ws_abort_mops() already calls au_reset_authorization_caches() in CS_MODE,
+   * ws_abort_mops() already calls au_reset_authorization_caches() on that path,
    * so we must do it here explicitly for the SA_MODE path. 
    */
   au_reset_authorization_caches ();

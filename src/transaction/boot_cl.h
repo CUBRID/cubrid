@@ -50,10 +50,6 @@ enum
 
 /* Volume assigned for new files/objects  (e.g., heap files) */
 extern VOLID boot_User_volid;
-#if defined(CS_MODE)
-/* Server host connected */
-extern char boot_Host_connected[CUB_MAXHOSTNAMELEN];
-#endif /* CS_MODE */
 
 #if defined(SA_MODE)
 extern int boot_initialize_client (BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH_INFO * db_path_info,
@@ -69,22 +65,10 @@ extern int boot_restart_client (BOOT_CLIENT_CREDENTIAL * client_credential);
 #if defined (SERVER_MODE)
 extern int boot_resume_client (BOOT_CLIENT_CREDENTIAL * client_credential, const char *password);
 #endif
-#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-extern int boot_restart_client_sub (BOOT_CLIENT_CREDENTIAL * client_credential);
-extern int boot_shutdown_client_sub (void);
-extern bool boot_is_sub_client (void);
-#endif
 extern int boot_shutdown_client (bool is_er_final);
 extern void boot_donot_shutdown_client_at_exit (void);
 extern void boot_server_die_or_changed (void);
 extern void boot_client_all_finalize (int final_level);
-#if defined(CS_MODE)
-extern char *boot_get_host_connected (void);
-#if defined(ENABLE_UNUSED_FUNCTION)
-extern HA_SERVER_STATE boot_get_ha_server_state (void);
-#endif /* ENABLE_UNUSED_FUNCTION */
-extern const char *boot_get_lob_path (void);
-#endif /* CS_MODE */
 
 extern char *boot_get_host_name (void);
 extern char *boot_get_ip (void);

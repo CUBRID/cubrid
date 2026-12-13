@@ -65,17 +65,6 @@ namespace cubregex
       }
   }
 
-  const char *engine_name[] =
-  {
-    "cppstd",
-    "re2"
-  };
-
-  const char *get_engine_name (const engine_type &type)
-  {
-    return engine_name[type];
-  }
-
   //////////////////////////////////////////////////////////////////////////
   // regexp interface API
   //////////////////////////////////////////////////////////////////////////

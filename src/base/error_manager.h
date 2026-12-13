@@ -288,10 +288,6 @@ extern "C"
   extern void er_set_thread_msglog (const char *msglog_filename);
 #endif				/* SERVER_MODE */
   extern int er_init (const char *msglog_filename, int exit_ask);
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-  extern void er_init_sub_client_context (void);
-  extern void er_final_sub_client_context (void);
-#endif
   extern bool er_is_initialized (void);
   extern void er_set_print_property (int print_console);
   extern void er_final (ER_FINAL_CODE do_global_final);
@@ -341,9 +337,6 @@ extern "C"
 
   extern bool er_has_error (void);
   extern void er_print_callstack (const char *file_name, const int line_no, const char *fmt, ...);
-#if defined (CS_MODE)
-  extern void er_set_ignore_uninit (bool ignore);
-#endif
   extern void er_print_crash_callstack (int sig);
   /* hook writes to fd, the crash callstack file, before the callstack; it runs in a signal handler */
   extern void er_set_crash_dump_hook (void (*hook) (int fd));
@@ -357,13 +350,13 @@ extern "C"
 #if defined (SERVER_MODE) || !defined (WINDOWS)
 // not dll linkage
 #define CUBERR_MANAGER_DLL
-#elif defined (CS_MODE) || defined (SA_MODE)
-// Windows CS_MODE or SA_MODE - export
+#elif defined (SA_MODE)
+// Windows SA_MODE - export
 #define CUBERR_MANAGER_DLL __declspec( dllexport )
-#else				// Windows, not CS_MODE and not SA_MODE
+#else				/* !SA_MODE */
 // import
 #define CUBERR_MANAGER_DLL __declspec( dllimport )
-#endif				// Windows, not CS_MODE and not SA_MODE
+#endif				/* SA_MODE */
 
 /* *INDENT-OFF* */
 namespace cuberr

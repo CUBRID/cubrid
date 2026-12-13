@@ -33,11 +33,9 @@
 #include "transform.h"
 
 /* server side only */
-#if !defined(CS_MODE)
 #include "intl_support.h"
 #include "language_support.h"
 #include "system_catalog.h"
-#endif /* !CS_MODE */
 #include "intl_support.h"
 #include "crypt_opfunc.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -282,7 +280,6 @@ static META_CLASS *Meta_classes[] = {
   NULL
 };
 
-#if !defined(CS_MODE)
 
 static CT_ATTR ct_class_atts[] = {
   {"class_of", NULL_ATTRID, DB_TYPE_OBJECT},
@@ -558,7 +555,6 @@ tf_is_catalog_class (OID * class_oid)
   return false;
 }
 
-#endif /* !CS_MODE */
 /*
  * tf_compile_meta_classes - passes over the static meta class definitions
  * and fills in the missing fields that are too error prone to keep
@@ -627,7 +623,6 @@ tf_compile_meta_classes ()
   *(volatile bool *) &is_initialized;
 }
 
-#if !defined(CS_MODE)
 /*
  * tf_install_meta_classes - dummy function
  *    return: NO_ERROR
@@ -644,7 +639,6 @@ tf_install_meta_classes ()
    */
   return NO_ERROR;
 }
-#endif /* CS_MODE */
 
 
 

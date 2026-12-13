@@ -1088,8 +1088,7 @@ static UTIL_MAP ua_Utility_Map[] = {
   {-1, -1, 0, 0, 0, 0, 0}
 };
 
-static const char *util_get_library_name (int utility_index);
-static bool util_is_thin (int utility_index);
+static bool util_is_standalone (int utility_index);
 static int util_get_function_name (const char **function_name, const char *utility_name);
 static int util_get_utility_index (int *utility_index, const char *utility_name);
 static void print_admin_usage (const char *argv0);
@@ -1175,9 +1174,8 @@ main (int argc, char *argv[])
   DSO_HANDLE library_handle, symbol_handle;
   UTILITY_FUNCTION loaded_function;
   int utility_index;
-  const char *library_name;
   bool is_valid_arg = true;
-  bool is_thin = false;
+  bool is_thin;
 
   if (argc > 1 && strcmp (argv[1], "--version") == 0)
     {
@@ -1196,14 +1194,9 @@ main (int argc, char *argv[])
       argc = 2;
     }
 
-  library_name = util_get_library_name (utility_index);
-  if (util_is_thin (utility_index) && strcmp (library_name, LIB_UTIL_CS_NAME) == 0)
-    {
-      /* the server runs this utility: its thin command tool needs no client library */
-      is_thin = true;
-      library_name = LIB_UTIL_SA_NAME;
-    }
-  status = utility_load_library (&library_handle, library_name);
+  /* a utility not run standalone is run by the server: its thin command tool is in libcubridsa too */
+  is_thin = !util_is_standalone (utility_index);
+  status = utility_load_library (&library_handle, LIB_UTIL_SA_NAME);
   if (status == NO_ERROR)
     {
       const char *symbol_name;
@@ -1245,14 +1238,12 @@ error_exit:
 }
 
 /*
- * get_lib_util_name - check executable utility mode
+ * util_is_standalone - does the utility run standalone (SA mode) rather than on the server?
  *
- * return:
- *
- * NOTE:
+ * return: true for an SA-only utility, or one of both modes given -S (and vacuumdb or tde given neither)
  */
-static const char *
-util_get_library_name (int utility_index)
+static bool
+util_is_standalone (int utility_index)
 {
   int utility_type = ua_Utility_Map[utility_index].utility_type;
   UTIL_ARG_MAP *arg_map = ua_Utility_Map[utility_index].arg_map;
@@ -1260,9 +1251,9 @@ util_get_library_name (int utility_index)
   switch (utility_type)
     {
     case SA_ONLY:
-      return LIB_UTIL_SA_NAME;
+      return true;
     case CS_ONLY:
-      return LIB_UTIL_CS_NAME;
+      return false;
     case SA_CS:
       {
 	int i;
@@ -1271,68 +1262,20 @@ util_get_library_name (int utility_index)
 	    int key = arg_map[i].arg_ch;
 	    if (key == 'C' && arg_map[i].arg_value.p != NULL)
 	      {
-		return LIB_UTIL_CS_NAME;
+		return false;
 	      }
 	    if (key == HIDDEN_CS_MODE_S && arg_map[i].arg_value.p != NULL)
 	      {
-		return LIB_UTIL_CS_NAME;
+		return false;
 	      }
 	    if (key == 'S' && arg_map[i].arg_value.p != NULL)
 	      {
-		return LIB_UTIL_SA_NAME;
+		return true;
 	      }
 	  }
       }
     }
-  if (utility_index == VACUUMDB || utility_index == TDE)
-    {
-      return LIB_UTIL_SA_NAME;
-    }
-  else
-    {
-      return LIB_UTIL_CS_NAME;
-    }
-}
-
-/*
- * util_is_thin - does the server run this utility when it is not run standalone?
- *
- * return: true for a utility whose executable is a thin command tool
- */
-static bool
-util_is_thin (int utility_index)
-{
-  switch (utility_index)
-    {
-    case BACKUPDB:
-    case ADDVOLDB:
-    case CHECKDB:
-    case VACUUMDB:
-    case CLEANFILEDB:
-    case TDE:
-    case FLASHBACK:
-    case CHECKSUMDB:
-    case COMPACTDB:
-    case LOADDB:
-    case UNLOADDB:
-    case SPACEDB:
-    case LOCKDB:
-    case KILLTRAN:
-    case PLANDUMP:
-    case PARAMDUMP:
-    case STATDUMP:
-    case CHANGEMODE:
-    case ACLDB:
-    case TRANLIST:
-    case MEMMON:
-    case RKCHECK:
-    case COPYLOGDB:
-    case APPLYLOGDB:
-    case APPLYINFO:
-      return true;
-    default:
-      return false;
-    }
+  return utility_index == VACUUMDB || utility_index == TDE;
 }
 
 /*

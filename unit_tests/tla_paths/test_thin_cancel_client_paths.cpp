@@ -22,8 +22,8 @@
  *
  * The spec (tooling repository docs/tla/CBRD-27430-B5, ThinCancel.tla) and its refinement map (MAP.md) describe a
  * thin csql's request, its reply frames and the cancel a SIGINT sends on a second connection, against the server's
- * request bracket and handle_cancel (). This binary runs the tool's code of csql_wire.c (CS_MODE) and is the server
- * itself (test_thin_cancel_paths runs the server's code):
+ * request bracket and handle_cancel (). This binary runs the tool's code of csql_wire.c, built as in csql, and is the
+ * server itself (test_thin_cancel_paths runs the server's code):
  *   m, the tool's main thread: wire_roundtrip () of one request on a socket pair whose other end is the test's,
  *      at wire.req.sent (SendReq), wire.frame.more (RecvPartial), its return (RecvFinal);
  *   cx, the cancel thread: Sigint is csql_wire_cancel () as the SIGINT handler calls it, which wakes the thread

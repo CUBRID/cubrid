@@ -64,9 +64,6 @@
 #include "locator_cl.h"
 #include "object_template.h"
 #include "dbi.h"
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-#include "boot_cl.h"
-#endif
 
 #include "dbtype.h"
 #include "error_manager.h"
@@ -97,9 +94,6 @@
 #if defined (SERVER_MODE)
 #define TP_HAS_SUB_CLIENT_DOMAINS
 #define tp_is_sub_client() csc_bracket_is_active ()
-#elif defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-#define TP_HAS_SUB_CLIENT_DOMAINS
-#define tp_is_sub_client() boot_is_sub_client ()
 #endif
 
 
@@ -565,7 +559,7 @@ TP_DOMAIN **tp_Domain_conversion_matrix[] = {
   NULL				/* DB_TYPE_JSON */
 };
 
-#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
 /* lock for domain list cache */
 static pthread_mutex_t tp_domain_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif /* SERVER_MODE */
@@ -3197,7 +3191,7 @@ tp_domain_cache (TP_DOMAIN * transient)
 {
   TP_DOMAIN *domain, **dlist;
   TP_DOMAIN *ins_pos = NULL;
-#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
   int rv;
 #endif /* SERVER_MODE */
 
@@ -3255,7 +3249,7 @@ tp_domain_cache (TP_DOMAIN * transient)
   /*
    * second search stage: LOCK
    */
-#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
   rv = pthread_mutex_lock (&tp_domain_cache_lock);	/* LOCK */
 
   /* locate the root of the cache list for domains of this type */
@@ -3305,7 +3299,7 @@ tp_domain_cache (TP_DOMAIN * transient)
 
   domain = transient;
 
-#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
+#if defined (SERVER_MODE)
   pthread_mutex_unlock (&tp_domain_cache_lock);
 #endif /* SERVER_MODE */
 

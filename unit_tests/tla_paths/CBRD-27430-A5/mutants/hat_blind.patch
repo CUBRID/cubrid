@@ -1,20 +1,20 @@
 diff --git a/src/base/system_parameter.c b/src/base/system_parameter.c
-index 3bfe242563..22b3724b3e 100644
+index 92df28e2..9c557fed 100644
 --- a/src/base/system_parameter.c
 +++ b/src/base/system_parameter.c
-@@ -8397,7 +8397,7 @@ sysprm_change_parameter_values (const SYSPRM_ASSIGN_VALUE * assignments, bool ch
+@@ -8580,7 +8580,7 @@ sysprm_change_parameter_values (const SYSPRM_ASSIGN_VALUE * assignments, bool ch
      {
        prm = GET_PRM (assignments->prm_id);
- #if defined (CS_MODE) || defined (SERVER_MODE)
+ #if defined (SERVER_MODE)
 -      if (check && SYSPRM_IS_CLIENT_HALF ())
 +      if (check && csc_bracket_is_active ())
  	{
  	  if (!PRM_IS_FOR_CLIENT (prm))
  	    {
-@@ -9625,7 +9625,8 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
+@@ -9770,7 +9770,8 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
      }
  
- #if defined (CS_MODE) || defined (SERVER_MODE)
+ #if defined (SERVER_MODE)
 -  if (check && SYSPRM_IS_CLIENT_HALF ())
 +  /* mutant hat_blind: the client's rules in the server leg of a bracket too */
 +  if (check && csc_bracket_is_active ())

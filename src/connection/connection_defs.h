@@ -639,7 +639,7 @@ struct css_mapping_entry
 };
 #endif
 
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * This data structure is the information of user access status written
  * when client login server.

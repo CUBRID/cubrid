@@ -1769,7 +1769,7 @@ hb_cluster_send_heartbeat_internal (struct sockaddr_in *saddr, socklen_t saddr_l
     }
 
   p = (char *) (hbp_header + 1);
-  p = or_pack_int (p, hb_Cluster->state);
+  OR_PUT_INT (p, hb_Cluster->state);
 
   hb_len = sizeof (HBP_HEADER) + OR_INT_SIZE;
 
@@ -1852,7 +1852,7 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 	HB_NODE_STATE_TYPE hb_state;
 
 	p = (char *) (hbp_header + 1);
-	or_unpack_int (p, &state);
+	state = OR_GET_INT (p);
 
 	hb_state = (HB_NODE_STATE_TYPE) state;
 
@@ -5134,7 +5134,7 @@ hb_resource_receive_get_eof (CSS_CONN_ENTRY * conn)
 
   if (proc->state == HB_PSTATE_REGISTERED_AND_ACTIVE)
     {
-      or_unpack_log_lsa (reply, &proc->curr_eof);
+      OR_GET_LOG_LSA (reply, &proc->curr_eof);
       proc->is_curr_eof_received = true;
     }
 
@@ -5784,7 +5784,7 @@ hb_master_init (void)
   if (error != NO_ERROR)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_cluster_initialize failed. " "(error=%d). \n", error);
-      util_log_write_errstr ("%s\n", db_error_string (3));
+      util_log_write_errstr ("%s\n", er_msg ());
       goto error_return;
     }
 
@@ -5792,7 +5792,7 @@ hb_master_init (void)
   if (error != NO_ERROR)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_cluster_job_initialize failed. " "(error=%d). \n", error);
-      util_log_write_errstr ("%s\n", db_error_string (3));
+      util_log_write_errstr ("%s\n", er_msg ());
       goto error_return;
     }
 
@@ -5800,7 +5800,7 @@ hb_master_init (void)
   if (error != NO_ERROR)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_resource_initialize failed. " "(error=%d). \n", error);
-      util_log_write_errstr ("%s\n", db_error_string (3));
+      util_log_write_errstr ("%s\n", er_msg ());
       goto error_return;
     }
 
@@ -5808,7 +5808,7 @@ hb_master_init (void)
   if (error != NO_ERROR)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_resource_job_initialize failed. " "(error=%d). \n", error);
-      util_log_write_errstr ("%s\n", db_error_string (3));
+      util_log_write_errstr ("%s\n", er_msg ());
       goto error_return;
     }
 
@@ -5816,7 +5816,7 @@ hb_master_init (void)
   if (error != NO_ERROR)
     {
       MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "hb_thread_initialize failed. " "(error=%d). \n", error);
-      util_log_write_errstr ("%s\n", db_error_string (3));
+      util_log_write_errstr ("%s\n", er_msg ());
       goto error_return;
     }
 

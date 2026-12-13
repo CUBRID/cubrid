@@ -810,24 +810,6 @@ extern "C"
   typedef int SYSPRM_INDIRECT_POS;
   extern SYSPRM_INDIRECT_POS prm_Def_session_idx[];
 
-#if defined (CS_MODE)
-/* when system parameters are loaded, session parameters need to be cached for
- * future clients that connect to broker
- */
-  extern SESSION_PARAM *cached_session_parameters;
-#if defined (MULTI_CONN_TO_A_SERVER)
-  /*
-   * Session parameter values of the sub-client of the current thread. NULL on the other threads (e.g., the main
-   * client), which use prm_Def. It is set when the session of the sub-client is created.
-   */
-  extern CUB_THREAD_LOCAL SESSION_PARAM *sysprm_Sub_client_session_params;
-#define PRM_SUB_CLIENT_SESSION(id) \
-  (((GET_PRM (id))->static_flag & PRM_FOR_SESSION) && sysprm_Sub_client_session_params != NULL)
-
-  extern int sysprm_set_sub_client_session_parameters (const SESSION_PARAM * session_params);
-  extern void sysprm_free_sub_client_session_parameters (void);
-#endif
-#endif				/* CS_MODE */
 
   extern const char *prm_get_name (PARAM_ID prm_id);
 
@@ -878,17 +860,16 @@ extern "C"
   extern SYSPRM_ERR sysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments);
   extern SYSPRM_ERR sysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE ** prm_values_ptr);
   extern int sysprm_get_force_server_parameters (SYSPRM_ASSIGN_VALUE ** change_values);
-  extern void sysprm_tune_client_parameters (void);
   extern void sysprm_free_session_parameters (SESSION_PARAM ** session_parameters);
 
-#if !defined (CS_MODE)
+#if defined (SERVER_MODE) || defined (SA_MODE)
   extern void xsysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments);
   extern void xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values);
   extern SYSPRM_ASSIGN_VALUE *xsysprm_get_force_server_parameters (void);
   extern void xsysprm_dump_server_parameters (FILE * fp, unsigned int in_flags, SYSPRM_DUMP_CONDITION if_cond,
 					      unsigned int out_flags, SYSPRM_DUMP_CONDITION of_cond, bool old_style);
   extern SYSPRM_ASSIGN_VALUE *xsysprm_get_pl_context_parameters (int flag);
-#endif				/* !CS_MODE */
+#endif				/* SERVER_MODE || SA_MODE */
 
   extern int sysprm_set_force (PARAM_ID param_id, const char *pvalue);
   extern int sysprm_set_to_default (PARAM_ID param_id, bool set_to_force);
@@ -914,9 +895,6 @@ extern "C"
   extern SESSION_PARAM *sysprm_alloc_session_parameters_from_defaults (void);
 #endif				/* SERVER_MODE */
 
-#if defined (CS_MODE)
-  extern void sysprm_update_client_session_parameters (SESSION_PARAM * session_parameters);
-#endif				/* CS_MODE */
 
   extern char *sysprm_print_parameters_for_qry_string (void);
   extern char *sysprm_print_parameters_for_ha_repl (void);
@@ -932,8 +910,6 @@ extern "C"
 #endif
   extern int sysprm_set_error (SYSPRM_ERR rc, const char *data);
   extern int sysprm_get_session_parameters_count (void);
-  /* in the client library only (CS_MODE); for a broker */
-  extern int sysprm_get_cached_session_param_int (PARAM_ID prm_id, int default_value);
 
 #if defined (WINDOWS)
   /* FIXME!!! Segmentation fault when using inline function on Window. Temporarily, disable inline functions on Window. */
@@ -970,12 +946,6 @@ extern "C"
 	return PRM_GET_INT_P (prm_get_value (prm_id));
       }
 #endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
-      {
-	return PRM_GET_INT_P (prm_get_value (prm_id));
-      }
-#endif
     return PRM_GET_INT (GET_PRM (prm_id)->value);
   }
 
@@ -992,12 +962,6 @@ extern "C"
 
 #if defined (SERVER_MODE)
     if (PRM_SESSION_READTHROUGH (prm_id))
-      {
-	return PRM_GET_BOOL_P (prm_get_value (prm_id));
-      }
-#endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
       {
 	return PRM_GET_BOOL_P (prm_get_value (prm_id));
       }
@@ -1022,12 +986,6 @@ extern "C"
 	return PRM_GET_FLOAT_P (prm_get_value (prm_id));
       }
 #endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
-      {
-	return PRM_GET_FLOAT_P (prm_get_value (prm_id));
-      }
-#endif
     return PRM_GET_FLOAT (GET_PRM (prm_id)->value);
   }
 
@@ -1044,12 +1002,6 @@ extern "C"
 
 #if defined (SERVER_MODE)
     if (PRM_SESSION_READTHROUGH (prm_id))
-      {
-	return PRM_GET_STRING_P (prm_get_value (prm_id));
-      }
-#endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
       {
 	return PRM_GET_STRING_P (prm_get_value (prm_id));
       }
@@ -1075,12 +1027,6 @@ extern "C"
 	return PRM_GET_INTEGER_LIST_P (prm_get_value (prm_id));
       }
 #endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
-      {
-	return PRM_GET_INTEGER_LIST_P (prm_get_value (prm_id));
-      }
-#endif
     return PRM_GET_INTEGER_LIST (GET_PRM (prm_id)->value);
   }
 
@@ -1097,12 +1043,6 @@ extern "C"
 
 #if defined (SERVER_MODE)
     if (PRM_SESSION_READTHROUGH (prm_id))
-      {
-	return PRM_GET_BIGINT_P (prm_get_value (prm_id));
-      }
-#endif
-#if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
-    if (PRM_SUB_CLIENT_SESSION (prm_id))
       {
 	return PRM_GET_BIGINT_P (prm_get_value (prm_id));
       }

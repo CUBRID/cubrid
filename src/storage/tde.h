@@ -96,12 +96,8 @@ typedef struct tde_mk_file_item
 } TDE_MK_FILE_ITEM;
 
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
-#if defined(CS_MODE)
-#define TDE_HA_SOCK_NAME ".ha_sock"
-#endif /* CS_MODE */
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
 
-#if !defined(CS_MODE)
 
 /* Is log record contains User Data */
 #define LOG_MAY_CONTAIN_USER_DATA(rcvindex) \
@@ -154,8 +150,7 @@ typedef struct tde_mk_file_item
  * TDE Cipher, the core object on memory, which is loaded at restart 
  * and used everywhere encryption or decription is requested.
  *
- * Note: Now TDE for replication log is disabled,
- * so CS_MODE version tde_cipher is not needed.
+ * Note: Now TDE for replication log is disabled.
  */
 typedef struct tde_cipher
 {
@@ -204,13 +199,12 @@ extern int tde_encrypt_data_page (const FILEIO_PAGE * iopage_plain, TDE_ALGORITH
 extern int tde_decrypt_data_page (const FILEIO_PAGE * iopage_cipher, TDE_ALGORITHM tde_algo, bool is_temp,
 				  FILEIO_PAGE * iopage_plain);
 /* 
- * Encryption/Decryption functions for logpage are also needed for applylogdb, copylogdb (CS_MODE),
+ * Encryption/Decryption functions for logpage are also needed for the log receiver and applier,
  * but TDE for replication log is disabled now 
  */
 extern int tde_encrypt_log_page (const LOG_PAGE * logpage_plain, TDE_ALGORITHM tde_algo, LOG_PAGE * logpage_cipher);
 extern int tde_decrypt_log_page (const LOG_PAGE * logpage_cipher, TDE_ALGORITHM tde_algo, LOG_PAGE * logpage_plain);
 
-#endif /* !CS_MODE */
 
 /*
  * tde functions for the master key management

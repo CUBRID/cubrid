@@ -2166,9 +2166,6 @@ checksumdb (UTIL_FUNCTION_ARG * arg)
   char *excl_class_file = NULL;
   char *checksum_table = NULL;
   bool report_only = false;
-#if defined (CS_MODE)
-  HA_SERVER_STATE ha_state = HA_SERVER_STATE_NA;
-#endif
   FILE *report_fp = NULL;
   int error = NO_ERROR;
   int i = 0;
@@ -2395,87 +2392,10 @@ begin:
       return EXIT_SUCCESS;
     }
 
-#if defined (CS_MODE)
-  /* initialize system parameters */
-  if (sysprm_load_and_init (database_name, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
-    {
-      util_log_write_errid (MSGCAT_UTIL_GENERIC_SERVICE_PROPERTY_FAIL);
-      error = ER_FAILED;
-      goto error_exit;
-    }
-
-  error = util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY);
-  if (error != NO_ERROR)
-    {
-      fprintf (stderr, "%s\n", db_error_string (3));
-      goto error_exit;
-    }
-
-  db_set_lock_timeout (-1);
-  db_set_isolation (TRAN_REPEATABLE_READ);
-
-  /* initialize system parameters */
-  if (sysprm_load_and_init (database_name, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
-    {
-      (void) db_shutdown ();
-
-      error = ER_FAILED;
-      goto error_exit;
-    }
-
-  if (report_only == true)
-    {
-      report_fp = chksum_report_open_file (arg->command_name);
-      error = chksum_report (report_fp, database_name);
-      if (report_fp != NULL)
-	{
-	  fclose (report_fp);
-	}
-    }
-  else
-    {
-      ha_state = css_ha_server_state ();
-      if (ha_state != HA_SERVER_STATE_ACTIVE)
-	{
-	  PRINT_AND_LOG_ERR_MSG (msgcat_message
-				 (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_CHECKSUMDB, CHECKSUMDB_MSG_MUST_RUN_ON_ACTIVE),
-				 database_name, css_ha_server_state_string (ha_state));
-
-	  (void) db_shutdown ();
-
-	  error = ER_FAILED;
-	  goto error_exit;
-	}
-
-      error = chksum_start (&chksum_arg);
-    }
-
-  if (error != NO_ERROR)
-    {
-      (void) db_shutdown ();
-
-      goto error_exit;
-    }
-
-  if (chksum_arg.include_list != NULL)
-    {
-      da_destroy (chksum_arg.include_list);
-    }
-
-  if (chksum_arg.exclude_list != NULL)
-    {
-      da_destroy (chksum_arg.exclude_list);
-    }
-
-  (void) db_shutdown ();
-
-  return EXIT_SUCCESS;
-#else /* CS_MODE */
   PRINT_AND_LOG_ERR_MSG (msgcat_message
 			 (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_CHECKSUMDB, CHECKSUMDB_MSG_NOT_IN_STANDALONE),
 			 basename (arg->argv0));
   goto error_exit;
-#endif /* !CS_MODE */
 
 print_checksumdb_usage:
   fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_CHECKSUMDB, CHECKSUMDB_MSG_USAGE),

@@ -15,4 +15,4 @@ diff --git a/src/method/method_callback.cpp b/src/method/method_callback.cpp
 +  /* mutant no_retire: the teardown does not retire the handler */
  }
  
- /* boot_client_all_finalize () / boot_finalize_client_sub (): the bracket's session, if any */
+ /* boot_client_all_finalize (): the bracket's session, if any */

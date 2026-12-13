@@ -343,14 +343,14 @@ csc_teardown (client_session_context *ctx)
 
   if (ctx->ws.mop_table != NULL)
     {
-      /* the session's client state in the order a sub-client's shutdown frees it (boot_finalize_client_sub):
+      /* the session's client state, in the order the modules that refer to the workspace's MOPs need:
        * the modules that refer to the workspace's MOPs go before ws_final frees them */
       tran_free_savepoint_list ();
       tr_final ();
       au_final ();
       sm_final ();
       /* before the query results (a query handle ends its own) and ws_final (its host variables and the runtime
-       * arguments are workspace values), as boot_finalize_client_sub does */
+       * arguments are workspace values) */
       method_callback_session_final ();
       method_runtime_args_session_final ();
       db_final_client_query_result ();
@@ -358,7 +358,7 @@ csc_teardown (client_session_context *ctx)
 
       /* the MOP table, classname cache, resident classes and the session's
        * lea heap; the process-shared areas stay */
-      ws_final (false);
+      ws_final ();
       UNIT_TEST_STEP ("dc.ws.final");
       /* after ws_final (): the workspace's classes point at these domains, and the domains at its MOPs */
       tp_free_sub_client_domains ();

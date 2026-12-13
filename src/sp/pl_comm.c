@@ -55,11 +55,7 @@
 #include "object_representation.h"
 #include "host_lookup.h"
 
-#if defined (CS_MODE)
-#include "network_interface_cl.h"
-#else
 #include "boot_sr.h"
-#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 

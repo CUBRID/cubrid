@@ -13,8 +13,7 @@ page fix/unfix behavior, dirty-page flushing, page LSA handling, volume read/wri
 | `double_write_buffer.cpp/hpp` | Torn-write protection for data page flushes |
 | `tde.c/h` | Transparent data encryption helpers for pages/logs and TDE algorithm metadata |
 
-`page_buffer.c`, `double_write_buffer.cpp` and `file_io_backup.c` are server/SA code. `file_io.c` and `tde.c` also appear in the client
-source list in [cs/CMakeLists.txt](../../../cs/CMakeLists.txt).
+`page_buffer.c`, `double_write_buffer.cpp` and `file_io_backup.c` are server/SA code.
 
 ## Page Fix Protocol
 
