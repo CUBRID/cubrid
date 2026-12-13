@@ -139,6 +139,8 @@ int g_log_infos_size = 0;
 
 CUBRID_LOG_ITEM *g_log_items = NULL;
 int g_log_items_count = 0;
+/* cubrid_log_get_item_position: g_log_item_positions[i] is the one of g_log_items[i] */
+uint64_t *g_log_item_positions = NULL;
 
 /* extra time to wait for the server's answer to an extraction request beyond the server's own wait */
 #define CUBRID_LOG_EXTRACTION_REPLY_MARGIN_MSEC 1000
@@ -521,7 +523,7 @@ cubrid_log_set_all_in_cond (int retrieve_all)
 }
 
 /*
- * cubrid_log_set_partial_rollback () - ask for the lsa of each item and the partial rollbacks of the transactions
+ * cubrid_log_set_partial_rollback () - ask for the position of each item and the partial rollbacks of the transactions
  *   return:
  *   notify(in): 1 to ask, 0 not to
  *
@@ -2056,22 +2058,17 @@ cubrid_log_error:
 /*
  * cubrid_log_lsa_order () - turn an lsa from the server into a value whose integer order is the log order
  *
- * NOTE: LOG_LSA keeps the page id in the low 48 bits and the offset in the high 16, so its raw 64 bits do not
- *       compare in log order. The null lsa (a partial rollback back to the start of the transaction) is 0.
+ * NOTE: The null lsa (a partial rollback back to the start of the transaction) is 0.
  */
 static uint64_t
-cubrid_log_lsa_order (INT64 raw)
+cubrid_log_lsa_order (const LOG_LSA * lsa)
 {
-  LOG_LSA lsa;
-
-  static_assert (sizeof (lsa) == sizeof (raw), "an lsa comes from the server as a 64-bit value");
-  memcpy (&lsa, &raw, sizeof (lsa));
-  if (LSA_ISNULL (&lsa))
+  if (LSA_ISNULL (lsa))
     {
       return 0;
     }
 
-  return ((uint64_t) lsa.pageid << 16) | (uint16_t) lsa.offset;
+  return ((uint64_t) lsa->pageid << 16) | (uint16_t) lsa->offset;
 }
 
 inline static int
@@ -2089,11 +2086,11 @@ cubrid_log_make_dcl (char **data_info, DCL * dcl)
   dcl->kept_ranges = NULL;
   if (dcl->dcl_type == CUBRID_LOG_DCL_ROLLBACK_TO)
     {
-      INT64 lsa_value;
+      LOG_LSA lsa;
       int num_kept, i;
 
-      ptr = or_unpack_int64 (ptr, &lsa_value);
-      dcl->rollback_start_lsa = cubrid_log_lsa_order (lsa_value);
+      ptr = or_unpack_log_lsa (ptr, &lsa);
+      dcl->rollback_start_lsa = cubrid_log_lsa_order (&lsa);
 
       ptr = or_unpack_int (ptr, &num_kept);
       if (num_kept > 0)
@@ -2105,8 +2102,8 @@ cubrid_log_make_dcl (char **data_info, DCL * dcl)
 	    }
 	  for (i = 0; i < 2 * num_kept; i++)
 	    {
-	      ptr = or_unpack_int64 (ptr, &lsa_value);
-	      dcl->kept_ranges[i] = cubrid_log_lsa_order (lsa_value);
+	      ptr = or_unpack_log_lsa (ptr, &lsa);
+	      dcl->kept_ranges[i] = cubrid_log_lsa_order (&lsa);
 	    }
 	  dcl->num_kept_ranges = num_kept;
 	}
@@ -2187,7 +2184,7 @@ cubrid_log_error:
 }
 
 static int
-cubrid_log_make_log_item (char **log_info, CUBRID_LOG_ITEM * log_item)
+cubrid_log_make_log_item (char **log_info, CUBRID_LOG_ITEM * log_item, uint64_t * position)
 {
   char *ptr;
 
@@ -2209,14 +2206,14 @@ cubrid_log_make_log_item (char **log_info, CUBRID_LOG_ITEM * log_item)
       CUBRID_LOG_ERROR_HANDLING (rc, NULL);
     }
 
-  log_item->lsa = 0;
+  *position = 0;
   if (g_partial_rollback)
     {
-      INT64 item_lsa;
+      LOG_LSA item_lsa;
 
-      /* the server puts it after the item for a session that asked for the partial rollbacks */
-      ptr = or_unpack_int64 (ptr, &item_lsa);
-      log_item->lsa = cubrid_log_lsa_order (item_lsa);
+      /* the server puts it after the item, aligned, for a session that asked for the partial rollbacks */
+      ptr = or_unpack_log_lsa (PTR_ALIGN (ptr, MAX_ALIGNMENT), &item_lsa);
+      *position = cubrid_log_lsa_order (&item_lsa);
     }
 
   *log_info = ptr;
@@ -2261,6 +2258,7 @@ cubrid_log_make_log_item_list (int num_infos, int total_length, CUBRID_LOG_ITEM 
   if (g_log_items_count < num_infos)
     {
       CUBRID_LOG_ITEM *tmp_log_items = NULL;
+      uint64_t *tmp_positions = NULL;
 
       tmp_log_items = (CUBRID_LOG_ITEM *) realloc ((void *) g_log_items, sizeof (CUBRID_LOG_ITEM) * num_infos);
       if (tmp_log_items == NULL)
@@ -2274,6 +2272,15 @@ cubrid_log_make_log_item_list (int num_infos, int total_length, CUBRID_LOG_ITEM 
 	  g_log_items = tmp_log_items;
 	}
 
+      tmp_positions = (uint64_t *) realloc ((void *) g_log_item_positions, sizeof (uint64_t) * num_infos);
+      if (tmp_positions == NULL)
+	{
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
+				     "Malloc failed for storing temporary log item positions (size : %d)\n",
+				     sizeof (uint64_t) * num_infos);
+	}
+      g_log_item_positions = tmp_positions;
+
       g_log_items_count = num_infos;
     }
 
@@ -2281,7 +2288,7 @@ cubrid_log_make_log_item_list (int num_infos, int total_length, CUBRID_LOG_ITEM 
 
   for (i = 0; i < num_infos; i++)
     {
-      if ((rc = cubrid_log_make_log_item (&ptr, &g_log_items[i])) != CUBRID_LOG_SUCCESS)
+      if ((rc = cubrid_log_make_log_item (&ptr, &g_log_items[i], &g_log_item_positions[i])) != CUBRID_LOG_SUCCESS)
 	{
 	  int j;
 
@@ -2290,6 +2297,8 @@ cubrid_log_make_log_item_list (int num_infos, int total_length, CUBRID_LOG_ITEM 
 	      (void) cubrid_log_clear_data_item ((DATA_ITEM_TYPE) g_log_items[j].data_item_type,
 						 &g_log_items[j].data_item);
 	    }
+	  /* the items from i on were not made; cubrid_log_clear_log_item must not free them */
+	  g_log_items_count = 0;
 
 	  CUBRID_LOG_ERROR_HANDLING (rc, NULL);
 	}
@@ -2436,6 +2445,40 @@ cubrid_log_clear_data_item (DATA_ITEM_TYPE data_item_type, CUBRID_DATA_ITEM * da
     default:
       assert (0);
     }
+
+  return CUBRID_LOG_SUCCESS;
+}
+
+/*
+ * cubrid_log_get_item_position () - give the position a CUBRID_LOG_DCL_ROLLBACK_TO judges an item by
+ *   return: CUBRID_LOG_SUCCESS, or an error code
+ *   log_item(in): an item of the list cubrid_log_extract gave last
+ *   position(out): in log order as an integer, to compare with rollback_start_lsa and kept_ranges of DCL
+ *
+ * NOTE: It is where the item was logged, but for a serial value ("SELECT SERIAL_NEXT_VALUE") where the transaction
+ *       created the serial, or 0 when it did not, as the value stays then. It is not the lsa cubrid_log_extract takes.
+ *       Only after cubrid_log_set_partial_rollback (1).
+ */
+int
+cubrid_log_get_item_position (CUBRID_LOG_ITEM * log_item, uint64_t * position)
+{
+  if (g_stage != CUBRID_LOG_STAGE_EXTRACTION)
+    {
+      return CUBRID_LOG_INVALID_FUNC_CALL_STAGE;
+    }
+
+  if (!g_partial_rollback)
+    {
+      return CUBRID_LOG_INVALID_PARTIAL_ROLLBACK;
+    }
+
+  if (log_item == NULL || position == NULL || g_log_items == NULL || log_item < g_log_items
+      || log_item >= g_log_items + g_log_items_count)
+    {
+      return CUBRID_LOG_INVALID_LOGITEM_LIST;
+    }
+
+  *position = g_log_item_positions[log_item - g_log_items];
 
   return CUBRID_LOG_SUCCESS;
 }

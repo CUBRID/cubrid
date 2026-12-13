@@ -106,10 +106,10 @@ struct dcl
 {
   int dcl_type;
   time_t timestamp;		/* 0 for CUBRID_LOG_DCL_ROLLBACK_TO */
-  /* CUBRID_LOG_DCL_ROLLBACK_TO: the transaction undid the items it made after this lsa (rollback_start_lsa < item lsa
-   * < the lsa of this item): drop them, but the ones in a kept range (start < item lsa < end) of this or any other
-   * CUBRID_LOG_DCL_ROLLBACK_TO of the transaction - a change committed on its own, like INCR, stays. Compare as
-   * integers, like CUBRID_LOG_ITEM.lsa; 0 is the start of the transaction. */
+  /* CUBRID_LOG_DCL_ROLLBACK_TO: the transaction undid the items it made after this position (rollback_start_lsa <
+   * item position < the position of this item; positions from cubrid_log_get_item_position): drop them, but the ones
+   * in a kept range (start < item position < end) of this or any other CUBRID_LOG_DCL_ROLLBACK_TO of the transaction
+   * - a change committed on its own, like INCR, stays. Compare as integers; 0 is the start of the transaction. */
   uint64_t rollback_start_lsa;
   int num_kept_ranges;
   uint64_t *kept_ranges;	/* start and end of each kept range: 2 * num_kept_ranges values */
@@ -138,11 +138,6 @@ struct cubrid_log_item
   int data_item_type;
   CUBRID_DATA_ITEM data_item;
   CUBRID_LOG_ITEM *next;
-  /* the position a CUBRID_LOG_DCL_ROLLBACK_TO judges the item by, in log order as an integer (not the lsa of
-   * cubrid_log_extract): where the item was logged, but for a serial value ("SELECT SERIAL_NEXT_VALUE") where the
-   * transaction created the serial, or 0 when it did not, as the value stays; 0 unless
-   * cubrid_log_set_partial_rollback (1) */
-  uint64_t lsa;
 };
 
 #ifdef __cplusplus
@@ -165,6 +160,7 @@ extern "C"
 
 /* API for the extraction step */
   extern int cubrid_log_extract (uint64_t * lsa, CUBRID_LOG_ITEM ** log_item_list, int *list_size);
+  extern int cubrid_log_get_item_position (CUBRID_LOG_ITEM * log_item, uint64_t * position);
   extern int cubrid_log_clear_log_item (CUBRID_LOG_ITEM * log_item_list);
 
 /* API for the finalization step */

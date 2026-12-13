@@ -15597,21 +15597,17 @@ cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_sta
   char *ptr, *start_ptr;
   int length;
   char *loginfo_buf = NULL;
-  INT64 start_lsa_value;
 
+  /* the int64 timestamp aligns to MAX_ALIGNMENT */
   length = OR_INT_SIZE + OR_INT_SIZE + or_packed_string_length (user, NULL) + OR_INT_SIZE + OR_INT_SIZE
-    + OR_BIGINT_SIZE + OR_BIGINT_SIZE + OR_INT_SIZE + (int) kept.size () * 2 * OR_BIGINT_SIZE;
+    + OR_BIGINT_SIZE + OR_LOG_LSA_ALIGNED_SIZE + OR_INT_SIZE + (int) kept.size () * 2 * OR_LOG_LSA_ALIGNED_SIZE;
 
-  loginfo_buf = (char *) malloc (length + MAX_ALIGNMENT * (3 + 2 * (int) kept.size ()));
+  loginfo_buf = (char *) malloc (length + MAX_ALIGNMENT * 2);
   if (loginfo_buf == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      length + MAX_ALIGNMENT * (3 + 2 * (int) kept.size ()));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length + MAX_ALIGNMENT * 2);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-
-  static_assert (sizeof (start_lsa_value) == sizeof (LOG_LSA), "an lsa goes to the client as a 64-bit value");
-  memcpy (&start_lsa_value, rollback_start_lsa, sizeof (LOG_LSA));
 
   ptr = start_ptr = PTR_ALIGN (loginfo_buf, MAX_ALIGNMENT);
   ptr = or_pack_int (ptr, 0);
@@ -15620,17 +15616,13 @@ cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_sta
   ptr = or_pack_int (ptr, CDC_DCL);
   ptr = or_pack_int (ptr, CDC_ROLLBACK_TO);
   ptr = or_pack_int64 (ptr, 0);
-  ptr = or_pack_int64 (ptr, start_lsa_value);
+  ptr = or_pack_log_lsa (ptr, rollback_start_lsa);
   ptr = or_pack_int (ptr, (int) kept.size ());
   // *INDENT-OFF*
   for (const auto &range : kept)
     {
-      INT64 kept_value;
-
-      memcpy (&kept_value, &range.first, sizeof (LOG_LSA));
-      ptr = or_pack_int64 (ptr, kept_value);
-      memcpy (&kept_value, &range.second, sizeof (LOG_LSA));
-      ptr = or_pack_int64 (ptr, kept_value);
+      ptr = or_pack_log_lsa (ptr, &range.first);
+      ptr = or_pack_log_lsa (ptr, &range.second);
     }
   // *INDENT-ON*
   dcl_entry->length = ptr - start_ptr;
@@ -18326,7 +18318,7 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	{
 	  bool with_item_lsa = (cdc_Gl.consumer.session_flags & NET_CDC_SESSION_PARTIAL_ROLLBACK) != 0;
 	  /* an item lsa follows the item at the next aligned position */
-	  int item_lsa_length = with_item_lsa ? (MAX_ALIGNMENT + OR_BIGINT_SIZE) : 0;
+	  int item_lsa_length = with_item_lsa ? (MAX_ALIGNMENT + OR_LOG_LSA_ALIGNED_SIZE) : 0;
 
 	  if (consume->is_rollback_to && !with_item_lsa)
 	    {
@@ -18356,11 +18348,10 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
 	  if (with_item_lsa)
 	    {
-	      INT64 item_lsa_value;
 	      char *item_end;
 
-	      memcpy (&item_lsa_value, &consume->item_lsa, sizeof (LOG_LSA));
-	      item_end = or_pack_int64 (PTR_ALIGN (log_infos, MAX_ALIGNMENT) + total_length, item_lsa_value);
+	      item_end = or_pack_log_lsa (PTR_ALIGN (PTR_ALIGN (log_infos, MAX_ALIGNMENT) + total_length, MAX_ALIGNMENT),
+					  &consume->item_lsa);
 	      total_length = item_end - PTR_ALIGN (log_infos, MAX_ALIGNMENT);
 	    }
 
