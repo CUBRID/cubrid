@@ -449,10 +449,13 @@ namespace
       "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
     { "keyword.c pt_find_function_name::finfo",
       "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
+#if !defined (NDEBUG)
+    // under #ifndef NDEBUG in keyword.c: a release build has neither (the test and the objects share one NDEBUG)
     { "keyword.c pt_find_function_name::function_keyword_sorted_verified",
       "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
     { "keyword.c pt_find_keyword(char const*)::keyword_sorted_verified",
       "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
+#endif
     { "keyword.c pt_find_keyword(char const*)::kinfo",
       "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
     { "load_db.c LOADDB_LOG_FILENAME_SUFFIX",
