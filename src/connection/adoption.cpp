@@ -2828,6 +2828,31 @@ channel_done:
       return bridge_conf_token;
     }
 
+    /* the one session in the registry: what a cancel names and what it finds (false: none, or more than one) */
+    bool
+    bridge_adoption_sole_session (std::uint32_t *token, unsigned int *session_id, int *tran_index, bool *executing,
+				  bool *upload_open)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return false;
+	}
+      std::lock_guard<std::mutex> guard (m->registry_mutex);
+      if (m->registry.size () != 1)
+	{
+	  return false;
+	}
+      auto it = m->registry.begin ();
+      std::lock_guard<std::mutex> binding_guard (it->second.binding->mutex);
+      *token = it->first;
+      *session_id = it->second.binding->session_id;
+      *tran_index = it->second.binding->tran_index;
+      *executing = it->second.binding->executing;
+      *upload_open = it->second.binding->upload_open;
+      return true;
+    }
+
     /* whether the handler took its message for the session it came to last (newer than the session's) */
     bool
     bridge_adoption_conf_newer (void)

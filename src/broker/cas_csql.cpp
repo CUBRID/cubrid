@@ -531,10 +531,14 @@ csql_send_partial (SOCKET fd, csql_chunk_vec &chunks)
 	  return true;		/* the chunks stay for the last reply */
 	}
       chunks.clear ();
-      return csql_wire_send (csql_Wire, &part, 1);
+      const bool sent = csql_wire_send (csql_Wire, &part, 1);
+      UNIT_TEST_STEP ("cancel.partial.sent");
+      return sent;
     }
   chunks.clear ();
-  return net_write_stream (fd, frame.data (), (int) frame.size ()) == 0;
+  const bool sent = net_write_stream (fd, frame.data (), (int) frame.size ()) == 0;
+  UNIT_TEST_STEP ("cancel.partial.sent");
+  return sent;
 }
 
 static ssize_t
@@ -549,7 +553,8 @@ csql_capture_write (void *cookie, const char *buf, size_t size)
     }
   if (size > 0 && !*cap->overflow)
     {
-      if (*cap->total + size > CSQL_CAPTURE_FLUSH && !cap->chunks->empty () && !IS_INVALID_SOCKET (cap->fd))
+      if (!cap->chunks->empty () && !IS_INVALID_SOCKET (cap->fd)
+	  && (*cap->total + size > CSQL_CAPTURE_FLUSH || UNIT_TEST_CHOICE ("cancel.partial.now", cap, false)))
 	{
 	  if (!csql_send_partial (cap->fd, *cap->chunks))
 	    {

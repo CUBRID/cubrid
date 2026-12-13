@@ -93,6 +93,8 @@ static void csql_thin_display_wire_error (void);
 static int csql_thin_client_type (const CSQL_ARGUMENT * csql_arg);
 #endif
 
+#include "fault_injection.h"
+
 #if defined(WINDOWS)
 #include "file_io.h"		/* needed for _wyield() */
 #endif /* WINDOWS */
@@ -2565,6 +2567,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
   csql_Num_failures = 0;
   er_clear ();
   db_set_interrupt (0);
+  UNIT_TEST_STEP ("cancel.stmts.begun");
 
   if (csql_Is_interactive)
     {

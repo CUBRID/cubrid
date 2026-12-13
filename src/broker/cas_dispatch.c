@@ -62,6 +62,7 @@
 #include "cas_handle.h"
 #include "network_interface_cl.h"
 #include "query_replace.h"
+#include "fault_injection.h"
 #if defined (SERVER_MODE)
 #include "adoption.hpp"
 #include "transaction_cl.h"
@@ -824,6 +825,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
   cubconn::adoption::registry_request_begin ();
   cubconn::adoption::registry_publish_request (as_info->log_msg);
 #endif
+  UNIT_TEST_STEP ("cancel.req.begun");
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
   set_hang_check_time ();
   if (err_info.err_number == CAS_ER_STMT_POOLING)
@@ -957,6 +959,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
       logddl_write_end ();
     }
 
+  UNIT_TEST_STEP ("cancel.req.done");
 #if defined (SERVER_MODE)
   cubconn::adoption::registry_request_end (tm_Tran_index, ux_stream_is_open ());
   cubconn::adoption::registry_histogram_processed ();

@@ -823,3 +823,45 @@ foreach(directfd_test IN LISTS directfd_tests)
     set_tests_properties(${directfd_test} PROPERTIES FIXTURES_REQUIRED DIRECT_FD_PATHS_DB RESOURCE_LOCK DIRECT_FD_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# CBRD-27430-B5, ThinCancel from the server's side: a direct session of the server in the test's process, the test as
+# the tool. The tool's own mutants (no_drain, clear_on_partial) are test_thin_cancel_client_paths' items.
+add_executable(test_thin_cancel_paths test_thin_cancel_paths.cpp)
+target_link_libraries(test_thin_cancel_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_thin_cancel_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_thin_cancel_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_thin_cancel_paths CBRD-27430-B5 ThinCancel tla_ "[.]mutant-(no-drain|clear-on-partial)$")
+
+add_test(NAME tla_thincancel_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/tcpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" tcpdb)
+set_tests_properties(tla_thincancel_setup_db PROPERTIES FIXTURES_SETUP THIN_CANCEL_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B5")
+add_test(NAME tla_thincancel_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/tcpdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" tcpdb)
+set_tests_properties(tla_thincancel_cleanup_db PROPERTIES FIXTURES_CLEANUP THIN_CANCEL_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-B5")
+
+# ThinCancel from the tool's side: csql_wire.c in a CS_MODE binary, the test as the server. Only the thin csql's
+# paths; the server's mutants and the recorded rejects are test_thin_cancel_paths' items.
+add_executable(test_thin_cancel_client_paths test_thin_cancel_client_paths.cpp)
+target_link_libraries(test_thin_cancel_client_paths PRIVATE ${EP_LIBS} cubridcs GTest::gtest)
+target_compile_definitions(test_thin_cancel_client_paths PRIVATE ${COMMON_DEFS} CS_MODE)
+target_include_directories(test_thin_cancel_client_paths PRIVATE ${TEST_INCLUDES} ${EP_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_thin_cancel_client_paths CBRD-27430-B5 ThinCancel tla_client_
+  "[.](mutant-(ack-no-upload|driver-no-sid-check|exec-only|no-keep|no-sid-check)|witness-(abort-clear|idle-ack|late-kept|upload-hit|trace-upload-[a-z]+)|reject-[a-z-]+)$")
+
+get_property(thincancel_tests DIRECTORY PROPERTY TESTS)
+foreach(thincancel_test IN LISTS thincancel_tests)
+  if(thincancel_test MATCHES "^tla_ThinCancel")
+    set_property(TEST ${thincancel_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/tcpdb" "THIN_CANCEL_PATHS_DB=tcpdb")
+    set_tests_properties(${thincancel_test} PROPERTIES FIXTURES_REQUIRED THIN_CANCEL_PATHS_DB RESOURCE_LOCK THIN_CANCEL_PATHS_DB_BOOT)
+  elseif(thincancel_test MATCHES "^tla_client_ThinCancel")
+    set_property(TEST ${thincancel_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/tcc")
+  endif()
+endforeach()
