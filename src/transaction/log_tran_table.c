@@ -1832,6 +1832,11 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->has_supplemental_log = false;
   LSA_SET_NULL (&tdes->last_supp_item_lsa);
   tdes->supp_kept_ranges.clear ();
+  if (tdes->supp_kept_ranges.capacity () > 1024)
+    {
+      /* a long transaction with many INCR statements; do not keep its memory in the slot */
+      tdes->supp_kept_ranges.shrink_to_fit ();
+    }
   tdes->supp_kept_ranges_lost = false;
   tdes->supp_created_serials.clear ();
   if (tdes->ddl_sql_user_text != NULL)

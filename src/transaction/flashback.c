@@ -71,10 +71,11 @@ static LOG_LSA flashback_Range_start_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Range_end_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Issued_start_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Issued_end_lsa = LSA_INITIALIZER;
-/* what the partial rollbacks of each transaction GET_LOGINFO read undid, found by its first request; later
- * requests start in the middle of the transaction and may not see the LOG_SUPPLEMENT_ROLLBACK_TO records */
+/* what the partial rollbacks of each transaction GET_LOGINFO read undid, found by GET_SUMMARY for the transactions
+ * it saw whole or by the first request; later requests start in the middle of the transaction and may not see the
+ * LOG_SUPPLEMENT_ROLLBACK_TO records */
 // *INDENT-OFF*
-static std::unordered_map<TRANID, cdc_rollback_ranges> flashback_Undone;
+static std::unordered_map<TRANID, std::shared_ptr<cdc_rollback_ranges>> flashback_Undone;
 // *INDENT-ON*
 
 /* Buffer size for a "%d-%m-%Y:%H:%M:%S" time string. A four-digit year needs
@@ -381,6 +382,52 @@ flashback_add_rollback_to (std::unordered_map<TRANID, cdc_rollback_ranges> *undo
 // *INDENT-ON*
 
 /*
+ * flashback_keep_summary_undone - keep what the partial rollbacks of the transactions GET_SUMMARY read whole undid,
+ *                                 so that the first GET_LOGINFO for one of them need not walk it again
+ *
+ * A summary entry with a start_lsa has the first record and the commit of its transaction in the range, so the summary
+ * read all its LOG_SUPPLEMENT_ROLLBACK_TO records. If memory runs short, the first request walks the transaction.
+ */
+// *INDENT-OFF*
+static void
+flashback_keep_summary_undone (THREAD_ENTRY * thread_p, const FLASHBACK_SUMMARY_CONTEXT * context,
+			       std::unordered_map<TRANID, cdc_rollback_ranges> *undone)
+{
+  log_extract_owner_lock (&flashback_Owner);
+  if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p))
+    {
+      try
+	{
+	  /* the transactions without a partial rollback share one empty set, so a session that sums up many
+	   * transactions does not hold a set for each */
+	  static const auto none = std::make_shared<cdc_rollback_ranges> ();
+
+	  for (const auto &entry : context->summary_list)
+	    {
+	      const FLASHBACK_SUMMARY_ENTRY &summary = entry.second;
+
+	      if (LSA_ISNULL (&summary.start_lsa) || summary.num_insert + summary.num_update + summary.num_delete == 0)
+		{
+		  /* started before the range, or has no change to show */
+		  continue;
+		}
+
+	      auto it = undone->find (entry.first);
+	      flashback_Undone[entry.first] = (it != undone->end ()
+					       ? std::make_shared<cdc_rollback_ranges> (std::move (it->second))
+					       : none);
+	    }
+	}
+      catch (const std::bad_alloc &)
+	{
+	  /* the transactions not kept are walked by their first requests */
+	}
+    }
+  log_extract_owner_unlock (&flashback_Owner);
+}
+// *INDENT-ON*
+
+/*
  * flashback_make_summary - read log volumes within the range of start_lsa and end_lsa then make summary information
  *
  * return                : error code
@@ -534,9 +581,11 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 
 	    LOG_READ_ADD_ALIGN (thread_p, sizeof (*supplement), &process_lsa, log_page_p);
 
-	    if (rec_type != LOG_SUPPLEMENT_TRAN_USER)
+	    if (rec_type != LOG_SUPPLEMENT_TRAN_USER && rec_type != LOG_SUPPLEMENT_ROLLBACK_TO)
 	      {
-		/* the transaction logs its user only once, so a partial rollback does not take the user away */
+		/* the transaction logs its user only once, so a partial rollback does not take the user away. A
+		 * LOG_SUPPLEMENT_ROLLBACK_TO inside an outer rollback still tells the kept ranges in it, which the
+		 * outer one does not carry again (log_append_supplemental_rollback_to). */
 		// *INDENT-OFF*
 		auto undone_it = undone.find (trid);
 		// *INDENT-ON*
@@ -660,6 +709,8 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 	    }
 	}
     }
+
+  flashback_keep_summary_undone (thread_p, context, &undone);
 
 exit:
   if (supplement_data != NULL)
@@ -939,7 +990,17 @@ flashback_scan_transaction (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT *
       return ER_CDC_INVALID_LOG_LSA;
     }
 
-  context->undone.clear ();
+  // *INDENT-OFF*
+  try
+    {
+      context->undone = std::make_shared<cdc_rollback_ranges> ();
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cdc_rollback_ranges));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  // *INDENT-ON*
 
   LSA_COPY (&process_lsa, &context->end_lsa);
 
@@ -1010,7 +1071,7 @@ flashback_scan_transaction (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT *
 		{
 		  goto error;
 		}
-	      error = context->undone.add_rollback_to (rollback_start_lsa, cur_log_rec_lsa, kept);
+	      error = context->undone->add_rollback_to (rollback_start_lsa, cur_log_rec_lsa, kept);
 	      if (error != NO_ERROR)
 		{
 		  goto error;
@@ -1048,18 +1109,8 @@ flashback_get_undone (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * conte
       // *INDENT-ON*
       if (it != flashback_Undone.end ())
 	{
-	  // *INDENT-OFF*
-	  try
-	    {
-	      context->undone = it->second;
-	      found = true;
-	    }
-	  catch (const std::bad_alloc &)
-	    {
-	      /* the caller scans the transaction again and reports the error if memory is still short */
-	      context->undone.clear ();
-	    }
-	  // *INDENT-ON*
+	  context->undone = it->second;
+	  found = true;
 	}
     }
   log_extract_owner_unlock (&flashback_Owner);
@@ -1163,8 +1214,9 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 
   if (LSA_ISNULL (&context->start_lsa) || !flashback_get_undone (thread_p, context))
     {
-      /* The first request for the transaction gives its commit as the end; flashback_scan_transaction rejects any
-       * other end, so a request from the middle of a transaction the session has not scanned fails. */
+      /* Not kept by the summary (the transaction started before its range) nor by an earlier request: the first
+       * request for the transaction gives its commit as the end; flashback_scan_transaction rejects any other end, so
+       * a request from the middle of a transaction the session has not scanned fails. */
       bool find_start = LSA_ISNULL (&context->start_lsa);
 
       error = flashback_scan_transaction (thread_p, context, find_start);
@@ -1260,7 +1312,7 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
       LOG_READ_ADD_ALIGN (thread_p, sizeof (*log_rec_header), &process_lsa, log_page_p);
 
       /* only the DML records are read below, so judging every supplemental record judges only items */
-      if (trid == context->trid && log_type == LOG_SUPPLEMENTAL_INFO && !context->undone.is_undone (cur_log_rec_lsa))
+      if (trid == context->trid && log_type == LOG_SUPPLEMENTAL_INFO && !context->undone->is_undone (cur_log_rec_lsa))
 	{
 	  LOG_REC_SUPPLEMENT *supplement;
 	  int supplement_length;

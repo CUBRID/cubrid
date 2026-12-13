@@ -5394,7 +5394,7 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
    * skipped. The ones that end before start_lsa are out of the rollback. The ranges are in the order of their ends
    * (log_note_supplemental_kept_range appends them at their end records), so the ones in the rollback come last. */
   // *INDENT-OFF*
-  const auto &ranges = tdes->supp_kept_ranges;
+  auto &ranges = tdes->supp_kept_ranges;
   assert (std::is_sorted (ranges.begin (), ranges.end (),
                           [] (const log_lsa_range &a, const log_lsa_range &b) { return a.second < b.second; }));
   const auto first_kept = std::partition_point (ranges.begin (), ranges.end (),
@@ -5402,6 +5402,7 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
                                                 {
                                                   return !(*start_lsa < kept.second);
                                                 });
+  const size_t first_kept_index = (size_t) (first_kept - ranges.begin ());
   // *INDENT-ON*
   num_kept = (int) (ranges.end () - first_kept);
 
@@ -5440,7 +5441,13 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
     {
       /* The undone changes would be given as committed ones. */
       assert_release (false);
+      return;
     }
+
+  /* This record has told the kept ranges in its rollback. An outer rollback need not tell them again: an item in
+   * them lies in the span of this record, the innermost one that holds it, and this record decides it. Without this,
+   * a rollback repeated to the same savepoint would log the same ranges each time. */
+  ranges.resize (first_kept_index);
 }
 
 /*
@@ -5487,14 +5494,14 @@ log_note_supplemental_kept_range (LOG_TDES * tdes, const LOG_REC_SYSOP_END * sys
     case LOG_SYSOP_END_LOGICAL_UNDO:
     case LOG_SYSOP_END_LOGICAL_MVCC_UNDO:
       {
-	// *INDENT-OFF*
-	auto &ranges = tdes->supp_kept_ranges;
-	ranges.erase (std::remove_if (ranges.begin (), ranges.end (),
-				      [sysop_end] (const log_lsa_range &kept)
-				      {
-					return sysop_end->lastparent_lsa <= kept.first;
-				      }), ranges.end ());
-	// *INDENT-ON*
+	/* The ranges in this system operation are undone with it. They are the last ones: the ranges are in the
+	 * order of their ends and system operations nest, so the ones that end in it also start in it. */
+	auto & ranges = tdes->supp_kept_ranges;
+	while (!ranges.empty () && !(ranges.back ().first < sysop_end->lastparent_lsa))
+	  {
+	    ranges.pop_back ();
+	  }
+	assert (ranges.empty () || !(sysop_end->lastparent_lsa < ranges.back ().second));
       }
       break;
 
@@ -12453,22 +12460,66 @@ cdc_check_log_page (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * ls
 
 // *INDENT-OFF*
 void
-cdc_rollback_ranges::add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa)
+nested_lsa_ranges::insert (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa)
 {
   assert (start_lsa < end_lsa);
 
-  /* keep the ranges an outer one holds too: a committed system operation inside the outer range may hold them */
-  auto it = std::lower_bound (m_ranges.begin (), m_ranges.end (), start_lsa,
-                              [] (const log_lsa_range &range, const LOG_LSA &lsa)
+  /* by start, and the longer one first at the same start */
+  auto it = std::lower_bound (m_ranges.begin (), m_ranges.end (), log_lsa_range (start_lsa, end_lsa),
+                              [] (const log_lsa_range &a, const log_lsa_range &b)
                               {
-                                return range.first < lsa;
+                                return a.first < b.first || (a.first == b.first && b.second < a.second);
                               });
-
   if (it != m_ranges.end () && it->first == start_lsa && it->second == end_lsa)
     {
       return;
     }
-  m_ranges.emplace (it, start_lsa, end_lsa);
+  m_ranges.insert (it, log_lsa_range (start_lsa, end_lsa));
+  m_parents_valid = false;
+}
+
+void
+nested_lsa_ranges::link_parents () const
+{
+  std::vector<int> open;
+
+  m_parents.resize (m_ranges.size ());
+  for (int i = 0; i < (int) m_ranges.size (); i++)
+    {
+      while (!open.empty () && !(m_ranges[i].second <= m_ranges[open.back ()].second))
+	{
+	  open.pop_back ();
+	}
+      m_parents[i] = open.empty () ? -1 : open.back ();
+      open.push_back (i);
+    }
+  m_parents_valid = true;
+}
+
+int
+nested_lsa_ranges::innermost_holding (const LOG_LSA &lsa) const
+{
+  auto it = std::partition_point (m_ranges.begin (), m_ranges.end (),
+                                  [&lsa] (const log_lsa_range &range)
+                                  {
+                                    return range.first < lsa;
+                                  });
+  int i = (int) (it - m_ranges.begin ()) - 1;
+
+  if (i < 0 || lsa < m_ranges[i].second)
+    {
+      /* flashback walking backward judges a record before the ranges that end before it are added: no parent */
+      return i;
+    }
+  if (!m_parents_valid)
+    {
+      link_parents ();
+    }
+  while (i >= 0 && !(lsa < m_ranges[i].second))
+    {
+      i = m_parents[i];
+    }
+  return i;
 }
 
 /*
@@ -12482,13 +12533,15 @@ cdc_rollback_ranges::add_rollback_to (const LOG_LSA &start_lsa, const LOG_LSA &e
 {
   try
     {
-      add (start_lsa, end_lsa);
-      m_kept.insert (m_kept.end (), kept.begin (), kept.end ());
+      m_ranges.insert (start_lsa, end_lsa);
+      for (const auto &range : kept)
+	{
+	  m_kept.insert (range.first, range.second);
+	}
     }
   catch (const std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (m_ranges.size () + m_kept.size () + kept.size () + 1) * sizeof (kept[0]));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (kept.size () + 1) * sizeof (kept[0]));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
@@ -12504,32 +12557,22 @@ cdc_rollback_ranges::add_rollback_to (const LOG_LSA &start_lsa, const LOG_LSA &e
 bool
 cdc_rollback_ranges::is_undone (const LOG_LSA &lsa) const
 {
-  /* Ranges are nested or disjoint, so going back from the last range that starts before lsa, the first one that
-   * holds lsa is the innermost. */
-  auto it = std::lower_bound (m_ranges.begin (), m_ranges.end (), lsa,
-                              [] (const log_lsa_range &range, const LOG_LSA &lsa)
-                              {
-                                return range.first < lsa;
-                              });
-  while (it != m_ranges.begin ())
+  int r = m_ranges.innermost_holding (lsa);
+
+  if (r < 0)
     {
-      it--;
-      if (lsa < it->second)
-	{
-	  /* A kept range inside this range stays; one that holds this range is a system operation this rollback was
-	   * inside of. A kept range may start right at the start of the range, so compare the ends. */
-	  for (const auto &kept : m_kept)
-	    {
-	      if (!(kept.first < it->first) && kept.second < it->second && kept.first < lsa && lsa < kept.second)
-		{
-		  return false;
-		}
-	    }
-	  return true;
-	}
+      return false;
     }
 
-  return false;
+  /* A kept range inside the range stays; one that holds the range is a system operation the rollback was inside of.
+   * The kept ranges that hold lsa nest, so if the innermost one is not inside the range, none is. A kept range may
+   * start right at the start of the range, so compare the ends. */
+  int k = m_kept.innermost_holding (lsa);
+  if (k >= 0 && !(m_kept[k].first < m_ranges[r].first) && m_kept[k].second < m_ranges[r].second)
+    {
+      return false;
+    }
+  return true;
 }
 // *INDENT-ON*
 
@@ -15603,7 +15646,9 @@ error:
  *
  * NOTE: | dcl header (CDC_ROLLBACK_TO, no time is logged for it: 0) | rollback_start_lsa | num_kept |
  *       (kept start, kept end) * num_kept |. The receiver drops the items of the transaction whose lsa is between
- *       rollback_start_lsa and the lsa of this item, but the ones in a kept range of any partial rollback of it.
+ *       rollback_start_lsa and the lsa of this item, but the ones in a kept range of the innermost such span. An
+ *       outer partial rollback does not carry the kept ranges an inner one has told, so the receiver keeps every
+ *       ROLLBACK_TO of the transaction until its end.
  */
 // *INDENT-OFF*
 static int

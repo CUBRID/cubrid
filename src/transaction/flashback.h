@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <queue>
@@ -117,8 +118,9 @@ typedef struct flashback_loginfo_context
   // *INDENT-OFF*
   std::unordered_set<OID> classoid_set;
   std::queue<CDC_LOGINFO_ENTRY *> loginfo_queue;
+  /* what the partial rollbacks of the transaction undid; shared with the session, not changed once made */
+  std::shared_ptr<cdc_rollback_ranges> undone;
   // *INDENT-ON*
-  cdc_rollback_ranges undone;	/* what the partial rollbacks of the transaction undid */
 } FLASHBACK_LOGINFO_CONTEXT;
 
 extern int flashback_verify_time (THREAD_ENTRY * thread_p, time_t * start_time, time_t * end_time, LOG_LSA * start_lsa,

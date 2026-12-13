@@ -43,6 +43,7 @@
 #include "thread_compat.hpp"
 
 #include <time.h>
+#include <deque>
 #include <utility>
 #include <vector>
 
@@ -363,6 +364,39 @@ extern void cdc_wakeup_consumer ();
  * Only the item records (the DML and DDL supplemental records) are judged by is_undone. LOG_SUPPLEMENT_TRAN_USER is
  * logged once before the first item of the transaction and names the user of the later items too, so it stays.
  */
+/*
+ * nested_lsa_ranges - log ranges that are disjoint or nested, to find the innermost one that holds an lsa
+ *
+ * They are sorted by start, and a range comes before the ones it holds (a longer one first at the same start), so the
+ * range that holds another comes before it. innermost_holding looks at the last range that starts before the lsa and,
+ * when it does not hold the lsa, goes to the range that holds it: a range before it that holds the lsa holds it too.
+ */
+class nested_lsa_ranges
+{
+  public:
+    void insert (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa);
+    /* index of the innermost range that holds lsa (start < lsa < end), or -1 */
+    int innermost_holding (const LOG_LSA &lsa) const;
+    const log_lsa_range &operator[] (int i) const
+    {
+      return m_ranges[i];
+    }
+    void clear ()
+    {
+      m_ranges.clear ();
+      m_parents.clear ();
+      m_parents_valid = true;
+    }
+
+  private:
+    void link_parents () const;
+
+    std::deque<log_lsa_range> m_ranges;	/* flashback adds them backward, mostly at the front */
+    /* index of the range that holds each one, or -1; made when first needed after an insert */
+    mutable std::vector<int> m_parents;
+    mutable bool m_parents_valid = true;
+};
+
 class cdc_rollback_ranges
 {
   public:
@@ -376,11 +410,9 @@ class cdc_rollback_ranges
     }
 
   private:
-    void add (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa);
-
-    std::vector<log_lsa_range> m_ranges;	/* (start, end), nested or disjoint, sorted by start */
-    /* committed system operations of the transaction: every partial rollback skips them */
-    std::vector<log_lsa_range> m_kept;
+    nested_lsa_ranges m_ranges;	/* (start, end) of the partial rollbacks */
+    /* committed system operations the partial rollbacks skipped (system operations nest too) */
+    nested_lsa_ranges m_kept;
 };
 // *INDENT-ON*
 
