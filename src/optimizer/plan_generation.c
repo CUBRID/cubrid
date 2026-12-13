@@ -3663,6 +3663,7 @@ preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
 	  xasl->projected_size = (plan->info)->projected_size;
 	  /* If no aggregate function, group_rows is the same as cardinality. */
 	  xasl->cardinality = (plan->info)->group_rows;
+	  xasl->scan_cardinality = (plan->info)->cardinality;
 	}
     }
 

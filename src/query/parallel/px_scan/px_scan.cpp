@@ -396,21 +396,30 @@ extern "C"
   /*
    * reserve_scan_workers () - reserve the workers of a parallel scan
    *   return: the worker manager, or nullptr for a serial scan
-   *   needs_helper (in): the workers call a stored procedure not declared PARALLEL_ENABLE
-   *     (ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER)
+   *   spec (in): the spec of the scan
+   *   helper_merges (out): the workers have helper connections for ACCESS_SPEC_FLAG_PARALLEL_HELPER_MERGES: they
+   *     build and merge the list
    *
-   * Note: with needs_helper the scan has a helper connection for each worker, so its degree is the number of
-   *   helper connections it gets, and with fewer than two it runs serially as it did before helper connections.
-   *   The worker manager holds them and gives them back with the workers.
+   * Note: the workers of a scan whose predicate calls a stored procedure not declared PARALLEL_ENABLE
+   *   (ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER) have a helper connection each, so the degree of the scan is the
+   *   number of helper connections it gets, and with fewer than two it runs serially as it did before helper
+   *   connections. The worker manager holds them and gives them back with the workers.
+   *   A scan with such a procedure only in its output list (ACCESS_SPEC_FLAG_PARALLEL_HELPER_MERGES alone) takes
+   *   helper connections the same way, for its workers to evaluate the output list; with fewer than two it
+   *   reserves workers without them, and the thread that opened it evaluates the output list as before.
    */
   static parallel_query::worker_manager *
-  reserve_scan_workers (THREAD_ENTRY *thread_p, QUERY_ID query_id, bool needs_helper, int num_parallel_threads)
+  reserve_scan_workers (THREAD_ENTRY *thread_p, QUERY_ID query_id, const ACCESS_SPEC_TYPE *spec,
+			int num_parallel_threads, bool *helper_merges)
   {
+    const bool needs_helper = ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER);
+    const bool wants_helper = needs_helper || ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_HELPER_MERGES);
     parallel_query::worker_manager *worker_manager_p;
     cubpl::session *helper_session = nullptr;
     int helper_channels = 0;
 
-    if (needs_helper)
+    *helper_merges = false;
+    if (wants_helper)
       {
 	if (may_take_helper_connections (thread_p, query_id))
 	  {
@@ -422,9 +431,15 @@ extern "C"
 	  }
 	if (helper_channels == 0)
 	  {
-	    return nullptr;
+	    if (needs_helper)
+	      {
+		return nullptr;
+	      }
 	  }
-	num_parallel_threads = helper_channels;
+	else
+	  {
+	    num_parallel_threads = helper_channels;
+	  }
       }
 
     worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
@@ -433,6 +448,7 @@ extern "C"
 	if (worker_manager_p != nullptr)
 	  {
 	    worker_manager_p->hold_callback_channels (helper_session, helper_channels);
+	    *helper_merges = ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_HELPER_MERGES);
 	  }
 	else
 	  {
@@ -449,6 +465,7 @@ extern "C"
 				QUERY_ID query_id, const FILE_FTAB_COLLECTOR *page_list, int num_data_pages)
   {
     parallel_query::worker_manager *worker_manager_p = nullptr;
+    bool helper_merges = false;
     int num_parallel_threads;
     int error = NO_ERROR;
 
@@ -538,9 +555,7 @@ extern "C"
 	return NO_ERROR;
       }
 
-    worker_manager_p = reserve_scan_workers (thread_p, query_id,
-		       ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER),
-		       num_parallel_threads);
+    worker_manager_p = reserve_scan_workers (thread_p, query_id, spec, num_parallel_threads, &helper_merges);
     if (worker_manager_p == nullptr)
       {
 	/* try single-thread heap scan */
@@ -552,11 +567,12 @@ extern "C"
     num_parallel_threads = worker_manager_p->get_reserved_workers ();
 
     /* should check LIST_MERGE in checker */
-    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST))
+    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST)
+	|| (helper_merges && xasl->type != BUILDVALUE_PROC))
       {
 	scan_id->s.phsid.result_type = parallel_scan::RESULT_TYPE::MERGEABLE_LIST;
       }
-    else if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT))
+    else if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT) || helper_merges)
       {
 	scan_id->s.phsid.result_type = parallel_scan::RESULT_TYPE::BUILDVALUE_OPT;
       }
@@ -962,6 +978,7 @@ extern "C"
 				XASL_NODE *xasl, QUERY_ID query_id)
   {
     parallel_query::worker_manager *worker_manager_p = nullptr;
+    bool helper_merges = false;
     int num_parallel_threads;
     int error = NO_ERROR;
 
@@ -1028,9 +1045,7 @@ extern "C"
 	return NO_ERROR;
       }
 
-    worker_manager_p = reserve_scan_workers (thread_p, query_id,
-		       ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER),
-		       num_parallel_threads);
+    worker_manager_p = reserve_scan_workers (thread_p, query_id, spec, num_parallel_threads, &helper_merges);
     if (worker_manager_p == nullptr)
       {
 	/* try single-thread list scan */
@@ -1043,11 +1058,12 @@ extern "C"
 
     /* local result type: pllsid_parallel overlaps llsid; keep llsid intact until open() succeeds. */
     parallel_scan::RESULT_TYPE local_result_type;
-    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST))
+    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST)
+	|| (helper_merges && xasl->type != BUILDVALUE_PROC))
       {
 	local_result_type = parallel_scan::RESULT_TYPE::MERGEABLE_LIST;
       }
-    else if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT))
+    else if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT) || helper_merges)
       {
 	local_result_type = parallel_scan::RESULT_TYPE::BUILDVALUE_OPT;
       }
@@ -1516,6 +1532,7 @@ extern "C"
   scan_try_promote_parallel_index_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
   {
     parallel_query::worker_manager *worker_manager_p = nullptr;
+    bool helper_merges = false;
     int num_parallel_threads;
     int error = NO_ERROR;
 
@@ -1596,9 +1613,7 @@ extern "C"
 	  }
       }
 
-    worker_manager_p = reserve_scan_workers (thread_p, query_id,
-		       ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER),
-		       num_parallel_threads);
+    worker_manager_p = reserve_scan_workers (thread_p, query_id, spec, num_parallel_threads, &helper_merges);
     if (worker_manager_p == nullptr)
       {
 	assert (scan_id->type == S_INDX_SCAN);
@@ -1610,11 +1625,12 @@ extern "C"
 
     /* local result type: pisid overlaps isid; keep isid intact until open() succeeds. */
     parallel_scan::RESULT_TYPE local_result_type;
-    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST))
+    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST)
+	|| (helper_merges && xasl->type != BUILDVALUE_PROC))
       {
 	local_result_type = parallel_scan::RESULT_TYPE::MERGEABLE_LIST;
       }
-    else if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT))
+    else if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT) || helper_merges)
       {
 	local_result_type = parallel_scan::RESULT_TYPE::BUILDVALUE_OPT;
       }

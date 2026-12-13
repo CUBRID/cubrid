@@ -53,6 +53,17 @@ namespace parallel_scan
    * scan serial as the same access in the block itself does */
   const possible_flags SESSION_STATE_ACCESS = 0x1 << 4;
   const possible_flags SUBQUERY_BLOCKERS = CANNOT_RUN_IN_WORKER | SESSION_STATE_ACCESS;
+  /* set with CANNOT_LIST_MERGE by every reason for it but one: an SP not declared PARALLEL_ENABLE written in the
+   * output list. A worker with a helper connection can call that one, so a block with CANNOT_LIST_MERGE alone has
+   * its list built and merged by the workers when they have helper connections
+   * (ACCESS_SPEC_FLAG_PARALLEL_HELPER_MERGES). */
+  const possible_flags CANNOT_LIST_MERGE_WITH_HELPER = 0x1 << 5;
+  const possible_flags NEVER_LIST_MERGE = CANNOT_LIST_MERGE | CANNOT_LIST_MERGE_WITH_HELPER;
+  /* The helper connections are worth taking for an SP of the output list or of an aggregate argument only when
+   * the scan is expected to give it this many rows. They take time to come, and a statement that the SP runs
+   * cannot take any while this scan holds them: with a few rows the thread that opened the scan calls the SP, as
+   * before. As QO_PARALLEL_DRIVE_MIN_ROWS (query_planner.c). */
+  const double HELPER_MERGES_MIN_ROWS = 256.0;
 
   static bool
   is_buildvalue_opt_supported_function (FUNC_CODE function)
@@ -103,6 +114,13 @@ namespace parallel_scan
   thread_local XASL_NODE *spec_owner_block = nullptr;
   thread_local XASL_NODE *spec_pred_block = nullptr;
   thread_local std::unordered_set<XASL_NODE *> xasl_needs_helper;
+  /* An SP not declared PARALLEL_ENABLE in an aggregate argument of a BUILDVALUE block keeps the workers from
+   * aggregating (ACCESS_SPEC_FLAG_BUILDVALUE_OPT). With helper connections they can call it, so such a block is
+   * noted in xasl_helper_aggregates when nothing else keeps them from it, for
+   * ACCESS_SPEC_FLAG_PARALLEL_HELPER_MERGES.
+   *   agg_arg_sp: where to note such an SP, while the aggregate arguments of a block are being checked */
+  thread_local bool *agg_arg_sp = nullptr;
+  thread_local std::unordered_set<XASL_NODE *> xasl_helper_aggregates;
 
   /* cycle guard for the process_* recursion. */
   thread_local std::unordered_set<XASL_NODE *> xasl_processing_set;
@@ -258,12 +276,15 @@ namespace parallel_scan
 
     if (arg->xasl)
       {
-	/* a subquery of the predicate is not the predicate itself */
+	/* a subquery of the predicate is not the predicate itself, nor is one of an aggregate argument the argument */
 	XASL_NODE *saved_spec_pred_block = spec_pred_block;
+	bool *saved_agg_arg_sp = agg_arg_sp;
 
 	spec_pred_block = nullptr;
+	agg_arg_sp = nullptr;
 	temp = sibling_check<is_outptr_list> (arg->xasl);
 	spec_pred_block = saved_spec_pred_block;
+	agg_arg_sp = saved_agg_arg_sp;
 	result |= temp & SESSION_STATE_ACCESS;
 	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	  {
@@ -274,7 +295,7 @@ namespace parallel_scan
 	if (is_flag_set (temp, CANNOT_RUN_IN_WORKER))
 	  {
 	    set_flag (result, CANNOT_RUN_IN_WORKER);
-	    set_flag (result, is_outptr_list ? CANNOT_LIST_MERGE : CANNOT_PARALLEL_SCAN);
+	    set_flag (result, is_outptr_list ? NEVER_LIST_MERGE : CANNOT_PARALLEL_SCAN);
 	  }
       }
 
@@ -322,6 +343,10 @@ namespace parallel_scan
 	      {
 		xasl_needs_helper.insert (spec_pred_block);
 	      }
+	    else if (agg_arg_sp != nullptr)
+	      {
+		*agg_arg_sp = true;
+	      }
 	    else
 	      {
 		set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -350,7 +375,7 @@ namespace parallel_scan
 	  }
 	else
 	  {
-	    set_flag (result, CANNOT_LIST_MERGE);
+	    set_flag (result, NEVER_LIST_MERGE);
 	  }
 	break;
       default:
@@ -658,7 +683,7 @@ namespace parallel_scan
      * the leader, or the worker fails the query on it (CBRD-27674) */
     if (!worker_opens (arg))
       {
-	set_flag (result, CANNOT_LIST_MERGE);
+	set_flag (result, NEVER_LIST_MERGE);
 	set_flag (result, CANNOT_BUILDVALUE_OPT);
       }
     if (arg->type == TARGET_CLASS || arg->type == TARGET_LIST)
@@ -770,7 +795,7 @@ namespace parallel_scan
 
     if (sibling->connect_by_ptr)
       {
-	set_flag (result, CANNOT_LIST_MERGE);
+	set_flag (result, NEVER_LIST_MERGE);
       }
 
     if (sibling->after_join_pred)
@@ -796,7 +821,7 @@ namespace parallel_scan
     if ((sibling->instnum_pred || sibling->instnum_val) && !is_renumberable_instnum (sibling)
 	&& !is_atomic_instnum_eligible (sibling))
       {
-	set_flag (result, CANNOT_LIST_MERGE);
+	set_flag (result, NEVER_LIST_MERGE);
       }
 
     for (ACCESS_SPEC_TYPE *specp = sibling->spec_list; specp; specp = specp->next)
@@ -1028,6 +1053,7 @@ namespace parallel_scan
 
     possible_flags result = 0, temp = 0;
     bool buildvalue_opt = false;
+    bool agg_sp = false;
     switch (arg->type)
       {
       case BUILDLIST_PROC:
@@ -1039,7 +1065,7 @@ namespace parallel_scan
 	break;
       case BUILDVALUE_PROC:
 	/* agg-less buildvalue too: MERGEABLE_LIST would misread proc.buildlist in result_handler init. */
-	set_flag (result, CANNOT_LIST_MERGE);
+	set_flag (result, NEVER_LIST_MERGE);
 	if (arg->proc.buildvalue.agg_list)
 	  {
 	    buildvalue_opt = true;
@@ -1052,7 +1078,9 @@ namespace parallel_scan
 		    buildvalue_opt = false;
 		    break;
 		  }
+		agg_arg_sp = &agg_sp;
 		temp |= check<false> (agg_it);
+		agg_arg_sp = nullptr;
 		if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 		  {
 		    buildvalue_opt = false;
@@ -1160,7 +1188,7 @@ namespace parallel_scan
 
     if (arg->connect_by_ptr)
       {
-	set_flag (result, CANNOT_LIST_MERGE);
+	set_flag (result, NEVER_LIST_MERGE);
 	buildvalue_opt = false;
       }
 
@@ -1193,7 +1221,7 @@ namespace parallel_scan
 	buildvalue_opt = false;
 	if (!is_renumberable_instnum (arg) && !is_atomic_instnum_eligible (arg))
 	  {
-	    set_flag (result, CANNOT_LIST_MERGE);
+	    set_flag (result, NEVER_LIST_MERGE);
 	  }
       }
 
@@ -1217,6 +1245,16 @@ namespace parallel_scan
 	result |= check<false> (specp);
       }
 
+    if (buildvalue_opt && agg_sp)
+      {
+	/* the workers aggregate only with helper connections, if nothing else (a joined scan they do not open) keeps
+	 * them from it */
+	buildvalue_opt = false;
+	if (!is_flag_set (result, CANNOT_BUILDVALUE_OPT))
+	  {
+	    xasl_helper_aggregates.insert (arg);
+	  }
+      }
     if (!buildvalue_opt)
       {
 	set_flag (result, CANNOT_BUILDVALUE_OPT);
@@ -1412,15 +1450,31 @@ namespace parallel_scan
 	    else
 	      {
 		const bool nonlinked_dptr = has_nonlinked_dptr (arg);
+		/* the workers can build the list, or aggregate, if they have helper connections */
+		const bool helper_merges = ((!is_flag_set (result, CANNOT_LIST_MERGE_WITH_HELPER)
+					     || xasl_helper_aggregates.find (arg) != xasl_helper_aggregates.end ())
+					    && arg->scan_cardinality >= HELPER_MERGES_MIN_ROWS);
 
 		/* list merge blocked → row-by-row fallback. */
 		for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
 		  {
 		    ACCESS_SPEC_UNSET_FLAG (specp, ACCESS_SPEC_FLAG_MERGEABLE_LIST);
+		    if (helper_merges)
+		      {
+			ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_PARALLEL_HELPER_MERGES);
+		      }
 		    if (nonlinked_dptr || specp->type == TARGET_LIST
 			|| (specp->type == TARGET_CLASS && specp->access == ACCESS_METHOD_INDEX))
 		      {
-			ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+			if (helper_merges)
+			  {
+			    /* no row-by-row for it: serial without helper connections */
+			    ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER);
+			  }
+			else
+			  {
+			    ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+			  }
 		      }
 		  }
 	      }
@@ -1572,6 +1626,7 @@ scan_check_parallel_scan_possible (XASL_NODE *xasl)
   parallel_scan::xasl_check_cache.clear ();
   parallel_scan::xasl_processing_set.clear ();
   parallel_scan::xasl_needs_helper.clear ();
+  parallel_scan::xasl_helper_aggregates.clear ();
   for (auto &cache : parallel_scan::xasl_sibling_check_cache)
     {
       cache.clear ();
@@ -1582,6 +1637,7 @@ scan_check_parallel_scan_possible (XASL_NODE *xasl)
   parallel_scan::xasl_check_cache.clear ();
   parallel_scan::xasl_processing_set.clear ();
   parallel_scan::xasl_needs_helper.clear ();
+  parallel_scan::xasl_helper_aggregates.clear ();
   for (auto &cache : parallel_scan::xasl_sibling_check_cache)
     {
       cache.clear ();
