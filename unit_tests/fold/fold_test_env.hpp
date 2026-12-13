@@ -31,6 +31,7 @@
 
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -50,6 +51,7 @@
 #include <string>
 #include <chrono>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -850,10 +852,77 @@ namespace fold_test
       int m_fd = -1;
   };
 
+  // An item killed at its ctest TIMEOUT leaves no trace of where it stood: a binary still running after
+  // FOLD_TEST_STACKS_AFTER seconds (50, under the TIMEOUT of 60) lists its children and the programs of its slot's
+  // roots and prints its own and its children's stacks (gdb); the roots' daemons only 7 s later, since gdb stops a
+  // process while it reads it and a loaded HA item passes at up to 59 s.
+  inline void stacks_on_hang ()
+  {
+    std::thread ([]
+    {
+      std::this_thread::sleep_for (std::chrono::seconds (std::stoi (env_or ("FOLD_TEST_STACKS_AFTER", "50"))));
+      const std::string self = std::to_string (getpid ()), root_mark = "CUBRID=" + env_or ("FOLD_TEST_RUN_DIR", "") + "/",
+			slot = "-" + env_or ("FOLD_TEST_PORT", "0");
+      std::vector<std::string> pids = {self}, daemons;
+      fprintf (stderr, "fold_test: process %s still runs; its children and the programs of its roots:\n", self.c_str ());
+      for (const auto &entry : fs::directory_iterator ("/proc"))
+	{
+	  const std::string pid = entry.path ().filename ().string ();
+	  if (pid.find_first_not_of ("0123456789") != std::string::npos || pid == self)
+	    {
+	      continue;
+	    }
+	  const std::string stat = read_file (entry.path () / "stat");
+	  const size_t after_name = stat.rfind (')');
+	  int parent = 0;
+	  bool ours = after_name != std::string::npos && sscanf (stat.c_str () + after_name + 1, " %*c %d", &parent) == 1
+		      && std::to_string (parent) == self;
+	  const std::string environment = read_file (entry.path () / "environ");
+	  for (size_t at = 0; !ours && at < environment.size (); at += strlen (environment.c_str () + at) + 1)
+	    {
+	      const std::string variable = environment.c_str () + at;
+	      ours = variable.rfind (root_mark, 0) == 0 && variable.size () > slot.size ()
+		     && variable.compare (variable.size () - slot.size (), slot.size (), slot) == 0;
+	    }
+	  if (ours)
+	    {
+	      std::string command = read_file (entry.path () / "cmdline");
+	      std::replace (command.begin (), command.end (), '\0', ' ');
+	      fprintf (stderr, "  pid %s ppid %d wchan %s: %s\n", pid.c_str (), parent,
+		       read_file (entry.path () / "wchan").c_str (), command.c_str ());
+	      (std::to_string (parent) == self ? pids : daemons).push_back (pid);
+	    }
+	}
+      const auto print_stacks = [] (const std::vector<std::string> &of)
+      {
+	for (const auto &pid : of)
+	  {
+	    fprintf (stderr, "fold_test: the stacks of %s:\n", pid.c_str ());
+	    fflush (NULL);
+	    const pid_t child = fork ();
+	    if (child == 0)
+	      {
+		execlp ("gdb", "gdb", "-p", pid.c_str (), "-batch", "-nx", "-ex", "set pagination off", "-ex",
+			"thread apply all bt 30", (char *) NULL);
+		_exit (127);
+	      }
+	    if (child > 0)
+	      {
+		(void) waitpid (child, NULL, 0);
+	      }
+	  }
+      };
+      print_stacks (pids);
+      std::this_thread::sleep_for (std::chrono::seconds (7));
+      print_stacks (daemons);
+    }).detach ();
+  }
+
   // main () of a test binary: a skipped test (a fixture that failed) is a failure, never a pass.
   inline int run_all (int argc, char **argv, ::testing::Environment *environment)
   {
     ::testing::InitGoogleTest (&argc, argv);
+    stacks_on_hang ();
     ::testing::AddGlobalTestEnvironment (environment);
     const int failed = RUN_ALL_TESTS ();
     const auto *unit = ::testing::UnitTest::GetInstance ();
