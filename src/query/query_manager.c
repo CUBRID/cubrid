@@ -383,6 +383,7 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   query_p->query_flag = 0;
   query_p->is_holdable = false;
   query_p->includes_tde_class = false;
+  query_p->is_section_member = false;
   query_p->xasl_unpack_info = NULL;
 
 #if defined (NDEBUG)
@@ -1570,6 +1571,9 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
   /* initialize query entry */
   XASL_ID_COPY (&query_p->xasl_id, xasl_id_p);
   query_p->xasl_ent = xasl_cache_entry_p;
+  query_p->is_section_member = (xasl_cache_entry_p->stream.buffer != NULL
+				&& (xasl_stream_get_stmt_flags (xasl_cache_entry_p->stream.buffer)
+				    & XASL_STMT_SECTION_MEMBER) != 0);
   if (cached_result)
     {
       query_p->list_ent = list_cache_entry_p;	/* for qfile_end_use_of_list_cache_entry() */
@@ -2033,6 +2037,7 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
 
   assert (!(*flag_p & RESULT_HOLDABLE));
   query_p->is_holdable = false;
+  query_p->is_section_member = (xasl_stream_get_stmt_flags (xasl_stream) & XASL_STMT_SECTION_MEMBER) != 0;
 
   /* add query entry to the query table */
   qmgr_add_query_entry (thread_p, query_p, tran_index);

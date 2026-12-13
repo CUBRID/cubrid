@@ -385,6 +385,13 @@ need_to_abort_tran (THREAD_ENTRY *thread_p, int *errid)
     {
       flag_abort = true;
 
+      /* An abort left to the opener of a parallel section stops its query with an interrupt, and er_set () keeps an
+       * interrupt error over a later one: without this the client would get the interrupt and not learn that its
+       * transaction was rolled back. */
+      if (*errid == ER_INTERRUPTED)
+	{
+	  er_clear ();
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, thread_p->tran_index,
 	      tdes->client.get_db_user (), tdes->client.get_host_name (), tdes->client.process_id);
     }

@@ -546,10 +546,11 @@ struct css_conn_entry
 
 #if defined(SERVER_MODE)
   // a helper connection runs its requests in the transaction of another connection while attached to it
-  void attach_tran_index (int tran_index);
+  void attach_tran_index (int tran_index, THREAD_ENTRY * section_owner);
   void detach_tran_index (void);
   bool is_attached (void) const;
   int get_request_tran_index (void);
+  THREAD_ENTRY *get_attached_section_owner (void) const;
 #endif
 
   // request count manipulation
@@ -586,6 +587,7 @@ private:
 #if defined(SERVER_MODE)
   std::atomic<size_t> method_callback_count;
   std::atomic<int> attached_tran_index;	/* the transaction its requests run in instead of its own, or NULL_TRAN_INDEX */
+  std::atomic<THREAD_ENTRY *> attached_section_owner;	/* the thread that reserved the parallel worker it serves */
 #endif
   // *INDENT-ON*
 #else				// not c++ = c

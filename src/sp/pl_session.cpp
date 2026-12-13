@@ -473,7 +473,7 @@ namespace cubpl
 	    if (!channel->in_use && channel->conn->status == CONN_OPEN)
 	      {
 		channel->in_use = true;
-		channel->conn->attach_tran_index (thread_p->tran_index);
+		channel->conn->attach_tran_index (thread_p->tran_index, thread_p->m_px_orig_thread_entry);
 		return channel;
 	      }
 	  }

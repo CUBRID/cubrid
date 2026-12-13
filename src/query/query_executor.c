@@ -102,6 +102,9 @@
 #endif /* SERVER_MODE && !WINDOWS */
 #include "px_query_executor.hpp"
 #if defined (SERVER_MODE)
+#include "connection_defs.h"
+#endif
+#if defined (SERVER_MODE)
 #include "px_callable_task.hpp"
 #include "px_worker_manager.hpp"
 #endif /* SERVER_MODE */
@@ -28252,6 +28255,57 @@ qexec_bind_checksum (int count, const DB_VALUE * values)
 #define QP_MAX_RE_EXECUTES_UNDER_DEADLOCKS 10
 #endif
 
+#if defined (SERVER_MODE)
+/*
+ * qexec_join_parallel_section () - the request of a helper connection runs the main block of its statement as a
+ *				      member of the parallel section its transaction has open
+ *   return: whether it joined; qexec_leave_parallel_section () then
+ *   query_id(in): the query of the statement
+ *   exec_yielded(out): for qexec_leave_parallel_section ()
+ *
+ * Note: a helper connection runs the SQL of a stored procedure that a parallel worker calls. Its requests take
+ *	 turns (the helper token, logtb_exec_begin ()), so one request thread at a time runs the transaction beside
+ *	 its parallel workers. A statement that does only what a job of a parallel subquery may do, as its compilation
+ *	 found (XASL_STMT_SECTION_MEMBER), gives the token up while its main block runs, and runs it as such a job
+ *	 does: as a parallel worker of the thread that reserved the worker it serves. The helper requests then compile
+ *	 and start one at a time, and execute together.
+ */
+static bool
+qexec_join_parallel_section (THREAD_ENTRY * thread_p, QUERY_ID query_id, bool * exec_yielded)
+{
+  THREAD_ENTRY *section_owner;
+  QMGR_QUERY_ENTRY *query_p;
+
+  if (thread_p->conn_entry == NULL || thread_p->m_px_orig_thread_entry != NULL)
+    {
+      return false;
+    }
+  section_owner = thread_p->conn_entry->get_attached_section_owner ();
+  if (section_owner == NULL)
+    {
+      return false;
+    }
+  query_p = qmgr_get_query_entry (thread_p, query_id, NULL_TRAN_INDEX);
+  if (query_p == NULL || !query_p->is_section_member)
+    {
+      return false;
+    }
+
+  thread_p->m_px_orig_thread_entry = section_owner;
+  thread_p->m_px_section_member = true;
+  *exec_yielded = logtb_exec_yield (thread_p);
+  return true;
+}
+
+static void
+qexec_leave_parallel_section (THREAD_ENTRY * thread_p, bool exec_yielded)
+{
+  thread_p->m_px_section_member = false;
+  thread_p->m_px_orig_thread_entry = NULL;
+  logtb_exec_resume (thread_p, exec_yielded);
+}
+#endif /* SERVER_MODE */
+
 qfile_list_id *
 qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, const DB_VALUE * dbval_ptr,
 		     QUERY_ID query_id)
@@ -28276,6 +28330,8 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   struct drand48_data *rand_buf_p;
 
 #if defined (SERVER_MODE)
+  bool section_member = false;
+  bool exec_yielded = false;
   int qlist_enter_count;
 #endif // SERVER_MODE
 
@@ -28438,7 +28494,16 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
    * tree out from under us in the event the transaction is unilaterally aborted during query execution. */
 
   xasl->query_in_progress = true;
+#if defined (SERVER_MODE)
+  section_member = qexec_join_parallel_section (thread_p, query_id, &exec_yielded);
+#endif
   stat = qexec_execute_mainblock (thread_p, xasl, &xasl_state, NULL);
+#if defined (SERVER_MODE)
+  if (section_member)
+    {
+      qexec_leave_parallel_section (thread_p, exec_yielded);
+    }
+#endif
   xasl->query_in_progress = false;
 
 query_error:
