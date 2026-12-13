@@ -817,10 +817,10 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
   {
     int exec_bind_argc = argc - bind_value_index;
     void **exec_bind_argv = argv + bind_value_index;
-    /* CAS is single-threaded, so one process-wide scratch vector is safe; static
-     * keeps 4KB (2 * QR_MAX_BINDS pointers) off every execute's stack, as it is
-     * populated only on the rewritten-with-BIND_MAP path below. */
-    static void *remap_argv[2 * QR_MAX_BINDS];
+    /* the session's own scratch vector: in the server every session's thread executes at once. static keeps
+     * 4KB (2 * QR_MAX_BINDS pointers) off every execute's stack, as it is populated only on the
+     * rewritten-with-BIND_MAP path below. */
+    static CAS_TLS void *remap_argv[2 * QR_MAX_BINDS];
 
     /* when the query was rewritten, rebuild the bind argument vector so it matches the
      * replacement query's markers.  marker counts come from the handle (K_orig =

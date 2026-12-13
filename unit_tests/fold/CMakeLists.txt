@@ -158,6 +158,10 @@ fold_item(test_fold_kept_session_settings test_fold_kept_session 60 "FoldKeptSes
 fold_item(test_fold_kept_session_login test_fold_kept_session 60 "FoldKeptSession.*Login*")
 fold_item(test_fold_kept_session_routine test_fold_kept_session 60 "FoldKeptSession.Routine*")
 
+# Query replacement whose BIND_MAP moves the binds, run by sessions at once: test_fold_query_replace.cpp (#712).
+fold_binary(test_fold_query_replace CCI)
+fold_item(test_fold_query_replace test_fold_query_replace 60 "FoldQueryReplace.*")
+
 # The statement cache of a driver session: test_fold_statement_cache.cpp (the JDBC driver prepares and closes:
 # java/StatementCache.java)
 fold_binary(test_fold_statement_cache)

@@ -48,7 +48,8 @@
 #include "memory_wrapper.hpp"
 
 static int net_buf_realloc (T_NET_BUF * net_buf, int size);
-static int _net_buf_size = INT_DEFAULE_NET_BUF_SIZE;
+/* the session's: in the server each session sets its broker's NET_BUF_SIZE */
+static CAS_TLS int _net_buf_size = INT_DEFAULE_NET_BUF_SIZE;
 
 void
 net_buf_init (T_NET_BUF * net_buf, T_BROKER_VERSION client_version)

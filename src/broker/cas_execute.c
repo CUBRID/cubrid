@@ -2442,7 +2442,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
   db_rewind_statement (session);
   if (!srv_handle->auto_commit_mode && db_statement_count (session) > 1)
     {
-      static unsigned long long savepoint_count = 0;
+      static CAS_TLS unsigned long long savepoint_count = 0;	/* a name is a transaction's: the session's count */
 
       snprintf (savepoint, BROKER_PATH_MAX, "__MSS$%20lld__", savepoint_count++);
       db_savepoint_transaction (savepoint);
