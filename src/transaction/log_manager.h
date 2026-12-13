@@ -44,8 +44,6 @@
 
 #include <time.h>
 
-#include <vector>
-
 // forward declarations
 struct bo_restart_arg;
 
@@ -84,6 +82,7 @@ extern int log_update_compatibility_and_release (THREAD_ENTRY * thread_p, float 
 extern void log_abort_all_active_transaction (THREAD_ENTRY * thread_p);
 extern void log_final (THREAD_ENTRY * thread_p);
 extern void log_stop_ha_delay_registration ();
+extern void log_stop_checkpoint_daemon ();
 extern void log_restart_emergency (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 				   const char *prefix_logname);
 extern void log_append_undoredo_data (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,
@@ -186,6 +185,8 @@ extern int log_append_supplemental_lsa (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_
 					LOG_LSA * undo_lsa, LOG_LSA * redo_lsa);
 
 extern int log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recdes, TDE_ALGORITHM tde_algo);
+extern void log_append_supplemental_oos_copy (THREAD_ENTRY * thread_p, int length, const void *data,
+					      TDE_ALGORITHM tde_algo);
 
 extern int log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name, int cached_num,
 					   OID * classoid, const OID * serial_oid);
@@ -337,7 +338,7 @@ extern int cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa);
 extern int cdc_get_loginfo_metadata (LOG_LSA * lsa, int *length, int *num_log_info);
 
 extern int cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
-extern int cdc_set_extraction_lsa (LOG_LSA * lsa);
+extern int cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes);
 extern void cdc_reinitialize_queue (LOG_LSA * start_lsa);
 
 extern void cdc_pause_producer ();
@@ -354,75 +355,7 @@ extern int cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES *
 			   RECDES * redo_recdes, bool is_flashback);
 extern int cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYPE dml_type, OID classoid,
 				 RECDES * undo_recdes, RECDES * redo_recdes, CDC_LOGINFO_ENTRY * dml_entry,
-				 bool is_flashback);
-
-/*
- * cdc_cancel_scope - tells which supplemental log records of one transaction were canceled by a partial rollback
- *		      (ROLLBACK TO SAVEPOINT or a failed statement), so that CDC and flashback do not report changes
- *		      that the transaction does not commit.
- *
- * Feed the records of one transaction backward (from its end, following prev_tranlsa), the same direction as
- * log_rollback. A record is canceled when the innermost system operation that contains it ended with
- * LOG_SYSOP_END_ABORT; a record inside a committed system operation (LOG_SYSOP_END_COMMIT, e.g. an increment of
- * INCR () or a serial value) is kept, because log_rollback jumps over such a range and does not undo it. The range
- * of a system operation is (lastparent_lsa, the LSA of its LOG_SYSOP_END) and a NULL lastparent_lsa means the start
- * of the transaction.
- */
-// *INDENT-OFF*
-class cdc_cancel_scope
-{
-  public:
-    /* feed the record at lsa; sysop_end is the body when the record is LOG_SYSOP_END, NULL otherwise.
-     * is_canceled is set to true if the record is inside a range that was rolled back. returns false if out of
-     * memory */
-    bool feed (const LOG_LSA &lsa, const LOG_REC_SYSOP_END *sysop_end, bool *is_canceled);
-    /* is the record fed last inside a range that was rolled back, even if an inner committed range keeps it? */
-    bool is_in_aborted_range () const;
-
-  private:
-    struct range
-    {
-      LOG_LSA lastparent_lsa;
-      bool is_aborted;
-    };
-    std::vector<range> m_ranges;
-};
-// *INDENT-ON*
-
-/*
- * cdc_canceled_lsas - the canceled supplemental records of one transaction, kept as runs of LSAs rather than one LSA
- *		       per record, so that a statement that rolls back millions of rows costs a few runs. A run may
- *		       also cover records that are not asked about (non supplemental records, and the serial value
- *		       records of log_append_supplemental_serial inside a canceled range).
- */
-// *INDENT-OFF*
-class cdc_canceled_lsas
-{
-  public:
-    /* add a canceled record; lsa is smaller than every lsa added or cut before. returns false if out of memory */
-    bool add (const LOG_LSA &lsa);
-    /* a kept record that may be asked about lies here; the next added record starts a new run */
-    void cut ()
-    {
-      m_is_open = false;
-    }
-    bool contains (const LOG_LSA &lsa) const;
-
-  private:
-    struct run
-    {
-      LOG_LSA low;
-      LOG_LSA high;
-    };
-    std::vector<run> m_runs;	/* in descending LSA order, disjoint */
-    bool m_is_open = false;
-};
-// *INDENT-ON*
-
-typedef bool (*CDC_IS_INTERRUPTED_FUNC) (THREAD_ENTRY * thread_p);
-extern int cdc_collect_canceled_supplements (THREAD_ENTRY * thread_p, const LOG_LSA * end_lsa,
-					     const LOG_LSA * stop_lsa, CDC_IS_INTERRUPTED_FUNC is_interrupted,
-					     cdc_canceled_lsas & canceled_lsas);
+				 bool is_flashback, const LOG_LSA * dml_lsa);
 
 //
 // log critical section

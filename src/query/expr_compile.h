@@ -181,6 +181,10 @@ struct expr_prog
   unsigned long long exec_stamp;
   bool exec_stamp_valid;
 
+  /* owners: the step (or the caller) that holds the program, and, while a compile runs, the compile's table of the
+   * nested programs it has built (expr_compile.c, expr_nest_memo); expr_prog_free () frees at the last one */
+  int refcount;
+
   /* first step a row executes once both prologues are settled; recomputed only when the
    * executing query changes (expr_prog_enter_execution ()) */
   int row_start;

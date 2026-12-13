@@ -3430,6 +3430,16 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
 
   if (check_shutdown ())
     {
+      /* a checkpoint still running at shutdown waits for the vacuum data pages this thread keeps fixed, and shutdown
+       * waits for that checkpoint before it stops this thread: answer their flush requests until then */
+      if (vacuum_Data.first_page != NULL)
+	{
+	  pgbuf_flush_if_requested (&thread_ref, (PAGE_PTR) vacuum_Data.first_page);
+	}
+      if (vacuum_Data.last_page != NULL)
+	{
+	  pgbuf_flush_if_requested (&thread_ref, (PAGE_PTR) vacuum_Data.last_page);
+	}
       // stop on shutdown
       return;
     }
@@ -6359,6 +6369,7 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
   MVCCID current_block_newest_mvccid = MVCCID_NULL;
   bool restore_log_header = false;
   MVCCID notify_oldest_floor = MVCCID_NULL;
+  MVCCID global_oldest_visible = MVCCID_NULL;
 
   vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
 		 "vacuum_recover_lost_block_data, lsa = %lld|%d, global_oldest_visible_mvccid = %llu",
@@ -6449,6 +6460,7 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
    * while block was logged. therefore, we must keep it. */
   data.oldest_visible_mvccid = MVCCID_NULL;
   notify_oldest_floor = vacuum_last_saved_entry_oldest_mvccid (thread_p);
+  global_oldest_visible = log_Gl.mvcc_table.get_global_oldest_visible ();
   while (crt_blockid > vacuum_Data.get_last_blockid ())
     {
       /* Stop recovering this block when previous block is reached. */
@@ -6504,6 +6516,19 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 	      data.newest_mvccid = mvccid;
 	    }
 	  LSA_COPY (&log_lsa, &vacuum_info.prev_mvcc_op_log_lsa);
+	}
+
+      /* A transaction restored in the 2PC prepared state is active again, and the global oldest visible MVCCID is not
+       * newer than its MVCCID. Its records may be in an earlier block, so the MVCCIDs of this block do not show it,
+       * but it was active when this block was logged: the run-time oldest of the block was not newer than it either.
+       * Bounding by the global oldest keeps the entries ordered: the oldest of the last saved entry was not newer than
+       * the global oldest when that block was logged, and the global oldest now is not older than that. A transaction
+       * restored here was active then, so its MVCCID was not older than that global oldest, or it started later, with a
+       * newer MVCCID. vacuum_verify_vacuum_data_debug () checks the same for the saved entries. */
+      if (MVCCID_IS_VALID (global_oldest_visible)
+	  && MVCC_ID_PRECEDES (global_oldest_visible, data.oldest_visible_mvccid))
+	{
+	  data.oldest_visible_mvccid = global_oldest_visible;
 	}
 
       if (data.blockid == vacuum_get_log_blockid (log_Gl.prior_info.prior_lsa.load ().pageid))
@@ -8765,6 +8790,20 @@ vacuum_is_empty (void)
   return false;
 }
 
+#if defined (SA_MODE)
+/*
+ * vacuum_sa_is_complete () - Did the stand-alone vacuum of this process run to the end?
+ *
+ * return : true when xvacuum processed every log block, the last partial one included, so no MVCC garbage and no
+ *	    reclaim that vacuum owes is left; false when vacuum is disabled, was skipped, failed or was interrupted.
+ */
+bool
+vacuum_sa_is_complete (void)
+{
+  return vacuum_Data.is_vacuum_complete;
+}
+#endif /* SA_MODE */
+
 /*
  *  vacuum_sa_reflect_last_blockid () - Update vacuum last blockid on SA_MODE
  *
@@ -9000,9 +9039,10 @@ vacuum_is_oos_deferral (int error_code)
 }
 
 //
-// vacuum_reset_data_after_copydb () - reset vacuum data after copydb. since complete vacuum is run on copied database
-//                                     there should be no actual data; however, last_blockid remains set in first
-//                                     data entry
+// vacuum_reset_data_after_copydb () - reset vacuum data after copydb. the source database was completely vacuumed
+//                                     before the copy (xboot_copy refuses to copy otherwise, unless vacuum is
+//                                     disabled), so there should be no actual data; however, last_blockid remains
+//                                     set in first data entry
 //
 int
 vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p)
