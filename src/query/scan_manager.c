@@ -59,6 +59,7 @@
 #include "statistics.h"
 #include "px_scan.hpp"
 #include "bit.h"		/* bit64_count_ones */
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -11354,6 +11355,22 @@ scan_add_oos_read_stats (OOS_READ_STATS * total, const OOS_READ_STATS * since, c
   total->ioreads += now->ioreads - since->ioreads;
 }
 
+/*
+ * scan_bound_oos_read_time () - keep a scan's OOS read time within the scan's time
+ *
+ * A parallel scan adds its longest worker's OOS read time to the leader's scan statistics, but the scan's time
+ * is only the leader's time inside the scan. With row-by-row gather the leader does not wait for the workers
+ * while it is outside the scan, so a worker can spend longer reading OOS values than the leader spends in the
+ * scan (CBRD-28074). No more than the scan's time can have gone to OOS reads, so the OOS time stops there.
+ */
+void
+scan_bound_oos_read_time (OOS_READ_STATS * oos_reads, const struct timeval *elapsed_scan)
+{
+  struct timeval scan_time = *elapsed_scan;
+
+  perfmon_update_min_timeval (&oos_reads->elapsed, &scan_time);
+}
+
 #if defined (SERVER_MODE)
 /*
  * scan_print_stats_json () -
@@ -11788,7 +11805,7 @@ scan_build_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	}
 
       /* make hash key */
-      hash_key = qdata_hash_scan_key (key, UINT_MAX, llsidp->hlsid.hash_list_scan_type);
+      hash_key = qdata_hash_scan_key (key, llsidp->hlsid.hash_list_scan_type);
 
       switch (llsidp->hlsid.hash_list_scan_type)
 	{
@@ -11981,7 +11998,7 @@ scan_hash_probe_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, QFILE_TUPLE * 
 	  return S_ERROR;
 	}
       /* make hash key */
-      hash_key = qdata_hash_scan_key (key, UINT_MAX, llsidp->hlsid.hash_list_scan_type);
+      hash_key = qdata_hash_scan_key (key, llsidp->hlsid.hash_list_scan_type);
       llsidp->hlsid.curr_hash_key = hash_key;
 
       switch (llsidp->hlsid.hash_list_scan_type)
@@ -12138,20 +12155,10 @@ check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_y
   int build_cnt;
   regu_variable_list_node *build, *probe;
   UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
-  INT64 tuple_cnt;
-  UINT64 slot_array_size, entries_size, payload_size, in_mem_size, hybrid_size;
 
   assert (hash_list_scan_yn == 0 || hash_list_scan_yn == 1);
   /* no_hash_list_scan sql hint check, or key pairs XASL generation found no domain for */
   if (hash_list_scan_yn == 0)
-    {
-      return HASH_METH_NOT_USE;
-    }
-
-  tuple_cnt = llsidp->list_id->tuple_cnt;
-
-  /* count of tuple of list file > 0 */
-  if (tuple_cnt <= 0)
     {
       return HASH_METH_NOT_USE;
     }
@@ -12186,36 +12193,5 @@ check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_y
       return HASH_METH_NOT_USE;
     }
 
-  /* The IN_MEM/HYBRID table is int-indexed, capped at INT_MAX rows;
-   * larger builds use HASH_FILE. */
-  if (tuple_cnt > INT_MAX)
-    {
-      return HASH_METH_HASH_FILE;
-    }
-
-  slot_array_size = (UINT64) mht_hls_slot_count ((int) tuple_cnt) * sizeof (MHT_HLS_SLOT);
-  entries_size = (UINT64) tuple_cnt *sizeof (MHT_HLS_ENTRY);
-
-  /* IN_MEM: slot array + one entry (header) per row + the tuples themselves */
-  payload_size = (UINT64) llsidp->list_id->page_cnt * DB_PAGESIZE;
-  in_mem_size = slot_array_size + entries_size + payload_size;
-
-  /* HYBRID: slot array + one entry (header) per row + a tuple position per row; tuples stay on the temp file */
-  payload_size = (UINT64) tuple_cnt *sizeof (QFILE_TUPLE_SIMPLE_POS);
-  hybrid_size = slot_array_size + entries_size + payload_size;
-
-  if (in_mem_size <= mem_limit)
-    {
-      return HASH_METH_IN_MEM;
-    }
-  else if (hybrid_size <= mem_limit)
-    {
-      return HASH_METH_HYBRID;
-    }
-  else
-    {
-      return HASH_METH_HASH_FILE;
-    }
-
-  return HASH_METH_NOT_USE;
+  return qdata_hash_scan_method (llsidp->list_id, mem_limit);
 }

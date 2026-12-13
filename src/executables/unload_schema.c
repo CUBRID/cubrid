@@ -5052,11 +5052,9 @@ emit_sensitivity_label (extract_context & ctxt, print_output & output_ctx, DB_OB
    * when changing the following query. Notice the order of the result.
    */
   const char *query =
-    "SELECT [l].[class_of], [c].[unique_name], [a].[attr_name], "
-    "[l].[grade].[name], [l].[info_type].[name], [l].[source].[name] "
-    "FROM [_db_sensitivity_label] [l], [_db_class] [c], [_db_attribute] [a] "
-    "WHERE [l].[class_of] = [c].[class_of] AND [a].[class_of] = [c] AND [a].[attr_id] = [l].[attr_id] "
-    "ORDER BY [c].[unique_name], [a].[def_order]";
+    "SELECT [l].[attr_of].[class_of].[class_of], [l].[attr_of].[class_of].[unique_name], "
+    "[l].[attr_of].[attr_name], [l].[grade].[name], [l].[info_type].[name], [l].[source].[name] "
+    "FROM [_db_sensitivity_label] [l] ORDER BY [l].[attr_of].[class_of].[unique_name], [l].[attr_of].[def_order]";
 
   if (!(ctxt.is_dba_user || ctxt.is_dba_group_member))
     {
