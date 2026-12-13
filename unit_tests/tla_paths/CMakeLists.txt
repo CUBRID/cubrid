@@ -865,3 +865,20 @@ foreach(thincancel_test IN LISTS thincancel_tests)
       "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/tcc")
   endif()
 endforeach()
+
+# CBRD-27430-B4, TokenTable: the broker's token table and slot count over two databases, the broker's code in the test
+# process and each database's server a stub of the test on its adoption socket.
+add_executable(test_token_table_paths test_token_table_paths.cpp ${TLA_PATHS_BROKER_SOURCES})
+target_link_libraries(test_token_table_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_token_table_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_token_table_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+# a recorded run of a planted build (witness-trace-*-mutant) checks the mutant's model: no item
+tla_path_items(test_token_table_paths CBRD-27430-B4 TokenTable tla_ "Trace[.]witness-trace-[a-z]+-mutant$")
+get_property(tokentable_tests DIRECTORY PROPERTY TESTS)
+foreach(tokentable_test IN LISTS tokentable_tests)
+  if(tokentable_test MATCHES "^tla_TokenTable")
+    set_property(TEST ${tokentable_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/ttp")
+  endif()
+endforeach()

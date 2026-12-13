@@ -777,7 +777,7 @@ namespace brd
       {
 	ch.reply_cv.wait (lock, replied);
       }
-    else if (UNIT_TEST_CHOICE ("chan.reply.expired", &ch, false)
+    else if (UNIT_TEST_CHOICE ("chan.reply.expired", ch.db_name.c_str (), false)
 	     || !ch.reply_cv.wait_for (lock, std::chrono::seconds (timeout), replied))
       {
 	/* a late reply must never satisfy a LATER request on this channel:
@@ -1759,9 +1759,12 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
 
   /* the channels first: a RESYNC may admit survivors of a broker restart or of a dead channel, of this
    * database or of another, and the admission below must count them */
-  if (m->resync_pending.exchange (false))
+  const bool rescan = m->resync_pending.exchange (false);
+  UNIT_TEST_STEP ("tok.disp.flagged");
+  if (rescan)
     {
       dial_listening_servers (*m);
+      UNIT_TEST_STEP ("tok.scan.done");
     }
   std::shared_ptr<channel> ch = channel_get_or_dial (*m, db_name);
   if (UNIT_TEST_CHOICE ("disp.server_down", m, false) || ch == NULL)
@@ -1898,6 +1901,7 @@ brd_cancel (unsigned int token, const unsigned char *clt_ip, unsigned short clt_
     {
       return -1;
     }
+  UNIT_TEST_STEP ("tok.cancel.found");
   adopt::session_ref_body body = { token, session_id, clt_port, (std::uint8_t) (has_session_id ? 1 : 0), 0 };
   adopt::msg_header reply_header;
   adopt::cancel_reply_body reply;
@@ -2230,6 +2234,51 @@ bool
 bridge_brd_status (std::vector<adopt::broker_status_row> *rows)
 {
   return brd::brd_Manager != NULL && brd::control_status (*brd::brd_Manager, *rows);
+}
+
+/* the broker's token table, its slot count and whether the next dispatch re-syncs, each under its own lock */
+bool
+bridge_brd_table (std::vector<bridge_brd_entry> *entries, int *slots, bool *pending)
+{
+  brd::manager *m = brd::brd_Manager;
+  if (m == NULL)
+    {
+      return false;
+    }
+  *slots = m->slots_used.load ();
+  *pending = m->resync_pending.load ();
+  entries->clear ();
+  std::lock_guard<std::mutex> guard (m->tokens_mutex);
+  for (const auto &pair : m->tokens)
+    {
+      bridge_brd_entry e;
+      std::memset (&e, 0, sizeof (e));
+      e.token = pair.first;
+      std::snprintf (e.db_name, sizeof (e.db_name), "%s", pair.second.db_name.c_str ());
+      e.client_port = pair.second.clt_port;
+      e.channel_gen = pair.second.channel_gen;
+      entries->push_back (e);
+    }
+  return true;
+}
+
+/* the database's channel in the broker's table, when it is not dead, and its generation */
+bool
+bridge_brd_live (const char *db_name, std::uint64_t *generation)
+{
+  brd::manager *m = brd::brd_Manager;
+  if (m == NULL)
+    {
+      return false;
+    }
+  std::lock_guard<std::mutex> guard (m->channels_mutex);
+  auto it = m->channels.find (db_name);
+  if (it == m->channels.end () || it->second->dead.load ())
+    {
+      return false;
+    }
+  *generation = it->second->generation;
+  return true;
 }
 
 /* the broker ends a database's channel (channel_kill), as at a protocol violation */

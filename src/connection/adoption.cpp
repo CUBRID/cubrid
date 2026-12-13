@@ -483,18 +483,24 @@ namespace cubconn
      * session's, and a session whose driver always sends one is not reached without it (the token alone is a
      * thread id any client of the same address can try) */
     static bool
-    binding_is_named_by (const std::shared_ptr<session_binding> &binding, const session_ref_body &ref)
+    binding_names_locked (const session_binding &binding, const session_ref_body &ref)
     {
-      std::lock_guard<std::mutex> guard (binding->mutex);
-      if (ref.client_port != 0 && ref.client_port != binding->client_port)
+      if (ref.client_port != 0 && ref.client_port != binding.client_port)
 	{
 	  return false;
 	}
       if (ref.has_session_id)
 	{
-	  return ref.session_id == binding->session_id;
+	  return ref.session_id == binding.session_id;
 	}
-      return !binding->session_id_required;
+      return !binding.session_id_required;
+    }
+
+    static bool
+    binding_is_named_by (const std::shared_ptr<session_binding> &binding, const session_ref_body &ref)
+    {
+      std::lock_guard<std::mutex> guard (binding->mutex);
+      return binding_names_locked (*binding, ref);
     }
 
     void
@@ -1727,10 +1733,7 @@ namespace cubconn
       if (binding != nullptr)
 	{
 	  std::lock_guard<std::mutex> guard (binding->mutex);
-	  const bool port_ok = (body.client_port == 0 || body.client_port == binding->client_port);
-	  const bool sid_ok = body.has_session_id ? (body.session_id == binding->session_id)
-			      : !binding->session_id_required;
-	  if (!binding->closing && port_ok && sid_ok)
+	  if (!binding->closing && binding_names_locked (*binding, body))
 	    {
 	      /* an idle session accepts the cancel and has nothing to interrupt */
 	      if (binding->tran_index != NULL_TRAN_INDEX && (binding->executing || binding->upload_open))
@@ -2826,6 +2829,18 @@ channel_done:
     bridge_adoption_conf_session (void)
     {
       return bridge_conf_token;
+    }
+
+    /* whether a cancel or a status probe names a session with this port and session id (binding_is_named_by) */
+    bool
+    bridge_adoption_names (unsigned short client_port, unsigned int session_id, bool session_id_required,
+			   const session_ref_body &ref)
+    {
+      session_binding binding;
+      binding.client_port = client_port;
+      binding.session_id = session_id;
+      binding.session_id_required = session_id_required;
+      return binding_names_locked (binding, ref);
     }
 
     /* the one session in the registry: what a cancel names and what it finds (false: none, or more than one) */

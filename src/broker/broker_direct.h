@@ -104,4 +104,21 @@ extern "C"
 }
 #endif
 
+#if defined (__cplusplus) && defined (CUBRID_UNIT_TEST_ENABLED)
+#include <cstdint>
+#include <vector>
+
+/* an entry of the broker's token table, for a unit test */
+struct bridge_brd_entry
+{
+  unsigned int token;
+  char db_name[33];
+  unsigned short client_port;
+  std::uint64_t channel_gen;
+};
+
+extern bool bridge_brd_table (std::vector<bridge_brd_entry> *entries, int *slots, bool *pending);
+extern bool bridge_brd_live (const char *db_name, std::uint64_t *generation);
+#endif
+
 #endif				/* _BROKER_DIRECT_H_ */
