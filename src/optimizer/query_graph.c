@@ -6494,9 +6494,7 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
        * say the column has no NULL and make IS NULL select nothing, as with the empty histogram CREATE TABLE caches,
        * whose slots carry no attribute id (do_cache_empty_histogram (), CBRD-28310) */
       QO_SEG_PT_NODE (seg)->info.name.null_frequency = -1.0;
-      /* one class only: a class hierarchy (SELECT ... FROM ALL c) reads several classes, and the histogram of the
-       * last one alone priced the others' rows by it -- their NDVs summed above estimate them instead (CBRD-28746) */
-      if (n == 1 && hist_stats != NULL && hist_stats->attr_ids != NULL)
+      if (hist_stats != NULL && hist_stats->attr_ids != NULL)
 	{
 	  int h;
 
