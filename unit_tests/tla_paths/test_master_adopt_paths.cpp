@@ -5315,6 +5315,11 @@ TEST (MasterAdoptPath, Follow)
 	  std::cerr << p.cfg << ": left at step " << p.steps[followed].n << " (" << p.steps[followed].action << "):"
 		    << why << std::endl;
 	}
+      if (followed < p.steps.size () && !p.is_mutant () && p.expect.compare (0, 6, "reject") != 0)
+	{
+	  // a witness path left: where every actor stood, before the teardown changes it (a -j 8 divergence, #710)
+	  std::cerr << model_path::scheduler::instance ().describe () << std::flush;
+	}
     };
     if (g_b1b)
       {

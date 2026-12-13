@@ -31,6 +31,7 @@
 
 #include "fault_injection.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -266,6 +267,8 @@ namespace model_path
 	a.parked = true;
 	a.go = false;
 	a.parks++;
+	// no allocation here: a path may count the parked thread's allocations (a planted out of memory)
+	a.history[a.parks % a.history.size ()] = { site, std::chrono::steady_clock::now () };
 	m_cv.notify_all ();
 	while (true)
 	  {
@@ -319,6 +322,29 @@ namespace model_path
 	return advance (name, timeout);
       }
 
+      // every actor: where it is, whether it is parked, how often it parked, and its last sites with the time since the
+      // scheduler was made (what a witness path's unexpected divergence prints before the driver's teardown)
+      std::string describe ()
+      {
+	std::lock_guard<std::mutex> lock (m_mutex);
+	std::ostringstream out;
+	out << "model_path: actors at " << since_start () << (m_off ? " (uninstalled)" : "") << "\n";
+	for (const auto &kv : m_actors)
+	  {
+	    const actor_state &a = kv.second;
+	    out << "  " << kv.first << ": site " << (a.site.empty () ? "-" : a.site) << (a.parked ? " parked" : " running")
+		<< " parks " << a.parks << (a.go ? " go" : "") << "\n   ";
+	    const unsigned long n = a.history.size ();
+	    for (unsigned long k = a.parks > n ? a.parks - n + 1 : 1; k <= a.parks; k++)
+	      {
+		const auto &h = a.history[k % n];
+		out << " " << since_start (h.second) << " " << (h.first != NULL ? h.first : "-");
+	      }
+	    out << "\n";
+	  }
+	return out.str ();
+      }
+
       // uninstall () was called: no thread parks any more
       bool off ()
       {
@@ -345,8 +371,18 @@ namespace model_path
       }
 
     private:
+      // "12.345s": the time since the scheduler was made
+      std::string since_start (std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now ()) const
+      {
+	char buf[32];
+	snprintf (buf, sizeof (buf), "%.3fs", std::chrono::duration<double> (at - m_start).count ());
+	return buf;
+      }
+
       struct actor_state
       {
+	// the last sites it parked at and when, by park count (the site names are the sites' string literals)
+	std::array<std::pair<const char *, std::chrono::steady_clock::time_point>, 16> history {};
 	std::string site;
 	bool parked = false;
 	bool go = false;
@@ -391,6 +427,7 @@ namespace model_path
       }
 
       std::mutex m_mutex;
+      const std::chrono::steady_clock::time_point m_start = std::chrono::steady_clock::now ();
       bool m_off = false;	// uninstalled: no thread parks any more
       std::condition_variable m_cv;
       std::map<std::string, actor_state> m_actors;
