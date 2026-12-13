@@ -63,6 +63,11 @@ function(tla_path_items binary spec_dir)
       if(variant STREQUAL "_mc")
         set_tests_properties(${prefix}${cfg}${variant} PROPERTIES ENVIRONMENT "MALLOC_CHECK_=3;MALLOC_PERTURB_=165")
       endif()
+      # the sockets named by a database (the PL server's sp_<db>.sock, the adoption socket CUBRID_adopt_<db>) go
+      # under CUBRID_TMP: the install's own, not the user's, which every lane's items share under the same names;
+      # and no path drives the PL server, whose failed start leaves boot_restart_server waiting with no bound
+      set_property(TEST ${prefix}${cfg}${variant} APPEND PROPERTY ENVIRONMENT "CUBRID_TMP=$ENV{CUBRID}/tmp"
+        "CUBRID_STORED_PROCEDURE=no")
     endforeach()
   endforeach()
 endfunction()
