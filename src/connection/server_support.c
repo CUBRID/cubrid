@@ -70,6 +70,7 @@
 #include "lock_manager.h"
 #include "log_lsa.hpp"
 #include "log_manager.h"
+#include "log_writer.h"		// flush_start_mutex
 #include "network.h"
 #include "object_representation.h"
 #include "pl_sr.h"
@@ -214,7 +215,6 @@ static void css_eager_receive_loop (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & 
 static void css_stop_non_log_writer (THREAD_ENTRY & thread_ref, bool &, THREAD_ENTRY & stopper_thread_ref);
 static void css_stop_log_writer (THREAD_ENTRY & thread_ref, bool &);
 static void css_find_not_stopped (THREAD_ENTRY & thread_ref, bool & stop, bool is_log_writer, bool & found);
-static bool css_is_log_writer (const THREAD_ENTRY & thread_arg);
 static void css_stop_all_workers (THREAD_ENTRY & thread_ref, css_thread_stop_type stop_phase);
 static void css_shutdown_all_conn_except_log_writer (void);
 
@@ -729,8 +729,9 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
 
 shutdown:
   /* adopted sessions unregister their transactions in their teardown; stop
-   * them while the server infrastructure is still fully up */
-  cubconn::adoption::stop ();
+   * them while the server infrastructure is still fully up, all but the
+   * sessions that serve a peer's log receiver, which end with the log writers */
+  cubconn::adoption::stop_sessions ();
   /* the log appliers are sessions too, and the server that lost its cub_master stops its HA thread groups */
   css_ha_group_stop_all ();
 
@@ -768,6 +769,7 @@ shutdown:
 #endif
 
   // stop log writers; each first sends the log up to its end
+  cubconn::adoption::stop_log_writers ();
   css_stop_all_workers (*thread_p, THREAD_STOP_LOGWR);
 
   // not before: closing a log writer's connection interrupts it before it has sent the log
@@ -2988,7 +2990,11 @@ css_stop_log_writer (THREAD_ENTRY & thread_ref, bool & stop_mapper)
     }
   if (thread_ref.m_status == cubthread::entry::status::TS_WAIT && logtb_is_current_active (&thread_ref))
     {
+      // the writer waits on flush_start_mutex, which it holds from its status to its wait: wake it holding that mutex,
+      // as the log flush does, or the signal can come between the two and be lost with the status already changed
+      pthread_mutex_lock (&log_Gl.writer_info->flush_start_mutex);
       thread_check_suspend_reason_and_wakeup (&thread_ref, THREAD_RESUME_DUE_TO_INTERRUPT, THREAD_LOGWR_SUSPENDED);
+      pthread_mutex_unlock (&log_Gl.writer_info->flush_start_mutex);
       thread_ref.interrupted = true;
     }
   // make sure not blocked in locks
@@ -3031,7 +3037,7 @@ css_find_not_stopped (THREAD_ENTRY & thread_ref, bool & stop_mapper, bool is_log
 // return          : true for log writer, false otherwise
 // thread_arg (in) : thread entry
 //
-static bool
+bool
 css_is_log_writer (const THREAD_ENTRY &thread_arg)
 {
   // note - access to thread entry is not exclusive and racing may occur
@@ -3105,6 +3111,29 @@ css_stop_all_workers (THREAD_ENTRY &thread_ref, css_thread_stop_type stop_phase)
   if (stop_phase == THREAD_STOP_LOGWR)
     {
       css_block_all_active_conn (stop_phase);
+    }
+}
+
+//
+// css_stop_session_thread () - what css_stop_all_workers () does to a request worker, for a fold session's thread, which
+//                              runs its requests out of the request worker pool
+//
+// stopper_ref (in) : the stopping thread
+// thread_ref (in)  : the session's thread
+// stop_phase (in)  : the phase of the stop
+//
+void
+css_stop_session_thread (THREAD_ENTRY &stopper_ref, THREAD_ENTRY &thread_ref, css_thread_stop_type stop_phase)
+{
+  bool stop_mapper = false;
+
+  if (stop_phase == THREAD_STOP_LOGWR)
+    {
+      css_stop_log_writer (thread_ref, stop_mapper);
+    }
+  else
+    {
+      css_stop_non_log_writer (thread_ref, stop_mapper, stopper_ref);
     }
 }
 

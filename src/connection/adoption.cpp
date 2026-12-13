@@ -159,6 +159,7 @@ namespace cubconn
       bool session_id_required = false;
       int client_fd = -1;
       int wake_fd = -1;		/* AUTO: wakes the session's wait for a request */
+      cubthread::entry *thread = NULL;	/* the session's thread, from its begin to its cleanup; guarded by mutex */
       std::atomic<execution_state> state { execution_state::busy };
       std::atomic<bool> reset_requested { false };	/* a broker reset, until the session yields */
 
@@ -177,7 +178,7 @@ namespace cubconn
     {
       public:
 	explicit binding_pin (const std::shared_ptr<session_binding> &binding)
-	  : m_binding (binding), tran_index (NULL_TRAN_INDEX), client_fd (-1), wake_fd (-1)
+	  : m_binding (binding), tran_index (NULL_TRAN_INDEX), client_fd (-1), wake_fd (-1), thread (NULL)
 	{
 	  if (m_binding != nullptr)
 	    {
@@ -188,6 +189,7 @@ namespace cubconn
 		  tran_index = m_binding->tran_index;
 		  client_fd = m_binding->client_fd;
 		  wake_fd = m_binding->wake_fd;
+		  thread = m_binding->thread;
 		  m_active = true;
 		}
 	    }
@@ -216,6 +218,7 @@ namespace cubconn
 	int tran_index;
 	int client_fd;
 	int wake_fd;
+	cubthread::entry *thread;	/* valid while pinned: the session's cleanup waits for the pin */
     };
 
     struct session_entry
@@ -551,6 +554,7 @@ namespace cubconn
 	  binding->tran_index = NULL_TRAN_INDEX;
 	  binding->client_fd = -1;
 	  binding->wake_fd = -1;
+	  binding->thread = NULL;
 	}
       UNIT_TEST_STEP ("adopt.cleanup.cleared");
     }
@@ -562,7 +566,7 @@ namespace cubconn
     }
 
     bool
-    registry_session_begin (std::uint32_t token)
+    registry_session_begin (std::uint32_t token, cubthread::entry *thread_p)
     {
       manager *m = adoption_Manager;
       if (m == NULL)
@@ -577,6 +581,10 @@ namespace cubconn
 	}
       current_session = it->second.binding;
       current_session_token = token;
+      {
+	std::lock_guard<std::mutex> binding_guard (it->second.binding->mutex);
+	it->second.binding->thread = thread_p;
+      }
       it->second.binding->histogram = std::make_shared<session_histogram> ();
       current_histogram = it->second.binding->histogram;
       histogram_owns_watch = false;
@@ -2521,7 +2529,7 @@ channel_done:
     }
 
     void
-    stop (void)
+    stop_sessions (void)
     {
       manager *m = adoption_Manager;
       if (m == NULL)
@@ -2554,32 +2562,67 @@ channel_done:
       }
       UNIT_TEST_STEP ("adopt.stop.channels_shut");
 
-      /* wake every adopted session (their loops block on the client fd) and
-       * wait for the sign-offs — sessions must unregister their trans while
-       * the server infrastructure is still up.  A handoff registering
-       * concurrently re-reads stopping under registry_mutex, so every session
-       * that will ever exist is in the registry now. */
+      /* stop every adopted session as css_stop_all_workers () stops a request
+       * worker, round after round until each has signed off (their loops block
+       * on the client fd, their requests read the interrupt) — sessions must
+       * unregister their trans while the server infrastructure is still up.
+       * A session that serves a peer's log receiver stays, as develop's log
+       * writers do, so that the peer gets the log of the rest of the shutdown:
+       * stop_log_writers () ends it after the shutdown's last flush.  A handoff
+       * registering concurrently re-reads stopping under registry_mutex, so
+       * every session that will ever exist is in the registry now. */
       const int wait_secs = prm_get_integer_value (PRM_ID_SHUTDOWN_WAIT_TIME_IN_SECS);
+      const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (wait_secs);
+      THREAD_ENTRY *stopper = thread_get_thread_entry_info ();
       bool drained = false;
       {
 	std::unique_lock<std::mutex> lock (m->registry_mutex);
-	for (auto &pair : m->registry)
+	for (bool first = true;; first = false)
 	  {
-	    binding_pin pin (pair.second.binding);
-	    if (pin.client_fd >= 0)
+	    bool left = false;	/* a session that is not a log writer is still registered */
+	    for (auto &pair : m->registry)
 	      {
-		shutdown (pin.client_fd, SHUT_RDWR);
+		binding_pin pin (pair.second.binding);
+		if (pin.thread != NULL && css_is_log_writer (*pin.thread))
+		  {
+		    continue;
+		  }
+		left = true;
+		if (pin.client_fd >= 0)
+		  {
+		    shutdown (pin.client_fd, SHUT_RDWR);
+		  }
+		if (pin.tran_index != NULL_TRAN_INDEX)
+		  {
+		    /* a session mid-request won't see the fd close until it
+		     * returns to the wire; interrupt its transaction too */
+		    (void) logtb_set_tran_index_interrupt (NULL, pin.tran_index, true);
+		  }
+		if (pin.thread != NULL)
+		  {
+		    /* and wake it from a wait, or a lock wait (css_stop_non_log_writer) */
+		    css_stop_session_thread (*stopper, *pin.thread, THREAD_STOP_WORKERS_EXCEPT_LOGWR);
+		  }
 	      }
-	    if (pin.tran_index != NULL_TRAN_INDEX)
+	    if (first)
 	      {
-		/* a session mid-request won't see the fd close until it
-		 * returns to the wire; interrupt its transaction too */
-		(void) logtb_set_tran_index_interrupt (NULL, pin.tran_index, true);
+		UNIT_TEST_STEP_UNLOCKED ("adopt.stop.registry_shut", m->registry_mutex.native_handle ());
 	      }
+	    else
+	      {
+		UNIT_TEST_STEP_UNLOCKED ("adopt.stop.round", m->registry_mutex.native_handle ());
+	      }
+	    if (!left)
+	      {
+		drained = true;
+		break;
+	      }
+	    if (std::chrono::steady_clock::now () >= deadline)
+	      {
+		break;
+	      }
+	    (void) m->registry_cv.wait_for (lock, std::chrono::milliseconds (50));
 	  }
-	UNIT_TEST_STEP_UNLOCKED ("adopt.stop.registry_shut", m->registry_mutex.native_handle ());
-	drained = m->registry_cv.wait_for (lock, std::chrono::seconds (wait_secs),
-					   [m] { return m->registry.empty (); });
       }
 
       if (!drained)
@@ -2595,6 +2638,47 @@ channel_done:
 	}
 
       UNIT_TEST_STEP ("adopt.stop.drained");
+    }
+
+    void
+    stop_log_writers (void)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return;
+	}
+
+      /* the log writers' phase of css_stop_all_workers () for the sessions
+       * stop_sessions () left: each round wakes a thread suspended in LOGWR
+       * (css_stop_log_writer), which sends what it has not sent of the log and
+       * ends, until every session has signed off */
+      THREAD_ENTRY *stopper = thread_get_thread_entry_info ();
+      {
+	std::unique_lock<std::mutex> lock (m->registry_mutex);
+	while (!m->registry.empty ())
+	  {
+	    for (auto &pair : m->registry)
+	      {
+		binding_pin pin (pair.second.binding);
+		if (pin.thread != NULL)
+		  {
+		    css_stop_session_thread (*stopper, *pin.thread, THREAD_STOP_LOGWR);
+		  }
+	      }
+	    UNIT_TEST_STEP_UNLOCKED ("adopt.logwr.round", m->registry_mutex.native_handle ());
+	    if (css_is_shutdown_timeout_expired ())
+	      {
+		/* as css_stop_all_workers () when a log writer does not stop */
+		er_log_debug (ARG_FILE_LINE, "adoption: could not stop the sessions of log receivers\n");
+		unlink (m->socket_path.c_str ());
+		UNIT_TEST_STEP ("adopt.stop.exit");
+		_exit (0);
+	      }
+	    (void) m->registry_cv.wait_for (lock, std::chrono::milliseconds (50));
+	  }
+      }
+
       /* a sign-off may still be inside the manager after its registry erase
        * (SESSION_END notify); don't free the manager under it (codex F2) */
       while (m->active_finishers.load () > 0)
@@ -2623,6 +2707,13 @@ channel_done:
       unlink (m->socket_path.c_str ());
       adoption_Manager = NULL;
       delete m;
+    }
+
+    void
+    stop (void)
+    {
+      stop_sessions ();
+      stop_log_writers ();
     }
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)

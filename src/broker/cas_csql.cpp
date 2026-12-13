@@ -46,6 +46,7 @@
 
 #include "cas.h"
 #include "authenticate.h"
+#include "connection_sr.h"
 #include "cas_common.h"
 #include "cas_common_vars.h"
 #include "cas_function.h"
@@ -113,16 +114,18 @@ class csql_hangup_watch
 	{
 	  return;		/* no watch: the statement runs as it would without it */
 	}
+      const CSS_CONN_ENTRY *conn = thread_get_thread_entry_info ()->conn_entry;
+      const int client_id = conn != NULL ? conn->client_id : -1;
       try
 	{
-	  m_thread = std::thread ([fd, tran_index, wake = m_wake] ()
+	  m_thread = std::thread ([fd, tran_index, client_id, wake = m_wake] ()
 	  {
 	    struct pollfd pfd[2] = { { fd, POLLRDHUP, 0 }, { wake, POLLIN, 0 } };
 
 	    if (poll (pfd, 2, -1) > 0 && (pfd[0].revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0)
 	      {
 		UNIT_TEST_STEP ("toolwire.hangup");
-		interrupt (tran_index);
+		interrupt (tran_index, client_id);
 	      }
 	  });
 	}
@@ -145,9 +148,11 @@ class csql_hangup_watch
     }
 
   private:
-    /* the interrupt reaches engine code that needs a thread entry and its error context:
-     * register this foreign thread the way the adoption control channel does */
-    static void interrupt (int tran_index)
+    /* what a connection worker does when its client closes (handle_connection_close): the interrupt, and the wake
+     * of a thread of the transaction suspended in a wait (a log writer waiting for the next flush). It reaches engine
+     * code that needs a thread entry and its error context: register this foreign thread the way the adoption control
+     * channel does */
+    static void interrupt (int tran_index, int client_id)
     {
       cubthread::entry *entry_p = cubthread::get_manager ()->claim_entry ();
 
@@ -162,7 +167,7 @@ class csql_hangup_watch
       entry_p->shutdown = false;
       entry_p->get_error_context ().register_thread_local ();
 
-      (void) logtb_set_tran_index_interrupt (NULL, tran_index, true);
+      css_wake_session_of_tran (tran_index, client_id);
 
       entry_p->tran_index = NULL_TRAN_INDEX;
       entry_p->m_status = cubthread::entry::status::TS_DEAD;

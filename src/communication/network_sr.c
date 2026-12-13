@@ -353,8 +353,19 @@ net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_i
 	  if (suspended_p != NULL)
 	    {
 	      bool wakeup_now = false;
+	      bool flush_start_locked = false;
 
 	      thread_lock_entry (suspended_p);
+	      if (suspended_p->resume_status == THREAD_LOGWR_SUSPENDED)
+		{
+		  /* a log writer waits on flush_start_mutex, which it holds from its status to its wait: wake it holding
+		   * that mutex, as the log flush does (the same lock order), or the signal can come between the two and be
+		   * lost with the status already changed */
+		  thread_unlock_entry (suspended_p);
+		  pthread_mutex_lock (&log_Gl.writer_info->flush_start_mutex);
+		  flush_start_locked = true;
+		  thread_lock_entry (suspended_p);
+		}
 
 	      if (suspended_p->check_interrupt)
 		{
@@ -409,6 +420,10 @@ net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_i
 		  thread_wakeup_already_had_mutex (suspended_p, THREAD_RESUME_DUE_TO_INTERRUPT);
 		}
 	      thread_unlock_entry (suspended_p);
+	      if (flush_start_locked)
+		{
+		  pthread_mutex_unlock (&log_Gl.writer_info->flush_start_mutex);
+		}
 	    }
 	}
     }

@@ -620,7 +620,7 @@ namespace cubconn
 
       /* The session's CAS slot with its broker's conf, and its log files, first: what goes wrong from here
        * is written to the session's SQL log, as a CAS wrote it to its own. */
-      (void) registry_session_begin (params.token);
+      (void) registry_session_begin (params.token, entry_p);
       cas_server_session_slot_begin (params.driver_header[SRV_CON_MSG_IDX_CLIENT_TYPE],
 				     CAS_MAKE_PROTO_VER (params.driver_header), params.driver_header,
 				     params.broker_name.c_str (), client_ip_str, &params.config);

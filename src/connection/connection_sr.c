@@ -153,7 +153,6 @@ static char **css_Server_argv;
 #define CSS_ACTIVE_CONN_ARGS css_Num_active_conn, CSS_CONN_IDX (css_Active_conn_anchor)
 
 static int css_get_next_client_id (void);
-static void css_wake_session_of_tran (int tran_index, int client_id);
 static CSS_CONN_ENTRY *css_common_connect (CSS_CONN_ENTRY * conn, unsigned short *rid, const char *host_name,
 					   int connect_type, const char *server_name, int server_name_length, int port);
 static void css_dealloc_conn (CSS_CONN_ENTRY * conn);
@@ -1402,7 +1401,8 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
 }
 
 /*
- * css_wake_session_of_tran() - the interrupt and the wake of a session whose socket a kill has shut
+ * css_wake_session_of_tran() - the interrupt and the wake of a session whose socket a kill has shut, or whose client
+ *                              hung up (cas_csql.cpp's csql_hangup_watch)
  *   tran_index(in): the session's transaction
  *   client_id(in): the client id of its connection entry
  *
@@ -1410,7 +1410,7 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
  *       suspended in one, and reads its socket only after it. The interrupt whatever the thread does now: it may
  *       have read a request it has not entered yet, which no count of running threads sees.
  */
-static void
+void
 css_wake_session_of_tran (int tran_index, int client_id)
 {
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();

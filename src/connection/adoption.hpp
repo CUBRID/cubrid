@@ -40,6 +40,11 @@
 #include <cstdio>
 #include <vector>
 
+namespace cubthread
+{
+  class entry;
+}
+
 namespace cubconn
 {
   namespace adoption
@@ -343,7 +348,13 @@ namespace cubconn
 
     /* create <TMP>/<prefix>_adopt_<db_name>, start the accept thread */
     int start (const char *db_name);
-    /* close everything: channels, adopted sessions, listen socket */
+    /* the server's stop, first phase: the listen socket and the channels shut, every adopted session but one that
+     * serves a peer's log receiver ends (css_stop_all_workers (THREAD_STOP_WORKERS_EXCEPT_LOGWR)) */
+    void stop_sessions (void);
+    /* the log writers' phase (css_stop_all_workers (THREAD_STOP_LOGWR)): the sessions left end, then everything is
+     * closed and freed */
+    void stop_log_writers (void);
+    /* both phases at once */
     void stop (void);
     /* a socket cub_master handed over becomes a remote channel (its first frame: DIRECT_CONNECT or CANCEL), or
      * is refused with reason when that is not zero. Takes fd. Called by the thread that calls stop (). */
@@ -390,9 +401,9 @@ namespace cubconn
     void registry_begin_session_cleanup (std::uint32_t token);
     void registry_session_finished (std::uint32_t token);
 
-    /* The session's thread enters: it has the token's entry for its own calls below.  False when the entry
-     * is gone (the server stops). */
-    bool registry_session_begin (std::uint32_t token);
+    /* The session's thread enters: it has the token's entry for its own calls below, and the stop reaches its
+     * thread entry (thread_p) through it.  False when the entry is gone (the server stops). */
+    bool registry_session_begin (std::uint32_t token, cubthread::entry *thread_p);
     /* true when the session's broker changed its conf, or the session's own SQL_LOG mode, since the session
      * last took them: config and own are the ones of now */
     bool registry_take_config (session_config &config, session_log_own &own);
