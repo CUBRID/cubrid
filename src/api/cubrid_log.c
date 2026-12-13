@@ -1423,9 +1423,12 @@ cubrid_log_connect_server (char *host, int port, char *dbname, char *user, char 
       CUBRID_LOG_ERROR_HANDLING (err_code, NULL);
     }
 
-  if (cubrid_log_send_configurations () != CUBRID_LOG_SUCCESS)
+  err_code = cubrid_log_send_configurations ();
+  if (err_code != CUBRID_LOG_SUCCESS)
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT, NULL);
+      /* an application that asked for partial rollbacks has to know the server can not tell them */
+      CUBRID_LOG_ERROR_HANDLING (err_code == CUBRID_LOG_UNSUPPORTED_PARTIAL_ROLLBACK ? err_code
+				 : CUBRID_LOG_FAILED_CONNECT, NULL);
     }
 
   g_stage = CUBRID_LOG_STAGE_PREPARATION;

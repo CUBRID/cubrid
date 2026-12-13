@@ -5393,16 +5393,17 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
     }
 
   /* | start_lsa | num_kept | (kept start, kept end) * num_kept |: the committed system operations the rollback
-   * skipped. The ones that end before start_lsa are out of the rollback. */
+   * skipped. The ones that end before start_lsa are out of the rollback. The ranges are in the order of their ends
+   * (log_note_supplemental_kept_range appends them at their end records), so the ones in the rollback come last. */
   // *INDENT-OFF*
-  for (const auto &kept : tdes->supp_kept_ranges)
-    {
-      if (*start_lsa < kept.second)
-	{
-	  num_kept++;
-	}
-    }
+  const auto &ranges = tdes->supp_kept_ranges;
+  const auto first_kept = std::partition_point (ranges.begin (), ranges.end (),
+                                                [start_lsa] (const std::pair<LOG_LSA, LOG_LSA> &kept)
+                                                {
+                                                  return !(*start_lsa < kept.second);
+                                                });
   // *INDENT-ON*
+  num_kept = (int) (ranges.end () - first_kept);
 
   length = sizeof (LOG_LSA) + sizeof (int) + num_kept * 2 * sizeof (LOG_LSA);
   data = (char *) malloc (length);
@@ -5420,15 +5421,12 @@ log_append_supplemental_rollback_to (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
   memcpy (ptr, &num_kept, sizeof (int));
   ptr += sizeof (int);
   // *INDENT-OFF*
-  for (const auto &kept : tdes->supp_kept_ranges)
+  for (auto it = first_kept; it != ranges.end (); ++it)
     {
-      if (*start_lsa < kept.second)
-	{
-	  memcpy (ptr, &kept.first, sizeof (LOG_LSA));
-	  ptr += sizeof (LOG_LSA);
-	  memcpy (ptr, &kept.second, sizeof (LOG_LSA));
-	  ptr += sizeof (LOG_LSA);
-	}
+      memcpy (ptr, &it->first, sizeof (LOG_LSA));
+      ptr += sizeof (LOG_LSA);
+      memcpy (ptr, &it->second, sizeof (LOG_LSA));
+      ptr += sizeof (LOG_LSA);
     }
   // *INDENT-ON*
 

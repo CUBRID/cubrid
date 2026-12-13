@@ -499,15 +499,6 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 		break;
 	      }
 
-	    // *INDENT-OFF*
-	    auto undone_it = undone.find (trid);
-	    // *INDENT-ON*
-	    if (undone_it != undone.end () && undone_it->second.is_undone (cur_log_rec_lsa))
-	      {
-		/* a partial rollback undid it */
-		break;
-	      }
-
 	    LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (*supplement), &process_lsa, log_page_p);
 
 	    supplement = (LOG_REC_SUPPLEMENT *) (log_page_p->area + process_lsa.offset);
@@ -515,6 +506,19 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 	    rec_type = supplement->rec_type;
 
 	    LOG_READ_ADD_ALIGN (thread_p, sizeof (*supplement), &process_lsa, log_page_p);
+
+	    if (rec_type != LOG_SUPPLEMENT_TRAN_USER)
+	      {
+		/* the transaction logs its user only once, so a partial rollback does not take the user away */
+		// *INDENT-OFF*
+		auto undone_it = undone.find (trid);
+		// *INDENT-ON*
+		if (undone_it != undone.end () && undone_it->second.is_undone (cur_log_rec_lsa))
+		  {
+		    /* a partial rollback undid it */
+		    break;
+		  }
+	      }
 
 	    if (cdc_get_undo_record (thread_p, log_page_p, cur_log_rec_lsa, &supp_recdes) != S_SUCCESS)
 	      {
