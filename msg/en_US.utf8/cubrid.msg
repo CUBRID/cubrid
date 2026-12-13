@@ -1578,24 +1578,26 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1434 The out-of-row value with head OOS OID %1$d|%2$d|%3$d of the change logged at %4$lld|%5$d cannot be read from the log or the OOS file for CDC or flashback.
 
-1435 Package "%1$s" already exists.
-1436 Package Body "%1$s" already exists.
-1437 Package "%1$s" does not exist.
-1438 Package Body "%1$s" does not exist.
-1439 Package compile error: %1$s
-1440 The owner or a member of DBA group can %1$s a package.
-1441 Dropping a system generated package is not allowed.
-1442 Package procedure's unique name must be shorter than 255 bytes.
-1443 Duplicate package name '%1$s' in the name list.
+1435 Database %1$s was not copied: its stand-alone vacuum stopped before it processed the whole log, and the copy, which starts with a new log, would lose the work left in it. Check the vacuum error in the error log and run copydb again.
 
-1444 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+1436 Package "%1$s" already exists.
+1437 Package Body "%1$s" already exists.
+1438 Package "%1$s" does not exist.
+1439 Package Body "%1$s" does not exist.
+1440 Package compile error: %1$s
+1441 The owner or a member of DBA group can %1$s a package.
+1442 Dropping a system generated package is not allowed.
+1443 Package procedure's unique name must be shorter than 255 bytes.
+1444 Duplicate package name '%1$s' in the name list.
 
-1445 %1$s cannot be applied to package routine '%2$s'.
-1446 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
-1447 Creating a system generated package or its body is not allowed.
-1448 Altering a system generated package is not allowed.
+1445 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
 
-1449 Last Error
+1446 %1$s cannot be applied to package routine '%2$s'.
+1447 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1448 Creating a system generated package or its body is not allowed.
+1449 Altering a system generated package is not allowed.
+
+1450 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
