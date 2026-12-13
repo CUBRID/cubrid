@@ -303,7 +303,7 @@ crash_sql_begin (const char *sql, int sql_size, void **argv, int first, int end)
       bind = (const char *) argv[first];
       bind_size = (int) ((const char *) argv[end - 1] + NET_SIZE_INT + MAX (last_size, 0) - bind);
     }
-  cas_server_crash_sql_begin (sql, sql_size, bind, bind_size);
+  cas_server_crash_sql_begin (sql, sql_size, bind, bind_size, false);
 }
 #endif /* SERVER_MODE */
 
@@ -1946,13 +1946,13 @@ fn_execute_batch (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
     {
       /* the statements as the request carries them: each after its size */
       int last_size, batch_size;
-      const char *batch = (const char *) argv[arg_index] + NET_SIZE_INT;
+      const char *batch = (const char *) argv[arg_index];
 
       net_arg_get_size (&last_size, argv[argc - 1]);
       batch_size = (int) ((const char *) argv[argc - 1] + NET_SIZE_INT + MAX (last_size, 0) - batch);
-      if (!crash_sql_may_hold_password (batch, batch_size))
+      if (!crash_sql_may_hold_password (batch + NET_SIZE_INT, batch_size - NET_SIZE_INT))
 	{
-	  CRASH_SQL_BEGIN (batch, batch_size, argv, 0, 0);
+	  cas_server_crash_sql_begin (batch, batch_size, NULL, 0, true);
 	}
     }
 #endif
@@ -2060,7 +2060,7 @@ fn_execute_array (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
   if (srv_handle->sql_stmt != NULL
       && (srv_handle->session == NULL || ((DB_SESSION *) srv_handle->session)->parser->hide_pwd_info.used == 0))
     {
-      CRASH_SQL_BEGIN (srv_handle->sql_stmt, (int) strlen (srv_handle->sql_stmt), argv, arg_index, argc - 1);
+      CRASH_SQL_BEGIN (srv_handle->sql_stmt, (int) strlen (srv_handle->sql_stmt), argv, arg_index, argc);
     }
   ret_code = ux_execute_array (srv_handle, argc - arg_index, argv + arg_index, net_buf, req_info);
   CRASH_SQL_END ();

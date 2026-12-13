@@ -65,7 +65,8 @@ extern void cas_server_session_user (const char *db_user);
 /* what the crash handler writes of the session: its id and transaction, and the statement it compiles or
  * executes from cas_server_crash_sql_begin to cas_server_crash_sql_end */
 extern void cas_server_crash_slot_session (unsigned int session_id, int tran_index);
-extern void cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int bind_size);
+extern void cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int bind_size,
+					bool framed);
 extern void cas_server_crash_sql_end (void);
 /* the session takes the configuration its broker sent since it last took one, if any */
 extern void cas_server_session_config_take (void);

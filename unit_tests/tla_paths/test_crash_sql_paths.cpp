@@ -58,7 +58,7 @@
 #include <vector>
 
 extern void cas_server_crash_slot_session (unsigned int session_id, int tran_index);
-extern void cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int bind_size);
+extern void cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int bind_size, bool framed);
 extern void cas_server_crash_sql_end (void);
 extern void bridge_crash_slot_begin (const char *broker);
 extern void bridge_crash_slot_end (void);
@@ -362,7 +362,7 @@ namespace
 		return true;
 	      }
 	    const int size = (int) text.size ();
-	    return at_site (sn, "crash.begin", m_actor[sn]->post ([page, size] { cas_server_crash_sql_begin (page, size, NULL, 0); }),
+	    return at_site (sn, "crash.begin", m_actor[sn]->post ([page, size] { cas_server_crash_sql_begin (page, size, NULL, 0, false); }),
 			    why);
 	  }
 	if (a == "PubPtr")

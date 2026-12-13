@@ -408,6 +408,74 @@ TEST_F (FoldSqlLogUnits, DyingServerDoesNotWritePasswordStatement)
   EXPECT_EQ (lower (dump).find ("alter user"), std::string::npos) << dump;
 }
 
+// The server dies while a session runs execute_array with one bind: the crash callstack file has the statement and
+// its bind value (#712: the bind range ended one argument early, and the dump read "0 of 5 bytes").
+TEST_F (FoldSqlLogUnits, DyingServerLeavesExecuteArrayBinds)
+{
+  {
+    driver ddl;
+    ASSERT_TRUE (ddl.connect (R ().db, R ().broker_port));
+    ASSERT_TRUE (ddl.sql ("CREATE TABLE r712a (a INT)"));
+  }
+  fflush (nullptr);
+  const pid_t child = fork ();
+  if (child == 0)
+    {
+      std::string url = "cci:cubrid:127.0.0.1:" + std::to_string (R ().broker_port) + ":" + R ().db + ":::?login_timeout=20000";
+      std::string user = "dba", password;
+      T_CCI_ERROR error = {};
+      const int handle = cci_connect_with_url_ex (url.data (), user.data (), password.data (), &error);
+      const int request = handle < 0 ? -1 : cci_prepare (handle, "INSERT INTO r712a (a) VALUES (SLEEP(?))", 0, &error);
+      double seconds[1] = { 60.5 };
+      int nulls[1] = { 0 };
+      T_CCI_QUERY_RESULT *result = nullptr;
+      if (request < 0 || cci_bind_param_array_size (request, 1) < 0
+	  || cci_bind_param_array (request, 1, CCI_A_TYPE_DOUBLE, seconds, nulls, CCI_U_TYPE_DOUBLE) < 0)
+	{
+	  _exit (3);
+	}
+      cci_execute_array (request, &result, &error);
+      _exit (0);
+    }
+  sleep (3);
+  const std::string dump = dump_of_killed_server ();
+  end_child (child);
+  server_again ();
+  EXPECT_NE (dump.find ("INSERT INTO r712a (a) VALUES (SLEEP(?))"), std::string::npos) << dump;
+  EXPECT_NE (dump.find ("bind 1 : DOUBLE 6.050000000000000e+01"), std::string::npos) << dump;
+  EXPECT_EQ (dump.find ("bytes read"), std::string::npos) << dump;
+}
+
+// The server dies while a session runs execute_batch: the crash callstack file has the batch's statements, a line
+// each (#712: the request's bytes went to the file as they were, the sizes and NULs between the statements).
+TEST_F (FoldSqlLogUnits, DyingServerLeavesBatchStatements)
+{
+  fflush (nullptr);
+  const pid_t child = fork ();
+  if (child == 0)
+    {
+      std::string url = "cci:cubrid:127.0.0.1:" + std::to_string (R ().broker_port) + ":" + R ().db + ":::?login_timeout=20000";
+      std::string user = "dba", password;
+      T_CCI_ERROR error = {};
+      const int handle = cci_connect_with_url_ex (url.data (), user.data (), password.data (), &error);
+      char first[] = "SELECT SLEEP(60) FROM db_root", second[] = "SELECT 'r712-second' FROM db_root";
+      char *statements[] = { first, second };
+      T_CCI_QUERY_RESULT *result = nullptr;
+      if (handle < 0)
+	{
+	  _exit (3);
+	}
+      cci_execute_batch (handle, 2, statements, &result, &error);
+      _exit (0);
+    }
+  sleep (3);
+  const std::string dump = dump_of_killed_server ();
+  end_child (child);
+  server_again ();
+  EXPECT_NE (dump.find ("\nSELECT SLEEP(60) FROM db_root\nSELECT 'r712-second' FROM db_root\n"), std::string::npos) << dump;
+  EXPECT_EQ (dump.find (std::string (1, '\0')), std::string::npos) << "a NUL in the dump";
+}
+
 int
 main (int argc, char **argv)
 {

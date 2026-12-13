@@ -103,6 +103,7 @@ struct alignas (64) cas_crash_slot
   char broker_name[BROKER_NAME_LEN];
   std::atomic<const char *> sql;
   std::atomic<int> sql_size;
+  std::atomic<bool> sql_framed;	/* sql is the request's arguments, each a size and a statement (execute_batch) */
   std::atomic<const char *> bind;	/* the request's bytes from its first bind argument on */
   std::atomic<int> bind_size;
 };
@@ -509,7 +510,7 @@ cas_server_crash_slot_session (unsigned int session_id, int tran_index)
 /* The session starts to compile or execute sql; bind is the request's bytes from its first bind argument on,
  * NULL when it has none.  Both stay allocated until cas_server_crash_sql_end. */
 void
-cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int bind_size)
+cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int bind_size, bool framed)
 {
   cas_crash_slot *slot = cas_Crash_slot;
 
@@ -521,6 +522,7 @@ cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int
   slot->bind_size.store (0, std::memory_order_relaxed);
   UNIT_TEST_STEP ("crash.begin");
   slot->sql.store (sql, std::memory_order_relaxed);
+  slot->sql_framed.store (framed, std::memory_order_relaxed);
   slot->bind.store (bind, std::memory_order_relaxed);
   slot->bind_size.store (bind != NULL && bind_size > 0 ? bind_size : 0, std::memory_order_relaxed);
   UNIT_TEST_STEP ("crash.ptr");
@@ -591,11 +593,18 @@ cas_server_crash_copy (const int *pipe_fd, char *buffer, const char *address, in
 static void
 cas_server_crash_sql_dump (int fd)
 {
-  static char copy[CAS_CRASH_COPY_MAX];	/* one handler writes at a time; a signal stack has no room for it */
+  /* one handler writes at a time: two threads that fault at once with different signals both get here, and the
+   * copy buffer and the bind dump's are this function's; the later one leaves the statements out */
+  static std::atomic_flag dumping = ATOMIC_FLAG_INIT;
+  static char copy[CAS_CRASH_COPY_MAX];	/* a signal stack has no room for it */
   char line[256];
   int count = 0;
   int pipe_fd[2];
 
+  if (dumping.test_and_set (std::memory_order_acquire))
+    {
+      return;
+    }
   if (pipe (pipe_fd) != 0)
     {
       return;
@@ -643,6 +652,32 @@ cas_server_crash_sql_dump (int fd)
 	{
 	  static const char gone[] = "(the statement could not be read)";
 	  cas_server_crash_write (fd, gone, sizeof (gone) - 1);
+	}
+      else if (slot->sql_framed.load (std::memory_order_relaxed))
+	{
+	  /* execute_batch: a statement a line, each after its 4-byte size and ending in its NUL */
+	  int pos = 0;
+	  while (pos + 4 <= copied)
+	    {
+	      const unsigned char *size_bytes = (const unsigned char *) copy + pos;
+	      const int size = (int) ((size_bytes[0] << 24) | (size_bytes[1] << 16) | (size_bytes[2] << 8) | size_bytes[3]);
+	      if (size < 0 || size > copied - pos - 4)
+		{
+		  break;
+		}
+	      if (pos > 0)
+		{
+		  cas_server_crash_write (fd, "\n", 1);
+		}
+	      pos += 4;
+	      cas_server_crash_write (fd, copy + pos, strnlen (copy + pos, (std::size_t) size));
+	      pos += size;
+	    }
+	  if (copied < sql_size)
+	    {
+	      static const char cut[] = " ...(cut)";
+	      cas_server_crash_write (fd, cut, sizeof (cut) - 1);
+	    }
 	}
       else
 	{
