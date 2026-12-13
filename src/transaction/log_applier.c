@@ -77,6 +77,7 @@
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
 #if !defined(WINDOWS)
 #include "heartbeat.h"
+#include "fault_injection.h"	/* UNIT_TEST_STEP */
 #endif
 #include "mem_block.hpp"
 #include "string_buffer.hpp"
@@ -485,6 +486,23 @@ struct la_run
   char slave_db_name[DB_MAX_IDENTIFIER_LENGTH + 1];
   char peer_host[CUB_MAXHOSTNAMELEN + 1];
   bool enable_sql_logging = false;
+  /* what the process kept in function statics: the applier's own, as every applier of the server runs at once */
+  unsigned int cache_replace_last = 0;	/* la_cache_buffer_replace: the last buffer it looked at */
+  LOG_PAGE *arv_hdr_page = NULL;	/* la_get_range_of_archive: the page an archive's header is read into */
+  unsigned int total_repl_items = 0;	/* la_apply_repl_log */
+  int commit_last_time = 0;	/* la_commit_transaction: the last workspace cull */
+  unsigned long long commit_last_applied_item = 0;
+  int commit_check_ha_mode = -1;	/* la_check_time_commit */
+  int delay_hist_idx = 0;	/* la_get_adaptive_time_commit_interval */
+  int replica_ha_mode = -1;	/* la_delay_replica: the parameters as the run read them first */
+  int replica_delay = -1;
+  time_t replica_time_bound = -1;
+  char *replica_time_bound_str = (char *) -1;
+
+  ~la_run ()
+  {
+    free (arv_hdr_page);
+  }
 };
 static thread_local __attribute__ ((tls_model ("initial-exec"))) la_run *la_Run = NULL;
 // *INDENT-ON*
@@ -942,7 +960,11 @@ la_get_range_of_archive (int arv_log_num, LOG_PAGEID * fpageid, DKNPAGES * npage
   int arv_log_vdes = NULL_VOLDES;
   char arv_log_path[PATH_MAX];
 
+#if defined (SERVER_MODE)
+  LOG_PAGE *&hdr_page = la_Run->arv_hdr_page;
+#else
   static LOG_PAGE *hdr_page = NULL;
+#endif
 
   if (hdr_page == NULL)
     {
@@ -982,6 +1004,7 @@ log_reopen:
 	}
     }
 
+  UNIT_TEST_STEP ("la.arv.range.read");
   log_hdr = (LOG_ARV_HEADER *) hdr_page->area;
   *fpageid = log_hdr->fpageid;
   *npages = log_hdr->npages;
@@ -1403,7 +1426,11 @@ la_cache_buffer_replace (LA_CACHE_PB * cache_pb, LOG_PAGEID pageid, int io_pages
   int error = NO_ERROR;
   LA_CACHE_BUFFER *cache_buffer = NULL;
   int i, num_recently_free, found = -1;
+#if defined (SERVER_MODE)
+  unsigned int &last = la_Run->cache_replace_last;
+#else
   static unsigned int last = 0;
+#endif
 
   while (found < 0)
     {
@@ -7309,7 +7336,11 @@ la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_row
   LA_APPLY *apply;
   int apply_repl_log_cnt = 0;
   char buf[256];
+#if defined (SERVER_MODE)
+  unsigned int &total_repl_items = la_Run->total_repl_items;
+#else
   static unsigned int total_repl_items = 0;
+#endif
   bool release_pb = false;
   bool has_more_commit_items = false;
 
@@ -8316,8 +8347,13 @@ int
 la_commit_transaction (void)
 {
   int error = NO_ERROR;
+#if defined (SERVER_MODE)
+  int &last_time = la_Run->commit_last_time;
+  unsigned long long &last_applied_item = la_Run->commit_last_applied_item;
+#else
   static int last_time = 0;
   static unsigned long long last_applied_item = 0;
+#endif
   int curr_time;
   int diff_time;
   unsigned long long curr_applied_item;
@@ -8381,7 +8417,11 @@ la_check_time_commit (struct timeval *time_commit, unsigned int threshold)
   int diff_msec;
   bool need_commit = false;
 
+#if defined (SERVER_MODE)
+  int &ha_mode = la_Run->commit_check_ha_mode;
+#else
   static int ha_mode = -1;
+#endif
 
   assert (time_commit);
 
@@ -9369,7 +9409,11 @@ la_get_adaptive_time_commit_interval (int *time_commit_interval, int *delay_hist
   int delay;
   int max_commit_interval;
   float avg_delay;
+#if defined (SERVER_MODE)
+  int &delay_hist_idx = la_Run->delay_hist_idx;
+#else
   static int delay_hist_idx = 0;
+#endif
 
   if (la_Info.log_record_time != 0)
     {
@@ -10490,10 +10534,17 @@ static int
 la_delay_replica (time_t eot_time)
 {
   int error = NO_ERROR;
+#if defined (SERVER_MODE)
+  int &ha_mode = la_Run->replica_ha_mode;
+  int &replica_delay = la_Run->replica_delay;
+  time_t &replica_time_bound = la_Run->replica_time_bound;
+  char *&replica_time_bound_str = la_Run->replica_time_bound_str;
+#else
   static int ha_mode = -1;
   static int replica_delay = -1;
   static time_t replica_time_bound = -1;
   static char *replica_time_bound_str = (char *) -1;
+#endif
   char buffer[LINE_MAX];
 
   if (ha_mode < HA_MODE_OFF)
@@ -11209,3 +11260,56 @@ la_process_dk_request (void *arg)
   return (THREAD_RET_T) - 1;
 }
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
+
+#if defined (CUBRID_UNIT_TEST_ENABLED) && defined (SERVER_MODE)
+/* the run of an applier, for a test that calls the applier's functions as two appliers of the server at once */
+void *
+bridge_la_run_new (const char *log_path, const char *prefix_name, int log_pagesize)
+{
+  la_run *run = new la_run ();
+
+  la_run_no_files (run);
+  strncpy_bufsize (run->info.log_path, log_path);
+  run->info.act_log.db_logpagesize = log_pagesize;
+  run->info.act_log.log_hdr = new LOG_HEADER ();
+  strncpy_bufsize (run->info.act_log.log_hdr->prefix_name, prefix_name);
+  return run;
+}
+
+void
+bridge_la_run_delete (void *run_p)
+{
+  la_run *run = (la_run *) run_p;
+
+  delete run->info.act_log.log_hdr;
+  delete run;
+}
+
+int
+bridge_la_get_range_of_archive (void *run_p, int arv_log_num, LOG_PAGEID * fpageid, int *npages)
+{
+  DKNPAGES pages = 0;
+  int error;
+
+  la_Run = (la_run *) run_p;
+  error = la_get_range_of_archive (arv_log_num, fpageid, &pages);
+  la_Run = NULL;
+  *npages = (int) pages;
+  return error;
+}
+
+int
+bridge_la_num_delay_history (void)
+{
+  return LA_NUM_DELAY_HISTORY;
+}
+
+void
+bridge_la_adaptive_time_commit_interval (void *run_p, time_t log_record_time, int *interval, int *delay_hist)
+{
+  la_Run = (la_run *) run_p;
+  la_Info.log_record_time = log_record_time;
+  la_get_adaptive_time_commit_interval (interval, delay_hist);
+  la_Run = NULL;
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED && SERVER_MODE */

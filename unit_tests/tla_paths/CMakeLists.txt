@@ -911,3 +911,20 @@ foreach(domaincache_test IN LISTS domaincache_tests)
     set_tests_properties(${domaincache_test} PROPERTIES FIXTURES_REQUIRED DOMAIN_CACHE_PATHS_DB RESOURCE_LOCK DOMAIN_CACHE_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# A server runs an applier for every HA peer: what the applylogdb process kept in its functions' statics is the
+# applier's run. Two runs take turns through log_applier.c's functions (#712): plain tests, no spec.
+add_executable(test_applier_runs test_applier_runs.cpp)
+target_link_libraries(test_applier_runs PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_applier_runs PRIVATE ${COMMON_DEFS} SERVER_MODE
+  APPLIER_RUNS_DIR="${CMAKE_CURRENT_BINARY_DIR}/applier_runs")
+target_include_directories(test_applier_runs PRIVATE ${TEST_INCLUDES})
+foreach(test ArchiveHeaderOfEachApplier DelayHistoryOfEachApplier)
+  foreach(variant "" "_mc")
+    add_test(NAME tla_applier_runs.${test}${variant} COMMAND test_applier_runs --gtest_filter=ApplierRuns.${test})
+    set_tests_properties(tla_applier_runs.${test}${variant} PROPERTIES TIMEOUT 30 LABELS "tla;applier_runs")
+    if(variant STREQUAL "_mc")
+      set_tests_properties(tla_applier_runs.${test}${variant} PROPERTIES ENVIRONMENT "MALLOC_CHECK_=3;MALLOC_PERTURB_=165")
+    endif()
+  endforeach()
+endforeach()
