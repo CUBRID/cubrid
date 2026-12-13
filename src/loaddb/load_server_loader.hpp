@@ -112,6 +112,11 @@ namespace cubload
 
       void start_scancache (const OID &class_oid);
       void stop_scancache ();
+      void end_scancache (heap_scancache &scancache, const OID &class_oid);
+
+      void start_buckets ();
+      void stop_buckets ();
+      void insert_records (heap_scancache &scancache, std::vector<heap_pending_record> &records);
 
       void start_attrinfo (const OID &class_oid);
       void stop_attrinfo ();
@@ -132,12 +137,27 @@ namespace cubload
       bool m_scancache_started;
       heap_scancache m_scancache;
 
-      // private copy of the context of the partitioned class when the target class is one of its partitions; it is
-      // loaded for each batch (see init)
+      // private copy of the context of the partitioned class when the target class is that class or one of its
+      // partitions; it is loaded for each batch (see init)
       PRUNING_CONTEXT m_pcontext;
       bool m_pcontext_loaded;
-      // the target class is a partitioned class, whose rows the loader cannot route to its partitions
+      // the target class is a partitioned class, whose rows are routed to its partitions
       bool m_is_partitioned_class;
+
+      // the rows of a batch routed to one partition, and the scan cache that inserts them into it
+      struct partition_bucket
+      {
+	OID class_oid;
+	HFID hfid;
+	bool scancache_started;
+	heap_scancache scancache;
+	std::vector<heap_pending_record> records;
+      };
+      // one bucket for each partition, in the order of m_pcontext.partitions; sized once for each batch, so that a
+      // started scan cache never moves
+      std::vector<partition_bucket> m_buckets;
+      // rows waiting in m_recdes_collected or in m_buckets
+      std::size_t m_collected;
 
       std::size_t m_rows;
 

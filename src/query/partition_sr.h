@@ -132,6 +132,8 @@ extern int partition_load_uncached_pruning_context (THREAD_ENTRY * thread_p, con
 						    int *pruning_type, PRUNING_CONTEXT * pinfo);
 extern int partition_check_record_for_partition (PRUNING_CONTEXT * pcontext, const OID * class_oid, RECDES * recdes,
                                                  const heap_pending_record *pending = nullptr);
+extern int partition_find_partition_for_load (PRUNING_CONTEXT * pcontext, RECDES * recdes,
+                                              const heap_pending_record *pending, int *partition_pos);
 
 extern int partition_prune_update (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * recdes,
 				   PRUNING_CONTEXT * pcontext, int pruning_type, OID * pruned_class_oid,
