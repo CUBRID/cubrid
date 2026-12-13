@@ -886,8 +886,9 @@ typedef struct cdc_loginfo_entry
   /* Oldest log a resume from next_lsa reads: next_lsa, or the first pending log (dml_pending_lsa) of a transaction
    * whose next DML is logged after next_lsa. */
   LOG_LSA keep_lsa;
-  LOG_LSA item_lsa;		/* the lsa a partial rollback undoes the entry by: the log record the entry was made from, the
-				 * create of the serial for a serial value, or null for a value that always stays */
+  /* the lsa a partial rollback undoes the entry by: the log record the entry was made from, the create of the serial
+   * for a serial value, or null for a value that always stays */
+  LOG_LSA item_lsa;
   bool is_rollback_to;		/* the entry tells a partial rollback, which only a client that asked for it gets */
   int length;
   char *log_info;

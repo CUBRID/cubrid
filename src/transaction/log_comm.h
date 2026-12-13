@@ -33,7 +33,8 @@
 /* Session flags a CDC client may append to NET_SERVER_CDC_START_SESSION. A server that knows the field answers
  * with the flags it grants after the error code; an older server ignores the field and answers with the error code
  * only. */
-#define NET_CDC_SESSION_PARTIAL_ROLLBACK	0x00000001	/* item LSAs and the partial rollbacks of the transactions */
+/* item LSAs and the partial rollbacks of the transactions */
+#define NET_CDC_SESSION_PARTIAL_ROLLBACK	0x00000001
 #define NET_CDC_SESSION_SUPPORTED_FLAGS		(NET_CDC_SESSION_PARTIAL_ROLLBACK)
 
 /*

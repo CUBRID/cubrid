@@ -13517,7 +13517,8 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
     }
 
   cdc_log
-  ("%s : max_log_item (%d), extraction_timeout (%d), all_in_cond (%d), num_extraction_user (%d), num_extraction_class (%d), session_flags (%d)",
+  ("%s : max_log_item (%d), extraction_timeout (%d), all_in_cond (%d), num_extraction_user (%d), "
+   "num_extraction_class (%d), session_flags (%d)",
    __func__, max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class, session_flags);
 
   /* Only now, fully validated, do we affect *other* connections: take the session
