@@ -3030,6 +3030,8 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
 	  memory_deleted += xcache_entry_get_entrysize (xcache_entry) + xcache_entry_get_clonesize (xcache_entry);
 	  cleanup_count++;
 	}
+      /* the first loop may stop early with the iterator transaction open */
+      iter.restart ();
 
       /* Check if there are enough candidates to cleanup. */
       if (cleanup_count <= 0)
@@ -3069,9 +3071,7 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       assert (bh->element_count == 0);
       bh->element_count = 0;
 
-      /* init iterator */
       /* Collect candidates for cleanup. */
-      iter.restart ();
       while ((xcache_entry = iter.iterate ()) != NULL)
 	{
 	  candidate.xid = xcache_entry->xasl_id;
@@ -3104,6 +3104,11 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
 	    }
 	  xcache_Cleanup_array[count] = candidate;
 	  count++;
+	}
+      if (xcache_entry != NULL)
+	{
+	  /* stopped at capacity before the iterator finished, so its lock-free transaction is still open */
+	  xcache_Hashmap.end_tran (thread_p);
 	}
     }
 
