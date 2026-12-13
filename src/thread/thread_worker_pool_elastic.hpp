@@ -2181,11 +2181,16 @@ namespace cubthread
   {
     m_completed_task = true;
 
+    // take the slot out under the entry lock: the slot daemon reads m_slot of a running context under that lock
+    this->m_context_p->lock ();
+    unique_slot slot = std::move (this->m_context_p->m_slot);
+    this->m_context_p->m_slot = nullptr;
+    this->m_context_p->unlock ();
+
     // return the slot to the pool
-    if (this->m_context_p->m_slot)
+    if (slot)
       {
-	this->m_context_p->m_slot->return_to_pool (std::move (this->m_context_p->m_slot));
-	this->m_context_p->m_slot = nullptr;
+	slot->return_to_pool (std::move (slot));
       }
   }
 
