@@ -3864,6 +3864,11 @@ lock_grant_blocked_waiter_partial (THREAD_ENTRY * thread_p, LK_RES * res_ptr, LK
 	}
     }
 
+  if (res_ptr->waiter != NULL)
+    {
+      lock_mark_holders_waited_for (res_ptr);
+    }
+
   if (check == NULL)
     {
       res_ptr->total_waiters_mode = mode;
