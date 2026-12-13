@@ -392,6 +392,8 @@ static int cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_pag
 static int cdc_find_primary_key (THREAD_ENTRY * thread_p, OID classoid, int repr_id, int *num_attr, int **pk_attr_id);
 static int cdc_make_ddl_loginfo (char *supplement_data, int supplement_length, int trid, const char *user,
 				 CDC_LOGINFO_ENTRY * ddl_entry);
+static int cdc_dcl_header_length (char *user);
+static char *cdc_pack_dcl_header (char *ptr, int trid, char *user, CDC_DCL_TYPE dcl_type, INT64 at_time);
 static int cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry);
 static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY * timer_entry);
 // *INDENT-OFF*
@@ -15508,10 +15510,36 @@ error:
   return error_code;
 }
 
+/*
+ * cdc_dcl_header_length - length of what cdc_pack_dcl_header packs, without the alignment padding
+ */
+static int
+cdc_dcl_header_length (char *user)
+{
+  return OR_INT_SIZE + OR_INT_SIZE + or_packed_string_length (user, NULL) + OR_INT_SIZE + OR_INT_SIZE + OR_BIGINT_SIZE;
+}
+
+/*
+ * cdc_pack_dcl_header - pack the head every dcl log info starts with
+ *
+ * return: the position after the head
+ *
+ * NOTE: | length (0 here, the caller fills it when it knows the whole) | trid | user | CDC_DCL | dcl_type | at_time |
+ */
+static char *
+cdc_pack_dcl_header (char *ptr, int trid, char *user, CDC_DCL_TYPE dcl_type, INT64 at_time)
+{
+  ptr = or_pack_int (ptr, 0);
+  ptr = or_pack_int (ptr, trid);
+  ptr = or_pack_string (ptr, user);
+  ptr = or_pack_int (ptr, CDC_DCL);
+  ptr = or_pack_int (ptr, dcl_type);
+  return or_pack_int64 (ptr, at_time);
+}
+
 static int
 cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry)
 {
-  CDC_DATAITEM_TYPE dataitem_type = CDC_DCL;
   CDC_DCL_TYPE dcl_type;
   char *ptr, *start_ptr;
   int length = 0;
@@ -15533,8 +15561,7 @@ cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LO
     }
 
   cdc_log ("cdc_make_dcl_loginfo : started with trid:%d, transaction user:%s, dcl type:%d", trid, user, dcl_type);
-  length =
-    (OR_INT_SIZE + OR_INT_SIZE + or_packed_string_length (user, NULL) + OR_INT_SIZE + OR_INT_SIZE + OR_BIGINT_SIZE);
+  length = cdc_dcl_header_length (user);
 
   loginfo_buf = (char *) malloc (length * 2 + MAX_ALIGNMENT);
   if (loginfo_buf == NULL)
@@ -15545,12 +15572,7 @@ cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LO
     }
 
   ptr = start_ptr = PTR_ALIGN (loginfo_buf, MAX_ALIGNMENT);
-  ptr = or_pack_int (ptr, dcl_entry->length);
-  ptr = or_pack_int (ptr, trid);
-  ptr = or_pack_string (ptr, user);
-  ptr = or_pack_int (ptr, dataitem_type);
-  ptr = or_pack_int (ptr, dcl_type);
-  ptr = or_pack_int64 (ptr, at_time);
+  ptr = cdc_pack_dcl_header (ptr, trid, user, dcl_type, (INT64) at_time);
   dcl_entry->length = ptr - start_ptr;
   or_pack_int (start_ptr, dcl_entry->length);
 
@@ -15661,8 +15683,8 @@ cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_sta
   char *loginfo_buf = NULL;
 
   /* the int64 timestamp aligns to MAX_ALIGNMENT */
-  length = OR_INT_SIZE + OR_INT_SIZE + or_packed_string_length (user, NULL) + OR_INT_SIZE + OR_INT_SIZE
-    + OR_BIGINT_SIZE + OR_LOG_LSA_ALIGNED_SIZE + OR_INT_SIZE + (int) kept.size () * 2 * OR_LOG_LSA_ALIGNED_SIZE;
+  length = cdc_dcl_header_length (user) + OR_LOG_LSA_ALIGNED_SIZE + OR_INT_SIZE
+    + (int) kept.size () * 2 * OR_LOG_LSA_ALIGNED_SIZE;
 
   loginfo_buf = (char *) malloc (length + MAX_ALIGNMENT * 2);
   if (loginfo_buf == NULL)
@@ -15672,12 +15694,7 @@ cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_sta
     }
 
   ptr = start_ptr = PTR_ALIGN (loginfo_buf, MAX_ALIGNMENT);
-  ptr = or_pack_int (ptr, 0);
-  ptr = or_pack_int (ptr, trid);
-  ptr = or_pack_string (ptr, user);
-  ptr = or_pack_int (ptr, CDC_DCL);
-  ptr = or_pack_int (ptr, CDC_ROLLBACK_TO);
-  ptr = or_pack_int64 (ptr, 0);
+  ptr = cdc_pack_dcl_header (ptr, trid, user, CDC_ROLLBACK_TO, 0);
   ptr = or_pack_log_lsa (ptr, rollback_start_lsa);
   ptr = or_pack_int (ptr, (int) kept.size ());
   // *INDENT-OFF*
