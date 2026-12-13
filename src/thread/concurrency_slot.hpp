@@ -143,6 +143,8 @@ namespace cubthread
       bool acquire_slot (cubthread::entry *thread_p);
       // wait path may return with ulock unlocked
       bool acquire_slot (cubthread::entry *thread_p, std::unique_lock<std::mutex> &ulock);
+      // goes over the concurrency target when the core has no free slot; release_slot () removes the excess
+      void acquire_slot_without_wait (cubthread::entry *thread_p);
 
       void release_slot (std::unique_ptr<concurrency_slot> slot);
       void release_slot (std::unique_ptr<concurrency_slot> slot, std::unique_lock<std::mutex> &ulock);

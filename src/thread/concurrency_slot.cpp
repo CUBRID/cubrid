@@ -436,6 +436,21 @@ namespace cubthread
   }
 
   void
+  concurrency_slot_pool::acquire_slot_without_wait (cubthread::entry *thread_p)
+  {
+    assert (thread_p);
+    assert (!thread_p->m_slot);
+
+    std::unique_lock<std::mutex> ulock (*m_mutex);
+
+    thread_p->m_slot = try_acquire_slot (ulock);
+    if (!thread_p->m_slot)
+      {
+	thread_p->m_slot = acquire_temporary_slot (ulock);
+      }
+  }
+
+  void
   concurrency_slot_pool::release_slot (std::unique_ptr<concurrency_slot> slot)
   {
     std::unique_lock<std::mutex> ulock (*m_mutex);
