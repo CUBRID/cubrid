@@ -12693,7 +12693,7 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 
 /*
  * spl_serve_callback () - lend the connection of the request to the PL session of its session, until the
- *   connection closes
+ *   request that asked its client for the connection ends or the connection closes
  *
  * Note: a helper connection joins the session of another connection and waits here. A stored procedure that a
  *   parallel worker of the session calls sends its callbacks through the helper connection, as replies to this

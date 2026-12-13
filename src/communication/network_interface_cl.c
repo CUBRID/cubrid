@@ -12264,6 +12264,9 @@ cleanup:
  * pl_serve_callback () - lend this connection to the session it joined: run what the stored procedures that
  *   parallel workers of the session call ask for, until the server ends the request
  *   return: error code
+ *
+ * Note: the session asked its client for this connection (METHOD_CALLBACK_START_HELPERS); the server ends the
+ *   request when the request that asked ends.
  */
 int
 pl_serve_callback (void)

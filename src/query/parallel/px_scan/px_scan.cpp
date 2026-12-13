@@ -427,7 +427,7 @@ extern "C"
 	  }
 	if (helper_session != nullptr)
 	  {
-	    helper_channels = helper_session->reserve_callback_channels (num_parallel_threads, 2);
+	    helper_channels = helper_session->reserve_callback_channels (thread_p, num_parallel_threads, 2);
 	  }
 	if (helper_channels == 0)
 	  {

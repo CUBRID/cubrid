@@ -44,6 +44,7 @@
 #include "network.h"
 #include "network_interface_sr.h"
 #include "perf_monitor.h"
+#include "pl_session.hpp"
 #include "query_list.h"
 #include "release_string.h"
 #include "server_support.h"
@@ -1046,6 +1047,7 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
     }
 
 end:
+  cubpl::end_channel_request (thread_p);
   logtb_exec_end (thread_p);
 
   if (buffer != NULL && size > 0)

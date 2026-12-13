@@ -114,6 +114,8 @@ namespace cubpl
     css_conn_entry *conn;
     unsigned int rid;
     bool in_use;
+    bool sent_back;		/* no request that asked the client for channels (session::request_callback_channels ())
+				 * is left: the connection goes back to the client */
   };
 
   class session
@@ -155,8 +157,9 @@ namespace cubpl
       void serve_callback_channel (cubthread::entry *thread_p, unsigned int rid);
       callback_channel *claim_callback_channel (cubthread::entry *thread_p);
       void release_callback_channel (callback_channel *channel);
-      int reserve_callback_channels (int count, int min_count);
+      int reserve_callback_channels (cubthread::entry *thread_p, int count, int min_count);
       void unreserve_callback_channels (int count);
+      void end_channel_request ();
 #endif
 
       /* thread */
@@ -227,6 +230,12 @@ namespace cubpl
       std::condition_variable m_cond_channel;
       std::vector <callback_channel *> m_channels;
       int m_channels_reserved;	/* of m_channels, for the workers of parallel scans (reserve_callback_channels ()) */
+      int m_channel_requests;	/* the requests in progress that asked the client for channels */
+
+#if defined (SERVER_MODE)
+      int count_free_channels ();
+      int request_callback_channels (cubthread::entry *thread_p, int count);
+#endif
 
       std::unordered_set <QUERY_ID> m_session_cursors;
       std::map <QUERY_ID, int> m_session_handler_map;
@@ -269,6 +278,7 @@ namespace cubpl
 
   /* a px worker gives back the helper connection it took for the stored procedures it called, at the end of its task */
   void release_worker_channel (cubthread::entry *thread_p);
+  void end_channel_request (cubthread::entry *thread_p);
 } // cubmethod
 
 // alias declaration for legacy C files
