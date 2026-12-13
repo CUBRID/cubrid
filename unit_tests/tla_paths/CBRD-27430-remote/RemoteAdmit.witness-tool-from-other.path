@@ -12,7 +12,7 @@ step 1 Init -
   pw=TRUE
   req=none
   reqDba=FALSE
-  reqFiles=FALSE
+  reqFiles=TRUE
   trust=FALSE
   wos=FALSE
 step 2 Decide -
@@ -24,18 +24,18 @@ step 2 Decide -
   pw=TRUE
   req=none
   reqDba=FALSE
-  reqFiles=FALSE
+  reqFiles=TRUE
   trust=FALSE
   wos=FALSE
 step 3 Request -
   addr=other
   ctype=admin
   dba=FALSE
-  opens=none
+  opens=tool
   outcome=session
   pw=TRUE
   req=run
   reqDba=FALSE
-  reqFiles=FALSE
+  reqFiles=TRUE
   trust=FALSE
   wos=FALSE

@@ -212,7 +212,7 @@ namespace
 }
 
 // The first frame of a connection cub_master hands over, from another host: nothing, a broker's op, a cancel that
-// names no session; a connection of the log copier's client type; a utility request on a session of a user outside
+// names no session; a connection of the log copier's client type; utility requests on a session of a user outside
 // the DBA group and of DBA; a request whose files the server would open.
 TEST_F (FoldRemoteAdmission, FirstFrameFromAnotherHost)
 {
@@ -224,6 +224,14 @@ TEST_F (FoldRemoteAdmission, FirstFrameFromAnotherHost)
   expect_raw ("raw-lan-copier", false, request ("connect", 9));
   expect_raw ("raw-far-util-public", true, request ("utility", 7, "public"));
   expect_raw ("raw-far-util-dba", true, request ("utility", 7, "dba"));
+  // develop's tools log in as DBA: what the server would do for them, with the key file, the file tracker, the plan
+  // cache, the ACL and the transaction table of the server's host, is the DBA group's
+  expect_raw ("raw-far-util-public-tde-show", true, request ("utility", 7, "public", "", 0, "tde", {1, 0, 1}, R ().db));
+  expect_raw ("raw-far-util-public-tde-delete", true, request ("utility", 7, "public", "", 0, "tde", {3, 1, 0}, R ().db));
+  expect_raw ("raw-far-util-public-cleanfiledb", true, request ("utility", 7, "public", "", 0, "cleanfiledb", {1}, R ().db));
+  expect_raw ("raw-far-util-public-plandump", true, request ("utility", 7, "public", "", 0, "plandump", {0, 1}));
+  expect_raw ("raw-far-util-public-acldb", true, request ("utility", 7, "public", "", 0, "acldb", {1}));
+  expect_raw ("raw-far-util-public-tranlist", true, request ("utility", 7, "public", "", 0, "tranlist"));
   expect_raw ("raw-far-util-unloaddb", true, request ("utility", 7, "dba", "", 0, "unloaddb"));
   expect_raw ("raw-far-util-loaddb", true, request ("utility", 7, "dba", "", 0, "loaddb"));
   here ("alive-after-raw", {"csql", "-u", "dba", "-c", "SELECT a FROM r682t", R ().db});

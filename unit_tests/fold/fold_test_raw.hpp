@@ -37,6 +37,8 @@ namespace raw_client
     std::string password;
     int mark = 0;	// 2: "DBA on the word of my OS user"
     std::string utility = "lockdb";
+    std::vector<int> ints;	// the utility's integers (zeros after them)
+    std::string text;		// its first string
   };
 
   inline std::string be32 (int v)
@@ -209,9 +211,9 @@ namespace raw_client
 	std::string request = std::string (1, (char) wire::CAS_FC_CSQL_REQUEST) + arg_int (7) + arg_str (r.utility);
 	for (int i = 0; i < 8; i++)
 	  {
-	    request += arg_int (0);
+	    request += arg_int (i < (int) r.ints.size () ? r.ints[i] : 0);
 	  }
-	request += arg_str ("") + arg_str ("") + arg_str ("");
+	request += arg_str (r.text) + arg_str ("") + arg_str ("");
 	say (be32 ((int) request.size ()) + std::string (4, '\0') + request);
 	const std::string size = take (fd, 4, timed_out);
 	const std::string reply = size.size () == 4 ? take (fd, 4 + wire::get_be32 (size, 0), timed_out) : std::string ();
@@ -225,7 +227,8 @@ namespace raw_client
   }
 
   inline raw_request request (const std::string &mode, int client_type = 7, const std::string &user = "dba",
-			      const std::string &password = "", int mark = 0, const std::string &utility = "lockdb")
+			      const std::string &password = "", int mark = 0, const std::string &utility = "lockdb",
+			      const std::vector<int> &ints = {}, const std::string &text = "")
   {
     raw_request r;
     r.mode = mode;
@@ -234,6 +237,8 @@ namespace raw_client
     r.password = password;
     r.mark = mark;
     r.utility = utility;
+    r.ints = ints;
+    r.text = text;
     return r;
   }
 

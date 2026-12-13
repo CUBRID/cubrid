@@ -1,13 +1,12 @@
 diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
-index 71d7b0e3b3..500fa9dc09 100644
 --- a/src/broker/cas_csql.cpp
 +++ b/src/broker/cas_csql.cpp
-@@ -1001,7 +1001,7 @@ fn_csql_request (SOCKET sock_fd, int argc, void **argv, T_NET_BUF *net_buf, T_RE
+@@ -1064,7 +1064,7 @@
  
- 	    cas_log_write (0, true, "csql_request utility %s", name);
- 	    csql_hangup_watch watch (sock_fd, LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ()));
--	    if (tool_files && (conn == NULL || conn->fold_remote))
-+	    if (false && tool_files && (conn == NULL || conn->fold_remote))
- 	      {
- 		wire.fd = sock_fd;
- 		wire.tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ());
+ 	      cas_log_write (0, true, "csql_request utility %s", name);
+ 	      csql_hangup_watch watch (sock_fd, LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ()));
+-	      if (tool_files && (conn == NULL || conn->fold_remote))
++	      if (false && tool_files && (conn == NULL || conn->fold_remote))
+ 		{
+ 		  wire.fd = sock_fd;
+ 		  wire.tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ());

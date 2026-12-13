@@ -1050,48 +1050,55 @@ fn_csql_request (SOCKET sock_fd, int argc, void **argv, T_NET_BUF *net_buf, T_RE
 	   * them; for a session that came through cub_master the tool does the file operations on its own host */
 	  const bool tool_files = strcmp (name, UTIL_OPTION_LOADDB) == 0 || strcmp (name, UTIL_OPTION_UNLOADDB) == 0;
 	  const CSS_CONN_ENTRY *const conn = thread_get_thread_entry_info ()->conn_entry;
-	  /* a tool logs in as DBA. A session that declared another user runs the utility; the requests it sends that
-	   * the server's request table gives a DBA client alone are refused at the fold boundary, as
-	   * net_server_request refuses them (CHECK_AUTHORIZATION). The block bounds the hangup watch. */
-	  {
-	    util_log_fp = csql_capture_open (&util_log_cookie);
-	    if (util_log_fp == NULL)
-	      {
-		goto mem_error;
-	      }
+	  /* every tool but loaddb and unloaddb logs in as DBA (util_restart_as_dba), so only the DBA group runs one; on
+	   * top of that, a request the server's request table gives a DBA client alone is refused at the fold
+	   * boundary, as net_server_request refuses it (CHECK_AUTHORIZATION) */
+	  if (!tool_files && !au_is_dba_group_member (Au_user))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, name);
+	      fprintf (err_fp, "%s\n", er_msg ());
+	      status = EXIT_FAILURE;	/* the utility's exit status */
+	    }
+	  else
+	    {
+	      util_log_fp = csql_capture_open (&util_log_cookie);
+	      if (util_log_fp == NULL)
+		{
+		  goto mem_error;
+		}
 
-	    cas_log_write (0, true, "csql_request utility %s", name);
-	    csql_hangup_watch watch (sock_fd, LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ()));
-	    if (tool_files && (conn == NULL || conn->fold_remote))
-	      {
-		wire.fd = sock_fd;
-		wire.tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ());
-		csql_Wire = &wire;
-	      }
-	    status = util_server_request (name, int_args, str_args, out_fp, stdout_fp, err_fp, util_log_fp);
-	    /* the utility joined its threads: the connection is this thread's alone again */
-	    if (csql_Wire != nullptr && wire.torn)
-	      {
-		/* nothing follows a frame that went out in part: the session ends here, without a reply */
-		(void) shutdown (sock_fd, SHUT_RDWR);
-		csql_Wire = nullptr;
-		goto mem_error;
-	      }
-	    csql_Wire = nullptr;
-	    fclose (util_log_fp);
-	    util_log_fp = NULL;
-	    if (tool_files && wire.gave_up && !overflow)
-	      {
-		/* a late answer would be read as the next request: the reply carries what the utility printed,
-		 * tells the tool that it lost its server, and the session ends */
-		fclose (out_fp);
-		fclose (err_fp);
-		fclose (stdout_fp);
-		chunks.emplace_back (CAS_CSQL_CHUNK_LOST, std::string ());
-		csql_reply_chunks (net_buf, status, chunks);
-		return FN_CLOSE_CONN;
-	      }
-	  }
+	      cas_log_write (0, true, "csql_request utility %s", name);
+	      csql_hangup_watch watch (sock_fd, LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ()));
+	      if (tool_files && (conn == NULL || conn->fold_remote))
+		{
+		  wire.fd = sock_fd;
+		  wire.tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ());
+		  csql_Wire = &wire;
+		}
+	      status = util_server_request (name, int_args, str_args, out_fp, stdout_fp, err_fp, util_log_fp);
+	      /* the utility joined its threads: the connection is this thread's alone again */
+	      if (csql_Wire != nullptr && wire.torn)
+		{
+		  /* nothing follows a frame that went out in part: the session ends here, without a reply */
+		  (void) shutdown (sock_fd, SHUT_RDWR);
+		  csql_Wire = nullptr;
+		  goto mem_error;
+		}
+	      csql_Wire = nullptr;
+	      fclose (util_log_fp);
+	      util_log_fp = NULL;
+	      if (tool_files && wire.gave_up && !overflow)
+		{
+		  /* a late answer would be read as the next request: the reply carries what the utility printed,
+		   * tells the tool that it lost its server, and the session ends */
+		  fclose (out_fp);
+		  fclose (err_fp);
+		  fclose (stdout_fp);
+		  chunks.emplace_back (CAS_CSQL_CHUNK_LOST, std::string ());
+		  csql_reply_chunks (net_buf, status, chunks);
+		  return FN_CLOSE_CONN;
+		}
+	    }
 	}
       else if (sub_code == CAS_CSQL_SUB_LOGWR)
 	{

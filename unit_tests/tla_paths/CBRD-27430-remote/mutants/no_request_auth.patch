@@ -1,13 +1,12 @@
-diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
-index 3d94bde4bc..da0a4963ba 100644
---- a/src/communication/network_interface_cl.c
-+++ b/src/communication/network_interface_cl.c
-@@ -413,7 +413,7 @@ modification_is_refused (THREAD_ENTRY * thread_p)
-     { \
-       const int request_ = fold_unasked_request; \
-       fold_unasked_request = -1; \
--      if (request_ >= 0 && net_server_request_is_refused ((thread_p), request_)) \
-+      if (false && request_ >= 0 && net_server_request_is_refused ((thread_p), request_)) \
- 	{ \
- 	  exit_server (*(thread_p)); \
- 	  return ret; \
+diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
+--- a/src/broker/cas_csql.cpp
++++ b/src/broker/cas_csql.cpp
+@@ -1048,7 +1048,7 @@
+ 	  /* every tool but loaddb and unloaddb logs in as DBA (util_restart_as_dba), so only the DBA group runs one; on
+ 	   * top of that, a request the server's request table gives a DBA client alone is refused at the fold
+ 	   * boundary, as net_server_request refuses it (CHECK_AUTHORIZATION) */
+-	  if (!tool_files && !au_is_dba_group_member (Au_user))
++	  if (false && !tool_files && !au_is_dba_group_member (Au_user))
+ 	    {
+ 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, name);
+ 	      fprintf (err_fp, "%s\n", er_msg ());

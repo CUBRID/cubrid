@@ -1353,10 +1353,11 @@ namespace
    * path's first state holds the inputs: the client type (csql, an admin tool, the log receiver), where the connection
    * comes from (this host or an HA node: near; another host), whether the password is the declared user's, the mark
    * "DBA on the word of my OS user", whether the user is of the DBA group, whether the type writes on a standby, and
-   * the request (DBA-only on develop: lockdb; on files its tool names: unloaddb; neither: tranlist). The address
-   * class is the answer to the choice adopt.peer_near; the users are the fixture's. Decide is the connection: its
-   * DIRECT_CONNECT, the session's login, the reply the tool reads. Request is one utility request and its reply; the
-   * test answers the file operations a session of another host asks its tool for (#693) and counts them.
+   * the request (on files its tool names: unloaddb; any other is DBA-only, its tool logging in as DBA: tranlist).
+   * The address class is the answer to the choice adopt.peer_near; the users are the fixture's. Decide is the
+   * connection: its DIRECT_CONNECT, the session's login, the reply the tool reads. Request is one utility request and
+   * its reply; the test answers the file operations a session of another host asks its tool for (#693) and counts
+   * them.
    */
   class remote_admit_driver
   {
@@ -1521,10 +1522,9 @@ namespace
 	// without one (the mark on a right empty password), or one outside the group
 	m_user = !yes (in, "dba") ? "r705pub" : (trust && yes (in, "pw")) ? "r705dban" : "dba";
 	const std::string password = trust ? "" : yes (in, "pw") ? "r705pw" : "r705no";
-	// a request the request table gives a DBA client alone (checkdb: BO_CHECK_DBCONSISTENCY; statdump would read the
-	// request workers' statistics, and a server booted without its network layer has no workers), one on files its
-	// tool names, one for any user (tranlist: LOG_GETPACK_TRANTB)
-	m_utility = yes (in, "reqFiles") ? "unloaddb" : yes (in, "reqDba") ? "checkdb" : "tranlist";
+	// one on files its tool names, or one whose tool logs in as DBA on develop (tranlist: the request table gives
+	// LOG_GETPACK_TRANTB to any user, so the fold boundary's DBA check alone refuses it)
+	m_utility = yes (in, "reqFiles") ? "unloaddb" : "tranlist";
 
 	model_path::scheduler::instance ().set_choice ([near] (const std::string &choice, const void *, bool computed)
 	{
@@ -1604,9 +1604,10 @@ namespace
 	arg_str (body, m_utility);
 	if (m_utility == "unloaddb")
 	  {
-	    // the schema of the whole database as a member of the DBA group, into the test's directory (unloaddb_thin:
-	    // UNLD_REQ_SCHEMA_ONLY | UNLD_REQ_AS_DBA | UNLD_REQ_HAS_OUTPUT_PATH)
-	    const int ints[CAS_CSQL_UTILITY_INT_ARGS] = { 0x0008 | 0x0200 | 0x1000, 0, 100, 1024, 100, -1, 0 | (1 << 8), 0 };
+	    // the schema into the test's directory, of the whole database for a member of the DBA group (unloaddb_thin:
+	    // UNLD_REQ_SCHEMA_ONLY | UNLD_REQ_HAS_OUTPUT_PATH, and UNLD_REQ_AS_DBA, which develop refuses to another user)
+	    const int as_dba = yes (in, "dba") ? 0x0200 : 0;
+	    const int ints[CAS_CSQL_UTILITY_INT_ARGS] = { 0x0008 | as_dba | 0x1000, 0, 100, 1024, 100, -1, 0 | (1 << 8), 0 };
 	    for (int v : ints)
 	      {
 		arg_int (body, v);
@@ -1719,7 +1720,6 @@ namespace
 	    std::cerr << m_utility << " as " << m_user << ": status " << status << ", error " << m_last_error << ", text: "
 		      << text << ", record: " << m_last_record << std::endl;
 	  }
-	(void) in;
 	if (text.find ("another host") != std::string::npos || text.find ("not supported") != std::string::npos)
 	  {
 	    return "not_supported";
