@@ -2090,10 +2090,7 @@ domain_key_values_identical (const DB_VALUE * first, const DB_VALUE * second)
       {
 	/* one number in two scales (1.0 and 1.00) compares equal but can give different results, e.g. key || ''; a
 	 * float NUMERIC (of the default precision) keeps its scale in the value, a fixed one in its domain */
-	int precision[2], scale[2];
-	db_get_numeric_precision_and_scale (first, &precision[0], &scale[0], NULL, NULL);
-	db_get_numeric_precision_and_scale (second, &precision[1], &scale[1], NULL, NULL);
-	if (scale[0] != scale[1])
+	if (db_get_numeric_scale (first, NULL) != db_get_numeric_scale (second, NULL))
 	  {
 	    return false;
 	  }
@@ -3058,7 +3055,7 @@ domain_decide_comparison (const TP_DOMAIN * const domain[2], DOMAIN_COMPARE * de
 
 /*
  * domain_decide_hash_join_key () - CBRD-27583: decide a hash join's key column pair from the two inputs' column
- *   domains, in the compiler (xts_pack_hash_join_keys ())
+ *   domains, in the compiler (xts_pack_hash_probe_keys ())
  *   return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
  *   outer(in), inner(in): the outer and the inner input's key column domains
  *   common(out): the domain a pair of two hash types converts to; NULL for a key compared in its own domains
@@ -3568,8 +3565,6 @@ domain_hashable_collections (const TP_DOMAIN * first, const TP_DOMAIN * second)
 static bool
 domain_hashable_elements (const TP_DOMAIN * base, int base_depth, const TP_DOMAIN * elements, int depth)
 {
-  const DB_TYPE base_hash_type = domain_hash_type (TP_DOMAIN_TYPE (base));
-
   /* an untyped collection: its elements may be of any type */
   if (elements == NULL)
     {
@@ -3591,8 +3586,7 @@ domain_hashable_elements (const TP_DOMAIN * base, int base_depth, const TP_DOMAI
 	}
 
       /* depth != base_depth: a scalar above the depth of base, where the side of base holds an element collection */
-      if (depth != base_depth || domain_hash_type (TP_DOMAIN_TYPE (element)) != base_hash_type
-	  || !domain_hashable (base, element))
+      if (depth != base_depth || !domain_hashable (base, element))
 	{
 	  return false;
 	}

@@ -11805,7 +11805,7 @@ scan_build_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	}
 
       /* make hash key */
-      hash_key = qdata_hash_scan_key (key, UINT_MAX, llsidp->hlsid.hash_list_scan_type);
+      hash_key = qdata_hash_scan_key (key, llsidp->hlsid.hash_list_scan_type);
 
       switch (llsidp->hlsid.hash_list_scan_type)
 	{
@@ -11998,7 +11998,7 @@ scan_hash_probe_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, QFILE_TUPLE * 
 	  return S_ERROR;
 	}
       /* make hash key */
-      hash_key = qdata_hash_scan_key (key, UINT_MAX, llsidp->hlsid.hash_list_scan_type);
+      hash_key = qdata_hash_scan_key (key, llsidp->hlsid.hash_list_scan_type);
       llsidp->hlsid.curr_hash_key = hash_key;
 
       switch (llsidp->hlsid.hash_list_scan_type)

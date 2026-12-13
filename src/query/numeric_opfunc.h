@@ -201,8 +201,6 @@ extern void numeric_coerce_num_to_double (const DB_VALUE * src, int scale, doubl
 extern int numeric_internal_double_to_num (double adouble, int dst_scale, DB_C_NUMERIC num, int *prec, int *scale,
 					   bool * is_value_negative);
 extern void numeric_shortest_digits (double x, bool is_float, int max_digits, char *buf, int *decpt, int *sign);
-
-extern void numeric_coerce_num_to_float (const DB_VALUE * src, int scale, float *dest);
 extern int numeric_internal_float_to_num (float afloat, int dst_scale, DB_C_NUMERIC num, int *prec, int *scale,
 					  bool * is_value_negative);
 

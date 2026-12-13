@@ -121,7 +121,7 @@ static const void *mht_put2_internal (MHT_TABLE * ht, const void *key, void *dat
 static const void *mht_put_hls_internal (MHT_HLS_TABLE * ht, const void *key, MHT_HLS_ENTRY * entry, MHT_PUT_OPT opt);
 
 #if defined (ENABLE_UNUSED_FUNCTION)
-static unsigned int mht_get32_next_power_of_2 (const unsigned int ht_size);
+static unsigned int mht_get32_next_power_of_2 (unsigned int const ht_size);
 static unsigned int mht_get_shiftmult32 (unsigned int key, const unsigned int ht_size);
 static unsigned int mht_get_linear_hash32 (const unsigned int key, const unsigned int ht_size);
 #endif /* ENABLE_UNUSED_FUNCTION */
@@ -919,7 +919,7 @@ mht_valhash64 (const DB_VALUE * val)
        *
        * A type given a case here must hash alike the values its comparison finds equal, and domain_hashable () takes
        * it only once a case there says so */
-      er_log_debug (ARG_FILE_LINE, "mht_valhash: type %d is not hashed", db_value_type (val));
+      er_log_debug (ARG_FILE_LINE, "mht_valhash64: type %d is not hashed", db_value_type (val));
       assert (false);
       break;
     }

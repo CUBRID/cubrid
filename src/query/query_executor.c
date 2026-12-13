@@ -5695,7 +5695,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 
   /* the key hashed once: the table takes its bucket from the stored hash (qdata_hash_agg_hkey_bucket ()), the
    * sketch the hash */
-  h = qdata_hash_agg_hkey (key, 0xffffffffu);
+  h = qdata_hash_agg_hkey (key);
   key->hash = h;
 
   /* probe hash table */
@@ -6708,7 +6708,7 @@ qexec_gby_order_reaches_result (const XASL_NODE * xasl)
 static int
 qexec_gby_merge_part_of (AGGREGATE_HASH_KEY * key, int n_parts, int level)
 {
-  return qexec_gby_merge_part_of_hash (qdata_hash_agg_hkey (key, 0xffffffffu), n_parts, level);
+  return qexec_gby_merge_part_of_hash (qdata_hash_agg_hkey (key), n_parts, level);
 }
 
 /* qexec_gby_merge_part_of () of a key's hash (qdata_hash_agg_hkey ()) */
@@ -6871,7 +6871,7 @@ static unsigned int qexec_gby_mtable_hash_of (unsigned int h);
 static unsigned int
 qexec_gby_mtable_hash (AGGREGATE_HASH_KEY * key)
 {
-  return qexec_gby_mtable_hash_of (qdata_hash_agg_hkey (key, 0xffffffffu));
+  return qexec_gby_mtable_hash_of (qdata_hash_agg_hkey (key));
 }
 
 /* qexec_gby_mtable_hash () of a key's qdata_hash_agg_hkey () */
@@ -7403,7 +7403,7 @@ qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_
 	  (*n_read)++;
 	}
       /* the entry's key hashed once, by the table that made the group (a spilled partition's), or here */
-      assert (!rd->hashed || h == qdata_hash_agg_hkey (rd->temp_part_key, 0xffffffffu));
+      assert (!rd->hashed || h == qdata_hash_agg_hkey (rd->temp_part_key));
       h = rd->hashed ? qexec_gby_mtable_hash_of (h) : qexec_gby_mtable_hash (rd->temp_part_key);
       s = qexec_gby_mtable_find (t, rd->temp_part_key, h);
       if (s->key == NULL && rd->no_first_tuple)
@@ -7643,7 +7643,7 @@ qexec_gby_spill_hash_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, Q
 	{
 	  break;
 	}
-      h = qdata_hash_agg_hkey (rd->temp_part_key, 0xffffffffu);
+      h = qdata_hash_agg_hkey (rd->temp_part_key);
       rc = qdata_save_agg_hentry_to_list (thread_p, rd->temp_part_key, rd->temp_part_value, rd->ctx->temp_dbval_array,
 					  parts[qexec_gby_merge_part_of_hash (h, n_parts, 1)], &h);
       if (rc != NO_ERROR)
@@ -16305,15 +16305,7 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
       && !(SQ_CACHE_HT (sq_xasl) != NULL && !SQ_CACHE_ENABLED (sq_xasl)))
     {
       /* ... and so is a row whose key an earlier row of the batch has: that one's execution fills the cache */
-      SQ_KEY *key = SQ_CACHE_KEY_STRUCT (sq_xasl);
-      UINT64 hash = 0;
-
-      /* the key hashed as the subquery cache hashes it (sq_hash_func ()) */
-      for (i = 0; i < key->n_elements; i++)
-	{
-	  hash = mht_combinehash64 (hash, mht_valhash64 (key->dbv_array[i]));
-	}
-      cached = qexec_nl_batch_seen (b, mht_foldhash64_to_32 (hash));
+      cached = qexec_nl_batch_seen (b, sq_key_hash (SQ_CACHE_KEY_STRUCT (sq_xasl)));
     }
   if (cached)
     {

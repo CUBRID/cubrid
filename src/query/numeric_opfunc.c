@@ -5228,19 +5228,6 @@ float_numeric_db_value_mod (const DB_VALUE * value1, const DB_VALUE * value2, DB
 }
 
 /*
- * numeric_coerce_num_to_float () - the float nearest to a numeric value (numeric_coerce_num_to_real ())
- *   return:
- *   src(in) : DB_VALUE
- *   scale(in) : integer value of the scale
- *   dest(out) : ptr to the returned float value
- */
-void
-numeric_coerce_num_to_float (const DB_VALUE * src, int scale, float *dest)
-{
-  numeric_coerce_num_to_real (src, scale, dest);
-}
-
-/*
  * numeric_internal_float_to_num () - converts a float to a DB_C_NUMERIC
  *
  * return: NO_ERROR or ER_code
@@ -7296,7 +7283,7 @@ numeric_coerce_num_to_float (const DB_VALUE * src, int scale, DB_VALUE * dest)
   int ret = NO_ERROR;
 
   float afloat;
-  numeric_coerce_num_to_float (src, scale, &afloat);
+  numeric_coerce_num_to_real (src, scale, &afloat);
   if (OR_CHECK_FLOAT_OVERFLOW (afloat))
     {
       ret = ER_IT_DATA_OVERFLOW;
@@ -7574,7 +7561,7 @@ numeric_coerce_num_to_float_strict (const DB_VALUE * src, int scale, DB_VALUE * 
 {
 
   float afloat;
-  numeric_coerce_num_to_float (src, scale, &afloat);
+  numeric_coerce_num_to_real (src, scale, &afloat);
   if (OR_CHECK_FLOAT_OVERFLOW (afloat))
     {
       return ER_FAILED;
@@ -7945,7 +7932,7 @@ numeric_coerce_num_to_real (const DB_VALUE *src, int scale, T *dest)
        *   - 10^scale: 10^0 to 10^38 (numeric_pow10_u128.value; 10^39 is past 2^128)
        * The coefficient and the scale decide it, not the value's size: a coefficient of 2^128 or more is not taken at
        * any scale, and a tiny value of few digits is (1e-38: a coefficient of 1 at scale 38). */
-      if (words[0] == 0 && scale >= 0 && scale <= NUMERIC_POW10_U128_MAX)
+      if (words[0] == 0 && scale > 0 && scale <= NUMERIC_POW10_U128_MAX)
 	{
 	  nearest = numeric_round_quotient_to_real<double> (coefficient_u128, scale,
 							    (double) coefficient_u128 / numeric_Pow_of_10_dbl[scale]);
@@ -8043,7 +8030,7 @@ numeric_round_quotient_to_real (uint128_t coefficient, int scale, T estimate)
   T result;
 
   static_assert (sizeof (bits_t) == sizeof (T), "bits_t holds the bits of T");
-  assert (coefficient != 0 && scale >= 0 && scale <= NUMERIC_POW10_U128_MAX);
+  assert (coefficient != 0 && scale > 0 && scale <= NUMERIC_POW10_U128_MAX);
   assert (estimate >= 2 * std::numeric_limits<T>::min ());
 
   /* a positive normal T: its neighbours are bits - 1 and bits + 1 */

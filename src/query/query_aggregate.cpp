@@ -3591,10 +3591,10 @@ qdata_free_agg_hentry (const void *key, void *data, void *args)
 void
 qdata_key_sketch_add (unsigned char *regs, const aggregate_hash_key *key)
 {
-  qdata_key_sketch_add_hashed (regs, qdata_hash_agg_hkey (key, 0xffffffffu));
+  qdata_key_sketch_add_hashed (regs, qdata_hash_agg_hkey (key));
 }
 
-/* the same with the key's full-range hash, qdata_hash_agg_hkey (key, 0xffffffffu), computed by the caller (as the
+/* the same with the key's full-range hash, qdata_hash_agg_hkey (key), computed by the caller (as the
  * key's aggregate_hash_key::hash, which the table reads too: qdata_hash_agg_hkey_bucket ()) */
 void
 qdata_key_sketch_add_hashed (unsigned char *regs, unsigned int h)
@@ -3655,7 +3655,6 @@ qdata_key_sketch_estimate (const unsigned char *regs)
  * qdata_hash_agg_hkey () - compute hash of aggregate key
  *   returns: hash value
  *   key(in): key
- *   ht_size(in): not used: the key hashes in full
  *
  * Behavior:
  *   - Keys the comparison finds equal hash alike (mht_valhash64 ()), but for the keys
@@ -3664,7 +3663,7 @@ qdata_key_sketch_estimate (const unsigned char *regs)
  *     equal, so it leaves those keys to the sort.
  */
 unsigned int
-qdata_hash_agg_hkey (const void *key, unsigned int ht_size)
+qdata_hash_agg_hkey (const void *key)
 {
   aggregate_hash_key *ckey = (aggregate_hash_key *) key;
   UINT64 hash_val = 0;
@@ -3694,7 +3693,7 @@ qdata_hash_agg_hkey_bucket (const void *key, unsigned int ht_size)
 {
   const aggregate_hash_key *ckey = (const aggregate_hash_key *) key;
 
-  assert (ckey->hash == qdata_hash_agg_hkey (key, 0xffffffffu));
+  assert (ckey->hash == qdata_hash_agg_hkey (key));
   return ckey->hash % ht_size;
 }
 

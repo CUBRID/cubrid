@@ -37,8 +37,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#define ROTL32(x,r) \
-  (((x) << (r)) | ((x) >> (32 - (r))))
 #define ROTL64(x,r) \
   (((x) << (r)) | ((x) >> (64 - (r))))
 

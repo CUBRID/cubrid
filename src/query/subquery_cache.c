@@ -216,28 +216,38 @@ sq_unpack_val (SQ_VAL * v, REGU_VARIABLE * retp)
 }
 
 /*
- * sq_hash_func () - Hash function for the scalar subquery cache keys.
+ * sq_key_hash () - Hash of a scalar subquery cache key.
  *   return: The hash value.
  *   key(in): The key to be hashed.
- *   ht_size(in): The size of the hash table.
- *   
+ *
  * Method:
  *   The 64-bit hashes of the key's values are combined in order (mht_combinehash64 ()), and the result is folded
- *   into 32 bits (mht_foldhash64_to_32 ()) and taken modulo ht_size.
+ *   into 32 bits (mht_foldhash64_to_32 ()).
  */
 unsigned int
-sq_hash_func (const void *key, unsigned int ht_size)
+sq_key_hash (const SQ_KEY * key)
 {
-  SQ_KEY *k = (SQ_KEY *) key;
   int i;
   UINT64 h = 0;
 
   /* each value's 64-bit hash, combined by rotation: a shift would push the earlier values' bits out */
-  for (i = 0; i < k->n_elements; i++)
+  for (i = 0; i < key->n_elements; i++)
     {
-      h = mht_combinehash64 (h, mht_valhash64 (k->dbv_array[i]));
+      h = mht_combinehash64 (h, mht_valhash64 (key->dbv_array[i]));
     }
-  return mht_foldhash64_to_32 (h) % ht_size;
+  return mht_foldhash64_to_32 (h);
+}
+
+/*
+ * sq_hash_func () - Hash function for the scalar subquery cache keys.
+ *   return: The hash value.
+ *   key(in): The key to be hashed.
+ *   ht_size(in): The size of the hash table.
+ */
+unsigned int
+sq_hash_func (const void *key, unsigned int ht_size)
+{
+  return sq_key_hash ((const SQ_KEY *) key) % ht_size;
 }
 
 /*

@@ -335,10 +335,9 @@ qdata_free_hscan_key (cubthread::entry * thread_p, HASH_SCAN_KEY * key, int val_
  * qdata_hash_scan_key () - compute hash of aggregate key
  *   returns: hash value
  *   key(in): key
- *   ht_size(in): not used: the key hashes in full
  */
 unsigned int
-qdata_hash_scan_key (const void *key, unsigned int ht_size, HASH_METHOD hash_method)
+qdata_hash_scan_key (const void *key, HASH_METHOD hash_method)
 {
   HASH_SCAN_KEY *ckey = (HASH_SCAN_KEY *) key;
   UINT64 hash_val = 0;

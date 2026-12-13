@@ -438,11 +438,6 @@ static int pt_decide_key_compare (const TP_DOMAIN * lhs, const TP_DOMAIN * rhs, 
 static int pt_decide_key_compares (INDX_INFO * indx_infop);
 static INDX_INFO *pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where_pred, QO_PLAN * plan,
 				    QO_XASL_INDEX_INFO * qo_index_infop);
-static bool pt_regu_is_pruning_value (const REGU_VARIABLE * regu);
-static bool pt_domain_takes_pruning_conversion (const TP_DOMAIN * domain);
-static TP_DOMAIN *pt_list_element_domain (const TP_DOMAIN * set);
-static bool pt_comparison_keeps_key (const TP_DOMAIN * key, const TP_DOMAIN * element);
-static void pt_set_prune_domains (PRED_EXPR * pred);
 static ACCESS_SPEC_TYPE *pt_to_class_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where_key_part,
 						PT_NODE * where_part, QO_PLAN * plan, QO_XASL_INDEX_INFO * index_pred);
 static ACCESS_SPEC_TYPE *pt_to_subquery_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * subquery,
@@ -37506,8 +37501,8 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	}
       break;
     case SQ_TYPE_DBVAL:
-      /* a correlated constant regu: its value and its domain key the cache; the value is held as read, in the
-       * domain it is read in (the unpack finds its conversion, regu_produced_domain) */
+      /* a correlated constant regu: its value keys the cache (domain_key_values_identical () compares the values by
+       * their own types); the domain is kept with the value, as the other value lists keep it */
       if (key_struct)
 	{
 	  QPROC_DB_VALUE_LIST new_dbv, list_p;
@@ -37622,8 +37617,7 @@ pt_is_result_reuse_safe (PARSER_CONTEXT * parser, PT_NODE * tree)
 
 /*
  * pt_make_memoize_key () - CBRD-27993: the memoize key of an NL inner from the outer scans' column names its terms
- *   read: each name's slot is the one pt_attribute_to_regu () points the inner's terms at (its table's value list),
- *   with the domain the slot's producer writes (pt_list_reader_domain (), what regu_produced_domain () reads)
+ *   read: each name's slot is the one pt_attribute_to_regu () points the inner's terms at (its table's value list)
  *   return: the key (n_elements 0 for no name); NULL when a name has no such slot, so the inner is not memoized
  *   names (in): PT_NAME nodes of outer specs; a name repeated is one slot
  *   n_names (in): their count
@@ -37679,8 +37673,8 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
 	  return NULL;
 	}
       domain = pt_list_reader_domain (parser, table_info->class_spec, index, name);
-      /* shortcut: a CTE column NULL-typed until its producer is made gets its domain after this
-       * (pt_note_cte_null_reader ()), such an inner is not memoized; key it once the readers patch key domains */
+      /* a CTE column NULL-typed until its producer is made (pt_note_cte_null_reader ()): its type is decided after
+       * this, so such an inner is not memoized, keeping memoize to keys whose type is known here */
       if (domain == NULL || TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
 	{
 	  return NULL;
