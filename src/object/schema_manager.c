@@ -4056,6 +4056,20 @@ sm_clean_class (MOP classmop, SM_CLASS * class_)
 
 /* CLASS STATISTICS FUNCTIONS */
 /*
+ * sm_tran_has_ended () - has the transaction ended while a request of this client was failing
+ *   return: true or false
+ *
+ * Note: the code that got the error may have replaced it (e.g. a missing catalog class reported after the server went
+ *       down), so the client state is checked rather than the current error.
+ */
+static bool
+sm_tran_has_ended (void)
+{
+  return (!BOOT_IS_CLIENT_RESTARTED () || er_stmt_fail_is_tran_ended () || ER_IS_SERVER_DOWN_ERROR (er_errid ())
+	  || ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()));
+}
+
+/*
  * sm_get_class_with_statistics() - Fetches and returns the statistics information for a
  *    class from the system catalog on the server.
  *    Must make sure callers keep the class MOP visible to the garbage
@@ -4152,15 +4166,24 @@ sm_get_class_with_statistics (MOP classop)
 	    {
 	      return NULL;
 	    }
+	  /* histogram is optional; a transient fetch failure (e.g. concurrent ANALYZE rewriting _db_histogram,
+	   * lock timeout, interrupt) must not fail the query -- proceed without it. The error stack level makes
+	   * such a failure ignorable, but an ended transaction is still returned. */
+	  er_stack_push ();
 	  int err = stats_get_histogram (classop, &class_->histogram);
 	  if (err != NO_ERROR)
 	    {
-	      /* histogram is optional; a transient fetch failure (e.g. concurrent ANALYZE
-	       * rewriting _db_histogram) must not fail the query -- proceed without it */
-	      stats_free_histogram_and_init (class_->histogram);
-	      class_->histogram = NULL;
-	      er_clear ();
+	      if (sm_tran_has_ended () || ER_IS_ABORTED_DUE_TO_DEADLOCK (err))
+		{
+		  /* the transaction was aborted and the abort freed class_: do not touch it, keep the error, the
+		   * statement must fail (CBRD-28653) */
+		  er_stack_pop_and_keep_error ();
+		  (void) er_stmt_fail_raise ();
+		  return NULL;
+		}
+	      /* stats_get_histogram () left class_->histogram NULL */
 	    }
+	  er_stack_pop ();
 	}
     }
 
@@ -12462,7 +12485,7 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
     }
 
   /* the attribute ids are final now and nothing is installed yet: an error here leaves the class as it was */
-  error = sensitivity_label_drop_of_removed_attributes (classop, class_, flat);
+  error = sensitivity_label_drop_of_removed_attributes (class_, flat);
   if (error != NO_ERROR)
     {
       return error;
@@ -13656,6 +13679,8 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
   SM_CLASS_CONSTRAINT *pk;
   char *fk_name = NULL;
   const char *table_name;
+  char *dropped_class_name = NULL;
+  bool drop_labels = false;
   MOP save_user, owner;
   DB_OBJECT *histogram_obj = NULL;
   int au_save;
@@ -13736,6 +13761,18 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
     {
       goto end;
     }
+
+  /* the internal queries below (revoking privileges, deleting the labels) can end the transaction as a deadlock
+   * victim, and the abort frees class_ and the name in it: keep what is read after them (CBRD-28653) */
+  dropped_class_name = strdup (table_name);
+  if (dropped_class_name == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (table_name) + 1);
+      goto end;
+    }
+  table_name = dropped_class_name;
+  drop_labels = sensitivity_label_is_allowed_on_class (class_);
 
   error = lockhint_subclasses (NULL, class_);
   if (error != NO_ERROR)
@@ -13987,10 +14024,13 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
       goto end;
     }
 
-  error = sensitivity_label_drop_of_dropped_class (class_);
-  if (error != NO_ERROR)
+  if (drop_labels)
     {
-      goto end;
+      error = sensitivity_label_drop_of_dropped_class (table_name);
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
     }
 
   /* This to be maintained as long as the class is cached in the workspace, dirty or not. When the deleted class is
@@ -14022,6 +14062,10 @@ end:
   if (oldsubs != NULL)
     {
       ml_free (oldsubs);
+    }
+  if (dropped_class_name != NULL)
+    {
+      free_and_init (dropped_class_name);
     }
 
   if (error != NO_ERROR && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED && error != ER_LK_UNILATERALLY_ABORTED)
