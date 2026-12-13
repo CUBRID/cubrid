@@ -79,8 +79,9 @@ enum
   StatementExecutedStage,
 };
 
-static struct timeb base_server_timeb = { 0, 0, 0, 0 };
-static struct timeb base_client_timeb = { 0, 0, 0, 0 };
+/* the thread's: in the server every session's thread compiles at once */
+static thread_local struct timeb base_server_timeb = { 0, 0, 0, 0 };
+static thread_local struct timeb base_client_timeb = { 0, 0, 0, 0 };
 
 #if defined (SERVER_MODE)
 /* db_compile_environment_version () of the session */
@@ -1483,6 +1484,7 @@ db_calculate_current_server_time (PARSER_CONTEXT * parser)
 {
 
   struct tm *c_time_struct;
+  struct tm c_time_buf;
   DB_DATETIME datetime;
 
   struct timeb curr_server_timeb;
@@ -1524,7 +1526,7 @@ db_calculate_current_server_time (PARSER_CONTEXT * parser)
 	  curr_server_timeb.millitm -= 1000;
 	}
 
-      c_time_struct = localtime (&curr_server_timeb.time);
+      c_time_struct = localtime_r (&curr_server_timeb.time, &c_time_buf);
       if (c_time_struct == NULL)
 	{
 	  base_server_timeb.time = 0;

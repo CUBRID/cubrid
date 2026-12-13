@@ -1456,7 +1456,7 @@ namespace brd
       }
     (void) unlink (path);	/* this broker owns the shm key the name is made of */
     if (bind (fd, (struct sockaddr *) &address, sizeof (address)) != 0 || chmod (path, 0600) != 0
-	|| listen (fd, 8) != 0)
+	|| listen (fd, SOMAXCONN) != 0)
       {
 	close (fd);
 	unlink (path);

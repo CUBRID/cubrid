@@ -2505,7 +2505,7 @@ channel_done:
       mode_t old_umask = umask (0077);
       int bind_rc = bind (m->listen_fd, (struct sockaddr *) &addr, sizeof (addr));
       umask (old_umask);
-      if (bind_rc < 0 || listen (m->listen_fd, 8) < 0)
+      if (bind_rc < 0 || listen (m->listen_fd, SOMAXCONN) < 0)
 	{
 	  close (m->listen_fd);
 	  delete m;

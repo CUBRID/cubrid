@@ -142,6 +142,12 @@ cas_server_speaker_boot_init (const char *db_name)
   program_name = "cub_server";
   cas_shard_flag = OFF;
 
+  /* get_cubrid_file () fills the path table on first use: fill it here, before the sessions read it at once */
+  {
+    char tmp_dir[BROKER_PATH_MAX];
+    (void) get_cubrid_file (FID_CAS_TMP_DIR, tmp_dir, BROKER_PATH_MAX);
+  }
+
   /* the SQL log's flush timer of a session signals the session's thread (cas_log.c); the handler tells its
    * own signals by their value and returns on any other */
   std::memset (&act, 0, sizeof (act));

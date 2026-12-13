@@ -87,6 +87,15 @@ function(fold_binary name)
   endif()
 endfunction()
 
+# The process variables of the code the server's threads run at once (a CAS's, a utility's, an HA daemon's): each
+# one the server library's objects of that code hold must have a reason it is safe to share (#712).
+fold_binary(test_fold_statics)
+add_dependencies(test_fold_statics cubrid)
+target_compile_definitions(test_fold_statics PRIVATE
+  FOLD_STATICS_OBJECT_DIR="${CMAKE_BINARY_DIR}/cubrid/CMakeFiles/cubrid.dir")
+add_test(NAME test_fold_statics COMMAND test_fold_statics)
+set_tests_properties(test_fold_statics PROPERTIES TIMEOUT 60 LABELS "fold")
+
 # fold_item(<item> <binary> <timeout> <gtest filter>): one ctest item, and <item>_mc, the same tests on a
 # server with use_system_malloc=yes under glibc's MALLOC_CHECK_=3 MALLOC_PERTURB_=165.
 set(FOLD_TEST_ITEM_COUNT 0 CACHE INTERNAL "")
@@ -247,7 +256,8 @@ endforeach()
 # compactdb, loaddb, unloaddb: test_fold_util_load.cpp, golden/util_load/. One test per item, on its own database.
 fold_binary(test_fold_util_load)
 foreach(test Compactdb CompactdbWhileClassIsLocked CompactdbDbaPassword CompactdbToolInterruptedAndKilled Loaddb
-    LoaddbTwoAtOnce LoaddbDbaPasswordAndDatabaseNames LoaddbToolInterruptedAndKilled)
+    LoaddbTwoAtOnce LoaddbDbaPasswordAndDatabaseNames LoaddbToolInterruptedAndKilled
+    LoaddbNoLoggingIndexLeavesOtherSessionsLogged)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_util_load_${lower} test_fold_util_load 60 "FoldUtilLoad.${test}")
 endforeach()

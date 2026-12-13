@@ -7286,7 +7286,7 @@ btree_add_index (BTID * btid, TP_DOMAIN * key_type, OID * class_oid, int attr_id
 /* Whether the client requests the no-logging (no-redo) index build for subsequent
  * btree_load_index () calls. Set by loaddb when --no-logging-index is given; the request
  * flag is only an intent and the server makes the final decision by client type. */
-static bool btree_Load_no_logging_index = false;
+static thread_local bool btree_Load_no_logging_index = false;	/* the loading session's, in the server */
 
 /*
  * btree_set_no_logging_index -
@@ -7508,7 +7508,9 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
 #if defined (SERVER_MODE)
   /* the values the CS client sends with the request */
   const int ib_thread_count = ib_get_thread_count ();
-  const bool no_logging_index = btree_Load_no_logging_index;
+  /* the request is an intent; as sbtree_load_index decides, only a loaddb client's build goes without redo */
+  const bool no_logging_index = btree_Load_no_logging_index
+    && BOOT_IS_LOADDB_CLIENT_TYPE (logtb_find_client_type (LOG_FIND_THREAD_TRAN_INDEX (thread_get_thread_entry_info ())));
 #else
   const int ib_thread_count = 1;
   const bool no_logging_index = false;

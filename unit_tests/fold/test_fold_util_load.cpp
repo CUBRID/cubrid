@@ -735,6 +735,67 @@ TEST_F (FoldUtilLoad, LoaddbTwoAtOnce)
   rows ("ld49", "SELECT COUNT(*), SUM(a) FROM lt4 UNION ALL SELECT COUNT(*), SUM(a) FROM lt5");
 }
 
+// An index another session builds while a load builds one without logging is logged: the no-logging build is the
+// load's alone (develop: the server takes the request from a loaddb client type alone, network_interface_sr.cpp
+// sbtree_load_index), so the other build's pages go into the log as they do with no load running. The load's build
+// is held after it registered (fault injection 300002, 20 s); the other session's build is measured by how far the
+// log's append page moves.
+TEST_F (FoldUtilLoad, LoaddbNoLoggingIndexLeavesOtherSessionsLogged)
+{
+  sql ("CREATE TABLE lt10 (a INT, b VARCHAR(64)); CREATE TABLE lt11 (a INT)");
+  sql ("INSERT INTO lt10 SELECT ROWNUM, REPEAT ('x', 40) || ROWNUM FROM db_class a, db_class b, db_class c "
+       "WHERE ROWNUM <= 60000; INSERT INTO lt11 SELECT ROWNUM FROM db_class a, db_class b WHERE ROWNUM <= 2000");
+  const auto append_page = [] ()
+  {
+    const auto r = R ().run ({"csql", "-u", "dba", "-l", "-c", "SHOW LOG HEADER", DB ()});
+    const auto found = matching_lines (r.output, ".*Current_append.*");
+    EXPECT_EQ (found.size (), 1u) << r.output;
+    if (found.empty ())
+      {
+	return -1L;
+      }
+    const std::string &line = found[0];
+    const size_t open = line.find ('(');
+    return open == std::string::npos ? -1L : std::stol (line.substr (open + 1));
+  };
+  const auto index_pages = [&append_page] (const std::string &statement)
+  {
+    const long before = append_page ();
+    sql (statement);
+    return append_page () - before;
+  };
+
+  const long logged = index_pages ("CREATE INDEX li10 ON lt10 (b)");
+  sql ("DROP INDEX li10 ON lt10");
+  ASSERT_GT (logged, 20) << "an index of 60000 keys moves the log by its pages";
+
+  put ("ld/idx-nli", "CREATE INDEX li11 ON lt11 (a);\n");
+  sql ("SET SYSTEM PARAMETERS 'fault_injection_ids=300002'");
+  std::string file;
+  const pid_t load = start ({"cub_admin", "loaddb", "-C", "-u", "dba", "--no-logging-index", "-i", L ("idx-nli"), T ()},
+			    file, cwd () / "nli");
+  ASSERT_GT (load, 0);
+  // the load holds its schema lock on lt11 from the start of its build until it ends
+  bool held = false;
+  for (int i = 0; i < 100 && !held; i++)
+    {
+      const auto r = R ().run ({"csql", "-u", "dba", "-c", "SET LOCK TIMEOUT 0; SELECT COUNT(*) FROM lt11", DB ()});
+      held = r.status != 0;
+      if (!held)
+	{
+	  usleep (100 * 1000);
+	}
+    }
+  ASSERT_TRUE (held) << "the load's index build did not start";
+  sleep (1);
+  const long during = index_pages ("CREATE INDEX li10 ON lt10 (b)");
+  std::cout << "log pages of the index: " << logged << " alone, " << during << " during the load" << std::endl;
+  EXPECT_GE (during * 2, logged) << "the other session's build wrote " << during << " log pages, " << logged
+				 << " without a load: it was built without logging";
+  sql ("SET SYSTEM PARAMETERS 'fault_injection_ids=0'");
+  EXPECT_EQ (root::wait (load), 0) << read_file (file);
+}
+
 TEST_F (FoldUtilLoad, LoaddbDbaPasswordAndDatabaseNames)
 {
   load_schema ();
