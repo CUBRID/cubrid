@@ -131,6 +131,8 @@ namespace cubload
       void append_log_msg (MSGCAT_LOADDB_MSG msg_id, Args &&... args);
 
     private:
+      void discard_temp_task ();
+
       void notify_waiting_threads ();
       bool is_completed ();
       void collect_stats ();

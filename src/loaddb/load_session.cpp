@@ -117,6 +117,13 @@ namespace cubload
 	//
       }
 
+      /* for a task that no worker took: it is not counted as active, so the session must not be notified */
+      void discard ()
+      {
+	m_was_session_notified = true;
+	delete this;
+      }
+
       void execute (cubthread::entry &thread_ref) final
       {
 	if (m_session.is_failed ())
@@ -296,9 +303,23 @@ namespace cubload
 
   session::~session ()
   {
+    /* a batch that waited for a worker and that the client did not send again */
+    discard_temp_task ();
+
     delete m_driver;
 
     worker_manager_unregister_session (*this);
+  }
+
+  void
+  session::discard_temp_task ()
+  {
+    if (m_temp_task != NULL)
+      {
+	/* only a load_task is kept as the temporary task */
+	static_cast<load_task *> (m_temp_task)->discard ();
+	m_temp_task = NULL;
+      }
   }
 
   bool
@@ -584,6 +605,8 @@ namespace cubload
     if (is_failed ())
       {
 	delete batch;
+	/* a batch kept to be sent again (use_temp_batch) is not loaded either */
+	discard_temp_task ();
 	return ER_FAILED;
       }
 
