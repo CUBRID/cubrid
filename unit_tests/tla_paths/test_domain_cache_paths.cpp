@@ -759,9 +759,12 @@ namespace
 	return true;
       }
 
-      bool session_to (session &ses, const char *until, const char *what, std::string &why)
+      // parked: lets the session go and takes its next park; running (since the reply of its last request): waits
+      // for its park, which the shutdown or the yield may have made before this call, and lets it go from none
+      bool session_to (session &ses, const char *until, const char *what, std::string &why, bool running = false)
       {
-	ses.site = sched ().advance (ses.name, std::chrono::seconds (30));
+	ses.site = running ? sched ().site_of (ses.name, std::chrono::seconds (30))
+		   : sched ().advance (ses.name, std::chrono::seconds (30));
 	if (ses.site != until)
 	  {
 	    why = " the session " + ses.name + " went to " + (ses.site.empty () ? std::string ("no site") : ses.site) + " to "
@@ -966,7 +969,7 @@ namespace
 	    const int s = changed (i, "st");
 	    session &ses = m_session[s];
 	    (void) shutdown (ses.tool, SHUT_RDWR);
-	    if (!session_to (ses, "drv.sess.conn_freed", "end with its connection", why))
+	    if (!session_to (ses, "drv.sess.conn_freed", "end with its connection", why, true))
 	      {
 		return false;
 	      }
@@ -1001,7 +1004,7 @@ namespace
 		why = " the session " + ses.name + " did not yield";
 		return false;
 	      }
-	    if (!session_to (ses, "drv.sess.conn_freed", "leave its connection", why))
+	    if (!session_to (ses, "drv.sess.conn_freed", "leave its connection", why, true))
 	      {
 		return false;
 	      }
@@ -1120,18 +1123,16 @@ namespace
 	    const int s = changed (i, "st");
 	    session &ses = m_session[s];
 	    (void) shutdown (ses.tool, SHUT_RDWR);
-	    for (int hop = 0; hop < 4; hop++)
+	    // running: its first park is waited for (session_to), each next one is let go from the last
+	    ses.site = sched ().site_of (ses.name, std::chrono::seconds (10));
+	    for (int hop = 0; hop < 4 && !ses.site.empty (); hop++)
 	      {
-		ses.site = sched ().advance (ses.name, std::chrono::seconds (10));
 		if (ses.site == "dc.ws.final")
 		  {
 		    why = " the session ended with its connection: its workspace went with it";
 		    return false;
 		  }
-		if (ses.site.empty ())
-		  {
-		    break;
-		  }
+		ses.site = sched ().advance (ses.name, std::chrono::seconds (10));
 	      }
 	    ses.st = "free";
 	    ses.ctx = nullptr;
