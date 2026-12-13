@@ -4467,15 +4467,16 @@ stran_server_2pc_recovery_prepared (THREAD_ENTRY *thread_p, unsigned int rid, ch
       (void) return_error_to_client (thread_p, rid);
     }
 
+  /* the client receives exactly this size. calloc: the ids past count go out as zeros, and a large
+   * size asked by any user does not take memory before the reply is sent */
   reply_size = OR_INT_SIZE + (OR_INT_SIZE * size);
-  reply = (char *) malloc (reply_size);
+  reply = (char *) calloc (1, reply_size);
   if (reply == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       free_and_init (gtrids);
       return;
     }
-  (void) memset (reply, 0, reply_size);
   ptr = or_pack_int (reply, count);
   for (i = 0; i < count; i++)
     {
