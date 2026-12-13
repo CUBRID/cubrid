@@ -220,6 +220,9 @@ enter_server (int request)
        * css_internal_request_handler's css_set_thread_info */
       thread_p->m_status = cubthread::entry::status::TS_RUN;
       thread_p->in_process_request = true;
+      /* not the resume status of a wait in the session's last request (or the last session on this entry): a log
+       * writer reads THREAD_RESUME_DUE_TO_INTERRUPT left there as an interrupt of its own wait */
+      thread_p->resume_status = THREAD_RESUME_NONE;
       memset (&thread_p->event_stats, 0, sizeof (thread_p->event_stats));
       css_set_thread_info (thread_p, thread_p->client_id, thread_p->rid, thread_p->tran_index, request);
       fold_request_slot_pool = css_request_slot_enter (thread_p);
