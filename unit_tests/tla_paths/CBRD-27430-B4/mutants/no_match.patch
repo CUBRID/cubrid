@@ -1,0 +1,13 @@
+diff --git a/src/object/object_domain.c b/src/object/object_domain.c
+index 3c19e03f26..5faacf827d 100644
+--- a/src/object/object_domain.c
++++ b/src/object/object_domain.c
+@@ -2007,7 +2007,7 @@ tp_domain_cache_for_sub_client (TP_DOMAIN * transient)
+   int order;
+ 
+   dlist = tp_sub_client_domain_list_ptr (TP_DOMAIN_TYPE (transient), transient->setdomain);
+-  if (*dlist != NULL)
++  if (false && *dlist != NULL)
+     {
+       domain = tp_is_domain_cached (*dlist, transient, TP_EXACT_MATCH, &ins_pos);
+       if (domain != NULL)

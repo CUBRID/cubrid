@@ -1,0 +1,12 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+index fd0b595ac7..f8756f35f9 100644
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -990,6 +990,7 @@ retire:
+       /* cas.c's end of a connection: a yield (CHANGE CLIENT, a broker reset) keeps the session for the client's
+        * next connection and session_state_timeout runs from here; any other end rolls back and ends it */
+       yielded = registry_auto_finish ();
++      yielded = true;	/* mutant gc_teardown: the session is left to session_state_timeout */
+       if (registered)
+ 	{
+ 	  if (!yielded && !is_xa_prepared ())

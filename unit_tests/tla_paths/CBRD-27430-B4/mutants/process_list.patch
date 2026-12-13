@@ -1,0 +1,37 @@
+diff --git a/src/object/object_domain.c b/src/object/object_domain.c
+index 3c19e03f26..fe843f988b 100644
+--- a/src/object/object_domain.c
++++ b/src/object/object_domain.c
+@@ -2971,13 +2971,6 @@ tp_domain_find_object (DB_TYPE type, OID * class_oid, struct db_object * class_m
+   /* tp_domain_find_with_classinfo */
+ 
+   dom = tp_domain_get_list (type, NULL);
+-#if defined (TP_HAS_SUB_CLIENT_DOMAINS)
+-  if (class_mop != NULL && tp_is_sub_client ())
+-    {
+-      /* the domain refers to a class MOP of this sub-client; see tp_Sub_client_domains */
+-      dom = *tp_sub_client_domain_list_ptr (type, NULL);
+-    }
+-#endif
+ 
+   /* search the list for a domain that matches */
+   for (; dom != NULL; dom = dom->next_list)
+@@ -3217,17 +3210,7 @@ tp_domain_cache (TP_DOMAIN * transient)
+   tp_swizzle_oid (transient);
+ #endif /* !SERVER_MODE */
+ 
+-#if defined (TP_HAS_SUB_CLIENT_DOMAINS)
+-  if (tp_is_sub_client () && tp_domain_list_has_class_mop (transient))
+-    {
+-      /* the domain refers to a class MOP of this sub-client; see tp_Sub_client_domains */
+-      return tp_domain_cache_for_sub_client (transient);
+-    }
+-#endif
+-#if defined (SERVER_MODE)
+-  /* the shared lists outlive every workspace: a domain that refers to a MOP never gets there */
+-  assert (!tp_domain_list_has_class_mop (transient));
+-#endif
++
+ 
+   /*
+    * first search stage: NO LOCK

@@ -1,0 +1,31 @@
+diff --git a/src/object/object_domain.c b/src/object/object_domain.c
+index 3c19e03f26..9ffc1cfc01 100644
+--- a/src/object/object_domain.c
++++ b/src/object/object_domain.c
+@@ -1917,10 +1917,7 @@ tp_domain_get_list (DB_TYPE type, TP_DOMAIN * setdomain)
+  *       shared by all threads, and they are freed by tp_free_sub_client_domains () when the sub-client is shut down.
+  *       The shared lists are searched without a lock, so their entries cannot be freed while the process runs.
+  */
+-#if defined (SERVER_MODE)
+-/* a session moves between threads (a kept session is resumed on another), so its lists are the session's */
+-#define tp_Sub_client_domains (csc_current ()->tp_domains)
+-#define tp_Sub_client_midxkey_domains (csc_current ()->tp_midxkey_domains)
++#if 0
+ #else
+ static CUB_THREAD_LOCAL TP_DOMAIN *tp_Sub_client_domains[DB_TYPE_LAST + 1];
+ static CUB_THREAD_LOCAL TP_DOMAIN *tp_Sub_client_midxkey_domains[TP_NUM_MIDXKEY_DOMAIN_LIST];
+@@ -2096,8 +2093,12 @@ bridge_tp_process_mop_nodes (void)
+ int
+ bridge_tp_unowned_nodes (const OID * class_oid)
+ {
+-  (void) class_oid;
+-  return 0;
++  int n = 0;
++  for (TP_DOMAIN * d = tp_Sub_client_domains[DB_TYPE_OBJECT]; d != NULL; d = d->next_list)
++    {
++      n += d->class_mop != NULL && OID_EQ (WS_OID (d->class_mop), class_oid) ? 1 : 0;
++    }
++  return n;
+ }
+ 
+ /* whether the process lists have a node of this class by its OID alone */
