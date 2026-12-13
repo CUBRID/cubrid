@@ -302,6 +302,12 @@ namespace
       {
 	return g_b3 && b3_site (site);
       }
+    // sites of the B2 and B5 specs (#706), steps of no spec of this test
+    if (strcmp (site, "adopt.cleanup.found") == 0 || strcmp (site, "adopt.finish.direct") == 0
+	|| strcmp (site, "adopt.handoff.received") == 0)
+      {
+	return false;
+      }
     return strncmp (site, "adopt.", 6) == 0 || strncmp (site, "drv.sess.", 9) == 0 || strncmp (site, "brd.", 4) == 0;
   }
 

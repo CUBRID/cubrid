@@ -69,6 +69,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -113,6 +114,8 @@ namespace
   std::mutex g_names_mutex;
   std::deque<std::string> g_channel_names, g_session_names;
   bool g_accept_named = false;
+  // the stop freed the manager: a session's end parks after its seat is freed, before its sign-off
+  std::atomic<bool> g_freed (false);
 
   bool parks (const std::string &name, const char *site)
   {
@@ -139,7 +142,7 @@ namespace
       }
     if (name[0] == 's')
       {
-	return session.count (site) != 0;
+	return session.count (site) != 0 || (g_freed.load () && strcmp (site, "drv.sess.deact") == 0);
       }
     return false;
   }
@@ -557,11 +560,9 @@ namespace
 	    (void) shutdown (m_tool[c], SHUT_RDWR);
 	    if (m_freed)
 	      {
-		// the stop freed the manager (a session registered after it drained, planted): registry_session_finished
-		// finds no manager and returns, and the session closes its descriptor
-		const bool ok = session_to (c, "drv.sess.closed", "end with no manager", why);
-		m_closed.insert (m_fd_of_conn[c]);
-		return ok;
+		// the stop freed the manager (a session registered after it drained, planted): the session has freed
+		// its seat and signs off next (registry_session_finished) against the freed manager
+		return session_to (c, "drv.sess.deact", "sign off with the manager freed", why);
 	      }
 	    if (!session_to (c, "adopt.finish.erased", "leave the registry", why))
 	      {
@@ -572,14 +573,9 @@ namespace
 	    return m_sess_site[c] == "adopt.finish.direct" || m_sess_site[c] == "adopt.finish.picked"
 		   || (why = " the session went to " + m_sess_site[c] + " after leaving the registry", false);
 	  }
-	if (action == "SessFinishClose" || action == "SessCloseEarly")
+	if (action == "SessFinishClose")
 	  {
-	    // SessCloseEarly: the planted close_before_unreg closes the descriptor first
 	    const int c = changed (i, "sessState");
-	    if (action == "SessCloseEarly")
-	      {
-		(void) shutdown (m_tool[c], SHUT_RDWR);
-	      }
 	    std::string site = sched ().advance (se (c), std::chrono::seconds (10));
 	    for (int hop = 0; hop < 3 && site != "drv.sess.closed" && !site.empty (); hop++)
 	      {
@@ -591,10 +587,7 @@ namespace
 		return false;
 	      }
 	    m_closed.insert (m_fd_of_conn[c]);
-	    if (action == "SessFinishClose")
-	      {
-		(void) sched ().advance (se (c), std::chrono::milliseconds (100));
-	      }
+	    (void) sched ().advance (se (c), std::chrono::milliseconds (100));
 	    return true;
 	  }
 	if (action == "StopBegin")
@@ -633,6 +626,7 @@ namespace
 		return false;
 	      }
 	    m_freed = true;
+	    g_freed.store (true);
 	    return true;
 	  }
 	why = " no driver step for action " + action;
