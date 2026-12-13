@@ -6504,7 +6504,7 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   QUERY_ID net_Deferred_end_queries[NET_DEFER_END_QUERIES_MAX], *p_net_Deferred_end_queries = net_Deferred_end_queries;
   int n_query_ids = 0, i = 0;
   bool end_query_allowed, should_conn_reset;
-  bool error_sent = false;	/* a request gets at most one error packet */
+  bool error_sent = false;	/* the first page check sent the error packet of this request */
   LOG_TDES *tdes;
   TRAN_STATE tran_state;
   bool is_tran_auto_commit;
