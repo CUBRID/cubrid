@@ -55,6 +55,7 @@
 #include "cas.h"
 #include "cas_common_main.h"
 #include "cas_execute.h"
+#include "cas_helper.h"
 #include "cas_schema_info.h"
 #include "cas_str_like.h"
 #include "broker_filename.h"
@@ -469,6 +470,38 @@ SESSION_ID
 ux_get_session_id (void)
 {
   return db_get_session_id ();
+}
+
+/*
+ * ux_start_helpers () - start helper connections for the session of the client, when a parallel scan of the server
+ *			 asks (METHOD_CALLBACK_START_HELPERS)
+ *
+ * return : how many started
+ * count (in) : how many the server asks for
+ */
+int
+ux_start_helpers (int count)
+{
+  return cas_helper_start (database_name, database_user, database_passwd, count);
+}
+
+/*
+ * ux_leave_session () - leave the session this CAS served as a helper connection, for a new one of its own
+ *
+ * return : 0, or a negative value if the server gave no session
+ */
+int
+ux_leave_session (void)
+{
+  char key[SERVER_SESSION_KEY_SIZE];
+  char secret[SESSION_SECRET_SIZE] = { 0 };
+
+  /* no session has this key (cas_set_session_id ()) */
+  memset (key, 0xFF, sizeof (key));
+  db_set_server_session_key (key);
+  db_set_session_secret (secret);
+  db_set_session_id (DB_EMPTY_SESSION);
+  return db_find_or_create_session (database_user, program_name) < 0 ? -1 : 0;
 }
 
 void

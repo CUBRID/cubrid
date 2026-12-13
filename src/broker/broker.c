@@ -271,7 +271,7 @@ static int run_proxy_server (T_PROXY_INFO * proxy_info_p, int br_index, int prox
 static int stop_proxy_server (T_PROXY_INFO * proxy_info_p, int br_index, int proxy_index);
 static void restart_proxy_server (T_PROXY_INFO * proxy_info_p, int br_index, int proxy_index);
 static SOCKET connect_srv (char *br_name, int as_index);
-static int find_idle_cas (void);
+static int find_idle_cas (bool idle_only);
 static int find_drop_as_index (void);
 static int find_add_as_index (void);
 static bool broker_add_new_cas (void);
@@ -782,7 +782,8 @@ static const char *cas_client_type_str[] = {
   "PHP",			/* CAS_CLIENT_PHP */
   "OLEDB",			/* CAS_CLIENT_OLEDB */
   "INTERNAL_JDBC",		/* CAS_CLIENT_SERVER_SIDE_JDBC */
-  "GATEWAY_CCI"			/* CAS_CLIENT_GATEWAY */
+  "GATEWAY_CCI",		/* CAS_CLIENT_GATEWAY */
+  "HELPER"			/* CAS_CLIENT_HELPER */
 };
 
 static THREAD_FUNC
@@ -1112,6 +1113,15 @@ receiver_thr_f (void *arg)
 	  continue;
 	}
 
+      /* a helper never waits for a CAS: the CAS that asks is one a client waits for, and if all of them waited for
+       * helpers none would ever be free. With clients waiting already no CAS is idle. */
+      if (cas_client_type == CAS_CLIENT_HELPER && (br_shard_flag == ON || job_queue[0].id > 0 || hold_job))
+	{
+	  send_error_to_driver (clt_sock_fd, CAS_ER_FREE_SERVER, cas_req_header);
+	  CLOSE_SOCKET (clt_sock_fd);
+	  continue;
+	}
+
       if (max_open_fd < clt_sock_fd)
 	{
 	  max_open_fd = clt_sock_fd;
@@ -1287,9 +1297,14 @@ dispatch_thr_f (void *arg)
 #endif
       while (1)
 	{
-	  as_index = find_idle_cas ();
+	  as_index = find_idle_cas (cur_job.cas_client_type == CAS_CLIENT_HELPER);
 	  if (as_index < 0)
 	    {
+	      if (cur_job.cas_client_type == CAS_CLIENT_HELPER)
+		{
+		  /* only a CAS that is idle now: none is started and none is taken from its client for it */
+		  break;
+		}
 	      if (broker_add_new_cas ())
 		{
 		  continue;
@@ -1306,6 +1321,12 @@ dispatch_thr_f (void *arg)
 	}
 
       hold_job = 0;
+      if (as_index < 0)
+	{
+	  send_error_to_driver (cur_job.clt_sock_fd, CAS_ER_FREE_SERVER, cur_job.driver_info);
+	  CLOSE_SOCKET (cur_job.clt_sock_fd);
+	  continue;
+	}
 
       shm_appl->as_info[as_index].num_connect_requests++;
 #if !defined(WIN_FW)
@@ -2785,7 +2806,7 @@ retry:
 #endif
 
 static int
-find_idle_cas (void)
+find_idle_cas (bool idle_only)
 {
   int i;
   int idle_cas_id = -1;
@@ -2814,7 +2835,7 @@ find_idle_cas (void)
 	  wait_cas_id = -1;
 	  break;
 	}
-      if (shm_br->br_info[br_index].appl_server_num == shm_br->br_info[br_index].appl_server_max_num
+      if (!idle_only && shm_br->br_info[br_index].appl_server_num == shm_br->br_info[br_index].appl_server_max_num
 	  && shm_appl->as_info[i].uts_status == UTS_STATUS_BUSY && shm_appl->as_info[i].cur_keep_con == KEEP_CON_AUTO
 	  && shm_appl->as_info[i].con_status == CON_STATUS_OUT_TRAN && shm_appl->as_info[i].num_holdable_results < 1
 	  && shm_appl->as_info[i].cas_change_mode == CAS_CHANGE_MODE_AUTO)

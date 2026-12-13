@@ -103,6 +103,7 @@ typedef FN_RETURN (*cas_process_request_fn_t) (SOCKET sock_fd, T_NET_BUF * net_b
 					       SOCKET srv_sock_fd);
 typedef void (*cas_set_session_id_fn_t) (T_BROKER_VERSION protocol, char *session);
 typedef void (*cas_send_connect_reply_fn_t) (T_BROKER_VERSION protocol, SOCKET client_sock_fd, char *cas_info);
+typedef FN_RETURN (*cas_serve_helper_fn_t) (void);
 
 /* cas_main() operations structure */
 typedef struct
@@ -115,6 +116,7 @@ typedef struct
   cas_process_request_fn_t process_request;	/* Request processing */
   cas_set_session_id_fn_t set_session_id;	/* Set session ID (cas.c only) */
   cas_send_connect_reply_fn_t send_connect_reply;	/* Send connect reply */
+  cas_serve_helper_fn_t serve_helper;	/* Serve a session as its helper connection (cas.c only) */
   void *context;		/* Context */
 } CAS_MAIN_OPS;
 

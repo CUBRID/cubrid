@@ -97,6 +97,8 @@ extern int ux_create_srv_handle_with_method_query_result (DB_QUERY_RESULT * resu
 							  DB_QUERY_TYPE * column_info, bool is_holdable);
 extern int ux_get_generated_keys (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf);
 extern SESSION_ID ux_get_session_id (void);
+extern int ux_start_helpers (int count);
+extern int ux_leave_session (void);
 extern void ux_set_session_id (const SESSION_ID session_id);
 
 extern int ux_lob_new (int lob_type, T_NET_BUF * net_buf);
