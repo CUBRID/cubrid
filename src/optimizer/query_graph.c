@@ -6527,10 +6527,9 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 	    {
 	      n_func_indexes++;
 	    }
-
 	  /* each index of the attribute: the first one's visibility counted n times made a visible index unusable
-	   * when an invisible one came first (CBRD-28746) */
-	  if (!sm_is_index_visible (class_info_entryp->smclass->constraints, attr_statsp->bt_stats[j].btid))
+	   * when an invisible one came first, and an invisible function index is counted once (CBRD-28746) */
+	  else if (!sm_is_index_visible (class_info_entryp->smclass->constraints, attr_statsp->bt_stats[j].btid))
 	    {
 	      n_unavail_indexes++;
 	    }
