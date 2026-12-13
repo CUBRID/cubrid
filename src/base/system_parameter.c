@@ -1103,7 +1103,7 @@ static const SYSPRM_PARAM_VALUE NULL_SYSPRM_PARAM_VALUE = { true, {.str = NULL} 
 SYSPRM_PARAM prm_Def[] = {
   {PRM_ID_ER_LOG_DEBUG,
    PRM_NAME_ER_LOG_DEBUG,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
 #if !defined(NDEBUG)
@@ -1206,7 +1206,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_IO_LOCKF_ENABLE,
    PRM_NAME_IO_LOCKF_ENABLE,
-   (PRM_FOR_SERVER | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = true}},
@@ -1562,7 +1562,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_LOG_SWEEP_CLEAN,
    PRM_NAME_LOG_SWEEP_CLEAN,
-   (PRM_FOR_SERVER | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = true}},
@@ -1947,7 +1947,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) prm_io_pages_to_size},
   {PRM_ID_PB_SYNC_ON_NFLUSH,
    PRM_NAME_PB_SYNC_ON_NFLUSH,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_DEPRECATED | PRM_RELOADABLE),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_DEPRECATED | PRM_RELOADABLE | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 200}},
@@ -2208,7 +2208,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_SUPPRESS_FSYNC,
    PRM_NAME_SUPPRESS_FSYNC,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 0}},
@@ -2266,7 +2266,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_DBFILES_PROTECT,
    PRM_NAME_DBFILES_PROTECT,
-   (PRM_FOR_SERVER | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -2668,7 +2668,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_APPLYLOGDB_RETRY_ERROR_LIST,
    PRM_NAME_HA_APPLYLOGDB_RETRY_ERROR_LIST,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER_LIST,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.integer_list = NULL}},
@@ -2679,7 +2679,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_APPLYLOGDB_IGNORE_ERROR_LIST,
    PRM_NAME_HA_APPLYLOGDB_IGNORE_ERROR_LIST,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER_LIST,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.integer_list = NULL}},
@@ -2690,7 +2690,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_APPLYLOGDB_LOG_WAIT_TIME_IN_SECS,
    PRM_NAME_HA_APPLYLOGDB_LOG_WAIT_TIME_IN_SECS,
-   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HIDDEN),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = -1}},
@@ -2701,7 +2701,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_SQL_LOGGING,
    PRM_NAME_HA_SQL_LOGGING,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
@@ -2712,7 +2712,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_SQL_LOG_MAX_SIZE_IN_MB,
    PRM_NAME_HA_SQL_LOG_MAX_SIZE_IN_MB,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 50}},
@@ -2723,7 +2723,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_COPY_LOG_MAX_ARCHIVES,
    PRM_NAME_HA_COPY_LOG_MAX_ARCHIVES,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 1}},
@@ -2745,7 +2745,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_REPLICA_DELAY_IN_SECS,
    PRM_NAME_HA_REPLICA_DELAY,
-   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_TIME_UNIT | PRM_DIFFER_UNIT),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_TIME_UNIT | PRM_DIFFER_UNIT | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 0}},
@@ -2756,7 +2756,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) prm_sec_to_msec},
   {PRM_ID_HA_REPLICA_TIME_BOUND,
    PRM_NAME_HA_REPLICA_TIME_BOUND,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_STRING,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.str = NULL}},
@@ -2790,7 +2790,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) prm_sec_to_msec},
   {PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS,
    PRM_NAME_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 500}},
@@ -3106,7 +3106,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL,
    PRM_NAME_REMOVE_LOG_ARCHIVES_INTERVAL,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 0}},
@@ -3238,7 +3238,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_MNT_WAITING_THREAD,
    PRM_NAME_MNT_WAITING_THREAD,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 0}},
@@ -3523,7 +3523,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_MAX_RECURSION_SQL_DEPTH,
    PRM_NAME_MAX_RECURSION_SQL_DEPTH,
-   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN),
+   (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 400}},
@@ -4050,7 +4050,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_FAULT_INJECTION_IDS,
    PRM_NAME_FAULT_INJECTION_IDS,
-   (PRM_USER_CHANGE | PRM_FOR_SERVER | PRM_HIDDEN),
+   (PRM_USER_CHANGE | PRM_FOR_SERVER | PRM_HIDDEN | PRM_HA_PROCESS),
    PRM_INTEGER_LIST,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.integer_list = NULL}},
@@ -4085,7 +4085,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_REPL_FILTER_TYPE,
    PRM_NAME_HA_REPL_FILTER_TYPE,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_KEYWORD,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = REPL_FILTER_NONE}},
@@ -4097,7 +4097,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_REPL_FILTER_FILE,
    PRM_NAME_HA_REPL_FILTER_FILE,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_STRING,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.str = (char *) ""}},
@@ -4971,7 +4971,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_SQL_LOG_PATH,
    PRM_NAME_HA_SQL_LOG_PATH,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_STRING,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.str = NULL}},
@@ -5019,7 +5019,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL},
   {PRM_ID_HA_SQL_LOG_MAX_COUNT,
    PRM_NAME_HA_SQL_LOG_MAX_COUNT,
-   (PRM_FOR_CLIENT | PRM_FOR_HA),
+   (PRM_FOR_CLIENT | PRM_FOR_HA | PRM_HA_PROCESS),
    PRM_INTEGER,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.i = 2}},
@@ -6340,6 +6340,8 @@ static int prm_read_and_parse_ini_file (const char *prm_file_name, const char *d
 #if defined (SERVER_MODE)
 static void prm_ini_take_ha_node_lists (INI_TABLE * ini, const char *section, bool ignore_case, char *node_list,
 					size_t node_size, char *replica_list, size_t replica_size);
+static int prm_ini_take_client_values (INI_TABLE * ini, const char *section, bool ignore_case, bool ha_only,
+				       SYSPRM_CLIENT_VALUES * client_values, const char *file);
 #endif /* SERVER_MODE */
 static void prm_report_bad_entry (const char *key, int line, int err, const char *where);
 static SYSPRM_ERR sysprm_get_param_range (SYSPRM_PARAM * prm, void *min, void *max);
@@ -6989,6 +6991,14 @@ sysprm_reload_and_init (const char *db_name, const char *conf_file)
 }
 
 #if defined (SERVER_MODE)
+/* the ini parser works in static buffers: one reader of the parameter files at a time */
+static std::mutex prm_Ini_mutex;
+
+/* the client values this thread reads instead of the server's (sysprm_set_thread_client_values) */
+// *INDENT-OFF*
+thread_local __attribute__ ((tls_model ("initial-exec"))) const SYSPRM_CLIENT_VALUES *prm_Thread_client_values = NULL;
+// *INDENT-ON*
+
 /*
  * prm_file_stamp () - what tells whether a parameter file has changed
  *   return: false when there is no such file
@@ -7046,12 +7056,10 @@ sysprm_read_ha_node_lists (const char *db_name, char *node_list, size_t node_siz
   char conf_stamp[PATH_MAX + 128], ha_conf_stamp[PATH_MAX + 128];
   bool conf_exists, conf_read = false;
   INI_TABLE *ini;
-  /* the ini parser works in static buffers: one reader at a time. The lists the files gave are kept with the
-   * stamps of the files they were read from */
-  static std::mutex ini_mutex;
+  /* the lists the files gave are kept with the stamps of the files they were read from */
   static std::string cached_db_name, cached_conf_stamp, cached_ha_conf_stamp, cached_node_list, cached_replica_list;
   static bool cache_valid = false;
-  std::lock_guard < std::mutex > lock (ini_mutex);
+  std::lock_guard < std::mutex > lock (prm_Ini_mutex);
 
   node_list[0] = '\0';
   replica_list[0] = '\0';
@@ -7222,6 +7230,248 @@ prm_ini_take_ha_node_lists (INI_TABLE * ini, const char *section, bool ignore_ca
 	  snprintf (replica_list, replica_size, "%s", ini->val[i]);
 	}
     }
+}
+
+/*
+ * prm_ini_take_client_values () - take a section's values of the parameters of client_values as a client process
+ *   loads them
+ *   return: NO_ERROR, or the SYSPRM_ERR of a value that is not one
+ *   ini(in): the file
+ *   section(in): the section; keys before any section are taken in every one, as prm_load_by_section () does
+ *   ignore_case(in): compare the section name without case
+ *   ha_only(in): take only the HA parameters (the HA configuration file)
+ *   client_values(in/out): the values; a later key replaces an earlier one
+ *   file(in): the file's path, for the report of a bad value
+ */
+static int
+prm_ini_take_client_values (INI_TABLE * ini, const char *section, bool ignore_case, bool ha_only,
+			    SYSPRM_CLIENT_VALUES * client_values, const char *file)
+{
+  int sec_len = (int) strlen (section);
+  const char *key;
+  SYSPRM_PARAM *prm;
+  SYSPRM_VALUE value;
+  int i, j;
+  SYSPRM_ERR error;
+
+  for (i = 0; i < ini->size; i++)
+    {
+      key = ini->key[i];
+      if (key == NULL || ini->val[i] == NULL)
+	{
+	  continue;
+	}
+
+      if (key[0] == ':')
+	{
+	  key += 1;
+	}
+      else if (prm_section_cmp (key, section, sec_len, ignore_case))
+	{
+	  key += sec_len + 1;
+	}
+      else
+	{
+	  continue;
+	}
+
+      for (j = 0; j < client_values->count; j++)
+	{
+	  prm = GET_PRM (client_values->ids[j]);
+	  if (intl_mbs_casecmp (key, prm->name) != 0)
+	    {
+	      continue;
+	    }
+	  /* a client process (CS_MODE) skips a parameter of the server only; its HA file sets the HA ones only */
+	  if ((PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_CLIENT (prm)) || (ha_only && !PRM_IS_FOR_HA (prm))
+	      || PRM_IS_OBSOLETED (prm))
+	    {
+	      break;
+	    }
+	  error = sysprm_generate_new_value (prm, ini->val[i], false, &value);
+	  if (error != PRM_ERR_NO_ERROR)
+	    {
+	      prm_report_bad_entry (key, ini->lineno[i], error, file);
+	      return error;
+	    }
+	  sysprm_clear_sysprm_value (&client_values->values[j], prm->datatype);
+	  client_values->values[j] = value;
+	  break;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * sysprm_read_client_values () - read some parameters as a client process of a database starting now would load
+ *   them: the default, then cubrid.conf, then the HA configuration file, then the environment
+ *   return: NO_ERROR, or ER_FAILED (error set) when a file cannot be read or a value is not one
+ *   db_name(in): the database, for its section of cubrid.conf
+ *   client_values(in/out): ids and count in; the values out, freed by sysprm_clear_client_values ()
+ *
+ * Note: a server thread doing an HA process's work (receiver, applier, applyinfo) reads these instead of the server's
+ *   values, loaded once at boot: the process read the files at every start. The sections and the order are those of
+ *   sysprm_load_and_init (SYSPRM_LOAD_ALL) in CS_MODE; none of the parameters is tuned there.
+ */
+int
+sysprm_read_client_values (const char *db_name, SYSPRM_CLIENT_VALUES * client_values)
+{
+  char conf_path[PATH_MAX], ha_conf_path[PATH_MAX];
+  char host_name[CUB_MAXHOSTNAMELEN];
+  char user_name[CUB_MAXHOSTNAMELEN];
+  char section[LINE_MAX];
+  char env_name[PRM_DEFAULT_BUFFER_SIZE];
+  const char *conf_file, *ha_conf_file, *env_value, *at;
+  struct stat st;
+  INI_TABLE *ini;
+  SYSPRM_PARAM *prm;
+  SYSPRM_VALUE value;
+  int i, error = NO_ERROR;
+
+  for (i = 0; i < client_values->count; i++)
+    {
+      prm = GET_PRM (client_values->ids[i]);
+      memset (&client_values->values[i], 0, sizeof (SYSPRM_VALUE));
+      if (sysprm_generate_new_value (prm, PRM_VALUE_DEFAULT, false, &client_values->values[i]) != PRM_ERR_NO_ERROR)
+	{
+	  client_values->count = i;
+	  sysprm_clear_client_values (client_values);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, prm->name);
+	  return ER_FAILED;
+	}
+    }
+
+  conf_file = envvar_get ("CONF_FILE");
+  if (conf_file == NULL || conf_file[0] == '\0')
+    {
+      envvar_confdir_file (conf_path, PATH_MAX, sysprm_conf_file_name);
+      conf_file = conf_path;
+    }
+  ha_conf_file = envvar_get ("HA_CONF_FILE");
+  if (ha_conf_file == NULL || ha_conf_file[0] == '\0')
+    {
+      envvar_confdir_file (ha_conf_path, PATH_MAX, sysprm_ha_conf_file_name);
+      ha_conf_file = ha_conf_path;
+    }
+
+  {
+    std::lock_guard < std::mutex > lock (prm_Ini_mutex);
+
+    /* cubrid.conf: [common] and keys before any section, then [@db_name]; a missing file leaves the defaults */
+    if (stat (conf_file, &st) == 0)
+      {
+	ini = ini_parser_load (conf_file);
+	if (ini == NULL)
+	  {
+	    error = ER_FAILED;
+	    snprintf (section, LINE_MAX, "cannot read the parameter file %s", conf_file);
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, section);
+	  }
+	else
+	  {
+	    error = prm_ini_take_client_values (ini, "common", true, false, client_values, conf_file);
+	    if (error == NO_ERROR && db_name != NULL && db_name[0] != '\0')
+	      {
+		at = strchr (db_name, '@');
+		snprintf (section, LINE_MAX, "@%.*s", at != NULL ? (int) (at - db_name) : (int) strlen (db_name),
+			  db_name);
+		error = prm_ini_take_client_values (ini, section, false, false, client_values, conf_file);
+	      }
+	    ini_parser_free (ini);
+	  }
+      }
+
+    /* the HA configuration file: [common] and keys before any section, then [%host|*] and [%host|user] */
+    if (error == NO_ERROR && stat (ha_conf_file, &st) == 0)
+      {
+	ini = ini_parser_load (ha_conf_file);
+	if (ini == NULL)
+	  {
+	    error = ER_FAILED;
+	    snprintf (section, LINE_MAX, "cannot read the parameter file %s", ha_conf_file);
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, section);
+	  }
+	else
+	  {
+	    error = prm_ini_take_client_values (ini, "common", true, true, client_values, ha_conf_file);
+	    if (error == NO_ERROR && GETHOSTNAME (host_name, CUB_MAXHOSTNAMELEN) == 0)
+	      {
+		snprintf (section, LINE_MAX, "%%%s|*", host_name);
+		error = prm_ini_take_client_values (ini, section, true, true, client_values, ha_conf_file);
+		if (error == NO_ERROR && getlogin_r (user_name, CUB_MAXHOSTNAMELEN) == 0)
+		  {
+		    snprintf (section, LINE_MAX, "%%%s|%s", host_name, user_name);
+		    error = prm_ini_take_client_values (ini, section, true, true, client_values, ha_conf_file);
+		  }
+	      }
+	    ini_parser_free (ini);
+	  }
+      }
+  }
+  if (error != NO_ERROR)
+    {
+      sysprm_clear_client_values (client_values);
+      return ER_FAILED;
+    }
+
+  /* CUBRID_<PARAMETER>, as prm_check_environment () takes it: a bad value is reported and ignored */
+  for (i = 0; i < client_values->count; i++)
+    {
+      prm = GET_PRM (client_values->ids[i]);
+      snprintf (env_name, sizeof (env_name), "%s", prm->name);
+      ustr_upper (env_name);
+      env_value = envvar_get (env_name);
+      if (env_value == NULL || env_value[0] == '\0')
+	{
+	  continue;
+	}
+      error = sysprm_generate_new_value (prm, env_value, false, &value);
+      if (error != PRM_ERR_NO_ERROR)
+	{
+	  prm_report_bad_entry (prm->name, -1, error, env_name);
+	  continue;
+	}
+      sysprm_clear_sysprm_value (&client_values->values[i], prm->datatype);
+      client_values->values[i] = value;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * sysprm_clear_client_values () - free the values sysprm_read_client_values () read
+ */
+void
+sysprm_clear_client_values (SYSPRM_CLIENT_VALUES * client_values)
+{
+  int i;
+
+  for (i = 0; i < client_values->count; i++)
+    {
+      sysprm_clear_sysprm_value (&client_values->values[i], GET_PRM (client_values->ids[i])->datatype);
+    }
+}
+
+/*
+ * sysprm_set_thread_client_values () - this thread reads its parameters of client_values from them (only in its
+ *   client half when client_values->client_half), every other one as before; NULL ends it. The values outlive the
+ *   setting.
+ */
+void
+sysprm_set_thread_client_values (const SYSPRM_CLIENT_VALUES * client_values)
+{
+#if !defined (NDEBUG)
+  if (client_values != NULL)
+    {
+      /* prm_get_value () looks only at PRM_HA_PROCESS parameters */
+      for (int i = 0; i < client_values->count; i++)
+	{
+	  assert (GET_PRM (client_values->ids[i])->static_flag & PRM_HA_PROCESS);
+	}
+    }
+#endif
+  prm_Thread_client_values = client_values;
 }
 #endif /* SERVER_MODE */
 
@@ -11535,7 +11785,7 @@ prm_get_name (PARAM_ID prm_id)
 static SESSION_PARAM *
 sysprm_get_session_value (PARAM_ID prm_id, bool client_half_only)
 {
-  if (!PRM_SESSION_READTHROUGH (prm_id) || !BO_IS_SERVER_RESTARTED ())
+  if (!PRM_SESSION_VALUE (prm_id) || !BO_IS_SERVER_RESTARTED ())
     {
       return NULL;
     }
@@ -11563,6 +11813,18 @@ prm_get_value (PARAM_ID prm_id)
 {
   assert (prm_id <= PRM_LAST_ID);
 #if defined (SERVER_MODE)
+  /* a parameter of an HA process, read by the code that does the process's work */
+  if ((GET_PRM (prm_id)->static_flag & PRM_HA_PROCESS) && prm_Thread_client_values != NULL
+      && !(prm_Thread_client_values->client_half && db_on_server))
+    {
+      for (int i = 0; i < prm_Thread_client_values->count; i++)
+	{
+	  if (prm_Thread_client_values->ids[i] == prm_id)
+	    {
+	      return &prm_Thread_client_values->values[i];
+	    }
+	}
+    }
   SESSION_PARAM *sprm = sysprm_get_session_value (prm_id, PRM_CLIENT_ONLY_SESSION (prm_id));
   if (sprm != NULL)
     {

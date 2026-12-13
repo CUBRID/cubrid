@@ -706,6 +706,10 @@ extern "C"
 					 * a session parameter so that the folded server keeps one value per session,
 					 * hidden and test-only ones included */
 
+#define PRM_HA_PROCESS      0x00080000	/* read by an HA process (copylogdb, applylogdb, applyinfo), which loaded it from
+					 * the files at its start: the server thread doing that work reads the value
+					 * sysprm_read_client_values () read for it (sysprm_set_thread_client_values) */
+
 #define PRM_DEPRECATED      0x40000000	/* is deprecated */
 #define PRM_OBSOLETED       0x80000000	/* is obsoleted */
 
@@ -763,7 +767,14 @@ extern "C"
 #define CLIENT_ONLY_SESSION_MASK  (PRM_FOR_SESSION | PRM_FOR_CLIENT | PRM_FOR_SERVER)
 #define CLIENT_ONLY_SESSION_CHCK  (PRM_FOR_SESSION | PRM_FOR_CLIENT)
 #define PRM_CLIENT_ONLY_SESSION(id)  (((GET_PRM (id))->static_flag & CLIENT_ONLY_SESSION_MASK) == CLIENT_ONLY_SESSION_CHCK)
-#define PRM_SESSION_READTHROUGH(id)  (PRM_SERVER_SESSION (id) || PRM_CLIENT_ONLY_SESSION (id))
+#define PRM_SESSION_VALUE(id)  (PRM_SERVER_SESSION (id) || PRM_CLIENT_ONLY_SESSION (id))
+/* the value is not always the process's: prm_get_value () decides */
+#if defined (SERVER_MODE)
+#define PRM_SESSION_READTHROUGH(id) \
+  (PRM_SESSION_VALUE (id) || (((GET_PRM (id))->static_flag & PRM_HA_PROCESS) && prm_Thread_client_values != NULL))
+#else
+#define PRM_SESSION_READTHROUGH(id)  PRM_SESSION_VALUE (id)
+#endif
 
 /*
  * for PRM_ID_PARALLELISM
@@ -838,6 +849,24 @@ extern "C"
 #if defined (SERVER_MODE)
   extern int sysprm_read_ha_node_lists (const char *db_name, char *node_list, size_t node_size, char *replica_list,
 					size_t replica_size);
+
+  /* the values a client process of a database would load for some parameters, read by one thread instead of the
+   * server's own: values[i] is the value of ids[i] */
+  typedef struct sysprm_client_values SYSPRM_CLIENT_VALUES;
+  struct sysprm_client_values
+  {
+    const PARAM_ID *ids;
+    int count;
+    SYSPRM_VALUE *values;
+    bool client_half;		/* read by the thread's client half only (db_on_server == 0), its server half reads
+				 * the server's */
+  };
+  // *INDENT-OFF*
+  extern thread_local __attribute__ ((tls_model ("initial-exec"))) const SYSPRM_CLIENT_VALUES *prm_Thread_client_values;
+  // *INDENT-ON*
+  extern int sysprm_read_client_values (const char *db_name, SYSPRM_CLIENT_VALUES * client_values);
+  extern void sysprm_clear_client_values (SYSPRM_CLIENT_VALUES * client_values);
+  extern void sysprm_set_thread_client_values (const SYSPRM_CLIENT_VALUES * client_values);
 #endif				/* SERVER_MODE */
   extern void sysprm_final (void);
   extern void sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_DUMP_CONDITION if_cond,

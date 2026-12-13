@@ -6811,6 +6811,84 @@ util_sv_changemode (const char *name, const int *iv, const char *const *sv)
 }
 
 /*
+ * util_ha_conf - what an HA process (copylogdb, applylogdb, applyinfo) loaded from the files at its start, read again
+ *   by the server thread that does its work: the HA client parameters the work reads, and the server's own parameters
+ *   it reads (the process took their defaults). prm_get_value () gives them to the code doing the process's work:
+ *   the whole receiver's thread, the client half of the applier's and applyinfo's. ha_mode, last in the applier's
+ *   list, is not given that way: the applier's own decisions read it (the in-process client reads the server's).
+ */
+static const PARAM_ID util_Ha_applier_prm_ids[] = {
+  PRM_ID_HA_APPLYLOGDB_IGNORE_ERROR_LIST, PRM_ID_HA_APPLYLOGDB_RETRY_ERROR_LIST, PRM_ID_HA_REPLICA_TIME_BOUND,
+  PRM_ID_HA_REPLICA_DELAY_IN_SECS, PRM_ID_HA_COPY_LOG_MAX_ARCHIVES, PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS,
+  PRM_ID_HA_REPL_FILTER_TYPE, PRM_ID_HA_REPL_FILTER_FILE, PRM_ID_HA_SQL_LOGGING, PRM_ID_HA_SQL_LOG_MAX_SIZE_IN_MB,
+  PRM_ID_HA_SQL_LOG_MAX_COUNT, PRM_ID_HA_SQL_LOG_PATH, PRM_ID_HA_APPLYLOGDB_LOG_WAIT_TIME_IN_SECS,
+  PRM_ID_REMOVE_LOG_ARCHIVES_INTERVAL, PRM_ID_DBFILES_PROTECT, PRM_ID_ER_LOG_DEBUG, PRM_ID_MAX_RECURSION_SQL_DEPTH,
+  PRM_ID_HA_MODE		/* last: not given to the thread */
+};
+
+static const PARAM_ID util_Ha_receiver_prm_ids[] = {
+  PRM_ID_LOG_SWEEP_CLEAN, PRM_ID_IO_LOCKF_ENABLE, PRM_ID_DBFILES_PROTECT, PRM_ID_MNT_WAITING_THREAD,
+  PRM_ID_ER_LOG_DEBUG, PRM_ID_SUPPRESS_FSYNC, PRM_ID_PB_SYNC_ON_NFLUSH, PRM_ID_FAULT_INJECTION_IDS
+};
+
+struct util_ha_conf
+{
+  SYSPRM_VALUE values[MAX (DIM (util_Ha_applier_prm_ids), DIM (util_Ha_receiver_prm_ids))];
+  SYSPRM_CLIENT_VALUES all;
+  SYSPRM_CLIENT_VALUES thread;	/* what prm_get_value () gives the thread */
+  int ha_mode;			/* the files' (applier and applyinfo) */
+};
+
+/* read the files as they are now and give the values to this thread; util_ha_conf_end () takes them back */
+static int
+util_ha_conf_begin (struct util_ha_conf *conf, const char *database_name, bool receiver)
+{
+  if (receiver)
+    {
+      conf->all = { util_Ha_receiver_prm_ids, DIM (util_Ha_receiver_prm_ids), conf->values, false };
+    }
+  else
+    {
+      conf->all = { util_Ha_applier_prm_ids, DIM (util_Ha_applier_prm_ids), conf->values, true };
+    }
+  if (sysprm_read_client_values (database_name, &conf->all) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  conf->thread = conf->all;
+  conf->ha_mode = HA_GET_MODE ();
+  if (!receiver)
+    {
+      conf->thread.count--;
+      conf->ha_mode = conf->values[conf->thread.count].i;
+    }
+  sysprm_set_thread_client_values (&conf->thread);
+  return NO_ERROR;
+}
+
+/* a value read from the files, for the work's code that runs before its client half (none when not read) */
+static const SYSPRM_VALUE *
+util_ha_conf_value (const struct util_ha_conf *conf, PARAM_ID prm_id)
+{
+  for (int i = 0; i < conf->all.count; i++)
+    {
+      if (conf->all.ids[i] == prm_id)
+	{
+	  return &conf->values[i];
+	}
+    }
+  assert (false);
+  return NULL;
+}
+
+static void
+util_ha_conf_end (struct util_ha_conf *conf)
+{
+  sysprm_set_thread_client_values (NULL);
+  sysprm_clear_client_values (&conf->all);
+}
+
+/*
  * util_sv_applyinfo () - one part of applyinfo's output, then the line of its LSAs
  *   return: EXIT_SUCCESS/EXIT_FAILURE
  */
@@ -6820,15 +6898,23 @@ util_sv_applyinfo (const char *name, const int *iv, const char *const *sv)
   const bool verbose = (iv[1] & APPLYINFO_FLAG_VERBOSE) != 0;
   const INT64 pageid = ((INT64) iv[2] << 32) | (unsigned int) iv[3];
   LOG_LSA lsa1, lsa2;
+  struct util_ha_conf conf;
   int error = ER_FAILED;
 
   LSA_SET_NULL (&lsa1);
   LSA_SET_NULL (&lsa2);
+  /* the applyinfo process loaded the files at its start */
+  if (util_ha_conf_begin (&conf, sv[0], false) != NO_ERROR)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+      fprintf (util_Sv_out, APPLYINFO_LSA_LINE " %lld %d %lld %d\n", LSA_AS_ARGS (&lsa1), LSA_AS_ARGS (&lsa2));
+      return EXIT_FAILURE;
+    }
   la_set_applyinfo_out (util_Sv_out);
   switch (iv[0])
     {
     case APPLYINFO_REQ_APPLIED:
-      if (HA_DISABLED ())
+      if (conf.ha_mode == HA_MODE_OFF)
 	{
 	  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_APPLYINFO,
 						 APPLYINFO_MSG_NOT_HA_MODE));
@@ -6851,6 +6937,7 @@ util_sv_applyinfo (const char *name, const int *iv, const char *const *sv)
       break;
     }
   la_set_applyinfo_out (NULL);
+  util_ha_conf_end (&conf);
 
   fprintf (util_Sv_out, APPLYINFO_LSA_LINE " %lld %d %lld %d\n", LSA_AS_ARGS (&lsa1), LSA_AS_ARGS (&lsa2));
   return error == NO_ERROR ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -8125,7 +8212,15 @@ util_ha_copylogdb (const char *db_host, const char *log_path, int mode, INT64 st
 
   while (true)
     {
+      /* copylogdb loaded its parameters again after every connection it retried; a value that is not one ends the
+       * group as it ended the process: cub_master starts it again */
+      struct util_ha_conf conf;
+      if (util_ha_conf_begin (&conf, db_host, true) != NO_ERROR)
+	{
+	  return EXIT_FAILURE;
+	}
       error = logwr_copy_log_file (db_host, log_path, mode, start_pageid);
+      util_ha_conf_end (&conf);
       if (error == NO_ERROR || css_ha_group_stop_requested ())
 	{
 	  return EXIT_SUCCESS;
@@ -8160,6 +8255,7 @@ struct util_ha_applylogdb_arg
   const char *database_name;
   const char *log_path;
   int max_mem_size;
+  int ha_mode;			/* the files' */
 };
 
 /* the log applier's work as the client of its session */
@@ -8176,10 +8272,65 @@ util_ha_applylogdb_client (void *arg)
 
   /* a stop request interrupts the session's transaction, which may wait for a lock without a limit */
   css_ha_group_set_tran_index (tm_Tran_index);
-  error = la_apply_log_file (a->database_name, a->log_path, a->max_mem_size);
+  error = la_apply_log_file (a->database_name, a->log_path, a->max_mem_size, a->ha_mode);
   css_ha_group_set_tran_index (NULL_TRAN_INDEX);
 
   return error;
+}
+
+/*
+ * util_ha_applylogdb_run () - one start of the log applier: what an applylogdb process did from its parameter load
+ *   return: EXIT_SUCCESS/EXIT_FAILURE, or -1 to start again after a wait
+ */
+static int
+util_ha_applylogdb_run (struct util_ha_applylogdb_arg *arg, const char *db_name)
+{
+  struct util_ha_conf conf;
+  char *time_bound;
+  int error, status;
+
+  /* a value that is not one ends the group as it ended the process: cub_master starts it again */
+  if (util_ha_conf_begin (&conf, arg->database_name, false) != NO_ERROR)
+    {
+      return EXIT_FAILURE;
+    }
+  arg->ha_mode = conf.ha_mode;
+  time_bound = util_ha_conf_value (&conf, PRM_ID_HA_REPLICA_TIME_BOUND)->str;
+
+  if (conf.ha_mode == HA_MODE_OFF)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_APPLYLOGDB, APPLYLOGDB_MSG_NOT_HA_MODE));
+      status = EXIT_FAILURE;
+    }
+  else if (conf.ha_mode == HA_MODE_REPLICA && time_bound != NULL && util_str_to_time_since_epoch (time_bound) == 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      "ha_replica_time_bound is not a time (the correct format: YYYY-MM-DD hh:mm:ss)");
+      css_ha_group_no_restart ();
+      status = EXIT_FAILURE;
+    }
+  else
+    {
+      error = cubconn::adoption::internal_session_run (DB_CLIENT_TYPE_LOG_APPLIER, UTIL_APPLYLOGDB, db_name,
+						       util_ha_applylogdb_client, arg);
+      if (error == NO_ERROR || css_ha_group_stop_requested ())
+	{
+	  status = EXIT_SUCCESS;
+	}
+      else if (!ER_IS_SERVER_DOWN_ERROR (error) && error != ERR_CSS_TCP_CANNOT_CONNECT_TO_MASTER
+	       && error != ER_NET_SERVER_COMM_ERROR && error != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
+	{
+	  status = EXIT_FAILURE;
+	}
+      else
+	{
+	  status = -1;
+	}
+    }
+
+  util_ha_conf_end (&conf);
+  return status;
 }
 
 /*
@@ -8189,24 +8340,16 @@ util_ha_applylogdb_client (void *arg)
 static int
 util_ha_applylogdb (const char *database_name, const char *log_path, int max_mem_size)
 {
-  struct util_ha_applylogdb_arg arg = { database_name, log_path, max_mem_size };
+  struct util_ha_applylogdb_arg arg = { database_name, log_path, max_mem_size, HA_MODE_OFF };
   char db_name[DB_MAX_IDENTIFIER_LENGTH + 1];
   char log_path_buf[PATH_MAX];
   const char *at;
-  int error;
+  int status;
   int sleep_nsecs = 1;
 
   arg.log_path = realpath (log_path, log_path_buf);
-  if (arg.log_path == NULL || HA_DISABLED ())
+  if (arg.log_path == NULL)
     {
-      return EXIT_FAILURE;
-    }
-  if (HA_GET_MODE () == HA_MODE_REPLICA && prm_get_string_value (PRM_ID_HA_REPLICA_TIME_BOUND) != NULL
-      && util_str_to_time_since_epoch (prm_get_string_value (PRM_ID_HA_REPLICA_TIME_BOUND)) == 0)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
-	      "ha_replica_time_bound is not a time (the correct format: YYYY-MM-DD hh:mm:ss)");
-      css_ha_group_no_restart ();
       return EXIT_FAILURE;
     }
 
@@ -8215,20 +8358,9 @@ util_ha_applylogdb (const char *database_name, const char *log_path, int max_mem
   snprintf (db_name, sizeof (db_name), "%.*s", at != NULL ? (int) (at - database_name) : (int) strlen (database_name),
 	    database_name);
 
-  while (true)
+  /* applylogdb loaded its parameters again after every connection it retried */
+  while ((status = util_ha_applylogdb_run (&arg, db_name)) < 0)
     {
-      error = cubconn::adoption::internal_session_run (DB_CLIENT_TYPE_LOG_APPLIER, UTIL_APPLYLOGDB, db_name,
-						       util_ha_applylogdb_client, &arg);
-      if (error == NO_ERROR || css_ha_group_stop_requested ())
-	{
-	  return EXIT_SUCCESS;
-	}
-      if (!ER_IS_SERVER_DOWN_ERROR (error) && error != ERR_CSS_TCP_CANNOT_CONNECT_TO_MASTER
-	  && error != ER_NET_SERVER_COMM_ERROR && error != ER_LC_PARTIALLY_FAILED_TO_FLUSH)
-	{
-	  return EXIT_FAILURE;
-	}
-
       /* sleep 1, 2, 4, 8, etc; don't wait for more than 10 sec. A stop request ends the wait. */
       if (css_ha_group_sleep (sleep_nsecs * 1000))
 	{
@@ -8239,6 +8371,7 @@ util_ha_applylogdb (const char *database_name, const char *log_path, int max_mem
 	  sleep_nsecs = 1;
 	}
     }
+  return status;
 }
 
 /*

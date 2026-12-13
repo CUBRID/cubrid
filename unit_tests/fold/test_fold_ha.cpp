@@ -27,6 +27,7 @@
 #include "fold_test_raw.hpp"
 
 #include <set>
+#include <sys/stat.h>
 
 using namespace fold_test;
 
@@ -221,6 +222,58 @@ TEST (FoldHa, ApplierStopsAndStarts)
   group_stops_and_starts ("applylogdb");
 }
 
+// cubrid_ha.conf changed on the slave is the applier's at its restart, as the new applylogdb process read the files:
+// SQL logging turned on there writes the next replicated row into the copy log's sql_log
+TEST (FoldHa, ApplierRestartReadsConf)
+{
+  ASSERT_NO_FATAL_FAILURE (seeded ());
+  const fs::path sql_log = fs::path (C ().copy_log (1)) / "sql_log";
+  ASSERT_FALSE (fs::exists (sql_log));
+  std::ofstream (C ().node[1].dir / "conf" / "cubrid_ha.conf", std::ios::app) << "ha_enable_sql_logging=yes\n";
+  ASSERT_EQ (C ().node[1].run ({"cubrid", "heartbeat", "applylogdb", "stop", ha::DB, "hanode1"}, "", 120).status, 0);
+  ASSERT_TRUE (ha::until (20, [] { return C ().registered (1) == 2; }));
+  ASSERT_EQ (C ().node[1].run ({"cubrid", "heartbeat", "applylogdb", "start", ha::DB, "hanode1"}, "", 120).status, 0);
+  ASSERT_TRUE (ha::until (20, [] { return C ().registered (1) == 3; }));
+  ASSERT_NO_FATAL_FAILURE (one_more_row_reaches (0, 1, "conf-reread"));
+  const auto logged = [&sql_log]
+  {
+    std::error_code ignored;
+    for (const auto &entry : fs::directory_iterator (sql_log, ignored))
+      {
+	if (read_file (entry.path ()).find ("conf-reread") != std::string::npos)
+	  {
+	    return true;
+	  }
+      }
+    return false;
+  };
+  EXPECT_TRUE (ha::until (20, logged)) << sql_log;
+}
+
+// cubrid_ha.conf changed on the slave is what applyinfo shows, as the new applyinfo process read the files: the
+// replica part (asked by a tool whose own ha_mode is replica) shows the new ha_replica_delay
+TEST (FoldHa, ApplyinfoReadsConf)
+{
+  ASSERT_NO_FATAL_FAILURE (seeded ());
+  std::ofstream (C ().node[1].dir / "conf" / "cubrid_ha.conf", std::ios::app) << "ha_replica_delay=7s\n";
+  const auto r = C ().node[1].run ({"cubrid", "applyinfo", "-L", C ().copy_log (1), "-a", ha::DB}, "", 120, fs::path (),
+				   {{"CUBRID_HA_MODE", "replica"}});
+  EXPECT_TRUE (std::regex_search (r.output, std::regex ("Deliberate lag +: 7 second\\(s\\)"))) << r.output;
+}
+
+// The receiver takes the parameters of the server alone at their defaults, as the copylogdb process did: under a
+// server booted with log_file_sweep_clean=no (FOLD_TEST_HA_CONF of the item) the copy of the active log is still
+// written through when it is made, not left sparse
+TEST (FoldHa, ReceiverFormatsCopyLogAsCopylogdb)
+{
+  ASSERT_NO_FATAL_FAILURE (seeded ());
+  struct stat st;
+  const fs::path active = fs::path (C ().copy_log (1)) / (std::string (ha::DB) + "_lgat");
+  ASSERT_EQ (stat (active.c_str (), &st), 0) << active;
+  EXPECT_GE ((long long) st.st_blocks * 512, (long long) st.st_size / 2) << "allocated " << st.st_blocks * 512
+      << " of " << st.st_size;
+}
+
 TEST (FoldHa, ReceiverStartedByHand)
 {
   group_started_by_hand ("copylogdb");
@@ -321,5 +374,6 @@ TEST (FoldHa, NodeAddressIsTrustedLikeOwnHost)
 int
 main (int argc, char **argv)
 {
-  return fold_test::run_all (argc, argv, new ha::environment ());
+  const std::string conf = env_or ("FOLD_TEST_HA_CONF", "");
+  return fold_test::run_all (argc, argv, new ha::environment ("", conf.empty () ? conf : conf + "\n"));
 }

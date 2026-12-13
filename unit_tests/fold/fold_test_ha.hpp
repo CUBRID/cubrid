@@ -69,8 +69,9 @@ namespace fold_test
 	  return {"nsenter", "-U", "-n", "-m", "-u", "-i", "--preserve-credentials", "-t", std::to_string (holder[k])};
 	}
 
-	// extra_ha: lines added to [common] of cubrid_ha.conf (shorter timers of an item).
-	void create (const std::string &extra_ha = "")
+	// extra_ha: lines added to [common] of cubrid_ha.conf (shorter timers of an item); extra_conf: lines added to
+	// cubrid.conf of both nodes, which their servers boot with.
+	void create (const std::string &extra_ha = "", const std::string &extra_conf = "")
 	{
 	  root::sweep_port_slot ();	// before this item's own files appear in the run directory
 	  holder[0] = hold ({"unshare", "-r", "-n", "-m", "-u", "-i", "sleep", "600"});
@@ -92,7 +93,8 @@ namespace fold_test
 	      ASSERT_TRUE (in (k, "hostname " + name_of (k)));
 	      ASSERT_TRUE (in (k, "mount --bind " + hosts.string () + " /etc/hosts"));
 	      node[k].wrap = prefix (k);
-	      ASSERT_NO_FATAL_FAILURE (node[k].create (DB, "ha_mode=on\nforce_remove_log_archives=no\nlog_max_archives=10\n",
+	      ASSERT_NO_FATAL_FAILURE (node[k].create (DB, "ha_mode=on\nforce_remove_log_archives=no\nlog_max_archives=10\n"
+						       + extra_conf,
 						       "fhan" + std::to_string (k + 1)));
 	      std::ofstream conf (node[k].dir / "conf" / "cubrid_ha.conf");
 	      conf << "[common]\nha_port_id=" << node[k].port + 50 << "\nha_node_list=hagrp@" << name_of (0) << ":" << name_of (1)
@@ -252,13 +254,14 @@ namespace fold_test
 	  return c;
 	}
 
-	explicit environment (std::string extra_ha = "") : m_extra_ha (std::move (extra_ha))
+	explicit environment (std::string extra_ha = "", std::string extra_conf = "")
+	  : m_extra_ha (std::move (extra_ha)), m_extra_conf (std::move (extra_conf))
 	{
 	}
 
 	void SetUp () override
 	{
-	  ASSERT_NO_FATAL_FAILURE (instance ().create (m_extra_ha));
+	  ASSERT_NO_FATAL_FAILURE (instance ().create (m_extra_ha, m_extra_conf));
 	  ASSERT_NO_FATAL_FAILURE (instance ().start ());
 	}
 
@@ -277,6 +280,7 @@ namespace fold_test
 
       private:
 	std::string m_extra_ha;
+	std::string m_extra_conf;
     };
   }
 }

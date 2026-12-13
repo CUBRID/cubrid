@@ -399,9 +399,12 @@ endforeach()
 # HA with the log receiver and the log applier as thread groups of the server, on two nodes made of namespaces:
 # test_fold_ha.cpp, fold_test_ha.hpp, golden/ha/.
 fold_binary(test_fold_ha)
-foreach(test StartsReplicatesAndReports ReceiverStopsAndStarts ApplierStopsAndStarts ReceiverStartedByHand
-    ApplierStartedByHand ReceiverAttachesToServerInMaintenance SlaveServerDiesAndComesBack
-    MasterNodeDiesAndComesBackAsSlave NodeAddressIsTrustedLikeOwnHost)
+foreach(test StartsReplicatesAndReports ReceiverStopsAndStarts ApplierStopsAndStarts ApplierRestartReadsConf
+    ApplyinfoReadsConf ReceiverStartedByHand ApplierStartedByHand ReceiverAttachesToServerInMaintenance
+    SlaveServerDiesAndComesBack MasterNodeDiesAndComesBackAsSlave NodeAddressIsTrustedLikeOwnHost)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_ha_${lower} test_fold_ha 60 "FoldHa.${test}")
 endforeach()
+# the servers boot with a parameter of the server alone that the receiver takes at its default (#713)
+fold_item(test_fold_ha_receiverformatscopylog test_fold_ha 60 "FoldHa.ReceiverFormatsCopyLogAsCopylogdb"
+  "FOLD_TEST_HA_CONF=log_file_sweep_clean=no")

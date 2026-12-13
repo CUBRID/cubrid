@@ -57,7 +57,12 @@ int la_get_applied_log_info (const char *database_name, const char *log_path, bo
 			     bool verbose, LOG_LSA * applied_final_lsa);
 int la_get_copied_log_info (const char *database_name, const char *log_path, INT64 page_num, bool verbose,
 			    LOG_LSA * copied_eof_lsa, LOG_LSA * copied_append_lsa);
+#if defined (SERVER_MODE)
+/* ha_mode: the files' value, which the applier's own decisions read (the server's stays with the server code) */
+int la_apply_log_file (const char *database_name, const char *log_path, const int max_mem_size, const int ha_mode);
+#else
 int la_apply_log_file (const char *database_name, const char *log_path, const int max_mem_size);
+#endif
 void la_print_log_header (const char *database_name, LOG_HEADER * hdr, bool verbose);
 void la_print_log_arv_header (const char *database_name, LOG_ARV_HEADER * hdr, bool verbose);
 void la_print_delay_info (LOG_LSA working_lsa, LOG_LSA target_lsa, float process_rate);

@@ -492,9 +492,9 @@ struct la_run
   unsigned int total_repl_items = 0;	/* la_apply_repl_log */
   int commit_last_time = 0;	/* la_commit_transaction: the last workspace cull */
   unsigned long long commit_last_applied_item = 0;
-  int commit_check_ha_mode = -1;	/* la_check_time_commit */
+  int commit_check_ha_mode = -1;	/* la_check_time_commit: ha_mode of the files the run began with */
   int delay_hist_idx = 0;	/* la_get_adaptive_time_commit_interval */
-  int replica_ha_mode = -1;	/* la_delay_replica: the parameters as the run read them first */
+  int replica_ha_mode = -1;	/* la_delay_replica: ha_mode as above, the parameters as the run read them first */
   int replica_delay = -1;
   time_t replica_time_bound = -1;
   char *replica_time_bound_str = (char *) -1;
@@ -9870,7 +9870,7 @@ la_init_delay_history (int *delay_history)
 static int la_apply_log_file_in_run (const char *database_name, const char *log_path, const int max_mem_size);
 
 int
-la_apply_log_file (const char *database_name, const char *log_path, const int max_mem_size)
+la_apply_log_file (const char *database_name, const char *log_path, const int max_mem_size, const int ha_mode)
 {
   /* *INDENT-OFF* */
   la_run run {};	/* zeroed, as the process's globals were */
@@ -9878,6 +9878,8 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
   int error;
 
   la_run_no_files (&run);
+  run.commit_check_ha_mode = ha_mode;
+  run.replica_ha_mode = ha_mode;
   la_Run = &run;
   error = la_apply_log_file_in_run (database_name, log_path, max_mem_size);
   /* a return before the main loop left what it had opened: the process ended there, the server goes on */
