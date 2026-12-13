@@ -207,7 +207,7 @@ static PT_NODE *pt_coerce_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * exp
 static PT_NODE *pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * arg1, PT_NODE * arg2,
 						PT_NODE * arg3, EXPRESSION_SIGNATURE sig);
 static bool pt_is_range_comp_op (const PT_OP_TYPE op);
-static bool pt_keeps_char_column_cast (const PT_NODE * node, PT_TYPE_ENUM eq_type, PT_TYPE_ENUM type);
+static bool pt_keeps_char_column_cast (PT_OP_TYPE op, const PT_NODE * node, PT_TYPE_ENUM eq_type, PT_TYPE_ENUM type);
 static bool pt_is_range_expression (const PT_OP_TYPE op);
 static bool pt_are_unmatchable_types (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM op_type);
 static PT_TYPE_ENUM pt_get_equivalent_type_with_op (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM arg_type,
@@ -5931,15 +5931,18 @@ pt_coerce_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * arg
 	{
 	  /* do not cast between numeric types or char types for comparison operators, but for a VARCHAR expression
 	   * compared with a CHAR column (pt_keeps_char_column_cast ()) */
-	  if (PT_ARE_COMPARABLE (arg1_eq_type, arg1_type) && !pt_keeps_char_column_cast (arg1, arg1_eq_type, arg1_type))
+	  if (PT_ARE_COMPARABLE (arg1_eq_type, arg1_type)
+	      && !pt_keeps_char_column_cast (op, arg1, arg1_eq_type, arg1_type))
 	    {
 	      arg1_eq_type = arg1_type;
 	    }
-	  if (PT_ARE_COMPARABLE (arg2_eq_type, arg2_type) && !pt_keeps_char_column_cast (arg2, arg2_eq_type, arg2_type))
+	  if (PT_ARE_COMPARABLE (arg2_eq_type, arg2_type)
+	      && !pt_keeps_char_column_cast (op, arg2, arg2_eq_type, arg2_type))
 	    {
 	      arg2_eq_type = arg2_type;
 	    }
-	  if (PT_ARE_COMPARABLE (arg3_eq_type, arg3_type) && !pt_keeps_char_column_cast (arg3, arg3_eq_type, arg3_type))
+	  if (PT_ARE_COMPARABLE (arg3_eq_type, arg3_type)
+	      && !pt_keeps_char_column_cast (op, arg3, arg3_eq_type, arg3_type))
 	    {
 	      arg3_eq_type = arg3_type;
 	    }
@@ -6099,7 +6102,9 @@ pt_coerce_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * arg
 /*
  * pt_keeps_char_column_cast () - CBRD-28836: does '=', '<>' or '<=>' cast this VARCHAR operand to the CHAR of the
  *				  column it is compared with, as a range comparison does?
- *   return: true for a VARCHAR operand other than a host variable whose comparison type is CHAR
+ *   return: true for a VARCHAR operand other than a host variable whose comparison type is CHAR, in '=', '<>' or
+ *	     '<=>'
+ *   op(in): the comparison operator
  *   node(in): the operand
  *   eq_type(in): the type the comparison would cast it to (the CHAR column's, set above)
  *   type(in): its own type
@@ -6112,8 +6117,14 @@ pt_coerce_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * arg
  *	 (qo_bind_copy_domain ())
  */
 static bool
-pt_keeps_char_column_cast (const PT_NODE * node, PT_TYPE_ENUM eq_type, PT_TYPE_ENUM type)
+pt_keeps_char_column_cast (PT_OP_TYPE op, const PT_NODE * node, PT_TYPE_ENUM eq_type, PT_TYPE_ENUM type)
 {
+  /* only the equality and the inequality: LIKE matches its pattern as it is, and a CHAR cast would pad the
+   * pattern with spaces; BETWEEN and the other comparison operators keep their behavior */
+  if (op != PT_EQ && op != PT_NE && op != PT_NULLSAFE_EQ)
+    {
+      return false;
+    }
   return (node != NULL && eq_type == PT_TYPE_CHAR && type == PT_TYPE_VARCHAR && node->node_type != PT_HOST_VAR);
 }
 
