@@ -185,8 +185,9 @@ static XASL_NODE *qmgr_find_leaf (XASL_NODE * xasl);
 static QFILE_LIST_ID *qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_stream,
 					  int xasl_stream_size, int dbval_count, const DB_VALUE * dbvals_p,
 					  QUERY_FLAG flag, QMGR_QUERY_ENTRY * query_p, QMGR_TRAN_ENTRY * tran_entry_p);
-static void qmgr_reset_query_exec_info (int tran_index);
-static void qmgr_set_query_exec_info_to_tdes (int tran_index, int query_timeout, const XASL_ID * xasl_id);
+static void qmgr_reset_query_exec_info (THREAD_ENTRY * thread_p, int tran_index);
+static void qmgr_set_query_exec_info_to_tdes (THREAD_ENTRY * thread_p, int tran_index, int query_timeout,
+					      const XASL_ID * xasl_id);
 #endif
 
 static void qmgr_initialize_temp_file_list (QMGR_TEMP_FILE_LIST * temp_file_list_p,
@@ -331,11 +332,22 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   hint_query_id = 0;
   for (i = 0; i < max_query_entry; i++)
     {
+      /* under the mutex: two threads of the transaction that start a query at once must not take the same id */
+      pthread_mutex_lock (&tran_entry_p->mutex);
       if (tran_entry_p->query_id_generator >= SHRT_MAX - 2)	/* overflow happened */
 	{
 	  tran_entry_p->query_id_generator = 0;
 	}
       query_p->query_id = ++tran_entry_p->query_id_generator;
+      /* nor the id of a query of the transaction that has not ended: the generator wraps around, and a query that
+       * calls a stored procedure for tens of thousands of rows outlives that many queries of the procedure. Its
+       * parallel workers look the entry up by the id while those run */
+      usable = (qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_p->query_id) == NULL);
+      pthread_mutex_unlock (&tran_entry_p->mutex);
+      if (!usable)
+	{
+	  continue;
+	}
 
       usable = session_is_queryid_idle (thread_p, query_p->query_id, &hint_query_id);
       if (usable == true)
@@ -350,7 +362,9 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
 	   * This may help us to quickly locate an available id.
 	   */
 	  assert (hint_query_id != 0);
+	  pthread_mutex_lock (&tran_entry_p->mutex);
 	  tran_entry_p->query_id_generator = (int) hint_query_id;
+	  pthread_mutex_unlock (&tran_entry_p->mutex);
 	}
     }
   assert (usable == true);
@@ -1541,7 +1555,7 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
   query_p = qmgr_allocate_query_entry (thread_p, tran_entry_p);
 
   /* set a timeout if necessary */
-  qmgr_set_query_exec_info_to_tdes (tran_index, query_timeout, xasl_id_p);
+  qmgr_set_query_exec_info_to_tdes (thread_p, tran_index, query_timeout, xasl_id_p);
 #else
   /* allocate a new query entry */
   query_p = qmgr_allocate_query_entry (thread_p, tran_entry_p);
@@ -1759,7 +1773,7 @@ end:
     }
 
 #if defined (SERVER_MODE)
-  qmgr_reset_query_exec_info (tran_index);
+  qmgr_reset_query_exec_info (thread_p, tran_index);
 #endif
 
   if (params.vals)
@@ -1977,7 +1991,7 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
     }
 
   /* set a timeout if necessary */
-  qmgr_set_query_exec_info_to_tdes (tran_index, query_timeout, NULL);
+  qmgr_set_query_exec_info_to_tdes (thread_p, tran_index, query_timeout, NULL);
 
   if (dbval_count)
     {
@@ -2067,7 +2081,7 @@ end:
     }
 
 #if defined (SERVER_MODE)
-  qmgr_reset_query_exec_info (tran_index);
+  qmgr_reset_query_exec_info (thread_p, tran_index);
 #endif
 
   return list_id_p;
@@ -3759,9 +3773,17 @@ qmgr_get_temp_file_membuf_pages (QMGR_TEMP_FILE * temp_file_p)
  *   query_timeout(in): milli seconds
  */
 static void
-qmgr_set_query_exec_info_to_tdes (int tran_index, int query_timeout, const XASL_ID * xasl_id)
+qmgr_set_query_exec_info_to_tdes (THREAD_ENTRY * thread_p, int tran_index, int query_timeout, const XASL_ID * xasl_id)
 {
   LOG_TDES *tdes_p;
+
+  if (thread_p->conn_entry != NULL && thread_p->conn_entry->is_attached ())
+    {
+      /* The request of a helper connection runs the SQL of a stored procedure, in the transaction of the query that
+       * calls the procedure in its parallel workers. The start time, the timeout and the XASL id of the transaction
+       * stay those of that query: the timeout of the query is to stop it whatever its procedures run. */
+      return;
+    }
 
   tdes_p = LOG_FIND_TDES (tran_index);
   assert (tdes_p != NULL);
@@ -3810,9 +3832,15 @@ qmgr_set_query_exec_info_to_tdes (int tran_index, int query_timeout, const XASL_
  *   tran_index(in):
  */
 static void
-qmgr_reset_query_exec_info (int tran_index)
+qmgr_reset_query_exec_info (THREAD_ENTRY * thread_p, int tran_index)
 {
   LOG_TDES *tdes_p;
+
+  if (thread_p->conn_entry != NULL && thread_p->conn_entry->is_attached ())
+    {
+      /* as in qmgr_set_query_exec_info_to_tdes () */
+      return;
+    }
 
   tdes_p = LOG_FIND_TDES (tran_index);
   assert (tdes_p != NULL);

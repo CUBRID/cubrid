@@ -1021,7 +1021,9 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 
       thread_p->push_resource_tracks ();
 
-      if (conn->invalidate_snapshot != 0)
+      /* the snapshot of the transaction an attached connection runs in belongs to the statement of that
+       * transaction, which reads with it now */
+      if (conn->invalidate_snapshot != 0 && !conn->is_attached ())
 	{
 	  logtb_invalidate_snapshot_data (thread_p);
 	}
