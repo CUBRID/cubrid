@@ -908,6 +908,13 @@ flashback_scan_transaction (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT *
 
   assert (!LSA_ISNULL (&context->end_lsa));
 
+  if (context->end_lsa.offset == NULL_OFFSET)
+    {
+      /* not a record; see the commit check below */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, 2, LSA_AS_ARGS (&context->end_lsa));
+      return ER_CDC_INVALID_LOG_LSA;
+    }
+
   context->undone.clear ();
 
   LSA_COPY (&process_lsa, &context->end_lsa);
@@ -945,6 +952,16 @@ flashback_scan_transaction (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT *
 	}
 
       log_rec_header = LOG_GET_LOG_RECORD_HEADER (log_page_p, &process_lsa);
+
+      if (LSA_EQ (&process_lsa, &context->end_lsa)
+	  && (log_rec_header->type != LOG_COMMIT || log_rec_header->trid != context->trid))
+	{
+	  /* Walking back from the middle would miss the partial rollbacks logged after it. A client asks for the
+	   * transaction first with its summary entry, whose end is the commit. */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_INVALID_LOG_LSA, 2, LSA_AS_ARGS (&context->end_lsa));
+	  error = ER_CDC_INVALID_LOG_LSA;
+	  goto error;
+	}
 
       LSA_COPY (&cur_log_rec_lsa, &process_lsa);
       LSA_COPY (&process_lsa, &log_rec_header->prev_tranlsa);
@@ -1097,7 +1114,8 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 
   if (LSA_ISNULL (&context->start_lsa) || !flashback_get_undone (thread_p, context))
     {
-      /* The first request for the transaction gives its commit as the end. */
+      /* The first request for the transaction gives its commit as the end; flashback_scan_transaction rejects any
+       * other end, so a request from the middle of a transaction the session has not scanned fails. */
       bool find_start = LSA_ISNULL (&context->start_lsa);
 
       error = flashback_scan_transaction (thread_p, context, find_start);
