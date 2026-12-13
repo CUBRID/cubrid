@@ -41307,9 +41307,9 @@ qexec_clear_topn_tuple (THREAD_ENTRY * thread_p, TOPN_TUPLE * tuple, int count)
 }
 
 /*
- * qexec_row_number_bound_is_pure () - CBRD-28635: whether the value a row number is compared with is a literal, a host
- *				       variable, or an expression of them that adds, subtracts, multiplies, divides,
- *				       negates or casts
+ * qexec_is_row_number_bound_candidate () - CBRD-28635: whether the value a row number is compared with is a literal, a
+ *					    host variable, or an expression of them that adds, subtracts,
+ *					    multiplies, divides, negates or casts
  *   return: true when the value is the same for every row and reading it has no side effect
  *   regu(in): the value
  *
@@ -41318,24 +41318,42 @@ qexec_clear_topn_tuple (THREAD_ENTRY * thread_p, TOPN_TUPLE * tuple, int count)
  *       raise it as without a bound.
  */
 static bool
-qexec_row_number_bound_is_pure (const REGU_VARIABLE * regu)
+qexec_is_row_number_bound_candidate (const REGU_VARIABLE * regu)
 {
   const ARITH_TYPE *arith;
 
-  if (regu->type == TYPE_POS_VALUE || regu->type == TYPE_DBVAL)
+  switch (regu->type)
     {
+    case TYPE_POS_VALUE:
+    case TYPE_DBVAL:
       return true;
-    }
-  if (regu->type != TYPE_INARITH)
-    {
+    case TYPE_INARITH:
+      break;
+    default:
       return false;
     }
 
   arith = regu->value.arithptr;
-  return (arith->opcode == T_ADD || arith->opcode == T_SUB || arith->opcode == T_MUL || arith->opcode == T_DIV
-	  || arith->opcode == T_UNMINUS || arith->opcode == T_CAST) && arith->pred == NULL && arith->thirdptr == NULL
-    && (arith->leftptr == NULL || qexec_row_number_bound_is_pure (arith->leftptr))
-    && (arith->rightptr == NULL || qexec_row_number_bound_is_pure (arith->rightptr));
+  switch (arith->opcode)
+    {
+    case T_ADD:
+    case T_SUB:
+    case T_MUL:
+    case T_DIV:
+    case T_UNMINUS:
+    case T_CAST:
+      break;
+    default:
+      return false;
+    }
+
+  assert (arith->pred == NULL && arith->thirdptr == NULL);
+  if (arith->leftptr != NULL && !qexec_is_row_number_bound_candidate (arith->leftptr))
+    {
+      return false;
+    }
+
+  return arith->rightptr == NULL || qexec_is_row_number_bound_candidate (arith->rightptr);
 }
 
 /*
@@ -41384,7 +41402,7 @@ qexec_get_row_number_bounds (THREAD_ENTRY * thread_p, PRED_EXPR * pred, const DB
   /* an OR, a NOT, a term of another column or expression, or a bound that reads more than a literal or a host variable
    * may raise an error or have a side effect for the rows the bound skips */
   bound = xasl_row_number_comparison (pred, &op);
-  if (bound == NULL || !qexec_row_number_bound_is_pure (bound))
+  if (bound == NULL || !qexec_is_row_number_bound_candidate (bound))
     {
       *skippable = false;
       return NO_ERROR;
@@ -41400,12 +41418,8 @@ qexec_get_row_number_bounds (THREAD_ENTRY * thread_p, PRED_EXPR * pred, const DB
   error = fetch_peek_dbval (thread_p, bound, vd, NULL, NULL, NULL, &val);
   if (error != NO_ERROR)
     {
-      if (bound->type == TYPE_POS_VALUE || bound->type == TYPE_DBVAL)
-	{
-	  return error;
-	}
-
-      /* the sum overflows or a cast fails: the rows raise the error, as without a bound */
+      /* the fetch fails, such as a sum that overflows or a cast that fails: the rows raise the error, as without a
+       * bound */
       er_clear ();
       *skippable = false;
       return NO_ERROR;
