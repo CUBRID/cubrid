@@ -12507,9 +12507,11 @@ cdc_rollback_ranges::is_undone (const LOG_LSA &lsa) const
       it--;
       if (lsa < it->second)
 	{
+	  /* A kept range inside this range stays; one that holds this range is a system operation this rollback was
+	   * inside of. A kept range may start right at the start of the range, so compare the ends. */
 	  for (const auto &kept : m_kept)
 	    {
-	      if (it->first < kept.first && kept.first < lsa && lsa < kept.second)
+	      if (!(kept.first < it->first) && kept.second < it->second && kept.first < lsa && lsa < kept.second)
 		{
 		  return false;
 		}
