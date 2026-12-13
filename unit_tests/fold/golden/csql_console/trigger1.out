@@ -1,0 +1,6 @@
+Execute OK. (N sec) Committed. (N sec)
+TRACE: Evaluating condition for trigger "dba.ccN_ins".
+TRACE: Executing action for trigger "dba.ccN_ins".
+N row affected. (N sec) Committed. (N sec)
+TRACE: Evaluating condition for trigger "dba.ccN_ins".
+N row affected. (N sec) Committed. (N sec)

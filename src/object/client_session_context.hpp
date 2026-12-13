@@ -104,8 +104,9 @@ class client_session_context
     /* the plan dump file the session's requests name (db_query_plan_dump_file) */
     char *plan_dump_filename = nullptr;
 
-    /* csql server-rendered request stdout stream; NULL outside a rendered request */
+    /* csql server-rendered request stdout and stderr streams; NULL outside a rendered request */
     FILE *render_stdout = nullptr;
+    FILE *render_stderr = nullptr;
 
     /* client_compile TEST_CHANGE policy forwarded by a thin csql (-1 = inherit server) */
     int client_compile_test_mode = -1;
@@ -188,8 +189,9 @@ extern bool csc_in_method_dispatch (void);
 /* does the session keep callback resources (query handles, deferred handles, replies) past a query's end? */
 extern bool csc_has_method_callback_state (void);
 
-/* the rendered-stdout slot a csql server request installs (csql.c) */
+/* the rendered-stdout and -stderr slots a csql server request installs (csql.c) */
 extern FILE **csc_render_stdout_slot (void);
+extern FILE **csc_render_stderr_slot (void);
 
 /* a DB_PAGESIZE buffer of the bracketed session for a result's first-page copy; NULL outside a bracket or when
  * every buffer is busy.  cursor_free_list_id () gives it back through csc_first_page_release () (cursor.h) */
@@ -204,16 +206,38 @@ extern char *csc_first_page_acquire (void);
 
 #endif /* SERVER_MODE */
 
-/* client-half message stream: the bracketed session's rendered stdout when a
- * csql server request is running, the process stdout otherwise */
+/* client-half message streams: the bracketed session's rendered stdout and stderr when a csql server request is
+ * running, the tool's when the thread runs a thin tool's utility, the process's otherwise */
 #include <stdio.h>
 #if defined (SERVER_MODE)
 extern FILE *csc_render_stdout (void);
+extern FILE *csc_render_stderr (void);
 #define CSC_CLIENT_STDOUT (csc_render_stdout ())
-extern void csc_render_fflush (FILE *fp);
+#define CSC_CLIENT_STDERR (csc_render_stderr ())
+extern int csc_render_fflush (FILE *fp);
 #else
 #define CSC_CLIENT_STDOUT stdout
+#define CSC_CLIENT_STDERR stderr
 #define csc_render_fflush(fp) fflush (fp)
 #endif
 
 #endif /* _CLIENT_SESSION_CONTEXT_HPP_ */
+
+#if defined (SERVER_MODE) && defined (CSC_CLIENT_CONSOLE)
+/*
+ * For a client-half file compiled into the server, included once more after its last header: what the client process
+ * printed on its own stdout and stderr goes to the client half's streams above, so a thin csql shows it where
+ * the client showed it (its stdout, never the -o file) in the order it was printed.
+ */
+#undef CSC_CLIENT_CONSOLE
+#undef stdout
+#define stdout CSC_CLIENT_STDOUT
+#undef stderr
+#define stderr CSC_CLIENT_STDERR
+#define printf(...) fprintf (stdout, __VA_ARGS__)
+#define vprintf(format, ap) vfprintf (stdout, format, ap)
+#define puts(s) fprintf (stdout, "%s\n", (s))
+#define putchar(c) fputc ((c), stdout)
+#define perror(s) fprintf (stderr, "%s: %s\n", (s), strerror (errno))
+#define fflush(fp) csc_render_fflush (fp)
+#endif

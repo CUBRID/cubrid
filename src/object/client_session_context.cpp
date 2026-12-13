@@ -31,6 +31,7 @@
 #include "method_callback.hpp"	// cubmethod::callback_handler
 #include "network_interface_cl.h"	// stream_from_final
 #include "storage_common.h"	// DB_PAGESIZE
+#include "utility.h"		// util_server_stdout
 
 #include <atomic>
 #include <cassert>
@@ -270,16 +271,23 @@ csc_render_stdout_slot (void)
   return &csc_current ()->render_stdout;
 }
 
+FILE **
+csc_render_stderr_slot (void)
+{
+  return &csc_current ()->render_stderr;
+}
+
 extern void csql_capture_mark_flush (void);	/* cas_csql.cpp */
 
-void
+int
 csc_render_fflush (FILE *fp)
 {
-  fflush (fp);
+  int rc = fflush (fp);
   if (fp != NULL && fp == csc_render_stdout ())
     {
       csql_capture_mark_flush ();
     }
+  return rc;
 }
 
 /* no assert: message sites run on pure server threads too */
@@ -290,7 +298,17 @@ csc_render_stdout (void)
     {
       return tl_Csc_active->render_stdout;
     }
-  return stdout;
+  return util_server_stdout () != NULL ? util_server_stdout () : stdout;
+}
+
+FILE *
+csc_render_stderr (void)
+{
+  if (tl_Csc_active != NULL && tl_Csc_active->render_stderr != NULL)
+    {
+      return tl_Csc_active->render_stderr;
+    }
+  return util_server_stderr ();
 }
 
 /* per-session teardown; the calling thread's bracket holds ctx */

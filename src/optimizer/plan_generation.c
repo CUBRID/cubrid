@@ -39,6 +39,11 @@
 #include "xasl.h"
 #include "xasl_generation.h"
 #include "xasl_predicate.hpp"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
 
 typedef int (*ELIGIBILITY_FN) (QO_TERM *);
 

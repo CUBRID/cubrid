@@ -45,6 +45,11 @@
 #include "set_object.h"
 #include "virtual_object.h"
 #include "parser.h"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
 
 /*
  * GENERIC LIST SUPPORT

@@ -95,7 +95,8 @@ target_compile_definitions(test_fold_statics PRIVATE
   FOLD_STATICS_OBJECT_DIR="${CMAKE_BINARY_DIR}/cubrid/CMakeFiles/cubrid.dir")
 add_test(NAME test_fold_statics COMMAND test_fold_statics "--gtest_filter=FoldStatics.*")
 set_tests_properties(test_fold_statics PROPERTIES TIMEOUT 60 LABELS "fold")
-# what the code of a tool's utility prints goes to the tool, not to the server's own stdout or stderr (#714)
+# what the code of a tool's utility (#714) or the client half under a thin csql (#715) prints goes to the tool, not
+# to the server's own stdout or stderr
 add_test(NAME test_fold_tool_console COMMAND test_fold_statics "--gtest_filter=FoldToolConsole.*")
 set_tests_properties(test_fold_tool_console PROPERTIES TIMEOUT 60 LABELS "fold")
 
@@ -123,6 +124,12 @@ function(fold_item item binary timeout filter)
     )
   endforeach()
 endfunction()
+
+# What the client half under a csql prints on the client's stdout: test_fold_csql_console.cpp, golden/csql_console/
+fold_binary(test_fold_csql_console)
+fold_item(test_fold_csql_console_trace test_fold_csql_console 60 "FoldCsqlConsole.UpdateStatisticsTrace")
+fold_item(test_fold_csql_console_trigger test_fold_csql_console 60 "FoldCsqlConsole.TriggerTrace")
+fold_item(test_fold_csql_console_method test_fold_csql_console 60 "FoldCsqlConsole.MethodDump")
 
 # What the session of a csql does after a merge of the main line: test_fold_csql_session.cpp
 fold_binary(test_fold_csql_session)

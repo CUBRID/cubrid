@@ -99,6 +99,11 @@
 #include "sp_context_rules.hpp"
 #include "network.h"
 #include "client_session_context.hpp"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -5453,10 +5458,10 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  if (trace_on)
 	    {
 	      gettimeofday (&trace_end, NULL);
-	      fprintf (CSC_CLIENT_STDOUT, "TRACE update statistics: %s done in %.1f ms\n", sm_get_ch_name (class_mop),
+	      fprintf (stdout, "TRACE update statistics: %s done in %.1f ms\n", sm_get_ch_name (class_mop),
 		       (trace_end.tv_sec - trace_start.tv_sec) * 1000.0
 		       + (trace_end.tv_usec - trace_start.tv_usec) / 1000.0);
-	      fflush (CSC_CLIENT_STDOUT);
+	      fflush (stdout);
 	    }
 	}
 
@@ -5464,16 +5469,16 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  if (n_hist_skipped > 0)
 	    {
-	      fprintf (CSC_CLIENT_STDOUT, "Statistics updated successfully: %d table%s, %d column%s"
+	      fprintf (stdout, "Statistics updated successfully: %d table%s, %d column%s"
 		       " (%d skipped: histogram type not supported).\n", n_tables,
 		       (n_tables == 1) ? "" : "s", n_cols, (n_cols == 1) ? "" : "s", n_hist_skipped);
 	    }
 	  else
 	    {
-	      fprintf (CSC_CLIENT_STDOUT, "Statistics updated successfully: %d table%s, %d column%s.\n", n_tables,
+	      fprintf (stdout, "Statistics updated successfully: %d table%s, %d column%s.\n", n_tables,
 		       (n_tables == 1) ? "" : "s", n_cols, (n_cols == 1) ? "" : "s");
 	    }
-	  fflush (CSC_CLIENT_STDOUT);
+	  fflush (stdout);
 	}
 
       return error;
@@ -6448,26 +6453,26 @@ set_iso_level (PARSER_CONTEXT * parser, DB_TRAN_ISOLATION * tran_isolation, bool
     {
     case TRAN_READ_COMMITTED:
       *tran_isolation = TRAN_READ_COMMITTED;
-      fprintf (CSC_CLIENT_STDOUT,
+      fprintf (stdout,
 	       "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_PARSER_RUNTIME,
 				     MSGCAT_RUNTIME_ISO_LVL_SET_TO_MSG));
-      fprintf (CSC_CLIENT_STDOUT, "%s",
+      fprintf (stdout, "%s",
 	       msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_REPREAD_S_READCOM_I));
       break;
     case TRAN_REPEATABLE_READ:
       *tran_isolation = TRAN_REPEATABLE_READ;
-      fprintf (CSC_CLIENT_STDOUT,
+      fprintf (stdout,
 	       "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_PARSER_RUNTIME,
 				     MSGCAT_RUNTIME_ISO_LVL_SET_TO_MSG));
-      fprintf (CSC_CLIENT_STDOUT, "%s",
+      fprintf (stdout, "%s",
 	       msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_REPREAD_S_REPREAD_I));
       break;
     case TRAN_SERIALIZABLE:
       *tran_isolation = TRAN_SERIALIZABLE;
-      fprintf (CSC_CLIENT_STDOUT,
+      fprintf (stdout,
 	       "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_PARSER_RUNTIME,
 				     MSGCAT_RUNTIME_ISO_LVL_SET_TO_MSG));
-      fprintf (CSC_CLIENT_STDOUT, "%s",
+      fprintf (stdout, "%s",
 	       msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_SERIAL_S_SERIAL_I));
       break;
     case 0:

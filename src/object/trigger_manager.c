@@ -45,6 +45,11 @@
 #include "sp_context_rules.hpp"
 #include "jsp_cl.h"
 #include "client_session_context.hpp"
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -4760,7 +4765,7 @@ eval_condition (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, boo
 
   if (tr_Trace)
     {
-      fprintf (CSC_CLIENT_STDOUT, "TRACE: Evaluating condition for trigger \"%s\".\n", trigger->name);
+      fprintf (stdout, "TRACE: Evaluating condition for trigger \"%s\".\n", trigger->name);
     }
 
   if (act->type != TR_ACT_EXPRESSION)
@@ -4963,7 +4968,7 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
     {
       if (tr_Trace)
 	{
-	  fprintf (CSC_CLIENT_STDOUT, "TRACE: Executing action for trigger \"%s\".\n", trigger->name);
+	  fprintf (stdout, "TRACE: Executing action for trigger \"%s\".\n", trigger->name);
 	}
 
       switch (act->type)
@@ -4981,7 +4986,7 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 	case TR_ACT_PRINT:
 	  if (trigger->action->source != NULL)
 	    {
-	      fprintf (CSC_CLIENT_STDOUT, "%s\n", trigger->action->source);
+	      fprintf (stdout, "%s\n", trigger->action->source);
 	    }
 	  break;
 

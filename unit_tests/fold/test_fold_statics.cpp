@@ -787,36 +787,37 @@ TEST (FoldStatics, EveryProcessVariableOfThreadedCodeIsSafeToShare)
   EXPECT_TRUE (stale.str ().empty ()) << "entries of the table that are no longer process variables:\n" << stale.str ();
 }
 
-// A utility a thin command tool asks for runs on a thread of the server: what it prints goes into the tool's streams
-// (util_server_stdout (), util_server_stderr (), UTIL_SERVER_TOOL_STREAMS of utility.h), never into the server's
-// own stdout or stderr, which nobody reads (#714). This test reads the server library's objects of that code and
-// lists every function that writes to the process's stdout or stderr itself: each must be in the table below, with
-// the reason no tool's utility reaches it.
+// A thin command tool's request runs on a thread of the server: what a utility it asks for prints goes into the
+// tool's streams (util_server_stdout (), util_server_stderr (), UTIL_SERVER_TOOL_STREAMS of utility.h), and
+// what the client half under a thin csql prints goes into the csql's stdout and stderr (CSC_CLIENT_CONSOLE of
+// client_session_context.hpp), never into the server's own stdout or stderr, which nobody reads. This test
+// reads the server library's objects of the client and utility code (SOURCES, and the files below that the server
+// compiled before too) and lists every function that writes to the process's stdout or stderr itself: each must be
+// in the table below, with the reason no tool's request reaches it.
 namespace
 {
   const char *const CONSOLE_SOURCES[] =
   {
-    "checksumdb.c",
-    "compactdb_cl.c",
-    "compactdb_common.c",
-    "extract_schema.cpp",
-    "file_hash.c",
-    "flashback_cl.c",
     "ini_parser.c",
     "load_common.cpp",
-    "load_db.c",
-    "load_object.c",
-    "memory_monitor_cl.cpp",
-    "unload_object.c",
-    "unload_object_file.c",
-    "unload_schema.c",
-    "unloaddb.c",
-    "util_common.c",
-    "util_cs.c"
+    "util_common.c"
   };
 
+  // "<source> <function>", or "<source>" for every function of the file
   const std::map<std::string, std::string> CONSOLE_ALLOWED =
   {
+    { "cas_execute.c ux_execute",
+      "the SQL_LOG2 print of a driver's request (cas_sql_log2.h), never a tool's request" },
+    { "cas_execute.c ux_execute_all",
+      "the SQL_LOG2 print of a driver's request (cas_sql_log2.h), never a tool's request" },
+    { "cas_execute.c ux_execute_array",
+      "the SQL_LOG2 print of a driver's request (cas_sql_log2.h), never a tool's request" },
+    { "cas_execute.c ux_execute_batch",
+      "the SQL_LOG2 print of a driver's request (cas_sql_log2.h), never a tool's request" },
+    { "client_session_context.cpp csc_render_stdout",
+      "the server's own stdout, for a thread that runs no csql's request and no tool's utility" },
+    { "log_applier.c",
+      "the HA applier, a daemon of the server that runs for no tool's request" },
     { "util_common.c util_make_ha_conf",
       "called by cubrid heartbeat and the SA tools, never in the server" },
     { "util_common.c util_print_deprecated",
@@ -851,7 +852,7 @@ namespace
   }
 }
 
-TEST (FoldToolConsole, EveryWriteOfAToolsUtilityGoesToTheTool)
+TEST (FoldToolConsole, EveryWriteOfAToolsRequestGoesToTheTool)
 {
   const fs::path objects = FOLD_STATICS_OBJECT_DIR;
   std::map<std::string, fs::path> by_source;
@@ -863,24 +864,27 @@ TEST (FoldToolConsole, EveryWriteOfAToolsUtilityGoesToTheTool)
 	  by_source[name.substr (0, name.size () - 2)] = entry.path ();
 	}
     }
+  std::set<std::string> sources (std::begin (SOURCES), std::end (SOURCES));
+  sources.insert (std::begin (CONSOLE_SOURCES), std::end (CONSOLE_SOURCES));
   std::set<std::string> seen;
   std::ostringstream unknown;
-  for (const char *source : CONSOLE_SOURCES)
+  for (const std::string &source : sources)
     {
       const auto it = by_source.find (source);
       ASSERT_NE (it, by_source.end ()) << "no object of " << source << " under " << objects;
       for (const auto &write : console_writes (it->second))
 	{
-	  const std::string function = std::string (source) + " " + write.substr (0, write.rfind (' '));
+	  const std::string function = source + " " + write.substr (0, write.rfind (' '));
 	  seen.insert (function);
-	  if (CONSOLE_ALLOWED.count (function) == 0)
+	  seen.insert (source);
+	  if (CONSOLE_ALLOWED.count (function) == 0 && CONSOLE_ALLOWED.count (source) == 0)
 	    {
 	      unknown << "  " << source << " " << write << "\n";
 	    }
 	}
     }
   EXPECT_TRUE (unknown.str ().empty ()) << "writes to the server's own stdout or stderr in the code of a tool's "
-					"utility:\n" << unknown.str ();
+					"request:\n" << unknown.str ();
   std::ostringstream stale;
   for (const auto &kv : CONSOLE_ALLOWED)
     {

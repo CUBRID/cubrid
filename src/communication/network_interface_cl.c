@@ -116,6 +116,11 @@
 #include "stream_client.h"
 #include "stream_session.hpp"
 
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -7029,9 +7034,9 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
   if (error == NO_ERROR && print_summary && n_tables > 0)
     {
       /* WITH NO HISTOGRAM skips the histogram pass that normally prints this summary */
-      fprintf (CSC_CLIENT_STDOUT, "Statistics updated successfully: %d table%s, %d column%s.\n", n_tables,
+      fprintf (stdout, "Statistics updated successfully: %d table%s, %d column%s.\n", n_tables,
 	       (n_tables == 1) ? "" : "s", n_cols, (n_cols == 1) ? "" : "s");
-      fflush (CSC_CLIENT_STDOUT);
+      fflush (stdout);
     }
 
   return error;
@@ -7183,19 +7188,19 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
 
   if (error == NO_ERROR && (n_tables > 0 || n_excluded > 0))
     {
-      fprintf (CSC_CLIENT_STDOUT, "Statistics updated successfully: %d table%s, %d column%s", n_tables,
+      fprintf (stdout, "Statistics updated successfully: %d table%s, %d column%s", n_tables,
 	       (n_tables == 1) ? "" : "s", n_cols, (n_cols == 1) ? "" : "s");
       if (n_hist_skipped > 0)
 	{
-	  fprintf (CSC_CLIENT_STDOUT, " (%d skipped: histogram type not supported)", n_hist_skipped);
+	  fprintf (stdout, " (%d skipped: histogram type not supported)", n_hist_skipped);
 	}
       if (n_excluded > 0)
 	{
 	  /* classes named by --no-histogram-classes: counted neither in the tables above nor as skipped */
-	  fprintf (CSC_CLIENT_STDOUT, " (%d excluded)", n_excluded);
+	  fprintf (stdout, " (%d excluded)", n_excluded);
 	}
-      fprintf (CSC_CLIENT_STDOUT, ".\n");
-      fflush (CSC_CLIENT_STDOUT);
+      fprintf (stdout, ".\n");
+      fflush (stdout);
     }
 
   return error;

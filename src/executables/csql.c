@@ -99,6 +99,11 @@ static int csql_thin_client_type (const CSQL_ARGUMENT * csql_arg);
 #include "file_io.h"		/* needed for _wyield() */
 #endif /* WINDOWS */
 
+#if defined (SERVER_MODE)
+/* what the client printed on its own stdout and stderr goes to the client half's streams */
+#define CSC_CLIENT_CONSOLE
+#include "client_session_context.hpp"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -4578,6 +4583,7 @@ csql_server_request_begin (const CSQL_SERVER_EXEC_OPTS * opts, FILE * out_fp, FI
   if (csc_bracket_is_active ())
     {
       *csc_render_stdout_slot () = opts->stdout_fp;
+      *csc_render_stderr_slot () = err_fp;
     }
   csql_Output_fp = out_fp;
   csql_Error_fp = err_fp;
@@ -4603,6 +4609,7 @@ csql_server_request_end (const CSQL_SERVER_EXEC_OPTS * opts)
   if (csc_bracket_is_active ())
     {
       *csc_render_stdout_slot () = NULL;
+      *csc_render_stderr_slot () = NULL;
     }
   if (csql_Output_fp != NULL)
     {
