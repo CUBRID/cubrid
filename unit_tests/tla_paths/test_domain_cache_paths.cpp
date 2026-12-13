@@ -89,7 +89,7 @@
 
 extern void bridge_net_server_init (void);
 extern int bridge_tp_session_nodes (client_session_context *ctx, MOP class_mop);
-extern int bridge_tp_process_mop_nodes (void);
+extern int bridge_tp_process_mop_nodes (const OID *class_oid);
 extern bool bridge_tp_process_oid_node (const OID *class_oid);
 extern int bridge_tp_unowned_nodes (const OID *class_oid);
 extern thread_local unsigned int db_on_server;
@@ -1153,7 +1153,12 @@ namespace
 
       bool compare (const std::map<std::string, std::string> &model, std::string &why)
       {
-	if (differ ("pm (process nodes with a MOP)", std::to_string (bridge_tp_process_mop_nodes ()),
+	int pm = 0;
+	for (int c = 1; c <= m_nc; c++)
+	  {
+	    pm += bridge_tp_process_mop_nodes (&m_oid[c]);
+	  }
+	if (differ ("pm (process nodes with a MOP)", std::to_string (pm),
 		    std::to_string ((int) std::count (model.at ("pm").begin (), model.at ("pm").end (), '{')),
 		    why))
 	  {

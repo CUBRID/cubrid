@@ -2079,14 +2079,15 @@ bridge_tp_session_nodes (client_session_context * ctx, MOP class_mop)
   return n;
 }
 
-/* the nodes of the process lists that hold a MOP */
+/* the nodes of the process lists that hold a MOP of this class (by the OID the domain copied: the MOP may be
+ * freed) */
 int
-bridge_tp_process_mop_nodes (void)
+bridge_tp_process_mop_nodes (const OID * class_oid)
 {
   int n = 0;
   for (TP_DOMAIN * d = tp_Domains[DB_TYPE_OBJECT]; d != NULL; d = d->next_list)
     {
-      n += d->class_mop != NULL ? 1 : 0;
+      n += d->class_mop != NULL && OID_EQ (&d->class_oid, class_oid) ? 1 : 0;
     }
   return n;
 }
