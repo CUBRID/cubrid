@@ -71,10 +71,11 @@ static LOG_LSA flashback_Range_start_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Range_end_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Issued_start_lsa = LSA_INITIALIZER;
 static LOG_LSA flashback_Issued_end_lsa = LSA_INITIALIZER;
-/* what the partial rollbacks of the transaction GET_LOGINFO read last undid, found by its first request; later
+/* what the partial rollbacks of each transaction GET_LOGINFO read undid, found by its first request; later
  * requests start in the middle of the transaction and may not see the LOG_SUPPLEMENT_ROLLBACK_TO records */
-static TRANID flashback_Undone_trid = NULL_TRANID;
-static cdc_rollback_ranges flashback_Undone;
+// *INDENT-OFF*
+static std::unordered_map<TRANID, cdc_rollback_ranges> flashback_Undone;
+// *INDENT-ON*
 
 /* Buffer size for a "%d-%m-%Y:%H:%M:%S" time string. A four-digit year needs
  * 20 bytes including the NUL; sized larger here so a year of more than four
@@ -95,7 +96,6 @@ flashback_clear_session_locked (void)
   LSA_SET_NULL (&flashback_Range_end_lsa);
   LSA_SET_NULL (&flashback_Issued_start_lsa);
   LSA_SET_NULL (&flashback_Issued_end_lsa);
-  flashback_Undone_trid = NULL_TRANID;
   flashback_Undone.clear ();
 }
 
@@ -1002,10 +1002,16 @@ flashback_get_undone (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * conte
   bool found = false;
 
   log_extract_owner_lock (&flashback_Owner);
-  if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p) && flashback_Undone_trid == context->trid)
+  if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p))
     {
-      context->undone = flashback_Undone;
-      found = true;
+      // *INDENT-OFF*
+      auto it = flashback_Undone.find (context->trid);
+      // *INDENT-ON*
+      if (it != flashback_Undone.end ())
+	{
+	  context->undone = it->second;
+	  found = true;
+	}
     }
   log_extract_owner_unlock (&flashback_Owner);
 
@@ -1021,8 +1027,7 @@ flashback_set_undone (THREAD_ENTRY * thread_p, const FLASHBACK_LOGINFO_CONTEXT *
   log_extract_owner_lock (&flashback_Owner);
   if (log_extract_owner_is_owner_locked (&flashback_Owner, thread_p))
     {
-      flashback_Undone_trid = context->trid;
-      flashback_Undone = context->undone;
+      flashback_Undone[context->trid] = context->undone;
     }
   log_extract_owner_unlock (&flashback_Owner);
 }
