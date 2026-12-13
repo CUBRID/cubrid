@@ -28,6 +28,8 @@
 #include <stdint.h>
 #include <time.h>
 
+#define CUBRID_LOG_UNSUPPORTED_PARTIAL_ROLLBACK  (-36)
+#define CUBRID_LOG_INVALID_PARTIAL_ROLLBACK     (-35)
 #define CUBRID_LOG_UNAVAILABLE_CDC_SERVER        (-34)
 #define CUBRID_LOG_FAILED_LOGIN                 (-33)
 #define CUBRID_LOG_INVALID_PASSWORD             (-32)
@@ -68,6 +70,11 @@
 
 #define CUBRID_LOG_MAX_DBNAME_LEN  64
 
+/* dcl_type of DCL */
+#define CUBRID_LOG_DCL_COMMIT       0
+#define CUBRID_LOG_DCL_ABORT        1
+#define CUBRID_LOG_DCL_ROLLBACK_TO  2	/* only with cubrid_log_set_partial_rollback (1) */
+
 typedef struct ddl DDL;
 struct ddl
 {
@@ -98,7 +105,11 @@ typedef struct dcl DCL;
 struct dcl
 {
   int dcl_type;
-  time_t timestamp;
+  time_t timestamp;		/* 0 for CUBRID_LOG_DCL_ROLLBACK_TO */
+  /* CUBRID_LOG_DCL_ROLLBACK_TO: the transaction undid the items it made after this lsa (rollback_start_lsa < item lsa
+   * < the lsa of this item): drop them. Compare as integers, like CUBRID_LOG_ITEM.lsa; 0 is the start of the
+   * transaction. */
+  uint64_t rollback_start_lsa;
 };
 
 typedef struct timer TIMER;
@@ -124,6 +135,8 @@ struct cubrid_log_item
   int data_item_type;
   CUBRID_DATA_ITEM data_item;
   CUBRID_LOG_ITEM *next;
+  uint64_t lsa;			/* where the item was logged, in log order as an integer (not the lsa of cubrid_log_extract);
+				 * 0 unless cubrid_log_set_partial_rollback (1) */
 };
 
 #ifdef __cplusplus
@@ -138,6 +151,7 @@ extern "C"
   extern int cubrid_log_set_all_in_cond (int retrieve_all);
   extern int cubrid_log_set_extraction_table (uint64_t * classoid_arr, int arr_size);
   extern int cubrid_log_set_extraction_user (char **user_arr, int arr_size);
+  extern int cubrid_log_set_partial_rollback (int notify);
 
 /* API for the preparation step */
   extern int cubrid_log_connect_server (char *host, int port, char *dbname, char *id, char *password);

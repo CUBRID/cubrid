@@ -328,7 +328,7 @@ extern int cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, c
 extern bool cdc_get_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *password, int password_size,
 			       bool * is_dba_group);
 extern int cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **user, int num_user,
-				  uint64_t * classoids, int num_class);
+				  uint64_t * classoids, int num_class, int session_flags);
 extern int cdc_get_logitem_info (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, int *total_length, int *num_log_info);
 extern int cdc_initialize ();
 extern int cdc_finalize ();

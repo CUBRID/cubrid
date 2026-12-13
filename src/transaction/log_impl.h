@@ -878,6 +878,8 @@ typedef struct cdc_loginfo_entry
   /* Oldest log a resume from next_lsa reads: next_lsa, or the first pending log (dml_pending_lsa) of a transaction
    * whose next DML is logged after next_lsa. */
   LOG_LSA keep_lsa;
+  LOG_LSA item_lsa;		/* the log record the entry was made from */
+  bool is_rollback_to;		/* the entry tells a partial rollback, which only a client that asked for it gets */
   int length;
   char *log_info;
 } CDC_LOGINFO_ENTRY;
@@ -942,6 +944,7 @@ typedef struct cdc_consumer
   LOG_LSA start_lsa;		/* first LSA of log info that should be sent */
   LOG_LSA next_lsa;		/* next LSA to be sent to client */
 
+  int session_flags;		/* NET_CDC_SESSION_* the client asked for and was granted */
 } CDC_CONSUMER;
 
 typedef struct cdc_global
@@ -994,7 +997,8 @@ typedef enum cdc_dataitem_type
 typedef enum cdc_dcl_type
 {
   CDC_COMMIT = 0,
-  CDC_ABORT
+  CDC_ABORT,
+  CDC_ROLLBACK_TO		/* CUBRID_LOG_DCL_ROLLBACK_TO */
 } CDC_DCL_TYPE;
 
 typedef enum cdc_dml_type

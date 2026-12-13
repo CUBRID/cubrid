@@ -392,6 +392,8 @@ static int cdc_find_primary_key (THREAD_ENTRY * thread_p, OID classoid, int repr
 static int cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry);
 static int cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry);
 static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY * timer_entry);
+static int cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_start_lsa,
+					 CDC_LOGINFO_ENTRY * dcl_entry);
 static int cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA lsa, int trid, char **user);
 static int cdc_compare_undoredo_dbvalue (const db_value * new_value, const db_value * old_value);
 static int cdc_put_value_to_loginfo (db_value * new_value, char **ptr);
@@ -11962,6 +11964,29 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
 	    break;
 
+	  case LOG_SUPPLEMENT_ROLLBACK_TO:
+	    {
+	      LOG_LSA rollback_start_lsa;
+
+	      /* made for every session: the consumer drops it for a client that did not ask for it */
+	      if (supplement_length != sizeof (LOG_LSA))
+		{
+		  assert (false);
+		  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, cur_log_rec_lsa.pageid);
+		  error = ER_LOG_PAGE_CORRUPTED;
+		  goto error;
+		}
+	      memcpy (&rollback_start_lsa, supplement_data, sizeof (LOG_LSA));
+	      error = cdc_make_rollback_to_loginfo (trid, tran_user, &rollback_start_lsa, log_info_entry);
+	      if (error != ER_CDC_LOGINFO_ENTRY_GENERATED)
+		{
+		  goto error;
+		}
+
+	      log_info_entry->is_rollback_to = true;
+	      break;
+	    }
+
 	  default:
 	    break;
 	  }
@@ -12101,6 +12126,7 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
       log_info_entry.length = 0;
       LSA_SET_NULL (&log_info_entry.next_lsa);
+      log_info_entry.is_rollback_to = false;
       log_info_entry.log_info = NULL;
 
       /* Re-sync to the requested extraction LSA.  When a new extraction LSA is
@@ -12203,6 +12229,8 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
 	  tmp->length = log_info_entry.length;
 	  tmp->log_info = log_info_entry.log_info;
+	  tmp->is_rollback_to = log_info_entry.is_rollback_to;
+	  LSA_COPY (&tmp->item_lsa, &cur_log_rec_lsa);
 	  LSA_COPY (&tmp->next_lsa, &process_lsa);
 	  LSA_COPY (&tmp->keep_lsa, &process_lsa);
           /* *INDENT-OFF* */
@@ -15294,6 +15322,65 @@ error:
 }
 
 /*
+ * cdc_make_rollback_to_loginfo - make the dcl log info that tells a partial rollback of the transaction
+ *
+ * return: ER_CDC_LOGINFO_ENTRY_GENERATED or error code
+ *
+ *   rollback_start_lsa (in): the partial rollback undid what the transaction logged after this lsa
+ *
+ * NOTE: | dcl header (CDC_ROLLBACK_TO, no time is logged for it: 0) | rollback_start_lsa |. The receiver drops the
+ *       items of the transaction whose lsa is between rollback_start_lsa and the lsa of this item.
+ */
+static int
+cdc_make_rollback_to_loginfo (int trid, char *user, const LOG_LSA * rollback_start_lsa, CDC_LOGINFO_ENTRY * dcl_entry)
+{
+  char *ptr, *start_ptr;
+  int length;
+  char *loginfo_buf = NULL;
+  INT64 start_lsa_value;
+
+  length = OR_INT_SIZE + OR_INT_SIZE + or_packed_string_length (user, NULL) + OR_INT_SIZE + OR_INT_SIZE
+    + OR_BIGINT_SIZE + OR_BIGINT_SIZE;
+
+  loginfo_buf = (char *) malloc (length + MAX_ALIGNMENT * 3);
+  if (loginfo_buf == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length + MAX_ALIGNMENT * 3);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  static_assert (sizeof (start_lsa_value) == sizeof (LOG_LSA), "an lsa goes to the client as a 64-bit value");
+  memcpy (&start_lsa_value, rollback_start_lsa, sizeof (LOG_LSA));
+
+  ptr = start_ptr = PTR_ALIGN (loginfo_buf, MAX_ALIGNMENT);
+  ptr = or_pack_int (ptr, 0);
+  ptr = or_pack_int (ptr, trid);
+  ptr = or_pack_string (ptr, user);
+  ptr = or_pack_int (ptr, CDC_DCL);
+  ptr = or_pack_int (ptr, CDC_ROLLBACK_TO);
+  ptr = or_pack_int64 (ptr, 0);
+  ptr = or_pack_int64 (ptr, start_lsa_value);
+  dcl_entry->length = ptr - start_ptr;
+  or_pack_int (start_ptr, dcl_entry->length);
+
+  dcl_entry->log_info = (char *) malloc (dcl_entry->length);
+  if (dcl_entry->log_info == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, dcl_entry->length);
+      free_and_init (loginfo_buf);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  memcpy (dcl_entry->log_info, start_ptr, dcl_entry->length);
+  free_and_init (loginfo_buf);
+
+  cdc_log ("cdc_make_rollback_to_loginfo : trid:%d, rollback start lsa:(%lld | %d)", trid,
+	   LSA_AS_ARGS (rollback_start_lsa));
+
+  return ER_CDC_LOGINFO_ENTRY_GENERATED;
+}
+
+/*
  * cdc_find_user - find a user name who performed the specified transaction(trid).
  *
  * return: NO_ERROR if user name is found
@@ -17964,9 +18051,20 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
       if (LSA_GE (&consume->next_lsa, start_lsa))
 	{
-	  if ((int) (total_length + consume->length + MAX_ALIGNMENT) > cdc_Gl.consumer.log_info_size)
+	  bool with_item_lsa = (cdc_Gl.consumer.session_flags & NET_CDC_SESSION_PARTIAL_ROLLBACK) != 0;
+	  /* an item lsa follows the item at the next aligned position */
+	  int item_lsa_length = with_item_lsa ? (MAX_ALIGNMENT + OR_BIGINT_SIZE) : 0;
+
+	  if (consume->is_rollback_to && !with_item_lsa)
 	    {
-	      temp_log_infos = (char *) realloc (log_infos, total_length + consume->length + MAX_ALIGNMENT);
+	      /* an older client does not know the item: pass over it as if it were never made */
+	      goto consumed;
+	    }
+
+	  if ((int) (total_length + consume->length + MAX_ALIGNMENT + item_lsa_length) > cdc_Gl.consumer.log_info_size)
+	    {
+	      temp_log_infos =
+		(char *) realloc (log_infos, total_length + consume->length + MAX_ALIGNMENT + item_lsa_length);
 	      if (temp_log_infos == NULL)
 		{
 		  goto end;
@@ -17983,7 +18081,19 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	    (PTR_ALIGN (log_infos + total_length, MAX_ALIGNMENT) + consume->length) - PTR_ALIGN (log_infos,
 												 MAX_ALIGNMENT);
 
+	  if (with_item_lsa)
+	    {
+	      INT64 item_lsa_value;
+	      char *item_end;
+
+	      memcpy (&item_lsa_value, &consume->item_lsa, sizeof (LOG_LSA));
+	      item_end = or_pack_int64 (PTR_ALIGN (log_infos, MAX_ALIGNMENT) + total_length, item_lsa_value);
+	      total_length = item_end - PTR_ALIGN (log_infos, MAX_ALIGNMENT);
+	    }
+
 	  num_log_info++;
+
+	consumed:
 
 	  LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &consume->next_lsa);
 	  LSA_COPY (start_lsa, &consume->next_lsa);
@@ -18254,7 +18364,7 @@ cdc_finalize ()
 
 int
 cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **user, int num_user,
-		       uint64_t * classoids, int num_class)
+		       uint64_t * classoids, int num_class, int session_flags)
 {
   /* if CDC client exits abnomaly, extraction user and classoids are not freed. 
    * So, reconnection requires these variables to be reset */
@@ -18262,6 +18372,7 @@ cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **us
 
   cdc_Gl.consumer.extraction_timeout = timeout;
   cdc_Gl.consumer.max_log_item = max_log_item;
+  cdc_Gl.consumer.session_flags = session_flags;
   cdc_Gl.producer.all_in_cond = all_in_cond;
 
   cdc_Gl.producer.extraction_user = user;

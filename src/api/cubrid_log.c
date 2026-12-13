@@ -111,6 +111,7 @@ int g_connection_timeout = 300;	/* min/max: -1/360 (sec) */
 int g_extraction_timeout = 300;	/* min/max: -1/360 (sec) */
 int g_max_log_item = 512;	/* min/max: 1/1024 */
 bool g_all_in_cond = false;
+bool g_partial_rollback = false;
 
 uint64_t *g_extraction_table;
 int g_extraction_table_count = 0;
@@ -520,6 +521,32 @@ cubrid_log_set_all_in_cond (int retrieve_all)
 }
 
 /*
+ * cubrid_log_set_partial_rollback () - ask for the lsa of each item and the partial rollbacks of the transactions
+ *   return:
+ *   notify(in): 1 to ask, 0 not to
+ *
+ * NOTE: A server that can not tell them refuses the connection (CUBRID_LOG_UNSUPPORTED_PARTIAL_ROLLBACK), since
+ *       without them the items a statement error or a ROLLBACK TO SAVEPOINT undid look committed.
+ */
+int
+cubrid_log_set_partial_rollback (int notify)
+{
+  if (g_stage != CUBRID_LOG_STAGE_CONFIGURATION)
+    {
+      return CUBRID_LOG_INVALID_FUNC_CALL_STAGE;
+    }
+
+  if (notify < 0 || notify > 1)
+    {
+      return CUBRID_LOG_INVALID_PARTIAL_ROLLBACK;
+    }
+
+  g_partial_rollback = notify;
+
+  return CUBRID_LOG_SUCCESS;
+}
+
+/*
  * cubrid_log_set_extraction_table () -
  *   return:
  *   classoid_arr(in):
@@ -753,11 +780,12 @@ cubrid_log_send_configurations (void)
   unsigned short rid = 0;
 
   char *a_request;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *request, *ptr;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   int request_size, i;
   int reply_size = OR_ALIGNED_BUF_SIZE (a_reply), reply_code;
+  int session_flags = 0, granted_flags = 0;
 
   char *recv_data = NULL;
   int recv_data_size;
@@ -774,6 +802,12 @@ cubrid_log_send_configurations (void)
     }
 
   request_size += (OR_BIGINT_SIZE * g_extraction_table_count);
+  request_size += OR_INT_SIZE;	/* session flags */
+
+  if (g_partial_rollback)
+    {
+      session_flags |= NET_CDC_SESSION_PARTIAL_ROLLBACK;
+    }
 
   a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
   if (a_request == NULL)
@@ -802,6 +836,12 @@ cubrid_log_send_configurations (void)
       ptr = or_pack_int64 (ptr, (INT64) g_extraction_table[i]);
     }
 
+  /* only a client that asks for a session flag sends the field: the reply of the server differs with it */
+  if (session_flags != 0)
+    {
+      ptr = or_pack_int (ptr, session_flags);
+    }
+
   request_size = (int) (ptr - request);
 
   if (__gv_cvar.css_send_request_with_data_buffer_with_padding
@@ -820,13 +860,18 @@ cubrid_log_send_configurations (void)
 				 g_connection_timeout);
     }
 
-  if (recv_data == NULL || recv_data_size != sizeof (int))
+  /* the error code, and the flags granted if the server knows the session flags we sent */
+  if (recv_data == NULL || !(recv_data_size == OR_INT_SIZE || (session_flags != 0 && recv_data_size == OR_INT_SIZE * 2)))
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT, "recv_data is %s, receive data size : %d (should be %d)\n",
 				 recv_data ? "not null" : "null", recv_data_size, sizeof (int));
     }
 
-  or_unpack_int (recv_data, &reply_code);
+  ptr = or_unpack_int (recv_data, &reply_code);
+  if (recv_data_size == OR_INT_SIZE * 2)
+    {
+      or_unpack_int (ptr, &granted_flags);
+    }
 
   if (reply_code == ER_CDC_NOT_AVAILABLE)
     {
@@ -837,6 +882,13 @@ cubrid_log_send_configurations (void)
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
 				 "Failed to connect to the server. reply code from server is %d\n", reply_code);
+    }
+
+  if ((granted_flags & session_flags) != session_flags)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_UNSUPPORTED_PARTIAL_ROLLBACK,
+				 "The server can not tell the partial rollbacks (session flags asked %d, granted %d)\n",
+				 session_flags, granted_flags);
     }
 
   free_and_init (a_request);
@@ -1997,6 +2049,27 @@ cubrid_log_error:
   return err_code;
 }
 
+/*
+ * cubrid_log_lsa_order () - turn an lsa from the server into a value whose integer order is the log order
+ *
+ * NOTE: LOG_LSA keeps the page id in the low 48 bits and the offset in the high 16, so its raw 64 bits do not
+ *       compare in log order. The null lsa (a partial rollback back to the start of the transaction) is 0.
+ */
+static uint64_t
+cubrid_log_lsa_order (INT64 raw)
+{
+  LOG_LSA lsa;
+
+  static_assert (sizeof (lsa) == sizeof (raw), "an lsa comes from the server as a 64-bit value");
+  memcpy (&lsa, &raw, sizeof (lsa));
+  if (LSA_ISNULL (&lsa))
+    {
+      return 0;
+    }
+
+  return ((uint64_t) lsa.pageid << 16) | (uint16_t) lsa.offset;
+}
+
 inline static int
 cubrid_log_make_dcl (char **data_info, DCL * dcl)
 {
@@ -2006,6 +2079,15 @@ cubrid_log_make_dcl (char **data_info, DCL * dcl)
 
   ptr = or_unpack_int (ptr, &dcl->dcl_type);
   ptr = or_unpack_int64 (ptr, &dcl->timestamp);
+
+  dcl->rollback_start_lsa = 0;
+  if (dcl->dcl_type == CUBRID_LOG_DCL_ROLLBACK_TO)
+    {
+      INT64 start_lsa;
+
+      ptr = or_unpack_int64 (ptr, &start_lsa);
+      dcl->rollback_start_lsa = cubrid_log_lsa_order (start_lsa);
+    }
 
   *data_info = ptr;
 
@@ -2102,6 +2184,16 @@ cubrid_log_make_log_item (char **log_info, CUBRID_LOG_ITEM * log_item)
       CUBRID_LOG_SUCCESS)
     {
       CUBRID_LOG_ERROR_HANDLING (rc, NULL);
+    }
+
+  log_item->lsa = 0;
+  if (g_partial_rollback)
+    {
+      INT64 item_lsa;
+
+      /* the server puts it after the item for a session that asked for the partial rollbacks */
+      ptr = or_unpack_int64 (ptr, &item_lsa);
+      log_item->lsa = cubrid_log_lsa_order (item_lsa);
     }
 
   *log_info = ptr;
@@ -2443,6 +2535,7 @@ cubrid_log_reset_globals (void)
   g_extraction_timeout = 300;
   g_max_log_item = 512;
   g_all_in_cond = false;
+  g_partial_rollback = false;
 
   if (g_extraction_table != NULL)
     {
