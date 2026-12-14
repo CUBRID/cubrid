@@ -1,0 +1,13 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -781,7 +781,8 @@
+        * clients need to take the released connection first. */
+       for (i = 1; i < css_Conn_rules_size; i++)
+ 	{
+-	  if (css_Conn_rules[i].rule == CR_NORMAL_FIRST && css_Conn_rules[i].num_curr_conn > 0)
++	  if (css_Conn_rules[i].rule == CR_NORMAL_FIRST && css_Conn_rules[i].num_curr_conn > 0
++	      && i != CSS_CR_DBA_RESERVE_IDX)	/* mutant no_migrate */
+ 	    {
+ 	      css_Conn_rules[i].num_curr_conn--;
+ 

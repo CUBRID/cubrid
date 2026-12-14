@@ -65,17 +65,23 @@ static bool css_Is_conn_rules_initialized = false;
 static int css_get_normal_client_max_conn (void);
 static int css_get_admin_client_max_conn (void);
 static int css_get_ha_client_max_conn (void);
+static int css_get_dba_reserve_max_conn (void);
 
 static bool css_is_normal_client (BOOT_CLIENT_TYPE client_type);
 static bool css_is_admin_client (BOOT_CLIENT_TYPE client_type);
 static bool css_is_ha_client (BOOT_CLIENT_TYPE client_type);
+static bool css_is_no_client (BOOT_CLIENT_TYPE client_type);
 
 static int css_get_required_conn_num_for_ha (void);
 
 CSS_CONN_RULE_INFO css_Conn_rules[] = {
   {css_is_normal_client, css_get_normal_client_max_conn, CR_NORMAL_ONLY, 0, 0},
   {css_is_admin_client, css_get_admin_client_max_conn, CR_NORMAL_FIRST, 0, 0},
-  {css_is_ha_client, css_get_ha_client_max_conn, CR_RESERVED_FIRST, 0, 0}
+  {css_is_ha_client, css_get_ha_client_max_conn, CR_RESERVED_FIRST, 0, 0},
+  /* CSS_CR_DBA_RESERVE_IDX: no client type is admitted by it; a fold session of a normal client type that
+   * finds the normal seats full enters it (css_increment_num_conn_fold), and like an admin client in its
+   * reserve it moves to a normal seat given back */
+  {css_is_no_client, css_get_dba_reserve_max_conn, CR_NORMAL_FIRST, 0, 0}
 };
 
 const int css_Conn_rules_size = DIM (css_Conn_rules);
@@ -108,6 +114,26 @@ static int
 css_get_ha_client_max_conn (void)
 {
   return css_get_required_conn_num_for_ha ();
+}
+
+/*
+ * css_get_dba_reserve_max_conn() -
+ *   return: the seats kept for a member of the DBA group when the normal seats are full
+ */
+static int
+css_get_dba_reserve_max_conn (void)
+{
+  return prm_get_integer_value (PRM_ID_RESERVED_DBA_CLIENTS);
+}
+
+/*
+ * css_is_no_client() -
+ *   return: false: the rule admits no client type by itself
+ */
+static bool
+css_is_no_client (BOOT_CLIENT_TYPE client_type)
+{
+  return false;
 }
 
 /*

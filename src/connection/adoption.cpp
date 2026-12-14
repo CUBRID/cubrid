@@ -1393,10 +1393,11 @@ namespace cubconn
       /* the session is the client type a CAS of this broker was (ux_database_connect); it takes that type's
        * seat, and css_free_conn of the session's thread gives it back by conn->client_type */
       const int client_type = synthesize_client_type (body.access_mode, body.replica_only);
-      bool exceeded = css_increment_num_conn ((BOOT_CLIENT_TYPE) client_type) != NO_ERROR;
+      CSS_FOLD_SEAT seat;
+      bool exceeded = css_increment_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, &seat) != NO_ERROR;
       if (!exceeded && UNIT_TEST_CHOICE ("adopt.clients_exceeded", &ch, false))
 	{
-	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
 	  exceeded = true;
 	}
       if (exceeded)
@@ -1420,6 +1421,7 @@ namespace cubconn
       std::memcpy (params.db_info, body.db_info, sizeof (params.db_info));
       params.keep_con_auto = body.keep_con_auto != 0;
       params.client_type = client_type;
+      params.seat = seat;
       params.config = body.config;
       params.broker_name = ch.broker_name;
       params.server_name = m.db_name;
@@ -1436,7 +1438,7 @@ namespace cubconn
 	}
       catch (const std::exception &)
 	{
-	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
 	  reject.reason = (std::int32_t) reject_reason::NO_RESOURCES;
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  close (client_fd);
@@ -1490,7 +1492,7 @@ namespace cubconn
       if (refused)
 	{
 	  session_start_release (start, NULL);
-	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
 	  reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  close (client_fd);
@@ -1516,7 +1518,7 @@ namespace cubconn
 	  return;
 	}
       registry_begin_session_cleanup (token);
-      css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+      css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
       registry_session_finished (token);
       session_start_release (start, NULL);	/* after the sign-off: the thread's id is free once it ends */
       close (client_fd);
@@ -1617,7 +1619,8 @@ namespace cubconn
 	  return false;
 	}
 
-      if (css_increment_num_conn ((BOOT_CLIENT_TYPE) client_type) != NO_ERROR)
+      CSS_FOLD_SEAT seat;
+      if (css_increment_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, &seat) != NO_ERROR)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
 	  reject.reason = (std::int32_t) reject_reason::CLIENTS_EXCEEDED;
@@ -1633,7 +1636,7 @@ namespace cubconn
 	}
       catch (const std::exception &)
 	{
-	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
 	  reject.reason = (std::int32_t) reject_reason::NO_RESOURCES;
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  return false;
@@ -1657,6 +1660,7 @@ namespace cubconn
       params.remote = ch.remote;
       params.peer_near = peer_near;
       params.client_type = client_type;
+      params.seat = seat;
       params.config = default_direct_config ();
       params.broker_info[BROKER_INFO_DBMS_TYPE] = CAS_DBMS_CUBRID;
       params.broker_info[BROKER_INFO_KEEP_CONNECTION] = CAS_KEEP_CONNECTION_ON;
@@ -1714,7 +1718,7 @@ namespace cubconn
       if (refused)
 	{
 	  session_start_release (start, NULL);
-	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
 	  reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  return false;

@@ -303,6 +303,7 @@ css_initialize_conn (CSS_CONN_ENTRY * conn, SOCKET fd)
   conn->client_type = DB_CLIENT_TYPE_UNKNOWN;
   conn->fold_peer_near = false;
   conn->fold_remote = false;
+  conn->fold_seat = CSS_FOLD_SEAT_RULE;
 #endif
 
   err = css_initialize_list (&conn->request_queue, 0);
@@ -878,6 +879,125 @@ css_decrement_num_conn (BOOT_CLIENT_TYPE client_type)
   return;
 }
 
+/* Sessions admitted into the DBA reserve, those of them that a normal seat given back has moved over included:
+ * css_Conn_rules[CSS_CR_DBA_RESERVE_IDX].num_curr_conn counts those still in it.  Seats are pools, as for the
+ * admin rule, so a session admitted into the reserve does not know whether it was moved; the difference does.
+ * Guarded by css_Conn_rule_lock. */
+static int css_Dba_reserve_admitted = 0;
+
+/*
+ * css_increment_num_conn_fold() - take the seat of a fold session
+ *   return: NO_ERROR or ER_CSS_CLIENTS_EXCEEDED
+ *   client_type(in): the session's client type
+ *   seat(out): the seat taken
+ *
+ * A normal client type that finds the normal seats full enters the DBA reserve before its user is known; its
+ * login settles it (css_settle_fold_seat).
+ */
+int
+css_increment_num_conn_fold (BOOT_CLIENT_TYPE client_type, CSS_FOLD_SEAT * seat)
+{
+  CSS_CONN_RULE_INFO *reserve = &css_Conn_rules[CSS_CR_DBA_RESERVE_IDX];
+  int i;
+  int error = NO_ERROR;
+
+  *seat = CSS_FOLD_SEAT_RULE;
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  for (i = 0; i < css_Conn_rules_size; i++)
+    {
+      if (css_Conn_rules[i].check_client_type_fn (client_type))
+	{
+	  error = css_increment_num_conn_internal (&css_Conn_rules[i]);
+	  if (error != NO_ERROR && i == CSS_CR_NORMAL_ONLY_IDX && reserve->num_curr_conn < reserve->max_num_conn)
+	    {
+	      reserve->num_curr_conn++;
+	      css_Dba_reserve_admitted++;
+	      *seat = CSS_FOLD_SEAT_DBA_RESERVE;
+	      error = NO_ERROR;
+	    }
+	  break;
+	}
+    }
+  pthread_mutex_unlock (&css_Conn_rule_lock);
+
+  return error;
+}
+
+/*
+ * css_decrement_num_conn_fold() - give back the seat of a fold session
+ *   return:
+ *   client_type(in): the session's client type
+ *   seat(in): the seat css_increment_num_conn_fold took, as its login left it
+ */
+void
+css_decrement_num_conn_fold (BOOT_CLIENT_TYPE client_type, CSS_FOLD_SEAT seat)
+{
+  CSS_CONN_RULE_INFO *reserve = &css_Conn_rules[CSS_CR_DBA_RESERVE_IDX];
+
+  if (seat == CSS_FOLD_SEAT_RULE)
+    {
+      css_decrement_num_conn (client_type);
+      return;
+    }
+  if (seat == CSS_FOLD_SEAT_NONE)
+    {
+      return;
+    }
+
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  assert (css_Dba_reserve_admitted > 0 && reserve->num_curr_conn <= css_Dba_reserve_admitted);
+  css_Dba_reserve_admitted--;
+  if (css_Dba_reserve_admitted >= reserve->num_curr_conn)
+    {
+      /* a session of the reserve had been moved to a normal seat: that seat is given back */
+      css_decrement_num_conn_internal (&css_Conn_rules[CSS_CR_NORMAL_ONLY_IDX]);
+    }
+  else
+    {
+      reserve->num_curr_conn--;
+    }
+  pthread_mutex_unlock (&css_Conn_rule_lock);
+}
+
+/*
+ * css_settle_fold_seat() - settle a fold session's seat once its login knows the user
+ *   return: NO_ERROR, or ER_CSS_CLIENTS_EXCEEDED when the session must be refused
+ *   seat(in/out): the session's seat
+ *   is_dba(in): the user is a member of the DBA group
+ *
+ * A member of the DBA group keeps its reserve seat. Any other user moves to a normal seat given back since its
+ * admission, or gives the reserve seat back and is refused.
+ */
+int
+css_settle_fold_seat (CSS_FOLD_SEAT * seat, bool is_dba)
+{
+  CSS_CONN_RULE_INFO *reserve = &css_Conn_rules[CSS_CR_DBA_RESERVE_IDX];
+  int error = NO_ERROR;
+
+  if (*seat != CSS_FOLD_SEAT_DBA_RESERVE || is_dba)
+    {
+      return NO_ERROR;
+    }
+
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  assert (css_Dba_reserve_admitted > 0 && reserve->num_curr_conn <= css_Dba_reserve_admitted);
+  css_Dba_reserve_admitted--;
+  if (css_Dba_reserve_admitted >= reserve->num_curr_conn)
+    {
+      /* a session of the reserve had been moved to a normal seat: this one takes it */
+      *seat = CSS_FOLD_SEAT_RULE;
+    }
+  else
+    {
+      reserve->num_curr_conn--;
+      *seat = CSS_FOLD_SEAT_NONE;
+      error = ER_CSS_CLIENTS_EXCEEDED;
+    }
+  pthread_mutex_unlock (&css_Conn_rule_lock);
+
+  return error;
+}
+
 /*
  * css_free_conn() - destroy all connection related structures, and free conn
  *                   entry, delete from css_Active_conn_anchor list
@@ -929,7 +1049,7 @@ css_free_conn (CSS_CONN_ENTRY * conn)
 
   css_shutdown_conn (conn);
   css_dealloc_conn (conn);
-  css_decrement_num_conn (conn->client_type);
+  css_decrement_num_conn_fold (conn->client_type, conn->fold_seat);
 
   END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
 }
@@ -1426,6 +1546,36 @@ void
 bridge_css_wake_session_of_tran (int tran_index, int client_id)
 {
   css_wake_session_of_tran (tran_index, client_id);
+}
+
+/* the seat rules with the given sizes and no seat taken (HA off: no HA seat) */
+void
+bridge_css_seats_reset (int max_clients, int reserved_dba_clients)
+{
+  int i;
+
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  css_init_conn_rules ();
+  for (i = 0; i < css_Conn_rules_size; i++)
+    {
+      css_Conn_rules[i].num_curr_conn = 0;
+    }
+  css_Conn_rules[CSS_CR_NORMAL_ONLY_IDX].max_num_conn = max_clients;
+  css_Conn_rules[CSS_CR_DBA_RESERVE_IDX].max_num_conn = reserved_dba_clients;
+  css_Dba_reserve_admitted = 0;
+  pthread_mutex_unlock (&css_Conn_rule_lock);
+}
+
+/* the normal seats taken, the admin rule's reserve, the DBA reserve, the sessions admitted into the DBA reserve */
+void
+bridge_css_seats (int *normal, int *admin, int *reserve, int *admitted)
+{
+  pthread_mutex_lock (&css_Conn_rule_lock);
+  *normal = css_Conn_rules[CSS_CR_NORMAL_ONLY_IDX].num_curr_conn;
+  *admin = css_Conn_rules[1].num_curr_conn;
+  *reserve = css_Conn_rules[CSS_CR_DBA_RESERVE_IDX].num_curr_conn;
+  *admitted = css_Dba_reserve_admitted;
+  pthread_mutex_unlock (&css_Conn_rule_lock);
 }
 #endif /* CUBRID_UNIT_TEST_ENABLED */
 

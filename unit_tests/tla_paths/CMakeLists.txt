@@ -613,6 +613,10 @@ foreach(remote_test IN LISTS remote_tests)
     set_tests_properties(${remote_test} PROPERTIES FIXTURES_REQUIRED "REMOTE_PATHS_DB;REMOTE_PATHS_DB_BASE"
       RESOURCE_LOCK REMOTE_PATHS_DB_BOOT)
   endif()
+  # RemoteChannel's seats are max_clients alone: no DBA reserve (CBRD-27430-reserve models that one)
+  if(remote_test MATCHES "^tla_RemoteChannel")
+    set_property(TEST ${remote_test} APPEND PROPERTY ENVIRONMENT "CUBRID_RESERVED_DBA_CLIENTS=0")
+  endif()
 endforeach()
 
 # CBRD-27430-status (docs/tla/CBRD-27430-status in the tooling repository), StatusRows: the row a session publishes,
@@ -966,3 +970,13 @@ foreach(logwrstop_test IN LISTS logwrstop_tests)
     set_tests_properties(${logwrstop_test} PROPERTIES FIXTURES_REQUIRED LOGWR_STOP_PATHS_DB RESOURCE_LOCK LOGWR_STOP_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# CBRD-27430-reserve, DbaReserve (docs/tla/CBRD-27430-reserve in the tooling repository): the seats of a fold server
+# and the DBA reserve among them (#671). Every action is one css_Conn_rule_lock section: the test's thread takes them
+# in the path's order, no database, no server boot.
+add_executable(test_dba_reserve_paths test_dba_reserve_paths.cpp)
+target_link_libraries(test_dba_reserve_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_dba_reserve_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_dba_reserve_paths PRIVATE ${TEST_INCLUDES})
+
+tla_path_items(test_dba_reserve_paths CBRD-27430-reserve)

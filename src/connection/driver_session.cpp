@@ -582,7 +582,7 @@ namespace cubconn
       if (entry_p == NULL)
 	{
 	  registry_begin_session_cleanup (params.token);
-	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) params.client_type);	/* the adoption channel's increment */
+	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) params.client_type, params.seat);	/* the adoption's */
 	  registry_session_finished (params.token);
 	  close (params.client_fd);
 	  return;
@@ -607,9 +607,10 @@ namespace cubconn
 	  send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, CAS_ERROR_INDICATOR, CAS_ER_FREE_SERVER, NULL);
 	  goto retire;
 	}
-      /* pairs with the adoption channel's css_increment_num_conn: css_free_conn
-       * decrements by conn->client_type on every exit path */
+      /* pairs with the adoption channel's css_increment_num_conn_fold: css_free_conn
+       * gives the seat back by conn->fold_seat on every exit path */
       conn->client_type = (BOOT_CLIENT_TYPE) params.client_type;
+      conn->fold_seat = params.seat;
       conn->fold_peer_near = params.direct && params.peer_near;
       conn->fold_remote = params.remote;
       css_insert_into_active_conn_list (conn);
@@ -894,6 +895,23 @@ namespace cubconn
 	  goto retire;
 	}
       registered = true;
+
+      /* a session admitted into the DBA reserve stays there only for a member of the DBA group */
+      if (conn->fold_seat == CSS_FOLD_SEAT_DBA_RESERVE
+	  && css_settle_fold_seat (&conn->fold_seat, au_is_dba_group_member (Au_user)) != NO_ERROR)
+	{
+	  char msg_buf[LINE_MAX];
+
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
+	  send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, DBMS_ERROR_INDICATOR, ER_CSS_CLIENTS_EXCEEDED,
+			    er_msg ());
+	  snprintf (msg_buf, sizeof (msg_buf), "connect db %s user %s url %s, error:%d, %s", info.db_name,
+		    info.db_user, info.url, ER_CSS_CLIENTS_EXCEEDED, er_msg ());
+	  cas_log_write_and_end (0, false, "%s", msg_buf);
+	  cas_slow_log_write_and_end (NULL, 0, "%s", msg_buf);
+	  login_refused = resumed;
+	  goto retire;
+	}
       db_set_client_ip_addr (client_ip_str);
 
       /* replay ux_database_connect's connected-identity bookkeeping the
@@ -1058,13 +1076,13 @@ retire:
 	{
 	  entry_p->conn_entry = NULL;
 	  css_prepare_shutdown_conn (conn);
-	  css_free_conn (conn);	/* decrements the conn-rule counter by client_type */
+	  css_free_conn (conn);	/* gives the seat back by conn->fold_seat */
 	  UNIT_TEST_STEP ("drv.sess.conn_freed");
 	}
       else
 	{
 	  /* never got a conn entry: pair the adoption channel's increment here */
-	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) params.client_type);
+	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) params.client_type, params.seat);
 	}
       entry_p->tran_index = NULL_TRAN_INDEX;
       entry_p->m_status = cubthread::entry::status::TS_DEAD;

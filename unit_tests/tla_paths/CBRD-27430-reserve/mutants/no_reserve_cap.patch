@@ -1,0 +1,12 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -909,7 +909,7 @@
+       if (css_Conn_rules[i].check_client_type_fn (client_type))
+ 	{
+ 	  error = css_increment_num_conn_internal (&css_Conn_rules[i]);
+-	  if (error != NO_ERROR && i == CSS_CR_NORMAL_ONLY_IDX && reserve->num_curr_conn < reserve->max_num_conn)
++	  if (error != NO_ERROR && i == CSS_CR_NORMAL_ONLY_IDX)	/* mutant no_reserve_cap */
+ 	    {
+ 	      reserve->num_curr_conn++;
+ 	      css_Dba_reserve_admitted++;

@@ -36,6 +36,7 @@
 #endif
 
 #include "adoption.hpp"
+#include "connection_defs.h"
 
 #include <cstdint>
 #include <string>
@@ -99,6 +100,7 @@ namespace cubconn
       bool remote = false;	/* a direct session whose socket cub_master handed over */
       bool peer_near = true;	/* the peer is this host or an HA node: what the admission by address asks */
       int client_type;		/* the DB_CLIENT_TYPE of the broker's ACCESS_MODE and REPLICA_ONLY */
+      CSS_FOLD_SEAT seat = CSS_FOLD_SEAT_RULE;	/* the seat the adoption took (css_increment_num_conn_fold) */
       session_config config;	/* the broker's conf for the session */
       std::string broker_name;	/* the broker that hands the connection over */
       std::string server_name;	/* this server's database name */

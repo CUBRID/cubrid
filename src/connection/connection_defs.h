@@ -491,6 +491,14 @@ namespace cubconn::connection
  * This data structure is the interface between the client and the
  * communication software to identify the data connection.
  */
+/* the seat a fold session holds (css_increment_num_conn_fold) */
+typedef enum css_fold_seat
+{
+  CSS_FOLD_SEAT_RULE = 0,	/* the seat of its client type's rule */
+  CSS_FOLD_SEAT_DBA_RESERVE,	/* admitted into the DBA reserve (reserved_dba_clients) */
+  CSS_FOLD_SEAT_NONE		/* given back at its login (css_settle_fold_seat) */
+} CSS_FOLD_SEAT;
+
 typedef struct css_conn_entry CSS_CONN_ENTRY;
 struct css_conn_entry
 {
@@ -518,6 +526,7 @@ struct css_conn_entry
   bool auth_dba_group;		/* the account proved is DBA or a member of the DBA group */
   bool fold_peer_near;		/* a fold session's socketless entry: its client is on this host or an HA node */
   bool fold_remote;		/* a fold session whose socket cub_master handed over */
+  CSS_FOLD_SEAT fold_seat;	/* what css_free_conn gives back */
   int idx;			/* connection index */
   BOOT_CLIENT_TYPE client_type;
   SYNC_RMUTEX rmutex;		/* connection mutex */

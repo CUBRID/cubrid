@@ -16,5 +16,5 @@ index e29f1615de..71a1ec8980 100644
  	}
 +      return;
        registry_begin_session_cleanup (token);
-       css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+       css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
        registry_session_finished (token);

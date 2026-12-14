@@ -309,3 +309,4 @@ System parameters loaded by the server 'futil'
 [S ] cas_access_control=n (n)
 [S ] cas_access_control_file="" ("")
 [S ] cas_access_control_default_allow=n (n)
+[S*] reserved_dba_clients=N (N)

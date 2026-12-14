@@ -354,6 +354,12 @@ fold_item(test_fold_broker_status_rows test_fold_broker_status 60 "FoldBrokerSta
 fold_item(test_fold_broker_status_full_server test_fold_broker_status 60 "FoldBrokerStatus.SessionsOfFullServerAreListed"
   "FOLD_TEST_MAX_CLIENTS=10")
 
+# The DBA reserve (reserved_dba_clients) of a server whose normal seats are full: test_fold_dba_reserve.cpp.
+fold_binary(test_fold_dba_reserve CCI)
+fold_item(test_fold_dba_reserve_connects test_fold_dba_reserve 60 "FoldDbaReserve.DbaConnectsWhenNormalSeatsAreFull")
+fold_item(test_fold_dba_reserve_full test_fold_dba_reserve 60 "FoldDbaReserve.ReserveFullRefusesTheNextDba")
+fold_item(test_fold_dba_reserve_moves test_fold_dba_reserve 60 "FoldDbaReserve.ReservedDbaMovesToAFreedNormalSeat")
+
 # One broker in front of two databases: test_fold_two_databases.cpp, java/TwoDatabaseCancel.java.
 fold_binary(test_fold_two_databases CCI)
 foreach(test SessionsResolveObjectDomains SurvivorOfBrokerRestartHoldsItsSlot DatabaseDownOrUnknownIsItsOwnConnectError

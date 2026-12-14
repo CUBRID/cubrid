@@ -1,0 +1,12 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -783,7 +783,7 @@
+ 	{
+ 	  if (css_Conn_rules[i].rule == CR_NORMAL_FIRST && css_Conn_rules[i].num_curr_conn > 0)
+ 	    {
+-	      css_Conn_rules[i].num_curr_conn--;
++	      css_Conn_rules[i].num_curr_conn -= (i != CSS_CR_DBA_RESERVE_IDX);	/* mutant migrate_no_dec */
+ 
+ 	      return;
+ 	    }

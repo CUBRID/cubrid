@@ -302,7 +302,7 @@ TEST_F (FoldUtilLookup, RunningToolAndItsDeath)
   tool ("die-after", {"cubrid", "tranlist", "-s", R ().db});
 }
 
-// Every normal connection taken (max_clients=10): an admin tool still connects, a csql does not.
+// Every normal connection taken (max_clients=10, no DBA reserve): an admin tool still connects, a csql does not.
 TEST_F (FoldUtilLookup, AdminToolConnectsWhenServerIsFull)
 {
   std::vector<std::unique_ptr<terminal>> sessions;
@@ -351,7 +351,8 @@ TEST_F (FoldUtilLookup, ServerDown)
 int
 main (int argc, char **argv)
 {
-  return fold_test::run_all (argc, argv, new server_environment ("futil", "max_clients=10\n"
+  // no DBA reserve (test_fold_dba_reserve.cpp has it): a full server refuses the DBA's csql, as develop does
+  return fold_test::run_all (argc, argv, new server_environment ("futil", "max_clients=10\nreserved_dba_clients=0\n"
 							       "enable_memory_monitoring=yes\nparallelism=24\n"
 							       "max_parallel_workers=100\nthread_worker_timeout_seconds=4\n"));
 }

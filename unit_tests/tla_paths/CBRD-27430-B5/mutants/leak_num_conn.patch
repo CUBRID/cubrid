@@ -6,7 +6,7 @@ index 38d2ea1c3b..b0f6715013 100644
        if (refused)
  	{
  	  session_start_release (start, NULL);
--	  css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+-	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
  	  reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
  	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
  	  return false;

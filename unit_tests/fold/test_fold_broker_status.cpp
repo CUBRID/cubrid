@@ -118,8 +118,8 @@ TEST (FoldBrokerStatus, SessionsAreShownAsRows)
   EXPECT_NE (show.output.find ("Syntax error"), std::string::npos) << show.output;
 }
 
-// max_clients=10 and twelve connections: ten get a seat, a csql is refused, and broker status lists
-// the ten sessions.
+// max_clients=10 with no DBA reserve and twelve connections: ten get a seat, a csql is refused, and broker status
+// lists the ten sessions.
 TEST (FoldBrokerStatus, SessionsOfFullServerAreListed)
 {
   ASSERT_EQ (env_or ("FOLD_TEST_MAX_CLIENTS", ""), "10") << "an item of the server with max_clients=10";
@@ -144,5 +144,6 @@ main (int argc, char **argv)
 {
   const std::string seats = env_or ("FOLD_TEST_MAX_CLIENTS", "");
   return fold_test::run_all (argc, argv, new server_environment ("fbstat", std::string (root::SESSION_PARAMETERS)
-							       + (seats.empty () ? "" : "max_clients=" + seats + "\n"), brokers));
+							       + (seats.empty () ? "" : "max_clients=" + seats
+								   + "\nreserved_dba_clients=0\n"), brokers));
 }

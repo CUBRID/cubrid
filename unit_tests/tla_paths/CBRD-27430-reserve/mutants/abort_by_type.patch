@@ -1,0 +1,12 @@
+diff --git a/src/connection/connection_sr.c b/src/connection/connection_sr.c
+--- a/src/connection/connection_sr.c
++++ b/src/connection/connection_sr.c
+@@ -935,7 +935,7 @@
+ {
+   CSS_CONN_RULE_INFO *reserve = &css_Conn_rules[CSS_CR_DBA_RESERVE_IDX];
+ 
+-  if (seat == CSS_FOLD_SEAT_RULE)
++  if (seat == CSS_FOLD_SEAT_RULE || seat == CSS_FOLD_SEAT_DBA_RESERVE)	/* mutant abort_by_type */
+     {
+       css_decrement_num_conn (client_type);
+       return;
