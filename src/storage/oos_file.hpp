@@ -354,6 +354,10 @@ extern int oos_test_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_
 extern int oos_test_reclaim_waiter_count ();
 extern void oos_test_fail_next_reclaim_write_fix ();
 extern void oos_test_fail_next_reclaim_read_fix ();
+/* Makes a header fix of oos_find_best_page fail with error (ER_INTERRUPTED, ER_PAGE_LATCH_TIMEDOUT
+ * or ER_GENERIC_ERROR) instead of fixing the page. The first fixes_to_skip fixes still succeed; 1
+ * fails the re-fix after the bestspace sync scan. NO_ERROR disarms the hook. */
+extern void oos_test_fail_next_find_best_page_header_fix (int error, int fixes_to_skip = 0);
 /* Makes every bestspace lookup see vpid as latched by another thread; NULL disarms. */
 extern void oos_test_bestspace_set_busy_page (const VPID *vpid);
 /* The free space the bestspace hash records for vpid, or -1 when it holds no hint for the page. */
