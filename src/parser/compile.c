@@ -90,8 +90,9 @@ static PT_NODE *pt_set_trigger_obj_pre (PARSER_CONTEXT * parser, PT_NODE * node,
 static PT_NODE *pt_set_trigger_obj_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
-static PT_NODE *pt_has_modified_fk_reduced_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
-							 int *continue_walk);
+static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int *chn);
+static PT_NODE *pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
+						   int *continue_walk);
 static DB_CLASS_MODIFICATION_STATUS pt_check_modified_classes (PT_NODE * classes, bool refetch_decached);
 
 /*
@@ -602,7 +603,9 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* parser->lcks_classes will be freed at parser_free_parser() */
   parser->lcks_classes = lcks.classes;
   parser->num_lcks_classes = lcks.num_classes;
+  parser->lcks_need_subclasses = lcks.only_all;
   lcks.classes = NULL;
+  lcks.only_all = NULL;
 
   (void) parser_walk_tree (parser, statement, pt_set_class_chn, NULL, NULL, NULL);
 
@@ -662,7 +665,7 @@ pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
 	    {
 	      continue;
 	    }
-	  is_class = db_is_class (clsmop);
+	  is_class = db_is_any_class (clsmop);
 	  if (is_class < 0)
 	    {
 	      PT_ERRORc (parser, class_, er_msg ());
@@ -680,6 +683,16 @@ pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
 
 	  class_->info.name.db_object_chn = locator_get_cache_coherency_number (clsmop);
 	  class_->info.name.chn_schema_undo_epoch = tran_get_schema_undo_epoch ();
+
+	  if (class_->info.name.virt_object != NULL)
+	    {
+	      if (locator_flush_class (class_->info.name.virt_object) != NO_ERROR)
+		{
+		  PT_ERRORc (parser, class_, er_msg ());
+		}
+
+	      class_->info.name.virt_object_chn = locator_get_cache_coherency_number (class_->info.name.virt_object);
+	    }
 	}
     }
 
@@ -704,18 +717,23 @@ pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
- * pt_has_modified_fk_reduced_class () - check whether a PK table removed by a FK join elimination has changed
+ * pt_has_modified_kept_class () - check whether a class a kept parse tree reads has changed, before the tree is
+ *                                 planned again
  *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
  *
  *   parser(in):
  *   statement(in/out):
+ *
+ * Note: the classes are those of the specs and the PK tables a FK join elimination removed. Unlike
+ *       pt_has_modified_class (), a decached class is fetched again and its CHN compared, since the tree is kept
+ *       across transactions and a rollback decaches every class even when no schema has changed.
  */
 DB_CLASS_MODIFICATION_STATUS
-pt_has_modified_fk_reduced_class (PARSER_CONTEXT * parser, PT_NODE * statement)
+pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
 
-  parser_walk_tree (parser, statement, pt_has_modified_fk_reduced_class_helper, &status, NULL, NULL);
+  parser_walk_tree (parser, statement, pt_has_modified_kept_class_helper, &status, NULL, NULL);
 
   return status;
 }
@@ -735,6 +753,7 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
   MOP clsmop = NULL;
   SM_CLASS *sm_class = NULL;
   int error = NO_ERROR;
+  DB_CLASS_MODIFICATION_STATUS status;
 
   for (class_ = classes; class_; class_ = class_->next)
     {
@@ -768,11 +787,6 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
 	  return DB_CLASS_ERROR;
 	}
 
-      if (sm_get_class_type (sm_class) != SM_CLASS_CT)
-	{
-	  continue;
-	}
-
       if (class_->info.name.db_object_chn == NULL_CHN)
 	{
 	  class_->info.name.db_object_chn = locator_get_cache_coherency_number (clsmop);
@@ -781,6 +795,15 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
       else if (class_->info.name.db_object_chn != locator_get_cache_coherency_number (clsmop))
 	{
 	  return DB_CLASS_MODIFIED;
+	}
+
+      if (class_->info.name.virt_object != NULL)
+	{
+	  status = pt_check_class_chn (class_->info.name.virt_object, &class_->info.name.virt_object_chn);
+	  if (status != DB_CLASS_NOT_MODIFIED)
+	    {
+	      return status;
+	    }
 	}
     }
 
@@ -827,7 +850,7 @@ pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
 }
 
 /*
- * pt_has_modified_fk_reduced_class_helper () - walk helper of pt_has_modified_fk_reduced_class ()
+ * pt_has_modified_kept_class_helper () - walk helper of pt_has_modified_kept_class ()
  *   return:
  *
  *   parser(in):
@@ -836,19 +859,61 @@ pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
  *   continue_walk(in/out):
  */
 static PT_NODE *
-pt_has_modified_fk_reduced_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   DB_CLASS_MODIFICATION_STATUS *status = (DB_CLASS_MODIFICATION_STATUS *) arg;
 
-  if (*status == DB_CLASS_NOT_MODIFIED && node->node_type == PT_SELECT)
+  if (*status == DB_CLASS_NOT_MODIFIED)
     {
       /* a rollback decaches every class even when no schema has changed, so compare the CHN instead */
-      *status = pt_check_modified_classes (node->info.query.q.select.fk_reduced_classes, true);
+      if (node->node_type == PT_SPEC)
+	{
+	  *status = pt_check_modified_classes (node->info.spec.flat_entity_list, true);
+	}
+      else if (node->node_type == PT_SELECT)
+	{
+	  *status = pt_check_modified_classes (node->info.query.q.select.fk_reduced_classes, true);
+	}
     }
 
   *continue_walk = (*status == DB_CLASS_NOT_MODIFIED) ? PT_CONTINUE_WALK : PT_STOP_WALK;
 
   return node;
+}
+
+/*
+ * pt_check_class_chn () - check whether a class or a view has changed since its CHN was recorded
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
+ *   clsmop(in):
+ *   chn(in/out): the recorded CHN; recorded here if it is NULL_CHN
+ */
+static DB_CLASS_MODIFICATION_STATUS
+pt_check_class_chn (MOP clsmop, int *chn)
+{
+  SM_CLASS *sm_class = NULL;
+  int error = NO_ERROR;
+  int current_chn;
+
+  if (clsmop->decached)
+    {
+      /* the class might be aborted. */
+      return DB_CLASS_MODIFIED;
+    }
+
+  error = au_fetch_class_force (clsmop, &sm_class, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      /* the class might be dropped. */
+      return (error == ER_HEAP_UNKNOWN_OBJECT) ? DB_CLASS_MODIFIED : DB_CLASS_ERROR;
+    }
+
+  current_chn = locator_get_cache_coherency_number (clsmop);
+  if (*chn == NULL_CHN)
+    {
+      *chn = current_chn;
+    }
+
+  return (*chn == current_chn) ? DB_CLASS_NOT_MODIFIED : DB_CLASS_MODIFIED;
 }
 
 /*
@@ -1327,12 +1392,13 @@ change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int w
  *   name2(in): name to resolve
  *   new_trigger_stmt(in):
  *   with_evaluate(in):
+ *   at_create(in): true when CREATE TRIGGER compiles it
  *
  */
 
 PT_NODE *
 pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_OBJECT * class_op, const char *name1,
-			 const char *name2, char **new_trigger_stmt, int with_evaluate)
+			 const char *name2, char **new_trigger_stmt, int with_evaluate, bool at_create)
 {
   char *stmt_str = NULL;
   const char *class_name;
@@ -1440,6 +1506,13 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
   statement = pt_compile (parser, statement);
 
   parser->flag.is_parsing_trigger = 0;
+
+  /* A remote DML sink in the action is checked when the action runs. CREATE TRIGGER checks it too,
+   * so a shape the sink does not take is refused before the trigger exists. */
+  if (at_create && !with_evaluate && statement != NULL)
+    {
+      pt_check_dblink_dml_sink_of_trigger_action (parser, statement);
+    }
 
   /* Remove those info we append, which users can't understand them */
   if (pt_has_error (parser))

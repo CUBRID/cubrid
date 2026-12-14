@@ -1409,7 +1409,7 @@ fileio_allocate_node (FILEIO_QUEUE * queue_p, FILEIO_BACKUP_HEADER * backup_head
   node_p->zip_info = NULL;
   size = FILEIO_DBVOLS_IO_PAGE_SIZE (backup_header_p);
   node_p->area = (FILEIO_BACKUP_PAGE *) malloc (size);
-  if (node_p == NULL)
+  if (node_p->area == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
       goto exit_on_error;
@@ -1798,7 +1798,9 @@ fileio_read_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * sess
 	}
       else if (node_p->nread == 0)
 	{
-	  /* This could be an error since we estimated more pages. End of file/volume. */
+	  /* This could be an error since we estimated more pages. End of file/volume.
+	   * The read sets no error at the end of the file, but the error exit needs one. */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, node_p->pageid, session_p->dbfile.vlabel);
 	  thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
 	  need_unlock = true;
 	  goto exit_on_error;
@@ -1856,8 +1858,10 @@ fileio_read_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * sess
 	  if (backup_header_p->zip_method != FILEIO_ZIP_NONE_METHOD
 	      && fileio_compress_backup_node (node_p, backup_header_p) != NO_ERROR)
 	    {
+	      /* the node is already in the queue and is freed with it, so do not free it here */
+	      rv = pthread_mutex_lock (&thread_info_p->mtx);
 	      thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
-	      need_unlock = false;
+	      need_unlock = true;
 	      node_p = NULL;
 	      goto exit_on_error;
 	    }
@@ -1885,14 +1889,14 @@ exit_on_error:
       pthread_cond_signal (&thread_info_p->wcv);	/* wake up write thread */
     }
 
-  if (need_unlock)
-    {
-      pthread_mutex_unlock (&thread_info_p->mtx);
-    }
-
   if (node_p != NULL)
     {
       (void) fileio_free_node (queue_p, node_p);
+    }
+
+  if (need_unlock)
+    {
+      pthread_mutex_unlock (&thread_info_p->mtx);
     }
 
   goto exit_on_end;
@@ -1947,6 +1951,10 @@ fileio_write_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
 	  if (node_p == NULL)
 	    {
 	      thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
+	      if (thread_info_p->errid == NO_ERROR)
+		{
+		  thread_info_p->errid = ER_FAILED;
+		}
 	    }
 	  else
 	    {
@@ -1955,6 +1963,11 @@ fileio_write_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
 	      if (rv != NO_ERROR)
 		{
 		  thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
+		  if (thread_info_p->errid == NO_ERROR)
+		    {
+		      /* readers that see the error do not hold an error of their own */
+		      thread_info_p->errid = rv;
+		    }
 		}
 	      session_p->dbfile.area = save_area_p;	/* restore link */
 #if defined(CUBRID_DEBUG)
@@ -2025,7 +2038,10 @@ exit_on_error:
 
   /* wake up all read threads and wait for all killed */
   pthread_cond_broadcast (&thread_info_p->rcv);
-  pthread_cond_wait (&thread_info_p->wcv, &thread_info_p->mtx);
+  while (thread_info_p->end_r_threads < thread_info_p->act_r_threads)
+    {
+      pthread_cond_wait (&thread_info_p->wcv, &thread_info_p->mtx);
+    }
   pthread_mutex_unlock (&thread_info_p->mtx);
   goto exit_on_end;
 }

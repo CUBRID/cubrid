@@ -18,6 +18,9 @@
 
 #include "resource_tracker.hpp"
 #include "critical_section_tracker.hpp"
+#include "error_manager.h"
+
+#include <cstdio>
 
 using test_restrack = cubbase::resource_tracker<unsigned>;
 const std::size_t DEFAULT_MAX_ITEMS = 8;
@@ -28,15 +31,21 @@ const char *DEFAULT_RES_NAME = "res";
 #define DEFAULT_DISABLED_CT_ARGS DEFAULT_TRACK_NAME, false, DEFAULT_MAX_ITEMS, DEFAULT_RES_NAME, 1
 #define ARG_FILE_LINE __FILE__, __LINE__
 
-static void check_has_error (void)
+// failed checks; main () fails the run when it is not zero (assert alone is compiled out of release builds)
+static int Failed_checks = 0;
+
+static void
+check_error (bool expect_error, int line)
 {
-  assert (cubbase::restrack_pop_error ());
+  if (cubbase::restrack_pop_error () != expect_error)
+    {
+      ++Failed_checks;
+      std::printf ("FAILED: line %d expected %s\n", line, expect_error ? "a tracker error" : "no tracker error");
+    }
 }
 
-static void check_no_error (void)
-{
-  assert (!cubbase::restrack_pop_error ());
-}
+#define check_has_error() check_error (true, __LINE__)
+#define check_no_error() check_error (false, __LINE__)
 
 static void test_push_pop (void);
 static void test_leaks (void);
@@ -47,6 +56,18 @@ static void test_csect (void);
 int
 main (int, char **)
 {
+#if defined (NDEBUG)
+  // restrack_assert () does nothing in release builds, so the tracker reports no misuse to check
+  std::printf ("SKIPPED: resource tracker checks need a debug build\n");
+  return 77;  // SKIP_RETURN_CODE in CMakeLists.txt
+#endif // NDEBUG
+
+  // the tracker reports leaks and misuse through the error log
+  if (er_init ("./test_resource_tracker_log", ER_NEVER_EXIT) != NO_ERROR)
+    {
+      std::printf ("FAILED: er_init ()\n");
+      return 1;
+    }
   cubbase::restrack_set_suppress_assert (true);
 
   test_push_pop ();
@@ -54,6 +75,15 @@ main (int, char **)
   test_amount ();
   test_abort ();
   test_csect ();
+
+  er_final (ER_ALL_FINAL);
+
+  if (Failed_checks != 0)
+    {
+      std::printf ("FAILED: %d check(s)\n", Failed_checks);
+      return 1;
+    }
+  return 0;
 }
 
 //////////////////////////////////////////////////////////////////////////

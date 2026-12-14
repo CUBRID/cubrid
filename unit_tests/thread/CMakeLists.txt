@@ -70,3 +70,6 @@ elseif(WIN32)
 endif ()
 add_test(NAME test_thread_wakeup COMMAND test_thread_wakeup)
 set_tests_properties(test_thread_wakeup PROPERTIES TIMEOUT 60)
+
+add_test(NAME test_thread COMMAND test_thread)
+set_tests_properties(test_thread PROPERTIES TIMEOUT 60)
