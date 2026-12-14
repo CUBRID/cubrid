@@ -7084,16 +7084,20 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
 	  break;
 	}
 
-#if defined(SERVER_MODE)
-      /* check in-use by other transaction */
-      if (lent->last_ta_idx > 0)
+      /* an entry marked to be deleted (its query was invalidated while it was in use) must not be handed out again:
+       * its last user deletes it, so do not cache my result. It is not deleted here: deleting the last entry of an
+       * invalidated query also frees the hash table (qcache_free_ht_no) */
+      if (lent->deletion_marker)
 	{
-	  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
-	  return lent;
+	  lent = NULL;
+	  goto end;
 	}
 
+#if defined(SERVER_MODE)
       /* the entry that is in the cache is same with mine; do not duplicate the cache entry */
-      /* record my transaction id into the entry and adjust timestamp and reference counter */
+      /* record my transaction id into the entry and adjust timestamp and reference counter, also when other
+       * transactions use it: the caller keeps the entry (query_p->list_ent) and ends that use with
+       * qfile_end_use_of_list_cache_entry (), so the other users must not delete the entry before that */
       if (lent->last_ta_idx < (size_t) MAX_NTRANS)
 	{
 	  num_elements = (int) lent->last_ta_idx;
