@@ -2251,6 +2251,18 @@ hjoin_chain_defers_rows (const XASL_NODE * xasl)
   return false;
 }
 
+/*
+ * hjoin_build_stats_reset () - clear the trace counters of a hash build
+ *   return: none
+ *   stats(out): the counters to clear
+ */
+void
+hjoin_build_stats_reset (HASHBUILD_STATS * stats)
+{
+  memset (stats, 0, sizeof (HASHBUILD_STATS));
+  stats->rtf_keys = -1;
+}
+
 bool
 hjoin_chain_has_hash_probe (const XASL_NODE * root_xasl)
 {
@@ -2557,8 +2569,7 @@ hjoin_prepare_chain_before_aptrs (XASL_NODE * root_xasl)
 	  spec->build_xasl->proc.hashbuild.key_domains = spec->key_domains;
 	  spec->build_xasl->proc.hashbuild.want_rtf =
 	    rtf_enabled && (hjoin_find_rtf_target_stage (root_xasl, x, spec, NULL, NULL) != NULL);
-	  memset (&spec->build_xasl->proc.hashbuild.stats, 0, sizeof (HASHBUILD_STATS));
-	  spec->build_xasl->proc.hashbuild.stats.rtf_keys = -1;
+	  hjoin_build_stats_reset (&spec->build_xasl->proc.hashbuild.stats);
 	}
       memset (&spec->stats, 0, sizeof (HASHPROBE_STATS));
     }
@@ -3577,8 +3588,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
       db_make_null (&bs->key_conv_buf[i]);
     }
 
-  memset (&node->stats, 0, sizeof (node->stats));
-  node->stats.rtf_keys = -1;
+  hjoin_build_stats_reset (&node->stats);
   bs->on_trace = thread_is_on_trace (thread_p);
   if (bs->on_trace)
     {
