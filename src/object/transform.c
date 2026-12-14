@@ -203,6 +203,8 @@ static META_ATTRIBUTE class_atts[] = {
   {"owner", DB_TYPE_OBJECT, 1, "object", 0, 0, NULL},
   {"collation_id", DB_TYPE_INTEGER, 1, NULL, 0, 0, NULL},
   {"tde_encryption_algorithm", DB_TYPE_INTEGER, 1, NULL, 0, 0, NULL},
+  {"created_time", DB_TYPE_DATETIME, 0, NULL, 0, 0, NULL},
+  {"updated_time", DB_TYPE_DATETIME, 0, NULL, 0, 0, NULL},
   {"name", DB_TYPE_STRING, 1, NULL, 0, 0, NULL},
   {"loader_commands", DB_TYPE_STRING, 1, NULL, 0, 0, NULL},
   {"representations", DB_TYPE_SET, 0, META_REPRESENTATION_NAME, 1, 0, NULL},
@@ -296,11 +298,9 @@ static CT_ATTR ct_class_atts[] = {
   {"owner", NULL_ATTRID, DB_TYPE_OBJECT},
   {"collation_id", NULL_ATTRID, DB_TYPE_INTEGER},
   {"tde_algorithm", NULL_ATTRID, DB_TYPE_INTEGER},
-  {"statistics_strategy", NULL_ATTRID, DB_TYPE_INTEGER},
   {"flags", NULL_ATTRID, DB_TYPE_INTEGER},
   {"created_time", NULL_ATTRID, DB_TYPE_DATETIME},
   {"updated_time", NULL_ATTRID, DB_TYPE_DATETIME},
-  {"checked_time", NULL_ATTRID, DB_TYPE_DATETIME},
   {"unique_name", NULL_ATTRID, DB_TYPE_VARCHAR},
   {"class_name", NULL_ATTRID, DB_TYPE_VARCHAR},
   {"sub_classes", NULL_ATTRID, DB_TYPE_SEQUENCE},
@@ -329,7 +329,8 @@ static CT_ATTR ct_attribute_atts[] = {
   {"default_value", NULL_ATTRID, DB_TYPE_VARCHAR},
   {"domains", NULL_ATTRID, DB_TYPE_SEQUENCE},
   {"flags", NULL_ATTRID, DB_TYPE_INTEGER},
-  {"comment", NULL_ATTRID, DB_TYPE_VARCHAR}
+  {"comment", NULL_ATTRID, DB_TYPE_VARCHAR},
+  {"attr_id", NULL_ATTRID, DB_TYPE_INTEGER}
 };
 
 static CT_ATTR ct_attrid_atts[] = {

@@ -148,6 +148,7 @@ static UTIL_ARG_MAP ua_Backup_Option_Map[] = {
   {BACKUP_EXCEPT_ACTIVE_LOG_S, {ARG_BOOLEAN}, {0}},
   {BACKUP_SLEEP_MSECS_S, {ARG_INTEGER}, {FILEIO_BACKUP_SLEEP_MSECS_AUTO}},
   {BACKUP_SEPARATE_KEYS_S, {ARG_BOOLEAN}, {0}},
+  {BACKUP_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -165,6 +166,7 @@ static GETOPT_LONG ua_Backup_Option[] = {
   {BACKUP_EXCEPT_ACTIVE_LOG_L, 0, 0, BACKUP_EXCEPT_ACTIVE_LOG_S},
   {BACKUP_SLEEP_MSECS_L, 1, 0, BACKUP_SLEEP_MSECS_S},
   {BACKUP_SEPARATE_KEYS_L, 0, 0, BACKUP_SEPARATE_KEYS_S},
+  {BACKUP_DBA_PASSWORD_L, 1, 0, BACKUP_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -205,6 +207,7 @@ static UTIL_ARG_MAP ua_Addvol_Option_Map[] = {
   {ADDVOL_CS_MODE_S, {ARG_BOOLEAN}, {0}},
   {ADDVOL_MAX_WRITESIZE_IN_SEC_S, {ARG_STRING}, {0}},
   {ADDVOL_VOLTYPE_S, {ARG_STRING}, {0}},
+  {ADDVOL_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -218,6 +221,7 @@ static GETOPT_LONG ua_Addvol_Option[] = {
   {ADDVOL_CS_MODE_L, 0, 0, ADDVOL_CS_MODE_S},
   {ADDVOL_MAX_WRITESIZE_IN_SEC_L, 1, 0, ADDVOL_MAX_WRITESIZE_IN_SEC_S},
   {ADDVOL_VOLTYPE_L, 1, 0, ADDVOL_VOLTYPE_S},
+  {ADDVOL_DBA_PASSWORD_L, 1, 0, ADDVOL_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -252,6 +256,7 @@ static UTIL_ARG_MAP ua_Space_Option_Map[] = {
   {SPACE_SIZE_UNIT_S, {ARG_STRING}, {(void *) "h"}},
   {SPACE_SUMMARIZE_S, {ARG_BOOLEAN}, {0}},
   {SPACE_PURPOSE_S, {ARG_BOOLEAN}, {0}},
+  {SPACE_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -262,6 +267,7 @@ static GETOPT_LONG ua_Space_Option[] = {
   {SPACE_SIZE_UNIT_L, 1, 0, SPACE_SIZE_UNIT_S},
   {SPACE_SUMMARIZE_L, 0, 0, SPACE_SUMMARIZE_S},
   {SPACE_PURPOSE_L, 0, 0, SPACE_PURPOSE_S},
+  {SPACE_DBA_PASSWORD_L, 1, 0, SPACE_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -269,23 +275,27 @@ static UTIL_ARG_MAP ua_Lock_Option_Map[] = {
   {OPTION_STRING_TABLE, {0}, {0}},
   {LOCK_OUTPUT_FILE_S, {ARG_STRING}, {0}},
   {LOCK_DISPLAY_CONTENTION_S, {ARG_BOOLEAN}, {0}},
+  {LOCK_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
 static GETOPT_LONG ua_Lock_Option[] = {
   {LOCK_OUTPUT_FILE_L, 1, 0, LOCK_OUTPUT_FILE_S},
   {LOCK_DISPLAY_CONTENTION_L, 0, 0, LOCK_DISPLAY_CONTENTION_S},
+  {LOCK_DBA_PASSWORD_L, 1, 0, LOCK_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
 static UTIL_ARG_MAP ua_Acl_Option_Map[] = {
   {OPTION_STRING_TABLE, {0}, {0}},
   {ACLDB_RELOAD_S, {ARG_BOOLEAN}, {0}},
+  {ACLDB_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
 static GETOPT_LONG ua_Acl_Option[] = {
   {ACLDB_RELOAD_L, 0, 0, ACLDB_RELOAD_S},
+  {ACLDB_DBA_PASSWORD_L, 1, 0, ACLDB_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -350,6 +360,7 @@ static UTIL_ARG_MAP ua_Filemgr_Option_Map[] = {
 #if !defined(NDEBUG)
   {CLEANFILEDB_DELETE_TARGET_FILE_S, {ARG_STRING}, {0}},
 #endif
+  {CLEANFILEDB_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -362,6 +373,7 @@ static GETOPT_LONG ua_Filemgr_Option[] = {
 #if !defined(NDEBUG)
   {CLEANFILEDB_DELETE_TARGET_FILE_L, 1, 0, CLEANFILEDB_DELETE_TARGET_FILE_S},
 #endif
+  {CLEANFILEDB_DBA_PASSWORD_L, 1, 0, CLEANFILEDB_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -391,6 +403,7 @@ static UTIL_ARG_MAP ua_Check_Option_Map[] = {
   {CHECK_BTREE_ALL_BTREES_S, {ARG_BOOLEAN}, {0}},
   {CHECK_LC_CLASSNAMES_S, {ARG_BOOLEAN}, {0}},
   {CHECK_LC_ALLENTRIES_OF_ALLBTREES_S, {ARG_BOOLEAN}, {0}},
+  {CHECK_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -409,6 +422,7 @@ static GETOPT_LONG ua_Check_Option[] = {
   {CHECK_LC_CLASSNAMES_L, 0, 0, CHECK_LC_CLASSNAMES_S},
   {CHECK_LC_ALLENTRIES_OF_ALLBTREES_L, 0, 0,
    CHECK_LC_ALLENTRIES_OF_ALLBTREES_S},
+  {CHECK_DBA_PASSWORD_L, 1, 0, CHECK_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -432,6 +446,7 @@ static UTIL_ARG_MAP ua_Plandump_Option_Map[] = {
   {PLANDUMP_OUTPUT_FILE_S, {ARG_STRING}, {0}},
   {PLANDUMP_SHA1_S, {ARG_STRING}, {0}},
   {PLANDUMP_DROP_CLONE_S, {ARG_BOOLEAN}, {0}},
+  {PLANDUMP_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -440,6 +455,7 @@ static GETOPT_LONG ua_Plandump_Option[] = {
   {PLANDUMP_OUTPUT_FILE_L, 1, 0, PLANDUMP_OUTPUT_FILE_S},
   {PLANDUMP_SHA1_L, 1, 0, PLANDUMP_SHA1_S},
   {PLANDUMP_DROP_CLONE_L, 0, 0, PLANDUMP_DROP_CLONE_S},
+  {PLANDUMP_DBA_PASSWORD_L, 1, 0, PLANDUMP_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -481,6 +497,8 @@ static UTIL_ARG_MAP ua_Tranlist_Option_Map[] = {
   {TRANLIST_SORT_KEY_S, {ARG_INTEGER}, {0}},
   {TRANLIST_REVERSE_S, {ARG_BOOLEAN}, {0}},
   {TRANLIST_FULL_SQL_S, {ARG_BOOLEAN}, {0}},
+  {TRANLIST_DBA_PASSWORD_S, {ARG_STRING}, {0}},
+  {TRANLIST_GLOBAL_S, {ARG_BOOLEAN}, {0}},
   {0, {0}, {0}}
 };
 
@@ -493,6 +511,8 @@ static GETOPT_LONG ua_Tranlist_Option[] = {
   {TRANLIST_SORT_KEY_L, 1, 0, TRANLIST_SORT_KEY_S},
   {TRANLIST_REVERSE_L, 0, 0, TRANLIST_REVERSE_S},
   {TRANLIST_FULL_SQL_L, 0, 0, TRANLIST_FULL_SQL_S},
+  {TRANLIST_DBA_PASSWORD_L, 1, 0, TRANLIST_DBA_PASSWORD_S},
+  {TRANLIST_GLOBAL_L, 0, 0, TRANLIST_GLOBAL_S},
   {0, 0, 0, 0}
 };
 
@@ -577,11 +597,12 @@ static UTIL_ARG_MAP ua_Unload_Option_Map[] = {
   {UNLOAD_AS_DBA_S, {ARG_BOOLEAN}, {0}},
   {UNLOAD_THREAD_COUNT_S, {ARG_INTEGER}, {(void *) 1}},
   {UNLOAD_STRING_BUFFER_SIZE_S, {ARG_INTEGER}, {(void *) 1024}},
-  {UNLOAD_REQUEST_PAGES_S, {ARG_INTEGER}, {(void *) 100}},
-  {UNLOAD_MT_PROCESS_S, {ARG_STRING}, {0}},
+  {UNLOAD_REQUEST_PAGES_S, {ARG_INTEGER}, {(void *) 30}},
   {UNLOAD_SAMPLING_TEST_S, {ARG_INTEGER}, {(void *) (-1)}},
   {UNLOAD_ENHANCED_ESTIMATES_S, {ARG_BOOLEAN}, {0}},
   {UNLOAD_DATA_FORMAT_S, {ARG_INTEGER}, {0}},
+  {UNLOAD_READ_AHEAD_SECTORS_S, {ARG_INTEGER}, {(void *) 32}},	/* LC_FETCH_READ_AHEAD_MAX_SECTORS */
+  {UNLOAD_FETCHER_COUNT_S, {ARG_INTEGER}, {(void *) 0}},
   {0, {0}, {0}}
 };
 
@@ -611,10 +632,11 @@ static GETOPT_LONG ua_Unload_Option[] = {
   {UNLOAD_THREAD_COUNT_L, 1, 0, UNLOAD_THREAD_COUNT_S},
   {UNLOAD_STRING_BUFFER_SIZE_L, 1, 0, UNLOAD_STRING_BUFFER_SIZE_S},
   {UNLOAD_REQUEST_PAGES_L, 1, 0, UNLOAD_REQUEST_PAGES_S},
-  {UNLOAD_MT_PROCESS_L, 1, 0, UNLOAD_MT_PROCESS_S},
   {UNLOAD_SAMPLING_TEST_L, 1, 0, UNLOAD_SAMPLING_TEST_S},
   {UNLOAD_ENHANCED_ESTIMATES_L, 0, 0, UNLOAD_ENHANCED_ESTIMATES_S},
   {UNLOAD_DATA_FORMAT_L, 1, 0, UNLOAD_DATA_FORMAT_S},
+  {UNLOAD_READ_AHEAD_SECTORS_L, 1, 0, UNLOAD_READ_AHEAD_SECTORS_S},
+  {UNLOAD_FETCHER_COUNT_L, 1, 0, UNLOAD_FETCHER_COUNT_S},
   {0, 0, 0, 0}
 };
 
@@ -629,6 +651,7 @@ static UTIL_ARG_MAP ua_Compact_Option_Map[] = {
   {COMPACT_INSTANCE_LOCK_TIMEOUT_S, {ARG_INTEGER}, {(void *) 2}},
   {COMPACT_CLASS_LOCK_TIMEOUT_S, {ARG_INTEGER}, {(void *) 10}},
   {COMPACT_STANDBY_CS_MODE_S, {ARG_BOOLEAN}, {0}},
+  {COMPACT_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -642,6 +665,7 @@ static GETOPT_LONG ua_Compact_Option[] = {
   {COMPACT_INSTANCE_LOCK_TIMEOUT_L, 1, 0, COMPACT_INSTANCE_LOCK_TIMEOUT_S},
   {COMPACT_CLASS_LOCK_TIMEOUT_L, 1, 0, COMPACT_CLASS_LOCK_TIMEOUT_S},
   {COMPACT_STANDBY_CS_MODE_L, 0, 0, COMPACT_STANDBY_CS_MODE_S},
+  {COMPACT_DBA_PASSWORD_L, 1, 0, COMPACT_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -655,6 +679,7 @@ static UTIL_ARG_MAP ua_Paramdump_Option_Map[] = {
   {PARAMDUMP_EXCLUDE_HA_S, {ARG_BOOLEAN}, {0}},
   {PARAMDUMP_DUMP_FLAG_S, {ARG_STRING}, {0}},
   {PARAMDUMP_FOR_CM_S, {ARG_BOOLEAN}, {0}},
+  {PARAMDUMP_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -667,6 +692,7 @@ static GETOPT_LONG ua_Paramdump_Option[] = {
   {PARAMDUMP_EXCLUDE_HA_L, 0, 0, PARAMDUMP_EXCLUDE_HA_S},
   {PARAMDUMP_DUMP_FLAG_L, 1, 0, PARAMDUMP_DUMP_FLAG_S},
   {PARAMDUMP_FOR_CM_L, 0, 0, PARAMDUMP_FOR_CM_S},
+  {PARAMDUMP_DBA_PASSWORD_L, 1, 0, PARAMDUMP_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -676,6 +702,7 @@ static UTIL_ARG_MAP ua_Statdump_Option_Map[] = {
   {STATDUMP_INTERVAL_S, {ARG_INTEGER}, {0}},
   {STATDUMP_CUMULATIVE_S, {ARG_BOOLEAN}, {0}},
   {STATDUMP_SUBSTR_S, {ARG_STRING}, {0}},
+  {STATDUMP_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -684,6 +711,7 @@ static GETOPT_LONG ua_Statdump_Option[] = {
   {STATDUMP_INTERVAL_L, 1, 0, STATDUMP_INTERVAL_S},
   {STATDUMP_CUMULATIVE_L, 0, 0, STATDUMP_CUMULATIVE_S},
   {STATDUMP_SUBSTR_L, 1, 0, STATDUMP_SUBSTR_S},
+  {STATDUMP_DBA_PASSWORD_L, 1, 0, STATDUMP_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -692,6 +720,7 @@ static UTIL_ARG_MAP ua_Changemode_Option_Map[] = {
   {CHANGEMODE_MODE_S, {ARG_STRING}, {0}},
   {CHANGEMODE_FORCE_S, {ARG_BOOLEAN}, {0}},
   {CHANGEMODE_TIMEOUT_S, {ARG_INTEGER}, {(void *) -1}},
+  {CHANGEMODE_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -699,6 +728,7 @@ static GETOPT_LONG ua_Changemode_Option[] = {
   {CHANGEMODE_MODE_L, 1, 0, CHANGEMODE_MODE_S},
   {CHANGEMODE_FORCE_L, 0, 0, CHANGEMODE_FORCE_S},
   {CHANGEMODE_TIMEOUT_L, 1, 0, CHANGEMODE_TIMEOUT_S},
+  {CHANGEMODE_DBA_PASSWORD_L, 1, 0, CHANGEMODE_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -738,6 +768,7 @@ static UTIL_ARG_MAP ua_ApplyInfo_Option_Map[] = {
   {APPLYINFO_APPLIED_INFO_S, {ARG_BOOLEAN}, {0}},
   {APPLYINFO_VERBOSE_S, {ARG_BOOLEAN}, {0}},
   {APPLYINFO_INTERVAL_S, {ARG_INTEGER}, {0}},
+  {APPLYINFO_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -748,6 +779,7 @@ static GETOPT_LONG ua_ApplyInfo_Option[] = {
   {APPLYINFO_APPLIED_INFO_L, 0, 0, APPLYINFO_APPLIED_INFO_S},
   {APPLYINFO_VERBOSE_L, 0, 0, APPLYINFO_VERBOSE_S},
   {APPLYINFO_INTERVAL_L, 1, 0, APPLYINFO_INTERVAL_S},
+  {APPLYINFO_DBA_PASSWORD_L, 1, 0, APPLYINFO_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -870,6 +902,7 @@ static UTIL_ARG_MAP ua_Vacuum_Option_Map[] = {
   {VACUUM_CS_MODE_S, {ARG_BOOLEAN}, {0}},
   {VACUUM_DUMP_S, {ARG_BOOLEAN}, {0}},
   {VACUUM_OUTPUT_FILE_S, {ARG_STRING}, {0}},
+  {VACUUM_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -878,6 +911,7 @@ static GETOPT_LONG ua_Vacuum_Option[] = {
   {VACUUM_CS_MODE_L, 0, 0, VACUUM_CS_MODE_S},
   {VACUUM_DUMP_L, 0, 0, VACUUM_DUMP_S},
   {VACUUM_OUTPUT_FILE_L, 1, 0, VACUUM_OUTPUT_FILE_S},
+  {VACUUM_DBA_PASSWORD_L, 1, 0, VACUUM_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -893,6 +927,7 @@ static UTIL_ARG_MAP ua_Checksum_Option_Map[] = {
   {CHECKSUM_TABLE_NAME_S, {ARG_STRING}, {0}},
   {CHECKSUM_REPORT_ONLY_S, {ARG_BOOLEAN}, {0}},
   {CHECKSUM_SCHEMA_ONLY_S, {ARG_BOOLEAN}, {0}},
+  {CHECKSUM_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -907,6 +942,7 @@ static GETOPT_LONG ua_Checksum_Option[] = {
   {CHECKSUM_TABLE_NAME_L, 1, 0, CHECKSUM_TABLE_NAME_S},
   {CHECKSUM_REPORT_ONLY_L, 0, 0, CHECKSUM_REPORT_ONLY_S},
   {CHECKSUM_SCHEMA_ONLY_L, 0, 0, CHECKSUM_SCHEMA_ONLY_S},
+  {CHECKSUM_DBA_PASSWORD_L, 1, 0, CHECKSUM_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -962,12 +998,14 @@ static UTIL_ARG_MAP ua_Memmon_Option_Map[] = {
   {OPTION_STRING_TABLE, {0}, {0}},
   {MEMMON_OUTPUT_S, {ARG_STRING}, {0}},
   {MEMMON_DISABLE_FORCE_S, {ARG_BOOLEAN}, {0}},
+  {MEMMON_DBA_PASSWORD_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
 static GETOPT_LONG ua_Memmon_Option[] = {
   {MEMMON_OUTPUT_L, 1, 0, MEMMON_OUTPUT_S},
   {MEMMON_DISABLE_FORCE_L, 0, 0, MEMMON_DISABLE_FORCE_S},
+  {MEMMON_DBA_PASSWORD_L, 1, 0, MEMMON_DBA_PASSWORD_S},
   {0, 0, 0, 0}
 };
 
@@ -989,6 +1027,19 @@ static GETOPT_LONG ua_Upgradedb_Option[] = {
 #if !defined(NDEBUG)
   {UPGRADE_APPLY_SCRIPT_LIST_L, 1, 0, UPGRADE_APPLY_SCRIPT_LIST_S},
 #endif
+  {0, 0, 0, 0}
+};
+
+static UTIL_ARG_MAP ua_Rkcheck_Option_Map[] = {
+  {OPTION_STRING_TABLE, {0}, {0}},
+  {RKCHECK_CHECK_RK_CONSTRAINT_S, {ARG_BOOLEAN}, {0}},
+  {RKCHECK_CHECK_FK_CONSTRAINT_S, {ARG_BOOLEAN}, {0}},
+  {0, {0}, {0}}
+};
+
+static GETOPT_LONG ua_Rkcheck_Option[] = {
+  {RKCHECK_CHECK_RK_CONSTRAINT_L, 0, 0, RKCHECK_CHECK_RK_CONSTRAINT_S},
+  {RKCHECK_CHECK_FK_CONSTRAINT_L, 0, 0, RKCHECK_CHECK_FK_CONSTRAINT_S},
   {0, 0, 0, 0}
 };
 
@@ -1037,10 +1088,12 @@ static UTIL_MAP ua_Utility_Map[] = {
   {FLASHBACK, CS_ONLY, 2, UTIL_OPTION_FLASHBACK, "flashback", ua_Flashback_Option, ua_Flashback_Option_Map},
   {MEMMON, CS_ONLY, 1, UTIL_OPTION_MEMMON, "memmon", ua_Memmon_Option, ua_Memmon_Option_Map},
   {UPGRADEDB, SA_ONLY, 1, UTIL_OPTION_UPGRADEDB, "upgradedb", ua_Upgradedb_Option, ua_Upgradedb_Option_Map},
+  {RKCHECK, CS_ONLY, 1, UTIL_OPTION_RKCHECK, "rkcheck", ua_Rkcheck_Option, ua_Rkcheck_Option_Map},
   {-1, -1, 0, 0, 0, 0, 0}
 };
 
 static const char *util_get_library_name (int utility_index);
+static const char *util_get_cs_library_name (int utility_index);
 static int util_get_function_name (const char **function_name, const char *utility_name);
 static int util_get_utility_index (int *utility_index, const char *utility_name);
 static void print_admin_usage (const char *argv0);
@@ -1148,6 +1201,13 @@ main (int argc, char *argv[])
 
   library_name = util_get_library_name (utility_index);
   status = utility_load_library (&library_handle, library_name);
+#if defined(LIB_UTIL_CS_MC_NAME)
+  if (status != NO_ERROR && strcmp (library_name, LIB_UTIL_CS_MC_NAME) == 0)
+    {
+      /* an install without libcubridcs_mc: run with one connection, the utility tells what it cannot do */
+      status = utility_load_library (&library_handle, LIB_UTIL_CS_NAME);
+    }
+#endif
   if (status == NO_ERROR)
     {
       const char *symbol_name;
@@ -1188,6 +1248,38 @@ error_exit:
 }
 
 /*
+ * The utilities that open sub-clients (db_restart_sub ()) in CS mode. They load libcubridcs_mc, the client library
+ * built with MULTI_CONN_TO_A_SERVER, where it is built (see cs/CMakeLists.txt); the other utilities load libcubridcs,
+ * which does not pay for the thread local variables of that build. Add a utility here when it starts to use
+ * sub-clients, e.g. APPLYLOGDB.
+ */
+static const int ua_Sub_client_utilities[] = { UNLOADDB };
+
+/*
+ * util_get_cs_library_name - the client library of a utility run in CS mode
+ *
+ * return: LIB_UTIL_CS_MC_NAME for a utility of ua_Sub_client_utilities where that library is built,
+ *         LIB_UTIL_CS_NAME otherwise
+ */
+static const char *
+util_get_cs_library_name (int utility_index)
+{
+#if defined(LIB_UTIL_CS_MC_NAME)
+  size_t i;
+
+  for (i = 0; i < sizeof (ua_Sub_client_utilities) / sizeof (ua_Sub_client_utilities[0]); i++)
+    {
+      if (ua_Sub_client_utilities[i] == utility_index)
+	{
+	  return LIB_UTIL_CS_MC_NAME;
+	}
+    }
+#endif
+
+  return LIB_UTIL_CS_NAME;
+}
+
+/*
  * get_lib_util_name - check executable utility mode
  *
  * return:
@@ -1205,7 +1297,7 @@ util_get_library_name (int utility_index)
     case SA_ONLY:
       return LIB_UTIL_SA_NAME;
     case CS_ONLY:
-      return LIB_UTIL_CS_NAME;
+      return util_get_cs_library_name (utility_index);
     case SA_CS:
       {
 	int i;
@@ -1214,11 +1306,11 @@ util_get_library_name (int utility_index)
 	    int key = arg_map[i].arg_ch;
 	    if (key == 'C' && arg_map[i].arg_value.p != NULL)
 	      {
-		return LIB_UTIL_CS_NAME;
+		return util_get_cs_library_name (utility_index);
 	      }
 	    if (key == HIDDEN_CS_MODE_S && arg_map[i].arg_value.p != NULL)
 	      {
-		return LIB_UTIL_CS_NAME;
+		return util_get_cs_library_name (utility_index);
 	      }
 	    if (key == 'S' && arg_map[i].arg_value.p != NULL)
 	      {
@@ -1233,7 +1325,7 @@ util_get_library_name (int utility_index)
     }
   else
     {
-      return LIB_UTIL_CS_NAME;
+      return util_get_cs_library_name (utility_index);
     }
 }
 

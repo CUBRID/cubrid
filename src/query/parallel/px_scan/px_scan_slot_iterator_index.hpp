@@ -86,6 +86,10 @@ namespace parallel_scan
 	m_slot_walker.cleanup_on_reset (thread_p);
 	m_slot_walker.set_bitmap_worker (nullptr);
       }
+      void set_filter_keeps_page (bool keeps)
+      {
+	m_slot_walker.set_filter_keeps_page (keeps);
+      }
       scan_bitmap_worker *bitmap_worker_of () const
       {
 	return m_bm_worker;
@@ -112,6 +116,8 @@ namespace parallel_scan
       bool m_bm_heap_step;	/* set_bitmap_page was called: the leaf walk is over */
       bool m_bm_page_on;	/* the page being read is fixed */
       bool m_bm_unfixed;		/* ... and it was let go with the last row: fixed again for the next */
+      PGBUF_COPY_BUFFER_HANDLE m_bm_copy;	/* a scan that keeps no page: the copy of the page being read (CBRD-28805) */
+      bool m_bm_copied;		/* ... m_bm_copy holds that page */
       int m_bm_next_slot;	/* its rows before this slot are looked up */
       VPID m_bm_vpid;
       const std::uint64_t *m_bm_words;

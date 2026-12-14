@@ -109,6 +109,7 @@ extern MOBJ locator_prepare_rename_class (MOP class_mop, const char *old_classna
 extern OID *locator_assign_permanent_oid (MOP mop);
 extern MOP locator_find_class (const char *classname);
 extern MOP locator_find_class_with_purpose (const char *classname, bool for_update);
+extern bool locator_is_locked_class (const char *classname);
 
 #if defined (ENABLE_UNUSED_FUNCTION)
 extern LC_FIND_CLASSNAME locator_find_query_class (const char *classname, DB_FETCH_MODE purpose, MOP * class_mop);
@@ -147,6 +148,8 @@ extern LC_FIND_CLASSNAME locator_reserve_class_name (const char *class_name, OID
 extern int locator_lob_create_or_remove_dir (HFID * old_hfid, HFID * new_hfid, int *lob_attrid_arr,
 					     int lob_attrid_arr_length);
 extern int locator_lob_process_dir (SM_CLASS * class_, HFID * prev_hfid, HFID * new_hfid);
+typedef void (*LC_FLUSH_IGNORED_HANDLER) (MOP mop);
+extern void locator_set_flush_ignored_handler (LC_FLUSH_IGNORED_HANDLER handler);
 
 
 typedef struct locator_mflush_cache LOCATOR_MFLUSH_CACHE;

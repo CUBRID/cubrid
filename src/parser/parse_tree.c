@@ -79,23 +79,27 @@
  */
 #define LARGE_STRING_APPEND_RESERVE 1001
 
-#define HASH_NUMBER 128
-#define NODES_PER_BLOCK 256
+/*
+ * Nodes in a parser's first node block, and the most nodes any block holds.
+ * Each new block holds twice the nodes of the one before, so a statement of a few nodes keeps one small block.
+ */
+#define NODE_BLOCK_FIRST_COUNT 16
+#define NODE_BLOCK_MAX_COUNT 256
 
 typedef struct parser_node_block PARSER_NODE_BLOCK;
 struct parser_node_block
 {
   PARSER_NODE_BLOCK *next;
-  int parser_id;
-  PT_NODE nodes[NODES_PER_BLOCK];
+  int node_count;		/* nodes the block holds */
+  int used_count;		/* nodes handed out so far, from the front */
+  PT_NODE nodes[1];		/* node_count nodes */
 };
 
-typedef struct parser_node_free_list PARSER_NODE_FREE_LIST;
-struct parser_node_free_list
+/* a parser's node memory */
+struct parser_node_pool
 {
-  PARSER_NODE_FREE_LIST *next;
-  PT_NODE *node;
-  int parser_id;
+  PARSER_NODE_BLOCK *blocks;	/* newest first; only the newest can have unused nodes */
+  PT_NODE *free_nodes;		/* nodes the parser freed, handed out again before any unused node */
 };
 
 struct parser_string_block
@@ -210,22 +214,13 @@ PT_RESERVED_NAME pt_Reserved_name_table[] = {
 };
 
 #if defined(SERVER_MODE)
-/* this is a kludge because many platforms do not handle extern
- * linking per ANSI. This should be deleted when nodes get used in server.
- */
-static pthread_mutex_t blocks_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t free_lists_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t parser_memory_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t parser_id_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif /* SERVER_MODE */
 
-static PARSER_NODE_BLOCK *parser_Node_blocks[HASH_NUMBER];
-static PARSER_NODE_FREE_LIST *parser_Node_free_lists[HASH_NUMBER];
-
 static int parser_id = 1;
 
-static PT_NODE *parser_create_node_block (const PARSER_CONTEXT * parser);
-static void pt_free_node_blocks (const PARSER_CONTEXT * parser);
+static PARSER_NODE_BLOCK *parser_create_node_block (const PARSER_CONTEXT * parser);
+static void pt_free_node_pool (PARSER_CONTEXT * parser);
 static PARSER_STRING_BLOCK *parser_create_string_block (PARSER_CONTEXT * parser, const int length);
 static void pt_free_one_string_block (PARSER_CONTEXT * parser, PARSER_STRING_BLOCK * block);
 static PARSER_STRING_BLOCK *pt_find_block_by_last_string (const PARSER_CONTEXT * parser, const char *old_string);
@@ -235,27 +230,36 @@ static char *pt_append_string_for (PARSER_CONTEXT * parser, const char *old_stri
 				   const int wrap_with_single_quote);
 static PARSER_VARCHAR *pt_append_bytes_for (PARSER_CONTEXT * parser, PARSER_VARCHAR * old_string, const char *new_tail,
 					    const int new_tail_length);
-static int pt_register_parser (const PARSER_CONTEXT * parser);
-static void pt_unregister_parser (const PARSER_CONTEXT * parser);
 static void pt_free_string_blocks (PARSER_CONTEXT * parser);
 
 /*
- * pt_create_node_block () - creates a new block of nodes, links the block
- * on the hash list for the parser, and returns the free list of new nodes
- *   return:
+ * parser_create_node_block () - creates a new block of nodes and links it on the parser's own list
+ *   return: the new block, none of whose nodes is handed out yet
  *   parser(in):
  */
-static PT_NODE *
+static PARSER_NODE_BLOCK *
 parser_create_node_block (const PARSER_CONTEXT * parser)
 {
-  int idhash, inode;
+  PARSER_NODE_POOL *pool = parser->node_pool;
   PARSER_NODE_BLOCK *block;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
+  int node_count;
+  size_t alloc_size;
 
-  block = (PARSER_NODE_BLOCK *) malloc (sizeof (PARSER_NODE_BLOCK));
+  if (pool->blocks == NULL)
+    {
+      node_count = NODE_BLOCK_FIRST_COUNT;
+    }
+  else if (pool->blocks->node_count * 2 < NODE_BLOCK_MAX_COUNT)
+    {
+      node_count = pool->blocks->node_count * 2;
+    }
+  else
+    {
+      node_count = NODE_BLOCK_MAX_COUNT;
+    }
+  alloc_size = offsetof (PARSER_NODE_BLOCK, nodes) + node_count * sizeof (PT_NODE);
 
+  block = (PARSER_NODE_BLOCK *) malloc (alloc_size);
   if (!block)
     {
       if (parser->jmp_env_active)
@@ -265,88 +269,52 @@ parser_create_node_block (const PARSER_CONTEXT * parser)
 	}
       else
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PARSER_NODE_BLOCK));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, alloc_size);
 	  return NULL;
 	}
     }
 
-  /* remember which parser allocated this block */
-  block->parser_id = parser->id;
+  /* nodes are handed out from the front as they are asked for, so no node is written before it is used */
+  block->node_count = node_count;
+  block->used_count = 0;
+  block->next = pool->blocks;
+  pool->blocks = block;
 
-  /* link blocks on the hash list for this id */
-  idhash = parser->id % HASH_NUMBER;
-#if defined(SERVER_MODE)
-  rv = pthread_mutex_lock (&blocks_lock);
-#endif /* SERVER_MODE */
-  block->next = parser_Node_blocks[idhash];
-  parser_Node_blocks[idhash] = block;
-
-  /* link nodes for free list */
-  for (inode = 1; inode < NODES_PER_BLOCK; inode++)
-    {
-      block->nodes[inode - 1].next = &block->nodes[inode];
-    }
-  block->nodes[NODES_PER_BLOCK - 1].next = NULL;
-
-#if defined(SERVER_MODE)
-  pthread_mutex_unlock (&blocks_lock);
-#endif /* SERVER_MODE */
-  /* return head of free list */
-  return &block->nodes[0];
+  return block;
 }
 
 /*
  * parser_create_node () - creates a new node for a given parser.
- * First it tries the parser's free list. If empty it adds a new
- * block of nodes to the free list
+ * It takes a node the parser freed first. Otherwise it takes the next unused node of the newest block,
+ * adding a block when that one is used up.
  *   return:
  *   parser(in):
  */
 PT_NODE *
 parser_create_node (const PARSER_CONTEXT * parser)
 {
-  int idhash;
-  PARSER_NODE_FREE_LIST *free_list;
+  PARSER_NODE_POOL *pool = parser->node_pool;
+  PARSER_NODE_BLOCK *block;
   PT_NODE *node;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
 
-  /* find free list for for this id */
-  idhash = parser->id % HASH_NUMBER;
-
-#if defined(SERVER_MODE)
-  rv = pthread_mutex_lock (&free_lists_lock);
-#endif /* SERVER_MODE */
-
-  free_list = parser_Node_free_lists[idhash];
-  while (free_list != NULL && free_list->parser_id != parser->id)
+  if (pool->free_nodes != NULL)
     {
-      free_list = free_list->next;
+      node = pool->free_nodes;
+      pool->free_nodes = node->next;
     }
-
-#if defined(SERVER_MODE)
-  pthread_mutex_unlock (&free_lists_lock);
-#endif /* SERVER_MODE */
-
-  if (free_list == NULL)
+  else
     {
-      /* this is an programming error ! The parser does not exist! */
-      return NULL;
-    }
-
-  if (free_list->node == NULL)
-    {
-      /* do not need to use mutex : only used by one parser(and one thread) */
-      free_list->node = parser_create_node_block (parser);
-      if (free_list->node == NULL)
+      block = pool->blocks;
+      if (block == NULL || block->used_count == block->node_count)
 	{
-	  return NULL;
+	  block = parser_create_node_block (parser);
+	  if (block == NULL)
+	    {
+	      return NULL;
+	    }
 	}
+      node = &block->nodes[block->used_count++];
     }
-
-  node = free_list->node;
-  free_list->node = free_list->node->next;
 
   node->parser_id = parser->id;	/* consistency check */
 
@@ -355,47 +323,23 @@ parser_create_node (const PARSER_CONTEXT * parser)
 
 
 /*
- * pt_free_node_blocks () - frees all node blocks allocated to this parser
+ * pt_free_node_pool () - frees all node blocks of this parser and its node pool
  *   return: none
  *   parser(in):
  */
 static void
-pt_free_node_blocks (const PARSER_CONTEXT * parser)
+pt_free_node_pool (PARSER_CONTEXT * parser)
 {
-  int idhash;
   PARSER_NODE_BLOCK *block;
-  PARSER_NODE_BLOCK **previous_block;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
 
-  /* unlink blocks on the hash list for this id */
-  idhash = parser->id % HASH_NUMBER;
-#if defined(SERVER_MODE)
-  rv = pthread_mutex_lock (&blocks_lock);
-#endif /* SERVER_MODE */
-  previous_block = &parser_Node_blocks[idhash];
-  block = *previous_block;
-
+  block = parser->node_pool->blocks;
   while (block != NULL)
     {
-      if (block->parser_id == parser->id)
-	{
-	  /* remove it from list, and free it */
-	  *previous_block = block->next;
-	  free_and_init (block);
-	}
-      else
-	{
-	  /* keep it, and move to next block pointer */
-	  previous_block = &block->next;
-	}
-      /* re-establish invariant */
-      block = *previous_block;
+      PARSER_NODE_BLOCK *next = block->next;
+      free_and_init (block);
+      block = next;
     }
-#if defined(SERVER_MODE)
-  pthread_mutex_unlock (&blocks_lock);
-#endif /* SERVER_MODE */
+  free_and_init (parser->node_pool);
 }
 
 /*
@@ -734,103 +678,6 @@ pt_append_bytes_for (PARSER_CONTEXT * parser, PARSER_VARCHAR * old_string, const
 }
 
 
-/*
- * pt_register_parser () - registers parser as existing by creating free list
- *   return: NO_ERROR on success, non-zero for ERROR
- *   parser(in):
- */
-static int
-pt_register_parser (const PARSER_CONTEXT * parser)
-{
-  int idhash;
-  PARSER_NODE_FREE_LIST *free_list;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
-
-  /* find free list for for this id */
-  idhash = parser->id % HASH_NUMBER;
-#if defined(SERVER_MODE)
-  rv = pthread_mutex_lock (&free_lists_lock);
-#endif /* SERVER_MODE */
-  free_list = parser_Node_free_lists[idhash];
-  while (free_list != NULL && free_list->parser_id != parser->id)
-    {
-      free_list = free_list->next;
-    }
-
-  if (free_list == NULL)
-    {
-      /* this is the first time this parser allocated a node. */
-      /* set up a free list. This will only be done once per parser. */
-
-      free_list = (PARSER_NODE_FREE_LIST *) calloc (sizeof (PARSER_NODE_FREE_LIST), 1);
-      if (free_list == NULL)
-	{
-#if defined(SERVER_MODE)
-	  pthread_mutex_unlock (&free_lists_lock);
-#endif /* SERVER_MODE */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PARSER_NODE_FREE_LIST));
-	  return ER_FAILED;
-	}
-      free_list->parser_id = parser->id;
-      free_list->next = parser_Node_free_lists[idhash];
-      parser_Node_free_lists[idhash] = free_list;
-    }
-  else
-    {
-#if defined(SERVER_MODE)
-      pthread_mutex_unlock (&free_lists_lock);
-#endif /* SERVER_MODE */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-      return ER_FAILED;
-    }
-#if defined(SERVER_MODE)
-  pthread_mutex_unlock (&free_lists_lock);
-#endif /* SERVER_MODE */
-  return NO_ERROR;
-}
-
-/*
- * pt_unregister_parser () - unregisters parser as existing,
- *                          or registers it as not existing
- *   return: none
- *   parser(in):
- */
-static void
-pt_unregister_parser (const PARSER_CONTEXT * parser)
-{
-  int idhash;
-  PARSER_NODE_FREE_LIST *free_list;
-  PARSER_NODE_FREE_LIST **previous_free_list;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
-
-  /* find free list for for this id */
-  idhash = parser->id % HASH_NUMBER;
-#if defined(SERVER_MODE)
-  rv = pthread_mutex_lock (&free_lists_lock);
-#endif /* SERVER_MODE */
-  previous_free_list = &parser_Node_free_lists[idhash];
-  free_list = *previous_free_list;
-  while (free_list != NULL && free_list->parser_id != parser->id)
-    {
-      previous_free_list = &free_list->next;
-      free_list = *previous_free_list;
-    }
-
-  if (free_list)
-    {
-      /* all is ok, remove the free list from the hash list of free lists. */
-      *previous_free_list = free_list->next;
-      free_and_init (free_list);
-    }
-#if defined(SERVER_MODE)
-  pthread_mutex_unlock (&free_lists_lock);
-#endif /* SERVER_MODE */
-}
-
 void
 parser_free_node_resources (PT_NODE * node)
 {
@@ -874,11 +721,7 @@ parser_free_node_resources (PT_NODE * node)
 void
 parser_free_node (const PARSER_CONTEXT * parser, PT_NODE * node)
 {
-  int idhash;
-  PARSER_NODE_FREE_LIST *free_list;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
+  PARSER_NODE_POOL *pool = parser->node_pool;
 
   if (node == NULL)
     {
@@ -891,28 +734,6 @@ parser_free_node (const PARSER_CONTEXT * parser, PT_NODE * node)
   if (node->node_type == PT_SPEC)
     {
       /* prevent same spec_id on a parser tree */
-      return;
-    }
-
-  /* find free list for for this id */
-  idhash = parser->id % HASH_NUMBER;
-#if defined(SERVER_MODE)
-  rv = pthread_mutex_lock (&free_lists_lock);
-#endif /* SERVER_MODE */
-  free_list = parser_Node_free_lists[idhash];
-  while (free_list != NULL && free_list->parser_id != parser->id)
-    {
-      free_list = free_list->next;
-    }
-
-#if defined(SERVER_MODE)
-  /* we can unlock mutex, since this free_list is only used by one parser */
-  pthread_mutex_unlock (&free_lists_lock);
-#endif /* SERVER_MODE */
-
-  if (free_list == NULL)
-    {
-      /* this is an programming error ! The parser does not exist! */
       return;
     }
 
@@ -934,8 +755,8 @@ parser_free_node (const PARSER_CONTEXT * parser, PT_NODE * node)
    */
   node->node_type = PT_LAST_NODE_NUMBER;
 
-  node->next = free_list->node;
-  free_list->node = node;
+  node->next = pool->free_nodes;
+  pool->free_nodes = node;
 }
 
 
@@ -1184,8 +1005,10 @@ parser_create_parser (void)
   pthread_mutex_unlock (&parser_id_lock);
 #endif /* SERVER_MODE */
 
-  if (pt_register_parser (parser) == ER_FAILED)
+  parser->node_pool = (PARSER_NODE_POOL *) calloc (1, sizeof (PARSER_NODE_POOL));
+  if (parser->node_pool == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PARSER_NODE_POOL));
       free_and_init (parser);
       return NULL;
     }
@@ -1197,6 +1020,7 @@ parser_create_parser (void)
   srand48_r (t.tv_usec, &rand_buf);
   lrand48_r (&rand_buf, &parser->lrand);
   drand48_r (&rand_buf, &parser->drand);
+  parser->rand_execution = parser->rand_executions = PT_RAND_OUTSIDE_EXECUTION;
   parser->uuidv7_last_ms = 0;
   parser->uuidv7_seq = 0;
   db_make_null (&parser->sys_datetime);
@@ -1245,11 +1069,17 @@ parser_free_parser (PARSER_CONTEXT * parser)
   /* free remote dblink cols */
   pt_free_dblink_remote_cols (parser);
 
+  /* free the queries pt_to_false_subquery () folded and kept for printing, and the values of their nodes */
+  if (parser->false_queries != NULL)
+    {
+      parser_free_tree (parser, parser->false_queries);
+      parser->false_queries = NULL;
+    }
+
   /* free string blocks */
   pt_free_string_blocks (parser);
   /* free node blocks */
-  pt_free_node_blocks (parser);
-  pt_unregister_parser (parser);
+  pt_free_node_pool (parser);
 
   if (parser->error_buffer)
     {
@@ -1359,6 +1189,7 @@ parser_free_lcks_classes (PARSER_CONTEXT * parser)
 	}
 
       free_and_init (parser->lcks_classes);
+      free_and_init (parser->lcks_need_subclasses);
       parser->num_lcks_classes = 0;
     }
 

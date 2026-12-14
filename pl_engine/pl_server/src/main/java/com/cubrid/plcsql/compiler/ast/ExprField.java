@@ -30,6 +30,7 @@
 
 package com.cubrid.plcsql.compiler.ast;
 
+import com.cubrid.plcsql.compiler.Misc;
 import com.cubrid.plcsql.compiler.type.Type;
 import com.cubrid.plcsql.compiler.visitor.AstVisitor;
 import org.antlr.v4.runtime.ParserRuleContext;
@@ -75,7 +76,7 @@ public class ExprField extends Expr implements AssignTarget {
             assert type == null;
             return String.format(
                     "getFieldWithName(%s_r%d, \"%s\")",
-                    record.name, record.decl.scope.level, fieldName);
+                    Misc.getJavaName(record.name), record.decl.scope.level, fieldName);
         }
     }
 

@@ -57,7 +57,7 @@ extern "C"
   { DB_NO_OIDS, DB_ROW_OIDS, DB_COLUMN_OIDS };
 
   enum OPEN_BUFFER_FLAGS
-  { PARSER_FOR_PLCSQL_STATIC_SQL = 0x1 };
+  { PARSER_FOR_PLCSQL_STATIC_SQL = 0x1, PARSER_FOR_IN_ONLY_BIND = 0x2 };
 
   extern int g_open_buffer_control_flags;
 
@@ -612,6 +612,7 @@ extern "C"
 
 /* sql query routines */
   extern DB_SESSION *db_open_buffer (const char *buffer);
+  extern DB_SESSION *db_open_buffer_copy (const char *buffer);
   extern DB_SESSION *db_open_file (FILE * file);
   extern DB_SESSION *db_open_file_name (const char *name);
   extern void db_init_lexer_lineno ();

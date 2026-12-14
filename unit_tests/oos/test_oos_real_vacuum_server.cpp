@@ -50,17 +50,25 @@
  * real vacuum-processable MVCC log records.
  */
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <mutex>
+#include <set>
 #include <thread>
+#include <utility>
 
 #include "fault_injection.h"
 #include "mvcc.h"
 #include "object_representation.h"
 #include "object_representation_sr.h"
+#include "scope_exit.hpp"
 #include "vacuum.h"
 #include "xserver_interface.h"
 
@@ -309,6 +317,37 @@ wait_for_vacuum (const std::function<bool ()> &pred, int timeout_sec)
   return pred ();
 }
 
+/* VFIDs as (volid, fileid) pairs */
+using vfid_set = std::set<std::pair<int, int>>;
+
+/* VFIDs of the heap files that the file tracker has marked deleted, which heap reuse can take. */
+static vfid_set
+marked_deleted_heap_files ()
+{
+  vfid_set vfids;
+  FILE *dump_fp = tmpfile ();
+  if (dump_fp == nullptr)
+    {
+      return vfids;
+    }
+  if (xfile_tracker_dump_file_list (thread_p, dump_fp, false) == NO_ERROR)
+    {
+      rewind (dump_fp);
+      /* each file starts a line with "volid|fileid npages type", and a marked-deleted heap adds "Marked as deleted" */
+      char line[1024];
+      int volid, fileid;
+      while (fgets (line, sizeof (line), dump_fp) != nullptr)
+	{
+	  if (strstr (line, "Marked as deleted") != nullptr && sscanf (line, "%d|%d", &volid, &fileid) == 2)
+	    {
+	      vfids.emplace (volid, fileid);
+	    }
+	}
+    }
+  fclose (dump_fp);
+  return vfids;
+}
+
 /* Pre-shaped scancache so the DML paths never call heap_get_class_info:
  * the borrowed class OID maps to db_user's REAL heap in the hfid cache,
  * not to this test heap, so the class-info path must be avoided. */
@@ -337,6 +376,13 @@ class OosRealVacuum : public ::testing::Test
     OID class_oid;
     HEAP_SCANCACHE scan_cache;
 
+    /* A heap that reuses slots (FILE_HEAP_REUSE_SLOTS): vacuum frees removed slots for reuse and removes emptied
+     * pages from the heap. */
+    virtual bool heap_reuses_slots () const
+    {
+      return false;
+    }
+
     void SetUp () override
     {
       HFID_SET_NULL (&hfid);
@@ -349,7 +395,7 @@ class OosRealVacuum : public ::testing::Test
       ASSERT_FALSE (OID_ISNULL (&class_oid));
       ASSERT_FALSE (mvcc_is_mvcc_disabled_class (&class_oid));
 
-      ASSERT_EQ (xheap_create (thread_p, &hfid, &class_oid, false), NO_ERROR);
+      ASSERT_EQ (xheap_create (thread_p, &hfid, &class_oid, heap_reuses_slots ()), NO_ERROR);
       ASSERT_TRUE (heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, true));
       ASSERT_FALSE (VFID_ISNULL (&oos_vfid));
       commit_current_tran ();
@@ -835,6 +881,141 @@ TEST_F (OosRealVacuum, UpdateSnapshotBlocksOldVersionReclaim)
 }
 
 // ============================================================================
+// TC-R6b: An UPDATE by a transaction older than a heap DROP is reclaimed in a new heap (CBRD-27982)
+//
+// DROP TABLE of a DONT_REUSE_OID class keeps its FILE_HEAP file, marks it deleted for reuse, and adds the
+// dropped-file entry (VFID, D), where D is the next MVCCID at the drop's commit. Vacuum skips every record of that
+// VFID whose MVCCID precedes D. A transaction T that took its MVCCID before the drop and is still active can write
+// a heap created after the drop. If that heap reused the dropped file, the RVOOS_NOTIFY_VACUUM of T's UPDATE
+// carries the dropped VFID and an MVCCID before D: vacuum skipped it and the dropped chain leaked. The dropped
+// file must not be reused while T is active, and must be reusable again after T ends.
+// ============================================================================
+TEST_F (OosRealVacuum, PreDropTransactionUpdateInNewHeapIsReclaimed)
+{
+  const int worker_idx = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  /* T takes its MVCCID before the drop and stays active through it. */
+  TRAN_STATE t_state;
+  const int t_idx = logtb_assign_tran_index (thread_p, NULL_TRANID, TRAN_ACTIVE, NULL, &t_state,
+		    TRAN_LOCK_INFINITE_WAIT, TRAN_READ_COMMITTED);
+  ASSERT_NE (t_idx, NULL_TRAN_INDEX);
+  const MVCCID t_mvccid = logtb_get_current_mvccid (thread_p);
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, worker_idx);
+
+  /* Release T and destroy the new heaps also when an ASSERT ends the test early. */
+  bool t_released = false;
+  std::vector<HFID> new_hfids;
+  scope_exit end_t_and_destroy_new_heaps ([&] () noexcept
+  {
+    if (!t_released)
+      {
+	LOG_SET_CURRENT_TRAN_INDEX (thread_p, t_idx);
+	(void) log_abort (thread_p, t_idx);
+	logtb_release_tran_index (thread_p, t_idx);
+	LOG_SET_CURRENT_TRAN_INDEX (thread_p, worker_idx);
+      }
+    for (const HFID &new_hfid : new_hfids)
+      {
+	(void) xheap_destroy (thread_p, &new_hfid, &class_oid);
+	(void) xtran_server_commit (thread_p, false);
+      }
+  });
+
+  /* Drop a FILE_HEAP heap as DROP TABLE does (locator_remove_class): its file is marked deleted, not destroyed. */
+  HFID dropped_hfid;
+  ASSERT_EQ (xheap_create (thread_p, &dropped_hfid, &class_oid, false), NO_ERROR);
+  commit_current_tran ();
+  ASSERT_EQ (xheap_destroy_newly_created (thread_p, &dropped_hfid, &class_oid, false), NO_ERROR);
+  commit_current_tran ();
+
+  bool t_records_skipped = false;
+  ASSERT_EQ (vacuum_is_file_dropped (thread_p, &t_records_skipped, &dropped_hfid.vfid, t_mvccid), NO_ERROR);
+  ASSERT_TRUE (t_records_skipped) << "vacuum must treat T's records of the dropped VFID as the dropped file's";
+
+  /* Heap reuse scans the marked-deleted heap files in tracker order and takes the first one it may reuse, so the
+   * ones that other tests left can come before the dropped file. Take them as the reuse candidates. */
+  const vfid_set candidates = marked_deleted_heap_files ();
+  ASSERT_EQ (candidates.count ({dropped_hfid.vfid.volid, dropped_hfid.vfid.fileid}), 1U)
+      << "the dropped heap file is not in the tracker dump as marked deleted";
+
+  auto create_heap =[this, &new_hfids] ()
+  {
+    HFID new_hfid;
+    if (xheap_create (thread_p, &new_hfid, &class_oid, false) != NO_ERROR)
+      {
+	return false;
+      }
+    (void) xtran_server_commit (thread_p, false);
+    new_hfids.push_back (new_hfid);
+    return true;
+  };
+
+  /* Each new heap that reuses another candidate removes it. A new heap that is not a candidate is a new file: the
+   * scan rejected every candidate, the dropped file included. So the loop examines the dropped file before it
+   * ends, whatever the number of candidates before it. */
+  bool reused_while_t_active = false;
+  bool dropped_file_rejected = false;
+  for (size_t i = 0; i <= candidates.size () && !reused_while_t_active && !dropped_file_rejected; i++)
+    {
+      ASSERT_TRUE (create_heap ());
+      const VFID &new_vfid = new_hfids.back ().vfid;
+      reused_while_t_active = VFID_EQ (&new_vfid, &dropped_hfid.vfid);
+      dropped_file_rejected = candidates.count ({new_vfid.volid, new_vfid.fileid}) == 0;
+    }
+  ASSERT_TRUE (reused_while_t_active || dropped_file_rejected) << "no new heap examined the dropped heap file";
+
+  /* The fixture works on the last new heap from here. TearDown destroys it; the scope guard destroys the fixture's
+   * own heap with the other new heaps. */
+  (void) heap_scancache_end (thread_p, &scan_cache);
+  std::swap (hfid, new_hfids.back ());
+  ASSERT_TRUE (heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, true));
+  commit_current_tran ();
+  start_heap_scan_cache (hfid, class_oid, scan_cache);
+
+  OID heap_oid, old_oos_oid;
+  ASSERT_NO_FATAL_FAILURE (insert_row_with_oos (test_oos_utils::make_repeated_pattern_string (4096), heap_oid,
+			   old_oos_oid));
+
+  /* T updates the row and commits, which logs RVOOS_NOTIFY_VACUUM for the old chain under T's MVCCID. On a fatal
+   * failure in the helper, the test ends here and the scope guard aborts and releases T. */
+  OID new_oos_oid;
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, t_idx);
+  ASSERT_NO_FATAL_FAILURE (update_row_to_new_oos (heap_oid, test_oos_utils::make_repeated_pattern_string (4096),
+			   new_oos_oid));
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, worker_idx);
+  logtb_release_tran_index (thread_p, t_idx);
+  t_released = true;
+
+  EXPECT_TRUE (wait_for_vacuum ([this, &old_oos_oid] { return oos_unreadable (old_oos_oid); }, 30))
+      << "vacuum skipped the chain that T's UPDATE dropped in heap file " << hfid.vfid.volid << "|" << hfid.vfid.fileid
+      << (VFID_EQ (&hfid.vfid, &dropped_hfid.vfid) ? ", which reuses the dropped file" : "");
+  EXPECT_FALSE (oos_unreadable (new_oos_oid)) << "vacuum reclaimed the chain of the row's live version";
+  EXPECT_FALSE (reused_while_t_active)
+      << "a new heap reused the dropped heap file while T, whose MVCCID precedes the drop, was active";
+  if (reused_while_t_active)
+    {
+      /* the dropped file is in use, so the check below that it is reusable again would only add a false failure */
+      return;
+    }
+
+  /* With T gone, the dropped file is reusable again once the oldest visible MVCCID passes the drop. Wait with the
+   * check that heap reuse makes. */
+  EXPECT_TRUE (wait_for_vacuum ([&dropped_hfid]
+  {
+    bool is_dropped = true;
+    return (vacuum_is_file_dropped (thread_p, &is_dropped, &dropped_hfid.vfid,
+				    log_Gl.mvcc_table.get_global_oldest_visible ()) == NO_ERROR && !is_dropped);
+  }, 30));
+  bool reused_after_t = false;
+  for (size_t i = 0; i <= candidates.size () && !reused_after_t; i++)
+    {
+      ASSERT_TRUE (create_heap ());
+      reused_after_t = VFID_EQ (&new_hfids.back ().vfid, &dropped_hfid.vfid);
+    }
+  EXPECT_TRUE (reused_after_t) << "the dropped heap file was not reused after T ended";
+}
+
+// ============================================================================
 // TC-R7: Negative control — a live (never-deleted) row's OOS is never reclaimed
 //
 // Nothing else proves the drains are CAUSED by vacuum reclaiming dead versions
@@ -1043,7 +1224,7 @@ TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
 
   VPID last_vpid = VPID_INITIALIZER;
   PGBUF_WATCHER last_watcher;
-  ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &last_vpid, &last_watcher), NO_ERROR);
+  ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &last_vpid, &last_watcher, NULL), NO_ERROR);
   HEAP_OPERATION_CONTEXT insert_ctx;
   heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &heap_rec, &scan_cache);
   ASSERT_EQ (heap_insert_logical (thread_p, &insert_ctx, &last_watcher), NO_ERROR);
@@ -1091,7 +1272,7 @@ TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
 	  /* Only now is the allocator safe to run: with the last page held by vacuum it would block. */
 	  VPID next_vpid = VPID_INITIALIZER;
 	  PGBUF_WATCHER next_watcher;
-	  allocation_finished = heap_alloc_new_pages (thread_p, &hfid, 1, &next_vpid, &next_watcher) == NO_ERROR;
+	  allocation_finished = heap_alloc_new_pages (thread_p, &hfid, 1, &next_vpid, &next_watcher, NULL) == NO_ERROR;
 	  if (allocation_finished)
 	    {
 	      pgbuf_ordered_unfix (thread_p, &next_watcher);
@@ -1426,7 +1607,7 @@ class OosRealVacuumHeaderHeld : public OosRealVacuum
 
       VPID home_vpid = VPID_INITIALIZER;
       PGBUF_WATCHER home_watcher;
-      ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &home_vpid, &home_watcher), NO_ERROR);
+      ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &home_vpid, &home_watcher, NULL), NO_ERROR);
       HEAP_OPERATION_CONTEXT insert_ctx;
       heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &heap_rec, &scan_cache);
       ASSERT_EQ (heap_insert_logical (thread_p, &insert_ctx, &home_watcher), NO_ERROR);
@@ -2091,6 +2272,675 @@ TEST_F (OosRealVacuumUpdateNotify, CommittedUpdateReturnsThePageItsDroppedChainE
   }, 10)) << "the emptied page was not returned by the fast path: pages before " << before.num_user_pages
 	  << ", after " << after.num_user_pages;
   expect_value (new_oos_oid, max_chunk + 1, "the new version's chain must survive");
+}
+
+// ============================================================================
+// TC-R16: A wait that times out while vacuum reclaims a committed UPDATE's dropped chain leaves the log block for
+// a later run instead of stopping the server; any other reclaim failure still stops it (CBRD-28377)
+//
+// QA saw a vacuum worker wait 300 seconds for a free page buffer in the reclaimer, get ER_CSS_PTHREAD_COND_TIMEDOUT
+// (-1123), and stop the server (LOG FATAL ERROR). Leaving the block unfinished reruns the reclaimer, which finishes
+// the linked prefix the failure left (ADR-0008 decision 3), just as restart recovery would.
+// ============================================================================
+class OosRealVacuumReclaimFault : public OosRealVacuumUpdateNotify
+{
+  protected:
+    size_t server_log_start = 0;
+
+    /* Written by the vacuum worker through the hook, read by the test thread. */
+    static std::atomic<int> fail_stops;
+    static std::atomic<int> fail_stop_error;
+
+    static void record_fail_stop (int error)
+    {
+      fail_stops++;
+      fail_stop_error = error;
+    }
+
+    void SetUp () override
+    {
+      OosRealVacuumUpdateNotify::SetUp ();
+      server_log_start = server_log ().size ();
+      fail_stops = 0;
+      fail_stop_error = NO_ERROR;
+      /* The hook replaces the server stop, so a case that expects no stop still runs to its end if one happens. */
+      oos_test_set_reclaim_fail_stop_hook (record_fail_stop);
+    }
+
+    void TearDown () override
+    {
+      oos_test_fail_reclaim_after_chunk_deletes (-1);
+      oos_test_set_reclaim_fail_stop_hook (NULL);
+      OosRealVacuumUpdateNotify::TearDown ();
+    }
+
+    /* The server error log written since this case started. */
+    std::string server_log ()
+    {
+      std::ifstream in (er_get_msglog_filename ());
+      std::string text ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char> ());
+      return text.size () >= server_log_start ? text.substr (server_log_start) : text;
+    }
+
+    int reclaim_deferrals ()
+    {
+      return count_occurrences (server_log (), "CODE = " + std::to_string (ER_VACUUM_OOS_RECLAIM_DEFERRED) + ",");
+    }
+
+    /* The OOS OIDs of a chain's chunks, head first, read from its links. */
+    std::vector<OID> chain_chunk_oids (const OID &head)
+    {
+      std::vector<OID> oids;
+      for (OID oid = head; !OID_ISNULL (&oid) && oids.size () < 16;)
+	{
+	  oids.push_back (oid);
+	  VPID vpid = {oid.pageid, oid.volid};
+	  PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+	  if (page_ptr == NULL)
+	    {
+	      ADD_FAILURE () << "cannot fix the page of chunk " << oids.size () - 1;
+	      break;
+	    }
+	  RECDES chunk;
+	  OOS_RECORD_HEADER header;
+	  const bool found = spage_get_record (thread_p, page_ptr, oid.slotid, &chunk, PEEK) == S_SUCCESS;
+	  if (found)
+	    {
+	      std::memcpy (&header, chunk.data, OOS_RECORD_HEADER_SIZE);
+	    }
+	  pgbuf_unfix_and_init (thread_p, page_ptr);
+	  if (!found)
+	    {
+	      ADD_FAILURE () << "chunk " << oids.size () - 1 << " is missing";
+	      break;
+	    }
+	  oid = header.next_chunk_oid;
+	}
+      return oids;
+    }
+
+    /* Waits with an unconditional latch, so a busy page is not taken for an empty one. */
+    bool chunk_present (const OID &oid)
+    {
+      bool exists = false;
+      const int error = oos_chunk_exists (thread_p, oid, &exists);
+      er_clear ();
+      return error != NO_ERROR || exists;
+    }
+
+    bool all_chunks_gone (const std::vector<OID> &chunks)
+    {
+      for (const OID &oid : chunks)
+	{
+	  if (chunk_present (oid))
+	    {
+	      return false;
+	    }
+	}
+      return true;
+    }
+
+    /* Updates a row whose value takes three chunks, commits, arms a failure with error after the reclaimer deleted
+     * the tail chunk, and closes the UPDATE's log block. The failure leaves the head and the middle chunk, which only
+     * a rerun of the block deletes. */
+    void update_three_chunk_row_failing_after_tail (int error, std::vector<OID> &old_chunks, OID &new_oos_oid)
+    {
+      const int max_chunk = bridge_oos_get_max_chunk_size_within_page ();
+      const std::string value = test_oos_utils::make_repeated_pattern_string (2 * max_chunk + 100);
+      OID heap_oid, old_oos_oid;
+      insert_row_with_oos (value, heap_oid, old_oos_oid);
+      old_chunks = chain_chunk_oids (old_oos_oid);
+      ASSERT_EQ (old_chunks.size (), 3U) << "the value must take three chunks";
+
+      update_row_uncommitted (heap_oid, value, new_oos_oid);
+      const VACUUM_LOG_BLOCKID update_block = current_log_blockid ();
+      commit_current_tran ();
+      /* Vacuum reaches the UPDATE's notification only after the block closes. The filler inserts plain rows, so no
+       * other reclaim consumes the one-shot failure first. */
+      oos_test_fail_reclaim_after_chunk_deletes (1, error);
+      close_log_block_containing (hfid, class_oid, scan_cache, update_block);
+    }
+};
+
+std::atomic<int> OosRealVacuumReclaimFault::fail_stops { 0 };
+std::atomic<int> OosRealVacuumReclaimFault::fail_stop_error { NO_ERROR };
+
+TEST_F (OosRealVacuumReclaimFault, BufferWaitTimeoutDefersTheBlockAndTheRerunFinishesTheChain)
+{
+  std::vector<OID> old_chunks;
+  OID new_oos_oid;
+  update_three_chunk_row_failing_after_tail (ER_CSS_PTHREAD_COND_TIMEDOUT, old_chunks, new_oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+
+  /* The failed run deleted only the tail; the head and the middle chunk go only in a rerun. */
+  const bool reclaimed = wait_for_vacuum ([this, &old_chunks] { return all_chunks_gone (old_chunks); }, 60);
+  const int deferrals = reclaim_deferrals ();
+  printf ("[CBRD-28377] -1123 in the notification reclaim: stops %d, deferrals %d, every chunk reclaimed %d\n",
+	  fail_stops.load (), deferrals, (int) reclaimed);
+  fflush (stdout);
+
+  EXPECT_EQ (fail_stops, 0) << "a wait for a free buffer that timed out stopped the server (error "
+			    << fail_stop_error << ")";
+  EXPECT_GE (deferrals, 1) << "vacuum did not leave the log block for a later run";
+  EXPECT_TRUE (reclaimed) << "the rerun did not finish the dropped chain";
+  expect_value (new_oos_oid, 2 * bridge_oos_get_max_chunk_size_within_page () + 101,
+		"the new version's chain must survive");
+}
+
+TEST_F (OosRealVacuumReclaimFault, PageLatchTimeoutDefersTheBlockAndTheRerunFinishesTheChain)
+{
+  std::vector<OID> old_chunks;
+  OID new_oos_oid;
+  /* What er_errid () holds after pgbuf_timed_sleep times out a page latch wait of a thread with an infinite wait. */
+  update_three_chunk_row_failing_after_tail (ER_LK_UNILATERALLY_ABORTED, old_chunks, new_oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+
+  const bool reclaimed = wait_for_vacuum ([this, &old_chunks] { return all_chunks_gone (old_chunks); }, 60);
+
+  EXPECT_EQ (fail_stops, 0) << "a page latch timeout stopped the server (error " << fail_stop_error << ")";
+  EXPECT_GE (reclaim_deferrals (), 1) << "vacuum did not leave the log block for a later run";
+  EXPECT_TRUE (reclaimed) << "the rerun did not finish the dropped chain";
+  expect_value (new_oos_oid, 2 * bridge_oos_get_max_chunk_size_within_page () + 101,
+		"the new version's chain must survive");
+}
+
+TEST_F (OosRealVacuumReclaimFault, OtherReclaimFailureStillStopsTheServer)
+{
+  std::vector<OID> old_chunks;
+  OID new_oos_oid;
+  update_three_chunk_row_failing_after_tail (ER_GENERIC_ERROR, old_chunks, new_oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+
+  const bool stopped = wait_for_vacuum ([] { return fail_stops > 0; }, 60);
+  EXPECT_TRUE (stopped) << "a reclaim failure that is not a timed-out wait must stop the server";
+  EXPECT_EQ (fail_stop_error, ER_GENERIC_ERROR);
+  EXPECT_EQ (reclaim_deferrals (), 0) << "a reclaim failure that is not a timed-out wait was deferred";
+  /* The hook returns where the server would stop. vacuum_oos_reclaim_notified_chains then takes the error for a
+   * failed OOS file lookup and leaves the block for a later run, which here stands in for the run after the
+   * restart. */
+  EXPECT_TRUE (wait_for_vacuum ([this, &old_chunks] { return all_chunks_gone (old_chunks); }, 60))
+      << "the rerun did not finish the dropped chain";
+}
+
+// ============================================================================
+// TC-R17: Vacuum releases the heap pages of a removed row before the row's OOS reclaim runs (CBRD-28022)
+//
+// The sysop that removes a row with OOS values runs the OOS reclaim as its commit postpone, and the reclaim deletes
+// every chunk of the row's chains. Vacuum held the row's home page, and the forward page of a relocated row, until
+// the reclaim ended. When the home page is the heap header page, every INSERT that allocates a heap page or
+// synchronizes the best space waited for the whole reclaim. A unit-test hook holds the vacuum worker in the reclaim
+// while the test thread latches the row's heap pages and allocates a heap page for an INSERT.
+// ============================================================================
+class OosRealVacuumReclaimHold : public OosRealVacuum
+{
+  public:
+    /* The hold, which OosRealVacuumHeaderHeldReclaimHold also uses. Written by the vacuum worker through the hook and
+     * by the test thread, under hold_mutex. */
+    static std::mutex hold_mutex;
+    static std::condition_variable hold_cv;
+    static bool held;
+    static bool released;
+
+    /* Holds a vacuum worker's reclaim until the test releases it, at most 20 seconds so that a failed case still ends
+     * within the ctest timeout. */
+    static void hold_reclaim (THREAD_ENTRY *worker_thread_p)
+    {
+      if (!vacuum_is_thread_vacuum_worker (worker_thread_p))
+	{
+	  return;
+	}
+      std::unique_lock<std::mutex> lock (hold_mutex);
+      held = true;
+      hold_cv.notify_all ();
+      hold_cv.wait_for (lock, std::chrono::seconds (20), [] { return released; });
+    }
+
+    static bool reclaim_held ()
+    {
+      std::lock_guard<std::mutex> lock (hold_mutex);
+      return held;
+    }
+
+    static void release_reclaim ()
+    {
+      std::lock_guard<std::mutex> lock (hold_mutex);
+      released = true;
+      hold_cv.notify_all ();
+    }
+
+    static void reset_hold ()
+    {
+      std::lock_guard<std::mutex> lock (hold_mutex);
+      held = false;
+      released = false;
+    }
+
+  protected:
+    void SetUp () override
+    {
+      OosRealVacuum::SetUp ();
+      reset_hold ();
+    }
+
+    void TearDown () override
+    {
+      release_reclaim ();
+      oos_test_set_reclaim_postpone_hook (NULL);
+      OosRealVacuum::TearDown ();
+    }
+
+    /* Arms the hook, then deletes the row and waits until vacuum holds in its reclaim. */
+    bool delete_and_hold_reclaim (OID &heap_oid)
+    {
+      oos_test_set_reclaim_postpone_hook (hold_reclaim);
+      delete_row_and_close_block (heap_oid);
+      return !HasFatalFailure () && wait_for_vacuum ([] { return reclaim_held (); }, 30);
+    }
+
+    /* True if a conditional WRITE latch on the page succeeds within msecs. A vacuum worker that holds the page through
+     * the reclaim keeps it for the whole hold, so every try fails. */
+    static bool page_latchable_within (const VPID &vpid, int msecs)
+    {
+      const auto deadline = std::chrono::steady_clock::now () + std::chrono::milliseconds (msecs);
+      do
+	{
+	  PAGE_PTR page = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
+	  if (page != NULL)
+	    {
+	      pgbuf_unfix_and_init (thread_p, page);
+	      return true;
+	    }
+	  er_clear ();
+	  std::this_thread::sleep_for (std::chrono::milliseconds (20));
+	}
+      while (std::chrono::steady_clock::now () < deadline);
+      return false;
+    }
+
+    /* What an INSERT does when no heap page has room: allocate one, which latches the heap header and the last heap
+     * page with WRITE latches and waits for them (heap_alloc_new_pages), then insert into it. Called only once the
+     * header is known to be free, so a wrong release cannot hang the case. */
+    bool insert_into_new_page (OID &oid_out)
+    {
+      RECDES plain_rec {};
+      if (build_plain_heap_recdes (64, plain_rec) != NO_ERROR)
+	{
+	  return false;
+	}
+      test_oos_utils::auto_freed_recdes_ptr defer_plain (&plain_rec, recdes_free_data_area);
+      return insert_into_new_page (plain_rec, oid_out);
+    }
+
+    bool insert_into_new_page (RECDES &rec, OID &oid_out)
+    {
+      VPID new_vpid = VPID_INITIALIZER;
+      PGBUF_WATCHER new_watcher;
+      if (heap_alloc_new_pages (thread_p, &hfid, 1, &new_vpid, &new_watcher, NULL) != NO_ERROR)
+	{
+	  er_clear ();
+	  return false;
+	}
+      HEAP_OPERATION_CONTEXT insert_ctx;
+      heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &rec, &scan_cache);
+      const bool inserted = heap_insert_logical (thread_p, &insert_ctx, &new_watcher) == NO_ERROR;
+      if (new_watcher.pgptr != NULL)
+	{
+	  pgbuf_ordered_unfix (thread_p, &new_watcher);
+	}
+      oid_out = insert_ctx.res_oid;
+      er_clear ();
+      return inserted;
+    }
+};
+
+std::mutex OosRealVacuumReclaimHold::hold_mutex;
+std::condition_variable OosRealVacuumReclaimHold::hold_cv;
+bool OosRealVacuumReclaimHold::held = false;
+bool OosRealVacuumReclaimHold::released = false;
+
+TEST_F (OosRealVacuumReclaimHold, HeaderPageHomeIsFreeWhileTheReclaimRuns)
+{
+  /* a chain of several chunks, so the reclaim has more than one delete to do */
+  OID heap_oid = OID_INITIALIZER, oos_oid = OID_INITIALIZER;
+  insert_row_with_oos (test_oos_utils::make_repeated_pattern_string (3 * bridge_oos_get_max_chunk_size_within_page ()),
+		       heap_oid, oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+  ASSERT_EQ (heap_oid.pageid, hfid.hpgid) << "the row must live on the heap header page, as in the report";
+
+  ASSERT_TRUE (delete_and_hold_reclaim (heap_oid)) << "vacuum never reached the OOS reclaim of the deleted row";
+
+  const VPID header_vpid = { hfid.hpgid, hfid.vfid.volid };
+  const bool header_free = page_latchable_within (header_vpid, 2000);
+  OID new_oid = OID_INITIALIZER;
+  bool inserted = false;
+  double insert_secs = -1;
+  if (header_free)
+    {
+      const auto start = std::chrono::steady_clock::now ();
+      inserted = insert_into_new_page (new_oid);
+      insert_secs = std::chrono::duration<double> (std::chrono::steady_clock::now () - start).count ();
+    }
+  const bool still_held = reclaim_held () && oos_live_recs () > 0;
+  release_reclaim ();
+  commit_current_tran ();
+
+  EXPECT_TRUE (header_free) << "vacuum held the heap header page, the deleted row's home, through the OOS reclaim";
+  EXPECT_TRUE (!header_free || inserted) << "an INSERT into a new heap page failed while the reclaim ran";
+  EXPECT_LT (insert_secs, 10.0) << "the INSERT waited for the OOS reclaim";
+  EXPECT_TRUE (still_held) << "the reclaim was not held while the test looked";
+
+  EXPECT_TRUE (wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 30))
+      << "the reclaim did not finish after the hold";
+  EXPECT_EQ (oos_live_recs (), 0) << "the reclaim left chunks of the chain";
+  EXPECT_TRUE (row_removed (slot_record_type (heap_oid))) << "the deleted row is still in its slot";
+  if (inserted)
+    {
+      EXPECT_EQ (slot_record_type (new_oid), (int) REC_HOME) << "the row inserted during the reclaim was lost";
+    }
+}
+
+TEST_F (OosRealVacuumReclaimHold, RelocatedRowHomeAndForwardPagesAreFreeWhileTheReclaimRuns)
+{
+  OID heap_oid = OID_INITIALIZER, old_oos_oid = OID_INITIALIZER;
+  insert_row_with_oos (test_oos_utils::make_repeated_pattern_string (4096), heap_oid, old_oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+  ASSERT_EQ (heap_oid.pageid, hfid.hpgid) << "the row must live on the heap header page, as in the report";
+
+  /* Take the rest of the header page, so the grown row moves to another page. */
+  {
+    const VPID header_vpid = { hfid.hpgid, hfid.vfid.volid };
+    PGBUF_WATCHER header_watcher;
+    PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &hfid);
+    ASSERT_EQ (pgbuf_ordered_fix (thread_p, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher), NO_ERROR);
+    RECDES filler_rec {};
+    ASSERT_EQ (build_plain_heap_recdes (DB_ALIGN (spage_get_free_space (thread_p, header_watcher.pgptr) - 256,
+					INT_ALIGNMENT), filler_rec), NO_ERROR);
+    test_oos_utils::auto_freed_recdes_ptr defer_filler (&filler_rec, recdes_free_data_area);
+    HEAP_OPERATION_CONTEXT ctx;
+    heap_create_insert_context (&ctx, &hfid, &class_oid, &filler_rec, &scan_cache);
+    ASSERT_EQ (heap_insert_logical (thread_p, &ctx, &header_watcher), NO_ERROR);
+    ASSERT_EQ (ctx.res_oid.pageid, hfid.hpgid);
+    commit_current_tran ();
+  }
+
+  /* The heap relocates a row that grows past the free space of its page. */
+  RECDES oos_rec {};
+  ASSERT_EQ (test_oos_utils::from_string_into_recdes (test_oos_utils::make_repeated_pattern_string (
+		     3 * bridge_oos_get_max_chunk_size_within_page ()), oos_rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_oos (&oos_rec, recdes_free_data_area);
+  OID oos_oid = OID_INITIALIZER;
+  ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, oos_rec, oos_oid), NO_ERROR);
+  RECDES grown_rec {};
+  ASSERT_EQ (build_heap_recdes_with_oos ({oos_oid}, { (INT64) oos_rec.length}, grown_rec, 2048), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_grown (&grown_rec, recdes_free_data_area);
+  ASSERT_EQ (heap_update_mvcc (hfid, class_oid, scan_cache, heap_oid, grown_rec), NO_ERROR);
+  const VACUUM_LOG_BLOCKID update_block = current_log_blockid ();
+  commit_current_tran ();
+  ASSERT_EQ (slot_record_type (heap_oid), (int) REC_RELOCATION);
+  const PAGEID forward_pageid = forward_page_of (heap_oid);
+  ASSERT_NE (forward_pageid, NULL_PAGEID);
+  ASSERT_NE (forward_pageid, hfid.hpgid) << "the forward record must not live on the header page";
+
+  /* Let vacuum finish the update first, so the only reclaim postpone left is the one of the delete. */
+  close_log_block_containing (hfid, class_oid, scan_cache, update_block);
+  ASSERT_TRUE (wait_for_vacuum ([this, &old_oos_oid] { return oos_unreadable (old_oos_oid); }, 30))
+      << "vacuum did not reclaim the superseded version's OOS value";
+
+  ASSERT_TRUE (delete_and_hold_reclaim (heap_oid)) << "vacuum never reached the OOS reclaim of the deleted row";
+
+  const VPID home_vpid = { hfid.hpgid, hfid.vfid.volid };
+  const VPID forward_vpid = { forward_pageid, hfid.vfid.volid };
+  const bool home_free = page_latchable_within (home_vpid, 2000);
+  const bool forward_free = page_latchable_within (forward_vpid, 2000);
+  const bool still_held = reclaim_held () && !oos_unreadable (oos_oid);
+  release_reclaim ();
+
+  EXPECT_TRUE (home_free) << "vacuum held the relocated row's home page (the heap header) through the OOS reclaim";
+  EXPECT_TRUE (forward_free) << "vacuum held the relocated row's forward page through the OOS reclaim";
+  EXPECT_TRUE (still_held) << "the reclaim was not held while the test looked";
+
+  EXPECT_TRUE (wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 30))
+      << "the reclaim did not finish after the hold";
+  EXPECT_TRUE (row_removed (slot_record_type (heap_oid))) << "the deleted row is still in its home slot";
+}
+
+/* A heap that reuses slots, so that vacuum may remove a page that the removal of a record emptied. */
+class OosRealVacuumReclaimHoldReusable : public OosRealVacuumReclaimHold
+{
+  protected:
+    bool heap_reuses_slots () const override
+    {
+      return true;
+    }
+};
+
+TEST_F (OosRealVacuumReclaimHoldReusable, HomePageRemovedWhileTheReclaimRunsEndsTheJobCleanly)
+{
+  /* The row is the only record of a page other than the header page, so its removal empties the page. */
+  RECDES oos_rec {};
+  ASSERT_EQ (test_oos_utils::from_string_into_recdes (test_oos_utils::make_repeated_pattern_string (4096), oos_rec),
+	     NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_oos (&oos_rec, recdes_free_data_area);
+  OID oos_oid = OID_INITIALIZER;
+  ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, oos_rec, oos_oid), NO_ERROR);
+  RECDES heap_rec {};
+  ASSERT_EQ (build_heap_recdes_with_oos ({oos_oid}, { (INT64) oos_rec.length}, heap_rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_heap (&heap_rec, recdes_free_data_area);
+  OID heap_oid = OID_INITIALIZER;
+  ASSERT_TRUE (insert_into_new_page (heap_rec, heap_oid));
+  commit_current_tran ();
+  ASSERT_NE (heap_oid.pageid, hfid.hpgid) << "the row must not live on the header page, which is never removed";
+  const VPID home_vpid = { heap_oid.pageid, heap_oid.volid };
+
+  /* The rows that move the log forward go to another heap, so the home page keeps only the row. */
+  HFID filler_hfid = HFID_INITIALIZER;
+  ASSERT_EQ (xheap_create (thread_p, &filler_hfid, &class_oid, false), NO_ERROR);
+  commit_current_tran ();
+  HEAP_SCANCACHE filler_cache;
+  start_heap_scan_cache (filler_hfid, class_oid, filler_cache);
+
+  oos_test_set_reclaim_postpone_hook (hold_reclaim);
+  ASSERT_EQ (heap_delete_mvcc (hfid, class_oid, scan_cache, heap_oid), NO_ERROR);
+  const MVCCID delete_mvccid = logtb_get_current_mvccid (thread_p);
+  const VACUUM_LOG_BLOCKID delete_block = current_log_blockid ();
+  commit_current_tran ();
+  close_log_block_containing (filler_hfid, class_oid, filler_cache, delete_block);
+  const bool held_in_reclaim = !HasFatalFailure () && wait_for_vacuum ([] { return reclaim_held (); }, 30);
+
+  /* What another vacuum worker does when it runs the block of the delete while this one reruns an interrupted block
+   * that removes the same record: the page is empty, nobody waits for it, so heap_remove_page_on_vacuum removes it. */
+  bool removed = false;
+  if (held_in_reclaim)
+    {
+      /* a conditional latch, retried: the page is not held by the worker, but a flusher may hold it briefly */
+      PAGE_PTR home_page = NULL;
+      const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (2);
+      while (home_page == NULL && std::chrono::steady_clock::now () < deadline)
+	{
+	  home_page = pgbuf_fix (thread_p, &home_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
+	  if (home_page == NULL)
+	    {
+	      er_clear ();
+	      std::this_thread::sleep_for (std::chrono::milliseconds (20));
+	    }
+	}
+      if (home_page != NULL)
+	{
+	  if (spage_number_of_records (home_page) <= 1)
+	    {
+	      removed = heap_remove_page_on_vacuum (thread_p, &home_page, &hfid);
+	    }
+	  if (home_page != NULL)
+	    {
+	      pgbuf_unfix_and_init (thread_p, home_page);
+	    }
+	}
+      er_clear ();
+      commit_current_tran ();
+    }
+  PAGE_PTR probe_page = NULL;
+  const bool deallocated = removed
+			   && pgbuf_fix_if_not_deallocated (thread_p, &home_vpid, PGBUF_LATCH_READ,
+			       PGBUF_UNCONDITIONAL_LATCH, &probe_page) == NO_ERROR && probe_page == NULL;
+  if (probe_page != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, probe_page);
+    }
+  release_reclaim ();
+
+  /* Wait for the job to end before any expectation can stop the process: a process stopped before vacuum records the
+   * block as done leaves the shared database with a block to rerun on a page removed out of the page status protocol.
+   * After the reclaim the worker fixes the home page again: a fix that expects the page to exist stops a debug server
+   * there. The delete's MVCCID counts as vacuumed only once the oldest remaining block is newer than it, so move the
+   * log past one more block of the filler heap and let vacuum take that block too. */
+  const bool reclaimed = wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 20);
+  close_log_block_containing (filler_hfid, class_oid, filler_cache, current_log_blockid ());
+  const bool job_ended = wait_for_vacuum ([delete_mvccid] { return vacuum_is_mvccid_vacuumed (delete_mvccid); }, 30);
+
+  EXPECT_TRUE (held_in_reclaim) << "vacuum never reached the OOS reclaim of the deleted row";
+  EXPECT_TRUE (removed) << "the emptied home page could not be removed while the reclaim ran";
+  EXPECT_TRUE (deallocated) << "the removed home page is still allocated";
+  EXPECT_TRUE (reclaimed) << "the reclaim did not finish after the hold";
+  EXPECT_TRUE (job_ended) << "vacuum did not finish the job of the deleted row";
+
+  (void) heap_scancache_end (thread_p, &filler_cache);
+  (void) xheap_destroy (thread_p, &filler_hfid, &class_oid);
+  commit_current_tran ();
+}
+
+// ============================================================================
+// A vacuum worker that reruns an interrupted log block releases the home page while the OOS reclaim of a removed row
+// runs. Another vacuum worker, which runs the log block that deleted the row, can finish the page meanwhile and set
+// its vacuum status to HEAP_PAGE_VACUUM_NONE. The page keeps a live row, so it is not removed. The first worker then
+// fixes the page again and reads that status: it must take the page as finished, not stop a debug server on the
+// assertion that an interrupted rerun which vacuumed a record never sees HEAP_PAGE_VACUUM_NONE.
+//
+// A held heap header makes the first run of the delete's block fail its OOS file lookup, so the block is rerun as an
+// interrupted block. The test thread then does what the other worker does to the page while the rerun holds in the
+// reclaim. Runs with the environment of test_oos_real_vacuum_latch_timeout.
+// ============================================================================
+class OosRealVacuumHeaderHeldReclaimHold : public OosRealVacuumHeaderHeld
+{
+  protected:
+    void SetUp () override
+    {
+      OosRealVacuumHeaderHeld::SetUp ();
+      OosRealVacuumReclaimHold::reset_hold ();
+    }
+
+    void TearDown () override
+    {
+      OosRealVacuumReclaimHold::release_reclaim ();
+      oos_test_set_reclaim_postpone_hook (NULL);
+      OosRealVacuumHeaderHeld::TearDown ();
+    }
+};
+
+TEST_F (OosRealVacuumHeaderHeldReclaimHold, InterruptedRerunFindsThePageFinishedAfterTheReclaim)
+{
+  /* The row shares its page with a live row, so the page is never emptied and removed. */
+  OID heap_oid = OID_INITIALIZER, oos_oid = OID_INITIALIZER;
+  insert_row_on_new_page (false, heap_oid, oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+  ASSERT_TRUE (close_block_with_oos_fillers (current_log_blockid ()));
+  ASSERT_TRUE (wait_for_vacuum ([&heap_oid] { return insert_id_vacuumed (heap_oid); }, 60))
+      << "vacuum did not finish the insert";
+  const VPID home_vpid = { heap_oid.pageid, heap_oid.volid };
+
+  /* The two inserts left the page expecting an unknown number of vacuums (HEAP_PAGE_VACUUM_UNKNOWN). The delete makes it
+   * expect one only if the inserts count as vacuumed, which needs a later log block vacuumed too. */
+  MVCCID insert_mvccid = MVCCID_NULL;
+  {
+    PAGE_PTR home_page = pgbuf_fix (thread_p, &home_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+    ASSERT_NE (home_page, nullptr);
+    insert_mvccid = heap_page_get_max_mvccid (thread_p, home_page);
+    pgbuf_unfix_and_init (thread_p, home_page);
+  }
+  /* OOS inserts give vacuum no work, so the later block holds MVCC inserts of another heap, which leave the page
+   * alone. */
+  HFID filler_hfid = HFID_INITIALIZER;
+  ASSERT_EQ (xheap_create (thread_p, &filler_hfid, &class_oid, false), NO_ERROR);
+  commit_current_tran ();
+  HEAP_SCANCACHE filler_cache;
+  start_heap_scan_cache (filler_hfid, class_oid, filler_cache);
+  close_log_block_containing (filler_hfid, class_oid, filler_cache, current_log_blockid ());
+  ASSERT_FALSE (HasFatalFailure ());
+  ASSERT_TRUE (wait_for_vacuum ([insert_mvccid] { return vacuum_is_mvccid_vacuumed (insert_mvccid); }, 30))
+      << "the inserts never counted as vacuumed";
+
+  /* The first run of the delete's block fails while the header is held, before it opens the removal's sysop. */
+  oos_test_set_reclaim_postpone_hook (OosRealVacuumReclaimHold::hold_reclaim);
+  ASSERT_EQ (heap_delete_mvcc (hfid, class_oid, scan_cache, heap_oid), NO_ERROR);
+  const MVCCID delete_mvccid = logtb_get_current_mvccid (thread_p);
+  const VACUUM_LOG_BLOCKID block = current_log_blockid ();
+  commit_current_tran ();
+  PGBUF_WATCHER header_watcher;
+  const bool header_held = hold_header_and_close_blocks (header_watcher, block);
+  const bool interrupted = header_held && wait_for_vacuum ([this, block] { return interrupted_runs (block) >= 1; },
+			   60);
+  const bool kept = !row_removed (slot_record_type (heap_oid));
+  release_header (header_watcher);
+
+  /* The rerun removes the row and holds in its reclaim, with the home page released. */
+  const bool held_in_reclaim = interrupted
+			       && wait_for_vacuum ([] { return OosRealVacuumReclaimHold::reclaim_held (); }, 30);
+
+  /* What the other worker does at the end of its job: the page expected one vacuum (HEAP_PAGE_VACUUM_ONCE), so it sets
+   * the status to HEAP_PAGE_VACUUM_NONE. That worker also logs the change; this case does not crash, so it does not. */
+  int status_before = -1;
+  bool finished = false;
+  if (held_in_reclaim)
+    {
+      /* a conditional latch, retried: the page is not held by the worker, but a flusher may hold it briefly */
+      PAGE_PTR home_page = NULL;
+      const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (2);
+      while (home_page == NULL && std::chrono::steady_clock::now () < deadline)
+	{
+	  home_page = pgbuf_fix (thread_p, &home_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
+	  if (home_page == NULL)
+	    {
+	      er_clear ();
+	      std::this_thread::sleep_for (std::chrono::milliseconds (20));
+	    }
+	}
+      if (home_page != NULL)
+	{
+	  status_before = (int) heap_page_get_vacuum_status (thread_p, home_page);
+	  if (status_before == HEAP_PAGE_VACUUM_ONCE)
+	    {
+	      heap_page_set_vacuum_status_none (thread_p, home_page);
+	      pgbuf_set_dirty (thread_p, home_page, DONT_FREE);
+	      finished = true;
+	    }
+	  pgbuf_unfix_and_init (thread_p, home_page);
+	}
+      er_clear ();
+    }
+  OosRealVacuumReclaimHold::release_reclaim ();
+
+  /* Wait for the job to end before any expectation can stop the process. The delete's MVCCID counts as vacuumed only
+   * once the oldest remaining block is newer than it, so close one more block. */
+  const bool reclaimed = wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 20);
+  close_log_block_containing (filler_hfid, class_oid, filler_cache, current_log_blockid ());
+  const bool job_ended = wait_for_vacuum ([delete_mvccid] { return vacuum_is_mvccid_vacuumed (delete_mvccid); }, 20);
+  const int status_after = page_vacuum_status (heap_oid);
+  printf ("[CBRD-28022] interrupted rerun: block %lld interrupted %d times, page status %d before the other worker, "
+	  "%d after the job\n", (long long) block, interrupted_runs (block), status_before, status_after);
+  fflush (stdout);
+
+  EXPECT_TRUE (header_held) << "OOS filler failed to close the delete's log block";
+  EXPECT_TRUE (interrupted) << "the first run of the delete's log block was not interrupted";
+  EXPECT_TRUE (kept) << "vacuum removed the deleted row while the header was held";
+  EXPECT_TRUE (held_in_reclaim) << "the rerun never reached the OOS reclaim of the deleted row";
+  EXPECT_TRUE (finished) << "the page did not expect one vacuum while the reclaim ran (status " << status_before << ")";
+  EXPECT_TRUE (reclaimed) << "the reclaim did not finish after the hold";
+  EXPECT_TRUE (job_ended) << "vacuum did not finish the job of the deleted row";
+  EXPECT_TRUE (row_removed (slot_record_type (heap_oid))) << "the deleted row is still in its slot";
+  EXPECT_EQ (status_after, (int) HEAP_PAGE_VACUUM_NONE) << "the finished page expects another vacuum";
+
+  (void) heap_scancache_end (thread_p, &filler_cache);
+  (void) xheap_destroy (thread_p, &filler_hfid, &class_oid);
+  commit_current_tran ();
 }
 
 int

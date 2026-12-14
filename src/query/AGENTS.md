@@ -16,7 +16,7 @@ Executes deserialized XASL plans. Most files build in `SERVER_MODE`/`SA_MODE`, b
 | `query_analytic.cpp` | Window/analytic functions |
 | `query_opfunc.c` | `qdata_*` value and arithmetic helpers |
 | `string_opfunc.c`, `arithmetic.c` | String, numeric, and date/time function implementations |
-| `query_hash_join.c` | Hash join (parallel version in `parallel/px_hash_join/`) |
+| `query_hash_join.c` | Streaming hash join (`HASHBUILD_PROC` + `TARGET_HASH_PROBE`, spill, parallel Phase 2, probe exchange) |
 | `query_hash_scan.c` | Hash list scan (key lookup in list files), not hash join |
 | `list_file.c` | Temp list files, `qfile_sort_list ()` |
 | `query_manager.c` | Server-side query entries, temp files, and results (`xqmgr_*`). The XASL cache is `xasl_cache.c` |
@@ -35,7 +35,7 @@ Executes deserialized XASL plans. Most files build in `SERVER_MODE`/`SA_MODE`, b
 | Scan behavior | `scan_manager.c` |
 | Aggregate function | `query_aggregate.cpp` |
 | Window function | `query_analytic.cpp` |
-| Hash join | `query_hash_join.c`, `parallel/px_hash_join/` |
+| Hash join | `query_hash_join.c` |
 | Sort / ORDER BY | `list_file.c` |
 | XASL layout or serialization | Follow [XASL Changes](../xasl/AGENTS.md#xasl-changes) in `src/xasl/AGENTS.md` |
 
