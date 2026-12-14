@@ -9820,7 +9820,8 @@ mq_add_dummy_from_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
  *   query_spec(in): a compiled query spec, the views in it not translated yet
  *
  * Note: an attribute of the view that has no DEFAULT takes the DEFAULT of that attribute
- *       (mq_fetch_default_attribute ()). A column that another query spec has given one keeps it.
+ *       (mq_fetch_default_attribute ()). Only the first query spec of the view is saved: the columns of a view are
+ *       those of its leftmost query, also when a UNION ALL or ALTER VIEW ... ADD QUERY made it several query specs.
  */
 static void
 mq_save_default_srcs (PARSER_CONTEXT * parser, PT_NODE * query_spec)
@@ -9904,6 +9905,7 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
   int cascaded_check;
   int local_check;
   bool spec_has_sp_call;
+  bool is_first_spec = true;
 
   if (db_is_class (class_object))
     {
@@ -9969,7 +9971,11 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
       if (!query_spec)
 	return NULL;
 
-      mq_save_default_srcs (parser, query_spec);
+      if (is_first_spec)
+	{
+	  mq_save_default_srcs (parser, query_spec);
+	  is_first_spec = false;
+	}
 
       if (local_check && query_spec->node_type == PT_SELECT)
 	{
