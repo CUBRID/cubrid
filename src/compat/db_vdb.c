@@ -3491,7 +3491,9 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
   sp_statement_savepoint_guard savepoint_guard;
 
   err = do_func (parser, statement);
-  if (err < NO_ERROR && err != ER_LK_UNILATERALLY_ABORTED)
+  /* The savepoint went with the transaction when the TM aborted it, or when the server ended it with the query: an
+   * auto-commit statement runs with EXECUTE_QUERY_WITH_COMMIT, and the server aborts the transaction on an error. */
+  if (err < NO_ERROR && err != ER_LK_UNILATERALLY_ABORTED && !tran_was_latest_query_ended ())
     {
       (void) tran_abort_upto_system_savepoint (SP_STATEMENT_SAVEPOINT_NAME);
     }
