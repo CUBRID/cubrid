@@ -2345,7 +2345,8 @@ end:
  *       the read that follows.
  *       An OID whose page another heap file took looks like an OID of that heap and passes the check.
  *       With a class from the client, the heap of that class is checked first and the page is not read. A page of
- *       that heap that is not a heap page (a file table page) passes then, and pgbuf_ordered_fix () reports it.
+ *       that heap that is not a heap page (a file table page) passes then, pgbuf_ordered_fix () reports it, and
+ *       locator_fetch_object () answers that the object does not exist.
  */
 static DISK_ISVALID
 locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid_hint)
@@ -2935,6 +2936,14 @@ locator_fetch_object (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
 		}
 	    }
 	  break;
+	}
+
+      if (scan == S_ERROR && er_errid () == ER_PB_ORDERED_NO_HEAP)
+	{
+	  /* The check of an OID that came with its class does not read the page of the OID. A page that vacuum
+	   * deallocated may be a file table page of the same heap now: the object does not exist any more. */
+	  er_clear ();
+	  scan = S_DOESNT_EXIST;
 	}
 
       /* Get the real length of current fetch/copy area */
