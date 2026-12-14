@@ -318,6 +318,8 @@ typedef enum
 {
   DIAGDB_MSG_BAD_OUTPUT = 15,
   DIAGDB_MSG_UNKNOWN_CLASS = 16,
+  DIAGDB_MSG_NO_MORE_INPUT = 17,
+  DIAGDB_MSG_INVALID_INPUT = 18,
   DIAGDB_MSG_USAGE = 60
 } MSGCAT_DIAGDB_MSG;
 
@@ -1610,6 +1612,8 @@ typedef struct _ha_config
 /* 12020: CSQL_SYSADM_REBUILD_CATALOG_S (obsolete) */
 #define CSQL_NOPRINT_TITLE_S			12021
 #define CSQL_NOPRINT_TITLE_L			"skip-title"
+#define CSQL_ECHO_S				12022
+#define CSQL_ECHO_L				"echo"
 
 #define COMMDB_SERVER_LIST_S                    'P'
 #define COMMDB_SERVER_LIST_L                    "server-list"
