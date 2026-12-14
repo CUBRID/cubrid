@@ -8808,11 +8808,21 @@ do_add_attribute (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * attri
 	   * residual fills them instantly with the one value they share, so it is checked once, for all. */
 	  if (attribute->info.attr_def.constrain_not_null
 	      && !PT_IS_VOLATILE_RESIDUAL_DEFAULT (attribute->info.attr_def.data_default) && ctemplate->op != NULL
-	      && db_is_class (ctemplate->op) > 0 && db_class_has_instance (ctemplate->op))
+	      && db_is_class (ctemplate->op) > 0)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_ATTR_NOT_NULL, 1, attr_name);
-	      error = ER_SM_ATTR_NOT_NULL;
-	      goto error_exit;
+	      int has_instance = db_class_has_instance (ctemplate->op);
+
+	      if (has_instance < 0)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  goto error_exit;
+		}
+	      if (has_instance > 0)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_ATTR_NOT_NULL, 1, attr_name);
+		  error = ER_SM_ATTR_NOT_NULL;
+		  goto error_exit;
+		}
 	    }
 	}
       else
