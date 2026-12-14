@@ -69,7 +69,6 @@
 #include "numeric_opfunc.h"
 #include "dbtype.h"
 #include "scope_exit.hpp"
-#include "fault_injection.h"
 
 #if defined(SERVER_MODE)
 #include "connection_error.h"
