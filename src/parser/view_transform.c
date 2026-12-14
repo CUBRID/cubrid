@@ -314,6 +314,8 @@ static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE *
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
 static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
+static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
+					   PT_DBLINK_INFO * dinfo);
 static PT_NODE *mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 						   PT_NODE * query_spec, bool remove_sel_list);
 static PT_NODE *mq_translate_select (PARSER_CONTEXT * parser, PT_NODE * select_statement);
@@ -6797,6 +6799,53 @@ mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
 }
 
 /*
+ * mq_dblink_drop_stale_corr_key () - drop a correlated key whose equality is gone
+ *   mq_rewrite_dblink_as_subquery () picks the key before mq_rewrite runs.
+ *   qo_reduce_equality_terms () may then put an outer constant into its equality.
+ *   e.g. "r.id = l.id" with "l.id = 1" outside becomes "r.id = 1".
+ *   A term must pass the test of mq_dblink_mark_pushed_corr_eq () and be on the key column.
+ *   The mark itself does not check the column.
+ *   There is one key today, so corr_key_col_names[0] is the only name to match.
+ *   A key without a name is dropped, the safe side.
+ */
+static void
+mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
+{
+  PT_NODE *term, *remote;
+  const char *col;
+  PT_NODE *from = statement->info.query.q.select.from;
+  UINTPTR dblink_sid = spec->info.spec.id;
+  PARSER_VARCHAR *saved_rewritten;
+  bool saved_has_where;
+
+  /* "col = ?" already in rewritten cannot be taken back. */
+  if (dinfo->corr_key_count <= 0 || dinfo->corr_sql_built)
+    {
+      return;
+    }
+
+  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
+	{
+	  col = mq_dblink_extract_col_name (parser, remote);
+	  if (col != NULL && dinfo->corr_key_col_names[0] != NULL
+	      && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
+	    {
+	      return;
+	    }
+	}
+    }
+
+  /* mq_dblink_clear_corr_keys () also clears rewritten. Keep its non-correlated SQL. */
+  saved_rewritten = dinfo->rewritten;
+  saved_has_where = dinfo->rewritten_has_where;
+  mq_dblink_clear_corr_keys (parser, dinfo);
+  dinfo->rewritten = saved_rewritten;
+  dinfo->rewritten_has_where = saved_has_where;
+}
+
+/*
  * mq_clear_or_derived_marks () - make a term pushed into a derived table an ordinary one
  *   return:
  *   term(in/out): the copy pushed into the derived table
@@ -7064,6 +7113,12 @@ mq_copypush_sargable_terms (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NOD
   info.in.others_spec_list = statement->info.query.q.select.from;
   info.in.attr_list = spec->info.spec.as_attr_list;
   info.in.subquery = subquery = spec->info.spec.derived_table;
+
+  if (spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE && subquery != NULL
+      && subquery->node_type == PT_DBLINK_TABLE)
+    {
+      mq_dblink_drop_stale_corr_key (parser, statement, spec, &subquery->info.dblink_table);
+    }
 
   push_cnt = mq_copypush_sargable_terms_helper (parser, statement, spec, subquery, &info);
 
@@ -9883,6 +9938,10 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 	{
 	  return NULL;
 	}
+
+      /* the view's query stays a query as when the view was made: folded into a value here, a set operation over an
+       * empty CTE left the view no query (CBRD-28385) */
+      pt_mark_view_query_stay_queries (parser, query_spec);
 
       /* apply semantic checks */
       query_spec = pt_compile (parser, query_spec);

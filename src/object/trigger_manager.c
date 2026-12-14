@@ -204,7 +204,7 @@ static DB_OBJECT *trigger_to_object (TR_TRIGGER * trigger);
 static int object_to_trigger (DB_OBJECT * object, TR_TRIGGER * trigger);
 static bool block_type_is_supported (DB_TYPE type);
 static void block_field_type (TP_DOMAIN * domain, const char *type_name, char *buf, int size);
-static int compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with_evaluate);
+static int compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with_evaluate, bool at_create);
 static int free_stale_statement (TR_ACTIVITY * activity);
 static int validate_trigger (TR_TRIGGER * trigger);
 static int reload_moved_block_trigger (TR_TRIGGER * trigger, bool * moved);
@@ -1834,6 +1834,7 @@ tr_get_block_action_columns (DB_OBJECT * class_mop, TR_BLOCK_COLUMN ** columns, 
  *    trigger(in): trigger being updated
  *    activity(in): activity to compile
  *    with_evaluate(in):
+ *    at_create(in): true when CREATE TRIGGER compiles it
  *
  * Note:
  *    Normally this is done once and then left cached in the trigger structure
@@ -1843,7 +1844,7 @@ tr_get_block_action_columns (DB_OBJECT * class_mop, TR_BLOCK_COLUMN ** columns, 
  *    Parse trees must also be generated after a trigger has been loaded from disk for the first time.
  */
 static int
-compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with_evaluate)
+compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with_evaluate, bool at_create)
 {
   int error = NO_ERROR;
   const char *curname, *tempname;
@@ -1908,7 +1909,7 @@ compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with
 
       activity->statement =
 	pt_compile_trigger_stmt ((PARSER_CONTEXT *) activity->parser, text, class_mop, curname, tempname,
-				 &activity->source, with_evaluate);
+				 &activity->source, with_evaluate, at_create);
       if (activity->statement == NULL || pt_has_error ((PARSER_CONTEXT *) activity->parser))
 	{
 	  error = er_errid ();
@@ -4073,12 +4074,12 @@ tr_create_trigger (const char *name, DB_TRIGGER_STATUS status, double priority, 
     }
 
   /* be sure that the condition and action expressions can be compiled */
-  if (trigger->condition != NULL && compile_trigger_activity (trigger, trigger->condition, 1))
+  if (trigger->condition != NULL && compile_trigger_activity (trigger, trigger->condition, 1, true))
     {
       goto error;
     }
 
-  if (trigger->action != NULL && compile_trigger_activity (trigger, trigger->action, 0))
+  if (trigger->action != NULL && compile_trigger_activity (trigger, trigger->action, 0, true))
     {
       goto error;
     }
@@ -4761,7 +4762,7 @@ eval_condition (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, boo
       error = free_stale_statement (act);
       if (error == NO_ERROR && act->parser == NULL)
 	{
-	  error = compile_trigger_activity (trigger, act, 1);
+	  error = compile_trigger_activity (trigger, act, 1, false);
 	}
 
       if (error == NO_ERROR)
@@ -5007,7 +5008,7 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 		    }
 		}
 
-	      error = compile_trigger_activity (trigger, act, 0);
+	      error = compile_trigger_activity (trigger, act, 0, false);
 	      used_cached_statement = false;
 
 	      /*
@@ -5036,7 +5037,7 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 			  break;
 			}
 
-		      error = compile_trigger_activity (trigger, act, 0);
+		      error = compile_trigger_activity (trigger, act, 0, false);
 		    }
 		}
 	    }

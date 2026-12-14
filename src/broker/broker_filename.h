@@ -122,17 +122,17 @@ extern const char *getenv_cubrid_broker (void);
 extern int make_abs_path (char *dst, const char *subdir, const char *path, size_t dest_len);
 #if !defined(WINDOWS)
 extern int copy_cubrid_conf (const char *dest);
-extern void manage_cubrid_conf (T_CMD_CUBRID_CONF command);
+extern void manage_cubrid_conf (T_CMD_CUBRID_CONF command, int master_shm_id);
 
-#define COPY_CUBRID_CONF 	manage_cubrid_conf (CMD_START)
-#define REMOVE_CUBRID_CONF 	manage_cubrid_conf (CMD_STOP)
-#define ENABLE_CUBRID_CONF_ENV	manage_cubrid_conf (CMD_ON)
-#define DISABLE_CUBRID_CONF_ENV	manage_cubrid_conf (CMD_OFF)
+#define COPY_CUBRID_CONF(shm_id) 	manage_cubrid_conf (CMD_START, (shm_id))
+#define REMOVE_CUBRID_CONF(shm_id) 	manage_cubrid_conf (CMD_STOP, (shm_id))
+#define ENABLE_CUBRID_CONF_ENV(shm_id)	manage_cubrid_conf (CMD_ON, (shm_id))
+#define DISABLE_CUBRID_CONF_ENV(shm_id)	manage_cubrid_conf (CMD_OFF, (shm_id))
 #else
-#define COPY_CUBRID_CONF	((void)0)
-#define REMOVE_CUBRID_CONF	((void)0)
-#define ENABLE_CUBRID_CONF_ENV	((void)0)
-#define DISABLE_CUBRID_CONF_ENV	((void)0)
+#define COPY_CUBRID_CONF(shm_id)	((void)0)
+#define REMOVE_CUBRID_CONF(shm_id)	((void)0)
+#define ENABLE_CUBRID_CONF_ENV(shm_id)	((void)0)
+#define DISABLE_CUBRID_CONF_ENV(shm_id)	((void)0)
 #endif
 
 #endif /* _BROKER_FILENAME_H_ */

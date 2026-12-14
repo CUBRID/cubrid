@@ -60,3 +60,6 @@ elseif(WIN32)
 else()
   message( SEND_ERROR "Transfer channel unit testing is for unix/windows")
 endif ()
+
+add_test(NAME test_monitor COMMAND test_monitor)
+set_tests_properties(test_monitor PROPERTIES TIMEOUT 60)

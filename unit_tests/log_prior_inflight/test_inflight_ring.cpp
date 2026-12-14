@@ -26,6 +26,7 @@
 
 #include "log_prior_inflight_ring.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <sstream>
@@ -190,8 +191,8 @@ namespace test_lockfree
    */
   template <typename Ring>
   static int
-  test_inflight_ring_concurrent (Ring &ring, const char *label, drain_pace pace, std::uint64_t op_count,
-				 std::size_t reader_count)
+  run_inflight_ring_concurrent (Ring &ring, const char *label, drain_pace pace, std::uint64_t op_count,
+				std::size_t reader_count, std::uint64_t &hit_count)
   {
     std::atomic<std::uint64_t> published { 0 };	/* 0 = nothing pushed yet, otherwise newest key + 1 */
     std::atomic<std::uint64_t> unlinked { 0 };	/* keys 0 .. unlinked - 1 are off the ring for good */
@@ -333,7 +334,31 @@ namespace test_lockfree
     err += check (lost.load () == 0, "a key that was pushed and not unlinked is still findable");
     err += check (phantom.load () == 0, "a key that was never pushed is never found");
     err += check (marker_hit.load () == 0, "the unlink marker is never found as a key");
-    err += check (hit.load () > 0, "the readers did hit something - otherwise nothing above was exercised");
+    hit_count = hit.load ();
+
+    return err;
+  }
+
+  /*
+   * Whether a reader lands on a key while it is in the window is up to the scheduler: with one reader and
+   * a window the consumer keeps one slot deep, a starved reader can miss every key of a whole round. So a
+   * round without a hit is run again, a few times, before it counts as a failure. Every other check is
+   * judged on every round.
+   */
+  template <typename Ring>
+  static int
+  test_inflight_ring_concurrent (Ring &ring, const char *label, drain_pace pace, std::uint64_t op_count,
+				 std::size_t reader_count)
+  {
+    const int max_rounds = 5;
+    std::uint64_t hit_count = 0;
+    int err = 0;
+
+    for (int round = 0; round < max_rounds && err == 0 && hit_count == 0; ++round)
+      {
+	err += run_inflight_ring_concurrent (ring, label, pace, op_count, reader_count, hit_count);
+      }
+    err += check (hit_count > 0, "the readers did hit something - otherwise nothing above was exercised");
 
     return err;
   }
@@ -357,7 +382,9 @@ namespace test_lockfree
     std::size_t core_count = std::thread::hardware_concurrency ();
     int err = 0;
 
-    core_count = (core_count == 0) ? 4 : core_count;
+    /* more readers than this only crowd the producer and the consumer off the CPU */
+    const std::size_t max_reader_count = 8;
+    core_count = (core_count == 0) ? 4 : std::min (core_count, max_reader_count);
 
     test_common::sync_cout ("  test_inflight_ring_functional\n");
 

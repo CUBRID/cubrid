@@ -463,12 +463,6 @@ fpcache_retire (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid, pred_expr
 
 	      ATOMIC_INC_32 (&fpcache_Entry_counter, 1);
 	      ATOMIC_INC_64 (&fpcache_Stat_add, 1);
-
-	      if (fpcache_Entry_counter >= fpcache_Soft_capacity)
-		{
-		  /* Try cleanup. */
-		  fpcache_cleanup (thread_p);
-		}
 	    }
 	  else
 	    {
@@ -491,6 +485,12 @@ fpcache_retire (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid, pred_expr
 	    }
 	  gettimeofday (&fpcache_entry->time_last_used, NULL);
 	  pthread_mutex_unlock (&fpcache_entry->mutex);
+
+	  /* The cleanup locks every entry, this one too, so it runs only after the unlock. */
+	  if (inserted && fpcache_Entry_counter >= fpcache_Soft_capacity)
+	    {
+	      fpcache_cleanup (thread_p);
+	    }
 	}
       else
 	{
@@ -581,16 +581,12 @@ fpcache_remove_by_class (THREAD_ENTRY * thread_p, const OID * class_oid)
       /* Delete collected btids. */
       for (btid_index = 0; btid_index < n_delete_btids; btid_index++)
 	{
+	  /* A cleanup or fpcache_drop_all () in another thread may have removed the entry first. */
 	  if (fpcache_Hashmap.erase (thread_p, delete_btids[btid_index]))
 	    {
 	      /* Successfully removed. */
 	      ATOMIC_INC_32 (&fpcache_Entry_counter, -1);
 	      ATOMIC_INC_64 (&fpcache_Stat_discard, 1);
-	    }
-	  else
-	    {
-	      /* Unexpected. */
-	      assert (false);
 	    }
 	}
       n_delete_btids = 0;
