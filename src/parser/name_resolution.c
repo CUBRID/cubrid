@@ -300,7 +300,8 @@ typedef struct
   int dec_precision;
   int precision;
   int charset;
-  int is_invisible;		/* schema_info IS_INVISIBLE (PROTOCOL_V13+); 0 when unknown */
+  int is_invisible;		/* from the describe (PROTOCOL_V13+): a widened "SELECT *" on a CUBRID remote,
+				 * schema_info IS_INVISIBLE on a gateway; 0 when unknown */
 } S_REMOTE_COL_ATTR;
 
 typedef struct remote_tbl_cols S_REMOTE_TBL_COLS;
@@ -396,7 +397,7 @@ public:
 
 	    attr->norder = m_attr_used++;
 	    attr->name_pos = m_nm_used;
-	    attr->is_invisible = 0;	/* only the schema_info path may set it */
+	    attr->is_invisible = 0;	/* only the describe may set it */
 
 	    memcpy (m_nm_buf + m_nm_used, name, len);
 	    m_nm_used += len;
@@ -459,7 +460,11 @@ static int pt_remake_dblink_select_list (PARSER_CONTEXT * parser, PT_SPEC_INFO *
 					 S_REMOTE_TBL_COLS * rmt_cols);
 static int pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink,
 					    S_REMOTE_TBL_COLS * rmt_tbl_cols, bool star_removed);
-static int pt_dblink_table_get_column_defs_by_schema_info (int conn, T_CCI_SCH_TYPE sch_type, char *table_name,
+static int pt_dblink_compile_conn_open (PARSER_CONTEXT * parser, char *url, char *user, char *passwd,
+					T_CCI_ERROR * cci_error);
+static void pt_dblink_compile_conn_release (PARSER_CONTEXT * parser, int conn, bool keep);
+static PT_NODE *pt_resolve_names_internal (PARSER_CONTEXT * parser, PT_NODE * statement, SEMANTIC_CHK_INFO * sc_info);
+static int pt_dblink_table_get_column_defs_by_schema_info (int conn, char *table_name,
 							   S_REMOTE_TBL_COLS * rmt_tbl_cols, int *reason,
 							   T_CCI_ERROR * remote_error);
 static int pt_dblink_table_get_column_defs_by_prepare (PARSER_CONTEXT * parser, int conn, const char *table_name,
@@ -5068,8 +5073,8 @@ pt_get_all_attributes_and_types (PARSER_CONTEXT * parser, PT_NODE * cls, PT_NODE
       att = (DB_ATTRIBUTE *) db_get_attributes_force (object);
     }
 
-  /* invisible columns will not be shown */
-  while (att != NULL && db_attribute_is_invisible_column (att))
+  /* invisible columns will not be shown, unless the client asked for the whole list */
+  while (att != NULL && db_attribute_is_invisible_column (att) && !parser->flag.star_includes_invisible)
     {
       att = db_attribute_next (att);
     }
@@ -5106,7 +5111,7 @@ pt_get_all_attributes_and_types (PARSER_CONTEXT * parser, PT_NODE * cls, PT_NODE
       while (att != NULL)
 	{
 	  /* column is invisible. skip it */
-	  if (db_attribute_is_invisible_column (att))
+	  if (db_attribute_is_invisible_column (att) && !parser->flag.star_includes_invisible)
 	    {
 	      att = db_attribute_next (att);
 	      continue;
@@ -5698,7 +5703,7 @@ pt_remake_dblink_select_list (PARSER_CONTEXT * parser, PT_SPEC_INFO * class_spec
   if (dblink_table->sel_list->node_type == PT_NAME && dblink_table->sel_list->type_enum == PT_TYPE_STAR)
     {
       /* visible columns in remote definition order - exactly the remote "*" expansion.
-       * The prepare source leaves is_invisible 0 everywhere, so it keeps its full list. */
+       * A plain "SELECT *" prepare leaves is_invisible 0 everywhere, so it keeps its full list. */
       for (int i = 0; i < rmt_cols->get_attr_size (); i++)
 	{
 	  if (rmt_cols->get_attr (i)->is_invisible)
@@ -5790,6 +5795,7 @@ pt_dblink_fill_col_attr (S_REMOTE_COL_ATTR * attr, const T_CCI_COL_INFO * col)
   attr->dec_precision = col->scale;
   attr->precision = col->precision;
   attr->charset = col->charset;
+  attr->is_invisible = col->is_invisible;	/* set by a CCI_PREPARE_INCLUDE_INVISIBLE prepare only */
 }
 
 /*
@@ -5817,7 +5823,8 @@ pt_dblink_describe_sql (PARSER_CONTEXT * parser, int conn, char *sql)
  *   conn(in): open CCI connection to the remote
  *   sql(in): the statement to prepare
  *   expect_cnt(in): how many columns the remote must describe, 0 for "as many as it has"
- *   is_invisible(in): the mark for every column this prepare types
+ *   is_invisible(in): the mark for every column this prepare types; -1 to widen "SELECT *" to the invisible
+ *                     columns and take each mark from the remote (CCI_PREPARE_INCLUDE_INVISIBLE, CUBRID only)
  */
 static int
 pt_dblink_prepare_and_type (int conn, char *sql, int expect_cnt, int is_invisible, S_REMOTE_TBL_COLS * rmt_tbl_cols,
@@ -5828,7 +5835,7 @@ pt_dblink_prepare_and_type (int conn, char *sql, int expect_cnt, int is_invisibl
   S_REMOTE_COL_ATTR *rmt_attr;
   int req, col_cnt = 0, i, err = ER_FAILED;
 
-  req = cci_prepare (conn, sql, 0, cci_error);
+  req = cci_prepare (conn, sql, is_invisible < 0 ? CCI_PREPARE_INCLUDE_INVISIBLE : 0, cci_error);
   if (req < 0)
     {
       return ER_FAILED;
@@ -5850,7 +5857,10 @@ pt_dblink_prepare_and_type (int conn, char *sql, int expect_cnt, int is_invisibl
 	  goto end;
 	}
       pt_dblink_fill_col_attr (rmt_attr, &col_info[i]);
-      rmt_attr->is_invisible = is_invisible;
+      if (is_invisible >= 0)
+	{
+	  rmt_attr->is_invisible = is_invisible;
+	}
     }
 
   err = NO_ERROR;
@@ -5900,12 +5910,14 @@ pt_dblink_table_get_column_defs_by_prepare (PARSER_CONTEXT * parser, int conn, c
   cci_error->err_code = 0;
   cci_error->err_msg[0] = '\0';
 
-  /* 1. the visible set, when a star expands to it */
+  /* 1. the visible set, when a star expands to it.  A CUBRID remote adds the invisible columns, each one
+   * marked, so that a name the star does not cover needs no second request */
   if (need_visible)
     {
       sql = pt_append_string (parser, "/* DBLINK SELECT */ SELECT * FROM ", table_name);
       sql = pt_dblink_describe_sql (parser, conn, sql);
-      if (pt_dblink_prepare_and_type (conn, sql, 0, 0, rmt_tbl_cols, cci_error) != NO_ERROR)
+      if (pt_dblink_prepare_and_type (conn, sql, 0, cci_get_dbms_type (conn) == CAS_DBMS_CUBRID ? -1 : 0,
+				      rmt_tbl_cols, cci_error) != NO_ERROR)
 	{
 	  goto error;
 	}
@@ -5923,7 +5935,7 @@ pt_dblink_table_get_column_defs_by_prepare (PARSER_CONTEXT * parser, int conn, c
 
       if (rmt_tbl_cols->find_col (name->info.name.original) >= 0)
 	{
-	  continue;		/* visible: described above */
+	  continue;		/* described above */
 	}
 
       /* the remote may accept an uncertain name that is no column (Oracle's UID): leave it to
@@ -5965,11 +5977,10 @@ error:
 }
 
 /*
- * pt_dblink_table_get_column_defs_by_schema_info () - remote table schema via cci_schema_info
+ * pt_dblink_table_get_column_defs_by_schema_info () - gateway remote table schema via cci_schema_info
  *   return: NO_ERROR on success (rmt_tbl_cols filled); ER_FAILED otherwise, with
  *           rmt_tbl_cols left empty and the reason in reason
- *   conn(in): open CCI connection to the remote
- *   sch_type(in): CCI_SCH_ATTRIBUTE for a class, CCI_SCH_ATTR_WITH_SYNONYM for a synonym
+ *   conn(in): open CCI connection to a gateway
  *   table_name(in): remote table name, as the statement wrote it
  *   rmt_tbl_cols(out): remote column list, invisible columns included
  *   reason(out): why the request could not describe the table; PT_DBLINK_SCHEMA_OK on success
@@ -5985,7 +5996,7 @@ error:
  *   that does not send them falls back to the "SELECT *" prepare.
  */
 static int
-pt_dblink_table_get_column_defs_by_schema_info (int conn, T_CCI_SCH_TYPE sch_type, char *table_name,
+pt_dblink_table_get_column_defs_by_schema_info (int conn, char *table_name,
 						S_REMOTE_TBL_COLS * rmt_tbl_cols, int *reason,
 						T_CCI_ERROR * remote_error)
 {
@@ -5999,7 +6010,7 @@ pt_dblink_table_get_column_defs_by_schema_info (int conn, T_CCI_SCH_TYPE sch_typ
    * skips the attribute filter (an exact match against NULL matches nothing) */
   *reason = PT_DBLINK_SCHEMA_REJECTED;
 
-  req = cci_schema_info (conn, sch_type, table_name, NULL, CCI_ATTR_NAME_PATTERN_MATCH, &cci_error);
+  req = cci_schema_info (conn, CCI_SCH_ATTRIBUTE, table_name, NULL, CCI_ATTR_NAME_PATTERN_MATCH, &cci_error);
   if (req < 0)
     {
       er_log_debug (ARG_FILE_LINE,
@@ -6008,7 +6019,7 @@ pt_dblink_table_get_column_defs_by_schema_info (int conn, T_CCI_SCH_TYPE sch_typ
 
       /* a gateway first prepares "SELECT *" itself and reports the remote's own error - an
        * unknown name, a lost connection - so there is nothing left to ask */
-      if (req == CCI_ER_DBMS && cci_get_dbms_type (conn) != CAS_DBMS_CUBRID)
+      if (req == CCI_ER_DBMS)
 	{
 	  *reason = PT_DBLINK_SCHEMA_REMOTE_ERROR;
 	  *remote_error = cci_error;
@@ -6135,6 +6146,92 @@ pt_dblink_table_get_column_defs_by_schema_info (int conn, T_CCI_SCH_TYPE sch_typ
   return NO_ERROR;
 }
 
+/*
+ * pt_dblink_compile_conn_open () - a connection to read the column list of a remote table
+ *   return: CCI connection, or the error of the connect with its message in cci_error
+ *
+ * Note: The tables of one statement that name the same url, user and password share the connection, which
+ *   pt_resolve_names () closes when it is done with the statement.  Outside it, and for a remote that is not
+ *   CUBRID, every call connects and pt_dblink_compile_conn_release () disconnects.  Only one connection is kept
+ *   at a time: a kept connection holds a CAS of its broker, and a statement naming more users of one broker
+ *   than it has free CASes would otherwise wait for itself.
+ */
+static int
+pt_dblink_compile_conn_open (PARSER_CONTEXT * parser, char *url, char *user, char *passwd, T_CCI_ERROR * cci_error)
+{
+  PT_DBLINK_COMPILE_CONN *kept = &parser->dblink_compile_conn;
+  const char *url_copy = NULL, *user_copy = NULL, *passwd_copy = NULL;
+  int conn;
+
+  if (kept->url != NULL && strcmp (kept->url, url) == 0 && strcmp (kept->user, user) == 0
+      && strcmp (kept->passwd, passwd) == 0)
+    {
+      return kept->conn;
+    }
+
+  /* another remote or user: let the kept connection go before taking a CAS */
+  pt_dblink_close_compile_conn (parser);
+
+  /* copied before the connect: an allocation can jump out on an error, and a connection opened
+   * before it would be left open */
+  if (parser->dblink_compile_depth > 0)
+    {
+      url_copy = pt_append_string (parser, NULL, url);
+      user_copy = pt_append_string (parser, NULL, user);
+      passwd_copy = pt_append_string (parser, NULL, passwd);
+    }
+
+  conn = cci_connect_with_url_ex (url, user, passwd, cci_error);
+  if (conn >= 0 && url_copy != NULL && user_copy != NULL && passwd_copy != NULL
+      && cci_get_dbms_type (conn) == CAS_DBMS_CUBRID)
+    {
+      kept->url = url_copy;
+      kept->user = user_copy;
+      kept->passwd = passwd_copy;
+      kept->conn = conn;
+    }
+
+  return conn;
+}
+
+/*
+ * pt_dblink_compile_conn_release () - done with a connection of pt_dblink_compile_conn_open ()
+ *   keep(in): false to disconnect a connection that is kept for the statement
+ *
+ * Note: A kept connection ends its remote transaction here, and is disconnected when that fails.
+ */
+static void
+pt_dblink_compile_conn_release (PARSER_CONTEXT * parser, int conn, bool keep)
+{
+  PT_DBLINK_COMPILE_CONN *kept = &parser->dblink_compile_conn;
+  T_CCI_ERROR cci_error;
+
+  if (kept->url != NULL && kept->conn == conn)
+    {
+      /* end the remote transaction so that its locks are not held while other tables are resolved:
+       * a conflicting request queued behind them would wait for this statement and never be detected */
+      if (keep && cci_end_tran (conn, CCI_TRAN_COMMIT, &cci_error) >= 0)
+	{
+	  return;
+	}
+      kept->url = NULL;
+    }
+
+  cci_disconnect (conn, &cci_error);
+}
+
+/*
+ * pt_dblink_close_compile_conn () - disconnect the remote connection kept for the statement
+ */
+void
+pt_dblink_close_compile_conn (PARSER_CONTEXT * parser)
+{
+  if (parser->dblink_compile_conn.url != NULL)
+    {
+      pt_dblink_compile_conn_release (parser, parser->dblink_compile_conn.conn, false);
+    }
+}
+
 static int
 pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_REMOTE_TBL_COLS * rmt_tbl_cols,
 				 bool star_removed)
@@ -6148,6 +6245,7 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
   char *find;
   char conn_url[MAX_LEN_CONNECTION_URL] = { 0, };
   bool schema_info_required = false;
+  char prepare_flag = 0;
 
   char *table_name = dblink_table->remote_table_name;
   char *url = (char *) dblink_table->url->info.value.data_value.str->bytes;
@@ -6204,7 +6302,7 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
       snprintf (conn_url, MAX_LEN_CONNECTION_URL, "%s%s", url, "?__gateway=true");
     }
 
-  conn = cci_connect_with_url_ex (conn_url, user, passwd, &cci_error);
+  conn = pt_dblink_compile_conn_open (parser, conn_url, user, passwd, &cci_error);
   if (conn < 0)
     {
       goto set_parser_error;
@@ -6216,13 +6314,12 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
     }
 
   /* A "SELECT *" prepare describes the visible columns only, so the referenced names decide
-   * the column list: prepared as written when every one is this table's, otherwise read from
-   * cci_schema_info, which reports the invisible ones too (IS_INVISIBLE, PROTOCOL_V13). */
+   * the column list: prepared as written when every one is this table's, otherwise described
+   * with the invisible ones too - by a widened "SELECT *" on a CUBRID remote, by cci_schema_info
+   * (IS_INVISIBLE, PROTOCOL_V13) on a gateway. */
   if (table_name != NULL && dblink_table->sel_list != NULL)
     {
       int reason = PT_DBLINK_SCHEMA_OK, rc = ER_FAILED;
-      char qualified_name[DB_MAX_IDENTIFIER_LENGTH + 1];
-      char *lookup_name = table_name;
 
       if (!dblink_table->needs_describe)
 	{
@@ -6254,43 +6351,17 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
 			"describing the table instead\n", table_name, cci_error.err_code, cci_error.err_msg);
 	}
 
-      /* The catalog request compares its argument as a value, so a name written with
-       * identifier quotes can only answer for a class literally spelled that way - never
-       * the one the prepare resolves to.  Do not ask: read the "SELECT *" describe, which
-       * is the remote's own reading of the same characters (visible columns only). */
-      if (strpbrk (table_name, "\"`[") != NULL)
+      if (cci_get_dbms_type (conn) == CAS_DBMS_CUBRID)
 	{
-	  er_log_debug (ARG_FILE_LINE,
-			"dblink: schema_info skipped for [%s] - a quoted name is not the stored name, so the catalog "
-			"cannot answer for it; using the \"SELECT *\" prepare, which the remote parses\n", table_name);
+	  /* "SELECT *" widened to the invisible columns, each one marked: the whole list from one prepare, with the
+	   * name read by the remote's parser - identifier quotes, synonyms and the owner included.  A remote older
+	   * than PROTOCOL_V13 ignores the flag, and has no invisible column to report. */
+	  prepare_flag = CCI_PREPARE_INCLUDE_INVISIBLE;
 	}
       else
 	{
-	  /* sch_attr_info () filters by owner only for a qualified name, so name the schema
-	   * the remote resolves in - the one CREATE SERVER gave - and let it filter.  A
-	   * gateway keeps the name as written: it picks the schema itself and may look
-	   * through PUBLIC, which an explicit owner would rule out. */
-	  if (user != NULL && user[0] != '\0' && strchr (table_name, '.') == NULL
-	      && cci_get_dbms_type (conn) == CAS_DBMS_CUBRID
-	      && snprintf (qualified_name, sizeof (qualified_name), "%s.%s", user, table_name)
-	      < (int) sizeof (qualified_name))
-	    {
-	      lookup_name = qualified_name;
-	    }
-
-	  rc = pt_dblink_table_get_column_defs_by_schema_info (conn, CCI_SCH_ATTRIBUTE, lookup_name, rmt_tbl_cols,
-							       &reason, &cci_error);
-
-	  /* CCI_SCH_ATTRIBUTE describes a class and never a synonym, so a synonym is answered
-	   * with no row.  CCI_SCH_ATTR_WITH_SYNONYM describes the target with the same 17
-	   * columns, and is synonym-only - a second attempt, not a replacement.  A gateway
-	   * refuses the type outright, so the attempt costs nothing there. */
-	  if (rc != NO_ERROR && reason == PT_DBLINK_SCHEMA_NO_ROW)
-	    {
-	      rc = pt_dblink_table_get_column_defs_by_schema_info (conn, CCI_SCH_ATTR_WITH_SYNONYM, lookup_name,
-								   rmt_tbl_cols, &reason, &cci_error);
-	    }
-
+	  /* a gateway reads the name with the remote's own parser too (cgw_schema_info_attribute ()) */
+	  rc = pt_dblink_table_get_column_defs_by_schema_info (conn, table_name, rmt_tbl_cols, &reason, &cci_error);
 	  if (rc == NO_ERROR)
 	    {
 	      err = NO_ERROR;
@@ -6313,7 +6384,7 @@ pt_dblink_table_get_column_defs (PARSER_CONTEXT * parser, PT_NODE * dblink, S_RE
 	}
     }
 
-  req = cci_prepare (conn, sql, 0, &cci_error);
+  req = cci_prepare (conn, sql, prepare_flag, &cci_error);
   if (req < 0)
     {
       goto set_parser_error;
@@ -6377,7 +6448,8 @@ set_parser_error:
 
   if (conn >= 0)
     {
-      cci_disconnect (conn, &cci_error);
+      /* a connection that reported an error is not used again */
+      pt_dblink_compile_conn_release (parser, conn, err == NO_ERROR);
     }
 
   return err;
@@ -10752,6 +10824,23 @@ pt_resolve_group_having_alias (PARSER_CONTEXT * parser, PT_NODE * node, void *ch
 PT_NODE *
 pt_resolve_names (PARSER_CONTEXT * parser, PT_NODE * statement, SEMANTIC_CHK_INFO * sc_info)
 {
+  int depth = parser->dblink_compile_depth;
+
+  /* the remote connection opened for the statement is kept until its names are resolved */
+  parser->dblink_compile_depth = depth + 1;
+  statement = pt_resolve_names_internal (parser, statement, sc_info);
+  parser->dblink_compile_depth = depth;
+  if (depth == 0)
+    {
+      pt_dblink_close_compile_conn (parser);
+    }
+
+  return statement;
+}
+
+static PT_NODE *
+pt_resolve_names_internal (PARSER_CONTEXT * parser, PT_NODE * statement, SEMANTIC_CHK_INFO * sc_info)
+{
   PT_BIND_NAMES_ARG bind_arg;
   PT_FLAT_SPEC_INFO info;
 
@@ -14333,9 +14422,9 @@ pt_check_dblink_column_alias (PARSER_CONTEXT * parser, PT_NODE * dblink)
  * uses it to detect a key whose value, bound as raw local bytes, would meet a differently
  * encoded column, and fall back to local evaluation.
  *
- * The "SELECT *" prepare already reported this per column; schema_info has to carry it as
- * well (its CODESET column), because a statement that references a remote invisible column
- * takes the schema_info path instead and would otherwise lose it for every column.
+ * The "SELECT *" prepare already reported this per column; a gateway's schema_info has to
+ * carry it as well (its CODESET column), because a statement that references a remote
+ * invisible column takes that path instead and would otherwise lose it for every column.
  */
 int
 pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name)

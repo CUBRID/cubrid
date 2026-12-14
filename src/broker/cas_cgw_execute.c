@@ -454,7 +454,7 @@ ux_cgw_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	  net_buf_cp_int (net_buf, srv_handle->num_markers, NULL);
 
 	  err_code =
-	    cgw_prepare_column_list_info_set (srv_handle->cgw_hstmt, flag, srv_handle->stmt_type,
+	    cgw_prepare_column_list_info_set (srv_handle->cgw_hstmt, srv_handle->prepare_flag, srv_handle->stmt_type,
 					      client_version, net_buf);
 	  if (err_code != NO_ERROR)
 	    {
@@ -816,6 +816,9 @@ cgw_prepare_column_list_info_set (SQLHSTMT hstmt, char prepare_flag, char stmt_t
   int num_col_offset = 0;
   int i = 1;
   T_ODBC_COL_INFO col_info;
+  /* a gateway does not widen "*", so every column it describes is a visible one */
+  int is_invisible = ((prepare_flag & CCI_PREPARE_INCLUDE_INVISIBLE)
+		      && DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13)) ? 0 : -1;
 
   if (stmt_type == CUBRID_STMT_SELECT)
     {
@@ -846,7 +849,7 @@ cgw_prepare_column_list_info_set (SQLHSTMT hstmt, char prepare_flag, char stmt_t
 				   col_info.is_auto_increment, col_info.is_unique_key, col_info.is_primary_key,
 				   col_info.is_reverse_index, col_info.is_reverse_unique, col_info.is_foreign_key,
 				   col_info.is_shared, col_info.attr_name, col_info.class_name, col_info.is_not_null,
-				   client_version);
+				   client_version, is_invisible);
 	}
 
       net_buf_overwrite_int (net_buf, num_col_offset, (int) num_cols);
@@ -857,7 +860,7 @@ cgw_prepare_column_list_info_set (SQLHSTMT hstmt, char prepare_flag, char stmt_t
       net_buf_cp_byte (net_buf, updatable_flag);
       net_buf_cp_int (net_buf, 1, NULL);
       prepare_column_info_set (net_buf, 0, 0, 0, CAS_SCHEMA_DEFAULT_CHARSET, "", "", 0, 0, 0, 0, 0, 0, 0, "", "", 0,
-			       client_version);
+			       client_version, is_invisible);
     }
   else
     {

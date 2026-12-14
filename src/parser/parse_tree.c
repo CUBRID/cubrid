@@ -1068,6 +1068,7 @@ parser_free_parser (PARSER_CONTEXT * parser)
 
   /* free remote dblink cols */
   pt_free_dblink_remote_cols (parser);
+  pt_dblink_close_compile_conn (parser);
 
   /* free the queries pt_to_false_subquery () folded and kept for printing, and the values of their nodes */
   if (parser->false_queries != NULL)
