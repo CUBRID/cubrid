@@ -2849,6 +2849,8 @@ error:
 
 
   vacuum_stop_workers (thread_p);
+  /* as at shutdown: a checkpoint may run once the HA state change has put the server in maintenance */
+  log_stop_checkpoint_daemon ();
   /* its system worker must be retired before log_final () */
   heap_bestspace_daemon_destroy ();
   vacuum_stop_master (thread_p);
@@ -3166,6 +3168,9 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   logtb_set_to_system_tran_index (thread_p);
   log_abort_all_active_transaction (thread_p);
   vacuum_stop_workers (thread_p);
+  /* wait for a checkpoint in progress and start no other: a checkpoint logs, so it must end before the vacuum master
+   * stops, and it clears the system transaction descriptor that the rest of the shutdown uses */
+  log_stop_checkpoint_daemon ();
   /* before the maps are written below, so they stay unchanged, and before log_final () */
   heap_bestspace_daemon_destroy ();
 
@@ -4232,6 +4237,19 @@ xboot_copy (REFPTR (THREAD_ENTRY, thread_p), const char *from_dbname, const char
 #endif
 
   assert (thread_p != NULL);
+
+#if defined (SA_MODE)
+  /* The copy starts with a new log, and its first boot resets the vacuum data (boot_after_copydb). Log blocks that the
+   * stand-alone vacuum at the restart of this database left for a later run (it stops at the first job that fails)
+   * would be lost in the copy, and with them their work, such as the OOS chains that an UPDATE dropped. A disabled
+   * vacuum leaves its work in the log on purpose, and the copy is made as before. */
+  if (!prm_get_bool_value (PRM_ID_DISABLE_VACUUM) && !vacuum_sa_is_complete ())
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_COPY_VACUUM_INCOMPLETE, 1, from_dbname);
+      error_code = ER_BO_COPY_VACUUM_INCOMPLETE;
+      goto error;
+    }
+#endif /* SA_MODE */
 
   /* If db_path and/or log_path are NULL find the defaults */
 
