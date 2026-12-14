@@ -1161,11 +1161,14 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
     {
       /* under ALL the optimizer picks the column's histogram among the subclasses too: pick it the same
        * way, so a statement the compile did not annotate (its plan came from the XASL cache) is priced
-       * with the histogram its plan was chosen with */
+       * with the histogram its plan was chosen with.
+       * optional: a lock timeout or an interrupt while fetching it must not fail the statement */
+      er_stack_push ();
       if (!bind_refresh_unannotated_histogram (lhs, &histogram_value))
 	{
 	  histogram_value = histogram_blob_from_class_cache (bind_fp_active_parser, bind_fp_active_statement, lhs);
 	}
+      er_stack_pop ();
       if (histogram_value != NULL && bind_fp_active_parser != NULL)
 	{
 	  /* annotate the name the way the optimizer does, with a parser-arena copy (the class
@@ -3999,10 +4002,9 @@ bind_fp_mix (std::uint64_t h, std::uint64_t v)
 }
 
 /* mix every byte of a value's packed image into h; false when the value cannot be packed.
- * mht_valhash is not used: it is made for hash-table buckets and folds distinct values together
- * (every NUMERIC hashes to 0 because its buffer starts with zero bytes, FLOAT/DOUBLE/MONETARY are
- * truncated to integers), and two distinct values taken for the same would reuse the first
- * value's estimate or plan for good. */
+ *
+ * mht_valhash () is not used: its 32 bits suit hash table buckets, where a collision costs one comparison, while two
+ * distinct values hashed alike here would reuse the first value's estimate or plan from then on. */
 static bool
 bind_value_image_mix (std::uint64_t *h, DB_VALUE *v)
 {
@@ -5216,7 +5218,11 @@ histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement)
 	{
 	  continue;
 	}
-      if (bind_target_spec_is_unique_pinned (parser, statement, &ctx, ctx.term[i].spec_id))
+      /* a heuristic: a failed class lookup answers "not pinned", which only widens the watch */
+      er_stack_push ();
+      bool pinned = bind_target_spec_is_unique_pinned (parser, statement, &ctx, ctx.term[i].spec_id);
+      er_stack_pop ();
+      if (pinned)
 	{
 	  continue;
 	}
@@ -5277,7 +5283,15 @@ dump_histogram (MOP classop, const char *attr_name, DB_TYPE attr_type, bool deta
   class_ = sm_get_class_with_statistics (classop);
   if (class_ == NULL)
     {
-      return NO_ERROR;
+      /* nothing to print, but an ended transaction must reach the caller: the class may be decached */
+      int fetch_error = er_errid ();
+
+      if (er_stmt_fail_is_tran_ended ())
+	{
+	  return er_stmt_fail_raise ();
+	}
+      return (ER_IS_SERVER_DOWN_ERROR (fetch_error) || ER_IS_ABORTED_DUE_TO_DEADLOCK (fetch_error)) ? fetch_error :
+	     NO_ERROR;
     }
 
   error = db_get_histogram (classop, attr_name, &histogram_obj);

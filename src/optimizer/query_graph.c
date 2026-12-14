@@ -3223,7 +3223,18 @@ qo_analyze_term (QO_TERM * term, int term_type)
 		  lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr);
 		  break;
 		default:
-		  lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr);
+		  {
+		    /* pt_to_list_key builds the key list at plan time, but a host variable or a session variable
+		     * gets its value only at execution, and one plan serves every value */
+		    PT_NODE *set_arg = rhs_expr;
+
+		    while (PT_IS_EXPR_NODE_WITH_OPERATOR (set_arg, PT_CAST))
+		      {
+			set_arg = set_arg->info.expr.arg1;
+		      }
+		    lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr) && !PT_IS_HOSTVAR (set_arg)
+		      && !PT_IS_EXPR_NODE_WITH_OPERATOR (set_arg, PT_EVALUATE_VARIABLE);
+		  }
 		}
 	    }
 	  else
@@ -3911,14 +3922,7 @@ qo_is_equi_join_term (QO_TERM * term)
       pt_expr = QO_TERM_PT_EXPR (term);
       if (pt_is_attr (pt_expr->info.expr.arg1))
 	{
-	  rhs_expr = pt_expr->info.expr.arg2;
-	  if (pt_expr->info.expr.op == PT_RANGE)
-	    {
-	      assert (rhs_expr->info.expr.op == PT_BETWEEN_EQ_NA);
-	      assert (rhs_expr->or_next == NULL);
-	      /* has only one range */
-	      rhs_expr = rhs_expr->info.expr.arg1;
-	    }
+	  rhs_expr = pt_eq_right_part (pt_expr);
 
 	  return pt_is_attr (rhs_expr);
 	}
@@ -6016,7 +6020,15 @@ grok_classes (QO_ENV * env, PT_NODE * p, QO_CLASS_INFO_ENTRY * info)
       if (smclass == NULL)
 	{
 	  PARSER_CONTEXT *parser = env->parser;
-	  PT_INTERNAL_ERROR (parser, "info");
+	  /* report why the class could not be fetched, e.g. the server went down */
+	  if (er_errid () != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, QO_ENV_PT_TREE (env), er_msg ());
+	    }
+	  else
+	    {
+	      PT_INTERNAL_ERROR (parser, "info");
+	    }
 	  return info;
 	}
 
