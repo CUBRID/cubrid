@@ -11892,23 +11892,29 @@ pt_has_non_groupby_column_node (PARSER_CONTEXT * parser, PT_NODE * node, void *a
  * Stream layout (all multi-byte fields via OR_BUF):
  *   version(byte = PT_CDT_VERSION)  volatility(int)  si_requirement(int)  node
  *   node := VALUE_TAG(int)  db_value(or_put_value, domain included)
- *         | OP_TAG(int)     op(int)  qualifier(int)  continued_case(int)  volatility(int)  si_requirement(int)
+ *         | OP_TAG(int)     op(int)  qualifier(int)  node_flags(int)  volatility(int)  si_requirement(int)
  *                          result domain  arity(int)  node*arity
- *         | FUNC_TAG(int)   fcode(int)  qualifier(int = 0)  continued_case(int = 0)  volatility(int)
+ *         | FUNC_TAG(int)   fcode(int)  qualifier(int = 0)  node_flags(int = 0)  volatility(int)
  *                          si_requirement(int)  result domain  arity(int)  node*arity
  * A PT_FUNCTION_HOLDER wrapper is transparent: its held PT_FUNCTION is stored.
  * The volatility and si_requirement at the head are those of the whole tree, for a reader that needs only them
  * (pt_compact_default_tree_properties).  Those of a node are the ones of the overload type checking matched for it
  * (not combined with its operands'): a rehydrated tree is not type-checked again, and the code alone does not tell
  * RAND () from RAND (seed).
- * continued_case is an unparse hint of PT_EXPR (CONCAT/CONCAT_WS/FIELD and the
- * CASE/DECODE/COALESCE/LEAST/GREATEST chains); without it a rehydrated residual
- * prints in a different form than the original expression.
+ * node_flags holds what type checking left on a PT_EXPR that its code does not tell (PT_CDT_NODE_*).
  */
 #define PT_CDT_VERSION 1
 #define PT_CDT_TAG_VALUE 1	/* PT_VALUE */
 #define PT_CDT_TAG_OP 2		/* PT_EXPR (PT_OP_TYPE) */
 #define PT_CDT_TAG_FUNC 3	/* PT_FUNCTION_HOLDER (FUNC_CODE) */
+
+/* continued_case, an unparse hint of CONCAT/CONCAT_WS/FIELD and the CASE/DECODE/COALESCE/LEAST/GREATEST chains:
+ * without it a rehydrated residual prints in another form than the original expression */
+#define PT_CDT_NODE_CONTINUED_CASE 0x1
+/* a CAST that return_null_on_function_errors made non-failing where the DEFAULT was defined: it is non-failing
+ * again only in a session that has the parameter on */
+#define PT_CDT_NODE_NOFAIL_BY_PARAM 0x2
+#define PT_CDT_NODE_FLAGS (PT_CDT_NODE_CONTINUED_CASE | PT_CDT_NODE_NOFAIL_BY_PARAM)
 
 /*
  * pt_cdt_canonical_domain () - canonicalize a result domain before packing
@@ -11955,7 +11961,7 @@ pt_cdt_canonical_domain (TP_DOMAIN * domain)
 
 /*
  * pt_cdt_put_node_header () - emit the uniform OP/FUNC node header: tag,
- *	code, qualifier, continued_case, volatility, si_requirement, canonical result domain, 32-bit alignment
+ *	code, qualifier, node_flags, volatility, si_requirement, canonical result domain, 32-bit alignment
  *   return: NO_ERROR or error code
  *
  * On overflow this returns ER_TF_BUFFER_OVERFLOW before anything is written 
@@ -11963,7 +11969,7 @@ pt_cdt_canonical_domain (TP_DOMAIN * domain)
  */
 static int
 pt_cdt_put_node_header (PARSER_CONTEXT * parser, OR_BUF * buf, PT_NODE * node, int tag, int code, int qualifier,
-			int continued_case, PT_VOLATILITY volatility, int si_requirement)
+			int node_flags, PT_VOLATILITY volatility, int si_requirement)
 {
   TP_DOMAIN *domain;
   int rc;
@@ -11978,7 +11984,7 @@ pt_cdt_put_node_header (PARSER_CONTEXT * parser, OR_BUF * buf, PT_NODE * node, i
 
   /* everything written below plus the arity int the caller writes right
    * after this header */
-  int header_ints_size = 6 * OR_INT_SIZE;	/* tag, code, qualifier, continued_case, volatility, si_requirement */
+  int header_ints_size = 6 * OR_INT_SIZE;	/* tag, code, qualifier, node_flags, volatility, si_requirement */
   int aligned_domain_size = DB_ALIGN (or_packed_domain_size (domain, 0), INT_ALIGNMENT);
   int arity_size = OR_INT_SIZE;
 
@@ -11990,7 +11996,7 @@ pt_cdt_put_node_header (PARSER_CONTEXT * parser, OR_BUF * buf, PT_NODE * node, i
   or_put_int (buf, tag);
   or_put_int (buf, code);
   or_put_int (buf, qualifier);
-  or_put_int (buf, continued_case);
+  or_put_int (buf, node_flags);
   or_put_int (buf, (int) volatility);
   or_put_int (buf, si_requirement);
   rc = or_put_domain (buf, domain, 0, 0);
@@ -12006,6 +12012,7 @@ pt_cdt_put_node (PARSER_CONTEXT * parser, OR_BUF * buf, PT_NODE * node)
 {
   int rc = NO_ERROR;
   int arity, i;
+  int node_flags;
   PT_NODE *args[3] = { NULL, NULL, NULL };
   PT_NODE *arg;
 
@@ -12052,11 +12059,17 @@ pt_cdt_put_node (PARSER_CONTEXT * parser, OR_BUF * buf, PT_NODE * node)
 	  return pt_cdt_put_node (parser, buf, node->info.expr.arg1);
 	}
 
-      /* continued_case is an unparse hint (e.g. whether CONCAT prints as a function call); preserve it so a
-       * rehydrated residual prints like the original expression */
+      node_flags = node->info.expr.continued_case ? PT_CDT_NODE_CONTINUED_CASE : 0;
+      /* FIELD, the only operator that makes a CAST non-failing whatever the parameter, is not admissible.  A restored
+       * CAST keeps its mark in a session that has the parameter off. */
+      if (node->info.expr.op == PT_CAST
+	  && (PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_CAST_NOFAIL) || node->flag.nofail_by_param))
+	{
+	  node_flags |= PT_CDT_NODE_NOFAIL_BY_PARAM;
+	}
       rc = pt_cdt_put_node_header (parser, buf, node, PT_CDT_TAG_OP, (int) node->info.expr.op,
-				   (int) node->info.expr.qualifier, (int) node->info.expr.continued_case,
-				   node->info.expr.expr_volatility, node->info.expr.expr_si_requirement);
+				   (int) node->info.expr.qualifier, node_flags, node->info.expr.expr_volatility,
+				   node->info.expr.expr_si_requirement);
       if (rc != NO_ERROR)
 	{
 	  return rc;
@@ -12223,7 +12236,7 @@ static PT_NODE *
 pt_cdt_get_node (PARSER_CONTEXT * parser, OR_BUF * buf)
 {
   int rc = NO_ERROR;
-  int tag, code, qualifier, continued_case = 0, volatility = PT_VOLATILITY_UNSET, si_requirement = PT_SI_NONE;
+  int tag, code, qualifier, node_flags = 0, volatility = PT_VOLATILITY_UNSET, si_requirement = PT_SI_NONE;
   int arity, i;
   int is_null = 0;
   TP_DOMAIN *domain = NULL;
@@ -12268,7 +12281,7 @@ pt_cdt_get_node (PARSER_CONTEXT * parser, OR_BUF * buf)
     }
   if (rc == NO_ERROR)
     {
-      continued_case = or_get_int (buf, &rc);
+      node_flags = or_get_int (buf, &rc);
     }
   if (rc == NO_ERROR)
     {
@@ -12300,6 +12313,13 @@ pt_cdt_get_node (PARSER_CONTEXT * parser, OR_BUF * buf)
       return NULL;
     }
 
+  /* so is a node flag this build does not know, or one on a node it does not apply to */
+  if ((node_flags & ~PT_CDT_NODE_FLAGS) != 0 || (tag == PT_CDT_TAG_FUNC && node_flags != 0)
+      || ((node_flags & PT_CDT_NODE_NOFAIL_BY_PARAM) != 0 && code != PT_CAST))
+    {
+      return NULL;
+    }
+
   arity = or_get_int (buf, &rc);
   if (rc != NO_ERROR || arity < 0 || (tag == PT_CDT_TAG_OP && arity > 3))
     {
@@ -12324,7 +12344,16 @@ pt_cdt_get_node (PARSER_CONTEXT * parser, OR_BUF * buf)
 	}
       node->info.expr.op = (PT_OP_TYPE) code;
       node->info.expr.qualifier = (PT_MISC_TYPE) qualifier;
-      node->info.expr.continued_case = (short) continued_case;
+      node->info.expr.continued_case = (node_flags & PT_CDT_NODE_CONTINUED_CASE) ? 1 : 0;
+      if (node_flags & PT_CDT_NODE_NOFAIL_BY_PARAM)
+	{
+	  /* as for a CAST type checking makes in a statement of this session */
+	  node->flag.nofail_by_param = 1;
+	  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+	    {
+	      PT_EXPR_INFO_SET_FLAG (node, PT_EXPR_INFO_CAST_NOFAIL);
+	    }
+	}
       node->info.expr.expr_volatility = (PT_VOLATILITY) volatility;
       node->info.expr.expr_si_requirement = si_requirement;
       node->info.expr.arg1 = args[0];

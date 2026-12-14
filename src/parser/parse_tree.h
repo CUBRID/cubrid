@@ -4197,6 +4197,8 @@ struct parser_node
 				 * view cache or a statement also gets it from a view under it or from the
 				 * statement it is made from, which mq_mark_sp_call () and the stored procedure
 				 * checks read */
+    unsigned nofail_by_param:1;	/* a CAST of a restored DEFAULT that return_null_on_function_errors made
+				 * non-failing where the DEFAULT was defined: the session reading it decides again */
   } flag;
   PT_STATEMENT_INFO info;	/* depends on 'node_type' field */
 };
