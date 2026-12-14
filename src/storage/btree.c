@@ -7658,7 +7658,7 @@ exit_on_error:
  * btree_get_stats_leaf_boundary_pair () - count the pair of the last key of a sampled leaf and the
  *     first key of the leaf after it
  *   return: NO_ERROR
- *   env(in/out): stats environment; pkeys_val holds the last key of the sampled leaf
+ *   env(in/out): stats environment; pkeys_val holds the last key read by the scan of the sampled leaf
  *   leaf_vpid(in): the sampled leaf
  *
  * Note: (CBRD-28783) every adjacent key pair of the index lies inside one leaf or across the
@@ -7960,7 +7960,10 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 		}
 	    }
 
-	  /* the scan now stands on the first record of the next leaf: pair it with the last key */
+	  /* the scan now stands on the key after the last one read: the first key of the next leaf, or past it when
+	   * the sampled leaf holds fence records (the loop counts them, btree_find_next_index_record () skips them, so
+	   * it has already read as many keys of the next leaf and paired the first one). Either way the two keys are
+	   * adjacent in the index: pair them */
 	  ret = btree_get_stats_leaf_boundary_pair (thread_p, env, &leaf_vpid);
 	  if (ret != NO_ERROR)
 	    {
