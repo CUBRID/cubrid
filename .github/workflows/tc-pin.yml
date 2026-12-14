@@ -153,15 +153,6 @@ jobs:
                       | [.number, .state, .baseRefName, .headRefOid, .isDraft, .changedFiles, .url] | @tsv')
               [ -n "$line" ] || continue
               IFS=$'\t' read -r pr state base sha draft files url <<< "$line"
-              # The Gate judged the base before the engine PR merged, but the base can change after that.
-              if [ "$base" != "$b" ] && [ "$files" != 0 ]; then
-                if [ "$state" = OPEN ]; then
-                  echo "::warning::$url is onto $base, not $b, so the bot does not merge it"
-                  stop=1
-                  stopped "$r" "$b" "$n" "$url" "$base" "$sha" base
-                fi
-                continue
-              fi
               if [ "$state" = CLOSED ] && [ "$files" != 0 ]; then
                 by=$(closer "$r" "$pr")
                 if [[ ! $by =~ $BOT ]]; then
@@ -172,6 +163,13 @@ jobs:
                 fi
               fi
               [ "$state" = OPEN ] || continue
+              # The Gate judged the base before the engine PR merged, but the base can change after that.
+              if [ "$base" != "$b" ] && [ "$files" != 0 ]; then
+                echo "::warning::$url is onto $base, not $b, so the bot does not merge it"
+                stop=1
+                stopped "$r" "$b" "$n" "$url" "$base" "$sha" base
+                continue
+              fi
               if [ "$files" = 0 ]; then
                 GH_TOKEN=$TC_W gh pr close "$pr" --repo "CUBRID/$r" \
                   --comment "$ENGINE#$n merged, and this PR has no change. The bot closes it." ||
@@ -255,8 +253,9 @@ jobs:
               v=$(git -C "$eng" show "$x:VERSION")
               f=$pin/$b/$v.tsv
               # A branch made from develop starts at a develop PR's commit: that PR's TC PR belongs to develop.
-              pr=$(gh api "repos/$ENGINE/commits/$x/pulls" \
-                --jq "[.[] | select(.merge_commit_sha == \"$x\" and .base.ref == \"$b\") | .number][0] // \"-\"")
+              # The branch name reaches jq through the environment, because git allows a quote in it.
+              pr=$(B=$b X=$x gh api "repos/$ENGINE/commits/$x/pulls" \
+                --jq '[.[] | select(.merge_commit_sha == env.X and .base.ref == env.B) | .number][0] // "-"')
               stop=0
               if [ "$pr" != - ]; then land "$b" "$pr"; fi
               if [ "$stop" = 1 ]; then

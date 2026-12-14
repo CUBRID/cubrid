@@ -509,10 +509,10 @@ jobs:
           **If the run says the TC PR of ${ENGINE_REPO}#${ORIGINAL_PR_NUMBER} has not merged yet:**
           the bot merges it within minutes after ${ENGINE_REPO}#${ORIGINAL_PR_NUMBER} merged. If it conflicts, the bot has told the author on that PR.
           To drop that TC change instead, delete it from \`tc/pr-${ORIGINAL_PR_NUMBER}\`: the bot then closes the empty TC PR.
-          After that, re-run the failed jobs of that run. GitHub refuses a re-run after 30 days: then close and reopen this PR.
+          After that, re-run the failed jobs of that run. GitHub refuses a re-run after 30 days: then follow the manual steps below.
           Do not merge this revert PR before that: the re-run creates its TC revert PR.
 
-          **If the revert conflicts — manual steps:**
+          **Manual steps, when the revert conflicts or a re-run is refused:**
           1. clone the TC repo itself, not a fork: the bot merges only a TC PR from \`tc/pr-${PR_NUMBER}\` of CUBRID
           2. find the merge commit for \`tc/pr-${ORIGINAL_PR_NUMBER}\` in the TC repo
           3. check out the TC branch named like this PR's base (develop when the TC repo has none)
