@@ -108,6 +108,9 @@ static int packing_level = 0;
 static void pt_free_packing_buf (int slot);
 
 static bool pt_datatypes_match (const PT_NODE * a, const PT_NODE * b);
+static PT_NODE *pt_routine_call_arg_list (PT_NODE * node);
+static void pt_instnum_compatibility_of_arg (PT_NODE * expr, PT_NODE * arg);
+static void pt_groupbynum_compatibility_of_arg (PT_NODE * expr, PT_NODE * arg);
 static PT_NODE *pt_get_select_from_spec (const PT_NODE * spec);
 static PT_NODE *pt_insert_host_var (PARSER_CONTEXT * parser, PT_NODE * h_var, PT_NODE * list);
 static PT_NODE *pt_collect_host_info (PARSER_CONTEXT * parser, PT_NODE * node, void *h_var, int *continue_walk);
@@ -1635,6 +1638,83 @@ pt_is_pseudocolumn_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int
 }
 
 /*
+ * pt_routine_call_arg_list () - CBRD-25824: the arguments of a call of a stored routine or method, which carries no
+ *				 compatibility flags of its own: a PT_GENERIC function while parsing, a stored routine
+ *				 call after the names are bound
+ *   return: the argument list, or NULL when node is not such a call
+ *   node(in):
+ */
+static PT_NODE *
+pt_routine_call_arg_list (PT_NODE * node)
+{
+  if (node->node_type == PT_FUNCTION && node->info.function.function_type == PT_GENERIC)
+    {
+      return node->info.function.arg_list;
+    }
+
+  if (PT_IS_SP (node))
+    {
+      return node->info.method_call.arg_list;
+    }
+
+  return NULL;
+}
+
+/*
+ * pt_instnum_compatibility_of_arg () - flag expr with the inst_num() compatibility of one of its arguments, and of the
+ *					arguments of a routine call there, as in sp (ROWNUM) = 1 OR a = 20
+ *   return:
+ *   expr(in/out):
+ *   arg(in):
+ */
+static void
+pt_instnum_compatibility_of_arg (PT_NODE * expr, PT_NODE * arg)
+{
+  PT_NODE *call_arg;
+
+  if (COMPATIBLE_WITH_INSTNUM (arg))
+    {
+      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_C);
+    }
+  if (NOT_COMPATIBLE_WITH_INSTNUM (arg))
+    {
+      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_NC);
+    }
+
+  for (call_arg = pt_routine_call_arg_list (arg); call_arg != NULL; call_arg = call_arg->next)
+    {
+      pt_instnum_compatibility_of_arg (expr, call_arg);
+    }
+}
+
+/*
+ * pt_groupbynum_compatibility_of_arg () - flag expr with the groupby_num() compatibility of one of its arguments, and
+ *					    of the arguments of a routine call there
+ *   return:
+ *   expr(in/out):
+ *   arg(in):
+ */
+static void
+pt_groupbynum_compatibility_of_arg (PT_NODE * expr, PT_NODE * arg)
+{
+  PT_NODE *call_arg;
+
+  if (COMPATIBLE_WITH_GROUPBYNUM (arg))
+    {
+      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_C);
+    }
+  if (NOT_COMPATIBLE_WITH_GROUPBYNUM (arg))
+    {
+      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_NC);
+    }
+
+  for (call_arg = pt_routine_call_arg_list (arg); call_arg != NULL; call_arg = call_arg->next)
+    {
+      pt_groupbynum_compatibility_of_arg (expr, call_arg);
+    }
+}
+
+/*
  * pt_instnum_compatibility () -
  *   return:
  *   expr(in/out):
@@ -1656,28 +1736,14 @@ pt_instnum_compatibility (PT_NODE * expr)
       arg1 = expr->info.expr.arg1;
       if (arg1)
 	{
-	  if (COMPATIBLE_WITH_INSTNUM (arg1))
-	    {
-	      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_C);
-	    }
-	  if (NOT_COMPATIBLE_WITH_INSTNUM (arg1))
-	    {
-	      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_NC);
-	    }
+	  pt_instnum_compatibility_of_arg (expr, arg1);
 	}
     }
 
   arg2 = expr->info.expr.arg2;
   if (arg2)
     {
-      if (COMPATIBLE_WITH_INSTNUM (arg2))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_C);
-	}
-      if (NOT_COMPATIBLE_WITH_INSTNUM (arg2))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_NC);
-	}
+      pt_instnum_compatibility_of_arg (expr, arg2);
     }
 
   if (expr->info.expr.op != PT_CASE && expr->info.expr.op != PT_DECODE)
@@ -1685,14 +1751,7 @@ pt_instnum_compatibility (PT_NODE * expr)
       arg3 = expr->info.expr.arg3;
       if (arg3)
 	{
-	  if (COMPATIBLE_WITH_INSTNUM (arg3))
-	    {
-	      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_C);
-	    }
-	  if (NOT_COMPATIBLE_WITH_INSTNUM (arg3))
-	    {
-	      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_INSTNUM_NC);
-	    }
+	  pt_instnum_compatibility_of_arg (expr, arg3);
 	}
     }
 
@@ -1766,40 +1825,19 @@ pt_groupbynum_compatibility (PT_NODE * expr)
   arg1 = expr->info.expr.arg1;
   if (arg1)
     {
-      if (COMPATIBLE_WITH_GROUPBYNUM (arg1))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_C);
-	}
-      if (NOT_COMPATIBLE_WITH_GROUPBYNUM (arg1))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_NC);
-	}
+      pt_groupbynum_compatibility_of_arg (expr, arg1);
     }
 
   arg2 = expr->info.expr.arg2;
   if (arg2)
     {
-      if (COMPATIBLE_WITH_GROUPBYNUM (arg2))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_C);
-	}
-      if (NOT_COMPATIBLE_WITH_GROUPBYNUM (arg2))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_NC);
-	}
+      pt_groupbynum_compatibility_of_arg (expr, arg2);
     }
 
   arg3 = expr->info.expr.arg3;
   if (arg3)
     {
-      if (COMPATIBLE_WITH_GROUPBYNUM (arg3))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_C);
-	}
-      if (NOT_COMPATIBLE_WITH_GROUPBYNUM (arg3))
-	{
-	  PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_GROUPBYNUM_NC);
-	}
+      pt_groupbynum_compatibility_of_arg (expr, arg3);
     }
 
   switch (expr->info.expr.op)
@@ -16180,44 +16218,6 @@ pt_static_sql_tokenize (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * list)
   return true;
 }
 
-/*
- * pt_static_sql_depends_on_parameters () - check if the text is lexed differently by the parameters of the session or
- *					     the client that runs the rewritten query
- *   return: true if so
- *   list(in): text and its tokens
- *
- * Note: the rewritten query is lexed again at runtime with the parameters of the caller, while the compiled tree was
- *	 lexed with those of the creator:
- *	 - a backslash in a string literal is an escape or not by no_backslash_escapes (a session parameter)
- *	 - "..." is a delimited identifier or a string literal by ansi_quotes (a client parameter)
- */
-static bool
-pt_static_sql_depends_on_parameters (const PT_STATIC_SQL_EDIT_LIST * list)
-{
-  int i;
-
-  for (i = 0; i < list->token_count; i++)
-    {
-      const PT_STATIC_SQL_TOKEN *token = &list->tokens[i];
-
-      if (token->kind != PT_SS_TOKEN_QUOTED)
-	{
-	  continue;
-	}
-      if (list->text[token->start] == '"')
-	{
-	  return true;
-	}
-      if (list->text[token->start] == '\''
-	  && memchr (list->text + token->start, '\\', token->end - token->start) != NULL)
-	{
-	  return true;
-	}
-    }
-
-  return false;
-}
-
 static PT_NODE *
 pt_collect_static_sql_edits_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
@@ -16231,15 +16231,6 @@ pt_collect_static_sql_edits_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *
 
   switch (node->node_type)
     {
-    case PT_EXPR:
-      if (node->info.expr.op == PT_WEEKF && node->info.expr.arg2 != NULL
-	  && node->info.expr.arg2->node_type == PT_VALUE && node->info.expr.arg2->buffer_pos < 0)
-	{
-	  /* the mode of WEEK () not written is taken from default_week_format (a session parameter) by the parser */
-	  list->failed = true;
-	}
-      break;
-
     case PT_HOST_VAR:
       if (node->info.host_var.label != NULL && node->info.host_var.index >= 0
 	  && node->info.host_var.index < parser->host_var_count)
@@ -16629,16 +16620,14 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
       return;
     }
 
+  /* the text is tokenized with the parameters of the creator; the rewritten query is parsed again with those of the
+   * caller, as any other SQL (e.g. ansi_quotes, no_backslash_escapes, pipes_as_concat, default_week_format) */
   memset (&list, 0, sizeof (list));
   list.text = parser->original_buffer;
   list.text_len = (int) strlen (parser->original_buffer);
   list.backslash_escapes = !prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES) && !parser->flag.strings_have_no_escapes;
   list.ansi_quotes = prm_get_bool_value (PRM_ID_ANSI_QUOTES);
   if (!pt_static_sql_tokenize (parser, &list))
-    {
-      return;
-    }
-  if (pt_static_sql_depends_on_parameters (&list))
     {
       return;
     }
