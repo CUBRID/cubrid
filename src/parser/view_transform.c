@@ -6803,12 +6803,16 @@ mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
  *   mq_rewrite_dblink_as_subquery () picks the key before mq_rewrite runs.
  *   qo_reduce_equality_terms () may then put an outer constant into its equality.
  *   e.g. "r.id = l.id" with "l.id = 1" outside becomes "r.id = 1".
- *   The test is the one mq_dblink_mark_pushed_corr_eq () uses.
+ *   A term must pass the test of mq_dblink_mark_pushed_corr_eq () and be on the key column.
+ *   The mark itself does not check the column.
+ *   There is one key today, so corr_key_col_names[0] is the only name to match.
+ *   A key without a name is dropped, the safe side.
  */
 static void
 mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
 {
-  PT_NODE *term;
+  PT_NODE *term, *remote;
+  const char *col;
   PT_NODE *from = statement->info.query.q.select.from;
   UINTPTR dblink_sid = spec->info.spec.id;
   PARSER_VARCHAR *saved_rewritten;
@@ -6822,9 +6826,14 @@ mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
 
   for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
     {
-      if (mq_dblink_is_corr_eq (term, dblink_sid, from, NULL, NULL))
+      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
 	{
-	  return;
+	  col = mq_dblink_extract_col_name (parser, remote);
+	  if (col != NULL && dinfo->corr_key_col_names[0] != NULL
+	      && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
+	    {
+	      return;
+	    }
 	}
     }
 
