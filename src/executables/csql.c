@@ -2104,6 +2104,9 @@ csql_echo_statement (DB_SESSION * session, int stmt_idx)
 
   /* the text starts at the first token and ends with the statement, without the semicolon that ends it */
   fprintf (csql_Output_fp, "%.*s;\n", statement->sql_user_text_len, statement->sql_user_text);
+
+  /* the errors go to csql_Error_fp without buffering: flush, so that an error follows its own statement */
+  fflush (csql_Output_fp);
   return true;
 }
 
@@ -2306,6 +2309,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	{
 	  /* a buffer that could not be parsed has no statements: echo it as it is */
 	  fprintf (csql_Output_fp, "%s\n", echo_text);
+	  fflush (csql_Output_fp);
 	}
       csql_Error_code = CSQL_ERR_SQL_ERROR;
 #if !defined(WINDOWS)
@@ -2362,6 +2366,7 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	{
 	  /* a buffer without a statement, e.g. only a comment: echo it as it is */
 	  fprintf (csql_Output_fp, "%s\n", echo_text);
+	  fflush (csql_Output_fp);
 	}
 
       if (csql_Is_time_on)
