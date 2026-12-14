@@ -3430,6 +3430,16 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
 
   if (check_shutdown ())
     {
+      /* a checkpoint still running at shutdown waits for the vacuum data pages this thread keeps fixed, and shutdown
+       * waits for that checkpoint before it stops this thread: answer their flush requests until then */
+      if (vacuum_Data.first_page != NULL)
+	{
+	  pgbuf_flush_if_requested (&thread_ref, (PAGE_PTR) vacuum_Data.first_page);
+	}
+      if (vacuum_Data.last_page != NULL)
+	{
+	  pgbuf_flush_if_requested (&thread_ref, (PAGE_PTR) vacuum_Data.last_page);
+	}
       // stop on shutdown
       return;
     }
@@ -9029,9 +9039,10 @@ vacuum_is_oos_deferral (int error_code)
 }
 
 //
-// vacuum_reset_data_after_copydb () - reset vacuum data after copydb. since complete vacuum is run on copied database
-//                                     there should be no actual data; however, last_blockid remains set in first
-//                                     data entry
+// vacuum_reset_data_after_copydb () - reset vacuum data after copydb. the source database was completely vacuumed
+//                                     before the copy (xboot_copy refuses to copy otherwise, unless vacuum is
+//                                     disabled), so there should be no actual data; however, last_blockid remains
+//                                     set in first data entry
 //
 int
 vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p)
