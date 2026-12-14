@@ -20151,15 +20151,18 @@ scan_targets:
 		    }
 		  internal_class->is_attr_info_inited = true;
 
-		  /* MERGE ... DELETE WHERE deletes the LOB files of a row through this attr_info (see below) */
+		  /* MERGE ... DELETE WHERE deletes the LOB files of the rows it deletes (see below) */
 		  internal_class->attr_info_has_lob = false;
-		  for (int i = 0; i < internal_class->attr_info.num_values; i++)
+		  if (has_delete)
 		    {
-		      DB_TYPE attr_type = internal_class->attr_info.values[i].last_attrepr->type;
-		      if (attr_type == DB_TYPE_BLOB || attr_type == DB_TYPE_CLOB)
+		      for (int i = 0; i < internal_class->attr_info.num_values; i++)
 			{
-			  internal_class->attr_info_has_lob = true;
-			  break;
+			  DB_TYPE attr_type = internal_class->attr_info.values[i].last_attrepr->type;
+			  if (attr_type == DB_TYPE_BLOB || attr_type == DB_TYPE_CLOB)
+			    {
+			      internal_class->attr_info_has_lob = true;
+			      break;
+			    }
 			}
 		    }
 		}
@@ -20167,37 +20170,18 @@ scan_targets:
 	      /* don't update, just delete */
 	      if (should_delete)
 		{
-		  /* handle lobs first: the row is still visible here, the delete below hides it. A DELETE statement gets the
-		   * LOB values of its target from the select list, MERGE does not, so read them from the row itself. */
+#if defined (SA_MODE)
+		  /* The delete below removes the row at once in standalone mode (no MVCC), so delete its LOB files first.
+		   * No other transaction runs here: the row read now is the row deleted below. */
 		  if (internal_class->attr_info_has_lob)
 		    {
-		      SCAN_CODE scan_code;
-		      RECDES recdes = RECDES_INITIALIZER;
-
-		      scan_code =
-			heap_get_visible_version (thread_p, internal_class->oid, class_oid, &recdes,
-						  internal_class->scan_cache, PEEK, NULL_CHN,
-						  HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
-		      if (scan_code == S_ERROR)
+		      error = locator_delete_lob_force (thread_p, class_oid, internal_class->oid, NULL);
+		      if (error != NO_ERROR)
 			{
 			  GOTO_EXIT_ON_ERROR;
 			}
-		      if (scan_code == S_SUCCESS)
-			{
-			  /* an UPDATE of the row before leaves its values in attr_info, and heap_attrinfo_delete_lob ()
-			   * reads from recdes only the values that are not there: drop them first */
-			  error = heap_attrinfo_clear_dbvalues (&internal_class->attr_info);
-			  if (error != NO_ERROR)
-			    {
-			      GOTO_EXIT_ON_ERROR;
-			    }
-			  error = heap_attrinfo_delete_lob (thread_p, &recdes, &internal_class->attr_info);
-			  if (error != NO_ERROR)
-			    {
-			      GOTO_EXIT_ON_ERROR;
-			    }
-			}
 		    }
+#endif /* SA_MODE */
 
 		  lock_policy =
 		    qexec_make_lock_policy_transient (thread_p, base_lock_policy, statement_ends_locks, internal_class,
@@ -20222,6 +20206,22 @@ scan_targets:
 		  else if (force_count)
 		    {
 		      xasl->list_id->tuple_cnt++;
+
+#if !defined (SA_MODE)
+		      /* A DELETE statement gets the LOB values of its target from the select list, MERGE does not, so read
+		       * them from the row itself. Read the version this statement has just deleted, after the delete:
+		       * it is locked now, it may be newer than the statement snapshot, and a row the delete skipped
+		       * (reevaluation) keeps its files. The MVCC delete leaves that version in the heap, and
+		       * locator_delete_lob_force () reads it without a snapshot, as a copy. */
+		      if (internal_class->attr_info_has_lob)
+			{
+			  error = locator_delete_lob_force (thread_p, class_oid, internal_class->oid, NULL);
+			  if (error != NO_ERROR)
+			    {
+			      GOTO_EXIT_ON_ERROR;
+			    }
+			}
+#endif /* !SA_MODE */
 		    }
 		}
 
