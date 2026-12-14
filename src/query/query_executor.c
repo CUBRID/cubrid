@@ -13792,7 +13792,7 @@ struct qexec_nl_batch
 				 * batch by batch while misses continue, and starts again after a batch whose pages
 				 * were all in the buffer */
   int skip;			/* remaining outer rows of the current pass-through run (refilled while !active) */
-  bool active;			/* true after a heap page miss woke batching; false while pages hit the buffer */
+  bool active;			/* true once a heap page miss wakes batching, kept until the statement ends */
   bool saw_miss;		/* a heap page miss occurred during the current batch replay */
   int ahead_next;		/* the first OID of the batch whose page was not named to the OS yet; the first row,
 				 * when the inner scan stops at its first match */
@@ -13825,7 +13825,7 @@ struct qexec_nl_batch
 typedef struct qexec_sq_batch QEXEC_SQ_BATCH;
 struct qexec_sq_batch
 {
-  QEXEC_NL_BATCH b;		/* rows, values, OIDs, read-ahead window and back-off, as a join's batch */
+  QEXEC_NL_BATCH b;		/* rows, values, OIDs, read-ahead window and miss state, as a join's batch */
   XASL_NODE *sq_xasl;		/* the subquery */
   bool close_now;		/* the batch reached its target: replay before the next row is scanned */
   /* A step that memoizes stores the rows of an outer row's key as they pass its predicates. Held rows pass them when
@@ -14070,7 +14070,6 @@ qexec_nl_batch_note_miss (void *arg)
       if (!b->active)
 	{
 	  b->active = true;
-	  b->skip = 0;
 	}
     }
 }
@@ -14463,16 +14462,39 @@ qexec_nl_batch_free (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 }
 
 /*
+ * qexec_nl_batch_clear_saved () - free the copies of the value lists a batch took when it closed
+ */
+static void
+qexec_nl_batch_clear_saved (THREAD_ENTRY * thread_p, QEXEC_NL_BATCH * batch)
+{
+  HL_HEAPID save_heapid;
+  int i;
+
+  if (batch->saved == NULL)
+    {
+      return;
+    }
+  save_heapid = db_change_private_heap (thread_p, 0);
+  for (i = 0; i < batch->n_vals; i++)
+    {
+      pr_clear_value (&batch->saved[i]);
+      db_make_null (&batch->saved[i]);
+    }
+  (void) db_change_private_heap (thread_p, save_heapid);
+}
+
+/*
  * qexec_nl_batch_reset () - reset an armed batch for another execution of the same XASL block
  *
- * Note: reuses the QEXEC_NL_BATCH allocation across repeated correlated subquery executions and starts again in
- *	 pass-through mode (assuming pages are in the buffer until a heap miss occurs).
+ * Note: reuses the QEXEC_NL_BATCH allocation across repeated correlated subquery executions and keeps active once a
+ *	 heap page miss has occurred, so a cold subquery batches from its first outer row.
  */
 static void
 qexec_nl_batch_reset (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 {
   QEXEC_NL_BATCH *batch = xasl->nl_batch;
   bool was_replaying;
+  bool was_active;
 
   xasl->nl_state = QEXEC_NL_ROW_PATH_OFF;
   if (batch == NULL)
@@ -14480,21 +14502,14 @@ qexec_nl_batch_reset (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
       return;
     }
   was_replaying = batch->replaying;
-  if (batch->n_rows > 0 || batch->kept_scan != NULL)
+  was_active = (batch->active && batch->on && !batch->pass);
+  if (batch->n_rows > 0 || batch->kept_scan != NULL || batch->seen_cnt > 0)
     {
       qexec_nl_batch_drop_rows (thread_p, batch);
     }
-  if (batch->saved != NULL && was_replaying)
+  if (was_replaying)
     {
-      HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
-      int i;
-
-      for (i = 0; i < batch->n_vals; i++)
-	{
-	  pr_clear_value (&batch->saved[i]);
-	  db_make_null (&batch->saved[i]);
-	}
-      (void) db_change_private_heap (thread_p, save_heapid);
+      qexec_nl_batch_clear_saved (thread_p, batch);
     }
   if (batch->ahead_error != NULL)
     {
@@ -14506,31 +14521,21 @@ qexec_nl_batch_reset (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
       QEXEC_SQ_BATCH *sq = batch->sq;
       bool sq_was_replaying = sq->b.replaying;
 
-      if (sq->b.n_rows > 0 || sq->b.kept_scan != NULL)
+      if (sq->b.n_rows > 0 || sq->b.kept_scan != NULL || sq->b.seen_cnt > 0)
 	{
 	  qexec_nl_batch_drop_rows (thread_p, &sq->b);
 	}
-      if (sq->b.saved != NULL && sq_was_replaying)
+      if (sq_was_replaying)
 	{
-	  HL_HEAPID save_heapid = db_change_private_heap (thread_p, 0);
-	  int i;
-
-	  for (i = 0; i < sq->b.n_vals; i++)
-	    {
-	      pr_clear_value (&sq->b.saved[i]);
-	      db_make_null (&sq->b.saved[i]);
-	    }
-	  (void) db_change_private_heap (thread_p, save_heapid);
+	  qexec_nl_batch_clear_saved (thread_p, &sq->b);
 	}
       if (sq->b.ahead_error != NULL)
 	{
 	  free (sq->b.ahead_error);
 	  sq->b.ahead_error = NULL;
 	}
-      sq->b.active = false;
       sq->b.saw_miss = false;
       sq->b.row_target = QEXEC_NL_BATCH_FIRST_ROWS;
-      sq->b.skip = QEXEC_NL_ROW_PATH_MAX_ROWS;
       sq->b.ahead_distance = 0;
       sq->b.idle = 0;
       sq->b.replaying = false;
@@ -14550,10 +14555,10 @@ qexec_nl_batch_reset (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
       sq->group_held = 0;
       sq->slice_cnt = -1;
     }
-  batch->active = false;
+  batch->active = was_active;
   batch->saw_miss = false;
   batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
-  batch->skip = (batch->on && !batch->pass) ? QEXEC_NL_ROW_PATH_MAX_ROWS : 0;
+  batch->skip = (batch->on && !batch->pass && !was_active) ? QEXEC_NL_ROW_PATH_MAX_ROWS : 0;
   batch->plain = false;
   batch->ahead_distance = 0;
   batch->idle = 0;
@@ -14722,12 +14727,10 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
   if (batch->n_rows == 0 && (join_null || memo_has))
     {
       /* the row has no lookup to name (a null join value, a key memoize answers) and no held row to wait behind:
-       * it is not held. As many of them in a row as a first batch holds are a batch that named no page */
+       * it is not held. As many of them in a row as a first batch holds start the next batch small again */
       if (++batch->idle >= QEXEC_NL_BATCH_FIRST_ROWS)
 	{
 	  batch->idle = 0;
-	  batch->active = false;
-	  batch->skip = QEXEC_NL_ROW_PATH_MAX_ROWS;
 	  batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
 	  batch->ahead_distance = 0;
 	}
@@ -14764,11 +14767,8 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
 	       && scan_index_nl_batch_keep_first (s_id))
 	{
 	  /* more OIDs than one buffer, and no held row to wait behind: the row is not held, and its row path goes on
-	   * from the OIDs just read instead of reading them from the index again. The batch named no page: it backs
-	   * off as one that held the row alone did */
+	   * from the OIDs just read instead of reading them from the index again. Start the next batch small again */
 	  qexec_nl_batch_drop_rows (thread_p, batch);
-	  batch->active = false;
-	  batch->skip = QEXEC_NL_ROW_PATH_MAX_ROWS;
 	  batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
 	  batch->ahead_distance = 0;
 	  return S_DOESNT_EXIST;
@@ -16162,6 +16162,7 @@ qexec_execute_scan_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
       if (batch->span
 	  && qexec_nl_batch_copy_lists (thread_p, batch->lists, batch->n_lists, batch->saved, false, NULL) != NO_ERROR)
 	{
+	  qexec_nl_batch_clear_saved (thread_p, batch);
 	  return S_ERROR;
 	}
       batch->ahead_next = 0;
@@ -16180,25 +16181,24 @@ qexec_execute_scan_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 	{
 	  if (batch->next_row == batch->n_rows)
 	    {
-	      if (batch->hinted == 0 && !batch->saw_miss)
+	      if (batch->hinted == 0 && !batch->saw_miss
+		  && (batch->checked > 1 || batch->n_oids * 2 < batch->n_rows))
 		{
-		  /* nothing to read ahead and no miss during replay: return to row-at-a-time until a miss occurs.
-		   * When its pages were found in the buffer, or when the rows had few lookups to name, the next
-		   * batch starts small again */
-		  batch->active = false;
-		  batch->skip = QEXEC_NL_ROW_PATH_MAX_ROWS;
-		  if (batch->checked > 1 || batch->n_oids * 2 < batch->n_rows)
-		    {
-		      batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
-		      batch->ahead_distance = 0;
-		    }
+		  /* pages found in the buffer, or few lookups for its rows: start the next batch small again, while
+		   * keeping batching active for the rest of the statement once a heap page miss has occurred */
+		  batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
+		  batch->ahead_distance = 0;
 		}
 	      /* the scans above go on from the rows they were at when the batch closed */
-	      if (batch->span
-		  && qexec_nl_batch_copy_lists (thread_p, batch->lists, batch->n_lists, batch->saved, true,
-						NULL) != NO_ERROR)
+	      if (batch->span)
 		{
-		  return S_ERROR;
+		  if (qexec_nl_batch_copy_lists (thread_p, batch->lists, batch->n_lists, batch->saved, true,
+						 NULL) != NO_ERROR)
+		    {
+		      return S_ERROR;
+		    }
+		  /* the lists own their values again: the copies are not kept to the next batch */
+		  qexec_nl_batch_clear_saved (thread_p, batch);
 		}
 	      qexec_nl_batch_drop_rows (thread_p, batch);
 	      batch->ended = true;
@@ -16311,7 +16311,6 @@ qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 	}
     }
   sq->b.on = true;
-  sq->b.skip = QEXEC_NL_ROW_PATH_MAX_ROWS;
   batch->sq = sq;
   sq_xasl->nl_sq_batch = sq;
   /* its rows stay held across the rows of the scans above */
@@ -16611,6 +16610,7 @@ qexec_sq_batch_close (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
 
   if (qexec_nl_batch_copy_lists (thread_p, sq->b.lists, sq->b.n_lists, sq->b.saved, false, NULL) != NO_ERROR)
     {
+      qexec_nl_batch_clear_saved (thread_p, b);
       return ER_FAILED;
     }
   if (sq->group_held > 0)
@@ -16669,17 +16669,13 @@ qexec_sq_batch_end (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
   int error;
 
   error = qexec_nl_batch_copy_lists (thread_p, sq->b.lists, sq->b.n_lists, sq->b.saved, true, NULL);
-  if (b->hinted == 0 && !b->saw_miss)
+  qexec_nl_batch_clear_saved (thread_p, b);
+  if (b->hinted == 0 && !b->saw_miss && (b->checked > 1 || b->n_oids * 2 < b->n_rows))
     {
-      /* nothing to read ahead and no miss during replay: return to row-at-a-time until a miss occurs; with its
-       * pages found in the buffer, or with few lookups for its rows, the next batch starts small again */
-      b->active = false;
-      b->skip = QEXEC_NL_ROW_PATH_MAX_ROWS;
-      if (b->checked > 1 || b->n_oids * 2 < b->n_rows)
-	{
-	  b->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
-	  b->ahead_distance = 0;
-	}
+      /* pages found in the buffer, or few lookups for its rows: start the next batch small again, while keeping
+       * batching active for the rest of the statement once a heap page miss has occurred */
+      b->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
+      b->ahead_distance = 0;
     }
   sq->slice_cnt = -1;
   qexec_nl_batch_drop_rows (thread_p, b);
@@ -27867,7 +27863,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 			      xptr->nl_state = QEXEC_NL_ROW_PATH_ALWAYS;
 			    }
 			}
-		      else if (!own->no_row_path && qexec_nl_row_path_holds_none (xptr))
+		      else if (!own->active && !own->no_row_path && qexec_nl_row_path_holds_none (xptr))
 			{
 			  own->plain = true;
 			  xptr->nl_state = QEXEC_NL_ROW_PATH_RUN_END + 2 * QEXEC_NL_ROW_PATH_MAX_ROWS;
