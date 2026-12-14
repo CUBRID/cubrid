@@ -1852,10 +1852,11 @@
 #define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
 
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
+#define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
 
-#define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1435
+#define ER_HA_WRITESET_KEY_BUILD_FAILED                     -1436
 
-#define ER_LAST_ERROR                               -1436
+#define ER_LAST_ERROR                               -1437
 
 /*
  * CAUTION!
