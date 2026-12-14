@@ -3081,6 +3081,14 @@ namespace
 	session &v = m_sess[k];
 	if (action == "Connect")
 	  {
+	    // one thread per name: the session's last thread, still parked (at ha.unreg.transited until the gate's
+	    // update lets it go), keeps the name, which the new connection's thread would bind as well
+	    const std::string last = sched ().site_of (v.name, std::chrono::milliseconds (50));
+	    if (!last.empty ())
+	      {
+		why = " the session's last thread is still at '" + last + "': its next connection would share its name";
+		return false;
+	      }
 	    // the replication delay the session's admission reads (at the handoff, before the model's Admit): a refusal
 	    // on a standby that no other row explains
 	    const std::string ty = at (to, "ty", k);
