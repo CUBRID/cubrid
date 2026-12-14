@@ -21075,6 +21075,26 @@ boolean
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+	| False
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_VALUE);
+			if (node)
+			  {
+			    node->info.value.text = "false";
+			    node->info.value.data_value.i = 0;
+			    node->type_enum = PT_TYPE_LOGICAL;
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| UNKNOWN
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_VALUE);
+			if (node)
+			  node->type_enum = PT_TYPE_NULL;
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
 	;
 
 constant_set

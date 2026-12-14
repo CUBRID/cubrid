@@ -79,6 +79,10 @@ namespace cubvector
 
   void SparseInvertedIndex::upsert_doc_locked (const vec_oid &row_oid, const sparse_vector &sv)
   {
+    if (sv.indices.size () != sv.values.size ())
+      {
+	return;
+      }
     const uint64_t oid_u64 = row_oid.pack_u64 ();
     remove_doc_locked (oid_u64);
 
@@ -87,16 +91,39 @@ namespace cubvector
     entry.vec = sv;
     double n2 = 0.0;
     double n1 = 0.0;
-    for (size_t i = 0; i < sv.indices.size (); ++i)
+    size_t pushed = 0;
+    try
       {
-	const float w = sv.values[i];
-	n2 += static_cast<double> (w) * static_cast<double> (w);
-	n1 += std::fabs (static_cast<double> (w));
-	postings_[sv.indices[i]].push_back ({ oid_u64, w });
+	for (size_t i = 0; i < sv.indices.size (); ++i)
+	  {
+	    const float w = sv.values[i];
+	    n2 += static_cast<double> (w) * static_cast<double> (w);
+	    n1 += std::fabs (static_cast<double> (w));
+	    postings_[sv.indices[i]].push_back ({ oid_u64, w });
+	    ++pushed;
+	  }
+	entry.norm_l2_sq = n2;
+	entry.norm_l2 = std::sqrt (n2);
+	entry.norm_l1 = n1;
+	docs_[oid_u64] = std::move (entry);
       }
-    entry.norm_l2 = static_cast<float> (std::sqrt (n2));
-    entry.norm_l1 = static_cast<float> (n1);
-    docs_[oid_u64] = std::move (entry);
+    catch (...)
+      {
+	/* Roll back partially inserted postings so postings_ never holds orphan entries. */
+	for (size_t i = 0; i < pushed; ++i)
+	  {
+	    auto pit = postings_.find (sv.indices[i]);
+	    if (pit != postings_.end () && !pit->second.empty () && pit->second.back ().row_oid_u64 == oid_u64)
+	      {
+		pit->second.pop_back ();
+		if (pit->second.empty ())
+		  {
+		    postings_.erase (pit);
+		  }
+	      }
+	  }
+	throw;
+      }
   }
 
   void SparseInvertedIndex::build_from_items (const std::vector<sparse_bulk_item> &items) noexcept
@@ -149,7 +176,7 @@ namespace cubvector
     std::vector<std::pair<double, vec_oid>> &out_candidates) const noexcept
   {
     out_candidates.clear ();
-    if (k <= 0)
+    if (k <= 0 || query.indices.size () != query.values.size ())
       {
 	return;
       }
@@ -159,13 +186,15 @@ namespace cubvector
 
 	/* Compute query norms once. */
 	double q_norm_sq = 0.0;
+	double q_norm_l1 = 0.0;
 	for (float w : query.values)
 	  {
 	    q_norm_sq += static_cast<double> (w) * static_cast<double> (w);
+	    q_norm_l1 += std::fabs (static_cast<double> (w));
 	  }
 	const double q_norm = std::sqrt (q_norm_sq);
 
-	/* Accumulate exact dot product (or L1 overlap savings) via inverted posting lists. */
+	/* Accumulate exact dot product via inverted posting lists. */
 	std::unordered_map<uint64_t, double> acc_dot;
 	acc_dot.reserve (256);
 
@@ -207,12 +236,12 @@ namespace cubvector
 	    double dist = 0.0;
 	    if (metric_ == distance_metric::NEG_INNER_PRODUCT)
 	      {
-		dist = -kv.second;
+		dist = (kv.second == 0.0) ? 0.0 : -kv.second;
 	      }
 	    else if (metric_ == distance_metric::COSINE)
 	      {
-		const double denom = static_cast<double> (dit->second.norm_l2) * q_norm;
-		if (denom <= 0.0)
+		const double denom = dit->second.norm_l2 * q_norm;
+		if (denom <= 0.0 || !std::isfinite (denom))
 		  {
 		    dist = 1.0;
 		  }
@@ -224,14 +253,9 @@ namespace cubvector
 		    dist = 1.0 - sim;
 		  }
 	      }
-	    else if (metric_ == distance_metric::L2)
-	      {
-		const double dn = static_cast<double> (dit->second.norm_l2);
-		const double l2_sq = dn * dn + q_norm_sq - 2.0 * kv.second;
-		dist = (l2_sq > 0.0) ? std::sqrt (l2_sq) : 0.0;
-	      }
 	    else
 	      {
+		/* Exact merge-walk distance for L2 / L1 (immune to ||d||^2 + ||q||^2 - 2<d,q> cancellation). */
 		dist = compute_sparse_distance (mcode, dit->second.vec, query);
 	      }
 	    scored.emplace_back (dist, dit->second.row_oid);
@@ -251,24 +275,71 @@ namespace cubvector
 	      }
 	  }
 
-	/* If fewer than k docs had overlapping terms, backfill zero-overlap docs so LIMIT K never underfills. */
-	if (static_cast<int32_t> (scored.size ()) < k)
+	/* Check whether zero-overlap documents can enter Top-K:
+	 * - COSINE: zero-overlap distance is 1.0 (beats negative-cosine docs or fills < k).
+	 * - NEG_INNER_PRODUCT: zero-overlap distance is 0.0 (beats negative-dot docs or fills < k).
+	 * - L2 / L1: zero-overlap distance is sqrt(norm_l2_sq + q_norm_sq) / (norm_l1 + q_norm_l1),
+	 *   which can strictly beat positive-overlap docs with large mismatched weights! */
+	const size_t want_k = static_cast<size_t> (k);
+	double kth_dist = std::numeric_limits<double>::infinity ();
+	if (scored.size () >= want_k)
 	  {
+	    std::nth_element (scored.begin (), scored.begin () + (want_k - 1), scored.end (),
+			      [] (const std::pair<double, vec_oid> &a, const std::pair<double, vec_oid> &b)
+			      { return a.first < b.first; });
+	    kth_dist = scored[want_k - 1].first;
+	  }
+
+	const bool need_zero_overlap =
+	  (scored.size () < want_k)
+	  || (metric_ == distance_metric::COSINE && kth_dist > 1.0)
+	  || (metric_ == distance_metric::NEG_INNER_PRODUCT && kth_dist > 0.0)
+	  || (metric_ == distance_metric::L2)
+	  || (metric_ == distance_metric::L1);
+
+	if (need_zero_overlap)
+	  {
+	    const bool fixed_zero_dist = (metric_ == distance_metric::COSINE
+					  || metric_ == distance_metric::NEG_INNER_PRODUCT);
+	    const double zero_dist = (metric_ == distance_metric::COSINE) ? 1.0 : 0.0;
+	    size_t zero_added = 0;
+	    const size_t max_fixed_zero = want_k;
+
 	    for (const auto &kv : docs_)
 	      {
-		if (static_cast<int32_t> (scored.size ()) >= k)
-		  {
-		    break;
-		  }
 		if (acc_dot.count (kv.first) > 0) continue;
 		if (tx_deleted_oids != nullptr && tx_deleted_oids->count (kv.first) > 0) continue;
 		if (tx_inserted_docs != nullptr && tx_inserted_docs->count (kv.first) > 0) continue;
-		double dist = compute_sparse_distance (mcode, kv.second.vec, query);
-		scored.emplace_back (dist, kv.second.row_oid);
+
+		if (fixed_zero_dist)
+		  {
+		    if (zero_added >= max_fixed_zero)
+		      {
+			break;
+		      }
+		    scored.emplace_back (zero_dist, kv.second.row_oid);
+		    ++zero_added;
+		  }
+		else if (metric_ == distance_metric::L2)
+		  {
+		    const double d = std::sqrt (kv.second.norm_l2_sq + q_norm_sq);
+		    if (scored.size () < want_k || d < kth_dist)
+		      {
+			scored.emplace_back (d, kv.second.row_oid);
+		      }
+		  }
+		else
+		  {
+		    const double d = kv.second.norm_l1 + q_norm_l1;
+		    if (scored.size () < want_k || d < kth_dist)
+		      {
+			scored.emplace_back (d, kv.second.row_oid);
+		      }
+		  }
 	      }
 	  }
 
-	const size_t limit = std::min<size_t> (scored.size (), static_cast<size_t> (k));
+	const size_t limit = std::min<size_t> (scored.size (), want_k);
 	if (limit < scored.size ())
 	  {
 	    std::partial_sort (scored.begin (), scored.begin () + limit, scored.end (),

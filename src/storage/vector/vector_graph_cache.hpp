@@ -74,6 +74,7 @@ namespace cubvector
   struct FlatGraphSnapshot
   {
     uint64_t index_id = 0;
+    uint64_t version_epoch = 0;
     uint32_t num_nodes = 0;     /* Dense node IDs 1 .. num_nodes */
     int16_t max_level = 0;
     uint32_t vec_bytes_len = 0; /* Encoded vector payload bytes per node */
@@ -122,7 +123,7 @@ namespace cubvector
 	{
 	  return false;
 	}
-      if (id < 1 || static_cast<uint32_t> (id) > num_nodes)
+      if (id < 1 || id > static_cast<node_id_t> (num_nodes))
 	{
 	  return true;
 	}
@@ -139,17 +140,23 @@ namespace cubvector
     {
       if (level > 0)
 	{
-	  has_dirty_upper.store (true, std::memory_order_release);
+	  if (!has_dirty_upper.load (std::memory_order_relaxed))
+	    {
+	      has_dirty_upper.store (true, std::memory_order_release);
+	    }
 	  return;
 	}
-      if (id >= 1 && static_cast<uint32_t> (id) <= num_nodes)
+      if (id >= 1 && id <= static_cast<node_id_t> (num_nodes))
 	{
 	  const size_t idx = static_cast<size_t> (id);
 	  const size_t w = idx >> 6;
 	  if (w < dirty_l0_words)
 	    {
 	      dirty_l0_bits[w].fetch_or (1ULL << (idx & 63u), std::memory_order_release);
-	      has_dirty_l0.store (true, std::memory_order_release);
+	      if (!has_dirty_l0.load (std::memory_order_relaxed))
+		{
+		  has_dirty_l0.store (true, std::memory_order_release);
+		}
 	    }
 	}
     }
@@ -184,7 +191,7 @@ namespace cubvector
     void put_meta (const vector_index_meta &meta) noexcept;
 
     cached_node_ptr get_node (uint64_t index_id, int16_t level, node_id_t node_id) noexcept;
-    void put_node (uint64_t index_id, const hnsw_node_record &node) noexcept;
+    void put_node (uint64_t index_id, const hnsw_node_record &node, bool mark_snapshot_dirty = false) noexcept;
     void evict_node (uint64_t index_id, int16_t level, node_id_t node_id) noexcept;
 
     /* Contiguous CSR snapshot cache (returns nullptr when max_bytes == 0 or not installed). */
@@ -232,7 +239,7 @@ namespace cubvector
     };
 
     size_t shard_index (const cache_node_key &k) const noexcept;
-    void evict_if_needed_locked (size_t sidx, size_t shard_budget) noexcept;
+    void evict_if_needed_locked (size_t sidx) noexcept;
     void mark_snapshot_dirty_if_present (uint64_t index_id, int16_t level, node_id_t node_id) noexcept;
 
     std::atomic<size_t> max_bytes_;
@@ -280,6 +287,7 @@ namespace cubvector
     /* Called on transaction ROLLBACK / abort. */
     void discard () noexcept;
     bool empty () const noexcept;
+    bool has_changes_for (uint64_t index_id) const noexcept;
 
   private:
     enum class op_kind : uint8_t
@@ -296,12 +304,14 @@ namespace cubvector
       int16_t level;
       node_id_t node_id;
       bool had_prev;
+      int16_t prev_del_max_level = 0;
       vector_index_meta prev_meta;
       cached_node_ptr prev_node;
     };
 
     std::unordered_map<uint64_t, vector_index_meta> meta_overlay_;
     std::unordered_map<cache_node_key, cached_node_ptr, cache_node_key_hash> node_overlay_;
+    std::unordered_map<cache_node_key, int16_t, cache_node_key_hash> deleted_nodes_;
     std::vector<undo_entry> undo_log_;
   };
 

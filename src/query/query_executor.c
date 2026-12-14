@@ -2643,6 +2643,15 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 		    }
 		}
 	    }
+	  else if (p->access == ACCESS_METHOD_VECTOR && p->vector_spec != NULL)
+	    {
+	      if (p->vector_spec->query_vec_regu != NULL)
+		{
+		  pg_cnt +=
+		    qexec_clear_regu_var (thread_p, xasl_p, p->vector_spec->query_vec_regu, is_final,
+					  for_parallel_aptr);
+		}
+	    }
 	  break;
 	case TARGET_LIST:
 	  pg_cnt +=

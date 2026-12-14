@@ -284,7 +284,8 @@ namespace cubvector
 	    errno = 0;
 	    char *parse_end = nullptr;
 	    float val = std::strtof (num_buf, &parse_end);
-	    if (parse_end != num_buf + tok_len || errno == ERANGE || !std::isfinite (val))
+	    /* Accept valid subnormals/underflow (errno==ERANGE with finite val); reject overflow/NaN/Inf. */
+	    if (parse_end != num_buf + tok_len || !std::isfinite (val))
 	      {
 		out_vals.clear ();
 		return ER_VECTOR_INVALID_VALUE;
@@ -367,7 +368,7 @@ namespace cubvector
 		out_text.push_back (',');
 	      }
 	    float val = (data[i] == 0.0f) ? 0.0f : data[i];
-	    int n = std::snprintf (buf, sizeof (buf), "%.7g", static_cast<double> (val));
+	    int n = std::snprintf (buf, sizeof (buf), "%.9g", static_cast<double> (val));
 	    if (n <= 0 || static_cast<size_t> (n) >= sizeof (buf))
 	      {
 		out_text.clear ();
@@ -640,6 +641,10 @@ namespace cubvector
 	    return ER_VECTOR_INVALID_VALUE;
 	  }
 	std::string dim_str (text + rbrace + 2, end - (rbrace + 2));
+	if (dim_str.empty () || !std::isdigit (static_cast<unsigned char> (dim_str[0])))
+	  {
+	    return ER_SPARSEVEC_INVALID_DIMENSION;
+	  }
 	char *dim_end = nullptr;
 	errno = 0;
 	unsigned long parsed_dim = std::strtoul (dim_str.c_str (), &dim_end, 10);
@@ -655,11 +660,20 @@ namespace cubvector
 	  }
 
 	std::vector<std::pair<uint32_t, float>> pairs;
+	std::vector<uint32_t> all_seen_indices;
 	size_t cur = pos + 1;
+	bool expect_entry = false;
 	while (cur < rbrace)
 	  {
 	    while (cur < rbrace && std::isspace (static_cast<unsigned char> (text[cur]))) ++cur;
-	    if (cur >= rbrace) break;
+	    if (cur >= rbrace)
+	      {
+		if (expect_entry)
+		  {
+		    return ER_VECTOR_INVALID_VALUE; /* Trailing comma */
+		  }
+		break;
+	      }
 
 	    size_t colon = cur;
 	    while (colon < rbrace && text[colon] != ':') ++colon;
@@ -668,6 +682,10 @@ namespace cubvector
 		return ER_VECTOR_INVALID_VALUE;
 	      }
 	    std::string idx_s (text + cur, colon - cur);
+	    if (idx_s.empty () || !std::isdigit (static_cast<unsigned char> (idx_s[0])))
+	      {
+		return ER_VECTOR_INVALID_VALUE;
+	      }
 	    char *idx_end = nullptr;
 	    errno = 0;
 	    unsigned long idx1 = std::strtoul (idx_s.c_str (), &idx_end, 10);
@@ -687,7 +705,8 @@ namespace cubvector
 	    char *val_end = nullptr;
 	    errno = 0;
 	    float val = std::strtof (val_s.c_str (), &val_end);
-	    if (errno != 0 || val_end == val_s.c_str () || !std::isfinite (val))
+	    /* Accept valid subnormals/underflow; reject overflow/NaN/Inf. */
+	    if (val_end == val_s.c_str () || !std::isfinite (val))
 	      {
 		return ER_VECTOR_INVALID_VALUE;
 	      }
@@ -697,6 +716,7 @@ namespace cubvector
 		++val_end;
 	      }
 
+	    all_seen_indices.push_back (static_cast<uint32_t> (idx1 - 1));
 	    if (val != 0.0f)
 	      {
 		pairs.emplace_back (static_cast<uint32_t> (idx1 - 1), val);
@@ -705,19 +725,34 @@ namespace cubvector
 		    return ER_SPARSEVEC_INVALID_DIMENSION;
 		  }
 	      }
-	    cur = (comma < rbrace) ? (comma + 1) : rbrace;
+	    if (comma < rbrace)
+	      {
+		cur = comma + 1;
+		expect_entry = true;
+	      }
+	    else
+	      {
+		cur = rbrace;
+		expect_entry = false;
+	      }
+	  }
+	if (expect_entry)
+	  {
+	    return ER_VECTOR_INVALID_VALUE;
+	  }
+
+	std::sort (all_seen_indices.begin (), all_seen_indices.end ());
+	for (size_t i = 1; i < all_seen_indices.size (); ++i)
+	  {
+	    if (all_seen_indices[i] == all_seen_indices[i - 1])
+	      {
+		return ER_VECTOR_INVALID_VALUE;
+	      }
 	  }
 
 	std::sort (pairs.begin (), pairs.end (),
 		   [] (const std::pair<uint32_t, float> &x, const std::pair<uint32_t, float> &y)
 		   { return x.first < y.first; });
-	for (size_t i = 1; i < pairs.size (); ++i)
-	  {
-	    if (pairs[i].first == pairs[i - 1].first)
-	      {
-		return ER_VECTOR_INVALID_VALUE;
-	      }
-	  }
 
 	out_sv.max_dim = max_dim;
 	out_sv.indices.resize (pairs.size ());
@@ -737,6 +772,10 @@ namespace cubvector
 
   int format_sparse_vector_text (const sparse_vector &sv, std::string &out_text) noexcept
   {
+    if (sv.indices.size () != sv.values.size ())
+      {
+	return ER_VECTOR_INVALID_VALUE;
+      }
     try
       {
 	out_text.clear ();

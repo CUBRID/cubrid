@@ -17,8 +17,8 @@ JDBC_JAR="/home/pdy/github/cubrid-vector-jdbc/cubrid-jdbc-11.4.0-vector.jar"
 WORK_DIR="/tmp/phase3_v2_work"
 DB_NAME="p3v2db"
 MASTER_PORT=19643
-BROKER_PORT=39620
-SHM_ID=39621
+BROKER_PORT="${VECTOR_BROKER_PORT:-29620}"
+SHM_ID=29621
 
 cleanup() {
   (

@@ -7112,12 +7112,6 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	  goto error1;
 	}
 
-      error_code = vector_locator_on_insert (thread_p, &real_class_oid, oid, recdes);
-      if (error_code != NO_ERROR)
-	{
-	  goto error1;
-	}
-
       /* check the foreign key constraints.  Keep this after the index insert above: the check takes no parent row
        * lock, so a parent DELETE must find this child's foreign-key entries. */
       if (has_index && !skip_checking_fk)
@@ -7152,6 +7146,12 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	      assert (update_context.is_logical_old);
 	      isold_object = update_context.is_logical_old;
 	    }
+	}
+
+      error_code = vector_locator_on_insert (thread_p, &real_class_oid, oid, recdes);
+      if (error_code != NO_ERROR)
+	{
+	  goto error1;
 	}
 
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -8559,15 +8559,6 @@ locator_delete_force_internal (THREAD_ENTRY * thread_p, HFID * hfid, OID * oid, 
 	    }
 	}
 
-      if (!OID_ISNULL (&class_oid))
-	{
-	  error_code = vector_locator_on_delete (thread_p, &class_oid, oid);
-	  if (error_code != NO_ERROR)
-	    {
-	      goto error;
-	    }
-	}
-
       /* remove query result cache entries which are relevant with this class */
       if (!QFILE_IS_LIST_CACHE_DISABLED && !OID_ISNULL (&class_oid))
 	{
@@ -8629,6 +8620,14 @@ locator_delete_force_internal (THREAD_ENTRY * thread_p, HFID * hfid, OID * oid, 
 	  goto error;
 	}
       deleted = true;
+    }
+  if (!OID_ISNULL (&class_oid))
+    {
+      error_code = vector_locator_on_delete (thread_p, &class_oid, oid);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
     }
   *force_count = 1;
 

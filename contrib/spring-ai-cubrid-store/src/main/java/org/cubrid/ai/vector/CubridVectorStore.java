@@ -113,7 +113,12 @@ public class CubridVectorStore implements VectorStore {
                 wherePredicate = wherePredicate.trim();
                 if (wherePredicate.isEmpty()) {
                     wherePredicate = null;
-                } else if (wherePredicate.contains(";") || wherePredicate.contains("--")) {
+                } else if (wherePredicate.contains(";")
+                        || wherePredicate.contains("--")
+                        || wherePredicate.contains("/*")
+                        || wherePredicate.contains("*/")
+                        || wherePredicate.contains("\n")
+                        || wherePredicate.contains("\r")) {
                     throw new IllegalArgumentException("Unsafe characters in partial index WHERE predicate");
                 }
             }
@@ -197,7 +202,12 @@ public class CubridVectorStore implements VectorStore {
                     .append(indexName)
                     .append(" ON ")
                     .append(tableName)
-                    .append(" (embedding) WITH (")
+                    .append(" (embedding)");
+            if (hnswConfig.wherePredicate() != null) {
+                createIndex.append(" WHERE ").append(hnswConfig.wherePredicate());
+            }
+            createIndex
+                    .append(" WITH (")
                     .append("TYPE='HNSW', ")
                     .append("DISTANCE='")
                     .append(distanceType.indexMetric())
@@ -218,9 +228,6 @@ public class CubridVectorStore implements VectorStore {
                 createIndex.append(", PARALLEL=").append(hnswConfig.parallel());
             }
             createIndex.append(')');
-            if (hnswConfig.wherePredicate() != null) {
-                createIndex.append(" WHERE ").append(hnswConfig.wherePredicate());
-            }
             jdbcTemplate.execute(createIndex.toString());
         }
     }
@@ -316,10 +323,14 @@ public class CubridVectorStore implements VectorStore {
                         + sparseColumn
                         + ", ?) ASC LIMIT ?"
                         + "  )"
+                        + "), all_ids AS ("
+                        + "  SELECT id FROM dense_top UNION SELECT id FROM sparse_top"
                         + "), fused AS ("
-                        + "  SELECT COALESCE(d.id, s.id) AS id, "
+                        + "  SELECT a.id AS id, "
                         + "         VEC_RRF_SCORE(d.d_rank, s.s_rank, ?) AS rrf_score"
-                        + "  FROM dense_top d FULL OUTER JOIN sparse_top s ON d.id = s.id"
+                        + "  FROM all_ids a"
+                        + "  LEFT JOIN dense_top d ON a.id = d.id"
+                        + "  LEFT JOIN sparse_top s ON a.id = s.id"
                         + ")"
                         + "SELECT t.id, t.content, t.metadata, f.rrf_score "
                         + "FROM fused f JOIN "
@@ -488,11 +499,17 @@ public class CubridVectorStore implements VectorStore {
                         }
                     }
                     meta.put("distance", dist);
+                    double score =
+                            switch (distanceType) {
+                                case COSINE -> 1.0 - dist;
+                                case NEG_INNER_PRODUCT -> -dist;
+                                case L2, L1 -> 1.0 / (1.0 + Math.max(0.0, dist));
+                            };
                     return Document.builder()
                             .id(id)
                             .text(content)
                             .metadata(meta)
-                            .score(1.0 - dist)
+                            .score(score)
                             .build();
                 }).stream()
                 .filter(Objects::nonNull)
@@ -504,21 +521,34 @@ public class CubridVectorStore implements VectorStore {
         if (expr == null) {
             return "";
         }
+        return buildOperand(expr, params);
+    }
+
+    private String buildOperand(Filter.Operand operand, List<Object> params) {
+        if (operand == null) {
+            return "";
+        }
+        if (operand instanceof Filter.Group group) {
+            return "(" + buildOperand(group.content(), params) + ")";
+        }
+        if (!(operand instanceof Filter.Expression expr)) {
+            throw new UnsupportedOperationException("Unsupported filter operand: " + operand.getClass().getName());
+        }
         switch (expr.type()) {
             case AND:
                 return "("
-                        + buildWhereClause((Filter.Expression) expr.left(), params)
+                        + buildOperand(expr.left(), params)
                         + " AND "
-                        + buildWhereClause((Filter.Expression) expr.right(), params)
+                        + buildOperand(expr.right(), params)
                         + ")";
             case OR:
                 return "("
-                        + buildWhereClause((Filter.Expression) expr.left(), params)
+                        + buildOperand(expr.left(), params)
                         + " OR "
-                        + buildWhereClause((Filter.Expression) expr.right(), params)
+                        + buildOperand(expr.right(), params)
                         + ")";
             case NOT:
-                return "(NOT " + buildWhereClause((Filter.Expression) expr.left(), params) + ")";
+                return "(NOT " + buildOperand(expr.left(), params) + ")";
             case EQ:
             case NE:
             case GT:
@@ -527,6 +557,17 @@ public class CubridVectorStore implements VectorStore {
             case LTE: {
                 Filter.Key key = (Filter.Key) expr.left();
                 Filter.Value val = (Filter.Value) expr.right();
+                String safeKey = validateJsonKey(key.key());
+                String lhs = "JSON_UNQUOTE(JSON_EXTRACT(metadata, '$." + safeKey + "'))";
+                Object raw = val.value();
+                if (raw == null) {
+                    if (expr.type() == Filter.ExpressionType.EQ) {
+                        return "(" + lhs + " IS NULL)";
+                    } else if (expr.type() == Filter.ExpressionType.NE) {
+                        return "(" + lhs + " IS NOT NULL)";
+                    }
+                    return "1 = 0";
+                }
                 String op =
                         switch (expr.type()) {
                             case EQ -> "=";
@@ -537,9 +578,12 @@ public class CubridVectorStore implements VectorStore {
                             case LTE -> "<=";
                             default -> "=";
                         };
-                String safeKey = validateJsonKey(key.key());
-                params.add(val.value());
-                return "JSON_UNQUOTE(JSON_EXTRACT(metadata, '$." + safeKey + "')) " + op + " ?";
+                if (raw instanceof Number num) {
+                    params.add(num.doubleValue());
+                    return "CAST(" + lhs + " AS DOUBLE) " + op + " ?";
+                }
+                params.add(raw);
+                return lhs + " " + op + " ?";
             }
             case IN:
             case NIN: {
@@ -549,19 +593,18 @@ public class CubridVectorStore implements VectorStore {
                 if (!(val.value() instanceof Collection<?> items) || items.isEmpty()) {
                     return expr.type() == Filter.ExpressionType.IN ? "1 = 0" : "1 = 1";
                 }
+                boolean allNumeric = items.stream().allMatch(item -> item instanceof Number);
                 List<String> placeholders = new ArrayList<>(items.size());
                 for (Object item : items) {
-                    params.add(item);
+                    params.add(allNumeric ? ((Number) item).doubleValue() : item);
                     placeholders.add("?");
                 }
                 String op = expr.type() == Filter.ExpressionType.IN ? "IN" : "NOT IN";
-                return "JSON_UNQUOTE(JSON_EXTRACT(metadata, '$."
-                        + safeKey
-                        + "')) "
-                        + op
-                        + " ("
-                        + String.join(", ", placeholders)
-                        + ")";
+                String lhs =
+                        allNumeric
+                                ? "CAST(JSON_UNQUOTE(JSON_EXTRACT(metadata, '$." + safeKey + "')) AS DOUBLE)"
+                                : "JSON_UNQUOTE(JSON_EXTRACT(metadata, '$." + safeKey + "'))";
+                return lhs + " " + op + " (" + String.join(", ", placeholders) + ")";
             }
             default:
                 throw new UnsupportedOperationException("Unsupported filter expression type: " + expr.type());

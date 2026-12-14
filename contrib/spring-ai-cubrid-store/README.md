@@ -4,7 +4,7 @@ CUBRID 11.5 내장 `VECTOR(N)` 타입, AVX2/AVX-512 SIMD 거리 함수(`VEC_COSI
 
 ## 주요 기능
 - **`CubridVectorStore` (Spring AI `VectorStore`)**
-  - `initializeSchema=true` 시 테이블(`VECTOR(N)` + `JSON` 메타데이터)과 HNSW 벡터 인덱스(`CREATE VECTOR INDEX ... WITH (TYPE='HNSW', DISTANCE='COSINE'|'L2'|'INNER_PRODUCT'|'L1', M=16, EF_CONSTRUCTION=64, QUANTIZATION='INT8'|'FP16'|'PQ8'|'BQ1'|'NONE', STORAGE='AUX_TABLE'|'DIRECT_PAGE', PARALLEL=N) [WHERE <pred>]`)를 멱등적으로 자동 생성
+  - `initializeSchema=true` 시 테이블(`VECTOR(N)` + `JSON` 메타데이터)과 HNSW 벡터 인덱스(`CREATE VECTOR INDEX ... [WHERE <pred>] WITH (TYPE='HNSW', DISTANCE='COSINE'|'L2'|'INNER_PRODUCT'|'L1', M=16, EF_CONSTRUCTION=64, QUANTIZATION='INT8'|'FP16'|'PQ8'|'BQ1'|'NONE', STORAGE='AUX_TABLE'|'DIRECT_PAGE', PARALLEL=N)`)를 멱등적으로 자동 생성
   - `ON DUPLICATE KEY UPDATE` 기반 배치 업서트(`CUBRIDVector` / `CUBRIDSparseVector` 바이너리 바인딩)
   - Spring AI `Filter.Expression` (`AND`, `OR`, `NOT`, `EQ`, `NE`, `GT`, `GTE`, `LT`, `LTE`, `IN`, `NIN`) → `JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.key'))` 자동 변환 + Iterative `S_VECTOR_SCAN` 하이브리드 검색
   - Phase 4: `rebuildIndexConcurrently()` 무중단 온라인 리빌드(`ALTER VECTOR INDEX ... REBUILD CONCURRENTLY`) 및 `hybridSearch(query, sparseQuery, topK, rrfK)` 단일 SQL Dense + Sparse `VEC_RRF_SCORE` 하이브리드 검색 지원

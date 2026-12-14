@@ -301,7 +301,10 @@ namespace cubvector
     switch (metric)
       {
       case distance_metric::L2:
-	return ops.l2_sq_int8 (a, min_a, scale_a, b, min_b, scale_b, dim);
+	{
+	  float sq = ops.l2_sq_int8 (a, min_a, scale_a, b, min_b, scale_b, dim);
+	  return (sq > 0.0f) ? std::sqrt (sq) : 0.0f;
+	}
       case distance_metric::COSINE:
 	return ops.cosine_dist_int8 (a, min_a, scale_a, b, min_b, scale_b, dim);
       case distance_metric::NEG_INNER_PRODUCT:
@@ -371,8 +374,8 @@ namespace cubvector
       }
 
     out_min = vmin;
-    float range = vmax - vmin;
-    if (range <= 1e-12f)
+    const double range = static_cast<double> (vmax) - static_cast<double> (vmin);
+    if (!(range > 0.0) || !std::isfinite (range))
       {
 	out_scale = 0.0f;
 	for (uint16_t i = 0; i < dim; ++i)
@@ -382,11 +385,13 @@ namespace cubvector
 	return;
       }
 
-    out_scale = range / 254.0f;
-    float inv_scale = 254.0f / range;
+    const double scale_d = range / 254.0;
+    const double inv_scale = 254.0 / range;
+    out_scale = static_cast<float> (scale_d);
     for (uint16_t i = 0; i < dim; ++i)
       {
-	int q = static_cast<int> (std::lround ((src[i] - vmin) * inv_scale)) - 127;
+	int q = static_cast<int> (std::lround ((static_cast<double> (src[i]) - static_cast<double> (vmin)) * inv_scale))
+		- 127;
 	if (q < -127)
 	  {
 	    q = -127;
@@ -580,7 +585,7 @@ namespace cubvector
       case distance_metric::L2:
 	{
 	  double sum = 0.0;
-	  for (uint16_t off = 0; off < dim; off = static_cast<uint16_t> (off + CHUNK))
+	  for (uint32_t off = 0; off < dim; off += CHUNK)
 	    {
 	      const uint16_t n = static_cast<uint16_t> ((dim - off > CHUNK) ? CHUNK : (dim - off));
 	      dequantize_fp16_to_fp32 (a + off, n, buf_a);
@@ -592,7 +597,7 @@ namespace cubvector
       case distance_metric::NEG_INNER_PRODUCT:
 	{
 	  double sum = 0.0;
-	  for (uint16_t off = 0; off < dim; off = static_cast<uint16_t> (off + CHUNK))
+	  for (uint32_t off = 0; off < dim; off += CHUNK)
 	    {
 	      const uint16_t n = static_cast<uint16_t> ((dim - off > CHUNK) ? CHUNK : (dim - off));
 	      dequantize_fp16_to_fp32 (a + off, n, buf_a);
@@ -604,7 +609,7 @@ namespace cubvector
       case distance_metric::L1:
 	{
 	  double sum = 0.0;
-	  for (uint16_t off = 0; off < dim; off = static_cast<uint16_t> (off + CHUNK))
+	  for (uint32_t off = 0; off < dim; off += CHUNK)
 	    {
 	      const uint16_t n = static_cast<uint16_t> ((dim - off > CHUNK) ? CHUNK : (dim - off));
 	      dequantize_fp16_to_fp32 (a + off, n, buf_a);
@@ -653,7 +658,7 @@ namespace cubvector
 	  double dot = 0.0;
 	  double na = 0.0;
 	  double nb = 0.0;
-	  for (uint16_t off = 0; off < dim; off = static_cast<uint16_t> (off + CHUNK))
+	  for (uint32_t off = 0; off < dim; off += CHUNK)
 	    {
 	      const uint16_t n = static_cast<uint16_t> ((dim - off > CHUNK) ? CHUNK : (dim - off));
 	      dequantize_fp16_to_fp32 (a + off, n, buf_a);
@@ -713,7 +718,7 @@ namespace cubvector
       case distance_metric::L2:
 	{
 	  double sum = 0.0;
-	  for (uint16_t off = 0; off < dim; off = static_cast<uint16_t> (off + CHUNK))
+	  for (uint32_t off = 0; off < dim; off += CHUNK)
 	    {
 	      const uint16_t n = static_cast<uint16_t> ((dim - off > CHUNK) ? CHUNK : (dim - off));
 	      dequantize_fp16_to_fp32 (a_fp16 + off, n, buf_a);
@@ -724,7 +729,7 @@ namespace cubvector
       case distance_metric::NEG_INNER_PRODUCT:
 	{
 	  double sum = 0.0;
-	  for (uint16_t off = 0; off < dim; off = static_cast<uint16_t> (off + CHUNK))
+	  for (uint32_t off = 0; off < dim; off += CHUNK)
 	    {
 	      const uint16_t n = static_cast<uint16_t> ((dim - off > CHUNK) ? CHUNK : (dim - off));
 	      dequantize_fp16_to_fp32 (a_fp16 + off, n, buf_a);
@@ -735,7 +740,7 @@ namespace cubvector
       case distance_metric::L1:
 	{
 	  double sum = 0.0;
-	  for (uint16_t off = 0; off < dim; off = static_cast<uint16_t> (off + CHUNK))
+	  for (uint32_t off = 0; off < dim; off += CHUNK)
 	    {
 	      const uint16_t n = static_cast<uint16_t> ((dim - off > CHUNK) ? CHUNK : (dim - off));
 	      dequantize_fp16_to_fp32 (a_fp16 + off, n, buf_a);
@@ -783,7 +788,7 @@ namespace cubvector
 	  double dot = 0.0;
 	  double na = 0.0;
 	  double nb = 0.0;
-	  for (uint16_t off = 0; off < dim; off = static_cast<uint16_t> (off + CHUNK))
+	  for (uint32_t off = 0; off < dim; off += CHUNK)
 	    {
 	      const uint16_t n = static_cast<uint16_t> ((dim - off > CHUNK) ? CHUNK : (dim - off));
 	      dequantize_fp16_to_fp32 (a_fp16 + off, n, buf_a);
@@ -891,20 +896,25 @@ namespace cubvector
       }
 
     /* Monotonic angular proxy for COSINE / L2 / IP / L1:
-     * cos(theta) ~= cos(pi * hamming / dim), so 1 - cos is strictly monotonic in hamming. */
-    const double frac = static_cast<double> (hamming) / static_cast<double> (dim);
-    if (metric == distance_metric::COSINE)
-      {
-	return static_cast<float> (frac);
-      }
-
+     * cos(theta) ~= cos(pi * hamming / dim), so 1 - cos(theta) is in [0, 2] matching FP32 & LUT. */
     float na = 0.0f, nb = 0.0f;
     std::memcpy (&na, a_payload + nwords * sizeof (uint64_t), sizeof (float));
     std::memcpy (&nb, b_payload + nwords * sizeof (uint64_t), sizeof (float));
+    const double frac = static_cast<double> (hamming) / static_cast<double> (dim);
     const double cos_est = std::cos (3.14159265358979323846 * frac);
+    if (metric == distance_metric::COSINE)
+      {
+	if (na <= 0.0f || nb <= 0.0f)
+	  {
+	    return 1.0f;
+	  }
+	return static_cast<float> (1.0 - cos_est);
+      }
+
     if (metric == distance_metric::NEG_INNER_PRODUCT)
       {
-	return static_cast<float> (-(static_cast<double> (na) * static_cast<double> (nb) * cos_est));
+	double v = -(static_cast<double> (na) * static_cast<double> (nb) * cos_est);
+	return (v == 0.0) ? 0.0f : static_cast<float> (v);
       }
     /* L2 / L1 proxy using norm + angular cosine estimate */
     const double l2_sq = static_cast<double> (na) * na + static_cast<double> (nb) * nb
@@ -926,7 +936,8 @@ namespace cubvector
 	norm_sq += static_cast<double> (query_fp32[i]) * static_cast<double> (query_fp32[i]);
       }
     out_query_norm = static_cast<float> (std::sqrt (norm_sq));
-    const float inv_norm = (out_query_norm > 0.0f) ? (1.0f / out_query_norm) : 0.0f;
+    const float inv_norm = (out_query_norm > 0.0f && std::isfinite (out_query_norm))
+			   ? (1.0f / out_query_norm) : 0.0f;
 
     const size_t nbytes = (static_cast<size_t> (dim) + 7u) / 8u;
     for (size_t b = 0; b < nbytes; ++b)
@@ -959,6 +970,10 @@ namespace cubvector
       {
 	return 1.0f;
       }
+    const size_t nwords = (static_cast<size_t> (dim) + 63u) / 64u;
+    float node_norm = 0.0f;
+    std::memcpy (&node_norm, node_payload + nwords * sizeof (uint64_t), sizeof (float));
+
     const size_t nbytes = (static_cast<size_t> (dim) + 7u) / 8u;
     float asym_dot = 0.0f;
     for (size_t b = 0; b < nbytes; ++b)
@@ -966,22 +981,27 @@ namespace cubvector
 	asym_dot += query_lut[b * 256u + node_payload[b]];
       }
     /* asym_dot ~= sqrt(dim) * cos(theta), so higher asym_dot => smaller cosine distance. */
+    const double inv_sqrt_dim = 1.0 / std::sqrt (static_cast<double> (dim));
     if (metric == distance_metric::COSINE)
       {
-	const float inv_sqrt_dim = 1.0f / std::sqrt (static_cast<float> (dim));
-	return 1.0f - asym_dot * inv_sqrt_dim;
+	if (node_norm <= 0.0f || query_norm <= 0.0f)
+	  {
+	    return 1.0f;
+	  }
+	double sim = static_cast<double> (asym_dot) * inv_sqrt_dim;
+	if (sim > 1.0) sim = 1.0;
+	else if (sim < -1.0) sim = -1.0;
+	return static_cast<float> (1.0 - sim);
       }
-    const size_t nwords = (static_cast<size_t> (dim) + 63u) / 64u;
-    float node_norm = 0.0f;
-    std::memcpy (&node_norm, node_payload + nwords * sizeof (uint64_t), sizeof (float));
-    const float inv_sqrt_dim = 1.0f / std::sqrt (static_cast<float> (dim));
-    const float ip_est = node_norm * query_norm * (asym_dot * inv_sqrt_dim);
+    const double nn = static_cast<double> (node_norm);
+    const double qn = static_cast<double> (query_norm);
+    const double ip_est = nn * qn * (static_cast<double> (asym_dot) * inv_sqrt_dim);
     if (metric == distance_metric::NEG_INNER_PRODUCT)
       {
-	return -ip_est;
+	return (ip_est == 0.0) ? 0.0f : static_cast<float> (-ip_est);
       }
-    const float l2_sq = node_norm * node_norm + query_norm * query_norm - 2.0f * ip_est;
-    return std::sqrt (l2_sq > 0.0f ? l2_sq : 0.0f);
+    const double l2_sq = nn * nn + qn * qn - 2.0 * ip_est;
+    return static_cast<float> (std::sqrt (l2_sq > 0.0 ? l2_sq : 0.0));
   }
 
 } /* namespace cubvector */

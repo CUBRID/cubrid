@@ -78,7 +78,7 @@ namespace cubvector
     uint8_t quantization = static_cast<uint8_t> (elem_type::INT8);
     uint8_t storage_version = VECTOR_STORAGE_VER_AUX_TABLE;
     bool is_sparse = false;
-    uint32_t sparse_max_dim = 0;
+    std::atomic<uint32_t> sparse_max_dim { 0 };
 
     /* WP-14 / WP-15 extended catalog metadata */
     bool is_partial = false;
@@ -108,6 +108,8 @@ namespace cubvector
 
     mutable std::mutex store_mu;
     std::shared_ptr<IVectorIndexStore> store;
+    std::shared_ptr<IVectorIndexStore> prev_store;
+    std::atomic<int> swap_pending_tran_index { -1 };
     std::shared_ptr<IVectorIndexStore> get_store () const
     {
       std::lock_guard<std::mutex> lk (store_mu);
@@ -117,6 +119,28 @@ namespace cubvector
     {
       std::lock_guard<std::mutex> lk (store_mu);
       store = std::move (s);
+    }
+    void begin_pending_swap (int tran_index, std::shared_ptr<IVectorIndexStore> new_store)
+    {
+      std::lock_guard<std::mutex> lk (store_mu);
+      prev_store = std::move (store);
+      store = std::move (new_store);
+      swap_pending_tran_index.store (tran_index, std::memory_order_release);
+    }
+    void commit_pending_swap ()
+    {
+      std::lock_guard<std::mutex> lk (store_mu);
+      prev_store.reset ();
+      swap_pending_tran_index.store (-1, std::memory_order_release);
+    }
+    void abort_pending_swap ()
+    {
+      std::lock_guard<std::mutex> lk (store_mu);
+      if (prev_store != nullptr)
+	{
+	  store = std::move (prev_store);
+	}
+      swap_pending_tran_index.store (-1, std::memory_order_release);
     }
     std::unique_ptr<SparseInvertedIndex> sparse_index;
     std::atomic<bool> sparse_warmed { false };
@@ -169,7 +193,7 @@ namespace cubvector
     int get_stats_json (cubthread::entry *thread_p, const char *index_name, std::string &out_json) noexcept;
 
     /* Lazily warms a SPARSE_INV index from its parent heap after cold restart. */
-    void ensure_sparse_warmed (cubthread::entry *thread_p, const std::shared_ptr<VectorIndexHandle> &h) noexcept;
+    int ensure_sparse_warmed (cubthread::entry *thread_p, const std::shared_ptr<VectorIndexHandle> &h) noexcept;
 
     /* Extracts uncommitted sparse insert/delete overlay for current transaction. */
     void get_tx_sparse_overlay (int tran_index, uint64_t index_id,
@@ -218,6 +242,7 @@ namespace cubvector
     std::atomic<bool> catalog_loaded_{false};
     std::mutex catalog_load_mu_;
     std::atomic<bool> has_any_index_{false};
+    std::atomic<uint32_t> active_rebuilds_{0};
 
     /* Per-transaction uncommitted delta registry (keyed by CUBRID tran_index). */
     struct SparseTxOp
@@ -228,14 +253,32 @@ namespace cubvector
       sparse_vector vec;
     };
 
+    struct SavepointMark
+    {
+      std::string name;
+      size_t delta_mark = 0;
+      size_t sparse_mark = 0;
+      size_t shadow_mark = 0;
+    };
+
+    struct PendingStoreSwap
+    {
+      uint64_t index_id = 0;
+      OID old_meta_cls_oid = OID_INITIALIZER;
+      OID old_graph_cls_oid = OID_INITIALIZER;
+      std::string old_meta_table;
+      std::string old_graph_table;
+      uint64_t old_epoch = 1;
+    };
+
     struct TxDeltaEntry
     {
       std::shared_ptr<TxVectorDelta> delta;
-      std::vector<std::pair<std::string, std::pair<size_t, size_t>>> savepoints;
-      std::vector<std::pair<std::string, size_t>> shadow_savepoints;
+      std::vector<SavepointMark> savepoints;
       std::vector<uint64_t> invalidate_on_abort;
       std::vector<SparseTxOp> sparse_ops;
       std::vector<VectorIndexHandle::ShadowCaptureOp> shadow_ops;
+      std::vector<PendingStoreSwap> pending_swaps;
     };
     std::mutex tx_mu_;
     std::unordered_map<int, TxDeltaEntry> tx_deltas_;

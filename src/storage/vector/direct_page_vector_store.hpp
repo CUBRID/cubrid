@@ -97,11 +97,17 @@ namespace cubvector
     /* Warm NodeSlotDirectory via a single sequential heap scan (called lazily after restart). */
     void ensure_slot_directory_warmed (cubthread::entry *thread_p) noexcept;
     void invalidate_slot_directory () noexcept;
+    void invalidate_local_cache () noexcept override
+    {
+      invalidate_slot_directory ();
+    }
 
   private:
     bool lookup_slot_oid (int64_t node_key, OID &out_oid) const noexcept;
     void record_slot_oid (int64_t node_key, const OID &oid) noexcept;
+    void erase_slot_oid (int64_t node_key) noexcept;
     int read_node_direct_by_oid (cubthread::entry *thread_p, const OID &slot_oid,
+				 int16_t expected_level, node_id_t expected_id,
 				 HEAP_SCANCACHE &scan_cache, HEAP_CACHE_ATTRINFO &attr_info,
 				 std::vector<char> &rec_buf, hnsw_node_record &out_node,
 				 bool &out_found) noexcept;

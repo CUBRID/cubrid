@@ -38,7 +38,7 @@ CUBRID 11.5 엔진에 외부 벡터 DB 없이 단일 ACID/MVCC 트랜잭션 안�
 
 ---
 
-## 2. 커밋 이력 (`feat/cubrid-vector`)
+## 2. 커밋 이력 (`feat/cubrid-vector-phase4`)
 
 | 순서 | 커밋 해시 | 규모 | 주요 내용 |
 |---:|---|---:|---|
@@ -54,6 +54,11 @@ CUBRID 11.5 엔진에 외부 벡터 DB 없이 단일 ACID/MVCC 트랜잭션 안�
 | 10 | `a5589bc6b` | Phase 4 WP-15 | 파티션 로컬 벡터 인덱스(`RANGE`/`LIST`/`HASH`), 프루닝 Top-K `S_VECTOR_SCAN`, 7종 파티션 DDL 자동 동기화 |
 | 11 | `dba8d9202` | Phase 4 WP-16 | `WITH (PARALLEL=N)` 스트리밍 병렬 빌드, 온라인 무중단 `REBUILD CONCURRENTLY` (데드락 없는 Atomic Swap) |
 | 12 | `41705d379` | Phase 4 WP-17 | JDBC `CUBRIDSparseVector` + 패치 재생성 + Spring AI/LangChain4j `BQ1`/`PARALLEL`/`wherePredicate`/`rebuildIndexConcurrently`/`hybridSearch` |
+| 13 | `b1b17b32c` | Phase 4 WP-18 | 무중단 온라인 리빌드 제로-갭 하드닝, 12종 마스터 회귀 스위트 & 문서 완비 |
+| 14 | `add0278dc` | BMT | Phase 4 F16C & BQ1 5종 양자화 BMT 및 리포트 갱신 |
+| 15 | `d24d04cbd` | BMT | 공식 Zilliz VectorDBBench CUBRID 어댑터 통합 및 `Performance1536D50K` 측정 |
+| 16 | `1c78b900a` | Perf | P0/P1 HNSW 탐색·캐시·벌크 플러시 최적화 및 디폴트 VectorDBBench 재측정 |
+| 17 | `d9ffccb8e` | Perf | 읽기 전용 연속 CSR `FlatGraphSnapshot` 캐시 도입 (ann-benchmarks QPS 2.4x~3.5x 가속) |
 
 ---
 
@@ -73,7 +78,7 @@ CUBRID 11.5 엔진에 외부 벡터 DB 없이 단일 ACID/MVCC 트랜잭션 안�
 
 ## 4. 빌드 및 검증 결과 매트릭스
 
-### 4.1 듀얼 모드 빌드 검증 (최종 커밋 `264f013dd` 기준)
+### 4.1 듀얼 모드 빌드 검증 (`feat/cubrid-vector-phase4` 최신 커밋 기준)
 - **`OptDebug`** (`assert` 활성화, `/home/pdy/github/install_cubrid_vector_optdebug`): **PASS** (경고/에러 0)
 - **`RelWithDebInfo`** (`-Werror`, `-DNDEBUG`, `/home/pdy/github/install_cubrid_vector_release`): **PASS** (경고/에러 0)
 

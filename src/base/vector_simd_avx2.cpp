@@ -93,8 +93,23 @@ namespace cubvector
 	na += va * va;
 	nb += vb * vb;
       }
-    double denom = std::sqrt (na * nb);
-    if (denom <= 0.0)
+    if (!std::isfinite (dot) || !std::isfinite (na) || !std::isfinite (nb) || na == 0.0 || nb == 0.0)
+      {
+	/* Recompute in double on FP32 overflow/underflow so AVX2 matches scalar exactly (never NaN). */
+	dot = 0.0;
+	na = 0.0;
+	nb = 0.0;
+	for (uint16_t j = 0; j < dim; ++j)
+	  {
+	    double va = static_cast<double> (a[j]);
+	    double vb = static_cast<double> (b[j]);
+	    dot += va * vb;
+	    na += va * va;
+	    nb += vb * vb;
+	  }
+      }
+    double denom = std::sqrt (na) * std::sqrt (nb);
+    if (denom <= 0.0 || !std::isfinite (denom))
       {
 	return 1.0f;
       }
@@ -125,7 +140,7 @@ namespace cubvector
       {
 	dot += a[i] * b[i];
       }
-    return -dot;
+    return (dot == 0.0f) ? 0.0f : -dot;
   }
 
   static float avx2_l1_fp32 (const float *a, const float *b, uint16_t dim) noexcept
@@ -217,8 +232,24 @@ namespace cubvector
 	na += va * va;
 	nb += vb * vb;
       }
-    double denom = std::sqrt (na * nb);
-    if (denom <= 0.0)
+    if (!std::isfinite (dot) || !std::isfinite (na) || !std::isfinite (nb) || na == 0.0 || nb == 0.0)
+      {
+	dot = 0.0;
+	na = 0.0;
+	nb = 0.0;
+	for (uint16_t j = 0; j < dim; ++j)
+	  {
+	    double va = static_cast<double> (min_a)
+			+ static_cast<double> (static_cast<int> (a[j]) + 127) * static_cast<double> (scale_a);
+	    double vb = static_cast<double> (min_b)
+			+ static_cast<double> (static_cast<int> (b[j]) + 127) * static_cast<double> (scale_b);
+	    dot += va * vb;
+	    na += va * va;
+	    nb += vb * vb;
+	  }
+      }
+    double denom = std::sqrt (na) * std::sqrt (nb);
+    if (denom <= 0.0 || !std::isfinite (denom))
       {
 	return 1.0f;
       }
@@ -258,7 +289,7 @@ namespace cubvector
 	float vb = min_b + static_cast<float> (static_cast<int> (b[i]) + 127) * scale_b;
 	dot += va * vb;
       }
-    return -dot;
+    return (dot == 0.0f) ? 0.0f : -dot;
   }
 
   static float avx2_l1_int8 (const int8_t *a, float min_a, float scale_a,
@@ -380,8 +411,22 @@ namespace cubvector
 	na += va * va;
 	nb += vb * vb;
       }
-    double denom = std::sqrt (na * nb);
-    if (denom <= 0.0)
+    if (!std::isfinite (dot) || !std::isfinite (na) || !std::isfinite (nb) || na == 0.0 || nb == 0.0)
+      {
+	dot = 0.0;
+	na = 0.0;
+	nb = 0.0;
+	for (uint16_t j = 0; j < dim; ++j)
+	  {
+	    double va = static_cast<double> (fp16_to_fp32 (a[j]));
+	    double vb = static_cast<double> (fp16_to_fp32 (b[j]));
+	    dot += va * vb;
+	    na += va * va;
+	    nb += vb * vb;
+	  }
+      }
+    double denom = std::sqrt (na) * std::sqrt (nb);
+    if (denom <= 0.0 || !std::isfinite (denom))
       {
 	return 1.0f;
       }
@@ -415,7 +460,7 @@ namespace cubvector
       {
 	dot += fp16_to_fp32 (a[i]) * fp16_to_fp32 (b[i]);
       }
-    return -dot;
+    return (dot == 0.0f) ? 0.0f : -dot;
   }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -491,8 +536,22 @@ namespace cubvector
 	na += va * va;
 	nb += vb * vb;
       }
-    double denom = std::sqrt (na * nb);
-    if (denom <= 0.0)
+    if (!std::isfinite (dot) || !std::isfinite (na) || !std::isfinite (nb) || na == 0.0 || nb == 0.0)
+      {
+	dot = 0.0;
+	na = 0.0;
+	nb = 0.0;
+	for (uint16_t j = 0; j < dim; ++j)
+	  {
+	    double va = static_cast<double> (fp16_to_fp32 (a_fp16[j]));
+	    double vb = static_cast<double> (b_fp32[j]);
+	    dot += va * vb;
+	    na += va * va;
+	    nb += vb * vb;
+	  }
+      }
+    double denom = std::sqrt (na) * std::sqrt (nb);
+    if (denom <= 0.0 || !std::isfinite (denom))
       {
 	return 1.0f;
       }
@@ -526,7 +585,7 @@ namespace cubvector
       {
 	dot += fp16_to_fp32 (a_fp16[i]) * b_fp32[i];
       }
-    return -dot;
+    return (dot == 0.0f) ? 0.0f : -dot;
   }
 
 #if defined(__GNUC__) || defined(__clang__)

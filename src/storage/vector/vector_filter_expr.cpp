@@ -35,6 +35,9 @@
 #include <cstdlib>
 #include <cstring>
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 namespace cubvector
 {
   namespace
@@ -277,7 +280,8 @@ namespace cubvector
 		      {
 			p += 4;
 		      }
-		    else if (end - p >= 4 && (std::memcmp (p, "true", 4) == 0 || std::memcmp (p, "false", 5) == 0))
+		    else if ((end - p >= 4 && std::memcmp (p, "true", 4) == 0)
+			     || (end - p >= 5 && std::memcmp (p, "false", 5) == 0))
 		      {
 			if (!parse_bool (raw_b))
 			  {
@@ -421,7 +425,8 @@ namespace cubvector
 		      {
 			p += 4;
 		      }
-		    else if (end - p >= 4 && (std::memcmp (p, "true", 4) == 0 || std::memcmp (p, "false", 5) == 0))
+		    else if ((end - p >= 4 && std::memcmp (p, "true", 4) == 0)
+			     || (end - p >= 5 && std::memcmp (p, "false", 5) == 0))
 		      {
 			if (!parse_bool (raw_b))
 			  {
@@ -680,6 +685,37 @@ namespace cubvector
       return false;
     }
 
+    /* Exact comparison between int64_t and double without 53-bit precision loss.
+     * Returns -2 if d is NaN (incomparable). */
+    int
+    compare_int64_double (int64_t i, double d) noexcept
+    {
+      if (std::isnan (d))
+	{
+	  return -2;
+	}
+      /* -2^63 and +2^63 are exact in IEEE-754 double. */
+      if (d < -9223372036854775808.0)
+	{
+	  return 1;
+	}
+      if (d >= 9223372036854775808.0)
+	{
+	  return -1;
+	}
+      double f = std::floor (d);
+      int64_t fi = static_cast<int64_t> (f);
+      if (i < fi)
+	{
+	  return -1;
+	}
+      if (i > fi)
+	{
+	  return 1;
+	}
+      return (d > f) ? -1 : 0;
+    }
+
     int
     compare_literals (const VectorFilterLiteral &a, const VectorFilterLiteral &b, bool &comparable) noexcept
     {
@@ -693,11 +729,35 @@ namespace cubvector
 	  comparable = true;
 	  return (a.i64 < b.i64) ? -1 : (a.i64 > b.i64 ? 1 : 0);
 	}
+      if (a.kind == VectorFilterLiteral::Kind::INT64 && b.kind == VectorFilterLiteral::Kind::DOUBLE)
+	{
+	  int c = compare_int64_double (a.i64, b.f64);
+	  if (c == -2)
+	    {
+	      return 0;
+	    }
+	  comparable = true;
+	  return c;
+	}
+      if (a.kind == VectorFilterLiteral::Kind::DOUBLE && b.kind == VectorFilterLiteral::Kind::INT64)
+	{
+	  int c = compare_int64_double (b.i64, a.f64);
+	  if (c == -2)
+	    {
+	      return 0;
+	    }
+	  comparable = true;
+	  return -c;
+	}
       if (a.is_numeric () && b.is_numeric ())
 	{
-	  comparable = true;
 	  double da = a.as_double ();
 	  double db = b.as_double ();
+	  if (std::isnan (da) || std::isnan (db))
+	    {
+	      return 0;
+	    }
+	  comparable = true;
 	  return (da < db) ? -1 : (da > db ? 1 : 0);
 	}
       if (a.kind == VectorFilterLiteral::Kind::STRING && b.kind == VectorFilterLiteral::Kind::STRING)
@@ -824,8 +884,21 @@ namespace cubvector
 	    {
 	      return (vi < lit.i64) ? -1 : (vi > lit.i64 ? 1 : 0);
 	    }
+	  if (is_int && lit.kind == VectorFilterLiteral::Kind::DOUBLE)
+	    {
+	      return compare_int64_double (vi, lit.f64);
+	    }
+	  if (!is_int && lit.kind == VectorFilterLiteral::Kind::INT64)
+	    {
+	      int c = compare_int64_double (lit.i64, vd);
+	      return (c == -2) ? -2 : -c;
+	    }
 	  double ld = (lit.kind == VectorFilterLiteral::Kind::BOOL_VAL)
 		      ? (lit.b ? 1.0 : 0.0) : lit.as_double ();
+	  if (std::isnan (vd) || std::isnan (ld))
+	    {
+	      return -2;
+	    }
 	  return (vd < ld) ? -1 : (vd > ld ? 1 : 0);
 	}
       if (lit.kind == VectorFilterLiteral::Kind::STRING)
@@ -888,7 +961,7 @@ namespace cubvector
 	  return same_column (a, b) && a.cmp_op == b.cmp_op && literals_equal (a.lit, b.lit);
 	case VectorFilterNode::Kind::IN_LIST:
 	case VectorFilterNode::Kind::NOT_IN_LIST:
-	  if (!same_column (a, b) || a.in_lits.size () != b.in_lits.size ())
+	  if (!same_column (a, b))
 	    {
 	      return false;
 	    }
@@ -896,6 +969,22 @@ namespace cubvector
 	    {
 	      bool found = false;
 	      for (const auto &lb : b.in_lits)
+		{
+		  if (literals_equal (la, lb))
+		    {
+		      found = true;
+		      break;
+		    }
+		}
+	      if (!found)
+		{
+		  return false;
+		}
+	    }
+	  for (const auto &lb : b.in_lits)
+	    {
+	      bool found = false;
+	      for (const auto &la : a.in_lits)
 		{
 		  if (literals_equal (la, lb))
 		    {
@@ -1064,6 +1153,11 @@ namespace cubvector
 	cur.end = json.data () + json.size ();
 	auto expr = std::make_unique<VectorFilterExpr> ();
 	if (!cur.parse_node (expr->root_) || !expr->valid ())
+	  {
+	    return nullptr;
+	  }
+	cur.skip_ws ();
+	if (cur.p != cur.end)
 	  {
 	    return nullptr;
 	  }

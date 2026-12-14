@@ -2789,18 +2789,6 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
-  error_code = cubvector::vector_graph_cache_init (static_cast<size_t> (prm_get_bigint_value (PRM_ID_VECTOR_CACHE_SIZE)));
-  if (error_code != NO_ERROR)
-    {
-      goto error;
-    }
-
-  error_code = vector_index_manager_init ();
-  if (error_code != NO_ERROR)
-    {
-      goto error;
-    }
-
 #if defined (SERVER_MODE) && defined (CCI_XA)
   /* Hand the DBLink 2PC decisions left in _db_global_tran to the daemon.  This must run on every start,
    * not only after crash recovery: rows survive a normal shutdown while a participant is unreachable

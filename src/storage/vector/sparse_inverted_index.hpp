@@ -47,8 +47,9 @@ namespace cubvector
   struct sparse_doc_entry
   {
     vec_oid row_oid;
-    float norm_l2 = 0.0f;
-    float norm_l1 = 0.0f;
+    double norm_l2 = 0.0;
+    double norm_l2_sq = 0.0;
+    double norm_l1 = 0.0;
     sparse_vector vec;
   };
 

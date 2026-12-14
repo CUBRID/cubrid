@@ -21537,12 +21537,35 @@ pt_optimize_analytic_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan, ANALYTIC_
  *   select_node(in):
  *   qo_plan(in):
  */
+static PT_NODE *
+pt_vec_query_has_nonconst_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *has_nonconst = (bool *) arg;
+  (void) parser;
+
+  if (node == NULL || *has_nonconst)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  if (node->node_type == PT_NAME || node->node_type == PT_SELECT || node->node_type == PT_UNION
+      || node->node_type == PT_DIFFERENCE || node->node_type == PT_INTERSECTION)
+    {
+      *has_nonconst = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
 static void
 pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * qo_plan, XASL_NODE * xasl)
 {
   ACCESS_SPEC_TYPE *spec;
   PT_NODE *order_by, *sort_expr, *func_node = NULL;
   PT_NODE *arg1, *arg2, *col_node = NULL, *query_node = NULL;
+  PT_NODE *from_spec = NULL;
   int metric = -1;
   ATTR_ID attr_id = -1;
   uint64_t index_id = 0;
@@ -21565,6 +21588,32 @@ pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PL
       return;
     }
 
+  /* Reject query shapes where truncating the base scan to Top-K would alter SQL semantics:
+   * DISTINCT, GROUP BY, HAVING, aggregates, window functions, CONNECT BY, post-scan preds, FOR UPDATE. */
+  if (select_node->info.query.all_distinct != PT_ALL
+      || select_node->info.query.q.select.group_by != NULL
+      || select_node->info.query.q.select.having != NULL
+      || select_node->info.query.q.select.connect_by != NULL
+      || xasl->after_join_pred != NULL
+      || xasl->instnum_pred != NULL
+      || xasl->if_pred != NULL
+      || (xasl->stmt_flags & XASL_STMT_FOR_UPDATE) != 0)
+    {
+      return;
+    }
+  if (xasl->type == BUILDLIST_PROC
+      && (xasl->proc.buildlist.g_agg_list != NULL || xasl->proc.buildlist.a_eval_list != NULL))
+    {
+      return;
+    }
+
+  from_spec = select_node->info.query.q.select.from;
+  if (from_spec == NULL || from_spec->next != NULL
+      || (from_spec->info.spec.flag & PT_SPEC_FLAG_FOR_UPDATE_CLAUSE) != 0)
+    {
+      return;
+    }
+
   /* Cost-Based Mode A (Pre-Filter): if optimizer already selected a selective B-tree index scan,
    * preserve it when key ranges filter rows before SIMD scoring. */
   if (spec->access != ACCESS_METHOD_SEQUENTIAL)
@@ -21572,9 +21621,10 @@ pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PL
       return;
     }
 
-  /* Match first ORDER BY item (must be ASC). */
+  /* Match first ORDER BY item (must be ASC, and not NULLS FIRST since NULL vectors are unindexed). */
   order_by = select_node->info.query.order_by;
-  if (order_by->node_type != PT_SORT_SPEC || order_by->info.sort_spec.asc_or_desc != PT_ASC)
+  if (order_by->node_type != PT_SORT_SPEC || order_by->info.sort_spec.asc_or_desc != PT_ASC
+      || order_by->info.sort_spec.nulls_first_or_last == PT_NULLS_FIRST)
     {
       return;
     }
@@ -21599,7 +21649,7 @@ pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PL
 	  sort_expr = sel_item;
 	}
     }
-  else if (sort_expr->node_type == PT_NAME)
+  else if (sort_expr->node_type == PT_NAME && sort_expr->info.name.resolved == NULL)
     {
       const char *ord_name = sort_expr->info.name.original;
       PT_NODE *sel_item;
@@ -21613,9 +21663,10 @@ pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PL
 	}
     }
 
-  /* Unwrap PT_FUNCTION_HOLDER / PT_CAST wrapper added by CUBRID semantic/type checking. */
+  /* Unwrap PT_FUNCTION_HOLDER (and order-preserving numeric PT_CAST) added by semantic/type checking. */
   while (sort_expr != NULL && sort_expr->node_type == PT_EXPR
-	 && (sort_expr->info.expr.op == PT_FUNCTION_HOLDER || sort_expr->info.expr.op == PT_CAST))
+	 && (sort_expr->info.expr.op == PT_FUNCTION_HOLDER
+	     || (sort_expr->info.expr.op == PT_CAST && PT_IS_NUMERIC_TYPE (sort_expr->type_enum))))
     {
       sort_expr = sort_expr->info.expr.arg1;
     }
@@ -21675,6 +21726,22 @@ pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PL
     {
       return;
     }
+
+  /* Ensure col_node belongs to this FROM table (reject correlated outer-table columns),
+   * and query_node is row-independent (reject column-to-column distances or subqueries). */
+  if (col_node->info.name.spec_id != 0 && from_spec->info.spec.id != 0
+      && col_node->info.name.spec_id != from_spec->info.spec.id)
+    {
+      return;
+    }
+  {
+    bool has_nonconst = false;
+    (void) parser_walk_tree (parser, query_node, pt_vec_query_has_nonconst_pre, &has_nonconst, NULL, NULL);
+    if (has_nonconst)
+      {
+	return;
+      }
+  }
 
   /* Resolve vector column ATTR_ID on target class and serialize query WHERE for partial vector index matching. */
   char query_pred_json[4096];

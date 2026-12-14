@@ -186,7 +186,7 @@ public class CubridEmbeddingStore {
         this.parallel = parallel;
         if (wherePredicate != null && !wherePredicate.trim().isEmpty()) {
             String wp = wherePredicate.trim();
-            if (wp.contains(";") || wp.contains("--")) {
+            if (wp.contains(";") || wp.contains("--") || wp.contains("/*") || wp.contains("*/") || wp.contains("//")) {
                 throw new IllegalArgumentException("Unsafe characters in partial index WHERE predicate");
             }
             this.wherePredicate = wp;
@@ -220,7 +220,11 @@ public class CubridEmbeddingStore {
                         .append(indexName)
                         .append(" ON ")
                         .append(tableName)
-                        .append(" (embedding) WITH (")
+                        .append(" (embedding)");
+                if (wherePredicate != null) {
+                    idxDdl.append(" WHERE ").append(wherePredicate);
+                }
+                idxDdl.append(" WITH (")
                         .append("TYPE='HNSW', ")
                         .append("DISTANCE='")
                         .append(distanceType.indexMetric())
@@ -241,9 +245,6 @@ public class CubridEmbeddingStore {
                     idxDdl.append(", PARALLEL=").append(parallel);
                 }
                 idxDdl.append(')');
-                if (wherePredicate != null) {
-                    idxDdl.append(" WHERE ").append(wherePredicate);
-                }
                 st.execute(idxDdl.toString());
             }
         }
@@ -317,9 +318,22 @@ public class CubridEmbeddingStore {
                 }
                 ps.executeBatch();
                 conn.commit();
-            } catch (SQLException ex) {
-                conn.rollback();
-                throw ex;
+            } catch (Throwable ex) {
+                try {
+                    conn.rollback();
+                } catch (SQLException rbEx) {
+                    ex.addSuppressed(rbEx);
+                }
+                if (ex instanceof SQLException) {
+                    throw (SQLException) ex;
+                }
+                if (ex instanceof RuntimeException) {
+                    throw (RuntimeException) ex;
+                }
+                if (ex instanceof Error) {
+                    throw (Error) ex;
+                }
+                throw new SQLException("Batch insert failed", ex);
             } finally {
                 conn.setAutoCommit(prevAuto);
             }
@@ -405,10 +419,14 @@ public class CubridEmbeddingStore {
                         + sparseColumn
                         + ", ?) ASC LIMIT ?"
                         + "  )"
+                        + "), all_ids AS ("
+                        + "  SELECT id FROM dense_top UNION SELECT id FROM sparse_top"
                         + "), fused AS ("
-                        + "  SELECT COALESCE(d.id, s.id) AS id, "
+                        + "  SELECT a.id, "
                         + "         VEC_RRF_SCORE(d.d_rank, s.s_rank, ?) AS rrf_score"
-                        + "  FROM dense_top d FULL OUTER JOIN sparse_top s ON d.id = s.id"
+                        + "  FROM all_ids a"
+                        + "  LEFT JOIN dense_top d ON d.id = a.id"
+                        + "  LEFT JOIN sparse_top s ON s.id = a.id"
                         + ")"
                         + "SELECT t.id, t.content, t.metadata, f.rrf_score "
                         + "FROM fused f JOIN "

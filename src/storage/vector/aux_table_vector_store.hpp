@@ -111,6 +111,15 @@ namespace cubvector
 
     int mark_deleted (cubthread::entry *thread_p, node_id_t node_id, int16_t max_level) noexcept override;
 
+    /* Acquire SCH_S_LOCK on meta -> graph aux classes so REBUILD CONCURRENTLY / DROP TABLE
+     * cannot destroy disk sectors while a reader is scanning and uncommitted shadow tables
+     * wait cleanly for COMMIT before readers access them. Compatible with all DML IX_LOCKs. */
+    int acquire_read_lock (cubthread::entry *thread_p) noexcept override;
+
+    /* Acquire IX_LOCK on meta -> graph aux classes BEFORE accessing any B-tree/heap page so
+     * writers waiting across a REBUILD CONCURRENTLY swap never touch freed sectors. */
+    int acquire_class_write_lock (cubthread::entry *thread_p) noexcept override;
+
     /* Acquire canonical per-index writer X_LOCK on meta row (id=1) before mutating graph rows.
      * Readers use MVCC/VectorGraphCache and never block; concurrent writers serialize deadlock-free. */
     int acquire_write_lock (cubthread::entry *thread_p) noexcept override;

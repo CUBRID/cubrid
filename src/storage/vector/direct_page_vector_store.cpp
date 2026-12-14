@@ -98,6 +98,19 @@ namespace cubvector
   }
 
   void
+  DirectPageVectorStore::erase_slot_oid (int64_t node_key) noexcept
+  {
+    try
+      {
+	std::unique_lock<std::shared_mutex> lk (dir_mu_);
+	slot_dir_.erase (node_key);
+      }
+    catch (...)
+      {
+      }
+  }
+
+  void
   DirectPageVectorStore::ensure_slot_directory_warmed (cubthread::entry *thread_p) noexcept
   {
     if (dir_warmed_.load (std::memory_order_acquire) || thread_p == nullptr)
@@ -112,12 +125,7 @@ namespace cubvector
 
     try
       {
-	std::unique_lock<std::shared_mutex> lk (dir_mu_);
-	if (dir_warmed_.load (std::memory_order_acquire))
-	  {
-	    return;
-	  }
-
+	/* Scan heap into a local map WITHOUT holding dir_mu_ across disk I/O. */
 	OID cls_mut = h.graph_cls_oid;
 	HFID hfid_mut = h.graph_hfid;
 	HEAP_SCANCACHE scan_cache;
@@ -135,9 +143,11 @@ namespace cubvector
 	    return;
 	  }
 
+	std::unordered_map<int64_t, OID> tmp_dir;
 	std::vector<char> rec_buf (16384);
 	RECDES recdes;
 	OID cur_oid = OID_INITIALIZER;
+	SCAN_CODE last_sc = S_END;
 	for (bool first = true; ; first = false)
 	  {
 	    SCAN_CODE sc = S_ERROR;
@@ -152,13 +162,14 @@ namespace cubvector
 				  HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 		if (sc == S_DOESNT_FIT)
 		  {
-		    size_t need = (recdes.length > 0) ? (static_cast<size_t> (recdes.length) + 256)
+		    size_t need = (recdes.length < 0) ? (static_cast<size_t> (-recdes.length) + 256)
 						      : (rec_buf.size () * 4);
 		    rec_buf.resize (need);
 		    continue;
 		  }
 		break;
 	      }
+	    last_sc = sc;
 	    if (sc != S_SUCCESS)
 	      {
 		break;
@@ -170,13 +181,26 @@ namespace cubvector
 	    DB_VALUE *v_key = heap_attrinfo_access (h.graph_key_attr, &attr_info);
 	    if (v_key != nullptr && !DB_IS_NULL (v_key) && DB_VALUE_TYPE (v_key) == DB_TYPE_BIGINT)
 	      {
-		slot_dir_[static_cast<int64_t> (db_get_bigint (v_key))] = cur_oid;
+		tmp_dir[static_cast<int64_t> (db_get_bigint (v_key))] = cur_oid;
 	      }
 	  }
 
 	heap_attrinfo_end (thread_p, &attr_info);
 	heap_scancache_end (thread_p, &scan_cache);
-	dir_warmed_.store (true, std::memory_order_release);
+
+	if (last_sc == S_END)
+	  {
+	    std::unique_lock<std::shared_mutex> lk (dir_mu_);
+	    if (!dir_warmed_.load (std::memory_order_acquire))
+	      {
+		slot_dir_.reserve (slot_dir_.size () + tmp_dir.size ());
+		for (const auto &kv : tmp_dir)
+		  {
+		    slot_dir_[kv.first] = kv.second;
+		  }
+		dir_warmed_.store (true, std::memory_order_release);
+	      }
+	  }
       }
     catch (...)
       {
@@ -185,6 +209,7 @@ namespace cubvector
 
   int
   DirectPageVectorStore::read_node_direct_by_oid (cubthread::entry *thread_p, const OID &slot_oid,
+						  int16_t expected_level, node_id_t expected_id,
 						  HEAP_SCANCACHE &scan_cache, HEAP_CACHE_ATTRINFO &attr_info,
 						  std::vector<char> &rec_buf, hnsw_node_record &out_node,
 						  bool &out_found) noexcept
@@ -210,7 +235,7 @@ namespace cubvector
 				       COPY, NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 	if (sc == S_DOESNT_FIT)
 	  {
-	    size_t need = (recdes.length > 0) ? (static_cast<size_t> (recdes.length) + 128)
+	    size_t need = (recdes.length < 0) ? (static_cast<size_t> (-recdes.length) + 128)
 					      : (rec_buf.size () * 4);
 	    rec_buf.resize (need);
 	    continue;
@@ -247,6 +272,12 @@ namespace cubvector
 						static_cast<size_t> (bit_len / 8), out_node))
       {
 	return ER_FAILED;
+      }
+    /* Guard against recycled heap slot after rollback/vacuum/HA replay. */
+    if (out_node.level != expected_level || out_node.node_id != expected_id)
+      {
+	out_found = false;
+	return NO_ERROR;
       }
     out_found = true;
     return NO_ERROR;
@@ -308,7 +339,7 @@ namespace cubvector
 		return ER_FAILED;
 	      }
 	    std::vector<char> rec_buf;
-	    int err = read_node_direct_by_oid (thread_p, slot_oid, scan_cache, attr_info,
+	    int err = read_node_direct_by_oid (thread_p, slot_oid, level, id, scan_cache, attr_info,
 					       rec_buf, out_node, out_found);
 	    heap_attrinfo_end (thread_p, &attr_info);
 	    heap_scancache_end (thread_p, &scan_cache);
@@ -316,9 +347,13 @@ namespace cubvector
 	      {
 		return NO_ERROR;
 	      }
+	    if (err == NO_ERROR && !out_found)
+	      {
+		erase_slot_oid (node_key);
+	      }
 	  }
 
-	/* Fallback on slot directory miss: resolve via backing PK index and populate slot directory. */
+	/* Fallback on slot directory miss: single B-tree PK lookup + direct read by resolved OID. */
 	slot_dir_misses_.fetch_add (1, std::memory_order_relaxed);
 	const auto &h = backing_.handles ();
 	DB_VALUE key;
@@ -327,11 +362,39 @@ namespace cubvector
 	BTID pk_btid = h.graph_pk_btid;
 	OID found_oid = OID_INITIALIZER;
 	BTREE_SEARCH bres = xbtree_find_unique (thread_p, &pk_btid, S_SELECT, &key, &cls_oid, &found_oid, false);
-	if (bres == BTREE_KEY_FOUND && !OID_ISNULL (&found_oid))
+	if (bres == BTREE_ERROR_OCCURRED)
+	  {
+	    return ER_FAILED;
+	  }
+	if (bres != BTREE_KEY_FOUND || OID_ISNULL (&found_oid))
+	  {
+	    out_found = false;
+	    return NO_ERROR;
+	  }
+	HFID hfid_mut = h.graph_hfid;
+	HEAP_SCANCACHE scan_cache;
+	if (heap_scancache_start (thread_p, &scan_cache, &hfid_mut, &cls_oid, true,
+				  logtb_get_mvcc_snapshot (thread_p)) != NO_ERROR)
+	  {
+	    return ER_FAILED;
+	  }
+	ATTR_ID attrs[1] = { h.graph_blob_attr };
+	HEAP_CACHE_ATTRINFO attr_info;
+	if (heap_attrinfo_start (thread_p, &cls_oid, 1, attrs, &attr_info) != NO_ERROR)
+	  {
+	    heap_scancache_end (thread_p, &scan_cache);
+	    return ER_FAILED;
+	  }
+	std::vector<char> rec_buf;
+	int err = read_node_direct_by_oid (thread_p, found_oid, level, id, scan_cache, attr_info,
+					   rec_buf, out_node, out_found);
+	heap_attrinfo_end (thread_p, &attr_info);
+	heap_scancache_end (thread_p, &scan_cache);
+	if (err == NO_ERROR && out_found)
 	  {
 	    record_slot_oid (node_key, found_oid);
 	  }
-	return backing_.read_node (thread_p, level, id, out_node, out_found);
+	return err;
       }
     catch (...)
       {
@@ -422,7 +485,7 @@ namespace cubvector
 	      {
 		hnsw_node_record rec;
 		bool found = false;
-		int err = read_node_direct_by_oid (thread_p, it.oid, scan_cache, attr_info,
+		int err = read_node_direct_by_oid (thread_p, it.oid, level, it.id, scan_cache, attr_info,
 						   rec_buf, rec, found);
 		if (err != NO_ERROR)
 		  {
@@ -470,13 +533,9 @@ namespace cubvector
   int
   DirectPageVectorStore::upsert_node (cubthread::entry *thread_p, const hnsw_node_record &node) noexcept
   {
-    OID slot_oid = OID_INITIALIZER;
-    int err = backing_.upsert_node_returning_oid (thread_p, node, slot_oid);
-    if (err == NO_ERROR && !OID_ISNULL (&slot_oid))
-      {
-	record_slot_oid (AuxTableVectorStore::pack_node_key (node.level, node.node_id), slot_oid);
-      }
-    return err;
+    /* Do NOT publish uncommitted slot OIDs into the process-wide slot_dir_ before COMMIT;
+     * committed rows are populated lazily on read_node() miss or bulk_upsert_nodes(). */
+    return backing_.upsert_node (thread_p, node);
   }
 
   int

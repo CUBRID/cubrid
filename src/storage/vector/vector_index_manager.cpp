@@ -30,6 +30,7 @@
 #include "error_manager.h"
 #include "heap_file.h"
 #include "hnsw_engine.hpp"
+#include "log_impl.h"
 #include "log_manager.h"
 #include "oid.h"
 #include "lock_manager.h"
@@ -41,6 +42,7 @@
 #include "xserver_interface.h"
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstring>
 #include <exception>
 #include <thread>
@@ -455,8 +457,22 @@ namespace cubvector
   {
     const uint64_t cls_key = pack_oid (handle->class_oid);
 
-    /* Replace any existing handle with the same name or id. */
+    /* Replace any existing handle with the same name or id, cleaning stale aux OID mappings. */
     auto &vec = by_class_[cls_key];
+    for (const auto &h : vec)
+      {
+	if (h->index_id == handle->index_id || h->index_name == handle->index_name)
+	  {
+	    if (!OID_ISNULL (&h->meta_cls_oid))
+	      {
+		aux_oid_to_index_id_.erase (pack_oid (h->meta_cls_oid));
+	      }
+	    if (!OID_ISNULL (&h->graph_cls_oid))
+	      {
+		aux_oid_to_index_id_.erase (pack_oid (h->graph_cls_oid));
+	      }
+	  }
+      }
     vec.erase (std::remove_if (vec.begin (), vec.end (),
 			       [&] (const std::shared_ptr<VectorIndexHandle> &h)
 			       {
@@ -486,6 +502,11 @@ namespace cubvector
       {
 	return;
       }
+    thread_local bool tls_loading_catalog = false;
+    if (tls_loading_catalog)
+      {
+	return;
+      }
 
     try
       {
@@ -495,8 +516,12 @@ namespace cubvector
 	    return;
 	  }
 
-	/* Mark loaded early to avoid recursive reentry during heap scan. */
-	catalog_loaded_.store (true, std::memory_order_release);
+	struct LoadingGuard
+	{
+	  bool &flag;
+	  LoadingGuard (bool &f) : flag (f) { flag = true; }
+	  ~LoadingGuard () { flag = false; }
+	} lg (tls_loading_catalog);
 
 	OID cat_oid = OID_INITIALIZER;
 	LC_FIND_CLASSNAME res = xlocator_find_class_oid (thread_p, "dba._cub_vector_indexes", &cat_oid, IS_LOCK);
@@ -506,6 +531,7 @@ namespace cubvector
 	  }
 	if (res != LC_CLASSNAME_EXIST || OID_ISNULL (&cat_oid))
 	  {
+	    catalog_loaded_.store (true, std::memory_order_release);
 	    return;
 	  }
 
@@ -613,7 +639,7 @@ namespace cubvector
 	    h->storage_version = (sv == VECTOR_STORAGE_VER_DIRECT_PAGE)
 				 ? VECTOR_STORAGE_VER_DIRECT_PAGE : VECTOR_STORAGE_VER_AUX_TABLE;
 	    h->is_sparse = (h->quantization == static_cast<uint8_t> (elem_type::SPARSE_FP32));
-	    h->sparse_max_dim = h->is_sparse ? static_cast<uint32_t> (h->dim) : 0u;
+	    h->sparse_max_dim.store (h->is_sparse ? static_cast<uint32_t> (h->dim) : 0u, std::memory_order_relaxed);
 	    h->meta_table = dbval_to_string (heap_attrinfo_access (col_ids[13], &attr_info));
 	    h->graph_table = dbval_to_string (heap_attrinfo_access (col_ids[14], &attr_info));
 
@@ -641,7 +667,8 @@ namespace cubvector
 	    COPY_OID (&h->graph_cls_oid, &aux.graph_cls_oid);
 	    if (h->is_sparse)
 	      {
-		h->sparse_index = std::make_unique<SparseInvertedIndex> (h->sparse_max_dim, h->metric);
+		h->sparse_index = std::make_unique<SparseInvertedIndex> (
+		  h->sparse_max_dim.load (std::memory_order_relaxed), h->metric);
 		h->sparse_warmed.store (false, std::memory_order_release);
 		h->set_store (std::make_shared<AuxTableVectorStore> (aux));
 	      }
@@ -660,6 +687,7 @@ namespace cubvector
 
 	heap_attrinfo_end (thread_p, &attr_info);
 	heap_scancache_end (thread_p, &scan_cache);
+	catalog_loaded_.store (true, std::memory_order_release);
       }
     catch (...)
       {
@@ -909,9 +937,9 @@ namespace cubvector
 	      sparse_vector sv;
 	      if (decode_sparse_dbval (v, sv))
 		{
-		  if (handle->sparse_max_dim == 0)
+		  if (handle->sparse_max_dim.load (std::memory_order_relaxed) == 0)
 		    {
-		      handle->sparse_max_dim = sv.max_dim;
+		      handle->sparse_max_dim.store (sv.max_dim, std::memory_order_relaxed);
 		    }
 		  sparse_bulk_item sitem;
 		  sitem.row_oid = to_vec_oid (cur_oid);
@@ -939,7 +967,10 @@ namespace cubvector
 	      else
 		{
 		  need_pq_pass2 = true;
-		  uint64_t h = (total_valid_rows * 11400714819323198485ULL) % total_valid_rows;
+		  uint64_t z = total_valid_rows + 0x9E3779B97F4A7C15ULL;
+		  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+		  uint64_t h = (z ^ (z >> 31)) % total_valid_rows;
 		  if (h < pq_reservoir_cap)
 		    {
 		      pq_reservoir[static_cast<size_t> (h)].fp32 = std::move (vec);
@@ -1088,9 +1119,11 @@ namespace cubvector
 	    return ER_VECTOR_REBUILD_IN_PROGRESS;
 	  }
 
+	active_rebuilds_.fetch_add (1, std::memory_order_acq_rel);
 	struct RebuildGuard
 	{
 	  std::shared_ptr<VectorIndexHandle> h;
+	  std::atomic<uint32_t> *active_cnt = nullptr;
 	  ~RebuildGuard ()
 	  {
 	    if (h != nullptr)
@@ -1103,8 +1136,12 @@ namespace cubvector
 		h->rebuild_phase.store (0, std::memory_order_release);
 		h->rebuild_in_progress.store (false, std::memory_order_release);
 	      }
+	    if (active_cnt != nullptr)
+	      {
+		active_cnt->fetch_sub (1, std::memory_order_acq_rel);
+	      }
 	  }
-	} guard { handle };
+	} guard { handle, &active_rebuilds_ };
 
 	/* Phase A: Resolve Shadow Store & activate dual-write capture queue (NO X_LOCK on OLD store). */
 	aux_table_handles shadow_aux;
@@ -1316,8 +1353,10 @@ namespace cubvector
 		      inst_oid.pageid = op.row_oid.pageid;
 		      inst_oid.slotid = op.row_oid.slotid;
 		      OID cls_mut = class_oid;
+		      HFID hfid_mut = parent_hfid;
 		      HEAP_SCANCACHE get_sc;
-		      if (heap_scancache_quick_start_with_class_oid (thread_p, &get_sc, &cls_mut) == NO_ERROR)
+		      if (heap_scancache_start (thread_p, &get_sc, &hfid_mut, &cls_mut, true,
+						logtb_get_mvcc_snapshot (thread_p)) == NO_ERROR)
 			{
 			  std::vector<char> rbuf (16384);
 			  RECDES rd;
@@ -1421,22 +1460,33 @@ namespace cubvector
 	      }
 	  }
 
+	/* Drain final_batch and replay into shadow_store BEFORE taking exclusive reg_mu_
+	 * (SCH_M_LOCK on old meta/graph already blocks any new writers to the old tables,
+	 * avoiding any AB-BA lock inversion between reg_mu_ and CUBRID lock/page latches). */
+	std::vector<VectorIndexHandle::ShadowCaptureOp> final_batch;
+	{
+	  std::lock_guard<std::mutex> lk (handle->capture_mu);
+	  final_batch.swap (handle->capture_queue);
+	  handle->capture_active.store (false, std::memory_order_release);
+	}
+	if (!final_batch.empty ())
+	  {
+	    err = replay_ops (final_batch);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	  }
+
+	PendingStoreSwap swap_rec;
+	swap_rec.index_id = index_id;
 	{
 	  std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
-	  std::vector<VectorIndexHandle::ShadowCaptureOp> final_batch;
-	  {
-	    std::lock_guard<std::mutex> lk (handle->capture_mu);
-	    final_batch.swap (handle->capture_queue);
-	    handle->capture_active.store (false, std::memory_order_release);
-	  }
-	  if (!final_batch.empty ())
-	    {
-	      err = replay_ops (final_batch);
-	      if (err != NO_ERROR)
-		{
-		  return err;
-		}
-	    }
+	  COPY_OID (&swap_rec.old_meta_cls_oid, &handle->meta_cls_oid);
+	  COPY_OID (&swap_rec.old_graph_cls_oid, &handle->graph_cls_oid);
+	  swap_rec.old_meta_table = handle->meta_table;
+	  swap_rec.old_graph_table = handle->graph_table;
+	  swap_rec.old_epoch = handle->version_epoch.load (std::memory_order_acquire);
 
 	  if (!OID_ISNULL (&handle->meta_cls_oid))
 	    {
@@ -1453,13 +1503,22 @@ namespace cubvector
 	  handle->meta_table = shadow_meta_table;
 	  handle->graph_table = shadow_graph_table;
 	  handle->version_epoch.store (meta.version_epoch, std::memory_order_release);
-	  handle->set_store (std::move (shadow_store));
+	  if (thread_p != nullptr && thread_p->tran_index >= 0)
+	    {
+	      handle->begin_pending_swap (thread_p->tran_index, std::move (shadow_store));
+	    }
+	  else
+	    {
+	      handle->set_store (std::move (shadow_store));
+	    }
 	}
 
 	if (thread_p != nullptr && thread_p->tran_index >= 0)
 	  {
 	    std::lock_guard<std::mutex> tx_lk (tx_mu_);
-	    tx_deltas_[thread_p->tran_index].invalidate_on_abort.push_back (index_id);
+	    auto &entry = tx_deltas_[thread_p->tran_index];
+	    entry.invalidate_on_abort.push_back (index_id);
+	    entry.pending_swaps.push_back (std::move (swap_rec));
 	  }
 
 	if (vector_graph_cache_get () != nullptr)
@@ -1493,6 +1552,17 @@ namespace cubvector
 	if (index_name != nullptr && index_name[0] != '\0')
 	  {
 	    auto it = by_name_.find (index_name);
+	    if (it == by_name_.end ())
+	      {
+		for (auto cur = by_name_.begin (); cur != by_name_.end (); ++cur)
+		  {
+		    if (strcasecmp (cur->first.c_str (), index_name) == 0)
+		      {
+			it = cur;
+			break;
+		      }
+		  }
+	      }
 	    if (it != by_name_.end ())
 	      {
 		target = it->second;
@@ -1735,21 +1805,21 @@ namespace cubvector
     return "UNKNOWN";
   }
 
-  void
+  int
   VectorIndexManager::ensure_sparse_warmed (cubthread::entry *thread_p,
 					    const std::shared_ptr<VectorIndexHandle> &h) noexcept
   {
     if (h == nullptr || !h->is_sparse || h->sparse_index == nullptr
 	|| h->sparse_warmed.load (std::memory_order_acquire) || thread_p == nullptr)
       {
-	return;
+	return NO_ERROR;
       }
     try
       {
 	std::lock_guard<std::mutex> lk (h->sparse_warm_mu);
 	if (h->sparse_warmed.load (std::memory_order_acquire))
 	  {
-	    return;
+	    return NO_ERROR;
 	  }
 	HFID parent_hfid = HFID_INITIALIZER;
 	bool found_parent = false;
@@ -1757,14 +1827,15 @@ namespace cubvector
 	    || !found_parent || HFID_IS_NULL (&parent_hfid))
 	  {
 	    h->sparse_warmed.store (true, std::memory_order_release);
-	    return;
+	    return NO_ERROR;
 	  }
 	OID cls_mut = h->class_oid;
 	HEAP_SCANCACHE scan_cache;
-	if (heap_scancache_start (thread_p, &scan_cache, &parent_hfid, &cls_mut, true,
-				  logtb_get_mvcc_snapshot (thread_p)) != NO_ERROR)
+	int err = heap_scancache_start (thread_p, &scan_cache, &parent_hfid, &cls_mut, true,
+					logtb_get_mvcc_snapshot (thread_p));
+	if (err != NO_ERROR)
 	  {
-	    return;
+	    return err;
 	  }
 	HEAP_CACHE_ATTRINFO attr_info;
 	std::vector<ATTR_ID> scan_attrs;
@@ -1779,16 +1850,18 @@ namespace cubvector
 		  }
 	      }
 	  }
-	if (heap_attrinfo_start (thread_p, &h->class_oid, static_cast<int> (scan_attrs.size ()),
-				 scan_attrs.data (), &attr_info) != NO_ERROR)
+	err = heap_attrinfo_start (thread_p, &h->class_oid, static_cast<int> (scan_attrs.size ()),
+				   scan_attrs.data (), &attr_info);
+	if (err != NO_ERROR)
 	  {
 	    heap_scancache_end (thread_p, &scan_cache);
-	    return;
+	    return err;
 	  }
 	std::vector<sparse_bulk_item> items;
 	std::vector<char> rec_buf (16384);
 	RECDES recdes;
 	OID cur_oid = OID_INITIALIZER;
+	SCAN_CODE last_sc = S_END;
 	for (bool first = true; ; first = false)
 	  {
 	    SCAN_CODE sc = S_ERROR;
@@ -1808,6 +1881,7 @@ namespace cubvector
 		  }
 		break;
 	      }
+	    last_sc = sc;
 	    if (sc != S_SUCCESS)
 	      {
 		break;
@@ -1823,20 +1897,26 @@ namespace cubvector
 	    sparse_vector sv;
 	    if (decode_sparse_dbval (heap_attrinfo_access (h->attr_id, &attr_info), sv))
 	      {
-		if (h->sparse_max_dim == 0)
+		if (h->sparse_max_dim.load (std::memory_order_relaxed) == 0)
 		  {
-		    h->sparse_max_dim = sv.max_dim;
+		    h->sparse_max_dim.store (sv.max_dim, std::memory_order_relaxed);
 		  }
 		items.push_back ({ to_vec_oid (cur_oid), std::move (sv) });
 	      }
 	  }
 	heap_attrinfo_end (thread_p, &attr_info);
 	heap_scancache_end (thread_p, &scan_cache);
+	if (last_sc != S_END)
+	  {
+	    return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+	  }
 	h->sparse_index->build_from_items (items);
 	h->sparse_warmed.store (true, std::memory_order_release);
+	return NO_ERROR;
       }
     catch (...)
       {
+	return ER_FAILED;
       }
   }
 
@@ -1901,7 +1981,26 @@ namespace cubvector
 	const char *isa = get_simd_ops ().isa_name;
 	const bool f16c_on = has_f16c_runtime ();
 
-	char buf[2048];
+	auto format_json = [] (std::string &dst, const char *fmt, ...) -> void
+	{
+	  va_list ap1;
+	  va_start (ap1, fmt);
+	  va_list ap2;
+	  va_copy (ap2, ap1);
+	  int need = std::vsnprintf (nullptr, 0, fmt, ap1);
+	  va_end (ap1);
+	  if (need <= 0)
+	    {
+	      va_end (ap2);
+	      dst.clear ();
+	      return;
+	    }
+	  std::vector<char> tmp (static_cast<size_t> (need) + 1u);
+	  std::vsnprintf (tmp.data (), tmp.size (), fmt, ap2);
+	  va_end (ap2);
+	  dst.assign (tmp.data (), static_cast<size_t> (need));
+	};
+
 	if (index_name == nullptr || index_name[0] == '\0' || std::strcmp (index_name, "*") == 0)
 	  {
 	    size_t n_idx = 0;
@@ -1909,17 +2008,16 @@ namespace cubvector
 	      std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
 	      n_idx = by_id_.size ();
 	    }
-	    std::snprintf (buf, sizeof (buf),
-			   "{\"registered_indexes\":%zu,\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
-			   "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
-			   "\"cache_hits\":%llu,\"cache_misses\":%llu,"
-			   "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
-			   n_idx, isa, f16c_on ? "true" : "false", cs.used_bytes, cache_max,
-			   static_cast<unsigned long long> (cs.hits),
-			   static_cast<unsigned long long> (cs.misses),
-			   static_cast<unsigned long long> (cs.evictions),
-			   hit_ratio);
-	    out_json.assign (buf);
+	    format_json (out_json,
+			 "{\"registered_indexes\":%zu,\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
+			 "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
+			 "\"cache_hits\":%llu,\"cache_misses\":%llu,"
+			 "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
+			 n_idx, isa, f16c_on ? "true" : "false", cs.used_bytes, cache_max,
+			 static_cast<unsigned long long> (cs.hits),
+			 static_cast<unsigned long long> (cs.misses),
+			 static_cast<unsigned long long> (cs.evictions),
+			 hit_ratio);
 	    return NO_ERROR;
 	  }
 
@@ -1946,10 +2044,12 @@ namespace cubvector
 
 	if (handle == nullptr)
 	  {
-	    std::snprintf (buf, sizeof (buf), "{\"found\":false,\"index_name\":\"%s\"}", index_name);
-	    out_json.assign (buf);
+	    std::string esc_req = escape_json_str (index_name);
+	    format_json (out_json, "{\"found\":false,\"index_name\":\"%s\"}", esc_req.c_str ());
 	    return NO_ERROR;
 	  }
+
+	std::string esc_idx_name = escape_json_str (handle->index_name);
 
 	if (handle->is_partition_parent)
 	  {
@@ -1986,35 +2086,33 @@ namespace cubvector
 	    const double tomb_ratio = (total_live + total_tomb > 0)
 				      ? (static_cast<double> (total_tomb) / static_cast<double> (total_live + total_tomb))
 				      : 0.0;
-	    std::snprintf (buf, sizeof (buf),
-			   "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
-			   "\"index_type\":\"%s\",\"dim\":%u,\"metric\":\"%s\",\"quantization\":\"%s\","
-			   "\"is_partition_parent\":true,\"partition_count\":%zu,"
-			   "\"is_partial\":%s,\"filter_sql\":\"%s\","
-			   "\"live_nodes\":%lld,\"tombstone_nodes\":%lld,\"tombstone_ratio\":%.4f,"
-			   "\"simd_isa\":\"%s\",\"f16c_enabled\":%s}",
-			   static_cast<unsigned long long> (handle->index_id),
-			   handle->index_name.c_str (),
-			   handle->is_sparse ? "SPARSE_INV" : "HNSW",
-			   static_cast<unsigned> (handle->dim),
-			   metric_to_str (handle->metric),
-			   quant_to_str (handle->quantization),
-			   children.size (),
-			   handle->is_partial ? "true" : "false",
-			   esc_filter.c_str (),
-			   static_cast<long long> (total_live),
-			   static_cast<long long> (total_tomb),
-			   tomb_ratio,
-			   isa, f16c_on ? "true" : "false");
-	    out_json.assign (buf);
+	    format_json (out_json,
+			 "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
+			 "\"index_type\":\"%s\",\"dim\":%u,\"metric\":\"%s\",\"quantization\":\"%s\","
+			 "\"is_partition_parent\":true,\"partition_count\":%zu,"
+			 "\"is_partial\":%s,\"filter_sql\":\"%s\","
+			 "\"live_nodes\":%lld,\"tombstone_nodes\":%lld,\"tombstone_ratio\":%.4f,"
+			 "\"simd_isa\":\"%s\",\"f16c_enabled\":%s}",
+			 static_cast<unsigned long long> (handle->index_id),
+			 esc_idx_name.c_str (),
+			 handle->is_sparse ? "SPARSE_INV" : "HNSW",
+			 static_cast<unsigned> (handle->dim),
+			 metric_to_str (handle->metric),
+			 quant_to_str (handle->quantization),
+			 children.size (),
+			 handle->is_partial ? "true" : "false",
+			 esc_filter.c_str (),
+			 static_cast<long long> (total_live),
+			 static_cast<long long> (total_tomb),
+			 tomb_ratio,
+			 isa, f16c_on ? "true" : "false");
 	    return NO_ERROR;
 	  }
 
 	auto h_store = handle->get_store ();
 	if (h_store == nullptr)
 	  {
-	    std::snprintf (buf, sizeof (buf), "{\"found\":false,\"index_name\":\"%s\"}", index_name);
-	    out_json.assign (buf);
+	    format_json (out_json, "{\"found\":false,\"index_name\":\"%s\"}", esc_idx_name.c_str ());
 	    return NO_ERROR;
 	  }
 
@@ -2022,33 +2120,32 @@ namespace cubvector
 	  {
 	    ensure_sparse_warmed (thread_p, handle);
 	    std::string esc_filter = escape_json_str (handle->filter_sql);
-	    std::snprintf (buf, sizeof (buf),
-			   "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
-			   "\"index_type\":\"SPARSE_INV\",\"dim\":%u,\"metric\":\"%s\","
-			   "\"quantization\":\"SPARSE_FP32\",\"storage_version\":1,"
-			   "\"storage_backend\":\"AUX_TABLE\","
-			   "\"is_partial\":%s,\"filter_sql\":\"%s\","
-			   "\"live_nodes\":%zu,\"posting_terms\":%zu,"
-			   "\"tombstone_nodes\":0,\"tombstone_ratio\":0.0000,\"recommend_rebuild\":false,"
-			   "\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
-			   "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
-			   "\"cache_hits\":%llu,\"cache_misses\":%llu,"
-			   "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
-			   static_cast<unsigned long long> (handle->index_id),
-			   handle->index_name.c_str (),
-			   static_cast<unsigned> (handle->sparse_max_dim),
-			   metric_to_str (handle->metric),
-			   handle->is_partial ? "true" : "false",
-			   esc_filter.c_str (),
-			   handle->sparse_index->live_doc_count (),
-			   handle->sparse_index->posting_term_count (),
-			   isa, f16c_on ? "true" : "false",
-			   cs.used_bytes, cache_max,
-			   static_cast<unsigned long long> (cs.hits),
-			   static_cast<unsigned long long> (cs.misses),
-			   static_cast<unsigned long long> (cs.evictions),
-			   hit_ratio);
-	    out_json.assign (buf);
+	    format_json (out_json,
+			 "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
+			 "\"index_type\":\"SPARSE_INV\",\"dim\":%u,\"metric\":\"%s\","
+			 "\"quantization\":\"SPARSE_FP32\",\"storage_version\":1,"
+			 "\"storage_backend\":\"AUX_TABLE\","
+			 "\"is_partial\":%s,\"filter_sql\":\"%s\","
+			 "\"live_nodes\":%zu,\"posting_terms\":%zu,"
+			 "\"tombstone_nodes\":0,\"tombstone_ratio\":0.0000,\"recommend_rebuild\":false,"
+			 "\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
+			 "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
+			 "\"cache_hits\":%llu,\"cache_misses\":%llu,"
+			 "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
+			 static_cast<unsigned long long> (handle->index_id),
+			 esc_idx_name.c_str (),
+			 static_cast<unsigned> (handle->sparse_max_dim.load (std::memory_order_relaxed)),
+			 metric_to_str (handle->metric),
+			 handle->is_partial ? "true" : "false",
+			 esc_filter.c_str (),
+			 handle->sparse_index->live_doc_count (),
+			 handle->sparse_index->posting_term_count (),
+			 isa, f16c_on ? "true" : "false",
+			 cs.used_bytes, cache_max,
+			 static_cast<unsigned long long> (cs.hits),
+			 static_cast<unsigned long long> (cs.misses),
+			 static_cast<unsigned long long> (cs.evictions),
+			 hit_ratio);
 	    return NO_ERROR;
 	  }
 
@@ -2080,61 +2177,60 @@ namespace cubvector
 				? meta.pq_codebook->compression_ratio () : 0.0;
 
 	std::string esc_filter = escape_json_str (handle->filter_sql);
-	std::snprintf (buf, sizeof (buf),
-		       "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
-		       "\"index_type\":\"HNSW\",\"dim\":%u,\"metric\":\"%s\",\"quantization\":\"%s\","
-		       "\"storage_version\":%u,\"storage_backend\":\"%s\",\"m\":%u,\"ef_construction\":%u,"
-		       "\"is_partial\":%s,\"filter_sql\":\"%s\","
-		       "\"streaming_build\":%s,\"parallel_threads\":%d,"
-		       "\"rebuild_in_progress\":%s,\"rebuild_phase\":\"%s\","
-		       "\"entry_node_id\":%lld,\"max_level\":%d,\"next_node_id\":%lld,"
-		       "\"version_epoch\":%llu,"
-		       "\"live_nodes\":%lld,\"tombstone_nodes\":%lld,\"upper_level_nodes\":%lld,"
-		       "\"tombstone_ratio\":%.4f,\"recommend_rebuild\":%s,"
-		       "\"pq_subspaces\":%u,\"pq_compression_ratio\":%.2f,"
-		       "\"slot_dir_entries\":%llu,\"slot_dir_hits\":%llu,\"slot_dir_misses\":%llu,"
-		       "\"batch_page_sorts\":%llu,"
-		       "\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
-		       "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
-		       "\"cache_hits\":%llu,\"cache_misses\":%llu,"
-		       "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
-		       static_cast<unsigned long long> (handle->index_id),
-		       handle->index_name.c_str (),
-		       static_cast<unsigned> (handle->dim),
-		       metric_to_str (handle->metric),
-		       quant_to_str (handle->quantization),
-		       static_cast<unsigned> (h_store->storage_version ()),
-		       h_store->storage_backend_name (),
-		       static_cast<unsigned> (handle->m),
-		       static_cast<unsigned> (handle->ef_construction),
-		       handle->is_partial ? "true" : "false",
-		       esc_filter.c_str (),
-		       handle->streaming_build ? "true" : "false",
-		       handle->parallel_threads,
-		       handle->rebuild_in_progress.load (std::memory_order_acquire) ? "true" : "false",
-		       rebuild_phase_to_str (handle->rebuild_phase.load (std::memory_order_acquire)),
-		       static_cast<long long> (meta.entry_node_id),
-		       static_cast<int> (meta.max_level),
-		       static_cast<long long> (meta.next_node_id),
-		       static_cast<unsigned long long> (meta.version_epoch),
-		       static_cast<long long> (live_l0),
-		       static_cast<long long> (tomb_l0),
-		       static_cast<long long> (upper_nodes),
-		       tomb_ratio,
-		       recommend_rebuild ? "true" : "false",
-		       static_cast<unsigned> (pq_sub),
-		       pq_ratio,
-		       static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_entries : 0),
-		       static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_hits : 0),
-		       static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_misses : 0),
-		       static_cast<unsigned long long> (has_dp ? dp_stats.batch_page_sorts : 0),
-		       isa, f16c_on ? "true" : "false",
-		       cs.used_bytes, cache_max,
-		       static_cast<unsigned long long> (cs.hits),
-		       static_cast<unsigned long long> (cs.misses),
-		       static_cast<unsigned long long> (cs.evictions),
-		       hit_ratio);
-	out_json.assign (buf);
+	format_json (out_json,
+		     "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
+		     "\"index_type\":\"HNSW\",\"dim\":%u,\"metric\":\"%s\",\"quantization\":\"%s\","
+		     "\"storage_version\":%u,\"storage_backend\":\"%s\",\"m\":%u,\"ef_construction\":%u,"
+		     "\"is_partial\":%s,\"filter_sql\":\"%s\","
+		     "\"streaming_build\":%s,\"parallel_threads\":%d,"
+		     "\"rebuild_in_progress\":%s,\"rebuild_phase\":\"%s\","
+		     "\"entry_node_id\":%lld,\"max_level\":%d,\"next_node_id\":%lld,"
+		     "\"version_epoch\":%llu,"
+		     "\"live_nodes\":%lld,\"tombstone_nodes\":%lld,\"upper_level_nodes\":%lld,"
+		     "\"tombstone_ratio\":%.4f,\"recommend_rebuild\":%s,"
+		     "\"pq_subspaces\":%u,\"pq_compression_ratio\":%.2f,"
+		     "\"slot_dir_entries\":%llu,\"slot_dir_hits\":%llu,\"slot_dir_misses\":%llu,"
+		     "\"batch_page_sorts\":%llu,"
+		     "\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
+		     "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
+		     "\"cache_hits\":%llu,\"cache_misses\":%llu,"
+		     "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
+		     static_cast<unsigned long long> (handle->index_id),
+		     esc_idx_name.c_str (),
+		     static_cast<unsigned> (handle->dim),
+		     metric_to_str (handle->metric),
+		     quant_to_str (handle->quantization),
+		     static_cast<unsigned> (h_store->storage_version ()),
+		     h_store->storage_backend_name (),
+		     static_cast<unsigned> (handle->m),
+		     static_cast<unsigned> (handle->ef_construction),
+		     handle->is_partial ? "true" : "false",
+		     esc_filter.c_str (),
+		     handle->streaming_build ? "true" : "false",
+		     handle->parallel_threads,
+		     handle->rebuild_in_progress.load (std::memory_order_acquire) ? "true" : "false",
+		     rebuild_phase_to_str (handle->rebuild_phase.load (std::memory_order_acquire)),
+		     static_cast<long long> (meta.entry_node_id),
+		     static_cast<int> (meta.max_level),
+		     static_cast<long long> (meta.next_node_id),
+		     static_cast<unsigned long long> (meta.version_epoch),
+		     static_cast<long long> (live_l0),
+		     static_cast<long long> (tomb_l0),
+		     static_cast<long long> (upper_nodes),
+		     tomb_ratio,
+		     recommend_rebuild ? "true" : "false",
+		     static_cast<unsigned> (pq_sub),
+		     pq_ratio,
+		     static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_entries : 0),
+		     static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_hits : 0),
+		     static_cast<unsigned long long> (has_dp ? dp_stats.slot_dir_misses : 0),
+		     static_cast<unsigned long long> (has_dp ? dp_stats.batch_page_sorts : 0),
+		     isa, f16c_on ? "true" : "false",
+		     cs.used_bytes, cache_max,
+		     static_cast<unsigned long long> (cs.hits),
+		     static_cast<unsigned long long> (cs.misses),
+		     static_cast<unsigned long long> (cs.evictions),
+		     hit_ratio);
 	return NO_ERROR;
       }
     catch (...)
@@ -2178,6 +2274,7 @@ namespace cubvector
 	std::shared_ptr<TxVectorDelta> delta;
 	std::vector<SparseTxOp> sparse_ops;
 	std::vector<VectorIndexHandle::ShadowCaptureOp> shadow_ops;
+	std::vector<PendingStoreSwap> pending_swaps;
 	{
 	  std::lock_guard<std::mutex> lk (tx_mu_);
 	  auto it = tx_deltas_.find (tran_index);
@@ -2188,29 +2285,53 @@ namespace cubvector
 	  delta = std::move (it->second.delta);
 	  sparse_ops = std::move (it->second.sparse_ops);
 	  shadow_ops = std::move (it->second.shadow_ops);
+	  pending_swaps = std::move (it->second.pending_swaps);
 	  tx_deltas_.erase (it);
 	}
-	if (delta != nullptr && !delta->empty () && vector_graph_cache_get () != nullptr)
-	  {
-	    delta->publish_to_cache (vector_graph_cache_get ());
-	  }
-	for (auto &sop : shadow_ops)
+	for (const auto &ps : pending_swaps)
 	  {
 	    std::shared_ptr<VectorIndexHandle> h;
 	    {
 	      std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
-	      auto hit = by_id_.find (sop.index_id);
+	      auto hit = by_id_.find (ps.index_id);
 	      if (hit != by_id_.end ())
 		{
 		  h = hit->second;
 		}
 	    }
-	    if (h != nullptr && h->capture_active.load (std::memory_order_acquire))
+	    if (h != nullptr)
 	      {
-		std::lock_guard<std::mutex> clk (h->capture_mu);
-		if (h->capture_active.load (std::memory_order_acquire))
+		h->commit_pending_swap ();
+	      }
+	    if (vector_graph_cache_get () != nullptr)
+	      {
+		vector_graph_cache_get ()->invalidate_index (ps.index_id);
+	      }
+	  }
+	if (delta != nullptr && !delta->empty () && vector_graph_cache_get () != nullptr)
+	  {
+	    delta->publish_to_cache (vector_graph_cache_get ());
+	  }
+	if (!shadow_ops.empty () && active_rebuilds_.load (std::memory_order_acquire) > 0)
+	  {
+	    for (auto &sop : shadow_ops)
+	      {
+		std::shared_ptr<VectorIndexHandle> h;
+		{
+		  std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+		  auto hit = by_id_.find (sop.index_id);
+		  if (hit != by_id_.end ())
+		    {
+		      h = hit->second;
+		    }
+		}
+		if (h != nullptr && h->capture_active.load (std::memory_order_acquire))
 		  {
-		    h->capture_queue.push_back (std::move (sop));
+		    std::lock_guard<std::mutex> clk (h->capture_mu);
+		    if (h->capture_active.load (std::memory_order_acquire))
+		      {
+			h->capture_queue.push_back (std::move (sop));
+		      }
 		  }
 	      }
 	  }
@@ -2227,13 +2348,18 @@ namespace cubvector
 	    }
 	    if (h != nullptr && h->is_sparse && h->sparse_index != nullptr)
 	      {
-		if (op.is_delete)
+		/* Serialize with ensure_sparse_warmed() so build_from_items() never overwrites committed ops. */
+		std::lock_guard<std::mutex> wlk (h->sparse_warm_mu);
+		if (h->sparse_warmed.load (std::memory_order_acquire))
 		  {
-		    h->sparse_index->remove_doc (vec_oid::unpack_u64 (op.oid_u64));
-		  }
-		else
-		  {
-		    h->sparse_index->upsert_doc (vec_oid::unpack_u64 (op.oid_u64), op.vec);
+		    if (op.is_delete)
+		      {
+			h->sparse_index->remove_doc (vec_oid::unpack_u64 (op.oid_u64));
+		      }
+		    else
+		      {
+			h->sparse_index->upsert_doc (vec_oid::unpack_u64 (op.oid_u64), op.vec);
+		      }
 		  }
 	      }
 	  }
@@ -2250,6 +2376,7 @@ namespace cubvector
       {
 	std::shared_ptr<TxVectorDelta> delta;
 	std::vector<uint64_t> to_invalidate;
+	std::vector<PendingStoreSwap> pending_swaps;
 	{
 	  std::lock_guard<std::mutex> lk (tx_mu_);
 	  auto it = tx_deltas_.find (tran_index);
@@ -2259,8 +2386,44 @@ namespace cubvector
 	    }
 	  delta = std::move (it->second.delta);
 	  to_invalidate = std::move (it->second.invalidate_on_abort);
+	  pending_swaps = std::move (it->second.pending_swaps);
 	  tx_deltas_.erase (it);
 	}
+	if (!pending_swaps.empty ())
+	  {
+	    std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
+	    for (const auto &ps : pending_swaps)
+	      {
+		auto hit = by_id_.find (ps.index_id);
+		if (hit == by_id_.end () || hit->second == nullptr)
+		  {
+		    continue;
+		  }
+		auto &h = hit->second;
+		if (!OID_ISNULL (&h->meta_cls_oid))
+		  {
+		    aux_oid_to_index_id_.erase (pack_oid (h->meta_cls_oid));
+		  }
+		if (!OID_ISNULL (&h->graph_cls_oid))
+		  {
+		    aux_oid_to_index_id_.erase (pack_oid (h->graph_cls_oid));
+		  }
+		COPY_OID (&h->meta_cls_oid, &ps.old_meta_cls_oid);
+		COPY_OID (&h->graph_cls_oid, &ps.old_graph_cls_oid);
+		if (!OID_ISNULL (&h->meta_cls_oid))
+		  {
+		    aux_oid_to_index_id_[pack_oid (h->meta_cls_oid)] = ps.index_id;
+		  }
+		if (!OID_ISNULL (&h->graph_cls_oid))
+		  {
+		    aux_oid_to_index_id_[pack_oid (h->graph_cls_oid)] = ps.index_id;
+		  }
+		h->meta_table = ps.old_meta_table;
+		h->graph_table = ps.old_graph_table;
+		h->version_epoch.store (ps.old_epoch, std::memory_order_release);
+		h->abort_pending_swap ();
+	      }
+	  }
 	if (delta != nullptr)
 	  {
 	    delta->discard ();
@@ -2281,22 +2444,24 @@ namespace cubvector
   void
   VectorIndexManager::on_savepoint (int tran_index, const char *savepoint_name) noexcept
   {
-    if (savepoint_name == nullptr)
+    if (savepoint_name == nullptr || !has_any_index ())
       {
 	return;
       }
     try
       {
 	std::lock_guard<std::mutex> lk (tx_mu_);
-	auto it = tx_deltas_.find (tran_index);
-	if (it == tx_deltas_.end () || it->second.delta == nullptr)
+	auto &entry = tx_deltas_[tran_index];
+	if (entry.delta == nullptr)
 	  {
-	    return;
+	    entry.delta = std::make_shared<TxVectorDelta> ();
 	  }
-	size_t sp_mark = it->second.delta->create_savepoint ();
-	size_t sp_sparse = it->second.sparse_ops.size ();
-	it->second.savepoints.emplace_back (savepoint_name, std::make_pair (sp_mark, sp_sparse));
-	it->second.shadow_savepoints.emplace_back (savepoint_name, it->second.shadow_ops.size ());
+	SavepointMark mark;
+	mark.name = savepoint_name;
+	mark.delta_mark = entry.delta->create_savepoint ();
+	mark.sparse_mark = entry.sparse_ops.size ();
+	mark.shadow_mark = entry.shadow_ops.size ();
+	entry.savepoints.push_back (std::move (mark));
       }
     catch (...)
       {
@@ -2321,29 +2486,20 @@ namespace cubvector
 	auto &sps = it->second.savepoints;
 	for (auto rit = sps.rbegin (); rit != sps.rend (); ++rit)
 	  {
-	    if (rit->first == savepoint_name)
+	    if (rit->name == savepoint_name)
 	      {
-		uint64_t sp_id = rit->second.first;
-		size_t sp_sparse = rit->second.second;
-		it->second.delta->rollback_to_savepoint (sp_id);
-		if (sp_sparse < it->second.sparse_ops.size ())
+		it->second.delta->rollback_to_savepoint (rit->delta_mark);
+		if (rit->sparse_mark < it->second.sparse_ops.size ())
 		  {
-		    it->second.sparse_ops.resize (sp_sparse);
+		    it->second.sparse_ops.resize (rit->sparse_mark);
 		  }
-		auto &sh_sps = it->second.shadow_savepoints;
-		for (auto srit = sh_sps.rbegin (); srit != sh_sps.rend (); ++srit)
+		if (rit->shadow_mark < it->second.shadow_ops.size ())
 		  {
-		    if (srit->first == savepoint_name)
-		      {
-			if (srit->second < it->second.shadow_ops.size ())
-			  {
-			    it->second.shadow_ops.resize (srit->second);
-			  }
-			sh_sps.erase (srit.base () - 1, sh_sps.end ());
-			break;
-		      }
+		    it->second.shadow_ops.resize (rit->shadow_mark);
 		  }
-		sps.erase (rit.base () - 1, sps.end ());
+		/* Keep savepoint_name itself (SQL allows repeated ROLLBACK TO SAVEPOINT sp1),
+		 * removing only inner savepoints declared after it. */
+		sps.erase (rit.base (), sps.end ());
 		break;
 	      }
 	  }
@@ -2363,6 +2519,7 @@ namespace cubvector
     try
       {
 	uint64_t idx_id = 0;
+	std::shared_ptr<IVectorIndexStore> store_pin;
 	{
 	  std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
 	  auto it = aux_oid_to_index_id_.find (pack_oid (class_oid));
@@ -2371,7 +2528,16 @@ namespace cubvector
 	      return false;
 	    }
 	  idx_id = it->second;
+	  auto hit = by_id_.find (idx_id);
+	  if (hit != by_id_.end () && hit->second != nullptr)
+	    {
+	      store_pin = hit->second->get_store ();
+	    }
 	}
+	if (store_pin != nullptr)
+	  {
+	    store_pin->invalidate_local_cache ();
+	  }
 	if (idx_id != 0 && vector_graph_cache_get () != nullptr)
 	  {
 	    vector_graph_cache_get ()->invalidate_index (idx_id);
@@ -2396,7 +2562,23 @@ namespace cubvector
 	  {
 	    return ER_FAILED;
 	  }
-	int err = cur_store->acquire_write_lock (thread_p);
+	/* 1. Acquire IX_LOCK on meta -> graph aux classes FIRST (no page I/O) so writers
+	 *    waiting across REBUILD CONCURRENTLY never touch freed sectors of dropped old tables. */
+	int err = cur_store->acquire_class_write_lock (thread_p);
+	if (h->get_store () != cur_store)
+	  {
+	    if (err != NO_ERROR)
+	      {
+		er_clear ();
+	      }
+	    continue;
+	  }
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+	/* 2. Now cur_store is guaranteed committed & pinned against DROP TABLE until our tx ends. */
+	err = cur_store->acquire_write_lock (thread_p);
 	/* If a concurrent REBUILD CONCURRENTLY swapped the active store while we waited,
 	 * clear any error on the dropped old store and retry against the newly active shadow store. */
 	if (h->get_store () != cur_store)
@@ -2434,8 +2616,13 @@ namespace cubvector
 	    return NO_ERROR;
 	  }
 
-	/* If HA applylogdb wrote directly to an auxiliary table, invalidate graph cache epoch. */
+	/* If HA applylogdb wrote directly to an auxiliary table, invalidate graph cache & slot_dir. */
 	if (check_and_invalidate_aux_table (class_oid))
+	  {
+	    return NO_ERROR;
+	  }
+	/* On HA standby, applylogdb replays aux table rows directly from master WAL; never double-maintain. */
+	if (thread_p != nullptr && LOG_CHECK_LOG_APPLIER (thread_p))
 	  {
 	    return NO_ERROR;
 	  }
@@ -2473,9 +2660,9 @@ namespace cubvector
 		  {
 		    continue;
 		  }
-		if (h->sparse_max_dim == 0)
+		if (h->sparse_max_dim.load (std::memory_order_relaxed) == 0)
 		  {
-		    h->sparse_max_dim = sv.max_dim;
+		    h->sparse_max_dim.store (sv.max_dim, std::memory_order_relaxed);
 		  }
 		std::lock_guard<std::mutex> lk (tx_mu_);
 		tx_deltas_[tran_index].sparse_ops.push_back ({ h->index_id, row_oid.pack_u64 (), false, std::move (sv) });
@@ -2541,6 +2728,10 @@ namespace cubvector
 	  {
 	    return NO_ERROR;
 	  }
+	if (thread_p != nullptr && LOG_CHECK_LOG_APPLIER (thread_p))
+	  {
+	    return NO_ERROR;
+	  }
 
 	std::vector<std::shared_ptr<VectorIndexHandle>> handles;
 	{
@@ -2582,7 +2773,7 @@ namespace cubvector
 		  }
 	      }
 
-	    const bool old_match = (!h->is_partial || h->filter_expr == nullptr)
+	    const bool old_match = (old_recdes == nullptr || !h->is_partial || h->filter_expr == nullptr)
 				   ? true
 				   : h->filter_expr->eval_on_recdes (thread_p, class_oid, inst_oid, old_recdes);
 	    const bool new_match = (!h->is_partial || h->filter_expr == nullptr)
@@ -2618,8 +2809,12 @@ namespace cubvector
 	      }
 
 	    std::vector<float> old_vec, new_vec;
-	    bool had_old = old_match && extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
+	    /* In SA_MODE non-MVCC classes with no B-tree index, old_recdes can be nullptr;
+	     * conservatively delete any existing graph entry by row_oid before re-inserting. */
+	    const bool had_old_vec = (old_recdes != nullptr) && old_match
+				     && extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
 								    old_recdes, old_vec);
+	    const bool had_old = (old_recdes == nullptr) ? true : had_old_vec;
 	    bool has_new = new_match && extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
 								    new_recdes, new_vec);
 
@@ -2627,7 +2822,7 @@ namespace cubvector
 	      {
 		continue;
 	      }
-	    if (old_match && new_match && had_old && has_new && old_vec == new_vec)
+	    if (old_recdes != nullptr && old_match && new_match && had_old_vec && has_new && old_vec == new_vec)
 	      {
 		continue; /* Exact no-op vector update (T -> T with unchanged vector) */
 	      }
@@ -2702,6 +2897,10 @@ namespace cubvector
 	  }
 
 	if (check_and_invalidate_aux_table (class_oid))
+	  {
+	    return NO_ERROR;
+	  }
+	if (thread_p != nullptr && LOG_CHECK_LOG_APPLIER (thread_p))
 	  {
 	    return NO_ERROR;
 	  }

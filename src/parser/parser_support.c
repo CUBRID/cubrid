@@ -16340,6 +16340,12 @@ vec_jbuf_append_json_str (VEC_JBUF * jb, const char *s, size_t n)
 	  char ch = (char) c;
 	  vec_jbuf_append_raw (jb, &ch, 1);
 	}
+      else
+	{
+	  char ubuf[8];
+	  snprintf (ubuf, sizeof (ubuf), "\\u%04x", (unsigned int) c);
+	  vec_jbuf_append_raw (jb, ubuf, 6);
+	}
     }
   vec_jbuf_append_raw (jb, "\"", 1);
 }
@@ -16428,7 +16434,13 @@ vec_emit_dbval_literal (const DB_VALUE * val, bool neg, VEC_JBUF * jb, bool wrap
 	  {
 	    long long v = (long long) db_get_bigint (val);
 	    if (neg)
-	      v = -v;
+	      {
+		if (v == LLONG_MIN)
+		  {
+		    return false;
+		  }
+		v = -v;
+	      }
 	    snprintf (num_buf, sizeof (num_buf), "\"t\":\"i\",\"v\":%lld", v);
 	    vec_jbuf_append_str (jb, num_buf);
 	    break;
@@ -16566,6 +16578,10 @@ vec_emit_literal_fields (PARSER_CONTEXT * parser, const PT_NODE * n, bool strict
 	long long v = (long long) n->info.value.data_value.bigint;
 	if (neg)
 	  {
+	    if (v == LLONG_MIN)
+	      {
+		return false;
+	      }
 	    v = -v;
 	  }
 	snprintf (num_buf, sizeof (num_buf), "\"t\":\"i\",\"v\":%lld", v);
@@ -16622,9 +16638,17 @@ vec_emit_literal_fields (PARSER_CONTEXT * parser, const PT_NODE * n, bool strict
 	  {
 	    return false;
 	  }
+	const char *s = (const char *) n->info.value.data_value.str->bytes;
+	size_t sz = (size_t) n->info.value.data_value.str->length;
+	if (n->type_enum == PT_TYPE_CHAR)
+	  {
+	    while (sz > 0 && s[sz - 1] == ' ')
+	      {
+		--sz;
+	      }
+	  }
 	vec_jbuf_append_str (jb, "\"t\":\"s\",\"v\":");
-	vec_jbuf_append_json_str (jb, (const char *) n->info.value.data_value.str->bytes,
-				  (size_t) n->info.value.data_value.str->length);
+	vec_jbuf_append_json_str (jb, s, sz);
 	break;
       }
     default:

@@ -683,8 +683,10 @@ if(UNIX)
   set_source_files_properties(${COMPAT_DIR}/db_json_allocator.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
   set_source_files_properties(${COMPAT_DIR}/db_json_path.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
   set_source_files_properties(${COMPAT_DIR}/db_json_types_internal.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${BASE_DIR}/vector_simd_avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
-  set_source_files_properties(${BASE_DIR}/vector_simd_avx512.cpp PROPERTIES COMPILE_FLAGS "-mavx512f -mavx512vl")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)$")
+    set_source_files_properties(${BASE_DIR}/vector_simd_avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+    set_source_files_properties(${BASE_DIR}/vector_simd_avx512.cpp PROPERTIES COMPILE_FLAGS "-mavx512f -mavx512vl")
+  endif()
 endif(UNIX)
 
 SET_SOURCE_FILES_PROPERTIES(

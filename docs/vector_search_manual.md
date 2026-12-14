@@ -162,15 +162,15 @@ SELECT VEC_INDEX_STATS('idx_docs_emb');
 ```sql
 CREATE VECTOR INDEX <index_name>
     ON <table_name> (<vector_column>)
-    [WITH (<option_name> = <value> [, ...])]
-    [WHERE <partial_predicate>];
+    [WHERE <partial_predicate>]
+    [WITH (<option_name> = <value> [, ...])];
 ```
 
 #### `WITH (...)` 옵션 전체 명세
 | 옵션명 (별칭) | 허용 값 | 기본값 | 설명 |
 |---|---|---|---|
 | `TYPE` | `'HNSW'`, `'SPARSE_INV'` | `'HNSW'` | 밀집 HNSW 또는 희소 역색인(`SPARSEVEC` 전용, Phase 4 WP-13) |
-| `METRIC` (`DISTANCE`) | `'COSINE'`, `'L2'` (`'EUCLIDEAN'`), `'IP'` (`'INNER_PRODUCT'`, `'NEG_IP'`), `'L1'` (`'MANHATTAN'`) | `'COSINE'` | 거리 메트릭. 검색 시 대응하는 `VEC_*_DISTANCE` 함수와 일치해야 `S_VECTOR_SCAN` 적용 |
+| `METRIC` (`DISTANCE`) | `'COSINE'`, `'L2'` (`'EUCLIDEAN'`), `'IP'` (`'INNER_PRODUCT'`, `'NEG_IP'`), `'L1'` (`'MANHATTAN'`), `'HAMMING'`, `'JACCARD'` | `'COSINE'` | 거리 메트릭. 검색 시 대응하는 `VEC_*_DISTANCE` 함수와 일치해야 `S_VECTOR_SCAN` 적용 (잘못된 옵션 키/값 입력 시 에러 `-1431`) |
 | `M` | `4` ~ `64` | `16` | HNSW 노드당 최대 양방향 연결 수 |
 | `EF_CONSTRUCTION` | `16` ~ `1024` | `64` | 인덱스 빌드 시 후보 탐색 폭 |
 | `QUANTIZATION` | `'FP32'` (`'NONE'`), `'FP16'` (`'HALF'`), `'INT8'` (`'SQ8'`), `'PQ8'` (`'PQ'`), **`'BQ1'`** (`'BINARY'`) | `'INT8'` | 그래프 노드 벡터 양자화 (`BQ1`: 1비트 32x 압축 + 비대칭 FP32 LUT) |
@@ -182,7 +182,7 @@ CREATE VECTOR INDEX <index_name>
 -- 1. 기본 권장 설정 (COSINE + INT8 + PARALLEL=4)
 CREATE VECTOR INDEX idx_docs_emb ON documents (embedding) WITH (PARALLEL=4);
 
--- 2. 초고압축 1비트 이진 양자화 (BQ1: 1536D 32x 압축, 192 B/vec)
+-- 2. 초고압축 1비트 이진 양자화 (BQ1: 1536D 32x 압축, 196 B payload / 200 B total)
 CREATE VECTOR INDEX idx_docs_bq1 ON documents (embedding)
 WITH (TYPE='HNSW', DISTANCE='COSINE', QUANTIZATION='BQ1', M=16, EF_CONSTRUCTION=64);
 
@@ -190,10 +190,10 @@ WITH (TYPE='HNSW', DISTANCE='COSINE', QUANTIZATION='BQ1', M=16, EF_CONSTRUCTION=
 CREATE VECTOR INDEX idx_docs_sparse ON hybrid_docs (sparse_emb)
 WITH (TYPE='SPARSE_INV', DISTANCE='INNER_PRODUCT');
 
--- 4. 부분 벡터 인덱스 (멀티테넌트 / 소프트 삭제 테이블: WHERE 조건 만족 행만 색인)
+-- 4. 부분 벡터 인덱스 (멀티테넌트 / 소프트 삭제 테이블: WHERE 조건을 WITH 앞에 지정)
 CREATE VECTOR INDEX idx_docs_active ON documents (embedding)
-WITH (TYPE='HNSW', DISTANCE='COSINE', QUANTIZATION='INT8')
-WHERE deleted = 0 AND status = 'ACTIVE';
+WHERE deleted = 0 AND status = 'ACTIVE'
+WITH (TYPE='HNSW', DISTANCE='COSINE', QUANTIZATION='INT8');
 
 -- 5. 파티션 테이블 로컬 벡터 인덱스 (RANGE / LIST / HASH 자동 지원)
 CREATE VECTOR INDEX idx_part_emb ON partitioned_docs (embedding)
@@ -256,8 +256,8 @@ ALTER VECTOR INDEX idx_part_emb ON partitioned_docs PARTITION (p2026) REBUILD CO
 | **`INT8`** (기본) | 136 B / 1,544 B | 3.8x / **4.0x** | 0.52 s | **1.0000** | 0.156 ms | 6,415 |
 | **`PQ8`** (ADC) | 32 B / 96 B | **16.0x** / **64.0x** | 1.52 s | **0.9740** | 0.188 ms | 5,354 |
 
-- **PQ8 서브스페이스 자동 결정 규칙**: `dim >= 1024`일 때 서브벡터 크기 16 (`1536D -> 96 subspaces`, 64x 압축), `256 <= dim < 1024`일 때 8 (`768D -> 96 subspaces`, 32x 압축), `dim < 256`일 때 4 (`128D -> 32 subspaces`, 16x 압축). 코드북은 FP16 직렬화되어 `__cub_vec_*_meta`에 영구 저장되며 재시작 후 자동 복원됩니다.
-- **2단계 원문 FP32 정밀 재정렬(Reranking)**: `FP16`, `INT8`, `PQ8` 모두 그래프 탐색은 압축 벡터로 고속 수행하고, 최종 후보군(oversampling 적용)은 부모 힙의 원문 `FP32` 벡터로 정확 거리를 재계산하여 최종 Top-K를 반환합니다.
+- **PQ8 서브스페이스 자동 결정 규칙**: `dim >= 1024`일 때 서브벡터 크기 16 (`1536D -> 96 subspaces`, 64x 압축), `256 <= dim < 1024`일 때 8 (`768D -> 96 subspaces`, 32x 압축), `32 <= dim < 256`일 때 4 (`128D -> 32 subspaces`, 16x 압축), `5 <= dim < 32`일 때 2, `dim <= 4`일 때 1. 코드북은 `__cub_vec_*_meta`에 영구 저장되며 재시작 후 자동 복원됩니다.
+- **2단계 원문 FP32 정밀 재정렬(Reranking)**: `INT8`, `PQ8`, `BQ1`은 그래프 탐색을 압축 벡터로 고속 수행한 뒤 최종 후보군(oversampling 적용)을 부모 힙의 원문 `FP32` 벡터로 정확 거리를 재계산하여 최종 Top-K를 반환합니다. (`FP32`/`FP16`은 힙 OOS 재조회 생략으로 저지연 최적화.)
 
 #### 워크로드별 추천 조합
 | 시나리오 | 추천 설정 | 이유 |
@@ -281,7 +281,7 @@ ALTER VECTOR INDEX idx_part_emb ON partitioned_docs PARTITION (p2026) REBUILD CO
 > **`S_VECTOR_SCAN`이 활성화되는 SQL 패턴**
 > - `ORDER BY VEC_COSINE_DISTANCE(col, ?) ASC LIMIT K` (또는 별칭 `AS d ... ORDER BY d ASC LIMIT K`)
 > - `ORDER BY` 방향은 반드시 **`ASC`**여야 하며, **`LIMIT K`** 절이 포함되어야 합니다.
-> - 사용한 거리 함수(`VEC_COSINE_DISTANCE`, `VEC_L2_DISTANCE`, `VEC_NEG_INNER_PRODUCT`)가 인덱스의 `METRIC` (`COSINE`, `L2`, `IP`)과 일치해야 합니다.
+> - 사용한 거리 함수(`VEC_COSINE_DISTANCE`, `VEC_L2_DISTANCE`, `VEC_NEG_INNER_PRODUCT`, `VEC_L1_DISTANCE`, `VEC_HAMMING_DISTANCE`, `VEC_JACCARD_DISTANCE`)가 인덱스의 `METRIC` (`COSINE`, `L2`, `IP`, `L1`, `HAMMING`, `JACCARD`)과 일치해야 합니다.
 
 ### 6.2 `SHOW TRACE`로 실행 계획 검증하기
 ```sql
@@ -303,7 +303,7 @@ SET TRACE OFF;
 
 ## 7. 시스템 파라미터 레퍼런스
 
-`cubrid.conf` 또는 세션/동적 SQL(`SET SYSTEM PARAMETERS '...'`)로 제어할 수 있는 6종의 파라미터입니다.
+`cubrid.conf` 또는 세션/동적 SQL(`SET SYSTEM PARAMETERS '...'`)로 제어할 수 있는 9종의 파라미터입니다.
 
 | 파라미터명 | 기본값 | 최소 ~ 최대 | 동적 변경 | 설명 및 튜닝 가이드 |
 |---|---:|---:|:---:|---|
@@ -338,7 +338,8 @@ SELECT VEC_INDEX_STATS();
 ```json
 {
   "registered_indexes": 3,
-  "simd_isa": "AVX2_FMA",
+  "simd_isa": "AVX2_FMA_F16C",
+  "f16c_enabled": true,
   "cache_used_bytes": 18432000,
   "cache_max_bytes": 268435456,
   "cache_hits": 148200,
@@ -347,7 +348,7 @@ SELECT VEC_INDEX_STATS();
   "cache_hit_ratio": 0.9917
 }
 ```
-- `simd_isa`: 활성 SIMD 명령어셋 (`AVX512F`, `AVX2_FMA`, `SCALAR`).
+- `simd_isa`: 활성 SIMD 명령어셋 (`AVX512`, `AVX2_FMA_F16C`, `AVX2_FMA`, `SCALAR`).
 - `cache_hit_ratio`: `0.90` 미만으로 떨어지고 `cache_evictions`가 지속 증가하면 `cubrid.conf`의 `vector_cache_size` 증설 또는 `QUANTIZATION='PQ8'` + `STORAGE='DIRECT_PAGE'` 전환을 권장합니다.
 
 ### 8.2 인덱스별 상세 진단 및 JSON 필드 명세
@@ -358,7 +359,7 @@ SELECT VEC_INDEX_STATS('idx_docs_v2_pq8');
 |---|---|
 | `found` | 인덱스 존재 여부 (`true` / `false`) |
 | `index_id`, `index_name`, `index_type` | 내부 64비트 인덱스 ID, 이름, 유형 (`"HNSW"` / `"SPARSE_INV"`) |
-| `dim`, `metric`, `quantization` | 차원, 거리 메트릭(`L2`/`COSINE`/`IP`/`L1`), 양자화(`FP32`/`FP16`/`INT8`/`PQ8`/`BQ1`/`SPARSE_FP32`) |
+| `dim`, `metric`, `quantization` | 차원, 거리 메트릭(`L2`/`COSINE`/`INNER_PRODUCT`/`L1`/`HAMMING`/`JACCARD`), 양자화(`FP32`/`FP16`/`INT8`/`PQ8`/`BQ1`/`SPARSE_FP32`) |
 | `storage_version`, `storage_backend` | `1`/`"AUX_TABLE"` 또는 `2`/`"DIRECT_PAGE"` |
 | `m`, `ef_construction` | HNSW 빌드 파라미터 |
 | `is_partial`, `filter_sql` | 부분 벡터 인덱스 여부 및 정규화된 `WHERE` 조건식 (Phase 4 WP-14) |

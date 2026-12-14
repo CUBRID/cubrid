@@ -97,16 +97,18 @@ namespace cubvector
 	for (auto it = snapshot_map_.begin ();
 	     it != snapshot_map_.end () && current_bytes_.load (std::memory_order_relaxed) > max_bytes; )
 	  {
-	    current_bytes_.fetch_sub (it->second->total_bytes, std::memory_order_relaxed);
+	    if (it->second != nullptr)
+	      {
+		current_bytes_.fetch_sub (it->second->total_bytes, std::memory_order_relaxed);
+	      }
 	    it = snapshot_map_.erase (it);
 	  }
 	snapshot_count_.store (snapshot_map_.size (), std::memory_order_release);
       }
-    const size_t shard_budget = max_bytes / NUM_SHARDS;
     for (size_t i = 0; i < NUM_SHARDS; ++i)
       {
 	std::unique_lock<std::shared_mutex> lk (shards_[i].mtx);
-	evict_if_needed_locked (i, shard_budget);
+	evict_if_needed_locked (i);
       }
   }
 
@@ -225,26 +227,54 @@ namespace cubvector
 
   bool VectorGraphCache::put_snapshot (uint64_t index_id, std::shared_ptr<FlatGraphSnapshot> snap) noexcept
   {
-    const size_t limit = max_bytes_.load (std::memory_order_relaxed);
-    if (limit == 0 || snap == nullptr || snap->total_bytes == 0 || snap->total_bytes > limit)
+    if (snap == nullptr || snap->total_bytes == 0)
       {
 	return false;
       }
     try
       {
 	std::unique_lock<std::shared_mutex> lk (meta_mtx_);
-	auto existing = snapshot_map_.find (index_id);
-	if (existing != snapshot_map_.end () && existing->second != nullptr)
+	const size_t limit = max_bytes_.load (std::memory_order_acquire);
+	if (limit == 0 || snap->total_bytes > limit)
 	  {
-	    current_bytes_.fetch_sub (existing->second->total_bytes, std::memory_order_relaxed);
+	    return false;
+	  }
+
+	/* Compute whether evicting existing/other snapshots can actually free enough budget
+	 * BEFORE mutating snapshot_map_, so a failed install never destroys other valid snapshots. */
+	size_t reclaimable = 0;
+	for (const auto &kv : snapshot_map_)
+	  {
+	    if (kv.second != nullptr)
+	      {
+		reclaimable += kv.second->total_bytes;
+	      }
+	  }
+	const size_t cur_used = current_bytes_.load (std::memory_order_relaxed);
+	const size_t non_snap_bytes = (cur_used > reclaimable) ? (cur_used - reclaimable) : 0u;
+	if (non_snap_bytes + snap->total_bytes > limit)
+	  {
+	    return false;
+	  }
+
+	auto existing = snapshot_map_.find (index_id);
+	if (existing != snapshot_map_.end ())
+	  {
+	    if (existing->second != nullptr)
+	      {
+		current_bytes_.fetch_sub (existing->second->total_bytes, std::memory_order_relaxed);
+	      }
 	    snapshot_map_.erase (existing);
 	  }
-	/* Evict other index snapshots if needed to keep total memory within max_bytes_. */
+	/* Evict other index snapshots only as needed to keep total memory within max_bytes_. */
 	for (auto it = snapshot_map_.begin ();
 	     it != snapshot_map_.end ()
 	     && current_bytes_.load (std::memory_order_relaxed) + snap->total_bytes > limit; )
 	  {
-	    current_bytes_.fetch_sub (it->second->total_bytes, std::memory_order_relaxed);
+	    if (it->second != nullptr)
+	      {
+		current_bytes_.fetch_sub (it->second->total_bytes, std::memory_order_relaxed);
+	      }
 	    it = snapshot_map_.erase (it);
 	  }
 	if (current_bytes_.load (std::memory_order_relaxed) + snap->total_bytes > limit)
@@ -253,7 +283,15 @@ namespace cubvector
 	    return false;
 	  }
 	const size_t added = snap->total_bytes;
-	snapshot_map_[index_id] = std::move (snap);
+	try
+	  {
+	    snapshot_map_[index_id] = std::move (snap);
+	  }
+	catch (...)
+	  {
+	    snapshot_count_.store (snapshot_map_.size (), std::memory_order_release);
+	    return false;
+	  }
 	current_bytes_.fetch_add (added, std::memory_order_relaxed);
 	snapshot_count_.store (snapshot_map_.size (), std::memory_order_release);
 	return true;
@@ -268,103 +306,132 @@ namespace cubvector
   {
     if (count > 0)
       {
-	shard_stats_[static_cast<size_t> (index_id) & (NUM_SHARDS - 1)].hits.fetch_add (
-	  count, std::memory_order_relaxed);
+	static std::atomic<size_t> tls_slot_gen {0};
+	thread_local size_t tls_slot = tls_slot_gen.fetch_add (1, std::memory_order_relaxed);
+	const size_t sidx = (tls_slot ^ static_cast<size_t> (index_id)) & (NUM_SHARDS - 1);
+	shard_stats_[sidx].hits.fetch_add (count, std::memory_order_relaxed);
       }
   }
 
-  void VectorGraphCache::put_node (uint64_t index_id, const hnsw_node_record &node) noexcept
+  void VectorGraphCache::put_node (uint64_t index_id, const hnsw_node_record &node, bool mark_snapshot_dirty) noexcept
   {
-    mark_snapshot_dirty_if_present (index_id, node.level, node.node_id);
-
-    const size_t limit = max_bytes_.load (std::memory_order_relaxed);
-    if (limit == 0)
+    const size_t limit = max_bytes_.load (std::memory_order_acquire);
+    if (limit > 0)
       {
-	return;
+	try
+	  {
+	    cached_node_ptr ptr = std::make_shared<hnsw_node_record> (node);
+	    const size_t entry_bytes = ptr->approx_memory_bytes () + sizeof (shard_entry);
+	    cache_node_key key { index_id, node.level, node.node_id };
+	    const size_t sidx = shard_index (key);
+	    cache_shard &shard = shards_[sidx];
+
+	    std::unique_lock<std::shared_mutex> lk (shard.mtx);
+	    if (max_bytes_.load (std::memory_order_acquire) == 0)
+	      {
+		/* Cache disabled concurrently */
+	      }
+	    else
+	      {
+		auto it = shard.map.find (key);
+		if (it != shard.map.end ())
+		  {
+		    current_bytes_.fetch_sub (it->second.bytes, std::memory_order_relaxed);
+		    it->second.node = std::move (ptr);
+		    it->second.bytes = entry_bytes;
+		    if (!it->second.pinned)
+		      {
+			shard.lru_level0.splice (shard.lru_level0.begin (), shard.lru_level0, it->second.lru_it);
+		      }
+		    current_bytes_.fetch_add (entry_bytes, std::memory_order_relaxed);
+		  }
+		else
+		  {
+		    shard_entry ent;
+		    ent.node = std::move (ptr);
+		    ent.bytes = entry_bytes;
+		    ent.pinned = (node.level >= 1);
+		    auto em = shard.map.emplace (key, std::move (ent));
+		    if (em.second)
+		      {
+			if (!em.first->second.pinned)
+			  {
+			    try
+			      {
+				shard.lru_level0.push_front (key);
+				em.first->second.lru_it = shard.lru_level0.begin ();
+			      }
+			    catch (...)
+			      {
+				shard.map.erase (em.first);
+				throw;
+			      }
+			  }
+			current_bytes_.fetch_add (entry_bytes, std::memory_order_relaxed);
+		      }
+		  }
+
+		evict_if_needed_locked (sidx);
+	      }
+	  }
+	catch (...)
+	  {
+	    /* Best-effort cache insertion */
+	  }
       }
 
-    try
+    /* Mark snapshot dirty ONLY for committed DML updates, and AFTER shard.map is updated
+     * so concurrent readers seeing dirty_l0_bits immediately observe the fresh shard entry. */
+    if (mark_snapshot_dirty)
       {
-	cached_node_ptr ptr = std::make_shared<hnsw_node_record> (node);
-	const size_t entry_bytes = node.approx_memory_bytes () + sizeof (shard_entry);
-	cache_node_key key { index_id, node.level, node.node_id };
-	const size_t sidx = shard_index (key);
-	cache_shard &shard = shards_[sidx];
-
-	std::unique_lock<std::shared_mutex> lk (shard.mtx);
-	auto it = shard.map.find (key);
-	if (it != shard.map.end ())
-	  {
-	    current_bytes_.fetch_sub (it->second.bytes, std::memory_order_relaxed);
-	    it->second.node = std::move (ptr);
-	    it->second.bytes = entry_bytes;
-	    if (!it->second.pinned)
-	      {
-		shard.lru_level0.splice (shard.lru_level0.begin (), shard.lru_level0, it->second.lru_it);
-	      }
-	    current_bytes_.fetch_add (entry_bytes, std::memory_order_relaxed);
-	  }
-	else
-	  {
-	    shard_entry ent;
-	    ent.node = std::move (ptr);
-	    ent.bytes = entry_bytes;
-	    ent.pinned = (node.level >= 1);
-	    if (!ent.pinned)
-	      {
-		shard.lru_level0.push_front (key);
-		ent.lru_it = shard.lru_level0.begin ();
-	      }
-	    shard.map.emplace (key, std::move (ent));
-	    current_bytes_.fetch_add (entry_bytes, std::memory_order_relaxed);
-	  }
-
-	const size_t shard_budget = (limit >= NUM_SHARDS) ? (limit / NUM_SHARDS) : limit;
-	evict_if_needed_locked (sidx, shard_budget);
-      }
-    catch (...)
-      {
-	/* Best-effort cache insertion */
+	mark_snapshot_dirty_if_present (index_id, node.level, node.node_id);
       }
   }
 
   void VectorGraphCache::evict_node (uint64_t index_id, int16_t level, node_id_t node_id) noexcept
   {
-    mark_snapshot_dirty_if_present (index_id, level, node_id);
-
     cache_node_key key { index_id, level, node_id };
     cache_shard &shard = shards_[shard_index (key)];
 
-    std::unique_lock<std::shared_mutex> lk (shard.mtx);
-    auto it = shard.map.find (key);
-    if (it != shard.map.end ())
-      {
-	if (!it->second.pinned)
-	  {
-	    shard.lru_level0.erase (it->second.lru_it);
-	  }
-	current_bytes_.fetch_sub (it->second.bytes, std::memory_order_relaxed);
-	shard.map.erase (it);
-      }
+    {
+      std::unique_lock<std::shared_mutex> lk (shard.mtx);
+      auto it = shard.map.find (key);
+      if (it != shard.map.end ())
+	{
+	  if (!it->second.pinned)
+	    {
+	      shard.lru_level0.erase (it->second.lru_it);
+	    }
+	  current_bytes_.fetch_sub (it->second.bytes, std::memory_order_relaxed);
+	  shard.map.erase (it);
+	}
+    }
+
+    /* Mark snapshot dirty AFTER erasing shard.map so readers fall back to store, never stale shard. */
+    mark_snapshot_dirty_if_present (index_id, level, node_id);
   }
 
   void VectorGraphCache::invalidate_index (uint64_t index_id) noexcept
   {
-    {
-      std::unique_lock<std::shared_mutex> lk (meta_mtx_);
-      meta_map_.erase (index_id);
-      epoch_map_[index_id] += 1;
-      auto sit = snapshot_map_.find (index_id);
-      if (sit != snapshot_map_.end ())
-	{
-	  if (sit->second != nullptr)
-	    {
-	      current_bytes_.fetch_sub (sit->second->total_bytes, std::memory_order_relaxed);
-	    }
-	  snapshot_map_.erase (sit);
-	  snapshot_count_.store (snapshot_map_.size (), std::memory_order_release);
-	}
-    }
+    try
+      {
+	std::unique_lock<std::shared_mutex> lk (meta_mtx_);
+	meta_map_.erase (index_id);
+	epoch_map_[index_id] += 1;
+	auto sit = snapshot_map_.find (index_id);
+	if (sit != snapshot_map_.end ())
+	  {
+	    if (sit->second != nullptr)
+	      {
+		current_bytes_.fetch_sub (sit->second->total_bytes, std::memory_order_relaxed);
+	      }
+	    snapshot_map_.erase (sit);
+	    snapshot_count_.store (snapshot_map_.size (), std::memory_order_release);
+	  }
+      }
+    catch (...)
+      {
+      }
 
     for (size_t i = 0; i < NUM_SHARDS; ++i)
       {
@@ -401,8 +468,20 @@ namespace cubvector
     {
       std::unique_lock<std::shared_mutex> lk (meta_mtx_);
       meta_map_.clear ();
+      size_t snap_bytes = 0;
+      for (const auto &kv : snapshot_map_)
+	{
+	  if (kv.second != nullptr)
+	    {
+	      snap_bytes += kv.second->total_bytes;
+	    }
+	}
       snapshot_map_.clear ();
       snapshot_count_.store (0, std::memory_order_release);
+      if (snap_bytes > 0)
+	{
+	  current_bytes_.fetch_sub (snap_bytes, std::memory_order_relaxed);
+	}
       for (auto &kv : epoch_map_)
 	{
 	  kv.second += 1;
@@ -411,13 +490,21 @@ namespace cubvector
     for (size_t i = 0; i < NUM_SHARDS; ++i)
       {
 	std::unique_lock<std::shared_mutex> lk (shards_[i].mtx);
+	size_t shard_bytes = 0;
+	for (const auto &kv : shards_[i].map)
+	  {
+	    shard_bytes += kv.second.bytes;
+	  }
 	shards_[i].map.clear ();
 	shards_[i].lru_level0.clear ();
+	if (shard_bytes > 0)
+	  {
+	    current_bytes_.fetch_sub (shard_bytes, std::memory_order_relaxed);
+	  }
       }
-    current_bytes_.store (0, std::memory_order_relaxed);
   }
 
-  void VectorGraphCache::evict_if_needed_locked (size_t sidx, size_t shard_budget) noexcept
+  void VectorGraphCache::evict_if_needed_locked (size_t sidx) noexcept
   {
     cache_shard &shard = shards_[sidx];
     /* Evict Level 0 nodes first when global budget is exceeded; keep Level >= 1 pinned. */
@@ -434,7 +521,6 @@ namespace cubvector
 	    shard_stats_[sidx].evictions.fetch_add (1, std::memory_order_relaxed);
 	  }
       }
-    (void) shard_budget;
   }
 
   VectorGraphCache::stats_snapshot VectorGraphCache::get_stats () const noexcept
@@ -502,8 +588,9 @@ namespace cubvector
 	  {
 	    u.had_prev = false;
 	  }
-	undo_log_.push_back (std::move (u));
+	undo_log_.reserve (undo_log_.size () + 1u);
 	meta_overlay_[meta.index_id] = meta;
+	undo_log_.push_back (std::move (u));
       }
     catch (...)
       {
@@ -515,6 +602,7 @@ namespace cubvector
     try
       {
 	cache_node_key key { index_id, node.level, node.node_id };
+	cached_node_ptr ptr = std::make_shared<hnsw_node_record> (node);
 	undo_entry u;
 	u.kind = op_kind::NODE_PUT;
 	u.index_id = index_id;
@@ -530,8 +618,9 @@ namespace cubvector
 	  {
 	    u.had_prev = false;
 	  }
+	undo_log_.reserve (undo_log_.size () + 1u);
+	node_overlay_[key] = std::move (ptr);
 	undo_log_.push_back (std::move (u));
-	node_overlay_[key] = std::make_shared<hnsw_node_record> (node);
       }
     catch (...)
       {
@@ -540,28 +629,33 @@ namespace cubvector
 
   void TxVectorDelta::record_delete (uint64_t index_id, node_id_t node_id, int16_t max_level) noexcept
   {
-    for (int16_t lv = 0; lv <= max_level; ++lv)
+    try
       {
-	try
+	/* Track deleted node IDs separately instead of inserting hollow empty records into
+	 * node_overlay_. That preserves real vec_bytes & neighbors for same-tx routing and
+	 * prevents same-tx UPDATE reverse-edge writes from overwriting committed nodes on disk. */
+	cache_node_key key { index_id, 0, node_id };
+	undo_entry u;
+	u.kind = op_kind::NODE_DEL;
+	u.index_id = index_id;
+	u.level = max_level;
+	u.node_id = node_id;
+	auto it = deleted_nodes_.find (key);
+	if (it != deleted_nodes_.end ())
 	  {
-	    cache_node_key key { index_id, lv, node_id };
-	    hnsw_node_record tombstone;
-	    auto it = node_overlay_.find (key);
-	    if (it != node_overlay_.end () && it->second != nullptr)
-	      {
-		tombstone = *it->second;
-	      }
-	    else
-	      {
-		tombstone.node_id = node_id;
-		tombstone.level = lv;
-	      }
-	    tombstone.is_deleted = true;
-	    record_node (index_id, tombstone);
+	    u.had_prev = true;
+	    u.prev_del_max_level = it->second;
 	  }
-	catch (...)
+	else
 	  {
+	    u.had_prev = false;
 	  }
+	undo_log_.reserve (undo_log_.size () + 1u);
+	deleted_nodes_[key] = max_level;
+	undo_log_.push_back (std::move (u));
+      }
+    catch (...)
+      {
       }
   }
 
@@ -589,6 +683,11 @@ namespace cubvector
 
   bool TxVectorDelta::is_deleted (uint64_t index_id, node_id_t node_id) const noexcept
   {
+    cache_node_key key { index_id, 0, node_id };
+    if (deleted_nodes_.find (key) != deleted_nodes_.end ())
+      {
+	return true;
+      }
     cached_node_ptr n = lookup_node (index_id, 0, node_id);
     return n != nullptr && n->is_deleted;
   }
@@ -600,33 +699,51 @@ namespace cubvector
 
   void TxVectorDelta::rollback_to_savepoint (size_t sp_mark) noexcept
   {
-    while (undo_log_.size () > sp_mark)
+    try
       {
-	const undo_entry &u = undo_log_.back ();
-	if (u.kind == op_kind::META_SET)
+	while (undo_log_.size () > sp_mark)
 	  {
-	    if (u.had_prev)
+	    const undo_entry &u = undo_log_.back ();
+	    if (u.kind == op_kind::META_SET)
 	      {
-		meta_overlay_[u.index_id] = u.prev_meta;
+		if (u.had_prev)
+		  {
+		    meta_overlay_[u.index_id] = u.prev_meta;
+		  }
+		else
+		  {
+		    meta_overlay_.erase (u.index_id);
+		  }
+	      }
+	    else if (u.kind == op_kind::NODE_DEL)
+	      {
+		cache_node_key key { u.index_id, 0, u.node_id };
+		if (u.had_prev)
+		  {
+		    deleted_nodes_[key] = u.prev_del_max_level;
+		  }
+		else
+		  {
+		    deleted_nodes_.erase (key);
+		  }
 	      }
 	    else
 	      {
-		meta_overlay_.erase (u.index_id);
+		cache_node_key key { u.index_id, u.level, u.node_id };
+		if (u.had_prev)
+		  {
+		    node_overlay_[key] = u.prev_node;
+		  }
+		else
+		  {
+		    node_overlay_.erase (key);
+		  }
 	      }
+	    undo_log_.pop_back ();
 	  }
-	else
-	  {
-	    cache_node_key key { u.index_id, u.level, u.node_id };
-	    if (u.had_prev)
-	      {
-		node_overlay_[key] = u.prev_node;
-	      }
-	    else
-	      {
-		node_overlay_.erase (key);
-	      }
-	  }
-	undo_log_.pop_back ();
+      }
+    catch (...)
+      {
       }
   }
 
@@ -638,16 +755,24 @@ namespace cubvector
 	  {
 	    if (kv.second != nullptr)
 	      {
-		if (kv.second->is_deleted && kv.second->vec_bytes.empty () && kv.second->neighbors.empty ())
+		cache_node_key del_key { kv.first.index_id, 0, kv.first.node_id };
+		if (kv.first.level == 0 && deleted_nodes_.find (del_key) != deleted_nodes_.end ())
 		  {
-		    /* Tombstone-only record: evict stale entry so next read reloads updated AuxTable row */
-		    cache->evict_node (kv.first.index_id, kv.first.level, kv.first.node_id);
+		    hnsw_node_record rec = *kv.second;
+		    rec.is_deleted = true;
+		    cache->put_node (kv.first.index_id, rec, true);
 		  }
 		else
 		  {
-		    cache->put_node (kv.first.index_id, *kv.second);
+		    cache->put_node (kv.first.index_id, *kv.second, true);
 		  }
 	      }
+	  }
+	for (const auto &dkv : deleted_nodes_)
+	  {
+	    /* Evict Level 0 entry and dirty only L0 bit in FlatGraphSnapshot (upper-level
+	     * routing links remain intact and valid for tombstone routing). */
+	    cache->evict_node (dkv.first.index_id, 0, dkv.first.node_id);
 	  }
 	for (const auto &kv : meta_overlay_)
 	  {
@@ -663,12 +788,40 @@ namespace cubvector
   {
     meta_overlay_.clear ();
     node_overlay_.clear ();
+    deleted_nodes_.clear ();
     undo_log_.clear ();
   }
 
   bool TxVectorDelta::empty () const noexcept
   {
-    return meta_overlay_.empty () && node_overlay_.empty ();
+    return meta_overlay_.empty () && node_overlay_.empty () && deleted_nodes_.empty ();
+  }
+
+  bool TxVectorDelta::has_changes_for (uint64_t index_id) const noexcept
+  {
+    if (empty ())
+      {
+	return false;
+      }
+    if (meta_overlay_.find (index_id) != meta_overlay_.end ())
+      {
+	return true;
+      }
+    for (const auto &kv : node_overlay_)
+      {
+	if (kv.first.index_id == index_id)
+	  {
+	    return true;
+	  }
+      }
+    for (const auto &kv : deleted_nodes_)
+      {
+	if (kv.first.index_id == index_id)
+	  {
+	    return true;
+	  }
+      }
+    return false;
   }
 
 } /* namespace cubvector */

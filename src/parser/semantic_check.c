@@ -17529,6 +17529,17 @@ pt_resolve_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * sort_spec, PT_NODE
 
   if (expr->node_type == PT_EXPR && expr->info.expr.op == PT_UNARY_MINUS)
     {
+      PT_ERRORm (parser, sort_spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SORT_SPEC_WANT_NUM);
+      return NULL;
+    }
+  else if (expr->node_type != PT_VALUE)
+    {
+      return expr;
+    }
+
+  /* we have a PT_VALUE sort expression; look it up in select list */
+  if (expr->type_enum == PT_TYPE_INTEGER)
+    {
       int index = expr->info.value.data_value.i;
       resolved = pt_get_node_from_list (select_list, index - 1);
 

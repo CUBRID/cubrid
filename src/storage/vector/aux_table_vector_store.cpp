@@ -261,6 +261,45 @@ namespace cubvector
       return err;
     }
 
+    int
+    read_committed_record_fresh_snapshot (cubthread::entry *thread_p, const OID &cls_oid, const HFID &hfid_in,
+					  const OID &inst_oid, std::vector<char> &buf, RECDES &out_recdes,
+					  bool &out_found) noexcept
+    {
+      out_found = false;
+      HFID hfid = hfid_in;
+      if (HFID_IS_NULL (&hfid))
+	{
+	  bool found_info = false;
+	  if (heap_get_class_info (thread_p, &cls_oid, &hfid, nullptr, &found_info) != NO_ERROR || !found_info)
+	    {
+	      return ER_FAILED;
+	    }
+	}
+      OID cls_mut = cls_oid;
+      MVCC_SNAPSHOT local_snap;
+      bool holds_vac = false;
+      MVCC_SNAPSHOT *snap = (thread_p != nullptr && !thread_is_px_worker (thread_p))
+			    ? logtb_get_catalog_read_snapshot (thread_p, &local_snap, &holds_vac)
+			    : logtb_get_mvcc_snapshot (thread_p);
+      HEAP_SCANCACHE scan_cache;
+      if (heap_scancache_start (thread_p, &scan_cache, &hfid, &cls_mut, true, snap) != NO_ERROR)
+	{
+	  if (holds_vac)
+	    {
+	      logtb_release_catalog_read_snapshot (thread_p, &local_snap);
+	    }
+	  return ER_FAILED;
+	}
+      int err = read_record_with_scancache (thread_p, cls_oid, inst_oid, scan_cache, buf, out_recdes, out_found);
+      heap_scancache_end (thread_p, &scan_cache);
+      if (holds_vac)
+	{
+	  logtb_release_catalog_read_snapshot (thread_p, &local_snap);
+	}
+      return err;
+    }
+
   } /* anonymous namespace */
 
   ScopedAuxWriteGuard::ScopedAuxWriteGuard () noexcept
@@ -545,17 +584,38 @@ namespace cubvector
 	OID cls_oid = handles_.meta_cls_oid;
 	BTID pk_btid = handles_.meta_pk_btid;
 	BTREE_SEARCH bres = xbtree_find_unique (thread_p, &pk_btid, S_SELECT, &key, &cls_oid, &inst_oid, false);
-	if (bres != BTREE_KEY_FOUND || OID_ISNULL (&inst_oid))
+	if (bres == BTREE_ERROR_OCCURRED)
 	  {
-	    return (bres == BTREE_ERROR_OCCURRED) ? ER_FAILED : ER_VECTOR_INVALID_DIMENSION;
+	    return ER_FAILED;
 	  }
 
 	std::vector<char> rec_buf;
 	RECDES recdes;
 	bool found = false;
-	if (read_visible_record (thread_p, cls_oid, inst_oid, rec_buf, recdes, found) != NO_ERROR || !found)
+	if (bres == BTREE_KEY_FOUND && !OID_ISNULL (&inst_oid))
 	  {
-	    return ER_FAILED;
+	    if (read_visible_record (thread_p, cls_oid, inst_oid, rec_buf, recdes, found) != NO_ERROR)
+	      {
+		return ER_FAILED;
+	      }
+	  }
+	if (!found)
+	  {
+	    /* If a concurrent REBUILD CONCURRENTLY committed a brand-new shadow meta table AFTER this
+	     * transaction acquired its statement MVCC snapshot, S_SELECT won't see the newly committed row.
+	     * Fall back to a fresh committed catalog-read snapshot without mutating the tx snapshot
+	     * (parent-table rows are still strictly filtered by the reader's original MVCC snapshot). */
+	    OID_SET_NULL (&inst_oid);
+	    bres = xbtree_find_unique_unlocked (thread_p, &pk_btid, S_UPDATE, &key, &cls_oid, &inst_oid, false);
+	    if (bres != BTREE_KEY_FOUND || OID_ISNULL (&inst_oid))
+	      {
+		return ER_FAILED;
+	      }
+	    if (read_committed_record_fresh_snapshot (thread_p, cls_oid, handles_.meta_hfid, inst_oid,
+						      rec_buf, recdes, found) != NO_ERROR || !found)
+	      {
+		return ER_FAILED;
+	      }
 	  }
 
 	ATTR_ID attr_ids[1] = { handles_.meta_blob_attr };
@@ -752,21 +812,40 @@ namespace cubvector
 	  {
 	    return ER_FAILED;
 	  }
-	if (bres != BTREE_KEY_FOUND || OID_ISNULL (&inst_oid))
-	  {
-	    return NO_ERROR;
-	  }
 
 	std::vector<char> rec_buf;
 	RECDES recdes;
 	bool rec_found = false;
-	if (read_visible_record (thread_p, cls_oid, inst_oid, rec_buf, recdes, rec_found) != NO_ERROR)
+	if (bres == BTREE_KEY_FOUND && !OID_ISNULL (&inst_oid))
 	  {
-	    return ER_FAILED;
+	    if (read_visible_record (thread_p, cls_oid, inst_oid, rec_buf, recdes, rec_found) != NO_ERROR)
+	      {
+		return ER_FAILED;
+	      }
 	  }
 	if (!rec_found)
 	  {
-	    return NO_ERROR;
+	    /* Fallback for shadow_graph rows committed by REBUILD CONCURRENTLY after this reader's
+	     * statement snapshot was taken: read committed version via fresh snapshot without locking. */
+	    OID_SET_NULL (&inst_oid);
+	    bres = xbtree_find_unique_unlocked (thread_p, &pk_btid, S_UPDATE, &key, &cls_oid, &inst_oid, false);
+	    if (bres == BTREE_ERROR_OCCURRED)
+	      {
+		return ER_FAILED;
+	      }
+	    if (bres != BTREE_KEY_FOUND || OID_ISNULL (&inst_oid))
+	      {
+		return NO_ERROR;
+	      }
+	    if (read_committed_record_fresh_snapshot (thread_p, cls_oid, handles_.graph_hfid, inst_oid,
+						      rec_buf, recdes, rec_found) != NO_ERROR)
+	      {
+		return ER_FAILED;
+	      }
+	    if (!rec_found)
+	      {
+		return NO_ERROR;
+	      }
 	  }
 
 	ATTR_ID attr_ids[1] = { handles_.graph_blob_attr };
@@ -1090,9 +1169,10 @@ namespace cubvector
 
 	    for (const auto &n : nodes)
 	      {
-		const int16_t max_lvl = (n.level == 0)
-					? (use_flat_lvl ? max_lvl_vec[static_cast<size_t> (n.node_id)]
-							: max_lvl_map[n.node_id])
+		const int16_t max_lvl = (n.level == 0 && n.node_id >= 0)
+					? ((use_flat_lvl && static_cast<size_t> (n.node_id) < max_lvl_vec.size ())
+					   ? max_lvl_vec[static_cast<size_t> (n.node_id)]
+					   : max_lvl_map[n.node_id])
 					: n.level;
 		const int64_t node_key = pack_node_key (n.level, n.node_id);
 		serialize_node (n, max_lvl, blob);
@@ -1151,9 +1231,10 @@ namespace cubvector
 	/* Fallback for non-empty graph tables: per-row upsert. */
 	for (const auto &n : nodes)
 	  {
-	    const int16_t max_lvl = (n.level == 0)
-				    ? (use_flat_lvl ? max_lvl_vec[static_cast<size_t> (n.node_id)]
-						    : max_lvl_map[n.node_id])
+	    const int16_t max_lvl = (n.level == 0 && n.node_id >= 0)
+				    ? ((use_flat_lvl && static_cast<size_t> (n.node_id) < max_lvl_vec.size ())
+				       ? max_lvl_vec[static_cast<size_t> (n.node_id)]
+				       : max_lvl_map[n.node_id])
 				    : n.level;
 	    OID slot_oid = OID_INITIALIZER;
 	    int err = upsert_graph_row_internal (thread_p, n, max_lvl, n.is_deleted,
@@ -1347,6 +1428,58 @@ namespace cubvector
       {
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
+  }
+
+  int
+  AuxTableVectorStore::acquire_read_lock (cubthread::entry *thread_p) noexcept
+  {
+    if (thread_p == nullptr)
+      {
+	return NO_ERROR;
+      }
+    if (!OID_ISNULL (&handles_.meta_cls_oid))
+      {
+	if (lock_object (thread_p, &handles_.meta_cls_oid, oid_Root_class_oid, SCH_S_LOCK, LK_UNCOND_LOCK)
+	    != LK_GRANTED)
+	  {
+	    return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+	  }
+      }
+    if (!OID_ISNULL (&handles_.graph_cls_oid))
+      {
+	if (lock_object (thread_p, &handles_.graph_cls_oid, oid_Root_class_oid, SCH_S_LOCK, LK_UNCOND_LOCK)
+	    != LK_GRANTED)
+	  {
+	    return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+	  }
+      }
+    return NO_ERROR;
+  }
+
+  int
+  AuxTableVectorStore::acquire_class_write_lock (cubthread::entry *thread_p) noexcept
+  {
+    if (thread_p == nullptr)
+      {
+	return NO_ERROR;
+      }
+    if (!OID_ISNULL (&handles_.meta_cls_oid))
+      {
+	if (lock_object (thread_p, &handles_.meta_cls_oid, oid_Root_class_oid, IX_LOCK, LK_UNCOND_LOCK)
+	    != LK_GRANTED)
+	  {
+	    return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+	  }
+      }
+    if (!OID_ISNULL (&handles_.graph_cls_oid))
+      {
+	if (lock_object (thread_p, &handles_.graph_cls_oid, oid_Root_class_oid, IX_LOCK, LK_UNCOND_LOCK)
+	    != LK_GRANTED)
+	  {
+	    return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+	  }
+      }
+    return NO_ERROR;
   }
 
   int

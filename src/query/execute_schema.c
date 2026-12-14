@@ -3781,12 +3781,20 @@ do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const ch
       return err;
     }
 
-  /* Persist catalog entry. */
-  snprintf (sql_buf, sizeof (sql_buf),
-	    "INSERT INTO _cub_vector_indexes VALUES (%lld, '%s', '%s', '%s', %d, %d, %d, %d, %d, %d, %d, %d, %d, '%s', '%s')",
-	    (long long) index_id, index_name, class_name, col_name,
-	    (int) cls_oid->volid, (int) cls_oid->pageid, (int) cls_oid->slotid,
-	    attr_id, dim, metric, m, ef_construction, packed_quant, meta_table, graph_table);
+  /* Persist catalog entry (escaping all identifiers safely). */
+  {
+    char esc_idx[512];
+    char esc_cls[512];
+    char esc_col[512];
+    vec_escape_sql_str (index_name, esc_idx, sizeof (esc_idx));
+    vec_escape_sql_str (class_name, esc_cls, sizeof (esc_cls));
+    vec_escape_sql_str (col_name, esc_col, sizeof (esc_col));
+    snprintf (sql_buf, sizeof (sql_buf),
+	      "INSERT INTO _cub_vector_indexes VALUES (%lld, '%s', '%s', '%s', %d, %d, %d, %d, %d, %d, %d, %d, %d, '%s', '%s')",
+	      (long long) index_id, esc_idx, esc_cls, esc_col,
+	      (int) cls_oid->volid, (int) cls_oid->pageid, (int) cls_oid->slotid,
+	      attr_id, dim, metric, m, ef_construction, packed_quant, meta_table, graph_table);
+  }
   err = vector_exec_local_ddl_or_dml (sql_buf);
   if (err != NO_ERROR)
     {
@@ -3863,11 +3871,7 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
   int storage_version = 1;	/* 1=AUX_TABLE (default), 2=DIRECT_PAGE (v2) */
   int parallel_threads = 0;	/* WP-16: WITH (PARALLEL=N) */
   bool is_sparse_index = false;
-  TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
-  const char *tde_clause = "";
   uint64_t index_id = 0;
-  char meta_table[128];
-  char graph_table[128];
   char sql_buf[12288];
   char filter_json[4096];
   char filter_sql[4096];
@@ -3891,7 +3895,7 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
   if (index_name == NULL || col_spec == NULL || col_spec->node_type != PT_SORT_SPEC
       || col_spec->info.sort_spec.expr == NULL || col_spec->info.sort_spec.expr->node_type != PT_NAME)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, 0, 16384);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, 1, 16384);
       return ER_VECTOR_INVALID_DIMENSION;
     }
 
@@ -3936,6 +3940,15 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	      quantization = 5;	/* elem_type::SPARSE_FP32 */
 	      metric = 2;	/* default metric for SPARSE_INV: NEG_INNER_PRODUCT (can be overridden by DISTANCE=) */
 	    }
+	  else if (strcasecmp (v, "hnsw") == 0)
+	    {
+	      /* default dense HNSW */
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INDEX_OPTION_INVALID, 2, k, v);
+	      return ER_VECTOR_INDEX_OPTION_INVALID;
+	    }
 	}
     }
 
@@ -3951,13 +3964,13 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
       /* VECTOR(N) precision = (4 + N * 4) * 8 bits. */
       if (att->domain->precision <= 32 || ((att->domain->precision / 8) - 4) % 4 != 0)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, 0, 16384);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, 1, 16384);
 	  return ER_VECTOR_INVALID_DIMENSION;
 	}
       dim = ((att->domain->precision / 8) - 4) / 4;
       if (dim <= 0 || dim > 16384)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, dim, 16384);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, 1, 16384);
 	  return ER_VECTOR_INVALID_DIMENSION;
 	}
     }
@@ -3966,7 +3979,7 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
       dim = 0;			/* SPARSEVEC logical max_dim resolved dynamically from stored rows */
     }
 
-  /* Parse remaining WITH (...) options (DISTANCE/METRIC/M/EF_CONSTRUCTION/QUANTIZATION/STORAGE). */
+  /* Strictly parse & validate remaining WITH (...) options (raising ER_VECTOR_INDEX_OPTION_INVALID on invalid keys/values). */
   for (opt = statement->info.index.vector_options; opt != NULL; opt = opt->next)
     {
       const char *k = opt->info.name.original;
@@ -3975,7 +3988,11 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	{
 	  continue;
 	}
-      if (strcasecmp (k, "metric") == 0 || strcasecmp (k, "distance") == 0)
+      if (strcasecmp (k, "type") == 0)
+	{
+	  continue;
+	}
+      else if (strcasecmp (k, "metric") == 0 || strcasecmp (k, "distance") == 0)
 	{
 	  if (strcasecmp (v, "l2") == 0 || strcasecmp (v, "euclidean") == 0)
 	    {
@@ -4001,25 +4018,47 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	    {
 	      metric = 5;
 	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INDEX_OPTION_INVALID, 2, k, v);
+	      return ER_VECTOR_INDEX_OPTION_INVALID;
+	    }
 	}
       else if (strcasecmp (k, "m") == 0)
 	{
-	  int parsed_m = atoi (v);
-	  if (parsed_m >= 4 && parsed_m <= 64)
+	  char *ep = NULL;
+	  long parsed_m = strtol (v, &ep, 10);
+	  if (ep == v || *ep != '\0' || parsed_m < 4 || parsed_m > 64)
 	    {
-	      m = parsed_m;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INDEX_OPTION_INVALID, 2, k, "must be between 4 and 64");
+	      return ER_VECTOR_INDEX_OPTION_INVALID;
 	    }
+	  m = (int) parsed_m;
 	}
       else if (strcasecmp (k, "ef_construction") == 0)
 	{
-	  int parsed_ef = atoi (v);
-	  if (parsed_ef >= 16 && parsed_ef <= 1024)
+	  char *ep = NULL;
+	  long parsed_ef = strtol (v, &ep, 10);
+	  if (ep == v || *ep != '\0' || parsed_ef < 16 || parsed_ef > 1024)
 	    {
-	      ef_construction = parsed_ef;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INDEX_OPTION_INVALID, 2, k,
+		      "must be between 16 and 1024");
+	      return ER_VECTOR_INDEX_OPTION_INVALID;
 	    }
+	  ef_construction = (int) parsed_ef;
 	}
       else if (strcasecmp (k, "quantization") == 0)
 	{
+	  if (is_sparse_index)
+	    {
+	      if (strcasecmp (v, "sparse") != 0 && strcasecmp (v, "sparse_fp32") != 0 && strcasecmp (v, "none") != 0)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INDEX_OPTION_INVALID, 2, k,
+			  "not supported for SPARSE_INV index");
+		  return ER_VECTOR_INDEX_OPTION_INVALID;
+		}
+	      continue;
+	    }
 	  if (strcasecmp (v, "fp32") == 0 || strcasecmp (v, "none") == 0)
 	    {
 	      quantization = 0;	/* elem_type::FP32 */
@@ -4040,6 +4079,11 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	    {
 	      quantization = 4;	/* elem_type::BQ1 */
 	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INDEX_OPTION_INVALID, 2, k, v);
+	      return ER_VECTOR_INDEX_OPTION_INVALID;
+	    }
 	}
       else if (strcasecmp (k, "storage") == 0 || strcasecmp (k, "storage_version") == 0)
 	{
@@ -4053,25 +4097,29 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	    {
 	      storage_version = 1;
 	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INDEX_OPTION_INVALID, 2, k, v);
+	      return ER_VECTOR_INDEX_OPTION_INVALID;
+	    }
 	}
       else if (strcasecmp (k, "parallel") == 0)
 	{
-	  int parsed_p = atoi (v);
-	  if (parsed_p >= 1 && parsed_p <= 64)
+	  char *ep = NULL;
+	  long parsed_p = strtol (v, &ep, 10);
+	  if (ep == v || *ep != '\0' || parsed_p < 1 || parsed_p > 64)
 	    {
-	      parallel_threads = parsed_p;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INDEX_OPTION_INVALID, 2, k,
+		      "must be between 1 and 64");
+	      return ER_VECTOR_INDEX_OPTION_INVALID;
 	    }
+	  parallel_threads = (int) parsed_p;
 	}
-    }
-
-  tde_algo = (TDE_ALGORITHM) smclass->tde_algorithm;
-  if (tde_algo == TDE_ALGORITHM_AES)
-    {
-      tde_clause = " ENCRYPT = AES";
-    }
-  else if (tde_algo == TDE_ALGORITHM_ARIA)
-    {
-      tde_clause = " ENCRYPT = ARIA";
+      else
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INDEX_OPTION_INVALID, 2, k, "unknown option");
+	  return ER_VECTOR_INDEX_OPTION_INVALID;
+	}
     }
 
   cls_oid = ws_oid (obj);
@@ -4096,6 +4144,10 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
       {
 	char esc_sql[4096];
 	char esc_json[4096];
+	char esc_idx[512];
+	char esc_cls[512];
+	char esc_col[512];
+	char opts_lit[128];
 	err = ensure_vector_indexes_catalog ();
 	if (err == NO_ERROR)
 	  {
@@ -4111,11 +4163,22 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	  }
 
 	index_id = vector_index_hash_id (class_name, index_name);
+	vec_escape_sql_str (index_name, esc_idx, sizeof (esc_idx));
+	vec_escape_sql_str (class_name, esc_cls, sizeof (esc_cls));
+	vec_escape_sql_str (col_name, esc_col, sizeof (esc_col));
+	if (parallel_threads > 0)
+	  {
+	    snprintf (opts_lit, sizeof (opts_lit), "'{\"parallel\":%d}'", parallel_threads);
+	  }
+	else
+	  {
+	    snprintf (opts_lit, sizeof (opts_lit), "NULL");
+	  }
 
 	/* Register logical parent entry (no physical aux tables on empty root class). */
 	snprintf (sql_buf, sizeof (sql_buf),
 		  "INSERT INTO _cub_vector_indexes VALUES (%lld, '%s', '%s', '%s', %d, %d, %d, %d, %d, %d, %d, %d, %d, '', '')",
-		  (long long) index_id, index_name, class_name, col_name,
+		  (long long) index_id, esc_idx, esc_cls, esc_col,
 		  (int) cls_oid->volid, (int) cls_oid->pageid, (int) cls_oid->slotid,
 		  (int) att->id, dim, metric, m, ef_construction, packed_quant);
 	err = vector_exec_local_ddl_or_dml (sql_buf);
@@ -4128,16 +4191,16 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 		snprintf (sql_buf, sizeof (sql_buf),
 			  "INSERT INTO _cub_vector_index_ext "
 			  "(index_id, index_type, parent_index_id, is_partition_parent, filter_sql, filter_spec_json, ext_options_json) "
-			  "VALUES (%lld, %d, 0, 1, '%s', '%s', NULL)",
-			  (long long) index_id, is_sparse_index ? 1 : 0, esc_sql, esc_json);
+			  "VALUES (%lld, %d, 0, 1, '%s', '%s', %s)",
+			  (long long) index_id, is_sparse_index ? 1 : 0, esc_sql, esc_json, opts_lit);
 	      }
 	    else
 	      {
 		snprintf (sql_buf, sizeof (sql_buf),
 			  "INSERT INTO _cub_vector_index_ext "
 			  "(index_id, index_type, parent_index_id, is_partition_parent, filter_sql, filter_spec_json, ext_options_json) "
-			  "VALUES (%lld, %d, 0, 1, NULL, NULL, NULL)",
-			  (long long) index_id, is_sparse_index ? 1 : 0);
+			  "VALUES (%lld, %d, 0, 1, NULL, NULL, %s)",
+			  (long long) index_id, is_sparse_index ? 1 : 0, opts_lit);
 	      }
 	    err = vector_exec_local_ddl_or_dml (sql_buf);
 	  }
@@ -4332,19 +4395,54 @@ static int
 do_drop_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_OBJECT * obj)
 {
   const char *index_name = statement->info.index.index_name ? statement->info.index.index_name->info.name.original : NULL;
-  char where_buf[512];
+  char esc_idx[512];
+  char where_buf[1280];
+  (void) parser;
   if (index_name == NULL)
     {
       return ER_SM_INVALID_DEF_CONSTRAINT_NAME_PARAMS;
     }
-  snprintf (where_buf, sizeof (where_buf), "index_name = '%s'", index_name);
+  vec_escape_sql_str (index_name, esc_idx, sizeof (esc_idx));
+  if (obj != NULL)
+    {
+      SM_CLASS *smclass = NULL;
+      if (au_fetch_class (obj, &smclass, AU_FETCH_READ, AU_ALTER) == NO_ERROR && smclass != NULL)
+	{
+	  char esc_cls[512];
+	  vec_escape_sql_str (sm_ch_name ((MOBJ) smclass), esc_cls, sizeof (esc_cls));
+	  snprintf (where_buf, sizeof (where_buf), "LOWER(index_name) = LOWER('%s') AND LOWER(class_name) = LOWER('%s')",
+		    esc_idx, esc_cls);
+	  return do_drop_vector_index_by_query (where_buf);
+	}
+    }
+  snprintf (where_buf, sizeof (where_buf), "LOWER(index_name) = LOWER('%s')", esc_idx);
   return do_drop_vector_index_by_query (where_buf);
+}
+
+static void
+vec_resolve_canonical_class_name (const char *class_name, char *out_buf, size_t out_size)
+{
+  DB_OBJECT *cls_obj = (class_name != NULL) ? db_find_class (class_name) : NULL;
+  if (cls_obj != NULL)
+    {
+      SM_CLASS *smclass = NULL;
+      if (au_fetch_class (cls_obj, &smclass, AU_FETCH_READ, AU_SELECT) == NO_ERROR && smclass != NULL)
+	{
+	  snprintf (out_buf, out_size, "%s", sm_ch_name ((MOBJ) smclass));
+	  return;
+	}
+    }
+  er_clear ();
+  snprintf (out_buf, out_size, "%s", class_name ? class_name : "");
 }
 
 static int
 do_drop_class_vector_indexes (const char *class_name)
 {
-  char where_buf[512];
+  char canon[512];
+  char esc_raw[512];
+  char esc_canon[512];
+  char where_buf[2048];
   if (class_name == NULL || strncmp (class_name, "__cub_vec_", 10) == 0
       || strcmp (class_name, "_cub_vector_indexes") == 0
       || strcmp (class_name, "_cub_vector_index_ext") == 0)
@@ -4356,7 +4454,11 @@ do_drop_class_vector_indexes (const char *class_name)
       er_clear ();
       return NO_ERROR;
     }
-  snprintf (where_buf, sizeof (where_buf), "class_name = '%s' OR class_name = 'dba.%s'", class_name, class_name);
+  vec_resolve_canonical_class_name (class_name, canon, sizeof (canon));
+  vec_escape_sql_str (class_name, esc_raw, sizeof (esc_raw));
+  vec_escape_sql_str (canon, esc_canon, sizeof (esc_canon));
+  snprintf (where_buf, sizeof (where_buf),
+	    "class_name = '%s' OR class_name = '%s' OR class_name = 'dba.%s'", esc_raw, esc_canon, esc_raw);
   return do_drop_vector_index_by_query (where_buf);
 }
 
@@ -4936,6 +5038,7 @@ do_rebuild_vector_index_concurrent (DB_OBJECT * obj, const char *class_name, con
 	    }
 	  (void) db_query_end (cres);
 	}
+      int rebuilt = 0;
       for (int ci = 0; ci < n_ch; ++ci)
 	{
 	  if (target_part != NULL && target_part[0] != '\0'
@@ -4951,7 +5054,13 @@ do_rebuild_vector_index_concurrent (DB_OBJECT * obj, const char *class_name, con
 		{
 		  return err;
 		}
+	      rebuilt++;
 	    }
+	}
+      if (target_part != NULL && target_part[0] != '\0' && rebuilt == 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_NO_INDEX, 1, target_part);
+	  return ER_SM_NO_INDEX;
 	}
       return NO_ERROR;
     }

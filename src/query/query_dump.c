@@ -3509,6 +3509,17 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 			break;
 		      }
 
+		    case ACCESS_METHOD_VECTOR:
+		      if (class_name != NULL)
+			{
+			  sprintf (spec_name, "vector (%s)", class_name);
+			}
+		      else
+			{
+			  sprintf (spec_name, "vector (unknown)");
+			}
+		      break;
+
 		    default:
 		      break;
 		    }
@@ -4258,6 +4269,17 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 			  }
 			break;
 		      }
+
+		    case ACCESS_METHOD_VECTOR:
+		      if (class_name != NULL)
+			{
+			  fprintf (fp, "(vector: %s), ", class_name);
+			}
+		      else
+			{
+			  fprintf (fp, "(vector: unknown), ");
+			}
+		      break;
 
 		    default:
 		      break;

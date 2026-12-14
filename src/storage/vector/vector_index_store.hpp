@@ -176,6 +176,16 @@ namespace cubvector
       return "AUX_TABLE";
     }
 
+    virtual int acquire_read_lock (cubthread::entry *) noexcept
+    {
+      return 0;
+    }
+
+    virtual int acquire_class_write_lock (cubthread::entry *) noexcept
+    {
+      return 0;
+    }
+
     virtual int acquire_write_lock (cubthread::entry *) noexcept
     {
       return 0;
@@ -201,6 +211,10 @@ namespace cubvector
     virtual bool get_direct_page_stats (direct_page_stats &) const noexcept
     {
       return false;
+    }
+
+    virtual void invalidate_local_cache () noexcept
+    {
     }
   };
 

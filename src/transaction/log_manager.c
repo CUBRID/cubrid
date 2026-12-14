@@ -6321,10 +6321,12 @@ log_complete_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE isco
        */
       if (iscommitted != LOG_ABORT)
 	{
+	  vector_tx_on_commit (tdes->tran_index);
 	  state = TRAN_UNACTIVE_COMMITTED;
 	}
       else
 	{
+	  vector_tx_on_abort (tdes->tran_index);
 	  state = TRAN_UNACTIVE_ABORTED;
 	}
 #if !defined(NDEBUG)

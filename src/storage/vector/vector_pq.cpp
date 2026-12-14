@@ -21,6 +21,7 @@
  */
 
 #include "vector_pq.hpp"
+#include "vector_type.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -174,7 +175,7 @@ namespace cubvector
   {
     try
       {
-	if (samples.empty () || dim == 0)
+	if (samples.empty () || dim == 0 || dim > VECTOR_MAX_DIM)
 	  {
 	    return false;
 	  }
@@ -183,163 +184,189 @@ namespace cubvector
 	const size_t max_train = std::min<size_t> (samples.size (), 4096);
 	const uint16_t k_sub = static_cast<uint16_t> (std::min<size_t> (PQ_MAX_K, max_train));
 
-	init_subspace_layout (dim, m_sub);
-	k_sub_ = k_sub;
-	normalize_for_cosine_ = (metric == distance_metric::COSINE);
-	centroids_.assign (static_cast<size_t> (dim_) * k_sub_, 0.0f);
-
-	/* Deterministic stratified subsample of training vectors */
-	std::vector<float> train_buf (max_train * dim_);
-	const size_t stride = (samples.size () > max_train) ? (samples.size () / max_train) : 1;
+	/* Validate sample pointers and prepare training matrix BEFORE mutating *this. */
+	std::vector<float> train_buf (max_train * dim);
+	const bool norm_cos = (metric == distance_metric::COSINE);
 	for (size_t i = 0; i < max_train; ++i)
 	  {
-	    const float *src = samples[(i * stride) % samples.size ()];
-	    float *dst = train_buf.data () + i * dim_;
-	    if (normalize_for_cosine_)
+	    const size_t sidx = (samples.size () > max_train)
+				? ((i * samples.size ()) / max_train)
+				: i;
+	    const float *src = samples[sidx];
+	    if (src == nullptr)
+	      {
+		return false;
+	      }
+	    float *dst = train_buf.data () + i * dim;
+	    if (norm_cos)
 	      {
 		double n2 = 0.0;
-		for (uint16_t d = 0; d < dim_; ++d)
+		for (uint16_t d = 0; d < dim; ++d)
 		  {
 		    double v = static_cast<double> (src[d]);
 		    n2 += v * v;
 		  }
-		float inv = (n2 > 0.0) ? static_cast<float> (1.0 / std::sqrt (n2)) : 0.0f;
-		for (uint16_t d = 0; d < dim_; ++d)
+		float inv = (n2 > 0.0 && std::isfinite (n2)) ? static_cast<float> (1.0 / std::sqrt (n2)) : 0.0f;
+		for (uint16_t d = 0; d < dim; ++d)
 		  {
 		    dst[d] = src[d] * inv;
 		  }
 	      }
 	    else
 	      {
-		std::memcpy (dst, src, static_cast<size_t> (dim_) * sizeof (float));
+		std::memcpy (dst, src, static_cast<size_t> (dim) * sizeof (float));
 	      }
 	  }
 
+	init_subspace_layout (dim, m_sub);
+	k_sub_ = k_sub;
+	normalize_for_cosine_ = norm_cos;
+	centroids_.assign (static_cast<size_t> (dim_) * k_sub_, 0.0f);
+
+	auto sub_l2_sq_d = [] (const float *a, const float *b, uint16_t len) noexcept -> double
+	  {
+	    double sum = 0.0;
+	    for (uint16_t j = 0; j < len; ++j)
+	      {
+		double diff = static_cast<double> (a[j]) - static_cast<double> (b[j]);
+		sum += diff * diff;
+	      }
+	    return sum;
+	  };
+
 	/* Train each subspace independently in parallel via K-Means++ seeding + Lloyd iterations. */
 	std::atomic<uint16_t> next_sub{0};
-	auto worker = [&] ()
+	std::atomic<bool> worker_failed{false};
+	auto worker = [&] () noexcept
 	  {
-	    constexpr int LLOYD_ITERS = 12;
-	    std::vector<float> min_dist_sq (max_train);
-	    std::vector<uint16_t> assign (max_train);
-	    std::vector<double> accum;
-	    std::vector<uint32_t> counts (k_sub_);
-
-	    while (true)
+	    try
 	      {
-		const uint16_t s = next_sub.fetch_add (1, std::memory_order_relaxed);
-		if (s >= m_sub_)
+		constexpr int LLOYD_ITERS = 12;
+		std::vector<double> min_dist_sq (max_train);
+		std::vector<uint16_t> assign (max_train);
+		std::vector<double> accum;
+		std::vector<uint32_t> counts (k_sub_);
+
+		while (!worker_failed.load (std::memory_order_relaxed))
 		  {
-		    break;
-		  }
-		const uint16_t soff = sub_offsets_[s];
-		const uint16_t slen = sub_lens_[s];
-		std::mt19937 rng (1337u + static_cast<uint32_t> (s) * 97u);
-
-		/* 1. K-Means++ initialization */
-		const size_t first_idx = rng () % max_train;
-		std::memcpy (centroid_ptr_mut (s, 0), train_buf.data () + first_idx * dim_ + soff,
-			     static_cast<size_t> (slen) * sizeof (float));
-		for (size_t i = 0; i < max_train; ++i)
-		  {
-		    min_dist_sq[i] = sub_l2_sq (train_buf.data () + i * dim_ + soff, centroid_ptr (s, 0), slen);
-		  }
-
-		for (uint16_t c = 1; c < k_sub_; ++c)
-		  {
-		    double sum_d = 0.0;
-		    for (size_t i = 0; i < max_train; ++i)
-		      {
-			sum_d += static_cast<double> (min_dist_sq[i]);
-		      }
-		    size_t chosen = c % max_train;
-		    if (sum_d > 1e-12)
-		      {
-			std::uniform_real_distribution<double> u (0.0, sum_d);
-			double target = u (rng);
-			double acc = 0.0;
-			for (size_t i = 0; i < max_train; ++i)
-			  {
-			    acc += static_cast<double> (min_dist_sq[i]);
-			    if (acc >= target)
-			      {
-				chosen = i;
-				break;
-			      }
-			  }
-		      }
-		    std::memcpy (centroid_ptr_mut (s, c), train_buf.data () + chosen * dim_ + soff,
-				 static_cast<size_t> (slen) * sizeof (float));
-		    for (size_t i = 0; i < max_train; ++i)
-		      {
-			float d = sub_l2_sq (train_buf.data () + i * dim_ + soff, centroid_ptr (s, c), slen);
-			if (d < min_dist_sq[i])
-			  {
-			    min_dist_sq[i] = d;
-			  }
-		      }
-		  }
-
-		/* 2. Lloyd iterations */
-		accum.resize (static_cast<size_t> (k_sub_) * slen);
-		for (int iter = 0; iter < LLOYD_ITERS; ++iter)
-		  {
-		    std::fill (accum.begin (), accum.end (), 0.0);
-		    std::fill (counts.begin (), counts.end (), 0u);
-		    bool changed = false;
-
-		    for (size_t i = 0; i < max_train; ++i)
-		      {
-			const float *x = train_buf.data () + i * dim_ + soff;
-			uint16_t best_c = 0;
-			float best_d = std::numeric_limits<float>::max ();
-			for (uint16_t c = 0; c < k_sub_; ++c)
-			  {
-			    float d = sub_l2_sq (x, centroid_ptr (s, c), slen);
-			    if (d < best_d)
-			      {
-				best_d = d;
-				best_c = c;
-			      }
-			  }
-			if (iter == 0 || assign[i] != best_c)
-			  {
-			    changed = true;
-			  }
-			assign[i] = best_c;
-			counts[best_c]++;
-			double *ac = accum.data () + static_cast<size_t> (best_c) * slen;
-			for (uint16_t j = 0; j < slen; ++j)
-			  {
-			    ac[j] += static_cast<double> (x[j]);
-			  }
-		      }
-
-		    for (uint16_t c = 0; c < k_sub_; ++c)
-		      {
-			float *cp = centroid_ptr_mut (s, c);
-			if (counts[c] > 0)
-			  {
-			    double inv = 1.0 / static_cast<double> (counts[c]);
-			    const double *ac = accum.data () + static_cast<size_t> (c) * slen;
-			    for (uint16_t j = 0; j < slen; ++j)
-			      {
-				cp[j] = static_cast<float> (ac[j] * inv);
-			      }
-			  }
-			else
-			  {
-			    /* Re-seed empty cluster to a training point to avoid dead centroids. */
-			    const size_t ri = rng () % max_train;
-			    std::memcpy (cp, train_buf.data () + ri * dim_ + soff,
-					 static_cast<size_t> (slen) * sizeof (float));
-			  }
-		      }
-		    if (!changed && iter > 0)
+		    const uint16_t s = next_sub.fetch_add (1, std::memory_order_relaxed);
+		    if (s >= m_sub_)
 		      {
 			break;
 		      }
+		    const uint16_t soff = sub_offsets_[s];
+		    const uint16_t slen = sub_lens_[s];
+		    std::mt19937 rng (1337u + static_cast<uint32_t> (s) * 97u);
+
+		    /* 1. K-Means++ initialization */
+		    const size_t first_idx = rng () % max_train;
+		    std::memcpy (centroid_ptr_mut (s, 0), train_buf.data () + first_idx * dim_ + soff,
+				 static_cast<size_t> (slen) * sizeof (float));
+		    for (size_t i = 0; i < max_train; ++i)
+		      {
+			min_dist_sq[i] = sub_l2_sq_d (train_buf.data () + i * dim_ + soff, centroid_ptr (s, 0), slen);
+		      }
+
+		    for (uint16_t c = 1; c < k_sub_; ++c)
+		      {
+			double sum_d = 0.0;
+			for (size_t i = 0; i < max_train; ++i)
+			  {
+			    sum_d += min_dist_sq[i];
+			  }
+			size_t chosen = c % max_train;
+			if (sum_d > 1e-12 && std::isfinite (sum_d))
+			  {
+			    std::uniform_real_distribution<double> u (0.0, sum_d);
+			    double target = u (rng);
+			    double acc = 0.0;
+			    for (size_t i = 0; i < max_train; ++i)
+			      {
+				acc += min_dist_sq[i];
+				if (acc >= target)
+				  {
+				    chosen = i;
+				    break;
+				  }
+			      }
+			  }
+			std::memcpy (centroid_ptr_mut (s, c), train_buf.data () + chosen * dim_ + soff,
+				     static_cast<size_t> (slen) * sizeof (float));
+			for (size_t i = 0; i < max_train; ++i)
+			  {
+			    double d = sub_l2_sq_d (train_buf.data () + i * dim_ + soff, centroid_ptr (s, c), slen);
+			    if (d < min_dist_sq[i])
+			      {
+				min_dist_sq[i] = d;
+			      }
+			  }
+		      }
+
+		    /* 2. Lloyd iterations */
+		    accum.resize (static_cast<size_t> (k_sub_) * slen);
+		    for (int iter = 0; iter < LLOYD_ITERS; ++iter)
+		      {
+			std::fill (accum.begin (), accum.end (), 0.0);
+			std::fill (counts.begin (), counts.end (), 0u);
+			bool changed = false;
+
+			for (size_t i = 0; i < max_train; ++i)
+			  {
+			    const float *x = train_buf.data () + i * dim_ + soff;
+			    uint16_t best_c = 0;
+			    double best_d = std::numeric_limits<double>::infinity ();
+			    for (uint16_t c = 0; c < k_sub_; ++c)
+			      {
+				double d = sub_l2_sq_d (x, centroid_ptr (s, c), slen);
+				if (d < best_d)
+				  {
+				    best_d = d;
+				    best_c = c;
+				  }
+			      }
+			    if (iter == 0 || assign[i] != best_c)
+			      {
+				changed = true;
+			      }
+			    assign[i] = best_c;
+			    counts[best_c]++;
+			    double *ac = accum.data () + static_cast<size_t> (best_c) * slen;
+			    for (uint16_t j = 0; j < slen; ++j)
+			      {
+				ac[j] += static_cast<double> (x[j]);
+			      }
+			  }
+
+			for (uint16_t c = 0; c < k_sub_; ++c)
+			  {
+			    float *cp = centroid_ptr_mut (s, c);
+			    if (counts[c] > 0)
+			      {
+				double inv = 1.0 / static_cast<double> (counts[c]);
+				const double *ac = accum.data () + static_cast<size_t> (c) * slen;
+				for (uint16_t j = 0; j < slen; ++j)
+				  {
+				    cp[j] = static_cast<float> (ac[j] * inv);
+				  }
+			      }
+			    else
+			      {
+				/* Re-seed empty cluster to a training point to avoid dead centroids. */
+				const size_t ri = rng () % max_train;
+				std::memcpy (cp, train_buf.data () + ri * dim_ + soff,
+					     static_cast<size_t> (slen) * sizeof (float));
+			      }
+			  }
+			if (!changed && iter > 0)
+			  {
+			    break;
+			  }
+		      }
 		  }
+	      }
+	    catch (...)
+	      {
+		worker_failed.store (true, std::memory_order_relaxed);
 	      }
 	  };
 
@@ -352,19 +379,46 @@ namespace cubvector
 	  {
 	    std::vector<std::thread> threads;
 	    threads.reserve (static_cast<size_t> (n_thr));
-	    for (int t = 0; t < n_thr; ++t)
+	    try
 	      {
-		threads.emplace_back (worker);
+		for (int t = 0; t < n_thr; ++t)
+		  {
+		    threads.emplace_back (worker);
+		  }
+	      }
+	    catch (...)
+	      {
+		worker_failed.store (true, std::memory_order_relaxed);
+		for (auto &th : threads)
+		  {
+		    if (th.joinable ())
+		      {
+			th.join ();
+		      }
+		  }
+		throw;
 	      }
 	    for (auto &th : threads)
 	      {
 		th.join ();
 	      }
 	  }
+	if (worker_failed.load (std::memory_order_relaxed))
+	  {
+	    dim_ = 0;
+	    m_sub_ = 0;
+	    k_sub_ = 0;
+	    centroids_.clear ();
+	    return false;
+	  }
 	return true;
       }
     catch (...)
       {
+	dim_ = 0;
+	m_sub_ = 0;
+	k_sub_ = 0;
+	centroids_.clear ();
 	return false;
       }
   }
@@ -457,9 +511,16 @@ namespace cubvector
 
     std::vector<float> q_norm;
     const float *q = query_fp32;
+    bool q_is_zero = false;
     if (metric == distance_metric::COSINE || normalize_for_cosine_)
       {
 	normalize_copy (query_fp32, dim_, q_norm);
+	double qn2 = 0.0;
+	for (uint16_t d = 0; d < dim_; ++d)
+	  {
+	    qn2 += static_cast<double> (q_norm[d]) * static_cast<double> (q_norm[d]);
+	  }
+	q_is_zero = (qn2 == 0.0);
 	q = q_norm.data ();
       }
 
@@ -473,6 +534,38 @@ namespace cubvector
 	    for (uint16_t c = 0; c < k_sub_; ++c)
 	      {
 		row[c] = -sub_dot (qs, centroid_ptr (s, c), slen);
+	      }
+	  }
+	else if (metric == distance_metric::L1)
+	  {
+	    for (uint16_t c = 0; c < k_sub_; ++c)
+	      {
+		const float *cp = centroid_ptr (s, c);
+		float acc = 0.0f;
+		for (uint16_t j = 0; j < slen; ++j)
+		  {
+		    acc += std::fabs (qs[j] - cp[j]);
+		  }
+		row[c] = acc;
+	      }
+	  }
+	else if (metric == distance_metric::COSINE)
+	  {
+	    if (q_is_zero)
+	      {
+		/* Cosine distance with a zero query is identically 1.0 across all subspaces. */
+		const float per_sub = 2.0f / static_cast<float> (m_sub_);
+		for (uint16_t c = 0; c < k_sub_; ++c)
+		  {
+		    row[c] = per_sub;
+		  }
+	      }
+	    else
+	      {
+		for (uint16_t c = 0; c < k_sub_; ++c)
+		  {
+		    row[c] = sub_l2_sq (qs, centroid_ptr (s, c), slen);
+		  }
 	      }
 	  }
 	else
@@ -489,7 +582,7 @@ namespace cubvector
   PqCodebook::adc_distance (distance_metric metric, const float *lut,
 			    const uint8_t *codes) const noexcept
   {
-    if (lut == nullptr || codes == nullptr || m_sub_ == 0)
+    if (lut == nullptr || codes == nullptr || m_sub_ == 0 || k_sub_ == 0)
       {
 	return 1e9f;
       }
@@ -497,16 +590,28 @@ namespace cubvector
     float sum = 0.0f;
     uint16_t s = 0;
     const size_t k = static_cast<size_t> (k_sub_);
-    for (; s + 4 <= m_sub_; s = static_cast<uint16_t> (s + 4))
+    if (k_sub_ == PQ_MAX_K)
       {
-	sum += lut[(s + 0) * k + codes[s + 0]]
-	       + lut[(s + 1) * k + codes[s + 1]]
-	       + lut[(s + 2) * k + codes[s + 2]]
-	       + lut[(s + 3) * k + codes[s + 3]];
+	/* k_sub_ == 256: every uint8_t code is guaranteed in [0, 255]. */
+	for (; s + 4 <= m_sub_; s = static_cast<uint16_t> (s + 4))
+	  {
+	    sum += lut[(s + 0) * k + codes[s + 0]]
+		   + lut[(s + 1) * k + codes[s + 1]]
+		   + lut[(s + 2) * k + codes[s + 2]]
+		   + lut[(s + 3) * k + codes[s + 3]];
+	  }
+	for (; s < m_sub_; ++s)
+	  {
+	    sum += lut[s * k + codes[s]];
+	  }
       }
-    for (; s < m_sub_; ++s)
+    else
       {
-	sum += lut[s * k + codes[s]];
+	for (; s < m_sub_; ++s)
+	  {
+	    const size_t c = (codes[s] < k_sub_) ? static_cast<size_t> (codes[s]) : 0u;
+	    sum += lut[s * k + c];
+	  }
       }
 
     if (metric == distance_metric::L2)
@@ -518,7 +623,7 @@ namespace cubvector
 	/* For unit vectors: ||a - b||^2 = 2 * (1 - cos(a, b)) */
 	return 0.5f * sum;
       }
-    return sum; /* NEG_INNER_PRODUCT */
+    return sum; /* NEG_INNER_PRODUCT, L1, or L2-based approximation */
   }
 
   float
@@ -539,6 +644,24 @@ namespace cubvector
 	    const uint16_t cb = (codes_b[s] < k_sub_) ? codes_b[s] : 0;
 	    sum -= sub_dot (centroid_ptr (s, ca), centroid_ptr (s, cb), sub_lens_[s]);
 	  }
+	return (sum == 0.0f) ? 0.0f : sum;
+      }
+    if (metric == distance_metric::L1)
+      {
+	for (uint16_t s = 0; s < m_sub_; ++s)
+	  {
+	    const uint16_t ca = (codes_a[s] < k_sub_) ? codes_a[s] : 0;
+	    const uint16_t cb = (codes_b[s] < k_sub_) ? codes_b[s] : 0;
+	    if (ca != cb)
+	      {
+		const float *pa = centroid_ptr (s, ca);
+		const float *pb = centroid_ptr (s, cb);
+		for (uint16_t j = 0; j < sub_lens_[s]; ++j)
+		  {
+		    sum += std::fabs (pa[j] - pb[j]);
+		  }
+	      }
+	  }
 	return sum;
       }
 
@@ -555,7 +678,11 @@ namespace cubvector
       {
 	return (sum > 0.0f) ? std::sqrt (sum) : 0.0f;
       }
-    return 0.5f * sum; /* COSINE */
+    if (metric == distance_metric::COSINE)
+      {
+	return 0.5f * sum;
+      }
+    return sum;
   }
 
   void
@@ -567,16 +694,36 @@ namespace cubvector
 	return;
       }
     const size_t n_floats = centroids_.size ();
-    out.reserve (16 + n_floats * sizeof (uint16_t));
+    bool fits_fp16 = true;
+    for (size_t i = 0; i < n_floats; ++i)
+      {
+	if (!std::isfinite (centroids_[i]) || std::fabs (centroids_[i]) > 60000.0f)
+	  {
+	    fits_fp16 = false;
+	    break;
+	  }
+      }
+    const uint8_t ver = fits_fp16 ? 1u : 2u;
+    out.reserve (16 + n_floats * (fits_fp16 ? sizeof (uint16_t) : sizeof (float)));
     pq_append_le<uint32_t> (out, PQ_MAGIC);
     pq_append_le<uint16_t> (out, dim_);
     pq_append_le<uint16_t> (out, m_sub_);
     pq_append_le<uint16_t> (out, k_sub_);
     pq_append_le<uint8_t> (out, normalize_for_cosine_ ? 1u : 0u);
-    pq_append_le<uint8_t> (out, 1u); /* format version = 1 (FP16 centroids) */
-    for (size_t i = 0; i < n_floats; ++i)
+    pq_append_le<uint8_t> (out, ver); /* 1=FP16 centroids, 2=exact FP32 centroids */
+    if (ver == 1u)
       {
-	pq_append_le<uint16_t> (out, fp32_to_fp16 (centroids_[i]));
+	for (size_t i = 0; i < n_floats; ++i)
+	  {
+	    pq_append_le<uint16_t> (out, fp32_to_fp16 (centroids_[i]));
+	  }
+      }
+    else
+      {
+	for (size_t i = 0; i < n_floats; ++i)
+	  {
+	    pq_append_le<float> (out, centroids_[i]);
+	  }
       }
   }
 
@@ -596,27 +743,52 @@ namespace cubvector
 	    || !pq_read_le (data, len, off, k_sub)
 	    || !pq_read_le (data, len, off, norm_flag)
 	    || !pq_read_le (data, len, off, ver)
-	    || dim == 0 || m_sub == 0 || m_sub > dim || k_sub == 0 || k_sub > PQ_MAX_K || ver != 1u)
+	    || dim == 0 || dim > VECTOR_MAX_DIM || m_sub == 0 || m_sub > dim
+	    || k_sub == 0 || k_sub > PQ_MAX_K || (ver != 1u && ver != 2u))
 	  {
 	    return false;
 	  }
 
 	const size_t n_floats = static_cast<size_t> (dim) * k_sub;
-	if (off + n_floats * sizeof (uint16_t) > len)
+	const size_t elem_sz = (ver == 1u) ? sizeof (uint16_t) : sizeof (float);
+	if (off + n_floats * elem_sz != len)
 	  {
 	    return false;
+	  }
+
+	std::vector<float> tmp (n_floats);
+	if (ver == 1u)
+	  {
+	    for (size_t i = 0; i < n_floats; ++i)
+	      {
+		uint16_t h = 0;
+		(void) pq_read_le (data, len, off, h);
+		float v = fp16_to_fp32 (h);
+		if (!std::isfinite (v))
+		  {
+		    return false;
+		  }
+		tmp[i] = v;
+	      }
+	  }
+	else
+	  {
+	    for (size_t i = 0; i < n_floats; ++i)
+	      {
+		float v = 0.0f;
+		(void) pq_read_le (data, len, off, v);
+		if (!std::isfinite (v))
+		  {
+		    return false;
+		  }
+		tmp[i] = v;
+	      }
 	  }
 
 	init_subspace_layout (dim, m_sub);
 	k_sub_ = k_sub;
 	normalize_for_cosine_ = (norm_flag != 0);
-	centroids_.resize (n_floats);
-	for (size_t i = 0; i < n_floats; ++i)
-	  {
-	    uint16_t h = 0;
-	    (void) pq_read_le (data, len, off, h);
-	    centroids_[i] = fp16_to_fp32 (h);
-	  }
+	centroids_ = std::move (tmp);
 	return true;
       }
     catch (...)
