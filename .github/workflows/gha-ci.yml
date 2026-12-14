@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: "Engine commit to test: full 40-char SHA. Empty only with nightly"
+        description: "Engine commit to test: full 40-char SHA, on develop unless pr is set. Empty only with nightly"
         required: false
         default: ""
         type: string
@@ -433,6 +433,20 @@ jobs:
              && { [[ ! "$tt" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || [[ "$tt" == *..* ]]; }; then
             echo "::error::testtools must be a branch name: letters, digits and . _ / -, starting with a letter or a digit, at most 100. Got: ${tt}"
             exit 1
+          fi
+          # Else the run waits 10 minutes for a row the develop table never gets, and blames the table.
+          if [ -z "$pr" ] && [ "$EV" = workflow_dispatch ]; then
+            on=''
+            for i in 1 2 3; do
+              on=$(gh api "repos/${REPO}/compare/${sha}...develop" --jq .status) && break
+              on=''
+              sleep $((i * 5))
+            done
+            case "$on" in
+              ahead|identical) ;;
+              '') echo "::error::could not compare $sha with develop"; exit 1 ;;
+              *) echo "::error::$sha is not on develop ($on). A run with no pr reads the develop TC pin table, which has rows for develop commits only. To test a PR commit, set pr"; exit 1 ;;
+            esac
           fi
 
           # The merge job runs for every re-run of a PR: only the source run's record says whether it merged.
@@ -1157,7 +1171,7 @@ jobs:
               case "$conc" in
                 success) state=success; desc="$2 build passed${TESTED:+ · $TESTED}" ;;
                 '')      state=failure; desc="no $2 build job in this run"; bad=1 ;;
-                *)       state=failure; desc="$2 build $conc -- see the run" ;;
+                *)       state=failure; desc="$2 build $conc${TESTED:+ · $TESTED} -- see the run" ;;
               esac
             fi
             gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" --silent -f state="$state" -f context="$1" \
