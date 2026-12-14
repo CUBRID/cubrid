@@ -497,6 +497,8 @@ namespace parallel_scan
 	    if (m_handlers_initialized)
 	      {
 		m_pre_execution_info->record_pre_execution_info (xptr->header.id, xptr);
+		/* qexec_clear_xasl () frees the dptr lists first; a scan stopped by an error holds a page of one */
+		scan_end_scan (&thread_ref, &xptr->curr_spec->s_id);
 	      }
 
 	  }
@@ -599,12 +601,15 @@ namespace parallel_scan
     if (m_uses_xasl_clone)
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = xcache_find_xasl_id_for_execute (&thread_ref, &m_query_entry->xasl_id, &m_xasl_cache_entry, &m_xasl_clone);
+	/* the entry the main thread executes, not a lookup by XASL_ID: a recompile of the query while it runs leaves the
+	 * XASL_ID to another plan, whose node of the same id this worker would scan (CBRD-28655) */
+	err_code = xcache_clone_fixed_entry (&thread_ref, m_query_entry->xasl_ent, &m_xasl_clone);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
 	    return err_code;
 	  }
+	m_xasl_cache_entry = m_query_entry->xasl_ent;
 	m_xasl = xasl_find_by_id (m_xasl_clone.xasl, m_xasl_id);
 	if (m_xasl == nullptr)
 	  {
@@ -617,8 +622,10 @@ namespace parallel_scan
     else
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = stx_map_stream_to_xasl (&thread_ref, &m_xasl_tree, false, main_thread_p->xasl_unpack_info_ptr->packed_xasl,
-					   main_thread_p->xasl_unpack_info_ptr->packed_size, &m_xasl_unpack_info);
+	/* the query's stream, not the main thread's unpack info pointer: that names whatever the main thread unpacks at
+	 * the moment, such as a partition expression the pruning frees right after (CBRD-28602) */
+	err_code = stx_map_stream_to_xasl (&thread_ref, &m_xasl_tree, false, m_query_entry->xasl_unpack_info->packed_xasl,
+					   m_query_entry->xasl_unpack_info->packed_size, &m_xasl_unpack_info);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);

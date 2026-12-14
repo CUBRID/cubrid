@@ -1462,6 +1462,32 @@ logddl_is_ddl_type (int node_type, PT_NODE * node)
   return false;
 }
 
+/*
+ * logddl_is_ddl_stmt_type () - whether the audit logs a statement of this type as a DDL, as
+ *                              logddl_set_callback_stmt () decides it (no node, so a CALL is not one)
+ *   return: true for a DDL
+ *   stmt_type(in): the node type of the statement
+ *
+ *   Unlike logddl_is_ddl_type (), it leaves has_password_type as the statement in the handle set it.
+ */
+bool
+logddl_is_ddl_stmt_type (int stmt_type)
+{
+  switch (stmt_type)
+    {
+    case PT_CREATE_SERVER:
+    case PT_ALTER_SERVER:
+    case PT_ALTER_USER:
+    case PT_CREATE_USER:
+      return true;
+
+    default:
+      break;
+    }
+
+  return pt_is_ddl_node_type ((PT_NODE_TYPE) stmt_type);
+}
+
 static void
 logddl_timeval_diff (struct timeval *start, struct timeval *end)
 {
