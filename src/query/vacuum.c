@@ -1426,7 +1426,16 @@ vacuum_boot (THREAD_ENTRY * thread_p)
 
       while (log_Gl.hdr.does_block_need_vacuum && log_Gl.prior_info.prior_lsa.load ().pageid < stop_pageid)
 	{
+	  const LOG_LSA before = log_Gl.prior_info.prior_lsa.load ();
+	  LOG_LSA after;
+
 	  log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+	  after = log_Gl.prior_info.prior_lsa.load ();
+	  if (LSA_EQ (&before, &after))
+	    {
+	      /* the record was not appended (e.g. no memory): stop, and fail the boot below as without a block */
+	      break;
+	    }
 	}
       er_log_debug (ARG_FILE_LINE, "vacuum_boot: fault injection: %s, block buffer %s\n",
 		    had_block ? "the cached block was passed on" : "no cached block",
@@ -1539,9 +1548,9 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
 
 	  if (!vacuum_Data.is_loaded && !VPID_ISNULL (&vacuum_Data_load.vpid_first))
 	    {
-	      /* vacuum_boot loaded vacuum data, but the master fixes its first and last pages only in its first run. A
-	       * server that stops before that run (e.g. its boot fails after the log moved to a new block) must fix them
-	       * here; otherwise the blocks in the buffer are lost. */
+	      /* vacuum_boot loaded vacuum data, but the master fixes its first and last pages only when it first runs
+	       * after the boot. A server that stops before that (e.g. its boot fails after the log moved to a new
+	       * block) must fix them here; otherwise the blocks in the buffer are lost. */
 	      vacuum_data_load_first_and_last_page (thread_p);
 	    }
 	  if (!vacuum_Data.is_loaded)
@@ -3478,7 +3487,8 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
       /* Load vacuum data. */
       /* This was initially in boot_restart_server. However, the "commit" of boot_restart_server will complain
        * about vacuum data first and last page not being unfixed (and it will also unfix them).
-       * So, we have to load the data here (vacuum master never commits).
+       * So, the master loads the data when it first runs after the boot (vacuum master never commits), and
+       * vacuum_finalize () loads it when the server stops before that.
        */
       vacuum_data_load_first_and_last_page (&thread_ref);
 
