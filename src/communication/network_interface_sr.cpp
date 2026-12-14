@@ -6139,7 +6139,7 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   XASL_STMT_INFO stmt_info;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE + OR_XASL_ID_SIZE) a_reply;
   int error = NO_ERROR;
-  COMPILE_CONTEXT context = { NULL, NULL, 0, NULL, NULL, 0, false, false, false, SHA1_HASH_INITIALIZER };
+  COMPILE_CONTEXT context = { NULL, NULL, 0, NULL, NULL, NULL, 0, false, false, false, SHA1_HASH_INITIALIZER };
   XASL_STREAM stream = { NULL, NULL, NULL, 0, NULL };
   bool was_recompile_xasl = false;
   bool force_recompile = false;
@@ -13657,7 +13657,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
 	  cdc_pause_producer ();
 	}
 
-      cdc_set_extraction_lsa (&start_lsa);
+      cdc_set_extraction_lsa (&start_lsa, false);
 
       /* The client is about to be told to resume from here, so the volume holding that position has to be
        * kept from now on. Waiting for the first bundle leaves a window: extraction can come back as
@@ -13746,7 +13746,7 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 	  cdc_pause_producer ();
 	}
 
-      cdc_set_extraction_lsa (&start_lsa);
+      cdc_set_extraction_lsa (&start_lsa, true);
 
       /* Same window as in scdc_find_lsa(): record the volume before the first bundle is attempted. */
       cdc_update_arv_num_to_keep (thread_p, &start_lsa);

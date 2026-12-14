@@ -48,6 +48,7 @@
 #include "memory_alloc.h"
 #include "object_representation.h"
 #include "page_buffer.h"
+#include "slotted_page.h"
 #include "storage_common.h"
 #include "system_parameter.h"
 #include "fault_injection.h"
@@ -122,6 +123,7 @@ static int log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 static TRAN_STATE log_2pc_commit_second_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool * decision);
 static void log_2pc_append_start (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_2pc_append_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE decsion);
+static int log_2pc_log_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static LOG_TDES *log_2pc_find_tran_descriptor (int gtrid);
 static int log_2pc_attach_client (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_TDES * client_tdes);
 static void log_2pc_recovery_prepare (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * log_lsa,
@@ -1682,6 +1684,53 @@ log_2pc_release_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 }
 
 /*
+ * log_2pc_log_saved_spaces - log the space the transaction saved for its undo, just before it prepares
+ *
+ * return: error code or NO_ERROR
+ *
+ *   tdes(in): transaction about to log its 2PC prepare
+ *
+ * Note: Other transactions cannot take the space a transaction freed on a page until it ends, so that its rollback
+ *       can put the old records back (spage_save_space). The saved space lives only in memory. A prepared transaction
+ *       may be rolled back after a restart, so restart recovery reads the space back from this record
+ *       (log_recovery_2pc_restore_saved_spaces).
+ */
+static int
+log_2pc_log_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  char *data;
+  int length;
+  int error_code;
+  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  LOG_CRUMB redo_crumb;
+  LOG_PRIOR_NODE *node;
+
+  error_code = spage_pack_saved_spaces_for_2pc (thread_p, tdes->first_save_entry, &data, &length);
+  if (error_code != NO_ERROR || data == NULL)
+    {
+      return error_code;
+    }
+
+  /* Append directly rather than through log_append_redo_data2, which returns nothing when it cannot allocate the
+   * record: a prepare record without this one loses the saved space. */
+  redo_crumb.data = data;
+  redo_crumb.length = length;
+  node = prior_lsa_alloc_and_copy_crumbs (thread_p, LOG_REDO_DATA, RVSP_2PC_SAVED_SPACES, &addr, 0, NULL, 1,
+					  &redo_crumb);
+  if (node == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+    }
+  else
+    {
+      (void) prior_lsa_next_record (thread_p, node, tdes);
+    }
+
+  db_private_free_and_init (thread_p, data);
+  return error_code;
+}
+
+/*
  * log_2pc_prepare_global_tran - Prepare the transaction to commit
  *
  * return: TRAN_STATE
@@ -1803,6 +1852,13 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	}
 
       /* Now proceed as participant of the distributed transaction */
+    }
+
+  /* Restart finds the record of the saved space before the unique statistics record, or before the prepare record
+   * when the transaction logs no statistics. */
+  if (log_2pc_log_saved_spaces (thread_p, tdes) != NO_ERROR)
+    {
+      return TRAN_UNACTIVE_UNKNOWN;
     }
 
   /* The commit applies the unique statistics the transaction collected in memory. Restart reads them back from this
