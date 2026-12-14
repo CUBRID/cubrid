@@ -13998,6 +13998,11 @@ heap_attrinfo_delete_lob (THREAD_ENTRY * thread_p, RECDES * recdes, HEAP_CACHE_A
 		  ret = db_elo_delete (elo);
 		}
 	      value->state = HEAP_WRITTEN_ATTRVALUE;
+	      if (ret != NO_ERROR)
+		{
+		  /* a later LOB attribute must not hide the failure of this one */
+		  goto exit_on_error;
+		}
 	    }
 	}
     }
