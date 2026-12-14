@@ -8768,6 +8768,11 @@ scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SC
 	    default:
 	      break;
 	    }
+	  if (scan_reread_locked_pred_values (thread_p, scan_id, &isidp->scan_pred, &isidp->pred_attrs, &isidp->cls_oid,
+					      isidp->curr_oidp, &recdes) != NO_ERROR)
+	    {
+	      return S_ERROR;
+	    }
 	}
     }
 
