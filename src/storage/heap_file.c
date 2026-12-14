@@ -1098,6 +1098,9 @@ static int heap_update_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT *
 static int heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op,
 				   SERIAL_ROW_WRITE * serial_write, record_descriptor * serial_merged,
 				   RECDES * serial_merged_recdes, record_descriptor * serial_undo);
+static int heap_update_serial_keep_value (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context,
+					  SERIAL_ROW_WRITE * serial_write, RECDES * old_recdes, RECDES * new_recdes,
+					  record_descriptor * serial_merged);
 static int heap_update_relocation_serial_keep_value (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context,
 						     SERIAL_ROW_WRITE * serial_write, RECDES * client_recdes,
 						     RECDES * forward_recdes, record_descriptor * serial_merged,
@@ -31501,6 +31504,55 @@ exit:
 }
 
 /*
+ * heap_update_serial_keep_value () - serial_row_write_keep_value () on a _db_serial row whose pages the context keeps
+ *				       latched
+ *   return: NO_ERROR, or ER_status
+ *   old_recdes(in): a copy of the row taken under the latch
+ *
+ * A row stored under an older representation makes the read get that one; a cache miss there fixes the root class
+ * page in order, which can unfix and refix the pages of the row, and a NEXT VALUE may write the row meanwhile, so
+ * old_recdes may no longer be the row on the page. The write is refused then, as serial_read_latched_row () refuses
+ * a NEXT VALUE.
+ */
+static int
+heap_update_serial_keep_value (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context,
+			       SERIAL_ROW_WRITE * serial_write, RECDES * old_recdes, RECDES * new_recdes,
+			       record_descriptor * serial_merged)
+{
+  PGBUF_WATCHER *watchers[] = { context->home_page_watcher_p, context->forward_page_watcher_p };
+  bool was_unfixed[] = { false, false };
+  bool moved = false;
+  int rc;
+
+  /* watch the read alone, and keep what the watchers saw before it for the rest of the update */
+  for (int i = 0; i < 2; i++)
+    {
+      if (watchers[i] != NULL)
+	{
+	  was_unfixed[i] = watchers[i]->page_was_unfixed;
+	  watchers[i]->page_was_unfixed = false;
+	}
+    }
+
+  rc = serial_row_write_keep_value (thread_p, serial_write, &context->oid, old_recdes, new_recdes, serial_merged);
+
+  for (int i = 0; i < 2; i++)
+    {
+      if (watchers[i] != NULL)
+	{
+	  moved = moved || watchers[i]->page_was_unfixed;
+	  watchers[i]->page_was_unfixed = watchers[i]->page_was_unfixed || was_unfixed[i];
+	}
+    }
+  if (rc == NO_ERROR && moved)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_FETCH_SERIAL, 0);
+      rc = ER_QPROC_CANNOT_FETCH_SERIAL;
+    }
+  return rc;
+}
+
+/*
  * heap_update_relocation_serial_keep_value () - serial_row_write_keep_value () for a relocated _db_serial row
  *   return: NO_ERROR, or ER_status
  *   client_recdes(in): the row the client writes
@@ -31518,8 +31570,7 @@ heap_update_relocation_serial_keep_value (THREAD_ENTRY * thread_p, HEAP_OPERATIO
 
   serial_write->merged = false;
   context->recdes_p = client_recdes;
-  rc = serial_row_write_keep_value (thread_p, serial_write, &context->oid, forward_recdes, client_recdes,
-				    serial_merged);
+  rc = heap_update_serial_keep_value (thread_p, context, serial_write, forward_recdes, client_recdes, serial_merged);
   if (rc != NO_ERROR)
     {
       return rc;
@@ -32684,8 +32735,8 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   /* a _db_serial row keeps the value NEXT_VALUE wrote in place since the client read it */
   if (serial_write.active && context->record_type == REC_HOME)
     {
-      rc = serial_row_write_keep_value (thread_p, &serial_write, &context->oid, &context->home_recdes,
-					context->recdes_p, &serial_merged);
+      rc = heap_update_serial_keep_value (thread_p, context, &serial_write, &context->home_recdes, context->recdes_p,
+					  &serial_merged);
       if (rc != NO_ERROR)
 	{
 	  goto exit;
