@@ -192,6 +192,10 @@ fold_item(test_fold_statement_cache_lookups test_fold_statement_cache 60 "FoldSt
 fold_item(test_fold_statement_cache_ddl test_fold_statement_cache 60 "FoldStatementCache.OtherSessionsDdlIsSeenByNextPrepare:FoldStatementCache.TwoSessionsPrepareSameTextAroundDdl")
 fold_item(test_fold_statement_cache_resume test_fold_statement_cache 60 "FoldStatementCache.KeptCompilationsSurviveResume")
 
+# The statement handles a rollback frees after a commit kept the holdable ones: test_fold_handle_bound.cpp (#724)
+fold_binary(test_fold_handle_bound)
+fold_item(test_fold_handle_bound test_fold_handle_bound 60 "FoldHandleBound.*")
+
 # A broker hands a driver's connection to the server: test_fold_handoff.cpp (Statement.cancel is the JDBC
 # driver's: java/Handoff.java)
 fold_binary(test_fold_handoff CCI)

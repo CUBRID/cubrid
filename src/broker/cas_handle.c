@@ -204,7 +204,8 @@ hm_srv_handle_free_all (bool free_holdable)
 
       if (srv_handle->is_holdable && !free_holdable)
 	{
-	  new_max_handle_id = i;
+	  /* the id of the handle at index i: the loops bounded by max_handle_id must still visit it */
+	  new_max_handle_id = i + 1;
 	  continue;
 	}
 
