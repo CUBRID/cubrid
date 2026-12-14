@@ -3451,13 +3451,18 @@ sort_nk_runs_expand (SORT_NK_ENT * e, long k, long n)
 static bool
 sort_nk_few_runs (const SORT_NK_CTX * ctx, long first, long n)
 {
-  long step, i;
+  long step, i, pos;
   int c, up = 0, down = 0;
+  unsigned int seed = 1;
 
   step = MAX ((n - first) / SORT_NK_ORDER_SAMPLE, 1);
   for (i = first + 1; i < n; i += step)
     {
-      c = (*ctx->cmp_fn) (&ctx->base[i - 1], &ctx->base[i], ctx->cmp_arg);
+      /* one pair of each step, at a place that varies: pairs a fixed distance apart would see one side only of keys
+       * that go up and down by turns */
+      seed = seed * 1103515245u + 12345u;
+      pos = MIN (i + (long) ((seed >> 16) % (unsigned int) step), n - 1);
+      c = (*ctx->cmp_fn) (&ctx->base[pos - 1], &ctx->base[pos], ctx->cmp_arg);
       if (c > 0)
 	{
 	  down++;
