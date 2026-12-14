@@ -3195,30 +3195,6 @@ struct log_2pc_coord_snapshot
 };
 
 /*
- * log_2pc_xid_part_text - Format the gtrid or bqual part of an XID
- */
-static void
-log_2pc_xid_part_text (const char *part, int length, char *text, int text_size)
-{
-  int i, n;
-
-  if (length == (int) sizeof (int))
-    {
-      int value;
-
-      memcpy (&value, part, sizeof (int));
-      snprintf (text, text_size, "%d", value);
-      return;
-    }
-
-  n = snprintf (text, text_size, "0x");
-  for (i = 0; i < length && n + 2 < text_size; i++)
-    {
-      n += snprintf (text + n, text_size - n, "%02x", (unsigned char) part[i]);
-    }
-}
-
-/*
  * log_2pc_is_branch_tdes - Is the transaction a branch of a global transaction in 2PC?
  *
  *   tdes(in): transaction descriptor
@@ -3597,6 +3573,22 @@ xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid
 	{
 	  return NO_ERROR;
 	}
+      if (state == TRAN_UNACTIVE_ABORTED || state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
+	{
+	  /* The branch ended, but rolled back instead (xtran_server_commit () aborts when a DBLink connection of the
+	   * branch failed). Keep what it did as the heuristic record, so that a commit of the coordinator for it is
+	   * still refused, and report the failure to killtran. */
+	  if (target_has_xid)
+	    {
+	      log_2pc_drop_heuristic (&target_xid, tdes->tran_index);
+	      log_2pc_add_heuristic (&target_xid, 'A', tdes->tran_index);
+	    }
+	  if (er_errid () == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	    }
+	  return er_errid ();
+	}
     }
   else
     {
@@ -3693,8 +3685,9 @@ xlog_2pc_check_heuristic (THREAD_ENTRY * thread_p, const XID * xid, bool commit)
  *   gtrid(in), bqual(in): when xid is NULL, the undelivered decision for a DBLink participant
  *                         (cubrid killtran --forget --xid <gtrid>:<bqual>)
  *
- * Note: a forgotten decision of the coordinator is not delivered any more: its _db_global_tran row is deleted in the
- *       transaction of the client, which commits it.
+ * Note: a forgotten decision of the coordinator is not delivered any more: its _db_global_tran row is deleted in a
+ *       sub-transaction of the request that commits by itself and is flushed (dblink_2pc_daemon_forget ()), whatever
+ *       the client then does with its own transaction.
  */
 int
 xlog_2pc_forget (THREAD_ENTRY * thread_p, const XID * xid, int gtrid, int bqual)

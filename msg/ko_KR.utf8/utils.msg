@@ -897,8 +897,8 @@ $set 26 MSGCAT_UTIL_SET_KILLTRAN
 33 --commit-prepared, --rollback-prepared, --forget 중 하나만 지정할 수 있습니다.\n
 34 --commit-prepared와 --rollback-prepared에는 --xid, 또는 트랜잭션 인덱스 하나를 지정한 -i가 필요하고, --forget에는 --xid가 필요합니다.\n
 35 유효하지 않은 XID(%1$s)입니다. tranlist --global이 보여 주는 <format id>:<gtrid>:<bqual>을 지정하거나, --forget과 함께 전달되지 않은 결정의 <gtrid>:<bqual>을 지정하십시오.\n
-36 prepared 트랜잭션 브랜치 %1$s를 코디네이터의 결정 없이 커밋합니다(heuristic commit).\n코디네이터가 롤백을 결정하면 전역 트랜잭션의 데이터가 서로 달라집니다.\n\n
-37 prepared 트랜잭션 브랜치 %1$s를 코디네이터의 결정 없이 롤백합니다(heuristic rollback).\n코디네이터가 커밋을 결정하면 전역 트랜잭션의 데이터가 서로 달라집니다.\n\n
+36 prepared 트랜잭션 브랜치 %1$s를 코디네이터의 결정 없이 커밋합니다(heuristic commit).\n코디네이터가 롤백을 결정하면 전역 트랜잭션의 데이터가 서로 달라집니다.\n가능하면 코디네이터의 결정을 먼저 확인하십시오. DBLink 코디네이터는 그 데이터베이스에서 cubrid tranlist --global로, XA 응용 프로그램은 그 트랜잭션 매니저에서 확인합니다.\n서버는 재기동하기 전까지만 코디네이터의 반대 결정을 거부합니다.\n\n
+37 prepared 트랜잭션 브랜치 %1$s를 코디네이터의 결정 없이 롤백합니다(heuristic rollback).\n코디네이터가 커밋을 결정하면 전역 트랜잭션의 데이터가 서로 달라집니다.\n가능하면 코디네이터의 결정을 먼저 확인하십시오. DBLink 코디네이터는 그 데이터베이스에서 cubrid tranlist --global로, XA 응용 프로그램은 그 트랜잭션 매니저에서 확인합니다.\n서버는 재기동하기 전까지만 코디네이터의 반대 결정을 거부합니다.\n\n
 38 %1$s를 forget 합니다.\n\n
 39 prepared 트랜잭션 브랜치 %1$s를 커밋했습니다(heuristic commit).\n
 40 prepared 트랜잭션 브랜치 %1$s를 롤백했습니다(heuristic rollback).\n

@@ -192,7 +192,8 @@ extern int dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *
 
 /*
  * Stop delivering the decision for (gtrid, bqual), for cubrid killtran --forget: take it off the queue and delete its
- * _db_global_tran row in the transaction of thread_p. Refused while the decision is being delivered.
+ * _db_global_tran row in a sub-transaction of thread_p that commits by itself (the transaction of thread_p does not
+ * have to commit). Refused while the decision is being delivered.
  */
 extern int dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual);
 

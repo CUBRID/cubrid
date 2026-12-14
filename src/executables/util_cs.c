@@ -1818,30 +1818,6 @@ dump_global_tran (const GLOBAL_TRAN_INFO * info)
 }
 
 /*
- * killtran_xid_part_text() - a gtrid or bqual as tranlist --global shows it: decimal for 4 bytes, "0x" + hex otherwise
- */
-static void
-killtran_xid_part_text (const char *part, int length, char *text, int text_size)
-{
-  int i, n;
-
-  if (length == (int) sizeof (int))
-    {
-      int value;
-
-      memcpy (&value, part, sizeof (int));
-      snprintf (text, text_size, "%d", value);
-      return;
-    }
-
-  n = snprintf (text, text_size, "0x");
-  for (i = 0; i < length && n + 2 < text_size; i++)
-    {
-      n += snprintf (text + n, text_size - n, "%02x", (unsigned char) part[i]);
-    }
-}
-
-/*
  * killtran_parse_xid_part() - read a gtrid or bqual in the notation of tranlist --global
  *   return: true if it is valid
  *   text(in): decimal (4 bytes, as an int of this machine) or "0x" followed by an even number of hex digits
@@ -1970,9 +1946,9 @@ killtran_2pc (int op, int tran_index, const XID * xid, bool is_coord, int gtrid,
 
   if (xid != NULL)
     {
-      killtran_xid_part_text (xid->data, (int) xid->gtrid_length, gtrid_text, (int) sizeof (gtrid_text));
-      killtran_xid_part_text (xid->data + xid->gtrid_length, (int) xid->bqual_length, bqual_text,
-			      (int) sizeof (bqual_text));
+      log_2pc_xid_part_text (xid->data, (int) xid->gtrid_length, gtrid_text, (int) sizeof (gtrid_text));
+      log_2pc_xid_part_text (xid->data + xid->gtrid_length, (int) xid->bqual_length, bqual_text,
+			     (int) sizeof (bqual_text));
       snprintf (target, sizeof (target), "XID %ld:%s:%s", xid->formatID, gtrid_text, bqual_text);
     }
   else if (is_coord)

@@ -900,8 +900,8 @@ $set 26 MSGCAT_UTIL_SET_KILLTRAN
 33 Only one of --commit-prepared, --rollback-prepared and --forget can be given.\n
 34 --commit-prepared and --rollback-prepared need either --xid or -i with one transaction index; --forget needs --xid.\n
 35 Invalid XID (%1$s). Give <format id>:<gtrid>:<bqual> as tranlist --global shows it, or <gtrid>:<bqual> of an undelivered decision with --forget.\n
-36 Ready to commit the prepared transaction branch %1$s without the decision of its coordinator (heuristic commit).\nIf the coordinator decides to roll back, the data of the global transaction will disagree.\n\n
-37 Ready to roll back the prepared transaction branch %1$s without the decision of its coordinator (heuristic rollback).\nIf the coordinator decides to commit, the data of the global transaction will disagree.\n\n
+36 Ready to commit the prepared transaction branch %1$s without the decision of its coordinator (heuristic commit).\nIf the coordinator decides to roll back, the data of the global transaction will disagree.\nIf you can, check the decision of the coordinator first: cubrid tranlist --global on the database of a DBLink coordinator, or the transaction manager of an XA application.\nThe server refuses an opposite decision of the coordinator only until it restarts.\n\n
+37 Ready to roll back the prepared transaction branch %1$s without the decision of its coordinator (heuristic rollback).\nIf the coordinator decides to commit, the data of the global transaction will disagree.\nIf you can, check the decision of the coordinator first: cubrid tranlist --global on the database of a DBLink coordinator, or the transaction manager of an XA application.\nThe server refuses an opposite decision of the coordinator only until it restarts.\n\n
 38 Ready to forget %1$s.\n\n
 39 The prepared transaction branch %1$s has been committed (heuristic commit).\n
 40 The prepared transaction branch %1$s has been rolled back (heuristic rollback).\n
