@@ -125,8 +125,206 @@ namespace cubload
     register_class_with_attributes (class_name->val, cmd_spec);
   }
 
+  /*
+   * locate_class - find the class that the rows of a class name of the object file are loaded into, and lock it
+   *
+   * Without --repartitioning, it is the class of the name. With it, when the class is a partition, or when the name
+   * is missing and is the name of a partition (<table>__p__<partition>) of a table that exists, the rows are loaded
+   * into that table instead: a partitioned table routes them to its partitions, which may differ from the partitions
+   * of the database the object file was unloaded from. A row of no partition fails. --repartitioning=LIST limits
+   * this to the tables of LIST. A partitioned table is never the domain of an object, so no row refers to the rows
+   * that move.
+   */
   LC_FIND_CLASSNAME
   server_class_installer::locate_class (const char *class_name, OID &class_oid)
+  {
+    if (!m_session.get_args ().repartitioning)
+      {
+	return locate_class_by_name (class_name, class_oid, BU_LOCK);
+      }
+
+    cubthread::entry &thread_ref = cubthread::get_entry ();
+    OID target_oid = OID_INITIALIZER;
+    LC_FIND_CLASSNAME found = locate_class_by_name (class_name, class_oid, NULL_LOCK);
+
+    if (found == LC_CLASSNAME_EXIST)
+      {
+	if (find_partition_root (class_oid, target_oid) != NO_ERROR)
+	  {
+	    return LC_CLASSNAME_ERROR;
+	  }
+      }
+    else if (found != LC_CLASSNAME_ERROR)
+      {
+	if (locate_table_of_partition_name (class_name, target_oid) != NO_ERROR)
+	  {
+	    return LC_CLASSNAME_ERROR;
+	  }
+      }
+    else
+      {
+	return found;
+      }
+
+    if (!OID_ISNULL (&target_oid))
+      {
+	bool is_listed = false;
+	if (is_repartition_table (target_oid, is_listed) != NO_ERROR)
+	  {
+	    return LC_CLASSNAME_ERROR;
+	  }
+	if (!is_listed)
+	  {
+	    OID_SET_NULL (&target_oid);
+	  }
+      }
+
+    if (OID_ISNULL (&target_oid))
+      {
+	// nothing to move: find and lock the class of the name as without --repartitioning
+	return locate_class_by_name (class_name, class_oid, BU_LOCK);
+      }
+
+    if (lock_object (&thread_ref, &target_oid, oid_Root_class_oid, BU_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
+      {
+	return LC_CLASSNAME_ERROR;
+      }
+
+    COPY_OID (&class_oid, &target_oid);
+    return LC_CLASSNAME_EXIST;
+  }
+
+  /*
+   * find_partition_root - give the partitioned class of a partition
+   *    return: error code
+   *    class_oid(in): a class
+   *    root_oid(out): the partitioned class when class_oid is one of its partitions, the null OID otherwise
+   */
+  int
+  server_class_installer::find_partition_root (const OID &class_oid, OID &root_oid)
+  {
+    cubthread::entry &thread_ref = cubthread::get_entry ();
+    OR_PARTITION *parts = nullptr;
+    int count = 0;
+    OID super_oid = OID_INITIALIZER;
+
+    OID_SET_NULL (&root_oid);
+
+    int error_code = partition_find_root_class_oid (&thread_ref, &class_oid, &super_oid);
+    if (error_code != NO_ERROR)
+      {
+	return error_code;
+      }
+    if (OID_ISNULL (&super_oid) || OID_EQ (&super_oid, &class_oid))
+      {
+	// several superclasses, or none: not a partition
+	return NO_ERROR;
+      }
+
+    // a single superclass may be a class the class inherits from
+    error_code = heap_get_class_partitions (&thread_ref, &super_oid, &parts, &count);
+    if (error_code != NO_ERROR)
+      {
+	return error_code;
+      }
+
+    // parts[0] describes the partitioned class itself
+    for (int i = 1; i < count; ++i)
+      {
+	if (OID_EQ (&parts[i].class_oid, &class_oid))
+	  {
+	    COPY_OID (&root_oid, &super_oid);
+	    break;
+	  }
+      }
+    heap_clear_partition_info (&thread_ref, parts, count);
+
+    return NO_ERROR;
+  }
+
+  /*
+   * locate_table_of_partition_name - find the table of a missing class name that is a partition name
+   *    return: error code
+   *    class_name(in): a class name that the database does not have, in lower case
+   *    target_oid(out): the class of the longest part of class_name before a "__p__" that the database has, or its
+   *                     partitioned class when that class is a partition; the null OID when there is none
+   */
+  int
+  server_class_installer::locate_table_of_partition_name (const char *class_name, OID &target_oid)
+  {
+    static const char partition_infix[] = "__p__";
+    const char *dot = strchr (class_name, '.');
+    const char *name_start = (dot != NULL) ? dot + 1 : class_name;
+    std::string name (class_name);
+
+    OID_SET_NULL (&target_oid);
+
+    const std::size_t name_offset = (std::size_t) (name_start - class_name);
+
+    // the longest part first: a table name may hold "__p__" itself
+    for (std::size_t pos = name.rfind (partition_infix); pos != std::string::npos && pos > name_offset;
+	 pos = name.rfind (partition_infix, pos - 1))
+      {
+	std::string table_name = name.substr (0, pos);
+	OID class_oid = OID_INITIALIZER;
+
+	LC_FIND_CLASSNAME found = locate_class_by_name (table_name.c_str (), class_oid, NULL_LOCK);
+	if (found == LC_CLASSNAME_ERROR)
+	  {
+	    return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+	  }
+	if (found != LC_CLASSNAME_EXIST)
+	  {
+	    continue;
+	  }
+
+	int error_code = find_partition_root (class_oid, target_oid);
+	if (error_code != NO_ERROR)
+	  {
+	    return error_code;
+	  }
+	if (OID_ISNULL (&target_oid))
+	  {
+	    COPY_OID (&target_oid, &class_oid);
+	  }
+	return NO_ERROR;
+      }
+
+    return NO_ERROR;
+  }
+
+  /*
+   * is_repartition_table - tell whether --repartitioning applies to a table
+   *    return: error code
+   *    class_oid(in): the table that rows would be loaded into
+   *    is_listed(out): true when --repartitioning has no list or lists the table
+   */
+  int
+  server_class_installer::is_repartition_table (const OID &class_oid, bool &is_listed)
+  {
+    const std::vector<std::string> &tables = m_session.get_args ().repartition_tables;
+    char *class_name = NULL;
+
+    is_listed = tables.empty ();
+    if (is_listed)
+      {
+	return NO_ERROR;
+      }
+
+    // the client replaced the names of the list with the names of their classes
+    int error_code = heap_get_class_name (&cubthread::get_entry (), &class_oid, &class_name);
+    if (error_code != NO_ERROR)
+      {
+	return error_code;
+      }
+    is_listed = std::find (tables.begin (), tables.end (), class_name) != tables.end ();
+    free_and_init (class_name);
+
+    return NO_ERROR;
+  }
+
+  LC_FIND_CLASSNAME
+  server_class_installer::locate_class_by_name (const char *class_name, OID &class_oid, LOCK lock)
   {
     cubthread::entry &thread_ref = cubthread::get_entry ();
     LC_FIND_CLASSNAME found = LC_CLASSNAME_EXIST;
@@ -134,7 +332,7 @@ namespace cubload
 
     if (strchr (class_name, '.'))
       {
-	found = xlocator_find_class_oid (&thread_ref, class_name, &class_oid, BU_LOCK);
+	found = xlocator_find_class_oid (&thread_ref, class_name, &class_oid, lock);
 
 	/* maybe unloaded from version 11.2+ or later */
 	if (m_session.get_client_type() == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2)
@@ -145,7 +343,7 @@ namespace cubload
       }
     else if (sm_check_system_class_by_name (class_name))
       {
-	found = xlocator_find_class_oid (&thread_ref, class_name, &class_oid, BU_LOCK);
+	found = xlocator_find_class_oid (&thread_ref, class_name, &class_oid, lock);
       }
     else
       {
@@ -166,7 +364,7 @@ namespace cubload
 	assert (intl_identifier_lower_string_size (user_name) < DB_MAX_USER_LENGTH);
 	intl_identifier_lower (user_specified_name, realname);
 
-	found = xlocator_find_class_oid (&thread_ref, realname, &class_oid, BU_LOCK);
+	found = xlocator_find_class_oid (&thread_ref, realname, &class_oid, lock);
 	if (found == LC_CLASSNAME_EXIST || found == LC_CLASSNAME_ERROR)
 	  {
 	    return found;
@@ -175,7 +373,7 @@ namespace cubload
 	/* This is the case when the loaddb utility is executed with the --no-user-specified-name option as the dba user. */
 	if (m_session.get_client_type() == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2)
 	  {
-	    found_again = locate_class_for_all_users (class_name, class_oid);
+	    found_again = locate_class_for_all_users (class_name, class_oid, lock);
 	    if (found_again == LC_CLASSNAME_EXIST)
 	      {
 		return found_again;
@@ -192,7 +390,7 @@ namespace cubload
   }
 
   LC_FIND_CLASSNAME
-  server_class_installer::locate_class_for_all_users (const char *class_name, OID &class_oid)
+  server_class_installer::locate_class_for_all_users (const char *class_name, OID &class_oid, LOCK lock)
   {
 #define CATCLS_USER_ATTR_IDX_NAME 10
     cubthread::entry &thread_ref = cubthread::get_entry ();
@@ -294,7 +492,7 @@ namespace cubload
 		intl_identifier_lower (user_name, downcase_user_name);
 		snprintf (user_specified_name, DB_MAX_IDENTIFIER_LENGTH, "%s.%s", downcase_user_name, class_name_only);
 
-		found = xlocator_find_class_oid (&thread_ref, user_specified_name, &class_oid, BU_LOCK);
+		found = xlocator_find_class_oid (&thread_ref, user_specified_name, &class_oid, lock);
 		if (found == LC_CLASSNAME_EXIST)
 		  {
 		    if (already_found)
@@ -552,7 +750,23 @@ namespace cubload
     {
       return a->get_index () < b->get_index ();
     }));
-    m_session.get_class_registry ().register_class (lower_case_class_name, m_clsid, class_oid, attributes);
+    // With --repartitioning the rows may be loaded into another class than the one of the name. Register the name of
+    // that class: the client checks the authorization on it, and the messages name it.
+    char *located_class_name = NULL;
+    if (m_session.get_args ().repartitioning
+	&& heap_get_class_name (&thread_ref, &class_oid, &located_class_name) != NO_ERROR)
+      {
+	heap_scancache_end (&thread_ref, &scancache);
+	heap_attrinfo_end (&thread_ref, &attrinfo);
+	m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
+	return;
+      }
+    m_session.get_class_registry ().register_class (located_class_name != NULL ? located_class_name :
+	lower_case_class_name, m_clsid, class_oid, attributes);
+    if (located_class_name != NULL)
+      {
+	free_and_init (located_class_name);
+      }
 
     heap_scancache_end (&thread_ref, &scancache);
     heap_attrinfo_end (&thread_ref, &attrinfo);

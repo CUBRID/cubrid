@@ -92,6 +92,7 @@ static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (std::string & file_name, i
 static void ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num);
 static int ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args);
 static void ldr_print_error_msg (int line, int base_line, const char *file_name);
+static int ldr_resolve_repartition_tables (load_args & args);
 
 /*
  * print_log_msg - print log message
@@ -811,6 +812,13 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   if (!args.object_file.empty ())
     {
+      /* after the schema file, which may create the tables */
+      if (ldr_resolve_repartition_tables (args) != NO_ERROR)
+	{
+	  status = 2;
+	  goto error_return;
+	}
+
       if (args.syntax_check)
 	{
 	  print_log_msg (1, "\nStart object syntax checking.\n");
@@ -1317,6 +1325,7 @@ get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
   char *table_name = utility_get_option_string_value (arg_map, LOAD_TABLE_NAME_S, 0);
   char *ignore_class_file = utility_get_option_string_value (arg_map, LOAD_IGNORE_CLASS_S, 0);
   char *schema_file_list = utility_get_option_string_value (arg_map, LOAD_SCHEMA_FILE_LIST_S, 0);
+  char *repartitioning = utility_get_option_string_value (arg_map, LOAD_REPARTITIONING_S, 0);
 
   args->volume = volume ? volume : empty;
   args->input_file = input_file ? input_file : empty;
@@ -1351,6 +1360,77 @@ get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
   args->no_user_specified_name = utility_get_option_bool_value (arg_map, LOAD_NO_USER_SPECIFIED_NAME_S);
   args->schema_file_list = schema_file_list ? schema_file_list : empty;
   args->no_logging_index = utility_get_option_bool_value (arg_map, LOAD_NO_LOGGING_INDEX_S);
+
+  /* --repartitioning alone applies to all tables, --repartitioning=LIST to the comma separated tables of LIST */
+  args->repartitioning = (repartitioning != NULL);
+  args->repartition_tables.clear ();
+  if (repartitioning != NULL && repartitioning[0] != '\0')
+    {
+      const char *start = repartitioning;
+      while (true)
+	{
+	  const char *end = strchr (start, ',');
+	  const char *last = (end != NULL) ? end : start + strlen (start);
+	  while (start < last && char_isspace (*start))
+	    {
+	      start++;
+	    }
+	  while (last > start && char_isspace (last[-1]))
+	    {
+	      last--;
+	    }
+	  /* an empty name is kept so that ldr_resolve_repartition_tables () reports it */
+	  args->repartition_tables.emplace_back (start, last - start);
+	  if (end == NULL)
+	    {
+	      break;
+	    }
+	  start = end + 1;
+	}
+    }
+}
+
+/*
+ * ldr_resolve_repartition_tables - check the tables of --repartitioning=LIST and name them as the database does
+ *    return: NO_ERROR, or ER_FAILED when a name is not a table of the database or is a partition
+ *    args(in/out): the names of repartition_tables are replaced with the names of the classes they find
+ *
+ * Note: A name is found as any class name of the loader is, so a name without a user is a name of the user loading.
+ *       The loaders compare the names of the classes they load rows into with the replaced names.
+ */
+static int
+ldr_resolve_repartition_tables (load_args & args)
+{
+  for (std::size_t i = 0; i < args.repartition_tables.size (); i++)
+    {
+      std::string & table = args.repartition_tables[i];
+      DB_OBJECT *class_mop = NULL;
+      int partition_type = DB_NOT_PARTITIONED_CLASS;
+      const char *class_name = NULL;
+
+      er_clear ();
+      if (!table.empty ())
+	{
+	  class_mop = db_find_class (table.c_str ());
+	}
+
+      if (class_mop != NULL && sm_partitioned_class_type (class_mop, &partition_type, NULL, NULL) == NO_ERROR
+	  && partition_type != DB_PARTITION_CLASS)
+	{
+	  class_name = sm_get_ch_name (class_mop);
+	}
+
+      if (class_name == NULL)
+	{
+	  print_er_msg ();
+	  PRINT_AND_LOG_ERR_MSG ("invalid '--%s' option value: %s\n", LOAD_REPARTITIONING_L, table.c_str ());
+	  return ER_FAILED;
+	}
+
+      table = class_name;
+    }
+
+  return NO_ERROR;
 }
 
 static void

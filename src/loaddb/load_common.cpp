@@ -216,6 +216,8 @@ namespace cubload
     , schema_file_list ()
     , cs_mode (false)
     , no_logging_index (false)
+    , repartitioning (false)
+    , repartition_tables ()
   {
     //
   }
@@ -256,6 +258,13 @@ namespace cubload
       }
 
     serializator.pack_bool (no_user_specified_name);
+
+    serializator.pack_bool (repartitioning);
+    serializator.pack_bigint (repartition_tables.size ());
+    for (const std::string &table : repartition_tables)
+      {
+	serializator.pack_string (table);
+      }
   }
 
   void
@@ -302,6 +311,15 @@ namespace cubload
       }
 
     deserializator.unpack_bool (no_user_specified_name);
+
+    deserializator.unpack_bool (repartitioning);
+    size_t repartition_tables_size = 0;
+    deserializator.unpack_bigint (repartition_tables_size);
+    repartition_tables.resize (repartition_tables_size);
+    for (size_t i = 0; i < repartition_tables_size; i++)
+      {
+	deserializator.unpack_string (repartition_tables[i]);
+      }
   }
 
   size_t
@@ -341,6 +359,13 @@ namespace cubload
       }
 
     size += serializator.get_packed_bool_size (size); // no_user_specified_name
+
+    size += serializator.get_packed_bool_size (size); // repartitioning
+    size += serializator.get_packed_bigint_size (size); // repartition_tables size
+    for (const std::string &table : repartition_tables)
+      {
+	size += serializator.get_packed_string_size (table, size);
+      }
 
     return size;
   }

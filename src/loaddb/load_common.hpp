@@ -120,6 +120,11 @@ namespace cubload
     std::string schema_file_list;
     bool cs_mode;
     bool no_logging_index;
+    // --repartitioning: a row named after a partition, or after a missing partition, is loaded into the table of
+    // the target database that holds it (see server_class_installer::locate_class and ldr_find_class)
+    bool repartitioning;
+    // the tables --repartitioning applies to, by the names the target database gives them; empty for all tables
+    std::vector<std::string> repartition_tables;
   };
 
   /*
