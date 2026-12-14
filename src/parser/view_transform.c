@@ -297,6 +297,7 @@ static bool mq_is_analytic_partition_key_term (PARSER_CONTEXT * parser, PT_NODE 
 static bool pt_check_pushable_subquery_select_list (PARSER_CONTEXT * parser, PT_NODE * query, int pos);
 static PT_NODE *pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static bool pt_check_pushable_term (PARSER_CONTEXT * parser, PT_NODE * term, FIND_ID_INFO * infop);
+static PT_NODE *mq_mark_push_shared_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_find_sort_dependent_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg,
 					     int *continue_walk);
 static PT_NODE *mq_find_attr_reference (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
@@ -6911,6 +6912,29 @@ mq_clear_or_derived_marks (PT_NODE * term)
 }
 
 /*
+ * mq_mark_push_shared_pre () - give a scalar subquery of a predicate pushed into a set operation an id of its own: its
+ *				copies in the operands share one XASL (parser_generate_xasl_proc ())
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_mark_push_shared_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (PT_IS_QUERY (node))
+    {
+      node->info.query.flag.push_shared = 1;
+      node->info.query.id = (UINTPTR) (++parser->push_share_count);
+      /* the subqueries in it go with it */
+      *continue_walk = PT_LIST_WALK;
+    }
+
+  return node;
+}
+
+/*
  * mq_copypush_sargable_terms_helper() -
  *   return:
  *   parser(in):
@@ -7070,8 +7094,8 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	  continue;
 	}
 
-      /* a term with a subquery is pushed only into a set operation, and each operand evaluates its own copy of the
-       * subquery: so it must give the same result and no side effect for each evaluation */
+      /* a term with a subquery is pushed only into a set operation, and only if the subquery gives the same result and
+       * no side effect for each evaluation */
       if (pt_check_pushable_term (parser, term, infop)
 	  && (!has_analytic || mq_is_analytic_partition_key_term (parser, term, spec, subquery))
 	  && (!infop->out.subquery_found
@@ -7092,6 +7116,12 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 		}
 	      PT_EXPR_INFO_CLEAR_FLAG (new_term, PT_EXPR_INFO_COPYPUSH);
 	      mq_clear_or_derived_marks (new_term);
+	    }
+	  if (infop->out.subquery_found)
+	    {
+	      /* the set operation runs a subquery of the term once for all its operands */
+	      new_term = parser_walk_tree (parser, new_term, mq_mark_push_shared_pre, NULL, NULL, NULL);
+	      subquery->info.query.flag.push_share_target = 1;
 	    }
 	  push_term_list = parser_append_node (new_term, push_term_list);
 
