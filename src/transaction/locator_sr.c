@@ -11123,13 +11123,19 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
     case LC_FLUSH_INSERT:
     case LC_FLUSH_INSERT_PRUNE:
     case LC_FLUSH_INSERT_PRUNE_VERIFY:
+      /* *INDENT-OFF* */
+      pending.emplace (thread_p);
+      /* *INDENT-ON* */
+
       /* LC_FLUSH_UPDATE falls through into this case, and an update's attr_info holds only the assigned columns,
        * so the partition key need not be there.  An update already runs with the row's own partition as its class. */
       if (LC_IS_FLUSH_INSERT (operation) && pruning_type != DB_NOT_PARTITIONED_CLASS)
 	{
 	  /* The preparation below stores Internal LOB values in the files of attr_info's class (OOS values wait for the
-	   * routed partition), so prune now, or the chains land in the root class' files. locator_insert_force ()
-	   * re-prunes the finished record to the same partition. */
+	   * routed partition), so prune now and have them stored in the partition's files instead of the root's.
+	   * attr_info keeps the root, whose LOB directory takes the BFILE/CFILE files: dropping a partition removes its
+	   * LOB directory, even for rows that moved out of it. locator_insert_force () re-prunes the finished record to
+	   * the same partition. */
 	  OID part_class_oid;
 	  HFID part_hfid;
 
@@ -11146,20 +11152,15 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	      break;
 	    }
 
-	  COPY_OID (&attr_info->class_oid, &part_class_oid);
+	  pending->set_internal_lob_class (part_class_oid);
 	}
 
       /* *INDENT-OFF* */
-      pending.emplace (thread_p);
       if (pruning_type != DB_NOT_PARTITIONED_CLASS)
 	{
 	  pending->set_lob_stubs_not_reusable ();
 	}
       scan = heap_attrinfo_prepare_record (thread_p, attr_info, old_recdes, &*pending, true, reuse_oos_stubs);
-
-      /* the insert below starts from the class the statement named and prunes the record itself */
-      COPY_OID (&attr_info->class_oid, &class_oid);
-
       if (scan != S_SUCCESS)
 	{
 	  error_code = ER_FAILED;

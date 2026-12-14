@@ -125,6 +125,18 @@ class heap_pending_record
     {
       return !m_lob_stubs_not_reusable;
     }
+    // A partitioned table's INSERT lays the row out with the root's attr_info, so its BFILE/CFILE files go to the
+    // root's LOB directory, which partition DDL does not remove. Its internal LOB chains go to the partition the row
+    // is routed to.
+    void set_internal_lob_class (const OID &class_oid)
+    {
+      m_internal_lob_class = class_oid;
+    }
+    // The class whose internal LOB file takes the chains the record writes: the one set above, else attr_class.
+    const OID *internal_lob_class (const OID *attr_class) const
+    {
+      return OID_ISNULL (&m_internal_lob_class) ? attr_class : &m_internal_lob_class;
+    }
 
   private:
     struct retained_value
@@ -136,6 +148,7 @@ class heap_pending_record
     record_descriptor m_record;
     oos_small_vector<retained_value, 4> m_values;
     OID m_reused_stubs_class = OID_INITIALIZER;
+    OID m_internal_lob_class = OID_INITIALIZER;
     std::vector<int> m_reused_lob_attrs;
     bool m_lob_stubs_not_reusable = false;
     THREAD_ENTRY *m_scratch_owner = nullptr;
