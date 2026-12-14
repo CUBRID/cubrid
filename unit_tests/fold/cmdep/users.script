@@ -1,0 +1,90 @@
+# users created, changed and dropped, the second user of each kind changing itself (test_fold_cmdep.cpp)
+@cm_ts_create_user
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+username	u4
+userpass	x4
+open	groups
+group	g1
+group	g2
+close	groups
+open	addmembers
+member	u3
+close	addmembers
+open	authorization
+dba.tpk	3
+dba.tdef	259
+dba.v1	1
+db_root	1
+close	authorization
+@cm_ts_create_user
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+username	u5
+userpass	__NULL__
+@cm_ts_create_user
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+username	u1
+userpass	zz
+@cm_ts_update_user
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+username	u4
+userpass	y4
+open	groups
+group	g2
+close	groups
+open	authorization
+dba.tfk	1
+dba.tpk	257
+close	authorization
+@cm_ts_update_user
+_DBNAME	@DB@
+_DBID	u1
+_DBPASSWD	p1
+username	u1
+userpass	p1new
+@cm_ts_update_user
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+username	nosuch
+@cm_ts_update_user
+_DBNAME	@DB@
+_DBID	u2
+_DBPASSWD	p2
+username	u2
+userpass	p2new
+open	groups
+group	public
+close	groups
+@cm_ts_userinfo
+dbname	@DB@
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+@cm_tsDBMTUserLogin
+targetid	t4
+dbname	@DB@
+dbuser	u4
+dbpasswd	y4
+@cm_ts_delete_user
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+username	u4
+@cm_ts_delete_user
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+username	nosuch
+@cm_ts_userinfo
+dbname	@DB@
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD

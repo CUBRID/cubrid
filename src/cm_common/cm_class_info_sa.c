@@ -90,7 +90,8 @@ class_info (int argc, char *argv[], int opt_begin)
     }
 
   putenv ((char *) "CUBRID_ERROR_LOG=NULL");
-  close (2);
+  /* fd 2 stays open on /dev/null: closed, the next file or socket opened (output file, PL server) took it */
+  freopen ("/dev/null", "w", stderr);
 
   dbname = argv[opt_begin++];
   dbname = (dbname) ? dbname : "";

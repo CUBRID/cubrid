@@ -1,0 +1,11 @@
+@cm_tsDBMTUserLogin rc=1000 err=
+targetid:t1
+dbname:fcmdep
+authority:isdba
+@cm_tsDBMTUserLogin rc=1000 err=
+targetid:t2
+dbname:fcmdep
+authority:isnotdba
+@cm_tsDBMTUserLogin rc=1320 err=Invalid username or password.
+targetid:t3
+dbname:fcmdep

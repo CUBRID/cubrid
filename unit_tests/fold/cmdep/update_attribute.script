@@ -1,0 +1,69 @@
+# an attribute renamed, indexed, made unique, not null and given a default (test_fold_cmdep.cpp)
+@cm_ts_update_attribute
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tpk
+oldattributename	d
+newattributename	d2
+category	instance
+index	n
+notnull	y
+unique	n
+@cm_ts_update_attribute
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tpk
+oldattributename	f
+newattributename	f
+category	instance
+index	y
+unique	y
+default	'zz'
+@cm_ts_update_attribute
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.sh
+oldattributename	cnt
+newattributename	cnt
+category	class
+default	5
+@cm_ts_update_attribute
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tpk
+oldattributename	e
+newattributename	e
+category	instance
+notnull	y
+unique	y
+@cm_ts_update_attribute
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tpk
+oldattributename	b
+newattributename	b
+category	instance
+notnull	n
+index	y
+@cm_ts_update_attribute
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.tpk
+oldattributename	c
+newattributename	c
+category	instance
+unique	n
+@cm_ts_update_attribute
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD
+classname	dba.nosuch
+oldattributename	a
+newattributename	a
+category	instance

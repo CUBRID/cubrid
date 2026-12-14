@@ -232,6 +232,23 @@ foreach(stage s0 a1 a2 a3 a4 a5 a6 a7 a8)
   fold_item(test_fold_wire_${stage} test_fold_wire 60 "Cases/FoldWire.Statement/${stage}_*")
 endforeach()
 
+# CUBRID Manager's database tasks in libcmdep (#718): test_fold_cmdep.cpp, cmdep/, golden/cmdep/; fold_cmdep_run runs
+# a script of tasks through the library
+add_executable(fold_cmdep_run fold_cmdep_run.c)
+target_link_libraries(fold_cmdep_run PRIVATE ${CMAKE_DL_LIBS})
+fold_binary(test_fold_cmdep)
+add_dependencies(test_fold_cmdep fold_cmdep_run)
+target_compile_definitions(test_fold_cmdep PRIVATE FOLD_CMDEP_RUN="$<TARGET_FILE:fold_cmdep_run>")
+fold_item(test_fold_cmdep_login test_fold_cmdep 60 "FoldCmdep.Login:FoldCmdep.NeedsNoClientLibrary")
+fold_item(test_fold_cmdep_userinfo test_fold_cmdep 60 "FoldCmdep.Userinfo")
+fold_item(test_fold_cmdep_class_info test_fold_cmdep 60 "FoldCmdep.ClassInfo")
+fold_item(test_fold_cmdep_class test_fold_cmdep 60 "FoldCmdep.Class")
+fold_item(test_fold_cmdep_triggerinfo test_fold_cmdep 60 "FoldCmdep.Triggerinfo")
+fold_item(test_fold_cmdep_optimizedb test_fold_cmdep 60 "FoldCmdep.Optimizedb")
+fold_item(test_fold_cmdep_users test_fold_cmdep 60 "FoldCmdep.Users")
+fold_item(test_fold_cmdep_update_attribute test_fold_cmdep 60 "FoldCmdep.UpdateAttribute")
+fold_item(test_fold_cmdep_server_down test_fold_cmdep 60 "FoldCmdep.ServerDown")
+
 # The command tools that look a running server up: test_fold_util_lookup.cpp, golden/util_lookup/
 fold_binary(test_fold_util_lookup)
 fold_item(test_fold_util_lookup_lockdb test_fold_util_lookup 60 "FoldUtilLookup.Lockdb")

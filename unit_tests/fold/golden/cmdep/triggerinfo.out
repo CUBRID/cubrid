@@ -1,0 +1,96 @@
+@cm_ts_get_triggerinfo rc=1000 err=
+dbname:fcmdep
+open:triggerlist
+open:triggerinfo
+name:dba.tr5
+eventtype:COMMIT
+action:PRINT 'commit'
+actiontime:BEFORE
+status:ACTIVE
+priority:0.00000
+close:triggerinfo
+open:triggerinfo
+name:dba.tr4
+eventtype:STATEMENT INSERT
+action:update [dba.tcnt] [dba.tcnt] set [dba.tcnt].[n]=[dba.tcnt].[n]+1
+target_class:dba.tfk
+actiontime:AFTER
+status:ACTIVE
+priority:0.00000
+close:triggerinfo
+open:triggerinfo
+name:dba.tr3
+eventtype:DELETE
+action:INVALIDATE TRANSACTION
+target_class:dba.tpk
+actiontime:DEFERRED
+status:INACTIVE
+priority:2.50000
+close:triggerinfo
+open:triggerinfo
+name:dba.tr2
+conditiontime:AFTER
+eventtype:UPDATE
+action:PRINT 'hi'
+target_class:dba.tpk
+target_att:a
+condition:[obj].[a]>10
+actiontime:AFTER
+status:ACTIVE
+priority:0.00000
+comment:c2
+close:triggerinfo
+open:triggerinfo
+name:dba.tr1
+eventtype:INSERT
+action:REJECT
+target_class:dba.tpk
+actiontime:BEFORE
+status:ACTIVE
+priority:0.00000
+close:triggerinfo
+close:triggerlist
+@cm_ts_get_triggerinfo rc=1000 err=
+dbname:fcmdep
+open:triggerlist
+open:triggerinfo
+name:dba.tr4
+eventtype:STATEMENT INSERT
+action:update [dba.tcnt] [dba.tcnt] set [dba.tcnt].[n]=[dba.tcnt].[n]+1
+target_class:dba.tfk
+actiontime:AFTER
+status:ACTIVE
+priority:0.00000
+close:triggerinfo
+open:triggerinfo
+name:dba.tr3
+eventtype:DELETE
+action:INVALIDATE TRANSACTION
+target_class:dba.tpk
+actiontime:DEFERRED
+status:INACTIVE
+priority:2.50000
+close:triggerinfo
+open:triggerinfo
+name:dba.tr2
+conditiontime:AFTER
+eventtype:UPDATE
+action:PRINT 'hi'
+target_class:dba.tpk
+target_att:a
+condition:[obj].[a]>10
+actiontime:AFTER
+status:ACTIVE
+priority:0.00000
+comment:c2
+close:triggerinfo
+open:triggerinfo
+name:dba.tr1
+eventtype:INSERT
+action:REJECT
+target_class:dba.tpk
+actiontime:BEFORE
+status:ACTIVE
+priority:0.00000
+close:triggerinfo
+close:triggerlist

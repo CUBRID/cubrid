@@ -1,0 +1,17 @@
+# with the server stopped: the stand-alone helpers cub_jobsa and cub_sainfo, and cubrid optimizedb (test_fold_cmdep.cpp)
+@cm_ts_get_triggerinfo
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD	
+@cm_ts_class_info
+_DBNAME	@DB@
+_DBID	dba
+_DBPASSWD	
+@cm_tsDBMTUserLogin
+targetid	t1
+dbname	@DB@
+dbuser	u3
+dbpasswd	
+@cm_ts_optimizedb
+_DBNAME	@DB@
+classname	tpk
