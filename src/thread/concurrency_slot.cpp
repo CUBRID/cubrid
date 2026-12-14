@@ -544,6 +544,21 @@ namespace cubthread
     return slot;
   }
 
+  std::unique_ptr<concurrency_slot>
+  concurrency_slot_pool::drop_surplus_slot (std::unique_ptr<concurrency_slot> slot)
+  {
+    assert (slot && slot->m_owner_pool == this);
+
+    std::unique_lock<std::mutex> ulock (*m_mutex);
+
+    if (m_target_count < m_slot_count)
+      {
+	slot.reset ();
+	m_slot_count--;
+      }
+    return slot;
+  }
+
   std::vector<std::unique_ptr<concurrency_slot>>
       concurrency_slot_pool::borrow_surplus_slots (const std::chrono::time_point<std::chrono::steady_clock> &now)
   {
@@ -951,6 +966,14 @@ namespace cubthread
       {
 	auto slot = std::move (slots.back ());
 	slots.pop_back ();
+
+	// a core that does not need the slot could keep it long after the load that made it
+	concurrency_slot_pool *owner = slot->get_owner_pool ();
+	slot = owner->drop_surplus_slot (std::move (slot));
+	if (!slot)
+	  {
+	    continue;
+	  }
 
 	auto pool = static_cast<concurrency_slot_pool *> (scores[i++ % scores.size ()].first);
 	pool->release_slot (std::move (slot));

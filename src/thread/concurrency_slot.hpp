@@ -150,6 +150,8 @@ namespace cubthread
       void release_slot (std::unique_ptr<concurrency_slot> slot, std::unique_lock<std::mutex> &ulock);
 
       std::unique_ptr<concurrency_slot> return_slot (std::unique_ptr<concurrency_slot> slot, bool force);
+      // ends a slot of this pool when the pool has more than its target, and returns any other slot
+      std::unique_ptr<concurrency_slot> drop_surplus_slot (std::unique_ptr<concurrency_slot> slot);
 
       std::vector<std::unique_ptr<concurrency_slot>>
 	  borrow_surplus_slots (const std::chrono::time_point<std::chrono::steady_clock> &now);
