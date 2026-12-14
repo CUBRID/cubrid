@@ -93,6 +93,7 @@
 #include "memoize.hpp"
 #include "memory_private_allocator.hpp"
 #include "ftab_set.hpp"
+#include "fault_injection.h"
 
 #if SERVER_MODE && !WINDOWS
 #include "px_parallel.hpp"	/* parallel_query::compute_parallel_degree */
@@ -21165,14 +21166,30 @@ scan_targets:
 		  int i;
 		  RECDES recdes = RECDES_INITIALIZER;
 
-		  /* read lob attributes: the force scan cache does not keep the page fixed after the read, so copy the
-		   * record (into the scan cache area), as locator_delete_force () does with it */
+		  /* Only a row of a subclass gets here: crt_del_lob_info holds the subclass's LOB attributes whose
+		   * origin is not the class the DELETE names (pt_to_delete_xasl ()); that class's LOBs come in the select
+		   * list. A DELETE over a class hierarchy locks its rows at select (pt_upd_del_reevaluates_at_force ()
+		   * refuses a flat_entity_list of more than one class), so the version read here is the one deleted
+		   * below.
+		   * The force scan cache does not keep the page fixed after the read, so copy the record into the scan
+		   * cache area, as locator_delete_force () does. recdes is valid only until locator_attribute_info_force
+		   * () below reuses that area. */
 		  scan_code =
 		    heap_get_visible_version (thread_p, oid, class_oid, &recdes, internal_class->scan_cache, COPY,
 					      NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 		  if (scan_code == S_ERROR)
 		    {
 		      GOTO_EXIT_ON_ERROR;
+		    }
+		  /* the row is locked and the force scan cache has no snapshot */
+		  assert (scan_code == S_SUCCESS);
+		  if (FI_INSERTED (FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD))
+		    {
+		      /* lets a test compact the row's page between the read and the decoding below */
+		      int hold_seconds = 5;
+
+		      (void) FI_TEST_ARG (thread_p, FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD, &hold_seconds,
+					  FI_INIT_STATE);
 		    }
 		  if (scan_code == S_SUCCESS)
 		    {
