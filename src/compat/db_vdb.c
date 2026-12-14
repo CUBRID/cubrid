@@ -5496,6 +5496,12 @@ db_make_deferred_plan (PARSER_CONTEXT * parser, PT_NODE * statement)
   err = do_prepare_statement (parser, statement);
   if (err != NO_ERROR)
     {
+      if (statement->xasl_id == NULL)
+	{
+	  /* still without a plan: an execution of this statement tried again makes it, it does not run without one */
+	  statement->flag.plan_deferred = 1;
+	  statement->flag.hv_pred_plan_unpeeked = 1;
+	}
       return err;
     }
   if (statement->flag.hv_pred_plan_unpeeked && statement->xasl_id != NULL && parser->flag.set_host_var)
@@ -5524,7 +5530,20 @@ db_plan_first_values (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       return db_make_deferred_plan (parser, statement);
     }
-  statement->flag.plan_deferred = 0;
+  if (statement->flag.plan_deferred)
+    {
+      int err;
+
+      /* with the hint: the plan of these values, replacing what the cache holds */
+      statement->flag.plan_deferred = 0;
+      err = do_replan_statement_with_bind_peek (parser, statement);
+      if (err != NO_ERROR && statement->xasl_id == NULL)
+	{
+	  statement->flag.plan_deferred = 1;
+	  statement->flag.hv_pred_plan_unpeeked = 1;
+	}
+      return err;
+    }
   return do_replan_statement_with_bind_peek (parser, statement);
 }
 
