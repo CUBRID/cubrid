@@ -90,6 +90,7 @@ static int is_covered_access_term (QO_TERM *);
 static int is_covered_if_term (QO_TERM *);
 static bool qo_scan_locks_rows (QO_PLAN * plan);
 static int is_lock_scan_filter_term (QO_TERM *);
+static PT_NODE *qo_assigns_session_variable (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static int is_lock_scan_if_term (QO_TERM *);
 static int is_lock_scan_covered_if_term (QO_TERM *);
 static void add_lock_scan_filter_terms (QO_ENV * env, QO_PLAN * plan, PT_NODE ** predp);
@@ -1619,13 +1620,47 @@ qo_scan_locks_rows (QO_PLAN * plan)
  *	 row-locking scan evaluates only after it has locked the row: a statement no row satisfies then waits for the
  *	 locks other transactions hold on rows it does not change (CBRD-28797). Such a term may be evaluated in the scan
  *	 as well, unless it runs a subquery or may wait itself (QO_TERM_MAY_WAIT): the scan evaluates its data filter
- *	 with the page latched
+ *	 with the page latched. Nor does one that assigns a session variable (qo_assigns_session_variable ()): the
+ *	 data filter runs on a row the if_pred never sees (one the terms on the columns leave unknown) and runs again
+ *	 when the row locked is a version newer than the one read (scan_next_heap_scan_rows ()), so the assignment
+ *	 would run more times than the if_pred runs it
  */
 static int
 is_lock_scan_filter_term (QO_TERM * term)
 {
-  return (QO_TERM_CLASS (term) == QO_TC_OTHER && bitset_is_empty (&(QO_TERM_NODES (term)))
-	  && bitset_is_empty (&(QO_TERM_SUBQUERIES (term))) && !QO_TERM_IS_FLAGED (term, QO_TERM_MAY_WAIT));
+  bool assigns = false;
+
+  if (QO_TERM_CLASS (term) != QO_TC_OTHER || !bitset_is_empty (&(QO_TERM_NODES (term)))
+      || !bitset_is_empty (&(QO_TERM_SUBQUERIES (term))) || QO_TERM_IS_FLAGED (term, QO_TERM_MAY_WAIT))
+    {
+      return false;
+    }
+
+  (void) parser_walk_tree (QO_ENV_PARSER (QO_TERM_ENV (term)), QO_TERM_PT_EXPR (term), qo_assigns_session_variable,
+			   &assigns, NULL, NULL);
+  return !assigns;
+}
+
+/*
+ * qo_assigns_session_variable () - parser_walk_tree callback looking for a session variable assignment (@v := ...)
+ *   return:
+ *   parser(in):
+ *   tree(in):
+ *   arg(in/out): bool *, set when one is found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_assigns_session_variable (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (tree != NULL && tree->node_type == PT_EXPR && tree->info.expr.op == PT_DEFINE_VARIABLE)
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return tree;
 }
 
 /*
