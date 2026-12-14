@@ -38,6 +38,7 @@
 #include "object_primitive.h"
 #include "query_aggregate.hpp"
 #include "query_hash_join.h"
+#include "query_hash_lookup.hpp"
 #include "query_opfunc.h"
 #include "scope_exit.hpp"
 #include "page_buffer.h"
@@ -122,6 +123,14 @@ namespace parallel_scan
     /* inject precomputed scalar values and table subquery lists into this block and any enclosing parent block
      * linked via precomp_parent. */
     err_code = m_pre_execution_info->inject_precomp_into_clone (m_xasl, m_injected_precomps);
+    if (err_code != NO_ERROR)
+      {
+	return err_code;
+      }
+
+    /* after clone_xasl () made the clone and before the worker's scan evaluates a term, so every lookup of the clone
+     * reads the leader's hash */
+    err_code = bind_lookup_lists (thread_ref);
     if (err_code != NO_ERROR)
       {
 	return err_code;
@@ -442,6 +451,7 @@ namespace parallel_scan
 	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
 	  {
 	    m_trace_handler->m_trace_storage_for_sibling_xasl.merge_xasl_tree (m_xasl);
+	    merge_lookup_stats ();
 	  }
 	/* this clone's compiled programs are still alive here (qexec_clear_xasl () below frees them) */
 	m_trace_handler->add_expr_compile_dump (m_xasl, m_scan_id);
@@ -520,6 +530,9 @@ namespace parallel_scan
     pre_execution_info::restore_cte_lists (m_borrowed_ctes);
     if (m_xasl != nullptr)
       {
+	/* after the scan above ended and before the clear below: qexec_clear_xasl () would free the leader's tables
+	 * with the clone's hashes */
+	unbind_lookup_lists (thread_ref);
 	if (!m_uses_xasl_clone)
 	  {
 	    /* A worker XASL that is not a cached clone is freed right below, so its compiled expression
@@ -1525,6 +1538,140 @@ namespace parallel_scan
 	    (void) drain_slot_oids (thread_ref, stop);
 	  }
       }
+  }
+
+  /*
+   * bind_lookup_lists () - lend the leader's hashes to the clone's list subqueries of IN or NOT IN terms
+   *   return: error code
+   *   thread_ref(in): the worker's thread entry
+   *
+   * Behavior:
+   *   - The subqueries are those of the terms the clone's scans evaluate (hash_lookup_for_each_subquery ()), which
+   *     may belong to the enclosing block (a hash join input's term).
+   *   - The leader built the hash of each such subquery whose list can get one as it executed the subquery
+   *     (eval_hash_lookup_prepare ()).
+   *   - The clone's term reads the leader's list, which initialize () lends to every uncorrelated table subquery
+   *     (inject_precomp_into_clone (), CBRD-28426), so the clone borrows the hash over that list in place of building
+   *     one itself.
+   *   - unbind_lookup_lists () gives the hashes back.
+   *
+   * Steps (each subquery):
+   *   Step 1: leave a subquery of no IN or NOT IN term, or one the leader did not execute.
+   *   Step 2: borrow the leader's table (hash_lookup_bind_clone ()).
+   */
+  template <RESULT_TYPE result_type, SCAN_TYPE ST>
+  int task<result_type, ST>::bind_lookup_lists (cubthread::entry &thread_ref)
+  {
+    assert (m_xasl != nullptr);
+    assert (m_orig_xasl != nullptr);
+
+    for (xasl_node *clone_node = m_xasl; clone_node != nullptr; clone_node = clone_node->scan_ptr)
+      {
+	int err_code = hash_lookup_for_each_subquery (clone_node, [this, &thread_ref] (xasl_node *clone_subquery)
+	{
+	  /* Step 1: a subquery of an IN or NOT IN term that the leader executed */
+	  const ALSM_EVAL_TERM *term = hash_lookup_get_term (clone_subquery);
+	  if (term == nullptr)
+	    {
+	      return NO_ERROR;
+	    }
+
+	  xasl_node *leader_subquery = find_leader_subquery (clone_subquery);
+	  if (leader_subquery == nullptr || leader_subquery->status != XASL_SUCCESS)
+	    {
+	      /* the leader did not execute it: the clone executes it as the term reads it */
+	      return NO_ERROR;
+	    }
+
+	  /* Step 2: the leader's table, a copy of the leader's tuples: the term reads the subquery's list object, which
+	   * inject_precomp_into_clone () gave the leader's list, whichever operand of the subquery the term is (an
+	   * aggregate compiles its argument twice, CBRD-28426) */
+	  assert (term->elemset->value.srlist_id->list_id == clone_subquery->list_id);
+
+	  return hash_lookup_bind_clone (&thread_ref, clone_subquery, leader_subquery);
+	});
+	if (err_code != NO_ERROR)
+	  {
+	    return err_code;
+	  }
+      }
+
+    ASSERT_NO_ERROR_OR_INTERRUPTED ();
+    return NO_ERROR;
+  }
+
+  /*
+   * unbind_lookup_lists () - give the leader's hashes back and free the clone's, before the clone is cleared
+   *   thread_ref(in): the worker's thread entry
+   *
+   * Reason:
+   *   - qexec_clear_xasl () frees a hash with the clone's table, and the table a clone borrowed is the leader's.
+   *   - qexec_clear_xasl () of the clone does not reach a subquery of the enclosing block.
+   */
+  template <RESULT_TYPE result_type, SCAN_TYPE ST>
+  void task<result_type, ST>::unbind_lookup_lists (cubthread::entry &thread_ref)
+  {
+    assert (m_xasl != nullptr);
+
+    for (xasl_node *clone_node = m_xasl; clone_node != nullptr; clone_node = clone_node->scan_ptr)
+      {
+	(void) hash_lookup_for_each_subquery (clone_node, [this, &thread_ref] (xasl_node *clone_subquery)
+	{
+	  hash_lookup_unbind_clone (&thread_ref, clone_subquery, find_leader_subquery (clone_subquery));
+	  return NO_ERROR;
+	});
+      }
+  }
+
+  /*
+   * merge_lookup_stats () - merge the hash lookup stats of the clone's subqueries into the leader's nodes
+   *
+   * Reason:
+   *   The subqueries of a hash join input's terms belong to the enclosing block, which merge_xasl_tree () does not
+   *   reach (trace_storage_for_sibling_xasl::merge_lookup_stats ()).
+   */
+  template <RESULT_TYPE result_type, SCAN_TYPE ST>
+  void task<result_type, ST>::merge_lookup_stats ()
+  {
+    assert (m_xasl != nullptr);
+
+    for (xasl_node *clone_node = m_xasl; clone_node != nullptr; clone_node = clone_node->scan_ptr)
+      {
+	(void) hash_lookup_for_each_subquery (clone_node, [this] (xasl_node *clone_subquery)
+	{
+	  xasl_node *leader_subquery = find_leader_subquery (clone_subquery);
+	  if (leader_subquery != nullptr)
+	    {
+	      m_trace_handler->m_trace_storage_for_sibling_xasl.merge_lookup_stats (leader_subquery, clone_subquery);
+	    }
+	  return NO_ERROR;
+	});
+      }
+  }
+
+  /*
+   * find_leader_subquery () - the leader's node of a clone's subquery
+   *   return: the node, or nullptr when the leader has none
+   *   clone_subquery(in): the clone's subquery
+   *
+   * Reason:
+   *   The clone is unpacked from the stream the leader's tree was, so a node keeps its header.id. A subquery of the
+   *   enclosing block lies outside the leader's scan block, so the search goes up its precomp_parent links as
+   *   inject_precomp_into_clone () does.
+   */
+  template <RESULT_TYPE result_type, SCAN_TYPE ST>
+  xasl_node *task<result_type, ST>::find_leader_subquery (const xasl_node *clone_subquery) const
+  {
+    for (xasl_node *leader_block = m_orig_xasl; leader_block != nullptr; leader_block = leader_block->precomp_parent)
+      {
+	xasl_node *leader_subquery = xasl_find_by_id (leader_block, clone_subquery->header.id);
+	if (leader_subquery != nullptr)
+	  {
+	    return leader_subquery;
+	  }
+      }
+
+    return nullptr;
   }
 
   /* Explicit template instantiations */
