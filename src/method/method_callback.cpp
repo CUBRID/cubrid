@@ -42,6 +42,8 @@
 #include "schema_manager.h"
 #include "network_callback_cl.hpp"
 
+#include <algorithm>
+
 #if defined (SERVER_MODE)
 #include "client_session_context.hpp"
 #endif
@@ -1249,6 +1251,7 @@ exit:
       {
 	m_query_handlers.push_back (handler);
       }
+    m_live_query_handlers++;
 
     return handler;
   }
@@ -1293,6 +1296,7 @@ exit:
 
 	    m_deferred_query_free_handler.push_back (m_query_handlers[id]);
 	    m_query_handlers[id] = nullptr;
+	    m_live_query_handlers--;
 	  }
 	else
 	  {
@@ -1304,6 +1308,15 @@ exit:
   void
   callback_handler::free_query_handle_all (bool is_free)
   {
+    /* every transaction end of a session comes here, most of them with no handle */
+    if (m_live_query_handlers == 0)
+      {
+	assert (std::all_of (m_query_handlers.begin (), m_query_handlers.end (), [] (const query_handler *h)
+	{
+	  return h == nullptr;
+	}));
+	return;
+      }
     for (int i = 0; i < (int) m_query_handlers.size(); i++)
       {
 	free_query_handle (i, is_free);
@@ -1339,6 +1352,7 @@ exit:
 	  }
       }
     m_query_handlers.clear ();
+    m_live_query_handlers = 0;
 
     m_sql_handler_map.clear ();
     m_qid_handler_map.clear ();
@@ -1429,23 +1443,19 @@ exit:
   bool
   callback_handler::has_retained_resources () const
   {
-    if (!m_deferred_query_free_handler.empty () || !m_data_queue.empty ())
-      {
-	return true;
-      }
-    for (const query_handler *h : m_query_handlers)
-      {
-	if (h != nullptr)
-	  {
-	    return true;
-	  }
-      }
-    return false;
+    return !m_deferred_query_free_handler.empty () || !m_data_queue.empty () || m_live_query_handlers > 0;
   }
 }
 
 #if defined (SERVER_MODE)
 #if defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test checks that the count of live handles the handler keeps agrees with its table */
+bool
+bridge_method_callback_count_agrees (client_session_context *ctx)
+{
+  return ctx->method_callback_handler == nullptr || ctx->method_callback_handler->bridge_count_agrees ();
+}
+
 /* a unit test counts the query handles a session's handler holds and has deferred */
 void
 bridge_method_callback_handles (client_session_context *ctx, int *live, int *deferred)

@@ -64,6 +64,7 @@
 
 // under CUBRID_UNIT_TEST_ENABLED: method_callback.cpp, px_scan_task.cpp
 extern void bridge_method_callback_handles (client_session_context * ctx, int *live, int *deferred);
+extern bool bridge_method_callback_count_agrees (client_session_context * ctx);
 extern XASL_UNPACK_INFO *bridge_px_scan_unpack_source (QMGR_QUERY_ENTRY * query_entry, THREAD_ENTRY * main_thread_p);
 
 namespace
@@ -824,6 +825,12 @@ namespace
 	    if (m_session[s].ctx != nullptr && at (model, "cst", s) == "live" && at (model, "sst", s) != "none")
 	      {
 		bridge_method_callback_handles (m_session[s].ctx, &live, &deferred);
+		// the count a transaction end and the session's yield check read instead of the table
+		if (!bridge_method_callback_count_agrees (m_session[s].ctx))
+		  {
+		    why = " the handler of " + th.name + " counts other live handles than its table holds";
+		    return false;
+		  }
 		// (a prepare that failed keeps its handler, which holds no statement: the model's TErr makes no handle)
 		// the model's Loc: the session's handler, or the one process handler of the mutant process_handler
 		const std::string loc = m_process_handler ? "0" : std::to_string (s);

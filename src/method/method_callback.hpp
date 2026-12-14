@@ -84,6 +84,15 @@ namespace cubmethod
 	    *live += h != nullptr ? 1 : 0;
 	  }
       }
+      bool bridge_count_agrees () const
+      {
+	int entries = 0;
+	for (const query_handler *h : m_query_handlers)
+	  {
+	    entries += h != nullptr ? 1 : 0;
+	  }
+	return entries == m_live_query_handlers;
+      }
 #endif
 
       void clear_all_query_handlers ();
@@ -131,6 +140,7 @@ namespace cubmethod
       error_context m_error_ctx;
 
       std::vector<query_handler *> m_query_handlers;
+      int m_live_query_handlers = 0;	/* the entries of m_query_handlers that are not nullptr */
       oid_handler *m_oid_handler;
 
       std::queue <cubmem::extensible_block> m_data_queue;
