@@ -614,6 +614,9 @@ struct log_tdes
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
   INT64 ddl_start_time;		/* query_start_time of the DDL, given back when a query run by the DDL ends */
 
+  UINT64 commit_batch_epoch;	/* epoch of the broadcast that ended this index's last flush wait, 0 if none did,
+				 * kept across transactions: the next flush wait is a return while it is current */
+
 #if defined (SERVER_MODE)
   tx_exec_token exec_token;	/* one request at a time runs the transaction (logtb_exec_begin ()) */
   // *INDENT-OFF*
