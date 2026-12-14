@@ -9250,6 +9250,10 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
    * released in pgbuf_lock_page (). */
   if (pgbuf_lock_page (thread_p, hash_anchor, vpid) != PGBUF_LOCK_HOLDER)
     {
+      if (fetch_mode != NEW_PAGE && thread_p != NULL && !pgbuf_is_temporary_volume (vpid->volid))
+	{
+	  thread_p->pgbuf_io_read_cnt++;
+	}
       if (perf)
 	{
 	  if (perf->is_perf_tracking)
@@ -9313,6 +9317,11 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 
   if (fetch_mode != NEW_PAGE)
     {
+      if (thread_p != NULL && !pgbuf_is_temporary_volume (vpid->volid))
+	{
+	  thread_p->pgbuf_io_read_cnt++;
+	}
+
       /* Record number of reads in statistics */
       perfmon_inc_stat_for_trace (thread_p, PSTAT_PB_NUM_IOREADS);
 

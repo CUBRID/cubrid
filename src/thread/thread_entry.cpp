@@ -89,6 +89,7 @@ namespace cubthread
     , pgbuf_fix_req_cnt (0)
     , pgbuf_pg_unfix_cnt (0)
     , type (TT_NONE)
+    , pgbuf_io_read_cnt (0)
     , emulate_tid ()
     , client_id (-1)
     , tran_index (NULL_TRAN_INDEX)

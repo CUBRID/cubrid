@@ -3311,6 +3311,8 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->nl_slice = NULL;
   isidp->nl_slice_ahead = 0;
   isidp->nl_keep_index = false;
+  isidp->nl_miss_notify = NULL;
+  isidp->nl_miss_arg = NULL;
 
   if (scan_init_indx_coverage (thread_p, coverage_enabled, output_val_list, regu_val_list, vd, query_id,
 			       root_header->node.max_key_len, func_index_col_id, &(isidp->indx_cov)) != NO_ERROR)
@@ -3737,6 +3739,8 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->nl_slice = NULL;
   isidp->nl_slice_ahead = 0;
   isidp->nl_keep_index = false;
+  isidp->nl_miss_notify = NULL;
+  isidp->nl_miss_arg = NULL;
 
   if (scan_init_indx_coverage (thread_p, false, NULL, NULL, vd, query_id, root_header->node.max_key_len,
 			       func_index_col_id, &(isidp->indx_cov)) != NO_ERROR)
@@ -8740,19 +8744,27 @@ scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SC
       recdes.data = NULL;
     }
 
-  if (copy_recdes != NULL)
-    {
-      sp_scan =
-	heap_scan_get_visible_version (thread_p, isidp->curr_oidp, &isidp->scan_cache.node.class_oid, &recdes,
-				       copy_recdes, &isidp->scan_cache, scan_id->fixed, NULL_CHN,
-				       HEAP_RECDES_DONT_CONSUME_RAW_BYTES, true);
-    }
-  else
-    {
-      sp_scan =
-	heap_get_visible_version (thread_p, isidp->curr_oidp, NULL, &recdes, &isidp->scan_cache, scan_id->fixed,
-				  NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
-    }
+  {
+    UINT64 io_before = (thread_p != NULL) ? thread_p->pgbuf_io_read_cnt : 0;
+
+    if (copy_recdes != NULL)
+      {
+	sp_scan =
+	  heap_scan_get_visible_version (thread_p, isidp->curr_oidp, &isidp->scan_cache.node.class_oid, &recdes,
+					 copy_recdes, &isidp->scan_cache, scan_id->fixed, NULL_CHN,
+					 HEAP_RECDES_DONT_CONSUME_RAW_BYTES, true);
+      }
+    else
+      {
+	sp_scan =
+	  heap_get_visible_version (thread_p, isidp->curr_oidp, NULL, &recdes, &isidp->scan_cache, scan_id->fixed,
+				    NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+      }
+    if (unlikely (thread_p != NULL && thread_p->pgbuf_io_read_cnt != io_before) && isidp->nl_miss_notify != NULL)
+      {
+	isidp->nl_miss_notify (isidp->nl_miss_arg);
+      }
+  }
   if (sp_scan == S_SNAPSHOT_NOT_SATISFIED)
     {
       if (SCAN_IS_INDEX_COVERED (isidp))

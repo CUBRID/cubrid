@@ -445,6 +445,8 @@ struct indx_scan_id
   int nl_slice_ahead;		/* ... and how many of the first of them the join told the OS about */
   bool nl_keep_index;		/* the index stays where the collect of a held outer row stopped, in a key with more
 				 * OIDs than one buffer, while the rows held ahead of it are joined from their OIDs */
+  void (*nl_miss_notify) (void *);	/* called on a heap page buffer miss, to wake a batched nested-loop join */
+  void *nl_miss_arg;		/* ... argument for nl_miss_notify */
   /* Parallel index scan pending state. Set in scan_open_parallel_index_scan when the spec is
    * parallel-eligible; consumed by scan_start_scan to attempt the promotion after
    * qexec_evaluate_aggregates_optimize has had a chance to set need_count_only. NULL means
@@ -513,6 +515,8 @@ struct parallel_index_scan_id
   OID *nl_slice;		/* mirror of INDX_SCAN_ID::nl_slice */
   int nl_slice_ahead;		/* mirror of INDX_SCAN_ID::nl_slice_ahead */
   bool nl_keep_index;		/* mirror of INDX_SCAN_ID::nl_keep_index */
+  void (*nl_miss_notify) (void *);	/* mirror of INDX_SCAN_ID::nl_miss_notify */
+  void *nl_miss_arg;		/* mirror of INDX_SCAN_ID::nl_miss_arg */
   void *parallel_pending;	/* mirror of INDX_SCAN_ID::parallel_pending */
   INDX_GBY_SKIP *gby_skip;	/* mirror of INDX_SCAN_ID::gby_skip */
   bool bitmap_planned;		/* mirror of INDX_SCAN_ID::bitmap_planned */
