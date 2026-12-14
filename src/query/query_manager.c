@@ -130,6 +130,14 @@ struct qmgr_temp_file_list
   int count;
 };
 
+/* the query execution info of tdes kept while a stored procedure called in a query runs a query */
+typedef struct qmgr_outer_query_exec_info QMGR_OUTER_QUERY_EXEC_INFO;
+struct qmgr_outer_query_exec_info
+{
+  INT64 start_time;
+  INT64 deadline;
+};
+
 /*
  * Global query table variable used to keep track of query entries and
  * the anchor for the out of space in the temp vol WFG.
@@ -185,14 +193,6 @@ static XASL_NODE *qmgr_find_leaf (XASL_NODE * xasl);
 static QFILE_LIST_ID *qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_stream,
 					  int xasl_stream_size, int dbval_count, const DB_VALUE * dbvals_p,
 					  QUERY_FLAG flag, QMGR_QUERY_ENTRY * query_p, QMGR_TRAN_ENTRY * tran_entry_p);
-/* the query execution info of tdes kept while a stored procedure called in a query runs a query */
-typedef struct qmgr_outer_query_exec_info QMGR_OUTER_QUERY_EXEC_INFO;
-struct qmgr_outer_query_exec_info
-{
-  INT64 start_time;
-  INT64 deadline;
-};
-
 static void qmgr_get_query_exec_info (int tran_index, QMGR_OUTER_QUERY_EXEC_INFO * outer_info);
 static void qmgr_reset_query_exec_info (int tran_index, const QMGR_OUTER_QUERY_EXEC_INFO * outer_info);
 static void qmgr_set_query_exec_info_to_tdes (int tran_index, int query_timeout, const XASL_ID * xasl_id);
