@@ -172,6 +172,15 @@ extern "C"
  * session's own PROTOCOL_V13-or-later clt_version, which was recorded from that session's real,
  * authenticated connect handshake and so cannot be forged by an unrelated cancel request. */
 #define BROKER_SUPPORT_SESSION_CANCEL           0x10
+/* An SSL driver that names its database before TLS sets this bit in its connect header's function flags.  A broker
+ * that routes SSL connections by database answers the header with SRV_CON_SSL_DBNAME_REQUEST and reads
+ * SRV_CON_DBNAME_SIZE cleartext bytes, the name; one that does not ignores the bit and acks with 0, and the driver
+ * starts TLS at once. */
+#define BROKER_SSL_DBNAME_BEFORE_TLS            0x08
+/* Replies to such a header where the ack is read: neither a port (at most 65535) nor an error (negative) */
+#define SRV_CON_SSL_DBNAME_REQUEST              0x10000
+/* after the name: a connect reply carrying an error follows in cleartext, as a cleartext driver gets it */
+#define SRV_CON_SSL_ERROR_FOLLOWS               0x10001
 
 /* For backward compatibility */
 #define BROKER_INFO_MAJOR_VERSION               (BROKER_INFO_PROTO_VERSION)

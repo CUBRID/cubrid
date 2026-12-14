@@ -702,8 +702,9 @@ namespace cubconn
 	  goto retire;
 	}
 
-      /* The broker routed a cleartext client by its dbname: a mismatch is the broker's bug.  It sent an SSL
-       * client here without reading the name (DIRECT_HANDOFF_SSL_DB), so that client may ask for another. */
+      /* The broker routed a cleartext client by its dbname: a mismatch is the broker's bug.  An SSL client came by
+       * the name its driver sent before TLS, which this packet may contradict, or to DIRECT_HANDOFF_SSL_DB when
+       * its driver sends none, and may ask for another. */
       if (params.server_name != info.db_name)
 	{
 	  assert (is_ssl);

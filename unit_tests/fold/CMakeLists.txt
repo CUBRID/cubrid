@@ -408,6 +408,14 @@ foreach(test SessionsResolveObjectDomains SurvivorOfBrokerRestartHoldsItsSlot Da
   fold_item(test_fold_two_databases_${lower} test_fold_two_databases 60 "FoldTwoDatabases.${test}")
 endforeach()
 
+# One SSL broker in front of two databases, the driver naming its database before TLS: test_fold_ssl_databases.cpp.
+fold_binary(test_fold_ssl_databases CCI)
+foreach(test NamedDatabaseIsReachedOverTls UnknownDatabaseIsDevelopsConnectError
+    DriverNamingNoDatabaseGoesToDefaultOrIsRefused HealthCheckIsHandedToAServer)
+  string(TOLOWER ${test} lower)
+  fold_item(test_fold_ssl_databases_${lower} test_fold_ssl_databases 60 "FoldSslDatabases.${test}")
+endforeach()
+
 # DBLINK to a CUBRID of the same and of an earlier release: test_fold_dblink_release.cpp. The earlier release is an
 # install the build is given: -DFOLD_TEST_OLD_RELEASE=<install>; without it, that item is not registered.
 set(FOLD_TEST_OLD_RELEASE "" CACHE PATH "an install of an earlier CUBRID release, the far end of a DBLINK test")

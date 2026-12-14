@@ -1410,13 +1410,6 @@ broker_config_read_internal (const char *conf_file, T_BROKER_INFO * br_info, int
 	      PRINTERROR ("config error, %s, DIRECT_HANDOFF requires APPL_SERVER=CAS\n", br_info[i].name);
 	      error_flag = TRUE;
 	    }
-	  if (br_info[i].direct_handoff == ON && br_info[i].use_SSL == ON
-	      && br_info[i].direct_handoff_ssl_db[0] == '\0')
-	    {
-	      PRINTERROR ("config error, %s, DIRECT_HANDOFF with SSL requires DIRECT_HANDOFF_SSL_DB\n",
-			  br_info[i].name);
-	      error_flag = TRUE;
-	    }
 	}			/* end for (i) */
     }				/* end if (admin_flag) */
   if (error_flag == TRUE)

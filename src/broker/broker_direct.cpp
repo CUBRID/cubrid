@@ -254,8 +254,16 @@ namespace brd
     T_MAX_HEAP_NODE job;
     char db_info[adopt::DRIVER_DB_INFO_SIZE];
     std::size_t got;
+    std::size_t want;		/* the db_info, or the name an SSL driver sends before TLS */
     time_t deadline;
   };
+
+  /* the driver names its database in cleartext before TLS (BROKER_SSL_DBNAME_BEFORE_TLS) */
+  static bool
+  ssl_names_db (const char *driver_info)
+  {
+    return IS_SSL_CLIENT (driver_info) && (driver_info[SRV_CON_MSG_IDX_FUNCTION_FLAG] & BROKER_SSL_DBNAME_BEFORE_TLS);
+  }
 
   struct channel;
 
@@ -276,7 +284,7 @@ namespace brd
     int max_slots = 0;
     T_SHM_APPL_SERVER *shm = NULL;	/* the broker's conf, as broker_changer changes it */
     int shm_key = 0;
-    std::string ssl_db;		/* DIRECT_HANDOFF_SSL_DB: where every SSL client goes */
+    std::string ssl_db;		/* DIRECT_HANDOFF_SSL_DB: where an SSL client that does not name its database goes */
 
     /* broker_changer and broker reset reach the sessions through this socket */
     int control_fd = -1;
@@ -386,8 +394,14 @@ namespace brd
 
     if (IS_SSL_CLIENT (driver_info))
       {
-	reject_client (m, fd, CAS_ER_FREE_SERVER, driver_info);
-	return;
+	if (!ssl_names_db (driver_info))
+	  {
+	    reject_client (m, fd, CAS_ER_FREE_SERVER, driver_info);
+	    return;
+	  }
+	/* a driver that named its database reads, where it waits for the ack, that the cleartext reply follows */
+	const int follows = htonl (SRV_CON_SSL_ERROR_FOLLOWS);
+	(void) send_all (fd, &follows, sizeof (follows));
       }
     __atomic_add_fetch (&m.shm->brd_num_rejected, 1, __ATOMIC_RELAXED);
     std::call_once (once, [] ()
@@ -1010,7 +1024,8 @@ namespace brd
     std::memcpy (db_name, pc->db_info, len);
     db_name[len] = '\0';
 
-    if (std::strcmp (db_name, HEALTH_CHECK_DUMMY_DB) == 0)
+    /* an SSL driver's health check is answered inside TLS, by a server (brd_dispatch_job) */
+    if (std::strcmp (db_name, HEALTH_CHECK_DUMMY_DB) == 0 && !IS_SSL_CLIENT (pc->job.driver_info))
       {
 	park_finish_health_check (pc);
 	close (pc->fd);
@@ -1103,11 +1118,11 @@ namespace brd
 	    bool done = false, drop = false;
 	    for (;;)
 	      {
-		ssize_t r = recv (pc->fd, pc->db_info + pc->got, adopt::DRIVER_DB_INFO_SIZE - pc->got, 0);
+		ssize_t r = recv (pc->fd, pc->db_info + pc->got, pc->want - pc->got, 0);
 		if (r > 0)
 		  {
 		    pc->got += (std::size_t) r;
-		    if (pc->got == adopt::DRIVER_DB_INFO_SIZE)
+		    if (pc->got == pc->want)
 		      {
 			done = true;
 			break;
@@ -1279,6 +1294,28 @@ namespace brd
 	  }
       }
     return true;
+  }
+
+  /* An SSL driver's health check names no database and any server answers it inside TLS (driver_session.cpp):
+   * DIRECT_HANDOFF_SSL_DB's server, else one that takes this broker's sessions.  None: the dummy name, which no
+   * server listens for. */
+  static std::string
+  ssl_health_check_db (manager &m)
+  {
+    if (!m.ssl_db.empty ())
+      {
+	return m.ssl_db;
+      }
+    const std::uint32_t mine = adopt::admission_type_bit (m.shm->access_mode, m.shm->replica_only_flag);
+    std::lock_guard<std::mutex> guard (m.channels_mutex);
+    for (const auto &pair : m.channels)
+      {
+	if (!pair.second->dead.load () && (pair.second->refused_types.load () & mine) == 0)
+	  {
+	    return pair.first;
+	  }
+      }
+    return HEALTH_CHECK_DUMMY_DB;
   }
 
   /* A change or a reset goes to every server that may hold a session of this broker: the channels it has,
@@ -1633,27 +1670,41 @@ brd_park_client (SOCKET clt_sock_fd, const T_MAX_HEAP_NODE *job)
       return;
     }
 
+  /* The db_info of an SSL client is encrypted; its server ends TLS and reads the packet.  No ack here: the driver
+   * starts TLS on the ack and gives the ServerHello one second, so the ack is sent once a server holds the
+   * connection (brd_dispatch_job), as the CAS sent it right before its SSL_accept. */
+  int reply = 0;		/* the ack the CAS sent before reading db_info (cas_common_main.c:179) */
+  std::size_t want = adopt::DRIVER_DB_INFO_SIZE;
   if (IS_SSL_CLIENT (job->driver_info))
     {
-      /* The db_info of an SSL client is encrypted: it goes to DIRECT_HANDOFF_SSL_DB, whose server ends TLS
-       * and reads the packet.  No ack here: the driver starts TLS on the ack and gives the ServerHello one
-       * second, so the ack is sent once a server holds the connection (brd_dispatch_job), as the CAS sent
-       * it right before its SSL_accept. */
-      parked_client *ssl_pc = new parked_client ();
-      ssl_pc->fd = clt_sock_fd;
-      ssl_pc->job = *job;
-      ssl_pc->got = 0;
-      ssl_pc->deadline = 0;
-      std::memset (ssl_pc->db_info, 0, sizeof (ssl_pc->db_info));
-      std::strncpy (ssl_pc->db_info, m->ssl_db.c_str (), 32);
-      park_complete (*m, ssl_pc);
-      return;
+      if (ssl_names_db (job->driver_info))
+	{
+	  /* the driver sends the name in cleartext when asked */
+	  reply = SRV_CON_SSL_DBNAME_REQUEST;
+	  want = SRV_CON_DBNAME_SIZE;
+	}
+      else if (m->ssl_db.empty ())
+	{
+	  /* a driver that does not name its database has nowhere to go */
+	  __atomic_add_fetch (&m->shm->brd_num_rejected, 1, __ATOMIC_RELAXED);
+	  send_error_code_to_driver (clt_sock_fd, CAS_ER_SSL_TYPE_NOT_ALLOWED, job->driver_info);
+	  close (clt_sock_fd);
+	  return;
+	}
+      else
+	{
+	  /* it goes to DIRECT_HANDOFF_SSL_DB */
+	  parked_client *ssl_pc = new parked_client ();
+	  ssl_pc->fd = clt_sock_fd;
+	  ssl_pc->job = *job;
+	  std::strncpy (ssl_pc->db_info, m->ssl_db.c_str (), SRV_CON_DBNAME_SIZE);
+	  park_complete (*m, ssl_pc);
+	  return;
+	}
     }
 
-  /* the ack the CAS used to send before reading db_info
-   * (cas_common_main.c:179) now comes from the broker (B1-D7) */
-  int zero = 0;
-  if (send_all (clt_sock_fd, &zero, sizeof (int)) != 0)
+  reply = htonl (reply);
+  if (send_all (clt_sock_fd, &reply, sizeof (reply)) != 0)
     {
       close (clt_sock_fd);
       return;
@@ -1662,10 +1713,11 @@ brd_park_client (SOCKET clt_sock_fd, const T_MAX_HEAP_NODE *job)
   int flags = fcntl (clt_sock_fd, F_GETFL, 0);
   (void) fcntl (clt_sock_fd, F_SETFL, flags | O_NONBLOCK);
 
-  parked_client *pc = new parked_client ();
+  parked_client *pc = new parked_client ();	/* value-initialized: db_info zero past what the driver sends */
   pc->fd = clt_sock_fd;
   pc->job = *job;
   pc->got = 0;
+  pc->want = want;
   pc->deadline = time (NULL) + DB_INFO_PEEK_TIMEOUT_SEC;
 
   {
@@ -1808,6 +1860,14 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
     {
       dial_listening_servers (*m);
       UNIT_TEST_STEP ("tok.scan.done");
+    }
+  if (IS_SSL_CLIENT (job->driver_info) && std::strcmp (db_name, HEALTH_CHECK_DUMMY_DB) == 0)
+    {
+      /* the server reads the health check inside TLS and checks only the name it was routed by (HANDOFF) */
+      const std::string route = ssl_health_check_db (*m);
+      std::memset (db_info.get (), 0, SRV_CON_DBNAME_SIZE);
+      std::strncpy (db_info.get (), route.c_str (), SRV_CON_DBNAME_SIZE);
+      std::snprintf (db_name, sizeof (db_name), "%s", route.c_str ());
     }
   std::shared_ptr<channel> ch = channel_get_or_dial (*m, db_name);
   if (UNIT_TEST_CHOICE ("disp.server_down", m, false) || ch == NULL)
