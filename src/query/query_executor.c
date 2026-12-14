@@ -26897,7 +26897,7 @@ qexec_spec_reads_list_once (XASL_NODE * xasl)
     }
 
   if (sub->type != BUILDLIST_PROC || sub->orderby_list == NULL || sub->proc.buildlist.groupby_list != NULL
-      || sub->proc.buildlist.a_eval_list != NULL || QEXEC_IS_SUBQUERY_CACHE (sub))
+      || sub->proc.buildlist.a_eval_list != NULL || QEXEC_IS_SUBQUERY_CACHE (sub) || sub->is_single_tuple)
     {
       return NULL;
     }
@@ -26918,7 +26918,6 @@ qexec_spec_reads_list_once (XASL_NODE * xasl)
   assert (spec->next == NULL);
   assert (spec->s.list_node.list_regu_list_build == NULL);
   assert (!XASL_IS_FLAGED (sub, XASL_TOP_MOST_XASL) && !XASL_IS_FLAGED (sub, XASL_TO_BE_CACHED));
-  assert (!sub->is_single_tuple);
 
   return xasl;
 }

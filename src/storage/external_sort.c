@@ -4084,7 +4084,8 @@ sort_param_init (SORT_PARAM * sort_param, INT16 volid, int est_inp_pg_cnt, SORT_
 
   sort_param->tde_encrypted = includes_tde_class;
 
-  tde_er_log ("sort_param_init(): tde_encrypted = %d\n", sort_param->tde_encrypted);
+  /* keeps the name the TDE log has always had for a list file sort */
+  tde_er_log ("sort_listfile(): tde_encrypted = %d\n", sort_param->tde_encrypted);
   return NO_ERROR;
 }
 
