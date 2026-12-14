@@ -18,6 +18,7 @@ Rules for `tc-*.yml` and `gha-ci*.yml`:
 
 | Workflow | Job | Repositories | Permissions | For |
 |---|---|---|---|---|
+| `gha-ci.yml` | `merge` | `cubrid-testcases-private-ex` | `contents: read` | fetch the testcases and `tc/pr-<N>` to merge them |
 | `gha-ci.yml` | `plan` | `cubrid-testcases-private-ex` | `contents: read` | fetch the testcases |
 | `gha-ci-suite.yml` | `shard` | `cubrid-testcases-private-ex` | `contents: read` | fetch the testcases |
 | `submodule-bump-receiver.yml` | `bump` | `cubrid-testcases-private-ex` | `contents: read` | fetch the testcases for CI |

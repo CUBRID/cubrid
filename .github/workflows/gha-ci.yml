@@ -148,7 +148,6 @@ env:
     }
   # The temporary merges of a PR run, and the [checkout] lines that record what a suite tested.
   CHECKOUT_LIB: |
-    # <git dir> <ours> <theirs>: prints the merge commit; on a conflict prints the paths and returns 1.
     # Never pushed, so the same two parents must give the same commit: the build reuse key is its SHA.
     tmp_merge() {
       local d=$1 tree rc=0 t
@@ -162,7 +161,7 @@ env:
       GIT_COMMITTER_NAME=gha-ci GIT_COMMITTER_EMAIL=gha-ci@localhost GIT_COMMITTER_DATE="@$t +0000" \
         git -C "$d" commit-tree "$tree" -p "$2" -p "$3" -m "Merge $3 into $2"
     }
-    # <dir> <node mirror>: a bare repo for tmp_merge. A checkout can be shallow, and merge-tree needs the history.
+    # A checkout can be shallow, and merge-tree needs the history.
     # Borrowing the mirror's objects, a fetch into it takes only what the node copy lacks.
     merge_repo() {
       git init -q --bare "$1" || return 1
@@ -172,7 +171,6 @@ env:
         echo "::warning::no node mirror at $2; fetching the whole history"
       fi
     }
-    # <dir> <branch> <theirs> <merge> <bundle> <url>: <dir> is on ours; leaves it on <merge> as <branch>.
     # The build image's git predates merge-tree, so every job takes the merge job's commit from its bundle.
     apply_merge() {
       local i
@@ -186,8 +184,6 @@ env:
         echo "::error::$5 holds $(git -C "$1" rev-parse FETCH_HEAD), not $4"; return 1; }
       git -C "$1" checkout -q -f -B "$2" "$4" && git -C "$1" clean -q -df
     }
-    # [checkout] <repo> @ <label> -> <sha>, or [checkout] <repo> @ <branch> <ours> + <label> <theirs> -> <merge>
-    # Sets ck_repo ck_branch ck_ours ck_label ck_theirs ck_sha from one line.
     ck_parse() {
       local whole='^\[checkout\] ([^ ]+) @ (.+) -> ([0-9a-f]{40})( .*)?$'
       local merged='^([^ ]+) ([0-9a-f]{40}) \+ (.+) ([0-9a-f]{40})$'
@@ -629,6 +625,7 @@ jobs:
       build_sha: ${{ steps.m.outputs.build_sha }}
       tested: ${{ steps.m.outputs.tested }}
       conflict: ${{ steps.m.outputs.conflict }}
+      testtools: ${{ steps.m.outputs.testtools }}
     steps:
       - name: GitHub App token
         id: app-token
@@ -682,7 +679,7 @@ jobs:
           CTP_URL=https://github.com/CUBRID/cubrid-testtools.git
 
           # A re-run repeats its source run's base side: the same E, T and CTP develop commit.
-          mode=merged; E="$GATE_E"; ctp_dev=''
+          mode=merged; E="$GATE_E"; ctp_dev=''; ctp_tt=''
           if [ -n "$RERUN_FROM" ]; then
             mode=''; E=''
             pinre='^pin ([0-9a-f]{40}) '
@@ -715,10 +712,17 @@ jobs:
               elif [ "$ck_label" = develop ]; then
                 ctp_dev=$ck_sha
               fi
+              tt=$(ck_tc_branch develop)
+              [ "$tt" = develop ] || ctp_tt=$tt
             done
           fi
 
-          # A re-run with no testtools= keeps the CTP develop commit of its source run.
+          # A re-run with no testtools= keeps its source run's CTP, or one verdict would mix two CTP trees.
+          if [ -z "$INPUT_TT" ] && [ -n "$ctp_tt" ]; then
+            echo "run $RERUN_FROM took CTP from $ctp_tt, so this re-run does too; testtools=develop takes develop"
+            INPUT_TT=$ctp_tt
+          fi
+          emit testtools "$INPUT_TT"
           if [ -n "$ctp_dev" ] && [ -z "$INPUT_TT" ]; then
             printf '[checkout] cubrid-testtools @ develop -> %s\n' "$ctp_dev" >> "$MERGE_DIR/checkout"
           fi
@@ -732,7 +736,6 @@ jobs:
 
           : > /tmp/conflicts
           nopin=0
-          # <repo> <paths>
           conflict() {
             printf '%s\n' "$1" >> /tmp/conflicts
             { echo "- \`$1\`"; printf '%s\n' "$2" | sed -n '1,50s/^\(.*\)$/  - `\1`/p'; } >> /tmp/conflicts.md
@@ -823,6 +826,7 @@ jobs:
           fi
 
           words=$(printf '%s ' $SUITES_RUN)
+          head_cmd="/run ${words}head${INPUT_TT:+ testtools=$INPUT_TT}"
           emit base_sha "$E"
           # After the conflicts: a conflict is the PR's to fix whatever the table says.
           if [ "$nopin" = 1 ] && [ ! -s /tmp/conflicts ]; then
@@ -831,7 +835,7 @@ jobs:
           fi
           if [ -s /tmp/conflicts ]; then
             repos=$(paste -sd, /tmp/conflicts | sed 's/,/, /g')
-            desc="conflict with $BASE ${E:0:7} in $repos. /run ${words}head tests the branches as they are"
+            desc="conflict with $BASE ${E:0:7} in $repos. $head_cmd tests the branches as they are"
             emit conflict "${desc:0:140}"
             {
               echo "## Merge conflict"
@@ -840,7 +844,7 @@ jobs:
               echo
               cat /tmp/conflicts.md
               echo
-              echo "Resolve the conflict on the branch, or test the branches as they are: \`/run ${words}head\`"
+              echo "Resolve the conflict on the branch, or test the branches as they are: \`$head_cmd\`"
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::merging $BASE ${E:0:7} conflicts in $repos"
             exit 1
@@ -852,7 +856,7 @@ jobs:
           {
             echo "## Tested commits"
             echo
-            echo "This run tests the PR merged with \`$BASE\` as of \`$E\`. The merges exist only in this run: nothing was pushed, and the branches are unchanged. \`/run ${words}head\` tests the branches as they are."
+            echo "This run tests the PR merged with \`$BASE\` as of \`$E\`. The merges exist only in this run: nothing was pushed, and the branches are unchanged. \`$head_cmd\` tests the branches as they are."
             echo
             echo "| repo | PR side | base side | tested |"
             echo "|---|---|---|---|"
@@ -1265,7 +1269,8 @@ jobs:
         env:
           GHI_TOKEN: ${{ steps.app-token.outputs.token }}
           INPUT_PR: ${{ needs.gate.outputs.pr }}
-          INPUT_TT: ${{ needs.gate.outputs.testtools }}
+          # On a re-run of a PR the merge job adds the CTP branch its source run recorded.
+          INPUT_TT: ${{ needs.merge.outputs.testtools || needs.gate.outputs.testtools }}
           ENGINE: ${{ needs.gate.outputs.sha }}
           BASE: ${{ needs.gate.outputs.base }}
           RERUN_FROM: ${{ needs.gate.outputs.rerun_from }}
