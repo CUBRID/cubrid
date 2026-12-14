@@ -5414,8 +5414,20 @@ heap_bsmap_feedback (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pgptr,
 	  (void) cache->bestspace[entry]->get_map ()->feedback_if_known (vpid->volid, vpid->pageid, code);
 	  return;
 	}
+      /* a heap found unloaded is remembered as on the path below, or each record would walk the registry */
       creates = cubstorage::bestspaces.create_count ();
-      bestspace = cubstorage::bestspaces.find (found_hfid);
+      if (heap_bsmap_known_unloaded (found_hfid, creates))
+	{
+	  bestspace = NULL;
+	}
+      else
+	{
+	  bestspace = cubstorage::bestspaces.find (found_hfid);
+	  if (bestspace == NULL)
+	    {
+	      heap_bsmap_remember_unloaded (found_hfid, creates);
+	    }
+	}
       if (bestspace != NULL && bestspace->is_absorbed ())
 	{
 	  cache->bestspace[entry] = bestspace;
