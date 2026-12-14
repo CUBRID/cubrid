@@ -181,7 +181,7 @@ namespace cubvector
     {
       out_found = false;
       OID cls_mut = cls_oid;
-      size_t cap = 4096;
+      size_t cap = (buf.size () >= 4096) ? buf.size () : 4096;
       for (int attempt = 0; attempt < 6; ++attempt)
 	{
 	  buf.resize (cap);
@@ -1148,6 +1148,185 @@ namespace cubvector
   }
 
   int
+  AuxTableVectorStore::upsert_nodes_batch (cubthread::entry *thread_p,
+					   const std::vector<hnsw_node_record> &nodes) noexcept
+  {
+    try
+      {
+	if (nodes.empty ())
+	  {
+	    return NO_ERROR;
+	  }
+	if (nodes.size () == 1u)
+	  {
+	    return upsert_node (thread_p, nodes[0]);
+	  }
+
+	ScopedAuxWriteGuard guard;
+
+	OID cls_oid = handles_.graph_cls_oid;
+	HFID hfid = handles_.graph_hfid;
+	BTID pk_btid = BTID_INITIALIZER;
+	if (ensure_graph_btids_resolved (thread_p, &pk_btid, nullptr) != NO_ERROR)
+	  {
+	    return ER_FAILED;
+	  }
+
+	/* Track max level for any multi-level node present in this batch (e.g., new inserted node). */
+	std::unordered_map<node_id_t, int16_t> batch_max_lvl;
+	for (const auto &n : nodes)
+	  {
+	    if (n.level > 0)
+	      {
+		auto it = batch_max_lvl.find (n.node_id);
+		if (it == batch_max_lvl.end () || n.level > it->second)
+		  {
+		    batch_max_lvl[n.node_id] = n.level;
+		  }
+	      }
+	  }
+
+	HEAP_CACHE_ATTRINFO attr_info;
+	if (heap_attrinfo_start (thread_p, &cls_oid, -1, nullptr, &attr_info) != NO_ERROR)
+	  {
+	    return ER_FAILED;
+	  }
+
+	HEAP_SCANCACHE scan_cache;
+	if (heap_scancache_start_modify (thread_p, &scan_cache, &hfid, &cls_oid,
+					 SINGLE_ROW_UPDATE, nullptr) != NO_ERROR)
+	  {
+	    heap_attrinfo_end (thread_p, &attr_info);
+	    return ER_FAILED;
+	  }
+
+	std::vector<uint8_t> blob;
+	blob.reserve (4096);
+	std::vector<char> old_buf;
+	old_buf.reserve (4096);
+
+	int err = NO_ERROR;
+	int force_count = 0;
+
+	for (const auto &node : nodes)
+	  {
+	    int16_t max_lvl_hint = node.level;
+	    if (node.level == 0 && !batch_max_lvl.empty ())
+	      {
+		auto mit = batch_max_lvl.find (node.node_id);
+		if (mit != batch_max_lvl.end ())
+		  {
+		    max_lvl_hint = mit->second;
+		  }
+	      }
+	    const bool clear_row_oid = node.is_deleted;
+	    const int64_t node_key = pack_node_key (node.level, node.node_id);
+	    serialize_node (node, max_lvl_hint, blob);
+
+	    DB_VALUE key_val, rowoid_val, blob_val;
+	    db_make_bigint (&key_val, node_key);
+	    if (node.level == 0 && !clear_row_oid && !node.is_deleted && !node.row_oid.is_null ())
+	      {
+		db_make_bigint (&rowoid_val, static_cast<DB_BIGINT> (node.row_oid.pack_u64 ()));
+	      }
+	    else
+	      {
+		db_make_null (&rowoid_val);
+	      }
+	    db_make_varbit (&blob_val, TP_FLOATING_PRECISION_VALUE,
+			    reinterpret_cast<DB_CONST_C_BIT> (blob.data ()),
+			    static_cast<int> (blob.size () * 8));
+
+	    OID inst_oid = OID_INITIALIZER;
+	    BTREE_SEARCH bres = xbtree_find_unique (thread_p, &pk_btid, S_UPDATE, &key_val,
+						    &cls_oid, &inst_oid, false);
+	    if (bres == BTREE_ERROR_OCCURRED)
+	      {
+		err = ER_FAILED;
+		break;
+	      }
+
+	    if (bres == BTREE_KEY_FOUND && !OID_ISNULL (&inst_oid))
+	      {
+		RECDES old_recdes;
+		bool found = false;
+		if (read_record_with_scancache (thread_p, cls_oid, inst_oid, scan_cache,
+						old_buf, old_recdes, found) != NO_ERROR || !found)
+		  {
+		    err = ER_FAILED;
+		  }
+		else if (heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &old_recdes, &attr_info) != NO_ERROR
+			 || (clear_row_oid
+			     && heap_attrinfo_set (&inst_oid, handles_.graph_rowoid_attr, &rowoid_val, &attr_info)
+				!= NO_ERROR)
+			 || heap_attrinfo_set (&inst_oid, handles_.graph_blob_attr, &blob_val, &attr_info)
+			    != NO_ERROR)
+		  {
+		    err = ER_FAILED;
+		  }
+		else
+		  {
+		    ATTR_ID upd_atts[2];
+		    int n_upd_atts = 0;
+		    if (clear_row_oid)
+		      {
+			upd_atts[n_upd_atts++] = handles_.graph_rowoid_attr;
+		      }
+		    upd_atts[n_upd_atts++] = handles_.graph_blob_attr;
+		    err = locator_attribute_info_force (thread_p, &hfid, &inst_oid, &attr_info,
+							upd_atts, n_upd_atts,
+							LC_FLUSH_UPDATE, SINGLE_ROW_UPDATE, &scan_cache,
+							&force_count, true, REPL_INFO_TYPE_RBR_NORMAL,
+							DB_NOT_PARTITIONED_CLASS, nullptr, nullptr, nullptr,
+							UPDATE_INPLACE_NONE, &old_recdes,
+							LOCATOR_LOCK_AT_FORCE);
+		  }
+	      }
+	    else
+	      {
+		OID new_oid = OID_INITIALIZER;
+		if (heap_attrinfo_set (&new_oid, handles_.graph_key_attr, &key_val, &attr_info) != NO_ERROR
+		    || heap_attrinfo_set (&new_oid, handles_.graph_rowoid_attr, &rowoid_val, &attr_info) != NO_ERROR
+		    || heap_attrinfo_set (&new_oid, handles_.graph_blob_attr, &blob_val, &attr_info) != NO_ERROR)
+		  {
+		    err = ER_FAILED;
+		  }
+		else
+		  {
+		    record_descriptor new_rec_desc;
+		    if (heap_attrinfo_transform_to_disk (thread_p, &attr_info, nullptr, &new_rec_desc) != S_SUCCESS)
+		      {
+			err = ER_FAILED;
+		      }
+		    else
+		      {
+			RECDES new_recdes = new_rec_desc.get_recdes ();
+			err = locator_insert_force (thread_p, &hfid, &cls_oid, &new_oid, &new_recdes,
+						    true, SINGLE_ROW_INSERT, &scan_cache, &force_count,
+						    DB_NOT_PARTITIONED_CLASS, nullptr, nullptr,
+						    UPDATE_INPLACE_NONE, nullptr, LC_FORCE_FLAG_DONT_CHECK_FK);
+		      }
+		  }
+	      }
+
+	    heap_attrinfo_clear_dbvalues (&attr_info);
+	    if (err != NO_ERROR)
+	      {
+		break;
+	      }
+	  }
+
+	heap_scancache_end_modify (thread_p, &scan_cache);
+	heap_attrinfo_end (thread_p, &attr_info);
+	return err;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int
   AuxTableVectorStore::upsert_node_returning_oid (cubthread::entry *thread_p, const hnsw_node_record &node,
 						  OID &out_slot_oid) noexcept
   {
@@ -1719,6 +1898,119 @@ namespace cubvector
       }
     catch (...)
       {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int
+  AuxTableVectorStore::scan_all_nodes (cubthread::entry *thread_p,
+				       std::vector<hnsw_node_record> &out_nodes,
+				       size_t max_nodes) noexcept
+  {
+    out_nodes.clear ();
+    if (thread_p == nullptr || HFID_IS_NULL (&handles_.graph_hfid) || OID_ISNULL (&handles_.graph_cls_oid))
+      {
+	return ER_FAILED;
+      }
+
+    try
+      {
+	OID cls_mut = handles_.graph_cls_oid;
+	HFID hfid_mut = handles_.graph_hfid;
+	HEAP_SCANCACHE scan_cache;
+	int err = heap_scancache_start (thread_p, &scan_cache, &hfid_mut, &cls_mut, true,
+					logtb_get_mvcc_snapshot (thread_p));
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+
+	HEAP_CACHE_ATTRINFO attr_info;
+	ATTR_ID attrs[1] = { handles_.graph_blob_attr };
+	err = heap_attrinfo_start (thread_p, &cls_mut, 1, attrs, &attr_info);
+	if (err != NO_ERROR)
+	  {
+	    heap_scancache_end (thread_p, &scan_cache);
+	    return err;
+	  }
+
+	std::vector<char> rec_buf (16384);
+	RECDES recdes;
+	OID cur_oid = OID_INITIALIZER;
+	SCAN_CODE last_sc = S_END;
+	bool exceeded = false;
+
+	for (bool first = true; ; first = false)
+	  {
+	    SCAN_CODE sc = S_ERROR;
+	    for (int attempt = 0; attempt < 6; ++attempt)
+	      {
+		recdes.data = rec_buf.data ();
+		recdes.area_size = static_cast<int> (rec_buf.size ());
+		recdes.length = 0;
+		recdes.type = REC_UNKNOWN;
+		sc = first
+		     ? heap_first (thread_p, &hfid_mut, &cls_mut, &cur_oid, &recdes, &scan_cache, COPY)
+		     : heap_next (thread_p, &hfid_mut, &cls_mut, &cur_oid, &recdes, &scan_cache, COPY,
+				  HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		if (sc == S_DOESNT_FIT)
+		  {
+		    size_t need = (recdes.length < 0) ? (static_cast<size_t> (-recdes.length) + 256u)
+						      : (rec_buf.size () * 4u);
+		    rec_buf.resize (need);
+		    continue;
+		  }
+		break;
+	      }
+	    last_sc = sc;
+	    if (sc != S_SUCCESS)
+	      {
+		break;
+	      }
+	    if (heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info) != NO_ERROR)
+	      {
+		last_sc = S_ERROR;
+		break;
+	      }
+	    DB_VALUE *v_blob = heap_attrinfo_access (handles_.graph_blob_attr, &attr_info);
+	    if (v_blob == nullptr || DB_IS_NULL (v_blob)
+		|| (DB_VALUE_TYPE (v_blob) != DB_TYPE_VARBIT && DB_VALUE_TYPE (v_blob) != DB_TYPE_BIT))
+	      {
+		continue;
+	      }
+	    int bit_len = 0;
+	    const char *raw = db_get_bit (v_blob, &bit_len);
+	    if (raw == nullptr || bit_len <= 0 || (bit_len % 8) != 0)
+	      {
+		continue;
+	      }
+	    hnsw_node_record rec;
+	    if (!deserialize_node (reinterpret_cast<const uint8_t *> (raw),
+				   static_cast<size_t> (bit_len / 8), rec))
+	      {
+		continue;
+	      }
+	    out_nodes.push_back (std::move (rec));
+	    if (max_nodes > 0 && out_nodes.size () > max_nodes)
+	      {
+		exceeded = true;
+		break;
+	      }
+	  }
+
+	heap_attrinfo_end (thread_p, &attr_info);
+	heap_scancache_end (thread_p, &scan_cache);
+
+	if (exceeded || last_sc != S_END)
+	  {
+	    out_nodes.clear ();
+	    return ER_FAILED;
+	  }
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	out_nodes.clear ();
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
   }

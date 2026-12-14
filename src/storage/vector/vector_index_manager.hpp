@@ -55,6 +55,7 @@ namespace cubthread
 namespace cubvector
 {
   class AuxTableVectorStore;
+  struct FlatGraphSnapshot;
   class HnswEngine;
   class TxVectorDelta;
 
@@ -99,6 +100,12 @@ namespace cubvector
      * rebuild_or_swap_active > 0 forces readers onto SCH_S_LOCK; Phase D & drop_index drain fast_readers == 0. */
     std::atomic<int> rebuild_or_swap_active { 0 };
     std::atomic<int> fast_readers { 0 };
+    /* Phase 5-A: Lazy FlatGraphSnapshot warm-up & linearizable commit sequencing */
+    std::atomic<uint64_t> dml_commit_seq { 0 };
+    std::atomic<bool> snapshot_warming { false };
+    std::atomic<uint64_t> snapshot_skip_epoch { 0 };
+    std::atomic<size_t> snapshot_skip_max_bytes { 0 };
+    std::mutex snapshot_install_mu;
     std::atomic<bool> capture_active { false };
     std::mutex capture_mu;
     struct ShadowCaptureOp
@@ -199,6 +206,11 @@ namespace cubvector
     /* Lazily warms a SPARSE_INV index from its parent heap after cold restart. */
     int ensure_sparse_warmed (cubthread::entry *thread_p, const std::shared_ptr<VectorIndexHandle> &h) noexcept;
 
+    /* Phase 5-A: Single-flight lazy FlatGraphSnapshot warm-up (cold restart / post-invalidation). */
+    void try_warm_flat_snapshot (cubthread::entry *thread_p,
+				 const std::shared_ptr<VectorIndexHandle> &handle,
+				 const std::shared_ptr<IVectorIndexStore> &store_pin) noexcept;
+
     /* Extracts uncommitted sparse insert/delete overlay for current transaction. */
     void get_tx_sparse_overlay (int tran_index, uint64_t index_id,
 				std::unordered_set<uint64_t> &out_deleted,
@@ -274,6 +286,10 @@ namespace cubvector
       std::string old_meta_table;
       std::string old_graph_table;
       uint64_t old_epoch = 1;
+      /* Phase 5-A: Pre-built post-rebuild meta + FlatGraphSnapshot installed atomically on COMMIT. */
+      vector_index_meta new_meta;
+      bool has_new_meta = false;
+      std::shared_ptr<FlatGraphSnapshot> new_snap;
     };
 
     struct TxDeltaEntry

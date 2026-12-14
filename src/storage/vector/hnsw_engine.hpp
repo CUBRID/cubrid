@@ -174,7 +174,8 @@ namespace cubvector
   class HnswEngine
   {
   public:
-    /* Single-row INSERT: inserts vector into store + TxVectorDelta (never directly into shared cache). */
+    /* Single-row INSERT: inserts vector into store + TxVectorDelta (never directly into shared cache).
+     * dml_ef_override > 0 caps online DML beam width (vector_dml_ef_construction); 0 uses meta.ef_construction. */
     static int insert_node (cubthread::entry *thread_p,
 			    IVectorIndexStore &store,
 			    VectorGraphCache *cache,
@@ -182,7 +183,18 @@ namespace cubvector
 			    const vec_oid &row_oid,
 			    const float *fp32_vec,
 			    uint16_t dim,
-			    node_id_t *out_node_id = nullptr) noexcept;
+			    node_id_t *out_node_id = nullptr,
+			    uint16_t dml_ef_override = 0) noexcept;
+
+    /* Phase 5-A: Build a contiguous CSR FlatGraphSnapshot from all committed rows in store
+     * (used after REBUILD CONCURRENTLY Phase D and lazily on cold restart / post-invalidation).
+     * Sets *out_too_large = true if graph exceeds max_bytes so callers can skip repeated scans. */
+    static int build_snapshot_from_store (cubthread::entry *thread_p,
+					  IVectorIndexStore &store,
+					  const vector_index_meta &meta,
+					  size_t max_bytes,
+					  std::shared_ptr<FlatGraphSnapshot> &out_snap,
+					  bool *out_too_large = nullptr) noexcept;
 
     /* Tombstone DELETE by row_oid. */
     static int delete_by_row_oid (cubthread::entry *thread_p,

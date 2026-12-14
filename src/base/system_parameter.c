@@ -850,6 +850,7 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_VECTOR_BUILD_THREADS "vector_build_threads"
 #define PRM_NAME_VECTOR_BUILD_MEMORY_LIMIT "vector_build_memory_limit"
 #define PRM_NAME_VECTOR_CONCURRENT_REBUILD_BATCH "vector_concurrent_rebuild_batch"
+#define PRM_NAME_VECTOR_DML_EF_CONSTRUCTION "vector_dml_ef_construction"
 
 // #endregion
 
@@ -5966,6 +5967,18 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 1024}},
    {false, {.i = 65536}},
    {false, {.i = 64}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_VECTOR_DML_EF_CONSTRUCTION,
+   PRM_NAME_VECTOR_DML_EF_CONSTRUCTION,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 48}},
+   {false, {.i = 48}},
+   {false, {.i = 1000}},
+   {false, {.i = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},

@@ -94,8 +94,12 @@ namespace cubvector
 			  const std::vector<node_id_t> &ids,
 			  std::vector<hnsw_node_record> &out_nodes) noexcept override;
     int upsert_node (cubthread::entry *thread_p, const hnsw_node_record &node) noexcept override;
+    int upsert_nodes_batch (cubthread::entry *thread_p,
+			    const std::vector<hnsw_node_record> &nodes) noexcept override;
     int bulk_upsert_nodes (cubthread::entry *thread_p,
 			   const std::vector<hnsw_node_record> &nodes) noexcept override;
+    int scan_all_nodes (cubthread::entry *thread_p, std::vector<hnsw_node_record> &out_nodes,
+			size_t max_nodes = 0) noexcept override;
 
     int find_node_by_row_oid (cubthread::entry *thread_p, const vec_oid &row_oid,
 			      node_id_t &out_node_id, int16_t &out_max_level,

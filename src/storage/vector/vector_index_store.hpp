@@ -156,9 +156,31 @@ namespace cubvector
 				  std::vector<hnsw_node_record> &out_nodes) noexcept = 0;
     virtual int upsert_node (cubthread::entry *thread_p, const hnsw_node_record &node) noexcept = 0;
 
+    /* Batched incremental upsert (shares attrinfo/scancache/buffers across DML node & reverse-edge writes). */
+    virtual int upsert_nodes_batch (cubthread::entry *thread_p,
+				    const std::vector<hnsw_node_record> &nodes) noexcept
+    {
+      for (const auto &n : nodes)
+	{
+	  int err = upsert_node (thread_p, n);
+	  if (err != 0)
+	    {
+	      return err;
+	    }
+	}
+      return 0;
+    }
+
     /* Batch upsert in canonical (level, node_id) order for parallel bulk build. */
     virtual int bulk_upsert_nodes (cubthread::entry *thread_p,
 				   const std::vector<hnsw_node_record> &nodes) noexcept = 0;
+
+    /* Sequential scan of all committed graph records for FlatGraphSnapshot rebuild/warm-up. */
+    virtual int scan_all_nodes (cubthread::entry *, std::vector<hnsw_node_record> &,
+				size_t = 0) noexcept
+    {
+      return -1;
+    }
 
     virtual int find_node_by_row_oid (cubthread::entry *thread_p, const vec_oid &row_oid,
 				      node_id_t &out_node_id, int16_t &out_max_level,

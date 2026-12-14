@@ -403,11 +403,6 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 	  return NO_ERROR;
 	}
       auto store_pin = (handle != nullptr) ? handle->get_store () : nullptr;
-      if (handle == nullptr || store_pin == nullptr)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
-	  return ER_VECTOR_INVALID_VALUE;
-	}
 
       /* 1. Evaluate query vector expression (supports literals, host params ?, VEC_FROM_TEXT(...)). */
       DB_VALUE *qval = nullptr;
@@ -420,6 +415,247 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
       const int top_k = cubvector::eval_top_k_limit (thread_p, vsidp, scan_id->vd);
       if (top_k == 0)
 	{
+	  scan_id->status = S_STARTED;
+	  scan_id->position = S_BEFORE;
+	  return NO_ERROR;
+	}
+
+      /* If a concurrent DROP VECTOR INDEX removed the index handle right after a reader picked up a
+       * cached XASL S_VECTOR_SCAN plan, fall back transparently to an exact MVCC sequential Top-K scan
+       * on the parent heap so live SELECT queries never fail with spurious index-missing errors. */
+      if (handle == nullptr || store_pin == nullptr)
+	{
+	  std::vector<float> fb_qvec;
+	  cubvector::sparse_vector fb_qsv;
+	  bool fb_is_sparse = false;
+	  err = cubvector::decode_query_vector (qval, 0, fb_qvec);
+	  if (err != NO_ERROR)
+	    {
+	      if (cubvector::decode_query_sparse_vector (qval, fb_qsv) == NO_ERROR)
+		{
+		  fb_is_sparse = true;
+		  err = NO_ERROR;
+		}
+	      else
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+		  return ER_VECTOR_INVALID_VALUE;
+		}
+	    }
+
+	  if (!vsidp->scancache_inited)
+	    {
+	      err = heap_scancache_start (thread_p, &vsidp->scan_cache, &vsidp->hfid, &vsidp->cls_oid, true,
+					  logtb_get_mvcc_snapshot (thread_p));
+	      if (err != NO_ERROR)
+		{
+		  return err;
+		}
+	      vsidp->scancache_inited = true;
+	    }
+	  if (!vsidp->caches_inited)
+	    {
+	      bool pred_started = false;
+	      if (vsidp->pred_attrs.attr_cache != nullptr)
+		{
+		  err = heap_attrinfo_start (thread_p, &vsidp->cls_oid, vsidp->pred_attrs.num_attrs,
+					     vsidp->pred_attrs.attr_ids, vsidp->pred_attrs.attr_cache);
+		  if (err != NO_ERROR)
+		    {
+		      return err;
+		    }
+		  pred_started = true;
+		}
+	      if (vsidp->rest_attrs.attr_cache != nullptr)
+		{
+		  err = heap_attrinfo_start (thread_p, &vsidp->cls_oid, vsidp->rest_attrs.num_attrs,
+					     vsidp->rest_attrs.attr_ids, vsidp->rest_attrs.attr_cache);
+		  if (err != NO_ERROR)
+		    {
+		      if (pred_started)
+			{
+			  heap_attrinfo_end (thread_p, vsidp->pred_attrs.attr_cache);
+			}
+		      return err;
+		    }
+		}
+	      vsidp->caches_inited = true;
+	    }
+
+	  HEAP_CACHE_ATTRINFO vec_attr_info;
+	  ATTR_ID vec_attrs[1] = { vsidp->vec_attr_id };
+	  err = heap_attrinfo_start (thread_p, &vsidp->cls_oid, 1, vec_attrs, &vec_attr_info);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	  struct FallbackAttrGuard
+	  {
+	    THREAD_ENTRY *tp;
+	    HEAP_CACHE_ATTRINFO *info;
+	    ~FallbackAttrGuard ()
+	    {
+	      heap_attrinfo_end (tp, info);
+	    }
+	  } fb_attr_guard { thread_p, &vec_attr_info };
+
+	  const bool fb_has_filter = (vsidp->scan_pred.pred_expr != nullptr);
+	  FILTER_INFO fb_filter = {
+	    &vsidp->scan_pred, &vsidp->pred_attrs, nullptr, nullptr,
+	    scan_id->val_list, scan_id->vd, &vsidp->cls_oid,
+	    nullptr, nullptr, nullptr, 0, -1
+	  };
+
+	  auto fb_is_better = [] (const cubvector::VectorScanResultRow &a,
+				  const cubvector::VectorScanResultRow &b) noexcept -> bool
+	  {
+	    if (a.exact_dist != b.exact_dist)
+	      {
+		return a.exact_dist < b.exact_dist;
+	      }
+	    if (a.oid.volid != b.oid.volid)
+	      {
+		return a.oid.volid < b.oid.volid;
+	      }
+	    if (a.oid.pageid != b.oid.pageid)
+	      {
+		return a.oid.pageid < b.oid.pageid;
+	      }
+	    return a.oid.slotid < b.oid.slotid;
+	  };
+	  auto fb_is_better_key = [] (double dist, const OID &oid,
+				      const cubvector::VectorScanResultRow &b) noexcept -> bool
+	  {
+	    if (dist != b.exact_dist)
+	      {
+		return dist < b.exact_dist;
+	      }
+	    if (oid.volid != b.oid.volid)
+	      {
+		return oid.volid < b.oid.volid;
+	      }
+	    if (oid.pageid != b.oid.pageid)
+	      {
+		return oid.pageid < b.oid.pageid;
+	      }
+	    return oid.slotid < b.oid.slotid;
+	  };
+
+	  auto runtime = std::make_unique<cubvector::VectorScanRuntime> ();
+	  const size_t top_k_sz = static_cast<size_t> (top_k);
+	  runtime->results.reserve (top_k_sz);
+	  bool fb_heapified = false;
+
+	  const cubvector::distance_metric fb_metric = static_cast<cubvector::distance_metric> (vsidp->metric);
+	  const uint16_t fb_dim = static_cast<uint16_t> (fb_qvec.size ());
+	  std::vector<char> fb_rec_buf (8192);
+	  std::vector<float> fb_row_scratch;
+	  if (!fb_is_sparse)
+	    {
+	      fb_row_scratch.reserve (fb_dim);
+	    }
+
+	  OID cur_oid = OID_INITIALIZER;
+	  RECDES recdes;
+	  for (bool first = true; ; first = false)
+	    {
+	      SCAN_CODE sc = S_ERROR;
+	      for (int attempt = 0; attempt < 6; ++attempt)
+		{
+		  recdes.data = fb_rec_buf.data ();
+		  recdes.area_size = static_cast<int> (fb_rec_buf.size ());
+		  recdes.length = 0;
+		  recdes.type = REC_UNKNOWN;
+		  sc = first
+		       ? heap_first (thread_p, &vsidp->hfid, &vsidp->cls_oid, &cur_oid, &recdes,
+				     &vsidp->scan_cache, COPY)
+		       : heap_next (thread_p, &vsidp->hfid, &vsidp->cls_oid, &cur_oid, &recdes,
+				    &vsidp->scan_cache, COPY, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		  if (sc == S_DOESNT_FIT)
+		    {
+		      size_t cap = (recdes.length < 0) ? (static_cast<size_t> (-recdes.length) + 256u)
+						       : (fb_rec_buf.size () * 4u);
+		      fb_rec_buf.resize (cap);
+		      continue;
+		    }
+		  break;
+		}
+	      if (sc != S_SUCCESS)
+		{
+		  break;
+		}
+
+	      scan_id->scan_stats.read_rows++;
+	      if (scan_id->partition_stats != nullptr)
+		{
+		  scan_id->partition_stats->read_rows++;
+		}
+	      if (fb_has_filter)
+		{
+		  DB_LOGICAL ev_res = eval_data_filter (thread_p, &cur_oid, &recdes, &vsidp->scan_cache, &fb_filter);
+		  if (ev_res == V_ERROR)
+		    {
+		      return ER_FAILED;
+		    }
+		  if (ev_res != V_TRUE)
+		    {
+		      continue;
+		    }
+		}
+
+	      if (heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &vec_attr_info) != NO_ERROR)
+		{
+		  er_clear ();
+		  continue;
+		}
+	      DB_VALUE *v_col = heap_attrinfo_access (vsidp->vec_attr_id, &vec_attr_info);
+	      double exact_d = 0.0;
+	      if (!fb_is_sparse)
+		{
+		  if (!cubvector::eval_exact_fp32_from_dbval (v_col, fb_dim, fb_metric,
+							      fb_qvec.data (), fb_row_scratch, exact_d))
+		    {
+		      continue;
+		    }
+		}
+	      else
+		{
+		  cubvector::sparse_vector row_sv;
+		  if (cubvector::decode_query_sparse_vector (v_col, row_sv) != NO_ERROR)
+		    {
+		      continue;
+		    }
+		  exact_d = cubvector::compute_sparse_distance (static_cast<uint8_t> (fb_metric), row_sv, fb_qsv);
+		}
+
+	      if (runtime->results.size () < top_k_sz)
+		{
+		  cubvector::VectorScanResultRow res_row;
+		  res_row.exact_dist = exact_d;
+		  COPY_OID (&res_row.oid, &cur_oid);
+		  res_row.rec_bytes.assign (fb_rec_buf.data (), fb_rec_buf.data () + recdes.length);
+		  res_row.rec_type = recdes.type;
+		  runtime->results.push_back (std::move (res_row));
+		}
+	      else if (fb_is_better_key (exact_d, cur_oid, runtime->results.front ()))
+		{
+		  if (!fb_heapified)
+		    {
+		      std::make_heap (runtime->results.begin (), runtime->results.end (), fb_is_better);
+		      fb_heapified = true;
+		    }
+		  std::pop_heap (runtime->results.begin (), runtime->results.end (), fb_is_better);
+		  auto &slot = runtime->results.back ();
+		  slot.exact_dist = exact_d;
+		  COPY_OID (&slot.oid, &cur_oid);
+		  slot.rec_bytes.assign (fb_rec_buf.data (), fb_rec_buf.data () + recdes.length);
+		  slot.rec_type = recdes.type;
+		  std::push_heap (runtime->results.begin (), runtime->results.end (), fb_is_better);
+		}
+	    }
+
+	  std::sort (runtime->results.begin (), runtime->results.end (), fb_is_better);
+	  vsidp->runtime_ctx = runtime.release ();
 	  scan_id->status = S_STARTED;
 	  scan_id->position = S_BEFORE;
 	  return NO_ERROR;
@@ -826,6 +1062,18 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 	  {
 	    return (handle->get_store () != store_pin);
 	  };
+
+	  /* Phase 5-A: Lazy single-flight FlatGraphSnapshot warm-up on cold server restart or
+	   * post-invalidation read (restores 0-lock CSR + 4-way SIMD speed automatically). */
+	  if (used_fast_path && (tx_delta == nullptr || !tx_delta->has_changes_for (handle->index_id)))
+	    {
+	      cubvector::VectorGraphCache *vcache = cubvector::vector_graph_cache_get ();
+	      if (vcache != nullptr && vcache->max_bytes () > 0
+		  && vcache->get_snapshot (handle->index_id) == nullptr)
+		{
+		  mgr->try_warm_flat_snapshot (thread_p, handle, store_pin);
+		}
+	    }
 
 	  err = iter.init (thread_p, store_pin.get (), cubvector::vector_graph_cache_get (), tx_delta.get (),
 			   query_vec.data (), handle->dim, init_ef,

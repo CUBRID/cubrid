@@ -137,3 +137,20 @@ Applied 4 architecture-safe short-term optimizations (`OPT-1` AVX2 `VPMADDUBSW` 
 | **CUBRID 11.5 (Before OPT-1~4)** | 53.52 s | 3,301.1 QPS | 428 / 1,510 / 2,465 / 3,301 | 2.30 / 2.60 / 2.70 ms | 0.9644 / 0.9707 |
 | **CUBRID 11.5 (After OPT-1~4)** | **24.71 s (-53.8%)** *(14.27s + 10.44s)* | **3,879.0 QPS (+17.5%)** | **598 / 1,969 / 3,066 / 3,879** | **1.60 / 1.80 / 2.30 ms** | **0.9595 / 0.9667** |
 | PostgreSQL 17.12 + `pgvector 1.0.0` (Defaults) | 77.70 s | 773.6 QPS | 179 / 542 / 749 / 774 | 5.50 / 7.10 / 8.30 ms | 0.9620 / 0.9686 |
+
+---
+
+## 7. Phase 5-A Online DML & Auto-Snapshot Recovery Results (`5A-1` ~ `5A-4`)
+
+Applied `5A-1` automatic `FlatGraphSnapshot` rebuild on `REBUILD CONCURRENTLY` commit and lazy single-flight cold-restart warm-up, `TxVectorDelta::publish_to_cache()` `version_epoch` fix, `5A-2` `FlatGraphSnapshot` + 4-way SIMD + TLS-visited `insert_node()`, `5A-3` `upsert_nodes_batch()` + lazy reverse-edge pruning (`max_m + 4`), and `5A-4` dynamic `vector_dml_ef_construction` (default `48`):
+
+| Workload (`INT8`, `M=16, efC=64, efS=40`) | Before Phase 5-A | **After Phase 5-A** | Gain |
+|---|---:|---:|---:|
+| **256D (50K) Changed Vec `UPDATE` P50** (index delta) | `5.92 ms` (`+3.32 ms`) / 144 TPS | **`3.32 ms` (`+0.51 ms`) / 273.7 TPS** | **6.5× less index overhead (+90% TPS)** |
+| **256D (50K) Single `INSERT` P50** (index delta) | `5.53 ms` (`+2.82 ms`) / 168 TPS | **`3.28 ms` (`+0.61 ms`) / 285.0 TPS** | **4.6× less index overhead (+70% TPS)** |
+| **256D (50K) Search `POST_DML_DIRTY` (600 DMLs)** | `0.730 ms` P50 (1,353 QPS) | **`0.319 ms` P50** (1,781 QPS avg) | **2.29× lower P50 latency** |
+| **256D (50K) Search `POST_REBUILD CONCURRENTLY`** | `0.699 ms` P50 (879 QPS) | **`0.218 ms` P50 (4,474.4 QPS)** | **5.09× QPS restored** |
+| **256D (50K) Cold Restart → Lazy Warm-up + Search** | No snapshot (~879 QPS) | **`58.1 ms` warm-up → `0.270 ms` (3,659.0 QPS)** | **4.16× QPS auto-restored** |
+| **1536D OOS (10K) Changed Vec `UPDATE` P50** (index delta) | `11.22 ms` (`+8.54 ms`) / 81 TPS | **`4.43 ms` (`+1.63 ms`) / 195.4 TPS** | **5.2× less index overhead (2.41× TPS)** |
+| **1536D OOS (10K) Single `INSERT` P50** (index delta) | `11.08 ms` (`+8.42 ms`) / 84 TPS | **`4.54 ms` (`+1.87 ms`) / 184.1 TPS** | **4.5× less index overhead (2.19× TPS)** |
+| **1536D OOS (10K) Search `POST_REBUILD CONCURRENTLY`** | `1.002 ms` P50 (875 QPS) | **`0.384 ms` P50 (2,568.9 QPS)** | **2.94× QPS restored** |

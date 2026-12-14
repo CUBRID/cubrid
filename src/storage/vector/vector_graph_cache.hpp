@@ -293,6 +293,7 @@ namespace cubvector
     void discard () noexcept;
     bool empty () const noexcept;
     bool has_changes_for (uint64_t index_id) const noexcept;
+    void collect_affected_index_ids (std::vector<uint64_t> &out_ids) const noexcept;
 
   private:
     enum class op_kind : uint8_t

@@ -539,6 +539,14 @@ namespace cubvector
   }
 
   int
+  DirectPageVectorStore::upsert_nodes_batch (cubthread::entry *thread_p,
+					     const std::vector<hnsw_node_record> &nodes) noexcept
+  {
+    /* Same COMMIT isolation rule as upsert_node(): never publish uncommitted slot OIDs. */
+    return backing_.upsert_nodes_batch (thread_p, nodes);
+  }
+
+  int
   DirectPageVectorStore::bulk_upsert_nodes (cubthread::entry *thread_p,
 					    const std::vector<hnsw_node_record> &nodes) noexcept
   {
@@ -576,6 +584,14 @@ namespace cubvector
   }
 
   int
+  DirectPageVectorStore::scan_all_nodes (cubthread::entry *thread_p,
+					 std::vector<hnsw_node_record> &out_nodes,
+					 size_t max_nodes) noexcept
+  {
+    return backing_.scan_all_nodes (thread_p, out_nodes, max_nodes);
+  }
+
+  int
   DirectPageVectorStore::find_node_by_row_oid (cubthread::entry *thread_p, const vec_oid &row_oid,
 					       node_id_t &out_node_id, int16_t &out_max_level,
 					       bool &out_found) noexcept
@@ -587,6 +603,18 @@ namespace cubvector
   DirectPageVectorStore::mark_deleted (cubthread::entry *thread_p, node_id_t node_id, int16_t max_level) noexcept
   {
     return backing_.mark_deleted (thread_p, node_id, max_level);
+  }
+
+  int
+  DirectPageVectorStore::acquire_read_lock (cubthread::entry *thread_p) noexcept
+  {
+    return backing_.acquire_read_lock (thread_p);
+  }
+
+  int
+  DirectPageVectorStore::acquire_class_write_lock (cubthread::entry *thread_p) noexcept
+  {
+    return backing_.acquire_class_write_lock (thread_p);
   }
 
   int

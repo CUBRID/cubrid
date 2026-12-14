@@ -316,6 +316,7 @@ SET TRACE OFF;
 | **`vector_build_threads`** | `0` (자동) | `0` ~ `64` | **가능** | `CREATE/REBUILD VECTOR INDEX` 병렬 워커 스레드 수 (`0`: `min(8, max(4, cores/2))`, Phase 4 WP-16) |
 | **`vector_build_memory_limit`** | `512M` | `32M` ~ `64G` | **가능** | 이 크기 초과 시 2-Pass 압축 스트리밍 빌드 자동 전환(OOM 방지, Phase 4 WP-16) |
 | **`vector_concurrent_rebuild_batch`** | `1024` | `64` ~ `65536` | **가능** | `REBUILD CONCURRENTLY` Catch-Up 1회 배치 리플레이 크기 (Phase 4 WP-16) |
+| **`vector_dml_ef_construction`** | `48` | `0` ~ `1000` | **가능** | 온라인 단건 `INSERT`/`UPDATE` 시 HNSW 빔 탐색 폭 상한 (`0`: 인덱스의 `ef_construction` 전체 사용, Phase 5-A) |
 
 ### 동적 튜닝 예시
 ```sql

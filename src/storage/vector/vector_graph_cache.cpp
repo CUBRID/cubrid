@@ -776,9 +776,9 @@ namespace cubvector
 	  }
 	for (const auto &kv : meta_overlay_)
 	  {
-	    vector_index_meta updated = kv.second;
-	    updated.version_epoch += 1;
-	    cache->put_meta (updated);
+	    /* Preserve on-disk build/rebuild version_epoch so FlatGraphSnapshot stays valid
+	     * for all clean nodes while dirty_l0_bits / has_dirty_upper track committed DMLs. */
+	    cache->put_meta (kv.second);
 	  }
       }
     discard ();
@@ -822,6 +822,44 @@ namespace cubvector
 	  }
       }
     return false;
+  }
+
+  void TxVectorDelta::collect_affected_index_ids (std::vector<uint64_t> &out_ids) const noexcept
+  {
+    out_ids.clear ();
+    if (empty ())
+      {
+	return;
+      }
+    try
+      {
+	auto add_unique = [&] (uint64_t id)
+	{
+	  for (uint64_t x : out_ids)
+	    {
+	      if (x == id)
+		{
+		  return;
+		}
+	    }
+	  out_ids.push_back (id);
+	};
+	for (const auto &kv : meta_overlay_)
+	  {
+	    add_unique (kv.first);
+	  }
+	for (const auto &kv : node_overlay_)
+	  {
+	    add_unique (kv.first.index_id);
+	  }
+	for (const auto &kv : deleted_nodes_)
+	  {
+	    add_unique (kv.first.index_id);
+	  }
+      }
+    catch (...)
+      {
+      }
   }
 
 } /* namespace cubvector */
