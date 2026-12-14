@@ -7720,7 +7720,9 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
  *   return:
  *   xasl(in/out) :
  *   params(in) :
- *   result_cached(out) :
+ *   result_cached(out) : true if a cached result was found
+ *   holders(in/out)    : if not NULL and this lookup adds the transaction to the users of the entry, the entry is
+ *                        pushed here; the caller ends those uses with qfile_end_use_of_list_cache_holders ()
  *
  * Behavior:
  *   - Look up the hash table to get the cached result with the parameter values as the key.
@@ -7728,7 +7730,7 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
  */
 QFILE_LIST_CACHE_ENTRY *
 qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params,
-			       bool * result_cached)
+			       bool * result_cached, QFILE_LIST_CACHE_HOLDER ** holders)
 {
   QFILE_LIST_CACHE_ENTRY *lent = NULL;
 #if defined(SERVER_MODE)
@@ -7747,6 +7749,8 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 
 
 
+  QFILE_LIST_CACHE_HOLDER *holder = NULL;
+
   *result_cached = false;
 
   if (QFILE_IS_LIST_CACHE_DISABLED)
@@ -7759,8 +7763,25 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
       return NULL;
     }
 
+#if defined(SERVER_MODE)
+  if (holders != NULL)
+    {
+      /* allocated before the critical section; without it the use could not be ended, so it is a miss */
+      holder = (QFILE_LIST_CACHE_HOLDER *) malloc (sizeof (QFILE_LIST_CACHE_HOLDER));
+      if (holder == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_CACHE_HOLDER));
+	  return NULL;
+	}
+    }
+#endif /* SERVER_MODE */
+
   if (csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, INF_WAIT) != NO_ERROR)
     {
+      if (holder != NULL)
+	{
+	  free_and_init (holder);
+	}
       return NULL;
     }
 
@@ -7821,6 +7842,14 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 	      num_elements = (int) lent->last_ta_idx;
 	      (void) lsearch (&tran_index, lent->tran_index_array, &num_elements, sizeof (int), qfile_compare_tran_id);
 	      lent->last_ta_idx = num_elements;
+	      if (holder != NULL)
+		{
+		  /* pushed in the critical section: threads of one statement may share the list */
+		  holder->lent = lent;
+		  holder->next = *holders;
+		  *holders = holder;
+		  holder = NULL;
+		}
 	    }
 #if !defined (NDEBUG)
 	  for (i_idx = 0, num_active_users = 0; i_idx < lent->last_ta_idx; i_idx++)
@@ -7852,12 +7881,40 @@ end:
 
   csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
 
+  if (holder != NULL)
+    {
+      /* not used: a miss, or the transaction was already a user of the entry */
+      free_and_init (holder);
+    }
+
   if (*result_cached)
     {
       return lent;
     }
 
   return NULL;
+}
+
+/*
+ * qfile_end_use_of_list_cache_holders () - End the uses that qfile_lookup_list_cache_entry () pushed to holders
+ *   return:
+ *   holders(in/out) : the list; empty on return
+ *
+ * Note: called once the statement no longer reads the cached list files, after every thread of it has finished.
+ */
+void
+qfile_end_use_of_list_cache_holders (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_HOLDER ** holders)
+{
+  QFILE_LIST_CACHE_HOLDER *holder, *next;
+
+  for (holder = *holders; holder != NULL; holder = next)
+    {
+      next = holder->next;
+      (void) qfile_end_use_of_list_cache_entry (thread_p, holder->lent, false);
+      free_and_init (holder);
+    }
+
+  *holders = NULL;
 }
 
 static bool
@@ -7949,16 +8006,20 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
 	  break;
 	}
 
-#if defined(SERVER_MODE)
-      /* check in-use by other transaction */
-      if (lent->last_ta_idx > 0)
+      /* an entry marked to be deleted (its query was invalidated while it was in use) must not be handed out again:
+       * its last user deletes it, so do not cache my result. It is not deleted here: deleting the last entry of an
+       * invalidated query also frees the hash table (qcache_free_ht_no) */
+      if (lent->deletion_marker)
 	{
-	  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
-	  return lent;
+	  lent = NULL;
+	  goto end;
 	}
 
+#if defined(SERVER_MODE)
       /* the entry that is in the cache is same with mine; do not duplicate the cache entry */
-      /* record my transaction id into the entry and adjust timestamp and reference counter */
+      /* record my transaction id into the entry and adjust timestamp and reference counter, also when other
+       * transactions use it: the caller keeps the entry (query_p->list_ent) and ends that use with
+       * qfile_end_use_of_list_cache_entry (), so the other users must not delete the entry before that */
       if (lent->last_ta_idx < (size_t) MAX_NTRANS)
 	{
 	  num_elements = (int) lent->last_ta_idx;
