@@ -6125,6 +6125,36 @@ pt_append_quoted_string (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, co
 }
 
 /*
+ * pt_append_session_variable_name () - append a session variable name, in brackets when it does not lex as a plain name
+ *   return:
+ *   parser(in):
+ *   buf(out):
+ *   name(in):
+ */
+static PARSER_VARCHAR *
+pt_append_session_variable_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, const char *name)
+{
+  const unsigned char *c;
+  bool need_delimiter = char_isdigit (name[0]);
+
+  /* non-ASCII bytes are left plain: they lex as a name and existing output prints them that way */
+  for (c = (const unsigned char *) name; *c != '\0' && !need_delimiter; c++)
+    {
+      need_delimiter = (*c < 0x80 && !char_isalnum (*c) && *c != '_' && *c != '#');
+    }
+
+  if (!need_delimiter)
+    {
+      return pt_append_nulstring (parser, buf, name);
+    }
+
+  /* an identifier never holds '[' or ']' (pt_check_identifier), so brackets always delimit it */
+  buf = pt_append_nulstring (parser, buf, "[");
+  buf = pt_append_nulstring (parser, buf, name);
+  return pt_append_nulstring (parser, buf, "]");
+}
+
+/*
  * pt_append_string_prefix () - Print out any necessary string prefix modifier
  *                              (e.g., 'B' or 'X')
  *   return:
@@ -13139,11 +13169,11 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       break;
     case PT_EVALUATE_VARIABLE:
       q = pt_append_nulstring (parser, q, "@");
-      q = pt_append_nulstring (parser, q, p->info.expr.arg1->info.value.text);
+      q = pt_append_session_variable_name (parser, q, p->info.expr.arg1->info.value.text);
       break;
     case PT_DEFINE_VARIABLE:
       q = pt_append_nulstring (parser, q, "@");
-      q = pt_append_nulstring (parser, q, p->info.expr.arg1->info.value.text);
+      q = pt_append_session_variable_name (parser, q, p->info.expr.arg1->info.value.text);
       q = pt_append_nulstring (parser, q, " := ");
       r2 = pt_print_bytes (parser, p->info.expr.arg2);
       q = pt_append_varchar (parser, q, r2);
@@ -18248,9 +18278,21 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
       break;
     case PT_TYPE_JSON:
       assert (p->info.value.data_value.str != NULL);
-      q = pt_append_nulstring (parser, q, "json \'");
-      q = pt_append_nulstring (parser, q, (char *) p->info.value.data_value.str->bytes);
-      q = pt_append_nulstring (parser, q, "\'");
+      {
+	const char *json_text = (const char *) p->info.value.data_value.str->bytes;
+	const char *quote;
+
+	/* not pt_append_quoted_string (): the json literal grammar takes a single string piece, so it must not split */
+	q = pt_append_nulstring (parser, q, "json \'");
+	while ((quote = strchr (json_text, '\'')) != NULL)
+	  {
+	    q = pt_append_bytes (parser, q, json_text, (int) (quote - json_text) + 1);
+	    q = pt_append_nulstring (parser, q, "\'");
+	    json_text = quote + 1;
+	  }
+	q = pt_append_nulstring (parser, q, json_text);
+	q = pt_append_nulstring (parser, q, "\'");
+      }
       break;
     default:
       q = pt_append_nulstring (parser, q, "-- Unknown value type --");
