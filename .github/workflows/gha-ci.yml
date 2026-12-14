@@ -965,7 +965,7 @@ jobs:
               [ -n "$BRANCH_TESTCASES" ] || {
                 echo "::error::$repo has no $TC_BRANCH commit at or before $TC_UNTIL"; exit 1; }
             fi
-            BRANCH_TESTTOOLS="$CTP_BRANCH" /entrypoint.sh checkout "$suite"
+            TC_BRANCH="$TC_BRANCH" BRANCH_TESTTOOLS="$CTP_BRANCH" /entrypoint.sh checkout "$suite"
 
             git -C "$dir" rev-parse HEAD > "/tmp/tc.$repo.sha"
             printf '%s\n' "$TC_BRANCH" > "/tmp/tc.$repo.branch"
