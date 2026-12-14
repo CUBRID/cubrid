@@ -68,6 +68,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <stack>
+#include <type_traits>
 #include <vector>
 
 #include <cstring>
@@ -483,7 +484,7 @@ lockfree::circular_queue<vacuum_data_entry> *vacuum_Block_data_buffer = NULL;
 /* *INDENT-OFF* */
 lockfree::circular_queue<VACUUM_LOG_BLOCKID> *vacuum_Finished_job_queue = NULL;
 static vacuum_oos_retry_filter vacuum_Oos_retry_filter;
-static_assert (sizeof (VACUUM_LOG_BLOCKID) == sizeof (vacuum_oos_retry_filter::blockid_type), "blockid type");
+static_assert (std::is_same<VACUUM_LOG_BLOCKID, vacuum_oos_retry_filter::blockid_type>::value, "blockid type");
 /* *INDENT-ON* */
 
 /* number or log pages on each block of buffer log prefetch */
@@ -1497,6 +1498,7 @@ vacuum_stop_master (THREAD_ENTRY * thread_p)
     }
 #endif
 
+  vacuum_Oos_retry_filter.clear ();
   vacuum_Is_booted = false;
 }
 
@@ -4043,6 +4045,7 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	  vacuum_er_log (VACUUM_ER_LOG_WORKER, "Delete lob %s based on %lld|%d", es_uri, LSA_AS_ARGS (&rcv_lsa));
 	  if (es_delete_file (es_uri) != NO_ERROR)
 	    {
+	      can_narrow = false;
 	      er_clear ();
 	    }
 	  else

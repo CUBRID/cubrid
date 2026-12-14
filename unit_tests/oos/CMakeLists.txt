@@ -493,19 +493,39 @@ set_tests_properties(
 
 # Narrowed OOS-deferred block reruns skip completed B-tree vacuum and unrelated heaps (CBRD-28819); enable
 # VACUUM_ER_LOG_{ERROR,BTREE,HEAP,WORKER,JOBS} (4249) to observe per-run work directly in the server log.
-string(CONCAT oos_real_vacuum_narrow_retry_filter
-  "OosRealVacuumHeaderHeld.DeferredHeapRerunSkipsUnrelatedHeapAndBtree:"
-  "OosRealVacuumHeaderHeld.DeferredNotificationRerunSkipsUnrelatedHeapAndBtree:"
-  "OosRealVacuumHeaderHeld.TwoDeferredHeapsNarrowToRemainingHeapThenFinish:"
-  "OosRealVacuumHeaderHeld.DroppedDeferredHeapCompletesBlockAndClearsFilter"
+add_test(NAME test_oos_real_vacuum_narrow_retry_heap
+  COMMAND test_oos_real_vacuum_server
+    "--gtest_filter=OosRealVacuumHeaderHeld.DeferredHeapRerunSkipsUnrelatedHeapAndBtree"
 )
-add_test(NAME test_oos_real_vacuum_narrow_retry
-  COMMAND test_oos_real_vacuum_server "--gtest_filter=${oos_real_vacuum_narrow_retry_filter}"
+add_test(NAME test_oos_real_vacuum_narrow_retry_notify
+  COMMAND test_oos_real_vacuum_server
+    "--gtest_filter=OosRealVacuumHeaderHeld.DeferredNotificationRerunSkipsUnrelatedHeapAndBtree"
+)
+add_test(NAME test_oos_real_vacuum_narrow_retry_two_heaps
+  COMMAND test_oos_real_vacuum_server
+    "--gtest_filter=OosRealVacuumHeaderHeld.TwoDeferredHeapsNarrowToRemainingHeapThenFinish"
+)
+add_test(NAME test_oos_real_vacuum_narrow_retry_dropped_heap
+  COMMAND test_oos_real_vacuum_server
+    "--gtest_filter=OosRealVacuumHeaderHeld.DroppedDeferredHeapCompletesBlockAndClearsFilter"
 )
 set_tests_properties(
-  test_oos_real_vacuum_narrow_retry
+  test_oos_real_vacuum_narrow_retry_heap
+  test_oos_real_vacuum_narrow_retry_notify
+  test_oos_real_vacuum_narrow_retry_two_heaps
+  test_oos_real_vacuum_narrow_retry_dropped_heap
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
     ENVIRONMENT "${OOS_HEADER_HELD_ENV};CUBRID_ER_LOG_VACUUM=4249"
+)
+
+add_test(NAME test_oos_real_vacuum_narrow_retry_reclaim_fault
+  COMMAND test_oos_real_vacuum_server
+    "--gtest_filter=OosRealVacuumReclaimFaultNarrow.ReclaimDeferralRerunSkipsUnrelatedHeapAndBtree"
+)
+set_tests_properties(
+  test_oos_real_vacuum_narrow_retry_reclaim_fault
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_VACUUM_WORKER_COUNT=1;CUBRID_ER_LOG_VACUUM=4249"
 )
 
 # A timed-out wait in vacuum's reclaim of a committed UPDATE's dropped chain leaves the log block for a later run

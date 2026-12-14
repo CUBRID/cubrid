@@ -86,9 +86,10 @@ TEST (OosVacuumRetryFilter, OnDeferredStoresAndContainsMatchesOnlyDeferredHeaps)
   filter.on_deferred (42, std::move (deferred));
   EXPECT_EQ (filter.tracked_block_count (), 1U);
 
-  std::vector<VFID> got;
+  std::vector<VFID> got = { make_vfid (0, 999) };
   ASSERT_TRUE (filter.get_heaps (42, got));
   EXPECT_EQ (got.size (), 2U);
+  EXPECT_FALSE (vacuum_oos_retry_filter::contains (got, make_vfid (0, 999)));
   EXPECT_TRUE (vacuum_oos_retry_filter::contains (got, h1));
   EXPECT_TRUE (vacuum_oos_retry_filter::contains (got, h2));
   EXPECT_FALSE (vacuum_oos_retry_filter::contains (got, h3));
@@ -109,23 +110,45 @@ TEST (OosVacuumRetryFilter, ProgressiveNarrowingReplacesInPlaceAndOnVacuumedEras
   ASSERT_EQ (got.size (), 1U);
   EXPECT_TRUE (VFID_EQ (&got[0], &h2));
 
+  filter.on_vacuumed (777);
+  EXPECT_EQ (filter.tracked_block_count (), 1U);
+  ASSERT_TRUE (filter.get_heaps (7, got));
+
   filter.on_vacuumed (7);
   EXPECT_EQ (filter.tracked_block_count (), 0U);
   EXPECT_FALSE (filter.get_heaps (7, got));
 }
 
-TEST (OosVacuumRetryFilter, InvalidOnDeferredDoesNotOverwriteExistingFilter)
+TEST (OosVacuumRetryFilter, InvalidOnDeferredDoesNotOverwriteExistingOrTrackNewBlock)
 {
   vacuum_oos_retry_filter filter;
   const VFID h1 = make_vfid (0, 10);
   VFID null_vfid = VFID_INITIALIZER;
   VFID_SET_NULL (&null_vfid);
 
+  std::vector<VFID> over_cap;
+  for (FILEID id = 1; over_cap.size () <= vacuum_oos_retry_filter::MAX_HEAPS_PER_BLOCK; id++)
+    {
+      over_cap.push_back (make_vfid (0, id));
+    }
+  ASSERT_GT (over_cap.size (), vacuum_oos_retry_filter::MAX_HEAPS_PER_BLOCK);
+
+  filter.on_deferred (10, std::vector<VFID> {});
+  filter.on_deferred (11, std::vector<VFID> { h1, null_vfid });
+  filter.on_deferred (12, std::vector<VFID> (over_cap));
+  EXPECT_EQ (filter.tracked_block_count (), 0U);
+
+  std::vector<VFID> got;
+  EXPECT_FALSE (filter.get_heaps (10, got));
+  EXPECT_FALSE (filter.get_heaps (11, got));
+  EXPECT_FALSE (filter.get_heaps (12, got));
+
   filter.on_deferred (9, std::vector<VFID> { h1 });
   filter.on_deferred (9, std::vector<VFID> {});
   filter.on_deferred (9, std::vector<VFID> { h1, null_vfid });
+  filter.on_deferred (9, std::move (over_cap));
+  EXPECT_EQ (filter.tracked_block_count (), 1U);
 
-  std::vector<VFID> got;
   ASSERT_TRUE (filter.get_heaps (9, got));
   ASSERT_EQ (got.size (), 1U);
   EXPECT_TRUE (VFID_EQ (&got[0], &h1));
