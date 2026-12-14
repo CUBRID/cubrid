@@ -126,11 +126,12 @@ static int synccoll_check_views (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt
 static int synccoll_check_triggers (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 static int synccoll_check_function_indexes (const LANG_COLL_COMPAT * db_coll, FILE * f_stmt, bool * need_manual_sync);
 
+static bool make_directory_path (const char *path);
 static int get_copied_log_path (char *database_name, char *master_host_name, char *log_path, int size);
 static int delete_all_ha_apply_info (void);
 static int insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creation, INT64 pageid,
 				 int offset, INT64 committed_pageid, int committed_offset);
-static int keep_master_ha_apply_info (char *database_name, char *master_host_name, char *log_path);
+static int keep_master_ha_apply_info (char *database_name, char *master_host_name, char *log_path, bool * master_found);
 
 static bool check_ha_db_and_node_list (char *database_name, char *source_host_name);
 
@@ -4640,6 +4641,35 @@ synccoll_force (void)
 }
 
 /*
+ * make_directory_path () - make a directory, and the directories above it that do not exist, as heartbeat makes the
+ *			    directory of a copied log
+ *   return: true if path is a directory at the end
+ *   path(in):
+ */
+static bool
+make_directory_path (const char *path)
+{
+  char parent[PATH_MAX];
+  struct stat statbuf;
+
+  if (stat (path, &statbuf) == 0)
+    {
+      return S_ISDIR (statbuf.st_mode);
+    }
+  if (errno != ENOENT)
+    {
+      return false;
+    }
+
+  if (cub_dirname_r (path, parent, PATH_MAX) > 0 && strcmp (parent, path) != 0 && !make_directory_path (parent))
+    {
+      return false;
+    }
+
+  return mkdir (path, 0755) == 0 || errno == EEXIST;
+}
+
+/*
  * get_copied_log_path () - make the path of the log copied from the master on this node; applylogdb of this node
  *			    finds its ha apply info by this path
  *   return: NO_ERROR or error code
@@ -4664,7 +4694,9 @@ get_copied_log_path (char *database_name, char *master_host_name, char *log_path
 	}
     }
 
-  if (realpath (copy_log_base, copy_log_base_buf) == NULL)
+  /* heartbeat makes the copy log base when it starts to copy the log, which is after the restore */
+  if (realpath (copy_log_base, copy_log_base_buf) == NULL
+      && (!make_directory_path (copy_log_base) || realpath (copy_log_base, copy_log_base_buf) == NULL))
     {
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_DIRECTORY_DOESNOT_EXIST, 1, copy_log_base);
       return ER_BO_DIRECTORY_DOESNOT_EXIST;
@@ -4849,6 +4881,7 @@ insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creati
  *   database_name(in):
  *   master_host_name(in):
  *   log_path(in): path of the log copied from the master on this node
+ *   master_found(out): whether the database has an ha apply info of the master
  *
  * Note: an ha apply info is found by the path of its copied log, <copy log base>/<database name>_<host name>, and the
  *	 backup of a slave has the copy log base of the backed up node, which can differ from the one of this node. The
@@ -4857,7 +4890,7 @@ insert_ha_apply_info (char *database_name, char *log_path, INT64 database_creati
  *	 more than one of the master, after a change of its copy log base, the one applied the furthest is kept.
  */
 static int
-keep_master_ha_apply_info (char *database_name, char *master_host_name, char *log_path)
+keep_master_ha_apply_info (char *database_name, char *master_host_name, char *log_path, bool * master_found)
 {
 #define QUERY_BUF_SIZE		2048
 
@@ -4870,6 +4903,7 @@ keep_master_ha_apply_info (char *database_name, char *master_host_name, char *lo
   DB_QUERY_ERROR query_error;
   bool found = false;
 
+  *master_found = false;
   snprintf (log_name, sizeof (log_name), "%s_%s", database_name, master_host_name);
   db_make_null (&kept_log_path);
 
@@ -4960,6 +4994,7 @@ keep_master_ha_apply_info (char *database_name, char *master_host_name, char *lo
 	}
     }
 
+  *master_found = found;
   res = NO_ERROR;
 
 end:
@@ -5031,6 +5066,7 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
   UTIL_ARG_MAP *arg_map = arg->arg_map;
   DB_DATETIME datetime;
   bool init_ha_catalog;
+  bool master_found;
   int status, error_code;
   char er_msg_file[PATH_MAX];
   char db_creation_time[LINE_MAX];
@@ -5124,7 +5160,7 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
     }
 
   /* the ha apply info of the master is written with this path after the restore: make it first, so that a copy log
-   * base that cannot be found fails before anything is restored */
+   * base that cannot be made fails before anything is restored */
   error_code = get_copied_log_path (database_name, master_host_name, copied_log_path, sizeof (copied_log_path));
   if (error_code != NO_ERROR)
     {
@@ -5194,7 +5230,7 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
     }
   else
     {
-      error_code = keep_master_ha_apply_info (database_name, master_host_name, copied_log_path);
+      error_code = keep_master_ha_apply_info (database_name, master_host_name, copied_log_path, &master_found);
       if (error_code < 0)
 	{
 	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
@@ -5206,6 +5242,12 @@ restoreslave (UTIL_FUNCTION_ARG * arg)
 	  return EXIT_FAILURE;
 	}
 
+      if (!master_found)
+	{
+	  /* applylogdb of this node finds no ha apply info, so it starts from the end of the copied log */
+	  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_RESTORESLAVE,
+						 RESTORESLAVE_MSG_NO_MASTER_APPLY_INFO), master_host_name);
+	}
     }
   db_commit_transaction ();
   db_shutdown ();
