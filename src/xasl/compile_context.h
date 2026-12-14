@@ -44,7 +44,8 @@ struct compile_context
   char *sql_hash_text;		/* rewritten query string which is used as hash key */
 
   char *sql_plan_text;		/* plans for this query */
-  int sql_plan_alloc_size;	/* query_plan alloc size */
+  char *sql_plan_buf;		/* parser memory sql_plan_text is written in, kept for the next compilation */
+  int sql_plan_alloc_size;	/* size of sql_plan_buf */
   bool is_xasl_pinned_reference;	/* to pin xasl cache entry */
   bool recompile_xasl_pinned;	/* whether recompile again after xasl cache entry has been pinned */
   bool recompile_xasl;

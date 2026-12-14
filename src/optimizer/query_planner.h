@@ -519,8 +519,9 @@ struct qo_planner
 #define QO_PLAN_VARIABLE_IO_COST_WHOLE(plan) \
   ((plan)->limit_scan_fraction < 1.0 ? (plan)->limit_whole_io_cost : (plan)->variable_io_cost)
 
-extern QO_PLAN *qo_planner_search (QO_ENV *);
+extern QO_PLAN *qo_planner_search (QO_ENV * env, bool try_merged_partitions);
 extern void qo_planner_free (QO_PLANNER *);
+extern void qo_planner_discard_candidate (QO_PLAN * plan, QO_PLANNER * planner);
 extern void qo_plans_stats (FILE *);
 extern void qo_info_stats (FILE *);
 
@@ -549,6 +550,7 @@ extern bool qo_nl_inner_memoize_is_useless (QO_PLAN * outer, QO_PLAN * inner, BI
 extern void qo_collect_inner_scan_terms (QO_PLAN * plan, BITSET * terms);
 extern bool qo_nl_inner_partitions_walk_per_row (QO_NODE * node);
 extern bool qo_nl_inner_prunes_per_row (QO_NODE * node, BITSET * outer_nodes, BITSET * terms);
+extern bool qo_index_holds_all_rows (QO_ENV * env, QO_INDEX_ENTRY * index_entryp);
 
 /* selectivity of one between-range operator straight from the column histogram, with no
  * QO_ENV around it. Shared with the bind-value plan watch (histogram_cl.cpp), which prices the

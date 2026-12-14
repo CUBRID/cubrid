@@ -55,11 +55,21 @@ namespace parallel_scan
 	  m_ranges (),
 	  m_leaf (),
 	  m_ovf (),
-	  m_parallelism (1)
+	  m_parallelism (1),
+	  m_leaf_released (false)
       {
       }
       ~input_handler_index ();
-      int init_on_main (THREAD_ENTRY *thread_p, INDX_INFO *indx_info, SCAN_ID *scan_id, val_descr *vd, int parallelism);
+      /* block_nests: the block starts another scan or statement for a row of this scan */
+      int init_on_main (THREAD_ENTRY *thread_p, INDX_INFO *indx_info, SCAN_ID *scan_id, val_descr *vd, int parallelism,
+			bool block_nests);
+
+      /* a worker lets its leaf go once it has read it, before a row of it goes to the block. The index step of a
+       * bitmap heap scan hands the block no row, so its workers keep their leaves */
+      bool leaf_released () const
+      {
+	return m_leaf_released;
+      }
 
       /* get_next_page_with_fix: worker_scan_id MUST be per-task; held_leaf = caller's current leaf (see leaf_page_dispatcher);
        * out_slot_hint = descent leaf-slot; out_range_idx = -1 sentinel on chain-walk. */
@@ -112,9 +122,18 @@ namespace parallel_scan
 
       /* --- Shared overflow API (v3 / key-publish): delegate to m_ovf. --- */
       int try_publish_overflow (THREAD_ENTRY *thread_p, VPID first_ovf_vpid,
-				const DB_VALUE *key, int range_idx)
+				const DB_VALUE *key, int range_idx,
+				const parallel_index_scan::overflow_chain_cursor *by_key = nullptr)
       {
-	return m_ovf.try_publish (thread_p, first_ovf_vpid, key, range_idx);
+	return m_ovf.try_publish (thread_p, first_ovf_vpid, key, range_idx, by_key);
+      }
+      SCAN_CODE begin_overflow_claim (int slot_idx, parallel_index_scan::overflow_chain_cursor &out_cursor)
+      {
+	return m_ovf.begin_claim (slot_idx, out_cursor);
+      }
+      void end_overflow_claim (int slot_idx, const parallel_index_scan::overflow_chain_cursor &cursor, bool walked)
+      {
+	m_ovf.end_claim (slot_idx, cursor, walked);
       }
       SCAN_CODE claim_next_overflow_page (THREAD_ENTRY *thread_p, int slot_idx, PAGE_PTR &out_page,
 					  int &out_range_idx)
@@ -179,6 +198,7 @@ namespace parallel_scan
       /* (A) shared overflow pool: per-slot active-chains vector + helpers/wait. */
       parallel_index_scan::overflow_chain_pool m_ovf;
       int m_parallelism;                              /* workers of the scan. */
+      bool m_leaf_released;                           /* leaf_released (). */
 
       int bitmap_init_on_main (THREAD_ENTRY *thread_p, SCAN_ID *scan_id, int parallelism);
 

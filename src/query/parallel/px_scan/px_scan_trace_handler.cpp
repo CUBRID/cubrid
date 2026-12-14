@@ -151,6 +151,8 @@ namespace parallel_scan
       }
     TSC_ADD_TIMEVAL (scan_stats->bitmap_heap_time, bitmap_time);
     TSC_ADD_TIMEVAL (scan_stats->oos_reads.elapsed, oos_longest);
+    /* merged after the leader's last next (): its scan time is complete here */
+    scan_bound_oos_read_time (&scan_stats->oos_reads, &scan_stats->elapsed_scan);
   }
 
   void trace_handler::add_expr_compile_dump (xasl_node *xasl, SCAN_ID *scan_id)
@@ -333,6 +335,7 @@ namespace parallel_scan
     partition_stats->oos_reads.fetches += m_stats_last.oos_reads.fetches;
     partition_stats->oos_reads.ioreads += m_stats_last.oos_reads.ioreads;
     TSC_ADD_TIMEVAL (partition_stats->oos_reads.elapsed, m_stats_last.oos_reads.elapsed);
+    scan_bound_oos_read_time (&partition_stats->oos_reads, &partition_stats->elapsed_scan);
     partition_stats->read_rows += m_stats_last.read_rows;
     partition_stats->qualified_rows += m_stats_last.qualified_rows;
     if (m_scan_type == SCAN_TYPE::INDEX)

@@ -216,7 +216,7 @@ struct btree_scan
   VPID O_vpid;			/* vpid of overflow page */
   /* CBRD-27401: resuming by OID is exact only while two facts hold -- (a) a non-unique key's overflow chain is
    * globally OID-ordered, and (b) a snapshot sees at most one version of an OID. Breaking either makes the resume
-   * point silently skip or repeat rows. See btree_ovf_scan_locate_resume () for (a) and the anchor comment in
+   * point silently skip or repeat rows. See btree_ovf_locate_after_oid () for (a) and the anchor comment in
    * btree_range_scan_select_visible_oids () for (b). */
   OID O_last_oid;		/* CBRD-27401: OID of the last object of the current key's overflow chain that was
 				 * visible to this scan's snapshot, when the key is partially processed and the chain
@@ -813,7 +813,6 @@ extern int btree_get_unique_statistics (THREAD_ENTRY * thread_p, BTID * btid, lo
 extern int btree_get_unique_statistics_for_count (THREAD_ENTRY * thread_p, BTID * btid, long long *oid_cnt,
 						  long long *null_cnt, long long *key_cnt);
 extern int btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_fullscan);
-extern int btree_get_pkey_btid (THREAD_ENTRY * thread_p, OID * cls_oid, BTID * pkey_btid);
 extern DISK_ISVALID btree_check_by_class_oid (THREAD_ENTRY * thread_p, OID * cls_oid, BTID * idx_btid);
 extern DISK_ISVALID btree_check_all (THREAD_ENTRY * thread_p);
 extern int btree_keyoid_checkscan_start (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CHECKSCAN * btscan);
@@ -896,6 +895,7 @@ extern int btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_
 extern int btree_attrinfo_read_dbvalues (THREAD_ENTRY * thread_p, DB_VALUE * curr_key, BTREE_SCAN * bts,
 					 int *btree_att_ids, int btree_num_att, HEAP_CACHE_ATTRINFO * attr_info,
 					 int func_index_col_id, int *attr_idx_ptr);
+STATIC_INLINE int btree_key_pos_of_attr (int attr_pos, int func_index_col_id) __attribute__ ((ALWAYS_INLINE));
 extern int btree_coerce_key (DB_VALUE * src_keyp, int keysize, TP_DOMAIN * btree_domainp, int key_minmax);
 extern int btree_set_error (THREAD_ENTRY * thread_p, const DB_VALUE * key, const OID * obj_oid, const OID * class_oid,
 			    const BTID * btid, const char *bt_name, int severity, int err_id, const char *filename,
@@ -997,6 +997,8 @@ extern int btree_locate_key (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_VA
 extern int btree_locate_key_from_saved_leaf (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_VALUE * key,
 					     const LOG_LSA * leaf_lsa, VPID * leaf_vpid, PAGE_PTR * leaf_page,
 					     INT16 * slot_id, bool * leaf_unchanged, bool * found);
+extern int btree_ovf_locate_after_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid,
+				       const OID * anchor, VPID * resume_vpid, int *resume_offset);
 /* exposed for parallel index scan key-comparison descent */
 extern int btree_search_nonleaf_page (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, DB_VALUE * key,
 				      const DOMAIN_KEY_BOUND * bound, DB_VALUE_COMPARE_RESULT equal_as,
@@ -1046,5 +1048,19 @@ extern int btree_get_class_oid_of_unique_btid (THREAD_ENTRY * thread_p, BTID * b
 extern bool btree_is_btid_online_index (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid);
 
 extern void btree_range_scan_free_matched_idx (BTREE_SCAN * bts);
+
+/*
+ * btree_key_pos_of_attr () - The position in the index key of an index attribute
+ *   return: the position in the midxkey
+ *   attr_pos(in): the position of the attribute in the attribute ID array of the index
+ *   func_index_col_id(in): the position of the function result in the midxkey, or -1 for no function
+ *
+ * Note: The attribute ID array has no entry for the function result, while the midxkey has one.
+ */
+STATIC_INLINE int
+btree_key_pos_of_attr (int attr_pos, int func_index_col_id)
+{
+  return (func_index_col_id != -1 && attr_pos >= func_index_col_id) ? attr_pos + 1 : attr_pos;
+}
 
 #endif /* _BTREE_H_ */
