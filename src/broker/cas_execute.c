@@ -5119,6 +5119,11 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	int val_size;
 	bool is_composed = false;
 	int composed_size;
+	/* looked up once for the value: every lookup reads the session's intl_collation parameter */
+	const int client_coll = lang_get_client_collation ();
+	const INTL_CODESET client_cs = lang_get_collation (client_coll)->codeset;
+
+	assert (client_cs == lang_get_client_charset ());
 
 	net_arg_get_str (&value, &val_size, net_value);
 
@@ -5126,7 +5131,7 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	assert (val_size > 0 && value[val_size - 1] == '\0');
 	val_size--;
 
-	if (intl_check_string (value, val_size, &invalid_pos, lang_get_client_charset ()) != INTL_UTF8_VALID)
+	if (intl_check_string (value, val_size, &invalid_pos, client_cs) != INTL_UTF8_VALID)
 	  {
 	    char msg[12];
 	    off_t p = invalid_pos != NULL ? (invalid_pos - value) : 0;
@@ -5134,7 +5139,7 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	    return ERROR_INFO_SET_WITH_MSG (ER_INVALID_CHAR, DBMS_ERROR_INDICATOR, msg);
 	  }
 
-	if (lang_get_client_charset () == INTL_CODESET_UTF8
+	if (client_cs == INTL_CODESET_UTF8
 	    && unicode_string_need_compose (value, val_size, &composed_size, lang_get_generic_unicode_norm ()))
 	  {
 	    char *composed = NULL;
@@ -5174,9 +5179,8 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	  }
 	else
 	  {
-	    err_code =
-	      db_make_char (&db_val, -1, value, val_size, lang_get_client_charset (), lang_get_client_collation ());
-	    db_string_put_cs_and_collation (&db_val, lang_get_client_charset (), lang_get_client_collation ());
+	    err_code = db_make_char (&db_val, -1, value, val_size, client_cs, client_coll);
+	    db_string_put_cs_and_collation (&db_val, client_cs, client_coll);
 	    db_val.need_clear = is_composed;
 	  }
       }

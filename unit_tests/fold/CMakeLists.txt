@@ -459,6 +459,13 @@ foreach(conf tm_no tm_yes tm_no_conf16 tm_yes_conf16)
     "FOLD_TEST_PLANNER_CONF=${conf}")
 endforeach()
 
+# The charset and collation of a driver's string bind under two confs of the server: test_fold_string_bind.cpp,
+# golden/string_bind/ (#722).
+fold_binary(test_fold_string_bind CCI)
+foreach(conf coll_unset coll_set)
+  fold_item(test_fold_string_bind_${conf} test_fold_string_bind 60 "FoldStringBind.*" "FOLD_TEST_STRING_BIND_CONF=${conf}")
+endforeach()
+
 # HA with the log receiver and the log applier as thread groups of the server, on two nodes made of namespaces:
 # test_fold_ha.cpp, fold_test_ha.hpp, golden/ha/.
 fold_binary(test_fold_ha)
