@@ -526,6 +526,7 @@ namespace
 		    ses.blob.data (), DRIVER_SESSION_SIZE);
 	  }
 	body.config.seq = (std::uint64_t) ++m_job_id;
+	body.token = (std::uint32_t) m_job_id;	// the token a broker draws: none of this test broker's sessions has it
 	body.config.session_timeout = 300;
 	body.config.max_string_length = -1;
 	body.config.max_prepared_stmt_count = 2000;

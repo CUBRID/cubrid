@@ -32,6 +32,9 @@
  *      return (DSendOk, DSendNo, DSendDead, DGiveUp by brd.slot_wait_expired, a DDial of a database with no server);
  *   cx, the broker's cancel helper: brd_cancel () at brd.cancel.looked and, with the one entry found,
  *      tok.cancel.found (CnLook), and its return (CnSend);
+ *   the broker's draws: the token of a HANDOFF is the path's t (bridge_brd_token_source); a stub answers it with
+ *      TOKEN_TAKEN when one of its sessions, or of another broker's (OStart, OEnd), has t (the server's own check,
+ *      bridge_adoption_token_taken), and the dispatch draws again at brd.disp.taken (DTaken);
  *   the servers and the environment: SEnd, SCrash (the stub stops listening; its connection closes at the next
  *      message or at RDie), SRestart, Hang (a new connection's HELLO gets no answer: chan.reply.expired), RDie, Kill
  *      (bridge_brd_kill), BRestart (bridge_brd_restart).
@@ -127,6 +130,14 @@ namespace
   std::mutex g_hang_mutex;
   std::set<std::string> g_hanging;
   std::atomic<bool> g_slot_expired (false);
+  // the token the broker's next draw gets: the path's t; a draw the path did not give gets one outside the model's
+  std::atomic<unsigned int> g_next_token (0);
+  std::atomic<unsigned int> g_stray_token (1000);
+  unsigned int path_token ()
+  {
+    const unsigned int t = g_next_token.exchange (0);
+    return t != 0 ? t : g_stray_token++;
+  }
 
   bool send_frame (int fd, cubconn::adoption::msg_op op, const void *body, std::size_t length)
   {
@@ -198,6 +209,7 @@ namespace
 	stop_listening ();
 	std::lock_guard<std::mutex> lock (m_mutex);
 	m_sessions.clear ();
+	m_other.clear ();
 	m_zombie = m_conn;
 	m_conn = -1;
       }
@@ -222,12 +234,25 @@ namespace
 	m_answering = !hanging;
       }
 
-      void next_handoff (bool ack, int token, int sid)
+      void next_handoff (bool ack, int sid)
       {
 	std::lock_guard<std::mutex> lock (m_mutex);
 	m_ack = ack;
-	m_token = token;
 	m_sid = sid;
+      }
+
+      // a session another broker handed over, or a DIRECT_CONNECT's, starts or ends with token t
+      void other (int token, bool live)
+      {
+	std::lock_guard<std::mutex> lock (m_mutex);
+	if (live)
+	  {
+	    m_other.insert (token);
+	  }
+	else
+	  {
+	    m_other.erase (token);
+	  }
       }
 
       // a session ends: SESSION_END on the connection, when there is one
@@ -396,10 +421,22 @@ namespace
 		    reply (fd, cubconn::adoption::msg_op::HANDOFF_REJECT, &no, sizeof (no));
 		    break;
 		  }
-		m_sessions[m_token] = { hb->client_port, m_sid };
+		std::vector<std::uint32_t> held (m_other.begin (), m_other.end ());
+		for (const auto &kv : m_sessions)
+		  {
+		    held.push_back ((std::uint32_t) kv.first);
+		  }
+		if (cubconn::adoption::bridge_adoption_token_taken (held, hb->token))
+		  {
+		    cubconn::adoption::reject_body taken;
+		    taken.reason = (std::int32_t) cubconn::adoption::reject_reason::TOKEN_TAKEN;
+		    reply (fd, cubconn::adoption::msg_op::HANDOFF_REJECT, &taken, sizeof (taken));
+		    break;
+		  }
+		m_sessions[(int) hb->token] = { hb->client_port, m_sid };
 		cubconn::adoption::resync_token_body ack;
 		memset (&ack, 0, sizeof (ack));
-		ack.token = (std::uint32_t) m_token;
+		ack.token = hb->token;
 		ack.client_ip = hb->client_ip;
 		ack.client_port = hb->client_port;
 		reply (fd, cubconn::adoption::msg_op::HANDOFF_ACK, &ack, sizeof (ack));
@@ -456,7 +493,8 @@ namespace
       bool m_answering = true;
       bool m_closing = false;
       bool m_ack = true;
-      int m_token = 0, m_sid = 0;
+      int m_sid = 0;
+      std::set<int> m_other;	// tokens of the sessions of other brokers and of DIRECT_CONNECTs
       std::atomic<int> m_cancels { 0 };
       std::atomic<bool> m_hit { false };
       std::atomic<bool> m_last_hit { false };
@@ -479,6 +517,7 @@ namespace
 	    m_stub[d].reset (new stub (db_of (d)));
 	    m_ok = m_ok && m_stub[d]->listen_on ();
 	  }
+	bridge_brd_token_source (path_token);
 	model_path::scheduler::instance ().set_choice ([] (const std::string &choice, const void *subject, bool computed)
 	{
 	  if (choice == "chan.reply.expired" && subject != nullptr)
@@ -504,6 +543,8 @@ namespace
 	model_path::scheduler::instance ().uninstall ();
 	g_slot_expired = false;
 	brd_final ();
+	bridge_brd_token_source (nullptr);
+	g_next_token = 0;
 	for (auto &kv : m_stub)
 	  {
 	    kv.second.reset ();
@@ -727,13 +768,40 @@ namespace
 		    why = " no session in the step";
 		    return false;
 		  }
-		m_stub[d]->next_handoff (true, t, at (to, "ssid", d, t));
+		// a trace reject's handoff logged with another token (ev_t): the broker draws that one
+		const auto ev = to.find ("ev_t");
+		g_next_token = (unsigned int) (ev != to.end () ? std::stoi (ev->second) : t);
+		m_stub[d]->next_handoff (true, at (to, "ssid", d, t));
 	      }
 	    else
 	      {
-		m_stub[d]->next_handoff (false, 0, 0);
+		m_stub[d]->next_handoff (false, 0);
 	      }
 	    return dp_to (IDLE, "send the HANDOFF", why);
+	  }
+	if (a == "DTaken")
+	  {
+	    // the token the step drew is the one another session of the server has
+	    const int d = std::stoi (from.at ("ddb"));
+	    int t = 0;
+	    for (int u = 1; u <= m_nt && t == 0; u++)
+	      {
+		t = at (from, "oth", d, u) && !at (from, "sport", d, u) ? u : 0;
+	      }
+	    g_next_token = (unsigned int) t;
+	    m_stub[d]->next_handoff (true, 0);
+	    return dp_to ("brd.disp.taken", "draw again after TOKEN_TAKEN", why);
+	  }
+	if (a == "OStart" || a == "OEnd")
+	  {
+	    const int k = changed (i, "oth");
+	    if (k == 0)
+	      {
+		why = " no session of another broker in the step";
+		return false;
+	      }
+	    m_stub[(k - 1) / m_nt + 1]->other ((k - 1) % m_nt + 1, a == "OStart");
+	    return true;
 	  }
 	if (a == "SEnd")
 	  {
@@ -1036,8 +1104,8 @@ TEST (TokenTablePath, Follow)
   ASSERT_EQ (er_init (NULL, ER_NEVER_EXIT), NO_ERROR);
   ASSERT_EQ (msgcat_init (), NO_ERROR);
   ASSERT_TRUE (start_broker (std::stoi (p.constant ("MaxSlots"))));
-  model_path::scheduler::instance ().install ({ "brd.disp.start", "brd.disp.channel", "brd.disp.admitted", "tok.",
-						"brd.cancel.looked" });
+  model_path::scheduler::instance ().install ({ "brd.disp.start", "brd.disp.channel", "brd.disp.admitted",
+						"brd.disp.taken", "tok.", "brd.cancel.looked" });
 
   std::string why;
   std::size_t followed;
@@ -1083,6 +1151,8 @@ main (int argc, char **argv)
   const char *dbs = getenv ("CUBRID_DATABASES");
   static std::string base = dbs != nullptr ? dbs : ".";
   static std::string tmp = base + "/t" + std::to_string (getpid ());
+  // its parent too: an item run alone in a fresh unit install, before any fixture made the databases directory
+  (void) mkdir (base.substr (0, base.rfind ('/')).c_str (), 0700);
   (void) mkdir (base.c_str (), 0700);
   (void) mkdir (tmp.c_str (), 0700);
   setenv ("CUBRID_TMP", tmp.c_str (), 1);

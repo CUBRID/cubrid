@@ -2,7 +2,7 @@
 cfg TokenTableTrace.witness-trace-faults
 expect violation TraceNotDone
 violation Invariant TraceNotDone is violated.
-const ND = 2 NT = 2 NP = 2 NSid = 2 MaxSlots = 3 MaxConn = 7 MaxCrash = 1 MaxBR = 0 MaxKill = 1 MaxHang = 2 MaxCancel = 0 Mutant = "none"
+const ND = 2 NT = 2 NP = 2 NSid = 2 MaxSlots = 3 MaxConn = 7 MaxCrash = 1 MaxBR = 0 MaxKill = 1 MaxHang = 2 MaxCancel = 0 MaxOther = 0 Mutant = "none"
 step 1 Init -
   ambPick=FALSE
   ans=TRUE:TRUE
@@ -18,6 +18,7 @@ step 1 Init -
   ddb=1
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=0
   hit=FALSE
   i=0
@@ -28,6 +29,8 @@ step 1 Init -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=TRUE
   refused=FALSE
@@ -35,6 +38,7 @@ step 1 Init -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -54,6 +58,7 @@ step 2 DStart 0
   ddb=2
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=0
   hit=FALSE
   i=1
@@ -64,6 +69,8 @@ step 2 DStart 0
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -71,16 +78,17 @@ step 2 DStart 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=1
   up=TRUE:TRUE
   wrongCancel=FALSE
-step 3 DScan 0 1
+step 3 DScan 0 2
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
-  ch=TRUE:FALSE
-  chgen=1:0
+  ch=FALSE:TRUE
+  chgen=0:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -90,6 +98,7 @@ step 3 DScan 0 1
   ddb=2
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=1
   hit=FALSE
   i=2
@@ -100,6 +109,8 @@ step 3 DScan 0 1
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -107,16 +118,17 @@ step 3 DScan 0 1
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
-  todo=2
+  todo=1
   up=TRUE:TRUE
   wrongCancel=FALSE
-step 4 DScan 0 2
+step 4 DScan 0 1
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -126,6 +138,7 @@ step 4 DScan 0 2
   ddb=2
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=3
@@ -136,6 +149,8 @@ step 4 DScan 0 2
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -143,6 +158,7 @@ step 4 DScan 0 2
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -152,7 +168,7 @@ step 5 DScanEnd 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -162,6 +178,7 @@ step 5 DScanEnd 0
   ddb=2
   dpc=dial
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=4
@@ -172,6 +189,8 @@ step 5 DScanEnd 0
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -179,6 +198,7 @@ step 5 DScanEnd 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -188,7 +208,7 @@ step 6 DDial 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -198,6 +218,7 @@ step 6 DDial 0
   ddb=2
   dpc=wait
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=5
@@ -208,6 +229,8 @@ step 6 DDial 0
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -215,6 +238,7 @@ step 6 DDial 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -224,7 +248,7 @@ step 7 DWait 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -234,6 +258,7 @@ step 7 DWait 0
   ddb=2
   dpc=send
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=6
@@ -244,6 +269,8 @@ step 7 DWait 0
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -251,6 +278,7 @@ step 7 DWait 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -260,7 +288,7 @@ step 8 DSendOk 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -270,6 +298,7 @@ step 8 DSendOk 0 2
   ddb=2
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=7
@@ -280,6 +309,8 @@ step 8 DSendOk 0 2
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -287,6 +318,7 @@ step 8 DSendOk 0 2
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -296,7 +328,7 @@ step 9 Hang 0 2
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -306,6 +338,7 @@ step 9 Hang 0 2
   ddb=2
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=8
@@ -316,6 +349,8 @@ step 9 Hang 0 2
   ncr=0
   nh=1
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -323,6 +358,7 @@ step 9 Hang 0 2
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -332,7 +368,7 @@ step 10 DStart 0
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -342,6 +378,7 @@ step 10 DStart 0
   ddb=2
   dpc=dial
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=9
@@ -352,6 +389,8 @@ step 10 DStart 0
   ncr=0
   nh=1
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -359,6 +398,7 @@ step 10 DStart 0
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -368,7 +408,7 @@ step 11 DDial 0
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -378,6 +418,7 @@ step 11 DDial 0
   ddb=2
   dpc=wait
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=10
@@ -388,6 +429,8 @@ step 11 DDial 0
   ncr=0
   nh=1
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -395,6 +438,7 @@ step 11 DDial 0
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -404,7 +448,7 @@ step 12 DWait 0
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -414,6 +458,7 @@ step 12 DWait 0
   ddb=2
   dpc=send
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=11
@@ -424,6 +469,8 @@ step 12 DWait 0
   ncr=0
   nh=1
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -431,6 +478,7 @@ step 12 DWait 0
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -440,7 +488,7 @@ step 13 Kill 0 2
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -450,6 +498,7 @@ step 13 Kill 0 2
   ddb=2
   dpc=send
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=12
@@ -460,6 +509,8 @@ step 13 Kill 0 2
   ncr=0
   nh=1
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=TRUE
   refused=FALSE
@@ -467,6 +518,7 @@ step 13 Kill 0 2
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -476,7 +528,7 @@ step 14 DSendNo 0
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -486,6 +538,7 @@ step 14 DSendNo 0
   ddb=2
   dpc=idle
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=13
@@ -496,6 +549,8 @@ step 14 DSendNo 0
   ncr=0
   nh=1
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=TRUE
   refused=FALSE
@@ -503,6 +558,7 @@ step 14 DSendNo 0
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -512,7 +568,7 @@ step 15 DStart 0
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -522,6 +578,7 @@ step 15 DStart 0
   ddb=1
   dpc=scan
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=14
@@ -532,6 +589,8 @@ step 15 DStart 0
   ncr=0
   nh=1
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -539,6 +598,7 @@ step 15 DStart 0
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
   todo=1
   up=TRUE:TRUE
@@ -548,7 +608,7 @@ step 16 DScan 0
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -558,6 +618,7 @@ step 16 DScan 0
   ddb=1
   dpc=scan
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=15
@@ -568,6 +629,8 @@ step 16 DScan 0
   ncr=0
   nh=1
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -575,8 +638,9 @@ step 16 DScan 0
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
-  todo=2
+  todo=1
   up=TRUE:TRUE
   wrongCancel=FALSE
 step 17 DScan 0
@@ -584,7 +648,7 @@ step 17 DScan 0
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -594,6 +658,7 @@ step 17 DScan 0
   ddb=1
   dpc=scan
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=16
@@ -604,6 +669,8 @@ step 17 DScan 0
   ncr=0
   nh=1
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -611,6 +678,7 @@ step 17 DScan 0
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -620,7 +688,7 @@ step 18 DScanEnd 0
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -630,6 +698,7 @@ step 18 DScanEnd 0
   ddb=1
   dpc=dial
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=17
@@ -640,6 +709,8 @@ step 18 DScanEnd 0
   ncr=0
   nh=1
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -647,6 +718,7 @@ step 18 DScanEnd 0
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -656,7 +728,7 @@ step 19 DDial 0
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -666,6 +738,7 @@ step 19 DDial 0
   ddb=1
   dpc=wait
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=18
@@ -676,6 +749,8 @@ step 19 DDial 0
   ncr=0
   nh=1
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -683,6 +758,7 @@ step 19 DDial 0
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -692,7 +768,7 @@ step 20 DWait 0
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -702,6 +778,7 @@ step 20 DWait 0
   ddb=1
   dpc=send
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=19
@@ -712,6 +789,8 @@ step 20 DWait 0
   ncr=0
   nh=1
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -719,6 +798,7 @@ step 20 DWait 0
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -728,7 +808,7 @@ step 21 DSendOk 0 1
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -738,6 +818,7 @@ step 21 DSendOk 0 1
   ddb=1
   dpc=idle
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=20
@@ -748,6 +829,8 @@ step 21 DSendOk 0 1
   ncr=0
   nh=1
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -755,6 +838,7 @@ step 21 DSendOk 0 1
   slots=1
   sport=0:2:1:0
   ssid=0:1:1:0
+  taken=FALSE
   tb=0:2:0:0
   todo=
   up=TRUE:TRUE
@@ -764,7 +848,7 @@ step 22 SEnd 0 1
   ans=TRUE:FALSE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -774,6 +858,7 @@ step 22 SEnd 0 1
   ddb=1
   dpc=idle
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=21
@@ -784,6 +869,8 @@ step 22 SEnd 0 1
   ncr=0
   nh=1
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -791,6 +878,7 @@ step 22 SEnd 0 1
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -800,7 +888,7 @@ step 23 Hang 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -810,6 +898,7 @@ step 23 Hang 0 2
   ddb=1
   dpc=idle
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=22
@@ -820,6 +909,8 @@ step 23 Hang 0 2
   ncr=0
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -827,6 +918,7 @@ step 23 Hang 0 2
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -836,7 +928,7 @@ step 24 DStart 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
@@ -846,6 +938,7 @@ step 24 DStart 0
   ddb=2
   dpc=dial
   dport=2
+  dupReg=FALSE
   gen=2
   hit=FALSE
   i=23
@@ -856,6 +949,8 @@ step 24 DStart 0
   ncr=0
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -863,6 +958,7 @@ step 24 DStart 0
   slots=0
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -872,7 +968,7 @@ step 25 DDial 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:3
+  chgen=2:3
   chinc=0:0
   cpc=idle
   cport=0
@@ -882,6 +978,7 @@ step 25 DDial 0 2
   ddb=2
   dpc=wait
   dport=2
+  dupReg=FALSE
   gen=3
   hit=FALSE
   i=24
@@ -892,6 +989,8 @@ step 25 DDial 0 2
   ncr=0
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -899,6 +998,7 @@ step 25 DDial 0 2
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -908,7 +1008,7 @@ step 26 DWait 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:3
+  chgen=2:3
   chinc=0:0
   cpc=idle
   cport=0
@@ -918,6 +1018,7 @@ step 26 DWait 0
   ddb=2
   dpc=send
   dport=2
+  dupReg=FALSE
   gen=3
   hit=FALSE
   i=25
@@ -928,6 +1029,8 @@ step 26 DWait 0
   ncr=0
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -935,6 +1038,7 @@ step 26 DWait 0
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -944,7 +1048,7 @@ step 27 DSendOk 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:3
+  chgen=2:3
   chinc=0:0
   cpc=idle
   cport=0
@@ -954,6 +1058,7 @@ step 27 DSendOk 0 2
   ddb=2
   dpc=idle
   dport=2
+  dupReg=FALSE
   gen=3
   hit=FALSE
   i=26
@@ -964,6 +1069,8 @@ step 27 DSendOk 0 2
   ncr=0
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -971,6 +1078,7 @@ step 27 DSendOk 0 2
   slots=2
   sport=0:0:1:2
   ssid=0:0:1:1
+  taken=FALSE
   tb=0:0:1:2
   todo=
   up=TRUE:TRUE
@@ -980,7 +1088,7 @@ step 28 SEnd 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:3
+  chgen=2:3
   chinc=0:0
   cpc=idle
   cport=0
@@ -990,6 +1098,7 @@ step 28 SEnd 0 2
   ddb=2
   dpc=idle
   dport=2
+  dupReg=FALSE
   gen=3
   hit=FALSE
   i=27
@@ -1000,6 +1109,8 @@ step 28 SEnd 0 2
   ncr=0
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1007,6 +1118,7 @@ step 28 SEnd 0 2
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -1016,7 +1128,7 @@ step 29 SCrash 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:3
+  chgen=2:3
   chinc=0:0
   cpc=idle
   cport=0
@@ -1026,6 +1138,7 @@ step 29 SCrash 0 2
   ddb=2
   dpc=idle
   dport=2
+  dupReg=FALSE
   gen=3
   hit=FALSE
   i=28
@@ -1036,6 +1149,8 @@ step 29 SCrash 0 2
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1043,6 +1158,7 @@ step 29 SCrash 0 2
   slots=1
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:FALSE
@@ -1052,7 +1168,7 @@ step 30 RDie 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:3
+  chgen=2:3
   chinc=0:0
   cpc=idle
   cport=0
@@ -1062,6 +1178,7 @@ step 30 RDie 0 2
   ddb=2
   dpc=idle
   dport=2
+  dupReg=FALSE
   gen=3
   hit=FALSE
   i=29
@@ -1072,6 +1189,8 @@ step 30 RDie 0 2
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=TRUE
   refused=FALSE
@@ -1079,6 +1198,7 @@ step 30 RDie 0 2
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:FALSE
@@ -1088,7 +1208,7 @@ step 31 SRestart 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:3
+  chgen=2:3
   chinc=0:0
   cpc=idle
   cport=0
@@ -1098,6 +1218,7 @@ step 31 SRestart 0 2
   ddb=2
   dpc=idle
   dport=2
+  dupReg=FALSE
   gen=3
   hit=FALSE
   i=30
@@ -1108,6 +1229,8 @@ step 31 SRestart 0 2
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=TRUE
   refused=FALSE
@@ -1115,6 +1238,7 @@ step 31 SRestart 0 2
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1124,7 +1248,7 @@ step 32 DStart 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:FALSE
-  chgen=1:3
+  chgen=2:3
   chinc=0:0
   cpc=idle
   cport=0
@@ -1134,6 +1258,7 @@ step 32 DStart 0
   ddb=2
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=3
   hit=FALSE
   i=31
@@ -1144,6 +1269,8 @@ step 32 DStart 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1151,6 +1278,7 @@ step 32 DStart 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=1
   up=TRUE:TRUE
@@ -1160,7 +1288,7 @@ step 33 DScan 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1170,6 +1298,7 @@ step 33 DScan 0 2
   ddb=2
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=32
@@ -1180,6 +1309,8 @@ step 33 DScan 0 2
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1187,6 +1318,7 @@ step 33 DScan 0 2
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=1
   up=TRUE:TRUE
@@ -1196,7 +1328,7 @@ step 34 DScan 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1206,6 +1338,7 @@ step 34 DScan 0
   ddb=2
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=33
@@ -1216,6 +1349,8 @@ step 34 DScan 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1223,6 +1358,7 @@ step 34 DScan 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1232,7 +1368,7 @@ step 35 DScanEnd 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1242,6 +1378,7 @@ step 35 DScanEnd 0
   ddb=2
   dpc=dial
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=34
@@ -1252,6 +1389,8 @@ step 35 DScanEnd 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1259,6 +1398,7 @@ step 35 DScanEnd 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1268,7 +1408,7 @@ step 36 DDial 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1278,6 +1418,7 @@ step 36 DDial 0
   ddb=2
   dpc=wait
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=35
@@ -1288,6 +1429,8 @@ step 36 DDial 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1295,6 +1438,7 @@ step 36 DDial 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1304,7 +1448,7 @@ step 37 DWait 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1314,6 +1458,7 @@ step 37 DWait 0
   ddb=2
   dpc=send
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=36
@@ -1324,6 +1469,8 @@ step 37 DWait 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1331,6 +1478,7 @@ step 37 DWait 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1340,7 +1488,7 @@ step 38 DSendOk 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1350,6 +1498,7 @@ step 38 DSendOk 0 2
   ddb=2
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=37
@@ -1360,6 +1509,8 @@ step 38 DSendOk 0 2
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1367,6 +1518,7 @@ step 38 DSendOk 0 2
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -1376,7 +1528,7 @@ step 39 SEnd 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1386,6 +1538,7 @@ step 39 SEnd 0 2
   ddb=2
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=38
@@ -1396,6 +1549,8 @@ step 39 SEnd 0 2
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1403,6 +1558,7 @@ step 39 SEnd 0 2
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1412,7 +1568,7 @@ step 40 DStart 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1422,6 +1578,7 @@ step 40 DStart 0
   ddb=2
   dpc=dial
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=39
@@ -1432,6 +1589,8 @@ step 40 DStart 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1439,6 +1598,7 @@ step 40 DStart 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1448,7 +1608,7 @@ step 41 DDial 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1458,6 +1618,7 @@ step 41 DDial 0
   ddb=2
   dpc=wait
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=40
@@ -1468,6 +1629,8 @@ step 41 DDial 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1475,6 +1638,7 @@ step 41 DDial 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1484,7 +1648,7 @@ step 42 DWait 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1494,6 +1658,7 @@ step 42 DWait 0
   ddb=2
   dpc=send
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=41
@@ -1504,6 +1669,8 @@ step 42 DWait 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1511,6 +1678,7 @@ step 42 DWait 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1520,7 +1688,7 @@ step 43 DSendOk 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1530,6 +1698,7 @@ step 43 DSendOk 0 2
   ddb=2
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=42
@@ -1540,6 +1709,8 @@ step 43 DSendOk 0 2
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1547,6 +1718,7 @@ step 43 DSendOk 0 2
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -1556,7 +1728,7 @@ step 44 SEnd 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1566,6 +1738,7 @@ step 44 SEnd 0 2
   ddb=2
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=43
@@ -1576,6 +1749,8 @@ step 44 SEnd 0 2
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1583,6 +1758,7 @@ step 44 SEnd 0 2
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1592,7 +1768,7 @@ step 45 DStart 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1602,6 +1778,7 @@ step 45 DStart 0
   ddb=2
   dpc=dial
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=44
@@ -1612,6 +1789,8 @@ step 45 DStart 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1619,6 +1798,7 @@ step 45 DStart 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1628,7 +1808,7 @@ step 46 DDial 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1638,6 +1818,7 @@ step 46 DDial 0
   ddb=2
   dpc=wait
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=45
@@ -1648,6 +1829,8 @@ step 46 DDial 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1655,6 +1838,7 @@ step 46 DDial 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1664,7 +1848,7 @@ step 47 DWait 0
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1674,6 +1858,7 @@ step 47 DWait 0
   ddb=2
   dpc=send
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=46
@@ -1684,6 +1869,8 @@ step 47 DWait 0
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1691,6 +1878,7 @@ step 47 DWait 0
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -1700,7 +1888,7 @@ step 48 DSendOk 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1710,6 +1898,7 @@ step 48 DSendOk 0 2
   ddb=2
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=47
@@ -1720,6 +1909,8 @@ step 48 DSendOk 0 2
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1727,6 +1918,7 @@ step 48 DSendOk 0 2
   slots=1
   sport=0:0:1:0
   ssid=0:0:1:0
+  taken=FALSE
   tb=0:0:1:0
   todo=
   up=TRUE:TRUE
@@ -1736,7 +1928,7 @@ step 49 SEnd 0 2
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:4
+  chgen=2:4
   chinc=0:1
   cpc=idle
   cport=0
@@ -1746,6 +1938,7 @@ step 49 SEnd 0 2
   ddb=2
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=4
   hit=FALSE
   i=48
@@ -1756,6 +1949,8 @@ step 49 SEnd 0 2
   ncr=1
   nh=2
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -1763,6 +1958,7 @@ step 49 SEnd 0 2
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE

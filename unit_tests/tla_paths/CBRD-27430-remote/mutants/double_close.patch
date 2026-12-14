@@ -1,10 +1,10 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index 47e6bd9b00..531fedd053 100644
+index c95d096535..d809d84aef 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -1580,7 +1580,6 @@ namespace cubconn
+@@ -1729,7 +1729,6 @@ namespace cubconn
  	  {
- 	    assert (m.registry.count (token) == 0);
+ 	    params.token = token;
  	    const int client_fd = ch.fd;
 -	    ch.fd = -1;
  	    params.client_fd = client_fd;

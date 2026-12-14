@@ -28,7 +28,7 @@
  * - channel manager: one persistent control channel per database (dial on
  *   demand to the server's adoption socket), a reader thread per channel that
  *   routes async SESSION_ENDs (slot release) and request replies.
- * - token table: server-issued cancel token -> {dbname, client addr}; the
+ * - token table: a session's cancel token -> {dbname, client addr}; the
  *   anti-spoof check the pid scan used to do (#117 D4/D8).
  */
 
@@ -61,6 +61,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -415,6 +416,47 @@ namespace brd
     if (delta < 0)
       {
 	m.slots_cv.notify_all ();
+      }
+  }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  static unsigned int (*token_source) (void) = NULL;	/* a unit test's draws */
+#endif
+
+  /* the token of a new session: random, so that a client cannot tell another session's token from its own;
+   * positive, since a driver reads a negative pid in the connect reply as an error; and none of this broker's
+   * sessions has it, whatever its database, since a cancel finds its session in this table by the token.
+   * 0 when no random bytes could be had. */
+  static unsigned int
+  tokens_draw (manager &m)
+  {
+    for (;;)
+      {
+	std::uint32_t token = 0;
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+	if (token_source != NULL)
+	  {
+	    token = token_source ();
+	  }
+	else
+#endif
+	  {
+	    try
+	      {
+		std::random_device kernel ("/dev/urandom");
+		token = kernel ();
+	      }
+	    catch (const std::exception &)
+	      {
+		return 0;
+	      }
+	  }
+	token &= 0x7FFFFFFF;
+	std::lock_guard<std::mutex> guard (m.tokens_mutex);
+	if (token != 0 && m.tokens.count (token) == 0)
+	  {
+	    return token;
+	  }
       }
   }
 
@@ -1814,9 +1856,35 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
   adopt::msg_header reply_header;
   char reply_body[64];
   bool fd_transferred = false;
-  const int handoff_result = channel_request (*ch, adopt::msg_op::HANDOFF, &body, sizeof (body), NULL, 0,
-			     job->clt_sock_fd, &reply_header, reply_body, sizeof (reply_body),
-			     &fd_transferred);
+  int handoff_result;
+  for (;;)
+    {
+      body.token = tokens_draw (*m);
+      if (body.token == 0)
+	{
+	  reject_client (*m, job->clt_sock_fd, CAS_ER_FREE_SERVER, job->driver_info);
+	  close (job->clt_sock_fd);
+	  return;
+	}
+      fd_transferred = false;
+      handoff_result = channel_request (*ch, adopt::msg_op::HANDOFF, &body, sizeof (body), NULL, 0,
+				       job->clt_sock_fd, &reply_header, reply_body, sizeof (reply_body),
+				       &fd_transferred);
+      /* a session of another broker, or of a DIRECT_CONNECT, has the token on that server: it closed its copy of
+       * the connection, and the handoff goes again with another token */
+      adopt::reject_body reject = { 0 };
+      if (handoff_result != 0 || (adopt::msg_op) reply_header.op != adopt::msg_op::HANDOFF_REJECT
+	  || reply_header.length != sizeof (reject))
+	{
+	  break;
+	}
+      std::memcpy (&reject, reply_body, sizeof (reject));
+      if (reject.reason != (std::int32_t) adopt::reject_reason::TOKEN_TAKEN)
+	{
+	  break;
+	}
+      UNIT_TEST_STEP ("brd.disp.taken");
+    }
   if (handoff_result != 0)
     {
       brd_debug ("handoff db=%s: request failed/timeout", db_name);
@@ -2235,6 +2303,13 @@ bool
 bridge_brd_status (std::vector<adopt::broker_status_row> *rows)
 {
   return brd::brd_Manager != NULL && brd::control_status (*brd::brd_Manager, *rows);
+}
+
+/* the tokens the broker draws come from source (the path's), or at random again when it is NULL */
+void
+bridge_brd_token_source (unsigned int (*source) (void))
+{
+  brd::token_source = source;
 }
 
 /* the broker's token table, its slot count and whether the next dispatch re-syncs, each under its own lock */

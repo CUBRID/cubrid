@@ -1,0 +1,11 @@
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1329,7 +1329,7 @@
+     static bool
+     handoff_token_taken (const std::unordered_map<std::uint32_t, session_entry> &registry, std::uint32_t token)
+     {
+-      return registry.count (token) != 0;
++      return false;
+     }
+ 
+     /* The token of a session no broker handed over (DIRECT_CONNECT): the number its client names in a query

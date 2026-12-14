@@ -2,7 +2,7 @@
 cfg TokenTable.mutant-drop-all
 expect violation TableExact
 violation Invariant TableExact is violated.
-const ND = 2 NT = 2 NP = 2 NSid = 2 MaxSlots = 2 MaxConn = 2 MaxCrash = 1 MaxBR = 1 MaxKill = 1 MaxHang = 1 MaxCancel = 1 Mutant = "drop_all"
+const ND = 2 NT = 2 NP = 2 NSid = 2 MaxSlots = 2 MaxConn = 2 MaxCrash = 1 MaxBR = 1 MaxKill = 1 MaxHang = 1 MaxCancel = 1 MaxOther = 0 Mutant = "drop_all"
 step 1 Init -
   ambPick=FALSE
   ans=TRUE:TRUE
@@ -18,6 +18,7 @@ step 1 Init -
   ddb=1
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=0
   hit=FALSE
   lost=FALSE:FALSE
@@ -27,6 +28,8 @@ step 1 Init -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=TRUE
   refused=FALSE
@@ -34,6 +37,7 @@ step 1 Init -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -50,9 +54,10 @@ step 2 DStart -
   csid=0
   ctd=1
   ctok=1
-  ddb=2
+  ddb=1
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=0
   hit=FALSE
   lost=FALSE:FALSE
@@ -62,6 +67,8 @@ step 2 DStart -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -69,25 +76,27 @@ step 2 DStart -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=1
   up=TRUE:TRUE
   wrongCancel=FALSE
-step 3 DScan - 1
+step 3 DScan - 2
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
-  ch=TRUE:FALSE
-  chgen=1:0
+  ch=FALSE:TRUE
+  chgen=0:1
   chinc=0:0
   cpc=idle
   cport=0
   csid=0
   ctd=1
   ctok=1
-  ddb=2
+  ddb=1
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=1
   hit=FALSE
   lost=FALSE:FALSE
@@ -97,6 +106,8 @@ step 3 DScan - 1
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -104,25 +115,27 @@ step 3 DScan - 1
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
-  todo=2
+  todo=1
   up=TRUE:TRUE
   wrongCancel=FALSE
-step 4 DScan - 2
+step 4 DScan - 1
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
   csid=0
   ctd=1
   ctok=1
-  ddb=2
+  ddb=1
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -132,6 +145,8 @@ step 4 DScan - 2
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -139,6 +154,7 @@ step 4 DScan - 2
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -148,16 +164,17 @@ step 5 DScanEnd -
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
   csid=0
   ctd=1
   ctok=1
-  ddb=2
+  ddb=1
   dpc=dial
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -167,6 +184,8 @@ step 5 DScanEnd -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -174,6 +193,7 @@ step 5 DScanEnd -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -183,16 +203,17 @@ step 6 DDial -
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
   csid=0
   ctd=1
   ctok=1
-  ddb=2
+  ddb=1
   dpc=wait
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -202,6 +223,8 @@ step 6 DDial -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -209,6 +232,7 @@ step 6 DDial -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -218,16 +242,17 @@ step 7 DWait -
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
   csid=0
   ctd=1
   ctok=1
-  ddb=2
+  ddb=1
   dpc=send
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -237,6 +262,8 @@ step 7 DWait -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -244,25 +271,27 @@ step 7 DWait -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
   wrongCancel=FALSE
-step 8 DSendOk - 2
+step 8 DSendOk - 1
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
   ch=TRUE:TRUE
-  chgen=1:2
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
   csid=0
   ctd=1
   ctok=1
-  ddb=2
+  ddb=1
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -272,14 +301,17 @@ step 8 DSendOk - 2
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
   slots=1
-  sport=0:0:1:0
+  sport=0:1:0:0
   ssid=0:0:0:0
-  tb=0:0:1:0
+  taken=FALSE
+  tb=0:1:0:0
   todo=
   up=TRUE:TRUE
   wrongCancel=FALSE
@@ -287,33 +319,37 @@ step 9 Kill - 1,2
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
-  ch=FALSE:TRUE
-  chgen=1:2
+  ch=TRUE:FALSE
+  chgen=2:1
   chinc=0:0
   cpc=idle
   cport=0
   csid=0
   ctd=1
   ctok=1
-  ddb=2
+  ddb=1
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
-  lost=TRUE:FALSE
+  lost=FALSE:TRUE
   nbr=0
   ncan=0
   nconn=1
   ncr=0
   nh=0
   nk=1
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=TRUE
   refused=FALSE
   sinc=0:0
   slots=0
-  sport=0:0:1:0
+  sport=0:1:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE

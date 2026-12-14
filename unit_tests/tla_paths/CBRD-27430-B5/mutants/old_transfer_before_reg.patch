@@ -1,11 +1,11 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index 38d2ea1c3b..5cbc5d774d 100644
+index c95d096535..3ef5c05d0d 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -1630,6 +1630,12 @@ namespace cubconn
- 	start->cv.wait (start_guard, [&start] { return start->tid != 0; });
- 	token = (std::uint32_t) start->tid;
-       }
+@@ -1670,6 +1670,12 @@ namespace cubconn
+ 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
+ 	  return false;
+ 	}
 +      /* the descriptor leaves the channel before registry_mutex, with no stopping recheck */
 +      const int transferred_fd = ch.fd;
 +      {
@@ -15,18 +15,19 @@ index 38d2ea1c3b..5cbc5d774d 100644
        UNIT_TEST_STEP ("adopt.direct.prepped");
  
        session_params params;
-@@ -1674,15 +1680,14 @@ namespace cubconn
-       {
+@@ -1715,7 +1721,7 @@ namespace cubconn
  	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
  	std::lock_guard<std::mutex> reg_guard (m.registry_mutex);
+ 	std::uint32_t token = 0;
 -	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false) || m.stopping.load () || ch.fd < 0)
 +	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false))
  	  {
  	    refused = true;
- 	  }
+ 	    reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
+@@ -1728,8 +1734,7 @@ namespace cubconn
  	else
  	  {
- 	    assert (m.registry.count (token) == 0);
+ 	    params.token = token;
 -	    const int client_fd = ch.fd;
 -	    ch.fd = -1;
 +	    const int client_fd = transferred_fd;

@@ -199,7 +199,7 @@ fold_item(test_fold_handle_bound test_fold_handle_bound 60 "FoldHandleBound.*")
 # A broker hands a driver's connection to the server: test_fold_handoff.cpp (Statement.cancel is the JDBC
 # driver's: java/Handoff.java)
 fold_binary(test_fold_handoff CCI)
-fold_item(test_fold_handoff_wire test_fold_handoff 60 "FoldHandoff.ConnectReplyOfHandedOverSession:FoldHandoff.BrokerAnswersHealthCheck:FoldHandoff.CancelNeedsTheSessionsToken:FoldHandoff.SessionAnswersRequest")
+fold_item(test_fold_handoff_wire test_fold_handoff 60 "FoldHandoff.ConnectReplyOfHandedOverSession:FoldHandoff.BrokerAnswersHealthCheck:FoldHandoff.CancelNeedsTheSessionsToken:FoldHandoff.TokenIsNotAThreadOfTheServer:FoldHandoff.SessionAnswersRequest")
 fold_item(test_fold_handoff_jdbc test_fold_handoff 60 "FoldHandoff.JdbcStatementsCancelAndReconnect")
 fold_item(test_fold_handoff_broker_restart test_fold_handoff 60 "FoldHandoffRestart.SurvivorOfBrokerRestartHoldsItsSlot")
 fold_item(test_fold_handoff_server_restart test_fold_handoff 60 "FoldHandoffRestart.ServerRestartFreesDeadSessionsSlot:FoldHandoffRestart.ServerStopsWithOpenSession")

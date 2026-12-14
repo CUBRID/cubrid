@@ -23,7 +23,7 @@
  * sequence in-process (B1-D1/D2): thread-manager ritual, client session
  * context bracket for the connection's lifetime, socketless conn entry, boot
  * with the credentials from the peeked db_info, session adoption, the CAS
- * connect reply (with the server-issued cancel token in the pid slot, #117
+ * connect reply (with the session's cancel token in the pid slot, #117
  * D4), then the request loop.  Faithful translation of cas_common_main.c's
  * per-connection sequence; the CAS process becomes a server thread.
  */

@@ -926,7 +926,7 @@ receiver_thr_f (void *arg)
 #if !defined(WINDOWS)
 	  else if (br_direct_flag == ON)
 	    {
-	      /* the pid slot carries the server-issued token (#117 D4); the
+	      /* the pid slot carries the session's token (#117 D4); the
 	       * control-channel wait happens off the receiver thread and the
 	       * helper owns the socket from here on */
 	      brd_status_reply_async (clt_sock_fd, (unsigned int) pid, session_id);

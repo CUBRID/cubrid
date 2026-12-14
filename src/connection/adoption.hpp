@@ -54,7 +54,7 @@ namespace cubconn
     /* ------------------------------------------------------------------ */
 
     static const std::uint32_t PROTO_MAGIC = 0x41444F50;	/* "ADOP" */
-    static const std::uint32_t PROTO_VERSION = 3;
+    static const std::uint32_t PROTO_VERSION = 4;
 
     enum class msg_op : std::uint32_t
     {
@@ -75,7 +75,7 @@ namespace cubconn
 
       /* server -> broker */
       HELLO_ACK = 9,		/* body: hello_ack_body */
-      HANDOFF_ACK = 10,		/* body: resync_token_body (the server-issued cancel token and the peer
+      HANDOFF_ACK = 10,		/* body: resync_token_body (the session's cancel token and the peer
 				 * the server registered; the broker's channel reader admits it) */
       HANDOFF_REJECT = 11,	/* body: reject_body */
       STATUS_REPLY = 12,	/* body: status_reply_body */
@@ -195,6 +195,7 @@ namespace cubconn
       char keep_con_auto;	/* the broker's KEEP_CONNECTION is AUTO: the session may yield and be resumed */
       char pad;
       session_config config;
+      std::uint32_t token;	/* the broker drew it: 1..2^31-1, none of the broker's sessions has it */
     };
 
     struct token_body
@@ -203,8 +204,8 @@ namespace cubconn
     };
 
     /* a CANCEL or STATUS names its session by the token and, when the client sent them, by its own port and
-     * by the session id the session's connect reply gave it.  The server checks both again: a token is a
-     * thread id, and another session may have it by the time the message arrives. */
+     * by the session id the session's connect reply gave it.  The server checks both again: the session may have
+     * ended and another one have its token by the time the message arrives. */
     struct session_ref_body
     {
       std::uint32_t token;
@@ -250,7 +251,8 @@ namespace cubconn
       UNSUPPORTED_DRIVER = 5,	/* protocol below V12 (#116 D3) */
       NO_RESOURCES = 6,		/* out of memory for the session */
       NOT_AUTHORIZED = 7,	/* SO_PEERCRED uid mismatch or disallowed client type */
-      INACCESSIBLE_IP = 8	/* a remote channel: access_ip_control, or a log receiver that is not an HA node */
+      INACCESSIBLE_IP = 8,	/* a remote channel: access_ip_control, or a log receiver that is not an HA node */
+      TOKEN_TAKEN = 9		/* a session of this server has the handoff's token: the broker draws another */
     };
 
     struct reject_body
@@ -370,6 +372,7 @@ namespace cubconn
     std::uint32_t bridge_adoption_conf_session (void);
     std::int32_t bridge_adoption_conf_affected (void);
     bool bridge_adoption_conf_newer (void);
+    bool bridge_adoption_token_taken (const std::vector<std::uint32_t> &held, std::uint32_t token);
     bool bridge_adoption_names (unsigned short client_port, unsigned int session_id, bool session_id_required,
 				const session_ref_body &ref);
     bool bridge_adoption_sole_session (std::uint32_t *token, unsigned int *session_id, int *tran_index, bool *executing,

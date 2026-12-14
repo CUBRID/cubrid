@@ -2,7 +2,7 @@
 cfg TokenTable.mutant-no-sid-check
 expect violation CancelIsolation
 violation Invariant CancelIsolation is violated.
-const ND = 2 NT = 2 NP = 2 NSid = 2 MaxSlots = 2 MaxConn = 2 MaxCrash = 1 MaxBR = 1 MaxKill = 1 MaxHang = 1 MaxCancel = 1 Mutant = "no_sid_check"
+const ND = 2 NT = 2 NP = 2 NSid = 2 MaxSlots = 2 MaxConn = 2 MaxCrash = 1 MaxBR = 1 MaxKill = 1 MaxHang = 1 MaxCancel = 1 MaxOther = 0 Mutant = "no_sid_check"
 step 1 Init -
   ambPick=FALSE
   ans=TRUE:TRUE
@@ -18,6 +18,7 @@ step 1 Init -
   ddb=1
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=0
   hit=FALSE
   lost=FALSE:FALSE
@@ -27,6 +28,8 @@ step 1 Init -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=TRUE
   refused=FALSE
@@ -34,6 +37,7 @@ step 1 Init -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -53,6 +57,7 @@ step 2 DStart -
   ddb=1
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=0
   hit=FALSE
   lost=FALSE:FALSE
@@ -62,6 +67,8 @@ step 2 DStart -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -69,6 +76,7 @@ step 2 DStart -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=1
   up=TRUE:TRUE
@@ -88,6 +96,7 @@ step 3 DScan - 1
   ddb=1
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=1
   hit=FALSE
   lost=FALSE:FALSE
@@ -97,6 +106,8 @@ step 3 DScan - 1
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -104,6 +115,7 @@ step 3 DScan - 1
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=2
   up=TRUE:TRUE
@@ -123,6 +135,7 @@ step 4 DScan - 2
   ddb=1
   dpc=scan
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -132,6 +145,8 @@ step 4 DScan - 2
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -139,6 +154,7 @@ step 4 DScan - 2
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -158,6 +174,7 @@ step 5 DScanEnd -
   ddb=1
   dpc=dial
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -167,6 +184,8 @@ step 5 DScanEnd -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -174,6 +193,7 @@ step 5 DScanEnd -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -193,6 +213,7 @@ step 6 DDial -
   ddb=1
   dpc=wait
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -202,6 +223,8 @@ step 6 DDial -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -209,6 +232,7 @@ step 6 DDial -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -228,6 +252,7 @@ step 7 DWait -
   ddb=1
   dpc=send
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -237,6 +262,8 @@ step 7 DWait -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
@@ -244,6 +271,7 @@ step 7 DWait -
   slots=0
   sport=0:0:0:0
   ssid=0:0:0:0
+  taken=FALSE
   tb=0:0:0:0
   todo=
   up=TRUE:TRUE
@@ -263,6 +291,7 @@ step 8 DSendOk - 1
   ddb=1
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -272,13 +301,16 @@ step 8 DSendOk - 1
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
   slots=1
   sport=1:0:0:0
-  ssid=1:0:0:0
+  ssid=0:0:0:0
+  taken=FALSE
   tb=1:0:0:0
   todo=
   up=TRUE:TRUE
@@ -292,12 +324,13 @@ step 9 CnLook -
   chinc=0:0
   cpc=look
   cport=0
-  csid=0
+  csid=1
   ctd=1
   ctok=1
   ddb=1
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=2
   hit=FALSE
   lost=FALSE:FALSE
@@ -307,13 +340,16 @@ step 9 CnLook -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
   slots=1
   sport=1:0:0:0
-  ssid=1:0:0:0
+  ssid=0:0:0:0
+  taken=FALSE
   tb=1:0:0:0
   todo=
   up=TRUE:TRUE
@@ -327,12 +363,13 @@ step 10 CnSend -
   chinc=0:0
   cpc=idle
   cport=0
-  csid=0
+  csid=1
   ctd=1
   ctok=1
   ddb=1
   dpc=idle
   dport=1
+  dupReg=FALSE
   gen=2
   hit=TRUE
   lost=FALSE:FALSE
@@ -342,13 +379,16 @@ step 10 CnSend -
   ncr=0
   nh=0
   nk=0
+  nother=0
+  oth=FALSE:FALSE:FALSE:FALSE
   overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
   slots=1
   sport=1:0:0:0
-  ssid=1:0:0:0
+  ssid=0:0:0:0
+  taken=FALSE
   tb=1:0:0:0
   todo=
   up=TRUE:TRUE

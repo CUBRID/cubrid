@@ -34,7 +34,6 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -55,6 +54,8 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include <openssl/rand.h>
 
 #include "cas_dispatch.h"	// cas_server_speaker_boot_init
 #include "cas_net_buf.h"	// NET_BUF_ALLOC_SIZE
@@ -484,7 +485,7 @@ namespace cubconn
 
     /* broker.c's check of a query cancel and of a status probe: a session id the request carries must be the
      * session's, and a session whose driver always sends one is not reached without it (the token alone is a
-     * thread id any client of the same address can try) */
+     * number any client of the same address can try) */
     static bool
     binding_names_locked (const session_binding &binding, const session_ref_body &ref)
     {
@@ -1305,7 +1306,6 @@ namespace cubconn
     {
       std::mutex mutex;
       std::condition_variable cv;
-      int tid = 0;		/* set by the thread */
       int go = 0;		/* set by the channel thread: 1 run the session of params, -1 leave */
       session_params params;
     };
@@ -1315,8 +1315,6 @@ namespace cubconn
     {
       pthread_setname_np (pthread_self (), "session");
       std::unique_lock<std::mutex> guard (start->mutex);
-      start->tid = (int) syscall (SYS_gettid);
-      start->cv.notify_all ();
       start->cv.wait (guard, [&start] { return start->go != 0; });
       if (start->go > 0)
 	{
@@ -1324,6 +1322,34 @@ namespace cubconn
 	  guard.unlock ();
 	  driver_session_run (std::move (params));
 	}
+    }
+
+    /* a HANDOFF's token names a new session only when no session of this server has it: a session another broker
+     * handed over, or a DIRECT_CONNECT's, may have the token this broker drew */
+    static bool
+    handoff_token_taken (const std::unordered_map<std::uint32_t, session_entry> &registry, std::uint32_t token)
+    {
+      return registry.count (token) != 0;
+    }
+
+    /* The token of a session no broker handed over (DIRECT_CONNECT): the number its client names in a query
+     * cancel.  Drawn at random, so that a client cannot tell another session's token from its own, as a broker
+     * draws the token of a handoff; positive, since a driver reads a negative pid in the connect reply as an error.
+     * 0 when no random bytes could be had.  The caller holds registry_mutex. */
+    static std::uint32_t
+    registry_new_token (const manager &m)
+    {
+      std::uint32_t token;
+      do
+	{
+	  if (RAND_bytes ((unsigned char *) &token, sizeof (token)) != 1)
+	    {
+	      return 0;
+	    }
+	  token &= 0x7FFFFFFF;
+	}
+      while (token == 0 || m.registry.count (token) != 0);
+      return token;
     }
 
     /* the ACK is out: the thread runs the session; or the adoption was refused or undone: it leaves */
@@ -1346,8 +1372,12 @@ namespace cubconn
     {
       reject_body reject;
       UNIT_TEST_STEP ("adopt.handoff.received");
-      if (client_fd < 0)
+      if (client_fd < 0 || body.token == 0 || body.token > INT32_MAX)
 	{
+	  if (client_fd >= 0)
+	    {
+	      close (client_fd);
+	    }
 	  reject.reason = (std::int32_t) reject_reason::MALFORMED;
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  return;
@@ -1426,10 +1456,8 @@ namespace cubconn
       params.broker_name = ch.broker_name;
       params.server_name = m.db_name;
 
-      /* The session's thread is made first and waits for the ACK below.  Its kernel thread id is the session's
-       * token: the number a driver shows as its CAS's pid and names in a query cancel.  No live thread of the
-       * host has the same id, so the sessions of two databases behind one broker have different tokens, as two
-       * CAS processes had different pids. */
+      /* the session's thread is made first and waits for the ACK below: a thread that cannot be made refuses the
+       * adoption before the session is registered */
       std::shared_ptr<session_start> start;
       try
 	{
@@ -1444,28 +1472,26 @@ namespace cubconn
 	  close (client_fd);
 	  return;
 	}
-      std::uint32_t token;
-      {
-	std::unique_lock<std::mutex> start_guard (start->mutex);
-	start->cv.wait (start_guard, [&start] { return start->tid != 0; });
-	token = (std::uint32_t) start->tid;
-      }
-
       /* register under registry_mutex, reading stopping again there: stop()
        * sets it before it walks the registry under the same mutex, so a
        * session is either refused here or seen (and shut down) by stop() */
+      std::uint32_t token = 0;
       bool refused = false;
       {
 	std::lock_guard<std::mutex> guard (m.registry_mutex);
 	if (m.stopping.load ())
 	  {
 	    refused = true;
+	    reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
+	  }
+	else if (handoff_token_taken (m.registry, body.token))
+	  {
+	    refused = true;
+	    reject.reason = (std::int32_t) reject_reason::TOKEN_TAKEN;
 	  }
 	else
 	  {
-	    /* a thread that had this id signed its session off (registry_session_finished) before it ended */
-	    assert (m.registry.count (token) == 0);
-
+	    token = body.token;
 	    /* a handoff that carries an older conf than the broker has sent since takes the newer */
 	    session_config &latest = m.latest_config[ch.broker_name];
 	    if (latest.seq > params.config.seq)
@@ -1493,7 +1519,6 @@ namespace cubconn
 	{
 	  session_start_release (start, NULL);
 	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
-	  reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  close (client_fd);
 	  return;
@@ -1520,7 +1545,7 @@ namespace cubconn
       registry_begin_session_cleanup (token);
       css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
       registry_session_finished (token);
-      session_start_release (start, NULL);	/* after the sign-off: the thread's id is free once it ends */
+      session_start_release (start, NULL);
       close (client_fd);
     }
 
@@ -1645,17 +1670,10 @@ namespace cubconn
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  return false;
 	}
-      std::uint32_t token;
-      {
-	std::unique_lock<std::mutex> start_guard (start->mutex);
-	start->cv.wait (start_guard, [&start] { return start->tid != 0; });
-	token = (std::uint32_t) start->tid;
-      }
       UNIT_TEST_STEP ("adopt.direct.prepped");
 
       session_params params;
       params.client_fd = -1;
-      params.token = token;
       params.slot_idx = -1;
       params.client_ip = ch.remote ? peer.sin_addr.s_addr : htonl (INADDR_LOOPBACK);
       params.client_port = ch.remote ? ntohs (peer.sin_port) : 0;
@@ -1696,13 +1714,20 @@ namespace cubconn
       {
 	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
 	std::lock_guard<std::mutex> reg_guard (m.registry_mutex);
+	std::uint32_t token = 0;
 	if (UNIT_TEST_CHOICE ("adopt.direct.refuse", &ch, false) || m.stopping.load () || ch.fd < 0)
 	  {
 	    refused = true;
+	    reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
+	  }
+	else if ((token = registry_new_token (m)) == 0)
+	  {
+	    refused = true;
+	    reject.reason = (std::int32_t) reject_reason::NO_RESOURCES;
 	  }
 	else
 	  {
-	    assert (m.registry.count (token) == 0);
+	    params.token = token;
 	    const int client_fd = ch.fd;
 	    ch.fd = -1;
 	    params.client_fd = client_fd;
@@ -1723,7 +1748,6 @@ namespace cubconn
 	{
 	  session_start_release (start, NULL);
 	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
-	  reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  return false;
 	}
@@ -2928,6 +2952,18 @@ channel_done:
     bridge_adoption_conf_session (void)
     {
       return bridge_conf_token;
+    }
+
+    /* whether this server refuses a HANDOFF's token as TOKEN_TAKEN while its sessions hold the tokens held */
+    bool
+    bridge_adoption_token_taken (const std::vector<std::uint32_t> &held, std::uint32_t token)
+    {
+      std::unordered_map<std::uint32_t, session_entry> registry;
+      for (std::uint32_t t : held)
+	{
+	  registry.emplace (t, session_entry ());
+	}
+      return handoff_token_taken (registry, token);
     }
 
     /* whether a cancel or a status probe names a session with this port and session id (binding_is_named_by) */

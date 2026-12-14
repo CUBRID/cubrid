@@ -119,6 +119,7 @@ struct bridge_brd_entry
 
 extern bool bridge_brd_table (std::vector<bridge_brd_entry> *entries, int *slots, bool *pending);
 extern bool bridge_brd_live (const char *db_name, std::uint64_t *generation);
+extern void bridge_brd_token_source (unsigned int (*source) (void));
 #endif
 
 #endif				/* _BROKER_DIRECT_H_ */

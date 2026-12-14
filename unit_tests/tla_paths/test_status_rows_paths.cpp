@@ -141,6 +141,12 @@ namespace
     g_broker_shm->trigger_action_flag = 1;
     g_broker_shm->statement_pooling = 1;
     g_broker_queue.assign (BROKER_JOB_QUEUE_SIZE + 1, T_MAX_HEAP_NODE ());
+    // the model pages the sessions in the order they started, as the server pages by token: the broker draws 1, 2, 3
+    bridge_brd_token_source ([] () -> unsigned int
+    {
+      static unsigned int next = 0;
+      return ++next;
+    });
     return brd_init ("stpbrk", max_slots, g_broker_shm, 0, "", g_broker_queue.data (), BROKER_JOB_QUEUE_SIZE,
 		     &g_broker_queue_mutex, &g_broker_queue_cond) == 0;
   }

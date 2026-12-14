@@ -133,7 +133,33 @@ TEST (FoldHandoff, CancelNeedsTheSessionsToken)
     {
       auto s = raw_connect ();
       EXPECT_EQ (cancel_by_token (wire::get_be32 (s.reply, 0), s.socket.local_port ()), 0);
-      EXPECT_NE (cancel_by_token (0x7FFFFFF0, s.socket.local_port ()), 0);
+      const std::uint32_t token = wire::get_be32 (s.reply, 0);
+      EXPECT_NE (cancel_by_token (token == 0x7FFFFFF0 ? 0x7FFFFFF1 : 0x7FFFFFF0, s.socket.local_port ()), 0);
+    }
+  catch (const std::exception &e)
+    {
+      FAIL () << e.what ();
+    }
+}
+
+// A session's token is drawn at random: positive (a driver reads a negative pid as an error), and not a thread
+// of the server, whose ids a client could count on from its own token.
+TEST (FoldHandoff, TokenIsNotAThreadOfTheServer)
+{
+  try
+    {
+      std::uint32_t previous = 0;
+      for (int i = 0; i < 2; i++)
+	{
+	  auto s = raw_connect ();
+	  const std::uint32_t token = wire::get_be32 (s.reply, 0);
+	  EXPECT_GT (token, 0u);
+	  EXPECT_LE (token, 0x7FFFFFFFu);
+	  EXPECT_NE (token, previous);
+	  EXPECT_FALSE (fs::exists ("/proc/" + std::to_string (R ().server_pid ()) + "/task/" + std::to_string (token)))
+	      << "token " << token << " is a thread of the server";
+	  previous = token;
+	}
     }
   catch (const std::exception &e)
     {
