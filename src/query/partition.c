@@ -990,6 +990,9 @@ pruningset_to_spec_list (PRUNING_CONTEXT * pinfo, const PRUNING_BITSET * pruned)
       spec[i].page_list_keep.partsect_ftab = NULL;
       spec[i].page_list_keep.npages = 0;
       spec[i].page_list_keep.nsects = 0;
+      /* scan_heap_scan_set_page_list () copies the build even when the partition has no bitmap (an empty partition) */
+      spec[i].page_list_keep_snapshot = 0;
+      spec[i].page_list_keep_npages = 0;
       spec[i].pos = pos;
       spec[i].row_pruned = false;
       spec[i].btid_int_cached = false;
