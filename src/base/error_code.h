@@ -1855,7 +1855,9 @@
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
 #define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
 
-#define ER_LAST_ERROR                               -1436
+#define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1436
+
+#define ER_LAST_ERROR                               -1437
 
 /*
  * CAUTION!

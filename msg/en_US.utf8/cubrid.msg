@@ -1580,7 +1580,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1435 Database %1$s was not copied: its stand-alone vacuum stopped before it processed the whole log, and the copy, which starts with a new log, would lose the work left in it. Check the vacuum error in the error log and run copydb again.
 
-1436 Last Error
+1436 The stored DEFAULT expression of "%1$s" cannot be restored.
+
+1437 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -1977,7 +1979,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 224 KEYLIMIT can not be used in INDEX NONE clause.
 225 Session variable not allowed in this context.
 226 Index hint conflict between '%1$s' and '%2$s'.
-227 '%1$s' function can not be used in DEFAULT clause.
+227 '%1$s' can not be used in DEFAULT clause.
 228 Updating derived tables is not allowed.
 229 Updating class attributes and instance attributes not allowed in the same statement.
 230 Updating virtual class hierarchies is not allowed.
@@ -2083,7 +2085,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 328 Only trailing default parameter is allowed: invalid at '%1$s'.
 329 Grant option is not allowed for %1$s.
 
-330 String representation of a default value of a Stored procedure/function parameter may not exceed %1$d characters.
+330 String representation of a default value may not exceed %1$d characters.
 331 A host expression in a Static SQL must be a variable or record field: '%1$s'.
 332 Stored Procedures can be invoked only through CALL statements.
 333 CALL statements invoking a Stored Procedure may not have an INTO clause.
@@ -2107,6 +2109,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 350 %1$s is specified more than once for a sensitivity label.
 351 GRADE is required for a sensitivity label.
 352 Column "%1$s" of "%2$s" is specified more than once for a sensitivity label.
+353 Invalid DEFAULT clause: '%1$s' cannot be used in an expression without parentheses, which stands for its value at DDL time; wrap the expression in parentheses to evaluate it each time, e.g. DEFAULT (...).
 
 
 
