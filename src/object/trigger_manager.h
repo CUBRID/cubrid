@@ -318,7 +318,6 @@ extern int tr_get_block_action_columns (DB_OBJECT * class_mop, TR_BLOCK_COLUMN *
 extern int tr_set_status (DB_OBJECT * trigger_object, DB_TRIGGER_STATUS status, bool call_from_api);
 extern int tr_set_priority (DB_OBJECT * trigger_object, double priority, bool call_from_api);
 extern int tr_set_comment (DB_OBJECT * trigger_object, const char *comment, bool call_from_api);
-extern int tr_update_trigger_timestamp (DB_OBJECT * trigger_object);
 
 /* Parameters */
 extern int tr_get_depth (void);
