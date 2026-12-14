@@ -4654,7 +4654,12 @@ make_directory_path (const char *path)
 
   if (stat (path, &statbuf) == 0)
     {
-      return S_ISDIR (statbuf.st_mode);
+      if (S_ISDIR (statbuf.st_mode))
+	{
+	  return true;
+	}
+      errno = ENOTDIR;
+      return false;
     }
   if (errno != ENOENT)
     {
@@ -4694,9 +4699,9 @@ get_copied_log_path (char *database_name, char *master_host_name, char *log_path
 	}
     }
 
-  /* heartbeat makes the copy log base when it starts to copy the log, which is after the restore */
-  if (realpath (copy_log_base, copy_log_base_buf) == NULL
-      && (!make_directory_path (copy_log_base) || realpath (copy_log_base, copy_log_base_buf) == NULL))
+  /* heartbeat makes the copy log base when it starts to copy the log, which is after the restore; a copy log base
+   * that is not a directory, such as a file, fails */
+  if (!make_directory_path (copy_log_base) || realpath (copy_log_base, copy_log_base_buf) == NULL)
     {
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_DIRECTORY_DOESNOT_EXIST, 1, copy_log_base);
       return ER_BO_DIRECTORY_DOESNOT_EXIST;
