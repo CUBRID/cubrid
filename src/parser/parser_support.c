@@ -13711,6 +13711,25 @@ pt_dblink_dml_reject_declined (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE 
   return false;
 }
 
+/* A DBLINK () is refused in every remote DML, with or without a local table beside it, so the
+ * message names no such condition. It names the ON DUPLICATE KEY UPDATE clause when only that
+ * clause reads the DBLINK (). */
+static void
+pt_dblink_dml_reject_dblink (PARSER_CONTEXT * parser, PT_NODE * node, bool odku_only_dblink, PT_NODE * loc)
+{
+  char errmsg[128];
+
+  if (odku_only_dblink)
+    {
+      PT_ERROR (parser, loc, "dblink: remote INSERT does not support a DBLINK () in ON DUPLICATE KEY UPDATE");
+      return;
+    }
+
+  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s does not support a DBLINK () source",
+	    pt_dblink_dml_stmt_name (node, false));
+  PT_ERRORc (parser, loc, errmsg);
+}
+
 /* The mixed local/remote rejection, in the voice of the declines above. A DELETE or an UPDATE gets
  * here when no decline above names its cause. A DBLINK () it reads is named here, and otherwise the
  * bare sentence is all there is to say. The DBLINK () of an INSERT whose source mixes it with a
@@ -13742,20 +13761,16 @@ pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 	  return;
 	}
       /* For a SELECT source the DBLINK () is named first, as DELETE and UPDATE below name it. One
-       * that only the ON DUPLICATE KEY UPDATE clause reads is not in the source. The clause is
-       * blamed for it below. */
-      if (snl->has_dblink_query && !odku_only_dblink)
+       * that only the ON DUPLICATE KEY UPDATE clause reads names that clause instead. */
+      if (snl->has_dblink_query)
 	{
-	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with local data does not support a DBLINK () "
-		    "source", stmt);
-	  PT_ERRORc (parser, loc, errmsg);
+	  pt_dblink_dml_reject_dblink (parser, node, odku_only_dblink, loc);
 	  return;
 	}
       /* Blamed only when the clause is what refuses the statement: a local table in it, with or
        * without a server only it reads. A source that reads another server itself is refused
-       * whatever the clause holds. A DBLINK () that only the clause reads is blamed the same
-       * way. */
-      if ((odku_local_cnt > 0 || odku_only_dblink) && snl->distinct_cnt - odku_new_servers == 1)
+       * whatever the clause holds. */
+      if (odku_local_cnt > 0 && snl->distinct_cnt - odku_new_servers == 1)
 	{
 	  PT_ERROR (parser, loc, "dblink: remote INSERT with local data supports only constants, source columns "
 		    "and + - * / over target columns in ON DUPLICATE KEY UPDATE");
@@ -13773,9 +13788,7 @@ pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
     case PT_UPDATE:
       if (snl->has_dblink_query)
 	{
-	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with a local subquery does not support a DBLINK () "
-		    "source", stmt);
-	  PT_ERRORc (parser, loc, errmsg);
+	  pt_dblink_dml_reject_dblink (parser, node, false, loc);
 	  return;
 	}
       break;
@@ -14278,9 +14291,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
    * target. */
   if (snl->has_dblink_query)
     {
-      char errmsg[128];
-
-      /* With a local table in the source, the mixed rejection words the message. */
+      /* With a local table in the source, the mixed rejection decides which cause it names. */
       if (snl->local_cnt > 0)
 	{
 	  pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers, odku_only_dblink,
@@ -14288,9 +14299,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
 	  return;
 	}
 
-      snprintf (errmsg, sizeof (errmsg), "dblink: remote %s does not support a DBLINK () source",
-		pt_dblink_dml_stmt_name (node, false));
-      PT_ERRORc (parser, upd_spec ? upd_spec : into_spec, errmsg);
+      pt_dblink_dml_reject_dblink (parser, node, odku_only_dblink, upd_spec ? upd_spec : into_spec);
       return;
     }
 
