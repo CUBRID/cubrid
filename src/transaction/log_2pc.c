@@ -1918,6 +1918,10 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   /* the prepare record must follow the statistics record in the transaction's chain */
   assert (LSA_EQ (&tdes->tail_lsa, &stats_lsa));
 #endif
+  /* set before the append makes the state prepared, so that tranlist does not show this branch prepared without its
+   * time */
+  tdes->prepare_time = (INT64) time (NULL) * 1000;
+  tdes->prepare_restored = false;
   start_lsa = prior_lsa_next_record (thread_p, node, tdes);
 
   {
@@ -1936,11 +1940,9 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    * the commitment of the transaction if the coordinator requests commit
    */
 
-  tdes->prepare_time = (INT64) time (NULL) * 1000;
-  tdes->prepare_restored = false;
-  /* prior_lsa_next_record set the state together with the append, so that no checkpoint sees one without the other */
+  /* prior_lsa_next_record set the state together with the append, so that no checkpoint sees one without the other.
+   * it holds its prepared slot until its decision */
   assert (tdes->state == TRAN_UNACTIVE_2PC_PREPARE);
-  /* it holds its prepared slot until its decision */
   logpb_flush_pages (thread_p, &start_lsa);
 
   return tdes->state;
