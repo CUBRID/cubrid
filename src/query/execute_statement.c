@@ -20716,9 +20716,10 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (statement->info.merge.insert.value_clauses != NULL
       && statement->info.merge.insert.value_clauses->info.node_list.list_type == PT_IS_VALUE)
     {
+      /* only the values for BLOB/CLOB columns: develop parameterizes none, and a remote MERGE ships the rest as text */
       err =
 	do_prepare_internal_lob_value_list (parser, &statement->info.merge.insert.value_clauses->info.node_list.list,
-					    NULL);
+					    statement->info.merge.insert.attr_list);
       if (err != NO_ERROR)
 	{
 	  goto cleanup;
