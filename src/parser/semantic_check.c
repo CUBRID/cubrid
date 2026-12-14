@@ -195,6 +195,7 @@ static PT_NODE *pt_find_aggregate_analytic_post (PARSER_CONTEXT * parser, PT_NOD
 static PT_NODE *pt_find_aggregate_analytic_in_where (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_find_method_call (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *pt_find_invalid_uuid_version (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+static PT_NODE *pt_find_hierarchical_op (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static void pt_check_attribute_domain (PARSER_CONTEXT * parser, PT_NODE * attr_defs, PT_MISC_TYPE class_type,
 				       const char *self, const bool reuse_oid, PT_NODE * stmt);
 static void pt_check_mutable_attributes (PARSER_CONTEXT * parser, DB_OBJECT * cls, PT_NODE * attr_defs);
@@ -4764,6 +4765,16 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_
 	  goto end;
 	}
 
+      /* LEVEL and the like have no value outside a hierarchical query */
+      node_ptr = NULL;
+      (void) parser_walk_tree (parser, default_value, pt_find_hierarchical_op, &node_ptr, NULL, NULL);
+      if (node_ptr != NULL)
+	{
+	  PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_EXPR_NOT_ALLOWED,
+		      pt_show_binopcode (node_ptr->info.expr.op));
+	  goto end;
+	}
+
       /* The column DEFAULT rules -- the bare-expression rule and the Stored DEFAULT Forms classification -- apply
        * to a column DEFAULT written in the statement: not to a SHARED value or the DEFAULT of a class attribute,
        * both evaluated once at DDL time, and not to the copy of a stored DEFAULT (CREATE VIEW), which arrives with
@@ -5198,6 +5209,29 @@ pt_find_invalid_uuid_version (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg
   if (!valid)
     {
       *uuid = tree;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return tree;
+}
+
+/*
+ * pt_find_hierarchical_op () - search for an operator that only a hierarchical query can evaluate
+ *
+ * result	  : parser tree node
+ * parser(in)	  : parser
+ * tree(in)	  : parser tree node
+ * arg(in/out)	  : the operator node found, if any
+ * continue_walk  : Continue walk.
+ */
+static PT_NODE *
+pt_find_hierarchical_op (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  PT_NODE **found = (PT_NODE **) arg;
+
+  if (PT_IS_EXPR_NODE (tree) && PT_REQUIRES_HIERARCHICAL_QUERY (tree->info.expr.op))
+    {
+      *found = tree;
       *continue_walk = PT_STOP_WALK;
     }
 

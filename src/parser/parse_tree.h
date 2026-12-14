@@ -4199,6 +4199,8 @@ struct parser_node
 				 * checks read */
     unsigned nofail_by_param:1;	/* a CAST of a restored DEFAULT that return_null_on_function_errors made
 				 * non-failing where the DEFAULT was defined: the session reading it decides again */
+    unsigned auto_param_cast_arg:1;	/* a CAST of a literal whose literal qo_auto_parameterize () turns into a
+					 * host variable, as it does a bare literal */
   } flag;
   PT_STATEMENT_INFO info;	/* depends on 'node_type' field */
 };

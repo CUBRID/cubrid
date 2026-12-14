@@ -102,6 +102,7 @@
 #include "transaction_transient.hpp"
 #include "vacuum.h"
 #include "xasl_cache.h"
+#include "serial.h"
 #include "overflow_file.h"
 #include "dbtype.h"
 #include "cnv.h"
@@ -5833,6 +5834,7 @@ log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
       log_update_global_btid_online_index_stats (thread_p);
 
       log_cleanup_modified_class_list (thread_p, tdes, NULL, true, true);
+      serial_decache_rolled_back (thread_p, tdes, NULL);
 
       if (tdes->first_save_entry != NULL)
 	{
@@ -6164,6 +6166,7 @@ log_abort_partial (THREAD_ENTRY * thread_p, const char *savepoint_name, LOG_LSA 
   log_sysop_abort (thread_p);
 
   log_cleanup_modified_class_list (thread_p, tdes, savept_lsa, false, true);
+  serial_decache_rolled_back (thread_p, tdes, savept_lsa);
 
   tx_lob_locator_clear (thread_p, tdes, false, savept_lsa);
 
@@ -12869,7 +12872,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		if (is_diff)
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
-		    (void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		    if (!log_diff (rcvindex, undo_length, undo_data, redo_length, redo_data))
+		      {
+			/* the writer does not make such a diff: the log is corrupted */
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
+			error_code = ER_IO_LZ4_DECOMPRESS_FAIL;
+			goto error;
+		      }
 		  }
 
 		redo_recdes->type = *(INT16 *) redo_data;
@@ -13099,7 +13109,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
 
-		    (void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		    if (!log_diff (rcvindex, undo_length, undo_data, redo_length, redo_data))
+		      {
+			/* the writer does not make such a diff: the log is corrupted */
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
+			error_code = ER_IO_LZ4_DECOMPRESS_FAIL;
+			goto error;
+		      }
 		  }
 
 
