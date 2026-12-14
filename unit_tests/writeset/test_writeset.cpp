@@ -1030,12 +1030,15 @@ TEST_CASE ("trailing spaces split a string key only where the index compares the
   ws_history_guard history;
   OID class_oid = oid_of (1, 205, 1);
 
-  SECTION ("VARCHAR with ignore_trailing_space off: 'a' and 'a ' are two keys")
+  SECTION ("VARCHAR with ignore_trailing_space off: 'a' and 'a ' are two keys that may share a hash")
   {
     ws_trailing_space_guard trailing_space (false);
 
-    REQUIRE (string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a") != string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a "));
-    REQUIRE (string_int_key_hash (&class_oid, "a") != string_int_key_hash (&class_oid, "a "));
+    /* the collation hash (mht2str) leaves out trailing spaces whatever ignore_trailing_space says, so that values
+     * the compare finds equal always hash alike; two keys that differ only there collide, which applies them in
+     * order and is safe */
+    REQUIRE (string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a") == string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a "));
+    REQUIRE (string_int_key_hash (&class_oid, "a") == string_int_key_hash (&class_oid, "a "));
   }
 
   SECTION ("VARCHAR with ignore_trailing_space on: 'a' and 'a  ' are one key, ' a' is another")
@@ -1064,11 +1067,12 @@ TEST_CASE ("trailing spaces split a string key only where the index compares the
   {
     ws_trailing_space_guard trailing_space (false);
 
-    /* VARCHAR: 'a ' and 'a' NUL are one key, 'a' and 'a' NUL are two */
+    /* VARCHAR: 'a ' and 'a' NUL are one key; 'a' and 'a' NUL are two keys that share a hash, as the collation hash
+     * leaves out trailing NULs and spaces */
     REQUIRE (string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a ")
 	     == string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a", 2));
     REQUIRE (string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a")
-	     != string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a", 2));
+	     == string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a", 2));
     REQUIRE (string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a  ")
 	     == string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a\0 ", 3));
     REQUIRE (string_key_hash (&class_oid, DB_TYPE_VARCHAR, "a b")
