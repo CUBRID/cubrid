@@ -6135,7 +6135,7 @@ static PARSER_VARCHAR *
 pt_append_session_variable_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * buf, const char *name)
 {
   const unsigned char *c;
-  bool need_delimiter = char_isdigit (name[0]);
+  bool need_delimiter = (char_isdigit (name[0]) || pt_is_keyword (name));
 
   /* non-ASCII bytes are left plain: they lex as a name and existing output prints them that way */
   for (c = (const unsigned char *) name; *c != '\0' && !need_delimiter; c++)
@@ -6143,7 +6143,9 @@ pt_append_session_variable_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR *
       need_delimiter = (*c < 0x80 && !char_isalnum (*c) && *c != '_' && *c != '#');
     }
 
-  if (!need_delimiter)
+  /* same rule as pt_append_name (): a column title (PT_SUPPRESS_QUOTES) prints the name bare */
+  if ((parser->custom_print & PT_PRINT_QUOTES) == 0
+      && (!need_delimiter || (parser->custom_print & (PT_SUPPRESS_QUOTES | PT_PRINT_SUPPRESS_FOR_DBLINK))))
     {
       return pt_append_nulstring (parser, buf, name);
     }
