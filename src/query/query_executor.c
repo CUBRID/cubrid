@@ -21165,9 +21165,10 @@ scan_targets:
 		  int i;
 		  RECDES recdes = RECDES_INITIALIZER;
 
-		  /* read lob attributes */
+		  /* read lob attributes: the force scan cache does not keep the page fixed after the read, so copy the
+		   * record (into the scan cache area), as locator_delete_force () does with it */
 		  scan_code =
-		    heap_get_visible_version (thread_p, oid, class_oid, &recdes, internal_class->scan_cache, PEEK,
+		    heap_get_visible_version (thread_p, oid, class_oid, &recdes, internal_class->scan_cache, COPY,
 					      NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 		  if (scan_code == S_ERROR)
 		    {
