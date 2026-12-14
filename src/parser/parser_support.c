@@ -13458,14 +13458,9 @@ pt_convert_dblink_insert_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
       remote_ins = 1;
     }
 
-  /* remote INSERT / REPLACE SELECT: INSERT INTO remote_t@conn SELECT ... FROM local_t
-   *
-   * REPLACE INTO ... SELECT takes the same sink. The sink sends one statement per source row and
-   * REPLACE carries that meaning row by row, so honoring it is a matter of which statement
-   * dblink_dml_open prepares; the values travel the same way.
-   *
-   * ON DUPLICATE KEY UPDATE rides along. Whether every assignment can be printed or bound is judged
-   * after name resolution, by pt_dblink_dml_check_sink (). */
+  /* remote INSERT ... SELECT from a local source. REPLACE and ON DUPLICATE KEY UPDATE take the same
+   * sink. Whether the ON DUPLICATE KEY UPDATE assignments can be sent is judged after name
+   * resolution, by pt_dblink_dml_check_sink (). */
   if (remote_ins && pt_get_subquery_of_insert_select (node) != NULL)
     {
       snl->sink_kind = DBLINK_REMOTE_SINK_INSERT_SELECT;
