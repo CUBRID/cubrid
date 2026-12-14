@@ -601,6 +601,8 @@ enum param_id
 
   PRM_ID_MAX_PREPARED_TRANSACTIONS,
 
+  PRM_ID_LOG_COMMIT_BATCHING,
+  PRM_ID_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
   /* memory contexts of the query executor (memory_context.c) */
   PRM_ID_MEMCTX_ENABLE,
   PRM_ID_MEMCTX_RESERVE_SIZE,
