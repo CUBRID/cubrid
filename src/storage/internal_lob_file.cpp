@@ -30,6 +30,7 @@
 #include "heap_file.h"
 #include "internal_lob_marker.h"
 #include "internal_lob_stream_kind.h"
+#include "internal_lob_unit.hpp"
 #include "lock_manager.h"
 #include "log_impl.h"
 #include "memory_alloc.h"
@@ -120,6 +121,9 @@ internal_lob_reverse_writer_clear (INTERNAL_LOB_REVERSE_WRITER &writer)
 
   VFID_SET_NULL (&writer.lob_vfid);
   writer.chunk_capacity = 0;
+  writer.chunk_payload = 0;
+  writer.compress = false;
+  std::vector<char> ().swap (writer.encoded);
   writer.total_bytes = 0;
   writer.logical_length = 0;
   writer.expected_offset = 0;
@@ -329,23 +333,37 @@ internal_lob_reverse_allocate_chunk (INTERNAL_LOB_REVERSE_WRITER &writer)
 {
   DB_BIGINT payload_size;
 
-  if (writer.chunk_buffer != NULL)
-    {
-      return NO_ERROR;
-    }
-
   payload_size = writer.chunk_end - writer.chunk_start;
   if (payload_size <= 0 || payload_size > (DB_BIGINT) writer.chunk_capacity)
     {
       return internal_lob_set_generic_error ();
     }
 
-  /* Not db_private_alloc (request-thread scoped): the writer survives across STREAM_SEND_DATA requests and a
+  if (writer.chunk_buffer != NULL)
+    {
+      return NO_ERROR;
+    }
+
+  /* The first unit is the tail, a full one unless the value is shorter, so the buffers sized for it serve every
+   * unit until the head is written.
+   * Not db_private_alloc (request-thread scoped): the writer survives across STREAM_SEND_DATA requests and a
    * later request may free this buffer on another thread. */
   writer.chunk_buffer = (char *) malloc ((std::size_t) payload_size);
   if (writer.chunk_buffer == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (std::size_t) payload_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  try
+    {
+      writer.encoded.resize ((std::size_t) INTERNAL_LOB_UNIT_HEADER_SIZE
+			     + (std::size_t) cubcompress::bound<cubcompress::LZ4> ((int) payload_size));
+    }
+  catch (std::bad_alloc &)
+    {
+      free_and_init (writer.chunk_buffer);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (std::size_t) INTERNAL_LOB_UNIT_HEADER_SIZE + (std::size_t) cubcompress::bound<cubcompress::LZ4> ((int) payload_size));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   return NO_ERROR;
@@ -366,49 +384,108 @@ internal_lob_head_matches (const OOS_RECORD_HEADER &header, const INTERNAL_LOB_L
   return header.chunk_index == 0 && LSA_EQ (&header.identity_stamp, &locator.identity_stamp);
 }
 
-/*
- * internal_lob_reverse_flush_chunk () - hand the buffered chunk to the OOS chain writer.
- *   Chunks are produced tail-first, so the chain writer already knows the OID this one links to.
- *   The last chunk flushed is the chain head and its OID becomes the value's locator.
- */
+/* Inserts the next chunk of the chain (tail-first); the chain head becomes the value's locator. */
 static int
-internal_lob_reverse_flush_chunk (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WRITER &writer)
+internal_lob_reverse_insert_chunk (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WRITER &writer, char *data, int size)
 {
-  DB_BIGINT payload_size;
+  const bool was_head = oos_chain_insert_is_head_next (writer.chain);
   OID current_oid;
   LOG_LSA current_identity_stamp = NULL_LSA;
-  bool was_head;
   int error;
 
-  payload_size = writer.chunk_end - writer.chunk_start;
-  if (writer.chunk_buffer == NULL || payload_size <= 0 || writer.chunk_received != payload_size)
-    {
-      return internal_lob_set_generic_error ();
-    }
-
-  was_head = oos_chain_insert_is_head_next (writer.chain);
-  error = oos_chain_insert_next (thread_p, writer.chain,
-				 oos_buffer (writer.chunk_buffer, (std::size_t) payload_size), current_oid,
+  error = oos_chain_insert_next (thread_p, writer.chain, oos_buffer (data, (std::size_t) size), current_oid,
 				 &current_identity_stamp);
   if (error != NO_ERROR)
     {
       return error;
     }
-
-  free_and_init (writer.chunk_buffer);
-  writer.chunk_received = 0;
-
   if (was_head)
     {
-      if (writer.chunk_start != 0)
-	{
-	  return internal_lob_set_generic_error ();
-	}
       writer.locator.oid = current_oid;
       writer.locator.identity_stamp = current_identity_stamp;
       writer.locator.length = writer.logical_length;
       writer.locator.adopted = false;
       writer.finished = true;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * internal_lob_reverse_flush_unit () - store the buffered unit (internal_lob_unit.hpp) as its chunks.
+ *   Chunks are produced tail-first, so the chain writer already knows the OID each one links to: the unit's fillers
+ *   first, then its stored bytes from the last chunk.  The last chunk of the head unit is the chain head and its
+ *   OID becomes the value's locator.
+ */
+static int
+internal_lob_reverse_flush_unit (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WRITER &writer)
+{
+  const DB_BIGINT plain_length = writer.chunk_end - writer.chunk_start;
+  const bool is_head = writer.chunk_start == 0;
+  char *encoded = writer.encoded.data ();
+  internal_lob_unit_header header;
+  int encoded_length;
+  int chunks;
+  int error = NO_ERROR;
+
+  if (writer.chunk_buffer == NULL || plain_length <= 0 || writer.chunk_received != plain_length)
+    {
+      return internal_lob_set_generic_error ();
+    }
+
+  header.plain_length = (int) plain_length;
+  header.stored_length = 0;
+  if (writer.compress)
+    {
+      /* the output room is the bound of the unit, so this fails only on a broken input */
+      header.stored_length =
+	      cubcompress::compress<cubcompress::LZ4> (writer.chunk_buffer, header.plain_length,
+		  encoded + INTERNAL_LOB_UNIT_HEADER_SIZE,
+		  (int) writer.encoded.size () - INTERNAL_LOB_UNIT_HEADER_SIZE);
+      if (header.stored_length <= 0)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+    }
+  header.compressed = header.stored_length > 0 && header.stored_length < header.plain_length;
+  if (!header.compressed)
+    {
+      memcpy (encoded + INTERNAL_LOB_UNIT_HEADER_SIZE, writer.chunk_buffer, (std::size_t) header.plain_length);
+      header.stored_length = header.plain_length;
+    }
+  encoded_length = INTERNAL_LOB_UNIT_HEADER_SIZE + header.stored_length;
+  chunks = (encoded_length + writer.chunk_payload - 1) / writer.chunk_payload;
+  header.fillers = internal_lob_unit_chunks (plain_length, writer.chunk_payload) - chunks;
+  internal_lob_unit_put_header (encoded, header);
+
+  for (int i = 0; i < header.fillers && error == NO_ERROR; i++)
+    {
+      char filler = 0;
+
+      error = internal_lob_reverse_insert_chunk (thread_p, writer, &filler, 1);
+    }
+  for (int c = chunks - 1; c >= 0 && error == NO_ERROR; c--)
+    {
+      const int start = c * writer.chunk_payload;
+
+      error = internal_lob_reverse_insert_chunk (thread_p, writer, encoded + start,
+	      MIN (writer.chunk_payload, encoded_length - start));
+    }
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  writer.chunk_received = 0;
+
+  /* the chain head is the last chunk of the head unit, and only of it */
+  if (writer.finished != is_head)
+    {
+      return internal_lob_set_generic_error ();
+    }
+  if (is_head)
+    {
+      free_and_init (writer.chunk_buffer);
+      std::vector<char> ().swap (writer.encoded);
       return NO_ERROR;
     }
 
@@ -425,7 +502,7 @@ internal_lob_reverse_insert_begin (THREAD_ENTRY *thread_p, const VFID &lob_vfid,
 {
   DB_BIGINT expected_bytes;
   DB_BIGINT chunk_count;
-  int chunk_capacity;
+  int chunk_payload;
   int error;
 
   (void) thread_p;
@@ -443,26 +520,29 @@ internal_lob_reverse_insert_begin (THREAD_ENTRY *thread_p, const VFID &lob_vfid,
       return error != NO_ERROR ? error : internal_lob_set_generic_error ();
     }
 
-  chunk_capacity = oos_chain_max_chunk_payload ();
-  if (chunk_capacity <= 0)
+  chunk_payload = oos_chain_max_chunk_payload ();
+  if (chunk_payload <= INTERNAL_LOB_UNIT_HEADER_SIZE)
     {
       return internal_lob_set_generic_error ();
     }
 
   /* An empty value still occupies one chunk: the heap record must point at a non-null OID. */
-  chunk_count = total_bytes == 0 ? 1 : (total_bytes + chunk_capacity - 1) / chunk_capacity;
+  chunk_count = total_bytes == 0 ? 1 : internal_lob_unit_chain_chunks (total_bytes, chunk_payload);
   if (chunk_count > (DB_BIGINT) INT_MAX)
     {
       return internal_lob_set_generic_error ();
     }
 
   writer.lob_vfid = lob_vfid;
-  writer.chunk_capacity = chunk_capacity;
+  writer.chunk_capacity = internal_lob_unit_span (chunk_payload);
+  writer.chunk_payload = chunk_payload;
+  writer.compress = prm_get_bool_value (PRM_ID_ENABLE_STRING_COMPRESSION);
   writer.total_bytes = total_bytes;
   writer.logical_length = logical_length;
   writer.expected_offset = total_bytes;
   writer.chunk_end = total_bytes;
-  writer.chunk_start = total_bytes > (DB_BIGINT) chunk_capacity ? total_bytes - (DB_BIGINT) chunk_capacity : 0;
+  writer.chunk_start = total_bytes > (DB_BIGINT) writer.chunk_capacity
+		       ? total_bytes - (DB_BIGINT) writer.chunk_capacity : 0;
   writer.lob_type = lob_type;
   oos_chain_insert_begin (lob_vfid, total_bytes, (int) chunk_count, writer.chain);
   OID_SET_NULL (&writer.locator.oid);
@@ -523,7 +603,7 @@ internal_lob_reverse_insert_append (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE
 
       if (range_end == writer.chunk_start)
 	{
-	  error = internal_lob_reverse_flush_chunk (thread_p, writer);
+	  error = internal_lob_reverse_flush_unit (thread_p, writer);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
@@ -585,6 +665,7 @@ internal_lob_reverse_insert_abort (INTERNAL_LOB_REVERSE_WRITER &writer)
  *
  *   The chain is written tail-first but the source walks head-first, so pass 1 records each chunk's OID
  *   (headers only) and pass 2 re-reads the chunks in reverse into the OOS chain writer, one chunk in memory.
+ *   The chunks are copied as stored: their units (internal_lob_unit.hpp) are not decoded.
  */
 int
 internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE lob_type,
@@ -592,8 +673,7 @@ internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE
 {
   std::vector<oos_chain_ref> chunks;	/* each chunk's OID and its own identity stamp */
   DB_BIGINT expected_payload_bytes;
-  DB_BIGINT seen_payload_bytes = 0;
-  DB_BIGINT max_chunk_count;
+  DB_BIGINT expected_chunk_count;
   OOS_CHAIN_WRITER chain;
   OID source_oid;
   OID target_next_oid;
@@ -639,14 +719,14 @@ internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE
     }
 
   chunk_capacity = oos_chain_max_chunk_payload ();
-  if (chunk_capacity <= 0)
+  if (chunk_capacity <= INTERNAL_LOB_UNIT_HEADER_SIZE)
     {
       return internal_lob_set_generic_error ();
     }
-  /* Safety cap on the walk: every chunk but a lone empty head carries at least one byte, so a
-   * well-formed chain cannot have more chunks than it has payload bytes.  Correctness comes from the
-   * chunk_index sequence and the total-payload check below. */
-  max_chunk_count = expected_payload_bytes <= 0 ? 1 : expected_payload_bytes;
+  /* The value's length gives its chain's chunk count: it caps the walk, and with the chunk_index sequence it is
+   * what the chain is checked against. */
+  expected_chunk_count = expected_payload_bytes <= 0 ? 1
+			 : internal_lob_unit_chain_chunks (expected_payload_bytes, chunk_capacity);
 
   /* Pass 1: walk the source chain, headers only, recording each chunk's OID in chain order. */
   source_oid = source_locator.oid;
@@ -655,7 +735,7 @@ internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE
       OOS_RECORD_HEADER header;
       int payload_len = 0;
 
-      if ((DB_BIGINT) chunks.size () >= max_chunk_count)
+      if ((DB_BIGINT) chunks.size () >= expected_chunk_count)
 	{
 	  return internal_lob_set_generic_error ();
 	}
@@ -702,18 +782,12 @@ internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (oos_chain_ref));
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
-      seen_payload_bytes += payload_len;
-      if (seen_payload_bytes > expected_payload_bytes)
-	{
-	  return internal_lob_set_generic_error ();
-	}
-
       source_oid = header.next_chunk_oid;
       next_chunk_stamp = header.next_chunk_stamp;
       expected_index++;
     }
 
-  if (seen_payload_bytes != expected_payload_bytes || chunks.empty ())
+  if ((DB_BIGINT) chunks.size () != expected_chunk_count)
     {
       return internal_lob_set_generic_error ();
     }
@@ -844,6 +918,7 @@ internal_lob_read_open (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &loca
 {
   oos_chain_ref ref;
   OOS_RECORD_HEADER header;
+  DB_BIGINT unit_plain_size;
   int payload_len = 0;
   int err;
 
@@ -888,13 +963,146 @@ internal_lob_read_open (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &loca
     }
 
   reader.total_bytes = (DB_BIGINT) header.total_data_length;
+  /* a unit is decoded here unless it goes straight into the caller's buffer */
+  unit_plain_size = MIN (reader.total_bytes, (DB_BIGINT) internal_lob_unit_span (oos_chain_max_chunk_payload ()));
+  try
+    {
+      reader.unit_plain.resize ((std::size_t) unit_plain_size);
+    }
+  catch (std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (std::size_t) unit_plain_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   reader.opened = true;
+  return NO_ERROR;
+}
+
+/* Pulls exactly size bytes of the chain's payload into dest; a NULL dest skips them. */
+static int
+internal_lob_read_payload (THREAD_ENTRY *thread_p, INTERNAL_LOB_READER &reader, char *dest, int size)
+{
+  int done = 0;
+
+  while (done < size)
+    {
+      int pulled = 0;
+      int err = oos_read_pull (thread_p, reader.oos_reader,
+			       oos_buffer (dest == NULL ? NULL : dest + done, (std::size_t) (size - done)), pulled);
+
+      /* A value deleted before the open can be reclaimed while it is read: a chunk is gone, taken by another value,
+       * or the chain ends early.  Report that as the vanished value it is. */
+      if (err == ER_SP_UNKNOWN_SLOTID || err == ER_HEAP_OOS_CORRUPTED_RECORD || (err == NO_ERROR && pulled <= 0))
+	{
+	  return internal_lob_set_value_gone ();
+	}
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      if (pulled > size - done)
+	{
+	  return internal_lob_set_generic_error ();
+	}
+      done += pulled;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * internal_lob_read_next_unit () - read the next unit of the chain.
+ *   skip_limit(in): >= 0 when skipping: a unit whose plain bytes all fit in it is passed over without being decoded
+ *   direct(in): when not NULL, room for direct_room bytes: a unit stored as its plain bytes that fits is read there
+ *   consumed(out): the plain length of a unit passed over or read into direct; 0 when the unit is in unit_plain
+ */
+static int
+internal_lob_read_next_unit (THREAD_ENTRY *thread_p, INTERNAL_LOB_READER &reader, DB_BIGINT skip_limit,
+			     char *direct, std::size_t direct_room, int &consumed)
+{
+  char header_bytes[INTERNAL_LOB_UNIT_HEADER_SIZE];
+  internal_lob_unit_header header;
+  int err;
+
+  consumed = 0;
+  err = internal_lob_read_payload (thread_p, reader, header_bytes, INTERNAL_LOB_UNIT_HEADER_SIZE);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  if (!internal_lob_unit_get_header (header_bytes, MIN (reader.total_bytes - reader.total_read,
+				     (DB_BIGINT) reader.unit_plain.size ()), header))
+    {
+      return internal_lob_set_generic_error ();
+    }
+
+  if (skip_limit >= (DB_BIGINT) header.plain_length)
+    {
+      err = internal_lob_read_payload (thread_p, reader, NULL, header.stored_length + header.fillers);
+      if (err == NO_ERROR)
+	{
+	  consumed = header.plain_length;
+	}
+      return err;
+    }
+  if (!header.compressed && direct != NULL && (std::size_t) header.plain_length <= direct_room)
+    {
+      err = internal_lob_read_payload (thread_p, reader, direct, header.stored_length);
+      if (err == NO_ERROR && header.fillers > 0)
+	{
+	  err = internal_lob_read_payload (thread_p, reader, NULL, header.fillers);
+	}
+      if (err == NO_ERROR)
+	{
+	  consumed = header.plain_length;
+	}
+      return err;
+    }
+
+  if (header.compressed)
+    {
+      if (reader.unit_stored.size () < (std::size_t) header.stored_length)
+	{
+	  try
+	    {
+	      reader.unit_stored.resize ((std::size_t) header.stored_length);
+	    }
+	  catch (std::bad_alloc &)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (std::size_t) header.stored_length);
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	}
+      err = internal_lob_read_payload (thread_p, reader, reader.unit_stored.data (), header.stored_length);
+      if (err == NO_ERROR)
+	{
+	  err = internal_lob_unit_decode (header, reader.unit_stored.data (), reader.unit_plain.data ());
+	}
+    }
+  else
+    {
+      err = internal_lob_read_payload (thread_p, reader, reader.unit_plain.data (), header.stored_length);
+    }
+  if (err == NO_ERROR && header.fillers > 0)
+    {
+      err = internal_lob_read_payload (thread_p, reader, NULL, header.fillers);
+    }
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  reader.unit_length = header.plain_length;
+  reader.unit_position = 0;
   return NO_ERROR;
 }
 
 int
 internal_lob_read_pull (THREAD_ENTRY *thread_p, INTERNAL_LOB_READER &reader, oos_buffer dest, int &nread)
 {
+  /* a dest with no buffer skips: whole units are passed over without being decoded.  A unit that fits in dest and
+   * is stored as its plain bytes goes straight there; any other is decoded into unit_plain and handed out from it. */
+  const bool skip = dest.data () == NULL;
+
   nread = 0;
 
   if (dest.size () == 0 || reader.total_read >= reader.total_bytes)
@@ -908,47 +1116,43 @@ internal_lob_read_pull (THREAD_ENTRY *thread_p, INTERNAL_LOB_READER &reader, oos
 
   while ((std::size_t) nread < dest.size () && nread < INT_MAX && reader.total_read < reader.total_bytes)
     {
-      DB_BIGINT remaining_total = reader.total_bytes - reader.total_read;
-      std::size_t dest_remaining = dest.size () - (std::size_t) nread;
-      int request_size;
-      int pulled = 0;
-      int err;
+      std::size_t room = dest.size () - (std::size_t) nread;
+      int count;
 
-      if (dest_remaining > (std::size_t) INT_MAX)
+      if (room > (std::size_t) (INT_MAX - nread))
 	{
-	  request_size = INT_MAX;
+	  room = (std::size_t) (INT_MAX - nread);
 	}
-      else
+      if (reader.unit_position == reader.unit_length)
 	{
-	  request_size = (int) dest_remaining;
-	}
-      if ((DB_BIGINT) request_size > remaining_total)
-	{
-	  request_size = (int) remaining_total;
-	}
+	  int consumed = 0;
+	  int err = internal_lob_read_next_unit (thread_p, reader, skip ? (DB_BIGINT) room : -1,
+						 skip ? NULL : dest.data () + nread, room, consumed);
 
-      /* a dest with no buffer skips (oos_read_pull ()) */
-      err = oos_read_pull (thread_p, reader.oos_reader,
-			   dest.data () == NULL ? oos_buffer (NULL, (std::size_t) request_size)
-			   : dest.subspan ((std::size_t) nread, (std::size_t) request_size), pulled);
-      /* A value deleted before the open can be reclaimed while it is read: a chunk is gone, taken by another value,
-       * or the chain ends early.  Report that as the vanished value it is. */
-      if (err == ER_SP_UNKNOWN_SLOTID || err == ER_HEAP_OOS_CORRUPTED_RECORD || (err == NO_ERROR && pulled <= 0))
-	{
-	  return internal_lob_set_value_gone ();
-	}
-      if (err != NO_ERROR)
-	{
-	  return err;
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	  if (consumed > 0)
+	    {
+	      reader.total_read += consumed;
+	      nread += consumed;
+	      continue;
+	    }
 	}
 
-      if (pulled > request_size)
+      count = reader.unit_length - reader.unit_position;
+      if ((std::size_t) count > room)
 	{
-	  return internal_lob_set_generic_error ();
+	  count = (int) room;
 	}
-
-      reader.total_read += (DB_BIGINT) pulled;
-      nread += pulled;
+      if (!skip)
+	{
+	  memcpy (dest.data () + nread, reader.unit_plain.data () + reader.unit_position, (std::size_t) count);
+	}
+      reader.unit_position += count;
+      reader.total_read += count;
+      nread += count;
     }
 
   return NO_ERROR;
