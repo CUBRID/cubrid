@@ -53,6 +53,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -64,8 +65,10 @@
 #include <thread>
 #include <utility>
 
+#include "btree.h"
 #include "fault_injection.h"
 #include "mvcc.h"
+#include "object_domain.h"
 #include "object_representation.h"
 #include "object_representation_sr.h"
 #include "scope_exit.hpp"
@@ -77,8 +80,9 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-/* bridge functions defined in oos_file.cpp */
+/* bridge functions defined in oos_file.cpp and vacuum.c */
 int bridge_oos_get_max_chunk_size_within_page ();
+std::size_t bridge_vacuum_oos_retry_filter_tracked_count (void);
 
 // ============================================================================
 // Heap RECDES builders
@@ -1593,13 +1597,14 @@ class OosRealVacuumHeaderHeld : public OosRealVacuum
      * header would then block vacuum on the home page itself. A live row without OOS shares the page, so vacuum
      * never empties the page and removes it. With fill_page that row takes all but 256 bytes, so the first row
      * cannot grow in place. */
-    void insert_row_on_new_page (bool fill_page, OID &heap_oid_out, OID &oos_oid_out)
+    void insert_row_on_new_page_for (HFID *target_hfid, VFID &target_oos_vfid, HEAP_SCANCACHE &target_scan,
+				     bool fill_page, OID &heap_oid_out, OID &oos_oid_out)
     {
       RECDES oos_rec {};
       ASSERT_EQ (test_oos_utils::from_string_into_recdes (test_oos_utils::make_repeated_pattern_string (4096),
 		 oos_rec), NO_ERROR);
       test_oos_utils::auto_freed_recdes_ptr defer_oos (&oos_rec, recdes_free_data_area);
-      ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, oos_rec, oos_oid_out), NO_ERROR);
+      ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, target_oos_vfid, oos_rec, oos_oid_out), NO_ERROR);
 
       RECDES heap_rec {};
       ASSERT_EQ (build_heap_recdes_with_oos ({oos_oid_out}, { (INT64) oos_rec.length}, heap_rec), NO_ERROR);
@@ -1607,16 +1612,16 @@ class OosRealVacuumHeaderHeld : public OosRealVacuum
 
       VPID home_vpid = VPID_INITIALIZER;
       PGBUF_WATCHER home_watcher;
-      ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &home_vpid, &home_watcher, NULL), NO_ERROR);
+      ASSERT_EQ (heap_alloc_new_pages (thread_p, target_hfid, 1, &home_vpid, &home_watcher, NULL), NO_ERROR);
       HEAP_OPERATION_CONTEXT insert_ctx;
-      heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &heap_rec, &scan_cache);
+      heap_create_insert_context (&insert_ctx, target_hfid, &class_oid, &heap_rec, &target_scan);
       ASSERT_EQ (heap_insert_logical (thread_p, &insert_ctx, &home_watcher), NO_ERROR);
       heap_oid_out = insert_ctx.res_oid;
       ASSERT_EQ (heap_oid_out.pageid, home_vpid.pageid);
       ASSERT_EQ (heap_oid_out.volid, home_vpid.volid);
 
       PGBUF_WATCHER anchor_watcher;
-      PGBUF_INIT_WATCHER (&anchor_watcher, PGBUF_ORDERED_HEAP_NORMAL, &hfid);
+      PGBUF_INIT_WATCHER (&anchor_watcher, PGBUF_ORDERED_HEAP_NORMAL, target_hfid);
       ASSERT_EQ (pgbuf_ordered_fix (thread_p, &home_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &anchor_watcher), NO_ERROR);
       const int anchor_size = fill_page ? DB_ALIGN (spage_get_free_space (thread_p, anchor_watcher.pgptr) - 256,
 			      INT_ALIGNMENT) : 64;
@@ -1624,10 +1629,15 @@ class OosRealVacuumHeaderHeld : public OosRealVacuum
       ASSERT_EQ (build_plain_heap_recdes (anchor_size, anchor_rec), NO_ERROR);
       test_oos_utils::auto_freed_recdes_ptr defer_anchor (&anchor_rec, recdes_free_data_area);
       HEAP_OPERATION_CONTEXT anchor_ctx;
-      heap_create_insert_context (&anchor_ctx, &hfid, &class_oid, &anchor_rec, &scan_cache);
+      heap_create_insert_context (&anchor_ctx, target_hfid, &class_oid, &anchor_rec, &target_scan);
       ASSERT_EQ (heap_insert_logical (thread_p, &anchor_ctx, &anchor_watcher), NO_ERROR);
       ASSERT_EQ (anchor_ctx.res_oid.pageid, home_vpid.pageid);
       commit_current_tran ();
+    }
+
+    void insert_row_on_new_page (bool fill_page, OID &heap_oid_out, OID &oos_oid_out)
+    {
+      insert_row_on_new_page_for (&hfid, oos_vfid, scan_cache, fill_page, heap_oid_out, oos_oid_out);
     }
 
     /* Takes the free space of the header page, which also stores rows, so that a relocated row moves elsewhere. */
@@ -2146,6 +2156,333 @@ TEST_F (OosRealVacuumHeaderHeld, FailingHeapNotificationsCostOneLookupPerRun)
   EXPECT_GE (lookups, runs) << "a run of the log block left the block without a failed lookup";
   EXPECT_LE (lookups, runs + 1) << "a run of the log block looked up the failing heap once per notification";
   EXPECT_TRUE (reclaimed) << "vacuum never reclaimed the dropped chains after the header was released";
+}
+
+// A heap OOS lookup deferral narrows later reruns of that block to only the deferred heap, so B-tree vacuum and
+// unrelated heaps run only once (CBRD-28819).
+TEST_F (OosRealVacuumHeaderHeld, DeferredHeapRerunSkipsUnrelatedHeapAndBtree)
+{
+  unrelated_row other;
+  OID heap_oid = OID_INITIALIZER, oos_oid = OID_INITIALIZER;
+  prepare_unrelated_row (other, heap_oid, oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+
+  BTID btid = BTID_INITIALIZER;
+  btid.vfid.volid = hfid.vfid.volid;
+  ASSERT_NE (xbtree_add_index (thread_p, &btid, &tp_Integer_domain, &class_oid, 0, 0, 0, 0, 0), nullptr);
+  commit_current_tran ();
+
+  DB_VALUE key;
+  db_make_int (&key, 100);
+  MVCCID ins_mvccid = logtb_get_current_mvccid (thread_p);
+  ASSERT_TRUE (MVCCID_IS_VALID (ins_mvccid));
+  MVCC_REC_HEADER btree_ins_hdr = MVCC_REC_HEADER_INITIALIZER;
+  btree_set_mvcc_header_ids_for_update (thread_p, false, true, &ins_mvccid, &btree_ins_hdr);
+  int unique = 0;
+  ASSERT_EQ (btree_insert (thread_p, &btid, &key, &class_oid, &other.oid, SINGLE_ROW_INSERT, NULL, &unique,
+			   &btree_ins_hdr), NO_ERROR);
+
+  RECDES dummy_rec {};
+  ASSERT_EQ (build_plain_heap_recdes (64, dummy_rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_dummy (&dummy_rec, recdes_free_data_area);
+  OID dummy_oid = OID_INITIALIZER;
+  ASSERT_EQ (heap_insert_mvcc (other.hfid, class_oid, other.scan_cache, dummy_rec, dummy_oid), NO_ERROR);
+  commit_current_tran ();
+
+  ASSERT_TRUE (close_block_with_oos_fillers (current_log_blockid ()));
+  ASSERT_TRUE (wait_for_vacuum ([&dummy_oid] { return insert_id_vacuumed (dummy_oid); }, 60))
+      << "vacuum did not finish the b-tree insert";
+
+  const size_t log_before = server_log ().size ();
+
+  ASSERT_TRUE (fill_log_past (current_log_blockid ()));
+  const VACUUM_LOG_BLOCKID block = current_log_blockid ();
+  ASSERT_EQ (heap_delete_mvcc (hfid, class_oid, scan_cache, heap_oid), NO_ERROR);
+  ASSERT_EQ (heap_delete_mvcc (other.hfid, class_oid, other.scan_cache, other.oid), NO_ERROR);
+  MVCCID del_mvccid = logtb_get_current_mvccid (thread_p);
+  ASSERT_TRUE (MVCCID_IS_VALID (del_mvccid));
+  MVCC_REC_HEADER btree_del_hdr = MVCC_REC_HEADER_INITIALIZER;
+  btree_set_mvcc_header_ids_for_update (thread_p, true, false, &del_mvccid, &btree_del_hdr);
+  ASSERT_EQ (btree_mvcc_delete (thread_p, &btid, &key, &class_oid, &other.oid, SINGLE_ROW_DELETE, NULL, &unique,
+				&btree_del_hdr), NO_ERROR);
+  ASSERT_EQ (current_log_blockid (), block) << "heap deletes and b-tree delete must share one log block";
+  commit_current_tran ();
+
+  PGBUF_WATCHER header_watcher;
+  const bool held = hold_header_and_close_blocks (header_watcher, block);
+  const bool rerun = held && wait_for_vacuum ([this, block] { return interrupted_runs (block) >= 3; }, 120);
+  const bool other_removed_during_hold = rerun && wait_for_vacuum ([&other]
+  {
+    return row_removed (slot_record_type (other.oid));
+  }, 20);
+  const std::string delta_log = server_log ().substr (log_before);
+  const std::size_t tracked_while_held = bridge_vacuum_oos_retry_filter_tracked_count ();
+  release_header (header_watcher);
+
+  const bool oos_reclaimed = wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 60);
+  const bool heap_removed = wait_for_vacuum ([&heap_oid] { return row_removed (slot_record_type (heap_oid)); }, 30);
+  const bool filter_cleared = wait_for_vacuum ([] { return bridge_vacuum_oos_retry_filter_tracked_count () == 0U; }, 30);
+
+  const std::string btree_tag = "vacuum from b-tree: btidp(" + std::to_string (btid.root_pageid) + ", "
+				+ std::to_string (btid.vfid.volid) + "|" + std::to_string (btid.vfid.fileid) + ")";
+  const std::string other_tag = "in file " + std::to_string (other.hfid.vfid.volid) + "|"
+				+ std::to_string (other.hfid.vfid.fileid) + ",";
+  const std::string rerun_tag = "rerun block " + std::to_string (block) + " for 1 deferred heap(s).";
+
+  (void) xbtree_delete_index (thread_p, &btid);
+  commit_current_tran ();
+  drop_unrelated_row (other);
+
+  ASSERT_TRUE (held);
+  ASSERT_TRUE (rerun);
+  EXPECT_TRUE (other_removed_during_hold);
+  EXPECT_GE (tracked_while_held, 1U);
+
+  EXPECT_EQ (count_occurrences (delta_log, btree_tag), 1);
+  EXPECT_EQ (count_occurrences (delta_log, other_tag), 1);
+  EXPECT_GE (count_occurrences (delta_log, rerun_tag), 2);
+  EXPECT_TRUE (oos_reclaimed);
+  EXPECT_TRUE (heap_removed);
+  EXPECT_TRUE (filter_cleared);
+}
+
+// An RVOOS_NOTIFY_VACUUM lookup deferral also narrows later reruns of that block to only the deferred heap, so
+// B-tree vacuum and unrelated heaps run only once (CBRD-28819).
+TEST_F (OosRealVacuumHeaderHeld, DeferredNotificationRerunSkipsUnrelatedHeapAndBtree)
+{
+  unrelated_row other;
+  OID heap_oid = OID_INITIALIZER, old_oos_oid = OID_INITIALIZER;
+  prepare_unrelated_row (other, heap_oid, old_oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+
+  BTID btid = BTID_INITIALIZER;
+  btid.vfid.volid = hfid.vfid.volid;
+  ASSERT_NE (xbtree_add_index (thread_p, &btid, &tp_Integer_domain, &class_oid, 0, 0, 0, 0, 0), nullptr);
+  commit_current_tran ();
+
+  DB_VALUE key;
+  db_make_int (&key, 200);
+  MVCCID ins_mvccid = logtb_get_current_mvccid (thread_p);
+  ASSERT_TRUE (MVCCID_IS_VALID (ins_mvccid));
+  MVCC_REC_HEADER btree_ins_hdr = MVCC_REC_HEADER_INITIALIZER;
+  btree_set_mvcc_header_ids_for_update (thread_p, false, true, &ins_mvccid, &btree_ins_hdr);
+  int unique = 0;
+  ASSERT_EQ (btree_insert (thread_p, &btid, &key, &class_oid, &other.oid, SINGLE_ROW_INSERT, NULL, &unique,
+			   &btree_ins_hdr), NO_ERROR);
+
+  RECDES dummy_rec {};
+  ASSERT_EQ (build_plain_heap_recdes (64, dummy_rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_dummy (&dummy_rec, recdes_free_data_area);
+  OID dummy_oid = OID_INITIALIZER;
+  ASSERT_EQ (heap_insert_mvcc (other.hfid, class_oid, other.scan_cache, dummy_rec, dummy_oid), NO_ERROR);
+  commit_current_tran ();
+
+  ASSERT_TRUE (close_block_with_oos_fillers (current_log_blockid ()));
+  ASSERT_TRUE (wait_for_vacuum ([&dummy_oid] { return insert_id_vacuumed (dummy_oid); }, 60))
+      << "vacuum did not finish the b-tree insert";
+
+  RECDES plain_rec {};
+  ASSERT_EQ (build_plain_heap_recdes (64, plain_rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_plain (&plain_rec, recdes_free_data_area);
+
+  const size_t log_before = server_log ().size ();
+
+  ASSERT_TRUE (fill_log_past (current_log_blockid ()));
+  const VACUUM_LOG_BLOCKID block = current_log_blockid ();
+  ASSERT_EQ (heap_update_mvcc (hfid, class_oid, scan_cache, heap_oid, plain_rec), NO_ERROR);
+  ASSERT_EQ (heap_delete_mvcc (other.hfid, class_oid, other.scan_cache, other.oid), NO_ERROR);
+  MVCCID del_mvccid = logtb_get_current_mvccid (thread_p);
+  ASSERT_TRUE (MVCCID_IS_VALID (del_mvccid));
+  MVCC_REC_HEADER btree_del_hdr = MVCC_REC_HEADER_INITIALIZER;
+  btree_set_mvcc_header_ids_for_update (thread_p, true, false, &del_mvccid, &btree_del_hdr);
+  ASSERT_EQ (btree_mvcc_delete (thread_p, &btid, &key, &class_oid, &other.oid, SINGLE_ROW_DELETE, NULL, &unique,
+				&btree_del_hdr), NO_ERROR);
+  ASSERT_EQ (current_log_blockid (), block) << "update, notification, delete and b-tree delete must share one block";
+  commit_current_tran ();
+
+  PGBUF_WATCHER header_watcher;
+  const bool held = hold_header_and_close_blocks (header_watcher, block);
+  const bool rerun = held && wait_for_vacuum ([this, block] { return interrupted_runs (block) >= 3; }, 120);
+  const bool other_removed_during_hold = rerun && wait_for_vacuum ([&other]
+  {
+    return row_removed (slot_record_type (other.oid));
+  }, 20);
+  const bool old_kept = !oos_unreadable (old_oos_oid);
+  const std::string delta_log = server_log ().substr (log_before);
+  const std::size_t tracked_while_held = bridge_vacuum_oos_retry_filter_tracked_count ();
+  release_header (header_watcher);
+
+  const bool reclaimed = wait_for_vacuum ([this, &old_oos_oid] { return oos_unreadable (old_oos_oid); }, 60);
+  const bool filter_cleared = wait_for_vacuum ([] { return bridge_vacuum_oos_retry_filter_tracked_count () == 0U; }, 30);
+
+  const std::string btree_tag = "vacuum from b-tree: btidp(" + std::to_string (btid.root_pageid) + ", "
+				+ std::to_string (btid.vfid.volid) + "|" + std::to_string (btid.vfid.fileid) + ")";
+  const std::string other_tag = "in file " + std::to_string (other.hfid.vfid.volid) + "|"
+				+ std::to_string (other.hfid.vfid.fileid) + ",";
+  const std::string rerun_tag = "rerun block " + std::to_string (block) + " for 1 deferred heap(s).";
+
+  (void) xbtree_delete_index (thread_p, &btid);
+  commit_current_tran ();
+  drop_unrelated_row (other);
+
+  ASSERT_TRUE (held);
+  ASSERT_TRUE (rerun);
+  EXPECT_TRUE (other_removed_during_hold);
+  EXPECT_TRUE (old_kept);
+  EXPECT_GE (tracked_while_held, 1U);
+
+  EXPECT_EQ (count_occurrences (delta_log, btree_tag), 1);
+  EXPECT_EQ (count_occurrences (delta_log, other_tag), 1);
+  EXPECT_GE (count_occurrences (delta_log, rerun_tag), 2);
+  EXPECT_TRUE (reclaimed);
+  EXPECT_TRUE (filter_cleared);
+}
+
+// When two heaps defer in one block and one header clears first, the filter shrinks in place from 2 heaps to 1, and
+// clears completely once the second heap finishes (CBRD-28819).
+TEST_F (OosRealVacuumHeaderHeld, TwoDeferredHeapsNarrowToRemainingHeapThenFinish)
+{
+  unrelated_row other;
+  OID h1_oid = OID_INITIALIZER, h1_oos_oid = OID_INITIALIZER;
+  prepare_unrelated_row (other, h1_oid, h1_oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+
+  HFID h2_hfid = HFID_INITIALIZER;
+  VFID h2_oos_vfid = VFID_INITIALIZER;
+  HEAP_SCANCACHE h2_scan_cache;
+  ASSERT_EQ (xheap_create (thread_p, &h2_hfid, &class_oid, false), NO_ERROR);
+  ASSERT_TRUE (heap_oos_find_vfid (thread_p, &h2_hfid, &h2_oos_vfid, true));
+  ASSERT_FALSE (VFID_ISNULL (&h2_oos_vfid));
+  commit_current_tran ();
+  start_heap_scan_cache (h2_hfid, class_oid, h2_scan_cache);
+
+  OID h2_oid = OID_INITIALIZER, h2_oos_oid = OID_INITIALIZER;
+  insert_row_on_new_page_for (&h2_hfid, h2_oos_vfid, h2_scan_cache, false, h2_oid, h2_oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+
+  ASSERT_TRUE (close_block_with_oos_fillers (current_log_blockid ()));
+  ASSERT_TRUE (wait_for_vacuum ([&h2_oid] { return insert_id_vacuumed (h2_oid); }, 60))
+      << "vacuum did not finish the second heap insert";
+
+  const size_t log_before = server_log ().size ();
+
+  ASSERT_TRUE (fill_log_past (current_log_blockid ()));
+  const VACUUM_LOG_BLOCKID block = current_log_blockid ();
+  ASSERT_EQ (heap_delete_mvcc (hfid, class_oid, scan_cache, h1_oid), NO_ERROR);
+  ASSERT_EQ (heap_delete_mvcc (h2_hfid, class_oid, h2_scan_cache, h2_oid), NO_ERROR);
+  ASSERT_EQ (heap_delete_mvcc (other.hfid, class_oid, other.scan_cache, other.oid), NO_ERROR);
+  ASSERT_EQ (current_log_blockid (), block) << "all three deletes must share one log block";
+  commit_current_tran ();
+
+  VPID v1 = { hfid.hpgid, hfid.vfid.volid };
+  VPID v2 = { h2_hfid.hpgid, h2_hfid.vfid.volid };
+  PGBUF_WATCHER w1, w2;
+  PGBUF_INIT_WATCHER (&w1, PGBUF_ORDERED_HEAP_HDR, &hfid);
+  PGBUF_INIT_WATCHER (&w2, PGBUF_ORDERED_HEAP_HDR, &h2_hfid);
+  const bool h1_first = (v1.volid < v2.volid) || (v1.volid == v2.volid && v1.pageid <= v2.pageid);
+  if (h1_first)
+    {
+      ASSERT_EQ (pgbuf_ordered_fix (thread_p, &v1, OLD_PAGE, PGBUF_LATCH_WRITE, &w1), NO_ERROR);
+      ASSERT_EQ (pgbuf_ordered_fix (thread_p, &v2, OLD_PAGE, PGBUF_LATCH_WRITE, &w2), NO_ERROR);
+    }
+  else
+    {
+      ASSERT_EQ (pgbuf_ordered_fix (thread_p, &v2, OLD_PAGE, PGBUF_LATCH_WRITE, &w2), NO_ERROR);
+      ASSERT_EQ (pgbuf_ordered_fix (thread_p, &v1, OLD_PAGE, PGBUF_LATCH_WRITE, &w1), NO_ERROR);
+    }
+  ASSERT_TRUE (fill_log_past (block + 1));
+  flush_log ();
+
+  const std::string rerun_two_tag = "rerun block " + std::to_string (block) + " for 2 deferred heap(s).";
+  const bool ran_two = wait_for_vacuum ([this, block, log_before, &rerun_two_tag]
+  {
+    return interrupted_runs (block) >= 2
+    && count_occurrences (server_log ().substr (log_before), rerun_two_tag) >= 1;
+  }, 120);
+
+  /* Release only the first heap header while keeping h2 held. */
+  er_clear ();
+  pgbuf_ordered_unfix (thread_p, &w1);
+  const bool h1_reclaimed = ran_two && wait_for_vacuum ([this, &h1_oos_oid]
+  {
+    return oos_unreadable (h1_oos_oid);
+  }, 60);
+  const std::string rerun_one_tag = "rerun block " + std::to_string (block) + " for 1 deferred heap(s).";
+  const bool ran_one = h1_reclaimed && wait_for_vacuum ([this, log_before, &rerun_one_tag]
+  {
+    return count_occurrences (server_log ().substr (log_before), rerun_one_tag) >= 1;
+  }, 60);
+  const bool h2_kept = !oos_unreadable (h2_oos_oid);
+  const std::string delta_log = server_log ().substr (log_before);
+
+  /* Release the second heap header and let the block finish cleanly. */
+  release_header (w2);
+  const bool h2_reclaimed = wait_for_vacuum ([this, &h2_oos_oid] { return oos_unreadable (h2_oos_oid); }, 60);
+  const bool filter_cleared = wait_for_vacuum ([] { return bridge_vacuum_oos_retry_filter_tracked_count () == 0U; }, 30);
+
+  (void) heap_scancache_end (thread_p, &h2_scan_cache);
+  (void) xheap_destroy (thread_p, &h2_hfid, &class_oid);
+  commit_current_tran ();
+  drop_unrelated_row (other);
+
+  ASSERT_TRUE (ran_two);
+  EXPECT_TRUE (h1_reclaimed);
+  EXPECT_TRUE (ran_one);
+  EXPECT_TRUE (h2_kept);
+  const std::string other_tag = "in file " + std::to_string (other.hfid.vfid.volid) + "|"
+				+ std::to_string (other.hfid.vfid.fileid) + ",";
+  EXPECT_EQ (count_occurrences (delta_log, other_tag), 1);
+  EXPECT_TRUE (h2_reclaimed);
+  EXPECT_TRUE (filter_cleared);
+}
+
+// Dropping the only deferred heap before a narrowed rerun lets the block finish via dropped-file skip and removes
+// its entry from the retry filter (CBRD-28819).
+TEST_F (OosRealVacuumHeaderHeld, DroppedDeferredHeapCompletesBlockAndClearsFilter)
+{
+  HFID tmp_hfid = HFID_INITIALIZER;
+  VFID tmp_oos_vfid = VFID_INITIALIZER;
+  HEAP_SCANCACHE tmp_scan_cache;
+  ASSERT_EQ (xheap_create (thread_p, &tmp_hfid, &class_oid, false), NO_ERROR);
+  ASSERT_TRUE (heap_oos_find_vfid (thread_p, &tmp_hfid, &tmp_oos_vfid, true));
+  ASSERT_FALSE (VFID_ISNULL (&tmp_oos_vfid));
+  commit_current_tran ();
+  start_heap_scan_cache (tmp_hfid, class_oid, tmp_scan_cache);
+
+  OID tmp_oid = OID_INITIALIZER, tmp_oos_oid = OID_INITIALIZER;
+  insert_row_on_new_page_for (&tmp_hfid, tmp_oos_vfid, tmp_scan_cache, false, tmp_oid, tmp_oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+
+  ASSERT_TRUE (close_block_with_oos_fillers (current_log_blockid ()));
+  ASSERT_TRUE (wait_for_vacuum ([&tmp_oid] { return insert_id_vacuumed (tmp_oid); }, 60))
+      << "vacuum did not finish the temporary heap insert";
+
+  ASSERT_TRUE (fill_log_past (current_log_blockid ()));
+  const VACUUM_LOG_BLOCKID block = current_log_blockid ();
+  ASSERT_EQ (heap_delete_mvcc (tmp_hfid, class_oid, tmp_scan_cache, tmp_oid), NO_ERROR);
+  commit_current_tran ();
+
+  VPID tmp_header_vpid = { tmp_hfid.hpgid, tmp_hfid.vfid.volid };
+  PGBUF_WATCHER header_watcher;
+  PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &tmp_hfid);
+  ASSERT_EQ (pgbuf_ordered_fix (thread_p, &tmp_header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher), NO_ERROR);
+  ASSERT_TRUE (fill_log_past (block + 1));
+  flush_log ();
+
+  const bool rerun = wait_for_vacuum ([this, block] { return interrupted_runs (block) >= 2; }, 120);
+  const std::size_t tracked_while_held = bridge_vacuum_oos_retry_filter_tracked_count ();
+
+  er_clear ();
+  pgbuf_ordered_unfix (thread_p, &header_watcher);
+  (void) heap_scancache_end (thread_p, &tmp_scan_cache);
+  ASSERT_EQ (xheap_destroy (thread_p, &tmp_hfid, &class_oid), NO_ERROR);
+  commit_current_tran ();
+
+  const bool filter_cleared = wait_for_vacuum ([] { return bridge_vacuum_oos_retry_filter_tracked_count () == 0U; }, 30);
+
+  ASSERT_TRUE (rerun);
+  EXPECT_GE (tracked_while_held, 1U);
+  EXPECT_TRUE (filter_cleared);
 }
 
 // ============================================================================

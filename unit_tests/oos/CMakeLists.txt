@@ -57,6 +57,7 @@ set(SA_MODE_TESTS
   test_oos_boundaries
   test_oos_workspace
   test_oos_spacedb
+  test_oos_vacuum_retry_filter
 )
 
 foreach(test_name ${SA_MODE_TESTS})
@@ -385,7 +386,10 @@ set_tests_properties(test_oos_reference_errors PROPERTIES TIMEOUT 30)
 add_test(NAME test_byte_span_writer COMMAND test_byte_span_writer)
 # pure-logic guard over the TDE user-data gate of the heap and OOS reclaim rcvindexes (CBRD-26668); no DB fixture.
 add_test(NAME test_oos_tde_gate COMMAND test_oos_tde_gate)
+# pure-logic test for the per-block deferred-heap vacuum retry filter (CBRD-28819); no DB fixture.
+add_test(NAME test_oos_vacuum_retry_filter COMMAND test_oos_vacuum_retry_filter)
 set_tests_properties(test_oos_record_flags test_oos_read_time_bound test_byte_span_writer test_oos_tde_gate
+  test_oos_vacuum_retry_filter
   PROPERTIES TIMEOUT 30)
 
 set_tests_properties(
@@ -485,6 +489,23 @@ set_tests_properties(
   test_oos_real_vacuum_latch_timeout_shutdown test_oos_real_vacuum_latch_timeout_reclaim_hold
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
     ENVIRONMENT "${OOS_HEADER_HELD_ENV}"
+)
+
+# Narrowed OOS-deferred block reruns skip completed B-tree vacuum and unrelated heaps (CBRD-28819); enable
+# VACUUM_ER_LOG_{ERROR,BTREE,HEAP,WORKER,JOBS} (4249) to observe per-run work directly in the server log.
+string(CONCAT oos_real_vacuum_narrow_retry_filter
+  "OosRealVacuumHeaderHeld.DeferredHeapRerunSkipsUnrelatedHeapAndBtree:"
+  "OosRealVacuumHeaderHeld.DeferredNotificationRerunSkipsUnrelatedHeapAndBtree:"
+  "OosRealVacuumHeaderHeld.TwoDeferredHeapsNarrowToRemainingHeapThenFinish:"
+  "OosRealVacuumHeaderHeld.DroppedDeferredHeapCompletesBlockAndClearsFilter"
+)
+add_test(NAME test_oos_real_vacuum_narrow_retry
+  COMMAND test_oos_real_vacuum_server "--gtest_filter=${oos_real_vacuum_narrow_retry_filter}"
+)
+set_tests_properties(
+  test_oos_real_vacuum_narrow_retry
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "${OOS_HEADER_HELD_ENV};CUBRID_ER_LOG_VACUUM=4249"
 )
 
 # A timed-out wait in vacuum's reclaim of a committed UPDATE's dropped chain leaves the log block for a later run
