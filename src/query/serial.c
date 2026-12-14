@@ -187,8 +187,8 @@ static LF_ENTRY_DESCRIPTOR serial_Cache_entry_descriptor = {
 BTID serial_Cached_btid = BTID_INITIALIZER;
 #endif /* SERVER_MODE */
 
-/* _db_serial attribute layout; loaded from the catalog once at boot (serial_initialize_cache_pool)
- * and read-only afterwards, so value-generation paths read it without any lock. */
+/* _db_serial attribute layout; loaded from the catalog once at boot, or by upgradedb after its scripts
+ * (serial_initialize_cache_pool), and read-only afterwards, so value-generation paths read it without any lock. */
 ATTR_ID serial_Attrs_id[SERIAL_ATTR_MAX_INDEX];
 int serial_Num_attrs = -1;
 
@@ -239,6 +239,7 @@ static bool serial_value_to_bigint (DB_VALUE * val, DB_BIGINT * out);
 static int serial_cache_claim_entry (THREAD_ENTRY * thread_p, const OID * oidp, SERIAL_CACHE_ENTRY ** claimed);
 static bool serial_entry_lock (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * entry);
 static void serial_cache_release_entry (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * entry, bool drop);
+static void serial_decache_internal (THREAD_ENTRY * thread_p, const OID * oidp, bool write_back);
 static void serial_clear_value (SERIAL_CACHE_ENTRY * entry);
 static int serial_load_attribute_info_of_db_serial (THREAD_ENTRY * thread_p);
 // *INDENT-OFF*
@@ -1675,6 +1676,7 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
   LOCK lock_mode = NULL_LOCK;
   bool own_sysop;
   bool flush_mark;
+  bool flush_mark_started = false;
 
   assert_release (serial_class_oidp != NULL && !OID_ISNULL (serial_class_oidp));
 
@@ -1698,6 +1700,9 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
   flush_mark = own_sysop && !LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true;
   if (flush_mark)
     {
+      LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+      /* Leave an existing flush mark to its owner. */
+      flush_mark_started = tdes != NULL && tdes->fl_mark_repl_recidx == -1;
       repl_start_flush_mark (thread_p);
     }
 
@@ -1716,7 +1721,13 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
   addr.offset = serial_oidp->slotid;
   addr.pgptr = pgptr;
 
-  assert (spage_is_updatable (thread_p, addr.pgptr, serial_oidp->slotid, (int) new_recdesc.get_size ()));
+  /* Check the space before logging, as heap_update_home () does. Nothing undoes a redo-only record, so one that is
+   * logged for a row the page cannot hold stops restart recovery, which fails to apply it as spage_update fails here. */
+  if (!spage_is_updatable (thread_p, addr.pgptr, serial_oidp->slotid, (int) new_recdesc.get_size ()))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_UPDATE_SERIAL, 0);
+      goto exit_on_error;
+    }
 
   log_append_redo_recdes (thread_p, RVHF_UPDATE, &addr, &new_recdesc.get_recdes ());
 
@@ -1728,20 +1739,33 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
       goto exit_on_error;
     }
 
+#if defined (SERVER_MODE)
   /* make replication log for the special type of update for serial */
   if (!LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true)
     {
+      const OR_INDEX *serial_index = NULL;
+      for (int i = 0; i < attr_info->last_classrepr->n_indexes; i++)
+	{
+	  const OR_INDEX *index = &attr_info->last_classrepr->indexes[i];
+	  if (BTID_IS_EQUAL (&index->btid, &serial_Cached_btid))
+	    {
+	      serial_index = index;
+	      break;
+	    }
+	}
+
       if (prior_val == NULL)
 	{
-	  repl_log_insert_serial_issue (thread_p, serial_class_oidp, serial_oidp, key_val);
+	  repl_log_insert_serial_issue (thread_p, serial_class_oidp, serial_oidp, key_val, serial_index);
 	}
       else
 	{
-	  repl_log_insert_serial_write_back (thread_p, serial_oidp, key_val, prior_val);
+	  repl_log_insert_serial_write_back (thread_p, serial_oidp, key_val, serial_index, prior_val);
 	}
     }
+#endif /* SERVER_MODE */
 
-  if (flush_mark)
+  if (flush_mark_started)
     {
       repl_end_flush_mark (thread_p, false);
     }
@@ -1755,7 +1779,7 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
 
 exit_on_error:
 
-  if (flush_mark)
+  if (flush_mark_started)
     {
       repl_end_flush_mark (thread_p, true);
     }
@@ -1935,8 +1959,9 @@ serial_get_nth_value_internal (DB_VALUE * inc_val, DB_VALUE * cur_val, DB_VALUE 
 /*
  * serial_initialize_cache_pool () -
  *   return: NO_ERROR, or ER_status
- *   load_attr_info(in): load the _db_serial attribute layout now. Pass false only when restarting
- *                       from a backup, which has no client workspace.
+ *   load_attr_info(in): load the _db_serial attribute layout now. Pass false when restarting from a backup,
+ *                       which has no client workspace, and at the boot of upgradedb, which calls it again
+ *                       after its scripts.
  */
 int
 serial_initialize_cache_pool (THREAD_ENTRY * thread_p, bool load_attr_info)
@@ -3111,8 +3136,8 @@ serial_load_attribute_info_of_db_serial (THREAD_ENTRY * thread_p)
 	}
       if (serial_Attrs_id[i] == NULL_ATTRID)
 	{
-	  assert (false);
-	  error = ER_FAILED;
+	  error = ER_SM_ATTRIBUTE_NOT_FOUND;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, serial_attr_names[i]);
 	  goto exit_on_error;
 	}
     }
@@ -3416,6 +3441,16 @@ serial_cache_entry_key_hash (void *key, int htsize)
 void
 xserial_decache (THREAD_ENTRY * thread_p, OID * oidp)
 {
+  serial_decache_internal (thread_p, oidp, true);
+}
+
+/*
+ * serial_decache_internal () - remove the plans that use the serial and drop its cache entry
+ *   write_back(in): hand the unissued tail of the entry's block back to the row first
+ */
+static void
+serial_decache_internal (THREAD_ENTRY * thread_p, const OID * oidp, bool write_back)
+{
   xcache_remove_by_oid (thread_p, oidp);
 
   if (serial_Cache_initialized)
@@ -3430,15 +3465,100 @@ xserial_decache (THREAD_ENTRY * thread_p, OID * oidp)
 	  assert (entry->state.load (std::memory_order_relaxed) != SERIAL_ENTRY_INIT);
 	  if (drop)
 	    {
-	      /* Hand the unissued tail back before losing the entry, so the next block resumes at the
-	       * last value actually issued instead of past the block end. Finders wait on the mutex meanwhile,
-	       * so none reloads the block from disk before the write. */
 	      serial_fast_close (entry);
-	      serial_flush_entry_best_effort (thread_p, entry);
+	      if (write_back)
+		{
+		  /* Hand the unissued tail back before losing the entry, so the next block resumes at the
+		   * last value actually issued instead of past the block end. Finders wait on the mutex meanwhile,
+		   * so none reloads the block from disk before the write. */
+		  serial_flush_entry_best_effort (thread_p, entry);
+		}
 	    }
 	  serial_cache_release_entry (thread_p, entry, drop);
 	}
     }
+}
+
+/*
+ * serial_note_row_write () - remember a _db_serial row the transaction inserted or updated, for
+ *                            serial_decache_rolled_back ()
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY when the list cannot grow
+ *   class_oidp(in): class of the row written; any other class than _db_serial is ignored
+ */
+int
+serial_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OID * oidp)
+{
+  LOG_TDES *tdes;
+
+  if (!oid_is_serial (class_oidp))
+    {
+      return NO_ERROR;
+    }
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (tdes == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  for (size_t i = 0; i < tdes->m_written_serials.size (); i++)
+    {
+      if (OID_EQ (&tdes->m_written_serials[i].oid, oidp))
+	{
+	  tdes->m_written_serials[i].last_lsa = tdes->tail_lsa;
+	  return NO_ERROR;
+	}
+    }
+  /* *INDENT-OFF* */
+  try
+    {
+      tdes->m_written_serials.push_back ({ *oidp, tdes->tail_lsa, tdes->tail_lsa });
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_WRITTEN_SERIAL));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
+  return NO_ERROR;
+}
+
+/*
+ * serial_decache_rolled_back () - drop the cache entries and plans of the _db_serial rows a rollback put back
+ *   tdes(in)      : the transaction rolling back
+ *   savept_lsa(in): the savepoint or system operation rolled back to, or NULL for the whole transaction
+ *
+ * Entries and plans made after a write hold what it let them read: the definition, the block, and the OID an undone
+ * insert leaves to the next serial. Unlike xserial_decache (), the rest of the block is lost: the row is what the
+ * undo left. Call it before the locks are released: until then no insert takes the OID of a removed row.
+ *
+ * After a rollback to a savepoint or of a system operation, a row whose writes are all undone leaves the list: it is
+ * back where the transaction found it, so what is cached from it later stays right. A row with a write left takes the
+ * rollback point as its last write, so a later rollback to that point does not drop what was cached since.
+ */
+void
+serial_decache_rolled_back (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * savept_lsa)
+{
+  size_t kept = 0;
+
+  for (size_t i = 0; i < tdes->m_written_serials.size (); i++)
+    {
+      LOG_WRITTEN_SERIAL written = tdes->m_written_serials[i];
+
+      if (savept_lsa == NULL || LSA_GT (&written.last_lsa, savept_lsa))
+	{
+	  serial_decache_internal (thread_p, &written.oid, false);
+	  if (savept_lsa != NULL)
+	    {
+	      if (LSA_GT (&written.first_lsa, savept_lsa))
+		{
+		  continue;
+		}
+	      written.last_lsa = *savept_lsa;
+	    }
+	}
+      tdes->m_written_serials[kept++] = written;
+    }
+  tdes->m_written_serials.resize (kept);
 }
 
 #if defined (SERVER_MODE)

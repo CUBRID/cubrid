@@ -128,7 +128,6 @@ namespace cubload
       std::vector<db_value> m_db_values;
       std::vector<heap_pending_record> m_recdes_collected;
       std::size_t m_retained_bytes;
-      int m_pruning_type;
 
       bool m_scancache_started;
       heap_scancache m_scancache;

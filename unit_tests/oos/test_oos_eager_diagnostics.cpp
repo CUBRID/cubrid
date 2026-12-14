@@ -28,7 +28,8 @@
  * count, the outcome it names and its arrival in the server error log) and the survival of whatever
  * occupies a stale reference's location. Vacuum's own callers stay quiet; see test_oos_vacuum_server.
  * That eager reclamation of an unskipped reference actually frees OOS space is covered at the SQL level
- * by test_oos_sql_eager_cleanup; this binary is about what a SKIPPED reclamation reports.
+ * by test_oos_sql_eager_cleanup; this binary is about what a SKIPPED reclamation reports. The intent names
+ * the heap file and the commit finds the OOS file, so the DML never waits for the heap header (CBRD-28012).
  */
 
 #include "gtest/gtest.h"
@@ -906,17 +907,19 @@ TEST_F (OosEagerDiagnostics, MatchingNonHeadReferenceIsLeftAndReportedByTheCommi
   EXPECT_STREQ (out.c_str (), payload.c_str ());
 }
 
-TEST_F (OosEagerDiagnostics, InterruptedCleanupIsAnErrorNotASkip)
+TEST_F (OosEagerDiagnostics, EagerIntentFixesNoPageAndTheCommitFindsTheOosFile)
 {
-  const std::string payload = "operational failures stay errors";
+  const std::string payload = "the commit looks up the OOS file";
   oos_chain_ref ref;
   insert_chain (payload, ref);
+  commit ();
   RECDES rec{};
   ASSERT_EQ (build_record_with_stubs ({ref}, { (INT64) payload.size () + 1}, rec), NO_ERROR);
   test_oos_utils::auto_freed_recdes_ptr defer (&rec, recdes_free_data_area);
 
-  /* Through the eager entry point directly: an interrupted transaction fails its next page fix with
-   * ER_INTERRUPTED, which the fix consumes; a DELETE would have spent it on the heap page instead. */
+  /* Through the eager entry point directly. Its callers hold heap data pages, so it must not wait for the heap
+   * header that heap_alloc_new_pages holds before it fixes a heap page (CBRD-28012). An interrupted transaction
+   * fails its next page fix with ER_INTERRUPTED, so a clean return proves the entry point fixed no page. */
   HEAP_OPERATION_CONTEXT context;
   std::memset (&context, 0, sizeof (context));
   context.hfid = hfid;
@@ -928,16 +931,52 @@ TEST_F (OosEagerDiagnostics, InterruptedCleanupIsAnErrorNotASkip)
   heap_oos_test_reset_skipped_cleanup_diagnostics ();
   (void) logtb_set_tran_index_interrupt (thread_p, tran_index, true);
   er_clear ();
-  EXPECT_EQ (heap_oos_delete_unreferenced (thread_p, &context, &rec, NULL, "unit test interrupt"), ER_INTERRUPTED);
-  EXPECT_EQ (er_errid (), ER_INTERRUPTED) << "an operational failure must not be converted to a clean skip";
+  const int error = heap_oos_delete_unreferenced (thread_p, &context, &rec, NULL, "unit test no page fix");
+  const int errid = er_errid ();
   (void) logtb_set_tran_index_interrupt (thread_p, tran_index, false);
+  EXPECT_EQ (error, NO_ERROR) << "the eager entry point fixed a page; its callers hold heap pages";
+  EXPECT_EQ (errid, NO_ERROR);
   er_clear ();
-  EXPECT_EQ (heap_oos_test_skipped_cleanup_notifications (), 0);
+  EXPECT_TRUE (chunk_present (ref.head_oid)) << "the reclaim waits for the commit";
 
+  /* The intent names the heap file only; the commit, which holds no heap page, finds the OOS file and reclaims. */
+  commit ();
+  EXPECT_FALSE (chunk_present (ref.head_oid)) << "the commit must reclaim the chain of an intent naming the heap file";
+  EXPECT_EQ (heap_oos_test_skipped_cleanup_notifications (), 0);
+}
+
+TEST_F (OosEagerDiagnostics, IntentNamingAHeapWithoutAnOosFileIsReportedAndLeft)
+{
+  const std::string payload = "a heap without an OOS file cannot name this chain";
+  oos_chain_ref ref;
+  insert_chain (payload, ref);
+  commit ();
+
+  HFID bare_hfid;
+  HFID_SET_NULL (&bare_hfid);
+  ASSERT_EQ (xheap_create (thread_p, &bare_hfid, &class_oid, false), NO_ERROR);
+  commit ();
+
+  const long log_offset = error_log_size ();
+  g_fail_stops = 0;
+  g_fail_stop_error = NO_ERROR;
+  oos_test_set_reclaim_fail_stop_hook (record_fail_stop);
+  er_clear ();
+  /* A rerun finds the same heap header, so stopping the server would stop restart recovery too: the committed
+   * reclaim reports the intent and leaves the chain. */
+  const std::vector<oos_chain_ref> refs = {ref};
+  const int error = oos_log_heap_reclaim_intent (thread_p, bare_hfid, oid_Null_oid, OOS_RECLAIM_DIAGNOSE_SKIPS,
+		    "unit test", refs);
+  EXPECT_EQ (error, NO_ERROR);
+  commit ();
+  oos_test_set_reclaim_fail_stop_hook (NULL);
+  EXPECT_EQ (g_fail_stops, 0) << "a heap without an OOS file must not stop the server";
+  EXPECT_TRUE (error_log_contains_since (log_offset, "which has no OOS file"));
+  EXPECT_TRUE (error_log_contains_since (log_offset, "skipped a malformed chain or intent"));
+  er_clear ();
   EXPECT_TRUE (chunk_present (ref.head_oid));
-  std::string out;
-  ASSERT_EQ (read_chain (ref, payload.size () + 1, out), NO_ERROR);
-  EXPECT_STREQ (out.c_str (), payload.c_str ());
+
+  (void) xheap_destroy (thread_p, &bare_hfid, &class_oid);
   commit ();
 }
 

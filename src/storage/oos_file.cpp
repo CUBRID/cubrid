@@ -21,6 +21,7 @@
 #endif
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -33,8 +34,10 @@
 #include "error_manager.h"
 #include "file_manager.h"
 #include "log_manager.h"
+#include "mem_block.hpp"
 #include "memory_alloc.h"
 #include "memory_hash.h"
+#include "oos_small_vector.hpp"
 #include "page_buffer.h"
 #include "porting_inline.hpp"
 #include "scope_exit.hpp"
@@ -63,14 +66,14 @@ oos_vpid_init_new (THREAD_ENTRY *thread_p, PAGE_PTR page, void *args);
 
 static int
 oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src,
-			const OOS_RECORD_HEADER &header, OID &oid, LOG_LSA &identity_stamp_out);
+			const OOS_RECORD_HEADER &header, OID &oid, LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out);
 static int
 oos_insert_record_in_fixed_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, PAGE_PTR page_ptr,
 				 const VPID &vpid, oos_buffer src, const OOS_RECORD_HEADER &header, OID &oid,
-				 LOG_LSA &identity_stamp_out);
+				 LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out);
 static int
 oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src,
-			 OID &oid, LOG_LSA &identity_stamp_out);
+			 OID &oid, LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out);
 static int
 oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 			      cubbase::span<oos_insert_request> requests,
@@ -78,17 +81,18 @@ oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 static int
 oos_fix_page_if_oos (THREAD_ENTRY *thread_p, const OID &oid, PGBUF_LATCH_MODE latch_mode, PAGE_PTR &page_out);
 static int
-oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const OID &oid,
-			cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out,
-			const oos_chain_ref *head_ref);
+oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const oos_chain_ref &expected,
+			int expected_index, int expected_length, cubbase::byte_span_writer &writer,
+			OOS_RECORD_HEADER &header_out);
 static int
-oos_read_within_page (THREAD_ENTRY *thread_p, const OID &oid,
-		      cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out);
+oos_read_within_page (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, int expected_index,
+		      int expected_length, cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out);
 static int
-oos_read_across_pages (THREAD_ENTRY *thread_p, const OID &next_oid,
+oos_read_across_pages (THREAD_ENTRY *thread_p, const oos_chain_ref &next_ref,
 		       int total_data_length, cubbase::byte_span_writer &writer);
 static int
-oos_check_head_header (const OOS_RECORD_HEADER &header, int expected_length, const oos_chain_ref &ref);
+oos_check_chunk_header (const OOS_RECORD_HEADER &header, const oos_chain_ref &expected, int expected_index,
+			int expected_length);
 static void
 oos_log_insert_physical (THREAD_ENTRY *thread_p, PAGE_PTR page_p, VFID *vfid_p, OID *oid_p, RECDES *recdes_p);
 static void
@@ -104,7 +108,7 @@ static bool
 oos_needs_repl_tracking (THREAD_ENTRY *thread_p);
 
 static void
-oos_publish_oos_oid (THREAD_ENTRY *thread_p, const OID &oid, const LOG_LSA &identity_stamp);
+oos_publish_oos_oid (THREAD_ENTRY *thread_p, const OID &oid, const LOG_LSA &identity_stamp, const LOG_LSA &log_lsa);
 
 static void
 oos_cleanup_insert_publication_state_on_error (THREAD_ENTRY *thread_p) noexcept;
@@ -137,6 +141,8 @@ static constexpr int OOS_ALIGNMENT = MAX_ALIGNMENT;
 #define OOS_DROP_FREE_SPACE ((int)(DB_PAGESIZE * 0.3))
 #define OOS_BESTSPACE_SYNC_THRESHOLD (0.1f)
 #define BEST_PAGE_SEARCH_MAX_COUNT 100
+/* Busy hash candidates one lookup remembers and passes over; a lookup that meets more stops using the hash. */
+#define OOS_BESTSPACE_MAX_BUSY_SKIPS 16
 
 // ****************************************************************************
 // OOS Bestspace — cache data structures
@@ -183,7 +189,8 @@ static thread_local std::vector<VPID> *oos_Emptied_page_sink = NULL;
   OP (read_many_grouped_head_pages) \
   OP (read_values_per_fixed_page) \
   OP (reclaim_growth_examined_pages) \
-  OP (reclaim_growth_laps)
+  OP (reclaim_growth_laps) \
+  OP (bestspace_busy_candidates)
 
 struct oos_debug_atomic_counters
 {
@@ -198,12 +205,17 @@ static std::atomic<bool> oos_Test_throw_bad_alloc_on_next_oid_publication { fals
 static std::atomic<int> oos_Test_reclaim_waiters { 0 };
 static std::atomic<bool> oos_Test_fail_next_reclaim_write_fix_armed { false };
 static std::atomic<bool> oos_Test_fail_next_reclaim_read_fix_armed { false };
-/* Chunk deletes the reclaimer still performs before it fails with ER_GENERIC_ERROR; -1 when disarmed. */
+/* A page every bestspace lookup sees as latched by another thread, until disarmed. */
+static std::atomic<bool> oos_Test_bestspace_busy_armed { false };
+static VPID oos_Test_bestspace_busy_vpid = VPID_INITIALIZER;
+/* Chunk deletes the reclaimer still performs before it fails with oos_Test_fail_reclaim_error; -1 when disarmed. */
 static std::atomic<int> oos_Test_fail_reclaim_after_chunk_deletes { -1 };
+static std::atomic<int> oos_Test_fail_reclaim_error { ER_GENERIC_ERROR };
 /* Files the synthetic-owner oos_create_file overload created and oos_remove_file has not removed. */
 static std::vector<VFID> oos_Test_created_files;
 static std::mutex oos_Test_created_files_mutex;
 static void (*oos_Test_reclaim_fail_stop_hook) (int error) = NULL;
+static std::atomic<void (*) (THREAD_ENTRY *thread_p)> oos_Test_reclaim_postpone_hook { NULL };
 /* UPDATE drop postpones that still append their notification before the process stops; 0 when disarmed. */
 static std::atomic<int> oos_Test_exit_after_update_drop_notifications { 0 };
 static int oos_Test_exit_after_update_drop_notifications_code = 0;
@@ -588,6 +600,52 @@ oos_stats_evict_stale_hint (THREAD_ENTRY *thread_p, VPID *candidate_vpid, bool f
     }
 }
 
+/* Withdraws every hint to vpid: the hash entry and each header best[] entry. A delete and a sync scan
+ * publish a page to both, so a page found through one of them is still named by the other. The caller
+ * holds the header page WRITE latch that guards best[].
+ *
+ * The inserter republishes the page to the hash only, on every exit path (oos_claimed_page_publisher). Two
+ * costs are accepted:
+ * - When the hash is full, another publisher can take the freed slot before the republish, which then
+ *   fails. The file then places values on new pages until hash entries are freed, which a file without an
+ *   entry already does when the hash is full; the saturation policy of the hash owns that problem.
+ * - The page leaves the header best[]. The hash does not survive a restart, so after one a page whose
+ *   best[] entry an insert consumed is found again only when a delete publishes it; at most
+ *   OOS_NUM_BEST_SPACESTATS pages per file. Republishing to best[] would add conditional fixes of the
+ *   header page, which every insert of the file latches. */
+static void
+oos_stats_withdraw_hints (THREAD_ENTRY *thread_p, VPID *vpid, OOS_BESTSPACE *bestspace)
+{
+  if (oos_Bestspace != NULL)
+    {
+      (void) oos_stats_del_bestspace_by_vpid (thread_p, vpid);
+    }
+  if (bestspace != NULL)
+    {
+      for (int i = 0; i < OOS_NUM_BEST_SPACESTATS; i++)
+	{
+	  if (VPID_EQ (&bestspace[i].vpid, vpid))
+	    {
+	      VPID_SET_NULL (&bestspace[i].vpid);
+	      bestspace[i].freespace = 0;
+	    }
+	}
+    }
+}
+
+static bool
+oos_vpid_in_list (const VPID *vpids, int count, const VPID &vpid)
+{
+  for (int i = 0; i < count; i++)
+    {
+      if (VPID_EQ (&vpids[i], &vpid))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
 static OOS_FINDSPACE
 oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 				  OOS_BESTSPACE *bestspace, int *idx_badspace,
@@ -599,6 +657,12 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
   int best_array_index = -1;
   int notfound_cnt = 0;
   VPID hdr_vpid;
+  /* Hash candidates this lookup found latched by another thread. Their hints stay in the hash, because the
+   * holder is not necessarily an inserter that publishes the page again, but this lookup passes over them:
+   * re-picking the first hint of the file after every failed conditional fix made each concurrent inserter
+   * retry one busy page up to BEST_PAGE_SEARCH_MAX_COUNT times (CBRD-28378). */
+  VPID busy_vpids[OOS_BESTSPACE_MAX_BUSY_SKIPS];
+  int num_busy = 0;
 
   *out_pgptr = NULL;
   VPID_SET_NULL (out_vpid);
@@ -615,14 +679,18 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
       VPID_SET_NULL (&candidate_vpid);
 
       /* Phase A: Search global hash table */
-      if (oos_Bestspace != NULL)
+      if (oos_Bestspace != NULL && num_busy < OOS_BESTSPACE_MAX_BUSY_SKIPS)
 	{
 	  (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
 
+	  /* Walks the file's hints in hash order. A removed entry restores the cursor to the entry before it,
+	   * so the next mht_get2 call returns the entry after the removed one. */
+	  void *cursor = NULL;
 	  while (notfound_cnt < BEST_PAGE_SEARCH_MAX_COUNT)
 	    {
+	      void *prev_cursor = cursor;
 	      OOS_STATS_ENTRY *ent;
-	      ent = (OOS_STATS_ENTRY *) mht_get2 (oos_Bestspace->vfid_ht, vfid, NULL);
+	      ent = (OOS_STATS_ENTRY *) mht_get2 (oos_Bestspace->vfid_ht, vfid, &cursor);
 	      if (ent == NULL)
 		{
 		  break;
@@ -637,8 +705,15 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 		      (void) mht_rem (oos_Bestspace->vpid_ht, &ent->best.vpid, NULL, NULL);
 		      (void) oos_stats_entry_free (thread_p, ent, NULL);
 		      oos_Bestspace->num_stats_entries--;
+		      cursor = prev_cursor;
 		      continue;
 		    }
+
+		  if (oos_vpid_in_list (busy_vpids, num_busy, ent->best.vpid))
+		    {
+		      continue;
+		    }
+
 		  candidate_vpid = ent->best.vpid;
 		  found_in_hash = true;
 		  break;
@@ -649,6 +724,7 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 	      (void) mht_rem (oos_Bestspace->vpid_ht, &ent->best.vpid, NULL, NULL);
 	      (void) oos_stats_entry_free (thread_p, ent, NULL);
 	      oos_Bestspace->num_stats_entries--;
+	      cursor = prev_cursor;
 	      notfound_cnt++;
 	    }
 
@@ -669,6 +745,11 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 		    {
 		      continue;
 		    }
+		  /* A page the hash already offered busy is named here too when a delete published it to both. */
+		  if (oos_vpid_in_list (busy_vpids, num_busy, bestspace[best_array_index].vpid))
+		    {
+		      continue;
+		    }
 		  candidate_vpid = bestspace[best_array_index].vpid;
 		  break;
 		}
@@ -682,8 +763,20 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 
       /* Phase C: Try to fix the candidate page with conditional latch. Hints can outlive the
        * page (reclaim deallocates), hence OLD_PAGE_MAYBE_DEALLOCATED. */
-      *out_pgptr = pgbuf_fix (thread_p, &candidate_vpid, OLD_PAGE_MAYBE_DEALLOCATED,
-			      PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+      if (oos_Test_bestspace_busy_armed.load (std::memory_order_acquire)
+	  && VPID_EQ (&candidate_vpid, &oos_Test_bestspace_busy_vpid))
+	{
+	  /* A page latched by another thread: no fix, no error. */
+	  er_clear ();
+	  *out_pgptr = NULL;
+	}
+      else
+#endif
+	{
+	  *out_pgptr = pgbuf_fix (thread_p, &candidate_vpid, OLD_PAGE_MAYBE_DEALLOCATED,
+				  PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
+	}
       if (*out_pgptr == NULL)
 	{
 	  int err = er_errid ();
@@ -707,6 +800,13 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 	      oos_trace ("conditional latch failed for vpid={vol=%d,page=%d}, er_errid=%d — skipping",
 			 candidate_vpid.volid, candidate_vpid.pageid, err);
 	      er_clear ();
+	    }
+	  OOS_COUNTER_INC (bestspace_busy_candidates);
+	  if (found_in_hash)
+	    {
+	      /* Phase A stops using the hash once this array is full. */
+	      assert (num_busy < OOS_BESTSPACE_MAX_BUSY_SKIPS);
+	      busy_vpids[num_busy++] = candidate_vpid;
 	    }
 	  notfound_cnt++;
 	  continue;
@@ -748,11 +848,11 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 	  *out_vpid = candidate_vpid;
 	  found = OOS_FINDSPACE_FOUND;
 
-	  /* Update cache with actual freespace */
-	  if (found_in_hash)
-	    {
-	      (void) oos_stats_add_bestspace (thread_p, vfid, &candidate_vpid, actual_free);
-	    }
+	  /* Claim the page: withdraw its hints while this thread fills it under the WRITE latch. A hint to a
+	   * latched page only sends concurrent inserters into failed conditional fixes (CBRD-28378). The caller
+	   * publishes the page's remaining free space to the hash before it releases the latch, on every exit
+	   * path; see oos_claimed_page_publisher. */
+	  oos_stats_withdraw_hints (thread_p, &candidate_vpid, bestspace);
 	}
       else
 	{
@@ -1230,6 +1330,8 @@ oos_create_file_internal (THREAD_ENTRY *thread_p, FILE_DESCRIPTORS des, VFID &oo
 
   log_sysop_commit (thread_p);
 
+  /* a destroyed file with the same VFID may have left hints (CBRD-28578) */
+  (void) oos_stats_del_bestspace_by_vfid (thread_p, &oos_vfid);
   oos_reclaim_note_file_created (oos_vfid);
 
   oos_trace ("created OOS file {fileid=%d, volid=%d} with header page {pageid=%d}",
@@ -1287,6 +1389,22 @@ oos_remove_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
   file_postpone_destroy (thread_p, &oos_vfid);
 
   return NO_ERROR;
+}
+
+/*
+ * oos_bestspace_drop_file () - Forget the bestspace hints of an OOS file that is being destroyed.
+ *   file_destroy calls it after vacuum is notified of the drop, so no hint of the file can be added later
+ *   (CBRD-28578). Idempotent; does nothing when the cache does not exist.
+ */
+void
+oos_bestspace_drop_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
+{
+  if (oos_Bestspace == NULL)
+    {
+      return;
+    }
+
+  (void) oos_stats_del_bestspace_by_vfid (thread_p, &oos_vfid);
 }
 
 // ****************************************************************************
@@ -1362,6 +1480,8 @@ static std::map<VFID, oos_reclaim_file_state, oos_vfid_order> oos_Reclaim_states
 /* A single condition variable is sufficient: waiters always re-check their own VFID predicate
  * under bestspace_mutex, and a broadcast lets exactly one waiter per file claim the next step. */
 static pthread_cond_t oos_Reclaim_sweep_cond = PTHREAD_COND_INITIALIZER;
+/* How long a waiter for another grower of the same file sleeps before it checks for an interrupt again. */
+#define OOS_RECLAIM_GROWTH_WAIT_MSECS 100
 
 /* Caller holds bestspace_mutex. */
 static void
@@ -1792,23 +1912,80 @@ oos_reclaim_empty_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, std::vect
 }
 
 /*
+ * oos_reclaim_is_interrupted_unlocked () - Check the transaction's interrupt with bestspace_mutex released, as the
+ *   check reads the session. Caller holds bestspace_mutex and holds it again on return; the state it guards may
+ *   have changed meanwhile.
+ */
+static bool
+oos_reclaim_is_interrupted_unlocked (THREAD_ENTRY *thread_p)
+{
+  bool continue_checking = true;
+
+  pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
+  bool interrupted = logtb_is_interrupted (thread_p, true, &continue_checking);
+  (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
+  return interrupted;
+}
+
+/*
+ * oos_reclaim_wait_growth_locked () - Wait for a growth lock release, at most OOS_RECLAIM_GROWTH_WAIT_MSECS.
+ *   Caller holds bestspace_mutex.
+ *
+ *   return: NO_ERROR on a wake-up or a timeout, ER_CSS_PTHREAD_COND_TIMEDWAIT on a failed wait (no error set)
+ *   os_error(out): the error code of a failed wait, which pthread_cond_timedwait () returns instead of setting errno
+ */
+static int
+oos_reclaim_wait_growth_locked (int &os_error)
+{
+  struct timeval now;
+  struct timeval until_tv;
+  struct timespec until;
+
+  gettimeofday (&now, NULL);
+  timeval_add_msec (&until_tv, &now, OOS_RECLAIM_GROWTH_WAIT_MSECS);
+  timeval_to_timespec (&until, &until_tv);
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  oos_Test_reclaim_waiters.fetch_add (1, std::memory_order_relaxed);
+#endif
+  int wait_error = pthread_cond_timedwait (&oos_Reclaim_sweep_cond, &oos_Bestspace->bestspace_mutex, &until);
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  oos_Test_reclaim_waiters.fetch_sub (1, std::memory_order_relaxed);
+#endif
+  if (wait_error == 0 || wait_error == ETIMEDOUT)
+    {
+      return NO_ERROR;
+    }
+  os_error = wait_error;
+  return ER_CSS_PTHREAD_COND_TIMEDWAIT;
+}
+
+/*
  * oos_reclaim_claim_growth () - Take the file's growth lock, waiting for another grower of the same
  *   file. The lock covers the reclaim step and the file_alloc after it, so no grower can reserve a
  *   sector between another grower's check and its allocation.
  *
+ *   The waiter checks for an interrupt (query cancel, query timeout, server shutdown) before each wait, and a
+ *   wait ends after OOS_RECLAIM_GROWTH_WAIT_MSECS, because no one signals the condition variable for an
+ *   interrupt. An interrupted waiter returns ER_INTERRUPTED without the lock and leaves the file's state to the
+ *   grower that holds it. A thread that must not be interrupted (logtb_get_check_interrupt () is false) waits
+ *   until the lock is released.
+ *
+ *   return: NO_ERROR, ER_INTERRUPTED, or the error of a failed wait
  *   claimed(out): false when the entry could not be created; the caller then grows without the gate
  */
 static int
-oos_reclaim_claim_growth (const VFID &oos_vfid, bool &claimed)
+oos_reclaim_claim_growth (THREAD_ENTRY *thread_p, const VFID &oos_vfid, bool &claimed)
 {
   int err = NO_ERROR;
+  int os_error = 0;
 
   claimed = false;
   assert (oos_Bestspace != NULL);
   (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
   try
     {
-      while (true)
+      bool interrupt_checked = false;
+      while (err == NO_ERROR)
 	{
 	  oos_reclaim_file_state &state = oos_Reclaim_states[oos_vfid];
 	  if (!state.sweep_in_progress)
@@ -1817,19 +1994,16 @@ oos_reclaim_claim_growth (const VFID &oos_vfid, bool &claimed)
 	      claimed = true;
 	      break;
 	    }
-#if defined(CUBRID_UNIT_TEST_ENABLED)
-	  oos_Test_reclaim_waiters.fetch_add (1, std::memory_order_relaxed);
-#endif
-	  int wait_error = pthread_cond_wait (&oos_Reclaim_sweep_cond, &oos_Bestspace->bestspace_mutex);
-#if defined(CUBRID_UNIT_TEST_ENABLED)
-	  oos_Test_reclaim_waiters.fetch_sub (1, std::memory_order_relaxed);
-#endif
-	  if (wait_error != 0)
+
+	  /* The lock may be released during the check, so look at the state again before the wait. */
+	  if (!interrupt_checked && logtb_get_check_interrupt (thread_p))
 	    {
-	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_COND_WAIT, 0);
-	      err = ER_CSS_PTHREAD_COND_WAIT;
-	      break;
+	      interrupt_checked = true;
+	      err = oos_reclaim_is_interrupted_unlocked (thread_p) ? ER_INTERRUPTED : NO_ERROR;
+	      continue;
 	    }
+	  interrupt_checked = false;
+	  err = oos_reclaim_wait_growth_locked (os_error);
 	}
     }
   catch (std::bad_alloc &)
@@ -1837,6 +2011,18 @@ oos_reclaim_claim_growth (const VFID &oos_vfid, bool &claimed)
       /* Entry not created — it still reads as unknown for the next growth. */
     }
   pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
+
+  /* Set the error without the mutex that every OOS file shares. */
+  if (err == ER_INTERRUPTED)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+    }
+  else if (err != NO_ERROR)
+    {
+      /* Set errno just before er_set_with_oserror () reads it, so that the unlock cannot change it. */
+      errno = os_error;
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+    }
   return err;
 }
 
@@ -2097,14 +2283,14 @@ oos_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
  *   PRECONDITION: call with no OOS page latched — the sweep's reclaim primitive takes the OOS
  *   stats header WRITE latch unconditionally.
  *
- *   An interrupt from the sweep propagates; any other sweep failure is absorbed, because a
+ *   An interrupt from the growth-lock wait or the sweep propagates; any other failure is absorbed, because a
  *   space hint must never turn a healthy INSERT into an error.
  */
 static auto_unfix_page_ptr
 oos_alloc_page_with_reclaim (THREAD_ENTRY *thread_p, const VFID &oos_vfid, VPID &vpid_out)
 {
   bool claimed = false;
-  int err = oos_reclaim_claim_growth (oos_vfid, claimed);
+  int err = oos_reclaim_claim_growth (thread_p, oos_vfid, claimed);
   scope_exit growth_release ([&] () noexcept
   {
     if (claimed)
@@ -2158,8 +2344,10 @@ oos_prepend_header (oos_buffer src, const OOS_RECORD_HEADER &oos_header, OOS_REC
 
 /* Publishes one inserted chain for replication: the head OOS OID and the identity stamp it was
  * created with, so the HA applier can rewrite both fields of the slave's stub (CBRD-26950). */
+/* log_lsa is the RVOOS_INSERT of the head chunk, which the supplemental log of the DML points cdc and
+ * flashback at. */
 static void
-oos_publish_oos_oid (THREAD_ENTRY *thread_p, const OID &oid, const LOG_LSA &identity_stamp)
+oos_publish_oos_oid (THREAD_ENTRY *thread_p, const OID &oid, const LOG_LSA &identity_stamp, const LOG_LSA &log_lsa)
 {
 #if defined(CUBRID_UNIT_TEST_ENABLED)
   if (oos_Test_throw_bad_alloc_on_next_oid_publication.exchange (false, std::memory_order_relaxed))
@@ -2167,7 +2355,7 @@ oos_publish_oos_oid (THREAD_ENTRY *thread_p, const OID &oid, const LOG_LSA &iden
       throw std::bad_alloc ();
     }
 #endif
-  thread_p->oos_oids.push_back ({ oid, identity_stamp });
+  thread_p->oos_oids.push_back ({ oid, identity_stamp, false, log_lsa });
 }
 
 static void
@@ -2205,17 +2393,18 @@ oos_insert (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src, OID &o
   });
 
   LOG_LSA identity_stamp = NULL_LSA;
+  LOG_LSA log_lsa = NULL_LSA;
 
   try
     {
       if (src_len <= oos_get_max_chunk_size_within_page ())
 	{
 	  const OOS_RECORD_HEADER header{src_len, 0, OID_INITIALIZER, NULL_LSA, NULL_LSA};
-	  err = oos_insert_within_page (thread_p, oos_vfid, src, header, oid, identity_stamp);
+	  err = oos_insert_within_page (thread_p, oos_vfid, src, header, oid, identity_stamp, log_lsa);
 	}
       else
 	{
-	  err = oos_insert_across_pages (thread_p, oos_vfid, src, oid, identity_stamp);
+	  err = oos_insert_across_pages (thread_p, oos_vfid, src, oid, identity_stamp, log_lsa);
 	}
 
       if (err != NO_ERROR)
@@ -2223,7 +2412,7 @@ oos_insert (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src, OID &o
 	  return err;
 	}
 
-      oos_publish_oos_oid (thread_p, oid, identity_stamp);
+      oos_publish_oos_oid (thread_p, oid, identity_stamp, log_lsa);
     }
   catch (const std::bad_alloc &)
     {
@@ -2242,6 +2431,44 @@ oos_insert (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src, OID &o
   return NO_ERROR;
 }
 
+/* Publishes the free space left on a page that oos_find_best_page returned, when the inserter leaves its scope on
+ * any path: success, error or exception. The lookup withdrew the page's hints, so without this an insert that fails
+ * would leave a reused page unhinted. Declare it after the auto_unfix_page_ptr that holds the page: it then runs
+ * first and publishes while the page is still WRITE latched. All publishes of a page then happen under its latch and
+ * land in the order of its changes, and the page is advertised only between this publish and the unfix. */
+class oos_claimed_page_publisher
+{
+  public:
+    oos_claimed_page_publisher (THREAD_ENTRY *thread_p, const VFID &vfid, const VPID &vpid,
+				const auto_unfix_page_ptr &page)
+      : m_thread_p (thread_p)
+      , m_vfid (vfid)
+      , m_vpid (vpid)
+      , m_page (page)
+    {
+    }
+
+    oos_claimed_page_publisher (const oos_claimed_page_publisher &) = delete;
+    oos_claimed_page_publisher &operator= (const oos_claimed_page_publisher &) = delete;
+
+    ~oos_claimed_page_publisher ()
+    {
+      if (m_page == nullptr)
+	{
+	  return;
+	}
+      /* spage_max_space_for_new_record is the measure the lookup checks. */
+      const int freespace = spage_max_space_for_new_record (m_thread_p, m_page.get ());
+      (void) oos_stats_add_bestspace (m_thread_p, &m_vfid, &m_vpid, freespace);
+    }
+
+  private:
+    THREAD_ENTRY *m_thread_p;
+    VFID m_vfid;
+    VPID m_vpid;
+    const auto_unfix_page_ptr &m_page;
+};
+
 static int
 oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 			      cubbase::span<oos_insert_request> requests,
@@ -2257,6 +2484,7 @@ oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
       return err;
     }
 
+  oos_claimed_page_publisher publish_on_exit (thread_p, oos_vfid, vpid, auto_page_ptr);
   PAGE_PTR page_ptr = auto_page_ptr.get ();
   /* Freshly allocated pages and fully emptied reused pages both give the batch a clean page. */
   const bool page_was_empty = (spage_number_of_records (page_ptr) == 0);
@@ -2268,9 +2496,10 @@ oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
       const OOS_RECORD_HEADER header{src_len, 0, OID_INITIALIZER, NULL_LSA, NULL_LSA};
       OID oid;
       LOG_LSA identity_stamp = NULL_LSA;
+      LOG_LSA log_lsa = NULL_LSA;
 
       err = oos_insert_record_in_fixed_page (thread_p, oos_vfid, page_ptr, vpid, request.src, header, oid,
-					     identity_stamp);
+					     identity_stamp, log_lsa);
       if (err != NO_ERROR)
 	{
 	  oos_reclaim_add_if_emptied (oos_vfid, vpid, page_ptr);
@@ -2282,16 +2511,13 @@ oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 	{
 	  *request.identity_stamp_out = identity_stamp;
 	}
-      oos_publish_oos_oid (thread_p, oid, identity_stamp);
+      oos_publish_oos_oid (thread_p, oid, identity_stamp, log_lsa);
     }
 
   if (page_was_empty)
     {
       oos_reclaim_drop_emptied (oos_vfid, vpid);
     }
-
-  int freespace_after = spage_max_space_for_new_record (thread_p, page_ptr);
-  (void) oos_stats_add_bestspace (thread_p, &oos_vfid, &vpid, freespace_after);
 
   OOS_COUNTER_INC (single_page_batch_count);
   OOS_COUNTER_ADD (insert_values_per_fixed_page, requests.size ());
@@ -2360,7 +2586,8 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
 	    {
 	      OID oid;
 	      LOG_LSA identity_stamp = NULL_LSA;
-	      err = oos_insert_across_pages (thread_p, oos_vfid, requests[pos].src, oid, identity_stamp);
+	      LOG_LSA log_lsa = NULL_LSA;
+	      err = oos_insert_across_pages (thread_p, oos_vfid, requests[pos].src, oid, identity_stamp, log_lsa);
 	      if (err == NO_ERROR)
 		{
 		  *requests[pos].oid_out = oid;
@@ -2368,7 +2595,7 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
 		    {
 		      *requests[pos].identity_stamp_out = identity_stamp;
 		    }
-		  oos_publish_oos_oid (thread_p, oid, identity_stamp);
+		  oos_publish_oos_oid (thread_p, oid, identity_stamp, log_lsa);
 		  pos++;
 		  publication_count++;
 		}
@@ -2440,7 +2667,7 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
 //
 static int
 oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src, OID &oid,
-			 LOG_LSA &identity_stamp_out)
+			 LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out)
 {
   int error_code = NO_ERROR;
   LOG_TDES *tdes = NULL;
@@ -2504,8 +2731,9 @@ oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffe
 
       OID current_chunk_oid;
       LOG_LSA chunk_identity_stamp = NULL_LSA;
+      LOG_LSA chunk_log_lsa = NULL_LSA;
       error_code = oos_insert_within_page (thread_p, oos_vfid, chunk, header, current_chunk_oid,
-					   chunk_identity_stamp);
+					   chunk_identity_stamp, chunk_log_lsa);
       if (error_code != NO_ERROR)
 	{
 	  oos_error ("could not insert chunk index=%d of length %zu.", i, chunk.size ());
@@ -2527,6 +2755,8 @@ oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffe
        * value the owning stub must carry. Each chunk carries the LSA of its own page, so no
        * chain-wide value exists when the tail chunks are stamped. */
       identity_stamp_out = chunk_identity_stamp;
+      /* The head chunk is logged last; the reader of the supplemental log follows the chain from it. */
+      log_lsa_out = chunk_log_lsa;
     }
   assert (total_inserted_length == total_data_length);
 
@@ -2546,7 +2776,7 @@ oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffe
 static int
 oos_insert_record_in_fixed_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, PAGE_PTR page_ptr,
 				 const VPID &vpid, oos_buffer src, const OOS_RECORD_HEADER &header, OID &oid,
-				 LOG_LSA &identity_stamp_out)
+				 LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out)
 {
   /* Issue the chunk's identity stamp (CBRD-26950): the page LSA read under the write latch the
    * caller already holds and keeps through the slotted-page insert and this chunk's own log append
@@ -2568,23 +2798,50 @@ oos_insert_record_in_fixed_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, P
    * stale-reference discrimination in that mode. Actual logging state is log_is_no_logging(), which
    * SA loaddb --no-logging turns on after startup, so the startup parameter does not answer it.
    *
-   * Invariant 3: NULL is an ordinary stamp value with no special handling. Only the offline log
-   * re-creation utility produces NULL page LSAs, and it also discards the log and therefore every
-   * pending reclamation request, so no stale OOS reference survives into the restarted LSA space. */
+   * Invariant 3: NULL is an ordinary stamp value with no special handling. Two offline utilities set
+   * page LSAs to NULL and restart the LSA space: log re-creation (log_recreate) and copydb, on the copy
+   * (logpb_copy_volume). Neither carries a pending reclamation request into the new LSA space. Log
+   * re-creation discards the log without restart recovery, so the reclaim postpones and vacuum
+   * notifications still pending in it are lost, and their chains leak. copydb copies only after the
+   * restart recovery of the source ran its postpones and, unless vacuum is disabled, its stand-alone
+   * vacuum consumed every notification (xboot_copy). Across the reset, Invariant 2 can fail only by a
+   * coincidence: a chunk inserted after the reset into the slot of a chunk stamped before it carries
+   * the old chunk's stamp only if the record that last changed the page in the new log has exactly
+   * that LSA, and a rerun of a reclaim of the old chunk would then delete the new one. */
   OOS_RECORD_HEADER stamped_header = header;
   stamped_header.identity_stamp = *pgbuf_get_lsa (page_ptr);
 
+  cubmem::stack_block<IO_MAX_PAGE_SIZE> chunk_buf;
+  const std::size_t total_len = src.size () + (std::size_t) OOS_RECORD_HEADER_SIZE;
   OOS_RECDES oos_recdes{};
-  int err = oos_prepend_header (src, stamped_header, oos_recdes);
-  if (err != NO_ERROR)
+  bool heap_owned = false;
+
+  if (total_len <= chunk_buf.SIZE)
     {
-      oos_error ("oos_prepend_header failed");
-      return err;
+      oos_recdes.area_size = static_cast<int> (chunk_buf.SIZE);
+      oos_recdes.length = static_cast<int> (total_len);
+      oos_recdes.type = REC_HOME;
+      oos_recdes.data = chunk_buf.get_ptr ();
+      std::memcpy (oos_recdes.data, &stamped_header, OOS_RECORD_HEADER_SIZE);
+      std::memcpy (oos_recdes.data + OOS_RECORD_HEADER_SIZE, src.data (), src.size ());
+    }
+  else
+    {
+      int err = oos_prepend_header (src, stamped_header, oos_recdes);
+      if (err != NO_ERROR)
+	{
+	  oos_error ("oos_prepend_header failed");
+	  return err;
+	}
+      heap_owned = true;
     }
 
   scope_exit defer_oos_recdes_free ([&]()
   {
-    recdes_free_data_area (&oos_recdes);
+    if (heap_owned)
+      {
+	recdes_free_data_area (&oos_recdes);
+      }
   });
 
   PGSLOTID slotid = NULL_SLOTID;
@@ -2604,13 +2861,15 @@ oos_insert_record_in_fixed_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, P
 
   oos_log_insert_physical (thread_p, page_ptr, const_cast<VFID *> (&oos_vfid), &oid, &oos_recdes);
   identity_stamp_out = stamped_header.identity_stamp;
+  /* The append above is this transaction's last log record unless logging is off, which leaves no record. */
+  log_lsa_out = log_is_no_logging () ? NULL_LSA : *logtb_find_current_tran_lsa (thread_p);
   return NO_ERROR;
 }
 
 static int
 oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src,
 			const OOS_RECORD_HEADER &header,
-			OID &oid, LOG_LSA &identity_stamp_out)
+			OID &oid, LOG_LSA &identity_stamp_out, LOG_LSA &log_lsa_out)
 {
   int err = NO_ERROR;
   VPID vpid;
@@ -2628,9 +2887,11 @@ oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer
       ASSERT_ERROR_AND_SET (err);
       return err;
     }
+  oos_claimed_page_publisher publish_on_exit (thread_p, oos_vfid, vpid, auto_page_ptr);
   PAGE_PTR page_ptr = auto_page_ptr.get ();
   const bool page_was_empty = (spage_number_of_records (page_ptr) == 0);
-  err = oos_insert_record_in_fixed_page (thread_p, oos_vfid, page_ptr, vpid, src, header, oid, identity_stamp_out);
+  err = oos_insert_record_in_fixed_page (thread_p, oos_vfid, page_ptr, vpid, src, header, oid, identity_stamp_out,
+					 log_lsa_out);
   if (err != NO_ERROR)
     {
       oos_reclaim_add_if_emptied (oos_vfid, vpid, page_ptr);
@@ -2640,11 +2901,6 @@ oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer
     {
       oos_reclaim_drop_emptied (oos_vfid, vpid);
     }
-
-  /* Update bestspace cache after insert — use spage_max_space_for_new_record
-   * for consistency with the lookup check in oos_stats_find_page_in_bestspace */
-  int freespace_after = spage_max_space_for_new_record (thread_p, page_ptr);
-  (void) oos_stats_add_bestspace (thread_p, &oos_vfid, &vpid, freespace_after);
 
   return NO_ERROR;
 }
@@ -2695,36 +2951,51 @@ oos_fix_page_if_oos (THREAD_ENTRY *thread_p, const OID &oid, PGBUF_LATCH_MODE la
 }
 
 
-/* Reports a read through a stale reference whose head page is gone: deallocated, or no longer an
- * OOS page. The owning record's OOS metadata disagrees with storage, so both read APIs fail with
- * ER_HEAP_OOS_CORRUPTED_RECORD, the same error a stale slot or stamp produces (CBRD-26950). */
-static int
-oos_stale_head_page_read_error (const OID &head_oid)
+/* Log hint that tells a stale caller reference (chunk 0) from a stale continuation link (chunk 1 and
+ * later). The second is the expected outcome of a reader that overlaps a tail-first reclaim of the
+ * chain (CBRD-27981), not on-disk corruption, although both fail with ER_HEAP_OOS_CORRUPTED_RECORD. */
+static const char *
+oos_stale_read_hint (int chunk_index)
 {
-  oos_error ("OOS read through a stale reference: head page deallocated or no longer an OOS page at"
-	     " oid={vol=%d,page=%d,slot=%d}", OID_AS_ARGS (&head_oid));
+  return chunk_index == 0 ? "stale reference" : "stale continuation link, the chain may be under a concurrent reclaim";
+}
+
+
+/* Reports a read through a stale reference or link whose chunk page is gone: deallocated, or no
+ * longer an OOS page. The owning record's OOS metadata disagrees with storage, so both read APIs fail
+ * with ER_HEAP_OOS_CORRUPTED_RECORD, the same error a stale slot or stamp produces (CBRD-26950). */
+static int
+oos_stale_page_read_error (const OID &oid, int chunk_index)
+{
+  oos_error ("OOS read: page of chunk %d deallocated or no longer an OOS page (%s) at"
+	     " oid={vol=%d,page=%d,slot=%d}", chunk_index, oos_stale_read_hint (chunk_index), OID_AS_ARGS (&oid));
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
   return ER_HEAP_OOS_CORRUPTED_RECORD;
 }
 
 
 /* Reads one chunk from an already-fixed OOS page: copies the chain header to header_out and appends
- * the chunk payload to writer. For the head chunk of a chain the caller passes head_ref and the head
- * checks run on the header BEFORE the payload is copied, so a stale or malformed reference never
- * delivers a byte of the current occupant into the caller's buffer (CBRD-26950). Continuation
- * chunks pass NULL. */
+ * the chunk payload to writer. expected names the chunk the read is looking for: for the head chunk,
+ * the caller's reference; for a continuation chunk, the previous chunk's link (its next-chunk OID
+ * and next-chunk stamp). The chunk checks run on the header BEFORE the payload is copied, so a stale
+ * reference, a link into a reclaimed or reused slot, or a malformed chunk never delivers a byte of
+ * the current occupant into the caller's buffer (CBRD-26950, CBRD-27981). */
 static int
-oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const OID &oid,
-			cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out, const oos_chain_ref *head_ref)
+oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const oos_chain_ref &expected,
+			int expected_index, int expected_length, cubbase::byte_span_writer &writer,
+			OOS_RECORD_HEADER &header_out)
 {
+  const OID &oid = expected.head_oid;
   OOS_RECDES oos_recdes;
   SCAN_CODE code = spage_get_record (thread_p, page_ptr, oid.slotid, &oos_recdes, PEEK);
   if (code == S_DOESNT_EXIST)
     {
       /* No record occupies the slot the reference or chain link names: a stale reference whose chunk
-       * was reclaimed, or a broken link. Either way the owning record's OOS metadata disagrees with
-       * storage. Reported, never asserted: a stale reference is a legal input here. */
-      oos_error ("OOS slot holds no record at oid={vol=%d,page=%d,slot=%d}", OID_AS_ARGS (&oid));
+       * was reclaimed, a continuation chunk that a concurrent reclaimer already deleted, or a broken
+       * link. Either way the owning record's OOS metadata disagrees with storage. Reported, never
+       * asserted: a stale reference is a legal input here. */
+      oos_error ("OOS slot of chunk %d holds no record (%s) at oid={vol=%d,page=%d,slot=%d}", expected_index,
+		 oos_stale_read_hint (expected_index), OID_AS_ARGS (&oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
@@ -2739,7 +3010,10 @@ oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const OID &oi
       return er_errid ();
     }
 
-  /* Every OOS slot carries at least the chain header; shorter is on-disk corruption. */
+  /* Every OOS slot carries at least the chain header; shorter is on-disk corruption. A reader that
+   * overlaps a reclaim cannot meet it: the page type was checked under the latch, and every record of
+   * an OOS page (a chunk, or the header page's stats record) is longer than a chain header. So unlike
+   * the identity, position and length checks below, which a stale link legally fails, it is asserted. */
   assert (oos_recdes.length >= OOS_RECORD_HEADER_SIZE);
   if (oos_recdes.length < OOS_RECORD_HEADER_SIZE)
     {
@@ -2751,16 +3025,13 @@ oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const OID &oi
 
   std::memcpy (&header_out, oos_recdes.data, OOS_RECORD_HEADER_SIZE);
 
-  if (head_ref != NULL)
+  /* The head is always read into a fresh writer whose capacity is the caller's inline length; a
+   * partially written writer here would silently change what the length check means. */
+  assert (expected_index != 0 || writer.written () == 0);
+  int err = oos_check_chunk_header (header_out, expected, expected_index, expected_length);
+  if (err != NO_ERROR)
     {
-      /* The head is always read into a fresh writer, so its remaining capacity is the caller's inline
-       * length; a partially written writer here would silently change what the length check means. */
-      assert (writer.written () == 0);
-      int err = oos_check_head_header (header_out, static_cast<int> (writer.remaining ()), *head_ref);
-      if (err != NO_ERROR)
-	{
-	  return err;
-	}
+      return err;
     }
 
   const int payload_len = oos_recdes.length - OOS_RECORD_HEADER_SIZE;
@@ -2776,69 +3047,67 @@ oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const OID &oi
 
 
 
-/* Fixes the page of a continuation chunk and reads it. Continuation pages keep the plain fix: the
- * caller has already verified the head chunk's identity, which proves the chain is live and its
- * links intact, so a vanished continuation page is corruption rather than a stale reference. */
+/* Fixes the page of a continuation chunk and reads it. The head stamp does not prove that the rest of
+ * the chain is still there: the reclaimer deletes a chain from the tail and the head last
+ * (ADR-0008), and a reader that holds no heap page latch, instance lock or MVCC snapshot ordering
+ * against the reclaim can overlap it (CBRD-27981). Such a reader can pass the head check and then
+ * meet a continuation slot that the reclaimer already freed, that another chain reused, or a page
+ * that was reclaimed. So a continuation is checked like the head: its page is fixed with the
+ * deallocation-tolerant fix and its type checked before it is read as a slotted page, and the chunk
+ * must carry the stamp stored in the previous chunk's link, the same link check the reclaimer makes.
+ * Every such mismatch fails with ER_HEAP_OOS_CORRUPTED_RECORD before any payload byte is copied. */
 static int
-oos_read_within_page (THREAD_ENTRY *thread_p, const OID &oid,
-		      cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out)
+oos_read_within_page (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, int expected_index,
+		      int expected_length, cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out)
 {
-  auto vpid = VPID{oid.pageid, oid.volid};
-
-  PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
-  if (page_ptr == nullptr)
+  PAGE_PTR page_ptr = NULL;
+  int err = oos_fix_page_if_oos (thread_p, expected.head_oid, PGBUF_LATCH_READ, page_ptr);
+  if (err != NO_ERROR)
     {
-      oos_error ("pgbuf_fix failed at oid={vol=%d,page=%d,slot=%d}", OID_AS_ARGS (&oid));
-      assert_release_error (er_errid () != NO_ERROR);
-      return er_errid ();
+      return err;
+    }
+  if (page_ptr == NULL)
+    {
+      return oos_stale_page_read_error (expected.head_oid, expected_index);
     }
   scope_exit page_unfixer ([&]()
   {
     pgbuf_unfix_and_init_after_check (thread_p, page_ptr);
   });
 
-  return oos_read_chunk_in_page (thread_p, page_ptr, oid, writer, header_out, NULL);
+  return oos_read_chunk_in_page (thread_p, page_ptr, expected, expected_index, expected_length, writer, header_out);
 }
 
 
+/* Reads the continuation chunks of a chain, starting at the link the head chunk carries. */
 static int
-oos_read_across_pages (THREAD_ENTRY *thread_p, const OID &next_oid,
+oos_read_across_pages (THREAD_ENTRY *thread_p, const oos_chain_ref &next_ref,
 		       int total_data_length, cubbase::byte_span_writer &writer)
 {
   int idx = 1;
-  OID current = next_oid;
-  while (!OID_ISNULL (&current))
+  oos_chain_ref current = next_ref;
+  while (!OID_ISNULL (&current.head_oid))
     {
       OOS_RECORD_HEADER header;
       const std::size_t before = writer.written ();
 
-      int err = oos_read_within_page (thread_p, current, writer, header);
+      /* chunk_index must increment from 1 and total_data_length must match the head. */
+      int err = oos_read_within_page (thread_p, current, idx, total_data_length, writer, header);
       if (err != NO_ERROR)
 	{
 	  return err;
 	}
 
-      /* chunk_index must increment from 1 and total_data_length must match the head. */
-      assert (idx == header.chunk_index);
-      assert (header.total_data_length == total_data_length);
-      if (idx != header.chunk_index || header.total_data_length != total_data_length)
-	{
-	  oos_error ("OOS chain inconsistency at idx=%d: header.chunk_index=%d, header.total_data_length=%d,"
-		     " expected_total=%d at oid={vol=%d,page=%d,slot=%d}",
-		     idx, header.chunk_index, header.total_data_length, total_data_length, OID_AS_ARGS (&current));
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
-	  return ER_HEAP_OOS_CORRUPTED_RECORD;
-	}
-
       /* A 0-byte chunk would let a cyclic next_chunk_oid loop forever. */
       if (writer.written () == before)
 	{
-	  oos_error ("OOS empty chunk at idx=%d, oid={vol=%d,page=%d,slot=%d}", idx, OID_AS_ARGS (&current));
+	  oos_error ("OOS empty chunk at idx=%d, oid={vol=%d,page=%d,slot=%d}", idx, OID_AS_ARGS (&current.head_oid));
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
 	  return ER_HEAP_OOS_CORRUPTED_RECORD;
 	}
 
-      current = header.next_chunk_oid;
+      current.head_oid = header.next_chunk_oid;
+      current.identity_stamp = header.next_chunk_stamp;
       idx++;
     }
   return NO_ERROR;
@@ -2846,42 +3115,46 @@ oos_read_across_pages (THREAD_ENTRY *thread_p, const OID &next_oid,
 
 
 
-/* Head-chunk validation shared by oos_read and oos_read_many, run on the header BEFORE any payload is
- * copied (CBRD-26950). Identity comes first: only when the head chunk carries the stamp the caller's
- * reference was created with may the occupant's other properties be read as properties of the
- * referenced chain. A different stamp means the slot has begun a new slot incarnation, and whatever
+/* Chunk validation shared by oos_read and oos_read_many for the head and every continuation chunk,
+ * run on the header BEFORE any payload is copied (CBRD-26950, CBRD-27981). Identity comes first: only
+ * when the chunk carries the stamp the caller's reference (for the head) or the previous chunk's link
+ * (for a continuation) was created with may the occupant's other properties be read as properties of
+ * the expected chunk. A different stamp means the slot has begun a new slot incarnation, and whatever
  * occupies it now (its chunk index, its length) says nothing about this reference. With identity
- * proven, the chunk must be a chain head (a continuation chunk means a malformed reference) and the
- * caller's inline length must agree with the chain header. Nothing here is asserted: a stale
- * reference is a legal input, and an equal stamp does not prove the reference is well-formed
- * (no-logging operation can repeat stamps), so every mismatch is reported as
+ * proven, the chunk must sit at the expected position of the chain (a continuation chunk where a head
+ * is expected means a malformed reference) and its full length must agree with the caller's inline
+ * length. Nothing here is asserted: a stale reference, and a link into a chain that a concurrent
+ * reclaimer is deleting, are legal inputs, and an equal stamp does not prove the reference is
+ * well-formed (no-logging operation can repeat stamps), so every mismatch is reported as
  * ER_HEAP_OOS_CORRUPTED_RECORD. */
 static int
-oos_check_head_header (const OOS_RECORD_HEADER &header, int expected_length, const oos_chain_ref &ref)
+oos_check_chunk_header (const OOS_RECORD_HEADER &header, const oos_chain_ref &expected, int expected_index,
+			int expected_length)
 {
-  const OID &oid = ref.head_oid;
+  const OID &oid = expected.head_oid;
 
   /* NULL is an ordinary stamp value and is compared like any other. */
-  if (!LSA_EQ (&header.identity_stamp, &ref.identity_stamp))
+  if (!LSA_EQ (&header.identity_stamp, &expected.identity_stamp))
     {
-      oos_error ("OOS identity stamp mismatch: reference=%lld|%d head chunk=%lld|%d at oid={vol=%d,page=%d,slot=%d}",
-		 LSA_AS_ARGS (&ref.identity_stamp), LSA_AS_ARGS (&header.identity_stamp), OID_AS_ARGS (&oid));
+      oos_error ("OOS identity stamp mismatch at chunk %d (%s): expected=%lld|%d chunk=%lld|%d"
+		 " at oid={vol=%d,page=%d,slot=%d}", expected_index, oos_stale_read_hint (expected_index),
+		 LSA_AS_ARGS (&expected.identity_stamp), LSA_AS_ARGS (&header.identity_stamp), OID_AS_ARGS (&oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
 
-  if (header.chunk_index != 0)
+  if (header.chunk_index != expected_index)
     {
-      oos_error ("OOS read at non-head chunk: chunk_index=%d at oid={vol=%d,page=%d,slot=%d}",
-		 header.chunk_index, OID_AS_ARGS (&oid));
+      oos_error ("OOS chunk index mismatch: expected %d, chunk_index=%d at oid={vol=%d,page=%d,slot=%d}",
+		 expected_index, header.chunk_index, OID_AS_ARGS (&oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
 
   if (header.total_data_length != expected_length)
     {
-      oos_error ("OOS length mismatch: caller=%d header=%d at oid={vol=%d,page=%d,slot=%d}",
-		 expected_length, header.total_data_length, OID_AS_ARGS (&oid));
+      oos_error ("OOS length mismatch at chunk %d: caller=%d header=%d at oid={vol=%d,page=%d,slot=%d}",
+		 expected_index, expected_length, header.total_data_length, OID_AS_ARGS (&oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
@@ -2933,12 +3206,15 @@ class oos_read_trace_scope
 };
 
 
-/* Reads the chain ref names into dest. The head page goes through oos_fix_page_if_oos, so a reference
- * whose page was deallocated or retyped fails with ER_HEAP_OOS_CORRUPTED_RECORD instead of tripping
- * the page buffer's dead-page assertion; a missing slot, a stamp mismatch and a non-head target fail
- * the same way inside the chunk read, before any byte is copied. dest.size() is cross-validated
- * against the chain header's total_data_length, and byte_span_writer guards each chunk against
- * payload overflow inside the loop. */
+/* Reads the chain ref names into dest. The head page and every continuation page go through
+ * oos_fix_page_if_oos, so a reference or link whose page was deallocated or retyped fails with
+ * ER_HEAP_OOS_CORRUPTED_RECORD instead of tripping the page buffer's dead-page assertion; a missing
+ * slot, a stamp mismatch (against ref for the head, against the previous chunk's link for a
+ * continuation), a chunk out of position and a length mismatch fail the same way inside the chunk
+ * read, before any byte of that chunk is copied. dest.size() is cross-validated against every chunk
+ * header's total_data_length, and byte_span_writer guards each chunk against payload overflow
+ * inside the loop. On an error, dest may hold the payload of the chunks read before the failing one:
+ * bytes of the chain ref names, never bytes of another chain. */
 int
 oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
 {
@@ -2959,14 +3235,14 @@ oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
     }
   if (page_ptr == NULL)
     {
-      return oos_stale_head_page_read_error (oid);
+      return oos_stale_page_read_error (oid, 0);
     }
   {
     scope_exit page_unfixer ([&]()
     {
       pgbuf_unfix_and_init_after_check (thread_p, page_ptr);
     });
-    err = oos_read_chunk_in_page (thread_p, page_ptr, oid, writer, first_header, &ref);
+    err = oos_read_chunk_in_page (thread_p, page_ptr, ref, 0, expected_length, writer, first_header);
   }
   if (err != NO_ERROR)
     {
@@ -2975,8 +3251,8 @@ oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
 
   if (!OID_ISNULL (&first_header.next_chunk_oid))
     {
-      err = oos_read_across_pages (thread_p, first_header.next_chunk_oid,
-				   expected_length, writer);
+      const oos_chain_ref next_ref = { first_header.next_chunk_oid, first_header.next_chunk_stamp };
+      err = oos_read_across_pages (thread_p, next_ref, expected_length, writer);
       if (err != NO_ERROR)
 	{
 	  return err;
@@ -2996,18 +3272,19 @@ oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
 /* Grouped OOS read: requests whose head chunks share a page are resolved under one
  * page fix. Multi-chunk chains are continued after the shared page is unfixed so
  * only one OOS page stays fixed at a time (same as the scalar oos_read). A stale
- * reference fails the group with ER_HEAP_OOS_CORRUPTED_RECORD exactly as the scalar
- * read fails: at the head page fix when the page is deallocated or retyped, and in
- * the head checks (identity first) before any payload byte is copied otherwise.
- * The head page fix goes through oos_fix_page_if_oos, so each distinct head page costs
- * the deallocation-tolerant fix's sector probe once per group, not once per request. */
+ * reference or link fails the group with ER_HEAP_OOS_CORRUPTED_RECORD exactly as the
+ * scalar read fails: at the page fix when the page is deallocated or retyped, and in
+ * the chunk checks (identity first) before any payload byte of that chunk is copied
+ * otherwise. The head page fix goes through oos_fix_page_if_oos, so each distinct head
+ * page costs the deallocation-tolerant fix's sector probe once per group, not once per
+ * request; every continuation chunk costs one probe, as in the scalar read. */
 int
 oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 {
   struct oos_read_continuation
   {
     oos_read_request *request;
-    OID next_oid;
+    oos_chain_ref next_ref;	/* the head chunk's link: next-chunk OID and next-chunk stamp */
     std::size_t head_payload_size;
   };
 
@@ -3059,7 +3336,7 @@ oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 	      }
 	    if (page_ptr == nullptr)
 	      {
-		return oos_stale_head_page_read_error (requests[i].ref.head_oid);
+		return oos_stale_page_read_error (requests[i].ref.head_oid, 0);
 	      }
 	    scope_exit page_unfixer ([&]()
 	    {
@@ -3082,8 +3359,8 @@ oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 		cubbase::byte_span_writer writer (requests[j].dest);
 		OOS_RECORD_HEADER header;
 
-		int err = oos_read_chunk_in_page (thread_p, page_ptr, requests[j].ref.head_oid, writer, header,
-						  &requests[j].ref);
+		int err = oos_read_chunk_in_page (thread_p, page_ptr, requests[j].ref, 0,
+						  static_cast<int> (requests[j].dest.size ()), writer, header);
 		if (err != NO_ERROR)
 		  {
 		    return err;
@@ -3091,7 +3368,8 @@ oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 
 		if (!OID_ISNULL (&header.next_chunk_oid))
 		  {
-		    continuations.push_back ({ &requests[j], header.next_chunk_oid, writer.written () });
+		    continuations.push_back ({ &requests[j], { header.next_chunk_oid, header.next_chunk_stamp },
+					       writer.written () });
 		  }
 		else if (!writer.full ())
 		  {
@@ -3108,7 +3386,7 @@ oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 	      oos_read_request &request = *continuation.request;
 	      cubbase::byte_span_writer writer (request.dest.subspan (continuation.head_payload_size));
 
-	      int err = oos_read_across_pages (thread_p, continuation.next_oid,
+	      int err = oos_read_across_pages (thread_p, continuation.next_ref,
 					       static_cast<int> (request.dest.size ()), writer);
 	      if (err != NO_ERROR)
 		{
@@ -3174,6 +3452,16 @@ oos_file_alloc_new (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 }
 
 
+/*
+ * oos_find_best_page () - Return a WRITE-latched page of the OOS file with rec_length bytes free, reusing a
+ *   hinted page or allocating a new one.
+ *
+ *   The returned page is not advertised while the caller fills it: a reused page's hint (hash or header best[])
+ *   is withdrawn and a new page is not published (CBRD-28378). The caller declares an oos_claimed_page_publisher,
+ *   which publishes the space left on the page just before the unfix, on every exit path. Deletes publish under
+ *   their latch too, so the hints of a page land in the order of its changes. Hints are still best effort: one
+ *   can be dropped when the hash is full, and every lookup re-checks the page under its latch.
+ */
 static const auto_unfix_page_ptr
 oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_length, VPID &vpid)
 {
@@ -3298,17 +3586,10 @@ oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_
   /* No existing page found — allocate new */
   pgbuf_unfix_and_init_after_check (thread_p, hdr_page);
 
-  auto new_page = oos_alloc_page_with_reclaim (thread_p, oos_vfid, vpid);
-
-  /* Update bestspace cache with the new page — use spage_max_space_for_new_record
-   * for consistency with the lookup check in oos_stats_find_page_in_bestspace */
-  if (new_page != nullptr)
-    {
-      int free_space = spage_max_space_for_new_record (thread_p, new_page.get());
-      (void) oos_stats_add_bestspace (thread_p, &oos_vfid, &vpid, free_space);
-    }
-
-  return new_page;
+  /* The new page is not published here. It is still WRITE latched and its whole free space is about to be
+   * taken, so a hint would only send concurrent inserters into conditional fixes that fail. The caller
+   * publishes the space left after its insert once it releases the latch (CBRD-28378). */
+  return oos_alloc_page_with_reclaim (thread_p, oos_vfid, vpid);
 }
 
 
@@ -3437,6 +3718,18 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
     {
       er_clear ();
       probe_out = OOS_CHUNK_PAGE_GONE;
+      return NO_ERROR;
+    }
+
+  /* Look at the slot before reading it: a rerun that finds its chunk already deleted is an expected outcome, not an
+   * error. spage_get_record and spage_get_record_type check for an unknown slot, which writes to the error log for a
+   * deleted slot (an error, and in release builds also an assertion notification); spage_get_slot checks only the
+   * range. */
+  const SPAGE_SLOT *slot_p = spage_get_slot (page_out, expected.head_oid.slotid);
+  if (slot_p == NULL || slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED)
+    {
+      pgbuf_unfix_and_init (thread_p, page_out);
+      probe_out = OOS_CHUNK_SLOT_EMPTY;
       return NO_ERROR;
     }
 
@@ -3641,6 +3934,16 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
       OOS_RECORD_HEADER header;
       oos_chunk_probe probe = OOS_CHUNK_PAGE_GONE;
 
+      if (i == 0)
+	{
+	  /* The head is fixed last, so the failure leaves the head and nothing else: the linked prefix a rerun
+	   * finishes. */
+	  error = FI_TEST (thread_p, FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT, FI_INIT_STATE);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
       error = oos_fix_expected_chunk (thread_p, chunk, PGBUF_LATCH_WRITE, page_ptr, header, probe);
       if (error != NO_ERROR)
 	{
@@ -3658,11 +3961,22 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
       });
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)
-      if (oos_Test_fail_reclaim_after_chunk_deletes.load (std::memory_order_relaxed) == 0)
+      if (oos_Test_fail_reclaim_after_chunk_deletes.load (std::memory_order_acquire) == 0)
 	{
 	  oos_Test_fail_reclaim_after_chunk_deletes.store (-1, std::memory_order_relaxed);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  return ER_GENERIC_ERROR;
+	  const int injected = oos_Test_fail_reclaim_error.load (std::memory_order_relaxed);
+	  if (injected == ER_LK_UNILATERALLY_ABORTED)
+	    {
+	      /* The error pgbuf_timed_sleep leaves when a page latch wait times out. */
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, 0, "", "", 0);
+	    }
+	  else
+	    {
+	      /* Messages without arguments only: er_set reads one argument per format specification. */
+	      assert (injected == ER_GENERIC_ERROR || injected == ER_CSS_PTHREAD_COND_TIMEDOUT);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, injected, 0);
+	    }
+	  return injected;
 	}
       if (oos_Test_fail_reclaim_after_chunk_deletes.load (std::memory_order_relaxed) > 0)
 	{
@@ -3796,7 +4110,8 @@ oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
  *       committed the decision that the chain is dead (ADR-0008): a reclaim postpone, or vacuum's
  *       RVOOS_NOTIFY_VACUUM consumer. An error leaves the linked prefix that a rerun finishes; the
  *       postpone callers stop the server rather than report the reclaim as done (fail-stop), so
- *       restart recovery reruns their durable postpone. A malformed chain is the exception: it is
+ *       restart recovery reruns their durable postpone. The notification consumer leaves a wait that
+ *       timed out to a later run of its log block instead (CBRD-28377). A malformed chain is the exception: it is
  *       rejected before anything is modified, so a rerun fails the same way, and the callers leave
  *       it (oos_reclaim_skip_if_permanent).
  *
@@ -3856,7 +4171,7 @@ oos_delete_outcome_string (oos_delete_outcome outcome)
  * copied byte-wise in and out of log data, which carries no alignment guarantee. */
 struct oos_reclaim_intent_header
 {
-  VFID oos_vfid;		/* NULL in an UPDATE's intent: vacuum resolves it from heap_hfid */
+  VFID oos_vfid;		/* NULL when the deciding unit held heap pages: the reclaimer resolves it from heap_hfid */
   HFID heap_hfid;		/* heap file of the owner; may be NULL when oos_vfid is set */
   OID owner_oid;		/* the heap record that held the references, for diagnostics; may be NULL */
   INT32 flags;			/* oos_reclaim_intent_flag */
@@ -3881,10 +4196,11 @@ oos_emptied_page_sink::~oos_emptied_page_sink ()
   oos_Emptied_page_sink = m_previous;
 }
 
+template <typename PayloadBuf>
 static int
 oos_pack_reclaim_intent (const VFID &oos_vfid, const HFID &heap_hfid, const OID &owner_oid, int flags,
-			 const char *op_ctx, const std::vector<oos_chain_ref> &refs, std::size_t prefix_size,
-			 std::vector<char> &payload_out)
+			 const char *op_ctx, cubbase::span<const oos_chain_ref> refs, std::size_t prefix_size,
+			 PayloadBuf &payload_out)
 {
   oos_reclaim_intent_header header {};
   std::memset (&header, 0, sizeof (header));
@@ -3974,7 +4290,7 @@ oos_unpack_reclaim_intent (const char *data, int length, oos_reclaim_intent_head
  */
 int
 oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
-			const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+			const char *op_ctx, cubbase::span<const oos_chain_ref> refs)
 {
   if (refs.empty ())
     {
@@ -3982,7 +4298,7 @@ oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID 
     }
   assert (!VFID_ISNULL (&oos_vfid));
 
-  std::vector<char> payload;
+  oos_small_vector<char, 320> payload;
   HFID no_hfid = HFID_INITIALIZER;
   int error = oos_pack_reclaim_intent (oos_vfid, no_hfid, owner_oid, flags, op_ctx, refs, 0, payload);
   if (error != NO_ERROR)
@@ -3992,6 +4308,66 @@ oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID 
 
   LOG_DATA_ADDR addr (NULL, NULL, -1);
   return log_append_postpone (thread_p, RVOOS_RECLAIM_POSTPONE, &addr, (int) payload.size (), payload.data ());
+}
+
+int
+oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
+			const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+{
+  return oos_log_reclaim_intent (thread_p, oos_vfid, owner_oid, flags, op_ctx,
+				 cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()));
+}
+
+/*
+ * oos_log_heap_reclaim_intent () - oos_log_reclaim_intent for a caller that holds heap data pages and so
+ *   must not look up the OOS file: the intent names the heap file instead (CBRD-28012)
+ *
+ *   return: NO_ERROR or error code
+ *   thread_p(in): thread entry
+ *   heap_hfid(in): heap file whose header names the OOS file of the chains
+ *   owner_oid(in): heap record that held the references, for diagnostics; may be NULL
+ *   flags(in): oos_reclaim_intent_flag
+ *   op_ctx(in): short call-site tag for diagnostics, e.g. "delete home"; may be NULL
+ *   refs(in): chain references
+ *
+ * The OOS file is found in the heap header, which heap_alloc_new_pages holds before it fixes a heap page.
+ * A caller that holds a heap page and waits for the header can wait forever, because page latches have no
+ * deadlock detection. oos_rv_reclaim_on_postpone looks the file up when the unit commits and holds no heap
+ * page. The heap file outlives the lookup: a DROP of the table in the same transaction destroys the heap
+ * file by a later postpone, which runs after this one.
+ *
+ * The postpone must never run while its thread holds a heap page. This holds with logging on. With the hidden
+ * no_logging parameter, log_append_postpone runs the postpone at once, inside the caller's heap page latches;
+ * the lookup that the caller made itself before CBRD-28012 had the same latch cycle there.
+ */
+int
+oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid, int flags,
+			     const char *op_ctx, cubbase::span<const oos_chain_ref> refs)
+{
+  if (refs.empty ())
+    {
+      return NO_ERROR;
+    }
+  assert (!HFID_IS_NULL (&heap_hfid));
+
+  oos_small_vector<char, 320> payload;
+  VFID no_oos_vfid = VFID_INITIALIZER;
+  int error = oos_pack_reclaim_intent (no_oos_vfid, heap_hfid, owner_oid, flags, op_ctx, refs, 0, payload);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  LOG_DATA_ADDR addr (NULL, NULL, -1);
+  return log_append_postpone (thread_p, RVOOS_RECLAIM_POSTPONE, &addr, (int) payload.size (), payload.data ());
+}
+
+int
+oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid, int flags,
+			     const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+{
+  return oos_log_heap_reclaim_intent (thread_p, heap_hfid, owner_oid, flags, op_ctx,
+				      cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()));
 }
 
 /*
@@ -4011,7 +4387,7 @@ oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID 
  * UPDATE never fixes the heap header page here.
  */
 int
-oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const std::vector<oos_chain_ref> &refs)
+oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, cubbase::span<const oos_chain_ref> refs)
 {
   if (refs.empty ())
     {
@@ -4028,7 +4404,7 @@ oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const
       return ER_GENERIC_ERROR;
     }
 
-  std::vector<char> payload;
+  oos_small_vector<char, 320> payload;
   VFID no_oos_vfid = VFID_INITIALIZER;
   int error = oos_pack_reclaim_intent (no_oos_vfid, heap_hfid, oid_Null_oid, 0, "mvcc update", refs, sizeof (prefix),
 				       payload);
@@ -4040,6 +4416,13 @@ oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const
 
   LOG_DATA_ADDR addr (NULL, NULL, -1);
   return log_append_postpone (thread_p, RVOOS_UPDATE_DROP_POSTPONE, &addr, (int) payload.size (), payload.data ());
+}
+
+int
+oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const std::vector<oos_chain_ref> &refs)
+{
+  return oos_log_update_drop_intent (thread_p, heap_hfid,
+				     cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()));
 }
 
 /* Stops the server when a reclaim that the caller already committed cannot finish. The run-postpone
@@ -4097,6 +4480,75 @@ oos_reclaim_skip_if_permanent (int error, const VFID &oos_vfid, const oos_chain_
   return true;
 }
 
+/* Returns true for an error that a later run of the same reclaim can get past: a wait for a page latch or for a free
+ * page buffer that timed out, or a failed allocation. The reclaimer meets these only in its page fixes and in the
+ * private copies it makes, never between logging a chunk delete and making it, so the chunks it deleted are gone for
+ * good and the rest form the linked prefix that a rerun finishes (ADR-0008 decision 3). Any other error stays a
+ * fail-stop: it may be persistent, or come after a delete was logged. */
+static bool
+oos_reclaim_error_is_transient (int error)
+{
+  switch (error)
+    {
+    case ER_CSS_PTHREAD_COND_TIMEDOUT:	/* no page buffer freed within the page latch timeout (pgbuf_allocate_bcb) */
+    case ER_PB_ALL_BUFFERS_DIRTY:	/* no page buffer found, and no other error set */
+    case ER_PAGE_LATCH_TIMEDOUT:	/* page latch wait timed out (pgbuf_timed_sleep) */
+    case ER_LK_PAGE_TIMEOUT:
+    case ER_LK_UNILATERALLY_ABORTED:
+    case ER_OUT_OF_VIRTUAL_MEMORY:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/* Leaves a notification's reclaim for the caller's later run of the log block (oos_reclaim_notified_chains). */
+static int
+oos_reclaim_defer_notification (int error, const oos_reclaim_intent_header &header)
+{
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VACUUM_OOS_RECLAIM_DEFERRED, 5, VFID_AS_ARGS (&header.heap_hfid.vfid),
+	  VFID_AS_ARGS (&header.oos_vfid), error);
+  return ER_VACUUM_OOS_RECLAIM_DEFERRED;
+}
+
+/* Fills in the OOS file of a reclaim intent that names only its heap file (oos_log_heap_reclaim_intent), from the
+ * heap header. Returns the error of a failed header read, which may clear on a rerun, or
+ * ER_HEAP_OOS_CORRUPTED_RECORD when the intent names no file or the heap has no OOS file, which a rerun hits
+ * again. Each failure names the heap, because the skip or fail-stop report that follows names only the OOS file,
+ * which is still unknown. The arguments are spelled out for cppcheck, as in oos_rv_dump_reclaim_intent. */
+static int
+oos_resolve_intent_vfid (THREAD_ENTRY *thread_p, oos_reclaim_intent_header &header)
+{
+  int error = NO_ERROR;
+  if (HFID_IS_NULL (&header.heap_hfid))
+    {
+      assert_release (false);
+      oos_error ("OOS reclaim intent names neither an OOS file nor a heap file; %d chains are left", header.n_refs);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+      return ER_HEAP_OOS_CORRUPTED_RECORD;
+    }
+  if (!heap_oos_find_vfid (thread_p, &header.heap_hfid, &header.oos_vfid, false))
+    {
+      /* A false return is a failure to read the heap header, never "no OOS file". */
+      ASSERT_ERROR_AND_SET (error);
+      oos_error ("OOS reclaim intent of %d chains cannot read the header of heap %d|%d|%d (error %d)", header.n_refs,
+		 (int) header.heap_hfid.vfid.volid, (int) header.heap_hfid.vfid.fileid, (int) header.heap_hfid.hpgid,
+		 error);
+      VFID_SET_NULL (&header.oos_vfid);
+      return error;
+    }
+  if (VFID_ISNULL (&header.oos_vfid))
+    {
+      /* The record that held the chains was flagged as having OOS values, so the heap has an OOS file. */
+      oos_error ("OOS reclaim intent names heap %d|%d|%d, which has no OOS file; %d chains are left",
+		 (int) header.heap_hfid.vfid.volid, (int) header.heap_hfid.vfid.fileid, (int) header.heap_hfid.hpgid,
+		 header.n_refs);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+      return ER_HEAP_OOS_CORRUPTED_RECORD;
+    }
+  return NO_ERROR;
+}
+
 /*
  * oos_rv_reclaim_on_postpone () - run a committed reclaim intent (RVOOS_RECLAIM_POSTPONE)
  *
@@ -4105,9 +4557,13 @@ oos_reclaim_skip_if_permanent (int error, const VFID &oos_vfid, const oos_chain_
  *   rcv(in): the intent payload
  *
  * Runs after the deciding unit committed, at runtime or as a rerun by restart recovery. The reclaimer
- * converges on rerun, so a rerun of a finished or partly finished reclaim is safe. A malformed chain is left
- * and reported, and the others are reclaimed (oos_reclaim_skip_if_permanent). Any other error does not
- * return: it stops the server before the postpone is marked done (oos_reclaim_fail_stop).
+ * converges on rerun, so a rerun of a finished or partly finished reclaim is safe. An intent that names
+ * only the heap file (oos_log_heap_reclaim_intent) finds the OOS file in the heap header first; with logging
+ * on, this thread holds no heap page here, so the wait for the header closes no latch cycle (CBRD-28012). A
+ * malformed chain is left and reported, and the others are reclaimed (oos_reclaim_skip_if_permanent); so is
+ * an intent whose heap has no OOS file. Any other error does not return: it stops the server before the
+ * postpone is marked done (oos_reclaim_fail_stop). That includes a wait that timed out: unlike vacuum's
+ * notification consumer, a postpone has no later run to leave it to (CBRD-28377).
  */
 int
 oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
@@ -4129,11 +4585,46 @@ oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
       return NO_ERROR;
     }
 
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  void (*postpone_hook) (THREAD_ENTRY *) = oos_Test_reclaim_postpone_hook.load ();
+  if (postpone_hook != NULL)
+    {
+      postpone_hook (thread_p);
+    }
+#endif
+
   /* A commit is not interruptible: an interrupt here would stop the server. For the same reason the page latches
    * wait even for a no-wait transaction (lock timeout 0), which would otherwise get a conditional latch and fail on
    * a busy page. */
   bool save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
   int save_wait_msecs = pgbuf_force_latch_wait (thread_p);
+
+  if (VFID_ISNULL (&header.oos_vfid))
+    {
+      /* The unit that decided held heap pages and named the heap file instead (oos_log_heap_reclaim_intent). With
+       * logging on, this thread holds no heap page, so it may wait for the heap header. */
+      error = oos_resolve_intent_vfid (thread_p, header);
+      if (error != NO_ERROR)
+	{
+	  (void) logtb_set_thread_wait_msecs (thread_p, save_wait_msecs);
+	  (void) logtb_set_check_interrupt (thread_p, save_check_interrupt);
+	  oos_chain_ref first_ref = {oid_Null_oid, NULL_LSA};
+	  if (!refs.empty ())
+	    {
+	      first_ref = refs.front ();
+	    }
+	  if (oos_reclaim_skip_if_permanent (error, header.oos_vfid, first_ref))
+	    {
+	      /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
+	      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+	    }
+	  else
+	    {
+	      oos_reclaim_fail_stop (thread_p, error, header.oos_vfid, first_ref);
+	    }
+	  return NO_ERROR;
+	}
+    }
 
   int skipped_count = 0;
   int malformed_count = 0;
@@ -4270,33 +4761,37 @@ oos_rv_update_drop_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
 /*
  * oos_reclaim_notified_chains () - vacuum's consumer of one RVOOS_NOTIFY_VACUUM record
  *
- *   return: NO_ERROR; ER_INTERRUPTED (shutdown), which leaves the block to be processed again; or the error of
+ *   return: NO_ERROR; ER_INTERRUPTED (shutdown), which leaves the block to be processed again; the error of
  *	     a failed heap header lookup for the OOS file (a latch timeout or a read error), which the caller
- *	     turns into a later run of the block, as vacuum does for a heap record (CBRD-27933). A malformed
- *	     notification or chain, and a heap without an OOS file, are reported and skipped, because a rerun
- *	     fails the same way (oos_reclaim_skip_if_permanent). Any other reclaim failure stops the server
- *	     (fail-stop), so the block is processed again after restart
+ *	     turns into a later run of the block, as vacuum does for a heap record (CBRD-27933); or, when
+ *	     defer_transient is set, ER_VACUUM_OOS_RECLAIM_DEFERRED for a wait that timed out or a failed
+ *	     allocation in the reclaim (oos_reclaim_error_is_transient), which the caller also turns into a later
+ *	     run of the block (CBRD-28377). A malformed notification or chain, and a heap without an OOS file, are
+ *	     reported and skipped, because a rerun fails the same way (oos_reclaim_skip_if_permanent). Any other
+ *	     reclaim failure stops the server (fail-stop), so the block is processed again after restart
  *   thread_p(in): vacuum worker
  *   notify_data(in): undo data of the record
  *   notify_length(in): its length
  *   oos_vfid_out(out): OOS file the chains belong to
  *   heap_hfid_out(out): heap file the notification names (for the caller's report of a failed lookup)
  *   emptied_vpids(out): pages the deletes emptied
- *   deferred_heaps(in): heaps whose OOS file lookup already failed in the caller's run of the block; may be NULL.
- *			 A notification that needs one of them is left for the next run without waiting again.
+ *   deferred_heaps(in): heaps whose OOS file lookup or reclaim already failed in the caller's run of the block; may
+ *			 be NULL. A notification that needs one of them is left for the next run without waiting again.
+ *   defer_transient(in): the caller runs the block again when this call fails, as a vacuum worker does. Without
+ *			  it a timed-out wait in the reclaim stops the server too.
  *
  * Vacuum reaches the record only once its MVCCID precedes every active snapshot, so no reader can still
  * reach the chains through the old version. A block retry or a rerun notification finds reclaimed
- * chains gone and skips them.
+ * chains gone and skips them, and finishes a chain that a failed run left partly reclaimed.
  *
  * notify_data is read only by the unpack, into private copies, before the first page fix. The caller may
  * pass a pointer into its log page, which the page fixes below can rotate out, and an allocation failure of
- * the copy fail-stops with the rest of the consumer.
+ * the copy is handled as one in the reclaim.
  */
 int
 oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *notify_data, int notify_length, VFID *oos_vfid_out,
 			     HFID *heap_hfid_out, std::vector<VPID> *emptied_vpids,
-			     const std::vector<VFID> *deferred_heaps)
+			     const std::vector<VFID> *deferred_heaps, bool defer_transient)
 {
   oos_reclaim_intent_header header {};
   std::vector<oos_chain_ref> refs;
@@ -4306,6 +4801,13 @@ oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *notify_data, in
       if (oos_reclaim_skip_if_permanent (error, header.oos_vfid, oos_chain_ref {oid_Null_oid, NULL_LSA}))
 	{
 	  return NO_ERROR;
+	}
+      if (defer_transient && oos_reclaim_error_is_transient (error))
+	{
+	  /* The notification names no file the caller can trust yet; *heap_hfid_out stays unset. */
+	  HFID_SET_NULL (&header.heap_hfid);
+	  VFID_SET_NULL (&header.oos_vfid);
+	  return oos_reclaim_defer_notification (error, header);
 	}
       oos_reclaim_fail_stop (thread_p, error, header.oos_vfid, oos_chain_ref {oid_Null_oid, NULL_LSA});
       return error;
@@ -4374,6 +4876,12 @@ oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *notify_data, in
 	{
 	  continue;
 	}
+      if (error != NO_ERROR && defer_transient && oos_reclaim_error_is_transient (error))
+	{
+	  /* The block is not marked done, so the notification stays; its next run finishes this chain and
+	   * reclaims the ones after it (CBRD-28377). */
+	  return oos_reclaim_defer_notification (error, header);
+	}
       if (error != NO_ERROR)
 	{
 	  /* Completing the block would mark the notification done and leak the chunks for good. */
@@ -4397,8 +4905,10 @@ oos_rv_dump_reclaim_intent (FILE *fp, int length, void *data)
     }
   /* The arguments are spelled out rather than given with VFID_AS_ARGS and the like, whose expansion cppcheck does
    * not see when it counts them against the format. */
-  fprintf (fp, "  OOS file %d|%d, owner %d|%d|%d, op %s, flags %d, %d chains:\n", (int) header.oos_vfid.volid,
-	   (int) header.oos_vfid.fileid, (int) header.owner_oid.volid, (int) header.owner_oid.pageid,
+  fprintf (fp, "  OOS file %d|%d, heap %d|%d|%d, owner %d|%d|%d, op %s, flags %d, %d chains:\n",
+	   (int) header.oos_vfid.volid, (int) header.oos_vfid.fileid, (int) header.heap_hfid.vfid.volid,
+	   (int) header.heap_hfid.vfid.fileid, (int) header.heap_hfid.hpgid, (int) header.owner_oid.volid,
+	   (int) header.owner_oid.pageid,
 	   (int) header.owner_oid.slotid, header.op_ctx, header.flags, header.n_refs);
   for (const oos_chain_ref &ref : refs)
     {
@@ -4804,6 +5314,18 @@ bridge_oos_stats_del_bestspace_by_vfid (THREAD_ENTRY *thread_p, const VFID *vfid
   return oos_stats_del_bestspace_by_vfid (thread_p, vfid);
 }
 
+bool
+bridge_oos_stats_has_bestspace_for_vfid (const VFID *vfid)
+{
+  assert (oos_Bestspace != NULL);
+
+  (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
+  const bool found = mht_get (oos_Bestspace->vfid_ht, vfid) != NULL;
+  pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
+
+  return found;
+}
+
 OOS_HDR_STATS *
 bridge_oos_get_header_stats_ptr (THREAD_ENTRY *thread_p, PAGE_PTR page_header)
 {
@@ -4920,7 +5442,7 @@ int
 oos_test_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
 {
   bool claimed = false;
-  int err = oos_reclaim_claim_growth (oos_vfid, claimed);
+  int err = oos_reclaim_claim_growth (thread_p, oos_vfid, claimed);
   if (err != NO_ERROR || !claimed)
     {
       return err;
@@ -4946,6 +5468,33 @@ void
 oos_test_fail_next_reclaim_read_fix ()
 {
   oos_Test_fail_next_reclaim_read_fix_armed.store (true, std::memory_order_relaxed);
+}
+
+void
+oos_test_bestspace_set_busy_page (const VPID *vpid)
+{
+  /* Arm and disarm from one thread while no lookup runs: the VPID itself is not atomic. */
+  oos_Test_bestspace_busy_armed.store (false, std::memory_order_release);
+  if (vpid == NULL)
+    {
+      VPID_SET_NULL (&oos_Test_bestspace_busy_vpid);
+      return;
+    }
+  oos_Test_bestspace_busy_vpid = *vpid;
+  oos_Test_bestspace_busy_armed.store (true, std::memory_order_release);
+}
+
+int
+oos_test_bestspace_hint_freespace (const VPID &vpid)
+{
+  assert (oos_Bestspace != NULL);
+
+  (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
+  const OOS_STATS_ENTRY *ent = (const OOS_STATS_ENTRY *) mht_get (oos_Bestspace->vpid_ht, &vpid);
+  const int freespace = ent == NULL ? -1 : ent->best.freespace;
+  pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
+
+  return freespace;
 }
 
 void
@@ -4976,7 +5525,8 @@ oos_test_make_reclaim_intent_payload (const VFID &oos_vfid, const std::vector<oo
 {
   std::vector<char> payload;
   HFID no_hfid = HFID_INITIALIZER;
-  if (oos_pack_reclaim_intent (oos_vfid, no_hfid, oid_Null_oid, 0, "mvcc update", refs, 0, payload) != NO_ERROR)
+  if (oos_pack_reclaim_intent (oos_vfid, no_hfid, oid_Null_oid, 0, "mvcc update",
+			       cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()), 0, payload) != NO_ERROR)
     {
       payload.clear ();
     }
@@ -4988,7 +5538,8 @@ oos_test_make_update_drop_notify_payload (const HFID &heap_hfid, const std::vect
 {
   std::vector<char> payload;
   VFID no_oos_vfid = VFID_INITIALIZER;
-  if (oos_pack_reclaim_intent (no_oos_vfid, heap_hfid, oid_Null_oid, 0, "mvcc update", refs, 0, payload) != NO_ERROR)
+  if (oos_pack_reclaim_intent (no_oos_vfid, heap_hfid, oid_Null_oid, 0, "mvcc update",
+			       cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()), 0, payload) != NO_ERROR)
     {
       payload.clear ();
     }
@@ -4998,13 +5549,27 @@ oos_test_make_update_drop_notify_payload (const HFID &heap_hfid, const std::vect
 void
 oos_test_fail_reclaim_after_chunk_deletes (int n_deletes)
 {
-  oos_Test_fail_reclaim_after_chunk_deletes.store (n_deletes, std::memory_order_relaxed);
+  oos_test_fail_reclaim_after_chunk_deletes (n_deletes, ER_GENERIC_ERROR);
+}
+
+void
+oos_test_fail_reclaim_after_chunk_deletes (int n_deletes, int error)
+{
+  oos_Test_fail_reclaim_error.store (error, std::memory_order_relaxed);
+  /* Publishes the error to the vacuum worker that consumes the counter. */
+  oos_Test_fail_reclaim_after_chunk_deletes.store (n_deletes, std::memory_order_release);
 }
 
 void
 oos_test_set_reclaim_fail_stop_hook (void (*hook) (int error))
 {
   oos_Test_reclaim_fail_stop_hook = hook;
+}
+
+void
+oos_test_set_reclaim_postpone_hook (void (*hook) (THREAD_ENTRY *thread_p))
+{
+  oos_Test_reclaim_postpone_hook = hook;
 }
 
 void

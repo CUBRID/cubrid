@@ -119,6 +119,9 @@ struct spage_save_head
 
 #define SPAGE_OVERFLOW(offset) ((int) (offset) > SPAGE_DB_PAGESIZE)
 
+/* RVSP_2PC_SAVED_SPACES data: the number of pages, then for each page its VPID (aligned) and the space saved on it */
+#define SPAGE_2PC_SAVED_SPACE_ENTRY_SIZE (OR_VPID_SIZE + OR_SHORT_SIZE + OR_INT_SIZE)
+
 /*
  * Savings hash table
  */
@@ -174,12 +177,15 @@ struct spage_slots_context
 };
 
 static int spage_save_space (THREAD_ENTRY * thread_p, SPAGE_HEADER * sphdr, PAGE_PTR pgptr, int save);
+static int spage_add_saved_space (THREAD_ENTRY * thread_p, TRANID tranid, VPID * vpid_p, int space,
+				  void **first_save_entry_p);
 static int spage_get_saved_spaces (THREAD_ENTRY * thread_p, SPAGE_HEADER * page_header_p, PAGE_PTR page_p,
 				   int *other_saved_spaces);
 #if defined (ENABLE_UNUSED_FUNCTION)
 static int spage_get_saved_spaces_by_other_trans (THREAD_ENTRY * thread_p, SPAGE_HEADER * sphdr, PAGE_PTR pgptr);
 #endif /* ENABLE_UNUSED_FUNCTION */
 static int spage_get_total_saved_spaces (THREAD_ENTRY * thread_p, SPAGE_HEADER * page_header_p, PAGE_PTR page_p);
+static int spage_max_space_for_new_record_internal (SPAGE_HEADER * page_header_p, int total_saved);
 static void spage_dump_saved_spaces_by_other_trans (THREAD_ENTRY * thread_p, FILE * fp, VPID * vpid);
 static int spage_compare_slot_offset (const void *arg1, const void *arg2);
 static bool spage_is_slotted_page_type (PAGE_TYPE ptype);
@@ -487,12 +493,8 @@ spage_free_saved_spaces (THREAD_ENTRY * thread_p, void *first_save_entry)
 static int
 spage_save_space (THREAD_ENTRY * thread_p, SPAGE_HEADER * page_header_p, PAGE_PTR page_p, int space)
 {
-  SPAGE_SAVE_HEAD *head_p;
-  SPAGE_SAVE_ENTRY *entry_p;
-  VPID *vpid_p;
   TRANID tranid;
   LOG_TDES *tdes;
-  bool found;
 
   assert (page_p != NULL);
   SPAGE_VERIFY_HEADER (page_header_p);
@@ -520,7 +522,28 @@ spage_save_space (THREAD_ENTRY * thread_p, SPAGE_HEADER * page_header_p, PAGE_PT
       return NO_ERROR;
     }
 
-  vpid_p = pgbuf_get_vpid_ptr (page_p);
+  tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  return spage_add_saved_space (thread_p, tranid, pgbuf_get_vpid_ptr (page_p), space,
+				tdes != NULL ? &tdes->first_save_entry : NULL);
+}
+
+/*
+ * spage_add_saved_space () - Add to the space a transaction saves on a page
+ *   return: error code
+ *
+ *   tranid(in): the transaction
+ *   vpid_p(in): the page
+ *   space(in): amount of space to add, positive
+ *   first_save_entry_p(in/out): save list of the transaction, where a new entry is linked
+ */
+static int
+spage_add_saved_space (THREAD_ENTRY * thread_p, TRANID tranid, VPID * vpid_p, int space, void **first_save_entry_p)
+{
+  SPAGE_SAVE_HEAD *head_p;
+  SPAGE_SAVE_ENTRY *entry_p;
+  bool found;
+
+  assert (space > 0);
 
   /* retrieve a hash entry for specified VPID */
   (void) spage_Saving_hashmap.find_or_insert (thread_p, *vpid_p, head_p);
@@ -559,11 +582,10 @@ spage_save_space (THREAD_ENTRY * thread_p, SPAGE_HEADER * page_header_p, PAGE_PT
        * It will be used to release the save entries when the transaction
        * is completed.
        */
-      tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-      if (tdes != NULL)
+      if (first_save_entry_p != NULL)
 	{
-	  entry_p->tran_next_save = ((SPAGE_SAVE_ENTRY *) (tdes->first_save_entry));
-	  tdes->first_save_entry = (void *) entry_p;
+	  entry_p->tran_next_save = ((SPAGE_SAVE_ENTRY *) (*first_save_entry_p));
+	  *first_save_entry_p = (void *) entry_p;
 	}
       else
 	{
@@ -626,11 +648,10 @@ spage_save_space (THREAD_ENTRY * thread_p, SPAGE_HEADER * page_header_p, PAGE_PT
        * It will be used to release the save entries when the transaction
        * is completed.
        */
-      tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-      if (tdes != NULL)
+      if (first_save_entry_p != NULL)
 	{
-	  entry_p->tran_next_save = (SPAGE_SAVE_ENTRY *) (tdes->first_save_entry);
-	  tdes->first_save_entry = (void *) entry_p;
+	  entry_p->tran_next_save = (SPAGE_SAVE_ENTRY *) (*first_save_entry_p);
+	  *first_save_entry_p = (void *) entry_p;
 	}
       else
 	{
@@ -643,6 +664,115 @@ spage_save_space (THREAD_ENTRY * thread_p, SPAGE_HEADER * page_header_p, PAGE_PT
   assert (entry_p->saved >= 0);
 
   pthread_mutex_unlock (&head_p->mutex);
+
+  return NO_ERROR;
+}
+
+/*
+ * spage_pack_saved_spaces_for_2pc () - Pack the space the current transaction saved for its undo, for the record it
+ *					logs before its 2PC prepare (RVSP_2PC_SAVED_SPACES)
+ *   return: error code
+ *
+ *   first_save_entry(in): save list of the current transaction
+ *   data(out): packed data, NULL when the transaction saved no space; free it with db_private_free
+ *   length(out): length of data
+ *
+ * Note: Only the transaction itself changes or removes its entries, so they are read without the mutex of their head.
+ */
+int
+spage_pack_saved_spaces_for_2pc (THREAD_ENTRY * thread_p, void *first_save_entry, char **data, int *length)
+{
+  SPAGE_SAVE_ENTRY *entry_p;
+  int count = 0;
+  char *ptr;
+
+  *data = NULL;
+  *length = 0;
+
+  for (entry_p = (SPAGE_SAVE_ENTRY *) first_save_entry; entry_p != NULL; entry_p = entry_p->tran_next_save)
+    {
+      assert (entry_p->tranid == logtb_find_current_tranid (thread_p));
+      count++;
+    }
+  if (count == 0)
+    {
+      return NO_ERROR;
+    }
+
+  ptr = (char *) db_private_alloc (thread_p, OR_INT_SIZE + SPAGE_2PC_SAVED_SPACE_ENTRY_SIZE * count);
+  if (ptr == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) (OR_INT_SIZE + SPAGE_2PC_SAVED_SPACE_ENTRY_SIZE * count));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  *data = ptr;
+  *length = OR_INT_SIZE + SPAGE_2PC_SAVED_SPACE_ENTRY_SIZE * count;
+
+  OR_PUT_INT (ptr, count);
+  ptr += OR_INT_SIZE;
+  for (entry_p = (SPAGE_SAVE_ENTRY *) first_save_entry; entry_p != NULL; entry_p = entry_p->tran_next_save)
+    {
+      assert (entry_p->saved > 0);
+      OR_PUT_VPID_ALIGNED (ptr, &entry_p->head->vpid);
+      ptr += OR_VPID_SIZE + OR_SHORT_SIZE;
+      OR_PUT_INT (ptr, entry_p->saved);
+      ptr += OR_INT_SIZE;
+    }
+  assert (ptr == *data + *length);
+
+  return NO_ERROR;
+}
+
+/*
+ * spage_rv_2pc_restore_saved_spaces () - Give an in-doubt transaction back the space it saved for its undo
+ *   return: error code
+ *
+ *   tranid(in): the in-doubt transaction
+ *   first_save_entry_p(in/out): its save list
+ *   data(in): data of its RVSP_2PC_SAVED_SPACES record
+ *   length(in): length of data
+ *
+ * Note: Restart recovery calls it at the end of redo, so that the space stays free for the rollback of the
+ *	 transaction after the restart, as it did before.
+ */
+int
+spage_rv_2pc_restore_saved_spaces (THREAD_ENTRY * thread_p, TRANID tranid, void **first_save_entry_p,
+				   const char *data, int length)
+{
+  const char *ptr = data;
+  VPID vpid;
+  int count, saved, i, error_code;
+
+  count = length >= OR_INT_SIZE ? OR_GET_INT (ptr) : 0;
+  if (count <= 0 || count > (length - OR_INT_SIZE) / SPAGE_2PC_SAVED_SPACE_ENTRY_SIZE
+      || length != OR_INT_SIZE + SPAGE_2PC_SAVED_SPACE_ENTRY_SIZE * count)
+    {
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+  ptr += OR_INT_SIZE;
+
+  for (i = 0; i < count; i++)
+    {
+      OR_GET_VPID (ptr, &vpid);
+      ptr += OR_VPID_SIZE + OR_SHORT_SIZE;
+      saved = OR_GET_INT (ptr);
+      ptr += OR_INT_SIZE;
+      if (VPID_ISNULL (&vpid) || saved <= 0)
+	{
+	  assert (false);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  return ER_GENERIC_ERROR;
+	}
+
+      error_code = spage_add_saved_space (thread_p, tranid, &vpid, saved, first_save_entry_p);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
 
   return NO_ERROR;
 }
@@ -841,7 +971,19 @@ spage_finalize (THREAD_ENTRY * thread_p)
 int
 spage_max_record_size (void)
 {
-  return SPAGE_DB_PAGESIZE - sizeof (SPAGE_HEADER) - sizeof (SPAGE_SLOT);
+  return spage_max_record_size_for_page_size (SPAGE_DB_PAGESIZE);
+}
+
+/*
+ * spage_max_record_size_for_page_size () - Find the maximum record length that a slotted page of the given size
+ *                                          can store
+ *   return: Max length for a new record
+ *   db_page_size(in): database (user) page size, not the IO page size
+ */
+int
+spage_max_record_size_for_page_size (PGLENGTH db_page_size)
+{
+  return db_page_size - sizeof (SPAGE_HEADER) - sizeof (SPAGE_SLOT);
 }
 
 /*
@@ -949,14 +1091,46 @@ int
 spage_max_space_for_new_record (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 {
   SPAGE_HEADER *page_header_p;
-  int total_free;
 
   assert (page_p != NULL);
 
   page_header_p = (SPAGE_HEADER *) page_p;
   SPAGE_VERIFY_HEADER (page_header_p);
 
-  total_free = (page_header_p->total_free - spage_get_total_saved_spaces (thread_p, page_header_p, page_p));
+  return spage_max_space_for_new_record_internal (page_header_p,
+						  spage_get_total_saved_spaces (thread_p, page_header_p, page_p));
+}
+
+/*
+ * spage_max_space_for_new_record_without_saving () - Find the maximum free space for a new insertion
+ *   return: Maximum free length for an insertion, counting the space saved for rollbacks as free
+ *   page_p(in): Pointer to slotted page
+ */
+int
+spage_max_space_for_new_record_without_saving (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
+{
+  SPAGE_HEADER *page_header_p;
+
+  assert (page_p != NULL);
+
+  page_header_p = (SPAGE_HEADER *) page_p;
+  SPAGE_VERIFY_HEADER (page_header_p);
+
+  return spage_max_space_for_new_record_internal (page_header_p, 0);
+}
+
+/*
+ * spage_max_space_for_new_record_internal () - The maximum free space for a new insertion
+ *   return: Maximum free length for an insertion
+ *   page_header_p(in): Pointer to header of slotted page
+ *   total_saved(in): the saved space to subtract
+ */
+static int
+spage_max_space_for_new_record_internal (SPAGE_HEADER * page_header_p, int total_saved)
+{
+  int total_free;
+
+  total_free = page_header_p->total_free - total_saved;
 
   if ((page_header_p->anchor_type != ANCHORED_DONT_REUSE_SLOTS)
       && (page_header_p->num_slots > page_header_p->num_records))

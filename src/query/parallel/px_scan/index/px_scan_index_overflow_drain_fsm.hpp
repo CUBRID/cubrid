@@ -32,6 +32,7 @@
 namespace parallel_index_scan
 {
   class leaf_slot_walker;            /* fwd: owner = walker (holds m_page / m_slot_key / process_oid). */
+  struct overflow_chain_cursor;
 
   /* (E) Per-record drain state machine: LEAF_OIDS → OVERFLOW_SHARED → IDLE.
    * Drains its owner scan's OID buffer + chain-take-up bookkeeping. */
@@ -95,6 +96,11 @@ namespace parallel_index_scan
 	return m_drain_state == drain_state::LEAF_OIDS && VPID_ISNULL (&m_pending_ovf_vpid) && !m_in_helper_mode;
       }
 
+      /* a key with an overflow chain, of a scan whose workers keep no leaf (input_handler_index::leaf_released ()):
+       * publishes the chain by the key the walker holds (m_slot_key) and where it saw the key; the drain then reads
+       * the key's objects claim by claim (read_key_chain). S_ERROR: not published. */
+      SCAN_CODE begin_key_chain (THREAD_ENTRY *thread_p, const VPID &leaf_vpid, const LOG_LSA &leaf_lsa, INT16 slot);
+
       /* Drives LEAF_OIDS → OVERFLOW_{SHARED,SOLO} → IDLE; returns S_SUCCESS / S_END / S_ERROR. */
       SCAN_CODE drain_next_oid (THREAD_ENTRY *thread_p);
 
@@ -108,6 +114,13 @@ namespace parallel_index_scan
 
     private:
       int process_one_overflow_page (THREAD_ENTRY *thread_p, PAGE_PTR page);
+
+      /* one claim of a chain published by its key: fixes the key's leaf again, reads the objects that follow the
+       * cursor into the OID buffer (the leaf record's first, then the chain up to the end of a page that has a visible
+       * object) and lets every page go. *walked: nothing of the key is left. */
+      int read_key_chain (THREAD_ENTRY *thread_p, overflow_chain_cursor &cursor, bool *walked);
+      /* this worker's session on a shared chain is over */
+      void leave_chain (THREAD_ENTRY *thread_p);
 
       drain_state m_drain_state;
 

@@ -89,6 +89,14 @@ struct disk_attribute
   INT64 ndv;			/* Number of Distinct Values of column */
 };				/* disk attribute structure */
 
+/* ci_stats_strategy, persisted in the class information record; zero is also what older records hold there */
+enum
+{
+  CLS_STATS_UNKNOWN = 0,
+  CLS_STATS_SAMPLING = 1,
+  CLS_STATS_FULLSCAN = 2
+};
+
 typedef struct cls_info CLS_INFO;
 struct cls_info
 {
@@ -97,6 +105,7 @@ struct cls_info
   INT64 ci_tot_objects;		/* total number of objects for this class */
   unsigned int ci_time_stamp;	/* timestamp of last update */
   OID ci_rep_dir;		/* representation directory record OID */
+  int ci_stats_strategy;	/* CLS_STATS_* value for ci_time_stamp */
 };				/* class specific information */
 
 typedef struct catalog_access_info CATALOG_ACCESS_INFO;
@@ -123,7 +132,7 @@ struct catalog_access_info
 #endif
 
 #define CLS_INFO_INITIALIZER \
-  { HFID_INITIALIZER, 0, 0, 0, { NULL_PAGEID, NULL_SLOTID, NULL_VOLID } }
+  { HFID_INITIALIZER, 0, 0, 0, { NULL_PAGEID, NULL_SLOTID, NULL_VOLID }, CLS_STATS_UNKNOWN }
 
 #define catalog_free_class_info_and_init(class_info_p) \
   do \
@@ -170,6 +179,7 @@ extern DISK_REPR *catalog_get_representation (THREAD_ENTRY * thread_p, OID * cla
 					      CATALOG_ACCESS_INFO * catalog_access_info_p);
 extern CLS_INFO *catalog_get_class_info (THREAD_ENTRY * thread_p, OID * class_id,
 					 CATALOG_ACCESS_INFO * catalog_access_info_p);
+extern int catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_INFO ** class_info_p);
 extern int catalog_get_representation_directory (THREAD_ENTRY * thread_p, OID * class_id, REPR_ID ** reprid_set,
 						 int *repr_cnt);
 extern int catalog_get_last_representation_id (THREAD_ENTRY * thread_p, OID * cls_oid, REPR_ID * repr_id);

@@ -28,7 +28,10 @@
 #include <string_view>
 #include <vector>
 
+#include "schema_system_catalog.hpp"
+
 int info_schema_install (void);
+int info_schema_check_vclass_names (std::vector<sm_vclass_name_conflict> &conflicts);
 int info_schema_rebuild_vclasses (void);
 bool sm_is_information_schema_views (const std::string_view name);
 

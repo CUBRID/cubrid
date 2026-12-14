@@ -71,7 +71,7 @@ db_set_page_size (PGLENGTH io_page_size, PGLENGTH log_page_size)
     }
 
   db_Io_page_size = find_valid_page_size (io_page_size);
-  db_User_page_size = db_Io_page_size - RESERVED_SIZE_IN_PAGE;
+  db_User_page_size = db_user_page_size_for_io_page_size (db_Io_page_size);
   db_Log_page_size = find_valid_page_size (log_page_size);
 
   if (db_Io_page_size != io_page_size || db_Log_page_size != log_page_size)
@@ -80,6 +80,21 @@ db_set_page_size (PGLENGTH io_page_size, PGLENGTH log_page_size)
     }
 
   return NO_ERROR;
+}
+
+/*
+ * db_user_page_size_for_io_page_size(): find the database (user) page size that db_set_page_size sets for the
+ *                                       given IO page size
+ *
+ *   returns: user page size
+ *   io_page_size(IN): the IO page size
+ *
+ * Note: It does not change the page size of the system.
+ */
+PGLENGTH
+db_user_page_size_for_io_page_size (PGLENGTH io_page_size)
+{
+  return find_valid_page_size (io_page_size) - RESERVED_SIZE_IN_PAGE;
 }
 
 /*

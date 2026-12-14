@@ -53,3 +53,6 @@ add_dependencies(test_stream_session
   ${CATCH2_TARGET}
   ${EP_TARGETS}
   )
+
+add_test(NAME test_stream_session COMMAND test_stream_session)
+set_tests_properties(test_stream_session PROPERTIES TIMEOUT 60)
