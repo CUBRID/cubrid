@@ -581,6 +581,10 @@ function get_options ()
   if [ ! -d "$source_dir" ]; then
     print_fatal "Source path [$source_dir] does not exist"
   fi
+  # check the source tree here too, so that a wrong -s fails before the build directory is created
+  if [ ! -d "$source_dir/src" ]; then
+    print_fatal "Source path [$source_dir] is not a CUBRID source tree (no src directory)"
+  fi
 
   # -v needs only the source path; do not validate the other options or create any directory
   if [ $print_version_only -eq 1 ]; then
