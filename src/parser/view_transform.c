@@ -78,6 +78,14 @@
 typedef enum
 { FIND_ID_INLINE_VIEW = 0, FIND_ID_VCLASS } FIND_ID_TYPE;
 
+/* the FROM of a subquery of the term being checked, and of the subqueries around it */
+typedef struct find_id_scope FIND_ID_SCOPE;
+struct find_id_scope
+{
+  PT_NODE *from;
+  FIND_ID_SCOPE *next;
+};
+
 typedef struct find_id_info
 {
   struct
@@ -88,12 +96,14 @@ typedef struct find_id_info
     PT_NODE *subquery;
   } in;
   FIND_ID_TYPE type;
+  FIND_ID_SCOPE *scopes;	/* subqueries of the term being walked */
   struct
   {				/* output section */
     bool found;
     bool others_found;
     bool correlated_found;
     bool pushable;
+    bool subquery_found;	/* the term has a scalar subquery */
   } out;
 } FIND_ID_INFO;
 
@@ -5003,8 +5013,24 @@ pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
-      /* simply give up when we find query in predicate refer QA fixed/fderiv3.sql:line165 */
-      infop->out.others_found = true;
+      /* a scalar subquery is pushed; a subquery that gives rows (IN, EXISTS, ANY, ALL) is not */
+      *continue_walk = PT_LIST_WALK;
+      if (infop->scopes == NULL && !tree->info.query.flag.single_tuple)
+	{
+	  infop->out.others_found = true;
+	}
+      else
+	{
+	  /* the names of the subquery are checked as the names of the term, except those of its own specs */
+	  FIND_ID_SCOPE scope;
+
+	  infop->out.subquery_found = true;
+	  scope.from = (node->node_type == PT_SELECT) ? node->info.query.q.select.from : NULL;
+	  scope.next = infop->scopes;
+	  infop->scopes = &scope;
+	  parser_walk_leaves (parser, node, pt_find_only_name_id, infop, NULL, NULL);
+	  infop->scopes = scope.next;
+	}
       break;
 
     case PT_METHOD_CALL:
@@ -5038,6 +5064,13 @@ pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
       /* match specified spec */
       if (!PT_IS_OID_NAME (node) && node->info.name.spec_id == spec->info.spec.id)
 	{
+	  if (infop->scopes != NULL)
+	    {
+	      /* a subquery that reads the derived table has a value for each of its rows: it is not pushed */
+	      infop->out.others_found = true;
+	      break;
+	    }
+
 	  infop->out.found = true;
 	  /* check for subquery, method: does not pushable if we find subquery, method in corresponding item in
 	   * select_list of query */
@@ -5078,6 +5111,15 @@ pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 	}
       else
 	{
+	  /* a spec of a subquery of the term */
+	  for (FIND_ID_SCOPE * scope = infop->scopes; scope != NULL; scope = scope->next)
+	    {
+	      if (pt_find_spec (parser, scope->from, node) != NULL)
+		{
+		  return tree;
+		}
+	    }
+
 	  /* check for other spec */
 	  for (spec = infop->in.others_spec_list; spec; spec = spec->next)
 	    {
@@ -5098,16 +5140,19 @@ pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
       break;
 
     case PT_EXPR:
-      /* simply give up when we find rownum, inst_num(), orderby_num() in predicate */
-      if (node->info.expr.op == PT_ROWNUM || node->info.expr.op == PT_INST_NUM || node->info.expr.op == PT_ORDERBY_NUM)
+      /* simply give up when we find rownum, inst_num(), orderby_num() in predicate; those of a subquery number the
+       * rows of the subquery */
+      if (infop->scopes == NULL
+	  && (node->info.expr.op == PT_ROWNUM || node->info.expr.op == PT_INST_NUM
+	      || node->info.expr.op == PT_ORDERBY_NUM))
 	{
 	  infop->out.others_found = true;
 	}
       break;
 
     case PT_FUNCTION:
-      /* simply give up when we find groupby_num() in predicate */
-      if (node->info.function.function_type == PT_GROUPBY_NUM)
+      /* simply give up when we find groupby_num() in predicate, but not in a subquery */
+      if (infop->scopes == NULL && node->info.function.function_type == PT_GROUPBY_NUM)
 	{
 	  infop->out.others_found = true;
 	}
@@ -5150,6 +5195,8 @@ pt_check_pushable_term (PARSER_CONTEXT * parser, PT_NODE * term, FIND_ID_INFO * 
   infop->out.others_found = false;
   infop->out.correlated_found = false;
   infop->out.pushable = true;	/* guess as true */
+  infop->out.subquery_found = false;
+  infop->scopes = NULL;
 
   parser_walk_leaves (parser, term, pt_find_only_name_id, infop, NULL, NULL);
 
@@ -7023,8 +7070,13 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	  continue;
 	}
 
+      /* a term with a subquery is pushed only into a set operation, and each operand evaluates its own copy of the
+       * subquery: so it must give the same result and no side effect for each evaluation */
       if (pt_check_pushable_term (parser, term, infop)
-	  && (!has_analytic || mq_is_analytic_partition_key_term (parser, term, spec, subquery)))
+	  && (!has_analytic || mq_is_analytic_partition_key_term (parser, term, spec, subquery))
+	  && (!infop->out.subquery_found
+	      || ((PT_IS_UNION (subquery) || PT_IS_DIFFERENCE (subquery) || PT_IS_INTERSECTION (subquery))
+		  && pt_is_result_reuse_safe (parser, term))))
 	{
 	  /* copy term */
 	  new_term = parser_copy_tree (parser, term);
