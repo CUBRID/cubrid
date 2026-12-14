@@ -573,6 +573,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       statuses: write
+      actions: read
     defaults:
       run:
         shell: bash --noprofile --norc -euo pipefail {0}
@@ -586,8 +587,15 @@ jobs:
         run: |
           export RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           # A conflict ends the run within a minute: its verdict may already be posted, and pending must not cover it.
-          done_ctx=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${SHA}/statuses?per_page=100" \
-            --jq '.[] | select(.target_url == env.RUN_URL and .state != "pending") | .context') || done_ctx=''
+          # Re-run all jobs keeps the run id and so the URL: a verdict from before this attempt started must be covered.
+          done_ctx=''
+          if STARTED=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}" \
+               --jq .run_started_at); then
+            export STARTED
+            done_ctx=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${SHA}/statuses?per_page=100" \
+              --jq '.[] | select(.target_url == env.RUN_URL and .state != "pending" and .created_at >= env.STARTED) | .context') \
+              || done_ctx=''
+          fi
           pending() {
             if printf '%s\n' "$done_ctx" | grep -qxF "$1"; then return 0; fi
             gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" --silent -f state=pending -f context="$1" \

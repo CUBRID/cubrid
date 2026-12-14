@@ -35,7 +35,7 @@ Rules for `tc-*.yml` and `gha-ci*.yml`:
 |---|---|---|---|
 | `gha-ci.yml` | `gate` | `contents: read` · `pull-requests: read` · `actions: read` | read the PR, the comment and earlier runs |
 | `gha-ci.yml` | `nightly` | `actions: write` · `statuses: read` | dispatch the nightly runs |
-| `gha-ci.yml` | `status_pending` · `build_status` · `status_cancelled` | `statuses: write` (`build_status` also `actions: read`) | commit statuses `gha-ci: …` |
+| `gha-ci.yml` | `status_pending` · `build_status` · `status_cancelled` | `statuses: write` (`status_pending` · `build_status` also `actions: read`) | commit statuses `gha-ci: …` |
 | `gha-ci.yml` → `gha-ci-suite.yml` | `suite` → `collect` | `actions: read` | read the shard jobs |
 | `gha-ci.yml` → `gha-ci-suite.yml` | `suite` → `status` | `statuses: write` | commit statuses `gha-ci: …` |
 | `tc-branch-sync.yml` | `detect-pr-type` | none (`permissions: {}`) | read the PR's commits and a reverted commit's PR (public reads) |
