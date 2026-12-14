@@ -1419,7 +1419,7 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
   DB_VALUE_ARRAY params;
   QMGR_QUERY_ENTRY *query_p;
   int tran_index = -1;
-  QMGR_TRAN_ENTRY *tran_entry_p;
+  QMGR_TRAN_ENTRY *tran_entry_p = NULL;
   QFILE_LIST_ID *list_id_p, *tmp_list_id_p;
   bool cached_result;
   bool saved_is_stats_on;
