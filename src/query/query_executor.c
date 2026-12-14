@@ -595,6 +595,8 @@ static DB_LOGICAL qexec_eval_ordbynum_pred (THREAD_ENTRY * thread_p, ORDBYNUM_IN
 static int qexec_ordby_put_next (THREAD_ENTRY * thread_p, const RECDES * recdes, void *arg);
 static QFILE_ORDBY_STATUS qexec_ordby_stream_eval (THREAD_ENTRY * thread_p, ORDBYNUM_INFO * ordby_info);
 static bool qexec_orderby_can_stream (THREAD_ENTRY * thread_p, XASL_NODE * xasl, int limit);
+static bool qexec_orderby_can_push (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
+static int qexec_orderby_push_open (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static XASL_NODE *qexec_spec_reads_list_once (XASL_NODE * xasl);
 static int qexec_orderby_distinct (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QUERY_OPTIONS option,
 				   XASL_STATE * xasl_state);
@@ -1544,6 +1546,14 @@ qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
       switch (tpldescr_status)
 	{
 	case QPROC_TPLDESCR_SUCCESS:
+	  if (xasl->orderby_stream != NULL && qfile_sort_push_is_open (xasl->orderby_stream))
+	    {
+	      if (qfile_sort_push_descr (thread_p, xasl->orderby_stream) != NO_ERROR)
+		{
+		  GOTO_EXIT_ON_ERROR;
+		}
+	      break;
+	    }
 	  if (xasl->topn_items != NULL)
 	    {
 	      topn_stauts = qexec_add_tuple_to_topn (thread_p, xasl->topn_items, &xasl->list_id->tpl_descr);
@@ -1615,6 +1625,15 @@ qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 		  GOTO_EXIT_ON_ERROR;
 		}
 	      return NO_ERROR;
+	    }
+
+	  if (xasl->orderby_stream != NULL && qfile_sort_push_is_open (xasl->orderby_stream))
+	    {
+	      if (qfile_sort_push_tuple (thread_p, xasl->orderby_stream, tplrec->tpl) != NO_ERROR)
+		{
+		  GOTO_EXIT_ON_ERROR;
+		}
+	      break;
 	    }
 
 	  spilled = false;
@@ -4679,6 +4698,89 @@ qexec_fill_sort_limit (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * x
 }
 
 /*
+ * qexec_orderby_can_push () - whether the rows of xasl can go to its ORDER BY sort as they are made, instead of to
+ *   its list file: a sort that streams to the parent scan, which no parallel scan or sort of xasl bypasses
+ *   return: true or false
+ */
+static bool
+qexec_orderby_can_push (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  BUILDLIST_PROC_NODE *buildlist = &xasl->proc.buildlist;
+
+  if (xasl->type != BUILDLIST_PROC || xasl->orderby_list == NULL || xasl->orderby_stream_reader == NULL
+      || xasl->topn_items != NULL || xasl->option == Q_DISTINCT || thread_is_px_worker (thread_p))
+    {
+      return false;
+    }
+  if (XASL_IS_FLAGED (xasl, XASL_SKIP_ORDERBY_LIST) || XASL_IS_FLAGED (xasl, XASL_USES_MRO)
+      || XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT) || XASL_IS_FLAGED (xasl, XASL_ANALYTIC_SKIP_SORT))
+    {
+      return false;
+    }
+  if (buildlist->groupby_list != NULL || buildlist->a_eval_list != NULL || buildlist->g_hash_eligible
+      || buildlist->gby_skip_state != NULL || xasl->selected_upd_list != NULL || COMPOSITE_LOCK (xasl->scan_op_type)
+      || QEXEC_IS_MULTI_TABLE_UPDATE_DELETE (xasl))
+    {
+      return false;
+    }
+  if (xasl->ordbynum_val == NULL && qfile_is_sort_list_covered (xasl->list_id->sort_list, xasl->orderby_list))
+    {
+      /* the rows come in order: no sort */
+      return false;
+    }
+
+#if SERVER_MODE && !WINDOWS
+  {
+    const UINT64 any_pages = (UINT64) INT_MAX;
+    ACCESS_SPEC_TYPE *spec;
+
+    /* a parallel sort splits the list file, and a parallel scan appends its workers' lists to it */
+    if (parallel_query::compute_parallel_degree (parallel_query::parallel_type::SORT, any_pages, xasl->parallelism) > 0)
+      {
+	return false;
+      }
+    for (spec = xasl->spec_list; spec != NULL; spec = spec->next)
+      {
+	if (!ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
+	    && parallel_query::compute_parallel_degree (parallel_query::parallel_type::SCAN, any_pages,
+							spec->num_parallel_threads) > 0)
+	  {
+	    return false;
+	  }
+      }
+  }
+#endif
+
+  return true;
+}
+
+/*
+ * qexec_orderby_push_open () - at the start of the iterations of xasl, open the sort its rows go to when they can
+ *   (qexec_orderby_can_push ())
+ *   return: NO_ERROR or error code
+ */
+static int
+qexec_orderby_push_open (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
+{
+  int limit = NO_SORT_LIMIT;
+
+  qfile_sort_stream_free (thread_p, xasl->orderby_stream);
+  xasl->orderby_stream = NULL;
+
+  if (!qexec_orderby_can_push (thread_p, xasl))
+    {
+      return NO_ERROR;
+    }
+
+  if (qexec_fill_sort_limit (thread_p, xasl, xasl_state, &limit) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  xasl->orderby_stream = qfile_sort_push_open (thread_p, xasl->list_id, xasl->orderby_list, limit);
+  return (xasl->orderby_stream == NULL) ? ER_FAILED : NO_ERROR;
+}
+
+/*
  * qexec_orderby_distinct () -
  *   return: NO_ERROR, or ER_code
  *   xasl(in)   :
@@ -4760,7 +4862,7 @@ qexec_orderby_distinct_by_sorting (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QU
   OUTPTR_LIST *outptr_list;
   SORT_LIST *orderby_ptr, *order_ptr, *orderby_list;
   SORT_LIST *order_ptr2, temp_ord;
-  bool orderby_alloc = false, has_rollup = false;
+  bool orderby_alloc = false, has_rollup = false, pushed;
   int k, n, i, ls_flag;
   ORDBYNUM_INFO ordby_info;
   REGU_VARIABLE_LIST regu_list;
@@ -4906,7 +5008,8 @@ qexec_orderby_distinct_by_sorting (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QU
   put_fn = (ordbynum_val) ? &qexec_ordby_put_next : NULL;
   has_rollup = (xasl->type == BUILDLIST_PROC && xasl->proc.buildlist.g_with_rollup) ? true : false;
 
-  if (!has_rollup && ordbynum_val == NULL && orderby_list
+  pushed = (xasl->orderby_stream != NULL && qfile_sort_push_is_open (xasl->orderby_stream));
+  if (!pushed && !has_rollup && ordbynum_val == NULL && orderby_list
       && qfile_is_sort_list_covered (list_id->sort_list, orderby_list) == true && option != Q_DISTINCT)
     {
       /* no need to sort here */
@@ -4929,14 +5032,23 @@ qexec_orderby_distinct_by_sorting (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QU
 	  GOTO_EXIT_ON_ERROR;
 	}
 
-      if (option != Q_DISTINCT && !has_rollup && qexec_orderby_can_stream (thread_p, xasl, limit))
+      if (pushed)
+	{
+	  /* the rows went to the sort as they were made */
+	  list_id =
+	    qfile_sort_list_stream (thread_p, list_id, orderby_list, ls_flag, put_fn, &ordby_info,
+				    (put_fn != NULL) ? &qexec_ordby_stream_eval : NULL, limit, xasl->parallelism,
+				    &xasl->orderby_stats, qexec_orderby_can_stream (thread_p, xasl, limit),
+				    &xasl->orderby_stream);
+	}
+      else if (option != Q_DISTINCT && !has_rollup && qexec_orderby_can_stream (thread_p, xasl, limit))
 	{
 	  qfile_sort_stream_free (thread_p, xasl->orderby_stream);
 	  xasl->orderby_stream = NULL;
 	  list_id =
 	    qfile_sort_list_stream (thread_p, list_id, orderby_list, ls_flag, put_fn, &ordby_info,
 				    (put_fn != NULL) ? &qexec_ordby_stream_eval : NULL, limit, xasl->parallelism,
-				    &xasl->orderby_stats, &xasl->orderby_stream);
+				    &xasl->orderby_stats, true, &xasl->orderby_stream);
 	}
       else
 	{
@@ -27115,6 +27227,11 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	  GOTO_EXIT_ON_ERROR;
 	}
 
+      if (xasl->type == BUILDLIST_PROC && qexec_orderby_push_open (thread_p, xasl, xasl_state) != NO_ERROR)
+	{
+	  GOTO_EXIT_ON_ERROR;
+	}
+
       /* group by skip aggregates the rows as the scan delivers them, in the scan's key order */
       if (xasl->type == BUILDLIST_PROC && xasl->spec_list && xasl->spec_list->indexptr
 	  && xasl->spec_list->indexptr->groupby_skip)
@@ -27778,13 +27895,16 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	}
       else
 	{
+	  bool sort_has_rows = (xasl->orderby_stream != NULL && qfile_sort_push_is_open (xasl->orderby_stream));
+
 	  /* DISTINCT & ORDER BY check orderby_list flag for skipping order by */
 	  if ((xasl->orderby_list	/* it has ORDER BY clause */
 	       && (!XASL_IS_FLAGED (xasl, XASL_SKIP_ORDERBY_LIST)	/* cannot skip */
 		   || XASL_IS_FLAGED (xasl, XASL_USES_MRO))	/* MRO must go on */
 	       && (xasl->list_id->tuple_cnt > 1	/* the result has more than one tuple */
 		   || xasl->ordbynum_val != NULL	/* ORDERBY_NUM() is used */
-		   || xasl->topn_items != NULL))	/* used internal sort */
+		   || xasl->topn_items != NULL	/* used internal sort */
+		   || sort_has_rows))	/* the rows went to the sort */
 	      || (xasl->option == Q_DISTINCT))	/* DISTINCT must be go on */
 	    {
 	      if (qexec_orderby_distinct (thread_p, xasl, xasl->option, xasl_state) != NO_ERROR)

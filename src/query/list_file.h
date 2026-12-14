@@ -248,7 +248,13 @@ typedef struct qfile_sort_stream QFILE_SORT_STREAM;
 extern QFILE_LIST_ID *qfile_sort_list_stream (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, SORT_LIST * sort_list,
 					      int ls_flag, SORT_PUT_FUNC * put_fn, ORDBYNUM_INFO * ordby_info,
 					      QFILE_ORDBY_EVAL_FUNC * ordby_eval, int limit, int parallelism,
-					      ORDERBY_STATS * orderby_stats, QFILE_SORT_STREAM ** stream_p);
+					      ORDERBY_STATS * orderby_stats, bool may_stream,
+					      QFILE_SORT_STREAM ** stream_p);
+extern QFILE_SORT_STREAM *qfile_sort_push_open (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, SORT_LIST * sort_list,
+						int limit);
+extern bool qfile_sort_push_is_open (const QFILE_SORT_STREAM * stream);
+extern int qfile_sort_push_tuple (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream, QFILE_TUPLE tuple);
+extern int qfile_sort_push_descr (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream);
 extern SCAN_CODE qfile_sort_stream_next (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream,
 					 QFILE_TUPLE_RECORD * tplrec);
 extern int qfile_sort_stream_start (QFILE_SORT_STREAM * stream);

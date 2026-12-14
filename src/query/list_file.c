@@ -280,6 +280,7 @@ static int qfile_put_next_sort_item (THREAD_ENTRY * thread_p, const RECDES * rec
  * 15-30% faster, 420 bytes no gain).
  */
 #define QFILE_SORT_REC_CARRY_MAX_SIZE   256	/* carried columns: their mini tuple length, in bytes */
+#define QFILE_SORT_REC_NEEDS_POSITION   (-2)	/* qfile_build_sort_rec () without a tuple position cannot carry */
 
 /*
  * Carrying pays only when the sorted tuples are scattered over the input pages; an input already near the sort order
@@ -4283,6 +4284,8 @@ qfile_make_sort_key (THREAD_ENTRY * thread_p, SORTKEY_INFO * key_info_p, RECDES 
  *               the columns that are no key follow 8-byte aligned as one mini tuple laid out by key_info_p->rest_tl
  *               (at most QFILE_SORT_REC_CARRY_MAX_SIZE bytes) and the header says so (SORT_REC_HAS_TUPLE)
  *   A_sort_key: header = offset[] (0 = NULL), body = QFILE_SORT_REC_A_* slots in key order
+ *   vpid(in): the tuple's position; NULL when it is in no list file: then a P_sort_key carries it whatever the length
+ *             of its columns that are no key, and QFILE_SORT_REC_NEEDS_POSITION is returned when it still cannot
  */
 static int
 qfile_build_sort_rec (SORTKEY_INFO * key_info_p, QFILE_TUPLE_RECORD * tuple_slot, RECDES * key_record_p,
@@ -4356,11 +4359,21 @@ qfile_build_sort_rec (SORTKEY_INFO * key_info_p, QFILE_TUPLE_RECORD * tuple_slot
 	    }
 	}
       rest_start = DB_ALIGN (length, MAX_ALIGNMENT);
-      can_carry = (rest != NULL && rest_size <= QFILE_SORT_REC_CARRY_MAX_SIZE && rest_start <= INT16_MAX);
+      can_carry = (rest != NULL && rest_start <= INT16_MAX
+		   && (rest_size <= QFILE_SORT_REC_CARRY_MAX_SIZE || vpid == NULL));
       carry_tuple = (can_carry && key_info_p->carry_tuple == SORT_CARRY_YES);
       if (carry_tuple)
 	{
 	  length = rest_start + rest_size;
+	}
+      else if (vpid == NULL)
+	{
+	  if (rest != NULL)
+	    {
+	      QFILE_COL_SRC_RELEASE (rest, rest_buf);
+	    }
+	  QFILE_COL_SRC_RELEASE (src, src_buf);
+	  return QFILE_SORT_REC_NEEDS_POSITION;
 	}
 
       if (length <= key_record_p->area_size)
@@ -6059,6 +6072,16 @@ struct qfile_sort_stream
   ORDBYNUM_INFO ordby_info;
   QFILE_ORDBY_EVAL_FUNC *ordby_eval;	/* NULL: no orderby_num () */
   bool started;
+
+  /* qfile_sort_push_open (): the tuples come one at a time instead of from the list file */
+  bool taking_input;
+  QFILE_LIST_ID *push_list;	/* the list file the tuples belong to: a tuple whose record cannot carry it goes there */
+  QFILE_TUPLE push_tuple;	/* the tuple sort_stream_add () is taking */
+  bool push_has_pos;		/* push_tuple was written to push_list, at push_vpid, push_offset */
+  VPID push_vpid;
+  int push_offset;
+  char *push_buf;		/* a tuple assembled from the tuple descriptor of push_list */
+  int push_buf_size;
 };
 
 /*
@@ -6074,18 +6097,21 @@ struct qfile_sort_stream
  *   limit(in): the sort limit
  *   parallelism(in): the parallelism hint of the sort
  *   orderby_stats(in): the trace statistics of the ORDER BY
- *   stream_p(out): the stream of the sorted tuples, or NULL when they went to the sorted list file
+ *   may_stream(in): false to write the sorted list file anyway
+ *   stream_p(in/out): in, the stream qfile_sort_push_open () opened for list_id, whose tuples it took, or NULL;
+ *                     out, the stream of the sorted tuples, or NULL when they went to the sorted list file
  *
  * Note: the tuples are written to the sorted list file as qfile_sort_list_with_func () does when the sort is parallel,
- *       when its records do not end in memory or in a merge with the loser tree, or when some of them point back to
- *       their tuple in list_id.
+ *       when its records do not end in memory or in a merge, or when some of them point back to their tuple in
+ *       list_id.
  */
 QFILE_LIST_ID *
 qfile_sort_list_stream (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, SORT_LIST * sort_list_p, int ls_flag,
 			SORT_PUT_FUNC * put_fn, ORDBYNUM_INFO * ordby_info, QFILE_ORDBY_EVAL_FUNC * ordby_eval,
-			int limit, int parallelism, ORDERBY_STATS * orderby_stats, QFILE_SORT_STREAM ** stream_p)
+			int limit, int parallelism, ORDERBY_STATS * orderby_stats, bool may_stream,
+			QFILE_SORT_STREAM ** stream_p)
 {
-  QFILE_SORT_STREAM *stream = NULL;
+  QFILE_SORT_STREAM *stream = *stream_p;
   QFILE_LIST_ID *srlist_id = NULL;
   QFILE_LIST_SCAN_ID t_scan_id;
   QFILE_SORT_SCAN_ID s_scan_id;
@@ -6098,20 +6124,31 @@ qfile_sort_list_stream (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, SORT
   *stream_p = NULL;
   parallel_type = (put_fn == NULL) ? SORT_ORDER_BY : SORT_ORDER_WITH_LIMIT;
 
-  stream = (QFILE_SORT_STREAM *) db_private_alloc (thread_p, sizeof (QFILE_SORT_STREAM));
-  if (stream == NULL)
+  if (stream != NULL)
     {
-      return NULL;
+      assert (stream->taking_input && stream->push_list == list_id_p);
+      stream->taking_input = false;
+      stream->push_list = NULL;
+      info = &stream->info;
+      info_init = true;
     }
-  memset (stream, 0, sizeof (QFILE_SORT_STREAM));
-  info = &stream->info;
-  info->input_file = list_id_p;
-  info->parallelism = parallelism;
-  if (sort_listfile_parallel_degree (info, parallel_type) > 1)
+  else
     {
-      db_private_free_and_init (thread_p, stream);
-      return qfile_sort_list_with_func (thread_p, list_id_p, sort_list_p, Q_ALL, ls_flag, NULL, put_fn, NULL,
-					ordby_info, limit, true, parallelism, orderby_stats);
+      stream = (QFILE_SORT_STREAM *) db_private_alloc (thread_p, sizeof (QFILE_SORT_STREAM));
+      if (stream == NULL)
+	{
+	  return NULL;
+	}
+      memset (stream, 0, sizeof (QFILE_SORT_STREAM));
+      info = &stream->info;
+      info->input_file = list_id_p;
+      info->parallelism = parallelism;
+      if (sort_listfile_parallel_degree (info, parallel_type) > 1)
+	{
+	  db_private_free_and_init (thread_p, stream);
+	  return qfile_sort_list_with_func (thread_p, list_id_p, sort_list_p, Q_ALL, ls_flag, NULL, put_fn, NULL,
+					    ordby_info, limit, true, parallelism, orderby_stats);
+	}
     }
 
   qfile_close_list (thread_p, list_id_p);
@@ -6122,12 +6159,17 @@ qfile_sort_list_stream (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, SORT
     }
   scan_open = true;
 
-  if (qfile_initialize_sort_info (info, list_id_p, sort_list_p) == NULL)
+  if (!info_init)
     {
-      goto exit_on_error;
+      if (qfile_initialize_sort_info (info, list_id_p, sort_list_p) == NULL)
+	{
+	  goto exit_on_error;
+	}
+      info_init = true;
     }
-  info_init = true;
 
+  info->input_file = list_id_p;
+  info->parallelism = parallelism;
   info->s_id = &s_scan_id;
   info->extra_arg = ordby_info;
   info->sort_list_p = sort_list_p;
@@ -6136,14 +6178,25 @@ qfile_sort_list_stream (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, SORT
   s_scan_id.s_id = &t_scan_id;
   s_scan_id.tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
 
-  cmp_func = (info->key_info.use_original == 1) ? &qfile_compare_partial_sort_record : &qfile_compare_all_sort_record;
-  estimated_pages = qfile_get_estimated_pages_for_sorting (list_id_p, &info->key_info);
-
-  if (sort_stream_open (thread_p, NULL_VOLID, estimated_pages, &qfile_get_next_sort_item, info, cmp_func,
-			&info->key_info, SORT_DUP, limit, list_id_p->tfile_vfid->tde_encrypted, &stream->sort)
-      != NO_ERROR)
+  if (stream->sort != NULL)
     {
-      goto exit_on_error;
+      if (sort_stream_end_input (thread_p, stream->sort) != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
+    }
+  else
+    {
+      cmp_func = (info->key_info.use_original == 1) ? &qfile_compare_partial_sort_record
+	: &qfile_compare_all_sort_record;
+      estimated_pages = qfile_get_estimated_pages_for_sorting (list_id_p, &info->key_info);
+
+      if (sort_stream_open (thread_p, NULL_VOLID, estimated_pages, &qfile_get_next_sort_item, info, cmp_func,
+			    &info->key_info, SORT_DUP, limit, list_id_p->tfile_vfid->tde_encrypted, &stream->sort)
+	  != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
     }
 
   srlist_id = qfile_open_list (thread_p, &list_id_p->type_list, sort_list_p, list_id_p->query_id, ls_flag, NULL);
@@ -6153,7 +6206,7 @@ qfile_sort_list_stream (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, SORT
     }
   info->output_file = srlist_id;
 
-  if (sort_stream_is_iterable (stream->sort) && info->key_info.pos_rec_cnt == 0)
+  if (may_stream && sort_stream_is_iterable (stream->sort) && info->key_info.pos_rec_cnt == 0)
     {
       error = sort_stream_start_output (thread_p, stream->sort);
       streamed = true;
@@ -6236,6 +6289,10 @@ exit_on_error:
     {
       qfile_clear_sort_info (info);
     }
+  if (stream->push_buf != NULL)
+    {
+      db_private_free_and_init (thread_p, stream->push_buf);
+    }
   db_private_free_and_init (thread_p, stream);
   qfile_close_list (thread_p, list_id_p);
   if (list_id_p->is_result_cached)
@@ -6260,7 +6317,7 @@ exit_on_error:
 int
 qfile_sort_stream_start (QFILE_SORT_STREAM * stream)
 {
-  if (stream->started)
+  if (stream->started || stream->taking_input)
     {
       assert (false);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -6419,7 +6476,161 @@ qfile_sort_stream_free (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream)
       db_private_free_and_init (thread_p, stream->ordby_info.ordbynum_pos);
     }
   qfile_clear_sort_info (&stream->info);
+  if (stream->push_buf != NULL)
+    {
+      db_private_free_and_init (thread_p, stream->push_buf);
+    }
   db_private_free_and_init (thread_p, stream);
+}
+
+/*
+ * qfile_sort_push_open () - open a stream that sorts the tuples of a list file as they are made, instead of writing
+ *   them to the list file; qfile_sort_list_stream () ends its input
+ *   return: the stream, or NULL on error
+ *   list_id(in): the open list file the tuples belong to
+ *   sort_list(in): the sort keys
+ *   limit(in): the sort limit
+ *
+ * Note: a record carries the columns of its tuple that are no key whatever their length, as there is no list file to
+ *       read them back from; only a record whose key columns alone are too long for that points back to its tuple,
+ *       which is written to list_id.
+ */
+QFILE_SORT_STREAM *
+qfile_sort_push_open (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, SORT_LIST * sort_list_p, int limit)
+{
+  QFILE_SORT_STREAM *stream;
+  SORT_INFO *info;
+  SORT_CMP_FUNC *cmp_func;
+
+  stream = (QFILE_SORT_STREAM *) db_private_alloc (thread_p, sizeof (QFILE_SORT_STREAM));
+  if (stream == NULL)
+    {
+      return NULL;
+    }
+  memset (stream, 0, sizeof (QFILE_SORT_STREAM));
+  info = &stream->info;
+
+  if (qfile_initialize_sort_info (info, list_id_p, sort_list_p) == NULL)
+    {
+      db_private_free_and_init (thread_p, stream);
+      return NULL;
+    }
+  if (info->key_info.use_original)
+    {
+      info->key_info.carry_tuple = SORT_CARRY_YES;
+    }
+
+  cmp_func = (info->key_info.use_original == 1) ? &qfile_compare_partial_sort_record : &qfile_compare_all_sort_record;
+  if (sort_stream_begin (thread_p, cmp_func, &info->key_info, SORT_DUP, limit, list_id_p->tfile_vfid->tde_encrypted,
+			 &stream->sort) != NO_ERROR)
+    {
+      qfile_clear_sort_info (info);
+      db_private_free_and_init (thread_p, stream);
+      return NULL;
+    }
+
+  stream->taking_input = true;
+  stream->push_list = list_id_p;
+  return stream;
+}
+
+/*
+ * qfile_sort_push_is_open () - whether a stream takes tuples
+ *   return: true or false
+ */
+bool
+qfile_sort_push_is_open (const QFILE_SORT_STREAM * stream)
+{
+  return stream != NULL && stream->taking_input;
+}
+
+/*
+ * qfile_sort_push_build_rec () - the SORT_GET_FUNC of a pushed tuple: its sort record
+ *   return: SORT_SUCCESS, SORT_REC_DOESNT_FIT or SORT_ERROR_OCCURRED
+ */
+static SORT_STATUS
+qfile_sort_push_build_rec (THREAD_ENTRY * thread_p, RECDES * key_record_p, void *arg)
+{
+  QFILE_SORT_STREAM *stream = (QFILE_SORT_STREAM *) arg;
+  QFILE_LIST_ID *list_id_p = stream->push_list;
+  QFILE_TUPLE_RECORD slot = QFILE_TUPLE_RECORD_INITIALIZER;
+  int length, tuple_length;
+
+  qfile_slot_set_tuple_ptr_and_layout (&slot, stream->push_tuple, QFILE_GET_TUPLE_LENGTH (stream->push_tuple),
+				       &list_id_p->type_list);
+  length = qfile_build_sort_rec (&stream->info.key_info, &slot, key_record_p,
+				 stream->push_has_pos ? &stream->push_vpid : NULL, stream->push_offset);
+  if (length == QFILE_SORT_REC_NEEDS_POSITION)
+    {
+      /* written once: a retry after SORT_REC_DOESNT_FIT points to the same copy */
+      if (qfile_add_tuple_to_list (thread_p, list_id_p, stream->push_tuple) != NO_ERROR)
+	{
+	  return SORT_ERROR_OCCURRED;
+	}
+      tuple_length = QFILE_GET_TUPLE_LENGTH (stream->push_tuple);
+      stream->push_has_pos = true;
+      stream->push_vpid = list_id_p->last_vpid;
+      stream->push_offset = list_id_p->last_offset - MIN (tuple_length, qfile_Max_tuple_page_size);
+      length = qfile_build_sort_rec (&stream->info.key_info, &slot, key_record_p, &stream->push_vpid,
+				     stream->push_offset);
+    }
+  if (length < 0)
+    {
+      return SORT_ERROR_OCCURRED;
+    }
+
+  key_record_p->length = length;
+  return (length <= key_record_p->area_size) ? SORT_SUCCESS : SORT_REC_DOESNT_FIT;
+}
+
+/*
+ * qfile_sort_push_tuple () - give a stream a tuple of its list file
+ *   return: NO_ERROR or error code
+ *   tuple(in): the tuple, laid out for the list file
+ */
+int
+qfile_sort_push_tuple (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream, QFILE_TUPLE tuple)
+{
+  assert (stream->taking_input);
+
+  stream->push_tuple = tuple;
+  stream->push_has_pos = false;
+  return sort_stream_add (thread_p, stream->sort, &qfile_sort_push_build_rec, stream);
+}
+
+/*
+ * qfile_sort_push_descr () - give a stream the tuple staged in the tuple descriptor of its list file, as
+ *   qfile_generate_tuple_into_list () would write it
+ *   return: NO_ERROR or error code
+ */
+int
+qfile_sort_push_descr (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream)
+{
+  QFILE_LIST_ID *list_id_p = stream->push_list;
+  QFILE_TUPLE_DESCRIPTOR *tuple_descr_p = &list_id_p->tpl_descr;
+  int size = tuple_descr_p->tpl_size;
+  char *buf;
+
+  if (stream->push_buf_size < size)
+    {
+      buf = (char *) db_private_alloc (thread_p, size);
+      if (buf == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      if (stream->push_buf != NULL)
+	{
+	  db_private_free_and_init (thread_p, stream->push_buf);
+	}
+      stream->push_buf = buf;
+      stream->push_buf_size = size;
+    }
+
+  if (qfile_save_tuple (&list_id_p->type_list, tuple_descr_p, T_NORMAL, stream->push_buf, size) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  return qfile_sort_push_tuple (thread_p, stream, stream->push_buf);
 }
 
 /*

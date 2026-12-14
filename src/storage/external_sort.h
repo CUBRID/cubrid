@@ -243,6 +243,10 @@ extern int sort_listfile_parallel_degree (const SORT_INFO * sort_info, SORT_PARA
 extern int sort_stream_open (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GET_FUNC * get_fn,
 			     void *get_arg, SORT_CMP_FUNC * cmp_fn, void *cmp_arg, SORT_DUP_OPTION option, int limit,
 			     bool includes_tde_class, SORT_STREAM ** stream_p);
+extern int sort_stream_begin (THREAD_ENTRY * thread_p, SORT_CMP_FUNC * cmp_fn, void *cmp_arg, SORT_DUP_OPTION option,
+			      int limit, bool includes_tde_class, SORT_STREAM ** stream_p);
+extern int sort_stream_add (THREAD_ENTRY * thread_p, SORT_STREAM * stream, SORT_GET_FUNC * build_fn, void *build_arg);
+extern int sort_stream_end_input (THREAD_ENTRY * thread_p, SORT_STREAM * stream);
 extern bool sort_stream_is_iterable (const SORT_STREAM * stream);
 extern int sort_stream_start_output (THREAD_ENTRY * thread_p, SORT_STREAM * stream);
 extern SORT_STATUS sort_stream_next (THREAD_ENTRY * thread_p, SORT_STREAM * stream, RECDES * rec);
