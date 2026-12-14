@@ -3449,6 +3449,8 @@ log_2pc_drop_heuristic (const XID * xid, int tran_index)
  *
  *   tran_index(in): transaction index of the branch, or NULL_TRAN_INDEX to find it by xid
  *   xid(in): XID of the branch, when tran_index is NULL_TRAN_INDEX
+ *   gtrid(in): with tran_index, the global transaction id the branch must have (the one cubrid killtran showed
+ *              before asking), or LOG_2PC_NULL_GTRID; a freed index can be taken by another branch meanwhile
  *   commit(in): commit the branch if true, roll it back if false
  *   new_tran_index(out): the transaction index the client runs under afterwards
  *
@@ -3463,7 +3465,8 @@ log_2pc_drop_heuristic (const XID * xid, int tran_index)
  *       being taken as delivered.
  */
 int
-xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid, bool commit, int *new_tran_index)
+xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid, int gtrid, bool commit,
+			int *new_tran_index)
 {
   LOG_TDES *client_tdes, *tdes, *target = NULL;
   XID tdes_xid, target_xid;
@@ -3515,7 +3518,7 @@ xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid
 
       if (tran_index != NULL_TRAN_INDEX)
 	{
-	  if (tdes->tran_index != tran_index)
+	  if (tdes->tran_index != tran_index || (gtrid != LOG_2PC_NULL_GTRID && tdes->gtrid != gtrid))
 	    {
 	      continue;
 	    }

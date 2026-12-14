@@ -757,6 +757,9 @@ dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
   if (error == NO_ERROR)
     {
       log_sysop_commit (thread_p);
+      /* nothing else asks for a flush (cubrid killtran ends without a commit): a crash would bring the row back, and
+       * recovery would deliver the decision the DBA gave up. Flush up to the commit as the insert of the row does. */
+      logpb_flush_log_for_wal (thread_p, &tdes->tail_lsa);
     }
   else
     {

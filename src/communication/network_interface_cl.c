@@ -9779,7 +9779,7 @@ log_2pc_resolve (int op, int tran_index, const XID * xid, int gtrid, int bqual, 
     {
     case LOG_2PC_RESOLVE_COMMIT_PREPARED:
     case LOG_2PC_RESOLVE_ROLLBACK_PREPARED:
-      error = xlog_2pc_heuristic_end (thread_p, (xid != NULL) ? NULL_TRAN_INDEX : tran_index, xid,
+      error = xlog_2pc_heuristic_end (thread_p, (xid != NULL) ? NULL_TRAN_INDEX : tran_index, xid, gtrid,
 				      op == LOG_2PC_RESOLVE_COMMIT_PREPARED, new_tran_index);
       break;
     case LOG_2PC_RESOLVE_FORGET:

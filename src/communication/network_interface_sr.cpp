@@ -8951,7 +8951,7 @@ slog_2pc_resolve (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int r
 	{
 	case LOG_2PC_RESOLVE_COMMIT_PREPARED:
 	case LOG_2PC_RESOLVE_ROLLBACK_PREPARED:
-	  error = xlog_2pc_heuristic_end (thread_p, has_xid ? NULL_TRAN_INDEX : tran_index, has_xid ? &xid : NULL,
+	  error = xlog_2pc_heuristic_end (thread_p, has_xid ? NULL_TRAN_INDEX : tran_index, has_xid ? &xid : NULL, gtrid,
 					  op == LOG_2PC_RESOLVE_COMMIT_PREPARED, &new_tran_index);
 	  break;
 	case LOG_2PC_RESOLVE_FORGET:

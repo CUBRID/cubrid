@@ -1966,6 +1966,7 @@ killtran_2pc (int op, int tran_index, const XID * xid, bool is_coord, int gtrid,
   char gtrid_text[2 + 2 * MAXGTRIDSIZE + 1], bqual_text[2 + 2 * MAXBQUALSIZE + 1];
   int ready_msg, done_msg, error, i;
   int ch;
+  int shown_gtrid = -1;		/* LOG_2PC_NULL_GTRID: no branch to check */
 
   if (xid != NULL)
     {
@@ -2020,6 +2021,11 @@ killtran_2pc (int op, int tran_index, const XID * xid, bool is_coord, int gtrid,
 			  && strcmp (branch->bqual, bqual_text) == 0))
 		    {
 		      print_global_tran_branch (info, branch);
+		      if (xid == NULL)
+			{
+			  /* the server ends this branch only: the index may be taken by another branch meanwhile */
+			  shown_gtrid = branch->local_gtrid;
+			}
 		    }
 		}
 	      print_global_tran_table (0, 0, TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE);
@@ -2069,7 +2075,8 @@ killtran_2pc (int op, int tran_index, const XID * xid, bool is_coord, int gtrid,
     }
 
   /* the server commits the delete of the _db_global_tran row of a forgotten decision by itself */
-  error = tran_2pc_resolve (op, tran_index, xid, gtrid, bqual);
+  /* by -i after the prompt, the request carries the global transaction id of the branch the prompt showed */
+  error = tran_2pc_resolve (op, tran_index, xid, (op == LOG_2PC_RESOLVE_FORGET) ? gtrid : shown_gtrid, bqual);
 
   if (error != NO_ERROR)
     {
