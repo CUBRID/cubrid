@@ -2250,7 +2250,8 @@ struct qo_bind_attr_under_expr_info
 
 /*
  * qo_find_bind_attr_under_expr () - parser_walk_tree () pre function: is the attribute an operand of an expression
- *				     that computes a value (not a comparison or a logical connective)?
+ *				     that computes a value (not a comparison or a logical connective)? A path
+ *				     attribute (PT_DOT_) matches an operand of the same path (pt_check_path_eq ())
  */
 static PT_NODE *
 qo_find_bind_attr_under_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -2274,7 +2275,12 @@ qo_find_bind_attr_under_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
   opd[2] = node->info.expr.arg3;
   for (k = 0; k < 3; k++)
     {
-      if (opd[k] != NULL && opd[k]->node_type == PT_NAME && pt_name_equal (parser, opd[k], info->attr))
+      if (opd[k] == NULL || opd[k]->node_type != info->attr->node_type)
+	{
+	  continue;
+	}
+      if (opd[k]->node_type == PT_NAME ? pt_name_equal (parser, opd[k], info->attr)
+	  : pt_check_path_eq (parser, opd[k], info->attr) == 0)
 	{
 	  info->found = true;
 	  *continue_walk = PT_STOP_WALK;
@@ -2298,7 +2304,8 @@ qo_find_bind_attr_under_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
  *   computes with a value of another type than it was compiled for. A CHAR attr is not at risk: its copies read
  *   the column's CHAR(n) from a position of their own (qo_bind_copy_domain ()). Where attr is compared as it is
  *   (n = ? and n alone in the other terms), the copy is compared by its own type and the reduction stays. Keeping
- *   the term unreduced gives up the derived sargs only; the equality still filters attr.
+ *   the term unreduced gives up the derived sargs only; the equality still filters attr. attr is a column (PT_NAME)
+ *   or a path to one (PT_DOT_, o.r.n), which the reduction substitutes in the same way.
  */
 static bool
 qo_keeps_bind_type (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val, PT_NODE * where)
@@ -2307,7 +2314,8 @@ qo_keeps_bind_type (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val, PT_N
   TP_DOMAIN *domain;
   DB_TYPE bind_type;
 
-  if (val->node_type != PT_HOST_VAR || attr->node_type != PT_NAME || attr->type_enum == PT_TYPE_CHAR)
+  if (val->node_type != PT_HOST_VAR || (attr->node_type != PT_NAME && attr->node_type != PT_DOT_)
+      || attr->type_enum == PT_TYPE_CHAR)
     {
       return true;
     }
