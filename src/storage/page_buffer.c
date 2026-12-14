@@ -14249,7 +14249,8 @@ exit:
 	      pthread_mutex_unlock (&hash_anchor->hash_mutex);
 	      if (trylock_failed)
 		{
-		  /* keep er_status of this function as the error of the thread. */
+		  /* log only and leave the error of the thread as it is,
+		   * to stay consistent with er_status returned by this function. */
 		  pgbuf_log_bcb_trylock_error ();
 		}
 	      continue;
@@ -14590,7 +14591,8 @@ exit:
 	      pthread_mutex_unlock (&hash_anchor->hash_mutex);
 	      if (trylock_failed)
 		{
-		  /* keep er_status of this function as the error of the thread. */
+		  /* log only and leave the error of the thread as it is,
+		   * to stay consistent with er_status returned by this function. */
 		  pgbuf_log_bcb_trylock_error ();
 		}
 	      continue;
