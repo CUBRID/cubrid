@@ -111,3 +111,29 @@ Head-to-head on identical hardware (`GNU 8.5.0`, `RelWithDebInfo`, AVX2, `data_b
 - **`unloaddb` / `loaddb` Round-Trip (`8D` + `1536D` OOS)**: PASS (100% row/norm/dim fidelity + post-reload `CREATE VECTOR INDEX` & `S_VECTOR_SCAN`).
 - **64-Thread Core Concurrency Stress** (48 readers + 12 writers + 4 HA epoch invalidators, 512 KB cache budget, 1.68M LRU evictions): PASS in 723.8 ms (**0 deadlocks, 0 errors**).
 - **16-Connection Live CS_MODE / JDBC Read+Write Stress** (`RelWithDebInfo`, 360 filtered queries + 60 concurrent DML txns): PASS in 438.9 ms (**0 deadlocks, 0 errors**).
+
+---
+
+## 6. Post-Audit Short-Term Optimization Results (OPT-1 ~ OPT-4)
+
+Applied 4 architecture-safe short-term optimizations (`OPT-1` AVX2 `VPMADDUBSW` `u7×i8` / exact `i8×i8` + precomputed norm/sum metadata; `OPT-2` 4-way batched SIMD + lookahead prefetch in `FlatGraphSnapshot` L0 search & `bulk_build_encoded`; `OPT-3` deferred PK/UNIQUE B+Tree bottom-up bulk load for `CREATE VECTOR INDEX`; `OPT-4` bounded Top-K `rec_bytes` buffer reuse, tighter `INT8` oversample, and lock-free `fast_readers` non-rebuild fast path):
+
+### 6.1 `ann-benchmarks` (`nytimes-256-angular`, 290,000 × 256D, M=16, efC=200, k=10, 4GB buffer, same machine)
+
+| Engine / Quantization | Insert | Index Build | Total Load | QPS @ R≈0.90 (P50) | QPS @ R≈0.942 (P50) | QPS @ R≈0.963 (P50) |
+|---|---:|---:|---:|---:|---:|---:|
+| **CUBRID 11.5 INT8 (Before OPT-1~4)** | 13.90 s | 101.67 s | 115.57 s | 1,281.7 (0.785 ms) | 567.2 (1.839 ms) | 267.4 (3.541 ms) |
+| **CUBRID 11.5 INT8 (After OPT-1~4)** | **13.40 s** | **42.74 s (-58.0%)** | **56.14 s (-51.4%)** | **1,799.8 (+40.4%)** (0.546 ms) | **773.8 (+36.4%)** (1.324 ms) | **421.7 (+57.7%)** (2.448 ms) |
+| **CUBRID 11.5 FP16 (Before OPT-1~4)** | 32.08 s | 119.37 s | 151.46 s | 1,119.5 (0.905 ms) | 440.4 (2.393 ms) | 237.1 (4.498 ms) |
+| **CUBRID 11.5 FP16 (After OPT-1~4)** | **13.30 s** | **69.76 s (-41.6%)** | **83.07 s (-45.2%)** | **1,661.1 (+48.4%)** (0.600 ms) | **687.6 (+56.1%)** (1.488 ms) | **363.8 (+53.4%)** (2.866 ms) |
+| Official CUBRID `cubvec/tta` (FP32, 11.4) | 60.20 s | 195.20 s | 255.40 s | 1,652.0 (0.598 ms) | 729.5 (1.407 ms) | 396.8 (2.620 ms) |
+| PostgreSQL 17 + `pgvector 1.0 halfvec` (FP16) | 22.59 s | 63.20 s | 85.80 s | 765.8 (1.306 ms) | 308.0~173.5 | 84.4 (12.646 ms) |
+| PostgreSQL 17 + `pgvector 1.0 vector` (FP32) | 22.36 s | 88.94 s | 111.30 s | 638.7 (1.570 ms) | 251.5~154.7 | 72.9 (14.629 ms) |
+
+### 6.2 `VectorDBBench` (`Performance1536D50K`, 50,000 × 1536D OpenAI, k=100, Pure Defaults)
+
+| Engine | Total Load (Insert + Build) | Peak QPS (c=16) | c=1 / 4 / 8 / 16 QPS | Serial P50 / P95 / P99 | Recall@100 / NDCG |
+|---|---:|---:|---:|---:|---:|
+| **CUBRID 11.5 (Before OPT-1~4)** | 53.52 s | 3,301.1 QPS | 428 / 1,510 / 2,465 / 3,301 | 2.30 / 2.60 / 2.70 ms | 0.9644 / 0.9707 |
+| **CUBRID 11.5 (After OPT-1~4)** | **24.71 s (-53.8%)** *(14.27s + 10.44s)* | **3,879.0 QPS (+17.5%)** | **598 / 1,969 / 3,066 / 3,879** | **1.60 / 1.80 / 2.30 ms** | **0.9595 / 0.9667** |
+| PostgreSQL 17.12 + `pgvector 1.0.0` (Defaults) | 77.70 s | 773.6 QPS | 179 / 542 / 749 / 774 | 5.50 / 7.10 / 8.30 ms | 0.9620 / 0.9686 |

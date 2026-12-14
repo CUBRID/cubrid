@@ -670,9 +670,9 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 
       auto runtime = std::make_unique<cubvector::VectorScanRuntime> ();
 
-      /* Compute tight oversample target so HNSW ef is not inflated unnecessarily.
-       * When the caller explicitly sets a low ef_search (< 40), honor it without inflating init_ef. */
-      const size_t int8_oversample = static_cast<size_t> (top_k + std::min<int> (std::max<int> (16, top_k / 4), 32));
+      /* OPT-4: Tighter INT8 oversample (top_k + clamp(top_k/5, 6, 16)) reduces random parent heap
+       * fetches on 2-stage FP32 rerank while preserving Recall@10/100. */
+      const size_t int8_oversample = static_cast<size_t> (top_k + std::min<int> (std::max<int> (6, top_k / 5), 16));
       const size_t rerank_target = is_coarse_quant
 				   ? static_cast<size_t> (std::max<int> (top_k * 3,
 									 std::min<int> (ef_search * 2,
@@ -711,39 +711,115 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 	  row_vec_scratch.reserve (handle->dim);
 	}
 
+      auto is_better_row = [] (const cubvector::VectorScanResultRow &a,
+			       const cubvector::VectorScanResultRow &b) noexcept -> bool
+      {
+	if (a.exact_dist != b.exact_dist)
+	  {
+	    return a.exact_dist < b.exact_dist;
+	  }
+	if (a.oid.volid != b.oid.volid)
+	  {
+	    return a.oid.volid < b.oid.volid;
+	  }
+	if (a.oid.pageid != b.oid.pageid)
+	  {
+	    return a.oid.pageid < b.oid.pageid;
+	  }
+	return a.oid.slotid < b.oid.slotid;
+      };
+
+      auto is_better_key = [] (double dist, const OID &oid,
+			       const cubvector::VectorScanResultRow &b) noexcept -> bool
+      {
+	if (dist != b.exact_dist)
+	  {
+	    return dist < b.exact_dist;
+	  }
+	if (oid.volid != b.oid.volid)
+	  {
+	    return oid.volid < b.oid.volid;
+	  }
+	if (oid.pageid != b.oid.pageid)
+	  {
+	    return oid.pageid < b.oid.pageid;
+	  }
+	return oid.slotid < b.oid.slotid;
+      };
+
+      const size_t top_k_sz = static_cast<size_t> (top_k);
       const int max_swap_retries = 8;
       for (int swap_retry = 0; swap_retry < max_swap_retries; ++swap_retry)
 	{
 	  runtime->results.clear ();
 	  seen_oids.clear ();
 	  seen_oids.reserve (rerank_target * 2u);
-	  runtime->results.reserve (rerank_target);
+	  runtime->results.reserve (top_k_sz);
 
-	  store_pin = handle->get_store ();
-	  if (store_pin == nullptr)
+	  /* OPT-4 / H-10: RAII lock-free non-rebuild reader guard.
+	   * When rebuild_or_swap_active == 0, readers increment fast_readers and re-check
+	   * rebuild_or_swap_active (Dekker seq_cst pair) to bypass 2 global lock_object(SCH_S_LOCK)
+	   * calls per query. Whenever a REBUILD CONCURRENTLY or DROP INDEX is active (or pending
+	   * commit/abort), readers automatically fall back to store_pin->acquire_read_lock(). */
+	  struct FastReaderGuard
+	  {
+	    cubvector::VectorIndexHandle *h = nullptr;
+	    ~FastReaderGuard () noexcept
 	    {
-	      err = ER_FAILED;
-	      break;
+	      if (h != nullptr)
+		{
+		  h->fast_readers.fetch_sub (1, std::memory_order_seq_cst);
+		}
+	    }
+	  } fast_guard;
+
+	  bool used_fast_path = false;
+	  if (handle->rebuild_or_swap_active.load (std::memory_order_seq_cst) == 0)
+	    {
+	      handle->fast_readers.fetch_add (1, std::memory_order_seq_cst);
+	      fast_guard.h = handle.get ();
+	      if (handle->rebuild_or_swap_active.load (std::memory_order_seq_cst) == 0)
+		{
+		  store_pin = handle->get_store ();
+		  if (store_pin == nullptr)
+		    {
+		      err = ER_FAILED;
+		      break;
+		    }
+		  used_fast_path = true;
+		}
+	      else
+		{
+		  handle->fast_readers.fetch_sub (1, std::memory_order_seq_cst);
+		  fast_guard.h = nullptr;
+		}
 	    }
 
-	  /* Acquire SCH_S_LOCK on store_pin's aux tables (meta -> graph) BEFORE touching any page:
-	   * - Prevents REBUILD CONCURRENTLY / DROP TABLE from freeing sectors mid-scan.
-	   * - Synchronizes readers cleanly with an uncommitted shadow_store swap until COMMIT/ABORT.
-	   * - Re-check handle->get_store() immediately after lock acquisition so a reader that waited
-	   *   through a swap switches directly to the active store without touching dropped pages. */
-	  err = store_pin->acquire_read_lock (thread_p);
-	  if (err != NO_ERROR)
+	  if (!used_fast_path)
 	    {
-	      if (swap_retry + 1 < max_swap_retries && handle->get_store () != store_pin)
+	      store_pin = handle->get_store ();
+	      if (store_pin == nullptr)
 		{
-		  er_clear ();
+		  err = ER_FAILED;
+		  break;
+		}
+
+	      /* Slow path during active REBUILD CONCURRENTLY / DROP / uncommitted swap:
+	       * Acquire SCH_S_LOCK on store_pin's aux tables (meta -> graph) BEFORE touching any page. */
+	      err = store_pin->acquire_read_lock (thread_p);
+	      if (err != NO_ERROR)
+		{
+		  if (swap_retry + 1 < max_swap_retries && handle->get_store () != store_pin)
+		    {
+		      er_clear ();
+		      continue;
+		    }
+		  return err;
+		}
+	      if (handle->get_store () != store_pin)
+		{
 		  continue;
 		}
-	      return err;
-	    }
-	  if (handle->get_store () != store_pin)
-	    {
-	      continue;
 	    }
 
 	  auto is_concurrent_swap_transient = [&]() noexcept -> bool
@@ -770,12 +846,14 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 
 	  int total_checked = 0;
 	  int pass_idx = 0;
+	  size_t accepted_count = 0;
+	  bool heapified = false;
 	  bool retry_after_swap = false;
 
 	  while (!iter.is_exhausted () && total_checked < effective_max_scan)
 	    {
-	      const size_t remaining = (rerank_target > runtime->results.size ())
-				       ? (rerank_target - runtime->results.size ()) : 0u;
+	      const size_t remaining = (rerank_target > accepted_count)
+				       ? (rerank_target - accepted_count) : 0u;
 	      if (remaining == 0u)
 		{
 		  break;
@@ -883,20 +961,47 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 			}
 		    }
 
-		  cubvector::VectorScanResultRow res_row;
-		  res_row.exact_dist = exact_d;
-		  COPY_OID (&res_row.oid, &inst_oid);
-		  res_row.rec_bytes.assign (rec_scratch.data (), rec_scratch.data () + recdes.length);
-		  res_row.rec_type = recdes.type;
-		  runtime->results.push_back (std::move (res_row));
+		  ++accepted_count;
+		  /* OPT-4 / H-9: Bounded Top-K buffer reuse (keep safe COPY into rec_scratch,
+		   * avoid rec_bytes malloc/copy for oversampled rows worse than current K-th best,
+		   * and reuse worst slot's rec_bytes capacity in-place on replacement). */
+		  if (runtime->results.size () < top_k_sz)
+		    {
+		      cubvector::VectorScanResultRow res_row;
+		      res_row.exact_dist = exact_d;
+		      COPY_OID (&res_row.oid, &inst_oid);
+		      res_row.rec_bytes.assign (rec_scratch.data (), rec_scratch.data () + recdes.length);
+		      res_row.rec_type = recdes.type;
+		      runtime->results.push_back (std::move (res_row));
+		      if (runtime->results.size () == top_k_sz && rerank_target > top_k_sz)
+			{
+			  std::make_heap (runtime->results.begin (), runtime->results.end (), is_better_row);
+			  heapified = true;
+			}
+		    }
+		  else if (is_better_key (exact_d, inst_oid, runtime->results.front ()))
+		    {
+		      if (!heapified)
+			{
+			  std::make_heap (runtime->results.begin (), runtime->results.end (), is_better_row);
+			  heapified = true;
+			}
+		      std::pop_heap (runtime->results.begin (), runtime->results.end (), is_better_row);
+		      auto &slot = runtime->results.back ();
+		      slot.exact_dist = exact_d;
+		      COPY_OID (&slot.oid, &inst_oid);
+		      slot.rec_bytes.assign (rec_scratch.data (), rec_scratch.data () + recdes.length);
+		      slot.rec_type = recdes.type;
+		      std::push_heap (runtime->results.begin (), runtime->results.end (), is_better_row);
+		    }
 
-		  if (runtime->results.size () >= rerank_target)
+		  if (accepted_count >= rerank_target)
 		    {
 		      break;
 		    }
 		}
 
-	      if (runtime->results.size () >= rerank_target)
+	      if (accepted_count >= rerank_target)
 		{
 		  break;
 		}
@@ -915,29 +1020,8 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 	      continue;
 	    }
 
-	  /* Sort verified candidates by exact distance ascending (tie-break by OID) and trim to top_k. */
-	  std::sort (runtime->results.begin (), runtime->results.end (),
-		     [] (const cubvector::VectorScanResultRow &a, const cubvector::VectorScanResultRow &b)
-		     {
-		       if (a.exact_dist != b.exact_dist)
-			 {
-			   return a.exact_dist < b.exact_dist;
-			 }
-		       if (a.oid.volid != b.oid.volid)
-			 {
-			   return a.oid.volid < b.oid.volid;
-			 }
-		       if (a.oid.pageid != b.oid.pageid)
-			 {
-			   return a.oid.pageid < b.oid.pageid;
-			 }
-		       return a.oid.slotid < b.oid.slotid;
-		     });
-
-	  if (runtime->results.size () > static_cast<size_t> (top_k))
-	    {
-	      runtime->results.resize (static_cast<size_t> (top_k));
-	    }
+	  /* Sort verified Top-K candidates by exact distance ascending (tie-break by OID). */
+	  std::sort (runtime->results.begin (), runtime->results.end (), is_better_row);
 	  break;
 	}
 

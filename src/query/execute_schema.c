@@ -3757,10 +3757,21 @@ do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const ch
       return err;
     }
 
-  /* Create auxiliary HNSW graph table (inheriting parent table TDE). */
-  snprintf (sql_buf, sizeof (sql_buf),
-	    "CREATE TABLE %s (node_key BIGINT PRIMARY KEY, row_oid_u64 BIGINT UNIQUE, node_blob BIT VARYING)%s",
-	    graph_table, tde_clause);
+  /* Create auxiliary HNSW graph table (inheriting parent table TDE).
+   * OPT-3 / H-6: For dense HNSW CREATE VECTOR INDEX, defer PK & UNIQUE B+Tree creation until after
+   * heap-only bulk load so CUBRID builds both B+Trees via bottom-up sorted bulk load (btree_load_index). */
+  if (!is_sparse_index)
+    {
+      snprintf (sql_buf, sizeof (sql_buf),
+		"CREATE TABLE %s (node_key BIGINT NOT NULL, row_oid_u64 BIGINT, node_blob BIT VARYING)%s",
+		graph_table, tde_clause);
+    }
+  else
+    {
+      snprintf (sql_buf, sizeof (sql_buf),
+		"CREATE TABLE %s (node_key BIGINT PRIMARY KEY, row_oid_u64 BIGINT UNIQUE, node_blob BIT VARYING)%s",
+		graph_table, tde_clause);
+    }
   err = vector_exec_local_ddl_or_dml (sql_buf);
   if (err != NO_ERROR)
     {
@@ -3849,6 +3860,24 @@ do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const ch
   /* Build HNSW/SPARSE_INV index on server from heap & warm VectorGraphCache. */
   err = vector_index_build (cls_oid, attr_id, dim, metric, m, ef_construction, packed_quant,
 			    index_id, index_name, meta_table, graph_table);
+  if (err == NO_ERROR && !is_sparse_index)
+    {
+      /* OPT-3 / H-6 / H-7: Build PK and UNIQUE B+Trees in bottom-up sorted bulk mode after heap load. */
+      snprintf (sql_buf, sizeof (sql_buf), "ALTER TABLE %s ADD PRIMARY KEY (node_key)", graph_table);
+      err = vector_exec_local_ddl_or_dml (sql_buf);
+      if (err == NO_ERROR)
+	{
+	  snprintf (sql_buf, sizeof (sql_buf),
+		    "CREATE UNIQUE INDEX u_vec_%016llx_ro ON %s (row_oid_u64)",
+		    (unsigned long long) index_id, graph_table);
+	  err = vector_exec_local_ddl_or_dml (sql_buf);
+	}
+      if (err != NO_ERROR)
+	{
+	  /* H-7: Drop server registry handle on deferred DDL failure so no handle with NULL BTIDs remains. */
+	  (void) vector_index_drop (index_name, index_id);
+	}
+    }
   return err;
 }
 

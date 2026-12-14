@@ -117,6 +117,8 @@ namespace cubvector
     float eval_dist_to_query (const hnsw_node_record &l0_node) const noexcept;
     float eval_dist_raw_to_query (const uint8_t *vec_ptr, size_t vec_len,
 				  float node_qmin, float node_qscale) const noexcept;
+    float eval_flat_dist_1x (const FlatGraphSnapshot &snap, node_id_t id) const noexcept;
+    void eval_flat_dist_4x (const FlatGraphSnapshot &snap, const node_id_t ids[4], float out[4]) const noexcept;
     void release_visited_table () noexcept;
     void flush_snap_hits () noexcept;
     bool visited_test_and_set (node_id_t id);
@@ -130,9 +132,17 @@ namespace cubvector
 
     vector_index_meta meta_;
     std::vector<float> query_fp32_;
+    float query_fp32_norm_inv_ = 0.0f;
     std::vector<int8_t> query_int8_;
     float query_qmin_ = 0.0f;
     float query_qscale_ = 0.0f;
+    /* OPT-1: 7-bit unsigned query representation for overflow-free AVX2 VPMADDUBSW INT8 search */
+    std::vector<uint8_t> query_u7_;
+    float query_u7_min_ = 0.0f;
+    float query_u7_scale_ = 0.0f;
+    int32_t query_u7_sum_ = 0;
+    double query_u7_norm_sq_ = 0.0;
+    float query_u7_norm_inv_ = 0.0f;
     std::vector<float> query_pq_lut_;
     std::vector<uint8_t> query_bq1_;
     std::vector<float> query_bq1_lut_;

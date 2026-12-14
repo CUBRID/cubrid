@@ -41,6 +41,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -137,10 +138,15 @@ namespace cubvector
 					  const std::vector<hnsw_node_record> &nodes,
 					  std::vector<std::pair<int64_t, OID>> *out_slot_oids) noexcept;
 
-    /* Helper for resolving auxiliary table OID/HFID/BTID handles by table name on the server. */
+    /* Helper for resolving auxiliary table OID/HFID/BTID handles by table name on the server.
+     * OPT-3: allow_deferred_graph_btids permits NULL graph PK/UNIQUE BTIDs during heap-only bulk load;
+     * ensure_graph_btids_resolved() lazily populates them once after deferred DDL creates the B+Trees. */
     static int resolve_handles (cubthread::entry *thread_p, uint64_t index_id,
 				const char *meta_table_name, const char *graph_table_name,
-				aux_table_handles &out_handles) noexcept;
+				aux_table_handles &out_handles,
+				bool allow_deferred_graph_btids = false) noexcept;
+
+    void invalidate_local_cache () noexcept override;
 
     /* Canonical (level, node_id) 64-bit sort key for graph PK. */
     static int64_t pack_node_key (int16_t level, node_id_t node_id) noexcept
@@ -156,7 +162,13 @@ namespace cubvector
 				  int16_t *out_max_level_hint = nullptr) noexcept;
 
   private:
+    int ensure_graph_btids_resolved (cubthread::entry *thread_p,
+				     BTID *out_pk_btid = nullptr,
+				     BTID *out_rowoid_btid = nullptr) noexcept;
+
     aux_table_handles handles_;
+    mutable std::shared_mutex btid_mu_;
+    bool graph_btids_ready_ = false;
     std::atomic<int64_t> next_node_id_{1};
     std::atomic<bool> next_node_id_inited_{false};
 

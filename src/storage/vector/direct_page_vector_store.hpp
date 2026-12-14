@@ -100,6 +100,7 @@ namespace cubvector
     void invalidate_local_cache () noexcept override
     {
       invalidate_slot_directory ();
+      backing_.invalidate_local_cache ();
     }
 
   private:

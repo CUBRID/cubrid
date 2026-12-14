@@ -94,6 +94,11 @@ namespace cubvector
     std::vector<uint8_t> l0_deleted;     /* size num_nodes + 1 */
     std::vector<float> l0_qmins;         /* size num_nodes + 1 (INT8 only) */
     std::vector<float> l0_qscales;       /* size num_nodes + 1 (INT8 only) */
+    /* OPT-1 / H-4: Conditional precomputed per-node distance metadata (allocated only when metric uses it). */
+    std::vector<float> l0_norm_inv;      /* size num_nodes + 1 (COSINE for INT8/FP16/FP32) */
+    std::vector<float> l0_norm_sq;       /* size num_nodes + 1 (L2 for INT8 only) */
+    std::vector<int32_t> l0_sum_b;       /* size num_nodes + 1 (INT8 COSINE/L2/NEG_IP) */
+    std::vector<float> l0_cb;            /* size num_nodes + 1 (INT8 COSINE/L2/NEG_IP: q_min + 127*q_scale) */
 
     /* Compact upper-level CSR slices (upper_levels[lv - 1] for lv >= 1). */
     struct upper_level_data

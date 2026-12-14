@@ -320,8 +320,89 @@ namespace cubvector
   }
 
   AuxTableVectorStore::AuxTableVectorStore (const aux_table_handles &handles)
-    : handles_ (handles)
+    : handles_ (handles),
+      graph_btids_ready_ (!BTID_IS_NULL (&handles_.graph_pk_btid) && !BTID_IS_NULL (&handles_.graph_rowoid_btid))
   {
+  }
+
+  void
+  AuxTableVectorStore::invalidate_local_cache () noexcept
+  {
+    std::unique_lock<std::shared_mutex> lk (btid_mu_);
+    graph_btids_ready_ = false;
+    BTID_SET_NULL (&handles_.graph_pk_btid);
+    BTID_SET_NULL (&handles_.graph_rowoid_btid);
+  }
+
+  int
+  AuxTableVectorStore::ensure_graph_btids_resolved (cubthread::entry *thread_p,
+						    BTID *out_pk_btid,
+						    BTID *out_rowoid_btid) noexcept
+  {
+    {
+      std::shared_lock<std::shared_mutex> lk (btid_mu_);
+      if (graph_btids_ready_)
+	{
+	  if (out_pk_btid != nullptr)
+	    {
+	      *out_pk_btid = handles_.graph_pk_btid;
+	    }
+	  if (out_rowoid_btid != nullptr)
+	    {
+	      *out_rowoid_btid = handles_.graph_rowoid_btid;
+	    }
+	  return NO_ERROR;
+	}
+    }
+    try
+      {
+	std::unique_lock<std::shared_mutex> lk (btid_mu_);
+	if (!graph_btids_ready_)
+	  {
+	    HFID hfid_tmp = HFID_INITIALIZER;
+	    std::vector<ATTR_ID> col_ids;
+	    std::vector<BTID> btids;
+	    std::vector<int> first_def_orders;
+	    if (resolve_table_layout (thread_p, handles_.graph_cls_oid, hfid_tmp,
+				      col_ids, btids, first_def_orders) != NO_ERROR)
+	      {
+		return ER_FAILED;
+	      }
+	    BTID pk_btid = BTID_INITIALIZER;
+	    BTID rowoid_btid = BTID_INITIALIZER;
+	    for (size_t i = 0; i < btids.size (); ++i)
+	      {
+		if (first_def_orders[i] == 0)
+		  {
+		    pk_btid = btids[i];
+		  }
+		else if (first_def_orders[i] == 1)
+		  {
+		    rowoid_btid = btids[i];
+		  }
+	      }
+	    if (BTID_IS_NULL (&pk_btid) || BTID_IS_NULL (&rowoid_btid))
+	      {
+		return ER_FAILED;
+	      }
+	    handles_.graph_pk_btid = pk_btid;
+	    handles_.graph_rowoid_btid = rowoid_btid;
+	    graph_btids_ready_ = true;
+	  }
+	if (out_pk_btid != nullptr)
+	  {
+	    *out_pk_btid = handles_.graph_pk_btid;
+	  }
+	if (out_rowoid_btid != nullptr)
+	  {
+	    *out_rowoid_btid = handles_.graph_rowoid_btid;
+	  }
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
   }
 
   void
@@ -497,7 +578,8 @@ namespace cubvector
   int
   AuxTableVectorStore::resolve_handles (cubthread::entry *thread_p, uint64_t index_id,
 					const char *meta_table_name, const char *graph_table_name,
-					aux_table_handles &out_handles) noexcept
+					aux_table_handles &out_handles,
+					bool allow_deferred_graph_btids) noexcept
   {
     try
       {
@@ -559,7 +641,8 @@ namespace cubvector
 		out_handles.graph_rowoid_btid = graph_btids[i];
 	      }
 	  }
-	if (BTID_IS_NULL (&out_handles.graph_pk_btid) || BTID_IS_NULL (&out_handles.graph_rowoid_btid))
+	if (!allow_deferred_graph_btids
+	    && (BTID_IS_NULL (&out_handles.graph_pk_btid) || BTID_IS_NULL (&out_handles.graph_rowoid_btid)))
 	  {
 	    return ER_FAILED;
 	  }
@@ -806,7 +889,11 @@ namespace cubvector
 
 	OID inst_oid = OID_INITIALIZER;
 	OID cls_oid = handles_.graph_cls_oid;
-	BTID pk_btid = handles_.graph_pk_btid;
+	BTID pk_btid = BTID_INITIALIZER;
+	if (ensure_graph_btids_resolved (thread_p, &pk_btid, nullptr) != NO_ERROR)
+	  {
+	    return ER_FAILED;
+	  }
 	BTREE_SEARCH bres = xbtree_find_unique (thread_p, &pk_btid, S_SELECT, &key, &cls_oid, &inst_oid, false);
 	if (bres == BTREE_ERROR_OCCURRED)
 	  {
@@ -944,7 +1031,11 @@ namespace cubvector
 	OID inst_oid = OID_INITIALIZER;
 	OID cls_oid = handles_.graph_cls_oid;
 	HFID hfid = handles_.graph_hfid;
-	BTID pk_btid = handles_.graph_pk_btid;
+	BTID pk_btid = BTID_INITIALIZER;
+	if (ensure_graph_btids_resolved (thread_p, &pk_btid, nullptr) != NO_ERROR)
+	  {
+	    return ER_FAILED;
+	  }
 	BTREE_SEARCH bres = xbtree_find_unique (thread_p, &pk_btid, S_UPDATE, &key_val, &cls_oid, &inst_oid, false);
 	if (bres == BTREE_ERROR_OCCURRED)
 	  {
@@ -1279,7 +1370,11 @@ namespace cubvector
 
 	OID inst_oid = OID_INITIALIZER;
 	OID cls_oid = handles_.graph_cls_oid;
-	BTID idx_btid = handles_.graph_rowoid_btid;
+	BTID idx_btid = BTID_INITIALIZER;
+	if (ensure_graph_btids_resolved (thread_p, nullptr, &idx_btid) != NO_ERROR)
+	  {
+	    return ER_FAILED;
+	  }
 	/* Called under writer X_LOCK: use S_UPDATE + latest-version modify scancache so neighbor updates
 	 * committed by another writer while we waited on acquire_write_lock() are always visible. */
 	BTREE_SEARCH bres = xbtree_find_unique (thread_p, &idx_btid, S_UPDATE, &key, &cls_oid, &inst_oid, false);
@@ -1369,7 +1464,11 @@ namespace cubvector
 
 	    OID inst_oid = OID_INITIALIZER;
 	    OID cls_oid = handles_.graph_cls_oid;
-	    BTID pk_btid = handles_.graph_pk_btid;
+	    BTID pk_btid = BTID_INITIALIZER;
+	    if (ensure_graph_btids_resolved (thread_p, &pk_btid, nullptr) != NO_ERROR)
+	      {
+		return ER_FAILED;
+	      }
 	    BTREE_SEARCH bres = xbtree_find_unique (thread_p, &pk_btid, S_UPDATE, &key, &cls_oid, &inst_oid, false);
 	    if (bres == BTREE_ERROR_OCCURRED)
 	      {

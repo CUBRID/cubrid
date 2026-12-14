@@ -748,7 +748,9 @@ namespace cubvector
 	  }
 
 	aux_table_handles aux;
-	int err = AuxTableVectorStore::resolve_handles (thread_p, index_id, meta_table, graph_table, aux);
+	const bool allow_deferred_btids = (quantization != static_cast<uint8_t> (elem_type::SPARSE_FP32));
+	int err = AuxTableVectorStore::resolve_handles (thread_p, index_id, meta_table, graph_table, aux,
+							allow_deferred_btids);
 	if (err != NO_ERROR)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
@@ -1120,10 +1122,13 @@ namespace cubvector
 	  }
 
 	active_rebuilds_.fetch_add (1, std::memory_order_acq_rel);
+	/* H-10: Force concurrent readers off the fast_readers path for the entire rebuild + swap commit window. */
+	handle->rebuild_or_swap_active.fetch_add (1, std::memory_order_seq_cst);
 	struct RebuildGuard
 	{
 	  std::shared_ptr<VectorIndexHandle> h;
 	  std::atomic<uint32_t> *active_cnt = nullptr;
+	  bool swap_handed_off = false;
 	  ~RebuildGuard ()
 	  {
 	    if (h != nullptr)
@@ -1135,13 +1140,17 @@ namespace cubvector
 		}
 		h->rebuild_phase.store (0, std::memory_order_release);
 		h->rebuild_in_progress.store (false, std::memory_order_release);
+		if (!swap_handed_off)
+		  {
+		    h->rebuild_or_swap_active.fetch_sub (1, std::memory_order_seq_cst);
+		  }
 	      }
 	    if (active_cnt != nullptr)
 	      {
 		active_cnt->fetch_sub (1, std::memory_order_acq_rel);
 	      }
 	  }
-	} guard { handle, &active_rebuilds_ };
+	} guard { handle, &active_rebuilds_, false };
 
 	/* Phase A: Resolve Shadow Store & activate dual-write capture queue (NO X_LOCK on OLD store). */
 	aux_table_handles shadow_aux;
@@ -1460,6 +1469,12 @@ namespace cubvector
 	      }
 	  }
 
+	/* H-10: Drain any lock-free fast-path readers that entered before Phase A set rebuild_or_swap_active. */
+	while (handle->fast_readers.load (std::memory_order_seq_cst) > 0)
+	  {
+	    std::this_thread::yield ();
+	  }
+
 	/* Drain final_batch and replay into shadow_store BEFORE taking exclusive reg_mu_
 	 * (SCH_M_LOCK on old meta/graph already blocks any new writers to the old tables,
 	 * avoiding any AB-BA lock inversion between reg_mu_ and CUBRID lock/page latches). */
@@ -1480,6 +1495,7 @@ namespace cubvector
 
 	PendingStoreSwap swap_rec;
 	swap_rec.index_id = index_id;
+	swap_rec.handle = handle;
 	{
 	  std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
 	  COPY_OID (&swap_rec.old_meta_cls_oid, &handle->meta_cls_oid);
@@ -1519,6 +1535,7 @@ namespace cubvector
 	    auto &entry = tx_deltas_[thread_p->tran_index];
 	    entry.invalidate_on_abort.push_back (index_id);
 	    entry.pending_swaps.push_back (std::move (swap_rec));
+	    guard.swap_handed_off = true;
 	  }
 
 	if (vector_graph_cache_get () != nullptr)
@@ -1611,6 +1628,17 @@ namespace cubvector
 	  }
 
 	reg_lock.unlock ();
+
+	if (target != nullptr)
+	  {
+	    /* H-10: Force any concurrent fast-path readers to fall back to SCH_S_LOCK and drain
+	     * in-flight fast readers BEFORE execute_schema.c drops the auxiliary tables. */
+	    target->rebuild_or_swap_active.fetch_add (1, std::memory_order_seq_cst);
+	    while (target->fast_readers.load (std::memory_order_seq_cst) > 0)
+	      {
+		std::this_thread::yield ();
+	      }
+	  }
 
 	if (resolved_id != 0 && vector_graph_cache_get () != nullptr)
 	  {
@@ -2290,18 +2318,21 @@ namespace cubvector
 	}
 	for (const auto &ps : pending_swaps)
 	  {
-	    std::shared_ptr<VectorIndexHandle> h;
-	    {
-	      std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
-	      auto hit = by_id_.find (ps.index_id);
-	      if (hit != by_id_.end ())
-		{
-		  h = hit->second;
-		}
-	    }
+	    std::shared_ptr<VectorIndexHandle> h = ps.handle;
+	    if (h == nullptr)
+	      {
+		std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+		auto hit = by_id_.find (ps.index_id);
+		if (hit != by_id_.end ())
+		  {
+		    h = hit->second;
+		  }
+	      }
 	    if (h != nullptr)
 	      {
 		h->commit_pending_swap ();
+		/* H-10: Swap transaction is now committed; re-enable lock-free fast-path readers. */
+		h->rebuild_or_swap_active.fetch_sub (1, std::memory_order_seq_cst);
 	      }
 	    if (vector_graph_cache_get () != nullptr)
 	      {
@@ -2394,45 +2425,72 @@ namespace cubvector
 	    std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
 	    for (const auto &ps : pending_swaps)
 	      {
+		std::shared_ptr<VectorIndexHandle> h;
 		auto hit = by_id_.find (ps.index_id);
-		if (hit == by_id_.end () || hit->second == nullptr)
+		if (hit != by_id_.end () && hit->second != nullptr)
 		  {
-		    continue;
+		    h = hit->second;
+		    if (!OID_ISNULL (&h->meta_cls_oid))
+		      {
+			aux_oid_to_index_id_.erase (pack_oid (h->meta_cls_oid));
+		      }
+		    if (!OID_ISNULL (&h->graph_cls_oid))
+		      {
+			aux_oid_to_index_id_.erase (pack_oid (h->graph_cls_oid));
+		      }
+		    COPY_OID (&h->meta_cls_oid, &ps.old_meta_cls_oid);
+		    COPY_OID (&h->graph_cls_oid, &ps.old_graph_cls_oid);
+		    if (!OID_ISNULL (&h->meta_cls_oid))
+		      {
+			aux_oid_to_index_id_[pack_oid (h->meta_cls_oid)] = ps.index_id;
+		      }
+		    if (!OID_ISNULL (&h->graph_cls_oid))
+		      {
+			aux_oid_to_index_id_[pack_oid (h->graph_cls_oid)] = ps.index_id;
+		      }
+		    h->meta_table = ps.old_meta_table;
+		    h->graph_table = ps.old_graph_table;
+		    h->version_epoch.store (ps.old_epoch, std::memory_order_release);
+		    h->abort_pending_swap ();
 		  }
-		auto &h = hit->second;
-		if (!OID_ISNULL (&h->meta_cls_oid))
+		else if (ps.handle != nullptr)
 		  {
-		    aux_oid_to_index_id_.erase (pack_oid (h->meta_cls_oid));
+		    h = ps.handle;
+		    h->abort_pending_swap ();
 		  }
-		if (!OID_ISNULL (&h->graph_cls_oid))
+		if (h != nullptr)
 		  {
-		    aux_oid_to_index_id_.erase (pack_oid (h->graph_cls_oid));
+		    /* H-10: Swap transaction aborted and old store restored; re-enable fast-path readers. */
+		    h->rebuild_or_swap_active.fetch_sub (1, std::memory_order_seq_cst);
 		  }
-		COPY_OID (&h->meta_cls_oid, &ps.old_meta_cls_oid);
-		COPY_OID (&h->graph_cls_oid, &ps.old_graph_cls_oid);
-		if (!OID_ISNULL (&h->meta_cls_oid))
-		  {
-		    aux_oid_to_index_id_[pack_oid (h->meta_cls_oid)] = ps.index_id;
-		  }
-		if (!OID_ISNULL (&h->graph_cls_oid))
-		  {
-		    aux_oid_to_index_id_[pack_oid (h->graph_cls_oid)] = ps.index_id;
-		  }
-		h->meta_table = ps.old_meta_table;
-		h->graph_table = ps.old_graph_table;
-		h->version_epoch.store (ps.old_epoch, std::memory_order_release);
-		h->abort_pending_swap ();
 	      }
 	  }
 	if (delta != nullptr)
 	  {
 	    delta->discard ();
 	  }
-	if (vector_graph_cache_get () != nullptr)
+	if (!to_invalidate.empty ())
 	  {
 	    for (uint64_t idx_id : to_invalidate)
 	      {
-		vector_graph_cache_get ()->invalidate_index (idx_id);
+		std::shared_ptr<IVectorIndexStore> store_pin;
+		{
+		  std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+		  auto hit = by_id_.find (idx_id);
+		  if (hit != by_id_.end () && hit->second != nullptr)
+		    {
+		      store_pin = hit->second->get_store ();
+		    }
+		}
+		if (store_pin != nullptr)
+		  {
+		    /* H-8: Clear any lazily resolved uncommitted BTIDs or slot directory entries on abort. */
+		    store_pin->invalidate_local_cache ();
+		  }
+		if (vector_graph_cache_get () != nullptr)
+		  {
+		    vector_graph_cache_get ()->invalidate_index (idx_id);
+		  }
 	      }
 	  }
       }

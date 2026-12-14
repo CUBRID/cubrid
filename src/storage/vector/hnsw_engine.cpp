@@ -512,6 +512,437 @@ namespace cubvector
 				query_pq_lut_, query_bq1_, query_bq1_lut_, query_bq1_norm_);
   }
 
+  float hnsw_iter_state::eval_flat_dist_1x (const FlatGraphSnapshot &snap, node_id_t id) const noexcept
+  {
+    const size_t idx = static_cast<size_t> (id);
+    const distance_metric metric = meta_.metric;
+    const uint8_t q = meta_.quantization;
+    const uint16_t dim = meta_.dim;
+    const bool snap_int8 = !snap.l0_qmins.empty ();
+    auto fallback = [&] () noexcept -> float {
+      const float qmin = snap_int8 ? snap.l0_qmins[idx] : 0.0f;
+      const float qscale = snap_int8 ? snap.l0_qscales[idx] : 0.0f;
+      return eval_dist_raw_to_query (snap.l0_vec_ptr (id), snap.vec_bytes_len, qmin, qscale);
+    };
+
+    /* H-1: Only COSINE, L2, NEG_INNER_PRODUCT use dot/l2_sq fast paths; L1/HAMMING/JACCARD/PQ8/BQ1 stay on exact kernels. */
+    if (metric != distance_metric::COSINE && metric != distance_metric::L2
+	&& metric != distance_metric::NEG_INNER_PRODUCT)
+      {
+	return fallback ();
+      }
+
+    const simd_ops &ops = get_simd_ops ();
+    if (q == static_cast<uint8_t> (elem_type::INT8))
+      {
+	if (query_u7_.empty () || snap.l0_sum_b.empty () || snap.l0_cb.empty () || snap.vec_bytes_len < dim)
+	  {
+	    return fallback ();
+	  }
+	const int32_t idot = ops.dot_u7_i8 (query_u7_.data (),
+					    reinterpret_cast<const int8_t *> (snap.l0_vec_ptr (id)), dim);
+	const double cq = static_cast<double> (query_u7_min_);
+	const double sq = static_cast<double> (query_u7_scale_);
+	const double cb = static_cast<double> (snap.l0_cb[idx]);
+	const double sb = static_cast<double> (snap.l0_qscales[idx]);
+	const double dot = static_cast<double> (dim) * cq * cb
+			   + cq * sb * static_cast<double> (snap.l0_sum_b[idx])
+			   + sq * cb * static_cast<double> (query_u7_sum_)
+			   + sq * sb * static_cast<double> (idot);
+	if (metric == distance_metric::COSINE)
+	  {
+	    if (snap.l0_norm_inv.empty ())
+	      {
+		return fallback ();
+	      }
+	    const float nb_inv = snap.l0_norm_inv[idx];
+	    if (query_u7_norm_inv_ == 0.0f || nb_inv == 0.0f || !std::isfinite (dot))
+	      {
+		return fallback ();
+	      }
+	    double sim = dot * static_cast<double> (query_u7_norm_inv_) * static_cast<double> (nb_inv);
+	    if (!std::isfinite (sim))
+	      {
+		return fallback ();
+	      }
+	    if (sim > 1.0)
+	      {
+		sim = 1.0;
+	      }
+	    else if (sim < -1.0)
+	      {
+		sim = -1.0;
+	      }
+	    return static_cast<float> (1.0 - sim);
+	  }
+	if (metric == distance_metric::L2)
+	  {
+	    if (snap.l0_norm_sq.empty ())
+	      {
+		return fallback ();
+	      }
+	    const float nb_sq = snap.l0_norm_sq[idx];
+	    if (!std::isfinite (dot) || !std::isfinite (nb_sq) || !std::isfinite (query_u7_norm_sq_))
+	      {
+		return fallback ();
+	      }
+	    const double l2_sq = query_u7_norm_sq_ + static_cast<double> (nb_sq) - 2.0 * dot;
+	    return (l2_sq > 0.0) ? static_cast<float> (std::sqrt (l2_sq)) : 0.0f;
+	  }
+	return std::isfinite (dot) ? static_cast<float> (-dot) : fallback ();
+      }
+
+    if (q == static_cast<uint8_t> (elem_type::FP16))
+      {
+	if (metric == distance_metric::COSINE && !snap.l0_norm_inv.empty ()
+	    && ops.neg_ip_fp16_fp32 != nullptr
+	    && snap.vec_bytes_len >= static_cast<size_t> (dim) * sizeof (uint16_t))
+	  {
+	    const float nb_inv = snap.l0_norm_inv[idx];
+	    if (query_fp32_norm_inv_ == 0.0f || nb_inv == 0.0f)
+	      {
+		return fallback ();
+	      }
+	    const float dot = -ops.neg_ip_fp16_fp32 (reinterpret_cast<const uint16_t *> (snap.l0_vec_ptr (id)),
+						     query_fp32_.data (), dim);
+	    if (!std::isfinite (dot))
+	      {
+		return fallback ();
+	      }
+	    double sim = static_cast<double> (dot) * static_cast<double> (query_fp32_norm_inv_)
+			 * static_cast<double> (nb_inv);
+	    if (!std::isfinite (sim))
+	      {
+		return fallback ();
+	      }
+	    if (sim > 1.0)
+	      {
+		sim = 1.0;
+	      }
+	    else if (sim < -1.0)
+	      {
+		sim = -1.0;
+	      }
+	    return static_cast<float> (1.0 - sim);
+	  }
+	return fallback ();
+      }
+
+    if (q == static_cast<uint8_t> (elem_type::FP32))
+      {
+	if (metric == distance_metric::COSINE && !snap.l0_norm_inv.empty ()
+	    && snap.vec_bytes_len >= static_cast<size_t> (dim) * sizeof (float))
+	  {
+	    const float nb_inv = snap.l0_norm_inv[idx];
+	    if (query_fp32_norm_inv_ == 0.0f || nb_inv == 0.0f)
+	      {
+		return fallback ();
+	      }
+	    const float dot = -ops.neg_ip_fp32 (reinterpret_cast<const float *> (snap.l0_vec_ptr (id)),
+						query_fp32_.data (), dim);
+	    if (!std::isfinite (dot))
+	      {
+		return fallback ();
+	      }
+	    double sim = static_cast<double> (dot) * static_cast<double> (query_fp32_norm_inv_)
+			 * static_cast<double> (nb_inv);
+	    if (!std::isfinite (sim))
+	      {
+		return fallback ();
+	      }
+	    if (sim > 1.0)
+	      {
+		sim = 1.0;
+	      }
+	    else if (sim < -1.0)
+	      {
+		sim = -1.0;
+	      }
+	    return static_cast<float> (1.0 - sim);
+	  }
+	return fallback ();
+      }
+
+    return fallback ();
+  }
+
+  void hnsw_iter_state::eval_flat_dist_4x (const FlatGraphSnapshot &snap, const node_id_t ids[4],
+					   float out[4]) const noexcept
+  {
+    const distance_metric metric = meta_.metric;
+    const uint8_t q = meta_.quantization;
+    const uint16_t dim = meta_.dim;
+    const bool snap_int8 = !snap.l0_qmins.empty ();
+    auto fallback_lane = [&] (int k) noexcept -> float {
+      const node_id_t nid = ids[k];
+      const size_t idx = static_cast<size_t> (nid);
+      const float qmin = snap_int8 ? snap.l0_qmins[idx] : 0.0f;
+      const float qscale = snap_int8 ? snap.l0_qscales[idx] : 0.0f;
+      return eval_dist_raw_to_query (snap.l0_vec_ptr (nid), snap.vec_bytes_len, qmin, qscale);
+    };
+
+    /* H-1: L1 / HAMMING / JACCARD / PQ8 / BQ1 stay on existing exact kernels. */
+    if (metric != distance_metric::COSINE && metric != distance_metric::L2
+	&& metric != distance_metric::NEG_INNER_PRODUCT)
+      {
+	for (int k = 0; k < 4; ++k)
+	  {
+	    out[k] = fallback_lane (k);
+	  }
+	return;
+      }
+
+    const simd_ops &ops = get_simd_ops ();
+    if (q == static_cast<uint8_t> (elem_type::INT8))
+      {
+	if (query_u7_.empty () || snap.l0_sum_b.empty () || snap.l0_cb.empty () || snap.vec_bytes_len < dim
+	    || (metric == distance_metric::COSINE && snap.l0_norm_inv.empty ())
+	    || (metric == distance_metric::L2 && snap.l0_norm_sq.empty ()))
+	  {
+	    for (int k = 0; k < 4; ++k)
+	      {
+		out[k] = fallback_lane (k);
+	      }
+	    return;
+	  }
+	int32_t idots[4];
+	ops.dot_u7_i8_4x (query_u7_.data (),
+			  reinterpret_cast<const int8_t *> (snap.l0_vec_ptr (ids[0])),
+			  reinterpret_cast<const int8_t *> (snap.l0_vec_ptr (ids[1])),
+			  reinterpret_cast<const int8_t *> (snap.l0_vec_ptr (ids[2])),
+			  reinterpret_cast<const int8_t *> (snap.l0_vec_ptr (ids[3])),
+			  dim, idots);
+	const double cq = static_cast<double> (query_u7_min_);
+	const double sq = static_cast<double> (query_u7_scale_);
+	const double dim_cq = static_cast<double> (dim) * cq;
+	const double sq_sum_q = sq * static_cast<double> (query_u7_sum_);
+	for (int k = 0; k < 4; ++k)
+	  {
+	    const size_t idx = static_cast<size_t> (ids[k]);
+	    const double cb = static_cast<double> (snap.l0_cb[idx]);
+	    const double sb = static_cast<double> (snap.l0_qscales[idx]);
+	    const double dot = dim_cq * cb
+			       + cq * sb * static_cast<double> (snap.l0_sum_b[idx])
+			       + sq_sum_q * cb
+			       + sq * sb * static_cast<double> (idots[k]);
+	    if (metric == distance_metric::COSINE)
+	      {
+		const float nb_inv = snap.l0_norm_inv[idx];
+		if (query_u7_norm_inv_ == 0.0f || nb_inv == 0.0f || !std::isfinite (dot))
+		  {
+		    out[k] = fallback_lane (k);
+		  }
+		else
+		  {
+		    double sim = dot * static_cast<double> (query_u7_norm_inv_) * static_cast<double> (nb_inv);
+		    if (!std::isfinite (sim))
+		      {
+			out[k] = fallback_lane (k);
+		      }
+		    else
+		      {
+			if (sim > 1.0)
+			  {
+			    sim = 1.0;
+			  }
+			else if (sim < -1.0)
+			  {
+			    sim = -1.0;
+			  }
+			out[k] = static_cast<float> (1.0 - sim);
+		      }
+		  }
+	      }
+	    else if (metric == distance_metric::L2)
+	      {
+		const float nb_sq = snap.l0_norm_sq[idx];
+		if (!std::isfinite (dot) || !std::isfinite (nb_sq) || !std::isfinite (query_u7_norm_sq_))
+		  {
+		    out[k] = fallback_lane (k);
+		  }
+		else
+		  {
+		    const double l2_sq = query_u7_norm_sq_ + static_cast<double> (nb_sq) - 2.0 * dot;
+		    out[k] = (l2_sq > 0.0) ? static_cast<float> (std::sqrt (l2_sq)) : 0.0f;
+		  }
+	      }
+	    else
+	      {
+		out[k] = std::isfinite (dot) ? static_cast<float> (-dot) : fallback_lane (k);
+	      }
+	  }
+	return;
+      }
+
+    if (q == static_cast<uint8_t> (elem_type::FP16))
+      {
+	if (snap.vec_bytes_len < static_cast<size_t> (dim) * sizeof (uint16_t))
+	  {
+	    for (int k = 0; k < 4; ++k)
+	      {
+		out[k] = fallback_lane (k);
+	      }
+	    return;
+	  }
+	const uint16_t *p0 = reinterpret_cast<const uint16_t *> (snap.l0_vec_ptr (ids[0]));
+	const uint16_t *p1 = reinterpret_cast<const uint16_t *> (snap.l0_vec_ptr (ids[1]));
+	const uint16_t *p2 = reinterpret_cast<const uint16_t *> (snap.l0_vec_ptr (ids[2]));
+	const uint16_t *p3 = reinterpret_cast<const uint16_t *> (snap.l0_vec_ptr (ids[3]));
+	if (metric == distance_metric::L2)
+	  {
+	    /* H-2: Direct L2^2 accumulation (never ||q||^2+||b||^2-2*dot for FP16/FP32). */
+	    float sqs[4];
+	    ops.l2_sq_fp16_fp32_4x (query_fp32_.data (), p0, p1, p2, p3, dim, sqs);
+	    for (int k = 0; k < 4; ++k)
+	      {
+		if (!std::isfinite (sqs[k]))
+		  {
+		    out[k] = fallback_lane (k);
+		  }
+		else
+		  {
+		    out[k] = (sqs[k] > 0.0f) ? std::sqrt (sqs[k]) : 0.0f;
+		  }
+	      }
+	    return;
+	  }
+	if (metric == distance_metric::COSINE && snap.l0_norm_inv.empty ())
+	  {
+	    for (int k = 0; k < 4; ++k)
+	      {
+		out[k] = fallback_lane (k);
+	      }
+	    return;
+	  }
+	float dots[4];
+	ops.dot_fp16_fp32_4x (query_fp32_.data (), p0, p1, p2, p3, dim, dots);
+	if (metric == distance_metric::NEG_INNER_PRODUCT)
+	  {
+	    for (int k = 0; k < 4; ++k)
+	      {
+		out[k] = std::isfinite (dots[k]) ? -dots[k] : fallback_lane (k);
+	      }
+	    return;
+	  }
+	for (int k = 0; k < 4; ++k)
+	  {
+	    const float nb_inv = snap.l0_norm_inv[static_cast<size_t> (ids[k])];
+	    if (query_fp32_norm_inv_ == 0.0f || nb_inv == 0.0f || !std::isfinite (dots[k]))
+	      {
+		out[k] = fallback_lane (k);
+	      }
+	    else
+	      {
+		double sim = static_cast<double> (dots[k]) * static_cast<double> (query_fp32_norm_inv_)
+			     * static_cast<double> (nb_inv);
+		if (!std::isfinite (sim))
+		  {
+		    out[k] = fallback_lane (k);
+		  }
+		else
+		  {
+		    if (sim > 1.0)
+		      {
+			sim = 1.0;
+		      }
+		    else if (sim < -1.0)
+		      {
+			sim = -1.0;
+		      }
+		    out[k] = static_cast<float> (1.0 - sim);
+		  }
+	      }
+	  }
+	return;
+      }
+
+    if (q == static_cast<uint8_t> (elem_type::FP32))
+      {
+	if (snap.vec_bytes_len < static_cast<size_t> (dim) * sizeof (float))
+	  {
+	    for (int k = 0; k < 4; ++k)
+	      {
+		out[k] = fallback_lane (k);
+	      }
+	    return;
+	  }
+	const float *p0 = reinterpret_cast<const float *> (snap.l0_vec_ptr (ids[0]));
+	const float *p1 = reinterpret_cast<const float *> (snap.l0_vec_ptr (ids[1]));
+	const float *p2 = reinterpret_cast<const float *> (snap.l0_vec_ptr (ids[2]));
+	const float *p3 = reinterpret_cast<const float *> (snap.l0_vec_ptr (ids[3]));
+	if (metric == distance_metric::L2)
+	  {
+	    float sqs[4];
+	    ops.l2_sq_fp32_4x (query_fp32_.data (), p0, p1, p2, p3, dim, sqs);
+	    for (int k = 0; k < 4; ++k)
+	      {
+		if (!std::isfinite (sqs[k]))
+		  {
+		    out[k] = fallback_lane (k);
+		  }
+		else
+		  {
+		    out[k] = (sqs[k] > 0.0f) ? std::sqrt (sqs[k]) : 0.0f;
+		  }
+	      }
+	    return;
+	  }
+	if (metric == distance_metric::COSINE && snap.l0_norm_inv.empty ())
+	  {
+	    for (int k = 0; k < 4; ++k)
+	      {
+		out[k] = fallback_lane (k);
+	      }
+	    return;
+	  }
+	float dots[4];
+	ops.dot_fp32_4x (query_fp32_.data (), p0, p1, p2, p3, dim, dots);
+	if (metric == distance_metric::NEG_INNER_PRODUCT)
+	  {
+	    for (int k = 0; k < 4; ++k)
+	      {
+		out[k] = std::isfinite (dots[k]) ? -dots[k] : fallback_lane (k);
+	      }
+	    return;
+	  }
+	for (int k = 0; k < 4; ++k)
+	  {
+	    const float nb_inv = snap.l0_norm_inv[static_cast<size_t> (ids[k])];
+	    if (query_fp32_norm_inv_ == 0.0f || nb_inv == 0.0f || !std::isfinite (dots[k]))
+	      {
+		out[k] = fallback_lane (k);
+	      }
+	    else
+	      {
+		double sim = static_cast<double> (dots[k]) * static_cast<double> (query_fp32_norm_inv_)
+			     * static_cast<double> (nb_inv);
+		if (!std::isfinite (sim))
+		  {
+		    out[k] = fallback_lane (k);
+		  }
+		else
+		  {
+		    if (sim > 1.0)
+		      {
+			sim = 1.0;
+		      }
+		    else if (sim < -1.0)
+		      {
+			sim = -1.0;
+		      }
+		    out[k] = static_cast<float> (1.0 - sim);
+		  }
+	      }
+	  }
+	return;
+      }
+
+    for (int k = 0; k < 4; ++k)
+      {
+	out[k] = fallback_lane (k);
+      }
+  }
+
   int hnsw_iter_state::init (cubthread::entry *thread_p,
 			     IVectorIndexStore *store,
 			     VectorGraphCache *cache,
@@ -606,9 +1037,32 @@ namespace cubvector
 	  }
 
 	query_fp32_.assign (query_fp32, query_fp32 + dim);
+	query_fp32_norm_inv_ = 0.0f;
+	if (meta_.metric == distance_metric::COSINE
+	    && (meta_.quantization == static_cast<uint8_t> (elem_type::FP16)
+		|| meta_.quantization == static_cast<uint8_t> (elem_type::FP32)))
+	  {
+	    double qnsq = 0.0;
+	    for (uint16_t d = 0; d < dim; ++d)
+	      {
+		const double v = static_cast<double> (query_fp32[d]);
+		qnsq += v * v;
+	      }
+	    if (qnsq > 0.0 && std::isfinite (qnsq))
+	      {
+		const float ninv = static_cast<float> (1.0 / std::sqrt (qnsq));
+		query_fp32_norm_inv_ = std::isfinite (ninv) ? ninv : 0.0f;
+	      }
+	  }
 	query_int8_.clear ();
 	query_qmin_ = 0.0f;
 	query_qscale_ = 0.0f;
+	query_u7_.clear ();
+	query_u7_min_ = 0.0f;
+	query_u7_scale_ = 0.0f;
+	query_u7_sum_ = 0;
+	query_u7_norm_sq_ = 0.0;
+	query_u7_norm_inv_ = 0.0f;
 	query_pq_lut_.clear ();
 	query_bq1_.clear ();
 	query_bq1_lut_.clear ();
@@ -617,6 +1071,18 @@ namespace cubvector
 	  {
 	    query_int8_.resize (dim);
 	    quantize_fp32_to_int8 (query_fp32, dim, query_int8_.data (), query_qmin_, query_qscale_);
+	    if (meta_.metric == distance_metric::COSINE || meta_.metric == distance_metric::L2
+		|| meta_.metric == distance_metric::NEG_INNER_PRODUCT)
+	      {
+		query_u7_.resize (dim);
+		quantize_fp32_to_u7 (query_fp32, dim, query_u7_.data (),
+				     query_u7_min_, query_u7_scale_, query_u7_sum_, query_u7_norm_sq_);
+		if (query_u7_norm_sq_ > 0.0 && std::isfinite (query_u7_norm_sq_))
+		  {
+		    const float ninv = static_cast<float> (1.0 / std::sqrt (query_u7_norm_sq_));
+		    query_u7_norm_inv_ = std::isfinite (ninv) ? ninv : 0.0f;
+		  }
+	      }
 	  }
 	else if (meta_.quantization == static_cast<uint8_t> (elem_type::BQ1))
 	  {
@@ -644,7 +1110,6 @@ namespace cubvector
 
 	/* Greedy descent from max_level down to level 1 */
 	node_id_t cur_id = meta_.entry_node_id;
-	const bool snap_int8 = (snap_ != nullptr && !snap_->l0_qmins.empty ());
 	const bool snap_upper_ok = (!has_delta_ && snap_ != nullptr
 				    && !snap_->has_dirty_upper.load (std::memory_order_acquire));
 
@@ -655,9 +1120,7 @@ namespace cubvector
 	  if (!has_delta_ && snap_ != nullptr && id >= 1 && id <= static_cast<node_id_t> (snap_->num_nodes)
 	      && !snap_->is_l0_dirty (id))
 	    {
-	      const float qmin = snap_int8 ? snap_->l0_qmins[static_cast<size_t> (id)] : 0.0f;
-	      const float qscale = snap_int8 ? snap_->l0_qscales[static_cast<size_t> (id)] : 0.0f;
-	      out_dist = eval_dist_raw_to_query (snap_->l0_vec_ptr (id), snap_->vec_bytes_len, qmin, qscale);
+	      out_dist = eval_flat_dist_1x (*snap_, id);
 	      out_oid = snap_->l0_row_oids[static_cast<size_t> (id)];
 	      out_deleted = (snap_->l0_deleted[static_cast<size_t> (id)] != 0u);
 	      out_found = true;
@@ -837,15 +1300,11 @@ namespace cubvector
 	const uint64_t idx_id = store_->index_id ();
 	const FlatGraphSnapshot *snap_raw = (!has_delta_) ? snap_.get () : nullptr;
 	const node_id_t snap_n = (snap_raw != nullptr) ? static_cast<node_id_t> (snap_raw->num_nodes) : 0;
-	const bool snap_int8 = (snap_raw != nullptr && !snap_raw->l0_qmins.empty ());
 	const bool snap_clean = (snap_raw != nullptr && !snap_raw->has_dirty_l0.load (std::memory_order_acquire));
-	const uint32_t snap_vlen = (snap_raw != nullptr) ? snap_raw->vec_bytes_len : 0u;
 	const node_id_t *snap_nbs = (snap_raw != nullptr) ? snap_raw->l0_nb_arena.data () : nullptr;
 	const uint32_t *snap_offs = (snap_raw != nullptr) ? snap_raw->l0_nb_offsets.data () : nullptr;
 	const vec_oid *snap_oids = (snap_raw != nullptr) ? snap_raw->l0_row_oids.data () : nullptr;
 	const uint8_t *snap_dels = (snap_raw != nullptr) ? snap_raw->l0_deleted.data () : nullptr;
-	const float *snap_qmins = snap_int8 ? snap_raw->l0_qmins.data () : nullptr;
-	const float *snap_qscales = snap_int8 ? snap_raw->l0_qscales.data () : nullptr;
 
 	auto push_candidate = [&] (const hnsw_candidate &nc, bool is_live)
 	{
@@ -896,7 +1355,8 @@ namespace cubvector
 		hnsw_candidate cur = frontier_.top ();
 		frontier_.pop ();
 
-		/* Fast zero-lock CSR snapshot expansion path (0 mutexes, 0 hash lookups, 0 shared_ptr ops). */
+		/* Fast zero-lock CSR snapshot expansion path (0 mutexes, 0 hash lookups, 0 shared_ptr ops).
+		 * OPT-2 / H-5: Chunked unvis_fast[64] + 4-way batched SIMD + 4-vector lookahead prefetch. */
 		if (snap_raw != nullptr && cur.node_id >= 1 && cur.node_id <= snap_n
 		    && (snap_clean || !snap_raw->is_l0_dirty (cur.node_id)))
 		  {
@@ -904,57 +1364,86 @@ namespace cubvector
 		    const uint32_t beg = snap_offs[static_cast<size_t> (cur.node_id)];
 		    const uint32_t end = snap_offs[static_cast<size_t> (cur.node_id) + 1u];
 
-		    for (uint32_t j = beg; j < end; ++j)
+		    node_id_t unvis_fast[64];
+		    uint32_t j = beg;
+		    while (j < end && visited_count_ < max_scan_tuples_)
 		      {
-			const node_id_t nb_id = snap_nbs[j];
-			if (visited_test_and_set (nb_id))
+			uint32_t nfast = 0u;
+			while (j < end && visited_count_ < max_scan_tuples_ && nfast < 64u)
 			  {
-			    continue;
-			  }
-			visited_count_++;
-
-#if defined (__GNUC__) || defined (__clang__)
-			if (j + 1u < end)
-			  {
-			    const node_id_t next_id = snap_nbs[j + 1u];
-			    if (next_id >= 1 && next_id <= snap_n)
-			      {
-				__builtin_prefetch (snap_raw->l0_vec_ptr (next_id), 0, 1);
-			      }
-			  }
-#endif
-
-			if (nb_id >= 1 && nb_id <= snap_n && (snap_clean || !snap_raw->is_l0_dirty (nb_id)))
-			  {
-			    const float qmin = snap_int8 ? snap_qmins[static_cast<size_t> (nb_id)] : 0.0f;
-			    const float qscale = snap_int8 ? snap_qscales[static_cast<size_t> (nb_id)] : 0.0f;
-			    const float d = eval_dist_raw_to_query (snap_raw->l0_vec_ptr (nb_id), snap_vlen,
-								    qmin, qscale);
-			    snap_hits_++;
-			    const hnsw_candidate nc { d, nb_id, snap_oids[static_cast<size_t> (nb_id)] };
-			    const bool is_live = (snap_dels[static_cast<size_t> (nb_id)] == 0u);
-			    push_candidate (nc, is_live);
-			  }
-			else
-			  {
-			    cached_node_ptr nb_l0 = load_node (thread_p, 0, nb_id, err);
-			    if (err != NO_ERROR)
-			      {
-				return err;
-			      }
-			    if (nb_l0 == nullptr)
+			    const node_id_t nb_id = snap_nbs[j++];
+			    if (visited_test_and_set (nb_id))
 			      {
 				continue;
 			      }
-			    const float d = eval_dist_to_query (*nb_l0);
-			    const hnsw_candidate nc { d, nb_id, nb_l0->row_oid };
-			    const bool is_live = !nb_l0->is_deleted;
-			    push_candidate (nc, is_live);
+			    visited_count_++;
+			    if (nb_id >= 1 && nb_id <= snap_n && (snap_clean || !snap_raw->is_l0_dirty (nb_id)))
+			      {
+				unvis_fast[nfast++] = nb_id;
+			      }
+			    else
+			      {
+				cached_node_ptr nb_l0 = load_node (thread_p, 0, nb_id, err);
+				if (err != NO_ERROR)
+				  {
+				    return err;
+				  }
+				if (nb_l0 == nullptr)
+				  {
+				    continue;
+				  }
+				const float d = eval_dist_to_query (*nb_l0);
+				const hnsw_candidate nc { d, nb_id, nb_l0->row_oid };
+				const bool is_live = !nb_l0->is_deleted;
+				push_candidate (nc, is_live);
+			      }
 			  }
 
-			if (visited_count_ >= max_scan_tuples_)
+#if defined (__GNUC__) || defined (__clang__)
+			const uint32_t init_pf = (nfast < 4u) ? nfast : 4u;
+			for (uint32_t p = 0u; p < init_pf; ++p)
 			  {
-			    break;
+			    __builtin_prefetch (snap_raw->l0_vec_ptr (unvis_fast[p]), 0, 1);
+			  }
+#endif
+			uint32_t k = 0u;
+			for (; k + 4u <= nfast; k += 4u)
+			  {
+#if defined (__GNUC__) || defined (__clang__)
+			    if (k + 4u < nfast)
+			      {
+				const uint32_t pf_end = (k + 8u < nfast) ? (k + 8u) : nfast;
+				for (uint32_t p = k + 4u; p < pf_end; ++p)
+				  {
+				    __builtin_prefetch (snap_raw->l0_vec_ptr (unvis_fast[p]), 0, 1);
+				  }
+			      }
+#endif
+			    float dists[4];
+			    eval_flat_dist_4x (*snap_raw, &unvis_fast[k], dists);
+			    snap_hits_ += 4u;
+			    for (uint32_t t = 0u; t < 4u; ++t)
+			      {
+				const node_id_t nid = unvis_fast[k + t];
+				const hnsw_candidate nc { dists[t], nid, snap_oids[static_cast<size_t> (nid)] };
+				const bool is_live = (snap_dels[static_cast<size_t> (nid)] == 0u);
+				push_candidate (nc, is_live);
+			      }
+			  }
+			for (; k < nfast; ++k)
+			  {
+#if defined (__GNUC__) || defined (__clang__)
+			    if (k + 1u < nfast)
+			      {
+				__builtin_prefetch (snap_raw->l0_vec_ptr (unvis_fast[k + 1u]), 0, 1);
+			      }
+#endif
+			    const node_id_t nid = unvis_fast[k];
+			    const float d = eval_flat_dist_1x (*snap_raw, nid);
+			    snap_hits_++;
+			    const hnsw_candidate nc { d, nid, snap_oids[static_cast<size_t> (nid)] };
+			    const bool is_live = (snap_dels[static_cast<size_t> (nid)] == 0u);
+			    push_candidate (nc, is_live);
 			  }
 		      }
 		    continue;
@@ -981,10 +1470,7 @@ namespace cubvector
 		    if (snap_raw != nullptr && nb_id >= 1 && nb_id <= snap_n
 			&& (snap_clean || !snap_raw->is_l0_dirty (nb_id)))
 		      {
-			const float qmin = snap_int8 ? snap_qmins[static_cast<size_t> (nb_id)] : 0.0f;
-			const float qscale = snap_int8 ? snap_qscales[static_cast<size_t> (nb_id)] : 0.0f;
-			const float d = eval_dist_raw_to_query (snap_raw->l0_vec_ptr (nb_id), snap_vlen,
-								qmin, qscale);
+			const float d = eval_flat_dist_1x (*snap_raw, nb_id);
 			snap_hits_++;
 			const hnsw_candidate nc { d, nb_id, snap_oids[static_cast<size_t> (nb_id)] };
 			const bool is_live = (snap_dels[static_cast<size_t> (nb_id)] == 0u);
@@ -1631,13 +2117,471 @@ namespace cubvector
 	encoded_nodes.clear ();
 	encoded_nodes.shrink_to_fit ();
 
+	/* OPT-1 / OPT-2 / H-1..H-4: Precompute per-node metadata in double (1-based index 1..n)
+	 * so both bulk_build_encoded() and the installed FlatGraphSnapshot share zero-copy arrays. */
+	const bool is_int8_q = (meta.quantization == static_cast<uint8_t> (elem_type::INT8));
+	const bool is_fp16_q = (meta.quantization == static_cast<uint8_t> (elem_type::FP16));
+	const bool is_fp32_q = (meta.quantization == static_cast<uint8_t> (elem_type::FP32));
+	const bool is_dot_metric = (meta.metric == distance_metric::COSINE
+				    || meta.metric == distance_metric::L2
+				    || meta.metric == distance_metric::NEG_INNER_PRODUCT);
+	const bool need_norm_inv = (meta.metric == distance_metric::COSINE)
+				   && (is_int8_q || is_fp16_q || is_fp32_q);
+	const bool need_norm_sq = (meta.metric == distance_metric::L2) && is_int8_q;
+	const bool need_int8_dot_meta = is_int8_q && is_dot_metric;
+
+	std::vector<float> build_norm_inv;
+	std::vector<float> build_norm_sq;
+	std::vector<int32_t> build_sum_b;
+	std::vector<float> build_cb;
+	if (need_norm_inv)
+	  {
+	    build_norm_inv.assign (n + 1u, 0.0f);
+	  }
+	if (need_norm_sq)
+	  {
+	    build_norm_sq.assign (n + 1u, std::numeric_limits<float>::infinity ());
+	  }
+	if (need_int8_dot_meta)
+	  {
+	    build_sum_b.assign (n + 1u, 0);
+	    build_cb.assign (n + 1u, 0.0f);
+	  }
+
+	if (need_int8_dot_meta || need_norm_inv)
+	  {
+	    const uint16_t dim = meta.dim;
+	    for (size_t i = 0; i < n; ++i)
+	      {
+		const size_t id = i + 1u;
+		const auto &vb = nodes[i]->l0.vec_bytes;
+		if (is_int8_q && vb.size () >= dim)
+		  {
+		    const int8_t *v = reinterpret_cast<const int8_t *> (vb.data ());
+		    const double qmin = static_cast<double> (nodes[i]->l0.q_min);
+		    const double qscale = static_cast<double> (nodes[i]->l0.q_scale);
+		    const double cb_d = qmin + 127.0 * qscale;
+		    int32_t sb = 0;
+		    double nsq = 0.0;
+		    for (uint16_t d = 0; d < dim; ++d)
+		      {
+			const int32_t qv = static_cast<int32_t> (v[d]);
+			sb += qv;
+			if (need_norm_inv || need_norm_sq)
+			  {
+			    const double r = cb_d + qscale * static_cast<double> (qv);
+			    nsq += r * r;
+			  }
+		      }
+		    build_sum_b[id] = sb;
+		    build_cb[id] = static_cast<float> (cb_d);
+		    if (need_norm_inv)
+		      {
+			const float ninv = (nsq > 0.0 && std::isfinite (nsq))
+					   ? static_cast<float> (1.0 / std::sqrt (nsq)) : 0.0f;
+			build_norm_inv[id] = std::isfinite (ninv) ? ninv : 0.0f;
+		      }
+		    if (need_norm_sq)
+		      {
+			build_norm_sq[id] = static_cast<float> (nsq);
+		      }
+		  }
+		else if (is_fp16_q && need_norm_inv && vb.size () >= static_cast<size_t> (dim) * sizeof (uint16_t))
+		  {
+		    const uint16_t *v = reinterpret_cast<const uint16_t *> (vb.data ());
+		    double nsq = 0.0;
+		    for (uint16_t d = 0; d < dim; ++d)
+		      {
+			const double r = static_cast<double> (fp16_to_fp32 (v[d]));
+			nsq += r * r;
+		      }
+		    const float ninv = (nsq > 0.0 && std::isfinite (nsq))
+				       ? static_cast<float> (1.0 / std::sqrt (nsq)) : 0.0f;
+		    build_norm_inv[id] = std::isfinite (ninv) ? ninv : 0.0f;
+		  }
+		else if (is_fp32_q && need_norm_inv && vb.size () >= static_cast<size_t> (dim) * sizeof (float))
+		  {
+		    const float *v = reinterpret_cast<const float *> (vb.data ());
+		    double nsq = 0.0;
+		    for (uint16_t d = 0; d < dim; ++d)
+		      {
+			const double r = static_cast<double> (v[d]);
+			nsq += r * r;
+		      }
+		    const float ninv = (nsq > 0.0 && std::isfinite (nsq))
+				       ? static_cast<float> (1.0 / std::sqrt (nsq)) : 0.0f;
+		    build_norm_inv[id] = std::isfinite (ninv) ? ninv : 0.0f;
+		  }
+	      }
+	  }
+
 	/* Seed entry point with node 0 (node_id = 1) */
 	std::mutex ep_mtx;
 	node_id_t global_ep = 1;
 	int16_t global_max_lv = nodes[0]->max_lv;
+	const simd_ops &simd = get_simd_ops ();
 
 	auto dist_fn = [&] (size_t idx_a, size_t idx_b) noexcept -> float {
+	  if (!is_dot_metric)
+	    {
+	      return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+	    }
+	  const uint16_t dim = meta.dim;
+	  const auto &va = nodes[idx_a]->l0.vec_bytes;
+	  const auto &vb = nodes[idx_b]->l0.vec_bytes;
+	  if (is_int8_q && need_int8_dot_meta && va.size () >= dim && vb.size () >= dim)
+	    {
+	      /* H-3: Symmetric exact 8-bit dot_i8_i8 during bulk build (zero 7-bit asymmetry). */
+	      const int32_t idot = simd.dot_i8_i8 (reinterpret_cast<const int8_t *> (va.data ()),
+						   reinterpret_cast<const int8_t *> (vb.data ()), dim);
+	      const size_t ida = idx_a + 1u;
+	      const size_t idb = idx_b + 1u;
+	      const double ca = static_cast<double> (build_cb[ida]);
+	      const double sa = static_cast<double> (nodes[idx_a]->l0.q_scale);
+	      const double cb = static_cast<double> (build_cb[idb]);
+	      const double sb = static_cast<double> (nodes[idx_b]->l0.q_scale);
+	      const double dot = static_cast<double> (dim) * ca * cb
+				 + ca * sb * static_cast<double> (build_sum_b[idb])
+				 + sa * cb * static_cast<double> (build_sum_b[ida])
+				 + sa * sb * static_cast<double> (idot);
+	      if (meta.metric == distance_metric::COSINE)
+		{
+		  const float na_inv = build_norm_inv[ida];
+		  const float nb_inv = build_norm_inv[idb];
+		  if (na_inv == 0.0f || nb_inv == 0.0f || !std::isfinite (dot))
+		    {
+		      return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+		    }
+		  double sim = dot * static_cast<double> (na_inv) * static_cast<double> (nb_inv);
+		  if (!std::isfinite (sim))
+		    {
+		      return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+		    }
+		  if (sim > 1.0)
+		    {
+		      sim = 1.0;
+		    }
+		  else if (sim < -1.0)
+		    {
+		      sim = -1.0;
+		    }
+		  return static_cast<float> (1.0 - sim);
+		}
+	      if (meta.metric == distance_metric::L2)
+		{
+		  const float na_sq = build_norm_sq[ida];
+		  const float nb_sq = build_norm_sq[idb];
+		  if (!std::isfinite (dot) || !std::isfinite (na_sq) || !std::isfinite (nb_sq))
+		    {
+		      return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+		    }
+		  const double l2_sq = static_cast<double> (na_sq) + static_cast<double> (nb_sq) - 2.0 * dot;
+		  return (l2_sq > 0.0) ? static_cast<float> (std::sqrt (l2_sq)) : 0.0f;
+		}
+	      return std::isfinite (dot) ? static_cast<float> (-dot)
+					 : eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+	    }
+	  if (is_fp16_q && meta.metric == distance_metric::COSINE && need_norm_inv
+	      && simd.neg_ip_fp16 != nullptr
+	      && va.size () >= static_cast<size_t> (dim) * sizeof (uint16_t)
+	      && vb.size () >= static_cast<size_t> (dim) * sizeof (uint16_t))
+	    {
+	      const float na_inv = build_norm_inv[idx_a + 1u];
+	      const float nb_inv = build_norm_inv[idx_b + 1u];
+	      if (na_inv == 0.0f || nb_inv == 0.0f)
+		{
+		  return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+		}
+	      const float dot = -simd.neg_ip_fp16 (reinterpret_cast<const uint16_t *> (va.data ()),
+						   reinterpret_cast<const uint16_t *> (vb.data ()), dim);
+	      if (!std::isfinite (dot))
+		{
+		  return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+		}
+	      double sim = static_cast<double> (dot) * static_cast<double> (na_inv) * static_cast<double> (nb_inv);
+	      if (!std::isfinite (sim))
+		{
+		  return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+		}
+	      if (sim > 1.0)
+		{
+		  sim = 1.0;
+		}
+	      else if (sim < -1.0)
+		{
+		  sim = -1.0;
+		}
+	      return static_cast<float> (1.0 - sim);
+	    }
+	  if (is_fp32_q && meta.metric == distance_metric::COSINE && need_norm_inv
+	      && va.size () >= static_cast<size_t> (dim) * sizeof (float)
+	      && vb.size () >= static_cast<size_t> (dim) * sizeof (float))
+	    {
+	      const float na_inv = build_norm_inv[idx_a + 1u];
+	      const float nb_inv = build_norm_inv[idx_b + 1u];
+	      if (na_inv == 0.0f || nb_inv == 0.0f)
+		{
+		  return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+		}
+	      const float dot = -simd.neg_ip_fp32 (reinterpret_cast<const float *> (va.data ()),
+						   reinterpret_cast<const float *> (vb.data ()), dim);
+	      if (!std::isfinite (dot))
+		{
+		  return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+		}
+	      double sim = static_cast<double> (dot) * static_cast<double> (na_inv) * static_cast<double> (nb_inv);
+	      if (!std::isfinite (sim))
+		{
+		  return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+		}
+	      if (sim > 1.0)
+		{
+		  sim = 1.0;
+		}
+	      else if (sim < -1.0)
+		{
+		  sim = -1.0;
+		}
+	      return static_cast<float> (1.0 - sim);
+	    }
 	  return eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b]->l0);
+	};
+
+	auto dist_4x_fn = [&] (size_t idx_a, const size_t idx_b[4], float out[4]) noexcept {
+	  if (!is_dot_metric)
+	    {
+	      for (int k = 0; k < 4; ++k)
+		{
+		  out[k] = dist_fn (idx_a, idx_b[k]);
+		}
+	      return;
+	    }
+	  const uint16_t dim = meta.dim;
+	  const auto &va = nodes[idx_a]->l0.vec_bytes;
+	  if (is_int8_q && need_int8_dot_meta && va.size () >= dim
+	      && nodes[idx_b[0]]->l0.vec_bytes.size () >= dim
+	      && nodes[idx_b[1]]->l0.vec_bytes.size () >= dim
+	      && nodes[idx_b[2]]->l0.vec_bytes.size () >= dim
+	      && nodes[idx_b[3]]->l0.vec_bytes.size () >= dim)
+	    {
+	      int32_t idots[4];
+	      simd.dot_i8_i8_4x (reinterpret_cast<const int8_t *> (va.data ()),
+				 reinterpret_cast<const int8_t *> (nodes[idx_b[0]]->l0.vec_bytes.data ()),
+				 reinterpret_cast<const int8_t *> (nodes[idx_b[1]]->l0.vec_bytes.data ()),
+				 reinterpret_cast<const int8_t *> (nodes[idx_b[2]]->l0.vec_bytes.data ()),
+				 reinterpret_cast<const int8_t *> (nodes[idx_b[3]]->l0.vec_bytes.data ()),
+				 dim, idots);
+	      const size_t ida = idx_a + 1u;
+	      const double ca = static_cast<double> (build_cb[ida]);
+	      const double sa = static_cast<double> (nodes[idx_a]->l0.q_scale);
+	      const double dim_ca = static_cast<double> (dim) * ca;
+	      const double sa_sum_a = sa * static_cast<double> (build_sum_b[ida]);
+	      for (int k = 0; k < 4; ++k)
+		{
+		  const size_t idb = idx_b[k] + 1u;
+		  const double cb = static_cast<double> (build_cb[idb]);
+		  const double sb = static_cast<double> (nodes[idx_b[k]]->l0.q_scale);
+		  const double dot = dim_ca * cb
+				     + ca * sb * static_cast<double> (build_sum_b[idb])
+				     + sa_sum_a * cb
+				     + sa * sb * static_cast<double> (idots[k]);
+		  if (meta.metric == distance_metric::COSINE)
+		    {
+		      const float na_inv = build_norm_inv[ida];
+		      const float nb_inv = build_norm_inv[idb];
+		      if (na_inv == 0.0f || nb_inv == 0.0f || !std::isfinite (dot))
+			{
+			  out[k] = eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			}
+		      else
+			{
+			  double sim = dot * static_cast<double> (na_inv) * static_cast<double> (nb_inv);
+			  if (!std::isfinite (sim))
+			    {
+			      out[k] = eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			    }
+			  else
+			    {
+			      if (sim > 1.0)
+				{
+				  sim = 1.0;
+				}
+			      else if (sim < -1.0)
+				{
+				  sim = -1.0;
+				}
+			      out[k] = static_cast<float> (1.0 - sim);
+			    }
+			}
+		    }
+		  else if (meta.metric == distance_metric::L2)
+		    {
+		      const float na_sq = build_norm_sq[ida];
+		      const float nb_sq = build_norm_sq[idb];
+		      if (!std::isfinite (dot) || !std::isfinite (na_sq) || !std::isfinite (nb_sq))
+			{
+			  out[k] = eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			}
+		      else
+			{
+			  const double l2_sq = static_cast<double> (na_sq) + static_cast<double> (nb_sq) - 2.0 * dot;
+			  out[k] = (l2_sq > 0.0) ? static_cast<float> (std::sqrt (l2_sq)) : 0.0f;
+			}
+		    }
+		  else
+		    {
+		      out[k] = std::isfinite (dot) ? static_cast<float> (-dot)
+						   : eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+		    }
+		}
+	      return;
+	    }
+	  if (is_fp16_q)
+	    {
+	      const size_t need = static_cast<size_t> (dim) * sizeof (uint16_t);
+	      if (va.size () >= need
+		  && nodes[idx_b[0]]->l0.vec_bytes.size () >= need
+		  && nodes[idx_b[1]]->l0.vec_bytes.size () >= need
+		  && nodes[idx_b[2]]->l0.vec_bytes.size () >= need
+		  && nodes[idx_b[3]]->l0.vec_bytes.size () >= need)
+		{
+		  const uint16_t *pa = reinterpret_cast<const uint16_t *> (va.data ());
+		  const uint16_t *p0 = reinterpret_cast<const uint16_t *> (nodes[idx_b[0]]->l0.vec_bytes.data ());
+		  const uint16_t *p1 = reinterpret_cast<const uint16_t *> (nodes[idx_b[1]]->l0.vec_bytes.data ());
+		  const uint16_t *p2 = reinterpret_cast<const uint16_t *> (nodes[idx_b[2]]->l0.vec_bytes.data ());
+		  const uint16_t *p3 = reinterpret_cast<const uint16_t *> (nodes[idx_b[3]]->l0.vec_bytes.data ());
+		  if (meta.metric == distance_metric::L2)
+		    {
+		      float sqs[4];
+		      simd.l2_sq_fp16_4x (pa, p0, p1, p2, p3, dim, sqs);
+		      for (int k = 0; k < 4; ++k)
+			{
+			  out[k] = std::isfinite (sqs[k])
+				   ? ((sqs[k] > 0.0f) ? std::sqrt (sqs[k]) : 0.0f)
+				   : eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			}
+		      return;
+		    }
+		  float dots[4];
+		  simd.dot_fp16_4x (pa, p0, p1, p2, p3, dim, dots);
+		  if (meta.metric == distance_metric::NEG_INNER_PRODUCT)
+		    {
+		      for (int k = 0; k < 4; ++k)
+			{
+			  out[k] = std::isfinite (dots[k])
+				   ? -dots[k]
+				   : eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			}
+		      return;
+		    }
+		  const float na_inv = build_norm_inv[idx_a + 1u];
+		  for (int k = 0; k < 4; ++k)
+		    {
+		      const float nb_inv = build_norm_inv[idx_b[k] + 1u];
+		      if (na_inv == 0.0f || nb_inv == 0.0f || !std::isfinite (dots[k]))
+			{
+			  out[k] = eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			}
+		      else
+			{
+			  double sim = static_cast<double> (dots[k]) * static_cast<double> (na_inv)
+				       * static_cast<double> (nb_inv);
+			  if (!std::isfinite (sim))
+			    {
+			      out[k] = eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			    }
+			  else
+			    {
+			      if (sim > 1.0)
+				{
+				  sim = 1.0;
+				}
+			      else if (sim < -1.0)
+				{
+				  sim = -1.0;
+				}
+			      out[k] = static_cast<float> (1.0 - sim);
+			    }
+			}
+		    }
+		  return;
+		}
+	    }
+	  if (is_fp32_q)
+	    {
+	      const size_t need = static_cast<size_t> (dim) * sizeof (float);
+	      if (va.size () >= need
+		  && nodes[idx_b[0]]->l0.vec_bytes.size () >= need
+		  && nodes[idx_b[1]]->l0.vec_bytes.size () >= need
+		  && nodes[idx_b[2]]->l0.vec_bytes.size () >= need
+		  && nodes[idx_b[3]]->l0.vec_bytes.size () >= need)
+		{
+		  const float *pa = reinterpret_cast<const float *> (va.data ());
+		  const float *p0 = reinterpret_cast<const float *> (nodes[idx_b[0]]->l0.vec_bytes.data ());
+		  const float *p1 = reinterpret_cast<const float *> (nodes[idx_b[1]]->l0.vec_bytes.data ());
+		  const float *p2 = reinterpret_cast<const float *> (nodes[idx_b[2]]->l0.vec_bytes.data ());
+		  const float *p3 = reinterpret_cast<const float *> (nodes[idx_b[3]]->l0.vec_bytes.data ());
+		  if (meta.metric == distance_metric::L2)
+		    {
+		      float sqs[4];
+		      simd.l2_sq_fp32_4x (pa, p0, p1, p2, p3, dim, sqs);
+		      for (int k = 0; k < 4; ++k)
+			{
+			  out[k] = std::isfinite (sqs[k])
+				   ? ((sqs[k] > 0.0f) ? std::sqrt (sqs[k]) : 0.0f)
+				   : eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			}
+		      return;
+		    }
+		  float dots[4];
+		  simd.dot_fp32_4x (pa, p0, p1, p2, p3, dim, dots);
+		  if (meta.metric == distance_metric::NEG_INNER_PRODUCT)
+		    {
+		      for (int k = 0; k < 4; ++k)
+			{
+			  out[k] = std::isfinite (dots[k])
+				   ? -dots[k]
+				   : eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			}
+		      return;
+		    }
+		  const float na_inv = build_norm_inv[idx_a + 1u];
+		  for (int k = 0; k < 4; ++k)
+		    {
+		      const float nb_inv = build_norm_inv[idx_b[k] + 1u];
+		      if (na_inv == 0.0f || nb_inv == 0.0f || !std::isfinite (dots[k]))
+			{
+			  out[k] = eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			}
+		      else
+			{
+			  double sim = static_cast<double> (dots[k]) * static_cast<double> (na_inv)
+				       * static_cast<double> (nb_inv);
+			  if (!std::isfinite (sim))
+			    {
+			      out[k] = eval_node_pair_dist (meta, nodes[idx_a]->l0, nodes[idx_b[k]]->l0);
+			    }
+			  else
+			    {
+			      if (sim > 1.0)
+				{
+				  sim = 1.0;
+				}
+			      else if (sim < -1.0)
+				{
+				  sim = -1.0;
+				}
+			      out[k] = static_cast<float> (1.0 - sim);
+			    }
+			}
+		    }
+		  return;
+		}
+	    }
+	  for (int k = 0; k < 4; ++k)
+	    {
+	      out[k] = dist_fn (idx_a, idx_b[k]);
+	    }
 	};
 
 	auto select_mem = [&] (const std::vector<std::pair<float, node_id_t>> &cands, size_t max_m) {
@@ -1778,22 +2722,80 @@ namespace cubvector
 			    sc.nbs = nodes[static_cast<size_t> (c.second - 1)]->links[static_cast<size_t> (lv)];
 			  }
 		      }
-		      for (node_id_t nb : sc.nbs)
+		      node_id_t unvis[64];
+		      size_t j = 0u;
+		      const size_t nb_cnt = sc.nbs.size ();
+		      while (j < nb_cnt)
 			{
-			  uint32_t &slot = sc.stamps[static_cast<size_t> (nb)];
-			  if (slot == cur_gen)
+			  size_t cnt = 0u;
+			  while (j < nb_cnt && cnt < 64u)
 			    {
-			      continue;
-			    }
-			  slot = cur_gen;
-			  float d = dist_fn (idx, static_cast<size_t> (nb - 1));
-			  if (top_w.size () < meta.ef_construction || d < top_w.top ().first)
-			    {
-			      cands.push ({ d, nb });
-			      top_w.push ({ d, nb });
-			      if (top_w.size () > meta.ef_construction)
+			      const node_id_t nb = sc.nbs[j++];
+			      uint32_t &slot = sc.stamps[static_cast<size_t> (nb)];
+			      if (slot == cur_gen)
 				{
-				  top_w.pop ();
+				  continue;
+				}
+			      slot = cur_gen;
+			      unvis[cnt++] = nb;
+			    }
+#if defined (__GNUC__) || defined (__clang__)
+			  const size_t init_pf = (cnt < 4u) ? cnt : 4u;
+			  for (size_t p = 0u; p < init_pf; ++p)
+			    {
+			      __builtin_prefetch (nodes[static_cast<size_t> (unvis[p] - 1)]->l0.vec_bytes.data (),
+						  0, 1);
+			    }
+#endif
+			  size_t k = 0u;
+			  for (; k + 4u <= cnt; k += 4u)
+			    {
+#if defined (__GNUC__) || defined (__clang__)
+			      if (k + 4u < cnt)
+				{
+				  const size_t pf_end = (k + 8u < cnt) ? (k + 8u) : cnt;
+				  for (size_t p = k + 4u; p < pf_end; ++p)
+				    {
+				      __builtin_prefetch (
+					nodes[static_cast<size_t> (unvis[p] - 1)]->l0.vec_bytes.data (), 0, 1);
+				    }
+				}
+#endif
+			      const size_t b_idxs[4] = {
+				static_cast<size_t> (unvis[k] - 1),
+				static_cast<size_t> (unvis[k + 1u] - 1),
+				static_cast<size_t> (unvis[k + 2u] - 1),
+				static_cast<size_t> (unvis[k + 3u] - 1)
+			      };
+			      float dists[4];
+			      dist_4x_fn (idx, b_idxs, dists);
+			      for (size_t t = 0u; t < 4u; ++t)
+				{
+				  const float d = dists[t];
+				  const node_id_t nb = unvis[k + t];
+				  if (top_w.size () < meta.ef_construction || d < top_w.top ().first)
+				    {
+				      cands.push ({ d, nb });
+				      top_w.push ({ d, nb });
+				      if (top_w.size () > meta.ef_construction)
+					{
+					  top_w.pop ();
+					}
+				    }
+				}
+			    }
+			  for (; k < cnt; ++k)
+			    {
+			      const node_id_t nb = unvis[k];
+			      const float d = dist_fn (idx, static_cast<size_t> (nb - 1));
+			      if (top_w.size () < meta.ef_construction || d < top_w.top ().first)
+				{
+				  cands.push ({ d, nb });
+				  top_w.push ({ d, nb });
+				  if (top_w.size () > meta.ef_construction)
+				    {
+				      top_w.pop ();
+				    }
 				}
 			    }
 			}
@@ -2047,13 +3049,17 @@ namespace cubvector
 		  }
 
 		const uint32_t stride = (payload_bytes + 63u) & ~63u;
-		const bool is_int8_q = (meta.quantization == static_cast<uint8_t> (elem_type::INT8));
+		const size_t extra_meta_bytes =
+		  (need_int8_dot_meta ? (n + 1u) * (sizeof (int32_t) + sizeof (float)) : 0u)
+		  + (need_norm_inv ? (n + 1u) * sizeof (float) : 0u)
+		  + (need_norm_sq ? (n + 1u) * sizeof (float) : 0u);
 		const size_t est_bytes = sizeof (FlatGraphSnapshot) + 64u
 					 + static_cast<size_t> (n) * static_cast<size_t> (stride ? stride : 64u)
 					 + (n + 2u) * sizeof (uint32_t)
 					 + total_l0_edges * sizeof (node_id_t)
 					 + (n + 1u) * (sizeof (vec_oid) + sizeof (uint8_t))
 					 + (is_int8_q ? (n + 1u) * 2u * sizeof (float) : 0u)
+					 + extra_meta_bytes
 					 + total_upper_edges * sizeof (node_id_t)
 					 + total_upper_nodes * 48u
 					 + ((n + 64u) / 64u) * sizeof (uint64_t);
@@ -2080,6 +3086,19 @@ namespace cubvector
 			  {
 			    snap->l0_qmins.assign (n + 1u, 0.0f);
 			    snap->l0_qscales.assign (n + 1u, 0.0f);
+			  }
+			if (need_norm_inv)
+			  {
+			    snap->l0_norm_inv = std::move (build_norm_inv);
+			  }
+			if (need_norm_sq)
+			  {
+			    snap->l0_norm_sq = std::move (build_norm_sq);
+			  }
+			if (need_int8_dot_meta)
+			  {
+			    snap->l0_sum_b = std::move (build_sum_b);
+			    snap->l0_cb = std::move (build_cb);
 			  }
 			if (global_max_lv > 0)
 			  {

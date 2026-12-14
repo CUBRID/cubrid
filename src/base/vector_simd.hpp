@@ -62,6 +62,25 @@ namespace cubvector
     float (*cosine_dist_fp16_fp32) (const uint16_t *a_fp16, const float *b_fp32, uint16_t dim) noexcept;
     float (*neg_ip_fp16_fp32) (const uint16_t *a_fp16, const float *b_fp32, uint16_t dim) noexcept;
     float (*l1_fp16_fp32) (const uint16_t *a_fp16, const float *b_fp32, uint16_t dim) noexcept;
+    /* OPT-1 / OPT-2: Fast integer & 4-way batched dot / L2 kernels for HNSW search & bulk build */
+    int32_t (*dot_u7_i8) (const uint8_t *q_u7, const int8_t *b_i8, uint16_t dim) noexcept;
+    void (*dot_u7_i8_4x) (const uint8_t *q_u7, const int8_t *b0, const int8_t *b1,
+			  const int8_t *b2, const int8_t *b3, uint16_t dim, int32_t out[4]) noexcept;
+    int32_t (*dot_i8_i8) (const int8_t *a_i8, const int8_t *b_i8, uint16_t dim) noexcept;
+    void (*dot_i8_i8_4x) (const int8_t *a_i8, const int8_t *b0, const int8_t *b1,
+			  const int8_t *b2, const int8_t *b3, uint16_t dim, int32_t out[4]) noexcept;
+    void (*dot_fp32_4x) (const float *q, const float *b0, const float *b1,
+			 const float *b2, const float *b3, uint16_t dim, float out[4]) noexcept;
+    void (*l2_sq_fp32_4x) (const float *q, const float *b0, const float *b1,
+			   const float *b2, const float *b3, uint16_t dim, float out[4]) noexcept;
+    void (*dot_fp16_fp32_4x) (const float *q_fp32, const uint16_t *b0, const uint16_t *b1,
+			      const uint16_t *b2, const uint16_t *b3, uint16_t dim, float out[4]) noexcept;
+    void (*l2_sq_fp16_fp32_4x) (const float *q_fp32, const uint16_t *b0, const uint16_t *b1,
+				const uint16_t *b2, const uint16_t *b3, uint16_t dim, float out[4]) noexcept;
+    void (*dot_fp16_4x) (const uint16_t *a_fp16, const uint16_t *b0, const uint16_t *b1,
+			 const uint16_t *b2, const uint16_t *b3, uint16_t dim, float out[4]) noexcept;
+    void (*l2_sq_fp16_4x) (const uint16_t *a_fp16, const uint16_t *b0, const uint16_t *b1,
+			   const uint16_t *b2, const uint16_t *b3, uint16_t dim, float out[4]) noexcept;
     const char *isa_name;
     bool has_f16c;
   };
@@ -92,6 +111,10 @@ namespace cubvector
   /* Scalar quantization: maps FP32 vector into signed INT8 [-127, 127] with (min, scale). */
   void quantize_fp32_to_int8 (const float *src, uint16_t dim,
 			      int8_t *dst, float &out_min, float &out_scale) noexcept;
+  /* 7-bit unsigned query quantization [0, 127] for overflow-free AVX2 VPMADDUBSW against signed INT8 nodes. */
+  void quantize_fp32_to_u7 (const float *src, uint16_t dim,
+			    uint8_t *dst, float &out_min, float &out_scale,
+			    int32_t &out_sum_u, double &out_norm_sq) noexcept;
   void dequantize_int8_to_fp32 (const int8_t *src, uint16_t dim,
 				float q_min, float q_scale, float *dst) noexcept;
 

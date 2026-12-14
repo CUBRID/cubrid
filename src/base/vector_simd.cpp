@@ -159,6 +159,182 @@ namespace cubvector
     return static_cast<float> (sum);
   }
 
+  static int32_t scalar_dot_u7_i8 (const uint8_t *q_u7, const int8_t *b_i8, uint16_t dim) noexcept
+  {
+    int32_t sum = 0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	sum += static_cast<int32_t> (q_u7[i]) * static_cast<int32_t> (b_i8[i]);
+      }
+    return sum;
+  }
+
+  static void scalar_dot_u7_i8_4x (const uint8_t *q_u7, const int8_t *b0, const int8_t *b1,
+				   const int8_t *b2, const int8_t *b3, uint16_t dim, int32_t out[4]) noexcept
+  {
+    int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const int32_t q = static_cast<int32_t> (q_u7[i]);
+	s0 += q * static_cast<int32_t> (b0[i]);
+	s1 += q * static_cast<int32_t> (b1[i]);
+	s2 += q * static_cast<int32_t> (b2[i]);
+	s3 += q * static_cast<int32_t> (b3[i]);
+      }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+  }
+
+  static int32_t scalar_dot_i8_i8 (const int8_t *a_i8, const int8_t *b_i8, uint16_t dim) noexcept
+  {
+    int32_t sum = 0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	sum += static_cast<int32_t> (a_i8[i]) * static_cast<int32_t> (b_i8[i]);
+      }
+    return sum;
+  }
+
+  static void scalar_dot_i8_i8_4x (const int8_t *a_i8, const int8_t *b0, const int8_t *b1,
+				   const int8_t *b2, const int8_t *b3, uint16_t dim, int32_t out[4]) noexcept
+  {
+    int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const int32_t a = static_cast<int32_t> (a_i8[i]);
+	s0 += a * static_cast<int32_t> (b0[i]);
+	s1 += a * static_cast<int32_t> (b1[i]);
+	s2 += a * static_cast<int32_t> (b2[i]);
+	s3 += a * static_cast<int32_t> (b3[i]);
+      }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+  }
+
+  static void scalar_dot_fp32_4x (const float *q, const float *b0, const float *b1,
+				  const float *b2, const float *b3, uint16_t dim, float out[4]) noexcept
+  {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const float qi = q[i];
+	s0 += qi * b0[i];
+	s1 += qi * b1[i];
+	s2 += qi * b2[i];
+	s3 += qi * b3[i];
+      }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+  }
+
+  static void scalar_l2_sq_fp32_4x (const float *q, const float *b0, const float *b1,
+				    const float *b2, const float *b3, uint16_t dim, float out[4]) noexcept
+  {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const float qi = q[i];
+	const float d0 = qi - b0[i];
+	const float d1 = qi - b1[i];
+	const float d2 = qi - b2[i];
+	const float d3 = qi - b3[i];
+	s0 += d0 * d0;
+	s1 += d1 * d1;
+	s2 += d2 * d2;
+	s3 += d3 * d3;
+      }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+  }
+
+  static void scalar_dot_fp16_fp32_4x (const float *q_fp32, const uint16_t *b0, const uint16_t *b1,
+				       const uint16_t *b2, const uint16_t *b3, uint16_t dim, float out[4]) noexcept
+  {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const float qi = q_fp32[i];
+	s0 += qi * fp16_to_fp32 (b0[i]);
+	s1 += qi * fp16_to_fp32 (b1[i]);
+	s2 += qi * fp16_to_fp32 (b2[i]);
+	s3 += qi * fp16_to_fp32 (b3[i]);
+      }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+  }
+
+  static void scalar_l2_sq_fp16_fp32_4x (const float *q_fp32, const uint16_t *b0, const uint16_t *b1,
+					 const uint16_t *b2, const uint16_t *b3, uint16_t dim, float out[4]) noexcept
+  {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const float qi = q_fp32[i];
+	const float d0 = qi - fp16_to_fp32 (b0[i]);
+	const float d1 = qi - fp16_to_fp32 (b1[i]);
+	const float d2 = qi - fp16_to_fp32 (b2[i]);
+	const float d3 = qi - fp16_to_fp32 (b3[i]);
+	s0 += d0 * d0;
+	s1 += d1 * d1;
+	s2 += d2 * d2;
+	s3 += d3 * d3;
+      }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+  }
+
+  static void scalar_dot_fp16_4x (const uint16_t *a_fp16, const uint16_t *b0, const uint16_t *b1,
+				  const uint16_t *b2, const uint16_t *b3, uint16_t dim, float out[4]) noexcept
+  {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const float ai = fp16_to_fp32 (a_fp16[i]);
+	s0 += ai * fp16_to_fp32 (b0[i]);
+	s1 += ai * fp16_to_fp32 (b1[i]);
+	s2 += ai * fp16_to_fp32 (b2[i]);
+	s3 += ai * fp16_to_fp32 (b3[i]);
+      }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+  }
+
+  static void scalar_l2_sq_fp16_4x (const uint16_t *a_fp16, const uint16_t *b0, const uint16_t *b1,
+				    const uint16_t *b2, const uint16_t *b3, uint16_t dim, float out[4]) noexcept
+  {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	const float ai = fp16_to_fp32 (a_fp16[i]);
+	const float d0 = ai - fp16_to_fp32 (b0[i]);
+	const float d1 = ai - fp16_to_fp32 (b1[i]);
+	const float d2 = ai - fp16_to_fp32 (b2[i]);
+	const float d3 = ai - fp16_to_fp32 (b3[i]);
+	s0 += d0 * d0;
+	s1 += d1 * d1;
+	s2 += d2 * d2;
+	s3 += d3 * d3;
+      }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+  }
+
   const simd_ops &get_scalar_ops () noexcept
   {
     static const simd_ops ops = {
@@ -180,6 +356,16 @@ namespace cubvector
       nullptr,
       nullptr,
       nullptr,
+      scalar_dot_u7_i8,
+      scalar_dot_u7_i8_4x,
+      scalar_dot_i8_i8,
+      scalar_dot_i8_i8_4x,
+      scalar_dot_fp32_4x,
+      scalar_l2_sq_fp32_4x,
+      scalar_dot_fp16_fp32_4x,
+      scalar_l2_sq_fp16_fp32_4x,
+      scalar_dot_fp16_4x,
+      scalar_l2_sq_fp16_4x,
       "SCALAR",
       false
     };
@@ -402,6 +588,65 @@ namespace cubvector
 	  }
 	dst[i] = static_cast<int8_t> (q);
       }
+  }
+
+  void quantize_fp32_to_u7 (const float *src, uint16_t dim,
+			    uint8_t *dst, float &out_min, float &out_scale,
+			    int32_t &out_sum_u, double &out_norm_sq) noexcept
+  {
+    out_sum_u = 0;
+    out_norm_sq = 0.0;
+    if (dim == 0 || src == nullptr || dst == nullptr)
+      {
+	out_min = 0.0f;
+	out_scale = 0.0f;
+	return;
+      }
+    float vmin = src[0];
+    float vmax = src[0];
+    for (uint16_t i = 1; i < dim; ++i)
+      {
+	if (src[i] < vmin)
+	  {
+	    vmin = src[i];
+	  }
+	if (src[i] > vmax)
+	  {
+	    vmax = src[i];
+	  }
+      }
+    out_min = vmin;
+    const double range = static_cast<double> (vmax) - static_cast<double> (vmin);
+    if (range <= 0.0 || !std::isfinite (range))
+      {
+	out_scale = 0.0f;
+	std::memset (dst, 0, dim);
+	out_norm_sq = static_cast<double> (dim) * static_cast<double> (vmin) * static_cast<double> (vmin);
+	return;
+      }
+    const double scale_d = range / 127.0;
+    const double inv_scale = 127.0 / range;
+    out_scale = static_cast<float> (scale_d);
+    int32_t sum_u = 0;
+    double nsq = 0.0;
+    for (uint16_t i = 0; i < dim; ++i)
+      {
+	long q = std::lround ((static_cast<double> (src[i]) - static_cast<double> (vmin)) * inv_scale);
+	if (q < 0)
+	  {
+	    q = 0;
+	  }
+	else if (q > 127)
+	  {
+	    q = 127;
+	  }
+	dst[i] = static_cast<uint8_t> (q);
+	sum_u += static_cast<int32_t> (q);
+	const double recon = static_cast<double> (vmin) + static_cast<double> (q) * scale_d;
+	nsq += recon * recon;
+      }
+    out_sum_u = sum_u;
+    out_norm_sq = nsq;
   }
 
   void dequantize_int8_to_fp32 (const int8_t *src, uint16_t dim,

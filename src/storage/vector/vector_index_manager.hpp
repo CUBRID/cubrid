@@ -95,6 +95,10 @@ namespace cubvector
     std::atomic<uint64_t> version_epoch { 1 };
     std::atomic<bool> rebuild_in_progress { false };
     std::atomic<int> rebuild_phase { 0 }; /* 0=IDLE, 1=SNAPSHOT, 2=CATCHUP, 3=SWAP */
+    /* OPT-4 / H-10: Lock-free non-rebuild reader fast-path synchronization.
+     * rebuild_or_swap_active > 0 forces readers onto SCH_S_LOCK; Phase D & drop_index drain fast_readers == 0. */
+    std::atomic<int> rebuild_or_swap_active { 0 };
+    std::atomic<int> fast_readers { 0 };
     std::atomic<bool> capture_active { false };
     std::mutex capture_mu;
     struct ShadowCaptureOp
@@ -264,6 +268,7 @@ namespace cubvector
     struct PendingStoreSwap
     {
       uint64_t index_id = 0;
+      std::shared_ptr<VectorIndexHandle> handle;
       OID old_meta_cls_oid = OID_INITIALIZER;
       OID old_graph_cls_oid = OID_INITIALIZER;
       std::string old_meta_table;
