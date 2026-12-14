@@ -4002,7 +4002,9 @@ qexec_clear_head_lists_with_truncate (THREAD_ENTRY * thread_p, XASL_NODE * xasl_
  * Note: a truncated list file keeps its type_list and sort_list, so the next execution skips opening it and writes
  *	 into it as is. That is right only when the list file stays as opened by qexec_start_mainblock_iterations ()
  *	 or qexec_end_buildvalueblock_iterations (). GROUP BY, analytic functions and set operations replace it with
- *	 a result list file of a different shape, and ORDER BY and DISTINCT leave a sort_list on it.
+ *	 a result list file of a different shape, and ORDER BY and DISTINCT leave a sort_list on it. A block that
+ *	 evaluates output items after its sort (CBRD-28839) also replaces it, and the list file left has fewer
+ *	 columns than the scans write, also when the ORDER BY itself is skipped.
  */
 static bool
 qexec_is_list_reusable_by_truncate (const XASL_NODE * xasl)
@@ -4015,7 +4017,7 @@ qexec_is_list_reusable_by_truncate (const XASL_NODE * xasl)
     case BUILDLIST_PROC:
       return (xasl->proc.buildlist.groupby_list == NULL && xasl->proc.buildlist.a_eval_list == NULL
 	      && (xasl->orderby_list == NULL || XASL_IS_FLAGED (xasl, XASL_SKIP_ORDERBY_LIST))
-	      && xasl->option != Q_DISTINCT);
+	      && xasl->option != Q_DISTINCT && xasl->ordby_post_outptr_list == NULL);
 
     default:
       return false;
