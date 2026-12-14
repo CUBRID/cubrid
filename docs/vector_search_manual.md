@@ -366,7 +366,8 @@ SELECT VEC_INDEX_STATS('idx_docs_v2_pq8');
 | `is_partial`, `filter_sql` | 부분 벡터 인덱스 여부 및 정규화된 `WHERE` 조건식 (Phase 4 WP-14) |
 | `is_partition_parent`, `partition_count` | 파티션 논리 부모 인덱스 여부 및 하위 로컬 파티션 인덱스 수 (Phase 4 WP-15) |
 | `streaming_build`, `parallel_threads`, `rebuild_in_progress`, `rebuild_phase` | 스트리밍 빌드 여부, 병렬 스레드 수, 온라인 리빌드 진행 상태(`IDLE`/`SNAPSHOT`/`CATCHUP`/`SWAP`, Phase 4 WP-16) |
-| `entry_node_id`, `max_level`, `next_node_id`, `version_epoch` | 그래프 진입점, 최대 레벨, 다음 노드 ID, HA/재구축 에폭 |
+| `entry_node_id`, `max_level`, `next_node_id`, `version_epoch` | 그래프 진입점, 최대 레벨, 다음 노드 ID, 빌드/리빌드 세대 에폭 |
+| `flat_snapshot_installed` | 0-Lock CSR `FlatGraphSnapshot` 메모리 적재 여부 (`CREATE`/`REBUILD CONCURRENTLY`/콜드 재기동 첫 쿼리 후 `true`, Phase 5-A) |
 | `live_nodes`, `tombstone_nodes`, `upper_level_nodes` | 현재 활성 L0 노드 수, 논리 삭제된 툼스톤 수, 상위 레이어 노드 수 |
 | `tombstone_ratio` | `tombstone_nodes / (live_nodes + tombstone_nodes)` 비율 |
 | `recommend_rebuild` | **`tombstone_ratio >= 0.25 && tombstone_nodes >= 10`** 시 `true` |

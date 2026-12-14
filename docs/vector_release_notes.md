@@ -1,6 +1,6 @@
 # CUBRID 11.5 Native Vector Search — 릴리스 노트 및 PR 변경 요약서
 
-> **대상 브랜치**: `feat/cubrid-vector-phase4` (Phase 1~3 완료 + Phase 4 WP-11~WP-18 전체 구현 완료)  
+> **대상 브랜치**: `feat/cubrid-vector-phase4` (`HEAD = 19ee9af4e`, 22 커밋 — Phase 1~4 + 전수 감사 + 단기 고도화 `OPT-1~4` & `Phase 5-A` 완료)  
 > **관련 문서**: [사용자 및 DBA 운영 매뉴얼](vector_search_manual.md) · [BMT 리포트](../benchmarks/vector_bmt/README.md) · [JDBC 패치](../contrib/patches/cubrid-jdbc-vector.patch)
 
 ---
@@ -36,6 +36,19 @@ CUBRID 11.5 엔진에 외부 벡터 DB 없이 단일 ACID/MVCC 트랜잭션 안�
 - **WP-17 — JDBC `CUBRIDSparseVector` & Spring AI/LangChain4j 확장**: `CUBRIDSparseVector` 바이너리/1-based 텍스트 지원, `PreparedStatement`/`ResultSet` 연동, `CubridVectorStore`/`CubridEmbeddingStore`에 `BQ1`·`L1`·`PARALLEL`·`wherePredicate`·`rebuildIndexConcurrently()`·`hybridSearch()` 추가.
 - **WP-18 — 듀얼 모드 12종 마스터 회귀 스위트**: `RelWithDebInfo` (`-Werror`) + `OptDebug` (`assert`) 양쪽에서 Phase 1~4 전체 12개 스위트 100% 통과 검증 완료.
 
+### 단기 성능 고도화 1차 (`OPT-1` ~ `OPT-4`) · 전수 코드 감사 · 2차 (`Phase 5-A`)
+- **전수 코드 감사 및 결함 전량 조치 (`2c0c00bed`)**: 변경된 107개 파일 전수 정밀 감사를 통해 기존 코어 회귀(`CORE-1~4`), 트랜잭션/HA/재기동(`TX-1~12`), HNSW/캐시/Sparse(`HNSW-1~10`), SQL/DDL(`SQL-1~10`), 메모리/수치(`MEM-1~8`, `NUM-1~10`) 결함을 100% 조치했습니다.
+- **단기 성능 고도화 1차 (`OPT-1~4`, `02b237891`)**:
+  - `OPT-1`: AVX2 `VPMADDUBSW` `u7×i8` 비대칭 INT8 검색 커널 + 정확 대칭 `i8×i8` 빌드 커널 + `FlatGraphSnapshot` 조건부 사전 계산 노름/합계.
+  - `OPT-2`: `FlatGraphSnapshot` L0 탐색 및 `bulk_build_encoded` 4-Way 배치 SIMD + 4-벡터 소프트웨어 프리페치.
+  - `OPT-3`: `CREATE VECTOR INDEX` 지연 PK/UNIQUE 1-Pass Bottom-Up B+Tree 벌크 로드(구축 시간 **42~58% 단축**).
+  - `OPT-4`: `scan_vector.cpp` Bounded Top-K `rec_bytes` 재사용 + INT8 oversample 정교화 + 비-리빌드 제로락 `fast_readers` 경로 + 10대 안전 가드(`H-1~10`).
+- **단기 성능 고도화 2차 (`Phase 5-A`, `19ee9af4e`)**:
+  - `5A-1`: `scan_all_nodes()` + `build_snapshot_from_store()`로 `REBUILD CONCURRENTLY` 커밋 즉시(`879 → 4,474 QPS`, **5.09×**) 및 콜드 서버 재기동 첫 쿼리(`58.1 ms` → `3,659 QPS`, **4.16×**) 자동 `FlatGraphSnapshot` 복구. `VEC_INDEX_STATS()`에 `flat_snapshot_installed` 필드 추가.
+  - `version_epoch` 오염 해소: `TxVectorDelta::publish_to_cache()`의 불필요한 `version_epoch` 증가 제거로 DML 이후에도 `dirty_l0_bits` 기반 0-Lock 스냅샷 고속 경로 유지(`POST_DML_DIRTY` P50 **2.29×** 단축).
+  - `5A-2` & `5A-3`: `FlatGraphSnapshot` + 4-Way SIMD + TLS `visited` 기반 고속 `insert_node()`, `upsert_nodes_batch()` 배치 영속화, Lazy Pruning(`max_m + 4`)으로 단건 벡터 `UPDATE` 순수 인덱스 부하 **-81~-85% (5.2~6.5× 단축)**.
+  - `5A-4`: 온라인 DML 탐색 폭 동적 시스템 파라미터 **`vector_dml_ef_construction`**(기본 `48`, 범위 `0..1000`) 추가 및 동시 `DROP VECTOR INDEX` 시 Exact Sequential Bounded Top-K 투명 폴백 보강.
+
 ---
 
 ## 2. 커밋 이력 (`feat/cubrid-vector-phase4`)
@@ -59,6 +72,9 @@ CUBRID 11.5 엔진에 외부 벡터 DB 없이 단일 ACID/MVCC 트랜잭션 안�
 | 15 | `d24d04cbd` | BMT | 공식 Zilliz VectorDBBench CUBRID 어댑터 통합 및 `Performance1536D50K` 측정 |
 | 16 | `1c78b900a` | Perf | P0/P1 HNSW 탐색·캐시·벌크 플러시 최적화 및 디폴트 VectorDBBench 재측정 |
 | 17 | `d9ffccb8e` | Perf | 읽기 전용 연속 CSR `FlatGraphSnapshot` 캐시 도입 (ann-benchmarks QPS 2.4x~3.5x 가속) |
+| 18–19 | `2c0c00bed` | Audit | 107개 파일 전수 코드 감사 P0/P1/P2 결함 전량 수정 및 12+12 듀얼 검증 |
+| 20–21 | `02b237891` | OPT-1~4 | AVX2 `u7×i8` · 4-Way 배치 SIMD · 지연 B+Tree 로드 · Bounded Top-K & `fast_readers` + `H-1~10` |
+| 22 | `19ee9af4e` | Phase 5-A | `REBUILD`/콜드 재기동 스냅샷 자동 복구, 고속 `insert_node`/`upsert_nodes_batch`, `vector_dml_ef_construction`, `DROP` 폴백 |
 
 ---
 
@@ -98,15 +114,16 @@ CUBRID 11.5 엔진에 외부 벡터 DB 없이 단일 ACID/MVCC 트랜잭션 안�
 | 11 | Phase 4 WP-16 | `RelWithDebInfo` + `OptDebug` | `WITH (PARALLEL=4)`, 스트리밍 빌드, 4-Writer + 4-Reader 동시 `REBUILD CONCURRENTLY` 스트레스, 콜드 재기동 | **PASS** (데드락 0) |
 | 12 | Phase 4 WP-17 | JDK 17 | `CUBRIDVector` + `CUBRIDSparseVector` 바이너리/1-based 텍스트 라운드트립 및 `CubridEmbeddingStore` 컴파일 검증 | **PASS** |
 
-### 4.3 핵심 성능 요약 (RHEL 8, x86_64 AVX2+FMA, 16 vCPU)
-- **Live CUBRID 11.5 (`RelWithDebInfo`, CS_MODE/JDBC)**:
-  - `5,000 × 128D` Top-10: 순차 SIMD 5.85 ms → `S_VECTOR_SCAN` **0.28 ms (20.58x 가속, Recall@10 = 1.000)**
-  - `1,000 × 1536D (OOS)` Top-10: 순차 SIMD 8.27 ms → `S_VECTOR_SCAN` **0.40 ms (20.47x 가속, Recall@10 = 0.990)**
-- **4종 양자화 비교 (`10,000 × 128D`, COSINE, `M=16, efS=64`, 1T)**:
-  - `FP32`: 1.0x, Recall 0.9980, P50 0.136 ms, 7,366 QPS
-  - `FP16`: 2.0x, Recall 0.9980, P50 0.200 ms, 4,857 QPS
-  - `INT8`: 4.0x, Recall 1.0000, P50 0.156 ms, 6,415 QPS
-  - `PQ8`: **16.0x (1536D 64.0x)**, Recall 0.9740, P50 0.188 ms, 5,354 QPS
+### 4.3 핵심 성능 요약 (RHEL 8, x86_64 AVX2+FMA+F16C, 16 vCPU, 최종 커밋 `19ee9af4e`)
+- **VectorDBBench 순정 기본값 (`Performance1536D50K`, 50K × 1536D, k=100)**:
+  - CUBRID 11.5: 총 적재 **24.71 s** · Peak **3,879.0 QPS** · Serial P50 **1.60 ms** · Recall `0.9595` (`pgvector 1.0` 기본값 `77.70 s` / `773.6 QPS` 대비 **검색 5.01× · 구축 3.14× 빠름**)
+- **ann-benchmarks 3자 비교 (`nytimes-256-angular`, 290K × 256D, M=16, efC=200, k=10)**:
+  - CUBRID 11.5 `INT8`: 총 적재 **56.14 s** · QPS@R≈0.90 **1,799.8** · R≈0.942 **773.8** · R≈0.963 **421.7** (공식 `cubvec/tta` `1,652` / `255.4 s` 및 `pgvector 1.0 halfvec` `766` / `85.8 s` 전 지표 추월)
+  - CUBRID 11.5 `FP16`: 총 적재 **83.07 s** · QPS@R≈0.90 **1,661.1** (`pgvector halfvec` 대비 **검색 2.17× 빠름**)
+- **실운영 온라인 DML · 리빌드 · 콜드 재기동 (`Phase 5-A`)**:
+  - `256D (50K)` 변경 벡터 `UPDATE`: 순수 인덱스 부하 `+3.32 ms → +0.51 ms` (**6.5× 단축**, 273.7 TPS), `REBUILD CONCURRENTLY` 직후 **`4,474.4 QPS`** (**5.09×**), 콜드 재기동 첫 쿼리 `58.1 ms` 자동 워밍업 → **`3,659.0 QPS`**
+  - `1536D OOS (10K)` 변경 벡터 `UPDATE`: 순수 인덱스 부하 `+8.54 ms → +1.63 ms` (**5.2× 단축**, 195.4 TPS), `REBUILD CONCURRENTLY` 직후 **`2,568.9 QPS`** (**2.94×**)
+- **검증 게이트**: 듀얼 빌드(`RelWithDebInfo -Werror` + `OptDebug assert`) 경고·에러 0건 + **36/36 전체 자동화 스위트 통과**(마스터 회귀 12 + 감사 픽스 12 + 심층 장애 6 + Phase 5-A 6 + SIMD 10 커널).
 
 ---
 
