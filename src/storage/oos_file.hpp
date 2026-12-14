@@ -251,8 +251,8 @@ extern int oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbas
  * instead of returning bytes of another chain (CBRD-27981). Identity is compared before the current
  * occupant's position and length are interpreted; only the minimum record size, which every record
  * of an OOS page meets, is checked first. Operational failures (I/O, interrupt) keep their own error.
- * Every chunk page is fixed with the deallocation-tolerant fix, which adds a sector-reservation check
- * (two fixes of cached volume pages) per chunk page (CBRD-26950). */
+ * Every chunk page is fixed with the deallocation-tolerant fix, whose sector-reservation check is
+ * served from disk_manager's in-memory bitmap cache after restart recovery (CBRD-26950, CBRD-27981). */
 extern int oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest);
 extern int oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests);
 /* The OOS reclaimer (ADR-0008): deletes the OOS value chain ref names with redo-only records, so a
@@ -354,6 +354,10 @@ extern int oos_test_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_
 extern int oos_test_reclaim_waiter_count ();
 extern void oos_test_fail_next_reclaim_write_fix ();
 extern void oos_test_fail_next_reclaim_read_fix ();
+/* Makes a header fix of oos_find_best_page fail with error (ER_INTERRUPTED, ER_PAGE_LATCH_TIMEDOUT
+ * or ER_GENERIC_ERROR) instead of fixing the page. The first fixes_to_skip fixes still succeed; 1
+ * fails the re-fix after the bestspace sync scan. NO_ERROR disarms the hook. */
+extern void oos_test_fail_next_find_best_page_header_fix (int error, int fixes_to_skip = 0);
 /* Makes every bestspace lookup see vpid as latched by another thread; NULL disarms. */
 extern void oos_test_bestspace_set_busy_page (const VPID *vpid);
 /* The free space the bestspace hash records for vpid, or -1 when it holds no hint for the page. */

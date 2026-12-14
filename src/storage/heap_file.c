@@ -862,6 +862,8 @@ struct heap_capacity_worker_arg;
 static int heap_get_capacity_parallel (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAPACITY_INFO * capacity,
 				       bool * applied);
 static void heap_capacity_parallel_worker (cubthread::entry & thread_ref, struct heap_capacity_worker_arg *arg);
+static void heap_capacity_merge_worker_stats (THREAD_ENTRY * thread_p, struct heap_capacity_worker_arg *args,
+					      int n_workers);
 static bool heap_capacity_vpid_is_counted (const FILE_FTAB_COLLECTOR * collector, const VPID * vpid);
 #endif /* SERVER_MODE */
 
@@ -11175,6 +11177,7 @@ struct heap_capacity_worker_arg
   std::atomic<int> *fail_errid;	/* a failing worker's errid, last writer wins (0 = none) */
   std::atomic<int> *completed;	/* workers that ran to the end; a short count means unexecuted tasks */
 // *INDENT-ON*
+  UINT64 *px_stats;		/* the worker's statistics, handed over when it ends; the reducer merges them */
 };
 
 /*
@@ -11194,15 +11197,21 @@ heap_capacity_parallel_worker (cubthread::entry & thread_ref, HEAP_CAPACITY_WORK
   thread_ref.conn_entry = arg->main_thread_p->conn_entry;
   thread_ref.on_trace = arg->main_thread_p->on_trace;
 
-  /* every worker inherits the caller's tran_index, so without per-worker stats they would all
-   * update the same pstat_Global.tran_stats element unlocked. Isolate them like px_scan_task. */
-  if (thread_ref.on_trace)
+  /* every worker inherits the caller's tran_index, so without its own statistics array
+   * perfmon_add_at_offset would add to the caller's pstat_Global.tran_stats[] with a non-atomic +=,
+   * which every worker would race on, whenever the query is traced or the transaction's statistics
+   * are watched (SET @collect_exec_stats = 1). Count into an array of its own and hand it to the reducer,
+   * as px_scan_task and the external sort do. */
+  if (perfmon_parallel_stats_needed (&thread_ref))
     {
       perfmon_initialize_parallel_stats (&thread_ref);
       if (thread_ref.m_uses_px_stats == false)
 	{
 	  /* clear the OOM it left behind so the page loop does not mistake it for its own error.
-	   * Isolation is lost: the workers then race on the shared counter, as they did before it. */
+	   * Isolation is lost: the workers then race on the shared counter, as they would with none. */
+	  er_log_debug (ARG_FILE_LINE,
+			"heap_capacity_parallel_worker: perfmon isolation lost to OOM; "
+			"workers share pstat_Global.tran_stats\n");
 	  er_clear ();
 	}
     }
@@ -11301,16 +11310,33 @@ heap_capacity_parallel_worker (cubthread::entry & thread_ref, HEAP_CAPACITY_WORK
 	}
     }
 
-  if (thread_ref.on_trace)
-    {
-      perfmon_destroy_parallel_stats (&thread_ref);
-      /* the pool recycles this entry without resetting on_trace, so a later unrelated task would
-       * otherwise see thread_is_on_trace () as true (see px_hash_join_task_manager.hpp). */
-      thread_ref.on_trace = false;
-    }
+  /* last, after the worker's last statistic: the pool would destroy the array with this entry */
+  arg->px_stats = perfmon_take_parallel_stats (&thread_ref);
+  /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated
+   * task would otherwise see thread_is_on_trace () as true and a conn_entry that may already be
+   * freed (both are cleared the same way in px_task_manager.hpp). */
+  thread_ref.on_trace = false;
+  thread_ref.conn_entry = NULL;
 
   /* let the reducer tell "ran to completion" apart from "retired without ever running" */
   arg->completed->fetch_add (1, std::memory_order_relaxed);
+}
+
+/*
+ * heap_capacity_merge_worker_stats () - merge the statistics each worker handed over into the caller's, and free them.
+ *   Call it only once every worker is joined. A task that was never pushed or never ran left its slot NULL.
+ */
+static void
+heap_capacity_merge_worker_stats (THREAD_ENTRY * thread_p, HEAP_CAPACITY_WORKER_ARG * args, int n_workers)
+{
+  for (int i = 0; i < n_workers; i++)
+    {
+      if (args[i].px_stats != NULL)
+	{
+	  perfmon_add_values_to_local (thread_p, args[i].px_stats);
+	  free_and_init (args[i].px_stats);
+	}
+    }
 }
 
 /*
@@ -11488,12 +11514,17 @@ heap_get_capacity_parallel (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAP
 	     * release_workers waits, and it frees the manager, hence the NULL for "exit". */
 	    wm->release_workers ();
 	    wm = NULL;
+	    /* the workers that ran handed over their statistics into args, which the goto destroys too */
+	    heap_capacity_merge_worker_stats (thread_p, args.data (), n_workers);
 	    goto exit;
 	  }
 	wm->push_task (task);
       }
 
     wm->wait_workers ();
+
+    /* on every outcome, as serial counts the pages it read before an error */
+    heap_capacity_merge_worker_stats (thread_p, args.data (), n_workers);
 
     if (failed.load ())
       {
@@ -15136,6 +15167,7 @@ heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES
 	  ret = heap_attrvalue_read (recdes, value, attr_info, layoutp);
 	  if (ret != NO_ERROR)
 	    {
+	      pr_free_ext_value (save);
 	      goto exit_on_error;
 	    }
 	  if (!db_value_is_null (&value->dbvalue))
@@ -15153,6 +15185,7 @@ heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES
 	      ret = (ret >= 0 ? NO_ERROR : ret);
 	      if (ret != NO_ERROR)
 		{
+		  pr_free_ext_value (save);
 		  goto exit_on_error;
 		}
 	    }
@@ -15698,16 +15731,75 @@ heap_oos_find_vfid_nowait (THREAD_ENTRY * thread_p, const HFID * hfid, VFID * oo
   return heap_oos_find_vfid_internal (thread_p, hfid, oos_vfid, false, PGBUF_CONDITIONAL_LATCH);
 }
 
+/*
+ * heap_attrvalue_copy_lob () - copy the external LOB of a BLOB/CLOB attribute value into the class's LOB path
+ *   return: NO_ERROR or ER_FAILED
+ *   thread_p(in): thread entry
+ *   class_oid(in): class the value is being written for
+ *   value(in/out): attribute value whose dbvalue holds a non-NULL ELO
+ *   pr_type(in): BLOB or CLOB primitive type of the attribute
+ *
+ * Note: On success, the dbvalue owns the new ELO. The value is marked HEAP_WRITTEN_LOB_ATTRVALUE even when
+ *       db_elo_copy_with_prefix fails.
+ */
+static int
+heap_attrvalue_copy_lob (THREAD_ENTRY * thread_p, const OID * class_oid, HEAP_ATTRVALUE * value,
+			 const PR_TYPE * pr_type)
+{
+  DB_VALUE *dbvalue = &value->dbvalue;
+  DB_ELO dest_elo, *elo_p;
+  char *save_meta_data, *new_meta_data;
+  HFID hfid;
+  char lob_path_prefix[PATH_MAX];
+  int rv;
+
+  elo_p = db_get_elo (dbvalue);
+  assert (elo_p != NULL);
+
+  if (heap_get_class_name (thread_p, class_oid, &new_meta_data) != NO_ERROR || new_meta_data == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  /* an instance of the class is being transformed, so its heap must exist. */
+  if (heap_get_class_hfid (thread_p, class_oid, &hfid, NULL) != NO_ERROR
+      || es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
+    {
+      free_and_init (new_meta_data);
+      return ER_FAILED;
+    }
+  save_meta_data = elo_p->meta_data;
+  elo_p->meta_data = new_meta_data;
+  rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
+
+  free_and_init (elo_p->meta_data);
+  elo_p->meta_data = save_meta_data;
+
+  /* The purpose of HEAP_WRITTEN_LOB_ATTRVALUE is to avoid reenter this branch. In the first pass,
+   * this branch is entered and elo is copied. When BUFFER_OVERFLOW happens, we need avoid to copy
+   * elo again. Otherwize it will generate 2 copies. */
+  value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
+
+  if (rv < 0)
+    {
+      return ER_FAILED;
+    }
+
+  pr_clear_value (dbvalue);
+  db_make_elo (dbvalue, pr_type->id, &dest_elo);
+  dbvalue->need_clear = true;
+
+  return NO_ERROR;
+}
+
 static SCAN_CODE
 heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value, OID class_oid, int lob_create_flag,
 				 RECDES * recdes)
 {
   DB_VALUE *dbvalue;
   const PR_TYPE *pr_type;
-  DB_ELO dest_elo, *elo_p;
-  char *save_meta_data, *new_meta_data;
+  DB_ELO *elo_p;
   int length;
-  int rv;
   OR_BUF buf;
 
   pr_type = value->last_attrepr->domain->type;
@@ -15733,42 +15825,10 @@ heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value
 	  return S_SUCCESS;
 	}
 
-      if (heap_get_class_name (thread_p, &class_oid, &new_meta_data) != NO_ERROR || new_meta_data == NULL)
+      if (heap_attrvalue_copy_lob (thread_p, &class_oid, value, pr_type) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
-      {
-	HFID hfid;
-	char lob_path_prefix[PATH_MAX];
-
-	/* an instance of the class is being transformed, so its heap must exist. */
-	if (heap_get_class_hfid (thread_p, &class_oid, &hfid, NULL) != NO_ERROR
-	    || es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
-	  {
-	    free_and_init (new_meta_data);
-	    return S_ERROR;
-	  }
-	save_meta_data = elo_p->meta_data;
-	elo_p->meta_data = new_meta_data;
-	rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
-      }
-
-      free_and_init (elo_p->meta_data);
-      elo_p->meta_data = save_meta_data;
-
-      /* The purpose of HEAP_WRITTEN_LOB_ATTRVALUE is to avoid reenter this branch. In the first pass,
-       * this branch is entered and elo is copied. When BUFFER_OVERFLOW happens, we need avoid to copy
-       * elo again. Otherwize it will generate 2 copies. */
-      value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
-
-      if (rv < 0)
-	{
-	  return S_ERROR;
-	}
-
-      pr_clear_value (dbvalue);
-      db_make_elo (dbvalue, pr_type->id, &dest_elo);
-      dbvalue->need_clear = true;
     }
 
   length = pr_type->get_disk_size_of_value (dbvalue);
@@ -16337,10 +16397,8 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   HEAP_ATTRVALUE *value;
   DB_VALUE *dbvalue;
   const PR_TYPE *pr_type;
-  DB_ELO dest_elo, *elo_p;
-  char *save_meta_data, *new_meta_data;
+  DB_ELO *elo_p;
   int length;
-  int rv;
 
   using namespace oos_log;
 
@@ -16436,45 +16494,10 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	      return S_SUCCESS;
 	    }
 
-	  if (heap_get_class_name (thread_p, &(attr_info->class_oid), &new_meta_data) != NO_ERROR
-	      || new_meta_data == NULL)
+	  if (heap_attrvalue_copy_lob (thread_p, &attr_info->class_oid, value, pr_type) != NO_ERROR)
 	    {
 	      return S_ERROR;
 	    }
-
-	  {
-	    HFID hfid;
-	    char lob_path_prefix[PATH_MAX];
-
-	    /* an instance of the class is being transformed, so its heap must exist. */
-	    if (heap_get_class_hfid (thread_p, &attr_info->class_oid, &hfid, NULL) != NO_ERROR
-		|| es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
-	      {
-		free_and_init (new_meta_data);
-		return S_ERROR;
-	      }
-
-	    save_meta_data = elo_p->meta_data;
-	    elo_p->meta_data = new_meta_data;
-	    rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
-	  }
-
-	  free_and_init (elo_p->meta_data);
-	  elo_p->meta_data = save_meta_data;
-
-	  /* The purpose of HEAP_WRITTEN_LOB_ATTRVALUE is to avoid reenter this branch. In the first pass,
-	   * this branch is entered and elo is copied. When BUFFER_OVERFLOW happens, we need avoid to copy
-	   * elo again. Otherwize it will generate 2 copies. */
-	  value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
-
-	  if (rv < 0)
-	    {
-	      return S_ERROR;
-	    }
-
-	  pr_clear_value (dbvalue);
-	  db_make_elo (dbvalue, pr_type->id, &dest_elo);
-	  dbvalue->need_clear = true;
 	}
 
       /*
@@ -29950,6 +29973,15 @@ heap_delete_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
       return ER_FAILED;
     }
 
+  if (context->do_supplemental_log)
+    {
+      int capture_error = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &forward_recdes);
+      if (capture_error != NO_ERROR)
+	{
+	  return capture_error;
+	}
+    }
+
   HEAP_PERF_TRACK_PREPARE (thread_p, context);
 
   if (is_mvcc_op)
@@ -30461,6 +30493,16 @@ heap_delete_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
 	{
 	  assert (false);
 	  return ER_FAILED;
+	}
+    }
+
+  /* a REC_ASSIGN_ADDRESS slot holds no record yet, only whatever bytes the page had there */
+  if (context->do_supplemental_log && context->home_recdes.type == REC_HOME)
+    {
+      int capture_error = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &context->home_recdes);
+      if (capture_error != NO_ERROR)
+	{
+	  return capture_error;
 	}
     }
 
@@ -31154,6 +31196,15 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
    * SA_MODE, for an MVCC-disabled class, or for an in-place update) reclaims them when its unit commits. An MVCC
    * update keeps them for concurrent readers of the old version and hands them to vacuum after its commit (A',
    * ADR-0008). Either intent is a postpone, so a rollback of the update keeps them. */
+  if (context->do_supplemental_log)
+    {
+      rc = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &forward_recdes);
+      if (rc != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit;
+	}
+    }
   if (forward_recdes.type == REC_NEWHOME && heap_recdes_contains_oos (&forward_recdes))
     {
       rc = (is_mvcc_op
@@ -31645,6 +31696,16 @@ heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
    * SA_MODE, for an MVCC-disabled class, or for an in-place update) reclaims them when its unit commits; an MVCC
    * update keeps them for concurrent readers of the old version and hands them to vacuum after its commit (A',
    * ADR-0008). Either intent is a postpone, so a rollback of the update keeps them. */
+  /* a REC_ASSIGN_ADDRESS slot holds no record yet, only whatever bytes the page had there */
+  if (context->do_supplemental_log && context->home_recdes.type == REC_HOME)
+    {
+      error_code = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &context->home_recdes);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit;
+	}
+    }
   if (context->home_recdes.type == REC_HOME && heap_recdes_contains_oos (&context->home_recdes))
     {
       error_code = (is_mvcc_op
@@ -32100,6 +32161,12 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
 	}
     }
 
+  rc = serial_note_row_write (thread_p, &context->class_oid, &context->res_oid);
+  if (rc != NO_ERROR)
+    {
+      goto error;
+    }
+
   if (context->recdes_p->type == REC_HOME)
     {
       perfmon_inc_stat (thread_p, PSTAT_HEAP_HOME_INSERTS);
@@ -32116,6 +32183,19 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
   if (context->do_supplemental_log && !LSA_ISNULL (&context->supp_redo_lsa)
       && context->recdes_p->type != REC_ASSIGN_ADDRESS)
     {
+      /* For REC_BIGONE, recdes_p is the record that points at the overflow pages, not the row: its bytes must not be
+       * read for OOS stubs. A row that needs overflow pages has no OOS value (ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE). */
+      if (context->recdes_p->type != REC_BIGONE)
+	{
+	  rc =
+	    heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->res_oid,
+						 context->recdes_p, false);
+	  if (rc != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      goto error;
+	    }
+	}
       (void) log_append_supplemental_lsa (thread_p,
 					  thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_INSERT :
 					  LOG_SUPPLEMENT_INSERT, &context->class_oid, NULL, &context->supp_redo_lsa);
@@ -32162,6 +32242,7 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   bool is_mvcc_op;
   int rc = NO_ERROR;
   PERF_UTIME_TRACKER time_track;
+  bool do_supplemental_log = false;
 
   /*
    * Check input
@@ -32287,6 +32368,8 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
 
       context->do_supplemental_log = true;
+      /* drop what an UPDATE or DELETE that failed before its supplemental log left captured */
+      heap_oos_reset_supplemental_old_refs (thread_p);
       LSA_SET_NULL (&context->supp_undo_lsa);
     }
   else
@@ -32325,12 +32408,8 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
       goto error;
     }
 
-  if (context->do_supplemental_log == true)
-    {
-      (void) log_append_supplemental_lsa (thread_p,
-					  thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_DELETE :
-					  LOG_SUPPLEMENT_DELETE, &context->class_oid, &context->supp_undo_lsa, NULL);
-    }
+  /* the supplemental log of the delete is written below, once the pages are unfixed */
+  do_supplemental_log = context->do_supplemental_log;
 
 error:
 
@@ -32350,6 +32429,24 @@ error:
 
   /* unfix pages */
   heap_unfix_watchers (thread_p, context);
+
+  if (do_supplemental_log)
+    {
+      /* Copying an OOS value reads all of it, so it is done without the row's pages fixed, as for an update
+       * (heap_update_logical). */
+      rc = heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->oid, NULL, true);
+      if (rc != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	}
+      else
+	{
+	  (void) log_append_supplemental_lsa (thread_p,
+					      thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_DELETE :
+					      LOG_SUPPLEMENT_DELETE, &context->class_oid, &context->supp_undo_lsa,
+					      NULL);
+	}
+    }
 
 #if defined(ENABLE_SYSTEMTAP)
   CUBRID_OBJ_DELETE_END (&context->class_oid, (rc != NO_ERROR));
@@ -32377,6 +32474,7 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   record_descriptor serial_undo;
   const RECDES *serial_undo_p = NULL;
   RECDES *client_recdes_p = context->recdes_p;
+  bool do_supplemental_log = false;
 
   /*
    * Check input
@@ -32562,6 +32660,8 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
 
       context->do_supplemental_log = true;
+      /* drop what an UPDATE or DELETE that failed before its supplemental log left captured */
+      heap_oos_reset_supplemental_old_refs (thread_p);
       LSA_SET_NULL (&context->supp_undo_lsa);
       LSA_SET_NULL (&context->supp_redo_lsa);
     }
@@ -32618,13 +32718,14 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
     }
 
-  if (context->do_supplemental_log == true)
+  rc = serial_note_row_write (thread_p, &context->class_oid, &context->oid);
+  if (rc != NO_ERROR)
     {
-      (void) log_append_supplemental_lsa (thread_p,
-					  thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_UPDATE :
-					  LOG_SUPPLEMENT_UPDATE, &context->class_oid, &context->supp_undo_lsa,
-					  &context->supp_redo_lsa);
+      goto exit;
     }
+
+  /* the supplemental log of the update is written below, once the pages are unfixed */
+  do_supplemental_log = context->do_supplemental_log;
 
 exit:
 
@@ -32643,6 +32744,25 @@ exit:
 
   /* unfix pages */
   heap_unfix_watchers (thread_p, context);
+
+  if (do_supplemental_log)
+    {
+      /* Copying an OOS value reads all of it, so it is done without the row's pages fixed. The row stays locked and
+       * the chains it drops are reclaimed only after the transaction ends, and these records only have to come before
+       * the supplemental record of the update among the records of the transaction. */
+      rc = heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->oid, context->recdes_p, true);
+      if (rc != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	}
+      else
+	{
+	  (void) log_append_supplemental_lsa (thread_p,
+					      thread_p->trigger_involved ? LOG_SUPPLEMENT_TRIGGER_UPDATE :
+					      LOG_SUPPLEMENT_UPDATE, &context->class_oid, &context->supp_undo_lsa,
+					      &context->supp_redo_lsa);
+	}
+    }
 
   context->recdes_p = client_recdes_p;
   serial_row_write_end (thread_p, &serial_write);
