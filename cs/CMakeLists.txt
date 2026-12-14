@@ -55,6 +55,7 @@ set(COMPAT_SOURCES
   ${COMPAT_DIR}/db_old.c
   ${COMPAT_DIR}/db_query.c
   ${COMPAT_DIR}/db_set.c
+  ${COMPAT_DIR}/db_stmt_cache.cpp
   ${COMPAT_DIR}/db_temp.c
   ${COMPAT_DIR}/db_value_printer.cpp
   ${COMPAT_DIR}/db_vdb.c

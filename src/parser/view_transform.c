@@ -314,6 +314,8 @@ static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE *
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
 static bool mq_dblink_append_corr_pred_sql (PARSER_CONTEXT * parser, PT_DBLINK_INFO * di);
 static void mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec);
+static void mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
+					   PT_DBLINK_INFO * dinfo);
 static PT_NODE *mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 						   PT_NODE * query_spec, bool remove_sel_list);
 static PT_NODE *mq_translate_select (PARSER_CONTEXT * parser, PT_NODE * select_statement);
@@ -3082,7 +3084,7 @@ mq_update_order_by (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * quer
       /* move prev orderby_for to orderby_for */
       if (query_spec->info.query.orderby_for)
 	{
-	  prev_orderby_for = parser_copy_tree (parser, query_spec->info.query.orderby_for);
+	  prev_orderby_for = parser_copy_tree_list (parser, query_spec->info.query.orderby_for);
 	  statement->info.query.orderby_for = parser_append_node (prev_orderby_for, statement->info.query.orderby_for);
 	}
 
@@ -3107,7 +3109,7 @@ mq_update_order_by (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * quer
       /* move orderby_for of subquery to where of mainquery */
       if (query_spec->info.query.orderby_for)
 	{
-	  prev_orderby_for = parser_copy_tree (parser, query_spec->info.query.orderby_for);
+	  prev_orderby_for = parser_copy_tree_list (parser, query_spec->info.query.orderby_for);
 	  prev_orderby_for = pt_lambda_with_arg (parser, prev_orderby_for, ord_num, ins_num, false, 2, false);
 	  statement->info.query.q.select.where =
 	    parser_append_node (prev_orderby_for, statement->info.query.q.select.where);
@@ -4163,6 +4165,7 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 	      else
 		{
 		  had_some_virtual_classes = 1;
+		  parser->flag.expanded_vclass = 1;
 
 		  if (pt_has_error (parser))
 		    {
@@ -5988,7 +5991,8 @@ mq_is_attr_read_by_statement (PARSER_CONTEXT * parser, PT_NODE * mainquery, PT_N
  *       holding one must not be referenced by such an ON clause, whether the view is joined by it directly or
  *       through earlier inner joins. The parser rejects a subquery in a join condition, and the executor relies on
  *       it: the data filter cannot evaluate such a term, so the inner scan of a nested loop outer join would decide
- *       its NULL padding without it (CBRD-27657).
+ *       its NULL padding without it (CBRD-27657). Nor in the ON clause of an anti join: a nested loop anti join does
+ *       not match the inner rows with such a term, it filters the outer rows left without a match by it (CBRD-28327).
  *       The WHERE clause of a view on the null-padded side is moved into the view's ON clause by the merge, so it
  *       must not hold a subquery at all: a correlated one for the reason above, and an IN or EXISTS one because the
  *       outer join optimization rejects it there.
@@ -6080,12 +6084,12 @@ mq_check_outer_join_select_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NOD
       return true;
     }
 
-  /* a correlated subquery of the select list must not move into the ON clause of an outer join */
+  /* a correlated subquery of the select list must not move into the ON clause of an outer join or an anti join */
   for (on_spec = statement_spec; on_spec != NULL; on_spec = on_spec->next)
     {
       if (on_spec->info.spec.on_cond == NULL
 	  || (on_spec->info.spec.join_type != PT_JOIN_LEFT_OUTER && on_spec->info.spec.join_type != PT_JOIN_RIGHT_OUTER
-	      && on_spec->info.spec.join_type != PT_JOIN_FULL_OUTER))
+	      && on_spec->info.spec.join_type != PT_JOIN_FULL_OUTER && on_spec->info.spec.join_type != PT_JOIN_ANTI))
 	{
 	  continue;
 	}
@@ -6795,6 +6799,53 @@ mq_dblink_mark_pushed_corr_eq (PT_NODE * statement, PT_NODE * spec)
 }
 
 /*
+ * mq_dblink_drop_stale_corr_key () - drop a correlated key whose equality is gone
+ *   mq_rewrite_dblink_as_subquery () picks the key before mq_rewrite runs.
+ *   qo_reduce_equality_terms () may then put an outer constant into its equality.
+ *   e.g. "r.id = l.id" with "l.id = 1" outside becomes "r.id = 1".
+ *   A term must pass the test of mq_dblink_mark_pushed_corr_eq () and be on the key column.
+ *   The mark itself does not check the column.
+ *   There is one key today, so corr_key_col_names[0] is the only name to match.
+ *   A key without a name is dropped, the safe side.
+ */
+static void
+mq_dblink_drop_stale_corr_key (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec, PT_DBLINK_INFO * dinfo)
+{
+  PT_NODE *term, *remote;
+  const char *col;
+  PT_NODE *from = statement->info.query.q.select.from;
+  UINTPTR dblink_sid = spec->info.spec.id;
+  PARSER_VARCHAR *saved_rewritten;
+  bool saved_has_where;
+
+  /* "col = ?" already in rewritten cannot be taken back. */
+  if (dinfo->corr_key_count <= 0 || dinfo->corr_sql_built)
+    {
+      return;
+    }
+
+  for (term = statement->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if (mq_dblink_is_corr_eq (term, dblink_sid, from, &remote, NULL))
+	{
+	  col = mq_dblink_extract_col_name (parser, remote);
+	  if (col != NULL && dinfo->corr_key_col_names[0] != NULL
+	      && intl_identifier_casecmp (col, dinfo->corr_key_col_names[0]) == 0)
+	    {
+	      return;
+	    }
+	}
+    }
+
+  /* mq_dblink_clear_corr_keys () also clears rewritten. Keep its non-correlated SQL. */
+  saved_rewritten = dinfo->rewritten;
+  saved_has_where = dinfo->rewritten_has_where;
+  mq_dblink_clear_corr_keys (parser, dinfo);
+  dinfo->rewritten = saved_rewritten;
+  dinfo->rewritten_has_where = saved_has_where;
+}
+
+/*
  * mq_clear_or_derived_marks () - make a term pushed into a derived table an ordinary one
  *   return:
  *   term(in/out): the copy pushed into the derived table
@@ -6945,6 +6996,25 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	  continue;
 	}
 
+      /* The operator list misses a term TRUE on the NULL-padded row by its structure, as (x.b IS NOT NULL) IS FALSE.
+       * Pushed, it empties the derived table, and the outer join then pads with NULL the rows the term would have
+       * taken out: the term must be proved not TRUE on that row, as qo_rewrite_outerjoin () proves it before it turns
+       * an outer join into an inner one (CBRD-28643) */
+      if (is_outer_joined)
+	{
+	  bool rejects_null;
+
+	  save_next = term->next;
+	  term->next = NULL;
+	  rejects_null = qo_expr_rejects_null (parser, term, spec->info.spec.id, NULL);
+	  term->next = save_next;
+
+	  if (!rejects_null)
+	    {
+	      continue;
+	    }
+	}
+
       /* The term of an outer joined spec is evaluated both in the derived table and in the main query
        * (see below), so a term which can return a different result for each evaluation is not pushed.
        * Neither is it for analytic functions, since it can keep only some rows of a partition. */
@@ -7043,6 +7113,12 @@ mq_copypush_sargable_terms (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NOD
   info.in.others_spec_list = statement->info.query.q.select.from;
   info.in.attr_list = spec->info.spec.as_attr_list;
   info.in.subquery = subquery = spec->info.spec.derived_table;
+
+  if (spec->info.spec.derived_table_type == PT_DERIVED_DBLINK_TABLE && subquery != NULL
+      && subquery->node_type == PT_DBLINK_TABLE)
+    {
+      mq_dblink_drop_stale_corr_key (parser, statement, spec, &subquery->info.dblink_table);
+    }
 
   push_cnt = mq_copypush_sargable_terms_helper (parser, statement, spec, subquery, &info);
 
@@ -9862,6 +9938,10 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 	{
 	  return NULL;
 	}
+
+      /* the view's query stays a query as when the view was made: folded into a value here, a set operation over an
+       * empty CTE left the view no query (CBRD-28385) */
+      pt_mark_view_query_stay_queries (parser, query_spec);
 
       /* apply semantic checks */
       query_spec = pt_compile (parser, query_spec);

@@ -72,6 +72,7 @@
 #include "db_set_function.h"
 #include "dbi.h"
 #include "parse_tree.h"
+#include "db_stmt_cache.hpp"
 #include "dbtype.h"
 #include "memory_alloc.h"
 #include "object_primitive.h"
@@ -313,8 +314,17 @@ static char *get_backslash_escape_string (void);
 static bool need_reconnect_on_rctime (void);
 static void report_abnormal_host_status (int err_code);
 static void ux_database_shutdown_for_reconnect (void);
+static void ux_note_executed (int stmt_type);
 
 static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values);
+static bool stmt_cache_is_on (void);
+static bool stmt_cache_serves (int flag, int replace_rule_idx);
+static int stmt_cache_variant (char flag, char auto_commit_mode);
+static int stmt_cache_routine_variant (int flag);
+static bool stmt_cache_may_keep (DB_SESSION * session);
+static DB_SESSION *ux_routine_stmt_cache_take (const char *sql, int flag, int *error);
+static void ux_routine_stmt_cache_record (const char *sql, int flag, DB_SESSION * session);
+static void ux_routine_stmt_cache_keep (const char *sql, int flag, DB_SESSION * session);
 static unsigned char set_extended_cas_type (T_CCI_U_TYPE u_set_type, DB_TYPE db_type);
 static short encode_ext_type_to_short (T_BROKER_VERSION client_version, unsigned char cas_type);
 static int ux_get_generated_keys_server_insert (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf);
@@ -424,7 +434,6 @@ static int cas_num_client_prms = 0;
 static int ux_prm_lock_timeout_to_msec (int lock_timeout);
 static void ux_get_prm_tran_setting (int *isolation_level, int *lock_timeout);
 static void ux_apply_tran_setting (int isolation_level, int lock_timeout);
-static void ux_reset_tran_setting_from_prm (void);
 static void ux_init_client_prms (void);
 static void ux_get_changed_client_prms (char *buf, int size, bool revert);
 static bool ux_restore_client_prms (const char *prms);
@@ -443,27 +452,9 @@ ux_check_connection (void)
       if (db_ping_server (0, NULL) < 0)
 	{
 	  cas_log_write_and_end (0, true, "SERVER DOWN");
-	  if (as_info->cur_statement_pooling)
-	    {
-	      return -1;
-	    }
-	  else
-	    {
-	      char dbname[MAX_HA_DBINFO_LENGTH];
-	      char dbuser[SRV_CON_DBUSER_SIZE];
-	      char dbpasswd[SRV_CON_DBPASSWD_SIZE];
-
-	      strncpy_bufsize (dbname, database_name);
-	      strncpy_bufsize (dbuser, database_user);
-	      strncpy_bufsize (dbpasswd, database_passwd);
-
-	      ux_database_shutdown (true);
-	      if (ux_database_connect (dbname, dbuser, dbpasswd, NULL) == 0)
-		{
-		  /* a new session, with the parameters of the conf */
-		  ux_reset_tran_setting_from_prm ();
-		}
-	    }
+	  /* whatever the statement pooling, the driver connects again with its session id, so that the client
+	   * keeps its session and its login user, and learns the id of a new session */
+	  return -1;
 	}
       return 0;
     }
@@ -647,6 +638,46 @@ connect_error:
   return ERROR_INFO_SET_WITH_MSG (err_code, DBMS_ERROR_INDICATOR, p);
 }
 
+/* a statement that may change the database (not a query) was executed in the current request; see
+ * ux_reset_executed () */
+static bool ux_Executed_may_write = false;
+
+/*
+ * ux_note_executed - remember that a statement was executed in the current request
+ *   return: none
+ *   stmt_type(in): CUBRID_STMT_TYPE of the statement, or a negative value if unknown
+ */
+static void
+ux_note_executed (int stmt_type)
+{
+  if (stmt_type != CUBRID_STMT_SELECT && stmt_type != CUBRID_STMT_SELECT_UPDATE)
+    {
+      ux_Executed_may_write = true;
+    }
+}
+
+/*
+ * ux_reset_executed - start a request without any statement executed
+ *   return: none
+ */
+void
+ux_reset_executed (void)
+{
+  ux_Executed_may_write = false;
+}
+
+/*
+ * ux_executed_may_write - did the current request execute a statement that may change the database
+ *   return: true or false
+ *
+ * Note: covers execute, execute_all and execute_call; batch and array execution decide per query.
+ */
+bool
+ux_executed_may_write (void)
+{
+  return ux_Executed_may_write;
+}
+
 int
 ux_is_database_connected (void)
 {
@@ -737,19 +768,6 @@ ux_apply_tran_setting (int isolation_level, int lock_timeout)
     {
       ux_set_lock_timeout (lock_timeout);
     }
-}
-
-/*
- * ux_reset_tran_setting_from_prm () - set the isolation level and the lock timeout of the transaction to the
- *				       session parameters
- */
-static void
-ux_reset_tran_setting_from_prm (void)
-{
-  int isolation_level, lock_timeout;
-
-  ux_get_prm_tran_setting (&isolation_level, &lock_timeout);
-  ux_apply_tran_setting (isolation_level, lock_timeout);
 }
 
 /*
@@ -1381,6 +1399,8 @@ ux_database_shutdown (bool request_server)
 {
   if (db_get_connect_status () != 0)	// only if connected to db
     {
+      /* a kept compilation lives in this connection's workspace */
+      hm_stmt_cache_clear ();
       if (request_server)
 	{
 	  db_shutdown ();
@@ -1439,6 +1459,121 @@ ux_database_shutdown_for_reconnect (void)
 
   db_set_server_session_key (session_key);
   db_set_session_id (session_id);
+}
+
+/* a SHARD proxy shares the CAS's handles among its clients. A kept compilation runs in a later transaction, and when
+ * its XASL has left the cache only STATEMENT_POOLING brings it back (CAS_ER_STMT_POOLING, and the driver prepares it
+ * again). */
+static bool
+stmt_cache_is_on (void)
+{
+  return cas_shard_flag == OFF && as_info->cur_statement_pooling && shm_appl->max_cached_stmt_count > 0;
+}
+
+/* a PREPARE the statement cache serves: not a CALL (its session does not own its text), no flag that changes its
+ * compilation or its reply, no query replace. Decided here once: an execution clears XASL_CACHE_PINNED and a demote the
+ * replace. */
+static bool
+stmt_cache_serves (int flag, int replace_rule_idx)
+{
+  return stmt_cache_is_on () && replace_rule_idx < 0
+    && !(flag & (CCI_PREPARE_CALL | CCI_PREPARE_UPDATABLE | CCI_PREPARE_INCLUDE_OID | CCI_PREPARE_QUERY_INFO
+		 | CCI_PREPARE_XASL_CACHE_PINNED));
+}
+
+/* the PREPARE flag and the auto commit mode change the compilation or its reply */
+static int
+stmt_cache_variant (char flag, char auto_commit_mode)
+{
+  return ((unsigned char) flag << 8) | (unsigned char) auto_commit_mode;
+}
+
+/* the SQL a stored routine prepares, with the method callback's flags, under keys apart from the client's */
+static int
+stmt_cache_routine_variant (int flag)
+{
+  return 0x10000 | (flag & 0xff);
+}
+
+/* one new to the store grows the CAS toward a restart, and freeing those it holds would not shrink it */
+static bool
+stmt_cache_may_keep (DB_SESSION * session)
+{
+  return stmt_cache::was_kept (session) || !restart_is_near ();
+}
+
+/*
+ * ux_stmt_cache_keep () - keep the compilation of a statement the client closes for a later PREPARE of the same text,
+ *   unless its PREPARE reply left a result column untyped: a kept compilation describes it with the type of its last
+ *   execution
+ */
+void
+ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
+{
+  DB_SESSION *session = (DB_SESSION *) srv_handle->session;
+  T_QUERY_RESULT *q_result = srv_handle->q_result;
+  int i;
+
+  /* a schema info handle holds no DB_SESSION */
+  if (!stmt_cache_is_on () || srv_handle->schema_type >= 0 || session == NULL || !stmt_cache::has_record (session)
+      || srv_handle->is_prepared != TRUE || srv_handle->num_q_result != 1 || q_result == NULL)
+    {
+      return;
+    }
+  for (i = 0; i < q_result->num_untyped_column; i++)
+    {
+      if (q_result->untyped_column != NULL && q_result->untyped_column[i])
+	{
+	  return;
+	}
+    }
+  if (!stmt_cache_may_keep (session))
+    {
+      return;
+    }
+
+  hm_stmt_cache_keep (srv_handle->sql_stmt, stmt_cache_variant (srv_handle->prepare_flag, srv_handle->auto_commit_mode),
+		      session);
+  srv_handle->session = NULL;
+}
+
+/* the statement cache lent to the SQL the client's stored routines prepare: the client's store and conditions */
+static DB_SESSION *
+ux_routine_stmt_cache_take (const char *sql, int flag, int *error)
+{
+  *error = NO_ERROR;
+  return stmt_cache_is_on ()? (DB_SESSION *) hm_stmt_cache_take (sql, stmt_cache_routine_variant (flag), error) : NULL;
+}
+
+static void
+ux_routine_stmt_cache_record (const char *sql, int flag, DB_SESSION * session)
+{
+  if (stmt_cache_is_on ())
+    {
+      hm_stmt_cache_record (sql, stmt_cache_routine_variant (flag), session);
+    }
+}
+
+static void
+ux_routine_stmt_cache_keep (const char *sql, int flag, DB_SESSION * session)
+{
+  if (stmt_cache_is_on () && stmt_cache_may_keep (session))
+    {
+      hm_stmt_cache_keep (sql, stmt_cache_routine_variant (flag), session);
+    }
+  else
+    {
+      db_close_session (session);
+    }
+}
+
+void
+ux_stmt_cache_lend_to_routines (void)
+{
+  static const cubmethod::stmt_cache_ops ops =
+    { ux_routine_stmt_cache_take, ux_routine_stmt_cache_record, ux_routine_stmt_cache_keep };
+
+  cubmethod::set_stmt_cache_ops (&ops);
 }
 
 int
@@ -1585,8 +1720,29 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       goto prepare_result_set;
     }
 
+  if (stmt_cache_serves (flag, replace_rule_idx))
+    {
+      int cache_error;
+
+      session =
+	(DB_SESSION *) hm_stmt_cache_take (sql_stmt, stmt_cache_variant ((char) flag, auto_commit_mode), &cache_error);
+      if (cache_error != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (cache_error, DBMS_ERROR_INDICATOR);
+	  goto prepare_error;
+	}
+      if (session != NULL)
+	{
+	  /* what the steps below set up, a kept session has: one statement (stmt_cache::store::make_record ()), and
+	   * neither OIDs nor a pinned XASL (stmt_cache_serves ()) */
+	  stmt_id = 1;
+	  goto prepare_compiled;
+	}
+    }
+
   db_init_lexer_lineno ();
-  session = db_open_buffer (sql_stmt);
+  /* the statement cache may keep this compilation after the handle frees sql_stmt */
+  session = db_open_buffer_copy (sql_stmt);
   if (!session)
     {
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
@@ -1616,6 +1772,7 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
     }
 
   stmt_id = db_compile_statement (session);
+prepare_compiled:
   if (session->statements && session->statements[0])
     {
       int t_type = (stmt_id < 0) ? session->statements[0]->node_type : db_get_statement_type (session, stmt_id);
@@ -1654,7 +1811,6 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       stmt_type = db_get_statement_type (session, stmt_id);
       srv_handle->is_prepared = TRUE;
     }
-
 prepare_result_set:
   srv_handle->num_markers = num_markers;
   srv_handle->prepare_flag = flag;
@@ -1726,6 +1882,13 @@ prepare_result_set:
     }
 
   db_get_cacheinfo (session, stmt_id, &srv_handle->use_plan_cache, &srv_handle->use_query_cache);
+
+  if (session != NULL && srv_handle->is_prepared == TRUE && stmt_cache_serves (flag, replace_rule_idx)
+      && !stmt_cache::has_record (session))
+    {
+      /* recorded now, in the transaction the compilation checked its privileges in */
+      hm_stmt_cache_record (sql_stmt, stmt_cache_variant ((char) flag, auto_commit_mode), session);
+    }
 
   return srv_h_id;
 
@@ -2021,6 +2184,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 
   stmt_type = db_get_statement_type (session, stmt_id);
   update_query_execution_count (as_info, stmt_type);
+  ux_note_executed (stmt_type);
 
   if (n < 0)
     {
@@ -2371,6 +2535,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
       hm_set_current_srv_handle (-1);
 
       update_query_execution_count (as_info, stmt_type);
+      ux_note_executed (stmt_type);
 
       if (n < 0)
 	{
@@ -2653,6 +2818,7 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 
   stmt_type = db_get_statement_type (session, stmt_id);
   update_query_execution_count (as_info, stmt_type);
+  ux_note_executed (stmt_type);
 
 
   if (n < 0)
@@ -2870,6 +3036,9 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       use_plan_cache = false;
       use_query_cache = false;
 
+      /* each query of the batch reports its own outcome */
+      er_stmt_fail_next ();
+
       net_arg_get_str (&sql_stmt, &sql_size, argv[query_index]);
       cas_log_write_nonl (0, false, "batch %d : ", query_index + 1);
       cas_log_compile_begin_write_query_string_nonl (sql_stmt, strlen (sql_stmt), NULL);
@@ -2891,6 +3060,8 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       SQL_LOG2_COMPILE_BEGIN (as_info->cur_sql_log2, sql_stmt);
 
       stmt_id = db_compile_statement (session);
+
+      stmt_id = er_stmt_fail_resolve (stmt_id);
 
       assert ((stmt_id < 0) || (stmt_id == 1));
       if (session->statements && session->statements[0])
@@ -2926,6 +3097,18 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       SQL_LOG2_EXEC_END (as_info->cur_sql_log2, stmt_id, res_count);
 
       update_query_execution_count (as_info, stmt_type);
+
+      if (er_stmt_fail_get () != NO_ERROR)
+	{
+	  int resolved = tran_stmt_fail_resolve (res_count, stmt_type);
+
+	  if (res_count >= 0 && resolved < 0 && result != NULL)
+	    {
+	      db_query_end (result);
+	      result = NULL;
+	    }
+	  res_count = resolved;
+	}
 
       if (res_count < 0)
 	{
@@ -3213,6 +3396,9 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
     {
       num_query++;
 
+      /* each row reports its own outcome */
+      er_stmt_fail_next ();
+
       if (is_prepared == FALSE)
 	{
 	  db_init_lexer_lineno ();
@@ -3241,6 +3427,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	    }
 
 	  stmt_id = db_compile_statement (session);
+	  stmt_id = er_stmt_fail_resolve (stmt_id);
 
 	  // TODO: It is not clear which route to take to reach here.
 	  if (session->statements && session->statements[0])
@@ -3270,6 +3457,18 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
       SQL_LOG2_EXEC_END (as_info->cur_sql_log2, stmt_id, res_count);
 
       hm_set_current_srv_handle (-1);
+
+      if (er_stmt_fail_get () != NO_ERROR)
+	{
+	  int resolved = tran_stmt_fail_resolve (res_count, db_get_statement_type (session, stmt_id));
+
+	  if (res_count >= 0 && resolved < 0 && result != NULL)
+	    {
+	      db_query_end (result);
+	      result = NULL;
+	    }
+	  res_count = resolved;
+	}
 
       if (stmt_type < 0)
 	{
@@ -10292,13 +10491,19 @@ sch_imported_keys (T_NET_BUF * net_buf, char *fktable_name, void **result)
 	  goto exit_on_error;
 	}
 
+      /* Judge by the return value, not by the global error state. db_get_constraints () leaves
+       * ER_OBJ_NO_COMPONENTS as a warning for a class with no constraint, and a warning left by
+       * an earlier request on this connection must not be reported as the error of this one. */
       pktable_cons = db_get_constraints (pktable_obj);
-
-      error = db_error_code ();
-      if (error != NO_ERROR)
+      if (pktable_cons == NULL)
 	{
-	  error = ERROR_INFO_SET (error, DBMS_ERROR_INDICATOR);
-	  goto exit_on_error;
+	  error = db_error_code ();
+	  if (error != NO_ERROR && error != ER_OBJ_NO_COMPONENTS)
+	    {
+	      error = ERROR_INFO_SET (error, DBMS_ERROR_INDICATOR);
+	      goto exit_on_error;
+	    }
+	  error = NO_ERROR;
 	}
 
       pk = db_constraint_find_primary_key (pktable_cons);

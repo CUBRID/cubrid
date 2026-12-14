@@ -2609,20 +2609,12 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 		    if (bitset_intersects (&temp_segs, &((outer->info)->projected_segs)))
 		      {
 			left = pt_left_part (pt_expr);
-			rght = pt_right_part (pt_expr);
-			if (pt_expr->info.expr.op == PT_RANGE && rght != NULL)
-			  {
-			    rght = rght->info.expr.arg1;
-			  }
+			rght = pt_eq_right_part (pt_expr);
 		      }
 		    else
 		      {
 			rght = pt_left_part (pt_expr);
-			left = pt_right_part (pt_expr);
-			if (pt_expr->info.expr.op == PT_RANGE && left != NULL)
-			  {
-			    left = left->info.expr.arg1;
-			  }
+			left = pt_eq_right_part (pt_expr);
 		      }
 
 		    if (!pt_is_name_node (left))
@@ -3217,14 +3209,14 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
 	{
 	  PT_NODE *lhs, *rhs, *probe_part, *build_part;
 
-	  if (term_expr == NULL || term_expr->info.expr.op == PT_RANGE)
+	  if (term_expr == NULL)
 	    {
 	      assert_release_error (false);
 	      goto error_exit;
 	    }
 
 	  lhs = pt_left_part (term_expr);
-	  rhs = pt_right_part (term_expr);
+	  rhs = pt_eq_right_part (term_expr);
 	  BITSET_CLEAR (temp_segs);
 	  qo_expr_segs (env, lhs, &temp_segs);
 
@@ -3633,7 +3625,14 @@ preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
     {
       parser = QO_ENV_PARSER (env);
       select = QO_ENV_PT_TREE (env);
-      summary = (QO_SUMMARY *) parser_alloc (parser, sizeof (QO_SUMMARY));
+      /* parser memory is freed only with the parser: a recompilation of the kept tree (a BIND_SENSITIVE replan, a
+       * plan variant) overwrites the summary the previous one left for this node instead of adding one. A copy of the
+       * node (parser_copy_tree () is shallow) shares the pointer: it gets its own, so the two never write one summary */
+      summary = select->info.query.q.select.qo_summary;
+      if (summary == NULL || summary->owner != select)
+	{
+	  summary = (QO_SUMMARY *) parser_alloc (parser, sizeof (QO_SUMMARY));
+	}
       if (summary)
 	{
 	  summary->fixed_cpu_cost = plan->fixed_cpu_cost;
@@ -3642,6 +3641,7 @@ preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
 	  summary->variable_io_cost = plan->variable_io_cost;
 	  summary->cardinality = (plan->info)->group_rows;
 	  summary->xasl = xasl;
+	  summary->owner = select;
 	  select->info.query.q.select.qo_summary = summary;
 	}
       else

@@ -190,6 +190,13 @@ namespace parallel_query_execute
 	  {
 	    m_has_next_value = true;
 	  }
+	/* the two lock the catalog directory as the transaction, so a sibling job sees that lock as its own; keeping
+	 * only their block out is not enough, since a block run inline overlaps the px jobs */
+	if (regu_var->value.arithptr->opcode == T_CLASS_LAST_ANALYZED_BY_OID
+	    || regu_var->value.arithptr->opcode == T_CLASS_STATS_STRATEGY_BY_OID)
+	  {
+	    m_is_parallel_executable = false;
+	  }
 	check_regu_var (regu_var->value.arithptr->leftptr);
 	check_regu_var (regu_var->value.arithptr->rightptr);
 	check_regu_var (regu_var->value.arithptr->thirdptr);

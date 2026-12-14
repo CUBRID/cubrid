@@ -53,11 +53,9 @@ sm_define_view_class_spec (void)
 	  "CASE WHEN [c].[is_system_class] = 1 THEN 'YES' ELSE 'NO' END AS [is_system_class], "
           "%s"
 	  "CASE [c].[tde_algorithm] WHEN 0 THEN 'NONE' WHEN 1 THEN 'AES' WHEN 2 THEN 'ARIA' END AS [tde_algorithm], "
-	  "CASE [c].[statistics_strategy] "
-            "WHEN 0 THEN 'SAMPLING' "
-            "WHEN 1 THEN 'FULLSCAN' "
-            "ELSE NULL "
-            "END AS [statistics_strategy], "
+	  /* one read per row; NVL, as ELT gives a NULL index the value of the row before */
+	  "CAST (ELT (NVL (class_stats_strategy_by_oid ([c].[class_of]) + 1, 0), 'SAMPLING', 'FULLSCAN') "
+	    "AS VARCHAR (8)) AS [statistics_strategy], "
 	  "CASE "
 	    "WHEN [c].[sub_classes] IS NULL THEN 'NO' "
 	    /* CT_PARTITION_NAME */
@@ -69,7 +67,7 @@ sm_define_view_class_spec (void)
 	  "[c].[comment] AS [comment], "
           "[c].[created_time] AS [created_time], "
           "[c].[updated_time] AS [updated_time], "
-          "[c].[checked_time] AS [checked_time] "
+          "class_last_analyzed_by_oid ([c].[class_of]) AS [checked_time] "
 	"FROM "
 	  /* CT_CLASS_NAME */
 	  "[%s] AS [c], "
@@ -1064,9 +1062,9 @@ sm_define_view_sensitivity_label_spec (void)
   // *INDENT-OFF*
   int n = snprintf (stmt, sizeof(stmt),
 	"SELECT "
-	  "[c].[owner].[name] AS [owner_name], "
-	  "[c].[class_name] AS [class_name], "
-	  "[a].[attr_name] AS [attr_name], "
+	  "[l].[attr_of].[class_of].[owner].[name] AS [owner_name], "
+	  "[l].[attr_of].[class_of].[class_name] AS [class_name], "
+	  "[l].[attr_of].[attr_name] AS [attr_name], "
 	  "[l].[grade].[name] AS [grade], "
 	  "[l].[grade].[grade_level] AS [grade_level], "
 	  "[l].[info_type].[name] AS [info_type], "
@@ -1076,23 +1074,12 @@ sm_define_view_sensitivity_label_spec (void)
 	  "[l].[updated_time] AS [updated_time] "
 	"FROM "
 	  /* CT_SENSITIVITY_LABEL_NAME */
-	  "[%s] AS [l], "
-	  /* CT_CLASS_NAME */
-	  "[%s] AS [c], "
-	  /* CT_ATTRIBUTE_NAME */
-	  "[%s] AS [a] "
+	  "[%s] AS [l] "
 	"WHERE "
-	  "[l].[class_of] = [c].[class_of] "
-	  "AND [a].[class_of] = [c] "
-	  "AND [a].[attr_id] = [l].[attr_id] "
-	  "AND ("
-	    AUTH_CHECK_PRIVILEGE ("[c].[owner].[name]", "[c].[class_of]", "SELECT") " "
-	    /* DB_OBJECT_SENSITIVITY_LABEL */
-	    "OR " AUTH_CHECK_SYSTEM_OBJECT_PRIVILEGE ("%d", "SELECT")
-	  ")",
+	  AUTH_CHECK_PRIVILEGE ("[l].[attr_of].[class_of].[owner].[name]", "[l].[attr_of].[class_of].[class_of]", "SELECT") " "
+	  /* DB_OBJECT_SENSITIVITY_LABEL */
+	  "OR " AUTH_CHECK_SYSTEM_OBJECT_PRIVILEGE ("%d", "SELECT"),
 	CT_SENSITIVITY_LABEL_NAME,
-	CT_CLASS_NAME,
-	CT_ATTRIBUTE_NAME,
 	DB_OBJECT_SENSITIVITY_LABEL);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
