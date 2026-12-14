@@ -15310,6 +15310,7 @@ heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES
 	  ret = heap_attrvalue_read (recdes, value, attr_info, layoutp);
 	  if (ret != NO_ERROR)
 	    {
+	      pr_free_ext_value (save);
 	      goto exit_on_error;
 	    }
 	  if (!db_value_is_null (&value->dbvalue))
@@ -15327,6 +15328,7 @@ heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_oid, RECDES
 	      ret = (ret >= 0 ? NO_ERROR : ret);
 	      if (ret != NO_ERROR)
 		{
+		  pr_free_ext_value (save);
 		  goto exit_on_error;
 		}
 	    }
@@ -16699,12 +16701,13 @@ heap_attrinfo_serialize_oos_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO 
  * heap_attrinfo_insert_internal_lob_value () - Store one Internal LOB attribute and keep its locator
  *   in the column plan.
  *
- * It owns a chunk chain in the class' FILE_INTERNAL_LOB file, so it bypasses the batched OOS request list;
+ * It owns a chunk chain in the FILE_INTERNAL_LOB file of lob_class_oid, so it bypasses the batched OOS request list;
  * its replication bookkeeping is completed here because the chunk writer publishes its own OIDs.
+ * lob_class_oid is attr_info's class, or the partition a partitioned table's INSERT routes the row to.
  */
 static SCAN_CODE
-heap_attrinfo_insert_internal_lob_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, int index,
-					 heap_oos_column_plan * plan)
+heap_attrinfo_insert_internal_lob_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
+					 const OID * lob_class_oid, int index, heap_oos_column_plan * plan)
 {
   INTERNAL_LOB_LOCATOR lob_locator;
   DB_BIGINT disk_length;
@@ -16714,7 +16717,7 @@ heap_attrinfo_insert_internal_lob_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATT
   assert (attr_info->values != NULL && !db_value_is_null (&attr_info->values[index].dbvalue));
   assert (!attr_info->values[index].last_attrepr->is_fixed);
 
-  if (heap_internal_lob_insert_value (thread_p, &attr_info->class_oid, &attr_info->values[index].dbvalue,
+  if (heap_internal_lob_insert_value (thread_p, lob_class_oid, &attr_info->values[index].dbvalue,
 				      &lob_locator) != NO_ERROR)
     {
       return S_ERROR;
@@ -16815,7 +16818,8 @@ heap_attrinfo_prepare_oos_insert_requests (THREAD_ENTRY * thread_p, HEAP_CACHE_A
 	{
 	  /* An Internal LOB writes its own chunk chain and yields a locator, so it never joins the batched
 	   * OOS request list below. */
-	  if (heap_attrinfo_insert_internal_lob_value (thread_p, attr_info, i, &plan) != S_SUCCESS)
+	  if (heap_attrinfo_insert_internal_lob_value (thread_p, attr_info, &attr_info->class_oid, i, &plan)
+	      != S_SUCCESS)
 	    {
 	      return S_ERROR;
 	    }
@@ -17742,7 +17746,9 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
                 {
                   /* An Internal LOB is never retained: its chain is written now, as on the immediate path,
                    * and its stub names the real head, so every pending stub is an ordinary OOS one. */
-                  status = heap_attrinfo_insert_internal_lob_value (thread_p, attr_info, i, &oos_plan[i]);
+                  status = heap_attrinfo_insert_internal_lob_value (thread_p, attr_info,
+                                                                    pending->internal_lob_class (&attr_info->class_oid),
+                                                                    i, &oos_plan[i]);
                   continue;
                 }
               const int est_len = pr_data_writeval_disk_size (&attr_info->values[i].dbvalue);

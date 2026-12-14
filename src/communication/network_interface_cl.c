@@ -13169,10 +13169,12 @@ stream_roll_back_given_up (bool reaches_transaction)
       return;
     }
 
-  /* the error that ended the upload is the one to report */
+  /* the error that ended the upload is the one to report. A rollback that finds the transaction already aborted
+   * by the server (killed) aborts it whole and clears the saved errors (tran_unilaterally_abort ()), so restore
+   * only what is still saved: the abort error is then the one to report. */
   er_stack_push ();
   (void) tran_abort_upto_system_savepoint (savepoint);
-  er_stack_pop ();
+  er_restore_last_error ();
 }
 
 static void

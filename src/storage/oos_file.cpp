@@ -3865,9 +3865,10 @@ oos_file_alloc_new (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
   err = file_alloc (thread_p, &oos_vfid, oos_vpid_init_new, &page_args, &vpid_out, &page);
   if (err != NO_ERROR || page == NULL)
     {
+      /* Not a bug: file_alloc fails when a page fix sees the transaction interrupted (killtran, cancel, query
+       * timeout, client gone) or when the volume cannot grow. The error is set and the callers propagate it. */
       oos_error ("file_alloc failed");
       assert_release_error (er_errid () != NO_ERROR);
-      assert (false);
       log_sysop_abort (thread_p);
       return nullptr;
     }

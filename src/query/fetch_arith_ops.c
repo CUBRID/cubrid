@@ -3126,6 +3126,14 @@ fetch_op_bfile_to_blob (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
     {
       PRIM_SET_NULL (arithptr->value);
     }
+  /* a value an INSERT ... SELECT stores as it is: its heap path streams the external file itself */
+  else if (REGU_VARIABLE_IS_FLAGED (a->regu_var, REGU_VARIABLE_INTERNAL_LOB_STREAM))
+    {
+      if (db_bfile_to_blob_pending (peek_left, arithptr->value) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
   else if (db_bfile_to_blob (peek_left, arithptr->value) != NO_ERROR)
     {
       return ER_FAILED;
@@ -3165,6 +3173,14 @@ fetch_op_cfile_to_clob (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   if (DB_IS_NULL (peek_left))
     {
       PRIM_SET_NULL (arithptr->value);
+    }
+  /* a value an INSERT ... SELECT stores as it is: its heap path streams the external file itself */
+  else if (REGU_VARIABLE_IS_FLAGED (a->regu_var, REGU_VARIABLE_INTERNAL_LOB_STREAM))
+    {
+      if (db_cfile_to_clob_pending (peek_left, arithptr->value) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
     }
   else if (db_cfile_to_clob (peek_left, arithptr->value) != NO_ERROR)
     {
