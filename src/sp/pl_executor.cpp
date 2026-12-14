@@ -157,7 +157,7 @@ namespace cubpl
 	session *sess = get_session ();
 	if (sess && er_errid () == NO_ERROR)
 	  {
-	    // If send_data_to_client_no_reply() fails, it means the connection with CAS has been disconnected.
+	    // If a send to CAS fails, it means the connection with CAS has been disconnected.
 	    // In this case, get_session() should return NULL.
 	    // According to the current analysis, the following code should be unreachable.
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -290,7 +290,7 @@ namespace cubpl
 	session *sess = get_session ();
 	if (sess && er_errid () == NO_ERROR)
 	  {
-	    // If send_data_to_client_no_reply() fails, it means the connection with CAS has been disconnected.
+	    // If a send to CAS fails, it means the connection with CAS has been disconnected.
 	    // In this case, get_session() should return NULL.
 	    // According to the current analysis, the following code should be unreachable.
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -299,19 +299,9 @@ namespace cubpl
 	return er_errid ();
       }
 
-    /* Declared functions cannot execute SQL through CAS, so they need no CAS user push/pop. */
-    const bool change_rights = !m_stack->is_server_side_sql_forbidden ();
-
-    // execution rights
+    /* CAS acts for this call only on a callback, and each one carries the execution rights to act with */
     assert (m_sig.auth != NULL);
-    if (change_rights)
-      {
-	error = change_exec_rights (m_sig.auth);
-	if (error != NO_ERROR)
-	  {
-	    goto exit;
-	  }
-      }
+    m_stack->m_client_auth = m_sig.auth;
 
     error = request_invoke_command ();
     if (error != NO_ERROR)
@@ -335,12 +325,6 @@ exit:
 	  }
       }
 
-    // restore execution rights
-    if (change_rights && change_exec_rights (NULL) != NO_ERROR)
-      {
-	error = er_errid ();
-      }
-
     /* a PL that caught the deadlock error of its SQL must not make the statement succeed: its abort is left here */
     if (error == NO_ERROR)
       {
@@ -350,41 +334,6 @@ exit:
   }
 
   // runtime
-  int
-  executor::change_exec_rights (const char *auth_name)
-  {
-    int error = NO_ERROR;
-    int is_restore = (auth_name == NULL) ? 1 : 0;
-
-    if (is_restore == 0)
-      {
-	error = m_stack->send_data_to_client_no_reply (METHOD_CALLBACK_CHANGE_RIGHTS, is_restore,
-		std::string (auth_name));
-      }
-    else
-      {
-	error = m_stack->send_data_to_client_no_reply (METHOD_CALLBACK_CHANGE_RIGHTS, is_restore);
-      }
-
-    if (error != NO_ERROR)
-      {
-	// Check if the session is in an interrupting state by calling get_session()
-	// TODO: Verify the behavior of get_session() and validate this code flow.
-	session *sess = get_session ();
-	if (sess && er_errid () == NO_ERROR)
-	  {
-	    // If send_data_to_client_no_reply() fails, it means the connection with CAS has been disconnected.
-	    // In this case, get_session() should return NULL.
-	    // According to the current analysis, the following code should be unreachable.
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  }
-
-	error = er_errid ();
-      }
-
-    return error;
-  }
-
   int
   executor::request_invoke_command ()
   {

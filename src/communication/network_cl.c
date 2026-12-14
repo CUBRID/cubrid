@@ -1268,6 +1268,7 @@ net_client_request_with_callback (int request, char *argbuf, int argsize, char *
 				  int *replydatasize_page, char **replydata_plan, int *replydatasize_plan)
 {
   deferred_flush_guard _flush_guard;
+  cubmethod::callback_rights_scope _rights_scope;
 
   unsigned int rc;
   int size, error;
@@ -1858,6 +1859,7 @@ net_client_request_method_callback (int request, char *argbuf, int argsize, char
 				    char **replydata_ptr, int *replydatasize_ptr)
 {
   deferred_flush_guard _flush_guard;
+  cubmethod::callback_rights_scope _rights_scope;
 
   unsigned int rc;
   int error;
