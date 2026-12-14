@@ -999,9 +999,12 @@ spacedb (UTIL_FUNCTION_ARG * arg)
   char size_str_3[64];
   char size_str_4[64];
 
+  /* in SPACEDB_FILE_TYPE order */
   const char *file_type_strings[] = {
-    "INDEX", "HEAP", "SYSTEM", "TEMP", "-"
+    "INDEX", "HEAP", "OOS", "SYSTEM", "TEMP", "-"
   };
+  static_assert (sizeof (file_type_strings) / sizeof (file_type_strings[0]) == SPACEDB_FILE_COUNT,
+		 "file_type_strings must name every SPACEDB_FILE_TYPE");
   const char *dba_password = NULL;
 
   /* todo: there is a lot of work to do here */

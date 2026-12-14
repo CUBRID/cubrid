@@ -382,6 +382,7 @@ extern void logtb_dump_trantable (FILE * outfp);
 
 extern int btree_get_statistics (BTID * btid, BTREE_STATS * stat_info);
 extern int btree_get_index_key_type (BTID btid, TP_DOMAIN ** key_type_p);
+extern int btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key);
 extern int db_local_transaction_id (DB_VALUE * trid);
 extern int qp_get_server_info (PARSER_CONTEXT * parser, int server_info_bits);
 extern int locator_redistribute_partition_data (OID * class_oid, int no_oids, OID * oid_list);
@@ -489,7 +490,7 @@ extern int mmon_disable_force ();
 
 /* tdes */
 extern void tdes_set_query_start_info (char *sql_user_text);
-extern void tdes_reset_query_start_info (PT_NODE * node);
+extern void tdes_reset_query_start_info (void);
 
 /* lob dir */
 extern int lob_create_dir (HFID * hfid, int *attrid_arr, int attrid_arr_length);

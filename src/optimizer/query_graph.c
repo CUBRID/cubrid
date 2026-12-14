@@ -268,7 +268,8 @@ static void qo_free_index (QO_ENV * env, QO_INDEX *);
 static QO_INDEX *qo_alloc_index (QO_ENV * env, int);
 static void qo_free_node_index_info (QO_ENV * env, QO_NODE_INDEX * node_indexp);
 static void qo_free_attr_info (QO_ENV * env, QO_ATTR_INFO * info);
-static DB_VALUE *qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src);
+static bool qo_histogram_value_equals (DB_VALUE * copy, DB_VALUE * src);
+static DB_VALUE *qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src, DB_VALUE * prev);
 static QO_ATTR_INFO *qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg);
 static QO_ATTR_INFO *qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_str);
 static void qo_free_class_info (QO_ENV * env, QO_CLASS_INFO *);
@@ -3222,7 +3223,18 @@ qo_analyze_term (QO_TERM * term, int term_type)
 		  lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr);
 		  break;
 		default:
-		  lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr);
+		  {
+		    /* pt_to_list_key builds the key list at plan time, but a host variable or a session variable
+		     * gets its value only at execution, and one plan serves every value */
+		    PT_NODE *set_arg = rhs_expr;
+
+		    while (PT_IS_EXPR_NODE_WITH_OPERATOR (set_arg, PT_CAST))
+		      {
+			set_arg = set_arg->info.expr.arg1;
+		      }
+		    lhs_indexable = lhs_indexable && pt_is_pseudo_const (rhs_expr) && !PT_IS_HOSTVAR (set_arg)
+		      && !PT_IS_EXPR_NODE_WITH_OPERATOR (set_arg, PT_EVALUATE_VARIABLE);
+		  }
 		}
 	    }
 	  else
@@ -3910,14 +3922,7 @@ qo_is_equi_join_term (QO_TERM * term)
       pt_expr = QO_TERM_PT_EXPR (term);
       if (pt_is_attr (pt_expr->info.expr.arg1))
 	{
-	  rhs_expr = pt_expr->info.expr.arg2;
-	  if (pt_expr->info.expr.op == PT_RANGE)
-	    {
-	      assert (rhs_expr->info.expr.op == PT_BETWEEN_EQ_NA);
-	      assert (rhs_expr->or_next == NULL);
-	      /* has only one range */
-	      rhs_expr = rhs_expr->info.expr.arg1;
-	    }
+	  rhs_expr = pt_eq_right_part (pt_expr);
 
 	  return pt_is_attr (rhs_expr);
 	}
@@ -6015,7 +6020,15 @@ grok_classes (QO_ENV * env, PT_NODE * p, QO_CLASS_INFO_ENTRY * info)
       if (smclass == NULL)
 	{
 	  PARSER_CONTEXT *parser = env->parser;
-	  PT_INTERNAL_ERROR (parser, "info");
+	  /* report why the class could not be fetched, e.g. the server went down */
+	  if (er_errid () != NO_ERROR)
+	    {
+	      PT_ERRORc (parser, QO_ENV_PT_TREE (env), er_msg ());
+	    }
+	  else
+	    {
+	      PT_INTERNAL_ERROR (parser, "info");
+	    }
 	  return info;
 	}
 
@@ -6206,11 +6219,43 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
   return attr_infop;
 }
 
+/* a histogram copy qo_copy_histogram_value () made, on the list its parser keeps */
+struct parser_histogram_copy
+{
+  DB_VALUE *value;
+  PARSER_HISTOGRAM_COPY *next;
+};
+
+/*
+ * qo_histogram_value_equals () - whether a histogram copy holds the very bytes of a histogram blob
+ *   return: true when copy is not NULL and has src's type, precision and bits
+ *   copy(in): a parser-arena copy, or NULL
+ *   src(in): a histogram blob, BIT or VARBIT, not NULL
+ */
+static bool
+qo_histogram_value_equals (DB_VALUE * copy, DB_VALUE * src)
+{
+  const char *copy_buf, *src_buf;
+  int copy_bit_len = 0, src_bit_len = 0;
+
+  if (copy == NULL || DB_IS_NULL (copy) || DB_VALUE_DOMAIN_TYPE (copy) != DB_VALUE_DOMAIN_TYPE (src)
+      || DB_VALUE_PRECISION (copy) != DB_VALUE_PRECISION (src))
+    {
+      return false;
+    }
+
+  copy_buf = db_get_bit (copy, &copy_bit_len);
+  src_buf = db_get_bit (src, &src_bit_len);
+  return (copy_buf != NULL && src_buf != NULL && copy_bit_len == src_bit_len
+	  && memcmp (copy_buf, src_buf, (src_bit_len + 7) / 8) == 0);
+}
+
 /*
  * qo_copy_histogram_value () - parser-arena copy of a cached histogram blob
  *   return: the copy, or NULL when there is nothing usable to copy
  *   parser(in):
  *   src(in): DB_VALUE owned by the workspace class cache (smclass->histogram)
+ *   prev(in): the copy the name carried before this optimization, or NULL
  *
  * Note: PT_NAME.histogram used to alias the cache-owned blob directly, but the cache frees the
  *	 blob on any statistics refresh or class decache (sm_get_class_with_statistics () when
@@ -6222,11 +6267,22 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
  *	 block had been reused.  Copy the blob into the parser arena, whose lifetime covers the
  *	 whole optimization, so the annotation owns what it points to.  The buffer is arena
  *	 memory, so the copy carries no need_clear and is freed with the parser.
+ *
+ *	 Arena memory is freed only with the parser, and a replan (BIND_SENSITIVE, a plan variant)
+ *	 optimizes the statement again with the same parser: a fresh copy each time would pile up
+ *	 one copy per column per replan until the statement is closed.  So a copy of the very same
+ *	 blob is handed out again: the one the name already carries (an earlier optimization's, or
+ *	 the bind fingerprint's, both arena copies), or else one the parser made before.  The parser
+ *	 keeps the list because a name does not always outlive the optimization: UPDATE and DELETE
+ *	 build their SELECT anew from copies at every compilation (pt_to_upd_del_query ()).  Handing
+ *	 out the same pointer also keeps the bind-term memo valid, which takes the pointer for the
+ *	 histogram's identity; a changed blob still gets a new copy.
  */
 static DB_VALUE *
-qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src)
+qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src, DB_VALUE * prev)
 {
   DB_VALUE *copy;
+  PARSER_HISTOGRAM_COPY *entry;
   const char *src_buf;
   char *buf;
   int bit_len = 0, size;
@@ -6251,9 +6307,22 @@ qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src)
     }
   size = (bit_len + 7) / 8;
 
+  if (qo_histogram_value_equals (prev, src))
+    {
+      return prev;
+    }
+  for (entry = parser->histogram_copies; entry != NULL; entry = entry->next)
+    {
+      if (qo_histogram_value_equals (entry->value, src))
+	{
+	  return entry->value;
+	}
+    }
+
   copy = (DB_VALUE *) parser_alloc (parser, (int) sizeof (DB_VALUE));
   buf = (char *) parser_alloc (parser, size);
-  if (copy == NULL || buf == NULL)
+  entry = (PARSER_HISTOGRAM_COPY *) parser_alloc (parser, (int) sizeof (PARSER_HISTOGRAM_COPY));
+  if (copy == NULL || buf == NULL || entry == NULL)
     {
       return NULL;		/* same effect as having no histogram */
     }
@@ -6267,6 +6336,10 @@ qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src)
     {
       db_make_varbit (copy, DB_VALUE_PRECISION (src), buf, bit_len);
     }
+
+  entry->value = copy;
+  entry->next = parser->histogram_copies;
+  parser->histogram_copies = entry;
 
   return copy;
 }
@@ -6297,7 +6370,11 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   SM_CLASS_CONSTRAINT *consp;
   CLASS_STATS *stats;
   HIST_STATS *hist_stats;
+  DB_VALUE *prev_histogram;
   bool is_reserved_name = false;
+
+  /* the copy an earlier optimization of this tree left: reused when the blob is unchanged */
+  prev_histogram = QO_SEG_PT_NODE (seg)->info.name.histogram;
 
   if ((QO_SEG_PT_NODE (seg))->info.name.meta_class == PT_RESERVED)
     {
@@ -6431,7 +6508,7 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 		  /* own a copy: the cache-owned blob can be freed before the term analysis
 		   * consumes this annotation (see qo_copy_histogram_value ()) */
 		  QO_SEG_PT_NODE (seg)->info.name.histogram =
-		    qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h]);
+		    qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h], prev_histogram);
 		  QO_SEG_PT_NODE (seg)->info.name.null_frequency = hist_stats->null_frequency[h];
 		  break;
 		}
@@ -9056,6 +9133,15 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
       return 0;			/* not applicable */
     }
 
+  if (pt_has_analytic (env->parser, tree))
+    {
+      /* an analytic function of this block is computed over every row the scan returns, before DISTINCT, while a
+       * loose scan returns one row for each value of the key prefix and skips the rest: COUNT (*) OVER () would count
+       * the prefix values, not the rows (CBRD-28641). A GROUP BY with analytic functions is planned with them in an
+       * outer query, so the grouping block itself keeps the loose scan. */
+      return 0;			/* not applicable */
+    }
+
   if (index_entry->cover_segments
       && (tree->info.query.all_distinct == PT_DISTINCT || PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_HAS_AGG)))
     {
@@ -10311,7 +10397,9 @@ qo_row_snapshot_apply (QO_ENV * env, bool * repriced)
       return NO_ERROR;
     }
 
-  snapshots = (ROW_SNAPSHOT **) parser_alloc (parser, env->nnodes * sizeof (ROW_SNAPSHOT *));
+  /* scratch for this call only: parser memory would stay until the parser is freed, one array per
+   * compilation of the statement */
+  snapshots = (ROW_SNAPSHOT **) malloc (env->nnodes * sizeof (ROW_SNAPSHOT *));
   if (snapshots == NULL)
     {
       return NO_ERROR;
@@ -10492,6 +10580,7 @@ qo_row_snapshot_apply (QO_ENV * env, bool * repriced)
     {
       row_snapshot_free (snapshots[n]);
     }
+  free_and_init (snapshots);
   return error;
 }
 

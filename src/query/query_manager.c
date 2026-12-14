@@ -1504,7 +1504,8 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
       if (do_not_cache == false)
 	{
 	  /* lookup the list cache with the parameter values (DB_VALUE array) */
-	  list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result);
+	  list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result,
+							      NULL);
 
 	  /* If we've got the cached result, return it. */
 	  if (cached_result)
@@ -3818,7 +3819,8 @@ qmgr_reset_query_exec_info (int tran_index)
   assert (tdes_p != NULL);
   if (tdes_p != NULL)
     {
-      tdes_p->query_start_time = 0;
+      /* a query run by a DDL hands tranlist back to the DDL */
+      tdes_p->query_start_time = tdes_p->ddl_start_time;
       XASL_ID_SET_NULL (&tdes_p->xasl_id);
       /* Hand the deadline to the commit path, which runs after this reset and lets it wait for the
        * 2PC decisions longer than its built-in bound when more than that is left. */

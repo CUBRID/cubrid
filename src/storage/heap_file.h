@@ -39,6 +39,7 @@
 #include "heap_attrinfo.h"
 #include "mem_block.hpp"
 #include "mvcc.h"
+#include "oos_small_vector.hpp"
 #include "page_buffer.h"
 #include "perf_monitor.h"
 #include "storage_common.h"
@@ -987,6 +988,7 @@ extern void heap_log_postpone_heap_append_pages (THREAD_ENTRY * thread_p, const 
 // *INDENT-OFF*
 struct oos_chain_ref;		// oos_file.hpp: head OOS OID + identity stamp
 using OOS_REF_VECTOR = std::vector<oos_chain_ref>;
+using OOS_REF_SMALL_VECTOR = oos_small_vector<oos_chain_ref, 8>;
 // *INDENT-ON*
 
 /* Parses every OOS inline stub of record into a chain reference (head OOS OID + identity stamp),
@@ -994,6 +996,9 @@ using OOS_REF_VECTOR = std::vector<oos_chain_ref>;
  * with ER_HEAP_OOS_BAD_INLINE_HEADER (error set) and leaves oos_refs empty; an offset table without a
  * terminator or without any OOS entry still fails with ER_FAILED. */
 extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_VECTOR & oos_refs);
+/* *INDENT-OFF* */
+extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_SMALL_VECTOR & oos_refs);
+/* *INDENT-ON* */
 
 /* lob */
 extern int heap_rv_lob_remove_dir (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
