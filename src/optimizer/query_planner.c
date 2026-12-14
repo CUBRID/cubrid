@@ -526,6 +526,8 @@ static int qo_unset_multi_range_optimization (QO_PLAN * plan, void *arg);
 static bool qo_plan_is_orderby_skip_candidate (QO_PLAN * plan);
 static bool qo_is_sort_limit (QO_PLAN * plan);
 static int qo_check_like_recompile_candidate (QO_PLAN * plan, void *arg);
+static void qo_reset_index_skip_flags (QO_ENV * env);
+static void qo_finalize_best_plan (QO_PLANNER * planner, QO_PLAN * plan);
 
 static trace_json_t *qo_plan_scan_print_json (QO_PLAN * plan);
 static trace_json_t *qo_plan_sort_print_json (QO_PLAN * plan);
@@ -14093,7 +14095,9 @@ planner_visit_node (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM
 	      {
 		bitset_add (&duj_terms, i);
 
-		/* a multi-node key term of an outer join's ON clause, a key range of the index of tail_node */
+		/* a multi-node key term of an outer join's ON clause, or of an inner join's ON clause that reads a node a
+		 * preceding outer join fills with NULL (qo_classify_outerjoin_terms ()): a key range of the index of
+		 * tail_node */
 		if (qo_multi_node_key_node (term) == tail_node)
 		  {
 		    idx_join_cnt++;
@@ -15142,18 +15146,63 @@ planner_permutate (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM 
 }
 
 /*
+ * qo_planner_discard_candidate () - release a candidate plan and its planner
+ *   return: nothing
+ *   plan(in): candidate plan, or NULL
+ *   planner(in): candidate planner, or NULL
+ */
+void
+qo_planner_discard_candidate (QO_PLAN * plan, QO_PLANNER * planner)
+{
+  if (plan != NULL)
+    {
+      qo_plan_del_ref (plan);
+    }
+  if (planner != NULL)
+    {
+      qo_planner_free (planner);
+    }
+}
+
+/*
+ * qo_reset_index_skip_flags () - clear per-search index skip flags before a second search on the same env
+ *   return: nothing
+ *   env(in): optimizer environment
+ */
+static void
+qo_reset_index_skip_flags (QO_ENV * env)
+{
+  QO_NODE_INDEX *ni;
+  QO_INDEX_ENTRY *entry;
+  int n, j;
+
+  for (n = 0; n < env->Nnodes; n++)
+    {
+      ni = QO_NODE_INDEXES (QO_ENV_NODE (env, n));
+      for (j = 0; ni != NULL && j < QO_NI_N (ni); j++)
+	{
+	  for (entry = QO_NI_ENTRY (ni, j)->head; entry != NULL; entry = entry->next)
+	    {
+	      entry->orderby_skip = false;
+	      entry->groupby_skip = false;
+	    }
+	}
+    }
+}
+
+/*
  * qo_planner_search () -
- *   return:
- *   env(in):
+ *   return: best plan, or NULL
+ *   env(in): optimizer environment
+ *   try_merged_partitions(in): also search with multi-node key partitions merged and keep the cheaper plan
  */
 QO_PLAN *
-qo_planner_search (QO_ENV * env)
+qo_planner_search (QO_ENV * env, bool try_merged_partitions)
 {
-  QO_PLANNER *planner;
-  QO_PLAN *plan;
-
-  planner = NULL;
-  plan = NULL;
+  QO_PLANNER *planner, *merged_planner;
+  QO_PLAN *plan, *merged_plan;
+  bool use_merged;
+  bool save_limit_guess_priced, save_sel_hist_used, save_sel_hist_fallback;
 
   planner = qo_alloc_planner (env);
   if (planner == NULL)
@@ -15165,6 +15214,62 @@ qo_planner_search (QO_ENV * env)
   qo_plans_init (env);
   plan = qo_search_planner (planner);
   qo_clean_planner (planner);
+
+  if (try_merged_partitions)
+    {
+      /* Search the merged partition layout too and choose once by comparing the two final plans. Hold the unmerged
+       * candidate on env while the second search runs so qo_env_free () releases it on QO_ABORT (). */
+      save_limit_guess_priced = env->limit_guess_priced;
+      save_sel_hist_used = env->sel_hist_used;
+      save_sel_hist_fallback = env->sel_hist_fallback;
+      env->alt_plan = plan;
+      env->alt_planner = planner;
+      env->planner = NULL;
+
+      merged_planner = NULL;
+      merged_plan = NULL;
+      qo_reset_index_skip_flags (env);
+      env->limit_guess_priced = false;
+      env->sel_hist_used = false;
+      env->sel_hist_fallback = false;
+
+      if (qo_discover_partitions (env, true))
+	{
+	  merged_planner = qo_alloc_planner (env);
+	  if (merged_planner != NULL)
+	    {
+	      merged_plan = qo_search_planner (merged_planner);
+	      qo_clean_planner (merged_planner);
+	    }
+	}
+
+      use_merged = (merged_plan != NULL && (plan == NULL || qo_plan_cmp (merged_plan, plan) == PLAN_COMP_LT));
+      env->alt_plan = NULL;
+      env->alt_planner = NULL;
+      env->planner = NULL;
+
+      if (use_merged)
+	{
+	  qo_planner_discard_candidate (plan, planner);
+	  planner = merged_planner;
+	  plan = merged_plan;
+	  env->planner = planner;
+	}
+      else
+	{
+	  qo_planner_discard_candidate (merged_plan, merged_planner);
+	  env->planner = planner;
+	  env->limit_guess_priced = save_limit_guess_priced;
+	  env->sel_hist_used = save_sel_hist_used;
+	  env->sel_hist_fallback = save_sel_hist_fallback;
+	  (void) qo_discover_partitions (env, false);
+	}
+    }
+
+  if (plan != NULL)
+    {
+      qo_finalize_best_plan (planner, plan);
+    }
 
   return plan;
 }
@@ -16106,12 +16211,25 @@ qo_search_planner (QO_PLANNER * planner)
     }
   plan = broken ? NULL : qo_combine_partitions (planner, &remaining_subqueries);
 
-  /* if we have use_desc_idx hint and order by or group by, do some checking */
+end:
 
-  if (plan == NULL)
-    {
-      goto end;
-    }
+  bitset_delset (&nodes);
+  bitset_delset (&subqueries);
+  bitset_delset (&remaining_subqueries);
+
+  return plan;
+}
+
+/*
+ * qo_finalize_best_plan () - apply winning-plan index and hint marks once after plan selection
+ *   return: nothing
+ *   planner(in): winning planner
+ *   plan(in): winning top-level plan
+ */
+static void
+qo_finalize_best_plan (QO_PLANNER * planner, QO_PLAN * plan)
+{
+  PT_NODE *tree;
 
   if (plan->use_iscan_descending == true && qo_plan_multi_range_opt (plan) == false)
     {
@@ -16202,14 +16320,6 @@ qo_search_planner (QO_PLANNER * planner)
 	qo_walk_plan_tree (top, qo_set_orderby_skip, &yn);
       }
   }
-
-end:
-
-  bitset_delset (&nodes);
-  bitset_delset (&subqueries);
-  bitset_delset (&remaining_subqueries);
-
-  return plan;
 }
 
 
