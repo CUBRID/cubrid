@@ -14952,7 +14952,7 @@ cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p)
 
 /* Number of cdc_find_lsa() resolutions currently scanning archive volumes.  cdc_find_lsa()
  * is the single point through which both flashback (flashback_verify_time) and CDC
- * (scdc_find_lsa) resolve a timestamp into a start LSA by mounting archives one by one.
+ * (xcdc_find_lsa) resolve a timestamp into a start LSA by mounting archives one by one.
  * While this is > 0, archive cleanup must defer, otherwise it could delete an archive a scan
  * is about to mount and trip assert (!LSA_ISNULL (&process_lsa)) in cdc_get_start_point_from_file().
  * A counter (not a flag) so concurrent flashback and CDC resolutions don't clear each other's
@@ -15635,47 +15635,6 @@ cdc_get_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwor
 		   bool * is_dba_group)
 {
   return cdc_find_user_info (thread_p, user_name, password, password_size, is_dba_group, NULL) == NO_ERROR;
-}
-
-/*
- * log_extract_check_authorization () - may this connection read the log through
- *                                      CDC or flashback?
- *   return: true if the requester is a DBA for that kind of extraction.
- *   thread_p (in):
- *   kind (in)    : the extraction the request is for
- *
- * Decided on the server only, from what the server itself verified:
- *   LOG_EXTRACT_CDC       - the CDC channel carries no booted client, so only the
- *                           result of its own challenge counts (the DBA or a
- *                           member of the DBA group, as the client-side check used
- *                           to allow). logtb_am_i_dba_client () is deliberately not
- *                           a fallback: it could only match a client that sends CDC
- *                           requests over an SQL connection to skip the challenge.
- *   LOG_EXTRACT_FLASHBACK - flashback runs on a booted client connection, whose
- *                           user the server keeps; the DBA account, as before.
- */
-bool
-log_extract_check_authorization (THREAD_ENTRY * thread_p, LOG_EXTRACT_KIND kind)
-{
-#if defined (SERVER_MODE)
-  if (thread_p->conn_entry == NULL)
-    {
-      return false;
-    }
-
-  switch (kind)
-    {
-    case LOG_EXTRACT_CDC:
-      return thread_p->conn_entry->cdc_auth_done;
-    case LOG_EXTRACT_FLASHBACK:
-      return logtb_am_i_dba_client (thread_p);
-    default:
-      assert (false);
-      return false;
-    }
-#else
-  return false;
-#endif
 }
 
 #if defined (SERVER_MODE)

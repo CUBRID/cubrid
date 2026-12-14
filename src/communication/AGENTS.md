@@ -7,10 +7,10 @@ Request interface: the request list, the server's request table, the client half
 | File | Role |
 |------|------|
 | `network.h` | `NET_SERVER_REQUEST_LIST` X-macro → `enum net_server_request`; capability flags |
-| `network_request_def.hpp` | Server-only `net_request` (`processing_function`, `action_attribute`) and `net_req_act` flags |
+| `network_request_def.hpp` | Server-only `net_request` (`action_attribute`) and `net_req_act` flags |
 | `network_common.cpp` | Request-name array, `get_net_request_name ()` |
-| `network_sr.c` | `net_server_init ()` fills `net_Requests[]` (the DBA-only marks and the CDC handlers); `net_server_request ()` dispatches what a connection still sends on the wire and refuses the handshake of an earlier release's client |
-| `network_interface_sr.cpp/.h` | The CDC handlers `scdc_*`, the handshake refusal, and the `x*` helpers the client half calls in the process (streams, log pages, callbacks) |
+| `network_sr.c` | `net_server_init ()` fills `net_Requests[]` (the DBA-only marks a fold session's request is asked at the fold boundary); `net_server_request ()` refuses the handshake of an earlier release's client and every other request off the wire |
+| `network_interface_sr.cpp/.h` | The handshake refusal, and the `x*` helpers the client half calls in the process (streams, log pages, callbacks, the CDC requests `xcdc_*` of a fold session) |
 | `network_interface_cl.c/.h` | Client wrappers, usually the worker name without `x` (`tran_server_commit ()` for `xtran_server_commit ()`); a few use a `c` prefix (`csession_*`) (`enter_server ()` → `x*` → `exit_server ()`) |
 | `network_callback_cl.cpp/.hpp` | Client method/xs callbacks (`xs_queue_send`, `xs_send_queue`, `xs_pack_and_queue`) |
 | `network_callback_sr.cpp/.hpp` | Server method/xs callbacks (`xs_callback_send`, `xs_callback_receive`) |
@@ -42,8 +42,8 @@ No client of this release sends requests on the wire: a client-half function cal
 number names that call for the request bracket, the per-request statistics and the DBA check. Example names: request
 `NET_SERVER_FOO`, client `foo`, worker `xfoo`.
 
-1. `network.h`: append `NET_SERVER_REQUEST_ITEM(NET_SERVER_FOO)` at the **end** of `NET_SERVER_REQUEST_LIST`, so the
-   numbers of the requests that remain on the wire (CDC) do not move. `NET_SERVER_PING_WITH_HANDSHAKE = 999` is fixed:
+1. `network.h`: append `NET_SERVER_REQUEST_ITEM(NET_SERVER_FOO)` at the **end** of `NET_SERVER_REQUEST_LIST`.
+   `NET_SERVER_PING_WITH_HANDSHAKE = 999` is fixed:
    it is the first request of a client of an earlier release, which the server refuses with `ER_NET_DIFFERENT_RELEASE`.
 2. Worker: implement `xfoo (THREAD_ENTRY *, ...)` in the owning server module and declare it in
    `src/base/xserver_interface.h`. It must build into `libcubridsa` as well.

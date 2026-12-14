@@ -85,6 +85,10 @@ function(fold_binary name)
     target_link_libraries(${name} PRIVATE cascci)
     target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/cubrid-cci/src/cci)
   endif()
+  if("${ARGN}" STREQUAL "CDC")
+    target_link_libraries(${name} PRIVATE cubridcdc)
+    target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/src/api)
+  endif()
 endfunction()
 
 # The process variables of the code the server's threads run at once (a CAS's, a utility's, an HA daemon's): each
@@ -326,6 +330,20 @@ fold_item(test_fold_util_remote_unloaddbstoppedandkilledhere test_fold_util_load
   "FoldUtilUnloadBig.RemoteUnloaddbStoppedAndKilledHere" "FOLD_TEST_REMOTE=1")
 fold_item(test_fold_util_remote_loaddbstoppedandkilledhere test_fold_util_load 60
   "FoldUtilLoad.RemoteLoaddbStoppedAndKilledHere" "FOLD_TEST_REMOTE=1")
+
+# The CDC API (libcubridcdc) on its fold session: test_fold_cdc.cpp; built again with FOLD_CDC_SEATS for the seat of a
+# running consumer, on a server with max_clients=10.
+fold_binary(test_fold_cdc CDC)
+fold_item(test_fold_cdc_login test_fold_cdc 60 "FoldCdc.LoginOutcomes")
+fold_item(test_fold_cdc_extract test_fold_cdc 60 "FoldCdc.ExtractsChanges")
+fold_item(test_fold_cdc_takeover test_fold_cdc 60 "FoldCdc.TakeoverEndsOldOwner")
+fold_item(test_fold_cdc_killed test_fold_cdc 60 "FoldCdc.KilledConsumerReconnects")
+add_executable(test_fold_cdc_seats test_fold_cdc.cpp)
+target_link_libraries(test_fold_cdc_seats PRIVATE GTest::gtest stdc++fs util pthread cubridcdc)
+target_include_directories(test_fold_cdc_seats PRIVATE ${CMAKE_SOURCE_DIR}/src/api)
+target_compile_definitions(test_fold_cdc_seats PRIVATE FOLD_CDC_SEATS)
+target_compile_features(test_fold_cdc_seats PRIVATE cxx_std_17)
+fold_item(test_fold_cdc_seats test_fold_cdc_seats 60 "FoldCdcSeats.*")
 
 # A client of another host that names paths of the server's host: test_fold_remote_client.cpp, golden/remote_client/.
 fold_binary(test_fold_remote_client)

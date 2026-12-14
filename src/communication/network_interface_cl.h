@@ -441,6 +441,9 @@ extern void stream_from_reset (void);
 extern void stream_from_final (void);
 extern bool stream_from_holds_download (void);
 extern bool stream_from_holds_handle (INT64 handle);
+/* CDC: one request of the CDC API's session, NET_SERVER_CDC_* (cas_csql.cpp CAS_CSQL_SUB_CDC) */
+extern int cdc_request (int request, char *request_data, int request_size, char *reply_buf, const char **answer,
+			int *answer_size, bool * owner_lost);
 extern int stream_from_read_open (int stream_kind, const char *config, int config_len, int first_max, int flags,
 				  INT64 * handle, char *buf, int *nread, int *reply_flags);
 extern int stream_from_read (INT64 handle, char *buf, int max, int flags, int *nread, int *reply_flags);

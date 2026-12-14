@@ -98,14 +98,14 @@ extern int xstream_read (THREAD_ENTRY * thread_p, INT64 handle, int max, int fla
 extern int xstream_release (THREAD_ENTRY * thread_p, INT64 handle);
 
 
-/* For CDC */
-extern void scdc_start_session (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
-extern void scdc_find_lsa (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
-extern void scdc_get_loginfo_metadata (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
-extern void scdc_get_loginfo (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
-extern void scdc_end_session (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
-extern void scdc_auth_challenge (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
-extern void scdc_auth_response (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
+/* CDC, served on a fold session (cas_csql.cpp); a reply buffer holds CDC_REPLY_SIZE_MAX aligned bytes */
+#define CDC_REPLY_SIZE_MAX (OR_INT_SIZE * 3 + OR_LOG_LSA_ALIGNED_SIZE + OR_INT64_SIZE + MAX_ALIGNMENT)
+extern int xcdc_start_session (THREAD_ENTRY * thread_p, char *request, int reqlen, char *reply, int *reply_size_p);
+extern int xcdc_find_lsa (THREAD_ENTRY * thread_p, char *request, int reqlen, char *reply, int *reply_size_p);
+extern int xcdc_get_loginfo_metadata (THREAD_ENTRY * thread_p, char *request, int reqlen, char *reply,
+				      int *reply_size_p);
+extern int xcdc_get_loginfo (THREAD_ENTRY * thread_p, const char **loginfo_p, int *loginfo_size_p);
+extern int xcdc_end_session (THREAD_ENTRY * thread_p, char *reply, int *reply_size_p);
 
 /* flashback */
 extern int xflashback_get_summary (THREAD_ENTRY * thread_p, char *request, int reqlen, char **area_p, int *area_size_p);

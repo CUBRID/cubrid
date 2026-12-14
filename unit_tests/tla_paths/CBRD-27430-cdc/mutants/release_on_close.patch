@@ -1,0 +1,19 @@
+diff --git a/src/transaction/boot_sr.c b/src/transaction/boot_sr.c
+index f4b8d02280..9347f82836 100644
+--- a/src/transaction/boot_sr.c
++++ b/src/transaction/boot_sr.c
+@@ -3569,6 +3569,14 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
+   CSS_CONN_ENTRY *conn;
+ #endif /* SERVER_MODE */
+ 
++#if defined(SERVER_MODE)
++  /* mutant release_on_close: a session's end gives the CDC session up, whoever owns it */
++  pthread_mutex_lock (&cdc_Session_owner.lock);
++  cdc_Session_owner.fd = INVALID_SOCKET;
++  cdc_Session_owner.client_id = -1;
++  cdc_Session_owner.busy = false;
++  pthread_mutex_unlock (&cdc_Session_owner.lock);
++#endif /* SERVER_MODE */
+   if (BO_IS_SERVER_RESTARTED () && tran_index != NULL_TRAN_INDEX)
+     {
+       save_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);

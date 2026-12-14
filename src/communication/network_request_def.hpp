@@ -39,11 +39,9 @@ enum net_req_act
 };
 
 /* net_request struct */
-typedef void (*net_server_func) (THREAD_ENTRY *thrd, unsigned int rid, char *request, int reqlen);
 struct net_request
 {
   int action_attribute; /* bitmask, see net_req_act */
-  net_server_func processing_function;
 
   /* use get_net_request_name () */
   // const char *name;

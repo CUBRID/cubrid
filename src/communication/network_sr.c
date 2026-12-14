@@ -66,7 +66,7 @@ static struct net_request net_Requests[NET_SERVER_REQUEST_END];
 
 /*
  * net_server_init () - the request table: which request is for a DBA client (a folded session's request is asked
- *			this at the fold boundary), and the handlers the server still runs off the wire
+ *			this at the fold boundary)
  *   return:
  */
 static void
@@ -118,30 +118,6 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_MNT_SERVER_COPY_GLOBAL_STATS];
   req_p->action_attribute = CHECK_AUTHORIZATION;
-
-  /* for CDC */
-  req_p = &net_Requests[NET_SERVER_CDC_START_SESSION];
-  req_p->processing_function = scdc_start_session;
-
-  req_p = &net_Requests[NET_SERVER_CDC_FIND_LSA];
-  req_p->processing_function = scdc_find_lsa;
-
-  req_p = &net_Requests[NET_SERVER_CDC_GET_LOGINFO_METADATA];
-  req_p->processing_function = scdc_get_loginfo_metadata;
-
-  req_p = &net_Requests[NET_SERVER_CDC_GET_LOGINFO];
-  req_p->processing_function = scdc_get_loginfo;
-
-  req_p = &net_Requests[NET_SERVER_CDC_END_SESSION];
-  req_p->processing_function = scdc_end_session;
-
-  /* the CDC channel authenticates itself with these two, so they run before any
-   * authorization state exists on the connection */
-  req_p = &net_Requests[NET_SERVER_CDC_AUTH_CHALLENGE];
-  req_p->processing_function = scdc_auth_challenge;
-
-  req_p = &net_Requests[NET_SERVER_CDC_AUTH_RESPONSE];
-  req_p->processing_function = scdc_auth_response;
 }
 
 /*
@@ -237,9 +213,7 @@ net_server_request_begin (THREAD_ENTRY * thread_p, int request)
 static int
 net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int size, char *buffer)
 {
-  net_server_func func;
   int status = CSS_NO_ERRORS;
-  int lost_tran_index;
   CSS_CONN_ENTRY *conn;
 
   conn = thread_p->conn_entry;
@@ -274,46 +248,9 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
       goto end;
     }
 
-  if (request <= NET_SERVER_REQUEST_START || request >= NET_SERVER_REQUEST_END
-      || net_Requests[request].processing_function == NULL)
-    {
-      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_NET_UNKNOWN_SERVER_REQ, 0);
-      return_error_to_client (thread_p, rid);
-      goto end;
-    }
-
-  /* the connection's transaction has moved to another connection (2PC attach), so it has
-   * no transaction to run the request in */
-  lost_tran_index = conn->get_lost_tran_index ();
-  if (lost_tran_index != NULL_TRAN_INDEX)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, lost_tran_index);
-      return_error_to_client (thread_p, rid);
-      css_send_abort_to_client (conn, rid);
-      goto end;
-    }
-
-  if (net_server_request_is_refused (thread_p, request))
-    {
-      return_error_to_client (thread_p, rid);
-      css_send_abort_to_client (conn, rid);
-      goto end;
-    }
-
-  /* call a request processing function */
-  func = net_Requests[request].processing_function;
-  net_server_request_begin (thread_p, request);
-
-  if (conn->invalidate_snapshot != 0)
-    {
-      logtb_invalidate_snapshot_data (thread_p);
-    }
-  (*func) (thread_p, rid, buffer, size);
-
-  thread_p->pop_resource_tracks ();
-
-  /* defence code: let other threads continue. */
-  pgbuf_unfix_all (thread_p);
+  /* every other request of the protocol runs on a fold session */
+  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_NET_UNKNOWN_SERVER_REQ, 0);
+  return_error_to_client (thread_p, rid);
 
 end:
   logtb_exec_end (thread_p);

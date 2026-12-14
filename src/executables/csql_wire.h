@@ -43,6 +43,11 @@ extern "C"
  * NO_ERROR or an error code (also kept for csql_wire_last_error). */
   extern int csql_wire_connect (const char *db_name, const char *user_name, const char *passwd, int client_type);
   extern void csql_wire_disconnect (void);
+
+/* The CDC API (cubrid_log.c): its session through host's cub_master at port, and one request on it
+ * (CAS_CSQL_SUB_CDC); see csql_wire.c for the return codes. csql_wire_disconnect () ends the session. */
+  extern int csql_wire_connect_cdc (const char *host, int port, const char *db, const char *user, const char *passwd);
+  extern int csql_wire_cdc (int op, const char *request, int request_size, char **answer, int *answer_size);
   extern bool csql_wire_is_connected (void);
 
 /* last wire/server error: returns the error code (0 if none) and copies the

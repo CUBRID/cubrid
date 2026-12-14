@@ -277,8 +277,6 @@ css_initialize_conn (CSS_CONN_ENTRY * conn, SOCKET fd)
   conn->client_id = err;
   conn->db_error = 0;
   conn->in_transaction = false;
-  conn->cdc_auth_done = false;
-  conn->cdc_auth_busy = 0;
   conn->auth_user[0] = '\0';
   conn->auth_verified = false;
   conn->auth_dba_group = false;

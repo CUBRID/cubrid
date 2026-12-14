@@ -980,3 +980,33 @@ target_compile_definitions(test_dba_reserve_paths PRIVATE ${COMMON_DEFS} SERVER_
 target_include_directories(test_dba_reserve_paths PRIVATE ${TEST_INCLUDES})
 
 tla_path_items(test_dba_reserve_paths CBRD-27430-reserve)
+
+# CBRD-27430-cdc, CdcSession (docs/tla/CBRD-27430-cdc in the tooling repository): which fold session owns the server's
+# CDC session and how a START of another session takes it over (#719). The server is booted in-process (SERVER_MODE)
+# with supplemental_log on, on a database of the test's own; the sessions are actor threads that call cdc_request ().
+add_executable(test_cdc_session_paths test_cdc_session_paths.cpp)
+target_link_libraries(test_cdc_session_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_cdc_session_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_cdc_session_paths PRIVATE ${TEST_INCLUDES})
+
+# witness-end-by-id-ends-owner is a behavior of the mutant end_by_id (develop's START): the code has no such step
+tla_path_items(test_cdc_session_paths CBRD-27430-cdc "" tla_ "[.]witness-end-by-id-ends-owner$")
+
+add_test(NAME tla_cdc_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/cdcpathsdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" cdcpathsdb)
+set_tests_properties(tla_cdc_setup_db PROPERTIES FIXTURES_SETUP CDC_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-cdc")
+add_test(NAME tla_cdc_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/cdcpathsdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" cdcpathsdb)
+set_tests_properties(tla_cdc_cleanup_db PROPERTIES FIXTURES_CLEANUP CDC_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-cdc")
+get_property(cdc_tests DIRECTORY PROPERTY TESTS)
+foreach(cdc_test IN LISTS cdc_tests)
+  if(cdc_test MATCHES "^tla_CdcSession")
+    set_property(TEST ${cdc_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/cdcpathsdb" "CDC_PATHS_DB=cdcpathsdb")
+    set_tests_properties(${cdc_test} PROPERTIES FIXTURES_REQUIRED CDC_PATHS_DB RESOURCE_LOCK CDC_PATHS_DB_BOOT)
+  endif()
+endforeach()

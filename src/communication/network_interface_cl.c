@@ -48,6 +48,7 @@
 #include "serial.h"
 #if defined (SERVER_MODE)
 #include "network_interface_sr.h"
+#include "log_manager.h"
 #include "load_class_registry.hpp"
 #include "load_session.hpp"
 #include "connection_sr.h"
@@ -6210,6 +6211,88 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
     }
 
   return req_error;
+}
+
+/*
+ * cdc_request () - one request of the CDC API's session (CAS_CSQL_SUB_CDC), the server's work in the request bracket
+ *   return: the error code of the request, also packed at the head of every answer but GET_LOGINFO's
+ *   request(in): NET_SERVER_CDC_*
+ *   reply_buf(in): CDC_REPLY_SIZE_MAX aligned bytes the answer is packed into
+ *   answer(out): the packed answer: reply_buf, or for GET_LOGINFO the consumer's bundle, valid until the session's
+ *		  next request
+ *   owner_lost(out): the session does not own the server's CDC session, or lost it to another session's START while
+ *		      the request ran: it ends without a reply, as develop's START closed the earlier owner's connection
+ *		      (docs/tla/CBRD-27430-cdc C4)
+ */
+int
+cdc_request (int request, char *request_data, int request_size, char *reply_buf, const char **answer, int *answer_size,
+	     bool * owner_lost)
+{
+#if defined (SERVER_MODE)
+  /* the client half reads the user's groups, before the request enters the server */
+  const bool dba_group = request != NET_SERVER_CDC_START_SESSION || au_is_dba_group_member (Au_user);
+  THREAD_ENTRY *thread_p = enter_server (request);
+  int error;
+
+  *answer = reply_buf;
+  *answer_size = 0;
+  switch (request)
+    {
+    case NET_SERVER_CDC_START_SESSION:
+      if (!dba_group)
+	{
+	  /* develop's API refused a user outside the DBA group at its own login */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
+	  error = ER_AU_DBA_ONLY;
+	  *answer_size = (int) (or_pack_int (reply_buf, error) - reply_buf);
+	}
+      else
+	{
+	  error = xcdc_start_session (thread_p, request_data, request_size, reply_buf, answer_size);
+	}
+      break;
+    case NET_SERVER_CDC_FIND_LSA:
+      error = xcdc_find_lsa (thread_p, request_data, request_size, reply_buf, answer_size);
+      break;
+    case NET_SERVER_CDC_GET_LOGINFO_METADATA:
+      error = xcdc_get_loginfo_metadata (thread_p, request_data, request_size, reply_buf, answer_size);
+      break;
+    case NET_SERVER_CDC_GET_LOGINFO:
+      error = xcdc_get_loginfo (thread_p, answer, answer_size);
+      break;
+    case NET_SERVER_CDC_END_SESSION:
+      error = xcdc_end_session (thread_p, reply_buf, answer_size);
+      break;
+    default:
+      assert (false);
+      exit_server (*thread_p);
+      *owner_lost = true;
+      return ER_FAILED;
+    }
+
+  /* a START of another session may have taken CDC since the request was admitted: the owner is checked again */
+  UNIT_TEST_STEP (error == ER_AU_DBA_ONLY ? "cdc.refused" : "cdc.served");
+  if (request == NET_SERVER_CDC_START_SESSION)
+    {
+      /* a START that failed owns nothing and is answered */
+      *owner_lost = error == NO_ERROR && !log_extract_owner_is_owner (&cdc_Session_owner, thread_p);
+    }
+  else if (request == NET_SERVER_CDC_END_SESSION)
+    {
+      /* an END that released the session has nothing left to own */
+      *owner_lost = error == ER_AU_DBA_ONLY;
+    }
+  else
+    {
+      *owner_lost = error == ER_AU_DBA_ONLY || !log_extract_owner_is_owner (&cdc_Session_owner, thread_p);
+    }
+
+  exit_server (*thread_p);
+  return error;
+#else /* SERVER_MODE */
+  *owner_lost = true;
+  return ER_NOT_IN_STANDALONE;
+#endif /* SERVER_MODE */
 }
 
 /*

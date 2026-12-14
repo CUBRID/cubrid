@@ -850,6 +850,11 @@ namespace cubconn
 	      /* the log receiver of an HA peer was let in by its address (handle_direct_connect) */
 	      AU_DISABLE_PASSWORDS ();
 	    }
+	  else if (params.direct && params.client_type == DB_CLIENT_TYPE_DEFAULT)
+	    {
+	      /* the CDC API's session (handle_direct_connect), named as develop's CDC login named its client */
+	      program_name = "cubrid_log_api";
+	    }
 
 	  /* client-half boot with the driver's credentials; serialization is the
 	   * engine's own (boot_restart_client) since A5 */
@@ -911,6 +916,12 @@ namespace cubconn
 	  cas_slow_log_write_and_end (NULL, 0, "%s", msg_buf);
 	  login_refused = resumed;
 	  goto retire;
+	}
+      if (params.direct && params.client_type == DB_CLIENT_TYPE_DEFAULT && conn->fold_seat != CSS_FOLD_SEAT_NONE)
+	{
+	  /* the CDC API's session: develop's CDC client held a seat only for its login, its channel none */
+	  css_decrement_num_conn_fold (conn->client_type, conn->fold_seat);
+	  conn->fold_seat = CSS_FOLD_SEAT_NONE;
 	}
       db_set_client_ip_addr (client_ip_str);
 

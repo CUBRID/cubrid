@@ -81,6 +81,7 @@ static unsigned int wire_Token = 0;
 static unsigned int wire_Session_id = 0;
 static bool wire_Local = false;
 static bool wire_Master = false;	/* connected through the host's cub_master (remote adoption) */
+static bool wire_Cdc = false;	/* the connection is the CDC API's (csql_wire_connect_cdc) */
 static char wire_Host[256];
 static int wire_Port = 0;
 static char wire_Db[64];
@@ -469,7 +470,11 @@ wire_build_db_info (char *buf, const char *db, const char *user, const char *pas
 {
   char url[sizeof (UTIL_CONNECT_URL_PREFIX) + sizeof (wire_Utility)] = "thin_csql";
 
-  if (wire_Utility[0] != '\0')
+  if (wire_Cdc)
+    {
+      snprintf (url, sizeof (url), "%s", CDC_CONNECT_URL_PREFIX);
+    }
+  else if (wire_Utility[0] != '\0')
     {
       snprintf (url, sizeof (url), "%s%s", UTIL_CONNECT_URL_PREFIX, wire_Utility);
     }
@@ -890,7 +895,7 @@ wire_connect_broker (const char *host, int port, const char *db, const char *use
 /* db@host of another machine: that host's cub_master hands this connection to its database server, which
  * takes it as a remote adoption channel. Sends cub_master's magic and the request; -1 when it is not reached. */
 static int
-wire_master_open (const char *host, const char *db, int client_type)
+wire_master_open (const char *host, int port, const char *db, int client_type)
 {
   char arg[64 + sizeof (int)];
   NET_HEADER magic, command, data;
@@ -903,7 +908,7 @@ wire_master_open (const char *host, const char *db, int client_type)
     {
       return -1;
     }
-  fd = wire_tcp_open (host, prm_get_master_port_id ());
+  fd = wire_tcp_open (host, port);
   if (fd < 0)
     {
       return -1;
@@ -936,10 +941,10 @@ wire_master_open (const char *host, const char *db, int client_type)
 }
 
 static int
-wire_connect_master (const char *host, const char *db, const char *user, const char *passwd, int client_type)
+wire_connect_master (const char *host, int port, const char *db, const char *user, const char *passwd, int client_type)
 {
   char msg[WIRE_ERR_MSG_MAX];
-  int fd = wire_master_open (host, db, client_type);
+  int fd = wire_master_open (host, port, db, client_type);
 
   snprintf (msg, sizeof (msg), msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_ERROR, -ER_BO_CONNECT_FAILED), db,
 	    host);
@@ -1077,7 +1082,7 @@ csql_wire_connect (const char *db_name, const char *user_name, const char *passw
     {
       /* another host: through its cub_master, as the legacy client went. A thin command tool never goes through
        * a broker; a csql does when CUBRID_CSQL_BROKER_PORT names one. */
-      err = wire_connect_master (host, db, user_name, passwd, client_type);
+      err = wire_connect_master (host, prm_get_master_port_id (), db, user_name, passwd, client_type);
       wire_Port = prm_get_master_port_id ();
     }
   else
@@ -1847,6 +1852,127 @@ wire_session_cmd (int flags, int string_width, const char *widths, const char *l
   return status;
 }
 
+/*
+ * csql_wire_connect_cdc () - open the CDC API's session on the server of db through host's cub_master at port, as
+ *			      develop's CDC client reached its server
+ *   return: NO_ERROR, or the error of the connection or of the login (csql_wire_last_error)
+ */
+int
+csql_wire_connect_cdc (const char *host, int port, const char *db, const char *user, const char *passwd)
+{
+  int err;
+
+  wire_close_fd ();
+  wire_set_error (0, NULL);
+  if (strlen (db) >= SRV_CON_DBNAME_SIZE || strlen (user) >= DB_MAX_USER_LENGTH
+      || strlen (passwd) >= SRV_CON_DBPASSWD_SIZE)
+    {
+      wire_set_error (ER_FAILED, "a name or password too long for the connection");
+      return ER_FAILED;
+    }
+  wire_Cdc = true;
+  err = wire_connect_master (host, port, db, user, passwd, DB_CLIENT_TYPE_DEFAULT);
+  wire_Cdc = false;
+  return err;
+}
+
+/*
+ * csql_wire_cdc () - one request of the CDC API on its session (CAS_CSQL_SUB_CDC)
+ *   return: NO_ERROR with the server's packed answer in *answer (malloc'ed, the caller frees it);
+ *	     ER_NET_SERVER_CRASHED when the connection is lost or the server ended the session (it no longer owns
+ *	     CDC); another negative code for an error the server sent instead of an answer
+ *   op(in): CAS_CSQL_CDC_*
+ *   request(in): the packed request, request_size bytes
+ */
+int
+csql_wire_cdc (int op, const char *request, int request_size, char **answer, int *answer_size)
+{
+  wire_body b = { NULL, 0, 0 };
+  char fc = (char) CAS_FC_CSQL_REQUEST;
+  char head[8], size_word[4];
+  char *reply = NULL;
+  int length, err = ER_NET_SERVER_CRASHED;
+  size_t pos;
+
+  *answer = NULL;
+  *answer_size = 0;
+  if (wire_Fd < 0)
+    {
+      return ER_NET_SERVER_CRASHED;
+    }
+  wire_put_be32 (size_word, (unsigned int) request_size);
+  if (wire_body_append (&b, &fc, 1) != NO_ERROR || wire_arg_int (&b, CAS_CSQL_SUB_CDC) != NO_ERROR
+      || wire_arg_int (&b, op) != NO_ERROR || wire_body_append (&b, size_word, 4) != NO_ERROR
+      || (request_size > 0 && wire_body_append (&b, request, (size_t) request_size) != NO_ERROR))
+    {
+      free (b.buf);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  wire_put_be32 (head, (unsigned int) b.len);
+  memset (head + 4, 0xff, 4);
+  if (wire_write_exact (wire_Fd, head, 8) != NO_ERROR || wire_write_exact (wire_Fd, b.buf, b.len) != NO_ERROR)
+    {
+      free (b.buf);
+      wire_close_fd ();
+      return ER_NET_SERVER_CRASHED;
+    }
+  free (b.buf);
+
+  /* the reply: its length and CAS info, then the result code, the status, the transaction byte and the chunks */
+  if (wire_read_exact (wire_Fd, head, 8) != NO_ERROR)
+    {
+      wire_close_fd ();
+      return ER_NET_SERVER_CRASHED;
+    }
+  length = (int) wire_get_be32 (head);
+  if (length < 8 || length > WIRE_REPLY_LIMIT || (reply = (char *) malloc ((size_t) length)) == NULL
+      || wire_read_exact (wire_Fd, reply, (size_t) length) != NO_ERROR)
+    {
+      free (reply);
+      wire_close_fd ();
+      return ER_NET_SERVER_CRASHED;
+    }
+  if ((int) wire_get_be32 (reply) < 0)
+    {
+      /* an error frame: [indicator][code][message] */
+      err = (int) wire_get_be32 (reply + 4);
+      free (reply);
+      return err < 0 ? err : ER_FAILED;
+    }
+  for (pos = 9; length >= 9 && pos + 5 <= (size_t) length;)
+    {
+      const int tag = (unsigned char) reply[pos];
+      const size_t chunk = wire_get_be32 (reply + pos + 1);
+
+      if (tag == CAS_CSQL_CHUNK_END || chunk > (size_t) length - pos - 5)
+	{
+	  break;
+	}
+      if (tag == CAS_CSQL_CHUNK_CDC)
+	{
+	  /* malloc's alignment is the packing's: the answer is unpacked in place */
+	  *answer = (char *) malloc (chunk > 0 ? chunk : 1);
+	  if (*answer == NULL)
+	    {
+	      err = ER_OUT_OF_VIRTUAL_MEMORY;
+	      break;
+	    }
+	  memcpy (*answer, reply + pos + 5, chunk);
+	  *answer_size = (int) chunk;
+	  err = NO_ERROR;
+	  break;
+	}
+      pos += 5 + chunk;
+    }
+  free (reply);
+  if (err == ER_NET_SERVER_CRASHED)
+    {
+      /* a reply without the answer is a broken stream */
+      wire_close_fd ();
+    }
+  return err;
+}
+
 int
 csql_wire_utility (const int *int_args, const char *const *str_args)
 {
@@ -2140,7 +2266,7 @@ wire_cancel_send (void)
 
       if (master)
 	{
-	  fd = wire_master_open (host, db, client_type);
+	  fd = wire_master_open (host, prm_get_master_port_id (), db, client_type);
 	  connected = fd >= 0;
 	}
       else

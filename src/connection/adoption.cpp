@@ -1561,9 +1561,13 @@ namespace cubconn
 	}
 
       const int client_type = (int) body.client_type;
-      /* csql, a thin command tool, and from another host the log receiver of an HA peer */
+      /* csql, a thin command tool, from another host the log receiver of an HA peer, and the CDC API (the client type
+       * of develop's CDC login, its url naming the API) */
       const bool log_copier = ch.remote && client_type == DB_CLIENT_TYPE_LOG_COPIER;
-      if (!BOOT_CSQL_CLIENT_TYPE (client_type) && !BOOT_THIN_UTILITY_CLIENT_TYPE (client_type) && !log_copier)
+      const char *const url = body.db_info + SRV_CON_DBNAME_SIZE + SRV_CON_DBUSER_SIZE + SRV_CON_DBPASSWD_SIZE;
+      const bool cdc = client_type == DB_CLIENT_TYPE_DEFAULT
+	&& strncmp (url, CDC_CONNECT_URL_PREFIX, sizeof (CDC_CONNECT_URL_PREFIX) - 1) == 0;
+      if (!BOOT_CSQL_CLIENT_TYPE (client_type) && !BOOT_THIN_UTILITY_CLIENT_TYPE (client_type) && !log_copier && !cdc)
 	{
 	  reject.reason = (std::int32_t) reject_reason::NOT_AUTHORIZED;
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));

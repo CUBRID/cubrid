@@ -68,6 +68,8 @@
 #include "csql.h"
 #include "utility.h"
 #include "adoption.hpp"
+#include "network.h"
+#include "network_interface_sr.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "fault_injection.h"
 
@@ -1131,6 +1133,54 @@ fn_csql_request (SOCKET sock_fd, int argc, void **argv, T_NET_BUF *net_buf, T_RE
 	  fclose (err_fp);
 	  fclose (stdout_fp);
 	  return FN_CLOSE_CONN;
+	}
+      else if (sub_code == CAS_CSQL_SUB_CDC)
+	{
+	  /* the CDC API: only its own session (client type DEFAULT comes in by DIRECT_CONNECT for it alone) */
+	  static const int requests[] = {
+	    -1, NET_SERVER_CDC_START_SESSION, NET_SERVER_CDC_FIND_LSA, NET_SERVER_CDC_GET_LOGINFO_METADATA,
+	    NET_SERVER_CDC_GET_LOGINFO, NET_SERVER_CDC_END_SESSION
+	  };
+	  OR_ALIGNED_BUF (CDC_REPLY_SIZE_MAX) a_reply;
+	  const char *answer = NULL;
+	  char *arg = NULL;
+	  char *request = NULL;
+	  int op = 0, sz = 0, answer_size = 0;
+	  bool owner_lost = true;
+
+	  if (argc != 3 || !csql_arg_int_ok (argv[1]) || db_get_client_type () != DB_CLIENT_TYPE_DEFAULT)
+	    {
+	      goto arg_error;
+	    }
+	  net_arg_get_int (&op, argv[1]);
+	  net_arg_get_str (&arg, &sz, argv[2]);
+	  if (op < CAS_CSQL_CDC_START_SESSION || op > CAS_CSQL_CDC_END_SESSION || sz < 0 || (sz > 0 && arg == NULL))
+	    {
+	      goto arg_error;
+	    }
+	  /* the packed request is read at the alignment it was packed at: a buffer of its own */
+	  request = (char *) malloc (sz > 0 ? sz : 1);
+	  if (request == NULL)
+	    {
+	      goto mem_error;
+	    }
+	  if (sz > 0)
+	    {
+	      memcpy (request, arg, sz);
+	    }
+	  (void) cdc_request (requests[op], request, sz, OR_ALIGNED_BUF_START (a_reply), &answer, &answer_size,
+			      &owner_lost);
+	  free (request);
+	  if (owner_lost)
+	    {
+	      cas_log_write (0, true, "csql_request cdc %d: the session does not own CDC", op);
+	      fclose (out_fp);
+	      fclose (err_fp);
+	      fclose (stdout_fp);
+	      return FN_CLOSE_CONN;
+	    }
+	  chunks.emplace_back (CAS_CSQL_CHUNK_CDC, std::string (answer, (size_t) answer_size));
+	  status = NO_ERROR;
 	}
       else if (sub_code == CAS_CSQL_SUB_DB_CODESET)
 	{

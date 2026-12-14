@@ -1,0 +1,61 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 622a7dd6e3..ee88609a46 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -6274,8 +6274,7 @@ cdc_request (int request, char *request_data, int request_size, char *reply_buf,
+   UNIT_TEST_STEP (error == ER_AU_DBA_ONLY ? "cdc.refused" : "cdc.served");
+   if (request == NET_SERVER_CDC_START_SESSION)
+     {
+-      /* a START that failed owns nothing and is answered */
+-      *owner_lost = error == NO_ERROR && !log_extract_owner_is_owner (&cdc_Session_owner, thread_p);
++      *owner_lost = false;	/* mutant end_by_slot: develop's START answers without a second check */
+     }
+   else if (request == NET_SERVER_CDC_END_SESSION)
+     {
+diff --git a/src/communication/network_interface_sr.cpp b/src/communication/network_interface_sr.cpp
+index 87862f194d..cc73191459 100644
+--- a/src/communication/network_interface_sr.cpp
++++ b/src/communication/network_interface_sr.cpp
+@@ -72,6 +72,7 @@
+ #include "replication.h"
+ #include "server_support.h"
+ #include "connection_sr.h"
++#include "fault_injection.h"	// mutant end_by_slot
+ #include "log_writer.h"
+ #include "databases_file.h"
+ #include "es.h"
+@@ -1431,6 +1432,34 @@ xcdc_start_session (THREAD_ENTRY *thread_p, char *request, int reqlen, char *rep
+   (void) log_extract_owner_claim (&cdc_Session_owner, thread_p, true, &prev_fd, &prev_client_id);
+   session_claimed = true;
+ 
++  /* mutant end_by_slot: develop's START ends the old owner's connection, found by its transaction slot */
++  if (prev_client_id != -1 && prev_client_id != thread_p->conn_entry->client_id)
++    {
++      CSS_CONN_ENTRY *prev;
++      int prev_tran = NULL_TRAN_INDEX, r;
++
++      START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
++      for (prev = css_Active_conn_anchor; prev != NULL && prev->client_id != prev_client_id; prev = prev->next)
++	;
++      if (prev != NULL)
++	{
++	  prev_tran = prev->get_tran_index ();
++	}
++      END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
++      (void) prev_tran;
++
++      UNIT_TEST_STEP ("cdc.claimed");
++
++      START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
++      for (prev = css_Active_conn_anchor; prev != NULL && !(prev->get_tran_index () == prev_tran); prev = prev->next)
++	;
++      if (prev != NULL && prev->status == CONN_OPEN)
++	{
++	  prev->status = CONN_CLOSING;
++	}
++      END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
++    }
++
+   if (prev_client_id != -1)
+     {
+       cdc_log ("%s : the CDC session of client %d is taken over by client %d", __func__, prev_client_id,

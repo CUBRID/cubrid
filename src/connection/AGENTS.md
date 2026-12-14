@@ -9,7 +9,7 @@ CSS (CUBRID Server/client Support) protocol over TCP: connection entries, send/r
 | `connection_defs.h` | `CSS_CONN_ENTRY` and protocol constants |
 | `connection_support.cpp` | Send/receive helpers shared by all modes (`css_send_data`, `css_readn`) |
 | `connection_sr.c` | Server connection entries (`css_Conn_array`), `css_receive_data` |
-| `server_support.c` | Server request handling: `css_push_server_task` → `css_server_task` → `css_internal_request_handler` → `css_Server_request_handler` (set to `net_server_request ()` in `network_sr.c`, which serves what a connection still sends on the wire: CDC, and the refused handshake of an earlier release's client) |
+| `server_support.c` | Server request handling: `css_push_server_task` → `css_server_task` → `css_internal_request_handler` → `css_Server_request_handler` (set to `net_server_request ()` in `network_sr.c`, which refuses the handshake of an earlier release's client and every other request on the wire) |
 | `connection_pool.cpp`, `connection_worker.cpp`, `coordinator.cpp`, `receiver.cpp`, `transmitter.cpp`, `connection_context.cpp`, `buffer.cpp`, `master_connector.cpp` | Server-only `cubconn` epoll connection-worker pool; receives requests and hands them to `css_push_server_task` |
 | `connection_cl.cpp` | Client connections (class `connection_cl`: `css_connect_to_cubrid_server`, `css_connect_to_master_server`, `css_connect_to_master_for_info`) |
 | `client_support.cpp` | `client_support`, the `connection_cl` of a process's global `__gv_cvar` (`css_ha_server_state ()` in SA) |

@@ -858,6 +858,18 @@ install(TARGETS cubridsa
   LIBRARY DESTINATION ${CUBRID_LIBDIR} COMPONENT Library
   )
 
+# The CDC API (cubrid_log.h): its own library, whose session rides libcubridsa's thin-client wire (csql_wire.c)
+add_library(cubridcdc SHARED ${API_DIR}/cubrid_log.c)
+set_source_files_properties(${API_DIR}/cubrid_log.c PROPERTIES LANGUAGE CXX)
+set_target_properties(cubridcdc PROPERTIES SOVERSION "${CUBRID_MAJOR_VERSION}.${CUBRID_MINOR_VERSION}")
+target_compile_definitions(cubridcdc PRIVATE SA_MODE ${COMMON_DEFS})
+target_include_directories(cubridcdc PRIVATE ${FLEX_INCLUDE_DIRS} ${EP_INCLUDES})
+target_link_libraries(cubridcdc PRIVATE cubridsa)
+add_dependencies(cubridcdc cubridsa)
+install(TARGETS cubridcdc
+  LIBRARY DESTINATION ${CUBRID_LIBDIR} COMPONENT Library
+  )
+
 # install pdb files for debugging on windows
 if(WIN32)
   install(DIRECTORY

@@ -58,6 +58,7 @@ extern "C"
 #define UTIL_CONNECT_TRUST_OS_USER      2
 /* the url of a thin command tool's connection is this prefix and the utility's name */
 #define UTIL_CONNECT_URL_PREFIX         "thin_util:"
+#define CDC_CONNECT_URL_PREFIX          "cdc:"	/* the session of the CDC API (CAS_CSQL_SUB_CDC) */
 /* For backward compatibility */
 #define SRV_CON_MSG_IDX_MAJOR_VER	(SRV_CON_MSG_IDX_PROTO_VERSION)
 #define SRV_CON_MSG_IDX_MINOR_VER	(SRV_CON_MSG_IDX_FUNCTION_FLAG)
@@ -207,6 +208,16 @@ extern "C"
  * ends with the exchange. */
 #define CAS_CSQL_SUB_LOGWR                      8
 #define CAS_CSQL_LOGWR_REQUEST_SIZE             16
+/* A request of the CDC API (cubrid_log_*, libcubridcdc) on its own session (client type DEFAULT, url prefix
+ * CDC_CONNECT_URL_PREFIX): the operation, then its request as the API packs it (object_representation). The reply's
+ * one CAS_CSQL_CHUNK_CDC chunk is the server's packed answer. A session that no longer owns the server's CDC session
+ * gets no reply: it ends, and its client reads a lost connection. */
+#define CAS_CSQL_SUB_CDC                        9
+#define CAS_CSQL_CDC_START_SESSION              1
+#define CAS_CSQL_CDC_FIND_LSA                   2
+#define CAS_CSQL_CDC_GET_LOGINFO_METADATA       3
+#define CAS_CSQL_CDC_GET_LOGINFO                4
+#define CAS_CSQL_CDC_END_SESSION                5
 /* CAS_FC_CSQL_REQUEST reply chunk tags: ordered stdout/stderr interleaving */
 #define CAS_CSQL_CHUNK_END                      0
 #define CAS_CSQL_CHUNK_OUT                      1
@@ -241,6 +252,7 @@ extern "C"
  * in time, or its transaction was killed): the session is closed after this frame. The tool shows what the frame
  * carries and ends as a client that lost its server. Empty. */
 #define CAS_CSQL_CHUNK_LOST                     12
+#define CAS_CSQL_CHUNK_CDC                      13	/* the packed answer of a CAS_CSQL_SUB_CDC request */
 #define CAS_CSQL_FILE_O_WRITE                   1
 #define CAS_CSQL_FILE_O_READ                    2
 #define CAS_CSQL_FILE_O_APPEND                  4	/* else a file opened for writing is truncated */

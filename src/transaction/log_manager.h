@@ -278,19 +278,12 @@ typedef struct log_extract_owner
 
 typedef enum
 {
-  LOG_EXTRACT_CDC,		/* a CDC log-server channel, authenticated by its own handshake */
-  LOG_EXTRACT_FLASHBACK		/* a booted client connection running flashback */
-} LOG_EXTRACT_KIND;
-
-typedef enum
-{
   LOG_EXTRACT_LSA_ISSUED,	/* the position the server handed out last */
   LOG_EXTRACT_LSA_PREVIOUS,	/* the position before that, asked again after a lost reply */
   LOG_EXTRACT_LSA_IN_RANGE,	/* not handed out, but inside the range the session was opened for */
   LOG_EXTRACT_LSA_REJECTED
 } LOG_EXTRACT_LSA_MATCH;
 
-extern bool log_extract_check_authorization (THREAD_ENTRY * thread_p, LOG_EXTRACT_KIND kind);
 extern bool log_extract_owner_claim (LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p, bool takeover,
 				     SOCKET * prev_fd, int *prev_client_id);
 extern bool log_extract_owner_is_owner (LOG_EXTRACT_OWNER * owner, THREAD_ENTRY * thread_p);
@@ -306,9 +299,8 @@ extern LOG_EXTRACT_LSA_MATCH log_extract_match_lsa (const LOG_LSA * lsa, const L
 						    const LOG_LSA * previous, const LOG_LSA * range_start,
 						    const LOG_LSA * range_end);
 
-/* The connection that opened the CDC session. Only a connection that passed the
- * CDC challenge can claim it (scdc_start_session), so every other CDC request only
- * has to check that its caller is this owner, with no new wire field. */
+/* The fold session that owns the CDC session. Only a session whose user is in the DBA group claims it
+ * (xcdc_start_session), so every other CDC request only checks that its caller is this owner. */
 extern LOG_EXTRACT_OWNER cdc_Session_owner;
 
 /* cdc functions */
