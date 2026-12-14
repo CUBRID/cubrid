@@ -345,6 +345,16 @@ jobs:
 
           [ -z "${ORIGINAL_PR_NUMBER}" ] && echo "::error::Missing original PR number" && exit 1
 
+          # The bot merges a TC PR only after its engine PR, so the TC PR of the reverted PR can still be open.
+          # Look for it before the merged one: if the bot merges it between the two reads, the second read sees it.
+          WAITING=$(gh pr list --repo "${OWNER}/${TC_REPO}" --head "tc/pr-${ORIGINAL_PR_NUMBER}" --state open \
+            --json url,changedFiles,isCrossRepository \
+            --jq '[.[] | select((.isCrossRepository | not) and .changedFiles > 0) | .url][0] // empty')
+          if [ -n "${WAITING}" ]; then
+            echo "::error::${WAITING} has not merged yet. Re-run the failed jobs of this run once the bot has merged or closed it."
+            exit 1
+          fi
+
           MERGE_COMMIT=$(gh pr list \
             --repo "${OWNER}/${TC_REPO}" \
             --head "tc/pr-${ORIGINAL_PR_NUMBER}" \
@@ -494,18 +504,22 @@ jobs:
           ## ⚠️ TC Revert Failed
 
           Could not automatically revert TC changes from PR ${ENGINE_REPO}#${ORIGINAL_PR_NUMBER}.
-          This may be due to a merge conflict requiring manual resolution.
+          See [workflow run](${RUN_URL}) for why.
 
-          **Manual steps:**
-          1. fork the TC repo and clone it to your local machine
+          **If the run says the TC PR of ${ENGINE_REPO}#${ORIGINAL_PR_NUMBER} has not merged yet:**
+          the bot merges it within minutes after ${ENGINE_REPO}#${ORIGINAL_PR_NUMBER} merged. If it conflicts, the bot has told the author on that PR.
+          To drop that TC change instead, delete it from \`tc/pr-${ORIGINAL_PR_NUMBER}\`: the bot then closes the empty TC PR.
+          After that, re-run the failed jobs of that run. GitHub refuses a re-run after 30 days: then close and reopen this PR.
+          Do not merge this revert PR before that: the re-run creates its TC revert PR.
+
+          **If the revert conflicts — manual steps:**
+          1. clone the TC repo itself, not a fork: the bot merges only a TC PR from \`tc/pr-${PR_NUMBER}\` of CUBRID
           2. find the merge commit for \`tc/pr-${ORIGINAL_PR_NUMBER}\` in the TC repo
-          3. checkout to develop branch
+          3. check out the TC branch named like this PR's base (develop when the TC repo has none)
           4. revert the merge commit using \`git revert --no-edit <merge-commit-hash>\`
           5. push the branch using \`git push origin tc/pr-${PR_NUMBER}\`
-          6. create a PR to develop 
+          6. create a PR onto the branch of step 3
              Do not merge it by hand. The bot merges it when this revert PR merges.
-          
-          See [workflow run](${RUN_URL}) for details.
           EOF
             )
           fi

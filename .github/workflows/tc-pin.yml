@@ -3,7 +3,8 @@
 # Before it writes the line of an engine commit, it squashes the TC PR of that commit's engine PR (tc/pr-<N>)
 # in cubrid-testcases and cubrid-testcases-private-ex, so the line holds the TC change.
 # People do not merge such a TC PR: the TC develop rulesets require its commit status "tc-sync-bot: merge-guard",
-# which this workflow sets to "Do not merge by hand" on every TC PR from tc/pr-<N> and to "OK to merge." on the rest.
+# which this workflow sets to "Do not merge by hand" on every TC PR from tc/pr-<N> and on any PR with the same commit,
+# and to "OK to merge." on the rest.
 name: TC Pin
 
 on:
@@ -105,27 +106,33 @@ jobs:
           eng=$RUNNER_TEMP/engine pin=$RUNNER_TEMP/pin
           failed=0
 
-          # stopped <repo> <engine branch> <engine PR> <TC PR url> <TC base> <head sha> <error, empty for a conflict>:
+          # stopped <repo> <engine branch> <engine PR> <TC PR url> <TC base> <head sha> <conflict, base or error> [error]:
           # tells the engine PR's author once per head and kind.
           stopped() {
-            local key="<!-- tc-pin stopped $1 $6 conflict -->" bodies who why
-            [ -z "$7" ] || key="<!-- tc-pin stopped $1 $6 error -->"
+            local key="<!-- tc-pin stopped $1 $6 $7 -->" bodies who why
             bodies=$(gh api --paginate "repos/$ENGINE/issues/$3/comments" --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
             if grep -qF "$key" <<< "$bodies"; then return 0; fi
             who=$(gh api "repos/$ENGINE/pulls/$3" --jq .user.login)
-            if [ -z "$7" ]; then
-              why="it conflicts with \`$5\` of CUBRID/$1.
+            case $7 in
+              conflict)
+                why="it conflicts with \`$5\` of CUBRID/$1.
 
           The pin table of \`$2\` stops before this PR's commit until the TC PR merges.
           Merge \`$5\` of CUBRID/$1 into \`tc/pr-$3\`, resolve the conflict, and push: the bot tries again every 5 minutes.
-          To drop a TC change, delete it from \`tc/pr-$3\`."
-            else
-              why="${7%%$'\n'*}
+          To drop a TC change, delete it from \`tc/pr-$3\`." ;;
+              base)
+                why="it is onto \`$5\` of CUBRID/$1, but this PR is onto \`$2\`.
+
+          The pin table of \`$2\` stops before this PR's commit until the TC PR merges.
+          Create \`$2\` in CUBRID/$1 if it is missing, and change the TC PR's base to it: the bot tries again every 5 minutes.
+          To drop a TC change, delete it from \`tc/pr-$3\`." ;;
+              *)
+                why="${8%%$'\n'*}
 
           The pin table of \`$2\` stops before this PR's commit until the TC PR merges.
           This is not a conflict, and \`tc/pr-$3\` needs no change for it: the bot tries again every 5 minutes.
-          The failed TC Pin run shows the error to the CI maintainers."
-            fi
+          The failed TC Pin run shows the error to the CI maintainers." ;;
+            esac
             gh pr comment "$3" --repo "$ENGINE" --body "$key
           @$who The bot could not merge the TC PR $4 after this PR merged: $why
           Do not merge or close the TC PR by hand.
@@ -146,9 +153,12 @@ jobs:
                       | [.number, .state, .baseRefName, .headRefOid, .isDraft, .changedFiles, .url] | @tsv')
               [ -n "$line" ] || continue
               IFS=$'\t' read -r pr state base sha draft files url <<< "$line"
-              if [ "$base" != "$b" ]; then
-                if [ "$state" = OPEN ] && [ "$files" != 0 ]; then
+              # The Gate judged the base before the engine PR merged, but the base can change after that.
+              if [ "$base" != "$b" ] && [ "$files" != 0 ]; then
+                if [ "$state" = OPEN ]; then
                   echo "::warning::$url is onto $base, not $b, so the bot does not merge it"
+                  stop=1
+                  stopped "$r" "$b" "$n" "$url" "$base" "$sha" base
                 fi
                 continue
               fi
@@ -210,12 +220,12 @@ jobs:
                 stop=1
                 if [ -n "$conflict" ]; then
                   echo "::warning::Could not merge $url: it conflicts with $base"
-                  stopped "$r" "$b" "$n" "$url" "$base" "$sha" ""
+                  stopped "$r" "$b" "$n" "$url" "$base" "$sha" conflict
                 else
                   # Not something the author can fix: the run fails so that it shows, and the next run tries again.
                   echo "::error::Could not merge $url: ${err//$'\n'/ }"
                   failed=1
-                  stopped "$r" "$b" "$n" "$url" "$base" "$sha" "$err"
+                  stopped "$r" "$b" "$n" "$url" "$base" "$sha" error "$err"
                 fi
                 continue
               fi
@@ -244,7 +254,9 @@ jobs:
               p=$(git -C "$eng" rev-parse "$x^")
               v=$(git -C "$eng" show "$x:VERSION")
               f=$pin/$b/$v.tsv
-              pr=$(gh api "repos/$ENGINE/commits/$x/pulls" --jq "[.[] | select(.merge_commit_sha == \"$x\") | .number][0] // \"-\"")
+              # A branch made from develop starts at a develop PR's commit: that PR's TC PR belongs to develop.
+              pr=$(gh api "repos/$ENGINE/commits/$x/pulls" \
+                --jq "[.[] | select(.merge_commit_sha == \"$x\" and .base.ref == \"$b\") | .number][0] // \"-\"")
               stop=0
               if [ "$pr" != - ]; then land "$b" "$pr"; fi
               if [ "$stop" = 1 ]; then
@@ -356,9 +368,14 @@ jobs:
                     | (.commits.nodes[0].commit.status.context // {}) as $s
                     | [.headRefName, .headRefOid, .isCrossRepository, ($s.state // "-"), ($s.description // "-"), ($s.creator.login // "-")]
                     | @tsv' > "$RUNNER_TEMP/open"
-            while IFS=$'\t' read -r head sha cross state text by; do
-              if [ "$cross" = false ] && [[ $head == tc/pr-* ]]; then
-                want=failure desc=$(hold "${head#tc/pr-}")
+            # GitHub keeps one status per commit, so a commit that a tc/pr-* PR holds stays "Do not merge" on every PR.
+            declare -A held=()
+            while IFS=$'\t' read -r head sha cross _; do
+              if [ "$cross" = false ] && [[ $head == tc/pr-* ]]; then held[$sha]=${head#tc/pr-}; fi
+            done < "$RUNNER_TEMP/open"
+            while IFS=$'\t' read -r _ sha _ state text by; do
+              if [ -n "${held[$sha]:-}" ]; then
+                want=failure desc=$(hold "${held[$sha]}")
               else
                 want=success desc='OK to merge.'
               fi
@@ -366,7 +383,7 @@ jobs:
               printf '%s\t%s\t%s\t%s\n' "$want" "$r" "$sha" "$desc" >> "$RUNNER_TEMP/marks"
             done < "$RUNNER_TEMP/open"
           done
-          sort -s -t $'\t' -k1,1r -o "$RUNNER_TEMP/marks" "$RUNNER_TEMP/marks"
+          sort -u "$RUNNER_TEMP/marks" | sort -s -t $'\t' -k1,1r -o "$RUNNER_TEMP/marks"
           head -n 100 "$RUNNER_TEMP/marks" > "$RUNNER_TEMP/marks.now"
           echo "Marking $(wc -l < "$RUNNER_TEMP/marks.now") of $(wc -l < "$RUNNER_TEMP/marks") TC PRs" >> "$GITHUB_STEP_SUMMARY"
           while IFS=$'\t' read -r want r sha desc; do
