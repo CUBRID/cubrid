@@ -612,6 +612,12 @@ TEST (FoldStreamSessions, DisconnectWithOpenStreams)
 TEST (FoldStreamKeptSession, OpenStreamHoldsTheSlotAndSessionResumes)
 {
   NO_THROW_BEGIN
+  ASSERT_EQ (env_or ("FOLD_TEST_MAX_CLIENTS", ""), "10") << "an item of the server with max_clients=10";
+  std::vector<std::unique_ptr<stream_client>> hold;	// nine seats held by the KEEP_CONNECTION=ON broker: one left
+  for (int i = 0; i < 9; i++)
+    {
+      hold.emplace_back (new stream_client (RW));
+    }
   std::string key;
   uint32_t id;
   {
@@ -725,5 +731,8 @@ main (int argc, char **argv)
   server_environment::instance ().server_extra = {{"CUBRID_UNIT_TEST_SESSION_STATE_TIMEOUT", "3"},
     {"CUBRID_UNIT_TEST_SESSION_CONTROL_PERIOD", "1"}
   };
-  return fold_test::run_all (argc, argv, new server_environment ("fstream", root::SESSION_PARAMETERS, brokers));
+  const std::string seats = env_or ("FOLD_TEST_MAX_CLIENTS", "");
+  return fold_test::run_all (argc, argv, new server_environment ("fstream", std::string (root::SESSION_PARAMETERS)
+							       + (seats.empty () ? "" : "max_clients=" + seats
+								   + "\nreserved_dba_clients=0\n"), brokers));
 }

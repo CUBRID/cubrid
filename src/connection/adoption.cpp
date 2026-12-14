@@ -111,16 +111,9 @@ namespace cubconn
      * so the session's cleanup (registry_begin_session_cleanup) waits until no
      * cancel still holds its transaction index before releasing it */
     /* busy: serving a request, or waiting for one inside a transaction; idle: registry_auto_ready;
-     * yielded: taken from idle by a YIELD_TRY or a reset, the session ends its connection;
-     * closing: the connection ended */
+     * yielded: taken from idle for a handoff the full server refused, or by a reset; the session ends its
+     * connection; closing: the connection ended */
     enum class execution_state { busy, idle, yielded, closing };
-
-    /* what the AUTO sessions of one broker share: its dispatcher's request for an IDLE_HINT */
-    struct auto_group
-    {
-      std::atomic<bool> watch_requested { false };	/* whoever takes it sends the one IDLE_HINT */
-      std::shared_ptr<channel> watch_channel;	/* std::atomic_load/store */
-    };
 
     struct histogram_row
     {
@@ -233,6 +226,20 @@ namespace cubconn
       bool direct = false;	/* DIRECT_CONNECT session: no broker slot, no SESSION_END */
     };
 
+    struct session_start;
+
+    /* The session threads.  A handoff takes an idle thread of the pool or makes one; a thread whose session ended
+     * clears what the session left in it and goes back to the pool, unless more threads live than max_clients or the
+     * server stops.  Each thread holds the pool, which outlives the manager: the stop frees the manager without waiting
+     * for a thread that still finishes its session's last steps. */
+    struct session_pool
+    {
+      std::mutex mutex;
+      std::vector<std::shared_ptr<session_start>> idle;	/* each the start an idle thread waits on */
+      int threads = 0;		/* made and not yet ended */
+      bool stopping = false;	/* the server's stop: a thread whose session ends ends too */
+    };
+
     struct manager
     {
       std::string db_name;
@@ -257,10 +264,22 @@ namespace cubconn
       std::mutex registry_mutex;
       std::condition_variable registry_cv;	/* signaled when a session signs off */
       std::unordered_map<std::uint32_t, session_entry> registry;
-      std::unordered_map<std::string, std::shared_ptr<auto_group>> auto_groups;	/* per broker name */
       /* per broker name, the conf with the largest seq a handoff or a SESSION_CONFIG of that broker brought:
        * the conf of a session handed over with an older one (registry_mutex) */
       std::unordered_map<std::string, session_config> latest_config;
+
+      /* The seat hints.  A handoff that finds no seat reads the generation under seat_mutex; a seat given back
+       * grows the generation under it, after css_Conn_rules counted the seat free, and sends it to every broker.
+       * So a refusal either sees the seat or is followed by a hint of a later generation, also for the
+       * connections a broker parked behind it without a try.  seat_mutex is taken before css_Conn_rule_lock. */
+      std::mutex seat_mutex;
+      std::uint32_t seat_generation = 0;
+      /* a handoff was refused since the last hint: a session that goes idle then yields (registry_auto_ready); set
+       * before the refusal looks for an idle session, so one side sees the other */
+      std::atomic<bool> seats_wanted { false };
+      std::condition_variable seat_cv;	/* seat_mutex: a seat given back, or the stop */
+
+      std::shared_ptr<session_pool> pool = std::make_shared<session_pool> ();
 
       /* sign-off callbacks still touching this manager after their registry
        * erase; stop() must not free the manager under them (codex review F2) */
@@ -270,7 +289,6 @@ namespace cubconn
     static manager *adoption_Manager = NULL;
     /* the AUTO session of this thread */
     static thread_local std::shared_ptr<session_binding> current_binding;
-    static thread_local std::shared_ptr<auto_group> current_group;
     /* the session of this thread, AUTO or not */
     static thread_local std::shared_ptr<session_binding> current_session;
     static thread_local std::uint32_t current_session_token = 0;
@@ -1096,26 +1114,31 @@ namespace cubconn
 	}
     }
 
-    /* the caller holds registry_mutex */
-    static std::shared_ptr<auto_group>
-    auto_group_of (manager &m, const char *broker_name)
+    /* An idle AUTO session of this server, whatever its broker, yields for a handoff the full server refused: its
+     * connection ends and its SESSION_END gives the seat back.  False when no session was idle. */
+    static bool
+    yield_idle_session (manager &m)
     {
-      std::shared_ptr<auto_group> &group = m.auto_groups[broker_name];
-      if (group == nullptr)
+      std::shared_ptr<session_binding> binding;
+      {
+	std::lock_guard<std::mutex> guard (m.registry_mutex);
+	for (const auto &pair : m.registry)
+	  {
+	    execution_state expected = execution_state::idle;
+	    if (pair.second.binding->state.compare_exchange_strong (expected, execution_state::yielded))
+	      {
+		binding = pair.second.binding;
+		break;
+	      }
+	  }
+      }
+      UNIT_TEST_STEP ("adopt.yield.cas");
+      if (binding == nullptr)
 	{
-	  group = std::make_shared<auto_group> ();
+	  return false;
 	}
-      return group;
-    }
-
-    static void
-    send_idle_hint (auto_group &group)
-    {
-      std::shared_ptr<channel> ch = std::atomic_load (&group.watch_channel);
-      if (ch != nullptr)
-	{
-	  (void) send_message (*ch, msg_op::IDLE_HINT, NULL, 0);
-	}
+      wake_session (binding);
+      return true;
     }
 
     bool
@@ -1134,7 +1157,6 @@ namespace cubconn
 	    {
 	      return false;
 	    }
-	  current_group = auto_group_of (*m, it->second.broker_name);
 	  current_binding = it->second.binding;
 	  std::lock_guard<std::mutex> binding_guard (current_binding->mutex);
 	  current_binding->wake_fd = wake_fd;
@@ -1153,7 +1175,7 @@ namespace cubconn
 	{
 	  return;
 	}
-      /* idle is published before the reset and watch requests are read, and both requesters publish theirs
+      /* idle is published before the reset request and the seat mark are read, and both requesters publish theirs
        * before they look for an idle session: one side always sees the other */
       current_binding->state.store (execution_state::idle);
       UNIT_TEST_STEP ("adopt.auto.idle");
@@ -1166,14 +1188,20 @@ namespace cubconn
 	  return;
 	}
       UNIT_TEST_STEP ("adopt.auto.no_reset");
-      const bool watched = current_group->watch_requested.load ()
-			   && current_binding->state.load () == execution_state::idle;
-      UNIT_TEST_STEP (watched ? "adopt.auto.watched" : "adopt.auto.unwatched");
-      if (watched && current_group->watch_requested.exchange (false))
+      manager *m = adoption_Manager;
+      if (m != NULL && m->seats_wanted.exchange (false))
 	{
-	  send_idle_hint (*current_group);
+	  /* a handoff waits for a seat: this session gives its own, one session per refusal */
+	  /* only a refused handoff's scan or a reset yields it meanwhile, and that yield gives the seat too */
+	  execution_state expected = execution_state::idle;
+	  if (current_binding->state.compare_exchange_strong (expected, execution_state::yielded))
+	    {
+	      wake_session (current_binding);
+	    }
+	  UNIT_TEST_STEP ("adopt.auto.seat_yielded");
+	  return;
 	}
-      UNIT_TEST_STEP ("adopt.auto.watch_done");
+      UNIT_TEST_STEP ("adopt.auto.seat_unwanted");
     }
 
     bool
@@ -1211,11 +1239,10 @@ namespace cubconn
 	  return false;
 	}
       UNIT_TEST_STEP ("adopt.auto.exit");
-      /* from here no YIELD_TRY or reset takes this session */
+      /* from here no refused handoff or reset takes this session */
       const bool yielded = current_binding->state.exchange (execution_state::closing) == execution_state::yielded;
       UNIT_TEST_STEP (yielded ? "adopt.auto.yield_ended" : "adopt.auto.finished");
       current_binding.reset ();
-      current_group.reset ();
       return yielded;
     }
 
@@ -1297,6 +1324,171 @@ namespace cubconn
       UNIT_TEST_STEP ("adopt.finish.done");
     }
 
+    void
+    registry_seat_given_back (void)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return;
+	}
+      m->active_finishers.fetch_add (1);	/* stop() does not free the manager under this */
+      seat_hint_body hint;
+      {
+	std::lock_guard<std::mutex> guard (m->seat_mutex);
+	hint.seat_generation = ++m->seat_generation;
+	m->seats_wanted.store (false);
+      }
+      m->seat_cv.notify_all ();
+      UNIT_TEST_STEP ("seat.given_back");
+      if (!m->stopping.load ())
+	{
+	  std::vector<std::shared_ptr<channel>> brokers;
+	  try
+	    {
+	      std::lock_guard<std::mutex> guard (m->channels_mutex);
+	      for (const auto &pair : m->channels)
+		{
+		  if (pair.second->hello_done.load ())
+		    {
+		      brokers.push_back (pair.second);
+		    }
+		}
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      /* a parked connection tries again at its deadline */
+	    }
+	  for (const auto &ch : brokers)
+	    {
+	      (void) send_message (*ch, msg_op::SEAT_HINT, &hint, sizeof (hint));
+	    }
+	}
+      m->active_finishers.fetch_sub (1);
+    }
+
+    int
+    registry_settle_seat (CSS_FOLD_SEAT *seat, bool is_dba, std::uint32_t *generation)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return css_settle_fold_seat (seat, is_dba);
+	}
+      std::lock_guard<std::mutex> guard (m->seat_mutex);
+      const int error = css_settle_fold_seat (seat, is_dba);
+      if (error != NO_ERROR)
+	{
+	  m->seats_wanted.store (true);
+	  *generation = m->seat_generation;
+	}
+      return error;
+    }
+
+    bool
+    registry_seat_wait (std::uint32_t *generation, std::chrono::steady_clock::time_point deadline)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return false;
+	}
+      {
+	std::lock_guard<std::mutex> guard (m->seat_mutex);
+	m->seats_wanted.store (true);
+      }
+      if (yield_idle_session (*m))
+	{
+	  m->seats_wanted.store (false);
+	}
+      std::unique_lock<std::mutex> guard (m->seat_mutex);
+      const std::uint32_t seen = *generation;
+      const bool given = m->seat_cv.wait_until (guard, deadline, [m, seen]
+      {
+	return m->seat_generation != seen || m->stopping.load ();
+      });
+      *generation = m->seat_generation;
+      return given && !m->stopping.load ();
+    }
+
+    bool
+    registry_return_connection (const char *broker_name, int fd, const session_return_body &body)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL || m->stopping.load ())
+	{
+	  return false;
+	}
+      /* the channel the session's SESSION_END went to: the broker reads the END first */
+      std::shared_ptr<channel> ch;
+      {
+	std::lock_guard<std::mutex> guard (m->channels_mutex);
+	auto latest = m->latest_channel.find (broker_name);
+	if (latest != m->latest_channel.end ())
+	  {
+	    auto it = m->channels.find (latest->second);
+	    if (it != m->channels.end ())
+	      {
+		ch = it->second;
+	      }
+	  }
+      }
+      if (ch == nullptr)
+	{
+	  return false;
+	}
+
+      msg_header header;
+      header.magic = PROTO_MAGIC;
+      header.op = (std::uint32_t) msg_op::SESSION_RETURN;
+      header.length = (std::uint32_t) sizeof (body);
+      struct iovec iov[2];
+      iov[0].iov_base = &header;
+      iov[0].iov_len = sizeof (header);
+      iov[1].iov_base = const_cast<session_return_body *> (&body);
+      iov[1].iov_len = sizeof (body);
+      char control[CMSG_SPACE (sizeof (int))];
+      std::memset (control, 0, sizeof (control));
+      struct msghdr msg;
+      std::memset (&msg, 0, sizeof (msg));
+      msg.msg_iov = iov;
+      msg.msg_iovlen = 2;
+      msg.msg_control = control;
+      msg.msg_controllen = sizeof (control);
+      struct cmsghdr *cmsg = CMSG_FIRSTHDR (&msg);
+      cmsg->cmsg_level = SOL_SOCKET;
+      cmsg->cmsg_type = SCM_RIGHTS;
+      cmsg->cmsg_len = CMSG_LEN (sizeof (int));
+      std::memcpy (CMSG_DATA (cmsg), &fd, sizeof (int));
+
+      std::lock_guard<std::mutex> guard (ch->send_mutex);
+      if (ch->fd < 0)
+	{
+	  return false;
+	}
+      ssize_t n;
+      do
+	{
+	  n = sendmsg (ch->fd, &msg, MSG_NOSIGNAL);
+	}
+      while (n < 0 && errno == EINTR);
+      if (n < 0)
+	{
+	  return false;
+	}
+      /* the descriptor rode on the first byte: the rest of a short write goes as plain bytes */
+      const std::size_t total = sizeof (header) + sizeof (body);
+      if ((std::size_t) n < total)
+	{
+	  char frame[sizeof (header) + sizeof (body)];
+	  std::memcpy (frame, &header, sizeof (header));
+	  std::memcpy (frame + sizeof (header), &body, sizeof (body));
+	  (void) send_all (ch->fd, frame + n, total - (std::size_t) n);
+	}
+      UNIT_TEST_STEP ("seat.returned");
+      return true;
+    }
+
     /* ------------------------------------------------------------------ */
     /* control-channel message handlers                                   */
     /* ------------------------------------------------------------------ */
@@ -1310,17 +1502,91 @@ namespace cubconn
       session_params params;
     };
 
+    /* a session thread: it keeps its thread entry for its life and runs one session after another */
     static void
-    session_thread_run (std::shared_ptr<session_start> start)
+    session_thread_run (std::shared_ptr<session_pool> pool, std::shared_ptr<session_start> start)
     {
       pthread_setname_np (pthread_self (), "session");
-      std::unique_lock<std::mutex> guard (start->mutex);
-      start->cv.wait (guard, [&start] { return start->go != 0; });
-      if (start->go > 0)
+      cubthread::entry *entry_p = driver_session_thread_begin ();
+      for (;;)
 	{
-	  session_params params = std::move (start->params);
-	  guard.unlock ();
-	  driver_session_run (std::move (params));
+	  bool ran = false;
+	  {
+	    std::unique_lock<std::mutex> guard (start->mutex);
+	    start->cv.wait (guard, [&start] { return start->go != 0; });
+	    if (start->go > 0)
+	      {
+		session_params params = std::move (start->params);
+		guard.unlock ();
+		driver_session_run (std::move (params), entry_p);
+		ran = true;
+	      }
+	  }
+	  if (entry_p == NULL)
+	    {
+	      break;		/* no thread entry: the session was refused, the thread ends */
+	    }
+	  if (ran)
+	    {
+	      driver_session_thread_reset (entry_p);
+	    }
+	  UNIT_TEST_STEP ("pool.back");
+
+	  std::shared_ptr<session_start> next;
+	  try
+	    {
+	      next = std::make_shared<session_start> ();
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      break;
+	    }
+	  {
+	    std::lock_guard<std::mutex> guard (pool->mutex);
+	    if (pool->stopping || pool->threads > prm_get_integer_value (PRM_ID_CSS_MAX_CLIENTS))
+	      {
+		break;
+	      }
+	    pool->idle.push_back (next);
+	  }
+	  start = next;
+	}
+      if (entry_p != NULL)
+	{
+	  driver_session_thread_end (entry_p);
+	}
+      UNIT_TEST_STEP ("pool.ended");
+      std::lock_guard<std::mutex> guard (pool->mutex);
+      pool->threads--;
+    }
+
+    /* the thread of a new session: an idle one of the pool, else a new one; throws when none can be had */
+    static std::shared_ptr<session_start>
+    session_thread_take (manager &m)
+    {
+      {
+	std::lock_guard<std::mutex> guard (m.pool->mutex);
+	if (!m.pool->idle.empty ())
+	  {
+	    std::shared_ptr<session_start> start = m.pool->idle.back ();
+	    m.pool->idle.pop_back ();
+	    UNIT_TEST_STEP ("pool.taken");
+	    return start;
+	  }
+	m.pool->threads++;
+      }
+      try
+	{
+	  std::shared_ptr<session_start> start = std::make_shared<session_start> ();
+	  std::thread (session_thread_run, m.pool, start).detach ();
+	  UNIT_TEST_STEP ("pool.made");
+	  return start;
+	}
+      catch (...)
+	{
+	  std::lock_guard<std::mutex> guard (m.pool->mutex);
+	  m.pool->threads--;
+	  throw;
 	}
     }
 
@@ -1424,11 +1690,30 @@ namespace cubconn
        * seat, and css_free_conn of the session's thread gives it back by conn->client_type */
       const int client_type = synthesize_client_type (body.access_mode, body.replica_only);
       CSS_FOLD_SEAT seat;
-      bool exceeded = css_increment_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, &seat) != NO_ERROR;
-      if (!exceeded && UNIT_TEST_CHOICE ("adopt.clients_exceeded", &ch, false))
+      bool exceeded;
+      {
+	std::lock_guard<std::mutex> guard (m.seat_mutex);
+	exceeded = css_increment_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, body.normal_seat_only != 0,
+						&seat) != NO_ERROR;
+	if (!exceeded && UNIT_TEST_CHOICE ("adopt.clients_exceeded", &ch, false))
+	  {
+	    css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
+	    exceeded = true;
+	  }
+	if (exceeded)
+	  {
+	    m.seats_wanted.store (true);
+	    reject.seat_generation = m.seat_generation;
+	  }
+      }
+      if (exceeded || seat == CSS_FOLD_SEAT_DBA_RESERVE)
 	{
-	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
-	  exceeded = true;
+	  /* the normal seats are full: an idle session gives its own, for this connection or for the login in
+	   * the reserve, whose user may not be of the DBA group; a refusal it served needs no other */
+	  if (yield_idle_session (m) && exceeded)
+	    {
+	      m.seats_wanted.store (false);
+	    }
 	}
       if (exceeded)
 	{
@@ -1450,6 +1735,7 @@ namespace cubconn
       std::memcpy (params.driver_header, body.driver_header, sizeof (params.driver_header));
       std::memcpy (params.db_info, body.db_info, sizeof (params.db_info));
       params.keep_con_auto = body.keep_con_auto != 0;
+      params.wait_deadline = body.wait_deadline;
       params.client_type = client_type;
       params.seat = seat;
       params.config = body.config;
@@ -1461,12 +1747,12 @@ namespace cubconn
       std::shared_ptr<session_start> start;
       try
 	{
-	  start = std::make_shared<session_start> ();
-	  std::thread (session_thread_run, start).detach ();
+	  start = session_thread_take (m);
 	}
       catch (const std::exception &)
 	{
 	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
+	  registry_seat_given_back ();
 	  reject.reason = (std::int32_t) reject_reason::NO_RESOURCES;
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  close (client_fd);
@@ -1519,6 +1805,7 @@ namespace cubconn
 	{
 	  session_start_release (start, NULL);
 	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
+	  registry_seat_given_back ();
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  close (client_fd);
 	  return;
@@ -1545,6 +1832,7 @@ namespace cubconn
       registry_begin_session_cleanup (token);
       css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
       registry_session_finished (token);
+      registry_seat_given_back ();
       session_start_release (start, NULL);
       close (client_fd);
     }
@@ -1649,7 +1937,7 @@ namespace cubconn
 	}
 
       CSS_FOLD_SEAT seat;
-      if (css_increment_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, &seat) != NO_ERROR)
+      if (css_increment_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, false, &seat) != NO_ERROR)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
 	  reject.reason = (std::int32_t) reject_reason::CLIENTS_EXCEEDED;
@@ -1660,12 +1948,12 @@ namespace cubconn
       std::shared_ptr<session_start> start;
       try
 	{
-	  start = std::make_shared<session_start> ();
-	  std::thread (session_thread_run, start).detach ();
+	  start = session_thread_take (m);
 	}
       catch (const std::exception &)
 	{
 	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
+	  registry_seat_given_back ();
 	  reject.reason = (std::int32_t) reject_reason::NO_RESOURCES;
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  return false;
@@ -1748,6 +2036,7 @@ namespace cubconn
 	{
 	  session_start_release (start, NULL);
 	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) client_type, seat);
+	  registry_seat_given_back ();
 	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
 	  return false;
 	}
@@ -1800,73 +2089,6 @@ namespace cubconn
 	  }
       }
       (void) send_message (ch, msg_op::STATUS_REPLY, &reply, sizeof (reply));
-    }
-
-    /* YIELD_TRY: the broker's dispatcher found every slot taken.  One idle session of the broker is taken;
-     * it ends its connection and its SESSION_END frees the slot the dispatcher waits for. */
-    static void
-    handle_yield_try (manager &m, channel &ch)
-    {
-      std::shared_ptr<session_binding> binding;
-      {
-	std::lock_guard<std::mutex> guard (m.registry_mutex);
-	for (const auto &pair : m.registry)
-	  {
-	    execution_state expected = execution_state::idle;
-	    if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) == 0
-		&& pair.second.binding->state.compare_exchange_strong (expected, execution_state::yielded))
-	      {
-		binding = pair.second.binding;
-		break;
-	      }
-	  }
-      }
-      UNIT_TEST_STEP ("adopt.yield.cas");
-      token_body reply = { binding != nullptr ? 1u : 0u };
-      if (binding != nullptr)
-	{
-	  wake_session (binding);
-	}
-      (void) send_message (ch, msg_op::YIELD_TRY_REPLY, &reply, sizeof (reply));
-    }
-
-    /* IDLE_WATCH: no session was idle when the dispatcher tried.  The request is published before the scan,
-     * and a session publishes idle before it reads the request (registry_auto_ready). */
-    static void
-    handle_idle_watch (manager &m, const std::shared_ptr<channel> &ch, bool enabled)
-    {
-      std::shared_ptr<auto_group> group;
-      bool idle = false;
-      try
-	{
-	  std::lock_guard<std::mutex> guard (m.registry_mutex);
-	  group = auto_group_of (m, ch->broker_name);
-	  std::atomic_store (&group->watch_channel, ch);
-	  group->watch_requested.store (enabled);
-	  if (!enabled)
-	    {
-	      return;
-	    }
-	  UNIT_TEST_STEP ("adopt.watch.stored");
-	  for (const auto &pair : m.registry)
-	    {
-	      if (std::strncmp (pair.second.broker_name, ch->broker_name, BROKER_NAME_MAX) == 0
-		  && pair.second.binding->state.load () == execution_state::idle)
-		{
-		  idle = true;
-		  break;
-		}
-	    }
-	}
-      catch (const std::bad_alloc &)
-	{
-	  return;		/* no hint: the dispatcher's wait ends at its deadline */
-	}
-      UNIT_TEST_STEP ("adopt.watch.scanned");
-      if (idle && group->watch_requested.exchange (false))
-	{
-	  send_idle_hint (*group);
-	}
     }
 
     /* RESET (cubrid broker reset): the CAS dropped its idle client and kept the client's session.  Every
@@ -2161,10 +2383,8 @@ namespace cubconn
 
 	  const bool protocol_op = (msg_op) header.op == msg_op::HELLO || (msg_op) header.op == msg_op::HANDOFF
 				   || (msg_op) header.op == msg_op::CANCEL || (msg_op) header.op == msg_op::RESYNC
-				   || (msg_op) header.op == msg_op::YIELD_TRY || (msg_op) header.op == msg_op::IDLE_WATCH
 				   || (msg_op) header.op == msg_op::RESET;
-	  const bool control_op = (msg_op) header.op == msg_op::YIELD_TRY || (msg_op) header.op == msg_op::IDLE_WATCH
-				  || (msg_op) header.op == msg_op::RESET;
+	  const bool control_op = (msg_op) header.op == msg_op::RESET;
 	  if (protocol_op)
 	    {
 	      UNIT_TEST_STEP (control_op ? "adopt.ctl.recv" : "adopt.chan.recv");
@@ -2261,17 +2481,6 @@ namespace cubconn
 	      break;
 	    case msg_op::RESYNC:
 	      handle_resync (*m, *ch);
-	      break;
-	    case msg_op::YIELD_TRY:
-	      handle_yield_try (*m, *ch);
-	      break;
-	    case msg_op::IDLE_WATCH:
-	      if (header.length == sizeof (token_body))
-		{
-		  token_body body;
-		  std::memcpy (&body, payload, sizeof (body));
-		  handle_idle_watch (*m, ch, body.token != 0);
-		}
 	      break;
 	    case msg_op::RESET:
 	      handle_reset (*m, *ch);
@@ -2569,6 +2778,24 @@ channel_done:
 	  return;
 	}
       m->stopping.store (true);
+      {
+	/* a session that waits for a seat gives up */
+	std::lock_guard<std::mutex> guard (m->seat_mutex);
+      }
+      m->seat_cv.notify_all ();
+      {
+	/* the idle session threads end, and each running one when its session ends */
+	std::vector<std::shared_ptr<session_start>> idle;
+	{
+	  std::lock_guard<std::mutex> guard (m->pool->mutex);
+	  m->pool->stopping = true;
+	  idle.swap (m->pool->idle);
+	}
+	for (const auto &start : idle)
+	  {
+	    session_start_release (start, NULL);
+	  }
+      }
 
       /* wake the accept thread */
       shutdown (m->listen_fd, SHUT_RDWR);
@@ -2830,6 +3057,42 @@ channel_done:
 	    }
 	}
       return -1;
+    }
+
+    /* a unit test makes an idle AUTO session yield, as the refusal of a handoff to a full server does: the one whose
+     * driver has client_port, or any (0) */
+    bool
+    bridge_adoption_yield_idle (int client_port)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return false;
+	}
+      if (client_port == 0)
+	{
+	  return yield_idle_session (*m);
+	}
+      std::shared_ptr<session_binding> binding;
+      {
+	std::lock_guard<std::mutex> guard (m->registry_mutex);
+	for (const auto &pair : m->registry)
+	  {
+	    execution_state expected = execution_state::idle;
+	    if (pair.second.client_port == client_port
+		&& pair.second.binding->state.compare_exchange_strong (expected, execution_state::yielded))
+	      {
+		binding = pair.second.binding;
+		break;
+	      }
+	  }
+      }
+      if (binding == nullptr)
+	{
+	  return false;
+	}
+      wake_session (binding);
+      return true;
     }
 
     /* a unit test reads whether stop () has begun */

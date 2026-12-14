@@ -1,30 +1,15 @@
-diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index 38d2ea1c3b..fe809259cf 100644
---- a/src/connection/adoption.cpp
-+++ b/src/connection/adoption.cpp
-@@ -1188,6 +1188,8 @@ namespace cubconn
-       return current_binding != nullptr && current_binding->reset_requested.load ();
-     }
- 
-+    static thread_local bool plant_yielded = false;	/* the connection ended by a yield */
-+
-     bool
-     registry_auto_finish (void)
-     {
-@@ -1198,6 +1200,7 @@ namespace cubconn
-       UNIT_TEST_STEP ("adopt.auto.exit");
-       /* from here no YIELD_TRY or reset takes this session */
-       const bool yielded = current_binding->state.exchange (execution_state::closing) == execution_state::yielded;
-+      plant_yielded = yielded;
-       UNIT_TEST_STEP (yielded ? "adopt.auto.yield_ended" : "adopt.auto.finished");
-       current_binding.reset ();
-       current_group.reset ();
-@@ -1243,7 +1246,7 @@ namespace cubconn
-       }
-       m->registry_cv.notify_all ();
-       UNIT_TEST_STEP ("adopt.finish.erased");
--      if (!found || direct)
-+      if (!found || direct || plant_yielded)
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+index e0b2df60..d3feb287 100644
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -1357,6 +1357,10 @@ retire:
  	{
- 	  UNIT_TEST_STEP ("adopt.finish.direct");
- 	  m->active_finishers.fetch_sub (1);
+ 	  entry_p->conn_entry = NULL;
+ 	  css_prepare_shutdown_conn (conn);
++	  if (yielded)
++	    {
++	      conn->fold_seat = CSS_FOLD_SEAT_NONE;	/* mutant leak_on_yield */
++	    }
+ 	  css_free_conn (conn);	/* gives the seat back by conn->fold_seat */
+ 	  UNIT_TEST_STEP ("drv.sess.conn_freed");
+ 	}

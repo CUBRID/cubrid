@@ -16,9 +16,9 @@
  *
  */
 
-// KEEP_CONNECTION=AUTO with one slot: an idle session yields its slot to the next connect (its
-// connection is closed, the session is kept), and its client resumes it with the session key and
-// the password. The JDBC driver does the reconnect itself (java/KeepConnection.java); the key and
+// KEEP_CONNECTION=AUTO with one free seat (max_clients=10, nine held by sessions inside a transaction): an idle
+// session yields its seat to the next connect (its connection is closed, the session is kept), and its client resumes
+// it with the session key and the password. The JDBC driver does the reconnect itself (java/KeepConnection.java); the key and
 // the broker's control channel are driven by hand.
 
 #include "fold_test_cci.hpp"
@@ -125,6 +125,8 @@ namespace
 // Two JDBC clients share the one slot by yields, each keeps its session variable.
 TEST (FoldKeepConnection, JdbcClientsShareOneSlotAndKeepTheirSessions)
 {
+  seat_holders hold (R ().db, R ().broker_port, 9);	// one seat left: a second connect needs a yield
+  ASSERT_EQ (hold.held, 9);
   const std::string output = jdbc ({"resume"});
   EXPECT_NE (output.find ("KEEP: SUCCESS resume"), std::string::npos) << output;
 }
@@ -132,6 +134,8 @@ TEST (FoldKeepConnection, JdbcClientsShareOneSlotAndKeepTheirSessions)
 // A session inside a transaction is not yielded: the second connect waits for the commit.
 TEST (FoldKeepConnection, JdbcSessionInTransactionIsNotYielded)
 {
+  seat_holders hold (R ().db, R ().broker_port, 9);	// one seat left: a second connect needs a yield
+  ASSERT_EQ (hold.held, 9);
   const std::string output = jdbc ({"intran"});
   EXPECT_NE (output.find ("KEEP: SUCCESS intran"), std::string::npos) << output;
 }
@@ -140,6 +144,8 @@ TEST (FoldKeepConnection, JdbcSessionInTransactionIsNotYielded)
 // and answers the same session.
 TEST (FoldKeepConnection, ResumeNeedsSecretAndPassword)
 {
+  seat_holders hold (R ().db, R ().broker_port, 9);	// one seat left: a second connect needs a yield
+  ASSERT_EQ (hold.held, 9);
   try
     {
       auto first = connect ();
@@ -167,6 +173,8 @@ TEST (FoldKeepConnection, ResumeNeedsSecretAndPassword)
 // broker the session is still its client's.
 TEST (FoldKeepConnection, ResetYieldsAndSessionOutlivesBrokerRestart)
 {
+  seat_holders hold (R ().db, R ().broker_port, 9);	// one seat left: a second connect needs a yield
+  ASSERT_EQ (hold.held, 9);
   std::string key;
   try
     {
@@ -204,6 +212,8 @@ TEST (FoldKeepConnection, ResetYieldsAndSessionOutlivesBrokerRestart)
 // A server stop with a kept session and an open one ends both and the server.
 TEST (FoldKeepConnection, ServerStopsWithKeptAndOpenSession)
 {
+  seat_holders hold (R ().db, R ().broker_port, 9);	// one seat left: a second connect needs a yield
+  ASSERT_EQ (hold.held, 9);
   try
     {
       auto kept = connect ();
@@ -225,5 +235,6 @@ TEST (FoldKeepConnection, ServerStopsWithKeptAndOpenSession)
 int
 main (int argc, char **argv)
 {
-  return fold_test::run_all (argc, argv, new server_environment ("fkeep", root::SESSION_PARAMETERS, brokers));
+  return fold_test::run_all (argc, argv, new server_environment ("fkeep", std::string (root::SESSION_PARAMETERS)
+							       + "max_clients=10\nreserved_dba_clients=0\n", brokers));
 }

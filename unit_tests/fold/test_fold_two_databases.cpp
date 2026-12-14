@@ -17,10 +17,10 @@
  */
 
 // One broker in front of two databases (A and B, each with its server): a driver's connection is
-// handed to the server of the database it names. Sessions of the two do not hold each other up
-// beyond the broker's slots, a database that is down or unknown is a connect error of its own, a
-// cancel reaches only its session, and broker_changer reaches the sessions of both servers.
-// Brokers: MAIN (5 slots), AUTO (1 slot, KEEP_CONNECTION=AUTO), SO (slave only), ONE (1 slot).
+// handed to the server of the database it names. Sessions of the two do not hold each other up (the seats are each
+// server's max_clients, #672), a database that is down or unknown is a connect error of its own, a cancel reaches
+// only its session, and broker_changer reaches the sessions of both servers. Brokers: MAIN, AUTO
+// (KEEP_CONNECTION=AUTO), SO (slave only), ONE; their MAX_NUM_APPL_SERVER no longer bounds their sessions.
 // The sessions are CCI connections; Statement.cancel is the JDBC driver's (java/TwoDatabaseCancel).
 
 #include "fold_test_cci.hpp"
@@ -138,9 +138,9 @@ TEST_F (FoldTwoDatabases, SessionsResolveObjectDomains)
   EXPECT_GT (R ().server_pid_of (A ()), 0);	// a session's cached domain of a class of its workspace outlived no session
 }
 
-// One slot: a session of B that stays open over a broker restart holds the slot a connect to A
-// waits for.
-TEST_F (FoldTwoDatabases, SurvivorOfBrokerRestartHoldsItsSlot)
+// A session of B that stays open over a broker restart holds a seat of B's server only: a connect to A does not wait
+// for it.
+TEST_F (FoldTwoDatabases, SurvivorOfBrokerRestartHoldsNoSeatOfOtherDatabase)
 {
   driver holder;
   ASSERT_TRUE (holder.connect (B, port (ONE)));
@@ -156,7 +156,7 @@ TEST_F (FoldTwoDatabases, SurvivorOfBrokerRestartHoldsItsSlot)
     holder.disconnect ();
   });
   EXPECT_EQ (select_one (ONE, A (), 60), "1");
-  EXPECT_GE (seconds_since (from), 4.0);
+  EXPECT_LT (seconds_since (from), 4.0);
   release.join ();
 }
 
@@ -212,9 +212,8 @@ TEST_F (FoldTwoDatabases, SlaveOnlyBrokerRefusesSession)
   EXPECT_EQ (refused.rfind ("CONNECT ERR -10017", 0), 0u) << refused;
 }
 
-// KEEP_CONNECTION=AUTO, one slot: an idle session of B yields its slot to a connect to A, and is
-// resumed with its session variable.
-TEST_F (FoldTwoDatabases, IdleSessionYieldsSlotAcrossDatabases)
+// KEEP_CONNECTION=AUTO: a connect to A does not wait for an idle session of B, which keeps its session variable.
+TEST_F (FoldTwoDatabases, IdleSessionOfOtherDatabaseHoldsNothingUp)
 {
   driver b;
   ASSERT_TRUE (b.connect (B, port (AUTO), "dba", "", "login_timeout=60000"));

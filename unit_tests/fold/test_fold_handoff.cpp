@@ -18,7 +18,7 @@
 
 // A broker hands a driver's connection to the server, which runs its session. What the driver
 // sees on the wire (the connect reply, the broker's health check, the out-of-band cancel), and
-// what happens to the one slot of a broker when the broker or the server restarts under a session.
+// what happens to a seat of the server (max_clients=10) when the broker or the server restarts under a session.
 
 #include "fold_test_cci.hpp"
 #include "fold_test_wire.hpp"
@@ -194,10 +194,12 @@ TEST (FoldHandoff, JdbcStatementsCancelAndReconnect)
   EXPECT_NE (output.find ("HANDOFF: SUCCESS basic"), std::string::npos) << output;
 }
 
-// One slot. A session that lives across a broker restart keeps its slot (the new broker learns of
-// it from the server), so a new connect waits; the session's end frees the slot for it.
+// Nine seats held, one left. A session that lives across a broker restart keeps the last seat, so a new connect
+// waits at the new broker; the session's end gives the seat back to it (the seat hint reaches the new broker).
 TEST (FoldHandoffRestart, SurvivorOfBrokerRestartHoldsItsSlot)
 {
+  seat_holders hold (R ().db, R ().broker_port, 9);
+  ASSERT_EQ (hold.held, 9);
   auto survivor = std::make_unique<driver> ();
   ASSERT_TRUE (connect_and_read (*survivor));
   R ().stop_broker ();
@@ -218,9 +220,12 @@ TEST (FoldHandoffRestart, SurvivorOfBrokerRestartHoldsItsSlot)
   EXPECT_LT (waited, 55.0);
 }
 
-// A server restart frees the slots of the sessions that died with it.
+// Every seat taken: a server restart frees the seats of the sessions that died with it, and the broker sends the
+// next connect to it.
 TEST (FoldHandoffRestart, ServerRestartFreesDeadSessionsSlot)
 {
+  seat_holders hold (R ().db, R ().broker_port, 9);
+  ASSERT_EQ (hold.held, 9);
   driver dead;
   ASSERT_TRUE (connect_and_read (dead));
   R ().stop_server ();
@@ -245,5 +250,6 @@ TEST (FoldHandoffRestart, ServerStopsWithOpenSession)
 int
 main (int argc, char **argv)
 {
-  return fold_test::run_all (argc, argv, new server_environment ("fhand", root::SESSION_PARAMETERS, brokers));
+  return fold_test::run_all (argc, argv, new server_environment ("fhand", std::string (root::SESSION_PARAMETERS)
+							       + "max_clients=10\nreserved_dba_clients=0\n", brokers));
 }

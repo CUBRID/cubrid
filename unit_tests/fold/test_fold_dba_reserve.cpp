@@ -17,12 +17,15 @@
  */
 
 // The DBA reserve (reserved_dba_clients, #671): with every normal seat taken (max_clients=10), a member of the DBA
-// group still connects, through the broker and with a thin csql, until the reserve is full; any other user is
-// refused with -669 after its login; an admin tool keeps its own seat. A DBA session in the reserve moves to a
+// group still connects, through the broker and with a thin csql, until the reserve is full; any other user's broker
+// connection is sent back to the broker after its login and waits there for a normal seat (#672), a thin csql of
+// any other user is refused with -669; an admin tool keeps its own seat. A DBA session in the reserve moves to a
 // normal seat a session gives back, so the reserve is free again for the next DBA, until a public connection takes
 // that normal seat at its login.
 
 #include "fold_test_cci.hpp"
+
+#include <thread>
 
 using namespace fold_test;
 
@@ -41,10 +44,10 @@ namespace
   }
 
   // A broker session of `user` that holds its seat until the end of the scope; empty when it was refused.
-  std::unique_ptr<driver> session (const std::string &user, std::string *refusal = nullptr)
+  std::unique_ptr<driver> session (const std::string &user, std::string *refusal = nullptr, int login_ms = 5000)
   {
     std::unique_ptr<driver> d (new driver);
-    cci_outcome o = d->connect (R ().db, R ().broker_port, user, "", "login_timeout=5000");
+    cci_outcome o = d->connect (R ().db, R ().broker_port, user, "", "login_timeout=" + std::to_string (login_ms));
     if (o)
       {
 	o = d->sql ("select 1");
@@ -109,14 +112,15 @@ namespace
 }
 
 // Every normal seat taken: the DBA connects, through the broker, with a thin csql, and as a member of the DBA
-// group; public does not, and the refusal is -669.
+// group; public does not: its broker connection waits for a seat until the driver's login timeout, its thin csql is
+// refused with -669.
 TEST_F (FoldDbaReserve, DbaConnectsWhenNormalSeatsAreFull)
 {
   auto seats = fill ();
 
   std::string refusal;
   EXPECT_EQ (session ("public", &refusal), nullptr);
-  EXPECT_TRUE (refused_as_exceeded (refusal)) << refusal;
+  EXPECT_FALSE (refused_as_exceeded (refusal)) << "waits, is not refused at its login: " << refusal;
 
   const auto csql_public = R ().csql ({"-c", "select 1"}, "", "public");
   EXPECT_NE (csql_public.status, 0) << csql_public.output;
@@ -137,7 +141,7 @@ TEST_F (FoldDbaReserve, DbaConnectsWhenNormalSeatsAreFull)
   EXPECT_EQ (session ("public"), nullptr);
 }
 
-// The reserve full (reserved_dba_clients=2): the next DBA is refused at the handoff; an admin tool keeps its seat.
+// The reserve full (reserved_dba_clients=2): the next DBA waits in the broker for a seat; an admin tool keeps its seat.
 TEST_F (FoldDbaReserve, ReserveFullRefusesTheNextDba)
 {
   auto seats = fill ();
@@ -175,6 +179,20 @@ TEST_F (FoldDbaReserve, ReservedDbaMovesToAFreedNormalSeat)
   EXPECT_EQ (session ("public"), nullptr) << "the normal seats are full";
   retaken.reset ();
   EXPECT_TRUE (wait_for ([] { return session ("dba") != nullptr; }, 10)) << "the reserve has a seat again";
+}
+
+// Every normal seat taken: a public broker connection waits (its login in the reserve sends it back to the broker),
+// and gets the normal seat a session gives back, within the driver's login timeout.
+TEST_F (FoldDbaReserve, PublicWaitsForTheSeatGivenBack)
+{
+  auto seats = fill ();
+  const auto started = std::chrono::steady_clock::now ();
+  std::thread give_back ([&seats] { sleep (3); seats.pop_back (); });
+  std::string refusal;
+  auto waited = session ("public", &refusal, 30000);
+  give_back.join ();
+  EXPECT_NE (waited, nullptr) << refusal;
+  EXPECT_GE (std::chrono::steady_clock::now () - started, std::chrono::seconds (3)) << "it waited for the seat";
 }
 
 int

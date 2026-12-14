@@ -27,7 +27,7 @@
  *   rcv, the broker's receiver: brd_park_client (BPark); the peek engine reads a cleartext driver's db_info (BPeeked,
  *      the test sends it) or drops it at its deadline (BPeekTimeout, by the choice peek.expired);
  *   dp, the dispatcher: brd_dispatch_job of the job the park queued (BDequeue, brd.disp.start), its channel
- *      (BDial, disp.server_down for a server that is not up), its slot (BSlot, brd.slot_wait_expired), its HANDOFF
+ *      (BDial, disp.server_down for a server that is not up), its wait for a seat (BSlot, brd.seat.gave_up), its HANDOFF
  *      (BRequest, chan.send.failed for a channel that fails before the descriptor left) and its reply (BAck, BReject,
  *      BReplyTimeout by chan.reply.expired);
  *   r<g>, the server's channel threads: handle_handoff from adopt.handoff.received (SHandle; a refusal by
@@ -123,7 +123,7 @@ namespace
   pthread_mutex_t g_broker_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
   pthread_cond_t g_broker_queue_cond = PTHREAD_COND_INITIALIZER;
 
-  bool start_broker (int max_slots)
+  bool start_broker ()
   {
     g_broker_shm = (T_SHM_APPL_SERVER *) calloc (1, sizeof (T_SHM_APPL_SERVER));
     if (g_broker_shm == nullptr)
@@ -140,7 +140,7 @@ namespace
     g_broker_shm->statement_pooling = 1;
     g_broker_queue.assign (BROKER_JOB_QUEUE_SIZE + 1, T_MAX_HEAP_NODE ());
     // every SSL client goes to this test's database (DIRECT_HANDOFF_SSL_DB)
-    return brd_init ("sapbrk", max_slots, g_broker_shm, 0, database (), g_broker_queue.data (), BROKER_JOB_QUEUE_SIZE,
+    return brd_init ("sapbrk", g_broker_shm, 0, database (), g_broker_queue.data (), BROKER_JOB_QUEUE_SIZE,
 		     &g_broker_queue_mutex, &g_broker_queue_cond) == 0;
   }
 
@@ -246,7 +246,7 @@ namespace
 	    {
 	      return m_server_down || computed;
 	    }
-	  if (choice == "brd.slot_wait_expired")
+	  if (choice == "brd.seat.gave_up")
 	    {
 	      return m_slot_expire || computed;
 	    }
@@ -583,7 +583,7 @@ TEST (SslAckPath, Follow)
   ASSERT_FALSE (p.steps.empty ()) << g_path_file;
   signal (SIGPIPE, SIG_IGN);
   ASSERT_EQ (er_init (NULL, ER_NEVER_EXIT), NO_ERROR);
-  ASSERT_TRUE (start_broker (4)) << "the broker did not start";
+  ASSERT_TRUE (start_broker ()) << "the broker did not start";
   ASSERT_NO_FATAL_FAILURE (boot ());
   model_path::scheduler::instance ().install ();
   unit_test_set_step_hook (&on_step);

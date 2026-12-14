@@ -111,7 +111,7 @@ namespace
 	return "connect reply";
       }
     int32_t reason = -1;
-    if (op_length[1] == 4)
+    if (op_length[1] >= 4)	// a HANDOFF_REJECT: the reason, then the seat generation
       {
 	read_all (fd, &reason, 4);
       }

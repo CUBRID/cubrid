@@ -626,12 +626,12 @@ wire_finish_connect (int fd, const char *db, const char *host)
 	{
 	  unsigned int len;
 	  memcpy (&len, rest + 4, 4);
-	  if (len == 4)
+	  if (len == sizeof (cubconn::adoption::reject_body))
 	    {
-	      char rb[4];
-	      if (wire_read_exact (fd, rb, 4) == NO_ERROR)
+	      cubconn::adoption::reject_body rb;
+	      if (wire_read_exact (fd, (char *) &rb, sizeof (rb)) == NO_ERROR)
 		{
-		  memcpy (&reason, rb, 4);
+		  reason = rb.reason;
 		}
 	    }
 	}

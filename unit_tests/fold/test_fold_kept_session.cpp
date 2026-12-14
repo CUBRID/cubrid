@@ -16,13 +16,14 @@
  *
  */
 
-// What a JDBC client finds in its session after the session yielded its broker slot and was
-// resumed (KEEP_CONNECTION=AUTO, one slot): transaction settings, client parameters and the
-// login () user (CBRD-27950); a routine inside a statement (CBRD-27579); a routine's SQL as a
-// deadlock victim (CBRD-26793). The reconnect is the JDBC driver's, so the client is
-// java/KeptSession.java; each test judges the observations of one of its scenarios.
+// What a JDBC client finds in its session after the session yielded its seat and was resumed
+// (KEEP_CONNECTION=AUTO, max_clients=10 with eight seats held by sessions of the ON broker: the client's yield takes
+// one seat inside a transaction and asks for the last one):
+// transaction settings, client parameters and the login () user (CBRD-27950); a routine inside a statement
+// (CBRD-27579); a routine's SQL as a deadlock victim (CBRD-26793). The reconnect is the JDBC driver's, so the client
+// is java/KeptSession.java; each test judges the observations of one of its scenarios.
 
-#include "fold_test_env.hpp"
+#include "fold_test_cci.hpp"
 
 using namespace fold_test;
 
@@ -62,6 +63,11 @@ namespace
 
   void expect_scenario (int broker, const std::vector<std::string> &args, const std::string &pattern)
   {
+    // an AUTO scenario's yield (KeptSession.java) gets the last seat only by a yield; its probe's second connection
+    // fits in the two seats left
+    std::unique_ptr<seat_holders> hold (broker == AUTO ? new seat_holders (R ().db, R ().broker_port + ON, 8)
+					: nullptr);
+    ASSERT_TRUE (hold == nullptr || hold->held == 8);
     const std::string line = scenario (broker, args);
     EXPECT_TRUE (std::regex_search (line, std::regex (pattern + "$"))) << line << "\nwanted: " << pattern;
   }
@@ -121,5 +127,6 @@ int
 main (int argc, char **argv)
 {
   return fold_test::run_all (argc, argv, new server_environment ("fkept", std::string (root::SESSION_PARAMETERS)
-							       + "stored_procedure=yes\n", brokers));
+							       + "stored_procedure=yes\nmax_clients=10\nreserved_dba_clients=0\n",
+							       brokers));
 }

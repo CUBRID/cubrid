@@ -137,23 +137,26 @@ namespace
   void on_step (const char *site)
   {
     model_path::scheduler &s = model_path::scheduler::instance ();
-    if (model_path::scheduler::current ().empty ())
+    // a session thread comes from the pool (#672): at the start of its next session it takes the name of that one
+    if (model_path::scheduler::current ().empty () || strcmp (site, "drv.sess.start") == 0)
       {
-	if (strcmp (site, "drv.sess.start") != 0)
-	  {
-	    return;
-	  }
 	std::string name;
 	{
 	  std::lock_guard<std::mutex> lock (g_names_mutex);
-	  if (g_session_names.empty ())
+	  if (strcmp (site, "drv.sess.start") == 0 && !g_session_names.empty ())
 	    {
-	      return;
+	      name = g_session_names.front ();
+	      g_session_names.pop_front ();
 	    }
-	  name = g_session_names.front ();
-	  g_session_names.pop_front ();
 	}
-	s.bind (name);
+	if (name.empty () && model_path::scheduler::current ().empty ())
+	  {
+	    return;
+	  }
+	if (!name.empty ())
+	  {
+	    s.bind (name);
+	  }
       }
     const std::string &who = model_path::scheduler::current ();
     if ((who[0] == 's' && session_site (site))
@@ -426,7 +429,7 @@ namespace
 	return false;
       }
 
-      // the broker of a slot (each slot its own, so a YIELD_TRY takes that slot's session): its channel, HELLO, RESYNC
+      // the broker of a slot (each slot its own): its channel, HELLO, RESYNC
       int channel (int s)
       {
 	auto it = m_channel.find (s);
@@ -979,26 +982,18 @@ namespace
 	  }
 	if (a == "Yield")
 	  {
-	    // the slot's broker needs a slot: the idle session yields, keeps its context for its driver's next
-	    // connection, and its thread ends with the connection
+	    // a handoff to the full server is refused: the idle session yields, keeps its context for its driver's
+	    // next connection, and its thread ends with the connection
 	    const int s = changed (i, "st");
 	    session &ses = m_session[s];
+	    struct sockaddr_in local;
+	    socklen_t len = sizeof (local);
+	    (void) getsockname (ses.tool, (struct sockaddr *) &local, &len);
 	    bool yielded = false;
-	    for (int tries = 0; tries < 50 && !yielded; tries++)
+	    for (int tries = 0; tries < 50
+		 && !(yielded = cubconn::adoption::bridge_adoption_yield_idle (ntohs (local.sin_port))); tries++)
 	      {
-		std::string r;
-		if (!send_frame (channel (s), cubconn::adoption::msg_op::YIELD_TRY, nullptr, 0)
-		    || !channel_reply (channel (s), cubconn::adoption::msg_op::YIELD_TRY_REPLY, r) || r.size () < 4)
-		  {
-		    break;
-		  }
-		uint32_t got;
-		memcpy (&got, r.data (), 4);
-		yielded = got != 0;
-		if (!yielded)
-		  {
-		    usleep (20 * 1000);
-		  }
+		usleep (20 * 1000);
 	      }
 	    if (!yielded)
 	      {

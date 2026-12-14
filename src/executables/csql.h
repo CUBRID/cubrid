@@ -333,6 +333,10 @@ extern "C"
 
   extern CSQL_BODY_TLS int csql_Line_lwm;
   extern CSQL_BODY_TLS int csql_Row_count;
+#if defined (SERVER_MODE)
+  /* a session's thread takes its next connection: the thin csql state of the last one goes */
+  extern void csql_body_reset_thread (void);
+#endif
   extern CSQL_BODY_TLS int csql_Num_failures;
 
   extern int (*csql_text_utf8_to_console) (const char *, const int, char **, int *);

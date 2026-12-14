@@ -145,9 +145,12 @@ extern int css_get_num_free_conn (void);
 
 extern int css_increment_num_conn (BOOT_CLIENT_TYPE client_type);
 extern void css_decrement_num_conn (BOOT_CLIENT_TYPE client_type);
-extern int css_increment_num_conn_fold (BOOT_CLIENT_TYPE client_type, CSS_FOLD_SEAT * seat);
+extern int css_increment_num_conn_fold (BOOT_CLIENT_TYPE client_type, bool normal_only, CSS_FOLD_SEAT * seat);
 extern void css_decrement_num_conn_fold (BOOT_CLIENT_TYPE client_type, CSS_FOLD_SEAT seat);
 extern int css_settle_fold_seat (CSS_FOLD_SEAT * seat, bool is_dba);
+extern bool css_fold_seat_wait_begin (void);
+extern void css_fold_seat_wait_end (void);
+extern bool css_take_moved_fold_seat (CSS_FOLD_SEAT * seat);
 
 extern void css_free_conn (CSS_CONN_ENTRY * conn);
 extern void css_print_conn_entry_info (CSS_CONN_ENTRY * p);

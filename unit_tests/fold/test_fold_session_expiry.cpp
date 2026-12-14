@@ -20,9 +20,10 @@
 // variable it had set. A server waits 60 seconds at least for the session timeout and for the
 // period of its control daemon; the server of this binary is given 3 seconds and 1 second by its
 // environment, which a unit test build reads (session.c). The client is the JDBC driver
-// (java/KeepConnection.java, "expire").
+// (java/KeepConnection.java, "expire"). Its second connection takes the one seat left (max_clients=10, nine held by
+// sessions inside a transaction) only by a yield.
 
-#include "fold_test_env.hpp"
+#include "fold_test_cci.hpp"
 
 using namespace fold_test;
 
@@ -37,6 +38,8 @@ namespace
 TEST (FoldSessionExpiry, JdbcKeptSessionExpires)
 {
   const root &r = server_environment::instance ();
+  seat_holders hold (r.db, r.broker_port, 9);
+  ASSERT_EQ (hold.held, 9);
   const std::string output = r.java_output ("KeepConnection", {std::to_string (r.broker_port), r.db, "expire", "8"});
   EXPECT_NE (output.find ("after the timeout A read"), std::string::npos) << output;
   EXPECT_NE (output.find ("KEEP: SUCCESS expire"), std::string::npos) << output;
@@ -53,5 +56,6 @@ main (int argc, char **argv)
 	{"CUBRID_UNIT_TEST_SESSION_CONTROL_PERIOD", "1"}
       };
     }
-  return fold_test::run_all (argc, argv, new server_environment ("fexpire", root::SESSION_PARAMETERS, brokers));
+  return fold_test::run_all (argc, argv, new server_environment ("fexpire", std::string (root::SESSION_PARAMETERS)
+							       + "max_clients=10\nreserved_dba_clients=0\n", brokers));
 }

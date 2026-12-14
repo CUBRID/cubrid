@@ -86,6 +86,10 @@ namespace brd
   namespace adopt = cubconn::adoption;
 
   static const int DB_INFO_PEEK_TIMEOUT_SEC = 60;	/* inherited header-read budget */
+  static const int SEAT_WAIT_TIMEOUT_SEC = 60;	/* how long a connection waits for a seat of its server */
+  /* the sessions of one broker a server runs at most: its max_clients (at most 4000), its DBA reserve and its
+   * admin seats; a RESYNC reply carries one entry per session */
+  static const std::size_t SERVER_SESSIONS_MAX = 8192;
   static const int CHANNEL_REPLY_TIMEOUT_SEC = 5;
 
   /* cold-path diagnostics: set BRD_DEBUG_LOG=<path> in the broker's
@@ -155,6 +159,55 @@ namespace brd
 		continue;
 	      }
 	    return -1;
+	  }
+	p += n;
+	len -= (std::size_t) n;
+      }
+    return 0;
+  }
+
+  /* recv_all, keeping a descriptor that rides on any segment (SESSION_RETURN): the first in *received_fd, any
+   * other closed */
+  static int
+  recv_all_fd (int fd, void *buf, std::size_t len, int *received_fd)
+  {
+    char *p = static_cast<char *> (buf);
+    while (len > 0)
+      {
+	struct iovec iov;
+	iov.iov_base = p;
+	iov.iov_len = len;
+	char control[CMSG_SPACE (sizeof (int))];
+	struct msghdr msg;
+	std::memset (&msg, 0, sizeof (msg));
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control;
+	msg.msg_controllen = sizeof (control);
+	ssize_t n = recvmsg (fd, &msg, MSG_CMSG_CLOEXEC);
+	if (n <= 0)
+	  {
+	    if (n < 0 && errno == EINTR)
+	      {
+		continue;
+	      }
+	    return -1;
+	  }
+	for (struct cmsghdr *cmsg = CMSG_FIRSTHDR (&msg); cmsg != NULL; cmsg = CMSG_NXTHDR (&msg, cmsg))
+	  {
+	    if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS && cmsg->cmsg_len >= CMSG_LEN (sizeof (int)))
+	      {
+		int new_fd;
+		std::memcpy (&new_fd, CMSG_DATA (cmsg), sizeof (int));
+		if (*received_fd < 0)
+		  {
+		    *received_fd = new_fd;
+		  }
+		else
+		  {
+		    close (new_fd);
+		  }
+	      }
 	  }
 	p += n;
 	len -= (std::size_t) n;
@@ -265,6 +318,26 @@ namespace brd
     return IS_SSL_CLIENT (driver_info) && (driver_info[SRV_CON_MSG_IDX_FUNCTION_FLAG] & BROKER_SSL_DBNAME_BEFORE_TLS);
   }
 
+  /* a job between its dequeue and its handoff: its db_info packet, and the wait for a seat when its server
+   * refused it for want of one */
+  struct pending_job
+  {
+    T_MAX_HEAP_NODE job;
+    char db_info[adopt::DRIVER_DB_INFO_SIZE];
+    bool waiting = false;	/* refused once: deadline and seen hold */
+    time_t deadline = 0;
+    std::uint32_t seen = 0;	/* the seat generation it waits to see pass */
+    bool last = false;		/* its deadline passed: the next refusal is for good */
+    bool normal_seat_only = false;	/* an earlier login found a user outside the DBA group */
+  };
+
+  /* the connections of one database that wait for a seat of its server, oldest first */
+  struct seat_wait_list
+  {
+    std::deque<pending_job *> jobs;
+    std::uint32_t generation = 0;	/* the last seat generation the server sent */
+  };
+
   struct channel;
 
   struct token_info
@@ -281,7 +354,6 @@ namespace brd
   struct manager
   {
     std::string broker_name;
-    int max_slots = 0;
     T_SHM_APPL_SERVER *shm = NULL;	/* the broker's conf, as broker_changer changes it */
     int shm_key = 0;
     std::string ssl_db;		/* DIRECT_HANDOFF_SSL_DB: where an SSL client that does not name its database goes */
@@ -314,22 +386,22 @@ namespace brd
     std::unordered_map<parked_client *, bool> parked;	/* peek thread only: deadline sweep */
     std::atomic<bool> stopping { false };
 
-    /* completed db_info packets, keyed by job id, consumed by dispatch */
+    /* jobs in the queue, keyed by job id, consumed by dispatch */
     std::mutex db_info_mutex;
-    std::unordered_map<int, std::unique_ptr<char[]>> db_info_by_job;
+    std::unordered_map<int, std::unique_ptr<pending_job>> db_info_by_job;
 
-    /* handoff slots (#117 D3), always the size of the token table: the owning
-     * channel's reader thread applies every transition in wire order —
-     * HANDOFF_ACK and RESYNC_REPLY entries admit (+1), SESSION_END releases
-     * (-1), the channel's death drops its admissions */
+    /* per database, the connections its full server refused (waits_mutex) */
+    std::mutex waits_mutex;
+    std::unordered_map<std::string, seat_wait_list> waits;
+
+    /* the sessions of this broker, always the size of the token table: the owning channel's reader thread
+     * applies every transition in wire order — HANDOFF_ACK and RESYNC_REPLY entries admit (+1), SESSION_END
+     * releases (-1), the channel's death drops its admissions */
     std::atomic<int> slots_used { 0 };
-    /* the slots count the sessions of every database: after this broker started, or a channel died, a server
-     * may run sessions the table does not have, so every listening server is asked again (RESYNC) before the
-     * next slot is given */
+    /* after this broker started, or a channel died, a server may run sessions the token table does not have, so
+     * every listening server is asked again (RESYNC) before the next handoff draws a token */
     std::atomic<bool> resync_pending { true };
     std::mutex slots_mutex;
-    std::condition_variable slots_cv;
-    std::uint64_t idle_hint_generation = 0;	/* slots_mutex: IDLE_HINTs received */
 
     /* channels + tokens.  Token values restart with every server process and
      * differ per database, so the table is a multimap disambiguated by the
@@ -362,7 +434,7 @@ namespace brd
     std::condition_variable reply_cv;
     bool reply_ready = false;
     adopt::msg_header reply_header;
-    /* sized at dial: a RESYNC reply carries up to max_slots token entries */
+    /* sized at dial: a RESYNC reply carries up to SERVER_SESSIONS_MAX token entries */
     std::vector<char> reply_body;
 
     std::atomic<bool> dead { false };
@@ -427,10 +499,6 @@ namespace brd
   {
     std::lock_guard<std::mutex> guard (m.slots_mutex);
     m.shm->brd_slots_used = m.slots_used.fetch_add (delta) + delta;
-    if (delta < 0)
-      {
-	m.slots_cv.notify_all ();
-      }
   }
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
@@ -550,6 +618,196 @@ namespace brd
   }
 
   /* ------------------------------------------------------------------ */
+  /* the job queue and the seat waits                                   */
+  /* ------------------------------------------------------------------ */
+
+  /* into the job queue for the dispatch thread, with the same discipline as receiver_thr_f: spin on a transiently
+   * full heap (the receiver's pre-check already rejected a full queue) */
+  static void
+  job_enqueue (manager &m, std::unique_ptr<pending_job> pj)
+  {
+    T_MAX_HEAP_NODE job = pj->job;
+    {
+      std::lock_guard<std::mutex> guard (m.db_info_mutex);
+      m.db_info_by_job[job.id] = std::move (pj);
+    }
+    for (;;)
+      {
+	pthread_mutex_lock (m.job_queue_mutex);
+	if (max_heap_insert (m.job_queue, m.job_queue_size, &job) < 0)
+	  {
+	    pthread_mutex_unlock (m.job_queue_mutex);
+	    if (m.stopping.load ())
+	      {
+		break;
+	      }
+	    std::this_thread::sleep_for (std::chrono::milliseconds (100));
+	  }
+	else
+	  {
+	    pthread_cond_signal (m.job_queue_cond);
+	    pthread_mutex_unlock (m.job_queue_mutex);
+	    break;
+	  }
+      }
+  }
+
+  /* seat generations grow by one per seat given back and wrap: a is past b */
+  static bool
+  seat_generation_after (std::uint32_t a, std::uint32_t b)
+  {
+    return (std::int32_t) (a - b) > 0;
+  }
+
+  /* the server of db refused pj for want of a seat (pj->seen is the generation the refusal saw), or pj is a new
+   * connection behind the ones already waiting: it waits for a later generation, or tries again now when one
+   * came already.  The caller keeps nothing of pj. */
+  static void
+  seat_wait (manager &m, const char *db_name, std::unique_ptr<pending_job> pj)
+  {
+    {
+      std::lock_guard<std::mutex> guard (m.waits_mutex);
+      seat_wait_list &list = m.waits[db_name];
+      if (!pj->waiting)
+	{
+	  pj->waiting = true;
+	  pj->deadline = time (NULL) + SEAT_WAIT_TIMEOUT_SEC;
+	}
+      if (!seat_generation_after (list.generation, pj->seen))
+	{
+	  if (seat_generation_after (pj->seen, list.generation))
+	    {
+	      list.generation = pj->seen;
+	    }
+	  UNIT_TEST_STEP ("seat.parked");
+	  list.jobs.push_back (pj.release ());
+	  return;
+	}
+    }
+    UNIT_TEST_STEP ("seat.passed");
+    job_enqueue (m, std::move (pj));
+  }
+
+  /* a SEAT_HINT of db's server (generation), or its channel died (reset: the generations of its next process
+   * start over, and the connections dial it again): the connections that wait for it try again */
+  static void
+  seat_wake (manager &m, const std::string &db_name, std::uint32_t generation, bool reset)
+  {
+    std::vector<pending_job *> woken;
+    {
+      std::lock_guard<std::mutex> guard (m.waits_mutex);
+      /* kept also with no connection waiting: a refusal or a returned connection that arrives after this hint parks
+       * on a generation it then sees passed */
+      seat_wait_list &list = m.waits[db_name];
+      if (reset)
+	{
+	  list.generation = 0;
+	}
+      else if (seat_generation_after (generation, list.generation))
+	{
+	  list.generation = generation;
+	}
+      for (auto job = list.jobs.begin (); job != list.jobs.end ();)
+	{
+	  if (reset || seat_generation_after (list.generation, (*job)->seen))
+	    {
+	      woken.push_back (*job);
+	      job = list.jobs.erase (job);
+	    }
+	  else
+	    {
+	      ++job;
+	    }
+	}
+    }
+    UNIT_TEST_STEP ("seat.woken");
+    for (pending_job *pj : woken)
+      {
+	job_enqueue (m, std::unique_ptr<pending_job> (pj));
+      }
+  }
+
+  /* SESSION_RETURN: the login of a session found a user outside the DBA group and no normal seat; its connection,
+   * whose driver still waits for the connect reply, waits here for a normal seat of the channel's server */
+  static void
+  seat_return (manager &m, const channel &ch, const adopt::session_return_body &back, int fd)
+  {
+    static std::atomic<int> returned_ids { 0 };
+    std::unique_ptr<pending_job> pj (new pending_job ());
+
+    std::memset (&pj->job, 0, sizeof (pj->job));
+    /* below the receiver's ids (1..JOB_COUNT_MAX): the key of the job in db_info_by_job */
+    pj->job.id = -1 - (returned_ids.fetch_add (1) & INT_MAX);
+    pj->job.clt_sock_fd = fd;
+    pj->job.recv_time = time (NULL);
+    std::memcpy (pj->job.ip_addr, &back.client_ip, 4);
+    pj->job.port = back.client_port;
+    std::memcpy (pj->job.driver_info, back.driver_header, adopt::DRIVER_HEADER_SIZE);
+    std::memcpy (pj->db_info, back.db_info, adopt::DRIVER_DB_INFO_SIZE);
+    pj->normal_seat_only = true;
+    pj->seen = back.seat_generation;
+    if (back.wait_deadline != 0)
+      {
+	pj->waiting = true;
+	pj->deadline = (time_t) back.wait_deadline;
+      }
+    UNIT_TEST_STEP ("seat.returned");
+    seat_wait (m, ch.db_name.c_str (), std::move (pj));
+  }
+
+  /* a connection that waited got its seat: the next one of its database tries too.  One that joined the list behind
+   * it without a try is unknown to the server: only its own refusal makes an idle session yield for it. */
+  static void
+  seat_pass_on (manager &m, const char *db_name)
+  {
+    pending_job *next = NULL;
+    {
+      std::lock_guard<std::mutex> guard (m.waits_mutex);
+      auto it = m.waits.find (db_name);
+      if (it != m.waits.end () && !it->second.jobs.empty ())
+	{
+	  next = it->second.jobs.front ();
+	  it->second.jobs.pop_front ();
+	}
+    }
+    if (next != NULL)
+      {
+	UNIT_TEST_STEP ("seat.passed_on");
+	job_enqueue (m, std::unique_ptr<pending_job> (next));
+      }
+  }
+
+  /* the peek thread, about once a second: a connection whose deadline passed tries once more, its last try */
+  static void
+  seat_wait_sweep (manager &m, time_t now)
+  {
+    std::vector<pending_job *> due;
+    {
+      std::lock_guard<std::mutex> guard (m.waits_mutex);
+      for (auto &pair : m.waits)
+	{
+	  for (auto job = pair.second.jobs.begin (); job != pair.second.jobs.end ();)
+	    {
+	      if ((*job)->deadline <= now || UNIT_TEST_CHOICE ("brd.seat.expired", *job, false))
+		{
+		  (*job)->last = true;
+		  due.push_back (*job);
+		  job = pair.second.jobs.erase (job);
+		}
+	      else
+		{
+		  ++job;
+		}
+	    }
+	}
+    }
+    for (pending_job *pj : due)
+      {
+	job_enqueue (m, std::unique_ptr<pending_job> (pj));
+      }
+  }
+
+  /* ------------------------------------------------------------------ */
   /* channel manager                                                    */
   /* ------------------------------------------------------------------ */
 
@@ -560,17 +818,41 @@ namespace brd
     for (;;)
       {
 	adopt::msg_header header;
-	if (recv_all (ch->fd, &header, sizeof (header)) != 0)
+	int returned_fd = -1;
+	if (recv_all_fd (ch->fd, &header, sizeof (header), &returned_fd) != 0)
 	  {
+	    if (returned_fd >= 0)
+	      {
+		close (returned_fd);
+	      }
 	    break;
 	  }
-	if (header.magic != adopt::PROTO_MAGIC || header.length > body.size ())
+	if (header.magic != adopt::PROTO_MAGIC || header.length > body.size ()
+	    || (header.length > 0 && recv_all_fd (ch->fd, body.data (), header.length, &returned_fd) != 0))
 	  {
+	    if (returned_fd >= 0)
+	      {
+		close (returned_fd);
+	      }
 	    break;
 	  }
-	if (header.length > 0 && recv_all (ch->fd, body.data (), header.length) != 0)
+	if ((adopt::msg_op) header.op == adopt::msg_op::SESSION_RETURN)
 	  {
-	    break;
+	    if (returned_fd >= 0 && header.length == sizeof (adopt::session_return_body))
+	      {
+		adopt::session_return_body back;
+		std::memcpy (&back, body.data (), sizeof (back));
+		seat_return (*m, *ch, back, returned_fd);
+	      }
+	    else if (returned_fd >= 0)
+	      {
+		close (returned_fd);
+	      }
+	    continue;
+	  }
+	if (returned_fd >= 0)
+	  {
+	    close (returned_fd);	/* no other message carries one */
 	  }
 	/* a message of the handoff protocol arrived; it is applied below */
 	if ((adopt::msg_op) header.op == adopt::msg_op::HELLO_ACK || (adopt::msg_op) header.op == adopt::msg_op::HANDOFF_ACK
@@ -581,14 +863,14 @@ namespace brd
 	    UNIT_TEST_STEP ("brd.reader.recv");
 	  }
 
-	if ((adopt::msg_op) header.op == adopt::msg_op::IDLE_HINT)
+	if ((adopt::msg_op) header.op == adopt::msg_op::SEAT_HINT)
 	  {
-	    /* a session went idle after a YIELD_TRY found none: the dispatcher tries again */
-	    {
-	      std::lock_guard<std::mutex> guard (m->slots_mutex);
-	      m->idle_hint_generation++;
-	    }
-	    m->slots_cv.notify_all ();
+	    if (header.length == sizeof (adopt::seat_hint_body))
+	      {
+		adopt::seat_hint_body hint;
+		std::memcpy (&hint, body.data (), sizeof (hint));
+		seat_wake (*m, ch->db_name, hint.seat_generation, false);
+	      }
 	    continue;
 	  }
 	if ((adopt::msg_op) header.op == adopt::msg_op::ADMISSION)
@@ -677,6 +959,10 @@ namespace brd
     UNIT_TEST_STEP ("brd.reader.erased");
     tokens_drop_for_channel (*m, *ch);
     UNIT_TEST_STEP ("brd.reader.dropped");
+    if (published)
+      {
+	seat_wake (*m, ch->db_name, 0, true);
+      }
     if (published)
       {
 	/* a dial that got no answer leaves the flag alone: its server is asked again by its own next client,
@@ -817,7 +1103,7 @@ namespace brd
 	}
     }
 
-    UNIT_TEST_STEP (op == adopt::msg_op::YIELD_TRY ? "brd.req.try_sent" : "brd.req.sent");
+    UNIT_TEST_STEP ("brd.req.sent");
 
     /* a driver's connection waits for the server as long as the legacy CAS waited for SERVER_CONNECTED: below
      * zero is no limit, zero takes only a reply that is already here */
@@ -942,7 +1228,7 @@ namespace brd
       {
 	ch = std::make_shared<channel> ();
 	ch->reply_body.resize (std::max (sizeof (adopt::resync_reply_body)
-					 + (std::size_t) m.max_slots * sizeof (adopt::resync_token_body) + 64,
+					 + SERVER_SESSIONS_MAX * sizeof (adopt::resync_token_body) + 64,
 					 sizeof (adopt::session_status_reply_body)
 					 + adopt::SESSION_STATUS_PAGE * sizeof (adopt::session_stat_row)));
 	ch->db_name = db_name;
@@ -1033,36 +1319,12 @@ namespace brd
 	return;
       }
 
-    {
-      std::lock_guard<std::mutex> guard (m.db_info_mutex);
-      std::unique_ptr<char[]> stash (new char[adopt::DRIVER_DB_INFO_SIZE]);
-      std::memcpy (stash.get (), pc->db_info, adopt::DRIVER_DB_INFO_SIZE);
-      m.db_info_by_job[pc->job.id] = std::move (stash);
-    }
-
-    /* same enqueue discipline as receiver_thr_f: spin on a transiently full
-     * heap (the receiver's pre-check already rejected a full queue) */
-    pc->job.clt_sock_fd = pc->fd;
-    for (;;)
-      {
-	pthread_mutex_lock (m.job_queue_mutex);
-	if (max_heap_insert (m.job_queue, m.job_queue_size, &pc->job) < 0)
-	  {
-	    pthread_mutex_unlock (m.job_queue_mutex);
-	    if (m.stopping.load ())
-	      {
-		break;
-	      }
-	    std::this_thread::sleep_for (std::chrono::milliseconds (100));
-	  }
-	else
-	  {
-	    pthread_cond_signal (m.job_queue_cond);
-	    pthread_mutex_unlock (m.job_queue_mutex);
-	    break;
-	  }
-      }
+    std::unique_ptr<pending_job> pj (new pending_job ());
+    pj->job = pc->job;
+    pj->job.clt_sock_fd = pc->fd;
+    std::memcpy (pj->db_info, pc->db_info, adopt::DRIVER_DB_INFO_SIZE);
     delete pc;
+    job_enqueue (m, std::move (pj));
   }
 
   static void
@@ -1153,6 +1415,7 @@ namespace brd
 	/* deadline sweep: a driver that never completes db_info is dropped,
 	 * inheriting the old 60s header-read budget */
 	time_t now = time (NULL);
+	seat_wait_sweep (*m, now);
 	for (auto it = m->parked.begin (); it != m->parked.end ();)
 	  {
 	    parked_client *pc = it->first;
@@ -1556,14 +1819,13 @@ namespace brd
 using namespace brd;
 
 int
-brd_init (const char *broker_name, int max_slots, T_SHM_APPL_SERVER *shm_appl, int shm_key, const char *ssl_db,
+brd_init (const char *broker_name, T_SHM_APPL_SERVER *shm_appl, int shm_key, const char *ssl_db,
 	  T_MAX_HEAP_NODE *job_queue, int job_queue_size,
 	  pthread_mutex_t *job_queue_mutex, pthread_cond_t *job_queue_cond)
 {
   assert (brd_Manager == NULL);
   manager *m = new manager ();
   m->broker_name = broker_name;
-  m->max_slots = max_slots;
   m->shm = shm_appl;
   shm_appl->brd_num_accepted = shm_appl->brd_num_handoffs = shm_appl->brd_num_rejected = 0;
   shm_appl->brd_slots_used = 0;
@@ -1627,11 +1889,7 @@ brd_final (void)
     {
       return;
     }
-  {
-    std::lock_guard<std::mutex> guard (m->slots_mutex);
-    m->stopping.store (true);
-  }
-  m->slots_cv.notify_all ();	/* a dispatch waiting for a slot gives up */
+  m->stopping.store (true);
   std::uint64_t one = 1;
   (void) write (m->wakeup_fd, &one, sizeof (one));
   if (m->peek_thread.joinable ())
@@ -1728,97 +1986,6 @@ brd_park_client (SOCKET clt_sock_fd, const T_MAX_HEAP_NODE *job)
   (void) write (m->wakeup_fd, &one, sizeof (one));
 }
 
-/* The admission wait.  With KEEP_CONNECTION=AUTO a dispatcher out of slots asks the servers that hold them
- * for one idle session (YIELD_TRY, one server after another until one yields); when none is idle it asks
- * each for a hint (IDLE_WATCH) and tries again when one arrives.  After a yield it only waits: the yielded
- * session's SESSION_END frees the slot.  A slot's owner may be another database than the job's. */
-static bool
-brd_wait_for_slot (manager &m)
-{
-  const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (DB_INFO_PEEK_TIMEOUT_SEC);
-  const auto ready = [&m] { return m.slots_used.load () < m.max_slots || m.stopping.load (); };
-
-  for (;;)
-    {
-      std::uint64_t seen_hint;
-      {
-	std::lock_guard<std::mutex> guard (m.slots_mutex);
-	if (ready ())
-	  {
-	    return !m.stopping.load ();
-	  }
-	/* every slot is taken: the driver waits for one up to the deadline */
-	if (UNIT_TEST_CHOICE ("brd.slot_wait_expired", &m, false))
-	  {
-	    return false;
-	  }
-	seen_hint = m.idle_hint_generation;
-      }
-      UNIT_TEST_STEP ("brd.slot.full");
-
-      std::vector<std::shared_ptr<channel>> owners;
-      bool claimed = false;
-      if (m.shm->keep_connection == KEEP_CON_AUTO)
-	{
-	  {
-	    std::lock_guard<std::mutex> guard (m.channels_mutex);
-	    for (const auto &pair : m.channels)
-	      {
-		owners.push_back (pair.second);
-	      }
-	  }
-	  for (const auto &ch : owners)
-	    {
-	      adopt::msg_header reply_header;
-	      adopt::token_body reply = { 0 };
-	      if (channel_request (*ch, adopt::msg_op::YIELD_TRY, NULL, 0, NULL, 0, -1, &reply_header, &reply,
-				   sizeof (reply)) == 0
-		  && (adopt::msg_op) reply_header.op == adopt::msg_op::YIELD_TRY_REPLY
-		  && reply_header.length == sizeof (reply) && reply.token != 0)
-		{
-		  UNIT_TEST_STEP ("brd.slot.tried");
-		  claimed = true;
-		  break;
-		}
-	      UNIT_TEST_STEP ("brd.slot.tried");
-	    }
-	}
-      const bool watching = !claimed && !owners.empty ();
-      if (watching)
-	{
-	  adopt::token_body on = { 1 };
-	  for (const auto &ch : owners)
-	    {
-	      (void) channel_send (*ch, adopt::msg_op::IDLE_WATCH, &on, sizeof (on));
-	    }
-	  UNIT_TEST_STEP ("brd.slot.watching");
-	}
-
-      bool awakened;
-      {
-	std::unique_lock<std::mutex> guard (m.slots_mutex);
-	/* the admission deadline */
-	awakened = !UNIT_TEST_CHOICE ("brd.slot.deadline", &m, false) && m.slots_cv.wait_until (guard, deadline, [&]
-	{
-	  return ready () || (watching && m.idle_hint_generation != seen_hint);
-	});
-      }
-      if (watching)
-	{
-	  adopt::token_body off = { 0 };
-	  for (const auto &ch : owners)
-	    {
-	      (void) channel_send (*ch, adopt::msg_op::IDLE_WATCH, &off, sizeof (off));
-	    }
-	}
-      UNIT_TEST_STEP ("brd.slot.woke");
-      if (!awakened)
-	{
-	  return false;
-	}
-    }
-}
-
 void
 brd_dispatch_job (T_MAX_HEAP_NODE *job)
 {
@@ -1828,32 +1995,33 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
       return;
     }
 
-  std::unique_ptr<char[]> db_info;
+  std::unique_ptr<pending_job> pj;
   {
     std::lock_guard<std::mutex> guard (m->db_info_mutex);
     auto it = m->db_info_by_job.find (job->id);
     if (it != m->db_info_by_job.end ())
       {
-	db_info = std::move (it->second);
+	pj = std::move (it->second);
 	m->db_info_by_job.erase (it);
       }
   }
-  if (db_info == NULL)
+  if (pj == NULL)
     {
       reject_client (*m, job->clt_sock_fd, CAS_ER_FREE_SERVER, job->driver_info);
       close (job->clt_sock_fd);
       return;
     }
+  pj->job = *job;	/* the dequeued node: what a wait for a seat puts back into the queue */
 
   char db_name[33];
-  std::size_t len = strnlen (db_info.get (), 32);
-  std::memcpy (db_name, db_info.get (), len);
+  std::size_t len = strnlen (pj->db_info, 32);
+  std::memcpy (db_name, pj->db_info, len);
   db_name[len] = '\0';
 
   UNIT_TEST_STEP ("brd.disp.start");
 
   /* the channels first: a RESYNC may admit survivors of a broker restart or of a dead channel, of this
-   * database or of another, and the admission below must count them */
+   * database or of another, and the token drawn below must be none of theirs */
   const bool rescan = m->resync_pending.exchange (false);
   UNIT_TEST_STEP ("tok.disp.flagged");
   if (rescan)
@@ -1865,8 +2033,8 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
     {
       /* the server reads the health check inside TLS and checks only the name it was routed by (HANDOFF) */
       const std::string route = ssl_health_check_db (*m);
-      std::memset (db_info.get (), 0, SRV_CON_DBNAME_SIZE);
-      std::strncpy (db_info.get (), route.c_str (), SRV_CON_DBNAME_SIZE);
+      std::memset (pj->db_info, 0, SRV_CON_DBNAME_SIZE);
+      std::strncpy (pj->db_info, route.c_str (), SRV_CON_DBNAME_SIZE);
       std::snprintf (db_name, sizeof (db_name), "%s", route.c_str ());
     }
   std::shared_ptr<channel> ch = channel_get_or_dial (*m, db_name);
@@ -1879,12 +2047,36 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
     }
   UNIT_TEST_STEP ("brd.disp.channel");
 
-  /* admission wait: the driver keeps waiting in the queue's stead, same as
-   * the idle-CAS wait it replaces (#117 D3), for the inherited budget */
-  brd_debug ("dispatch db=%s gen=%llu slots=%d/%d", db_name, (unsigned long long) ch->generation,
-	     m->slots_used.load (), m->max_slots);
-  if (!brd_wait_for_slot (*m))
+  /* a new connection waits behind those of its database already waiting for a seat; another database's go on.  Ones
+   * that went back after their login wait for a normal seat only: a new one, which may be a DBA's for the reserve,
+   * tries past them, and a non-DBA one goes back behind them after its own login */
+  if (!pj->waiting)
     {
+      bool behind = false;
+      {
+	std::lock_guard<std::mutex> guard (m->waits_mutex);
+	auto it = m->waits.find (db_name);
+	const auto refused = [] (const pending_job *w)
+	{
+	  return !w->normal_seat_only;
+	};
+	if (it != m->waits.end () && std::any_of (it->second.jobs.begin (), it->second.jobs.end (), refused))
+	  {
+	    pj->seen = it->second.generation;
+	    behind = true;
+	  }
+      }
+      if (behind)
+	{
+	  seat_wait (*m, db_name, std::move (pj));
+	  return;
+	}
+    }
+  brd_debug ("dispatch db=%s gen=%llu sessions=%d", db_name, (unsigned long long) ch->generation,
+	     m->slots_used.load ());
+  if (UNIT_TEST_CHOICE ("brd.seat.gave_up", m, false))
+    {
+      /* a unit test: the connection's wait for a seat ended at its deadline, the driver gets the retryable error */
       reject_client (*m, job->clt_sock_fd, CAS_ER_FREE_SERVER, job->driver_info);
       close (job->clt_sock_fd);
       return;
@@ -1910,8 +2102,10 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
   body.keep_con_auto = m->shm->keep_connection == KEEP_CON_AUTO ? 1 : 0;
   body.access_mode = (std::uint8_t) m->shm->access_mode;
   body.replica_only = m->shm->replica_only_flag ? 1 : 0;
+  body.normal_seat_only = pj->normal_seat_only ? 1 : 0;
+  body.wait_deadline = pj->waiting ? (std::int64_t) pj->deadline : 0;
   std::memcpy (body.driver_header, job->driver_info, adopt::DRIVER_HEADER_SIZE);
-  std::memcpy (body.db_info, db_info.get (), adopt::DRIVER_DB_INFO_SIZE);
+  std::memcpy (body.db_info, pj->db_info, adopt::DRIVER_DB_INFO_SIZE);
 
   adopt::msg_header reply_header;
   char reply_body[64];
@@ -1932,7 +2126,7 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
 				       &fd_transferred);
       /* a session of another broker, or of a DIRECT_CONNECT, has the token on that server: it closed its copy of
        * the connection, and the handoff goes again with another token */
-      adopt::reject_body reject = { 0 };
+      adopt::reject_body reject = { 0, 0 };
       if (handoff_result != 0 || (adopt::msg_op) reply_header.op != adopt::msg_op::HANDOFF_REJECT
 	  || reply_header.length != sizeof (reject))
 	{
@@ -1972,12 +2166,29 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
 	}
       m->shm->brd_num_handoffs++;	/* the dispatch thread only */
       close (job->clt_sock_fd);	/* the server owns the connection now */
+      if (pj->waiting)
+	{
+	  seat_pass_on (*m, db_name);
+	}
       return;
     }
 
-  /* HANDOFF_REJECT: shutting down, the server's client capacity (#117 D3
-   * backstop), or a malformed handoff — a negative ACK proves no session
-   * was started, so the driver gets the retryable error */
+  /* HANDOFF_REJECT for want of a seat: the connection waits in its database's list until a seat is given back,
+   * or its deadline after its last try */
+  adopt::reject_body reject = { 0, 0 };
+  if ((adopt::msg_op) reply_header.op == adopt::msg_op::HANDOFF_REJECT && reply_header.length == sizeof (reject))
+    {
+      std::memcpy (&reject, reply_body, sizeof (reject));
+    }
+  if (reject.reason == (std::int32_t) adopt::reject_reason::CLIENTS_EXCEEDED && !pj->last)
+    {
+      pj->seen = reject.seat_generation;
+      seat_wait (*m, db_name, std::move (pj));
+      return;
+    }
+
+  /* shutting down, a malformed handoff, or no seat by the deadline — a negative ACK proves no session was
+   * started, so the driver gets the retryable error */
   reject_client (*m, job->clt_sock_fd, CAS_ER_FREE_SERVER, job->driver_info);
   close (job->clt_sock_fd);
 }
@@ -2275,10 +2486,10 @@ bridge_brd_queue_job (int job_id, const char *db_info)
     {
       return false;
     }
-  std::unique_ptr<char[]> info (new char[adopt::DRIVER_DB_INFO_SIZE]);
-  std::memcpy (info.get (), db_info, adopt::DRIVER_DB_INFO_SIZE);
+  std::unique_ptr<pending_job> pj (new pending_job ());
+  std::memcpy (pj->db_info, db_info, adopt::DRIVER_DB_INFO_SIZE);
   std::lock_guard<std::mutex> guard (m->db_info_mutex);
-  m->db_info_by_job[job_id] = std::move (info);
+  m->db_info_by_job[job_id] = std::move (pj);
   return true;
 }
 
@@ -2307,7 +2518,7 @@ bridge_brd_restart (void)
       brd::channel_kill (*ch);
     }
   brd::bridge_restarting = true;
-  const int rc = brd_init (old->broker_name.c_str (), old->max_slots, old->shm, old->shm_key, old->ssl_db.c_str (),
+  const int rc = brd_init (old->broker_name.c_str (), old->shm, old->shm_key, old->ssl_db.c_str (),
 			   old->job_queue, old->job_queue_size, old->job_queue_mutex, old->job_queue_cond);
   brd::bridge_restarting = false;
   return rc == 0;

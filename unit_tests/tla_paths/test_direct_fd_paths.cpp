@@ -151,7 +151,8 @@ namespace
   void on_step (const char *site)
   {
     model_path::scheduler &s = model_path::scheduler::instance ();
-    if (model_path::scheduler::current ().empty ())
+    // a session thread comes from the pool (#672): at the start of its next session it takes the name of that one
+    if (model_path::scheduler::current ().empty () || strcmp (site, "drv.sess.start") == 0)
       {
 	std::string name;
 	{
@@ -169,11 +170,14 @@ namespace
 	      name = "acc";
 	    }
 	}
-	if (name.empty ())
+	if (name.empty () && model_path::scheduler::current ().empty ())
 	  {
 	    return;
 	  }
-	s.bind (name);
+	if (!name.empty ())
+	  {
+	    s.bind (name);
+	  }
       }
     if (parks (model_path::scheduler::current (), site))
       {

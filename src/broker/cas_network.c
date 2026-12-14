@@ -560,6 +560,13 @@ net_write_from_file (SOCKET sock_fd, int file_size, char *filename)
 }
 
 void
+net_session_reset (void)
+{
+  net_error_flag = 0;
+  net_timeout = NET_DEFAULT_TIMEOUT;
+}
+
+void
 net_timeout_set (int timeout_sec)
 {
   net_timeout = timeout_sec;

@@ -5163,6 +5163,10 @@ util_sv_killtran_forget (void)
     {
       free_and_init (util_Sv_killtran.value);
     }
+  /* the thread's next session starts from nothing of this one */
+  memset (util_Sv_killtran.tran_index_list, 0, sizeof (util_Sv_killtran.tran_index_list));
+  util_Sv_killtran.list_size = 0;
+  util_Sv_killtran.kill_by = KILLTRAN_BY_NONE;
 }
 
 static int
@@ -6178,6 +6182,12 @@ static thread_local FLASHBACK_SUMMARY_INFO_MAP util_Sv_flashback_summary;
 static void
 util_sv_flashback_forget (void)
 {
+  /* the thread's next session starts from nothing of this one */
+  util_Sv_flashback_summary.clear ();
+  util_Sv_flashback.selected = NULL;
+  util_Sv_flashback.is_detail = false;
+  util_Sv_flashback.is_oldest = false;
+  util_Sv_flashback.pager_rows = -1;
   if (util_Sv_flashback.tables == NULL)
     {
       return;
@@ -6185,9 +6195,6 @@ util_sv_flashback_forget (void)
   da_destroy (util_Sv_flashback.tables);
   util_Sv_flashback.tables = NULL;
   free_and_init (util_Sv_flashback.oids);
-  util_Sv_flashback_summary.clear ();
-  util_Sv_flashback.selected = NULL;
-  util_Sv_flashback.pager_rows = -1;
 
   /* the session's thread stands for the tool's connection: what a closed connection did for a flashback client */
   flashback_reset_if_owner (thread_get_thread_entry_info ());
@@ -6482,6 +6489,7 @@ void
 util_server_set_tool (int mask, const char *cwd)
 {
   util_Sv_umask = mask;
+  memset (util_Sv_cwd, 0, sizeof (util_Sv_cwd));	/* no byte of an earlier tool's directory stays */
   snprintf (util_Sv_cwd, sizeof (util_Sv_cwd), "%s", cwd != NULL ? cwd : "");
 }
 

@@ -32,6 +32,16 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#if !defined (NDEBUG)
+#include <cxxabi.h>
+#include <dlfcn.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <algorithm>
+#include <mutex>
+#include <vector>
+#endif
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -54,6 +64,7 @@
 #include "storage_common.h"	// NULL_TRAN_INDEX
 #include "system_parameter.h"	// PRM_ID_ORACLE_COMPAT_NUMBER_BEHAVIOR
 #include "thread_entry.hpp"
+#include "thread_entry_task.hpp"	// entry_manager: the steps of a session thread's entry
 #include "thread_manager.hpp"
 #include "transaction_cl.h"	// tm_Tran_index
 
@@ -68,12 +79,13 @@
 #include "authenticate.h"	// AU_DISABLE_PASSWORDS
 #include "boot_cl.h"		// boot_resume_client
 #include "broker_config.h"	// KEEP_CON_AUTO
-#include "cas.h"		// is_xa_prepared
+#include "cas.h"		// is_xa_prepared, unset_xa_prepare_flag
 #include "cas_error.h"
-#include "cas_execute.h"	// ux_get_default_setting
+#include "cas_execute.h"	// ux_get_default_setting, ux_adopted_password_forget
 #include "cas_handle.h"		// hm_srv_handle_free_all
 #include "cas_log.h"		// the session's SQL, slow and access logs
 #include "cas_net_buf.h"
+#include "cas_network.h"		// net_session_reset
 #include "cas_protocol.h"
 #include "cas_sql_log2.h"	// the session's SQL_LOG2 file
 #include "cas_ssl.h"
@@ -81,7 +93,8 @@
 #include "ddl_log.h"
 #include "query_replace.h"
 #include "trigger_manager.h"	// tr_set_execution_state
-#include "utility.h"		// util_server_session_end
+#include "utility.h"		// util_server_session_end, util_server_set_tool
+#include "csql.h"			// csql_body_reset_thread
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -529,8 +542,253 @@ namespace cubconn
     /* the session thread                                                 */
     /* ------------------------------------------------------------------ */
 
+#if !defined (NDEBUG)
+    /* The check of a session thread's TLS: at the end of each session, after the reset, every TLS variable of this
+     * library holds what it held when the thread was made, but those that are set before they are read at a
+     * session's start, or kept with the thread on purpose (tools/fold-v2/harness/r672/reset-list.md in the tooling
+     * repository).  A variable a change adds to the session's state and to no reset fails it. */
+    struct tls_symbol
+    {
+      std::string name;
+      std::size_t offset;
+      std::size_t size;
+    };
+
+    struct tls_layout
+    {
+      std::size_t memsz = 0;
+      std::uintptr_t base = 0;	/* the library's load address */
+      std::vector<tls_symbol> symbols;
+    };
+
+    static const char *const tls_Kept[] =
+    {
+        "cubconn::adoption::tls_Made",
+        "is_first_request",
+        "bridge_lease_next", "csql_Asked_op", "csql_Asked_handle", "csql_Asked_path", "cas_Log_own", "stream_Log",
+        "(anonymous namespace)::crypt_Md_ctx_pool", "__tls_guard", "_net_buf_size", "base_client_timeb",
+        "base_server_timeb", "broker_name", "cas_As_slot", "cas_Log_client_ip", "cas_Log_user", "cas_client_type",
+        "cas_db_sys_param", "cas_default_isolation_level", "cas_log_buffer", "cas_log_fd_status", "cas_restore",
+        "cas_session_cfg", "con_status_before_check_cas", "csql_Jmp_buf", "csql_Server_request_env", "csql_yychar",
+        "csql_yyin", "csql_yyleng", "csql_yylineno", "csql_yylloc", "csql_yylval", "csql_yyout", "csql_yytext",
+        "cubcompress::lz4_stream()::context", "cubstorage::bestspace_registry::TLS_cache",
+        "cubthread::entry::register_id()::tl_crash_stack",
+        "cursor_open(cursor_id*, qfile_list_id*, bool, bool)::empty_list_id", "database_name", "database_user",
+        "db_Sysprm_generation", "db_compile_statement_local(db_session*)::seed", "db_on_server", "dbcs_Unget_buf",
+        "ddl_audit_handle", "errors_in_transaction", "g_msg", "g_original_buffer_len", "g_plcsql_text_pos",
+        "g_query_string", "g_query_string_len", "g_query_string_pos",
+        "guard variable for cubcompress::lz4_stream()::context",
+        "guard variable for cubstorage::bestspace_registry::TLS_cache",
+        "guard variable for cubthread::entry::register_id()::tl_crash_stack",
+        "guard variable for parser_yy_thread_start()::cleanup",
+        "guard variable for pt_alloc_packing_buf(int)::cleanup", "heap_Classrepr_pins", "heap_bsmap_unloaded_cache",
+        "hint_table_lead_offset", "infos_allocated", "infos_deallocated", "iq_Jmp_buf", "lk_outer_request_states",
+        "log_buffers", "log_filepath", "null_int", "null_oid", "packing_heap", "packing_heap_num_slot",
+        "parallel_scan::xasl_check_cache", "parallel_scan::xasl_processing_set",
+        "parallel_scan::xasl_sibling_check_cache", "parser_attr_def_one_saved", "parser_attr_type",
+        "parser_cannot_cache", "parser_cannot_cache_stack", "parser_cannot_cache_stack_default", "parser_cbrc_stack",
+        "parser_cbrc_stack_default", "parser_function_code", "parser_groupby_exception", "parser_groupbynum_stack",
+        "parser_groupbynum_stack_default", "parser_hint_node_stack", "parser_hint_node_stack_default",
+        "parser_hint_table", "parser_hvar_stack", "parser_input_host_index", "parser_instnum_stack",
+        "parser_instnum_stack_default", "parser_join_type_stack", "parser_oracle_stack", "parser_orderby_node_sp",
+        "parser_orderby_node_stack", "parser_orderby_node_stack_default", "parser_orderbynum_stack",
+        "parser_orderbynum_stack_default", "parser_prc_stack", "parser_prc_stack_default", "parser_pseudoc_stack",
+        "parser_pseudoc_stack_default", "parser_select_node_stack", "parser_select_node_stack_default",
+        "parser_serc_stack", "parser_serc_stack_default", "parser_sqc_stack", "parser_sqc_stack_default",
+        "parser_statement_OK", "parser_sysc_stack", "parser_sysc_stack_default", "parser_wjc_stack",
+        "perfmon_Stat_info", "plcsql_nest_level", "pt_initialize_hint::was_initialized", "pwd_info",
+        "qo_plans_allocated", "qo_plans_deallocated", "qo_plans_demalloced", "qo_plans_malloced",
+        "query_sequence_num", "query_start_time", "req_info", "saved_temp_stmt_newline", "scratch_filepath",
+        "scratch_log_fd", "slow_log_fd", "slow_log_filepath", "sp_Frames", "sp_Frames_version", "sp_Xasl_writes",
+        "sql_log_fd", "sql_log_timer", "std::__once_call", "std::__once_callable", "stream_Status_before_request",
+        "stripped_column_name", "this_parser", "tran_start_time", "ut_time_string(char*, timeval*)::cached_buf",
+        "ut_time_string(char*, timeval*)::cached_msec", "ut_time_string(char*, timeval*)::cached_sec",
+        "xts_Has_sp_call", "xts_Ptr_blocks", "xts_Ptr_max", "xts_id_serial", "yy_buffer_stack", "yy_buffer_stack_max",
+        "yy_c_buf_p", "yy_init", "yy_last_accepting_cpos", "yy_last_accepting_state", "yy_n_chars", "yy_start",
+        "yybuffer_pos", "yyline_start_pos_bk", "yylineno_prev", "yytoken_start_column", "yytoken_start_line",
+        "msg_ptr", "load_interrupted", "yyline_start_pos", "csql_yynerrs", "parser_alter_node_saved",
+        "parser_hvar_stack_default", "csql_Is_interactive", "csql_Query_trace", "ddl_logging_enabled",
+        "ddl_logging_size",
+        "filter_ignore_init", "filter_ignore_errors", "tranlist_Sort_column", "tranlist_Sort_desc",
+        "util_Sv_flashback_summary", "chksum_result_Table_name", "chksum_schema_Table_name", "sql_log2_file",
+        "cas_log_query_plan_file(int)::plan_file_name", "qr_conn_db", "qr_conn_user", "qr_hash_db_user",
+        "qr_conn_has_rules", "fn_execute_internal(int, int, void**, t_net_buf*, t_req_info*, int*)::remap_argv",
+        "cubmem::mmon_stat_id_cache", "(anonymous namespace)::tde_Cipher_ctx_pool", "bridge_acl_check_user",
+        "cas_default_lock_timeout", "cas_default_ansi_quotes", "cas_default_no_backslash_escapes",
+    };
+
+    static tls_layout tls_Layout;
+    static std::once_flag tls_Layout_once;
+    static thread_local std::vector<unsigned char> tls_Made;	/* the thread's TLS block when it was made */
+
+    static int
+    tls_block_of (struct dl_phdr_info *info, size_t, void *arg)
+    {
+      std::pair<std::uintptr_t, void *> *found = static_cast<std::pair<std::uintptr_t, void *> *> (arg);
+      if ((std::uintptr_t) info->dlpi_addr == found->first)
+	{
+	  found->second = info->dlpi_tls_data;
+	  for (int i = 0; i < info->dlpi_phnum; i++)
+	    {
+	      if (info->dlpi_phdr[i].p_type == PT_TLS)
+		{
+		  tls_Layout.memsz = info->dlpi_phdr[i].p_memsz;
+		}
+	    }
+	  return 1;
+	}
+      return 0;
+    }
+
+    /* this thread's TLS block of the library, NULL when it has none */
+    static unsigned char *
+    tls_block (void)
+    {
+      std::pair<std::uintptr_t, void *> found (tls_Layout.base, nullptr);
+      (void) dl_iterate_phdr (tls_block_of, &found);
+      return static_cast<unsigned char *> (found.second);
+    }
+
+    /* the library's TLS symbols, from its symbol table */
+    static void
+    tls_layout_load (void)
+    {
+      Dl_info self;
+      if (dladdr ((void *) &driver_session_thread_begin, &self) == 0 || self.dli_fname == NULL)
+	{
+	  return;
+	}
+      tls_Layout.base = (std::uintptr_t) self.dli_fbase;
+      int fd = open (self.dli_fname, O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+	{
+	  return;
+	}
+      struct stat st;
+      void *map = fstat (fd, &st) == 0 ? mmap (NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+      close (fd);
+      if (map == MAP_FAILED)
+	{
+	  return;
+	}
+      const unsigned char *image = static_cast<const unsigned char *> (map);
+      const ElfW (Ehdr) *ehdr = reinterpret_cast<const ElfW (Ehdr) *> (image);
+      const ElfW (Shdr) *shdr = reinterpret_cast<const ElfW (Shdr) *> (image + ehdr->e_shoff);
+      for (int i = 0; i < ehdr->e_shnum; i++)
+	{
+	  if (shdr[i].sh_type != SHT_SYMTAB)
+	    {
+	      continue;
+	    }
+	  const ElfW (Sym) *sym = reinterpret_cast<const ElfW (Sym) *> (image + shdr[i].sh_offset);
+	  const char *names = reinterpret_cast<const char *> (image + shdr[shdr[i].sh_link].sh_offset);
+	  for (std::size_t k = 0; k < shdr[i].sh_size / sizeof (ElfW (Sym)); k++)
+	    {
+	      if (ELF64_ST_TYPE (sym[k].st_info) != STT_TLS || sym[k].st_size == 0)
+		{
+		  continue;
+		}
+	      int status = 0;
+	      char *demangled = abi::__cxa_demangle (names + sym[k].st_name, NULL, NULL, &status);
+	      tls_Layout.symbols.push_back ({ status == 0 ? demangled : names + sym[k].st_name, sym[k].st_value,
+					      sym[k].st_size });
+	      (free) (demangled);	/* the C library's: __cxa_demangle allocates with its malloc */
+	    }
+	}
+      munmap (map, st.st_size);
+      std::pair<std::uintptr_t, void *> found (tls_Layout.base, nullptr);
+      (void) dl_iterate_phdr (tls_block_of, &found);
+    }
+
+    static void
+    tls_check_begin (void)
+    {
+      std::call_once (tls_Layout_once, tls_layout_load);
+      const unsigned char *block = tls_block ();
+      if (block != NULL && tls_Layout.memsz > 0)
+	{
+	  tls_Made.assign (block, block + tls_Layout.memsz);
+	}
+    }
+
+    static void
+    tls_check_end (void)
+    {
+      const unsigned char *block = tls_block ();
+      if (block == NULL || tls_Made.size () != tls_Layout.memsz)
+	{
+	  return;
+	}
+      bool left = false;	/* every such variable is named before the assert */
+      for (const tls_symbol &symbol : tls_Layout.symbols)
+	{
+	  if (symbol.offset + symbol.size > tls_Made.size ()
+	      || std::memcmp (block + symbol.offset, tls_Made.data () + symbol.offset, symbol.size) == 0
+	      || std::find (std::begin (tls_Kept), std::end (tls_Kept), symbol.name) != std::end (tls_Kept))
+	    {
+	      continue;
+	    }
+	  er_log_debug (ARG_FILE_LINE, "session thread: TLS variable %s is left as the last session set it\n",
+			symbol.name.c_str ());
+	  left = true;
+	}
+      assert (!left);
+    }
+#endif /* !NDEBUG */
+
+    /* the steps of the worker pool's entry_manager (create_context, recycle_context, retire_context) for a session
+     * thread, whose entry is a TT_SERVER one and may not be had */
+    static cubthread::entry_manager session_Entry_manager;
+
+    cubthread::entry *
+    driver_session_thread_begin (void)
+    {
+      cubthread::entry *entry_p = cubthread::get_manager ()->claim_entry ();
+      if (entry_p == NULL)
+	{
+	  return NULL;
+	}
+      entry_p->register_id ();
+      entry_p->type = TT_SERVER;
+      entry_p->tran_index = -1;
+      entry_p->m_status = cubthread::entry::status::TS_RUN;
+      entry_p->shutdown = false;
+      entry_p->get_error_context ().register_thread_local ();
+#if !defined (NDEBUG)
+      tls_check_begin ();
+#endif
+      return entry_p;
+    }
+
     void
-    driver_session_run (session_params params)
+    driver_session_thread_reset (cubthread::entry *entry_p)
+    {
+      /* what a session left in the thread's own state that the next one on it must not see: the rest is set by the
+       * next session's start before it is read, or is a cache kept with the thread on purpose */
+      net_session_reset ();
+      query_timeout = 0;
+      util_server_set_tool (-1, NULL);
+      csql_body_reset_thread ();
+      ux_adopted_password_forget ();
+      unset_xa_prepare_flag ();
+      memset (&err_info, 0, sizeof (err_info));	/* a failed login's error is not the next session's */
+      session_Entry_manager.recycle_context (*entry_p);
+      entry_p->type = TT_SERVER;
+      entry_p->m_status = cubthread::entry::status::TS_RUN;
+#if !defined (NDEBUG)
+      tls_check_end ();
+#endif
+      UNIT_TEST_STEP ("drv.thread.reset");
+    }
+
+    void
+    driver_session_thread_end (cubthread::entry *entry_p)
+    {
+      session_Entry_manager.retire_context (*entry_p);
+    }
+
+    void
+    driver_session_run (session_params params, cubthread::entry *entry_p)
     {
       int err;
       bool registered = false;
@@ -538,6 +796,9 @@ namespace cubconn
       bool resumed = false;
       bool yielded = false;
       bool login_refused = false;
+      bool returned = false;	/* the connection goes back to the broker to wait for a normal seat */
+      char seat_refusal[LINE_MAX] = "";	/* the -669 message, should the broker be gone */
+      std::uint32_t seat_generation = 0;
       bool is_utility = false;	/* a thin command tool's session */
       int wake_fd = -1;
       CSS_CONN_ENTRY *conn = NULL;
@@ -576,23 +837,17 @@ namespace cubconn
 	  }
       }
 
-      /* register this foreign thread with the thread manager (same ritual as
-       * connection_worker.cpp) */
-      cubthread::entry *entry_p = cubthread::get_manager ()->claim_entry ();
+      /* the thread's entry, kept from one session to the next (driver_session_thread_begin) */
       if (entry_p == NULL)
 	{
 	  registry_begin_session_cleanup (params.token);
 	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) params.client_type, params.seat);	/* the adoption's */
 	  registry_session_finished (params.token);
+	  registry_seat_given_back ();
 	  close (params.client_fd);
 	  return;
 	}
-      entry_p->register_id ();
-      entry_p->type = TT_SERVER;
       entry_p->tran_index = -1;
-      entry_p->m_status = cubthread::entry::status::TS_RUN;
-      entry_p->shutdown = false;
-      entry_p->get_error_context ().register_thread_local ();
 
       /* session-scoped client context; adopted by the server session after
        * registration, freed with it (session_state_uninit) */
@@ -902,11 +1157,40 @@ namespace cubconn
 	}
       registered = true;
 
-      /* a session admitted into the DBA reserve stays there only for a member of the DBA group */
+      /* a session admitted into the DBA reserve stays there only for a member of the DBA group; another user moves to
+       * a normal seat given back since */
+      if (conn->fold_seat == CSS_FOLD_SEAT_DBA_RESERVE && is_ssl && !au_is_dba_group_member (Au_user)
+	  && css_fold_seat_wait_begin ())
+	{
+	  /* an SSL connection cannot go back to its broker: it waits in its reserve seat, while fewer than
+	   * reserved_dba_clients - 1 others do, so that a DBA still finds one */
+	  const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (60);
+
+	  seat_generation = 0;
+	  while (!css_take_moved_fold_seat (&conn->fold_seat) && registry_seat_wait (&seat_generation, deadline))
+	    {
+	      UNIT_TEST_STEP ("drv.sess.seat_waited");
+	    }
+	  css_fold_seat_wait_end ();
+	}
       if (conn->fold_seat == CSS_FOLD_SEAT_DBA_RESERVE
-	  && css_settle_fold_seat (&conn->fold_seat, au_is_dba_group_member (Au_user)) != NO_ERROR)
+	  && registry_settle_seat (&conn->fold_seat, au_is_dba_group_member (Au_user), &seat_generation) != NO_ERROR)
 	{
 	  char msg_buf[LINE_MAX];
+
+	  if (!is_ssl && !params.direct)
+	    {
+	      /* nothing went to the driver yet: the connection waits in its broker for a normal seat, and its next
+	       * handoff logs in again */
+	      cas_log_write_and_end (0, false, "connect db %s user %s url %s - waits for a seat", info.db_name,
+				     info.db_user, info.url);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
+	      snprintf (seat_refusal, sizeof (seat_refusal), "%s", er_msg () != NULL ? er_msg () : "");
+	      er_clear ();
+	      returned = true;
+	      login_refused = resumed;
+	      goto retire;
+	    }
 
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
 	  send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, DBMS_ERROR_INDICATOR, ER_CSS_CLIENTS_EXCEEDED,
@@ -923,6 +1207,7 @@ namespace cubconn
 	  /* the CDC API's session: develop's CDC client held a seat only for its login, its channel none */
 	  css_decrement_num_conn_fold (conn->client_type, conn->fold_seat);
 	  conn->fold_seat = CSS_FOLD_SEAT_NONE;
+	  registry_seat_given_back ();
 	}
       db_set_client_ip_addr (client_ip_str);
 
@@ -1051,7 +1336,7 @@ retire:
       registry_begin_session_cleanup (params.token);
       if (wake_fd >= 0)
 	{
-	  close (wake_fd);	/* after the cleanup: no YIELD_TRY or reset still holds it */
+	  close (wake_fd);	/* after the cleanup: no refusal scan or reset still holds it */
 	}
       qr_final ();
       if (as_info != NULL)
@@ -1097,9 +1382,7 @@ retire:
 	  css_decrement_num_conn_fold ((BOOT_CLIENT_TYPE) params.client_type, params.seat);
 	}
       entry_p->tran_index = NULL_TRAN_INDEX;
-      entry_p->m_status = cubthread::entry::status::TS_DEAD;
-      /* the session's private LRU list must not reach the thread that claims this entry next (a request worker
-       * serving a connection that has no session yet) */
+      /* the session's private LRU list must not reach the thread's next session */
       entry_p->private_lru_index = -1;
       entry_p->m_is_private_lru_enabled = false;
       csc_deactivate ();
@@ -1108,14 +1391,30 @@ retire:
 	{
 	  csc_retire_and_delete (ctx);
 	}
-      entry_p->get_error_context ().deregister_thread_local ();
-      entry_p->unregister_id ();
-      cubthread::get_manager ()->retire_entry (*entry_p);
 
       /* drop the registry entry BEFORE closing the fd: stop() shuts down the
        * fds it finds in the registry, and a closed (possibly reused) number
        * must never be visible there */
       registry_session_finished (params.token);
+      registry_seat_given_back ();	/* the seat css_free_conn gave back: the brokers hear of it */
+      if (returned)
+	{
+	  session_return_body back;
+
+	  std::memset (&back, 0, sizeof (back));
+	  back.client_ip = params.client_ip;
+	  back.client_port = params.client_port;
+	  back.seat_generation = seat_generation;
+	  back.wait_deadline = params.wait_deadline;
+	  std::memcpy (back.driver_header, params.driver_header, sizeof (back.driver_header));
+	  std::memcpy (back.db_info, params.db_info, sizeof (back.db_info));
+	  if (!registry_return_connection (params.broker_name.c_str (), params.client_fd, back))
+	    {
+	      /* no broker to wait in: refused as a login in a full reserve was */
+	      send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, DBMS_ERROR_INDICATOR,
+				ER_CSS_CLIENTS_EXCEEDED, seat_refusal);
+	    }
+	}
       if (ssl_client)
 	{
 	  cas_ssl_close (params.client_fd);

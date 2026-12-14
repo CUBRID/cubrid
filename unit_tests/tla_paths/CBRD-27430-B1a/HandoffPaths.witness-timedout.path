@@ -2,7 +2,7 @@
 cfg HandoffPaths.witness-timedout
 expect violation NotTimedOut
 violation Invariant NotTimedOut is violated.
-const J = 2 MaxSlots = 1 NT = 1 MaxConn = 3 MaxCrash = 0 MaxRestart = 1 MaxTimeout = 1 MaxCancel = 1 HasStop = TRUE Mutant = "none"
+const J = 2 NT = 1 MaxConn = 3 MaxCrash = 0 MaxRestart = 1 MaxTimeout = 1 MaxCancel = 1 HasStop = TRUE Mutant = "none"
 step 1 Init -
   b2s=::
   bCh={'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}:{'st': 'none', 'inc': 0, 'shut': False}
@@ -24,7 +24,6 @@ step 1 Init -
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=0
   restarts=0
   s2b=::
@@ -61,7 +60,6 @@ step 2 DStart - 2
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=0
   restarts=0
   s2b=::
@@ -98,7 +96,6 @@ step 3 DGetCh - 1
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=0
   restarts=0
   s2b=::
@@ -135,7 +132,6 @@ step 4 SAccept - 1
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=0
   restarts=0
   s2b=::
@@ -172,7 +168,6 @@ step 5 SRecv - 1
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=0
   restarts=0
   s2b={'op': 'HELLO_ACK', 'tok': 0, 's': 0, 'toks': {'{}': []}}::
@@ -209,7 +204,6 @@ step 6 RRecv - 1
   mFreed=FALSE
   mailbox={'op': 'HELLO_ACK', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=0
   restarts=0
   s2b=::
@@ -246,7 +240,6 @@ step 7 DHello - 1
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=0
   restarts=0
   s2b=::
@@ -283,7 +276,6 @@ step 8 SRecv - 1
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=0
   restarts=0
   s2b=::
@@ -320,7 +312,6 @@ step 9 SResync - 1
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=0
   restarts=0
   s2b={'op': 'RESYNC_REPLY', 'tok': 0, 's': 0, 'toks': {'{}': []}}::
@@ -357,7 +348,6 @@ step 10 RRecv - 1
   mFreed=FALSE
   mailbox={'op': 'RESYNC_REPLY', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=0
   restarts=0
   s2b=::
@@ -394,7 +384,6 @@ step 11 DResync - 1
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=1
   restarts=0
   s2b=::
@@ -431,7 +420,6 @@ step 12 DAdmit -
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=1
   restarts=0
   s2b=::
@@ -468,7 +456,6 @@ step 13 DSend - 1
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=1
   restarts=0
   s2b=::
@@ -505,7 +492,6 @@ step 14 DWait - 1,2
   mFreed=FALSE
   mailbox={'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}:{'op': 'none', 'tok': 0, 's': 0, 'toks': {'{}': []}}
   nextTok=1
-  overCap=FALSE
   published=1
   restarts=0
   s2b=::

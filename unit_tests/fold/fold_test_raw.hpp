@@ -192,7 +192,7 @@ namespace raw_client
     if (framed)
       {
 	const uint32_t length = frame.size () == 8 ? wire::get_le32 (frame, 4) : 0;
-	const std::string value = length == 4 ? take (fd, 4, timed_out) : std::string ();
+	const std::string value = length >= 4 ? take (fd, 4, timed_out) : std::string ();	// a reject: its reason first
 	return "FRAME op " + std::to_string (frame.size () == 8 ? wire::get_le32 (frame, 0) : 0) + " value "
 	       + (value.size () == 4 ? std::to_string ((int32_t) wire::get_le32 (value, 0)) : "None") + " " + when;
       }

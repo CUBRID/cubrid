@@ -61,7 +61,7 @@ extern "C"
 /* start the peek engine and channel manager.  job enqueue plumbing is the
  * receiver/dispatch pair's own (shm heap + mutex/cond), passed in so the
  * queue semantics stay untouched (#117 D3). */
-  int brd_init (const char *broker_name, int max_slots, T_SHM_APPL_SERVER * shm_appl, int shm_key,
+  int brd_init (const char *broker_name, T_SHM_APPL_SERVER * shm_appl, int shm_key,
 		const char *ssl_db, T_MAX_HEAP_NODE * job_queue, int job_queue_size,
 		pthread_mutex_t * job_queue_mutex, pthread_cond_t * job_queue_cond);
   void brd_final (void);
@@ -71,9 +71,10 @@ extern "C"
  * complete, absorbs health checks, then enqueues *job into the job queue */
   void brd_park_client (SOCKET clt_sock_fd, const T_MAX_HEAP_NODE * job);
 
-/* dispatch thread: takes ownership of the dequeued job's fd; waits for a
- * slot, hands the fd off to the dbname's server, replies to the driver on
- * failure.  Never returns the fd. */
+/* dispatch thread: takes ownership of the dequeued job's fd; hands the fd
+ * off to the dbname's server, or parks it in the database's wait list when
+ * that server has no seat (never blocking another database's connections),
+ * replies to the driver on failure.  Never returns the fd. */
   void brd_dispatch_job (T_MAX_HEAP_NODE * job);
 
 /* receiver thread, "QC" path: token in the reply's pid slot; anti-spoof by

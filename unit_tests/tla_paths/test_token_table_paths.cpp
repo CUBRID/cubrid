@@ -29,7 +29,7 @@
  *   dp, the broker's dispatch thread: brd_dispatch_job () of a job the test queued, at brd.disp.start, tok.disp.flagged
  *      (DStart, after the re-sync flag is read and cleared), tok.scan.done (the last DScan: the scan of every
  *      adoption socket, which no other step interleaves), brd.disp.channel (DDial), brd.disp.admitted (DWait), its
- *      return (DSendOk, DSendNo, DSendDead, DGiveUp by brd.slot_wait_expired, a DDial of a database with no server);
+ *      return (DSendOk, DSendNo, DSendDead, DGiveUp by brd.seat.gave_up, a DDial of a database with no server);
  *   cx, the broker's cancel helper: brd_cancel () at brd.cancel.looked and, with the one entry found,
  *      tok.cancel.found (CnLook), and its return (CnSend);
  *   the broker's draws: the token of a HANDOFF is the path's t (bridge_brd_token_source); a stub answers it with
@@ -107,7 +107,7 @@ namespace
   pthread_mutex_t g_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
   pthread_cond_t g_queue_cond = PTHREAD_COND_INITIALIZER;
 
-  bool start_broker (int max_slots)
+  bool start_broker ()
   {
     g_shm = (T_SHM_APPL_SERVER *) calloc (1, sizeof (T_SHM_APPL_SERVER));
     if (g_shm == nullptr)
@@ -122,7 +122,7 @@ namespace
     g_shm->trigger_action_flag = 1;
     g_shm->statement_pooling = 1;
     g_queue.assign (JOB_QUEUE_SIZE + 1, T_MAX_HEAP_NODE ());
-    return brd_init ("ttbrk", max_slots, g_shm, 0, "", g_queue.data (), JOB_QUEUE_SIZE, &g_queue_mutex,
+    return brd_init ("ttbrk", g_shm, 0, "", g_queue.data (), JOB_QUEUE_SIZE, &g_queue_mutex,
 		     &g_queue_cond) == 0;
   }
 
@@ -525,7 +525,7 @@ namespace
 	      std::lock_guard<std::mutex> lock (g_hang_mutex);
 	      return g_hanging.count ((const char *) subject) != 0 || computed;
 	    }
-	  if (choice == "brd.slot_wait_expired")
+	  if (choice == "brd.seat.gave_up")
 	    {
 	      return g_slot_expired.load () || computed;
 	    }
@@ -1103,7 +1103,7 @@ TEST (TokenTablePath, Follow)
   signal (SIGPIPE, SIG_IGN);
   ASSERT_EQ (er_init (NULL, ER_NEVER_EXIT), NO_ERROR);
   ASSERT_EQ (msgcat_init (), NO_ERROR);
-  ASSERT_TRUE (start_broker (std::stoi (p.constant ("MaxSlots"))));
+  ASSERT_TRUE (start_broker ());
   model_path::scheduler::instance ().install ({ "brd.disp.start", "brd.disp.channel", "brd.disp.admitted",
 						"brd.disp.taken", "tok.", "brd.cancel.looked" });
 

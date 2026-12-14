@@ -685,6 +685,14 @@ ux_adopted_identity_record (const char *db_name, const char *db_user, const char
   strncpy (database_passwd, db_passwd, sizeof (database_passwd) - 1);
 }
 
+/* a pooled session thread forgets the password of its last session, which ux_database_shutdown clears only for a
+ * session that ends without being kept */
+void
+ux_adopted_password_forget (void)
+{
+  memset (database_passwd, 0, sizeof (database_passwd));
+}
+
 int
 ux_is_database_connected (void)
 {

@@ -125,7 +125,7 @@ namespace
   pthread_mutex_t g_broker_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
   pthread_cond_t g_broker_queue_cond = PTHREAD_COND_INITIALIZER;
 
-  bool start_broker (int max_slots)
+  bool start_broker ()
   {
     g_broker_shm = (T_SHM_APPL_SERVER *) calloc (1, sizeof (T_SHM_APPL_SERVER));
     if (g_broker_shm == nullptr)
@@ -147,7 +147,7 @@ namespace
       static unsigned int next = 0;
       return ++next;
     });
-    return brd_init ("stpbrk", max_slots, g_broker_shm, 0, "", g_broker_queue.data (), BROKER_JOB_QUEUE_SIZE,
+    return brd_init ("stpbrk", g_broker_shm, 0, "", g_broker_queue.data (), BROKER_JOB_QUEUE_SIZE,
 		     &g_broker_queue_mutex, &g_broker_queue_cond) == 0;
   }
 
@@ -929,7 +929,7 @@ TEST (StatusRowsPath, Follow)
   ASSERT_FALSE (p.steps.empty ()) << g_path_file;
   signal (SIGPIPE, SIG_IGN);
   ASSERT_EQ (er_init (NULL, ER_NEVER_EXIT), NO_ERROR);
-  ASSERT_TRUE (start_broker (std::atoi (p.constant ("NS").c_str ()) + 2)) << "the broker did not start";
+  ASSERT_TRUE (start_broker ()) << "the broker did not start";
   ASSERT_NO_FATAL_FAILURE (boot ());
   model_path::scheduler::instance ().install ();
   unit_test_set_step_hook (&on_step);

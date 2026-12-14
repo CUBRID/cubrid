@@ -62,8 +62,15 @@ public class KeptSession {
         return (c1.equals(c2) ? "rr" : "rc") + " wait " + sec + "s " + r;
     }
     static int port;
+    /* the test holds all seats but two (unit_tests/fold/test_fold_kept_session.cpp): B1 takes one inside a transaction,
+       so it is not idle, and B2's connect finds the server full, which yields the idle A */
     static void yield(Connection A) throws Exception {
-        try (Connection B = connect("dba", "")) { one(B, "SELECT 1"); }
+        try (Connection B1 = connect("dba", "")) {
+            B1.setAutoCommit(false);
+            one(B1, "SELECT 1");
+            try (Connection B2 = connect("dba", "")) { one(B2, "SELECT 1"); }
+            B1.rollback();
+        }
     }
 
     public static void main(String[] a) throws Exception {

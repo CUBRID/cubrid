@@ -1,16 +1,16 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index e29f1615de..9ca009edea 100644
+index 98feae79..f6c46a0e 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -227,6 +227,7 @@ namespace cubconn
+@@ -224,6 +224,7 @@ namespace cubconn
        std::uint16_t client_port;
        std::int32_t fn_status;
        bool direct = false;	/* DIRECT_CONNECT session: no broker slot, no SESSION_END */
 +      std::uint64_t channel_id = 0;
      };
  
-     struct manager
-@@ -1157,6 +1158,7 @@ namespace cubconn
+     struct session_start;
+@@ -1267,6 +1268,7 @@ namespace cubconn
        char owner_broker[BROKER_NAME_MAX];
        bool found = false;
        bool direct = false;
@@ -18,7 +18,7 @@ index e29f1615de..9ca009edea 100644
        {
  	std::lock_guard<std::mutex> guard (m->registry_mutex);
  	auto it = m->registry.find (token);
-@@ -1164,6 +1166,7 @@ namespace cubconn
+@@ -1274,6 +1276,7 @@ namespace cubconn
  	  {
  	    std::memcpy (owner_broker, it->second.broker_name, sizeof (owner_broker));
  	    direct = it->second.direct;
@@ -26,7 +26,7 @@ index e29f1615de..9ca009edea 100644
  	    m->registry.erase (it);
  	    found = true;
  	  }
-@@ -1184,13 +1187,20 @@ namespace cubconn
+@@ -1295,13 +1298,20 @@ namespace cubconn
        std::shared_ptr<channel> ch;
        {
  	std::lock_guard<std::mutex> guard (m->channels_mutex);
@@ -52,7 +52,7 @@ index e29f1615de..9ca009edea 100644
  	      }
  	  }
        }
-@@ -1394,6 +1404,7 @@ namespace cubconn
+@@ -1801,6 +1811,7 @@ namespace cubconn
  	    entry.client_ip = body.client_ip;
  	    entry.client_port = body.client_port;
  	    entry.fn_status = FN_STATUS_PROBE_BUSY;

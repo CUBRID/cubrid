@@ -1,8 +1,8 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index 57fa992d2a..e700583dea 100644
+index afb8155c..9a27dad2 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -2681,10 +2681,7 @@ channel_done:
+@@ -2940,10 +2940,7 @@ channel_done:
  
        /* a sign-off may still be inside the manager after its registry erase
         * (SESSION_END notify); don't free the manager under it (codex F2) */

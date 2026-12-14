@@ -96,6 +96,7 @@ namespace cubconn
       char driver_header[DRIVER_HEADER_SIZE];
       char db_info[DRIVER_DB_INFO_SIZE];
       bool keep_con_auto;	/* the broker's KEEP_CONNECTION is AUTO */
+      std::int64_t wait_deadline = 0;	/* the handoff's: when the connection stops waiting for a seat, 0 never */
       bool direct = false;	/* DIRECT_CONNECT session: no broker slot, no CAS logs, no broker ACL */
       bool remote = false;	/* a direct session whose socket cub_master handed over */
       bool peer_near = true;	/* the peer is this host or an HA node: what the admission by address asks */
@@ -106,9 +107,15 @@ namespace cubconn
       std::string server_name;	/* this server's database name */
     };
 
-    /* session thread body; owns client_fd and signs off via
-     * registry_session_finished (token) on every exit path */
-    void driver_session_run (session_params params);
+    /* A session thread's thread entry, claimed when the thread is made and kept for its life (NULL when none could be
+     * claimed); cleared between two sessions; retired when the thread ends. */
+    cubthread::entry *driver_session_thread_begin (void);
+    void driver_session_thread_reset (cubthread::entry *entry_p);
+    void driver_session_thread_end (cubthread::entry *entry_p);
+
+    /* session thread body on the thread's entry; owns client_fd and signs off via
+     * registry_session_finished (token) on every exit path, also when entry_p is NULL */
+    void driver_session_run (session_params params, cubthread::entry *entry_p);
 
     /* run body as the client of a session of this server that has no socket (a log applier); the calling
      * thread has its thread entry */

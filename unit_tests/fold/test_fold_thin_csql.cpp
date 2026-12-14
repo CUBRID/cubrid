@@ -180,10 +180,10 @@ TEST_F (FoldThinCsql, LocalSocketRefusesOtherClientType)
       auto c = wire::connection::to_unix (wire::local_socket_path (R ()), 5);
       c.send (wire::local_frame (wire::OP_DIRECT_CONNECT, wire::le32 (wire::CLIENT_TYPE_OTHER)
 				 + wire::driver_header () + wire::db_info (R ().db)));
-      const std::string reply = c.read (16);
+      const std::string reply = c.read (20);
       EXPECT_EQ (wire::get_le32 (reply, 0), wire::PROTO_MAGIC);
       EXPECT_EQ (wire::get_le32 (reply, 4), wire::OP_HANDOFF_REJECT);
-      EXPECT_EQ (wire::get_le32 (reply, 8), 4u);
+      EXPECT_EQ (wire::get_le32 (reply, 8), 8u);
       EXPECT_EQ (wire::get_le32 (reply, 12), wire::REJECT_NOT_AUTHORIZED);
     }
   catch (const std::exception &e)

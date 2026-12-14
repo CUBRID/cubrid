@@ -190,6 +190,19 @@ static CSQL_BODY_TLS FILE *csql_Tty_fp = NULL;
  */
 CSQL_BODY_TLS char csql_Scratch_text[SCRATCH_TEXT_LEN];
 
+static CSQL_BODY_TLS bool csql_Is_time_on = true;
+
+#if defined (SERVER_MODE)
+void
+csql_body_reset_thread (void)
+{
+  csql_Row_count = 0;
+  csql_Error_code = NO_ERROR;
+  memset (csql_Scratch_text, 0, sizeof (csql_Scratch_text));
+  csql_Is_time_on = true;
+}
+#endif
+
 CSQL_BODY_TLS int csql_Error_code = NO_ERROR;
 
 typedef enum
@@ -231,7 +244,6 @@ static CSQL_BODY_TLS bool csql_Is_echo_on = false;
 enum
 { HISTO_OFF, HISTO_ON };
 static int csql_Is_histo_on = HISTO_OFF;
-static CSQL_BODY_TLS bool csql_Is_time_on = true;
 
 static jmp_buf csql_Jmp_buf;
 

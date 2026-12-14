@@ -1044,6 +1044,16 @@ default_clear_err_filter (void)
 }
 
 /*
+ * er_filter_reset - the next load starts with the default filter, not the error control file of the last one
+ *    return: void
+ */
+void
+er_filter_reset (void)
+{
+  filter_ignore_init = false;
+}
+
+/*
  * init_load_err_filter - loads error codes from an external file.
  *    return: number of error filter set
  */

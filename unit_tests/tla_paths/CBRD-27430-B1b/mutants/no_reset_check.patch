@@ -1,6 +1,8 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index 98feae79..29e3dbea 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -1079,15 +1079,6 @@
+@@ -1174,15 +1174,6 @@ namespace cubconn
         * before they look for an idle session: one side always sees the other */
        current_binding->state.store (execution_state::idle);
        UNIT_TEST_STEP ("adopt.auto.idle");
@@ -13,6 +15,6 @@
 -	  return;
 -	}
 -      UNIT_TEST_STEP ("adopt.auto.no_reset");
-       const bool watched = current_group->watch_requested.load ()
- 			   && current_binding->state.load () == execution_state::idle;
-       UNIT_TEST_STEP (watched ? "adopt.auto.watched" : "adopt.auto.unwatched");
+       manager *m = adoption_Manager;
+       if (m != NULL && m->seats_wanted.exchange (false))
+ 	{

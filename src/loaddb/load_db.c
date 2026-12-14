@@ -1266,6 +1266,7 @@ loaddb_server_request (const int *iv, const char *const *sv, FILE * log)
   loaddb_log_file = log;
   interrupt_query = false;
   load_interrupted = false;
+  er_filter_reset ();		/* a session thread may have run another load before */
   obt_Enable_autoincrement = false;
 
   status = loaddb_load (args, failed);

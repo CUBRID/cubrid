@@ -39,6 +39,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <vector>
+#if defined (SERVER_MODE)
+#include <chrono>
+#include "connection_defs.h"	/* CSS_FOLD_SEAT */
+#endif
 
 namespace cubthread
 {
@@ -54,7 +58,7 @@ namespace cubconn
     /* ------------------------------------------------------------------ */
 
     static const std::uint32_t PROTO_MAGIC = 0x41444F50;	/* "ADOP" */
-    static const std::uint32_t PROTO_VERSION = 4;
+    static const std::uint32_t PROTO_VERSION = 5;
 
     enum class msg_op : std::uint32_t
     {
@@ -64,8 +68,6 @@ namespace cubconn
       CANCEL = 3,		/* query cancel; body: token_body */
       STATUS = 4,		/* "ST" status probe; body: token_body */
       RESYNC = 5,		/* restart re-sync; no body */
-      YIELD_TRY = 6,		/* every slot is taken: yield one idle AUTO session of this broker; no body */
-      IDLE_WATCH = 7,		/* ask for (1) or withdraw (0) one IDLE_HINT; body: token_body */
       RESET = 8,		/* cubrid broker reset: every AUTO session of this broker yields; no body */
       SESSION_CONFIG = 17,	/* the broker's conf changed: every session of the broker takes it; body: session_config */
       SESSION_STATUS = 23,	/* 'cubrid broker status': the rows of the broker's sessions; body: session_status_body */
@@ -81,8 +83,12 @@ namespace cubconn
       STATUS_REPLY = 12,	/* body: status_reply_body */
       RESYNC_REPLY = 13,	/* body: resync_reply_body + live_count resync_token_body */
       SESSION_END = 14,		/* async; body: token_body (frees a broker slot, #117 D3) */
-      YIELD_TRY_REPLY = 15,	/* body: token_body (1: a session yields and will end, 0: none was idle) */
-      IDLE_HINT = 16,		/* async; no body: a session of this broker is idle, YIELD_TRY may find it */
+      /* async; body: seat_hint_body: a seat was given back */
+      SEAT_HINT = 26,
+      /* async, after the session's SESSION_END; body: session_return_body + SCM_RIGHTS fd: the login of a cleartext
+       * connection in the DBA reserve found a user outside the DBA group and no normal seat; the connection waits
+       * in the broker for a normal seat, the driver still waiting for its connect reply */
+      SESSION_RETURN = 27,
       SESSION_CONFIG_REPLY = 18,	/* body: session_change_reply */
       CANCEL_REPLY = 20,	/* body: cancel_reply_body */
       SESSION_STATUS_REPLY = 24,	/* body: session_status_reply_body + count session_stat_row */
@@ -193,9 +199,10 @@ namespace cubconn
       char driver_header[DRIVER_HEADER_SIZE];	/* the peeked 10-byte client header */
       char db_info[DRIVER_DB_INFO_SIZE];	/* the peeked db_info packet */
       char keep_con_auto;	/* the broker's KEEP_CONNECTION is AUTO: the session may yield and be resumed */
-      char pad;
+      char normal_seat_only;	/* the login of an earlier handoff found a user outside the DBA group */
       session_config config;
       std::uint32_t token;	/* the broker drew it: 1..2^31-1, none of the broker's sessions has it */
+      std::int64_t wait_deadline;	/* when the connection stops waiting for a seat (time ()), 0: it never waited */
     };
 
     struct token_body
@@ -244,7 +251,7 @@ namespace cubconn
 
     enum class reject_reason : std::int32_t
     {
-      CLIENTS_EXCEEDED = 1,	/* css_Conn_rules refused; broker requeues (#117 D3) */
+      CLIENTS_EXCEEDED = 1,	/* no seat: the broker parks the connection until a SEAT_HINT of a later generation */
       DBNAME_MISMATCH = 2,	/* routed to the wrong server */
       SHUTDOWN = 3,		/* server is going down */
       MALFORMED = 4,		/* bad handoff payload */
@@ -258,6 +265,25 @@ namespace cubconn
     struct reject_body
     {
       std::int32_t reason;
+      std::uint32_t seat_generation;	/* CLIENTS_EXCEEDED: the generation of the seats the refusal saw */
+    };
+
+    /* the server's seats were given back: the generation grows with every seat given back */
+    struct seat_hint_body
+    {
+      std::uint32_t seat_generation;
+    };
+
+    /* what the broker needs to hand the returned connection over again */
+    struct session_return_body
+    {
+      std::uint32_t client_ip;	/* as the handoff carried it */
+      std::uint16_t client_port;
+      std::uint16_t reserved;
+      std::uint32_t seat_generation;	/* the generation of the seats the login saw */
+      std::int64_t wait_deadline;	/* the handoff's, or 0 */
+      char driver_header[DRIVER_HEADER_SIZE];
+      char db_info[DRIVER_DB_INFO_SIZE];
     };
 
     struct status_reply_body
@@ -386,6 +412,7 @@ namespace cubconn
     bool bridge_adoption_registry (std::vector<std::uint32_t> *tokens);
     bool bridge_adoption_stopping (void);
     int bridge_adoption_auto_state (int client_port);
+    bool bridge_adoption_yield_idle (int client_port);
     std::uint64_t bridge_adoption_last_end (void);
 #endif
     /* read cas_access_control_file again (cas_server_acl_reload) */
@@ -403,6 +430,17 @@ namespace cubconn
      * pinned it, and no later cancel or stop() reaches it */
     void registry_begin_session_cleanup (std::uint32_t token);
     void registry_session_finished (std::uint32_t token);
+    /* a session gave its seat back (css_free_conn, css_decrement_num_conn_fold): the seat generation grows, and every
+     * broker hears of it (SEAT_HINT) */
+    void registry_seat_given_back (void);
+    /* css_settle_fold_seat under the seat hints' lock: on a refusal, *generation is the seats' generation it saw */
+    int registry_settle_seat (CSS_FOLD_SEAT *seat, bool is_dba, std::uint32_t *generation);
+    /* the session's thread waits for a seat given back after generation (an idle session yields for it): false
+     * at deadline or at the server's stop */
+    bool registry_seat_wait (std::uint32_t *generation, std::chrono::steady_clock::time_point deadline);
+    /* after registry_session_finished: the connection goes back to the session's broker (SESSION_RETURN);
+     * false when it could not, and fd is still the caller's */
+    bool registry_return_connection (const char *broker_name, int fd, const session_return_body &body);
 
     /* The session's thread enters: it has the token's entry for its own calls below, and the stop reaches its
      * thread entry (thread_p) through it.  False when the entry is gone (the server stops). */
@@ -428,7 +466,7 @@ namespace cubconn
 
     /* KEEP_CONNECTION=AUTO, called by the session thread only.  A session that waits for a request at a
      * boundary where it may leave its client (no transaction, no holdable cursor, no XA prepare, no callback
-     * resource) is idle; a dispatcher out of slots or a broker reset yields an idle session, which then
+     * resource) is idle; a handoff the full server refused or a broker reset yields an idle session, which then
      * closes the connection and keeps its server session for the client's next connection. */
     bool registry_auto_enable (std::uint32_t token, int wake_fd);
     /* the session waits for a request at such a boundary */

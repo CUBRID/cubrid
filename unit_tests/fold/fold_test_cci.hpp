@@ -27,6 +27,8 @@
 
 #include "cas_cci.h"
 
+#include <memory>
+
 namespace fold_test
 {
   // The outcome of one driver call: code 0, or the error the driver reports.
@@ -187,6 +189,28 @@ namespace fold_test
 	  }
 	return o;
       }
+  };
+
+  // n sessions of the broker at port, each inside a transaction (autocommit off, a query run): they hold n of the
+  // server's seats and are never idle. A server's sessions are bounded by max_clients over all brokers (#672), so a
+  // test that needs a yield runs its server with max_clients=10 and no DBA reserve and holds nine seats.
+  class seat_holders
+  {
+    public:
+      seat_holders (const std::string &db, int port, int n)
+      {
+	for (int i = 0; i < n; i++)
+	  {
+	    m_held.emplace_back (new driver);
+	    driver &d = *m_held.back ();
+	    held += d.connect (db, port) && d.autocommit (false) && d.sql ("select 1");
+	  }
+      }
+
+      int held = 0;
+
+    private:
+      std::vector<std::unique_ptr<driver>> m_held;
   };
 }
 

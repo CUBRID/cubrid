@@ -176,7 +176,7 @@ fold_item(test_fold_lob_gate_read_only_server test_fold_lob_gate 60 "FoldLobGate
 
 # A JDBC client's session after a yield and a resume, routines inside statements: test_fold_kept_session.cpp
 # (the reconnect is the JDBC driver's: java/KeptSession.java)
-fold_binary(test_fold_kept_session)
+fold_binary(test_fold_kept_session CCI)
 fold_item(test_fold_kept_session_settings test_fold_kept_session 60 "FoldKeptSession.TransactionSettingsSurviveResume:FoldKeptSession.ClientParametersSurviveResume")
 fold_item(test_fold_kept_session_login test_fold_kept_session 60 "FoldKeptSession.*Login*")
 fold_item(test_fold_kept_session_routine test_fold_kept_session 60 "FoldKeptSession.Routine*")
@@ -213,7 +213,7 @@ fold_item(test_fold_keep_connection_server_stop test_fold_keep_connection 60 "Fo
 
 # A kept session nobody resumes expires: test_fold_session_expiry.cpp (its server's session timeout and control
 # daemon period are shortened through the environment a unit test build reads)
-fold_binary(test_fold_session_expiry)
+fold_binary(test_fold_session_expiry CCI)
 fold_item(test_fold_session_expiry test_fold_session_expiry 60 "FoldSessionExpiry.*")
 
 
@@ -225,7 +225,7 @@ if(CMAKE_BUILD_TYPE MATCHES "Debug")
   fold_item(test_fold_stream_download test_fold_stream 60 "FoldStreamDownload.*")
   fold_item(test_fold_stream_sessions test_fold_stream 60 "FoldStreamSessions.*")
   fold_item(test_fold_stream_cancel test_fold_stream 60 "FoldStreamCancel.*")
-  fold_item(test_fold_stream_kept_session test_fold_stream 60 "FoldStreamKeptSession.*")
+  fold_item(test_fold_stream_kept_session test_fold_stream 60 "FoldStreamKeptSession.*" "FOLD_TEST_MAX_CLIENTS=10")
   fold_item(test_fold_stream_read_only_server test_fold_stream 60 "FoldStreamReadOnlyServer.UploadIsRefusedDownloadIsServed")
 else()
   fold_item(test_fold_stream_without_kinds test_fold_stream 60 "FoldStreamWithoutKinds.*")
@@ -401,8 +401,9 @@ fold_item(test_fold_dba_reserve_moves test_fold_dba_reserve 60 "FoldDbaReserve.R
 
 # One broker in front of two databases: test_fold_two_databases.cpp, java/TwoDatabaseCancel.java.
 fold_binary(test_fold_two_databases CCI)
-foreach(test SessionsResolveObjectDomains SurvivorOfBrokerRestartHoldsItsSlot DatabaseDownOrUnknownIsItsOwnConnectError
-    CancelReachesOnlyItsSession BrokerHasNoCasProcess SlaveOnlyBrokerRefusesSession IdleSessionYieldsSlotAcrossDatabases
+foreach(test SessionsResolveObjectDomains SurvivorOfBrokerRestartHoldsNoSeatOfOtherDatabase
+    DatabaseDownOrUnknownIsItsOwnConnectError
+    CancelReachesOnlyItsSession BrokerHasNoCasProcess SlaveOnlyBrokerRefusesSession IdleSessionOfOtherDatabaseHoldsNothingUp
     StoppedServerHoldsUpOnlyItsDatabase BrokerChangerReachesSessionsOfBothServers BoundStringOfTwentyMebibytes)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_two_databases_${lower} test_fold_two_databases 60 "FoldTwoDatabases.${test}")

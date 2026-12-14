@@ -476,11 +476,12 @@ cm_direct_connect (const char *db_name, const char *user, const char *passwd, ch
   else if (head[0] == cubconn::adoption::PROTO_MAGIC)
     {
       int reason = 0;
+      cubconn::adoption::reject_body body;
 
       (void) cm_fd_read (fd, head, sizeof (head));
-      if (head[2] == sizeof (reason))
+      if (head[2] == sizeof (body) && cm_fd_read (fd, &body, sizeof (body)) == 0)
 	{
-	  (void) cm_fd_read (fd, &reason, sizeof (reason));
+	  reason = body.reason;
 	}
       if (reason == (int) cubconn::adoption::reject_reason::NOT_AUTHORIZED)
 	{

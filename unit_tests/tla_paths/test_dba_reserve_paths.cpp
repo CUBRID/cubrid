@@ -22,9 +22,11 @@
  *
  * The spec (tooling repository docs/tla/CBRD-27430-reserve, DbaReserve.tla) makes every action one section under
  * css_Conn_rule_lock, so the test's own thread takes the actions in the path's order and needs no actor:
- *   Admit       css_increment_num_conn_fold, as handle_handoff / handle_direct_connect take a session's seat
+ *   Admit       css_increment_num_conn_fold, as handle_handoff / handle_direct_connect take a session's seat (normal_only
+ *               for a connection whose login went back to its broker)
  *   Login       css_settle_fold_seat, as driver_session_run does once the login knows whether the user is in the
- *               DBA group
+ *               DBA group; for an SSL user outside it css_fold_seat_wait_begin and css_take_moved_fold_seat first
+ *   WaitEnd     the SSL wait's end: css_fold_seat_wait_end, then css_settle_fold_seat (registry_settle_seat)
  *   LoginFail   css_decrement_num_conn_fold with the seat the admission took (an undone adoption, a failed login)
  *   End, Kill   css_decrement_num_conn_fold with the seat the login left, as css_free_conn gives it back
  * A user of Users and Dbas is a broker session (a normal client type), of Admins an admin csql. After every step the
@@ -75,6 +77,7 @@ namespace
 	m_users = names (p.constant ("Users"));
 	m_dbas = names (p.constant ("Dbas"));
 	m_admins = names (p.constant ("Admins"));
+	m_ssl = names (p.constant ("SSL"));
 	for (const std::set<std::string> *s : { &m_users, &m_dbas, &m_admins })
 	  {
 	    for (const std::string &x : *s)
@@ -167,7 +170,7 @@ namespace
 	if (s.action == "Admit")
 	  {
 	    CSS_FOLD_SEAT seat;
-	    if (css_increment_num_conn_fold (type_of (x), &seat) == NO_ERROR)
+	    if (css_increment_num_conn_fold (type_of (x), m_known.count (x) != 0, &seat) == NO_ERROR)
 	      {
 		m_seat[x] = seat;
 		m_pc[x] = "adm";
@@ -179,6 +182,18 @@ namespace
 	    const bool reserve = m_seat[x] == CSS_FOLD_SEAT_DBA_RESERVE;
 	    const bool dba = m_dbas.count (x) != 0;
 	    std::string out = "kept";
+	    if (reserve && !dba && m_ssl.count (x) != 0 && css_fold_seat_wait_begin ())
+	      {
+		if (!css_take_moved_fold_seat (&m_seat[x]))
+		  {
+		    m_pc[x] = "wait";
+		    return true;
+		  }
+		css_fold_seat_wait_end ();
+		m_pc[x] = "in";
+		m_known.erase (x);
+		return true;
+	      }
 	    if (css_settle_fold_seat (&m_seat[x], dba) == NO_ERROR)
 	      {
 		m_pc[x] = "in";
@@ -189,6 +204,14 @@ namespace
 		m_pc[x] = "idle";
 		m_seat[x] = CSS_FOLD_SEAT_RULE;	// the seat was given back; css_free_conn of a later end has none
 		out = "cut";
+		if (m_ssl.count (x) == 0)
+		  {
+		    m_known.insert (x);	// a cleartext connection goes back to its broker
+		  }
+	      }
+	    if (out != "cut")
+	      {
+		m_known.erase (x);
 	      }
 	    // a reject path's step carries the recorded event's fields the model's state does not show
 	    auto ev_dba = s.state.find ("ev_dba");
@@ -203,11 +226,29 @@ namespace
 	      }
 	    return true;
 	  }
+	if (s.action == "WaitEnd")
+	  {
+	    css_fold_seat_wait_end ();
+	    if (css_settle_fold_seat (&m_seat[x], false) == NO_ERROR)
+	      {
+		m_pc[x] = "in";
+	      }
+	    else
+	      {
+		m_pc[x] = "idle";
+		m_seat[x] = CSS_FOLD_SEAT_RULE;
+	      }
+	    return true;
+	  }
 	if (s.action == "LoginFail" || s.action == "End" || s.action == "Kill" || s.action == "Rel")
 	  {
 	    css_decrement_num_conn_fold (type_of (x), m_seat[x]);
 	    m_pc[x] = "idle";
 	    m_seat[x] = CSS_FOLD_SEAT_RULE;
+	    if (s.action != "LoginFail")
+	      {
+		m_known.erase (x);
+	      }
 	    return true;
 	  }
 	why = " no code for action " + s.action;
@@ -268,7 +309,8 @@ namespace
       }
 
       const model_path::path &m_path;
-      std::set<std::string> m_users, m_dbas, m_admins;
+      std::set<std::string> m_users, m_dbas, m_admins, m_ssl;
+      std::set<std::string> m_known;	// connections whose login went back to their broker
       std::map<std::string, std::string> m_pc;	// idle, adm, in: what the code's results made of each connection
       std::map<std::string, CSS_FOLD_SEAT> m_seat;	// the conn flag the code keeps for each connection
   };

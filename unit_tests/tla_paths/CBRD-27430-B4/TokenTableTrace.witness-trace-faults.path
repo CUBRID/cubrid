@@ -2,7 +2,7 @@
 cfg TokenTableTrace.witness-trace-faults
 expect violation TraceNotDone
 violation Invariant TraceNotDone is violated.
-const ND = 2 NT = 2 NP = 2 NSid = 2 MaxSlots = 3 MaxConn = 7 MaxCrash = 1 MaxBR = 0 MaxKill = 1 MaxHang = 2 MaxCancel = 0 MaxOther = 0 Mutant = "none"
+const ND = 2 NT = 2 NP = 2 NSid = 2 MaxConn = 7 MaxCrash = 1 MaxBR = 0 MaxKill = 1 MaxHang = 2 MaxCancel = 0 MaxOther = 0 Mutant = "none"
 step 1 Init -
   ambPick=FALSE
   ans=TRUE:TRUE
@@ -18,6 +18,7 @@ step 1 Init -
   ddb=1
   dpc=idle
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=0
   hit=FALSE
@@ -31,7 +32,6 @@ step 1 Init -
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=TRUE
   refused=FALSE
   sinc=0:0
@@ -58,6 +58,7 @@ step 2 DStart 0
   ddb=2
   dpc=scan
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=0
   hit=FALSE
@@ -71,7 +72,6 @@ step 2 DStart 0
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -98,6 +98,7 @@ step 3 DScan 0 2
   ddb=2
   dpc=scan
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=1
   hit=FALSE
@@ -111,7 +112,6 @@ step 3 DScan 0 2
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -138,6 +138,7 @@ step 4 DScan 0 1
   ddb=2
   dpc=scan
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -151,7 +152,6 @@ step 4 DScan 0 1
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -178,6 +178,7 @@ step 5 DScanEnd 0
   ddb=2
   dpc=dial
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -191,7 +192,6 @@ step 5 DScanEnd 0
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -218,6 +218,7 @@ step 6 DDial 0
   ddb=2
   dpc=wait
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -231,7 +232,6 @@ step 6 DDial 0
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -258,6 +258,7 @@ step 7 DWait 0
   ddb=2
   dpc=send
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -271,7 +272,6 @@ step 7 DWait 0
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -298,6 +298,7 @@ step 8 DSendOk 0 2
   ddb=2
   dpc=idle
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -311,7 +312,6 @@ step 8 DSendOk 0 2
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -338,6 +338,7 @@ step 9 Hang 0 2
   ddb=2
   dpc=idle
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -351,7 +352,6 @@ step 9 Hang 0 2
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -378,6 +378,7 @@ step 10 DStart 0
   ddb=2
   dpc=dial
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -391,7 +392,6 @@ step 10 DStart 0
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -418,6 +418,7 @@ step 11 DDial 0
   ddb=2
   dpc=wait
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -431,7 +432,6 @@ step 11 DDial 0
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -458,6 +458,7 @@ step 12 DWait 0
   ddb=2
   dpc=send
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -471,7 +472,6 @@ step 12 DWait 0
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -498,6 +498,7 @@ step 13 Kill 0 2
   ddb=2
   dpc=send
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -511,7 +512,6 @@ step 13 Kill 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=TRUE
   refused=FALSE
   sinc=0:0
@@ -538,6 +538,7 @@ step 14 DSendNo 0
   ddb=2
   dpc=idle
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -551,7 +552,6 @@ step 14 DSendNo 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=TRUE
   refused=FALSE
   sinc=0:0
@@ -578,6 +578,7 @@ step 15 DStart 0
   ddb=1
   dpc=scan
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -591,7 +592,6 @@ step 15 DStart 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -618,6 +618,7 @@ step 16 DScan 0
   ddb=1
   dpc=scan
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -631,7 +632,6 @@ step 16 DScan 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -658,6 +658,7 @@ step 17 DScan 0
   ddb=1
   dpc=scan
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -671,7 +672,6 @@ step 17 DScan 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -698,6 +698,7 @@ step 18 DScanEnd 0
   ddb=1
   dpc=dial
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -711,7 +712,6 @@ step 18 DScanEnd 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -738,6 +738,7 @@ step 19 DDial 0
   ddb=1
   dpc=wait
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -751,7 +752,6 @@ step 19 DDial 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -778,6 +778,7 @@ step 20 DWait 0
   ddb=1
   dpc=send
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -791,7 +792,6 @@ step 20 DWait 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -818,6 +818,7 @@ step 21 DSendOk 0 1
   ddb=1
   dpc=idle
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -831,7 +832,6 @@ step 21 DSendOk 0 1
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -858,6 +858,7 @@ step 22 SEnd 0 1
   ddb=1
   dpc=idle
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -871,7 +872,6 @@ step 22 SEnd 0 1
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -898,6 +898,7 @@ step 23 Hang 0 2
   ddb=1
   dpc=idle
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -911,7 +912,6 @@ step 23 Hang 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -938,6 +938,7 @@ step 24 DStart 0
   ddb=2
   dpc=dial
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=2
   hit=FALSE
@@ -951,7 +952,6 @@ step 24 DStart 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -978,6 +978,7 @@ step 25 DDial 0 2
   ddb=2
   dpc=wait
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=3
   hit=FALSE
@@ -991,7 +992,6 @@ step 25 DDial 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -1018,6 +1018,7 @@ step 26 DWait 0
   ddb=2
   dpc=send
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=3
   hit=FALSE
@@ -1031,7 +1032,6 @@ step 26 DWait 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -1058,6 +1058,7 @@ step 27 DSendOk 0 2
   ddb=2
   dpc=idle
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=3
   hit=FALSE
@@ -1071,7 +1072,6 @@ step 27 DSendOk 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -1098,6 +1098,7 @@ step 28 SEnd 0 2
   ddb=2
   dpc=idle
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=3
   hit=FALSE
@@ -1111,7 +1112,6 @@ step 28 SEnd 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -1138,6 +1138,7 @@ step 29 SCrash 0 2
   ddb=2
   dpc=idle
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=3
   hit=FALSE
@@ -1151,7 +1152,6 @@ step 29 SCrash 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:0
@@ -1178,6 +1178,7 @@ step 30 RDie 0 2
   ddb=2
   dpc=idle
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=3
   hit=FALSE
@@ -1191,7 +1192,6 @@ step 30 RDie 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=TRUE
   refused=FALSE
   sinc=0:0
@@ -1218,6 +1218,7 @@ step 31 SRestart 0 2
   ddb=2
   dpc=idle
   dport=2
+  drawTaken=FALSE
   dupReg=FALSE
   gen=3
   hit=FALSE
@@ -1231,7 +1232,6 @@ step 31 SRestart 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=TRUE
   refused=FALSE
   sinc=0:1
@@ -1258,6 +1258,7 @@ step 32 DStart 0
   ddb=2
   dpc=scan
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=3
   hit=FALSE
@@ -1271,7 +1272,6 @@ step 32 DStart 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1298,6 +1298,7 @@ step 33 DScan 0 2
   ddb=2
   dpc=scan
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1311,7 +1312,6 @@ step 33 DScan 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1338,6 +1338,7 @@ step 34 DScan 0
   ddb=2
   dpc=scan
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1351,7 +1352,6 @@ step 34 DScan 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1378,6 +1378,7 @@ step 35 DScanEnd 0
   ddb=2
   dpc=dial
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1391,7 +1392,6 @@ step 35 DScanEnd 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1418,6 +1418,7 @@ step 36 DDial 0
   ddb=2
   dpc=wait
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1431,7 +1432,6 @@ step 36 DDial 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1458,6 +1458,7 @@ step 37 DWait 0
   ddb=2
   dpc=send
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1471,7 +1472,6 @@ step 37 DWait 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1498,6 +1498,7 @@ step 38 DSendOk 0 2
   ddb=2
   dpc=idle
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1511,7 +1512,6 @@ step 38 DSendOk 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1538,6 +1538,7 @@ step 39 SEnd 0 2
   ddb=2
   dpc=idle
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1551,7 +1552,6 @@ step 39 SEnd 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1578,6 +1578,7 @@ step 40 DStart 0
   ddb=2
   dpc=dial
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1591,7 +1592,6 @@ step 40 DStart 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1618,6 +1618,7 @@ step 41 DDial 0
   ddb=2
   dpc=wait
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1631,7 +1632,6 @@ step 41 DDial 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1658,6 +1658,7 @@ step 42 DWait 0
   ddb=2
   dpc=send
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1671,7 +1672,6 @@ step 42 DWait 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1698,6 +1698,7 @@ step 43 DSendOk 0 2
   ddb=2
   dpc=idle
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1711,7 +1712,6 @@ step 43 DSendOk 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1738,6 +1738,7 @@ step 44 SEnd 0 2
   ddb=2
   dpc=idle
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1751,7 +1752,6 @@ step 44 SEnd 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1778,6 +1778,7 @@ step 45 DStart 0
   ddb=2
   dpc=dial
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1791,7 +1792,6 @@ step 45 DStart 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1818,6 +1818,7 @@ step 46 DDial 0
   ddb=2
   dpc=wait
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1831,7 +1832,6 @@ step 46 DDial 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1858,6 +1858,7 @@ step 47 DWait 0
   ddb=2
   dpc=send
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1871,7 +1872,6 @@ step 47 DWait 0
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1898,6 +1898,7 @@ step 48 DSendOk 0 2
   ddb=2
   dpc=idle
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1911,7 +1912,6 @@ step 48 DSendOk 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1
@@ -1938,6 +1938,7 @@ step 49 SEnd 0 2
   ddb=2
   dpc=idle
   dport=1
+  drawTaken=FALSE
   dupReg=FALSE
   gen=4
   hit=FALSE
@@ -1951,7 +1952,6 @@ step 49 SEnd 0 2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  overCap=FALSE
   pending=FALSE
   refused=FALSE
   sinc=0:1

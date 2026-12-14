@@ -2,7 +2,7 @@
 cfg DbaReserve.witness-admin-reserved
 expect violation NotAdminRes
 violation Invariant NotAdminRes is violated.
-const Users = {u1, u2} Dbas = {d1} Admins = {t1, t2} MaxN = 1 R = 1 MaxRounds = 2 MaxKill = 1 Mutant = "none"
+const Users = {u1, u2} Dbas = {d1} Admins = {t1, t2} SSL = {} MaxN = 1 R = 1 MaxRounds = 2 MaxKill = 1 Mutant = "none"
 step 1 Init -
   adminRes=FALSE
   badCut=FALSE
@@ -13,8 +13,15 @@ step 1 Init -
   cnt.n=0
   cnt.rc=0
   cut=FALSE
+  dbaBlocked=FALSE
   dbaMoved=FALSE
   kills=0
+  known.d1=FALSE
+  known.t1=FALSE
+  known.t2=FALSE
+  known.u1=FALSE
+  known.u2=FALSE
+  knownRes=FALSE
   moved=FALSE
   pc.d1=idle
   pc.t1=idle
@@ -32,6 +39,8 @@ step 1 Init -
   seat.t2=none
   seat.u1=none
   seat.u2=none
+  waited=FALSE
+  waiters=0
 step 2 Admit u1 n,u1
   adminRes=FALSE
   badCut=FALSE
@@ -42,8 +51,15 @@ step 2 Admit u1 n,u1
   cnt.n=1
   cnt.rc=0
   cut=FALSE
+  dbaBlocked=FALSE
   dbaMoved=FALSE
   kills=0
+  known.d1=FALSE
+  known.t1=FALSE
+  known.t2=FALSE
+  known.u1=FALSE
+  known.u2=FALSE
+  knownRes=FALSE
   moved=FALSE
   pc.d1=idle
   pc.t1=idle
@@ -61,6 +77,8 @@ step 2 Admit u1 n,u1
   seat.t2=none
   seat.u1=normal
   seat.u2=none
+  waited=FALSE
+  waiters=0
 step 3 Admit t1 a,t1
   adminRes=TRUE
   badCut=FALSE
@@ -71,8 +89,15 @@ step 3 Admit t1 a,t1
   cnt.n=1
   cnt.rc=0
   cut=FALSE
+  dbaBlocked=FALSE
   dbaMoved=FALSE
   kills=0
+  known.d1=FALSE
+  known.t1=FALSE
+  known.t2=FALSE
+  known.u1=FALSE
+  known.u2=FALSE
+  knownRes=FALSE
   moved=FALSE
   pc.d1=idle
   pc.t1=adm
@@ -90,3 +115,5 @@ step 3 Admit t1 a,t1
   seat.t2=none
   seat.u1=normal
   seat.u2=none
+  waited=FALSE
+  waiters=0
