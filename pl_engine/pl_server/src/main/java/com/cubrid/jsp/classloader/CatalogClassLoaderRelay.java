@@ -60,11 +60,9 @@ public class CatalogClassLoaderRelay extends ClassLoader {
         // name because
         //   . it does not call defineClass(), and
         //   . JVM does not call loadClass on it, but only the application code does.
-        // This overriding is only to check the assertion. TODO: remove this overriding after some
-        // time.
-
         assert findLoadedClass(name) == null
                 : "CatalogClassLoaderRelay may not be an initiating class loader for " + name;
+
         Class<?> ret = super.loadClass(name);
         if (unitKey != null) {
             // a unit recompiled to a new class replaces its old one, as in unitClassLoaders
