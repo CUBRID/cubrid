@@ -3013,6 +3013,60 @@ css_send_req_with_large_buffer (CSS_CONN_ENTRY *conn, int request, unsigned shor
 #endif /* SERVER_MODE */
  }
 
+#if defined (SERVER_MODE)
+ /*
+  * css_conn_entry::attach_tran_index () - run the requests of this connection in the transaction of another
+  *   connection, until detach_tran_index ()
+  *
+  * Note: the connection keeps the index the server assigned it (get_tran_index ()); only the requests it sends
+  *   while attached run in the other transaction (get_request_tran_index ()). The caller keeps that transaction
+  *   alive while the connection is attached. section_owner is the thread that reserved the parallel worker the
+  *   connection serves.
+  */
+ void
+ css_conn_entry::attach_tran_index (int tran_index, THREAD_ENTRY *section_owner)
+ {
+   assert (tran_index > LOG_SYSTEM_TRAN_INDEX && attached_tran_index == NULL_TRAN_INDEX);
+   attached_section_owner = section_owner;
+   attached_tran_index = tran_index;
+ }
+
+ void
+ css_conn_entry::detach_tran_index (void)
+ {
+   attached_tran_index = NULL_TRAN_INDEX;
+   attached_section_owner = NULL;
+ }
+
+ /*
+  * css_conn_entry::get_attached_section_owner () - the thread that reserved the parallel worker this connection
+  *   serves while attached: it waits for that worker, so it lives as long as the connection is attached
+  */
+ THREAD_ENTRY *
+ css_conn_entry::get_attached_section_owner (void) const
+ {
+   return attached_section_owner;
+ }
+
+ bool
+ css_conn_entry::is_attached (void) const
+ {
+   return attached_tran_index != NULL_TRAN_INDEX;
+ }
+
+ /*
+  * css_conn_entry::get_request_tran_index () - the index a request of this connection runs in: the one it is
+  *   attached to, or its own
+  */
+ int
+ css_conn_entry::get_request_tran_index (void)
+ {
+   int tran_index = attached_tran_index;
+
+   return tran_index != NULL_TRAN_INDEX ? tran_index : get_tran_index ();
+ }
+#endif /* SERVER_MODE */
+
  void
  css_conn_entry::add_pending_request ()
  {
@@ -3053,6 +3107,12 @@ css_send_req_with_large_buffer (CSS_CONN_ENTRY *conn, int request, unsigned shor
  css_conn_entry::has_working_task () const
  {
    return working_task_count > 0;
+ }
+
+ size_t
+ css_conn_entry::get_working_task_count () const
+ {
+   return working_task_count.load ();
  }
 
  void

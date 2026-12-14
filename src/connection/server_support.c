@@ -535,6 +535,7 @@ css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_r
   int request, rc, size = 0;
   char *buffer = NULL;
   int local_tran_index;
+  int request_tran_index;
   int status = CSS_UNPLANNED_SHUTDOWN;
 
   assert (thread_ref.conn_entry == &conn_ref);
@@ -544,8 +545,9 @@ css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_r
   rc = css_receive_request (&conn_ref, &rid, &request, &size);
   if (rc == NO_ERRORS)
     {
-      /* 1. change thread's transaction id to this connection's */
-      thread_ref.tran_index = conn_ref.get_tran_index ();
+      /* 1. change thread's transaction id to this connection's, or to the one the connection is attached to */
+      request_tran_index = conn_ref.get_request_tran_index ();
+      thread_ref.tran_index = request_tran_index;
 
       pthread_mutex_unlock (&thread_ref.tran_index_lock);
 
@@ -562,7 +564,7 @@ css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_r
 
       eid = css_return_eid_from_conn (&conn_ref, rid);
       /* 2. change thread's client, rid, tran_index for this request */
-      css_set_thread_info (&thread_ref, conn_ref.client_id, eid, conn_ref.get_tran_index (), request);
+      css_set_thread_info (&thread_ref, conn_ref.client_id, eid, request_tran_index, request);
 
       /* 3. Call server_request() function */
       status = css_Server_request_handler (&thread_ref, eid, request, size, buffer);

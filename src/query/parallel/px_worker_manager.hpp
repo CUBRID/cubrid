@@ -31,6 +31,12 @@
 
 #include "thread_entry_task.hpp"	/* cubthread::entry_task */
 
+// pl_session.hpp
+namespace cubpl
+{
+  class session;
+}
+
 namespace parallel_query
 {
   class worker_manager
@@ -49,12 +55,21 @@ namespace parallel_query
       {
 	return m_reserved_workers;
       }
+      /* the helper connections set aside for the workers (cubpl::session::reserve_callback_channels ()) are
+       * given back with them */
+      void hold_callback_channels (cubpl::session *session, int count);
+      bool holds_callback_channels () const
+      {
+	return m_reserved_channels > 0;
+      }
 
     private:
       std::atomic<int> m_active_tasks;
       int m_reserved_workers;
       cubthread::entry *m_reserver;	/* the reserving thread */
       int m_tran_index;		/* the reserving thread's: its parallel section is open while workers are reserved */
+      cubpl::session *m_channel_session;
+      int m_reserved_channels;
 
       worker_manager (const worker_manager &) = delete;
       worker_manager &operator= (const worker_manager &) = delete;

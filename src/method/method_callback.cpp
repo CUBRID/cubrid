@@ -225,6 +225,9 @@ namespace cubmethod
       case METHOD_CALLBACK_CHANGE_RIGHTS:
 	error = change_rights (unpacker);
 	break;
+      case METHOD_CALLBACK_START_HELPERS:
+	error = start_helpers (unpacker);
+	break;
       default:
 	assert (false);
 	error = ER_FAILED;
@@ -1275,6 +1278,32 @@ exit:
     // no response
 
     return error;
+  }
+
+  static helper_starter Helper_starter = nullptr;
+
+  void
+  set_helper_starter (helper_starter starter)
+  {
+    Helper_starter = starter;
+  }
+
+  int
+  callback_handler::start_helpers (packing_unpacker &unpacker)
+  {
+    int count;
+    int started = 0;
+
+    unpacker.unpack_int (count);
+    if (Helper_starter != nullptr)
+      {
+	started = Helper_starter (count);
+      }
+
+#if defined (CS_MODE)
+    xs_pack_and_queue (METHOD_RESPONSE_SUCCESS, started);
+#endif
+    return NO_ERROR;
   }
 
 //////////////////////////////////////////////////////////////////////////

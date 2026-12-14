@@ -28,7 +28,9 @@
 #include "px_worker_manager_global.hpp"
 
 #include "lock_manager.h"
+#include "log_impl.h"
 #include "memory_alloc.h"
+#include "pl_session.hpp"
 #include "thread_manager.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -41,7 +43,9 @@ namespace parallel_query
     : m_active_tasks (0),
       m_reserved_workers (0),
       m_reserver (nullptr),
-      m_tran_index (NULL_TRAN_INDEX)
+      m_tran_index (NULL_TRAN_INDEX),
+      m_channel_session (nullptr),
+      m_reserved_channels (0)
   {
   }
 
@@ -54,14 +58,21 @@ namespace parallel_query
   {
     assert (num_workers > 0);
 
+    THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+    assert (thread_p != nullptr);
+
+    /* one level of parallel execution: the statement a helper connection runs is the SQL of a stored procedure that
+     * a parallel worker calls, so it runs serially */
+    if (thread_p->conn_entry != nullptr && thread_p->conn_entry->is_attached ())
+      {
+	return nullptr;
+      }
+
     int reserved = worker_manager_global::get_manager().try_reserve_workers (num_workers);
     if (reserved == 0)
       {
 	return nullptr;
       }
-
-    THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
-    assert (thread_p != nullptr);
 
     worker_manager *manager = (worker_manager *) db_private_alloc (thread_p, sizeof (worker_manager));
     if (manager == nullptr)
@@ -84,6 +95,15 @@ namespace parallel_query
     return manager;
   }
 
+  void worker_manager::hold_callback_channels (cubpl::session *session, int count)
+  {
+    assert (m_reserved_channels == 0 && count > 0);
+    m_channel_session = session;
+    m_reserved_channels = count;
+    /* by the reserver: it holds the execution token of the transaction */
+    LOG_FIND_TDES (m_tran_index)->helper_sections++;
+  }
+
   void worker_manager::release_workers ()
   {
     if (m_reserved_workers == 0)
@@ -92,6 +112,12 @@ namespace parallel_query
       }
 
     wait_workers ();
+    if (m_reserved_channels > 0)
+      {
+	m_channel_session->unreserve_callback_channels (m_reserved_channels);
+	m_reserved_channels = 0;
+	LOG_FIND_TDES (m_tran_index)->helper_sections--;
+      }
     lock_group_section_end (m_tran_index);
 
     worker_manager_global::get_manager().release_workers (m_reserved_workers);

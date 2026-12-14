@@ -356,6 +356,13 @@ exit:
     int error = NO_ERROR;
     int is_restore = (auth_name == NULL) ? 1 : 0;
 
+#if defined (SERVER_MODE)
+    if (m_stack->defer_exec_rights (auth_name))
+      {
+	return NO_ERROR;
+      }
+#endif
+
     if (is_restore == 0)
       {
 	error = m_stack->send_data_to_client_no_reply (METHOD_CALLBACK_CHANGE_RIGHTS, is_restore,

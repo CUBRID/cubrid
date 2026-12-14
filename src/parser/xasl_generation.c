@@ -30953,6 +30953,10 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 
   scan_check_parallel_scan_possible (xasl);
   check_parallel_subquery_possible (xasl);
+  if (check_section_member_executable (xasl))
+    {
+      xasl->stmt_flags |= XASL_STMT_SECTION_MEMBER;
+    }
 
   /* fill in XASL cache related information */
   if (xasl)

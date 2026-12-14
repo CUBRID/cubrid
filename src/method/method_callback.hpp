@@ -115,6 +115,9 @@ namespace cubmethod
       /* handle auth */
       int change_rights (packing_unpacker &unpacker);
 
+      /* helper connections */
+      int start_helpers (packing_unpacker &unpacker);
+
       /* ported from cas_handle */
       query_handler *new_query_handler ();
       void keep_compilation (query_handler *handler);
@@ -137,6 +140,12 @@ namespace cubmethod
   //////////////////////////////////////////////////////////////////////////
 
   EXPORT_IMPORT callback_handler *get_callback_handler (void);
+
+  /* how a client starts helper connections for its session, when a parallel scan of the server asks
+   * (METHOD_CALLBACK_START_HELPERS): given how many are wanted, it returns how many it started. A client that sets
+   * none starts none. */
+  typedef int (*helper_starter) (int count);
+  EXPORT_IMPORT void set_helper_starter (helper_starter starter);
 
   /* the statement cache a client lends to the SQL its stored routines prepare (stmt_cache::store) */
   struct stmt_cache_ops

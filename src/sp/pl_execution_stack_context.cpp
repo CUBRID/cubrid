@@ -35,6 +35,8 @@ namespace cubpl
   execution_stack::execution_stack (cubthread::entry *thread_p, session *sess)
     : m_id ((std::uint64_t) this)
     , m_thread_p (thread_p)
+    , m_session (sess)
+    , m_chain (thread_p != nullptr ? thread_p->conn_entry : nullptr)
     , m_connection {nullptr}
     , m_client_header (-1,  METHOD_REQUEST_CALLBACK /* default */)
     , m_java_header (-1,  SP_CODE_INTERNAL_JDBC /* default */)
@@ -48,6 +50,117 @@ namespace cubpl
 		      && thread_p->m_px_orig_thread_entry != thread_p);
     m_client_header.id = sess->get_id ();
     m_java_header.id = sess->get_id ();
+
+    m_channel = nullptr;
+    m_deferred_auth = nullptr;
+  }
+
+#if defined (SERVER_MODE)
+  /*
+   * execution_stack::defer_exec_rights () - leave the change of the execution rights to the time the stack takes
+   *   its channel
+   *   return: true if the change is left (the caller does not send it)
+   *   auth_name (in): the rights to change to, or NULL to restore them
+   *
+   * Note: the rights are changed in the client that answers the callbacks, which a stack of a px worker has only
+   *   from its first callback on. A procedure that sends none changes no rights and takes no channel.
+   */
+  bool
+  execution_stack::defer_exec_rights (const char *auth_name)
+  {
+    if (!m_is_px_worker || m_channel != nullptr)
+      {
+	return false;
+      }
+    m_deferred_auth = auth_name;
+    return true;
+  }
+
+  /* The helper connection a px worker has taken, and the session it is of. The worker takes one at the first
+   * callback of a stored procedure it calls and keeps it over its later calls, to the end of its task
+   * (release_worker_channel ()): the scan set one aside for each of its workers
+   * (session::reserve_callback_channels ()). */
+  struct worker_channel
+  {
+    session *sess;
+    callback_channel *channel;
+  };
+  static thread_local worker_channel tl_worker_channel = { nullptr, nullptr };
+
+  /* a stack of a px worker takes the helper connection of its worker at its first callback, and changes the execution
+   * rights there. Out of session::m_mutex_stack: the worker may wait for a channel, and what has one takes that
+   * mutex.
+   *   return: false if the session has no channel or the thread is interrupted */
+  bool
+  execution_stack::claim_channel ()
+  {
+    assert (m_is_px_worker && m_channel == nullptr);
+    if (tl_worker_channel.channel == nullptr)
+      {
+	callback_channel *channel = m_session->claim_callback_channel (m_thread_p);
+	if (channel == nullptr)
+	  {
+	    return false;
+	  }
+	tl_worker_channel = { m_session, channel };
+      }
+    assert (tl_worker_channel.sess == m_session);
+    m_channel = tl_worker_channel.channel;
+
+    if (m_deferred_auth != nullptr)
+      {
+	cubmethod::header header (m_client_header.id, METHOD_REQUEST_CALLBACK);
+	(void) send_through_channel (pack_data (header, METHOD_CALLBACK_CHANGE_RIGHTS, 0, std::string (m_deferred_auth)));
+	m_deferred_auth = nullptr;
+      }
+    return true;
+  }
+
+  int
+  execution_stack::send_through_channel (const cubmem::extensible_block &mem)
+  {
+    return xs_channel_send (m_channel->conn, m_channel->rid, mem);
+  }
+
+  int
+  execution_stack::send_through_channel (const xs_callback_func &func, const cubmem::extensible_block &mem)
+  {
+    return xs_channel_send_and_receive (m_thread_p, m_channel->conn, m_channel->rid, func, mem);
+  }
+
+#endif
+
+  /*
+   * release_worker_channel () - a px worker gives back the helper connection it has taken, if any, at the end of its
+   *   task
+   */
+  void
+  release_worker_channel (cubthread::entry *thread_p)
+  {
+#if defined (SERVER_MODE)
+    if (tl_worker_channel.channel == nullptr)
+      {
+	return;
+      }
+
+    auto ignore_reply = [] (cubmem::block &)
+    {
+      return NO_ERROR;
+    };
+
+    /* The helper may still be handling the callbacks that wait for no reply, and what they make it request runs in
+     * the transaction of the worker. Its answer to this one tells that it has sent all of those requests; the
+     * session waits for them to end before the connection leaves the transaction. The error of the worker, if any,
+     * is kept. */
+    er_stack_push ();
+    cubmethod::header header (tl_worker_channel.sess->get_id (), METHOD_REQUEST_SYNC);
+    (void) xs_channel_send_and_receive (thread_p, tl_worker_channel.channel->conn, tl_worker_channel.channel->rid,
+					ignore_reply, pack_data (header));
+    er_stack_pop ();
+
+    tl_worker_channel.sess->release_callback_channel (tl_worker_channel.channel);
+    tl_worker_channel = { nullptr, nullptr };
+#endif
   }
 
   int

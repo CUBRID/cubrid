@@ -317,6 +317,7 @@ set(CUB_CAS_SOURCES
   ${BROKER_DIR}/cas.c
   ${BROKER_DIR}/cas_function.c
   ${BROKER_DIR}/cas_execute.c
+  ${BROKER_DIR}/cas_helper.c
   ${BROKER_DIR}/cas_str_like.c
   ${BROKER_DIR}/cas_xa.c
   ${BROKER_DIR}/cas_schema_info.c

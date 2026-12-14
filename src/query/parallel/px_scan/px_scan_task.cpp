@@ -41,6 +41,7 @@
 #include "query_opfunc.h"
 #include "scope_exit.hpp"
 #include "page_buffer.h"
+#include "pl_session.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -57,6 +58,11 @@ namespace parallel_scan
 	{
 	  m_result_handler->signal_worker_done ();
 	}
+    });
+    /* the helper connection that the stored procedures of this task took (ACCESS_SPEC_FLAG_PARALLEL_NEEDS_HELPER) */
+    auto channel_guard = make_scope_exit ([&thread_ref] ()
+    {
+      cubpl::release_worker_channel (&thread_ref);
     });
     err_code = initialize (thread_ref);
     if (err_code != NO_ERROR)

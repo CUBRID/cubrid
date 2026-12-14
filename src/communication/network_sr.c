@@ -44,6 +44,7 @@
 #include "network.h"
 #include "network_interface_sr.h"
 #include "perf_monitor.h"
+#include "pl_session.hpp"
 #include "query_list.h"
 #include "release_string.h"
 #include "server_support.h"
@@ -789,6 +790,10 @@ net_server_init (void)
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = spl_call;
 
+  /* no IN_TRANSACTION: the helper connection waits here in no transaction of its own */
+  req_p = &net_Requests[NET_SERVER_PL_SERVE_CALLBACK];
+  req_p->processing_function = spl_serve_callback;
+
   req_p = &net_Requests[NET_SERVER_SUPPLEMENT_STMT];
   req_p->processing_function = slog_supplement_statement;
 
@@ -1021,7 +1026,9 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 
       thread_p->push_resource_tracks ();
 
-      if (conn->invalidate_snapshot != 0)
+      /* the snapshot of the transaction an attached connection runs in belongs to the statement of that
+       * transaction, which reads with it now */
+      if (conn->invalidate_snapshot != 0 && !conn->is_attached ())
 	{
 	  logtb_invalidate_snapshot_data (thread_p);
 	}
@@ -1040,6 +1047,7 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
     }
 
 end:
+  cubpl::end_channel_request (thread_p);
   logtb_exec_end (thread_p);
 
   if (buffer != NULL && size > 0)

@@ -63,7 +63,10 @@
 #include "cas_net_buf.h"
 #include "query_replace.h"
 #include "cas_execute.h"
+#include "cas_helper.h"
 #include "connection_support.hpp"
+#include "method_callback.hpp"
+#include "network_interface_cl.h"
 #include "broker_process_size.h"
 #include "cas_ssl.h"
 #include "release_string.h"
@@ -218,6 +221,7 @@ static int cas_db_connect (SOCKET client_sock_fd, const char *db_name, const cha
 static void cas_post_db_connect (void *context, struct timeval *cas_start_time, int shm_as_index, int client_ip_addr,
 				 char *db_name, char *db_user, const char *url, bool is_new_connection);
 static void cas_cleanup_session (void);
+static FN_RETURN cas_serve_helper (void);
 
 /* Protocol functions */
 static void cas_send_connect_reply_to_driver (T_BROKER_VERSION protocol, SOCKET client_sock_fd, char *cas_info);
@@ -292,6 +296,7 @@ cas_init_specific (void)
   qr_init (shm_appl);
 #endif
   ux_stmt_cache_lend_to_routines ();
+  cubmethod::set_helper_starter (ux_start_helpers);
   return 0;
 }
 
@@ -372,6 +377,7 @@ cas_main (void)
     .process_request = process_request,
     .set_session_id = cas_set_session_id,
     .send_connect_reply = cas_send_connect_reply_to_driver,
+    .serve_helper = cas_serve_helper,
     .context = NULL
   };
 
@@ -639,6 +645,45 @@ cas_cleanup_session (void)
       as_info->reset_flag = FALSE;
       cas_set_db_connect_status (-1);	/* DB_CONNECTION_STATUS_RESET */
     }
+}
+
+/*
+ * cas_serve_helper () - serve the session of the client, a CAS of this broker, as a helper connection of it: run
+ *			 the SQL of the stored procedures that the parallel workers of that session call
+ *
+ * return : FN_CLOSE_CONN, or FN_KEEP_SESS to keep the session at cas_cleanup_session ()
+ *
+ * Note: the client connected with its own session (cas_set_session_id ()), and this CAS has the state the session
+ *	 keeps for its client (ux_restore_session_state ()). The server sends this CAS back when the request that
+ *	 asked for helper connections ends. This CAS then takes a session of its own again: ending the session at
+ *	 cas_cleanup_session () must not end the one it served.
+ */
+static FN_RETURN
+cas_serve_helper (void)
+{
+  /* the server gives a session of its own to a connection it does not let into the one asked for */
+  if (!cas_check_session_renewed (db_get_session_id ()))
+    {
+      return FN_CLOSE_CONN;
+    }
+
+  cas_log_write_and_end (0, false, "helper connection of session %u", db_get_session_id ());
+  /* shown as BUSY by the broker monitor, not as one that waits for a request of its client */
+  strcpy (as_info->log_msg, "helper connection");
+  as_info->fn_status = FN_STATUS_BUSY;
+  if (db_commit_transaction () == NO_ERROR)
+    {
+      (void) pl_serve_callback ();
+    }
+  as_info->log_msg[0] = '\0';
+  cas_log_write_and_end (0, false, "helper connection sent back");
+
+  if (ux_leave_session () < 0)
+    {
+      as_info->reset_flag = TRUE;
+      return FN_KEEP_SESS;
+    }
+  return FN_CLOSE_CONN;
 }
 
 static int
@@ -1352,6 +1397,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
   er_stmt_fail_begin (&stmt_fail_saved);
   ux_reset_executed ();
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
+  cas_helper_release ();
   if (fn_ret == FN_KEEP_CONN)
     {
       cas_apply_stmt_fail (func_code, net_buf, req_info);

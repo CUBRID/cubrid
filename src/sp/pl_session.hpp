@@ -48,6 +48,9 @@ namespace cubthread
   class entry;
 }
 
+// connection_defs.h
+struct css_conn_entry;
+
 namespace cubmethod
 {
   struct db_parameter_info;
@@ -103,6 +106,18 @@ namespace cubpl
     void unpack (cubpacking::unpacker &deserializator) override;
     size_t get_packed_size (cubpacking::packer &serializator, std::size_t start_offset) const override;
   };
+
+  /* A helper connection of the session, waiting in the request rid (session::serve_callback_channel ()). A stack
+   * that a parallel worker of the session opens takes it, and sends its callbacks through it. */
+  struct callback_channel
+  {
+    css_conn_entry *conn;
+    unsigned int rid;
+    bool in_use;
+    bool sent_back;		/* no request that asked the client for channels (session::request_callback_channels ())
+				 * is left: the connection goes back to the client */
+  };
+
   class session
   {
     public:
@@ -136,6 +151,16 @@ namespace cubpl
       /* connection management */
       connection_view claim_connection ();
       void release_connection (connection_view &conn);
+
+#if defined (SERVER_MODE)
+      /* callback channels: the helper connections of the session */
+      void serve_callback_channel (cubthread::entry *thread_p, unsigned int rid);
+      callback_channel *claim_callback_channel (cubthread::entry *thread_p);
+      void release_callback_channel (callback_channel *channel);
+      int reserve_callback_channels (cubthread::entry *thread_p, int count, int min_count);
+      void unreserve_callback_channels (int count);
+      void end_channel_request ();
+#endif
 
       /* thread */
       bool is_thread_involved (thread_id_t id);
@@ -180,6 +205,8 @@ namespace cubpl
     private:
       void destroy_pl_context_jvm ();
 
+      int chain_depth (const void *chain);
+
       /* px worker execution: registered in m_stack_map, kept out of the ordered stack */
       execution_stack *create_px_stack (cubthread::entry *thread_p);
       void destroy_px_stack (const PL_STACK_ID sid);
@@ -198,10 +225,25 @@ namespace cubpl
       std::condition_variable m_cond_target_stack_at_top;
       std::condition_variable m_cond_pl_session_done;
 
+      /* the channels and their in_use: a channel taken, given back, added or removed is told on the condition */
+      std::mutex m_mutex_channel;
+      std::condition_variable m_cond_channel;
+      std::vector <callback_channel *> m_channels;
+      int m_channels_reserved;	/* of m_channels, for the workers of parallel scans (reserve_callback_channels ()) */
+      int m_channel_requests;	/* the requests in progress that asked the client for channels */
+
+#if defined (SERVER_MODE)
+      int count_free_channels ();
+      int request_callback_channels (cubthread::entry *thread_p, int count);
+#endif
+
       std::unordered_set <QUERY_ID> m_session_cursors;
       std::map <QUERY_ID, int> m_session_handler_map;
 
       exec_stack_map_type m_stack_map; // method executor storage
+      /* The ordered stack: the calls nested through SQL, in the order they began. The calls of one connection make
+       * a chain, each nested in the one before it. The connection of the session has one, and so has each helper
+       * connection, which serves a call of a parallel worker; the chains do not wait for each other. */
       exec_stack_id_type m_exec_stack; // runtime stack (implemented using vector)
 
       cursor_map_type m_cursor_map; // server-side cursor storage
@@ -233,6 +275,10 @@ namespace cubpl
 
   /* global interface */
   session *get_session ();
+
+  /* a px worker gives back the helper connection it took for the stored procedures it called, at the end of its task */
+  void release_worker_channel (cubthread::entry *thread_p);
+  void end_channel_request (cubthread::entry *thread_p);
 } // cubmethod
 
 // alias declaration for legacy C files

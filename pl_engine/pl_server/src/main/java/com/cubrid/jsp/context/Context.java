@@ -46,6 +46,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Map;
 import java.util.Properties;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class Context {
@@ -58,8 +59,13 @@ public class Context {
     // charset
     private Charset sessionCharset = null;
 
-    // single server-side connection per Context
-    private CUBRIDServerSideConnection connection = null;
+    // The server-side connection of each thread executing for this Context. A session executes on
+    // several threads at once when a px worker runs SQL through a helper connection, and a
+    // connection keeps state two of them cannot share: the buffer its requests are packed in and
+    // its open statements. Weak keys, as an ExecuteThread ends with its socket. Accessed under
+    // this monitor.
+    private final Map<Thread, CUBRIDServerSideConnection> connections =
+            new WeakHashMap<Thread, CUBRIDServerSideConnection>();
 
     // CAS client information connecting with this Context
     private Properties clientInfo = null;
@@ -98,15 +104,20 @@ public class Context {
     }
 
     public synchronized Connection getConnection(Properties prop) {
-        if (this.connection == null) {
-            this.connectionInfo = prop;
-            this.connection = new CUBRIDServerSideConnection(this);
+        Thread thread = Thread.currentThread();
+        CUBRIDServerSideConnection connection = connections.get(thread);
+        if (connection == null) {
+            if (connections.isEmpty()) {
+                this.connectionInfo = prop;
+            }
+            connection = new CUBRIDServerSideConnection(this);
+            connections.put(thread, connection);
         }
         return connection;
     }
 
-    public void closeConnection() throws SQLException {
-        if (connection != null) {
+    public synchronized void closeConnection() throws SQLException {
+        for (CUBRIDServerSideConnection connection : connections.values()) {
             connection.close();
         }
     }
@@ -140,7 +151,7 @@ public class Context {
                 fileClassLoader = new FileClassLoaderDynamic(lastModifiedTimeOfDynamicPath);
             }
 
-            if (connection != null) {
+            for (CUBRIDServerSideConnection connection : connections.values()) {
                 connection.invalidateStatements();
             }
 
@@ -148,13 +159,13 @@ public class Context {
         }
     }
 
-    private void clear() {
+    private synchronized void clear() {
         try {
             closeConnection();
         } catch (Exception e) {
             // ignore
         } finally {
-            connection = null;
+            connections.clear();
         }
     }
 
