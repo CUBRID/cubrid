@@ -6514,7 +6514,8 @@ logtb_collect_local_clients (int **local_clients_pids)
   for (i = 0, num_client = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes != NULL && tdes->client.process_id > 0 && !tdes->client.host_name.empty ()
+      /* a freed index keeps the client of its last transaction until it is assigned again */
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->client.process_id > 0 && !tdes->client.host_name.empty ()
 	  && (strcmp (tdes->client.get_host_name (), boot_Host_name) == 0
 	      || strcmp (tdes->client.get_host_name (), "localhost") == 0))
 	{
