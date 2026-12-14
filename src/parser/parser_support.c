@@ -14714,10 +14714,9 @@ pt_dblink_dml_reject_dblink (PARSER_CONTEXT * parser, PT_NODE * node, bool odku_
 }
 
 /* The mixed local/remote rejection, in the voice of the declines above. A DELETE or an UPDATE gets
- * here when no decline above names its cause. A DBLINK () it reads is named here, and otherwise the
- * bare sentence is all there is to say. The DBLINK () of an INSERT whose source mixes it with a
- * local table is named here too, whether the INSERT kept its sink or not. The shape of a sink
- * statement is not judged here. pt_dblink_dml_check_sink () refuses it after name resolution. */
+ * here when no decline above names its cause. A DBLINK () the statement reads is named first, and
+ * otherwise the bare sentence is all there is to say. The shape of a sink statement is not judged
+ * here. pt_dblink_dml_check_sink () refuses it after name resolution. */
 static void
 pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAME_LIST * snl, int odku_local_cnt,
 				int odku_new_servers, bool odku_only_dblink, PT_NODE * loc)
@@ -14769,6 +14768,7 @@ pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 
     case PT_DELETE:
     case PT_UPDATE:
+    case PT_MERGE:
       if (snl->has_dblink_query)
 	{
 	  pt_dblink_dml_reject_dblink (parser, node, false, loc);
