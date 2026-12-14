@@ -71,6 +71,10 @@ CUB_THREAD_LOCAL bool tm_Tran_check_interrupt = true;
 CUB_THREAD_LOCAL int tm_Tran_ID = -1;
 CUB_THREAD_LOCAL int tm_Tran_invalidate_snapshot = 1;
 CUB_THREAD_LOCAL LOCK tm_Tran_rep_read_lock = NULL_LOCK;	/* used in RR transaction locking to not lock twice. */
+/* the authorization epoch that the server last reported for this transaction's view; 0 while it has reported none */
+CUB_THREAD_LOCAL INT64 tm_Tran_auth_epoch = 0;
+/* whether this transaction changed an authorization catalog, as the server reported */
+CUB_THREAD_LOCAL bool tm_Tran_auth_own_change = false;
 
 /* read fetch version for current command of transaction
  * must be set before each transaction command.
@@ -83,6 +87,15 @@ static CUB_THREAD_LOCAL unsigned int tm_Tran_client_abort_count = 0;
 /* whether the last of them was because the server went down */
 static CUB_THREAD_LOCAL bool tm_Tran_client_abort_server_down = false;
 static CUB_THREAD_LOCAL int tm_Tran_schema_undo_epoch = 0;
+/* a statement failed after its changes were made, and they were not undone: the transaction must not commit.
+ * The error it failed with, or NO_ERROR. */
+static CUB_THREAD_LOCAL int tm_Tran_rollback_required_by = NO_ERROR;
+/* the number of user savepoints when tm_Tran_rollback_required_by was set; a rollback to one of them undoes the
+ * statement. See tran_abort_upto_user_savepoint (). */
+static CUB_THREAD_LOCAL int tm_Tran_rollback_required_savepoints = 0;
+
+static int tran_set_failed_stmt_error (void);
+static int tran_count_user_savepoints (void);
 
 /* Timeout(milli seconds) for queries.
  *
@@ -121,7 +134,7 @@ static CUB_THREAD_LOCAL bool tm_in_no_reply_callback = false;
 static CUB_THREAD_LOCAL DB_NAMELIST *user_savepoint_list = NULL;
 
 static int tran_add_savepoint (const char *savept_name);
-static void tran_free_list_upto_savepoint (const char *savept_name);
+static bool tran_free_list_upto_savepoint (const char *savept_name);
 static void tran_count_schema_undo (void);
 static int tran_set_unilaterally_aborted_error (void);
 
@@ -144,6 +157,8 @@ tran_cache_tran_settings (int tran_index, int lock_timeout, TRAN_ISOLATION tran_
   tm_Tran_index = tran_index;
   tm_Tran_wait_msecs = lock_timeout;
   tm_Tran_isolation = tran_isolation;
+  /* a new connection, or none: no transaction is left */
+  tm_Tran_rollback_required_by = NO_ERROR;
 
   /* This is a dirty, but quick, method by which we can flag that the database connection has been terminated. This
    * flag is used by the C API calls to determine if a database connection exists. */
@@ -308,6 +323,16 @@ tran_commit (bool retain_lock)
       return ER_STREAM_INVALID_USE;
     }
 
+  if (tm_Tran_rollback_required_by != NO_ERROR)
+    {
+      int cause = tm_Tran_rollback_required_by;
+
+      /* see tran_stmt_fail_resolve (); the abort clears the cause */
+      (void) tran_abort ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TM_FAILED_STMT_NOT_UNDONE, 1, cause);
+      return ER_TM_FAILED_STMT_NOT_UNDONE;
+    }
+
   /* check deferred trigger activities, these may prevent the transaction from being committed. */
   error_code = tr_check_commit_triggers (TR_TIME_BEFORE);
   if (error_code != NO_ERROR)
@@ -422,10 +447,15 @@ tran_commit (bool retain_lock)
   /* Increment snapshot version in work space */
   ws_increment_mvcc_snapshot_version ();
 
-  /* clear workspace information and any open query cursors */
+  /* before the triggers after the commit, which run in the next transaction */
+  tm_Tran_auth_epoch = 0;
+  tm_Tran_auth_own_change = false;
+
+  /* clear workspace information and any open query cursors; the authorization caches stay for the next transaction
+   * only after the server committed (a server that answered with a rollback discards them as an abort does) */
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
-      ws_clear_all_hints (retain_lock);
+      ws_clear_all_hints (retain_lock, error_code == NO_ERROR);
       er_stack_clearall ();
     }
 
@@ -495,6 +525,9 @@ tran_abort (void)
 
   /* free the local list of savepoint names */
   tran_free_savepoint_list ();
+  tm_Tran_rollback_required_by = NO_ERROR;
+  /* a statement failed before, e.g. by a BEFORE ROLLBACK trigger, has gone with the transaction */
+  er_stmt_fail_note_tran_end ();
 
   /* Clear any query cursor */
   assert (!tran_was_latest_query_committed ());
@@ -564,6 +597,8 @@ tran_abort (void)
   tr_check_rollback_triggers (TR_TIME_AFTER);
 
   tm_Tran_rep_read_lock = NULL_LOCK;
+  tm_Tran_auth_epoch = 0;
+  tm_Tran_auth_own_change = false;
 
   tran_reset_latest_query_status ();
 
@@ -673,8 +708,12 @@ tran_abort_only_client (bool is_server_down)
 
   /* the server already aborted the transaction, and any open stream with it */
   stream_from_reset ();
+  tm_Tran_rollback_required_by = NO_ERROR;
+  er_stmt_fail_note_tran_end ();
 
   tm_Tran_rep_read_lock = NULL_LOCK;
+  tm_Tran_auth_epoch = 0;
+  tm_Tran_auth_own_change = false;
 
   if (is_server_down == false)
     {
@@ -865,6 +904,12 @@ tran_2pc_prepare (void)
   TRAN_STATE state;
   int error_code = NO_ERROR;
 
+  if (tm_Tran_rollback_required_by != NO_ERROR)
+    {
+      /* see tran_stmt_fail_resolve (); the transaction manager is left to abort the transaction */
+      return tran_set_failed_stmt_error ();
+    }
+
   /* flush all dirty objects */
   error_code = locator_all_flush ();
   if (error_code != NO_ERROR)
@@ -939,7 +984,7 @@ tran_2pc_prepare (void)
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
       db_clear_client_query_result (true, true);
-      ws_clear_all_hints (false);
+      ws_clear_all_hints (false, false);
       er_stack_clearall ();
     }
 
@@ -995,6 +1040,8 @@ tran_2pc_attach_global_tran (int gtrid)
     }
 
   tm_Tran_index = new_tran_index;
+  /* the server aborted the local transaction before attaching; what it must not commit went with it */
+  tm_Tran_rollback_required_by = NO_ERROR;
 
   return NO_ERROR;
 }
@@ -1018,6 +1065,12 @@ tran_2pc_prepare_global_tran (int gtrid)
 {
   TRAN_STATE state;
   int error_code = NO_ERROR;
+
+  if (tm_Tran_rollback_required_by != NO_ERROR)
+    {
+      /* see tran_2pc_prepare () */
+      return tran_set_failed_stmt_error ();
+    }
 
   /* Flush all dirty objects */
   error_code = locator_all_flush ();
@@ -1098,7 +1151,7 @@ tran_2pc_prepare_global_tran (int gtrid)
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
       db_clear_client_query_result (true, true);
-      ws_clear_all_hints (false);
+      ws_clear_all_hints (false, false);
       er_stack_clearall ();
     }
 
@@ -1157,16 +1210,34 @@ tran_free_savepoint_list (void)
 }
 
 /*
+ * tran_count_user_savepoints - count the user savepoints of the current transaction
+ *   return: the number of user savepoints
+ */
+static int
+tran_count_user_savepoints (void)
+{
+  DB_NAMELIST *sp;
+  int count = 0;
+
+  for (sp = user_savepoint_list; sp != NULL; sp = sp->next)
+    {
+      count++;
+    }
+
+  return count;
+}
+
+/*
  * tran_free_list_upto_savepoint -
  *
- * return:
+ * return: true if the savepoint is a user savepoint, false for a system savepoint
  *
  *   savept_name(in):
  *
  * NOTE:frees the latest savepoints from the list up to, but not including, the
  * given savepoint.  Called during rollback to savepoint command.
  */
-static void
+static bool
 tran_free_list_upto_savepoint (const char *savept_name)
 {
   DB_NAMELIST *sp, *temp;
@@ -1202,6 +1273,8 @@ tran_free_list_upto_savepoint (const char *savept_name)
 	}
       user_savepoint_list = sp;
     }
+
+  return found;
 }
 
 /*
@@ -1306,10 +1379,32 @@ tran_abort_upto_system_savepoint (const char *savepoint_name)
 int
 tran_abort_upto_user_savepoint (const char *savepoint_name)
 {
-  /* delete client's local copy of savepoint names back to here */
-  tran_free_list_upto_savepoint (savepoint_name);
+  int error_code;
+  bool is_user_savepoint;
 
-  return tran_internal_abort_upto_savepoint (savepoint_name, USER_SAVEPOINT, false);
+  error_code = tran_internal_abort_upto_savepoint (savepoint_name, USER_SAVEPOINT, false);
+  if (error_code != NO_ERROR)
+    {
+      /* the server keeps the savepoints after a failed rollback, so the client keeps its copy of their names too:
+       * the commit refusal below is decided by them */
+      return error_code;
+    }
+
+  /* delete client's local copy of savepoint names back to here */
+  is_user_savepoint = tran_free_list_upto_savepoint (savepoint_name);
+
+  if (tm_Tran_rollback_required_by != NO_ERROR && is_user_savepoint
+      && tran_count_user_savepoints () <= tm_Tran_rollback_required_savepoints)
+    {
+      /* the savepoint was there when the statement failed, so its changes are undone. A savepoint taken after the
+       * failure, also one of the same name, leaves more savepoints than that. A system savepoint for the atomicity of
+       * a statement is not in the list and may be taken after the failure, so the refusal is kept for it. */
+      er_log_debug (ARG_FILE_LINE, "the changes of a statement failed with error %d are rolled back to savepoint %s\n",
+		    tm_Tran_rollback_required_by, savepoint_name);
+      tm_Tran_rollback_required_by = NO_ERROR;
+    }
+
+  return error_code;
 }
 
 /*
@@ -1707,4 +1802,97 @@ bool
 tran_is_reset_required (void)
 {
   return tm_Tran_latest_query_status & LATEST_QUERY_STATUS::RESET_REQUIRED;
+}
+
+/*
+ * tran_stmt_fail_resolve - decide the outcome of a statement against the statement failure mark
+ *   return: error to report, or the given result if the statement may stand
+ *   result(in): result of the statement (negative on error)
+ *   stmt_type(in): CUBRID_STMT_TYPE of the statement, or a negative value if unknown
+ *
+ * Note: a statement the server has already committed (auto commit) stands, and its failure is only logged; see
+ *       er_stmt_fail_forget_committed (). It must not be rolled back either: the transaction has ended. Otherwise
+ *       see er_stmt_fail_resolve ().
+ *       A statement that succeeded is failed here after its changes were made. Nothing undoes them: the engine
+ *       rolls a statement back to its savepoint only on its own error path, and many statements take none. While
+ *       the transaction goes on (a lock timeout or an interrupt), it must therefore not commit; see
+ *       tran_set_rollback_required (). With auto commit the caller rolls back at once, which clears that.
+ */
+int
+tran_stmt_fail_resolve (int result, int stmt_type)
+{
+  int resolved;
+
+  if (er_stmt_fail_get () == NO_ERROR)
+    {
+      return result;
+    }
+
+  if (tran_was_latest_query_committed ())
+    {
+      (void) er_stmt_fail_forget_committed ();
+      return result;
+    }
+
+  resolved = er_stmt_fail_resolve (result);
+  if (result >= 0 && resolved < 0 && stmt_type != CUBRID_STMT_SELECT && stmt_type != CUBRID_STMT_SELECT_UPDATE)
+    {
+      /* a query changes nothing (a stored function it calls runs its statements in their own scope) */
+      tran_set_rollback_required ();
+    }
+
+  return resolved;
+}
+
+/*
+ * tran_set_rollback_required - refuse to commit the current transaction
+ *   return: none
+ *
+ * Note: for a statement failed after its changes were made, which were not undone. A deadlock victim or a server
+ *       down has already ended the transaction, so nothing is set for them, nor when the transaction was rolled back
+ *       after the error (a ROLLBACK statement whose BEFORE trigger failed, or a stored procedure that rolls back).
+ *       The next commit (or 2PC prepare) rolls the transaction back and reports ER_TM_FAILED_STMT_NOT_UNDONE with
+ *       the marked error. A rollback, an attach to a global transaction, or a rollback to a savepoint taken before
+ *       the statement clears it. The first such error of the transaction is kept.
+ */
+void
+tran_set_rollback_required (void)
+{
+  if (er_stmt_fail_is_tran_ended () || er_stmt_fail_is_before_tran_end () || tm_Tran_rollback_required_by != NO_ERROR)
+    {
+      return;
+    }
+
+  tm_Tran_rollback_required_by = er_stmt_fail_get ();
+  if (tm_Tran_rollback_required_by == NO_ERROR)
+    {
+      /* a caller sets it only for a marked statement */
+      assert (false);
+      tm_Tran_rollback_required_by = ER_FAILED;
+    }
+  tm_Tran_rollback_required_savepoints = tran_count_user_savepoints ();
+  er_stmt_fail_log ("failed a statement after its changes; the transaction must roll back");
+}
+
+/*
+ * tran_is_rollback_required - must the current transaction not commit ?
+ *   return: true after tran_set_rollback_required (), until the transaction ends
+ */
+bool
+tran_is_rollback_required (void)
+{
+  return tm_Tran_rollback_required_by != NO_ERROR;
+}
+
+/*
+ * tran_set_failed_stmt_error - set ER_TM_FAILED_STMT_NOT_UNDONE for a transaction that must not commit
+ *   return: ER_TM_FAILED_STMT_NOT_UNDONE
+ *
+ * Note: the message names the error the statement failed with; the error log has that error in full.
+ */
+static int
+tran_set_failed_stmt_error (void)
+{
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TM_FAILED_STMT_NOT_UNDONE, 1, tm_Tran_rollback_required_by);
+  return ER_TM_FAILED_STMT_NOT_UNDONE;
 }

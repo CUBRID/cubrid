@@ -437,8 +437,13 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
+# A transaction older than a heap DROP must not write a heap that reuses the dropped file, or vacuum skips its
+# records as the dropped file's (CBRD-27982).
+add_test(NAME test_oos_real_vacuum_reused_heap COMMAND test_oos_real_vacuum_server
+  --gtest_filter=OosRealVacuum.PreDropTransactionUpdateInNewHeapIsReclaimed)
+
 set_tests_properties(
-  test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots
+  test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots test_oos_real_vacuum_reused_heap
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
@@ -522,6 +527,9 @@ string(CONCAT oos_update_reuse_write_filter
   "OosUpdateReuse.IncrementReusesTheOtherColumnsChains:"
   "OosUpdateReuse.IncrementReusesTheOtherColumnsChainsUnderReplication:"
   "OosUpdateReuseSetupRow.*"
+  "-OosUpdateReuseSetupRow.VacuumReclaimsOnlyTheChainAPartitionRowDrops:"
+  "OosUpdateReuseSetupRow.VacuumReclaimsTheSourceChainsOfARowThatReusedThemAndMoved:"
+  "OosUpdateReuseSetupRow.RollbackOfAMoveAfterReuseKeepsTheSourceChains"
 )
 add_test(NAME test_oos_update_reuse_write COMMAND test_oos_update_reuse_server
   "--gtest_filter=${oos_update_reuse_write_filter}")
@@ -530,7 +538,9 @@ string(CONCAT oos_update_reuse_reclaim_filter
   "OosUpdateReuse.VacuumReclaimsAReusedChainOnceAVersionDropsIt:"
   "OosUpdateReuse.SnapshotOfTheReusingVersionHoldsTheReclaim:"
   "OosUpdateReuse.OldSnapshotAcrossInPlaceRewriteOfReusedChainMatchesNewChains:"
-  "OosUpdateReuse.OldSnapshotReadsTheReusedChainAfterTheRowIsDeleted"
+  "OosUpdateReuse.OldSnapshotReadsTheReusedChainAfterTheRowIsDeleted:"
+  "OosUpdateReuseSetupRow.VacuumReclaimsOnlyTheChainAPartitionRowDrops:"
+  "OosUpdateReuseSetupRow.VacuumReclaimsTheSourceChainsOfARowThatReusedThemAndMoved"
 )
 add_test(NAME test_oos_update_reuse_reclaim COMMAND test_oos_update_reuse_server
   "--gtest_filter=${oos_update_reuse_reclaim_filter}")
@@ -538,7 +548,8 @@ string(CONCAT oos_update_reuse_rollback_filter
   "OosUpdateReuse.PartialRollbackCancelsOnlyTheLaterDrop:"
   "OosUpdateReuse.PartialRollbackCancelsOnlyTheLaterDropUnderReplication:"
   "OosUpdateReuse.SavepointRollbackDropsTheMarkersWithTheirRow:"
-  "OosUpdateReuse.TransactionRollbackKeepsTheChains"
+  "OosUpdateReuse.TransactionRollbackKeepsTheChains:"
+  "OosUpdateReuseSetupRow.RollbackOfAMoveAfterReuseKeepsTheSourceChains"
 )
 add_test(NAME test_oos_update_reuse_rollback COMMAND test_oos_update_reuse_server
   "--gtest_filter=${oos_update_reuse_rollback_filter}")
