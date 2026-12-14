@@ -19167,8 +19167,9 @@ pt_pad_attr_list_for_static_sql (PARSER_CONTEXT * parser, PT_NODE * attr_list, P
  * Note: A part can carry hidden columns, e.g. the order-by column of a derived table with ORDER BY merged into it,
  *       together with that ORDER BY. When rewritten_query is parsed again, they are taken as columns of the part,
  *       and the two parts of the UNION no longer have the same number of columns. Without LIMIT or FOR, the ORDER BY
- *       of a part does not change the result of the CTE, so the part is printed without it and without the hidden
- *       columns when they all follow the visible columns. The caller puts them back.
+ *       of a part does not change the result of the CTE unless the part selects ORDERBY_NUM (), so the part is
+ *       printed without it and without the hidden columns when they all follow the visible columns. The caller puts
+ *       them back.
  */
 static PT_NODE *
 pt_cut_cte_part_hidden_columns (PARSER_CONTEXT * parser, PT_NODE * part, PT_NODE ** order_by)
@@ -19186,6 +19187,12 @@ pt_cut_cte_part_hidden_columns (PARSER_CONTEXT * parser, PT_NODE * part, PT_NODE
 
   for (col = part->info.query.q.select.list; col != NULL && !col->flag.is_hidden_column; col = col->next)
     {
+      if (part->info.query.order_by != NULL && col->node_type == PT_EXPR && col->info.expr.op == PT_ORDERBY_NUM)
+	{
+	  /* ORDERBY_NUM () numbers the rows in the order of the ORDER BY, which therefore must be kept (see
+	   * pt_try_remove_order_by ()) */
+	  return NULL;
+	}
       last_visible = col;
     }
 
