@@ -34,12 +34,13 @@
 #include "xa.h"
 
 #define CAS_SUPPORT_XA
-#define MAX_GTRIDS	100
+#define MAX_GTRIDS	100	/* first guess of the number of prepared transactions */
 
 #ifdef CAS_SUPPORT_XA
 static int net_arg_get_xid (XID * xid, char *buf);
 static void net_buf_cp_xid (T_NET_BUF * net_buf, XID * xid);
 static int compare_xid (XID * xid1, XID * xid2);
+static int get_prepared_gtrids (int **gtrids);
 #endif /* CAS_SUPPORT_XA */
 
 static bool xa_prepare_flag = false;
@@ -99,11 +100,11 @@ fn_xa_recover (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ
 {
 #ifdef CAS_SUPPORT_XA
   int count;
-  int gtrids[MAX_GTRIDS];
+  int *gtrids = NULL;
   int i, err_code;
   XID xid;
 
-  count = db_2pc_prepared_transactions (gtrids, MAX_GTRIDS);
+  count = get_prepared_gtrids (&gtrids);
   if (count < 0)
     {
       ERROR_INFO_SET (count, DBMS_ERROR_INDICATOR);
@@ -120,10 +121,12 @@ fn_xa_recover (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ
 	{
 	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	  NET_BUF_ERR_SET (net_buf);
+	  free (gtrids);
 	  return FN_KEEP_CONN;
 	}
       net_buf_cp_xid (net_buf, &xid);
     }
+  free (gtrids);
 
   cas_log_write (0, true, "xa_recover");
 #else /* CAS_SUPPORT_XA */
@@ -139,7 +142,7 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
 #ifdef CAS_SUPPORT_XA
   int tran_type;
   XID xid, tmp_xid;
-  int gtrids[MAX_GTRIDS];
+  int *gtrids = NULL;
   int i, err_code, gtrid, count;
 
   if ((argc < 2) || (net_arg_get_xid (&xid, (char *) argv[0]) < 0))
@@ -156,7 +159,9 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
       return FN_KEEP_CONN;
     }
 
-  count = db_2pc_prepared_transactions (gtrids, MAX_GTRIDS);
+  /* look among all the prepared transactions: a decision for one left out would be lost silently, and the DBLink
+   * coordinator would drop it as delivered */
+  count = get_prepared_gtrids (&gtrids);
   if (count < 0)
     {
       ERROR_INFO_SET (count, DBMS_ERROR_INDICATOR);
@@ -171,6 +176,7 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
 	{
 	  ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	  NET_BUF_ERR_SET (net_buf);
+	  free (gtrids);
 	  return FN_KEEP_CONN;
 	}
       if (compare_xid (&xid, &tmp_xid) == 0)
@@ -179,6 +185,7 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
 	  break;
 	}
     }
+  free (gtrids);
 
   if (gtrid >= 0)
     {
@@ -281,6 +288,54 @@ compare_xid (XID * xid1, XID * xid2)
   if (xid1->bqual_length != xid2->bqual_length)
     return -1;
   return (memcmp (xid1->data, xid2->data, xid1->gtrid_length + xid1->bqual_length));
+}
+
+/*
+ * get_prepared_gtrids - The global transaction ids of all the prepared transactions of the server
+ *
+ * return: their number, or an error code
+ *
+ *   gtrids(out): the ids, in an array the caller frees; NULL on an error
+ *
+ * Note: db_2pc_prepared_transactions () returns as many as the array holds. The array grows until they fit, since
+ *     max_prepared_transactions can keep more than MAX_GTRIDS of them, and an id left out is a branch whose decision
+ *     fn_xa_end_tran () would not find.
+ */
+static int
+get_prepared_gtrids (int **gtrids)
+{
+  int size = MAX_GTRIDS;
+  int count;
+  int *array = NULL;
+  int *grown;
+
+  for (;;)
+    {
+      grown = (int *) realloc (array, sizeof (int) * size);
+      if (grown == NULL)
+	{
+	  free (array);
+	  *gtrids = NULL;
+	  /* the callers report it as a DBMS error, as they do the errors of db_2pc_prepared_transactions () */
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      array = grown;
+
+      count = db_2pc_prepared_transactions (array, size);
+      if (count < size)
+	{
+	  break;
+	}
+      size *= 2;
+    }
+
+  if (count < 0)
+    {
+      free (array);
+      array = NULL;
+    }
+  *gtrids = array;
+  return count;
 }
 #endif /* CAS_SUPPORT_XA */
 
