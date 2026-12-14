@@ -2930,14 +2930,14 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		}
 	      if (qo_is_reduceable_const (arg2))
 		{
-		  if (!qo_is_exact_compare_const (parser, arg1, arg2) || !qo_keeps_attr_type (parser, arg1, arg2, *orgp))
+		  if (!qo_is_exact_compare_const (parser, arg1, arg2)
+		      || !qo_keeps_attr_type (parser, arg1, arg2, *orgp))
 		    {
 		      continue;
 		    }
 		  if (!qo_can_substitute_compare_const (parser, arg1, arg2))
 		    {
-		      /* the copies of an equality keep the bind as it is, without the padding a CHAR column needs */
-		      if (arg1->node_type != PT_NAME || is_prior || pad_domain != NULL)
+		      if (arg1->node_type != PT_NAME || is_prior)
 			{
 			  continue;
 			}
@@ -3282,6 +3282,18 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  temp->next = next;	/* restore link */
 	}			/* for (term = *wherep; term; term = term->next) */
 
+      if (eq_only && pad_domain != NULL && arg2->node_type == PT_HOST_VAR)
+	{
+	  /* as the copies below: every copy reads the user value as arg1's CHAR(n), padded */
+	  if ((temp = parser_copy_tree (parser, arg2)) == NULL)
+	    {
+	      PT_ERRORm (parser, arg2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      continue;
+	    }
+	  temp->info.host_var.index = pad_user;
+	  temp->info.host_var.pads_to = pad_domain;
+	  arg2 = temp;
+	}
       if (!is_prior && (eq_only || cast_arg2 != NULL))
 	{
 	  qo_reduce_same_type_equalities (parser, *wherep, arg1, arg2, loc_check);
