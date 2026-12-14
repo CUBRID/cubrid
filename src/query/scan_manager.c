@@ -8267,6 +8267,12 @@ scan_bitmap_copy_home (THREAD_ENTRY * thread_p, PGBUF_COPY_BUFFER_HANDLE copy, P
     {
       return NULL;
     }
+  /* heap_scan_get_visible_version () checks the returned row again in its shortcut and must reach the same answer;
+   * otherwise it falls through to heap_get_visible_version_internal (), which fixes the page as one that must exist,
+   * and vacuum may have deallocated the page since the copy. The two agree while both read this header against the
+   * same snapshot: the callers pass the class OID (without it the shortcut sees nothing visible) and ask for no OOS
+   * expansion (with it the shortcut skips a row holding OOS OIDs), and scan_bitmap_marks::scan_qualifies () keeps
+   * out classes without MVCC, whose rows the shortcut takes as visible without the snapshot. */
   if (MVCC_IS_HEADER_ALL_VISIBLE (&mvcc_header)
       || (snapshot != NULL && snapshot->snapshot_fnc != NULL
 	  && snapshot->snapshot_fnc (thread_p, &mvcc_header, snapshot) == SNAPSHOT_SATISFIED))
