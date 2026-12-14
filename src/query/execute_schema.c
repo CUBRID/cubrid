@@ -4981,15 +4981,24 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
 		{
 		  continue;
 		}
+	      /* the statistics and histograms are already stored; the dump is presentation only, so a failed
+	       * printout must not roll back the successful update. The error stack level makes its failure
+	       * ignorable, but an ended transaction stops the walk: the class may be decached. */
+	      er_stack_push ();
 	      error = dump_histogram (obj, (char *) att->header.name, attr_type, false, NO_ERROR, stdout);
-	      if (error != NO_ERROR)
+	      if (error != NO_ERROR && (er_stmt_fail_is_tran_ended () || ER_IS_SERVER_DOWN_ERROR (er_errid ())
+					|| ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ())))
 		{
-		  /* the statistics and histograms are already stored; the dump is presentation
-		   * only, so a failed printout must not roll back the successful update */
-		  assert (false);
-		  er_clear ();
-		  error = NO_ERROR;
+		  er_stack_pop_and_keep_error ();
+		  error = er_stmt_fail_is_tran_ended ()? er_stmt_fail_raise () : er_errid ();
+		  break;
 		}
+	      er_stack_pop ();
+	      error = NO_ERROR;
+	    }
+	  if (error != NO_ERROR)
+	    {
+	      return error;
 	    }
 	}
     }
@@ -5077,7 +5086,8 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
 	  error = dump_histogram (obj, attname, attr_type, false, error, stdout);
 	  if (error != NO_ERROR)
 	    {
-	      assert (false);
+	      /* only an ended transaction comes back from the printout */
+	      assert (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_ABORTED_DUE_TO_DEADLOCK (error));
 	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
 	      return error;
 	    }
@@ -5741,7 +5751,15 @@ end_create:
       return error;
     }
 
-  assert (er_errid_if_has_error () == NO_ERROR);
+  /* a lookup on the way may have cleared or skipped the error of a server that went down or a transaction that was
+   * aborted (CBRD-27810): the partitions are not created, so report it */
+  error = er_errid_if_has_error ();
+  if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
+    {
+      return error;
+    }
+
+  assert (error == NO_ERROR);
 
   return NO_ERROR;
 }
@@ -6915,11 +6933,10 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 				SM_PARTITION_ALTER_INFO * pinfo)
 {
   int error = NO_ERROR, i = 0;
-  char **namep = NULL, **attrnames = NULL;
+  char **namep = NULL;
   int *asc_desc = NULL;
   SM_CLASS *subclass = NULL;
   SM_ATTRIBUTE **attp = NULL;
-  TP_DOMAIN *key_type = NULL;
   DB_OBJLIST *objs = NULL;
   PT_ALTER_CODE alter_op;
   PT_NODE *parts;
@@ -6957,36 +6974,12 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
       goto cleanup;
     }
 
-  attp = constraint->attributes;
-  attrnames = namep;
-  key_type = classobj_find_cons_index2_col_type_list (constraint, &pinfo->root_op->oid_info.oid);
-  if (key_type == NULL)
+  for (i = 0; constraint->attributes[i] != NULL; i++)
     {
-      if ((error = er_errid ()) == NO_ERROR)
-	{
-	  /* set an error if none was set yet */
-	  error = ER_PARTITION_WORK_FAILED;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
-	}
-      goto cleanup;
+      namep[i] = (char *) constraint->attributes[i]->header.name;
+      asc_desc[i] = (constraint->asc_desc != NULL && constraint->asc_desc[i] != 0) ? 1 : 0;
     }
-
-  i = 0;
-  while (*attp && key_type)
-    {
-      *attrnames = (char *) (*attp)->header.name;
-      attrnames++;
-      asc_desc[i] = 0;		/* guess as Asc */
-      if (DB_IS_CONSTRAINT_REVERSE_INDEX_FAMILY (constraint->type) || key_type->is_desc)
-	{
-	  asc_desc[i] = 1;	/* Desc */
-	}
-      i++;
-      attp++;
-      key_type = key_type->next;
-    }
-
-  *attrnames = NULL;
+  namep[i] = NULL;
 
   if (alter_op == PT_ADD_PARTITION || alter_op == PT_REORG_PARTITION || alter_op == PT_ADD_HASHPARTITION)
     {
@@ -11003,12 +10996,13 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
       if (reuse_oid)
 	{
 	  error = sm_set_class_flag (class_obj, SM_CLASSFLAG_REUSE_OID, 1);
-	  if (error == NO_ERROR)
+	  if (error != NO_ERROR)
 	    {
-	      /* Need to flush class mop in order to reflect reuse_oid flag into catalog table. Without flushing it,
-	       * catalog information is incorrect under non-autocommit mode. */
-	      do_flush_class_mop = true;
+	      break;
 	    }
+	  /* Need to flush class mop in order to reflect reuse_oid flag into catalog table. Without flushing it,
+	   * catalog information is incorrect under non-autocommit mode. */
+	  do_flush_class_mop = true;
 	}
 
       if (create_like)
@@ -11075,10 +11069,11 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	  assert (comment_node != NULL && comment_node->node_type == PT_VALUE);
 	  comment = comment_node->info.value.data_value.str;
 	  error = sm_set_class_comment (class_obj, (char *) pt_get_varchar_bytes (comment));
-	  if (error == NO_ERROR)
+	  if (error != NO_ERROR)
 	    {
-	      do_flush_class_mop = true;
+	      break;
 	    }
+	  do_flush_class_mop = true;
 	}
       error = do_cache_empty_histogram (class_obj);
       if (error != NO_ERROR)
@@ -11094,9 +11089,9 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     }
 
-  if (do_flush_class_mop == true)
+  /* a break above may carry an error: flushing would overwrite it and go on with a class half made */
+  if (do_flush_class_mop == true && error == NO_ERROR)
     {
-      assert (error == NO_ERROR);
       assert (class_obj != NULL);
 
       error = locator_flush_class (class_obj);
@@ -12033,16 +12028,30 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	? hist_att_def->info.attr_def.attr_name->info.name.original : NULL;
       const char *hist_old_name = (hist_old != NULL) ? hist_old->info.name.original : NULL;
 
+      int hist_error = NO_ERROR;
+
       if (hist_new_name != NULL)
 	{
-	  (void) sm_drop_histogram (class_obj, hist_new_name);
+	  hist_error = sm_drop_histogram (class_obj, hist_new_name);
 	}
-      if (hist_old_name != NULL
+      if (!ER_IS_SERVER_DOWN_ERROR (hist_error) && !ER_IS_LOCK_TIMEOUT_ERROR (hist_error)
+	  && hist_error != ER_LK_PAGE_TIMEOUT && hist_error != ER_INTERRUPTED && hist_old_name != NULL
 	  && (hist_new_name == NULL || intl_identifier_casecmp (hist_old_name, hist_new_name) != 0))
 	{
-	  (void) sm_drop_histogram (class_obj, hist_old_name);
+	  hist_error = sm_drop_histogram (class_obj, hist_old_name);
 	}
-      er_clear ();
+
+      /* only a failed drop fails the ALTER: the transaction ended, or the histogram, which would be decoded with
+       * stale semantics, could not be removed (lock timeout, interrupt) */
+      if (ER_IS_SERVER_DOWN_ERROR (hist_error) || ER_IS_LOCK_TIMEOUT_ERROR (hist_error)
+	  || hist_error == ER_LK_PAGE_TIMEOUT || hist_error == ER_INTERRUPTED)
+	{
+	  error = hist_error;
+	}
+      else
+	{
+	  er_clear ();
+	}
     }
 
 exit:
@@ -16959,6 +16968,8 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
   char *query_str = NULL;
   size_t query_str_len = 0;
   int saved_func_index_pos = -1, saved_attr_index_start = -1;
+  bool saved_is_desc = false;
+  TP_DOMAIN *desc_domain = NULL;
   bool free_packing_buff = false;
   bool free_parser = false;
   SM_FUNCTION_INFO *fi_info = NULL;
@@ -17074,11 +17085,13 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 
   saved_func_index_pos = fi_info->col_id;
   saved_attr_index_start = fi_info->attr_index_start;
+  saved_is_desc = (fi_info->fi_domain != NULL && fi_info->fi_domain->is_desc);
   if (constr)
     {
       /* free previous function index info */
       sm_free_function_index_info (fi_info);
       free_and_init (fi_info);
+      constr->func_index_info = NULL;
     }
   else
     {
@@ -17095,6 +17108,22 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
       goto error;
     }
 
+  /* a select list carries no direction, and fi_domain is shared by the domain cache, so change a copy */
+  if (fi_info_ws->fi_domain->is_desc != saved_is_desc)
+    {
+      desc_domain = tp_domain_copy (fi_info_ws->fi_domain, false);
+      if (desc_domain == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (TP_DOMAIN));
+	  sm_free_function_index_info (fi_info_ws);
+	  db_ws_free (fi_info_ws);
+	  goto error;
+	}
+      desc_domain->is_desc = saved_is_desc;
+      fi_info_ws->fi_domain = tp_domain_cache (desc_domain);
+    }
+
   if (constr)
     {
       /* original function index uses WS storage, switch to normal heap storage */
@@ -17103,6 +17132,7 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (SM_FUNCTION_INFO));
+	  sm_free_function_index_info (fi_info_ws);
 	  db_ws_free (fi_info_ws);
 	  goto error;
 	}

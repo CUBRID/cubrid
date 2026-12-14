@@ -34,6 +34,63 @@
 
 /* bridge functions defined in oos_file.cpp */
 int bridge_oos_get_max_chunk_size_within_page ();
+typedef struct oos_stats_entry OOS_STATS_ENTRY;
+OOS_STATS_ENTRY *bridge_oos_stats_add_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid, VPID *vpid, int freespace);
+bool bridge_oos_stats_has_bestspace_for_vfid (const VFID *vfid);
+int bridge_oos_stats_del_bestspace_by_vfid (THREAD_ENTRY *thread_p, const VFID *vfid);
+
+namespace
+{
+  /* CBRD-28578: the record and hint sizes of the CI failure (rec_length 5144, vacuum hint free=6012) */
+  constexpr int STALE_HINT_RECORD_SIZE = 5100;
+  constexpr int STALE_HINT_FREESPACE = 6012;
+
+  /* Creates a committed OOS file with one record and flushes the record's page, so the disk image of the page
+   * stays a typed PAGE_OOS page with a permanent LSA after the bulk destroy discards its buffer. */
+  void
+  create_file_with_flushed_page (VFID &oos_vfid, VPID &data_vpid)
+  {
+    ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+
+    RECDES rec_in {};
+    ASSERT_EQ (test_oos_utils::from_string_into_recdes (
+		       test_oos_utils::make_repeated_pattern_string (STALE_HINT_RECORD_SIZE), rec_in), NO_ERROR);
+    test_oos_utils::auto_freed_recdes_ptr defer_free (&rec_in, recdes_free_data_area);
+
+    OID oid = OID_INITIALIZER;
+    ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, rec_in, oid), NO_ERROR);
+    ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+    data_vpid = { oid.pageid, oid.volid };
+    PAGE_PTR page = pgbuf_fix (thread_p, &data_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+    ASSERT_NE (page, nullptr);
+    ASSERT_NE (pgbuf_flush_with_wal (thread_p, page), nullptr);
+    pgbuf_unfix_and_init (thread_p, page);
+  }
+
+  /* Inserts a record of the CI size into a file that reused a dropped VFID, then removes the file. */
+  void
+  insert_into_reused_file_and_remove (const VFID &oos_vfid)
+  {
+    RECDES rec_in {};
+    ASSERT_EQ (test_oos_utils::from_string_into_recdes (
+		       test_oos_utils::make_repeated_pattern_string (STALE_HINT_RECORD_SIZE), rec_in), NO_ERROR);
+    test_oos_utils::auto_freed_recdes_ptr defer_free (&rec_in, recdes_free_data_area);
+
+    /* with a stale hint, a debug build asserts here: pgbuf_fix (NEW_PAGE) finds the stale page's BCB */
+    OID oid = OID_INITIALIZER;
+    ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, rec_in, oid), NO_ERROR);
+
+    RECDES rec_out {};
+    ASSERT_EQ (test_oos_utils::oos_read_with_alloc (thread_p, oid, rec_out), NO_ERROR);
+    test_oos_utils::auto_freed_recdes_ptr defer_free_out (&rec_out, recdes_free_data_area);
+    ASSERT_EQ (rec_out.length, rec_in.length);
+    ASSERT_EQ (std::memcmp (rec_out.data, rec_in.data, rec_in.length), 0);
+
+    ASSERT_EQ (oos_remove_file (thread_p, oos_vfid), NO_ERROR);
+    ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  }
+}
 
 // ============================================================================
 // TC: File destroy basic
@@ -279,6 +336,84 @@ TEST (OosFileDestroyServerTest, OosFileDestroyMultipleFiles)
   ASSERT_EQ (err, NO_ERROR);
   ASSERT_STREQ (rec_out.data, "File 2 data");
   recdes_free_data_area (&rec_out);
+}
+
+// ============================================================================
+// TC: CBRD-28578 - a hint that vacuum adds after oos_remove_file and before the commit does not outlive the destroy
+// ============================================================================
+TEST (OosFileDestroyServerTest, OosHintAddedAfterRemoveIsDroppedAtDestroy)
+{
+  VFID oos_vfid;
+  VPID data_vpid;
+
+  ASSERT_NO_FATAL_FAILURE (create_file_with_flushed_page (oos_vfid, data_vpid));
+
+  ASSERT_EQ (oos_remove_file (thread_p, oos_vfid), NO_ERROR);
+  ASSERT_FALSE (bridge_oos_stats_has_bestspace_for_vfid (&oos_vfid));
+
+  /* as vacuum's oos_delete_chain does before the DROP commits */
+  ASSERT_NE (bridge_oos_stats_add_bestspace (thread_p, &oos_vfid, &data_vpid, STALE_HINT_FREESPACE), nullptr);
+
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  ASSERT_FALSE (bridge_oos_stats_has_bestspace_for_vfid (&oos_vfid));
+}
+
+// ============================================================================
+// TC: CBRD-28578 - a new OOS file starts without the hints of a destroyed file that had the same VFID
+// ============================================================================
+TEST (OosFileDestroyServerTest, OosHintOfReusedVfidIsDroppedAtCreate)
+{
+  VFID old_vfid;
+  VPID data_vpid;
+
+  ASSERT_NO_FATAL_FAILURE (create_file_with_flushed_page (old_vfid, data_vpid));
+  ASSERT_EQ (oos_remove_file (thread_p, old_vfid), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  /* a hint left behind by any source after the destroy */
+  ASSERT_NE (bridge_oos_stats_add_bestspace (thread_p, &old_vfid, &data_vpid, STALE_HINT_FREESPACE), nullptr);
+
+  VFID new_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, new_vfid), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  if (!VFID_EQ (&new_vfid, &old_vfid))
+    {
+      ASSERT_EQ (oos_remove_file (thread_p, new_vfid), NO_ERROR);
+      ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+      /* do not leave the injected hint to a later test that reuses the VFID */
+      (void) bridge_oos_stats_del_bestspace_by_vfid (thread_p, &old_vfid);
+      GTEST_SKIP () << "the new OOS file did not reuse VFID " << old_vfid.volid << "|" << old_vfid.fileid;
+    }
+
+  ASSERT_FALSE (bridge_oos_stats_has_bestspace_for_vfid (&new_vfid));
+  ASSERT_NO_FATAL_FAILURE (insert_into_reused_file_and_remove (new_vfid));
+}
+
+// ============================================================================
+// TC: CBRD-28578 - the CI sequence: vacuum re-adds a hint between DROP and commit, the VFID is reused, and the first
+// insert into the new file must not read the destroyed page
+// ============================================================================
+TEST (OosFileDestroyServerTest, OosInsertAfterVfidReuseIgnoresHintOfDroppedFile)
+{
+  VFID old_vfid;
+  VPID data_vpid;
+
+  ASSERT_NO_FATAL_FAILURE (create_file_with_flushed_page (old_vfid, data_vpid));
+  ASSERT_EQ (oos_remove_file (thread_p, old_vfid), NO_ERROR);
+  ASSERT_NE (bridge_oos_stats_add_bestspace (thread_p, &old_vfid, &data_vpid, STALE_HINT_FREESPACE), nullptr);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  VFID new_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, new_vfid), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  if (!VFID_EQ (&new_vfid, &old_vfid))
+    {
+      ASSERT_EQ (oos_remove_file (thread_p, new_vfid), NO_ERROR);
+      ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+      GTEST_SKIP () << "the new OOS file did not reuse VFID " << old_vfid.volid << "|" << old_vfid.fileid;
+    }
+
+  ASSERT_NO_FATAL_FAILURE (insert_into_reused_file_and_remove (new_vfid));
 }
 
 int
