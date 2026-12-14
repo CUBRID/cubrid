@@ -601,6 +601,9 @@ enum param_id
 
   PRM_ID_MAX_PREPARED_TRANSACTIONS,
 
+  PRM_ID_LOG_COMMIT_BATCHING,
+  PRM_ID_LOG_COMMIT_BATCHING_MAX_WAIT_USECS,
+
   PRM_ID_OOS_READ_AHEAD_PAGES,
 
   /* change PRM_LAST_ID when adding new system parameters */
