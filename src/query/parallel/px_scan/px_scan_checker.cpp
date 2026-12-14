@@ -98,6 +98,19 @@ namespace parallel_scan
    * its regu and through its parent's aptr / dptr link, so without the cache deep nesting costs 2^depth. */
   thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_sibling_check_cache[4];
 
+  /* blocks whose output rows nobody reads in order: they may scan an ordered list in parallel */
+  thread_local std::unordered_set<XASL_NODE *> order_unobserved_set;
+
+  static void
+  clear_check_caches ()
+  {
+    xasl_check_cache.clear ();
+    for (auto &cache : xasl_sibling_check_cache)
+      {
+	cache.clear ();
+      }
+  }
+
   static void set_flag (possible_flags &flags, possible_flags flag)
   {
     flags |= flag;
@@ -232,6 +245,123 @@ namespace parallel_scan
 	return false;
       }
     return arg->orderby_list == nullptr || qfile_is_sort_list_covered (arg->after_iscan_list, arg->orderby_list);
+  }
+
+  /* the aggregates whose result does not depend on the order of their input rows */
+  static bool
+  is_order_free_function (FUNC_CODE function)
+  {
+    switch (function)
+      {
+      case PT_COUNT_STAR:
+      case PT_COUNT:
+      case PT_MIN:
+      case PT_MAX:
+      case PT_SUM:
+      case PT_AVG:
+      case PT_AGG_BIT_AND:
+      case PT_AGG_BIT_OR:
+      case PT_AGG_BIT_XOR:
+      case PT_STDDEV:
+      case PT_STDDEV_POP:
+      case PT_STDDEV_SAMP:
+      case PT_VARIANCE:
+      case PT_VAR_POP:
+      case PT_VAR_SAMP:
+	return true;
+      default:
+	return false;
+      }
+  }
+
+  /* the block's result does not depend on the order of its input rows. A GROUP BY is not: a column that is neither
+   * a key nor an aggregate takes the value of the first row of its group. */
+  static bool
+  is_input_order_free (XASL_NODE *arg)
+  {
+    if (arg->type == HASHBUILD_PROC)
+      {
+	return true;
+      }
+    if (arg->type != BUILDVALUE_PROC || arg->proc.buildvalue.agg_list == nullptr)
+      {
+	return false;
+      }
+    for (AGGREGATE_TYPE *agg = arg->proc.buildvalue.agg_list; agg != nullptr; agg = agg->next)
+      {
+	if (!is_order_free_function (agg->function))
+	  {
+	    return false;
+	  }
+      }
+    return true;
+  }
+
+  /* the block only forwards the rows of the list it reads */
+  static bool
+  is_pass_through_list (XASL_NODE *arg)
+  {
+    return arg->type == BUILDLIST_PROC && arg->orderby_list == nullptr && arg->option != Q_DISTINCT
+	   && arg->proc.buildlist.groupby_list == nullptr && arg->proc.buildlist.a_eval_list == nullptr
+	   && arg->spec_list != nullptr && arg->spec_list->type == TARGET_LIST;
+  }
+
+  /* the list keeps the order its ORDER BY or index scan gave it, and so does the list of a block that only
+   * forwards it, whose own scan of it stays serial */
+  static bool
+  is_ordered_list_source (XASL_NODE *src)
+  {
+    while (src != nullptr)
+      {
+	if (src->type == CTE_PROC)
+	  {
+	    if (src->proc.cte.recursive_part != nullptr)
+	      {
+		return false;
+	      }
+	    src = src->proc.cte.non_recursive_part;
+	    continue;
+	  }
+	if (src->orderby_list != nullptr || is_scan_order_result (src))
+	  {
+	    return true;
+	  }
+	if (!is_pass_through_list (src))
+	  {
+	    return false;
+	  }
+	src = src->spec_list->s.list_node.xasl_node;
+      }
+    return false;
+  }
+
+  /* the lists the block reads are read in no observed order, unless the block assigns a session variable per row.
+   * SESSION_STATE_ACCESS does not depend on the scan flags set later, the rest of the cached results may. */
+  static void
+  mark_list_sources_unobserved (XASL_NODE *arg)
+  {
+    ACCESS_SPEC_TYPE *specp = arg->spec_list;
+    while (specp != nullptr && specp->type != TARGET_LIST)
+      {
+	specp = specp->next;
+      }
+    if (specp == nullptr)
+      {
+	return;
+      }
+    const bool assigns_variables = is_flag_set (check<false> (arg), SESSION_STATE_ACCESS);
+    clear_check_caches ();
+    if (assigns_variables)
+      {
+	return;
+      }
+    for (; specp != nullptr; specp = specp->next)
+      {
+	if (specp->type == TARGET_LIST && specp->s.list_node.xasl_node != nullptr)
+	  {
+	    order_unobserved_set.insert (specp->s.list_node.xasl_node);
+	  }
+      }
   }
 
   template <bool is_outptr_list>
@@ -1251,6 +1381,14 @@ namespace parallel_scan
 	break;
       }
 
+    const bool has_instnum = (arg->instnum_pred != nullptr || arg->instnum_val != nullptr);
+    const bool ignores_input_order = is_input_order_free (arg)
+				     || (is_pass_through_list (arg) && order_unobserved_set.count (arg) != 0);
+    if (ignores_input_order && !has_instnum)
+      {
+	mark_list_sources_unobserved (arg);
+      }
+
     for (XASL_NODE *xaslp = arg->aptr_list; xaslp; xaslp = xaslp->next)
       {
 	/* regu-linked subqueries force-blocked from parallelism (CBRD-26722) except uncorrelated
@@ -1302,11 +1440,13 @@ namespace parallel_scan
 
     /* index keys and a temp list (possibly a sorted result) have a row order that ROWNUM must follow;
      * only a heap has none, so inst_num runs in parallel on heap specs only */
-    const bool has_instnum = (arg->instnum_pred != nullptr || arg->instnum_val != nullptr);
     const bool block_index_spec = has_instnum
 				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT)
 				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT);
     const bool block_list_spec = has_instnum;
+    /* the workers' lists are concatenated in no fixed order, so an ordered list is read serially unless the block's
+     * result ignores the order */
+    const bool block_ordered_list = !ignores_input_order;
 
     /* a groupby skip that runs in parallel keeps the group order its ORDER BY skipped: the leader merges in key order;
      * otherwise the list keeps the scan order when ORDER BY was skipped or its sort is skipped at run time */
@@ -1322,18 +1462,16 @@ namespace parallel_scan
       }
     else
       {
-	if (block_index_spec || block_list_spec)
+	for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
 	  {
-	    for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
+	    if (block_index_spec && specp->type == TARGET_CLASS && specp->access == ACCESS_METHOD_INDEX)
 	      {
-		if (block_index_spec && specp->type == TARGET_CLASS && specp->access == ACCESS_METHOD_INDEX)
-		  {
-		    ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
-		  }
-		if (block_list_spec && specp->type == TARGET_LIST)
-		  {
-		    ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
-		  }
+		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+	      }
+	    if (specp->type == TARGET_LIST
+		&& (block_list_spec || (block_ordered_list && is_ordered_list_source (specp->s.list_node.xasl_node))))
+	      {
+		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
 	      }
 	  }
 
@@ -1509,23 +1647,22 @@ namespace parallel_scan
  * check () -- are repeated on the parse tree in qo_query_serial_level () (query_planner.c). Change
  * both together. */
 extern int
-scan_check_parallel_scan_possible (XASL_NODE *xasl)
+scan_check_parallel_scan_possible (XASL_NODE *xasl, bool is_statement)
 {
-  parallel_scan::xasl_check_cache.clear ();
+  parallel_scan::clear_check_caches ();
   parallel_scan::xasl_processing_set.clear ();
-  for (auto &cache : parallel_scan::xasl_sibling_check_cache)
+  parallel_scan::order_unobserved_set.clear ();
+  if (!is_statement)
     {
-      cache.clear ();
+      /* who reads the block's rows is known only when its statement is checked */
+      parallel_scan::order_unobserved_set.insert (xasl);
     }
 
   parallel_scan::process_xasl_node_recursive (xasl);
 
-  parallel_scan::xasl_check_cache.clear ();
+  parallel_scan::clear_check_caches ();
   parallel_scan::xasl_processing_set.clear ();
-  for (auto &cache : parallel_scan::xasl_sibling_check_cache)
-    {
-      cache.clear ();
-    }
+  parallel_scan::order_unobserved_set.clear ();
 
   return NO_ERROR;
 }

@@ -22973,7 +22973,7 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
   /* restore old parent xasl */
   parser->parent_proc_xasl = save_parent_proc_xasl;
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, false);
 
   return xasl;
 
@@ -23269,7 +23269,7 @@ pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
   /* restore old parent xasl */
   parser->parent_proc_xasl = save_parent_proc_xasl;
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, false);
 
   return xasl;
 
@@ -24957,7 +24957,7 @@ pt_make_aptr_parent_node (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE typ
 	}
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
   check_parallel_subquery_possible (xasl);
 
   if (pt_has_error (parser))
@@ -30964,7 +30964,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
   check_parallel_subquery_possible (xasl);
 
   /* fill in XASL cache related information */
@@ -35304,7 +35304,7 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
       return NULL;
     }
 
-  scan_check_parallel_scan_possible (xasl);
+  scan_check_parallel_scan_possible (xasl, true);
 
   return xasl;
 }
