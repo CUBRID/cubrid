@@ -849,6 +849,9 @@ struct qo_partition
    */
   QO_PLAN *plan;
 
+  /* the plan kept only to drive a GROUP BY skip (qo_plan_drives_groupby_skip_only ()), which the plan above is not */
+  QO_PLAN *groupby_skip_plan;
+
   /* the starting point of this partition's join_info vector that will be allocated. */
   int M_offset;
 
@@ -863,6 +866,7 @@ struct qo_partition
 #define QO_PARTITION_DEPENDENCIES(p)	(p)->dependencies
 #define QO_PARTITION_M_OFFSET(p)	(p)->M_offset
 #define QO_PARTITION_PLAN(p)		(p)->plan
+#define QO_PARTITION_GROUPBY_SKIP_PLAN(p)	(p)->groupby_skip_plan
 #define QO_PARTITION_IDX(p)		(p)->idx
 
 typedef enum
