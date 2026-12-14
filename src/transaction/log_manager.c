@@ -5824,9 +5824,10 @@ log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
 
   if (was_prepared)
     {
-      /* lets a test run a checkpoint while a prepared branch is aborted but has not undone anything yet */
+      /* lets a test run a checkpoint while a prepared branch is aborted but has not undone anything yet. the test
+       * cbrd_28422 fits a checkpoint and a kill into these 30 seconds */
       int hold_seconds = 30;
-      (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_ABORT_PREPARED_HOLD, &hold_seconds, FI_INIT_STATE);
+      (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD, &hold_seconds, FI_INIT_STATE);
     }
 
   /* destroy transaction's temporary files */

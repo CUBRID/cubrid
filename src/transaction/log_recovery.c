@@ -5568,7 +5568,10 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		case LOG_2PC_PREPARE:
 		  /* A prepared branch whose rollback was interrupted before its first compensating record: a
 		   * checkpoint saves an aborting transaction with its tail as the undo point, and that tail is this
-		   * record. Skip it as log_rollback does and undo the records before it. */
+		   * record. Skip it as log_rollback does and undo the records before it. A coordinator's
+		   * LOG_2PC_START and LOG_2PC_ABORT_DECISION, which log_rollback also skips, stay in the error group
+		   * below: restarting a coordinator has to inform its participants too, which is left to its own
+		   * recovery. */
 		  break;
 
 		case LOG_COMPENSATE:
