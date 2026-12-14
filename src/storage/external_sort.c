@@ -3429,6 +3429,52 @@ sort_nk_runs_expand (SORT_NK_ENT * e, long k, long n)
   assert (w == 0);
 }
 
+/* neighbours sort_nk_few_runs () compares, and the most of them that may break a run: runs of about 128 records or
+ * longer on average */
+#define SORT_NK_ORDER_SAMPLE    1024
+#define SORT_NK_ORDER_BREAKS    8
+
+/*
+ * sort_nk_few_runs () - tell from a sample of neighbours whether the slots are a few long runs already in order
+ *   return: true when they are
+ *   ctx(in):
+ *   first(in): the first slot out of order with the one before it
+ *   n(in): number of slots
+ *
+ * Note: Records that arrive as long runs in order (a table loaded by its key a part at a time, for one) cost
+ *       sort_run_sort () one comparison a record to find the runs and one for each doubling of their number to merge
+ *       them, which is less than building and sorting normalized keys costs while the runs are long.
+ *       sort_run_find () takes a run in either direction (the slots hold the records in the reverse of the order
+ *       they arrived in), and equal keys end neither: an ascending run ends at a key below the one before it, a
+ *       descending run at a key above it.
+ */
+static bool
+sort_nk_few_runs (const SORT_NK_CTX * ctx, long first, long n)
+{
+  long step, i;
+  int c, up = 0, down = 0;
+
+  step = MAX ((n - first) / SORT_NK_ORDER_SAMPLE, 1);
+  for (i = first + 1; i < n; i += step)
+    {
+      c = (*ctx->cmp_fn) (&ctx->base[i - 1], &ctx->base[i], ctx->cmp_arg);
+      if (c > 0)
+	{
+	  down++;
+	}
+      else if (c < 0)
+	{
+	  up++;
+	}
+      if (down > SORT_NK_ORDER_BREAKS && up > SORT_NK_ORDER_BREAKS)
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
 /*
  * sort_nk_run_sort () - sort_run_sort () of the records of a list sort with a normalized key
  *   return: pointer to the sorted slots (the last *srun_limit slots of base), or NULL on error
@@ -3516,6 +3562,15 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
 	  return base;
 	}
       goto in_order;
+    }
+
+  /* long runs already in order are merged as they are, with the comparator (sort_run_sort ()) */
+  if (n >= SORT_NK_RADIX_MIN && sort_nk_few_runs (&ctx, first, n))
+    {
+      /* their runs in the temp files have no codes: the merges pick with the loser tree, as for nk_off */
+      sort_param->ovc_tree = true;
+      *declined = true;
+      return NULL;
     }
 
   /* a run its normalized keys cannot order sorts with the comparator, and so do the runs after it */
