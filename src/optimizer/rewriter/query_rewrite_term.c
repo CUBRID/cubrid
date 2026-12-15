@@ -1338,7 +1338,9 @@ qo_null_eval_expr (PARSER_CONTEXT * parser, PT_NODE * expr, QO_NULL_TARGET * tar
     case PT_SYS_CONNECT_BY_PATH:
     case PT_PATH_EXPR_SET:
     case PT_OID_OF_DUPLICATE_KEY:
-      /* can be other than NULL on a NULL operand, or reads another row */
+    case PT_DISK_SIZE:
+      /* can be other than NULL on a NULL operand, or reads another row; DISK_SIZE (NULL) is 0
+       * (fetch_op_disk_size (), CBRD-28746) */
       return QO_NULL_EVAL_ANY;
 
     case PT_LIKE_ESCAPE:
