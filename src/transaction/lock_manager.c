@@ -651,13 +651,9 @@ static const int SIZEOF_LK_WFG_NODE = sizeof (LK_WFG_NODE);
 static const int SIZEOF_LK_WFG_EDGE = sizeof (LK_WFG_EDGE);
 static const int SIZEOF_LK_TRAN_LOCK = sizeof (LK_TRAN_LOCK);
 
-static const int SIZEOF_LK_RES = sizeof (LK_RES);
-static const int SIZEOF_LK_ENTRY_BLOCK = sizeof (LK_ENTRY_BLOCK);
-static const int SIZEOF_LK_RES_BLOCK = sizeof (LK_RES_BLOCK);
 static const int SIZEOF_LK_ACQ_LOCK = sizeof (LK_ACQ_LOCK);
 
 /* miscellaneous constants */
-static const int LK_SLEEP_MAX_COUNT = 3;
 #define LK_LOCKINFO_FIXED_COUNT	30
 #define DEFAULT_WAIT_USERS	10
 static const int LK_COMPOSITE_LOCK_OID_INCREMENT = 100;

@@ -166,12 +166,14 @@ static FILE *sigusr1_dump_outfp = NULL;
 static int tranlist_Sort_column = 0;
 static bool tranlist_Sort_desc = false;
 
+#if defined (CS_MODE)
 static bool is_Sigint_caught = false;
 #if defined(WINDOWS)
 static BOOL WINAPI intr_handler (int sig_no);
 #else
 static void intr_handler (int sig_no);
 #endif
+#endif /* CS_MODE */
 
 typedef int (*REPL_CONSTRAINT_CHECK_FUNC) (MOP classop, FILE * fp);
 
@@ -4923,6 +4925,7 @@ print_applyinfo_usage:
 #endif /* !WINDOWS */
 }
 
+#if defined (CS_MODE)
 /*
  * intr_handler() - Interrupt handler for utility
  *   return: none
@@ -4946,6 +4949,7 @@ intr_handler (int sig_no)
   return FALSE;
 #endif /* WINDOWS */
 }
+#endif /* CS_MODE */
 
 /*
  * crash_handler() - print call stack for occurring crash
