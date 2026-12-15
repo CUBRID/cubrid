@@ -316,6 +316,7 @@ struct lk_WFG_node
   int tran_edge_seq_num;
   bool checked_by_deadlock_detector;
   bool DL_victim;
+  int holder_waits;		/* waits behind this transaction as a lock holder, counted by the last detection */
 };
 
 typedef struct lk_WFG_edge LK_WFG_EDGE;
@@ -517,6 +518,8 @@ struct lk_tran_lock
 				 * (server start and shutdown fill and free it without the flag, on one thread) */
   int lk_entry_pool_count;	/* Current count of lock entries in local pool. */
   bool lk_entry_pool_busy;	/* a thread of the transaction is using lk_entry_pool and its count (atomic access) */
+  bool is_waited_for;		/* another transaction waited for a lock of this one; stays set until this one ends
+				 * (atomic access) */
   int inst_hold_count;		/* # of entries in inst_hold_list */
   int class_hold_count;		/* # of entries in class_hold_list */
 
@@ -733,6 +736,7 @@ static bool lock_wakeup_deadlock_victim_timeout (int tran_index);
 static bool lock_wakeup_deadlock_victim_aborted (int tran_index);
 static void lock_grant_blocked_holder (THREAD_ENTRY * thread_p, LK_RES * res_ptr);
 static int lock_grant_blocked_waiter (THREAD_ENTRY * thread_p, LK_RES * res_ptr);
+static void lock_mark_holders_waited_for (const LK_RES * res_ptr);
 static void lock_grant_blocked_waiter_partial (THREAD_ENTRY * thread_p, LK_RES * res_ptr, LK_ENTRY * from_whom);
 static int lock_object_with_flag (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid, LOCK lock,
 				  int cond_flag, bool mark_transient, bool ahead_of_waiters);
@@ -1701,6 +1705,7 @@ lock_initialize_deadlock_detection (void)
       lk_Gl.TWFG_node[i].DL_victim = false;
       lk_Gl.TWFG_node[i].checked_by_deadlock_detector = false;
       lk_Gl.TWFG_node[i].thrd_wait_stime = 0;
+      lk_Gl.TWFG_node[i].holder_waits = 0;
     }
 
   lk_Gl.TWFG_edge_storage = (LK_WFG_EDGE *) malloc (SIZEOF_LK_WFG_EDGE * lk_Gl.config.mid_twfg_edge_count);
@@ -3558,6 +3563,38 @@ lock_grant_blocked_holder (THREAD_ENTRY * thread_p, LK_RES * res_ptr)
 
 #if defined(SERVER_MODE)
 /*
+ * lock_mark_holders_waited_for - note on the transaction of each holder that another one waits for it
+ *
+ *   res_ptr(in): its mutex is held
+ */
+static void
+lock_mark_holders_waited_for (const LK_RES * res_ptr)
+{
+  for (const LK_ENTRY * holder = res_ptr->holder; holder != NULL; holder = holder->next)
+    {
+      bool *is_waited_for = &lk_Gl.tran_lock_table[holder->tran_index].is_waited_for;
+
+      if (!__atomic_load_n (is_waited_for, __ATOMIC_RELAXED))
+	{
+	  __atomic_store_n (is_waited_for, true, __ATOMIC_RELAXED);
+	}
+    }
+}
+
+/*
+ * lock_is_tran_waited_for - does, or did, another transaction wait for a lock of this transaction?
+ *
+ * Note: a hint. It may miss a wait that starts now, and a wait that has ended still counts.
+ */
+bool
+lock_is_tran_waited_for (int tran_index)
+{
+  return __atomic_load_n (&lk_Gl.tran_lock_table[tran_index].is_waited_for, __ATOMIC_RELAXED);
+}
+#endif /* SERVER_MODE */
+
+#if defined(SERVER_MODE)
+/*
  * lock_grant_blocked_waiter - Grant blocked waiters
  *
  * return:
@@ -3674,6 +3711,11 @@ lock_grant_blocked_waiter (THREAD_ENTRY * thread_p, LK_RES * res_ptr)
 
   if (change_total_waiters_mode == true)
     {
+      if (res_ptr->waiter != NULL)
+	{
+	  lock_mark_holders_waited_for (res_ptr);
+	}
+
       mode = NULL_LOCK;
       for (w = res_ptr->waiter; w != NULL; w = w->next)
 	{
@@ -3822,6 +3864,11 @@ lock_grant_blocked_waiter_partial (THREAD_ENTRY * thread_p, LK_RES * res_ptr, LK
 	}
     }
 
+  if (res_ptr->waiter != NULL)
+    {
+      lock_mark_holders_waited_for (res_ptr);
+    }
+
   if (check == NULL)
     {
       res_ptr->total_waiters_mode = mode;
@@ -3896,6 +3943,10 @@ lock_grant_waiting_entry (THREAD_ENTRY * thread_p, LK_RES * res_ptr, LK_ENTRY * 
   lock_recompute_total_waiters_mode (res_ptr);
   lock_insert_into_tran_hold_list (entry_ptr, LOG_FIND_THREAD_TRAN_INDEX (entry_ptr->thrd_entry));
   lock_update_non2pl_list (thread_p, res_ptr, entry_ptr->tran_index, entry_ptr->granted_mode);
+  if (res_ptr->waiter != NULL)
+    {
+      lock_mark_holders_waited_for (res_ptr);
+    }
   perfmon_inc_stat (thread_p, PSTAT_LK_NUM_ACQUIRED_ON_OBJECTS);
 }
 #endif /* SERVER_MODE */
@@ -5083,6 +5134,11 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	      tsc_getticks (&start_tick);
 	    }
 
+	  if (is_res_mutex_locked)
+	    {
+	      lock_mark_holders_waited_for (res_ptr);
+	    }
+
 	  /* LK_CANWAIT(wait_msecs) : wait_msecs > 0 */
 	  perfmon_inc_stat (thread_p, PSTAT_LK_NUM_WAITED_ON_OBJECTS);
 #if defined(LK_TRACE_OBJECT)
@@ -6005,6 +6061,11 @@ lock_add_WFG_edge (int from_tran_index, int to_tran_index, int holder_flag, INT6
   if (lk_Gl.TWFG_node[from_tran_index].DL_victim == true || lk_Gl.TWFG_node[to_tran_index].DL_victim == true)
     {
       return NO_ERROR;
+    }
+
+  if (holder_flag)
+    {
+      lk_Gl.TWFG_node[to_tran_index].holder_waits++;
     }
 
   /* increment global edge sequence number */
@@ -10041,6 +10102,9 @@ lock_unlock_all (THREAD_ENTRY * thread_p)
   lock_unlock_all_hold_list (thread_p, tran_index, &tran_lock->root_class_hold, 1, "root class");
   lock_unlock_all_non2pl_list (thread_p, tran_index, tran_lock);
 
+  /* after the locks are released: no waiter can set it any more */
+  __atomic_store_n (&tran_lock->is_waited_for, false, __ATOMIC_RELAXED);
+
   lock_clear_deadlock_victim (tran_index);
 
   pgbuf_unfix_all (thread_p);
@@ -11007,6 +11071,17 @@ lock_victimize_first_thread_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapp
 #endif // SERVER_MODE
 }
 
+#if defined (SERVER_MODE)
+//
+// lock_get_holder_waits - the waits behind tran_index as a lock holder that the last deadlock detection counted
+//
+static int
+lock_get_holder_waits (int tran_index)
+{
+  return (tran_index > 0 && tran_index < lk_Gl.config.num_trans) ? lk_Gl.TWFG_node[tran_index].holder_waits : 0;
+}
+#endif // SERVER_MODE
+
 /*
  * lock_detect_local_deadlock - Run the local deadlock detection
  *
@@ -11056,6 +11131,7 @@ lock_detect_local_deadlock (THREAD_ENTRY * thread_p)
       lk_Gl.TWFG_node[i].first_edge = -1;
       lk_Gl.TWFG_node[i].tran_edge_seq_num = 0;
       lk_Gl.TWFG_node[i].checked_by_deadlock_detector = true;
+      lk_Gl.TWFG_node[i].holder_waits = 0;
     }
 
   /* initialize transaction WFG edge table */
@@ -11377,7 +11453,7 @@ final_:
 	    {
 	      /* We must timeout at least one thread, so other clients can execute, otherwise, the server will hang. */
 	      /* A queued request of a transaction may be the one that ends the waits: free a worker of its core first. */
-	      int core = css_get_queued_transaction_request_core ();
+	      int core = css_get_queued_transaction_request_core (lock_get_holder_waits);
 	      bool victimized = false;
 
 	      thread_get_manager ()->map_entries (lock_victimize_first_thread_mapfunc, core, victimized);

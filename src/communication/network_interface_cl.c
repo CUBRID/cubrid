@@ -1481,7 +1481,10 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
   int request_size;
   char *request, *packed;
   int packed_size;
-  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE) a_reply;
+  int auth_own_change;
+  INT64 auth_epoch;
+  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE + OR_INT_SIZE
+		  + OR_INT64_SIZE) a_reply;
   char *reply;
   int i;
 
@@ -1527,6 +1530,10 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
       ptr = reply + NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE;
       ptr = or_unpack_int (ptr, &xallfind);
       allfind = (LC_FIND_CLASSNAME) xallfind;
+      ptr = or_unpack_int (ptr, &auth_own_change);
+      ptr = or_unpack_int64 (ptr, &auth_epoch);
+      tm_Tran_auth_epoch = auth_epoch;
+      tm_Tran_auth_own_change = tm_Tran_auth_own_change || auth_own_change != 0;
 
       if (packed_size > 0 && packed != NULL)
 	{
@@ -6087,6 +6094,8 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) request_size);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  /* the whole buffer is sent, alignment gaps and slack included: do not send heap bytes with it */
+  memset (request, 0, (size_t) request_size);
 
   ptr = or_pack_oid (request, class_oid);
   ptr = or_pack_int (ptr, max_buckets);
@@ -6299,6 +6308,8 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
       error = ER_OUT_OF_VIRTUAL_MEMORY;
       goto end;
     }
+  /* the whole buffer is sent, alignment gaps and slack included: do not send heap bytes with it */
+  memset (request, 0, (size_t) request_size);
 
   ptr = or_pack_int (request, class_attr_ndv.attr_cnt);
   for (int i = 0; i < class_attr_ndv.attr_cnt + 1; i++)
@@ -10585,7 +10596,7 @@ logwr_get_log_pages (LOGWR_CONTEXT * ctx_ptr)
 	}
     }
 
-  er_log_debug (ARG_FILE_LINE, "logwr_get_log_pages, fpageid(%lld), mode(%s)", first_pageid_torecv,
+  er_log_debug (ARG_FILE_LINE, "logwr_get_log_pages, fpageid(%lld), mode(%s)", (long long) first_pageid_torecv,
 		mode == LOGWR_MODE_SYNC ? "sync" : (mode == LOGWR_MODE_ASYNC ? "async" : "semisync"));
 
   save_mode = logwr_Gl.mode;

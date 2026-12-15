@@ -186,6 +186,9 @@ static QFILE_LIST_ID *qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * x
 					  int xasl_stream_size, int dbval_count, const DB_VALUE * dbvals_p,
 					  QUERY_FLAG flag, QMGR_QUERY_ENTRY * query_p, QMGR_TRAN_ENTRY * tran_entry_p);
 static void qmgr_reset_query_exec_info (int tran_index);
+static bool qmgr_is_list_cache_entry_held_by_other_query (QMGR_TRAN_ENTRY * tran_entry_p,
+							  const QMGR_QUERY_ENTRY * query_p,
+							  const QFILE_LIST_CACHE_ENTRY * list_ent);
 static void qmgr_set_query_exec_info_to_tdes (int tran_index, int query_timeout, const XASL_ID * xasl_id);
 #endif
 
@@ -663,6 +666,79 @@ qmgr_delete_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int tran_in
   pthread_mutex_unlock (&tran_entry_p->mutex);
 
   qmgr_free_query_entry (thread_p, tran_entry_p, query_p);
+}
+
+/*
+ * qmgr_is_list_cache_entry_held_by_other_query () - check whether a query entry of the transaction other than
+ *						      the given one still holds the list cache entry
+ *   return: true if another query entry holds list_ent
+ *   tran_entry_p(in): transaction entry
+ *   query_p(in): query entry to leave out (may be NULL)
+ *   list_ent(in): list cache entry
+ *
+ * Note: A list cache entry records its users per transaction, but every query entry that took a cached result holds
+ *       its own pointer to the entry. The transaction ends its use of the entry only with the last query entry
+ *       that holds it; ending it earlier can delete the entry under the other query entries.
+ */
+static bool
+qmgr_is_list_cache_entry_held_by_other_query (QMGR_TRAN_ENTRY * tran_entry_p, const QMGR_QUERY_ENTRY * query_p,
+					      const QFILE_LIST_CACHE_ENTRY * list_ent)
+{
+  QMGR_QUERY_ENTRY *other_p;
+  bool is_held = false;
+
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  for (other_p = tran_entry_p->query_entry_list_p; other_p != NULL; other_p = other_p->next)
+    {
+      if (other_p != query_p && other_p->xasl_ent != NULL && other_p->list_ent == list_ent)
+	{
+	  is_held = true;
+	  break;
+	}
+    }
+  pthread_mutex_unlock (&tran_entry_p->mutex);
+
+  return is_held;
+}
+
+/*
+ * qmgr_forget_list_cache_entry () - make the query entries of the current transaction forget a list cache entry
+ *   return: void
+ *   list_ent(in): list cache entry
+ *
+ * Note: Called by the result cache invalidation, which drops the current transaction from the users of the entry
+ *       and may delete the entry. The query entries of the transaction must not end the use of the entry again.
+ *       Must be called within CSECT_QPROC_LIST_CACHE.
+ */
+void
+qmgr_forget_list_cache_entry (THREAD_ENTRY * thread_p, const QFILE_LIST_CACHE_ENTRY * list_ent)
+{
+  QMGR_TRAN_ENTRY *tran_entry_p;
+  QMGR_QUERY_ENTRY *query_p;
+  int tran_index;
+
+  if (qmgr_Query_table.tran_entries_p == NULL || list_ent == NULL)
+    {
+      return;
+    }
+
+  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  if (tran_index < 0 || tran_index >= qmgr_Query_table.num_trans)
+    {
+      return;
+    }
+
+  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  for (query_p = tran_entry_p->query_entry_list_p; query_p != NULL; query_p = query_p->next)
+    {
+      if (query_p->list_ent == list_ent)
+	{
+	  query_p->list_ent = NULL;
+	}
+    }
+  pthread_mutex_unlock (&tran_entry_p->mutex);
 }
 
 static void
@@ -1343,7 +1419,7 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
   DB_VALUE_ARRAY params;
   QMGR_QUERY_ENTRY *query_p;
   int tran_index = -1;
-  QMGR_TRAN_ENTRY *tran_entry_p;
+  QMGR_TRAN_ENTRY *tran_entry_p = NULL;
   QFILE_LIST_ID *list_id_p, *tmp_list_id_p;
   bool cached_result;
   bool saved_is_stats_on;
@@ -1504,7 +1580,8 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
       if (do_not_cache == false)
 	{
 	  /* lookup the list cache with the parameter values (DB_VALUE array) */
-	  list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result);
+	  list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result,
+							      NULL);
 
 	  /* If we've got the cached result, return it. */
 	  if (cached_result)
@@ -1778,7 +1855,15 @@ exit_on_error:
   /* end the use of the cached result if any when an error occurred */
   if (cached_result)
     {
-      (void) qfile_end_use_of_list_cache_entry (thread_p, list_cache_entry_p, false);
+      /* tran_entry_p is set right after the lookup that found the cached result */
+      if (!qmgr_is_list_cache_entry_held_by_other_query (tran_entry_p, query_p, list_cache_entry_p))
+	{
+	  (void) qfile_end_use_of_list_cache_entry (thread_p, list_cache_entry_p, false);
+	}
+      if (query_p != NULL)
+	{
+	  query_p->list_ent = NULL;
+	}
     }
 
   if (query_p)
@@ -2151,10 +2236,12 @@ xqmgr_end_query (THREAD_ENTRY * thread_p, QUERY_ID query_id)
   assert (query_p->query_status == QUERY_COMPLETED);
 
   /* query is closed */
-  if (query_p->xasl_ent && query_p->list_ent)
+  if (query_p->xasl_ent && query_p->list_ent
+      && !qmgr_is_list_cache_entry_held_by_other_query (tran_entry_p, query_p, query_p->list_ent))
     {
       (void) qfile_end_use_of_list_cache_entry (thread_p, query_p->list_ent, false);
     }
+  query_p->list_ent = NULL;
 
   /* destroy the temp file from list id */
   if (query_p->list_id)
@@ -2454,8 +2541,8 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
     {
       if (is_pl_session_running && query_p->query_status == QUERY_IN_PROGRESS)
 	{
-	  er_log_debug (ARG_FILE_LINE, "query %d is in progress, including an SP that contains COMMIT or ROLLBACK\n",
-			query_p->query_id);
+	  er_log_debug (ARG_FILE_LINE, "query %llu is in progress, including an SP that contains COMMIT or ROLLBACK\n",
+			(unsigned long long) query_p->query_id);
 	}
       else
 	{
@@ -2485,11 +2572,11 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
 	      /* this is a commit and we have to add the result to the holdable queries list. */
 	      if (query_p->query_status != QUERY_COMPLETED)
 		{
-		  er_log_debug (ARG_FILE_LINE, "query %d not completed !\n", query_p->query_id);
+		  er_log_debug (ARG_FILE_LINE, "query %llu not completed !\n", (unsigned long long) query_p->query_id);
 		}
 	      else
 		{
-		  er_log_debug (ARG_FILE_LINE, "query %d is completed!\n", query_p->query_id);
+		  er_log_debug (ARG_FILE_LINE, "query %llu is completed!\n", (unsigned long long) query_p->query_id);
 		}
 	      xsession_store_query_entry_info (thread_p, query_p);
 	      /* reset result info */
@@ -2513,10 +2600,12 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
       XASL_ID_SET_NULL (&query_p->xasl_id);
 
       /* end use of the list file of the cached result */
-      if (query_p->xasl_ent != NULL && query_p->list_ent != NULL)
+      if (query_p->xasl_ent != NULL && query_p->list_ent != NULL
+	  && !qmgr_is_list_cache_entry_held_by_other_query (tran_entry_p, query_p, query_p->list_ent))
 	{
 	  (void) qfile_end_use_of_list_cache_entry (thread_p, query_p->list_ent, false);
 	}
+      query_p->list_ent = NULL;
 
       /* remove query entry */
       tran_entry_p->query_entry_list_p = query_p->next;
@@ -4174,4 +4263,20 @@ qmgr_dblink_set_sink_aborted (THREAD_ENTRY * thread_p)
   QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
   tran_entry_p->is_dblink_sink_aborted = true;
+}
+
+/*
+ * qmgr_dblink_is_sink_aborted () - has a remote DML sink statement lost the transaction's remote work?
+ *   return: true when qmgr_dblink_set_sink_aborted () marked the current transaction
+ *   thread_p(in):
+ *
+ * Note: Only reads the mark. A 2PC prepare asks before it votes: a transaction whose commit
+ *       qmgr_check_dblink_trans () would refuse must not promise to commit.
+ */
+bool
+qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  return qmgr_Query_table.tran_entries_p[tran_index].is_dblink_sink_aborted;
 }

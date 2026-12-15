@@ -6139,7 +6139,7 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   XASL_STMT_INFO stmt_info;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE + OR_XASL_ID_SIZE) a_reply;
   int error = NO_ERROR;
-  COMPILE_CONTEXT context = { NULL, NULL, 0, NULL, NULL, 0, false, false, false, SHA1_HASH_INITIALIZER };
+  COMPILE_CONTEXT context = { NULL, NULL, 0, NULL, NULL, NULL, 0, false, false, false, SHA1_HASH_INITIALIZER };
   XASL_STREAM stream = { NULL, NULL, NULL, 0, NULL };
   bool was_recompile_xasl = false;
   bool force_recompile = false;
@@ -8316,7 +8316,10 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
   const size_t malloc_size_per_class = (sizeof (char *) + sizeof (LOCK) + sizeof (int) + sizeof (int) + sizeof (OID)
 					+ sizeof (int));
   char *malloc_area;
-  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE) a_reply;
+  bool auth_own_change;
+  INT64 auth_epoch;
+  OR_ALIGNED_BUF (NET_SENDRECV_BUFFSIZE + NET_COPY_AREA_SENDRECV_SIZE + OR_INT_SIZE + OR_INT_SIZE
+		  + OR_INT64_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
   found_lockhint = NULL;
@@ -8418,6 +8421,12 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
   ptr = or_pack_int (ptr, content_size);
 
   ptr = or_pack_int (ptr, allfind);
+
+  /* the authorization epoch that the transaction's reads see, so that the client can keep the privileges it computed
+   * in an earlier transaction while no authorization change has committed since */
+  auth_epoch = logtb_get_auth_epoch_of_view (thread_p, &auth_own_change);
+  ptr = or_pack_int (ptr, auth_own_change ? 1 : 0);
+  ptr = or_pack_int64 (ptr, auth_epoch);
 
   if (copy_area == NULL && found_lockhint == NULL)
     {
@@ -9156,7 +9165,8 @@ xlog_get_page_request_with_reply (THREAD_ENTRY *thread_p, LOG_PAGEID *fpageid_pt
   *fpageid_ptr = first_pageid;
   *mode_ptr = (LOGWR_MODE) mode;
 
-  er_log_debug (ARG_FILE_LINE, "xlog_get_page_request_with_reply, " "fpageid(%lld), mode(%s)\n", first_pageid,
+  er_log_debug (ARG_FILE_LINE, "xlog_get_page_request_with_reply, " "fpageid(%lld), mode(%s)\n",
+		(long long) first_pageid,
 		mode == LOGWR_MODE_SYNC ? "sync" : (mode == LOGWR_MODE_ASYNC ? "async" : "semisync"));
   return (remote_error != NO_ERROR) ? remote_error : error;
 }
@@ -9222,6 +9232,10 @@ sbtree_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_unpack_btid (request, &stat_info.btid);
   assert_release (!BTID_IS_NULL (&stat_info.btid));
 
+  /* the reply packs these whatever btree_get_stats () returns; a failure must not send stack bytes */
+  stat_info.leafs = 0;
+  stat_info.pages = 0;
+  stat_info.height = 0;
   stat_info.keys = 0;
   stat_info.pkeys_size = 0;	/* do not request pkeys info */
   stat_info.pkeys = NULL;
@@ -10337,6 +10351,8 @@ ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
@@ -10526,6 +10542,8 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
@@ -10574,6 +10592,8 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
@@ -13634,7 +13654,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
   ptr = or_unpack_int64 (request, &input_time);
   //if scdc_find_lsa() is called more than once, it should pause running cdc_loginfo_producer_execute() thread
 
-  cdc_log ("%s : input time (%lld)", __func__, input_time);
+  cdc_log ("%s : input time (%lld)", __func__, (long long) input_time);
 
   error_code = cdc_find_lsa (thread_p, &input_time, &start_lsa);
   if (error_code == NO_ERROR || error_code == ER_CDC_ADJUSTED_LSA)
@@ -13648,7 +13668,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
 	  cdc_pause_producer ();
 	}
 
-      cdc_set_extraction_lsa (&start_lsa);
+      cdc_set_extraction_lsa (&start_lsa, false);
 
       /* The client is about to be told to resume from here, so the volume holding that position has to be
        * kept from now on. Waiting for the first bundle leaves a window: extraction can come back as
@@ -13665,7 +13685,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
       or_pack_int64 (ptr, input_time);
 
       cdc_log ("%s : reply contains start lsa (%lld|%d), output time (%lld)", __func__, LSA_AS_ARGS (&start_lsa),
-	       input_time);
+	       (long long) input_time);
 
       (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
@@ -13737,7 +13757,7 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
 	  cdc_pause_producer ();
 	}
 
-      cdc_set_extraction_lsa (&start_lsa);
+      cdc_set_extraction_lsa (&start_lsa, true);
 
       /* Same window as in scdc_find_lsa(): record the volume before the first bundle is attempted. */
       cdc_update_arv_num_to_keep (thread_p, &start_lsa);

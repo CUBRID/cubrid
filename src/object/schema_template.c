@@ -1979,6 +1979,29 @@ smt_check_index_exist (SM_TEMPLATE * template_, char **out_shared_cons_name, DB_
 }
 
 
+/*
+ * smt_histogram_lookup_error () - the error of a _db_histogram lookup that returned no object
+ *
+ * return: NO_ERROR when the row does not exist, the error the lookup failed with otherwise
+ *
+ * Note: the lookups clear the warning of a key that is not there themselves (db_find_multi_unique_catalog (),
+ *	 db_find_multi_unique_for_update ()), so no error is left for it. A key that was found whose row another
+ *	 transaction has deleted since comes back as the warning ER_HEAP_UNKNOWN_OBJECT: that row does not exist
+ *	 either, and the lock-free lookup meets it whenever a DROP HISTOGRAM commits in between.
+ */
+static int
+smt_histogram_lookup_error (void)
+{
+  int error = er_errid ();
+
+  if (error == ER_OBJ_OBJECT_NOT_FOUND || error == ER_HEAP_UNKNOWN_OBJECT)
+    {
+      er_clear ();
+      error = NO_ERROR;
+    }
+  return error;
+}
+
 int
 smt_check_histogram_exist (MOP classop, const char *attr_name)
 {
@@ -2015,6 +2038,8 @@ smt_check_histogram_exist (MOP classop, const char *attr_name)
       error = ER_LC_CLASSNAME_EXIST;
       goto end;
     }
+  /* no object is "no such row" only when the lookup found no key; any other error is the caller's to see */
+  error = smt_histogram_lookup_error ();
 end:
   return error;
 }
@@ -2049,6 +2074,13 @@ smt_check_histogram_exist_and_delete (MOP classop, const char *attr_name, bool n
   AU_RESTORE (au_save);
   if (histogram_obj == NULL)
     {
+      /* the lookup takes the row's X lock: a lock timeout or a deadlock victim also comes back as no object, and
+       * calling that "no histogram" would hide it behind ER_LC_UNKNOWN_CLASSNAME, or behind success */
+      error = smt_histogram_lookup_error ();
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
       if (!no_error_if_not_found)
 	{
 	  error = ER_LC_UNKNOWN_CLASSNAME;
@@ -2091,7 +2123,7 @@ smt_add_histogram (MOP classop, const char *attr_name, int bucket_count, bool wi
   histogram_class = sm_find_class (CT_HISTOGRAM_NAME);
   if (histogram_class == NULL)
     {
-      error = ER_QPROC_DB_SERIAL_NOT_FOUND;
+      error = ER_BO_MISSING_OR_INVALID_CATALOG;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
       goto end;
     }
