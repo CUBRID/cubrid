@@ -1831,9 +1831,12 @@ logwr_reinit_copylog (void)
 
       if (strncmp (archive_log_prefix, dp->d_name, archive_log_prefix_len) == 0)
 	{
-	  sprintf (log_archive_path, "%s%s%s", logwr_Gl.log_path, FILEIO_PATH_SEPARATOR (logwr_Gl.log_path),
-		   dp->d_name);
-	  fileio_unformat (NULL, log_archive_path);
+	  int n = snprintf (log_archive_path, sizeof (log_archive_path), "%s%s%s", logwr_Gl.log_path,
+			    FILEIO_PATH_SEPARATOR (logwr_Gl.log_path), dp->d_name);
+	  if (n >= 0 && (size_t) n < sizeof (log_archive_path))
+	    {
+	      fileio_unformat (NULL, log_archive_path);
+	    }
 	}
     }
   while (1);

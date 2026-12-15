@@ -161,7 +161,7 @@ public:
 
     if (!tp)
       {
-	tp = (TEXT_BUFFER_BLK *) calloc (sizeof (TEXT_BUFFER_BLK), 1);
+	tp = (TEXT_BUFFER_BLK *) calloc (1, sizeof (TEXT_BUFFER_BLK));
 	if (tp == NULL)
 	  {
 	    assert (false);

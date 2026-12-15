@@ -27,7 +27,6 @@
 #include "intl_support.h"
 
 #include <locale>
-#include <codecvt>
 #include <string>
 
 /* TODO: need to make compatible fully between CUBRID Language support and cpp standard locale */

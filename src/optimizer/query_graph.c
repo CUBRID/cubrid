@@ -5574,6 +5574,7 @@ add_hint (QO_ENV * env, PT_NODE * tree)
     {
       /* check if spec_id of LEADING match spec_id of tables. */
       bool found = true;
+      p_node = NULL;
       for (arg = tree->info.query.q.select.leading; arg; arg = arg->next)
 	{
 	  for (i = 0; i < env->nnodes; i++)
@@ -5602,7 +5603,7 @@ add_hint (QO_ENV * env, PT_NODE * tree)
 	      for (i = 0; i < env->nnodes; i++)
 		{
 		  node = QO_ENV_NODE (env, i);
-		  if (node != p_node)
+		  if (p_node != NULL && node != p_node)
 		    {		/* skip out the first ordered node */
 		      bitset_add (&(QO_NODE_OUTER_DEP_SET (node)), QO_NODE_IDX (p_node));
 		    }

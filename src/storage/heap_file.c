@@ -98,6 +98,7 @@
 #include "ftab_set.hpp"
 #include "bit.h"		/* bit64_is_set */
 #include "fault_injection.h"
+#include "scope_exit.hpp"
 
 #include <algorithm>
 #if defined(CUBRID_UNIT_TEST_ENABLED)
@@ -32969,6 +32970,9 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
   /* *INDENT-ON* */
 
   context->time_track = &time_track;
+  /* *INDENT-OFF* */
+  auto reset_time_track = make_scope_exit ([&] () { context->time_track = NULL; });
+  /* *INDENT-ON* */
   HEAP_PERF_START (thread_p, context);
 
   /* check scancache */
@@ -33220,6 +33224,9 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   logtb_mark_auth_modified (thread_p, &context->class_oid);
 
   context->time_track = &time_track;
+  /* *INDENT-OFF* */
+  auto reset_time_track = make_scope_exit ([&] () { context->time_track = NULL; });
+  /* *INDENT-ON* */
   HEAP_PERF_START (thread_p, context);
 
   /* check input OID validity */
@@ -33458,6 +33465,9 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
     }
 
   context->time_track = &time_track;
+  /* *INDENT-OFF* */
+  auto reset_time_track = make_scope_exit ([&] () { context->time_track = NULL; });
+  /* *INDENT-ON* */
   HEAP_PERF_START (thread_p, context);
 
   /* check scancache */

@@ -46,6 +46,7 @@
 #include "resources.hpp"
 
 #include <cassert>
+#include <limits>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -90,6 +91,12 @@ namespace cubthread
     assert (m_entry_dispatcher == nullptr);
 
     m_available_entries_count = m_max_threads;
+
+    if (m_max_threads > std::numeric_limits<std::size_t>::max () / sizeof (entry))
+      {
+	assert (false);
+	return;
+      }
 
     m_all_entries = new entry[m_max_threads];
     m_entry_dispatcher = new entry_dispatcher (m_all_entries, m_max_threads);

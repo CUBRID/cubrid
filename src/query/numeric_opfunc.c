@@ -2141,6 +2141,11 @@ float_numeric_knuth_div (knuth_digit_t * dbv1_buf, knuth_digit_t * dbv2_buf, knu
     }
 
   /* 2) prepare working buffers */
+  if (divisor_words <= 0)
+    {
+      assert (false);
+      return;
+    }
   // U: dividend working buffer (n+1 words, with leading zero space)
   knuth_digit_t u_work[dividend_words + 1];
   u_work[0] = 0;
@@ -7150,7 +7155,7 @@ numeric_coerce_value_to_num (const DB_VALUE *src, DB_VALUE *dest, DB_DATA_STATUS
     }
   else
     {
-      static_assert (SRC != SRC, "missing numeric source conversion");
+      static_assert (SRC == DB_TYPE_NUMERIC && SRC != DB_TYPE_NUMERIC, "missing numeric source conversion");
     }
 
 

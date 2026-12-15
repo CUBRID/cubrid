@@ -5524,7 +5524,7 @@ btree_integral_search_key_check (THREAD_ENTRY * thread_p, BTID_INT * btid, RECDE
   int offset;
   int start_col = 0;
   LEAF_REC leaf_rec;
-  NON_LEAF_REC non_leaf_rec;
+  NON_LEAF_REC non_leaf_rec = { VPID_INITIALIZER, 0 };
   void *rec_header = (node_type == BTREE_LEAF_NODE) ? (void *) &leaf_rec : (void *) &non_leaf_rec;
   DB_VALUE_COMPARE_RESULT expected;
 
@@ -5571,7 +5571,7 @@ btree_search_nonleaf_page (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pa
   INT16 middle = 0;
   DB_VALUE temp_key;
   RECDES rec;
-  NON_LEAF_REC non_leaf_rec;
+  NON_LEAF_REC non_leaf_rec = { VPID_INITIALIZER, 0 };
   BTREE_INTEGRAL_SEARCH_KEY integral_key;
   const char *key_image;
 
@@ -6949,7 +6949,7 @@ btree_get_subtree_stats (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page
 {
   int key_cnt;
   int i, j;
-  NON_LEAF_REC non_leaf_rec;
+  NON_LEAF_REC non_leaf_rec = { VPID_INITIALIZER, 0 };
   VPID page_vpid;
   PAGE_PTR page = NULL;
   RECDES rec;
@@ -9294,7 +9294,7 @@ retry_repair:
       else
 	{
 	  RECDES rec;
-	  NON_LEAF_REC non_leaf_rec;
+	  NON_LEAF_REC non_leaf_rec = { VPID_INITIALIZER, 0 };
 
 	  if (spage_get_record (thread_p, current_pgptr, 1, &rec, PEEK) != S_SUCCESS)
 	    {
@@ -14538,7 +14538,8 @@ btree_ovf_dir_check (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * 
   int obj_size = BTREE_OBJECT_FIXED_SIZE (btid_int);
   int dir_idx, dir_num;		/* cursor within the current directory page */
   int i = 0;			/* data page index in the chain */
-  OID prev_sep, cur_sep;
+  OID prev_sep = OID_INITIALIZER;
+  OID cur_sep = OID_INITIALIZER;
   int num_obj;
   char err_buf[LINE_MAX];
   DISK_ISVALID valid = DISK_INVALID;
@@ -42269,7 +42270,7 @@ page_key_boundary::set_value (THREAD_ENTRY * thread_p, DB_VALUE &dest_value, BTI
                               RECDES &rec)
 {
   DB_VALUE boundary_value;
-  NON_LEAF_REC non_leaf_rec;
+  NON_LEAF_REC non_leaf_rec = { VPID_INITIALIZER, 0 };
   bool clear_boundary_value = false;
   int offset;
 

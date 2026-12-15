@@ -1761,16 +1761,9 @@ admin_getid_cmd (int master_shm_id, int argc, const char **argv)
   /* SHARD KEY CONFIG */
   if (full_info_flag == true)
     {
-      buf_len = 0;
-      buf_len += sprintf (buf + buf_len, " MODULAR : %d, ", shm_proxy_p->shard_key_modular);
-      buf_len +=
-	sprintf (buf + buf_len, "LIBRARY_NAME : %s, ",
-		 (shm_proxy_p->shard_key_library_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_library_name);
-      buf_len +=
-	sprintf (buf + buf_len, "FUNCTION_NAME : %s ",
-		 (shm_proxy_p->shard_key_function_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_function_name);
-      buf_len += sprintf (buf + buf_len, "\n");
-      printf ("%s", buf);
+      printf (" MODULAR : %d, LIBRARY_NAME : %s, FUNCTION_NAME : %s \n", shm_proxy_p->shard_key_modular,
+	      (shm_proxy_p->shard_key_library_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_library_name,
+	      (shm_proxy_p->shard_key_function_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_function_name);
     }
 
   /* RANGE STATISTICS */

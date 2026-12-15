@@ -195,7 +195,7 @@ encrypt_password_sha2_512_salt (const char *name, const char *salt, const char *
 {
   char sha512[AU_MAX_PASSWORD_BUF + 4];
   char salt_in[ENCRYPT_SALT_SIZE_HEX + 1];
-  char buf[AU_MAX_PASSWORD_BUF + 4];
+  char buf[AU_MAX_PASSWORD_BUF * 2 + ENCRYPT_SALT_SIZE_HEX + 4];
 
   assert (name != NULL && strlen (name) > 0);
 

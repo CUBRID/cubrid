@@ -88,6 +88,9 @@
   (((long long unsigned) (size) <= ULONG_MAX) \
    || (sizeof (long long unsigned) <= sizeof (size_t)))
 
+#include <stddef.h>
+#include <string.h>
+
 #if defined (__cplusplus)
 #include <type_traits>
 #include <utility>
@@ -325,8 +328,23 @@ extern int free_space (const char *, int);
 #define snprintf_dots_truncate(dest, max_len, ...) \
   if (snprintf (dest, max_len, __VA_ARGS__) < 0) \
     snprintf (dest + max_len - 4, 4, "...")
+static inline char *
+cub_strncpy_trunc (char *buf, const char *str, size_t size)
+{
+  if (size > 0)
+    {
+      size_t len = strnlen (str, size - 1);
+      if (len > 0)
+	{
+	  memcpy (buf, str, len);
+	}
+      memset (buf + len, '\0', size - len);
+    }
+  return buf;
+}
+
 #define strncpy_size(buf, str, size) \
-  strncpy (buf, str, size); buf[(size) - 1] = '\0'
+  cub_strncpy_trunc ((buf), (str), (size))
 #if defined (__cplusplus)
 // *INDENT-OFF*
 template<typename T>
@@ -336,11 +354,11 @@ check_is_array (const T & a)
   static_assert (std::is_array<T>::value == 1, "expected array");
 }
 #define strncpy_bufsize(buf, str) \
-  strncpy_size (buf, str, sizeof (buf)); check_is_array (buf)
+  (check_is_array (buf), cub_strncpy_trunc ((buf), (str), sizeof (buf)))
 // *INDENT-ON*
 #else // not C++
 #define strncpy_bufsize(buf, str) \
-  strncpy_size (buf, str, sizeof (buf))
+  cub_strncpy_trunc ((buf), (str), sizeof (buf))
 #endif // not C++
 
 #if defined (WINDOWS)
