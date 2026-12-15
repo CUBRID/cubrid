@@ -6,24 +6,31 @@
 
     <groupId>org.cubrid</groupId>
     <artifactId>spring-ai-cubrid-store</artifactId>
-    <version>1.0.0-SNAPSHOT</version>
+    <version>1.1.0-SNAPSHOT</version>
     <packaging>jar</packaging>
 
-    <name>CUBRID Vector Store for Spring AI &amp; LangChain4j (eGovFrame 5.0)</name>
-    <description>Spring AI VectorStore and LangChain4j EmbeddingStore adapters for CUBRID 11.5 Native Vector Search</description>
+    <name>CUBRID Vector Store &amp; ChatMemory Starter for Spring AI &amp; LangChain4j (eGovFrame 5.1)</name>
+    <description>Spring Boot 3.5 AutoConfiguration Starter, Spring AI 1.0 VectorStore (AbstractObservationVectorStore) &amp; JdbcChatMemoryRepositoryDialect, and LangChain4j EmbeddingStore&lt;TextSegment&gt; for CUBRID 11.5 Native Vector Search</description>
 
     <properties>
         <java.version>21</java.version>
         <maven.compiler.source>21</maven.compiler.source>
         <maven.compiler.target>21</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <spring-boot.version>3.5.0</spring-boot.version>
         <spring-ai.version>1.0.0</spring-ai.version>
-        <spring.version>6.2.7</spring.version>
         <langchain4j.version>1.0.0</langchain4j.version>
     </properties>
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring-boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>org.springframework.ai</groupId>
                 <artifactId>spring-ai-bom</artifactId>
@@ -40,14 +47,21 @@
             <artifactId>spring-ai-vector-store</artifactId>
         </dependency>
         <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-model-chat-memory-repository-jdbc</artifactId>
+        </dependency>
+        <dependency>
             <groupId>org.springframework</groupId>
             <artifactId>spring-jdbc</artifactId>
-            <version>${spring.version}</version>
         </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>2.18.3</version>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-autoconfigure</artifactId>
+            <optional>true</optional>
         </dependency>
         <dependency>
             <groupId>dev.langchain4j</groupId>
@@ -60,6 +74,22 @@
             <artifactId>cubrid-jdbc</artifactId>
             <version>11.4.0</version>
             <scope>provided</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-advisors-vector-store</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-observation-test</artifactId>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 </project>
