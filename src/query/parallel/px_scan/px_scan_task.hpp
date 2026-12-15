@@ -33,6 +33,8 @@
 #include "px_scan_pre_execution_info.hpp"
 #include "px_scan_type.hpp"
 
+#include <vector>
+
 namespace parallel_scan
 {
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
@@ -75,6 +77,8 @@ namespace parallel_scan
       m_batch_rows (false),
       m_drain_stop (nullptr),
       m_pre_execution_info (pre_exec_info),
+      m_injected_precomps (),
+      m_borrowed_ctes (),
       m_is_fixed (is_fixed),
       m_is_grouped (is_grouped),
       m_is_cached_scan (is_cached_scan),
@@ -117,6 +121,9 @@ namespace parallel_scan
 				 * that call's frame, valid only inside its page batch block -- emit_row_body () is reached from
 				 * the expr_chunk_push () of that block alone, never from a rows node consumed elsewhere */
       pre_execution_info *m_pre_execution_info;
+      std::vector<pre_execution_info::injected_precomp> m_injected_precomps;
+      /* the clone's CTEs that read the leader's results (bind_cte_lists ()), given back before the clone is cleared */
+      std::vector<pre_execution_info::borrowed_cte> m_borrowed_ctes;
       bool m_is_fixed;
       bool m_is_grouped;
       bool m_is_cached_scan;	/* from manager, propagated to scan_open_heap_scan */

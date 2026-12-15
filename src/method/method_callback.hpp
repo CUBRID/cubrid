@@ -51,7 +51,8 @@ namespace cubmethod
    *    This class serves as an entry point to perform CAS functions requested by Server-side JDBC.
    *
    *    * callback_dispatch() is the main public function that performs each function according to the code in the header of the request.
-   *    * free_query_handle_all () frees all used resources at the end of each Stored procedure call.
+   *    * free_query_handle_all () frees the query handlers at the end of a transaction or a session, and hands the
+   *      compilations a lent statement cache may keep to it.
    *
    */
 
@@ -68,7 +69,7 @@ namespace cubmethod
       callback_handler &operator= (const callback_handler &copy) = delete; // Not CopyAssignable
 
       /* main functions */
-      int callback_dispatch (packing_unpacker &unpacker);
+      int callback_dispatch (packing_unpacker &unpacker, const std::string &auth);
 
       void free_query_handle (int id, bool is_free);
       void free_query_handle_all (bool is_free);
@@ -112,10 +113,10 @@ namespace cubmethod
       int get_global_semantics (packing_unpacker &unpacker);
 
       /* handle auth */
-      int change_rights (packing_unpacker &unpacker);
 
       /* ported from cas_handle */
       query_handler *new_query_handler ();
+      void keep_compilation (query_handler *handler);
 
       std::multimap <std::string, int> m_sql_handler_map;
       std::unordered_map <uint64_t, int> m_qid_handler_map;
@@ -135,6 +136,45 @@ namespace cubmethod
   //////////////////////////////////////////////////////////////////////////
 
   EXPORT_IMPORT callback_handler *get_callback_handler (void);
+
+  /* A client request that handles callbacks keeps the rights it switched to for one until a callback asks for other
+   * rights, a C method runs, or the request ends: nothing else the client does in between depends on the user. Without
+   * one (SA_MODE, where the query goes on in this process between callbacks) a callback switches back when it is
+   * done. */
+  class callback_rights_scope
+  {
+    public:
+      callback_rights_scope ();
+      ~callback_rights_scope ();
+
+      callback_rights_scope (const callback_rights_scope &) = delete;
+      callback_rights_scope &operator= (const callback_rights_scope &) = delete;
+
+      static callback_rights_scope *innermost ();
+
+      /* an empty auth runs the callback as the user of the request */
+      int switch_to (const std::string &auth);
+
+    private:
+      void release ();
+
+      callback_rights_scope *m_outer;
+      std::string m_auth;	/* the user this request pushed, empty if none */
+      MOP m_user;
+  };
+
+  /* the statement cache a client lends to the SQL its stored routines prepare (stmt_cache::store) */
+  struct stmt_cache_ops
+  {
+    /* NULL when none is kept; *error, one the PREPARE reports */
+    DB_SESSION * (*take) (const char *sql, int flag, int *error);
+    void (*record) (const char *sql, int flag, DB_SESSION *session);
+    /* owns the session from here on */
+    void (*keep) (const char *sql, int flag, DB_SESSION *session);
+  };
+
+  /* once, before any routine runs; a client that sets none keeps the compilations within a transaction only */
+  EXPORT_IMPORT void set_stmt_cache_ops (const stmt_cache_ops *ops);
 
 } // namespace cubmethod
 

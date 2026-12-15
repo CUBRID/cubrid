@@ -57,7 +57,7 @@ extern "C" {
       "BUILDVALUE_PROC",
       "SCAN_PROC",
       "MERGELIST_PROC",
-      "HASHJOIN_PROC",
+      "HASHBUILD_PROC",
       "UPDATE_PROC",
       "DELETE_PROC",
       "INSERT_PROC",

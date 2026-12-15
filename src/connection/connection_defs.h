@@ -485,11 +485,13 @@ struct css_conn_entry
    * challenge-response of its own and the outcome is kept here. */
   bool cdc_auth_done;		/* a DBA answered a challenge on this connection */
   volatile int cdc_auth_busy;	/* an account lookup for the handshake is running */
+  int unanswered_callbacks;	/* one-way callbacks the client has not answered past: xs_callback_note_one_way () */
   /* the account whose password this connection proved; spent by the next login or
    * user switch. A client may send requests that overlap, so these are read and
    * written only under rmutex (css_set_auth_proof (), css_consume_auth_proof ()). */
   char auth_user[DB_MAX_USER_LENGTH + 1];
   bool auth_verified;
+  bool auth_dba_group;		/* the account proved is DBA or a member of the DBA group */
   int idx;			/* connection index */
   BOOT_CLIENT_TYPE client_type;
   SYNC_RMUTEX rmutex;		/* connection mutex */

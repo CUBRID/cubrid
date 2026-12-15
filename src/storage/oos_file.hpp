@@ -37,7 +37,9 @@ struct oos_record_header
   LOG_LSA next_chunk_stamp;	/* identity stamp the next chunk carries, or NULL_LSA if this is the last.
 				 * Chains are written tail first, so it is known when this link is written.
 				 * The reclaimer follows a link only when the slot it names still carries
-				 * this stamp, so a rerun never walks into a reused slot (ADR-0008). */
+				 * this stamp, so a rerun never walks into a reused slot (ADR-0008), and a
+				 * read checks it the same way, so a read that overlaps a reclaim never
+				 * returns bytes of a reused slot (CBRD-27981). */
   LOG_LSA identity_stamp;	/* Identity stamp of this chunk (CBRD-26950): the page LSA observed under
 				 * the write latch immediately before this chunk's insert was logged. The
 				 * head chunk's value is also stored in the owning heap record's OOS inline
@@ -65,7 +67,9 @@ struct oos_chain_ref
 /* Reclaim intents (ADR-0008). A unit that decides chains are dead records them as a postpone, so the
  * chunks are deleted only after that unit commits, with redo-only records:
  *   RVOOS_RECLAIM_POSTPONE      : REMOVE (vacuum sysop) and the SA/non-MVCC eager path. The postpone
- *                                 runs oos_delete on each reference.
+ *                                 runs oos_delete on each reference. The eager path holds heap data
+ *                                 pages, so its intent names the heap file and the postpone finds the
+ *                                 OOS file in the heap header (oos_log_heap_reclaim_intent).
  *   RVOOS_UPDATE_DROP_POSTPONE  : an MVCC UPDATE. The postpone appends RVOOS_NOTIFY_VACUUM under the
  *                                 UPDATE's MVCCID; vacuum runs oos_delete once no snapshot can still
  *                                 read the old version.
@@ -78,7 +82,15 @@ enum oos_reclaim_intent_flag
 };
 
 extern int oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
+				   const char *op_ctx, cubbase::span<const oos_chain_ref> refs);
+extern int oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
 				   const char *op_ctx, const std::vector<oos_chain_ref> &refs);
+extern int oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid,
+					int flags, const char *op_ctx, cubbase::span<const oos_chain_ref> refs);
+extern int oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid,
+					int flags, const char *op_ctx, const std::vector<oos_chain_ref> &refs);
+extern int oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid,
+				       cubbase::span<const oos_chain_ref> refs);
 extern int oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid,
 				       const std::vector<oos_chain_ref> &refs);
 /* Vacuum's consumer of one RVOOS_NOTIFY_VACUUM record. emptied_vpids receives the pages the deletes
@@ -210,6 +222,8 @@ extern int oos_create_file (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const
 extern int oos_create_file (THREAD_ENTRY *thread_p, VFID &oos_vfid);
 #endif /* CUBRID_UNIT_TEST_ENABLED */
 extern int oos_remove_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
+/* Forgets the bestspace hints of an OOS file that file_destroy destroys. */
+extern void oos_bestspace_drop_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
 /* Batch empty-page reclaim for an explicit candidate list (vacuum's fast path). Candidates are
  * sorted and deduped in place. Idempotent and zero-wait per page: busy, already-deallocated,
  * re-filled and sticky-first-page candidates are skipped. Stops at the first error (notably
@@ -226,13 +240,19 @@ extern int oos_insert (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer 
 extern int oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos_insert_request> requests);
 /* Reads exactly dest.size() bytes of the chain ref names; the caller obtains the length from the
  * heap record's inline 8B field (or oos_get_length in tests) and sizes dest. A stale reference fails
- * with ER_HEAP_OOS_CORRUPTED_RECORD and never delivers another chain's bytes into dest: a
- * deallocated head page, a head page that is no longer an OOS page, a missing head slot, a head
- * chunk whose identity stamp differs from ref.identity_stamp, and a stamp-matching target that is
- * not a chain head are all rejected before any payload is copied. Identity is compared before any
- * other property of the current occupant is interpreted. Operational failures (I/O, interrupt)
- * keep their own error. The head page is fixed with the deallocation-tolerant fix, which adds a
- * sector-reservation check (two fixes of cached volume pages) per head page (CBRD-26950). */
+ * with ER_HEAP_OOS_CORRUPTED_RECORD and, as long as the chain was written with logging enabled
+ * (identity stamps are unique across slot reuse only for logged writes; see oos_delete), never
+ * delivers another chain's bytes into dest: a deallocated head page, a head page that is no longer an
+ * OOS page, a missing head slot, a head chunk whose identity stamp differs from ref.identity_stamp,
+ * and a stamp-matching target that is not a chain head are all rejected before any payload is
+ * copied. Every continuation chunk is checked the same way against the link of the chunk before it
+ * (next-chunk OID and next-chunk stamp), so a read that passed the head check while the reclaimer was
+ * deleting the chain from its tail fails at the first deleted, reused or deallocated continuation
+ * instead of returning bytes of another chain (CBRD-27981). Identity is compared before the current
+ * occupant's position and length are interpreted; only the minimum record size, which every record
+ * of an OOS page meets, is checked first. Operational failures (I/O, interrupt) keep their own error.
+ * Every chunk page is fixed with the deallocation-tolerant fix, whose sector-reservation check is
+ * served from disk_manager's in-memory bitmap cache after restart recovery (CBRD-26950, CBRD-27981). */
 extern int oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest);
 extern int oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests);
 /* The OOS reclaimer (ADR-0008): deletes the OOS value chain ref names with redo-only records, so a
@@ -269,6 +289,78 @@ extern int oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_e
  * or the slot is absent. */
 extern int oos_get_identity_stamp (THREAD_ENTRY *thread_p, const OID &head_oid, LOG_LSA *identity_stamp_out);
 extern int oos_get_length (THREAD_ENTRY *thread_p, const OID &oid);
+
+/* checkdb: what oos_check_chain found at the chunk where it stopped. */
+enum oos_check_verdict
+{
+  OOS_CHECK_CHAIN_OK = 0,	/* every chunk is in place and the chain matches the reference */
+  OOS_CHECK_PAGE_GONE,		/* the page of the chunk is deallocated or no longer an OOS page */
+  OOS_CHECK_SLOT_EMPTY,		/* the slot of the chunk holds no record */
+  OOS_CHECK_SHORT_RECORD,	/* the slot holds a record shorter than a chunk header */
+  OOS_CHECK_RECORD_OUT_OF_PAGE,	/* the slot holds a record that reaches past the end of its page */
+  OOS_CHECK_STAMP_MISMATCH,	/* the chunk carries another identity stamp than the stub or the link expects */
+  OOS_CHECK_BAD_CHUNK_INDEX,	/* the chunk is not the next one of the chain (the head must have index 0) */
+  OOS_CHECK_BAD_TOTAL_LENGTH,	/* the chunk's chain length differs from the length the stub stores */
+  OOS_CHECK_EMPTY_CHUNK,	/* the chunk holds no data */
+  OOS_CHECK_BAD_DATA_LENGTH,	/* the chunks hold more or fewer bytes than the chain length */
+  OOS_CHECK_TOO_MANY_CHUNKS	/* the links do not end within the chunk count the chain length allows */
+};
+
+/* checkdb: the verdict on one chain and where it was reached. */
+struct oos_check_report
+{
+  oos_check_verdict verdict;
+  int chunk_index;		/* position in the chain of the chunk the verdict is about; 0 is the head */
+  OID chunk_oid;		/* OID of that chunk */
+  LOG_LSA expected_stamp;	/* OOS_CHECK_STAMP_MISMATCH: the stamp the stub or the link expects */
+  LOG_LSA found_stamp;		/* OOS_CHECK_STAMP_MISMATCH: the stamp the chunk carries */
+  INT64 expected;		/* chunk index, chain length or data length the chain must have */
+  INT64 found;			/* the value found */
+};
+
+/* checkdb: walks the chain ref names, reading the chunk headers only, and checks it against the length the stub
+ * stores, with the rules oos_read applies: the head carries ref.identity_stamp, has chunk index 0 and that length;
+ * every link leads to a chunk that carries the stamp the link stores and has the next index and the same length;
+ * the links end and the chunks hold exactly that many bytes. Every page is fixed with the deallocation-tolerant fix,
+ * so a link into a deallocated page is a verdict, not an assertion. Returns NO_ERROR with the verdict in report_out,
+ * or the error of an operational failure (I/O, interrupt). */
+extern int oos_check_chain (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, DB_BIGINT length,
+			    oos_check_report &report_out);
+/* checkdb: writes an English description of a verdict other than OOS_CHECK_CHAIN_OK to buf. */
+extern void oos_check_describe (const oos_check_report &report, char *buf, std::size_t buf_size);
+
+/* Strict order of chain references by head OID and then identity stamp, for sorted lookups. */
+inline bool
+oos_chain_ref_less (const oos_chain_ref &a, const oos_chain_ref &b)
+{
+  if (a.head_oid.volid != b.head_oid.volid)
+    {
+      return a.head_oid.volid < b.head_oid.volid;
+    }
+  if (a.head_oid.pageid != b.head_oid.pageid)
+    {
+      return a.head_oid.pageid < b.head_oid.pageid;
+    }
+  if (a.head_oid.slotid != b.head_oid.slotid)
+    {
+      return a.head_oid.slotid < b.head_oid.slotid;
+    }
+  return LSA_LT (&a.identity_stamp, &b.identity_stamp);
+}
+
+/* checkdb: a chain head (chunk index 0) of an OOS file and the chain length it stores. */
+struct oos_check_head
+{
+  oos_chain_ref ref;
+  int length;
+};
+
+/* checkdb: appends to unreferenced_out every chain head of oos_vfid whose OID and identity stamp no element of
+ * sorted_refs (sorted by oos_chain_ref_less) has. The caller must exclude every writer of the file and every pending
+ * reclaim for the result to be exact. */
+extern int oos_check_find_unreferenced_heads (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
+    const std::vector<oos_chain_ref> &sorted_refs,
+    std::vector<oos_check_head> &unreferenced_out);
 
 extern int oos_rv_redo_delete (THREAD_ENTRY *thread_p, LOG_RCV *rcv);
 extern int oos_rv_undo_insert (THREAD_ENTRY *thread_p, LOG_RCV *rcv);
@@ -317,6 +409,7 @@ struct oos_debug_counters
   unsigned long long read_values_per_fixed_page;
   unsigned long long reclaim_growth_examined_pages;
   unsigned long long reclaim_growth_laps;
+  unsigned long long bestspace_busy_candidates;
 };
 
 /* One-shot publication failure seams used by focused SERVER_MODE tests. */
@@ -333,6 +426,14 @@ extern int oos_test_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_
 extern int oos_test_reclaim_waiter_count ();
 extern void oos_test_fail_next_reclaim_write_fix ();
 extern void oos_test_fail_next_reclaim_read_fix ();
+/* Makes a header fix of oos_find_best_page fail with error (ER_INTERRUPTED, ER_PAGE_LATCH_TIMEDOUT
+ * or ER_GENERIC_ERROR) instead of fixing the page. The first fixes_to_skip fixes still succeed; 1
+ * fails the re-fix after the bestspace sync scan. NO_ERROR disarms the hook. */
+extern void oos_test_fail_next_find_best_page_header_fix (int error, int fixes_to_skip = 0);
+/* Makes every bestspace lookup see vpid as latched by another thread; NULL disarms. */
+extern void oos_test_bestspace_set_busy_page (const VPID *vpid);
+/* The free space the bestspace hash records for vpid, or -1 when it holds no hint for the page. */
+extern int oos_test_bestspace_hint_freespace (const VPID &vpid);
 /* Sets how many pages a file's emptied-page set holds before it marks the file unknown; 0 restores
  * the default. */
 extern void oos_test_reclaim_set_emptied_limit (std::size_t limit);
@@ -350,6 +451,9 @@ extern std::vector<char> oos_test_make_update_drop_notify_payload (const HFID &h
 extern void oos_test_fail_reclaim_after_chunk_deletes (int n_deletes);
 extern void oos_test_fail_reclaim_after_chunk_deletes (int n_deletes, int error);
 extern void oos_test_set_reclaim_fail_stop_hook (void (*hook) (int error));
+/* A hook the reclaim postpone (RVOOS_RECLAIM_POSTPONE) calls before its first chunk delete, so a test can hold the
+ * reclaim and observe what its unit holds meanwhile (NULL disarms). */
+extern void oos_test_set_reclaim_postpone_hook (void (*hook) (THREAD_ENTRY *thread_p));
 /* Stops the process with std::_Exit (exit_code) right after the n-th following UPDATE drop postpone appended its
  * RVOOS_NOTIFY_VACUUM, with the log flushed up to it: a crash in the middle of a commit's postpones (0 disarms). */
 extern void oos_test_exit_after_update_drop_notifications (int n_notifications, int exit_code);

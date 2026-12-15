@@ -59,7 +59,6 @@ Start at:
 - `catcls_find_and_set_cached_class_oid()`
 - `catcls_get_server_compat_info()`
 - `catcls_get_db_collation()`
-- `catcls_update_class_stats()`
 
 Catalog-class changes often cross into `src/object/` schema code. Verify both storage persistence and object-layer
 install/query specs when behavior changes.

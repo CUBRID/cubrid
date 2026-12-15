@@ -35,6 +35,18 @@
 
 namespace parallel_index_scan
 {
+  /* where a chain published by its key goes on: no worker holds the key's leaf between two claims, so a claim finds
+   * the key again (the leaf it was on while that leaf is unchanged, else from the root), reads on after the last
+   * object handed out, and lets the leaf go before its rows are looked up */
+  struct overflow_chain_cursor
+  {
+    VPID     leaf_vpid;         /* the leaf the key was last seen on ... */
+    LOG_LSA  leaf_lsa;          /* ... unchanged while its LSA is this ... */
+    INT16    leaf_slot;         /* ... and then the key is at this slot. */
+    bool     leaf_read;         /* the objects of the key's leaf record are handed out. */
+    OID      after;             /* the chain's objects up to this OID are handed out; NULL: none yet. */
+  };
+
   /* Per-chain shared overflow descriptor; lifetime bounded to [publish, helpers==0 && chain_walked]. */
   struct overflow_slot
   {
@@ -46,6 +58,8 @@ namespace parallel_index_scan
     bool     claim_in_flight;   /* one in-flight claim at a time; predicate-loop in claim_next. */
     DB_VALUE key;               /* deep-copied from producer's m_slot_key at publish; slot-owned. */
     bool     clear_key;         /* slot.key owns var-length storage; init() frees pre-existing slots on reinit. */
+    bool     by_key;            /* published by its key: claims go by cursor (under claim_in_flight), not cur_vpid. */
+    overflow_chain_cursor cursor;
   };
 
   /* (A) Multi-chain shared overflow pool (v2): cap = parallelism slots, helper supply matches chain demand. */
@@ -88,9 +102,14 @@ namespace parallel_index_scan
 	m_no_more_leaves = false;
       }
 
-      /* returns slot_idx>=0; -1 only on broken cap==parallelism invariant; key deep-copied from producer. */
+      /* returns slot_idx>=0; -1 only on broken cap==parallelism invariant; key deep-copied from producer.
+       * by_key: the producer holds no leaf, the chain is claimed with begin_claim / end_claim. */
       int try_publish (THREAD_ENTRY *thread_p, VPID first_ovf_vpid,
-		       const DB_VALUE *key, int range_idx);
+		       const DB_VALUE *key, int range_idx, const overflow_chain_cursor *by_key = nullptr);
+      /* a chain published by its key: takes its cursor for one claim (one at a time); S_END: the chain is read. */
+      SCAN_CODE begin_claim (int slot_idx, overflow_chain_cursor &out_cursor);
+      /* ... and gives it back, moved past what the claim read; walked: nothing is left to claim (or the claim failed). */
+      void end_claim (int slot_idx, const overflow_chain_cursor &cursor, bool walked);
       /* slot_idx mandatory: identifies which chain to advance. */
       SCAN_CODE claim_next (THREAD_ENTRY *thread_p, int slot_idx, PAGE_PTR &out_page, int &out_range_idx);
       void release_page (THREAD_ENTRY *thread_p, PAGE_PTR page);
