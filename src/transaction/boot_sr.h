@@ -43,6 +43,10 @@
 #include "file_io.h"
 #include "tde.h"
 
+/* prefix of the top-level LOB directories of client-created files, removed at boot and shutdown; ends in '_' so
+ * that fileio_lob_remove_matching_dir () matches it as a prefix (ces_NNN) */
+#define BOOT_LOB_TEMP_DIR_KEYWORD "ces_"
+
 #if defined (SERVER_MODE)
 #define AUTO_ADD_VOL_EXPAND_NPAGES        (20)
 

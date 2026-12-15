@@ -402,20 +402,22 @@ elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo)
 	case LOB_TRANSIENT_CREATED:
 	case LOB_PERMANENT_DELETED:
 	  {
+	    /* allocate before the move so that no allocation failure follows it: the moved source is gone, and the
+	     * failure path would delete the only copy */
+	    locator = (char *) db_private_alloc (NULL, sizeof (ES_URI));
+	    if (locator == NULL)
+	      {
+		assert (er_errid () != NO_ERROR);
+		ret = er_errid ();
+		goto error_return;
+	      }
+
 	    ret = es_move_file_with_prefix (real_locator, src_elo->meta_data, prefix, out_uri);
 	    if (ret != NO_ERROR)
 	      {
 		goto error_return;
 	      }
-
-	    locator = db_private_strdup (NULL, out_uri);
-	    if (locator == NULL)
-	      {
-		assert (er_errid () != NO_ERROR);
-		ret = er_errid ();
-		es_delete_file (out_uri);
-		goto error_return;
-	      }
+	    strlcpy (locator, out_uri, sizeof (ES_URI));
 
 	    ret = lob_locator_change_state (src_elo->locator, locator, LOB_PERMANENT_CREATED);
 	    if (ret != NO_ERROR)
