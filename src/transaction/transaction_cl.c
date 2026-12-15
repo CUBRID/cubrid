@@ -910,6 +910,13 @@ tran_2pc_prepare (void)
       return tran_set_failed_stmt_error ();
     }
 
+  /* what the commit runs first runs now, while the transaction still runs statements */
+  error_code = tr_check_prepare_triggers ();
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
   /* flush all dirty objects */
   error_code = locator_all_flush ();
   if (error_code != NO_ERROR)
@@ -936,6 +943,7 @@ tran_2pc_prepare (void)
     case TRAN_UNACTIVE_2PC_PREPARE:
       /* Successful to prepare (or repeated preparation). */
       error_code = NO_ERROR;
+      tr_set_commit_triggers_prepared ();
       break;
 
     case TRAN_UNACTIVE_ABORTED:
@@ -1042,6 +1050,8 @@ tran_2pc_attach_global_tran (int gtrid)
   tm_Tran_index = new_tran_index;
   /* the server aborted the local transaction before attaching; what it must not commit went with it */
   tm_Tran_rollback_required_by = NO_ERROR;
+  /* the commit of the prepared transaction runs no commit trigger: they ran before its prepare */
+  tr_set_commit_triggers_prepared ();
 
   return NO_ERROR;
 }
@@ -1072,6 +1082,13 @@ tran_2pc_prepare_global_tran (int gtrid)
       return tran_set_failed_stmt_error ();
     }
 
+  /* see tran_2pc_prepare () */
+  error_code = tr_check_prepare_triggers ();
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
   /* Flush all dirty objects */
   error_code = locator_all_flush ();
   if (error_code != NO_ERROR)
@@ -1100,6 +1117,7 @@ tran_2pc_prepare_global_tran (int gtrid)
     case TRAN_UNACTIVE_2PC_PREPARE:
       /* Successful preperation to commit */
       error_code = NO_ERROR;
+      tr_set_commit_triggers_prepared ();
       break;
 
     case TRAN_UNACTIVE_ABORTED:
