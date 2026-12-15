@@ -663,6 +663,7 @@ static TABLE_INFO *pt_make_table_info (PARSER_CONTEXT * parser, PT_NODE * table_
 static SYMBOL_INFO *pt_symbol_info_alloc (void);
 
 static PRED_EXPR *pt_make_pred_expr_pred (const PRED_EXPR * arg1, const PRED_EXPR * arg2, const BOOL_OP bop);
+static PRED_EXPR *pt_make_pred_or_tree (PRED_EXPR ** preds, int n);
 
 static XASL_NODE *pt_set_connect_by_xasl (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl);
 
@@ -1396,6 +1397,27 @@ pt_make_pred_expr_pred (const PRED_EXPR * arg1, const PRED_EXPR * arg2, const BO
 }
 
 /*
+ * pt_make_pred_or_tree () - ORs predicates in a tree as deep as the log of their number
+ *   return: NULL if a predicate is NULL
+ *   preds(in): evaluated in this order
+ *   n(in): at least 1
+ *
+ * Note: a right-linear chain of a long range list (an IN list) is as deep as the list, and the walks of a predicate go
+ *       down both sides by recursion: one that does not iterate a chain would use the stack per range (CBRD-27430).
+ */
+static PRED_EXPR *
+pt_make_pred_or_tree (PRED_EXPR ** preds, int n)
+{
+  if (n == 1)
+    {
+      return preds[0];
+    }
+
+  return pt_make_pred_expr_pred (pt_make_pred_or_tree (preds, n / 2), pt_make_pred_or_tree (preds + n / 2, n - n / 2),
+				 B_OR);
+}
+
+/*
  * pt_make_pred_term_not () - makes a pred expr one argument term (NOT)
  *   return:
  *   arg1(in):
@@ -1888,6 +1910,8 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
 	      {
 		PT_NODE *arg1, *arg2, *lower, *upper;
 		PRED_EXPR *pred1, *pred2;
+		PRED_EXPR **preds;
+		int n_preds = 0, n_made = 0;
 		REGU_VARIABLE *regu;
 		REL_OP op1 = R_NONE, op2 = R_NONE;
 
@@ -1895,6 +1919,15 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
 		regu = pt_to_regu_variable (parser, arg1, UNBOX_AS_VALUE);
 
 		/* only PT_RANGE has 'or_next' link; PT_BETWEEN and PT_NOT_BETWEEN do not have 'or_next' */
+		for (arg2 = node->info.expr.arg2; arg2; arg2 = arg2->or_next)
+		  {
+		    n_preds++;
+		  }
+		preds = (PRED_EXPR **) parser_alloc (parser, n_preds * (int) sizeof (PRED_EXPR *));
+		if (preds == NULL)
+		  {
+		    break;
+		  }
 
 		/* for each range spec of RANGE node */
 		for (arg2 = node->info.expr.arg2; arg2; arg2 = arg2->or_next)
@@ -1983,9 +2016,15 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
 			pred1 = pt_make_pred_term_not (pred1);
 		      }
 
-		    /* make OR predicate */
-		    pred = (pred) ? pt_make_pred_expr_pred (pred1, pred, B_OR) : pred1;
+		    /* the last range is evaluated first */
+		    preds[n_preds - 1 - n_made++] = pred1;
 		  }		/* for (arg2 = node->info.expr.arg2; ...) */
+
+		/* make OR predicate */
+		if (n_made > 0)
+		  {
+		    pred = pt_make_pred_or_tree (preds + n_preds - n_made, n_made);
+		  }
 	      }
 	      break;
 

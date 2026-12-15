@@ -412,6 +412,11 @@ fold_item(test_fold_memory_psize test_fold_memory_limit 60 "FoldMemoryLimit.Psiz
 fold_item(test_fold_memory_soft test_fold_memory_limit 60 "FoldMemoryLimit.SoftLimit*")
 fold_item(test_fold_memory_hard test_fold_memory_limit 60 "FoldMemoryLimit.HardLimitStopsStatementAndRollsBack")
 
+# Statements with a long list on a session thread with a small stack: test_fold_long_list.cpp
+fold_binary(test_fold_long_list CCI)
+fold_item(test_fold_long_list_values test_fold_long_list 60 "FoldLongList.ValuesListInserts")
+fold_item(test_fold_long_list_in test_fold_long_list 60 "FoldLongList.InListSelects")
+
 # The server memory limit, max_server_memory_size: test_fold_server_memory.cpp, java/MemoryLimit.java
 fold_binary(test_fold_server_memory)
 fold_item(test_fold_server_memory_refusal test_fold_server_memory 60 "FoldServerMemory.*")
