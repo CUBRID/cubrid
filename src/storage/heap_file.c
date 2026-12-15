@@ -17504,6 +17504,16 @@ heap_midxkey_key_get (RECDES * recdes, DB_MIDXKEY * midxkey, int buf_size, OR_IN
 
   assert (index != NULL);
 
+  if (key_domain != NULL)
+    {
+      *key_domain = index->midxkey_domain.load ();
+      if (*key_domain != NULL)
+	{
+	  /* made before for this representation; build the key only */
+	  key_domain = NULL;
+	}
+    }
+
   num_atts = index->n_atts;
   atts = index->atts;
   if (func_res)
@@ -17646,6 +17656,9 @@ heap_midxkey_key_get (RECDES * recdes, DB_MIDXKEY * midxkey, int buf_size, OR_IN
       if (*key_domain)
 	{
 	  *key_domain = tp_domain_cache (*key_domain);
+
+	  /* threads that race here store the same cached domain */
+	  index->midxkey_domain.store (*key_domain);
 	}
       else
 	{

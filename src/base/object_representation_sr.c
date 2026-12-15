@@ -2352,7 +2352,7 @@ or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_INDEX) * n_btids);
 	  return;
 	}
-      /* all zero is also the "not computed" value of repl_key_digest, a lock-free atomic word */
+      /* all zero is also the "not computed" value of repl_key_digest and midxkey_domain, lock-free atomic words */
       memset ((void *) rep->indexes, 0, sizeof (OR_INDEX) * n_btids);
     }
 
