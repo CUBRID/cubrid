@@ -293,7 +293,7 @@ TEST_F (FoldSessionLogs, StatusRowAndKilltranOfSession)
   // ID PID QPS LQS PSIZE STATUS LAST-ACCESS(2) DB HOST LAST-CONNECT(2) CLIENT-IP CLIENT-VERSION SQL_LOG_MODE STIME(2) #CONNECT #RESTART
   const auto w = words (rows[0]);
   ASSERT_GE (w.size (), 19u) << rows[0];
-  EXPECT_EQ (w[4], "0");
+  EXPECT_GT (std::stol (w[4]), 0) << rows[0];	// PSIZE: the session memory in KB (#676)
   EXPECT_TRUE (has (w[5], "_WAIT$")) << rows[0];
   EXPECT_EQ (w[8], R ().db);
   EXPECT_EQ (w[9], "localhost");

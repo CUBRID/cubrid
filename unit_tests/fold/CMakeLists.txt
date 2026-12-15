@@ -399,6 +399,17 @@ fold_item(test_fold_dba_reserve_connects test_fold_dba_reserve 60 "FoldDbaReserv
 fold_item(test_fold_dba_reserve_full test_fold_dba_reserve 60 "FoldDbaReserve.ReserveFullRefusesTheNextDba")
 fold_item(test_fold_dba_reserve_moves test_fold_dba_reserve 60 "FoldDbaReserve.ReservedDbaMovesToAFreedNormalSeat")
 
+# A session's memory against APPL_SERVER_MAX_SIZE and its hard limit, PSIZE (#676): test_fold_memory_limit.cpp,
+# java/MemoryLimit.java (the reconnects are the JDBC driver's)
+fold_binary(test_fold_memory_limit CCI)
+fold_item(test_fold_memory_psize test_fold_memory_limit 60 "FoldMemoryLimit.PsizeIsTheSessionMemory")
+fold_item(test_fold_memory_soft test_fold_memory_limit 60 "FoldMemoryLimit.SoftLimit*")
+fold_item(test_fold_memory_hard test_fold_memory_limit 60 "FoldMemoryLimit.HardLimitStopsStatementAndRollsBack")
+
+# The server memory limit, max_server_memory_size (#676): test_fold_server_memory.cpp, java/MemoryLimit.java
+fold_binary(test_fold_server_memory)
+fold_item(test_fold_server_memory_refusal test_fold_server_memory 60 "FoldServerMemory.*")
+
 # One broker in front of two databases: test_fold_two_databases.cpp, java/TwoDatabaseCancel.java.
 fold_binary(test_fold_two_databases CCI)
 foreach(test SessionsResolveObjectDomains SurvivorOfBrokerRestartHoldsNoSeatOfOtherDatabase
