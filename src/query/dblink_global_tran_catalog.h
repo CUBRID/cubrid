@@ -68,13 +68,20 @@ extern int dblink_global_tran_delete_row (THREAD_ENTRY * thread_p, int gtrid, in
  * Callback for scan: return true to continue, false to stop.
  * row_data is valid only during the callback.
  */
-typedef bool (*dblink_global_tran_scan_callback) (const DBLINK_GLOBAL_TRAN_ROW * row_data);
+typedef bool (*dblink_global_tran_scan_callback) (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg);
 
 /*
  * Scan _db_global_tran rows where state is 'P', 'A', or 'C' (for recovery).
- * Invokes callback for each matching row. row_oid can be used for delete after send decision.
+ * Invokes callback for each matching row, passing arg along. row_oid can be used for delete after send decision.
  */
-extern int dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tran_scan_callback callback);
+extern int dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tran_scan_callback callback,
+						 void *arg);
+
+/*
+ * The same, for the rows of one global transaction only.
+ */
+extern int dblink_global_tran_scan_gtrid (THREAD_ENTRY * thread_p, int gtrid, dblink_global_tran_scan_callback callback,
+					  void *arg);
 
 #endif /* CCI_XA */
 

@@ -5959,7 +5959,16 @@ log_commit (THREAD_ENTRY * thread_p, int tran_index, bool retain_lock)
       /*
        * This is a local transaction or is a participant of a distributed transaction
        */
+#if defined (CCI_XA)
+      /* a prepared transaction may have prepared DBLink participants of its own */
+      LOG_2PC_DBLINK_PREPARED dblink_prepared;
+
+      log_2pc_dblink_collect_prepared (thread_p, tdes, &dblink_prepared);
+#endif
       state = log_commit_local (thread_p, tdes, retain_lock, true);
+#if defined (CCI_XA)
+      log_2pc_dblink_end_prepared (thread_p, tdes, &dblink_prepared, state);
+#endif
       state = log_complete (thread_p, tdes, LOG_COMMIT, LOG_NEED_NEWTRID, LOG_ALREADY_WROTE_EOT_LOG);
     }
 
@@ -6072,7 +6081,16 @@ log_abort (THREAD_ENTRY * thread_p, int tran_index)
        * This is a local transaction or is a participant of a distributed transaction.
        * Perform the server rollback first.
        */
+#if defined (CCI_XA)
+      /* a prepared transaction may have prepared DBLink participants of its own */
+      LOG_2PC_DBLINK_PREPARED dblink_prepared;
+
+      log_2pc_dblink_collect_prepared (thread_p, tdes, &dblink_prepared);
+#endif
       state = log_abort_local (thread_p, tdes, true);
+#if defined (CCI_XA)
+      log_2pc_dblink_end_prepared (thread_p, tdes, &dblink_prepared, state);
+#endif
       state = log_complete (thread_p, tdes, LOG_ABORT, LOG_NEED_NEWTRID, LOG_NEED_TO_WRITE_EOT_LOG);
     }
 

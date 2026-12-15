@@ -256,6 +256,9 @@ cleanup:
   return error;
 }
 
+static int dblink_global_tran_scan (THREAD_ENTRY * thread_p, bool match_gtrid, int gtrid,
+				    dblink_global_tran_scan_callback callback, void *arg);
+
 static int
 find_row_by_gtrid_bqual (THREAD_ENTRY * thread_p, int gtrid, int bqual, OID * out_oid, HEAP_CACHE_ATTRINFO * attr_info,
 			 HEAP_SCANCACHE * scan_p, const HFID * hfid_p, const OID * class_oid_p)
@@ -473,7 +476,30 @@ cleanup:
 }
 
 int
-dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tran_scan_callback callback)
+dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tran_scan_callback callback, void *arg)
+{
+  return dblink_global_tran_scan (thread_p, false, 0, callback, arg);
+}
+
+int
+dblink_global_tran_scan_gtrid (THREAD_ENTRY * thread_p, int gtrid, dblink_global_tran_scan_callback callback, void *arg)
+{
+  return dblink_global_tran_scan (thread_p, true, gtrid, callback, arg);
+}
+
+/*
+ * dblink_global_tran_scan () - call callback for each row of _db_global_tran in state 'P', 'A' or 'C'
+ *
+ * return: NO_ERROR or error code
+ *
+ *   match_gtrid(in): only the rows of gtrid
+ *   gtrid(in): the global transaction id, if match_gtrid
+ *   callback(in): returns false to stop the scan
+ *   arg(in): passed to callback
+ */
+static int
+dblink_global_tran_scan (THREAD_ENTRY * thread_p, bool match_gtrid, int gtrid,
+			 dblink_global_tran_scan_callback callback, void *arg)
 {
   OID class_oid, inst_oid;
   CLS_INFO *cls_info = NULL;
@@ -579,9 +605,14 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
 	      break;
 	    }
 	}
-      /* Include 'P' (Prepare), 'A' (Abort), 'C' (Commit) states for recovery */
-      if (row.state == DBLINK_2PC_STATE_PREPARE || row.state == DBLINK_2PC_STATE_ABORT
-	  || row.state == DBLINK_2PC_STATE_COMMIT)
+      /* Include 'P' (Prepare), 'A' (Abort), 'C' (Commit) states for recovery; with match_gtrid, the rows of gtrid
+       * only */
+      if (match_gtrid && row.gtrid != gtrid)
+	{
+	  /* not one of the rows asked for */
+	}
+      else if (row.state == DBLINK_2PC_STATE_PREPARE || row.state == DBLINK_2PC_STATE_ABORT
+	       || row.state == DBLINK_2PC_STATE_COMMIT)
 	{
 	  /* Decrypt the participant password back to the raw form used to reconnect. A single corrupt
 	   * row must not block recovery of the others, so log and skip it instead of aborting. */
@@ -591,7 +622,7 @@ dblink_global_tran_scan_for_recovery (THREAD_ENTRY * thread_p, dblink_global_tra
 			    "dblink_global_tran: skip recovery row (gtrid=%d, bqual=%d): password decrypt failed\n",
 			    row.gtrid, row.bqual);
 	    }
-	  else if (!(*callback) (&row))
+	  else if (!(*callback) (&row, arg))
 	    {
 	      break;
 	    }
