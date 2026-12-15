@@ -534,9 +534,10 @@ valid options:\n\
       --schema-file-list=FILE    The content of this file is a list of schema file names to be used in loaddb.\n\
                                  loaddb is executed sequentially from the top.\n\
                                  WARNING: Cannot be used with the -s option.\n\
-      --repartitioning[=TABLES]  load the rows of a partition of the data file into its table of the database,\n\
+      --repartitioning[=LIST]    load the rows of a partition of the data file into its table of the database,\n\
                                  which routes them to its own partitions; for all tables, or only for the\n\
-                                 comma separated TABLES, given as --repartitioning=TABLES\n
+                                 comma separated tables and partition names (TABLE__p__PARTITION) of LIST,\n\
+                                 given as --repartitioning=LIST\n
 
 
 128 The object file was written in a binary format this build cannot read: format version %1$d, %2$d bit, byte order %3$d, while this build reads format version %4$d or %5$d, %6$d bit, byte order %7$d.\n

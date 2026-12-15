@@ -81,7 +81,8 @@ namespace cubload
     to_lowercase_identifier (class_name, eb);
 
     const char *lower_case_class_name = eb.get_read_ptr ();
-    LC_FIND_CLASSNAME found = locate_class (lower_case_class_name, class_oid);
+    OID first_partition_oid = OID_INITIALIZER;
+    LC_FIND_CLASSNAME found = locate_class (lower_case_class_name, class_oid, first_partition_oid);
 
     if (found == LC_CLASSNAME_ERROR)
       {
@@ -132,12 +133,16 @@ namespace cubload
    * is missing and is the name of a partition (<table>__p__<partition>) of a table that exists, the rows are loaded
    * into that table instead: a partitioned table routes them to its partitions, which may differ from the partitions
    * of the database the object file was unloaded from. A row of no partition fails. --repartitioning=LIST limits
-   * this to the tables of LIST. A partitioned table is never the domain of an object, so no row refers to the rows
-   * that move.
+   * this to the tables of LIST and to the partition names of LIST. A partitioned table is never the domain of an
+   * object, so no row refers to the rows that move.
+   * first_partition_oid is the partition of the name when the rows of that partition are routed, so that a row is
+   * checked against it first; most rows still belong to it when only some partitions were changed.
    */
   LC_FIND_CLASSNAME
-  server_class_installer::locate_class (const char *class_name, OID &class_oid)
+  server_class_installer::locate_class (const char *class_name, OID &class_oid, OID &first_partition_oid)
   {
+    OID_SET_NULL (&first_partition_oid);
+
     if (!m_session.get_args ().repartitioning)
       {
 	return locate_class_by_name (class_name, class_oid, BU_LOCK);
@@ -145,6 +150,8 @@ namespace cubload
 
     cubthread::entry &thread_ref = cubthread::get_entry ();
     OID target_oid = OID_INITIALIZER;
+    OID partition_oid = OID_INITIALIZER;
+    std::string partition_name;
     LC_FIND_CLASSNAME found = locate_class_by_name (class_name, class_oid, NULL_LOCK);
 
     if (found == LC_CLASSNAME_EXIST)
@@ -153,10 +160,21 @@ namespace cubload
 	  {
 	    return LC_CLASSNAME_ERROR;
 	  }
+	if (!OID_ISNULL (&target_oid))
+	  {
+	    char *name = NULL;
+	    if (heap_get_class_name (&thread_ref, &class_oid, &name) != NO_ERROR)
+	      {
+		return LC_CLASSNAME_ERROR;
+	      }
+	    partition_name = name;
+	    free_and_init (name);
+	    COPY_OID (&partition_oid, &class_oid);
+	  }
       }
     else if (found != LC_CLASSNAME_ERROR)
       {
-	if (locate_table_of_partition_name (class_name, target_oid) != NO_ERROR)
+	if (locate_table_of_partition_name (class_name, target_oid, partition_name) != NO_ERROR)
 	  {
 	    return LC_CLASSNAME_ERROR;
 	  }
@@ -169,7 +187,7 @@ namespace cubload
     if (!OID_ISNULL (&target_oid))
       {
 	bool is_listed = false;
-	if (is_repartition_table (target_oid, is_listed) != NO_ERROR)
+	if (is_repartition_target (target_oid, partition_name, is_listed) != NO_ERROR)
 	  {
 	    return LC_CLASSNAME_ERROR;
 	  }
@@ -191,6 +209,7 @@ namespace cubload
       }
 
     COPY_OID (&class_oid, &target_oid);
+    COPY_OID (&first_partition_oid, &partition_oid);
     return LC_CLASSNAME_EXIST;
   }
 
@@ -248,9 +267,12 @@ namespace cubload
    *    class_name(in): a class name that the database does not have, in lower case
    *    target_oid(out): the class of the longest part of class_name before a "__p__" that the database has, or its
    *                     partitioned class when that class is a partition; the null OID when there is none
+   *    partition_name(out): the name of that class followed by the rest of class_name, as --repartitioning=LIST
+   *                         names a partition (see ldr_resolve_repartition_tables)
    */
   int
-  server_class_installer::locate_table_of_partition_name (const char *class_name, OID &target_oid)
+  server_class_installer::locate_table_of_partition_name (const char *class_name, OID &target_oid,
+      std::string &partition_name)
   {
     static const char partition_infix[] = "__p__";
     const char *dot = strchr (class_name, '.');
@@ -258,6 +280,7 @@ namespace cubload
     std::string name (class_name);
 
     OID_SET_NULL (&target_oid);
+    partition_name.clear ();
 
     const std::size_t name_offset = (std::size_t) (name_start - class_name);
 
@@ -278,7 +301,16 @@ namespace cubload
 	    continue;
 	  }
 
-	int error_code = find_partition_root (class_oid, target_oid);
+	char *found_name = NULL;
+	int error_code = heap_get_class_name (&cubthread::get_entry (), &class_oid, &found_name);
+	if (error_code != NO_ERROR)
+	  {
+	    return error_code;
+	  }
+	partition_name = std::string (found_name) + name.substr (pos);
+	free_and_init (found_name);
+
+	error_code = find_partition_root (class_oid, target_oid);
 	if (error_code != NO_ERROR)
 	  {
 	    return error_code;
@@ -294,24 +326,35 @@ namespace cubload
   }
 
   /*
-   * is_repartition_table - tell whether --repartitioning applies to a table
+   * is_repartition_target - tell whether --repartitioning applies to the rows of a class name of the object file
    *    return: error code
-   *    class_oid(in): the table that rows would be loaded into
-   *    is_listed(out): true when --repartitioning has no list or lists the table
+   *    class_oid(in): the table that the rows would be loaded into
+   *    partition_name(in): the partition name of the class name, as --repartitioning=LIST names a partition; empty
+   *                        when the class name is no partition name
+   *    is_listed(out): true when --repartitioning has no list, or lists the table or the partition name
    */
   int
-  server_class_installer::is_repartition_table (const OID &class_oid, bool &is_listed)
+  server_class_installer::is_repartition_target (const OID &class_oid, const std::string &partition_name,
+      bool &is_listed)
   {
     const std::vector<std::string> &tables = m_session.get_args ().repartition_tables;
+    const std::vector<std::string> &partitions = m_session.get_args ().repartition_partitions;
     char *class_name = NULL;
 
-    is_listed = tables.empty ();
+    is_listed = tables.empty () && partitions.empty ();
     if (is_listed)
       {
 	return NO_ERROR;
       }
 
     // the client replaced the names of the list with the names of their classes
+    if (!partition_name.empty ()
+	&& std::find (partitions.begin (), partitions.end (), partition_name) != partitions.end ())
+      {
+	is_listed = true;
+	return NO_ERROR;
+      }
+
     int error_code = heap_get_class_name (&cubthread::get_entry (), &class_oid, &class_name);
     if (error_code != NO_ERROR)
       {
@@ -571,7 +614,8 @@ namespace cubload
 	return;
       }
 
-    LC_FIND_CLASSNAME found = locate_class (lower_case_class_name, class_oid);
+    OID first_partition_oid = OID_INITIALIZER;
+    LC_FIND_CLASSNAME found = locate_class (lower_case_class_name, class_oid, first_partition_oid);
     if (found == LC_CLASSNAME_ERROR)
       {
 	// e.g. the BU lock could not be granted
@@ -762,7 +806,7 @@ namespace cubload
 	return;
       }
     m_session.get_class_registry ().register_class (located_class_name != NULL ? located_class_name :
-	lower_case_class_name, m_clsid, class_oid, attributes);
+	lower_case_class_name, m_clsid, class_oid, attributes, first_partition_oid);
     if (located_class_name != NULL)
       {
 	free_and_init (located_class_name);
@@ -850,6 +894,7 @@ namespace cubload
     , m_pcontext ()
     , m_pcontext_loaded (false)
     , m_is_partitioned_class (false)
+    , m_first_partition_pos (-1)
     , m_buckets ()
     , m_bucket_slots (0)
     , m_rows (0)
@@ -892,6 +937,23 @@ namespace cubload
 
 	m_pcontext_loaded = (pruning_type != DB_NOT_PARTITIONED_CLASS);
 	m_is_partitioned_class = (pruning_type == DB_PARTITIONED_CLASS);
+
+	// With --repartitioning, the rows of a partition of the object file are checked first against the partition
+	// of the same name, if the partitioned class still has it.
+	const OID &first_partition_oid = m_class_entry->get_first_partition_oid ();
+	m_first_partition_pos = -1;
+	if (m_is_partitioned_class && !OID_ISNULL (&first_partition_oid))
+	  {
+	    // m_pcontext.partitions[0] describes the partitioned class itself
+	    for (int i = 0; i + 1 < m_pcontext.count; i++)
+	      {
+		if (OID_EQ (&m_pcontext.partitions[i + 1].class_oid, &first_partition_oid))
+		  {
+		    m_first_partition_pos = i;
+		    break;
+		  }
+	      }
+	  }
       }
 
     start_scancache (class_oid);
@@ -923,6 +985,7 @@ namespace cubload
 	m_pcontext_loaded = false;
       }
     m_is_partitioned_class = false;
+    m_first_partition_pos = -1;
 
     m_clsid = NULL_CLASS_ID;
     m_class_entry = NULL;
@@ -1132,7 +1195,8 @@ namespace cubload
 	    // row of no partition fails with ER_PARTITION_NOT_EXIST, as an INSERT does. The partition key may be one of
 	    // the record's out-of-row values, so it is read from the pending record.
 	    RECDES recdes = record.get_recdes ();
-	    if (partition_find_partition_for_load (&m_pcontext, &recdes, &record, &partition_pos) != NO_ERROR)
+	    if (partition_find_partition_for_load (&m_pcontext, &recdes, &record, m_first_partition_pos,
+						   &partition_pos) != NO_ERROR)
 	      {
 		m_error_handler.on_failure ();
 		is_record_valid = false;

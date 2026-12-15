@@ -190,7 +190,8 @@ static MATCH_STATUS partition_prune_hash (PRUNING_CONTEXT * pinfo, const DB_VALU
 					  const PRUNING_TERM * term, PRUNING_BITSET * pruned);
 static int partition_find_partition_for_record (PRUNING_CONTEXT * pinfo, const OID * class_oid, RECDES * recdes,
 						OID * partition_oid, HFID * partition_hfid,
-						const heap_pending_record * pending, int *partition_pos);
+						const heap_pending_record * pending, int *partition_pos,
+						bool set_not_found_error = true);
 #if defined (ENABLE_UNUSED_FUNCTION)
 static int partition_prune_heap_scan (PRUNING_CONTEXT * pinfo);
 static int partition_prune_index_scan (PRUNING_CONTEXT * pinfo);
@@ -4180,11 +4181,14 @@ partition_clear_spec_row_pruning (access_spec_node * spec)
  * pending (in)   : owner of the out-of-row values a pending record refers to, or NULL
  * partition_pos (out) : if not NULL, the position of that partition among the
  *			 partitions (pinfo->partitions[*partition_pos + 1])
+ * set_not_found_error (in) : whether a record that fits no partition sets
+ *			      ER_PARTITION_NOT_EXIST, which it returns either way;
+ *			      false when that is no error to the caller
  */
 static int
 partition_find_partition_for_record (PRUNING_CONTEXT * pinfo, const OID * class_oid, RECDES * recdes,
 				     OID * partition_oid, HFID * partition_hfid, const heap_pending_record * pending,
-				     int *partition_pos)
+				     int *partition_pos, bool set_not_found_error)
 {
   PRUNING_BITSET pruned;
   PRUNING_BITSET_ITERATOR it;
@@ -4245,7 +4249,10 @@ partition_find_partition_for_record (PRUNING_CONTEXT * pinfo, const OID * class_
   count = pruningset_popcount (&pruned);
   if (status != MATCH_OK)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_NOT_EXIST, 0);
+      if (set_not_found_error)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_NOT_EXIST, 0);
+	}
       error = ER_PARTITION_NOT_EXIST;
       goto cleanup;
     }
@@ -4257,7 +4264,10 @@ partition_find_partition_for_record (PRUNING_CONTEXT * pinfo, const OID * class_
       if (pinfo->error_code == NO_ERROR)
 	{
 	  /* no appropriate partition found */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_NOT_EXIST, 0);
+	  if (set_not_found_error)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_NOT_EXIST, 0);
+	    }
 	  error = ER_PARTITION_NOT_EXIST;
 	}
       else
@@ -4710,6 +4720,8 @@ error_return:
  *		    class; its representation id is changed to that of the
  *		    chosen partition
  * pending (in)   : owner of the out-of-row values a pending record refers to, or NULL
+ * first_pos (in) : position of a partition to check first, so that it is
+ *		    pcontext->partitions[first_pos + 1], or -1
  * partition_pos (out)  : position of the chosen partition, so that it is
  *			  pcontext->partitions[*partition_pos + 1]
  *
@@ -4717,21 +4729,69 @@ error_return:
  * as an INSERT does. Like partition_check_record_for_partition, this function
  * never clears the pruning context, so the caller can route many records with
  * one context and must clear it itself.
+ * A range or list record is checked against the definition of the partition
+ * of first_pos alone before all partitions are searched, as
+ * partition_check_record_for_partition does, so that a record that is likely
+ * to belong to that partition is not compared with the partitions before it.
+ * A hash record is not, since its partition is computed at once.
  */
 int
 partition_find_partition_for_load (PRUNING_CONTEXT * pcontext, RECDES * recdes, const heap_pending_record * pending,
-				   int *partition_pos)
+				   int first_pos, int *partition_pos)
 {
+  OR_PARTITION *partitions = NULL;
   OID partition_oid;
   HFID partition_hfid;
+  int count = 0;
   int pos = -1;
   int error = NO_ERROR;
 
   assert (pcontext != NULL && recdes != NULL && partition_pos != NULL);
   assert (pcontext->pruning_type == DB_PARTITIONED_CLASS && pcontext->partitions != NULL);
+  assert (first_pos >= -1 && first_pos < PARTITIONS_COUNT (pcontext));
 
   /* a previous record may have left an internal pruning error in the reused context */
   pcontext->error_code = NO_ERROR;
+
+  if (first_pos >= 0 && pcontext->partition_type != DB_PARTITION_HASH)
+    {
+      /* Prune with that partition as the only partition: partitions[0] is not read by pruning, so it may be any
+       * element. The context must be restored before returning, since it is freed through partitions. */
+      partitions = pcontext->partitions;
+      count = pcontext->count;
+      pcontext->partitions = partitions + first_pos;
+      pcontext->count = 2;
+
+      OID_SET_NULL (&partition_oid);
+      HFID_SET_NULL (&partition_hfid);
+      error = partition_find_partition_for_record (pcontext, &pcontext->root_oid, recdes, &partition_oid,
+						   &partition_hfid, pending, &pos, false);
+
+      pcontext->partitions = partitions;
+      pcontext->count = count;
+
+      if (error == NO_ERROR)
+	{
+	  assert (pos == 0 && OID_EQ (&partition_oid, &partitions[first_pos + 1].class_oid));
+	  *partition_pos = first_pos;
+	  return NO_ERROR;
+	}
+
+      if (pcontext->error_code != NO_ERROR || error != ER_PARTITION_NOT_EXIST)
+	{
+	  /* not a record of another partition, but an error of pruning itself */
+	  if (!er_has_error () || pcontext->error_code != NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
+	      error = ER_PARTITION_WORK_FAILED;
+	    }
+	  return error;
+	}
+
+      /* the record does not belong to that partition, which set no error: search all partitions */
+      pcontext->error_code = NO_ERROR;
+      pos = -1;
+    }
 
   OID_SET_NULL (&partition_oid);
   HFID_SET_NULL (&partition_hfid);
