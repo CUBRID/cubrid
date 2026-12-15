@@ -562,20 +562,20 @@ static pthread_mutex_t tp_domain_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 #if !defined (CS_MODE)
 /* A packed domain and the cached domain it unpacks to. Entries are only added, and tp_final () frees them with the
  * cached domains, so they are read without a lock. */
-typedef struct tp_packed_domain TP_PACKED_DOMAIN;
-struct tp_packed_domain
+typedef struct tp_packed_domain_entry TP_PACKED_DOMAIN_ENTRY;
+struct tp_packed_domain_entry
 {
-  TP_PACKED_DOMAIN *next;
+  TP_PACKED_DOMAIN_ENTRY *next;
   UINT64 hash;
   TP_DOMAIN *domain;
   int size;
-  char packed[1];
+  char packed[1];		/* really size bytes */
 };
 
 #define TP_PACKED_DOMAIN_BUCKETS 1024
 
 /* *INDENT-OFF* */
-static std::atomic<TP_PACKED_DOMAIN *> tp_Packed_domains[TP_PACKED_DOMAIN_BUCKETS];
+static std::atomic<TP_PACKED_DOMAIN_ENTRY *> tp_Packed_domains[TP_PACKED_DOMAIN_BUCKETS];
 /* *INDENT-ON* */
 #endif /* !CS_MODE */
 
@@ -765,13 +765,13 @@ tp_final (void)
 #if !defined (CS_MODE)
   for (i = 0; i < TP_PACKED_DOMAIN_BUCKETS; i++)
     {
-      TP_PACKED_DOMAIN *entry = tp_Packed_domains[i].exchange (NULL);
+      TP_PACKED_DOMAIN_ENTRY *entry = tp_Packed_domains[i].exchange (NULL);
 
       while (entry != NULL)
 	{
-	  TP_PACKED_DOMAIN *next_entry = entry->next;
+	  TP_PACKED_DOMAIN_ENTRY *next_entry = entry->next;
 
-	  free (entry);
+	  free_and_init (entry);
 	  entry = next_entry;
 	}
     }
@@ -3273,24 +3273,16 @@ tp_domain_cache (TP_DOMAIN * transient)
 
 #if !defined (CS_MODE)
 /*
- * tp_domain_from_packed - the cached domain of a packed domain
- *    return: cached domain or NULL for error
- *    packed(in): packed domain (or_put_domain ())
- *    size(in): its length
- * Note:
- *    Returns what or_get_domain () does, but unpacks an image only the first time it is seen: unpacking a midxkey
- *    allocates a domain per column from an area all threads share, and compares them with the cached ones in turn.
+ * tp_hash_packed_domain - hash the words of a packed domain
+ *    return: hash value
+ *    packed(in): packed domain
+ *    size(in): its length; bytes after the last whole word are not hashed, only compared
  */
-TP_DOMAIN *
-tp_domain_from_packed (const char *packed, int size)
+static UINT64
+tp_hash_packed_domain (const char *packed, int size)
 {
-  TP_PACKED_DOMAIN *entry;
-  TP_DOMAIN *domain;
   UINT64 hash = MHT_FNV_OFFSET_64;
-  OR_BUF buf;
   int i;
-
-  assert (size >= OR_INT_SIZE);
 
   for (i = 0; i + OR_INT_SIZE <= size; i += OR_INT_SIZE)
     {
@@ -3299,10 +3291,32 @@ tp_domain_from_packed (const char *packed, int size)
       memcpy (&word, packed + i, OR_INT_SIZE);
       hash = (hash ^ word) * MHT_FNV_PRIME_64;
     }
-  hash = mht_mixhash64 (hash);
+
+  return mht_mixhash64 (hash);
+}
+
+/*
+ * tp_domain_from_packed - the cached domain of a packed domain
+ *    return: cached domain or NULL for error
+ *    packed(in): packed domain (or_put_domain ())
+ *    size(in): its length
+ * Note:
+ *    Returns what or_get_domain () does, without unpacking a packed domain that is in the table.
+ */
+TP_DOMAIN *
+tp_domain_from_packed (const char *packed, int size)
+{
+  TP_PACKED_DOMAIN_ENTRY *entry;
+  TP_DOMAIN *domain;
+  UINT64 hash;
+  OR_BUF buf;
+
+  assert (size >= OR_INT_SIZE);
+
+  hash = tp_hash_packed_domain (packed, size);
 
   /* *INDENT-OFF* */
-  std::atomic<TP_PACKED_DOMAIN *> &bucket = tp_Packed_domains[hash % TP_PACKED_DOMAIN_BUCKETS];
+  std::atomic<TP_PACKED_DOMAIN_ENTRY *> &bucket = tp_Packed_domains[hash % TP_PACKED_DOMAIN_BUCKETS];
   /* *INDENT-ON* */
 
   for (entry = bucket.load (std::memory_order_acquire); entry != NULL; entry = entry->next)
@@ -3326,10 +3340,10 @@ tp_domain_from_packed (const char *packed, int size)
     }
   assert (buf.ptr == packed + size);
 
-  entry = (TP_PACKED_DOMAIN *) malloc (offsetof (TP_PACKED_DOMAIN, packed) + size);
+  entry = (TP_PACKED_DOMAIN_ENTRY *) malloc (offsetof (TP_PACKED_DOMAIN_ENTRY, packed) + size);
   if (entry == NULL)
     {
-      /* not an error: the next call unpacks the image again */
+      /* not an error: the next call unpacks it again */
       return domain;
     }
   entry->hash = hash;
@@ -3337,7 +3351,7 @@ tp_domain_from_packed (const char *packed, int size)
   entry->size = size;
   memcpy (entry->packed, packed, size);
 
-  /* threads that miss together may each add the image; the entries are equal */
+  /* threads that miss together may each add an entry; the entries are equal */
   entry->next = bucket.load (std::memory_order_relaxed);
   while (!bucket.compare_exchange_weak (entry->next, entry, std::memory_order_release, std::memory_order_relaxed))
     {
