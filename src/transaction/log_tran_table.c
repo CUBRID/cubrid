@@ -102,9 +102,15 @@
 #define NUM_TOTAL_TRAN_INDICES log_Gl.trantable.num_total_indices
 
 #if !defined(SERVER_MODE)
+static inline int
+logtb_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)   0
+#define pthread_mutex_lock(a)   logtb_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
 #endif /* not SERVER_MODE */

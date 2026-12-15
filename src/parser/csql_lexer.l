@@ -134,6 +134,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %}
 
 %option yylineno
+%option noinput
 
 %x QUOTED_NCHAR_STRING
 %x QUOTED_BIT_STRING

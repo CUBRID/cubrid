@@ -97,9 +97,15 @@ const VPID vpid_Null_vpid = { NULL_PAGEID, NULL_VOLID };
 
 #if !defined(SERVER_MODE)
 /* TODO: do we need to do this? */
+static inline int
+pgbuf_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	pgbuf_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
 static int rv;
 #endif /* !SERVER_MODE */
@@ -1009,7 +1015,7 @@ static bool pgbuf_Monitor_locks = false;
 #define PGBUF_BCB_LOCK(bcb)
 #define PGBUF_BCB_TRYLOCK(bcb) (0)
 #define PGBUF_BCB_UNLOCK(bcb)
-#define PGBUF_BCB_CHECK_OWN(bcb) (true)
+#define PGBUF_BCB_CHECK_OWN(bcb)
 #define PGBUF_BCB_CHECK_MUTEX_LEAKS()
 #endif /* SA_MODE */
 
@@ -7154,6 +7160,9 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
   // *INDENT-OFF*
   scope_exit unlock_BCB ([bufptr] ()
 			 {
+#if !defined (SERVER_MODE)
+			 (void) bufptr;
+#endif
 			 PGBUF_BCB_UNLOCK (bufptr);
 			 });
   // *INDENT-ON*

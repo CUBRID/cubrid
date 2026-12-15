@@ -9845,8 +9845,8 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	    {
 	      bool has_cache_hint = false;
 
-	      (void *) parser_walk_tree (parser, select, pt_check_query_cache_in_create_entity, &has_cache_hint, NULL,
-					 NULL);
+	      (void) parser_walk_tree (parser, select, pt_check_query_cache_in_create_entity, &has_cache_hint, NULL,
+				       NULL);
 
 	      if (has_cache_hint)
 		{

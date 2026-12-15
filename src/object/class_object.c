@@ -5677,7 +5677,7 @@ classobj_find_resolution (SM_RESOLUTION * reslist, MOP class_mop, const char *na
 {
   SM_RESOLUTION *res, *found = NULL;
 
-  for (res = reslist, found; res != NULL && found == NULL; res = res->next)
+  for (res = reslist; res != NULL && found == NULL; res = res->next)
     {
       if ((name_space == ID_NULL || name_space == res->name_space) && (class_mop == res->class_mop)
 	  && (strcmp (res->name, name) == 0))

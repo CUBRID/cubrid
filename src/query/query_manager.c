@@ -59,9 +59,15 @@
 
 #if !defined (SERVER_MODE)
 
+static inline int
+qmgr_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	qmgr_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
 extern int method_Num_method_jsp_calls;
 #define IS_IN_METHOD_OR_JSP_CALL() (method_Num_method_jsp_calls > 0)

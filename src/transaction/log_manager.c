@@ -117,9 +117,15 @@
 
 #if !defined(SERVER_MODE)
 
+static inline int
+log_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	log_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
 static int rv;
 #endif /* !SERVER_MODE */
@@ -12528,15 +12534,8 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
   cdc_Gl.producer.state = CDC_PRODUCER_STATE_DEAD;
 
-end:
-
   thread_p->is_cdc_daemon = false;
 
-  return;
-
-error:
-
-  thread_p->is_cdc_daemon = false;
   return;
 }
 

@@ -4536,7 +4536,6 @@ error_exit:
   PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_APPLYLOGDB,
 					 APPLYLOGDB_MSG_NOT_IN_STANDALONE), basename (arg->argv0));
 
-error_exit:
   return EXIT_FAILURE;
 #endif /* !CS_MODE */
 #endif /* !WINDOWS */

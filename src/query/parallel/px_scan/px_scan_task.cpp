@@ -56,6 +56,10 @@ namespace parallel_scan
 	{
 	  m_result_handler->signal_worker_done ();
 	}
+      else
+	{
+	  (void) this;
+	}
     });
     err_code = initialize (thread_ref);
     if (err_code != NO_ERROR)

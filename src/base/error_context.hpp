@@ -109,7 +109,9 @@ namespace cuberr
 
       er_message m_base_level;
       std::stack<er_message> m_stack;
+#if !defined (NDEBUG)
       bool m_automatic_registration;
+#endif
       bool m_logging;                               // activate logging
       bool m_destroyed;                             // set to true on destruction
   };

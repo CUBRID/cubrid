@@ -6324,7 +6324,7 @@ qo_find_subplan_using_multi_range_opt (QO_PLAN * plan, QO_PLAN ** result, int *j
     {
       if (join_idx != NULL)
 	{
-	  *join_idx++;
+	  (*join_idx)++;
 	}
       error = qo_find_subplan_using_multi_range_opt (plan->plan_un.join.outer, result, join_idx);
       if (error != NO_ERROR || (result != NULL && *result != NULL))
@@ -6333,7 +6333,7 @@ qo_find_subplan_using_multi_range_opt (QO_PLAN * plan, QO_PLAN ** result, int *j
 	}
       if (join_idx != NULL)
 	{
-	  *join_idx++;
+	  (*join_idx)++;
 	}
       return qo_find_subplan_using_multi_range_opt (plan->plan_un.join.inner, result, join_idx);
     }
