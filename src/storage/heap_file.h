@@ -39,6 +39,7 @@
 #include "heap_attrinfo.h"
 #include "mem_block.hpp"
 #include "mvcc.h"
+#include "oos_small_vector.hpp"
 #include "page_buffer.h"
 #include "perf_monitor.h"
 #include "storage_common.h"
@@ -50,6 +51,10 @@ class multi_index_unique_stats;
 class record_descriptor;
 /* *INDENT-OFF* */
 class heap_pending_record;
+namespace cubstorage
+{
+  class bestspace;
+}
 /* *INDENT-ON* */
 
 #define HFID_EQ(hfid_ptr1, hfid_ptr2) \
@@ -882,6 +887,26 @@ extern void heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid,
 extern bool heap_bestspace_classify_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, OID * class_oid,
 					  std::uint8_t * code);
 
+/* what the rollback hook keeps from one undone heap record to the next, within one rollback: the heaps of the classes
+ * it saw last, and their bestspaces once absorbed. See heap_bestspace_rollback_feedback () */
+#define HEAP_BSMAP_ROLLBACK_CLASSES 4
+typedef struct heap_bsmap_rollback_cache HEAP_BSMAP_ROLLBACK_CACHE;
+struct heap_bsmap_rollback_cache
+{
+  std::uint64_t hfid_generation;	/* the HFID cache's invalidation clock the entries were looked up under */
+  std::uint64_t registry_generation;	/* the bestspace registry's destroy count the entries were looked up under */
+  int used;
+  int next;			/* the entry to replace once all are used */
+  OID class_oid[HEAP_BSMAP_ROLLBACK_CLASSES];
+  HFID hfid[HEAP_BSMAP_ROLLBACK_CLASSES];
+  /* *INDENT-OFF* */
+  cubstorage::bestspace *bestspace[HEAP_BSMAP_ROLLBACK_CLASSES];	/* absorbed, or NULL: not looked up yet */
+  /* *INDENT-ON* */
+};
+extern void heap_bestspace_rollback_init (HEAP_BSMAP_ROLLBACK_CACHE * cache);
+extern void heap_bestspace_rollback_feedback (THREAD_ENTRY * thread_p, HEAP_BSMAP_ROLLBACK_CACHE * cache,
+					      PAGE_PTR pgptr);
+
 typedef struct heap_bsmap_audit HEAP_BSMAP_AUDIT;
 struct heap_bsmap_audit
 {
@@ -942,12 +967,6 @@ extern bool heap_is_page_header (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern int heap_alloc_new_page (THREAD_ENTRY * thread_p, HFID * hfid, OID class_oid, PGBUF_WATCHER * home_hint_p,
 				VPID * new_page_vpid);
 
-// *INDENT-OFF*
-namespace cubstorage
-{
-  class bestspace;
-}
-// *INDENT-ON*
 extern int heap_alloc_new_pages (THREAD_ENTRY * thread_p, HFID * hfid, int npages, VPID * new_page_vpids,
 				 PGBUF_WATCHER * new_pg_watcher, cubstorage::bestspace * bestspace);
 
@@ -987,6 +1006,7 @@ extern void heap_log_postpone_heap_append_pages (THREAD_ENTRY * thread_p, const 
 // *INDENT-OFF*
 struct oos_chain_ref;		// oos_file.hpp: head OOS OID + identity stamp
 using OOS_REF_VECTOR = std::vector<oos_chain_ref>;
+using OOS_REF_SMALL_VECTOR = oos_small_vector<oos_chain_ref, 8>;
 // *INDENT-ON*
 
 /* Parses every OOS inline stub of record into a chain reference (head OOS OID + identity stamp),
@@ -994,6 +1014,9 @@ using OOS_REF_VECTOR = std::vector<oos_chain_ref>;
  * with ER_HEAP_OOS_BAD_INLINE_HEADER (error set) and leaves oos_refs empty; an offset table without a
  * terminator or without any OOS entry still fails with ER_FAILED. */
 extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_VECTOR & oos_refs);
+/* *INDENT-OFF* */
+extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_SMALL_VECTOR & oos_refs);
+/* *INDENT-ON* */
 
 /* lob */
 extern int heap_rv_lob_remove_dir (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
