@@ -323,7 +323,7 @@ er_dump_call_stack_internal (print_output & output)
       else
 	{
 	  er_resolve_function_names (1, &dl_info, &func_addr_p, &resolved_name);
-	  func_name_p = (resolved_name != NULL) ? resolved_name : "???";
+	  func_name_p = (resolved_name != NULL && resolved_name[0] != '\0') ? resolved_name : "???";
 	}
 
       output ("%s(%p): %s", dl_info.dli_fname, func_addr_p, func_name_p);
@@ -436,14 +436,14 @@ std::recursive_mutex fname_table_mutex;
  *   count(in): number of frames
  *   dl_info(in): module of each frame; dli_fname is NULL when it is unknown
  *   func_addr(in): address of each frame as addr2line takes it
- *   func_name(out): addr2line output line of each frame, or NULL; the caller frees it
+ *   func_name(out): addr2line output line of each frame, "" or NULL when it has none; the caller frees it
  */
 static void
 er_resolve_function_names (int count, const Dl_info * dl_info, const void *const *func_addr, char **func_name)
 {
   char key[BUFFER_SIZE];
   const char *data;
-  int i;
+  int i, k;
 
   for (i = 0; i < count; i++)
     {
@@ -478,6 +478,16 @@ er_resolve_function_names (int count, const Dl_info * dl_info, const void *const
       if (dl_info[i].dli_fname != NULL && func_name[i] == NULL)
 	{
 	  er_addr2line (i, count, dl_info, func_addr, func_name);
+
+	  /* a frame it did not name must not run it again for the same module */
+	  for (k = i; k < count; k++)
+	    {
+	      if (func_name[k] == NULL && dl_info[k].dli_fname != NULL
+		  && strcmp (dl_info[k].dli_fname, dl_info[i].dli_fname) == 0)
+		{
+		  func_name[k] = strdup ("");
+		}
+	    }
 	}
     }
 }
