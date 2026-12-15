@@ -17573,6 +17573,12 @@ pt_check_defaultf (PARSER_CONTEXT * parser, PT_NODE * node)
 
   arg = node->info.expr.arg1;
 
+  if (arg == NULL && pt_has_error (parser))
+    {
+      /* the error that dropped the argument, as a DEFAULT that does not convert, is already reported */
+      return ER_FAILED;
+    }
+
   /* OIDs don't have default value */
   if (arg == NULL || arg->node_type != PT_NAME || arg->info.name.meta_class == PT_OID_ATTR
       || !PT_NAME_INFO_IS_FLAGED (arg, PT_NAME_DEFAULTF_ACCEPTS))
