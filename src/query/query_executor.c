@@ -21176,8 +21176,6 @@ scan_targets:
 		   * select phase waited for its lock.
 		   * The scan cache does not keep the page fixed after the read, so copy the record into the scan cache
 		   * area. recdes is valid only until locator_attribute_info_force () below reuses that area. */
-		  assert (lock_get_object_lock (oid, class_oid) >= X_LOCK
-			  || lock_get_object_lock (class_oid, oid_Root_class_oid) >= X_LOCK);
 		  heap_init_get_context (thread_p, &context, oid, class_oid, &recdes, internal_class->scan_cache, COPY,
 					 NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 		  scan_code = heap_get_last_version (thread_p, &context);
@@ -21190,7 +21188,8 @@ scan_targets:
 		    {
 		      /* Without MVCC (SA mode) a delete is physical: a row that an earlier row of this statement
 		       * deleted, e.g. through a foreign key cascade, is gone, and the force phase skips it as well
-		       * (locator_delete_force_internal ()). */
+		       * (locator_delete_force_internal ()). The read left ER_HEAP_UNKNOWN_OBJECT behind. */
+		      er_clear ();
 		    }
 		  else if (scan_code != S_SUCCESS)
 		    {
@@ -21201,6 +21200,19 @@ scan_targets:
 		    }
 		  else
 		    {
+#if !defined (NDEBUG)
+		      MVCC_REC_HEADER mvcc_header;
+
+		      /* The row is this transaction's to delete: the select phase locked it, or its last version is
+		       * ours. A statement of ours that changed the row released its row lock at its end
+		       * (locator_statement_ends_row_locks ()), and the select phase then passes without a lock when
+		       * another writer waits on our MVCCID (locator_lock_object_unless_ours ()). */
+		      assert (lock_get_object_lock (oid, class_oid) >= X_LOCK
+			      || lock_get_object_lock (class_oid, oid_Root_class_oid) >= X_LOCK
+			      || (or_mvcc_get_header (&recdes, &mvcc_header) == NO_ERROR
+				  && MVCC_IS_HEADER_INSID_NOT_ALL_VISIBLE (&mvcc_header)
+				  && MVCC_IS_REC_INSERTED_BY_ME (thread_p, &mvcc_header)));
+#endif /* !NDEBUG */
 		      if (FI_INSERTED (FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD))
 			{
 			  /* lets a test compact the row's page between the read and the decoding below */
