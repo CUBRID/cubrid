@@ -1225,6 +1225,7 @@ $set 53 MSGCAT_UTIL_SET_RESTORESLAVE
 21 데이터베이스 복원이 완료되었으나, 관련 정보 초기화 실패했습니다. (데이터베이스 생성 시간='%1$s', 페이지=%2$lld, 오프셋=%3$d)\n
 22 데이터베이스나 호스트가 HA 구성되어 있지 않습니다.\n
 23 유효하지 않은 백업 소스 노드 값 '%1$s' 입니다.\n
+24 경고: db_ha_apply_info에 마스터 '%1$s'의 행이 없습니다. applylogdb가 복사된 로그의 끝부터 반영하므로, 백업 뒤 그 시점까지 마스터에서 바뀐 내용은 반영되지 않습니다.\n
 60 \
 restoreslave: 슬레이브 데이터베이스 복원.\n\
 usage: %1$s restoreslave [옵션] database-name\n\
