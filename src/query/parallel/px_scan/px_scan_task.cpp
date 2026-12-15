@@ -99,8 +99,8 @@ namespace parallel_scan
     thread_ref.conn_entry = m_parent_thread_p->conn_entry;
     thread_ref.tran_index = m_parent_thread_p->tran_index;
     thread_ref.on_trace = m_parent_thread_p->on_trace;
-    /* with on_trace, as every task sets it: the worker's expression listing is for a session that shows its plans in
-     * detail (trace_handler::add_expr_compile_dump ()) -- without the flag it never had one */
+    /* ;plan detail: trace_handler::add_expr_compile_dump () reports this clone's compiled programs only under it, and
+     * the worker's entry starts with it off (CBRD-28748); finalize () turns it off again for the next task */
     thread_ref.trace_plan_detail = m_parent_thread_p->trace_plan_detail;
 
     /* the worker keeps its own statistics whenever anyone reads them, trace or not; finalize () hands them over */
@@ -570,6 +570,8 @@ namespace parallel_scan
 	m_trace_handler->add_px_stats (thread_ref.m_px_stats);
       }
     perfmon_destroy_parallel_stats (&thread_ref);
+    /* the worker goes back to the pool: the next task sets its own (initialize ()) */
+    thread_ref.trace_plan_detail = false;
 
     return NO_ERROR;
   }
