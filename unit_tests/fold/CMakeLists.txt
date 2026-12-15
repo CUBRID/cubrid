@@ -60,7 +60,7 @@ add_executable(test_fold_no_leftovers test_fold_no_leftovers.cpp)
 target_link_libraries(test_fold_no_leftovers PRIVATE GTest::gtest stdc++fs util pthread)
 target_compile_features(test_fold_no_leftovers PRIVATE cxx_std_17)
 add_test(NAME test_fold_no_leftovers COMMAND test_fold_no_leftovers)
-set_tests_properties(test_fold_no_leftovers PROPERTIES TIMEOUT 30 LABELS "fold" FIXTURES_CLEANUP fold_suite
+set_tests_properties(test_fold_no_leftovers PROPERTIES TIMEOUT 30 LABELS "fold;test_fold_no_leftovers" FIXTURES_CLEANUP fold_suite
   ENVIRONMENT "FOLD_TEST_RUN_DIR=${FOLD_TEST_RUN_DIR};FOLD_TEST_BROKER_BASE=${FOLD_TEST_BROKER_BASE};FOLD_TEST_PORT_SLOTS=${FOLD_TEST_PORT_SLOTS}")
 
 function(fold_check_test_timeouts)
@@ -70,6 +70,12 @@ function(fold_check_test_timeouts)
     if(NOT fold_timeout MATCHES "^[0-9]+$" OR fold_timeout LESS_EQUAL 0 OR fold_timeout GREATER 60)
       message(FATAL_ERROR
         "Test ${fold_test} in ${CMAKE_CURRENT_SOURCE_DIR} must have a positive TIMEOUT no greater than 60")
+    endif()
+    # a second label names the item's bundle, which the selective run samples by (tools/unit-select)
+    get_test_property(${fold_test} LABELS fold_labels)
+    list(LENGTH fold_labels fold_label_count)
+    if(fold_label_count LESS 2)
+      message(FATAL_ERROR "Test ${fold_test} in ${CMAKE_CURRENT_SOURCE_DIR} must have LABELS \"fold;<test binary>\"")
     endif()
   endforeach()
 endfunction()
@@ -98,11 +104,11 @@ add_dependencies(test_fold_statics cubrid)
 target_compile_definitions(test_fold_statics PRIVATE
   FOLD_STATICS_OBJECT_DIR="${CMAKE_BINARY_DIR}/cubrid/CMakeFiles/cubrid.dir")
 add_test(NAME test_fold_statics COMMAND test_fold_statics "--gtest_filter=FoldStatics.*")
-set_tests_properties(test_fold_statics PROPERTIES TIMEOUT 60 LABELS "fold")
+set_tests_properties(test_fold_statics PROPERTIES TIMEOUT 60 LABELS "fold;test_fold_statics")
 # what the code of a tool's utility (#714) or the client half under a thin csql (#715) prints goes to the tool, not
 # to the server's own stdout or stderr
 add_test(NAME test_fold_tool_console COMMAND test_fold_statics "--gtest_filter=FoldToolConsole.*")
-set_tests_properties(test_fold_tool_console PROPERTIES TIMEOUT 60 LABELS "fold")
+set_tests_properties(test_fold_tool_console PROPERTIES TIMEOUT 60 LABELS "fold;test_fold_statics")
 
 # fold_item(<item> <binary> <timeout> <gtest filter>): one ctest item, and <item>_mc, the same tests on a
 # server with use_system_malloc=yes under glibc's MALLOC_CHECK_=3 MALLOC_PERTURB_=165.
@@ -122,7 +128,7 @@ function(fold_item item binary timeout filter)
     set_tests_properties(${item}${variant} PROPERTIES
       TIMEOUT ${timeout}
       RESOURCE_LOCK fold_port_slot_${slot}
-      LABELS "fold"
+      LABELS "fold;${binary}"
       FIXTURES_REQUIRED fold_suite
       ENVIRONMENT "CUBRID=$ENV{CUBRID};FOLD_TEST_PORT=${port};FOLD_TEST_BROKER_PORT=${broker_port};FOLD_TEST_MEMCHECK=${memcheck};FOLD_TEST_RUN_DIR=${FOLD_TEST_RUN_DIR};FOLD_TEST_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR};${ARGN}"
     )
