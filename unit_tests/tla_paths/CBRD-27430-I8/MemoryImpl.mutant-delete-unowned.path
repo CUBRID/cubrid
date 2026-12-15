@@ -531,12 +531,12 @@ step 12 FreeConn - s1
   tidx.s2=0
   tran.s1=FALSE
   tran.s2=FALSE
-step 13 Deact - s1
+step 13 Expire - 1,s1
   act.s1=FALSE
   act.s2=FALSE
-  cscp.s1=1
+  cscp.s1=0
   cscp.s2=0
-  ctx=live:free:free
+  ctx=dying:free:free
   cur.s1=0
   cur.s2=0
   drop.s1=TRUE
@@ -563,19 +563,19 @@ step 13 Deact - s1
   ref.s2=0
   req.s1=none
   req.s2=none
-  rp.s1=deact
+  rp.s1=free
   rp.s2=-
   rt.s1=0
   rt.s2=0
-  sess.s1=TRUE
+  sess.s1=FALSE
   sess.s2=FALSE
-  st.s1=kept
+  st.s1=gone
   st.s2=new
   tidx.s1=0
   tidx.s2=0
   tran.s1=FALSE
   tran.s2=FALSE
-step 14 Expire - 1,s1
+step 14 Deact - 1,s1
   act.s1=FALSE
   act.s2=FALSE
   cscp.s1=0

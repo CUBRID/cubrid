@@ -687,7 +687,7 @@ step 16 DropEnd - 1,s1
   loose.s1=0
   loose.s2=0
   over=FALSE
-  pin.s1=0
+  pin.s1=3
   pin.s2=0
   rc.s1=0
   rc.s2=0
