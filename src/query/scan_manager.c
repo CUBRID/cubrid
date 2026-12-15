@@ -5905,6 +5905,74 @@ scan_heap_scan_page_list_free_one (THREAD_ENTRY * thread_p, FILE_FTAB_COLLECTOR 
   keep->nsects = 0;
 }
 
+/* VSID order of disk_compare_vsids (): the volume, then the sector */
+#define SCAN_VSID_GT(a, b) \
+  ((a)->volid > (b)->volid || ((a)->volid == (b)->volid && (a)->sectid > (b)->sectid))
+
+/*
+ * scan_heap_scan_sort_sectors () - put the collected sectors in VSID order, as qsort () with disk_compare_vsids () does
+ *   sects(in/out): the partial sectors file_get_all_data_sectors () collected
+ *   nsects(in): their count
+ *
+ * Note: the collector lists the file's partial table and then its full table, each of them already in VSID order for a
+ *	 heap that grew without its sectors being freed: the array is one ascending run, or two where the later run
+ *	 holds the lower sectors.  A sort of the whole array cost a third of the server's time on a LIMIT 1 over a heap
+ *	 of 1,474 sectors (CBRD-28748), at every statement that opens the scan.  So one ascending run stays as it is,
+ *	 two runs whose later one lies wholly below the earlier one are rotated in place (three reversals), and any
+ *	 other order goes to qsort ().  VSIDs are unique, so every way gives the same array.
+ */
+static void
+scan_heap_scan_sort_sectors (FILE_PARTIAL_SECTOR * sects, int nsects)
+{
+  FILE_PARTIAL_SECTOR tmp;
+  int i, lo, hi, split = 0;
+
+  for (i = 1; i < nsects; i++)
+    {
+      if (SCAN_VSID_GT (&sects[i - 1].vsid, &sects[i].vsid))
+	{
+	  if (split > 0)
+	    {
+	      /* a third run */
+	      qsort (sects, nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+	      return;
+	    }
+	  split = i;
+	}
+    }
+  if (split == 0)
+    {
+      return;
+    }
+  if (SCAN_VSID_GT (&sects[nsects - 1].vsid, &sects[0].vsid))
+    {
+      /* the two runs interleave */
+      qsort (sects, nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+      return;
+    }
+
+  /* [0, split) then [split, nsects), every element of the second below every element of the first: reverse each run
+   * and then the whole array */
+  for (lo = 0, hi = split - 1; lo < hi; lo++, hi--)
+    {
+      tmp = sects[lo];
+      sects[lo] = sects[hi];
+      sects[hi] = tmp;
+    }
+  for (lo = split, hi = nsects - 1; lo < hi; lo++, hi--)
+    {
+      tmp = sects[lo];
+      sects[lo] = sects[hi];
+      sects[hi] = tmp;
+    }
+  for (lo = 0, hi = nsects - 1; lo < hi; lo++, hi--)
+    {
+      tmp = sects[lo];
+      sects[lo] = sects[hi];
+      sects[hi] = tmp;
+    }
+}
+
 /*
  * scan_heap_scan_page_list () - a heap scan's open: the statement's snapshot, then the heap's page bitmap in file
  *				  order, for the parallel heap scan and the serial sector-based scan alike
@@ -5984,7 +6052,7 @@ scan_heap_scan_page_list (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, cons
 
       /* file order: the partial sectors come first and the full table keeps the order the sectors filled up;
        * VSID is the first member of FILE_PARTIAL_SECTOR */
-      qsort (keep->partsect_ftab, keep->nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+      scan_heap_scan_sort_sectors (keep->partsect_ftab, keep->nsects);
 
       *keep_npages = 0;
       for (i = 0; i < keep->nsects; i++)
@@ -6103,6 +6171,37 @@ scan_heap_next_listed_row (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, RECDES
 	}
       VPID_SET_NULL (&hsidp->page_list_vpid);
     }
+}
+
+/*
+ * scan_reread_locked_pred_values () - the predicate columns of a row the scan has just locked, read again from the
+ *					record the lock returned, as eval_data_filter () left them for a row it passed
+ *   return: NO_ERROR, or the error the read raises
+ *   scan_id(in): the scan
+ *   scan_pred(in): its data filter
+ *   pred_attrs(in): the attribute cache of the filter's columns
+ *   cls_oid(in), oid(in): the class and the row
+ *   recdes(in): the record locator_lock_and_get_object_with_evaluation () returned
+ *
+ * Note: the filter read the columns from the record before the lock. To wait for the lock the call lets the page go
+ *	 and reads the record again, and another transaction may have rewritten it meanwhile -- a rolled back DELETE
+ *	 clears the delete MVCCID of the header, which moves the bytes after it -- so a value still pointing into the
+ *	 record seen before points at other bytes (CBRD-28824). A version the snapshot did not see was evaluated again
+ *	 from the new record (locator_mvcc_reev_cond_and_assignment ()), a version it saw was not: read them here
+ */
+static int
+scan_reread_locked_pred_values (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, SCAN_PRED * scan_pred,
+				SCAN_ATTRS * pred_attrs, OID * cls_oid, OID * oid, RECDES * recdes)
+{
+  if (scan_pred->regu_list == NULL || scan_id->val_list == NULL || pred_attrs->attr_cache == NULL)
+    {
+      return NO_ERROR;
+    }
+  if (heap_attrinfo_read_dbvalues_lazy (thread_p, oid, recdes, pred_attrs->attr_cache) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  return fetch_val_list (thread_p, scan_pred->regu_list, scan_id->vd, cls_oid, oid, NULL, PEEK);
 }
 
 /*
@@ -6342,6 +6441,11 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      continue;
 	    }
 	  else if (sp_scan != S_SUCCESS)
+	    {
+	      return S_ERROR;
+	    }
+	  if (scan_reread_locked_pred_values (thread_p, scan_id, &hsidp->scan_pred, &hsidp->pred_attrs, &hsidp->cls_oid,
+					      p_current_oid, &recdes) != NO_ERROR)
 	    {
 	      return S_ERROR;
 	    }
@@ -8827,6 +8931,11 @@ scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SC
 	      return S_DOESNT_EXIST;
 	    default:
 	      break;
+	    }
+	  if (scan_reread_locked_pred_values (thread_p, scan_id, &isidp->scan_pred, &isidp->pred_attrs, &isidp->cls_oid,
+					      isidp->curr_oidp, &recdes) != NO_ERROR)
+	    {
+	      return S_ERROR;
 	    }
 	}
     }

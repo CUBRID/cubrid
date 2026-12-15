@@ -280,6 +280,7 @@ static PT_NODE *pt_wrap_expr_w_exp_dom_cast (PARSER_CONTEXT * parser, PT_NODE * 
 static bool pt_is_op_with_forced_common_type (PT_OP_TYPE op);
 static bool pt_check_const_fold_op_w_args (PT_OP_TYPE op, DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE * arg3,
 					   TP_DOMAIN * domain);
+static bool pt_limit_sum_overflows (const PT_NODE * expr, DB_VALUE * arg1, DB_VALUE * arg2, TP_DOMAIN * domain);
 static bool pt_is_range_or_comp (PT_OP_TYPE op);
 static bool pt_is_op_w_collation (const PT_OP_TYPE op);
 static COLLATION_RESULT pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NODE * node,
@@ -17908,21 +17909,21 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
     case PT_CURRENT_DATE:
       {
 	TZ_REGION system_tz_region, session_tz_region;
-	DB_DATETIME *dest_dt, *tmp_datetime;
+	DB_DATETIME *tmp_datetime, dest_dt;
 	int err_status = 0;
 
 	db_value_domain_init (result, DB_TYPE_DATE, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
 	tz_get_system_tz_region (&system_tz_region);
 	tz_get_session_tz_region (&session_tz_region);
+	/* convert into a local; the statement clock must stay in the system time zone for later readers */
 	tmp_datetime = db_get_datetime (&parser->sys_datetime);
-	dest_dt = db_get_datetime (&parser->sys_datetime);
 	err_status =
-	  tz_conv_tz_datetime_w_region (tmp_datetime, &system_tz_region, &session_tz_region, dest_dt, NULL, NULL);
+	  tz_conv_tz_datetime_w_region (tmp_datetime, &system_tz_region, &session_tz_region, &dest_dt, NULL, NULL);
 	if (err_status != NO_ERROR)
 	  {
 	    return err_status;
 	  }
-	db_value_put_encoded_date (result, &dest_dt->date);
+	db_value_put_encoded_date (result, &dest_dt.date);
 
 	return 1;
       }
@@ -20079,7 +20080,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  goto end;
 	}
 
-      if (!pt_check_const_fold_op_w_args (op, arg1, arg2, arg3, domain))
+      if (!pt_check_const_fold_op_w_args (op, arg1, arg2, arg3, domain)
+	  || pt_limit_sum_overflows (expr, arg1, arg2, domain))
 	{
 	  goto end;
 	}
@@ -22239,6 +22241,63 @@ pt_is_op_with_forced_common_type (PT_OP_TYPE op)
       return true;
     default:
       return false;
+    }
+  return false;
+}
+
+/*
+ * pt_limit_sum_overflows () - whether the offset + count of a LIMIT rewrite would overflow the SMALLINT or INTEGER
+ *			       type of its sum when it is folded over bound values
+ *   return: true to leave the sum unfolded, so that it adds in BIGINT at run time (pt_widen_limit_sum ())
+ *   expr(in): the expression to fold
+ *   arg1(in): 1st db_value operand
+ *   arg2(in): 2nd db_value operand
+ *   domain(in): node domain
+ */
+static bool
+pt_limit_sum_overflows (const PT_NODE * expr, DB_VALUE * arg1, DB_VALUE * arg2, TP_DOMAIN * domain)
+{
+  DB_BIGINT sum;
+
+  if (expr->info.expr.op != PT_PLUS || !PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_LIMIT_SUM) || domain == NULL
+      || arg1 == NULL || arg2 == NULL || DB_IS_NULL (arg1) || DB_IS_NULL (arg2))
+    {
+      return false;
+    }
+
+  if (DB_VALUE_DOMAIN_TYPE (arg1) == DB_TYPE_INTEGER)
+    {
+      sum = db_get_int (arg1);
+    }
+  else if (DB_VALUE_DOMAIN_TYPE (arg1) == DB_TYPE_SHORT)
+    {
+      sum = db_get_short (arg1);
+    }
+  else
+    {
+      return false;
+    }
+
+  if (DB_VALUE_DOMAIN_TYPE (arg2) == DB_TYPE_INTEGER)
+    {
+      sum += db_get_int (arg2);
+    }
+  else if (DB_VALUE_DOMAIN_TYPE (arg2) == DB_TYPE_SHORT)
+    {
+      sum += db_get_short (arg2);
+    }
+  else
+    {
+      return false;
+    }
+
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_INTEGER)
+    {
+      return sum > DB_INT32_MAX || sum < DB_INT32_MIN;
+    }
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_SHORT)
+    {
+      return sum > DB_INT16_MAX || sum < DB_INT16_MIN;
     }
   return false;
 }
