@@ -388,6 +388,7 @@ extern "C"
 					      PT_NODE * from);
   extern PT_NODE *pt_do_cnf (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
   extern PT_NODE *pt_find_entity (PARSER_CONTEXT * parser, const PT_NODE * scope, UINTPTR id);
+  extern PT_NODE *pt_find_click_counter_spec (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * arg);
   extern int pt_find_var (PT_NODE * p, PT_NODE ** result);
   extern PT_NODE *pt_dump (PT_NODE * node);
   extern MISC_OPERAND pt_misc_to_qp_misc_operand (PT_MISC_TYPE misc_specifier);
@@ -545,6 +546,7 @@ extern "C"
   extern const char *pt_qualifier_part (const PT_NODE * tbl);
 #endif
   extern PT_NODE *pt_right_part (const PT_NODE * expr);
+  extern PT_NODE *pt_eq_right_part (const PT_NODE * expr);
   extern PT_NODE *pt_get_end_path_node (PT_NODE * node);
   extern PT_NODE *pt_get_first_arg_ignore_prior (PT_NODE * node);
   extern bool pt_where_rejects_column_null (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * column,
@@ -804,6 +806,16 @@ extern "C"
   extern int pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name);
   extern PT_DBLINK_VALUE_CLASS pt_dblink_dml_classify_value (PT_NODE * value, PT_NODE * target, PT_NODE * source);
   extern bool pt_dblink_type_is_unreadable (PT_TYPE_ENUM type);
+  extern bool pt_dblink_dml_has_marked_literal (PT_NODE * value);
+
+  /* Remote MERGE with a local source (parser_support.c). The walk over the source columns it
+   * binds, the ON key type check and the shape gate. */
+  typedef void (*PT_DBLINK_MERGE_BIND_FN) (PARSER_CONTEXT * parser, PT_NODE * value, bool is_key, void *arg);
+  extern int pt_dblink_merge_walk_binds (PARSER_CONTEXT * parser, PT_NODE * merge, PT_DBLINK_MERGE_BIND_FN fn,
+					 void *arg);
+  extern int pt_dblink_merge_check_key_types (PARSER_CONTEXT * parser, PT_NODE * merge);
+  extern bool pt_dblink_merge_is_inscope (PARSER_CONTEXT * parser, PT_NODE * merge);
+
   extern PT_NODE *pt_count_name_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 #ifdef __cplusplus
 }
