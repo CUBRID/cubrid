@@ -220,6 +220,8 @@ qo_has_rownum_in_select (PARSER_CONTEXT * parser, PT_NODE * query)
  *
  *       select max (v.x) from (select x from t order by x) v where rownum = 1
  *         => select max (v.x) from (select x from t order by x for orderby_num () <= 1) v where rownum = 1
+ *
+ *       qo_push_limit_to_union () copies the LIMIT of a UNION into its SELECTs in the same way.
  */
 void
 qo_push_rownum_bound_to_derived (PARSER_CONTEXT * parser, PT_NODE * query)
