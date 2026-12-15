@@ -296,6 +296,24 @@ crash_sql_begin (const char *sql, int sql_size, void **argv, int first, int end)
   cas_server_crash_sql_begin (sql, sql_size, bind, bind_size, false);
 }
 
+/*
+ * prepare_refused () - the crash block record refuses the statement before it is compiled or shown to the crash
+ *                      handler: the request fails as ux_prepare's failures do
+ */
+static int
+prepare_refused (char auto_commit_mode, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  const int err_code = ERROR_INFO_SET (ER_CRASH_BLOCKED_STATEMENT, DBMS_ERROR_INDICATOR);
+
+  NET_BUF_ERR_SET (net_buf);
+  if (auto_commit_mode == TRUE)
+    {
+      req_info->need_auto_commit = TRAN_AUTOROLLBACK;
+    }
+  errors_in_transaction++;
+  return err_code;
+}
+
 static FN_RETURN
 fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 		     int *ret_srv_h_id)
@@ -425,13 +443,20 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
       cubconn::adoption::registry_publish_sql (as_info->log_msg);
     }
 
-  if (!crash_sql_may_hold_password (effective_sql, effective_size - 1))
+  if (cas_server_crash_blocked (effective_sql, effective_size - 1, false))
     {
-      CRASH_SQL_BEGIN (effective_sql, effective_size - 1, argv, 0, 0);
+      srv_h_id = prepare_refused (auto_commit_mode, net_buf, req_info);
     }
-  srv_h_id = ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (),
-			 replace_rule_idx);
-  CRASH_SQL_END ();
+  else
+    {
+      if (!crash_sql_may_hold_password (effective_sql, effective_size - 1))
+	{
+	  CRASH_SQL_BEGIN (effective_sql, effective_size - 1, argv, 0, 0);
+	}
+      srv_h_id = ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (),
+			     replace_rule_idx);
+      CRASH_SQL_END ();
+    }
 
   /* the replacement query failed to prepare or its BIND_MAP was invalid: fall back to the
    * original query so the client never sees the error.  whether the rule is also disabled
@@ -490,13 +515,20 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	  errors_in_transaction--;
 	}
 
-      if (!crash_sql_may_hold_password (effective_sql, effective_size - 1))
+      if (cas_server_crash_blocked (effective_sql, effective_size - 1, false))
 	{
-	  CRASH_SQL_BEGIN (effective_sql, effective_size - 1, argv, 0, 0);
+	  srv_h_id = prepare_refused (auto_commit_mode, net_buf, req_info);
 	}
-      srv_h_id =
-	ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (), -1);
-      CRASH_SQL_END ();
+      else
+	{
+	  if (!crash_sql_may_hold_password (effective_sql, effective_size - 1))
+	    {
+	      CRASH_SQL_BEGIN (effective_sql, effective_size - 1, argv, 0, 0);
+	    }
+	  srv_h_id =
+	    ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (), -1);
+	  CRASH_SQL_END ();
+	}
     }
   else if (replace_rule_idx >= 0 && srv_h_id >= 0)
     {
@@ -1930,6 +1962,15 @@ fn_execute_batch (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
 
       net_arg_get_size (&last_size, argv[argc - 1]);
       batch_size = (int) ((const char *) argv[argc - 1] + NET_SIZE_INT + MAX (last_size, 0) - batch);
+      if (cas_server_crash_blocked (batch, batch_size, true))
+	{
+	  /* no statement of the batch runs */
+	  ERROR_INFO_SET (ER_CRASH_BLOCKED_STATEMENT, DBMS_ERROR_INDICATOR);
+	  NET_BUF_ERR_SET (net_buf);
+	  errors_in_transaction++;
+	  cas_log_write (0, true, "execute_batch error:%d", err_info.err_number);
+	  return FN_KEEP_CONN;
+	}
       if (!crash_sql_may_hold_password (batch + NET_SIZE_INT, batch_size - NET_SIZE_INT))
 	{
 	  cas_server_crash_sql_begin (batch, batch_size, NULL, 0, true);

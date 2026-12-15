@@ -217,7 +217,7 @@ crash_handler (int signo, siginfo_t * siginfo, void *dummyp)
       return;
     }
 
-  if (os_set_signal_handler (signo, SIG_DFL) == SIG_ERR)
+  if (er_crash_set_default (signo, siginfo) != NO_ERROR)
     {
       return;
     }
@@ -233,6 +233,8 @@ abort_handler (int signo, siginfo_t * siginfo, void *dummyp)
   int *local_clients_pid = NULL;
   int i, num_clients, client_pid;
   const pid_t server_pid = getpid ();
+
+  er_crash_block_record (signo, siginfo);
 
   /* Several worker threads can trip the same assertion within the same
    * millisecond. Keep this handler installed while the first one writes the

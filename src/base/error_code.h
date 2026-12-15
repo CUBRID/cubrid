@@ -1850,8 +1850,9 @@
 
 #define ER_SESSION_MEMORY_HARD_LIMIT                -1433
 #define ER_SERVER_MEMORY_LIMIT                      -1434
+#define ER_CRASH_BLOCKED_STATEMENT                  -1435
 
-#define ER_LAST_ERROR                               -1435
+#define ER_LAST_ERROR                               -1436
 
 /*
  * CAUTION!

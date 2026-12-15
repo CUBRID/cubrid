@@ -1578,7 +1578,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1434 Server memory usage %1$dM has reached max_server_memory_size %2$dM; only DBA connections and statements are accepted.
 
-1435 Last Error
+1435 The statement (hash %1$s) is refused: it ended the server %2$d times. Remove its lines from '%3$s' and restart the server to allow it again.
+
+1436 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

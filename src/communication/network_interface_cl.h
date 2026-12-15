@@ -319,6 +319,7 @@ extern int repl_set_info (REPL_INFO * repl_info);
 extern int logwr_get_log_pages (LOGWR_CONTEXT * ctx_ptr);
 #if defined(SERVER_MODE)
 extern int logwr_serve_log_pages (int fd, const char *request);
+extern bool fold_in_client_half (void);
 #endif /* SERVER_MODE */
 
 extern int log_supplement_statement (int ddl_type, int objtype, OID * classoid, OID * objoid, const char *stmt_text);

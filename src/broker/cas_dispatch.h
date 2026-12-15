@@ -68,6 +68,10 @@ extern void cas_server_crash_slot_session (unsigned int session_id, int tran_ind
 extern void cas_server_crash_sql_begin (const char *sql, int sql_size, const char *bind, int bind_size,
 					bool framed);
 extern void cas_server_crash_sql_end (void);
+/* true, with the error set, when the crash block record refuses the statement, which is then neither compiled nor
+ * shown to the crash handler: framed, execute_batch's request of sql_size bytes; else the bytes before the
+ * statement's first NUL, at most sql_size */
+extern bool cas_server_crash_blocked (const char *sql, int sql_size, bool framed);
 /* the session takes the configuration its broker sent since it last took one, if any */
 extern void cas_server_session_config_take (void);
 /* takes the session's index among its broker's SQL, slow and DDL log files; -1 when it cannot */

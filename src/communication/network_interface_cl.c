@@ -296,6 +296,22 @@ session_memory_server_refuses (int *used_mb, int *limit_mb)
 {
   return session_server_memory_refuses (used_mb, limit_mb) && !au_is_dba_group_member (Au_user);
 }
+
+/* the crash handler: no in-process request of this thread is open, so it runs the client half */
+bool
+fold_in_client_half (void)
+{
+  return fold_request_depth == 0;
+}
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* a unit test puts its thread in the server half (an in-process request open) or back in the client half */
+void
+bridge_fold_request_depth (int depth)
+{
+  fold_request_depth = depth;
+}
+#endif
 #endif /* SERVER_MODE */
 
 static THREAD_ENTRY *

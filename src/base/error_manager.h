@@ -38,6 +38,9 @@
 #include <pthread.h>
 #endif /* WINDOWS */
 #endif /* SERVER_MODE */
+#if !defined (WINDOWS)
+#include <signal.h>		/* siginfo_t */
+#endif
 
 #include "error_code.h"
 
@@ -340,6 +343,12 @@ extern "C"
   extern void er_print_crash_callstack (int sig);
   /* hook writes to fd, the crash callstack file, before the callstack; it runs in a signal handler */
   extern void er_set_crash_dump_hook (void (*hook) (int fd));
+#if !defined(WINDOWS)
+  /* hook appends the crash block record's line of the thread's statement; it runs in a signal handler */
+  extern void er_set_crash_block_hook (void (*hook) (void));
+  extern void er_crash_block_record (int sig, const siginfo_t * info);
+  extern int er_crash_set_default (int sig, const siginfo_t * info);
+#endif
 
 #ifdef __cplusplus
 }

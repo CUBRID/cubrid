@@ -43,7 +43,9 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <string>
@@ -68,6 +70,9 @@
 #include "cas_sql_log2.h"
 #include "environment_variable.h"
 #include "fault_injection.h"	/* UNIT_TEST_STEP */
+#include "log_impl.h"		/* log_Path, log_Prefix */
+#include "network_interface_cl.h"	/* fold_in_client_half */
+#include "release_string.h"
 #include "system_parameter.h"
 #include "trigger_manager.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -118,6 +123,8 @@ static thread_local cas_crash_slot *cas_Crash_slot = nullptr;
 static const int CAS_CRASH_COPY_MAX = 16 * 1024;	/* of a statement, and of a request's bind values */
 
 static void cas_server_crash_sql_dump (int fd);
+static void cas_server_crash_block_boot (void);
+static void cas_server_crash_block_record (void);
 static void cas_server_crash_slot_begin (const char *broker);
 static void cas_server_crash_slot_end (void);
 #if defined (CUBRID_UNIT_TEST_ENABLED)
@@ -162,6 +169,10 @@ cas_server_speaker_boot_init (const char *db_name)
   (void) sigaction (SIGUSR2, &act, NULL);
 
   er_set_crash_dump_hook (cas_server_crash_sql_dump);
+
+  /* before the first session: the table is fixed from here on */
+  cas_server_crash_block_boot ();
+  er_set_crash_block_hook (cas_server_crash_block_record);
 }
 
 /* true when list, comma separated, is empty or has name; a list entry that ends in '*' names every name that
@@ -726,6 +737,238 @@ cas_server_crash_sql_dump (int fd)
   close (pipe_fd[1]);
 }
 
+/* ------------------------------------------------------------------ */
+/* the crash block record                                             */
+/* ------------------------------------------------------------------ */
+
+/* A fault of a session thread in the client half, while it compiles or executes a driver's statement, appends a
+ * line for that statement to the database's crash block record, a file in its log directory: the build, the hash
+ * of the statement's bytes, the time and the statement's first bytes.  The crash handler writes it before the
+ * default action ends the server.  The boot reads the file once: a statement with CAS_CRASH_BLOCK_LIMIT lines of
+ * this build is refused, before it is compiled, until its lines are removed and the server restarts. */
+static const int CAS_CRASH_BLOCK_LIMIT = 2;
+static const int CAS_CRASH_BLOCK_TEXT_MAX = 200;	/* of the statement, in its line */
+static const std::uint64_t CAS_CRASH_BLOCK_HASH_SEED = 14695981039346656037ULL;	/* FNV-1a, 64 bits */
+static int cas_Block_fd = -1;
+static char cas_Block_path[PATH_MAX];
+static char cas_Block_build[128];	/* a line's first field: "<version>-<build type>" */
+static std::size_t cas_Block_build_size = 0;
+struct cas_block_entry
+{
+  std::uint64_t hash;
+  int count;
+};
+/* sorted by hash; written by the boot before the first session, only read after */
+static std::vector<cas_block_entry> cas_Block_table;
+
+static std::uint64_t
+cas_crash_block_hash (std::uint64_t hash, const char *bytes, std::size_t size)
+{
+  for (std::size_t i = 0; i < size; i++)
+    {
+      hash ^= (unsigned char) bytes[i];
+      hash *= 1099511628211ULL;
+    }
+  return hash;
+}
+
+/* hash as 16 hex digits into text, which has room for them */
+static void
+cas_crash_block_hex (std::uint64_t hash, char *text)
+{
+  static const char digits[] = "0123456789abcdef";
+  for (int i = 15; i >= 0; i--, hash >>= 4)
+    {
+      text[i] = digits[hash & 0xf];
+    }
+}
+
+/* the statement's entry in the table, nullptr when the statement is not refused; its bytes are those before its first
+ * NUL, at most sql_size, or all sql_size bytes of execute_batch's request (framed) */
+static const cas_block_entry *
+cas_crash_block_find (const char *sql, int sql_size, bool framed)
+{
+  if (cas_Block_table.empty () || sql == NULL || sql_size <= 0)
+    {
+      return nullptr;
+    }
+  const std::size_t size = framed ? (std::size_t) sql_size : strnlen (sql, (std::size_t) sql_size);
+  const std::uint64_t hash = cas_crash_block_hash (CAS_CRASH_BLOCK_HASH_SEED, sql, size);
+  auto it = std::lower_bound (cas_Block_table.begin (), cas_Block_table.end (), hash,
+			      [] (const cas_block_entry & e, std::uint64_t h) { return e.hash < h; });
+  return it != cas_Block_table.end () && it->hash == hash ? &*it : nullptr;
+}
+
+bool
+cas_server_crash_blocked (const char *sql, int sql_size, bool framed)
+{
+  const cas_block_entry *entry = cas_crash_block_find (sql, sql_size, framed);
+  if (entry == nullptr)
+    {
+      return false;
+    }
+  char hex[17] = { 0 };
+  cas_crash_block_hex (entry->hash, hex);
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CRASH_BLOCKED_STATEMENT, 3, hex, entry->count, cas_Block_path);
+  return true;
+}
+
+/* reads the record of cas_Block_path: the table of the statements with CAS_CRASH_BLOCK_LIMIT lines of
+ * cas_Block_build, each written to the error log once; then opens the record for the crash handler's lines */
+static void
+cas_crash_block_load (void)
+{
+  std::map<std::uint64_t, int> counts;
+
+  cas_Block_table.clear ();
+  if (cas_Block_fd >= 0)
+    {
+      close (cas_Block_fd);
+      cas_Block_fd = -1;
+    }
+  FILE *fp = fopen (cas_Block_path, "r");
+  if (fp != NULL)
+    {
+      char *line = NULL;
+      std::size_t capacity = 0;
+
+      /* "<build> <hash> <time> <text>": another build's lines and a cut line do not count */
+      while (getline (&line, &capacity, fp) > 0)
+	{
+	  char *end;
+	  if (std::strncmp (line, cas_Block_build, cas_Block_build_size) != 0 || line[cas_Block_build_size] != ' ')
+	    {
+	      continue;
+	    }
+	  const char *hash_text = line + cas_Block_build_size + 1;
+	  const unsigned long long hash = strtoull (hash_text, &end, 16);
+	  if (end == hash_text + 16 && *end == ' ')
+	    {
+	      counts[hash]++;
+	    }
+	}
+      free (line);
+      fclose (fp);
+    }
+  for (const auto &c : counts)
+    {
+      if (c.second >= CAS_CRASH_BLOCK_LIMIT)
+	{
+	  char hex[17] = { 0 };
+	  cas_crash_block_hex (c.first, hex);
+	  cas_Block_table.push_back ({ c.first, c.second });
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CRASH_BLOCKED_STATEMENT, 3, hex, c.second,
+		  cas_Block_path);
+	}
+    }
+
+  cas_Block_fd = open (cas_Block_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+}
+
+static void
+cas_server_crash_block_boot (void)
+{
+  /* a line is split at its spaces: a build type of two words ("coverage debug") is written with '_' */
+  snprintf (cas_Block_build, sizeof (cas_Block_build), "%s-%s", rel_version_string (), rel_build_type ());
+  std::replace (cas_Block_build, cas_Block_build + std::strlen (cas_Block_build), ' ', '_');
+  cas_Block_build_size = std::strlen (cas_Block_build);
+  snprintf (cas_Block_path, sizeof (cas_Block_path), "%s%c%s_crash_block", log_Path, PATH_SEPARATOR, log_Prefix);
+  cas_crash_block_load ();
+}
+
+/* the crash handler's line, before the default action: the statement of this thread when it faulted in the client
+ * half, written with one write and made durable; it reads the statement through cas_server_crash_copy */
+static void
+cas_server_crash_block_record (void)
+{
+  const int fd = cas_Block_fd;
+  const cas_crash_slot *slot = cas_Crash_slot;
+  char chunk[512];
+  char line[sizeof (cas_Block_build) + 1 + 16 + 1 + 20 + 1 + CAS_CRASH_BLOCK_TEXT_MAX + 1];
+  char text[CAS_CRASH_BLOCK_TEXT_MAX];
+  int text_size = 0;
+  int pipe_fd[2];
+
+  if (fd < 0 || slot == nullptr || !fold_in_client_half ())
+    {
+      return;
+    }
+  const int sql_size = slot->sql_size.load (std::memory_order_acquire);
+  if (sql_size <= 0)
+    {
+      return;
+    }
+  const char *sql = slot->sql.load (std::memory_order_relaxed);
+  const bool framed = slot->sql_framed.load (std::memory_order_relaxed);
+  if (pipe (pipe_fd) != 0)
+    {
+      return;
+    }
+
+  std::uint64_t hash = CAS_CRASH_BLOCK_HASH_SEED;
+  bool ended = false;
+  for (int pos = 0; pos < sql_size && !ended;)
+    {
+      const int copied = cas_server_crash_copy (pipe_fd, chunk, sql + pos, std::min (sql_size - pos, (int) sizeof (chunk)));
+      if (copied <= 0)
+	{
+	  close (pipe_fd[0]);
+	  close (pipe_fd[1]);
+	  return;		/* a statement that cannot be read has no key */
+	}
+      int used = copied;
+      if (!framed)
+	{
+	  const char *nul = (const char *) std::memchr (chunk, '\0', (std::size_t) copied);
+	  if (nul != NULL)
+	    {
+	      used = (int) (nul - chunk);
+	      ended = true;
+	    }
+	}
+      hash = cas_crash_block_hash (hash, chunk, (std::size_t) used);
+      /* execute_batch: the text from after the first statement's size */
+      for (int i = (framed && pos == 0) ? std::min (used, 4) : 0; i < used && text_size < CAS_CRASH_BLOCK_TEXT_MAX; i++)
+	{
+	  const unsigned char c = (unsigned char) chunk[i];
+	  text[text_size++] = (c < 0x20 || c == 0x7f) ? ' ' : (char) c;
+	}
+      pos += copied;
+    }
+  close (pipe_fd[0]);
+  close (pipe_fd[1]);
+
+  struct timespec now;
+  char digits[20];
+  int n = 0, size = 0;
+  unsigned long long seconds = clock_gettime (CLOCK_REALTIME, &now) == 0 ? (unsigned long long) now.tv_sec : 0;
+
+  std::memcpy (line, cas_Block_build, cas_Block_build_size);
+  size = (int) cas_Block_build_size;
+  line[size++] = ' ';
+  cas_crash_block_hex (hash, line + size);
+  size += 16;
+  line[size++] = ' ';
+  do
+    {
+      digits[n++] = (char) ('0' + seconds % 10);
+      seconds /= 10;
+    }
+  while (seconds > 0);
+  while (n > 0)
+    {
+      line[size++] = digits[--n];
+    }
+  line[size++] = ' ';
+  std::memcpy (line + size, text, (std::size_t) text_size);
+  size += text_size;
+  line[size++] = '\n';
+
+  /* one write of the whole line: an append of another handler does not cut it */
+  (void) write (fd, line, (std::size_t) size);
+  (void) fsync (fd);
+}
+
 #if defined (CUBRID_UNIT_TEST_ENABLED)
 /* a unit test drives a session's node and the crash handler as the session thread and the handler do */
 void
@@ -795,6 +1038,61 @@ const void *
 bridge_crash_dump_at (void)
 {
   return bridge_crash_dump_node;
+}
+
+/* a unit test boots the crash block record of path for build (as the boot does for the database's), closes it as
+ * the end of the process does, and reads the table and the hash the code keys a statement by */
+void
+bridge_crash_block_load (const char *path, const char *build)
+{
+  snprintf (cas_Block_path, sizeof (cas_Block_path), "%s", path);
+  snprintf (cas_Block_build, sizeof (cas_Block_build), "%s", build);
+  cas_Block_build_size = std::strlen (cas_Block_build);
+  cas_crash_block_load ();
+  er_set_crash_block_hook (cas_server_crash_block_record);
+}
+
+void
+bridge_crash_block_close (void)
+{
+  if (cas_Block_fd >= 0)
+    {
+      close (cas_Block_fd);
+      cas_Block_fd = -1;
+    }
+}
+
+bool
+bridge_crash_block_open (void)
+{
+  return cas_Block_fd >= 0;
+}
+
+bool
+bridge_crash_block_refuses (const char *sql)
+{
+  return cas_crash_block_find (sql, INT_MAX, false) != nullptr;
+}
+
+std::size_t
+bridge_crash_block_table (unsigned long long *hashes, std::size_t max)
+{
+  std::size_t n = 0;
+  for (const cas_block_entry &e : cas_Block_table)
+    {
+      if (n < max)
+	{
+	  hashes[n] = e.hash;
+	}
+      n++;
+    }
+  return n;
+}
+
+unsigned long long
+bridge_crash_block_hash (const char *sql)
+{
+  return cas_crash_block_hash (CAS_CRASH_BLOCK_HASH_SEED, sql, std::strlen (sql));
 }
 #endif
 

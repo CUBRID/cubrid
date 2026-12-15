@@ -43,6 +43,7 @@
 #endif // not WINDOWS
 #include "system_parameter.h"
 #include "stack_dump.h"
+#include "fault_injection.h"	/* UNIT_TEST_STEP */
 #if !defined (SERVER_MODE)
 #include "transaction_cl.h"
 #endif /* !SERVER_MODE */
@@ -3337,6 +3338,48 @@ er_set_crash_dump_hook (void (*hook) (int fd))
 {
   er_Crash_dump_hook = hook;
 }
+
+#if !defined(WINDOWS)
+static void (*er_Crash_block_hook) (void) = NULL;
+
+void
+er_set_crash_block_hook (void (*hook) (void))
+{
+  er_Crash_block_hook = hook;
+}
+
+/*
+ * er_crash_block_record () - the crash handler's line of the crash block record, for the statement of the thread
+ *   whose own fault raised the signal (the kernel's, or its own abort ()); a signal a user sent writes none
+ */
+void
+er_crash_block_record (int sig, const siginfo_t * info)
+{
+  if (er_Crash_block_hook != NULL && info != NULL
+      && (info->si_code > 0 || (sig == SIGABRT && info->si_code == SI_TKILL && info->si_pid == getpid ())))
+    {
+      (*er_Crash_block_hook) ();
+    }
+  UNIT_TEST_STEP ("block.write");
+}
+
+/*
+ * er_crash_set_default () - the crash handler's first steps: the crash block record's line, then the signal's
+ *   default action, so that a fault of another thread ends the server only after the line is written
+ *   return: NO_ERROR, or ER_FAILED when the default action could not be set
+ */
+int
+er_crash_set_default (int sig, const siginfo_t * info)
+{
+  er_crash_block_record (sig, info);
+  if (os_set_signal_handler (sig, SIG_DFL) == SIG_ERR)
+    {
+      return ER_FAILED;
+    }
+  UNIT_TEST_STEP ("block.reset");
+  return NO_ERROR;
+}
+#endif
 
 #if !defined(WINDOWS)
 void
