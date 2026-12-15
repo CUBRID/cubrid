@@ -1126,7 +1126,7 @@ namespace cubconn::master
     ctx->m_pending_client_type = CSS_UNPACK_SERVER_REQUEST_CLIENT_TYPE (packed_request);
     ctx->m_recvbuf.mark_consumed ();
 
-    er_log_debug (__FILE__, __LINE__, "cub_server received %d as request from master\n", request);
+    er_log_conn (__FILE__, __LINE__, "cub_server received %d as request from master\n", request);
 
     switch (request)
       {

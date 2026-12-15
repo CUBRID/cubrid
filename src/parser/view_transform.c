@@ -3982,6 +3982,19 @@ mq_check_authorization_path_entities (PARSER_CONTEXT * parser, PT_NODE * class_s
 			   db_get_class_name (entity->info.name.db_object));
 	      return error;
 	    }
+
+	  if ((path_spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET)
+	      && ((int) class_spec->info.spec.auth_bypass_mask & DB_AUTH_UPDATE) != DB_AUTH_UPDATE)
+	    {
+	      error = db_check_authorization (entity->info.name.db_object, DB_AUTH_UPDATE);
+	      if (error != NO_ERROR)
+		{
+		  PT_ERRORmf2 (parser, entity, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON,
+			       get_authorization_name (DB_AUTH_UPDATE),
+			       db_get_class_name (entity->info.name.db_object));
+		  return error;
+		}
+	    }
 	}
 
       /* Traverse sub-path list */
@@ -4081,6 +4094,7 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
       /* need to loop through entity specs! Currently, theres no way to represent the all correct results in a parse
        * tree or in xasl. */
       bool skip_auth_check = false;
+      bool check_click_counter_update_auth = false;
       int update_flag = class_spec->info.spec.flag & PT_SPEC_FLAG_UPDATE;
       int delete_flag = class_spec->info.spec.flag & PT_SPEC_FLAG_DELETE;
       bool fetch_for_update;
@@ -4112,6 +4126,12 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 	{
 	  assert (what_for != DB_AUTH_NONE);
 	  skip_auth_check = true;
+	}
+
+      if ((class_spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET)
+	  && ((int) class_spec->info.spec.auth_bypass_mask & DB_AUTH_UPDATE) != DB_AUTH_UPDATE)
+	{
+	  check_click_counter_update_auth = true;
 	}
 
       if (PT_SPEC_IS_DERIVED (class_spec))
@@ -4169,6 +4189,14 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 				   db_get_class_name (my_class->info.name.db_object));
 		      return NULL;
 		    }
+		  if (check_click_counter_update_auth
+		      && db_check_authorization (my_class->info.name.db_object, DB_AUTH_UPDATE) != NO_ERROR)
+		    {
+		      PT_ERRORmf2 (parser, entity, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON,
+				   get_authorization_name (DB_AUTH_UPDATE),
+				   db_get_class_name (my_class->info.name.db_object));
+		      return NULL;
+		    }
 		  my_class->next = real_classes;
 		  real_classes = my_class;
 		}
@@ -4185,6 +4213,16 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 		  if (PT_IS_FOR_PL_COMPILE (parser) && sm_is_system_vclass (entity->info.name.original))
 		    {
 		      continue;
+		    }
+
+		  if (check_click_counter_update_auth)
+		    {
+		      /* the view must allow the UPDATE that the click counter does, and its query is fetched as for SELECT */
+		      (void) mq_fetch_subqueries_for_update (parser, entity, PT_PARTIAL_SELECT, DB_AUTH_UPDATE);
+		      if (pt_has_error (parser))
+			{
+			  return NULL;
+			}
 		    }
 
 		  if (!fetch_for_update)
@@ -4253,6 +4291,14 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 	  if (mq_check_authorization_path_entities (parser, class_spec, DB_AUTH_SELECT) != NO_ERROR)
 	    {
 	      return NULL;	/* authorization fails */
+	    }
+	}
+      else if (class_spec->info.spec.meta_class == PT_META_CLASS && check_click_counter_update_auth)
+	{
+	  /* a click counter changes the rows of a path of the class spec */
+	  if (mq_check_authorization_path_entities (parser, class_spec, DB_AUTH_SELECT) != NO_ERROR)
+	    {
+	      return NULL;
 	    }
 	}
 
@@ -6613,7 +6659,7 @@ mq_detect_dblink_corr_eq (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE *
   return corr_eq_count;
 }
 
-/* Clear correlated key slots; free owning corr_key_outer_copy trees. */
+/* Clear correlated key slots. */
 void
 mq_dblink_clear_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
 {
@@ -6623,11 +6669,6 @@ mq_dblink_clear_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
 
   for (i = 0; i < dinfo->corr_key_count; i++)
     {
-      if (dinfo->corr_key_outer_copy[i] != NULL)
-	{
-	  parser_free_tree (parser, dinfo->corr_key_outer_copy[i]);
-	  dinfo->corr_key_outer_copy[i] = NULL;
-	}
       dinfo->corr_key_col_names[i] = NULL;
     }
   dinfo->corr_key_count = 0;
@@ -6899,6 +6940,7 @@ mq_clear_or_derived_marks (PT_NODE * term)
  *  - nullable-term of outer join spec
  *  - query in predicate(term)
  *  - method in predicate(term)
+ *  - expression which can return a different result for each evaluation in predicate(term)
  *  - correlated column with aggregation in predicate(term)
  *  - OID column
  *
@@ -7025,10 +7067,10 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	    }
 	}
 
-      /* The term of an outer joined spec is evaluated both in the derived table and in the main query
-       * (see below), so a term which can return a different result for each evaluation is not pushed.
-       * Neither is it for analytic functions, since it can keep only some rows of a partition. */
-      if ((is_outer_joined || has_analytic) && pt_has_non_deterministic_expr (parser, term))
+      /* A term which can return a different result for each evaluation is not pushed: the pushed copy would be
+       * evaluated once per row of the derived table instead of once per row of the main query, and for an outer
+       * joined spec it is also kept in the main query (see below), where it is evaluated once more. */
+      if (pt_has_non_deterministic_expr (parser, term))
 	{
 	  continue;
 	}
@@ -7340,7 +7382,7 @@ static PT_NODE *
 mq_rewrite_dblink_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
 {
   PT_NODE *new_query = NULL, *derived = NULL;
-  PT_NODE *range = NULL, *spec = NULL, *temp, *node = NULL;
+  PT_NODE *range = NULL, *spec = NULL, *temp, *node = NULL, *attr_name;
   PT_NODE **head;
   int i = 0;
 
@@ -7405,6 +7447,22 @@ mq_rewrite_dblink_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
       *head = parser_copy_tree (parser, node);
 
       head = &((*head)->next);
+
+      /* The column definitions now belong to _dbl, so bind them to it.
+       * Left bound to the outer spec, a later name resolution of a copy of this tree
+       * (e.g. the non-cached execute path) asserts in pt_bind_name_to_spec () in debug builds.
+       * The attr_name nodes may also be the outer spec's as_attr_list.
+       * So bind a copy and leave the outer spec's names as they are. */
+      attr_name = parser_copy_tree (parser, temp->info.attr_def.attr_name);
+      if (attr_name == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  goto exit_on_error;
+	}
+      attr_name->info.name.spec_id = spec->info.spec.id;
+      attr_name->info.name.resolved = range->info.name.original;
+      attr_name->info.name.meta_class = PT_NORMAL;
+      temp->info.attr_def.attr_name = attr_name;
 
       temp = temp->next;
     }
@@ -9404,15 +9462,7 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		  if (corr_col != NULL && !cross_codeset)
 		    {
 		      dinfo->corr_key_col_names[dinfo->corr_key_count] = corr_col;
-		      dinfo->corr_key_outer_copy[dinfo->corr_key_count] = parser_copy_tree (parser, outer_expr);
-		      if (dinfo->corr_key_outer_copy[dinfo->corr_key_count] == NULL)
-			{
-			  mq_dblink_clear_corr_keys (parser, dinfo);
-			}
-		      else
-			{
-			  dinfo->corr_key_count++;
-			}
+		      dinfo->corr_key_count++;
 		    }
 		  /* else: cross-codeset key, or no column name -> leave keys cleared (already
 		   * done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
@@ -11073,6 +11123,49 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 }
 
 /*
+ * mq_check_click_counter_targets () - check that the click counters of a query change only specs that were checked
+ *				       for UPDATE
+ *   return: none
+ *   parser(in): the parser context
+ *   query(in): a translated top-level query
+ *
+ * Note: pt_mark_click_counter_targets () marks the target specs, and mq_class_lambda () moves the mark of a view to
+ *       its base specs. A target that lost the mark in a rewrite, or that a view reaches by a path, is rejected.
+ */
+static void
+mq_check_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *col, *spec;
+
+  if (PT_IS_UNION (query) || PT_IS_DIFFERENCE (query) || PT_IS_INTERSECTION (query))
+    {
+      mq_check_click_counter_targets (parser, query->info.query.q.union_.arg1);
+      mq_check_click_counter_targets (parser, query->info.query.q.union_.arg2);
+      return;
+    }
+
+  if (!PT_IS_SELECT (query))
+    {
+      return;
+    }
+
+  for (col = query->info.query.q.select.list; col != NULL && !pt_has_error (parser); col = col->next)
+    {
+      if (col->node_type != PT_EXPR || (col->info.expr.op != PT_INCR && col->info.expr.op != PT_DECR))
+	{
+	  continue;
+	}
+
+      spec = pt_find_click_counter_spec (parser, query, col->info.expr.arg1);
+      if (spec == NULL || !(spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET))
+	{
+	  PT_ERRORf (parser, col, "Attribute of derived class is not permitted in %s()",
+		     (col->info.expr.op == PT_INCR ? "INCR" : "DECR"));
+	}
+    }
+}
+
+/*
  * mq_translate_helper() - main workhorse for mq_translate
  *   return:
  *   parser(in):
@@ -11150,6 +11243,11 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 	  if (node)
 	    {
 	      node = pt_semantic_type (parser, node, NULL);
+	    }
+
+	  if (node && !pt_has_error (parser))
+	    {
+	      mq_check_click_counter_targets (parser, node);
 	    }
 
 	  /* CBRD-27351: on the final tree, the references to one view that are the same query read one result */
@@ -13300,7 +13398,7 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
   PT_NODE *attr = NULL, *attr_next = NULL;
   PT_NODE **value, *value_next;
   PT_NODE *crt_list = NULL, *attr_names = NULL, *attr_names_crt = NULL;
-  bool build_att_names_list = false, for_update = false;
+  bool build_att_names_list = false, for_update = false, click_counter_target = false;
   PT_NODE **lhs, **rhs, *lhs_next, *rhs_next;
   const char *newresolved = class_->info.name.resolved;
 
@@ -13837,6 +13935,7 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 		}
 	      for_update = (PT_SELECT_INFO_IS_FLAGED (statement, PT_SELECT_INFO_FOR_UPDATE)
 			    && (spec->info.spec.flag & PT_SPEC_FLAG_FOR_UPDATE_CLAUSE));
+	      click_counter_target = (spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET) != 0;
 	      parser_free_tree (parser, spec);
 
 	      if (newspec)
@@ -13957,6 +14056,7 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 		}
 	      for_update = (PT_SELECT_INFO_IS_FLAGED (statement, PT_SELECT_INFO_FOR_UPDATE)
 			    && (spec->info.spec.flag & PT_SPEC_FLAG_FOR_UPDATE_CLAUSE));
+	      click_counter_target = (spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET) != 0;
 	      parser_free_tree (parser, spec);
 
 	      if (newspec)
@@ -14007,6 +14107,12 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	  if (for_update)
 	    {
 	      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_FOR_UPDATE_CLAUSE);
+	    }
+
+	  /* mq_translate_tree () checked the view for the click counter, so the base spec is not checked again */
+	  if (click_counter_target)
+	    {
+	      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_CLICK_COUNTER_TARGET);
 	    }
 	}
 

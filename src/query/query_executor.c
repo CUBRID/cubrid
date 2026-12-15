@@ -2682,6 +2682,11 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	  break;
 	case TARGET_HASH_PROBE:
 	  hjoin_probe_clear (thread_p, xasl_p);
+	  /* after the clear, which writes the counters of a probe left open; a cached clone keeps the spec */
+	  if (!except_trace)
+	    {
+	      memset (&p->s.hash_probe_node.stats, 0, sizeof (HASHPROBE_STATS));
+	    }
 	  pg_cnt +=
 	    qexec_clear_regu_list (thread_p, xasl_p, p->s.hash_probe_node.probe_key_list, is_final, for_parallel_aptr);
 	  break;
@@ -3360,6 +3365,10 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
       memset (&xasl->groupby_stats, 0, sizeof (GROUPBY_STATS));
       memset (&xasl->xasl_stats, 0, sizeof (XASL_STATS));
       memset (&xasl->func_stats, 0, sizeof (FUNC_STATS));
+      if (xasl->type == HASHBUILD_PROC)
+	{
+	  hjoin_build_stats_reset (&xasl->proc.hashbuild.stats);
+	}
     }
 
 
@@ -8889,7 +8898,10 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   /* what the workers left to the sort, after the leader's own (when the order is free) or the collapsed groups */
   for (w = 0; w < n && rc == NO_ERROR && gbstate->state == NO_ERROR; w++)
     {
-      if (px->sort_rows[w] == NULL || px->sort_partials[w] == NULL || px->sort_rows[w]->tuple_cnt == 0)
+      /* skip a worker only when both of its lists are empty, as the serial merge does (qexec_gby_hash_merge ()):
+       * without first tuples a group can be in the partials alone (CBRD-28749) */
+      if (px->sort_rows[w] == NULL || px->sort_partials[w] == NULL
+	  || (px->sort_rows[w]->tuple_cnt == 0 && px->sort_partials[w]->tuple_cnt == 0))
 	{
 	  continue;
 	}
@@ -10094,7 +10106,7 @@ qexec_collection_has_null (DB_VALUE * colval)
       pr_clear_value (&elem);
     }
 
-  return 0;
+  return result;
 }
 
 /*
@@ -12177,6 +12189,36 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 	    break;
 
 	  case ACCESS_METHOD_INDEX:
+	    /* a min/max only scan reads one end of the key range in a pass and turns around for the other end
+	     * (qexec_intprt_fnc ()). When no aggregate takes its value from the end the first pass reads (MAX alone
+	     * over an ascending index), that pass would read a key for nothing and the scan would descend the
+	     * B-tree a second time: twice the keys an execution, which a correlated subquery repeats for every
+	     * outer row. Start such a scan at the other end. The direction stays turned for the next executions
+	     * of this XASL, where the same test finds nothing to turn. */
+	    if (ACCESS_SPEC_IS_FLAGED (curr_spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN) && curr_spec->indexptr != NULL
+		&& xasl != NULL && xasl->type == BUILDVALUE_PROC)
+	      {
+		AGGREGATE_TYPE *agg_p;
+		bool first_pass_ends_one = false;
+
+		for (agg_p = xasl->proc.buildvalue.agg_list; agg_p != NULL; agg_p = agg_p->next)
+		  {
+		    bool desc = (curr_spec->indexptr->use_desc_index != 0);
+
+		    if (!agg_p->flag.min_max_optimized
+			|| (agg_p->function == PT_MIN && desc == agg_p->flag.part_key_descending)
+			|| (agg_p->function == PT_MAX && desc != agg_p->flag.part_key_descending)
+			|| (agg_p->function != PT_MIN && agg_p->function != PT_MAX))
+		      {
+			first_pass_ends_one = true;
+			break;
+		      }
+		  }
+		if (!first_pass_ends_one && xasl->proc.buildvalue.agg_list != NULL)
+		  {
+		    curr_spec->indexptr->use_desc_index = !curr_spec->indexptr->use_desc_index;
+		  }
+	      }
 	    error_code = scan_open_index_scan (thread_p, s_id, mvcc_select_lock_needed, upddel_target_scan,
 					       force_select_lock, scan_op_type, fixed, grouped,
 					       curr_spec->single_fetch, curr_spec->s_dbval, val_list, vd,
@@ -13032,8 +13074,8 @@ qexec_next_scan_block_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 		      if (xptr3->curr_spec)
 			{
 			  scan_end_scan (thread_p, &xptr3->curr_spec->s_id);
+			  xptr3->curr_spec->curent = NULL;
 			}
-		      xptr3->curr_spec->curent = NULL;
 		      xptr3->curr_spec = NULL;
 		      xptr3->next_scan_block_on = false;
 		    }
@@ -13095,8 +13137,8 @@ qexec_next_scan_block_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 			      if (xptr3->curr_spec)
 				{
 				  scan_end_scan (thread_p, &xptr3->curr_spec->s_id);
+				  xptr3->curr_spec->curent = NULL;
 				}
-			      xptr3->curr_spec->curent = NULL;
 			      xptr3->curr_spec = NULL;
 			      xptr3->next_scan_block_on = false;
 			    }
@@ -16110,6 +16152,12 @@ qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
       || sq_xasl->scan_ptr != NULL || sq_xasl->aptr_list != NULL || sq_xasl->dptr_list != NULL
       || sq_xasl->bptr_list != NULL || sq_xasl->fptr_list != NULL || sq_xasl->merge_spec != NULL
       || sq_xasl->scan_op_type != S_SELECT)
+    {
+      return NULL;
+    }
+  /* a MIN/MAX only scan stops at the first row of a pass and reads the index again from the other end
+   * (qexec_intprt_fnc ()): the OIDs read ahead for the row would be dropped after its first one */
+  if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN))
     {
       return NULL;
     }
@@ -22612,7 +22660,7 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
   int num_attrs = 0, num_set = 0;
   const char *set_text = NULL;
   DBLINK_ODKU_ASSIGNS odku = { NULL, NULL, 0 };
-  DBLINK_DML_STATE dblink_state = { -1, -1, false, false };
+  DBLINK_DML_STATE dblink_state = { -1, -1, false, false, false };
 
   /* only an UPDATE that sends no WHERE has nothing to scan: its statement goes once, with the SET values */
   assert (specp != NULL || kind == DBLINK_DML_UPDATE);
@@ -22761,7 +22809,11 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	}
       xasl->list_id->tuple_cnt += row_affected;
 
-      dblink_dml_stmt_done (thread_p, &dblink_state);
+      if (dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
+	{
+	  qexec_failure_line (__LINE__, xasl_state);
+	  goto exit_on_error;
+	}
       dblink_dml_close (&dblink_state);
       db_private_free_and_init (thread_p, upd_bindv);
 
@@ -22898,8 +22950,13 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
     }
 
   /* The statement succeeded: from here on its rows are the connection's uncommitted work, which a
-   * later statement of this transaction must not discard silently. */
-  dblink_dml_stmt_done (thread_p, &dblink_state);
+   * later statement of this transaction must not discard silently.
+   * With DBLINK_AUTO_COMMIT on, the rows are committed here instead. */
+  if (dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
+    {
+      qexec_failure_line (__LINE__, xasl_state);
+      goto exit_on_error;
+    }
 
   dblink_dml_close (&dblink_state);
   qexec_close_scan (thread_p, specp);
@@ -23832,8 +23889,8 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	  break;
 
 	case DB_DEFAULT_UNIX_TIMESTAMP:
-	  db_make_datetime (&insert_val, &xasl_state->vd.sys_datetime);
-	  error = db_unix_timestamp (&insert_val, &insert_val);
+	  /* the epoch itself; the DATETIME clock would be read in the session time zone */
+	  db_make_int (&insert_val, (int) xasl_state->vd.sys_epochtime);
 	  break;
 
 	case DB_DEFAULT_USER:
@@ -33423,9 +33480,9 @@ qexec_gby_skip_run_types (THREAD_ENTRY * thread_p, GBY_SKIP_STATE * st, BUILDLIS
 	st->acc_domains[i]->value_dom != NULL ? st->acc_domains[i]->value_dom : &tp_Variable_domain;
       st->run_types.domp[col++] =
 	st->acc_domains[i]->value2_dom != NULL ? st->acc_domains[i]->value2_dom : &tp_Variable_domain;
-      st->run_types.domp[col++] = &tp_Integer_domain;
+      st->run_types.domp[col++] = &tp_Bigint_domain;
     }
-  st->run_types.domp[col++] = &tp_Integer_domain;
+  st->run_types.domp[col++] = &tp_Bigint_domain;
   assert (col == type_cnt);
   return NO_ERROR;
 }
@@ -41684,12 +41741,12 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
       type_list.domp[value_count++] = proc->agg_hash_context->accumulator_domains[i]->value_dom;
       type_list.domp[value_count++] = proc->agg_hash_context->accumulator_domains[i]->value2_dom;
 
-      /* third one is integer counter */
-      type_list.domp[value_count++] = &tp_Integer_domain;
+      /* third one is the counter: a BIGINT, as qdata_save_agg_hentry_to_list () writes it */
+      type_list.domp[value_count++] = &tp_Bigint_domain;
     }
 
   /* register counter domain */
-  type_list.domp[value_count++] = &tp_Integer_domain;
+  type_list.domp[value_count++] = &tp_Bigint_domain;
 
   /* create sort key (the real keys are set by qexec_initialize_groupby_state) */
   qfile_init_empty_sort_key_info (&proc->agg_hash_context->sort_key);
