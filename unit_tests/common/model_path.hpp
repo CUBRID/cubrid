@@ -533,10 +533,12 @@ namespace model_path
   // MODEL_PATH_STACKS_AFTER seconds (45, under the items' TIMEOUT of 60) prints the stacks of all its threads (gdb).
   inline const bool stacks_on_hang = []
   {
-    std::thread ([]
+    // read before main: a getenv on this thread races a test body's setenv, which may move environ
+    const char *after = getenv ("MODEL_PATH_STACKS_AFTER");
+    const int seconds = after != NULL ? atoi (after) : 45;
+    std::thread ([seconds]
     {
-      const char *after = getenv ("MODEL_PATH_STACKS_AFTER");
-      std::this_thread::sleep_for (std::chrono::seconds (after != NULL ? atoi (after) : 45));
+      std::this_thread::sleep_for (std::chrono::seconds (seconds));
       char pid[16];
       snprintf (pid, sizeof (pid), "%d", (int) getpid ());
       fprintf (stderr, "model_path: process %s still runs, the stacks of its threads:\n", pid);
