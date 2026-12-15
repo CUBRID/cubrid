@@ -1,0 +1,13 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -6026,9 +6026,7 @@
+     }
+   res_ptr->total_holders_mode = total_mode;
+ 
+-  /* grant the blocked holders and blocked waiters */
+-  lock_grant_blocked_holder (thread_p, res_ptr);
+-  (void) lock_grant_blocked_waiter (thread_p, res_ptr);
++  /* mutant demote_no_settle: no grant after the demotion */
+ 
+   pthread_mutex_unlock (&res_ptr->res_mutex);
+ 

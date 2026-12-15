@@ -1,0 +1,20 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -4314,8 +4314,7 @@
+     {
+       tran_lock = &lk_Gl.tran_lock_table[i];
+ 
+-      /* fp_count is read under hold_mutex: a request that read a count of 0 may be linking its entry */
+-      pthread_mutex_lock (&tran_lock->hold_mutex);
++      /* mutant scan_no_hold_mutex: the hold list is scanned without its hold_mutex */
+       if (tran_lock->fp_count > 0)
+ 	{
+ 	  if (is_root)
+@@ -4338,7 +4337,6 @@
+ 		}
+ 	    }
+ 	}
+-      pthread_mutex_unlock (&tran_lock->hold_mutex);
+       LOCK_FP_SCAN_STEP (tran_lock);
+     }
+ }

@@ -1,0 +1,22 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -6004,15 +6004,16 @@
+   *ex_lock = holder->granted_mode;
+ 
+   /* demote the class lock(granted mode) of the lock entry */
+-  holder->granted_mode = to_be_lock;
+   if (holder->holds_close_count && lock_fp_is_weak_mode (to_be_lock) && holder->blocked_mode == NULL_LOCK)
+     {
+-      /* after the mode is lowered: a weak request that reads 0 must not meet the strong mode */
+-      LOCK_FP_ENTRY_STEP ("lockfp.lowered", holder);
++      /* mutant demote_dec_first: the count is dropped before the mode is lowered */
+       holder->holds_close_count = false;
+       lock_fp_close_count (&holder->key_oid).fetch_sub (1, std::memory_order_seq_cst);
++      LOCK_FP_ENTRY_STEP ("lockfp.lowered", holder);
++      holder->granted_mode = to_be_lock;
+       LOCK_FP_ENTRY_STEP ("lockfp.ddone", holder);
+     }
++  holder->granted_mode = to_be_lock;
+ 
+   /* change total_holders_mode */
+   total_mode = NULL_LOCK;

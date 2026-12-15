@@ -1057,3 +1057,32 @@ foreach(i8_test IN LISTS i8_tests)
     set_tests_properties(${i8_test} PROPERTIES FIXTURES_REQUIRED I8_PATHS_DB RESOURCE_LOCK I8_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# CBRD-27430-fp684, ClassLockFp (docs/tla/CBRD-27430-fp684 in the tooling repository): the fastpath of weak class locks
+# (#684). The server is booted in-process (SERVER_MODE) on a database of the test's own; the transactions and the reader
+# of the holder list are actor threads that call lock_object () and its siblings on one class.
+add_executable(test_class_lock_fp_paths test_class_lock_fp_paths.cpp)
+target_link_libraries(test_class_lock_fp_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_class_lock_fp_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_class_lock_fp_paths PRIVATE ${TEST_INCLUDES})
+
+tla_path_items(test_class_lock_fp_paths CBRD-27430-fp684)
+
+add_test(NAME tla_lfp_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/lfppathsdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh" lfppathsdb)
+set_tests_properties(tla_lfp_setup_db PROPERTIES FIXTURES_SETUP LFP_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-fp684")
+add_test(NAME tla_lfp_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/lfppathsdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" lfppathsdb)
+set_tests_properties(tla_lfp_cleanup_db PROPERTIES FIXTURES_CLEANUP LFP_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-fp684")
+get_property(lfp_tests DIRECTORY PROPERTY TESTS)
+foreach(lfp_test IN LISTS lfp_tests)
+  if(lfp_test MATCHES "^tla_ClassLockFp")
+    set_property(TEST ${lfp_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/lfppathsdb" "LFP_PATHS_DB=lfppathsdb")
+    set_tests_properties(${lfp_test} PROPERTIES FIXTURES_REQUIRED LFP_PATHS_DB RESOURCE_LOCK LFP_PATHS_DB_BOOT)
+  endif()
+endforeach()

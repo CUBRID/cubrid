@@ -1,0 +1,14 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -5628,10 +5628,7 @@
+ 	  /* the entry keeps the count until it is freed or lowered to a weak mode */
+ 	  (*entry_addr_ptr)->holds_close_count = true;
+ 	}
+-      else
+-	{
+-	  lock_fp_close_count (oid).fetch_sub (1, std::memory_order_seq_cst);
+-	}
++      /* mutant no_drop_on_failure: a request that is not granted keeps its count */
+     }
+ 
+   if (entry_ptr != NULL && ret_val == LK_GRANTED)

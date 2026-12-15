@@ -1,0 +1,11 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -4453,7 +4453,7 @@
+     {
+       lock_initialize_resource_as_allocated (res_ptr, NULL_LOCK);
+     }
+-  lock_fp_transfer_all (res_ptr, class_oid);
++  /* mutant h3_reader_no_transfer: the holder list is read with the fastpath entries outside it */
+   return res_ptr;
+ }
+ 

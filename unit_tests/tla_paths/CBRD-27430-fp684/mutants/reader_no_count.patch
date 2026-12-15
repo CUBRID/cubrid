@@ -1,0 +1,26 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -4438,14 +4438,13 @@
+   LK_RES_KEY search_key = lock_create_search_key (class_oid, NULL);
+   LK_RES *res_ptr = NULL;
+ 
+-  lock_fp_close_count (class_oid).fetch_add (1, std::memory_order_seq_cst);
++  /* mutant reader_no_count: the count is not raised over the read */
+   LOCK_FP_STEP ("lockfp.kraised", class_oid);
+ 
+   (void) lk_Gl.m_obj_hash_table.find_or_insert (thread_p, search_key, res_ptr);
+   if (res_ptr == NULL)
+     {
+       assert (false);
+-      lock_fp_close_count (class_oid).fetch_sub (1, std::memory_order_seq_cst);
+       return NULL;
+     }
+   LOCK_FP_STEP ("lockfp.kres", class_oid);
+@@ -4469,7 +4468,6 @@
+       pthread_mutex_unlock (&res_ptr->res_mutex);
+     }
+   LOCK_FP_STEP ("lockfp.kread", class_oid);
+-  lock_fp_close_count (class_oid).fetch_sub (1, std::memory_order_seq_cst);
+ }
+ 
+ /* lock_fp_transfer_every_class () - Move every fastpath entry into its resource, for a dump of the lock table */

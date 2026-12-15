@@ -289,6 +289,11 @@ extern void lock_end_parallel_task (THREAD_ENTRY * thread_p, THREAD_ENTRY * rese
 extern bool bridge_lock_wakeup_deadlock_victim_aborted (int tran_index);
 extern void bridge_lock_deferred_wake_epochs (int tran_index, UINT64 * due, UINT64 * last);
 extern void bridge_lock_recheck_add_waited (THREAD_ENTRY * thread_p, MVCCID mvccid);
+extern int bridge_lock_fp_partition (const OID * class_oid);
+extern const void *bridge_lock_fp_tran_lock (int tran_index);
+extern void bridge_lock_fp_state (const OID * class_oid, int n, const int *tran_index, THREAD_ENTRY * const *threads,
+				  LOCK * fp, LOCK * shg, LOCK * shb, LOCK * wm, int *wpos, LOCK * n2, bool * flag,
+				  int *count, int *cnt);
 #endif
 extern bool lock_has_xlock_or_self_lock (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid);
 extern int lock_subclass (THREAD_ENTRY * thread_p, const OID * subclass_oid, const OID * superclass_oid, LOCK lock,

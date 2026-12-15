@@ -1,0 +1,11 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -5012,7 +5012,7 @@
+ 	       * before it takes the resource mutex, then moves the fastpath entries of every transaction into the
+ 	       * holder list: it is judged against all of them. */
+ 	      fp_closes = !lock_fp_is_weak_mode (lock) && (entry_ptr == NULL || !entry_ptr->holds_close_count);
+-	      if (fp_closes && !fp_counted)
++	      if (fp_closes)	/* mutant h2_double_count_retry */
+ 		{
+ 		  lock_fp_close_count (oid).fetch_add (1, std::memory_order_seq_cst);
+ 		  fp_counted = true;

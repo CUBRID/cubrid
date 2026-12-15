@@ -1,0 +1,25 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -5851,13 +5851,15 @@
+       lock_decrement_class_granules (curr->class_entry);
+       LOCK_FP_ENTRY_STEP ("lockfp.unlinked", curr);
+ 
+-      /* If it's not the end of transaction, it's a non2pl lock */
+-      if (release_flag == false && move_to_non2pl == true)
+-	{
+-	  (void) lock_add_non2pl_lock (thread_p, res_ptr, tran_index, curr->granted_mode);
+-	}
+-      /* free the lock entry */
+-      lock_free_entry (tran_index, t_entry, &lk_Gl.obj_free_entry_list, curr);
++      /* mutant free_before_non2pl: the released entry is freed before its non2pl entry is added */
++      {
++	const LOCK mutant_mode = curr->granted_mode;
++	lock_free_entry (tran_index, t_entry, &lk_Gl.obj_free_entry_list, curr);
++	if (release_flag == false && move_to_non2pl == true)
++	  {
++	    (void) lock_add_non2pl_lock (thread_p, res_ptr, tran_index, mutant_mode);
++	  }
++      }
+     }
+ 
+   /* change total_holders_mode */

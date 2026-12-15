@@ -1,0 +1,11 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -4195,7 +4195,7 @@
+ 
+   if (entry_ptr == NULL)
+     {
+-      if (is_weak && lock_fp_reads_zero (oid)
++      if (is_weak && lock_fp_reads_zero (oid) && false	/* mutant always_slow */
+ 	  && (entry_ptr = (UNIT_TEST_CHOICE ("lockfp.fp_no_entry", oid, false) ? NULL
+ 			   : lock_get_new_entry (tran_index, t_entry, &lk_Gl.obj_free_entry_list))) != NULL)
+ 	{

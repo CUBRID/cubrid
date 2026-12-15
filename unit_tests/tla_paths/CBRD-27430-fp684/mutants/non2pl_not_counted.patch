@@ -1,0 +1,12 @@
+--- a/src/transaction/lock_manager.c
++++ b/src/transaction/lock_manager.c
+@@ -1394,8 +1394,7 @@
+   if (res->key.type == LOCK_RESOURCE_CLASS || res->key.type == LOCK_RESOURCE_ROOT_CLASS)
+     {
+       /* a grant on the fastpath would neither mark nor remove it: it closes the fastpath of its class */
+-      lock_fp_close_count (&entry_ptr->key_oid).fetch_add (1, std::memory_order_seq_cst);
+-      entry_ptr->holds_close_count = true;
++      /* mutant non2pl_not_counted: a class non2pl entry holds no count */
+     }
+ }
+ 
