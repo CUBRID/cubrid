@@ -26,44 +26,46 @@
 
 #include "config.h"
 
-#include <stdlib.h>
-#include <string.h>
-#include <assert.h>
-#include <math.h>
-
 #include "object_primitive.h"
 
+#include <assert.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <utility>
+
 #include "area_alloc.h"
-#include "db_value_printer.hpp"
+#include "compressor.hpp"
 #include "db_json.hpp"
+#include "db_value_printer.hpp"
+#include "dbtype.h"
 #include "elo.h"
 #include "error_manager.h"
 #include "file_io.h"
-#include "compressor.hpp"
-#include "numeric_opfunc.h"
 #include "mem_block.hpp"
+#include "memory_private_allocator.hpp"
+#include "numeric_opfunc.h"
+#include "object_domain_convert.h"
 #include "object_representation.h"
 #include "set_object.h"
 #include "string_buffer.hpp"
 #include "string_opfunc.h"
 #include "system_parameter.h"
 #include "tz_support.h"
+
 #if defined (SERVER_MODE) || defined (SA_MODE)
 /* domain_compare_by_type_pair: the server compares two JSON scalars by the type pair comparison table */
 #include "domain_rules.h"
-#endif
-
-#include <utility>
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 
 #if !defined (SERVER_MODE)
-#include "work_space.h"
-#include "virtual_object.h"
-#include "transform_cl.h"
 #include "dbi.h"
+#include "transform_cl.h"
+#include "virtual_object.h"
+#include "work_space.h"
 #endif /* !defined (SERVER_MODE) */
 
-#include "dbtype.h"
-#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -878,6 +880,7 @@ static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_json (void *mem1, void *mem2, TP_
 						     int total_order, int *start_colp);
 static DB_VALUE_COMPARE_RESULT mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order,
 					       int *start_colp, int collation);
+static DB_VALUE_COMPARE_RESULT mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2);
 /*
  * Value_area
  *    Area used for allocation of value containers that may be given out
@@ -8518,6 +8521,53 @@ mr_data_writemem_numeric (OR_BUF * buf, void *memptr, TP_DOMAIN * domain)
     }
 }
 
+/*
+ * pr_numeric_mem_to_declared_size - rewrite a NUMERIC of instance memory, which holds its disk form
+ *				      (mr_setmem_numeric ()), in pr_numeric_declared_size () bytes
+ *    return: NO_ERROR or error code
+ *    memptr(in/out): the attribute in instance memory
+ *    domain(in): its domain
+ */
+int
+pr_numeric_mem_to_declared_size (void *memptr, TP_DOMAIN * domain)
+{
+  char **mem = (char **) memptr;
+  int disk_size = pr_numeric_declared_size (domain);
+  DB_VALUE value;
+  OR_BUF buf;
+  char *new_;
+  int error;
+
+  if (*mem == NULL || (OR_GET_BYTE (*mem) & 0x7F) >= disk_size)
+    {
+      return NO_ERROR;
+    }
+
+  error = mr_getmem_numeric (memptr, domain, &value, false);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  new_ = (char *) db_private_alloc (NULL, disk_size);
+  if (new_ == NULL)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+  or_init (&buf, new_, disk_size);
+  error = pr_numeric_writeval_sized (&buf, &value, disk_size);
+  if (error != NO_ERROR)
+    {
+      db_private_free_and_init (NULL, new_);
+      return error;
+    }
+
+  db_private_free_and_init (NULL, *mem);
+  *mem = new_;
+  return NO_ERROR;
+}
+
 static void
 mr_data_readmem_numeric (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
 {
@@ -8713,12 +8763,39 @@ mr_index_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
 static int
 mr_data_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
 {
+  return pr_numeric_writeval_sized (buf, value, 0);
+}
+
+/*
+ * pr_numeric_declared_size - the disk size of a NUMERIC of the domain's precision, the largest its values take
+ *    return: disk size in bytes
+ *    domain(in): NUMERIC domain
+ */
+int
+pr_numeric_declared_size (const TP_DOMAIN * domain)
+{
+  assert (TP_DOMAIN_TYPE (domain) == DB_TYPE_NUMERIC && domain->precision <= DB_MAX_NUMERIC_PRECISION);
+  return numeric_repr_disk_size_by_precision (domain->precision);
+}
+
+/*
+ * pr_numeric_writeval_sized - write a NUMERIC value in disk_size bytes
+ *    return: NO_ERROR or error code
+ *    buf(in/out): translation buffer
+ *    value(in): NUMERIC value
+ *    disk_size(in): 0 for the size its digits take, or pr_numeric_declared_size () of the value's domain
+ *
+ * Readers take the size from the header, so a value written larger reads back the same.
+ */
+int
+pr_numeric_writeval_sized (OR_BUF * buf, DB_VALUE * value, int disk_size)
+{
   int rc = NO_ERROR;
 
   if (value != NULL)
     {
       DB_C_NUMERIC numeric;
-      int precision, scale, digits, disk_size;
+      int precision, scale, digits;
 
       numeric = db_get_numeric (value);
       if (numeric != NULL)
@@ -8726,7 +8803,12 @@ mr_data_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
 	  db_get_numeric_precision_and_scale (value, &precision, &scale, &digits, NULL);
 	  unsigned char header[NUMERIC_HEADER_SIZE];
 
-	  disk_size = numeric_repr_disk_size_by_precision (digits);
+	  if (disk_size == 0)
+	    {
+	      disk_size = numeric_repr_disk_size_by_precision (digits);
+	    }
+	  assert (disk_size % 4 == 0 && disk_size >= numeric_repr_disk_size_by_precision (digits)
+		  && disk_size - NUMERIC_HEADER_SIZE <= DB_NUMERIC_BUF_SIZE);
 	  assert ((disk_size & NUMERIC_VALUE_SIGN_BIT_MASK) == 0);
 
 	  /* the header stores the digits of the value, not its type */
@@ -8880,7 +8962,31 @@ mr_data_cmpdisk_numeric (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coer
 
   assert (domain != NULL);
 
-  /* the disk header holds the digits and scale of each key, so compare them as float values */
+  /* CBRD-28356: the disk header holds the sign, the digits and the scale of each value, and the digits are one
+   * big-endian magnitude, so compare on the stored bytes as numeric_db_value_compare () compares the values: the sign
+   * first, then the magnitudes of two values of the same scale. Only values of different scales go through DB_VALUE. */
+  {
+    const unsigned char *h1 = (const unsigned char *) mem1;
+    const unsigned char *h2 = (const unsigned char *) mem2;
+    const bool neg1 = (h1[0] & NUMERIC_VALUE_SIGN_BIT_MASK) != 0;
+    const bool neg2 = (h2[0] & NUMERIC_VALUE_SIGN_BIT_MASK) != 0;
+    unsigned char m1[DB_NUMERIC_BUF_SIZE], m2[DB_NUMERIC_BUF_SIZE];
+    int cmp;
+
+    if (neg1 != neg2)
+      {
+	return neg1 ? DB_LT : DB_GT;
+      }
+    if ((h1[1] & NUMERIC_HEADER_SCALE_SIGN_BIT_MASK) == (h2[1] & NUMERIC_HEADER_SCALE_SIGN_BIT_MASK) && h1[2] == h2[2]
+	&& numeric_repr_read_disk (m1, h1 + NUMERIC_HEADER_SIZE, h1[0] & 0x7F)
+	&& numeric_repr_read_disk (m2, h2 + NUMERIC_HEADER_SIZE, h2[0] & 0x7F))
+      {
+	cmp = memcmp (m1, m2, DB_NUMERIC_BUF_SIZE);
+	return MR_CMP_RETURN_CODE (neg1 ? -cmp : cmp);
+      }
+  }
+
+  /* different scales: compare them as float values */
   or_init (&buf, (char *) mem1, 0);
   rc = mr_data_readval_numeric (&buf, &value1, &tp_Numeric_domain, -1, 0, NULL, 0);
   if (rc != NO_ERROR)
@@ -15401,15 +15507,112 @@ mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
 	}
     }
 
-  /* the scalars' types are the documents' data: the server reads the key pair table, which holds the comparison of
-   * every pair of keys a value can have, resolved before any row */
+  /* of the scalar pairs a coercion converts, only an integer (or a string of one) against a DOUBLE or a string that
+   * converts to one compares through a DOUBLE, which rounds an integer above 2^53.
+   *
+   * mr_cmpval_json_number () compares two numbers by value and leaves the rest (DB_UNK) to the comparison below */
+  cmp_result = (do_coercion) ? mr_cmpval_json_number (&scalar_value1, &scalar_value2) : DB_UNK;
+  if (cmp_result == DB_UNK)
+    {
+      /* the scalars' types are the documents' data: the server reads the key pair table, which holds the comparison of
+       * every pair of keys a value can have, resolved before any row */
 #if defined (SERVER_MODE) || defined (SA_MODE)
-  cmp_result = domain_compare_by_type_pair (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
+      cmp_result = domain_compare_by_type_pair (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
 #else
-  cmp_result = tp_value_compare_with_error (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
+      cmp_result = tp_value_compare_with_error (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
 #endif
+    }
 
   pr_clear_value (&scalar_value1);
   pr_clear_value (&scalar_value2);
   return cmp_result;
+}
+
+/*
+ * mr_cmpval_json_number - compare two JSON scalars that are numbers by their values
+ *   return: the comparison; DB_UNK to leave any other pair to the scalars' own comparison, which is exact for two
+ *	     DOUBLEs and compares two strings as strings
+ *   value1(in): the first value mr_cmpval_json () compares: a scalar's SQL value, or an array's or object's body text
+ *   value2(in): the second value, of the same kind
+ *
+ * Behavior:
+ *   Two numbers in the form tp_json_scalar_to_number () reads compare by value: two BIGINTs as BIGINTs, and a BIGINT
+ *   against a DOUBLE exactly. Two strings, two DOUBLEs and a pair with a value that is not a number return DB_UNK.
+ *
+ * Reason:
+ *   The comparison through DOUBLE rounds an integer above 2^53 (2^62 + 1 equals 2^62.0), and mht_hash_json () hashes
+ *   an integer by its value, so two values equal through DOUBLE would not hash alike.
+ */
+static DB_VALUE_COMPARE_RESULT
+mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2)
+{
+  DB_VALUE number1, number2;
+  bool is_bigint1, is_bigint2;
+  DB_BIGINT bigint;
+  double number, integral, fraction;
+  int sign;
+
+  /* two strings compare as strings: '1' and '1.0' differ */
+  if (TP_IS_CHAR_TYPE (DB_VALUE_TYPE (value1)) && TP_IS_CHAR_TYPE (DB_VALUE_TYPE (value2)))
+    {
+      return DB_UNK;
+    }
+
+  if (!tp_json_scalar_to_number (value1, &number1) || !tp_json_scalar_to_number (value2, &number2))
+    {
+      return DB_UNK;
+    }
+
+  is_bigint1 = (DB_VALUE_TYPE (&number1) == DB_TYPE_BIGINT);
+  is_bigint2 = (DB_VALUE_TYPE (&number2) == DB_TYPE_BIGINT);
+  if (is_bigint1 && is_bigint2)
+    {
+      bigint = db_get_bigint (&number1);
+      return (bigint < db_get_bigint (&number2)) ? DB_LT : (bigint > db_get_bigint (&number2)) ? DB_GT : DB_EQ;
+    }
+  if (!is_bigint1 && !is_bigint2)
+    {
+      return DB_UNK;
+    }
+
+  /* a BIGINT against a DOUBLE that equals no BIGINT: it has a fraction, lies past the BIGINT range, or is NaN */
+  bigint = db_get_bigint ((is_bigint1) ? &number1 : &number2);
+  number = db_get_double ((is_bigint1) ? &number2 : &number1);
+
+  /* NaN ('nan' read as a number) has no BIGINT. The comparison through DOUBLE orders it after every number, and
+   * mht_hash_json () hashes it as a DOUBLE */
+  if (isnan (number))
+    {
+      return DB_UNK;
+    }
+
+  /* the integral part of -2^63 <= number < 2^63 converts to a BIGINT exactly; any other number is past every BIGINT */
+  if (number >= OR_BIGINT_BOUND_D)
+    {
+      sign = -1;
+    }
+  else if (number < -OR_BIGINT_BOUND_D)
+    {
+      sign = 1;
+    }
+  else
+    {
+      fraction = modf (number, &integral);
+      if (bigint != (DB_BIGINT) integral)
+	{
+	  sign = (bigint < (DB_BIGINT) integral) ? -1 : 1;
+	}
+      else
+	{
+	  /* the fraction decides */
+	  sign = (fraction > 0) ? -1 : (fraction < 0) ? 1 : 0;
+	}
+    }
+
+  /* sign is the BIGINT against the DOUBLE: flip it when the BIGINT is value2 */
+  if (!is_bigint1)
+    {
+      sign = -sign;
+    }
+  return (sign < 0) ? DB_LT : (sign > 0) ? DB_GT : DB_EQ;
 }

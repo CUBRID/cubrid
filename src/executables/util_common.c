@@ -23,6 +23,7 @@
 #ident "$Id$"
 
 #include <ctype.h>
+#include <errno.h>
 #include <assert.h>
 #if !defined(WINDOWS)
 #include <fcntl.h>
@@ -1093,6 +1094,34 @@ util_size_to_byte (double *pre, const char *post)
 }
 
 /*
+ * util_read_unit_number () - read the number at the start of a size or time value
+ *   return: NO_ERROR, or ER_FAILED when there is no number, or it is nan, inf or too small for a double
+ *   str(in): the value, such as "4K" or "1.5s"
+ *   val(out): the number
+ *   end(out): the first character after the number, where the unit starts
+ *
+ *   strtod () reads a value too small for a double, such as "1e-999", as 0 (or -0) and sets ERANGE; it is refused
+ *   so that it is not taken as an explicit 0. An explicit 0 ("0", "0.0", "0e-999") does not set ERANGE.
+ */
+static int
+util_read_unit_number (const char *str, double *val, char **end)
+{
+  errno = 0;
+  *val = strtod (str, end);
+  if (*end == str || !isfinite (*val))
+    {
+      /* "nan" or "inf" cannot be converted to an integer */
+      return ER_FAILED;
+    }
+  if (errno == ERANGE)
+    {
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * util_byte_to_size_string -
  *
  * return:
@@ -1184,10 +1213,8 @@ util_size_string_to_byte (UINT64 * size_num, const char *size_str)
     }
   *size_num = 0;
 
-  val = strtod (size_str, &end);
-  if (end == size_str || !isfinite (val))
+  if (util_read_unit_number (size_str, &val, &end) != NO_ERROR)
     {
-      /* "nan" or "inf" cannot be converted to an integer */
       return ER_FAILED;
     }
 
@@ -1213,6 +1240,14 @@ util_size_string_to_byte (UINT64 * size_num, const char *size_str)
   if (!(val < 18446744073709551616.0))
     {
       /* the value with its unit, "inf" included, is out of the range of UINT64 (2^64), so it cannot be converted */
+      return ER_FAILED;
+    }
+
+  /* Only a positive value less than one byte is refused: it would become 0, which means "off" or "default" for some
+   * parameters ("0.5"). A value of one byte or more keeps its integer part, as before, so that existing settings such
+   * as "0.3G" (322122547.2 bytes) keep working; "1.5" still becomes 1. */
+  if (val > 0 && val < 1.0)
+    {
       return ER_FAILED;
     }
 
@@ -1254,6 +1289,17 @@ util_time_to_msec (double *pre, const char *post)
     }
 
   return NO_ERROR;
+}
+
+/*
+ * util_is_time_unit () - whether a string is a time unit that util_time_to_msec () knows
+ */
+static bool
+util_is_time_unit (const char *unit)
+{
+  double unused = 0;
+
+  return util_time_to_msec (&unused, unit) == NO_ERROR;
 }
 
 /*
@@ -1319,22 +1365,9 @@ util_time_string_to_msec (INT64 * msec_num, char *time_str)
     }
   *msec_num = 0;
 
-  val = strtod (time_str, &end);
-  if (end == time_str || !isfinite (val))
+  if (util_read_unit_number (time_str, &val, &end) != NO_ERROR)
     {
-      /* "nan" or "inf" cannot be converted to an integer */
       return ER_FAILED;
-    }
-
-  if (val < 0)
-    {
-      if (val < -9223372036854775808.0)
-	{
-	  /* out of the range of INT64 (-2^63), so it cannot be converted */
-	  return ER_FAILED;
-	}
-      *msec_num = (INT64) val;
-      return NO_ERROR;
     }
 
   if (*end != '\0')
@@ -1346,6 +1379,27 @@ util_time_string_to_msec (INT64 * msec_num, char *time_str)
       time_unit = default_unit;
     }
 
+  if (val < 0)
+    {
+      /* a negative value is a mark such as -1 (infinite) and is kept as it is, without its unit; the unit must
+       * still be a valid one, and the value must be an integer, or "-0.5" becomes 0 (no wait) */
+      if (!util_is_time_unit (time_unit))
+	{
+	  return ER_FAILED;
+	}
+      if (val != floor (val))
+	{
+	  return ER_FAILED;
+	}
+      if (val < -9223372036854775808.0)
+	{
+	  /* out of the range of INT64 (-2^63), so it cannot be converted */
+	  return ER_FAILED;
+	}
+      *msec_num = (INT64) val;
+      return NO_ERROR;
+    }
+
   if (util_time_to_msec (&val, time_unit) != NO_ERROR)
     {
       return ER_FAILED;
@@ -1354,6 +1408,13 @@ util_time_string_to_msec (INT64 * msec_num, char *time_str)
   if (!(val < 9223372036854775808.0))
     {
       /* the value with its unit, "inf" included, is out of the range of INT64 (2^63), so it cannot be converted */
+      return ER_FAILED;
+    }
+
+  /* Only a positive value less than one millisecond is refused, as for a size: it would become 0 ("0.5" for
+   * lock_timeout would be no wait). A value of one millisecond or more keeps its integer part, as before. */
+  if (val > 0 && val < 1.0)
+    {
       return ER_FAILED;
     }
 

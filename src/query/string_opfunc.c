@@ -25906,6 +25906,12 @@ db_get_like_optimization_bounds (const DB_VALUE * const pattern, DB_VALUE * boun
 	       * byte wraps to U+0000 (intl_utf8_to_cp () returns 0xffffffff), and the bound below the pattern made
 	       * LIKE find no row.  No upper bound then, as for a pattern with no fixed prefix */
 	      intl_char_size ((unsigned char *) crt_char_p, 1, codeset, &char_size);
+	      /* the lead byte's length can run past a pattern that ends inside the character: check only the bytes
+	       * the pattern has, which are then too few and invalid (CBRD-28749) */
+	      if (char_size > CAST_BUFLEN (original + original_size - crt_char_p))
+		{
+		  char_size = CAST_BUFLEN (original + original_size - crt_char_p);
+		}
 	      if (codeset == INTL_CODESET_UTF8)
 		{
 		  validity = intl_check_utf8 ((unsigned char *) crt_char_p, char_size, NULL);
