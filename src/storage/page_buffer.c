@@ -16493,10 +16493,13 @@ pgbuf_rv_init_new_page_undo (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
  * return        : error code
  * thread_p (in) : thread entry
  * page (in)     : page to deallocate
- * contents (in) : PGBUF_DEALLOC_CLEAR_CONTENTS when the deallocation is final, PGBUF_DEALLOC_KEEP_CONTENTS when the
- *                 page may come back to life with its contents (see pgbuf_clear_page_contents),
- *                 PGBUF_DEALLOC_SAVE_CONTENTS when the same system operation reuses the page at once: the new contents
- *                 replace the old ones before the deallocation can be undone, so the old ones are logged with it
+ * contents (in) : PGBUF_DEALLOC_CLEAR_CONTENTS when the deallocation is final, PGBUF_DEALLOC_SAVE_CONTENTS when the
+ *                 same system operation may reuse the page: the new contents replace the old ones before the
+ *                 deallocation can be undone, so the old ones are logged with it.
+ *                 PGBUF_DEALLOC_KEEP_CONTENTS, for a page that may come back to life with its contents (see
+ *                 pgbuf_clear_page_contents), is not passed by any caller now. Do not use it again: a page that
+ *                 the same system operation reuses comes back with the new contents. It stays because it is what
+ *                 offset 0 means in the records that older servers logged, and their redo keeps the contents.
  */
 void
 pgbuf_dealloc_page (THREAD_ENTRY * thread_p, PAGE_PTR page_dealloc, int contents)
