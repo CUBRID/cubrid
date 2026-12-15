@@ -391,6 +391,8 @@ namespace cubconn
      * is refused with reason when that is not zero. Takes fd. Called by the thread that calls stop (). */
     void adopt_remote (int fd, reject_reason refuse);
 #if defined (CUBRID_UNIT_TEST_ENABLED)
+    /* driver_session.cpp: connection_is_detachable of the calling session thread */
+    bool bridge_connection_is_detachable (void);
     /* a unit test reads who owns a descriptor (a channel, a session) and the manager's counters */
     bool bridge_adoption_peek (int fd, bool *channel, bool *session, bool *direct, int *registered, int *finishers);
     /* a unit test reads the token of the session whose connection is fd and whether a request of it runs */

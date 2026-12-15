@@ -1208,8 +1208,8 @@ namespace cubconn
 
       /* at max_server_memory_size only the DBA group connects; a resumed session stays kept for its client (#676) */
       int memory_used_mb, memory_limit_mb;
-      if (BOOT_NORMAL_CLIENT_TYPE (params.client_type) && !is_utility && !au_is_dba_group_member (Au_user)
-	  && session_server_memory_refuses (&memory_used_mb, &memory_limit_mb))
+      if (BOOT_NORMAL_CLIENT_TYPE (params.client_type) && !is_utility
+	  && session_memory_server_refuses (&memory_used_mb, &memory_limit_mb))
 	{
 	  char msg_buf[LINE_MAX];
 
@@ -1600,6 +1600,15 @@ retire:
 
       return err;
     }
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+    /* the safe point a session's reclaim waits for, on the calling session thread */
+    bool
+    bridge_connection_is_detachable (void)
+    {
+      return connection_is_detachable ();
+    }
+#endif
   }				/* namespace adoption */
 }				/* namespace cubconn */
 

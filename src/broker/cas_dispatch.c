@@ -776,6 +776,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
   else if (cas_server_memory_refuses_statement (func_code))
     {
       server_fn = fn_server_memory_refused;
+      UNIT_TEST_STEP ("mem.refused");
     }
 #endif
 

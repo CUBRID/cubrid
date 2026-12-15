@@ -95,6 +95,8 @@ extern bool session_drop_client_context_end (THREAD_ENTRY * thread_p, const SESS
 extern int bridge_session_remove_expired_sessions (THREAD_ENTRY * thread_p);
 extern bool bridge_session_peek (struct session_state *state_p, int *ref_count, client_session_context ** csc,
 				 bool * kept);
+extern bool bridge_session_csc_dropping (struct session_state *state_p);
+extern void bridge_session_server_memory_set (INT64 kb);
 #endif
 #endif
 extern int session_get_trace_stats (THREAD_ENTRY * thread_p, DB_VALUE * result);

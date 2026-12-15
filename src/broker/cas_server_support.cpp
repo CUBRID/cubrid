@@ -876,6 +876,7 @@ cas_server_memory_request_begin (int func_code, const T_NET_BUF *net_buf)
 
   session_memory_request_begin (&net_buf->alloc_size, (size_t) cas_session_cfg.appl_server_max_size * ONE_K,
 				releases ? 0 : (size_t) cas_session_cfg.appl_server_hard_limit * ONE_K);
+  UNIT_TEST_STEP ("mem.request");
 }
 
 void
@@ -891,6 +892,7 @@ cas_server_memory_hard_reply (T_NET_BUF *net_buf)
 {
   size_t used = 0, limit = 0;
 
+  UNIT_TEST_STEP ("mem.reply");
   if (!session_memory_hard_take (&used, &limit))
     {
       return false;

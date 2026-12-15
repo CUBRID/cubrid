@@ -1308,6 +1308,20 @@ bridge_session_peek (struct session_state *state_p, int *ref_count, client_sessi
     }
   return locked;
 }
+
+/* the retirement of a session's last connection is dropping its client context (#676) */
+bool
+bridge_session_csc_dropping (struct session_state *state_p)
+{
+  return state_p->csc_dropping;
+}
+
+/* what the "server-memory" daemon read last, set by a test that boots with no max_server_memory_size (no daemon) */
+void
+bridge_session_server_memory_set (INT64 kb)
+{
+  session_Server_memory_kb.store (kb, std::memory_order_relaxed);
+}
 #endif /* SERVER_MODE && CUBRID_UNIT_TEST_ENABLED */
 
 /*
