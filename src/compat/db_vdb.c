@@ -3949,7 +3949,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
       if (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
 	    || err == ER_QPROC_RESULT_CACHE_INVALID)
 	   && (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
-	  || (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED && session->stage[stmt_ndx] == StatementExecutedStage))
+	  || ((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_RESULT_CACHE_INVALID)
+	      && session->stage[stmt_ndx] == StatementExecutedStage))
 	{
 	  /* the result-cache retry forces this one compile only (see below) */
 	  unsigned int save_recompile = statement->flag.recompile;
