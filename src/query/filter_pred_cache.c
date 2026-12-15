@@ -532,7 +532,6 @@ fpcache_remove_by_class (THREAD_ENTRY * thread_p, const OID * class_oid)
   fpcache_hashmap_iterator iter { thread_p, fpcache_Hashmap };
   // *INDENT-ON*
   FPCACHE_ENTRY *fpcache_entry;
-  int success = 0;
   BTID delete_btids[FPCACHE_DELETE_BTIDS_SIZE];
   int n_delete_btids = 0;
   int btid_index = 0;

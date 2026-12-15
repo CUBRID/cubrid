@@ -3311,7 +3311,6 @@ qdata_subtract_utime_to_dbval (DB_VALUE * utime_val_p, DB_VALUE * dbval_p, DB_VA
   DB_DATETIME *datetime;
   DB_DATETIME tmp_datetime;
   DB_DATETIMETZ datetime_tz_1;
-  unsigned int u1;
   short s2;
   int i2;
   DB_BIGINT bi2;
@@ -3322,7 +3321,6 @@ qdata_subtract_utime_to_dbval (DB_VALUE * utime_val_p, DB_VALUE * dbval_p, DB_VA
   switch (type)
     {
     case DB_TYPE_SHORT:
-      u1 = (unsigned int) *utime;
       s2 = db_get_short (dbval_p);
       if (s2 < 0)
 	{
@@ -3333,7 +3331,6 @@ qdata_subtract_utime_to_dbval (DB_VALUE * utime_val_p, DB_VALUE * dbval_p, DB_VA
       return qdata_subtract_utime (*utime, (DB_UTIME) s2, result_p);
 
     case DB_TYPE_INTEGER:
-      u1 = (unsigned int) *utime;
       i2 = db_get_int (dbval_p);
       if (i2 < 0)
 	{
@@ -3344,7 +3341,6 @@ qdata_subtract_utime_to_dbval (DB_VALUE * utime_val_p, DB_VALUE * dbval_p, DB_VA
       return qdata_subtract_utime (*utime, (DB_UTIME) i2, result_p);
 
     case DB_TYPE_BIGINT:
-      u1 = (unsigned int) *utime;
       bi2 = db_get_bigint (dbval_p);
       if (bi2 < 0)
 	{
@@ -3454,7 +3450,6 @@ qdata_subtract_timestamptz_to_dbval (DB_VALUE * ts_tz_val_p, DB_VALUE * dbval_p,
   DB_DATETIMETZ datetime_tz_1;
   DB_DATE date;
   DB_TIME time;
-  unsigned int u1;
   short s2;
   int i2;
   DB_BIGINT bi2;
@@ -3469,7 +3464,6 @@ qdata_subtract_timestamptz_to_dbval (DB_VALUE * ts_tz_val_p, DB_VALUE * dbval_p,
   switch (type)
     {
     case DB_TYPE_SHORT:
-      u1 = (unsigned int) *utime1;
       s2 = db_get_short (dbval_p);
       if (s2 < 0)
 	{
@@ -3481,7 +3475,6 @@ qdata_subtract_timestamptz_to_dbval (DB_VALUE * ts_tz_val_p, DB_VALUE * dbval_p,
       break;
 
     case DB_TYPE_INTEGER:
-      u1 = (unsigned int) *utime1;
       i2 = db_get_int (dbval_p);
       if (i2 < 0)
 	{
@@ -3493,7 +3486,6 @@ qdata_subtract_timestamptz_to_dbval (DB_VALUE * ts_tz_val_p, DB_VALUE * dbval_p,
       break;
 
     case DB_TYPE_BIGINT:
-      u1 = (unsigned int) *utime1;
       bi2 = db_get_bigint (dbval_p);
       if (bi2 < 0)
 	{
@@ -3860,12 +3852,9 @@ qdata_subtract_datetimetz_to_dbval (DB_VALUE * dt_tz_val_p, DB_VALUE * dbval_p, 
     case DB_TYPE_DATE:
       {
 	DB_BIGINT u1, u2;
-	DB_DATETIME *datetime2_p;
 	DB_DATETIME datetime1;
 
 	/* from DT with TZ to local */
-	datetime2_p = db_get_datetime (dbval_p);
-
 	err = tz_utc_datetimetz_to_local (&dt_tz1_p->datetime, &dt_tz1_p->tz_id, &datetime1);
 	if (err != NO_ERROR)
 	  {

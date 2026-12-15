@@ -320,7 +320,10 @@ static char *xts_process_regu_variable_list (char *ptr, const REGU_VARIABLE_LIST
 int
 xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
 {
-  int offset, org_offset;
+  int offset;
+#if !defined (NDEBUG)
+  int org_offset;
+#endif
   int header_size, body_size;
   char *p;
   int i;
@@ -349,7 +352,9 @@ xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
     + header_size		/* [header data] */
     + sizeof (int);		/* [size of body data] */
 
+#if !defined(NDEBUG)
   org_offset = offset;
+#endif
   offset = xasl_stream_make_align (offset);
 
   xts_reserve_location_in_stream (offset);
@@ -1600,8 +1605,6 @@ end:
 static char *
 xts_process_sub_xasl_id (char *ptr, const XASL_ID * sub_xasl_id)
 {
-  int i;
-
   ptr = or_pack_sha1 (ptr, &sub_xasl_id->sha1);
 
   OR_PUT_INT (ptr, sub_xasl_id->cache_flag);
@@ -1617,9 +1620,8 @@ xts_process_sub_xasl_id (char *ptr, const XASL_ID * sub_xasl_id)
 static int
 xts_save_sub_xasl_id (const XASL_ID * sub_xasl_id)
 {
-  int offset, i;
+  int offset;
   int size;
-  char *ptr;
 
   OR_ALIGNED_BUF (sizeof (*sub_xasl_id)) a_buf;
   char *buf = OR_ALIGNED_BUF_START (a_buf);
@@ -9283,7 +9285,9 @@ xts_reserve_location_in_stream (int size)
 {
   int needed;
   int grow;
+#if !defined (NDEBUG)
   int org_size = size;
+#endif
 
   size = xasl_stream_make_align (size);
   needed = size - (xts_Stream_size - xts_Free_offset_in_stream);

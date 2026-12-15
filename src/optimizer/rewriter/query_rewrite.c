@@ -44,7 +44,7 @@ static PT_NODE *
 qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   int level, seqno = 0;
-  PT_NODE *next, **wherep, **havingp, *dummy;
+  PT_NODE **wherep, **havingp, *dummy;
   PT_NODE *spec, *derived_table;
   PT_NODE **startwithp, **connectbyp, **aftercbfilterp;
   PT_NODE **merge_upd_wherep, **merge_ins_wherep, **merge_del_wherep;

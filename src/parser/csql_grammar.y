@@ -1876,7 +1876,6 @@ stmt
 			if (this_parser->original_buffer)
 			  {
 			    int pos = @$.buffer_pos;
-			    int stmt_n = this_parser->statement_number;
 
 			    if (g_original_buffer_len == 0)
 			      {
@@ -4832,7 +4831,6 @@ drop_stmt
 		{{
 			PT_NODE *node = parser_new_node (this_parser, PT_DROP_SYNONYM);
 			PT_MISC_TYPE synonym_access_modifier;
-			const char *synonym_owner_name = NULL;
 
 			if (node)
 			  {
@@ -10577,7 +10575,6 @@ column_unique_constraint_def
 	: opt_constraint_id UNIQUE opt_key opt_constraint_attr_list
 		{{
 			PT_NODE *node = parser_get_attr_def_one ();
-			PT_NODE *constrant_name = $1;
 			PT_NODE *constraint = parser_new_node (this_parser, PT_CONSTRAINT);
 
 			if (constraint)
@@ -10617,7 +10614,6 @@ column_primary_constraint_def
 	: opt_constraint_id PRIMARY KEY opt_constraint_attr_list
 		{{
 			PT_NODE *node = parser_get_attr_def_one ();
-			PT_NODE *constrant_name = $1;
 			PT_NODE *constraint = parser_new_node (this_parser, PT_CONSTRAINT);
 
 			if (constraint)
@@ -10649,7 +10645,6 @@ column_null_constraint_def
 	: opt_constraint_id Null opt_constraint_attr_list
 		{{
 			PT_NODE *node = parser_get_attr_def_one ();
-			PT_NODE *constrant_name = $1;
 			PT_NODE *constraint = parser_new_node (this_parser, PT_CONSTRAINT);
 
 						/* to support null in ODBC-DDL, ignore it */
@@ -10676,7 +10671,6 @@ column_null_constraint_def
 	| opt_constraint_id NOT Null opt_constraint_attr_list
 		{{
 			PT_NODE *node = parser_get_attr_def_one ();
-			PT_NODE *constrant_name = $1;
 			PT_NODE *constraint = parser_new_node (this_parser, PT_CONSTRAINT);
 
 
@@ -10714,7 +10708,6 @@ column_other_constraint_def
 	: opt_constraint_id CHECK '(' search_condition ')' opt_constraint_attr_list
 		{{
 			PT_NODE *node = parser_get_attr_def_one ();
-			PT_NODE *constrant_name = $1;
 			PT_NODE *constraint = parser_new_node (this_parser, PT_CONSTRAINT);
 
 			if (constraint)
@@ -10749,7 +10742,6 @@ column_other_constraint_def
 	  opt_constraint_attr_list		/* 8 */
 		{{
 			PT_NODE *node = parser_get_attr_def_one ();
-			PT_NODE *constrant_name = $1;
 			PT_NODE *constraint = parser_new_node (this_parser, PT_CONSTRAINT);
 
 			if (constraint)
@@ -14764,8 +14756,6 @@ opt_orderby_clause
 		}}
 	  sort_spec_list
 		{{
-			PT_NODE *stmt = parser_top_orderby_node ();
-
 			parser_restore_sysc ();
 			parser_restore_prc ();
 			parser_restore_cbrc ();
@@ -24432,7 +24422,7 @@ parser_main (PARSER_CONTEXT * parser)
 {
   long desc_index = 0;
   long i, top;
-  int rv, yybuffer_pos_save, yyline_start_pos_save, yylineno_prev_save, yylineno_save; 
+  int yybuffer_pos_save, yyline_start_pos_save, yylineno_prev_save, yylineno_save;
   int yytoken_start_line_save, yytoken_start_column_save;
   YYLTYPE yylloc_save;
 
@@ -24472,7 +24462,7 @@ parser_main (PARSER_CONTEXT * parser)
 #if YYDEBUG
   parser_init_yydebug ();
 #endif
-  rv = yyparse ();
+  (void) yyparse ();
 
   // parser_main can be reentered while executing statements loaded by loaddb -s.
   // During the loaddb -s, the yybuffer_pos must not be currupted.
@@ -24559,8 +24549,6 @@ extern int parser_yyinput_single_mode;
 int
 parse_one_statement (int state)
 {
-  int rv;
-
   if (state == 0)
     {
       // a new session starts. reset line and column number.
@@ -24587,7 +24575,7 @@ parse_one_statement (int state)
   g_original_buffer_len = 0;
 
   pt_initialize_hint(this_parser, parser_hint_table);
-  rv = yyparse ();
+  (void) yyparse ();
   pt_cleanup_hint (this_parser, parser_hint_table);
 
   if (parser_statement_OK)

@@ -68,7 +68,7 @@ SQ_KEY *
 sq_make_key (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 {
   SQ_KEY *keyp;
-  int i, cnt = 0;
+  int i;
 
   keyp = (SQ_KEY *) db_private_alloc (thread_p, sizeof (SQ_KEY));
   if (keyp == NULL)
@@ -269,6 +269,7 @@ sq_cmp_func (const void *key1, const void *key2)
   sz1 = k1->n_elements;
   sz2 = k2->n_elements;
   assert (sz1 == sz2);
+  (void) sz2;
 
   /* CBRD-28060: values a comparison finds equal can give different results ('A' and 'a', 1.0 and 1.00), so a cached
    * result serves only identical values (domain_key_values_identical ()) */
