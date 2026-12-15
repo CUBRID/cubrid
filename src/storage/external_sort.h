@@ -195,6 +195,8 @@ struct SORTKEY_INFO
    * decided for; while nkeys differs, the sort does not use it. */
   int nk_nkeys;
   int nk_key_cnt;
+
+  int pos_rec_cnt;		/* the P_sort_keys built that point back to their tuple (not SORT_REC_HAS_TUPLE) */
 };
 
 struct SORT_INFO
@@ -234,5 +236,21 @@ extern int sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_c
 			  void *get_arg, SORT_PUT_FUNC * put_fn, void *put_arg, SORT_CMP_FUNC * cmp_fn, void *cmp_arg,
 			  SORT_DUP_OPTION option, int limit, bool includes_tde_class,
 			  SORT_PARALLEL_TYPE sort_parallel_type, void *px_extra_arg = NULL);
+
+typedef struct sort_stream SORT_STREAM;
+
+extern int sort_listfile_parallel_degree (const SORT_INFO * sort_info, SORT_PARALLEL_TYPE px_type);
+extern int sort_stream_open (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GET_FUNC * get_fn,
+			     void *get_arg, SORT_CMP_FUNC * cmp_fn, void *cmp_arg, SORT_DUP_OPTION option, int limit,
+			     bool includes_tde_class, SORT_STREAM ** stream_p);
+extern int sort_stream_begin (THREAD_ENTRY * thread_p, SORT_CMP_FUNC * cmp_fn, void *cmp_arg, SORT_DUP_OPTION option,
+			      int limit, bool includes_tde_class, SORT_STREAM ** stream_p);
+extern int sort_stream_add (THREAD_ENTRY * thread_p, SORT_STREAM * stream, SORT_GET_FUNC * build_fn, void *build_arg);
+extern int sort_stream_end_input (THREAD_ENTRY * thread_p, SORT_STREAM * stream);
+extern bool sort_stream_is_iterable (const SORT_STREAM * stream);
+extern int sort_stream_start_output (THREAD_ENTRY * thread_p, SORT_STREAM * stream);
+extern SORT_STATUS sort_stream_next (THREAD_ENTRY * thread_p, SORT_STREAM * stream, RECDES * rec);
+extern int sort_stream_drain (THREAD_ENTRY * thread_p, SORT_STREAM * stream, SORT_PUT_FUNC * put_fn, void *put_arg);
+extern void sort_stream_close (THREAD_ENTRY * thread_p, SORT_STREAM * stream);
 
 #endif /* _EXTERNAL_SORT_H_ */

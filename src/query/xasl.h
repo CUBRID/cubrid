@@ -1523,6 +1523,8 @@ struct xasl_node
   FUNC_STATS func_stats;
 
   TOPN_TUPLES *topn_items;	/* top-n tuples for orderby limit */
+  struct qfile_sort_stream *orderby_stream;	/* the sorted result, read as it is sorted instead of from list_id */
+  XASL_NODE *orderby_stream_reader;	/* the parent whose main scan reads the result once, or NULL */
 
   XASL_STATUS status;		/* current status */
 
@@ -1534,6 +1536,7 @@ struct xasl_node
 				 * run time) */
   int next_scan_block_on;	/* next scan block is initiated ? */
   int max_iterations;		/* Number of maximum iterations (used during run-time for recursive CTE) */
+  bool cte_recursive_part;	/* the recursive part of a CTE, run again for every iteration (run time) */
   // *INDENT-OFF*
   parallel_query_execute::query_executor *px_executor;
   int executed_parallelism;	/* parallelism of the query */

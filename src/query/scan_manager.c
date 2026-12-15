@@ -223,6 +223,7 @@ STATIC_INLINE SCAN_CODE scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SC
 						     FILTER_INFO * data_filter, TRAN_ISOLATION isolation,
 						     RECDES * copy_recdes) __attribute__ ((ALWAYS_INLINE));
 static SCAN_CODE scan_next_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
+static SCAN_CODE scan_next_sort_stream_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_next_showstmt_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_next_set_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_next_json_table_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
@@ -4011,6 +4012,31 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 }
 
 /*
+ * scan_open_sort_stream_scan () - open a scan of the sorted tuples of a subquery that its sort gives one at a time
+ *   return: none
+ *   stream(in): the subquery's stream; read once
+ *
+ * Note: the other arguments are those of scan_open_list_scan ().
+ */
+void
+scan_open_sort_stream_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, int grouped, QPROC_SINGLE_FETCH single_fetch,
+			    DB_VALUE * join_dbval, val_list_node * val_list, VAL_DESCR * vd, QFILE_SORT_STREAM * stream,
+			    regu_variable_list_node * regu_list_pred, PRED_EXPR * pr,
+			    regu_variable_list_node * regu_list_rest)
+{
+  SORT_STREAM_SCAN_ID *sssidp = &scan_id->s.sssid;
+  DB_TYPE single_node_type = DB_TYPE_NULL;
+
+  scan_id->type = S_SORT_STREAM_SCAN;
+  scan_init_scan_id (scan_id, false, S_SELECT, true, grouped, single_fetch, join_dbval, val_list, vd);
+
+  sssidp->stream = stream;
+  scan_init_scan_pred (&sssidp->scan_pred, regu_list_pred, pr,
+		       ((pr) ? eval_fnc (thread_p, pr, &single_node_type) : NULL));
+  sssidp->rest_regu_list = regu_list_rest;
+}
+
+/*
  * scan_open_showstmt_scan () -
  *   return: NO_ERROR
  *   scan_id(out): Scan identifier
@@ -4600,6 +4626,13 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       qfile_start_scan_fix (thread_p, &llsidp->lsid);
       break;
 
+    case S_SORT_STREAM_SCAN:
+      if (qfile_sort_stream_start (scan_id->s.sssid.stream) != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
+      break;
+
     case S_SHOWSTMT_SCAN:
       if (showstmt_start_scan (thread_p, scan_id) != NO_ERROR)
 	{
@@ -4831,6 +4864,13 @@ scan_reset_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
       s_id->s.llsid.lsid.position = S_BEFORE;
       break;
 
+    case S_SORT_STREAM_SCAN:
+      /* the stream is read once */
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      status = S_ERROR;
+      break;
+
     case S_SHOWSTMT_SCAN:
       s_id->s.stsid.cursor = 0;
       s_id->position = S_BEFORE;
@@ -4988,6 +5028,7 @@ scan_next_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
 
     case S_CLASS_ATTR_SCAN:
     case S_LIST_SCAN:
+    case S_SORT_STREAM_SCAN:
     case S_SHOWSTMT_SCAN:
     case S_SET_SCAN:
     case S_METHOD_SCAN:
@@ -5163,6 +5204,11 @@ scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       llsidp = &scan_id->s.llsid;
       qfile_end_scan_fix (thread_p, &llsidp->lsid);
       qfile_close_scan (thread_p, &llsidp->lsid);
+      break;
+
+    case S_SORT_STREAM_SCAN:
+      /* read once: a scan that stops early has read all it will */
+      qfile_sort_stream_end (thread_p, scan_id->s.sssid.stream);
       break;
 
     case S_SHOWSTMT_SCAN:
@@ -5436,6 +5482,10 @@ scan_close_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
     case S_DBLINK_SCAN:
       dblink_close_scan (&scan_id->s.dblid.scan_info, false);
+      break;
+
+    case S_SORT_STREAM_SCAN:
+      scan_id->s.sssid.stream = NULL;
       break;
 
     case S_JSON_TABLE_SCAN:
@@ -5727,6 +5777,10 @@ scan_next_scan_local (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	}
       break;
 
+    case S_SORT_STREAM_SCAN:
+      status = scan_next_sort_stream_scan (thread_p, scan_id);
+      break;
+
     case S_SHOWSTMT_SCAN:
       status = scan_next_showstmt_scan (thread_p, scan_id);
       break;
@@ -5785,6 +5839,7 @@ scan_next_scan_local (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	    case S_HEAP_SCAN:
 	    case S_HEAP_SCAN_RECORD_INFO:
 	    case S_LIST_SCAN:
+	    case S_SORT_STREAM_SCAN:
 #if SERVER_MODE && !WINDOWS
 	    case S_PARALLEL_HEAP_SCAN:
 	    case S_PARALLEL_LIST_SCAN:
@@ -9303,6 +9358,78 @@ scan_next_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 }
 
 /*
+ * scan_next_sort_stream_scan () - the next qualified tuple of a sort stream scan
+ *   return: SCAN_CODE (S_SUCCESS, S_END, S_ERROR)
+ *
+ * Note: the values point into the tuple, valid until the next call.
+ */
+static SCAN_CODE
+scan_next_sort_stream_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
+{
+  SORT_STREAM_SCAN_ID *sssidp = &scan_id->s.sssid;
+  QFILE_TUPLE_RECORD tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
+  SCAN_CODE qp_scan;
+  DB_LOGICAL ev_res;
+
+  while ((qp_scan = qfile_sort_stream_next (thread_p, sssidp->stream, &tplrec)) == S_SUCCESS)
+    {
+      if (scan_id->val_list
+	  && fetch_val_list (thread_p, sssidp->scan_pred.regu_list, scan_id->vd, NULL, NULL, &tplrec, PEEK) != NO_ERROR)
+	{
+	  return S_ERROR;
+	}
+
+      scan_id->scan_stats.read_rows++;
+
+      ev_res = V_TRUE;
+      if (sssidp->scan_pred.pr_eval_fnc && sssidp->scan_pred.pred_expr)
+	{
+	  ev_res = (*sssidp->scan_pred.pr_eval_fnc) (thread_p, sssidp->scan_pred.pred_expr, scan_id->vd, NULL);
+	  if (ev_res == V_ERROR)
+	    {
+	      return S_ERROR;
+	    }
+	}
+
+      if (scan_id->qualification == QPROC_NOT_QUALIFIED)
+	{
+	  if (ev_res != V_FALSE)
+	    {
+	      continue;
+	    }
+	}
+      else if (scan_id->qualification == QPROC_QUALIFIED_OR_NOT)
+	{
+	  if (ev_res == V_TRUE)
+	    {
+	      scan_id->qualification = QPROC_QUALIFIED;
+	    }
+	  else if (ev_res == V_FALSE)
+	    {
+	      scan_id->qualification = QPROC_NOT_QUALIFIED;
+	    }
+	}
+      else if (ev_res != V_TRUE)
+	{
+	  /* QPROC_QUALIFIED */
+	  continue;
+	}
+
+      scan_id->scan_stats.qualified_rows++;
+
+      if (scan_id->val_list
+	  && fetch_val_list (thread_p, sssidp->rest_regu_list, scan_id->vd, NULL, NULL, &tplrec, PEEK) != NO_ERROR)
+	{
+	  return S_ERROR;
+	}
+
+      return S_SUCCESS;
+    }
+
+  return qp_scan;
+}
+
+/*
  * scan_next_value_scan () - The scan is moved to the next value scan item.
  *   return: SCAN_CODE (S_SUCCESS, S_END, S_ERROR)
  *   scan_id(in/out): Scan identifier
@@ -11600,6 +11727,7 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
     {
     case S_HEAP_SCAN:
     case S_LIST_SCAN:
+    case S_SORT_STREAM_SCAN:
     case S_PARALLEL_HEAP_SCAN:
     case S_PARALLEL_LIST_SCAN:
       trace_json_object_set_new (scan, "readrows", trace_json_integer (scan_id->scan_stats.read_rows));
@@ -11789,6 +11917,7 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
       break;
 
     case S_PARALLEL_LIST_SCAN:
+    case S_SORT_STREAM_SCAN:
       fprintf (fp, "(temp");
       break;
 
@@ -11855,6 +11984,7 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
     case S_PARALLEL_HEAP_SCAN:
     case S_PARALLEL_LIST_SCAN:
     case S_LIST_SCAN:
+    case S_SORT_STREAM_SCAN:
       fprintf (fp, ", readrows: %llu, rows: %llu", (unsigned long long int) scan_id->scan_stats.read_rows,
 	       (unsigned long long int) scan_id->scan_stats.qualified_rows);
       if (scan_id->scan_stats.agl)

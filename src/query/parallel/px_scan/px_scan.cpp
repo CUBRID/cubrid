@@ -879,6 +879,29 @@ extern "C"
       }
   }
 
+  /*
+   * scan_list_may_open_parallel () - whether scan_open_parallel_list_scan () could make the scan of a list file of
+   *   num_pages pages parallel; the workers are not reserved
+   */
+  bool
+  scan_list_may_open_parallel (XASL_NODE *xasl, ACCESS_SPEC_TYPE *spec, UINT64 num_pages)
+  {
+    if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
+	|| (XASL_IS_FLAGED (xasl, XASL_TO_BE_CACHED) && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST))
+	|| (!ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_MERGEABLE_LIST)
+	    && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BUILDVALUE_OPT)))
+      {
+	return false;
+      }
+    if (hjoin_chain_has_hash_probe (xasl))
+      {
+	/* the probes can make the scan parallel on fewer pages, by the fanout of builds not done yet */
+	return true;
+      }
+    return parallel_query::compute_parallel_degree (parallel_query::parallel_type::SCAN, num_pages,
+	   spec->num_parallel_threads) >= 2;
+  }
+
   int
   scan_open_parallel_list_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id,
 				VAL_DESCR *vd, ACCESS_SPEC_TYPE *spec, QFILE_LIST_ID *list_id,

@@ -2380,6 +2380,8 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   ptr = or_unpack_int (ptr, (int *) &xasl->ordbynum_flag);
 
   xasl->topn_items = NULL;
+  xasl->orderby_stream = NULL;
+  xasl->orderby_stream_reader = NULL;
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
@@ -2977,6 +2979,7 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   memset (&xasl->func_stats, 0, sizeof (xasl->func_stats));
   xasl->analytic_stats = NULL;
   xasl->max_iterations = -1;
+  xasl->cte_recursive_part = false;
   xasl->px_executor = NULL;
   xasl->memoize_storage = NULL;
   xasl->nl_batch = NULL;

@@ -42,6 +42,7 @@
 #include "thread_compat.hpp"
 
 #include "xasl_cache.h"
+#include "xasl_predicate.hpp"
 
 #include <stdio.h>
 
@@ -50,6 +51,7 @@ struct or_buf;
 typedef struct or_buf OR_BUF;
 struct valptr_list_node;
 struct xasl_node_header;
+struct xasl_state;
 
 extern int qfile_Is_list_cache_disabled;
 
@@ -215,6 +217,47 @@ extern QFILE_LIST_ID *qfile_sort_list_with_func (THREAD_ENTRY * thread_p, QFILE_
 						 ORDERBY_STATS * orderby_stats);
 extern QFILE_LIST_ID *qfile_sort_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, SORT_LIST * sort_list,
 				       QUERY_OPTIONS option, bool do_close);
+
+/* the orderby_num () state of an ORDER BY sort, that qexec_eval_ordbynum_pred () updates */
+typedef struct ordbynum_info ORDBYNUM_INFO;
+struct ordbynum_info
+{
+  struct xasl_state *xasl_state;
+  PRED_EXPR *ordbynum_pred;
+  DB_VALUE *ordbynum_val;
+  int ordbynum_flag;
+  int ordbynum_pos_cnt;
+  int *ordbynum_pos;
+  int reserved[2];
+};
+
+typedef enum
+{
+  QFILE_ORDBY_EMIT,
+  QFILE_ORDBY_SKIP,
+  QFILE_ORDBY_STOP,
+  QFILE_ORDBY_ERROR
+} QFILE_ORDBY_STATUS;
+typedef QFILE_ORDBY_STATUS (QFILE_ORDBY_EVAL_FUNC) (THREAD_ENTRY * thread_p, ORDBYNUM_INFO * ordby_info);
+
+/* the sorted tuples of a list file, read one at a time instead of written to the sorted list file */
+typedef struct qfile_sort_stream QFILE_SORT_STREAM;
+
+extern QFILE_LIST_ID *qfile_sort_list_stream (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, SORT_LIST * sort_list,
+					      int ls_flag, SORT_PUT_FUNC * put_fn, ORDBYNUM_INFO * ordby_info,
+					      QFILE_ORDBY_EVAL_FUNC * ordby_eval, int limit, int parallelism,
+					      ORDERBY_STATS * orderby_stats, bool may_stream,
+					      QFILE_SORT_STREAM ** stream_p);
+extern QFILE_SORT_STREAM *qfile_sort_push_open (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, SORT_LIST * sort_list,
+						int limit, ORDERBY_STATS * orderby_stats);
+extern bool qfile_sort_push_is_open (const QFILE_SORT_STREAM * stream);
+extern int qfile_sort_push_tuple (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream, QFILE_TUPLE tuple);
+extern int qfile_sort_push_descr (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream);
+extern SCAN_CODE qfile_sort_stream_next (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream,
+					 QFILE_TUPLE_RECORD * tplrec);
+extern int qfile_sort_stream_start (QFILE_SORT_STREAM * stream);
+extern void qfile_sort_stream_end (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream);
+extern void qfile_sort_stream_free (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream);
 
 /* Query result(list file) cache routines */
 extern int qfile_initialize_list_cache (THREAD_ENTRY * thread_p);

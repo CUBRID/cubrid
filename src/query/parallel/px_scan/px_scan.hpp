@@ -150,6 +150,7 @@ extern "C"
   extern int scan_open_parallel_list_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id,
       VAL_DESCR *vd, ACCESS_SPEC_TYPE *spec, QFILE_LIST_ID *list_id,
       XASL_NODE *xasl, QUERY_ID query_id);
+  extern bool scan_list_may_open_parallel (XASL_NODE *xasl, ACCESS_SPEC_TYPE *spec, UINT64 num_pages);
   extern int scan_start_parallel_list_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id);
 
   extern SCAN_CODE scan_next_parallel_index_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id);
