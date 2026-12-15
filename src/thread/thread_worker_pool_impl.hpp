@@ -1579,6 +1579,7 @@ namespace cubthread
       {
 	std::size_t previous = m_active_thread_count.fetch_sub (1, std::memory_order_acq_rel);
 	assert (previous > 0);
+	(void) previous;
 	// er_set ( ... )
 	er_log_debug (ARG_FILE_LINE, "failed to start the thread: %s\n", e.what ());
 	return false;
@@ -1920,6 +1921,7 @@ namespace cubthread
     std::uint32_t previous = m_running_context_state.fetch_and (RUNNING_CONTEXT_READER_MASK,
 			     std::memory_order_acq_rel);
     assert ((previous & RUNNING_CONTEXT_FLAG) != 0);
+    (void) previous;
 
     while (m_running_context_state.load (std::memory_order_acquire) != 0)
       {
@@ -1950,6 +1952,7 @@ namespace cubthread
   {
     std::uint32_t previous = m_running_context_state.fetch_sub (1, std::memory_order_release);
     assert ((previous & RUNNING_CONTEXT_READER_MASK) > 0);
+    (void) previous;
   }
 
   template <stats_t Stats>

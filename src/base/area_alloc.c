@@ -67,9 +67,15 @@ static AREA *area_List = NULL;
 #if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
 pthread_mutex_t area_List_lock = PTHREAD_MUTEX_INITIALIZER;
 #else
+static inline int
+area_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	area_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
 #endif
 
@@ -119,9 +125,8 @@ void
 area_final (void)
 {
   AREA *area, *next;
-  int rv;
 
-  rv = pthread_mutex_lock (&area_List_lock);
+  pthread_mutex_lock (&area_List_lock);
   for (area = area_List, next = NULL; area != NULL; area = next)
     {
       next = area->next;
@@ -153,7 +158,6 @@ area_create (const char *name, size_t element_size, size_t alloc_count)
 {
   AREA *area;
   size_t adjust;
-  int rv;
 
   area = (AREA *) malloc (sizeof (AREA));
   if (area == NULL)
@@ -218,7 +222,7 @@ area_create (const char *name, size_t element_size, size_t alloc_count)
 
   pthread_mutex_init (&area->area_mutex, NULL);
 
-  rv = pthread_mutex_lock (&area_List_lock);
+  pthread_mutex_lock (&area_List_lock);
   area->next = area_List;
   area_List = area;
   pthread_mutex_unlock (&area_List_lock);
@@ -251,11 +255,10 @@ void
 area_destroy (AREA * area)
 {
   AREA *a, *prev;
-  int rv;
 
   assert (area != NULL);
 
-  rv = pthread_mutex_lock (&area_List_lock);
+  pthread_mutex_lock (&area_List_lock);
 
   for (prev = NULL, a = area_List; a != NULL && a != area; a = a->next)
     {
@@ -365,7 +368,6 @@ area_alloc (AREA * area)
   AREA_BLOCK *block, *hint_block;
   int used_count, i, entry_idx;
   char *entry_ptr;
-  int rv;
 
 #if !defined (NDEBUG)
   int *prefix;
@@ -409,7 +411,7 @@ area_alloc (AREA * area)
   /* Step 3: if not found, add a new block. Then find free entry in this new block.
    * Only one thread is allowed to add a new block at a moment.
    */
-  rv = pthread_mutex_lock (&area->area_mutex);
+  pthread_mutex_lock (&area->area_mutex);
 
   if (area->hint_block != hint_block)
     {
@@ -854,14 +856,13 @@ void
 area_dump (FILE * fp)
 {
   AREA *area;
-  int rv;
 
   if (fp == NULL)
     {
       fp = stdout;
     }
 
-  rv = pthread_mutex_lock (&area_List_lock);
+  pthread_mutex_lock (&area_List_lock);
 
   for (area = area_List; area != NULL; area = area->next)
     {

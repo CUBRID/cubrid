@@ -232,7 +232,6 @@ load_ducet (const char *file_path, const int sett_contr_policy)
   char str_ref[256];
   char str_orig[256];
   char *weights[64];
-  int lines = 1;
   int i;
   int err_status = NO_ERROR;
   char err_msg[ERR_MSG_SIZE];
@@ -305,8 +304,6 @@ load_ducet (const char *file_path, const int sett_contr_policy)
       int cp_list_count = 0;
       bool is_allowed = true;
       int val;
-
-      lines++;
 
       strcpy (str_ref, str);
       strcpy (str_orig, str);
@@ -432,10 +429,9 @@ load_ducet (const char *file_path, const int sett_contr_policy)
 	  while (*s)
 	    {
 	      char *endptr;
-	      int result = 0;
 	      int val;
 
-	      result = str_to_int32 (&val, &endptr, s + 1, 16);
+	      (void) str_to_int32 (&val, &endptr, s + 1, 16);
 	      SET_UCA_WEIGHT (ce_list, w, partnum, (int) val);
 
 	      assert (partnum < 4);

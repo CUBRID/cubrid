@@ -484,6 +484,8 @@ namespace cubpacking
 
     size_t value_size = or_packed_value_size (&value, 1, 1, 0);
     assert (old_ptr + value_size == m_ptr);
+    (void) old_ptr;
+    (void) value_size;
 
     if (check_range (m_ptr, m_end_ptr, 0) != NO_ERROR)
       {

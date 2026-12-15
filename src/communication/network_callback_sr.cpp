@@ -96,6 +96,7 @@ xs_callback_note_one_way (cubthread::entry *thread_p)
 
   unanswered = __atomic_add_fetch (&thread_p->conn_entry->unanswered_callbacks, 1, __ATOMIC_RELAXED);
   assert (unanswered <= XS_CALLBACK_MAX_UNANSWERED);
+  (void) unanswered;
 }
 
 int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &func)

@@ -102,11 +102,15 @@ extern bool tran_is_in_no_reply_callback (void);
 #endif
 
 #if !defined (SERVER_MODE)
+inline int
+css_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(b) 0
+#define pthread_mutex_lock(b) css_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* !SERVER_MODE */
 
 #define INITIAL_IP_NUM 16

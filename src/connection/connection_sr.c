@@ -366,6 +366,7 @@ css_shutdown_conn (CSS_CONN_ENTRY * conn)
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   if (!IS_INVALID_SOCKET (conn->fd))
     {
@@ -416,6 +417,7 @@ css_shutdown_conn (CSS_CONN_ENTRY * conn)
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 }
 
 /*
@@ -1394,6 +1396,7 @@ css_get_request_id (CSS_CONN_ENTRY * conn)
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   old_rid = conn->request_id++;
   if (conn->request_id == 0)
@@ -1409,6 +1412,7 @@ css_get_request_id (CSS_CONN_ENTRY * conn)
 
 	  r = rmutex_unlock (NULL, &conn->rmutex);
 	  assert (r == NO_ERROR);
+	  (void) r;
 
 	  return (request_id);
 	}
@@ -1424,6 +1428,7 @@ css_get_request_id (CSS_CONN_ENTRY * conn)
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   /* Should never reach this point */
   er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ERR_CSS_REQUEST_ID_FAILURE, 0);
@@ -2025,11 +2030,13 @@ css_queue_packet (CSS_CONN_ENTRY * conn, int type, unsigned short request_id, co
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   if (conn->stop_talk)
     {
       r = rmutex_unlock (NULL, &conn->rmutex);
       assert (r == NO_ERROR);
+      (void) r;
       return CONNECTION_CLOSED;
     }
 
@@ -2062,6 +2069,7 @@ css_queue_packet (CSS_CONN_ENTRY * conn, int type, unsigned short request_id, co
 	{
 	  r = rmutex_unlock (NULL, &conn->rmutex);
 	  assert (r == NO_ERROR);
+	  (void) r;
 	  return rc;
 	}
       break;
@@ -2097,6 +2105,7 @@ css_queue_packet (CSS_CONN_ENTRY * conn, int type, unsigned short request_id, co
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   return NO_ERRORS;
 }
@@ -2416,6 +2425,7 @@ css_return_queued_request (CSS_CONN_ENTRY * conn, unsigned short *rid, int *requ
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   if (conn->status == CONN_OPEN)
     {
@@ -2449,6 +2459,7 @@ css_return_queued_request (CSS_CONN_ENTRY * conn, unsigned short *rid, int *requ
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
   return rc;
 }
 
@@ -2470,6 +2481,7 @@ clear_wait_queue_entry_and_free_buffer (THREAD_ENTRY * thrdp, CSS_CONN_ENTRY * c
 
   r = rmutex_lock (thrdp, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   /* check the deadlock related problem */
   data_wait = css_find_and_remove_wait_queue_entry (&conn->data_wait_queue, rid);
@@ -2493,6 +2505,7 @@ clear_wait_queue_entry_and_free_buffer (THREAD_ENTRY * thrdp, CSS_CONN_ENTRY * c
 
   r = rmutex_unlock (thrdp, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 }
 
 /*
@@ -2517,6 +2530,7 @@ css_return_queued_data_timeout (CSS_CONN_ENTRY * conn, unsigned short rid,
   /* enter the critical section of this connection */
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   *buffer = NULL;
   *bufsize = -1;
@@ -2565,6 +2579,7 @@ css_return_queued_data_timeout (CSS_CONN_ENTRY * conn, unsigned short rid,
 
 	  r = rmutex_unlock (NULL, &conn->rmutex);
 	  assert (r == NO_ERROR);
+	  (void) r;
 
 	  return NO_ERRORS;
 	}
@@ -2586,6 +2601,7 @@ css_return_queued_data_timeout (CSS_CONN_ENTRY * conn, unsigned short rid,
 	      /* exit the critical section before to be suspended */
 	      r = rmutex_unlock (NULL, &conn->rmutex);
 	      assert (r == NO_ERROR);
+	      (void) r;
 
 	      /* fall to the thread sleep until the socket listener 'css_server_thread()' receives and enqueues the
 	       * data */
@@ -2670,6 +2686,7 @@ css_return_queued_data_timeout (CSS_CONN_ENTRY * conn, unsigned short rid,
   /* exit the critical section */
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
   return *rc;
 }
 
@@ -2705,6 +2722,7 @@ css_return_queued_error (CSS_CONN_ENTRY * conn, unsigned short request_id, char 
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   p = css_find_and_remove_queue_entry (&conn->error_queue, request_id);
   if (p != NULL)
@@ -2719,6 +2737,7 @@ css_return_queued_error (CSS_CONN_ENTRY * conn, unsigned short request_id, char 
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   return ret;
 }
@@ -2784,6 +2803,7 @@ css_queue_user_data_buffer (CSS_CONN_ENTRY * conn, unsigned short request_id, in
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   if (buffer && (!css_is_request_aborted (conn, request_id)))
     {
@@ -2793,6 +2813,7 @@ css_queue_user_data_buffer (CSS_CONN_ENTRY * conn, unsigned short request_id, in
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   return rc;
 }
@@ -2835,6 +2856,7 @@ css_remove_all_unexpected_packets (CSS_CONN_ENTRY * conn)
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   css_traverse_list (&conn->request_queue, css_remove_and_free_queue_entry, conn);
 
@@ -2848,6 +2870,7 @@ css_remove_all_unexpected_packets (CSS_CONN_ENTRY * conn)
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 }
 
 /*
@@ -2862,6 +2885,7 @@ css_set_auth_proof (CSS_CONN_ENTRY * conn, const char *user_name, bool is_dba_gr
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   if (user_name != NULL)
     {
@@ -2878,6 +2902,7 @@ css_set_auth_proof (CSS_CONN_ENTRY * conn, const char *user_name, bool is_dba_gr
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 }
 
 /*
@@ -2903,6 +2928,7 @@ css_consume_auth_proof (CSS_CONN_ENTRY * conn, const char *user_name, bool * is_
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   proven = (conn->auth_verified && user_name != NULL && intl_identifier_casecmp (conn->auth_user, user_name) == 0);
   if (proven && is_dba_group != NULL)
@@ -2914,6 +2940,7 @@ css_consume_auth_proof (CSS_CONN_ENTRY * conn, const char *user_name, bool * is_
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   return proven;
 }
@@ -3079,6 +3106,7 @@ css_request_shutdown_conn (css_conn_entry * conn, uint8_t ignore, bool retry, in
   /* lock to access worker and context */
   r = rmutex_lock (NULL, &conn->cmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   if (conn->worker == nullptr || conn->context == nullptr)
     {
@@ -3089,6 +3117,7 @@ css_request_shutdown_conn (css_conn_entry * conn, uint8_t ignore, bool retry, in
       /* unlock */
       r = rmutex_unlock (NULL, &conn->cmutex);
       assert (r == NO_ERROR);
+      (void) r;
 
       return;
     }
@@ -3121,6 +3150,7 @@ css_request_release_packet (css_conn_entry * conn, void *buffer)
   /* lock to access worker and context */
   r = rmutex_lock (NULL, &conn->cmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   if (conn->worker == nullptr || conn->context == nullptr)
     {
@@ -3131,6 +3161,7 @@ css_request_release_packet (css_conn_entry * conn, void *buffer)
       /* unlock */
       r = rmutex_unlock (NULL, &conn->cmutex);
       assert (r == NO_ERROR);
+      (void) r;
 
       return;
     }
@@ -3141,6 +3172,7 @@ css_request_release_packet (css_conn_entry * conn, void *buffer)
       /* unlock */
       r = rmutex_unlock (NULL, &conn->cmutex);
       assert (r == NO_ERROR);
+      (void) r;
 
       return;
     }
