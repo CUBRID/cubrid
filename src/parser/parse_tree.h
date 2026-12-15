@@ -1728,9 +1728,11 @@ typedef enum
 							 * at select as FOR UPDATE where the executor does not
 							 * reevaluate */
   PT_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x100000,	/* the spec's index scan reads its heap rows through a bitmap */
-  PT_SPEC_FLAG_NOT_SYNONYM = 0x200000	/* the dblink rewrite found the name the statement gave the spec not to be a
+  PT_SPEC_FLAG_NOT_SYNONYM = 0x200000,	/* the dblink rewrite found the name the statement gave the spec not to be a
 					 * synonym, and the class prefetches of the compilation do not ask again;
 					 * unset: not checked, or a synonym */
+  PT_SPEC_FLAG_CLICK_COUNTER_TARGET = 0x400000	/* a click counter changes the spec's rows, and the user needs UPDATE on
+						 * it */
 } PT_SPEC_FLAG;
 
 typedef enum
@@ -3790,9 +3792,9 @@ typedef struct pt_dblink_info
   void *remote_col_list;	/* remote table's column list */
 
   /* Correlated equality push-down (single equality: count == 1).
-   * corr_key_col_names: stable copy for SQL; corr_key_outer_copy: owning copy for XASL (parser_copy_tree). */
+   * corr_key_col_names: stable copy for SQL.
+   * The outer side is read at XASL generation from the term flagged PT_EXPR_INFO_DBLINK_PUSHED. */
   int corr_key_count;
-  PT_NODE *corr_key_outer_copy[PT_DBLINK_MAX_CORR_KEYS];
   const char *corr_key_col_names[PT_DBLINK_MAX_CORR_KEYS];
 
   /* true once mq_dblink_append_corr_pred_sql has written "col = ?" into rewritten.

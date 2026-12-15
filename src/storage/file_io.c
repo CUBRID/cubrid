@@ -2083,7 +2083,7 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
 	{
 	  if (er_errid () != ER_INTERRUPTED)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 2, 0, vol_id);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 2, 0, vol_label_p);
 	    }
 
 	  fileio_dismount (thread_p, vol_fd);
@@ -2125,7 +2125,8 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
     }
   else
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 2, vol_label_p, db_full_name_p);
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, vol_label_p, db_full_name_p,
+			   er_get_msglog_filename ());
     }
 
   free_and_init (malloc_io_page_p);
@@ -2690,6 +2691,7 @@ start:
     {
       if (fstat (vol_fd, &stat_buf) != 0)
 	{
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, vol_label_p);
 	  fileio_close (vol_fd);
 	  return NULL_VOLDES;
 	}
@@ -2701,6 +2703,7 @@ start:
   if (vol_id >= LOG_DBFIRST_VOLID && prm_get_integer_value (PRM_ID_DATA_FILE_ADVISE) != 0)
     {
       int advise_flag = 0;
+      int advise_error;
       off_t amount = 0;		/* entire volume */
       switch (prm_get_integer_value (PRM_ID_DATA_FILE_ADVISE))
 	{
@@ -2724,9 +2727,13 @@ start:
 	  break;
 	}
 
-      if (posix_fadvise (vol_fd, 0, amount, advise_flag) != 0)
+      advise_error = posix_fadvise (vol_fd, 0, amount, advise_flag);
+      if (advise_error != 0)
 	{
+	  /* posix_fadvise () returns the error number instead of setting errno */
+	  errno = advise_error;
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, vol_label_p);
+	  fileio_close (vol_fd);
 	  return NULL_VOLDES;
 	}
     }
@@ -2747,6 +2754,7 @@ start:
 	  /* may need to reopen the file */
 	  if (fstat (vol_fd, &stat_buf) != 0)
 	    {
+	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, vol_label_p);
 	      fileio_dismount (thread_p, vol_fd);
 	      return NULL_VOLDES;
 	    }
