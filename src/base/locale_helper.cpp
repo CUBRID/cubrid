@@ -25,11 +25,115 @@
 #include <cstdint>
 #include <locale>
 #include <string>
+#include <type_traits>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 namespace cublocale
 {
+#if !defined(WINDOWS)
+  namespace
+  {
+    static_assert (sizeof (wchar_t) == 4, "expected 32-bit wchar_t on non-Windows platforms");
+
+    bool
+    decode_utf8_codepoint (const std::string &in, std::size_t &pos, uint32_t &cp)
+    {
+      const std::size_t len = in.size ();
+      const unsigned char c0 = static_cast<unsigned char> (in[pos]);
+      if (c0 < 0x80)
+	{
+	  cp = c0;
+	  pos += 1;
+	  return true;
+	}
+
+      std::size_t seq_len = 0;
+      uint32_t min_cp = 0;
+      if ((c0 & 0xE0) == 0xC0)
+	{
+	  seq_len = 2;
+	  min_cp = 0x80;
+	  cp = c0 & 0x1F;
+	}
+      else if ((c0 & 0xF0) == 0xE0)
+	{
+	  seq_len = 3;
+	  min_cp = 0x800;
+	  cp = c0 & 0x0F;
+	}
+      else if ((c0 & 0xF8) == 0xF0 && c0 <= 0xF4)
+	{
+	  seq_len = 4;
+	  min_cp = 0x10000;
+	  cp = c0 & 0x07;
+	}
+      else
+	{
+	  return false;
+	}
+
+      if (pos + seq_len > len)
+	{
+	  return false;
+	}
+
+      for (std::size_t k = 1; k < seq_len; ++k)
+	{
+	  const unsigned char ck = static_cast<unsigned char> (in[pos + k]);
+	  if ((ck & 0xC0) != 0x80)
+	    {
+	      return false;
+	    }
+	  cp = (cp << 6) | (ck & 0x3F);
+	}
+
+      if (cp < min_cp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+	{
+	  return false;
+	}
+
+      pos += seq_len;
+      return true;
+    }
+
+    bool
+    append_utf8_codepoint (std::string &out, uint32_t cp)
+    {
+      if (cp <= 0x7F)
+	{
+	  out.push_back (static_cast<char> (cp));
+	  return true;
+	}
+      if (cp <= 0x7FF)
+	{
+	  out.push_back (static_cast<char> (0xC0 | (cp >> 6)));
+	  out.push_back (static_cast<char> (0x80 | (cp & 0x3F)));
+	  return true;
+	}
+      if (cp <= 0xFFFF)
+	{
+	  if (cp >= 0xD800 && cp <= 0xDFFF)
+	    {
+	      return false;
+	    }
+	  out.push_back (static_cast<char> (0xE0 | (cp >> 12)));
+	  out.push_back (static_cast<char> (0x80 | ((cp >> 6) & 0x3F)));
+	  out.push_back (static_cast<char> (0x80 | (cp & 0x3F)));
+	  return true;
+	}
+      if (cp <= 0x10FFFF)
+	{
+	  out.push_back (static_cast<char> (0xF0 | (cp >> 18)));
+	  out.push_back (static_cast<char> (0x80 | ((cp >> 12) & 0x3F)));
+	  out.push_back (static_cast<char> (0x80 | ((cp >> 6) & 0x3F)));
+	  out.push_back (static_cast<char> (0x80 | (cp & 0x3F)));
+	  return true;
+	}
+      return false;
+    }
+  } // namespace
+#endif // !WINDOWS
   std::string get_lang_name (const LANG_COLLATION *lang_coll)
   {
     const char *lang_name = lang_coll->default_lang->lang_name;
@@ -230,76 +334,15 @@ namespace cublocale
 	out.assign (std::move (converted));
 	is_success = true;
 #else
-	static_assert (sizeof (wchar_t) == 4, "expected 32-bit wchar_t on non-Windows platforms");
 	std::wstring converted;
 	converted.reserve (in.size ());
-	const std::size_t len = in.size ();
 	std::size_t i = 0;
 	bool valid = true;
 
-	while (i < len)
+	while (i < in.size ())
 	  {
 	    uint32_t cp = 0;
-	    const unsigned char c0 = static_cast<unsigned char> (in[i]);
-	    if (c0 < 0x80)
-	      {
-		cp = c0;
-		i += 1;
-	      }
-	    else if ((c0 & 0xE0) == 0xC0)
-	      {
-		if (i + 1 >= len || c0 < 0xC2)
-		  {
-		    valid = false;
-		    break;
-		  }
-		const unsigned char c1 = static_cast<unsigned char> (in[i + 1]);
-		if ((c1 & 0xC0) != 0x80)
-		  {
-		    valid = false;
-		    break;
-		  }
-		cp = ((c0 & 0x1F) << 6) | (c1 & 0x3F);
-		i += 2;
-	      }
-	    else if ((c0 & 0xF0) == 0xE0)
-	      {
-		if (i + 2 >= len)
-		  {
-		    valid = false;
-		    break;
-		  }
-		const unsigned char c1 = static_cast<unsigned char> (in[i + 1]);
-		const unsigned char c2 = static_cast<unsigned char> (in[i + 2]);
-		if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80
-		    || (c0 == 0xE0 && c1 < 0xA0) || (c0 == 0xED && c1 >= 0xA0))
-		  {
-		    valid = false;
-		    break;
-		  }
-		cp = ((c0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F);
-		i += 3;
-	      }
-	    else if ((c0 & 0xF8) == 0xF0 && c0 <= 0xF4)
-	      {
-		if (i + 3 >= len)
-		  {
-		    valid = false;
-		    break;
-		  }
-		const unsigned char c1 = static_cast<unsigned char> (in[i + 1]);
-		const unsigned char c2 = static_cast<unsigned char> (in[i + 2]);
-		const unsigned char c3 = static_cast<unsigned char> (in[i + 3]);
-		if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80
-		    || (c0 == 0xF0 && c1 < 0x90) || (c0 == 0xF4 && c1 > 0x8F))
-		  {
-		    valid = false;
-		    break;
-		  }
-		cp = ((c0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
-		i += 4;
-	      }
-	    else
+	    if (!decode_utf8_codepoint (in, i, cp))
 	      {
 		valid = false;
 		break;
@@ -354,42 +397,19 @@ namespace cublocale
 	WideCharToMultiByte (CP_UTF8, 0, in.data (), in.size (), &out[0], nLen, NULL, NULL);
 	is_success = true;
 #else
-	static_assert (sizeof (wchar_t) == 4, "expected 32-bit wchar_t on non-Windows platforms");
 	std::string converted;
 	converted.reserve (in.size ());
 	bool valid = true;
 
 	for (wchar_t wc : in)
 	  {
-	    const uint32_t cp = static_cast<uint32_t> (wc);
-	    if (cp <= 0x7F)
+	    if (wc < 0)
 	      {
-		converted.push_back (static_cast<char> (cp));
+		valid = false;
+		break;
 	      }
-	    else if (cp <= 0x7FF)
-	      {
-		converted.push_back (static_cast<char> (0xC0 | (cp >> 6)));
-		converted.push_back (static_cast<char> (0x80 | (cp & 0x3F)));
-	      }
-	    else if (cp <= 0xFFFF)
-	      {
-		if (cp >= 0xD800 && cp <= 0xDFFF)
-		  {
-		    valid = false;
-		    break;
-		  }
-		converted.push_back (static_cast<char> (0xE0 | (cp >> 12)));
-		converted.push_back (static_cast<char> (0x80 | ((cp >> 6) & 0x3F)));
-		converted.push_back (static_cast<char> (0x80 | (cp & 0x3F)));
-	      }
-	    else if (cp <= 0x10FFFF)
-	      {
-		converted.push_back (static_cast<char> (0xF0 | (cp >> 18)));
-		converted.push_back (static_cast<char> (0x80 | ((cp >> 12) & 0x3F)));
-		converted.push_back (static_cast<char> (0x80 | ((cp >> 6) & 0x3F)));
-		converted.push_back (static_cast<char> (0x80 | (cp & 0x3F)));
-	      }
-	    else
+	    const uint32_t cp = static_cast<uint32_t> (static_cast<std::make_unsigned_t<wchar_t>> (wc));
+	    if (!append_utf8_codepoint (converted, cp))
 	      {
 		valid = false;
 		break;

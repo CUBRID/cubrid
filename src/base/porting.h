@@ -347,14 +347,14 @@ cub_strncpy_trunc (char *buf, const char *str, size_t size)
   cub_strncpy_trunc ((buf), (str), (size))
 #if defined (__cplusplus)
 // *INDENT-OFF*
-template<typename T>
-inline void
-check_is_array (const T & a)
+template<size_t N>
+static inline char *
+cub_strncpy_bufsize (char (&buf)[N], const char *str)
 {
-  static_assert (std::is_array<T>::value == 1, "expected array");
+  return cub_strncpy_trunc (buf, str, N);
 }
 #define strncpy_bufsize(buf, str) \
-  (check_is_array (buf), cub_strncpy_trunc ((buf), (str), sizeof (buf)))
+  cub_strncpy_bufsize ((buf), (str))
 // *INDENT-ON*
 #else // not C++
 #define strncpy_bufsize(buf, str) \
