@@ -65,6 +65,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <queue>
+#include <vector>
 #include <assert.h>
 #if defined(SOLARIS)
 #include <netdb.h>		/* for MAXHOSTNAMELEN */
@@ -491,6 +492,15 @@ typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
 
 #define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
 
+/* a _db_serial row the transaction inserted or updated (serial_note_row_write ()) */
+typedef struct log_written_serial LOG_WRITTEN_SERIAL;
+struct log_written_serial
+{
+  OID oid;
+  LOG_LSA first_lsa;		/* after the first write of the row that the transaction still has */
+  LOG_LSA last_lsa;		/* after the last one */
+};
+
 typedef struct log_tdes LOG_TDES;
 struct log_tdes
 {
@@ -550,6 +560,9 @@ struct log_tdes
   /* Set to one when the current execution must be stopped somehow. We stop it by sending an error message during
    * fetching of a page. */
   tx_transient_class_registry m_modified_classes;	// list of classes made dirty
+  // *INDENT-OFF*
+  std::vector<LOG_WRITTEN_SERIAL> m_written_serials;	// _db_serial rows inserted or updated
+  // *INDENT-ON*
 
   int num_transient_classnames;	/* # of transient classnames by this transaction */
   int num_repl_records;		/* # of replication records */
@@ -613,6 +626,9 @@ struct log_tdes
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
   INT64 ddl_start_time;		/* query_start_time of the DDL, given back when a query run by the DDL ends */
+
+  UINT64 commit_batch_epoch;	/* epoch of the broadcast that ended this index's last flush wait, 0 if none did,
+				 * kept across transactions: the next flush wait is a return while it is current */
 
 #if defined (SERVER_MODE)
   tx_exec_token exec_token;	/* one request at a time runs the transaction (logtb_exec_begin ()) */
@@ -873,6 +889,9 @@ typedef enum cdc_producer_request
 typedef struct cdc_loginfo_entry
 {
   LOG_LSA next_lsa;
+  /* Oldest log a resume from next_lsa reads: next_lsa, or the first pending log (dml_pending_lsa) of a transaction
+   * whose next DML is logged after next_lsa. */
+  LOG_LSA keep_lsa;
   int length;
   char *log_info;
 } CDC_LOGINFO_ENTRY;
@@ -910,7 +929,14 @@ typedef struct cdc_producer
 /* *INDENT-OFF* */
   std::unordered_map <TRANID, char *> tran_user; /*to clear when log producer ends suddenly */
   std::unordered_map<TRANID, int > tran_ignore;
+  /* For each transaction, its first log since its last DML or DDL supplemental record: the oldest log cdc may read
+   * for the next DML of the transaction (its heap record, its OOS values and the supplemental copies of them). */
+  std::unordered_map<TRANID, LOG_LSA> dml_pending_lsa;
   /* *INDENT-ON* */
+  /* When the producer restarts at pending_rebuild_to_lsa, it re-reads the log from pending_rebuild_from_lsa to fill
+   * dml_pending_lsa again. NULL when what was pending there is not known. */
+  LOG_LSA pending_rebuild_from_lsa;
+  LOG_LSA pending_rebuild_to_lsa;
 } CDC_PRODUCER;
 
 typedef struct cdc_consumer
@@ -949,6 +975,16 @@ typedef struct cdc_global
    * ending its session - the case a restart has to be able to resume from. Ending the session does give
    * the protection up; that is cdc_release_arv_num_to_keep()'s job. */
   LOG_LSA arv_keep_lsa;
+
+  /* The end of the last log info handed to a client and its keep_lsa: a client resuming from resume_lsa, in
+   * this session or a new one, reads the log from resume_keep_lsa. */
+  LOG_LSA resume_lsa;
+  LOG_LSA resume_keep_lsa;
+
+  /* The start of the last log info bundle handed to a client and its keep_lsa: a client that did not store the end
+   * of that bundle asks for its start again, in this session or a new one. */
+  LOG_LSA last_bundle_start_lsa;
+  LOG_LSA last_bundle_keep_lsa;
 
 } CDC_GLOBAL;
 

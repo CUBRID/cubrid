@@ -2961,7 +2961,7 @@ sm_rename_class (MOP class_mop, const char *new_name)
 	}
     }
 
-  error = au_fetch_class (class_mop, &class_, AU_FETCH_UPDATE, AU_ALTER);
+  error = au_fetch_class (class_mop, &class_, AU_FETCH_WRITE, AU_ALTER);
   if (error != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -2974,6 +2974,21 @@ sm_rename_class (MOP class_mop, const char *new_name)
 
   /* make sure this gets into the server table with no capitalization */
   sm_user_specified_name (new_name, buf, SM_MAX_IDENTIFIER_LENGTH);
+
+  if (sm_find_synonym (buf) != NULL)
+    {
+      ERROR_SET_ERROR_1ARG (error, ER_SYNONYM_ALREADY_EXIST, buf);
+      return error;
+    }
+
+  if (er_errid () != ER_SYNONYM_NOT_EXIST)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  er_clear ();
+
   class_new_name = db_private_strdup (NULL, buf);
   if (class_new_name == NULL)
     {
@@ -4056,6 +4071,20 @@ sm_clean_class (MOP classmop, SM_CLASS * class_)
 
 /* CLASS STATISTICS FUNCTIONS */
 /*
+ * sm_tran_has_ended () - has the transaction ended while a request of this client was failing
+ *   return: true or false
+ *
+ * Note: the code that got the error may have replaced it (e.g. a missing catalog class reported after the server went
+ *       down), so the client state is checked rather than the current error.
+ */
+static bool
+sm_tran_has_ended (void)
+{
+  return (!BOOT_IS_CLIENT_RESTARTED () || er_stmt_fail_is_tran_ended () || ER_IS_SERVER_DOWN_ERROR (er_errid ())
+	  || ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()));
+}
+
+/*
  * sm_get_class_with_statistics() - Fetches and returns the statistics information for a
  *    class from the system catalog on the server.
  *    Must make sure callers keep the class MOP visible to the garbage
@@ -4152,20 +4181,24 @@ sm_get_class_with_statistics (MOP classop)
 	    {
 	      return NULL;
 	    }
+	  /* histogram is optional; a transient fetch failure (e.g. concurrent ANALYZE rewriting _db_histogram,
+	   * lock timeout, interrupt) must not fail the query -- proceed without it. The error stack level makes
+	   * such a failure ignorable, but an ended transaction is still returned. */
+	  er_stack_push ();
 	  int err = stats_get_histogram (classop, &class_->histogram);
 	  if (err != NO_ERROR)
 	    {
-	      if (ER_IS_ABORTED_DUE_TO_DEADLOCK (err) || ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()))
+	      if (sm_tran_has_ended () || ER_IS_ABORTED_DUE_TO_DEADLOCK (err))
 		{
-		  /* the transaction was aborted and the abort freed class_: keep the error, the statement must fail
-		   * (CBRD-28653) */
+		  /* the transaction was aborted and the abort freed class_: do not touch it, keep the error, the
+		   * statement must fail (CBRD-28653) */
+		  er_stack_pop_and_keep_error ();
+		  (void) er_stmt_fail_raise ();
 		  return NULL;
 		}
-	      /* histogram is optional; a transient fetch failure (e.g. concurrent ANALYZE
-	       * rewriting _db_histogram) must not fail the query -- proceed without it.
-	       * stats_get_histogram () left class_->histogram NULL */
-	      er_clear ();
+	      /* stats_get_histogram () left class_->histogram NULL */
 	    }
+	  er_stack_pop ();
 	}
     }
 
@@ -12467,7 +12500,7 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
     }
 
   /* the attribute ids are final now and nothing is installed yet: an error here leaves the class as it was */
-  error = sensitivity_label_drop_of_removed_attributes (classop, class_, flat);
+  error = sensitivity_label_drop_of_removed_attributes (class_, flat);
   if (error != NO_ERROR)
     {
       return error;
