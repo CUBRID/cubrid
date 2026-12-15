@@ -2263,6 +2263,13 @@ css_get_current_conn_entry (void)
 void
 css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_options options)
 {
+  int tran_index = conn_ref.get_tran_index ();
+  if (options.admission == cubthread::task_admission::regular && tran_index != NULL_TRAN_INDEX
+      && lock_is_tran_waited_for (tran_index))
+    {
+      options.admission = cubthread::task_admission::lock_owner;
+    }
+
   // push the task
   //
   // note: cores are partitioned by connection index. this is particularly important in order to avoid having tasks
@@ -2960,6 +2967,6 @@ css_start_all_threads (void)
                 "\tstarting transaction workers: %s\n"
                 "\telapsed time: %lld microseconds",
                 start_workers ? "true" : "false",
-                std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
+                (long long) std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
 }
 // *INDENT-ON*
