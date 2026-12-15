@@ -10346,6 +10346,8 @@ ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* no path to send: css_send_reply_and_data_to_client () refuses a buffer of size 0 */
+      free_and_init (new_path);
     }
   else
     {

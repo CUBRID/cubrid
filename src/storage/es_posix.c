@@ -340,6 +340,10 @@ es_posix_init (const char *base_path)
   int ret;
   struct stat sbuf;
 
+  /* set base dir, even if it cannot be opened now: a LOB file made under it then fails with its path (CBRD-28899),
+   * not under the root directory with an empty base dir */
+  strlcpy (es_base_dir, base_path, PATH_MAX);
+
   ret = stat (base_path, &sbuf);
   if (ret != 0 || !S_ISDIR (sbuf.st_mode))
     {
@@ -348,8 +352,6 @@ es_posix_init (const char *base_path)
       return ER_ES_GENERAL;
     }
 
-  /* set base dir */
-  strlcpy (es_base_dir, base_path, PATH_MAX);
   return NO_ERROR;
 #else /* SA_MODE || SERVER_MODE */
   return NO_ERROR;
