@@ -170,9 +170,10 @@ namespace parallel_query_execute
       {
 	bool dummy = false;
 	/* read-only probe: consuming (clear=true) the one-shot tran flag here races with the
-	 * sibling jobs' probes and the root executor's final drain — a concurrent user cancel
+	 * sibling jobs' probes and the root executor's clear — a concurrent user cancel
 	 * could be eaten by one failing job and mis-typed as ERROR_INTERRUPTED_* by the rest.
-	 * The root executor's drain loop is the only consumer. */
+	 * The root executor is the only consumer: it clears the flag once in step 6 of run_jobs (), or
+	 * in ~query_executor () for a px-internal error that run_jobs () did not clear. */
 	bool is_interrupt = logtb_get_check_interrupt (cur_thread_p)
 			    && logtb_is_interrupted_tran (cur_thread_p, false, &dummy, cur_thread_p->tran_index);
 	/* logtb_set_tran_index_interrupt sets ER_INTERRUPTING with ER_NOTIFICATION_SEVERITY,

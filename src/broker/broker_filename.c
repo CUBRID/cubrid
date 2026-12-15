@@ -32,6 +32,7 @@
 #if defined(WINDOWS)
 #include <direct.h>
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
@@ -442,6 +443,14 @@ copy_cubrid_conf (const char *dest)
       goto error;
     }
 
+  /* a copy left by a broker that did not stop is read only; open() cannot truncate it unless the user
+   * is root, so remove it first */
+  if (unlink (dest) < 0 && errno != ENOENT)
+    {
+      error_code = -6;
+      goto error;
+    }
+
   dest_fd = open (dest, O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (dest_fd < 0)
     {
@@ -481,13 +490,27 @@ error:
   return error_code;
 }
 
+/*
+ * manage_cubrid_conf - make, remove or give the copy of cubrid.conf of a broker set
+ *   command(in): CMD_START, CMD_STOP, CMD_ON or CMD_OFF
+ *   master_shm_id(in): MASTER_SHM_ID of the broker set
+ *
+ * Note: the brokers and the gateways of one $CUBRID have their own copies, named by MASTER_SHM_ID, so that
+ *       starting or stopping one of them does not replace or remove the copy the other loads.
+ */
 void
-manage_cubrid_conf (T_CMD_CUBRID_CONF command)
+manage_cubrid_conf (T_CMD_CUBRID_CONF command, int master_shm_id)
 {
   char cubrid_conf[BROKER_PATH_MAX];
+  char copy_prefix[BROKER_PATH_MAX];
   int error_code = 0;
 
-  get_cubrid_file (FID_COPIED_CUBRID_CONF, cubrid_conf, BROKER_PATH_MAX);
+  get_cubrid_file (FID_COPIED_CUBRID_CONF, copy_prefix, BROKER_PATH_MAX);
+  if (snprintf (cubrid_conf, BROKER_PATH_MAX, "%s.%x", copy_prefix, master_shm_id) >= BROKER_PATH_MAX)
+    {
+      unsetenv (CUBRID_CONF_FOR_BROKER);
+      return;
+    }
 
   switch (command)
     {
@@ -499,6 +522,9 @@ manage_cubrid_conf (T_CMD_CUBRID_CONF command)
       else
 	{
 	  _er_log_debug (ARG_FILE_LINE, "fail of copy_cubrid_conf : %d\n", error_code);
+	  fprintf (stderr, "Warning: cannot copy cubrid.conf to %s (error %d); "
+		   "the application servers load cubrid.conf\n", cubrid_conf, error_code);
+	  unsetenv (CUBRID_CONF_FOR_BROKER);
 	}
       break;
     case CMD_STOP:
@@ -512,6 +538,10 @@ manage_cubrid_conf (T_CMD_CUBRID_CONF command)
       if (access (cubrid_conf, F_OK) == 0)
 	{
 	  setenv (CUBRID_CONF_FOR_BROKER, cubrid_conf, 1);
+	}
+      else
+	{
+	  unsetenv (CUBRID_CONF_FOR_BROKER);
 	}
       break;
     case CMD_OFF:

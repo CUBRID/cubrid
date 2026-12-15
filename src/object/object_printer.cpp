@@ -37,6 +37,7 @@
 #include "schema_manager.h"
 #include "set_object.h"
 #include "string_buffer.hpp"
+#include "system_parameter.h"
 #include "trigger_manager.h"
 #include "work_space.h"
 #include "tde.h"
@@ -1139,6 +1140,19 @@ void object_printer::describe_class (struct db_object *class_op)
   if (class_descr.collation != NULL)
     {
       m_buf (", COLLATE %s", class_descr.collation);
+    }
+
+  /* replication */
+  if (prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      if (sm_is_replication_class (class_op))
+	{
+	  m_buf (", REPLICATION=ON");
+	}
+      else
+	{
+	  m_buf (", REPLICATION=OFF");
+	}
     }
 
   /* tde_algorithm */

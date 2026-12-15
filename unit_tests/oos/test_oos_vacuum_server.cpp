@@ -158,6 +158,11 @@ make_stub_reference_stale (RECDES &rec, int n_oos, int index)
   OR_PUT_BIGINT (stamp_ptr, &packed);
 }
 
+static void
+release_no_heap_pages (THREAD_ENTRY *, void *)
+{
+}
+
 /* The REMOVE path as vacuum_heap_record runs it: the reclaim intent of rec's chains is recorded in a sysop
  * whose commit reclaims them (ADR-0008). */
 static int
@@ -171,7 +176,8 @@ reclaim_record_in_sysop (THREAD_ENTRY *thread_p, const VFID *oos_vfid, const REC
       log_sysop_abort (thread_p);
       return err;
     }
-  log_sysop_commit (thread_p);
+  /* this thread fixed no heap page for the sysop, so there is nothing to release before the reclaim */
+  log_sysop_commit_and_release (thread_p, release_no_heap_pages, nullptr);
   return NO_ERROR;
 }
 

@@ -120,7 +120,8 @@ vacuum_oos_report_missing_oos_file (const HFID *hfid, const RECDES *record, PGSL
  *
  *   PRECONDITION: the caller has an open sysop that also removes the heap record. Its commit runs the
  *   reclaim; its abort discards the intent along with the heap change, so no chunk delete is ever undone
- *   (ADR-0008, CBRD-27781).
+ *   (ADR-0008, CBRD-27781). The only caller, vacuum_heap_record, commits that sysop through
+ *   vacuum_heap_commit_oos_sysop, which releases the record's heap pages before the reclaim runs.
  *
  * return	  : Error code.
  * thread_p (in)  : Thread entry.

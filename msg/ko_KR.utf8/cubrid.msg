@@ -1536,16 +1536,16 @@ $ LOADDB
 
 1409 시스템 생성 stored procedure를 교체(replace)할 수 없습니다.
 
-1410 사용하지 않는 에러코드입니다.
-1411 사용하지 않는 에러코드입니다.
-1412 사용하지 않는 에러코드입니다.
-1413 사용하지 않는 에러코드입니다.
-1414 사용하지 않는 에러코드입니다.
-1415 사용하지 않는 에러코드입니다.
-1416 사용하지 않는 에러코드입니다.
+1410 Sensitivity label %1$s "%2$s"이(가) 이미 존재합니다.
+1411 Sensitivity label %1$s "%2$s"이(가) 존재하지 않습니다.
+1412 Sensitivity label %1$s "%2$s"을(를) 참조하는 라벨이 있습니다.
+1413 Sensitivity label grade level %1$d이(가) 이미 존재합니다.
+1414 "%2$s"의 컬럼 "%1$s"에 이미 sensitivity label이 있습니다.
+1415 "%2$s"의 컬럼 "%1$s"에 sensitivity label이 없습니다.
+1416 "%1$s"은(는) 시스템 클래스, 뷰 또는 파티션이므로 sensitivity label을 가질 수 없습니다.
 1417 사용하지 않는 에러코드입니다.
-1418 사용하지 않는 에러코드입니다.
-1419 사용하지 않는 에러코드입니다.
+1418 트랜잭션의 한 문장이 변경을 마친 뒤 오류 %1$d(으)로 실패했고 그 변경을 되돌릴 수 없어서, 트랜잭션을 커밋하지 않고 롤백했습니다.
+1419 %1$s
 
 1420 브로커를 통해서는 login 메서드를 호출할 수 없습니다.
 
@@ -1563,7 +1563,29 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 
 1427 힙 파일 %1$d|%2$d(헤더 페이지 %3$d)의 bestspace 맵: 페이지 %5$d장 중 %4$d장 낮게 기록, %6$d장 누락, %7$d장 미검증%8$s.
 
-1428 마지막 에러
+1428 HA 복제 제약 위반: 테이블 생성 시 복제 후보 키(기본 키 또는 NOT NULL UNIQUE 제약)가 필요합니다. 없을 경우 REPLICATION 옵션을 OFF로 설정하십시오.
+
+1429 HA 복제 제약 위반: 클래스의 복제 옵션을 변경할 수 없습니다.
+
+1430 HA 복제 제약 위반: HA 모드에서는 복제가 활성화된 테이블이 복제 옵션이 OFF인 테이블을 외래 키로 참조할 수 없습니다.
+
+1431 HA 복제 제약 위반: %1$d개의 복제 제약 위반이 발생하여 HA 모드를 시작할 수 없습니다. 자세한 내용은 '%2$s'을(를) 참고하세요.
+
+1432 HA 복제 제약 위반: 상위 클래스 '%1$s'의 스키마 변경(삭제 포함)으로 복제 대상 하위 클래스 '%2$s'에 유효한 복제 제약조건이 남지 않습니다.
+
+1433 트랜잭션을 prepare 할 수 없습니다. 이미 %1$d개의 트랜잭션이 prepare 되어 결정을 기다리고 있습니다. max_prepared_transactions 파라미터 값을 늘리십시오.
+
+1434 CDC 또는 flashback 이 %4$lld|%5$d 에 기록된 변경의 out-of-row 값(head OOS OID %1$d|%2$d|%3$d)을 로그에서도 OOS 파일에서도 읽을 수 없습니다.
+
+1435 데이터베이스 %1$s를 복사하지 않았습니다. stand-alone vacuum이 로그 전체를 처리하기 전에 멈췄고, 새 로그로 시작하는 복사본은 남은 작업을 잃게 됩니다. 에러 로그에서 vacuum 에러를 확인한 뒤 copydb를 다시 실행하십시오.
+
+1436 클래스 %4$s 의 오브젝트 %1$d|%2$d|%3$d 가 손상된 out-of-row storage(OOS) 값을 참조합니다: %5$s.
+
+1437 클래스 %7$s 의 OOS 파일 %5$d|%6$d 에 있는 head OOS OID %1$d|%2$d|%3$d 의 out-of-row storage(OOS) value chain(값 길이 %4$d)을 참조하는 레코드가 없습니다.
+
+1438 어떤 레코드도 참조하지 않는 out-of-row storage(OOS) value chain 의 검사를 건너뛰었습니다: %1$s.
+
+1439 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -1731,6 +1753,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 137 Server의 USER 최대 길이는 %1$d 바이트입니다.
 139 저장 프로시저/함수의 인수 타입과 결과 타입에는 정밀도를 지정할 수 없습니다.
 140 FILL_FACTOR 인자 값은 %1$d에서 %2$d까지 허용됩니다.
+141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다
@@ -2084,6 +2107,11 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 345 Static SQL에서 UNION, INTERSECT, EXCEPT의 피연산자에는 SELECT INTO를 사용할 수 없습니다.
 346 %2$s의 %1$d번째 인자는 %3$s 매개변수로 전달되므로 바인드 변수(? 또는 :name)여야 합니다.
 347 %2$s의 %1$d번째 인자는 USING 절에서 IN 값으로 바인드되었지만 %3$s 매개변수로 전달됩니다.
+348 ALTER SENSITIVITY LABEL에 대해 지정된 옵션이 없습니다.
+349 sensitivity label grade의 level은 1 이상이어야 합니다.
+350 sensitivity label에 %1$s이(가) 두 번 이상 지정되었습니다.
+351 sensitivity label에는 GRADE를 지정해야 합니다.
+352 sensitivity label에 "%2$s"의 컬럼 "%1$s"이(가) 두 번 이상 지정되었습니다.
 
 
 

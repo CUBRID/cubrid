@@ -27,6 +27,7 @@
 #include "dbtype_function.h"
 #include "schema_manager.h"
 #include "set_object.h"
+#include "transaction_cl.h" /* tm_Tran_auth_epoch */
 
 au_class_cache::au_class_cache (int depth)
 {
@@ -105,18 +106,15 @@ authenticate_cache::flush (void)
 }
 
 /*
- * update_cache -  This is the main function for parsing all of
- *                 the authorization information for a particular class and
- *                 caching it in the class structure.
- *                 This will be called once after each successful
- *                 read/write lock. It needs to be fast.
+ * au_compute_privilege - compute the privileges the current user holds on an object
  *   return: error code
- *   classop(in):  class MOP to authorize
- *   sm_class(in): direct pointer to class structure
- *   cache(in):
+ *   obj_type(in): object type
+ *   mop(in): object; NULL for a system object
+ *   owner(in): owner of the object
+ *   bits(out): privilege bits
  */
 int
-authenticate_cache::update (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr)
+au_compute_privilege (DB_OBJECT_TYPE obj_type, MOP mop, MOP owner, unsigned int *bits)
 {
   int error = NO_ERROR;
   DB_SET *groups = NULL;
@@ -124,11 +122,9 @@ authenticate_cache::update (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr)
   DB_VALUE value;
   MOP group, auth;
   bool is_member = false;
-  unsigned int *bits = NULL;
   bool need_pop_er_stack = false;
-  MOP owner;
 
-  const unsigned int FULL_AUTH = (obj_type == DB_OBJECT_CLASS) ? AU_FULL_AUTHORIZATION : AU_EXECUTE;
+  const unsigned int FULL_AUTH = (obj_type == DB_OBJECT_PROCEDURE) ? AU_EXECUTE : AU_FULL_AUTHORIZATION;
 
   /*
    * must disable here because we may be updating the cache of the system
@@ -139,25 +135,6 @@ authenticate_cache::update (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr)
   er_stack_push ();
 
   need_pop_er_stack = true;
-
-  if (obj_type == DB_OBJECT_CLASS)
-    {
-      SM_CLASS *sm_class = (SM_CLASS *) ptr;
-      bits = get_cache_bits ((SM_CLASS *) ptr);
-      owner = sm_class->owner;
-    }
-  else if (obj_type == DB_OBJECT_PROCEDURE)
-    {
-      bits = get_procedure_cache_bits (mop);
-      owner = (MOP) ptr;
-    }
-
-  if (bits == NULL)
-    {
-      assert (false);
-      error = er_errid ();
-      goto end;
-    }
 
   /* initialize the cache bits */
   *bits = AU_NO_AUTHORIZATION;
@@ -224,7 +201,7 @@ authenticate_cache::update (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr)
   else
     {
       /* apply local grants */
-      error = apply_grants (auth, mop, bits);
+      error = apply_grants (auth, obj_type, mop, bits);
       if (error != NO_ERROR)
 	{
 	  goto end;
@@ -262,7 +239,7 @@ authenticate_cache::update (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr)
 		  goto end;
 		}
 
-	      error = apply_grants (auth, mop, bits);
+	      error = apply_grants (auth, obj_type, mop, bits);
 	      if (error != NO_ERROR)
 		{
 		  goto end;
@@ -293,6 +270,44 @@ end:
   AU_RESTORE (save);
 
   return (error);
+}
+
+/*
+ * update_cache -  This is the main function for parsing all of
+ *                 the authorization information for a particular class and
+ *                 caching it in the class structure.
+ *                 This will be called once after each successful
+ *                 read/write lock. It needs to be fast.
+ *   return: error code
+ *   classop(in):  class MOP to authorize
+ *   sm_class(in): direct pointer to class structure
+ *   cache(in):
+ */
+int
+authenticate_cache::update (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr)
+{
+  unsigned int *bits = NULL;
+  MOP owner;
+
+  if (obj_type == DB_OBJECT_CLASS)
+    {
+      SM_CLASS *sm_class = (SM_CLASS *) ptr;
+      bits = get_cache_bits ((SM_CLASS *) ptr);
+      owner = sm_class->owner;
+    }
+  else if (obj_type == DB_OBJECT_PROCEDURE)
+    {
+      bits = get_procedure_cache_bits (mop);
+      owner = (MOP) ptr;
+    }
+
+  if (bits == NULL)
+    {
+      assert (false);
+      return er_errid ();
+    }
+
+  return au_compute_privilege (obj_type, mop, owner, bits);
 }
 
 // setter/getter of cache_index
@@ -418,6 +433,8 @@ authenticate_cache::install_class_cache (SM_CLASS *sm_class)
 unsigned int *
 authenticate_cache::get_cache_bits (SM_CLASS *sm_class)
 {
+  check_kept ();
+
   AU_CLASS_CACHE *cache = (AU_CLASS_CACHE *) sm_class->auth_cache;
   if (cache == NULL)
     {
@@ -436,6 +453,8 @@ unsigned int *
 authenticate_cache::get_procedure_cache_bits (MOP proc_mop)
 {
   std::vector<unsigned int> *bits = nullptr;
+
+  check_kept ();
 
   auto it = procedure_cache.find (proc_mop);
   if (it == procedure_cache.end ())
@@ -589,6 +608,8 @@ authenticate_cache::make_user_cache (const char *name, DB_OBJECT *user, bool san
 AU_USER_CACHE *
 authenticate_cache::find_user_cache_by_name (const char *name)
 {
+  check_kept ();
+
   if (name == nullptr)
     {
       return nullptr;
@@ -614,6 +635,8 @@ authenticate_cache::find_user_cache_by_name (const char *name)
 AU_USER_CACHE *
 authenticate_cache::find_user_cache_by_mop (DB_OBJECT *user)
 {
+  check_kept ();
+
   AU_USER_CACHE *u;
 
   for (u = user_cache; u != NULL && !ws_is_same_object (u->user, user); u = u->next)
@@ -740,22 +763,57 @@ authenticate_cache::reset_cache_for_user_and_procedure (MOP obj)
 }
 
 /*
- * au_reset_authorization_caches - This is called by ws_clear_all_hints()
- *                                 and ws_abort_mops() on transaction
- *                                 boundaries.
+ * au_reset_authorization_caches - At an abort, or an end the server did not commit: every entry is invalid, so the
+ *                                 next use computes the privileges again
  *   return: none
- *
- * Note: We reset all the authorization caches at this point.
- *       This sets all of the authorization entries in a cache to be invalid.
- *       Normally this is done when the authorization for this
- *       class changes in some way.  The next time the cache is used, it
- *       will force the recomputation of the authorization bits.
- *       We should try to be smarter and flush the caches only when we know
- *       that the authorization catalogs have changed in some way.
  */
 
 void
 authenticate_cache::reset_authorization_caches (void)
+{
+  invalidate_entries ();
+  kept_epoch = 0;
+  /* the first use learns the epoch of its transaction, as after a reset in check_kept () */
+  check_pending = true;
+  reset_version++;
+}
+
+/*
+ * keep_for_next_transaction - At a commit: the entries stay for check_kept () in the next transaction. The version
+ *                             still moves, so that a kept compilation locks its classes and checks privileges again.
+ */
+void
+authenticate_cache::keep_for_next_transaction (void)
+{
+  check_pending = true;
+  reset_version++;
+}
+
+/*
+ * check_kept - At the first use after a commit: keep the entries while the server reports the epoch they reflect
+ *              and the transaction changed no authorization catalog; else reset them as at an abort
+ */
+void
+authenticate_cache::check_kept (void)
+{
+  if (!check_pending)
+    {
+      return;
+    }
+  check_pending = false;
+
+  if (kept_epoch != 0 && kept_epoch == tm_Tran_auth_epoch && !tm_Tran_auth_own_change)
+    {
+      return;
+    }
+  invalidate_entries ();
+  /* a user dropped and created again under the same name is another object */
+  reset_user_cache ();
+  kept_epoch = tm_Tran_auth_own_change ? 0 : tm_Tran_auth_epoch;
+}
+
+void
+authenticate_cache::invalidate_entries (void)
 {
   AU_CLASS_CACHE *c;
   int i;

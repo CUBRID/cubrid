@@ -23,10 +23,13 @@
 #ident "$Id$"
 
 #include <ctype.h>
+#include <errno.h>
 #include <assert.h>
 #if !defined(WINDOWS)
 #include <fcntl.h>
-#endif /* !defined(WINDOWS) */
+#else /* WINDOWS */
+#include <io.h>
+#endif /* WINDOWS */
 
 #include "config.h"
 
@@ -48,6 +51,7 @@
 #include "error_manager.h"
 #if !defined (SERVER_MODE)
 #include "db.h"
+#include "authenticate.h"
 #endif /* !SERVER_MODE */
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -1090,6 +1094,34 @@ util_size_to_byte (double *pre, const char *post)
 }
 
 /*
+ * util_read_unit_number () - read the number at the start of a size or time value
+ *   return: NO_ERROR, or ER_FAILED when there is no number, or it is nan, inf or too small for a double
+ *   str(in): the value, such as "4K" or "1.5s"
+ *   val(out): the number
+ *   end(out): the first character after the number, where the unit starts
+ *
+ *   strtod () reads a value too small for a double, such as "1e-999", as 0 (or -0) and sets ERANGE; it is refused
+ *   so that it is not taken as an explicit 0. An explicit 0 ("0", "0.0", "0e-999") does not set ERANGE.
+ */
+static int
+util_read_unit_number (const char *str, double *val, char **end)
+{
+  errno = 0;
+  *val = strtod (str, end);
+  if (*end == str || !isfinite (*val))
+    {
+      /* "nan" or "inf" cannot be converted to an integer */
+      return ER_FAILED;
+    }
+  if (errno == ERANGE)
+    {
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * util_byte_to_size_string -
  *
  * return:
@@ -1181,8 +1213,7 @@ util_size_string_to_byte (UINT64 * size_num, const char *size_str)
     }
   *size_num = 0;
 
-  val = strtod (size_str, &end);
-  if (end == size_str)
+  if (util_read_unit_number (size_str, &val, &end) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -1202,6 +1233,20 @@ util_size_string_to_byte (UINT64 * size_num, const char *size_str)
     }
 
   if (util_size_to_byte (&val, size_unit) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  if (!(val < 18446744073709551616.0))
+    {
+      /* the value with its unit, "inf" included, is out of the range of UINT64 (2^64), so it cannot be converted */
+      return ER_FAILED;
+    }
+
+  /* Only a positive value less than one byte is refused: it would become 0, which means "off" or "default" for some
+   * parameters ("0.5"). A value of one byte or more keeps its integer part, as before, so that existing settings such
+   * as "0.3G" (322122547.2 bytes) keep working; "1.5" still becomes 1. */
+  if (val > 0 && val < 1.0)
     {
       return ER_FAILED;
     }
@@ -1244,6 +1289,17 @@ util_time_to_msec (double *pre, const char *post)
     }
 
   return NO_ERROR;
+}
+
+/*
+ * util_is_time_unit () - whether a string is a time unit that util_time_to_msec () knows
+ */
+static bool
+util_is_time_unit (const char *unit)
+{
+  double unused = 0;
+
+  return util_time_to_msec (&unused, unit) == NO_ERROR;
 }
 
 /*
@@ -1309,16 +1365,9 @@ util_time_string_to_msec (INT64 * msec_num, char *time_str)
     }
   *msec_num = 0;
 
-  val = strtod (time_str, &end);
-  if (end == time_str)
+  if (util_read_unit_number (time_str, &val, &end) != NO_ERROR)
     {
       return ER_FAILED;
-    }
-
-  if (val < 0)
-    {
-      *msec_num = (INT64) val;
-      return NO_ERROR;
     }
 
   if (*end != '\0')
@@ -1330,7 +1379,41 @@ util_time_string_to_msec (INT64 * msec_num, char *time_str)
       time_unit = default_unit;
     }
 
+  if (val < 0)
+    {
+      /* a negative value is a mark such as -1 (infinite) and is kept as it is, without its unit; the unit must
+       * still be a valid one, and the value must be an integer, or "-0.5" becomes 0 (no wait) */
+      if (!util_is_time_unit (time_unit))
+	{
+	  return ER_FAILED;
+	}
+      if (val != floor (val))
+	{
+	  return ER_FAILED;
+	}
+      if (val < -9223372036854775808.0)
+	{
+	  /* out of the range of INT64 (-2^63), so it cannot be converted */
+	  return ER_FAILED;
+	}
+      *msec_num = (INT64) val;
+      return NO_ERROR;
+    }
+
   if (util_time_to_msec (&val, time_unit) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  if (!(val < 9223372036854775808.0))
+    {
+      /* the value with its unit, "inf" included, is out of the range of INT64 (2^63), so it cannot be converted */
+      return ER_FAILED;
+    }
+
+  /* Only a positive value less than one millisecond is refused, as for a size: it would become 0 ("0.5" for
+   * lock_timeout would be no wait). A value of one millisecond or more keeps its integer part, as before. */
+  if (val > 0 && val < 1.0)
     {
       return ER_FAILED;
     }
@@ -1427,3 +1510,95 @@ util_get_table_list_from_file (char *fname, dynamic_array * darray)
 
   return NO_ERROR;
 }
+
+#if !defined (SERVER_MODE)
+/*
+ * util_login_as_dba () - log in as DBA and restart the client
+ *   return: NO_ERROR, or the error the restart ended with
+ *   program_name(in): the utility's name
+ *   db_name(in): the database
+ *   password(in): the DBA password, or NULL for none
+ */
+static int
+util_login_as_dba (const char *program_name, const char *db_name, const char *password)
+{
+  int error;
+
+  /* a password given is checked even where none is needed, so that a wrong one is never taken */
+  if (password == NULL)
+    {
+      AU_DISABLE_PASSWORDS ();
+    }
+  else
+    {
+      AU_ENABLE_PASSWORDS ();
+    }
+
+  error = db_login ("DBA", password);
+  if (error == NO_ERROR)
+    {
+      error = db_restart (program_name, TRUE, db_name);
+    }
+
+  return error;
+}
+
+/*
+ * util_restart_as_dba () - log in as DBA and restart the client of an admin utility
+ *   return: NO_ERROR, or the error the restart ended with
+ *   program_name(in): the utility's name
+ *   db_name(in): the database, as db@host for a server on another host
+ *   dba_password(in): the DBA password the utility was given, or NULL
+ *   client_type(in): the admin client type to register as
+ *
+ * Note: the server takes an admin utility without the DBA password only from
+ *   its own host or an HA node; from anywhere else it needs the password. When
+ *   none was given, it is asked for on the terminal, once per process while
+ *   the server takes it; with no terminal, the error is returned at once.
+ */
+int
+util_restart_as_dba (const char *program_name, const char *db_name, const char *dba_password, int client_type)
+{
+  /* a password typed on the terminal that the server took, for the next connection of this process */
+  static char typed_password[AU_MAX_PASSWORD_BUF + 1] = { '\0' };
+  char entered[AU_MAX_PASSWORD_BUF + 1] = { '\0' };
+  const char *password;
+  char *prompted;
+  int error;
+
+  password = (dba_password != NULL && dba_password[0] != '\0') ? dba_password : NULL;
+  if (password == NULL && typed_password[0] != '\0')
+    {
+      /* a utility that connects again, such as applyinfo -i, does not ask twice */
+      password = typed_password;
+    }
+
+  db_set_client_type (client_type);
+  error = util_login_as_dba (program_name, db_name, password);
+  if (error != NO_ERROR && password == typed_password)
+    {
+      /* refused now: forget it, so that a later connection asks again */
+      memset (typed_password, 0, sizeof (typed_password));
+    }
+
+  if (error == ER_AU_REJECT_LOGIN && use_console_password && password == NULL && isatty (fileno (stdin)))
+    {
+      prompted = getpass (utility_get_generic_message (MSGCAT_UTIL_GENERIC_DBA_PASSWORD));
+      if (prompted != NULL && prompted[0] != '\0')
+	{
+	  strncpy_bufsize (entered, prompted);
+	  memset (prompted, 0, strlen (prompted));
+	  password = entered;
+	}
+      error = util_login_as_dba (program_name, db_name, password);
+      if (error == NO_ERROR && password == entered)
+	{
+	  /* only a password the server took is kept for the next connection */
+	  strncpy_bufsize (typed_password, entered);
+	}
+      memset (entered, 0, sizeof (entered));
+    }
+
+  return error;
+}
+#endif /* !SERVER_MODE */

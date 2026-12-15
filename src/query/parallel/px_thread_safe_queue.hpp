@@ -17,7 +17,7 @@
  */
 
 /*
- * px_thread_safe_queue.hpp - thread safe queue with slot-based MPMC structure
+ * px_thread_safe_queue.hpp - bounded lock-free MPMC ring queue with Dekker condvar fallback
  */
 
 #ifndef _PX_THREAD_SAFE_QUEUE_HPP_
@@ -34,13 +34,12 @@
 namespace parallel_query
 {
   template<typename T>
-  struct slot
+  struct alignas (64) slot
   {
-    T data;
     std::atomic<std::uint64_t> sequence;
-    std::atomic<bool> ready;
+    T data;
 
-    slot() : sequence (0), ready (false) {}
+    slot () : sequence (0), data () {}
   };
 
   template<typename T>
@@ -48,30 +47,43 @@ namespace parallel_query
   {
     public:
       explicit thread_safe_queue (std::size_t capacity = 1024);
-      ~thread_safe_queue();
-      bool push (const T &value, const interrupt &interrupt_check = interrupt());
-      bool pop (T &value, const interrupt &interrupt_check = interrupt());
+      ~thread_safe_queue ();
+
+      thread_safe_queue (const thread_safe_queue &) = delete;
+      thread_safe_queue &operator= (const thread_safe_queue &) = delete;
+
+      bool push (const T &value, const interrupt &interrupt_check = interrupt ());
+      bool pop (T &value, const interrupt &interrupt_check = interrupt ());
       bool try_push (const T &value);
       bool try_pop (T &value);
-      void push_last();
-      bool is_empty() const;
-      bool is_full() const;
-      std::size_t size() const;
-      std::size_t capacity() const;
-      void reset_queue();
+      void push_last ();
+      void abort ();
+      bool is_push_completed () const;
+      bool is_aborted () const;
+      bool is_empty () const;
+      bool is_full () const;
+      std::size_t size () const;
+      std::size_t capacity () const;
+      void reset_queue ();
+
     private:
       std::vector<slot<T>> m_slots;
-      std::atomic<std::uint64_t> m_enqueue_pos;
-      std::atomic<std::uint64_t> m_dequeue_pos;
-      std::atomic<bool> m_push_completed;
-      std::atomic<bool> m_resetting;
       std::size_t m_capacity;
+      std::size_t m_mask;
+
+      alignas (64) std::atomic<std::uint64_t> m_enqueue_pos;
+      alignas (64) std::atomic<std::uint64_t> m_dequeue_pos;
+      alignas (64) std::atomic<std::uint32_t> m_empty_waiters;
+      alignas (64) std::atomic<std::uint32_t> m_full_waiters;
+      alignas (64) std::atomic<bool> m_push_completed;
+      std::atomic<bool> m_aborted;
+
       mutable std::mutex m_mutex;
       std::condition_variable m_not_empty;
       std::condition_variable m_not_full;
 
-      bool try_push_fast (const T &value);
-      bool try_pop_fast (T &value);
+      bool try_push_core (const T &value, bool &closed_or_aborted, bool lock_held);
+      bool try_pop_core (T &value, bool &eof_or_aborted, bool lock_held);
       bool push_slow (const T &value, const interrupt &interrupt_check);
       bool pop_slow (T &value, const interrupt &interrupt_check);
   };

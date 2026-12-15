@@ -30,9 +30,13 @@
 #include <thread>
 #include <vector>
 
+#include "error_context.hpp"
+#include "error_manager.h"
 #include "file_manager.h"
+#include "log_impl.h"
 #include "page_buffer.h"
 #include "storage_common.h"
+#include "thread_manager.hpp"
 #include "xserver_interface.h"
 #include "oos_file.hpp"
 #include "test_oos_common.hpp"
@@ -60,8 +64,9 @@ namespace
   }
 
   // num_other_high_best must also be zeroed, or the tier-3 sync scan refills the hints and the
-  // insert never reaches the growth path.
-  void simulate_hint_loss (const VFID &oos_vfid)
+  // insert never reaches the growth path. force_sync_scan instead sets num_other_high_best / num_pages
+  // above the sync threshold, so the next search misses the hints and runs the sync scan first.
+  void simulate_hint_loss (const VFID &oos_vfid, bool force_sync_scan = false)
   {
     (void) bridge_oos_stats_del_bestspace_by_vfid (thread_p, &oos_vfid);
 
@@ -85,6 +90,12 @@ namespace
     oos_hdr->estimates.head_second_best = 0;
     oos_hdr->estimates.tail_second_best = 0;
     oos_hdr->estimates.num_other_high_best = 0;
+    if (force_sync_scan)
+      {
+	// Only the sync scan sets these estimates, so the header may still hold zeros.
+	oos_hdr->estimates.num_pages = 1;
+	oos_hdr->estimates.num_other_high_best = 1;
+      }
 
     LOG_DATA_ADDR addr;
     addr.vfid = NULL;
@@ -138,6 +149,57 @@ namespace
 
   // Leave no committed orphan file behind: a later binary's file-tracker dump would try to
   // resolve this file's synthetic owner class OID against a non-heap page and assert.
+  struct claim_result
+  {
+    int error;
+    int errid;
+  };
+
+  // A growth step on another thread, as a second grower of the same file. The thread needs an error context of its
+  // own, and the interrupt check reads the thread's entry (the SA-mode entry that every thread of this test shares).
+  std::future<claim_result> start_concurrent_growth (const VFID &oos_vfid)
+  {
+    return std::async (std::launch::async, [oos_vfid] ()
+    {
+      cuberr::context er_context (true);
+      cubthread::set_thread_local_entry (*thread_p);
+      int error = oos_test_reclaim_claim_growth (thread_p, oos_vfid);
+      claim_result result { error, er_errid () };
+      cubthread::clear_thread_local_entry ();
+      return result;
+    });
+  }
+
+  // Waits until a grower waits for the growth lock, or the grower has returned, and returns the waiter count it
+  // saw. Assert on that value: the count drops to 0 each time a waiter wakes up to check for an interrupt, so a
+  // later read can miss a grower that still waits.
+  template <typename T>
+  int wait_for_growth_waiter (std::future<T> &grower)
+  {
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (5);
+    int waiters = oos_test_reclaim_waiter_count ();
+    while (waiters == 0
+	   && grower.wait_for (std::chrono::milliseconds (0)) == std::future_status::timeout
+	   && std::chrono::steady_clock::now () < deadline)
+      {
+	std::this_thread::yield ();
+	waiters = oos_test_reclaim_waiter_count ();
+      }
+    return waiters;
+  }
+
+  void raise_interrupt ()
+  {
+    ASSERT_TRUE (logtb_set_tran_index_interrupt (thread_p, LOG_FIND_THREAD_TRAN_INDEX (thread_p), true));
+  }
+
+  // Reads the interrupt flag of the transaction and clears it.
+  bool take_interrupt ()
+  {
+    bool continue_checking = true;
+    return logtb_is_interrupted (thread_p, true, &continue_checking);
+  }
+
   void remove_file_and_commit (const VFID &oos_vfid)
   {
     ASSERT_EQ (oos_remove_file (thread_p, oos_vfid), NO_ERROR);
@@ -216,23 +278,111 @@ TEST (OosGrowthSweepTest, ConcurrentGrowerWaitsForActiveSweep)
   oos_test_reclaim_force_sweep_in_progress (oos_vfid);
   auto concurrent_sweep = std::async (std::launch::async, [&] ()
   {
-    return oos_test_reclaim_claim_growth (oos_vfid);
+    return oos_test_reclaim_claim_growth (thread_p, oos_vfid);
   });
 
-  const auto waiter_deadline = std::chrono::steady_clock::now () + std::chrono::seconds (1);
-  while (oos_test_reclaim_waiter_count () == 0
-	 && concurrent_sweep.wait_for (std::chrono::milliseconds (0)) == std::future_status::timeout
-	 && std::chrono::steady_clock::now () < waiter_deadline)
-    {
-      std::this_thread::yield ();
-    }
-
-  EXPECT_EQ (oos_test_reclaim_waiter_count (), 1);
+  EXPECT_EQ (wait_for_growth_waiter (concurrent_sweep), 1);
   EXPECT_EQ (concurrent_sweep.wait_for (std::chrono::milliseconds (0)), std::future_status::timeout)
       << "a concurrent grower bypassed the active reclaim sweep";
 
   oos_test_reclaim_release_sweep (oos_vfid);
   ASSERT_EQ (concurrent_sweep.get (), NO_ERROR);
+
+  remove_file_and_commit (oos_vfid);
+}
+
+// CBRD-28036: a grower that waits for another grower of the same file stops waiting on a query cancel or a
+// server shutdown (both raise the transaction's interrupt). It leaves without the growth lock, and the lock
+// stays with the grower that holds it.
+TEST (OosGrowthSweepTest, InterruptStopsAGrowerWaitingForTheGrowthLock)
+{
+  VFID oos_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+  ASSERT_FALSE (take_interrupt ());
+
+  oos_test_reclaim_force_sweep_in_progress (oos_vfid);
+  auto waiter = start_concurrent_growth (oos_vfid);
+  ASSERT_EQ (wait_for_growth_waiter (waiter), 1);
+
+  const auto interrupted_at = std::chrono::steady_clock::now ();
+  raise_interrupt ();
+  ASSERT_EQ (waiter.wait_for (std::chrono::seconds (5)), std::future_status::ready)
+      << "the waiter did not respond to the interrupt while the growth lock was held";
+  // The waiter checks for an interrupt every 100 ms. The limit allows for a slow test machine, but it fails a
+  // response that takes seconds.
+  const auto response_ms = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now ()
+			   - interrupted_at).count ();
+  EXPECT_LT (response_ms, 1000) << "the waiter took " << response_ms << " ms to respond to the interrupt";
+  const claim_result result = waiter.get ();
+  EXPECT_EQ (result.error, ER_INTERRUPTED);
+  EXPECT_EQ (result.errid, ER_INTERRUPTED);
+  EXPECT_EQ (oos_test_reclaim_waiter_count (), 0);
+  EXPECT_FALSE (take_interrupt ()) << "the waiter that reported the interrupt did not clear it";
+
+  // The growth lock is still held: a new grower waits for it again.
+  auto next_grower = start_concurrent_growth (oos_vfid);
+  EXPECT_EQ (wait_for_growth_waiter (next_grower), 1);
+  EXPECT_EQ (next_grower.wait_for (std::chrono::milliseconds (0)), std::future_status::timeout)
+      << "the interrupted waiter released the growth lock of another grower";
+
+  oos_test_reclaim_release_sweep (oos_vfid);
+  ASSERT_EQ (next_grower.wait_for (std::chrono::seconds (5)), std::future_status::ready);
+  EXPECT_EQ (next_grower.get ().error, NO_ERROR);
+
+  // The lock is free again: a grower on this thread takes it without waiting.
+  EXPECT_EQ (oos_test_reclaim_claim_growth (thread_p, oos_vfid), NO_ERROR);
+
+  remove_file_and_commit (oos_vfid);
+}
+
+TEST (OosGrowthSweepTest, InterruptRaisedBeforeTheWaitStopsTheGrowerAtOnce)
+{
+  VFID oos_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+  ASSERT_FALSE (take_interrupt ());
+
+  oos_test_reclaim_force_sweep_in_progress (oos_vfid);
+  raise_interrupt ();
+  auto waiter = start_concurrent_growth (oos_vfid);
+  ASSERT_EQ (waiter.wait_for (std::chrono::seconds (5)), std::future_status::ready);
+  const claim_result result = waiter.get ();
+  EXPECT_EQ (result.error, ER_INTERRUPTED);
+  EXPECT_EQ (result.errid, ER_INTERRUPTED);
+  EXPECT_EQ (oos_test_reclaim_waiter_count (), 0);
+
+  oos_test_reclaim_release_sweep (oos_vfid);
+
+  // A free growth lock is taken even with an interrupt pending: only a wait checks for one.
+  raise_interrupt ();
+  EXPECT_EQ (oos_test_reclaim_claim_growth (thread_p, oos_vfid), NO_ERROR);
+  EXPECT_TRUE (take_interrupt ());
+
+  remove_file_and_commit (oos_vfid);
+}
+
+// A thread that must not be interrupted keeps waiting until the grower releases the lock.
+TEST (OosGrowthSweepTest, GrowerThatIgnoresInterruptsWaitsForTheRelease)
+{
+  VFID oos_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+  ASSERT_FALSE (take_interrupt ());
+
+  const bool save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
+  oos_test_reclaim_force_sweep_in_progress (oos_vfid);
+  raise_interrupt ();
+  auto waiter = start_concurrent_growth (oos_vfid);
+  EXPECT_EQ (wait_for_growth_waiter (waiter), 1);
+
+  // Several wait periods pass without the waiter leaving.
+  EXPECT_EQ (waiter.wait_for (std::chrono::milliseconds (500)), std::future_status::timeout)
+      << "a grower that must not be interrupted stopped waiting";
+
+  oos_test_reclaim_release_sweep (oos_vfid);
+  ASSERT_EQ (waiter.wait_for (std::chrono::seconds (5)), std::future_status::ready);
+  EXPECT_EQ (waiter.get ().error, NO_ERROR);
+
+  (void) logtb_set_check_interrupt (thread_p, save_check_interrupt);
+  EXPECT_TRUE (take_interrupt ()) << "the interrupt was consumed by a grower that ignores interrupts";
 
   remove_file_and_commit (oos_vfid);
 }
@@ -635,34 +785,6 @@ TEST (OosGrowthSweepTest, StaleBadPageIdErrorDoesNotStrandABusyPage)
   remove_file_and_commit (oos_vfid);
 }
 
-// A failed lookup of the header page does not fail the INSERT: the file grows by one page, as when a reuse step
-// fails. Only an interrupt fails it (PR #8493 review).
-TEST (OosGrowthSweepTest, FailedHeaderLookupAllocatesInsteadOfFailingTheInsert)
-{
-  VFID oos_vfid;
-  ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
-
-  OID first_oid = OID_INITIALIZER;
-  ASSERT_EQ (insert_page_filling_record (oos_vfid, first_oid), NO_ERROR);
-  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
-  ASSERT_EQ (count_user_pages (oos_vfid), 2);
-
-  oos_test_fail_next_header_lookup (ER_GENERIC_ERROR);
-  OID grown_oid = OID_INITIALIZER;
-  ASSERT_EQ (insert_page_filling_record (oos_vfid, grown_oid), NO_ERROR) << "a failed header lookup failed the insert";
-  ASSERT_EQ (count_user_pages (oos_vfid), 3);
-  assert_value_intact (grown_oid);
-
-  oos_test_fail_next_header_lookup (ER_INTERRUPTED);
-  OID interrupted_oid = OID_INITIALIZER;
-  EXPECT_NE (insert_page_filling_record (oos_vfid, interrupted_oid), NO_ERROR) << "an interrupt must fail the insert";
-  oos_test_fail_next_header_lookup (NO_ERROR);
-  er_clear ();
-  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
-
-  remove_file_and_commit (oos_vfid);
-}
-
 // ADR-0010 consequence 5: a delete that leaves records on its page arms nothing, so the next growth
 // checks no page.
 TEST (OosGrowthSweepTest, DeleteThatEmptiesNoPageCostsGrowthNothing)
@@ -959,6 +1081,79 @@ TEST (OosGrowthSweepTest, EmptyPageWithDeadSlotsIsReinitializedForALargeChunk)
   ASSERT_EQ (retry_oid.pageid, small_oids[0].pageid);
 
   remove_file_and_commit (oos_vfid);
+}
+
+// CBRD-28017: oos_find_best_page fixes the file's stats header before it looks for space. A failed fix
+// (interrupt, query timeout, latch timeout, I/O error) must fail the INSERT with that error, not fall
+// through to growth: the file must not grow, and the error must reach the caller.
+//
+// fail_refix fails the re-fix after the bestspace sync scan instead of the first fix: the first fix
+// succeeds, the hints miss, and num_other_high_best forces the sync scan.
+namespace
+{
+  void expect_header_fix_error_fails_insert (int injected_error, bool fail_refix = false)
+  {
+    VFID oos_vfid;
+    ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+
+    OID live_oid = OID_INITIALIZER;
+    ASSERT_EQ (insert_page_filling_record (oos_vfid, live_oid), NO_ERROR);
+    ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+    ASSERT_EQ (count_user_pages (oos_vfid), 2);
+
+    if (fail_refix)
+      {
+	simulate_hint_loss (oos_vfid, true);
+      }
+
+    er_clear ();
+    oos_test_fail_next_find_best_page_header_fix (injected_error, fail_refix ? 1 : 0);
+    OID failed_oid = OID_INITIALIZER;
+    const int insert_error = insert_page_filling_record (oos_vfid, failed_oid);
+    const int reported_error = er_errid ();
+    er_clear ();
+    // A search that never reached the armed fix leaves the hook armed; disarm it for later tests.
+    oos_test_fail_next_find_best_page_header_fix (NO_ERROR);
+    EXPECT_EQ (insert_error, injected_error) << "the header fix error did not reach the caller";
+    EXPECT_EQ (reported_error, injected_error) << "the error area lost the header fix error";
+    EXPECT_EQ (count_user_pages (oos_vfid), 2) << "a failed header fix fell through to growth";
+    ASSERT_EQ (xtran_server_abort (thread_p), TRAN_UNACTIVE_ABORTED);
+
+    // The fault was one-shot: the next INSERT finds the header and grows normally.
+    OID retry_oid = OID_INITIALIZER;
+    ASSERT_EQ (insert_page_filling_record (oos_vfid, retry_oid), NO_ERROR);
+    ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+    ASSERT_EQ (count_user_pages (oos_vfid), 3);
+    assert_value_intact (live_oid);
+    assert_value_intact (retry_oid);
+
+    remove_file_and_commit (oos_vfid);
+  }
+} // namespace
+
+TEST (OosGrowthSweepTest, HeaderFixInterruptFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_INTERRUPTED);
+}
+
+TEST (OosGrowthSweepTest, HeaderFixLatchTimeoutFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_PAGE_LATCH_TIMEDOUT);
+}
+
+TEST (OosGrowthSweepTest, HeaderFixGenericErrorFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_GENERIC_ERROR);
+}
+
+TEST (OosGrowthSweepTest, HeaderRefixInterruptFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_INTERRUPTED, true);
+}
+
+TEST (OosGrowthSweepTest, HeaderRefixLatchTimeoutFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_PAGE_LATCH_TIMEDOUT, true);
 }
 
 int main (int argc, char **argv)
