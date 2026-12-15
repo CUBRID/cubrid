@@ -10350,6 +10350,8 @@ ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
@@ -10539,6 +10541,8 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
@@ -10587,6 +10591,8 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
