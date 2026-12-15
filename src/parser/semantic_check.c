@@ -182,6 +182,7 @@ static PT_NODE *pt_find_aggregate_analytic_post (PARSER_CONTEXT * parser, PT_NOD
 						 int *continue_walk);
 static PT_NODE *pt_find_aggregate_analytic_in_where (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_find_method_call (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+static PT_NODE *pt_find_hierarchical_op (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static void pt_check_attribute_domain (PARSER_CONTEXT * parser, PT_NODE * attr_defs, PT_MISC_TYPE class_type,
 				       const char *self, const bool reuse_oid, PT_NODE * stmt);
 static void pt_check_mutable_attributes (PARSER_CONTEXT * parser, DB_OBJECT * cls, PT_NODE * attr_defs);
@@ -236,6 +237,7 @@ static void pt_check_into_clause (PARSER_CONTEXT * parser, PT_NODE * qry);
 static PT_NODE *pt_check_into_clause_in_set_operand (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 						     int *continue_walk);
 static void pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt);
+static void pt_mark_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * select);
 static int pt_normalize_path (PARSER_CONTEXT * parser, REFPTR (char, c));
 static int pt_json_str_codeset_normalization (PARSER_CONTEXT * parser, REFPTR (char, c));
 static int pt_check_json_table_node (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -4198,6 +4200,16 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 	  goto end;
 	}
 
+      /* LEVEL and the like have no value outside a hierarchical query */
+      node_ptr = NULL;
+      (void) parser_walk_tree (parser, default_value, pt_find_hierarchical_op, &node_ptr, NULL, NULL);
+      if (node_ptr != NULL)
+	{
+	  PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_EXPR_NOT_ALLOWED,
+		      pt_show_binopcode (node_ptr->info.expr.op));
+	  goto end;
+	}
+
       result = pt_semantic_type (parser, data_default, NULL);
       if (result != NULL)
 	{
@@ -4432,6 +4444,29 @@ pt_find_method_call (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *co
     )
     {
       *sp = tree;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return tree;
+}
+
+/*
+ * pt_find_hierarchical_op () - search for an operator that only a hierarchical query can evaluate
+ *
+ * result	  : parser tree node
+ * parser(in)	  : parser
+ * tree(in)	  : parser tree node
+ * arg(in/out)	  : the operator node found, if any
+ * continue_walk  : Continue walk.
+ */
+static PT_NODE *
+pt_find_hierarchical_op (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  PT_NODE **found = (PT_NODE **) arg;
+
+  if (PT_IS_EXPR_NODE (tree) && PT_REQUIRES_HIERARCHICAL_QUERY (tree->info.expr.op))
+    {
+      *found = tree;
       *continue_walk = PT_STOP_WALK;
     }
 
@@ -11232,6 +11267,78 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
 }
 
 /*
+ * pt_mark_click_counter_targets () - mark the specs whose rows the click counters of a SELECT list change
+ *   return:  none
+ *   parser(in): the parser context
+ *   select(in): a select statement
+ *
+ * Note: mq_translate_tree () checks UPDATE on the marked specs, and mq_translate_helper () rejects a click counter
+ *       whose target spec at the end of the translation is not marked.
+ */
+static void
+pt_mark_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * select)
+{
+  PT_NODE *from = select->info.query.q.select.from;
+  PT_NODE *col, *spec, *top_spec, *entity;
+  bool is_path_spec;
+
+  for (col = select->info.query.q.select.list; col != NULL; col = col->next)
+    {
+      if (col->node_type != PT_EXPR || (col->info.expr.op != PT_INCR && col->info.expr.op != PT_DECR))
+	{
+	  continue;
+	}
+
+      spec = pt_find_click_counter_spec (parser, select, col->info.expr.arg1);
+      if (spec == NULL)
+	{
+	  goto not_permitted;
+	}
+
+      is_path_spec = true;
+      for (top_spec = from; top_spec != NULL; top_spec = top_spec->next)
+	{
+	  if (top_spec == spec)
+	    {
+	      is_path_spec = false;
+	      break;
+	    }
+	  if (pt_find_entity (parser, top_spec->info.spec.path_entities, spec->info.spec.id) == spec)
+	    {
+	      break;
+	    }
+	}
+
+      if (top_spec != NULL && top_spec->info.spec.meta_class == PT_META_CLASS)
+	{
+	  if (!is_path_spec)
+	    {
+	      goto not_permitted;
+	    }
+	  /* mq_translate_tree () checks the path specs of a class spec (FROM CLASS) only when the class spec is marked */
+	  top_spec->info.spec.flag = (PT_SPEC_FLAG) (top_spec->info.spec.flag | PT_SPEC_FLAG_CLICK_COUNTER_TARGET);
+	}
+
+      /* the mark of a path spec is not moved to the base specs of a view, so a path to a view object is rejected */
+      for (entity = spec->info.spec.flat_entity_list; is_path_spec && entity != NULL; entity = entity->next)
+	{
+	  if (db_is_vclass (entity->info.name.db_object) > 0)
+	    {
+	      goto not_permitted;
+	    }
+	}
+
+      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_CLICK_COUNTER_TARGET);
+    }
+
+  return;
+
+not_permitted:
+  PT_ERRORf (parser, col, "Attribute of derived class is not permitted in %s()",
+	     (col->info.expr.op == PT_INCR ? "INCR" : "DECR"));
+}
+
+/*
  * pt_check_semi_anti_join () - enforce v1 SEMI/ANTI JOIN semantic rules:
  *      (1) the ON predicate must reference the outer (left) side;
  *      (2) inner columns may not be referenced outside the join's own ON predicate.
@@ -11369,10 +11476,16 @@ pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	      }
 	  }
 
-	/* Check derived tables and other specs' ON conditions; only this spec's own ON is exempt. */
+	/* Check derived tables and other specs' ON conditions; only this spec's own ON is exempt. This spec's own
+	 * derived table is skipped as well: it cannot refer to this spec, and the names bound to this spec in it
+	 * are the column definitions of a JSON_TABLE or a DBLink table. */
 	for (other = from; other != NULL && !info.found_inner; other = other->next)
 	  {
-	    if (other != spec && other->info.spec.on_cond != NULL)
+	    if (other == spec)
+	      {
+		continue;
+	      }
+	    if (other->info.spec.on_cond != NULL)
 	      {
 		(void) parser_walk_tree (parser, other->info.spec.on_cond, pt_semi_anti_ref_pre, &info, NULL, NULL);
 	      }
@@ -11746,8 +11859,7 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
       /* try to coerce insert_values into types indicated by insert_attributes. A remote target with its columns,
        * in the derived dblink table shape, gets the count check the function does. */
-      if (node && node->info.insert.spec && (node->info.insert.spec->info.spec.remote_server_name == NULL
-					     || PT_SPEC_IS_DERIVED (node->info.insert.spec)))
+      if (node && node->info.insert.spec && !PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (node->info.insert.spec))
 	{
 	  pt_coerce_insert_values (parser, node);
 	}
@@ -11964,6 +12076,8 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  top_node->flag.is_click_counter = 1;
 	  node->flag.is_click_counter = 1;
 	}
+
+      pt_mark_click_counter_targets (parser, node);
 
       /* check the group by */
       if (pt_check_group_by (parser, node) != NO_ERROR)
@@ -12248,9 +12362,10 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
       pt_no_double_updates (parser, node);
 
-      /* check destination derived table */
+      /* check destination derived table. A remote target with its columns is in the derived dblink
+       * table shape. */
       entity = node->info.merge.into;
-      if (entity->info.spec.derived_table != NULL)
+      if (entity->info.spec.derived_table != NULL && entity->info.spec.remote_server_name == NULL)
 	{
 	  PT_ERRORm (parser, entity, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_MERGE_DERIVED_TABLE);
 	  break;
@@ -12272,6 +12387,18 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  if (entity->info.spec.id != node->info.merge.into->info.spec.id)
 	    {
 	      PT_ERRORm (parser, t_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_MERGE_CANT_AFFECT_SOURCE_TABLE);
+	      break;
+	    }
+	  /* A remote target's ENUM column is here without its elements, as DBLink cannot read the
+	   * type. Type checking fails with an internal error when it turns a literal into such an
+	   * ENUM. Any other value passes it, and the remote takes it into the ENUM. So does a
+	   * NULL. */
+	  if (entity->info.spec.remote_server_name != NULL && t_node->type_enum == PT_TYPE_ENUMERATION
+	      && ea.rhs != NULL && ea.rhs->node_type == PT_VALUE && ea.rhs->type_enum != PT_TYPE_NULL)
+	    {
+	      PT_ERRORf (parser, ea.rhs,
+			 "dblink: remote MERGE with a local source cannot set an ENUM target column to a literal, as "
+			 "the ENUM's elements are not known here; %s", pt_short_print (parser, ea.assignment));
 	      break;
 	    }
 	}
@@ -12309,8 +12436,10 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
       node = pt_semantic_type (parser, node, info);
 
-      /* try to coerce insert_values into types indicated by insert_attributes */
-      if (node && node->info.merge.into && node->info.merge.into->info.spec.remote_server_name == NULL)
+      /* try to coerce insert_values into types indicated by insert_attributes. A remote target
+       * with its columns, in the derived dblink table shape, gets its values coerced, as a local
+       * target's are. */
+      if (node && node->info.merge.into && !PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (node->info.merge.into))
 	{
 	  pt_coerce_insert_values (parser, node);
 	}
@@ -13138,11 +13267,133 @@ pt_dblink_update_fold_driving_values (PARSER_CONTEXT * parser, PT_NODE * subq)
 }
 
 /*
+ * pt_bind_remote_dml_subq () - Bind the source SELECT of a remote MERGE with a local source, which
+ *   the sink evaluates stand-alone: run the same steps a top-level SELECT receives
+ *   (pt_resolve_names -> pt_check_where -> pt_mark_union_leaf_nodes -> pt_semantic_check_local ->
+ *   mq_translate). The SELECT is built after the statement is resolved, so it is not resolved with
+ *   the statement.
+ *   return: the translated subquery, or NULL on failure (parser error already set)
+ *   parser(in)         : parser context
+ *   subq(in)            : the source SELECT
+ *   sc_info_ptr(in/out) : semantic check info; top_node is set to subq for the duration, then restored
+ *   fail_msg(in)        : PT_INTERNAL_ERROR message if mq_translate returns NULL without setting an error
+ */
+static PT_NODE *
+pt_bind_remote_dml_subq (PARSER_CONTEXT * parser, PT_NODE * subq, SEMANTIC_CHK_INFO * sc_info_ptr, const char *fail_msg)
+{
+  PT_NODE *saved_top = sc_info_ptr->top_node;
+
+  pt_resolve_names (parser, subq, sc_info_ptr);
+  if (pt_has_error (parser))
+    {
+      return NULL;
+    }
+
+  sc_info_ptr->top_node = subq;
+  subq = pt_check_where (parser, subq);
+  if (subq != NULL && !pt_has_error (parser))
+    {
+      subq = parser_walk_tree (parser, subq, pt_mark_union_leaf_nodes, NULL, pt_continue_walk, NULL);
+    }
+  if (subq != NULL && !pt_has_error (parser))
+    {
+      subq = parser_walk_tree (parser, subq, NULL, NULL, pt_semantic_check_local, sc_info_ptr);
+    }
+  if (subq != NULL && !pt_has_error (parser))
+    {
+      /* db_vdb.c skips the statement-level mq_translate for a remote DML, so the SELECT is
+       * translated here */
+      subq = pt_dblink_dml_translate_subq (parser, saved_top, subq, fail_msg);
+    }
+  sc_info_ptr->top_node = saved_top;
+
+  return pt_has_error (parser) ? NULL : subq;
+}
+
+/* the SELECT list pt_dblink_merge_add_select_col builds */
+typedef struct pt_dblink_merge_select_cols PT_DBLINK_MERGE_SELECT_COLS;
+struct pt_dblink_merge_select_cols
+{
+  PT_NODE *list;
+  bool out_of_memory;
+};
+
+/* A pt_dblink_merge_walk_binds callback. It appends the source column to the SELECT list being
+ * built, by its name alone. The list is bound over a copy of the source, so the column's own
+ * resolution does not carry over. */
+static void
+pt_dblink_merge_add_select_col (PARSER_CONTEXT * parser, PT_NODE * value, bool is_key, void *arg)
+{
+  PT_DBLINK_MERGE_SELECT_COLS *cols = (PT_DBLINK_MERGE_SELECT_COLS *) arg;
+  PT_NODE *name = pt_name (parser, value->info.name.original);
+
+  if (name == NULL)
+    {
+      cols->out_of_memory = true;
+      return;
+    }
+  cols->list = parser_append_node (name, cols->list);
+}
+
+/*
+ * pt_dblink_merge_source_select () - Build and bind the SELECT a remote MERGE with a local source
+ *   scans. It reads FROM a copy of the USING source taken before name resolution. It has one column
+ *   per bound source column, in pt_dblink_merge_walk_binds () order.
+ *   return: the bound SELECT, or NULL on failure (parser error set)
+ *   parser(in): parser context
+ *   merge(in): the statement's remote_stmt_as_written
+ *   from(in): the copy of the USING spec
+ *   sc_info_ptr(in/out): semantic check info, passed through to pt_bind_remote_dml_subq
+ *
+ * Note: The source alone is in the SELECT's FROM, so a column found by its name is the source's.
+ *   A column the walk reports was resolved to the source, so the name is found there again.
+ */
+static PT_NODE *
+pt_dblink_merge_source_select (PARSER_CONTEXT * parser, PT_NODE * merge, PT_NODE * from,
+			       SEMANTIC_CHK_INFO * sc_info_ptr)
+{
+  PT_DBLINK_MERGE_SELECT_COLS cols = { NULL, false };
+  PT_NODE *select;
+
+  (void) pt_dblink_merge_walk_binds (parser, merge, pt_dblink_merge_add_select_col, &cols);
+  if (pt_has_error (parser))
+    {
+      goto error_exit;
+    }
+  if (cols.out_of_memory)
+    {
+      PT_ERRORm (parser, merge, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      goto error_exit;
+    }
+  if (cols.list == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "remote MERGE: no value to bind from the source");
+      goto error_exit;
+    }
+  select = parser_new_node (parser, PT_SELECT);
+  if (select == NULL)
+    {
+      PT_ERRORm (parser, merge, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      goto error_exit;
+    }
+  select->info.query.q.select.list = cols.list;
+  select->info.query.q.select.from = from;
+
+  return pt_bind_remote_dml_subq (parser, select, sc_info_ptr, "remote MERGE: failed to translate the source");
+
+error_exit:
+  /* the list is not in a SELECT yet. from stays the caller's. */
+  parser_free_tree (parser, cols.list);
+  return NULL;
+}
+
+/*
  * pt_dblink_dml_sink_target () - Find the target of a remote DML that sends values to a sink.
  *   return: the target spec, or NULL when the statement is not such a sink
  *   node(in): a statement
  *
- * Note: A remote INSERT is such a sink only with a source SELECT.
+ * Note: A remote INSERT is such a sink only with a source SELECT. A remote MERGE is one with a
+ *   local source.
  */
 static PT_NODE *
 pt_dblink_dml_sink_target (PT_NODE * node)
@@ -13159,6 +13410,9 @@ pt_dblink_dml_sink_target (PT_NODE * node)
       break;
     case PT_UPDATE:
       spec = node->info.update.spec;
+      break;
+    case PT_MERGE:
+      spec = node->info.merge.into;
       break;
     default:
       break;
@@ -13238,7 +13492,7 @@ pt_dblink_dml_sink_subq (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * targ
  * Note: Such a literal goes out as written, and the remote need not read it alike. So no remote
  *   DML sink sends one. A literal inside a braced collection is not looked at.
  */
-static bool
+bool
 pt_dblink_dml_has_marked_literal (PT_NODE * value)
 {
   if (value == NULL)
@@ -13932,6 +14186,10 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   SEMANTIC_CHK_INFO *sc_info_ptr = info;
   bool save_donot_fold = false;
+  /* The copy of the USING that the source SELECT of a remote MERGE with a local source reads,
+   * taken before name resolution. It is set only on the statement's first check, so the steps it
+   * guards run once. */
+  PT_NODE *merge_src_from = NULL;
 
   assert (parser != NULL);
 
@@ -14044,6 +14302,18 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 		      sink_target->info.spec.remote_server_name->info.dblink_table.dml_no_col_list = true;
 		    }
 		  pt_gather_dblink_cols_in_dml_target (parser, node, sink_target);
+
+		  /* A remote MERGE with a local source scans a SELECT over its source. The SELECT
+		   * reads a copy of the USING taken before name resolution. */
+		  if (node->node_type == PT_MERGE)
+		    {
+		      merge_src_from = parser_copy_tree (parser, node->info.merge.using_clause);
+		      if (merge_src_from == NULL)
+			{
+			  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+			  break;
+			}
+		    }
 		}
 	    }
 	}
@@ -14066,7 +14336,8 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 	{
 	  PT_NODE *sink_target = pt_dblink_dml_sink_target (node);
 
-	  if (sink_target != NULL && PT_SPEC_IS_DERIVED (sink_target))
+	  /* A MERGE is judged after the type check, on its clauses as written (merge_src_from below) */
+	  if (sink_target != NULL && PT_SPEC_IS_DERIVED (sink_target) && node->node_type != PT_MERGE)
 	    {
 	      pt_dblink_dml_check_sink (parser, node, sink_target);
 	    }
@@ -14118,6 +14389,19 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 
 	  node = parser_walk_tree (parser, node, pt_mark_union_leaf_nodes, NULL, pt_continue_walk, NULL);
 
+	  if (merge_src_from != NULL && !pt_has_error (parser))
+	    {
+	      /* A remote MERGE with a local source sends its clauses as written. Type checking
+	       * below wraps a value in a CUBRID cast, turns a SET literal into a CUBRID literal
+	       * of the column type, and computes a constant expression ahead. Another vendor
+	       * may not take the result. */
+	      node->info.merge.remote_stmt_as_written = parser_copy_tree (parser, node);
+	      if (node->info.merge.remote_stmt_as_written == NULL)
+		{
+		  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		}
+	    }
+
 	  if (!pt_has_error (parser))
 	    {
 	      /* remove unnecessary variable */
@@ -14129,6 +14413,22 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 		  node = parser_walk_tree (parser, node, pt_expand_isnull_preds, node, NULL, NULL);
 		}
 	    }
+
+	  if (merge_src_from != NULL && node != NULL && !pt_has_error (parser))
+	    {
+	      /* A remote MERGE with a local source. The keys are checked on the statement, where
+	       * type checking marks a key that compares with a conversion. The gate reads the
+	       * clauses as they are sent, and the source SELECT is laid out from them too, as
+	       * XASL generation lays out the remote text. So the bound columns are the ones those
+	       * clauses name. */
+	      if (pt_dblink_merge_check_key_types (parser, node) == NO_ERROR
+		  && pt_dblink_merge_is_inscope (parser, node->info.merge.remote_stmt_as_written))
+		{
+		  node->info.merge.remote_source_select =
+		    pt_dblink_merge_source_select (parser, node->info.merge.remote_stmt_as_written, merge_src_from,
+						   sc_info_ptr);
+		}
+	    }
 	}
 
       /* A sink resolved with its target's columns is finished here, after the checks above. */
@@ -14136,7 +14436,7 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 	{
 	  PT_NODE *sink_target = pt_dblink_dml_sink_target (node);
 
-	  if (sink_target != NULL && PT_SPEC_IS_DERIVED (sink_target))
+	  if (sink_target != NULL && PT_SPEC_IS_DERIVED (sink_target) && node->node_type != PT_MERGE)
 	    {
 	      pt_dblink_dml_sink_finish (parser, node);
 	    }
@@ -16792,8 +17092,7 @@ pt_coerce_insert_values (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   if (stmt->node_type == PT_INSERT)
     {
-      if (stmt->info.insert.spec && stmt->info.insert.spec->info.spec.remote_server_name
-	  && !PT_SPEC_IS_DERIVED (stmt->info.insert.spec))
+      if (stmt->info.insert.spec && PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (stmt->info.insert.spec))
 	{
 	  assert (stmt->info.insert.spec->info.spec.remote_server_name->node_type == PT_DBLINK_TABLE_DML);
 	  return stmt;
@@ -16801,7 +17100,7 @@ pt_coerce_insert_values (PARSER_CONTEXT * parser, PT_NODE * stmt)
     }
   else if (stmt->node_type == PT_MERGE)
     {
-      if (stmt->info.merge.into && stmt->info.merge.into->info.spec.remote_server_name)
+      if (stmt->info.merge.into && PT_SPEC_IS_REMOTE_WITHOUT_COLUMNS (stmt->info.merge.into))
 	{
 	  assert (stmt->info.merge.into->info.spec.remote_server_name->node_type == PT_DBLINK_TABLE_DML);
 	  return stmt;
