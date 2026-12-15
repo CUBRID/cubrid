@@ -77,16 +77,15 @@ static int ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATT
 static int ldr_compare_storage_order (FILE * schema_file);
 static void get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args);
 /* *INDENT-OFF* */
+#if !defined (SA_MODE)
 static void print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *status);
-/* *INDENT-ON* */
-
 static void ldr_server_load (load_args * args, int *exit_status, bool * interrupted);
 static void register_signal_handlers ();
-/* *INDENT-OFF* */
 static int load_has_authorization (const std::string & class_name, DB_AUTH au_type);
-/* *INDENT-ON* */
 static int load_object_file (load_args * args, int *exit_status);
 static void print_er_msg ();
+#endif /* !SA_MODE */
+/* *INDENT-ON* */
 
 static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (std::string & file_name, int &num_files, int &error_code);
 static void ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num);
@@ -127,6 +126,7 @@ print_log_msg (int verbose, const char *fmt, ...)
 }
 
 /* *INDENT-OFF* */
+#if !defined (SA_MODE)
 void
 print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *status)
 {
@@ -148,8 +148,10 @@ print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *
 	}
     }
 }
+#endif /* !SA_MODE */
 /* *INDENT-ON* */
 
+#if !defined (SA_MODE)
 static void
 print_er_msg ()
 {
@@ -160,6 +162,7 @@ print_er_msg ()
 
   fprintf (stderr, "%s\n", er_msg ());
 }
+#endif /* !SA_MODE */
 
 /*
  * load_usage() - print an usage of the load-utility
@@ -1353,6 +1356,7 @@ get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
   args->no_logging_index = utility_get_option_bool_value (arg_map, LOAD_NO_LOGGING_INDEX_S);
 }
 
+#if !defined (SA_MODE)
 static void
 ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 {
@@ -1617,6 +1621,7 @@ load_object_file (load_args * args, int *exit_status)
   // here we are sure that object_file exists since it was validated by loaddb_internal function
   return split (args->periodic_commit, args->object_file, c_handler, b_handler);
 }
+#endif /* !SA_MODE */
 
 static T_SCHEMA_FILE_LIST_INFO **
 ldr_check_file_list (std::string & file_name, int &num_files, int &error_code)
