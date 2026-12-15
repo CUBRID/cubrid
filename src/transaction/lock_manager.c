@@ -6286,10 +6286,10 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
   bool can_timeout;
   int i, u, v, w, n;
   bool false_dd_cycle = false;
-#if defined(CUBRID_DEBUG)
   bool lock_holder_found = false;
   bool inact_trans_found = false;
   int tot_WFG_nodes;
+#if defined(CUBRID_DEBUG)
   int num_WFG_nodes;
   int WFG_nidx;
   int tran_index_area[20];
@@ -6316,9 +6316,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
   /*
    * check if current deadlock cycle is false deadlock cycle
    */
-#if defined(CUBRID_DEBUG)
   tot_WFG_nodes = 0;
-#endif /* CUBRID_DEBUG */
   if (TWFG_node[t].current == -1)
     {
       /* old WFG edge : remove it */
@@ -6348,9 +6346,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	    }
 	  else
 	    {
-#if defined(CUBRID_DEBUG)
 	      tot_WFG_nodes += 1;
-#endif /* CUBRID_DEBUG */
 	    }
 	}
     }
@@ -6386,9 +6382,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 		}
 	      else
 		{
-#if defined(CUBRID_DEBUG)
 		  tot_WFG_nodes += 1;
-#endif /* CUBRID_DEBUG */
 		}
 	    }
 	}
@@ -6438,8 +6432,8 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
       if (logtb_is_active (thread_p, tranid) == false)
 	{
 	  lk_Gl.victims[victim_count].tran_index = NULL_TRAN_INDEX;
-#if defined(CUBRID_DEBUG)
 	  inact_trans_found = true;
+#if defined(CUBRID_DEBUG)
 	  er_log_debug (ARG_FILE_LINE,
 			"Inactive transaction is found in a deadlock cycle\n(tran_index=%d, tranid=%d, state=%s)\n",
 			t, tranid, log_state_string (logtb_find_state (t)));
@@ -6454,7 +6448,6 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	  lk_Gl.victims[victim_count].can_timeout = LK_CAN_TIMEOUT (logtb_find_wait_msecs (t));
 	  victim_is_front_waiter = (!two_tran_cycle && lock_is_row_front_waiter (&TWFG_edge[TWFG_node[s].current]));
 	  lock_holder_found = true;
-#endif /* CUBRID_DEBUG */
 	}
     }
   else
@@ -6515,8 +6508,8 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	  victim_tran_index = lk_Gl.victims[victim_count].tran_index;
 	  if (logtb_is_active (thread_p, tranid) == false)	/* Must be active transaction. */
 	    {
-#if defined(CUBRID_DEBUG)
 	      inact_trans_found = true;
+#if defined(CUBRID_DEBUG)
 	      er_log_debug (ARG_FILE_LINE,
 			    "Inactive transaction is found in a deadlock cycle\n"
 			    "(tran_index=%d, tranid=%d, state=%s)\n", v, tranid,
@@ -6528,9 +6521,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	  else
 	    {
 	      victim_tranid = NULL_TRANID;
-#if defined(CUBRID_DEBUG)
 	      lock_holder_found = true;
-#endif /* CUBRID_DEBUG */
 	      can_timeout = LK_CAN_TIMEOUT (logtb_find_wait_msecs (v));
 	      is_front_waiter = (!two_tran_cycle
 				 && lock_is_row_front_waiter (&TWFG_edge[TWFG_node[TWFG_node[v].ancestor].current]));
@@ -6712,6 +6703,9 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
       TWFG_node[v].ancestor = -1;
       v = w;
     }
+  (void) lock_holder_found;
+  (void) inact_trans_found;
+  (void) tot_WFG_nodes;
 }
 #endif /* SERVER_MODE */
 

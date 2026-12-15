@@ -6874,7 +6874,7 @@ pt_to_pred_terms (PARSER_CONTEXT * parser, PT_NODE * terms, UINTPTR id, PRED_EXP
 static int
 regu_make_constant_vid (DB_VALUE * val, DB_VALUE ** dbvalptr)
 {
-  DB_OBJECT *vmop, *cls, *real_instance;
+  DB_OBJECT *vmop, *cls;
   DB_VALUE *keys = NULL, *virt_val, *proxy_val;
   OID virt_oid, proxy_oid;
   DB_IDENTIFIER *dbid;
@@ -6908,7 +6908,6 @@ regu_make_constant_vid (DB_VALUE * val, DB_VALUE ** dbvalptr)
   if (!is_vclass)
     {
       OID_SET_NULL (&virt_oid);
-      real_instance = vmop;
       OID_SET_NULL (&proxy_oid);
       *keys = *val;
     }
@@ -6922,17 +6921,9 @@ regu_make_constant_vid (DB_VALUE * val, DB_VALUE ** dbvalptr)
 	}
 
       virt_oid = *dbid;
-      real_instance = db_real_instance (vmop);
-      if (!real_instance)
-	{
-	  OID_SET_NULL (&proxy_oid);
-	  vid_get_keys (vmop, keys);
-	}
-      else
-	{
-	  OID_SET_NULL (&proxy_oid);
-	  vid_get_keys (vmop, keys);
-	}
+      (void) db_real_instance (vmop);
+      OID_SET_NULL (&proxy_oid);
+      vid_get_keys (vmop, keys);
     }
 
   db_make_oid (virt_val, &virt_oid);
