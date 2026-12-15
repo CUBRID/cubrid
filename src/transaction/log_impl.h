@@ -65,6 +65,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <queue>
+#include <vector>
 #include <assert.h>
 #if defined(SOLARIS)
 #include <netdb.h>		/* for MAXHOSTNAMELEN */
@@ -491,6 +492,15 @@ typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
 
 #define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
 
+/* a _db_serial row the transaction inserted or updated (serial_note_row_write ()) */
+typedef struct log_written_serial LOG_WRITTEN_SERIAL;
+struct log_written_serial
+{
+  OID oid;
+  LOG_LSA first_lsa;		/* after the first write of the row that the transaction still has */
+  LOG_LSA last_lsa;		/* after the last one */
+};
+
 typedef struct log_tdes LOG_TDES;
 struct log_tdes
 {
@@ -550,6 +560,9 @@ struct log_tdes
   /* Set to one when the current execution must be stopped somehow. We stop it by sending an error message during
    * fetching of a page. */
   tx_transient_class_registry m_modified_classes;	// list of classes made dirty
+  // *INDENT-OFF*
+  std::vector<LOG_WRITTEN_SERIAL> m_written_serials;	// _db_serial rows inserted or updated
+  // *INDENT-ON*
 
   int num_transient_classnames;	/* # of transient classnames by this transaction */
   int num_repl_records;		/* # of replication records */
