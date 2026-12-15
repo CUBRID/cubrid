@@ -49,7 +49,7 @@ namespace cubthread
   // description
   //    worker pool that keeps runnable concurrency near its CPU-oriented slot target and adds temporary slot/worker
   //    capacity only when all progress stops, an admitted request waits too long for a saturated slot, or a free slot
-  //    waits too long for a thread.
+  //    has no thread: at once if every worker of the core lost its slot in a wait, after a short wait otherwise.
   //
   template <stats_t Stats>
   class worker_pool_elastic final : public worker_pool_impl<Stats>
@@ -383,6 +383,7 @@ namespace cubthread
       bool has_waiting_work (std::unique_lock<std::mutex> &ulock);
       bool has_aged_regular_task_unlocked (std::chrono::steady_clock::time_point now);
       bool has_unstaffed_regular_task_unlocked (std::chrono::steady_clock::time_point now);
+      bool needs_worker_at_once_unlocked (void);
       bool has_retirable_regular_worker_unlocked (void) const;
       std::size_t get_target_slot_count (void) const;
       std::size_t get_target_regular_worker_count (void) const;
@@ -1197,7 +1198,10 @@ namespace cubthread
     // blocking continuations are kept in their own FIFO. the capacity granted by their admission is therefore
     // consumed by a continuation itself, rather than by unrelated regular work that may block its caller.
     enqueue_task (std::move (task_ref));
-    (void) try_dispatch_queued_task (ulock, worker_reservation_mode::normal);
+    if (!try_dispatch_queued_task (ulock, worker_reservation_mode::normal) && needs_worker_at_once_unlocked ())
+      {
+	(void) try_expand_for_queued_task (ulock);
+      }
   }
 
   template <stats_t Stats>
@@ -1439,7 +1443,7 @@ namespace cubthread
       worker_reservation_mode reservation_mode)
   {
     // the regular target is a steady-state limit and may temporarily trail active workers after asynchronous shrink.
-    // only a controller-issued stall recovery dispatch may bypass it; the pool-wide ceilings below always apply.
+    // only a stall recovery dispatch may bypass it; the pool-wide ceilings below always apply.
     if (admission == task_admission::regular
 	&& reservation_mode == worker_reservation_mode::normal
 	&& get_active_regular_worker_count () >= get_target_regular_worker_count ())
@@ -1738,6 +1742,16 @@ namespace cubthread
       }
 
     return now - this->m_task_queue.front ().get_submission_time () >= QUEUED_TASK_WAIT_TIMEOUT;
+  }
+
+  // every worker of the core lost its slot in a wait that outlasted the steal threshold, so the task need not age too.
+  // the worker added for it must lose its slot as well before the next one, which bounds the growth.
+  template <stats_t Stats>
+  bool
+  worker_pool_elastic<Stats>::core_elastic::needs_worker_at_once_unlocked (void)
+  {
+    return m_blocking_continuation_queue.empty () && !this->m_task_queue.empty () && m_slots.available_slots () > 0
+	   && m_slots.slotless_wait_count () == m_reserved_worker_count - m_retiring_worker_count;
   }
 
   template <stats_t Stats>
