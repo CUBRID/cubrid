@@ -2814,7 +2814,7 @@ dumplocale (UTIL_FUNCTION_ARG * arg)
   LOCALE_FILE *lf = NULL;
   LOCALE_FILE lf_one;
   int dl_settings = 0;
-  int str_count, i, count_loc, loc_index;
+  int i, count_loc, loc_index;
   int start_value = 0;
   int end_value = 0;
   UTIL_ARG_MAP *arg_map = NULL;
@@ -2828,8 +2828,6 @@ dumplocale (UTIL_FUNCTION_ARG * arg)
       util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
       goto print_dumplocale_usage;
     }
-
-  str_count = utility_get_option_string_table_size (arg_map);
 
   locale_str = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
 

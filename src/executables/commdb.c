@@ -328,7 +328,7 @@ static void
 process_status_query (CSS_CONN_ENTRY * conn, int server_type, char **server_info)
 {
   int buffer_size;
-  int server_count, requests_serviced;
+  int server_count;
   char *buffer1 = NULL, *buffer2 = NULL;
   unsigned short rid1, rid2, rid3, rid4;
 
@@ -358,7 +358,7 @@ process_status_query (CSS_CONN_ENTRY * conn, int server_type, char **server_info
     return;
 
   return_string (conn, rid1, &buffer1, &buffer_size);
-  requests_serviced = return_integer_data (conn, rid2);
+  (void) return_integer_data (conn, rid2);
   server_count = return_integer_data (conn, rid3);
 
   if (server_count)

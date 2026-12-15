@@ -973,8 +973,6 @@ test_hash_iterator ()
 
   static LF_TRAN_SYSTEM ts;
   static my_hashmap hashmap;
-  LF_HASH_TABLE hash = hashmap.get_hash_table ();
-  LF_FREELIST freelist = hashmap.get_freelist ();
   static LF_TRAN_ENTRY *te;
   int i;
 

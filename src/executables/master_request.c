@@ -2252,7 +2252,6 @@ css_process_heartbeat_request (CSS_CONN_ENTRY * conn)
 #if !defined(WINDOWS)
   int error, request;
   int rfd = (conn) ? conn->fd : INVALID_SOCKET;
-  char *buffer = NULL;
 
   error = css_receive_heartbeat_request (conn, &request);
   if (error == NO_ERRORS)

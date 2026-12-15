@@ -1320,6 +1320,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
 	      int dummy;
 	      /* sysadm mode: keep authorization off for the whole session (intentionally never restored). */
 	      AU_SAVE_AND_DISABLE (dummy);
+	      (void) dummy;
 	    }
 	  csql_Database_connected = true;
 
@@ -3418,11 +3419,13 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
       db_disable_trigger ();
     }
 
+  /* sysadm mode: keep authorization off for the whole session (intentionally never restored). */
   if (csql_arg->sysadm && au_is_dba_group_member (Au_user))
     {
       int dummy;
       /* sysadm mode: keep authorization off for the whole session (intentionally never restored). */
       AU_SAVE_AND_DISABLE (dummy);
+      (void) dummy;
     }
 
   /* allow environmental setting of the "-s" command line flag to enable automated testing */
@@ -3925,7 +3928,6 @@ csql_connect (char *argument, CSQL_ARGUMENT * csql_arg)
   char *save_ptr_strtok = NULL;
   const char *db_name_ptr = NULL;
   char *user_name_ptr = NULL;
-  char *host_name_ptr = NULL;
   char *p = NULL;
   const char *err_msg;
   CSQL_ARGUMENT csql_new_arg;
@@ -4028,11 +4030,13 @@ csql_connect (char *argument, CSQL_ARGUMENT * csql_arg)
 
   memcpy (csql_arg, &csql_new_arg, sizeof (CSQL_ARGUMENT));
 
+  /* sysadm mode: keep authorization off for the whole session (intentionally never restored). */
   if (csql_arg->sysadm && au_is_dba_group_member (Au_user))
     {
       int dummy;
       /* sysadm mode: keep authorization off for the whole session (intentionally never restored). */
       AU_SAVE_AND_DISABLE (dummy);
+      (void) dummy;
     }
   csql_Database_connected = true;
 

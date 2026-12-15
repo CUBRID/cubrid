@@ -118,7 +118,6 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
 
   bool do_objects = false;
   bool do_schema = false;
-  bool is_main_process = true;
   bool enhanced_estimates = false;
   int thread_count = 1;
   int sampling_records = -1;
@@ -440,7 +439,6 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
       unload_context.output_prefix = output_prefix;
 
       struct timeval startTime, endTime;
-      double diffTime;
       if (sampling_records >= 0)
 	{
 	  gettimeofday (&startTime, NULL);

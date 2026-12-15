@@ -1052,7 +1052,6 @@ read_execute_end_msg (char *msg_p, int *res_code, int *runtime_msec)
 {
   char *p, *next_p;
   int sec, msec;
-  int tuple_count;
   int result = 0;
   int val;
 
@@ -1087,7 +1086,6 @@ read_execute_end_msg (char *msg_p, int *res_code, int *runtime_msec)
     {
       return -1;
     }
-  tuple_count = val;
 
   p = next_p + 1;
   if (strncmp (p, "time ", 5) != 0)

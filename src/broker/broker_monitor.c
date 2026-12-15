@@ -983,7 +983,6 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
 {
   UINT64 qps;
   UINT64 lqs;
-  int col_len;
   time_t tran_start_time;
   char ip_str[16];
   int as_id;
@@ -1026,8 +1025,6 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
 	  return;
 	}
     }
-
-  col_len = 0;
 
   if (shard_flag == ON)
     {

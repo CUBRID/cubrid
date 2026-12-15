@@ -1584,7 +1584,6 @@ admin_getid_cmd (int master_shm_id, int argc, const char **argv)
 {
   int i, error, optchar;
   int br_index, buf_len;
-  int appl_server_shm_id;
   int shard_key_id;
   bool full_info_flag = false;
   const char *shard_key;
@@ -1690,8 +1689,6 @@ admin_getid_cmd (int master_shm_id, int argc, const char **argv)
       uw_shm_detach (shm_br);
       return 0;
     }
-
-  appl_server_shm_id = br_info_p->appl_server_shm_id;
 
   shm_proxy_p = (T_SHM_PROXY *) uw_shm_open (br_info_p->proxy_shm_id, SHM_PROXY, SHM_MODE_ADMIN);
 

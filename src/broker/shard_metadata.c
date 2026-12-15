@@ -260,10 +260,9 @@ static int
 shard_metadata_read_conn (const char *filename, T_SHM_PROXY * shm_proxy_p)
 {
   int nargs;
-  int idx_conn, max_conn;
+  int idx_conn;
   char line[LINE_MAX], *p;
   char path[BROKER_PATH_MAX];
-  int len;
   FILE *file = NULL;
 
   T_SHM_SHARD_CONN *shm_conn_p = NULL;
@@ -281,8 +280,6 @@ shard_metadata_read_conn (const char *filename, T_SHM_PROXY * shm_proxy_p)
       goto error_return;
     }
 
-  max_conn = DEFAULT_NUM_CONN;
-
   shm_conn_p->num_shard_conn = 0;
 
   idx_conn = 0;
@@ -296,7 +293,6 @@ shard_metadata_read_conn (const char *filename, T_SHM_PROXY * shm_proxy_p)
 	  *p = '\0';
 	}
 
-      len = (int) strlen (line);
       if (line[0] == '\0')
 	{
 	  continue;
