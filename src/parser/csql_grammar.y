@@ -538,6 +538,28 @@ pt_set_guarded_nesting_depth (PARSER_CONTEXT * parser, PT_NODE * node, int depth
     }
 }
 
+/* a set operation lies one level below the next, and the tree walkers, the XASL
+ * stream and the executor go down one frame per level; the executor refuses a
+ * chain deeper than max_recursion_sql_depth, so refuse it here with the same
+ * error (pt_report_to_ersys () reports it), before a walker runs out of the
+ * thread's stack */
+static void
+pt_set_set_op_depth (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  const int limit = prm_get_integer_value (PRM_ID_MAX_RECURSION_SQL_DEPTH);
+
+  node->nesting_depth = 1 + pt_nesting_depth_max3 (node->info.query.q.union_.arg1, node->info.query.q.union_.arg2,
+						   NULL);
+  if (node->nesting_depth > limit && !pt_has_error (parser))
+    {
+      PT_ERRORmf (parser, node, MSGCAT_SET_ERROR, -ER_MAX_RECURSION_SQL_DEPTH, limit);
+      if (pt_has_error (parser))
+	{
+	  parser->error_msgs->info.error_msg.recursion_limit = limit;
+	}
+    }
+}
+
 #define push_msg(a) _push_msg(a, __LINE__)
 
 void _push_msg (int code, int line);
@@ -12999,6 +13021,7 @@ select_expression_without_subquery
 			    stmt->info.query.id = (UINTPTR) stmt;
 			    stmt->info.query.q.union_.arg1 = $1;
 			    stmt->info.query.q.union_.arg2 = $9;
+			    pt_set_set_op_depth (this_parser, stmt);
                             stmt->flag.recompile = $1->flag.recompile | $9->flag.recompile;
                             stmt->flag.is_click_counter = $1->flag.is_click_counter | $9->flag.is_click_counter;
 
@@ -13085,6 +13108,7 @@ select_expression
 			    stmt->info.query.id = (UINTPTR) stmt;
 			    stmt->info.query.q.union_.arg1 = $1;
 			    stmt->info.query.q.union_.arg2 = $9;
+			    pt_set_set_op_depth (this_parser, stmt);
                             stmt->flag.recompile = $1->flag.recompile | $9->flag.recompile;
                             stmt->flag.is_click_counter = $1->flag.is_click_counter | $9->flag.is_click_counter;
 
@@ -13169,6 +13193,7 @@ select_expression_without_values_query_no_with_clause
 			    stmt->info.query.id = (UINTPTR) stmt;
 			    stmt->info.query.q.union_.arg1 = $1;
 			    stmt->info.query.q.union_.arg2 = $9;
+			    pt_set_set_op_depth (this_parser, stmt);
                             stmt->flag.recompile = $1->flag.recompile | $9->flag.recompile;
                             stmt->flag.is_click_counter = $1->flag.is_click_counter | $9->flag.is_click_counter;
 
@@ -13254,6 +13279,7 @@ select_expression_without_values_and_single_subquery
 			     stmt->info.query.id = (UINTPTR) stmt;
 			     stmt->info.query.q.union_.arg1 = $1;
 			     stmt->info.query.q.union_.arg2 = $9;
+			     pt_set_set_op_depth (this_parser, stmt);
                              stmt->flag.recompile = $1->flag.recompile | $9->flag.recompile;
                              stmt->flag.is_click_counter = $1->flag.is_click_counter | $9->flag.is_click_counter;
 
@@ -13643,6 +13669,7 @@ cte_query_list
 			    stmt->info.query.id = (UINTPTR) stmt;
 			    stmt->info.query.q.union_.arg1 = arg1;
 		            stmt->info.query.q.union_.arg2 = arg2;
+		            pt_set_set_op_depth (this_parser, stmt);
                             stmt->flag.recompile = arg1->flag.recompile | arg2->flag.recompile;
                             stmt->flag.is_click_counter = arg1->flag.is_click_counter | arg2->flag.is_click_counter;
 			  }

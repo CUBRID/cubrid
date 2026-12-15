@@ -30,6 +30,7 @@ using namespace fold_test;
 namespace
 {
   const rlim_t SESSION_STACK = 512 * 1024;
+  const int ER_MAX_RECURSION_SQL_DEPTH = -1137;
   struct rlimit saved_stack;
 
   root &R ()
@@ -173,7 +174,8 @@ TEST_F (FoldLongList, InListSemanticsAndIndexPlans)
       pairs += "(" + std::to_string (k % 97) + "," + std::to_string ((k * 7) % 113) + ")";
     }
 
-  std::vector<std::string> queries = {
+  std::vector<std::string> queries =
+  {
     // short and long lists on i, j, id
     "select count(*), sum(i) from in_t where i in (1, 2, 3)",
     "select count(*), sum(j) from in_t where j in (1, 2, 3)",
@@ -253,6 +255,40 @@ TEST_F (FoldLongList, InListSemanticsAndIndexPlans)
       index_scans++;
     }
   EXPECT_EQ (index_scans, 5) << pres.output;
+  EXPECT_EQ (R ().server_pid (), server);
+}
+
+// A chain of set operations: each operation lies one level below the next, so the walk goes down a frame per
+// operation, and five thousand of them ran out of the stack before the executor refused the chain. The parser
+// refuses a chain deeper than max_recursion_sql_depth with the executor's error, and reads the session's value.
+TEST_F (FoldLongList, SetOperationChainsStopAtTheRecursionLimit)
+{
+  auto chain = [] (int n)
+  {
+    std::string text = "select 0";
+    for (int i = 1; i < n; i++)
+      {
+	text += " union all select " + std::to_string (i);
+      }
+    return text + " order by 1 desc limit 1";
+  };
+  const pid_t server = R ().server_pid ();
+  driver d;
+  const auto connected = d.connect (R ().db, R ().broker_port);
+  ASSERT_TRUE (connected) << connected.text ();
+
+  const auto refused = d.sql (chain (5000));
+  EXPECT_EQ (refused.code, ER_MAX_RECURSION_SQL_DEPTH) << refused.text ();
+  EXPECT_NE (refused.message.find ("maximum allowed nesting level(400)"), std::string::npos) << refused.text ();
+  EXPECT_EQ (R ().server_pid (), server) << "the chain ended the server";
+
+  EXPECT_EQ (d.sql (chain (100)).value (), "99");
+  ASSERT_TRUE (d.sql ("set system parameters 'max_recursion_sql_depth=50'"));
+  EXPECT_EQ (d.sql (chain (51)).value (), "50");
+  const auto past = d.sql (chain (52));
+  EXPECT_EQ (past.code, ER_MAX_RECURSION_SQL_DEPTH) << past.text ();
+  EXPECT_NE (past.message.find ("maximum allowed nesting level(50)"), std::string::npos) << past.text ();
+  ASSERT_TRUE (d.sql ("set system parameters 'max_recursion_sql_depth=400'"));
   EXPECT_EQ (R ().server_pid (), server);
 }
 

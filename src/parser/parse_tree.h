@@ -3509,6 +3509,8 @@ struct PT_ZZ_ERROR_MSG_INFO
 {
   char *error_message;		/* a helpful explanation of the error */
   int statement_number;		/* statement where error was detected */
+  int recursion_limit;		/* > 0: the statement passed max_recursion_sql_depth, reported as the executor's
+				 * ER_MAX_RECURSION_SQL_DEPTH with this limit */
 };
 
 /* Info for the FOREIGN KEY node */

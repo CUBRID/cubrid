@@ -298,6 +298,12 @@ pt_report_to_ersys (const PARSER_CONTEXT * parser, const PT_ERROR_TYPE error_typ
       err = er_errid ();
       if (!ER_IS_LOCK_TIMEOUT_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err))
 	{
+	  if (error_node->info.error_msg.recursion_limit > 0)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MAX_RECURSION_SQL_DEPTH, 1,
+		      error_node->info.error_msg.recursion_limit);
+	      return;
+	    }
 	  switch (error_type)
 	    {
 	    case PT_SYNTAX:
@@ -365,6 +371,12 @@ pt_report_to_ersys_with_statement (PARSER_CONTEXT * parser, const PT_ERROR_TYPE 
       err = er_errid ();
       if (!ER_IS_LOCK_TIMEOUT_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err))
 	{
+	  if (error_node->info.error_msg.recursion_limit > 0)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MAX_RECURSION_SQL_DEPTH, 1,
+		      error_node->info.error_msg.recursion_limit);
+	      return;
+	    }
 	  switch (error_type)
 	    {
 	    case PT_SYNTAX:
