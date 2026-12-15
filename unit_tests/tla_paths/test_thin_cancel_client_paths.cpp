@@ -40,6 +40,7 @@
  */
 
 #include "model_path.hpp"
+#include "tla_tmp.hpp"
 
 #define ADOPTION_PROTOCOL_ONLY
 #include "adoption.hpp"
@@ -485,12 +486,10 @@ main (int argc, char **argv)
       return 2;
     }
   g_path_file = argv[1];
-  // the adoption socket the test listens on, away from every server of the host
-  const char *dbs = getenv ("CUBRID_DATABASES");
-  static std::string base = dbs != nullptr ? dbs : ".";
-  static std::string tmp = base + "/t";
-  (void) mkdir (base.c_str (), 0700);
-  (void) mkdir (tmp.c_str (), 0700);
-  setenv ("CUBRID_TMP", tmp.c_str (), 1);
-  return RUN_ALL_TESTS ();
+  // the adoption socket the test listens on, away from every server of the host and from the other items (they run
+  // side by side)
+  const std::string tmp = tla_tmp::set_cubrid_tmp (true);
+  const int rc = RUN_ALL_TESTS ();
+  tla_tmp::remove (tmp);
+  return rc;
 }

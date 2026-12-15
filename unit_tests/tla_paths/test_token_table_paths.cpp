@@ -49,6 +49,7 @@
  */
 
 #include "model_path.hpp"
+#include "tla_tmp.hpp"
 
 #include "adoption.hpp"
 #include "environment_variable.h"
@@ -1170,15 +1171,8 @@ main (int argc, char **argv)
   g_path_file = argv[1];
   // the adoption sockets of the test's servers, the only ones the broker's scan finds: a directory per process (the
   // items run side by side)
-  const char *dbs = getenv ("CUBRID_DATABASES");
-  static std::string base = dbs != nullptr ? dbs : ".";
-  static std::string tmp = base + "/t" + std::to_string (getpid ());
-  // its parent too: an item run alone in a fresh unit install, before any fixture made the databases directory
-  (void) mkdir (base.substr (0, base.rfind ('/')).c_str (), 0700);
-  (void) mkdir (base.c_str (), 0700);
-  (void) mkdir (tmp.c_str (), 0700);
-  setenv ("CUBRID_TMP", tmp.c_str (), 1);
+  const std::string tmp = tla_tmp::set_cubrid_tmp (true);
   const int rc = RUN_ALL_TESTS ();
-  (void) rmdir (tmp.c_str ());
+  tla_tmp::remove (tmp);
   return rc;
 }

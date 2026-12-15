@@ -40,6 +40,7 @@
  */
 
 #include "model_path.hpp"
+#include "tla_tmp.hpp"
 
 #include "adoption.hpp"
 #include "boot_sr.h"
@@ -1276,10 +1277,9 @@ main (int argc, char **argv)
       return 2;
     }
   g_path_file = argv[1];
-  const char *dbs = getenv ("CUBRID_DATABASES");
-  static std::string tmp = std::string (dbs != nullptr ? dbs : ".") + "/t";
-  (void) mkdir (tmp.c_str (), 0700);
-  setenv ("CUBRID_TMP", tmp.c_str (), 1);
+  const std::string tmp = tla_tmp::set_cubrid_tmp (false);
   setenv ("CUBRID_UNIT_TEST_SESSION_STATE_TIMEOUT", "1", 1);
-  return RUN_ALL_TESTS ();
+  const int rc = RUN_ALL_TESTS ();
+  tla_tmp::remove (tmp);
+  return rc;
 }
