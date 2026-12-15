@@ -13834,7 +13834,8 @@ struct qexec_nl_batch
 				 * batch by batch while misses continue, and starts again after a batch whose pages
 				 * were all in the buffer */
   int skip;			/* remaining outer rows of the current pass-through run (refilled while !active) */
-  bool active;			/* true once a heap page miss wakes batching, kept until the statement ends */
+  bool active;			/* true once a heap page miss wakes batching; a subquery batch clears it after idle
+				 * hits */
   bool saw_miss;		/* a heap page miss occurred during the current batch replay */
   bool defer_ok;		/* inner scan may run on xasl->nl_state with nl_defer_on_miss when the batch is empty */
   int ahead_next;		/* the first OID of the batch whose page was not named to the OS yet; the first row,
@@ -16697,6 +16698,8 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
 	      b->idle = 0;
 	      b->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
 	      b->ahead_distance = 0;
+	      /* the rows go on without opening the subquery's scan twice, until its next heap page miss */
+	      b->active = false;
 	    }
 	  sq->group_live = true;
 	  return S_DOESNT_EXIST;
@@ -16877,8 +16880,7 @@ qexec_sq_batch_end (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
   qexec_nl_batch_clear_saved (thread_p, b);
   if (b->hinted == 0 && !b->saw_miss && (b->checked > 1 || b->n_oids * 2 < b->n_rows))
     {
-      /* pages found in the buffer, or few lookups for its rows: start the next batch small again, while keeping
-       * batching active for the rest of the statement once a heap page miss has occurred */
+      /* pages found in the buffer, or few lookups for its rows: start the next batch small again */
       b->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
       b->ahead_distance = 0;
     }
