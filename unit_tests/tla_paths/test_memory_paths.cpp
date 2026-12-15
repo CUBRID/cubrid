@@ -91,7 +91,8 @@
 #include <unistd.h>
 
 // cas_execute.c, under CUBRID_UNIT_TEST_ENABLED
-extern int bridge_ux_resume_client (int client_type, const char *db_name, const char *db_user, const char *program_name);
+extern int bridge_ux_resume_client (int client_type, const char *db_name, const char *db_user,
+				    const char *program_name);
 // network_interface_sr.cpp: how deep the thread is in the server half
 extern thread_local unsigned int db_on_server;
 
@@ -835,16 +836,16 @@ namespace
 	  {
 	    thread_of_model *t = &srv;
 	    if (!post (srv, [t]
-	  {
-	    t->decision = cubconn::adoption::bridge_connection_is_detachable () && cas_server_memory_reclaim_due ();
-	      if (t->decision)
-		{
-		  cas_server_memory_loop_end ();
-		}
-	    }, IDLE, "decide the reclaim", why))
-	      {
-		return false;
-	      }
+	    {
+	      t->decision = cubconn::adoption::bridge_connection_is_detachable () && cas_server_memory_reclaim_due ();
+		if (t->decision)
+		  {
+		    cas_server_memory_loop_end ();
+		  }
+	      }, IDLE, "decide the reclaim", why))
+	    {
+	      return false;
+	    }
 	    if (!srv.decision)
 	      {
 		why = " the code does not reclaim here";
@@ -858,19 +859,19 @@ namespace
 	    thread_of_model *t = &srv;
 	    bool detachable = false;
 	    if (!post (srv, [t, &detachable]
-	  {
-	    detachable = cubconn::adoption::bridge_connection_is_detachable ();
-	      t->decision = cas_server_memory_over_soft ();
-	      cas_server_memory_loop_end ();
-	    }, IDLE, "decide the yield's drop", why))
-	      {
-		return false;
-	      }
+	    {
+	      detachable = cubconn::adoption::bridge_connection_is_detachable ();
+		t->decision = cas_server_memory_over_soft ();
+		cas_server_memory_loop_end ();
+	      }, IDLE, "decide the yield's drop", why))
+	    {
+	      return false;
+	    }
 	    const bool drop = to.at ("drop.s" + std::to_string (k)) == "TRUE";
 	    if (!detachable || srv.decision != drop)
 	      {
 		why = std::string (" the code ") + (!detachable ? "cannot yield here" : srv.decision ? "drops the context"
-			: "keeps the context") + ", drop=" + (drop ? "TRUE" : "FALSE") + " in the model";
+						    : "keeps the context") + ", drop=" + (drop ? "TRUE" : "FALSE") + " in the model";
 		return false;
 	      }
 	    leave (ses);
@@ -909,13 +910,13 @@ namespace
 	if (action == "Deact")
 	  {
 	    if (!post (r, [&r]
-	  {
-	    csc_deactivate ();
-	    r.active = false;
-	  }, IDLE, "leave the bracket", why))
-	      {
-		return false;
-	      }
+	    {
+	      csc_deactivate ();
+		r.active = false;
+	      }, IDLE, "leave the bracket", why))
+	    {
+	      return false;
+	    }
 	    // the daemon's retire of a context it removed waited for the bracket: it deletes the context now
 	    const int c = std::stoi (from.at ("rc.s" + std::to_string (k)));
 	    if (c != 0 && ctx_of (from, c) == "dying" && !go (m_daemon, IDLE, "delete the context", why))
@@ -939,16 +940,16 @@ namespace
 	    session_of_model *s = &ses;
 	    const std::string until = ctx_of (to, c) == "dying" ? "csc.retire" : IDLE;
 	    if (!post (r, [t, s]
-	  {
-	    t->decision = session_drop_client_context_end (t->entry, s->id, t->ctx);
-	      if (t->decision)
-		{
-		  csc_retire_and_delete (t->ctx);
-		}
-	    }, until, "end the drop", why))
-	      {
-		return false;
-	      }
+	    {
+	      t->decision = session_drop_client_context_end (t->entry, s->id, t->ctx);
+		if (t->decision)
+		  {
+		    csc_retire_and_delete (t->ctx);
+		  }
+	      }, until, "end the drop", why))
+	    {
+	      return false;
+	    }
 	    if (r.decision != deletes)
 	      {
 		why = std::string (" the code ") + (r.decision ? "deletes" : "keeps") + " the context, the model "
@@ -1010,9 +1011,9 @@ namespace
 	      }
 	    d.error = bridge_session_remove_expired_sessions (d.entry);
 	  }, until, "remove the session", why))
-	  {
-	    return false;
-	  }
+	{
+	  return false;
+	}
 	m_session[k].state = nullptr;
 	return true;
       }
@@ -1037,8 +1038,8 @@ namespace
 	  }
 	if (bridge_csc_live_count () - m_live_base != live)
 	  {
-	    why = " " + std::to_string (bridge_csc_live_count () - m_live_base) + " contexts exist in the code, " + std::to_string (live)
-		  + " in the model";
+	    why = " " + std::to_string (bridge_csc_live_count () - m_live_base) + " contexts exist in the code, "
+		  + std::to_string (live) + " in the model";
 	    return false;
 	  }
 	for (int k = 1; k <= 2; k++)

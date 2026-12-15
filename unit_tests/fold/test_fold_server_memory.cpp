@@ -85,6 +85,6 @@ main (int argc, char **argv)
 {
   // the fixed areas are 20M: the server starts, and its RSS is over 24M from then on
   return fold_test::run_all (argc, argv, new server_environment ("fsmem", std::string (root::SESSION_PARAMETERS)
-							       + "data_buffer_size=16M\nlog_buffer_size=4M\n"
-							       "max_server_memory_size=24M\n", brokers));
+			     + "data_buffer_size=16M\nlog_buffer_size=4M\n"
+			     "max_server_memory_size=24M\n", brokers));
 }

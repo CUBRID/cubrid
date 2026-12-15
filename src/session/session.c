@@ -1295,7 +1295,7 @@ bridge_session_remove_expired_sessions (THREAD_ENTRY * thread_p)
  *            stable only while the asking test has that thread parked
  */
 bool
-bridge_session_peek (struct session_state *state_p, int *ref_count, client_session_context ** csc, bool * kept)
+bridge_session_peek (struct session_state * state_p, int *ref_count, client_session_context ** csc, bool * kept)
 {
   const bool locked = pthread_mutex_trylock (&state_p->mutex) == 0;
 
@@ -1311,7 +1311,7 @@ bridge_session_peek (struct session_state *state_p, int *ref_count, client_sessi
 
 /* the retirement of a session's last connection is dropping its client context */
 bool
-bridge_session_csc_dropping (struct session_state *state_p)
+bridge_session_csc_dropping (struct session_state * state_p)
 {
   return state_p->csc_dropping;
 }
