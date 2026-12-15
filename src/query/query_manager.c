@@ -49,6 +49,7 @@
 #include "xasl_stream.hpp"
 #include "xasl_unpack_info.hpp"
 #include "dblink_scan.h"
+#include "fault_injection.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1704,6 +1705,16 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
       /* check once more to ensure that the related XASL entry is still valid */
       if (xcache_can_entry_cache_list (xasl_cache_entry_p))
 	{
+#if !defined (NDEBUG)
+	  if (FI_INSERTED (FI_TEST_QUERY_MANAGER_LIST_CACHE_ADD_HOLD))
+	    {
+	      /* widens the window in which a recompile of the statement can hand the result cache of this entry over
+	       * to the replacing entry (xcache_insert ()), so that a test can run it in between */
+	      int hold_seconds = 3;
+
+	      (void) FI_TEST_ARG (thread_p, FI_TEST_QUERY_MANAGER_LIST_CACHE_ADD_HOLD, &hold_seconds, FI_INIT_STATE);
+	    }
+#endif /* !NDEBUG */
 	  if (list_id_p == NULL)
 	    {
 	      goto end;
