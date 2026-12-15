@@ -1011,3 +1011,34 @@ foreach(cdc_test IN LISTS cdc_tests)
     set_tests_properties(${cdc_test} PROPERTIES FIXTURES_REQUIRED CDC_PATHS_DB RESOURCE_LOCK CDC_PATHS_DB_BOOT)
   endif()
 endforeach()
+
+# CBRD-27430-I8 (docs/tla/CBRD-27430-I8 in the tooling repository), MemoryImpl: a session's memory limits (soft:
+# the reclaim, hard: -1433), the retirement that drops its client context, a claim of the kept session, the session
+# control daemon and the server memory limit. The server is booted in-process (SERVER_MODE) on a database of the
+# test's own; each session is served by session threads that serve the requests the test writes with
+# cas_process_request ().
+add_executable(test_memory_paths test_memory_paths.cpp)
+target_link_libraries(test_memory_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_memory_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_memory_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_memory_paths CBRD-27430-I8 MemoryImpl)
+
+add_test(NAME tla_i8_setup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/mempathsdb" "PATH=$ENV{PATH}"
+    bash -c "bash '${KILL_PATHS_DB_SCRIPTS}/setup_isolated_db.sh' mempathsdb && csql -S -u dba mempathsdb -c 'CREATE USER u8p'")
+set_tests_properties(tla_i8_setup_db PROPERTIES FIXTURES_SETUP I8_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-I8")
+add_test(NAME tla_i8_cleanup_db
+  COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/mempathsdb" "PATH=$ENV{PATH}"
+    bash "${KILL_PATHS_DB_SCRIPTS}/cleanup_isolated_db.sh" mempathsdb)
+set_tests_properties(tla_i8_cleanup_db PROPERTIES FIXTURES_CLEANUP I8_PATHS_DB
+  TIMEOUT 60 LABELS "tla;CBRD-27430-I8")
+get_property(i8_tests DIRECTORY PROPERTY TESTS)
+foreach(i8_test IN LISTS i8_tests)
+  if(i8_test MATCHES "^tla_MemoryImpl")
+    set_property(TEST ${i8_test} APPEND PROPERTY ENVIRONMENT
+      "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/mempathsdb" "MEM_PATHS_DB=mempathsdb")
+    set_tests_properties(${i8_test} PROPERTIES FIXTURES_REQUIRED I8_PATHS_DB RESOURCE_LOCK I8_PATHS_DB_BOOT)
+  endif()
+endforeach()
