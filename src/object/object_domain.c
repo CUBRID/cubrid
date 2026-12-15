@@ -3310,8 +3310,9 @@ tp_domain_from_packed (const char *packed, int size)
       if (entry->hash == hash && entry->size == size && memcmp (entry->packed, packed, size) == 0)
 	{
 #if !defined (NDEBUG)
+	  /* not the pointers: threads that unpack an object domain together can each cache one */
 	  or_init (&buf, CONST_CAST (char *, packed), size);
-	  assert (or_get_domain (&buf, NULL, NULL) == entry->domain);
+	  assert (tp_domain_match (or_get_domain (&buf, NULL, NULL), entry->domain, TP_EXACT_MATCH));
 #endif /* !NDEBUG */
 	  return entry->domain;
 	}
