@@ -157,6 +157,8 @@ namespace cubconn
       std::int32_t trigger_action_flag;
       std::int32_t stripped_column_name;
       std::int32_t net_buf_size;
+      std::int32_t appl_server_max_size;	/* APPL_SERVER_MAX_SIZE in KB: the session memory's soft limit, 0 for none */
+      std::int32_t appl_server_hard_limit;	/* APPL_SERVER_MAX_SIZE_HARD_LIMIT in KB */
       std::int32_t query_replace_shm_key;	/* the broker's query replace rules, 0 when it has none */
       std::int32_t broker_shm_id;
       char log_dir[CONFIG_PATH_MAX];
@@ -337,6 +339,7 @@ namespace cubconn
       std::int64_t num_query_replace_prepare;
       std::int64_t num_query_replace_execute;
       std::int64_t num_query_replace_fallback;
+      std::int64_t psize;	/* the session memory in KB (csc_memory_bytes): broker status's PSIZE */
       /* what the session is doing now: written by the registry_publish_* calls, not by the caller's row */
       int status;		/* a session_status */
       std::int64_t connect_time;	/* seconds of the epoch; 0 is none */
@@ -476,6 +479,8 @@ namespace cubconn
     bool registry_auto_is_reset (void);
     /* the connection ends; true when a yield ended it */
     bool registry_auto_finish (void);
+    /* the session yields by itself, for its memory (#676): its retirement keeps it as a yield does */
+    void registry_auto_reclaim (void);
 
     /* Request execution bracket for safe CANCEL gating: handle_cancel interrupts only while
      * executing is true or the last request left an upload open, and registry_request_end clears

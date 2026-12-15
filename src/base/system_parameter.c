@@ -856,6 +856,8 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 
 #define PRM_NAME_RESERVED_DBA_CLIENTS "reserved_dba_clients"
 
+#define PRM_NAME_MAX_SERVER_MEMORY_SIZE "max_server_memory_size"
+
 /*
  * Note about ERROR_LIST and INTEGER_LIST type
  * ERROR_LIST type is an array of bool type with the size of -(ER_LAST_ERROR)
@@ -5907,6 +5909,19 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 3}},
    {false, {.i = 100}},
    {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* the server memory limit over the process's VmRSS+VmSwap (#676): 0 for none */
+  {PRM_ID_MAX_SERVER_MEMORY_SIZE,
+   PRM_NAME_MAX_SERVER_MEMORY_SIZE,
+   (PRM_FOR_SERVER | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 0}},
+   {false, {.bi = 0}},
+   {false, {.bi = DB_BIGINT_MAX}},
+   {false, {.bi = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},

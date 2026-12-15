@@ -153,6 +153,18 @@ class client_session_context
     char *first_page_slot[FIRST_PAGE_SLOTS] = {};
     bool first_page_slot_busy[FIRST_PAGE_SLOTS] = {};
 
+    /* the session memory (csc_memory_bytes) beside the workspace heap: the blocks of the parsers made in this
+     * context (parse_tree.c) and the reply buffer of the session's connection while its request loop runs */
+    size_t parser_block_bytes = 0;
+    const int *net_buf_alloc_size = nullptr;
+    /* APPL_SERVER_MAX_SIZE and APPL_SERVER_MAX_SIZE_HARD_LIMIT of the session's broker, in bytes, 0 for none */
+    size_t mem_soft_limit = 0;
+    size_t mem_hard_limit = 0;
+    /* a server call found the session over its hard limit: its statement ends with ER_SESSION_MEMORY_HARD_LIMIT */
+    bool mem_hard_hit = false;
+    /* a statement failed at the hard limit: the session gives its client half back at the next safe point */
+    bool mem_reclaim_due = false;
+
     client_session_context ();
     ~client_session_context ();
 };
@@ -166,6 +178,7 @@ extern void csc_deactivate (void);
 /* the context the calling thread's bracket installed; a caller outside any
  * bracket is an ownership bug, so it fails fast */
 extern client_session_context *csc_current (void);
+extern size_t csc_memory_bytes (const client_session_context *ctx);
 
 /* does the calling thread hold a bracket, i.e. own a session workspace?  (no
  * assert: shared server paths probe it on threads that never hold one) */

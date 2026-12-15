@@ -70,6 +70,8 @@
 
 #if defined (SERVER_MODE)
 #include "client_session_context.hpp"
+#include "log_impl.h"		// LOG_PAGESIZE
+#include <atomic>
 #endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -189,8 +191,11 @@ struct session_state
   /* the folded client half's context of this session: the session owns it,
    * threads reach it only through activation brackets */
   client_session_context *csc_p;
-  /* its client left on a yield and may take the context up again on its next connection (KEEP_CONNECTION=AUTO) */
+  /* its client left on a yield and may take the session up again on its next connection (KEEP_CONNECTION=AUTO),
+   * with the context, or without one when csc_p is NULL (a reclaim of its memory, #676) */
   bool csc_kept;
+  /* the yielding thread gives the context back: the session is not taken until csc_kept is set without it */
+  bool csc_dropping;
 #endif
 
   // *INDENT-OFF*
@@ -289,6 +294,9 @@ static int session_state_verify_ref_count (THREAD_ENTRY * thread_p, SESSION_STAT
 // *INDENT-OFF*
 #if defined (SERVER_MODE)
 static cubthread::daemon *session_Control_daemon = NULL;
+/* the server memory limit (max_server_memory_size, #676): the process's VmRSS+VmSwap in KB, read once a second */
+static cubthread::daemon *session_Memory_daemon = NULL;
+static std::atomic<INT64> session_Server_memory_kb { 0 };
 
 static void session_control_daemon_init ();
 static void session_control_daemon_destroy ();
@@ -391,6 +399,7 @@ session_state_init (void *st)
 #if defined (SERVER_MODE)
   session_p->csc_p = NULL;
   session_p->csc_kept = false;
+  session_p->csc_dropping = false;
 #endif
   session_p->stream_session_p = NULL;
   session_p->stream_session_kind = -1;
@@ -693,6 +702,64 @@ session_control_daemon_destroy ()
 #endif /* SERVER_MODE */
 // *INDENT-ON*
 
+// *INDENT-OFF*
+#if defined (SERVER_MODE)
+/* VmRSS+VmSwap of this process in KB, what develop's broker measured of a CAS (getsize); 0 when unreadable */
+static INT64
+session_read_process_memory_kb (void)
+{
+  FILE *fp = fopen ("/proc/self/status", "r");
+  char line[256];
+  INT64 kb = 0;
+  int found = 0;
+
+  if (fp == NULL)
+    {
+      return 0;
+    }
+  while (found < 2 && fgets (line, sizeof (line), fp) != NULL)
+    {
+      if (strncmp (line, "VmRSS:", 6) == 0 || strncmp (line, "VmSwap:", 7) == 0)
+	{
+	  kb += atoll (strchr (line, ':') + 1);
+	  found++;
+	}
+    }
+  fclose (fp);
+  return kb;
+}
+
+static void
+session_server_memory_execute (cubthread::entry & thread_ref)
+{
+  session_Server_memory_kb.store (session_read_process_memory_kb (), std::memory_order_relaxed);
+}
+
+REGISTER_DAEMON (server_memory);
+
+/*
+ * session_server_memory_refuses () - whether the server is at max_server_memory_size: a session outside the DBA
+ *				       group then neither connects nor starts a statement
+ *   return : true at the limit
+ *   used_mb(out), limit_mb(out) : for the message
+ */
+bool
+session_server_memory_refuses (int *used_mb, int *limit_mb)
+{
+  const INT64 limit = prm_get_bigint_value (PRM_ID_MAX_SERVER_MEMORY_SIZE);
+  const INT64 used = session_Server_memory_kb.load (std::memory_order_relaxed) * ONE_K;
+
+  if (limit == 0 || used < limit)
+    {
+      return false;
+    }
+  *used_mb = (int) (used / (ONE_K * ONE_K));
+  *limit_mb = (int) (limit / (ONE_K * ONE_K));
+  return true;
+}
+#endif /* SERVER_MODE */
+// *INDENT-ON*
+
 /*
  * session_states_init () - Initialize session states area
  *
@@ -725,6 +792,26 @@ session_states_init (THREAD_ENTRY * thread_p)
 
 #if defined (SERVER_MODE)
   session_control_daemon_init ();
+
+  const INT64 memory_limit = prm_get_bigint_value (PRM_ID_MAX_SERVER_MEMORY_SIZE);
+  if (memory_limit != 0)
+    {
+      /* the limit holds the fixed areas at least: a server under it would refuse every connection from its start */
+      const INT64 fixed = (INT64) prm_get_integer_value (PRM_ID_PAGE_BUFFER_SIZE) * IO_PAGESIZE
+	+ (INT64) prm_get_integer_value (PRM_ID_LOG_BUFFER_SIZE) * LOG_PAGESIZE;
+      if (memory_limit < fixed)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, "max_server_memory_size");
+	  return ER_PRM_BAD_VALUE;
+	}
+      session_Server_memory_kb.store (session_read_process_memory_kb (), std::memory_order_relaxed);
+      session_Memory_daemon =
+	cubthread::get_manager ()->create_daemon (cubthread::looper (std::chrono::seconds (1)),
+						  new cubthread::entry_callable_task (std::bind
+										      (session_server_memory_execute,
+										       std::placeholders::_1)),
+						  "server-memory");
+    }
 #endif /* SERVER_MODE */
   return NO_ERROR;
 }
@@ -742,6 +829,10 @@ session_states_finalize (THREAD_ENTRY * thread_p)
 {
 #if defined (SERVER_MODE)
   session_control_daemon_destroy ();
+  if (session_Memory_daemon != NULL)
+    {
+      cubthread::get_manager ()->destroy_daemon (session_Memory_daemon);
+    }
 #endif /* SERVER_MODE */
 
   const char *env_value = envvar_get ("DUMP_SESSION");
@@ -930,7 +1021,7 @@ session_state_destroy (THREAD_ENTRY * thread_p, const SESSION_ID id, bool is_kee
        * from when the client connected. */
       session_p->active_time = time (NULL);
 #if defined (SERVER_MODE)
-      session_p->csc_kept = (session_p->csc_p != NULL);
+      session_p->csc_kept = (session_p->csc_p != NULL && !session_p->csc_dropping);
 #endif
       pthread_mutex_unlock (&session_p->mutex);
       return NO_ERROR;
@@ -3175,6 +3266,55 @@ session_claim_kept_context (THREAD_ENTRY * thread_p, const SESSION_ID id, const 
   pthread_mutex_unlock (&state_p->mutex);
 
   return NO_ERROR;
+}
+
+/*
+ * session_drop_client_context_begin () - the session about to be kept gives its client context back: no claim
+ *   takes it until session_drop_client_context_end
+ *   thread_p(in) : the session's thread, before it keeps the session (xsession_end_session)
+ */
+void
+session_drop_client_context_begin (THREAD_ENTRY * thread_p)
+{
+  SESSION_STATE *state_p = session_get_session_state (thread_p);
+
+  if (state_p != NULL)
+    {
+      pthread_mutex_lock (&state_p->mutex);
+      state_p->csc_dropping = true;
+      pthread_mutex_unlock (&state_p->mutex);
+    }
+}
+
+/*
+ * session_drop_client_context_end () - the kept session lets go of its client context and may be taken up again
+ *   return : true when the caller now owns the context and deletes it; false when the session went meanwhile and its
+ *            teardown took the context
+ *   thread_p(in) : the session's last thread, out of the context
+ *   id(in) : the session
+ *   csc(in) : the context it gives back
+ */
+bool
+session_drop_client_context_end (THREAD_ENTRY * thread_p, const SESSION_ID id, client_session_context * csc)
+{
+  SESSION_ID key_id = id;
+  SESSION_STATE *state_p = sessions.states_hashmap.find (thread_p, key_id);
+  bool owned;
+
+  if (state_p == NULL)
+    {
+      return false;
+    }
+  owned = state_p->csc_dropping && state_p->csc_p == csc;
+  if (owned)
+    {
+      state_p->csc_p = NULL;
+      state_p->csc_kept = true;
+    }
+  state_p->csc_dropping = false;
+  pthread_mutex_unlock (&state_p->mutex);
+
+  return owned;
 }
 
 /*

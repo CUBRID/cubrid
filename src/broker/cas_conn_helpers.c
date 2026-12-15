@@ -52,6 +52,9 @@
 #include "cas_handle.h"		/* hm_has_result_tied_to_tran */
 #include "network_interface_cl.h"	/* stream_from_is_open, stream_from_holds_download */
 #if defined (SERVER_MODE)
+#include "cas_dispatch.h"	/* cas_server_memory_near_soft */
+#endif
+#if defined (SERVER_MODE)
 #include "adoption.hpp"
 #endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -122,8 +125,10 @@ restart_is_needed (void)
 int
 restart_is_near (void)
 {
-#if defined(WINDOWS) || defined (SERVER_MODE)
-  /* a session of the server never restarts for its size */
+#if defined (SERVER_MODE)
+  /* a session of the server measures its session memory against its broker's APPL_SERVER_MAX_SIZE */
+  return cas_server_memory_near_soft ()? 1 : 0;
+#elif defined(WINDOWS)
   return 0;
 #else
   return getsize (getpid ()) > cas_max_process_size () / 5 * 4;

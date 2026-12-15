@@ -59,6 +59,10 @@
 #include "cas_common_main.h"	/* cas_shutdown_signo */
 #include "cas_common_vars.h"
 #include "cas_dispatch.h"	/* the server-support API declarations */
+#include "cas_function.h"	/* fn_server_memory_refused */
+#include "cas_execute.h"	/* ux_end_tran */
+#include "cas_protocol.h"	/* CAS_FC_*, CCI_TRAN_ROLLBACK */
+#include "network_interface_cl.h"	/* session_memory_* */
 #include "cas_log.h"
 #include "cas_net_buf.h"
 #include "cas_sql_log2.h"
@@ -849,6 +853,125 @@ cas_server_access_log (struct timeval *start_time, int client_ip_addr, char *dbn
   std::lock_guard<std::mutex> guard (cas_Access_log_mutex);
 
   return cas_access_log (start_time, shm_as_index, client_ip_addr, dbname, dbuser, (ACCESS_LOG_TYPE) log_type);
+}
+
+/* ------------------------------------------------------------------ */
+/* the session memory against APPL_SERVER_MAX_SIZE (#676)             */
+/* ------------------------------------------------------------------ */
+
+static int
+cas_server_memory_mb (size_t bytes)
+{
+  return (int) (bytes / (ONE_K * ONE_K));
+}
+
+/* the limits of the session's broker for the request about to run, and its reply buffer.  A request that only ends
+ * or gives back is never stopped at the hard limit: commit and rollback are not refused for memory. */
+void
+cas_server_memory_request_begin (int func_code, const T_NET_BUF *net_buf)
+{
+  const bool releases = (func_code == CAS_FC_END_TRAN || func_code == CAS_FC_CON_CLOSE
+			 || func_code == CAS_FC_CLOSE_REQ_HANDLE || func_code == CAS_FC_CURSOR_CLOSE
+			 || func_code == CAS_FC_CURSOR_CLOSE_FOR_PROTO_V2 || func_code == CAS_FC_END_SESSION);
+
+  session_memory_request_begin (&net_buf->alloc_size, (size_t) cas_session_cfg.appl_server_max_size * ONE_K,
+				releases ? 0 : (size_t) cas_session_cfg.appl_server_hard_limit * ONE_K);
+}
+
+void
+cas_server_memory_loop_end (void)
+{
+  session_memory_loop_end ();
+}
+
+/* a request over the hard limit, at a server call or since, answers ER_SESSION_MEMORY_HARD_LIMIT with its
+ * transaction rolled back, and its session reclaims at the next safe point */
+bool
+cas_server_memory_hard_reply (T_NET_BUF *net_buf)
+{
+  size_t used = 0, limit = 0;
+
+  if (!session_memory_hard_take (&used, &limit))
+    {
+      return false;
+    }
+
+  /* the line develop's CAS wrote before its broker killed it */
+  cas_log_write_and_end (0, true, "CAS MEMORY USAGE (%dM) HAS EXCEEDED HARD LIMIT (%dM)", cas_server_memory_mb (used),
+			 cas_server_memory_mb (limit));
+  (void) ux_end_tran (CCI_TRAN_ROLLBACK, true, false);
+
+  net_buf_clear (net_buf);
+  er_clear ();
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SESSION_MEMORY_HARD_LIMIT, 2, cas_server_memory_mb (used),
+	  cas_server_memory_mb (limit));
+  (void) ERROR_INFO_SET_FORCE (ER_SESSION_MEMORY_HARD_LIMIT, DBMS_ERROR_INDICATOR);
+  NET_BUF_ERR_SET (net_buf);
+  return true;
+}
+
+/* at a safe point (develop's restart_is_needed): whether the session gives its client half back now */
+bool
+cas_server_memory_reclaim_due (void)
+{
+  bool after_hard = false;
+  size_t used = 0, soft = 0;
+
+  if (!session_memory_reclaim_take (&after_hard, &used, &soft))
+    {
+      return false;
+    }
+  if (!after_hard)
+    {
+      cas_log_write_and_end (0, true, "CAS MEMORY USAGE (%dM) HAS EXCEEDED MAX SIZE (%dM)", cas_server_memory_mb (used),
+			     cas_server_memory_mb (soft));
+    }
+  return true;
+}
+
+/* a session that yields keeps its client context unless it is over its soft limit */
+bool
+cas_server_memory_over_soft (void)
+{
+  return session_memory_over_soft (false);
+}
+
+/* develop's restart_is_near: past 80% of the soft limit the statement cache keeps no new statement */
+bool
+cas_server_memory_near_soft (void)
+{
+  return session_memory_over_soft (true);
+}
+
+/* the server is at max_server_memory_size: a session outside the DBA group starts no statement; commit, rollback,
+ * fetch and closing go on (the reserve) */
+bool
+cas_server_memory_refuses_statement (int func_code)
+{
+  int used_mb, limit_mb;
+
+  if (func_code != CAS_FC_PREPARE && func_code != CAS_FC_EXECUTE && func_code != CAS_FC_PREPARE_AND_EXECUTE
+      && func_code != CAS_FC_PREPARE_AND_EXECUTE_FOR_PROTO_V2 && func_code != CAS_FC_EXECUTE_BATCH
+      && func_code != CAS_FC_EXECUTE_ARRAY)
+    {
+      return false;
+    }
+  return session_memory_server_refuses (&used_mb, &limit_mb);
+}
+
+/* a statement of a session outside the DBA group while the server is at max_server_memory_size */
+FN_RETURN
+fn_server_memory_refused (SOCKET sock_fd, int argc, void **argv, T_NET_BUF *net_buf, T_REQ_INFO *req_info)
+{
+  int used_mb = 0, limit_mb = 0;
+
+  (void) session_memory_server_refuses (&used_mb, &limit_mb);
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SERVER_MEMORY_LIMIT, 2, used_mb, limit_mb);
+  errors_in_transaction++;
+  ERROR_INFO_SET (ER_SERVER_MEMORY_LIMIT, DBMS_ERROR_INDICATOR);
+  NET_BUF_ERR_SET (net_buf);
+
+  return FN_KEEP_CONN;
 }
 
 /* ------------------------------------------------------------------ */

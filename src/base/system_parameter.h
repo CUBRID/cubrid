@@ -597,9 +597,10 @@ enum param_id
   PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
 
   PRM_ID_RESERVED_DBA_CLIENTS,
+  PRM_ID_MAX_SERVER_MEMORY_SIZE,
 
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_RESERVED_DBA_CLIENTS
+  PRM_LAST_ID = PRM_ID_MAX_SERVER_MEMORY_SIZE
 };
 typedef enum param_id PARAM_ID;
 

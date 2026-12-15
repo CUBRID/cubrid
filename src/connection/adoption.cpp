@@ -1225,6 +1225,17 @@ namespace cubconn
       return current_binding != nullptr && current_binding->reset_requested.load ();
     }
 
+    void
+    registry_auto_reclaim (void)
+    {
+      if (current_binding != nullptr)
+	{
+	  /* the session's own thread at a request boundary: no scan or reset needs to wake it */
+	  current_binding->state.store (execution_state::yielded);
+	  UNIT_TEST_STEP ("adopt.auto.reclaim_yielded");
+	}
+    }
+
     bool
     registry_auto_finish (void)
     {

@@ -440,6 +440,17 @@ extern bool stream_from_is_open (void);
 extern void stream_from_reset (void);
 extern void stream_from_final (void);
 extern bool stream_from_holds_download (void);
+#if defined (SERVER_MODE)
+/* the session memory of the calling fold session against its broker's APPL_SERVER_MAX_SIZE and
+ * APPL_SERVER_MAX_SIZE_HARD_LIMIT (bytes, 0 for none), and the server memory limit (#676) */
+extern void session_memory_request_begin (const int *net_buf_alloc_size, size_t soft_limit, size_t hard_limit);
+extern void session_memory_loop_end (void);
+extern size_t session_memory_bytes (void);
+extern bool session_memory_hard_take (size_t * used, size_t * limit);
+extern bool session_memory_reclaim_take (bool * after_hard, size_t * used, size_t * soft_limit);
+extern bool session_memory_over_soft (bool near);
+extern bool session_memory_server_refuses (int *used_mb, int *limit_mb);
+#endif
 extern bool stream_from_holds_handle (INT64 handle);
 /* CDC: one request of the CDC API's session, NET_SERVER_CDC_* (cas_csql.cpp CAS_CSQL_SUB_CDC) */
 extern int cdc_request (int request, char *request_data, int request_size, char *reply_buf, const char **answer,

@@ -411,6 +411,19 @@ namespace cubconn
       db_set_session_id (DB_EMPTY_SESSION);
     }
 
+    /* a session kept without its client context (#676): the connection logs in into it with the driver session its
+     * client was given, which session_claim_kept_context checked; the login attaches it (session_check_session) */
+    static void
+    apply_kept_session_id (const char (&session_20b)[20])
+    {
+      SESSION_ID id;
+
+      std::memcpy (&id, session_20b + SERVER_SESSION_KEY_SIZE, sizeof (id));
+      db_set_server_session_key (session_20b);
+      db_set_session_id (ntohl (id));
+      db_set_session_secret (session_20b + SERVER_SESSION_KEY_SIZE + sizeof (SESSION_ID));
+    }
+
     /* cas.c's cas_check_session_renewed: whether the client got the session it asked for; the SQL log and a
      * notification say why when it did not */
     static bool
@@ -485,12 +498,25 @@ namespace cubconn
       row.num_query_replace_prepare = as_info->num_query_replace_prepare;
       row.num_query_replace_execute = as_info->num_query_replace_execute;
       row.num_query_replace_fallback = as_info->num_query_replace_fallback;
+      row.psize = (std::int64_t) (csc_memory_bytes (csc_current ()) / ONE_K);
       registry_publish_stats (row, as_info->con_status == CON_STATUS_IN_TRAN);
     }
 
+    /* nothing of the connection outlives a detach here: no transaction, holdable result, KEEP mode, XA prepare,
+     * method callback or stream (develop's restart_is_needed safe point) */
+    static bool
+    connection_is_detachable (void)
+    {
+      return (as_info->con_status == CON_STATUS_OUT_TRAN && as_info->num_holdable_results == 0
+	      && as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !is_xa_prepared ()
+	      && !csc_has_method_callback_state () && !stream_from_is_open () && !stream_from_holds_download ()
+	      && !hm_has_result_tied_to_tran ());
+    }
+
+    /* reclaim: set when the loop ended for the session memory (#676), where develop restarted the CAS */
     static void
     request_loop (int fd, int client_version, const char (&driver_header)[DRIVER_HEADER_SIZE], int wake_fd,
-		  session_stat_row &stats)
+		  session_stat_row &stats, bool &reclaim)
     {
       T_NET_BUF net_buf;
 
@@ -517,10 +543,7 @@ namespace cubconn
 	  /* the SIGUSR1 (re)arming of the CAS loop is retired: cancel arrives
 	   * as a tran interrupt via the control channel (#117 D4) */
 	  UNIT_TEST_STEP ("drv.sess.top");
-	  if (wake_fd >= 0 && as_info->con_status == CON_STATUS_OUT_TRAN && as_info->num_holdable_results == 0
-	      && as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !is_xa_prepared ()
-	      && !csc_has_method_callback_state () && !stream_from_is_open () && !stream_from_holds_download ()
-	      && !hm_has_result_tied_to_tran ())
+	  if (wake_fd >= 0 && connection_is_detachable ())
 	    {
 	      /* nothing of this connection outlives a detach here: the session may be yielded while it waits */
 	      registry_auto_ready ();
@@ -531,8 +554,17 @@ namespace cubconn
 	  is_first_request = false;
 	  cas_log_error_handler_clear ();
 	  publish_stats (stats);
+	  if (fn_ret == FN_KEEP_CONN && connection_is_detachable () && cas_server_memory_reclaim_due ())
+	    {
+	      /* the connection closes after its reply and the client reconnects; an AUTO session stays kept */
+	      reclaim = true;
+	      registry_auto_reclaim ();
+	      UNIT_TEST_STEP ("drv.sess.reclaim");
+	      break;
+	    }
 	}
 
+      cas_server_memory_loop_end ();
       cas_log_error_handler_end ();
       net_buf_destroy (&net_buf);
       cas_request_body_final ();
@@ -794,7 +826,11 @@ namespace cubconn
       bool registered = false;
       bool adopted = false;
       bool resumed = false;
+      bool cold_resume = false;	/* the claimed session was kept without its client context (#676) */
       bool yielded = false;
+      bool reclaim = false;	/* the request loop ended to give the session memory back (#676) */
+      bool drop_context = false;
+      SESSION_ID kept_session = DB_EMPTY_SESSION;
       bool login_refused = false;
       bool returned = false;	/* the connection goes back to the broker to wait for a normal seat */
       char seat_refusal[LINE_MAX] = "";	/* the -669 message, should the broker be gone */
@@ -1049,7 +1085,13 @@ namespace cubconn
 						&kept);
 	      UNIT_TEST_STEP (err == NO_ERROR ? "drv.sess.claimed"
 			      : err == ER_SES_SESSION_EXPIRED ? "drv.sess.claim_gone" : "drv.sess.claim_refused");
-	      if (err == NO_ERROR)
+	      if (err == NO_ERROR && kept == NULL)
+		{
+		  /* kept without its context: this connection logs in afresh into the session, as a client did into
+		   * the session it kept across a CAS restart */
+		  cold_resume = true;
+		}
+	      else if (err == NO_ERROR)
 		{
 		  /* this thread goes on in the context the session kept, once its previous connection left it */
 		  csc_deactivate ();
@@ -1086,7 +1128,14 @@ namespace cubconn
 	{
 	  const char *program_name = "driver_session";
 
-	  apply_driver_session_id (info.session_id);
+	  if (cold_resume)
+	    {
+	      apply_kept_session_id (info.session_id);
+	    }
+	  else
+	    {
+	      apply_driver_session_id (info.session_id);
+	    }
 
 	  if (is_utility)
 	    {
@@ -1157,6 +1206,24 @@ namespace cubconn
 	}
       registered = true;
 
+      /* at max_server_memory_size only the DBA group connects; a resumed session stays kept for its client (#676) */
+      int memory_used_mb, memory_limit_mb;
+      if (BOOT_NORMAL_CLIENT_TYPE (params.client_type) && !is_utility && !au_is_dba_group_member (Au_user)
+	  && session_server_memory_refuses (&memory_used_mb, &memory_limit_mb))
+	{
+	  char msg_buf[LINE_MAX];
+
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SERVER_MEMORY_LIMIT, 2, memory_used_mb, memory_limit_mb);
+	  send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, DBMS_ERROR_INDICATOR, ER_SERVER_MEMORY_LIMIT,
+			    er_msg ());
+	  snprintf (msg_buf, sizeof (msg_buf), "connect db %s user %s url %s, error:%d, %s", info.db_name,
+		    info.db_user, info.url, ER_SERVER_MEMORY_LIMIT, er_msg ());
+	  cas_log_write_and_end (0, false, "%s", msg_buf);
+	  login_refused = resumed || cold_resume;
+	  UNIT_TEST_STEP ("drv.sess.memory_refused");
+	  goto retire;
+	}
+
       /* a session admitted into the DBA reserve stays there only for a member of the DBA group; another user moves to
        * a normal seat given back since */
       if (conn->fold_seat == CSS_FOLD_SEAT_DBA_RESERVE && is_ssl && !au_is_dba_group_member (Au_user)
@@ -1188,7 +1255,7 @@ namespace cubconn
 	      snprintf (seat_refusal, sizeof (seat_refusal), "%s", er_msg () != NULL ? er_msg () : "");
 	      er_clear ();
 	      returned = true;
-	      login_refused = resumed;
+	      login_refused = resumed || cold_resume;
 	      goto retire;
 	    }
 
@@ -1199,7 +1266,7 @@ namespace cubconn
 		    info.db_user, info.url, ER_CSS_CLIENTS_EXCEEDED, er_msg ());
 	  cas_log_write_and_end (0, false, "%s", msg_buf);
 	  cas_slow_log_write_and_end (NULL, 0, "%s", msg_buf);
-	  login_refused = resumed;
+	  login_refused = resumed || cold_resume;
 	  goto retire;
 	}
       if (params.direct && params.client_type == DB_CLIENT_TYPE_DEFAULT && conn->fold_seat != CSS_FOLD_SEAT_NONE)
@@ -1253,7 +1320,7 @@ namespace cubconn
 	{
 	  send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, DBMS_ERROR_INDICATOR, err_info.err_number,
 			    err_info.err_string);
-	  login_refused = resumed;
+	  login_refused = resumed || cold_resume;
 	  goto retire;
 	}
 
@@ -1301,7 +1368,7 @@ namespace cubconn
       publish_stats (stats);
 
       request_loop (params.client_fd, CAS_MAKE_PROTO_VER (params.driver_header), params.driver_header, wake_fd,
-		    stats);
+		    stats, reclaim);
       UNIT_TEST_STEP ("drv.sess.loop_done");
 
 retire:
@@ -1314,6 +1381,15 @@ retire:
 	    {
 	      (void) ux_end_tran (CCI_TRAN_ROLLBACK, false, true);
 	    }
+	  /* a reclaim, or a yield over the soft limit, gives the client context back: develop's CAS restart left the
+	   * session alone in the server, a CHANGE CLIENT left the CAS warm (#676) */
+	  drop_context = yielded && (reclaim || cas_server_memory_over_soft ());
+	  if (drop_context)
+	    {
+	      kept_session = db_get_session_id ();
+	      session_drop_client_context_begin (entry_p);
+	      UNIT_TEST_STEP ("drv.sess.drop_begin");
+	    }
 	  db_set_keep_session (yielded || login_refused);
 	  (void) ux_end_session ();
 	  UNIT_TEST_STEP (yielded || login_refused ? "drv.sess.kept" : "drv.sess.ended");
@@ -1323,7 +1399,7 @@ retire:
 	      ux_stream_reset ();
 	    }
 	}
-      else if (resumed)
+      else if (resumed || cold_resume)
 	{
 	  /* the login on the claimed session failed: it stays as its client left it */
 	  session_rekeep_client_context (entry_p);
@@ -1389,6 +1465,12 @@ retire:
       UNIT_TEST_STEP ("drv.sess.deact");
       if (!adopted)
 	{
+	  csc_retire_and_delete (ctx);
+	}
+      else if (drop_context && session_drop_client_context_end (entry_p, kept_session, ctx))
+	{
+	  /* the session is kept without it now, and may be taken up again */
+	  UNIT_TEST_STEP ("drv.sess.dropped");
 	  csc_retire_and_delete (ctx);
 	}
 

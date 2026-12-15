@@ -1521,6 +1521,8 @@ namespace brd
     config.trigger_action_flag = shm->trigger_action_flag;
     config.stripped_column_name = shm->stripped_column_name;
     config.net_buf_size = shm->net_buf_size;
+    config.appl_server_max_size = shm->appl_server_max_size;
+    config.appl_server_hard_limit = shm->appl_server_hard_limit;
     config.query_replace_shm_key = shm->query_replace_shm_key;
     config.broker_shm_id = m.shm_key;
     config_path (config.log_dir, sizeof (config.log_dir), shm->log_dir);

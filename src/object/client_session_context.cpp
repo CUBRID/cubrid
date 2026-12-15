@@ -32,6 +32,7 @@
 #include "network_interface_cl.h"	// stream_from_final
 #include "storage_common.h"	// DB_PAGESIZE
 #include "utility.h"		// util_server_stdout
+#include "customheaps.h"	// hl_lea_heap_footprint
 
 #include <atomic>
 #include <cassert>
@@ -187,6 +188,16 @@ csc_current (void)
 {
   assert (tl_Csc_active != NULL);
   return tl_Csc_active;
+}
+
+/* the session memory: the workspace heap, the parser blocks and the request buffer of the context */
+size_t
+csc_memory_bytes (const client_session_context *ctx)
+{
+  const HL_HEAPID heap_id = ctx->ws.heap_id;
+
+  return ((heap_id != 0 ? hl_lea_heap_footprint (heap_id) : 0) + ctx->parser_block_bytes
+	  + (ctx->net_buf_alloc_size != nullptr ? (size_t) *ctx->net_buf_alloc_size : 0));
 }
 
 bool

@@ -772,6 +772,12 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
     {
       server_fn = fn_stream_refused;
     }
+#if defined (SERVER_MODE)
+  else if (cas_server_memory_refuses_statement (func_code))
+    {
+      server_fn = fn_server_memory_refused;
+    }
+#endif
 
   req_info->need_auto_commit = TRAN_NOT_AUTOCOMMIT;
 
@@ -810,8 +816,17 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
   cubconn::adoption::registry_request_begin ();
   cubconn::adoption::registry_publish_request (as_info->log_msg);
   UNIT_TEST_STEP ("cancel.req.begun");
+#if defined (SERVER_MODE)
+  cas_server_memory_request_begin (func_code, net_buf);
+#endif
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
   set_hang_check_time ();
+#if defined (SERVER_MODE)
+  if (fn_ret == FN_KEEP_CONN && cas_server_memory_hard_reply (net_buf))
+    {
+      UNIT_TEST_STEP ("mem.hard.replied");
+    }
+#endif
   if (err_info.err_number == CAS_ER_STMT_POOLING)
     {
       /* a compilation went stale: the ones the statement cache keeps may have too */

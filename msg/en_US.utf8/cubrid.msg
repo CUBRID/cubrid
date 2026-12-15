@@ -1574,7 +1574,11 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
 
-1433 Last Error
+1433 Session memory %1$dM exceeded APPL_SERVER_MAX_SIZE_HARD_LIMIT %2$dM; the statement was stopped and the transaction was rolled back.
+
+1434 Server memory usage %1$dM has reached max_server_memory_size %2$dM; only DBA connections and statements are accepted.
+
+1435 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

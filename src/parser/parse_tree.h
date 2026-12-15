@@ -4237,6 +4237,8 @@ struct parser_context
 				 * printing on their false where values (PT_VALUE_INFO.false_query) as long as the trees
 				 * that hold the values, so freed only with the parser (parser_free_parser ()) */
   PARSER_STRING_BLOCK *string_blocks;	/* this parser's string block list (private to parse_tree.c) */
+  size_t *block_bytes;		/* the session memory counter of the client context the parser was made in, NULL out of
+				 * one: its node and string blocks are counted there (private to parse_tree.c) */
   PARSER_NODE_POOL *node_pool;	/* this parser's node blocks and freed nodes (private to parse_tree.c); a struct copy
 				 * of the context (do_prepare_subquery) shares it */
 

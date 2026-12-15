@@ -208,12 +208,108 @@ static thread_local void *fold_request_slot_pool = NULL;
 static thread_local int fold_unasked_request = -1;
 #endif
 
+#if defined (SERVER_MODE)
+/* the limits of the session's broker for the driver request about to run, and its reply buffer */
+void
+session_memory_request_begin (const int *net_buf_alloc_size, size_t soft_limit, size_t hard_limit)
+{
+  client_session_context *const ctx = csc_current ();
+
+  ctx->net_buf_alloc_size = net_buf_alloc_size;
+  ctx->mem_soft_limit = soft_limit;
+  ctx->mem_hard_limit = hard_limit;
+}
+
+/* the session's request loop ends: its reply buffer goes */
+void
+session_memory_loop_end (void)
+{
+  client_session_context *const ctx = csc_current ();
+
+  ctx->net_buf_alloc_size = NULL;
+  ctx->mem_hard_limit = 0;
+}
+
+size_t
+session_memory_bytes (void)
+{
+  return csc_memory_bytes (csc_current ());
+}
+
+/* the last look before the reply: whether the request went over the hard limit, at a server call or since.  If so the
+ * interrupt that stopped its server work is cleared and the session reclaims at its next safe point. */
+bool
+session_memory_hard_take (size_t * used, size_t * limit)
+{
+  client_session_context *const ctx = csc_current ();
+
+  *limit = ctx->mem_hard_limit;
+  if (*limit == 0)
+    {
+      return false;
+    }
+  *used = csc_memory_bytes (ctx);
+  if (!ctx->mem_hard_hit && *used <= *limit)
+    {
+      return false;
+    }
+  (void) logtb_set_tran_index_interrupt (thread_get_thread_entry_info (), tm_Tran_index, false);
+  ctx->mem_hard_hit = false;
+  ctx->mem_reclaim_due = true;
+  return true;
+}
+
+/* at a safe point: whether the session gives its client half back now, after a hard-limit failure or over its soft
+ * limit */
+bool
+session_memory_reclaim_take (bool * after_hard, size_t * used, size_t * soft_limit)
+{
+  client_session_context *const ctx = csc_current ();
+
+  *after_hard = ctx->mem_reclaim_due;
+  *used = csc_memory_bytes (ctx);
+  *soft_limit = ctx->mem_soft_limit;
+  ctx->mem_reclaim_due = false;
+  return *after_hard || (*soft_limit != 0 && *used > *soft_limit);
+}
+
+/* over the soft limit, or past 80% of it (near: develop's restart_is_near) */
+bool
+session_memory_over_soft (bool near)
+{
+  client_session_context *const ctx = csc_current ();
+  const size_t soft = ctx->mem_soft_limit;
+
+  return soft != 0 && csc_memory_bytes (ctx) > (near ? soft / 5 * 4 : soft);
+}
+
+/* the server is at max_server_memory_size and the session's user is outside the DBA group */
+bool
+session_memory_server_refuses (int *used_mb, int *limit_mb)
+{
+  return session_server_memory_refuses (used_mb, limit_mb) && !au_is_dba_group_member (Au_user);
+}
+#endif /* SERVER_MODE */
+
 static THREAD_ENTRY *
 enter_server (int request)
 {
   enter_server_no_thread_entry ();
 #if defined (SERVER_MODE)
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+
+  if (csc_bracket_is_active ())
+    {
+      client_session_context *const ctx = csc_current ();
+
+      /* a session over APPL_SERVER_MAX_SIZE_HARD_LIMIT stops its statement at any server call: the interrupt ends the
+       * server's work, and the CAS speaker answers ER_SESSION_MEMORY_HARD_LIMIT (cas_server_hard_limit_reply) */
+      if (ctx->mem_hard_limit != 0 && !ctx->mem_hard_hit && csc_memory_bytes (ctx) > ctx->mem_hard_limit)
+	{
+	  ctx->mem_hard_hit = true;
+	  (void) logtb_set_tran_index_interrupt (thread_p, thread_p->tran_index, true);
+	}
+    }
 
   if (fold_request_depth++ == 0)
     {

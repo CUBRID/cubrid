@@ -1089,6 +1089,7 @@ direct_row_as_info (const cubconn::adoption::broker_status_row * r, T_APPL_SERVE
   as_info_p->num_query_replace_prepare = row.num_query_replace_prepare;
   as_info_p->num_query_replace_execute = row.num_query_replace_execute;
   as_info_p->num_query_replace_fallback = row.num_query_replace_fallback;
+  as_info_p->psize = (int) row.psize;
 }
 #endif /* !WINDOWS */
 
@@ -1186,8 +1187,8 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
       print_value (FIELD_PSIZE, &(as_info_p->pdh_workset), FIELD_T_INT);
     }
 #else
-  /* a session of a DIRECT_HANDOFF broker is no process: its PID is its server's */
-  psize = (shm_br->br_info[br_index].direct_handoff == ON) ? 0 : getsize (as_info_p->pid);
+  /* a session of a DIRECT_HANDOFF broker is no process: its PID is its server's, its size its session memory */
+  psize = (shm_br->br_info[br_index].direct_handoff == ON) ? as_info_p->psize : getsize (as_info_p->pid);
   print_value (FIELD_PSIZE, &psize, FIELD_T_INT);
 #endif
   print_value (FIELD_STATUS, get_status_string (as_info_p, shm_br->br_info[br_index].appl_server), FIELD_T_STRING);

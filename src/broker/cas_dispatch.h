@@ -76,6 +76,14 @@ extern void cas_server_session_slot_end (void);
 extern int cas_server_access_log (struct timeval *start_time, int client_ip_addr, char *dbname, char *dbuser,
 				  int log_type);
 extern int cas_server_acl_check (int broker_shm_key, char *dbname, char *dbuser, const unsigned char *address);
+/* the session memory against its broker's APPL_SERVER_MAX_SIZE and APPL_SERVER_MAX_SIZE_HARD_LIMIT */
+extern void cas_server_memory_request_begin (int func_code, const T_NET_BUF * net_buf);
+extern void cas_server_memory_loop_end (void);
+extern bool cas_server_memory_hard_reply (T_NET_BUF * net_buf);
+extern bool cas_server_memory_reclaim_due (void);
+extern bool cas_server_memory_over_soft (void);
+extern bool cas_server_memory_near_soft (void);
+extern bool cas_server_memory_refuses_statement (int func_code);
 #endif
 
 #endif /* _CAS_DISPATCH_H_ */
