@@ -1,0 +1,13 @@
+diff --git a/src/session/session.c b/src/session/session.c
+index 4e317826ca..34f9fdb923 100644
+--- a/src/session/session.c
++++ b/src/session/session.c
+@@ -1021,7 +1021,7 @@ session_state_destroy (THREAD_ENTRY * thread_p, const SESSION_ID id, bool is_kee
+        * from when the client connected. */
+       session_p->active_time = time (NULL);
+ #if defined (SERVER_MODE)
+-      session_p->csc_kept = (session_p->csc_p != NULL && !session_p->csc_dropping);
++      session_p->csc_kept = (session_p->csc_p != NULL);	/* mutant publish_before_reset */
+ #endif
+       pthread_mutex_unlock (&session_p->mutex);
+       return NO_ERROR;

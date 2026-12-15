@@ -402,6 +402,15 @@ namespace
 	th.refused = session_memory_server_refuses (&used_mb, &limit_mb);
       }
 
+      // the user a later connection of the client must name to take the session up again (driver_session_run)
+      static void remember_user (thread_of_model &th)
+      {
+	char *const user_name = db_get_user_name ();
+
+	snprintf (th.ctx->connect_user, sizeof (th.ctx->connect_user), "%s", user_name != NULL ? user_name : "");
+	db_string_free (user_name);
+      }
+
       // Connect: a new connection logs in and its session adopts the thread's fresh context
       std::function<void ()> connect_work (thread_of_model &th, session_of_model &ses)
       {
@@ -418,6 +427,7 @@ namespace
 	      return;
 	    }
 	  logged_in (th, ses);
+	  remember_user (th);
 	  if (!th.refused)
 	    {
 	      th.error = session_adopt_client_context (th.entry, th.ctx);
@@ -462,6 +472,7 @@ namespace
 	      return;
 	    }
 	  logged_in (th, ses);
+	  remember_user (th);
 	  if (!th.refused)
 	    {
 	      th.error = session_adopt_client_context (th.entry, th.ctx);

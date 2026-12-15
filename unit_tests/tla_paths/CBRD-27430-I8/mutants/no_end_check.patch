@@ -1,0 +1,13 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 4f7564e8a1..636987d5b5 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -249,7 +249,7 @@ session_memory_hard_take (size_t * used, size_t * limit)
+       return false;
+     }
+   *used = csc_memory_bytes (ctx);
+-  if (!ctx->mem_hard_hit && *used <= *limit)
++  if (!ctx->mem_hard_hit)	/* mutant no_end_check */
+     {
+       return false;
+     }

@@ -1,7 +1,7 @@
 --- a/src/connection/driver_session.cpp
 +++ b/src/connection/driver_session.cpp
-@@ -1008,8 +1008,8 @@
-       else if (resumed)
+@@ -1402,8 +1402,8 @@
+       else if (resumed || cold_resume)
  	{
  	  /* the login on the claimed session failed: it stays as its client left it */
 -	  session_rekeep_client_context (entry_p);

@@ -1,8 +1,7 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index c6db19461d..e4263dbc69 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -171,6 +171,8 @@ namespace cubconn
+@@ -166,6 +166,8 @@
        session_stat_row stats {};	/* the session's row as its thread last published it */
        bool stats_published = false;
        std::shared_ptr<session_histogram> histogram;
@@ -11,11 +10,10 @@ index c6db19461d..e4263dbc69 100644
      };
  
      class binding_pin
-@@ -906,6 +908,16 @@ namespace cubconn
-       return true;
+@@ -940,6 +942,16 @@
      }
  
-+    void
+     void
 +    registry_publish_slot (const std::int64_t *a, const std::int64_t *b)
 +    {
 +      if (current_session != nullptr)
@@ -25,10 +23,11 @@ index c6db19461d..e4263dbc69 100644
 +	}
 +    }
 +
-     void
++    void
      registry_publish_stats (const session_stat_row &row, bool in_tran)
      {
-@@ -1030,6 +1042,16 @@ namespace cubconn
+       if (current_session != nullptr)
+@@ -1064,6 +1076,16 @@
  	    bridge_scan_copied = binding.stats_published ? rows[count - 1] : session_stat_row ();
  #endif
  	  }
@@ -46,10 +45,9 @@ index c6db19461d..e4263dbc69 100644
  	}
        return count;
 diff --git a/src/connection/adoption.hpp b/src/connection/adoption.hpp
-index f0c07c1be4..2f3bf3aba3 100644
 --- a/src/connection/adoption.hpp
 +++ b/src/connection/adoption.hpp
-@@ -400,6 +400,7 @@ namespace cubconn
+@@ -464,6 +464,7 @@
      void registry_publish_sql (const char *msg);
      /* a reader: copies up to max_rows rows, each as one publication left it; returns the number copied */
      std::size_t registry_stats_snapshot (session_stat_row *rows, std::size_t max_rows);
@@ -58,13 +56,12 @@ index f0c07c1be4..2f3bf3aba3 100644
      /* an administrative kill of tran_index: its driver session, if it is one, reads the end of its connection
       * and ends as when its client leaves.  False when no driver session has the transaction. */
 diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
-index fd0b595ac7..a696d1fdb9 100644
 --- a/src/connection/driver_session.cpp
 +++ b/src/connection/driver_session.cpp
-@@ -471,6 +471,8 @@ namespace cubconn
-       row.num_query_replace_prepare = as_info->num_query_replace_prepare;
+@@ -499,6 +499,8 @@
        row.num_query_replace_execute = as_info->num_query_replace_execute;
        row.num_query_replace_fallback = as_info->num_query_replace_fallback;
+       row.psize = (std::int64_t) (csc_memory_bytes (csc_current ()) / ONE_K);
 +      registry_publish_slot ((const std::int64_t *) &as_info->num_queries_processed,
 +			     (const std::int64_t *) &as_info->num_select_queries);
        registry_publish_stats (row, as_info->con_status == CON_STATUS_IN_TRAN);

@@ -1,0 +1,13 @@
+diff --git a/src/session/session.c b/src/session/session.c
+index 4e317826ca..3c922863b3 100644
+--- a/src/session/session.c
++++ b/src/session/session.c
+@@ -3317,7 +3317,7 @@ session_drop_client_context_end (THREAD_ENTRY * thread_p, const SESSION_ID id, c
+ 
+   if (state_p == NULL)
+     {
+-      return false;
++      return true;		/* mutant delete_unowned */
+     }
+   owned = state_p->csc_dropping && state_p->csc_p == csc;
+   if (owned)

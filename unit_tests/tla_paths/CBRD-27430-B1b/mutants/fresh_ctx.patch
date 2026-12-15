@@ -1,7 +1,8 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
 --- a/src/connection/driver_session.cpp
 +++ b/src/connection/driver_session.cpp
-@@ -792,10 +792,7 @@
- 	      if (err == NO_ERROR)
+@@ -1094,10 +1094,7 @@
+ 	      else if (err == NO_ERROR)
  		{
  		  /* this thread goes on in the context the session kept, once its previous connection left it */
 -		  csc_deactivate ();

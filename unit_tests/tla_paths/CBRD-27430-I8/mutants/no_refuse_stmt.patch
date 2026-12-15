@@ -1,0 +1,13 @@
+diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
+index 3b4b227b81..6d2ad687b9 100644
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -1225,7 +1225,7 @@ cas_server_memory_refuses_statement (int func_code)
+     {
+       return false;
+     }
+-  return session_memory_server_refuses (&used_mb, &limit_mb);
++  return false;			/* mutant no_refuse_stmt */
+ }
+ 
+ /* a statement of a session outside the DBA group while the server is at max_server_memory_size */

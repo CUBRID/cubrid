@@ -1,0 +1,22 @@
+diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
+index 4f7564e8a1..c239de6086 100644
+--- a/src/communication/network_interface_cl.c
++++ b/src/communication/network_interface_cl.c
+@@ -249,7 +249,7 @@ session_memory_hard_take (size_t * used, size_t * limit)
+       return false;
+     }
+   *used = csc_memory_bytes (ctx);
+-  if (!ctx->mem_hard_hit && *used <= *limit)
++  if (!ctx->mem_hard_hit)	/* mutant no_check */
+     {
+       return false;
+     }
+@@ -306,7 +306,7 @@ enter_server (int request)
+ 
+       /* a session over APPL_SERVER_MAX_SIZE_HARD_LIMIT stops its statement at any server call: the interrupt ends the
+        * server's work, and the CAS speaker answers ER_SESSION_MEMORY_HARD_LIMIT (cas_server_memory_hard_reply) */
+-      if (ctx->mem_hard_limit != 0 && !ctx->mem_hard_hit && csc_memory_bytes (ctx) > ctx->mem_hard_limit)
++      if (false && ctx->mem_hard_limit != 0 && !ctx->mem_hard_hit && csc_memory_bytes (ctx) > ctx->mem_hard_limit)	/* mutant no_check */
+ 	{
+ 	  ctx->mem_hard_hit = true;
+ 	  (void) logtb_set_tran_index_interrupt (thread_p, thread_p->tran_index, true);

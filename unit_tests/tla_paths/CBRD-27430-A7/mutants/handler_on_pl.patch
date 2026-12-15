@@ -1,7 +1,7 @@
 diff --git a/src/object/client_session_context.cpp b/src/object/client_session_context.cpp
 --- a/src/object/client_session_context.cpp
 +++ b/src/object/client_session_context.cpp
-@@ -323,7 +323,7 @@
+@@ -362,7 +362,7 @@
        sm_final ();
        /* before the query results (a query handle ends its own) and ws_final (its host variables and the runtime
         * arguments are workspace values) */
@@ -18,10 +18,10 @@ diff --git a/src/session/session.c b/src/session/session.c
  #if defined (SERVER_MODE)
  #include "client_session_context.hpp"
 +#include "method_callback.hpp"
+ #include "log_impl.h"		// LOG_PAGESIZE
+ #include <atomic>
  #endif
- // XXX: SHOULD BE THE LAST INCLUDE HEADER
- #include "memory_wrapper.hpp"
-@@ -436,12 +437,16 @@
+@@ -445,12 +446,16 @@
    session_stop_attached_threads (thread_p, session);
  
  #if defined (SERVER_MODE)
@@ -38,7 +38,7 @@ diff --git a/src/session/session.c b/src/session/session.c
        csc_retire_and_delete (session->csc_p);
        session->csc_p = NULL;
      }
-@@ -450,6 +455,13 @@
+@@ -459,6 +464,13 @@
  
    if (session->pl_session_p)
      {
