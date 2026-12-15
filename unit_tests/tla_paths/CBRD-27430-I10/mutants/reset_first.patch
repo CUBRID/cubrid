@@ -1,0 +1,20 @@
+--- a/src/base/error_manager.c
++++ b/src/base/error_manager.c
+@@ -3371,12 +3371,12 @@
+ int
+ er_crash_set_default (int sig, const siginfo_t * info)
+ {
++  if (os_set_signal_handler (sig, SIG_DFL) == SIG_ERR)
++    {
++      return ER_FAILED;
++    }
++  UNIT_TEST_STEP ("block.reset");
+   er_crash_block_record (sig, info);
+-  if (os_set_signal_handler (sig, SIG_DFL) == SIG_ERR)
+-    {
+-      return ER_FAILED;
+-    }
+-  UNIT_TEST_STEP ("block.reset");
+   return NO_ERROR;
+ }
+ #endif

@@ -1,0 +1,11 @@
+--- a/src/broker/cas_server_support.cpp
++++ b/src/broker/cas_server_support.cpp
+@@ -883,7 +883,7 @@
+   int text_size = 0;
+   int pipe_fd[2];
+ 
+-  if (fd < 0 || slot == nullptr || !fold_in_client_half ())
++  if (fd < 0 || slot == nullptr)
+     {
+       return;
+     }

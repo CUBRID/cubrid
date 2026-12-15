@@ -648,6 +648,15 @@ foreach(status_test IN LISTS status_tests)
   endif()
 endforeach()
 
+# CBRD-27430-I10, CrashBlock (docs/tla/CBRD-27430-I10 in the tooling repository): a fault of a session thread in the
+# client half writes a line of its statement into the crash block record before the default action; a boot refuses
+# the statements with Th lines of its build.
+add_executable(test_crash_block_paths test_crash_block_paths.cpp)
+target_link_libraries(test_crash_block_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_crash_block_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_crash_block_paths PRIVATE ${TEST_INCLUDES})
+tla_path_items(test_crash_block_paths CBRD-27430-I10 CrashBlock)
+
 # CBRD-27430-I9, CrashSql (docs/tla/CBRD-27430-I9 in the tooling repository): the statements a session shows the crash
 # handler, in this process with no server (the slot list is a global of libcubrid)
 add_executable(test_crash_sql_paths test_crash_sql_paths.cpp)

@@ -1,0 +1,12 @@
+--- a/src/base/error_manager.c
++++ b/src/base/error_manager.c
+@@ -3355,8 +3355,7 @@
+ void
+ er_crash_block_record (int sig, const siginfo_t * info)
+ {
+-  if (er_Crash_block_hook != NULL && info != NULL
+-      && (info->si_code > 0 || (sig == SIGABRT && info->si_code == SI_TKILL && info->si_pid == getpid ())))
++  if (er_Crash_block_hook != NULL && info != NULL)
+     {
+       (*er_Crash_block_hook) ();
+     }
