@@ -253,6 +253,11 @@ session_memory_hard_take (size_t * used, size_t * limit)
     {
       return false;
     }
+  if (ctx->mem_hard_hit && ctx->mem_hard_used > *used)
+    {
+      /* what the server call saw: the statement's own memory may be gone by its reply */
+      *used = ctx->mem_hard_used;
+    }
   (void) logtb_set_tran_index_interrupt (thread_get_thread_entry_info (), tm_Tran_index, false);
   ctx->mem_hard_hit = false;
   /* the reply's rollback calls the server too: it must neither stop again nor leave the interrupt set */
@@ -306,11 +311,17 @@ enter_server (int request)
 
       /* a session over APPL_SERVER_MAX_SIZE_HARD_LIMIT stops its statement at any server call: the interrupt ends the
        * server's work, and the CAS speaker answers ER_SESSION_MEMORY_HARD_LIMIT (cas_server_memory_hard_reply) */
-      if (ctx->mem_hard_limit != 0 && !ctx->mem_hard_hit && csc_memory_bytes (ctx) > ctx->mem_hard_limit)
+      if (ctx->mem_hard_limit != 0 && !ctx->mem_hard_hit)
 	{
-	  ctx->mem_hard_hit = true;
-	  (void) logtb_set_tran_index_interrupt (thread_p, thread_p->tran_index, true);
-	  UNIT_TEST_STEP ("mem.hit");
+	  const size_t used = csc_memory_bytes (ctx);
+
+	  if (used > ctx->mem_hard_limit)
+	    {
+	      ctx->mem_hard_hit = true;
+	      ctx->mem_hard_used = used;
+	      (void) logtb_set_tran_index_interrupt (thread_p, thread_p->tran_index, true);
+	      UNIT_TEST_STEP ("mem.hit");
+	    }
 	}
     }
 

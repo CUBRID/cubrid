@@ -162,6 +162,7 @@ class client_session_context
     size_t mem_hard_limit = 0;
     /* a server call found the session over its hard limit: its statement ends with ER_SESSION_MEMORY_HARD_LIMIT */
     bool mem_hard_hit = false;
+    size_t mem_hard_used = 0;	/* the session memory a server call found over the hard limit */
     /* a statement failed at the hard limit: the session gives its client half back at the next safe point */
     bool mem_reclaim_due = false;
 

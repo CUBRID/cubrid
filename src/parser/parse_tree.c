@@ -243,6 +243,7 @@ pt_count_block_bytes (const PARSER_CONTEXT * parser, size_t bytes, bool add)
 {
   if (parser->block_bytes != NULL)
     {
+      assert (add || *parser->block_bytes >= bytes);
       *parser->block_bytes = add ? *parser->block_bytes + bytes : *parser->block_bytes - bytes;
     }
 }
