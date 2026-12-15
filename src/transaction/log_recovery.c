@@ -180,7 +180,6 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
   TRAN_STATE save_state;	/* The current state of the transaction. Must be returned to this state */
   bool is_zip = false;
   int error_code = NO_ERROR;
-  thread_type save_thread_type = thread_type::TT_NONE;
 
   if (thread_p == NULL)
     {
@@ -602,9 +601,8 @@ static bool
 log_rv_find_checkpoint (THREAD_ENTRY * thread_p, VOLID volid, LOG_LSA * rcv_lsa)
 {
   LOG_LSA chkpt_lsa;		/* Checkpoint LSA of volume */
-  int ret = NO_ERROR;
 
-  ret = disk_get_checkpoint (thread_p, volid, &chkpt_lsa);
+  (void) disk_get_checkpoint (thread_p, volid, &chkpt_lsa);
   if (LSA_ISNULL (rcv_lsa) || LSA_LT (&chkpt_lsa, rcv_lsa))
     {
       LSA_COPY (rcv_lsa, &chkpt_lsa);
@@ -725,7 +723,6 @@ log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & l
 					 LOG_ZIP & redo_unzip)
 {
   bool is_zip = false;
-  LOG_ZIP *local_unzip_ptr = nullptr;
 
   if (log_rv_get_unzip_log_data (thread_p, rcv->length, log_pgptr_reader, &redo_unzip, is_zip) != NO_ERROR)
     {
@@ -1331,7 +1328,9 @@ log_rv_analysis_commit_with_postpone (THREAD_ENTRY * thread_p, int tran_id, LOG_
   LOG_TDES *tdes;
   LOG_REC_START_POSTPONE *start_posp;
   time_t last_at_time;
+#if !defined(NDEBUG)
   char time_val[CTIME_MAX];
+#endif /* !NDEBUG */
   LOG_LSA record_header_lsa;
 
   /*
@@ -1610,7 +1609,9 @@ log_rv_analysis_complete (THREAD_ENTRY * thread_p, int tran_id, LOG_LSA * log_ls
   LOG_REC_DONETIME *donetime;
   int tran_index;
   time_t last_at_time;
+#if !defined(NDEBUG)
   char time_val[CTIME_MAX];
+#endif /* !NDEBUG */
   LOG_LSA record_header_lsa;
 
   /*
@@ -2719,7 +2720,9 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
   LOG_REC_CHKPT chkpt;		/* Checkpoint log record */
   LOG_INFO_CHKPT_TRANS *chkpt_trans;
   time_t last_at_time = -1;
+#if !defined(NDEBUG)
   char time_val[CTIME_MAX];
+#endif /* !NDEBUG */
   bool may_need_synch_checkpoint_2pc = false, may_use_checkpoint = false, is_log_page_corrupted = false;
   int tran_index;
   TRANID tran_id;
@@ -2952,6 +2955,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 		  assert (start_record_block >= 0 && start_record_block < max_num_blocks);
 		  end_record_block = ((int) temp_log_lsa.offset + sizeof (LOG_HDRPAGE)) / block_size;
 		  assert (end_record_block >= 0 && end_record_block < max_num_blocks);
+		  (void) max_num_blocks;
 
 		  if (start_record_block != end_record_block)
 		    {
@@ -3845,10 +3849,6 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 
   assert (end_redo_lsa != nullptr && !end_redo_lsa->is_null ());
 
-  // *INDENT-OFF*
-  const auto time_start_setting_up = std::chrono::system_clock::now ();
-  // *INDENT-ON*
-
   /* depending on compilation mode and on a system parameter, initialize the
    * infrastructure for parallel log recovery;
    * if infrastructure is not initialized dependent code below works sequentially
@@ -3861,20 +3861,21 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
   // *INDENT-ON*
 
 #if defined(SERVER_MODE)
+  // *INDENT-OFF*
+  const auto time_start_setting_up = std::chrono::system_clock::now ();
+  // *INDENT-ON*
+
   const int log_recovery_redo_parallel_count = log_recovery_get_redo_parallel_count ();
 
   reusable_jobs.initialize (log_recovery_redo_parallel_count);
   // *INDENT-OFF*
   parallel_recovery_redo.reset (new cublog::redo_parallel (log_recovery_redo_parallel_count, false, MAX_LSA, redo_context));
-  // *INDENT-ON*
-#endif
-
-  // *INDENT-OFF*
   const auto time_start_main = std::chrono::system_clock::now ();
   /* 'setting_up' measures the time taken to initialize parallel log recovery redo infrstructure */
   const auto duration_setting_up_ms
       = std::chrono::duration_cast <std::chrono::milliseconds>(time_start_main - time_start_setting_up);
   // *INDENT-ON*
+#endif
 
   // statistics data initialize
   //
@@ -5746,7 +5747,6 @@ log_recovery_notpartof_volumes (THREAD_ENTRY * thread_p)
   char vol_fullname[PATH_MAX];
   INT64 vol_dbcreation;		/* Database creation time in volume */
   char *alloc_extpath = NULL;
-  int ret = NO_ERROR;
 
   start_volid = boot_find_next_permanent_volid (thread_p);
 
@@ -5801,7 +5801,7 @@ log_recovery_notpartof_volumes (THREAD_ENTRY * thread_p)
       vdes = fileio_mount (thread_p, log_Db_fullname, vol_fullname, volid, false, false);
       if (vdes != NULL_VOLDES)
 	{
-	  ret = disk_get_db_creation (thread_p, volid, &vol_dbcreation);
+	  (void) disk_get_db_creation (thread_p, volid, &vol_dbcreation);
 	  fileio_dismount (thread_p, vdes);
 	  if (difftime ((time_t) vol_dbcreation, (time_t) log_Gl.hdr.db_creation) != 0)
 	    {
@@ -6276,6 +6276,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
 	    undo_size = sysop_end->mvcc_undo.undo.length;
 	  }
 	LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_SYSOP_END), &log_lsa, log_pgptr);
+	LOG_READ_ADD_ALIGN (thread_p, undo_size, &log_lsa, log_pgptr);
       }
       break;
 

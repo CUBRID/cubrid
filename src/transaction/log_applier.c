@@ -7776,6 +7776,7 @@ la_make_room_for_mvcc_insid (RECDES * recdes)
 
   assert (mvcc_flag != 0);
   assert (!(mvcc_flag & OR_MVCC_FLAG_VALID_DELID));
+  (void) mvcc_flag;
 
   assert (recdes->area_size >= recdes->length + OR_MVCCID_SIZE);
 

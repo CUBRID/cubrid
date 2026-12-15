@@ -3338,7 +3338,6 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   LOG_FLUSH_INFO *flush_info = &log_Gl.flush_info;
   LOG_LSA nxio_lsa;
 
-  int rv;
 #if defined(SERVER_MODE)
   INT64 flush_start_time = 0;
   INT64 flush_completed_time = 0;
@@ -3359,7 +3358,7 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   gettimeofday (&start_time, NULL);
 #endif /* CUBRID_DEBUG */
 
-  rv = pthread_mutex_lock (&flush_info->flush_mutex);
+  pthread_mutex_lock (&flush_info->flush_mutex);
   hold_flush_mutex = true;
 
   if (flush_info->num_toflush < 1)
@@ -3566,8 +3565,8 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
       assert (hold_flush_mutex == false);
       LOG_CS_DEMOTE (thread_p);
 
-      rv = pthread_mutex_lock (&writer_info->flush_start_mutex);
-      rv = pthread_mutex_lock (&writer_info->wr_list_mutex);
+      pthread_mutex_lock (&writer_info->flush_start_mutex);
+      pthread_mutex_lock (&writer_info->wr_list_mutex);
 
       if (thread_p != NULL && thread_p->event_stats.trace_log_flush_time > 0)
 	{
@@ -3613,9 +3612,9 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 	  entry = entry->next;
 	}
 
-      rv = pthread_mutex_lock (&writer_info->flush_wait_mutex);
+      pthread_mutex_lock (&writer_info->flush_wait_mutex);
       writer_info->flush_completed = false;
-      rv = pthread_mutex_unlock (&writer_info->flush_wait_mutex);
+      pthread_mutex_unlock (&writer_info->flush_wait_mutex);
 
       pthread_mutex_unlock (&writer_info->wr_list_mutex);
       pthread_mutex_unlock (&writer_info->flush_start_mutex);
@@ -3626,7 +3625,7 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   prv_bufptr = NULL;
   need_sync = false;
 
-  rv = pthread_mutex_lock (&flush_info->flush_mutex);
+  pthread_mutex_lock (&flush_info->flush_mutex);
   hold_flush_mutex = true;
 
 #if defined(CUBRID_DEBUG)
@@ -3953,7 +3952,7 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   if (!HA_DISABLED () && !writer_info->skip_flush)
     {
       /* it sends signal to LWT to notify that flush is completed */
-      rv = pthread_mutex_lock (&writer_info->flush_wait_mutex);
+      pthread_mutex_lock (&writer_info->flush_wait_mutex);
 
       if (thread_p != NULL && thread_p->event_stats.trace_log_flush_time > 0)
 	{
@@ -3961,14 +3960,14 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 	}
 
       writer_info->flush_completed = true;
-      rv = pthread_cond_broadcast (&writer_info->flush_wait_cond);
+      pthread_cond_broadcast (&writer_info->flush_wait_cond);
 
-      rv = pthread_mutex_unlock (&writer_info->flush_wait_mutex);
+      pthread_mutex_unlock (&writer_info->flush_wait_mutex);
 
       /* It waits until all log writer threads are done */
-      rv = pthread_mutex_lock (&writer_info->flush_end_mutex);
+      pthread_mutex_lock (&writer_info->flush_end_mutex);
 
-      rv = pthread_mutex_lock (&writer_info->wr_list_mutex);
+      pthread_mutex_lock (&writer_info->wr_list_mutex);
       entry = writer_info->writer_list;
       while (entry != NULL)
 	{
@@ -3982,10 +3981,10 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 
       if (entry != NULL)
 	{
-	  rv = pthread_cond_wait (&writer_info->flush_end_cond, &writer_info->flush_end_mutex);
+	  pthread_cond_wait (&writer_info->flush_end_cond, &writer_info->flush_end_mutex);
 	}
 
-      rv = pthread_mutex_lock (&writer_info->wr_list_mutex);
+      pthread_mutex_lock (&writer_info->wr_list_mutex);
       writer_info->trace_last_writer = false;
 
       if (thread_p != NULL && thread_p->event_stats.trace_log_flush_time > 0)
@@ -4133,7 +4132,6 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
   logpb_flush_pages_direct (thread_p);
   LOG_CS_EXIT (thread_p);
 #else /* SERVER_MODE */
-  int rv;
   struct timeval start_time = { 0, 0 };
   struct timeval tmp_timeval = { 0, 0 };
   struct timespec to = { 0, 0 };
@@ -4222,7 +4220,7 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	  (void) timeval_add_msec (&tmp_timeval, &start_time, max_wait_time_in_msec);
 	  (void) timeval_to_timespec (&to, &tmp_timeval);
 
-	  rv = pthread_mutex_lock (&group_commit_info->gc_mutex);
+	  pthread_mutex_lock (&group_commit_info->gc_mutex);
 	  if (!logpb_need_wal (flush_lsa))
 	    {
 	      pthread_mutex_unlock (&group_commit_info->gc_mutex);
@@ -7421,10 +7419,8 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
   LOG_TDES *act_tdes;		/* Transaction descriptor of an active transaction */
   LOG_REC_CHKPT *chkpt, tmp_chkpt;	/* Checkpoint log records */
   LOG_INFO_CHKPT_TRANS *chkpt_trans;	/* Checkpoint tdes */
-  LOG_INFO_CHKPT_TRANS *chkpt_one;	/* Checkpoint tdes for one tran */
   LOG_INFO_CHKPT_SYSOP *chkpt_topops;	/* Checkpoint top system operations that are in commit postpone
 					 * mode */
-  LOG_INFO_CHKPT_SYSOP *chkpt_topone;	/* One top system ope */
   LOG_LSA chkpt_lsa;		/* copy of log_Gl.hdr.chkpt_lsa */
   LOG_LSA chkpt_redo_lsa;	/* copy of log_Gl.chkpt_redo_lsa */
   LOG_LSA newchkpt_lsa;		/* New address of the checkpoint record */
@@ -7445,7 +7441,6 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
   int first_arv_num_not_needed;
   int last_arv_num_not_needed;
   LOG_PRIOR_NODE *node;
-  void *ptr;
   int flushed_page_cnt = 0, vdes;
   bool detailed_logging = prm_get_bool_value (PRM_ID_LOG_CHKPT_DETAILED);
   bool bestspace_busy = false;
@@ -7526,11 +7521,13 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
       goto error_cannot_chkpt;
     }
 
+#if !defined (NDEBUG)
   {
     /* lets a test destroy files while the checkpoint start is fixed and the flush has not run */
     int hold_seconds = 10;
     (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD, &hold_seconds, FI_INIT_STATE);
   }
+#endif /* !NDEBUG */
 
   detailed_er_log ("logpb_checkpoint: call pgbuf_flush_checkpoint()\n");
   if (pgbuf_flush_checkpoint (thread_p, &newchkpt_lsa, &chkpt_redo_lsa, &tmp_chkpt.redo_lsa, &flushed_page_cnt) !=
@@ -8275,9 +8272,10 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   time_t tmp_time;
   char time_val[CTIME_MAX];
 
+#if defined (SERVER_MODE)
   LOG_PAGEID vacuum_first_pageid = NULL_PAGEID;
   size_t read_thread_count = 0;
-  int specified_thread_count = num_threads;
+#endif /* SERVER_MODE */
 
   /* Step 1 (server only): allow one backup at a time. Step 12 and the error label clear the flag. */
 #if defined (SERVER_MODE)

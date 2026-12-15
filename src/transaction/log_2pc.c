@@ -2557,7 +2557,9 @@ log_2pc_recovery_start (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * log_
   void *block_particps_ids;	/* A block of participant identifiers */
   int num_particps;
   int particp_id_length;
+#ifdef LOG_2PC_ACK_RECV_REQUIRED
   int i;
+#endif /* LOG_2PC_ACK_RECV_REQUIRED */
 
   /* Obtain the coordinator information */
   LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), log_lsa, log_page_p);
