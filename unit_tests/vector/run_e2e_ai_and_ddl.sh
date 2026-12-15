@@ -16,9 +16,13 @@ export LD_LIBRARY_PATH="$CUBRID/lib"
 JAVAC_BIN="$(command -v javac)"
 JAVA_BIN="$(command -v java)"
 
-JDBC_JAR="/home/pdy/github/cubrid-vector-jdbc/cubrid-jdbc-11.4.0-vector.jar"
-STORE_SRC="/home/pdy/github/cubrid-vector-dev/contrib/spring-ai-cubrid-store/src/main/java/org/cubrid/ai/vector/CubridEmbeddingStore.java"
-TEST_SRC="/home/pdy/github/cubrid-vector-dev/unit_tests/vector/VectorAiAndDdlE2ETest.java"
+JDBC_JAR="${VECTOR_JDBC_JAR:-/home/pdy/github/cubrid-vector-jdbc/cubrid-jdbc-11.4.0-vector.jar}"
+STORE_SRC="${VECTOR_STORE_SRC:-/home/pdy/github/cubrid_vector_extras/contrib/spring-ai-cubrid-store/src/main/java/org/cubrid/ai/vector/CubridEmbeddingStore.java}"
+TEST_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/VectorAiAndDdlE2ETest.java"
+if [[ ! -f "$STORE_SRC" ]]; then
+  echo "SKIP: CubridEmbeddingStore.java not found at $STORE_SRC (set VECTOR_STORE_SRC to run Java AI store E2E)."
+  exit 0
+fi
 WORK_DIR="/tmp/e2e_ai_ddl_classes"
 DB_NAME="e2evec"
 MASTER_PORT=19623
