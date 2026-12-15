@@ -427,8 +427,8 @@ namespace cubthread
       std::size_t m_stall_slot_count;
       std::size_t m_worker_capacity_count;
       std::uint64_t m_completed_task_count;
-      // queued work could not start a thread, which the worker counts cannot show; cleared by the next successful
-      // hand-off or when the queues drain
+      // queued work could not start a thread, which the worker counts cannot show; cleared when a queued task gets a
+      // worker or when the queues drain
       bool m_thread_start_failed;
 
       stats_base m_retired_stats;
@@ -1338,6 +1338,9 @@ namespace cubthread
 	unique_slot slot = acquire_slot (admission, ulock);
 	if (slot)
 	  {
+	    m_thread_start_failed = false;
+	    // a slot given back without waking a worker can be free beside the tasks that remain
+	    adjust_workers (ulock);
 	    return std::optional<std::pair<wrapped_task, unique_slot>> (std::in_place, std::move (queued_task), std::move (slot));
 	  }
 
@@ -1759,13 +1762,10 @@ namespace cubthread
   bool
   worker_pool_elastic<Stats>::core_elastic::needs_worker_at_once_unlocked (void)
   {
-    const std::size_t worker_count = m_reserved_worker_count - m_retiring_worker_count;
-    const std::size_t slotless_count = m_slots.slotless_wait_count ();
-
     // more means that the end of a wait was not counted
-    assert (slotless_count <= worker_count);
+    assert (m_slots.slotless_wait_count () <= m_reserved_worker_count - m_retiring_worker_count);
     return m_blocking_continuation_queue.empty () && !this->m_task_queue.empty () && m_slots.available_slots () > 0
-	   && slotless_count == worker_count;
+	   && m_slots.slotless_wait_count () == m_reserved_worker_count - m_retiring_worker_count;
   }
 
   template <stats_t Stats>
