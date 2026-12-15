@@ -217,6 +217,15 @@ fold_item(test_fold_keep_connection_jdbc test_fold_keep_connection 60 "FoldKeepC
 fold_item(test_fold_keep_connection_resume_key test_fold_keep_connection 60 "FoldKeepConnection.ResumeNeedsSecretAndPassword:FoldKeepConnection.ResetYieldsAndSessionOutlivesBrokerRestart")
 fold_item(test_fold_keep_connection_server_stop test_fold_keep_connection 60 "FoldKeepConnection.ServerStopsWithKeptAndOpenSession")
 
+# KEEP_CONNECTION=ON: a broker reset keeps the session, a socket failure, KILL TRANSACTION and SESSION_TIMEOUT end it,
+# as a CAS of develop: test_fold_keep_on.cpp (the JDBC driver's reconnect: java/KeepOn.java)
+fold_binary(test_fold_keep_on)
+fold_item(test_fold_keep_on_idle test_fold_keep_on 60 "FoldKeepOn.IdleConnectionKeepsItsSession")
+fold_item(test_fold_keep_on_reset test_fold_keep_on 60 "FoldKeepOn.BrokerResetKeepsSession")
+fold_item(test_fold_keep_on_drop test_fold_keep_on 60 "FoldKeepOn.SocketFailureEndsSession")
+fold_item(test_fold_keep_on_kill test_fold_keep_on 60 "FoldKeepOn.KillTransactionEndsSession")
+fold_item(test_fold_keep_on_timeout test_fold_keep_on 60 "FoldKeepOn.SessionTimeoutOutsideTransactionEndsSession")
+
 # A kept session nobody resumes expires: test_fold_session_expiry.cpp (its server's session timeout and control
 # daemon period are shortened through the environment a unit test build reads)
 fold_binary(test_fold_session_expiry CCI)

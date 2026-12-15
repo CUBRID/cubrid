@@ -148,13 +148,7 @@ net_read_header_keep_con_on (SOCKET clt_sock_fd, MSG_HEADER * client_msg_header)
   else
     {
       net_timeout_set (DEFAULT_CHECK_INTERVAL);
-#if defined (SERVER_MODE)
-      /* the connection is the session: an idle client keeps both.  A CAS left its client after
-       * SESSION_TIMEOUT and the client took its session up again on another CAS. */
-      timeout = 0;
-#else
       timeout = CAS_SHM_CFG (session_timeout);
-#endif
       remained_timeout = timeout;
     }
 

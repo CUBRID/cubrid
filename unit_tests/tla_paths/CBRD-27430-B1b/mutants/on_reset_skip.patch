@@ -1,0 +1,12 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -2223,7 +2223,7 @@
+       for (const auto &pair : m.registry)
+ 	{
+ 	  const std::shared_ptr<session_binding> &binding = pair.second.binding;
+-	  if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) != 0)
++	  if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) != 0 || !binding->keep_auto)
+ 	    {
+ 	      continue;
+ 	    }

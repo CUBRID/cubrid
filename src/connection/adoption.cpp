@@ -157,7 +157,7 @@ namespace cubconn
       std::atomic<execution_state> state { execution_state::busy };
       std::atomic<bool> reset_requested { false };	/* a broker reset, until the session yields */
       /* set at the registration (registry_mutex): KEEP_CONNECTION AUTO; an ON session idles only for the HA idle
-       * close, never for a seat or a broker reset */
+       * close and a broker reset, never for a seat */
       bool keep_auto = true;
       std::uint32_t type_bit = 0;	/* admission_type_bit of the session's broker */
       /* the broker types whose idle sessions this broker's sessions end now (ADR 0096); NULL: not a broker's */
@@ -1353,8 +1353,8 @@ namespace cubconn
       /* from here no refused handoff or reset takes this session */
       const bool yielded = current_binding->state.exchange (execution_state::closing) == execution_state::yielded;
       UNIT_TEST_STEP (yielded ? "adopt.auto.yield_ended" : "adopt.auto.finished");
-      /* an ON session is not kept: its connection's end ends it, the HA idle close's too */
-      const bool keep = yielded && current_binding->keep_auto;
+      /* a yield keeps the session whatever the KEEP mode: only the server or the broker yields it, at a safe point */
+      const bool keep = yielded;
       current_binding.reset ();
       return keep;
     }
@@ -2214,8 +2214,8 @@ namespace cubconn
     }
 
     /* RESET (cubrid broker reset): the CAS dropped its idle client and kept the client's session.  Every
-     * session of the broker is marked; an idle one yields now, a busy one when it is next idle
-     * (registry_auto_ready).  Only an AUTO session is ever idle, so the others keep their connection. */
+     * session of the broker is marked, AUTO and ON; an idle one yields now, a busy one when it is next idle
+     * (registry_auto_ready). */
     static void
     handle_reset (manager &m, channel &ch)
     {
@@ -2223,7 +2223,7 @@ namespace cubconn
       for (const auto &pair : m.registry)
 	{
 	  const std::shared_ptr<session_binding> &binding = pair.second.binding;
-	  if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) != 0 || !binding->keep_auto)
+	  if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) != 0)
 	    {
 	      continue;
 	    }

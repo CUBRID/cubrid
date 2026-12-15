@@ -259,7 +259,7 @@ namespace
       "adopt.auto.seat_unwanted", "adopt.auto.begin", "adopt.auto.exit", "adopt.auto.finished", "adopt.auto.yield_ended",
       "adopt.yield.cas", "drv.sess.claimed", "drv.sess.claim_gone", "drv.sess.claim_refused", "drv.sess.swapped",
       "drv.sess.authed", "drv.sess.ended", "drv.sess.kept", "drv.sess.conn_freed", "drv.sess.deact", "adopt.ctl.recv",
-      "drv.sess.top"
+      "drv.sess.top", "drv.sess.keep_sess", "adopt.auto.reclaim_yielded"
     };
     for (const char *s : sites)
       {
@@ -4218,8 +4218,8 @@ namespace
   };
 
   /*
-   * AutoSession (docs/tla/CBRD-27430-B1b): KEEP_CONNECTION=AUTO, a session's yield and its resume on a new thread.
-   * The broker of broker_direct.cpp is AUTO, the server has the path's MaxSeats normal seats and no DBA reserve; a job is
+   * AutoSession (docs/tla/CBRD-27430-B1b): KEEP_CONNECTION=AUTO and ON, a session's yield and its resume on a new
+   * thread. The broker of broker_direct.cpp is AUTO, or ON for the handoff of a connection of the path's OnT, the server has the path's MaxSeats normal seats and no DBA reserve; a job is
    * a driver's loopback connection whose db_info the test queues (bridge_brd_queue_job), and a job the broker puts back
    * into its queue (a wait for a seat) the test takes out and dispatches again. Actors: the dispatch ("dp",
    * brd_dispatch_job), the session control daemon ("x", its rounds through bridge_session_remove_expired_sessions); the
@@ -4233,6 +4233,11 @@ namespace
 	: m_path (p)
 	, m_nt (std::atoi (p.constant ("NT").c_str ()))
       {
+	// OnT <- OnOne | OnTwo | OnBoth in the cfg's CONSTANTS: the connections of a KEEP_CONNECTION=ON broker
+	const std::size_t on = p.consts.find ("OnT <- On");
+	const std::string set = on == std::string::npos ? "" : p.consts.substr (on + 9, p.consts.find (' ', on + 9) - on - 9);
+	m_on[1] = set == "One" || set == "Both";
+	m_on[2] = set == "Two" || set == "Both";
 	for (const char *name : { "dp", "x" })
 	  {
 	    m_actor[name].reset (new model_path::actor (name));
@@ -4246,7 +4251,8 @@ namespace
 	prm_set_integer_value (PRM_ID_TCP_CONNECTION_TIMEOUT, 1);
 	sched ().set_choice ([this] (const std::string &choice, const void *, bool computed)
 	{
-	  return choice == "brd.seat.expired" ? m_deadline.load () : computed;
+	  return choice == "brd.seat.expired" ? m_deadline.load ()
+		 : choice == "cas.reset_flag" ? (m_reset_flag.load () || computed) : computed;
 	});
 	// one database: the paths have one server
 	m_ok = m_listen >= 0 && g_broker && std::atoi (p.constant ("ND").c_str ()) == 1
@@ -4523,7 +4529,7 @@ namespace
       {
 	const std::string site = sched ().site_of (name, std::chrono::milliseconds (50));
 	if (site == "adopt.auto.reset_yielded" || site == "adopt.auto.seat_yielded" || site == "adopt.auto.seat_unwanted"
-	    || site == "adopt.auto.idle" || site == "drv.sess.top")
+	    || site == "adopt.auto.idle" || site == "drv.sess.top" || site == "adopt.auto.no_reset")
 	  {
 	    return sched ().advance (name);
 	  }
@@ -4560,6 +4566,7 @@ namespace
 	    return false;
 	  }
 	T_MAX_HEAP_NODE *np = &n;
+	g_broker_shm->keep_connection = m_on[j] ? KEEP_CON_ON : KEEP_CON_AUTO;
 	return at_site ("dp", "brd.disp.start", m_actor["dp"]->post ([np] { brd_dispatch_job (np); }), why);
       }
 
@@ -4659,6 +4666,7 @@ namespace
 	      }
 	    (void) d;
 	    T_MAX_HEAP_NODE *n = &m_node[j];
+	    g_broker_shm->keep_connection = m_on[j] ? KEEP_CON_ON : KEEP_CON_AUTO;
 	    return at_site ("dp", "brd.disp.start", m_actor["dp"]->post ([n] { brd_dispatch_job (n); }), why);
 	  }
 	if (a == "BTop")
@@ -4877,6 +4885,11 @@ namespace
 	    const std::string d = at (from, "db", t);
 	    const int k = std::atoi (d.c_str ());
 	    const bool took = at (from, "wanted", k) == "TRUE" && at (to, "wanted", k) == "FALSE";
+	    if (m_on[t] && !took)
+	      {
+		// an ON session returns before the seats' mark: it stays at its reset check until its wait
+		return at_site (name, "adopt.auto.no_reset", sched ().site_of (name, std::chrono::milliseconds (50)), why);
+	      }
 	    return at_site (name, took ? "adopt.auto.seat_yielded" : "adopt.auto.seat_unwanted", sched ().advance (name), why);
 	  }
 	if (a == "WakeSeen")
@@ -4927,13 +4940,34 @@ namespace
 	  }
 	if (a == "Exec")
 	  {
-	    if (!at_site (name, "drv.sess.top", sched ().advance (name, std::chrono::seconds (10)), why))
+	    // a keep end next: the request ends its transaction with the reset of a transaction's end (FN_KEEP_SESS),
+	    // and the thread stops before the yield of its own binding
+	    const model_path::step *next = next_of (i, t);
+	    const bool keep_end = next != nullptr && next->action == "KeepEnd";
+	    m_reset_flag = keep_end;
+	    const std::string site = sched ().advance (name, std::chrono::seconds (10));
+	    m_reset_flag = false;
+	    if (!at_site (name, keep_end ? "drv.sess.keep_sess" : "drv.sess.top", site, why))
 	      {
 		return false;
 	      }
 	    std::string body;
 	    (void) read_reply (m_t[t].client, body, 500);
 	    return true;
+	  }
+	if (a == "KeepEnd")
+	  {
+	    // the thread yields its own binding (registry_auto_reclaim), or under keep_ignored leaves it busy
+	    std::string site = sched ().advance (name);
+	    if (at (to, "st", t) == "yielded")
+	      {
+		if (!at_site (name, "adopt.auto.reclaim_yielded", site, why))
+		  {
+		    return false;
+		  }
+		site = sched ().advance (name);
+	      }
+	    return at_site (name, "adopt.auto.exit", site, why);
 	  }
 	if (a == "ClientClose")
 	  {
@@ -4948,8 +4982,12 @@ namespace
 	  }
 	if (a == "Finish")
 	  {
-	    // the exchange tells whether the connection ended by a yield
-	    return at_site (name, at (to, "yld", t) == "TRUE" ? "adopt.auto.yield_ended" : "adopt.auto.finished",
+	    // the exchange tells whether the connection ended by a yield (the model's yld, the keep decision, is that but
+	    // under on_not_kept and close_keeps, whose keep differs from the exchange: their EndSession tells it)
+	    const std::string mutant = m_path.constant ("Mutant");
+	    const bool yielded = mutant == "\"on_not_kept\"" || mutant == "\"close_keeps\"" ? at (from, "st", t) == "yielded"
+				 : at (to, "yld", t) == "TRUE";
+	    return at_site (name, yielded ? "adopt.auto.yield_ended" : "adopt.auto.finished",
 			    sched ().advance (name), why);
 	  }
 	if (a == "EndSession")
@@ -5046,6 +5084,8 @@ namespace
       std::map<int, std::string> m_blob;	// a model session's driver session blob
       std::map<int, void *> m_ctx;	// a model session's client context, from the connection that made it
       std::atomic<bool> m_deadline { false };	// read by the broker's peek thread
+      std::atomic<bool> m_reset_flag { false };	// read by the session thread that runs the request
+      std::map<int, bool> m_on;	// the connections of the path's OnT
       bool m_in_pass = false;	// the channel thread did the refusal's or reset's pass the model walks
       bool m_scanned = false;	// the last refusal scanned the registry in its message (adopt.yield.cas)
       std::map<std::string, std::unique_ptr<model_path::actor>> m_actor;

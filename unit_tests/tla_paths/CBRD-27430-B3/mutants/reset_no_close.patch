@@ -1,8 +1,8 @@
 diff --git a/src/broker/cas_conn_helpers.c b/src/broker/cas_conn_helpers.c
-index e239740d95..2512de9f51 100644
+index c1fd8f297f..ca68ba0315 100644
 --- a/src/broker/cas_conn_helpers.c
 +++ b/src/broker/cas_conn_helpers.c
-@@ -177,7 +177,7 @@ net_read_header_keep_con_on (SOCKET clt_sock_fd, MSG_HEADER * client_msg_header)
+@@ -176,7 +176,7 @@ net_read_header_keep_con_on (SOCKET clt_sock_fd, MSG_HEADER * client_msg_header)
  	  /* if out-of-transaction state, check whether restart is needed */
  	  if (as_info->con_status == CON_STATUS_OUT_TRAN && is_net_timed_out ())
  	    {
@@ -12,23 +12,23 @@ index e239740d95..2512de9f51 100644
  		  ret_value = -1;
  		  break;
 diff --git a/src/broker/cas_dispatch.c b/src/broker/cas_dispatch.c
-index f82dd1d1d0..3fd70454a3 100644
+index 622b2a8ee3..ebd0d54ccb 100644
 --- a/src/broker/cas_dispatch.c
 +++ b/src/broker/cas_dispatch.c
-@@ -1015,7 +1015,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
-     }
+@@ -1035,7 +1035,7 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
  
  
--  if (as_info->reset_flag
-+  if (false && as_info->reset_flag
+   /* a path test of the fold sets the reset of a transaction's end (an HA state change, a server restart) */
+-  if (UNIT_TEST_CHOICE ("cas.reset_flag", NULL, as_info->reset_flag)
++  if (false && UNIT_TEST_CHOICE ("cas.reset_flag", NULL, as_info->reset_flag)
        &&
        ((as_info->con_status != CON_STATUS_IN_TRAN && as_info->num_holdable_results < 1
  	&& as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !stream_from_is_open ()
 diff --git a/src/broker/cas_function.c b/src/broker/cas_function.c
-index 50f6858578..3d108e6262 100644
+index ad3bcb39ea..e3913f156c 100644
 --- a/src/broker/cas_function.c
 +++ b/src/broker/cas_function.c
-@@ -199,7 +199,7 @@ fn_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_I
+@@ -190,7 +190,7 @@ fn_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_I
      {
        return FN_CLOSE_CONN;
      }

@@ -1034,7 +1034,8 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
     }
 
 
-  if (as_info->reset_flag
+  /* a path test of the fold sets the reset of a transaction's end (an HA state change, a server restart) */
+  if (UNIT_TEST_CHOICE ("cas.reset_flag", NULL, as_info->reset_flag)
       &&
       ((as_info->con_status != CON_STATUS_IN_TRAN && as_info->num_holdable_results < 1
 	&& as_info->cas_change_mode == CAS_CHANGE_MODE_AUTO && !stream_from_is_open ()

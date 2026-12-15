@@ -395,11 +395,8 @@ namespace cubconn
 	}
     }
 
-    /* connection == session (#116 D5; the CAS session-reattach protocol is
-     * retired, B1-D12): every adopted connection gets a FRESH server session,
-     * whatever session key the driver sent.  Reattaching would land a second
-     * client context on a session slot that still owns the previous
-     * connection's one (session_adopt_client_context invariant). */
+    /* a connection that claimed no kept session gets a FRESH server session, whatever session key the driver
+     * sent: a session is taken up again only by session_claim_kept_context, never by the login's key. */
     static void
     apply_driver_session_id (const char (&session_20b)[20])
     {
@@ -453,8 +450,8 @@ namespace cubconn
       return false;
     }
 
-    /* cas_make_session_for_driver translation.  Only an AUTO session is given its secret: it is what lets
-     * the client take the session up again after a yield; any other connection is its session. */
+    /* cas_make_session_for_driver translation.  A broker's session is given its secret: it is what lets the client
+     * take the session up again after a yield; a direct connection is its session. */
     static void
     make_session_for_driver (char *out, bool with_secret)
     {
@@ -562,6 +559,13 @@ namespace cubconn
 	      UNIT_TEST_STEP ("drv.sess.reclaim");
 	      break;
 	    }
+	}
+      if (fn_ret == FN_KEEP_SESS && wake_fd >= 0 && connection_is_detachable () && !registry_auto_is_yielded ())
+	{
+	  /* cas.c's FN_KEEP_SESS of a reset at a transaction's end (a yield's own is kept already): the connection
+	   * closes and the session is kept */
+	  UNIT_TEST_STEP ("drv.sess.keep_sess");
+	  registry_auto_reclaim ();
 	}
 
       cas_server_memory_loop_end ();
@@ -1062,7 +1066,7 @@ namespace cubconn
 
       if (!params.direct)
 	{
-	  /* an AUTO session idles to yield and be resumed; an ON session only for the HA idle close (ADR 0096) */
+	  /* an AUTO session idles to yield and be resumed; an ON session for the HA idle close and a broker reset */
 	  wake_fd = eventfd (0, EFD_CLOEXEC | EFD_NONBLOCK);
 	  if (wake_fd < 0 || !registry_auto_enable (params.token, wake_fd))
 	    {
@@ -1073,9 +1077,11 @@ namespace cubconn
 	}
       if (params.keep_con_auto)
 	{
-	  SESSION_ID session_id;
-
 	  as_info->cur_keep_con = KEEP_CON_AUTO;
+	}
+      if (!params.direct)
+	{
+	  SESSION_ID session_id;
 
 	  /* the driver session the client was given before a yield: server key | session id | secret */
 	  std::memcpy (&session_id, info.session_id + SERVER_SESSION_KEY_SIZE, sizeof (SESSION_ID));
@@ -1354,7 +1360,7 @@ namespace cubconn
 	      prm_get_bool_value (PRM_ID_ORACLE_COMPAT_NUMBER_BEHAVIOR) ? MASK_ORACLE_COMPAT_NUMBER_BEHAVIOR : 0;
       params.broker_info[BROKER_INFO_RESERVED3] = 0;
 
-      make_session_for_driver (session_blob, params.keep_con_auto);
+      make_session_for_driver (session_blob, !params.direct);
       reply_size = build_connect_reply (params.token, shm_as_index, params.broker_info, session_blob,
 					reply, sizeof (reply));
       if (write_full (params.client_fd, reply, reply_size) != NO_ERROR)

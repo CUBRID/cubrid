@@ -1,0 +1,11 @@
+diff --git a/src/connection/driver_session.cpp b/src/connection/driver_session.cpp
+--- a/src/connection/driver_session.cpp
++++ b/src/connection/driver_session.cpp
+@@ -565,7 +565,6 @@
+ 	  /* cas.c's FN_KEEP_SESS of a reset at a transaction's end (a yield's own is kept already): the connection
+ 	   * closes and the session is kept */
+ 	  UNIT_TEST_STEP ("drv.sess.keep_sess");
+-	  registry_auto_reclaim ();
+ 	}
+ 
+       cas_server_memory_loop_end ();
