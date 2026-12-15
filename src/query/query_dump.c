@@ -4932,10 +4932,6 @@ qdump_print_plan_detail_text (FILE * fp, xasl_node * xasl_p, int indent)
       qdump_print_plan_detail_text (bfp, xasl_p->proc.mergelist.outer_xasl, in);
       qdump_print_plan_detail_text (bfp, xasl_p->proc.mergelist.inner_xasl, in);
       break;
-    case HASHJOIN_PROC:
-      qdump_print_plan_detail_text (bfp, xasl_p->proc.hashjoin.outer.xasl, in);
-      qdump_print_plan_detail_text (bfp, xasl_p->proc.hashjoin.inner.xasl, in);
-      break;
     case MERGE_PROC:
       qdump_print_plan_detail_text (bfp, xasl_p->proc.merge.update_xasl, in);
       qdump_print_plan_detail_text (bfp, xasl_p->proc.merge.insert_xasl, in);
