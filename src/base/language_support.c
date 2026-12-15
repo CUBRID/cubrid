@@ -5386,19 +5386,12 @@ lang_split_key_euckr (const LANG_COLLATION * lang_coll, const bool is_desc, cons
       *key = (unsigned char *) str2_begin;
 
       /* common part plus a character with non-zero weight; a character weighs as lang_tail_weight_ko () weighs it,
-       * since it counts only where str1 has ended: a NUL weighs zero, a space as the collation weighs it */
+       * since it counts only where str1 has ended (a NUL weighs zero, a space as the collation weighs it) */
       while (str2 < str2_end)
 	{
-	  bool is_zero_weight = false;
+	  bool is_zero_weight;
 	  str2_next = intl_nextchar_euc (str2, &char2_size);
-	  if (*str2 == 0)
-	    {
-	      is_zero_weight = true;
-	    }
-	  else if (*str2 == ASCII_SPACE || (*str2 == EUC_SPACE && char2_size == 2 && *(str2 + 1) == EUC_SPACE))
-	    {
-	      is_zero_weight = (weight[SPACE] == 0);
-	    }
+	  is_zero_weight = (lang_tail_weight_ko (str2, MIN (str2_next, str2_end), 0, weight) == 0);
 	  str2 = str2_next;
 	  if (!is_zero_weight)
 	    {
@@ -5416,16 +5409,9 @@ lang_split_key_euckr (const LANG_COLLATION * lang_coll, const bool is_desc, cons
       /* common part plus a character with non-zero weight from str1, weighed as in the normal index */
       while (str1 < str1_end)
 	{
-	  bool is_zero_weight = false;
+	  bool is_zero_weight;
 	  str1_next = intl_nextchar_euc (str1, &char1_size);
-	  if (*str1 == 0)
-	    {
-	      is_zero_weight = true;
-	    }
-	  else if (*str1 == ASCII_SPACE || (*str1 == EUC_SPACE && char1_size == 2 && *(str1 + 1) == EUC_SPACE))
-	    {
-	      is_zero_weight = (weight[SPACE] == 0);
-	    }
+	  is_zero_weight = (lang_tail_weight_ko (str1, MIN (str1_next, str1_end), 0, weight) == 0);
 	  str1 = str1_next;
 	  if (!is_zero_weight)
 	    {
