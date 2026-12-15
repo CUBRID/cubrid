@@ -388,6 +388,7 @@ extern "C"
 					      PT_NODE * from);
   extern PT_NODE *pt_do_cnf (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
   extern PT_NODE *pt_find_entity (PARSER_CONTEXT * parser, const PT_NODE * scope, UINTPTR id);
+  extern PT_NODE *pt_find_click_counter_spec (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * arg);
   extern int pt_find_var (PT_NODE * p, PT_NODE ** result);
   extern PT_NODE *pt_dump (PT_NODE * node);
   extern MISC_OPERAND pt_misc_to_qp_misc_operand (PT_MISC_TYPE misc_specifier);
@@ -545,6 +546,7 @@ extern "C"
   extern const char *pt_qualifier_part (const PT_NODE * tbl);
 #endif
   extern PT_NODE *pt_right_part (const PT_NODE * expr);
+  extern PT_NODE *pt_eq_right_part (const PT_NODE * expr);
   extern PT_NODE *pt_get_end_path_node (PT_NODE * node);
   extern PT_NODE *pt_get_first_arg_ignore_prior (PT_NODE * node);
   extern bool pt_where_rejects_column_null (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * column,
