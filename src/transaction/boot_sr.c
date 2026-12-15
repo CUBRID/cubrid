@@ -2483,6 +2483,13 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   log_initialize (thread_p, boot_Db_full_name, log_path, log_prefix, from_backup, r_args);
 
+  error_code = disk_stab_cache_load_all_volumes (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto error;
+    }
+
   error_code = boot_after_copydb (thread_p);	// only does something if this is first boot after copydb
   if (error_code != NO_ERROR)
     {
@@ -3194,8 +3201,8 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   serial_flush_cache_pool (thread_p);
 #endif /* SA_MODE */
 
-  /* log_final () runs no checkpoint, so write the bestspace maps here: after the last heap change and while the vacuum
-   * master is up, as logging needs. A failure costs only space */
+  /* log_final () runs no checkpoint, so write the bestspace maps and the record estimates here: after the last heap
+   * change and while the vacuum master is up, as logging needs. A failure costs only space */
   error_code = heap_bestspace_checkpoint (thread_p, &bestspace_busy);
   if (error_code != NO_ERROR)
     {
@@ -5189,8 +5196,10 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
   /* Create double write buffer if not already created. DWB creation must be done before first volume.
    * DWB file is created on log_path.
    */
-  if (dwb_create (thread_p, log_path, log_prefix) != NO_ERROR)
+  error_code = dwb_create (thread_p, log_path, log_prefix);
+  if (error_code != NO_ERROR)
     {
+      ASSERT_ERROR ();
       goto error;
     }
 
