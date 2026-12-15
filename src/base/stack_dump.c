@@ -426,6 +426,9 @@ er_dump_call_stack_internal (print_output & output)
 #endif /* __WORDSIZE == 32 */
 
 MHT_TABLE *fname_table;
+/* *INDENT-OFF* */
+std::recursive_mutex fname_table_mutex;
+/* *INDENT-ON* */
 
 /*
  * er_resolve_function_names - "function at file:line" of each frame, from fname_table or addr2line
@@ -445,6 +448,20 @@ er_resolve_function_names (int count, const Dl_info * dl_info, const void *const
   for (i = 0; i < count; i++)
     {
       func_name[i] = NULL;
+    }
+
+  /* held across addr2line: a process can take hundreds of MB, and the next dump finds the frames in the table */
+  /* *INDENT-OFF* */
+  std::lock_guard<std::recursive_mutex> lock (fname_table_mutex);
+  /* *INDENT-ON* */
+  if (fname_table == NULL)
+    {
+      /* er_final () has destroyed it */
+      return;
+    }
+
+  for (i = 0; i < count; i++)
+    {
       if (dl_info[i].dli_fname != NULL)
 	{
 	  snprintf (key, sizeof (key), "%p%s", func_addr[i], dl_info[i].dli_fname);
@@ -576,7 +593,8 @@ er_dump_call_stack_to_string (void)
 {
   string_print_output output;
   er_dump_call_stack_internal (output);
-  char *ptr = strdup (output.get_buffer ());
+  const char *buffer = output.get_buffer ();
+  char *ptr = (buffer != NULL) ? strdup (buffer) : NULL;
   output.clear ();
 
   return ptr;
