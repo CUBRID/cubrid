@@ -4613,7 +4613,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	{
 	  /* CBRD-28249: the value the row loop computes once per execution failed here, its error discarded: the row
 	   * loop computes it again on the row the interpreter would, or on none, and raises the error there */
-	  return eb_fallback (plan, "a filter constant the row loop computes fails");
+	  return eb_fallback (plan, "filter constant evaluation fails");
 	}
       k = (plan->lsrc[i].cell != NULL) ? *plan->lsrc[i].cell : plan->lsrc[i].value;
       leaf->k_null = 0;
@@ -4647,7 +4647,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	    }
 	  if (DB_VALUE_DOMAIN_TYPE (k) != DB_TYPE_VARCHAR && DB_VALUE_DOMAIN_TYPE (k) != DB_TYPE_CHAR)
 	    {
-	      return eb_fallback (plan, "a string filter constant of another type");
+	      return eb_fallback (plan, "string filter constant of another type");
 	    }
 	  if (k->data.ch.info.is_max_string)
 	    {
@@ -4657,7 +4657,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	      if (leaf->like || (leaf->rel_op != R_LT && leaf->rel_op != R_LE && leaf->rel_op != R_GT
 				 && leaf->rel_op != R_GE))
 		{
-		  return eb_fallback (plan, "a maximum string compared other than by order");
+		  return eb_fallback (plan, "maximum string not compared by order");
 		}
 	      leaf->k_all = (leaf->rel_op == R_LT || leaf->rel_op == R_LE) ? EB_ALL_TRUE : EB_ALL_FALSE;
 	      continue;
@@ -4666,7 +4666,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	   * (eb_add_str_leaf ()), a value a program cell holds checked here */
 	  if (db_get_string_codeset (k) != col->codeset || db_get_string_collation (k) != col->collation)
 	    {
-	      return eb_fallback (plan, "a string filter constant of another collation");
+	      return eb_fallback (plan, "string filter constant of another collation");
 	    }
 	  leaf->k_str = db_get_string (k);
 	  leaf->k_len = db_get_string_size (k);
