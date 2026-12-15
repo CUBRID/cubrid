@@ -509,6 +509,18 @@ TEST (FoldStreamSessions, CancelIsNotKeptForNextUpload)
   NO_THROW_END
 }
 
+// Cancel immediately after connect across rapid handoffs must never race with broker HANDOFF_ACK admission (#738).
+TEST (FoldStreamSessions, CancelImmediatelyAfterConnectSucceeds)
+{
+  NO_THROW_BEGIN
+  for (int i = 0; i < 30; i++)
+    {
+      stream_client c;
+      EXPECT_EQ (c.cancel (), 0) << "iter=" << i;
+    }
+  NO_THROW_END
+}
+
 // A cancel with an open upload: END is interrupted as a chunk is, and the session is outside a transaction.
 TEST (FoldStreamCancel, EndOfCancelledUploadIsInterrupted)
 {

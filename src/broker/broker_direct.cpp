@@ -414,6 +414,7 @@ namespace brd
     std::mutex lanes_mutex;
     std::unordered_map<std::string, std::unique_ptr<lane>> lanes;
     std::mutex tokens_mutex;
+    std::condition_variable tokens_cv;
     std::unordered_multimap<unsigned int, token_info> tokens;
     /* tokens_mutex: the tokens the lanes drew whose HANDOFF has no answer yet: two lanes never draw one token */
     std::unordered_set<unsigned int> drawing;
@@ -560,8 +561,11 @@ namespace brd
   static void
   tokens_undraw (manager &m, unsigned int token)
   {
-    std::lock_guard<std::mutex> guard (m.tokens_mutex);
-    m.drawing.erase (token);
+    {
+      std::lock_guard<std::mutex> guard (m.tokens_mutex);
+      m.drawing.erase (token);
+    }
+    m.tokens_cv.notify_all ();
   }
 
   /* a session the server reported on this channel: a HANDOFF_ACK or a
@@ -574,11 +578,14 @@ namespace brd
     std::memcpy (ti.clt_ip, &t.client_ip, 4);
     ti.clt_port = t.client_port;
     ti.channel_gen = ch.generation;
-    std::lock_guard<std::mutex> guard (m.tokens_mutex);
-    m.tokens.emplace (t.token, ti);
-    slots_add (m, 1);
-    brd_debug ("admit db=%s gen=%llu token=%u slots=%d", ch.db_name.c_str (), (unsigned long long) ch.generation,
-	       t.token, m.slots_used.load ());
+    {
+      std::lock_guard<std::mutex> guard (m.tokens_mutex);
+      m.tokens.emplace (t.token, ti);
+      slots_add (m, 1);
+      brd_debug ("admit db=%s gen=%llu token=%u slots=%d", ch.db_name.c_str (), (unsigned long long) ch.generation,
+		 t.token, m.slots_used.load ());
+    }
+    m.tokens_cv.notify_all ();
   }
 
   /* SESSION_END on this channel releases the token this channel admitted.
@@ -2214,8 +2221,8 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
 	}
       fd_transferred = false;
       handoff_result = channel_request (*ch, adopt::msg_op::HANDOFF, &body, sizeof (body), NULL, 0,
-				       job->clt_sock_fd, &reply_header, reply_body, sizeof (reply_body),
-				       &fd_transferred);
+					job->clt_sock_fd, &reply_header, reply_body, sizeof (reply_body),
+					&fd_transferred);
       tokens_undraw (*m, body.token);
       /* a session of another broker, or of a DIRECT_CONNECT, has the token on that server: it closed its copy of
        * the connection, and the handoff goes again with another token */
@@ -2432,7 +2439,14 @@ brd_token_channel (manager &m, unsigned int token, const unsigned char *clt_ip, 
   token_info found;
   bool have = false;
   {
-    std::lock_guard<std::mutex> guard (m.tokens_mutex);
+    std::unique_lock<std::mutex> guard (m.tokens_mutex);
+    /* The server starts serving the client right after writing HANDOFF_ACK, so a cancel can reach the broker
+     * before channel_reader admits the token into m.tokens; wait while this token's HANDOFF is still in flight. */
+    if (m.tokens.count (token) == 0 && m.drawing.count (token) != 0)
+      {
+	m.tokens_cv.wait_for (guard, std::chrono::seconds (5),
+			      [&m, token] { return m.tokens.count (token) != 0 || m.drawing.count (token) == 0; });
+      }
     auto range = m.tokens.equal_range (token);
     for (auto it = range.first; it != range.second; ++it)
       {

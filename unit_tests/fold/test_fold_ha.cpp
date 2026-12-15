@@ -316,8 +316,29 @@ TEST (FoldHa, SlaveServerDiesAndComesBack)
   const pid_t server = C ().node[1].server_pid ();
   ASSERT_GT (server, 0);
   kill (server, SIGKILL);
-  EXPECT_TRUE (ha::until (50, [server] { const pid_t now = C ().node[1].server_pid (); return now > 0 && now != server && C ().registered (1) == 3; }));
-  EXPECT_TRUE (ha::until (30, [] { return joined (C ().processes (1)).find ("registered_and_standby") != std::string::npos; }));
+  EXPECT_TRUE (ha::until (50, [server]
+  {
+    const pid_t now = C ().node[1].server_pid ();
+    if (now <= 0 || now == server)
+      {
+	return false;
+      }
+    const auto procs = C ().processes (1);
+    int reg = 0;
+    bool standby = false;
+    for (const auto &line : procs)
+      {
+	if (line.find ("state registered") != std::string::npos)
+	  {
+	    reg++;
+	  }
+	if (line.find ("registered_and_standby") != std::string::npos)
+	  {
+	    standby = true;
+	  }
+      }
+    return reg == 3 && standby;
+  }));
   observe_processes ("crash-procs-n2", 1);
   one_more_row_reaches (0, 1, "after-crash");
 }

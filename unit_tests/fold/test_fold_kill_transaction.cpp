@@ -109,6 +109,21 @@ namespace
     }
   };
 
+  template <typename Pred>
+  bool wait_until (double seconds, Pred done)
+  {
+    const auto from = clock_type::now ();
+    while (seconds_since (from) < seconds)
+      {
+	if (done ())
+	  {
+	    return true;
+	  }
+	usleep (50 * 1000);
+      }
+    return done ();
+  }
+
   // Kills a session's transaction; the time of the kill.
   clock_type::time_point kill_session (int index)
   {
@@ -136,9 +151,8 @@ TEST_F (FoldKillTransaction, KillEndsSleepingStatement)
   statement s;
   ASSERT_TRUE (s.open (""));
   s.run ("select sleep (30) from db_root");
-  sleep (2);
-  const int index = session_transaction ();
-  ASSERT_GT (index, 0);
+  int index = -1;
+  ASSERT_TRUE (wait_until (15.0, [&index] { index = session_transaction (); return index > 0; }));
   const auto killed_at = kill_session (index);
   ASSERT_TRUE (s.ends_within (10)) << "the statement sleeps on after the kill";
   EXPECT_LT (std::chrono::duration<double> (s.ended - killed_at).count (), 5.0);
@@ -154,14 +168,24 @@ TEST_F (FoldKillTransaction, KillEndsStatementWaitingForRowLock)
   const pid_t holder = R ().spawn_piped ({"csql", "-u", "dba", "--no-auto-commit", R ().db}, holder_file, holder_fd);
   const std::string hold = "update t set v = 1 where id = 1;\n";
   ASSERT_EQ (write (holder_fd, hold.data (), hold.size ()), (ssize_t) hold.size ());
-  sleep (2);
+  ASSERT_TRUE (wait_until (20.0, [&holder_file]
+  {
+    return read_file (holder_file).find ("1 row affected") != std::string::npos;
+  })) << "holder did not lock row 1:\n" << read_file (holder_file);
 
   statement s;
   ASSERT_TRUE (s.open ("set transaction lock timeout 15"));	// a statement the kill passes by ends by itself
   s.run ("update t set v = 2 where id = 1");
-  sleep (2);
-  const int index = session_transaction ();
-  ASSERT_GT (index, 0);
+  int index = -1;
+  ASSERT_TRUE (wait_until (15.0, [&index]
+  {
+    if (R ().run ({"cubrid", "lockdb", R ().db}).output.find ("Blocked_mode =") == std::string::npos)
+      {
+	return false;
+      }
+    index = session_transaction ();
+    return index > 0;
+  })) << "waiter did not block on row 1:\n" << R ().run ({"cubrid", "lockdb", R ().db}).output;
   const auto killed_at = kill_session (index);
   ASSERT_TRUE (s.ends_within (10)) << "the statement waits on after the kill";
   EXPECT_LT (std::chrono::duration<double> (s.ended - killed_at).count (), 5.0);
