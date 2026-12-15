@@ -102,6 +102,7 @@
 #include "transaction_transient.hpp"
 #include "vacuum.h"
 #include "xasl_cache.h"
+#include "serial.h"
 #include "overflow_file.h"
 #include "dbtype.h"
 #include "cnv.h"
@@ -333,7 +334,7 @@ static LOG_PAGE *log_dump_record (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_RE
 				  LOG_PAGE * log_page_p, LOG_ZIP * log_zip_p);
 static void log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p,
 				 LOG_RCVINDEX rcvindex, VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes,
-				 LOG_ZIP * log_unzip_ptr);
+				 LOG_ZIP * log_unzip_ptr, HEAP_BSMAP_ROLLBACK_CACHE * bsmap_cache);
 static int log_undo_rec_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RCV * rcv);
 static void log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa_ptr);
 static int log_run_postpone_op (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_pgptr);
@@ -5833,6 +5834,7 @@ log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
       log_update_global_btid_online_index_stats (thread_p);
 
       log_cleanup_modified_class_list (thread_p, tdes, NULL, true, true);
+      serial_decache_rolled_back (thread_p, tdes, NULL);
 
       if (tdes->first_save_entry != NULL)
 	{
@@ -6164,6 +6166,7 @@ log_abort_partial (THREAD_ENTRY * thread_p, const char *savepoint_name, LOG_LSA 
   log_sysop_abort (thread_p);
 
   log_cleanup_modified_class_list (thread_p, tdes, savept_lsa, false, true);
+  serial_decache_rolled_back (thread_p, tdes, savept_lsa);
 
   tx_lob_locator_clear (thread_p, tdes, false, savept_lsa);
 
@@ -7896,6 +7899,7 @@ xlog_dump (THREAD_ENTRY * thread_p, FILE * out_fp, int isforward, LOG_PAGEID sta
  *   rcv(in/out): Recovery structure for recovery function
  *   tdes(in/out): State structure of transaction undoing data
  *   log_unzip_ptr(in):
+ *   bsmap_cache(in/out): what the bestspace feedback of the earlier records of this rollback looked up
  *
  * NOTE: Execute an undo log record during normal rollbacks (i.e.,
  *              other than restart recovery). A compensating log record for
@@ -7914,7 +7918,8 @@ xlog_dump (THREAD_ENTRY * thread_p, FILE * out_fp, int isforward, LOG_PAGEID sta
  */
 static void
 log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p, LOG_RCVINDEX rcvindex,
-		     VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes, LOG_ZIP * log_unzip_ptr)
+		     VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes, LOG_ZIP * log_unzip_ptr,
+		     HEAP_BSMAP_ROLLBACK_CACHE * bsmap_cache)
 {
   char *area = NULL;
   TRAN_STATE save_state;	/* The current state of the transaction. Must be returned to this state */
@@ -8150,7 +8155,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
   /* an undone heap change frees or takes space: tell the bestspace map while the page is still latched */
   if (rcv->pgptr != NULL && heap_bestspace_is_heap_rcvindex (rcvindex))
     {
-      heap_bestspace_feedback (thread_p, NULL, rcv->pgptr);
+      heap_bestspace_rollback_feedback (thread_p, bsmap_cache, rcv->pgptr);
     }
 
   if (rcv->pgptr != NULL)
@@ -8256,8 +8261,10 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
   LOG_ZIP *log_unzip_ptr = NULL;
   int data_header_size = 0;
   bool is_mvcc_op = false;
+  HEAP_BSMAP_ROLLBACK_CACHE bsmap_cache;
 
   aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
+  heap_bestspace_rollback_init (&bsmap_cache);
 
   /*
    * Execute every single undo log record upto the given upto_lsa_ptr since it
@@ -8395,7 +8402,8 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 
 	      LOG_READ_ADD_ALIGN (thread_p, data_header_size, &log_lsa, log_pgptr);
 
-	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr);
+	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
+				   &bsmap_cache);
 	      break;
 
 	    case LOG_MVCC_UNDO_DATA:
@@ -8433,7 +8441,8 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 
 	      LOG_READ_ADD_ALIGN (thread_p, data_header_size, &log_lsa, log_pgptr);
 
-	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr);
+	      log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
+				   &bsmap_cache);
 	      break;
 
 	    case LOG_COMPENSATE:
@@ -8473,7 +8482,8 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 		  LSA_COPY (&tdes->undo_nxlsa, &sysop_end->lastparent_lsa);
 
 		  LOG_READ_ADD_ALIGN (thread_p, sizeof (*sysop_end), &log_lsa, log_pgptr);
-		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr);
+		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
+				       &bsmap_cache);
 		}
 	      else if (sysop_end->type == LOG_SYSOP_END_LOGICAL_MVCC_UNDO)
 		{
@@ -8489,7 +8499,8 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 		  LSA_COPY (&tdes->undo_nxlsa, &sysop_end->lastparent_lsa);
 
 		  LOG_READ_ADD_ALIGN (thread_p, sizeof (*sysop_end), &log_lsa, log_pgptr);
-		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr);
+		  log_rollback_record (thread_p, &log_lsa, log_pgptr, rcvindex, &rcv_vpid, &rcv, tdes, log_unzip_ptr,
+				       &bsmap_cache);
 		}
 	      else if (sysop_end->type == LOG_SYSOP_END_LOGICAL_COMPENSATE)
 		{
@@ -12869,7 +12880,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		if (is_diff)
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
-		    (void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		    if (!log_diff (rcvindex, undo_length, undo_data, redo_length, redo_data))
+		      {
+			/* the writer does not make such a diff: the log is corrupted */
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
+			error_code = ER_IO_LZ4_DECOMPRESS_FAIL;
+			goto error;
+		      }
 		  }
 
 		redo_recdes->type = *(INT16 *) redo_data;
@@ -13099,7 +13117,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
 
-		    (void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		    if (!log_diff (rcvindex, undo_length, undo_data, redo_length, redo_data))
+		      {
+			/* the writer does not make such a diff: the log is corrupted */
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
+			error_code = ER_IO_LZ4_DECOMPRESS_FAIL;
+			goto error;
+		      }
 		  }
 
 

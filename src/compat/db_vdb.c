@@ -375,11 +375,16 @@ db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement)
  * db_bind_variant_mode () - does this statement choose among plan variants (bind_variant.h)?
  * return         : true for a SELECT picked by target selection while the feature is on, unless
  *                  the hint asks for the every-execution path instead
+ *
+ * A statement that compiles on every prepare (the RECOMPILE hint, a DBLink DML) has no use for
+ * the variants: it runs the plan it has just compiled. Choosing a variant would run a plan
+ * compiled for another execution, and its compiles would not be the variants' to make.
  */
 static bool
 db_bind_variant_mode (PT_NODE * statement)
 {
-  if (statement == NULL || !statement->flag.bind_watch_candidate || statement->flag.cannot_prepare)
+  if (statement == NULL || !statement->flag.bind_watch_candidate || statement->flag.cannot_prepare
+      || statement->flag.recompile)
     {
       return false;
     }
@@ -3940,6 +3945,9 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	   && (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
 	  || (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED && session->stage[stmt_ndx] == StatementExecutedStage))
 	{
+	  /* the result-cache retry forces this one compile only (see below) */
+	  unsigned int save_recompile = statement->flag.recompile;
+
 	  /* The cache entry was deleted before 'execute' */
 	  if (statement->xasl_id)
 	    {
@@ -3967,6 +3975,10 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 
 	      /* retry the statement by calling do_prepare/execute_statement() */
 	      int prepare_err = do_prepare_statement (parser, statement);
+	      /* the plan that read the lost result is replaced now; left set, the flag would make every
+	       * later prepare of this statement compile and pass it for the RECOMPILE hint
+	       * (db_bind_variant_mode (), the statement cache) */
+	      statement->flag.recompile = save_recompile;
 	      if (prepare_err == NO_ERROR)
 		{
 		  if (db_bind_variant_mode (statement))

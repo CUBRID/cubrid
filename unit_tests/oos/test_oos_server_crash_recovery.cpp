@@ -54,6 +54,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "disk_manager.h"
 #include "mvcc.h"
 #include "object_representation.h"
 #include "object_representation_sr.h"
@@ -276,6 +277,10 @@ namespace
       {
 	std::_Exit (EXIT_BOOT_FAILED);
       }
+    if (!bridge_disk_stab_cache_is_ready (0) || disk_check (thread_p, false) != DISK_VALID)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
     if (xlocator_find_class_oid (thread_p, "db_user", &layout.class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST
 	|| xheap_create (thread_p, &layout.hfid, &layout.class_oid, false) != NO_ERROR)
       {
@@ -353,6 +358,10 @@ namespace
       {
 	std::_Exit (EXIT_BOOT_FAILED);
       }
+    if (!bridge_disk_stab_cache_is_ready (0) || disk_check (thread_p, false) != DISK_VALID)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
 
     HEAP_SCANCACHE scan_cache;
     start_scan_cache (scan_cache, layout.hfid, layout.class_oid);
@@ -415,6 +424,11 @@ namespace
       }
 
     (void) xheap_destroy (thread_p, &layout.hfid, &layout.class_oid);
+    if (!commit_current_tran () || disk_check (thread_p, false) != DISK_VALID
+	|| !oos_unreadable (layout.new_oos_oids[0]))
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
     shutdown_server ();
     std::_Exit (0);
   }
