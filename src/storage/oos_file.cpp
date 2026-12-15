@@ -1320,6 +1320,8 @@ oos_stats_record_delete (THREAD_ENTRY *thread_p, PAGE_PTR pgptr, const VFID *vfi
 	  catch (std::bad_alloc &)
 	    {
 	      /* Header best[] is a non-logged hint; never fail a reclaim over it. */
+	      oos_warn ("dropping deferred header free-space hint for file %d|%d page %d|%d: out of memory",
+			VFID_AS_ARGS (vfid), page_vpid.volid, page_vpid.pageid);
 	    }
 	}
       else
