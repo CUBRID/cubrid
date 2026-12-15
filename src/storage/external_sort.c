@@ -1232,6 +1232,18 @@ sort_run_find (char **source, long *top, SORT_STACK * st_p, long limit, SORT_CMP
 
   /* have a non-trivial run of length 2 or more */
   cmp = (*compare) (start, stop, comp_arg);
+
+  /* the keys equal to the first one belong to the run in either direction: the first pair of different keys tells it */
+  while (cmp == 0 && next_stop < limit_p)
+    {
+      /* mark duplicate as NULL */
+      SORT_CHECK_DUPLICATE (stop - 1, stop);	/* increase dup_num */
+
+      stop = next_stop;
+      next_stop = next_stop + 1;
+      cmp = (*compare) (stop - 1, stop, comp_arg);
+    }
+
   if (cmp > 0)
     {
       increasing_order = false;	/* mark as non-increasing order run */
@@ -1250,7 +1262,7 @@ sort_run_find (char **source, long *top, SORT_STACK * st_p, long limit, SORT_CMP
       increasing_order = true;	/* mark as increasing order run */
 
       /* mark duplicate as NULL */
-      SORT_CHECK_DUPLICATE (start, stop);	/* increase dup_num */
+      SORT_CHECK_DUPLICATE (stop - 1, stop);	/* increase dup_num */
 
       /* build increasing order run */
       while (next_stop < limit_p && ((cmp = (*compare) (stop, next_stop, comp_arg)) <= 0))
@@ -3429,10 +3441,10 @@ sort_nk_runs_expand (SORT_NK_ENT * e, long k, long n)
   assert (w == 0);
 }
 
-/* neighbours sort_nk_few_runs () compares, and the most of them that may break a run: runs of about 128 records or
- * longer on average */
+/* neighbours sort_nk_few_runs () compares, and the most times their order may turn: a neighbour out of order in a
+ * long run turns it twice, so runs of about 128 records or longer on average */
 #define SORT_NK_ORDER_SAMPLE    1024
-#define SORT_NK_ORDER_BREAKS    8
+#define SORT_NK_ORDER_TURNS     16
 
 /*
  * sort_nk_few_runs () - tell from a sample of neighbours whether the slots are a few long runs already in order
@@ -3445,14 +3457,15 @@ sort_nk_runs_expand (SORT_NK_ENT * e, long k, long n)
  *       sort_run_sort () one comparison a record to find the runs and one for each doubling of their number to merge
  *       them, which is less than building and sorting normalized keys costs while the runs are long.
  *       sort_run_find () takes a run in either direction (the slots hold the records in the reverse of the order
- *       they arrived in), and equal keys end neither: an ascending run ends at a key below the one before it, a
- *       descending run at a key above it.
+ *       they arrived in) and equal keys end neither, so what is counted is how often the order of the sampled
+ *       neighbours turns from ascending to descending or back: seldom within long runs, whichever way each of them
+ *       goes, and at every other neighbour of records in no order.
  */
 static bool
 sort_nk_few_runs (const SORT_NK_CTX * ctx, long first, long n)
 {
   long step, i, pos;
-  int c, up = 0, down = 0;
+  int c, dir = 0, turns = 0;
   unsigned int seed = 1;
 
   step = MAX ((n - first) / SORT_NK_ORDER_SAMPLE, 1);
@@ -3463,18 +3476,16 @@ sort_nk_few_runs (const SORT_NK_CTX * ctx, long first, long n)
       seed = seed * 1103515245u + 12345u;
       pos = MIN (i + (long) ((seed >> 16) % (unsigned int) step), n - 1);
       c = (*ctx->cmp_fn) (&ctx->base[pos - 1], &ctx->base[pos], ctx->cmp_arg);
-      if (c > 0)
+      if (c == 0)
 	{
-	  down++;
+	  continue;
 	}
-      else if (c < 0)
-	{
-	  up++;
-	}
-      if (down > SORT_NK_ORDER_BREAKS && up > SORT_NK_ORDER_BREAKS)
+      c = (c > 0) ? 1 : -1;
+      if (dir != 0 && c != dir && ++turns > SORT_NK_ORDER_TURNS)
 	{
 	  return false;
 	}
+      dir = c;
     }
 
   return true;
