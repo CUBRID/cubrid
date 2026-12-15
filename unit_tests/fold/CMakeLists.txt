@@ -463,6 +463,15 @@ foreach(test OnlyNamedUsersAreLogged OnlyNamedClientAddressesAreLogged OneSessio
   fold_item(test_fold_sql_log_units_${lower} test_fold_sql_log_units 60 "FoldSqlLogUnits.${test}")
 endforeach()
 
+# The crash block record: a statement whose compile crashed the server twice is refused at the next boot:
+# test_fold_crash_block.cpp (gdb makes the faults).
+fold_binary(test_fold_crash_block CCI)
+foreach(test ClientHalfCrashBlocksAtSecondLine OwnAbortInClientHalfIsRecorded ServerHalfCrashIsNotRecorded
+    UserSignalIsNotRecorded RemovedLinesAndOtherBuildDoNotBlock BatchIsKeyedAndRefusedWhole)
+  string(TOLOWER ${test} lower)
+  fold_item(test_fold_crash_block_${lower} test_fold_crash_block 60 "FoldCrashBlock.${test}")
+endforeach()
+
 # db@host connections by where they come from and whether they carry the password: test_fold_remote_admission.cpp,
 # golden/remote_admission/.
 fold_binary(test_fold_remote_admission)
