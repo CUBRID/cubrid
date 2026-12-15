@@ -187,6 +187,12 @@ tp_numeric_overflow (T number)
     }
   else if constexpr (DST == DB_TYPE_FLOAT)
     {
+      /* A DOUBLE or MONETARY overflows only when it rounds to infinity as a float, as a string read by strtof (), a
+       * NUMERIC and loaddb do: a value just above FLT_MAX rounds to it. */
+      if constexpr (std::is_same<T, double>::value)
+	{
+	  return isinf ((float) number);
+	}
       return OR_CHECK_FLOAT_OVERFLOW (number);
     }
   else
@@ -309,7 +315,7 @@ tp_value_convert_number (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN 
 		 (&number, target, desired_domain, date_error);
 	}
       else if constexpr (MODE == DOMAIN_CONVERT_COMPARE
-			 && (SRC == DB_TYPE_FLOAT || SRC == DB_TYPE_DOUBLE || SRC == DB_TYPE_MONETARY))
+			 && TP_IS_FLOATING_POINT_NUMBER_TYPE (SRC))
 	{
 	  return DOMAIN_INCOMPATIBLE;
 	}
@@ -365,8 +371,9 @@ tp_value_convert_number (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN 
 	}
       else
 	{
-	  double number = 0.0;
-	  if (tp_atof (src, &number, &data_stat) != NO_ERROR || data_stat == DATA_STATUS_NOT_CONSUMED)
+	  /* a FLOAT is read by strtof (): rounding the double that strtod () reads to a float would round twice */
+	  std::conditional_t<DST == DB_TYPE_FLOAT, float, double> number = 0.0;
+	  if (tp_string_to_real (src, &number, &data_stat) != NO_ERROR || data_stat == DATA_STATUS_NOT_CONSUMED)
 	    {
 	      if constexpr (strict)
 		{
