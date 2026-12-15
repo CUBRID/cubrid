@@ -642,10 +642,7 @@ public class CubridVectorStore extends AbstractObservationVectorStore {
         sql.append(" ORDER BY distance ASC LIMIT ?");
         params.add(request.getTopK());
 
-        double maxDistance =
-                (distanceType == DistanceType.COSINE && request.getSimilarityThreshold() > 0.0)
-                        ? (1.0 - request.getSimilarityThreshold())
-                        : Double.MAX_VALUE;
+        double threshold = request.getSimilarityThreshold();
 
         return jdbcTemplate.query(
                 sql.toString(),
@@ -656,7 +653,13 @@ public class CubridVectorStore extends AbstractObservationVectorStore {
                 },
                 (rs, rowNum) -> {
                     double dist = rs.getDouble("distance");
-                    if (dist > maxDistance) {
+                    double score =
+                            switch (distanceType) {
+                                case COSINE -> 1.0 - dist;
+                                case NEG_INNER_PRODUCT -> -dist;
+                                case L2, L1 -> 1.0 / (1.0 + Math.max(0.0, dist));
+                            };
+                    if (threshold > 0.0 && score < threshold) {
                         return null;
                     }
                     String id = rs.getString("id");
@@ -671,12 +674,6 @@ public class CubridVectorStore extends AbstractObservationVectorStore {
                         }
                     }
                     meta.put("distance", dist);
-                    double score =
-                            switch (distanceType) {
-                                case COSINE -> 1.0 - dist;
-                                case NEG_INNER_PRODUCT -> -dist;
-                                case L2, L1 -> 1.0 / (1.0 + Math.max(0.0, dist));
-                            };
                     return Document.builder()
                             .id(id)
                             .text(content)
@@ -755,7 +752,7 @@ public class CubridVectorStore extends AbstractObservationVectorStore {
                     params.add(num.doubleValue());
                     return "CAST(" + lhs + " AS DOUBLE) " + op + " ?";
                 }
-                params.add(raw);
+                params.add(raw.toString());
                 return lhs + " " + op + " ?";
             }
             case IN:
@@ -766,10 +763,14 @@ public class CubridVectorStore extends AbstractObservationVectorStore {
                 if (!(val.value() instanceof Collection<?> items) || items.isEmpty()) {
                     return expr.type() == Filter.ExpressionType.IN ? "1 = 0" : "1 = 1";
                 }
-                boolean allNumeric = items.stream().allMatch(item -> item instanceof Number);
-                List<String> placeholders = new ArrayList<>(items.size());
-                for (Object item : items) {
-                    params.add(allNumeric ? ((Number) item).doubleValue() : item);
+                List<?> nonNullItems = items.stream().filter(Objects::nonNull).toList();
+                if (nonNullItems.isEmpty()) {
+                    return expr.type() == Filter.ExpressionType.IN ? "1 = 0" : "1 = 1";
+                }
+                boolean allNumeric = nonNullItems.stream().allMatch(item -> item instanceof Number);
+                List<String> placeholders = new ArrayList<>(nonNullItems.size());
+                for (Object item : nonNullItems) {
+                    params.add(allNumeric ? ((Number) item).doubleValue() : item.toString());
                     placeholders.add("?");
                 }
                 String op = expr.type() == Filter.ExpressionType.IN ? "IN" : "NOT IN";

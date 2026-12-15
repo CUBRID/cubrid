@@ -264,6 +264,8 @@ static int do_alter_change_auto_increment (PARSER_CONTEXT * const parser, PT_NOD
 
 static int do_drop_class_vector_indexes (const char *class_name);
 static int do_drop_class_col_vector_indexes (const char *class_name, const char *col_name);
+static int do_rename_class_vector_indexes (DB_OBJECT * cls_obj, const char *new_name);
+static int do_rename_class_col_vector_indexes (const char *class_name, const char *old_col, const char *new_col);
 static int do_truncate_class_vector_indexes (const char *class_name);
 static int do_rebuild_vector_index (DB_OBJECT * obj, const char *class_name, const char *index_name);
 static int do_rebuild_vector_index_ex (DB_OBJECT * obj, const char *class_name, const char *index_name,
@@ -2055,6 +2057,19 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 		    }
 		}
 	    }
+	  else if (error_code == NO_ERROR && crt_clause->info.alter.code == PT_RENAME_ATTR_MTHD
+		   && crt_clause->info.alter.entity_name != NULL
+		   && crt_clause->info.alter.alter_clause.rename.old_name != NULL
+		   && crt_clause->info.alter.alter_clause.rename.new_name != NULL)
+	    {
+	      const char *alt_cls_name = crt_clause->info.alter.entity_name->info.name.original;
+	      const char *old_col = crt_clause->info.alter.alter_clause.rename.old_name->info.name.original;
+	      const char *new_col = crt_clause->info.alter.alter_clause.rename.new_name->info.name.original;
+	      if (alt_cls_name != NULL && old_col != NULL && new_col != NULL)
+		{
+		  error_code = do_rename_class_col_vector_indexes (alt_cls_name, old_col, new_col);
+		}
+	    }
 	}
 
       if (error_code != NO_ERROR)
@@ -3267,7 +3282,12 @@ do_rename_internal (const char *const old_name, const char *const new_name)
       return er_errid ();
     }
 
-  return db_rename_class (old_class, new_name);
+  int err = db_rename_class (old_class, new_name);
+  if (err == NO_ERROR)
+    {
+      err = do_rename_class_vector_indexes (old_class, new_name);
+    }
+  return err;
 }
 
 /*
@@ -4681,11 +4701,16 @@ do_drop_class_vector_indexes (const char *class_name)
 }
 
 static int
-do_drop_class_col_vector_indexes (const char *class_name, const char *col_name)
+do_rename_class_vector_indexes (DB_OBJECT * cls_obj, const char *new_name)
 {
-  char where_buf[768];
-  if (class_name == NULL || col_name == NULL || strncmp (class_name, "__cub_vec_", 10) == 0
-      || strcmp (class_name, "_cub_vector_indexes") == 0)
+  char new_canon[512];
+  char esc_new[512];
+  char sql_buf[2048];
+  OID *cls_oid = NULL;
+  int err = NO_ERROR;
+
+  if (cls_obj == NULL || new_name == NULL || strncmp (new_name, "__cub_vec_", 10) == 0
+      || strcmp (new_name, "_cub_vector_indexes") == 0 || strcmp (new_name, "_cub_vector_index_ext") == 0)
     {
       return NO_ERROR;
     }
@@ -4694,9 +4719,149 @@ do_drop_class_col_vector_indexes (const char *class_name, const char *col_name)
       er_clear ();
       return NO_ERROR;
     }
+  cls_oid = ws_oid (cls_obj);
+  if (cls_oid == NULL || OID_ISNULL (cls_oid))
+    {
+      return NO_ERROR;
+    }
+
+  vec_resolve_canonical_class_name (new_name, new_canon, sizeof (new_canon));
+  vec_escape_sql_str (new_canon, esc_new, sizeof (esc_new));
+  snprintf (sql_buf, sizeof (sql_buf),
+	    "UPDATE _cub_vector_indexes SET class_name = '%s' "
+	    "WHERE class_volid = %d AND class_pageid = %d AND class_slotid = %d",
+	    esc_new, (int) cls_oid->volid, (int) cls_oid->pageid, (int) cls_oid->slotid);
+  err = vector_exec_local_ddl_or_dml (sql_buf);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  /* Sync child partition class_name entries when renaming a partitioned root class. */
+  {
+    int part_type = DB_NOT_PARTITIONED_CLASS;
+    MOP *parts = NULL;
+    if (sm_partitioned_class_type (cls_obj, &part_type, NULL, &parts) == NO_ERROR
+	&& part_type == DB_PARTITIONED_CLASS && parts != NULL)
+      {
+	for (int pi = 0; parts[pi] != NULL && err == NO_ERROR; ++pi)
+	  {
+	    const char *p_name = db_get_class_name (parts[pi]);
+	    OID *p_oid = ws_oid (parts[pi]);
+	    if (p_name != NULL && p_oid != NULL && !OID_ISNULL (p_oid))
+	      {
+		char p_canon[512];
+		char esc_p[512];
+		vec_resolve_canonical_class_name (p_name, p_canon, sizeof (p_canon));
+		vec_escape_sql_str (p_canon, esc_p, sizeof (esc_p));
+		snprintf (sql_buf, sizeof (sql_buf),
+			  "UPDATE _cub_vector_indexes SET class_name = '%s' "
+			  "WHERE class_volid = %d AND class_pageid = %d AND class_slotid = %d",
+			  esc_p, (int) p_oid->volid, (int) p_oid->pageid, (int) p_oid->slotid);
+		err = vector_exec_local_ddl_or_dml (sql_buf);
+	      }
+	  }
+	free_and_init (parts);
+      }
+  }
+  return err;
+}
+
+static int
+do_rename_class_col_vector_indexes (const char *class_name, const char *old_col, const char *new_col)
+{
+  char canon[512];
+  char esc_raw[512];
+  char esc_canon[512];
+  char esc_old[256];
+  char esc_new[256];
+  char sql_buf[3072];
+  int err = NO_ERROR;
+
+  if (class_name == NULL || old_col == NULL || new_col == NULL
+      || strncmp (class_name, "__cub_vec_", 10) == 0
+      || strcmp (class_name, "_cub_vector_indexes") == 0
+      || strcmp (class_name, "_cub_vector_index_ext") == 0)
+    {
+      return NO_ERROR;
+    }
+  if (db_find_class ("_cub_vector_indexes") == NULL)
+    {
+      er_clear ();
+      return NO_ERROR;
+    }
+
+  vec_resolve_canonical_class_name (class_name, canon, sizeof (canon));
+  vec_escape_sql_str (class_name, esc_raw, sizeof (esc_raw));
+  vec_escape_sql_str (canon, esc_canon, sizeof (esc_canon));
+  vec_escape_sql_str (old_col, esc_old, sizeof (esc_old));
+  vec_escape_sql_str (new_col, esc_new, sizeof (esc_new));
+
+  snprintf (sql_buf, sizeof (sql_buf),
+	    "UPDATE _cub_vector_indexes SET col_name = '%s' "
+	    "WHERE (class_name = '%s' OR class_name = '%s' OR class_name = 'dba.%s') "
+	    "AND LOWER(col_name) = LOWER('%s')",
+	    esc_new, esc_raw, esc_canon, esc_raw, esc_old);
+  err = vector_exec_local_ddl_or_dml (sql_buf);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  /* Sync child partition col_name entries when renaming a column on a partitioned root class. */
+  DB_OBJECT *cls_obj = db_find_class (class_name);
+  if (cls_obj != NULL)
+    {
+      int part_type = DB_NOT_PARTITIONED_CLASS;
+      MOP *parts = NULL;
+      if (sm_partitioned_class_type (cls_obj, &part_type, NULL, &parts) == NO_ERROR
+	  && part_type == DB_PARTITIONED_CLASS && parts != NULL)
+	{
+	  for (int pi = 0; parts[pi] != NULL && err == NO_ERROR; ++pi)
+	    {
+	      OID *p_oid = ws_oid (parts[pi]);
+	      if (p_oid != NULL && !OID_ISNULL (p_oid))
+		{
+		  snprintf (sql_buf, sizeof (sql_buf),
+			    "UPDATE _cub_vector_indexes SET col_name = '%s' "
+			    "WHERE class_volid = %d AND class_pageid = %d AND class_slotid = %d "
+			    "AND LOWER(col_name) = LOWER('%s')",
+			    esc_new, (int) p_oid->volid, (int) p_oid->pageid, (int) p_oid->slotid, esc_old);
+		  err = vector_exec_local_ddl_or_dml (sql_buf);
+		}
+	    }
+	  free_and_init (parts);
+	}
+    }
+  return err;
+}
+
+static int
+do_drop_class_col_vector_indexes (const char *class_name, const char *col_name)
+{
+  char canon[512];
+  char esc_raw[512];
+  char esc_canon[512];
+  char esc_col[256];
+  char where_buf[2048];
+  if (class_name == NULL || col_name == NULL || strncmp (class_name, "__cub_vec_", 10) == 0
+      || strcmp (class_name, "_cub_vector_indexes") == 0
+      || strcmp (class_name, "_cub_vector_index_ext") == 0)
+    {
+      return NO_ERROR;
+    }
+  if (db_find_class ("_cub_vector_indexes") == NULL)
+    {
+      er_clear ();
+      return NO_ERROR;
+    }
+  vec_resolve_canonical_class_name (class_name, canon, sizeof (canon));
+  vec_escape_sql_str (class_name, esc_raw, sizeof (esc_raw));
+  vec_escape_sql_str (canon, esc_canon, sizeof (esc_canon));
+  vec_escape_sql_str (col_name, esc_col, sizeof (esc_col));
   snprintf (where_buf, sizeof (where_buf),
-	    "(class_name = '%s' OR class_name = 'dba.%s') AND LOWER(col_name) = LOWER('%s')",
-	    class_name, class_name, col_name);
+	    "(class_name = '%s' OR class_name = '%s' OR class_name = 'dba.%s') AND LOWER(col_name) = LOWER('%s')",
+	    esc_raw, esc_canon, esc_raw, esc_col);
   return do_drop_vector_index_by_query (where_buf);
 }
 
@@ -4705,7 +4870,11 @@ do_has_vector_index (const char *index_name, const char *class_name)
 {
   DB_QUERY_RESULT *res = NULL;
   DB_QUERY_ERROR qerr;
-  char sql_buf[768];
+  char canon[512];
+  char esc_idx[512];
+  char esc_raw[512];
+  char esc_canon[512];
+  char sql_buf[3072];
   bool found = false;
 
   if (index_name == NULL || class_name == NULL)
@@ -4716,10 +4885,15 @@ do_has_vector_index (const char *index_name, const char *class_name)
   er_stack_push ();
   if (db_find_class ("_cub_vector_indexes") != NULL)
     {
+      vec_resolve_canonical_class_name (class_name, canon, sizeof (canon));
+      vec_escape_sql_str (index_name, esc_idx, sizeof (esc_idx));
+      vec_escape_sql_str (class_name, esc_raw, sizeof (esc_raw));
+      vec_escape_sql_str (canon, esc_canon, sizeof (esc_canon));
       snprintf (sql_buf, sizeof (sql_buf),
 		"SELECT index_id FROM _cub_vector_indexes WHERE LOWER(index_name) = LOWER('%s') "
-		"AND (LOWER(class_name) = LOWER('%s') OR LOWER(class_name) = LOWER('dba.%s'))",
-		index_name, class_name, class_name);
+		"AND (LOWER(class_name) = LOWER('%s') OR LOWER(class_name) = LOWER('%s') "
+		"OR LOWER(class_name) = LOWER('dba.%s'))",
+		esc_idx, esc_raw, esc_canon, esc_raw);
       memset (&qerr, 0, sizeof (qerr));
       if (db_compile_and_execute_local (sql_buf, &res, &qerr) >= 0 && res != NULL)
 	{

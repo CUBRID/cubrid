@@ -559,7 +559,6 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 	  auto runtime = std::make_unique<cubvector::VectorScanRuntime> ();
 	  const size_t top_k_sz = static_cast<size_t> (top_k);
 	  runtime->results.reserve (top_k_sz);
-	  bool fb_heapified = false;
 
 	  const cubvector::distance_metric fb_metric = static_cast<cubvector::distance_metric> (vsidp->metric);
 	  const uint16_t fb_dim = static_cast<uint16_t> (fb_qvec.size ());
@@ -651,14 +650,13 @@ scan_start_vector_scan (THREAD_ENTRY *thread_p, SCAN_ID *scan_id)
 		  res_row.rec_bytes.assign (fb_rec_buf.data (), fb_rec_buf.data () + recdes.length);
 		  res_row.rec_type = recdes.type;
 		  runtime->results.push_back (std::move (res_row));
+		  if (runtime->results.size () == top_k_sz)
+		    {
+		      std::make_heap (runtime->results.begin (), runtime->results.end (), fb_is_better);
+		    }
 		}
 	      else if (fb_is_better_key (exact_d, cur_oid, runtime->results.front ()))
 		{
-		  if (!fb_heapified)
-		    {
-		      std::make_heap (runtime->results.begin (), runtime->results.end (), fb_is_better);
-		      fb_heapified = true;
-		    }
 		  std::pop_heap (runtime->results.begin (), runtime->results.end (), fb_is_better);
 		  auto &slot = runtime->results.back ();
 		  slot.exact_dist = exact_d;

@@ -139,9 +139,14 @@ public class CubridLangChain4jEmbeddingStore implements EmbeddingStore<TextSegme
         if (builder.tableName == null || !SAFE_IDENTIFIER.matcher(builder.tableName).matches()) {
             throw new IllegalArgumentException("Invalid CUBRID table name: " + builder.tableName);
         }
-        if (!builder.flexibleDimension
-                && (builder.dimensions < CUBRIDVector.MIN_DIM
-                        || builder.dimensions > CUBRIDVector.MAX_DIM)) {
+        if (builder.flexibleDimension) {
+            if (builder.dimensions != 0
+                    && (builder.dimensions < CUBRIDVector.MIN_DIM
+                            || builder.dimensions > CUBRIDVector.MAX_DIM)) {
+                throw new IllegalArgumentException("Invalid vector dimensions: " + builder.dimensions);
+            }
+        } else if (builder.dimensions < CUBRIDVector.MIN_DIM
+                || builder.dimensions > CUBRIDVector.MAX_DIM) {
             throw new IllegalArgumentException("Invalid vector dimensions: " + builder.dimensions);
         }
         this.tableName = builder.tableName;
@@ -579,9 +584,13 @@ public class CubridLangChain4jEmbeddingStore implements EmbeddingStore<TextSegme
         if (values == null || values.isEmpty()) {
             return "IN".equals(op) ? "1 = 0" : "1 = 1";
         }
-        boolean allNumeric = values.stream().allMatch(v -> v instanceof Number);
-        List<String> ph = new ArrayList<>(values.size());
-        for (Object v : values) {
+        List<?> nonNullValues = values.stream().filter(Objects::nonNull).toList();
+        if (nonNullValues.isEmpty()) {
+            return "IN".equals(op) ? "1 = 0" : "1 = 1";
+        }
+        boolean allNumeric = nonNullValues.stream().allMatch(v -> v instanceof Number);
+        List<String> ph = new ArrayList<>(nonNullValues.size());
+        for (Object v : nonNullValues) {
             params.add(allNumeric ? ((Number) v).doubleValue() : v.toString());
             ph.add("?");
         }
