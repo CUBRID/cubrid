@@ -32,6 +32,7 @@
 #include <mutex>
 #include <chrono>
 #include <condition_variable>
+#include <signal.h>
 #include "connection_globals.h"
 #include "master_request.h"
 
@@ -165,6 +166,7 @@ class server_monitor
     bool m_thread_shutdown;                                             // flag to shutdown monitoring thread
     std::mutex m_server_monitor_mutex;                                  // lock that syncs m_job_queue and m_thread_shutdown
     std::condition_variable m_monitor_cv_consumer;                      // condition variable for m_job_queue empty check
+    sigset_t m_child_sigmask;                                           // signal mask a revived server starts with
 
     void start_monitoring_thread ();
     void stop_monitoring_thread ();

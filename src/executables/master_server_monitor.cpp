@@ -59,7 +59,20 @@ server_monitor::~server_monitor ()
 void
 server_monitor::start_monitoring_thread ()
 {
+  sigset_t term_signals;
+
+  /* SIGTERM and SIGINT run css_master_cleanup (), which calls exit (). exit () destroys master_Server_monitor,
+   * and its destructor joins the monitoring thread. If the kernel delivered one of these signals to the
+   * monitoring thread itself, the thread would join itself and cub_master would abort. The new thread inherits
+   * the signal mask of this thread, so block them here while the thread is created and restore the mask after. */
+  sigemptyset (&term_signals);
+  sigaddset (&term_signals, SIGTERM);
+  sigaddset (&term_signals, SIGINT);
+  pthread_sigmask (SIG_BLOCK, &term_signals, &m_child_sigmask);
+
   m_monitoring_thread = std::make_unique<std::thread> (&server_monitor::server_monitor_thread_worker, this);
+
+  pthread_sigmask (SIG_SETMASK, &m_child_sigmask, NULL);
 }
 
 void
@@ -308,6 +321,20 @@ server_monitor::try_revive_server (const std::string &exec_path, char *const *ar
     }
   else if (pid == 0)
     {
+      struct sigaction default_action;
+
+      /* this child is a copy of the monitoring thread, which blocks SIGTERM and SIGINT. execv () keeps the signal
+       * mask, so give the server the mask cub_master had before the thread was created. Reset the two signals to
+       * their default action first: execv () would do it anyway, and until then a signal must not run the handler
+       * of cub_master in this copy, which would unlink the unix domain socket file that cub_master still listens on
+       * and call exit (), whose destructor would join this copy of the monitoring thread from itself. */
+      memset (&default_action, 0, sizeof (default_action));
+      default_action.sa_handler = SIG_DFL;
+      sigemptyset (&default_action.sa_mask);
+      (void) sigaction (SIGTERM, &default_action, NULL);
+      (void) sigaction (SIGINT, &default_action, NULL);
+      (void) pthread_sigmask (SIG_SETMASK, &m_child_sigmask, NULL);
+
       execv (exec_path.c_str (), argv);
       /* the exec failed. end this copy of cub_master at once, without its atexit handlers or destructors.
        * the parent sees the exit as a quick failure of the revive. */
