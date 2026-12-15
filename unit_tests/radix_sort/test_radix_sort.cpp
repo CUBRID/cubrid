@@ -1379,8 +1379,11 @@ namespace
     sample one;
 
     numeric_coerce_dec_str_to_num (digits.c_str (), num, &spelt_negative);
-    if (db_make_numeric (&value, num, precision, scale, DB_NUMERIC_BUF_SIZE, negative,
-			 is_float ? precision : numeric_get_precision_digits (num), is_float) != NO_ERROR)
+    /* a float value's precision is the digits of its coefficient, zero has one, not the length of the spelt
+     * string, which may lead with zeros */
+    const int coefficient_digits = std::max (numeric_get_precision_digits (num), 1);
+    if (db_make_numeric (&value, num, is_float ? coefficient_digits : precision, scale, DB_NUMERIC_BUF_SIZE,
+			 negative, coefficient_digits, is_float) != NO_ERROR)
       {
 	FAIL ("db_make_numeric: " << digits);
       }
