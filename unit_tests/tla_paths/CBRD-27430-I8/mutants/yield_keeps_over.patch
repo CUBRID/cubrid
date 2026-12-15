@@ -1,8 +1,8 @@
 diff --git a/src/broker/cas_server_support.cpp b/src/broker/cas_server_support.cpp
-index 3b4b227b81..39d376f91d 100644
+index a6049f44fa..b76fe5f95e 100644
 --- a/src/broker/cas_server_support.cpp
 +++ b/src/broker/cas_server_support.cpp
-@@ -1202,7 +1202,7 @@ cas_server_memory_reclaim_due (void)
+@@ -935,7 +935,7 @@ cas_server_memory_reclaim_due (void)
  bool
  cas_server_memory_over_soft (void)
  {
@@ -10,4 +10,4 @@ index 3b4b227b81..39d376f91d 100644
 +  return false;			/* mutant yield_keeps_over */
  }
  
- /* develop's restart_is_near: past 80% of the soft limit the statement cache keeps no new statement */
+ /* as a CAS process's restart_is_near: past 80% of the soft limit the statement cache keeps no new statement */
