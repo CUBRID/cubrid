@@ -1400,8 +1400,8 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   owner_volid = (vol_label == relocated_label) ? fileio_find_volume_id_with_label (thread_p, vol_label) : NULL_VOLID;
   if (owner_volid != NULL_VOLID && owner_volid != volid)
     {
-      /* restoredb -u keeps only the file name, which another volume of the restored database already has. the crash
-       * came before the redo of the volume creation (which stops on this conflict), so no file of this volume is
+      /* restoredb -u keeps only the file name, which another volume of the restored database already has. this media
+       * recovery did not redo the volume creation (that redo stops on this conflict), so no file of this volume is
        * there; never remove the other volume */
       disk_log ("disk_rv_undo_format", "keep %s of another volume while undoing volume %d", vol_label, volid);
     }
