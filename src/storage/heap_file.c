@@ -20945,13 +20945,6 @@ heap_chkoos_record (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, const OID * 
       OID_SET_NULL (&problem.home_oid);
     }
 
-  if (VFID_ISNULL (&chk_oos->oos_vfid))
-    {
-      problem.type = HEAP_CHKOOS_NO_OOS_FILE;
-      heap_chkoos_add_problem (chk_oos, &problem);
-      return DISK_VALID;
-    }
-
   offset_size = OR_GET_OFFSET_SIZE (recdes->data);
   max_var_count = (recdes->length - OR_HEADER_SIZE (recdes->data)) / offset_size;
   for (location = 0; location < max_var_count; location++)
@@ -20963,7 +20956,21 @@ heap_chkoos_record (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, const OID * 
 
       if (OR_IS_OOS (entry))
 	{
+	  int kind;
+
 	  has_stub = true;
+	  /* an Internal LOB stub names a chain in the class's FILE_INTERNAL_LOB file, which this check does not cover */
+	  if (heap_oos_parse_inline_stub (recdes, location, OR_OOS_KIND_ANY, &ref, &kind, &length) == NO_ERROR
+	      && OR_OOS_IS_LOB_KIND (kind))
+	    {
+	      continue;
+	    }
+	  if (VFID_ISNULL (&chk_oos->oos_vfid))
+	    {
+	      problem.type = HEAP_CHKOOS_NO_OOS_FILE;
+	      heap_chkoos_add_problem (chk_oos, &problem);
+	      return DISK_VALID;
+	    }
 	  if (heap_oos_decode_inline_ref (recdes, location, &ref, &length) != NO_ERROR)
 	    {
 	      problem.type = HEAP_CHKOOS_BAD_STUB;
