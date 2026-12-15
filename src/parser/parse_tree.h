@@ -490,6 +490,7 @@ struct trace_json_t;
            (n)->info.expr.op == PT_RAND || \
            (n)->info.expr.op == PT_SYS_GUID || \
            (n)->info.expr.op == PT_UUID || \
+           (n)->info.expr.op == PT_NEXT_VALUE || \
            (n)->info.expr.op == PT_CURRENT_VALUE_BY_OID ))
 
 #define PT_IS_EXPR_WITH_PRIOR_ARG(x) (PT_IS_EXPR_NODE (x) && \
@@ -3808,9 +3809,9 @@ typedef struct pt_dblink_info
   void *remote_col_list;	/* remote table's column list */
 
   /* Correlated equality push-down (single equality: count == 1).
-   * corr_key_col_names: stable copy for SQL; corr_key_outer_copy: owning copy for XASL (parser_copy_tree). */
+   * corr_key_col_names: stable copy for SQL.
+   * The outer side is read at XASL generation from the term flagged PT_EXPR_INFO_DBLINK_PUSHED. */
   int corr_key_count;
-  PT_NODE *corr_key_outer_copy[PT_DBLINK_MAX_CORR_KEYS];
   const char *corr_key_col_names[PT_DBLINK_MAX_CORR_KEYS];
 
   /* true once mq_dblink_append_corr_pred_sql has written "col = ?" into rewritten.
