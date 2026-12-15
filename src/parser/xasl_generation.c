@@ -5342,7 +5342,7 @@ pt_find_attribute_with_func_index_expr (PARSER_CONTEXT * parser, const PT_NODE *
 		    }
 
 		  attr_str = parser_print_function_index_expr (parser, attr);
-		  if (name_str != NULL && attr_str != NULL && intl_identifier_casecmp (name_str, attr_str) == 0)
+		  if (name_str != NULL && attr_str != NULL && pt_str_compare_print (name_str, attr_str) == 0)
 		    {
 		      return i;
 		    }
@@ -6401,7 +6401,7 @@ pt_to_pos_descr (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * pos_p, PT
 		}
 	      else if (node->node_type == PT_EXPR || node->node_type == PT_DOT_)
 		{
-		  if (pt_str_compare (node_str, parser_print_tree (parser, temp), CASE_INSENSITIVE) == 0)
+		  if (pt_str_compare_print (node_str, parser_print_tree (parser, temp)) == 0)
 		    {
 		      pos_p->pos_no = i;
 		    }
@@ -8072,6 +8072,54 @@ pt_decide_operand_coercion (ARITH_TYPE * arith)
 				     selection | REGU_CONV_NULL_ON_FUNCTION_ERRORS);
 	}
     }
+}
+
+/*
+ * pt_widen_limit_sum () - make the offset + count of a LIMIT rewrite add in BIGINT when both operands are SMALLINT or
+ *			   INTEGER, so that the sum does not overflow in the type of its operands
+ *   return:
+ *   regu(in/out): the sum, flagged REGU_VARIABLE_LIMIT_SUM
+ *
+ * Note: A sum beyond BIGINT gives the BIGINT maximum or minimum in fetch_limit_sum_ovf (). Other operand types keep
+ *	 their sum.
+ */
+static void
+pt_widen_limit_sum (REGU_VARIABLE * regu)
+{
+  ARITH_TYPE *arith = regu->value.arithptr;
+  REGU_VARIABLE *operand[2] = { arith->leftptr, arith->rightptr };
+  TP_DOMAIN *bigint_domain = tp_domain_resolve_default (DB_TYPE_BIGINT);
+  int i;
+
+  if (arith->domain == NULL
+      || (TP_DOMAIN_TYPE (arith->domain) != DB_TYPE_INTEGER && TP_DOMAIN_TYPE (arith->domain) != DB_TYPE_SHORT))
+    {
+      return;
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      if (!pt_regu_domain_is_fixed (operand[i]) || operand[i]->vfetch_to != NULL
+	  || (TP_DOMAIN_TYPE (operand[i]->domain) != DB_TYPE_INTEGER
+	      && TP_DOMAIN_TYPE (operand[i]->domain) != DB_TYPE_SHORT))
+	{
+	  return;
+	}
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      pt_set_operand_conversion (operand[i], bigint_domain, DOMAIN_CONVERT_IMPLICIT);
+      if (operand[i]->vfetch_to == NULL)
+	{
+	  /* out of memory, the error is set */
+	  return;
+	}
+    }
+
+  arith->domain = bigint_domain;
+  regu->domain = bigint_domain;
+  regu_dbval_type_init (arith->value, DB_TYPE_BIGINT);
 }
 
 /*
@@ -11139,7 +11187,7 @@ pt_add_func_index_result_attr (PARSER_CONTEXT * parser, PT_NODE * spec, SM_CLASS
   for (attr = table_info->attribute_list; attr != NULL; attr = attr->next)
     {
       if (attr->node_type == PT_NAME && PT_NAME_INFO_IS_FLAGED (attr, PT_NAME_INFO_FUNC_INDEX_RESULT)
-	  && !intl_identifier_casecmp (attr->info.name.original, expr_str))
+	  && pt_str_compare_print (attr->info.name.original, expr_str) == 0)
 	{
 	  return attr;
 	}
@@ -11408,7 +11456,7 @@ pt_get_func_index_result_attr (PARSER_CONTEXT * parser, PT_NODE * node)
 
   for (e = parser->symbols->func_idx_cover_list; e != NULL; e = e->next)
     {
-      if (e->spec_id == spec_id && !intl_identifier_casecmp (expr_str, e->expr_str))
+      if (e->spec_id == spec_id && pt_str_compare_print (expr_str, e->expr_str) == 0)
 	{
 	  return e->result_attr;
 	}
@@ -13737,6 +13785,10 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		{
 		  /* CBRD-27583: the operands were made for this node alone */
 		  pt_decide_operand_coercion (regu->value.arithptr);
+		  if (REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_LIMIT_SUM))
+		    {
+		      pt_widen_limit_sum (regu);
+		    }
 		}
 	      if (regu != NULL && regu->type == TYPE_INARITH && regu->value.arithptr->fails == NO_ERROR)
 		{
@@ -33055,7 +33107,7 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
 	    }
 	  else if (node->node_type == PT_EXPR)
 	    {
-	      if (pt_str_compare (node_str, parser_print_tree (parser, expr), CASE_INSENSITIVE) == 0)
+	      if (pt_str_compare_print (node_str, parser_print_tree (parser, expr)) == 0)
 		{
 		  pos_p->pos_no = i;
 		}
@@ -37902,7 +37954,7 @@ pt_find_group_key_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * group
 	}
 
       /* brute method, compare printed trees */
-      if (pt_str_compare (str_select, str_group, CASE_INSENSITIVE) == 0)
+      if (pt_str_compare_print (str_select, str_group) == 0)
 	{
 	  return i;
 	}
