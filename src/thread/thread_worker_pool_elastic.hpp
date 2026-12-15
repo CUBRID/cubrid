@@ -107,7 +107,7 @@ namespace cubthread
       static constexpr std::size_t MAX_BLOCKING_CONTINUATION_WORKER_RESERVE = 32;
       // the slot daemon normally wakes every 50 ms. poll at the same cadence, but gate actual pool-wide capacity
       // changes to 500 ms so daemon wakeup jitter cannot multiply the growth rate. only a thread for a free slot is
-      // added on every poll, at most MAX_CAPACITY_ADJUSTMENT_COUNT.
+      // added on every poll, at most MAX_CAPACITY_ADJUSTMENT_COUNT, or between polls (needs_worker_at_once_unlocked).
       static constexpr std::chrono::milliseconds PROGRESS_CHECK_INTERVAL { 50 };
       static constexpr std::chrono::milliseconds CAPACITY_ADJUSTMENT_INTERVAL { 500 };
       static constexpr std::chrono::milliseconds QUEUED_TASK_WAIT_TIMEOUT { 50 };
@@ -1745,13 +1745,18 @@ namespace cubthread
   }
 
   // every worker of the core lost its slot in a wait that outlasted the steal threshold, so the task need not age too.
-  // the worker added for it must lose its slot as well before the next one, which bounds the growth.
+  // unless it retires, the worker added for it must lose its slot before the next one, which bounds the growth.
   template <stats_t Stats>
   bool
   worker_pool_elastic<Stats>::core_elastic::needs_worker_at_once_unlocked (void)
   {
+    const std::size_t worker_count = m_reserved_worker_count - m_retiring_worker_count;
+    const std::size_t slotless_count = m_slots.slotless_wait_count ();
+
+    // more means that the end of a wait was not counted
+    assert (slotless_count <= worker_count);
     return m_blocking_continuation_queue.empty () && !this->m_task_queue.empty () && m_slots.available_slots () > 0
-	   && m_slots.slotless_wait_count () == m_reserved_worker_count - m_retiring_worker_count;
+	   && slotless_count == worker_count;
   }
 
   template <stats_t Stats>

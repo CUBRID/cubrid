@@ -167,7 +167,8 @@ namespace cubthread
       std::unique_ptr<concurrency_slot> lend_spare_slot ();
       std::unique_ptr<concurrency_slot> hand_to_waiter (std::unique_ptr<concurrency_slot> slot);
 
-      // entries in a wait that lost its slot to the slot daemon
+      // entries in a wait that lost its slot to the slot daemon. a wait for client data, which may be short, gives its
+      // slot back by itself and is not counted
       void begin_slotless_wait ();
       void end_slotless_wait ();
       std::size_t slotless_wait_count () const;
