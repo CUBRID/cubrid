@@ -404,8 +404,11 @@ cubrid_log_tracelog (const char *filename, const int line_no, const char *functi
     }
   else
     {
+      size_t len;
+
       gettimeofday (&tv, NULL);
-      snprintf (curr_time + strftime (curr_time, 128, "%m/%d/%y %H:%M:%S", er_tm_p), 255, ".%03ld", tv.tv_usec / 1000);
+      len = strftime (curr_time, sizeof (curr_time), "%m/%d/%y %H:%M:%S", er_tm_p);
+      snprintf (curr_time + len, sizeof (curr_time) - len, ".%03ld", tv.tv_usec / 1000);
     }
 
   if (!is_error)

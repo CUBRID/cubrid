@@ -8638,7 +8638,10 @@ prm_print (const SYSPRM_PARAM * prm, char *buf, size_t len, PRM_PRINT_MODE print
 	}
       else
 	{
-	  n = snprintf (buf, len, "%s%f", left_side, val);
+	  /* by id, the text is a key (the XASL cache's of a query string, sysprm_print_parameters_for_qry_string ()):
+	   * %f keeps 6 decimals, so two costs apart by less than 1e-6 shared one key and its plan; 9 significant digits
+	   * give a float back exactly (CBRD-28746) */
+	  n = snprintf (buf, len, (print_mode == PRM_PRINT_ID) ? "%s%.9g" : "%s%f", left_side, val);
 	}
     }
   else if (PRM_IS_STRING (prm))
@@ -8859,7 +8862,10 @@ sysprm_print_sysprm_value (PARAM_ID prm_id, SYSPRM_VALUE value, char *buf, size_
 	}
       else
 	{
-	  n = snprintf (buf, len, "%s%f", left_side, val);
+	  /* by id, the text is a key (the XASL cache's of a query string, sysprm_print_parameters_for_qry_string ()):
+	   * %f keeps 6 decimals, so two costs apart by less than 1e-6 shared one key and its plan; 9 significant digits
+	   * give a float back exactly (CBRD-28746) */
+	  n = snprintf (buf, len, (print_mode == PRM_PRINT_ID) ? "%s%.9g" : "%s%f", left_side, val);
 	}
     }
   else if (PRM_IS_STRING (prm))
@@ -9887,7 +9893,6 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	/* convert string to UINT64 */
 	int result;
 	UINT64 val;
-	char *end_p;
 
 	if (set_default)
 	  {
@@ -9904,7 +9909,8 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	  }
 	else
 	  {
-	    result = str_to_uint64 (&val, &end_p, value, 10);
+	    /* a minus sign ("-1" would be UINT64 max) and characters after the number (".5", "abc") are refused */
+	    result = parse_ubigint (&val, value, 10);
 	    if (result != 0)
 	      {
 		return PRM_ERR_BAD_VALUE;
