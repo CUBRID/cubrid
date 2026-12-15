@@ -88,6 +88,15 @@ struct xcache_bind_dir
   time_t reserved_at[BIND_VARIANT_MAX_COMPILES];	/* when the compile was handed out */
 };
 
+/* what xcache_remove_by_sha1 () removes: the entries of the sha1 and the bind-value plan variants of that entry */
+typedef struct xcache_sha1_removal XCACHE_SHA1_REMOVAL;
+struct xcache_sha1_removal
+{
+  const char *sha1;
+  char *base_text;		/* the hash text of the entry of the sha1; NULL if there is no such entry */
+  char variant_key_head[64];	/* what the key of its variants starts with */
+};
+
 /* xcache statistics. */
 typedef struct xcache_stats XCACHE_STATS;
 struct xcache_stats
@@ -2413,15 +2422,72 @@ xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *ar
 }
 
 /*
- * xcache_remove_by_sha1 () - Remove XASL cache entries by sha1.
+ * xcache_entry_is_sha1_or_its_bind_variant () - Is XASL cache entry the one of the sha1, or a bind-value plan variant
+ *						 of it.
+ *
+ * return	     : True if entry is to be removed, false otherwise.
+ * xcache_entry (in) : XASL cache entry.
+ * arg (in)	     : XCACHE_SHA1_REMOVAL.
+ *
+ * A variant is a cache entry of its own. Its hash text is that of its base entry with the variant key in it (see
+ * do_append_bind_variant_key), and the key carries the creation time of the base entry: the text is compared instead
+ * of looking the variants up in the directory of the base entry, so that a variant still being compiled into the
+ * directory, and one a recompiled base entry no longer lists, are removed as well.
+ */
+static bool
+xcache_entry_is_sha1_or_its_bind_variant (XASL_CACHE_ENTRY * xcache_entry, const void *arg)
+{
+  const XCACHE_SHA1_REMOVAL *removal = (const XCACHE_SHA1_REMOVAL *) arg;
+  const char *text, *key, *key_tail;
+  size_t head_len;
+
+  assert (xcache_entry != NULL);
+  assert (removal != NULL);
+
+  if (xcache_entry_is_related_to_sha1 (xcache_entry, removal->sha1))
+    {
+      return true;
+    }
+
+  text = xcache_entry->sql_info.sql_hash_text;
+  if (removal->base_text == NULL || text == NULL)
+    {
+      return false;
+    }
+
+  key = strstr (text, removal->variant_key_head);
+  if (key == NULL)
+    {
+      return false;
+    }
+  head_len = key - text;
+  if (strncmp (text, removal->base_text, head_len) != 0)
+    {
+      return false;
+    }
+  key_tail = strstr (key + strlen (removal->variant_key_head), BIND_VARIANT_KEY_TAIL);
+  if (key_tail == NULL)
+    {
+      return false;
+    }
+  /* what follows the key (the share key of the query, if any) follows the same text in the base entry */
+  return strcmp (key_tail + strlen (BIND_VARIANT_KEY_TAIL), removal->base_text + head_len) == 0;
+}
+
+/*
+ * xcache_remove_by_sha1 () - Remove XASL cache entries by sha1. The bind-value plan variants of the entry are removed
+ *			      with it.
  *
  * return	 : Void.
  * thread_p (in) : Thread entry.
- * oid (in)	 : Object ID.
+ * sha1 (in)	 : sha1 string.
  */
 void
 xcache_remove_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1)
 {
+  XCACHE_SHA1_REMOVAL removal;
+  XASL_CACHE_ENTRY *xcache_entry = NULL;
+
   if (!xcache_Enabled)
     {
       return;
@@ -2430,7 +2496,34 @@ xcache_remove_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1)
   xcache_check_logging ();
 
   xcache_log ("remove entries: \n" "\t sha1 = %s \n" XCACHE_LOG_TRAN_TEXT, sha1, XCACHE_LOG_TRAN_ARGS (thread_p));
-  xcache_invalidate_entries (thread_p, xcache_entry_is_related_to_sha1, (void *) sha1);
+
+  removal.sha1 = sha1;
+  removal.base_text = NULL;
+  removal.variant_key_head[0] = '\0';
+
+  /* The variants do not have the sha1 of their base entry. Take what tells them from the other entries. */
+  {
+    xcache_hashmap_iterator iter = { thread_p, xcache_Hashmap };
+
+    while ((xcache_entry = iter.iterate ()) != NULL)
+      {
+	if (removal.base_text == NULL && xcache_entry->sql_info.sql_hash_text != NULL
+	    && xcache_entry_is_related_to_sha1 (xcache_entry, sha1))
+	  {
+	    /* without the text only the entries of the sha1 are removed */
+	    removal.base_text = strdup (xcache_entry->sql_info.sql_hash_text);
+	    snprintf (removal.variant_key_head, sizeof (removal.variant_key_head), BIND_VARIANT_KEY_HEAD_FORMAT,
+		      CACHE_TIME_AS_ARGS (&xcache_entry->xasl_id.time_stored));
+	  }
+      }
+  }
+
+  xcache_invalidate_entries (thread_p, xcache_entry_is_sha1_or_its_bind_variant, &removal);
+
+  if (removal.base_text != NULL)
+    {
+      free_and_init (removal.base_text);
+    }
 }
 
 /*

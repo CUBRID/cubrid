@@ -439,7 +439,8 @@ db_bind_variant_key (PARSER_CONTEXT * parser, BIND_WATCH_STATE * ws, int variant
     }
   if (ws->variant_key[variant] == NULL)
     {
-      snprintf (buf, sizeof (buf), " /* bind variant %d.%06d #%d */", ws->base_time.sec, ws->base_time.usec, variant);
+      snprintf (buf, sizeof (buf), BIND_VARIANT_KEY_HEAD_FORMAT "%d" BIND_VARIANT_KEY_TAIL,
+		CACHE_TIME_AS_ARGS (&ws->base_time), variant);
       ws->variant_key[variant] = pt_append_string (parser, NULL, buf);
     }
   return ws->variant_key[variant];

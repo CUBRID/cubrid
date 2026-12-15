@@ -52,11 +52,14 @@
  * Everything is dropped with the base entry (DDL, eviction, cache drop, restart), and the next
  * execution starts over. A recompiled base entry (the recompile threshold, a replan) is not
  * dropped: the new entry keeps the old one's creation time and takes the directory over, so the
- * variant numbers clients hold keep naming the same plans. Variant entries carry the base
- * entry's creation time in their key, so a new generation never reuses an old generation's
- * plans. Updating statistics does not start a new generation: a client keeps pricing with the
- * histogram it fetched when it prepared the statement, so for a while clients prepared before and after the update can fingerprint the
- * same values differently -- the cost is extra compiles while learning (bounded as above) and,
+ * variant numbers clients hold keep naming the same plans. Dropping the base entry by its sha1
+ * (cubrid plandump -s) drops the variant entries with it; dropping a variant by its own sha1
+ * drops that entry only, and the next client that needs the variant compiles it again.
+ * Variant entries carry the base entry's creation time in their key, so a new generation never
+ * reuses an old generation's plans. Updating statistics does not start a new generation: a
+ * client keeps pricing with the histogram it fetched when it prepared the statement, so for a
+ * while clients prepared before and after the update can fingerprint the same values
+ * differently -- the cost is extra compiles while learning (bounded as above) and,
  * once learning is done, possibly another of the query's plans for the same values.
  */
 
@@ -112,6 +115,12 @@ typedef enum
   BIND_VARIANT_OP_REGISTER = 2,	/* the reserved variant was compiled to this plan */
   BIND_VARIANT_OP_ABANDON = 3	/* the reserved variant failed to compile: give it back */
 } BIND_VARIANT_OP;
+
+/* the key of a variant, written after the hash text of the query: the creation time of the base entry (its
+ * generation) and the variant number. The client builds it; the server looks for it to find the variants of a base
+ * entry (xcache_remove_by_sha1). */
+#define BIND_VARIANT_KEY_HEAD_FORMAT " /* bind variant %d.%06d #"
+#define BIND_VARIANT_KEY_TAIL " */"
 
 /* seconds after which a reserved variant whose client never registered nor abandoned it is
  * given up (the client died or lost its connection mid-compile) */
