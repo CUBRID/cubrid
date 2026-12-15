@@ -320,10 +320,10 @@ namespace
 		  {
 		    cas_server_crash_sql_begin (text, size, NULL, 0, false);
 		  }
-		}), why))
-	      {
-		return false;
-	      }
+	      }), why))
+	    {
+	      return false;
+	    }
 	    if (refused)
 	      {
 		m_refused.insert (s);
@@ -366,7 +366,7 @@ namespace
 	      {
 		s = at (from, "rec", k) != at (st.state, "rec", k) ? (k - 1) / m_nb + 1 : s;
 	      }
-	    for (t = 1; t <= m_nt && !(at (from, "pc", t) == "cli" && at (from, "st", t) == std::to_string (s)); t++)
+	    for (t = 1; t <= m_nt && ! (at (from, "pc", t) == "cli" && at (from, "st", t) == std::to_string (s)); t++)
 	      {
 	      }
 	    if (t > m_nt)
@@ -376,8 +376,11 @@ namespace
 	      }
 	    const std::string name = "t" + std::to_string (t);
 	    const siginfo_t *info = &m_user;
-	    return at_site (name, "block.write", m_actor[name]->post ([info] { er_crash_block_record (SIGABRT, info); }), why)
-		   && at_site (name, model_path::scheduler::IDLE, sched ().advance (name), why);
+	    if (!at_site (name, "block.write", m_actor[name]->post ([info] { er_crash_block_record (SIGABRT, info); }), why))
+	      {
+		return false;
+	      }
+	    return at_site (name, model_path::scheduler::IDLE, sched ().advance (name), why);
 	  }
 	if (a == "Boot")
 	  {
@@ -465,7 +468,7 @@ namespace
 		    auto it = m_hash.find (std::strtoull (line.c_str () + build.size (), NULL, 16));
 		    if (it != m_hash.end ())
 		      {
-			rec[(it->second - 1) * m_nb + (b - 1)]++;
+			rec[ (it->second - 1) * m_nb + (b - 1)]++;
 		      }
 		  }
 	      }

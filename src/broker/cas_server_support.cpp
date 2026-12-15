@@ -797,7 +797,10 @@ cas_crash_block_find (const char *sql, int sql_size, bool framed)
   const std::size_t size = framed ? (std::size_t) sql_size : strnlen (sql, (std::size_t) sql_size);
   const std::uint64_t hash = cas_crash_block_hash (CAS_CRASH_BLOCK_HASH_SEED, sql, size);
   auto it = std::lower_bound (cas_Block_table.begin (), cas_Block_table.end (), hash,
-			      [] (const cas_block_entry & e, std::uint64_t h) { return e.hash < h; });
+			      [] (const cas_block_entry & e, std::uint64_t h)
+  {
+    return e.hash < h;
+  });
   return it != cas_Block_table.end () && it->hash == hash ? &*it : nullptr;
 }
 
