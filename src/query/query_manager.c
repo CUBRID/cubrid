@@ -1762,7 +1762,8 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
 	  /* update the cache entry for the result associated with the used parameter values (DB_VALUE array) if there
 	   * is, or make new one. The hash table number of the XASL cache entry is read again in the list cache
 	   * critical section, not here: a recompile can hand the result cache of this entry over to the replacing
-	   * entry since the check above (qfile_reassign_list_cache_owner ()), and then the result is not cached.
+	   * entry since the check above (qfile_reassign_list_cache_owner ()), and then the result is not cached, unless
+	   * a later lookup on this entry gave it a table of its own (qfile_lookup_list_cache_entry ()), which takes it.
 	   */
 	  list_cache_entry_p = qfile_update_list_cache_entry (thread_p, &params, list_id_p, xasl_cache_entry_p);
 

@@ -7231,7 +7231,7 @@ qfile_reassign_list_cache_entry_owner (THREAD_ENTRY * thread_p, void *data, void
  *       CSECT_QPROC_LIST_CACHE, where those readers read the number too: a reader sees either the
  *       old entry owning the table or the move finished, never the old entry with -1 between its
  *       check and its use of the number. On failure nothing moves, and the old entry clears its
- *       results when it is freed, as an entry that was not recompiled does.
+ *       results at its last unfix (xcache_unfix ()), as an entry that was not recompiled does.
  */
 int
 qfile_reassign_list_cache_owner (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * old_owner, XASL_CACHE_ENTRY * new_owner)

@@ -1915,15 +1915,15 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	      /* Hand the result cache over to the new entry. Cached results are keyed by parameter
 	       * values and stay valid across a replan: the same statement text with the same
 	       * parameters yields the same rows whichever plan runs. Move instead of copy -
-	       * xcache_entry_free clears the list cache of every entry that still owns a hash
-	       * table, so the old entry has to let go of it.
+	       * the last xcache_unfix () of an entry clears the list cache of an entry that still
+	       * owns a hash table, so the old entry has to let go of it.
 	       *
 	       * The cached results' back-pointers (xcache_entry, query_string) still reference
 	       * the entry being recompiled; they are set only at creation and the old entry is
 	       * about to be freed, so they are re-pointed at the new entry too. Executions that
 	       * fixed the old entry read its list_ht_no meanwhile, so the move and the
 	       * re-pointing happen in the list cache critical section where they read it.
-	       * If that fails nothing moves, and the old entry clears its results when freed.
+	       * If that fails nothing moves, and the old entry clears its results at its last unfix.
 	       */
 	      (void) qfile_reassign_list_cache_owner (thread_p, to_be_recompiled, *xcache_entry);
 	      /* Hand the plan variants over too (bind_variant.h). The new entry inherits the old one's
