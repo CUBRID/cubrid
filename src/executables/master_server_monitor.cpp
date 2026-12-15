@@ -28,6 +28,7 @@
 #include "system_parameter.h"
 #include "error_context.hpp"
 #include "error_manager.h"
+#include "fault_injection.h"
 #include "master_util.h"
 #include "master_server_monitor.hpp"
 
@@ -112,6 +113,19 @@ server_monitor::server_monitor_thread_worker ()
 	  {
 	    assert (!m_job_queue.empty ());
 	    consume_job (job);
+
+	    /* the main thread stops this thread while it holds css_Master_socket_anchor_lock (cubrid service stop),
+	     * so the job runs only after that, and must not wait for the lock */
+	    if (job.get_job_type () == job_type::UNREGISTER_SERVER
+		&& FI_INSERTED (FI_TEST_MASTER_MONITOR_UNREGISTER_JOB_HOLD))
+	      {
+		_er_log_debug (ARG_FILE_LINE, "fault injection: the server monitor holds the job of %s until it stops\n",
+			       job.get_server_name ().c_str ());
+		m_monitor_cv_consumer.wait (lock, [this]
+		{
+		  return m_thread_shutdown;
+		});
+	      }
 	  }
       }
       process_job (job);

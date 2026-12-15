@@ -123,6 +123,11 @@ typedef enum
 							 * notification consumer defers its block, and a reclaim
 							 * postpone stops the server */
 
+  /* MASTER */
+  FI_TEST_MASTER_MONITOR_UNREGISTER_JOB_HOLD = 1100000,	/* (FI_INSERTED only) the server monitor thread of cub_master
+							 * holds an UNREGISTER_SERVER job until the main thread stops
+							 * the monitor thread */
+
   /* etc .... */
 
 } FI_TEST_CODE;
