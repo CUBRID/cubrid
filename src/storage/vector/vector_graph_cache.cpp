@@ -161,6 +161,18 @@ namespace cubvector
       }
   }
 
+  void VectorGraphCache::evict_meta (uint64_t index_id) noexcept
+  {
+    try
+      {
+	std::unique_lock<std::shared_mutex> lk (meta_mtx_);
+	meta_map_.erase (index_id);
+      }
+    catch (...)
+      {
+      }
+  }
+
   cached_node_ptr VectorGraphCache::get_node (uint64_t index_id, int16_t level, node_id_t node_id) noexcept
   {
     if (max_bytes_.load (std::memory_order_relaxed) == 0)

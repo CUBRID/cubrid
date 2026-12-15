@@ -105,6 +105,8 @@ namespace cubvector
     std::atomic<bool> snapshot_warming { false };
     std::atomic<uint64_t> snapshot_skip_epoch { 0 };
     std::atomic<size_t> snapshot_skip_max_bytes { 0 };
+    std::atomic<uint64_t> ha_incremental_evictions { 0 };
+    std::atomic<uint64_t> ha_full_invalidations { 0 };
     std::mutex snapshot_install_mu;
     std::atomic<bool> capture_active { false };
     std::mutex capture_mu;
@@ -231,8 +233,14 @@ namespace cubvector
 		       RECDES *old_recdes, RECDES *new_recdes, const ATTR_ID *att_id, int n_att_id) noexcept;
     int on_row_delete (cubthread::entry *thread_p, const OID &class_oid, const OID &inst_oid) noexcept;
 
-    /* Invalidate cache if an auxiliary table is modified externally (e.g., HA applylogdb). */
-    bool check_and_invalidate_aux_table (const OID &class_oid) noexcept;
+    /* Invalidate cache if an auxiliary table is modified externally (e.g., HA applylogdb).
+     * Uses per-node incremental eviction on _graph and epoch-checked meta eviction on _meta
+     * so standby read-replicas keep their FlatGraphSnapshot alive across normal DML replay. */
+    bool check_and_invalidate_aux_table (cubthread::entry *thread_p, const OID &class_oid,
+					 const OID &inst_oid, RECDES *recdes, bool is_delete) noexcept;
+
+    /* Invalidate in-memory SPARSE_INV index on HA standby when applylogdb replays parent table rows. */
+    void invalidate_sparse_for_ha_applier (const OID &class_oid) noexcept;
 
     static uint64_t pack_oid (const OID &oid) noexcept
     {
@@ -249,11 +257,17 @@ namespace cubvector
 
     void register_handle_locked (std::shared_ptr<VectorIndexHandle> handle);
 
+    struct AuxTableRef
+    {
+      uint64_t index_id = 0;
+      bool is_meta = false;
+    };
+
     mutable std::shared_mutex reg_mu_;
     std::unordered_map<uint64_t, std::vector<std::shared_ptr<VectorIndexHandle>>> by_class_;
     std::unordered_map<uint64_t, std::shared_ptr<VectorIndexHandle>> by_id_;
     std::unordered_map<std::string, std::shared_ptr<VectorIndexHandle>> by_name_;
-    std::unordered_map<uint64_t, uint64_t> aux_oid_to_index_id_;
+    std::unordered_map<uint64_t, AuxTableRef> aux_oid_to_ref_;
 
     std::atomic<bool> catalog_loaded_{false};
     std::mutex catalog_load_mu_;

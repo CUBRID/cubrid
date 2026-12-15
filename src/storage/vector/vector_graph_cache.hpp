@@ -124,13 +124,13 @@ namespace cubvector
 
     inline bool is_l0_dirty (node_id_t id) const noexcept
     {
-      if (!has_dirty_l0.load (std::memory_order_acquire))
-	{
-	  return false;
-	}
       if (id < 1 || id > static_cast<node_id_t> (num_nodes))
 	{
 	  return true;
+	}
+      if (!has_dirty_l0.load (std::memory_order_acquire))
+	{
+	  return false;
 	}
       const size_t idx = static_cast<size_t> (id);
       const size_t w = idx >> 6;
@@ -158,11 +158,11 @@ namespace cubvector
 	  if (w < dirty_l0_words)
 	    {
 	      dirty_l0_bits[w].fetch_or (1ULL << (idx & 63u), std::memory_order_release);
-	      if (!has_dirty_l0.load (std::memory_order_relaxed))
-		{
-		  has_dirty_l0.store (true, std::memory_order_release);
-		}
 	    }
+	}
+      if (id >= 1 && !has_dirty_l0.load (std::memory_order_relaxed))
+	{
+	  has_dirty_l0.store (true, std::memory_order_release);
 	}
     }
 
@@ -194,6 +194,7 @@ namespace cubvector
     /* Pure memory lookups (Leaf Lock only; NEVER performs disk I/O). */
     bool get_meta (uint64_t index_id, vector_index_meta &out_meta) const noexcept;
     void put_meta (const vector_index_meta &meta) noexcept;
+    void evict_meta (uint64_t index_id) noexcept;
 
     cached_node_ptr get_node (uint64_t index_id, int16_t level, node_id_t node_id) noexcept;
     void put_node (uint64_t index_id, const hnsw_node_record &node, bool mark_snapshot_dirty = false) noexcept;

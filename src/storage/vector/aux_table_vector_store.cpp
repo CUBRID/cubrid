@@ -476,6 +476,113 @@ namespace cubvector
     return true;
   }
 
+  bool
+  AuxTableVectorStore::deserialize_meta_epoch (const uint8_t *data, size_t len, uint64_t &out_epoch) noexcept
+  {
+    /* Fixed meta_blob header layout before optional PQ8 codebook:
+     * magic(4) + index_id(8) + entry_node_id(8) + max_level(2) + next_node_id(8) +
+     * dim(2) + metric(1) + m(2) + ef_construction(2) + quantization(1) + storage_version(1) + version_epoch(8) = 47B. */
+    constexpr size_t EPOCH_OFFSET = 4 + 8 + 8 + 2 + 8 + 2 + 1 + 2 + 2 + 1 + 1;
+    if (data == nullptr || len < EPOCH_OFFSET + sizeof (uint64_t))
+      {
+	return false;
+      }
+    size_t off = 0;
+    uint32_t magic = 0;
+    if (!read_le (data, len, off, magic) || magic != META_BLOB_MAGIC)
+      {
+	return false;
+      }
+    off = EPOCH_OFFSET;
+    return read_le (data, len, off, out_epoch);
+  }
+
+  bool
+  AuxTableVectorStore::extract_graph_node_key_from_recdes (cubthread::entry *thread_p, const OID &graph_cls_oid,
+							   ATTR_ID graph_key_attr, const OID &inst_oid, RECDES *recdes,
+							   int16_t &out_level, node_id_t &out_node_id) noexcept
+  {
+    if (thread_p == nullptr || recdes == nullptr || recdes->data == nullptr || recdes->length <= 0
+	|| graph_key_attr < 0 || OID_ISNULL (&graph_cls_oid))
+      {
+	return false;
+      }
+    try
+      {
+	OID cls_mut = graph_cls_oid;
+	HEAP_CACHE_ATTRINFO attr_info;
+	ATTR_ID attrs[1] = { graph_key_attr };
+	if (heap_attrinfo_start (thread_p, &cls_mut, 1, attrs, &attr_info) != NO_ERROR)
+	  {
+	    return false;
+	  }
+	bool ok = false;
+	if (heap_attrinfo_read_dbvalues (thread_p, &inst_oid, recdes, &attr_info) == NO_ERROR)
+	  {
+	    DB_VALUE *v = heap_attrinfo_access (graph_key_attr, &attr_info);
+	    if (v != nullptr && !DB_IS_NULL (v) && DB_VALUE_TYPE (v) == DB_TYPE_BIGINT)
+	      {
+		const int64_t raw_key = static_cast<int64_t> (db_get_bigint (v));
+		unpack_node_key (raw_key, out_level, out_node_id);
+		ok = (out_level >= 0 && out_node_id >= 1);
+	      }
+	  }
+	heap_attrinfo_end (thread_p, &attr_info);
+	return ok;
+      }
+    catch (...)
+      {
+	return false;
+      }
+  }
+
+  bool
+  AuxTableVectorStore::extract_meta_epoch_from_recdes (cubthread::entry *thread_p, const OID &meta_cls_oid,
+						       ATTR_ID meta_blob_attr, const OID &inst_oid, RECDES *recdes,
+						       uint64_t &out_version_epoch) noexcept
+  {
+    if (thread_p == nullptr || recdes == nullptr || recdes->data == nullptr || recdes->length <= 0
+	|| meta_blob_attr < 0 || OID_ISNULL (&meta_cls_oid))
+      {
+	return false;
+      }
+    try
+      {
+	OID cls_mut = meta_cls_oid;
+	HEAP_CACHE_ATTRINFO attr_info;
+	ATTR_ID attrs[1] = { meta_blob_attr };
+	if (heap_attrinfo_start (thread_p, &cls_mut, 1, attrs, &attr_info) != NO_ERROR)
+	  {
+	    return false;
+	  }
+	bool ok = false;
+	if (heap_attrinfo_read_dbvalues (thread_p, &inst_oid, recdes, &attr_info) == NO_ERROR)
+	  {
+	    DB_VALUE *v = heap_attrinfo_access (meta_blob_attr, &attr_info);
+	    if (v != nullptr && !DB_IS_NULL (v))
+	      {
+		DB_TYPE t = DB_VALUE_TYPE (v);
+		if (t == DB_TYPE_VARBIT || t == DB_TYPE_BIT)
+		  {
+		    int bit_len = 0;
+		    const char *bits = db_get_bit (v, &bit_len);
+		    if (bits != nullptr && bit_len >= 47 * 8 && (bit_len % 8) == 0)
+		      {
+			ok = deserialize_meta_epoch (reinterpret_cast<const uint8_t *> (bits),
+						     static_cast<size_t> (bit_len / 8), out_version_epoch);
+		      }
+		  }
+	      }
+	  }
+	heap_attrinfo_end (thread_p, &attr_info);
+	return ok;
+      }
+    catch (...)
+      {
+	return false;
+      }
+  }
+
   void
   AuxTableVectorStore::serialize_node (const hnsw_node_record &node, int16_t max_level_hint,
 				       std::vector<uint8_t> &out)

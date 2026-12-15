@@ -465,11 +465,11 @@ namespace cubvector
 	  {
 	    if (!OID_ISNULL (&h->meta_cls_oid))
 	      {
-		aux_oid_to_index_id_.erase (pack_oid (h->meta_cls_oid));
+		aux_oid_to_ref_.erase (pack_oid (h->meta_cls_oid));
 	      }
 	    if (!OID_ISNULL (&h->graph_cls_oid))
 	      {
-		aux_oid_to_index_id_.erase (pack_oid (h->graph_cls_oid));
+		aux_oid_to_ref_.erase (pack_oid (h->graph_cls_oid));
 	      }
 	  }
       }
@@ -486,11 +486,11 @@ namespace cubvector
 
     if (!OID_ISNULL (&handle->meta_cls_oid))
       {
-	aux_oid_to_index_id_[pack_oid (handle->meta_cls_oid)] = handle->index_id;
+	aux_oid_to_ref_[pack_oid (handle->meta_cls_oid)] = AuxTableRef { handle->index_id, true };
       }
     if (!OID_ISNULL (&handle->graph_cls_oid))
       {
-	aux_oid_to_index_id_[pack_oid (handle->graph_cls_oid)] = handle->index_id;
+	aux_oid_to_ref_[pack_oid (handle->graph_cls_oid)] = AuxTableRef { handle->index_id, false };
       }
     has_any_index_.store (true, std::memory_order_release);
   }
@@ -1524,16 +1524,16 @@ namespace cubvector
 
 	  if (!OID_ISNULL (&handle->meta_cls_oid))
 	    {
-	      aux_oid_to_index_id_.erase (pack_oid (handle->meta_cls_oid));
+	      aux_oid_to_ref_.erase (pack_oid (handle->meta_cls_oid));
 	    }
 	  if (!OID_ISNULL (&handle->graph_cls_oid))
 	    {
-	      aux_oid_to_index_id_.erase (pack_oid (handle->graph_cls_oid));
+	      aux_oid_to_ref_.erase (pack_oid (handle->graph_cls_oid));
 	    }
 	  COPY_OID (&handle->meta_cls_oid, &shadow_aux.meta_cls_oid);
 	  COPY_OID (&handle->graph_cls_oid, &shadow_aux.graph_cls_oid);
-	  aux_oid_to_index_id_[pack_oid (handle->meta_cls_oid)] = index_id;
-	  aux_oid_to_index_id_[pack_oid (handle->graph_cls_oid)] = index_id;
+	  aux_oid_to_ref_[pack_oid (handle->meta_cls_oid)] = AuxTableRef { index_id, true };
+	  aux_oid_to_ref_[pack_oid (handle->graph_cls_oid)] = AuxTableRef { index_id, false };
 	  handle->meta_table = shadow_meta_table;
 	  handle->graph_table = shadow_graph_table;
 	  handle->version_epoch.store (meta.version_epoch, std::memory_order_release);
@@ -1649,11 +1649,11 @@ namespace cubvector
 	      }
 	    if (!OID_ISNULL (&target->meta_cls_oid))
 	      {
-		aux_oid_to_index_id_.erase (pack_oid (target->meta_cls_oid));
+		aux_oid_to_ref_.erase (pack_oid (target->meta_cls_oid));
 	      }
 	    if (!OID_ISNULL (&target->graph_cls_oid))
 	      {
-		aux_oid_to_index_id_.erase (pack_oid (target->graph_cls_oid));
+		aux_oid_to_ref_.erase (pack_oid (target->graph_cls_oid));
 	      }
 	    has_any_index_.store (!by_id_.empty (), std::memory_order_release);
 	  }
@@ -2068,6 +2068,7 @@ namespace cubvector
 	    && cache->get_snapshot (handle->index_id) == nullptr)
 	  {
 	    cache->put_meta (meta);
+	    handle->version_epoch.store (meta.version_epoch, std::memory_order_release);
 	    if (!cache->put_snapshot (handle->index_id, std::move (snap)))
 	      {
 		handle->snapshot_skip_max_bytes.store (max_bytes, std::memory_order_release);
@@ -2355,7 +2356,8 @@ namespace cubvector
 		     "\"simd_isa\":\"%s\",\"f16c_enabled\":%s,"
 		     "\"cache_used_bytes\":%zu,\"cache_max_bytes\":%zu,"
 		     "\"cache_hits\":%llu,\"cache_misses\":%llu,"
-		     "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f}",
+		     "\"cache_evictions\":%llu,\"cache_hit_ratio\":%.4f,"
+		     "\"ha_incremental_evictions\":%llu,\"ha_full_invalidations\":%llu}",
 		     static_cast<unsigned long long> (handle->index_id),
 		     esc_idx_name.c_str (),
 		     static_cast<unsigned> (handle->dim),
@@ -2392,7 +2394,9 @@ namespace cubvector
 		     static_cast<unsigned long long> (cs.hits),
 		     static_cast<unsigned long long> (cs.misses),
 		     static_cast<unsigned long long> (cs.evictions),
-		     hit_ratio);
+		     hit_ratio,
+		     static_cast<unsigned long long> (handle->ha_incremental_evictions.load (std::memory_order_relaxed)),
+		     static_cast<unsigned long long> (handle->ha_full_invalidations.load (std::memory_order_relaxed)));
 	return NO_ERROR;
       }
     catch (...)
@@ -2609,21 +2613,21 @@ namespace cubvector
 		    h = hit->second;
 		    if (!OID_ISNULL (&h->meta_cls_oid))
 		      {
-			aux_oid_to_index_id_.erase (pack_oid (h->meta_cls_oid));
+			aux_oid_to_ref_.erase (pack_oid (h->meta_cls_oid));
 		      }
 		    if (!OID_ISNULL (&h->graph_cls_oid))
 		      {
-			aux_oid_to_index_id_.erase (pack_oid (h->graph_cls_oid));
+			aux_oid_to_ref_.erase (pack_oid (h->graph_cls_oid));
 		      }
 		    COPY_OID (&h->meta_cls_oid, &ps.old_meta_cls_oid);
 		    COPY_OID (&h->graph_cls_oid, &ps.old_graph_cls_oid);
 		    if (!OID_ISNULL (&h->meta_cls_oid))
 		      {
-			aux_oid_to_index_id_[pack_oid (h->meta_cls_oid)] = ps.index_id;
+			aux_oid_to_ref_[pack_oid (h->meta_cls_oid)] = AuxTableRef { ps.index_id, true };
 		      }
 		    if (!OID_ISNULL (&h->graph_cls_oid))
 		      {
-			aux_oid_to_index_id_[pack_oid (h->graph_cls_oid)] = ps.index_id;
+			aux_oid_to_ref_[pack_oid (h->graph_cls_oid)] = AuxTableRef { ps.index_id, false };
 		      }
 		    h->meta_table = ps.old_meta_table;
 		    h->graph_table = ps.old_graph_table;
@@ -2745,7 +2749,8 @@ namespace cubvector
   }
 
   bool
-  VectorIndexManager::check_and_invalidate_aux_table (const OID &class_oid) noexcept
+  VectorIndexManager::check_and_invalidate_aux_table (cubthread::entry *thread_p, const OID &class_oid,
+						      const OID &inst_oid, RECDES *recdes, bool is_delete) noexcept
   {
     if (!has_any_index ())
       {
@@ -2753,35 +2758,142 @@ namespace cubvector
       }
     try
       {
-	uint64_t idx_id = 0;
+	AuxTableRef ref;
+	std::shared_ptr<VectorIndexHandle> handle;
 	std::shared_ptr<IVectorIndexStore> store_pin;
 	{
 	  std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
-	  auto it = aux_oid_to_index_id_.find (pack_oid (class_oid));
-	  if (it == aux_oid_to_index_id_.end ())
+	  auto it = aux_oid_to_ref_.find (pack_oid (class_oid));
+	  if (it == aux_oid_to_ref_.end ())
 	    {
 	      return false;
 	    }
-	  idx_id = it->second;
-	  auto hit = by_id_.find (idx_id);
+	  ref = it->second;
+	  auto hit = by_id_.find (ref.index_id);
 	  if (hit != by_id_.end () && hit->second != nullptr)
 	    {
-	      store_pin = hit->second->get_store ();
+	      handle = hit->second;
+	      store_pin = handle->get_store ();
 	    }
 	}
+
+	VectorGraphCache *cache = vector_graph_cache_get ();
+
+	/* Linearize with any concurrent Standby cold-warmup (try_warm_flat_snapshot) under Level 4 lock
+	 * BEFORE mutating cache/snapshot dirty bits (Level 5), guaranteeing zero stale snapshot installs. */
+	if (handle != nullptr)
+	  {
+	    std::lock_guard<std::mutex> slk (handle->snapshot_install_mu);
+	    handle->dml_commit_seq.fetch_add (1, std::memory_order_acq_rel);
+	  }
+
+	int meta_blob_attr = -1;
+	int graph_key_attr = -1;
+	const bool has_attrs = (store_pin != nullptr && store_pin->get_aux_attr_ids (meta_blob_attr, graph_key_attr));
+
+	/* Incremental path A: _graph INSERT/UPDATE -> evict single node & mark single dirty bit,
+	 * keeping FlatGraphSnapshot, 64-shard LRU, and DirectPage slot_dir intact. */
+	if (!is_delete && !ref.is_meta && recdes != nullptr && has_attrs)
+	  {
+	    int16_t level = -1;
+	    node_id_t node_id = INVALID_NODE_ID;
+	    if (AuxTableVectorStore::extract_graph_node_key_from_recdes (
+		    thread_p, class_oid, static_cast<ATTR_ID> (graph_key_attr), inst_oid, recdes, level, node_id))
+	      {
+		store_pin->invalidate_node_slot_cache (level, node_id);
+		if (cache != nullptr)
+		  {
+		    cache->evict_node (ref.index_id, level, node_id);
+		  }
+		if (handle != nullptr)
+		  {
+		    handle->ha_incremental_evictions.fetch_add (1, std::memory_order_relaxed);
+		  }
+		return true;
+	      }
+	  }
+
+	/* Incremental path B: _meta INSERT/UPDATE with unchanged version_epoch (normal DML) ->
+	 * evict only cached meta_map entry so FlatGraphSnapshot & node cache remain alive. */
+	if (!is_delete && ref.is_meta && recdes != nullptr && has_attrs && handle != nullptr)
+	  {
+	    uint64_t new_epoch = 0;
+	    if (AuxTableVectorStore::extract_meta_epoch_from_recdes (
+		    thread_p, class_oid, static_cast<ATTR_ID> (meta_blob_attr), inst_oid, recdes, new_epoch))
+	      {
+		uint64_t expected_epoch = handle->version_epoch.load (std::memory_order_acquire);
+		if (cache != nullptr)
+		  {
+		    auto snap = cache->get_snapshot (ref.index_id);
+		    if (snap != nullptr)
+		      {
+			expected_epoch = snap->version_epoch;
+		      }
+		  }
+		if (new_epoch == expected_epoch)
+		  {
+		    if (cache != nullptr)
+		      {
+			cache->evict_meta (ref.index_id);
+		      }
+		    handle->ha_incremental_evictions.fetch_add (1, std::memory_order_relaxed);
+		    return true;
+		  }
+	      }
+	  }
+
+	/* Conservative fallback: DELETE, version_epoch change (REBUILD/COMPACT/empty-init), or parse failure. */
 	if (store_pin != nullptr)
 	  {
 	    store_pin->invalidate_local_cache ();
 	  }
-	if (idx_id != 0 && vector_graph_cache_get () != nullptr)
+	if (ref.index_id != 0 && cache != nullptr)
 	  {
-	    vector_graph_cache_get ()->invalidate_index (idx_id);
+	    cache->invalidate_index (ref.index_id);
+	  }
+	if (handle != nullptr)
+	  {
+	    handle->snapshot_skip_epoch.store (0, std::memory_order_release);
+	    handle->ha_full_invalidations.fetch_add (1, std::memory_order_relaxed);
 	  }
 	return true;
       }
     catch (...)
       {
 	return false;
+      }
+  }
+
+  void
+  VectorIndexManager::invalidate_sparse_for_ha_applier (const OID &class_oid) noexcept
+  {
+    if (!has_any_index ())
+      {
+	return;
+      }
+    try
+      {
+	std::vector<std::shared_ptr<VectorIndexHandle>> handles;
+	{
+	  std::shared_lock<std::shared_mutex> reg_lock (reg_mu_);
+	  auto it = by_class_.find (pack_oid (class_oid));
+	  if (it == by_class_.end ())
+	    {
+	      return;
+	    }
+	  handles = it->second;
+	}
+	for (const auto &h : handles)
+	  {
+	    if (h != nullptr && h->is_sparse && h->sparse_index != nullptr)
+	      {
+		std::lock_guard<std::mutex> slk (h->sparse_warm_mu);
+		h->sparse_warmed.store (false, std::memory_order_release);
+	      }
+	  }
+      }
+    catch (...)
+      {
       }
   }
 
@@ -2851,14 +2963,15 @@ namespace cubvector
 	    return NO_ERROR;
 	  }
 
-	/* If HA applylogdb wrote directly to an auxiliary table, invalidate graph cache & slot_dir. */
-	if (check_and_invalidate_aux_table (class_oid))
+	/* If HA applylogdb wrote directly to an auxiliary table, incrementally evict affected node/meta. */
+	if (check_and_invalidate_aux_table (thread_p, class_oid, inst_oid, recdes, false))
 	  {
 	    return NO_ERROR;
 	  }
 	/* On HA standby, applylogdb replays aux table rows directly from master WAL; never double-maintain. */
 	if (thread_p != nullptr && LOG_CHECK_LOG_APPLIER (thread_p))
 	  {
+	    invalidate_sparse_for_ha_applier (class_oid);
 	    return NO_ERROR;
 	  }
 
@@ -2961,12 +3074,14 @@ namespace cubvector
 	    return NO_ERROR;
 	  }
 
-	if (check_and_invalidate_aux_table (class_oid))
+	if (check_and_invalidate_aux_table (thread_p, class_oid, inst_oid,
+					    (new_recdes != nullptr ? new_recdes : old_recdes), false))
 	  {
 	    return NO_ERROR;
 	  }
 	if (thread_p != nullptr && LOG_CHECK_LOG_APPLIER (thread_p))
 	  {
+	    invalidate_sparse_for_ha_applier (class_oid);
 	    return NO_ERROR;
 	  }
 
@@ -3135,12 +3250,13 @@ namespace cubvector
 	    return NO_ERROR;
 	  }
 
-	if (check_and_invalidate_aux_table (class_oid))
+	if (check_and_invalidate_aux_table (thread_p, class_oid, inst_oid, nullptr, true))
 	  {
 	    return NO_ERROR;
 	  }
 	if (thread_p != nullptr && LOG_CHECK_LOG_APPLIER (thread_p))
 	  {
+	    invalidate_sparse_for_ha_applier (class_oid);
 	    return NO_ERROR;
 	  }
 

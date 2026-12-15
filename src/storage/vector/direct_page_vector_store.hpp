@@ -109,6 +109,16 @@ namespace cubvector
       backing_.invalidate_local_cache ();
     }
 
+    void invalidate_node_slot_cache (int16_t level, node_id_t node_id) noexcept override
+    {
+      erase_slot_oid (AuxTableVectorStore::pack_node_key (level, node_id));
+    }
+
+    bool get_aux_attr_ids (int &out_meta_blob_attr, int &out_graph_key_attr) const noexcept override
+    {
+      return backing_.get_aux_attr_ids (out_meta_blob_attr, out_graph_key_attr);
+    }
+
   private:
     bool lookup_slot_oid (int64_t node_key, OID &out_oid) const noexcept;
     void record_slot_oid (int64_t node_key, const OID &oid) noexcept;

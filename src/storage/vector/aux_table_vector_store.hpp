@@ -152,24 +152,47 @@ namespace cubvector
 
     void invalidate_local_cache () noexcept override;
 
+    bool get_aux_attr_ids (int &out_meta_blob_attr, int &out_graph_key_attr) const noexcept override
+    {
+      out_meta_blob_attr = static_cast<int> (handles_.meta_blob_attr);
+      out_graph_key_attr = static_cast<int> (handles_.graph_key_attr);
+      return out_meta_blob_attr >= 0 && out_graph_key_attr >= 0;
+    }
+
     /* Canonical (level, node_id) 64-bit sort key for graph PK. */
     static int64_t pack_node_key (int16_t level, node_id_t node_id) noexcept
     {
       return (static_cast<int64_t> (level) << 48) | (node_id & 0x0000FFFFFFFFFFFFLL);
     }
 
+    static void unpack_node_key (int64_t key, int16_t &out_level, node_id_t &out_node_id) noexcept
+    {
+      out_level = static_cast<int16_t> (static_cast<uint64_t> (key) >> 48);
+      out_node_id = static_cast<node_id_t> (key & 0x0000FFFFFFFFFFFFLL);
+    }
+
     /* Binary serializers (little-endian, self-describing). */
     static void serialize_meta (const vector_index_meta &meta, std::vector<uint8_t> &out);
     static bool deserialize_meta (const uint8_t *data, size_t len, vector_index_meta &out) noexcept;
+    static bool deserialize_meta_epoch (const uint8_t *data, size_t len, uint64_t &out_epoch) noexcept;
     static void serialize_node (const hnsw_node_record &node, int16_t max_level_hint, std::vector<uint8_t> &out);
     static bool deserialize_node (const uint8_t *data, size_t len, hnsw_node_record &out,
 				  int16_t *out_max_level_hint = nullptr) noexcept;
 
-  private:
+    /* Lightweight single-column RECDES extractors for incremental HA standby invalidation. */
+    static bool extract_graph_node_key_from_recdes (cubthread::entry *thread_p, const OID &graph_cls_oid,
+						    ATTR_ID graph_key_attr, const OID &inst_oid, RECDES *recdes,
+						    int16_t &out_level, node_id_t &out_node_id) noexcept;
+    static bool extract_meta_epoch_from_recdes (cubthread::entry *thread_p, const OID &meta_cls_oid,
+						ATTR_ID meta_blob_attr, const OID &inst_oid, RECDES *recdes,
+						uint64_t &out_version_epoch) noexcept;
+
+    /* Lazily resolves deferred OPT-3 graph PK/UNIQUE BTIDs (safe for concurrent callers). */
     int ensure_graph_btids_resolved (cubthread::entry *thread_p,
 				     BTID *out_pk_btid = nullptr,
 				     BTID *out_rowoid_btid = nullptr) noexcept;
 
+  private:
     aux_table_handles handles_;
     mutable std::shared_mutex btid_mu_;
     bool graph_btids_ready_ = false;

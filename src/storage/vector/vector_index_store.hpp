@@ -238,6 +238,19 @@ namespace cubvector
     virtual void invalidate_local_cache () noexcept
     {
     }
+
+    /* Incremental per-node slot-directory invalidation (used on HA standby replay). */
+    virtual void invalidate_node_slot_cache (int16_t /*level*/, node_id_t /*node_id*/) noexcept
+    {
+    }
+
+    /* Return resolved auxiliary column IDs for lightweight single-attribute RECDES extraction. */
+    virtual bool get_aux_attr_ids (int &out_meta_blob_attr, int &out_graph_key_attr) const noexcept
+    {
+      out_meta_blob_attr = -1;
+      out_graph_key_attr = -1;
+      return false;
+    }
   };
 
 } /* namespace cubvector */

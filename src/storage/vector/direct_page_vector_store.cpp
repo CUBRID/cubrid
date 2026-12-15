@@ -359,7 +359,11 @@ namespace cubvector
 	DB_VALUE key;
 	db_make_bigint (&key, node_key);
 	OID cls_oid = h.graph_cls_oid;
-	BTID pk_btid = h.graph_pk_btid;
+	BTID pk_btid = BTID_INITIALIZER;
+	if (backing_.ensure_graph_btids_resolved (thread_p, &pk_btid, nullptr) != NO_ERROR)
+	  {
+	    return ER_FAILED;
+	  }
 	OID found_oid = OID_INITIALIZER;
 	BTREE_SEARCH bres = xbtree_find_unique (thread_p, &pk_btid, S_SELECT, &key, &cls_oid, &found_oid, false);
 	if (bres == BTREE_ERROR_OCCURRED)
