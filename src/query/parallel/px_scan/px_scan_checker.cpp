@@ -1462,6 +1462,10 @@ namespace parallel_scan
     const bool block_all_specs = (XASL_IS_FLAGED (arg, XASL_SKIP_ORDERBY_LIST) && !is_groupby_skip_parallel (arg))
 				 || is_scan_order_result (arg);
 
+    /* ORDER BY decides the output order of such a block, whatever the order of its input rows */
+    const bool sorts_own_output = arg->type == BUILDLIST_PROC && arg->orderby_list != nullptr && !has_instnum
+				  && arg->proc.buildlist.groupby_list == nullptr && arg->proc.buildlist.a_eval_list == nullptr;
+
     /* the check of the block alone, before its statement is checked, takes its rows as read in no order */
     XASL_CLEAR_FLAG (arg, XASL_HASH_PROBE_EXCHANGE_ELIGIBLE);
 
@@ -1529,7 +1533,7 @@ namespace parallel_scan
 	    && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT) && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT)
 	    && !is_groupby_skip_parallel (arg)
 	    /* the exchange would hand the rows of an ordered list read serially to the workers out of order */
-	    && ! (block_ordered_list && arg->spec_list->type == TARGET_LIST
+	    && ! (block_ordered_list && !sorts_own_output && arg->spec_list->type == TARGET_LIST
 		  && is_ordered_list_source (arg->spec_list->s.list_node.xasl_node))
 	    /* a hash build: only where the workers of its own scan may fill it; its spilled stages are joined by
 	     * workers, it has no exchange */
