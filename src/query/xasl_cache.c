@@ -2413,45 +2413,38 @@ xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *ar
 }
 
 /*
- * xcache_entry_is_sha1_or_its_bind_variant () - Is XASL cache entry the one of the sha1, or a bind-value plan variant
- *						 of the query of the sha1.
+ * xcache_entry_print_query_sha1 () - Print the sha1 that the base entry and the bind-value plan variants of one query
+ *				      have in common.
  *
- * return	     : True if entry is to be removed, false otherwise.
+ * return	     : Void.
  * xcache_entry (in) : XASL cache entry.
- * arg (in)	     : sha1 string.
+ * sha1_query (out)  : sha1 string, 45 bytes.
  *
  * A variant is a cache entry of its own. Its hash text is that of the query with the variant key in it (see
- * do_append_bind_variant_key), so the hash text without the key has the sha1 of the base entry. The variant is told by
- * its own text and not by a base entry or by the variant directory of one: the variants of every generation of the
- * query are removed, whether or not their base entry is still in the cache, and also when an entry of an earlier
- * generation that is marked deleted and still in use has the same sha1.
+ * do_append_bind_variant_key), so the hash text without the key has the sha1 of the base entry. Any other entry has its
+ * own sha1 here.
  */
-static bool
-xcache_entry_is_sha1_or_its_bind_variant (XASL_CACHE_ENTRY * xcache_entry, const void *arg)
+static void
+xcache_entry_print_query_sha1 (XASL_CACHE_ENTRY * xcache_entry, char *sha1_query)
 {
-  const char *sha1 = (const char *) arg;
   const char *text, *key, *next, *key_tail;
-  char *base_text;
-  char sha1_base[45];
+  char *query_text;
   size_t head_len, tail_len;
-  SHA1Hash base_hash;
-  bool is_variant = false;
+  SHA1Hash query_hash;
 
   assert (xcache_entry != NULL);
-  assert (sha1 != NULL);
+  assert (sha1_query != NULL);
 
-  if (xcache_entry_is_related_to_sha1 (xcache_entry, sha1))
-    {
-      return true;
-    }
+  sprintf (sha1_query, "%08x %08x %08x %08x %08x", SHA1_AS_ARGS (&xcache_entry->xasl_id.sha1));
 
   text = xcache_entry->sql_info.sql_hash_text;
   if (text == NULL)
     {
-      return false;
+      return;
     }
 
-  /* the key is the last one in the text: a string of the query may look like a key */
+  /* The key is the last one in the text, and only the share key of the query may follow it: a string of the query may
+   * look like a key. */
   key = NULL;
   for (next = strstr (text, BIND_VARIANT_KEY_HEAD); next != NULL; next = strstr (next + 1, BIND_VARIANT_KEY_HEAD))
     {
@@ -2459,53 +2452,77 @@ xcache_entry_is_sha1_or_its_bind_variant (XASL_CACHE_ENTRY * xcache_entry, const
     }
   if (key == NULL)
     {
-      return false;
+      return;
     }
   key_tail = strstr (key + strlen (BIND_VARIANT_KEY_HEAD), BIND_VARIANT_KEY_TAIL);
   if (key_tail == NULL)
     {
-      return false;
+      return;
     }
   key_tail += strlen (BIND_VARIANT_KEY_TAIL);
+  if (key_tail[0] != '\0' && strncmp (key_tail, SHARE_KEY_HEAD, strlen (SHARE_KEY_HEAD)) != 0)
+    {
+      return;
+    }
 
-  /* the text before the key and the text after it (the share key of the query, if any) are the text of the base */
+  /* the text before the key and the text after it (the share key of the query, if any) are the text of the query */
   head_len = key - text;
   tail_len = strlen (key_tail);
-  base_text = (char *) malloc (head_len + tail_len + 1);
-  if (base_text == NULL)
+  query_text = (char *) malloc (head_len + tail_len + 1);
+  if (query_text == NULL)
     {
-      /* the entry stays, as it did before the variants were looked for */
-      return false;
+      /* the entry is taken by its own sha1 only */
+      return;
     }
-  memcpy (base_text, text, head_len);
-  memcpy (base_text + head_len, key_tail, tail_len + 1);
+  memcpy (query_text, text, head_len);
+  memcpy (query_text + head_len, key_tail, tail_len + 1);
 
-  if (SHA1Compute ((const unsigned char *) base_text, head_len + tail_len, &base_hash) == NO_ERROR)
+  if (SHA1Compute ((const unsigned char *) query_text, head_len + tail_len, &query_hash) == NO_ERROR)
     {
-      sprintf (sha1_base, "%08x %08x %08x %08x %08x", SHA1_AS_ARGS (&base_hash));
-      sha1_base[44] = '\0';
-      is_variant = (strncmp (sha1_base, sha1, strlen (sha1_base)) == 0);
+      sprintf (sha1_query, "%08x %08x %08x %08x %08x", SHA1_AS_ARGS (&query_hash));
     }
   else
     {
       er_clear ();
     }
-  free_and_init (base_text);
-
-  return is_variant;
+  free_and_init (query_text);
 }
 
 /*
- * xcache_remove_by_sha1 () - Remove XASL cache entries by sha1. The bind-value plan variants of the query of the sha1
- *			      are removed with them.
+ * xcache_entry_is_of_query_sha1 () - Is XASL cache entry the base entry or a bind-value plan variant of the query.
+ *
+ * return	     : True if entry is of the query, false otherwise.
+ * xcache_entry (in) : XASL cache entry.
+ * arg (in)	     : sha1 string of the query (see xcache_entry_print_query_sha1).
+ */
+static bool
+xcache_entry_is_of_query_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *arg)
+{
+  char sha1_query[45];
+
+  assert (arg != NULL);
+
+  xcache_entry_print_query_sha1 (xcache_entry, sha1_query);
+  return strncmp (sha1_query, (const char *) arg, strlen (sha1_query)) == 0;
+}
+
+/*
+ * xcache_remove_by_sha1 () - Remove all XASL cache entries of the query that has an entry with the sha1.
  *
  * return	 : Void.
  * thread_p (in) : Thread entry.
- * sha1 (in)	 : sha1 string.
+ * sha1 (in)	 : sha1 string, of the base entry of the query or of any of its bind-value plan variants.
+ *
+ * The entries are told by their own text and not by a base entry or by its variant directory: the variants of every
+ * generation of the query are removed, whether or not their base entry is still in the cache.
  */
 void
 xcache_remove_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1)
 {
+  XASL_CACHE_ENTRY *xcache_entry = NULL;
+  char sha1_query[45];
+  bool found = false;
+
   if (!xcache_Enabled)
     {
       return;
@@ -2514,7 +2531,24 @@ xcache_remove_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1)
   xcache_check_logging ();
 
   xcache_log ("remove entries: \n" "\t sha1 = %s \n" XCACHE_LOG_TRAN_TEXT, sha1, XCACHE_LOG_TRAN_ARGS (thread_p));
-  xcache_invalidate_entries (thread_p, xcache_entry_is_sha1_or_its_bind_variant, (void *) sha1);
+
+  /* The sha1 may be that of a variant: find the query it belongs to. Entries of the same sha1 have the same text, so it
+   * does not matter which one is found, nor whether it is replaced before the removal. */
+  {
+    xcache_hashmap_iterator iter = { thread_p, xcache_Hashmap };
+
+    while ((xcache_entry = iter.iterate ()) != NULL)
+      {
+	if (!found && xcache_entry_is_related_to_sha1 (xcache_entry, sha1))
+	  {
+	    xcache_entry_print_query_sha1 (xcache_entry, sha1_query);
+	    found = true;
+	  }
+      }
+  }
+
+  /* without such an entry, the sha1 may still be that of a base entry that left the cache before its variants */
+  xcache_invalidate_entries (thread_p, xcache_entry_is_of_query_sha1, found ? sha1_query : sha1);
 }
 
 /*

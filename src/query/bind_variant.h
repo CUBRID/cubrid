@@ -52,10 +52,9 @@
  * Everything is dropped with the base entry (DDL, eviction, cache drop, restart), and the next
  * execution starts over. A recompiled base entry (the recompile threshold, a replan) is not
  * dropped: the new entry keeps the old one's creation time and takes the directory over, so the
- * variant numbers clients hold keep naming the same plans. Dropping the query by the sha1
- * of its base entry (cubrid plandump -s) drops its variant entries of every generation with it;
- * dropping a variant by its own sha1 drops that entry only, and the next client that needs the
- * variant compiles it again.
+ * variant numbers clients hold keep naming the same plans. Dropping the base entry or any
+ * variant by its sha1 (cubrid plandump -s) drops the whole query: the base entry and the variant
+ * entries of every generation.
  * Variant entries carry the base entry's creation time in their key, so a new generation never
  * reuses an old generation's plans. Updating statistics does not start a new generation: a
  * client keeps pricing with the histogram it fetched when it prepared the statement, so for a
@@ -123,6 +122,8 @@ typedef enum
 #define BIND_VARIANT_KEY_HEAD " /* bind variant "
 #define BIND_VARIANT_KEY_TAIL " */"
 #define BIND_VARIANT_KEY_FORMAT BIND_VARIANT_KEY_HEAD "%d.%06d #%d" BIND_VARIANT_KEY_TAIL
+/* the start of the share key of the query, the only text that may follow the key of a variant */
+#define SHARE_KEY_HEAD " [share"
 
 /* seconds after which a reserved variant whose client never registered nor abandoned it is
  * given up (the client died or lost its connection mid-compile) */
