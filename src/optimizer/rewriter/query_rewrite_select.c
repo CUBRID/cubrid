@@ -1349,6 +1349,30 @@ qo_groupby_has_key (PT_NODE * group_by, UINTPTR spec_id, SM_CLASS_CONSTRAINT * c
  *   return: void
  *   parser(in): parser global context info for reentrancy
  *   query(in/out): query node has GROUP BY
+ *
+ * Note:
+ *   When every column of a table's primary key, or of one of its NOT NULL unique keys, is
+ *   listed in the GROUP BY clause, the other GROUP BY columns of that same table cannot vary
+ *   inside a group, so they never split a group. Removing them shrinks the grouping key that
+ *   pt_to_buildlist_proc () builds later on, which makes both the sort key and the hash key
+ *   narrower. Their values are still produced for the output, because pt_to_aggregate ()
+ *   appends every select list name that is missing from the intermediate output list.
+ *
+ *   e.g. create table t (pk int primary key, name varchar (100), amount int);
+ *
+ *        select pk, name, sum (amount) from t group by pk, name;
+ *          -> select pk, name, sum (amount) from t group by pk;
+ *
+ *        select pk, name, sum (amount) from t group by name, pk;
+ *          -> select pk, name, sum (amount) from t group by pk;
+ *
+ *   A column goes wherever it is written, so the order in which a sorted GROUP BY hands out its
+ *   groups may change. This must therefore run before qo_reduce_order_by (), which drops an
+ *   ORDER BY only when the GROUP BY that will actually run still covers it.
+ *
+ *   When more than one key of the table is covered, the one with the fewest columns wins,
+ *   because everything outside the chosen key is removed. A key column written twice keeps
+ *   only its first occurrence.
  */
 static void
 qo_remove_useless_groupby_columns (PARSER_CONTEXT * parser, PT_NODE * query)
