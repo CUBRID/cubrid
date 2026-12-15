@@ -17337,7 +17337,8 @@ pt_trigger_text_depends_on_parameters (const PT_STATIC_SQL_EDIT_LIST * list)
  *
  * Note: the text is not kept when it is lexed differently by the parameters of the session that compiles it later
  *       (see pt_trigger_text_depends_on_parameters ()), when it has a common table expression or a string literal
- *       read in a charset or a collation other than those of the system, or when a name is not found in the text.
+ *       read in a charset or a collation other than those of the system, when a name is not found in the text,
+ *       or when loaddb --no-user-specified-name may find a table of another owner than the one the name gets.
  */
 char *
 pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char *buffer, int buffer_base, int start,
@@ -17349,6 +17350,12 @@ pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char 
 
   if (tree == NULL || buffer == NULL || buffer_base < 0 || start <= 0 || start < buffer_base || end <= start
       || end - buffer_base > (int) strlen (buffer) || pt_has_error (parser))
+    {
+      return NULL;
+    }
+
+  /* loaddb --no-user-specified-name finds a table of another owner by its name; the printed text has that owner */
+  if (db_get_client_type () == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2)
     {
       return NULL;
     }
