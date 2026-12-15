@@ -121,10 +121,10 @@ static PT_NODE *pt_to_compatible_cast (PARSER_CONTEXT * parser, PT_NODE * node, 
 static void pt_get_compatible_info_from_node (const PT_NODE * att, SEMAN_COMPATIBLE_INFO * cinfo);
 static PT_NODE *pt_get_common_type_for_union (PARSER_CONTEXT * parser, PT_NODE * att1, PT_NODE * att2,
 					      SEMAN_COMPATIBLE_INFO * cinfo, int idx, bool * need_cast);
+#if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 static PT_NODE *pt_append_statements_on_add_attribute (PARSER_CONTEXT * parser, PT_NODE * statement_list,
 						       PT_NODE * stmt_node, const char *class_name,
 						       const char *attr_name, PT_NODE * attr);
-#if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 static PT_NODE *pt_append_statements_on_change_default (PARSER_CONTEXT * parser, PT_NODE * statement_list,
 							PT_NODE * stmt_node, const char *class_name,
 							const char *attr_name, PT_NODE * value);
@@ -216,9 +216,6 @@ static int db_value_list_find (const DB_VALUE_PLIST * phead, const DB_VALUE * va
 static int db_value_list_finddel (DB_VALUE_PLIST ** phead, DB_VALUE * val);
 static void pt_check_alter_partition (PARSER_CONTEXT * parser, PT_NODE * stmt, MOP dbobj, bool has_host_var);
 static bool pt_attr_refers_to_self (PARSER_CONTEXT * parser, PT_NODE * attr, const char *self);
-static bool pt_is_compatible_type (const PT_TYPE_ENUM arg1_type, const PT_TYPE_ENUM arg2_type);
-static PT_UNION_COMPATIBLE pt_check_vclass_attr_qspec_compatible (PARSER_CONTEXT * parser, PT_NODE * attr,
-								  PT_NODE * col);
 static PT_NODE *pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, const char *self,
 					    const bool do_semantic_check, PT_NODE ** reached);
 static PT_NODE *pt_type_cast_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs);
@@ -8495,77 +8492,6 @@ pt_attr_refers_to_self (PARSER_CONTEXT * parser, PT_NODE * attr, const char *sel
     }
 
   return false;
-}
-
-/*
- * pt_is_compatible_type () -
- *   return:  true on compatible type
- *   arg1_type(in):
- *   arg2_type(in):
- */
-static bool
-pt_is_compatible_type (const PT_TYPE_ENUM arg1_type, const PT_TYPE_ENUM arg2_type)
-{
-  bool is_compatible = false;
-  if (arg1_type == arg2_type)
-    {
-      is_compatible = true;
-    }
-  else
-    switch (arg1_type)
-      {
-      case PT_TYPE_SMALLINT:
-      case PT_TYPE_INTEGER:
-      case PT_TYPE_BIGINT:
-      case PT_TYPE_FLOAT:
-      case PT_TYPE_DOUBLE:
-      case PT_TYPE_NUMERIC:
-      case PT_TYPE_MONETARY:
-	switch (arg2_type)
-	  {
-	  case PT_TYPE_SMALLINT:
-	  case PT_TYPE_INTEGER:
-	  case PT_TYPE_BIGINT:
-	  case PT_TYPE_FLOAT:
-	  case PT_TYPE_DOUBLE:
-	  case PT_TYPE_NUMERIC:
-	  case PT_TYPE_MONETARY:
-	  case PT_TYPE_LOGICAL:	/* logical is compatible with these types */
-	    is_compatible = true;
-	    break;
-	  default:
-	    break;
-	  }
-	break;
-      case PT_TYPE_CHAR:
-      case PT_TYPE_VARCHAR:
-	switch (arg2_type)
-	  {
-	  case PT_TYPE_CHAR:
-	  case PT_TYPE_VARCHAR:
-	    is_compatible = true;
-	    break;
-	  default:
-	    break;
-	  }
-	break;
-      case PT_TYPE_BIT:
-      case PT_TYPE_VARBIT:
-	switch (arg2_type)
-	  {
-	  case PT_TYPE_BIT:
-	  case PT_TYPE_VARBIT:
-	    is_compatible = true;
-	    break;
-	  default:
-	    break;
-	  }
-	break;
-      default:
-	break;
-      }
-
-  return is_compatible;
 }
 
 /*

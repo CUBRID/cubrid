@@ -486,7 +486,6 @@ static void do_supplemental_create_select_index (PARSER_CONTEXT * parser, PT_NOD
 
 static int do_set_auto_increment (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, const char *attr_name,
 				  PT_NODE * attribute, SM_ATTRIBUTE ** attr);
-static int do_find_auto_increment_serial (MOP * auto_increment_obj, const char *class_name, const char *attr_name);
 static int do_check_fk_constraints_internal (DB_CTMPL * ctemplate, PT_NODE * constraints, bool is_partitioned);
 
 static int get_index_type_qualifiers (MOP obj, bool * is_reverse, bool * is_unique, const char *index_name);
@@ -6508,53 +6507,6 @@ do_set_auto_increment (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, const char
       (*attr)->flags |= SM_ATTFLAG_AUTO_INCREMENT;
     }
 
-  return error;
-}
-
-/*
- * do_find_auto_increment_serial() -
- *   return: Error code
- *   auto_increment_obj(out):
- *   class_name(in):
- *   atrr_name(in):
- *
- * Note:
- */
-static int
-do_find_auto_increment_serial (MOP * auto_increment_obj, const char *class_name, const char *attr_name)
-{
-  MOP serial_class = NULL;
-  char serial_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
-  DB_IDENTIFIER serial_obj_id;
-  int error = NO_ERROR;
-
-  assert (class_name != NULL && attr_name != NULL);
-
-  *auto_increment_obj = NULL;
-
-  serial_class = sm_find_class (CT_SERIAL_NAME);
-  if (serial_class == NULL)
-    {
-      error = ER_QPROC_DB_SERIAL_NOT_FOUND;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-      goto end;
-    }
-
-  error = set_auto_increment_serial_name (serial_name, class_name, attr_name);
-  if (error != NO_ERROR)
-    {
-      goto end;
-    }
-
-  *auto_increment_obj = do_get_serial_obj_id (&serial_obj_id, serial_class, serial_name);
-  if (*auto_increment_obj == NULL)
-    {
-      error = ER_QPROC_SERIAL_NOT_FOUND;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, serial_name);
-      goto end;
-    }
-
-end:
   return error;
 }
 

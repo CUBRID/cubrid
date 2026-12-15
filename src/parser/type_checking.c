@@ -214,11 +214,7 @@ static bool pt_is_range_expression (const PT_OP_TYPE op);
 static bool pt_are_unmatchable_types (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM op_type);
 static PT_TYPE_ENUM pt_get_equivalent_type_with_op (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM arg_type,
 						    PT_OP_TYPE op);
-static PT_NODE *pt_evaluate_new_data_type (const PT_TYPE_ENUM old_type, const PT_TYPE_ENUM new_type,
-					   PT_NODE * data_type);
 static PT_TYPE_ENUM pt_get_common_collection_type (const PT_NODE * set, bool * is_multitype);
-static bool pt_is_collection_of_type (const PT_NODE * collection, const PT_TYPE_ENUM collection_type,
-				      const PT_TYPE_ENUM element_type);
 static bool pt_is_symmetric_type (const PT_TYPE_ENUM type_enum);
 static PT_NODE *pt_propagate_types (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * otype1, PT_NODE * otype2);
 static int pt_union_sets (PARSER_CONTEXT * parser, TP_DOMAIN * domain, DB_VALUE * set1, DB_VALUE * set2,
@@ -254,9 +250,6 @@ static int pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE 
 static int pt_coerce_continued_case (PARSER_CONTEXT * parser, PT_NODE * prev, PT_TYPE_ENUM common_type);
 static int pt_check_and_coerce_to_time (PARSER_CONTEXT * parser, PT_NODE * src);
 static int pt_check_and_coerce_to_date (PARSER_CONTEXT * parser, PT_NODE * src);
-static int pt_coerce_str_to_time_date_utime_datetime (PARSER_CONTEXT * parser, PT_NODE * src,
-						      PT_TYPE_ENUM * result_type);
-static int pt_coerce_3args (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_NODE * arg3);
 
 static PT_NODE *pt_eval_function_type (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_eval_method_call_type (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -275,7 +268,6 @@ static void init_generic_funcs (void);
 #endif /* ENABLE_UNUSED_FUNCTION */
 static PT_NODE *pt_compare_bounds_to_value (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE op,
 					    PT_TYPE_ENUM lhs_type, DB_VALUE * rhs_val, PT_TYPE_ENUM rhs_type);
-static int pt_character_length_for_node (PT_NODE * node, const PT_TYPE_ENUM coerce_type);
 static int pt_evaluate_length_as_varchar (PARSER_CONTEXT * parser, PT_OP_TYPE op, DB_VALUE * arg,
 					  PT_NODE * arg_node, DB_VALUE * result);
 static PT_NODE *pt_wrap_expr_w_exp_dom_cast (PARSER_CONTEXT * parser, PT_NODE * expr);
@@ -5762,26 +5754,6 @@ pt_are_unmatchable_types (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM op_type
     }
 }
 
-static PT_NODE *
-pt_evaluate_new_data_type (const PT_TYPE_ENUM old_type, const PT_TYPE_ENUM new_type, PT_NODE * data_type)
-{
-  if (new_type == PT_TYPE_NUMERIC)
-    {
-      switch (old_type)
-	{
-	case PT_TYPE_SMALLINT:
-	case PT_TYPE_INTEGER:
-	case PT_TYPE_BIGINT:
-	  return data_type;
-	default:
-	  /* any other type should set maximum scale and precision since we cannot correctly evaluate them during type
-	   * checking */
-	  return NULL;
-	}
-    }
-  return NULL;
-}
-
 
 /*
  * pt_infer_common_type - get the common type of the three arguments
@@ -5957,44 +5929,6 @@ pt_get_common_collection_type (const PT_NODE * set, bool * is_multitype)
     }
 
   return common_type;
-}
-
-/*
- * pt_is_collection_of_type - check if a node is of type
- *			      collection_type of element_type
- *  return	: true if the node is of type collection of element_type
- *  node(in)		: the node to be checked
- *  collection_type(in)	: the type of the collection (SET, MULTISET, etc)
- *  element_type(in)	: the type of the elements in the collection
- */
-static bool
-pt_is_collection_of_type (const PT_NODE * node, const PT_TYPE_ENUM collection_type, const PT_TYPE_ENUM element_type)
-{
-  PT_NODE *temp = NULL;
-  assert (node != NULL);
-
-  if (!PT_IS_COLLECTION_TYPE (node->type_enum))
-    {
-      /* if it's not a collection return false */
-      return false;
-    }
-
-  if (node->type_enum != collection_type)
-    {
-      /* if it's not the same type of collection return false */
-      return false;
-    }
-
-  for (temp = node->data_type; temp; temp = temp->next)
-    {
-      if (element_type != temp->type_enum)
-	{
-	  /* if collection has an element of different type than element_type return false */
-	  return false;
-	}
-    }
-
-  return true;
 }
 
 /*
@@ -14224,148 +14158,6 @@ pt_check_and_coerce_to_date (PARSER_CONTEXT * parser, PT_NODE * src)
       return ER_DATE_CONVERSION;
     }
   return pt_coerce_value (parser, src, src, PT_TYPE_DATE, NULL);
-}
-
-/*
- * pt_coerce_str_to_time_date_utime_datetime () - try to coerce into
- * 				     a date, time or utime
- *   return: NO_ERROR on success, non-zero for ERROR
- *   parser(in):
- *   src(in/out): a pointer to the original PT_VALUE
- *   result_type(out): the result type of the coerced result
- */
-static int
-pt_coerce_str_to_time_date_utime_datetime (PARSER_CONTEXT * parser, PT_NODE * src, PT_TYPE_ENUM * result_type)
-{
-  int result = -1;
-
-  if (src == NULL || !PT_IS_CHAR_STRING_TYPE (src->type_enum) || pt_has_error (parser))
-    {
-      return result;
-    }
-
-  /* try coercing to time */
-  if (pt_check_and_coerce_to_time (parser, src) == NO_ERROR)
-    {
-      *result_type = PT_TYPE_TIME;
-      result = NO_ERROR;
-    }
-  else
-    {
-      /* get rid of error msg from previous coercion */
-      parser_free_tree (parser, parser->error_msgs);
-      parser->error_msgs = NULL;
-
-      /* try coercing to date */
-      if (pt_check_and_coerce_to_date (parser, src) == NO_ERROR)
-	{
-	  *result_type = PT_TYPE_DATE;
-	  result = NO_ERROR;
-	}
-      else
-	{
-	  parser_free_tree (parser, parser->error_msgs);
-	  parser->error_msgs = NULL;
-
-	  /* try coercing to utime */
-	  if (pt_coerce_value (parser, src, src, PT_TYPE_TIMESTAMP, NULL) == NO_ERROR)
-	    {
-	      *result_type = PT_TYPE_TIMESTAMP;
-	      result = NO_ERROR;
-	    }
-	  else
-	    {
-	      parser_free_tree (parser, parser->error_msgs);
-	      parser->error_msgs = NULL;
-
-	      /* try coercing to datetime */
-	      if (pt_coerce_value (parser, src, src, PT_TYPE_DATETIME, NULL) == NO_ERROR)
-		{
-		  *result_type = PT_TYPE_DATETIME;
-		  result = NO_ERROR;
-		}
-	    }
-	}
-    }
-
-  return result;
-}
-
-
-/*
- * pt_coerce_3args () - try to coerce 3 opds into their common_type if any
- *   return: returns 1 on success, 0 otherwise
- *   parser(in): the parser context
- *   arg1(in): 1st operand
- *   arg2(in): 2nd operand
- *   arg3(in): 3rd operand
- */
-
-static int
-pt_coerce_3args (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_NODE * arg3)
-{
-  PT_TYPE_ENUM common_type;
-  PT_NODE *data_type = NULL;
-  int result = 1;
-
-  common_type = pt_common_type (arg1->type_enum, pt_common_type (arg2->type_enum, arg3->type_enum));
-  if (common_type == PT_TYPE_NONE)
-    {
-      return 0;
-    }
-
-  /* try to coerce non-identical args into the common type */
-  if (PT_IS_NUMERIC_TYPE (common_type) || PT_IS_STRING_TYPE (common_type))
-    {
-      data_type = NULL;
-    }
-  else
-    {
-      if (arg1->type_enum == common_type)
-	{
-	  data_type = arg1->data_type;
-	}
-      else if (arg2->type_enum == common_type)
-	{
-	  data_type = arg2->data_type;
-	}
-      else if (arg3->type_enum == common_type)
-	{
-	  data_type = arg3->data_type;
-	}
-    }
-
-  if (arg1->type_enum != common_type)
-    {
-      if (PT_IS_COLLECTION_TYPE (common_type))
-	{
-	  data_type = arg1->data_type;
-	}
-
-      result = (result && (pt_coerce_value (parser, arg1, arg1, common_type, data_type) == NO_ERROR));
-    }
-
-  if (arg2->type_enum != common_type)
-    {
-      if (PT_IS_COLLECTION_TYPE (common_type))
-	{
-	  data_type = arg2->data_type;
-	}
-
-      result = (result && (pt_coerce_value (parser, arg2, arg2, common_type, data_type) == NO_ERROR));
-    }
-
-  if (arg3->type_enum != common_type)
-    {
-      if (PT_IS_COLLECTION_TYPE (common_type))
-	{
-	  data_type = arg3->data_type;
-	}
-
-      result = (result && (pt_coerce_value (parser, arg3, arg3, common_type, data_type) == NO_ERROR));
-    }
-
-  return result;
 }
 
 static int

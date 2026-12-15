@@ -296,7 +296,6 @@ static void pt_set_attr_list_types (PARSER_CONTEXT * parser, PT_NODE * as_attr_l
 static PT_NODE *pt_count_with_clauses (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 static int pt_resolve_dblink_server_name (PARSER_CONTEXT * parser, PT_NODE * node, char **server_owner_name);
-static int pt_resolve_dblink_check_owner_name (PARSER_CONTEXT * parser, PT_NODE * node, char **server_owner_name);
 
 static void pt_gather_dblink_colums (PARSER_CONTEXT * parser, PT_NODE * query_stmt);
 static PT_NODE *pt_dblink_remove_invisible_attrs (PARSER_CONTEXT * parser, PT_NODE * attr_list);
@@ -13889,55 +13888,6 @@ pt_resolve_dblink_server_name (PARSER_CONTEXT * parser, PT_NODE * node, char **s
   pr_clear_value (&(values[1]));
   pr_clear_value (&(values[2]));
   pr_clear_value (&(values[3]));
-
-  return NO_ERROR;
-}
-
-static int
-pt_resolve_dblink_check_owner_name (PARSER_CONTEXT * parser, PT_NODE * node, char **server_owner_name)
-{
-  DB_VALUE value;
-  int i, error;
-
-  assert (node->node_type == PT_NAME);
-
-  db_make_null (&value);
-
-  error = get_dblink_owner_name_from_dbserver (parser, node, node->next, &value);
-  if (error != NO_ERROR)
-    {
-      // TODO: error handling
-      if (er_errid_if_has_error () != NO_ERROR)
-	{
-	  PT_ERROR (parser, node, (char *) er_msg ());
-	}
-      else if (!pt_has_error (parser))
-	{
-	  if (node->next)
-	    {
-	      PT_ERRORf3 (parser, node, "Failed to obtain server information for [%s].[%s]. error=%d",
-			  node->next->info.name.original, node->info.name.original, error);
-	    }
-	  else
-	    {
-	      PT_ERRORf2 (parser, node, "Failed to obtain server information for [%s]. error=%d",
-			  node->info.name.original, error);
-	    }
-	}
-
-      pr_clear_value (&value);
-      return error;
-    }
-
-  if (server_owner_name)
-    {
-      PARSER_VARCHAR *vc;
-      char *ownername = (char *) db_get_string (&value);
-      vc = pt_append_nulstring (parser, NULL, ownername);
-      *server_owner_name = (char *) vc->bytes;
-    }
-
-  pr_clear_value (&value);
 
   return NO_ERROR;
 }

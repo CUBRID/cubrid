@@ -172,8 +172,6 @@ static struct drand48_data qmgr_rand_buf;
 
 static QMGR_PAGE_TYPE qmgr_get_page_type (PAGE_PTR page_p, QMGR_TEMP_FILE * temp_file_p);
 static bool qmgr_is_allowed_result_cache (QUERY_FLAG flag);
-static bool qmgr_can_get_from_cache (QUERY_FLAG flag);
-static bool qmgr_can_get_result_from_cache (QUERY_FLAG flag);
 static void qmgr_put_page_header (PAGE_PTR page_p, QFILE_PAGE_HEADER * header_p);
 
 static QMGR_QUERY_ENTRY *qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p);
@@ -187,7 +185,6 @@ static void qmgr_free_tran_entries (void);
 
 static bool qmgr_record_modified_classes (THREAD_ENTRY * thread_p, int tran_index, QMGR_TRAN_ENTRY * tran_entry_p);
 static void qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p);
-static OID_BLOCK_LIST *qmgr_allocate_oid_block (THREAD_ENTRY * thread_p);
 static void qmgr_free_oid_block (THREAD_ENTRY * thread_p, OID_BLOCK_LIST * oid_block);
 static int qmgr_init_external_file_page (THREAD_ENTRY * thread_p, PAGE_PTR page, void *args);
 static PAGE_PTR qmgr_get_external_file_page (THREAD_ENTRY * thread_p, VPID * vpid, QMGR_TEMP_FILE * vfid);
@@ -196,7 +193,6 @@ static int qmgr_free_query_temp_file (THREAD_ENTRY * thread_p, QMGR_QUERY_ENTRY 
 static QMGR_TEMP_FILE *qmgr_allocate_tempfile_with_buffer (int num_buffer_pages);
 
 #if defined (SERVER_MODE)
-static XASL_NODE *qmgr_find_leaf (XASL_NODE * xasl);
 static QFILE_LIST_ID *qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_stream,
 					  int xasl_stream_size, int dbval_count, const DB_VALUE * dbvals_p,
 					  QUERY_FLAG flag, QMGR_QUERY_ENTRY * query_p, QMGR_TRAN_ENTRY * tran_entry_p);
@@ -3889,28 +3885,6 @@ qmgr_set_query_error (THREAD_ENTRY * thread_p, QUERY_ID query_id)
 	}
     }
 }
-
-#if defined (SERVER_MODE)
-/*
- * qmgr_find_leaf () -
- *   return:
- *   xasl(in)   :
- */
-static XASL_NODE *
-qmgr_find_leaf (XASL_NODE * xasl_p)
-{
-  /* Search down the left side until a BUILDLIST_PROC node is found */
-  for (xasl_p = xasl_p->proc.union_.left; xasl_p; xasl_p = xasl_p->proc.union_.left)
-    {
-      if (xasl_p->type == BUILDLIST_PROC)
-	{
-	  break;
-	}
-    }
-
-  return xasl_p;
-}
-#endif /* (SERVER_MODE) */
 
 void
 qmgr_setup_empty_list_file (char *page_p)

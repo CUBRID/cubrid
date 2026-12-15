@@ -102,7 +102,6 @@ static bool qo_get_limit_from_instnum_pred (PARSER_CONTEXT * parser, PRED_EXPR *
 static bool qo_get_limit_from_eval_term (PARSER_CONTEXT * parser, PRED_EXPR * pred, REGU_PTR_LIST * lower,
 					 REGU_PTR_LIST * upper);
 
-static REGU_PTR_LIST regu_ptr_list_create ();
 static void regu_ptr_list_free (REGU_PTR_LIST list);
 static REGU_PTR_LIST regu_ptr_list_add_regu (REGU_VARIABLE * var_p, REGU_PTR_LIST list);
 
@@ -4560,28 +4559,6 @@ qo_add_hq_iterations_access_spec (QO_PLAN * plan, xasl_node * xasl)
     }
 
   return xasl;
-}
-
-/*
- * regu_ptr_list_create () - creates and initializes a REGU_PTR_LIST - a linked
- *                           list of POINTERS to REGU VARIBLES
- *   return: a new node, or NULL on error
- */
-static REGU_PTR_LIST
-regu_ptr_list_create ()
-{
-  REGU_PTR_LIST p;
-
-  p = (REGU_PTR_LIST) db_private_alloc (NULL, sizeof (struct regu_ptr_list_node));
-  if (!p)
-    {
-      return NULL;
-    }
-
-  p->next = NULL;
-  p->var_p = NULL;
-
-  return p;
 }
 
 /*

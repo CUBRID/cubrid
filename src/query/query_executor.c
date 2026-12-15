@@ -9197,6 +9197,7 @@ qexec_gby_merge_leaf_collapse (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * jo
 				   job->to_sort_partials);
 }
 
+#if defined (SERVER_MODE)
 /*
  * qexec_gby_sort_takes_workers () - whether the GROUP BY sort of a list asks for workers
  *   return: true when the sort would run in parallel, as far as the sizes decide it
@@ -9210,7 +9211,6 @@ qexec_gby_merge_leaf_collapse (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * jo
 static bool
 qexec_gby_sort_takes_workers (const QFILE_LIST_ID * list, int parallelism)
 {
-#if defined (SERVER_MODE)
   int degree;
 
   if (list == NULL || list->tuple_cnt == 0)
@@ -9220,10 +9220,8 @@ qexec_gby_sort_takes_workers (const QFILE_LIST_ID * list, int parallelism)
   degree = (int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::SORT,
 							  (UINT64) list->page_cnt, parallelism);
   return degree >= 2 && list->tuple_cnt >= degree && list->page_cnt >= degree;
-#else /* SERVER_MODE */
-  return false;
-#endif /* SERVER_MODE */
 }
+#endif /* SERVER_MODE */
 
 /*
  * qexec_gby_hash_merge () - finish a hash GROUP BY's leftovers by hashing them (see above)

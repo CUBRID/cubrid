@@ -146,8 +146,10 @@ static PT_NODE *pt_make_pred_name_int_val (PARSER_CONTEXT * parser, PT_OP_TYPE o
 					   const int int_value);
 static PT_NODE *pt_make_pred_name_string_val (PARSER_CONTEXT * parser, PT_OP_TYPE op_type, const char *identifier_str,
 					      const char *str_value);
+#if defined(ENABLE_UNUSED_FUNCTION)
 static PT_NODE *pt_make_pred_with_identifiers (PARSER_CONTEXT * parser, PT_OP_TYPE op_type, const char *lhs_identifier,
 					       const char *rhs_identifier);
+#endif /* ENABLE_UNUSED_FUNCTION */
 static PT_NODE *pt_make_if_with_expressions (PARSER_CONTEXT * parser, PT_NODE * pred, PT_NODE * expr1, PT_NODE * expr2,
 					     const char *alias);
 static PT_NODE *pt_make_if_with_strings (PARSER_CONTEXT * parser, PT_NODE * pred, const char *string1,
@@ -155,7 +157,6 @@ static PT_NODE *pt_make_if_with_strings (PARSER_CONTEXT * parser, PT_NODE * pred
 static PT_NODE *pt_make_like_col_expr (PARSER_CONTEXT * parser, PT_NODE * rhs_expr, const char *col_name);
 static PT_NODE *pt_make_outer_select_for_show_stmt (PARSER_CONTEXT * parser, PT_NODE * inner_select,
 						    const char *select_alias);
-static PT_NODE *pt_make_field_type_expr_node (PARSER_CONTEXT * parser);
 static PT_NODE *pt_make_select_count_star (PARSER_CONTEXT * parser);
 #if defined(ENABLE_UNUSED_FUNCTION)
 static PT_NODE *pt_make_field_extra_expr_node (PARSER_CONTEXT * parser);
@@ -168,7 +169,6 @@ static PT_NODE *pt_make_sort_spec_with_number (PARSER_CONTEXT * parser, const in
 static PT_NODE *pt_make_collection_type_subquery_node (PARSER_CONTEXT * parser, const char *table_name);
 #endif /* ENABLE_UNUSED_FUNCTION */
 static PT_NODE *pt_make_dummy_query_check_table (PARSER_CONTEXT * parser, const char *table_name);
-static PT_NODE *pt_make_query_user_groups (PARSER_CONTEXT * parser, const char *user_name);
 static void pt_help_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name, string_buffer & strbuf);
 static bool pt_is_limit_bound_arith (PT_NODE * node);
 static int pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_for, DB_VALUE * upper_limit,
@@ -7206,6 +7206,7 @@ pt_make_pred_name_string_val (PARSER_CONTEXT * parser, PT_OP_TYPE op_type, const
   return pred;
 }
 
+#if defined(ENABLE_UNUSED_FUNCTION)
 /*
  * pt_make_pred_with_identifiers() - builds a predicate node (PT_EXPR) using
  *			    an identifier on LHS and another identifier on
@@ -7235,6 +7236,7 @@ pt_make_pred_with_identifiers (PARSER_CONTEXT * parser, PT_OP_TYPE op_type, cons
 
   return pred;
 }
+#endif /* ENABLE_UNUSED_FUNCTION */
 
 /*
  * pt_make_if_with_expressions() - builds an IF (pred, expr_true, expr_false)
@@ -9162,108 +9164,6 @@ pt_make_query_show_exec_stats_all (PARSER_CONTEXT * parser)
   parser->flag.dont_collect_exec_stats = 1;
 
   return node[0];
-}
-
-/*
- * pt_make_query_user_groups() - builds the query to return the SET of DB
- *				 groups to which a DB user belongs to.
- *
- *    SELECT SUM(SET{t.g.name})
- *    FROM _db_user U, TABLE(groups) AS t(g)
- *    WHERE U.name=<user_name>
- *
- *
- *   return: newly build node (PT_NODE), NULL if construnction fails
- *   parser(in): Parser context
- *   user_name(in): DB user name
- */
-static PT_NODE *
-pt_make_query_user_groups (PARSER_CONTEXT * parser, const char *user_name)
-{
-  PT_NODE *query = NULL;
-  PT_NODE *sel_item = NULL;
-  PT_NODE *from_item = NULL;
-
-  assert (user_name != NULL);
-
-  query = parser_new_node (parser, PT_SELECT);
-  if (query == NULL)
-    {
-      return NULL;
-    }
-
-  /* SELECT list : */
-  /* SUM(SET{t.g.name}) */
-  {
-    PT_NODE *group_name_identifier = NULL;
-    PT_NODE *set_of_group_name = NULL;
-
-    group_name_identifier = pt_make_dotted_identifier (parser, "t.g.name");
-    set_of_group_name = parser_new_node (parser, PT_VALUE);
-    if (set_of_group_name == NULL)
-      {
-	return NULL;
-      }
-    set_of_group_name->info.value.data_value.set = group_name_identifier;
-    set_of_group_name->type_enum = PT_TYPE_SET;
-
-    sel_item = parser_new_node (parser, PT_FUNCTION);
-    if (sel_item == NULL)
-      {
-	return NULL;
-      }
-
-    sel_item->info.function.function_type = PT_SUM;
-    sel_item->info.function.all_or_distinct = PT_ALL;
-    sel_item->info.function.arg_list = parser_append_node (set_of_group_name, sel_item->info.function.arg_list);
-  }
-  query->info.query.q.select.list = parser_append_node (sel_item, query->info.query.q.select.list);
-
-  /* FROM : */
-  /* _db_user U */
-  from_item = pt_add_table_name_to_from_list (parser, query, CT_USER_NAME, "U", DB_AUTH_SELECT);
-
-
-  {
-    /* TABLE(groups) AS t(g) */
-    PT_NODE *table_col = NULL;
-    PT_NODE *alias_table = NULL;
-    PT_NODE *alias_col = NULL;
-
-    from_item = pt_add_table_name_to_from_list (parser, query, NULL, NULL, DB_AUTH_SELECT);
-
-    if (from_item == NULL)
-      {
-	return NULL;
-      }
-    table_col = pt_name (parser, "groups");
-    alias_table = pt_name (parser, "t");
-    alias_col = pt_name (parser, "g");
-    if (table_col == NULL || alias_table == NULL || alias_col == NULL)
-      {
-	return NULL;
-      }
-    table_col->info.name.meta_class = PT_NORMAL;
-
-    from_item->info.spec.derived_table = table_col;
-    from_item->info.spec.meta_class = PT_MISC_NONE;
-    from_item->info.spec.range_var = alias_table;
-    from_item->info.spec.as_attr_list = alias_col;
-    from_item->info.spec.derived_table_type = PT_IS_SET_EXPR;
-    from_item->info.spec.join_type = PT_JOIN_NONE;
-  }
-  /* WHERE : */
-  {
-    /* U.name = <user_name> */
-    PT_NODE *where_item = NULL;
-
-    where_item = pt_make_pred_name_string_val (parser, PT_EQ, "U.name", user_name);
-    /* WHERE list should be empty */
-    assert (query->info.query.q.select.where == NULL);
-    query->info.query.q.select.where = parser_append_node (where_item, query->info.query.q.select.where);
-  }
-
-  return query;
 }
 
 /*

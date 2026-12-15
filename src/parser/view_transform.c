@@ -322,8 +322,6 @@ static PUSHABLE_TYPE mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE *
 static PUSHABLE_TYPE mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery);
 static void pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_NODE * term_list,
 			       FIND_ID_TYPE type);
-static int mq_copypush_sargable_terms_dblink (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
-					      PT_NODE * new_query, FIND_ID_INFO * infop);
 static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					      PT_NODE * subquery, FIND_ID_INFO * infop);
 static bool mq_has_define_vars_in_select_list (PARSER_CONTEXT * parser, PT_NODE * query);
@@ -5169,60 +5167,6 @@ mq_is_analytic_partition_key_term (PARSER_CONTEXT * parser, PT_NODE * term, PT_N
     }
 
   return true;
-}
-
-/*
- * pt_check_pushable_select_list() - check for pushable
- *   return:
- *   parser(in):
- *   tree(in):
- *   arg(in/out):
- *   continue_walk(in):
- *
- * Note:
- *  subquery, method does not pushable if we find these in corresponding item
- *  in select_list of query
- */
-static PT_NODE *
-pt_check_pushable_select_list (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
-{
-  CHECK_PUSHABLE_INFO *cinfop = (CHECK_PUSHABLE_INFO *) arg;
-
-  if (!tree || *continue_walk == PT_STOP_WALK)
-    {
-      return tree;
-    }
-
-  switch (tree->node_type)
-    {
-    case PT_SELECT:
-    case PT_UNION:
-    case PT_DIFFERENCE:
-    case PT_INTERSECTION:
-      if (cinfop->check_query)
-	{
-	  cinfop->query_found = true;	/* not pushable */
-	}
-      break;
-
-    case PT_METHOD_CALL:
-      if (cinfop->check_method)
-	{
-	  cinfop->method_found = true;	/* not pushable */
-	}
-      break;
-    default:
-      break;
-    }				/* switch (tree->node_type) */
-
-  if (cinfop->query_found || cinfop->method_found)
-    {
-      /* not pushable */
-      /* do not need to traverse anymore */
-      *continue_walk = PT_STOP_WALK;
-    }
-
-  return tree;
 }
 
 /*

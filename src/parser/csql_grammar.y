@@ -114,10 +114,6 @@ extern int expecting_pl_lang_spec;
 extern int expecting_trigger_plcsql_block;
 extern int yylex(void);
 
-static void pt_fill_conn_info_container(PARSER_CONTEXT *parser, int buffer_pos, container_10 *ctn, container_2 info);
-static void pt_fill_sp_option_container(PARSER_CONTEXT *parser, int buffer_pos, container_3 *ctn, container_2 info);
-static void pt_fill_sensitivity_label_component_container (PARSER_CONTEXT * parser, container_3 * ctn,
-							   container_2 component);
 /*%CODE_END%*/%}
 
 %{
@@ -143,6 +139,7 @@ static void pt_fill_sensitivity_label_component_container (PARSER_CONTEXT * pars
 #include "csql_grammar_scan.h"
 #include "system_parameter.h"
 #define JP_MAXNAME 256
+
 #if defined(WINDOWS)
 #define snprintf _sprintf_p
 #endif /* WINDOWS */
@@ -576,6 +573,13 @@ static int g_plcsql_text_pos;
 
 BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %}
+
+%code {
+static void pt_fill_conn_info_container (PARSER_CONTEXT *parser, int buffer_pos, container_10 *ctn, container_2 info);
+static void pt_fill_sp_option_container (PARSER_CONTEXT *parser, int buffer_pos, container_3 *ctn, container_2 info);
+static void pt_fill_sensitivity_label_component_container (PARSER_CONTEXT *parser, container_3 *ctn,
+							   container_2 component);
+}
 
 %locations
 %glr-parser

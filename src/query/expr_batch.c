@@ -551,7 +551,7 @@ static EB_SHARE *eb_share_find (EB_BUILD * b, const DB_VALUE * slot);
 static int eb_share_snapshot (EXPR_BATCH_PLAN * plan, int kid, int r, DB_LOGICAL ev);
 static int eb_build_aggs (THREAD_ENTRY * thread_p, EB_BUILD * b);
 static int eb_build_program (EB_BUILD * b);
-static bool *eb_program_needed (const EXPR_PROG * prog, const int *roots, int n_roots);
+static bool *eb_program_needed (THREAD_ENTRY * thread_p, const EXPR_PROG * prog, const int *roots, int n_roots);
 static int eb_build_gby (EB_BUILD * b);
 static int eb_program_cell_vec (EB_BUILD * b, int cell);
 static int eb_fused_tree (EB_BUILD * b, const REGU_VARIABLE * regu, int group, int *out_vec);

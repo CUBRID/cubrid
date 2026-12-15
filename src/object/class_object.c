@@ -101,7 +101,9 @@ static const char *Constraint_properties[] = {
 
 static CUB_THREAD_LOCAL AREA *Template_area = NULL;
 
+#if defined (CUBRID_DEBUG)
 static void classobj_print_props (DB_SEQ * properties);
+#endif /* CUBRID_DEBUG */
 static DB_SEQ *classobj_make_foreign_key_info_seq (SM_FOREIGN_KEY_INFO * fk_info);
 static DB_SEQ *classobj_make_foreign_key_ref_seq (SM_FOREIGN_KEY_INFO * fk_info);
 static DB_SEQ *classobj_make_index_attr_prefix_seq (int num_attrs, const int *attrs_prefix_length);
@@ -462,6 +464,7 @@ error:
   return (dropped);
 }
 
+#if defined (CUBRID_DEBUG)
 /*
  * classobj_print_props() - Debug function to dump a property list to standard out.
  *   return: none
@@ -500,6 +503,7 @@ classobj_print_props (DB_SEQ * properties)
 
 #endif /* 0 */
 }
+#endif /* CUBRID_DEBUG */
 
 
 /*
