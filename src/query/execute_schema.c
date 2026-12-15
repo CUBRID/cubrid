@@ -9033,15 +9033,23 @@ do_take_view_attribute_default (PARSER_CONTEXT * parser, MOP view, const char *a
 				DB_VALUE * default_value, DB_DEFAULT_EXPR ** default_expr,
 				DB_DEFAULT_EXPR_TYPE ** on_update_expr)
 {
-  DB_ATTRIBUTE *att, *casts[MQ_MAX_DEFAULT_CASTS];
+  DB_ATTRIBUTE *view_att, *att, *casts[MQ_MAX_DEFAULT_CASTS];
   DB_VALUE converted;
   TP_DOMAIN_STATUS status;
   int n_casts, i, error = NO_ERROR;
   bool is_view_attr;
 
+  /* the caller read the DEFAULT of the attribute */
+  view_att = db_get_attribute_force (view, attr_name);
+  if (view_att == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
   if ((*default_expr)->default_expr_type == DB_DEFAULT_NONE && DB_IS_NULL (default_value))
     {
-      att = mq_fetch_default_attribute (parser, view, attr_name, &is_view_attr, casts, &n_casts);
+      att = mq_fetch_default_attribute (parser, view, view_att, &is_view_attr, casts, &n_casts);
       if (att != NULL)
 	{
 	  *default_expr = &att->default_value.default_expr;
@@ -9078,7 +9086,7 @@ do_take_view_attribute_default (PARSER_CONTEXT * parser, MOP view, const char *a
 
   if (**on_update_expr == DB_DEFAULT_NONE)
     {
-      att = mq_fetch_on_update_attribute (parser, view, attr_name);
+      att = mq_fetch_on_update_attribute (parser, view, view_att);
       if (att != NULL && att->on_update_default_expr != DB_DEFAULT_NONE)
 	{
 	  error = do_check_taken_default (parser, att, domain, true);

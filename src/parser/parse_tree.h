@@ -1883,6 +1883,7 @@ typedef struct cursor_id PT_CURSOR_ID;
 typedef struct qfile_list_id PT_LIST_ID;
 typedef struct nested_view_version_info NESTED_VIEW_VERSION_INFO;
 typedef struct view_cache_info VIEW_CACHE_INFO;
+typedef struct view_default_src VIEW_DEFAULT_SRC;
 typedef struct semantic_chk_info SEMANTIC_CHK_INFO;
 typedef struct parser_hint PT_HINT;
 typedef struct pt_set_names_info PT_SET_NAMES_INFO;
@@ -1943,6 +1944,13 @@ struct nested_view_version_info
   NESTED_VIEW_VERSION_INFO *next;
 };
 
+struct view_default_src
+{
+  DB_OBJECT *class_object;	/* NULL if the column selects no attribute as it is */
+  const char *attr_name;
+  int attr_order;		/* the order of the attribute in its class when the cache was made */
+};
+
 struct view_cache_info
 {
   PT_NODE *attrs;
@@ -1953,7 +1961,8 @@ struct view_cache_info
   PT_NODE *vquery_for_partial_update;
   PT_NODE *inverted_vquery_for_update;
   PT_NODE *inverted_vquery_for_update_in_gdb;
-  PT_NODE *default_srcs;	/* per query spec column, the class attribute it selects as it is */
+  VIEW_DEFAULT_SRC *default_srcs;	/* per query spec column, the class attribute it selects as it is */
+  int n_default_srcs;
   char **expressions;
   int number_of_attrs;
   DB_AUTH authorization;

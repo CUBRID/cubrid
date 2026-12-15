@@ -338,8 +338,12 @@ static PT_NODE *mq_collapse_dot (PARSER_CONTEXT * parser, PT_NODE * tree);
 static PT_NODE *mq_set_types (PARSER_CONTEXT * parser, PT_NODE * query_spec, PT_NODE * attributes,
 			      DB_OBJECT * vclass_object, int cascaded_check);
 static void mq_save_default_srcs (PARSER_CONTEXT * parser, PT_NODE * query_spec);
-static DB_ATTRIBUTE *mq_follow_selected_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
-						   const char *attr_name, bool on_update, bool * is_view_attr,
+static bool mq_is_attribute_named (const DB_ATTRIBUTE * att, const char *name);
+static DB_ATTRIBUTE *mq_find_attribute_after (DB_OBJECT * class_object, DB_ATTRIBUTE * prev, const char *name);
+static MQ_DEFAULT_CLASS *mq_get_default_class (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object);
+static DB_ATTRIBUTE *mq_get_default_src_attribute (MQ_DEFAULT_LOOKUP * lookup, const VIEW_DEFAULT_SRC * src);
+static DB_ATTRIBUTE *mq_follow_selected_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object,
+						   DB_ATTRIBUTE * att, bool on_update, bool * is_view_attr,
 						   DB_ATTRIBUTE ** path, int *n_path);
 static PT_NODE *mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_NODE * attributes,
 					 DB_AUTH * authorization);
@@ -9882,8 +9886,11 @@ static void
 mq_save_default_srcs (PARSER_CONTEXT * parser, PT_NODE * query_spec)
 {
   VIEW_CACHE_INFO *info = parser->view_cache;
+  VIEW_DEFAULT_SRC *srcs;
   PT_NODE *col, *name, *spec, *entity_name;
-  PT_NODE **src;
+  DB_OBJECT *class_object, *prev_class = NULL;
+  DB_ATTRIBUTE *att = NULL;
+  int n_cols, i;
 
   if (info == NULL)
     {
@@ -9900,42 +9907,103 @@ mq_save_default_srcs (PARSER_CONTEXT * parser, PT_NODE * query_spec)
       return;
     }
 
-  src = &info->default_srcs;
+  n_cols = 0;
   for (col = query_spec->info.query.q.select.list; col != NULL && !col->flag.is_hidden_column; col = col->next)
     {
-      if (*src == NULL)
-	{
-	  /* names no attribute until the column is found to select one */
-	  *src = parser_new_node (parser, PT_NAME);
-	  if (*src == NULL)
-	    {
-	      return;
-	    }
-	}
-
-      if ((*src)->info.name.db_object == NULL)
-	{
-	  /* the cast to the type of the view attribute keeps the DEFAULT */
-	  name = col;
-	  while (PT_IS_EXPR_NODE_WITH_OPERATOR (name, PT_CAST))
-	    {
-	      name = name->info.expr.arg1;
-	    }
-
-	  if (PT_IS_NAME_NODE (name) && name->info.name.meta_class == PT_NORMAL && name->info.name.original != NULL)
-	    {
-	      spec = pt_find_entity (parser, query_spec->info.query.q.select.from, name->info.name.spec_id);
-	      entity_name = (spec != NULL) ? spec->info.spec.entity_name : NULL;
-	      if (PT_IS_NAME_NODE (entity_name) && entity_name->info.name.db_object != NULL)
-		{
-		  (*src)->info.name.original = name->info.name.original;
-		  (*src)->info.name.db_object = entity_name->info.name.db_object;
-		}
-	    }
-	}
-
-      src = &(*src)->next;
+      n_cols++;
     }
+  if (n_cols == 0)
+    {
+      return;
+    }
+
+  srcs = (VIEW_DEFAULT_SRC *) parser_alloc (parser, n_cols * sizeof (VIEW_DEFAULT_SRC));
+  if (srcs == NULL)
+    {
+      return;
+    }
+
+  for (col = query_spec->info.query.q.select.list, i = 0; i < n_cols; col = col->next, i++)
+    {
+      /* the cast to the type of the view attribute keeps the DEFAULT */
+      name = col;
+      while (PT_IS_EXPR_NODE_WITH_OPERATOR (name, PT_CAST))
+	{
+	  name = name->info.expr.arg1;
+	}
+
+      if (!PT_IS_NAME_NODE (name) || name->info.name.meta_class != PT_NORMAL || name->info.name.original == NULL)
+	{
+	  continue;
+	}
+
+      spec = pt_find_entity (parser, query_spec->info.query.q.select.from, name->info.name.spec_id);
+      entity_name = (spec != NULL) ? spec->info.spec.entity_name : NULL;
+      if (!PT_IS_NAME_NODE (entity_name) || entity_name->info.name.db_object == NULL)
+	{
+	  continue;
+	}
+
+      /* the columns mostly select the attributes of a class in their order */
+      class_object = entity_name->info.name.db_object;
+      att = mq_find_attribute_after (class_object, (class_object == prev_class) ? att : NULL, name->info.name.original);
+      prev_class = class_object;
+      if (att != NULL)
+	{
+	  srcs[i].class_object = class_object;
+	  srcs[i].attr_name = name->info.name.original;
+	  srcs[i].attr_order = att->order;
+	}
+    }
+
+  info->default_srcs = srcs;
+  info->n_default_srcs = n_cols;
+}
+
+/*
+ * mq_is_attribute_named() - whether an attribute has a name
+ *   return: true if it has
+ *   att(in): the attribute
+ *   name(in): the name
+ */
+static bool
+mq_is_attribute_named (const DB_ATTRIBUTE * att, const char *name)
+{
+  /* the names of attributes are kept in lower case, as a query mostly gives them */
+  return strcmp (att->header.name, name) == 0 || intl_identifier_casecmp (att->header.name, name) == 0;
+}
+
+/*
+ * mq_find_attribute_after() - find an attribute of a class by its name, from the one after an attribute on
+ *   return: the attribute, NULL if there is none
+ *   class_object(in): the class
+ *   prev(in): an attribute of the class, NULL to start from the first one
+ *   name(in): the name
+ */
+static DB_ATTRIBUTE *
+mq_find_attribute_after (DB_OBJECT * class_object, DB_ATTRIBUTE * prev, const char *name)
+{
+  DB_ATTRIBUTE *first, *start, *att;
+
+  start = (prev != NULL) ? prev->order_link : NULL;
+  for (att = start; att != NULL; att = att->order_link)
+    {
+      if (mq_is_attribute_named (att, name))
+	{
+	  return att;
+	}
+    }
+
+  first = db_get_attributes_force (class_object);
+  for (att = first; att != NULL && att != start; att = att->order_link)
+    {
+      if (mq_is_attribute_named (att, name))
+	{
+	  return att;
+	}
+    }
+
+  return NULL;
 }
 
 /*
@@ -10348,7 +10416,6 @@ mq_free_virtual_query_cache (PARSER_CONTEXT * parser)
   parser_free_tree (parser, info->vquery_for_partial_update);
   parser_free_tree (parser, info->inverted_vquery_for_update);
   parser_free_tree (parser, info->inverted_vquery_for_update_in_gdb);
-  parser_free_tree (parser, info->default_srcs);
 
   parser_free_parser (parser);
 
@@ -16409,48 +16476,226 @@ mq_fetch_one_real_class (DB_OBJECT * vclass_object)
 }
 
 /*
+ * mq_default_class - what a lookup keeps about a class on the way down
+ */
+struct mq_default_class
+{
+  DB_OBJECT *class_object;
+  int is_vclass;
+  DB_ATTRIBUTE **atts;		/* the attributes in their order */
+  int n_atts;
+  const VIEW_CACHE_INFO *info;	/* of the virtual query cache of a view, NULL if there is none */
+};
+
+/*
+ * mq_init_default_lookup() - start a lookup of the attributes that give their DEFAULT to attributes of views
+ *   return: none
+ *   lookup(out): the lookup
+ *   parser(in): the parser of the statement, NULL if there is none
+ *
+ * Note: a lookup reads each class on the way once, however many attributes it looks for. It is for one statement,
+ *	 in which no class changes, and is cleared by mq_clear_default_lookup ().
+ */
+void
+mq_init_default_lookup (MQ_DEFAULT_LOOKUP * lookup, PARSER_CONTEXT * parser)
+{
+  lookup->parser = parser;
+  lookup->local_parser = NULL;
+  lookup->classes = NULL;
+  lookup->n_classes = 0;
+  lookup->max_classes = 0;
+}
+
+/*
+ * mq_clear_default_lookup() - free what a lookup keeps
+ *   return: none
+ *   lookup(in/out): the lookup
+ */
+void
+mq_clear_default_lookup (MQ_DEFAULT_LOOKUP * lookup)
+{
+  int i;
+
+  for (i = 0; i < lookup->n_classes; i++)
+    {
+      if (lookup->classes[i].atts != NULL)
+	{
+	  free_and_init (lookup->classes[i].atts);
+	}
+    }
+  lookup->n_classes = 0;
+  if (lookup->classes != NULL)
+    {
+      free_and_init (lookup->classes);
+    }
+  lookup->max_classes = 0;
+
+  if (lookup->local_parser != NULL)
+    {
+      parser_free_parser (lookup->local_parser);
+      lookup->local_parser = NULL;
+    }
+}
+
+/*
+ * mq_get_default_class() - read a class for a lookup, once
+ *   return: what the lookup keeps about the class, NULL if it cannot be read
+ *   lookup(in/out): the lookup
+ *   class_object(in): the class
+ */
+static MQ_DEFAULT_CLASS *
+mq_get_default_class (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object)
+{
+  MQ_DEFAULT_CLASS *entry, *classes;
+  PARSER_CONTEXT *parser, *query_cache;
+  DB_ATTRIBUTE *att;
+  int is_vclass, n_atts, i;
+
+  for (i = 0; i < lookup->n_classes; i++)
+    {
+      if (lookup->classes[i].class_object == class_object)
+	{
+	  return &lookup->classes[i];
+	}
+    }
+
+  is_vclass = db_is_vclass (class_object);
+  if (is_vclass < 0)
+    {
+      return NULL;
+    }
+
+  query_cache = NULL;
+  if (is_vclass > 0)
+    {
+      /* the query spec of the view is read only, so the classes it uses are not fetched as for a translation */
+      query_cache = sm_cached_virtual_queries (lookup->parser, class_object);
+      if (query_cache == NULL)
+	{
+	  parser = lookup->parser;
+	  if (parser == NULL)
+	    {
+	      if (lookup->local_parser == NULL)
+		{
+		  lookup->local_parser = parser_create_parser ();
+		}
+	      parser = lookup->local_parser;
+	    }
+	  /* a view is cached again before the views below it are read: a stale one makes the views above it stale
+	   * (sm_is_nested_view_recached ()), so no class the lookup read is cached again */
+	  if (parser != NULL)
+	    {
+	      /* a view that cannot be translated has its error set when the statement is translated */
+	      er_stack_push ();
+	      query_cache = sm_virtual_queries (parser, class_object);
+	      er_stack_pop ();
+	    }
+	}
+    }
+
+  if (lookup->n_classes == lookup->max_classes)
+    {
+      classes = (MQ_DEFAULT_CLASS *) realloc (lookup->classes, (lookup->max_classes + 4) * sizeof (MQ_DEFAULT_CLASS));
+      if (classes == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (lookup->max_classes + 4) * sizeof (MQ_DEFAULT_CLASS));
+	  return NULL;
+	}
+      lookup->classes = classes;
+      lookup->max_classes += 4;
+    }
+
+  entry = &lookup->classes[lookup->n_classes];
+  entry->class_object = class_object;
+  entry->is_vclass = is_vclass;
+  entry->info = (query_cache != NULL) ? query_cache->view_cache : NULL;
+  entry->atts = NULL;
+  entry->n_atts = 0;
+
+  n_atts = 0;
+  for (att = db_get_attributes_force (class_object); att != NULL; att = att->order_link)
+    {
+      n_atts++;
+    }
+  if (n_atts > 0)
+    {
+      entry->atts = (DB_ATTRIBUTE **) malloc (n_atts * sizeof (DB_ATTRIBUTE *));
+      if (entry->atts == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, n_atts * sizeof (DB_ATTRIBUTE *));
+	  return NULL;
+	}
+      for (att = db_get_attributes_force (class_object); att != NULL; att = att->order_link)
+	{
+	  entry->atts[entry->n_atts++] = att;
+	}
+    }
+
+  lookup->n_classes++;
+  return entry;
+}
+
+/*
+ * mq_get_default_src_attribute() - get the attribute that a column of a view selects as it is
+ *   return: the attribute, NULL if the class has no longer one of its name
+ *   lookup(in/out): the lookup
+ *   src(in): what the virtual query cache of the view keeps about the column
+ */
+static DB_ATTRIBUTE *
+mq_get_default_src_attribute (MQ_DEFAULT_LOOKUP * lookup, const VIEW_DEFAULT_SRC * src)
+{
+  MQ_DEFAULT_CLASS *entry;
+  DB_ATTRIBUTE *att;
+
+  entry = mq_get_default_class (lookup, src->class_object);
+  if (entry == NULL)
+    {
+      return NULL;
+    }
+
+  /* the class may have changed after the cache was made */
+  if (src->attr_order < entry->n_atts && mq_is_attribute_named (entry->atts[src->attr_order], src->attr_name))
+    {
+      return entry->atts[src->attr_order];
+    }
+
+  er_stack_push ();
+  att = db_get_attribute_force (src->class_object, src->attr_name);
+  er_stack_pop ();
+
+  return att;
+}
+
+/*
  * mq_follow_selected_attribute() - go down the attributes that the columns of views select as they are
  *   return: the first attribute that has a DEFAULT (an ON UPDATE) of its own, or the attribute of the real class;
  *	     NULL if none is found
- *   parser(in): the parser of the statement, NULL if there is none
+ *   lookup(in/out): the lookup
  *   class_object(in): a view
- *   attr_name(in): the name of an attribute of the view
+ *   att(in): an attribute of the view
  *   on_update(in): whether to look for an ON UPDATE instead of a DEFAULT
  *   is_view_attr(out): whether the attribute found is one of a view
  *   path(out): if not NULL, the view attributes on the way, from the top, MQ_MAX_DEFAULT_CASTS at most
  *   n_path(out): the number of attributes in path
  */
 static DB_ATTRIBUTE *
-mq_follow_selected_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, const char *attr_name, bool on_update,
-			      bool * is_view_attr, DB_ATTRIBUTE ** path, int *n_path)
+mq_follow_selected_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object, DB_ATTRIBUTE * att,
+			      bool on_update, bool * is_view_attr, DB_ATTRIBUTE ** path, int *n_path)
 {
-  PARSER_CONTEXT *local_parser = NULL;
-  PARSER_CONTEXT *query_cache;
-  DB_ATTRIBUTE *att, *ordered_att, *found = NULL;
-  PT_NODE *src;
-  int is_vclass, depth, pos;
+  MQ_DEFAULT_CLASS *entry;
+  DB_ATTRIBUTE *found = NULL;
+  const VIEW_DEFAULT_SRC *src;
+  int depth;
   bool has_own;
 
   *is_view_attr = false;
   *n_path = 0;
 
-  if (parser == NULL)
+  for (depth = 0; att != NULL && depth < MAX_CYCLE && *n_path < MQ_MAX_DEFAULT_CASTS; depth++)
     {
-      local_parser = parser = parser_create_parser ();
-      if (parser == NULL)
-	{
-	  return NULL;
-	}
-    }
-
-  /* a view that cannot be translated has its error set when the statement is translated */
-  er_stack_push ();
-
-  for (depth = 0; depth < MAX_CYCLE && *n_path < MQ_MAX_DEFAULT_CASTS; depth++)
-    {
-      is_vclass = db_is_vclass (class_object);
-      att = (is_vclass < 0) ? NULL : db_get_attribute_force (class_object, attr_name);
-      if (att == NULL)
+      entry = mq_get_default_class (lookup, class_object);
+      if (entry == NULL)
 	{
 	  break;
 	}
@@ -16464,10 +16709,10 @@ mq_follow_selected_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
 	  has_own = (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE
 		     || !DB_IS_NULL (&att->default_value.value));
 	}
-      if (is_vclass == 0 || has_own)
+      if (entry->is_vclass == 0 || has_own)
 	{
 	  found = att;
-	  *is_view_attr = (is_vclass > 0);
+	  *is_view_attr = (entry->is_vclass > 0);
 	  break;
 	}
 
@@ -16478,37 +16723,18 @@ mq_follow_selected_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
       (*n_path)++;
 
       /* the attributes of a view are the columns of its query spec, in their order */
-      pos = 0;
-      for (ordered_att = db_get_attributes_force (class_object); ordered_att != NULL && ordered_att != att;
-	   ordered_att = db_attribute_next (ordered_att))
+      if (entry->info == NULL || att->order < 0 || att->order >= entry->info->n_default_srcs)
 	{
-	  pos++;
+	  break;
 	}
-
-      query_cache = (ordered_att != NULL) ? sm_virtual_queries (parser, class_object) : NULL;
-      if (query_cache == NULL || query_cache->view_cache == NULL)
+      src = &entry->info->default_srcs[att->order];
+      if (src->class_object == NULL)
 	{
 	  break;
 	}
 
-      for (src = query_cache->view_cache->default_srcs; src != NULL && pos > 0; src = src->next)
-	{
-	  pos--;
-	}
-      if (src == NULL || src->info.name.db_object == NULL)
-	{
-	  break;
-	}
-
-      class_object = src->info.name.db_object;
-      attr_name = src->info.name.original;
-    }
-
-  er_stack_pop ();
-
-  if (local_parser != NULL)
-    {
-      parser_free_parser (local_parser);
+      class_object = src->class_object;
+      att = mq_get_default_src_attribute (lookup, src);
     }
 
   return found;
@@ -16519,7 +16745,34 @@ mq_follow_selected_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
  *   return: the attribute, NULL if none is found
  *   parser(in): the parser of the statement, NULL if there is none
  *   class_object(in): a view
- *   attr_name(in): the name of an attribute of the view
+ *   att(in): an attribute of the view
+ *   is_view_attr(out): whether the attribute found is one of a view
+ *   casts(out): the attributes, MQ_MAX_DEFAULT_CASTS at most, that the DEFAULT goes in as a value of, from the one
+ *		 nearest to the attribute found up to the attribute of the view
+ *   n_casts(out): the number of casts
+ *
+ * Note: as mq_lookup_default_attribute () does, for one attribute.
+ */
+DB_ATTRIBUTE *
+mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, DB_ATTRIBUTE * att,
+			    bool * is_view_attr, DB_ATTRIBUTE ** casts, int *n_casts)
+{
+  MQ_DEFAULT_LOOKUP lookup;
+  DB_ATTRIBUTE *found;
+
+  mq_init_default_lookup (&lookup, parser);
+  found = mq_lookup_default_attribute (&lookup, class_object, att, is_view_attr, casts, n_casts);
+  mq_clear_default_lookup (&lookup);
+
+  return found;
+}
+
+/*
+ * mq_lookup_default_attribute() - find the attribute that gives its DEFAULT to an attribute of a view
+ *   return: the attribute, NULL if none is found
+ *   lookup(in/out): the lookup (mq_init_default_lookup ())
+ *   class_object(in): a view
+ *   att(in): an attribute of the view
  *   is_view_attr(out): whether the attribute found is one of a view
  *   casts(out): the attributes, MQ_MAX_DEFAULT_CASTS at most, that the DEFAULT goes in as a value of, from the one
  *		 nearest to the attribute found up to the attribute of the view
@@ -16531,16 +16784,16 @@ mq_follow_selected_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object,
  *       created. Each attribute on the way whose domain is not that of the attribute below it is in casts.
  */
 DB_ATTRIBUTE *
-mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, const char *attr_name,
-			    bool * is_view_attr, DB_ATTRIBUTE ** casts, int *n_casts)
+mq_lookup_default_attribute (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object, DB_ATTRIBUTE * att,
+			     bool * is_view_attr, DB_ATTRIBUTE ** casts, int *n_casts)
 {
-  DB_ATTRIBUTE *att, *found;
+  DB_ATTRIBUTE *found;
   TP_DOMAIN *domain;
   int n_path, i;
 
   *n_casts = 0;
 
-  found = mq_follow_selected_attribute (parser, class_object, attr_name, false, is_view_attr, casts, &n_path);
+  found = mq_follow_selected_attribute (lookup, class_object, att, false, is_view_attr, casts, &n_path);
   if (found != NULL)
     {
       /* from the bottom up, keep the attributes whose domain is not that of the value that reaches them */
@@ -16570,17 +16823,23 @@ mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, c
  *	     NULL if none is found
  *   parser(in): the parser of the statement, NULL if there is none
  *   class_object(in): a view
- *   attr_name(in): the name of an attribute of the view
+ *   att(in): an attribute of the view
  *
- * Note: the search goes down as mq_fetch_default_attribute () does.
+ * Note: the search goes down as mq_lookup_default_attribute () does.
  */
 DB_ATTRIBUTE *
-mq_fetch_on_update_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, const char *attr_name)
+mq_fetch_on_update_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, DB_ATTRIBUTE * att)
 {
+  MQ_DEFAULT_LOOKUP lookup;
+  DB_ATTRIBUTE *found;
   bool is_view_attr;
   int n_path;
 
-  return mq_follow_selected_attribute (parser, class_object, attr_name, true, &is_view_attr, NULL, &n_path);
+  mq_init_default_lookup (&lookup, parser);
+  found = mq_follow_selected_attribute (&lookup, class_object, att, true, &is_view_attr, NULL, &n_path);
+  mq_clear_default_lookup (&lookup);
+
+  return found;
 }
 
 

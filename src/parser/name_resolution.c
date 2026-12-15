@@ -4219,8 +4219,7 @@ pt_find_attr_in_class_list (PARSER_CONTEXT * parser, PT_NODE * flat, PT_NODE * a
 	      && DB_IS_NULL (&att->default_value.value) && db_is_vclass (db) > 0)
 	    {
 	      /* a view attribute without a DEFAULT of its own takes that of the attribute it selects */
-	      default_att = mq_fetch_default_attribute (parser, db, attr->info.name.original, &is_view_attr, casts,
-							&n_casts);
+	      default_att = mq_fetch_default_attribute (parser, db, att, &is_view_attr, casts, &n_casts);
 	      if (default_att == NULL)
 		{
 		  default_att = att;
@@ -8653,8 +8652,12 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *rest_attrs = NULL, *rest_values = NULL;
   DB_OBJECT *db_obj = NULL;
   SM_ATTRIBUTE *db_attributes = NULL, *db_attr = NULL;
+  MQ_DEFAULT_LOOKUP lookup;
   int is_values, is_vclass = 0;
   int is_subqery;
+
+  /* the views on the way are read once for all the attributes */
+  mq_init_default_lookup (&lookup, parser);
 
   if (!statement || statement->node_type != PT_INSERT)
     {
@@ -8713,25 +8716,6 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
       int n_casts = 0;
       bool is_view_attr;
 
-      if (db_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
-	  && DB_IS_NULL (&db_attr->default_value.value))
-	{
-	  /* the attribute takes the DEFAULT of the attribute it selects. The real class gives its own to an attribute
-	   * that the translated statement leaves out, unless it has to go in as a value of an attribute on the way;
-	   * that of a view on the way has to be given here. */
-	  default_attr = mq_fetch_default_attribute (parser, db_obj, name, &is_view_attr, casts, &n_casts);
-	  if (default_attr == NULL)
-	    {
-	      continue;
-	    }
-	  if (!is_view_attr
-	      && ((default_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
-		   && DB_IS_NULL (&default_attr->default_value.value)) || n_casts == 0))
-	    {
-	      continue;
-	    }
-	}
-
       for (attr = attr_list; attr; attr = attr->next)
 	{
 	  if (pt_str_compare (name, attr->info.name.original, CASE_INSENSITIVE) == 0)
@@ -8741,6 +8725,25 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
       if (!attr)
 	{
+	  if (db_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
+	      && DB_IS_NULL (&db_attr->default_value.value))
+	    {
+	      /* the attribute takes the DEFAULT of the attribute it selects. The real class gives its own to an
+	       * attribute that the translated statement leaves out, unless it has to go in as a value of an attribute
+	       * on the way; that of a view on the way has to be given here. */
+	      default_attr = mq_lookup_default_attribute (&lookup, db_obj, db_attr, &is_view_attr, casts, &n_casts);
+	      if (default_attr == NULL)
+		{
+		  continue;
+		}
+	      if (!is_view_attr
+		  && ((default_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
+		       && DB_IS_NULL (&default_attr->default_value.value)) || n_casts == 0))
+		{
+		  continue;
+		}
+	    }
+
 	  /* create attribute & default value and update rest_lists */
 	  attr = parser_new_node (parser, PT_NAME);
 	  if (!attr)
@@ -8808,6 +8811,8 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
+  mq_clear_default_lookup (&lookup);
+
   if (!rest_attrs || !rest_values)
     {
       /* nothing to do */
@@ -8840,6 +8845,7 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
   return statement;
 
 error:
+  mq_clear_default_lookup (&lookup);
   if (rest_attrs)
     {
       parser_free_tree (parser, rest_attrs);

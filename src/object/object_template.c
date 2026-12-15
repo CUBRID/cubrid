@@ -1333,8 +1333,8 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 		       * as a value of an attribute on the way; a virtual class on
 		       * the way does not
 		       */
-		      default_att = mq_fetch_default_attribute (NULL, template_ptr->classobj, att->header.name,
-								&is_view_attr, casts, &n_casts);
+		      default_att = mq_fetch_default_attribute (NULL, template_ptr->classobj, att, &is_view_attr, casts,
+								&n_casts);
 		      if (default_att == NULL
 			  || (!is_view_attr && (DB_IS_NULL (&default_att->default_value.value) || n_casts == 0)))
 			{
