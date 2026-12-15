@@ -602,9 +602,22 @@ char *
 er_dump_call_stack_to_string (void)
 {
   string_print_output output;
-  er_dump_call_stack_internal (output);
-  const char *buffer = output.get_buffer ();
-  char *ptr = (buffer != NULL) ? strdup (buffer) : NULL;
+  char *ptr = NULL;
+
+  /* *INDENT-OFF* */
+  try
+    {
+      er_dump_call_stack_internal (output);
+      if (output.get_buffer () != NULL)
+	{
+	  ptr = strdup (output.get_buffer ());
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* out of memory: the caller logs the error without its call stack */
+    }
+  /* *INDENT-ON* */
   output.clear ();
 
   return ptr;
