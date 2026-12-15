@@ -102,3 +102,7 @@ full-tran.out >  N(ACTIVE) DBA HOST N csql
 sa2.out < [S ] ddl_audit_log=n (n)
 sa2.out < [S ] ddl_audit_log_size=NM (NM)
 sa2.out < [S*] reserved_dba_clients=N (N)
+param1.out < [S ] max_server_memory_size=NB (NB)
+param2.out < [S ] max_server_memory_size=NB (NB)
+param3.file < [S ] max_server_memory_size=NB (NB)
+sa2.out < [S ] max_server_memory_size=NB (NB)

@@ -39,7 +39,9 @@ namespace
 
   std::string brokers (const root &r)
   {
-    return r.broker_section ("WIRE", 0, "MIN_NUM_APPL_SERVER=10\nMAX_NUM_APPL_SERVER=10\nSQL_LOG=ON\n");
+    // a8's statement holds about 1.7G of parser blocks while it compiles: over the default hard limit (1G, #676)
+    return r.broker_section ("WIRE", 0, "MIN_NUM_APPL_SERVER=10\nMAX_NUM_APPL_SERVER=10\nSQL_LOG=ON\n"
+			     "APPL_SERVER_MAX_SIZE_HARD_LIMIT=4G\n");
   }
 
   typedef std::map<std::string, std::string> options;
