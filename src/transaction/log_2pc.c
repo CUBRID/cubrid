@@ -1902,7 +1902,13 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	  return state;
 	}
 
-      /* Now proceed as participant of the distributed transaction */
+      /* Now proceed as participant of the distributed transaction. From here a failure leaves the transaction active
+       * with its DBLink participants prepared: its commit or rollback hands them the outcome
+       * (log_2pc_dblink_collect_prepared ()). */
+      if (FI_TEST (thread_p, FI_TEST_DBLINK_2PC_PREPARE_LOCAL_FAIL, 0) != NO_ERROR)
+	{
+	  return TRAN_UNACTIVE_UNKNOWN;
+	}
     }
 
   /* Restart finds the record of the saved space before the unique statistics record, or before the prepare record
@@ -3318,6 +3324,9 @@ log_2pc_dblink_collect_row (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg)
  * Note: Read before the transaction ends: its rows read 'C' only inside it, and the abort turns them back into 'P'.
  *	 Rows that cannot be read are not lost: the next restart delivers what they read then (a 'C' of a committed
  *	 transaction, or the abort of a 'P').
+ *	 A transaction whose own prepare failed after its participants prepared (log_2pc_prepare_global_tran ()) is
+ *	 still active, and its participants have left its DBLink list already: it is read the same way, by its gtrid.
+ *	 Any other transaction with a gtrid has no row (log_2pc_commit_first_phase () ends its own rows).
  */
 void
 log_2pc_dblink_collect_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_DBLINK_PREPARED * prepared)
@@ -3325,7 +3334,7 @@ log_2pc_dblink_collect_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2
   memset (prepared, 0, sizeof (LOG_2PC_DBLINK_PREPARED));
   prepared->gtrid = LOG_2PC_NULL_GTRID;
 
-  if (!LOG_ISTRAN_2PC_PREPARE (tdes) || tdes->gtrid == LOG_2PC_NULL_GTRID)
+  if (tdes->gtrid == LOG_2PC_NULL_GTRID || !(LOG_ISTRAN_2PC_PREPARE (tdes) || LOG_ISTRAN_ACTIVE (tdes)))
     {
       return;
     }
@@ -3347,9 +3356,15 @@ log_2pc_dblink_collect_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2
  *
  * return: nothing
  *
- *   tdes(in): the transaction, after its local commit or abort and before log_complete ()
+ *   tdes(in): the transaction, after its local commit and before log_complete (), or after log_complete () of its
+ *	       abort
  *   prepared(in/out): from log_2pc_dblink_collect_prepared (); freed here
  *   state(in): what the local commit or abort ended with
+ *
+ * Note: The decision must be durable before a participant gets it. A commit is, once its commit record is flushed.
+ *	 An abort is only once its abort record is: before, a crash brings the transaction back prepared, and the
+ *	 outside coordinator could still commit it while the participants have rolled back. log_complete () writes the
+ *	 abort record, so the abort comes here after it.
  */
 void
 log_2pc_dblink_end_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_DBLINK_PREPARED * prepared,
@@ -3368,6 +3383,10 @@ log_2pc_dblink_end_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_D
 	}
       else if (state == TRAN_UNACTIVE_ABORTED)
 	{
+	  /* the abort record of log_complete (): a crash after this point finds the transaction aborted, and its rows
+	   * back at 'P', which the restart turns into an abort */
+	  logpb_force_flush_pages (thread_p);
+	  FI_TEST (thread_p, FI_TEST_DBLINK_2PC_CRASH_BEFORE_ABORT_DELIVERY, 0);
 	  log_2pc_dblink_deliver_decision (thread_p, tdes, prepared->gtrid, false, prepared->count,
 					   (DBLINK_CONN_INFO *) prepared->participants);
 	}

@@ -6088,10 +6088,11 @@ log_abort (THREAD_ENTRY * thread_p, int tran_index)
       log_2pc_dblink_collect_prepared (thread_p, tdes, &dblink_prepared);
 #endif
       state = log_abort_local (thread_p, tdes, true);
+      state = log_complete (thread_p, tdes, LOG_ABORT, LOG_NEED_NEWTRID, LOG_NEED_TO_WRITE_EOT_LOG);
 #if defined (CCI_XA)
+      /* after the abort record: the participants roll back only once the abort is durable */
       log_2pc_dblink_end_prepared (thread_p, tdes, &dblink_prepared, state);
 #endif
-      state = log_complete (thread_p, tdes, LOG_ABORT, LOG_NEED_NEWTRID, LOG_NEED_TO_WRITE_EOT_LOG);
     }
 
   perfmon_inc_stat (thread_p, PSTAT_TRAN_NUM_ROLLBACKS);
