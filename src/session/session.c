@@ -85,7 +85,6 @@ session_noop_pthread_mutex_lock (void)
 #define pthread_mutex_lock(a)   session_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* not SERVER_MODE */
 
 #define SESSIONS_HASH_SIZE 1000
@@ -434,7 +433,9 @@ session_state_uninit (void *st)
   PREPARED_STATEMENT *pcurent = NULL, *pnext = NULL;
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
   SESSION_QUERY_ENTRY *qcurent = NULL, *qnext = NULL;
+#if defined (SESSION_DEBUG)
   int cnt = 0;
+#endif
 
   if (session == NULL)
     {
@@ -498,7 +499,9 @@ session_state_uninit (void *st)
       session_free_sentry_data (thread_p, qcurent);
       free_and_init (qcurent);
       qcurent = qnext;
+#if defined (SESSION_DEBUG)
       cnt++;
+#endif
     }
   session->queries = NULL;
 
@@ -913,7 +916,7 @@ int
 session_state_destroy (THREAD_ENTRY * thread_p, const SESSION_ID id, bool is_keep_session)
 {
   SESSION_STATE *session_p;
-  int error = NO_ERROR, success = 0;
+  int error = NO_ERROR;
 
 #if defined (SESSION_DEBUG)
   er_log_debug (ARG_FILE_LINE, "removing session %u", id);
@@ -1079,7 +1082,7 @@ session_remove_expired_sessions (THREAD_ENTRY * thread_p)
 #define EXPIRED_SESSION_BUFFER_SIZE 1024
   session_hashmap_iterator it = { thread_p, sessions.states_hashmap };
   SESSION_STATE *state = NULL;
-  int err = NO_ERROR, success = 0;
+  int err = NO_ERROR;
   bool is_expired = false;
   SESSION_INFO active_sessions;
   SESSION_ID expired_sid_buffer[EXPIRED_SESSION_BUFFER_SIZE];
@@ -2618,7 +2621,7 @@ qentry_to_sentry (QMGR_QUERY_ENTRY * qentry_p)
 static int
 session_preserve_temporary_files (THREAD_ENTRY * thread_p, SESSION_QUERY_ENTRY * qentry_p)
 {
-  QMGR_TEMP_FILE *tfile_vfid_p = NULL, *temp = NULL;
+  QMGR_TEMP_FILE *tfile_vfid_p = NULL;
 
   if (qentry_p == NULL)
     {
@@ -2643,7 +2646,6 @@ session_preserve_temporary_files (THREAD_ENTRY * thread_p, SESSION_QUERY_ENTRY *
 		  tfile_vfid_p->preserved = true;
 		}
 	    }
-	  temp = tfile_vfid_p;
 	  tfile_vfid_p = tfile_vfid_p->next;
 	}
     }
@@ -3530,10 +3532,12 @@ session_get_load_session (THREAD_ENTRY * thread_p, REFPTR (load_session, load_se
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
 /* session_destroy_attached_sessions () at the end of the session itself, when every connection's share goes */
 static const int SESSION_STREAM_ALL_CLIENTS = -1;
 /* session_take_stream_session () for a stream of any transaction; no transaction has this index */
 static const int SESSION_STREAM_ANY_TRAN = -2;
+#endif /* SERVER_MODE */
 
 /*
  * session_stream_client_id () - The connection a stream session or a handle belongs to
@@ -3775,7 +3779,6 @@ session_use_stream_session (THREAD_ENTRY * thread_p, REFPTR (stream_session, str
 			    struct session_state **held)
 {
   SESSION_STATE *state_p = NULL;
-  int client_id = session_stream_client_id (thread_p);
   int error_code = NO_ERROR;
 
   stream_session_ref_ptr = NULL;

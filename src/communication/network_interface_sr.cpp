@@ -1634,7 +1634,7 @@ slocator_repl_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   int num_objs;
   char *packed_desc = NULL;
   int packed_desc_size;
-  LC_COPYAREA_MANYOBJS *mobjs, *reply_mobjs;
+  LC_COPYAREA_MANYOBJS *reply_mobjs;
   char *desc_ptr = NULL;
   int desc_size;
 
@@ -1689,7 +1689,6 @@ slocator_repl_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       else
 	{
 	  locator_unpack_copy_area_descriptor (num_objs, copy_area, packed_desc, -1);
-	  mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copy_area);
 
 	  if (content_size > 0)
 	    {
@@ -2183,7 +2182,6 @@ slocator_fetch_all_reference_lockset (THREAD_ENTRY *thread_p, unsigned int rid, 
   char *ptr;
   int num_objs = 0;
   char *packed = NULL;
-  int packed_size;
   int send_size = 0;
 
   ptr = or_unpack_oid (request, &oid);
@@ -2211,7 +2209,6 @@ slocator_fetch_all_reference_lockset (THREAD_ENTRY *thread_p, unsigned int rid, 
       send_size = locator_pack_lockset (lockset, true, true);
 
       packed = lockset->packed;
-      packed_size = lockset->packed_size;
 
       if (!packed)
 	{
@@ -2951,9 +2948,8 @@ slogtb_reset_isolation (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   int isolation, error_code;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *ptr;
 
-  ptr = or_unpack_int (request, &isolation);
+  (void) or_unpack_int (request, &isolation);
 
   error_code = (int) xlogtb_reset_isolation (thread_p, (TRAN_ISOLATION) isolation);
 
@@ -3178,9 +3174,8 @@ slog_drop_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   int error;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *ptr;
 
-  ptr = or_unpack_string_nocopy (request, &locator);
+  (void) or_unpack_string_nocopy (request, &locator);
 
   error = xtx_drop_lob_locator (thread_p, locator);
   if (error != NO_ERROR)
@@ -3573,7 +3568,6 @@ shf_heap_reclaim_addresses (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   HFID hfid;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *ptr = NULL;
 
   if (boot_can_compact (thread_p) == false)
     {
@@ -3584,7 +3578,7 @@ shf_heap_reclaim_addresses (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
       return;
     }
 
-  ptr = or_unpack_hfid (request, &hfid);
+  (void) or_unpack_hfid (request, &hfid);
 
   error = xheap_reclaim_addresses (thread_p, &hfid);
   if (error != NO_ERROR)
@@ -3641,12 +3635,11 @@ void
 sfile_apply_tde_to_class_files (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   int error;
-  char *ptr;
   OID class_oid;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
-  ptr = or_unpack_oid (request, &class_oid);
+  (void) or_unpack_oid (request, &class_oid);
 
   error = xfile_apply_tde_to_class_files (thread_p, &class_oid);
   if (error != NO_ERROR)
@@ -3654,7 +3647,7 @@ sfile_apply_tde_to_class_files (THREAD_ENTRY *thread_p, unsigned int rid, char *
       (void) return_error_to_client (thread_p, rid);
     }
 
-  ptr = or_pack_errcode (reply, error);
+  (void) or_pack_errcode (reply, error);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
@@ -3721,11 +3714,10 @@ stde_get_data_keys (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 void
 stde_is_loaded (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
-  char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
-  ptr = or_pack_int (reply, tde_is_loaded ());
+  (void) or_pack_int (reply, tde_is_loaded ());
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
@@ -3830,12 +3822,11 @@ void
 stde_change_mk_on_server (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   int error;
-  char *ptr;
   int mk_index;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
-  ptr = or_unpack_int (request, &mk_index);
+  (void) or_unpack_int (request, &mk_index);
 
   error = xtde_change_mk_without_flock (thread_p, mk_index);
   if (error != NO_ERROR)
@@ -3843,7 +3834,7 @@ stde_change_mk_on_server (THREAD_ENTRY *thread_p, unsigned int rid, char *reques
       (void) return_error_to_client (thread_p, rid);
     }
 
-  ptr = or_pack_errcode (reply, error);
+  (void) or_pack_errcode (reply, error);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
@@ -3925,12 +3916,10 @@ void
 stran_server_abort (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   TRAN_STATE state;
-  bool should_conn_reset = false, has_updated;
+  bool should_conn_reset = false;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
-
-  has_updated = logtb_has_updated (thread_p);
 
   state = stran_server_abort_internal (thread_p, rid, &should_conn_reset);
 
@@ -4669,6 +4658,7 @@ sboot_notify_unregister_client (THREAD_ENTRY *thread_p, unsigned int rid, char *
 
   r = rmutex_unlock (thread_p, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 }
 
 /*
@@ -5004,11 +4994,10 @@ sboot_notify_ha_log_applier_state (THREAD_ENTRY *thread_p, unsigned int rid, cha
 {
   int i, status;
   HA_LOG_APPLIER_STATE state;
-  char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
-  ptr = or_unpack_int (request, &i);
+  (void) or_unpack_int (request, &i);
   state = (HA_LOG_APPLIER_STATE) i;
 
   if (state >= HA_LOG_APPLIER_STATE_UNREGISTERED && state <= HA_LOG_APPLIER_STATE_ERROR)
@@ -5459,7 +5448,6 @@ end:
   if (index_status == OR_ONLINE_INDEX_BUILDING_IN_PROGRESS)
     {
       // it may not be really necessary. it just help things don't go worse that client keep caching ex-lock.
-      int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
       LOCK cls_lock = lock_get_object_lock (&class_oids[0], oid_Root_class_oid);
 
       // in case of shutdown, index loader might be interrupted and got error
@@ -8340,7 +8328,6 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
   char *ptr;
   int num_objs = 0;
   char *packed = NULL;
-  int packed_size;
   int send_size = 0;
   int i;
   int malloc_size;
@@ -8423,7 +8410,6 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
       send_size = locator_pack_lockhint (found_lockhint, true);
 
       packed = found_lockhint->packed;
-      packed_size = found_lockhint->packed_size;
 
       if (!packed)
 	{
@@ -10673,9 +10659,8 @@ ses_posix_delete_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   int ret;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *ptr;
 
-  ptr = or_unpack_string_nocopy (request, &path);
+  (void) or_unpack_string_nocopy (request, &path);
 
   ret = xes_posix_delete_file (path);
   if (ret != NO_ERROR)
@@ -10683,7 +10668,7 @@ ses_posix_delete_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
       (void) return_error_to_client (thread_p, rid);
     }
 
-  ptr = or_pack_int (reply, ret);
+  (void) or_pack_int (reply, ret);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
@@ -10805,9 +10790,8 @@ ses_posix_get_file_size (THREAD_ENTRY *thread_p, unsigned int rid, char *request
   off_t file_size;
   OR_ALIGNED_BUF (OR_INT64_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *ptr;
 
-  ptr = or_unpack_string_nocopy (request, &path);
+  (void) or_unpack_string_nocopy (request, &path);
 
   file_size = xes_posix_get_file_size (path);
   if (file_size < 0)
@@ -10815,7 +10799,7 @@ ses_posix_get_file_size (THREAD_ENTRY *thread_p, unsigned int rid, char *request
       (void) return_error_to_client (thread_p, rid);
     }
 
-  ptr = or_pack_int64 (reply, (INT64) file_size);
+  (void) or_pack_int64 (reply, (INT64) file_size);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
@@ -11073,7 +11057,6 @@ ssession_set_row_count (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   int row_count = 0;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *ptr = NULL;
 
   (void) or_unpack_int (request, &row_count);
 
@@ -11083,7 +11066,7 @@ ssession_set_row_count (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
       (void) return_error_to_client (thread_p, rid);
     }
 
-  ptr = or_pack_int (reply, err);
+  (void) or_pack_int (reply, err);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
@@ -11102,7 +11085,6 @@ ssession_get_row_count (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   int row_count = 0;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *ptr = NULL;
 
   err = xsession_get_row_count (thread_p, &row_count);
   if (err != NO_ERROR)
@@ -11110,7 +11092,7 @@ ssession_get_row_count (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
       (void) return_error_to_client (thread_p, rid);
     }
 
-  ptr = or_pack_int (reply, row_count);
+  (void) or_pack_int (reply, row_count);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
@@ -11185,7 +11167,6 @@ ssession_reset_cur_insert_id (THREAD_ENTRY *thread_p, unsigned int rid, char *re
   int err = NO_ERROR;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *ptr = NULL;
 
   err = xsession_reset_cur_insert_id (thread_p);
   if (err != NO_ERROR)
@@ -11193,7 +11174,7 @@ ssession_reset_cur_insert_id (THREAD_ENTRY *thread_p, unsigned int rid, char *re
       (void) return_error_to_client (thread_p, rid);
     }
 
-  ptr = or_pack_int (reply, err);
+  (void) or_pack_int (reply, err);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
@@ -12174,6 +12155,7 @@ sboot_get_locales_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
     }
 
   assert (found_coll == collation_cnt);
+  (void) found_coll;
 
   for (i = 0; i < lang_cnt; i++)
     {
@@ -12226,6 +12208,7 @@ sboot_get_locales_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 	  ptr = or_pack_string_with_length (ptr, lc->coll.checksum, len_str);
 	}
       assert (found_coll == collation_cnt);
+      (void) found_coll;
 
       /* pack locale information : */
       for (i = 0; i < lang_cnt; i++)
@@ -13944,6 +13927,7 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
 	      r = rmutex_unlock (NULL, &prev_conn->rmutex);
 	      assert (r == NO_ERROR);
+	      (void) r;
 	    }
 	}
 
@@ -14096,12 +14080,9 @@ scdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   LOG_LSA next_lsa;
 
   int total_length;
-  char *log_info_list;
   int error_code = NO_ERROR;
   int num_log_info;
   LOG_EXTRACT_LSA_MATCH lsa_match;
-
-  int rc;
 
   /* CBRD-27436: unguarded -- a client could skip CDC_START_SESSION entirely
    * and reach it directly (see scdc_find_lsa()). */
@@ -14295,7 +14276,6 @@ sflashback_get_summary (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   int error_code = NO_ERROR;
   char *ptr;
   char *aligned_ptr;
-  char *start_ptr;
 
   char *num_ptr;		//pointer in which 'number of summary' is located
   int tmp_num = 0;
@@ -14544,9 +14524,7 @@ sflashback_get_loginfo (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 
   int error_code = NO_ERROR;
   char *ptr;
-  char *start_ptr;
 
-  int threshold_to_remove_archive = 0;
   bool request_begun = false;
 
   FLASHBACK_LOGINFO_CONTEXT context = { -1, NULL, LSA_INITIALIZER, LSA_INITIALIZER, 0, 0, false, 0, OID_INITIALIZER,

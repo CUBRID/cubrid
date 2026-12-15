@@ -199,7 +199,6 @@ mmap_called (void *m, void *ptr, MMAP_TRACE_H * h)
 static void
 munmap_is_to_be_called (void *m, void *ptr, MMAP_TRACE_H * h)
 {
-  HL_MSPACE *hms = mspace2hlmspace (m);
   assert (h->ptr == ptr);
   MMAP_TRACE_H_REMOVE (h);
 }

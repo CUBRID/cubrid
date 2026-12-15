@@ -2031,6 +2031,7 @@ namespace cubthread
 	    // reservation; the queued continuation will retry on the next dispatch trigger.
 	    bool has_thread = request_worker_retirement (worker_p);
 	    assert (!has_thread);
+	    (void) has_thread;
 	    erase_worker (worker_p, ulock);
 	  }
 	else

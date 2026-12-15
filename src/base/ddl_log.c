@@ -634,7 +634,6 @@ logddl_file_copy (char *src_file, char *dest_file)
 static int
 logddl_make_copy_filename (T_APP_NAME app_name, const char *file_full_path, char *copy_filename, size_t buf_size)
 {
-  const char *env_root = NULL;
   char time[TIME_STRING_SIZE] = { 0 };
   const char *name_tmp = NULL;
   int retval = 0;
@@ -644,7 +643,7 @@ logddl_make_copy_filename (T_APP_NAME app_name, const char *file_full_path, char
       return -1;
     }
 
-  env_root = envvar_root ();
+  (void) envvar_root ();
   logddl_get_current_date_time_string (time, TIME_STRING_SIZE);
 
   name_tmp = strrchr (file_full_path, PATH_SEPARATOR);
@@ -1353,7 +1352,7 @@ logddl_get_current_date_time_string (char *buf, size_t size)
 static int
 logddl_get_time_string (char *buf, struct timeval *time_val)
 {
-  struct tm tm, *tm_p;
+  struct tm tm;
   time_t sec;
   int millisec;
 
@@ -1373,7 +1372,7 @@ logddl_get_time_string (char *buf, struct timeval *time_val)
       millisec = time_val->tv_usec / 1000;
     }
 
-  tm_p = localtime_r (&sec, &tm);
+  (void) localtime_r (&sec, &tm);
   tm.tm_mon++;
 
   buf[0] = ((tm.tm_year % 100) / 10) + '0';

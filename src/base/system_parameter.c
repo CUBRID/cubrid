@@ -11063,8 +11063,9 @@ prm_tune_parameters (void)
   SYSPRM_PARAM *query_cache_size_in_pages_prm;
   SYSPRM_PARAM *ha_mode_prm;
   SYSPRM_PARAM *ha_server_state_prm;
+#if !defined (SA_MODE) && !defined (WINDOWS)
   SYSPRM_PARAM *auto_restart_server_prm;
-  SYSPRM_PARAM *log_background_archiving_prm;
+#endif /* !SA_MODE && !WINDOWS */
   SYSPRM_PARAM *ha_node_list_prm;
   SYSPRM_PARAM *max_log_archives_prm;
   SYSPRM_PARAM *force_remove_log_archives_prm;
@@ -11104,8 +11105,9 @@ prm_tune_parameters (void)
 
   ha_mode_prm = GET_PRM (PRM_ID_HA_MODE);
   ha_server_state_prm = GET_PRM (PRM_ID_HA_SERVER_STATE);
+#if !defined (SA_MODE) && !defined (WINDOWS)
   auto_restart_server_prm = GET_PRM (PRM_ID_AUTO_RESTART_SERVER);
-  log_background_archiving_prm = GET_PRM (PRM_ID_LOG_BACKGROUND_ARCHIVING);
+#endif /* !SA_MODE && !WINDOWS */
   ha_node_list_prm = GET_PRM (PRM_ID_HA_NODE_LIST);
   max_log_archives_prm = GET_PRM (PRM_ID_LOG_MAX_ARCHIVES);
   force_remove_log_archives_prm = GET_PRM (PRM_ID_FORCE_REMOVE_LOG_ARCHIVES);
@@ -11379,9 +11381,6 @@ prm_tune_parameters (void)
   SYSPRM_PARAM *max_plan_cache_entries_prm;
   SYSPRM_PARAM *ha_node_list_prm;
   SYSPRM_PARAM *ha_mode_prm;
-  SYSPRM_PARAM *ha_process_dereg_confirm_interval_in_msecs_prm;
-  SYSPRM_PARAM *ha_max_process_dereg_confirm_prm;
-  SYSPRM_PARAM *shutdown_wait_time_in_secs_prm;
   SYSPRM_PARAM *ha_copy_log_timeout_prm;
   SYSPRM_PARAM *ha_check_disk_failure_interval_prm;
   SYSPRM_PARAM *test_mode_prm;
@@ -11395,9 +11394,6 @@ prm_tune_parameters (void)
   ha_node_list_prm = GET_PRM (PRM_ID_HA_NODE_LIST);
 
   ha_mode_prm = GET_PRM (PRM_ID_HA_MODE);
-  ha_process_dereg_confirm_interval_in_msecs_prm = GET_PRM (PRM_ID_HA_PROCESS_DEREG_CONFIRM_INTERVAL_IN_MSECS);
-  ha_max_process_dereg_confirm_prm = GET_PRM (PRM_ID_HA_MAX_PROCESS_DEREG_CONFIRM);
-  shutdown_wait_time_in_secs_prm = GET_PRM (PRM_ID_SHUTDOWN_WAIT_TIME_IN_SECS);
   ha_copy_log_timeout_prm = GET_PRM (PRM_ID_HA_COPY_LOG_TIMEOUT);
   ha_check_disk_failure_interval_prm = GET_PRM (PRM_ID_HA_CHECK_DISK_FAILURE_INTERVAL_IN_SECS);
   test_mode_prm = GET_PRM (PRM_ID_TEST_MODE);

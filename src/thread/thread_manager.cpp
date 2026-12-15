@@ -383,8 +383,6 @@ namespace cubthread
 
     int error_code = NO_ERROR;
 #if defined (SERVER_MODE)
-    size_t old_manager_thread_count = 0;
-
     assert (Manager != NULL);
 
     Manager->set_max_thread_count_from_config ();

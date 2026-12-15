@@ -112,9 +112,6 @@
 static bool css_Server_shutdown_inited = false;
 static struct timeval css_Shutdown_timeout = { 0, 0 };
 
-static char *css_Master_server_name = NULL;	/* database identifier */
-static int css_Master_port_id;
-static CSS_CONN_ENTRY *css_Master_conn;
 static IP_INFO *css_Server_accessible_ip_info;
 static char *ip_list_file_name = NULL;
 static char ip_file_real_path[PATH_MAX];
@@ -379,11 +376,13 @@ css_block_all_active_conn (unsigned short stop_phase)
     {
       r = rmutex_lock (NULL, &conn->rmutex);
       assert (r == NO_ERROR);
+      (void) r;
 
       if (conn->stop_phase != stop_phase)
 	{
 	  r = rmutex_unlock (NULL, &conn->rmutex);
 	  assert (r == NO_ERROR);
+	  (void) r;
 	  continue;
 	}
       css_end_server_request (conn);
@@ -395,6 +394,7 @@ css_block_all_active_conn (unsigned short stop_phase)
 
       r = rmutex_unlock (NULL, &conn->rmutex);
       assert (r == NO_ERROR);
+      (void) r;
     }
 
   END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
@@ -428,9 +428,11 @@ css_shutdown_all_conn_except_log_writer (void)
 	{
 	  r = rmutex_lock (NULL, &conn->rmutex);
 	  assert (r == NO_ERROR);
+	  (void) r;
 	  is_log_writer = (conn->stop_phase == THREAD_STOP_LOGWR);
 	  r = rmutex_unlock (NULL, &conn->rmutex);
 	  assert (r == NO_ERROR);
+	  (void) r;
 
 	  if (is_log_writer)
 	    {
@@ -438,10 +440,12 @@ css_shutdown_all_conn_except_log_writer (void)
 	    }
 	  r = rmutex_lock (NULL, &conn->cmutex);
 	  assert (r == NO_ERROR);
+	  (void) r;
 	  has_context = (conn->worker != nullptr && conn->context != nullptr);
 	  is_closed = (!has_context && IS_INVALID_SOCKET (conn->fd));
 	  r = rmutex_unlock (NULL, &conn->cmutex);
 	  assert (r == NO_ERROR);
+	  (void) r;
 
 	  if (is_closed)
 	    {
@@ -773,10 +777,12 @@ css_send_response_buffers_to_client (CSS_CONN_ENTRY *conn, unsigned int eid, int
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
   if ((require_open && conn->status != CONN_OPEN) || (!require_open && conn->status == CONN_CLOSED))
     {
       r = rmutex_unlock (NULL, &conn->rmutex);
       assert (r == NO_ERROR);
+      (void) r;
       if (deleter)
 	{
 	  deleter ();
@@ -802,6 +808,7 @@ css_send_response_buffers_to_client (CSS_CONN_ENTRY *conn, unsigned int eid, int
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   return cubconn::connection::worker::send_packet (conn, packet.data (), packet_count, retain_packet.data (),
 						   std::move (deleter), wait_time, may_wait_for_room);
@@ -1057,10 +1064,12 @@ css_send_abort_to_client (CSS_CONN_ENTRY * conn, unsigned int eid)
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
   if (conn->status != CONN_OPEN)
     {
       r = rmutex_unlock (NULL, &conn->rmutex);
       assert (r == NO_ERROR);
+      (void) r;
       return CONNECTION_CLOSED;
     }
 
@@ -1087,6 +1096,7 @@ css_send_abort_to_client (CSS_CONN_ENTRY * conn, unsigned int eid)
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   packet = { reinterpret_cast<std::byte *> (&header), sizeof (header) };
 
@@ -1180,12 +1190,14 @@ css_end_server_request (CSS_CONN_ENTRY * conn)
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   css_remove_all_unexpected_packets (conn);
   conn->status = CONN_CLOSING;
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   /* no need to make a request to connection thread */
 }
