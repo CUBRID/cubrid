@@ -592,6 +592,7 @@ oos_stats_put_second_best (OOS_HDR_STATS *oos_hdr, VPID *vpid)
     }
 }
 
+#if defined(CUBRID_UNIT_TEST_ENABLED)
 static bool
 oos_stats_get_second_best (OOS_HDR_STATS *oos_hdr, VPID *vpid)
 {
@@ -608,6 +609,7 @@ oos_stats_get_second_best (OOS_HDR_STATS *oos_hdr, VPID *vpid)
 
   return true;
 }
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 // ****************************************************************************
 // OOS Bestspace — find page in bestspace (hash + best[])

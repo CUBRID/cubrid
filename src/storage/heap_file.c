@@ -1264,8 +1264,6 @@ STATIC_INLINE int heap_copy_header_stats (THREAD_ENTRY * thread_p, PAGE_PTR page
 #endif /* ENABLE_UNUSED_FUNCTION */
 STATIC_INLINE HEAP_CHAIN *heap_get_chain_ptr (THREAD_ENTRY * thread_p, PAGE_PTR page_heap)
   __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE int heap_copy_chain (THREAD_ENTRY * thread_p, PAGE_PTR page_heap, HEAP_CHAIN * chain)
-  __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int heap_get_last_vpid (THREAD_ENTRY * thread_p, const HFID * hfid, VPID * last_vpid)
   __attribute__ ((ALWAYS_INLINE));
 
@@ -3352,28 +3350,6 @@ heap_get_chain_ptr (THREAD_ENTRY * thread_p, PAGE_PTR page_heap)
       return NULL;
     }
   return (HEAP_CHAIN *) recdes.data;
-}
-
-/*
- * heap_copy_chain () - Copy chain from heap page
- *
- * return	  : Error code
- * page_heap (in) : Heap page
- * chain (out)	  : Heap chain
- */
-STATIC_INLINE int
-heap_copy_chain (THREAD_ENTRY * thread_p, PAGE_PTR page_heap, HEAP_CHAIN * chain)
-{
-  RECDES recdes;
-
-  if (spage_get_record (thread_p, page_heap, HEAP_HEADER_AND_CHAIN_SLOTID, &recdes, PEEK) != S_SUCCESS)
-    {
-      assert_release (false);
-      return ER_FAILED;
-    }
-  assert (recdes.length >= (int) sizeof (*chain));
-  memcpy (chain, recdes.data, sizeof (*chain));
-  return NO_ERROR;
 }
 
 /*

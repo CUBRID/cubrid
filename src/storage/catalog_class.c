@@ -175,7 +175,6 @@ static int catcls_convert_attr_id_to_name (THREAD_ENTRY * thread_p, OR_BUF * orb
 static void catcls_apply_component_type (OR_VALUE * value_p, int type);
 static int catcls_resolution_space (int name_space);
 static void catcls_apply_resolutions (OR_VALUE * value_p, OR_VALUE * resolution_p);
-static int catcls_replace_entry_oid (THREAD_ENTRY * thread_p, OID * entry_class_oid, OID * entry_new_oid);
 static int catcls_get_or_value_from_partition (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VALUE * value_p);
 static int catcls_filter_attflag (int or_flags);
 
@@ -385,37 +384,6 @@ catcls_remove_entry (THREAD_ENTRY * thread_p, OID * class_oid_p)
   if (catcls_Class_oid_to_oid_hash_table)
     {
       mht_rem (catcls_Class_oid_to_oid_hash_table, class_oid_p, catcls_free_entry_kv, NULL);
-    }
-
-  return NO_ERROR;
-}
-
-/*
- * catcls_replace_entry_oid () - replace entry OID
- *   return: error code
- *   thread_p(in): thread entry
- *   entry_class_oid(in): entry class OID
- *   entry_new_oid(in): entry new OID
- */
-int
-catcls_replace_entry_oid (THREAD_ENTRY * thread_p, OID * entry_class_oid, OID * entry_new_oid)
-{
-  CATCLS_ENTRY *entry_p;
-
-  assert (csect_check_own (thread_p, CSECT_CT_OID_TABLE) == 1);
-
-  if (catcls_Class_oid_to_oid_hash_table)
-    {
-      entry_p = (CATCLS_ENTRY *) mht_get (catcls_Class_oid_to_oid_hash_table, (void *) entry_class_oid);
-      if (entry_p != NULL)
-	{
-	  COPY_OID (&entry_p->oid, entry_new_oid);
-	  return NO_ERROR;
-	}
-      else
-	{
-	  return ER_FAILED;
-	}
     }
 
   return NO_ERROR;

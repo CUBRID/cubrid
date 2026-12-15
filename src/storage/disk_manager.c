@@ -441,14 +441,13 @@ STATIC_INLINE void disk_stab_cursor_set_at_end (const DISK_VOLUME_HEADER * volhe
   __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void disk_stab_cursor_set_at_start (const DISK_VOLUME_HEADER * volheader, DISK_STAB_CURSOR * cursor)
   __attribute__ ((ALWAYS_INLINE));
+#if !defined (NDEBUG)
 STATIC_INLINE int disk_stab_cursor_compare (const DISK_STAB_CURSOR * first_cursor,
 					    const DISK_STAB_CURSOR * second_cursor) __attribute__ ((ALWAYS_INLINE));
+#endif /* !NDEBUG */
 STATIC_INLINE void disk_stab_cursor_check_valid (const DISK_STAB_CURSOR * cursor) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE bool disk_stab_cursor_is_bit_set (const DISK_STAB_CURSOR * cursor) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void disk_stab_cursor_set_bit (DISK_STAB_CURSOR * cursor) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE void disk_stab_cursor_clear_bit (DISK_STAB_CURSOR * cursor) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE int disk_stab_cursor_get_bit_index_in_page (const DISK_STAB_CURSOR * cursor)
-  __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE SECTID disk_stab_cursor_get_sectid (const DISK_STAB_CURSOR * cursor) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int disk_stab_cursor_fix (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor,
 					PGBUF_LATCH_MODE latch_mode) __attribute__ ((ALWAYS_INLINE));
@@ -463,7 +462,6 @@ static int disk_stab_iterate_units_all (THREAD_ENTRY * thread_p, const DISK_VOLU
 					PGBUF_LATCH_MODE mode, DISK_STAB_UNIT_FUNC f_unit, void *f_unit_args);
 static int disk_stab_dump_unit (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor, bool * stop, void *args);
 static int disk_stab_count_free (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor, bool * stop, void *args);
-static int disk_stab_has_used (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor, bool * stop, void *args);
 static int disk_stab_set_bits_contiguous (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor, bool * stop, void *args);
 
 /************************************************************************/
@@ -535,8 +533,10 @@ static void disk_cache_final (void);
 STATIC_INLINE bool disk_is_valid_volid (VOLID volid) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE DB_VOLPURPOSE disk_get_volpurpose (VOLID volid) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE DB_VOLTYPE disk_get_voltype (VOLID volid) __attribute__ ((ALWAYS_INLINE));
+#if !defined (NDEBUG)
 STATIC_INLINE bool disk_compatible_type_and_purpose (DB_VOLTYPE type, DB_VOLPURPOSE purpose)
   __attribute__ ((ALWAYS_INLINE));
+#endif /* !NDEBUG */
 STATIC_INLINE void disk_check_own_reserve_for_purpose (DB_VOLPURPOSE purpose) __attribute__ ((ALWAYS_INLINE));
 static DISK_ISVALID disk_check_volume (THREAD_ENTRY * thread_p, INT16 volid, bool repair);
 
@@ -2714,50 +2714,6 @@ exit:
   return error_code;
 }
 
-/*
- * disk_volume_is_empty () - Check whether a disk volume is empty.
- *
- * return        : true if the volume does not exist or is empty (no data),
- *                 false if the volume exists and contains data
- * thread_p (in) : thread entry
- * volid (in)    : volume identifier
- */
-static bool
-disk_volume_is_empty (THREAD_ENTRY * thread_p, VOLID volid)
-{
-  DISK_VOLUME_HEADER *volheader = NULL;
-  DISK_STAB_CURSOR start_cursor = DISK_STAB_CURSOR_INITIALIZER;
-  DISK_STAB_CURSOR end_cursor = DISK_STAB_CURSOR_INITIALIZER;
-  PAGE_PTR pgptr = NULL;
-  bool has_used = true;
-
-  if (xdisk_is_volume_exist (thread_p, volid) == false)
-    {
-      return true;
-    }
-
-  if (disk_get_volheader (thread_p, volid, PGBUF_LATCH_READ, &pgptr, &volheader) != NO_ERROR)
-    {
-      assert (false);
-      er_clear ();
-
-      return false;
-    }
-
-  disk_stab_cursor_set_at_sectid (volheader, SECTOR_FROM_PAGEID (volheader->sys_lastpage) + 1, &start_cursor);
-  disk_stab_cursor_set_at_end (volheader, &end_cursor);
-
-  (void) disk_stab_iterate_units (thread_p, volheader, PGBUF_LATCH_READ, &start_cursor, &end_cursor, disk_stab_has_used,
-				  &has_used);
-
-  if (pgptr != NULL)
-    {
-      pgbuf_unfix (thread_p, pgptr);
-    }
-
-  return has_used ? false : true;
-}
-
 /************************************************************************/
 /* Disk cache section                                                   */
 /************************************************************************/
@@ -3915,6 +3871,7 @@ disk_stab_cursor_set_at_start (const DISK_VOLUME_HEADER * volheader, DISK_STAB_C
   cursor->unit = NULL;
 }
 
+#if !defined (NDEBUG)
 /*
  * disk_stab_cursor_compare () - Compare two allocation table cursors.
  *
@@ -3959,6 +3916,7 @@ disk_stab_cursor_compare (const DISK_STAB_CURSOR * first_cursor, const DISK_STAB
 
   return 0;
 }
+#endif /* !NDEBUG */
 
 /*
  * disk_stab_cursor_check_valid () - Check allocation table cursor validity.
@@ -4034,37 +3992,6 @@ disk_stab_cursor_set_bit (DISK_STAB_CURSOR * cursor)
 
   /* update if unit size is changed */
   *cursor->unit = bit64_set (*cursor->unit, cursor->offset_to_bit);
-}
-
-/*
- * disk_stab_cursor_clear_bit () - Clear bit on current allocation table cursor.
- *
- * return	   : Void.
- * cursor (in/out) : Allocation table cursor.
- */
-STATIC_INLINE void
-disk_stab_cursor_clear_bit (DISK_STAB_CURSOR * cursor)
-{
-  disk_stab_cursor_check_valid (cursor);
-
-  assert (!disk_stab_cursor_is_bit_set (cursor));
-
-  /* update if unit size is changed */
-  *cursor->unit = bit64_clear (*cursor->unit, cursor->offset_to_bit);
-}
-
-/*
- * disk_stab_cursor_get_bit_index_in_page () - Get the index of cursor bit in allocation table page.
- *
- * return      : Bit index in page.
- * cursor (in) : Allocation table cursor.
- */
-STATIC_INLINE int
-disk_stab_cursor_get_bit_index_in_page (const DISK_STAB_CURSOR * cursor)
-{
-  disk_stab_cursor_check_valid (cursor);
-
-  return cursor->offset_to_unit * DISK_STAB_UNIT_BIT_COUNT + cursor->offset_to_bit;
 }
 
 /*
@@ -4368,35 +4295,6 @@ disk_stab_count_free (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor, bool *
 
   /* add zero bit count to free sectors total count */
   *nfreep += bit64_count_zeros (*cursor->unit);
-  return NO_ERROR;
-}
-
-/*
- * disk_stab_has_used () - DISK_STAB_UNIT_FUNC to determine whether at least one sector in the unit is in use
- *
- * return        : NO_ERROR
- * thread_p (in) : thread entry
- * cursor (in)   : disk sector table cursor
- * stop (out)    : output true when at least one sector in the unit is in use
- * args (out)    : output true when at least one sector in the unit is in use
- */
-static int
-disk_stab_has_used (THREAD_ENTRY * thread_p, DISK_STAB_CURSOR * cursor, bool * stop, void *args)
-{
-  bool *has_used = (bool *) args;
-
-  *has_used = false;
-
-  for (; cursor->offset_to_bit < DISK_STAB_UNIT_BIT_COUNT; cursor->offset_to_bit++, cursor->sectid++)
-    {
-      if (disk_stab_cursor_is_bit_set (cursor))
-	{
-	  *has_used = *stop = true;
-
-	  break;
-	}
-    }
-
   return NO_ERROR;
 }
 
@@ -7185,6 +7083,7 @@ end:
   return error_code;
 }
 
+#if !defined (NDEBUG)
 /*
  * disk_compatible_type_and_purpose () - is volume purpose compatible to volume type?
  *
@@ -7198,6 +7097,7 @@ disk_compatible_type_and_purpose (DB_VOLTYPE type, DB_VOLPURPOSE purpose)
   /* temporary type with permanent purpose is not compatible */
   return type == DB_PERMANENT_VOLTYPE || purpose == DB_TEMPORARY_DATA_PURPOSE;
 }
+#endif /* !NDEBUG */
 
 /*
  * disk_check_volume () - compare cache and volume and check for inconsistencies

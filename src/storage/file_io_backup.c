@@ -304,7 +304,9 @@ static FILEIO_NODE *fileio_append_queue (FILEIO_QUEUE * qp, FILEIO_NODE * node);
 
 static void fileio_page_bitmap_set (FILEIO_RESTORE_PAGE_BITMAP * page_bitmap, int page_id);
 static bool fileio_page_bitmap_is_set (FILEIO_RESTORE_PAGE_BITMAP * page_bitmap, int page_id);
+#if defined(CUBRID_DEBUG)
 static void fileio_page_bitmap_dump (FILE * out_fp, const FILEIO_RESTORE_PAGE_BITMAP * page_bitmap);
+#endif /* CUBRID_DEBUG */
 
 /*
  * fileio_create_backup_volume () - CREATE A BACKUP VOLUME (INSURE ENOUGH SPACE EXISTS)
@@ -5715,6 +5717,7 @@ fileio_page_bitmap_is_set (FILEIO_RESTORE_PAGE_BITMAP * page_bitmap, int page_id
   return is_set;
 }
 
+#if defined(CUBRID_DEBUG)
 /*
  * fileio_page_bitmap_dump - dump a page bitmap
  *   return: void
@@ -5753,3 +5756,4 @@ fileio_page_bitmap_dump (FILE * out_fp, const FILEIO_RESTORE_PAGE_BITMAP * page_
     }
   fprintf (out_fp, "\n");
 }
+#endif /* CUBRID_DEBUG */
