@@ -1580,7 +1580,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1435 Database %1$s was not copied: its stand-alone vacuum stopped before it processed the whole log, and the copy, which starts with a new log, would lose the work left in it. Check the vacuum error in the error log and run copydb again.
 
-1436 Last Error
+1436 The transaction is prepared to commit and waits for its decision: only COMMIT or ROLLBACK is accepted.
+
+1437 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

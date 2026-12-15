@@ -4262,6 +4262,8 @@ stran_server_get_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, cha
   if (success != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* no data goes with the reply: a buffer must not be sent with size 0 (css_send_reply_and_data_to_client) */
+      free_and_init (buffer);
       size = 0;
     }
 

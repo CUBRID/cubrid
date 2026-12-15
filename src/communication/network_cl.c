@@ -254,6 +254,9 @@ set_server_error (int error)
 	case ER_AU_DBA_ONLY:
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, server_error, 1, "");
 	  return server_error;
+	case ER_LOG_2PC_PREPARED_ONLY_END:
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, server_error, 0);
+	  return server_error;
 	}
       [[fallthrough]];
     default:
