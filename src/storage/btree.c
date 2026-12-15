@@ -6097,7 +6097,6 @@ xbtree_add_index (THREAD_ENTRY * thread_p, BTID * btid, TP_DOMAIN * key_type, OI
   BTREE_ROOT_HEADER root_header_info, *root_header = NULL;
   VPID root_vpid;
   PAGE_PTR page_ptr = NULL;
-  int over = 0;
 
   root_header = &root_header_info;
 
@@ -12725,6 +12724,7 @@ btree_node_mergeable (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR L_page,
   r_node_type = (r_header->node_level > 1) ? BTREE_NON_LEAF_NODE : BTREE_LEAF_NODE;
 
   assert (l_node_type == r_node_type);
+  (void) r_node_type;
 
   L_used = DB_PAGESIZE - spage_get_free_space (thread_p, L_page);
   R_used = DB_PAGESIZE - spage_get_free_space (thread_p, R_page);
@@ -13764,6 +13764,7 @@ btree_ovf_dir_find_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, OID * oid,
       entries = (BTREE_OVF_DIR_ENTRY *) dir_record.data;
       num_entries = (int) (dir_record.length / sizeof (BTREE_OVF_DIR_ENTRY));
       assert (idx >= 0 && idx < num_entries);
+      (void) num_entries;
 
       VPID_COPY (&target_vpid, &entries[idx].vpid);
 
@@ -17133,7 +17134,9 @@ btree_seq_find_oid_from_ovfl (THREAD_ENTRY * thread_p, BTID_INT * btid_int, OID 
 int
 btree_get_prefix_separator (const DB_VALUE * key1, const DB_VALUE * key2, DB_VALUE * prefix_key, TP_DOMAIN * key_domain)
 {
+#if !defined(NDEBUG)
   int c;
+#endif
   int err = NO_ERROR;
 
   assert (DB_IS_NULL (key1) || (DB_VALUE_DOMAIN_TYPE (key1) == DB_VALUE_DOMAIN_TYPE (key2)));
@@ -18157,7 +18160,6 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 
   bool flag_fence_insert = false;
   OID dummy_oid = { NULL_PAGEID, 0, 0 };
-  int leftsize, rightsize;
   VPID right_next_vpid;
   int right_max_key_len;
 
@@ -18355,11 +18357,9 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
    ***           make redo image for Q
    *******************************************************************/
   /* lower fence key for R */
-  rightsize = 0;
   j = 1;
   if (flag_fence_insert == true)
     {
-      rightsize = j;
       assert (j > 0);
       if (spage_insert_at (thread_p, R, j++, &rec) != SP_SUCCESS)
 	{
@@ -18396,8 +18396,6 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	  goto exit_on_error;
 	}
 
-      rightsize = j;
-
       assert (leftcnt + 1 > 0);
       if (spage_delete (thread_p, Q, leftcnt + 1) != leftcnt + 1)
 	{
@@ -18407,7 +18405,6 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	}
     }
 
-  leftsize = leftcnt;
   /* upper fence key for Q */
   if (flag_fence_insert == true)
     {
@@ -18418,7 +18415,6 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	  ret = ER_FAILED;
 	  goto exit_on_error;
 	}
-      leftsize++;
 
 #if !defined(NDEBUG)
       if (prm_get_integer_value (PRM_ID_ER_BTREE_DEBUG) & BTREE_DEBUG_DUMP_SIMPLE)
@@ -19031,10 +19027,8 @@ btree_split_root (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
   char recset_data_buf[IO_MAX_PAGE_SIZE + BTREE_MAX_ALIGN];
   int key_type;
   BTREE_NODE_SPLIT_INFO split_info;
-  int node_level;
   bool flag_fence_insert = false;
   OID dummy_oid = { NULL_PAGEID, 0, 0 };
-  int leftsize, rightsize;
 
   qheader = &q_header_info;
   rheader = &r_header_info;
@@ -19083,8 +19077,10 @@ btree_split_root (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
     }
 
 #if !defined(NDEBUG)
-  node_level = btree_get_node_level (thread_p, P);
-  assert (node_level >= 1);
+  {
+    int node_level = btree_get_node_level (thread_p, P);
+    assert (node_level >= 1);
+  }
 #endif
 
   pheader = btree_get_root_header (thread_p, P);
@@ -19246,7 +19242,6 @@ btree_split_root (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
   /* lower fence key for page R */
   if (flag_fence_insert == true)
     {
-      rightsize = j;
       assert (j > 0);
       if (spage_insert_at (thread_p, R, j++, &rec) != SP_SUCCESS)
 	{
@@ -19277,7 +19272,6 @@ btree_split_root (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	{
 	  goto exit_on_error;
 	}
-      rightsize = j;
 
       assert (leftcnt + 1 > 0);
       if (spage_delete (thread_p, P, leftcnt + 1) != leftcnt + 1)
@@ -19318,7 +19312,6 @@ btree_split_root (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	{
 	  goto exit_on_error;
 	}
-      leftsize = i;
 
       if (spage_delete (thread_p, P, 1) != 1)
 	{
@@ -19334,7 +19327,6 @@ btree_split_root (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	{
 	  goto exit_on_error;
 	}
-      leftsize = i;
 
 #if !defined(NDEBUG)
       if (prm_get_integer_value (PRM_ID_ER_BTREE_DEBUG) & BTREE_DEBUG_DUMP_SIMPLE)
@@ -19643,8 +19635,6 @@ btree_reflect_global_unique_statistics (THREAD_ENTRY * thread_p, GLOBAL_UNIQUE_S
 
       if (!only_active_tran || logtb_is_current_active (thread_p))
 	{
-	  int over = 0;
-
 	  /* update header information */
 	  root_header->num_nulls = unique_stat_info->unique_stats.num_nulls;
 	  root_header->num_oids = unique_stat_info->unique_stats.num_oids;
@@ -20231,7 +20221,7 @@ btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpi
   BTREE_NODE_TYPE node_type;
   NON_LEAF_REC nleaf;
   RECDES rec;
-  int est_page_size, free_space;
+  int est_page_size;
   int key_cnt = 0;
   int root_level = 0, depth = 0;
   double weight = 1.0;
@@ -20265,6 +20255,7 @@ btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpi
 
   est_page_size = (int) (DB_PAGESIZE - (SPAGE_HEADER_SIZE + sizeof (BTREE_NODE_HEADER) + SPAGE_SLOT_SIZE));
   assert (est_page_size > 0);
+  (void) est_page_size;
 
   while (node_type == BTREE_NON_LEAF_NODE)
     {
@@ -20851,12 +20842,12 @@ btree_prepare_bts (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, BTID * btid, INDX_
 #if !defined(NDEBUG)
   if (DB_VALUE_TYPE (&kv_range->key1) == DB_TYPE_MIDXKEY)
     {
-      midxkey = db_get_midxkey (&kv_range->key1);
+      DB_MIDXKEY *midxkey = db_get_midxkey (&kv_range->key1);
       assert (midxkey->ncolumns == midxkey->domain->precision);
     }
   if (DB_VALUE_TYPE (&kv_range->key2) == DB_TYPE_MIDXKEY)
     {
-      midxkey = db_get_midxkey (&kv_range->key2);
+      DB_MIDXKEY *midxkey = db_get_midxkey (&kv_range->key2);
       assert (midxkey->ncolumns == midxkey->domain->precision);
     }
 #endif
@@ -20975,7 +20966,6 @@ btree_prepare_bts (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, BTID * btid, INDX_
 static int
 btree_scan_update_range (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, key_val_range * kv_range)
 {
-  DB_MIDXKEY *midxkey = NULL;
   DB_VALUE *swap_key = NULL;
 
   /* Assert expected arguments. */
@@ -21008,12 +20998,12 @@ btree_scan_update_range (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, key_val_rang
 #if !defined(NDEBUG)
   if (DB_VALUE_TYPE (&kv_range->key1) == DB_TYPE_MIDXKEY)
     {
-      midxkey = db_get_midxkey (&kv_range->key1);
+      DB_MIDXKEY *midxkey = db_get_midxkey (&kv_range->key1);
       assert (midxkey->ncolumns == midxkey->domain->precision);
     }
   if (DB_VALUE_TYPE (&kv_range->key2) == DB_TYPE_MIDXKEY)
     {
-      midxkey = db_get_midxkey (&kv_range->key2);
+      DB_MIDXKEY *midxkey = db_get_midxkey (&kv_range->key2);
       assert (midxkey->ncolumns == midxkey->domain->precision);
     }
 #endif
@@ -21142,11 +21132,8 @@ btree_find_next_index_record (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
 static int
 btree_find_next_index_record_holding_current (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, RECDES * peek_rec)
 {
-  RECDES rec;
   int ret = NO_ERROR;
   PAGE_PTR first_page = bts->C_page;
-
-  rec.data = NULL;
 
   /*
    * Assumptions : last accessed leaf page is fixed.
@@ -22078,7 +22065,6 @@ btree_get_next_key_info (THREAD_ENTRY * thread_p, BTID * btid, BTREE_SCAN * bts,
 {
   int error_code = NO_ERROR;
   SCAN_CODE result = S_SUCCESS;
-  int oid_size;
   OID class_oid, oid;
   BTREE_SEARCH search_result = BTREE_KEY_NOTFOUND;
 
@@ -22173,8 +22159,6 @@ btree_get_next_key_info (THREAD_ENTRY * thread_p, BTID * btid, BTREE_SCAN * bts,
       result = S_END;
       goto end;
     }
-
-  oid_size = BTREE_IS_UNIQUE (bts->btid_int.unique_pk) ? 2 * OR_OID_SIZE : OR_OID_SIZE;
 
   /* C_page should be already loaded */
   assert (bts->C_page != NULL);
@@ -23058,7 +23042,6 @@ btree_rv_roothdr_undo_update (THREAD_ENTRY * thread_p, LOG_RCV * recv)
 
   if (root_header != NULL)
     {
-      int over = 0;
       long long delta;
 
       num_nulls = (unsigned int) root_header->num_nulls;
@@ -23272,6 +23255,7 @@ btree_rv_nodehdr_undo_insert (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   pg_slotid = spage_delete (thread_p, recv->pgptr, HEADER);
 
   assert (pg_slotid != NULL_SLOTID);
+  (void) pg_slotid;
 
   pgbuf_set_dirty (thread_p, recv->pgptr, DONT_FREE);
 
@@ -23371,6 +23355,7 @@ btree_rv_noderec_undo_insert (THREAD_ENTRY * thread_p, LOG_RCV * recv)
   pg_slotid = spage_delete_for_recovery (thread_p, recv->pgptr, slotid);
 
   assert (pg_slotid != NULL_SLOTID);
+  (void) pg_slotid;
 
   pgbuf_set_dirty (thread_p, recv->pgptr, DONT_FREE);
 
@@ -25507,7 +25492,6 @@ static int
 btree_verify_nonleaf_node (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR page_ptr)
 {
   BTREE_NODE_HEADER *header = NULL;
-  TP_DOMAIN *key_domain;
   int key_cnt;
   int i;
   int offset;
@@ -25520,8 +25504,6 @@ btree_verify_nonleaf_node (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PT
 
   assert_release (btid_int != NULL);
   assert_release (page_ptr != NULL);
-
-  key_domain = btid_int->key_type;
 
   key_cnt = btree_node_number_of_keys (thread_p, page_ptr);
   assert_release (key_cnt >= 1);
@@ -25602,7 +25584,6 @@ static int
 btree_verify_leaf_node (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR page_ptr)
 {
   BTREE_NODE_HEADER *header = NULL;
-  TP_DOMAIN *key_domain;
   VPID prev_vpid, next_vpid;
   int key_cnt, offset, oid_cnt;
   int i, k, c;
@@ -25612,7 +25593,6 @@ btree_verify_leaf_node (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR p
   LEAF_REC leaf_pnt;
   OID oid, class_oid;
   OR_BUF buf;
-  int oid_size;
   short mvcc_flags;
   int error = NO_ERROR;
   BTREE_MVCC_INFO mvcc_info;
@@ -25624,18 +25604,7 @@ btree_verify_leaf_node (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR p
   assert_release (btid_int != NULL);
   assert_release (page_ptr != NULL);
 
-  if (BTREE_IS_UNIQUE (btid_int->unique_pk))
-    {
-      oid_size = (2 * OR_OID_SIZE);
-    }
-  else
-    {
-      oid_size = OR_OID_SIZE;
-    }
-
   clear_prev_key = clear_curr_key = false;
-
-  key_domain = btid_int->key_type;
 
   key_cnt = btree_node_number_of_keys (thread_p, page_ptr);
 
@@ -25863,7 +25832,9 @@ btree_ils_adjust_range (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
   const DOMAIN_KEY_BOUND **target_bound;
   TP_DOMAIN *dom;
   DB_MIDXKEY midxkey;
+#if !defined(NDEBUG)
   RANGE old_range;
+#endif
   bool swap_ranges = false;
   int i;
   key_val_range *key_range = NULL;
@@ -25928,7 +25899,9 @@ btree_ils_adjust_range (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
     }
 
   /* determine target key and adjust range */
+#if !defined(NDEBUG)
   old_range = key_range->range;
+#endif
   switch (key_range->range)
     {
     case INF_INF:
@@ -31453,7 +31426,6 @@ btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
   PAGE_PTR overflow_page = NULL;	/* Current overflow page. */
   PAGE_PTR prev_overflow_page = NULL;	/* Previous overflow page. */
   RECDES ovf_record;		/* Overflow page record. */
-  int oid_size = OR_OID_SIZE;	/* Object size (OID/class OID). */
   int save_oid_count = 0;	/* While processing the overflow pages we are required to save the last page that had
 				 * any visible objects. Use this to save object counter before processing overflow and
 				 * compare with the count of objects after processing the overflow. */
@@ -31669,12 +31641,6 @@ btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
       bts->is_key_partially_processed = false;
     }
 
-  /* Prepare required data. */
-  if (BTREE_IS_UNIQUE (bts->btid_int.unique_pk))
-    {
-      /* Class OID included. */
-      oid_size += OR_OID_SIZE;
-    }
   /* Initialize last visible overflow. */
   VPID_SET_NULL (&last_visible_overflow);
   /* Process overflow pages. */
@@ -33124,6 +33090,7 @@ btree_split_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
   /* Safe guard. */
   assert (key_count >= 0);
   assert (key_count > 0 || node_type == BTREE_LEAF_NODE);
+  (void) key_count;
 
   /* Is new key possible? True if inserting new object or if undoing the removal of some key/object. */
   is_new_key_possible = btree_is_insert_object_purpose (insert_helper->purpose);
@@ -37684,8 +37651,6 @@ btree_leaf_record_replace_first_with_last (THREAD_ENTRY * thread_p, BTID_INT * b
 					   OID * last_oid, OID * last_class_oid, BTREE_MVCC_INFO * last_mvcc_info,
 					   int offset_to_last_object)
 {
-  char rv_undo_data_buffer[BTREE_RV_BUFFER_SIZE + BTREE_MAX_ALIGN];
-  char *rv_undo_data = PTR_ALIGN (rv_undo_data_buffer, BTREE_MAX_ALIGN);
   char *rv_undo_data_ptr = NULL;
   int rv_undo_data_length = 0;
   int rv_redo_data_length = 0;
@@ -38933,7 +38898,6 @@ btree_key_remove_delete_mvccid_non_unique (THREAD_ENTRY * thread_p, BTID_INT * b
 {
   LOG_DATA_ADDR addr;		/* Log address for record. */
   int rv_redo_data_length = 0;	/* Redo recovery data length. */
-  TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
 
   LOG_LSA prev_lsa;
 
@@ -39220,7 +39184,6 @@ btree_record_add_delid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * r
 {
   int offset_to_delete_mvccid;
   char *oid_ptr = NULL;
-  char *mvccid_ptr = NULL;
 
   /* Assert expected arguments. */
   assert (btid_int != NULL);
@@ -39244,8 +39207,6 @@ btree_record_add_delid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * r
       /* Insert MVCCID is also packed. */
       offset_to_delete_mvccid += OR_MVCCID_SIZE;
     }
-  /* Set mvccid_ptr. */
-  mvccid_ptr = record->data + offset_to_delete_mvccid;
 
   if (btree_record_object_is_flagged (oid_ptr, BTREE_OID_HAS_MVCC_DELID))
     {
@@ -39282,9 +39243,6 @@ btree_record_replace_object (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDE
 			     BTREE_NODE_TYPE node_type, int *offset_to_replaced_inout,
 			     BTREE_OBJECT_INFO * replacement, char **rv_undo_data, char **rv_redo_data)
 {
-  int old_object_size;
-  int new_object_size;
-  char *object_ptr;
   char *ptr = NULL;
 
   bool undo_logging = rv_undo_data != NULL && *rv_undo_data != NULL;
@@ -39305,6 +39263,9 @@ btree_record_replace_object (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDE
    ** And node_type is fixed to BTREE_OVERflow_NODE. */
   assert (node_type == BTREE_OVERFLOW_NODE);
 #if 0				/* unreachable code */
+  int old_object_size;
+  int new_object_size;
+  char *object_ptr;
   if (node_type == BTREE_LEAF_NODE)
     {
       if (offset_to_replaced == 0)
@@ -39384,6 +39345,7 @@ btree_record_replace_object (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDE
 	    }
 	  ptr = btree_pack_object (record->data, btid_int, node_type, record, replacement);
 	  assert (ptr == record->data + fixed_object_size);
+	  (void) ptr;
 	  if (redo_logging)
 	    {
 	      /* Redo logging. */
@@ -39807,6 +39769,7 @@ btree_get_perf_btree_page_type (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr)
   else
     {
       assert (header_record.length >= root_header_fixed_size);
+      (void) root_header_fixed_size;
 
       return PERF_PAGE_BTREE_ROOT;
     }
@@ -40271,7 +40234,6 @@ btree_key_online_index_IB_insert (THREAD_ENTRY * thread_p, BTID_INT * btid_int, 
   /* Redo recovery structures. */
   char rv_redo_data_buffer[BTREE_RV_BUFFER_SIZE + BTREE_MAX_ALIGN];
   char *rv_redo_data = PTR_ALIGN (rv_redo_data_buffer, BTREE_MAX_ALIGN);
-  char *rv_redo_data_ptr = rv_redo_data;
   int rv_redo_data_length = 0;
   LOG_DATA_ADDR addr;
   LOG_LSA prev_lsa;
@@ -40508,7 +40470,6 @@ btree_key_online_index_tran_insert (THREAD_ENTRY * thread_p, BTID_INT * btid_int
   new_record.data = PTR_ALIGN (new_rec_buf, BTREE_MAX_ALIGN);
   new_record.area_size = IO_MAX_PAGE_SIZE;
 
-  char *rv_undo_data = NULL;
   int rv_undo_data_capacity = IO_MAX_PAGE_SIZE;
   char rv_undo_data_buffer[IO_MAX_PAGE_SIZE + BTREE_MAX_ALIGN];
   char *rv_undo_data_bufalign = PTR_ALIGN (rv_undo_data_buffer, BTREE_MAX_ALIGN);
@@ -40723,7 +40684,6 @@ btree_key_online_index_tran_delete (THREAD_ENTRY * thread_p, BTID_INT * btid_int
   BTREE_MVCC_INFO btree_mvcc_info = BTREE_MVCC_INFO_INITIALIZER;
   PAGE_PTR prev_page = NULL;
   BTREE_NODE_TYPE node_type;
-  char *rv_dummy_undo_data = NULL;
   char rec_buf[IO_MAX_PAGE_SIZE + BTREE_MAX_ALIGN];
 
   LOG_DATA_ADDR addr;
@@ -40738,7 +40698,6 @@ btree_key_online_index_tran_delete (THREAD_ENTRY * thread_p, BTID_INT * btid_int
   record.data = PTR_ALIGN (rec_buf, BTREE_MAX_ALIGN);
   record.area_size = IO_MAX_PAGE_SIZE;
 
-  char *rv_undo_data = NULL;
   int rv_undo_data_capacity = IO_MAX_PAGE_SIZE;
   char rv_undo_data_buffer[IO_MAX_PAGE_SIZE + BTREE_MAX_ALIGN];
   char *rv_undo_data_bufalign = PTR_ALIGN (rv_undo_data_buffer, BTREE_MAX_ALIGN);
@@ -41070,7 +41029,6 @@ btree_key_online_index_tran_insert_DF (THREAD_ENTRY * thread_p, BTID_INT * btid_
   record.data = PTR_ALIGN (rec_buf, BTREE_MAX_ALIGN);
   record.area_size = IO_MAX_PAGE_SIZE;
 
-  char *rv_undo_data = NULL;
   int rv_undo_data_capacity = IO_MAX_PAGE_SIZE;
   char rv_undo_data_buffer[IO_MAX_PAGE_SIZE + BTREE_MAX_ALIGN];
   char *rv_undo_data_bufalign = PTR_ALIGN (rv_undo_data_buffer, BTREE_MAX_ALIGN);
@@ -41333,7 +41291,6 @@ btree_online_index_change_state (THREAD_ENTRY * thread_p, BTID_INT * btid_int, R
 {
   int offset_to_insid_mvccid;
   char *oid_ptr = NULL;
-  char *mvccid_ptr = NULL;
 
   oid_ptr = record->data + offset_to_object;
 
@@ -41343,8 +41300,6 @@ btree_online_index_change_state (THREAD_ENTRY * thread_p, BTID_INT * btid_int, R
       /* Class OID is also packed. */
       offset_to_insid_mvccid += OR_OID_SIZE;
     }
-  /* Set mvccid_ptr. */
-  mvccid_ptr = record->data + offset_to_insid_mvccid;
 
   /* Assign the new mvcc_insid. */
   if (btree_record_object_is_flagged (oid_ptr, BTREE_OID_HAS_MVCC_INSID))
@@ -41529,7 +41484,6 @@ btree_rv_log_delete_object (THREAD_ENTRY * thread_p, const BTREE_DELETE_HELPER &
 			    LOG_DATA_ADDR & addr, int undo_length, int redo_length, const char *undo_data,
 			    const char *redo_data)
 {
-  TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
   assert (btree_is_delete_object_purpose (delete_helper.purpose));
 
   if (delete_helper.is_system_op_started)
@@ -41591,7 +41545,6 @@ btree_rv_log_insert_object (THREAD_ENTRY * thread_p, const BTREE_INSERT_HELPER &
 			    LOG_DATA_ADDR & addr, int undo_length, int redo_length, const char *undo_data,
 			    const char *redo_data)
 {
-  TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
   assert (btree_is_insert_object_purpose (insert_helper.purpose));
 
   if (insert_helper.is_system_op_started)
@@ -42375,6 +42328,7 @@ void btree_insert_list::prepare_list (void)
 
   int status = next_key ();
   assert (status == KEY_AVAILABLE);
+  (void) status;
 }
 
 bool btree_insert_list::check_release_latch (THREAD_ENTRY * thread_p, void *arg, PAGE_PTR leaf_page)

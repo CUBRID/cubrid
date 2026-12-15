@@ -3301,7 +3301,6 @@ file_create (THREAD_ENTRY * thread_p, FILE_TYPE file_type,
   FILE_PARTIAL_SECTOR *partsect_ftab = NULL;
   VPID vpid_ftab = VPID_INITIALIZER;
   PAGE_PTR page_ftab = NULL;
-  bool found_vfid_page = false;
   INT16 offset_ftab = 0;
 
   /* Partial table. */
@@ -3663,7 +3662,6 @@ file_create (THREAD_ENTRY * thread_p, FILE_TYPE file_type,
 	      assert (file_partsect_is_bit_set (partsect_ftab,
 						file_partsect_pageid_to_offset (partsect_ftab, vpid_fhead.pageid)));
 	      vpid_ftab.pageid++;
-	      found_vfid_page = true;
 	    }
 	  /* Set bit in sector bitmap */
 	  file_partsect_set_bit (partsect_ftab, file_partsect_pageid_to_offset (partsect_ftab, vpid_ftab.pageid));
@@ -3972,7 +3970,6 @@ file_sector_map_dealloc_temp (THREAD_ENTRY * thread_p, const void *data, int ind
   int offset = 0;
   VPID vpid;
   PAGE_PTR page = NULL;
-  int error_code = NO_ERROR;
 
   if (is_partial)
     {
@@ -4183,11 +4180,13 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 
       pgbuf_discard_pages_of_sectors (thread_p, vsid_collector.vsids, vsid_collector.n_vsids);
 
+#if !defined(NDEBUG)
       {
 	/* lets a test checkpoint and crash after the pages are gone and before the sectors are freed */
 	int hold_seconds = 10;
 	(void) FI_TEST_ARG (thread_p, FI_TEST_FILE_MANAGER_DESTROY_HOLD, &hold_seconds, FI_INIT_STATE);
       }
+#endif
     }
   else
     {
@@ -11911,9 +11910,10 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
   if (is_found)
     {
 // *INDENT-OFF*
-      auto [it, inserted] = invalid_files->emplace (VFID{item->fileid, item->volid}, fhead->type);
+      const bool inserted = invalid_files->emplace (VFID{item->fileid, item->volid}, fhead->type).second;
 // *INDENT-ON*
       assert (inserted && "Duplicate VFID insertion detected");
+      (void) inserted;
     }
 
   pgbuf_unfix (thread_p, page_fhead);

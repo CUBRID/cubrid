@@ -60,7 +60,6 @@ catalog_noop_pthread_mutex_lock (void)
 #define pthread_mutex_lock(a)	catalog_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* not SERVER_MODE */
 
 #define CATALOG_HEADER_SLOT             0
@@ -290,7 +289,9 @@ using catalog_hashmap_type = cubthread::lockfree_hashmap<catalog_key, catalog_en
 static catalog_hashmap_type catalog_Hashmap;
 
 static CATALOG_MAX_SPACE catalog_Max_space;	/* Global space information */
+#if defined (SERVER_MODE)
 static pthread_mutex_t catalog_Max_space_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 static bool catalog_is_header_initialized = false;
 
 typedef struct catalog_find_optimal_page_context CATALOG_FIND_OPTIMAL_PAGE_CONTEXT;
@@ -580,8 +581,7 @@ catalog_put_repr_item_to_record (char *rec_p, CATALOG_REPR_ITEM * item_p)
 static void
 catalog_initialize_max_space (CATALOG_MAX_SPACE * max_space_p)
 {
-  int rv;
-  rv = pthread_mutex_lock (&catalog_Max_space_lock);
+  pthread_mutex_lock (&catalog_Max_space_lock);
 
   max_space_p->max_page_id.pageid = NULL_PAGEID;
   max_space_p->max_page_id.volid = NULL_VOLID;
@@ -593,8 +593,7 @@ catalog_initialize_max_space (CATALOG_MAX_SPACE * max_space_p)
 static void
 catalog_update_max_space (VPID * page_id_p, PGLENGTH space)
 {
-  int rv;
-  rv = pthread_mutex_lock (&catalog_Max_space_lock);
+  pthread_mutex_lock (&catalog_Max_space_lock);
 
   if (VPID_EQ (page_id_p, &catalog_Max_space.max_page_id))
     {
@@ -1483,7 +1482,6 @@ catalog_fetch_btree_statistics (THREAD_ENTRY * thread_p, BTREE_STATS * btree_sta
   VPID root_vpid;
   PAGE_PTR root_page_p;
   BTREE_ROOT_HEADER *root_header = NULL;
-  int i;
   OR_BUF buf;
 
   if (catalog_read_unread_portion (thread_p, catalog_record_p, CATALOG_BT_STATS_SIZE) != NO_ERROR)
@@ -3803,7 +3801,6 @@ catalog_get_representation (THREAD_ENTRY * thread_p, OID * class_id_p, REPR_ID r
   CATALOG_REPR_ITEM repr_item;
   CATALOG_RECORD catalog_record;
   DISK_REPR *disk_repr_p = NULL;
-  DISK_ATTR *disk_attr_p = NULL;
   CATALOG_ACCESS_INFO catalog_access_info = CATALOG_ACCESS_INFO_INITIALIZER;
   OID dir_oid;
   int i;

@@ -1396,7 +1396,6 @@ dwb_slots_hash_key (void *key, int hash_table_size)
 STATIC_INLINE int
 dwb_slots_hash_insert (THREAD_ENTRY *thread_p, VPID *vpid, DWB_SLOT *slot, bool *inserted)
 {
-  int error_code = NO_ERROR;
   DWB_SLOTS_HASH_ENTRY *slots_hash_entry = NULL;
 
   assert (vpid != NULL && slot != NULL && inserted != NULL);
@@ -2008,9 +2007,12 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
   int last_written_vol_fd, vol_fd;
   VPID *vpid;
   int error_code = NO_ERROR;
-  int count_writes = 0, num_pages_to_sync;
+  int count_writes = 0;
   FLUSH_VOLUME_INFO *current_flush_volume_info = NULL;
+#if defined (SERVER_MODE)
+  int num_pages_to_sync;
   bool can_flush_volume = false;
+#endif
   bool ensure_metadata;
 
   assert (block != NULL && p_dwb_ordered_slots != NULL);
@@ -2024,7 +2026,9 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
   assert (block->count_wb_pages < ordered_slots_length);
   assert (block->count_flush_volumes_info == 0);
 
+#if defined (SERVER_MODE)
   num_pages_to_sync = prm_get_integer_value (PRM_ID_PB_SYNC_ON_NFLUSH);
+#endif
 
   last_written_volid = NULL_VOLID;
   last_written_vol_fd = NULL_VOLDES;
@@ -2047,7 +2051,9 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
 	    {
 	      assert_release (current_flush_volume_info->vdes == last_written_vol_fd);
 	      current_flush_volume_info->all_pages_written = true;
+#if defined (SERVER_MODE)
 	      can_flush_volume = true;
+#endif
 
 	      current_flush_volume_info = NULL;	/* reset */
 	    }
@@ -2194,13 +2200,15 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
   PERF_UTIME_TRACKER time_track;
   int num_pages;
   unsigned int current_block_to_flush, next_block_to_flush;
-  int max_pages_to_sync;
 #if defined (SERVER_MODE)
+  int max_pages_to_sync;
   bool flush = false;
   PERF_UTIME_TRACKER time_track_file_sync_helper;
-#endif
 #if !defined (NDEBUG)
   DWB_BLOCK *saved_file_sync_helper_block = NULL;
+#endif
+#endif
+#if !defined (NDEBUG)
   LOG_LSA nxio_lsa;
 #endif
 
@@ -2260,7 +2268,7 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
 
   PERF_UTIME_TRACKER_TIME (thread_p, &time_track, PSTAT_DWB_FLUSH_BLOCK_SORT_TIME_COUNTERS);
 
-#if !defined (NDEBUG)
+#if defined (SERVER_MODE) && !defined (NDEBUG)
   saved_file_sync_helper_block = (DWB_BLOCK *) dwb_Global.file_sync_helper_block;
 #endif
 
@@ -2350,7 +2358,9 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
       goto end;
     }
 
+#if defined (SERVER_MODE)
   max_pages_to_sync = prm_get_integer_value (PRM_ID_PB_SYNC_ON_NFLUSH) / 2;
+#endif
 
   /* Now, flush only the volumes having pages in current block. */
   for (i = 0; i < block->count_flush_volumes_info; i++)
@@ -4000,7 +4010,6 @@ int
 dwb_read_page (THREAD_ENTRY *thread_p, const VPID *vpid, void *io_page, bool *success)
 {
   DWB_SLOTS_HASH_ENTRY *slots_hash_entry = NULL;
-  int error_code = NO_ERROR;
 
   assert (vpid != NULL && io_page != NULL && success != NULL);
 

@@ -894,7 +894,6 @@ sort_spage_find_free (PAGE_PTR pgptr, SLOT ** sptr, INT16 length, INT16 type, IN
 static INT16
 sort_spage_insert (PAGE_PTR pgptr, RECDES * recdes)
 {
-  SLOTTED_PAGE_HEADER *sphdr;
   SLOT *sptr;
   INT16 slotid;
   INT16 used_space;
@@ -911,9 +910,6 @@ sort_spage_insert (PAGE_PTR pgptr, RECDES * recdes)
     {
       /* Find the free slot and insert the record */
       memcpy (((char *) pgptr + sptr->roffset), recdes->data, recdes->length);
-
-      /* Indicate that we are spending our savings */
-      sphdr = (SLOTTED_PAGE_HEADER *) pgptr;
     }
 
   return slotid;
@@ -4043,9 +4039,9 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
   int i;
 
   /* for parallel sort */
+#if defined(SERVER_MODE)
   SORT_PARAM *px_sort_param = NULL;
   bool px_runs_handed_over = false;
-#if defined(SERVER_MODE)
   pthread_mutex_t px_mtx;	/* px_status mutex */
   pthread_cond_t complete_cond;	/* complete condition */
 #endif
@@ -4587,10 +4583,6 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
    * stay in the sort buffer: index_buff is always index_area - 1 - numrecs * (1 + nk_slots) */
   int nk_slots = (qfile_sort_nk_key_info (sort_param->cmp_fn, sort_param->cmp_arg) != NULL
 		  && !sort_param->nk_off) ? SORT_NK_RESERVED_SLOTS : 0;
-
-#if defined (SERVER_MODE)
-  int rv = NO_ERROR;
-#endif /* SERVER_MODE */
 
   assert (sort_param->half_files <= SORT_MAX_HALF_FILES);
 
@@ -6449,7 +6441,6 @@ sort_put_result_from_tmpfile (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, 
   RECDES long_record = RECDES_INITIALIZER;
   int error = NO_ERROR;
   SORT_REC *sort_rec;
-  int tot_rows = 0;
 
   tot_pages = sort_param->file_contents[result_file_idx].num_pages[0];
   while (tot_pages > 0)
@@ -6470,7 +6461,6 @@ sort_put_result_from_tmpfile (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, 
 	{
 	  /* read record from sort temp file */
 	  slot_num = sort_spage_get_numrecs (cur_pgptr);
-	  tot_rows += slot_num;
 	  for (int i = 0; i < slot_num; i++)
 	    {
 	      if (sort_spage_get_record (cur_pgptr, i, &record, PEEK) != S_SUCCESS)
@@ -6541,7 +6531,6 @@ sort_split_last_run (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_P
 {
   int result_file_idx, total_pages, pages_per_thread, remaining_pages;
   int start_index = 0;
-  int cp_pages, read_pages;
 
   result_file_idx = sort_param->px_result_file_idx = px_sort_param[0].px_result_file_idx;
   total_pages = sort_param->file_contents[result_file_idx].num_pages[0] =
@@ -7434,9 +7423,6 @@ static void
 sort_return_used_resources (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, PARALLEL_TYPE parallel_type)
 {
   int k;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
 
   if (sort_param == NULL)
     {
@@ -8210,7 +8196,7 @@ int
 sort_merge_nruns (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
 {
   int error = NO_ERROR;
-  int i = 0, idx = 0, file_pg_cnt_est;
+  int i = 0, file_pg_cnt_est;
 
   /* Create output temporary files make file and temporary volume page count estimates */
   file_pg_cnt_est = sort_get_avg_numpages_of_nonempty_tmpfile (sort_param);

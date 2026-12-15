@@ -3099,7 +3099,6 @@ static int
 catcls_put_or_value_into_buffer (OR_VALUE * value_p, int chn, OR_BUF * buf_p, OID * class_oid_p, DISK_REPR * repr_p)
 {
   OR_VALUE *attrs, *var_attrs;
-  int n_attrs;
   DISK_ATTR *fixed_p, *variable_p;
   int n_fixed, n_variable;
   DB_TYPE data_type;
@@ -3116,7 +3115,6 @@ catcls_put_or_value_into_buffer (OR_VALUE * value_p, int chn, OR_BUF * buf_p, OI
   n_variable = repr_p->n_variable;
 
   attrs = value_p->sub.value;
-  n_attrs = n_fixed + n_variable;
 
   bound_size = OR_BOUND_BIT_BYTES (n_fixed);
   bound_bits = (char *) malloc (bound_size);
@@ -3236,7 +3234,6 @@ static int
 catcls_get_or_value_from_buffer (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VALUE * value_p, DISK_REPR * repr_p)
 {
   OR_VALUE *attrs, *var_attrs;
-  int n_attrs;
   DISK_ATTR *fixed_p, *variable_p;
   int n_fixed, n_variable;
   DB_TYPE data_type;
@@ -3256,7 +3253,6 @@ catcls_get_or_value_from_buffer (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VAL
   n_variable = repr_p->n_variable;
 
   attrs = value_p->sub.value;
-  n_attrs = n_fixed + n_variable;
 
   offset_size = OR_GET_OFFSET_SIZE (buf_p->ptr);
 
@@ -3803,7 +3799,6 @@ catcls_insert_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
   OR_VALUE *attrs;
   OR_VALUE *subset_p, *attr_p;
   int i, j, k;
-  bool is_lock_inited = false;
   int error = NO_ERROR;
 
   record.data = NULL;
@@ -3814,8 +3809,6 @@ catcls_insert_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
       error = er_errid ();
       goto error;
     }
-
-  is_lock_inited = true;
 
   if (OID_ISNULL (root_oid_p))
     {
@@ -3942,9 +3935,6 @@ catcls_delete_instance (THREAD_ENTRY * thread_p, OID * oid_p, OID * class_oid_p,
   OR_VALUE *value_p = NULL;
   OR_VALUE *attrs;
   int i;
-#if defined(SERVER_MODE)
-  bool is_lock_inited = false;
-#endif /* SERVER_MODE */
   int error = NO_ERROR;
 
   assert (oid_p != NULL && class_oid_p != NULL && hfid_p != NULL && scan_p != NULL);
@@ -3956,7 +3946,6 @@ catcls_delete_instance (THREAD_ENTRY * thread_p, OID * oid_p, OID * class_oid_p,
       error = er_errid ();
       goto error;
     }
-  is_lock_inited = true;
 #endif /* SERVER_MODE */
 
   if (heap_get_visible_version (thread_p, oid_p, class_oid_p, &record, scan_p, COPY, NULL_CHN,
