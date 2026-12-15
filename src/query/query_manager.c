@@ -4267,3 +4267,19 @@ qmgr_dblink_set_sink_aborted (THREAD_ENTRY * thread_p)
 
   tran_entry_p->is_dblink_sink_aborted = true;
 }
+
+/*
+ * qmgr_dblink_is_sink_aborted () - has a remote DML sink statement lost the transaction's remote work?
+ *   return: true when qmgr_dblink_set_sink_aborted () marked the current transaction
+ *   thread_p(in):
+ *
+ * Note: Only reads the mark. A 2PC prepare asks before it votes: a transaction whose commit
+ *       qmgr_check_dblink_trans () would refuse must not promise to commit.
+ */
+bool
+qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  return qmgr_Query_table.tran_entries_p[tran_index].is_dblink_sink_aborted;
+}
