@@ -615,7 +615,6 @@ tde_get_keyinfo (THREAD_ENTRY * thread_p, TDE_KEYINFO * keyinfo)
   HEAP_SCANCACHE scan_cache;
   SCAN_CODE scan = S_SUCCESS;
   char recdes_buffer[sizeof (int) + sizeof (TDE_KEYINFO)];
-  int error_code = NO_ERROR;
 
   assert (!HFID_IS_NULL (&tde_Keyinfo_hfid));
 
@@ -704,7 +703,6 @@ int
 tde_change_mk (THREAD_ENTRY * thread_p, const int mk_index, const unsigned char *master_key, const time_t created_time)
 {
   TDE_KEYINFO keyinfo;
-  TDE_DATA_KEY_SET dks;
   int err = NO_ERROR;
 
   if (!tde_is_loaded ())
@@ -1306,6 +1304,7 @@ tde_encrypt_internal (const unsigned char *plain_buffer, int length, TDE_ALGORIT
   // CTR_MODE is stream mode so that there is no need to check,
   // but check it for safe.
   assert (cipher_len == length);
+  (void) cipher_len;
 
   err = NO_ERROR;
 
@@ -1403,6 +1402,7 @@ tde_decrypt_internal (const unsigned char *cipher_buffer, int length, TDE_ALGORI
   // CTR_MODE is stream mode so that there is no need to check,
   // but check it for safe.
   assert (plain_len == length);
+  (void) plain_len;
 
   err = NO_ERROR;
 
@@ -1866,9 +1866,7 @@ tde_dump_mks (int vdes, bool print_value)
 {
   TDE_MK_FILE_ITEM item;
   int cnt_valid = 0;
-  int cnt_invalid = 0;
   int location;
-  int i;
   char ctime_buf[CTIME_MAX] = { 0, };
 #if !defined(WINDOWS)
   sigset_t new_mask, old_mask;
@@ -1889,11 +1887,7 @@ tde_dump_mks (int vdes, bool print_value)
 	  break;		/* EOF */
 	}
 
-      if (item.created_time == -1)
-	{
-	  cnt_invalid++;
-	}
-      else
+      if (item.created_time != -1)
 	{
 	  cnt_valid++;
 	  ctime_r (&item.created_time, ctime_buf);

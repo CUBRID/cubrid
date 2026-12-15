@@ -188,9 +188,16 @@
 #define FILEIO_VOLINFO_INCREMENT        32
 
 #if !defined(SERVER_MODE)
+STATIC_INLINE int fileio_noop_pthread_mutex_lock (void) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE int
+fileio_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	fileio_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
 #endif
 
@@ -283,6 +290,7 @@ static FILEIO_VOLUME_HEADER fileio_Vol_info_header = {
 };
 
 /* Flush Control */
+#if defined (SERVER_MODE)
 #if !defined(HAVE_ATOMIC_BUILTINS)
 static pthread_mutex_t fileio_Flushed_page_counter_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
@@ -291,6 +299,7 @@ static int fileio_Flushed_page_count = 0;
 static TOKEN_BUCKET fc_Token_bucket_s;
 static TOKEN_BUCKET *fc_Token_bucket = NULL;
 static FLUSH_STATS fc_Stats;
+#endif /* SERVER_MODE */
 
 #if defined(SERVER_MODE) && defined(WINDOWS)
 static pthread_mutex_t *fileio_get_volume_mutex (THREAD_ENTRY * thread_p, int vdes);
@@ -538,6 +547,7 @@ fileio_flush_control_get_token (THREAD_ENTRY * thread_p, int ntoken)
       /* try to get a token from share tokens */
       rv = pthread_mutex_lock (&tb->token_mutex);
       assert (rv == NO_ERROR);
+      (void) rv;
 
       if (log_cs_own == true)
 	{
@@ -704,9 +714,8 @@ static int
 fileio_initialize_volume_info_cache (void)
 {
   int i, n;
-  int rv;
 
-  rv = pthread_mutex_lock (&fileio_Vol_info_header.mutex);
+  pthread_mutex_lock (&fileio_Vol_info_header.mutex);
 
   if (fileio_Vol_info_header.volinfo == NULL)
     {
@@ -776,9 +785,8 @@ static int
 fileio_expand_permanent_volume_info (FILEIO_VOLUME_HEADER * header_p, int volid)
 {
   int from_idx, to_idx;
-  int rv;
 
-  rv = pthread_mutex_lock (&header_p->mutex);
+  pthread_mutex_lock (&header_p->mutex);
 
   from_idx = (header_p->max_perm_vols / FILEIO_VOLINFO_INCREMENT);
   to_idx = (volid + 1) / FILEIO_VOLINFO_INCREMENT;
@@ -821,9 +829,8 @@ static int
 fileio_expand_temporary_volume_info (FILEIO_VOLUME_HEADER * header_p, int volid)
 {
   int from_idx, to_idx;
-  int rv;
 
-  rv = pthread_mutex_lock (&header_p->mutex);
+  pthread_mutex_lock (&header_p->mutex);
 
   from_idx = header_p->num_volinfo_array - 1 - (header_p->max_temp_vols / FILEIO_VOLINFO_INCREMENT);
   to_idx = header_p->num_volinfo_array - 1 - ((LOG_MAX_DBVOLID - volid) / FILEIO_VOLINFO_INCREMENT);
@@ -936,7 +943,9 @@ fileio_lock (const char *db_full_name_p, const char *vol_label_p, int vol_fd, bo
   long long tmp_lock_time;
   int pid;
   bool retry = true;
+#if defined(CUBRID_DEBUG)
   int lockf_errno;
+#endif
   FILEIO_LOCKF_TYPE result = FILEIO_LOCKF;
   int total_num_loops = 0;
   int num_loops = 0;
@@ -992,7 +1001,9 @@ again:
 	  retry = true;
 	  continue;
 	}
+#if defined(CUBRID_DEBUG)
       lockf_errno = errno;
+#endif
       retry = false;
 
       /* Volume seems to be mounted by someone else. Find out who has it. */
@@ -1147,7 +1158,9 @@ fileio_lock_la_log_path (const char *db_full_name_p, const char *lock_path_p, in
   long long tmp_lock_time;
   int pid;
   bool retry = true;
+#if defined(CUBRID_DEBUG)
   int lockf_errno;
+#endif
   FILEIO_LOCKF_TYPE result = FILEIO_LOCKF;
   int num_loops = 0;
   char io_timeval[64], format_string[32];
@@ -1191,7 +1204,9 @@ fileio_lock_la_log_path (const char *db_full_name_p, const char *lock_path_p, in
 	  retry = true;
 	  continue;
 	}
+#if defined(CUBRID_DEBUG)
       lockf_errno = errno;
+#endif
       retry = false;
 
       /* Volume seems to be mounted by someone else. Find out who has it. */
@@ -1614,7 +1629,6 @@ fileio_initialize_pages (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_p
 			 DKNPAGES npages, size_t page_size, bool ensure_metadata, int kbytes_to_be_written_per_sec)
 {
   PAGEID page_id;
-  bool skip_flush = false;
 #if defined (SERVER_MODE)
   int count_of_page_for_a_sleep = 10;
   INT64 allowed_millis_for_a_sleep = 0;	/* time which is time for writing unit of page and sleeping in a sleep */
@@ -1640,10 +1654,6 @@ fileio_initialize_pages (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_p
 
       tsc_getticks (&start_tick);
     }
-#endif
-
-#if !defined (CS_MODE)
-  skip_flush = dwb_is_created ();
 #endif
 
   for (page_id = start_pageid; page_id < npages + start_pageid; page_id++)
@@ -2570,7 +2580,6 @@ fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DK
   PAGEID page_id;
   FILEIO_PAGE *malloc_io_page_p;
   int success = NO_ERROR;
-  bool skip_flush = false;
 
   malloc_io_page_p = (FILEIO_PAGE *) malloc (IO_PAGESIZE);
   if (malloc_io_page_p == NULL)
@@ -3037,13 +3046,12 @@ fileio_dismount_all (THREAD_ENTRY * thread_p)
   FILEIO_SYSTEM_VOLUME_HEADER *sys_header_p;
   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p, *tmp_sys_vol_info_p;
   FILEIO_VOLUME_HEADER *vol_header_p;
-  int i, num_perm_vols, num_temp_vols;
-  int rv;
+  int i;
   APPLY_ARG ignore_arg = { 0 };
 
   /* First, traverse sys volumes */
   sys_header_p = &fileio_Sys_vol_info_header;
-  rv = pthread_mutex_lock (&sys_header_p->mutex);
+  pthread_mutex_lock (&sys_header_p->mutex);
 
   for (sys_vol_info_p = &sys_header_p->anchor; sys_vol_info_p != NULL;)
     {
@@ -3078,15 +3086,12 @@ fileio_dismount_all (THREAD_ENTRY * thread_p)
 
   /* Second, traverse perm/temp volumes */
   vol_header_p = &fileio_Vol_info_header;
-  rv = pthread_mutex_lock (&vol_header_p->mutex);
-  num_perm_vols = vol_header_p->next_perm_volid;
+  pthread_mutex_lock (&vol_header_p->mutex);
 
   (void) fileio_traverse_permanent_volume (thread_p, fileio_dismount_volume, &ignore_arg);
 
   vol_header_p->max_perm_vols = 0;
   vol_header_p->next_perm_volid = 0;
-
-  num_temp_vols = LOG_MAX_DBVOLID - vol_header_p->next_temp_volid;
 
   (void) fileio_traverse_temporary_volume (thread_p, fileio_dismount_volume, &ignore_arg);
 
@@ -3374,11 +3379,10 @@ pwrite_with_injected_fault (THREAD_ENTRY * thread_p, int fd, const void *buf, si
 		  else
 		    {
 		      /* sys volume ? */
-		      int rv;
 		      FILEIO_SYSTEM_VOLUME_INFO *sys_volinfo;
 		      APPLY_ARG arg = { 0 };
 
-		      rv = pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
+		      pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
 		      arg.vdes = fd;
 		      sys_volinfo =
 			fileio_find_system_volume (thread_p, fileio_is_system_volume_descriptor_equal, &arg);
@@ -5513,7 +5517,7 @@ fileio_cache (VOLID vol_id, const char *vol_label_p, int vol_fd, FILEIO_LOCKF_TY
   bool is_permanent_volume;
   FILEIO_VOLUME_INFO *vol_info_p;
   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p;
-  int i, j, rv;
+  int i, j;
 
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLDES);
 
@@ -5550,7 +5554,7 @@ fileio_cache (VOLID vol_id, const char *vol_label_p, int vol_fd, FILEIO_LOCKF_TY
       vol_info_p->lockf_type = lockf_type;
       strncpy_bufsize (vol_info_p->vlabel, vol_label_p);
       /* modify next volume id */
-      rv = pthread_mutex_lock (&fileio_Vol_info_header.mutex);
+      pthread_mutex_lock (&fileio_Vol_info_header.mutex);
       if (is_permanent_volume)
 	{
 	  if (fileio_Vol_info_header.next_perm_volid <= vol_id)
@@ -5576,7 +5580,7 @@ fileio_cache (VOLID vol_id, const char *vol_label_p, int vol_fd, FILEIO_LOCKF_TY
 	}
 
       /* system volume */
-      rv = pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
+      pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
       if (fileio_Sys_vol_info_header.anchor.vdes != NULL_VOLDES)
 	{
 	  sys_vol_info_p = (FILEIO_SYSTEM_VOLUME_INFO *) malloc (sizeof (FILEIO_SYSTEM_VOLUME_INFO));
@@ -5633,10 +5637,9 @@ fileio_decache (THREAD_ENTRY * thread_p, int vol_fd)
   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p, *prev_sys_vol_info_p;
   FILEIO_VOLUME_INFO *vol_info_p;
   int vol_id, prev_vol;
-  int rv;
   APPLY_ARG arg = { 0 };
 
-  rv = pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
+  pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
   /* sys volume ? */
   for ((sys_vol_info_p = &fileio_Sys_vol_info_header.anchor, prev_sys_vol_info_p = NULL);
        (sys_vol_info_p != NULL && sys_vol_info_p->vdes != NULL_VOLDES);
@@ -5693,7 +5696,7 @@ fileio_decache (THREAD_ENTRY * thread_p, int vol_fd)
       vol_id = vol_info_p->volid;
 
       /* update next_perm_volid, if needed */
-      rv = pthread_mutex_lock (&fileio_Vol_info_header.mutex);
+      pthread_mutex_lock (&fileio_Vol_info_header.mutex);
       if (fileio_Vol_info_header.next_perm_volid == vol_id + 1)
 	{
 	  fileio_Vol_info_header.next_perm_volid = fileio_find_previous_perm_volume (thread_p, vol_id) + 1;
@@ -5717,7 +5720,7 @@ fileio_decache (THREAD_ENTRY * thread_p, int vol_fd)
       vol_id = vol_info_p->volid;
 
       /* update next_temp_volid, if needed */
-      rv = pthread_mutex_lock (&fileio_Vol_info_header.mutex);
+      pthread_mutex_lock (&fileio_Vol_info_header.mutex);
       if (fileio_Vol_info_header.next_temp_volid == vol_id - 1)
 	{
 	  prev_vol = fileio_find_previous_temp_volume (thread_p, vol_id);
@@ -5750,7 +5753,7 @@ fileio_get_volume_label (VOLID vol_id, bool is_peek)
   FILEIO_VOLUME_INFO *vol_info_p;
   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p;
   char *vol_label_p = NULL;
-  int i, j, rv;
+  int i, j;
   APPLY_ARG arg = { 0 };
 
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL);
@@ -5784,7 +5787,7 @@ fileio_get_volume_label (VOLID vol_id, bool is_peek)
   else
     {
       /* system volume */
-      rv = pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
+      pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
       arg.vol_id = vol_id;
       sys_vol_info_p = fileio_find_system_volume (NULL, fileio_is_system_volume_id_equal, &arg);
       if (sys_vol_info_p)
@@ -5835,12 +5838,11 @@ fileio_get_volume_id (int vol_fd)
   FILEIO_VOLUME_INFO *vol_info_p;
   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p;
   VOLID vol_id = NULL_VOLID;
-  int rv;
   APPLY_ARG arg = { 0 };
 
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLID);
   /* sys volume ? */
-  rv = pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
+  pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
   arg.vdes = vol_fd;
   sys_vol_info_p = fileio_find_system_volume (NULL, fileio_is_system_volume_descriptor_equal, &arg);
   if (sys_vol_info_p)
@@ -5887,11 +5889,10 @@ fileio_find_volume_id_with_label (THREAD_ENTRY * thread_p, const char *vol_label
   FILEIO_VOLUME_INFO *vol_info_p;
   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p;
   VOLID vol_id = NULL_VOLID;
-  int rv;
   APPLY_ARG arg = { 0 };
 
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLID);
-  rv = pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
+  pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
   arg.vol_label = vol_label_p;
   sys_vol_info_p = fileio_find_system_volume (thread_p, fileio_is_system_volume_label_equal, &arg);
   if (sys_vol_info_p)
@@ -6056,7 +6057,7 @@ fileio_get_volume_descriptor (VOLID vol_id)
   FILEIO_VOLUME_INFO *vol_info_p;
   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p;
   int vol_fd = NULL_VOLDES;
-  int i, j, rv;
+  int i, j;
   APPLY_ARG arg = { 0 };
 
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLDES);
@@ -6087,7 +6088,7 @@ fileio_get_volume_descriptor (VOLID vol_id)
     }
   else
     {
-      rv = pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
+      pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
       arg.vol_id = vol_id;
       sys_vol_info_p = fileio_find_system_volume (NULL, fileio_is_system_volume_id_equal, &arg);
       if (sys_vol_info_p)
@@ -6112,11 +6113,10 @@ fileio_find_volume_descriptor_with_label (const char *vol_label_p)
   FILEIO_VOLUME_INFO *vol_info_p;
   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p;
   int vol_fd = NULL_VOLDES;
-  int rv;
   APPLY_ARG arg = { 0 };
 
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (NULL_VOLDES);
-  rv = pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
+  pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
   arg.vol_label = vol_label_p;
   sys_vol_info_p = fileio_find_system_volume (NULL, fileio_is_system_volume_label_equal, &arg);
   if (sys_vol_info_p)
@@ -6156,11 +6156,10 @@ fileio_get_lockf_type (int vol_fd)
   FILEIO_VOLUME_INFO *vol_info_p;
   FILEIO_SYSTEM_VOLUME_INFO *sys_vol_info_p;
   FILEIO_LOCKF_TYPE lockf_type = FILEIO_NOT_LOCKF;
-  int rv;
   APPLY_ARG arg = { 0 };
 
   FILEIO_CHECK_AND_INITIALIZE_VOLUME_HEADER_CACHE (FILEIO_NOT_LOCKF);
-  rv = pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
+  pthread_mutex_lock (&fileio_Sys_vol_info_header.mutex);
   arg.vdes = vol_fd;
   sys_vol_info_p = fileio_find_system_volume (NULL, fileio_is_system_volume_descriptor_equal, &arg);
   if (sys_vol_info_p)

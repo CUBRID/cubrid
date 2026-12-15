@@ -55,12 +55,18 @@
 #include "memory_wrapper.hpp"
 
 #if !defined(SERVER_MODE)
+STATIC_INLINE int spage_noop_pthread_mutex_lock (void) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE int
+spage_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)   0
+#define pthread_mutex_lock(a)   spage_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* not SERVER_MODE */
 
 #define SPAGE_SEARCH_NEXT       1
@@ -406,7 +412,6 @@ spage_free_saved_spaces (THREAD_ENTRY * thread_p, void *first_save_entry)
 {
   SPAGE_SAVE_ENTRY *entry, *current;
   SPAGE_SAVE_HEAD *head;
-  int rv;
 
   assert (first_save_entry != NULL);
 
@@ -425,7 +430,7 @@ spage_free_saved_spaces (THREAD_ENTRY * thread_p, void *first_save_entry)
       /* since we only remove hash entries when they are empty AND each transaction uses only one thread (and thus
        * cannot call this function concurrently), we can assume that the entry we just fetched is valid and in the hash
        * table */
-      rv = pthread_mutex_lock (&head->mutex);
+      pthread_mutex_lock (&head->mutex);
 
       /* mutex acquired, no need for lock-free transaction */
       spage_Saving_hashmap.end_tran (thread_p);
@@ -438,8 +443,6 @@ spage_free_saved_spaces (THREAD_ENTRY * thread_p, void *first_save_entry)
 	  /* There is no more entry. Delete save head and go to next entry */
 	  if (head->first == NULL)
 	    {
-	      int success = 0;
-
 	      if (!spage_Saving_hashmap.erase_locked (thread_p, head->vpid, head))
 		{
 		  /* we don't have clear operations on this hash table, this shouldn't happen */
@@ -4586,6 +4589,7 @@ spage_check_num_slots (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 	}
     }
   assert (page_header_p->num_records == nrecs);
+  (void) nrecs;
 
   return (page_header_p->num_records == nrecs) ? true : false;
 }
@@ -4624,6 +4628,7 @@ spage_check (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 	}
     }
   assert (page_header_p->num_records == nrecs);
+  (void) nrecs;
 
   if (used_length + page_header_p->total_free > SPAGE_DB_PAGESIZE)
     {

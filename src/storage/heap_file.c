@@ -122,7 +122,6 @@ heap_noop_pthread_mutex_lock (void)
 #define pthread_mutex_lock(a)   heap_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* not SERVER_MODE */
 
 /* ATTRIBUTE LOCATION */
@@ -1958,7 +1957,6 @@ static int
 heap_classrepr_free_to_cache (OR_CLASSREP * classrep, int *idx_incache)
 {
   HEAP_CLASSREPR_ENTRY *cache_entry;
-  int rv;
   int ret = NO_ERROR;
 
   if (*idx_incache >= HEAP_CLASSREPR_MAXCACHE)
@@ -1978,7 +1976,7 @@ heap_classrepr_free_to_cache (OR_CLASSREP * classrep, int *idx_incache)
 
   cache_entry = &heap_Classrepr->area[*idx_incache];
 
-  rv = pthread_mutex_lock (&cache_entry->mutex);
+  pthread_mutex_lock (&cache_entry->mutex);
   cache_entry->fcnt--;
   if (cache_entry->fcnt == 0)
     {
@@ -1986,7 +1984,7 @@ heap_classrepr_free_to_cache (OR_CLASSREP * classrep, int *idx_incache)
        * Is this entry declared to be decached
        */
 #ifdef DEBUG_CLASSREPR_CACHE
-      rv = pthread_mutex_lock (&heap_Classrepr->num_fix_entries_mutex);
+      pthread_mutex_lock (&heap_Classrepr->num_fix_entries_mutex);
       heap_Classrepr->num_fix_entries--;
       pthread_mutex_unlock (&heap_Classrepr->num_fix_entries_mutex);
 #endif /* DEBUG_CLASSREPR_CACHE */
@@ -2006,7 +2004,7 @@ heap_classrepr_free_to_cache (OR_CLASSREP * classrep, int *idx_incache)
 	  /* relocate entry to the top of LRU list */
 	  if (cache_entry != heap_Classrepr->LRU_list.LRU_top)
 	    {
-	      rv = pthread_mutex_lock (&heap_Classrepr->LRU_list.LRU_mutex);
+	      pthread_mutex_lock (&heap_Classrepr->LRU_list.LRU_mutex);
 	      if (cache_entry->zone == ZONE_LRU)
 		{
 		  /* remove from LRU list */
@@ -2112,12 +2110,11 @@ heap_classrepr_unlock_class (HEAP_CLASSREPR_HASH * hash_anchor, const OID * clas
 {
   HEAP_CLASSREPR_LOCK *prev_lock_entry, *cur_lock_entry;
   THREAD_ENTRY *cur_thrd_entry;
-  int rv;
 
   /* if hash mutex lock is not acquired */
   if (need_hash_mutex)
     {
-      rv = pthread_mutex_lock (&hash_anchor->hash_mutex);
+      pthread_mutex_lock (&hash_anchor->hash_mutex);
     }
 
   prev_lock_entry = NULL;
@@ -2172,7 +2169,6 @@ heap_classrepr_entry_alloc (void)
 {
   HEAP_CLASSREPR_HASH *hash_anchor;
   HEAP_CLASSREPR_ENTRY *cache_entry, *prev_entry, *cur_entry;
-  int rv;
 
   cache_entry = NULL;
 
@@ -2184,7 +2180,7 @@ heap_classrepr_entry_alloc (void)
       goto check_LRU_list;
     }
 
-  rv = pthread_mutex_lock (&heap_Classrepr->free_list.free_mutex);
+  pthread_mutex_lock (&heap_Classrepr->free_list.free_mutex);
   if (heap_Classrepr->free_list.free_top == NULL)
     {
       pthread_mutex_unlock (&heap_Classrepr->free_list.free_mutex);
@@ -2197,7 +2193,7 @@ heap_classrepr_entry_alloc (void)
       heap_Classrepr->free_list.free_cnt--;
       pthread_mutex_unlock (&heap_Classrepr->free_list.free_mutex);
 
-      rv = pthread_mutex_lock (&cache_entry->mutex);
+      pthread_mutex_lock (&cache_entry->mutex);
       cache_entry->next = NULL;
       cache_entry->zone = ZONE_VOID;
 
@@ -2211,7 +2207,7 @@ check_LRU_list:
       goto expand_list;
     }
 
-  rv = pthread_mutex_lock (&heap_Classrepr->LRU_list.LRU_mutex);
+  pthread_mutex_lock (&heap_Classrepr->LRU_list.LRU_mutex);
   for (cache_entry = heap_Classrepr->LRU_list.LRU_bottom; cache_entry != NULL; cache_entry = cache_entry->prev)
     {
       if (cache_entry->fcnt == 0)
@@ -2230,7 +2226,7 @@ check_LRU_list:
       goto expand_list;
     }
 
-  rv = pthread_mutex_lock (&cache_entry->mutex);
+  pthread_mutex_lock (&cache_entry->mutex);
   /* if some has referenced, retry */
   if (cache_entry->fcnt != 0)
     {
@@ -2240,7 +2236,7 @@ check_LRU_list:
 
   /* delete classrepr from hash chain */
   hash_anchor = &heap_Classrepr->hash_table[REPR_HASH (&cache_entry->class_oid)];
-  rv = pthread_mutex_lock (&hash_anchor->hash_mutex);
+  pthread_mutex_lock (&hash_anchor->hash_mutex);
   prev_entry = NULL;
   cur_entry = hash_anchor->hash_next;
   while (cur_entry != NULL)
@@ -2294,8 +2290,7 @@ expand_list:
 static int
 heap_classrepr_entry_free (HEAP_CLASSREPR_ENTRY * cache_entry)
 {
-  int rv;
-  rv = pthread_mutex_lock (&heap_Classrepr->free_list.free_mutex);
+  pthread_mutex_lock (&heap_Classrepr->free_list.free_mutex);
 
   cache_entry->next = heap_Classrepr->free_list.free_top;
   heap_Classrepr->free_list.free_top = cache_entry;
@@ -4137,7 +4132,6 @@ heap_vpid_remove (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_HDR_STATS * h
   RECDES recdes;		/* Record descriptor to page header */
   HEAP_CHAIN chain;		/* Chain to next and prev page */
   int sp_success;
-  int i;
   PGBUF_WATCHER rm_pg_watcher;
   PGBUF_WATCHER prev_pg_watcher;
   RECDES copy_recdes;		/* Copy of the chain of the page to be removed (the undo image of its flag) */
@@ -4417,7 +4411,6 @@ heap_remove_page_on_vacuum (THREAD_ENTRY * thread_p, PAGE_PTR * page_ptr, HFID *
   /* Buffer used for copy record. */
   char copy_recdes_buffer[MAX (sizeof (HEAP_CHAIN), sizeof (HEAP_HDR_STATS)) + MAX_ALIGNMENT];
   RECDES update_recdes;		/* Record containing updated header data. */
-  int i = 0;			/* Iterator. */
   bool is_system_op_started = false;	/* Set to true once system operation is started. */
   PGBUF_WATCHER crt_watcher;	/* Watcher for current page. */
   PGBUF_WATCHER header_watcher;	/* Watcher for header page. */
@@ -7020,7 +7013,6 @@ heap_flush (THREAD_ENTRY * thread_p, const OID * oid)
   OID forward_oid;
   HEAP_FWD_RECORD_AREA forward_area;
   RECDES forward_recdes;
-  int ret = NO_ERROR;
 
   if (HEAP_ISVALID_OID (thread_p, oid) != DISK_VALID)
     {
@@ -7114,7 +7106,7 @@ heap_flush (THREAD_ENTRY * thread_p, const OID * oid)
 	}
       heap_fwd_record_get_oid (&forward_recdes, &forward_oid);
       pgbuf_unfix_and_init (thread_p, pgptr);
-      ret = heap_ovf_flush (thread_p, &forward_oid);
+      heap_ovf_flush (thread_p, &forward_oid);
       break;
 
     case REC_ASSIGN_ADDRESS:
@@ -8261,9 +8253,7 @@ heap_scancache_end_internal (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cach
 int
 heap_scancache_end (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache)
 {
-  int ret;
-
-  ret = heap_scancache_end_internal (thread_p, scan_cache, END_SCAN);
+  (void) heap_scancache_end_internal (thread_p, scan_cache, END_SCAN);
 
   return NO_ERROR;
 }
@@ -8326,9 +8316,7 @@ heap_scancache_switch_class (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cach
 int
 heap_scancache_end_when_scan_will_resume (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache)
 {
-  int ret;
-
-  ret = heap_scancache_end_internal (thread_p, scan_cache, CONTINUE_SCAN);
+  (void) heap_scancache_end_internal (thread_p, scan_cache, CONTINUE_SCAN);
 
   return NO_ERROR;
 }
@@ -12570,8 +12558,6 @@ exit_on_error:
 void
 heap_attrinfo_end (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info)
 {
-  int ret = NO_ERROR;
-
   /* check to make sure the attr_info has been used */
   if (attr_info->num_values == -1)
     {
@@ -12581,8 +12567,8 @@ heap_attrinfo_end (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info)
   /*
    * Free any attribute and class representation information
    */
-  ret = heap_attrinfo_clear_dbvalues (attr_info);
-  ret = heap_attrinfo_recache (thread_p, NULL_REPRID, attr_info);
+  (void) heap_attrinfo_clear_dbvalues (attr_info);
+  (void) heap_attrinfo_recache (thread_p, NULL_REPRID, attr_info);
 
   if (attr_info->last_classrepr != NULL)
     {
@@ -14235,7 +14221,6 @@ heap_attrinfo_dump (THREAD_ENTRY * thread_p, FILE * fp, HEAP_CACHE_ATTRINFO * at
 {
   int i;
   HEAP_ATTRVALUE *value;	/* Disk value Attr info for a particular attr */
-  int ret = NO_ERROR;
 
   /* check to make sure the attr_info has been used */
   if (attr_info->num_values == -1)
@@ -14250,7 +14235,7 @@ heap_attrinfo_dump (THREAD_ENTRY * thread_p, FILE * fp, HEAP_CACHE_ATTRINFO * at
 
   if (dump_schema == true)
     {
-      ret = heap_classrepr_dump (thread_p, fp, &attr_info->class_oid, attr_info->read_classrepr);
+      (void) heap_classrepr_dump (thread_p, fp, &attr_info->class_oid, attr_info->read_classrepr);
     }
 
   for (i = 0; i < attr_info->num_values; i++)
@@ -15446,16 +15431,19 @@ heap_oos_auto_inline_target_size_for_page_size (PGLENGTH db_page_size)
 {
   const int page_capacity = heap_nonheader_page_capacity_for_page_size (db_page_size);
   int target_size;
-  int packed_size;
-  int next_packed_size;
 
   target_size = (page_capacity - HEAP_OOS_MIN_RECS_PER_PAGE * SPAGE_SLOT_SIZE) / HEAP_OOS_MIN_RECS_PER_PAGE;
   target_size = DB_ALIGN_BELOW (target_size, HEAP_MAX_ALIGN);
 
-  packed_size = HEAP_OOS_MIN_RECS_PER_PAGE * ((int) DB_ALIGN (target_size, HEAP_MAX_ALIGN) + SPAGE_SLOT_SIZE);
-  next_packed_size = HEAP_OOS_MIN_RECS_PER_PAGE * ((int) DB_ALIGN (target_size + 1, HEAP_MAX_ALIGN) + SPAGE_SLOT_SIZE);
-  assert (packed_size <= page_capacity);
-  assert (next_packed_size > page_capacity);
+#if !defined (NDEBUG)
+  {
+    int packed_size = HEAP_OOS_MIN_RECS_PER_PAGE * ((int) DB_ALIGN (target_size, HEAP_MAX_ALIGN) + SPAGE_SLOT_SIZE);
+    int next_packed_size =
+      HEAP_OOS_MIN_RECS_PER_PAGE * ((int) DB_ALIGN (target_size + 1, HEAP_MAX_ALIGN) + SPAGE_SLOT_SIZE);
+    assert (packed_size <= page_capacity);
+    assert (next_packed_size > page_capacity);
+  }
+#endif /* !NDEBUG */
 
   return target_size;
 }
@@ -16708,6 +16696,7 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	    {
 	      rv = pr_numeric_writeval_sized (buf, dbvalue, declared_size);
 	      assert (rv == NO_ERROR);
+	      (void) rv;
 	    }
 	  else
 	    {
@@ -19044,14 +19033,8 @@ heap_check_all_pages (THREAD_ENTRY * thread_p, HFID * hfid)
 static DISK_ISVALID
 heap_check_all_pages_internal (THREAD_ENTRY * thread_p, HFID * hfid, HEAP_CHKOOS * chk_oos)
 {
-  VPID vpid;			/* Page-volume identifier */
-  PAGE_PTR pgptr = NULL;	/* Page pointer */
-  HEAP_HDR_STATS *heap_hdr;	/* Header of heap structure */
-  RECDES hdr_recdes;		/* Header record descriptor */
   DISK_ISVALID valid_pg = DISK_VALID;
-  DISK_ISVALID valid = DISK_VALID;
   INT32 npages = 0;
-  int i;
   HEAP_CHKALL_RELOCOIDS chk;
   HEAP_CHKALL_RELOCOIDS *chk_objs = &chk;
 #if defined (SA_MODE)
@@ -22015,6 +21998,7 @@ heap_bsmap_add_page (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER *
   was_inline = bestspace->map_is_inline ();
   k = (int) bestspace->map_num_pages ();
   assert (was_inline == ((hdr->bsmap_flags & HEAP_BSMAP_FLAG_PAGES) == 0));
+  (void) was_inline;
   assert (k <= hdr->bsmap_num_pages);
   /* a load that ended early: the first unlisted page (the header's first map page, or page k - 1's link, step 3) */
   relink = k < hdr->bsmap_num_pages;
@@ -23695,6 +23679,7 @@ heap_bsmap_write_loaded (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry
   is_inline = pin->entry->map_is_inline ();
   num_pages = pin->entry->map_num_pages ();
   assert (is_inline == ((hdr->bsmap_flags & HEAP_BSMAP_FLAG_PAGES) == 0));
+  (void) hdr;
   limit = MIN (map->num_sectors (), pin->entry->map_capacity_sectors (per_page));
   if (limit == 0)
     {
@@ -25002,12 +24987,10 @@ heap_bestspace_daemon_destroy (void)
 void
 heap_rv_dump_statistics (FILE * fp, int ignore_length, void *data)
 {
-  int ret = NO_ERROR;
-
   HEAP_HDR_STATS *heap_hdr;	/* Header of heap structure */
 
   heap_hdr = (HEAP_HDR_STATS *) data;
-  ret = heap_dump_hdr (fp, heap_hdr);
+  (void) heap_dump_hdr (fp, heap_hdr);
 }
 
 /*
@@ -25515,6 +25498,7 @@ heap_rv_mvcc_redo_delete_home (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   assert (slotid > 0);
 
   assert (offset == rcv->length);
+  (void) offset;
 
   error_code = heap_rv_mvcc_redo_delete_internal (thread_p, rcv->pgptr, slotid, rcv->mvcc_id);
   if (error_code != NO_ERROR)
@@ -25548,6 +25532,7 @@ heap_rv_mvcc_redo_delete_overflow (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   offset += OR_MVCCID_SIZE;
 
   assert (offset == rcv->length);
+  (void) offset;
 
   if (heap_get_mvcc_rec_header_from_overflow (rcv->pgptr, &mvcc_header, NULL) != NO_ERROR)
     {
@@ -25591,6 +25576,7 @@ heap_rv_mvcc_redo_delete_newhome (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   offset += OR_MVCCID_SIZE;
 
   assert (offset == rcv->length);
+  (void) offset;
 
   error_code = heap_rv_mvcc_redo_delete_internal (thread_p, rcv->pgptr, rcv->offset, mvccid);
   if (error_code != NO_ERROR)
@@ -25718,7 +25704,6 @@ heap_rv_undoredo_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   INT16 slotid;
   RECDES recdes;
-  int sp_success;
 
   slotid = rcv->offset;
   slotid = slotid & (~HEAP_RV_FLAG_VACUUM_STATUS_CHANGE);
@@ -25727,11 +25712,7 @@ heap_rv_undoredo_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   recdes.type = *(INT16 *) (rcv->data);
   recdes.data = (char *) (rcv->data) + sizeof (recdes.type);
   recdes.area_size = recdes.length = rcv->length - sizeof (recdes.type);
-  if (recdes.area_size <= 0)
-    {
-      sp_success = SP_SUCCESS;
-    }
-  else
+  if (recdes.area_size > 0)
     {
       /* NULL: the rollback hook and the restart recovery hooks report the page (heap_bestspace_is_heap_rcvindex ()) */
       if (heap_update_physical (thread_p, NULL, rcv->pgptr, slotid, &recdes) != NO_ERROR)
@@ -26888,6 +26869,7 @@ heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scanca
 	  else
 	    {
 	      assert (set_default_value == true);
+	      (void) set_default_value;
 
 	      /* set default value of destination domain */
 	      error =
@@ -27473,15 +27455,12 @@ heap_header_next_scan (THREAD_ENTRY * thread_p, int cursor, DB_VALUE ** out_valu
   VPID vpid;
   HEAP_HDR_STATS *heap_hdr = NULL;
   RECDES hdr_recdes;
-  int i = 0;
   int idx = 0;
   PAGE_PTR pgptr = NULL;
   HFID *hfid_p;
   char *class_name = NULL;
   int avg_length = 0;
   char buf[512] = { 0 };
-  char temp[64] = { 0 };
-  char *buf_p, *end;
 
   ctx = (HEAP_SHOW_SCAN_CTX *) ptr;
 
@@ -29489,8 +29468,6 @@ heap_insert_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
 		      && !heap_is_big_length (record_size + OR_MVCCID_SIZE) && !insert_context->is_bulk_op);
 #endif
 
-  bool has_oos = OR_RECORD_HAS_OOS (insert_context->recdes_p->data);
-
   if (use_optimization)
     {
       /*
@@ -29569,7 +29546,10 @@ heap_insert_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
 
   if (is_mvcc_class && heap_is_big_length (record_size))
     {
+#if !defined (NDEBUG)
+      bool has_oos = OR_RECORD_HAS_OOS (insert_context->recdes_p->data);
       assert (!has_oos);
+#endif /* !NDEBUG */
       /* for multipage records, set MVCC header size to maximum size */
       HEAP_MVCC_SET_HEADER_MAXIMUM_SIZE (&mvcc_rec_header);
     }
@@ -29607,7 +29587,9 @@ heap_update_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
   MVCCID mvcc_id;
   bool use_optimization = false;
   LOG_LSA null_lsa = LSA_INITIALIZER;
+#if defined (SERVER_MODE)
   bool is_mvcc_op = false;
+#endif /* SERVER_MODE */
 
   assert (update_context != NULL);
   assert (update_context->type == HEAP_OPERATION_UPDATE);
@@ -29651,8 +29633,8 @@ heap_update_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
 
   OR_PUT_INT (update_context->recdes_p->data, repid_and_flag_bits);
 
-  is_mvcc_op = HEAP_UPDATE_IS_MVCC_OP (is_mvcc_class, update_context->update_in_place);
 #if defined (SERVER_MODE)
+  is_mvcc_op = HEAP_UPDATE_IS_MVCC_OP (is_mvcc_class, update_context->update_in_place);
   use_optimization = (is_mvcc_op && !heap_is_big_length (record_size + OR_MVCCID_SIZE + OR_MVCC_PREV_VERSION_LSA_SIZE));
 #endif
 
@@ -35117,12 +35099,16 @@ heap_get_visible_version_from_log (THREAD_ENTRY * thread_p, RECDES * recdes, LOG
 	{
 	  /* holds every walk under a snapshot other than the transaction snapshot, catalog reads among them, so that
 	   * a test can commit the writer of the newer versions between two judgments of one walk */
+#if !defined (NDEBUG)
 	  int hold_seconds = 2;
+#endif /* !NDEBUG */
 
 	  heap_prev_version_walk_release_pages (thread_p, &walk);
 	  er_log_debug (ARG_FILE_LINE, "fault injection: hold a non-transaction snapshot read at version %lld|%d",
 			LSA_AS_ARGS (&process_lsa));
+#if !defined (NDEBUG)
 	  (void) FI_TEST_ARG (thread_p, FI_TEST_HEAP_PREV_VERSION_WALK_HOLD, &hold_seconds, FI_INIT_STATE);
+#endif /* !NDEBUG */
 	}
       snapshot_res = scan_cache->mvcc_snapshot->snapshot_fnc (thread_p, &mvcc_header, scan_cache->mvcc_snapshot);
       if (snapshot_res == SNAPSHOT_SATISFIED)

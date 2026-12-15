@@ -1910,7 +1910,9 @@ error:
 void
 pgbuf_finalize (void)
 {
+#if defined (SERVER_MODE)
   PGBUF_BCB *bufptr;
+#endif /* SERVER_MODE */
   PGBUF_HOLDER_SET *holder_set;
   int i;
   size_t hash_size, j;
@@ -1939,11 +1941,13 @@ pgbuf_finalize (void)
   /* final task for BCB table */
   if (pgbuf_Pool.BCB_table != NULL)
     {
+#if defined (SERVER_MODE)
       for (i = 0; i < pgbuf_Pool.num_buffers; i++)
 	{
 	  bufptr = PGBUF_FIND_BCB_PTR (i);
 	  pthread_mutex_destroy (&bufptr->mutex);
 	}
+#endif /* SERVER_MODE */
       free_and_init (pgbuf_Pool.BCB_table);
       pgbuf_Pool.num_buffers = 0;
     }
@@ -2139,6 +2143,7 @@ pgbuf_fix_with_retry (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MOD
  *                                read/write does not tear on our targets, and the few increments that may be lost
  *                                between the read and the reset store are negligible against millions of fixes.
  */
+#if defined (SERVER_MODE)
 STATIC_INLINE int
 pgbuf_monitor_sum_fix_req (bool reset)
 {
@@ -2176,6 +2181,7 @@ pgbuf_monitor_sum_fix_req (bool reset)
     }
   return total;
 }
+#endif /* SERVER_MODE */
 
 /*
  * pgbuf_monitor_sum_pg_unfix () - sum the per-thread page-unfix shards (THREAD_ENTRY::pgbuf_pg_unfix_cnt);
@@ -2247,8 +2253,10 @@ pgbuf_fix_release (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE f
 #if defined(ENABLE_SYSTEMTAP)
   bool pgbuf_hit = false;
 #endif /* ENABLE_SYSTEMTAP */
+#if !defined (NDEBUG)
   PGBUF_HOLDER *holder;
   PGBUF_WATCHER *watcher;
+#endif /* !NDEBUG */
   bool buf_lock_acquired = false;
   bool is_latch_wait = false;
   bool retry = false;
@@ -2816,10 +2824,12 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
 #endif				/* NDEBUG */
 {
   PGBUF_BCB *bufptr;
-  PGBUF_ATOMIC_LATCH_IMPL impl, impl_new;
 #if defined(SERVER_MODE)
+  PGBUF_ATOMIC_LATCH_IMPL impl, impl_new;
   PGBUF_HOLDER *holder;
+#if !defined (NDEBUG)
   VPID vpid;
+#endif /* !NDEBUG */
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL tv_diff;
   UINT64 promote_wait_time;
@@ -2855,8 +2865,10 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
   CAST_PGPTR_TO_BFPTR (bufptr, *pgptr_p);
 
 #if defined(SERVER_MODE)	/* SERVER_MODE */
+#if !defined (NDEBUG)
   vpid.pageid = bufptr->vpid.pageid;
   vpid.volid = bufptr->vpid.volid;
+#endif /* !NDEBUG */
   /* performance tracking - get start counter */
   is_perf_tracking = perfmon_is_perf_tracking ();
   if (is_perf_tracking)
@@ -3047,8 +3059,10 @@ pgbuf_unfix (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
   PGBUF_BCB *bufptr;
   int holder_status;
   PERF_HOLDER_LATCH perf_holder_latch;
+#if !defined (NDEBUG)
   PGBUF_HOLDER *holder;
   PGBUF_WATCHER *watcher;
+#endif /* !NDEBUG */
   PGBUF_HOLDER_STAT holder_perf_stat;
   PERF_PAGE_TYPE perf_page_type = PERF_PAGE_UNKNOWN;
   bool is_perf_tracking;
@@ -4415,24 +4429,22 @@ pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio, PERF_
   int cfg_check_cnt;
   int total_flushed_count;
   int error = NO_ERROR;
-  float lru_miss_rate;
   float lru_dynamic_flush_adj = 1.0f;
-  int lru_victim_req_cnt, fix_req_cnt;
   float lru_sum_flush_priority;
-  int count_need_wal = 0;
   LOG_LSA lsa_need_wal = LSA_INITIALIZER;
 #if defined(SERVER_MODE)
+  float lru_miss_rate;
+  int lru_victim_req_cnt, fix_req_cnt;
+  int count_need_wal = 0;
   LOG_LSA save_lsa_need_wal = LSA_INITIALIZER;
+#if !defined(NDEBUG)
   static THREAD_ENTRY *page_flush_thread = NULL;
+#endif /* !NDEBUG */
   bool repeated = false;
 #endif /* SERVER_MODE */
   bool is_bcb_locked = false;
   bool detailed_perf = perfmon_is_perf_tracking_and_active (PERFMON_ACTIVATION_FLAG_PB_VICTIMIZATION);
   bool assigned_directly = false;
-#if !defined (NDEBUG) && defined (SERVER_MODE)
-  bool empty_flushed_bcb_queue = false;
-  bool direct_victim_waiters = false;
-#endif /* DEBUG && SERVER_MODE */
 
   // stats
   UINT64 num_skipped_already_flushed = 0;
@@ -4473,6 +4485,7 @@ pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio, PERF_
   total_flushed_count = 0;
   check_count_lru = 0;
 
+#if defined (SERVER_MODE)
   lru_victim_req_cnt = ATOMIC_TAS_32 (&pgbuf_Pool.monitor.lru_victim_req_cnt, 0);
   fix_req_cnt = pgbuf_monitor_sum_fix_req (true);
 
@@ -4485,6 +4498,7 @@ pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio, PERF_
       /* overflow of fix counter, we ignore miss rate */
       lru_miss_rate = 0;
     }
+#endif /* SERVER_MODE */
 
   cfg_check_cnt = (int) (pgbuf_Pool.num_buffers * flush_ratio);
 
@@ -4507,11 +4521,6 @@ pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio, PERF_
   check_count_lru = (int) (cfg_check_cnt * lru_dynamic_flush_adj);
   /* limit the checked BCBs to equivalent of 200 M */
   check_count_lru = MIN (check_count_lru, (200 * 1024 * 1024) / DB_PAGESIZE);
-
-#if !defined (NDEBUG) && defined (SERVER_MODE)
-  empty_flushed_bcb_queue = pgbuf_Pool.flushed_bcbs->is_empty ();
-  direct_victim_waiters = pgbuf_is_any_thread_waiting_for_direct_victim ();
-#endif /* DEBUG && SERVER_MODE */
 
   if (check_count_lru > 0 && lru_sum_flush_priority > 0)
     {
@@ -4567,8 +4576,8 @@ pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio, PERF_
     }
 #if defined (SERVER_MODE)
 repeat:
-#endif
   count_need_wal = 0;
+#endif
 
   /* temporary disable second iteration */
   /* for each victim candidate, do flush task */
@@ -4603,7 +4612,9 @@ repeat:
 	{
 	  /* we cannot flush a page unless log has been flushed up until page LSA. otherwise we might have recovery
 	   * issues. */
+#if defined (SERVER_MODE)
 	  count_need_wal++;
+#endif /* SERVER_MODE */
 	  if (LSA_ISNULL (&lsa_need_wal) || LSA_LE (&lsa_need_wal, &(bufptr->iopage_buffer->iopage.prv.lsa)))
 	    {
 	      LSA_COPY (&lsa_need_wal, &(bufptr->iopage_buffer->iopage.prv.lsa));
@@ -4983,7 +4994,6 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
   struct timeval cur_time = { 0, 0 };
 #endif /* SERVER_MODE */
   int flush_per_interval;
-  int cnt_writes;
   int dropped_pages;
   bool done_flush;
   float control_est_flush_total = 0;
@@ -5050,7 +5060,6 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
 		   seq_flusher->control_intervals_cnt, control_total_cnt_intervals, avail_time_msec);
 
   /* Start to flush */
-  cnt_writes = 0;
   dropped_pages = 0;
   seq_flusher->flushed_pages = 0;
 
@@ -5467,14 +5476,14 @@ void *
 pgbuf_copy_from_area (THREAD_ENTRY * thread_p, const VPID * vpid, int start_offset, int length, void *area,
 		      bool do_fetch, TDE_ALGORITHM tde_algo)
 {
-  PGBUF_BUFFER_HASH *hash_anchor;
-  PGBUF_BCB *bufptr;
   PAGE_PTR pgptr;
   LOG_DATA_ADDR addr;
 
   assert (start_offset >= 0 && (start_offset + length) <= DB_PAGESIZE);
 
 #if defined(ENABLE_UNUSED_FUNCTION)
+  PGBUF_BUFFER_HASH *hash_anchor;
+  PGBUF_BCB *bufptr;
   int vol_fd;
 
   /* Is this a resident page ? */
@@ -5683,9 +5692,8 @@ pgbuf_set_lsa (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, const LOG_LSA * lsa_ptr)
       if (*lsa_ptr < log_Gl.chkpt_redo_lsa.load ())
 	{
 	  LOG_LSA chkpt_redo_lsa;
-	  int rc;
 
-	  rc = pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
+	  pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
 	  chkpt_redo_lsa = log_Gl.chkpt_redo_lsa;
 	  pthread_mutex_unlock (&log_Gl.chkpt_lsa_lock);
 
@@ -5792,7 +5800,6 @@ pgbuf_set_tde_algorithm (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, TDE_ALGORITHM 
 int
 pgbuf_rv_set_tde_algorithm (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
-  FILEIO_PAGE *iopage = NULL;
   PAGE_PTR pgptr = rcv->pgptr;
   TDE_ALGORITHM tde_algo = *((TDE_ALGORITHM *) rcv->data);
 
@@ -6724,7 +6731,6 @@ pgbuf_initialize_thrd_holder (void)
 STATIC_INLINE PGBUF_HOLDER *
 pgbuf_allocate_thrd_holder_entry (THREAD_ENTRY * thread_p)
 {
-  int thrd_index;
   PGBUF_HOLDER_ANCHOR *thrd_holder_info;
   PGBUF_HOLDER *holder;
   PGBUF_HOLDER_SET *holder_set;
@@ -6808,7 +6814,6 @@ pgbuf_allocate_thrd_holder_entry (THREAD_ENTRY * thread_p)
 STATIC_INLINE PGBUF_HOLDER *
 pgbuf_find_thrd_holder (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr)
 {
-  int thrd_index;
   PGBUF_HOLDER *holder;
 
   assert (bufptr != NULL);
@@ -6910,7 +6915,6 @@ STATIC_INLINE int
 pgbuf_remove_thrd_holder (THREAD_ENTRY * thread_p, PGBUF_HOLDER * holder)
 {
   int err = NO_ERROR;
-  int thrd_index;
   PGBUF_HOLDER_ANCHOR *thrd_holder_info;
   PGBUF_HOLDER *prev;
   int found;
@@ -8803,14 +8807,13 @@ pgbuf_lock_page (THREAD_ENTRY * thread_p, PGBUF_BUFFER_HASH * hash_anchor, const
 	    {
 	      /* interrupt operation */
 	      THREAD_ENTRY *thrd_entry, *prev_thrd_entry = NULL;
-	      int r;
 
 	      if (perfmon_is_perf_tracking_and_active (PERFMON_ACTIVATION_FLAG_PB_HASH_ANCHOR))
 		{
 		  tsc_getticks (&start_tick);
 		}
 
-	      r = pthread_mutex_lock (&hash_anchor->hash_mutex);
+	      pthread_mutex_lock (&hash_anchor->hash_mutex);
 
 	      if (perfmon_is_perf_tracking_and_active (PERFMON_ACTIVATION_FLAG_PB_HASH_ANCHOR))
 		{
@@ -8885,8 +8888,6 @@ static int
 pgbuf_unlock_page (THREAD_ENTRY * thread_p, PGBUF_BUFFER_HASH * hash_anchor, const VPID * vpid, int need_hash_mutex)
 {
 #if defined(SERVER_MODE)
-  int rv;
-
   TSC_TICKS start_tick, end_tick;
   UINT64 lock_wait_time = 0;
 
@@ -8902,7 +8903,7 @@ pgbuf_unlock_page (THREAD_ENTRY * thread_p, PGBUF_BUFFER_HASH * hash_anchor, con
 	      tsc_getticks (&start_tick);
 	    }
 	}
-      rv = pthread_mutex_lock (&hash_anchor->hash_mutex);
+      pthread_mutex_lock (&hash_anchor->hash_mutex);
 
       if (perfmon_is_perf_tracking_and_active (PERFMON_ACTIVATION_FLAG_PB_HASH_ANCHOR))
 	{
@@ -12780,14 +12781,12 @@ pgbuf_flush_page_and_neighbors_fb (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, 
   bool was_page_flushed = false;
 #if defined(ENABLE_SYSTEMTAP)
   QUERY_ID query_id = -1;
-  bool monitored = false;
 #endif /* ENABLE_SYSTEMTAP */
 
 #if defined(ENABLE_SYSTEMTAP)
   query_id = qmgr_get_current_query_id (thread_p);
   if (query_id != NULL_QUERY_ID)
     {
-      monitored = true;
       CUBRID_IO_WRITE_START (query_id);
     }
 #endif /* ENABLE_SYSTEMTAP */
@@ -14419,14 +14418,11 @@ pgbuf_get_groupid_and_unfix (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAG
   OID cls_oid;
   HFID hfid;
   int er_status = NO_ERROR;
-  int thrd_idx;
 
   assert (pgptr != NULL && *pgptr != NULL);
   assert (groupid != NULL);
 
   VPID_SET_NULL (groupid);
-
-  thrd_idx = thread_get_entry_index (thread_p);
 
   /* get class oid and hfid */
   er_status = heap_get_class_oid_from_page (thread_p, *pgptr, &cls_oid);
@@ -14681,7 +14677,6 @@ pgbuf_attach_watcher (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGBUF_LATCH_MODE 
 static PGBUF_HOLDER *
 pgbuf_get_holder (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
 {
-  int thrd_idx;
   PGBUF_BCB *bufptr;
   PGBUF_HOLDER *holder;
 
@@ -14719,16 +14714,12 @@ pgbuf_get_holder (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
 static void
 pgbuf_remove_watcher (PGBUF_HOLDER * holder, PGBUF_WATCHER * watcher_object)
 {
-  PAGE_PTR pgptr;
-
   assert (watcher_object != NULL);
   assert (holder != NULL);
 
 #if !defined(NDEBUG)
   assert (watcher_object->magic == PGBUF_WATCHER_MAGIC_NUMBER);
 #endif
-
-  pgptr = watcher_object->pgptr;
 
   if (holder->first_watcher == watcher_object)
     {
@@ -16361,10 +16352,8 @@ void
 pgbuf_dealloc_page (THREAD_ENTRY * thread_p, PAGE_PTR page_dealloc, int contents)
 {
   PGBUF_BCB *bcb = NULL;
-  PAGE_TYPE ptype;
   FILEIO_PAGE_RESERVED *prv;
   PGBUF_DEALLOC_UNDO_DATA udata;
-  char undo_data[8];		// pageid(4) + volid(2) + pyte(1) + pflag(1)
   LOG_DATA_ADDR addr;
   LOG_CRUMB undo_crumbs[2];
   int num_undo_crumbs = 1;
@@ -16534,7 +16523,6 @@ int
 pgbuf_rv_dealloc_undo_compensate (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   PGBUF_DEALLOC_UNDO_DATA *udata = (PGBUF_DEALLOC_UNDO_DATA *) rcv->data;
-  VPID vpid;
   FILEIO_PAGE *iopage;
 
   assert (rcv->pgptr != NULL);
@@ -16549,6 +16537,10 @@ pgbuf_rv_dealloc_undo_compensate (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 #if !defined(NDEBUG)
   if (iopage->prv.pflag & FILEIO_PAGE_FLAG_ENCRYPTED_MASK)
     {
+      VPID vpid;
+
+      vpid.pageid = udata->pageid;
+      vpid.volid = udata->volid;
       tde_er_log ("pgbuf_rv_dealloc_page(): reset tde bit in pflag, VPID = %d|%d, tde_algorithm = %s\n",
 		  VPID_AS_ARGS (&vpid), tde_get_algorithm_name (pgbuf_get_tde_algorithm (rcv->pgptr)));
     }

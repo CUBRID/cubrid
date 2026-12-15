@@ -1914,6 +1914,8 @@ oos_reclaim_empty_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, std::vect
 
   oos_trace ("reclaim batch on file %d|%d: %d reclaimed, %d busy of %d candidate(s)",
 	     VFID_AS_ARGS (&oos_vfid), n_reclaimed, n_busy, (int) candidates.size ());
+  (void) n_reclaimed;
+  (void) n_busy;
 
   return NO_ERROR;
 }
@@ -2257,6 +2259,7 @@ oos_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
 
 		  oos_trace ("growth lap on file %d|%d: reclaimed page {volid=%d, pageid=%d}, %d busy so far",
 			     VFID_AS_ARGS (&oos_vfid), vpid.volid, vpid.pageid, n_busy);
+		  (void) n_busy;
 		  return NO_ERROR;
 		}
 	      if (result == OOS_RECLAIM_BUSY)
@@ -2273,6 +2276,7 @@ oos_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
 
   oos_trace ("growth lap on file %d|%d: full lap over %d page(s), 0 reclaimed, %d busy",
 	     VFID_AS_ARGS (&oos_vfid), collector.npages, n_busy);
+  (void) n_busy;
 
   /* A page that emptied behind the cursor during the lap is in the set, not in the lap. */
   return oos_reclaim_check_emptied (thread_p, oos_vfid, hdr_vpid, examined, reclaimed);
@@ -2572,7 +2576,9 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
       };
 
       std::size_t pos = 0;
+#if defined(CUBRID_UNIT_TEST_ENABLED)
       std::size_t publication_count = 0;
+#endif
       while (pos < requests.size ())
 	{
 	  int err;
@@ -2603,7 +2609,9 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
 		    }
 		  oos_publish_oos_oid (thread_p, oid, identity_stamp, log_lsa);
 		  pos++;
+#if defined(CUBRID_UNIT_TEST_ENABLED)
 		  publication_count++;
+#endif
 		}
 	    }
 	  else
@@ -2627,7 +2635,9 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
 	      if (err == NO_ERROR)
 		{
 		  pos = batch_end;
+#if defined(CUBRID_UNIT_TEST_ENABLED)
 		  publication_count += batch_size;
+#endif
 		}
 	    }
 
@@ -2765,6 +2775,7 @@ oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffe
       log_lsa_out = chunk_log_lsa;
     }
   assert (total_inserted_length == total_data_length);
+  (void) total_inserted_length;
 
   if (track_repl)
     {
@@ -4926,11 +4937,13 @@ oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *notify_data, in
 	{
 	  /* A latch timeout stops debug builds in pgbuf_timed_sleep, so a busy header fails here at once instead. */
 	  found = heap_oos_find_vfid_nowait (thread_p, &header.heap_hfid, &header.oos_vfid);
+#if !defined(NDEBUG)
 	  if (!found)
 	    {
 	      VPID header_vpid = { header.heap_hfid.hpgid, header.heap_hfid.vfid.volid };
 	      (void) FI_TEST_ARG (thread_p, FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT, &header_vpid, 0);
 	    }
+#endif
 	}
       else
 	{
