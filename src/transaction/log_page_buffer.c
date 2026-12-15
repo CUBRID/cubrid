@@ -372,7 +372,6 @@ static LOG_TDES *logpb_note_commit_batch_wait (THREAD_ENTRY * thread_p, const LO
 static void logpb_start_append (THREAD_ENTRY * thread_p, LOG_RECORD_HEADER * header);
 static void logpb_end_append (THREAD_ENTRY * thread_p, LOG_RECORD_HEADER * header);
 static void logpb_append_data (THREAD_ENTRY * thread_p, int length, const char *data);
-static void logpb_append_crumbs (THREAD_ENTRY * thread_p, int num_crumbs, const LOG_CRUMB * crumbs);
 static void logpb_next_append_page (THREAD_ENTRY * thread_p, LOG_SETDIRTY current_setdirty);
 static LOG_PRIOR_NODE *prior_lsa_remove_prior_list (THREAD_ENTRY * thread_p);
 static int logpb_append_prior_lsa_list (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * list);
@@ -4507,90 +4506,6 @@ logpb_append_data (THREAD_ENTRY * thread_p, int length, const char *data)
     {
       memcpy (ptr, data, length);
       log_Pb.append_lsa.offset += length;
-    }
-
-  /*
-   * Align the data for future appends.
-   * Indicate that modifications were done
-   */
-  LOG_APPEND_ALIGN (thread_p, LOG_SET_DIRTY);
-}
-
-/*
- * logpb_append_crumbs - Append crumbs of data
- *
- * return: nothing
- *
- *   num_crumbs(in): Number of crumbs
- *   crumbs(in): The crumbs (length + data)
- *
- * NOTE: Append crumbs of data by gluing them. After this the log manager will lose track of what was glued.
- */
-static void
-logpb_append_crumbs (THREAD_ENTRY * thread_p, int num_crumbs, const LOG_CRUMB * crumbs)
-{
-  const char *data;		/* Data to copy */
-  char *ptr;			/* Pointer for copy data into log append buffer */
-  char *last_ptr;		/* Pointer to last portion available to copy into log append buffer */
-  int copy_length;		/* Amount of contiguos data that can be copied */
-  int length;
-  int i;
-
-  assert (LOG_CS_OWN_WRITE_MODE (thread_p));
-
-  if (num_crumbs == 0)
-    {
-      return;
-    }
-
-  /*
-   * Align if needed,
-   * don't set it dirty since this function has not updated
-   */
-  LOG_APPEND_ALIGN (thread_p, LOG_DONT_SET_DIRTY);
-
-  ptr = LOGPB_APPEND_PTR ();
-  last_ptr = LOG_LAST_APPEND_PTR ();
-
-  for (i = 0; i < num_crumbs; i++)
-    {
-      length = crumbs[i].length;
-      data = (char *) crumbs[i].data;
-
-      /* Does data fit completely in current page ? */
-      if ((ptr + length) >= last_ptr)
-	while (length > 0)
-	  {
-	    if (ptr >= last_ptr)
-	      {
-		/*
-		 * Get next page and set the current one dirty
-		 */
-		logpb_next_append_page (thread_p, LOG_SET_DIRTY);
-		ptr = LOGPB_APPEND_PTR ();
-		last_ptr = LOG_LAST_APPEND_PTR ();
-	      }
-	    /* Find the amount of contiguous data that can be copied */
-	    if ((ptr + length) >= last_ptr)
-	      {
-		copy_length = CAST_BUFLEN (last_ptr - ptr);
-	      }
-	    else
-	      {
-		copy_length = length;
-	      }
-	    memcpy (ptr, data, copy_length);
-	    ptr += copy_length;
-	    data += copy_length;
-	    length -= copy_length;
-	    log_Pb.append_lsa.offset += copy_length;
-	  }
-      else
-	{
-	  memcpy (ptr, data, length);
-	  ptr += length;
-	  log_Pb.append_lsa.offset += length;
-	}
     }
 
   /*

@@ -75,7 +75,6 @@ static FILE *trace_event_file_open (const char *path, char log_type);
 static FILE *trace_event_file_backup (FILE * fp, const char *path);
 static FILE *trace_event_log_start (THREAD_ENTRY * thread_p, const char *log_name, const char log_type);
 static void trace_event_log_print_client_info (int tran_index, int indent, FILE * log_fp);
-static void trace_event_print_client_ids_info (CLIENTIDS * client_info, int indent);
 static void trace_event_log_bind_values (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index, int bind_index);
 
 /*

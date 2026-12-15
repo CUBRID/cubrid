@@ -427,7 +427,6 @@ static void tzc_free_raw_data (TZ_RAW_DATA * tzd_raw);
 static int tzc_check_links_raw_data (TZ_RAW_DATA * tzd_raw);
 static void tzc_sort_raw_data (TZ_RAW_DATA * tzd_raw);
 static void tzc_index_raw_data (TZ_RAW_DATA * tzd_raw);
-static int tzc_index_raw_data_w_static (TZ_RAW_DATA * tzd_raw, const TZ_GEN_TYPE mode);
 static int tzc_index_raw_subdata (TZ_RAW_DATA * tzd_raw, const TZ_GEN_TYPE mode);
 static int compare_ints (const void *a, const void *b);
 
@@ -2606,77 +2605,6 @@ tzc_index_raw_data (TZ_RAW_DATA * tzd_raw)
       tzd_raw->zones[i].id = i;
       tzd_raw->zones[i].clone_of_id = -1;
     }
-}
-
-/*
- * tzc_index_raw_data_w_static - index the information identified as being
- *		      higher in the hierarchy of the raw timezone data with
- *		      respect to the hardcoded ID arrays from timezone_list.c
- * Returns: 0 (NO_ERROR) if success, error code if something goes wrong
- * tzd_raw(in/out): raw time zone data to process
- * mode(in): control flag (type of activity to perform)
- *
- * NOTE: call this after tz_index_raw_data (which sorts the important data)
- */
-static int
-tzc_index_raw_data_w_static (TZ_RAW_DATA * tzd_raw, const TZ_GEN_TYPE mode)
-{
-  int i, cur_id;
-  int err_status = NO_ERROR;
-
-  /* set all IDs to -1, and is_used to FALSE (where needed) */
-  for (i = 0; i < tzd_raw->country_count; i++)
-    {
-      tzd_raw->countries[i].id = -1;
-      tzd_raw->countries[i].is_used = false;	/* explicitly initialize all */
-    }
-  for (i = 0; i < tzd_raw->zone_count; i++)
-    {
-      tzd_raw->zones[i].id = -1;
-      tzd_raw->zones[i].clone_of_id = -1;
-    }
-  for (i = 0; i < tzd_raw->ruleset_count; i++)
-    {
-      tzd_raw->ds_rulesets[i].is_used = false;	/* explicitly initialize all */
-    }
-
-  /* implementation */
-  /* compute country IDs */
-  cur_id = -1;
-  for (i = 0; i < tzd_raw->country_count; i++)
-    {
-      if (cur_id < tzd_raw->countries[i].id)
-	{
-	  cur_id = tzd_raw->countries[i].id;
-	}
-    }
-  for (i = 0; i < tzd_raw->country_count; i++)
-    {
-      if (tzd_raw->countries[i].id == -1)
-	{
-	  tzd_raw->countries[i].id = ++cur_id;
-	}
-    }
-
-  /* compute timezone IDs, with respect to the existing tz ID list */
-  cur_id = -1;
-  for (i = 0; i < tzd_raw->zone_count; i++)
-    {
-      if (cur_id < tzd_raw->zones[i].id)
-	{
-	  cur_id = tzd_raw->zones[i].id;
-	}
-    }
-  /* leave IDs to -1 for zones not found in the predefined TIMEZONES array */
-  for (i = 0; i < tzd_raw->zone_count; i++)
-    {
-      if (tzd_raw->zones[i].id == -1)
-	{
-	  tzd_raw->zones[i].id = ++cur_id;
-	}
-    }
-
-  return err_status;
 }
 
 /*

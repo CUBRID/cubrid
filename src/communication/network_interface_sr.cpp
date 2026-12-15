@@ -130,8 +130,6 @@ unsigned int db_on_server = 1;
 
 STATIC_INLINE TRAN_STATE stran_server_commit_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool retain_lock,
     bool *should_conn_reset) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE TRAN_STATE stran_server_abort_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool retain_lock,
-    bool *should_conn_reset) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void stran_server_auto_commit_or_abort (THREAD_ENTRY *thread_p, unsigned int rid,
     QUERY_ID *p_end_queries, int n_query_ids, bool need_abort,
     bool has_updated, bool *end_query_allowed,
@@ -146,13 +144,10 @@ static int server_capabilities (void);
 static int check_client_capabilities (THREAD_ENTRY *thread_p, int client_cap, int rel_compare,
 				      REL_COMPATIBILITY *compatibility, const char *client_host);
 static void sbtree_find_unique_internal (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen);
-static int er_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time,
-			      UINT64 *diff_stats, char *queryinfo_string);
 static int trace_log_slow_query (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats,
 				 char *queryinfo_string, int trace_level);
 static void event_log_many_ioreads (THREAD_ENTRY *thread_p, EXECUTION_INFO *info, int time, UINT64 *diff_stats);
 static void event_log_extend_pages (THREAD_ENTRY *thread_p, EXECUTION_INFO *info);
-static void set_tdes_query_exec_info (int tran_index, char *sql_user_text);
 static bool net_check_request_remaining (const char *request, int reqlen, const char *ptr, INT64 size);
 static bool net_check_request_count (const char *request, int reqlen, const char *ptr, int count, int max_count,
 				     int min_item_size, int item_align);
