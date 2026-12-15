@@ -319,6 +319,8 @@ static UINT64 lang_mht2str_binary (const LANG_COLLATION * lang_coll, const unsig
 static void lang_init_coll_en_ci (LANG_COLLATION * lang_coll);
 static void lang_init_coll_en_cs (LANG_COLLATION * lang_coll);
 static void lang_init_coll_Utf8_tr_cs (LANG_COLLATION * lang_coll);
+static int lang_tail_weight_ko (const unsigned char *str, const unsigned char *str_end, int trail,
+				const unsigned int *weight);
 static int lang_fastcmp_ko (const LANG_COLLATION * lang_coll, const unsigned char *string1, int size1,
 			    const unsigned char *string2, int size2, bool ignore_trailing_space);
 static int lang_strmatch_ko (const LANG_COLLATION * lang_coll, bool is_match, const unsigned char *str1, int size1,
@@ -5332,7 +5334,10 @@ lang_split_key_euckr (const LANG_COLLATION * lang_coll, const bool is_desc, cons
 		      bool ignore_trailing_space)
 {
   const unsigned char *str1_next, *str2_next;
+  const unsigned char *str1_char, *str2_char;
   int key_size, char1_size, char2_size;
+  int str1_trail = 0, str2_trail = 0;	/* the current characters' trail bytes not read yet */
+  unsigned char w1, w2;
   const unsigned char *str1_end, *str2_end;
   const unsigned char *str1_begin, *str2_begin;
   const unsigned int *weight = (ignore_trailing_space) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
@@ -5344,31 +5349,53 @@ lang_split_key_euckr (const LANG_COLLATION * lang_coll, const bool is_desc, cons
   str2_end = str2 + size2;
   str1_begin = str1;
   str2_begin = str2;
+  str1_char = str1;
+  str2_char = str2;
 
-  for (; str1 < str1_end && str2 < str2_end;)
+  /* the common part is found by the weights of lang_fastcmp_ko (): an ASCII space, an EUC space and a NUL all weigh
+   * zero there, and the order of two keys that differ in such characters is decided further on.  Stopping at the first
+   * different character gave a prefix that sorts below the lower key (CBRD-28924).  Equal weights keep both strings in
+   * the same state, so they reach a character's start together. */
+  while (str1 < str1_end && str2 < str2_end)
     {
-      str1_next = intl_nextchar_euc (str1, &char1_size);
-      str2_next = intl_nextchar_euc (str2, &char2_size);
-
-      if (char1_size != char2_size || memcmp (str1, str2, char1_size) != 0)
+      if (str1_trail == 0)
 	{
-	  break;
+	  str1_char = str1;
+	}
+      if (str2_trail == 0)
+	{
+	  str2_char = str2;
 	}
 
-      str1 = str1_next;
-      str2 = str2_next;
+      w1 = lang_next_byte_weight_ko (&str1, str1_end, &str1_trail);
+      w2 = lang_next_byte_weight_ko (&str2, str2_end, &str2_trail);
+
+      if (w1 != w2)
+	{
+	  assert ((!is_desc && w1 < w2) || (is_desc && w1 > w2));
+
+	  /* back to the start of the character that differs, as the prefix below is made of whole characters */
+	  str1 = str1_char;
+	  str2 = str2_char;
+	  break;
+	}
     }
 
   if (!is_desc)
     {				/* normal index */
       *key = (unsigned char *) str2_begin;
 
-      /* common part plus a character with non-zero weight */
+      /* common part plus a character with non-zero weight; a character weighs as lang_tail_weight_ko () weighs it,
+       * since it counts only where str1 has ended: a NUL weighs zero, a space as the collation weighs it */
       while (str2 < str2_end)
 	{
 	  bool is_zero_weight = false;
 	  str2_next = intl_nextchar_euc (str2, &char2_size);
-	  if (*str2 == ASCII_SPACE || *str2 == 0 || (*str2 == EUC_SPACE && char2_size == 2 && *(str2 + 1) == EUC_SPACE))
+	  if (*str2 == 0)
+	    {
+	      is_zero_weight = true;
+	    }
+	  else if (*str2 == ASCII_SPACE || (*str2 == EUC_SPACE && char2_size == 2 && *(str2 + 1) == EUC_SPACE))
 	    {
 	      is_zero_weight = (weight[SPACE] == 0);
 	    }
@@ -5386,12 +5413,16 @@ lang_split_key_euckr (const LANG_COLLATION * lang_coll, const bool is_desc, cons
     {				/* reverse index */
       assert (is_desc);
 
-      /* common part plus a character with non-zero weight from str1 */
+      /* common part plus a character with non-zero weight from str1, weighed as in the normal index */
       while (str1 < str1_end)
 	{
 	  bool is_zero_weight = false;
 	  str1_next = intl_nextchar_euc (str1, &char1_size);
-	  if (*str1 == ASCII_SPACE || *str1 == 0 || (*str1 == EUC_SPACE && char1_size == 2 && *(str1 + 1) == EUC_SPACE))
+	  if (*str1 == 0)
+	    {
+	      is_zero_weight = true;
+	    }
+	  else if (*str1 == ASCII_SPACE || (*str1 == EUC_SPACE && char1_size == 2 && *(str1 + 1) == EUC_SPACE))
 	    {
 	      is_zero_weight = (weight[SPACE] == 0);
 	    }
@@ -5402,7 +5433,9 @@ lang_split_key_euckr (const LANG_COLLATION * lang_coll, const bool is_desc, cons
 	    }
 	}
 
-      if (str1 >= str1_end)
+      /* the prefix of str1 has to sort below str1: when the rest of str1 weighs zero (a trailing NUL), the prefix
+       * compares equal to str1 (CBRD-28924) */
+      if (str1 >= str1_end || lang_tail_weight_ko (str1, str1_end, 0, weight) == 0)
 	{
 	  /* str1 exhaused or at last char, we use str2 as key */
 	  *key = (unsigned char *) str2_begin;
