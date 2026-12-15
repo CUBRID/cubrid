@@ -356,7 +356,9 @@ static int get_num_monitor_items (MONITOR_TYPE mnt_type, T_SHM_PROXY * shm_proxy
 static const char *get_access_mode_string (T_ACCESS_MODE_VALUE mode, int replica_only_flag);
 static const char *get_sql_log_mode_string (T_SQL_LOG_MODE_VALUE mode);
 static const char *get_status_string (T_APPL_SERVER_INFO * as_info_p, char appl_server);
+#if defined (GET_PSINFO) || defined (WINDOWS)
 static void get_cpu_usage_string (char *buf_p, float usage);
+#endif
 
 
 static void move (int x, int y);
@@ -3250,6 +3252,7 @@ get_status_string (T_APPL_SERVER_INFO * as_info_p, char appl_server)
   return NULL;
 }
 
+#if defined (GET_PSINFO) || defined (WINDOWS)
 static void
 get_cpu_usage_string (char *buf_p, float usage)
 {
@@ -3264,3 +3267,4 @@ get_cpu_usage_string (char *buf_p, float usage)
       sprintf (buf_p, " - ");
     }
 }
+#endif

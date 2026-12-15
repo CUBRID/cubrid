@@ -402,40 +402,6 @@ make_valid_page_size (int *v)
     }
 }
 
-static int
-execute_query (const char *str)
-{
-  DB_SESSION *session = NULL;
-  STATEMENT_ID stmt_id;
-  int error = NO_ERROR;
-
-  session = db_open_buffer (str);
-  if (session == NULL)
-    {
-      assert (er_errid () != NO_ERROR);
-      error = er_errid ();
-      goto exit;
-    }
-
-  stmt_id = db_compile_statement (session);
-  if (stmt_id < 0)
-    {
-      assert (er_errid () != NO_ERROR);
-      error = er_errid ();
-      goto exit;
-    }
-
-  error = db_execute_statement_local (session, stmt_id, NULL);
-
-exit:
-  if (session != NULL)
-    {
-      db_close_session (session);
-    }
-
-  return error;
-}
-
 /*
  * createdb() - createdb main routine
  *   return: EXIT_SUCCESS/EXIT_FAILURE
