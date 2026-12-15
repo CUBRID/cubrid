@@ -401,9 +401,10 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 	      bt_statsp->pkeys = (INT64 *) malloc (bt_statsp->pkeys_size * sizeof (INT64));
 	      if (bt_statsp->pkeys == NULL)
 		{
-		  bt_statsp->pkeys_size = 0;
+		  /* report the size asked for, before it is reset */
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 			  bt_statsp->pkeys_size * sizeof (INT64));
+		  bt_statsp->pkeys_size = 0;
 		  goto error;
 		}
 
