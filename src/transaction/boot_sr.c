@@ -1484,8 +1484,8 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
       er_log_debug (ARG_FILE_LINE,
 		    "xboot_initialize_server: ** SYSTEM COMPILATION ERROR **"
 		    " Length (i.e., %d) of ROOTCLASS_NAME(i.e, %s) is bigger than"
-		    " length (i.e., %d) of bo_Dbparm->rootclass_name field", strlen (ROOTCLASS_NAME) + 1,
-		    ROOTCLASS_NAME, DB_SIZEOF (boot_Db_parm->rootclass_name));
+		    " length (i.e., %d) of bo_Dbparm->rootclass_name field", (int) strlen (ROOTCLASS_NAME) + 1,
+		    ROOTCLASS_NAME, (int) DB_SIZEOF (boot_Db_parm->rootclass_name));
       /* Destroy everything */
       goto exit_on_error;
     }
