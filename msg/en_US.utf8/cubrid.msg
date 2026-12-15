@@ -1546,7 +1546,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
 1417 Unused error code.
 1418 The transaction was rolled back instead of committed, because a statement of it failed with error %1$d after its changes had been made, and they could not be undone.
-1419 Unused error code.
+1419 %1$s
 
 1420 The login method cannot be called through a broker.
 
