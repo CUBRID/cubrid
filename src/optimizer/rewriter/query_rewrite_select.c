@@ -1678,6 +1678,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   int const_order_count, order_move_count;
   bool need_merge_check;
   bool keep_one_order;
+  bool having_groupby_num;
   bool is_const_col;
   bool with_rollup;
 
@@ -1691,9 +1692,17 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   const_order_count = order_move_count = 0;
   need_merge_check = false;
 
-  /* rows numbered after DISTINCT can be moved to neither inst_num () nor groupby_num () */
+  /* rows numbered after DISTINCT can be moved to neither inst_num () nor groupby_num (), and rows numbered after a
+   * HAVING with groupby_num () cannot be moved to groupby_num (): both bounds would read one counter */
   keep_one_order = false;
-  if (node->info.query.all_distinct == PT_DISTINCT && node->info.query.order_by != NULL)
+  having_groupby_num = false;
+  if (node->info.query.order_by != NULL && node->info.query.all_distinct != PT_DISTINCT
+      && node->info.query.q.select.group_by != NULL)
+    {
+      (void) parser_walk_tree (parser, node->info.query.q.select.having, pt_check_groupbynum_pre, NULL,
+			       pt_check_groupbynum_post, &having_groupby_num);
+    }
+  if (node->info.query.order_by != NULL && (node->info.query.all_distinct == PT_DISTINCT || having_groupby_num))
     {
       keep_one_order = node->info.query.orderby_for != NULL;
       if (!keep_one_order)
