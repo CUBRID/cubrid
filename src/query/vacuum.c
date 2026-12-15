@@ -9451,17 +9451,18 @@ static_assert (VACUUM_NULL_LOG_BLOCKID == vacuum_retry_schedule::NULL_BLOCKID, "
   "Processing log block %lld is interrupted (interrupted runs in a row: %d). It runs again in %lld ms at the " \
   "earliest, and the log from page %lld is kept until the block is vacuumed.%s"
 
-// Logs the first interrupted run of a block and each run after which its wait grows, which for a failure that lasts
-// are about ten lines in all instead of one a second.
+// Logs at the error level the first interrupted run of a block, each run after which its wait grows, and then about
+// one run an hour (vacuum_retry_schedule::interruption::log_as_error): for a failure that lasts, ten lines in about the
+// first 9 minutes and then one an hour, instead of one a second.
 static void
 vacuum_retry_note_interrupted (vacuum_retry_schedule *retries, VACUUM_LOG_BLOCKID blockid)
 {
   const vacuum_retry_schedule::interruption run = retries->on_interrupted (blockid,
                                                                            vacuum_retry_schedule::clock::now ());
   const char *later_runs = run.wait == vacuum_retry_schedule::MAX_WAIT
-                           ? " Later interrupted runs of the block are logged only for vacuum jobs." : "";
+                           ? " Later interrupted runs of the block are logged again about once an hour." : "";
 
-  if (run.wait_grew)
+  if (run.log_as_error)
     {
       vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_JOBS, VACUUM_RETRY_INTERRUPTED_MSG,
                            (long long int) blockid, run.runs, (long long int) run.wait.count (),

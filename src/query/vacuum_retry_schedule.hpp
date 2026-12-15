@@ -45,7 +45,12 @@ class vacuum_retry_schedule
 
     static constexpr blockid_type NULL_BLOCKID = -1;	/* VACUUM_NULL_LOG_BLOCKID */
     static constexpr std::chrono::milliseconds FIRST_WAIT { 1000 };
+    /* A shorter cap would rerun a block whose cause has not cleared more often, and each run processes the block again
+     * and repeats any real latch wait. After the cause clears, the cap delays the block's completion (and the removal
+     * of its log) by at most 5 minutes more; the outcome is the same, because the block stays in vacuum data. */
     static constexpr std::chrono::milliseconds MAX_WAIT { 300 * 1000 };
+    /* A block that keeps failing at MAX_WAIT asks for an error line again on every 12th run, about once an hour. */
+    static constexpr int RUNS_AT_MAX_WAIT_PER_ERROR_LINE = 12;
 
     /* What on_interrupted decided for the run that ended. */
     struct interruption
@@ -53,6 +58,9 @@ class vacuum_retry_schedule
       int runs;				/* interrupted runs of the block in a row, this one included */
       std::chrono::milliseconds wait;	/* before the next run may start */
       bool wait_grew;			/* the first interrupted run, or wait is longer than after the previous run */
+      /* Log the run at the error level: when the wait grew, and at MAX_WAIT on the first run whose wait reached it and
+       * every RUNS_AT_MAX_WAIT_PER_ERROR_LINE-th run after it (runs 10, 22, 34, ... of a failure that lasts). */
+      bool log_as_error;
     };
 
     /* A run of blockid ended before the block was vacuumed. */
@@ -75,7 +83,14 @@ class vacuum_retry_schedule
 	  state.wait = state.runs == 1 ? FIRST_WAIT : std::min (previous_wait * 2, MAX_WAIT);
 	  state.next_run = now + state.wait;
 	  state.running = false;
-	  return { state.runs, state.wait, state.wait != previous_wait };
+	  const bool wait_grew = state.wait != previous_wait;
+	  bool error_line_due = false;
+	  if (state.wait == MAX_WAIT)
+	    {
+	      error_line_due = state.runs_at_max_wait % RUNS_AT_MAX_WAIT_PER_ERROR_LINE == 0;
+	      state.runs_at_max_wait++;
+	    }
+	  return { state.runs, state.wait, wait_grew, wait_grew || error_line_due };
 	}
       catch (const std::bad_alloc &)
 	{
@@ -86,7 +101,7 @@ class vacuum_retry_schedule
 	      m_untracked_blockid = blockid;
 	      m_untracked_next_run = now + FIRST_WAIT;
 	    }
-	  return { 1, FIRST_WAIT, true };
+	  return { 1, FIRST_WAIT, true, true };
 	}
     }
 
@@ -172,6 +187,7 @@ class vacuum_retry_schedule
     {
       int runs = 0;
       std::chrono::milliseconds wait { 0 };
+      int runs_at_max_wait = 0;		/* interrupted runs in a row whose wait was MAX_WAIT */
       clock::time_point next_run {};
       bool running = false;
     };

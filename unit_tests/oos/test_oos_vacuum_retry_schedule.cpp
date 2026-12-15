@@ -121,6 +121,24 @@ namespace
     tried = allocations - before;
     return run;
   }
+
+  /* The runs, counted from 1, of a failure that lasts runs times that ask for an error line. */
+  std::vector<int>
+  runs_logged_as_error (schedule &retries, schedule::blockid_type blockid, int runs, schedule::clock::time_point &now)
+  {
+    std::vector<int> logged;
+    for (int i = 0; i < runs; i++)
+      {
+	retries.on_started (blockid);
+	const schedule::interruption run = retries.on_interrupted (blockid, now);
+	if (run.log_as_error)
+	  {
+	    logged.push_back (run.runs);
+	  }
+	now += run.wait;
+      }
+    return logged;
+  }
 }
 
 /* T1: the wait doubles from 1 second after each interrupted run in a row and stops growing at 5 minutes. */
@@ -212,8 +230,7 @@ TEST (OosVacuumRetrySchedule, EachBlockHasItsOwnWait)
   EXPECT_EQ (retries.first_due (now + seconds (128)), BLOCK) << "the earliest due block comes first";
 }
 
-/* T3: the master logs an interrupted run at the error level only when the wait grows: ten lines for a failure that
- * lasts, and none after the wait reached 5 minutes. */
+/* T3: the wait grows on the first ten runs of a failure that lasts, and never after it reached 5 minutes. */
 TEST (OosVacuumRetrySchedule, WaitGrowsTenTimes)
 {
   schedule retries;
@@ -229,6 +246,32 @@ TEST (OosVacuumRetrySchedule, WaitGrowsTenTimes)
       now += run.wait;
     }
   EXPECT_EQ (grew, 10);
+}
+
+/* T3: an interrupted run asks for an error line when its wait grows (runs 1 to 10), and then on every 12th run at
+ * 5 minutes counted from run 10, the first at 5 minutes: runs 22, 34, ..., about one line an hour. */
+TEST (OosVacuumRetrySchedule, ErrorLineAgainOnEveryTwelfthRunAtFiveMinutes)
+{
+  schedule retries;
+  schedule::clock::time_point now {};
+  const std::vector<int> logged = runs_logged_as_error (retries, BLOCK, 46, now);
+  const std::vector<int> expected = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 22, 34, 46 };
+  EXPECT_EQ (logged, expected);
+  EXPECT_EQ (schedule::MAX_WAIT * schedule::RUNS_AT_MAX_WAIT_PER_ERROR_LINE, std::chrono::hours (1));
+}
+
+/* A vacuumed block starts over: its next failure is logged on runs 1 to 10 and 22 again. */
+TEST (OosVacuumRetrySchedule, VacuumedBlockStartsOverItsErrorLines)
+{
+  schedule retries;
+  schedule::clock::time_point now {};
+  (void) runs_logged_as_error (retries, BLOCK, 30, now);
+  retries.on_started (BLOCK);
+  EXPECT_EQ (retries.on_vacuumed (BLOCK), 30);
+
+  const std::vector<int> logged = runs_logged_as_error (retries, BLOCK, 23, now);
+  const std::vector<int> expected = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 22 };
+  EXPECT_EQ (logged, expected);
 }
 
 /* Blocks that vacuum data no longer holds are forgotten, so the master never goes back to them. */
@@ -281,6 +324,7 @@ TEST (OosVacuumRetrySchedule, BlockWithoutMemoryForItsStateRunsAgainAfterOneSeco
   EXPECT_EQ (run.runs, 1);
   EXPECT_EQ (run.wait, seconds (1));
   EXPECT_TRUE (run.wait_grew);
+  EXPECT_TRUE (run.log_as_error);
   retries.on_started (BLOCK);
   run = interrupted_without_memory (retries, BLOCK, now, tried);
   EXPECT_EQ (run.wait, seconds (1));
