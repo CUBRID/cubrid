@@ -11006,6 +11006,12 @@ es_posix_read_file (const char *path, void *buf, size_t count, off_t offset)
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
+  if (count == 0)
+    {
+      /* the reply would carry no data packet and the server refuses it; nothing to read */
+      return 0;
+    }
+
   request_size = DB_ALIGN (length_const_string (path, &strlen), MAX_ALIGNMENT) + OR_INT64_SIZE + OR_INT64_SIZE;
   request = (char *) malloc (request_size);
   if (request == NULL)
