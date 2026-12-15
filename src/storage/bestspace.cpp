@@ -1440,6 +1440,8 @@ namespace cubstorage
     , m_num_pages (num_pages)
     , m_recs_num (recs_num)
     , m_recs_sumlen (recs_sumlen)
+    , m_written_recs_num (recs_num)
+    , m_written_recs_sumlen (recs_sumlen)
   {
     assert (shard_count > 0);
     assert (map != nullptr);
@@ -1832,6 +1834,30 @@ namespace cubstorage
       {
 	m_shards[i].get_estimates (num_pages, recs_num, recs_sumlen);
       }
+  }
+
+  bool
+  bestspace::get_unwritten_estimates (std::uint64_t &recs_num, std::uint64_t &recs_sumlen)
+  {
+    int num_pages;
+
+    get_estimates (num_pages, recs_num, recs_sumlen);
+    return recs_num != m_written_recs_num.load () || recs_sumlen != m_written_recs_sumlen.load ();
+  }
+
+  void
+  bestspace::set_written_estimates (std::uint64_t recs_num, std::uint64_t recs_sumlen)
+  {
+    m_written_recs_num.store (recs_num);
+    m_written_recs_sumlen.store (recs_sumlen);
+  }
+
+  void
+  bestspace::forget_written_estimates ()
+  {
+    // no estimates are both of these
+    m_written_recs_num.store (std::numeric_limits<std::uint64_t>::max ());
+    m_written_recs_sumlen.store (std::numeric_limits<std::uint64_t>::max ());
   }
 
   void
