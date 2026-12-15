@@ -841,6 +841,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <node> execute_stmt
 %type <node> opt_using
 %type <node> execute_using_list;
+%type <c2> execute_using_queue
 %type <node> opt_priority
 %type <node> opt_if_trigger_condition
 %type <node> event_spec
@@ -961,6 +962,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <node> partition_def_list
 %type <node> partition_def
 %type <node> signed_literal_list
+%type <c2> signed_literal_queue
 %type <node> insert_name_clause
 %type <node> replace_name_clause
 %type <node> insert_name_clause_header
@@ -13686,9 +13688,11 @@ opt_from_clause
 			      (node->info.query.q.select.using_index ?
 			       parser_make_link (node->info.query.q.select.using_index, $9) : $9);
 
-                            /* Only allow PT_INCR/PT_DECR in a SELECT list when parser_select_level == 1.
-                             * WITH INCREMENT FOR/DECREMENT FOR skips this syntax check.
-                             * pt_fold_const_expr rechecks and a semantic error occurs if usage is invalid. */
+			    if ($10 != NULL && parser_select_level != 1)
+			      {
+				PT_ERRORf (this_parser, $10, "%s can be used at top select statement only.",
+					   ($10->info.expr.op == PT_DECR) ? "WITH DECREMENT FOR" : "WITH INCREMENT FOR");
+			      }
 			    node->info.query.q.select.with_increment = $10;
 			    node->info.query.id = (UINTPTR) node;
 
@@ -14770,7 +14774,7 @@ opt_orderby_clause
 			PT_NODE *stmt = parser_top_orderby_node ();
 			bool found_star;
 			int index_of_col;
-			char *n_str, *c_str;
+			char *n_str, *n_expr_str, *c_str;
 			bool is_col, is_alias;
 			unsigned int save_custom;
 
@@ -14867,13 +14871,17 @@ opt_orderby_clause
 					    continue;
 					  }
 
+					/* names keep their brackets here so that a quote in a name is not taken for a literal */
+					n_expr_str = parser_print_tree (this_parser, n);
+					if (n_expr_str == NULL)
+					  {
+					    continue;
+					  }
+
 					for (col = list, index_of_col = 1; col;
 					     col = col->next, index_of_col++)
 					  {
-					    save_custom = this_parser->custom_print;
-					    this_parser->custom_print |= PT_SUPPRESS_QUOTES;
 					    c_str = parser_print_tree (this_parser, col);
-					    this_parser->custom_print = save_custom;
 					    if (c_str == NULL)
 					      {
 					        continue;
@@ -14882,7 +14890,7 @@ opt_orderby_clause
 					    if ((col->alias_print
 						 && intl_identifier_casecmp (n_str, col->alias_print) == 0
 						 && (is_alias = true))
-						|| (intl_identifier_casecmp (n_str, c_str) == 0
+						|| (pt_str_compare_print (n_expr_str, c_str) == 0
 						    && (is_col = true)))
 					      {
 						if (found_star)
@@ -22334,38 +22342,76 @@ opt_all
 	;
 
 execute_using_list
-	: execute_using_list ',' session_variable_expression
+	: execute_using_queue
 		{{
-			$$ = parser_make_link ($1, $3);
-			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+			$$ = CONTAINER_AT_0 ($1);
 		}}
-	| execute_using_list ',' signed_literal_
+	;
+
+/* the head and the tail of the list, as expression_queue keeps them: parser_make_link () walked the list to its
+ * tail for every value, N^2 / 2 nodes for the thousands of values of an EXECUTE ... USING (CBRD-28751) */
+execute_using_queue
+	: execute_using_queue ',' session_variable_expression
 		{{
-			$$ = parser_make_link ($1, $3);
-			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+			container_2 new_q;
+
+			CONTAINER_AT_1 ($1)->next = $3;
+			SET_CONTAINER_2 (new_q, CONTAINER_AT_0 ($1), $3);
+			$$ = new_q;
+			PARSER_SAVE_ERR_CONTEXT (CONTAINER_AT_0 ($1), @$.buffer_pos)
+		}}
+	| execute_using_queue ',' signed_literal_
+		{{
+			container_2 new_q;
+
+			CONTAINER_AT_1 ($1)->next = $3;
+			SET_CONTAINER_2 (new_q, CONTAINER_AT_0 ($1), $3);
+			$$ = new_q;
+			PARSER_SAVE_ERR_CONTEXT (CONTAINER_AT_0 ($1), @$.buffer_pos)
 		}}
 	| session_variable_expression
 		{{
-			$$ = $1;
-			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+			container_2 new_q;
+
+			SET_CONTAINER_2 (new_q, $1, $1);
+			$$ = new_q;
+			PARSER_SAVE_ERR_CONTEXT ($1, @$.buffer_pos)
 		}}
 	| signed_literal_
 		{{
-			$$ = $1;
-			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+			container_2 new_q;
+
+			SET_CONTAINER_2 (new_q, $1, $1);
+			$$ = new_q;
+			PARSER_SAVE_ERR_CONTEXT ($1, @$.buffer_pos)
 		}}
 	;
 
 signed_literal_list
-	: signed_literal_list ',' signed_literal_
+	: signed_literal_queue
 		{{
-			$$ = parser_make_link ($1, $3);
-			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+			$$ = CONTAINER_AT_0 ($1);
+		}}
+	;
+
+/* as execute_using_queue: the values of a LIST partition */
+signed_literal_queue
+	: signed_literal_queue ',' signed_literal_
+		{{
+			container_2 new_q;
+
+			CONTAINER_AT_1 ($1)->next = $3;
+			SET_CONTAINER_2 (new_q, CONTAINER_AT_0 ($1), $3);
+			$$ = new_q;
+			PARSER_SAVE_ERR_CONTEXT (CONTAINER_AT_0 ($1), @$.buffer_pos)
 		}}
 	| signed_literal_
 		{{
-			$$ = $1;
-			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+			container_2 new_q;
+
+			SET_CONTAINER_2 (new_q, $1, $1);
+			$$ = new_q;
+			PARSER_SAVE_ERR_CONTEXT ($1, @$.buffer_pos)
 		}}
 	;
 

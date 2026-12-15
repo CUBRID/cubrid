@@ -38,6 +38,7 @@
 #include "xasl.h"
 #include "xasl_predicate.hpp"
 #include "xasl_unpack_info.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -990,6 +991,9 @@ pruningset_to_spec_list (PRUNING_CONTEXT * pinfo, const PRUNING_BITSET * pruned)
       spec[i].page_list_keep.partsect_ftab = NULL;
       spec[i].page_list_keep.npages = 0;
       spec[i].page_list_keep.nsects = 0;
+      /* scan_heap_scan_set_page_list () copies the build even when the partition has no bitmap (an empty partition) */
+      spec[i].page_list_keep_snapshot = 0;
+      spec[i].page_list_keep_npages = 0;
       spec[i].pos = pos;
       spec[i].row_pruned = false;
       spec[i].btid_int_cached = false;
@@ -1368,7 +1372,7 @@ partition_prune_hash (PRUNING_CONTEXT * pinfo, const DB_VALUE * val_p, const PRU
 	  break;
 	}
 
-      idx = mht_get_hash_number (hash_size, key);
+      idx = mht_valhash (key, hash_size);
 
       /* Start from 1 because we're using position 0 for the master class */
       pruningset_add (pruned, idx);
@@ -1421,7 +1425,7 @@ partition_prune_hash (PRUNING_CONTEXT * pinfo, const DB_VALUE * val_p, const PRU
 		goto cleanup;
 	      }
 
-	    idx = mht_get_hash_number (hash_size, &col);
+	    idx = mht_valhash (&col, hash_size);
 	    pruningset_add (pruned, idx);
 
 	    pr_clear_value (&col);
@@ -2790,9 +2794,16 @@ partition_prune_for_function (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * lef
 		partition_convert_value (term, left->domain, &old_collection_val, &casted_val, &attribute_value);
 	      if (dom_status != DOMAIN_COMPATIBLE)
 		{
-		  (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &old_collection_val, left->domain);
-
-		  pinfo->error_code = ER_FAILED;
+		  if (dom_status == DOMAIN_ERROR)
+		    {
+		      pinfo->error_code = ER_FAILED;
+		    }
+		  else
+		    {
+		      /* the expression has no value for one the attribute's type does not hold (70000 of a SMALLINT):
+		       * the term does not prune */
+		      er_clear ();
+		    }
 		  goto cleanup;
 		}
 	      if (attribute_value == NULL)
@@ -2829,9 +2840,16 @@ partition_prune_for_function (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * lef
 	  dom_status = partition_convert_value (term, left->domain, &val, &casted_val, &attribute_value);
 	  if (dom_status != DOMAIN_COMPATIBLE)
 	    {
-	      (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, &val, left->domain);
-
-	      pinfo->error_code = ER_FAILED;
+	      if (dom_status == DOMAIN_ERROR)
+		{
+		  pinfo->error_code = ER_FAILED;
+		}
+	      else
+		{
+		  /* the expression has no value for one the attribute's type does not hold (70000 of a SMALLINT): the
+		   * term does not prune */
+		  er_clear ();
+		}
 	      goto cleanup;
 	    }
 	  if (attribute_value == NULL)
