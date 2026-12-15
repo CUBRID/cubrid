@@ -9464,6 +9464,63 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 #define PGBUF_READ_AHEAD_TOLD_MAX 64
 
 /*
+ * pgbuf_vpid_in_buffer_nolock () - lock-free check whether a permanent page is currently in the buffer hash table
+ *   return: true when the page is found or the bounded hash walk is cut short; false when not found
+ *   vpid(in): page identifier
+ *
+ * Note: No hash mutex: a chain changed meanwhile may give a wrong answer either way, which costs one synchronous
+ *       read or one needless hint/deferral. BCBs are never freed while the server runs, and the walk is bounded
+ *       because a BCB moved to another chain meanwhile leads the walk there.
+ */
+static inline bool
+pgbuf_vpid_in_buffer_nolock (const VPID * vpid)
+{
+  PGBUF_BUFFER_HASH *hash_anchor = &pgbuf_Pool.buf_hash_table[PGBUF_HASH_VALUE (vpid)];
+  PGBUF_BCB *bufptr;
+  int steps = 0;
+
+  for (bufptr = __atomic_load_n (&hash_anchor->hash_next, __ATOMIC_RELAXED); bufptr != NULL;
+       bufptr = __atomic_load_n (&bufptr->hash_next, __ATOMIC_RELAXED))
+    {
+      if (__atomic_load_n (&bufptr->vpid.pageid, __ATOMIC_RELAXED) == vpid->pageid
+	  && __atomic_load_n (&bufptr->vpid.volid, __ATOMIC_RELAXED) == vpid->volid)
+	{
+	  return true;
+	}
+      if (++steps >= PGBUF_READ_AHEAD_MAX_CHAIN_STEPS)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * pgbuf_has_unbuffered_page () - lock-free check whether any permanent page in vpids is absent from the buffer pool
+ *   return: true on the first permanent page not found in the buffer hash table; false when all are resident
+ *   vpids(in): pages to probe
+ *   count(in): number of pages
+ */
+bool
+pgbuf_has_unbuffered_page (const VPID * vpids, int count)
+{
+  int i;
+
+  for (i = 0; i < count; i++)
+    {
+      if (pgbuf_is_temporary_volume (vpids[i].volid))
+	{
+	  continue;
+	}
+      if (!pgbuf_vpid_in_buffer_nolock (&vpids[i]))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
  * pgbuf_read_ahead () - tell the OS which pages the caller is going to fix soon
  *   return: the pages handed to the OS; 0 when the buffer holds them all
  *   vpids(in): pages of permanent volumes; consecutive pages in ascending order are handed over as one range
@@ -9479,19 +9536,17 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 int
 pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count)
 {
-  PGBUF_BUFFER_HASH *hash_anchor;
-  PGBUF_BCB *bufptr;
+  bool in_buf;
   VPID run_vpid = VPID_INITIALIZER;
   int run_length = 0;
   VPID told[PGBUF_READ_AHEAD_TOLD_MAX];
   int told_count = 0;
   int hinted = 0;
-  int steps;
   int i, k;
 
   for (i = 0; i <= count; i++)
     {
-      bufptr = NULL;
+      in_buf = false;
       if (i < count && !pgbuf_is_temporary_volume (vpids[i].volid))
 	{
 	  /* a page told earlier in this call is not told again and does not end the run: OIDs that alternate between
@@ -9507,29 +9562,12 @@ pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count)
 	    {
 	      continue;
 	    }
-	  /* No hash mutex: a chain changed meanwhile may give a wrong answer either way, which costs one synchronous
-	   * read or one needless hint. BCBs are never freed while the server runs, and the walk is bounded because a
-	   * BCB moved to another chain meanwhile leads the walk there; a walk cut short counts as found. */
-	  hash_anchor = &pgbuf_Pool.buf_hash_table[PGBUF_HASH_VALUE (&vpids[i])];
-	  steps = 0;
-	  for (bufptr = __atomic_load_n (&hash_anchor->hash_next, __ATOMIC_RELAXED); bufptr != NULL;
-	       bufptr = __atomic_load_n (&bufptr->hash_next, __ATOMIC_RELAXED))
-	    {
-	      if (__atomic_load_n (&bufptr->vpid.pageid, __ATOMIC_RELAXED) == vpids[i].pageid
-		  && __atomic_load_n (&bufptr->vpid.volid, __ATOMIC_RELAXED) == vpids[i].volid)
-		{
-		  break;
-		}
-	      if (++steps >= PGBUF_READ_AHEAD_MAX_CHAIN_STEPS)
-		{
-		  break;
-		}
-	    }
-	  if (bufptr == NULL && told_count < PGBUF_READ_AHEAD_TOLD_MAX)
+	  in_buf = pgbuf_vpid_in_buffer_nolock (&vpids[i]);
+	  if (!in_buf && told_count < PGBUF_READ_AHEAD_TOLD_MAX)
 	    {
 	      told[told_count++] = vpids[i];
 	    }
-	  if (bufptr == NULL && run_length > 0 && vpids[i].volid == run_vpid.volid
+	  if (!in_buf && run_length > 0 && vpids[i].volid == run_vpid.volid
 	      && vpids[i].pageid == run_vpid.pageid + run_length)
 	    {
 	      run_length++;
@@ -9544,7 +9582,7 @@ pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count)
 	  hinted += run_length;
 	  run_length = 0;
 	}
-      if (i < count && bufptr == NULL && !pgbuf_is_temporary_volume (vpids[i].volid))
+      if (i < count && !in_buf && !pgbuf_is_temporary_volume (vpids[i].volid))
 	{
 	  run_vpid = vpids[i];
 	  run_length = 1;

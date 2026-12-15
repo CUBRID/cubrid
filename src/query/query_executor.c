@@ -13794,6 +13794,7 @@ struct qexec_nl_batch
   int skip;			/* remaining outer rows of the current pass-through run (refilled while !active) */
   bool active;			/* true once a heap page miss wakes batching, kept until the statement ends */
   bool saw_miss;		/* a heap page miss occurred during the current batch replay */
+  bool defer_ok;		/* inner scan may run on xasl->nl_state with nl_defer_on_miss when the batch is empty */
   int ahead_next;		/* the first OID of the batch whose page was not named to the OS yet; the first row,
 				 * when the inner scan stops at its first match */
   int ahead_distance;		/* OIDs of the last read-ahead window; grows as an index scan's does */
@@ -14079,6 +14080,21 @@ qexec_nl_batch_note_miss (void *arg)
     }
 }
 
+static inline void
+qexec_nl_batch_clear_defer (XASL_NODE * xasl, bool clear_deferred)
+{
+  ACCESS_SPEC_TYPE *spec = (xasl->curr_spec != NULL) ? xasl->curr_spec : xasl->spec_list;
+
+  if (spec != NULL && spec->s_id.type == S_INDX_SCAN)
+    {
+      spec->s_id.s.isid.nl_defer_on_miss = false;
+      if (clear_deferred)
+	{
+	  spec->s_id.s.isid.nl_deferred = false;
+	}
+    }
+}
+
 /*
  * qexec_nl_row_path_end () - the entry of a scan decides by its batch again
  *   xasl(in/out): a scan; nothing is done unless its entry goes to the row path by xasl->nl_state
@@ -14091,6 +14107,7 @@ qexec_nl_row_path_end (XASL_NODE * xasl)
 {
   QEXEC_NL_BATCH *own = xasl->nl_batch;
 
+  qexec_nl_batch_clear_defer (xasl, false);
   if (xasl->nl_state == QEXEC_NL_ROW_PATH_HELD_ROW)
     {
       /* the batch was not touched */
@@ -14180,7 +14197,13 @@ qexec_nl_row_path_holds_none (XASL_NODE * xasl)
 static inline void
 qexec_nl_row_path_begin (XASL_NODE * xasl, QEXEC_NL_BATCH * own, bool through, SCAN_CODE sc_scan)
 {
-  if (xasl->nl_state != QEXEC_NL_ROW_PATH_OFF || own->no_row_path || (!through && (!own->plain || own->active))
+  bool defer_row = (!through && own->active && own->defer_ok && own->sq == NULL
+		    && !(xasl->dptr_list != NULL && !own->sq_armed) && xasl->memoize_storage == NULL
+		    && xasl->curr_spec != NULL && xasl->curr_spec == xasl->spec_list && xasl->spec_list->next == NULL
+		    && xasl->curr_spec->parts == NULL && xasl->curr_spec->s_id.type == S_INDX_SCAN);
+
+  if (xasl->nl_state != QEXEC_NL_ROW_PATH_OFF || own->no_row_path
+      || (!through && !defer_row && (!own->plain || own->active))
       || own->n_rows > 0 || own->replaying || own->flush || own->drain || own->outer_ended || own->ended
       || own->ahead_error != NULL)
     {
@@ -14189,6 +14212,12 @@ qexec_nl_row_path_begin (XASL_NODE * xasl, QEXEC_NL_BATCH * own, bool through, S
   if (!qexec_nl_row_path_holds_none (xasl))
     {
       return;
+    }
+  if (defer_row)
+    {
+      xasl->curr_spec->s_id.s.isid.nl_defer_on_miss = true;
+      xasl->curr_spec->s_id.s.isid.nl_defer_first_only = qexec_nl_batch_first_only (xasl);
+      own->skip = QEXEC_NL_ROW_PATH_MAX_ROWS;
     }
   xasl->nl_state = (QEXEC_NL_ROW_PATH_RUN_END + 2 * (through ? QEXEC_NL_ROW_PATH_MAX_ROWS : own->skip)
 		    + ((through ? sc_scan == S_SUCCESS : own->passing) ? 1 : 0));
@@ -14420,6 +14449,7 @@ qexec_nl_batch_free (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   QEXEC_NL_BATCH *batch = xasl->nl_batch;
 
   xasl->nl_state = QEXEC_NL_ROW_PATH_OFF;
+  qexec_nl_batch_clear_defer (xasl, true);
   if (batch == NULL)
     {
       return;
@@ -14502,6 +14532,7 @@ qexec_nl_batch_reset (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   bool was_active;
 
   xasl->nl_state = QEXEC_NL_ROW_PATH_OFF;
+  qexec_nl_batch_clear_defer (xasl, true);
   if (batch == NULL)
     {
       return;
@@ -14726,6 +14757,11 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
     {
       return S_DOESNT_EXIST;
     }
+  if (scan_ok && !batch->defer_ok && xasl->memoize_storage == NULL && xasl->curr_spec == xasl->spec_list
+      && xasl->spec_list->next == NULL && xasl->curr_spec->parts == NULL)
+    {
+      batch->defer_ok = true;
+    }
   join_null = (scan_ok && s_id->join_dbval != NULL && DB_IS_NULL (s_id->join_dbval));
   memo_has = (scan_ok && !join_null && xasl->memoize_storage != NULL && !xasl->memoize_storage->is_disabled ()
 	      && xasl->memoize_storage->has_key ());
@@ -14741,9 +14777,8 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
 	}
       return S_DOESNT_EXIST;
     }
-  batch->idle = 0;
 
-  if (batch->oids == NULL)
+  if (scan_ok && batch->oids == NULL)
     {
       batch->oid_cap = 2 * s_id->s.isid.oid_list->capacity;
       batch->oid_alloc = MIN (QEXEC_NL_BATCH_FIRST_OIDS, batch->oid_cap);
@@ -14756,16 +14791,47 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
     }
 
   /* the row's OIDs. Not for a key memoize holds or will hold when an earlier row of the batch is joined (the row path
-   * replays it), nor for a join value the scan knows to be null (the row path answers without a search) */
+   * replays it), nor for a join value the scan knows to be null (the row path answers without a search). When the
+   * batch is empty, probe the buffer pool first: if every checked heap page is already resident (or no OID matched),
+   * stay in the row path without copying the outer row */
   if (scan_ok && !join_null
       && !(xasl->memoize_storage != NULL && !xasl->memoize_storage->is_disabled ()
-	   && (memo_has || qexec_nl_batch_seen (batch, (unsigned int) xasl->memoize_storage->key_hash ()))))
+	   && (memo_has || (batch->n_rows > 0 && qexec_nl_batch_seen (batch, (unsigned int) xasl->memoize_storage->key_hash ())))))
     {
       collected = true;
       collect_code = scan_index_nl_batch_collect (thread_p, s_id, &batch->oids, &batch->oid_alloc, batch->n_oids,
-						  batch->oid_cap, &n_oids, &complete);
+						  batch->oid_cap, &n_oids, &complete, (batch->n_rows == 0),
+						  qexec_nl_batch_first_only (xasl));
+      if (collect_code == S_DOESNT_EXIST)
+	{
+	  assert (batch->n_rows == 0);
+	  if (n_oids == 0)
+	    {
+	      s_id->s.isid.nl_slice = NULL;
+	      s_id->s.isid.nl_slice_cnt = 0;
+	      s_id->s.isid.nl_slice_ahead = 0;
+	    }
+	  else
+	    {
+	      bool kept = scan_index_nl_batch_keep_first (s_id);
+
+	      assert (kept);
+	      (void) kept;
+	    }
+	  if (++batch->idle >= QEXEC_NL_BATCH_FIRST_ROWS)
+	    {
+	      batch->idle = 0;
+	      batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
+	      batch->ahead_distance = 0;
+	    }
+	  return S_DOESNT_EXIST;
+	}
       if (collect_code == S_ERROR)
 	{
+	  if (batch->n_rows == 0)
+	    {
+	      return S_ERROR;
+	    }
 	  value_error = qexec_is_value_error (er_errid ());
 	}
       else if (!complete && batch->n_rows == 0 && !XASL_IS_NL_SEMI_OR_ANTI (xasl)
@@ -14778,6 +14844,12 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
 	  batch->ahead_distance = 0;
 	  return S_DOESNT_EXIST;
 	}
+    }
+  batch->idle = 0;
+  if (batch->n_rows == 0 && scan_ok && !join_null && xasl->memoize_storage != NULL
+      && !xasl->memoize_storage->is_disabled () && !memo_has)
+    {
+      (void) qexec_nl_batch_seen (batch, (unsigned int) xasl->memoize_storage->key_hash ());
     }
 
   if (batch->span && batch->saved == NULL)
@@ -15154,6 +15226,10 @@ memoize_lookup:
 	    qexec_row_partition_has_next (xasl->curr_spec) ? QPROC_NO_SINGLE_INNER : QPROC_NO_SINGLE_OUTER;
 	}
       sc_scan = scan_next_scan (thread_p, &xasl->curr_spec->s_id);
+      if (sc_scan == S_END && xasl->curr_spec->s_id.type == S_INDX_SCAN && xasl->curr_spec->s_id.s.isid.nl_deferred)
+	{
+	  return S_END;
+	}
       if (sc_scan == S_SUCCESS && QEXEC_IS_DEFERRED_PARTITION_WALK (xasl)
 	  && xasl->curr_spec->single_fetch == QPROC_NO_SINGLE_OUTER)
 	{
@@ -15371,8 +15447,15 @@ memoize_lookup:
     sq_row_held:
       if (qualified)
 	{
+	  int dptr_err;
+
 	  /* evaluate dptr list */
-	  if (qexec_execute_dptr_list (thread_p, xasl->dptr_list, xasl_state, true) != NO_ERROR)
+	  dptr_err = qexec_execute_dptr_list (thread_p, xasl->dptr_list, xasl_state, true);
+	  if (sq != NULL)
+	    {
+	      sq->slice_cnt = -1;
+	    }
+	  if (dptr_err != NO_ERROR)
 	    {
 	      return S_ERROR;
 	    }
@@ -16029,6 +16112,13 @@ qexec_execute_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
     {
       return S_SUCCESS;
     }
+  if (sc_scan == S_END && xasl->curr_spec != NULL && xasl->curr_spec->s_id.type == S_INDX_SCAN
+      && xasl->curr_spec->s_id.s.isid.nl_deferred)
+    {
+      qexec_nl_row_path_end (xasl);
+      xasl->nl_batch->passing = false;
+      return qexec_execute_scan_by_batch (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+    }
   state = xasl->nl_state;
   if (QEXEC_NL_ROW_PATH_IN_ROW (state))
     {
@@ -16160,6 +16250,14 @@ qexec_execute_scan_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 	{
 	  sc_scan = qexec_execute_scan_outer (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
 	  batch->passing = (sc_scan == S_SUCCESS);
+	  if (sc_scan != S_SUCCESS && xasl->curr_spec != NULL && xasl->curr_spec->s_id.type == S_INDX_SCAN)
+	    {
+	      xasl->curr_spec->s_id.s.isid.nl_slice_cnt = -1;
+	    }
+	  if (sc_scan == S_END)
+	    {
+	      qexec_nl_row_path_begin (xasl, batch, false, S_END);
+	    }
 	  return sc_scan;
 	}
       /* the batch is closed: the pages of the lookups that follow are named to the OS a window at a time, the first
@@ -16465,10 +16563,16 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
       return S_DOESNT_EXIST;
     }
 
-  /* a row whose result the subquery's cache holds is held with no OIDs: its execution reads the cache */
+  /* a row whose result the subquery's cache holds is held with no OIDs: its execution reads the cache. When the batch
+   * is empty, pass it through without copying the row */
   cached = (XASL_IS_FLAGED (sq_xasl, XASL_USES_SQ_CACHE) && sq_xasl->sq_cache != NULL && SQ_CACHE_HT (sq_xasl) != NULL
 	    && SQ_CACHE_ENABLED (sq_xasl) && mht_get (SQ_CACHE_HT (sq_xasl), SQ_CACHE_KEY_STRUCT (sq_xasl)) != NULL);
-  if (!cached && XASL_IS_FLAGED (sq_xasl, XASL_USES_SQ_CACHE) && sq_xasl->sq_cache != NULL
+  if (cached && b->n_rows == 0)
+    {
+      sq->group_live = true;
+      return S_DOESNT_EXIST;
+    }
+  if (!cached && b->n_rows > 0 && XASL_IS_FLAGED (sq_xasl, XASL_USES_SQ_CACHE) && sq_xasl->sq_cache != NULL
       && !(SQ_CACHE_HT (sq_xasl) != NULL && !SQ_CACHE_ENABLED (sq_xasl)))
     {
       /* ... and so is a row whose key an earlier row of the batch has: that one's execution fills the cache */
@@ -16506,7 +16610,46 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
   if (scan_ok && code == S_SUCCESS)
     {
       code = scan_index_nl_batch_collect (thread_p, s_id, &b->oids, &b->oid_alloc, b->n_oids, b->oid_cap, &n_oids,
-					  &complete);
+					  &complete, (b->n_rows == 0), qexec_nl_batch_first_only (sq_xasl));
+      if (code == S_DOESNT_EXIST)
+	{
+	  assert (b->n_rows == 0);
+	  if (complete && n_oids == 0)
+	    {
+	      sq->slice_start = 0;
+	      sq->slice_cnt = 0;
+	    }
+	  else if (complete && n_oids > 0 && n_oids <= b->oid_cap)
+	    {
+	      if (n_oids > b->oid_alloc)
+		{
+		  int new_alloc = MIN (b->oid_cap, MAX (b->oid_alloc * 2, n_oids));
+		  OID *new_oids = (OID *) realloc (b->oids, new_alloc * sizeof (OID));
+
+		  if (new_oids != NULL)
+		    {
+		      b->oids = new_oids;
+		      b->oid_alloc = new_alloc;
+		    }
+		}
+	      if (n_oids <= b->oid_alloc)
+		{
+		  memcpy (b->oids, s_id->s.isid.oid_list->oidp, n_oids * sizeof (OID));
+		  sq->slice_start = 0;
+		  sq->slice_cnt = n_oids;
+		}
+	    }
+	  scan_end_scan (thread_p, s_id);
+	  scan_close_scan (thread_p, s_id);
+	  if (++b->idle >= QEXEC_NL_BATCH_FIRST_ROWS)
+	    {
+	      b->idle = 0;
+	      b->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
+	      b->ahead_distance = 0;
+	    }
+	  sq->group_live = true;
+	  return S_DOESNT_EXIST;
+	}
     }
   scan_end_scan (thread_p, s_id);
   scan_close_scan (thread_p, s_id);
@@ -16534,8 +16677,14 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
       sq->group_live = true;
       return S_DOESNT_EXIST;
     }
+  if (b->n_rows == 0 && XASL_IS_FLAGED (sq_xasl, XASL_USES_SQ_CACHE) && sq_xasl->sq_cache != NULL
+      && !(SQ_CACHE_HT (sq_xasl) != NULL && !SQ_CACHE_ENABLED (sq_xasl)))
+    {
+      (void) qexec_nl_batch_seen (b, sq_key_hash (SQ_CACHE_KEY_STRUCT (sq_xasl)));
+    }
 
 hold:
+  b->idle = 0;
   if (b->saved == NULL)
     {
       b->saved = (DB_VALUE *) calloc (MAX (b->n_vals, 1), sizeof (DB_VALUE));
@@ -16694,11 +16843,12 @@ qexec_sq_batch_end (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
 static void
 qexec_sq_batch_give_slice (QEXEC_SQ_BATCH * sq, SCAN_ID * s_id)
 {
-  if (sq->slice_cnt >= 0 && sq->b.replaying && s_id->type == S_INDX_SCAN)
+  if (sq->slice_cnt >= 0 && s_id->type == S_INDX_SCAN)
     {
       s_id->s.isid.nl_slice = sq->b.oids + sq->slice_start;
       s_id->s.isid.nl_slice_cnt = sq->slice_cnt;
-      s_id->s.isid.nl_slice_ahead = qexec_nl_batch_slice_ahead (sq->sq_xasl, &sq->b, sq->slice_start);
+      s_id->s.isid.nl_slice_ahead =
+	sq->b.replaying ? qexec_nl_batch_slice_ahead (sq->sq_xasl, &sq->b, sq->slice_start) : sq->slice_cnt;
     }
   sq->slice_cnt = -1;
 }
@@ -27880,6 +28030,16 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		      else if (!own->active && !own->no_row_path && qexec_nl_row_path_holds_none (xptr))
 			{
 			  own->plain = true;
+			  xptr->nl_state = QEXEC_NL_ROW_PATH_RUN_END + 2 * QEXEC_NL_ROW_PATH_MAX_ROWS;
+			}
+		      else if (own->active && own->defer_ok && !own->no_row_path && xptr->memoize_storage == NULL
+			       && xptr->spec_list != NULL && xptr->spec_list->next == NULL
+			       && xptr->spec_list->parts == NULL && xptr->spec_list->s_id.type == S_INDX_SCAN
+			       && qexec_nl_row_path_holds_none (xptr))
+			{
+			  xptr->spec_list->s_id.s.isid.nl_defer_on_miss = true;
+			  xptr->spec_list->s_id.s.isid.nl_defer_first_only = qexec_nl_batch_first_only (xptr);
+			  own->skip = QEXEC_NL_ROW_PATH_MAX_ROWS;
 			  xptr->nl_state = QEXEC_NL_ROW_PATH_RUN_END + 2 * QEXEC_NL_ROW_PATH_MAX_ROWS;
 			}
 		    }
