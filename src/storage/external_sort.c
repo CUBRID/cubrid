@@ -583,7 +583,7 @@ static void sort_merge_iter_order (SORT_STREAM * stream, SORT_REC_LIST * from, b
 static int sort_merge_iter_check_last (THREAD_ENTRY * thread_p, SORT_STREAM * stream);
 static void sort_inphase_begin (SORT_PARAM * sort_param, SORT_INPHASE_STATE * st);
 static int sort_inphase_add (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_INPHASE_STATE * st,
-			     SORT_GET_FUNC * get_fn, void *get_arg, bool * no_more);
+			     SORT_GET_FUNC * get_fn, void *get_arg, bool one, bool * no_more);
 static int sort_inphase_add_longrec (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_INPHASE_STATE * st,
 				     SORT_GET_FUNC * get_fn, void *get_arg);
 static int sort_inphase_end (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_INPHASE_STATE * st);
