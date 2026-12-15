@@ -15113,6 +15113,11 @@ qexec_execute_scan_row_body (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
       xasl->next_scan_on = false;
     }
 
+  if (sq != NULL)
+    {
+      sq->slice_cnt = -1;
+    }
+
   if (xasl->curr_spec == NULL && XASL_IS_FLAGED (xasl, XASL_NL_FOLLOWING_JOIN))
     {
       /* a following join that went through its last partition has nothing left for this outer row; the
@@ -15260,6 +15265,7 @@ memoize_lookup:
 	{
 	  sq->b.flush = false;
 	  sq->close_now = false;
+	  sq->slice_cnt = -1;
 	}
 
       if (QEXEC_IS_DEFERRED_PARTITION_WALK (xasl) && xasl->curr_spec->single_fetch == QPROC_NO_SINGLE_OUTER)
@@ -15491,15 +15497,8 @@ memoize_lookup:
     sq_row_held:
       if (qualified)
 	{
-	  int dptr_err;
-
 	  /* evaluate dptr list */
-	  dptr_err = qexec_execute_dptr_list (thread_p, xasl->dptr_list, xasl_state, true);
-	  if (sq != NULL)
-	    {
-	      sq->slice_cnt = -1;
-	    }
-	  if (dptr_err != NO_ERROR)
+	  if (qexec_execute_dptr_list (thread_p, xasl->dptr_list, xasl_state, true) != NO_ERROR)
 	    {
 	      return S_ERROR;
 	    }
@@ -16600,6 +16599,9 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
   bool lock_needed = false, scan_ok = false, complete = false, closed = false, cached;
   int n_oids = 0;
   int i;
+
+  /* OIDs given for an earlier row whose predicates never ran the subquery are not this row's */
+  sq->slice_cnt = -1;
 
   if (sq->group_live && xasl->memoize_storage != NULL)
     {
