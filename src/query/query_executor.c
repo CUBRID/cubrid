@@ -1070,10 +1070,13 @@ static void qexec_topn_sort_domains (SORT_LIST * sort_items, const TP_DOMAIN ** 
 static BH_CMP_RESULT qexec_topn_cmpval (DB_VALUE * left, DB_VALUE * right, SORT_LIST * sort_spec,
 					const TP_DOMAIN * domain);
 static void qexec_clear_topn_tuple (THREAD_ENTRY * thread_p, TOPN_TUPLE * tuple, int count);
-static int qexec_get_row_number_lower_bound (THREAD_ENTRY * thread_p, PRED_EXPR * pred, const DB_VALUE * counter,
-					     VAL_DESCR * vd, DB_BIGINT * lower_bound);
-static DB_LOGICAL qexec_eval_row_number_pred (THREAD_ENTRY * thread_p, PRED_EXPR * pred, const DB_VALUE * counter,
-					      DB_BIGINT lower_bound, VAL_DESCR * vd);
+static inline DB_LOGICAL qexec_eval_rownum_pred (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd,
+						 const DB_VALUE * rownum_val, DB_BIGINT lower_bound);
+static DB_BIGINT qexec_get_rownum_lower_bound (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd,
+					       const DB_VALUE * rownum_val);
+static bool qexec_get_rownum_lower_bound_internal (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd,
+						   const DB_VALUE * rownum_val, DB_BIGINT * lower_bound);
+static bool qexec_is_rownum_lower_bound_skippable (const REGU_VARIABLE * bound_regu);
 static int qexec_get_orderbynum_upper_bound (THREAD_ENTRY * tread_p, PRED_EXPR * pred, VAL_DESCR * vd,
 					     DB_VALUE * ubound, bool * unbounded);
 static int qexec_analytic_evaluate_cume_dist_percent_rank_function (THREAD_ENTRY * thread_p,
@@ -1154,8 +1157,8 @@ qexec_eval_instnum_pred (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
       else
 	{
 	  /* evaluate predicate */
-	  ev_res = qexec_eval_row_number_pred (thread_p, xasl->instnum_pred, xasl->instnum_val,
-					       xasl->instnum_lower_bound, &xasl_state->vd);
+	  ev_res = qexec_eval_rownum_pred (thread_p, xasl->instnum_pred, &xasl_state->vd, xasl->instnum_val,
+					   xasl->instnum_lower_bound);
 	}
 
       switch (ev_res)
@@ -4328,8 +4331,8 @@ qexec_eval_ordbynum_pred (THREAD_ENTRY * thread_p, ORDBYNUM_INFO * ordby_info)
        *   select * from participant where orderby_num() between 1 and 10
        *   order by silver;
        */
-      ev_res = qexec_eval_row_number_pred (thread_p, ordby_info->ordbynum_pred, ordby_info->ordbynum_val,
-					   ordby_info->ordbynum_lower_bound, &ordby_info->xasl_state->vd);
+      ev_res = qexec_eval_rownum_pred (thread_p, ordby_info->ordbynum_pred, &ordby_info->xasl_state->vd,
+				       ordby_info->ordbynum_val, ordby_info->ordbynum_lower_bound);
       switch (ev_res)
 	{
 	case V_FALSE:
@@ -4866,12 +4869,12 @@ qexec_orderby_distinct_by_sorting (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QU
   ordby_info.ordbynum_pred = ordbynum_pred;
   ordby_info.ordbynum_val = ordbynum_val;
   ordby_info.ordbynum_flag = ordbynum_flag;
-  error = qexec_get_row_number_lower_bound (thread_p, ordbynum_pred, ordbynum_val, &xasl_state->vd,
-					    &ordby_info.ordbynum_lower_bound);
-  if (error != NO_ERROR)
-    {
-      GOTO_EXIT_ON_ERROR;
-    }
+
+  /* Precompute the lower bound once before sorting/output so rows up to the bound can skip eval_pred () via a single
+   * integer comparison. */
+  ordby_info.ordbynum_lower_bound =
+    qexec_get_rownum_lower_bound (thread_p, ordbynum_pred, &xasl_state->vd, ordbynum_val);
+
   put_fn = (ordbynum_val) ? &qexec_ordby_put_next : NULL;
   has_rollup = (xasl->type == BUILDLIST_PROC && xasl->proc.buildlist.g_with_rollup) ? true : false;
 
@@ -4942,8 +4945,8 @@ qexec_eval_grbynum_pred (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate)
   if (gbstate->grbynum_pred)
     {
       /* evaluate predicate */
-      ev_res = qexec_eval_row_number_pred (thread_p, gbstate->grbynum_pred, gbstate->grbynum_val,
-					   gbstate->grbynum_lower_bound, &gbstate->xasl_state->vd);
+      ev_res = qexec_eval_rownum_pred (thread_p, gbstate->grbynum_pred, &gbstate->xasl_state->vd, gbstate->grbynum_val,
+				       gbstate->grbynum_lower_bound);
       switch (ev_res)
 	{
 	case V_FALSE:
@@ -5024,6 +5027,7 @@ qexec_initialize_groupby_state (GROUPBY_STATE * gbstate, SORT_LIST * groupby_lis
   gbstate->grbynum_pred = grbynum_pred;
   gbstate->grbynum_val = grbynum_val;
   gbstate->grbynum_flag = grbynum_flag;
+  gbstate->grbynum_lower_bound = DB_BIGINT_MIN;
   gbstate->eptr_list = eptr_list;
   gbstate->g_output_agg_list = g_agg_list;
   gbstate->g_regu_list = g_regu_list;
@@ -9589,12 +9593,16 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 				      buildlist->g_val_list, buildlist->g_outptr_list, buildlist->g_hk_sort_regu_list,
 				      buildlist->g_with_rollup != 0, buildlist->g_hash_eligible,
 				      buildlist->agg_hash_context, xasl, xasl_state, &list_id->type_list,
-				      tplrec) == NULL
-      || qexec_get_row_number_lower_bound (thread_p, buildlist->g_grbynum_pred, buildlist->g_grbynum_val,
-					   &xasl_state->vd, &gbstate.grbynum_lower_bound) != NO_ERROR)
+				      tplrec) == NULL)
     {
       GOTO_EXIT_ON_ERROR;
     }
+
+  /* Precompute the lower bound once before group output so rows up to the bound can skip eval_pred () via a single
+   * integer comparison. */
+  gbstate.grbynum_lower_bound =
+    qexec_get_rownum_lower_bound (thread_p, buildlist->g_grbynum_pred, &xasl_state->vd, buildlist->g_grbynum_val);
+
   gbstate.no_first_tuple = (gbstate.hash_eligible && buildlist->g_first_tuple == XASL_G_FIRST_TUPLE_NONE);
   if (gbstate.no_first_tuple)
     {
@@ -25669,11 +25677,10 @@ qexec_init_instnum_val (XASL_NODE * xasl, THREAD_ENTRY * thread_p, XASL_STATE * 
 	}
     }
 
-  if (qexec_get_row_number_lower_bound (thread_p, xasl->instnum_pred, xasl->instnum_val, &xasl_state->vd,
-					&xasl->instnum_lower_bound) != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
+  /* Precompute the lower bound once before scanning so rows up to the bound can skip eval_pred () via a single integer
+   * comparison. */
+  xasl->instnum_lower_bound =
+    qexec_get_rownum_lower_bound (thread_p, xasl->instnum_pred, &xasl_state->vd, xasl->instnum_val);
 
   xasl->instnum_flag &= ~(XASL_INSTNUM_FLAG_SCAN_CHECK | XASL_INSTNUM_FLAG_SCAN_STOP
 			  | XASL_INSTNUM_FLAG_SCAN_LAST_STOP);
@@ -31795,6 +31802,7 @@ qexec_listfile_orderby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QFILE_LIST_ID
 	  ordby_info.ordbynum_pred = NULL;
 	  ordby_info.ordbynum_val = NULL;
 	  ordby_info.ordbynum_flag = 0;
+	  ordby_info.ordbynum_lower_bound = DB_BIGINT_MIN;
 
 	  list_id =
 	    qfile_sort_list_with_func (thread_p, list_id, orderby_list, Q_ALL, QFILE_FLAG_ALL, NULL, NULL, NULL,
@@ -33541,12 +33549,15 @@ qexec_gby_skip_open (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xas
 				      buildlist->g_val_list, buildlist->g_outptr_list, NULL,
 				      !partial && buildlist->g_with_rollup != 0, 0, NULL, xasl, xasl_state,
 				      partial ? &st->run_types : &xasl->list_id->type_list,
-				      &st->output_tplrec) == NULL || st->gbstate.state != NO_ERROR
-      || qexec_get_row_number_lower_bound (thread_p, buildlist->g_grbynum_pred, buildlist->g_grbynum_val,
-					   &xasl_state->vd, &st->gbstate.grbynum_lower_bound) != NO_ERROR)
+				      &st->output_tplrec) == NULL || st->gbstate.state != NO_ERROR)
     {
       return ER_FAILED;
     }
+
+  /* Precompute the lower bound once before group output so rows up to the bound can skip eval_pred () via a single
+   * integer comparison. */
+  st->gbstate.grbynum_lower_bound =
+    qexec_get_rownum_lower_bound (thread_p, buildlist->g_grbynum_pred, &xasl_state->vd, buildlist->g_grbynum_val);
 
   if (!partial)
     {
@@ -41121,12 +41132,10 @@ qexec_topn_tuples_to_list_id (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_ST
 	}
     }
 
-  error = qexec_get_row_number_lower_bound (thread_p, ordby_info.ordbynum_pred, ordby_info.ordbynum_val,
-					    &xasl_state->vd, &ordby_info.ordbynum_lower_bound);
-  if (error != NO_ERROR)
-    {
-      goto cleanup;
-    }
+  /* Precompute the lower bound once before dumping sorted tuples so rows up to the bound can skip eval_pred () via a
+   * single integer comparison. */
+  ordby_info.ordbynum_lower_bound =
+    qexec_get_rownum_lower_bound (thread_p, ordby_info.ordbynum_pred, &xasl_state->vd, ordby_info.ordbynum_val);
 
   varp = xasl->outptr_list->valptrp;
   for (row = 0; row < heap->element_count; row++)
@@ -41296,33 +41305,190 @@ qexec_clear_topn_tuple (THREAD_ENTRY * thread_p, TOPN_TUPLE * tuple, int count)
 }
 
 /*
- * qexec_is_row_number_bound_candidate () - CBRD-28635: whether the value a row number is compared with is a literal, a
- *					    host variable, or an expression of them that adds, subtracts,
- *					    multiplies, divides, negates or casts
+ * qexec_eval_rownum_pred () - evaluate the INST_NUM, ORDERBY_NUM or GROUPBY_NUM predicate of a row
+ *   return: V_FALSE without an evaluation for a row up to lower_bound, else the result of eval_pred
+ *   thread_p(in)   : thread entry
+ *   pred(in)       : the INST_NUM, ORDERBY_NUM or GROUPBY_NUM predicate
+ *   vd(in)         : value descriptor
+ *   rownum_val(in) : the row number slot the predicate reads, NULL when the predicate does not read one
+ *   lower_bound(in): qexec_get_rownum_lower_bound of the predicate
+ */
+static inline DB_LOGICAL
+qexec_eval_rownum_pred (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd, const DB_VALUE * rownum_val,
+			DB_BIGINT lower_bound)
+{
+  assert (pred != NULL);
+  assert (vd != NULL);
+
+  if (rownum_val != NULL && rownum_val->data.bigint <= lower_bound)
+    {
+      return V_FALSE;
+    }
+
+  return eval_pred (thread_p, pred, vd, NULL);
+}
+
+/*
+ * qexec_get_rownum_lower_bound () - the last row number for which the AND leaves of pred with a lower bound
+ *				     `rownum > v` or `rownum >= v` are false
+ *   return: the row number, DB_BIGINT_MIN when the predicate gives none or has a leaf that is not a comparison of the
+ *	     row number with a number (a literal, a host variable, or an expression of them that adds, subtracts,
+ *	     multiplies, divides or negates, such as the sum of LIMIT m, n)
+ *   thread_p(in)  : thread entry
+ *   pred(in)      : the INST_NUM, ORDERBY_NUM or GROUPBY_NUM predicate
+ *   vd(in)        : value descriptor
+ *   rownum_val(in): the row number slot the predicate reads
+ *
+ * Note: No row before the bound is true, so they leave the scan flags as they are. They also skip the other leaves,
+ *       which is not seen only when none of them raises an error or has a side effect, so every leaf is such a
+ *       comparison or the bound is not used.
+ */
+static DB_BIGINT
+qexec_get_rownum_lower_bound (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd,
+			      const DB_VALUE * rownum_val)
+{
+  DB_BIGINT lower_bound = DB_BIGINT_MIN;
+
+  if (pred == NULL || vd == NULL || rownum_val == NULL)
+    {
+      return DB_BIGINT_MIN;
+    }
+
+  if (!qexec_get_rownum_lower_bound_internal (thread_p, pred, vd, rownum_val, &lower_bound))
+    {
+      return DB_BIGINT_MIN;
+    }
+
+  return lower_bound;
+}
+
+/*
+ * qexec_get_rownum_lower_bound_internal () - walk AND leaves of pred, checking whether every leaf is a skippable
+ *					      comparison of rownum_val with a number, and updating *lower_bound to
+ *					      the highest lower bound from `rownum > v` or `rownum >= v`
+ *   return: true if every visited leaf is skippable, false otherwise
+ *   thread_p(in)       : thread entry
+ *   pred(in)	        : the INST_NUM, ORDERBY_NUM or GROUPBY_NUM predicate
+ *   vd(in)	        : value descriptor
+ *   rownum_val(in)     : the row number slot the predicate reads
+ *   lower_bound(in/out): updated with the maximum lower bound found across AND leaves
+ */
+static bool
+qexec_get_rownum_lower_bound_internal (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd,
+				       const DB_VALUE * rownum_val, DB_BIGINT * lower_bound)
+{
+  const COMP_EVAL_TERM *term;
+  REGU_VARIABLE *bound_regu;
+  const REGU_VARIABLE *rownum_regu;
+  REL_OP op;
+  DB_VALUE *bound_val;
+  DB_TYPE type;
+
+  assert (pred != NULL);
+  assert (vd != NULL);
+  assert (rownum_val != NULL);
+  assert (lower_bound != NULL);
+
+  /* 1. Walk AND trees and stop early once any leaf disqualifies skipping. */
+  if (pred->type == T_PRED && pred->pe.m_pred.bool_op == B_AND)
+    {
+      return (qexec_get_rownum_lower_bound_internal (thread_p, pred->pe.m_pred.lhs, vd, rownum_val, lower_bound)
+	      && qexec_get_rownum_lower_bound_internal (thread_p, pred->pe.m_pred.rhs, vd, rownum_val, lower_bound));
+    }
+
+  /* 2. Verify this leaf is a safe comparison of rownum_val with a constant/host-variable numeric expression.
+   *    Any other leaf (OR, NOT, another column/expression, erroring fetch, NULL, or non-numeric type) falls back to
+   *    row evaluation, so return false. */
+  bound_regu = xasl_rownum_comparison (pred, &op);
+  if (bound_regu == NULL)
+    {
+      return false;
+    }
+
+  term = &pred->pe.m_eval_term.et.et_comp;
+  rownum_regu = (bound_regu == term->rhs) ? term->lhs : term->rhs;
+  if (rownum_regu->value.dbvalptr != rownum_val || !qexec_is_rownum_lower_bound_skippable (bound_regu))
+    {
+      return false;
+    }
+
+  if (fetch_peek_dbval (thread_p, bound_regu, vd, NULL, NULL, NULL, &bound_val) != NO_ERROR)
+    {
+      /* The fetch failed (e.g., overflow or invalid cast): clear and let row evaluation raise the original error. */
+      er_clear ();
+      return false;
+    }
+
+  if (DB_IS_NULL (bound_val))
+    {
+      return false;
+    }
+
+  type = DB_VALUE_DOMAIN_TYPE (bound_val);
+  if (!TP_IS_NUMERIC_TYPE (type))
+    {
+      return false;
+    }
+
+  /* 3. Extract a lower bound only from an exact `rownum > v` or `rownum >= v`. A FLOAT bound above 2^24 rounds the
+   *    row number, so keep row evaluation. */
+  if ((op == R_GT || op == R_GE) && (type != DB_TYPE_FLOAT || fabsf (db_get_float (bound_val)) <= (float) (1 << 24)))
+    {
+      DB_BIGINT row_bound;
+      if (tp_value_to_row_bound (bound_val, op == R_GE, DB_TYPE_NULL, NULL, &row_bound) != DOMAIN_COMPATIBLE)
+	{
+	  /* NaN */
+	  er_clear ();
+	}
+      else if (row_bound > *lower_bound)
+	{
+	  *lower_bound = row_bound;
+	}
+    }
+
+  return true;
+}
+
+/*
+ * qexec_is_rownum_lower_bound_skippable () - whether the value a row number is compared with is a literal, a host
+ *					      variable, or an expression of them that adds, subtracts, multiplies,
+ *					      divides, negates or casts
  *   return: true when the value is the same for every row and reading it has no side effect
- *   regu(in): the value
+ *   bound_regu(in): the bound expression
  *
  * Note: The sum of LIMIT m, n is an addition of two of them, each cast to DOUBLE when it is a string. A cast keeps
  *       its operand in the right operand only. An expression that raises an error is not used as a bound, and the rows
  *       raise it as without a bound.
  */
 static bool
-qexec_is_row_number_bound_candidate (const REGU_VARIABLE * regu)
+qexec_is_rownum_lower_bound_skippable (const REGU_VARIABLE * bound_regu)
 {
   const ARITH_TYPE *arith;
 
-  switch (regu->type)
+  if (bound_regu == NULL)
+    {
+      return false;
+    }
+
+  switch (bound_regu->type)
     {
     case TYPE_POS_VALUE:
     case TYPE_DBVAL:
       return true;
+
     case TYPE_INARITH:
       break;
+
     default:
       return false;
     }
 
-  arith = regu->value.arithptr;
+  arith = bound_regu->value.arithptr;
+  if (arith == NULL)
+    {
+      return false;
+    }
+
   switch (arith->opcode)
     {
     case T_ADD:
@@ -41332,173 +41498,19 @@ qexec_is_row_number_bound_candidate (const REGU_VARIABLE * regu)
     case T_UNMINUS:
     case T_CAST:
       break;
+
     default:
       return false;
     }
 
-  assert (arith->pred == NULL && arith->thirdptr == NULL);
-  if (arith->leftptr != NULL && !qexec_is_row_number_bound_candidate (arith->leftptr))
+  assert (arith->pred == NULL);
+  assert (arith->thirdptr == NULL);
+  if (arith->leftptr != NULL && !qexec_is_rownum_lower_bound_skippable (arith->leftptr))
     {
       return false;
     }
 
-  return arith->rightptr == NULL || qexec_is_row_number_bound_candidate (arith->rightptr);
-}
-
-/*
- * qexec_get_row_number_bounds () - CBRD-28635: the last row number for which an AND leaf `counter > v` or
- *				    `counter >= v` of pred is false, and whether every leaf is a comparison of the row
- *				    number with a number or NULL
- *   return: error code or NO_ERROR
- *   pred(in)	      : the INST_NUM, ORDERBY_NUM or GROUPBY_NUM predicate
- *   counter(in)      : the row number the predicate reads
- *   vd(in)	      : value descriptor
- *   lower_bound(out) : the row number, DB_BIGINT_MIN when no leaf gives one
- *   skippable(in/out): cleared by a leaf that is not such a comparison
- */
-static int
-qexec_get_row_number_bounds (THREAD_ENTRY * thread_p, PRED_EXPR * pred, const DB_VALUE * counter, VAL_DESCR * vd,
-			     DB_BIGINT * lower_bound, bool * skippable)
-{
-  const COMP_EVAL_TERM *term;
-  REGU_VARIABLE *bound;
-  const REGU_VARIABLE *counter_side;
-  REL_OP op;
-  DB_VALUE *val;
-  DB_BIGINT left_bound, right_bound;
-  int error;
-
-  *lower_bound = DB_BIGINT_MIN;
-
-  if (pred->type == T_PRED && pred->pe.m_pred.bool_op == B_AND)
-    {
-      error = qexec_get_row_number_bounds (thread_p, pred->pe.m_pred.lhs, counter, vd, &left_bound, skippable);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-
-      error = qexec_get_row_number_bounds (thread_p, pred->pe.m_pred.rhs, counter, vd, &right_bound, skippable);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-
-      *lower_bound = MAX (left_bound, right_bound);
-      return NO_ERROR;
-    }
-
-  /* an OR, a NOT, a term of another column or expression, or a bound that reads more than a literal or a host variable
-   * may raise an error or have a side effect for the rows the bound skips */
-  bound = xasl_row_number_comparison (pred, &op);
-  if (bound == NULL || !qexec_is_row_number_bound_candidate (bound))
-    {
-      *skippable = false;
-      return NO_ERROR;
-    }
-  term = &pred->pe.m_eval_term.et.et_comp;
-  counter_side = (bound == term->rhs) ? term->lhs : term->rhs;
-  if (counter_side->value.dbvalptr != counter)
-    {
-      *skippable = false;
-      return NO_ERROR;
-    }
-
-  error = fetch_peek_dbval (thread_p, bound, vd, NULL, NULL, NULL, &val);
-  if (error != NO_ERROR)
-    {
-      /* the fetch fails, such as a sum that overflows or a cast that fails: the rows raise the error, as without a
-       * bound */
-      er_clear ();
-      *skippable = false;
-      return NO_ERROR;
-    }
-
-  /* a NULL makes the leaf unknown, not false; a string compares by another coercion than the row bound's and may
-   * raise an error */
-  if (DB_IS_NULL (val))
-    {
-      return NO_ERROR;
-    }
-  if (!TP_IS_NUMERIC_TYPE (DB_VALUE_DOMAIN_TYPE (val)))
-    {
-      *skippable = false;
-      return NO_ERROR;
-    }
-  if (op != R_GT && op != R_GE)
-    {
-      return NO_ERROR;
-    }
-
-  /* a FLOAT bound compares with a row number rounded to FLOAT, which keeps a row that the integer bound skips once the
-   * bound is beyond 2^24; a DOUBLE or MONETARY bound is exact for any row number below 2^53, which no scan reaches */
-  if (DB_VALUE_DOMAIN_TYPE (val) == DB_TYPE_FLOAT && fabsf (db_get_float (val)) > (float) (1 << 24))
-    {
-      return NO_ERROR;
-    }
-
-  if (tp_value_to_row_bound (val, op == R_GE, DB_TYPE_NULL, NULL, lower_bound) != DOMAIN_COMPATIBLE)
-    {
-      /* NaN */
-      er_clear ();
-      *lower_bound = DB_BIGINT_MIN;
-    }
-
-  return NO_ERROR;
-}
-
-/*
- * qexec_eval_row_number_pred () - CBRD-28635: evaluate the INST_NUM, ORDERBY_NUM or GROUPBY_NUM predicate of a row
- *   return: V_FALSE without an evaluation for a row up to lower_bound, else the result of eval_pred
- *   counter(in)      : the row number the predicate reads, NULL when the predicate does not read one
- *   lower_bound(in)  : qexec_get_row_number_lower_bound of the predicate
- */
-static DB_LOGICAL
-qexec_eval_row_number_pred (THREAD_ENTRY * thread_p, PRED_EXPR * pred, const DB_VALUE * counter,
-			    DB_BIGINT lower_bound, VAL_DESCR * vd)
-{
-  if (counter != NULL && counter->data.bigint <= lower_bound)
-    {
-      return V_FALSE;
-    }
-  return eval_pred (thread_p, pred, vd, NULL);
-}
-
-/*
- * qexec_get_row_number_lower_bound () - CBRD-28635: the last row number for which the AND leaves of pred with a lower
- *					 bound `counter > v` or `counter >= v` are false
- *   return: error code or NO_ERROR
- *   pred(in)	      : the INST_NUM, ORDERBY_NUM or GROUPBY_NUM predicate
- *   counter(in)      : the row number the predicate reads
- *   vd(in)	      : value descriptor
- *   lower_bound(out) : the row number, DB_BIGINT_MIN when the predicate gives none or has a leaf that is not a
- *			comparison of the row number with a number or NULL (a literal, a host variable, or an
- *			expression of them that adds, subtracts, multiplies, divides or negates, such as the sum
- *			of LIMIT m, n)
- *
- * Note: The rows up to the bound need no evaluation, and no row before them is true, so they leave the scan flags
- *       as they are. They also skip the other leaves, which is not seen only when none of them raises an error or
- *       has a side effect, so every leaf is such a comparison or the bound is not used.
- */
-static int
-qexec_get_row_number_lower_bound (THREAD_ENTRY * thread_p, PRED_EXPR * pred, const DB_VALUE * counter, VAL_DESCR * vd,
-				  DB_BIGINT * lower_bound)
-{
-  bool skippable = true;
-  int error;
-
-  *lower_bound = DB_BIGINT_MIN;
-  if (pred == NULL)
-    {
-      return NO_ERROR;
-    }
-
-  error = qexec_get_row_number_bounds (thread_p, pred, counter, vd, lower_bound, &skippable);
-  if (error == NO_ERROR && !skippable)
-    {
-      *lower_bound = DB_BIGINT_MIN;
-    }
-  return error;
+  return arith->rightptr == NULL || qexec_is_rownum_lower_bound_skippable (arith->rightptr);
 }
 
 /*
