@@ -12869,9 +12869,7 @@ tdes_reset_query_start_info (void)
 #if defined(CS_MODE)
   /* a connection that a kill closed during the DDL is left for the next request to find: ending it here as a server
    * down turns the error of the statement into one that makes CCI reconnect and run the statement again */
-  er_stack_push ();
-  (void) net_client_request_best_effort (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0);
-  er_stack_pop ();
+  net_client_request_best_effort (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0);
 #endif
 }
 

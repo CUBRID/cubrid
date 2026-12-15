@@ -681,21 +681,23 @@ net_client_request (int request, char *argbuf, int argsize, char *replybuf, int 
 }
 
 /*
- * net_client_request_best_effort - send a request whose failure does not end the connection
+ * net_client_request_best_effort - send a request whose result the caller does not need
  *
- * return: error status
+ * return: none
  *
  *   request(in): server request id
  *   argbuf(in): argument buffer (small)
  *   argsize(in): byte size of argbuf
  *
- * Note: a server that cannot be reached is left for the next request to find. The client neither aborts its
- *       transaction nor disconnects here, so the request does not change the error of a statement it follows.
+ * Note: for informational requests only. A failure neither ends the connection nor changes the error state;
+ *       a server that cannot be reached is left for the next request to find.
  */
-int
+void
 net_client_request_best_effort (int request, char *argbuf, int argsize)
 {
-  return net_client_request_internal (request, argbuf, argsize, NULL, 0, NULL, 0, NULL, 0, false);
+  er_stack_push ();
+  (void) net_client_request_internal (request, argbuf, argsize, NULL, 0, NULL, 0, NULL, 0, false);
+  er_stack_pop ();
 }
 
 #if defined(ENABLE_UNUSED_FUNCTION)
