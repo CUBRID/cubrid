@@ -6137,7 +6137,8 @@ oos_check_find_unreferenced_heads (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 	    }
 	  try
 	    {
-	      unreferenced_out.push_back ({ head, header.total_data_length });
+	      /* an OOS file holds no value of 2 GB or more; only an Internal LOB chain needs the INT64 length */
+	      unreferenced_out.push_back ({ head, (int) header.total_data_length });
 	    }
 	  catch (const std::bad_alloc &)
 	    {
