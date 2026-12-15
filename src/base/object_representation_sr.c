@@ -206,6 +206,7 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 
   VPID root_vpid;
   PAGE_PTR root;
+  BTREE_ROOT_HEADER *root_header = NULL;
   BTID_INT btid_int;
 
   or_rep = or_get_classrep (record, NULL_REPRID);
@@ -364,9 +365,16 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 	      (void) pgbuf_check_page_ptype (thread_p, root, PAGE_BTREE);
 #endif /* !NDEBUG */
 
+	      root_header = btree_get_root_header (thread_p, root);
+	      if (root_header == NULL)
+		{
+		  pgbuf_unfix_and_init (thread_p, root);
+		  goto error;
+		}
+
 	      /* construct BTID_INT structure */
 	      btid_int.sys_btid = &bt_statsp->btid;
-	      if (btree_glean_root_header_info (thread_p, root, &btid_int, true) != NO_ERROR)
+	      if (btree_glean_root_header_info (thread_p, root, root_header, &btid_int, true) != NO_ERROR)
 		{
 		  pgbuf_unfix_and_init (thread_p, root);
 		  goto error;
