@@ -2711,8 +2711,9 @@ struct qo_attr_under_expr_info
 };
 
 /*
- * qo_find_attr_under_expr () - parser_walk_tree () pre function: is the attribute an operand of an expression that
- *				computes a value (not a comparison or a logical connective)?
+ * qo_find_attr_under_expr () - parser_walk_tree () pre function: is the attribute an operand of an expression
+ *				     that computes a value (not a comparison or a logical connective)? A path
+ *				     attribute (PT_DOT_) matches an operand of the same path (pt_check_path_eq ())
  */
 static PT_NODE *
 qo_find_attr_under_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -2736,7 +2737,12 @@ qo_find_attr_under_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
   opd[2] = node->info.expr.arg3;
   for (k = 0; k < 3; k++)
     {
-      if (opd[k] != NULL && opd[k]->node_type == PT_NAME && pt_name_equal (parser, opd[k], info->attr))
+      if (opd[k] == NULL || opd[k]->node_type != info->attr->node_type)
+	{
+	  continue;
+	}
+      if (opd[k]->node_type == PT_NAME ? pt_name_equal (parser, opd[k], info->attr)
+	  : pt_check_path_eq (parser, opd[k], info->attr) == 0)
 	{
 	  info->found = true;
 	  *continue_walk = PT_STOP_WALK;
@@ -2744,6 +2750,49 @@ qo_find_attr_under_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	}
     }
   return node;
+}
+
+/*
+ * qo_keeps_bind_type () - CBRD-28825: can 'attr = ?' put the host variable in place of attr in the other terms?
+ *   return: false for a host variable bound with another type than attr when an expression of the WHERE clause
+ *	     computes with attr
+ *   parser(in):
+ *   attr(in): the reduced attribute
+ *   val(in): the reduceable constant
+ *   where(in): the terms of the WHERE clause
+ *
+ * Note: the copy of the host variable reads the bind's own value and type (its position's domain), while an
+ *   expression around attr keeps the domain attr gave it (a unary minus of NUMERIC(12,6)): the scan predicate then
+ *   computes with a value of another type than it was compiled for. A CHAR attr is not at risk: its copies read
+ *   the column's CHAR(n) from a position of their own (qo_bind_copy_domain ()). Where attr is compared as it is
+ *   (n = ? and n alone in the other terms), the copy is compared by its own type and the reduction stays. Keeping
+ *   the term unreduced gives up the derived sargs only; the equality still filters attr. attr is a column (PT_NAME)
+ *   or a path to one (PT_DOT_, o.r.n), which the reduction substitutes in the same way.
+ */
+static bool
+qo_keeps_bind_type (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val, PT_NODE * where)
+{
+  QO_ATTR_UNDER_EXPR_INFO info;
+  TP_DOMAIN *domain;
+  DB_TYPE bind_type;
+
+  if (val->node_type != PT_HOST_VAR || (attr->node_type != PT_NAME && attr->node_type != PT_DOT_)
+      || attr->type_enum == PT_TYPE_CHAR)
+    {
+      return true;
+    }
+  domain = (val->info.host_var.var_type == PT_HOST_IN && val->info.host_var.index >= 0)
+    ? pt_host_var_position_domain (parser, val->info.host_var.index) : NULL;
+  bind_type = (domain != NULL) ? TP_DOMAIN_TYPE (domain) : pt_type_enum_to_db (val->type_enum);
+  if (bind_type == pt_type_enum_to_db (attr->type_enum))
+    {
+      return true;
+    }
+
+  info.attr = attr;
+  info.found = false;
+  (void) parser_walk_tree (parser, where, qo_find_attr_under_expr, &info, NULL, NULL);
+  return !info.found;
 }
 
 /*
@@ -2930,8 +2979,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		}
 	      if (qo_is_reduceable_const (arg2))
 		{
-		  if (!qo_is_exact_compare_const (parser, arg1, arg2)
-		      || !qo_keeps_attr_type (parser, arg1, arg2, *orgp))
+		  if (!qo_is_exact_compare_const (parser, arg1, arg2) || !qo_keeps_attr_type (parser, arg1, arg2, *orgp)
+		      || !qo_keeps_bind_type (parser, arg1, arg2, *orgp))
 		    {
 		      continue;
 		    }
