@@ -282,6 +282,8 @@ public class ExecuteThread extends Thread {
                     }
                 } finally {
                     ctx = null;
+                    /* a routine may return with the interrupt status set; it must not end this loop */
+                    Thread.interrupted();
                 }
             }
         } finally {
