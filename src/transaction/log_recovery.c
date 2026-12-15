@@ -117,6 +117,10 @@ static void log_recovery_2pc_restore_unique_stats (THREAD_ENTRY * thread_p);
 static int log_recovery_2pc_restore_tran_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static int log_recovery_2pc_read_redo_data (THREAD_ENTRY * thread_p, log_reader & reader, LOG_RCVINDEX rcvindex,
 					    LOG_ZIP * zip, bool * found);
+static int log_recovery_2pc_find_prepare (log_reader & reader, const LOG_TDES * tdes, LOG_LSA * prepare_lsa,
+					  LOG_LSA * before_prepare_lsa);
+static void log_recovery_2pc_restore_saved_spaces (THREAD_ENTRY * thread_p);
+static int log_recovery_2pc_restore_tran_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_recovery_2pc_restore_prev_versions (THREAD_ENTRY * thread_p);
 static void log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_TDES * tdes,
 							 LOG_PAGE * log_page);
@@ -464,7 +468,7 @@ log_rv_redo_record (THREAD_ENTRY * thread_p, log_reader & log_pgptr_reader,
   /* Note the the data page rcv->pgptr has been fetched by the caller */
 
   if (log_rv_get_unzip_and_diff_redo_log_data
-      (thread_p, log_pgptr_reader, rcv, undo_length, undo_data, redo_unzip) != NO_ERROR)
+      (thread_p, log_pgptr_reader, rcv, RV_NOT_DEFINED, undo_length, undo_data, redo_unzip) != NO_ERROR)
     {
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_redo_record");
       return;
@@ -718,6 +722,7 @@ log_rv_get_unzip_log_data (THREAD_ENTRY * thread_p, int length, log_reader & log
  *   length(in): log data size
  *   log_reader(in/out):
  *   rcv(in/out): Recovery structure for recovery function
+ *   rcvindex(in): recovery index of the log record; needed only with undo data
  *   undo_length(in): undo data length
  *   undo_data(in): undo data
  *   redo_unzip(out): extracted redo data; required to be passed by address because
@@ -730,7 +735,8 @@ log_rv_get_unzip_log_data (THREAD_ENTRY * thread_p, int length, log_reader & log
  */
 int
 log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & log_pgptr_reader,
-					 LOG_RCV * rcv, int undo_length, const char *undo_data, LOG_ZIP & redo_unzip)
+					 LOG_RCV * rcv, LOG_RCVINDEX rcvindex, int undo_length, const char *undo_data,
+					 LOG_ZIP & redo_unzip)
 {
   bool is_zip = false;
   LOG_ZIP *local_unzip_ptr = nullptr;
@@ -745,7 +751,13 @@ log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & l
     {
       if (undo_length > 0 && undo_data != nullptr)
 	{
-	  (void) log_diff (undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data);
+	  if (!log_diff (rcvindex, undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data))
+	    {
+	      /* the writer does not make such a diff: the log is corrupted */
+	      assert (false);
+	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_get_unzip_and_diff_redo_log_data");
+	      return ER_FAILED;
+	    }
 	}
     }
   // *INDENT-OFF*
@@ -2006,6 +2018,19 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
       /* Copy the data */
       logpb_copy_from_log (thread_p, (char *) area, size, log_lsa, log_page_p);
       chkpt_trans = (LOG_INFO_CHKPT_TRANS *) area;
+    }
+
+  /* Grow the table at once for the transactions of the checkpoint, rather than a quarter at a time as each is found:
+   * the in-doubt 2PC branches a restart restores can be many more than the indices the table starts with. */
+  if (logtb_rv_keep_free_indices (thread_p, chkpt.ntrans) != NO_ERROR)
+    {
+      if (area != NULL)
+	{
+	  free_and_init (area);
+	}
+
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
+      return ER_FAILED;
     }
 
   /* Add the transactions to the transaction table */
@@ -3661,30 +3686,16 @@ log_recovery_2pc_restore_tran_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * 
   log_reader reader (LOG_CS_FORCE_USE);
   // *INDENT-ON*
   LOG_RECORD_HEADER rec_header;
-  LOG_LSA lsa, prepare_lsa = LSA_INITIALIZER;
+  LOG_LSA lsa, prepare_lsa;
   LOG_ZIP *zip;
   BTID btid;
   bool found;
-  int error_code = NO_ERROR;
+  int error_code;
 
-  for (lsa = tdes->tail_lsa; !LSA_ISNULL (&lsa); lsa = rec_header.prev_tranlsa)
+  error_code = log_recovery_2pc_find_prepare (reader, tdes, &prepare_lsa, &lsa);
+  if (error_code != NO_ERROR || LSA_ISNULL (&prepare_lsa) || LSA_ISNULL (&lsa))
     {
-      if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
-	{
-	  return ER_FAILED;
-	}
-      // *INDENT-OFF*
-      rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
-      // *INDENT-ON*
-      if (rec_header.type == LOG_2PC_PREPARE)
-	{
-	  prepare_lsa = lsa;
-	  break;
-	}
-    }
-  if (LSA_ISNULL (&prepare_lsa) || LSA_ISNULL (&rec_header.prev_tranlsa))
-    {
-      return NO_ERROR;
+      return error_code;
     }
 
   zip = log_zip_alloc (IO_PAGESIZE);
@@ -3694,7 +3705,7 @@ log_recovery_2pc_restore_tran_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * 
     }
 
   /* the record before the prepare */
-  if (reader.set_lsa_and_fetch_page (rec_header.prev_tranlsa) != NO_ERROR)
+  if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
     {
       error_code = ER_FAILED;
       goto end;
@@ -3751,6 +3762,142 @@ log_recovery_2pc_restore_tran_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * 
     }
 
 end:
+  log_zip_free (zip);
+  return error_code;
+}
+
+/*
+ * log_recovery_2pc_find_prepare - find the prepare record of an in-doubt transaction
+ *
+ * return: error code
+ *
+ *   reader(in/out):
+ *   tdes(in): in-doubt transaction
+ *   prepare_lsa(out): LSA of its prepare record, null when it has none
+ *   before_prepare_lsa(out): LSA of the record it logged before the prepare record, null when none
+ */
+static int
+log_recovery_2pc_find_prepare (log_reader & reader, const LOG_TDES * tdes, LOG_LSA * prepare_lsa,
+			       LOG_LSA * before_prepare_lsa)
+{
+  LOG_RECORD_HEADER rec_header;
+  LOG_LSA lsa;
+
+  LSA_SET_NULL (prepare_lsa);
+  LSA_SET_NULL (before_prepare_lsa);
+
+  for (lsa = tdes->tail_lsa; !LSA_ISNULL (&lsa); lsa = rec_header.prev_tranlsa)
+    {
+      if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      // *INDENT-OFF*
+      rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
+      // *INDENT-ON*
+      if (rec_header.type == LOG_2PC_PREPARE)
+	{
+	  *prepare_lsa = lsa;
+	  *before_prepare_lsa = rec_header.prev_tranlsa;
+	  break;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * log_recovery_2pc_restore_saved_spaces - give the in-doubt transactions back the space they saved for their undo
+ *
+ * Note: Other transactions cannot take the space a transaction freed on a page until it ends, so that its rollback
+ *       can put the old records back. The saved space lives only in memory, and its prepare logged it
+ *       (log_2pc_log_saved_spaces). A prepare logged without that record (older version) saves no space after the
+ *       restart, as before. A malformed entry or a failure to allocate keeps the space restored before it; that space
+ *       is released with the transaction like the rest. A log page that cannot be read and a failure to copy or unzip
+ *       the data of the record stop the restart, as everywhere else in recovery.
+ */
+static void
+log_recovery_2pc_restore_saved_spaces (THREAD_ENTRY * thread_p)
+{
+  int i;
+
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+    {
+      LOG_TDES *tdes = LOG_FIND_TDES (i);
+
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->state == TRAN_UNACTIVE_2PC_PREPARE)
+	{
+	  if (log_recovery_2pc_restore_tran_saved_spaces (thread_p, tdes) != NO_ERROR)
+	    {
+	      /* The error is in the error log. The restart completes, but a rollback of this transaction may not find
+	       * room for its old records, as in an older version. */
+	      er_log_debug (ARG_FILE_LINE, "log_recovery_2pc_restore_saved_spaces: trid = %d, gtrid = %d goes on"
+			    " without all of its saved space\n", tdes->trid, tdes->gtrid);
+	      er_clear ();
+	    }
+	}
+    }
+}
+
+/*
+ * log_recovery_2pc_restore_tran_saved_spaces - restore the saved space of one in-doubt transaction
+ *
+ * return: error code
+ */
+static int
+log_recovery_2pc_restore_tran_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  // *INDENT-OFF*
+  log_reader reader (LOG_CS_FORCE_USE);
+  // *INDENT-ON*
+  LOG_RECORD_HEADER rec_header;
+  LOG_LSA lsa, prepare_lsa;
+  LOG_ZIP *zip;
+  bool found = false;
+  int i, error_code;
+
+  error_code = log_recovery_2pc_find_prepare (reader, tdes, &prepare_lsa, &lsa);
+  if (error_code != NO_ERROR || LSA_ISNULL (&prepare_lsa))
+    {
+      return error_code;
+    }
+
+  zip = log_zip_alloc (IO_PAGESIZE);
+  if (zip == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  /* The prepare logs the record right before the prepare record, or right before the unique statistics record that
+   * it logs right before the prepare record. */
+  for (i = 0; i < 2 && !found && !LSA_ISNULL (&lsa); i++)
+    {
+      if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
+	{
+	  error_code = ER_FAILED;
+	  break;
+	}
+      // *INDENT-OFF*
+      rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
+      // *INDENT-ON*
+      if (rec_header.type != LOG_REDO_DATA)
+	{
+	  break;
+	}
+      error_code = log_recovery_2pc_read_redo_data (thread_p, reader, RVSP_2PC_SAVED_SPACES, zip, &found);
+      if (error_code != NO_ERROR)
+	{
+	  break;
+	}
+      lsa = rec_header.prev_tranlsa;
+    }
+
+  if (error_code == NO_ERROR && found)
+    {
+      error_code = spage_rv_2pc_restore_saved_spaces (thread_p, tdes->trid, &tdes->first_save_entry, zip->log_data,
+						      zip->data_length);
+    }
+
   log_zip_free (zip);
   return error_code;
 }
@@ -4550,6 +4697,7 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
   log_recovery_2pc_reactivate_mvccids (thread_p);
   log_recovery_2pc_restore_prev_versions (thread_p);
   log_recovery_2pc_restore_unique_stats (thread_p);
+  log_recovery_2pc_restore_saved_spaces (thread_p);
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_PHASE_FINISHING_UP, 1, "REDO");
 

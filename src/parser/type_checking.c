@@ -248,6 +248,7 @@ static PT_NODE *pt_eval_opt_type (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_TYPE_ENUM pt_common_type_op (PT_TYPE_ENUM t1, PT_OP_TYPE op, PT_TYPE_ENUM t2);
 static int pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_OP_TYPE op,
 			       PT_TYPE_ENUM common_type, PT_NODE * node);
+static int pt_coerce_continued_case (PARSER_CONTEXT * parser, PT_NODE * prev, PT_TYPE_ENUM common_type);
 static int pt_check_and_coerce_to_time (PARSER_CONTEXT * parser, PT_NODE * src);
 static int pt_check_and_coerce_to_date (PARSER_CONTEXT * parser, PT_NODE * src);
 static int pt_coerce_str_to_time_date_utime_datetime (PARSER_CONTEXT * parser, PT_NODE * src,
@@ -7364,8 +7365,9 @@ pt_false_where (PARSER_CONTEXT * parser, PT_NODE * node)
 
       for (from = node->info.query.q.select.from; from; from = from->next)
 	{
-	  /* exclude outer join spec from folding */
+	  /* exclude outer join spec from folding, and the inner of an ANTI JOIN: no inner row keeps every outer row */
 	  if (from->info.spec.join_type == PT_JOIN_LEFT_OUTER || from->info.spec.join_type == PT_JOIN_RIGHT_OUTER
+	      || from->info.spec.join_type == PT_JOIN_ANTI
 	      || (from->next
 		  && ((from->next->info.spec.join_type == PT_JOIN_LEFT_OUTER)
 		      || (from->next->info.spec.join_type == PT_JOIN_RIGHT_OUTER))))
@@ -9761,6 +9763,76 @@ pt_get_common_datetime_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM common_type, 
 }
 
 /*
+ * pt_coerce_continued_case () - cast the THEN of each continued case and the ELSE of a CASE or DECODE chain to the
+ *				 common type
+ *   return: NO_ERROR on success, ER_FAILED on error
+ *   parser(in):
+ *   prev(in/out): the case whose arg2 is cast, the whole case first
+ *   common_type(in): the type of the whole case
+ *
+ * Note: a continued case takes the common type and the domain of its cast THEN on the way down. One whose THEN is
+ *	 NULL takes, on the way back, the domain of its other side cast below, as pt_to_compatible_cast () gives a set
+ *	 operation the domain of its operand.
+ */
+static int
+pt_coerce_continued_case (PARSER_CONTEXT * parser, PT_NODE * prev, PT_TYPE_ENUM common_type)
+{
+  PT_NODE *nextcase = prev->info.expr.arg2;
+  PT_NODE *next_arg1;
+  PT_TYPE_ENUM next_arg1_type;
+
+  if (nextcase == NULL || nextcase->type_enum == common_type || nextcase->type_enum == PT_TYPE_NULL)
+    {
+      return NO_ERROR;
+    }
+
+  if (nextcase->node_type != PT_EXPR || (nextcase->info.expr.op != PT_CASE && nextcase->info.expr.op != PT_DECODE))
+    {
+      /* cast nextcase to common type */
+      if (pt_coerce_expression_argument (parser, prev, &nextcase, common_type, NULL) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      prev->info.expr.arg2 = nextcase;
+      return NO_ERROR;
+    }
+
+  /* cast nextcase->arg1 to common type; a NULL THEN is left as it is */
+  next_arg1 = nextcase->info.expr.arg1;
+  next_arg1_type = next_arg1->type_enum;
+  if (next_arg1_type != common_type)
+    {
+      if (pt_coerce_expression_argument (parser, nextcase, &next_arg1, common_type, NULL) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      nextcase->info.expr.arg1 = next_arg1;
+      /* nextcase was already evaluated and may have a data_type set. We need to replace it with the
+       * cast data_type */
+      nextcase->type_enum = common_type;
+      if (nextcase->data_type)
+	{
+	  parser_free_tree (parser, nextcase->data_type);
+	}
+      /* set it even if nextcase had none; constant folding casts nextcase to it */
+      nextcase->data_type = parser_copy_tree_list (parser, next_arg1->data_type);
+    }
+
+  if (pt_coerce_continued_case (parser, nextcase, common_type) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  if (next_arg1_type == PT_TYPE_NULL && nextcase->info.expr.arg2 != NULL)
+    {
+      /* a NULL THEN does not type nextcase: it takes the domain of its other side, cast by now */
+      nextcase->data_type = parser_copy_tree_list (parser, nextcase->info.expr.arg2->data_type);
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * pt_eval_expr_type () -
  *   return:
  *   parser(in):
@@ -11382,58 +11454,14 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
       if (arg2_type != common_type)
 	{
 	  /* arg2 is a case list, we need to walk it and cast all arguments */
-	  PT_NODE *nextcase = arg2;
-	  PT_NODE *prev = node;
-	  while (nextcase)
+	  if (pt_coerce_continued_case (parser, node, common_type) != NO_ERROR)
 	    {
-	      if (nextcase->type_enum == common_type || nextcase->type_enum == PT_TYPE_NULL)
-		{
-		  break;
-		}
-
-	      if (nextcase->node_type == PT_EXPR
-		  && (nextcase->info.expr.op == PT_CASE || nextcase->info.expr.op == PT_DECODE))
-		{
-		  /* cast nextcase->arg1 to common type */
-		  PT_NODE *next_arg1 = nextcase->info.expr.arg1;
-		  PT_TYPE_ENUM next_arg1_type = next_arg1->type_enum;
-		  if (next_arg1_type != common_type && next_arg1_type != PT_TYPE_NULL)
-		    {
-		      if (pt_coerce_expression_argument (parser, nextcase, &next_arg1, common_type, NULL) != NO_ERROR)
-			{
-			  /* abandon implicit casting and return error */
-			  node->type_enum = PT_TYPE_NONE;
-			  goto error;
-			}
-		      nextcase->info.expr.arg1 = next_arg1;
-		      /* nextcase was already evaluated and may have a data_type set. We need to replace it with the
-		       * cast data_type */
-		      nextcase->type_enum = common_type;
-		      if (nextcase->data_type)
-			{
-			  parser_free_tree (parser, nextcase->data_type);
-			}
-		      /* set it even if nextcase had none; constant folding casts nextcase to it */
-		      nextcase->data_type = parser_copy_tree_list (parser, next_arg1->data_type);
-		    }
-		  /* set nextcase to nextcase->arg2 and continue */
-		  prev = nextcase;
-		  nextcase = nextcase->info.expr.arg2;
-		  continue;
-		}
-	      else
-		{
-		  /* cast nextcase to common type */
-		  if (pt_coerce_expression_argument (parser, prev, &nextcase, common_type, NULL) != NO_ERROR)
-		    {
-		      /* abandon implicit casting and return error */
-		      node->type_enum = PT_TYPE_NONE;
-		      goto error;
-		    }
-		  prev->info.expr.arg2 = nextcase;
-		  nextcase = NULL;
-		}
+	      /* abandon implicit casting and return error */
+	      node->type_enum = PT_TYPE_NONE;
+	      goto error;
 	    }
+	  /* re-read arg2 to include the wrapped cast, as arg1 is above */
+	  arg2 = node->info.expr.arg2;
 	}
       break;
 
@@ -19586,11 +19614,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	case PT_INCR:
 	case PT_DECR:
 	  {
-	    PT_NODE *entity = NULL, *top, *spec;
+	    PT_NODE *entity = NULL, *spec;
 	    PT_NODE *dtype;
 	    const char *attr_name;
 	    SEMANTIC_CHK_INFO *sc_info = (SEMANTIC_CHK_INFO *) arg;
-	    int attrid, shared;
+	    int attrid, shared, error, save;
 	    DB_DOMAIN *dom;
 
 	    /* add an argument, oid of instance to do increment */
@@ -19610,24 +19638,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		    goto end;
 		  }
 
-		if (sc_info && (top = sc_info->top_node) && (top->node_type == PT_SELECT))
+		spec = (sc_info != NULL && sc_info->top_node != NULL)
+		  ? pt_find_click_counter_spec (parser, sc_info->top_node, opd1) : NULL;
+		if (spec != NULL)
 		  {
-		    /* if given top node, find domain class, and check if it is a derived class */
-		    spec = pt_find_entity (parser, top->info.query.q.select.from, opd1->info.name.spec_id);
-		    if (spec)
-		      {
-			entity = spec->info.spec.entity_name;
-		      }
-		  }
-		else
-		  {
-		    entity = pt_name (parser, opd1->info.name.resolved);
-		    if (entity == NULL)
-		      {
-			has_error = true;
-			goto end;
-		      }
-		    entity->info.name.db_object = db_find_class (entity->info.name.original);
+		    entity = spec->info.spec.entity_name;
 		  }
 
 		if (entity == NULL || entity->info.name.db_object == NULL)
@@ -19697,7 +19712,12 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		goto end;
 	      }
 
-	    if (sm_att_info (entity->info.name.db_object, attr_name, &attrid, &dom, &shared, 0) < 0)
+	    /* mq_translate_tree () checks the authorization of the target as UPDATE does, and a view user may lack it on
+	     * the base class */
+	    AU_SAVE_AND_DISABLE (save);
+	    error = sm_att_info (entity->info.name.db_object, attr_name, &attrid, &dom, &shared, 0);
+	    AU_RESTORE (save);
+	    if (error < 0)
 	      {
 		has_error = true;
 		goto end;
@@ -20841,6 +20861,8 @@ pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANT
     {
       result = parser_walk_tree (parser, *tree, pt_fold_constants_outside_query_pre, &spec_list,
 				 pt_fold_constants_outside_query_post, sc_info_ptr);
+      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them */
+      parser_free_tree (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -20924,6 +20946,9 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
       PT_NODE *spec_list = NULL;
       /* do constant folding */
       result = parser_walk_tree (parser, *tree, pt_fold_constants_pre, &spec_list, pt_fold_constants_post, sc_info_ptr);
+      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them, and a recompilation
+       * (a BIND_SENSITIVE replan of UPDATE or DELETE) would add them to the parser memory again */
+      parser_free_tree (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -22684,21 +22709,20 @@ pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NOD
 
       if (is_collection_of_collection)
 	{
-	  /* go through the elements of the collection and check their collations */
-	  while (current_set_node != NULL)
-	    {
-	      status_inner_collection =
-		pt_get_collation_of_collection (parser, current_set_node, coll_infer, true, &first_element);
+	  /* the elements of the collection and their collations: pt_get_collation_of_collection () goes through the
+	   * whole list from the node it gets, so one call from the head does it -- a call per element went through the
+	   * rest of the list again each time, N^2 / 2 nodes, most of the compile of an IN list of thousands of values
+	   * (CBRD-28751) */
+	  status_inner_collection =
+	    pt_get_collation_of_collection (parser, current_set_node, coll_infer, true, &first_element);
 
-	      if (status_inner_collection == HAS_COLLATION)
-		{
-		  has_collation = true;
-		}
-	      else if (status_inner_collection == ERROR_COLLATION)
-		{
-		  goto error;
-		}
-	      current_set_node = current_set_node->next;
+	  if (status_inner_collection == HAS_COLLATION)
+	    {
+	      has_collation = true;
+	    }
+	  else if (status_inner_collection == ERROR_COLLATION)
+	    {
+	      goto error;
 	    }
 	}
       else
@@ -22813,6 +22837,11 @@ pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NOD
 	{
 	  coll_infer->coerc_level = PT_COLLATION_L1_COERC;
 	}
+      break;
+
+    case PT_DATA_TYPE:
+      /* the data type of a collection element that is a collection: the caller, pt_get_collation_of_collection (),
+       * reads only its collation and codeset */
       break;
 
     default:
