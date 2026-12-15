@@ -8350,8 +8350,6 @@ static SM_CONSTRAINT_COMPATIBILITY
 classobj_check_index_compatibility (SM_CLASS_CONSTRAINT * constraints, const DB_CONSTRAINT_TYPE constraint_type,
 				    const SM_CLASS_CONSTRAINT * existing_con, SM_CLASS_CONSTRAINT ** primary_con)
 {
-  SM_CONSTRAINT_COMPATIBILITY ret;
-
   /* only one primary key is allowed in a table. */
   if (constraint_type == DB_CONSTRAINT_PRIMARY_KEY)
     {

@@ -1654,7 +1654,6 @@ obt_assign (OBJ_TEMPLATE * template_ptr, SM_ATTRIBUTE * att, int base_assignment
   DB_VALUE *actual, base_value;
   const char *base_name;
   DB_AUTH auth;
-  DB_OBJECT *object;
 
   db_make_null (&base_value);
 
@@ -1713,7 +1712,6 @@ obt_assign (OBJ_TEMPLATE * template_ptr, SM_ATTRIBUTE * att, int base_assignment
     }
 
   /* check assignment validity */
-  object = OBT_BASE_OBJECT (template_ptr);
   actual = obt_check_assignment (att, value, valid, template_ptr->force_check_not_null);
   if (actual == NULL)
     {

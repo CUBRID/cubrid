@@ -576,7 +576,7 @@ send:
     cubmethod::query_handler *query_handler = get_query_handler_by_query_id (query_id);
     if (query_handler)
       {
-	const query_result &qresult = query_handler->get_result();
+	(void) query_handler->get_result ();
 
 	make_outresult_info info;
 	query_handler->set_prepare_column_list_info (info.column_infos);
@@ -637,8 +637,6 @@ send:
   int
   callback_handler::oid_get (packing_unpacker &unpacker)
   {
-    int error = NO_ERROR;
-
     oid_get_request request;
     request.unpack (unpacker);
 

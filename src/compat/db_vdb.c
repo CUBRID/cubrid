@@ -2180,11 +2180,8 @@ db_compile_statement_local_internal (DB_SESSION * session)
       /* we don't actually have the statement which will be executed and we need to get some information about it from
        * the server */
       DB_PREPARE_SUBQUERY_INFO *subquery_info;
-      int i, num_query;
+      int num_query;
       int err = do_get_prepared_statement_info (session, stmt_ndx, &num_query, &subquery_info);
-
-      QUERY_ID query_id;
-      QFILE_LIST_ID *list_id;
 
       if (err != NO_ERROR)
 	{

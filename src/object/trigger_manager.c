@@ -3931,7 +3931,6 @@ tr_create_trigger (const char *name, DB_TRIGGER_STATUS status, double priority, 
   MOP owner = NULL;
   bool tr_object_map_added = false;
   bool has_savepoint = false;
-  int error = NO_ERROR;
 
   object = NULL;
 
@@ -3949,13 +3948,13 @@ tr_create_trigger (const char *name, DB_TRIGGER_STATUS status, double priority, 
   owner = owner_name[0] == '\0' ? Au_user : db_find_user (owner_name);
   if (owner == NULL)
     {
-      ERROR_SET_ERROR_1ARG (error, ER_AU_INVALID_USER, owner_name);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_USER, 1, owner_name);
       goto error;
     }
 
   if (!ws_is_same_object (owner, Au_user) && !au_is_dba_group_member (Au_user))
     {
-      ERROR_SET_ERROR (error, ER_TR_CREATE_NOT_ALLOWED);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TR_CREATE_NOT_ALLOWED, 0);
       goto error;
     }
 

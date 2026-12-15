@@ -447,7 +447,9 @@ void db_value_printer::describe_value (const db_value *value)
 void db_value_printer::describe_data (const db_value *value)
 {
   OID         *oid = 0;
+#if !defined(SERVER_MODE)
   db_object   *obj = 0;
+#endif
   db_monetary *money = 0;
   DB_SET      *set = 0;
   db_elo      *elo = 0;

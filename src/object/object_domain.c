@@ -3273,9 +3273,6 @@ tp_domain_cache (TP_DOMAIN * transient)
 {
   TP_DOMAIN *domain, **dlist;
   TP_DOMAIN *ins_pos = NULL;
-#if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
-  int rv;
-#endif /* SERVER_MODE */
 
   /* guard against a bad transient domain */
   if (transient == NULL || transient->type == NULL)
@@ -3329,7 +3326,7 @@ tp_domain_cache (TP_DOMAIN * transient)
    * second search stage: LOCK
    */
 #if defined (SERVER_MODE) || (defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER))
-  rv = pthread_mutex_lock (&tp_domain_cache_lock);	/* LOCK */
+  (void) pthread_mutex_lock (&tp_domain_cache_lock);	/* LOCK */
 
   /* locate the root of the cache list for domains of this type */
   dlist =
@@ -4009,16 +4006,15 @@ tp_domain_add (TP_DOMAIN ** dlist, TP_DOMAIN * domain)
 {
   int error = NO_ERROR;
   TP_DOMAIN *d, *found, *last;
-  DB_TYPE type_id;
 
   last = NULL;
-  type_id = TP_DOMAIN_TYPE (domain);
 
   for (d = *dlist, found = NULL; d != NULL && found == NULL; d = d->next)
     {
 #if 1
       /* >>>>> NEED MORE CONSIDERATION <<<<< do not check duplication must be rollback with tp_domain_match() */
 #else /* 0 */
+      DB_TYPE type_id = TP_DOMAIN_TYPE (domain);
       if (TP_DOMAIN_TYPE (d) == type_id)
 	{
 	  switch (type_id)
@@ -8265,13 +8261,10 @@ tp_infer_common_domain (TP_DOMAIN * arg1, TP_DOMAIN * arg2)
 
   if (need_to_domain_update)
     {
-      int arg1_prec, arg2_prec, arg1_scale, arg2_scale;
+      int arg1_prec, arg2_prec;
 
       arg1_prec = arg1->precision;
-      arg1_scale = arg1->scale;
-
       arg2_prec = arg2->precision;
-      arg2_scale = arg2->scale;
 
       if (arg1_prec == TP_FLOATING_PRECISION_VALUE || arg2_prec == TP_FLOATING_PRECISION_VALUE)
 	{

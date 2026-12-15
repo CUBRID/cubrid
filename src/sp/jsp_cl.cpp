@@ -122,8 +122,6 @@
 
 #define MAX_ARG_COUNT 64
 
-static int server_port = -1;
-static int call_cnt = 0;
 static bool is_prepare_call[MAX_CALL_COUNT] = { false, };
 
 static SP_TYPE_ENUM jsp_map_pt_misc_to_sp_type (PT_MISC_TYPE pt_enum);
@@ -1134,7 +1132,6 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 {
   int error = NO_ERROR;
   PT_NODE *method;
-  const char *method_name;
   if (!statement || ! (method = statement->info.method_call.method_name) || method->node_type != PT_NAME)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
@@ -1238,7 +1235,6 @@ jsp_drop_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
   const char *name;
   PT_MISC_TYPE type;
   PT_NODE *name_list, *p;
-  int i;
   int err = NO_ERROR;
 
   CHECK_MODIFICATION_ERROR ();
@@ -1252,7 +1248,7 @@ jsp_drop_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
   name_list = statement->info.sp.name;
   type = PT_NODE_SP_TYPE (statement);
 
-  for (p = name_list, i = 0; p != NULL; p = p->next)
+  for (p = name_list; p != NULL; p = p->next)
     {
       name = (char *) p->info.name.original;
       if (name == NULL || name[0] == '\0')
@@ -1481,13 +1477,11 @@ jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_nam
 static int
 jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement, bool is_system_generated)
 {
-  const char *decl = NULL, *comment = NULL;
+  const char *decl = NULL;
   char owner_name[DB_MAX_USER_LENGTH];
   owner_name[0] = '\0';
 
   PT_NODE *param_list, *p;
-  PT_TYPE_ENUM ret_type = PT_TYPE_NONE;
-  int lang;
   int err = NO_ERROR;
   bool has_savepoint = false;
 
@@ -2986,10 +2980,6 @@ exit_on_error:
 static int
 check_execute_authorization (const MOP sp_obj, const DB_AUTH au_type)
 {
-  int error = NO_ERROR;
-  MOP owner_mop = NULL;
-  DB_VALUE owner;
-
   if (au_type != DB_AUTH_EXECUTE)
     {
       return NO_ERROR;

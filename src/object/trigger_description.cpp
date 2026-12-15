@@ -241,7 +241,6 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
   const char *name;
   char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
   char trigger_owner_name[DB_MAX_USER_LENGTH] = { '\0' };
-  const char *trigger_name = NULL;
   const char *class_name = NULL;
   PARSER_CONTEXT *parser;
   PT_NODE **action_node = nullptr, **condition_node = nullptr;

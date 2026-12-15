@@ -4960,7 +4960,6 @@ setobj_size (COL * col)
 int
 setobj_cardinality (COL * col)
 {
-  int error;
   int card;
 
   if (col == NULL)
@@ -4969,7 +4968,7 @@ setobj_cardinality (COL * col)
       return (ER_OBJ_INVALID_ARGUMENTS);
     }
 
-  error = setobj_filter (col, 0, &card);
+  (void) setobj_filter (col, 0, &card);
   /* should be passing the error back up ! */
 
   return (card);
@@ -5560,7 +5559,6 @@ setobj_issome (DB_VALUE * value, COL * set, PT_OP_TYPE op, int do_coercion)
 {
   int status;
   int i;
-  int has_null = 0;
 
   if (DB_IS_NULL (value))
     {
@@ -5572,7 +5570,6 @@ setobj_issome (DB_VALUE * value, COL * set, PT_OP_TYPE op, int do_coercion)
       status = col_element_compare (value, INDEX (set, i), do_coercion, 0);
       if (status == DB_UNK)
 	{
-	  has_null = 1;
 	  continue;
 	}
       switch (op)

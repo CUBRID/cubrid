@@ -257,9 +257,6 @@ find_component (SM_TEMPLATE * template_, const char *name, int class_stuff)
 {
   SM_ATTRIBUTE *att, *attr_list;
   SM_METHOD *method, *method_list;
-  SM_COMPONENT *comp;
-
-  comp = NULL;
 
   /* check attributes */
   attr_list = (class_stuff ? template_->class_attributes : template_->attributes);
@@ -3924,17 +3921,13 @@ int
 smt_rename_method_file (SM_TEMPLATE * template_, const char *old_name, const char *new_name)
 {
   int error = NO_ERROR;
-  SM_METHOD_FILE *file, *prev, *found;
+  SM_METHOD_FILE *file, *found;
 
-  for (file = template_->method_files, prev = NULL, found = NULL; file != NULL && found == NULL; file = file->next)
+  for (file = template_->method_files, found = NULL; file != NULL && found == NULL; file = file->next)
     {
       if (strcmp (file->name, old_name) == 0)
 	{
 	  found = file;
-	}
-      else
-	{
-	  prev = file;
 	}
     }
 

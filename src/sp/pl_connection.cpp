@@ -343,7 +343,6 @@ namespace cubpl
 
     int res_size = 0;
     int nbytes;
-    int elapsed = 0;
 
     /* read data length */
     while (true)

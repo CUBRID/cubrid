@@ -105,8 +105,6 @@ namespace cubpl
 	return er_errid ();
       }
 
-    SESSION_ID sid = pl_session->get_id ();
-
     // get changed session parameters
     const std::vector<sys_param> &session_params = pl_session->obtain_session_parameters (m_stack->get_connection ());
 

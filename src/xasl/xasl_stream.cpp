@@ -131,7 +131,6 @@ stx_check_stream_range (THREAD_ENTRY *thread_p, const char *ptr, INT64 size)
 int
 stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_stream_size)
 {
-  size_t n;
   XASL_UNPACK_INFO *unpack_info;
   int head_offset, body_offset;
 
@@ -435,7 +434,6 @@ char *
 stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::column &jtc)
 {
   int temp_int;
-  XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
   ptr = or_unpack_int (ptr, &temp_int);
   jtc.m_function = (json_table_column_function) temp_int;
