@@ -874,6 +874,8 @@ css_send_reply_and_data_to_client_direct (CSS_CONN_ENTRY * conn, unsigned int ei
  *   reply_size(in): the size of the reply data.
  *   buffer(in): data buffer to queue for expected data.
  *   buffer_size(in): size of data buffer
+ *   deleter(in): frees the buffers after the send; when empty, the send copies what it cannot write at once,
+ *                so the caller keeps the buffers and may free them when this returns
  *
  * Note: This is to be used only by the server
  */

@@ -9745,10 +9745,13 @@ btree_get_statistics (BTID * btid, BTREE_STATS * stat_info)
       ptr = or_unpack_int (ptr, &stat_info->height);
       ptr = or_unpack_int64 (ptr, &stat_info->keys);
 
-      assert_release (stat_info->leafs > 0);
-      assert_release (stat_info->pages > 0);
-      assert_release (stat_info->height > 0);
-      assert_release (stat_info->keys >= 0);
+      if (status == NO_ERROR)
+	{
+	  assert_release (stat_info->leafs > 0);
+	  assert_release (stat_info->pages > 0);
+	  assert_release (stat_info->height > 0);
+	  assert_release (stat_info->keys >= 0);
+	}
     }
 
   return status;
@@ -9770,10 +9773,13 @@ btree_get_statistics (BTID * btid, BTREE_STATS * stat_info)
 
   success = btree_get_stats (thread_p, stat_info, STATS_WITH_SAMPLING);
 
-  assert_release (stat_info->leafs > 0);
-  assert_release (stat_info->pages > 0);
-  assert_release (stat_info->height > 0);
-  assert_release (stat_info->keys >= 0);
+  if (success == NO_ERROR)
+    {
+      assert_release (stat_info->leafs > 0);
+      assert_release (stat_info->pages > 0);
+      assert_release (stat_info->height > 0);
+      assert_release (stat_info->keys >= 0);
+    }
 
   exit_server (*thread_p);
 
@@ -11005,6 +11011,12 @@ es_posix_read_file (const char *path, void *buf, size_t count, off_t offset)
   char *ptr;
 
   reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (count == 0)
+    {
+      /* the server sends no data of size 0, so the reply data would be waited for forever */
+      return 0;
+    }
 
   request_size = DB_ALIGN (length_const_string (path, &strlen), MAX_ALIGNMENT) + OR_INT64_SIZE + OR_INT64_SIZE;
   request = (char *) malloc (request_size);
