@@ -265,12 +265,13 @@ static LF_ENTRY_DESCRIPTOR xcache_Entry_descriptor = {
 
 
 /* Recompile threshold: a plan is made again when the statistics say that a class it reads has changed by more than a
- * tenth since the plan was compiled, and by more than the minimum, so that a small class does not count for a few rows
- * or pages. A tenth and 50 rows are where PostgreSQL's autovacuum analyzes a table again, which invalidates the plans
- * that read it (autovacuum_analyze_scale_factor, autovacuum_analyze_threshold), and a tenth is where Oracle takes the
- * statistics of a table for stale (STALE_PERCENT). */
+ * fifth since the plan was compiled, plus the minimum, so that a small class does not count for a few rows or pages.
+ * PostgreSQL's autovacuum analyzes a table again, which invalidates the plans that read it, at a tenth and 50 rows
+ * (autovacuum_analyze_scale_factor, autovacuum_analyze_threshold), and Oracle takes the statistics of a table for stale
+ * at a tenth (STALE_PERCENT). A fifth is less often than these: a query that has plan variants compiles all of them
+ * again, and a smaller change seldom makes another plan better. */
 #define XCACHE_RT_TIMEDIFF_IN_SEC	360	/* an entry is checked once in 6 minutes at most */
-#define XCACHE_RT_CHANGE_RATIO		0.1
+#define XCACHE_RT_CHANGE_RATIO		0.2
 #define XCACHE_RT_MIN_ROWS		50
 #define XCACHE_RT_MIN_PAGES		10
 
@@ -1939,26 +1940,8 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	       * xcache_entry_free clears the list cache of every entry that still owns a hash
 	       * table, so the old entry has to let go of it.
 	       */
-	      if (to_be_recompiled->list_ht_no >= 0)
-		{
-		  assert ((*xcache_entry)->list_ht_no == -1);
-		  (*xcache_entry)->list_ht_no = to_be_recompiled->list_ht_no;
-		  to_be_recompiled->list_ht_no = -1;
+	      qfile_move_list_cache (thread_p, to_be_recompiled, *xcache_entry);
 
-		  /* The cached results' back-pointers (xcache_entry, query_string) still
-		   * reference the entry being recompiled; they are set only at creation
-		   * (qfile_add_list_cache_entry) and the old entry is about to be freed --
-		   * without the reassignment every one of them dangles, and the eviction
-		   * path would write through them into recycled memory. */
-		  if (qfile_reassign_list_cache_owner (thread_p, (*xcache_entry)->list_ht_no, *xcache_entry)
-		      != NO_ERROR)
-		    {
-		      /* could not re-point the results: drop them instead of leaving
-		       * dangling owners */
-		      (void) qfile_clear_list_cache (thread_p, *xcache_entry, true);
-		      (*xcache_entry)->list_ht_no = -1;
-		    }
-		}
 	      /* Hand the plan variants over too (bind_variant.h). The new entry inherits the old one's
 	       * time_stored, so it is the same generation: the variant keys and numbers clients hold
 	       * still name it, and an empty directory would hand those numbers out again for plans
@@ -2023,16 +2006,14 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	  cache_flag = (*xcache_entry)->xasl_id.cache_flag;
 	  if (cache_flag & XCACHE_ENTRY_MARK_DELETED)
 	    {
-	      /* Deleted? We certainly did not expect. */
-	      assert (false);
-	      xcache_log_error ("(recompile) entry is marked as deleted: \n"
-				XCACHE_LOG_ENTRY_TEXT ("entry") XCACHE_LOG_TRAN_TEXT,
-				XCACHE_LOG_ENTRY_ARGS (*xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
+	      /* Somebody who holds no lock on the classes (xcache_remove_by_sha1, xcache_remove_query) deleted the entry
+	       * after we found it. There is nothing to recompile: loop again to insert ours. */
+	      xcache_log ("(recompile) entry is marked as deleted: \n"
+			  XCACHE_LOG_ENTRY_TEXT ("entry") XCACHE_LOG_TRAN_TEXT,
+			  XCACHE_LOG_ENTRY_ARGS (*xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
 	      xcache_unfix (thread_p, *xcache_entry);
 	      *xcache_entry = NULL;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
-	      error_code = ER_QPROC_INVALID_XASLNODE;
-	      goto error;
+	      break;
 	    }
 	  if (cache_flag & (XCACHE_ENTRY_TO_BE_RECOMPILED | XCACHE_ENTRY_WAS_RECOMPILED))
 	    {
@@ -2577,7 +2558,7 @@ xcache_remove_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1)
 /*
  * xcache_remove_query () - Remove the base entry of a query and its bind-value plan variants, given any one of them.
  *
- * return	     : False if the query has no plan variants: nothing is removed.
+ * return	     : False if the query has no plan variants: nothing is removed. True if its entries are gone.
  * thread_p (in)     : Thread entry.
  * xcache_entry (in) : XASL cache entry, fixed by the caller.
  *
@@ -2592,6 +2573,12 @@ static bool
 xcache_remove_query (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
 {
   char sha1_query[45];
+
+  if (ATOMIC_INC_32 (&xcache_entry->xasl_id.cache_flag, 0) & XCACHE_ENTRY_MARK_DELETED)
+    {
+      /* Somebody removed it since the caller found it. What the cache has now may be the next generation. */
+      return true;
+    }
 
   xcache_entry_print_query_sha1 (xcache_entry, sha1_query);
   if (xcache_entry->bind_dir == NULL && xcache_entry_is_related_to_sha1 (xcache_entry, sha1_query))
