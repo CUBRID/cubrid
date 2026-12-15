@@ -2483,6 +2483,13 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   log_initialize (thread_p, boot_Db_full_name, log_path, log_prefix, from_backup, r_args);
 
+  error_code = disk_stab_cache_load_all_volumes (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto error;
+    }
+
   error_code = boot_after_copydb (thread_p);	// only does something if this is first boot after copydb
   if (error_code != NO_ERROR)
     {
@@ -3194,8 +3201,8 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   serial_flush_cache_pool (thread_p);
 #endif /* SA_MODE */
 
-  /* log_final () runs no checkpoint, so write the bestspace maps here: after the last heap change and while the vacuum
-   * master is up, as logging needs. A failure costs only space */
+  /* log_final () runs no checkpoint, so write the bestspace maps and the record estimates here: after the last heap
+   * change and while the vacuum master is up, as logging needs. A failure costs only space */
   error_code = heap_bestspace_checkpoint (thread_p, &bestspace_busy);
   if (error_code != NO_ERROR)
     {
@@ -4238,6 +4245,19 @@ xboot_copy (REFPTR (THREAD_ENTRY, thread_p), const char *from_dbname, const char
 
   assert (thread_p != NULL);
 
+#if defined (SA_MODE)
+  /* The copy starts with a new log, and its first boot resets the vacuum data (boot_after_copydb). Log blocks that the
+   * stand-alone vacuum at the restart of this database left for a later run (it stops at the first job that fails)
+   * would be lost in the copy, and with them their work, such as the OOS chains that an UPDATE dropped. A disabled
+   * vacuum leaves its work in the log on purpose, and the copy is made as before. */
+  if (!prm_get_bool_value (PRM_ID_DISABLE_VACUUM) && !vacuum_sa_is_complete ())
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_COPY_VACUUM_INCOMPLETE, 1, from_dbname);
+      error_code = ER_BO_COPY_VACUUM_INCOMPLETE;
+      goto error;
+    }
+#endif /* SA_MODE */
+
   /* If db_path and/or log_path are NULL find the defaults */
 
   if (new_db_path == NULL || fileof_vols_and_copypaths != NULL)
@@ -5176,8 +5196,10 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
   /* Create double write buffer if not already created. DWB creation must be done before first volume.
    * DWB file is created on log_path.
    */
-  if (dwb_create (thread_p, log_path, log_prefix) != NO_ERROR)
+  error_code = dwb_create (thread_p, log_path, log_prefix);
+  if (error_code != NO_ERROR)
     {
+      ASSERT_ERROR ();
       goto error;
     }
 

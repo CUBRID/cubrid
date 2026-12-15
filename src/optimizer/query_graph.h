@@ -849,6 +849,9 @@ struct qo_partition
    */
   QO_PLAN *plan;
 
+  /* the plan kept only to drive a GROUP BY skip (qo_plan_drives_groupby_skip_only ()), which the plan above is not */
+  QO_PLAN *groupby_skip_plan;
+
   /* the starting point of this partition's join_info vector that will be allocated. */
   int M_offset;
 
@@ -863,6 +866,7 @@ struct qo_partition
 #define QO_PARTITION_DEPENDENCIES(p)	(p)->dependencies
 #define QO_PARTITION_M_OFFSET(p)	(p)->M_offset
 #define QO_PARTITION_PLAN(p)		(p)->plan
+#define QO_PARTITION_GROUPBY_SKIP_PLAN(p)	(p)->groupby_skip_plan
 #define QO_PARTITION_IDX(p)		(p)->idx
 
 typedef enum
@@ -1010,6 +1014,11 @@ struct qo_env
    */
   QO_PLANNER *planner;
 
+  /* Saved unmerged candidate while qo_planner_search () plans the merged partitions, so qo_env_free () releases it if
+   * the second search aborts via longjmp. */
+  QO_PLAN *alt_plan;
+  QO_PLANNER *alt_planner;
+
   /*
    * A JMPBUF for aborting from fatal problems.  A fatal problem for
    * the optimizer isn't necessarily a fatal problem for anyone else,
@@ -1139,6 +1148,8 @@ extern void qo_eqclass_fprint_wrt (QO_EQCLASS *, BITSET *, FILE *);
 extern void qo_termset_fprint (QO_ENV *, BITSET *, FILE *);
 extern int qo_seg_width (QO_SEGMENT * seg);
 extern bool qo_is_equi_join_term (QO_TERM * term);
+extern QO_NODE *qo_multi_node_key_node (QO_TERM * term);
+extern bool qo_discover_partitions (QO_ENV * env, bool merge_multi_node_key);
 extern bool qo_expr_op_may_wait (PT_OP_TYPE op);
 extern bool qo_is_padding_on_cond_term (QO_TERM * term);
 extern bool qo_padding_on_cond_term_reaches (QO_TERM * term, QO_NODE * node);
