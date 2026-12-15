@@ -655,7 +655,8 @@ do_evaluate_default_expr_by_smclass (PARSER_CONTEXT * parser, SM_CLASS * smclass
 	      {
 		assert (!DB_IS_NULL (&parser->sys_epochtime));
 		assert (!DB_IS_NULL (&parser->sys_datetime));
-		error = db_unix_timestamp (&parser->sys_datetime, &default_value);
+		/* the epoch itself; the DATETIME clock would be read in the session time zone */
+		error = db_unix_timestamp (&parser->sys_epochtime, &default_value);
 		break;
 	      }
 	    case DB_DEFAULT_USER:
@@ -13738,7 +13739,9 @@ do_create_midxkey_from_values (const DB_VALUE * values[], int value_count, SM_CL
     {
       if (attr_count >= value_count)
 	{
+	  /* the caller reads a failure without an error as "no such key" */
 	  error = ER_OBJ_INVALID_ARGUMENTS;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
 	  goto error_return;
 	}
       val = (DB_VALUE *) values[attr_count];
@@ -13816,7 +13819,11 @@ do_create_midxkey_from_values (const DB_VALUE * values[], int value_count, SM_CL
       error = ER_FAILED;
       goto error_return;
     }
+  /* the attribute domains now belong to the multi-column domain (and, once cached, to the domain cache):
+   * error_return must not free them a second time */
+  setdomain = NULL;
   midxkey.domain = tp_domain_cache (midxkey.domain);
+  assert (midxkey.domain != NULL);
   assert (midxkey.domain->type->id <= DB_TYPE_LAST);
   midxkey.min_max_val.position = -1;
   midxkey.min_max_val.type = MIN_COLUMN;
