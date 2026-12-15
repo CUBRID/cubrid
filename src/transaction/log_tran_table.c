@@ -1031,10 +1031,13 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
   tdes->topops.max = 0;
   tdes->topops.last = -1;
   tdes->m_modified_classes.clear ();
+  tdes->m_written_serials.clear ();
   tdes->num_transient_classnames = 0;
   tdes->first_save_entry = NULL;
   tdes->lob_locator_root.init ();
   tdes->m_log_postpone_cache.reset ();
+  /* a new client inherits no return of the last one */
+  tdes->commit_batch_epoch = 0;
 }
 
 /*
@@ -1779,6 +1782,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 #endif
     }
   tdes->m_modified_classes.clear ();
+  tdes->m_written_serials.clear ();
 
   for (i = 0; i < tdes->cur_repl_record; i++)
     {
@@ -1957,6 +1961,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->snapshot_auth_epoch = 0;
 
   tdes->num_log_records_written = 0;
+  tdes->commit_batch_epoch = 0;
 
   tdes->mvccinfo.init ();
 
@@ -5346,9 +5351,9 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
 
   if (curr_mvcc_info->snapshot.pinned)
     {
-      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The transaction
-       * looks active until the caller changes its state, so unpinning the snapshot, before the transaction holds
-       * vacuum back no more and resets the snapshot, is what tells xlogtb_import_mvcc_snapshot () that it ends. */
+      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The state check of
+       * xlogtb_import_mvcc_snapshot () does not order an import with the end of the transaction; unpinning the
+       * snapshot under the share lock, before the transaction holds vacuum back no more and resets it, does. */
       mvcc_table->lock_snapshot_share ();
       curr_mvcc_info->snapshot.pinned = false;
       mvcc_table->unlock_snapshot_share ();
@@ -5365,11 +5370,6 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
     }
   else
     {
-      if (committed && logtb_tran_update_all_global_unique_stats (thread_p) != NO_ERROR)
-	{
-	  assert (false);
-	}
-
       /* atomic set transaction lowest active MVCCID */
       log_Gl.mvcc_table.reset_transaction_lowest_active (tran_index);
     }
@@ -6122,6 +6122,7 @@ logtb_get_global_unique_stats_entry (THREAD_ENTRY * thread_p, BTID * btid, bool 
   LF_TRAN_ENTRY *t_entry = thread_get_tran_entry (thread_p, THREAD_TS_GLOBAL_UNIQUE_STATS);
   GLOBAL_UNIQUE_STATS *stats = NULL;
   long long num_oids, num_nulls, num_keys;
+  int inserted = 0;
 
   assert (btid != NULL);
 
@@ -6150,12 +6151,14 @@ logtb_get_global_unique_stats_entry (THREAD_ENTRY * thread_p, BTID * btid, bool 
 	    }
 	}
       error_code =
-	lf_hash_find_or_insert (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, btid, (void **) &stats, NULL);
+	lf_hash_find_or_insert (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, btid, (void **) &stats,
+				&inserted);
       if (error_code != NO_ERROR || stats == NULL)
 	{
 	  return NULL;
 	}
-      if (load_at_creation)
+      /* an entry another thread created since the find already holds that thread's update */
+      if (load_at_creation && inserted)
 	{
 	  stats->unique_stats.num_oids = num_oids;
 	  stats->unique_stats.num_nulls = num_nulls;
@@ -6508,7 +6511,8 @@ logtb_collect_local_clients (int **local_clients_pids)
   for (i = 0, num_client = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes != NULL && tdes->client.process_id > 0 && !tdes->client.host_name.empty ()
+      /* a freed index keeps the client of its last transaction until it is assigned again */
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->client.process_id > 0 && !tdes->client.host_name.empty ()
 	  && (strcmp (tdes->client.get_host_name (), boot_Host_name) == 0
 	      || strcmp (tdes->client.get_host_name (), "localhost") == 0))
 	{
@@ -7612,6 +7616,7 @@ log_tdes::copy_to (LOG_TDES & dest) const
   this->m_multiupd_stats.copy_to (dest.m_multiupd_stats);	// multi_index_unique_stats
   REPLACE_COPY_2_DEST (dest, interrupt);	// sig_atomic_t
   REPLACE_COPY_2_DEST (dest, m_modified_classes);	// tx_transient_class_registry
+  REPLACE_COPY_2_DEST (dest, m_written_serials);
   REPLACE_COPY_2_DEST (dest, num_transient_classnames);
   REPLACE_COPY_2_DEST (dest, num_repl_records);
   REPLACE_COPY_2_DEST (dest, cur_repl_record);
