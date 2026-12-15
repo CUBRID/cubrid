@@ -6298,7 +6298,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
   LK_WFG_EDGE *edge;
   int victim_tran_index;
   int tran_log_count, victim_tran_log_count;
-  bool is_front_waiter, victim_is_front_waiter = false;
+  bool two_tran_cycle, is_front_waiter, victim_is_front_waiter = false;
 
   /* simple notation */
   TWFG_node = lk_Gl.TWFG_node;
@@ -6397,6 +6397,8 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
    * abort cuts the cycle (lock_is_row_front_waiter ()). 4) Prefer a transaction does not have victim priority.
    * 5) Prefer a transaction has written less log records. 6) Prefer a transaction with a closer timeout. 7) Prefer the
    * youngest transaction. */
+  /* in a cycle of two, the front waiter holds the row that its owner asks for: aborting either one cuts the cycle */
+  two_tran_cycle = (TWFG_node[s].ancestor == t);
 #if defined(CUBRID_DEBUG)
   num_WFG_nodes = tot_WFG_nodes;
   if (num_WFG_nodes > 20)
@@ -6435,7 +6437,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	  lk_Gl.victims[victim_count].tran_index = t;
 	  lk_Gl.victims[victim_count].tranid = tranid;
 	  lk_Gl.victims[victim_count].can_timeout = LK_CAN_TIMEOUT (logtb_find_wait_msecs (t));
-	  victim_is_front_waiter = lock_is_row_front_waiter (&TWFG_edge[TWFG_node[s].current]);
+	  victim_is_front_waiter = (!two_tran_cycle && lock_is_row_front_waiter (&TWFG_edge[TWFG_node[s].current]));
 	  lock_holder_found = true;
 	}
     }
@@ -6512,7 +6514,8 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	      victim_tranid = NULL_TRANID;
 	      lock_holder_found = true;
 	      can_timeout = LK_CAN_TIMEOUT (logtb_find_wait_msecs (v));
-	      is_front_waiter = lock_is_row_front_waiter (&TWFG_edge[TWFG_node[TWFG_node[v].ancestor].current]);
+	      is_front_waiter = (!two_tran_cycle
+				 && lock_is_row_front_waiter (&TWFG_edge[TWFG_node[TWFG_node[v].ancestor].current]));
 	      if (victim_tran_index == NULL_TRAN_INDEX)
 		{
 		  victim_tranid = tranid;
