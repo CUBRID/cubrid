@@ -2931,6 +2931,9 @@ disk_cache_remove_volume (THREAD_ENTRY * thread_p, VOLID volid)
   DKNSECTS nsect_total = 0, nsect_max = 0, nsect_free = 0;
   int error_code;
 
+  /* the sector-allocation snapshot must not answer for a volume that no longer exists */
+  disk_stab_cache_invalidate_vol (volid);
+
   if (purpose == DISK_UNKNOWN_PURPOSE)
     {
       /* not cached */
