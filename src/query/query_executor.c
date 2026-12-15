@@ -14829,7 +14829,9 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
    * stay in the row path without copying the outer row */
   if (scan_ok && !join_null
       && !(xasl->memoize_storage != NULL && !xasl->memoize_storage->is_disabled ()
-	   && (memo_has || (batch->n_rows > 0 && qexec_nl_batch_seen (batch, (unsigned int) xasl->memoize_storage->key_hash ())))))
+	   && (memo_has
+	       || (batch->n_rows > 0
+		   && qexec_nl_batch_seen (batch, (unsigned int) xasl->memoize_storage->key_hash ())))))
     {
       collected = true;
       collect_code = scan_index_nl_batch_collect (thread_p, s_id, &batch->oids, &batch->oid_alloc, batch->n_oids,
@@ -16317,8 +16319,7 @@ qexec_execute_scan_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 	{
 	  if (batch->next_row == batch->n_rows)
 	    {
-	      if (batch->hinted == 0 && !batch->saw_miss
-		  && (batch->checked > 1 || batch->n_oids * 2 < batch->n_rows))
+	      if (batch->hinted == 0 && !batch->saw_miss && (batch->checked > 1 || batch->n_oids * 2 < batch->n_rows))
 		{
 		  /* pages found in the buffer, or few lookups for its rows: start the next batch small again, while
 		   * keeping batching active for the rest of the statement once a heap page miss has occurred */
