@@ -226,9 +226,8 @@ qo_has_rownum_in_select (PARSER_CONTEXT * parser, PT_NODE * query)
 void
 qo_push_rownum_bound_to_derived (PARSER_CONTEXT * parser, PT_NODE * query)
 {
-  PT_NODE *spec, *subquery, *term, *arg1, *arg2, *sort, *bound = NULL;
+  PT_NODE *spec, *subquery, *term, *arg1, *arg2, *bound = NULL;
   PT_OP_TYPE op;
-  int pos;
 
   if (!PT_IS_SELECT (query) || query->info.query.q.select.where == NULL)
     {
@@ -266,25 +265,6 @@ qo_push_rownum_bound_to_derived (PARSER_CONTEXT * parser, PT_NODE * query)
       || (PT_IS_SELECT (subquery) && (subquery->info.query.q.select.hint & PT_HINT_QUERY_CACHE)))
     {
       return;
-    }
-
-  /* a DISTINCT UNION, INTERSECT or EXCEPT comes out sorted on all its columns, ascending with NULLs first, and its
-   * ORDER BY is not sorted again when it asks for that order (qexec_orderby_distinct_by_sorting ()), which
-   * FOR ORDERBY_NUM () would undo */
-  if (!PT_IS_SELECT (subquery) && subquery->info.query.all_distinct == PT_DISTINCT)
-    {
-      for (pos = 1, sort = subquery->info.query.order_by; sort != NULL; sort = sort->next, pos++)
-	{
-	  if (sort->info.sort_spec.pos_descr.pos_no != pos || sort->info.sort_spec.asc_or_desc != PT_ASC
-	      || pt_to_null_ordering (sort) != S_NULLS_FIRST)
-	    {
-	      break;
-	    }
-	}
-      if (sort == NULL)
-	{
-	  return;
-	}
     }
 
   /* ROWNUM of the derived table numbers its rows in the order they are read, which the bound may change as it may
