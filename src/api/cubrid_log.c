@@ -2287,8 +2287,8 @@ cubrid_log_make_log_item_list (int num_infos, int total_length, CUBRID_LOG_ITEM 
       if (tmp_positions == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for storing temporary log item positions (size : %d)\n",
-				     sizeof (uint64_t) * num_infos);
+				     "Malloc failed for storing temporary log item positions (size : %llu)\n",
+				     (unsigned long long) (sizeof (uint64_t) * num_infos));
 	}
       g_log_item_positions = tmp_positions;
 
