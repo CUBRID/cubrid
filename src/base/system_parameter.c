@@ -6392,8 +6392,12 @@ static void prm_tune_parameters (void);
 static int prm_compound_has_changed (SYSPRM_PARAM * prm, bool set_flag);
 static void prm_set_compound (SYSPRM_PARAM * param, const char **compound_param_values[], const int values_count,
 			      bool set_flag);
+#if !defined (SERVER_MODE)
 static int prm_get_next_param_value (char **data, char **prm, char **value);
+#endif
+#if defined (CS_MODE)
 static int sysprm_compare_values (SYSPRM_PARAM * prm);
+#endif
 static void sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM * prm);
 static SESSION_PARAM *sysprm_alloc_session_parameters (void);
 static SYSPRM_ERR sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check,
@@ -6422,6 +6426,8 @@ static void sysprm_free_replaced_values (void);
 
 #if defined (SERVER_MODE) || (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER))
 static SYSPRM_ERR sysprm_set_session_parameter_value (SESSION_PARAM * session_parameter, SYSPRM_VALUE value);
+#endif /* SERVER_MODE || (CS_MODE && MULTI_CONN_TO_A_SERVER) */
+#if defined (SERVER_MODE)
 static SYSPRM_ERR sysprm_set_session_parameter_default (SESSION_PARAM * session_parameter, PARAM_ID prm_id);
 #endif /* SERVER_MODE */
 #if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
@@ -11457,6 +11463,7 @@ prm_set_compound (SYSPRM_PARAM * param, const char **compound_param_values[], co
     }
 }
 
+#if !defined (SERVER_MODE)
 /*
  * prm_get_next_param_value - get next param=value token from a string
  *			      containing a "param1=val1;param2=val2..." list
@@ -11579,6 +11586,7 @@ cleanup:
 
   return err;
 }
+#endif /* !SERVER_MODE */
 
 /*
  * prm_get_name () - returns the name of a parameter
@@ -12950,7 +12958,9 @@ sysprm_set_session_parameter_value (SESSION_PARAM * session_parameter, SYSPRM_VA
 
   return PRM_ERR_NO_ERROR;
 }
+#endif /* SERVER_MODE || (CS_MODE && MULTI_CONN_TO_A_SERVER) */
 
+#if defined (SERVER_MODE)
 /*
  * sysprm_set_session_parameter_default - set session parameter value to default
  *
@@ -13002,8 +13012,9 @@ sysprm_set_session_parameter_default (SESSION_PARAM * session_parameter, PARAM_I
 
   return PRM_ERR_NO_ERROR;
 }
-#endif /* SERVER_MODE || (CS_MODE && MULTI_CONN_TO_A_SERVER) */
+#endif /* SERVER_MODE */
 
+#if defined (CS_MODE)
 /*
  * sysprm_compare_values () - compare two system parameter values
  *
@@ -13095,6 +13106,7 @@ sysprm_compare_values (SYSPRM_PARAM * prm)
 
   return 0;
 }
+#endif /* CS_MODE */
 
 /*
  * sysprm_set_sysprm_value_from_parameter () - set the value of sysprm_value
