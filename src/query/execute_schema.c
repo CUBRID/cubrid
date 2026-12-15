@@ -9114,6 +9114,7 @@ static int
 do_check_taken_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, TP_DOMAIN * domain, bool on_update)
 {
   PT_NODE *attribute, *data_type;
+  PT_TYPE_ENUM type;
   int error;
 
   if (tp_domain_match (att->domain, domain, TP_EXACT_MATCH))
@@ -9122,16 +9123,18 @@ do_check_taken_default (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, TP_DO
       return NO_ERROR;
     }
 
+  /* of a collection, the types of its elements, none if it has none */
+  type = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
   data_type = pt_domain_to_data_type (parser, domain);
   attribute = parser_new_node (parser, PT_ATTR_DEF);
-  if (data_type == NULL || attribute == NULL)
+  if ((data_type == NULL && !PT_IS_COLLECTION_TYPE (type)) || attribute == NULL)
     {
       parser_free_tree (parser, data_type);
       parser_free_tree (parser, attribute);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PT_NODE));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  attribute->type_enum = data_type->type_enum;
+  attribute->type_enum = type;
   attribute->data_type = data_type;
 
   if (on_update)

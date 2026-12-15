@@ -4285,20 +4285,33 @@ static PT_NODE *
 pt_cast_inherited_default (PARSER_CONTEXT * parser, PT_NODE * value, DB_ATTRIBUTE ** casts, int n_casts)
 {
   PT_NODE *data_type;
+  PT_TYPE_ENUM type;
   int i;
 
   for (i = 0; i < n_casts; i++)
     {
+      /* of a collection, the types of its elements, none if it has none */
+      type = pt_db_to_type_enum (TP_DOMAIN_TYPE (casts[i]->domain));
       data_type = pt_domain_to_data_type (parser, casts[i]->domain);
-      if (data_type == NULL)
+      if (data_type == NULL && !PT_IS_COLLECTION_TYPE (type))
 	{
 	  parser_free_tree (parser, value);
 	  PT_INTERNAL_ERROR (parser, "allocate new node");
 	  return NULL;
 	}
-      value = pt_wrap_with_cast_op (parser, value, data_type->type_enum, data_type->info.data_type.precision,
-				    data_type->info.data_type.dec_precision, data_type);
-      parser_free_tree (parser, data_type);
+      if (PT_IS_COLLECTION_TYPE (type))
+	{
+	  value = pt_wrap_with_cast_op (parser, value, type, 0, 0, data_type);
+	}
+      else
+	{
+	  value = pt_wrap_with_cast_op (parser, value, type, data_type->info.data_type.precision,
+					data_type->info.data_type.dec_precision, data_type);
+	}
+      if (data_type != NULL)
+	{
+	  parser_free_tree (parser, data_type);
+	}
       if (value == NULL)
 	{
 	  PT_INTERNAL_ERROR (parser, "allocate new node");
