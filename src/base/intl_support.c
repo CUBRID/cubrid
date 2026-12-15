@@ -2443,6 +2443,31 @@ intl_identifier_casecmp_w_size (const INTL_LANG lang_id, unsigned char *str1, un
 	    int skip_size1 = 0, skip_size2 = 0;
 	    int res;
 
+	    if (*str1 < 0x80 && *str2 < 0x80 && alphabet->lower_multiplier == 1 && alphabet->upper_multiplier == 1)
+	      {
+		/* one-byte code points need neither decoding nor a size lookup */
+		cp1 = *str1;
+		cp2 = *str2;
+		if (cp1 != cp2)
+		  {
+		    if (cp1 < (unsigned int) alphabet->l_count)
+		      {
+			cp1 = alphabet->lower_cp[cp1];
+		      }
+		    if (cp2 < (unsigned int) alphabet->l_count)
+		      {
+			cp2 = alphabet->lower_cp[cp2];
+		      }
+		    if (cp1 != cp2)
+		      {
+			return (cp1 < cp2) ? -1 : 1;
+		      }
+		  }
+		str1++;
+		str2++;
+		continue;
+	      }
+
 	    cp1 = intl_utf8_to_cp (str1, CAST_STRLEN (str1_end - str1), &dummy);
 	    cp2 = intl_utf8_to_cp (str2, CAST_STRLEN (str2_end - str2), &dummy);
 
