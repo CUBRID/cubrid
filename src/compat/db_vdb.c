@@ -5491,6 +5491,11 @@ db_make_deferred_plan (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   statement->flag.plan_deferred = 0;
   statement->flag.hv_pred_plan_unpeeked = 0;
+  /* an execution that failed to make the plan left the marks of its generation on the tree, and its errors:
+   * they are cleared as before any generation from a tree planned before (do_replan_statement_internal ()) */
+  (void) parser_walk_tree (parser, statement, db_reset_cte_xasl_pre, NULL, NULL, NULL);
+  er_clear ();
+  pt_reset_error (parser);
   parser->query_id = NULL_QUERY_ID;
 
   err = do_prepare_statement (parser, statement);
