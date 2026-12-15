@@ -601,12 +601,12 @@ static void sort_spage_dump (PAGE_PTR pgptr, int rec_p);
 #endif /* CUBRID_DEBUG */
 
 static void sort_append (const void *pk0, const void *pk1);
+#if defined(SERVER_MODE)
 static int sort_merge_worker_runs_for_put (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param,
 					   SORT_PARAM * sort_param, int parallel_num);
 static int sort_put_worker_runs (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param);
 static void sort_retire_px_temp_files (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, int parallel_num,
 				       bool keep_result_run);
-#if defined(SERVER_MODE)
 static void sort_px_hand_over_stats (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param);
 #endif /* SERVER_MODE */
 
