@@ -149,6 +149,8 @@ extern int spage_get_space_for_record (THREAD_ENTRY * thread_p, PAGE_PTR page_p,
 extern INT16 spage_get_record_type (PAGE_PTR pgptr, PGSLOTID slotid);
 extern int spage_max_space_for_new_record (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 extern int spage_max_space_for_new_record_without_saving (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
+extern int spage_get_saved_space (THREAD_ENTRY * thread_p, const VPID * vpid_p);
+extern UINT64 spage_get_saved_space_releases (void);
 extern void spage_collect_statistics (PAGE_PTR pgptr, int *npages, int *nrecords, int *rec_length);
 extern int spage_max_record_size (void);
 extern int spage_max_record_size_for_page_size (PGLENGTH db_page_size);
