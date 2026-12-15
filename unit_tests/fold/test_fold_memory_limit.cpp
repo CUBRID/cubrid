@@ -16,9 +16,9 @@
  *
  */
 
-// A session's memory against its broker's APPL_SERVER_MAX_SIZE and APPL_SERVER_MAX_SIZE_HARD_LIMIT (#676): broker
+// A session's memory against its broker's APPL_SERVER_MAX_SIZE and APPL_SERVER_MAX_SIZE_HARD_LIMIT: broker
 // status shows it as PSIZE; over the soft limit a KEEP_CONNECTION=AUTO session gives its client half back at the next
-// safe point and its client reconnects into the kept session (an ON session ends, until #689); over the hard limit
+// safe point and its client reconnects into the kept session (an ON session ends, until ON sessions are kept); over the hard limit
 // the statement fails with -1433 and its transaction is rolled back. The client is java/MemoryLimit.java, whose
 // reconnects are the JDBC driver's.
 
@@ -125,7 +125,7 @@ TEST_F (FoldMemoryLimit, SoftLimitReclaimsAndKeepsAutoSession)
   EXPECT_GT (log_lines ("mlauto", "HAS EXCEEDED MAX SIZE (1M)"), 0);
 }
 
-// An ON session ends at the reclaim, until #689 keeps ON sessions: no error, but the session variable is gone.
+// An ON session ends at the reclaim, until ON sessions are kept: no error, but the session variable is gone.
 TEST_F (FoldMemoryLimit, SoftLimitEndsOnSession)
 {
   const std::string line = scenario (SOFT_ON, {"soft"});

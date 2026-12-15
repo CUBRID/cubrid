@@ -5912,7 +5912,7 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
-  /* the server memory limit over the process's VmRSS+VmSwap (#676): 0 for none */
+  /* the server memory limit over the process's VmRSS+VmSwap: 0 for none */
   {PRM_ID_MAX_SERVER_MEMORY_SIZE,
    PRM_NAME_MAX_SERVER_MEMORY_SIZE,
    (PRM_FOR_SERVER | PRM_SIZE_UNIT),

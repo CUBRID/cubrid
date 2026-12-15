@@ -280,7 +280,7 @@ session_memory_reclaim_take (bool * after_hard, size_t * used, size_t * soft_lim
   return *after_hard || (*soft_limit != 0 && *used > *soft_limit);
 }
 
-/* over the soft limit, or past 80% of it (near: develop's restart_is_near) */
+/* over the soft limit, or past 80% of it (near: a CAS process's restart_is_near) */
 bool
 session_memory_over_soft (bool near)
 {

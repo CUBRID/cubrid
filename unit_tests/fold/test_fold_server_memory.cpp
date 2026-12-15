@@ -16,7 +16,7 @@
  *
  */
 
-// The server memory limit (max_server_memory_size, #676): the server runs over a limit below its RSS from its start,
+// The server memory limit (max_server_memory_size): the server runs over a limit below its RSS from its start,
 // so a session outside the DBA group neither connects nor starts a statement (-1434), while a DBA session runs, and
 // commit is never refused. The client is java/MemoryLimit.java.
 

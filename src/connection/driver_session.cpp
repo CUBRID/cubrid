@@ -411,7 +411,7 @@ namespace cubconn
       db_set_session_id (DB_EMPTY_SESSION);
     }
 
-    /* a session kept without its client context (#676): the connection logs in into it with the driver session its
+    /* a session kept without its client context: the connection logs in into it with the driver session its
      * client was given, which session_claim_kept_context checked; the login attaches it (session_check_session) */
     static void
     apply_kept_session_id (const char (&session_20b)[20])
@@ -503,7 +503,7 @@ namespace cubconn
     }
 
     /* nothing of the connection outlives a detach here: no transaction, holdable result, KEEP mode, XA prepare,
-     * method callback or stream (develop's restart_is_needed safe point) */
+     * method callback or stream (the safe point of a CAS process's restart_is_needed) */
     static bool
     connection_is_detachable (void)
     {
@@ -513,7 +513,7 @@ namespace cubconn
 	      && !hm_has_result_tied_to_tran ());
     }
 
-    /* reclaim: set when the loop ended for the session memory (#676), where develop restarted the CAS */
+    /* reclaim: set when the loop ended for the session memory where a CAS process restarted itself */
     static void
     request_loop (int fd, int client_version, const char (&driver_header)[DRIVER_HEADER_SIZE], int wake_fd,
 		  session_stat_row &stats, bool &reclaim)
@@ -826,9 +826,9 @@ namespace cubconn
       bool registered = false;
       bool adopted = false;
       bool resumed = false;
-      bool cold_resume = false;	/* the claimed session was kept without its client context (#676) */
+      bool cold_resume = false;	/* the claimed session was kept without its client context */
       bool yielded = false;
-      bool reclaim = false;	/* the request loop ended to give the session memory back (#676) */
+      bool reclaim = false;	/* the request loop ended to give the session memory back */
       bool drop_context = false;
       SESSION_ID kept_session = DB_EMPTY_SESSION;
       bool login_refused = false;
@@ -1206,7 +1206,7 @@ namespace cubconn
 	}
       registered = true;
 
-      /* at max_server_memory_size only the DBA group connects; a resumed session stays kept for its client (#676) */
+      /* at max_server_memory_size only the DBA group connects; a resumed session stays kept for its client */
       int memory_used_mb, memory_limit_mb;
       if (BOOT_NORMAL_CLIENT_TYPE (params.client_type) && !is_utility
 	  && session_memory_server_refuses (&memory_used_mb, &memory_limit_mb))
@@ -1381,8 +1381,8 @@ retire:
 	    {
 	      (void) ux_end_tran (CCI_TRAN_ROLLBACK, false, true);
 	    }
-	  /* a reclaim, or a yield over the soft limit, gives the client context back: develop's CAS restart left the
-	   * session alone in the server, a CHANGE CLIENT left the CAS warm (#676) */
+	  /* a reclaim, or a yield over the soft limit, gives the client context back: a CAS process's restart left the
+	   * session alone in the server, a CHANGE CLIENT left the CAS warm */
 	  drop_context = yielded && (reclaim || cas_server_memory_over_soft ());
 	  if (drop_context)
 	    {

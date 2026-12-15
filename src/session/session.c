@@ -192,7 +192,7 @@ struct session_state
    * threads reach it only through activation brackets */
   client_session_context *csc_p;
   /* its client left on a yield and may take the session up again on its next connection (KEEP_CONNECTION=AUTO),
-   * with the context, or without one when csc_p is NULL (a reclaim of its memory, #676) */
+   * with the context, or without one when csc_p is NULL (a reclaim of its memory) */
   bool csc_kept;
   /* the yielding thread gives the context back: the session is not taken until csc_kept is set without it */
   bool csc_dropping;
@@ -294,7 +294,7 @@ static int session_state_verify_ref_count (THREAD_ENTRY * thread_p, SESSION_STAT
 // *INDENT-OFF*
 #if defined (SERVER_MODE)
 static cubthread::daemon *session_Control_daemon = NULL;
-/* the server memory limit (max_server_memory_size, #676): the process's VmRSS+VmSwap in KB, read once a second */
+/* the server memory limit (max_server_memory_size): the process's VmRSS+VmSwap in KB, read once a second */
 static cubthread::daemon *session_Memory_daemon = NULL;
 static std::atomic<INT64> session_Server_memory_kb { 0 };
 
@@ -704,7 +704,7 @@ session_control_daemon_destroy ()
 
 // *INDENT-OFF*
 #if defined (SERVER_MODE)
-/* VmRSS+VmSwap of this process in KB, what develop's broker measured of a CAS (getsize); 0 when unreadable */
+/* VmRSS+VmSwap of this process in KB, what a broker measured of a CAS process (getsize); 0 when unreadable */
 static INT64
 session_read_process_memory_kb (void)
 {
@@ -1309,7 +1309,7 @@ bridge_session_peek (struct session_state *state_p, int *ref_count, client_sessi
   return locked;
 }
 
-/* the retirement of a session's last connection is dropping its client context (#676) */
+/* the retirement of a session's last connection is dropping its client context */
 bool
 bridge_session_csc_dropping (struct session_state *state_p)
 {

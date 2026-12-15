@@ -856,7 +856,7 @@ cas_server_access_log (struct timeval *start_time, int client_ip_addr, char *dbn
 }
 
 /* ------------------------------------------------------------------ */
-/* the session memory against APPL_SERVER_MAX_SIZE (#676)             */
+/* the session memory against APPL_SERVER_MAX_SIZE                    */
 /* ------------------------------------------------------------------ */
 
 static int
@@ -898,7 +898,7 @@ cas_server_memory_hard_reply (T_NET_BUF *net_buf)
       return false;
     }
 
-  /* the line develop's CAS wrote before its broker killed it */
+  /* the line a CAS process wrote before its broker killed it */
   cas_log_write_and_end (0, true, "CAS MEMORY USAGE (%dM) HAS EXCEEDED HARD LIMIT (%dM)", cas_server_memory_mb (used),
 			 cas_server_memory_mb (limit));
   (void) ux_end_tran (CCI_TRAN_ROLLBACK, true, false);
@@ -912,7 +912,7 @@ cas_server_memory_hard_reply (T_NET_BUF *net_buf)
   return true;
 }
 
-/* at a safe point (develop's restart_is_needed): whether the session gives its client half back now */
+/* at a safe point (where a CAS process checked restart_is_needed): whether the session gives its client half back now */
 bool
 cas_server_memory_reclaim_due (void)
 {
@@ -938,7 +938,7 @@ cas_server_memory_over_soft (void)
   return session_memory_over_soft (false);
 }
 
-/* develop's restart_is_near: past 80% of the soft limit the statement cache keeps no new statement */
+/* as a CAS process's restart_is_near: past 80% of the soft limit the statement cache keeps no new statement */
 bool
 cas_server_memory_near_soft (void)
 {

@@ -57,7 +57,7 @@ namespace
   // A row of 'broker status -f' in the state `status`.
   std::string row_of (const std::string &status)
   {
-    // PSIZE is the session's memory in KB (#676)
+    // PSIZE is the session's memory in KB
     return " +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +[1-9][0-9]* " + status + " +" + TIME + " +" + R ().db + " +localhost +" + TIME
 	   + " +127\\.0\\.0\\.1 +[0-9.]+ +- +" + TIME + " +1 +0 ";
   }

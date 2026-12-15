@@ -481,7 +481,7 @@ namespace cubconn
     bool registry_auto_is_reset (void);
     /* the connection ends; true when a yield ended it */
     bool registry_auto_finish (void);
-    /* the session yields by itself, for its memory (#676): its retirement keeps it as a yield does */
+    /* the session yields by itself, for its memory: its retirement keeps it as a yield does */
     void registry_auto_reclaim (void);
 
     /* Request execution bracket for safe CANCEL gating: handle_cancel interrupts only while
