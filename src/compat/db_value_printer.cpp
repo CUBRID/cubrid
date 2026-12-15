@@ -80,18 +80,6 @@ namespace
       }
   }
 
-  //--------------------------------------------------------------------------------
-  void describe_real (string_buffer &buf, double value, int precision)
-  {
-    char tbuf[24];
-
-    snprintf (tbuf, sizeof (tbuf), db_value_printer::DECIMAL_FORMAT, precision, value);
-    if (strstr (tbuf, "Inf"))
-      {
-	snprintf (tbuf, sizeof (tbuf), db_value_printer::DECIMAL_FORMAT, precision, (value > 0 ? FLT_MAX : -FLT_MAX));
-      }
-    buf (tbuf);
-  }
 }//namespace
 
 //--------------------------------------------------------------------------------
