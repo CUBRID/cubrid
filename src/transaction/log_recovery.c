@@ -1042,6 +1042,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 	}
       /* the restored volumes are now on disk with the log replayed */
       log_Gl.hdr.is_restore_incomplete = 0;
+      logpb_clear_restore_incomplete_in_header ();
     }
   logpb_flush_header (thread_p);
 

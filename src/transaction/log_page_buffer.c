@@ -2477,6 +2477,20 @@ logpb_is_restore_incomplete_in_header (void)
 }
 
 /*
+ * logpb_clear_restore_incomplete_in_header () - forget the mark of a restore that did not end
+ *
+ * return: nothing
+ *
+ * NOTE: called when the recovery of a restore has cleared the mark in the header of the active log, so that a later
+ *       restart in the same process does not refuse the restored database.
+ */
+void
+logpb_clear_restore_incomplete_in_header (void)
+{
+  logpb_Header_restore_incomplete = false;
+}
+
+/*
  * logpb_find_header_parameters - Find some database creation parameters
  *
  * return: iopagesize or -1
@@ -2569,6 +2583,9 @@ logpb_find_header_parameters (THREAD_ENTRY * thread_p, const bool force_read_log
 	  goto error;
 	}
       is_header_read_from_file = true;
+      /* only a header read from the file tells it: the cached header of an earlier boot of this process (e.g. the
+       * restore of restoreslave, before it restarts to write the apply info) still has the mark the restore cleared */
+      logpb_Header_restore_incomplete = (hdr.is_restore_incomplete != 0);
     }
 
   *io_page_size = hdr.db_iopagesize;
@@ -2576,7 +2593,6 @@ logpb_find_header_parameters (THREAD_ENTRY * thread_p, const bool force_read_log
   *creation_time = hdr.db_creation;
   *db_compatibility = hdr.db_compatibility;
   *db_charset = (int) hdr.db_charset;
-  logpb_Header_restore_incomplete = (hdr.is_restore_incomplete != 0);
 
   if (is_log_header_validated)
     {
