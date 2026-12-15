@@ -6264,6 +6264,47 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
   ptr = or_unpack_int (ptr, &val);
   access_spec->num_parallel_threads = val;
 
+  access_spec->vector_spec = NULL;
+  if (access_spec->access == ACCESS_METHOD_VECTOR)
+    {
+      VECTOR_SCAN_SPEC *vs = (VECTOR_SCAN_SPEC *) stx_alloc_struct (thread_p, sizeof (VECTOR_SCAN_SPEC));
+      int lo = 0, hi = 0;
+      if (vs == NULL)
+	{
+	  goto error;
+	}
+      memset (vs, 0, sizeof (VECTOR_SCAN_SPEC));
+      ptr = or_unpack_int (ptr, &lo);
+      ptr = or_unpack_int (ptr, &hi);
+      vs->index_id = ((UINT64) (uint32_t) hi << 32) | (UINT64) (uint32_t) lo;
+      ptr = or_unpack_int (ptr, &vs->vec_attr_id);
+      ptr = or_unpack_int (ptr, &vs->metric);
+      ptr = or_unpack_int (ptr, &vs->ef_search);
+      ptr = or_unpack_int (ptr, &vs->top_k);
+
+      ptr = or_unpack_int (ptr, &offset);
+      if (offset != 0)
+	{
+	  vs->query_vec_regu = stx_restore_regu_variable (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+	  if (vs->query_vec_regu == NULL)
+	    {
+	      goto error;
+	    }
+	}
+
+      ptr = or_unpack_int (ptr, &offset);
+      if (offset != 0)
+	{
+	  vs->limit_regu = stx_restore_regu_variable (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+	  if (vs->limit_regu == NULL)
+	    {
+	      goto error;
+	    }
+	}
+
+      access_spec->vector_spec = vs;
+    }
+
   return ptr;
 
 error:

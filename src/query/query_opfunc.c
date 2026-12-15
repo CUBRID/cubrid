@@ -61,6 +61,9 @@
 #include "xserver_interface.h"
 #include "intl_support.h"
 #include "schema_system_catalog_constants.h"
+#if defined(SERVER_MODE) || defined(SA_MODE)
+#include "vector_index_manager.hpp"
+#endif
 
 #include "dbtype.h"
 
@@ -5879,6 +5882,151 @@ qdata_evaluate_function (THREAD_ENTRY * thread_p, regu_variable_node * function_
     case F_JSON_PRETTY:
       return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
 						       db_evaluate_json_pretty);
+
+    case F_VEC_FROM_TEXT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_from_text);
+
+    case F_VEC_TO_TEXT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_to_text);
+
+    case F_VEC_DIM:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_dim);
+
+    case F_VEC_NORM:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_norm);
+
+    case F_VEC_L2_DISTANCE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_l2_distance);
+
+    case F_VEC_COSINE_DISTANCE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_cosine_distance);
+
+    case F_VEC_NEG_INNER_PRODUCT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_neg_inner_product);
+
+    case F_VEC_L1_DISTANCE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_l1_distance);
+
+    case F_VEC_HAMMING_DISTANCE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_hamming_distance);
+
+    case F_VEC_JACCARD_DISTANCE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_jaccard_distance);
+
+    case F_VEC_ADD:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_add);
+
+    case F_VEC_SUB:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_sub);
+
+    case F_VEC_MUL:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_mul);
+
+    case F_VEC_SCALE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_scale);
+
+    case F_VEC_NORMALIZE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_normalize);
+
+    case F_VEC_SUBVECTOR:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_subvector);
+
+    case F_VEC_CONCAT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_concat);
+
+    case F_VEC_RRF_SCORE:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_vec_rrf_score);
+
+    case F_SPARSEVEC_FROM_TEXT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_sparsevec_from_text);
+
+    case F_SPARSEVEC_TO_TEXT:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_sparsevec_to_text);
+
+    case F_SPARSEVEC_DIM:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_sparsevec_dim);
+
+    case F_SPARSEVEC_NNZ:
+      return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,
+						       db_evaluate_sparsevec_nnz);
+
+    case F_VEC_INDEX_STATS:
+      {
+	DB_VALUE *arg_val = NULL;
+	char idx_name_buf[512];
+	const char *idx_name = NULL;
+	char stats_buf[8192];
+	int err = NO_ERROR;
+
+	if (funcp->operand != NULL)
+	  {
+	    err = fetch_peek_dbval (thread_p, &funcp->operand->value, val_desc_p, NULL, obj_oid_p, tplrec, &arg_val);
+	    if (err != NO_ERROR)
+	      {
+		return err;
+	      }
+	    if (arg_val != NULL && !DB_IS_NULL (arg_val)
+		&& (DB_VALUE_TYPE (arg_val) == DB_TYPE_VARCHAR || DB_VALUE_TYPE (arg_val) == DB_TYPE_CHAR))
+	      {
+		const char *s = db_get_string (arg_val);
+		int sl = db_get_string_size (arg_val);
+		if (s != NULL && sl > 0)
+		  {
+		    size_t copy_len = ((size_t) sl < sizeof (idx_name_buf) - 1) ? (size_t) sl : (sizeof (idx_name_buf) - 1);
+		    memcpy (idx_name_buf, s, copy_len);
+		    idx_name_buf[copy_len] = '\0';
+		    idx_name = idx_name_buf;
+		  }
+	      }
+	  }
+#if defined(SERVER_MODE) || defined(SA_MODE)
+	err = vector_index_get_stats_json (thread_p, idx_name, stats_buf, sizeof (stats_buf));
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+#else
+	snprintf (stats_buf, sizeof (stats_buf), "{\"error\":\"server_only\"}");
+#endif
+	int slen = (int) strlen (stats_buf);
+	char *copy = (char *) db_private_alloc (thread_p, slen + 1);
+	if (copy == NULL)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (slen + 1));
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
+	memcpy (copy, stats_buf, slen + 1);
+	err = db_make_varchar (funcp->value, DB_MAX_VARCHAR_PRECISION, copy, slen,
+			       LANG_SYS_CODESET, LANG_SYS_COLLATION);
+	if (err != NO_ERROR)
+	  {
+	    db_private_free_and_init (thread_p, copy);
+	    return err;
+	  }
+	funcp->value->need_clear = true;
+	return NO_ERROR;
+      }
 
     case F_JSON_QUOTE:
       return qdata_convert_operands_to_value_and_call (thread_p, funcp, val_desc_p, obj_oid_p, tplrec,

@@ -57,6 +57,8 @@
 #include "thread_entry.hpp"	// for thread suspend/wakeup primitives
 #endif /* SERVER_MODE */
 
+#include "vector_type.hpp"
+#include "vector_simd.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -5691,6 +5693,1323 @@ db_evaluate_json_pretty (DB_VALUE * result, DB_VALUE * const *arg, int const num
 
   return error_code;
 }
+
+/* *INDENT-OFF* */
+static int
+db_value_extract_vector_fp32 (const DB_VALUE * val, std::vector<float> & out_vals)
+{
+  if (val == NULL || DB_IS_NULL (val))
+    {
+      return ER_VECTOR_INVALID_VALUE;
+    }
+
+  DB_TYPE type = DB_VALUE_TYPE (val);
+  int err = NO_ERROR;
+  if (type == DB_TYPE_VARBIT || type == DB_TYPE_BIT)
+    {
+      int bit_len = 0;
+      const char *raw = db_get_bit (val, &bit_len);
+      if (raw == NULL || bit_len <= 0 || (bit_len % 8) != 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+      err = cubvector::decode_dense_to_fp32 (reinterpret_cast<const uint8_t *> (raw),
+					     static_cast<size_t> (bit_len / 8), out_vals);
+    }
+  else if (TP_IS_CHAR_TYPE (type))
+    {
+      const char *str = db_get_string (val);
+      int str_len = db_get_string_size (val);
+      if (str == NULL || str_len <= 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+      err = cubvector::parse_vector_text (str, static_cast<size_t> (str_len), 0, out_vals);
+    }
+  else
+    {
+      err = ER_VECTOR_INVALID_VALUE;
+    }
+
+  if (err == ER_VECTOR_INVALID_DIMENSION)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2,
+	      static_cast<int> (cubvector::VECTOR_MIN_DIM), static_cast<int> (cubvector::VECTOR_MAX_DIM));
+    }
+  else if (err == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+    }
+  else if (err != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+    }
+  return err;
+}
+
+static bool
+db_value_is_sparse_vector (const DB_VALUE * val)
+{
+  if (val == NULL || DB_IS_NULL (val))
+    {
+      return false;
+    }
+  DB_TYPE type = DB_VALUE_TYPE (val);
+  if (type == DB_TYPE_VARBIT || type == DB_TYPE_BIT)
+    {
+      int bit_len = 0;
+      const char *bits = db_get_bit (val, &bit_len);
+      return bits != NULL && bit_len >= 96
+	     && cubvector::is_sparse_vector_bytes (reinterpret_cast<const uint8_t *> (bits),
+						   static_cast<size_t> (bit_len / 8));
+    }
+  if (TP_IS_CHAR_TYPE (type))
+    {
+      const char *str = db_get_string (val);
+      int str_len = db_get_string_size (val);
+      if (str != NULL && str_len > 0)
+	{
+	  int p = 0;
+	  while (p < str_len && std::isspace (static_cast<unsigned char> (str[p]))) ++p;
+	  return p < str_len && str[p] == '{';
+	}
+    }
+  return false;
+}
+
+static int
+db_value_extract_sparse_vector (const DB_VALUE * val, cubvector::sparse_vector & out_sv)
+{
+  if (val == NULL || DB_IS_NULL (val))
+    {
+      return ER_VECTOR_INVALID_VALUE;
+    }
+  DB_TYPE type = DB_VALUE_TYPE (val);
+  int err = NO_ERROR;
+  if (type == DB_TYPE_VARBIT || type == DB_TYPE_BIT)
+    {
+      int bit_len = 0;
+      const char *bits = db_get_bit (val, &bit_len);
+      if (bits == NULL || bit_len <= 0 || (bit_len % 8) != 0)
+	{
+	  err = ER_VECTOR_INVALID_VALUE;
+	}
+      else
+	{
+	  err = cubvector::decode_sparse_fp32 (reinterpret_cast<const uint8_t *> (bits),
+					       static_cast<size_t> (bit_len / 8), out_sv);
+	}
+    }
+  else if (TP_IS_CHAR_TYPE (type))
+    {
+      const char *str = db_get_string (val);
+      int str_len = db_get_string_size (val);
+      if (str == NULL || str_len <= 0)
+	{
+	  err = ER_VECTOR_INVALID_VALUE;
+	}
+      else
+	{
+	  err = cubvector::parse_sparse_vector_text (str, static_cast<size_t> (str_len), 0, out_sv);
+	}
+    }
+  else
+    {
+      err = ER_VECTOR_INVALID_VALUE;
+    }
+  if (err == ER_SPARSEVEC_INVALID_DIMENSION)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SPARSEVEC_INVALID_DIMENSION, 3,
+	      static_cast<int> (cubvector::SPARSEVEC_MIN_DIM),
+	      static_cast<int> (cubvector::SPARSEVEC_MAX_DIM),
+	      static_cast<int> (cubvector::SPARSEVEC_MAX_NNZ));
+    }
+  else if (err == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+    }
+  else if (err != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+    }
+  return err;
+}
+
+static int
+db_evaluate_vec_distance_common (DB_VALUE * result, DB_VALUE * const *arg, int const num_args,
+				 cubvector::distance_metric metric)
+{
+  db_make_null (result);
+  if (num_args != 2)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]) || DB_IS_NULL (arg[1]))
+    {
+      return NO_ERROR;
+    }
+
+  try
+    {
+      /* Polymorphic SPARSEVEC distance dispatch when either operand is a SPARSEVEC. */
+      if (db_value_is_sparse_vector (arg[0]) || db_value_is_sparse_vector (arg[1]))
+	{
+	  cubvector::sparse_vector sa, sb;
+	  int err = db_value_extract_sparse_vector (arg[0], sa);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	  err = db_value_extract_sparse_vector (arg[1], sb);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	  if (sa.max_dim != sb.max_dim)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_DIMENSION_MISMATCH, 2,
+		      static_cast<int> (sa.max_dim), static_cast<int> (sb.max_dim));
+	      return ER_VECTOR_DIMENSION_MISMATCH;
+	    }
+	  if (metric == cubvector::distance_metric::HAMMING || metric == cubvector::distance_metric::JACCARD)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_UNSUPPORTED_OP, 1, "SPARSEVEC Hamming/Jaccard");
+	      return ER_VECTOR_UNSUPPORTED_OP;
+	    }
+	  double dist = cubvector::compute_sparse_distance (static_cast<uint8_t> (metric), sa, sb);
+	  db_make_double (result, dist);
+	  return NO_ERROR;
+	}
+
+      std::vector<float> va;
+      std::vector<float> vb;
+      int err = db_value_extract_vector_fp32 (arg[0], va);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      err = db_value_extract_vector_fp32 (arg[1], vb);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      if (va.size () != vb.size ())
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_DIMENSION_MISMATCH, 2,
+		  static_cast<int> (va.size ()), static_cast<int> (vb.size ()));
+	  return ER_VECTOR_DIMENSION_MISMATCH;
+	}
+      double dist = cubvector::compute_distance_fp32 (metric, va.data (), vb.data (),
+						      static_cast<uint16_t> (va.size ()));
+      db_make_double (result, dist);
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_from_text (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args < 1 || num_args > 2)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]) || (num_args == 2 && DB_IS_NULL (arg[1])))
+    {
+      return NO_ERROR;
+    }
+
+  try
+    {
+      cubvector::elem_type target_etype = cubvector::elem_type::FP32;
+      if (num_args == 2)
+	{
+	  DB_TYPE fmt_type = DB_VALUE_TYPE (arg[1]);
+	  if (!TP_IS_CHAR_TYPE (fmt_type))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	      return ER_VECTOR_INVALID_VALUE;
+	    }
+	  const char *fmt_str = db_get_string (arg[1]);
+	  int fmt_len = db_get_string_size (arg[1]);
+	  if (fmt_str == NULL || fmt_len <= 0
+	      || !cubvector::parse_dense_elem_type (fmt_str, static_cast<size_t> (fmt_len), target_etype))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	      return ER_VECTOR_INVALID_VALUE;
+	    }
+	}
+
+      std::vector<float> vals;
+      int err = db_value_extract_vector_fp32 (arg[0], vals);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      std::vector<uint8_t> encoded;
+      err = cubvector::encode_dense (target_etype, vals.data (), static_cast<uint16_t> (vals.size ()), encoded);
+      if (err != NO_ERROR)
+	{
+	  if (err == ER_VECTOR_INVALID_DIMENSION)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2,
+		      static_cast<int> (cubvector::VECTOR_MIN_DIM), static_cast<int> (cubvector::VECTOR_MAX_DIM));
+	    }
+	  else if (err == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	    }
+	  return err;
+	}
+
+      char *buf = static_cast<char *> (db_private_alloc (NULL, encoded.size ()));
+      if (buf == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, encoded.size ());
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      std::memcpy (buf, encoded.data (), encoded.size ());
+      const int bit_len = static_cast<int> (encoded.size () * 8);
+      err = db_make_varbit (result, DB_MAX_VARBIT_PRECISION, buf, bit_len);
+      if (err != NO_ERROR)
+	{
+	  db_private_free_and_init (NULL, buf);
+	  return err;
+	}
+      result->need_clear = true;
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_to_text (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+
+  try
+    {
+      std::vector<float> vals;
+      int err = db_value_extract_vector_fp32 (arg[0], vals);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      std::string text;
+      err = cubvector::format_vector_text (vals.data (), static_cast<uint16_t> (vals.size ()), text);
+      if (err != NO_ERROR)
+	{
+	  if (err == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	    }
+	  return err;
+	}
+      char *str = static_cast<char *> (db_private_alloc (NULL, text.size () + 1));
+      if (str == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, text.size () + 1);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      std::memcpy (str, text.c_str (), text.size () + 1);
+      err = db_make_varchar (result, DB_MAX_VARCHAR_PRECISION, str, static_cast<int> (text.size ()),
+			     LANG_SYS_CODESET, LANG_SYS_COLLATION);
+      if (err != NO_ERROR)
+	{
+	  db_private_free_and_init (NULL, str);
+	  return err;
+	}
+      result->need_clear = true;
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_dim (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+
+  try
+    {
+      DB_TYPE t = DB_VALUE_TYPE (arg[0]);
+      if (t == DB_TYPE_VARBIT || t == DB_TYPE_BIT)
+	{
+	  int bit_len = 0;
+	  const char *bits = db_get_bit (arg[0], &bit_len);
+	  if (bits != NULL && bit_len >= 32 && (bit_len % 8) == 0)
+	    {
+	      cubvector::vector_header hdr;
+	      int herr = cubvector::decode_header (reinterpret_cast<const uint8_t *> (bits),
+						   static_cast<size_t> (bit_len / 8), hdr);
+	      if (herr == NO_ERROR)
+		{
+		  db_make_int (result, static_cast<int> (hdr.dim));
+		  return NO_ERROR;
+		}
+	    }
+	}
+      std::vector<float> vals;
+      int err = db_value_extract_vector_fp32 (arg[0], vals);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      db_make_int (result, static_cast<int> (vals.size ()));
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_norm (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+
+  try
+    {
+      std::vector<float> vals;
+      int err = db_value_extract_vector_fp32 (arg[0], vals);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      double n = cubvector::compute_norm_fp32 (vals.data (), static_cast<uint16_t> (vals.size ()));
+      db_make_double (result, n);
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_l2_distance (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_distance_common (result, arg, num_args, cubvector::distance_metric::L2);
+}
+
+int
+db_evaluate_vec_cosine_distance (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_distance_common (result, arg, num_args, cubvector::distance_metric::COSINE);
+}
+
+int
+db_evaluate_vec_neg_inner_product (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_distance_common (result, arg, num_args, cubvector::distance_metric::NEG_INNER_PRODUCT);
+}
+
+int
+db_evaluate_vec_l1_distance (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_distance_common (result, arg, num_args, cubvector::distance_metric::L1);
+}
+
+int
+db_evaluate_vec_hamming_distance (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_distance_common (result, arg, num_args, cubvector::distance_metric::HAMMING);
+}
+
+int
+db_evaluate_vec_jaccard_distance (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_distance_common (result, arg, num_args, cubvector::distance_metric::JACCARD);
+}
+
+static int
+db_vec_make_fp32_result (DB_VALUE * result, const float *vals, uint16_t dim)
+{
+  std::vector<uint8_t> encoded;
+  int err = cubvector::encode_fp32 (vals, dim, encoded);
+  if (err != NO_ERROR)
+    {
+      if (err == ER_VECTOR_INVALID_DIMENSION)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2,
+		  static_cast<int> (cubvector::VECTOR_MIN_DIM), static_cast<int> (cubvector::VECTOR_MAX_DIM));
+	}
+      else
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	}
+      return err;
+    }
+
+  char *buf = static_cast<char *> (db_private_alloc (NULL, encoded.size ()));
+  if (buf == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, encoded.size ());
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  std::memcpy (buf, encoded.data (), encoded.size ());
+  const int bit_len = static_cast<int> (encoded.size () * 8);
+  err = db_make_varbit (result, DB_MAX_VARBIT_PRECISION, buf, bit_len);
+  if (err != NO_ERROR)
+    {
+      db_private_free_and_init (NULL, buf);
+      return err;
+    }
+  result->need_clear = true;
+  return NO_ERROR;
+}
+
+static bool
+db_value_to_double_strict (const DB_VALUE * v, double &out)
+{
+  if (v == NULL || DB_IS_NULL (v))
+    {
+      return false;
+    }
+  switch (DB_VALUE_TYPE (v))
+    {
+    case DB_TYPE_INTEGER:
+      out = static_cast<double> (db_get_int (v));
+      return true;
+    case DB_TYPE_SHORT:
+      out = static_cast<double> (db_get_short (v));
+      return true;
+    case DB_TYPE_BIGINT:
+      out = static_cast<double> (db_get_bigint (v));
+      return true;
+    case DB_TYPE_FLOAT:
+      out = static_cast<double> (db_get_float (v));
+      return true;
+    case DB_TYPE_DOUBLE:
+      out = db_get_double (v);
+      return true;
+    case DB_TYPE_NUMERIC:
+      {
+	DB_VALUE tmp;
+	db_make_null (&tmp);
+	if (tp_value_coerce (v, &tmp, &tp_Double_domain) == DOMAIN_COMPATIBLE && !DB_IS_NULL (&tmp))
+	  {
+	    out = db_get_double (&tmp);
+	    pr_clear_value (&tmp);
+	    return true;
+	  }
+	pr_clear_value (&tmp);
+	return false;
+      }
+    default:
+      return false;
+    }
+}
+
+static bool
+db_value_to_int64_strict (const DB_VALUE * v, int64_t &out)
+{
+  if (v == NULL || DB_IS_NULL (v))
+    {
+      return false;
+    }
+  switch (DB_VALUE_TYPE (v))
+    {
+    case DB_TYPE_INTEGER:
+      out = static_cast<int64_t> (db_get_int (v));
+      return true;
+    case DB_TYPE_SHORT:
+      out = static_cast<int64_t> (db_get_short (v));
+      return true;
+    case DB_TYPE_BIGINT:
+      out = static_cast<int64_t> (db_get_bigint (v));
+      return true;
+    default:
+      {
+	double d = 0.0;
+	if (db_value_to_double_strict (v, d) && std::isfinite (d)
+	    && d >= -9223372036854775808.0 && d < 9223372036854775808.0)
+	  {
+	    out = static_cast<int64_t> (d);
+	    return true;
+	  }
+	return false;
+      }
+    }
+}
+
+static int
+db_evaluate_vec_binary_arith (DB_VALUE * result, DB_VALUE * const *arg, int const num_args, int op_kind)
+{
+  db_make_null (result);
+  if (num_args != 2)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]) || DB_IS_NULL (arg[1]))
+    {
+      return NO_ERROR;
+    }
+  try
+    {
+      std::vector<float> a, b;
+      int err = db_value_extract_vector_fp32 (arg[0], a);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      err = db_value_extract_vector_fp32 (arg[1], b);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      if (a.size () != b.size ())
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_DIMENSION_MISMATCH, 2,
+		  static_cast<int> (a.size ()), static_cast<int> (b.size ()));
+	  return ER_VECTOR_DIMENSION_MISMATCH;
+	}
+      const size_t dim = a.size ();
+      std::vector<float> out (dim);
+      for (size_t i = 0; i < dim; ++i)
+	{
+	  double r = 0.0;
+	  if (op_kind == 0)
+	    {
+	      r = static_cast<double> (a[i]) + static_cast<double> (b[i]);
+	    }
+	  else if (op_kind == 1)
+	    {
+	      r = static_cast<double> (a[i]) - static_cast<double> (b[i]);
+	    }
+	  else
+	    {
+	      r = static_cast<double> (a[i]) * static_cast<double> (b[i]);
+	    }
+	  float f = static_cast<float> (r);
+	  if (!std::isfinite (f))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_NUMERIC_OVERFLOW, 0);
+	      return ER_VECTOR_NUMERIC_OVERFLOW;
+	    }
+	  out[i] = f;
+	}
+      return db_vec_make_fp32_result (result, out.data (), static_cast<uint16_t> (dim));
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_add (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_binary_arith (result, arg, num_args, 0);
+}
+
+int
+db_evaluate_vec_sub (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_binary_arith (result, arg, num_args, 1);
+}
+
+int
+db_evaluate_vec_mul (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  return db_evaluate_vec_binary_arith (result, arg, num_args, 2);
+}
+
+int
+db_evaluate_vec_scale (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 2)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]) || DB_IS_NULL (arg[1]))
+    {
+      return NO_ERROR;
+    }
+  try
+    {
+      std::vector<float> v;
+      int err = db_value_extract_vector_fp32 (arg[0], v);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      double s = 0.0;
+      if (!db_value_to_double_strict (arg[1], s) || !std::isfinite (s))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+      std::vector<float> out (v.size ());
+      for (size_t i = 0; i < v.size (); ++i)
+	{
+	  float f = static_cast<float> (static_cast<double> (v[i]) * s);
+	  if (!std::isfinite (f))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_NUMERIC_OVERFLOW, 0);
+	      return ER_VECTOR_NUMERIC_OVERFLOW;
+	    }
+	  out[i] = f;
+	}
+      return db_vec_make_fp32_result (result, out.data (), static_cast<uint16_t> (out.size ()));
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_normalize (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+  try
+    {
+      std::vector<float> v;
+      int err = db_value_extract_vector_fp32 (arg[0], v);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      const double norm = cubvector::compute_norm_fp32 (v.data (), static_cast<uint16_t> (v.size ()));
+      if (norm > 0.0)
+	{
+	  const double inv = 1.0 / norm;
+	  for (size_t i = 0; i < v.size (); ++i)
+	    {
+	      v[i] = static_cast<float> (static_cast<double> (v[i]) * inv);
+	    }
+	}
+      return db_vec_make_fp32_result (result, v.data (), static_cast<uint16_t> (v.size ()));
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_subvector (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 3)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]) || DB_IS_NULL (arg[1]) || DB_IS_NULL (arg[2]))
+    {
+      return NO_ERROR;
+    }
+  try
+    {
+      std::vector<float> v;
+      int err = db_value_extract_vector_fp32 (arg[0], v);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      int64_t start1 = 0, len = 0;
+      if (!db_value_to_int64_strict (arg[1], start1) || !db_value_to_int64_strict (arg[2], len))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+      const int64_t dim = static_cast<int64_t> (v.size ());
+      if (start1 < 1 || len < 1 || start1 > dim || len > dim - (start1 - 1))
+	{
+	  int s_err = (start1 > INT_MAX) ? INT_MAX : (start1 < INT_MIN ? INT_MIN : static_cast<int> (start1));
+	  int l_err = (len > INT_MAX) ? INT_MAX : (len < INT_MIN ? INT_MIN : static_cast<int> (len));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_SLICE_OUT_OF_RANGE, 3,
+		  s_err, l_err, static_cast<int> (dim));
+	  return ER_VECTOR_SLICE_OUT_OF_RANGE;
+	}
+      return db_vec_make_fp32_result (result, v.data () + (start1 - 1), static_cast<uint16_t> (len));
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_concat (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 2)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]) || DB_IS_NULL (arg[1]))
+    {
+      return NO_ERROR;
+    }
+  try
+    {
+      std::vector<float> a, b;
+      int err = db_value_extract_vector_fp32 (arg[0], a);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      err = db_value_extract_vector_fp32 (arg[1], b);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      const size_t total = a.size () + b.size ();
+      if (total > cubvector::VECTOR_MAX_DIM)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2,
+		  static_cast<int> (cubvector::VECTOR_MIN_DIM), static_cast<int> (cubvector::VECTOR_MAX_DIM));
+	  return ER_VECTOR_INVALID_DIMENSION;
+	}
+      a.insert (a.end (), b.begin (), b.end ());
+      return db_vec_make_fp32_result (result, a.data (), static_cast<uint16_t> (total));
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_vec_rrf_score (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args < 2 || num_args > 3)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  double k = 60.0;
+  if (num_args == 3 && !DB_IS_NULL (arg[2]))
+    {
+      if (!db_value_to_double_strict (arg[2], k) || !std::isfinite (k) || k <= 0.0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+    }
+  double score = 0.0;
+  for (int i = 0; i < 2; ++i)
+    {
+      if (!DB_IS_NULL (arg[i]))
+	{
+	  double r = 0.0;
+	  if (!db_value_to_double_strict (arg[i], r) || !std::isfinite (r) || r <= 0.0)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	      return ER_VECTOR_INVALID_VALUE;
+	    }
+	  score += 1.0 / (k + r);
+	}
+    }
+  db_make_double (result, score);
+  return NO_ERROR;
+}
+
+int
+db_evaluate_sparsevec_from_text (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+  try
+    {
+      cubvector::sparse_vector sv;
+      int err = db_value_extract_sparse_vector (arg[0], sv);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      std::vector<uint8_t> encoded;
+      err = cubvector::encode_sparse_fp32 (sv, encoded);
+      if (err != NO_ERROR)
+	{
+	  if (err == ER_SPARSEVEC_INVALID_DIMENSION)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SPARSEVEC_INVALID_DIMENSION, 3,
+		      static_cast<int> (cubvector::SPARSEVEC_MIN_DIM),
+		      static_cast<int> (cubvector::SPARSEVEC_MAX_DIM),
+		      static_cast<int> (cubvector::SPARSEVEC_MAX_NNZ));
+	    }
+	  else if (err == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	    }
+	  return err;
+	}
+      char *buf = static_cast<char *> (db_private_alloc (NULL, encoded.size ()));
+      if (buf == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, encoded.size ());
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      std::memcpy (buf, encoded.data (), encoded.size ());
+      err = db_make_varbit (result, DB_MAX_VARBIT_PRECISION, buf, static_cast<int> (encoded.size () * 8));
+      if (err != NO_ERROR)
+	{
+	  db_private_free_and_init (NULL, buf);
+	  return err;
+	}
+      result->need_clear = true;
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_sparsevec_to_text (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+  try
+    {
+      cubvector::sparse_vector sv;
+      int err = db_value_extract_sparse_vector (arg[0], sv);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      std::string text;
+      err = cubvector::format_sparse_vector_text (sv, text);
+      if (err != NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+	  return err;
+	}
+      char *str = static_cast<char *> (db_private_alloc (NULL, text.size () + 1));
+      if (str == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, text.size () + 1);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      std::memcpy (str, text.c_str (), text.size () + 1);
+      err = db_make_varchar (result, DB_MAX_VARCHAR_PRECISION, str, static_cast<int> (text.size ()),
+			     LANG_SYS_CODESET, LANG_SYS_COLLATION);
+      if (err != NO_ERROR)
+	{
+	  db_private_free_and_init (NULL, str);
+	  return err;
+	}
+      result->need_clear = true;
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_sparsevec_dim (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+  try
+    {
+      cubvector::sparse_vector sv;
+      int err = db_value_extract_sparse_vector (arg[0], sv);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      db_make_int (result, static_cast<int> (sv.max_dim));
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_evaluate_sparsevec_nnz (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
+{
+  db_make_null (result);
+  if (num_args != 1)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  if (DB_IS_NULL (arg[0]))
+    {
+      return NO_ERROR;
+    }
+  try
+    {
+      cubvector::sparse_vector sv;
+      int err = db_value_extract_sparse_vector (arg[0], sv);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      db_make_int (result, static_cast<int> (sv.indices.size ()));
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+namespace
+{
+  constexpr uint32_t VEC_AGG_MAGIC = 0x56414747u; /* 'VAGG' */
+
+  struct vec_agg_state_hdr
+  {
+    uint32_t magic;
+    uint16_t dim;
+    uint16_t reserved;
+    uint64_t count;
+  };
+  static_assert (sizeof (vec_agg_state_hdr) == 16, "vec_agg_state_hdr must be 16 bytes");
+}
+
+int
+db_accumulate_vec_agg (const DB_VALUE * vec_val, DB_VALUE * acc_val)
+{
+  if (vec_val == NULL || DB_IS_NULL (vec_val) || acc_val == NULL)
+    {
+      return NO_ERROR;
+    }
+  try
+    {
+      std::vector<float> vals;
+      int err = db_value_extract_vector_fp32 (vec_val, vals);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      const uint16_t dim = static_cast<uint16_t> (vals.size ());
+      const size_t state_bytes = sizeof (vec_agg_state_hdr) + static_cast<size_t> (dim) * sizeof (double);
+
+      if (DB_IS_NULL (acc_val))
+	{
+	  char *buf = static_cast<char *> (db_private_alloc (NULL, state_bytes));
+	  if (buf == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, state_bytes);
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  vec_agg_state_hdr hdr = { VEC_AGG_MAGIC, dim, 0, 1 };
+	  std::memcpy (buf, &hdr, sizeof (hdr));
+	  double *sums = reinterpret_cast<double *> (buf + sizeof (hdr));
+	  for (uint16_t i = 0; i < dim; ++i)
+	    {
+	      sums[i] = static_cast<double> (vals[i]);
+	    }
+	  err = db_make_varbit (acc_val, DB_MAX_VARBIT_PRECISION, buf, static_cast<int> (state_bytes * 8));
+	  if (err != NO_ERROR)
+	    {
+	      db_private_free_and_init (NULL, buf);
+	      return err;
+	    }
+	  acc_val->need_clear = true;
+	  return NO_ERROR;
+	}
+
+      if (DB_VALUE_TYPE (acc_val) != DB_TYPE_VARBIT && DB_VALUE_TYPE (acc_val) != DB_TYPE_BIT)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+      int bit_len = 0;
+      char *raw = const_cast<char *> (db_get_bit (acc_val, &bit_len));
+      if (raw == NULL || bit_len < 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+      const size_t byte_len = static_cast<size_t> (bit_len / 8);
+      if (byte_len < sizeof (vec_agg_state_hdr))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+      vec_agg_state_hdr hdr;
+      std::memcpy (&hdr, raw, sizeof (hdr));
+      if (hdr.magic != VEC_AGG_MAGIC || byte_len < sizeof (hdr) + static_cast<size_t> (hdr.dim) * sizeof (double))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	  return ER_VECTOR_INVALID_VALUE;
+	}
+      if (hdr.dim != dim)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_DIMENSION_MISMATCH, 2,
+		  static_cast<int> (hdr.dim), static_cast<int> (dim));
+	  return ER_VECTOR_DIMENSION_MISMATCH;
+	}
+      char *sums_raw = raw + sizeof (hdr);
+      for (uint16_t i = 0; i < dim; ++i)
+	{
+	  double cur = 0.0;
+	  std::memcpy (&cur, sums_raw + static_cast<size_t> (i) * sizeof (double), sizeof (double));
+	  cur += static_cast<double> (vals[i]);
+	  std::memcpy (sums_raw + static_cast<size_t> (i) * sizeof (double), &cur, sizeof (double));
+	}
+      hdr.count += 1;
+      std::memcpy (raw, &hdr, sizeof (hdr));
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+
+int
+db_merge_vec_agg (const DB_VALUE * src_acc, DB_VALUE * dst_acc)
+{
+  if (src_acc == NULL || DB_IS_NULL (src_acc) || dst_acc == NULL)
+    {
+      return NO_ERROR;
+    }
+  if (DB_IS_NULL (dst_acc))
+    {
+      return pr_clone_value (src_acc, dst_acc);
+    }
+  if ((DB_VALUE_TYPE (src_acc) != DB_TYPE_VARBIT && DB_VALUE_TYPE (src_acc) != DB_TYPE_BIT)
+      || (DB_VALUE_TYPE (dst_acc) != DB_TYPE_VARBIT && DB_VALUE_TYPE (dst_acc) != DB_TYPE_BIT))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+      return ER_VECTOR_INVALID_VALUE;
+    }
+  int src_bits = 0, dst_bits = 0;
+  const char *src_raw = db_get_bit (src_acc, &src_bits);
+  char *dst_raw = const_cast<char *> (db_get_bit (dst_acc, &dst_bits));
+  if (src_raw == NULL || dst_raw == NULL || src_bits < 0 || dst_bits < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+      return ER_VECTOR_INVALID_VALUE;
+    }
+  const size_t src_bytes = static_cast<size_t> (src_bits / 8);
+  const size_t dst_bytes = static_cast<size_t> (dst_bits / 8);
+  if (src_bytes < sizeof (vec_agg_state_hdr) || dst_bytes < sizeof (vec_agg_state_hdr))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+      return ER_VECTOR_INVALID_VALUE;
+    }
+  vec_agg_state_hdr shdr, dhdr;
+  std::memcpy (&shdr, src_raw, sizeof (shdr));
+  std::memcpy (&dhdr, dst_raw, sizeof (dhdr));
+  if (shdr.magic != VEC_AGG_MAGIC || dhdr.magic != VEC_AGG_MAGIC)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+      return ER_VECTOR_INVALID_VALUE;
+    }
+  if (shdr.dim != dhdr.dim)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_DIMENSION_MISMATCH, 2,
+		  static_cast<int> (dhdr.dim), static_cast<int> (shdr.dim));
+      return ER_VECTOR_DIMENSION_MISMATCH;
+    }
+  const size_t need_bytes = sizeof (vec_agg_state_hdr) + static_cast<size_t> (dhdr.dim) * sizeof (double);
+  if (src_bytes < need_bytes || dst_bytes < need_bytes)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+      return ER_VECTOR_INVALID_VALUE;
+    }
+  const char *s_raw = src_raw + sizeof (shdr);
+  char *d_raw = dst_raw + sizeof (dhdr);
+  for (uint16_t i = 0; i < dhdr.dim; ++i)
+    {
+      double sv = 0.0, dv = 0.0;
+      std::memcpy (&sv, s_raw + static_cast<size_t> (i) * sizeof (double), sizeof (double));
+      std::memcpy (&dv, d_raw + static_cast<size_t> (i) * sizeof (double), sizeof (double));
+      dv += sv;
+      std::memcpy (d_raw + static_cast<size_t> (i) * sizeof (double), &dv, sizeof (double));
+    }
+  dhdr.count += shdr.count;
+  std::memcpy (dst_raw, &dhdr, sizeof (dhdr));
+  return NO_ERROR;
+}
+
+int
+db_finalize_vec_agg (DB_VALUE * acc_val, bool is_avg)
+{
+  if (acc_val == NULL || DB_IS_NULL (acc_val))
+    {
+      return NO_ERROR;
+    }
+  if (DB_VALUE_TYPE (acc_val) != DB_TYPE_VARBIT && DB_VALUE_TYPE (acc_val) != DB_TYPE_BIT)
+    {
+      return NO_ERROR;
+    }
+  int bit_len = 0;
+  const char *raw = db_get_bit (acc_val, &bit_len);
+  if (raw == NULL || bit_len < 0)
+    {
+      return NO_ERROR;
+    }
+  const size_t byte_len = static_cast<size_t> (bit_len / 8);
+  if (byte_len < sizeof (vec_agg_state_hdr))
+    {
+      return NO_ERROR;
+    }
+  vec_agg_state_hdr hdr;
+  std::memcpy (&hdr, raw, sizeof (hdr));
+  if (hdr.magic != VEC_AGG_MAGIC)
+    {
+      /* Already finalized into canonical VECTOR(N). */
+      return NO_ERROR;
+    }
+  if (byte_len < sizeof (hdr) + static_cast<size_t> (hdr.dim) * sizeof (double))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+      return ER_VECTOR_INVALID_VALUE;
+    }
+  if (hdr.count == 0)
+    {
+      pr_clear_value (acc_val);
+      db_make_null (acc_val);
+      return NO_ERROR;
+    }
+  try
+    {
+      const char *sums_raw = raw + sizeof (hdr);
+      std::vector<float> out (hdr.dim);
+      const double denom = static_cast<double> (hdr.count);
+      for (uint16_t i = 0; i < hdr.dim; ++i)
+	{
+	  double s = 0.0;
+	  std::memcpy (&s, sums_raw + static_cast<size_t> (i) * sizeof (double), sizeof (double));
+	  float f = static_cast<float> (is_avg ? (s / denom) : s);
+	  if (!std::isfinite (f))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_NUMERIC_OVERFLOW, 0);
+	      return ER_VECTOR_NUMERIC_OVERFLOW;
+	    }
+	  out[i] = f;
+	}
+      DB_VALUE final_val;
+      db_make_null (&final_val);
+      int err = db_vec_make_fp32_result (&final_val, out.data (), hdr.dim);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      pr_clear_value (acc_val);
+      *acc_val = final_val;
+      return NO_ERROR;
+    }
+  catch (...)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, static_cast<size_t> (0));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+}
+/* *INDENT-ON* */
 
 int
 db_accumulate_json_arrayagg (const DB_VALUE * json_db_val, DB_VALUE * json_res)

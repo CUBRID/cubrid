@@ -77,6 +77,7 @@
 #include "catalog_class.h"
 #include "es_posix.h"
 #include <optional>
+#include "vector_index_manager.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -7266,6 +7267,12 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	    }
 	}
 
+      error_code = vector_locator_on_insert (thread_p, &real_class_oid, oid, recdes);
+      if (error_code != NO_ERROR)
+	{
+	  goto error1;
+	}
+
 #if defined(ENABLE_UNUSED_FUNCTION)
       /* increase the counter of the catalog */
       locator_increase_catalog_count (thread_p, &real_class_oid);
@@ -8191,6 +8198,12 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	    }
 	}
 
+      error_code = vector_locator_on_update (thread_p, class_oid, oid, oldrecdes, recdes, att_id, n_att_id);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+
       /*
        * for replication,
        * We have to set UPDATE LSA number to the log info.
@@ -8757,6 +8770,14 @@ locator_delete_force_internal (THREAD_ENTRY * thread_p, HFID * hfid, OID * oid, 
 	  goto error;
 	}
       deleted = true;
+    }
+  if (!OID_ISNULL (&class_oid))
+    {
+      error_code = vector_locator_on_delete (thread_p, &class_oid, oid);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
     }
   *force_count = 1;
 

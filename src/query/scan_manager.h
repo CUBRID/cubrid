@@ -101,8 +101,32 @@ typedef enum
   S_INDX_KEY_INFO_SCAN,		/* scans b-tree and queries for key info */
   S_INDX_NODE_INFO_SCAN,	/* scans b-tree nodes for info */
   S_DBLINK_SCAN,		/* scans dblink */
-  S_HASH_PROBE_SCAN		/* streaming hash join probe stage */
+  S_HASH_PROBE_SCAN,		/* streaming hash join probe stage */
+  S_VECTOR_SCAN			/* scans native HNSW vector index iteratively */
 } SCAN_TYPE;
+
+typedef struct vector_scan_id VECTOR_SCAN_ID;
+struct vector_scan_id
+{
+  OID curr_oid;			/* current object identifier */
+  OID cls_oid;			/* class object identifier */
+  HFID hfid;			/* heap file identifier */
+  HEAP_SCANCACHE scan_cache;	/* heap file scan_cache */
+  SCAN_PRED scan_pred;		/* residual WHERE predicates */
+  SCAN_ATTRS pred_attrs;	/* attr info from predicates */
+  regu_variable_list_node *rest_regu_list;	/* regulator variable list */
+  SCAN_ATTRS rest_attrs;	/* attr info from other than preds */
+  bool caches_inited;
+  bool scancache_inited;
+  UINT64 index_id;		/* vector index ID */
+  ATTR_ID vec_attr_id;		/* vector column attribute ID for exact FP32 rerank */
+  int metric;			/* 0=L2, 1=COSINE, 2=NEG_IP */
+  int ef_search;		/* HNSW ef_search */
+  int top_k;			/* static LIMIT K hint */
+  regu_variable_node *query_vec_regu;	/* query vector expression */
+  regu_variable_node *limit_regu;	/* dynamic LIMIT K expression */
+  void *runtime_ctx;		/* opaque C++ VectorScanRuntime* (freed in end/close/clear) */
+};
 
 typedef struct dblink_scan_id DBLINK_SCAN_ID;
 struct dblink_scan_id
@@ -715,6 +739,7 @@ struct scan_id_struct
     INDEX_NODE_SCAN_ID insid;	/* Scan b-tree nodes */
     SET_SCAN_ID ssid;		/* Set Scan Identifier */
     DBLINK_SCAN_ID dblid;	/* DBLink Array Identifier */
+    VECTOR_SCAN_ID vsid;	/* Native Vector HNSW Scan Identifier */
     REGU_VALUES_SCAN_ID rvsid;	/* regu_variable list identifier */
     SHOWSTMT_SCAN_ID stsid;	/* show stmt identifier */
     JSON_TABLE_SCAN_ID jtid;

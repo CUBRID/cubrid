@@ -5152,7 +5152,8 @@ xts_process_access_spec_type (char *ptr, const ACCESS_SPEC_TYPE * access_spec)
   ptr = or_pack_int (ptr, access_spec->access);
 
   if (access_spec->access == ACCESS_METHOD_SEQUENTIAL || access_spec->access == ACCESS_METHOD_SEQUENTIAL_RECORD_INFO
-      || access_spec->access == ACCESS_METHOD_SEQUENTIAL_PAGE_SCAN || access_spec->access == ACCESS_METHOD_JSON_TABLE)
+      || access_spec->access == ACCESS_METHOD_SEQUENTIAL_PAGE_SCAN || access_spec->access == ACCESS_METHOD_JSON_TABLE
+      || access_spec->access == ACCESS_METHOD_VECTOR)
     {
       ptr = or_pack_int (ptr, 0);
     }
@@ -5260,6 +5261,31 @@ xts_process_access_spec_type (char *ptr, const ACCESS_SPEC_TYPE * access_spec)
   ptr = or_pack_int (ptr, access_spec->flags);
 
   ptr = or_pack_int (ptr, access_spec->num_parallel_threads);
+
+  if (access_spec->access == ACCESS_METHOD_VECTOR && access_spec->vector_spec != NULL)
+    {
+      const VECTOR_SCAN_SPEC *vs = access_spec->vector_spec;
+      ptr = or_pack_int (ptr, (int) (vs->index_id & 0xFFFFFFFFULL));
+      ptr = or_pack_int (ptr, (int) ((vs->index_id >> 32) & 0xFFFFFFFFULL));
+      ptr = or_pack_int (ptr, vs->vec_attr_id);
+      ptr = or_pack_int (ptr, vs->metric);
+      ptr = or_pack_int (ptr, vs->ef_search);
+      ptr = or_pack_int (ptr, vs->top_k);
+
+      offset = xts_save_regu_variable (vs->query_vec_regu);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
+
+      offset = xts_save_regu_variable (vs->limit_regu);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
+    }
 
   return ptr;
 }
@@ -7737,6 +7763,12 @@ xts_sizeof_access_spec_type (const ACCESS_SPEC_TYPE * access_spec)
 	   + OR_INT_SIZE	/* single_fetch */
 	   + OR_INT_SIZE	/* pruning_type */
 	   + PTR_SIZE);		/* s_dbval */
+
+  if (access_spec->access == ACCESS_METHOD_VECTOR && access_spec->vector_spec != NULL)
+    {
+      size += (OR_INT_SIZE * 6	/* index_id (lo,hi), vec_attr_id, metric, ef_search, top_k */
+	       + PTR_SIZE * 2);	/* query_vec_regu, limit_regu */
+    }
 
   return size;
 }

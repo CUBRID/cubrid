@@ -5851,6 +5851,96 @@ sbtree_compact_overflow (THREAD_ENTRY *thread_p, unsigned int rid, char *request
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
+void
+svector_index_build (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OID class_oid;
+  int attr_id = 0, dim = 0, metric = 0, m = 16, ef_construction = 64, quantization = 0;
+  INT64 index_id = 0;
+  char *index_name = NULL, *meta_table = NULL, *graph_table = NULL;
+  int error = NO_ERROR;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr = request;
+
+  ptr = or_unpack_oid (ptr, &class_oid);
+  ptr = or_unpack_int (ptr, &attr_id);
+  ptr = or_unpack_int (ptr, &dim);
+  ptr = or_unpack_int (ptr, &metric);
+  ptr = or_unpack_int (ptr, &m);
+  ptr = or_unpack_int (ptr, &ef_construction);
+  ptr = or_unpack_int (ptr, &quantization);
+  ptr = or_unpack_int64 (ptr, &index_id);
+  ptr = or_unpack_string_nocopy (ptr, &index_name);
+  ptr = or_unpack_string_nocopy (ptr, &meta_table);
+  ptr = or_unpack_string_nocopy (ptr, &graph_table);
+
+  error = xvector_index_build (thread_p, &class_oid, attr_id, dim, metric, m, ef_construction, quantization,
+			       (uint64_t) index_id, index_name, meta_table, graph_table);
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  (void) or_pack_int (reply, error);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+void
+svector_index_drop (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  INT64 index_id = 0;
+  char *index_name = NULL;
+  int error = NO_ERROR;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr = request;
+
+  ptr = or_unpack_int64 (ptr, &index_id);
+  ptr = or_unpack_string_nocopy (ptr, &index_name);
+
+  error = xvector_index_drop (thread_p, index_name, (uint64_t) index_id);
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  (void) or_pack_int (reply, error);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+void
+svector_index_lookup (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OID class_oid;
+  int attr_id = 0, metric = 0, dim = 0;
+  uint64_t index_id = 0;
+  char *query_pred_json = NULL;
+  int error = NO_ERROR;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3 + OR_INT64_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr = request;
+
+  ptr = or_unpack_oid (ptr, &class_oid);
+  ptr = or_unpack_int (ptr, &attr_id);
+  ptr = or_unpack_int (ptr, &metric);
+  if (ptr - request < reqlen)
+    {
+      ptr = or_unpack_string_nocopy (ptr, &query_pred_json);
+    }
+
+  error = xvector_index_lookup (thread_p, &class_oid, attr_id, metric, query_pred_json, &index_id, &dim);
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  ptr = or_pack_int (reply, error);
+  ptr = or_pack_int (ptr, dim);
+  ptr = or_pack_int64 (ptr, (INT64) index_id);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
 /*
  * sdk_totalpgs -
  *

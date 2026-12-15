@@ -46,6 +46,7 @@
 #include "jsp_cl.h"
 #include "locator_cl.h"
 #include "misc_string.h"
+#include "network_interface_cl.h"
 #include "object_primitive.h"
 #include "object_print.h"
 #include "object_representation.h"
@@ -10259,6 +10260,29 @@ pt_function_to_regu (PARSER_CONTEXT * parser, PT_NODE * function)
 	case F_JSON_MERGE_PATCH:
 	case F_JSON_OBJECT:
 	case F_JSON_PRETTY:
+	case F_VEC_FROM_TEXT:
+	case F_VEC_TO_TEXT:
+	case F_VEC_DIM:
+	case F_VEC_NORM:
+	case F_VEC_L2_DISTANCE:
+	case F_VEC_COSINE_DISTANCE:
+	case F_VEC_NEG_INNER_PRODUCT:
+	case F_VEC_L1_DISTANCE:
+	case F_VEC_HAMMING_DISTANCE:
+	case F_VEC_JACCARD_DISTANCE:
+	case F_VEC_ADD:
+	case F_VEC_SUB:
+	case F_VEC_MUL:
+	case F_VEC_SCALE:
+	case F_VEC_NORMALIZE:
+	case F_VEC_SUBVECTOR:
+	case F_VEC_CONCAT:
+	case F_VEC_RRF_SCORE:
+	case F_SPARSEVEC_FROM_TEXT:
+	case F_SPARSEVEC_TO_TEXT:
+	case F_SPARSEVEC_DIM:
+	case F_SPARSEVEC_NNZ:
+	case F_VEC_INDEX_STATS:
 	case F_JSON_QUOTE:
 	case F_JSON_REMOVE:
 	case F_JSON_REPLACE:
@@ -21910,6 +21934,283 @@ pt_optimize_analytic_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan, ANALYTIC_
  *   select_node(in):
  *   qo_plan(in):
  */
+static PT_NODE *
+pt_vec_query_has_nonconst_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *has_nonconst = (bool *) arg;
+  (void) parser;
+
+  if (node == NULL || *has_nonconst)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  if (node->node_type == PT_NAME || node->node_type == PT_SELECT || node->node_type == PT_UNION
+      || node->node_type == PT_DIFFERENCE || node->node_type == PT_INTERSECTION)
+    {
+      *has_nonconst = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+static void
+pt_try_enable_vector_scan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * qo_plan, XASL_NODE * xasl)
+{
+  ACCESS_SPEC_TYPE *spec;
+  PT_NODE *order_by, *sort_expr, *func_node = NULL;
+  PT_NODE *arg1, *arg2, *col_node = NULL, *query_node = NULL;
+  PT_NODE *from_spec = NULL;
+  int metric = -1;
+  ATTR_ID attr_id = -1;
+  uint64_t index_id = 0;
+  int dim = 0;
+  VECTOR_SCAN_SPEC *vspec = NULL;
+  REGU_VARIABLE *q_regu = NULL;
+
+  (void) qo_plan;
+
+  if (parser == NULL || select_node == NULL || xasl == NULL)
+    {
+      return;
+    }
+
+  /* Require single-table class scan with ORDER BY ... LIMIT K (orderby_limit != NULL). */
+  spec = xasl->spec_list;
+  if (spec == NULL || spec->next != NULL || spec->type != TARGET_CLASS || xasl->orderby_limit == NULL
+      || xasl->orderby_list == NULL || select_node->info.query.order_by == NULL)
+    {
+      return;
+    }
+
+  /* Reject query shapes where truncating the base scan to Top-K would alter SQL semantics:
+   * DISTINCT, GROUP BY, HAVING, aggregates, window functions, CONNECT BY, post-scan preds, FOR UPDATE. */
+  if (select_node->info.query.all_distinct != PT_ALL
+      || select_node->info.query.q.select.group_by != NULL
+      || select_node->info.query.q.select.having != NULL
+      || select_node->info.query.q.select.connect_by != NULL
+      || xasl->after_join_pred != NULL
+      || xasl->instnum_pred != NULL
+      || xasl->if_pred != NULL
+      || (xasl->stmt_flags & XASL_STMT_FOR_UPDATE) != 0)
+    {
+      return;
+    }
+  if (xasl->type == BUILDLIST_PROC
+      && (xasl->proc.buildlist.g_agg_list != NULL || xasl->proc.buildlist.a_eval_list != NULL))
+    {
+      return;
+    }
+
+  from_spec = select_node->info.query.q.select.from;
+  if (from_spec == NULL || from_spec->next != NULL
+      || (from_spec->info.spec.flag & PT_SPEC_FLAG_FOR_UPDATE_CLAUSE) != 0)
+    {
+      return;
+    }
+
+  /* Cost-Based Mode A (Pre-Filter): if optimizer already selected a selective B-tree index scan,
+   * preserve it when key ranges filter rows before SIMD scoring. */
+  if (spec->access != ACCESS_METHOD_SEQUENTIAL)
+    {
+      return;
+    }
+
+  /* Match first ORDER BY item (must be ASC, and not NULLS FIRST since NULL vectors are unindexed). */
+  order_by = select_node->info.query.order_by;
+  if (order_by->node_type != PT_SORT_SPEC || order_by->info.sort_spec.asc_or_desc != PT_ASC
+      || order_by->info.sort_spec.nulls_first_or_last == PT_NULLS_FIRST)
+    {
+      return;
+    }
+
+  sort_expr = order_by->info.sort_spec.expr;
+  if (sort_expr == NULL)
+    {
+      return;
+    }
+
+  /* Resolve ORDER BY column alias or ordinal position (e.g., ORDER BY dist ASC or ORDER BY 2 ASC). */
+  if (sort_expr->node_type == PT_VALUE && sort_expr->type_enum == PT_TYPE_INTEGER)
+    {
+      int pos = (int) sort_expr->info.value.data_value.i;
+      PT_NODE *sel_item = select_node->info.query.q.select.list;
+      for (int idx = 1; sel_item != NULL && idx < pos; ++idx)
+	{
+	  sel_item = sel_item->next;
+	}
+      if (sel_item != NULL)
+	{
+	  sort_expr = sel_item;
+	}
+    }
+  else if (sort_expr->node_type == PT_NAME && sort_expr->info.name.resolved == NULL)
+    {
+      const char *ord_name = sort_expr->info.name.original;
+      PT_NODE *sel_item;
+      for (sel_item = select_node->info.query.q.select.list; sel_item != NULL; sel_item = sel_item->next)
+	{
+	  if (sel_item->alias_print != NULL && ord_name != NULL && strcasecmp (sel_item->alias_print, ord_name) == 0)
+	    {
+	      sort_expr = sel_item;
+	      break;
+	    }
+	}
+    }
+
+  /* Unwrap PT_FUNCTION_HOLDER (and order-preserving numeric PT_CAST) added by semantic/type checking. */
+  while (sort_expr != NULL && sort_expr->node_type == PT_EXPR
+	 && (sort_expr->info.expr.op == PT_FUNCTION_HOLDER
+	     || (sort_expr->info.expr.op == PT_CAST && PT_IS_NUMERIC_TYPE (sort_expr->type_enum))))
+    {
+      sort_expr = sort_expr->info.expr.arg1;
+    }
+
+  if (sort_expr != NULL && sort_expr->node_type == PT_FUNCTION)
+    {
+      func_node = sort_expr;
+    }
+  else
+    {
+      return;
+    }
+
+  switch (func_node->info.function.function_type)
+    {
+    case F_VEC_L2_DISTANCE:
+      metric = 0;
+      break;
+    case F_VEC_COSINE_DISTANCE:
+      metric = 1;
+      break;
+    case F_VEC_NEG_INNER_PRODUCT:
+      metric = 2;
+      break;
+    case F_VEC_L1_DISTANCE:
+      metric = 3;
+      break;
+    case F_VEC_HAMMING_DISTANCE:
+      metric = 4;
+      break;
+    case F_VEC_JACCARD_DISTANCE:
+      metric = 5;
+      break;
+    default:
+      return;
+    }
+
+  arg1 = func_node->info.function.arg_list;
+  arg2 = (arg1 != NULL) ? arg1->next : NULL;
+  if (arg1 == NULL || arg2 == NULL || arg2->next != NULL)
+    {
+      return;
+    }
+
+  /* Accept either VEC_*_DISTANCE(col, query) or VEC_*_DISTANCE(query, col). */
+  if (arg1->node_type == PT_NAME)
+    {
+      col_node = arg1;
+      query_node = arg2;
+    }
+  else if (arg2->node_type == PT_NAME)
+    {
+      col_node = arg2;
+      query_node = arg1;
+    }
+  else
+    {
+      return;
+    }
+
+  /* Ensure col_node belongs to this FROM table (reject correlated outer-table columns),
+   * and query_node is row-independent (reject column-to-column distances or subqueries). */
+  if (col_node->info.name.spec_id != 0 && from_spec->info.spec.id != 0
+      && col_node->info.name.spec_id != from_spec->info.spec.id)
+    {
+      return;
+    }
+  {
+    bool has_nonconst = false;
+    (void) parser_walk_tree (parser, query_node, pt_vec_query_has_nonconst_pre, &has_nonconst, NULL, NULL);
+    if (has_nonconst)
+      {
+	return;
+      }
+  }
+
+  /* Resolve vector column ATTR_ID on target class and serialize query WHERE for partial vector index matching. */
+  char query_pred_json[4096];
+  query_pred_json[0] = '\0';
+  {
+    DB_OBJECT *cls_mop = col_node->info.name.db_object;
+    SM_CLASS *smclass = NULL;
+    SM_ATTRIBUTE *att = NULL;
+
+    if (cls_mop == NULL && select_node->info.query.q.select.from != NULL
+	&& select_node->info.query.q.select.from->info.spec.entity_name != NULL)
+      {
+	cls_mop = select_node->info.query.q.select.from->info.spec.entity_name->info.name.db_object;
+      }
+    if (cls_mop == NULL)
+      {
+	cls_mop = ws_mop (&ACCESS_SPEC_CLS_OID (spec), NULL);
+      }
+    if (cls_mop == NULL || au_fetch_class (cls_mop, &smclass, AU_FETCH_READ, AU_SELECT) != NO_ERROR
+	|| smclass == NULL)
+      {
+	return;
+      }
+    att = classobj_find_attribute (smclass, col_node->info.name.original, 0);
+    if (att == NULL)
+      {
+	return;
+      }
+    attr_id = att->id;
+
+    if (select_node->info.query.q.select.where != NULL)
+      {
+	(void) pt_vector_filter_to_json (parser, select_node->info.query.q.select.where, smclass, false,
+					 query_pred_json, sizeof (query_pred_json), NULL, 0, NULL, 0);
+      }
+  }
+
+  /* Lookup matching server-side vector index (preferring implied partial index over full index). */
+  if (vector_index_lookup (&ACCESS_SPEC_CLS_OID (spec), (int) attr_id, metric,
+			   query_pred_json[0] != '\0' ? query_pred_json : NULL, &index_id, &dim) != NO_ERROR
+      || index_id == 0)
+    {
+      return;			/* Mode C: no vector index -> keep SIMD sequential/parallel heap scan */
+    }
+
+  /* Convert query vector AST argument into a server-evaluable REGU_VARIABLE. */
+  q_regu = pt_to_regu_variable (parser, query_node, UNBOX_AS_VALUE);
+  if (q_regu == NULL)
+    {
+      return;
+    }
+
+  /* Mode B: Switch ACCESS_SPEC to ACCESS_METHOD_VECTOR (S_VECTOR_SCAN Iterative HNSW Scan). */
+  regu_alloc (vspec);
+  if (vspec == NULL)
+    {
+      return;
+    }
+  vspec->index_id = index_id;
+  vspec->vec_attr_id = attr_id;
+  vspec->metric = metric;
+  vspec->ef_search = 0;		/* Resolve PRM_ID_VECTOR_HNSW_EF_SEARCH dynamically on server */
+  vspec->top_k = 0;
+  vspec->query_vec_regu = q_regu;
+  vspec->limit_regu = xasl->orderby_limit;
+
+  spec->access = ACCESS_METHOD_VECTOR;
+  spec->indexptr = NULL;
+  spec->vector_spec = vspec;
+  ACCESS_SPEC_SET_FLAG (spec, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+}
+
 static XASL_NODE *
 pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * qo_plan)
 {
@@ -23052,6 +23353,9 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	  db_private_free (NULL, limit_infop);
 	}
     }
+
+  /* Cost-based 3-Mode Vector Scan activation (Mode A Pre-Filter / Mode B S_VECTOR_SCAN / Mode C SIMD Heap). */
+  pt_try_enable_vector_scan (parser, select_node, qo_plan, xasl);
 
   if (pt_set_like_recompile_candidate (parser, qo_plan, xasl) != NO_ERROR)
     {
@@ -38245,7 +38549,7 @@ pt_is_shareable_groupby_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *
 	if (pt_is_aggregate_function (parser, node) || pt_is_analytic_function (parser, node)
 	    || node->info.function.is_order_dependent
 	    || ftype == PT_GENERIC || ftype == F_GENERIC || ftype == F_VID || ftype == F_CLASS_OF
-	    || ftype == F_BENCHMARK)
+	    || ftype == F_BENCHMARK || ftype == F_VEC_INDEX_STATS)
 	  {
 	    *only_allowed = false;
 	    *continue_walk = PT_STOP_WALK;

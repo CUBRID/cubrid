@@ -624,6 +624,9 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <number> stats_option
 %type <number> online_parallel
 %type <number> opt_compact_fill_factor
+%type <node> opt_vector_index_with_clause
+%type <node> vector_index_option_list
+%type <node> vector_index_option
 %type <number> comp_op
 %type <number> opt_of_all_some_any
 %type <number> set_op
@@ -1137,6 +1140,8 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <c2> class_name_with_server_name
 %type <number> opt_index_with_clause
 %type <number> index_with_item_list
+%type <number> opt_vector_spec
+%type <number> vector_elem_type
 
 /*}}}*/
 
@@ -1579,6 +1584,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> COMMITTED
 %token <cptr> COMPACT
 %token <cptr> COMPILE
+%token <cptr> CONCURRENTLY
 %token <cptr> COST
 %token <cptr> CRITICAL
 %token <cptr> CUME_DIST
@@ -1655,6 +1661,33 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> JSON_OBJECTAGG
 %token <cptr> JSON_OBJECT_LEX
 %token <cptr> JSON_PRETTY
+%token <cptr> VECTOR
+%token <cptr> VEC_FROM_TEXT
+%token <cptr> VEC_TO_TEXT
+%token <cptr> VEC_DIM
+%token <cptr> VEC_NORM
+%token <cptr> VEC_L2_DISTANCE
+%token <cptr> VEC_COSINE_DISTANCE
+%token <cptr> VEC_NEG_INNER_PRODUCT
+%token <cptr> VEC_L1_DISTANCE
+%token <cptr> VEC_HAMMING_DISTANCE
+%token <cptr> VEC_JACCARD_DISTANCE
+%token <cptr> VEC_ADD
+%token <cptr> VEC_SUB
+%token <cptr> VEC_MUL
+%token <cptr> VEC_SCALE
+%token <cptr> VEC_NORMALIZE
+%token <cptr> VEC_SUBVECTOR
+%token <cptr> VEC_CONCAT
+%token <cptr> VEC_RRF_SCORE
+%token <cptr> VEC_SUM
+%token <cptr> VEC_AVG
+%token <cptr> SPARSEVEC
+%token <cptr> SPARSEVEC_FROM_TEXT
+%token <cptr> SPARSEVEC_TO_TEXT
+%token <cptr> SPARSEVEC_DIM
+%token <cptr> SPARSEVEC_NNZ
+%token <cptr> VEC_INDEX_STATS
 %token <cptr> JSON_QUOTE
 %token <cptr> JSON_REMOVE
 %token <cptr> JSON_REPLACE
@@ -3234,6 +3267,31 @@ create_stmt
 			$$ = qc;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+	| CREATE VECTOR INDEX identifier ON_ only_class_name index_column_name_list opt_where_clause opt_vector_index_with_clause
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_CREATE_INDEX);
+			PT_NODE *ocs = parser_new_node (this_parser, PT_SPEC);
+			if (node && ocs)
+			  {
+			    ocs->info.spec.entity_name = $6;
+			    ocs->info.spec.only_all = PT_ONLY;
+			    ocs->info.spec.meta_class = PT_CLASS;
+			    PARSER_SAVE_ERR_CONTEXT (ocs, @6.buffer_pos)
+
+			    node->info.index.is_vector = true;
+			    node->info.index.indexed_class = ocs;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    node->info.index.column_names = $7;
+			    node->info.index.where = $8;
+			    node->info.index.vector_options = $9;
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
 	| CREATE SERVER dblink_server_name '(' connect_info ')'
 		{{
                         PT_NODE *node = parser_new_node (this_parser, PT_CREATE_SERVER);
@@ -3988,6 +4046,171 @@ alter_stmt
 		  PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
 	| ALTER						/* 1 */
+	  VECTOR					/* 2 */
+	  INDEX						/* 3 */
+	  identifier					/* 4 */
+	  ON_						/* 5 */
+	  only_class_name				/* 6 */
+	  REBUILD					/* 7 */
+		{{
+			PT_NODE* node = parser_new_node(this_parser, PT_ALTER_INDEX);
+			if (node)
+			  {
+			    node->info.index.code = PT_REBUILD_INDEX;
+			    node->info.index.is_vector = 1;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    if ($6 != NULL)
+			      {
+				PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
+				ocs->info.spec.entity_name = $6;
+				ocs->info.spec.only_all = PT_ONLY;
+				ocs->info.spec.meta_class = PT_CLASS;
+				node->info.index.indexed_class = ocs;
+			      }
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER						/* 1 */
+	  VECTOR					/* 2 */
+	  INDEX						/* 3 */
+	  identifier					/* 4 */
+	  ON_						/* 5 */
+	  only_class_name				/* 6 */
+	  PARTITION					/* 7 */
+	  '('						/* 8 */
+	  identifier					/* 9 */
+	  ')'						/* 10 */
+	  REBUILD					/* 11 */
+		{{
+			PT_NODE* node = parser_new_node(this_parser, PT_ALTER_INDEX);
+			if (node)
+			  {
+			    node->info.index.code = PT_REBUILD_INDEX;
+			    node->info.index.is_vector = 1;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    if ($6 != NULL)
+			      {
+				PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
+				ocs->info.spec.entity_name = $6;
+				ocs->info.spec.only_all = PT_ONLY;
+				ocs->info.spec.meta_class = PT_CLASS;
+				node->info.index.indexed_class = ocs;
+			      }
+			    node->info.index.vector_options = $9;
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER						/* 1 */
+	  VECTOR					/* 2 */
+	  INDEX						/* 3 */
+	  identifier					/* 4 */
+	  ON_						/* 5 */
+	  only_class_name				/* 6 */
+	  REBUILD					/* 7 */
+	  CONCURRENTLY					/* 8 */
+		{{
+			PT_NODE* node = parser_new_node(this_parser, PT_ALTER_INDEX);
+			if (node)
+			  {
+			    node->info.index.code = PT_REBUILD_INDEX;
+			    node->info.index.is_vector = 1;
+			    node->info.index.is_concurrent = 1;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    if ($6 != NULL)
+			      {
+				PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
+				ocs->info.spec.entity_name = $6;
+				ocs->info.spec.only_all = PT_ONLY;
+				ocs->info.spec.meta_class = PT_CLASS;
+				node->info.index.indexed_class = ocs;
+			      }
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER						/* 1 */
+	  VECTOR					/* 2 */
+	  INDEX						/* 3 */
+	  identifier					/* 4 */
+	  ON_						/* 5 */
+	  only_class_name				/* 6 */
+	  PARTITION					/* 7 */
+	  '('						/* 8 */
+	  identifier					/* 9 */
+	  ')'						/* 10 */
+	  REBUILD					/* 11 */
+	  CONCURRENTLY					/* 12 */
+		{{
+			PT_NODE* node = parser_new_node(this_parser, PT_ALTER_INDEX);
+			if (node)
+			  {
+			    node->info.index.code = PT_REBUILD_INDEX;
+			    node->info.index.is_vector = 1;
+			    node->info.index.is_concurrent = 1;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    if ($6 != NULL)
+			      {
+				PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
+				ocs->info.spec.entity_name = $6;
+				ocs->info.spec.only_all = PT_ONLY;
+				ocs->info.spec.meta_class = PT_CLASS;
+				node->info.index.indexed_class = ocs;
+			      }
+			    node->info.index.vector_options = $9;
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER						/* 1 */
+	  VECTOR					/* 2 */
+	  INDEX						/* 3 */
+	  identifier					/* 4 */
+	  ON_						/* 5 */
+	  only_class_name				/* 6 */
+	  COMPACT					/* 7 */
+		{{
+			PT_NODE* node = parser_new_node(this_parser, PT_ALTER_INDEX);
+			if (node)
+			  {
+			    node->info.index.code = PT_COMPACT_INDEX;
+			    node->info.index.is_vector = 1;
+			    node->info.index.fill_factor = BTREE_COMPACT_DEFAULT_FILL_FACTOR;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    if ($6 != NULL)
+			      {
+				PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
+				ocs->info.spec.entity_name = $6;
+				ocs->info.spec.only_all = PT_ONLY;
+				ocs->info.spec.meta_class = PT_CLASS;
+				node->info.index.indexed_class = ocs;
+			      }
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER						/* 1 */
 	  INDEX						/* 2 */
 	  identifier					/* 3 */
 	  ON_						/* 4 */
@@ -4710,6 +4933,28 @@ drop_stmt
 			    $$ = node;
 			    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 			  }
+		}}
+	| DROP VECTOR INDEX identifier ON_ only_class_name
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_DROP_INDEX);
+			PT_NODE *ocs = parser_new_node (this_parser, PT_SPEC);
+			if (node && ocs)
+			  {
+			    ocs->info.spec.entity_name = $6;
+			    ocs->info.spec.only_all = PT_ONLY;
+			    ocs->info.spec.meta_class = PT_CLASS;
+			    PARSER_SAVE_ERR_CONTEXT (ocs, @6.buffer_pos)
+
+			    node->info.index.is_vector = true;
+			    node->info.index.index_name = $4;
+			    if (node->info.index.index_name)
+			      {
+				node->info.index.index_name->info.name.meta_class = PT_INDEX_NAME;
+			      }
+			    node->info.index.indexed_class = ocs;
+			  }
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
 	| DROP USER identifier
 		{{
@@ -15999,6 +16244,34 @@ reserved_func
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+	| VEC_SUM '(' expression_ ')'
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_FUNCTION);
+
+			if (node)
+			  {
+			    node->info.function.function_type = PT_VEC_SUM;
+			    node->info.function.all_or_distinct = PT_ALL;
+			    node->info.function.arg_list = parser_make_link ($3, NULL);
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| VEC_AVG '(' expression_ ')'
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_FUNCTION);
+
+			if (node)
+			  {
+			    node->info.function.function_type = PT_VEC_AVG;
+			    node->info.function.all_or_distinct = PT_ALL;
+			    node->info.function.arg_list = parser_make_link ($3, NULL);
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
 	| JSON_OBJECTAGG '(' expression_list ')'
 		{{
  			PT_NODE *node = parser_new_node (this_parser, PT_FUNCTION);
@@ -16871,6 +17144,127 @@ reserved_func
         | JSON_PRETTY '(' expression_list ')'
 		{{
                     $$ = parser_make_func_with_arg_count (this_parser, F_JSON_PRETTY, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_FROM_TEXT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_FROM_TEXT, $3, 1, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_TO_TEXT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_TO_TEXT, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_DIM '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_DIM, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_NORM '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_NORM, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_L2_DISTANCE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_L2_DISTANCE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_COSINE_DISTANCE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_COSINE_DISTANCE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_NEG_INNER_PRODUCT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_NEG_INNER_PRODUCT, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_L1_DISTANCE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_L1_DISTANCE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_HAMMING_DISTANCE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_HAMMING_DISTANCE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_JACCARD_DISTANCE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_JACCARD_DISTANCE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_ADD '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_ADD, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_SUB '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_SUB, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_MUL '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_MUL, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_SCALE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_SCALE, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_NORMALIZE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_NORMALIZE, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_SUBVECTOR '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_SUBVECTOR, $3, 3, 3);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_CONCAT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_CONCAT, $3, 2, 2);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_RRF_SCORE '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_RRF_SCORE, $3, 2, 3);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | SPARSEVEC_FROM_TEXT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_SPARSEVEC_FROM_TEXT, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | SPARSEVEC_TO_TEXT '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_SPARSEVEC_TO_TEXT, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | SPARSEVEC_DIM '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_SPARSEVEC_DIM, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | SPARSEVEC_NNZ '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_SPARSEVEC_NNZ, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_INDEX_STATS '(' expression_list ')'
+		{{
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_INDEX_STATS, $3, 1, 1);
+		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+        | VEC_INDEX_STATS '(' ')'
+		{{
+		    PT_NODE *star_arg = pt_make_string_value (this_parser, "*");
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_INDEX_STATS, star_arg, 1, 1);
 		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
         | JSON_QUOTE '(' expression_list ')'
@@ -19613,6 +20007,40 @@ primitive_type
 
 			$$ = ctn;
 		}}
+	| VECTOR opt_vector_spec %dprec 2
+		{{
+			container_2 ctn;
+			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
+			if (dt != NULL)
+			  {
+			    dt->type_enum = PT_TYPE_VARBIT;
+			    dt->info.data_type.precision = $2;
+			  }
+			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_VARBIT), dt);
+			$$ = ctn;
+		}}
+	| SPARSEVEC opt_prec_1 %dprec 2
+		{{
+			container_2 ctn;
+			PT_NODE *len = $2;
+			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
+			if (len != NULL)
+			  {
+			    int dim = len->info.value.data_value.i;
+			    if (len->type_enum != PT_TYPE_INTEGER || dim < 1 || dim > 1000000)
+			      {
+				PT_ERRORmf (this_parser, len, MSGCAT_SET_PARSER_SYNTAX,
+					    MSGCAT_SYNTAX_MAX_BITLEN, 1000000);
+			      }
+			  }
+			if (dt != NULL)
+			  {
+			    dt->type_enum = PT_TYPE_VARBIT;
+			    dt->info.data_type.precision = DB_MAX_VARBIT_PRECISION;
+			  }
+			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_VARBIT), dt);
+			$$ = ctn;
+		}}
 	| OBJECT
 		{{
 			container_2 ctn;
@@ -19691,7 +20119,7 @@ primitive_type
 			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CLOB), NULL);
 			$$ = ctn;
 		}}
-	| class_name opt_identity
+	| class_name opt_identity %dprec 1
 		{{
 			container_2 ctn;
 			PT_TYPE_ENUM typ = PT_TYPE_OBJECT;
@@ -20117,6 +20545,119 @@ opt_prec_1
 		}}
 	;
 
+vector_elem_type
+	: IdName
+		{{
+			if (strcasecmp ($1, "FP32") == 0 || strcasecmp ($1, "FLOAT32") == 0)
+			  {
+			    $$ = 0; /* FP32 */
+			  }
+			else if (strcasecmp ($1, "FP16") == 0 || strcasecmp ($1, "FLOAT16") == 0 || strcasecmp ($1, "HALF") == 0)
+			  {
+			    $$ = 1; /* FP16 */
+			  }
+			else if (strcasecmp ($1, "INT8") == 0 || strcasecmp ($1, "SQ8") == 0)
+			  {
+			    $$ = 2; /* INT8 */
+			  }
+			else if (strcasecmp ($1, "BQ1") == 0)
+			  {
+			    $$ = 4; /* BINARY / BQ1 */
+			  }
+			else
+			  {
+			    $$ = -1;
+			  }
+		}}
+	| BINARY
+		{{
+			$$ = 4; /* BINARY / BQ1 */
+		}}
+	| FLOAT_
+		{{
+			$$ = 0; /* FP32 */
+		}}
+	;
+
+opt_vector_spec
+	: /* empty */
+		{{
+			/* Flexible dense VECTOR without fixed dimension (VECTOR_FLEX_VARBIT_PRECISION). */
+			$$ = (4 + 16384 * 4 + 1) * 8;
+		}}
+	| '(' '*' ')'
+		{{
+			$$ = (4 + 16384 * 4 + 1) * 8;
+		}}
+	| '(' '*' ',' vector_elem_type ')'
+		{{
+			if ($4 < 0)
+			  {
+			    PT_ERROR (this_parser, NULL,
+				      "Invalid VECTOR element type (expected FP32, FP16, INT8, or BINARY).");
+			  }
+			$$ = (4 + 16384 * 4 + 1) * 8;
+		}}
+	| '(' unsigned_integer ')'
+		{{
+			PT_NODE *len = $2;
+			int bit_prec = (4 + 16384 * 4 + 1) * 8;
+			if (len != NULL)
+			  {
+			    int dim = len->info.value.data_value.i;
+			    if (len->type_enum != PT_TYPE_INTEGER || dim < 1 || dim > 16384)
+			      {
+				PT_ERRORmf (this_parser, len, MSGCAT_SET_PARSER_SYNTAX,
+					    MSGCAT_SYNTAX_MAX_BITLEN, 16384);
+			      }
+			    else
+			      {
+				bit_prec = (4 + dim * 4) * 8;
+			      }
+			  }
+			$$ = bit_prec;
+		}}
+	| '(' unsigned_integer ',' vector_elem_type ')'
+		{{
+			PT_NODE *len = $2;
+			int etype = $4;
+			int bit_prec = (4 + 16384 * 4 + 1) * 8;
+			if (len == NULL || len->type_enum != PT_TYPE_INTEGER
+			    || len->info.value.data_value.i < 1 || len->info.value.data_value.i > 16384)
+			  {
+			    PT_ERRORmf (this_parser, len, MSGCAT_SET_PARSER_SYNTAX,
+					MSGCAT_SYNTAX_MAX_BITLEN, 16384);
+			  }
+			else if (etype < 0)
+			  {
+			    PT_ERROR (this_parser, len,
+				      "Invalid VECTOR element type (expected FP32, FP16, INT8, or BINARY).");
+			  }
+			else
+			  {
+			    int dim = len->info.value.data_value.i;
+			    if (etype == 0)
+			      {
+				bit_prec = (4 + dim * 4) * 8;
+			      }
+			    else if (etype == 1)
+			      {
+				bit_prec = (4 + dim * 2) * 8;
+			      }
+			    else if (etype == 2)
+			      {
+				bit_prec = (4 + 8 + dim) * 8;
+			      }
+			    else /* etype == 4 (BINARY / BQ1) */
+			      {
+				int words = (dim + 63) / 64;
+				bit_prec = (4 + words * 8 + 4) * 8;
+			      }
+			  }
+			$$ = bit_prec;
+		}}
+	;
+
 opt_padding
 	: /* empty */
 		{{
@@ -20369,6 +20910,81 @@ index_with_item_list
 		$$ = $3;
           }
         ;
+
+opt_vector_index_with_clause
+	: /* empty */
+		{{
+			$$ = NULL;
+		}}
+	| WITH '(' vector_index_option_list ')'
+		{{
+			$$ = $3;
+		}}
+	;
+
+vector_index_option_list
+	: vector_index_option
+		{{
+			$$ = $1;
+		}}
+	| vector_index_option_list ',' vector_index_option
+		{{
+			$$ = parser_append_node ($3, $1);
+		}}
+	;
+
+vector_index_option
+	: IdName '=' char_string_literal
+		{{
+			PT_NODE *opt = parser_new_node (this_parser, PT_NAME);
+			if (opt)
+			  {
+			    opt->info.name.original = $1;
+			    opt->info.name.resolved = $3 ? (const char *) $3->info.value.data_value.str->bytes : NULL;
+			  }
+			$$ = opt;
+		}}
+	| TYPE '=' char_string_literal
+		{{
+			PT_NODE *opt = parser_new_node (this_parser, PT_NAME);
+			if (opt)
+			  {
+			    opt->info.name.original = "type";
+			    opt->info.name.resolved = $3 ? (const char *) $3->info.value.data_value.str->bytes : NULL;
+			  }
+			$$ = opt;
+		}}
+	| STORAGE '=' char_string_literal
+		{{
+			PT_NODE *opt = parser_new_node (this_parser, PT_NAME);
+			if (opt)
+			  {
+			    opt->info.name.original = "storage";
+			    opt->info.name.resolved = $3 ? (const char *) $3->info.value.data_value.str->bytes : NULL;
+			  }
+			$$ = opt;
+		}}
+	| IdName '=' UNSIGNED_INTEGER
+		{{
+			PT_NODE *opt = parser_new_node (this_parser, PT_NAME);
+			if (opt)
+			  {
+			    opt->info.name.original = $1;
+			    opt->info.name.resolved = $3;
+			  }
+			$$ = opt;
+		}}
+	| PARALLEL '=' UNSIGNED_INTEGER
+		{{
+			PT_NODE *opt = parser_new_node (this_parser, PT_NAME);
+			if (opt)
+			  {
+			    opt->info.name.original = "parallel";
+			    opt->info.name.resolved = $3;
+			  }
+			$$ = opt;
+		}}
+	;
 
 opt_compact_fill_factor
 	: /* empty */
@@ -21068,6 +21684,7 @@ identifier
 	| COMMENT                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COMMITTED              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COMPACT                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| CONCURRENTLY           {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COMPILE                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COST                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CRITICAL               {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
@@ -21151,6 +21768,33 @@ identifier
 	| JSON_TYPE              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| JSON_UNQUOTE           {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| JSON_VALID             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VECTOR                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_FROM_TEXT          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_TO_TEXT            {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_DIM                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_NORM               {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_L2_DISTANCE        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_COSINE_DISTANCE    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_NEG_INNER_PRODUCT  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_L1_DISTANCE        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_HAMMING_DISTANCE   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_JACCARD_DISTANCE   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_ADD                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_SUB                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_MUL                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_SCALE              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_NORMALIZE          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_SUBVECTOR          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_CONCAT             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_RRF_SCORE          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_SUM                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_AVG                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SPARSEVEC              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SPARSEVEC_FROM_TEXT    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SPARSEVEC_TO_TEXT      {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SPARSEVEC_DIM          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SPARSEVEC_NNZ          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| VEC_INDEX_STATS        {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KEYS                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KILL                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| LABEL                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}

@@ -94,6 +94,10 @@ set(BASE_SOURCES
   ${BASE_DIR}/ini_parser.c
   ${BASE_DIR}/intl_support.c
   ${BASE_DIR}/json_builder.cpp
+  ${BASE_DIR}/vector_type.cpp
+  ${BASE_DIR}/vector_simd.cpp
+  ${BASE_DIR}/vector_simd_avx2.cpp
+  ${BASE_DIR}/vector_simd_avx512.cpp
   ${BASE_DIR}/language_support.c
   ${BASE_DIR}/locale_helper.cpp
   ${BASE_DIR}/locale_support.c
@@ -300,6 +304,7 @@ set(QUERY_SOURCES
   ${QUERY_DIR}/regu_var.cpp
   ${QUERY_DIR}/scan_json_table.cpp
   ${QUERY_DIR}/scan_manager.c
+  ${QUERY_DIR}/scan_vector.cpp
   ${QUERY_DIR}/serial.c
   ${QUERY_DIR}/set_scan.c
   ${QUERY_DIR}/show_scan.c
@@ -573,6 +578,14 @@ set(STORAGE_SOURCES
   ${STORAGE_DIR}/storage_common.c
   ${STORAGE_DIR}/system_catalog.c
   ${STORAGE_DIR}/tde.c
+  ${STORAGE_DIR}/vector/vector_pq.cpp
+  ${STORAGE_DIR}/vector/vector_graph_cache.cpp
+  ${STORAGE_DIR}/vector/hnsw_engine.cpp
+  ${STORAGE_DIR}/vector/aux_table_vector_store.cpp
+  ${STORAGE_DIR}/vector/direct_page_vector_store.cpp
+  ${STORAGE_DIR}/vector/sparse_inverted_index.cpp
+  ${STORAGE_DIR}/vector/vector_filter_expr.cpp
+  ${STORAGE_DIR}/vector/vector_index_manager.cpp
   )
 set(STORAGE_HEADERS
   ${STORAGE_DIR}/bestspace.hpp
@@ -660,6 +673,10 @@ if(UNIX)
   set_source_files_properties(${COMPAT_DIR}/db_json_allocator.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
   set_source_files_properties(${COMPAT_DIR}/db_json_path.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
   set_source_files_properties(${COMPAT_DIR}/db_json_types_internal.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)$")
+    set_source_files_properties(${BASE_DIR}/vector_simd_avx2.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+    set_source_files_properties(${BASE_DIR}/vector_simd_avx512.cpp PROPERTIES COMPILE_FLAGS "-mavx512f -mavx512vl")
+  endif()
 endif(UNIX)
 
 SET_SOURCE_FILES_PROPERTIES(

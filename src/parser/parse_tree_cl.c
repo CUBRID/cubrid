@@ -20023,6 +20023,7 @@ pt_function_is_allowed_as_function_index (const PT_NODE * func)
   switch (func->info.function.function_type)
     {
     case F_BENCHMARK:
+    case F_VEC_INDEX_STATS:
     case F_JSON_OBJECT:
     case F_JSON_ARRAY:
     case F_JSON_MERGE:
@@ -20047,6 +20048,28 @@ pt_function_is_allowed_as_function_index (const PT_NODE * func)
     case F_JSON_TYPE:
     case F_JSON_VALID:
     case F_JSON_PRETTY:
+    case F_VEC_FROM_TEXT:
+    case F_VEC_TO_TEXT:
+    case F_VEC_DIM:
+    case F_VEC_NORM:
+    case F_VEC_L2_DISTANCE:
+    case F_VEC_COSINE_DISTANCE:
+    case F_VEC_NEG_INNER_PRODUCT:
+    case F_VEC_L1_DISTANCE:
+    case F_VEC_HAMMING_DISTANCE:
+    case F_VEC_JACCARD_DISTANCE:
+    case F_VEC_ADD:
+    case F_VEC_SUB:
+    case F_VEC_MUL:
+    case F_VEC_SCALE:
+    case F_VEC_NORMALIZE:
+    case F_VEC_SUBVECTOR:
+    case F_VEC_CONCAT:
+    case F_VEC_RRF_SCORE:
+    case F_SPARSEVEC_FROM_TEXT:
+    case F_SPARSEVEC_TO_TEXT:
+    case F_SPARSEVEC_DIM:
+    case F_SPARSEVEC_NNZ:
     case F_JSON_QUOTE:
     case F_JSON_UNQUOTE:
       return true;

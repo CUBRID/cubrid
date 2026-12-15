@@ -463,6 +463,7 @@ include_directories(
   src/query
   src/session
   src/storage
+  src/storage/vector
   src/thread
   src/transaction
   src/xasl

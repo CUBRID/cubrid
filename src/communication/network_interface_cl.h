@@ -337,6 +337,12 @@ extern BTREE_SEARCH btree_find_multi_uniques (OID * class_oid, int pruning_type,
 extern int btree_class_test_unique (char *buf, int buf_size);
 extern int btree_compact_overflow (BTID * btid, int fill_factor, INT64 * keys_compacted, INT64 * pages_freed,
 				   INT64 * pairs_skipped);
+extern int vector_index_build (const OID * class_oid, int attr_id, int dim, int metric, int m, int ef_construction,
+			       int quantization, uint64_t index_id, const char *index_name, const char *meta_table,
+			       const char *graph_table);
+extern int vector_index_drop (const char *index_name, uint64_t index_id);
+extern int vector_index_lookup (const OID * class_oid, int attr_id, int metric, const char *query_pred_json,
+				uint64_t * out_index_id, int *out_dim);
 extern int qfile_get_list_file_page (QUERY_ID query_id, VOLID volid, PAGEID pageid, char *buffer, int *buffer_size);
 extern int qmgr_prepare_query (struct compile_context *context, xasl_stream * stream);
 

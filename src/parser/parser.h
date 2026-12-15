@@ -818,6 +818,9 @@ extern "C"
   extern bool pt_dblink_merge_is_inscope (PARSER_CONTEXT * parser, PT_NODE * merge);
 
   extern PT_NODE *pt_count_name_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+  extern int pt_vector_filter_to_json (PARSER_CONTEXT * parser, const PT_NODE * where, SM_CLASS * smclass,
+				       bool strict_mode, char *json_buf, size_t json_sz, char *sql_buf,
+				       size_t sql_sz, char *err_msg, size_t err_sz);
 #ifdef __cplusplus
 }
 #endif

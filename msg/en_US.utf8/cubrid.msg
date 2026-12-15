@@ -1586,7 +1586,19 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1438 The check for out-of-row storage (OOS) value chains that no record references was skipped: %1$s.
 
-1439 Last Error
+1439 Vector dimension must be between %1$d and %2$d.
+1440 Invalid vector literal or non-finite element value.
+1441 Vector dimension mismatch: expected %1$d, got %2$d.
+1442 Invalid vector index option '%1$s': %2$s.
+1443 Direct ordering comparison is not supported for VECTOR type; use a vector distance function.
+1444 Unsupported vector operation for current type or quantization: %1$s.
+1445 Vector arithmetic result overflowed finite FP32 range.
+1446 Vector subvector range (start=%1$d, len=%2$d) is out of bounds for dimension %3$d.
+1447 Sparse vector dimension must be between %1$d and %2$d with at most %3$d non-zero elements.
+1448 Invalid partial vector index WHERE predicate: %1$s.
+1449 Online rebuild is already in progress for vector index '%1$s'.
+
+1450 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

@@ -959,7 +959,8 @@ typedef enum
   ACCESS_METHOD_SEQUENTIAL_RECORD_INFO,	/* sequential scan that will read record info */
   ACCESS_METHOD_SEQUENTIAL_PAGE_SCAN,	/* sequential scan access that only scans pages without accessing record data */
   ACCESS_METHOD_INDEX_KEY_INFO,	/* indexed access to obtain key information */
-  ACCESS_METHOD_INDEX_NODE_INFO	/* indexed access to obtain b-tree node info */
+  ACCESS_METHOD_INDEX_NODE_INFO,	/* indexed access to obtain b-tree node info */
+  ACCESS_METHOD_VECTOR		/* native vector HNSW iterative scan access */
     /* ACCESS_METHOD_SEQUENTIAL_SAMPLING_SCAN was removed with the query-based statistics sampling path */
 } ACCESS_METHOD;
 
@@ -1353,6 +1354,7 @@ struct access_spec_node
   TARGET_TYPE type;		/* target class or list */
   ACCESS_METHOD access;		/* access method */
   INDX_INFO *indexptr;		/* index info if index accessing */
+  VECTOR_SCAN_SPEC *vector_spec;	/* vector scan info if ACCESS_METHOD_VECTOR */
   BTID btid;
   PRED_EXPR *where_key;		/* key filter expression */
   PRED_EXPR *where_pred;	/* predicate expression */

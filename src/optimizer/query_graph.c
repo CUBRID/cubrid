@@ -4423,6 +4423,29 @@ get_expr_fcode_rank (FUNC_CODE fcode)
     case F_JSON_MERGE_PATCH:
     case F_JSON_OBJECT:
     case F_JSON_PRETTY:
+    case F_VEC_FROM_TEXT:
+    case F_VEC_TO_TEXT:
+    case F_VEC_DIM:
+    case F_VEC_NORM:
+    case F_VEC_L2_DISTANCE:
+    case F_VEC_COSINE_DISTANCE:
+    case F_VEC_NEG_INNER_PRODUCT:
+    case F_VEC_L1_DISTANCE:
+    case F_VEC_HAMMING_DISTANCE:
+    case F_VEC_JACCARD_DISTANCE:
+    case F_VEC_ADD:
+    case F_VEC_SUB:
+    case F_VEC_MUL:
+    case F_VEC_SCALE:
+    case F_VEC_NORMALIZE:
+    case F_VEC_SUBVECTOR:
+    case F_VEC_CONCAT:
+    case F_VEC_RRF_SCORE:
+    case F_SPARSEVEC_FROM_TEXT:
+    case F_SPARSEVEC_TO_TEXT:
+    case F_SPARSEVEC_DIM:
+    case F_SPARSEVEC_NNZ:
+    case F_VEC_INDEX_STATS:
     case F_JSON_QUOTE:
     case F_JSON_REMOVE:
     case F_JSON_REPLACE:

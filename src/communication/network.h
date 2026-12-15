@@ -326,7 +326,12 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_GETPACK_GLOBAL_TRAN) \
   \
   /* the smallest or largest key of an index, for the optimizer's estimate past a stale histogram */ \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY) \
+  \
+  /* native vector index RPCs - appended at the end so no existing request number moves */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_VECTOR_INDEX_BUILD) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_VECTOR_INDEX_DROP) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_VECTOR_INDEX_LOOKUP)
 
 enum net_server_request
 {

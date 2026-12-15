@@ -110,6 +110,7 @@
 #include <set>
 #include <vector>
 #include "dblink_scan.h"
+#include "scan_vector.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -2581,6 +2582,9 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	  break;
 	case S_HASH_PROBE_SCAN:
 	  break;
+	case S_VECTOR_SCAN:
+	  scan_vector_clear_runtime (&p->s_id.s.vsid);
+	  break;
 	}
       if (p->s_id.val_list)
 	{
@@ -2627,6 +2631,15 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 			qexec_clear_regu_var (thread_p, xasl_p, indx_info->key_info.key_limit_u, is_final,
 					      for_parallel_aptr);
 		    }
+		}
+	    }
+	  else if (p->access == ACCESS_METHOD_VECTOR && p->vector_spec != NULL)
+	    {
+	      if (p->vector_spec->query_vec_regu != NULL)
+		{
+		  pg_cnt +=
+		    qexec_clear_regu_var (thread_p, xasl_p, p->vector_spec->query_vec_regu, is_final,
+					  for_parallel_aptr);
 		}
 	    }
 	  break;
@@ -12188,6 +12201,26 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 	      }
 	    break;
 
+	  case ACCESS_METHOD_VECTOR:
+	    error_code = scan_open_vector_scan (thread_p, s_id, mvcc_select_lock_needed, upddel_target_scan,
+						scan_op_type, fixed, grouped, curr_spec->single_fetch,
+						curr_spec->s_dbval, val_list, vd, curr_spec->vector_spec,
+						&ACCESS_SPEC_CLS_OID (curr_spec), &ACCESS_SPEC_HFID (curr_spec),
+						curr_spec->s.cls_node.cls_regu_list_pred, curr_spec->where_pred,
+						curr_spec->s.cls_node.cls_regu_list_rest,
+						curr_spec->s.cls_node.num_attrs_pred,
+						curr_spec->s.cls_node.attrids_pred,
+						curr_spec->s.cls_node.cache_pred,
+						curr_spec->s.cls_node.num_attrs_rest,
+						curr_spec->s.cls_node.attrids_rest,
+						curr_spec->s.cls_node.cache_rest);
+	    if (error_code != NO_ERROR)
+	      {
+		ASSERT_ERROR ();
+		goto exit_on_error;
+	      }
+	    break;
+
 	  case ACCESS_METHOD_INDEX:
 	    /* a min/max only scan reads one end of the key range in a pass and turns around for the other end
 	     * (qexec_intprt_fnc ()). When no aggregate takes its value from the end the first pass reads (MAX alone
@@ -17349,6 +17382,25 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 
 	      break;
 	    }			/* case ACCESS_METHOD_INDEX */
+
+	  case ACCESS_METHOD_VECTOR:
+	    {
+	      error =
+		scan_open_vector_scan (thread_p, &spec->s_id, spec->s_id.mvcc_select_lock_needed,
+				       spec->s_id.upddel_target_scan, spec->s_id.scan_op_type, spec->s_id.fixed,
+				       spec->s_id.grouped, spec->s_id.single_fetch, spec->s_dbval, spec->s_id.val_list,
+				       spec->s_id.vd, spec->vector_spec, &class_oid, &class_hfid,
+				       spec->s.cls_node.cls_regu_list_pred, spec->where_pred,
+				       spec->s.cls_node.cls_regu_list_rest, spec->s.cls_node.num_attrs_pred,
+				       spec->s.cls_node.attrids_pred, spec->s.cls_node.cache_pred,
+				       spec->s.cls_node.num_attrs_rest, spec->s.cls_node.attrids_rest,
+				       spec->s.cls_node.cache_rest);
+	      if (error != NO_ERROR)
+		{
+		  return S_ERROR;
+		}
+	      break;
+	    }			/* case ACCESS_METHOD_VECTOR */
 
 	  case ACCESS_METHOD_JSON_TABLE:	/* fall through */
 	  case ACCESS_METHOD_SCHEMA:	/* fall through */

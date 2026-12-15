@@ -8311,7 +8311,8 @@ pt_fold_constants_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 	}
       break;
     case PT_FUNCTION:
-      if (node->info.function.function_type == F_BENCHMARK)
+      if (node->info.function.function_type == F_BENCHMARK
+	  || node->info.function.function_type == F_VEC_INDEX_STATS)
 	{
 	  // we want to test full execution of sub-tree; don't fold it!
 	  *continue_walk = PT_LIST_WALK;
@@ -8484,7 +8485,8 @@ pt_fold_constants_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
       node = pt_fold_const_expr (parser, node, arg);
       break;
     case PT_FUNCTION:
-      if (node->info.function.function_type == F_BENCHMARK)
+      if (node->info.function.function_type == F_BENCHMARK
+	  || node->info.function.function_type == F_VEC_INDEX_STATS)
 	{
 	  // restore walking; I hope this was continue_walk!
 	  *continue_walk = PT_CONTINUE_WALK;
@@ -20426,6 +20428,94 @@ pt_evaluate_function_w_args (PARSER_CONTEXT * parser, FUNC_CODE fcode, DB_VALUE 
 
     case F_JSON_PRETTY:
       error = db_evaluate_json_pretty (result, args, num_args);
+      break;
+
+    case F_VEC_FROM_TEXT:
+      error = db_evaluate_vec_from_text (result, args, num_args);
+      break;
+
+    case F_VEC_TO_TEXT:
+      error = db_evaluate_vec_to_text (result, args, num_args);
+      break;
+
+    case F_VEC_DIM:
+      error = db_evaluate_vec_dim (result, args, num_args);
+      break;
+
+    case F_VEC_NORM:
+      error = db_evaluate_vec_norm (result, args, num_args);
+      break;
+
+    case F_VEC_L2_DISTANCE:
+      error = db_evaluate_vec_l2_distance (result, args, num_args);
+      break;
+
+    case F_VEC_COSINE_DISTANCE:
+      error = db_evaluate_vec_cosine_distance (result, args, num_args);
+      break;
+
+    case F_VEC_NEG_INNER_PRODUCT:
+      error = db_evaluate_vec_neg_inner_product (result, args, num_args);
+      break;
+
+    case F_VEC_L1_DISTANCE:
+      error = db_evaluate_vec_l1_distance (result, args, num_args);
+      break;
+
+    case F_VEC_HAMMING_DISTANCE:
+      error = db_evaluate_vec_hamming_distance (result, args, num_args);
+      break;
+
+    case F_VEC_JACCARD_DISTANCE:
+      error = db_evaluate_vec_jaccard_distance (result, args, num_args);
+      break;
+
+    case F_VEC_ADD:
+      error = db_evaluate_vec_add (result, args, num_args);
+      break;
+
+    case F_VEC_SUB:
+      error = db_evaluate_vec_sub (result, args, num_args);
+      break;
+
+    case F_VEC_MUL:
+      error = db_evaluate_vec_mul (result, args, num_args);
+      break;
+
+    case F_VEC_SCALE:
+      error = db_evaluate_vec_scale (result, args, num_args);
+      break;
+
+    case F_VEC_NORMALIZE:
+      error = db_evaluate_vec_normalize (result, args, num_args);
+      break;
+
+    case F_VEC_SUBVECTOR:
+      error = db_evaluate_vec_subvector (result, args, num_args);
+      break;
+
+    case F_VEC_CONCAT:
+      error = db_evaluate_vec_concat (result, args, num_args);
+      break;
+
+    case F_VEC_RRF_SCORE:
+      error = db_evaluate_vec_rrf_score (result, args, num_args);
+      break;
+
+    case F_SPARSEVEC_FROM_TEXT:
+      error = db_evaluate_sparsevec_from_text (result, args, num_args);
+      break;
+
+    case F_SPARSEVEC_TO_TEXT:
+      error = db_evaluate_sparsevec_to_text (result, args, num_args);
+      break;
+
+    case F_SPARSEVEC_DIM:
+      error = db_evaluate_sparsevec_dim (result, args, num_args);
+      break;
+
+    case F_SPARSEVEC_NNZ:
+      error = db_evaluate_sparsevec_nnz (result, args, num_args);
       break;
 
     case F_JSON_QUOTE:

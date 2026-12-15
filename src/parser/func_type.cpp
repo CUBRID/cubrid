@@ -60,6 +60,120 @@ func_all_signatures sig_ret_int_arg_str =
   {PT_TYPE_INTEGER, {PT_GENERIC_TYPE_STRING}, {}},
 };
 
+func_all_signatures sig_ret_varbit_arg_str =
+{
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_varbit_arg_vec_from_text =
+{
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_NULL}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_NULL, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_TYPE_NULL}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_TYPE_NULL}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE, PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_varchar_arg_str =
+{
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARCHAR, {PT_TYPE_NULL}, {}},
+  {PT_TYPE_VARCHAR, {PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_varchar_arg_vec =
+{
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARCHAR, {PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_int_arg_vec =
+{
+  {PT_TYPE_INTEGER, {PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_INTEGER, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_INTEGER, {PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_double_arg_vec =
+{
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_DOUBLE, {PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_double_arg_vec_vec =
+{
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_BIT, PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_BIT, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_BIT, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_DOUBLE, {PT_TYPE_MAYBE, PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_STRING, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_DOUBLE, {PT_TYPE_MAYBE, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_DOUBLE, {PT_TYPE_MAYBE, PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_varbit_arg_vec =
+{
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_NULL}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE}, {}},
+};
+
+func_all_signatures sig_ret_varbit_arg_vec_vec =
+{
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE, PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_NULL, PT_GENERIC_TYPE_ANY}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_ANY, PT_TYPE_NULL}, {}},
+};
+
+func_all_signatures sig_ret_varbit_arg_vec_num =
+{
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_GENERIC_TYPE_NUMBER}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_NUMBER}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE, PT_GENERIC_TYPE_NUMBER}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_NULL, PT_GENERIC_TYPE_ANY}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_ANY, PT_TYPE_NULL}, {}},
+};
+
+func_all_signatures sig_ret_varbit_arg_vec_int_int =
+{
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_GENERIC_TYPE_NUMBER, PT_GENERIC_TYPE_NUMBER}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_NUMBER, PT_GENERIC_TYPE_NUMBER}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE, PT_GENERIC_TYPE_NUMBER, PT_GENERIC_TYPE_NUMBER}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_ANY, PT_TYPE_MAYBE, PT_GENERIC_TYPE_ANY}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_ANY, PT_GENERIC_TYPE_ANY, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_NULL, PT_GENERIC_TYPE_ANY, PT_GENERIC_TYPE_ANY}, {}},
+};
+
+func_all_signatures sig_ret_double_arg_rrf =
+{
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_ANY, PT_GENERIC_TYPE_ANY}, {}},
+  {PT_TYPE_DOUBLE, {PT_GENERIC_TYPE_ANY, PT_GENERIC_TYPE_ANY, PT_GENERIC_TYPE_ANY}, {}},
+};
+
 func_all_signatures sig_ret_bigint =
 {
   {PT_TYPE_BIGINT, {}, {}},
@@ -483,6 +597,45 @@ get_signatures (FUNC_CODE ft)
       return &sig_ret_string_arg_jdoc;
     case F_JSON_VALID:
       return &sig_ret_int_arg_any;
+    case F_VEC_FROM_TEXT:
+      return &sig_ret_varbit_arg_vec_from_text;
+    case F_VEC_TO_TEXT:
+      return &sig_ret_varchar_arg_vec;
+    case F_VEC_DIM:
+      return &sig_ret_int_arg_vec;
+    case F_VEC_NORM:
+      return &sig_ret_double_arg_vec;
+    case F_VEC_L2_DISTANCE:
+    case F_VEC_COSINE_DISTANCE:
+    case F_VEC_NEG_INNER_PRODUCT:
+    case F_VEC_L1_DISTANCE:
+    case F_VEC_HAMMING_DISTANCE:
+    case F_VEC_JACCARD_DISTANCE:
+      return &sig_ret_double_arg_vec_vec;
+    case F_VEC_ADD:
+    case F_VEC_SUB:
+    case F_VEC_MUL:
+    case F_VEC_CONCAT:
+      return &sig_ret_varbit_arg_vec_vec;
+    case F_VEC_SCALE:
+      return &sig_ret_varbit_arg_vec_num;
+    case F_VEC_NORMALIZE:
+    case PT_VEC_SUM:
+    case PT_VEC_AVG:
+      return &sig_ret_varbit_arg_vec;
+    case F_VEC_SUBVECTOR:
+      return &sig_ret_varbit_arg_vec_int_int;
+    case F_VEC_RRF_SCORE:
+      return &sig_ret_double_arg_rrf;
+    case F_SPARSEVEC_FROM_TEXT:
+      return &sig_ret_varbit_arg_str;
+    case F_SPARSEVEC_TO_TEXT:
+      return &sig_ret_varchar_arg_vec;
+    case F_SPARSEVEC_DIM:
+    case F_SPARSEVEC_NNZ:
+      return &sig_ret_int_arg_vec;
+    case F_VEC_INDEX_STATS:
+      return &sig_ret_varchar_arg_str;
     case PT_FIRST_VALUE:
     case PT_LAST_VALUE:
       return &sig_ret_type0_arg_scalar;
@@ -2949,6 +3102,8 @@ pt_is_function_new_type_checking (FUNC_CODE fcode)
     case F_JSON_ARRAY_APPEND:
     case F_JSON_ARRAY_INSERT:
     case PT_JSON_ARRAYAGG:
+    case PT_VEC_SUM:
+    case PT_VEC_AVG:
     case F_JSON_CONTAINS:
     case F_JSON_CONTAINS_PATH:
     case F_JSON_DEPTH:
@@ -2970,6 +3125,29 @@ pt_is_function_new_type_checking (FUNC_CODE fcode)
     case F_JSON_TYPE:
     case F_JSON_UNQUOTE:
     case F_JSON_VALID:
+    case F_VEC_FROM_TEXT:
+    case F_VEC_TO_TEXT:
+    case F_VEC_DIM:
+    case F_VEC_NORM:
+    case F_VEC_L2_DISTANCE:
+    case F_VEC_COSINE_DISTANCE:
+    case F_VEC_NEG_INNER_PRODUCT:
+    case F_VEC_L1_DISTANCE:
+    case F_VEC_HAMMING_DISTANCE:
+    case F_VEC_JACCARD_DISTANCE:
+    case F_VEC_ADD:
+    case F_VEC_SUB:
+    case F_VEC_MUL:
+    case F_VEC_SCALE:
+    case F_VEC_NORMALIZE:
+    case F_VEC_SUBVECTOR:
+    case F_VEC_CONCAT:
+    case F_VEC_RRF_SCORE:
+    case F_SPARSEVEC_FROM_TEXT:
+    case F_SPARSEVEC_TO_TEXT:
+    case F_SPARSEVEC_DIM:
+    case F_SPARSEVEC_NNZ:
+    case F_VEC_INDEX_STATS:
     // REGEXP functions are migrated to new checking function
     case F_REGEXP_COUNT:
     case F_REGEXP_INSTR:

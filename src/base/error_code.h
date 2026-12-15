@@ -1859,7 +1859,19 @@
 #define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1437
 #define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1438
 
-#define ER_LAST_ERROR                               -1439
+#define ER_VECTOR_INVALID_DIMENSION                 -1439
+#define ER_VECTOR_INVALID_VALUE                     -1440
+#define ER_VECTOR_DIMENSION_MISMATCH                -1441
+#define ER_VECTOR_INDEX_OPTION_INVALID              -1442
+#define ER_VECTOR_ORDER_NOT_SUPPORTED               -1443
+#define ER_VECTOR_UNSUPPORTED_OP                    -1444
+#define ER_VECTOR_NUMERIC_OVERFLOW                  -1445
+#define ER_VECTOR_SLICE_OUT_OF_RANGE                -1446
+#define ER_SPARSEVEC_INVALID_DIMENSION              -1447
+#define ER_VECTOR_PARTIAL_PRED_INVALID              -1448
+#define ER_VECTOR_REBUILD_IN_PROGRESS               -1449
+
+#define ER_LAST_ERROR                               -1450
 
 /*
  * CAUTION!
