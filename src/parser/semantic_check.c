@@ -206,7 +206,7 @@ static bool pt_is_compatible_type (const PT_TYPE_ENUM arg1_type, const PT_TYPE_E
 static PT_UNION_COMPATIBLE pt_check_vclass_attr_qspec_compatible (PARSER_CONTEXT * parser, PT_NODE * attr,
 								  PT_NODE * col);
 static PT_NODE *pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, const char *self,
-					    const bool do_semantic_check);
+					    const bool do_semantic_check, PT_NODE ** reached);
 static PT_NODE *pt_type_cast_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs);
 static PT_NODE *pt_check_default_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs,
 						    PT_NODE * own_attrs);
@@ -5388,12 +5388,14 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 		}
 	    }
 
-	  if (pt_validate_query_spec (parser, qry, db, &checked) == NO_ERROR && checked != NULL)
+	  (void) pt_validate_query_spec (parser, qry, db, &checked);
+	  if (checked != NULL)
 	    {
 	      /* the checks can leave another node in place of the query and free the query, as a set operation whose
 	       * operands are all empty folds into one of them: the statement takes that node, as ALTER VIEW ... AS does
 	       * (pt_check_create_view ()). Left with the freed node, do_alter () got no query, so ADD QUERY added none
-	       * and CHANGE QUERY failed (CBRD-28385) */
+	       * and CHANGE QUERY failed (CBRD-28385). On an error too: a check that fails after the fold leaves the
+	       * statement on the node in place, not the freed one (CBRD-28746); the error stays in the parser */
 	      checked->next = save_next;
 	      alter->info.alter.alter_clause.query.query = checked;
 	    }
@@ -7793,6 +7795,11 @@ pt_check_cyclic_reference_in_view_spec (PARSER_CONTEXT * parser, PT_NODE * node,
  *   qry(in): a vclass query specification
  *   attrs(in): the attributes of the vclass
  *   self(in): name of vclass being created/altered
+ *   do_semantic_check(in): run the semantic check of qry first
+ *   reached(out): if not NULL, the node the checks left in place of qry so far, on an error too. The semantic check
+ *		   can leave another node and free qry, as a set operation whose operands are all empty folds into one
+ *		   of them, and a later check can still fail and return NULL: a caller that keeps qry takes this node
+ *		   (CBRD-28746)
  *
  * Note :
  * check that query_spec:
@@ -7803,10 +7810,15 @@ pt_check_cyclic_reference_in_view_spec (PARSER_CONTEXT * parser, PT_NODE * node,
 
 static PT_NODE *
 pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * attrs, const char *self,
-			    const bool do_semantic_check)
+			    const bool do_semantic_check, PT_NODE ** reached)
 {
   PT_NODE *columns, *col, *attr;
   int col_count, attr_count;
+
+  if (reached != NULL)
+    {
+      *reached = qry;
+    }
 
   if (!pt_is_query (qry))
     {
@@ -7824,7 +7836,16 @@ pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * at
       qry = pt_semantic_check (parser, qry);
       if (pt_has_error (parser) || qry == NULL)
 	{
+	  /* no node to hand back: the check failed before it left one */
+	  if (reached != NULL)
+	    {
+	      *reached = NULL;
+	    }
 	  return NULL;
+	}
+      if (reached != NULL)
+	{
+	  *reached = qry;
 	}
     }
 
@@ -7848,6 +7869,10 @@ pt_check_vclass_query_spec (PARSER_CONTEXT * parser, PT_NODE * qry, PT_NODE * at
   if (pt_has_error (parser) || qry == NULL)
     {
       return NULL;
+    }
+  if (reached != NULL)
+    {
+      *reached = qry;
     }
 
   /* foreach normal/shared attribute and query_spec column do */
@@ -8466,7 +8491,7 @@ pt_check_create_view (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
       crt_qry->next = NULL;
 
-      result_stmt = pt_check_vclass_query_spec (parser, crt_qry, all_attrs, name, false);
+      result_stmt = pt_check_vclass_query_spec (parser, crt_qry, all_attrs, name, false, NULL);
       if (pt_has_error (parser))
 	{
 	  return;
@@ -17381,9 +17406,10 @@ pt_has_using_index_clause (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   parser(in): handle to context used to parse the query_specs
  *   s(in): a query_spec in parse_tree form
  *   c(in): a vclass object
- *   checked(out): if not NULL, the query_spec as the checks left it, or NULL on an error. The checks can leave another
- *		   node in its place and free it, as a set operation whose operands are all empty folds into one of them
- *		   (CBRD-28385), so a caller that keeps the query_spec takes this node
+ *   checked(out): if not NULL, the query_spec as the checks left it, on an error too (NULL only when no check ran or
+ *		   none left a node). The checks can leave another node in its place and free it, as a set operation
+ *		   whose operands are all empty folds into one of them (CBRD-28385), so a caller that keeps the query_spec
+ *		   takes this node -- also when a later check fails, or it keeps the freed one (CBRD-28746)
  */
 
 int
@@ -17431,7 +17457,7 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c, PT_
   attrs = pt_get_attributes (parser, c);
 
   /* apply semantic checks to query_spec */
-  s = pt_check_vclass_query_spec (parser, s, attrs, db_get_class_name (c), true);
+  s = pt_check_vclass_query_spec (parser, s, attrs, db_get_class_name (c), true, checked);
   if (pt_has_error (parser))
     {
       pt_report_to_ersys (parser, PT_SEMANTIC);
@@ -17445,6 +17471,11 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c, PT_
       goto error_exit;
     }
 
+  if (checked != NULL)
+    {
+      /* the node the checks left so far: the cast below can fail after the checks above folded the query */
+      *checked = s;
+    }
   s = pt_type_cast_vclass_query_spec (parser, s, attrs);
   if (pt_has_error (parser))
     {
