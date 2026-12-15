@@ -16082,7 +16082,7 @@ qo_search_planner (QO_PLANNER * planner)
 {
   int i, j, nsegs;
   bool broken;
-  QO_PLAN *plan, *groupby_plan;
+  QO_PLAN *plan;
   QO_NODE *node;
   QO_INFO *info;
   BITSET_ITERATOR si;
@@ -16487,6 +16487,7 @@ end:
 static void
 qo_finalize_best_plan (QO_PLANNER * planner, QO_PLAN * plan)
 {
+  QO_PLAN *groupby_plan;
   PT_NODE *tree;
 
   /* a GROUP BY without a LIMIT may have ORDER BY / DISTINCT sorts above the join that skips it (CBRD-27187) */
