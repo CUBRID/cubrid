@@ -6487,13 +6487,15 @@ qfile_sort_stream_free (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream)
  *   list_id(in): the open list file the tuples belong to
  *   sort_list(in): the sort keys
  *   limit(in): the sort limit
+ *   orderby_stats(in): the trace statistics of the ORDER BY
  *
  * Note: a record carries the columns of its tuple that are no key whatever their length, as there is no list file to
  *       read them back from; only a record whose key columns alone are too long for that points back to its tuple,
  *       which is written to list_id.
  */
 QFILE_SORT_STREAM *
-qfile_sort_push_open (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, SORT_LIST * sort_list_p, int limit)
+qfile_sort_push_open (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, SORT_LIST * sort_list_p, int limit,
+		      ORDERBY_STATS * orderby_stats)
 {
   QFILE_SORT_STREAM *stream;
   SORT_INFO *info;
@@ -6516,6 +6518,7 @@ qfile_sort_push_open (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, SORT_L
     {
       info->key_info.carry_tuple = SORT_CARRY_YES;
     }
+  info->orderby_stats = orderby_stats;
 
   cmp_func = (info->key_info.use_original == 1) ? &qfile_compare_partial_sort_record : &qfile_compare_all_sort_record;
   if (sort_stream_begin (thread_p, cmp_func, &info->key_info, SORT_DUP, limit, list_id_p->tfile_vfid->tde_encrypted,
@@ -6588,11 +6591,36 @@ qfile_sort_push_build_rec (THREAD_ENTRY * thread_p, RECDES * key_record_p, void 
 int
 qfile_sort_push_tuple (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream, QFILE_TUPLE tuple)
 {
+  ORDERBY_STATS *stats = (ORDERBY_STATS *) stream->info.orderby_stats;
+  TSC_TICKS start_tick, end_tick;
+  TSCTIMEVAL tv_diff;
+  UINT64 old_pages = 0, old_ioreads = 0;
+  bool on_trace;
+  int error;
+
   assert (stream->taking_input);
 
   stream->push_tuple = tuple;
   stream->push_has_pos = false;
-  return sort_stream_add (thread_p, stream->sort, &qfile_sort_push_build_rec, stream);
+
+  on_trace = thread_is_on_trace (thread_p);
+  if (on_trace)
+    {
+      tsc_getticks (&start_tick);
+      old_pages = perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_DATA_PAGES);
+      old_ioreads = perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_IO_PAGES);
+    }
+  error = sort_stream_add (thread_p, stream->sort, &qfile_sort_push_build_rec, stream);
+  if (on_trace)
+    {
+      tsc_getticks (&end_tick);
+      tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
+      TSC_ADD_TIMEVAL (stats->orderby_time, tv_diff);
+      stats->orderby_pages += perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_DATA_PAGES) - old_pages;
+      stats->orderby_ioreads += perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_IO_PAGES) - old_ioreads;
+    }
+
+  return error;
 }
 
 /*

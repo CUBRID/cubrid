@@ -7995,12 +7995,14 @@ sort_stream_begin (THREAD_ENTRY * thread_p, SORT_CMP_FUNC * cmp_fn, void *cmp_ar
 int
 sort_stream_add (THREAD_ENTRY * thread_p, SORT_STREAM * stream, SORT_GET_FUNC * build_fn, void *build_arg)
 {
-  bool no_more;
+  bool no_more, old_stats_active;
   int error;
 
   assert (stream->taking_input);
 
+  old_stats_active = thread_set_sort_stats_active (thread_p, true);
   error = sort_inphase_add (thread_p, &stream->param, &stream->inphase, build_fn, build_arg, true, &no_more);
+  (void) thread_set_sort_stats_active (thread_p, old_stats_active);
   assert (error != NO_ERROR || !no_more);
   return error;
 }

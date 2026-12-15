@@ -4786,7 +4786,10 @@ qexec_orderby_push_open (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
     {
       return ER_FAILED;
     }
-  xasl->orderby_stream = qfile_sort_push_open (thread_p, xasl->list_id, xasl->orderby_list, limit);
+  xasl->orderby_stats.orderby_pages = 0;
+  xasl->orderby_stats.orderby_ioreads = 0;
+  xasl->orderby_stream = qfile_sort_push_open (thread_p, xasl->list_id, xasl->orderby_list, limit,
+					       &xasl->orderby_stats);
   return (xasl->orderby_stream == NULL) ? ER_FAILED : NO_ERROR;
 }
 
@@ -4807,10 +4810,17 @@ qexec_orderby_distinct (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QUERY_OPTIONS
   TSCTIMEVAL tv_diff;
 
   UINT64 old_sort_pages = 0, old_sort_ioreads = 0;
+  UINT64 pushed_pages = 0, pushed_ioreads = 0;
 
   if (thread_is_on_trace (thread_p))
     {
       tsc_getticks (&start_tick);
+
+      if (qfile_sort_push_is_open (xasl->orderby_stream))
+	{
+	  pushed_pages = xasl->orderby_stats.orderby_pages;
+	  pushed_ioreads = xasl->orderby_stats.orderby_ioreads;
+	}
 
       /* not under orderby_filesort: the sort below is what sets it on the first execution */
       old_sort_pages = perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_DATA_PAGES);
@@ -4836,9 +4846,9 @@ qexec_orderby_distinct (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QUERY_OPTIONS
       if (xasl->orderby_stats.orderby_filesort)
 	{
 	  xasl->orderby_stats.orderby_pages = (perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_DATA_PAGES)
-					       - old_sort_pages);
+					       - old_sort_pages + pushed_pages);
 	  xasl->orderby_stats.orderby_ioreads = (perfmon_get_from_statistic (thread_p, PSTAT_SORT_NUM_IO_PAGES)
-						 - old_sort_ioreads);
+						 - old_sort_ioreads + pushed_ioreads);
 	}
     }
 

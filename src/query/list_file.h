@@ -240,7 +240,7 @@ extern QFILE_LIST_ID *qfile_sort_list_stream (THREAD_ENTRY * thread_p, QFILE_LIS
 					      ORDERBY_STATS * orderby_stats, bool may_stream,
 					      QFILE_SORT_STREAM ** stream_p);
 extern QFILE_SORT_STREAM *qfile_sort_push_open (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, SORT_LIST * sort_list,
-						int limit);
+						int limit, ORDERBY_STATS * orderby_stats);
 extern bool qfile_sort_push_is_open (const QFILE_SORT_STREAM * stream);
 extern int qfile_sort_push_tuple (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream, QFILE_TUPLE tuple);
 extern int qfile_sort_push_descr (THREAD_ENTRY * thread_p, QFILE_SORT_STREAM * stream);
