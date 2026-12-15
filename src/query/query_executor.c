@@ -598,6 +598,7 @@ static QFILE_ORDBY_STATUS qexec_ordby_stream_eval (THREAD_ENTRY * thread_p, ORDB
 static bool qexec_orderby_can_stream (THREAD_ENTRY * thread_p, XASL_NODE * xasl, int limit);
 static bool qexec_orderby_can_push (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static int qexec_orderby_push_open (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
+static bool qexec_scan_blocks_rewind_root (XASL_NODE * xasl);
 static XASL_NODE *qexec_spec_reads_list_once (XASL_NODE * xasl);
 static int qexec_orderby_distinct (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QUERY_OPTIONS option,
 				   XASL_STATE * xasl_state);
@@ -26869,6 +26870,29 @@ qexec_precompute_output_subqueries (THREAD_ENTRY * thread_p, XASL_NODE * subq, X
 }
 
 /*
+ * qexec_scan_blocks_rewind_root () - whether the scan block iterator rewinds the main scan of xasl: a scan it moves
+ *   after the main scan has more than one scan block
+ *   return: true or false
+ *   xasl(in): the block
+ */
+static bool
+qexec_scan_blocks_rewind_root (XASL_NODE * xasl)
+{
+  XASL_NODE *xptr;
+
+  for (xptr = xasl->scan_ptr; xptr != NULL && !XASL_IS_PER_OUTER_ROW (xptr); xptr = xptr->scan_ptr)
+    {
+      if (xptr->spec_list != NULL
+	  && (xptr->spec_list->next != NULL || xptr->spec_list->pruning_type == DB_PARTITIONED_CLASS))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * qexec_spec_reads_list_once () - whether xasl reads the result of the subquery of its main scan once, from the
  *   first tuple on, and so can take the tuples as the subquery's ORDER BY sorts them
  *   return: xasl, or NULL
@@ -26891,7 +26915,7 @@ qexec_spec_reads_list_once (XASL_NODE * xasl)
     }
 
   if ((xasl->type != BUILDLIST_PROC && xasl->type != BUILDVALUE_PROC) || XASL_IS_FLAGED (xasl, XASL_HAS_CONNECT_BY)
-      || xasl->max_iterations != -1 || ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_SHARED_VIEW_READER))
+      || ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_SHARED_VIEW_READER) || qexec_scan_blocks_rewind_root (xasl))
     {
       return NULL;
     }
@@ -26902,8 +26926,8 @@ qexec_spec_reads_list_once (XASL_NODE * xasl)
       return NULL;
     }
 
-  if (XASL_IS_FLAGED (sub, XASL_ZERO_CORR_LEVEL) && !XASL_IS_FLAGED (xasl, XASL_ZERO_CORR_LEVEL)
-      && !XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL))
+  if (XASL_IS_FLAGED (sub, XASL_ZERO_CORR_LEVEL) && !XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL)
+      && (!XASL_IS_FLAGED (xasl, XASL_ZERO_CORR_LEVEL) || xasl->cte_recursive_part))
     {
       /* an uncorrelated subquery is not run again when xasl is: xasl would read its result again */
       return NULL;
@@ -30265,6 +30289,7 @@ qexec_execute_cte (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_
       /* the recursive part XASL is executed totally (all iterations)
        * and the results will be inserted in non_recursive_part->list_id
        */
+      recursive_part->cte_recursive_part = true;
 
       while (non_recursive_part->list_id->tuple_cnt > 0)
 	{

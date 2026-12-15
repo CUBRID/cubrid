@@ -1536,6 +1536,7 @@ struct xasl_node
 				 * run time) */
   int next_scan_block_on;	/* next scan block is initiated ? */
   int max_iterations;		/* Number of maximum iterations (used during run-time for recursive CTE) */
+  bool cte_recursive_part;	/* the recursive part of a CTE, run again for every iteration (run time) */
   // *INDENT-OFF*
   parallel_query_execute::query_executor *px_executor;
   int executed_parallelism;	/* parallelism of the query */
