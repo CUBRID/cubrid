@@ -3300,6 +3300,7 @@ qdata_alloc_agg_hvalue (cubthread::entry *thread_p, int func_cnt, cubxasl::aggre
   value->func_count = func_cnt;
   value->batch_slot = -1;
   value->batch_mark = -1;
+  value->batch_bytes = 0;
   value->slab = NULL;
   /* alloc DB_VALUEs */
   for (i = 0; i < func_cnt; i++)

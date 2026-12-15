@@ -63,6 +63,7 @@ namespace cubquery
     struct agg_group_slab *slab;	/* the slab block this group lives in (key and value in one), or NULL */
     int batch_slot;		/* the page batch GROUP BY node's index slot that named this group last, or -1; a hint
 				 * only, checked against the slot's own table entry (qexec_batch_gby_consume ()) */
+    int batch_bytes;		/* what that node's index entry adds to the context's hash_size, 0 when it has none */
     cubxasl::aggregate_accumulator *accumulators;	/* function accumulators */
     qfile_tuple_record first_tuple;	/* first aggregated tuple */
   };

@@ -6056,6 +6056,7 @@ qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
 	  context->hash_size -= qdata_get_agg_hkey_size (key);
 	  context->hash_size -= qdata_get_agg_hvalue_size (value, false);
 	}
+      context->hash_size -= value->batch_bytes;
       mht_rem (context->hash_table, key, qdata_free_agg_hentry, NULL);
       context->evictions++;	/* the page batch's key index may hold this group (qexec_batch_gby_consume ()) */
     }
@@ -17561,7 +17562,8 @@ qexec_batch_filter_eligible (const XASL_NODE * xasl)
  *
  * A hash GROUP BY keeps one aggregate row per group: the table's AGGREGATE_HASH_VALUE with its accumulators
  * (SUM_ACC the word sum), and a parallel worker's table is merged by the coordinator through the partial lists as
- * before.  Each worker's node indexes its own table, at most four slots of 32 bytes a group. */
+ * before.  Each worker's node indexes its own table, at most four slots of 32 bytes a group.  An indexed group's
+ * share (value->batch_bytes) counts in hash_size so that evicting it frees it, and the slots stop at half the budget. */
 
 #define QEXEC_GBY_INDEX_MIN (1024)	/* the index's slots at first (a power of two); it doubles past half full */
 #define QEXEC_GBY_KEY_MAX (256)
@@ -17775,6 +17777,58 @@ qexec_gby_entry_value (const QEXEC_GBY_ENTRY * e)
 }
 
 /*
+ * qexec_gby_index_max_slots () - the most slots the index may take: half the table's budget
+ *   return: a power of two
+ */
+static unsigned int
+qexec_gby_index_max_slots (void)
+{
+  const UINT64 cap = qexec_hash_gby_mem_limit () / 2 / sizeof (QEXEC_GBY_ENTRY);
+  unsigned int n = 1;
+
+  while ((UINT64) n * 2 <= cap && n < (1U << 30))
+    {
+      n *= 2;
+    }
+  return n;
+}
+
+/*
+ * qexec_gby_index_uncharge () - give back what a group's index entry added to its table's hash_size
+ *   ctx(in): the table
+ *   value(in): the group, live
+ */
+static inline void
+qexec_gby_index_uncharge (AGGREGATE_HASH_CONTEXT * ctx, AGGREGATE_HASH_VALUE * value)
+{
+  assert (ctx->hash_size >= value->batch_bytes);
+  ctx->hash_size -= value->batch_bytes;
+  value->batch_bytes = 0;
+}
+
+/*
+ * qexec_gby_index_uncharge_all () - give back what every indexed group added to the table's hash_size
+ *   st(in): the node, its index about to be emptied or freed
+ *
+ * Walks the table, not the index: an entry may still name a group an eviction freed and already gave back.
+ */
+static void
+qexec_gby_index_uncharge_all (QEXEC_BATCH_GBY * st)
+{
+  AGGREGATE_HASH_CONTEXT *ctx = st->xasl->proc.buildlist.agg_hash_context;
+  HENTRY_PTR he;
+
+  if (st->n_entries == 0 || ctx == NULL || ctx->hash_table == NULL)
+    {
+      return;
+    }
+  for (he = ctx->hash_table->lru_head; he != NULL; he = he->lru_next)
+    {
+      qexec_gby_index_uncharge (ctx, (AGGREGATE_HASH_VALUE *) he->data);
+    }
+}
+
+/*
  * qexec_gby_index_find () - look a key up in the index
  *   return: the entry, or NULL
  *   st(in): the node
@@ -17822,6 +17876,7 @@ qexec_gby_index_clear (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
     }
   st->n_clears++;
   st->epoch++;
+  qexec_gby_index_uncharge_all (st);
   for (i = 0; i <= st->mask; i++)
     {
       st->index[i].len = -1;
@@ -17845,6 +17900,10 @@ qexec_gby_index_remove (QEXEC_BATCH_GBY * st, unsigned int i)
 
   assert (st->n_pend == 0);
   st->epoch++;
+  if (e->hentry != NULL)
+    {
+      qexec_gby_index_uncharge (st->xasl->proc.buildlist.agg_hash_context, qexec_gby_entry_value (e));
+    }
   if (e->len > QEXEC_GBY_KEY_INLINE)
     {
       qexec_gby_keys_free (&st->keys, e->key.ptr, e->len);
@@ -17877,17 +17936,22 @@ qexec_gby_index_remove (QEXEC_BATCH_GBY * st, unsigned int i)
 
 /*
  * qexec_gby_index_grow () - twice the slots, each entry rehashed from its stored hash
- *   return: false when the slots could not be allocated
+ *   return: false when the slots would pass half the budget or could not be allocated
  *   st(in): the node, no row pending
  */
 static bool
 qexec_gby_index_grow (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
 {
   const unsigned int n = (st->mask + 1) * 2, mask = n - 1;
-  QEXEC_GBY_ENTRY *index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * n);
+  QEXEC_GBY_ENTRY *index;
   unsigned int k, i;
 
   assert (st->n_pend == 0);
+  if (n > qexec_gby_index_max_slots ())
+    {
+      return false;
+    }
+  index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * n);
   if (index == NULL)
     {
       return false;
@@ -17947,16 +18011,18 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
   assert (mht_get (ctx->hash_table, (void *) ctx->temp_key) == value);
   if (st->index == NULL)
     {
-      st->index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * QEXEC_GBY_INDEX_MIN);
+      const unsigned int n = MIN (QEXEC_GBY_INDEX_MIN, qexec_gby_index_max_slots ());
+
+      st->index = (QEXEC_GBY_ENTRY *) db_private_alloc (thread_p, sizeof (QEXEC_GBY_ENTRY) * n);
       if (st->index == NULL)
 	{
 	  return false;
 	}
-      for (i = 0; i < QEXEC_GBY_INDEX_MIN; i++)
+      for (i = 0; i < n; i++)
 	{
 	  st->index[i].len = -1;
 	}
-      st->mask = QEXEC_GBY_INDEX_MIN - 1;
+      st->mask = n - 1;
       st->n_entries = 0;
     }
   if (value->batch_slot >= 0 && (unsigned int) value->batch_slot <= st->mask && st->index[value->batch_slot].len >= 0
@@ -17991,6 +18057,10 @@ qexec_gby_index_add (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, AGGREGATE_HA
   e->len = (short) len;
   e->hentry = hentry;
   value->batch_slot = (int) i;
+  assert (value->batch_bytes == 0);
+  value->batch_bytes =
+    2 * (int) sizeof (QEXEC_GBY_ENTRY) + ((len > QEXEC_GBY_KEY_INLINE) ? 32 << qexec_gby_key_class (len) : 0);
+  ctx->hash_size += value->batch_bytes;
   st->n_entries++;
   st->n_added++;
   st->epoch++;
@@ -18627,6 +18697,7 @@ qexec_batch_gby_destroy (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st)
       gstats->batch_clears += st->n_clears;
       TSC_ADD_TIMEVAL (gstats->batch_time, st->node_time);
     }
+  qexec_gby_index_uncharge_all (st);
   qexec_gby_keys_release (thread_p, &st->keys);
   db_private_free_and_init (thread_p, st->index);
   db_private_free_and_init (thread_p, st->pend_row);
