@@ -101,8 +101,6 @@
 
 #define GAUGE_INTERVAL	1
 
-static int output_number = 0;
-
 static FH_TABLE *obj_table = NULL;
 static FH_TABLE *cl_table = NULL;
 
@@ -1698,7 +1696,6 @@ unload_extractor_thread (void *param)
 {
   UNLD_THR_PARAM *parg = (UNLD_THR_PARAM *) param;
   int thr_ret = NO_ERROR;
-  pthread_t tid = pthread_self ();
   TEXT_OUTPUT *obj_out = &(parg->text_output);
   DESC_OBJ *desc_obj = make_desc_obj (g_uci->class_ptr, g_pre_alloc_varchar_size);
 
@@ -3650,7 +3647,6 @@ static bool
 open_object_file (extract_context & ctxt, const char *output_dirname, const char *class_name)
 {
   char out_fname[PATH_MAX];
-  char tmp_name[DB_MAX_IDENTIFIER_LENGTH * 2];
   char *name_ptr = (char *) class_name;
 
   out_fname[0] = '\0';

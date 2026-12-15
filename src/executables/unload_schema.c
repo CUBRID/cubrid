@@ -1438,8 +1438,6 @@ extract_classes_to_file (extract_context & ctxt)
 static int
 extract_schema (extract_context & ctxt, print_output & schema_output_ctx)
 {
-  DB_OBJLIST *classes = NULL;
-  DB_OBJLIST *vclass_list_has_using_index = NULL;
   int err_count = 0;
 
   /*
@@ -1746,7 +1744,6 @@ emit_schema (extract_context & ctxt, print_output & output_ctx, EXTRACT_CLASS_TY
 {
   DB_OBJLIST *cl = NULL;
   int is_vclass = 0;
-  const char *class_type = NULL;
   const char *name = NULL;
   char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
   char class_name[DB_MAX_CLASS_LENGTH] = { '\0' };
@@ -1906,8 +1903,6 @@ emit_class_query_spec (extract_context & ctxt, print_output & output_ctx, EXTRAC
    */
   for (cl = ctxt.classes; cl != NULL; cl = cl->next)
     {
-      bool found = false;
-
       is_vclass = db_is_vclass (cl->op);
       if (extract_class == EXTRACT_CLASS_ALL)
 	{
@@ -1937,15 +1932,9 @@ emit_class_query_spec (extract_context & ctxt, print_output & output_ctx, EXTRAC
 
       output_ctx ("\n");
 
-      if (emit_all_attributes (ctxt, output_ctx, cl->op, class_type, &ctxt.has_indexes, ctxt.storage_order))
-	{
-	  found = true;
-	}
+      (void) emit_all_attributes (ctxt, output_ctx, cl->op, class_type, &ctxt.has_indexes, ctxt.storage_order);
 
-      if (emit_methods (ctxt, output_ctx, cl->op, class_type))
-	{
-	  found = true;
-	}
+      (void) emit_methods (ctxt, output_ctx, cl->op, class_type);
 
       if (is_partitioned)
 	{
@@ -6353,7 +6342,6 @@ emit_primary_key (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST 
   DB_OBJLIST *cl = NULL;
   int is_vclass = 0;
   const char *class_type = NULL;
-  char *class_name = NULL;
   DB_ATTRIBUTE *attribute_list = NULL, *a = NULL;
   int pk_flag = 0;
 

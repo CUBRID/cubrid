@@ -525,13 +525,11 @@ process_object (THREAD_ENTRY * thread_p, DESC_OBJ * desc_obj, OID * obj_oid, boo
   SM_CLASS *class_ptr;
   SM_ATTRIBUTE *attribute;
   DB_VALUE *value;
-  OID *class_oid;
   int v = 0;
   int update_flag = 0;
   int result;
 
   class_ptr = desc_obj->class_;
-  class_oid = ws_oid (desc_obj->classop);
 
 #if defined(CUBRID_DEBUG)
   printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_OID), obj_oid->volid,

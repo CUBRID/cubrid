@@ -174,11 +174,6 @@ typedef struct
 #define TIME_FORMAT_TWENTY_FOUR_HOUR            "%H:%M:%S"
 #define TIME_FORMAT_TWENTY_FOUR_HOUR_W_TIMEZONE "%H:%M:%S %Z"
 
-static DB_TYPE_TIME_PROFILE default_time_profile = {
-  TIME_FORMAT_TWELVE_HOUR
-};
-
-
 /*
  * DB_DATE type conversion profile
  */

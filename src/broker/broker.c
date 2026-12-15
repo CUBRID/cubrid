@@ -3143,13 +3143,11 @@ shm_init:
 static THREAD_FUNC
 proxy_monitor_thr_f (void *arg)
 {
-  int tmp_num_busy_uts;
   int proxy_index;
   T_PROXY_INFO *proxy_info_p = NULL;
 
   while (process_flag)
     {
-      tmp_num_busy_uts = 0;
       for (proxy_index = 0; proxy_index < shm_proxy_p->num_proxy; proxy_index++)
 	{
 	  proxy_info_p = shard_shm_find_proxy_info (shm_proxy_p, proxy_index);

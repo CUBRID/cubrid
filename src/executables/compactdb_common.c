@@ -95,7 +95,6 @@ get_class_mops (char **class_names, int num_class, MOP ** class_list, int *num_c
   int i;
   char downcase_class_name[SM_MAX_IDENTIFIER_LENGTH];
   DB_OBJECT *class_ = NULL;
-  const char *dot = NULL;
   int len = 0;
 
   if (class_names == NULL || num_class <= 0 || class_list == NULL || num_class_list == NULL)
@@ -192,8 +191,7 @@ get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *nu
   char buffer[LINE_MAX];
   char **class_names = NULL;
   int num_class = 0;
-  int len = 0, sub_len = 0;
-  const char *dot = NULL;
+  int len = 0;
 
   if (input_filename == NULL || class_list == NULL || num_class_mops == NULL)
     {
@@ -234,7 +232,6 @@ get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *nu
 
       trim (buffer);
       len = STATIC_CAST (int, strlen (buffer));
-      sub_len = len;
 
       if (len < 1)
 	{

@@ -73,6 +73,7 @@ class ServerEnv : public ::testing::Environment
 
       printf ("will be written at %s\n", er_get_msglog_filename());
       assert (err == NO_ERROR);
+      (void) err;
       thread_p = thread_get_thread_entry_info();
       assert (thread_p != nullptr);
     }
@@ -88,6 +89,7 @@ class ServerEnv : public ::testing::Environment
       auto err = db_shutdown();
       fflush (stdout);
       assert (err == NO_ERROR);
+      (void) err;
     }
 };
 

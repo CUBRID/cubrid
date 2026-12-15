@@ -7889,7 +7889,7 @@ fetch_constraint (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, ch
   T_OBJECT dummy_obj;
   DB_CONSTRAINT *tmp_p;
   int tuple_num, tuple_num_msg_offset;
-  int i, j;
+  int j;
   DB_ATTRIBUTE **attr = NULL;
   short type;
   char *name, *attr_name;
@@ -7906,7 +7906,7 @@ fetch_constraint (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, ch
   cursor_pos = 1;
   net_buf_cp_int (net_buf, tuple_num, &tuple_num_msg_offset);
 
-  for (i = 1; tmp_p; i++)
+  for (; tmp_p;)
     {
       type = db_constraint_type (tmp_p);
       switch (type)
@@ -12301,10 +12301,7 @@ static const char *
 convert_db_value_to_string (DB_VALUE * value, DB_VALUE * value_string)
 {
   const char *val_str = NULL;
-  DB_TYPE val_type;
   int err;
-
-  val_type = db_value_type (value);
 
   err = db_value_coerce (value, value_string, db_type_to_db_domain (DB_TYPE_VARCHAR));
   if (err >= 0)

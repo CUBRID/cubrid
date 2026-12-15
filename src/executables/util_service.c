@@ -1493,7 +1493,6 @@ get_server_names (const char *type, char **name_buffer)
       return;
     }
 
-  int offset = 0;
   /* *INDENT-OFF* */
   std::string delimiter = " ";
   std::string result;
@@ -2771,7 +2770,7 @@ is_manager_running (unsigned int sleep_time)
 static int
 process_manager (int command_type, bool process_window_service)
 {
-  int cub_manager, status = NO_ERROR;
+  int status = NO_ERROR;
   char cub_manager_path[PATH_MAX];
   UTIL_MANAGER_SERVER_STATUS_E manager_status;
   struct stat stbuf;
@@ -2813,7 +2812,7 @@ process_manager (int command_type, bool process_window_service)
 	  else
 	    {
 	      const char *args[] = { UTIL_CUB_MANAGER_NAME, COMMAND_TYPE_START, NULL };
-	      cub_manager = proc_execute (UTIL_CUB_MANAGER_NAME, args, false, false, false, NULL);
+	      (void) proc_execute (UTIL_CUB_MANAGER_NAME, args, false, false, false, NULL);
 	    }
 
 	  status = (is_manager_running (1) == MANAGER_SERVER_RUNNING) ? NO_ERROR : ER_GENERIC_ERROR;
@@ -2887,7 +2886,6 @@ static UTIL_PL_SERVER_STATUS_E
 is_pl_running (const char *server_name)
 {
   static const char PING_CMD[] = " ping ";
-  static const int PING_CMD_LEN = sizeof (PING_CMD);
 
   FILE *input = NULL;
   char buf[PATH_MAX] = { 0 };
@@ -5347,7 +5345,6 @@ load_properties (void)
   bool gateway_flag = false;
   bool manager_flag = false;
   bool heartbeat_flag = false;
-  bool pl_flag = false;
 
   char *value = NULL;
 

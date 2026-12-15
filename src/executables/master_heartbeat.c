@@ -555,7 +555,6 @@ hb_job_queue (HB_JOB * jobs, unsigned int job_type, HB_JOB_ARG * arg, unsigned i
   HB_JOB_ENTRY **job;
   HB_JOB_ENTRY *new_job;
   struct timeval now;
-  int rv;
 
   new_job = (HB_JOB_ENTRY *) malloc (sizeof (HB_JOB_ENTRY));
   if (new_job == NULL)
@@ -574,7 +573,7 @@ hb_job_queue (HB_JOB * jobs, unsigned int job_type, HB_JOB_ARG * arg, unsigned i
   new_job->arg = arg;
   memcpy ((void *) &(new_job->expire), (void *) &now, sizeof (struct timeval));
 
-  rv = pthread_mutex_lock (&jobs->lock);
+  pthread_mutex_lock (&jobs->lock);
   for (job = &(jobs->jobs); *job; job = &((*job)->next))
     {
       /*
@@ -605,11 +604,10 @@ hb_job_dequeue (HB_JOB * jobs)
 {
   struct timeval now;
   HB_JOB_ENTRY *job;
-  int rv;
 
   gettimeofday (&now, NULL);
 
-  rv = pthread_mutex_lock (&jobs->lock);
+  pthread_mutex_lock (&jobs->lock);
   if (jobs->shutdown == true)
     {
       pthread_mutex_unlock (&jobs->lock);
@@ -744,10 +742,9 @@ hb_job_set_expire_and_reorder (HB_JOB * jobs, unsigned int job_type, unsigned in
 static void
 hb_job_shutdown (HB_JOB * jobs, bool wait_worker_exit)
 {
-  int rv;
   HB_JOB_ENTRY *job, *job_next;
 
-  rv = pthread_mutex_lock (&jobs->lock);
+  pthread_mutex_lock (&jobs->lock);
   jobs->shutdown = true;
 
   /* the worker dequeues no more jobs from now on, but the one it has already dequeued may still be running.
@@ -757,7 +754,7 @@ hb_job_shutdown (HB_JOB * jobs, bool wait_worker_exit)
     {
       pthread_mutex_unlock (&jobs->lock);
       SLEEP_MILISEC (0, 10);
-      rv = pthread_mutex_lock (&jobs->lock);
+      pthread_mutex_lock (&jobs->lock);
     }
 
   /* clear the queue after the wait, so that the jobs queued by the running job are cleared as well */
@@ -789,12 +786,15 @@ hb_cluster_job_init (HB_JOB_ARG * arg)
 
   error = hb_cluster_job_queue (HB_CJOB_HEARTBEAT, NULL, HB_JOB_TIMER_IMMEDIATELY);
   assert (error == NO_ERROR);
+  (void) error;
 
   error = hb_cluster_job_queue (HB_CJOB_CHECK_VALID_PING_SERVER, NULL, HB_JOB_TIMER_IMMEDIATELY);
   assert (error == NO_ERROR);
+  (void) error;
 
   error = hb_cluster_job_queue (HB_CJOB_CALC_SCORE, NULL, prm_get_integer_value (PRM_ID_HA_INIT_TIMER_IN_MSECS));
   assert (error == NO_ERROR);
+  (void) error;
 
   if (arg)
     {
@@ -811,9 +811,9 @@ hb_cluster_job_init (HB_JOB_ARG * arg)
 static void
 hb_cluster_job_heartbeat (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error;
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   if (hb_Cluster->hide_to_demote == false)
     {
@@ -823,6 +823,7 @@ hb_cluster_job_heartbeat (HB_JOB_ARG * arg)
   pthread_mutex_unlock (&hb_Cluster->lock);
   error = hb_cluster_job_queue (HB_CJOB_HEARTBEAT, NULL, prm_get_integer_value (PRM_ID_HA_HEARTBEAT_INTERVAL_IN_MSECS));
   assert (error == NO_ERROR);
+  (void) error;
 
   if (arg)
     {
@@ -889,7 +890,7 @@ hb_cluster_is_received_heartbeat_from_all (void)
 static void
 hb_cluster_job_calc_score (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error;
   int num_master;
   unsigned int failover_wait_time;
   HB_JOB_ARG *job_arg;
@@ -898,7 +899,7 @@ hb_cluster_job_calc_score (HB_JOB_ARG * arg)
 
   ENTER_FUNC ();
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   num_master = hb_cluster_calc_score ();
   hb_Cluster->is_isolated = hb_cluster_is_isolated ();
@@ -930,6 +931,7 @@ hb_cluster_job_calc_score (HB_JOB_ARG * arg)
 
 	      error = hb_cluster_job_queue (HB_CJOB_CHECK_PING, job_arg, HB_JOB_TIMER_IMMEDIATELY);
 	      assert (error == NO_ERROR);
+	      (void) error;
 	    }
 
 	  if (arg)
@@ -971,6 +973,7 @@ hb_cluster_job_calc_score (HB_JOB_ARG * arg)
 
       error = hb_cluster_job_queue (HB_CJOB_FAILBACK, NULL, HB_JOB_TIMER_IMMEDIATELY);
       assert (error == NO_ERROR);
+      (void) error;
 
       if (arg)
 	{
@@ -1012,6 +1015,7 @@ hb_cluster_job_calc_score (HB_JOB_ARG * arg)
 
 	  error = hb_cluster_job_queue (HB_CJOB_CHECK_PING, job_arg, HB_JOB_TIMER_WAIT_100_MILLISECOND);
 	  assert (error == NO_ERROR);
+	  (void) error;
 	}
       else
 	{
@@ -1029,6 +1033,7 @@ hb_cluster_job_calc_score (HB_JOB_ARG * arg)
 
 	  error = hb_cluster_job_queue (HB_CJOB_FAILOVER, NULL, failover_wait_time);
 	  assert (error == NO_ERROR);
+	  (void) error;
 
 	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1,
 			 "A failover attempted to make the current node a master");
@@ -1051,6 +1056,7 @@ calc_end:
   error =
     hb_cluster_job_queue (HB_CJOB_CALC_SCORE, NULL, prm_get_integer_value (PRM_ID_HA_CALC_SCORE_INTERVAL_IN_MSECS));
   assert (error == NO_ERROR);
+  (void) error;
 
   if (arg)
     {
@@ -1080,7 +1086,7 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 
   ENTER_FUNC ();
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   if (clst_arg == NULL || hb_Cluster->num_ping_hosts == 0 || hb_Cluster->is_ping_check_enabled == false)
     {
@@ -1155,6 +1161,7 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 
 	  error = hb_cluster_job_queue (HB_CJOB_CHECK_PING, arg, HB_JOB_TIMER_IMMEDIATELY);
 	  assert (error == NO_ERROR);
+	  (void) error;
 
 	  return;
 	}
@@ -1172,6 +1179,7 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
       /* If this node is Master, do failback */
       error = hb_cluster_job_queue (HB_CJOB_FAILBACK, NULL, HB_JOB_TIMER_IMMEDIATELY);
       assert (error == NO_ERROR);
+      (void) error;
     }
   else
     {
@@ -1187,6 +1195,7 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 	}
       error = hb_cluster_job_queue (HB_CJOB_FAILOVER, NULL, failover_wait_time);
       assert (error == NO_ERROR);
+      (void) error;
     }
 
   if (arg)
@@ -1245,6 +1254,7 @@ ping_check_cancel:
   error =
     hb_cluster_job_queue (HB_CJOB_CALC_SCORE, NULL, prm_get_integer_value (PRM_ID_HA_CALC_SCORE_INTERVAL_IN_MSECS));
   assert (error == NO_ERROR);
+  (void) error;
 
   if (arg)
     {
@@ -1266,15 +1276,14 @@ ping_check_cancel:
 static void
 hb_cluster_job_failover (HB_JOB_ARG * arg)
 {
-  int error, rv;
-  int num_master;
+  int error;
   char hb_info_str[HB_INFO_STR_MAX];
 
   ENTER_FUNC ();
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
-  num_master = hb_cluster_calc_score ();
+  (void) hb_cluster_calc_score ();
 
   if (hb_Cluster->master && hb_Cluster->myself && hb_Cluster->master->priority == hb_Cluster->myself->priority)
     {
@@ -1286,6 +1295,7 @@ hb_cluster_job_failover (HB_JOB_ARG * arg)
 
       error = hb_resource_job_set_expire_and_reorder (HB_RJOB_CHANGE_MODE, HB_JOB_TIMER_IMMEDIATELY);
       assert (error == NO_ERROR);
+      (void) error;
     }
   else
     {
@@ -1319,6 +1329,7 @@ hb_cluster_job_failover (HB_JOB_ARG * arg)
   error =
     hb_cluster_job_queue (HB_CJOB_CALC_SCORE, NULL, prm_get_integer_value (PRM_ID_HA_CALC_SCORE_INTERVAL_IN_MSECS));
   assert (error == NO_ERROR);
+  (void) error;
 
   if (arg)
     {
@@ -1339,7 +1350,7 @@ hb_cluster_job_failover (HB_JOB_ARG * arg)
 static void
 hb_cluster_job_demote (HB_JOB_ARG * arg)
 {
-  int rv, error;
+  int error;
   HB_NODE_ENTRY *node;
   HB_CLUSTER_JOB_ARG *clst_arg = (arg) ? &(arg->cluster_job_arg) : NULL;
   char hb_info_str[HB_INFO_STR_MAX];
@@ -1352,7 +1363,7 @@ hb_cluster_job_demote (HB_JOB_ARG * arg)
       return;
     }
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   if (clst_arg->retries == 0)
     {
@@ -1549,6 +1560,7 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
   error =
     hb_cluster_job_queue (HB_CJOB_CALC_SCORE, NULL, prm_get_integer_value (PRM_ID_HA_CALC_SCORE_INTERVAL_IN_MSECS));
   assert (error == NO_ERROR);
+  (void) error;
 
   if (arg)
     {
@@ -1801,13 +1813,13 @@ hb_cluster_refresh_ping_hosts (void)
 static void
 hb_cluster_job_check_valid_ping_server (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error;
   bool valid_ping_host_exists;
   char buf[LINE_MAX];
   int check_interval = HB_DEFAULT_CHECK_VALID_PING_SERVER_INTERVAL_IN_MSECS;
   HB_PING_TARGETS targets;
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   if (hb_Cluster->num_ping_hosts == 0)
     {
@@ -1863,6 +1875,7 @@ check_end:
   error = hb_cluster_job_queue (HB_CJOB_CHECK_VALID_PING_SERVER, NULL, check_interval);
 
   assert (error == NO_ERROR);
+  (void) error;
 
   return;
 }
@@ -2084,7 +2097,7 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 
   hbp_header = (HBP_HEADER *) (buffer);
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
   if (hb_Cluster->shutdown)
     {
       pthread_mutex_unlock (&hb_Cluster->lock);
@@ -3194,7 +3207,7 @@ error:
 static void
 hb_resource_job_confirm_cleanup_all (HB_JOB_ARG * arg)
 {
-  int rv, error;
+  int error;
   HB_RESOURCE_JOB_ARG *resource_job_arg;
   HB_PROC_ENTRY *proc, *proc_next;
   char error_string[LINE_MAX] = "";
@@ -3209,7 +3222,7 @@ hb_resource_job_confirm_cleanup_all (HB_JOB_ARG * arg)
       return;
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
 
   if (++(resource_job_arg->retries) > resource_job_arg->max_retries || hb_Deactivate_immediately == true)
     {
@@ -3327,13 +3340,13 @@ end_confirm_cleanup:
 static void
 hb_resource_job_cleanup_all (HB_JOB_ARG * arg)
 {
-  int rv, i, error;
+  int i, error;
   HB_PROC_ENTRY *proc;
   HB_JOB_ARG *job_arg;
   HB_RESOURCE_JOB_ARG *resource_job_arg;
 
-  rv = pthread_mutex_lock (&css_Master_socket_anchor_lock);
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&css_Master_socket_anchor_lock);
+  pthread_mutex_lock (&hb_Resource->lock);
 
   if (hb_Deactivate_immediately == false)
     {
@@ -3395,7 +3408,7 @@ hb_resource_job_cleanup_all (HB_JOB_ARG * arg)
 static void
 hb_resource_job_proc_start (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error;
   char error_string[LINE_MAX] = "";
   pid_t pid;
   struct timeval now;
@@ -3409,7 +3422,7 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
       return;
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   proc = hb_return_proc_by_args (proc_arg->args);
   if (proc == NULL || proc->state == HB_PSTATE_DEREGISTERED)
     {
@@ -3527,7 +3540,7 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
 static void
 hb_resource_job_proc_dereg (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error;
   HB_PROC_ENTRY *proc;
   HB_RESOURCE_JOB_ARG *proc_arg = (arg) ? &(arg->resource_job_arg) : NULL;
   SOCKET_QUEUE_ENTRY *sock_entq;
@@ -3542,9 +3555,9 @@ hb_resource_job_proc_dereg (HB_JOB_ARG * arg)
   MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "deregister process. (pid:%d). \n", proc_arg->pid);
 #endif
 #if !defined(WINDOWS)
-  rv = pthread_mutex_lock (&css_Master_socket_anchor_lock);
+  pthread_mutex_lock (&css_Master_socket_anchor_lock);
 #endif
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   proc = hb_return_proc_by_pid (proc_arg->pid);
   if (proc == NULL)
     {
@@ -3740,7 +3753,7 @@ hb_resource_demote_kill_server_proc (void)
 static void
 hb_resource_job_demote_confirm_shutdown (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error;
   HB_JOB_ARG *job_arg;
   HB_RESOURCE_JOB_ARG *proc_arg = (arg) ? &(arg->resource_job_arg) : NULL;
   HB_CLUSTER_JOB_ARG *clst_arg;
@@ -3751,7 +3764,7 @@ hb_resource_job_demote_confirm_shutdown (HB_JOB_ARG * arg)
       return;
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
 
   if (++(proc_arg->retries) > proc_arg->max_retries)
     {
@@ -3768,6 +3781,7 @@ hb_resource_job_demote_confirm_shutdown (HB_JOB_ARG * arg)
 			       prm_get_integer_value (PRM_ID_HA_PROCESS_DEREG_CONFIRM_INTERVAL_IN_MSECS));
 
       assert (error == NO_ERROR);
+      (void) error;
 
       return;
     }
@@ -3818,20 +3832,20 @@ demote_confirm_shutdown_end:
 static void
 hb_resource_job_demote_start_shutdown (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error;
   HB_JOB_ARG *job_arg;
   HB_RESOURCE_JOB_ARG *proc_arg;
 
 #if !defined(WINDOWS)
-  rv = pthread_mutex_lock (&css_Master_socket_anchor_lock);
+  pthread_mutex_lock (&css_Master_socket_anchor_lock);
 #endif
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
 
   hb_resource_demote_start_shutdown_server_proc ();
 
-  rv = pthread_mutex_unlock (&hb_Resource->lock);
+  pthread_mutex_unlock (&hb_Resource->lock);
 #if !defined(WINDOWS)
-  rv = pthread_mutex_unlock (&css_Master_socket_anchor_lock);
+  pthread_mutex_unlock (&css_Master_socket_anchor_lock);
 #endif
 
   job_arg = (HB_JOB_ARG *) malloc (sizeof (HB_JOB_ARG));
@@ -3876,7 +3890,7 @@ hb_resource_job_demote_start_shutdown (HB_JOB_ARG * arg)
 static void
 hb_resource_job_confirm_start (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error;
   char error_string[LINE_MAX] = "";
   bool retry = true;
   HB_PROC_ENTRY *proc;
@@ -3889,7 +3903,7 @@ hb_resource_job_confirm_start (HB_JOB_ARG * arg)
       return;
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   proc = hb_return_proc_by_args (proc_arg->args);
   if (proc == NULL || proc->state == HB_PSTATE_DEREGISTERED)
     {
@@ -3927,6 +3941,7 @@ hb_resource_job_confirm_start (HB_JOB_ARG * arg)
 	  MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
 	  error = hb_resource_job_queue (HB_RJOB_DEMOTE_START_SHUTDOWN, NULL, HB_JOB_TIMER_IMMEDIATELY);
 	  assert (error == NO_ERROR);
+	  (void) error;
 
 	  return;
 	}
@@ -4026,7 +4041,7 @@ hb_resource_job_confirm_start (HB_JOB_ARG * arg)
 static void
 hb_resource_job_confirm_dereg (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error;
   bool retry = true;
   HB_PROC_ENTRY *proc;
   HB_RESOURCE_JOB_ARG *proc_arg = (arg) ? &(arg->resource_job_arg) : NULL;
@@ -4042,7 +4057,7 @@ hb_resource_job_confirm_dereg (HB_JOB_ARG * arg)
 		       proc_arg->args);
 #endif
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   proc = hb_return_proc_by_pid (proc_arg->pid);
   if (proc == NULL)
     {
@@ -4115,14 +4130,14 @@ hb_resource_job_confirm_dereg (HB_JOB_ARG * arg)
 static void
 hb_resource_job_change_mode (HB_JOB_ARG * arg)
 {
-  int error, rv;
+  int error;
   HB_PROC_ENTRY *proc;
   char hb_info_str[HB_INFO_STR_MAX];
 
 #if !defined(WINDOWS)
-  rv = pthread_mutex_lock (&css_Master_socket_anchor_lock);
+  pthread_mutex_lock (&css_Master_socket_anchor_lock);
 #endif
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   for (proc = hb_Resource->procs; proc; proc = proc->next)
     {
       if (proc->type != HB_PTYPE_SERVER)
@@ -4170,6 +4185,7 @@ hb_resource_job_change_mode (HB_JOB_ARG * arg)
   error =
     hb_resource_job_queue (HB_RJOB_CHANGE_MODE, NULL, prm_get_integer_value (PRM_ID_HA_CHANGEMODE_INTERVAL_IN_MSECS));
   assert (error == NO_ERROR);
+  (void) error;
 
   if (arg)
     {
@@ -4424,7 +4440,7 @@ hb_proc_make_arg (char **arg, char *args)
 void
 hb_cleanup_conn_and_start_process (CSS_CONN_ENTRY * conn, SOCKET sfd)
 {
-  int error, rv;
+  int error;
   char error_string[LINE_MAX] = "";
   HB_PROC_ENTRY *proc;
   HB_JOB_ARG *job_arg;
@@ -4438,7 +4454,7 @@ hb_cleanup_conn_and_start_process (CSS_CONN_ENTRY * conn, SOCKET sfd)
       return;
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   proc = hb_return_proc_by_fd (sfd);
   if (proc == NULL)
     {
@@ -4497,6 +4513,7 @@ hb_cleanup_conn_and_start_process (CSS_CONN_ENTRY * conn, SOCKET sfd)
 
 	  error = hb_resource_job_queue (HB_RJOB_DEMOTE_START_SHUTDOWN, NULL, HB_JOB_TIMER_IMMEDIATELY);
 	  assert (error == NO_ERROR);
+	  (void) error;
 	}
     }
 
@@ -4525,6 +4542,7 @@ hb_cleanup_conn_and_start_process (CSS_CONN_ENTRY * conn, SOCKET sfd)
 
   error = hb_resource_job_queue (HB_RJOB_PROC_START, job_arg, HB_JOB_TIMER_WAIT_A_SECOND);
   assert (error == NO_ERROR);
+  (void) error;
 
   return;
 }
@@ -4595,7 +4613,7 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
 
   hbp_proc_register = (HBP_PROC_REGISTER *) buffer;
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   if (hb_Resource->shutdown)
     {
       pthread_mutex_unlock (&hb_Resource->lock);
@@ -4798,8 +4816,8 @@ hb_resource_receive_changemode (CSS_CONN_ENTRY * conn)
   state = (HA_SERVER_STATE) ntohl (nstate);
 
   sfd = conn->fd;
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   proc = hb_return_proc_by_fd (sfd);
   if (proc == NULL || proc->state == HB_PSTATE_DEREGISTERED)
     {
@@ -4953,7 +4971,7 @@ hb_resource_receive_get_eof (CSS_CONN_ENTRY * conn)
       return;
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
 
   proc = hb_return_proc_by_fd (conn->fd);
   if (proc == NULL)
@@ -5154,7 +5172,7 @@ static void *
 hb_thread_check_disk_failure (void *arg)
 #endif
 {
-  int rv, error;
+  int error;
   int interval;
   INT64 remaining_time_msecs = 0;
   char hb_info_str[HB_INFO_STR_MAX];
@@ -5172,10 +5190,10 @@ hb_thread_check_disk_failure (void *arg)
       if (interval > 0 && remaining_time_msecs <= 0)
 	{
 #if !defined(WINDOWS)
-	  rv = pthread_mutex_lock (&css_Master_socket_anchor_lock);
+	  pthread_mutex_lock (&css_Master_socket_anchor_lock);
 #endif /* !WINDOWS */
-	  rv = pthread_mutex_lock (&hb_Cluster->lock);
-	  rv = pthread_mutex_lock (&hb_Resource->lock);
+	  pthread_mutex_lock (&hb_Cluster->lock);
+	  pthread_mutex_lock (&hb_Resource->lock);
 
 	  if (hb_Cluster->is_isolated == false && hb_Resource->state == HB_NSTATE_MASTER)
 	    {
@@ -5203,6 +5221,7 @@ hb_thread_check_disk_failure (void *arg)
 #endif /* !WINDOWS */
 		  error = hb_resource_job_queue (HB_RJOB_DEMOTE_START_SHUTDOWN, NULL, HB_JOB_TIMER_IMMEDIATELY);
 		  assert (error == NO_ERROR);
+		  (void) error;
 
 		  continue;
 		}
@@ -5251,7 +5270,7 @@ hb_thread_check_disk_failure (void *arg)
 static int
 hb_cluster_job_initialize (void)
 {
-  int rv, error;
+  int error;
 
   if (cluster_Jobs == NULL)
     {
@@ -5266,7 +5285,7 @@ hb_cluster_job_initialize (void)
       cluster_Jobs->num_workers = 0;
     }
 
-  rv = pthread_mutex_lock (&cluster_Jobs->lock);
+  pthread_mutex_lock (&cluster_Jobs->lock);
   cluster_Jobs->shutdown = false;
   cluster_Jobs->num_jobs = 0;
   cluster_Jobs->jobs = NULL;
@@ -5292,7 +5311,6 @@ hb_cluster_job_initialize (void)
 static int
 hb_cluster_initialize (const char *nodes, const char *replicas)
 {
-  int rv;
   struct sockaddr_in udp_saddr;
   char host_name[CUB_MAXHOSTNAMELEN];
 
@@ -5315,7 +5333,7 @@ hb_cluster_initialize (const char *nodes, const char *replicas)
       return ER_BO_UNABLE_TO_FIND_HOSTNAME;
     }
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
   hb_Cluster->shutdown = false;
   hb_Cluster->hide_to_demote = false;
   hb_Cluster->is_isolated = false;
@@ -5415,8 +5433,6 @@ hb_cluster_initialize (const char *nodes, const char *replicas)
 static int
 hb_resource_initialize (void)
 {
-  int rv;
-
   if (hb_Resource == NULL)
     {
       hb_Resource = (HB_RESOURCE *) malloc (sizeof (HB_RESOURCE));
@@ -5429,7 +5445,7 @@ hb_resource_initialize (void)
       pthread_mutex_init (&hb_Resource->lock, NULL);
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   hb_Resource->shutdown = false;
   hb_Resource->state = HB_NSTATE_SLAVE;
   hb_Resource->num_procs = 0;
@@ -5447,7 +5463,7 @@ hb_resource_initialize (void)
 static int
 hb_resource_job_initialize ()
 {
-  int rv, error;
+  int error;
 
   if (resource_Jobs == NULL)
     {
@@ -5462,7 +5478,7 @@ hb_resource_job_initialize ()
       resource_Jobs->num_workers = 0;
     }
 
-  rv = pthread_mutex_lock (&resource_Jobs->lock);
+  pthread_mutex_lock (&resource_Jobs->lock);
   resource_Jobs->shutdown = false;
   resource_Jobs->num_jobs = 0;
   resource_Jobs->jobs = NULL;
@@ -5797,10 +5813,9 @@ hb_resource_shutdown_and_cleanup (void)
 static void
 hb_cluster_cleanup (void)
 {
-  int rv;
   HB_NODE_ENTRY *node;
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
   hb_Cluster->state = HB_NSTATE_UNKNOWN;
 
   for (node = hb_Cluster->nodes; node; node = node->next)
@@ -6226,7 +6241,7 @@ hb_deregister_nodes (char *node_to_dereg)
 void
 hb_get_admin_info_string (char **str)
 {
-  int rv, buf_size = 0;
+  int buf_size = 0;
   char *p, *last;
 
   if (*str)
@@ -6235,7 +6250,7 @@ hb_get_admin_info_string (char **str)
       return;
     }
 
-  rv = pthread_mutex_lock (&css_Master_er_log_enable_lock);
+  pthread_mutex_lock (&css_Master_er_log_enable_lock);
 
   if (css_Master_er_log_enabled == true || hb_Nolog_event_msg[0] == '\0')
     {
@@ -6302,7 +6317,7 @@ hb_is_tcp_ping (void)
 void
 hb_get_ping_host_info_string (char **str)
 {
-  int rv, buf_size = 0, required_size = 0;
+  int buf_size = 0, required_size = 0;
   char *p, *last;
   bool is_ping_check_enabled;
   HB_PING_HOST_ENTRY *ping_host;
@@ -6318,7 +6333,7 @@ hb_get_ping_host_info_string (char **str)
       return;
     }
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   if (hb_Cluster->num_ping_hosts == 0)
     {
@@ -6389,7 +6404,7 @@ hb_get_ping_host_info_string (char **str)
 void
 hb_get_tcp_ping_host_info_string (char **str)
 {
-  int rv, buf_size = 0, required_size = 0;
+  int buf_size = 0, required_size = 0;
   char *p, *last;
   bool is_ping_check_enabled;
   HB_PING_HOST_ENTRY *ping_host;
@@ -6405,7 +6420,7 @@ hb_get_tcp_ping_host_info_string (char **str)
       return;
     }
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   if (hb_Cluster->num_ping_hosts == 0)
     {
@@ -6481,7 +6496,7 @@ hb_get_node_info_string (char **str, bool verbose_yn)
 {
   HB_NODE_ENTRY *node;
   HB_UI_NODE_ENTRY *ui_node;
-  int rv, buf_size = 0, required_size = 0;
+  int buf_size = 0, required_size = 0;
   char *p, *last;
   struct timeval now;
   char *ipv4_p;
@@ -6515,7 +6530,7 @@ hb_get_node_info_string (char **str, bool verbose_yn)
       required_size += 6;	/* length of missed heartbeat */
     }
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   required_size *= hb_Cluster->num_nodes;
   buf_size += required_size;
@@ -6591,7 +6606,7 @@ hb_get_process_info_string (char **str, bool verbose_yn)
 {
   HB_PROC_ENTRY *proc;
   SOCKET_QUEUE_ENTRY *sock_entq;
-  int rv, buf_size = 0, required_size = 0;
+  int buf_size = 0, required_size = 0;
   char *p, *last;
   char time_str[64];
 
@@ -6632,7 +6647,7 @@ hb_get_process_info_string (char **str, bool verbose_yn)
       required_size += 64;	/* length of start time */
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
 
   required_size *= hb_Resource->num_procs;
   buf_size += required_size;
@@ -6769,7 +6784,7 @@ hb_kill_process (pid_t * pids, int count)
 void
 hb_kill_all_heartbeat_process (char **str)
 {
-  int rv, count, i;
+  int count, i;
   pid_t *pids;
   HB_PROC_ENTRY *proc;
   size_t size;
@@ -6782,7 +6797,7 @@ hb_kill_all_heartbeat_process (char **str)
   count = 0;
   pids = NULL;
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   for (proc = hb_Resource->procs; proc; proc = proc->next)
     {
       if (proc->type == HB_PTYPE_APPLYLOGDB || proc->type == HB_PTYPE_COPYLOGDB)
@@ -6988,7 +7003,7 @@ hb_reconfig_heartbeat (char **str)
 int
 hb_prepare_deactivate_heartbeat (void)
 {
-  int rv, error = NO_ERROR;
+  int error = NO_ERROR;
   char error_string[LINE_MAX] = "";
 
   if (hb_Cluster == NULL || hb_Resource == NULL)
@@ -6996,7 +7011,7 @@ hb_prepare_deactivate_heartbeat (void)
       return ER_FAILED;
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   if (hb_Resource->shutdown == true)
     {
       /* resources have already been cleaned up */
@@ -7196,9 +7211,7 @@ hb_start_util_process (char *args)
 void
 hb_enable_er_log (void)
 {
-  int rv;
-
-  rv = pthread_mutex_lock (&css_Master_er_log_enable_lock);
+  pthread_mutex_lock (&css_Master_er_log_enable_lock);
 
   css_Master_er_log_enabled = true;
   hb_Nolog_event_msg[0] = '\0';
@@ -7215,9 +7228,8 @@ hb_disable_er_log (int reason, const char *msg_fmt, ...)
   const char *event_name;
   char time_str[64];
   struct timeval curr_time;
-  int rv;
 
-  rv = pthread_mutex_lock (&css_Master_er_log_enable_lock);
+  pthread_mutex_lock (&css_Master_er_log_enable_lock);
 
   if (css_Master_er_log_enabled == false)
     {
@@ -7528,7 +7540,7 @@ hb_help_sprint_processes_info (char *buffer, int max_length)
 int
 hb_check_request_eligibility (SOCKET sd)
 {
-  int rv, error, result;
+  int error, result;
   struct sockaddr_in req_addr;
   struct in_addr node_addr;
   socklen_t req_addr_len;
@@ -7547,7 +7559,7 @@ hb_check_request_eligibility (SOCKET sd)
       return HB_HC_ELIGIBLE_LOCAL;
     }
 
-  rv = pthread_mutex_lock (&hb_Cluster->lock);
+  pthread_mutex_lock (&hb_Cluster->lock);
 
   result = HB_HC_UNAUTHORIZED;
   for (node = hb_Cluster->nodes; node; node = node->next)
@@ -7681,7 +7693,6 @@ hb_finish_deactivate_server_info (void)
 int
 hb_return_proc_state_by_fd (int sfd)
 {
-  int rv;
   int state = 0;
   HB_PROC_ENTRY *proc;
 
@@ -7690,7 +7701,7 @@ hb_return_proc_state_by_fd (int sfd)
       return HB_PSTATE_UNKNOWN;
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   proc = hb_return_proc_by_fd (sfd);
   if (proc == NULL)
     {
@@ -7718,7 +7729,6 @@ hb_return_proc_state_by_fd (int sfd)
 bool
 hb_is_hang_process (int sfd)
 {
-  int rv;
   HB_PROC_ENTRY *proc;
 
   if (hb_Resource == NULL)
@@ -7726,7 +7736,7 @@ hb_is_hang_process (int sfd)
       return false;
     }
 
-  rv = pthread_mutex_lock (&hb_Resource->lock);
+  pthread_mutex_lock (&hb_Resource->lock);
   proc = hb_return_proc_by_fd (sfd);
   if (proc == NULL)
     {

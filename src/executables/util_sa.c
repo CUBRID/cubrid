@@ -2810,7 +2810,7 @@ dumplocale (UTIL_FUNCTION_ARG * arg)
   LOCALE_FILE *lf = NULL;
   LOCALE_FILE lf_one;
   int dl_settings = 0;
-  int str_count, i, count_loc, loc_index;
+  int i, count_loc, loc_index;
   int start_value = 0;
   int end_value = 0;
   UTIL_ARG_MAP *arg_map = NULL;

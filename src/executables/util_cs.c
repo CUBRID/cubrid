@@ -163,10 +163,10 @@ static int sigusr1_saved_stdout_fd = -1;
 static FILE *sigusr1_dump_outfp = NULL;
 #endif /* CS_MODE && !WINDOWS */
 
+#if defined (CS_MODE)
 static int tranlist_Sort_column = 0;
 static bool tranlist_Sort_desc = false;
 
-#if defined (CS_MODE)
 static bool is_Sigint_caught = false;
 #if defined(WINDOWS)
 static BOOL WINAPI intr_handler (int sig_no);
@@ -2318,11 +2318,11 @@ tranlist (UTIL_FUNCTION_ARG * arg)
 #if defined(NEED_PRIVILEGE_PASSWORD)
   const char *username;
   const char *password;
-#endif
   char *passbuf = NULL;
+  int error;
+#endif
   TRANS_INFO *info = NULL;
   GLOBAL_TRAN_INFO *global_info = NULL;
-  int error;
   bool is_summary, include_query_info, full_sqltext = false, is_global;
   TRANDUMP_LEVEL dump_level = TRANDUMP_FULL_INFO;
   const char *dba_password = NULL;
@@ -2980,7 +2980,9 @@ paramdump (UTIL_FUNCTION_ARG * arg)
   char er_msg_file[PATH_MAX];
   const char *database_name;
   const char *output_file = NULL;
+#if !defined(SA_MODE)
   bool both_flag = false;
+#endif
   bool ha_only_flag = false;
   bool exclude_ha_flag = false;
   bool for_cm_flag = false;
@@ -3001,7 +3003,9 @@ paramdump (UTIL_FUNCTION_ARG * arg)
     }
 
   output_file = utility_get_option_string_value (arg_map, PARAMDUMP_OUTPUT_FILE_S, 0);
+#if !defined(SA_MODE)
   both_flag = utility_get_option_bool_value (arg_map, PARAMDUMP_BOTH_S);
+#endif
   ha_only_flag = utility_get_option_bool_value (arg_map, PARAMDUMP_HA_ONLY_S);
   exclude_ha_flag = utility_get_option_bool_value (arg_map, PARAMDUMP_EXCLUDE_HA_S);
   dba_password = utility_get_option_string_value (arg_map, PARAMDUMP_DBA_PASSWORD_S, 0);
@@ -4329,7 +4333,7 @@ applylogdb (UTIL_FUNCTION_ARG * arg)
   char *log_path_base;
   int max_mem_size = 0;
   int error = NO_ERROR;
-  int retried = 0, sleep_nsecs = 1;
+  int sleep_nsecs = 1;
   bool need_er_reinit = false;
   char *replica_time_bound_str;
 #if !defined(WINDOWS)
@@ -4535,7 +4539,6 @@ error_exit:
 	  sleep_nsecs = 1;
 	}
       need_er_reinit = true;
-      ++retried;
       goto retry;
     }
 
@@ -4635,7 +4638,6 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
   bool verbose;
   bool print_parallel_info;
   const char *log_path;
-  char log_path_buf[PATH_MAX];
   int error = NO_ERROR;
   INT64 pageid = 0;
   int interval;

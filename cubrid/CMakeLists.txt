@@ -915,3 +915,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     PROPERTIES COMPILE_OPTIONS "-Wno-deprecated-copy-with-user-provided-copy"
   )
 endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_property(SOURCE ${LOADER_GRAMMAR_OUTPUT} APPEND PROPERTY COMPILE_OPTIONS "-Wno-unused-but-set-variable")
+endif()

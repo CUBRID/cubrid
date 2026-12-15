@@ -592,11 +592,10 @@ error_return:
 int
 cm_ts_class_info (nvplist * in, nvplist * out, char *_dbmt_error)
 {
-  char *dbstatus, *dbname;
+  char *dbname;
   T_DB_SERVICE_MODE db_mode;
   int ha_mode = 0;
 
-  dbstatus = nv_get_val (in, "dbstatus");
   dbname = nv_get_val (in, "_DBNAME");
   if (dbname == NULL)
     {
@@ -3052,7 +3051,6 @@ error_file_to_buf (const char *err_file, char *err_buf)
   FILE *fp;
   char buf[LINE_BUF_SIZE];
   int msg_size = 0;
-  size_t i;
   char *ptr;
 
   if (err_buf == NULL)

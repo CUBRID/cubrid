@@ -934,7 +934,6 @@ ux_cgw_get_stmt_type (char *stmt)
 {
   char stmt_type = CUBRID_STMT_NONE;
   const char *comment_start = strstr (stmt, "/*");
-  const char *comment_end = NULL;
 
   while (comment_start)
     {

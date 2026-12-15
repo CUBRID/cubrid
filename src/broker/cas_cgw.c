@@ -80,11 +80,6 @@ typedef struct
 /* ========================================================================
  * Global Variable Definitions
  * ======================================================================== */
-/* Database connection info */
-static char cas_db_name[MAX_HA_DBINFO_LENGTH];
-static char cas_db_user[SRV_CON_DBUSER_SIZE];
-static char cas_db_passwd[SRV_CON_DBPASSWD_SIZE];
-
 /* ========================================================================
  * Static Variable Definitions
  * ======================================================================== */
@@ -480,8 +475,6 @@ cgw_post_db_connect (void *context, struct timeval *cas_start_time, int shm_as_i
 static void
 cgw_cleanup_session (void)
 {
-  extern FN_RETURN cas_main_fn_ret;
-
   if (ux_cgw_end_tran (CCI_TRAN_ROLLBACK, false, true) < 0)
     {
       as_info->reset_flag = TRUE;
@@ -912,7 +905,7 @@ cgw_init_shm (void)
 {
   char *p;
   int as_shm_key;
-  int pxy_id, shd_id, shard_cas_id, as_id;
+  int as_id;
 
   p = getenv (APPL_SERVER_SHM_KEY_STR);
   if (p == NULL)

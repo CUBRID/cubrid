@@ -1182,7 +1182,6 @@ static PARSER_VARCHAR *
 chksum_print_lower_bound_string (PARSER_CONTEXT * parser, DB_VALUE values[], DB_CONSTRAINT * pk, int pk_col_cnt)
 {
   PARSER_VARCHAR *buffer = NULL;
-  PARSER_VARCHAR *value = NULL;
   DB_ATTRIBUTE **pk_attrs = NULL;
   const int *asc_desc = NULL;
   int i;
@@ -1430,6 +1429,7 @@ chksum_get_next_lower_bound (PARSER_CONTEXT * parser, const char *table_name, DB
 	case DB_CURSOR_SUCCESS:
 	  col_cnt = db_query_column_count (query_result);
 	  assert (col_cnt == pk_col_cnt);
+	  (void) col_cnt;
 
 	  out_values = (DB_VALUE *) malloc (sizeof (DB_VALUE) * pk_col_cnt);
 	  if (out_values == NULL)
