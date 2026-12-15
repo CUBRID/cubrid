@@ -1,10 +1,10 @@
 --- a/src/broker/cas_server_support.cpp
 +++ b/src/broker/cas_server_support.cpp
-@@ -877,6 +877,25 @@
+@@ -882,6 +882,25 @@ static void
+ cas_server_crash_block_record (void)
  {
-   const int fd = cas_Block_fd;
    const cas_crash_slot *slot = cas_Crash_slot;
-+  if (fd >= 0 && slot != nullptr && fold_in_client_half ())
++  if (cas_Block_armed && slot != nullptr && fold_in_client_half ())
 +    {
 +      static thread_local bool others = false;
 +      if (!others)

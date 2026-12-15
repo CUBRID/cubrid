@@ -70,6 +70,7 @@
 #include "cas_sql_log2.h"
 #include "environment_variable.h"
 #include "fault_injection.h"	/* UNIT_TEST_STEP */
+#include "file_io.h"		/* fileio_make_crash_block_name */
 #include "log_impl.h"		/* log_Path, log_Prefix */
 #include "network_interface_cl.h"	/* fold_in_client_half */
 #include "release_string.h"
@@ -749,7 +750,8 @@ cas_server_crash_sql_dump (int fd)
 static const int CAS_CRASH_BLOCK_LIMIT = 2;
 static const int CAS_CRASH_BLOCK_TEXT_MAX = 200;	/* of the statement, in its line */
 static const std::uint64_t CAS_CRASH_BLOCK_HASH_SEED = 14695981039346656037ULL;	/* FNV-1a, 64 bits */
-static int cas_Block_fd = -1;
+static int cas_Block_fd = -1;	/* the record, when it existed at the boot */
+static bool cas_Block_armed = false;	/* the handler writes lines */
 static char cas_Block_path[PATH_MAX];
 static char cas_Block_build[128];	/* a line's first field: "<version>-<build type>" */
 static std::size_t cas_Block_build_size = 0;
@@ -814,7 +816,8 @@ cas_server_crash_blocked (const char *sql, int sql_size, bool framed)
 }
 
 /* reads the record of cas_Block_path: the table of the statements with CAS_CRASH_BLOCK_LIMIT lines of
- * cas_Block_build, each written to the error log once; then opens the record for the crash handler's lines */
+ * cas_Block_build, each written to the error log once; then opens an existing record for the crash handler's
+ * lines (the handler creates a missing one) */
 static void
 cas_crash_block_load (void)
 {
@@ -862,7 +865,8 @@ cas_crash_block_load (void)
 	}
     }
 
-  cas_Block_fd = open (cas_Block_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+  cas_Block_fd = open (cas_Block_path, O_WRONLY | O_APPEND | O_CLOEXEC);
+  cas_Block_armed = true;
 }
 
 static void
@@ -872,7 +876,7 @@ cas_server_crash_block_boot (void)
   snprintf (cas_Block_build, sizeof (cas_Block_build), "%s-%s", rel_version_string (), rel_build_type ());
   std::replace (cas_Block_build, cas_Block_build + std::strlen (cas_Block_build), ' ', '_');
   cas_Block_build_size = std::strlen (cas_Block_build);
-  snprintf (cas_Block_path, sizeof (cas_Block_path), "%s%c%s_crash_block", log_Path, PATH_SEPARATOR, log_Prefix);
+  fileio_make_crash_block_name (cas_Block_path, log_Path, log_Prefix);
   cas_crash_block_load ();
 }
 
@@ -881,7 +885,6 @@ cas_server_crash_block_boot (void)
 static void
 cas_server_crash_block_record (void)
 {
-  const int fd = cas_Block_fd;
   const cas_crash_slot *slot = cas_Crash_slot;
   char chunk[512];
   char line[sizeof (cas_Block_build) + 1 + 16 + 1 + 20 + 1 + CAS_CRASH_BLOCK_TEXT_MAX + 1];
@@ -889,7 +892,7 @@ cas_server_crash_block_record (void)
   int text_size = 0;
   int pipe_fd[2];
 
-  if (fd < 0 || slot == nullptr || !fold_in_client_half ())
+  if (!cas_Block_armed || slot == nullptr || !fold_in_client_half ())
     {
       return;
     }
@@ -964,6 +967,12 @@ cas_server_crash_block_record (void)
   size += text_size;
   line[size++] = '\n';
 
+  const int fd = cas_Block_fd >= 0 ? cas_Block_fd
+		 : open (cas_Block_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0)
+    {
+      return;
+    }
   /* one write of the whole line: an append of another handler does not cut it */
   (void) write (fd, line, (std::size_t) size);
   (void) fsync (fd);
@@ -1055,6 +1064,7 @@ bridge_crash_block_load (const char *path, const char *build)
 void
 bridge_crash_block_close (void)
 {
+  cas_Block_armed = false;
   if (cas_Block_fd >= 0)
     {
       close (cas_Block_fd);
@@ -1065,7 +1075,7 @@ bridge_crash_block_close (void)
 bool
 bridge_crash_block_open (void)
 {
-  return cas_Block_fd >= 0;
+  return cas_Block_armed;
 }
 
 bool

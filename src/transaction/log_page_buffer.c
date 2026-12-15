@@ -11925,6 +11925,13 @@ logpb_delete (THREAD_ENTRY * thread_p, VOLID num_perm_vols, const char *db_fulln
       fileio_unformat (thread_p, vol_fullname);
     }
 
+  /* the crash block record: a database created again under this name starts without its lines */
+  fileio_make_crash_block_name (vol_fullname, log_Path, log_Prefix);
+  if (fileio_is_volume_exist (vol_fullname))
+    {
+      fileio_unformat (thread_p, vol_fullname);
+    }
+
   if (force_delete)
     {
       /*

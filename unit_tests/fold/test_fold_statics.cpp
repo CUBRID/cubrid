@@ -258,6 +258,8 @@ namespace
       "written by CAS process code (cas.c, broker monitor) the server does not run, or never read in the server" },
     { "cas_server_support.cpp cas_Access_log_mutex",
       "under cas_Access_log_mutex" },
+    { "cas_server_support.cpp cas_Block_armed",
+      "set once at server boot (cas_server_speaker_boot_init), before the first session, read after" },
     { "cas_server_support.cpp cas_Block_build",
       "set once at server boot (cas_server_speaker_boot_init), before the first session, read after" },
     { "cas_server_support.cpp cas_Block_build_size",

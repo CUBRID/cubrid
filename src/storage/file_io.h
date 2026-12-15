@@ -83,6 +83,7 @@
 #define FILEIO_VOLLOCK_SUFFIX        "__lock"
 #define FILEIO_SUFFIX_DWB            "_dwb"
 #define FILEIO_SUFFIX_KEYS           "_keys"
+#define FILEIO_SUFFIX_CRASH_BLOCK    "_crash_block"
 #define FILEIO_MAX_SUFFIX_LENGTH     7
 
 #define FILEIO_DISK_FORMAT_MODE            (O_RDWR | O_CREAT)
@@ -318,6 +319,7 @@ extern void fileio_make_log_archive_temp_name (char *log_archive_temp_name_p, co
 					       const char *db_name_p);
 extern void fileio_make_log_info_name (char *loginfo_name, const char *log_path, const char *dbname);
 extern void fileio_make_dwb_name (char *dwb_name_p, const char *dwb_path_p, const char *db_name_p);
+extern void fileio_make_crash_block_name (char *name_p, const char *log_path_p, const char *log_prefix_p);
 extern void fileio_make_keys_name (char *keys_name_p, const char *db_name_p);
 extern void fileio_make_keys_name_given_path (char *keys_name_p, const char *keys_path_p, const char *db_name_p);
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG

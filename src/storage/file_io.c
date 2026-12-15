@@ -5550,6 +5550,19 @@ fileio_make_dwb_name (char *dwb_name_p, const char *dwb_path_p, const char *db_n
 }
 
 /*
+ * fileio_make_crash_block_name () - Build the name of the crash block record (CBRD-27430)
+ *   return: void
+ *   name_p(out): the name of the record
+ *   log_path_p(in): log path
+ *   log_prefix_p(in): log prefix
+ */
+void
+fileio_make_crash_block_name (char *name_p, const char *log_path_p, const char *log_prefix_p)
+{
+  sprintf (name_p, "%s%s%s%s", log_path_p, FILEIO_PATH_SEPARATOR (log_path_p), log_prefix_p, FILEIO_SUFFIX_CRASH_BLOCK);
+}
+
+/*
  * fileio_make_keys_name () - Build the name of KEYS file  (for TDE Master Key)
  *   return: void
  *   keys_name_p(out): the name of KEYS file

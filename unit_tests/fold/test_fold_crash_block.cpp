@@ -20,7 +20,8 @@
 // writes a line for that statement into <log path>/<db>_crash_block before the server ends; a server booted with two
 // lines of its build for a statement refuses it at prepare (or a whole execute_batch request) with
 // ER_CRASH_BLOCKED_STATEMENT. A fault in the server half and a signal a user sends write no line; removing the lines
-// and restarting lets the statement run again, and another build's lines do not count. The faults are real: gdb
+// and restarting lets the statement run again, and another build's lines do not count. The record is made by its
+// first line and removed with its database. The faults are real: gdb
 // stops the first thread that enters a function and sends it to address 0 (a segmentation fault of its own) or into
 // abort (), or queues it a SIGABRT (a user's signal). The sessions are CCI connections.
 
@@ -410,6 +411,21 @@ TEST_F (FoldCrashBlock, BatchIsKeyedAndRefusedWhole)
   EXPECT_EQ (run ("SELECT COUNT(*) FROM r678b").value (), "0");
   EXPECT_TRUE (run (batch[0]));
   EXPECT_EQ (run ("SELECT COUNT(*) FROM r678b").value (), "1");
+}
+
+// A server that boots without a record makes none (the log directory keeps its files); a record's lines go with
+// the database: deletedb removes it, so a database created again under the name starts without them.
+TEST_F (FoldCrashBlock, RecordIsMadeByTheFirstLineAndGoesWithTheDatabase)
+{
+  const std::string name = R ().db + "x";
+  const fs::path file = R ().dir / "databases" / name / (name + "_crash_block");
+  ASSERT_NO_FATAL_FAILURE (R ().add_database (name));
+  EXPECT_FALSE (fs::exists (file));
+  R ().stop_server_of (name);
+  std::ofstream (file, std::ios::app) << own_build () << " " << hash_of ("SELECT 1") << " 0 SELECT 1\n";
+  const auto deleted = R ().run ({"cubrid", "deletedb", name}, "", 120, R ().dir / "databases");
+  ASSERT_EQ (deleted.status, 0) << deleted.output;
+  EXPECT_FALSE (fs::exists (file));
 }
 
 int

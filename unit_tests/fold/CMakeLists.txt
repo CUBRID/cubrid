@@ -467,7 +467,8 @@ endforeach()
 # test_fold_crash_block.cpp (gdb makes the faults).
 fold_binary(test_fold_crash_block CCI)
 foreach(test ClientHalfCrashBlocksAtSecondLine OwnAbortInClientHalfIsRecorded ServerHalfCrashIsNotRecorded
-    UserSignalIsNotRecorded RemovedLinesAndOtherBuildDoNotBlock BatchIsKeyedAndRefusedWhole)
+    UserSignalIsNotRecorded RemovedLinesAndOtherBuildDoNotBlock BatchIsKeyedAndRefusedWhole
+    RecordIsMadeByTheFirstLineAndGoesWithTheDatabase)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_crash_block_${lower} test_fold_crash_block 60 "FoldCrashBlock.${test}")
 endforeach()
