@@ -5714,8 +5714,8 @@ db_value_extract_vector_fp32 (const DB_VALUE * val, std::vector<float> & out_val
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
 	  return ER_VECTOR_INVALID_VALUE;
 	}
-      err = cubvector::decode_fp32 (reinterpret_cast<const uint8_t *> (raw),
-				    static_cast<size_t> (bit_len / 8), out_vals);
+      err = cubvector::decode_dense_to_fp32 (reinterpret_cast<const uint8_t *> (raw),
+					     static_cast<size_t> (bit_len / 8), out_vals);
     }
   else if (TP_IS_CHAR_TYPE (type))
     {
@@ -5918,18 +5918,37 @@ int
 db_evaluate_vec_from_text (DB_VALUE * result, DB_VALUE * const *arg, int const num_args)
 {
   db_make_null (result);
-  if (num_args != 1)
+  if (num_args < 1 || num_args > 2)
     {
       assert (false);
       return ER_FAILED;
     }
-  if (DB_IS_NULL (arg[0]))
+  if (DB_IS_NULL (arg[0]) || (num_args == 2 && DB_IS_NULL (arg[1])))
     {
       return NO_ERROR;
     }
 
   try
     {
+      cubvector::elem_type target_etype = cubvector::elem_type::FP32;
+      if (num_args == 2)
+	{
+	  DB_TYPE fmt_type = DB_VALUE_TYPE (arg[1]);
+	  if (!TP_IS_CHAR_TYPE (fmt_type))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	      return ER_VECTOR_INVALID_VALUE;
+	    }
+	  const char *fmt_str = db_get_string (arg[1]);
+	  int fmt_len = db_get_string_size (arg[1]);
+	  if (fmt_str == NULL || fmt_len <= 0
+	      || !cubvector::parse_dense_elem_type (fmt_str, static_cast<size_t> (fmt_len), target_etype))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_VALUE, 0);
+	      return ER_VECTOR_INVALID_VALUE;
+	    }
+	}
+
       std::vector<float> vals;
       int err = db_value_extract_vector_fp32 (arg[0], vals);
       if (err != NO_ERROR)
@@ -5937,7 +5956,7 @@ db_evaluate_vec_from_text (DB_VALUE * result, DB_VALUE * const *arg, int const n
 	  return err;
 	}
       std::vector<uint8_t> encoded;
-      err = cubvector::encode_fp32 (vals.data (), static_cast<uint16_t> (vals.size ()), encoded);
+      err = cubvector::encode_dense (target_etype, vals.data (), static_cast<uint16_t> (vals.size ()), encoded);
       if (err != NO_ERROR)
 	{
 	  if (err == ER_VECTOR_INVALID_DIMENSION)
@@ -6066,9 +6085,7 @@ db_evaluate_vec_dim (DB_VALUE * result, DB_VALUE * const *arg, int const num_arg
 	      cubvector::vector_header hdr;
 	      int herr = cubvector::decode_header (reinterpret_cast<const uint8_t *> (bits),
 						   static_cast<size_t> (bit_len / 8), hdr);
-	      if (herr == NO_ERROR && hdr.etype == static_cast<uint8_t> (cubvector::elem_type::FP32)
-		  && hdr.dim >= cubvector::VECTOR_MIN_DIM && hdr.dim <= cubvector::VECTOR_MAX_DIM
-		  && static_cast<size_t> (bit_len / 8) == sizeof (cubvector::vector_header) + static_cast<size_t> (hdr.dim) * sizeof (float))
+	      if (herr == NO_ERROR)
 		{
 		  db_make_int (result, static_cast<int> (hdr.dim));
 		  return NO_ERROR;

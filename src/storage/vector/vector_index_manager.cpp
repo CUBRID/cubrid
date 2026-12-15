@@ -66,33 +66,74 @@ namespace cubvector
       return v;
     }
 
-    /* Decode a VECTOR(N) VARBIT DB_VALUE into FP32 floats. Returns false if NULL or invalid. */
-    bool
-    decode_vector_dbval (const DB_VALUE *val, uint16_t expected_dim, std::vector<float> &out_vec) noexcept
+    enum class VecDecodeStatus
     {
+      OK,
+      NULL_VAL,
+      DIM_MISMATCH,
+      INVALID
+    };
+
+    /* Decode a VECTOR DB_VALUE (FP32 / FP16 / INT8 / BQ1 VARBIT) into FP32 floats. */
+    bool
+    decode_vector_dbval (const DB_VALUE *val, uint16_t expected_dim, std::vector<float> &out_vec,
+			 VecDecodeStatus *out_status = nullptr, uint16_t *out_actual_dim = nullptr) noexcept
+    {
+      if (out_status != nullptr)
+	{
+	  *out_status = VecDecodeStatus::OK;
+	}
+      if (out_actual_dim != nullptr)
+	{
+	  *out_actual_dim = 0;
+	}
       if (val == nullptr || DB_IS_NULL (val))
 	{
+	  if (out_status != nullptr)
+	    {
+	      *out_status = VecDecodeStatus::NULL_VAL;
+	    }
 	  return false;
 	}
       DB_TYPE t = DB_VALUE_TYPE (val);
       if (t != DB_TYPE_VARBIT && t != DB_TYPE_BIT)
 	{
+	  if (out_status != nullptr)
+	    {
+	      *out_status = VecDecodeStatus::INVALID;
+	    }
 	  return false;
 	}
       int bit_len = 0;
       const char *ptr = db_get_bit (val, &bit_len);
       if (ptr == nullptr || bit_len <= 0 || (bit_len % 8) != 0)
 	{
+	  if (out_status != nullptr)
+	    {
+	      *out_status = VecDecodeStatus::INVALID;
+	    }
 	  return false;
 	}
 
-      if (decode_fp32 (reinterpret_cast<const uint8_t *> (ptr),
-		       static_cast<size_t> (bit_len / 8), out_vec) != NO_ERROR)
+      if (decode_dense_to_fp32 (reinterpret_cast<const uint8_t *> (ptr),
+				static_cast<size_t> (bit_len / 8), out_vec) != NO_ERROR)
 	{
+	  if (out_status != nullptr)
+	    {
+	      *out_status = VecDecodeStatus::INVALID;
+	    }
 	  return false;
 	}
       if (expected_dim > 0 && out_vec.size () != static_cast<size_t> (expected_dim))
 	{
+	  if (out_actual_dim != nullptr)
+	    {
+	      *out_actual_dim = static_cast<uint16_t> (out_vec.size ());
+	    }
+	  if (out_status != nullptr)
+	    {
+	      *out_status = VecDecodeStatus::DIM_MISMATCH;
+	    }
 	  return false;
 	}
       return true;
@@ -102,8 +143,17 @@ namespace cubvector
     bool
     extract_vector_from_recdes (cubthread::entry *thread_p, const OID &class_oid, const OID &inst_oid,
 				ATTR_ID attr_id, uint16_t expected_dim, RECDES *recdes,
-				std::vector<float> &out_vec) noexcept
+				std::vector<float> &out_vec, VecDecodeStatus *out_status = nullptr,
+				uint16_t *out_actual_dim = nullptr) noexcept
     {
+      if (out_status != nullptr)
+	{
+	  *out_status = VecDecodeStatus::NULL_VAL;
+	}
+      if (out_actual_dim != nullptr)
+	{
+	  *out_actual_dim = 0;
+	}
       if (recdes == nullptr || recdes->data == nullptr || recdes->length <= 0)
 	{
 	  return false;
@@ -120,7 +170,7 @@ namespace cubvector
       if (heap_attrinfo_read_dbvalues (thread_p, &inst_oid, recdes, &attr_info) == NO_ERROR)
 	{
 	  DB_VALUE *v = heap_attrinfo_access (attr_id, &attr_info);
-	  ok = decode_vector_dbval (v, expected_dim, out_vec);
+	  ok = decode_vector_dbval (v, expected_dim, out_vec, out_status, out_actual_dim);
 	}
 
       heap_attrinfo_end (thread_p, &attr_info);
@@ -498,7 +548,8 @@ namespace cubvector
   void
   VectorIndexManager::ensure_catalog_loaded (cubthread::entry *thread_p) noexcept
   {
-    if (catalog_loaded_.load (std::memory_order_acquire) || thread_p == nullptr)
+    /* TT_LOADDB workers only hold BU_LOCK on the loaded class and must never acquire IS_LOCK on catalog tables. */
+    if (catalog_loaded_.load (std::memory_order_acquire) || thread_p == nullptr || thread_p->type == TT_LOADDB)
       {
 	return;
       }
@@ -933,7 +984,13 @@ namespace cubvector
 	};
 
 	/* Pass 1: Stream directly into compact quantized nodes (no full FP32 table in RAM!). */
+	int dim_mismatch_err = NO_ERROR;
+	uint16_t dim_mismatch_actual = 0;
 	err = scan_parent_heap ([&] (const OID &cur_oid, DB_VALUE *v) {
+	  if (dim_mismatch_err != NO_ERROR)
+	    {
+	      return;
+	    }
 	  if (handle->is_sparse)
 	    {
 	      sparse_vector sv;
@@ -951,8 +1008,15 @@ namespace cubvector
 	      return;
 	    }
 	  std::vector<float> vec;
-	  if (!decode_vector_dbval (v, dim, vec))
+	  VecDecodeStatus dst = VecDecodeStatus::OK;
+	  uint16_t actual_dim = 0;
+	  if (!decode_vector_dbval (v, dim, vec, &dst, &actual_dim))
 	    {
+	      if (dst == VecDecodeStatus::DIM_MISMATCH)
+		{
+		  dim_mismatch_err = ER_VECTOR_DIMENSION_MISMATCH;
+		  dim_mismatch_actual = actual_dim;
+		}
 	      return;
 	    }
 	  total_raw_fp32_bytes += static_cast<uint64_t> (dim) * sizeof (float);
@@ -992,6 +1056,12 @@ namespace cubvector
 	if (err != NO_ERROR)
 	  {
 	    return err;
+	  }
+	if (dim_mismatch_err != NO_ERROR)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_DIMENSION_MISMATCH, 2,
+		    static_cast<int> (dim), static_cast<int> (dim_mismatch_actual));
+	    return ER_VECTOR_DIMENSION_MISMATCH;
 	  }
 
 	handle->streaming_build = (total_raw_fp32_bytes > mem_limit_bytes || need_pq_pass2);
@@ -2950,7 +3020,7 @@ namespace cubvector
   VectorIndexManager::on_row_insert (cubthread::entry *thread_p, const OID &class_oid,
 				     const OID &inst_oid, RECDES *recdes) noexcept
   {
-    if (ScopedAuxWriteGuard::is_active ())
+    if (ScopedAuxWriteGuard::is_active () || (thread_p != nullptr && thread_p->type == TT_LOADDB))
       {
 	return NO_ERROR;
       }
@@ -3017,8 +3087,17 @@ namespace cubvector
 		continue;
 	      }
 	    std::vector<float> vec;
-	    if (!extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim, recdes, vec))
+	    VecDecodeStatus dst = VecDecodeStatus::OK;
+	    uint16_t actual_dim = 0;
+	    if (!extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim, recdes, vec,
+					     &dst, &actual_dim))
 	      {
+		if (dst == VecDecodeStatus::DIM_MISMATCH)
+		  {
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_DIMENSION_MISMATCH, 2,
+			    static_cast<int> (h->dim), static_cast<int> (actual_dim));
+		    return ER_VECTOR_DIMENSION_MISMATCH;
+		  }
 		continue; /* NULL vector is not indexed */
 	      }
 	    std::shared_ptr<IVectorIndexStore> cur_store;
@@ -3061,7 +3140,7 @@ namespace cubvector
 				     const OID &inst_oid, RECDES *old_recdes, RECDES *new_recdes,
 				     const ATTR_ID *att_id, int n_att_id) noexcept
   {
-    if (ScopedAuxWriteGuard::is_active ())
+    if (ScopedAuxWriteGuard::is_active () || (thread_p != nullptr && thread_p->type == TT_LOADDB))
       {
 	return NO_ERROR;
       }
@@ -3167,8 +3246,16 @@ namespace cubvector
 				     && extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
 								    old_recdes, old_vec);
 	    const bool had_old = (old_recdes == nullptr) ? true : had_old_vec;
+	    VecDecodeStatus new_dst = VecDecodeStatus::OK;
+	    uint16_t new_actual_dim = 0;
 	    bool has_new = new_match && extract_vector_from_recdes (thread_p, class_oid, inst_oid, h->attr_id, h->dim,
-								    new_recdes, new_vec);
+								    new_recdes, new_vec, &new_dst, &new_actual_dim);
+	    if (new_match && !has_new && new_dst == VecDecodeStatus::DIM_MISMATCH)
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_DIMENSION_MISMATCH, 2,
+			static_cast<int> (h->dim), static_cast<int> (new_actual_dim));
+		return ER_VECTOR_DIMENSION_MISMATCH;
+	      }
 
 	    if (!had_old && !has_new)
 	      {
@@ -3237,7 +3324,7 @@ namespace cubvector
   VectorIndexManager::on_row_delete (cubthread::entry *thread_p, const OID &class_oid,
 				     const OID &inst_oid) noexcept
   {
-    if (ScopedAuxWriteGuard::is_active ())
+    if (ScopedAuxWriteGuard::is_active () || (thread_p != nullptr && thread_p->type == TT_LOADDB))
       {
 	return NO_ERROR;
       }

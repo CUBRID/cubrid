@@ -21,6 +21,7 @@
  */
 
 #include "vector_type.hpp"
+#include "vector_simd.hpp"
 
 #include "error_code.h"
 
@@ -143,6 +144,181 @@ namespace cubvector
       }
   }
 
+  int encode_fp16 (const float *data, uint16_t dim, std::vector<uint8_t> &out_buf) noexcept
+  {
+    if (!is_valid_dimension (dim))
+      {
+	return ER_VECTOR_INVALID_DIMENSION;
+      }
+    bool is_norm = false;
+    if (!validate_fp32_elements (data, dim, &is_norm))
+      {
+	return ER_VECTOR_INVALID_VALUE;
+      }
+    try
+      {
+	const size_t total = vector_fp16_byte_size (dim);
+	out_buf.resize (total);
+	out_buf[0] = is_norm ? VEC_FLAG_NORMALIZED : VEC_FLAG_NONE;
+	out_buf[1] = static_cast<uint8_t> (elem_type::FP16);
+	write_u16_le (out_buf.data () + 2, dim);
+
+	std::vector<uint16_t> fp16_vals (dim);
+	quantize_fp32_to_fp16 (data, dim, fp16_vals.data ());
+	std::memcpy (out_buf.data () + sizeof (vector_header), fp16_vals.data (),
+		     static_cast<size_t> (dim) * sizeof (uint16_t));
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	out_buf.clear ();
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int encode_int8 (const float *data, uint16_t dim, std::vector<uint8_t> &out_buf) noexcept
+  {
+    if (!is_valid_dimension (dim))
+      {
+	return ER_VECTOR_INVALID_DIMENSION;
+      }
+    bool is_norm = false;
+    if (!validate_fp32_elements (data, dim, &is_norm))
+      {
+	return ER_VECTOR_INVALID_VALUE;
+      }
+    try
+      {
+	const size_t total = vector_int8_byte_size (dim);
+	out_buf.resize (total);
+	out_buf[0] = is_norm ? VEC_FLAG_NORMALIZED : VEC_FLAG_NONE;
+	out_buf[1] = static_cast<uint8_t> (elem_type::INT8);
+	write_u16_le (out_buf.data () + 2, dim);
+
+	float q_min = 0.0f;
+	float q_scale = 0.0f;
+	int8_t *dst_i8 = reinterpret_cast<int8_t *> (out_buf.data () + sizeof (vector_header) + 2 * sizeof (float));
+	quantize_fp32_to_int8 (data, dim, dst_i8, q_min, q_scale);
+	std::memcpy (out_buf.data () + sizeof (vector_header), &q_min, sizeof (float));
+	std::memcpy (out_buf.data () + sizeof (vector_header) + sizeof (float), &q_scale, sizeof (float));
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	out_buf.clear ();
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int encode_bq1 (const float *data, uint16_t dim, std::vector<uint8_t> &out_buf) noexcept
+  {
+    if (!is_valid_dimension (dim))
+      {
+	return ER_VECTOR_INVALID_DIMENSION;
+      }
+    bool is_norm = false;
+    if (!validate_fp32_elements (data, dim, &is_norm))
+      {
+	return ER_VECTOR_INVALID_VALUE;
+      }
+    try
+      {
+	const size_t total = vector_bq1_byte_size (dim);
+	out_buf.resize (total);
+	out_buf[0] = is_norm ? VEC_FLAG_NORMALIZED : VEC_FLAG_NONE;
+	out_buf[1] = static_cast<uint8_t> (elem_type::BQ1);
+	write_u16_le (out_buf.data () + 2, dim);
+	quantize_fp32_to_bq1 (data, dim, out_buf.data () + sizeof (vector_header));
+	return NO_ERROR;
+      }
+    catch (...)
+      {
+	out_buf.clear ();
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int encode_dense (elem_type etype, const float *data, uint16_t dim, std::vector<uint8_t> &out_buf) noexcept
+  {
+    switch (etype)
+      {
+      case elem_type::FP32:
+	return encode_fp32 (data, dim, out_buf);
+      case elem_type::FP16:
+	return encode_fp16 (data, dim, out_buf);
+      case elem_type::INT8:
+	return encode_int8 (data, dim, out_buf);
+      case elem_type::BQ1:
+	return encode_bq1 (data, dim, out_buf);
+      default:
+	return ER_VECTOR_INVALID_VALUE;
+      }
+  }
+
+  bool parse_dense_elem_type (const char *name, size_t len, elem_type &out_etype) noexcept
+  {
+    if (name == nullptr)
+      {
+	return false;
+      }
+    size_t s = 0;
+    size_t e = len;
+    while (s < e && std::isspace (static_cast<unsigned char> (name[s]))) ++s;
+    while (e > s && std::isspace (static_cast<unsigned char> (name[e - 1]))) --e;
+    if (s >= e)
+      {
+	return false;
+      }
+    std::string up;
+    up.reserve (e - s);
+    for (size_t i = s; i < e; ++i)
+      {
+	up.push_back (static_cast<char> (std::toupper (static_cast<unsigned char> (name[i]))));
+      }
+    if (up == "FP32" || up == "FLOAT32" || up == "FLOAT")
+      {
+	out_etype = elem_type::FP32;
+	return true;
+      }
+    if (up == "FP16" || up == "FLOAT16" || up == "HALF" || up == "HALFVEC")
+      {
+	out_etype = elem_type::FP16;
+	return true;
+      }
+    if (up == "INT8" || up == "SQ8")
+      {
+	out_etype = elem_type::INT8;
+	return true;
+      }
+    if (up == "BINARY" || up == "BQ1" || up == "BQ" || up == "BIT")
+      {
+	out_etype = elem_type::BQ1;
+	return true;
+      }
+    return false;
+  }
+
+  const char *dense_elem_type_name (elem_type etype) noexcept
+  {
+    switch (etype)
+      {
+      case elem_type::FP32:
+	return "FP32";
+      case elem_type::FP16:
+	return "FP16";
+      case elem_type::INT8:
+	return "INT8";
+      case elem_type::PQ8:
+	return "PQ8";
+      case elem_type::BQ1:
+	return "BINARY";
+      case elem_type::SPARSE_FP32:
+	return "SPARSE_FP32";
+      default:
+	return "UNKNOWN";
+      }
+  }
+
   int decode_header (const uint8_t *buf, size_t byte_len, vector_header &out_hdr) noexcept
   {
     if (buf == nullptr || byte_len < sizeof (vector_header))
@@ -166,9 +342,23 @@ namespace cubvector
 	    return ER_VECTOR_INVALID_VALUE;
 	  }
       }
+    else if (out_hdr.etype == static_cast<uint8_t> (elem_type::FP16))
+      {
+	if (byte_len != vector_fp16_byte_size (out_hdr.dim))
+	  {
+	    return ER_VECTOR_INVALID_VALUE;
+	  }
+      }
     else if (out_hdr.etype == static_cast<uint8_t> (elem_type::INT8))
       {
 	if (byte_len != vector_int8_byte_size (out_hdr.dim))
+	  {
+	    return ER_VECTOR_INVALID_VALUE;
+	  }
+      }
+    else if (out_hdr.etype == static_cast<uint8_t> (elem_type::BQ1))
+      {
+	if (byte_len != vector_bq1_byte_size (out_hdr.dim))
 	  {
 	    return ER_VECTOR_INVALID_VALUE;
 	  }
@@ -204,6 +394,94 @@ namespace cubvector
 	    return ER_VECTOR_INVALID_VALUE;
 	  }
 	return NO_ERROR;
+      }
+    catch (...)
+      {
+	out_vals.clear ();
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+  }
+
+  int decode_dense_to_fp32 (const uint8_t *buf, size_t byte_len, std::vector<float> &out_vals,
+			    elem_type *out_etype) noexcept
+  {
+    vector_header hdr;
+    int err = decode_header (buf, byte_len, hdr);
+    if (err != NO_ERROR)
+      {
+	return err;
+      }
+    if (out_etype != nullptr)
+      {
+	*out_etype = static_cast<elem_type> (hdr.etype);
+      }
+
+    try
+      {
+	const uint8_t *payload = buf + sizeof (vector_header);
+	out_vals.resize (hdr.dim);
+
+	if (hdr.etype == static_cast<uint8_t> (elem_type::FP32))
+	  {
+	    std::memcpy (out_vals.data (), payload, static_cast<size_t> (hdr.dim) * sizeof (float));
+	    if (!validate_fp32_elements (out_vals.data (), hdr.dim))
+	      {
+		out_vals.clear ();
+		return ER_VECTOR_INVALID_VALUE;
+	      }
+	    return NO_ERROR;
+	  }
+	if (hdr.etype == static_cast<uint8_t> (elem_type::FP16))
+	  {
+	    std::vector<uint16_t> fp16_vals (hdr.dim);
+	    std::memcpy (fp16_vals.data (), payload, static_cast<size_t> (hdr.dim) * sizeof (uint16_t));
+	    dequantize_fp16_to_fp32 (fp16_vals.data (), hdr.dim, out_vals.data ());
+	    if (!validate_fp32_elements (out_vals.data (), hdr.dim))
+	      {
+		out_vals.clear ();
+		return ER_VECTOR_INVALID_VALUE;
+	      }
+	    return NO_ERROR;
+	  }
+	if (hdr.etype == static_cast<uint8_t> (elem_type::INT8))
+	  {
+	    float q_min = 0.0f;
+	    float q_scale = 0.0f;
+	    std::memcpy (&q_min, payload, sizeof (float));
+	    std::memcpy (&q_scale, payload + sizeof (float), sizeof (float));
+	    if (!std::isfinite (q_min) || !std::isfinite (q_scale) || q_scale < 0.0f)
+	      {
+		out_vals.clear ();
+		return ER_VECTOR_INVALID_VALUE;
+	      }
+	    const int8_t *i8_ptr = reinterpret_cast<const int8_t *> (payload + 2 * sizeof (float));
+	    dequantize_int8_to_fp32 (i8_ptr, hdr.dim, q_min, q_scale, out_vals.data ());
+	    return NO_ERROR;
+	  }
+	if (hdr.etype == static_cast<uint8_t> (elem_type::BQ1))
+	  {
+	    const size_t n_words = bq1_word_count (hdr.dim);
+	    float norm_l2 = 0.0f;
+	    std::memcpy (&norm_l2, payload + n_words * sizeof (uint64_t), sizeof (float));
+	    if (!std::isfinite (norm_l2) || norm_l2 < 0.0f)
+	      {
+		out_vals.clear ();
+		return ER_VECTOR_INVALID_VALUE;
+	      }
+	    const float mag = (norm_l2 > 0.0f)
+			      ? static_cast<float> (static_cast<double> (norm_l2) / std::sqrt (static_cast<double> (hdr.dim)))
+			      : 0.0f;
+	    for (uint16_t i = 0; i < hdr.dim; ++i)
+	      {
+		uint64_t w = 0;
+		std::memcpy (&w, payload + (static_cast<size_t> (i >> 6) * sizeof (uint64_t)), sizeof (uint64_t));
+		const bool bit = ((w >> (i & 63u)) & 1ULL) != 0ULL;
+		out_vals[i] = bit ? mag : -mag;
+	      }
+	    return NO_ERROR;
+	  }
+	out_vals.clear ();
+	return ER_VECTOR_INVALID_VALUE;
       }
     catch (...)
       {

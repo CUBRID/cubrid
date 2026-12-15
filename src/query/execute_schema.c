@@ -63,6 +63,7 @@
 #include "jsp_cl.h"
 #include "msgcat_glossary.hpp"
 #include "histogram_cl.hpp"
+#include "vector_type.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -3881,6 +3882,84 @@ do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const ch
   return err;
 }
 
+static void
+vec_format_qualified_ident (const char *name, char *out, size_t out_sz)
+{
+  const char *dot = strchr (name, '.');
+  if (dot != NULL)
+    {
+      size_t owner_len = (size_t) (dot - name);
+      snprintf (out, out_sz, "[%.*s].[%s]", (int) owner_len, name, dot + 1);
+    }
+  else
+    {
+      snprintf (out, out_sz, "[%s]", name);
+    }
+}
+
+/* Probe the actual vector dimension from the first matching non-NULL stored row.
+ * Returns NO_ERROR with *out_dim > 0 if a row was found, *out_dim == 0 if no matching non-NULL row exists,
+ * or negative error code if the stored vector is invalid / query fails. */
+static int
+probe_vector_column_dim (const char *class_name, const char *col_name, const char *filter_sql, int *out_dim)
+{
+  DB_QUERY_RESULT *res = NULL;
+  DB_QUERY_ERROR qerr;
+  char q_cls[512];
+  char sql_buf[6144];
+  int err = NO_ERROR;
+
+  *out_dim = 0;
+  vec_format_qualified_ident (class_name, q_cls, sizeof (q_cls));
+  if (filter_sql != NULL && filter_sql[0] != '\0')
+    {
+      snprintf (sql_buf, sizeof (sql_buf),
+		"SELECT VEC_DIM([%s]) FROM %s WHERE [%s] IS NOT NULL AND (%s) LIMIT 1",
+		col_name, q_cls, col_name, filter_sql);
+    }
+  else
+    {
+      snprintf (sql_buf, sizeof (sql_buf),
+		"SELECT VEC_DIM([%s]) FROM %s WHERE [%s] IS NOT NULL LIMIT 1",
+		col_name, q_cls, col_name);
+    }
+
+  memset (&qerr, 0, sizeof (qerr));
+  err = db_compile_and_execute_local (sql_buf, &res, &qerr);
+  if (err < 0)
+    {
+      if (res != NULL)
+	{
+	  (void) db_query_end (res);
+	}
+      return err;
+    }
+
+  err = NO_ERROR;
+  if (res != NULL)
+    {
+      if (db_query_first_tuple (res) == DB_CURSOR_SUCCESS)
+	{
+	  DB_VALUE v_dim;
+	  db_make_null (&v_dim);
+	  if (db_query_get_tuple_value (res, 0, &v_dim) == NO_ERROR && !DB_IS_NULL (&v_dim))
+	    {
+	      if (DB_VALUE_TYPE (&v_dim) == DB_TYPE_INTEGER)
+		{
+		  *out_dim = db_get_int (&v_dim);
+		}
+	      else if (DB_VALUE_TYPE (&v_dim) == DB_TYPE_BIGINT)
+		{
+		  *out_dim = (int) db_get_bigint (&v_dim);
+		}
+	    }
+	  db_value_clear (&v_dim);
+	}
+      (void) db_query_end (res);
+    }
+  return err;
+}
+
 static int
 do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_OBJECT * obj)
 {
@@ -3893,6 +3972,7 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
   const char *index_name = NULL;
   const char *col_name = NULL;
   int dim = 0;
+  int opt_dim = 0;		/* optional WITH (DIM=N) for empty VECTOR(*) or compressed columns */
   int metric = 1;		/* default: COSINE */
   int m = 16;
   int ef_construction = 64;
@@ -3979,6 +4059,18 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	      return ER_VECTOR_INDEX_OPTION_INVALID;
 	    }
 	}
+      else if (strcasecmp (k, "dim") == 0 || strcasecmp (k, "dimension") == 0)
+	{
+	  char *ep = NULL;
+	  long parsed_dim = strtol (v, &ep, 10);
+	  if (ep == v || *ep != '\0' || parsed_dim < 1 || parsed_dim > 16384)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INDEX_OPTION_INVALID, 2, k,
+		      "must be between 1 and 16384");
+	      return ER_VECTOR_INDEX_OPTION_INVALID;
+	    }
+	  opt_dim = (int) parsed_dim;
+	}
     }
 
   if (att->domain->precision == DB_MAX_VARBIT_PRECISION)
@@ -3990,13 +4082,35 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 
   if (!is_sparse_index)
     {
-      /* VECTOR(N) precision = (4 + N * 4) * 8 bits. */
-      if (att->domain->precision <= 32 || ((att->domain->precision / 8) - 4) % 4 != 0)
+      const bool is_flex_vector = (att->domain->precision == cubvector::VECTOR_FLEX_VARBIT_PRECISION);
+      if (opt_dim > 0)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, 1, 16384);
-	  return ER_VECTOR_INVALID_DIMENSION;
+	  dim = opt_dim;
 	}
-      dim = ((att->domain->precision / 8) - 4) / 4;
+      else
+	{
+	  /* Probe stored rows first so compressed columns (FP16/INT8/BINARY) and VECTOR(*) resolve exact dim. */
+	  int probed_dim = 0;
+	  err = probe_vector_column_dim (class_name, col_name, has_filter ? filter_sql : NULL, &probed_dim);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	  if (probed_dim >= 1 && probed_dim <= 16384)
+	    {
+	      dim = probed_dim;
+	    }
+	  else if (!is_flex_vector && att->domain->precision > 32 && ((att->domain->precision / 8) - 4) % 4 == 0)
+	    {
+	      /* Empty fixed-dimension FP32 VECTOR(N) table fallback: precision = (4 + N * 4) * 8 bits. */
+	      dim = ((att->domain->precision / 8) - 4) / 4;
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, 1, 16384);
+	      return ER_VECTOR_INVALID_DIMENSION;
+	    }
+	}
       if (dim <= 0 || dim > 16384)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_VECTOR_INVALID_DIMENSION, 2, 1, 16384);
@@ -4017,7 +4131,7 @@ do_create_vector_index (PARSER_CONTEXT * parser, const PT_NODE * statement, DB_O
 	{
 	  continue;
 	}
-      if (strcasecmp (k, "type") == 0)
+      if (strcasecmp (k, "type") == 0 || strcasecmp (k, "dim") == 0 || strcasecmp (k, "dimension") == 0)
 	{
 	  continue;
 	}

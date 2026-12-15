@@ -66,6 +66,23 @@ func_all_signatures sig_ret_varbit_arg_str =
   {PT_TYPE_VARBIT, {PT_TYPE_MAYBE}, {}},
 };
 
+func_all_signatures sig_ret_varbit_arg_vec_from_text =
+{
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_NULL}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_NULL, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE, PT_GENERIC_TYPE_STRING}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_TYPE_NULL}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_TYPE_NULL}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_STRING, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_GENERIC_TYPE_BIT, PT_TYPE_MAYBE}, {}},
+  {PT_TYPE_VARBIT, {PT_TYPE_MAYBE, PT_TYPE_MAYBE}, {}},
+};
+
 func_all_signatures sig_ret_varchar_arg_str =
 {
   {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING}, {}},
@@ -581,7 +598,7 @@ get_signatures (FUNC_CODE ft)
     case F_JSON_VALID:
       return &sig_ret_int_arg_any;
     case F_VEC_FROM_TEXT:
-      return &sig_ret_varbit_arg_str;
+      return &sig_ret_varbit_arg_vec_from_text;
     case F_VEC_TO_TEXT:
       return &sig_ret_varchar_arg_vec;
     case F_VEC_DIM:

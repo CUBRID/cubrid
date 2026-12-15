@@ -33,6 +33,10 @@ namespace cubvector
 
   constexpr uint16_t VECTOR_MIN_DIM = 1;
   constexpr uint16_t VECTOR_MAX_DIM = 16384;
+  /* Sentinel VARBIT bit precision for flexible-dimension VECTOR(*) columns:
+   * strictly larger than max dense VECTOR(16384) = (4 + 16384*4)*8 = 524320 bits,
+   * and strictly smaller than DB_MAX_VARBIT_PRECISION (used by SPARSEVEC). */
+  constexpr int VECTOR_FLEX_VARBIT_PRECISION = (4 + static_cast<int> (VECTOR_MAX_DIM) * 4 + 1) * 8;
 
   constexpr uint32_t SPARSEVEC_MIN_DIM = 1;
   constexpr uint32_t SPARSEVEC_MAX_DIM = 1000000;
@@ -102,14 +106,24 @@ namespace cubvector
   /* Validate that every element is finite (no NaN/Inf). Also detects unit-norm vectors. */
   bool validate_fp32_elements (const float *data, uint16_t dim, bool *out_is_normalized = nullptr) noexcept;
 
-  /* Encode an FP32 array into canonical on-disk binary format (little-endian header + IEEE-754 float32).
+  /* Encode an FP32 array into canonical on-disk binary format (little-endian header + payload).
    * Returns NO_ERROR or negative ER_VECTOR_* error code (never throws). */
   int encode_fp32 (const float *data, uint16_t dim, std::vector<uint8_t> &out_buf) noexcept;
+  int encode_fp16 (const float *data, uint16_t dim, std::vector<uint8_t> &out_buf) noexcept;
+  int encode_int8 (const float *data, uint16_t dim, std::vector<uint8_t> &out_buf) noexcept;
+  int encode_bq1 (const float *data, uint16_t dim, std::vector<uint8_t> &out_buf) noexcept;
+  int encode_dense (elem_type etype, const float *data, uint16_t dim, std::vector<uint8_t> &out_buf) noexcept;
 
-  /* Decode canonical on-disk binary format to header + non-owning float pointer (aligned copy if needed).
-   * Returns NO_ERROR or ER_VECTOR_INVALID_VALUE. */
+  /* Parse element-type name ("FP32"/"FLOAT32", "FP16"/"FLOAT16"/"HALF", "INT8"/"SQ8", "BINARY"/"BQ1"). */
+  bool parse_dense_elem_type (const char *name, size_t len, elem_type &out_etype) noexcept;
+  const char *dense_elem_type_name (elem_type etype) noexcept;
+
+  /* Decode canonical on-disk binary format to header / FP32 values.
+   * decode_fp32() accepts strictly FP32; decode_dense_to_fp32() accepts FP32/FP16/INT8/BQ1. */
   int decode_header (const uint8_t *buf, size_t byte_len, vector_header &out_hdr) noexcept;
   int decode_fp32 (const uint8_t *buf, size_t byte_len, std::vector<float> &out_vals) noexcept;
+  int decode_dense_to_fp32 (const uint8_t *buf, size_t byte_len, std::vector<float> &out_vals,
+			    elem_type *out_etype = nullptr) noexcept;
 
   /* Parse text literal "[f1, f2, ...]" into FP32 values.
    * Rejects empty "[]", NaN, Inf, trailing garbage, or dim > VECTOR_MAX_DIM.

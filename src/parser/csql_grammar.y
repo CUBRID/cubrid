@@ -1124,6 +1124,8 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <c2> class_name_with_server_name
 %type <number> opt_index_with_clause
 %type <number> index_with_item_list
+%type <number> opt_vector_spec
+%type <number> vector_elem_type
 
 /*}}}*/
 
@@ -16907,7 +16909,7 @@ reserved_func
 		}}
         | VEC_FROM_TEXT '(' expression_list ')'
 		{{
-                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_FROM_TEXT, $3, 1, 1);
+                    $$ = parser_make_func_with_arg_count (this_parser, F_VEC_FROM_TEXT, $3, 1, 2);
 		    PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
         | VEC_TO_TEXT '(' expression_list ')'
@@ -19766,34 +19768,19 @@ primitive_type
 
 			$$ = ctn;
 		}}
-	| VECTOR opt_prec_1
+	| VECTOR opt_vector_spec %dprec 2
 		{{
 			container_2 ctn;
-			PT_NODE *len = $2;
 			PT_NODE *dt = parser_new_node (this_parser, PT_DATA_TYPE);
-			int bit_prec = DB_MAX_VARBIT_PRECISION;
-			if (len != NULL)
-			  {
-			    int dim = len->info.value.data_value.i;
-			    if (len->type_enum != PT_TYPE_INTEGER || dim < 1 || dim > 16384)
-			      {
-				PT_ERRORmf (this_parser, len, MSGCAT_SET_PARSER_SYNTAX,
-					    MSGCAT_SYNTAX_MAX_BITLEN, 16384);
-			      }
-			    else
-			      {
-				bit_prec = (4 + dim * 4) * 8;
-			      }
-			  }
 			if (dt != NULL)
 			  {
 			    dt->type_enum = PT_TYPE_VARBIT;
-			    dt->info.data_type.precision = bit_prec;
+			    dt->info.data_type.precision = $2;
 			  }
 			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_VARBIT), dt);
 			$$ = ctn;
 		}}
-	| SPARSEVEC opt_prec_1
+	| SPARSEVEC opt_prec_1 %dprec 2
 		{{
 			container_2 ctn;
 			PT_NODE *len = $2;
@@ -19893,7 +19880,7 @@ primitive_type
 			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CLOB), NULL);
 			$$ = ctn;
 		}}
-	| class_name opt_identity
+	| class_name opt_identity %dprec 1
 		{{
 			container_2 ctn;
 			PT_TYPE_ENUM typ = PT_TYPE_OBJECT;
@@ -20316,6 +20303,119 @@ opt_prec_1
 	| '(' unsigned_integer ')'
 		{{
 			$$ = $2;
+		}}
+	;
+
+vector_elem_type
+	: IdName
+		{{
+			if (strcasecmp ($1, "FP32") == 0 || strcasecmp ($1, "FLOAT32") == 0)
+			  {
+			    $$ = 0; /* FP32 */
+			  }
+			else if (strcasecmp ($1, "FP16") == 0 || strcasecmp ($1, "FLOAT16") == 0 || strcasecmp ($1, "HALF") == 0)
+			  {
+			    $$ = 1; /* FP16 */
+			  }
+			else if (strcasecmp ($1, "INT8") == 0 || strcasecmp ($1, "SQ8") == 0)
+			  {
+			    $$ = 2; /* INT8 */
+			  }
+			else if (strcasecmp ($1, "BQ1") == 0)
+			  {
+			    $$ = 4; /* BINARY / BQ1 */
+			  }
+			else
+			  {
+			    $$ = -1;
+			  }
+		}}
+	| BINARY
+		{{
+			$$ = 4; /* BINARY / BQ1 */
+		}}
+	| FLOAT_
+		{{
+			$$ = 0; /* FP32 */
+		}}
+	;
+
+opt_vector_spec
+	: /* empty */
+		{{
+			/* Flexible dense VECTOR without fixed dimension (VECTOR_FLEX_VARBIT_PRECISION). */
+			$$ = (4 + 16384 * 4 + 1) * 8;
+		}}
+	| '(' '*' ')'
+		{{
+			$$ = (4 + 16384 * 4 + 1) * 8;
+		}}
+	| '(' '*' ',' vector_elem_type ')'
+		{{
+			if ($4 < 0)
+			  {
+			    PT_ERROR (this_parser, NULL,
+				      "Invalid VECTOR element type (expected FP32, FP16, INT8, or BINARY).");
+			  }
+			$$ = (4 + 16384 * 4 + 1) * 8;
+		}}
+	| '(' unsigned_integer ')'
+		{{
+			PT_NODE *len = $2;
+			int bit_prec = (4 + 16384 * 4 + 1) * 8;
+			if (len != NULL)
+			  {
+			    int dim = len->info.value.data_value.i;
+			    if (len->type_enum != PT_TYPE_INTEGER || dim < 1 || dim > 16384)
+			      {
+				PT_ERRORmf (this_parser, len, MSGCAT_SET_PARSER_SYNTAX,
+					    MSGCAT_SYNTAX_MAX_BITLEN, 16384);
+			      }
+			    else
+			      {
+				bit_prec = (4 + dim * 4) * 8;
+			      }
+			  }
+			$$ = bit_prec;
+		}}
+	| '(' unsigned_integer ',' vector_elem_type ')'
+		{{
+			PT_NODE *len = $2;
+			int etype = $4;
+			int bit_prec = (4 + 16384 * 4 + 1) * 8;
+			if (len == NULL || len->type_enum != PT_TYPE_INTEGER
+			    || len->info.value.data_value.i < 1 || len->info.value.data_value.i > 16384)
+			  {
+			    PT_ERRORmf (this_parser, len, MSGCAT_SET_PARSER_SYNTAX,
+					MSGCAT_SYNTAX_MAX_BITLEN, 16384);
+			  }
+			else if (etype < 0)
+			  {
+			    PT_ERROR (this_parser, len,
+				      "Invalid VECTOR element type (expected FP32, FP16, INT8, or BINARY).");
+			  }
+			else
+			  {
+			    int dim = len->info.value.data_value.i;
+			    if (etype == 0)
+			      {
+				bit_prec = (4 + dim * 4) * 8;
+			      }
+			    else if (etype == 1)
+			      {
+				bit_prec = (4 + dim * 2) * 8;
+			      }
+			    else if (etype == 2)
+			      {
+				bit_prec = (4 + 8 + dim) * 8;
+			      }
+			    else /* etype == 4 (BINARY / BQ1) */
+			      {
+				int words = (dim + 63) / 64;
+				bit_prec = (4 + words * 8 + 4) * 8;
+			      }
+			  }
+			$$ = bit_prec;
 		}}
 	;
 

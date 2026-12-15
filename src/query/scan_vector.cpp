@@ -89,8 +89,8 @@ namespace cubvector
 	    {
 	      return ER_VECTOR_INVALID_VALUE;
 	    }
-	  int err = decode_fp32 (reinterpret_cast<const uint8_t *> (ptr),
-				 static_cast<size_t> (bit_len / 8), out_vec);
+	  int err = decode_dense_to_fp32 (reinterpret_cast<const uint8_t *> (ptr),
+					  static_cast<size_t> (bit_len / 8), out_vec);
 	  if (err != NO_ERROR)
 	    {
 	      return err;
@@ -250,7 +250,7 @@ namespace cubvector
       return S_ERROR;
     }
 
-    /* Zero-copy FP32 distance helper for stored VECTOR VARBIT column values. */
+    /* Zero-copy FP32 / FP16 distance helper for stored VECTOR VARBIT column values. */
     bool
     eval_exact_fp32_from_dbval (const DB_VALUE *val, uint16_t expected_dim,
 				cubvector::distance_metric metric, const float *query_fp32,
@@ -265,24 +265,39 @@ namespace cubvector
 	{
 	  int bit_len = 0;
 	  const char *ptr = db_get_bit (val, &bit_len);
-	  const size_t expected_bytes = vector_fp32_byte_size (expected_dim);
-	  if (ptr != nullptr && bit_len == static_cast<int> (expected_bytes * 8u))
+	  if (ptr != nullptr && bit_len >= static_cast<int> (sizeof (vector_header) * 8u) && (bit_len % 8) == 0)
 	    {
+	      const size_t byte_len = static_cast<size_t> (bit_len / 8);
 	      vector_header hdr;
 	      std::memcpy (&hdr, ptr, sizeof (hdr));
-	      if (hdr.etype == static_cast<uint8_t> (elem_type::FP32) && hdr.dim == expected_dim)
+	      if (hdr.dim == expected_dim)
 		{
 		  const char *payload = ptr + sizeof (vector_header);
-		  if ((reinterpret_cast<uintptr_t> (payload) % alignof (float)) == 0)
+		  if (hdr.etype == static_cast<uint8_t> (elem_type::FP32)
+		      && byte_len == vector_fp32_byte_size (expected_dim))
 		    {
-		      out_dist = compute_distance_fp32 (metric, reinterpret_cast<const float *> (payload),
-							query_fp32, expected_dim);
+		      if ((reinterpret_cast<uintptr_t> (payload) % alignof (float)) == 0)
+			{
+			  out_dist = compute_distance_fp32 (metric, reinterpret_cast<const float *> (payload),
+							    query_fp32, expected_dim);
+			  return true;
+			}
+		      scratch_vec.resize (expected_dim);
+		      std::memcpy (scratch_vec.data (), payload, static_cast<size_t> (expected_dim) * sizeof (float));
+		      out_dist = compute_distance_fp32 (metric, scratch_vec.data (), query_fp32, expected_dim);
 		      return true;
 		    }
-		  scratch_vec.resize (expected_dim);
-		  std::memcpy (scratch_vec.data (), payload, static_cast<size_t> (expected_dim) * sizeof (float));
-		  out_dist = compute_distance_fp32 (metric, scratch_vec.data (), query_fp32, expected_dim);
-		  return true;
+		  if (hdr.etype == static_cast<uint8_t> (elem_type::FP16)
+		      && byte_len == vector_fp16_byte_size (expected_dim))
+		    {
+		      if ((reinterpret_cast<uintptr_t> (payload) % alignof (uint16_t)) == 0)
+			{
+			  out_dist = static_cast<double> (
+				       compute_distance_fp16_fp32 (metric, reinterpret_cast<const uint16_t *> (payload),
+								   query_fp32, expected_dim));
+			  return true;
+			}
+		    }
 		}
 	    }
 	}
