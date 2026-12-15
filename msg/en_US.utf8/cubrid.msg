@@ -1577,12 +1577,17 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 1433 Cannot prepare the transaction: %1$d transactions are already prepared and wait for their decision. Raise up max_prepared_transactions parameter.
 1434 The out-of-row value with head OOS OID %1$d|%2$d|%3$d of the change logged at %4$lld|%5$d cannot be read from the log or the OOS file for CDC or flashback.
 1435 Database %1$s was not copied: its stand-alone vacuum stopped before it processed the whole log, and the copy, which starts with a new log, would lose the work left in it. Check the vacuum error in the error log and run copydb again.
-1436 The unload file's LOB charset (%1$s) differs from this database (%2$s); load aborted.
-1437 LOB locator is not authorized for the current user or session.
-1438 The LOB sidecar file is missing, or a reference in the load file is not in it.
-1439 The LOB value this locator refers to no longer exists; fetch the row again.
+1436 Object %1$d|%2$d|%3$d of class %4$s references a broken out-of-row storage (OOS) value: %5$s.
 
-1440 Last Error
+1437 The out-of-row storage (OOS) value chain at head OOS OID %1$d|%2$d|%3$d (value length %4$d) in OOS file %5$d|%6$d of class %7$s is not referenced by any record.
+
+1438 The check for out-of-row storage (OOS) value chains that no record references was skipped: %1$s.
+1439 The unload file's LOB charset (%1$s) differs from this database (%2$s); load aborted.
+1440 LOB locator is not authorized for the current user or session.
+1441 The LOB sidecar file is missing, or a reference in the load file is not in it.
+1442 The LOB value this locator refers to no longer exists; fetch the row again.
+
+1443 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

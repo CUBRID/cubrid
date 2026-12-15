@@ -96,6 +96,10 @@ extern int heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_ch
  * bytes for OOS and CLOB, BITS for BLOB. */
 extern int heap_oos_parse_inline_stub (const RECDES *recdes, int location, int expect_kind, oos_chain_ref *oos_ref,
 				       int *kind, DB_BIGINT *length);
+/* heap_oos_parse_inline_ref without the error: ER_FAILED, no error set, for a caller that reports a corrupted stub
+ * itself (checkdb). */
+extern int heap_oos_decode_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,
+				       DB_BIGINT *oos_len);
 
 /* Prefetch requested OOS-marked attributes of an OOS-bearing record through a single oos_read_many()
  * when grouped Resolve applies. The caller filters non-OOS records before entering this helper.
