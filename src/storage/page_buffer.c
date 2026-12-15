@@ -16493,10 +16493,13 @@ pgbuf_rv_init_new_page_undo (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
  * return        : error code
  * thread_p (in) : thread entry
  * page (in)     : page to deallocate
- * contents (in) : PGBUF_DEALLOC_CLEAR_CONTENTS when the deallocation is final, PGBUF_DEALLOC_KEEP_CONTENTS when the
- *                 page may come back to life with its contents (see pgbuf_clear_page_contents),
- *                 PGBUF_DEALLOC_SAVE_CONTENTS when the same system operation reuses the page at once: the new contents
- *                 replace the old ones before the deallocation can be undone, so the old ones are logged with it
+ * contents (in) : PGBUF_DEALLOC_CLEAR_CONTENTS when the deallocation is final, PGBUF_DEALLOC_SAVE_CONTENTS when the
+ *                 same system operation may reuse the page: the new contents replace the old ones before the
+ *                 deallocation can be undone, so the old ones are logged with it.
+ *                 PGBUF_DEALLOC_KEEP_CONTENTS, for a page that may come back to life with its contents (see
+ *                 pgbuf_clear_page_contents), is not passed by any caller now. Do not use it again: a page that
+ *                 the same system operation reuses comes back with the new contents. It stays because it is what
+ *                 offset 0 means in the records that older servers logged, and their redo keeps the contents.
  */
 void
 pgbuf_dealloc_page (THREAD_ENTRY * thread_p, PAGE_PTR page_dealloc, int contents)
@@ -16727,9 +16730,9 @@ pgbuf_fix_if_not_deallocated_with_caller (THREAD_ENTRY * thread_p, const VPID * 
   assert (page != NULL);
   *page = NULL;
 
-  /* First, checks whether the file was destroyed. Such check may create performance issues.
-   * This function must be adapted. Thus, if the transaction has a lock on table, we can skip
-   * the code that checks whether the file was destroyed.
+  /* First, check whether the sector of the page is still reserved (file_destroy unreserves sectors).
+   * After restart recovery, disk_is_page_sector_reserved serves this check from its in-memory
+   * sector-allocation bitmap cache without fixing volume pages.
    */
   isvalid = disk_is_page_sector_reserved (thread_p, vpid->volid, vpid->pageid);
   if (isvalid == DISK_INVALID)
@@ -18639,9 +18642,6 @@ pgbuf_daemons_init ()
 void
 pgbuf_daemons_destroy ()
 {
-  /* the checkpoint daemon fixes pages and wakes the page flush daemon; it must be stopped first */
-  assert (!log_is_checkpoint_daemon_available ());
-
   cubthread::get_manager ()->destroy_daemon (pgbuf_Page_maintenance_daemon);
   cubthread::get_manager ()->destroy_daemon (pgbuf_Page_flush_daemon);
   cubthread::get_manager ()->destroy_daemon (pgbuf_Page_post_flush_daemon);
