@@ -2710,13 +2710,12 @@ db_string_substring_index (DB_VALUE * src_string, DB_VALUE * delim_string, const
   else
     {
       DB_VALUE offset_val, interm_pos;
-      int offset = 1, initial_count = 0;
+      int offset = 1;
       bool count_from_start;
       const int src_length = db_get_string_length (src_string);
       const int delim_length = db_get_string_length (delim_string);
 
       db_make_null (&interm_pos);
-      initial_count = count_i;
       count_from_start = (count_i > 0) ? true : false;
       count_i = abs (count_i);
 
@@ -6320,6 +6319,7 @@ db_string_fix_string_size (DB_VALUE * src_string)
   /* this is a system generated string; it must have the null terminator */
   string_size = strlen (db_get_string (src_string));
   assert (val_size >= string_size);
+  (void) val_size;
 
   save_need_clear = src_string->need_clear;
   qstr_make_typed_string (src_type, src_string, DB_VALUE_PRECISION (src_string), db_get_string (src_string),
@@ -7100,7 +7100,6 @@ db_string_translate (const DB_VALUE * src_string, const DB_VALUE * from_string, 
   int error_status = NO_ERROR;
   unsigned char *result_ptr = NULL;
   int result_length = 0, result_size = 0;
-  DB_TYPE result_type = DB_TYPE_NULL;
 
   assert (src_string != (DB_VALUE *) NULL);
   assert (transed_string != (DB_VALUE *) NULL);
@@ -7166,7 +7165,7 @@ qstr_translate (const unsigned char *src_ptr, DB_TYPE src_type, int src_size, IN
 {
   int error_status = NO_ERROR;
   int j, offset, offset1, offset2;
-  int from_char_loc, to_char_cnt, to_char_loc;
+  int from_char_loc, to_char_loc;
   const unsigned char *srcp, *fromp;
   unsigned char *target = NULL;
   int matched = 0, phase = 0;
@@ -7184,12 +7183,10 @@ qstr_translate (const unsigned char *src_ptr, DB_TYPE src_type, int src_size, IN
     }
 
   /* check from, to string */
-  to_char_cnt = 0;
   for (j = 0; j < to_str_size;)
     {
       intl_char_size (to_str_ptr + j, 1, codeset, &offset2);
       j += offset2;
-      to_char_cnt++;
     }
 
   /* calculate total length */
@@ -8657,6 +8654,7 @@ qstr_make_typed_string (const DB_TYPE db_type, DB_VALUE * value, const int preci
       break;
     }
   assert (error == NO_ERROR);
+  (void) error;
 }
 
 /*
@@ -9686,20 +9684,11 @@ qstr_bit_concatenate (const unsigned char *s1, int s1_length, int s1_precision, 
 		      const unsigned char *s2, int s2_length, int s2_precision, DB_TYPE s2_type, unsigned char **result,
 		      int *result_length, int *result_size, DB_TYPE * result_type, DB_DATA_STATUS * data_status)
 {
-  int s1_size, s2_size;
   int copy_length, cat_length;
   int s1_logical_length, s2_logical_length;
   int error_status = NO_ERROR;
 
   *data_status = DATA_STATUS_OK;
-
-  /*
-   *  Calculate the byte size of the strings.
-   *  Calculate the bit length and byte size needed to concatenate
-   *  the two strings without truncation.
-   */
-  s1_size = QSTR_NUM_BYTES (s1_length);
-  s2_size = QSTR_NUM_BYTES (s2_length);
 
 
   /*
@@ -10135,7 +10124,7 @@ qstr_bit_coerce (const unsigned char *src, int src_length, int src_precision, DB
    */
   if (src_padded_length > dest_precision)
     {
-      int i, n = 0;
+      int i;
       i = dest_precision / 8;
       if (src[i] & (0x80 >> (dest_precision % 8)) || ((src[i] << (dest_precision % 8)) & 0xff))
 	{
@@ -13443,7 +13432,6 @@ db_to_date (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VALU
   bool do_free_buf_str = false, do_free_buf_format = false;
   DB_VALUE default_format;
   bool has_user_format = false;
-  bool dummy;
 
   assert (src_str != (DB_VALUE *) NULL);
   assert (result_date != (DB_VALUE *) NULL);
@@ -14011,10 +13999,8 @@ db_to_time (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VALU
   bool do_free_buf_str = false, do_free_buf_format = false;
   DB_VALUE default_format;
   bool has_user_format = false;
-  bool dummy;
   int tzh = 0, tzm = 0;
   bool set_tzh = false, set_tzm = false;
-  int start_tzr = -1, start_tzd = -1;
   int len_tzr = -1, len_tzd = -1;
   int zone_id = -1;
   bool is_negative_tzd = false;
@@ -14357,7 +14343,6 @@ db_to_time (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VALU
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
 		goto exit;
 	      }
-	    start_tzr = CAST_BUFLEN (cs - initial_buf_str);
 	    zone_id = tz_get_best_match_zone (cs, &len_tzr);
 	    if (zone_id < 0)
 	      {
@@ -14378,7 +14363,6 @@ db_to_time (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VALU
 		goto exit;
 	      }
 
-	    start_tzd = CAST_BUFLEN (cs - initial_buf_str);
 	    len_tzd = parse_tzd (cs, TZD_MAX_EXPECTED_LEN);
 	    if (len_tzd < 0)
 	      {
@@ -14583,10 +14567,9 @@ db_to_timestamp (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB
   bool do_free_buf_str = false, do_free_buf_format = false;
   DB_VALUE default_format;
   bool has_user_format = false;
-  bool dummy;
   int tzh = 0, tzm = 0;
   bool set_tzh = false, set_tzm = false;
-  int start_tzr = -1, start_tzd = -1;
+  int start_tzd = -1;
   int len_tzr = -1, len_tzd = -1;
   int zone_id = -1;
   bool is_negative_tzd = false;
@@ -15205,7 +15188,6 @@ db_to_timestamp (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
 		goto exit;
 	      }
-	    start_tzr = CAST_BUFLEN (cs - initial_buf_str);
 	    zone_id = tz_get_best_match_zone (cs, &len_tzr);
 	    if (zone_id < 0)
 	      {
@@ -15498,10 +15480,9 @@ db_to_datetime (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_
   bool do_free_buf_str = false, do_free_buf_format = false;
   DB_VALUE default_format;
   bool has_user_format = false;
-  bool dummy;
   int tzh = 0, tzm = 0;
   bool set_tzh = false, set_tzm = false;
-  int start_tzr = -1, start_tzd = -1;
+  int start_tzd = -1;
   int len_tzr = -1, len_tzd = -1;
   int zone_id = -1;
   bool is_negative_tzd = false;
@@ -16168,7 +16149,6 @@ db_to_datetime (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
 		goto exit;
 	      }
-	    start_tzr = CAST_BUFLEN (cs - initial_buf_str);
 	    zone_id = tz_get_best_match_zone (cs, &len_tzr);
 	    if (zone_id < 0)
 	      {
@@ -17047,7 +17027,6 @@ date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_
   const INTL_CODESET codeset = TP_DOMAIN_CODESET (domain);
   const int collation_id = TP_DOMAIN_COLLATION (domain);
   bool has_user_format = false;
-  bool dummy;
 
   assert (src_value != (DB_VALUE *) NULL);
   assert (result_str != (DB_VALUE *) NULL);
@@ -17871,9 +17850,7 @@ number_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const D
   bool do_free_buf_format = false;
   INTL_LANG number_lang_id;
   char fraction_symbol;
-  char digit_grouping_symbol;
   bool has_user_format = false;
-  bool dummy;
   const INTL_CODESET codeset = TP_DOMAIN_CODESET (domain);
   const int collation_id = TP_DOMAIN_COLLATION (domain);
   DB_CURRENCY currency = DB_CURRENCY_NULL;
@@ -17903,7 +17880,6 @@ number_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const D
     }
 
   fraction_symbol = lang_digit_fractional_symbol (number_lang_id);
-  digit_grouping_symbol = lang_digit_grouping_symbol (number_lang_id);
   currency = lang_locale_currency (lang_get_lang_name_from_id (number_lang_id));
 
   switch (DB_VALUE_TYPE (src_value))
@@ -20455,7 +20431,6 @@ db_format (const DB_VALUE * value, const DB_VALUE * decimals, const DB_VALUE * n
   DB_VALUE format_val, formatted_val, numeric_val, trimmed_val;
   const DB_VALUE *num_dbval_p = NULL;
   char fraction_symbol;
-  char digit_grouping_symbol;
   bool dummy;
   INTL_LANG number_lang_id;
 
@@ -20475,7 +20450,6 @@ db_format (const DB_VALUE * value, const DB_VALUE * decimals, const DB_VALUE * n
   assert (DB_VALUE_TYPE (number_lang) == DB_TYPE_INTEGER);
   number_lang_id = lang_get_lang_id_from_flag (db_get_int (number_lang), &dummy, &dummy);
   fraction_symbol = lang_digit_fractional_symbol (number_lang_id);
-  digit_grouping_symbol = lang_digit_grouping_symbol (number_lang_id);
 
   db_make_null (&formatted_val);
   db_make_null (&trimmed_val);
@@ -23317,7 +23291,7 @@ db_str_to_date (const DB_VALUE * str, const DB_VALUE * format, const DB_VALUE * 
   bool dummy;
   int tzm = 0, tzh = 0;
   bool set_tzh = false, set_tzm = false;
-  int start_tzr = -1, len_tzr = -1, start_tzd = -1, len_tzd = -1;
+  int len_tzr = -1, start_tzd = -1, len_tzd = -1;
   int zone_id = -1;
   bool is_negative_tzd = false;
 
@@ -23838,7 +23812,6 @@ db_str_to_date (const DB_VALUE * str, const DB_VALUE * format, const DB_VALUE * 
 			{
 			case 'R':
 			  {
-			    start_tzr = i;
 			    zone_id = tz_get_best_match_zone (sstr + i, &len_tzr);
 			    if (zone_id < 0)
 			      {

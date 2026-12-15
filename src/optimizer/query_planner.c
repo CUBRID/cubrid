@@ -16175,17 +16175,11 @@ qo_node_using_index_forced (QO_NODE * nodep)
 static void
 qo_generate_seq_scan (QO_INFO * infop, QO_NODE * nodep)
 {
-  int n;
   QO_PLAN *planp;
-  bool plan_created = false;
 
   planp = qo_seq_scan_new (infop, nodep);
 
-  n = qo_check_plan_on_info (infop, planp);
-  if (n)
-    {
-      plan_created = true;
-    }
+  (void) qo_check_plan_on_info (infop, planp);
 }
 
 /*
@@ -18617,7 +18611,7 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 static double
 qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 {
-  PT_NODE *lhs, *rhs, *multi_attr;
+  PT_NODE *lhs, *rhs;
   PRED_CLASS pc_lhs, pc_rhs;
   DB_VALUE *rhs_db_value;
   DB_VALUE *lhs_db_value;
@@ -19827,7 +19821,6 @@ qo_validate_index_term_notnull (QO_ENV * env, QO_INDEX_ENTRY * index_entryp, int
   bool term_notnull = false;	/* init */
   PT_NODE *node;
   const char *node_name;
-  QO_CLASS_INFO_ENTRY *index_class;
   int t;
   QO_TERM *termp;
   int iseg;
@@ -19836,8 +19829,6 @@ qo_validate_index_term_notnull (QO_ENV * env, QO_INDEX_ENTRY * index_entryp, int
   assert (env != NULL);
   assert (index_entryp != NULL);
   assert (index_entryp->class_ != NULL);
-
-  index_class = index_entryp->class_;
 
   /* do a check on the given key segment - it should be present in the where clause check if exists a simple
    * expression with PT_IS_NOT_NULL on that key this should not contain OR operator and the PT_IS_NOT_NULL should
@@ -20595,7 +20586,6 @@ static QO_PLAN_COMPARE_RESULT
 qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b)
 {
   QO_NODE_INDEX_ENTRY *a_ni, *b_ni;
-  QO_INDEX_ENTRY *a_ent, *b_ent;
   QO_ATTR_CUM_STATS *a_cum, *b_cum;
   int a_range, b_range;		/* num iscan range terms */
   int a_filter, b_filter;	/* num iscan filter terms */
@@ -20615,7 +20605,6 @@ qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b)
 
   /* index entry of spec 'a' */
   a_ni = a->plan_un.scan.index;
-  a_ent = (a_ni)->head;
   a_cum = &(a_ni)->cum_stats;
   assert (a_cum != NULL);
 
@@ -20631,7 +20620,6 @@ qo_plan_iscan_terms_cmp (QO_PLAN * a, QO_PLAN * b)
 
   /* index entry of spec 'b' */
   b_ni = b->plan_un.scan.index;
-  b_ent = (b_ni)->head;
   b_cum = &(b_ni)->cum_stats;
   assert (b_cum != NULL);
 

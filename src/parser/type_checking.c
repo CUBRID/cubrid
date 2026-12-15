@@ -5948,9 +5948,7 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 				EXPRESSION_SIGNATURE sig)
 {
   PT_TYPE_ENUM arg1_type = PT_TYPE_NONE, arg2_type = PT_TYPE_NONE;
-  PT_TYPE_ENUM arg3_type = PT_TYPE_NONE;
   PT_TYPE_ENUM arg1_eq_type = PT_TYPE_NONE, arg2_eq_type = PT_TYPE_NONE;
-  PT_TYPE_ENUM arg3_eq_type = PT_TYPE_NONE;
   PT_TYPE_ENUM common_type = PT_TYPE_NONE;
   PT_OP_TYPE op;
   int error = NO_ERROR;
@@ -5969,15 +5967,8 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
       arg2_type = arg2->type_enum;
     }
 
-  arg3 = expr->info.expr.arg3;
-  if (arg3)
-    {
-      arg3_type = arg3->type_enum;
-    }
-
   arg1_eq_type = pt_get_equivalent_type (sig.arg1_type, arg1_type);
   arg2_eq_type = pt_get_equivalent_type (sig.arg2_type, arg2_type);
-  arg3_eq_type = pt_get_equivalent_type (sig.arg3_type, arg3_type);
 
   /* for range expressions the second argument may be a collection or a query. */
   if (PT_IS_QUERY_NODE_TYPE (arg2->node_type))
@@ -13250,7 +13241,6 @@ pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_
   int arg1_dec_prec = 0;
   int arg1_units = 0;
   int arg2_prec = 0;
-  int arg2_dec_prec = 0;
   int arg2_units = 0;
   PT_NODE *dt = NULL;
   bool do_detect_collation = true;
@@ -13327,7 +13317,6 @@ pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_
   if (arg2 && arg2->data_type)
     {
       arg2_prec = arg2->data_type->info.data_type.precision;
-      arg2_dec_prec = arg2->data_type->info.data_type.dec_precision;
       arg2_units = arg2->data_type->info.data_type.units;
       if (PT_HAS_COLLATION (arg2->type_enum) && arg2->data_type->info.data_type.collation_flag != TP_DOMAIN_COLL_LEAVE)
 	{
@@ -13337,37 +13326,31 @@ pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_
   else if (arg2 && arg2->type_enum == PT_TYPE_INTEGER)
     {
       arg2_prec = TP_INTEGER_PRECISION;
-      arg2_dec_prec = 0;
       arg2_units = 0;
     }
   else if (arg2 && arg2->type_enum == PT_TYPE_BIGINT)
     {
       arg2_prec = TP_BIGINT_PRECISION;
-      arg2_dec_prec = 0;
       arg2_units = 0;
     }
   else if (arg2 && arg2->type_enum == PT_TYPE_SMALLINT)
     {
       arg2_prec = TP_SMALLINT_PRECISION;
-      arg2_dec_prec = 0;
       arg2_units = 0;
     }
   else if (arg2 && arg2->type_enum == PT_TYPE_NUMERIC)
     {
       arg2_prec = DB_DEFAULT_NUMERIC_PRECISION;
-      arg2_dec_prec = DB_DEFAULT_NUMERIC_SCALE;
       arg2_units = 0;
     }
   else if (arg2 && arg2->type_enum == PT_TYPE_MAYBE)
     {
       arg2_prec = TP_FLOATING_PRECISION_VALUE;
-      arg2_dec_prec = 0;
       arg2_units = 0;
     }
   else
     {
       arg2_prec = 0;
-      arg2_dec_prec = 0;
       arg2_units = 0;
     }
 
@@ -16337,7 +16320,6 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	    case DB_TYPE_TIMESTAMPLTZ:
 	      {
 		DB_UTIME *utime, result_utime;
-		DB_BIGINT utime_sum;
 		DB_VALUE *other;
 		DB_BIGINT bi;
 
@@ -21954,10 +21936,8 @@ pt_evaluate_function (PARSER_CONTEXT * parser, PT_NODE * func, DB_VALUE * dbval_
 
   if (all_args_const && i == num_args)
     {
-      TP_DOMAIN *domain;
-
       /* use the caching variant of this function ! */
-      domain = pt_xasl_node_to_domain (parser, func);
+      (void) pt_xasl_node_to_domain (parser, func);
 
       /* check if we received an error getting the domain */
       if (pt_has_error (parser))
@@ -23833,6 +23813,7 @@ pt_get_collation_info (const PT_NODE * node, PT_COLL_INFER * coll_infer)
 	{
 	  assert (TP_DOMAIN_CODESET (node->expected_domain) == lc->codeset);
 	}
+      (void) lc;
 
       coll_infer->coerc_level = PT_COLLATION_NOT_COERC;
       coll_infer->can_force_cs = false;
@@ -24094,6 +24075,7 @@ pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NOD
       coll_infer->coll_id = PT_GET_COLLATION_MODIFIER (node);
 
       assert (coll_infer->codeset == lc->codeset);
+      (void) lc;
 
       coll_infer->coerc_level = PT_COLLATION_NOT_COERC;
       return HAS_COLLATION;
@@ -26603,6 +26585,7 @@ pt_wrap_type_for_collation (const PT_NODE * arg1, const PT_NODE * arg2, const PT
     {
       const PT_NODE *arg_collection = NULL;
       assert (!PT_IS_COLLECTION_TYPE (arg3_type));
+      (void) arg3_type;
 
       if (PT_IS_COLLECTION_TYPE (arg1_type))
 	{

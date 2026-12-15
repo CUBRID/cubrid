@@ -1220,7 +1220,6 @@ qo_rewrite_subqueries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
   int *idx = (int *) arg;
   bool do_rewrite;
   PT_NODE *save_next, *arg1_next, *new_attr_next, *tmp, *arg2_next;
-  PT_OP_TYPE saved_op_type;
 
   if (node->node_type != PT_SELECT)
     {
@@ -1361,7 +1360,6 @@ qo_rewrite_subqueries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 	      cnf_node->info.expr.arg1->next = NULL;
 
 	      cnf_node->info.expr.arg2 = new_attr;
-	      saved_op_type = cnf_node->info.expr.op;
 	      cnf_node->info.expr.op = PT_EQ;
 
 	      if (new_attr != NULL)

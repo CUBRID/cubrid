@@ -2205,7 +2205,6 @@ float_numeric_compare (uint8_t * arg1, uint8_t * arg2, int prec1, int scale1, in
   int common_prec, common_scale;
   int scale_adjust1, scale_adjust2;
   int needed_bytes, calc_words, calc_nbytes;
-  int pad;
   int cmp_rez = 0;
 
   /* this comparison function requires that arg1 and arg2 always have the same sign. */
@@ -3908,7 +3907,6 @@ numeric_coerce_int_to_num (int arg, DB_C_NUMERIC answer, bool * is_value_negativ
 void
 numeric_coerce_bigint_to_num (DB_BIGINT arg, DB_C_NUMERIC answer, bool * is_value_negative)
 {
-  uint64_t *digit;
   UINT64 tmp_arg;
 
   tmp_arg = (arg < 0) ? -(UINT64) arg : (UINT64) arg;

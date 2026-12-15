@@ -1253,7 +1253,7 @@ build_query_graph_function_index (PARSER_CONTEXT * parser, PT_NODE * tree, void 
 {
   PT_NODE *entity = NULL;
   UINTPTR spec_id = 0;
-  int i, k;
+  int i;
   MOP cls;
   SM_CLASS_CONSTRAINT *constraints;
   QO_SEGMENT *seg;
@@ -1283,7 +1283,6 @@ build_query_graph_function_index (PARSER_CONTEXT * parser, PT_NODE * tree, void 
 	      && ((cls = sm_find_class (entity->info.spec.entity_name->info.name.original)) != NULL))
 	    {
 	      constraints = sm_class_constraints (cls);
-	      k = 0;
 	      while (constraints != NULL)
 		{
 		  if (constraints->func_index_info)
@@ -1328,7 +1327,6 @@ build_query_graph_function_index (PARSER_CONTEXT * parser, PT_NODE * tree, void 
 			}
 		    }
 		  constraints = constraints->next;
-		  k++;
 		}
 	    }
 	}
@@ -5554,7 +5552,6 @@ add_hint (QO_ENV * env, PT_NODE * tree)
   int i, j, k;
   QO_NODE *node, *p_node;
   PT_NODE *arg, *p_arg, *spec, *p_spec;
-  int last_ordered_idx = 0;
 
   hint = tree->info.query.q.select.hint;
 
@@ -8120,7 +8117,6 @@ qo_find_index_seg_terms (QO_ENV * env, QO_INDEX_ENTRY * index_entry, int idx, BI
 {
   int t;
   QO_TERM *qo_termp;
-  BITSET_ITERATOR iter;
 
   /* traverse all terms */
   for (t = 0; t < env->nterms; t++)
@@ -9491,7 +9487,7 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
   QO_NODE_INDEX_ENTRY *ni_entryp;
   SM_CLASS_CONSTRAINT *constraints, *consp;
   int *seg_idx, seg_idx_arr[NELEMENTS], nseg_idx;
-  bool found, is_hint_use, is_hint_ignore, is_hint_force, is_hint_all_except;
+  bool found, is_hint_use, is_hint_ignore, is_hint_force;
   BITSET index_segs, index_terms;
   bool special_index_scan = false;
 
@@ -9577,7 +9573,6 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
 	      /* search USING INDEX list */
 	      found = false;
 	      is_hint_use = is_hint_force = is_hint_ignore = false;
-	      is_hint_all_except = false;
 
 	      /* gather information */
 	      for (j = 0; j < QO_UI_N (uip); j++)
@@ -9594,7 +9589,6 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
 		      is_hint_ignore = true;
 		      break;
 		    case PT_IDX_HINT_ALL_EXCEPT:
-		      is_hint_all_except = true;
 		      break;
 		    }
 		}

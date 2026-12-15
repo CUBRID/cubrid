@@ -1043,8 +1043,6 @@ static PT_NODE *
 qo_construct_new_set (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   PT_NODE *arg = NULL, *set = NULL;
-  /* jabaek: modify SQLM */
-  PT_NODE *targ = NULL;
 
   /* make sure we have reasonable arguments */
   if (!node || node->node_type != PT_EXPR)
@@ -1061,13 +1059,11 @@ qo_construct_new_set (PARSER_CONTEXT * parser, PT_NODE * node)
 	  && node->info.expr.arg1->info.name.meta_class == PT_OID_ATTR && qo_is_oid_const (node->info.expr.arg2))
 	{
 	  arg = parser_copy_tree (parser, node->info.expr.arg2);
-	  targ = node->info.expr.arg1;
 	}
       else if (node->info.expr.arg2 && node->info.expr.arg2->node_type == PT_NAME
 	       && node->info.expr.arg2->info.name.meta_class == PT_OID_ATTR && qo_is_oid_const (node->info.expr.arg1))
 	{
 	  arg = parser_copy_tree (parser, node->info.expr.arg1);
-	  targ = node->info.expr.arg2;
 	}
       break;
     case PT_IS_IN:
@@ -1075,13 +1071,11 @@ qo_construct_new_set (PARSER_CONTEXT * parser, PT_NODE * node)
 	  && PT_IS_CONST_INPUT_HOSTVAR (node->info.expr.arg2->info.function.arg_list))
 	{
 	  arg = parser_copy_tree (parser, node->info.expr.arg2->info.function.arg_list);
-	  targ = node->info.expr.arg1;
 	}
       else if (PT_IS_OID_NAME (node->info.expr.arg2) && PT_IS_FUNCTION (node->info.expr.arg1)
 	       && PT_IS_CONST_INPUT_HOSTVAR (node->info.expr.arg1->info.function.arg_list))
 	{
 	  arg = parser_copy_tree (parser, node->info.expr.arg1->info.function.arg_list);
-	  targ = node->info.expr.arg2;
 	}
       break;
     default:
@@ -2506,7 +2500,7 @@ static PT_NODE *
 qo_collect_name_with_eq_const (PARSER_CONTEXT * parser, PT_NODE * on_cond, PT_NODE * spec)
 {
   PT_NODE *pred, *arg1, *arg2;
-  PT_NODE *point, *s_name, *point_list = NULL;
+  PT_NODE *point_list = NULL;
   SPEC_CNT_INFO info1, info2;
 
   info1.spec = spec;
@@ -3159,7 +3153,6 @@ qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
   PT_NODE *parent_pred_point_list = NULL;
   PT_NODE *curr_pred_point = NULL;
   PT_NODE *curr_pred = NULL, *next_pred = NULL;
-  int cons_attr_cnt;
   unsigned int cons_attr_flag;
   int i;
 
@@ -3315,7 +3308,6 @@ qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
    * And if an attribute of the constraint is used in a predicate, it sets the bit of that index to 0.
    * After checking the predicates, if cons_attr_flag is 0, we know that all the attributes of the constraint
    * are used in the predicate. */
-  cons_attr_cnt = i;
   cons_attr_flag = (1 << i) - 1;
 
   /* The columns of join predicates must be in the primary key. */
@@ -3614,7 +3606,6 @@ qo_check_fk_ref_pk_in_child_spec (PARSER_CONTEXT * parser, PT_NODE * query,
   PT_NODE *curr_pred = NULL;
   PT_NODE *pk_pred_attr, *fk_pred_attr;
   PT_NODE *copy_fk_pred_attr, *fk_not_null_pred;
-  int cons_attr_cnt;
   unsigned int cons_attr_flag;
   PT_NODE *arg1, *arg2;
   int i = 0;
@@ -3686,7 +3677,6 @@ qo_check_fk_ref_pk_in_child_spec (PARSER_CONTEXT * parser, PT_NODE * query,
    * And if an attribute of the constraint is used in a predicate, it sets the bit of that index to 0.
    * After checking the predicates, if cons_attr_flag is 0, we know that all the attributes of the constraint
    * are used in the predicate. */
-  cons_attr_cnt = i;
   cons_attr_flag = (1 << i) - 1;
 
   for (curr_pred_point = join_pred_point_list; curr_pred_point != NULL; curr_pred_point = curr_pred_point->next)
@@ -3816,7 +3806,6 @@ qo_check_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * qu
   PT_NODE *fk_spec;
   SM_CLASS_CONSTRAINT *pk_cons, *fk_cons;
   SM_ATTRIBUTE *pk_cons_attr, *fk_cons_attr;
-  PT_NODE *join_pred_point_list;
   PT_NODE *parent_pred_point_list;
   PT_NODE *child_pred_point_list;
   PT_NODE *curr_pred, *next_pred;
@@ -3840,7 +3829,6 @@ qo_check_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * qu
   pk_cons = reduce_reference_info->pk_cons;
   fk_spec = reduce_reference_info->fk_spec;
   fk_cons = reduce_reference_info->fk_cons;
-  join_pred_point_list = reduce_reference_info->join_pred_point_list;
   parent_pred_point_list = reduce_reference_info->parent_pred_point_list;
   child_pred_point_list = NULL;
 
@@ -5541,13 +5529,9 @@ qo_rewrite_nonnull_count (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
 void
 qo_rewrite_nonnull_count_select_list (PARSER_CONTEXT * parser, PT_NODE * select)
 {
-  bool is_rewrite_to_count_star_available = false;
   PT_NODE *select_list = select->info.query.q.select.list;
   PT_NODE *from = select->info.query.q.select.from;
   PT_NODE *spec;
-  SM_ATTRIBUTE *attrp;
-  int i;
-  int continue_walk = PT_LEAF_WALK;
   for (spec = from; spec; spec = spec->next)
     {
       if (spec->info.spec.join_type == PT_JOIN_RIGHT_OUTER || spec->info.spec.join_type == PT_JOIN_FULL_OUTER

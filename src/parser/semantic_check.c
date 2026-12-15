@@ -2730,11 +2730,7 @@ pt_is_compatible_without_cast (PARSER_CONTEXT * parser, SEMAN_COMPATIBLE_INFO * 
     {
       if (src->data_type != NULL && src->data_type->info.data_type.collation_id != dest_sci->coll_infer.coll_id)
 	{
-	  INTL_CODESET att_cs;
-
-	  att_cs = (INTL_CODESET) src->data_type->info.data_type.units;
-
-	  if (!INTL_CAN_COERCE_CS (att_cs, dest_sci->coll_infer.codeset))
+	  if (!INTL_CAN_COERCE_CS ((INTL_CODESET) src->data_type->info.data_type.units, dest_sci->coll_infer.codeset))
 	    {
 	      *is_cast_allowed = false;
 	    }
@@ -3000,12 +2996,8 @@ static PT_NODE *
 pt_get_common_type_for_union (PARSER_CONTEXT * parser, PT_NODE * att1, PT_NODE * att2, SEMAN_COMPATIBLE_INFO * cinfo,
 			      int idx, bool * need_cast)
 {
-  PT_NODE *dt1, *dt2;
   PT_TYPE_ENUM common_type;
   bool is_compatible = false;
-
-  dt1 = att1->data_type;
-  dt2 = att2->data_type;
 
   if ((att1->type_enum == PT_TYPE_NULL) != (att2->type_enum == PT_TYPE_NULL))
     {
@@ -4377,7 +4369,9 @@ pt_resolve_default_external (PARSER_CONTEXT * parser, PT_NODE * alter)
   PT_NODE *a, *v;
   PT_NODE *entity_name;
   DB_OBJECT *class_;
+#if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
   DB_ATTRIBUTE *attr;
+#endif /* ENABLE_UNUSED_FUNCTION */
   const char *class_name;
 
   attr_name_list = alter->info.alter.alter_clause.ch_attr_def.attr_name_list;
@@ -4390,8 +4384,8 @@ pt_resolve_default_external (PARSER_CONTEXT * parser, PT_NODE * alter)
       stmt_list = alter->info.alter.internal_stmts;
       for (a = attr_name_list, v = data_default_list; a != NULL && v != NULL; a = a->next, v = v->next)
 	{
-	  attr = db_get_attribute (class_, a->info.name.original);
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
+	  attr = db_get_attribute (class_, a->info.name.original);
 	  if (attr && sm_has_text_domain (attr, 0))
 	    {
 	      stmt_list =
@@ -10722,10 +10716,6 @@ pt_check_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   int error = NO_ERROR;
   PT_NODE *param = NULL;
-  PT_NODE *default_value_node = NULL;
-  PT_NODE *default_value = NULL;
-  PT_NODE *initial_def_val = NULL;
-  int param_count = 0;
   bool has_default_value = false;
   bool is_plcsql = (node->info.sp.body->info.sp_body.lang == SP_LANG_PLCSQL);
 
@@ -17453,6 +17443,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 
 		  /* sorting node should be either an existing select node or an hidden column added by system */
 		  assert (n <= select_list_len || col->flag.is_hidden_column);
+		  (void) select_list_len;
 
 		  if (col->node_type == PT_EXPR && col->info.expr.op == PT_ORDERBY_NUM)
 		    {

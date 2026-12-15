@@ -4574,6 +4574,7 @@ qdata_group_concat_value (THREAD_ENTRY *thread_p, const VAL_DESCR *vd, AGGREGATE
        * heap 0 and the coordinator would free it on its own heap. */
       assert (agg_type == DB_TYPE_VARBIT || agg_type == DB_TYPE_BIT
 	      || prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING));
+      (void) agg_type;
     }
 
   error_code = qdata_concatenate_dbval (thread_p, agg_p->accumulator.value, dbvalue,

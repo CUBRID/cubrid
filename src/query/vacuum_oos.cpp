@@ -84,8 +84,10 @@ vacuum_oos_find_vfid_for_heap_record (THREAD_ENTRY *thread_p, const HFID *hfid, 
       found = heap_oos_find_both_vfids_nowait (thread_p, hfid, oos_vfid, internal_lob_vfid);
       if (!found)
 	{
+#if !defined (NDEBUG)
 	  VPID header_vpid = { hfid->hpgid, hfid->vfid.volid };
 	  (void) FI_TEST_ARG (thread_p, FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT, &header_vpid, 0);
+#endif
 	}
     }
   else

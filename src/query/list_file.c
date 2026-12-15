@@ -80,7 +80,6 @@
 #define pthread_mutex_destroy(a)
 #define pthread_mutex_lock(a)	0
 #define pthread_mutex_unlock(a)
-static int rv;
 
 #define thread_sleep(a)
 #endif /* not SERVER_MODE */
@@ -2952,8 +2951,6 @@ int
 qfile_truncate_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id)
 {
   int error_code = NO_ERROR;
-  int i;
-  PAGE_PTR page_p;
   QMGR_TEMP_FILE *tfile_vfid_p = list_id->tfile_vfid;
   if (list_id->last_pgptr != NULL)
     {
@@ -2970,10 +2967,13 @@ qfile_truncate_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id)
   list_id->tuple_cnt = 0;
   list_id->page_cnt = 0;
 #if !defined(NDEBUG)
-  for (i = 0; i < list_id->type_list.type_cnt; i++)
-    {
-      list_id->type_list.column_layout_array[i].has_bound_value = 0;
-    }
+  {
+    int i;
+    for (i = 0; i < list_id->type_list.type_cnt; i++)
+      {
+	list_id->type_list.column_layout_array[i].has_bound_value = 0;
+      }
+  }
 #endif
   list_id->first_vpid.pageid = NULL_PAGEID;
   list_id->first_vpid.volid = NULL_VOLID;
@@ -7879,7 +7879,6 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
   QFILE_LIST_CACHE_ENTRY *lent = NULL;
 #if defined(SERVER_MODE)
   int tran_index;
-  TRAN_ISOLATION tran_isolation;
   bool new_tran = true;
 #if defined(WINDOWS)
   unsigned int num_elements;

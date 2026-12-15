@@ -3483,8 +3483,8 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 
 	  if ((spec->parts != NULL) && (spec->s_id.scan_stats.agl == NULL))
 	    {
-	      PARTITION_SPEC_TYPE *curr_part = NULL, *prev_part = NULL;
-	      SCAN_STATS *scan_stats, *curr_stats, *prev_stats;
+	      PARTITION_SPEC_TYPE *curr_part = NULL;
+	      SCAN_STATS *scan_stats, *curr_stats;
 	      SCAN_STATS save_stats;
 	      const char *save_why_not = NULL;
 
@@ -3499,7 +3499,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 
 	      part_scan_array = trace_json_array ();
 
-	      for (curr_part = spec->parts; curr_part != NULL; prev_part = curr_part, curr_part = curr_part->next)
+	      for (curr_part = spec->parts; curr_part != NULL; curr_part = curr_part->next)
 		{
 		  curr_stats = &curr_part->scan_stats;
 
@@ -4330,8 +4330,8 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 
 	  if ((spec->parts != NULL) && (spec->s_id.scan_stats.agl == NULL))
 	    {
-	      PARTITION_SPEC_TYPE *curr_part = NULL, *prev_part = NULL;
-	      SCAN_STATS *scan_stats, *curr_stats, *prev_stats;
+	      PARTITION_SPEC_TYPE *curr_part = NULL;
+	      SCAN_STATS *scan_stats, *curr_stats;
 	      SCAN_STATS save_stats;
 	      const char *save_why_not = NULL;
 
@@ -4344,7 +4344,7 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 		  save_why_not = spec->s_id.s.hsid.batch_why_not;
 		}
 
-	      for (curr_part = spec->parts; curr_part != NULL; prev_part = curr_part, curr_part = curr_part->next)
+	      for (curr_part = spec->parts; curr_part != NULL; curr_part = curr_part->next)
 		{
 		  curr_stats = &curr_part->scan_stats;
 

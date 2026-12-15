@@ -1060,10 +1060,8 @@ namespace func_type
     size_t arg_count = static_cast<size_t> (pt_length_of_list (m_node->info.function.arg_list));
     signature_compatibility sgn_compat;
 
-    int sigIndex = 0;
     for (auto &sig: signatures)
       {
-	++sigIndex;
 	parser_node *arg = m_node->info.function.arg_list;
 	size_t arg_idx = 0;
 
@@ -1285,7 +1283,6 @@ namespace func_type
   bool
   Node::apply_signature (const func_signature &signature)
   {
-    FUNC_CODE func_type = m_node->info.function.function_type;
     parser_node *arg = m_node->info.function.arg_list;
     parser_node *prev = NULL;
     size_t arg_pos = 0;
@@ -1293,6 +1290,7 @@ namespace func_type
     // check fixed part of the function signature
     for (auto type: signature.fix)
       {
+	(void) type;
 	if (arg == NULL)
 	  {
 	    assert (false);
@@ -1660,8 +1658,6 @@ pt_eval_function_type_aggregate (PARSER_CONTEXT *parser, PT_NODE *node)
   FUNC_CODE fcode;
   bool check_agg_single_arg = false;
   bool is_agg_function = false;
-  PT_NODE *prev = NULL;
-  PT_NODE *arg = NULL;
 
   is_agg_function = pt_is_aggregate_function (parser, node);
   arg_list = node->info.function.arg_list;

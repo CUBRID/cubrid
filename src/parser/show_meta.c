@@ -886,6 +886,7 @@ pt_check_table_in_show_heap (PARSER_CONTEXT * parser, PT_NODE * node)
   assert (show_type == SHOWSTMT_HEAP_HEADER || show_type == SHOWSTMT_ALL_HEAP_HEADER
 	  || show_type == SHOWSTMT_HEAP_CAPACITY || show_type == SHOWSTMT_ALL_HEAP_CAPACITY
 	  || show_type == SHOWSTMT_HEAP_OOS || show_type == SHOWSTMT_ALL_HEAP_OOS);
+  (void) show_type;
 
   show_args_node = derived_table->info.showstmt.show_args;
   assert (show_args_node != NULL);

@@ -1737,7 +1737,6 @@ do_create_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   int error = NO_ERROR;
   int save;
   bool au_disable_flag = false;
-  size_t name_size;
   const char *comment = NULL;
 
   CHECK_MODIFICATION_ERROR ();
@@ -8490,7 +8489,7 @@ do_alter_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
   TR_TRIGGER *trigger = NULL;
   int count;
   bool has_savepoint = false;
-  MOP trigger_mop = NULL, owner_mop = NULL;
+  MOP owner_mop = NULL;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -12716,7 +12715,9 @@ do_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
   int error = NO_ERROR;
   int result = NO_ERROR;
   int au_save = 0;
+#if defined(ENABLE_UNUSED_FUNCTION)
   PT_NODE *spec;
+#endif /* ENABLE_UNUSED_FUNCTION */
   const char *savepoint_name = NULL;
 
   CHECK_MODIFICATION_ERROR ();
@@ -12753,16 +12754,16 @@ do_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  break;
 	}
 
-      spec = statement->info.delete_.spec;
-
       if (pt_false_where (parser, statement))
 	{
 	  /* nothing to delete, where part is false */
 	}
 #if defined(ENABLE_UNUSED_FUNCTION)
-      else if (!spec)
+      else if (!statement->info.delete_.spec)
 	{
 	  /* this is an delete object if it has no spec */
+	  spec = statement->info.delete_.spec;
+	  (void) spec;
 	  error = delete_object_by_oid (parser, statement);
 	}
 #endif /* ENABLE_UNUSED_FUNCTION */
@@ -13561,9 +13562,6 @@ insert_object_attr (const PARSER_CONTEXT * parser, DB_OTMPL * otemplate, DB_VALU
   else if (!error)
     {
       /* the normal case */
-      SM_ATTRIBUTE *att;
-
-      att = db_get_attribute (otemplate->classobj, name->info.name.original);
       error = dbt_dput_internal (otemplate, attr_desc, value);
     }
 
@@ -14394,7 +14392,6 @@ do_create_midxkey_from_values (const DB_VALUE * values[], int value_count, SM_CL
   DB_MIDXKEY midxkey;
   SM_ATTRIBUTE **attr = NULL;
   int buf_size = 0, i, error = NO_ERROR, attr_count = 0;
-  unsigned char *bits;
   char *nullmap_ptr = NULL;
   OR_BUF buf;
   DB_VALUE *val = NULL;
@@ -16441,9 +16438,8 @@ do_prepare_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
   int error = NO_ERROR;
   PT_NODE *class_;
   PT_NODE *values = NULL;
-  PT_NODE *attr_list, *value_clauses, *query;
+  PT_NODE *value_clauses, *query;
   PT_NODE *update = NULL;
-  PT_NODE *with = NULL;
   int save_au;
 
   if (statement == NULL || statement->node_type != PT_INSERT || statement->info.insert.spec == NULL)
@@ -22013,7 +22009,6 @@ end:
 int
 do_create_synonym (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  DB_OBJECT *synonym_obj = NULL;
   DB_OBJECT *synonym_owner_obj = NULL;
   DB_OBJECT *target_owner_obj = NULL;
   char synonym_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
@@ -22326,7 +22321,6 @@ end:
 int
 do_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  DB_OBJECT *synonym_owner_obj = NULL;
   char synonym_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   int if_exists = FALSE;
   int error = NO_ERROR;
@@ -25225,7 +25219,6 @@ do_alter_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int error = NO_ERROR;
   char *pt;
-  const char *server_name;
   DB_OBJECT *server_object = NULL;
   DB_VALUE value, passwd;
   PT_ALTER_SERVER_INFO *alter;
@@ -25235,7 +25228,6 @@ do_alter_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   db_make_null (&value);
   alter = &(statement->info.alter_server);
-  server_name = alter->server_name->info.name.original;
 
   server_object = server_find (alter->server_name, alter->current_owner_name);
   if (server_object == NULL)

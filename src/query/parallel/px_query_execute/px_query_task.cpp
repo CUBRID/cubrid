@@ -106,7 +106,6 @@ namespace parallel_query_execute
     bool is_on_root_thread = false;
     bool uses_px_stats = false;
     QFILE_LIST_ID list_id;
-    UINT64 old_fetches = 0, old_ioreads = 0, old_fetch_time = 0;
     XASL_STATE *new_xasl_state;
     /* check interrupt */
     if (interrupt_p->get_code() != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)

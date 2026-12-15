@@ -2701,7 +2701,6 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
 {
   PT_NODE *pred, *statement_spec = NULL, *orderby_for, *select_list;
   CHECK_PUSHABLE_INFO cpi;
-  bool is_pushable_query, is_outer_joined;
   bool is_only_spec, is_rownum_only, is_orderby_for;
 
   /* check nulls */
@@ -3089,8 +3088,6 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
 static PUSHABLE_TYPE
 mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery)
 {
-  CHECK_PUSHABLE_INFO cpi;
-
   /* PL/CSQL static SQL: the tree is not executed but printed as the rewritten query, which is compiled again at run
    * time and has its select list removed there. Removing it here only breaks the printed text: an aggregate removed
    * from the select list of an aggregate query without GROUP BY (e.g. "select 1 from t" for "select 1, count(*) from
@@ -3454,7 +3451,7 @@ mq_substitute_inline_view_in_statement (PARSER_CONTEXT * parser, PT_NODE * state
 					PT_NODE * derived_spec, PT_NODE * order_by)
 {
   PT_NODE *tmp_result, *result, *statement_next;
-  PT_NODE *spec, *new_spec = NULL;
+  PT_NODE *new_spec = NULL;
   PUSHABLE_TYPE is_mergeable;
   UINTPTR spec_id;
 
@@ -3702,9 +3699,6 @@ mq_substitute_subquery_in_statement (PARSER_CONTEXT * parser, PT_NODE * statemen
   PT_NODE *tmp_result, *result, *arg1, *arg2, *statement_next;
   PT_NODE *class_spec, *statement_spec = NULL;
   PT_NODE *derived_table, *derived_spec, *derived_class;
-  PT_NODE *attributes;
-  bool is_pushable_query, is_outer_joined;
-  bool is_only_spec;
   PUSHABLE_TYPE is_mergeable;
 
   result = tmp_result = NULL;	/* init */
@@ -5527,7 +5521,7 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
 {
   PT_NODE *push_term_list;
   PARSER_VARCHAR *rewritten = NULL;
-  PARSER_VARCHAR *pushed_pred, *query_str, *col_list;
+  PARSER_VARCHAR *pushed_pred, *query_str;
   unsigned int save_custom;
   int max_pred_order;
 
@@ -5898,8 +5892,8 @@ bool
 mq_is_rownum_only_predicate (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * node, PT_NODE * order_by,
 			     PT_NODE * subquery, PT_NODE * class_)
 {
-  PT_NODE *where, *from, *attributes, *query_spec_columns, *col, *attr, *pred;
-  PT_NODE *arg1, *arg2, *sub_where, *sub_sel_list, *sub_order_by, *save_next;
+  PT_NODE *where, *attributes, *query_spec_columns, *col, *attr, *pred;
+  PT_NODE *arg1, *arg2, *sub_where, *sub_sel_list, *sub_order_by;
   bool result;
 
   if (!pt_is_select (node))
@@ -6056,8 +6050,8 @@ mq_is_rownum_only_predicate (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * 
 bool
 mq_check_keep_join_pred (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * node, PT_NODE * subquery, PT_NODE * class_)
 {
-  PT_NODE *on_cond, *from, *attributes, *query_spec_columns, *col, *attr, *pred, *ori_on_cond, *ori_pred;
-  PT_NODE *arg1, *arg2, *sub_where, *sub_sel_list, *sub_order_by, *save_next, *ori_save_next;
+  PT_NODE *on_cond, *attributes, *query_spec_columns, *col, *attr, *pred, *ori_on_cond, *ori_pred;
+  PT_NODE *save_next, *ori_save_next;
   int num_node, ori_num_node;
   bool result;
 
@@ -7261,9 +7255,7 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 				   FIND_ID_INFO * infop)
 {
   PT_NODE *term, *new_term, *push_term_list;
-  int push_cnt, push_correlated_cnt, copy_cnt;
-  PT_NODE *temp;
-  int nullable_cnt;		/* nullable terms count */
+  int push_cnt, push_correlated_cnt;
   PT_NODE *save_next, *in_spec;
   bool is_outer_joined;
   bool has_analytic;
@@ -7272,8 +7264,6 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
   push_term_list = NULL;
   push_cnt = 0;
   push_correlated_cnt = 0;
-
-  copy_cnt = -1;
 
   /* 1.main query check (statement) */
   /* NO_PUSH_PRED hint check */
@@ -7508,8 +7498,6 @@ mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement,
   PT_NODE *new_query = parser_new_node (parser, PT_SELECT);
   PT_NODE *new_spec, *v_attr_list;
   PT_NODE *v_attr;
-  PT_NODE *from, *entity_name;
-  FIND_ID_INFO info;
   PT_NODE *col;
   bool is_value_query = false;
   PT_NODE *attrs = NULL;
@@ -7700,7 +7688,6 @@ mq_rewrite_dblink_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
   PT_NODE *new_query = NULL, *derived = NULL;
   PT_NODE *range = NULL, *spec = NULL, *temp, *node = NULL, *attr_name;
   PT_NODE **head;
-  int i = 0;
 
   /* set line number to range name */
   range = pt_name (parser, "_dbl");
@@ -8118,7 +8105,7 @@ mq_check_cte_inline_or_materialize (PARSER_CONTEXT * parser, PT_NODE * node)
 static PT_NODE *
 mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_NODE *node_pointer, *cte;
+  PT_NODE *node_pointer;
 
   if (node == NULL)
     {
@@ -8271,7 +8258,7 @@ mq_check_removable_expr_for_cte (PARSER_CONTEXT * parser, PT_NODE * node, void *
 static PT_NODE *
 mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_NODE *derived, *tbl_name, *attributes, *spec, *attr, *cte;
+  PT_NODE *derived, *tbl_name, *attributes, *attr, *cte;
 
   if (node == NULL)
     {
@@ -10192,7 +10179,7 @@ mq_check_using_index (PARSER_CONTEXT * parser, PT_NODE * using_index)
   PT_NODE *index_hint = NULL;
   PT_NODE *node = NULL, *search_node = NULL;
   bool is_hint_class_none = false;
-  bool is_hint_use = false, is_hint_force = false, is_hint_ignore = false;
+  bool is_hint_use = false, is_hint_force = false;
 
   /* check for valid using_index node */
   if (using_index == NULL)
@@ -10242,7 +10229,6 @@ mq_check_using_index (PARSER_CONTEXT * parser, PT_NODE * using_index)
 	{
 	  /* found IGNORE INDEX idx or USING INDEX idx(-) node */
 	  assert (node->info.name.original != NULL && node->info.name.resolved != NULL);
-	  is_hint_ignore = true;
 	  if (hint_ignore == NULL)
 	    {
 	      hint_ignore = node;
@@ -13706,7 +13692,6 @@ mq_translate_paths (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * root
   PT_NODE *references;
   PT_NODE *reference_list;
   PT_NODE *path_spec;
-  PT_NODE *next;
   PT_NODE *flat;
   PT_NODE *join_term;
   PT_NODE **prev_ptr;
@@ -13735,7 +13720,6 @@ mq_translate_paths (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * root
       else if (flat && flat->info.name.meta_class == PT_CLASS	/* NOT PT_META_CLASS */
 	       && (db_is_vclass (flat->info.name.db_object) > 0))
 	{
-	  next = path_spec->next;
 	  references = mq_get_references (parser, statement, path_spec);
 	  reference_list = references;	/* to be freed later */
 	  real_class = join_term->info.expr.arg1->data_type->info.data_type.entity;
@@ -15746,7 +15730,6 @@ mq_push_arg2 (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * dot_arg2)
 {
   PT_NODE *dot;
   PT_NODE *spec = NULL;
-  PT_NODE *new_spec;
   PT_NODE *name;
 
   switch (query->node_type)
@@ -15793,7 +15776,7 @@ mq_push_arg2 (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * dot_arg2)
 
 	  dot->info.dot.arg1 = query->info.query.q.select.list;
 	  query->info.query.q.select.list = dot;
-	  new_spec = pt_insert_entity (parser, dot, spec, NULL);
+	  (void) pt_insert_entity (parser, dot, spec, NULL);
 	  parser_free_tree (parser, query->data_type);
 	  query->type_enum = dot->type_enum;
 	  query->data_type = parser_copy_tree_list (parser, dot->data_type);
@@ -16427,7 +16410,7 @@ static PT_NODE *
 mq_translate_value (PARSER_CONTEXT * parser, PT_NODE * value)
 {
   PT_NODE *data_type, *class_;
-  DB_OBJECT *real_object, *real_class;
+  DB_OBJECT *real_object;
   DB_VALUE *db_value;
 
   if (value->node_type == PT_VALUE && value->type_enum == PT_TYPE_OBJECT && (data_type = value->data_type)
@@ -16438,7 +16421,6 @@ mq_translate_value (PARSER_CONTEXT * parser, PT_NODE * value)
       real_object = db_real_instance (value->info.value.data_value.op);
       if (real_object)
 	{
-	  real_class = db_get_class (real_object);
 	  class_->info.name.db_object = db_get_class (real_object);
 	  class_->info.name.original = db_get_class_name (class_->info.name.db_object);
 	  value->info.value.data_value.op = real_object;
@@ -18839,7 +18821,7 @@ static PT_NODE *
 mq_bump_order_dep_corr_lvl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   PT_NODE **stack = (PT_NODE **) arg;
-  PT_NODE *stack_head = NULL, *stack_end = NULL;
+  PT_NODE *stack_end = NULL;
   PT_NODE *stack_item = NULL, *stack_prev = NULL;
 
   if (node == NULL || parser == NULL || stack == NULL || !PT_IS_SELECT (node))
@@ -18848,7 +18830,7 @@ mq_bump_order_dep_corr_lvl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *a
     }
 
   /* set up stack pointers */
-  stack_head = stack_end = *stack;
+  stack_end = *stack;
   while (stack_end != NULL && stack_end->next != NULL)
     {
       stack_end = stack_end->next;
@@ -18875,7 +18857,7 @@ mq_bump_order_dep_corr_lvl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *a
   else
     {
       /* first item */
-      stack_head = stack_end = stack_item;
+      stack_end = stack_item;
       *stack = stack_item;
     }
 
@@ -19107,7 +19089,7 @@ mq_copy_view_error_msgs (PARSER_CONTEXT * parser, PARSER_CONTEXT * query_cache)
 static void
 mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_NODE * src_query)
 {
-  bool is_index_ss, is_index_ls, is_use_hash, is_no_use_hash;
+  bool is_index_ss, is_index_ls;
   PT_HINT_ENUM src_hint;
 
   if (dest_query->node_type == PT_SELECT)
@@ -19271,7 +19253,6 @@ mq_update_analytic_pos (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * 
 	    {
 	      PT_NODE *old_select_node, *new_select_node, *referenced_node;
 	      int old_index, index;
-	      PT_NODE_TYPE type;
 
 	      if (!PT_IS_VALUE_NODE (order->info.sort_spec.expr))
 		{

@@ -2915,7 +2915,6 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
   int i, num_check, idx;
   PT_NODE *save_where_next;
   bool copy_arg2;
-  PT_NODE *dt1, *dt2;
   bool cut_off;
   PT_NODE *expr_prev = NULL;
   PT_NODE *opd1, *opd2;

@@ -1550,7 +1550,6 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   DB_VALUE *dbvals_p;
 #if defined (SERVER_MODE)
   DB_VALUE *dbval;
-  HL_HEAPID old_pri_heap_id;
   char *data;
   QMGR_OUTER_QUERY_EXEC_INFO outer_info;
 #endif
@@ -1563,7 +1562,6 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   bool cached_result;
   bool saved_is_stats_on;
   bool xasl_trace;
-  bool is_xasl_pinned_reference;
   bool do_not_cache = false;
   bool skip_pre_execution = false;
 
@@ -1579,7 +1577,6 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   dbvals_p = NULL;
 #if defined (SERVER_MODE)
   data = (char *) dbval_p;
-  old_pri_heap_id = 0;
 #endif
 
 #if defined (SERVER_MODE)
@@ -1598,8 +1595,6 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
   xasl_trace = IS_XASL_TRACE_TEXT (*flag_p) || IS_XASL_TRACE_JSON (*flag_p);
   thread_p->trace_plan_detail = IS_XASL_TRACE_PLAN_DETAIL (*flag_p);
-
-  is_xasl_pinned_reference = IS_XASL_CACHE_PINNED_REFERENCE (*flag_p);
 
   if (DO_NOT_COLLECT_EXEC_STATS (*flag_p))
     {
@@ -2145,7 +2140,6 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
 {
 #if defined (SERVER_MODE)
   DB_VALUE *dbval;
-  HL_HEAPID old_pri_heap_id;
   char *data;
   int i;
   QMGR_OUTER_QUERY_EXEC_INFO outer_info;
@@ -2175,7 +2169,6 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
 
 #if defined (SERVER_MODE)
   data = (char *) dbval_p;
-  old_pri_heap_id = 0;
 #endif
 
   saved_is_stats_on = perfmon_server_is_stats_on (thread_p);
@@ -2615,7 +2608,6 @@ qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl
 
   for (oid_block_p = tran_entry_p->modified_classes_p; oid_block_p; oid_block_p = oid_block_p->next)
     {
-      QMGR_QUERY_ENTRY *query_p;
       OID *class_oid_p;
       int oid_idx, i;
 
@@ -2738,7 +2730,7 @@ qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 void
 qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_died, bool is_abort)
 {
-  QMGR_QUERY_ENTRY *query_p, *q;
+  QMGR_QUERY_ENTRY *query_p;
   QMGR_TRAN_ENTRY *tran_entry_p;
 
   /* for bulletproofing check if tran_index is a valid index, note that normally this should never happen... */
@@ -3198,7 +3190,6 @@ PAGE_PTR
 qmgr_get_new_page (THREAD_ENTRY * thread_p, VPID * vpid_p, QMGR_TEMP_FILE * tfile_vfid_p)
 {
   PAGE_PTR page_p;
-  QMGR_QUERY_ENTRY *query_p = NULL;
 
   if (tfile_vfid_p == NULL)
     {
@@ -3664,7 +3655,6 @@ static int
 qmgr_free_query_temp_file (THREAD_ENTRY * thread_p, QMGR_QUERY_ENTRY * query_p, int tran_index)
 {
   int rc;
-  QMGR_TRAN_ENTRY *tran_entry_p;
 
   if (query_p == NULL || qmgr_Query_table.tran_entries_p == NULL)
     {
@@ -3675,8 +3665,6 @@ qmgr_free_query_temp_file (THREAD_ENTRY * thread_p, QMGR_QUERY_ENTRY * query_p, 
     {
       tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
     }
-
-  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
   rc = NO_ERROR;
   if (query_p->temp_vfid != NULL)
@@ -3770,7 +3758,7 @@ qmgr_free_list_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP_
 	  free_and_init (tfile_vfid_p);
 	}
     }
-  return NO_ERROR;
+  return rc;
 }
 
 #if defined (SERVER_MODE)
@@ -3782,8 +3770,6 @@ qmgr_free_list_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP_
 bool
 qmgr_is_query_interrupted (THREAD_ENTRY * thread_p, QUERY_ID query_id)
 {
-  QMGR_QUERY_ENTRY *query_p = NULL;
-  QMGR_TRAN_ENTRY *tran_entry_p;
   int tran_index;
   bool dummy;
 
@@ -3798,7 +3784,6 @@ qmgr_is_query_interrupted (THREAD_ENTRY * thread_p, QUERY_ID query_id)
     }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
   return (logtb_get_check_interrupt (thread_p) && logtb_is_interrupted_tran (thread_p, true, &dummy, tran_index));
 }
@@ -3910,7 +3895,6 @@ qmgr_initialize_temp_file_list (QMGR_TEMP_FILE_LIST * temp_file_list_p, QMGR_TEM
 {
   int i, num_buffer_pages;
   QMGR_TEMP_FILE *temp_file_p;
-  int rv;
 
   assert (temp_file_list_p != NULL && QMGR_IS_VALID_MEMBUF_TYPE (membuf_type));
   if (temp_file_list_p == NULL || !QMGR_IS_VALID_MEMBUF_TYPE (membuf_type))
@@ -3922,7 +3906,7 @@ qmgr_initialize_temp_file_list (QMGR_TEMP_FILE_LIST * temp_file_list_p, QMGR_TEM
 		      : prm_get_integer_value (PRM_ID_INDEX_SCAN_KEY_BUFFER_PAGES));
 
   pthread_mutex_init (&temp_file_list_p->mutex, NULL);
-  rv = pthread_mutex_lock (&temp_file_list_p->mutex);
+  pthread_mutex_lock (&temp_file_list_p->mutex);
   temp_file_list_p->list = NULL;
 
   for (i = 0; i < QMGR_TEMP_FILE_FREE_LIST_SIZE; i++)
@@ -3980,7 +3964,6 @@ QMGR_TEMP_FILE *
 qmgr_get_temp_file_from_list (QMGR_TEMP_FILE_LIST * temp_file_list_p)
 {
   QMGR_TEMP_FILE *temp_file_p = NULL;
-  int rv;
 
   assert (temp_file_list_p != NULL);
   if (temp_file_list_p == NULL)
@@ -3988,7 +3971,7 @@ qmgr_get_temp_file_from_list (QMGR_TEMP_FILE_LIST * temp_file_list_p)
       return NULL;
     }
 
-  rv = pthread_mutex_lock (&temp_file_list_p->mutex);
+  pthread_mutex_lock (&temp_file_list_p->mutex);
 
   /* delete from the free list */
   if (temp_file_list_p->list)
@@ -4013,7 +3996,6 @@ void
 qmgr_put_temp_file_into_list (QMGR_TEMP_FILE * temp_file_p)
 {
   QMGR_TEMP_FILE_LIST *temp_file_list_p;
-  int rv;
 
   assert (temp_file_p != NULL);
   if (temp_file_p == NULL)
@@ -4027,7 +4009,7 @@ qmgr_put_temp_file_into_list (QMGR_TEMP_FILE * temp_file_p)
     {
       temp_file_list_p = &qmgr_Query_table.temp_file_list[temp_file_p->membuf_type];
 
-      rv = pthread_mutex_lock (&temp_file_list_p->mutex);
+      pthread_mutex_lock (&temp_file_list_p->mutex);
 
       /* add to the free list */
       if (temp_file_list_p->count < QMGR_TEMP_FILE_FREE_LIST_SIZE)

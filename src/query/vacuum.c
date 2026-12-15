@@ -1435,15 +1435,10 @@ vacuum_boot (THREAD_ENTRY * thread_p)
   // get thread manager
   cubthread::manager * thread_manager = cubthread::get_manager ();
 
-  // get logging flag for vacuum worker pool
-  /* *INDENT-OFF* */
-  bool log_vacuum_worker_pool =
-    cubthread::is_logging_configured (cubthread::LOG_WORKER_POOL_VACUUM)
-    || flag<int>::is_flag_set (prm_get_integer_value (PRM_ID_ER_LOG_VACUUM), VACUUM_ER_LOG_WORKER);
-
   // create thread pool
-  vacuum_Worker_threads = thread_create_worker_pool<cubthread::stats_t::on> (prm_get_integer_value (PRM_ID_VACUUM_WORKER_COUNT), 1, "vacuum", *vacuum_Worker_entry_manager);
-  // m_log = log_vacuum_worker_pool
+  vacuum_Worker_threads =
+    thread_create_worker_pool < cubthread::stats_t::on > (prm_get_integer_value (PRM_ID_VACUUM_WORKER_COUNT), 1,
+							  "vacuum", *vacuum_Worker_entry_manager);
 
   assert (vacuum_Worker_threads != NULL);
 
@@ -6958,6 +6953,7 @@ vacuum_add_dropped_file (THREAD_ENTRY * thread_p, VFID * vfid, MVCCID mvccid)
   int error_code = NO_ERROR;
 
   assert (tdes != NULL);
+  (void) tdes;
 
   if (!vacuum_Dropped_files_loaded)
     {

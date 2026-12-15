@@ -6410,7 +6410,6 @@ expr_regu_has_side_effect (const REGU_VARIABLE * regu)
 static int
 expr_compile_node_arith (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * compiled_something)
 {
-  const int first_step = bctx->n_steps;
   int cell;
 
   if (regu->value.arithptr->fails != NO_ERROR)
@@ -7743,7 +7742,6 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
 			      int in_roots, bool allow_fallback_roots, bool allow_wired_only, bool only_compute_roots,
 			      int *root_idx_out, const void *share_spec, int force_nest_depth)
 {
-  EXPR_PROG *prog = NULL;
   bool compiled_something = false;
   bool side_effect_covered = false, side_effect_uncovered = false;
   int n_roots = 0, i;
