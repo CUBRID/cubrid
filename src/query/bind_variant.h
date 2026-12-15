@@ -50,10 +50,12 @@
  * again and it goes with ordinary eviction.
  *
  * Everything is dropped with the base entry (DDL, eviction, cache drop, restart), and the next
- * execution starts over. Variant entries carry the base entry's creation time in their key, so
- * a new generation never reuses an old generation's plans. Updating statistics does not start a
- * new generation: a client keeps pricing with the histogram it fetched when it prepared the
- * statement, so for a while clients prepared before and after the update can fingerprint the
+ * execution starts over. A recompiled base entry (the recompile threshold, a replan) is not
+ * dropped: the new entry keeps the old one's creation time and takes the directory over, so the
+ * variant numbers clients hold keep naming the same plans. Variant entries carry the base
+ * entry's creation time in their key, so a new generation never reuses an old generation's
+ * plans. Updating statistics does not start a new generation: a client keeps pricing with the
+ * histogram it fetched when it prepared the statement, so for a while clients prepared before and after the update can fingerprint the
  * same values differently -- the cost is extra compiles while learning (bounded as above) and,
  * once learning is done, possibly another of the query's plans for the same values.
  */

@@ -56,6 +56,7 @@
 #include "connection_defs.h"
 #include "language_support.h"
 #include "log_append.hpp"
+#include "log_commit_batch.hpp"
 #include "log_impl.h"
 #include "log_lsa.hpp"
 #include "log_manager.h"
@@ -393,6 +394,9 @@ static int logpb_get_cdc_arv_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID
 
 static int logpb_flush_all_append_pages (THREAD_ENTRY * thread_p);
 static int logpb_append_next_record (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * ndoe);
+#if defined (SERVER_MODE)
+static LOG_TDES *logpb_note_commit_batch_wait (THREAD_ENTRY * thread_p, const LOG_LSA * flush_lsa);
+#endif /* SERVER_MODE */
 
 static void logpb_start_append (THREAD_ENTRY * thread_p, LOG_RECORD_HEADER * header);
 static void logpb_end_append (THREAD_ENTRY * thread_p, LOG_RECORD_HEADER * header);
@@ -4093,7 +4097,53 @@ logpb_flush_pages_direct (THREAD_ENTRY * thread_p)
 
   (void) logpb_flush_all_append_pages (thread_p);
   log_Stat.direct_flush_count++;
+#if defined (SERVER_MODE)
+  cublog::commit_batch.on_flushed ();
+#endif /* SERVER_MODE */
 }
+
+#if defined (SERVER_MODE)
+/*
+ * logpb_note_commit_batch_wait - count a flush wait in the commit batching window of the log flush daemon
+ *
+ * return: the descriptor that keeps the epoch of the broadcast that ends this wait, or NULL
+ *
+ *   flush_lsa(in): the record the wait is for
+ *
+ * Note: Only a wait whose record is not on disk yet counts. The system tdes is shared by threads: its waits are
+ *       arrivals, never returns, and it keeps no epoch.
+ */
+static LOG_TDES *
+logpb_note_commit_batch_wait (THREAD_ENTRY * thread_p, const LOG_LSA * flush_lsa)
+{
+  LOG_TDES *tdes;
+
+  if (!cublog::commit_batch.enabled () || !logpb_need_wal (flush_lsa))
+    {
+      return NULL;
+    }
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (tdes != NULL && tdes->tran_index == LOG_SYSTEM_TRAN_INDEX)
+    {
+      tdes = NULL;
+    }
+  /* the window's epoch starts at 1: epoch 0 is never a return */
+  cublog::commit_batch.note_arrival (tdes != NULL ? tdes->commit_batch_epoch : 0);
+
+  /* a waiter that holds fixed pages or 2PC locks cannot wait for the window */
+  if (pgbuf_has_perm_pages_fixed (thread_p))
+    {
+      cublog::commit_batch.on_urgent_request (thread_p, *flush_lsa, cublog::commit_batch_urgent_source::PAGES_FIXED);
+    }
+  else if (tdes != NULL && LOG_ISTRAN_2PC (tdes))
+    {
+      cublog::commit_batch.on_urgent_request (thread_p, *flush_lsa, cublog::commit_batch_urgent_source::TWO_PC);
+    }
+
+  return tdes;
+}
+#endif /* SERVER_MODE */
 
 /*
  * logpb_flush_pages - FLUSH LOG APPEND PAGES
@@ -4124,7 +4174,11 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
   int max_wait_time_in_msec = 1000;
   bool need_wakeup_LFT, need_wait;
   bool async_commit, group_commit;
+  bool woken = false;
+  UINT64 epoch = 0;
+  UINT64 slept_epoch;
   LOG_GROUP_COMMIT_INFO *group_commit_info = &log_Gl.group_commit_info;
+  LOG_TDES *tdes = NULL;
 
   assert (flush_lsa != NULL && !LSA_ISNULL (flush_lsa));
 
@@ -4194,6 +4248,8 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	  need_wakeup_LFT = true;
 	}
 
+      tdes = logpb_note_commit_batch_wait (thread_p, flush_lsa);
+
       while (logpb_need_wal (flush_lsa))
 	{
 	  gettimeofday (&start_time, NULL);
@@ -4204,6 +4260,8 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	  if (!logpb_need_wal (flush_lsa))
 	    {
 	      pthread_mutex_unlock (&group_commit_info->gc_mutex);
+	      /* a flush ended the wait before a broadcast did */
+	      woken = false;
 	      break;
 	    }
 
@@ -4211,10 +4269,24 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	    {
 	      log_wakeup_log_flush_daemon ();
 	    }
+	  slept_epoch = cublog::commit_batch.epoch ();
 	  (void) pthread_cond_timedwait (&group_commit_info->gc_cond, &group_commit_info->gc_mutex, &to);
+	  if (tdes != NULL)
+	    {
+	      /* only a broadcast moves the epoch, under gc_mutex: a timeout or a spurious wakeup leaves it as it was */
+	      epoch = cublog::commit_batch.epoch ();
+	      woken = epoch != slept_epoch;
+	    }
 	  pthread_mutex_unlock (&group_commit_info->gc_mutex);
 
 	  need_wakeup_LFT = true;
+	}
+
+      if (tdes != NULL)
+	{
+	  /* only a wait a broadcast ended makes the next one a return, while that epoch is current; a stale epoch would
+	   * count the next wait again in the same cycle */
+	  tdes->commit_batch_epoch = woken ? epoch : 0;
 	}
     }
 #endif /* SERVER_MODE */
@@ -4831,7 +4903,8 @@ logpb_create_volume_info (const char *db_fullname)
   if (volinfo_fp == NULL)
     {
       /* Unable to create the database volume information */
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 2, volinfo_fullname, db_fullname);
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname, db_fullname,
+			   er_get_msglog_filename ());
       return ER_BO_CANNOT_CREATE_VOL;
     }
   /*
@@ -8350,6 +8423,9 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
 
   /* Step 2: prepare: mount the TDE keys file, open the backup session and start the read workers (server only). */
   memset (&session, 0, sizeof (FILEIO_BACKUP_SESSION));
+  /* The error path calls fileio_abort_backup (), which closes bkup.vdes unless it is NULL_VOLDES. If the key file
+   * mount below fails before fileio_initialize_backup () sets it, a zero here would close fd 0. */
+  session.bkup.vdes = NULL_VOLDES;
 
   /*
    * Determine the absolute path that corresponds with the desired location.
@@ -8386,6 +8462,7 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
     {
       assert (false);
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      error_code = ER_GENERIC_ERROR;
       goto error;
     }
 
@@ -8546,16 +8623,16 @@ loop:
 	  error_code = ER_LOG_CREATE_DBBACKUP_DIRINFO;
 	  goto error;
 	}
-      /* check permission */
-      if (access (log_Name_bkupinfo, W_OK) != 0)
+      /* check permission, then open it only if it is writable, so that errno tells which of them failed */
+      if (access (log_Name_bkupinfo, W_OK) == 0)
 	{
-	  error_code = ER_LOG_CANNOT_ACCESS_BACKUP;
+	  backup_volinfo_fp = fopen (log_Name_bkupinfo, "r");
 	}
-      backup_volinfo_fp = fopen (log_Name_bkupinfo, "r");
-      if (error_code != NO_ERROR || backup_volinfo_fp == NULL)
+      if (backup_volinfo_fp == NULL)
 	{
 	  er_set_with_oserror (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_CANNOT_ACCESS_BACKUP, 1,
 			       log_Name_bkupinfo);
+	  error_code = ER_LOG_CANNOT_ACCESS_BACKUP;
 	  goto error;
 	}
       if (fileio_read_backup_info_entries (backup_volinfo_fp, FILEIO_FIRST_BACKUP_VOL_INFO) != NO_ERROR)
@@ -8741,11 +8818,13 @@ loop:
       fileio_make_backup_name (bkpath_without_units, db_nopath_name_p, session.bkup.current_path, backup_level,
 			       FILEIO_NO_BACKUP_UNITS);
       tde_make_keys_file_fullname (separate_mk_path, bkpath_without_units, true);
-      /* Keep mounting mk file to be exclusive with other tools */
-      error_code = tde_copy_keys_file (thread_p, separate_mk_path, mk_path, false, true);
+      /* Keep mounting mk file to be exclusive with other tools. Keep it only when this backup mounted it (keys_vdes):
+       * tde_copy_keys_file () then gets that same descriptor, and this function dismounts it at the end. */
+      error_code = tde_copy_keys_file (thread_p, separate_mk_path, mk_path, false, keys_vdes != NULL_VOLDES);
       if (error_code != NO_ERROR)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TDE_BACKUP_KEYS_FILE_FAIL, 0);
+	  error_code = ER_TDE_BACKUP_KEYS_FILE_FAIL;
 	  goto error;
 	}
     }
