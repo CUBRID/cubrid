@@ -4236,6 +4236,7 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   new_xasl_state->qp_xasl_line = xasl_state_p->qp_xasl_line;
   new_xasl_state->query_id = xasl_state_p->query_id;
   new_xasl_state->xasl = xasl_state_p->xasl;
+  new_xasl_state->sub_cache_holders = xasl_state_p->sub_cache_holders;
   new_xasl_state->vd.xasl_state = new_xasl_state;
   new_xasl_state->vd.dbval_cnt = xasl_state_p->vd.dbval_cnt;
   new_xasl_state->vd.drand = xasl_state_p->vd.drand;
@@ -8888,7 +8889,10 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   /* what the workers left to the sort, after the leader's own (when the order is free) or the collapsed groups */
   for (w = 0; w < n && rc == NO_ERROR && gbstate->state == NO_ERROR; w++)
     {
-      if (px->sort_rows[w] == NULL || px->sort_partials[w] == NULL || px->sort_rows[w]->tuple_cnt == 0)
+      /* skip a worker only when both of its lists are empty, as the serial merge does (qexec_gby_hash_merge ()):
+       * without first tuples a group can be in the partials alone (CBRD-28749) */
+      if (px->sort_rows[w] == NULL || px->sort_partials[w] == NULL
+	  || (px->sort_rows[w]->tuple_cnt == 0 && px->sort_partials[w]->tuple_cnt == 0))
 	{
 	  continue;
 	}
@@ -10093,7 +10097,7 @@ qexec_collection_has_null (DB_VALUE * colval)
       pr_clear_value (&elem);
     }
 
-  return 0;
+  return result;
 }
 
 /*
@@ -13031,8 +13035,8 @@ qexec_next_scan_block_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 		      if (xptr3->curr_spec)
 			{
 			  scan_end_scan (thread_p, &xptr3->curr_spec->s_id);
+			  xptr3->curr_spec->curent = NULL;
 			}
-		      xptr3->curr_spec->curent = NULL;
 		      xptr3->curr_spec = NULL;
 		      xptr3->next_scan_block_on = false;
 		    }
@@ -13094,8 +13098,8 @@ qexec_next_scan_block_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 			      if (xptr3->curr_spec)
 				{
 				  scan_end_scan (thread_p, &xptr3->curr_spec->s_id);
+				  xptr3->curr_spec->curent = NULL;
 				}
-			      xptr3->curr_spec->curent = NULL;
 			      xptr3->curr_spec = NULL;
 			      xptr3->next_scan_block_on = false;
 			    }
@@ -13968,9 +13972,13 @@ qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inne
   if (outer_is_root
       && (outer->if_pred != NULL || outer->after_join_pred != NULL || outer->rtf_list != NULL
 	  || outer->max_iterations != -1 || XASL_IS_FLAGED (outer, XASL_HAS_CONNECT_BY)
-	  || (outer->type != BUILDLIST_PROC && outer->type != BUILDVALUE_PROC)
-	  /* group by skip: the first scan marks the row that starts a key, for the join row that follows it */
-	  || (outer->type == BUILDLIST_PROC && outer->proc.buildlist.gby_skip_state != NULL)))
+	  || (outer->type != BUILDLIST_PROC && outer->type != BUILDVALUE_PROC)))
+    {
+      return;
+    }
+  /* group by skip: the first scan marks the row that starts a key, for the join row that follows it; so does the
+   * first scan of a parallel worker (qexec_gby_skip_worker_row ()), and a batch would hand the mark to another row */
+  if (outer->type == BUILDLIST_PROC && outer->proc.buildlist.gby_skip_state != NULL)
     {
       return;
     }
@@ -14015,7 +14023,8 @@ qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inne
  *   xasl(in): the worker's clone of the block
  *
  * Note: the worker evaluates the first scan's own predicates itself and joins the rows left at its end with
- *	 qexec_nl_batch_flush_worker (), so the conditions on a first scan of qexec_intprt_fnc () do not apply.
+ *	 qexec_nl_batch_flush_worker (), so the conditions on a first scan of qexec_intprt_fnc () do not apply, but
+ *	 for the group by skip (qexec_nl_batch_arm ()).
  */
 void
 qexec_nl_batch_arm_worker (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
@@ -22606,7 +22615,7 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
   int num_attrs = 0, num_set = 0;
   const char *set_text = NULL;
   DBLINK_ODKU_ASSIGNS odku = { NULL, NULL, 0 };
-  DBLINK_DML_STATE dblink_state = { -1, -1, false, false };
+  DBLINK_DML_STATE dblink_state = { -1, -1, false, false, false };
 
   /* only an UPDATE that sends no WHERE has nothing to scan: its statement goes once, with the SET values */
   assert (specp != NULL || kind == DBLINK_DML_UPDATE);
@@ -22755,7 +22764,11 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	}
       xasl->list_id->tuple_cnt += row_affected;
 
-      dblink_dml_stmt_done (thread_p, &dblink_state);
+      if (dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
+	{
+	  qexec_failure_line (__LINE__, xasl_state);
+	  goto exit_on_error;
+	}
       dblink_dml_close (&dblink_state);
       db_private_free_and_init (thread_p, upd_bindv);
 
@@ -22892,8 +22905,13 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
     }
 
   /* The statement succeeded: from here on its rows are the connection's uncommitted work, which a
-   * later statement of this transaction must not discard silently. */
-  dblink_dml_stmt_done (thread_p, &dblink_state);
+   * later statement of this transaction must not discard silently.
+   * With DBLINK_AUTO_COMMIT on, the rows are committed here instead. */
+  if (dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
+    {
+      qexec_failure_line (__LINE__, xasl_state);
+      goto exit_on_error;
+    }
 
   dblink_dml_close (&dblink_state);
   qexec_close_scan (thread_p, specp);
@@ -28266,6 +28284,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   int stat = NO_ERROR;
   QFILE_LIST_ID *list_id = NULL;
   XASL_STATE xasl_state;
+  QFILE_LIST_CACHE_HOLDER *sub_cache_holders = NULL;
   struct tm *c_time_struct, tm_val;
   int tran_index;
 
@@ -28398,6 +28417,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   /* initialize error line */
   xasl_state.qp_xasl_line = 0;
   xasl_state.xasl = xasl;
+  xasl_state.sub_cache_holders = &sub_cache_holders;
 
   time_t sec;
   int millisec;
@@ -28540,6 +28560,9 @@ query_error:
 #endif /* CUBRID_DEBUG */
 
 end:
+  /* the XASL tree is cleared and every thread of this execution has finished reading the cached subquery results */
+  qfile_end_use_of_list_cache_holders (thread_p, &sub_cache_holders);
+
 #if defined (SERVER_MODE)
   if (prm_get_bool_value (PRM_ID_LOG_QUERY_LISTS))
     {
@@ -33412,9 +33435,9 @@ qexec_gby_skip_run_types (THREAD_ENTRY * thread_p, GBY_SKIP_STATE * st, BUILDLIS
 	st->acc_domains[i]->value_dom != NULL ? st->acc_domains[i]->value_dom : &tp_Variable_domain;
       st->run_types.domp[col++] =
 	st->acc_domains[i]->value2_dom != NULL ? st->acc_domains[i]->value2_dom : &tp_Variable_domain;
-      st->run_types.domp[col++] = &tp_Integer_domain;
+      st->run_types.domp[col++] = &tp_Bigint_domain;
     }
-  st->run_types.domp[col++] = &tp_Integer_domain;
+  st->run_types.domp[col++] = &tp_Bigint_domain;
   assert (col == type_cnt);
   return NO_ERROR;
 }
@@ -41673,12 +41696,12 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
       type_list.domp[value_count++] = proc->agg_hash_context->accumulator_domains[i]->value_dom;
       type_list.domp[value_count++] = proc->agg_hash_context->accumulator_domains[i]->value2_dom;
 
-      /* third one is integer counter */
-      type_list.domp[value_count++] = &tp_Integer_domain;
+      /* third one is the counter: a BIGINT, as qdata_save_agg_hentry_to_list () writes it */
+      type_list.domp[value_count++] = &tp_Bigint_domain;
     }
 
   /* register counter domain */
-  type_list.domp[value_count++] = &tp_Integer_domain;
+  type_list.domp[value_count++] = &tp_Bigint_domain;
 
   /* create sort key (the real keys are set by qexec_initialize_groupby_state) */
   qfile_init_empty_sort_key_info (&proc->agg_hash_context->sort_key);
@@ -42088,7 +42111,13 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
       params.size = host_var_count;
       params.vals = dbval_p;
 
-      list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, ent, &params, &cached_result);
+      /* the lookup makes this transaction a user of the entry, which keeps the entry and its list file while the
+       * statement reads them. No query entry records the entry, so neither xqmgr_end_query () nor
+       * qmgr_clear_trans_wakeup () ends that use: the lookup records it in xasl_state, and qexec_execute_query () ends
+       * it when the whole statement has finished (not when this XASL is cleared, which a parallel or cloned part of
+       * the statement may do while another part still reads the same entry). */
+      list_cache_entry_p =
+	qfile_lookup_list_cache_entry (thread_p, ent, &params, &cached_result, xasl_state->sub_cache_holders);
       if (cached_result && list_cache_entry_p)
 	{
 	  list_id = &list_cache_entry_p->list_id;

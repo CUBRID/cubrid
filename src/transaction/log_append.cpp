@@ -802,12 +802,12 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 
 	  if (ulength >= log_Zip_min_size_to_compress && rlength >= log_Zip_min_size_to_compress)
 	    {
-	      (void) log_diff (ulength, undo_data, rlength, redo_data);
+	      const bool is_diffed = log_diff (rcvindex, ulength, undo_data, rlength, redo_data);
 
 	      is_undo_zip = log_zip (zip_undo, ulength, undo_data);
 	      is_redo_zip = log_zip (zip_redo, rlength, redo_data);
 
-	      if (is_redo_zip)
+	      if (is_redo_zip && is_diffed)
 		{
 		  is_diff = true;
 		}
