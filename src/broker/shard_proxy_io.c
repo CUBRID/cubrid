@@ -3800,7 +3800,7 @@ proxy_client_add_waiter_by_shard (T_SHARD_IO * shard_io_p, int ctx_cid, int ctx_
   if (shard_info_p != NULL)
     {
       shard_info_p->waiter_count++;
-      PROXY_DEBUG_LOG ("Add waiter by shard. (waiter_count:%d).", shard_info_p->waiter_count);
+      PROXY_DEBUG_LOG ("Add waiter by shard. (waiter_count:%lld).", (long long) shard_info_p->waiter_count);
     }
 
   EXIT_FUNC ();
@@ -3828,7 +3828,7 @@ proxy_client_check_waiter_and_wakeup (T_SHARD_IO * shard_io_p, T_CAS_IO * cas_io
       if ((shard_info_p != NULL) && (shard_info_p->waiter_count > 0))
 	{
 	  shard_info_p->waiter_count--;
-	  PROXY_DEBUG_LOG ("Wakeup context by shard. (waiter_count:%d).", shard_info_p->waiter_count);
+	  PROXY_DEBUG_LOG ("Wakeup context by shard. (waiter_count:%lld).", (long long) shard_info_p->waiter_count);
 	}
 
       error = proxy_wakeup_context_by_shard (waiter_p, cas_io_p->shard_id, cas_io_p->cas_id);

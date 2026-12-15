@@ -281,16 +281,12 @@ main (int argc, char *argv[])
 }
 
 /* once-per-process initialization for the non-shard CAS (cub_cas).
- * invoked by cas_main_loop() before the request loop. */
+ * invoked by cas_main_loop() before the request loop.  the query replace rule segment is
+ * attached later, in ux_database_connect (), once the first DB connect has loaded the system
+ * parameters, so that its notifications reach the CAS error log. */
 static int
 cas_init_specific (void)
 {
-  /* attach to the query replace rule segment built by the broker.  a shard or CGW broker
-   * never publishes one (broker_shm.c leaves query_replace_shm_key at 0), so this is a
-   * no-op there.  the CAS_FOR_CGW guard is defensive: cas.c is built only into cub_cas. */
-#if !defined(CAS_FOR_CGW)
-  qr_init (shm_appl);
-#endif
   ux_stmt_cache_lend_to_routines ();
   return 0;
 }
@@ -364,7 +360,7 @@ static int
 cas_main (void)
 {
   CAS_MAIN_OPS ops = {
-    .init_specific = cas_init_specific,	/* attach query replace rule segment, lend the statement cache */
+    .init_specific = cas_init_specific,	/* lend the statement cache */
     .pre_db_connect = NULL,	/* No pre-connect processing for cas.c */
     .db_connect = cas_db_connect,
     .post_db_connect = cas_post_db_connect,
@@ -886,7 +882,7 @@ conn_retry:
 #endif /* WINDOWS */
 
 	cas_log_write_and_end (0, true, "disconnect");
-	cas_log_write2 (sql_log2_get_filename ());
+	cas_log_write2 ("%s", sql_log2_get_filename ());
 	cas_log_write_and_end (0, false, "STATE idle");
 	cas_log_close (true);
 	cas_slow_log_close ();
@@ -1091,7 +1087,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	    {
 	      cas_log_msg = "COMMUNICATION ERROR net_read_header()";
 	    }
-	  cas_log_write_and_end (0, true, cas_log_msg);
+	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	  return fn_ret;
 	}
       else
@@ -1151,7 +1147,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	  if (as_info->reset_flag)
 	    {
 	      cas_log_msg = "RESET";
-	      cas_log_write_and_end (0, true, cas_log_msg);
+	      cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	      fn_ret = FN_KEEP_SESS;
 	      db_set_keep_session (true);
 	    }
@@ -1184,7 +1180,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 		  cas_log_msg = "COMMUNICATION ERROR net_read_header()";
 		}
 	    }
-	  cas_log_write_and_end (0, true, cas_log_msg);
+	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	  return fn_ret;
 	}
     }
