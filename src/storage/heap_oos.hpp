@@ -92,6 +92,10 @@ extern int heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_
  * (CBRD-26950). */
 extern int heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,
 				      DB_BIGINT *oos_len);
+/* heap_oos_parse_inline_ref without the error: ER_FAILED, no error set, for a caller that reports a corrupted stub
+ * itself (checkdb). */
+extern int heap_oos_decode_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref,
+				       DB_BIGINT *oos_len);
 
 /* Prefetch requested OOS-marked attributes of an OOS-bearing record through a single oos_read_many()
  * when grouped Resolve applies. The caller filters non-OOS records before entering this helper.

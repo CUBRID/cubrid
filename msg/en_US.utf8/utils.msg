@@ -1236,6 +1236,7 @@ $set 53 MSGCAT_UTIL_SET_RESTORESLAVE
 21 Database restore has been completed. But failed to initialize applyinfo. (db_creation_time='%1$s', pageid=%2$lld, offset=%3$d)\n
 22 The database name or the host name was not configured for HA.\n
 23 Wrong value '%1$s' for state of backup source node.\n
+24 Warning: db_ha_apply_info has no row for the master '%1$s'. applylogdb will start from the end of the copied log, and the changes the master made between the backup and that point will not be applied.\n
 60 \
 restoreslave: Restore a slave database.\n\
 usage: %1$s restoreslave [OPTION] database-name\n\
