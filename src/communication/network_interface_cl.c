@@ -6756,7 +6756,9 @@ btree_add_index (BTID * btid, TP_DOMAIN * key_type, OID * class_oid, int attr_id
 /* Whether the client requests the no-logging (no-redo) index build for subsequent
  * btree_load_index () calls. Set by loaddb when --no-logging-index is given; the request
  * flag is only an intent and the server makes the final decision by client type. */
+#if defined (CS_MODE)
 static bool btree_Load_no_logging_index = false;
+#endif /* CS_MODE */
 
 /*
  * btree_set_no_logging_index -
@@ -6768,7 +6770,11 @@ static bool btree_Load_no_logging_index = false;
 void
 btree_set_no_logging_index (bool no_logging_index)
 {
+#if defined (CS_MODE)
   btree_Load_no_logging_index = no_logging_index;
+#else
+  (void) no_logging_index;
+#endif /* CS_MODE */
 }
 
 /*

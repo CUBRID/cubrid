@@ -44,7 +44,6 @@ namespace cubpl
 
   constexpr int SYSTEM_REVISION = -1;
   constexpr int INITIAL_REVISION = 0;
-  constexpr float INCREMENT_FACTOR = 1.5;
 
   connection_pool::connection_pool (int pool_size)
     : m_pool (pool_size, nullptr)

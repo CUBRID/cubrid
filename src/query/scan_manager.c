@@ -64,11 +64,16 @@
 #include "memory_wrapper.hpp"
 
 #if !defined(SERVER_MODE)
+static inline int
+scan_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	scan_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif
 
 /* this macro is used to make sure that heap file identifier is initialized
@@ -986,9 +991,6 @@ scan_free_oid_list (BTREE_ISCAN_OID_LIST * oid_list_p)
 static int
 scan_alloc_iscan_oid_buf_list (BTREE_ISCAN_OID_LIST ** oid_list)
 {
-#if defined (SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
   int error_code = NO_ERROR;
   int oid_count = ISCAN_OID_BUFFER_COUNT;
   int capacity_needed = MAX (ISCAN_OID_BUFFER_MIN_CAPACITY / OR_OID_SIZE, oid_count);
@@ -1001,7 +1003,7 @@ scan_alloc_iscan_oid_buf_list (BTREE_ISCAN_OID_LIST ** oid_list)
     {
       /* Not empty. */
       /* Protect by mutex and try to get from buffer. */
-      rv = pthread_mutex_lock (&scan_Iscan_oid_buf_list_mutex);
+      pthread_mutex_lock (&scan_Iscan_oid_buf_list_mutex);
       /* Was buffer emptied? */
       if (scan_Iscan_oid_buf_list != NULL)
 	{
@@ -1061,12 +1063,8 @@ set_limit:
 static void
 scan_free_iscan_oid_buf_list (BTREE_ISCAN_OID_LIST * oid_list)
 {
-#if defined (SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
-
   /* Free entry. */
-  rv = pthread_mutex_lock (&scan_Iscan_oid_buf_list_mutex);
+  pthread_mutex_lock (&scan_Iscan_oid_buf_list_mutex);
   /* Is buffer at its full capacity? */
   if (scan_Iscan_oid_buf_list_count < MAX_NTRANS)
     {

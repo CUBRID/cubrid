@@ -115,7 +115,6 @@ static int rv;
 typedef char *caddr_t;
 #endif /* WINDOWS */
 
-static const int CSS_TCP_MIN_NUM_RETRIES = 3;
 #define CSS_TRUNCATE_BUFFER_SIZE    512
 
 #if !defined (SERVER_MODE)
