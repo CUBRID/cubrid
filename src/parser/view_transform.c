@@ -7100,7 +7100,9 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	  && (!has_analytic || mq_is_analytic_partition_key_term (parser, term, spec, subquery))
 	  && (!infop->out.subquery_found
 	      || ((PT_IS_UNION (subquery) || PT_IS_DIFFERENCE (subquery) || PT_IS_INTERSECTION (subquery))
-		  && pt_is_result_reuse_safe (parser, term))))
+		  && pt_is_result_reuse_safe (parser, term)
+		  /* a correlated one only into an uncorrelated set operation, the one the level is set for below */
+		  && (!infop->out.correlated_found || subquery->info.query.correlation_level == 0))))
 	{
 	  /* copy term */
 	  new_term = parser_copy_tree (parser, term);
