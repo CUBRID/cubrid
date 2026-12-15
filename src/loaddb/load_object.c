@@ -486,11 +486,14 @@ put_varinfo (OR_BUF * buf, DESC_OBJ * obj, int offset_size)
 		  len = tp_domain_disk_size (att->domain);
 		}
 	    }
+	  /* the low 2 bits of a VOT offset are flags (OR_VAR_FLAG_MASK): an unaligned offset would be read as one */
+	  assert ((offset & OR_VAR_FLAG_MASK) == 0);
 	  /* The stub is identified by OR_VAR_BIT_OOS on its own offset entry, exactly as the server
 	   * stores it; readers mask the flag off with OR_GET_VAR_OFFSET. */
 	  or_put_offset_internal (buf, is_oos_stub ? OR_SET_VAR_OOS (offset) : offset, offset_size);
 	  offset += len;
 	}
+      assert ((offset & OR_VAR_FLAG_MASK) == 0);
       or_put_offset_internal (buf, OR_SET_VAR_LAST_ELEMENT (offset), offset_size);
       buf->ptr = PTR_ALIGN (buf->ptr, INT_ALIGNMENT);
     }
