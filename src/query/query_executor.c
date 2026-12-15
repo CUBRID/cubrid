@@ -531,7 +531,9 @@ struct upddel_class_info_internal
   int num_lob_attrs;		/* number of lob attributes */
   int *lob_attr_ids;		/* lob attribute ids */
   DEL_LOB_INFO *crt_del_lob_info;	/* DEL_LOB_INFO for current class_oid */
-  bool attr_info_has_lob;	/* attr_info (every attribute of class_oid) holds a BLOB or CLOB attribute */
+  bool attr_info_has_lob;	/* attr_info (every attribute of class_oid) holds a BLOB or CLOB attribute. Only lets a
+				 * row of a class without LOB skip locator_delete_lob_force (), which finds the LOB attributes
+				 * again itself */
   multi_index_unique_stats m_unique_stats;
   HEAP_SCANCACHE m_scancache;
   bool m_inited_scancache;
