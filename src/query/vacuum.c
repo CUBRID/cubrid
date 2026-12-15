@@ -1513,25 +1513,40 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
 
   if (vacuum_Block_data_buffer != NULL)
     {
-      while (!vacuum_Block_data_buffer->is_empty ())
+      while (true)
 	{
-	  // consume log block buffer; we need to do this in a loop because vacuum_consume_buffer_log_blocks adds new
-	  // log entries and may generate new log blocks
+	  while (!vacuum_Block_data_buffer->is_empty ())
+	    {
+	      // consume log block buffer; we need to do this in a loop because vacuum_consume_buffer_log_blocks adds
+	      // new log entries and may generate new log blocks
 
-	  if (!vacuum_Data.is_loaded)
-	    {
-	      // safe-guard check: cannot consume if data is not loaded. should never happen
-	      assert (false);
-	      break;
+	      if (!vacuum_Data.is_loaded)
+		{
+		  // safe-guard check: cannot consume if data is not loaded. should never happen
+		  assert (false);
+		  break;
+		}
+	      if (vacuum_consume_buffer_log_blocks (thread_p) != NO_ERROR)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+		  assert (0);
+		}
 	    }
-	  if (vacuum_consume_buffer_log_blocks (thread_p) != NO_ERROR)
+
+	  // log appends produce blocks into the buffer under prior_lsa_mutex; free it under the same mutex, so a
+	  // late append meets a NULL buffer rather than a deleted one (it still loses its block: an assert in a debug
+	  // build). Check again under the mutex for a block produced since the loop above
+          // *INDENT-OFF*
+          std::unique_lock<std::mutex> ulock { log_Gl.prior_info.prior_lsa_mutex };
+          // *INDENT-ON*
+	  if (!vacuum_Block_data_buffer->is_empty () && vacuum_Data.is_loaded)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	      assert (0);
+	      continue;
 	    }
+	  delete vacuum_Block_data_buffer;
+	  vacuum_Block_data_buffer = NULL;
+	  break;
 	}
-      delete vacuum_Block_data_buffer;
-      vacuum_Block_data_buffer = NULL;
     }
 
 #if !defined(SERVER_MODE)	/* SA_MODE */
