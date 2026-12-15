@@ -166,7 +166,8 @@ namespace
 	  }
 	// a class of the catalog (a lock timeout's message reads its name) whose close count is not the root class's:
 	// the root's intention locks stay out of the model
-	for (const char *name : { "db_serial", "_db_index", "_db_attribute", "_db_domain", "db_user" })
+	static const char *const classes[] = { "db_serial", "_db_index", "_db_attribute", "_db_domain", "db_user" };
+	for (const char *name : classes)
 	  {
 	    OID oid;
 	    if (xlocator_find_class_oid (g_boot_thread, name, &oid, NULL_LOCK) == LC_CLASSNAME_EXIST
@@ -188,7 +189,7 @@ namespace
 	      THREAD_ENTRY *e = claim ();
 	      m_entry[name] = e;
 	      m_tran[name] = logtb_assign_tran_index (e, NULL_TRANID, TRAN_ACTIVE, NULL, &state, TRAN_LOCK_INFINITE_WAIT,
-			     TRAN_READ_COMMITTED);
+						      TRAN_READ_COMMITTED);
 	    });
 	    m_site[name] = model_path::scheduler::IDLE;
 	  }
@@ -307,7 +308,8 @@ namespace
 	for (const std::string &t : m_trans)
 	  {
 	    const code_tran &c = m_code[t];
-	    for (const std::string *m : { &c.shg, &c.shb, &c.wm })
+	    const std::string *const modes[] = { &c.shg, &c.shb, &c.wm };
+	    for (const std::string *m : modes)
 	      {
 		strong = strong || (*m != "none" && !weak (*m));
 	      }
@@ -597,7 +599,8 @@ namespace
 	  {
 	    const std::string &m = before.at ("req." + t);
 	    const std::string o = found (before, t);
-	    if (pc () == "f_lock" || (weak (m) && (o == "none" || (o == "fp" && sup (m, before.at ("fp." + t)) != before.at ("fp." + t)))))
+	    if (pc () == "f_lock" || (weak (m) && (o == "none" || (o == "fp"
+						   && sup (m, before.at ("fp." + t)) != before.at ("fp." + t)))))
 	      {
 		return go (t, "lockfp.read", why);
 	      }
@@ -636,7 +639,8 @@ namespace
 	if (a == "Decide")
 	  {
 	    const std::string &nxt = after.at ("nxt." + t);
-	    const std::set<std::string> pass = pc () == "g_unl" ? std::set<std::string> { "lockfp.freed" } : std::set<std::string> {};
+	    const std::set<std::string> pass = pc () == "g_unl" ? std::set<std::string> { "lockfp.freed" } :
+					       std::set<std::string> {};
 	    if (nxt == "sleep")
 	      {
 		return suspend (t, why);
@@ -798,7 +802,8 @@ namespace
 	    tran[k] = m_tran[m_trans[k]];
 	    threads[k] = m_entry[m_trans[k]];
 	  }
-	bridge_lock_fp_state (&m_class, n, tran.data (), threads.data (), fp.data (), shg.data (), shb.data (), wm.data (), wpos.data (),
+	bridge_lock_fp_state (&m_class, n, tran.data (), threads.data (), fp.data (), shg.data (), shb.data (), wm.data (),
+			      wpos.data (),
 			      n2.data (), flag, count.data (), &m_cnt);
 	for (int k = 0; k < n; k++)
 	  {

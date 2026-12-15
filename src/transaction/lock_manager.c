@@ -671,6 +671,7 @@ lock_fp_is_weak_mode (LOCK lock)
   return lock == IS_LOCK || lock == IX_LOCK || lock == SCH_S_LOCK;
 }
 
+// *INDENT-OFF*
 static inline std::atomic<int> &
 lock_fp_close_count (const OID * class_oid)
 {
@@ -680,6 +681,7 @@ lock_fp_close_count (const OID * class_oid)
   h ^= (unsigned int) class_oid->volid;
   return lk_Fp_close_count[h & (LK_FP_CLOSE_PARTITIONS - 1)];
 }
+// *INDENT-ON*
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
 /* the class of a class entry, NULL for a row entry, whose key_oid is not set */
@@ -12184,7 +12186,8 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
 	  assert (tran_index == entry_ptr->tran_index);
 
 	  fp_key = lock_create_search_key (&entry_ptr->key_oid, NULL);
-	  lock_copy_key_for_log (&acqlocks->locks[idx].key, entry_ptr->res_head != NULL ? &entry_ptr->res_head->key : &fp_key);
+	  lock_copy_key_for_log (&acqlocks->locks[idx].key,
+				 entry_ptr->res_head != NULL ? &entry_ptr->res_head->key : &fp_key);
 	  acqlocks->locks[idx].lock = entry_ptr->granted_mode;
 	  idx += 1;
 	}
@@ -12195,7 +12198,8 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
 	  assert (tran_index == entry_ptr->tran_index);
 
 	  fp_key = lock_create_search_key (&entry_ptr->key_oid, NULL);
-	  lock_copy_key_for_log (&acqlocks->locks[idx].key, entry_ptr->res_head != NULL ? &entry_ptr->res_head->key : &fp_key);
+	  lock_copy_key_for_log (&acqlocks->locks[idx].key,
+				 entry_ptr->res_head != NULL ? &entry_ptr->res_head->key : &fp_key);
 	  acqlocks->locks[idx].lock = entry_ptr->granted_mode;
 	  idx += 1;
 	}
