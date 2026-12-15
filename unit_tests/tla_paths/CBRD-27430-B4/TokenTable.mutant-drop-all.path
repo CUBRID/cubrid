@@ -31,7 +31,6 @@ step 1 Init -
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  pending=TRUE
   refused=FALSE
   sinc=0:0
   slots=0
@@ -39,7 +38,6 @@ step 1 Init -
   ssid=0:0:0:0
   taken=FALSE
   tb=0:0:0:0
-  todo=
   up=TRUE:TRUE
   wrongCancel=FALSE
 step 2 DStart -
@@ -55,7 +53,7 @@ step 2 DStart -
   ctd=1
   ctok=1
   ddb=2
-  dpc=scan
+  dpc=dial
   dport=1
   drawTaken=FALSE
   dupReg=FALSE
@@ -70,7 +68,6 @@ step 2 DStart -
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  pending=FALSE
   refused=FALSE
   sinc=0:0
   slots=0
@@ -78,10 +75,9 @@ step 2 DStart -
   ssid=0:0:0:0
   taken=FALSE
   tb=0:0:0:0
-  todo=1
   up=TRUE:TRUE
   wrongCancel=FALSE
-step 3 DScan - 1
+step 3 XDial - 1
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
@@ -94,7 +90,7 @@ step 3 DScan - 1
   ctd=1
   ctok=1
   ddb=2
-  dpc=scan
+  dpc=dial
   dport=1
   drawTaken=FALSE
   dupReg=FALSE
@@ -109,7 +105,6 @@ step 3 DScan - 1
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  pending=FALSE
   refused=FALSE
   sinc=0:0
   slots=0
@@ -117,88 +112,9 @@ step 3 DScan - 1
   ssid=0:0:0:0
   taken=FALSE
   tb=0:0:0:0
-  todo=2
   up=TRUE:TRUE
   wrongCancel=FALSE
-step 4 DScan - 2
-  ambPick=FALSE
-  ans=TRUE:TRUE
-  cgen=0
-  ch=TRUE:TRUE
-  chgen=1:2
-  chinc=0:0
-  cpc=idle
-  cport=0
-  csid=0
-  ctd=1
-  ctok=1
-  ddb=2
-  dpc=scan
-  dport=1
-  drawTaken=FALSE
-  dupReg=FALSE
-  gen=2
-  hit=FALSE
-  lost=FALSE:FALSE
-  nbr=0
-  ncan=0
-  nconn=1
-  ncr=0
-  nh=0
-  nk=0
-  nother=0
-  oth=FALSE:FALSE:FALSE:FALSE
-  pending=FALSE
-  refused=FALSE
-  sinc=0:0
-  slots=0
-  sport=0:0:0:0
-  ssid=0:0:0:0
-  taken=FALSE
-  tb=0:0:0:0
-  todo=
-  up=TRUE:TRUE
-  wrongCancel=FALSE
-step 5 DScanEnd -
-  ambPick=FALSE
-  ans=TRUE:TRUE
-  cgen=0
-  ch=TRUE:TRUE
-  chgen=1:2
-  chinc=0:0
-  cpc=idle
-  cport=0
-  csid=0
-  ctd=1
-  ctok=1
-  ddb=2
-  dpc=dial
-  dport=1
-  drawTaken=FALSE
-  dupReg=FALSE
-  gen=2
-  hit=FALSE
-  lost=FALSE:FALSE
-  nbr=0
-  ncan=0
-  nconn=1
-  ncr=0
-  nh=0
-  nk=0
-  nother=0
-  oth=FALSE:FALSE:FALSE:FALSE
-  pending=FALSE
-  refused=FALSE
-  sinc=0:0
-  slots=0
-  sport=0:0:0:0
-  ssid=0:0:0:0
-  taken=FALSE
-  tb=0:0:0:0
-  todo=
-  up=TRUE:TRUE
-  wrongCancel=FALSE
-step 6 DDial -
+step 4 DDial - 2
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
@@ -226,7 +142,6 @@ step 6 DDial -
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  pending=FALSE
   refused=FALSE
   sinc=0:0
   slots=0
@@ -234,10 +149,9 @@ step 6 DDial -
   ssid=0:0:0:0
   taken=FALSE
   tb=0:0:0:0
-  todo=
   up=TRUE:TRUE
   wrongCancel=FALSE
-step 7 DWait -
+step 5 DWait -
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
@@ -265,7 +179,6 @@ step 7 DWait -
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  pending=FALSE
   refused=FALSE
   sinc=0:0
   slots=0
@@ -273,10 +186,9 @@ step 7 DWait -
   ssid=0:0:0:0
   taken=FALSE
   tb=0:0:0:0
-  todo=
   up=TRUE:TRUE
   wrongCancel=FALSE
-step 8 DSendOk - 2
+step 6 DSendOk - 2
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
@@ -304,7 +216,6 @@ step 8 DSendOk - 2
   nk=0
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  pending=FALSE
   refused=FALSE
   sinc=0:0
   slots=1
@@ -312,10 +223,9 @@ step 8 DSendOk - 2
   ssid=0:0:0:0
   taken=FALSE
   tb=0:0:1:0
-  todo=
   up=TRUE:TRUE
   wrongCancel=FALSE
-step 9 Kill - 1,2
+step 7 Kill - 1,2
   ambPick=FALSE
   ans=TRUE:TRUE
   cgen=0
@@ -343,7 +253,6 @@ step 9 Kill - 1,2
   nk=1
   nother=0
   oth=FALSE:FALSE:FALSE:FALSE
-  pending=TRUE
   refused=FALSE
   sinc=0:0
   slots=0
@@ -351,6 +260,5 @@ step 9 Kill - 1,2
   ssid=0:0:0:0
   taken=FALSE
   tb=0:0:0:0
-  todo=
   up=TRUE:TRUE
   wrongCancel=FALSE

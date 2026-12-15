@@ -1,8 +1,8 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index 57fa992d2a..2f42dbd649 100644
+index 699be84db2..a060bf74e2 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -549,14 +549,10 @@ namespace cubconn
+@@ -568,14 +568,10 @@ namespace cubconn
  	    binding->closing = true;
  	  }
  	  UNIT_TEST_STEP ("adopt.cleanup.closing");
@@ -18,8 +18,8 @@ index 57fa992d2a..2f42dbd649 100644
 -      UNIT_TEST_STEP ("adopt.cleanup.cleared");
      }
  
-     void
-@@ -1740,15 +1736,20 @@ namespace cubconn
+     bool
+@@ -2055,15 +2051,20 @@ namespace cubconn
        cancel_reply_body reply = { 0 };
        if (binding != nullptr)
  	{

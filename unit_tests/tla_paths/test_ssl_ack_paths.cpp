@@ -81,7 +81,6 @@
 extern void bridge_net_server_init (void);
 extern bool bridge_brd_dial (const char *db_name);
 extern bool bridge_brd_queue_job (int job_id, const char *db_info);
-extern void bridge_brd_resync_pending (bool pending);
 
 namespace
 {
@@ -261,7 +260,6 @@ namespace
 	  return computed;
 	});
 	m_ok = m_listen >= 0 && cubconn::adoption::start (database ()) == NO_ERROR;
-	bridge_brd_resync_pending (false);
       }
 
       ~ssl_ack_driver ()

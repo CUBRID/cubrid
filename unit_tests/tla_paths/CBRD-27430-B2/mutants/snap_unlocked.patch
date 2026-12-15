@@ -1,8 +1,8 @@
 diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
-index 0bb538d4d0..97fe4f01f9 100644
+index e49569d0a0..bbd91af090 100644
 --- a/src/broker/broker_direct.cpp
 +++ b/src/broker/broker_direct.cpp
-@@ -1128,16 +1128,8 @@ namespace brd
+@@ -1486,16 +1486,8 @@ namespace brd
    config_snapshot (manager &m, adopt::session_config &config)
    {
      const T_SHM_APPL_SERVER *shm = m.shm;
@@ -19,7 +19,7 @@ index 0bb538d4d0..97fe4f01f9 100644
      config.sql_log_mode = shm->sql_log_mode;
      snprintf (config.sql_log_user, sizeof (config.sql_log_user), "%s", shm->sql_log_user);
      snprintf (config.sql_log_client_ip, sizeof (config.sql_log_client_ip), "%s", shm->sql_log_client_ip);
-@@ -1166,6 +1158,16 @@ namespace brd
+@@ -1525,6 +1517,16 @@ namespace brd
      config_path (config.slow_log_dir, sizeof (config.slow_log_dir), shm->slow_log_dir);
      config_path (config.err_log_dir, sizeof (config.err_log_dir), shm->err_log_dir);
      config_path (config.access_log_file, sizeof (config.access_log_file), shm->access_log_file);
@@ -35,4 +35,4 @@ index 0bb538d4d0..97fe4f01f9 100644
 +    config.sql_log_seq = m.sql_log_seq;
    }
  
-   /* a channel to every server that listens on this host: one whose sessions outlived this broker's restart, or
+   /* the databases whose server has an adoption socket on this host */

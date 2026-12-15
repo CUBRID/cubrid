@@ -1,0 +1,31 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 339511f26a..f04abec1d1 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -2346,7 +2346,7 @@ brd_route_job (T_MAX_HEAP_NODE *job)
+   lane *ln = NULL;
+   {
+     std::lock_guard<std::mutex> guard (m->lanes_mutex);
+-    auto it = m->lanes.find (db_name);
++    auto it = m->lanes.find ("");
+     if (it != m->lanes.end ())
+       {
+ 	ln = it->second.get ();
+@@ -2365,7 +2365,7 @@ brd_route_job (T_MAX_HEAP_NODE *job)
+ 	  return;
+ 	}
+       std::lock_guard<std::mutex> guard (m->lanes_mutex);
+-      std::unique_ptr<lane> &slot = m->lanes[db_name];
++      std::unique_ptr<lane> &slot = m->lanes[""];
+       if (slot == NULL)
+ 	{
+ 	  std::unique_ptr<lane> made (new lane ());
+@@ -2705,7 +2705,7 @@ bridge_brd_lane_run_one (const char *db_name)
+   if (m != NULL)
+     {
+       std::lock_guard<std::mutex> guard (m->lanes_mutex);
+-      auto it = m->lanes.find (db_name);
++      auto it = m->lanes.find ("");
+       ln = it == m->lanes.end () ? NULL : it->second.get ();
+     }
+   return ln != NULL && lane_dispatch_one (ln, false);

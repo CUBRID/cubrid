@@ -1,0 +1,20 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 339511f26a..1d18275940 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1617,14 +1617,7 @@ namespace brd
+ 	  race->admitted = race->admitted || takes;
+ 	  race->cv.notify_all ();
+ 	};
+-	try
+-	  {
+-	    std::thread (dial).detach ();
+-	  }
+-	catch (const std::exception &)
+-	  {
+-	    dial ();
+-	  }
++	dial ();
+       }
+     UNIT_TEST_STEP ("isl.recv.dialing");
+     std::unique_lock<std::mutex> lock (race->mutex);

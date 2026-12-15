@@ -854,11 +854,6 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 
 #define PRM_NAME_NUMERIC_EMPTY_STRING_AS_NULL "numeric_empty_string_as_null"
 
-/* the db:dbuser:ip check of a broker's ACCESS_CONTROL_FILE, made by the server for the driver sessions */
-#define PRM_NAME_CAS_ACCESS_CONTROL "cas_access_control"
-#define PRM_NAME_CAS_ACCESS_CONTROL_FILE "cas_access_control_file"
-#define PRM_NAME_CAS_ACCESS_CONTROL_DEFAULT_ALLOW "cas_access_control_default_allow"
-
 #define PRM_NAME_RESERVED_DBA_CLIENTS "reserved_dba_clients"
 
 /*
@@ -5900,42 +5895,6 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 2}},
    {false, {.i = 50}},
    {false, {.i = 0}},		/* 0 disables */
-   (char *) NULL,
-   (DUP_PRM_FUNC) NULL,
-   (DUP_PRM_FUNC) NULL},
-  {PRM_ID_CAS_ACCESS_CONTROL,
-   PRM_NAME_CAS_ACCESS_CONTROL,
-   (PRM_USER_CHANGE | PRM_FOR_SERVER),
-   PRM_BOOLEAN,
-   PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.b = false}},
-   {false, {.b = false}},
-   NULL_SYSPRM_PARAM_VALUE,
-   NULL_SYSPRM_PARAM_VALUE,
-   (char *) NULL,
-   (DUP_PRM_FUNC) NULL,
-   (DUP_PRM_FUNC) NULL},
-  {PRM_ID_CAS_ACCESS_CONTROL_FILE,
-   PRM_NAME_CAS_ACCESS_CONTROL_FILE,
-   (PRM_USER_CHANGE | PRM_FOR_SERVER),
-   PRM_STRING,
-   PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.str = (char *) ""}},
-   {false, {.str = (char *) ""}},
-   NULL_SYSPRM_PARAM_VALUE,
-   NULL_SYSPRM_PARAM_VALUE,
-   (char *) NULL,
-   (DUP_PRM_FUNC) NULL,
-   (DUP_PRM_FUNC) NULL},
-  {PRM_ID_CAS_ACCESS_CONTROL_DEFAULT_ALLOW,
-   PRM_NAME_CAS_ACCESS_CONTROL_DEFAULT_ALLOW,
-   (PRM_USER_CHANGE | PRM_FOR_SERVER),
-   PRM_BOOLEAN,
-   PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.b = false}},
-   {false, {.b = false}},
-   NULL_SYSPRM_PARAM_VALUE,
-   NULL_SYSPRM_PARAM_VALUE,
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},

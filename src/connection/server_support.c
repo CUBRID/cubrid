@@ -2639,9 +2639,6 @@ xacl_dump (THREAD_ENTRY * thread_p, FILE * outfp)
 int
 xacl_reload (THREAD_ENTRY * thread_p)
 {
-  /* cubrid server acl reload: the server's ip list, and the db:dbuser:ip table of the driver sessions */
-  cubconn::adoption::acl_reload ();
-
   return css_set_accessible_ip_info ();
 }
 #endif

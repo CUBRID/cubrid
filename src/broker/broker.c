@@ -1356,9 +1356,8 @@ dispatch_thr_f (void *arg)
 #if !defined(WINDOWS)
       if (br_direct_flag == ON)
 	{
-	  /* slot wait + dbname-routed handoff to the server (#117 D1/D3);
-	   * owns the fd on every path */
-	  brd_dispatch_job (&cur_job);
+	  /* to the lane of the job's database, which hands it off (#117 D1/D3); owns the fd on every path */
+	  brd_route_job (&cur_job);
 	  hold_job = 0;
 	  continue;
 	}

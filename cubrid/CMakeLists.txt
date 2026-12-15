@@ -800,7 +800,8 @@ endif(UNIX)
 # thread-local under SERVER_MODE (CAS_TLS, cas_common_vars.h); shm reads are
 # served by the stub in cas_server_support.cpp.  cas_sql_log2.c writes a
 # session's SQL_LOG2 file through the client half's stdout, not through fd 1.
-# cas_ssl.c ends TLS for the driver sessions; OpenSSL comes with EP_LIBS.
+# cas_ssl.c ends TLS for the driver sessions; OpenSSL comes with EP_LIBS.  broker_acl.c checks a session's client
+# against the ACCESS_CONTROL table in its broker's shared memory.
 set(CAS_SPEAKER_SOURCES
   ${BROKER_DIR}/cas_dispatch.c
   ${BROKER_DIR}/cas_conn_helpers.c
@@ -827,6 +828,7 @@ set(CAS_SPEAKER_SOURCES
   ${BROKER_DIR}/cas_csql.cpp
   ${BROKER_DIR}/broker_filename.c
   ${BROKER_DIR}/broker_util.c
+  ${BROKER_DIR}/broker_acl.c
   )
 
 # The csql body is folded in so CAS_FC_CSQL_REQUEST can render results

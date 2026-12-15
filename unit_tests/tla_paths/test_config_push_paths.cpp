@@ -89,7 +89,6 @@
 extern void bridge_net_server_init (void);
 extern bool bridge_brd_dial (const char *db_name);
 extern bool bridge_brd_queue_job (int job_id, const char *db_info);
-extern void bridge_brd_resync_pending (bool pending);
 extern bool bridge_brd_restart (void);
 extern int bridge_brd_channels (void);
 extern int bridge_brd_control (unsigned int op, int log_index, int sql_log_mode);
@@ -297,7 +296,6 @@ namespace
 	adopt::bridge_adoption_status_scan (&walk_rank, 0);
 	// no channel before the path (known is empty): the dispatcher and the control thread dial
 	m_ok = m_listen >= 0 && cubconn::adoption::start (database ()) == NO_ERROR;
-	bridge_brd_resync_pending (false);
 	std::uint64_t seq, sql_log_seq;
 	std::uint32_t seen;
 	m_ok = m_ok && bridge_brd_conf (&seq, &sql_log_seq, &seen);
@@ -627,7 +625,6 @@ namespace
 		why = " the broker did not start again";
 		return false;
 	      }
-	    bridge_brd_resync_pending (false);
 	    note_seq (st.state);
 	    return true;
 	  }

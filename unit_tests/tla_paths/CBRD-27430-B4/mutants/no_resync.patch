@@ -1,0 +1,18 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 4527876fbd..c7330edbf4 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1297,13 +1297,6 @@ namespace brd
+      * answer is useless: kill it so the next dispatch redials instead of
+      * running unaccounted */
+     adopt::resync_reply_body resync;
+-    if (channel_request (*ch, adopt::msg_op::RESYNC, NULL, 0, NULL, 0, -1, &reply_header, NULL, 0) != 0
+-	|| (adopt::msg_op) reply_header.op != adopt::msg_op::RESYNC_REPLY
+-	|| reply_header.length < sizeof (resync))
+-      {
+-	channel_kill (*ch);
+-	return NULL;
+-      }
+ 
+     std::lock_guard<std::mutex> guard (m.channels_mutex);
+     if (ch->dead.load ())

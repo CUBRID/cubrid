@@ -82,7 +82,6 @@
 extern void bridge_net_server_init (void);
 extern bool bridge_brd_dial (const char *db_name);
 extern bool bridge_brd_queue_job (int job_id, const char *db_info);
-extern void bridge_brd_resync_pending (bool pending);
 extern bool bridge_brd_status (std::vector<cubconn::adoption::broker_status_row> *rows);
 
 namespace
@@ -288,7 +287,6 @@ namespace
 	// the broker's channel, dialed before the path: its HELLO and RESYNC are no step of the model
 	expect_thread (g_channel_names, "r");
 	m_ok = m_listen >= 0 && cubconn::adoption::start (database ()) == NO_ERROR;
-	bridge_brd_resync_pending (false);
 	if (m_ok)
 	  {
 	    bool dialed = false;

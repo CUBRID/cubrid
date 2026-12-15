@@ -685,15 +685,6 @@ foreach(logunit_test IN LISTS logunit_tests)
   endif()
 endforeach()
 
-# CBRD-27430-B2, AclTable (docs/tla/CBRD-27430-B2 in the tooling repository): the access control table of the driver
-# sessions, its loads and its checks, in this process with no server (the table is a global of libcubrid)
-add_executable(test_acl_table_paths test_acl_table_paths.cpp)
-target_link_libraries(test_acl_table_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
-target_compile_definitions(test_acl_table_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
-target_include_directories(test_acl_table_paths PRIVATE ${TEST_INCLUDES})
-
-tla_path_items(test_acl_table_paths CBRD-27430-B2 AclTable)
-
 # CBRD-27430-B2, LogLease: the index of a session's SQL log files. Each server process of the model is a child process
 # of the test with its session threads; no server is booted
 add_executable(test_log_lease_paths test_log_lease_paths.cpp)
@@ -703,10 +694,10 @@ target_include_directories(test_log_lease_paths PRIVATE ${TEST_INCLUDES})
 
 tla_path_items(test_log_lease_paths CBRD-27430-B2 LogLease)
 
-# AclTable and LogLease load the system parameters of the unit install (its cubrid.conf), whoever runs ctest
+# LogLease loads the system parameters of the unit install (its cubrid.conf), whoever runs ctest
 get_property(b2_tests DIRECTORY PROPERTY TESTS)
 foreach(b2_test IN LISTS b2_tests)
-  if(b2_test MATCHES "^tla_(AclTable|LogLease)")
+  if(b2_test MATCHES "^tla_LogLease")
     set_property(TEST ${b2_test} APPEND PROPERTY ENVIRONMENT "CUBRID=$ENV{CUBRID}")
   endif()
 endforeach()
@@ -885,6 +876,16 @@ target_include_directories(test_token_table_paths PRIVATE ${TEST_INCLUDES} ${CMA
 
 # a recorded run of a planted build (witness-trace-*-mutant) checks the mutant's model: no item
 tla_path_items(test_token_table_paths CBRD-27430-B4 TokenTable tla_ "Trace[.]witness-trace-[a-z]+-mutant$")
+
+# CBRD-27430-isolation, Dispatch (docs/tla/CBRD-27430-isolation in the tooling repository): a stalled server holds up
+# only its own database's connections; the broker's code in the test process, each database's server a stub of the
+# test on its adoption socket that answers only at the path's Reply.
+add_executable(test_dispatch_paths test_dispatch_paths.cpp ${TLA_PATHS_BROKER_SOURCES})
+target_link_libraries(test_dispatch_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_dispatch_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_dispatch_paths PRIVATE ${TEST_INCLUDES} ${CMAKE_SOURCE_DIR}/src/broker)
+
+tla_path_items(test_dispatch_paths CBRD-27430-isolation Dispatch)
 get_property(tokentable_tests DIRECTORY PROPERTY TESTS)
 foreach(tokentable_test IN LISTS tokentable_tests)
   if(tokentable_test MATCHES "^tla_TokenTable")

@@ -34,5 +34,9 @@ extern int access_control_read_config_file (T_SHM_APPL_SERVER * shm_appl, char *
 					    T_SHM_BROKER * shm_br);
 extern int access_control_check_right (T_SHM_APPL_SERVER * shm_as_p, char *dbname, char *dbuser,
 				       unsigned char *address);
+#if !defined (WINDOWS)
+extern int access_control_check_right_shared (T_SHM_APPL_SERVER * shm_as_p, char *dbname, char *dbuser,
+					      unsigned char *address);
+#endif
 
 #endif /* _BROKER_ACL_H_ */

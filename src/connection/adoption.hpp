@@ -415,8 +415,6 @@ namespace cubconn
     bool bridge_adoption_yield_idle (int client_port);
     std::uint64_t bridge_adoption_last_end (void);
 #endif
-    /* read cas_access_control_file again (cas_server_acl_reload) */
-    void acl_reload (void);
     /* the HA state or the replication delay changed: every broker gets the types refused now */
     void admission_changed (void);
 

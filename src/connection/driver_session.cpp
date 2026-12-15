@@ -613,7 +613,7 @@ namespace cubconn
         "util_Sv_flashback_summary", "chksum_result_Table_name", "chksum_schema_Table_name", "sql_log2_file",
         "cas_log_query_plan_file(int)::plan_file_name", "qr_conn_db", "qr_conn_user", "qr_hash_db_user",
         "qr_conn_has_rules", "fn_execute_internal(int, int, void**, t_net_buf*, t_req_info*, int*)::remap_argv",
-        "cubmem::mmon_stat_id_cache", "(anonymous namespace)::tde_Cipher_ctx_pool", "bridge_acl_check_user",
+        "cubmem::mmon_stat_id_cache", "(anonymous namespace)::tde_Cipher_ctx_pool",
         "cas_default_lock_timeout", "cas_default_ansi_quotes", "cas_default_no_backslash_escapes",
     };
 
@@ -988,7 +988,7 @@ namespace cubconn
 
       /* the db:dbuser:ip check a CAS made before it connected to the database;
        * DIRECT_CONNECT replaces it with the same-uid SO_PEERCRED gate. */
-      if (!params.direct && cas_server_acl_check (broker_name, info.db_name, info.db_user, client_ip) < 0)
+      if (!params.direct && cas_server_acl_check (CAS_SHM_CFG (broker_shm_id), info.db_name, info.db_user, client_ip) < 0)
 	{
 	  as_info->num_connect_rejected++;
 	  send_error_reply (params.client_fd, CAS_INFO_STATUS_INACTIVE, DBMS_ERROR_INDICATOR,

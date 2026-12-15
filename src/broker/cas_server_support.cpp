@@ -33,6 +33,7 @@
 #include <signal.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -48,6 +49,7 @@
 #include <string>
 #include <vector>
 
+#include "broker_acl.h"
 #include "broker_config.h"
 #include "broker_filename.h"	/* make_abs_path */
 #include "broker_shm.h"		/* uw_sem_* declarations */
@@ -794,312 +796,43 @@ bridge_crash_dump_at (void)
 
 /* ------------------------------------------------------------------ */
 /* ACCESS_CONTROL: the db:dbuser:ip check a CAS made, at session        */
-/* establishment.  The file is a broker's ACCESS_CONTROL_FILE:          */
-/* [%BROKER] sections of "dbname:dbuser:ipfile[,ipfile]" lines, ip      */
-/* files under $CUBRID/conf.  Names match without case, '*' is any,     */
-/* an ip matches by its leading octets, and 127.0.0.1 always passes.    */
-/* A file that is missing or cannot be read in full allows nobody       */
-/* else.                                                                */
+/* establishment, against the table the broker loaded from its          */
+/* ACCESS_CONTROL_FILE into its shared memory (cubrid broker acl        */
+/* reload, acl status).  The segment is attached for the one check: the */
+/* broker that handed the connection off is up.                         */
 /* ------------------------------------------------------------------ */
-
-struct cas_acl_rule
-{
-  std::string dbname;
-  std::string dbuser;
-  std::vector<unsigned char> addresses;	/* IP_BYTE_COUNT bytes per entry */
-};
-
-typedef std::map<std::string, std::vector<cas_acl_rule>> cas_acl_table;	/* by broker section, lower case */
-
-/* A check reads the table under cas_Acl_mutex.  A load reads the file with only cas_Acl_load_mutex held and
- * puts its table in under cas_Acl_mutex: a check is decided by one table as a whole and does not wait for
- * the file, and the loads take turns, so a later load's table is not replaced by an earlier load's. */
-static std::mutex cas_Acl_load_mutex;
-static std::mutex cas_Acl_mutex;
-static cas_acl_table cas_Acl_table;
-static bool cas_Acl_loaded = false;
-static bool cas_Acl_load_failed = false;
-
-static std::string
-cas_acl_lower (const char *s)
-{
-  std::string out (s);
-  for (char &c : out)
-    {
-      c = (char) tolower ((unsigned char) c);
-    }
-  return out;
-}
-
-/* one ip list file, same accept rules as access_control_read_ip_info */
-static int
-cas_acl_read_ip_file (const char *path, std::vector<unsigned char> &addresses)
-{
-  FILE *fp = fopen (path, "r");
-  char buf[LINE_MAX];
-
-  if (fp == NULL)
-    {
-      return -1;
-    }
-
-  while (fgets (buf, (int) sizeof (buf), fp) != NULL)
-    {
-      char *p = strchr (buf, '#');
-      char *save = NULL;
-      unsigned char entry[IP_BYTE_COUNT] = { 0, 0, 0, 0, 0 };
-      int i;
-
-      if (p != NULL)
-	{
-	  *p = '\0';
-	}
-      trim (buf);
-      if (buf[0] == '\0')
-	{
-	  continue;
-	}
-
-      char *token = strtok_r (buf, ".", &save);
-      for (i = 0; i < 4; i++)
-	{
-	  if (token == NULL)
-	    {
-	      fclose (fp);
-	      return -1;
-	    }
-	  if (strcmp (token, "*") == 0)
-	    {
-	      break;
-	    }
-	  char *end = NULL;
-	  long adr = strtol (token, &end, 10);
-	  if (end == token || *end != '\0' || adr < 0 || adr > 255)
-	    {
-	      fclose (fp);
-	      return -1;
-	    }
-	  entry[1 + i] = (unsigned char) adr;
-	  token = strtok_r (NULL, ".", &save);
-	}
-      entry[0] = (unsigned char) i;	/* number of significant octets; 0 = any */
-
-      addresses.insert (addresses.end (), entry, entry + IP_BYTE_COUNT);
-    }
-
-  fclose (fp);
-  return 0;
-}
-
-/* read the whole ACCESS_CONTROL_FILE; false when it is missing or any part of it cannot be read */
-static bool
-cas_acl_parse (cas_acl_table &table)
-{
-  const char *file = prm_get_string_value (PRM_ID_CAS_ACCESS_CONTROL_FILE);
-  char buf[1024];
-  char path_buf[BROKER_PATH_MAX];
-  std::string current_section;
-
-  if (file == NULL || file[0] == '\0')
-    {
-      return false;
-    }
-  FILE *fp = fopen (file, "r");
-  if (fp == NULL)
-    {
-      return false;
-    }
-
-  bool ok = true;
-  while (ok && fgets (buf, (int) sizeof (buf), fp) != NULL)
-    {
-      char *p = strchr (buf, '#');
-      if (p != NULL)
-	{
-	  *p = '\0';
-	}
-      trim (buf);
-      if (buf[0] == '\0')
-	{
-	  continue;
-	}
-
-      size_t len = strlen (buf);
-      if (strncmp (buf, "[%", 2) == 0 && buf[len - 1] == ']')
-	{
-	  buf[len - 1] = '\0';
-	  current_section = cas_acl_lower (buf + 2);
-	  continue;
-	}
-
-      char *save = NULL;
-      char *dbname = strtok_r (buf, ":", &save);
-      char *dbuser = (dbname != NULL) ? strtok_r (NULL, ":", &save) : NULL;
-      char *ip_files = save;
-
-      /* an entry before any [%BROKER] section is an error, as is one without its three parts */
-      if (current_section.empty () || dbname == NULL || dbuser == NULL || ip_files == NULL || ip_files[0] == '\0')
-	{
-	  ok = false;
-	  break;
-	}
-
-      cas_acl_rule rule;
-      rule.dbname = dbname;
-      rule.dbuser = dbuser;
-
-      char *fsave = NULL;
-      for (char *token = strtok_r (ip_files, ",", &fsave); token != NULL; token = strtok_r (NULL, ",", &fsave))
-	{
-	  trim (token);
-	  if (make_abs_path (path_buf, "conf", token, BROKER_PATH_MAX) < 0
-	      || cas_acl_read_ip_file (path_buf, rule.addresses) < 0)
-	    {
-	      ok = false;
-	      break;
-	    }
-	}
-      table[current_section].push_back (std::move (rule));
-    }
-
-  fclose (fp);
-  return ok;
-}
-
-void
-cas_server_acl_reload (void)
-{
-  cas_acl_table table;
-  bool ok = false;
-  std::unique_lock<std::mutex> load_guard (cas_Acl_load_mutex);
-  UNIT_TEST_STEP ("acl.load.locked");
-
-  try
-    {
-      ok = cas_acl_parse (table);
-    }
-  catch (const std::bad_alloc &)
-    {
-    }
-  UNIT_TEST_STEP ("acl.load.parsed");
-
-  {
-    std::lock_guard<std::mutex> guard (cas_Acl_mutex);
-    if (ok)
-      {
-	cas_Acl_table.swap (table);
-      }
-    else
-      {
-	cas_Acl_table.clear ();
-      }
-    cas_Acl_load_failed = !ok;
-    cas_Acl_loaded = true;
-  }
-  load_guard.unlock ();
-  UNIT_TEST_STEP ("acl.load.swapped");
-}
-
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-/* what the last check of the calling thread read: the first rule's user of its section ("": no rule) and the mark */
-static thread_local std::string bridge_acl_check_user;
-static thread_local bool bridge_acl_check_failed = false;
-
-static void
-bridge_acl_checked (const cas_acl_table &table, const std::string &section, bool failed)
-{
-  auto it = table.find (section);
-  bridge_acl_check_user = it != table.end () && !it->second.empty () ? it->second.front ().dbuser : "";
-  bridge_acl_check_failed = failed;
-}
-
-/* a unit test reads what its thread's last check read, and the table in place (under cas_Acl_mutex); a user goes
- * into the caller's buffer (a std::string of the test binary is not this library's) */
-void
-bridge_acl_last_check (char *user, std::size_t size, bool *failed)
-{
-  snprintf (user, size, "%s", bridge_acl_check_user.c_str ());
-  *failed = bridge_acl_check_failed;
-}
-
-void
-bridge_acl_in_place (const char *broker, char *user, std::size_t size, bool *failed, bool *loaded)
-{
-  std::lock_guard<std::mutex> guard (cas_Acl_mutex);
-  auto it = cas_Acl_table.find (cas_acl_lower (broker));
-  snprintf (user, size, "%s", it != cas_Acl_table.end () && !it->second.empty () ? it->second.front ().dbuser.c_str () : "");
-  *failed = cas_Acl_load_failed;
-  *loaded = cas_Acl_loaded;
-}
-#endif
 
 /* 0: allowed, -1: rejected.  address is the client's 4 bytes in network order */
 int
-cas_server_acl_check (const char *broker, const char *dbname, const char *dbuser, const unsigned char *address)
+cas_server_acl_check (int broker_shm_key, char *dbname, char *dbuser, const unsigned char *address)
 {
   const bool local_ip = (address[0] == 127 && address[1] == 0 && address[2] == 0 && address[3] == 1);
+  struct shmid_ds stat;
 
-  if (!prm_get_bool_value (PRM_ID_CAS_ACCESS_CONTROL) || local_ip)
+  if (broker_shm_key == 0)
     {
-      return 0;
+      return 0;			/* a broker with no shared memory (in-process, a unit test's): no table to check */
     }
+  const int id = shmget ((key_t) broker_shm_key, 0, 0);
+  void *segment = (void *) -1;
 
-  std::string section;
-  try
+  if (id >= 0 && shmctl (id, IPC_STAT, &stat) == 0 && stat.shm_segsz >= sizeof (T_SHM_APPL_SERVER))
     {
-      section = cas_acl_lower (broker);
+      segment = shmat (id, NULL, 0);
     }
-  catch (const std::bad_alloc &)
+  if (segment == (void *) -1)
     {
-      return -1;
-    }
-
-  std::unique_lock<std::mutex> guard (cas_Acl_mutex);
-  if (!cas_Acl_loaded)
-    {
-      guard.unlock ();
-      cas_server_acl_reload ();
-      guard.lock ();
-    }
-#if defined (CUBRID_UNIT_TEST_ENABLED)
-  bridge_acl_checked (cas_Acl_table, section, cas_Acl_load_failed);
-#endif
-  if (cas_Acl_load_failed)
-    {
-      return -1;
+      /* as when the file cannot be read: nobody but the local host */
+      return local_ip ? 0 : -1;
     }
 
-  auto it = cas_Acl_table.find (section);
-  if (it == cas_Acl_table.end () || it->second.empty ())
-    {
-      return prm_get_bool_value (PRM_ID_CAS_ACCESS_CONTROL_DEFAULT_ALLOW) ? 0 : -1;
-    }
-
-  /* dbname may carry an @host suffix; match only the name part */
-  const char *at = strchr (dbname, '@');
-  const size_t dbname_len = (at != NULL) ? (size_t) (at - dbname) : strlen (dbname);
-
-  for (const cas_acl_rule &rule : it->second)
-    {
-      if (rule.dbname != "*"
-	  && (rule.dbname.size () != dbname_len || strncasecmp (rule.dbname.c_str (), dbname, dbname_len) != 0))
-	{
-	  continue;
-	}
-      if (rule.dbuser != "*" && strcasecmp (rule.dbuser.c_str (), dbuser) != 0)
-	{
-	  continue;
-	}
-      for (size_t i = 0; i + IP_BYTE_COUNT <= rule.addresses.size (); i += IP_BYTE_COUNT)
-	{
-	  const unsigned char significant = rule.addresses[i];
-	  if (significant == 0 || memcmp (&rule.addresses[i + 1], address, significant) == 0)
-	    {
-	      return 0;
-	    }
-	}
-    }
-  return -1;
+  T_SHM_APPL_SERVER *shm_appl = (T_SHM_APPL_SERVER *) segment;
+  unsigned char client[4];
+  std::memcpy (client, address, sizeof (client));
+  const int allowed = shm_appl->access_control ? access_control_check_right_shared (shm_appl, dbname, dbuser,
+		      client) : 0;
+  (void) shmdt (segment);
+  return allowed;
 }
 
 /* ------------------------------------------------------------------ */

@@ -120,7 +120,6 @@ extern void bridge_brd_kill (const char *db_name);
 extern bool bridge_brd_state (const char *db_name, int *slots, std::uint64_t *published_gen,
 			      std::vector<std::pair<unsigned int, std::uint64_t>> *tokens);
 extern bool bridge_brd_queue_job (int job_id, const char *db_info);
-extern void bridge_brd_resync_pending (bool pending);
 extern void bridge_brd_reset_broker (void);
 extern bool bridge_brd_restart (void);
 extern int bridge_session_remove_expired_sessions (THREAD_ENTRY * thread_p);
@@ -3373,9 +3372,6 @@ namespace
 	expect_thread (g_accept_names, "acc");
 	m_ok = m_listen >= 0 && g_broker && cubconn::adoption::start (database ()) == NO_ERROR
 	       && next_site ("acc") == "adopt.accept.wait";
-	// the re-sync dial of every listening server a started broker makes at its first dispatch is not a step of the
-	// model: its DGetCh dials the job's database
-	bridge_brd_resync_pending (false);
       }
 
       ~handoff_driver ()
@@ -4220,7 +4216,6 @@ namespace
 	m_ok = m_listen >= 0 && g_broker && std::atoi (p.constant ("ND").c_str ()) == 1
 	       && cubconn::adoption::start (database ()) == NO_ERROR;
 	bridge_css_seats_reset (std::atoi (p.constant ("MaxSeats").c_str ()), 0);
-	bridge_brd_resync_pending (false);
       }
 
       ~auto_session_driver ()

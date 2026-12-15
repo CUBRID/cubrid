@@ -596,9 +596,6 @@ enum param_id
   /* eager receive: the transaction thread waits on its socket for the next request */
   PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
 
-  PRM_ID_CAS_ACCESS_CONTROL,
-  PRM_ID_CAS_ACCESS_CONTROL_FILE,
-  PRM_ID_CAS_ACCESS_CONTROL_DEFAULT_ALLOW,
   PRM_ID_RESERVED_DBA_CLIENTS,
 
   /* change PRM_LAST_ID when adding new system parameters */

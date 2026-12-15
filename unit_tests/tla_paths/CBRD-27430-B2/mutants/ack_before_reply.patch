@@ -1,8 +1,8 @@
 diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
-index 3612595c..05a36f44 100644
+index 91ecd00115..e0cc1183af 100644
 --- a/src/broker/broker_direct.cpp
 +++ b/src/broker/broker_direct.cpp
-@@ -2037,6 +2037,11 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
+@@ -2194,6 +2194,11 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
    adopt::msg_header reply_header;
    char reply_body[64];
    bool fd_transferred = false;
@@ -14,7 +14,7 @@ index 3612595c..05a36f44 100644
    int handoff_result;
    for (;;)
      {
-@@ -2085,12 +2090,6 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
+@@ -2243,12 +2248,6 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
      {
        /* the channel reader admitted the token (slot + table) before it
         * released this reply */
@@ -24,6 +24,6 @@ index 3612595c..05a36f44 100644
 -	  int zero = 0;
 -	  (void) send_all (job->clt_sock_fd, &zero, sizeof (int));
 -	}
-       m->shm->brd_num_handoffs++;	/* the dispatch thread only */
+       __atomic_add_fetch (&m->shm->brd_num_handoffs, 1, __ATOMIC_RELAXED);	/* the lanes of every database */
        close (job->clt_sock_fd);	/* the server owns the connection now */
        if (pj->waiting)

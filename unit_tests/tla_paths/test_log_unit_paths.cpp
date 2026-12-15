@@ -87,7 +87,6 @@
 extern void bridge_net_server_init (void);
 extern bool bridge_brd_dial (const char *db_name);
 extern bool bridge_brd_queue_job (int job_id, const char *db_info);
-extern void bridge_brd_resync_pending (bool pending);
 extern bool bridge_brd_restart (void);
 extern int bridge_brd_control (unsigned int op, int log_index, int sql_log_mode);
 extern bool bridge_brd_conf (std::uint64_t *seq, std::uint64_t *sql_log_seq, std::uint32_t *seen);
@@ -281,7 +280,6 @@ namespace
 	});
 	adopt::bridge_adoption_status_scan (&walk_rank, 0);
 	m_ok = m_listen >= 0 && cubconn::adoption::start (database ()) == NO_ERROR;
-	bridge_brd_resync_pending (false);
 	if (m_ok)
 	  {
 	    bool dialed = false;

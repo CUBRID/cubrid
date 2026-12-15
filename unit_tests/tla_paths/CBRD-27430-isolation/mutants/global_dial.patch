@@ -1,0 +1,13 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 339511f26a..99cfe035b3 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1218,7 +1218,7 @@ namespace brd
+ 	{
+ 	  return it->second;
+ 	}
+-      std::unique_ptr<std::mutex> &slot = m.dial_mutexes[db_name];
++      std::unique_ptr<std::mutex> &slot = m.dial_mutexes[""];
+       if (slot == NULL)
+ 	{
+ 	  slot.reset (new std::mutex ());

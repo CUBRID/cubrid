@@ -75,9 +75,7 @@ extern int cas_server_session_log_begin (void);
 extern void cas_server_session_slot_end (void);
 extern int cas_server_access_log (struct timeval *start_time, int client_ip_addr, char *dbname, char *dbuser,
 				  int log_type);
-extern int cas_server_acl_check (const char *broker, const char *dbname, const char *dbuser,
-				 const unsigned char *address);
-extern void cas_server_acl_reload (void);
+extern int cas_server_acl_check (int broker_shm_key, char *dbname, char *dbuser, const unsigned char *address);
 #endif
 
 #endif /* _CAS_DISPATCH_H_ */

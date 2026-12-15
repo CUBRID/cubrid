@@ -26,10 +26,11 @@
  * is a stub of the test on the database's adoption socket, which answers the broker's HELLO, RESYNC (its live
  * sessions), HANDOFF (the token and session id the path gives) and CANCEL (the server's own check,
  * bridge_adoption_names), and sends SESSION_END when the path ends a session:
- *   dp, the broker's dispatch thread: brd_dispatch_job () of a job the test queued, at brd.disp.start, tok.disp.flagged
- *      (DStart, after the re-sync flag is read and cleared), tok.scan.done (the last DScan: the scan of every
- *      adoption socket, which no other step interleaves), brd.disp.channel (DDial), brd.disp.admitted (DWait), its
- *      return (DSendOk, DSendNo, DSendDead, DGiveUp by brd.seat.gave_up, a DDial of a database with no server);
+ *   dp, the lane of the job's database (#675: one per database): brd_dispatch_job () of a job the test queued, at
+ *      brd.disp.start (DStart), brd.disp.channel (DDial), brd.disp.admitted (DWait), its return (DSendOk, DSendNo,
+ *      DSendDead, DGiveUp by brd.seat.gave_up, a DDial of a database with no server);
+ *   xd, a dial outside a job (the receiver's, broker_changer's, broker status'): bridge_brd_dial () of the database,
+ *      to its return (XDial);
  *   cx, the broker's cancel helper: brd_cancel () at brd.cancel.looked and, with the one entry found,
  *      tok.cancel.found (CnLook), and its return (CnSend);
  *   the broker's draws: the token of a HANDOFF is the path's t (bridge_brd_token_source); a stub answers it with
@@ -40,7 +41,7 @@
  *      (bridge_brd_kill), BRestart (bridge_brd_restart).
  * Model database d is the stub tt<d>, port p the job's client port 41000 + p, token t the stub's token t. After every
  * step the code's state is compared with the model's, once the broker's readers applied what the step sent: the
- * token table (tb, bridge_brd_table), slots_used (slots), the re-sync flag (pending), the live channels (ch), the
+ * token table (tb, bridge_brd_table), slots_used (slots), the live channels (ch), the
  * cancels the servers got and whether one interrupted a session (hit).
  *   - a witness path, or a recorded run's path, must be followed state by state;
  *   - a mutant path and a reject path must be left by the code before the end. The same test fails on a build with
@@ -88,6 +89,7 @@
 extern void bridge_brd_kill (const char *db_name);
 extern bool bridge_brd_queue_job (int job_id, const char *db_info);
 extern bool bridge_brd_restart (void);
+extern bool bridge_brd_dial (const char *db_name);
 
 namespace
 {
@@ -253,6 +255,18 @@ namespace
 	  {
 	    m_other.erase (token);
 	  }
+      }
+
+      // the server's own check of a session another broker or a DIRECT_CONNECT starts: a token one of its sessions has
+      bool taken (int token)
+      {
+	std::lock_guard<std::mutex> lock (m_mutex);
+	std::vector<std::uint32_t> held (m_other.begin (), m_other.end ());
+	for (const auto &kv : m_sessions)
+	  {
+	    held.push_back ((std::uint32_t) kv.first);
+	  }
+	return cubconn::adoption::bridge_adoption_token_taken (held, (std::uint32_t) token);
       }
 
       // a session ends: SESSION_END on the connection, when there is one
@@ -510,6 +524,7 @@ namespace
 	, m_nt (std::stoi (p.constant ("NT")))
 	, m_dp (new model_path::actor ("dp"))
 	, m_cx (new model_path::actor ("cx"))
+	, m_xd (new model_path::actor ("xd"))
       {
 	m_ok = true;
 	for (int d = 1; d <= m_nd; d++)
@@ -569,10 +584,7 @@ namespace
 	      {
 		std::cerr << "step " << m_path.steps[i].n << " " << m_path.steps[i].action << std::endl;
 	      }
-	    // the scan's steps but its last are one advance of the dispatch thread
-	    const bool mark = m_path.steps[i].action == "DScan" && i + 1 < m_path.steps.size ()
-			      && m_path.steps[i + 1].action == "DScan";
-	    if (!take (i, why) || (!mark && !settled (m_path.steps[i].state, why)))
+	    if (!take (i, why) || !settled (m_path.steps[i].state, why))
 	      {
 		return i;
 	      }
@@ -701,33 +713,39 @@ namespace
 		why = " the job could not be queued";
 		return false;
 	      }
-	    m_scans = 0;
 	    m_dp_site = m_dp->post ([n] { brd_dispatch_job (n); });
 	    if (m_dp_site != "brd.disp.start")
 	      {
 		why = " the dispatch went to " + m_dp_site + ", not to brd.disp.start";
 		return false;
 	      }
-	    return dp_to ("tok.disp.flagged", "read the re-sync flag", why);
+	    return true;
 	  }
-	if (a == "DScan")
+	if (a == "XDial")
 	  {
-	    m_scans++;
-	    if (i + 1 < m_path.steps.size () && m_path.steps[i + 1].action == "DScan")
+	    // the database whose dial state changed: its channel, or its server given up
+	    int e = changed (i, "ch");
+	    e = e != 0 ? e : changed (i, "lost");
+	    if (e == 0)
 	      {
-		return true;	// a mark: the last DScan runs the whole scan
+		// a refused connect changes nothing the model shows: any database without a channel and a server
+		for (int d = 1; d <= m_nd && e == 0; d++)
+		  {
+		    e = !at (from, "ch", d) && !at (from, "up", d) ? d : 0;
+		  }
 	      }
-	    set_hanging_dials ();
-	    const bool ok = dp_to ("tok.scan.done", "dial every listening server", why);
-	    clear_hanging_dials ();
-	    return ok;
-	  }
-	if (a == "DScanEnd")
-	  {
-	    // the code's scan asked every database's socket
-	    if (m_scans != m_nd)
+	    if (e == 0)
 	      {
-		why = " the code's scan asked " + std::to_string (m_nd) + " servers, the path's " + std::to_string (m_scans);
+		why = " no database's dial in the step";
+		return false;
+	      }
+	    const std::string db = db_of (e);
+	    set_hanging_dials ();
+	    const std::string site = m_xd->post ([db] { (void) bridge_brd_dial (db.c_str ()); });
+	    clear_hanging_dials ();
+	    if (site != IDLE)
+	      {
+		why = " the dial of " + db + " went to " + (site.empty () ? std::string ("no site") : site);
 		return false;
 	      }
 	    return true;
@@ -800,7 +818,14 @@ namespace
 		why = " no session of another broker in the step";
 		return false;
 	      }
-	    m_stub[(k - 1) / m_nt + 1]->other ((k - 1) % m_nt + 1, a == "OStart");
+	    stub &server = *m_stub[(k - 1) / m_nt + 1];
+	    const int t = (k - 1) % m_nt + 1;
+	    if (a == "OStart" && server.taken (t))
+	      {
+		why = " the server refuses another session with token " + std::to_string (t) + ": one of its sessions has it";
+		return false;
+	      }
+	    server.other (t, a == "OStart");
 	    return true;
 	  }
 	if (a == "SEnd")
@@ -1023,8 +1048,7 @@ namespace
       {
 	std::vector<bridge_brd_entry> entries;
 	int slots = 0;
-	bool pending = false;
-	if (!bridge_brd_table (&entries, &slots, &pending))
+	if (!bridge_brd_table (&entries, &slots))
 	  {
 	    why = " no broker";
 	    return false;
@@ -1063,7 +1087,6 @@ namespace
 	  }
 	return !differ ("the entries", std::to_string (entries.size ()), std::to_string (model_entries (model)), why)
 	       && !differ ("slots", std::to_string (slots), model.at ("slots"), why)
-	       && !differ ("pending", pending ? "TRUE" : "FALSE", model.at ("pending"), why)
 	       && !differ ("hit", hit () ? "TRUE" : "FALSE", model.at ("hit"), why)
 	       && !differ ("wrongCancel", wrong () ? "TRUE" : "FALSE", model.at ("wrongCancel"), why);
       }
@@ -1084,7 +1107,7 @@ namespace
 
       const model_path::path &m_path;
       const int m_nd, m_nt;
-      std::unique_ptr<model_path::actor> m_dp, m_cx;
+      std::unique_ptr<model_path::actor> m_dp, m_cx, m_xd;
       std::map<int, std::unique_ptr<stub>> m_stub;
       std::vector<std::unique_ptr<T_MAX_HEAP_NODE>> m_node;
       std::vector<int> m_clients;
@@ -1092,7 +1115,6 @@ namespace
       std::size_t m_step = 0;
       std::string m_dp_site = IDLE, m_cx_site = IDLE;
       int m_cancels_before = 0;
-      int m_scans = 0;	// DScan steps since the job's start
   };
 }
 

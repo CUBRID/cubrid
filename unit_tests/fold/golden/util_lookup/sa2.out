@@ -306,7 +306,4 @@ System parameters loaded by the server 'futil'
 [S ] enable_account_policy=n (n)
 [S ] oos_trigger_threshold=N (N)
 [S ] eager_receive_window_in_msecs=N (N)
-[S ] cas_access_control=n (n)
-[S ] cas_access_control_file="" ("")
-[S ] cas_access_control_default_allow=n (n)
 [S*] reserved_dba_clients=N (N)

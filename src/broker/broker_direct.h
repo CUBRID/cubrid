@@ -71,11 +71,16 @@ extern "C"
  * complete, absorbs health checks, then enqueues *job into the job queue */
   void brd_park_client (SOCKET clt_sock_fd, const T_MAX_HEAP_NODE * job);
 
-/* dispatch thread: takes ownership of the dequeued job's fd; hands the fd
+/* a database's lane thread: takes ownership of the job's fd; hands the fd
  * off to the dbname's server, or parks it in the database's wait list when
  * that server has no seat (never blocking another database's connections),
  * replies to the driver on failure.  Never returns the fd. */
   void brd_dispatch_job (T_MAX_HEAP_NODE * job);
+
+/* dispatch thread: takes ownership of the dequeued job's fd and gives it to the lane of its database, whose
+ * thread runs brd_dispatch_job, or refuses it when that database already holds JOB_QUEUE_SIZE connections or has
+ * no server socket.  Never waits on a server. */
+  void brd_route_job (T_MAX_HEAP_NODE * job);
 
 /* receiver thread, "QC" path: token in the reply's pid slot; anti-spoof by
  * client ip/port as today, and the session checks the session id the request carries (has_session_id) as
@@ -118,7 +123,7 @@ struct bridge_brd_entry
   std::uint64_t channel_gen;
 };
 
-extern bool bridge_brd_table (std::vector<bridge_brd_entry> *entries, int *slots, bool *pending);
+extern bool bridge_brd_table (std::vector<bridge_brd_entry> *entries, int *slots);
 extern bool bridge_brd_live (const char *db_name, std::uint64_t *generation);
 extern void bridge_brd_token_source (unsigned int (*source) (void));
 #endif

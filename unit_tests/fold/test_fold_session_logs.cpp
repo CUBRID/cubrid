@@ -40,7 +40,9 @@ namespace
 
   std::string brokers (const root &r)
   {
-    return r.broker_section ("FSLOG", LOGS, "MIN_NUM_APPL_SERVER=4\nMAX_NUM_APPL_SERVER=4\nSQL_LOG=ON\nSLOW_LOG=ON\n"
+    // ACCESS_CONTROL of the [broker] section: the lines before the first broker's
+    return "ACCESS_CONTROL=ON\nACCESS_CONTROL_FILE=" + (r.dir / "conf" / "b2_acl.txt").string () + "\n"
+	   + r.broker_section ("FSLOG", LOGS, "MIN_NUM_APPL_SERVER=4\nMAX_NUM_APPL_SERVER=4\nSQL_LOG=ON\nSLOW_LOG=ON\n"
 			     "LONG_QUERY_TIME=1\nACCESS_LOG=ON\nMAX_PREPARED_STMT_COUNT=10\nKEEP_CONNECTION=AUTO\n")
 	   + r.broker_section ("FSTLS", TLS, "MIN_NUM_APPL_SERVER=2\nMAX_NUM_APPL_SERVER=2\nSQL_LOG=ON\nSSL=ON\n"
 			       "DIRECT_HANDOFF_SSL_DB=" + r.db + "\n");
@@ -205,8 +207,8 @@ TEST_F (FoldSessionLogs, EverySessionWritesLogOfItsIndex)
   EXPECT_NE (sql_log (3).find ("4203"), std::string::npos);
 }
 
-// cas_access_control: a client address the file does not have is rejected and logged; after the
-// file names it and `cubrid server acl reload`, it is taken.
+// ACCESS_CONTROL of the broker's conf: a client address the file does not have is rejected and logged; after the
+// file names it and `cubrid broker acl reload`, it is taken.
 TEST_F (FoldSessionLogs, ClientAddressOutsideAccessFileIsRejected)
 {
   const std::string address = lan_address ();
@@ -232,7 +234,7 @@ TEST_F (FoldSessionLogs, ClientAddressOutsideAccessFileIsRejected)
   EXPECT_TRUE (has (read_file (log_dir () / "fslog.access.denied"), address + " .* " + R ().db + " dba REJECT"))
       << read_file (log_dir () / "fslog.access.denied");
   std::ofstream (R ().dir / "conf" / "b2_ip.txt") << address.substr (0, address.rfind ('.')) << ".*\n";
-  const auto reloaded = R ().run ({"cubrid", "server", "acl", "reload", R ().db});
+  const auto reloaded = R ().run ({"cubrid", "broker", "acl", "reload"});
   EXPECT_EQ (reloaded.status, 0) << reloaded.output;
   EXPECT_EQ (connect_from_lan ("SELECT 4402 FROM db_root"), "OK");
 }
@@ -388,13 +390,12 @@ TEST_F (FoldSessionLogs, BrokerCapsPreparedStatements)
 int
 main (int argc, char **argv)
 {
-  // the access control file lies in the root, whose path the conf names before the root exists
-  const fs::path dir = fs::path (env_or ("FOLD_TEST_RUN_DIR", ".")) / ("fslog-" + env_or ("FOLD_TEST_PORT", "0"));
-  auto *environment = new server_environment ("fslog", std::string (root::SESSION_PARAMETERS) + "ddl_audit_log=yes\n"
-					      "cas_access_control=yes\ncas_access_control_file=" + (dir / "conf" / "b2_acl.txt").string () + "\n", brokers);
+  auto *environment = new server_environment ("fslog", std::string (root::SESSION_PARAMETERS) + "ddl_audit_log=yes\n",
+					      brokers);
   environment->before_start = [] (root &r)
   {
-    std::ofstream (r.dir / "conf" / "b2_acl.txt") << "[%FSLOG]\n" << r.db << ":dba:b2_ip.txt\n";
+    std::ofstream (r.dir / "conf" / "b2_acl.txt") << "[%FSLOG]\n" << r.db << ":dba:" << (r.dir / "conf" / "b2_ip.txt").string ()
+						  << "\n";
     std::ofstream (r.dir / "conf" / "b2_ip.txt") << "10.9.9.9\n";
     // the SSL broker wants a private key only its owner reads
     const auto made = r.run ({"openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=fslog",

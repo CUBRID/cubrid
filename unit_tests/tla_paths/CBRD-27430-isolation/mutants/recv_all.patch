@@ -1,0 +1,13 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 339511f26a..ebaaca9a82 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -1630,7 +1630,7 @@ namespace brd
+     std::unique_lock<std::mutex> lock (race->mutex);
+     race->cv.wait (lock, [&race] ()
+     {
+-      return race->admitted || race->left == 0;
++      return race->left == 0;
+     });
+     return !race->admitted;
+   }

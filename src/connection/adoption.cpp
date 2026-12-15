@@ -578,12 +578,6 @@ namespace cubconn
       UNIT_TEST_STEP ("adopt.cleanup.cleared");
     }
 
-    void
-    acl_reload (void)
-    {
-      cas_server_acl_reload ();
-    }
-
     bool
     registry_session_begin (std::uint32_t token, cubthread::entry *thread_p)
     {

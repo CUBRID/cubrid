@@ -65,6 +65,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "adoption.hpp"
@@ -97,17 +98,12 @@ namespace brd
   static void
   brd_debug (const char *fmt, ...)
   {
-    static FILE *fp = NULL;
-    static bool tried = false;
-    if (!tried)
-      {
-	tried = true;
-	const char *path = getenv ("BRD_DEBUG_LOG");
-	if (path != NULL && path[0] != '\0')
-	  {
-	    fp = fopen (path, "a");
-	  }
-      }
+    /* opened once, by whichever thread logs first (the lanes of several databases log) */
+    static FILE *const fp = [] () -> FILE *
+    {
+      const char *path = getenv ("BRD_DEBUG_LOG");
+      return path != NULL && path[0] != '\0' ? fopen (path, "a") : NULL;
+    } ();
     if (fp == NULL)
       {
 	return;
@@ -351,12 +347,16 @@ namespace brd
     std::uint64_t channel_gen = 0;
   };
 
+  struct lane;
+
   struct manager
   {
     std::string broker_name;
     T_SHM_APPL_SERVER *shm = NULL;	/* the broker's conf, as broker_changer changes it */
     int shm_key = 0;
     std::string ssl_db;		/* DIRECT_HANDOFF_SSL_DB: where an SSL client that does not name its database goes */
+    /* connection_timeout of cubrid.conf, read once: the receiver's dial threads read it with no thread entry */
+    int connection_timeout = 5;
 
     /* broker_changer and broker reset reach the sessions through this socket */
     int control_fd = -1;
@@ -398,9 +398,6 @@ namespace brd
      * applies every transition in wire order — HANDOFF_ACK and RESYNC_REPLY entries admit (+1), SESSION_END
      * releases (-1), the channel's death drops its admissions */
     std::atomic<int> slots_used { 0 };
-    /* after this broker started, or a channel died, a server may run sessions the token table does not have, so
-     * every listening server is asked again (RESYNC) before the next handoff draws a token */
-    std::atomic<bool> resync_pending { true };
     std::mutex slots_mutex;
 
     /* channels + tokens.  Token values restart with every server process and
@@ -408,10 +405,27 @@ namespace brd
      * admitting channel */
     std::mutex channels_mutex;
     std::unordered_map<std::string, std::shared_ptr<channel>> channels;
-    std::mutex dial_mutex;	/* single-flight channel creation (codex F7) */
-    std::uint64_t next_channel_gen = 1;	/* dial_mutex */
+    /* single-flight channel creation per database (codex F7), so one server's dial holds up only its own database;
+     * an entry per database whose adoption socket existed (channels_mutex) */
+    std::unordered_map<std::string, std::unique_ptr<std::mutex>> dial_mutexes;
+    std::atomic<std::uint64_t> next_channel_gen { 1 };
+
+    /* per database, the thread that hands its connections off and the jobs it has yet to take (lanes_mutex) */
+    std::mutex lanes_mutex;
+    std::unordered_map<std::string, std::unique_ptr<lane>> lanes;
     std::mutex tokens_mutex;
     std::unordered_multimap<unsigned int, token_info> tokens;
+    /* tokens_mutex: the tokens the lanes drew whose HANDOFF has no answer yet: two lanes never draw one token */
+    std::unordered_set<unsigned int> drawing;
+  };
+
+  /* the dispatch of one database: its server's dial, re-sync and handoff replies hold up only these jobs */
+  struct lane
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<T_MAX_HEAP_NODE> jobs;
+    int busy = 0;		/* a job taken and not yet handed, refused or put to wait */
   };
 
   static manager *brd_Manager = NULL;
@@ -535,11 +549,19 @@ namespace brd
 	  }
 	token &= 0x7FFFFFFF;
 	std::lock_guard<std::mutex> guard (m.tokens_mutex);
-	if (token != 0 && m.tokens.count (token) == 0)
+	if (token != 0 && m.tokens.count (token) == 0 && m.drawing.insert (token).second)
 	  {
 	    return token;
 	  }
       }
+  }
+
+  /* the HANDOFF of a drawn token was answered (an ACK's token is in the table already) or failed */
+  static void
+  tokens_undraw (manager &m, unsigned int token)
+  {
+    std::lock_guard<std::mutex> guard (m.tokens_mutex);
+    m.drawing.erase (token);
   }
 
   /* a session the server reported on this channel: a HANDOFF_ACK or a
@@ -961,13 +983,8 @@ namespace brd
     UNIT_TEST_STEP ("brd.reader.dropped");
     if (published)
       {
+	/* the server is dialed and re-synced again by the next connection of its own database */
 	seat_wake (*m, ch->db_name, 0, true);
-      }
-    if (published)
-      {
-	/* a dial that got no answer leaves the flag alone: its server is asked again by its own next client,
-	 * not by every client of the other databases */
-	m->resync_pending.store (true);
       }
   }
 
@@ -1110,11 +1127,15 @@ namespace brd
     int timeout = CHANNEL_REPLY_TIMEOUT_SEC;
     if (op == adopt::msg_op::HELLO || op == adopt::msg_op::RESYNC || op == adopt::msg_op::HANDOFF)
       {
-	timeout = prm_get_integer_value (PRM_ID_TCP_CONNECTION_TIMEOUT);
+	timeout = brd_Manager != NULL ? brd_Manager->connection_timeout : prm_get_integer_value (PRM_ID_TCP_CONNECTION_TIMEOUT);
       }
     auto replied = [&ch] { return ch.reply_ready || ch.dead.load (); };
 
     std::unique_lock<std::mutex> lock (ch.reply_mutex);
+    if (UNIT_TEST_CHOICE ("isl.chan.park", ch.db_name.c_str (), false))
+      {
+	UNIT_TEST_STEP_UNLOCKED ("isl.chan.wait", ch.reply_mutex.native_handle ());
+      }
     if (timeout < 0)
       {
 	ch.reply_cv.wait (lock, replied);
@@ -1189,9 +1210,24 @@ namespace brd
   static std::shared_ptr<channel>
   channel_get_or_dial (manager &m, const std::string &db_name)
   {
-    /* single-flight: without this, two threads can dial the same db, apply
-     * RESYNC accounting twice, and orphan one live channel (codex F7) */
-    std::lock_guard<std::mutex> dial_guard (m.dial_mutex);
+    /* single-flight per database: without this, two threads can dial the same db, apply RESYNC accounting twice,
+     * and orphan one live channel (codex F7) */
+    std::mutex *dial_mutex;
+    {
+      std::lock_guard<std::mutex> guard (m.channels_mutex);
+      auto it = m.channels.find (db_name);
+      if (it != m.channels.end () && !it->second->dead.load ())
+	{
+	  return it->second;
+	}
+      std::unique_ptr<std::mutex> &slot = m.dial_mutexes[db_name];
+      if (slot == NULL)
+	{
+	  slot.reset (new std::mutex ());
+	}
+      dial_mutex = slot.get ();
+    }
+    std::lock_guard<std::mutex> dial_guard (*dial_mutex);
 
     {
       std::lock_guard<std::mutex> guard (m.channels_mutex);
@@ -1493,11 +1529,11 @@ namespace brd
     config_path (config.access_log_file, sizeof (config.access_log_file), shm->access_log_file);
   }
 
-  /* a channel to every server that listens on this host: one whose sessions outlived this broker's restart, or
-   * its channel's death, is in the token table again (RESYNC) */
-  static void
-  dial_listening_servers (manager &m)
+  /* the databases whose server has an adoption socket on this host */
+  static std::vector<std::string>
+  listening_databases (void)
   {
+    std::vector<std::string> names;
     std::string socket_prefix = adoption_socket_path ("");
     const std::size_t slash = socket_prefix.rfind ('/');
     const std::string directory = socket_prefix.substr (0, slash);
@@ -1512,51 +1548,93 @@ namespace brd
 	    if (std::strncmp (entry->d_name, prefix.c_str (), prefix.size ()) == 0
 		&& entry->d_name[prefix.size ()] != '\0')
 	      {
-		/* a socket nobody listens on is a server that stopped: it holds no session */
-		(void) channel_get_or_dial (m, entry->d_name + prefix.size ());
+		names.push_back (entry->d_name + prefix.size ());
 	      }
 	  }
 	closedir (dir);
       }
+    return names;
+  }
+
+  /* a channel to every server that listens on this host: one whose sessions outlived this broker's restart, or
+   * its channel's death, is in the token table again (RESYNC).  A socket nobody listens on is a server that
+   * stopped: it holds no session. */
+  static void
+  dial_listening_servers (manager &m)
+  {
+    for (const std::string &name : listening_databases ())
+      {
+	(void) channel_get_or_dial (m, name);
+      }
   }
 
   /* True when no server on this host would take a session of this broker: every server it has a channel to
-   * refuses its type, or none listens.  With no channel the listening servers are dialed first: one may have
-   * started since the last client.  A server that takes the type makes it false whatever database the client
-   * will name: that is known only after the ack. */
+   * refuses its type, or none listens.  With no channel the listening servers are dialed, all at once: one may
+   * have started since the last client, and a server that does not answer holds up only its own dial.  A server
+   * that takes the type makes it false whatever database the client will name: that is known only after the ack. */
   static bool
   no_server_admits (manager &m)
   {
     const std::uint32_t mine = adopt::admission_type_bit (m.shm->access_mode, m.shm->replica_only_flag);
-
-    for (int pass = 0; pass < 2; pass++)
-      {
-	bool any = false;
+    {
+      bool any = false;
+      std::lock_guard<std::mutex> guard (m.channels_mutex);
+      for (const auto &pair : m.channels)
 	{
-	  std::lock_guard<std::mutex> guard (m.channels_mutex);
-	  for (const auto &pair : m.channels)
+	  if (pair.second->dead.load ())
 	    {
-	      if (pair.second->dead.load ())
-		{
-		  continue;
-		}
-	      if ((pair.second->refused_types.load () & mine) == 0)
-		{
-		  return false;
-		}
-	      any = true;
+	      continue;
 	    }
+	  if ((pair.second->refused_types.load () & mine) == 0)
+	    {
+	      return false;
+	    }
+	  any = true;
 	}
-	if (any)
+      if (any)
+	{
+	  return true;
+	}
+    }
+
+    struct dial_race
+    {
+      std::mutex mutex;
+      std::condition_variable cv;
+      std::size_t left = 0;
+      bool admitted = false;
+    };
+    const std::vector<std::string> names = listening_databases ();
+    std::shared_ptr<dial_race> race = std::make_shared<dial_race> ();
+    race->left = names.size ();
+    manager *mp = &m;
+    for (const std::string &name : names)
+      {
+	auto dial = [mp, race, name, mine] ()
+	{
+	  std::shared_ptr<channel> ch = channel_get_or_dial (*mp, name);
+	  const bool takes = ch != NULL && (ch->refused_types.load () & mine) == 0;
+	  std::lock_guard<std::mutex> guard (race->mutex);
+	  race->left--;
+	  race->admitted = race->admitted || takes;
+	  race->cv.notify_all ();
+	};
+	try
 	  {
-	    return true;
+	    std::thread (dial).detach ();
 	  }
-	if (pass == 0)
+	catch (const std::exception &)
 	  {
-	    dial_listening_servers (m);
+	    dial ();
 	  }
       }
-    return true;
+    UNIT_TEST_STEP ("isl.recv.dialing");
+    std::unique_lock<std::mutex> lock (race->mutex);
+    race->cv.wait (lock, [&race] ()
+    {
+      return race->admitted || race->left == 0;
+    });
+    return !race->admitted;
   }
 
   /* An SSL driver's health check names no database and any server answers it inside TLS (driver_session.cpp):
@@ -1580,6 +1658,21 @@ namespace brd
       }
     return HEALTH_CHECK_DUMMY_DB;
   }
+  /* the server reads an SSL driver's health check inside TLS and checks only the name it was routed by (HANDOFF):
+   * the dummy name in db_info becomes that route.  True when it did. */
+  static bool
+  route_ssl_health_check (manager &m, const char *driver_info, char *db_info)
+  {
+    if (!IS_SSL_CLIENT (driver_info) || strncmp (db_info, HEALTH_CHECK_DUMMY_DB, SRV_CON_DBNAME_SIZE) != 0)
+      {
+	return false;
+      }
+    const std::string route = ssl_health_check_db (m);
+    std::memset (db_info, 0, SRV_CON_DBNAME_SIZE);
+    std::strncpy (db_info, route.c_str (), SRV_CON_DBNAME_SIZE);
+    return true;
+  }
+
 
   /* A change or a reset goes to every server that may hold a session of this broker: the channels it has,
    * and the servers whose sessions outlived this broker's restart and to which no client was routed since.
@@ -1875,6 +1968,7 @@ brd_init (const char *broker_name, T_SHM_APPL_SERVER *shm_appl, int shm_key, con
     {
       (void) sysprm_load_and_init (NULL, NULL, SYSPRM_IGNORE_INTL_PARAMS);
     }
+  m->connection_timeout = prm_get_integer_value (PRM_ID_TCP_CONNECTION_TIMEOUT);
 
   m->peek_thread = std::thread (peek_thread_run, m);
   brd_Manager = m;
@@ -2007,6 +2101,7 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
   }
   if (pj == NULL)
     {
+      brd_debug ("dispatch job=%d: no db_info", job->id);
       reject_client (*m, job->clt_sock_fd, CAS_ER_FREE_SERVER, job->driver_info);
       close (job->clt_sock_fd);
       return;
@@ -2020,22 +2115,11 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
 
   UNIT_TEST_STEP ("brd.disp.start");
 
-  /* the channels first: a RESYNC may admit survivors of a broker restart or of a dead channel, of this
-   * database or of another, and the token drawn below must be none of theirs */
-  const bool rescan = m->resync_pending.exchange (false);
-  UNIT_TEST_STEP ("tok.disp.flagged");
-  if (rescan)
+  /* only this database's server is dialed and re-synced (its channel's RESYNC): a server of another database
+   * that has not been re-synced since this broker started may hold a session with the token drawn below */
+  if (route_ssl_health_check (*m, job->driver_info, pj->db_info))
     {
-      dial_listening_servers (*m);
-      UNIT_TEST_STEP ("tok.scan.done");
-    }
-  if (IS_SSL_CLIENT (job->driver_info) && std::strcmp (db_name, HEALTH_CHECK_DUMMY_DB) == 0)
-    {
-      /* the server reads the health check inside TLS and checks only the name it was routed by (HANDOFF) */
-      const std::string route = ssl_health_check_db (*m);
-      std::memset (pj->db_info, 0, SRV_CON_DBNAME_SIZE);
-      std::strncpy (pj->db_info, route.c_str (), SRV_CON_DBNAME_SIZE);
-      std::snprintf (db_name, sizeof (db_name), "%s", route.c_str ());
+      std::snprintf (db_name, sizeof (db_name), "%.*s", SRV_CON_DBNAME_SIZE, pj->db_info);
     }
   std::shared_ptr<channel> ch = channel_get_or_dial (*m, db_name);
   if (UNIT_TEST_CHOICE ("disp.server_down", m, false) || ch == NULL)
@@ -2124,6 +2208,7 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
       handoff_result = channel_request (*ch, adopt::msg_op::HANDOFF, &body, sizeof (body), NULL, 0,
 				       job->clt_sock_fd, &reply_header, reply_body, sizeof (reply_body),
 				       &fd_transferred);
+      tokens_undraw (*m, body.token);
       /* a session of another broker, or of a DIRECT_CONNECT, has the token on that server: it closed its copy of
        * the connection, and the handoff goes again with another token */
       adopt::reject_body reject = { 0, 0 };
@@ -2164,7 +2249,7 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
 	  int zero = 0;
 	  (void) send_all (job->clt_sock_fd, &zero, sizeof (int));
 	}
-      m->shm->brd_num_handoffs++;	/* the dispatch thread only */
+      __atomic_add_fetch (&m->shm->brd_num_handoffs, 1, __ATOMIC_RELAXED);	/* the lanes of every database */
       close (job->clt_sock_fd);	/* the server owns the connection now */
       if (pj->waiting)
 	{
@@ -2189,6 +2274,144 @@ brd_dispatch_job (T_MAX_HEAP_NODE *job)
 
   /* shutting down, a malformed handoff, or no seat by the deadline — a negative ACK proves no session was
    * started, so the driver gets the retryable error */
+  brd_debug ("handoff db=%s: refused op=%u reason=%d last=%d", db_name, reply_header.op, reject.reason, pj->last);
+  reject_client (*m, job->clt_sock_fd, CAS_ER_FREE_SERVER, job->driver_info);
+  close (job->clt_sock_fd);
+}
+
+/* the lane takes its next job (waiting for one, or false when it has none) and hands it off */
+static bool
+lane_dispatch_one (lane *ln, bool wait)
+{
+  T_MAX_HEAP_NODE job;
+  {
+    std::unique_lock<std::mutex> lock (ln->mutex);
+    if (wait)
+      {
+	ln->cv.wait (lock, [ln] ()
+	{
+	  return !ln->jobs.empty ();
+	});
+      }
+    else if (ln->jobs.empty ())
+      {
+	return false;
+      }
+    job = ln->jobs.front ();
+    ln->jobs.pop_front ();
+    ln->busy = 1;
+  }
+  brd_dispatch_job (&job);
+  std::lock_guard<std::mutex> guard (ln->mutex);
+  ln->busy = 0;
+  return true;
+}
+
+/* a lane's thread: it takes its database's jobs one at a time, for the broker's life */
+static void
+lane_run (lane *ln)
+{
+  for (;;)
+    {
+      (void) lane_dispatch_one (ln, true);
+    }
+}
+
+void
+brd_route_job (T_MAX_HEAP_NODE *job)
+{
+  manager *m = brd_Manager;
+  if (m == NULL)
+    {
+      return;
+    }
+
+  char db_name[SRV_CON_DBNAME_SIZE + 1];
+  bool counted;
+  {
+    std::lock_guard<std::mutex> guard (m->db_info_mutex);
+    auto it = m->db_info_by_job.find (job->id);
+    if (it == m->db_info_by_job.end ())
+      {
+	brd_dispatch_job (job);	/* refuses it at once */
+	return;
+      }
+    pending_job &pj = *it->second;
+    (void) route_ssl_health_check (*m, job->driver_info, pj.db_info);
+    std::snprintf (db_name, sizeof (db_name), "%.*s", SRV_CON_DBNAME_SIZE, pj.db_info);
+    /* one that waited for a seat, or came back from its login, was counted when it arrived */
+    counted = !pj.waiting && !pj.normal_seat_only;
+  }
+
+  /* a database whose server has no adoption socket gets no lane: a lane per name a client sends would have no
+   * bound */
+  lane *ln = NULL;
+  {
+    std::lock_guard<std::mutex> guard (m->lanes_mutex);
+    auto it = m->lanes.find (db_name);
+    if (it != m->lanes.end ())
+      {
+	ln = it->second.get ();
+      }
+  }
+  if (ln == NULL)
+    {
+      if (access (adoption_socket_path (db_name).c_str (), F_OK) != 0)
+	{
+	  {
+	    std::lock_guard<std::mutex> guard (m->db_info_mutex);
+	    m->db_info_by_job.erase (job->id);
+	  }
+	  reject_client_no_server (*m, job->clt_sock_fd, db_name, job->driver_info);
+	  close (job->clt_sock_fd);
+	  return;
+	}
+      std::lock_guard<std::mutex> guard (m->lanes_mutex);
+      std::unique_ptr<lane> &slot = m->lanes[db_name];
+      if (slot == NULL)
+	{
+	  std::unique_ptr<lane> made (new lane ());
+	  try
+	    {
+	      /* a unit test's lane is an actor of the test (bridge_brd_lane_run_one) */
+	      if (!UNIT_TEST_CHOICE ("isl.route.no_thread", m, false))
+		{
+		  std::thread (lane_run, made.get ()).detach ();
+		}
+	    }
+	  catch (const std::exception &)
+	    {
+	      m->lanes.erase (db_name);
+	      brd_dispatch_job (job);	/* shortcut: dispatched here when no thread can be made */
+	      return;
+	    }
+	  slot = std::move (made);
+	}
+      ln = slot.get ();
+    }
+
+  /* JOB_QUEUE_SIZE bounds the connections one database holds: those its lane has and those waiting for a seat */
+  std::size_t waiting = 0;
+  if (counted)
+    {
+      std::lock_guard<std::mutex> guard (m->waits_mutex);
+      auto it = m->waits.find (db_name);
+      waiting = it == m->waits.end () ? 0 : it->second.jobs.size ();
+    }
+  {
+    std::lock_guard<std::mutex> guard (ln->mutex);
+    if (!counted || ln->jobs.size () + ln->busy + waiting < (std::size_t) m->job_queue_size)
+      {
+	ln->jobs.push_back (*job);
+	ln->cv.notify_one ();
+	return;
+      }
+  }
+  brd_debug ("route db=%s: %d connections held", db_name, m->job_queue_size);
+  {
+    std::lock_guard<std::mutex> guard (m->db_info_mutex);
+    m->db_info_by_job.erase (job->id);
+  }
   reject_client (*m, job->clt_sock_fd, CAS_ER_FREE_SERVER, job->driver_info);
   close (job->clt_sock_fd);
 }
@@ -2467,14 +2690,45 @@ bridge_brd_reset_broker (void)
     }
 }
 
-/* whether the next dispatch dials every listening server first (a started broker's re-sync) */
-void
-bridge_brd_resync_pending (bool pending)
+/* the receiver's question before the ack: true when a server would take a session of this broker */
+bool
+bridge_brd_admits (void)
 {
-  if (brd::brd_Manager != NULL)
+  return brd::brd_Manager != NULL && !brd::no_server_admits (*brd::brd_Manager);
+}
+
+/* the lane of the database takes its next job and hands it off; false when it has none (or no lane) */
+bool
+bridge_brd_lane_run_one (const char *db_name)
+{
+  brd::manager *m = brd::brd_Manager;
+  brd::lane *ln = NULL;
+  if (m != NULL)
     {
-      brd::brd_Manager->resync_pending.store (pending);
+      std::lock_guard<std::mutex> guard (m->lanes_mutex);
+      auto it = m->lanes.find (db_name);
+      ln = it == m->lanes.end () ? NULL : it->second.get ();
     }
+  return ln != NULL && lane_dispatch_one (ln, false);
+}
+
+/* the jobs the database's lane has, the one it holds included */
+int
+bridge_brd_lane_held (const char *db_name)
+{
+  brd::manager *m = brd::brd_Manager;
+  if (m == NULL)
+    {
+      return 0;
+    }
+  std::lock_guard<std::mutex> guard (m->lanes_mutex);
+  auto it = m->lanes.find (db_name);
+  if (it == m->lanes.end ())
+    {
+      return 0;
+    }
+  std::lock_guard<std::mutex> lane_guard (it->second->mutex);
+  return (int) it->second->jobs.size () + it->second->busy;
 }
 
 /* a driver's job as the peek thread leaves it for the dispatch: its db_info stored under the job's id */
@@ -2583,9 +2837,9 @@ bridge_brd_token_source (unsigned int (*source) (void))
   brd::token_source = source;
 }
 
-/* the broker's token table, its slot count and whether the next dispatch re-syncs, each under its own lock */
+/* the broker's token table and its slot count, each under its own lock */
 bool
-bridge_brd_table (std::vector<bridge_brd_entry> *entries, int *slots, bool *pending)
+bridge_brd_table (std::vector<bridge_brd_entry> *entries, int *slots)
 {
   brd::manager *m = brd::brd_Manager;
   if (m == NULL)
@@ -2593,7 +2847,6 @@ bridge_brd_table (std::vector<bridge_brd_entry> *entries, int *slots, bool *pend
       return false;
     }
   *slots = m->slots_used.load ();
-  *pending = m->resync_pending.load ();
   entries->clear ();
   std::lock_guard<std::mutex> guard (m->tokens_mutex);
   for (const auto &pair : m->tokens)
