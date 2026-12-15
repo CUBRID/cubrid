@@ -235,6 +235,19 @@ namespace cubvector
       return false;
     }
 
+    struct split_storage_stats
+    {
+      uint8_t storage_format_ver = 1; /* 1=single _graph table, 2=split _vec (immutable) + _graph (edges) */
+      bool split_vec_table = false;
+      uint64_t split_vec_writes = 0;
+      uint64_t split_edge_only_updates = 0;
+    };
+
+    virtual void get_split_storage_stats (split_storage_stats &out_stats) const noexcept
+    {
+      out_stats = split_storage_stats{};
+    }
+
     virtual void invalidate_local_cache () noexcept
     {
     }
@@ -245,10 +258,15 @@ namespace cubvector
     }
 
     /* Return resolved auxiliary column IDs for lightweight single-attribute RECDES extraction. */
-    virtual bool get_aux_attr_ids (int &out_meta_blob_attr, int &out_graph_key_attr) const noexcept
+    virtual bool get_aux_attr_ids (int &out_meta_blob_attr, int &out_graph_key_attr,
+				   int *out_vec_id_attr = nullptr) const noexcept
     {
       out_meta_blob_attr = -1;
       out_graph_key_attr = -1;
+      if (out_vec_id_attr != nullptr)
+	{
+	  *out_vec_id_attr = -1;
+	}
       return false;
     }
   };

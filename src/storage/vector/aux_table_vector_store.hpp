@@ -35,6 +35,7 @@
 #error Belongs to server module
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
+#include "heap_file.h"
 #include "oid.h"
 #include "storage_common.h"
 #include "vector_index_store.hpp"
@@ -66,6 +67,14 @@ namespace cubvector
     ATTR_ID graph_key_attr = 0;
     ATTR_ID graph_rowoid_attr = 1;
     ATTR_ID graph_blob_attr = 2;
+
+    /* Stage 3 (storage_format_ver=2): optional immutable write-once vector table (__cub_vec_<id>_vec). */
+    bool has_split_vec_table = false;
+    OID vec_cls_oid = OID_INITIALIZER;
+    HFID vec_hfid = HFID_INITIALIZER;
+    BTID vec_pk_btid = BTID_INITIALIZER;
+    ATTR_ID vec_id_attr = 0;
+    ATTR_ID vec_blob_attr = 1;
   };
 
   class AuxTableVectorStore final : public IVectorIndexStore
@@ -140,10 +149,14 @@ namespace cubvector
     /* Bulk-upsert nodes and optionally return (node_key, physical_oid) pairs for DirectPage v2. */
     int bulk_upsert_nodes_returning_oids (cubthread::entry *thread_p,
 					  const std::vector<hnsw_node_record> &nodes,
-					  std::vector<std::pair<int64_t, OID>> *out_slot_oids) noexcept;
+					  std::vector<std::pair<int64_t, OID>> *out_slot_oids,
+					  std::vector<std::pair<int64_t, OID>> *out_vec_slot_oids = nullptr) noexcept;
+
+    /* Helper for deriving immutable _vec table name from _graph table name. */
+    static std::string derive_vec_table_name (const char *graph_table_name);
 
     /* Helper for resolving auxiliary table OID/HFID/BTID handles by table name on the server.
-     * OPT-3: allow_deferred_graph_btids permits NULL graph PK/UNIQUE BTIDs during heap-only bulk load;
+     * OPT-3: allow_deferred_graph_btids permits NULL graph/vec PK/UNIQUE BTIDs during heap-only bulk load;
      * ensure_graph_btids_resolved() lazily populates them once after deferred DDL creates the B+Trees. */
     static int resolve_handles (cubthread::entry *thread_p, uint64_t index_id,
 				const char *meta_table_name, const char *graph_table_name,
@@ -152,12 +165,29 @@ namespace cubvector
 
     void invalidate_local_cache () noexcept override;
 
-    bool get_aux_attr_ids (int &out_meta_blob_attr, int &out_graph_key_attr) const noexcept override
+    void get_split_storage_stats (split_storage_stats &out_stats) const noexcept override;
+
+    bool get_aux_attr_ids (int &out_meta_blob_attr, int &out_graph_key_attr,
+			   int *out_vec_id_attr = nullptr) const noexcept override
     {
       out_meta_blob_attr = static_cast<int> (handles_.meta_blob_attr);
       out_graph_key_attr = static_cast<int> (handles_.graph_key_attr);
+      if (out_vec_id_attr != nullptr)
+	{
+	  *out_vec_id_attr = handles_.has_split_vec_table ? static_cast<int> (handles_.vec_id_attr) : -1;
+	}
       return out_meta_blob_attr >= 0 && out_graph_key_attr >= 0;
     }
+
+    /* Read immutable level-0 vector payload from split _vec table by node_id PK. */
+    int read_vec_payload (cubthread::entry *thread_p, node_id_t node_id, hnsw_node_record &io_node,
+			  OID *out_vec_oid = nullptr) noexcept;
+
+    /* Direct slotted-page read of immutable level-0 vector payload from split _vec table by OID. */
+    int read_vec_payload_by_oid (cubthread::entry *thread_p, const OID &vec_slot_oid,
+				 node_id_t expected_id, HEAP_SCANCACHE &scan_cache,
+				 HEAP_CACHE_ATTRINFO &attr_info, std::vector<char> &rec_buf,
+				 hnsw_node_record &io_node, bool &out_found) noexcept;
 
     /* Canonical (level, node_id) 64-bit sort key for graph PK. */
     static int64_t pack_node_key (int16_t level, node_id_t node_id) noexcept
@@ -176,21 +206,31 @@ namespace cubvector
     static bool deserialize_meta (const uint8_t *data, size_t len, vector_index_meta &out) noexcept;
     static bool deserialize_meta_epoch (const uint8_t *data, size_t len, uint64_t &out_epoch) noexcept;
     static void serialize_node (const hnsw_node_record &node, int16_t max_level_hint, std::vector<uint8_t> &out);
+    static void serialize_node_edge_only (const hnsw_node_record &node, int16_t max_level_hint,
+					  std::vector<uint8_t> &out);
     static bool deserialize_node (const uint8_t *data, size_t len, hnsw_node_record &out,
 				  int16_t *out_max_level_hint = nullptr) noexcept;
+    static void serialize_vec_payload (float q_min, float q_scale, const std::vector<uint8_t> &vec_bytes,
+				       std::vector<uint8_t> &out);
+    static bool deserialize_vec_payload (const uint8_t *data, size_t len, float &out_q_min, float &out_q_scale,
+					 std::vector<uint8_t> &out_vec_bytes) noexcept;
 
     /* Lightweight single-column RECDES extractors for incremental HA standby invalidation. */
     static bool extract_graph_node_key_from_recdes (cubthread::entry *thread_p, const OID &graph_cls_oid,
 						    ATTR_ID graph_key_attr, const OID &inst_oid, RECDES *recdes,
 						    int16_t &out_level, node_id_t &out_node_id) noexcept;
+    static bool extract_vec_node_id_from_recdes (cubthread::entry *thread_p, const OID &vec_cls_oid,
+						 ATTR_ID vec_id_attr, const OID &inst_oid, RECDES *recdes,
+						 node_id_t &out_node_id) noexcept;
     static bool extract_meta_epoch_from_recdes (cubthread::entry *thread_p, const OID &meta_cls_oid,
 						ATTR_ID meta_blob_attr, const OID &inst_oid, RECDES *recdes,
 						uint64_t &out_version_epoch) noexcept;
 
-    /* Lazily resolves deferred OPT-3 graph PK/UNIQUE BTIDs (safe for concurrent callers). */
+    /* Lazily resolves deferred OPT-3 graph/vec PK/UNIQUE BTIDs (safe for concurrent callers). */
     int ensure_graph_btids_resolved (cubthread::entry *thread_p,
 				     BTID *out_pk_btid = nullptr,
-				     BTID *out_rowoid_btid = nullptr) noexcept;
+				     BTID *out_rowoid_btid = nullptr,
+				     BTID *out_vec_pk_btid = nullptr) noexcept;
 
   private:
     aux_table_handles handles_;
@@ -198,6 +238,13 @@ namespace cubvector
     bool graph_btids_ready_ = false;
     std::atomic<int64_t> next_node_id_{1};
     std::atomic<bool> next_node_id_inited_{false};
+    std::atomic<uint64_t> split_vec_writes_{0};
+    std::atomic<uint64_t> split_edge_only_updates_{0};
+
+    int insert_vec_row_internal (cubthread::entry *thread_p, node_id_t node_id, float q_min, float q_scale,
+				 const std::vector<uint8_t> &vec_bytes, HEAP_SCANCACHE *existing_sc = nullptr,
+				 HEAP_CACHE_ATTRINFO *existing_ai = nullptr,
+				 OID *out_vec_oid = nullptr) noexcept;
 
     int upsert_graph_row_internal (cubthread::entry *thread_p, const hnsw_node_record &node,
 				   int16_t max_level_hint, bool clear_row_oid,

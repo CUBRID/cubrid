@@ -517,6 +517,10 @@ namespace cubvector
 	      {
 		aux_oid_to_ref_.erase (pack_oid (h->meta_cls_oid));
 	      }
+	    if (!OID_ISNULL (&h->vec_cls_oid))
+	      {
+		aux_oid_to_ref_.erase (pack_oid (h->vec_cls_oid));
+	      }
 	    if (!OID_ISNULL (&h->graph_cls_oid))
 	      {
 		aux_oid_to_ref_.erase (pack_oid (h->graph_cls_oid));
@@ -536,11 +540,15 @@ namespace cubvector
 
     if (!OID_ISNULL (&handle->meta_cls_oid))
       {
-	aux_oid_to_ref_[pack_oid (handle->meta_cls_oid)] = AuxTableRef { handle->index_id, true };
+	aux_oid_to_ref_[pack_oid (handle->meta_cls_oid)] = AuxTableRef { handle->index_id, AuxTableKind::META };
+      }
+    if (!OID_ISNULL (&handle->vec_cls_oid))
+      {
+	aux_oid_to_ref_[pack_oid (handle->vec_cls_oid)] = AuxTableRef { handle->index_id, AuxTableKind::VEC };
       }
     if (!OID_ISNULL (&handle->graph_cls_oid))
       {
-	aux_oid_to_ref_[pack_oid (handle->graph_cls_oid)] = AuxTableRef { handle->index_id, false };
+	aux_oid_to_ref_[pack_oid (handle->graph_cls_oid)] = AuxTableRef { handle->index_id, AuxTableKind::GRAPH };
       }
     has_any_index_.store (true, std::memory_order_release);
   }
@@ -715,6 +723,7 @@ namespace cubvector
 	      }
 
 	    COPY_OID (&h->meta_cls_oid, &aux.meta_cls_oid);
+	    COPY_OID (&h->vec_cls_oid, &aux.vec_cls_oid);
 	    COPY_OID (&h->graph_cls_oid, &aux.graph_cls_oid);
 	    if (h->is_sparse)
 	      {
@@ -815,6 +824,7 @@ namespace cubvector
 	handle->graph_table = graph_table ? graph_table : "";
 	handle->class_oid = class_oid;
 	COPY_OID (&handle->meta_cls_oid, &aux.meta_cls_oid);
+	COPY_OID (&handle->vec_cls_oid, &aux.vec_cls_oid);
 	COPY_OID (&handle->graph_cls_oid, &aux.graph_cls_oid);
 	handle->attr_id = attr_id;
 	handle->dim = dim;
@@ -1530,6 +1540,14 @@ namespace cubvector
 		return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
 	      }
 	  }
+	if (thread_p != nullptr && !OID_ISNULL (&handle->vec_cls_oid))
+	  {
+	    if (lock_object (thread_p, &handle->vec_cls_oid, oid_Root_class_oid, SCH_M_LOCK, LK_UNCOND_LOCK)
+		!= LK_GRANTED)
+	      {
+		return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+	      }
+	  }
 	if (thread_p != nullptr && !OID_ISNULL (&handle->graph_cls_oid))
 	  {
 	    if (lock_object (thread_p, &handle->graph_cls_oid, oid_Root_class_oid, SCH_M_LOCK, LK_UNCOND_LOCK)
@@ -1587,6 +1605,7 @@ namespace cubvector
 	{
 	  std::unique_lock<std::shared_mutex> reg_lock (reg_mu_);
 	  COPY_OID (&swap_rec.old_meta_cls_oid, &handle->meta_cls_oid);
+	  COPY_OID (&swap_rec.old_vec_cls_oid, &handle->vec_cls_oid);
 	  COPY_OID (&swap_rec.old_graph_cls_oid, &handle->graph_cls_oid);
 	  swap_rec.old_meta_table = handle->meta_table;
 	  swap_rec.old_graph_table = handle->graph_table;
@@ -1596,14 +1615,23 @@ namespace cubvector
 	    {
 	      aux_oid_to_ref_.erase (pack_oid (handle->meta_cls_oid));
 	    }
+	  if (!OID_ISNULL (&handle->vec_cls_oid))
+	    {
+	      aux_oid_to_ref_.erase (pack_oid (handle->vec_cls_oid));
+	    }
 	  if (!OID_ISNULL (&handle->graph_cls_oid))
 	    {
 	      aux_oid_to_ref_.erase (pack_oid (handle->graph_cls_oid));
 	    }
 	  COPY_OID (&handle->meta_cls_oid, &shadow_aux.meta_cls_oid);
+	  COPY_OID (&handle->vec_cls_oid, &shadow_aux.vec_cls_oid);
 	  COPY_OID (&handle->graph_cls_oid, &shadow_aux.graph_cls_oid);
-	  aux_oid_to_ref_[pack_oid (handle->meta_cls_oid)] = AuxTableRef { index_id, true };
-	  aux_oid_to_ref_[pack_oid (handle->graph_cls_oid)] = AuxTableRef { index_id, false };
+	  aux_oid_to_ref_[pack_oid (handle->meta_cls_oid)] = AuxTableRef { index_id, AuxTableKind::META };
+	  if (!OID_ISNULL (&handle->vec_cls_oid))
+	    {
+	      aux_oid_to_ref_[pack_oid (handle->vec_cls_oid)] = AuxTableRef { index_id, AuxTableKind::VEC };
+	    }
+	  aux_oid_to_ref_[pack_oid (handle->graph_cls_oid)] = AuxTableRef { index_id, AuxTableKind::GRAPH };
 	  handle->meta_table = shadow_meta_table;
 	  handle->graph_table = shadow_graph_table;
 	  handle->version_epoch.store (meta.version_epoch, std::memory_order_release);
@@ -1720,6 +1748,10 @@ namespace cubvector
 	    if (!OID_ISNULL (&target->meta_cls_oid))
 	      {
 		aux_oid_to_ref_.erase (pack_oid (target->meta_cls_oid));
+	      }
+	    if (!OID_ISNULL (&target->vec_cls_oid))
+	      {
+		aux_oid_to_ref_.erase (pack_oid (target->vec_cls_oid));
 	      }
 	    if (!OID_ISNULL (&target->graph_cls_oid))
 	      {
@@ -2402,6 +2434,8 @@ namespace cubvector
 
 	IVectorIndexStore::direct_page_stats dp_stats;
 	const bool has_dp = h_store->get_direct_page_stats (dp_stats);
+	IVectorIndexStore::split_storage_stats split_stats;
+	h_store->get_split_storage_stats (split_stats);
 	const uint16_t pq_sub = (meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ())
 				? meta.pq_codebook->m_sub () : 0;
 	const double pq_ratio = (meta.pq_codebook != nullptr && meta.pq_codebook->is_valid ())
@@ -2412,7 +2446,10 @@ namespace cubvector
 	format_json (out_json,
 		     "{\"found\":true,\"index_id\":%llu,\"index_name\":\"%s\","
 		     "\"index_type\":\"HNSW\",\"dim\":%u,\"metric\":\"%s\",\"quantization\":\"%s\","
-		     "\"storage_version\":%u,\"storage_backend\":\"%s\",\"m\":%u,\"ef_construction\":%u,"
+		     "\"storage_version\":%u,\"storage_backend\":\"%s\","
+		     "\"storage_format_ver\":%u,\"split_vec_table\":%s,"
+		     "\"split_vec_writes\":%llu,\"split_edge_only_updates\":%llu,"
+		     "\"m\":%u,\"ef_construction\":%u,"
 		     "\"is_partial\":%s,\"filter_sql\":\"%s\","
 		     "\"streaming_build\":%s,\"parallel_threads\":%d,"
 		     "\"rebuild_in_progress\":%s,\"rebuild_phase\":\"%s\","
@@ -2435,6 +2472,10 @@ namespace cubvector
 		     quant_to_str (handle->quantization),
 		     static_cast<unsigned> (h_store->storage_version ()),
 		     h_store->storage_backend_name (),
+		     static_cast<unsigned> (split_stats.storage_format_ver),
+		     split_stats.split_vec_table ? "true" : "false",
+		     static_cast<unsigned long long> (split_stats.split_vec_writes),
+		     static_cast<unsigned long long> (split_stats.split_edge_only_updates),
 		     static_cast<unsigned> (handle->m),
 		     static_cast<unsigned> (handle->ef_construction),
 		     handle->is_partial ? "true" : "false",
@@ -2685,19 +2726,28 @@ namespace cubvector
 		      {
 			aux_oid_to_ref_.erase (pack_oid (h->meta_cls_oid));
 		      }
+		    if (!OID_ISNULL (&h->vec_cls_oid))
+		      {
+			aux_oid_to_ref_.erase (pack_oid (h->vec_cls_oid));
+		      }
 		    if (!OID_ISNULL (&h->graph_cls_oid))
 		      {
 			aux_oid_to_ref_.erase (pack_oid (h->graph_cls_oid));
 		      }
 		    COPY_OID (&h->meta_cls_oid, &ps.old_meta_cls_oid);
+		    COPY_OID (&h->vec_cls_oid, &ps.old_vec_cls_oid);
 		    COPY_OID (&h->graph_cls_oid, &ps.old_graph_cls_oid);
 		    if (!OID_ISNULL (&h->meta_cls_oid))
 		      {
-			aux_oid_to_ref_[pack_oid (h->meta_cls_oid)] = AuxTableRef { ps.index_id, true };
+			aux_oid_to_ref_[pack_oid (h->meta_cls_oid)] = AuxTableRef { ps.index_id, AuxTableKind::META };
+		      }
+		    if (!OID_ISNULL (&h->vec_cls_oid))
+		      {
+			aux_oid_to_ref_[pack_oid (h->vec_cls_oid)] = AuxTableRef { ps.index_id, AuxTableKind::VEC };
 		      }
 		    if (!OID_ISNULL (&h->graph_cls_oid))
 		      {
-			aux_oid_to_ref_[pack_oid (h->graph_cls_oid)] = AuxTableRef { ps.index_id, false };
+			aux_oid_to_ref_[pack_oid (h->graph_cls_oid)] = AuxTableRef { ps.index_id, AuxTableKind::GRAPH };
 		      }
 		    h->meta_table = ps.old_meta_table;
 		    h->graph_table = ps.old_graph_table;
@@ -2859,11 +2909,13 @@ namespace cubvector
 
 	int meta_blob_attr = -1;
 	int graph_key_attr = -1;
-	const bool has_attrs = (store_pin != nullptr && store_pin->get_aux_attr_ids (meta_blob_attr, graph_key_attr));
+	int vec_id_attr = -1;
+	const bool has_attrs = (store_pin != nullptr
+				&& store_pin->get_aux_attr_ids (meta_blob_attr, graph_key_attr, &vec_id_attr));
 
 	/* Incremental path A: _graph INSERT/UPDATE -> evict single node & mark single dirty bit,
 	 * keeping FlatGraphSnapshot, 64-shard LRU, and DirectPage slot_dir intact. */
-	if (!is_delete && !ref.is_meta && recdes != nullptr && has_attrs)
+	if (!is_delete && ref.kind == AuxTableKind::GRAPH && recdes != nullptr && has_attrs)
 	  {
 	    int16_t level = -1;
 	    node_id_t node_id = INVALID_NODE_ID;
@@ -2883,9 +2935,28 @@ namespace cubvector
 	      }
 	  }
 
+	/* Incremental path A2: write-once _vec INSERT on HA standby -> evict single level-0 node cleanly. */
+	if (!is_delete && ref.kind == AuxTableKind::VEC && recdes != nullptr && has_attrs && vec_id_attr >= 0)
+	  {
+	    node_id_t node_id = INVALID_NODE_ID;
+	    if (AuxTableVectorStore::extract_vec_node_id_from_recdes (
+		    thread_p, class_oid, static_cast<ATTR_ID> (vec_id_attr), inst_oid, recdes, node_id))
+	      {
+		if (cache != nullptr)
+		  {
+		    cache->evict_node (ref.index_id, 0, node_id);
+		  }
+		if (handle != nullptr)
+		  {
+		    handle->ha_incremental_evictions.fetch_add (1, std::memory_order_relaxed);
+		  }
+		return true;
+	      }
+	  }
+
 	/* Incremental path B: _meta INSERT/UPDATE with unchanged version_epoch (normal DML) ->
 	 * evict only cached meta_map entry so FlatGraphSnapshot & node cache remain alive. */
-	if (!is_delete && ref.is_meta && recdes != nullptr && has_attrs && handle != nullptr)
+	if (!is_delete && ref.kind == AuxTableKind::META && recdes != nullptr && has_attrs && handle != nullptr)
 	  {
 	    uint64_t new_epoch = 0;
 	    if (AuxTableVectorStore::extract_meta_epoch_from_recdes (

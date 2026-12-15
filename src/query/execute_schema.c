@@ -3691,6 +3691,38 @@ ensure_vector_indexes_catalog (void)
   return vector_exec_local_ddl_or_dml (sql_buf);
 }
 
+static void
+vec_derive_vec_table_name (const char *graph_table, char *out, size_t out_sz)
+{
+  size_t len = (graph_table != NULL) ? strlen (graph_table) : 0;
+  if (len == 0)
+    {
+      if (out_sz > 0)
+	{
+	  out[0] = '\0';
+	}
+      return;
+    }
+  if (len >= 6 && strcmp (graph_table + len - 6, "_graph") == 0)
+    {
+      size_t base_len = len - 6;
+      if (out_sz > 5 && base_len > out_sz - 5)
+	{
+	  base_len = out_sz - 5;
+	}
+      snprintf (out, out_sz, "%.*s_vec", (int) base_len, graph_table);
+    }
+  else
+    {
+      size_t base_len = len;
+      if (out_sz > 5 && base_len > out_sz - 5)
+	{
+	  base_len = out_sz - 5;
+	}
+      snprintf (out, out_sz, "%.*s_vec", (int) base_len, graph_table);
+    }
+}
+
 static int
 do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const char *col_name, int attr_id,
 			       int dim, int metric, int m, int ef_construction, int packed_quant,
@@ -3705,6 +3737,7 @@ do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const ch
   uint64_t index_id = 0;
   char meta_table[128];
   char graph_table[128];
+  char vec_table[128];
   char sql_buf[12288];
   bool has_filter = (filter_json != NULL && filter_json[0] != '\0');
   int err = NO_ERROR;
@@ -3740,6 +3773,7 @@ do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const ch
   index_id = vector_index_hash_id (class_name, index_name);
   snprintf (meta_table, sizeof (meta_table), "__cub_vec_%016llx_meta", (unsigned long long) index_id);
   snprintf (graph_table, sizeof (graph_table), "__cub_vec_%016llx_graph", (unsigned long long) index_id);
+  vec_derive_vec_table_name (graph_table, vec_table, sizeof (vec_table));
 
   /* Create auxiliary metadata table (inheriting parent table TDE). */
   snprintf (sql_buf, sizeof (sql_buf),
@@ -3791,6 +3825,31 @@ do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const ch
   if (err != NO_ERROR)
     {
       return err;
+    }
+
+  /* Stage 3 (storage_format_ver=2): Create write-once immutable _vec table for dense HNSW (TDE-inherited, OPT-3 deferred PK). */
+  if (!is_sparse_index)
+    {
+      snprintf (sql_buf, sizeof (sql_buf),
+		"CREATE TABLE %s (node_id BIGINT NOT NULL, vec_blob BIT VARYING)%s",
+		vec_table, tde_clause);
+      err = vector_exec_local_ddl_or_dml (sql_buf);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      snprintf (sql_buf, sizeof (sql_buf), "INSERT INTO %s VALUES (-1, X'00')", vec_table);
+      err = vector_exec_local_ddl_or_dml (sql_buf);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM %s WHERE node_id = -1", vec_table);
+      err = vector_exec_local_ddl_or_dml (sql_buf);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
     }
 
   /* Persist catalog entry (escaping all identifiers safely). */
@@ -3871,6 +3930,11 @@ do_create_vector_index_single (DB_OBJECT * obj, const char *index_name, const ch
 	  snprintf (sql_buf, sizeof (sql_buf),
 		    "CREATE UNIQUE INDEX u_vec_%016llx_ro ON %s (row_oid_u64)",
 		    (unsigned long long) index_id, graph_table);
+	  err = vector_exec_local_ddl_or_dml (sql_buf);
+	}
+      if (err == NO_ERROR)
+	{
+	  snprintf (sql_buf, sizeof (sql_buf), "ALTER TABLE %s ADD PRIMARY KEY (node_id)", vec_table);
 	  err = vector_exec_local_ddl_or_dml (sql_buf);
 	}
       if (err != NO_ERROR)
@@ -4492,11 +4556,22 @@ do_drop_vector_index_by_query (const char *where_clause)
 
       if (items[i].graph_table[0] != '\0')
 	{
+	  char drop_vec_table[128];
+	  vec_derive_vec_table_name (items[i].graph_table, drop_vec_table, sizeof (drop_vec_table));
 	  snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", items[i].graph_table);
 	  err = vector_exec_local_ddl_or_dml (sql_buf);
 	  if (err != NO_ERROR)
 	    {
 	      return err;
+	    }
+	  if (drop_vec_table[0] != '\0')
+	    {
+	      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", drop_vec_table);
+	      err = vector_exec_local_ddl_or_dml (sql_buf);
+	      if (err != NO_ERROR)
+		{
+		  return err;
+		}
 	    }
 	}
       if (items[i].meta_table[0] != '\0')
@@ -4807,11 +4882,26 @@ do_truncate_class_vector_indexes (const char *class_name)
       /* Clear stale graph nodes while preserving materialized aux table HFID/BTID. */
       if (items[i].graph_table[0] != '\0')
 	{
+	  char trunc_vec_table[128];
+	  vec_derive_vec_table_name (items[i].graph_table, trunc_vec_table, sizeof (trunc_vec_table));
 	  snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM %s", items[i].graph_table);
 	  err = vector_exec_local_ddl_or_dml (sql_buf);
 	  if (err != NO_ERROR)
 	    {
 	      return err;
+	    }
+	  if (trunc_vec_table[0] != '\0' && db_find_class (trunc_vec_table) != NULL)
+	    {
+	      snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM %s", trunc_vec_table);
+	      err = vector_exec_local_ddl_or_dml (sql_buf);
+	      if (err != NO_ERROR)
+		{
+		  return err;
+		}
+	    }
+	  else
+	    {
+	      er_clear ();
 	    }
 	}
       /* Evict stale cache/handle and reinitialize empty HNSW graph metadata on server. */
@@ -5012,15 +5102,31 @@ do_rebuild_vector_index_ex (DB_OBJECT * obj, const char *class_name, const char 
       return err;
     }
 
-  /* Purge all tombstones and old graph edges from auxiliary graph table inside this transaction. */
+  /* Purge all tombstones and old graph edges/vectors from auxiliary tables inside this transaction. */
   if (graph_table[0] != '\0')
     {
+      char reb_vec_table[128];
+      vec_derive_vec_table_name (graph_table, reb_vec_table, sizeof (reb_vec_table));
       snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM %s", graph_table);
       err = vector_exec_local_ddl_or_dml (sql_buf);
       if (err != NO_ERROR)
 	{
 	  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ALTER_INDEX);
 	  return err;
+	}
+      if (reb_vec_table[0] != '\0' && db_find_class (reb_vec_table) != NULL)
+	{
+	  snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM %s", reb_vec_table);
+	  err = vector_exec_local_ddl_or_dml (sql_buf);
+	  if (err != NO_ERROR)
+	    {
+	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ALTER_INDEX);
+	      return err;
+	    }
+	}
+      else
+	{
+	  er_clear ();
 	}
     }
 
@@ -5236,12 +5342,15 @@ do_rebuild_vector_index_concurrent (DB_OBJECT * obj, const char *class_name, con
 			 ^ ((uint64_t) (uintptr_t) cls_oid << 8) ^ (++shadow_seq));
   char shadow_meta[128];
   char shadow_graph[128];
+  char shadow_vec[128];
   for (int attempt = 0; attempt < 32; ++attempt)
     {
       snprintf (shadow_meta, sizeof (shadow_meta), "__cub_vec_sh_%016llx_meta", (unsigned long long) shadow_tag);
       snprintf (shadow_graph, sizeof (shadow_graph), "__cub_vec_sh_%016llx_graph", (unsigned long long) shadow_tag);
+      vec_derive_vec_table_name (shadow_graph, shadow_vec, sizeof (shadow_vec));
       if (strcasecmp (shadow_meta, old_meta_table) != 0 && strcasecmp (shadow_graph, old_graph_table) != 0
-	  && db_find_class (shadow_meta) == NULL && db_find_class (shadow_graph) == NULL)
+	  && db_find_class (shadow_meta) == NULL && db_find_class (shadow_graph) == NULL
+	  && db_find_class (shadow_vec) == NULL)
 	{
 	  break;
 	}
@@ -5281,8 +5390,27 @@ do_rebuild_vector_index_concurrent (DB_OBJECT * obj, const char *class_name, con
       snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM %s WHERE node_key = -1", shadow_graph);
       err = vector_exec_local_ddl_or_dml (sql_buf);
     }
+  if (err == NO_ERROR)
+    {
+      snprintf (sql_buf, sizeof (sql_buf),
+		"CREATE TABLE %s (node_id BIGINT PRIMARY KEY, vec_blob BIT VARYING)%s",
+		shadow_vec, tde_clause);
+      err = vector_exec_local_ddl_or_dml (sql_buf);
+    }
+  if (err == NO_ERROR)
+    {
+      snprintf (sql_buf, sizeof (sql_buf), "INSERT INTO %s VALUES (-1, X'00')", shadow_vec);
+      err = vector_exec_local_ddl_or_dml (sql_buf);
+    }
+  if (err == NO_ERROR)
+    {
+      snprintf (sql_buf, sizeof (sql_buf), "DELETE FROM %s WHERE node_id = -1", shadow_vec);
+      err = vector_exec_local_ddl_or_dml (sql_buf);
+    }
   if (err != NO_ERROR)
     {
+      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_vec);
+      (void) vector_exec_local_ddl_or_dml (sql_buf);
       snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_graph);
       (void) vector_exec_local_ddl_or_dml (sql_buf);
       snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_meta);
@@ -5295,6 +5423,8 @@ do_rebuild_vector_index_concurrent (DB_OBJECT * obj, const char *class_name, con
 			    (uint64_t) index_id, stored_index_name, shadow_meta, shadow_graph);
   if (err != NO_ERROR)
     {
+      snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_vec);
+      (void) vector_exec_local_ddl_or_dml (sql_buf);
       snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_graph);
       (void) vector_exec_local_ddl_or_dml (sql_buf);
       snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", shadow_meta);
@@ -5314,8 +5444,15 @@ do_rebuild_vector_index_concurrent (DB_OBJECT * obj, const char *class_name, con
 
   if (old_graph_table[0] != '\0')
     {
+      char old_vec_table[128];
+      vec_derive_vec_table_name (old_graph_table, old_vec_table, sizeof (old_vec_table));
       snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", old_graph_table);
       (void) vector_exec_local_ddl_or_dml (sql_buf);
+      if (old_vec_table[0] != '\0')
+	{
+	  snprintf (sql_buf, sizeof (sql_buf), "DROP TABLE IF EXISTS %s", old_vec_table);
+	  (void) vector_exec_local_ddl_or_dml (sql_buf);
+	}
     }
   if (old_meta_table[0] != '\0')
     {

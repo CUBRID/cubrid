@@ -100,6 +100,11 @@ namespace cubvector
 
     bool get_direct_page_stats (direct_page_stats &out_stats) const noexcept override;
 
+    void get_split_storage_stats (split_storage_stats &out_stats) const noexcept override
+    {
+      backing_.get_split_storage_stats (out_stats);
+    }
+
     /* Warm NodeSlotDirectory via a single sequential heap scan (called lazily after restart). */
     void ensure_slot_directory_warmed (cubthread::entry *thread_p) noexcept;
     void invalidate_slot_directory () noexcept;
@@ -114,15 +119,21 @@ namespace cubvector
       erase_slot_oid (AuxTableVectorStore::pack_node_key (level, node_id));
     }
 
-    bool get_aux_attr_ids (int &out_meta_blob_attr, int &out_graph_key_attr) const noexcept override
+    bool get_aux_attr_ids (int &out_meta_blob_attr, int &out_graph_key_attr,
+			   int *out_vec_id_attr = nullptr) const noexcept override
     {
-      return backing_.get_aux_attr_ids (out_meta_blob_attr, out_graph_key_attr);
+      return backing_.get_aux_attr_ids (out_meta_blob_attr, out_graph_key_attr, out_vec_id_attr);
     }
 
   private:
     bool lookup_slot_oid (int64_t node_key, OID &out_oid) const noexcept;
     void record_slot_oid (int64_t node_key, const OID &oid) noexcept;
     void erase_slot_oid (int64_t node_key) noexcept;
+    bool lookup_vec_slot_oid (node_id_t node_id, OID &out_oid) const noexcept;
+    void record_vec_slot_oid (node_id_t node_id, const OID &oid) noexcept;
+    void erase_vec_slot_oid (node_id_t node_id) noexcept;
+    int fetch_split_vec_for_node (cubthread::entry *thread_p, hnsw_node_record &io_node) noexcept;
+    int fetch_split_vecs_for_batch (cubthread::entry *thread_p, std::vector<hnsw_node_record> &io_nodes) noexcept;
     int read_node_direct_by_oid (cubthread::entry *thread_p, const OID &slot_oid,
 				 int16_t expected_level, node_id_t expected_id,
 				 HEAP_SCANCACHE &scan_cache, HEAP_CACHE_ATTRINFO &attr_info,
@@ -132,7 +143,8 @@ namespace cubvector
     AuxTableVectorStore backing_;
 
     mutable std::shared_mutex dir_mu_;
-    std::unordered_map<int64_t, OID> slot_dir_; /* pack_node_key(level, node_id) -> physical OID */
+    std::unordered_map<int64_t, OID> slot_dir_;   /* pack_node_key(level, node_id) -> physical _graph OID */
+    std::unordered_map<node_id_t, OID> vec_slot_dir_; /* node_id -> physical _vec OID (Stage 3 write-once) */
     std::atomic<bool> dir_warmed_{false};
 
     mutable std::atomic<uint64_t> slot_dir_hits_{0};

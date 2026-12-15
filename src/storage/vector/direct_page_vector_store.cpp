@@ -90,6 +90,7 @@ namespace cubvector
       {
 	std::unique_lock<std::shared_mutex> lk (dir_mu_);
 	slot_dir_.clear ();
+	vec_slot_dir_.clear ();
 	dir_warmed_.store (false, std::memory_order_release);
       }
     catch (...)
@@ -108,6 +109,218 @@ namespace cubvector
     catch (...)
       {
       }
+  }
+
+  bool
+  DirectPageVectorStore::lookup_vec_slot_oid (node_id_t node_id, OID &out_oid) const noexcept
+  {
+    try
+      {
+	std::shared_lock<std::shared_mutex> lk (dir_mu_);
+	auto it = vec_slot_dir_.find (node_id);
+	if (it != vec_slot_dir_.end () && !OID_ISNULL (&it->second))
+	  {
+	    COPY_OID (&out_oid, &it->second);
+	    return true;
+	  }
+	return false;
+      }
+    catch (...)
+      {
+	return false;
+      }
+  }
+
+  void
+  DirectPageVectorStore::record_vec_slot_oid (node_id_t node_id, const OID &oid) noexcept
+  {
+    if (OID_ISNULL (&oid))
+      {
+	return;
+      }
+    try
+      {
+	std::unique_lock<std::shared_mutex> lk (dir_mu_);
+	vec_slot_dir_[node_id] = oid;
+      }
+    catch (...)
+      {
+      }
+  }
+
+  void
+  DirectPageVectorStore::erase_vec_slot_oid (node_id_t node_id) noexcept
+  {
+    try
+      {
+	std::unique_lock<std::shared_mutex> lk (dir_mu_);
+	vec_slot_dir_.erase (node_id);
+      }
+    catch (...)
+      {
+      }
+  }
+
+  int
+  DirectPageVectorStore::fetch_split_vec_for_node (cubthread::entry *thread_p, hnsw_node_record &io_node) noexcept
+  {
+    const auto &h = backing_.handles ();
+    if (!h.has_split_vec_table || io_node.level != 0 || !io_node.vec_bytes.empty ())
+      {
+	return NO_ERROR;
+      }
+    OID vec_oid = OID_INITIALIZER;
+    if (lookup_vec_slot_oid (io_node.node_id, vec_oid))
+      {
+	OID v_cls = h.vec_cls_oid;
+	HFID v_hfid = h.vec_hfid;
+	HEAP_SCANCACHE v_sc;
+	if (heap_scancache_start (thread_p, &v_sc, &v_hfid, &v_cls, true,
+				  logtb_get_mvcc_snapshot (thread_p)) == NO_ERROR)
+	  {
+	    ATTR_ID v_attrs[2] = { h.vec_id_attr, h.vec_blob_attr };
+	    HEAP_CACHE_ATTRINFO v_ai;
+	    if (heap_attrinfo_start (thread_p, &v_cls, 2, v_attrs, &v_ai) == NO_ERROR)
+	      {
+		std::vector<char> v_buf;
+		bool v_found = false;
+		int err = backing_.read_vec_payload_by_oid (thread_p, vec_oid, io_node.node_id,
+							    v_sc, v_ai, v_buf, io_node, v_found);
+		heap_attrinfo_end (thread_p, &v_ai);
+		heap_scancache_end (thread_p, &v_sc);
+		if (err == NO_ERROR && v_found)
+		  {
+		    return NO_ERROR;
+		  }
+		if (err == NO_ERROR && !v_found)
+		  {
+		    erase_vec_slot_oid (io_node.node_id);
+		  }
+		if (err != NO_ERROR)
+		  {
+		    return err;
+		  }
+	      }
+	    else
+	      {
+		heap_scancache_end (thread_p, &v_sc);
+	      }
+	  }
+      }
+    OID found_vec_oid = OID_INITIALIZER;
+    int err = backing_.read_vec_payload (thread_p, io_node.node_id, io_node, &found_vec_oid);
+    if (err == NO_ERROR && !OID_ISNULL (&found_vec_oid))
+      {
+	record_vec_slot_oid (io_node.node_id, found_vec_oid);
+      }
+    return err;
+  }
+
+  int
+  DirectPageVectorStore::fetch_split_vecs_for_batch (cubthread::entry *thread_p,
+						     std::vector<hnsw_node_record> &io_nodes) noexcept
+  {
+    const auto &h = backing_.handles ();
+    if (!h.has_split_vec_table || io_nodes.empty ())
+      {
+	return NO_ERROR;
+      }
+    struct vec_fetch_item
+    {
+      size_t idx;
+      node_id_t id;
+      OID oid;
+    };
+    std::vector<vec_fetch_item> direct_items;
+    std::vector<size_t> miss_indices;
+    direct_items.reserve (io_nodes.size ());
+
+    {
+      std::shared_lock<std::shared_mutex> lk (dir_mu_);
+      for (size_t i = 0; i < io_nodes.size (); ++i)
+	{
+	  if (io_nodes[i].level != 0 || !io_nodes[i].vec_bytes.empty ())
+	    {
+	      continue;
+	    }
+	  auto it = vec_slot_dir_.find (io_nodes[i].node_id);
+	  if (it != vec_slot_dir_.end () && !OID_ISNULL (&it->second))
+	    {
+	      direct_items.push_back ({ i, io_nodes[i].node_id, it->second });
+	    }
+	  else
+	    {
+	      miss_indices.push_back (i);
+	    }
+	}
+    }
+
+    if (!direct_items.empty ())
+      {
+	std::sort (direct_items.begin (), direct_items.end (),
+		   [] (const vec_fetch_item &a, const vec_fetch_item &b)
+		   {
+		     if (a.oid.volid != b.oid.volid)
+		       {
+			 return a.oid.volid < b.oid.volid;
+		       }
+		     if (a.oid.pageid != b.oid.pageid)
+		       {
+			 return a.oid.pageid < b.oid.pageid;
+		       }
+		     return a.oid.slotid < b.oid.slotid;
+		   });
+	OID v_cls = h.vec_cls_oid;
+	HFID v_hfid = h.vec_hfid;
+	HEAP_SCANCACHE v_sc;
+	if (heap_scancache_start (thread_p, &v_sc, &v_hfid, &v_cls, true,
+				  logtb_get_mvcc_snapshot (thread_p)) != NO_ERROR)
+	  {
+	    return ER_FAILED;
+	  }
+	ATTR_ID v_attrs[2] = { h.vec_id_attr, h.vec_blob_attr };
+	HEAP_CACHE_ATTRINFO v_ai;
+	if (heap_attrinfo_start (thread_p, &v_cls, 2, v_attrs, &v_ai) != NO_ERROR)
+	  {
+	    heap_scancache_end (thread_p, &v_sc);
+	    return ER_FAILED;
+	  }
+	std::vector<char> v_buf (8192);
+	for (const auto &it : direct_items)
+	  {
+	    bool v_found = false;
+	    int err = backing_.read_vec_payload_by_oid (thread_p, it.oid, it.id, v_sc, v_ai, v_buf,
+							io_nodes[it.idx], v_found);
+	    if (err != NO_ERROR)
+	      {
+		heap_attrinfo_end (thread_p, &v_ai);
+		heap_scancache_end (thread_p, &v_sc);
+		return err;
+	      }
+	    if (!v_found)
+	      {
+		erase_vec_slot_oid (it.id);
+		miss_indices.push_back (it.idx);
+	      }
+	  }
+	heap_attrinfo_end (thread_p, &v_ai);
+	heap_scancache_end (thread_p, &v_sc);
+      }
+
+    for (size_t idx : miss_indices)
+      {
+	OID found_vec_oid = OID_INITIALIZER;
+	int err = backing_.read_vec_payload (thread_p, io_nodes[idx].node_id, io_nodes[idx], &found_vec_oid);
+	if (err != NO_ERROR)
+	  {
+	    return err;
+	  }
+	if (!OID_ISNULL (&found_vec_oid))
+	  {
+	    record_vec_slot_oid (io_nodes[idx].node_id, found_vec_oid);
+	  }
+      }
+    return NO_ERROR;
   }
 
   void
@@ -188,6 +401,61 @@ namespace cubvector
 	heap_attrinfo_end (thread_p, &attr_info);
 	heap_scancache_end (thread_p, &scan_cache);
 
+	std::unordered_map<node_id_t, OID> tmp_vec_dir;
+	if (last_sc == S_END && h.has_split_vec_table && !HFID_IS_NULL (&h.vec_hfid) && !OID_ISNULL (&h.vec_cls_oid))
+	  {
+	    OID v_cls = h.vec_cls_oid;
+	    HFID v_hfid = h.vec_hfid;
+	    HEAP_SCANCACHE v_sc;
+	    if (heap_scancache_start (thread_p, &v_sc, &v_hfid, &v_cls, true,
+				      logtb_get_mvcc_snapshot (thread_p)) == NO_ERROR)
+	      {
+		HEAP_CACHE_ATTRINFO v_ai;
+		ATTR_ID v_attrs[1] = { h.vec_id_attr };
+		if (heap_attrinfo_start (thread_p, &v_cls, 1, v_attrs, &v_ai) == NO_ERROR)
+		  {
+		    OID v_oid = OID_INITIALIZER;
+		    for (bool first = true; ; first = false)
+		      {
+			SCAN_CODE sc = S_ERROR;
+			for (int attempt = 0; attempt < 5; ++attempt)
+			  {
+			    recdes.data = rec_buf.data ();
+			    recdes.area_size = static_cast<int> (rec_buf.size ());
+			    recdes.length = 0;
+			    sc = first
+				 ? heap_first (thread_p, &v_hfid, &v_cls, &v_oid, &recdes, &v_sc, COPY)
+				 : heap_next (thread_p, &v_hfid, &v_cls, &v_oid, &recdes, &v_sc, COPY,
+					      HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+			    if (sc == S_DOESNT_FIT)
+			      {
+				size_t need = (recdes.length < 0) ? (static_cast<size_t> (-recdes.length) + 256)
+								  : (rec_buf.size () * 4);
+				rec_buf.resize (need);
+				continue;
+			      }
+			    break;
+			  }
+			if (sc != S_SUCCESS)
+			  {
+			    break;
+			  }
+			if (heap_attrinfo_read_dbvalues (thread_p, &v_oid, &recdes, &v_ai) != NO_ERROR)
+			  {
+			    continue;
+			  }
+			DB_VALUE *v_id = heap_attrinfo_access (h.vec_id_attr, &v_ai);
+			if (v_id != nullptr && !DB_IS_NULL (v_id) && DB_VALUE_TYPE (v_id) == DB_TYPE_BIGINT)
+			  {
+			    tmp_vec_dir[static_cast<node_id_t> (db_get_bigint (v_id))] = v_oid;
+			  }
+		      }
+		    heap_attrinfo_end (thread_p, &v_ai);
+		  }
+		heap_scancache_end (thread_p, &v_sc);
+	      }
+	  }
+
 	if (last_sc == S_END)
 	  {
 	    std::unique_lock<std::shared_mutex> lk (dir_mu_);
@@ -197,6 +465,11 @@ namespace cubvector
 		for (const auto &kv : tmp_dir)
 		  {
 		    slot_dir_[kv.first] = kv.second;
+		  }
+		vec_slot_dir_.reserve (vec_slot_dir_.size () + tmp_vec_dir.size ());
+		for (const auto &kv : tmp_vec_dir)
+		  {
+		    vec_slot_dir_[kv.first] = kv.second;
 		  }
 		dir_warmed_.store (true, std::memory_order_release);
 	      }
@@ -345,7 +618,12 @@ namespace cubvector
 	    heap_scancache_end (thread_p, &scan_cache);
 	    if (err == NO_ERROR && out_found)
 	      {
-		return NO_ERROR;
+		err = fetch_split_vec_for_node (thread_p, out_node);
+		if (err != NO_ERROR)
+		  {
+		    out_found = false;
+		  }
+		return err;
 	      }
 	    if (err == NO_ERROR && !out_found)
 	      {
@@ -397,6 +675,11 @@ namespace cubvector
 	if (err == NO_ERROR && out_found)
 	  {
 	    record_slot_oid (node_key, found_oid);
+	    err = fetch_split_vec_for_node (thread_p, out_node);
+	    if (err != NO_ERROR)
+	      {
+		out_found = false;
+	      }
 	  }
 	return err;
       }
@@ -509,6 +792,14 @@ namespace cubvector
 
 	    heap_attrinfo_end (thread_p, &attr_info);
 	    heap_scancache_end (thread_p, &scan_cache);
+	    if (level == 0 && h.has_split_vec_table && !out_nodes.empty ())
+	      {
+		int verr = fetch_split_vecs_for_batch (thread_p, out_nodes);
+		if (verr != NO_ERROR)
+		  {
+		    return verr;
+		  }
+	      }
 	  }
 
 	for (node_id_t id : miss_ids)
@@ -558,7 +849,8 @@ namespace cubvector
       {
 	invalidate_slot_directory ();
 	std::vector<std::pair<int64_t, OID>> inserted_oids;
-	int err = backing_.bulk_upsert_nodes_returning_oids (thread_p, nodes, &inserted_oids);
+	std::vector<std::pair<int64_t, OID>> inserted_vec_oids;
+	int err = backing_.bulk_upsert_nodes_returning_oids (thread_p, nodes, &inserted_oids, &inserted_vec_oids);
 	if (err == NO_ERROR)
 	  {
 	    if (!inserted_oids.empty ())
@@ -570,6 +862,14 @@ namespace cubvector
 		    if (!OID_ISNULL (&kv.second))
 		      {
 			slot_dir_[kv.first] = kv.second;
+		      }
+		  }
+		vec_slot_dir_.reserve (inserted_vec_oids.size ());
+		for (const auto &kv : inserted_vec_oids)
+		  {
+		    if (!OID_ISNULL (&kv.second))
+		      {
+			vec_slot_dir_[kv.first] = kv.second;
 		      }
 		  }
 		dir_warmed_.store (true, std::memory_order_release);

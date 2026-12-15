@@ -70,6 +70,7 @@ namespace cubvector
 
     OID class_oid = OID_INITIALIZER;
     OID meta_cls_oid = OID_INITIALIZER;
+    OID vec_cls_oid = OID_INITIALIZER;
     OID graph_cls_oid = OID_INITIALIZER;
     ATTR_ID attr_id = -1;
     uint16_t dim = 0;
@@ -257,10 +258,17 @@ namespace cubvector
 
     void register_handle_locked (std::shared_ptr<VectorIndexHandle> handle);
 
+    enum class AuxTableKind : uint8_t
+    {
+      META = 0,
+      GRAPH = 1,
+      VEC = 2
+    };
+
     struct AuxTableRef
     {
       uint64_t index_id = 0;
-      bool is_meta = false;
+      AuxTableKind kind = AuxTableKind::GRAPH;
     };
 
     mutable std::shared_mutex reg_mu_;
@@ -296,6 +304,7 @@ namespace cubvector
       uint64_t index_id = 0;
       std::shared_ptr<VectorIndexHandle> handle;
       OID old_meta_cls_oid = OID_INITIALIZER;
+      OID old_vec_cls_oid = OID_INITIALIZER;
       OID old_graph_cls_oid = OID_INITIALIZER;
       std::string old_meta_table;
       std::string old_graph_table;
