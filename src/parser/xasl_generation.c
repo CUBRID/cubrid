@@ -11630,8 +11630,8 @@ pt_remove_func_index_attrs (PARSER_CONTEXT * parser, QO_PLAN * plan, PT_FI_REMOV
 /*
  * pt_check_current_value_by_oid () - Checks that the argument of serial_current_value_by_oid is
  *	  a _db_serial alias, so that the server reads only the rows of _db_serial
- *	  The function is internal: only the db_serial and information_schema.tables view specs call it, with
- *	  a _db_serial alias. Taking any other OID would need a check of the OID before the server fixes its page.
+ *	  The function is internal: only the db_serial and information_schema.tables view specs and unloaddb call it,
+ *	  with a _db_serial alias. Taking any other OID would need a check of the OID before the server fixes its page.
  *	  It is checked here, after the rewrites, since a rewrite can replace the alias: s = (SELECT o FROM t)
  *	  makes the argument the subquery's column.
  *   return: true if the argument is a _db_serial alias; otherwise, false with an error set
