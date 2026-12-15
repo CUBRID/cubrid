@@ -1546,7 +1546,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
 1417 Unused error code.
 1418 The transaction was rolled back instead of committed, because a statement of it failed with error %1$d after its changes had been made, and they could not be undone.
-1419 Unused error code.
+1419 %1$s
 
 1420 The login method cannot be called through a broker.
 
@@ -1580,9 +1580,15 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1435 Database %1$s was not copied: its stand-alone vacuum stopped before it processed the whole log, and the copy, which starts with a new log, would lose the work left in it. Check the vacuum error in the error log and run copydb again.
 
-1436 Volume %1$d cannot be deleted. Only the last permanent volume, other than volume 0, can be deleted when it has no used sectors.
+1436 Object %1$d|%2$d|%3$d of class %4$s references a broken out-of-row storage (OOS) value: %5$s.
 
-1437 Last Error
+1437 The out-of-row storage (OOS) value chain at head OOS OID %1$d|%2$d|%3$d (value length %4$d) in OOS file %5$d|%6$d of class %7$s is not referenced by any record.
+
+1438 The check for out-of-row storage (OOS) value chains that no record references was skipped: %1$s.
+
+1439 Volume %1$d cannot be deleted. Only the last permanent volume, other than volume 0, can be deleted when it has no used sectors.
+
+1440 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

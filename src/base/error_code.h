@@ -1832,6 +1832,7 @@
 #define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
 
 #define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
+#define ER_QUERY_REPLACE_NOTICE                     -1419
 
 #define ER_AU_LOGIN_METHOD_NOT_ALLOWED_ON_BROKER    -1420
 #define ER_SES_SESSION_RENEWED                      -1421
@@ -1854,10 +1855,13 @@
 
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
 #define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
+#define ER_HEAP_OOS_CHECK_BAD_REFERENCE             -1436
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1437
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1438
 
-#define ER_DISK_CANNOT_DELETE_VOLUME                -1436
+#define ER_DISK_CANNOT_DELETE_VOLUME                -1439
 
-#define ER_LAST_ERROR                               -1437
+#define ER_LAST_ERROR                               -1440
 
 /*
  * CAUTION!
