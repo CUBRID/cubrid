@@ -2451,7 +2451,7 @@ eb_build_filter (EB_BUILD * b)
 	       * the row path never reaches that row; INDEX_CARDINALITY locks the class it reads to the end of the
 	       * transaction and waits behind a schema change, for such a row too.  An operator that reads storage
 	       * without a lock (the estimates) is evaluated again by the row path, so a copy takes it */
-	      return eb_decline (b, "a filter term runs a subquery or takes a lock on rows the row path may not reach");
+	      return eb_decline (b, "filter term runs a subquery or takes a lock");
 	    }
 	  /* evaluated per surviving row by the compiled filter itself */
 	  plan->n_row_kids++;
@@ -4705,7 +4705,7 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
        * path, which compares it as it is */
       if (DB_VALUE_DOMAIN_TYPE (k) != leaf->k_type)
 	{
-	  return eb_fallback (plan, "a filter constant of another type");
+	  return eb_fallback (plan, "filter constant of another type");
 	}
       /* the types eb_add_raw_leaf () admits a scalar leaf for; eb_etype_of () is wider (the aggregates) */
       switch (leaf->k_type)
@@ -5772,7 +5772,7 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 		  int got = eb_rtf_hash_one_key (plan, batch, &slot->keys[k], r, &tmp);
 		  if (got < 0)
 		    {
-		      return eb_fallback (plan, "a runtime filter key the batch does not decode");
+		      return eb_fallback (plan, "undecodable runtime filter key");
 		    }
 		  if (got == 0)
 		    {
@@ -6767,7 +6767,7 @@ expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	      int got = eb_hbuild_hash_one_key (plan, batch, &plan->hbuild_keys[k], r, &tmp);
 	      if (got < 0)
 		{
-		  return eb_fallback (plan, "a hash build key the batch does not hash");
+		  return eb_fallback (plan, "unhashable hash build key");
 		}
 	      if (got == 0)
 		{
@@ -6806,7 +6806,7 @@ expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	      int len = 0;
 	      if (eb_cell_str (col, r, eb_col_loc (plan, batch, col_idx, r), &batch->layout[r], &str, &len) < 0)
 		{
-		  return eb_fallback (plan, "a string column the batch does not decode");
+		  return eb_fallback (plan, "undecodable string column");
 		}
 	    }
 	}

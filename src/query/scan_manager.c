@@ -9883,7 +9883,7 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
   reads_copy = HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache);
   if (!cached_ok && !scan_id->fixed && !reads_copy)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (it lets its page go between rows)";
+      hsidp->batch_why_not = "scan lets its page go between rows";
       return hsidp->batch_state;
     }
 
