@@ -1194,6 +1194,8 @@ dwb_create_internal (THREAD_ENTRY *thread_p, const char *dwb_volume_name, UINT64
 			false, false, IO_PAGESIZE, 0, false);
   if (vdes == NULL_VOLDES)
     {
+      /* fileio_format sets the error (e.g. out of space). Return it, so the caller does not run without DWB. */
+      ASSERT_ERROR_AND_SET (error_code);
       goto exit_on_error;
     }
 
