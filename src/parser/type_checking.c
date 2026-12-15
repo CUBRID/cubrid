@@ -280,6 +280,7 @@ static PT_NODE *pt_wrap_expr_w_exp_dom_cast (PARSER_CONTEXT * parser, PT_NODE * 
 static bool pt_is_op_with_forced_common_type (PT_OP_TYPE op);
 static bool pt_check_const_fold_op_w_args (PT_OP_TYPE op, DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE * arg3,
 					   TP_DOMAIN * domain);
+static bool pt_limit_sum_overflows (const PT_NODE * expr, DB_VALUE * arg1, DB_VALUE * arg2, TP_DOMAIN * domain);
 static bool pt_is_range_or_comp (PT_OP_TYPE op);
 static bool pt_is_op_w_collation (const PT_OP_TYPE op);
 static COLLATION_RESULT pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NODE * node,
@@ -19614,11 +19615,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	case PT_INCR:
 	case PT_DECR:
 	  {
-	    PT_NODE *entity = NULL, *top, *spec;
+	    PT_NODE *entity = NULL, *spec;
 	    PT_NODE *dtype;
 	    const char *attr_name;
 	    SEMANTIC_CHK_INFO *sc_info = (SEMANTIC_CHK_INFO *) arg;
-	    int attrid, shared;
+	    int attrid, shared, error, save;
 	    DB_DOMAIN *dom;
 
 	    /* add an argument, oid of instance to do increment */
@@ -19638,24 +19639,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		    goto end;
 		  }
 
-		if (sc_info && (top = sc_info->top_node) && (top->node_type == PT_SELECT))
+		spec = (sc_info != NULL && sc_info->top_node != NULL)
+		  ? pt_find_click_counter_spec (parser, sc_info->top_node, opd1) : NULL;
+		if (spec != NULL)
 		  {
-		    /* if given top node, find domain class, and check if it is a derived class */
-		    spec = pt_find_entity (parser, top->info.query.q.select.from, opd1->info.name.spec_id);
-		    if (spec)
-		      {
-			entity = spec->info.spec.entity_name;
-		      }
-		  }
-		else
-		  {
-		    entity = pt_name (parser, opd1->info.name.resolved);
-		    if (entity == NULL)
-		      {
-			has_error = true;
-			goto end;
-		      }
-		    entity->info.name.db_object = db_find_class (entity->info.name.original);
+		    entity = spec->info.spec.entity_name;
 		  }
 
 		if (entity == NULL || entity->info.name.db_object == NULL)
@@ -19725,7 +19713,12 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		goto end;
 	      }
 
-	    if (sm_att_info (entity->info.name.db_object, attr_name, &attrid, &dom, &shared, 0) < 0)
+	    /* mq_translate_tree () checks the authorization of the target as UPDATE does, and a view user may lack it on
+	     * the base class */
+	    AU_SAVE_AND_DISABLE (save);
+	    error = sm_att_info (entity->info.name.db_object, attr_name, &attrid, &dom, &shared, 0);
+	    AU_RESTORE (save);
+	    if (error < 0)
 	      {
 		has_error = true;
 		goto end;
@@ -20087,7 +20080,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  goto end;
 	}
 
-      if (!pt_check_const_fold_op_w_args (op, arg1, arg2, arg3, domain))
+      if (!pt_check_const_fold_op_w_args (op, arg1, arg2, arg3, domain)
+	  || pt_limit_sum_overflows (expr, arg1, arg2, domain))
 	{
 	  goto end;
 	}
@@ -22252,6 +22246,63 @@ pt_is_op_with_forced_common_type (PT_OP_TYPE op)
 }
 
 /*
+ * pt_limit_sum_overflows () - whether the offset + count of a LIMIT rewrite would overflow the SMALLINT or INTEGER
+ *			       type of its sum when it is folded over bound values
+ *   return: true to leave the sum unfolded, so that it adds in BIGINT at run time (pt_widen_limit_sum ())
+ *   expr(in): the expression to fold
+ *   arg1(in): 1st db_value operand
+ *   arg2(in): 2nd db_value operand
+ *   domain(in): node domain
+ */
+static bool
+pt_limit_sum_overflows (const PT_NODE * expr, DB_VALUE * arg1, DB_VALUE * arg2, TP_DOMAIN * domain)
+{
+  DB_BIGINT sum;
+
+  if (expr->info.expr.op != PT_PLUS || !PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_LIMIT_SUM) || domain == NULL
+      || arg1 == NULL || arg2 == NULL || DB_IS_NULL (arg1) || DB_IS_NULL (arg2))
+    {
+      return false;
+    }
+
+  if (DB_VALUE_DOMAIN_TYPE (arg1) == DB_TYPE_INTEGER)
+    {
+      sum = db_get_int (arg1);
+    }
+  else if (DB_VALUE_DOMAIN_TYPE (arg1) == DB_TYPE_SHORT)
+    {
+      sum = db_get_short (arg1);
+    }
+  else
+    {
+      return false;
+    }
+
+  if (DB_VALUE_DOMAIN_TYPE (arg2) == DB_TYPE_INTEGER)
+    {
+      sum += db_get_int (arg2);
+    }
+  else if (DB_VALUE_DOMAIN_TYPE (arg2) == DB_TYPE_SHORT)
+    {
+      sum += db_get_short (arg2);
+    }
+  else
+    {
+      return false;
+    }
+
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_INTEGER)
+    {
+      return sum > DB_INT32_MAX || sum < DB_INT32_MIN;
+    }
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_SHORT)
+    {
+      return sum > DB_INT16_MAX || sum < DB_INT16_MIN;
+    }
+  return false;
+}
+
+/*
  * pt_check_const_fold_op_w_args () - checks if it is safe to perform constant
  *				     folding on the expression, given the
  *				     arguments' values
@@ -22717,21 +22768,20 @@ pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NOD
 
       if (is_collection_of_collection)
 	{
-	  /* go through the elements of the collection and check their collations */
-	  while (current_set_node != NULL)
-	    {
-	      status_inner_collection =
-		pt_get_collation_of_collection (parser, current_set_node, coll_infer, true, &first_element);
+	  /* the elements of the collection and their collations: pt_get_collation_of_collection () goes through the
+	   * whole list from the node it gets, so one call from the head does it -- a call per element went through the
+	   * rest of the list again each time, N^2 / 2 nodes, most of the compile of an IN list of thousands of values
+	   * (CBRD-28751) */
+	  status_inner_collection =
+	    pt_get_collation_of_collection (parser, current_set_node, coll_infer, true, &first_element);
 
-	      if (status_inner_collection == HAS_COLLATION)
-		{
-		  has_collation = true;
-		}
-	      else if (status_inner_collection == ERROR_COLLATION)
-		{
-		  goto error;
-		}
-	      current_set_node = current_set_node->next;
+	  if (status_inner_collection == HAS_COLLATION)
+	    {
+	      has_collation = true;
+	    }
+	  else if (status_inner_collection == ERROR_COLLATION)
+	    {
+	      goto error;
 	    }
 	}
       else

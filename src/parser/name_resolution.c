@@ -292,6 +292,7 @@ static int pt_resolve_dblink_check_owner_name (PARSER_CONTEXT * parser, PT_NODE 
 static void pt_gather_dblink_colums (PARSER_CONTEXT * parser, PT_NODE * query_stmt);
 static PT_NODE *pt_dblink_remove_invisible_attrs (PARSER_CONTEXT * parser, PT_NODE * attr_list);
 static bool pt_dblink_spec_star_passes_invisible (const PT_NODE * spec);
+static const char *pt_next_printed_literal (const char **str, int *length);
 typedef struct
 {
   int norder;
@@ -7563,6 +7564,61 @@ pt_find_entity (PARSER_CONTEXT * parser, const PT_NODE * scope, UINTPTR id)
 }
 
 /*
+ * pt_find_click_counter_spec () - find the spec of a click counter target
+ *   return: the spec, or NULL if it is not in the FROM of the query or of a branch of the set operation
+ *   parser(in): the parser context
+ *   query(in): the query that holds the click counter in its SELECT list
+ *   arg(in): the argument of the click counter, a name or a path expression
+ *
+ * Note: the spec of a selector variable, as y in x.r{y}, is replaced in the FROM by a placeholder, and the path spec
+ *       of x is returned for it.
+ */
+PT_NODE *
+pt_find_click_counter_spec (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * arg)
+{
+  PT_NODE *from, *spec;
+  UINTPTR spec_id;
+
+  switch (query->node_type)
+    {
+    case PT_SELECT:
+      if (arg->node_type == PT_NAME)
+	{
+	  spec_id = arg->info.name.spec_id;
+	}
+      else if (arg->node_type == PT_DOT_)
+	{
+	  spec_id = arg->info.dot.arg2->info.name.spec_id;
+	}
+      else
+	{
+	  return NULL;
+	}
+
+      from = query->info.query.q.select.from;
+      spec = pt_find_entity (parser, from, spec_id);
+      if (spec != NULL && spec->info.spec.derived_table_type == PT_IS_WHACKED_SPEC)
+	{
+	  spec = pt_find_path_entity (parser, from, spec);
+	}
+      return spec;
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      spec = pt_find_click_counter_spec (parser, query->info.query.q.union_.arg1, arg);
+      if (spec == NULL)
+	{
+	  spec = pt_find_click_counter_spec (parser, query->info.query.q.union_.arg2, arg);
+	}
+      return spec;
+
+    default:
+      return NULL;
+    }
+}
+
+/*
  * pt_find_path_entity () -
  *   return: the entity spec of a path entity of a spec in the scope with
  * 	     an id matching the whacked placeholder spec
@@ -9319,6 +9375,99 @@ pt_str_compare (const char *p, const char *q, CASE_SENSITIVENESS case_flag)
     {
       return intl_identifier_cmp (p, q);
     }
+}
+
+/*
+ * pt_next_printed_literal () - find the next string literal in a printed expression
+ *   return: first byte of the literal after its opening quote, or NULL when there is none
+ *   str(in/out): position to search from; moved past the literal
+ *   length(out): length of the literal without its quotes
+ */
+static const char *
+pt_next_printed_literal (const char **str, int *length)
+{
+  const char *p = *str;
+  const char *start;
+
+  for (; *p != '\0'; p++)
+    {
+      if (*p == '[')
+	{
+	  const char *close = strchr (p + 1, ']');
+	  if (close == NULL)
+	    {
+	      break;
+	    }
+	  p = close;
+	}
+      else if (*p == '\'')
+	{
+	  start = ++p;
+	  for (; *p != '\0'; p++)
+	    {
+	      if (*p == '\'')
+		{
+		  if (p[1] != '\'')
+		    {
+		      break;
+		    }
+		  p++;
+		}
+	    }
+	  *length = (int) (p - start);
+	  *str = (*p == '\0') ? p : p + 1;
+	  return start;
+	}
+    }
+
+  *str = p + strlen (p);
+  return NULL;
+}
+
+/*
+ * pt_str_compare_print () - compare two printed expressions, ignoring case except inside string literals
+ *   return: 0 if they are the same expression, 1 if not
+ *   p(in): A printed expression
+ *   q(in): A printed expression
+ */
+int
+pt_str_compare_print (const char *p, const char *q)
+{
+  const char *p_literal, *q_literal;
+  int p_length, q_length;
+
+  if (!p && !q)
+    {
+      return 0;
+    }
+  if (!p || !q)
+    {
+      return 1;
+    }
+
+  if (intl_identifier_casecmp (p, q) != 0)
+    {
+      return 1;
+    }
+
+  if (strchr (p, '\'') == NULL)
+    {
+      return 0;
+    }
+
+  /* relies on pt_append_quoted_string () doubling quotes and pt_append_name () bracketing names */
+  do
+    {
+      p_literal = pt_next_printed_literal (&p, &p_length);
+      q_literal = pt_next_printed_literal (&q, &q_length);
+      if (p_literal == NULL || q_literal == NULL)
+	{
+	  return (p_literal == q_literal) ? 0 : 1;
+	}
+    }
+  while (p_length == q_length && memcmp (p_literal, q_literal, p_length) == 0);
+
+  return 1;
 }
 
 int
@@ -12273,7 +12422,7 @@ pt_mark_function_index_expression (PARSER_CONTEXT * parser, PT_NODE * expr, PT_B
 			      expr_str = parser_print_function_index_expr (parser, expr);
 			    }
 
-			  if (!intl_identifier_casecmp (expr_str, constraints->func_index_info->expr_str))
+			  if (pt_str_compare_print (expr_str, constraints->func_index_info->expr_str) == 0)
 			    {
 			      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_FUNCTION_INDEX);
 			      return;
