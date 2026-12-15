@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index f18931209c..c25fe2f27b 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -439,7 +439,7 @@ namespace cubconn
+ 	}
+ 	for (const std::string &name : names)
+ 	  {
+-	    if (!broker_has_live_channel (*m, name))
++	    if (true)
+ 	      {
+ 		ha_close_set (*m, name, body.refused_types);
+ 	      }

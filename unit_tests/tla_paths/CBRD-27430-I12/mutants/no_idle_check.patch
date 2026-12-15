@@ -1,0 +1,13 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index f18931209c..068cb805d3 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1267,7 +1267,7 @@ namespace cubconn
+ 	  return;
+ 	}
+       UNIT_TEST_STEP ("adopt.auto.no_reset");
+-      if (current_binding->ha_close != nullptr && (current_binding->ha_close->load () & current_binding->type_bit) != 0)
++      if (false)
+ 	{
+ 	  /* the HA idle close (ADR 0096): read after the idle store, as ha_close_set walks after its verdict store */
+ 	  execution_state expected = execution_state::idle;

@@ -1,0 +1,17 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index f18931209c..2e886556ff 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -1167,11 +1167,10 @@ namespace cubconn
+ 	    {
+ 	      verdict = std::make_shared<std::atomic<std::uint32_t>> (0);
+ 	    }
+-	  verdict->store (refused_types);
+ 	  for (const auto &pair : m.registry)
+ 	    {
+ 	      const std::shared_ptr<session_binding> &binding = pair.second.binding;
+-	      if (refused_types == 0 || binding->ha_close != verdict || (refused_types & binding->type_bit) == 0)
++	      if (true)
+ 		{
+ 		  continue;
+ 		}

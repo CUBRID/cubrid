@@ -551,7 +551,19 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 	}
       else
 	{
+	  /* an ON session too ends its idle wait on its wake descriptor, for the HA idle close (ADR 0096) */
+	  if (out_of_tran)
+	    {
+	      new_req_sock_fd = srv_sock_fd;
+	    }
 	  err_code = net_read_header_keep_con_on (sock_fd, &client_msg_header);
+	  new_req_sock_fd = INVALID_SOCKET;
+	  /* a request that arrived after the session was yielded must not run */
+	  if (!cubconn::adoption::registry_auto_begin_request ())
+	    {
+	      as_info->con_status = CON_STATUS_CLOSE_AND_CONNECT;
+	      err_code = -1;
+	    }
 
 	  if (as_info->cur_keep_con == KEEP_CON_ON && as_info->con_status == CON_STATUS_OUT_TRAN)
 	    {
@@ -566,6 +578,12 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 
 	  fn_ret = FN_CLOSE_CONN;
 
+	  /* develop's CAS wrote the HA state it met at the end of a transaction (report_abnormal_host_status) */
+	  if (as_info->con_status == CON_STATUS_CLOSE_AND_CONNECT && cubconn::adoption::registry_auto_is_ha_close ())
+	    {
+	      cas_log_write_and_end (0, false,
+				     "WARNING: the server's HA state refuses this broker's type: the idle connection is closed.");
+	    }
 	  /* a yield that a broker reset asked for is the CAS's RESET in the log, any other its CHANGE CLIENT */
 	  if (as_info->con_status == CON_STATUS_CLOSE_AND_CONNECT && cubconn::adoption::registry_auto_is_reset ())
 	    {

@@ -1,0 +1,18 @@
+diff --git a/src/broker/broker_direct.cpp b/src/broker/broker_direct.cpp
+index 73835d11e9..24bb198beb 100644
+--- a/src/broker/broker_direct.cpp
++++ b/src/broker/broker_direct.cpp
+@@ -904,11 +904,9 @@ namespace brd
+ 	      {
+ 		adopt::admission_body ab;
+ 		std::memcpy (&ab, body.data (), sizeof (ab));
+-		ch->refused_types.store (ab.refused_types);
+-		UNIT_TEST_STEP ("brd.reader.stored");
+-		/* after the store: the server ends the sessions this verdict refuses only now, so their drivers
+-		 * reconnecting here meet it (ADR 0096) */
+ 		(void) channel_send (*ch, adopt::msg_op::ADMISSION_ACK, &ab, sizeof (ab));
++		UNIT_TEST_STEP ("brd.reader.stored");
++		ch->refused_types.store (ab.refused_types);
+ 	      }
+ 	    continue;
+ 	  }

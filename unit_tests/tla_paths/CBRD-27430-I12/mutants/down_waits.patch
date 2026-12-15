@@ -1,0 +1,22 @@
+diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
+index f18931209c..91807f8047 100644
+--- a/src/connection/adoption.cpp
++++ b/src/connection/adoption.cpp
+@@ -439,7 +439,7 @@ namespace cubconn
+ 	}
+ 	for (const std::string &name : names)
+ 	  {
+-	    if (!broker_has_live_channel (*m, name))
++	    if (false)
+ 	      {
+ 		ha_close_set (*m, name, body.refused_types);
+ 	      }
+@@ -2672,7 +2672,7 @@ channel_done:
+       }
+       ch->dead.store (true);
+       UNIT_TEST_STEP ("adopt.chan.closed");
+-      if (ch->hello_done.load () && !m->stopping.load ())
++      if (false)
+ 	{
+ 	  /* no driver comes back through this broker before its next channel, whose HELLO carries the verdict of
+ 	   * then: its idle sessions end on the verdict of now without an ack (ADR 0096) */

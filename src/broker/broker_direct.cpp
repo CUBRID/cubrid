@@ -833,6 +833,8 @@ namespace brd
   /* channel manager                                                    */
   /* ------------------------------------------------------------------ */
 
+  static int channel_send (channel &ch, adopt::msg_op op, const void *body, std::size_t body_len);
+
   static void
   channel_reader_run (manager *m, std::shared_ptr<channel> ch)
   {
@@ -903,6 +905,10 @@ namespace brd
 		adopt::admission_body ab;
 		std::memcpy (&ab, body.data (), sizeof (ab));
 		ch->refused_types.store (ab.refused_types);
+		UNIT_TEST_STEP ("brd.reader.stored");
+		/* after the store: the server ends the sessions this verdict refuses only now, so their drivers
+		 * reconnecting here meet it (ADR 0096) */
+		(void) channel_send (*ch, adopt::msg_op::ADMISSION_ACK, &ab, sizeof (ab));
 	      }
 	    continue;
 	  }

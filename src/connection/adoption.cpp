@@ -152,10 +152,16 @@ namespace cubconn
       unsigned int session_id = 0;	/* with tran_index: what a cancel or status probe must name */
       bool session_id_required = false;
       int client_fd = -1;
-      int wake_fd = -1;		/* AUTO: wakes the session's wait for a request */
+      int wake_fd = -1;		/* a broker's session: wakes its wait for a request */
       cubthread::entry *thread = NULL;	/* the session's thread, from its begin to its cleanup; guarded by mutex */
       std::atomic<execution_state> state { execution_state::busy };
       std::atomic<bool> reset_requested { false };	/* a broker reset, until the session yields */
+      /* set at the registration (registry_mutex): KEEP_CONNECTION AUTO; an ON session idles only for the HA idle
+       * close, never for a seat or a broker reset */
+      bool keep_auto = true;
+      std::uint32_t type_bit = 0;	/* admission_type_bit of the session's broker */
+      /* the broker types whose idle sessions this broker's sessions end now (ADR 0096); NULL: not a broker's */
+      std::shared_ptr<std::atomic<std::uint32_t>> ha_close;
 
       /* what the channel threads share with the session's thread */
       std::mutex control_mutex;
@@ -267,6 +273,9 @@ namespace cubconn
       /* per broker name, the conf with the largest seq a handoff or a SESSION_CONFIG of that broker brought:
        * the conf of a session handed over with an older one (registry_mutex) */
       std::unordered_map<std::string, session_config> latest_config;
+      /* per broker name, the types whose idle sessions end on an HA state change: the verdict the broker
+       * acknowledged, or the verdict of now while it has no channel (registry_mutex; ADR 0096) */
+      std::unordered_map<std::string, std::shared_ptr<std::atomic<std::uint32_t>>> ha_close;
 
       /* The seat hints.  A handoff that finds no seat reads the generation under seat_mutex; a seat given back
        * grows the generation under it, after css_Conn_rules counted the seat free, and sends it to every broker.
@@ -287,7 +296,7 @@ namespace cubconn
     };
 
     static manager *adoption_Manager = NULL;
-    /* the AUTO session of this thread */
+    /* the broker's session of this thread (AUTO, or ON for the HA idle close) */
     static thread_local std::shared_ptr<session_binding> current_binding;
     /* the session of this thread, AUTO or not */
     static thread_local std::shared_ptr<session_binding> current_session;
@@ -357,6 +366,9 @@ namespace cubconn
       return send_message_locked (ch, op, body, body_len);
     }
 
+    static void ha_close_set (manager &m, const std::string &broker_name, std::uint32_t refused_types);
+    static bool broker_has_live_channel (manager &m, const std::string &broker_name);
+
     /* the broker types this server refuses now (admission_type_bit) */
     static std::uint32_t
     admission_refused_types (void)
@@ -414,6 +426,23 @@ namespace cubconn
 	for (const auto &ch : brokers)
 	  {
 	    (void) send_message (*ch, msg_op::ADMISSION, &body, sizeof (body));
+	  }
+	/* a broker with sessions and no channel sends no ack, and no driver comes back through it before its next
+	 * HELLO, whose ADMISSION is read after this: its idle sessions end on this verdict now (ADR 0096) */
+	std::vector<std::string> names;
+	{
+	  std::lock_guard<std::mutex> registry_guard (m->registry_mutex);
+	  for (const auto &pair : m->ha_close)
+	    {
+	      names.push_back (pair.first);
+	    }
+	}
+	for (const std::string &name : names)
+	  {
+	    if (!broker_has_live_channel (*m, name))
+	      {
+		ha_close_set (*m, name, body.refused_types);
+	      }
 	  }
       }
       UNIT_TEST_STEP ("adopt.admission.sent");
@@ -1108,6 +1137,58 @@ namespace cubconn
 	}
     }
 
+    /* a channel of the broker that completed HELLO and still runs */
+    static bool
+    broker_has_live_channel (manager &m, const std::string &broker_name)
+    {
+      std::lock_guard<std::mutex> guard (m.channels_mutex);
+      for (const auto &pair : m.channels)
+	{
+	  const channel &ch = *pair.second;
+	  if (ch.hello_done.load () && !ch.dead.load () && broker_name == ch.broker_name)
+	    {
+	      return true;
+	    }
+	}
+      return false;
+    }
+
+    /* The HA idle close (ADR 0096): the broker's verdict stored, then its idle sessions of a refused type yield and
+     * are woken.  A session that goes idle later reads the verdict after its idle store (registry_auto_ready), so
+     * one side sees the other.  The yield is the CAS from idle: a busy session is never taken. */
+    static void
+    ha_close_set (manager &m, const std::string &broker_name, std::uint32_t refused_types)
+    {
+      try
+	{
+	  std::lock_guard<std::mutex> guard (m.registry_mutex);
+	  std::shared_ptr<std::atomic<std::uint32_t>> &verdict = m.ha_close[broker_name];
+	  if (verdict == nullptr)
+	    {
+	      verdict = std::make_shared<std::atomic<std::uint32_t>> (0);
+	    }
+	  verdict->store (refused_types);
+	  for (const auto &pair : m.registry)
+	    {
+	      const std::shared_ptr<session_binding> &binding = pair.second.binding;
+	      if (refused_types == 0 || binding->ha_close != verdict || (refused_types & binding->type_bit) == 0)
+		{
+		  continue;
+		}
+	      execution_state expected = execution_state::idle;
+	      if (binding->state.compare_exchange_strong (expected, execution_state::yielded))
+		{
+		  wake_session (binding);	/* registry -> binding is the lock order of registry_set_tran_index */
+		}
+	    }
+	}
+      catch (const std::bad_alloc &)
+	{
+	  /* no verdict for a new broker name: its sessions end at their transaction boundary, as before */
+	}
+      UNIT_TEST_STEP ("adopt.haclose.set");
+    }
+
     /* An idle AUTO session of this server, whatever its broker, yields for a handoff the full server refused: its
      * connection ends and its SESSION_END gives the seat back.  False when no session was idle. */
     static bool
@@ -1118,6 +1199,10 @@ namespace cubconn
 	std::lock_guard<std::mutex> guard (m.registry_mutex);
 	for (const auto &pair : m.registry)
 	  {
+	    if (!pair.second.binding->keep_auto)
+	      {
+		continue;	/* an ON session idles only for the HA idle close */
+	      }
 	    execution_state expected = execution_state::idle;
 	    if (pair.second.binding->state.compare_exchange_strong (expected, execution_state::yielded))
 	      {
@@ -1182,6 +1267,19 @@ namespace cubconn
 	  return;
 	}
       UNIT_TEST_STEP ("adopt.auto.no_reset");
+      if (current_binding->ha_close != nullptr && (current_binding->ha_close->load () & current_binding->type_bit) != 0)
+	{
+	  /* the HA idle close (ADR 0096): read after the idle store, as ha_close_set walks after its verdict store */
+	  execution_state expected = execution_state::idle;
+	  (void) current_binding->state.compare_exchange_strong (expected, execution_state::yielded);
+	  wake_session (current_binding);
+	  UNIT_TEST_STEP ("adopt.auto.ha_yielded");
+	  return;
+	}
+      if (!current_binding->keep_auto)
+	{
+	  return;		/* an ON session yields no seat */
+	}
       manager *m = adoption_Manager;
       if (m != NULL && m->seats_wanted.exchange (false))
 	{
@@ -1225,6 +1323,14 @@ namespace cubconn
       return current_binding != nullptr && current_binding->reset_requested.load ();
     }
 
+    bool
+    registry_auto_is_ha_close (void)
+    {
+      return current_binding != nullptr && current_binding->state.load () == execution_state::yielded
+	     && current_binding->ha_close != nullptr
+	     && (current_binding->ha_close->load () & current_binding->type_bit) != 0;
+    }
+
     void
     registry_auto_reclaim (void)
     {
@@ -1247,8 +1353,10 @@ namespace cubconn
       /* from here no refused handoff or reset takes this session */
       const bool yielded = current_binding->state.exchange (execution_state::closing) == execution_state::yielded;
       UNIT_TEST_STEP (yielded ? "adopt.auto.yield_ended" : "adopt.auto.finished");
+      /* an ON session is not kept: its connection's end ends it, the HA idle close's too */
+      const bool keep = yielded && current_binding->keep_auto;
       current_binding.reset ();
-      return yielded;
+      return keep;
     }
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
@@ -1795,6 +1903,15 @@ namespace cubconn
 		latest = params.config;
 	      }
 
+	    binding->keep_auto = params.keep_con_auto;
+	    binding->type_bit = admission_type_bit (body.access_mode, body.replica_only);
+	    std::shared_ptr<std::atomic<std::uint32_t>> &verdict = m.ha_close[ch.broker_name];
+	    if (verdict == nullptr)
+	      {
+		verdict = std::make_shared<std::atomic<std::uint32_t>> (0);
+	      }
+	    binding->ha_close = verdict;
+
 	    session_entry entry;
 	    entry.token = token;
 	    std::memcpy (entry.broker_name, ch.broker_name, sizeof (entry.broker_name));
@@ -2106,7 +2223,7 @@ namespace cubconn
       for (const auto &pair : m.registry)
 	{
 	  const std::shared_ptr<session_binding> &binding = pair.second.binding;
-	  if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) != 0)
+	  if (std::strncmp (pair.second.broker_name, ch.broker_name, BROKER_NAME_MAX) != 0 || !binding->keep_auto)
 	    {
 	      continue;
 	    }
@@ -2490,6 +2607,15 @@ namespace cubconn
 	    case msg_op::RESET:
 	      handle_reset (*m, *ch);
 	      break;
+	    case msg_op::ADMISSION_ACK:
+	      if (header.length == sizeof (admission_body) && ch->hello_done.load ())
+		{
+		  admission_body body;
+		  std::memcpy (&body, payload, sizeof (body));
+		  UNIT_TEST_STEP ("adopt.ack.recv");
+		  ha_close_set (*m, ch->broker_name, body.refused_types);
+		}
+	      break;
 	    case msg_op::SESSION_STATUS:
 	      if (header.length == sizeof (session_status_body))
 		{
@@ -2546,6 +2672,16 @@ channel_done:
       }
       ch->dead.store (true);
       UNIT_TEST_STEP ("adopt.chan.closed");
+      if (ch->hello_done.load () && !m->stopping.load ())
+	{
+	  /* no driver comes back through this broker before its next channel, whose HELLO carries the verdict of
+	   * then: its idle sessions end on the verdict of now without an ack (ADR 0096) */
+	  std::lock_guard<std::mutex> guard (m->admission_mutex);
+	  if (!broker_has_live_channel (*m, ch->broker_name))
+	    {
+	      ha_close_set (*m, ch->broker_name, admission_refused_types ());
+	    }
+	}
 
       if (entry_p != NULL)
 	{
@@ -3062,6 +3198,21 @@ channel_done:
 	    }
 	}
       return -1;
+    }
+
+    /* a unit test reads the broker types whose idle sessions the broker's HA idle close ends (ADR 0096); -1 when the
+     * server holds no verdict for the broker */
+    std::int64_t
+    bridge_adoption_ha_close (const char *broker_name)
+    {
+      manager *m = adoption_Manager;
+      if (m == NULL)
+	{
+	  return -1;
+	}
+      std::lock_guard<std::mutex> guard (m->registry_mutex);
+      auto it = m->ha_close.find (broker_name);
+      return it == m->ha_close.end () ? -1 : (std::int64_t) it->second->load ();
     }
 
     /* a unit test makes an idle AUTO session yield, as the refusal of a handoff to a full server does: the one whose

@@ -1,10 +1,10 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index 98feae79..25f5cd6a 100644
+index f18931209c..53966d55f1 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -1184,7 +1184,7 @@ namespace cubconn
+@@ -1281,7 +1281,7 @@ namespace cubconn
+ 	  return;		/* an ON session yields no seat */
  	}
-       UNIT_TEST_STEP ("adopt.auto.no_reset");
        manager *m = adoption_Manager;
 -      if (m != NULL && m->seats_wanted.exchange (false))
 +      if (m != NULL && false)	/* mutant no_self_yield */

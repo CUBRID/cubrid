@@ -58,7 +58,7 @@ namespace cubconn
     /* ------------------------------------------------------------------ */
 
     static const std::uint32_t PROTO_MAGIC = 0x41444F50;	/* "ADOP" */
-    static const std::uint32_t PROTO_VERSION = 5;
+    static const std::uint32_t PROTO_VERSION = 6;
 
     enum class msg_op : std::uint32_t
     {
@@ -72,6 +72,9 @@ namespace cubconn
       SESSION_CONFIG = 17,	/* the broker's conf changed: every session of the broker takes it; body: session_config */
       SESSION_STATUS = 23,	/* 'cubrid broker status': the rows of the broker's sessions; body: session_status_body */
       SESSION_LOG = 25,		/* one session's SQL_LOG mode; body: session_log_body; answered by SESSION_CONFIG_REPLY */
+      /* the broker stored an ADMISSION; body: the admission_body it stored.  The server ends the idle sessions of
+       * the types it refuses only after this, so a driver they send away is not acked on an older copy */
+      ADMISSION_ACK = 28,
       /* a local same-uid thin csql or thin command tool adopts its own control socket; body: direct_connect_body */
       DIRECT_CONNECT = 19,	/* also the first frame of a remote channel (a socket cub_master handed over) */
 
@@ -417,6 +420,7 @@ namespace cubconn
     bool bridge_adoption_registry (std::vector<std::uint32_t> *tokens);
     bool bridge_adoption_stopping (void);
     int bridge_adoption_auto_state (int client_port);
+    std::int64_t bridge_adoption_ha_close (const char *broker_name);
     bool bridge_adoption_yield_idle (int client_port);
     std::uint64_t bridge_adoption_last_end (void);
 #endif
@@ -479,7 +483,9 @@ namespace cubconn
     bool registry_auto_is_yielded (void);
     /* a broker reset asked this session to yield */
     bool registry_auto_is_reset (void);
-    /* the connection ends; true when a yield ended it */
+    /* the session yielded and its broker's HA idle close refuses its type (ADR 0096) */
+    bool registry_auto_is_ha_close (void);
+    /* the connection ends; true when a yield ended it and the session is kept (AUTO) */
     bool registry_auto_finish (void);
     /* the session yields by itself, for its memory: its retirement keeps it as a yield does */
     void registry_auto_reclaim (void);

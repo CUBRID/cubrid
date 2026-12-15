@@ -1,8 +1,8 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index 98feae79..29e3dbea 100644
+index f18931209c..369c1fbc9f 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -1174,15 +1174,6 @@ namespace cubconn
+@@ -1258,15 +1258,6 @@ namespace cubconn
         * before they look for an idle session: one side always sees the other */
        current_binding->state.store (execution_state::idle);
        UNIT_TEST_STEP ("adopt.auto.idle");
@@ -15,6 +15,6 @@ index 98feae79..29e3dbea 100644
 -	  return;
 -	}
 -      UNIT_TEST_STEP ("adopt.auto.no_reset");
-       manager *m = adoption_Manager;
-       if (m != NULL && m->seats_wanted.exchange (false))
+       if (current_binding->ha_close != nullptr && (current_binding->ha_close->load () & current_binding->type_bit) != 0)
  	{
+ 	  /* the HA idle close (ADR 0096): read after the idle store, as ha_close_set walks after its verdict store */

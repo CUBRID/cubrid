@@ -1060,10 +1060,9 @@ namespace cubconn
       logddl_set_broker_info (shm_as_index, broker_name);
       logddl_set_ip (client_ip_str);
 
-      if (params.keep_con_auto)
+      if (!params.direct)
 	{
-	  SESSION_ID session_id;
-
+	  /* an AUTO session idles to yield and be resumed; an ON session only for the HA idle close (ADR 0096) */
 	  wake_fd = eventfd (0, EFD_CLOEXEC | EFD_NONBLOCK);
 	  if (wake_fd < 0 || !registry_auto_enable (params.token, wake_fd))
 	    {
@@ -1071,6 +1070,11 @@ namespace cubconn
 				NULL);
 	      goto retire;
 	    }
+	}
+      if (params.keep_con_auto)
+	{
+	  SESSION_ID session_id;
+
 	  as_info->cur_keep_con = KEEP_CON_AUTO;
 
 	  /* the driver session the client was given before a yield: server key | session id | secret */
