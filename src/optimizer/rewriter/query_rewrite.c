@@ -477,6 +477,9 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 	  QO_CHECK_AND_REDUCE_EQUALITY_TERMS (parser, node, merge_del_wherep);
 	}
 
+      /* before qo_rewrite_terms () turns the ROWNUM comparisons into ranges */
+      qo_push_rownum_bound_to_derived (parser, node);
+
       qo_rewrite_terms (parser, spec, wherep);
 
       /* derive single-spec restrictions from multi-spec OR terms; runs after the term-level
