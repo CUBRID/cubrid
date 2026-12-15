@@ -7707,6 +7707,10 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
       lent->invalidate = *((bool *) args);
     }
 
+  /* the call below drops this transaction from the users of the entry and may delete the entry; the query entries
+   * of this transaction must not end the use of it again */
+  qmgr_forget_list_cache_entry (thread_p, lent);
+
   return qfile_end_use_of_list_cache_entry (thread_p, lent, true);
 }
 
