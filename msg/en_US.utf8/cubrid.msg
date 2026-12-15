@@ -1586,7 +1586,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1438 The check for out-of-row storage (OOS) value chains that no record references was skipped: %1$s.
 
-1439 Last Error
+1439 No page buffer was freed for page (%1$d|%2$d) within the page latch timeout.
+
+1440 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

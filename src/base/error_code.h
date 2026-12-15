@@ -1858,8 +1858,9 @@
 #define ER_HEAP_OOS_CHECK_BAD_REFERENCE             -1436
 #define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1437
 #define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1438
+#define ER_PB_FREE_BUFFER_TIMEDOUT                  -1439
 
-#define ER_LAST_ERROR                               -1439
+#define ER_LAST_ERROR                               -1440
 
 /*
  * CAUTION!
