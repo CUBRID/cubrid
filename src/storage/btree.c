@@ -7896,7 +7896,7 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
   BTREE_SCAN *BTS;
   VPID leaf_vpid;
   int n, i;
-  int key_cnt;
+  int key_cnt, num_keys;
   double exp_ratio;
   double leaf_weight, sum_leaf_weight = 0.0, est_leafs;
   int descent_cnt = 0;
@@ -7951,7 +7951,21 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 
 	  assert_release (BTS->slot_id <= key_cnt);
 
-	  for (i = 0; i < key_cnt; i++)
+	  /* a fence record, the first or the last record of a leaf that was split, is not a key: counting it would
+	   * add up to two keys per leaf, which shows when a leaf holds few keys because their OIDs overflow. A leaf
+	   * left with fences only still counts as a leaf, without keys. */
+	  num_keys = key_cnt;
+	  if (btree_is_fence_key (BTS->C_page, 1))
+	    {
+	      BTS->slot_id = 2;
+	      num_keys--;
+	    }
+	  if (key_cnt > 1 && btree_is_fence_key (BTS->C_page, key_cnt))
+	    {
+	      num_keys--;
+	    }
+
+	  for (i = 0; i < num_keys; i++)
 	    {
 	      ret = btree_get_stats_key (thread_p, env, NULL);
 	      if (ret != NO_ERROR)
@@ -7967,10 +7981,8 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 		}
 	    }
 
-	  /* the scan now stands on the key after the last one read: the first key of the next leaf, or past it when
-	   * the sampled leaf holds fence records (the loop counts them, btree_find_next_index_record () skips them, so
-	   * it has already read as many keys of the next leaf and paired the first one). Either way the two keys are
-	   * adjacent in the index: pair them */
+	  /* the scan now stands on the first key of the next leaf, which is adjacent in the index to the last key read:
+	   * pair them */
 	  ret = btree_get_stats_leaf_boundary_pair (thread_p, env, &leaf_vpid);
 	  if (ret != NO_ERROR)
 	    {
