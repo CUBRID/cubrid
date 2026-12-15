@@ -59,14 +59,7 @@ namespace parallel_index_scan
 
     (void) pgbuf_check_page_ptype (thread_p, root_page, PAGE_BTREE);
 
-    BTREE_ROOT_HEADER *root_header = btree_get_root_header (thread_p, root_page);
-    if (root_header == NULL)
-      {
-	pgbuf_unfix_and_init (thread_p, root_page);
-	return ER_FAILED;
-      }
-
-    if (btree_glean_root_header_info (thread_p, root_header, &m_btid_int, true) != NO_ERROR)
+    if (btree_glean_root_header_info (thread_p, root_page, &m_btid_int) != NO_ERROR)
       {
 	pgbuf_unfix_and_init (thread_p, root_page);
 	return ER_FAILED;

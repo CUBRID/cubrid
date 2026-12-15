@@ -1973,7 +1973,7 @@ btree_fix_root_with_info (THREAD_ENTRY * thread_p, BTID * btid, PGBUF_LATCH_MODE
     {
       /* Get b-tree info. */
       btid_int_p->sys_btid = btid;
-      if (btree_glean_root_header_info (thread_p, root_header, btid_int_p, true) != NO_ERROR)
+      if (btree_glean_root_header_info (thread_p, root_page, btid_int_p) != NO_ERROR)
 	{
 	  assert (false);
 	  pgbuf_unfix (thread_p, root_page);
@@ -6430,28 +6430,29 @@ btree_generate_prefix_domain (BTID_INT * btid)
 
 /*
  * btree_glean_root_header_info () -
- *   return:
- *   root_header(in):
- *   btid(in):
+ *   return: error code
+ *   root_page(in): fixed root page
+ *   btid(out):
  *
  * Note: This captures the interesting header info into the BTID_INT structure.
  */
 int
-btree_glean_root_header_info (THREAD_ENTRY * thread_p, BTREE_ROOT_HEADER * root_header, BTID_INT * btid,
-			      bool is_key_type)
+btree_glean_root_header_info (THREAD_ENTRY * thread_p, PAGE_PTR root_page, BTID_INT * btid)
 {
-  int rc;
-  OR_BUF buf;
+  RECDES header_record;
+  BTREE_ROOT_HEADER *root_header;
 
-  rc = NO_ERROR;
+  if (spage_get_record (thread_p, root_page, HEADER, &header_record, PEEK) != S_SUCCESS)
+    {
+      assert_release (false);
+      return ER_FAILED;
+    }
+  root_header = (BTREE_ROOT_HEADER *) header_record.data;
 
   btid->unique_pk = root_header->unique_pk;
 
-  if (is_key_type)
-    {
-      or_init (&buf, root_header->packed_key_domain, -1);
-      btid->key_type = or_get_domain (&buf, NULL, NULL);
-    }
+  btid->key_type = tp_domain_from_packed (root_header->packed_key_domain,
+					  header_record.length - (int) offsetof (BTREE_ROOT_HEADER, packed_key_domain));
 
   COPY_OID (&btid->topclass_oid, &root_header->topclass_oid);
 
@@ -6465,15 +6466,12 @@ btree_glean_root_header_info (THREAD_ENTRY * thread_p, BTREE_ROOT_HEADER * root_
   btid->copy_buf = NULL;
   btid->copy_buf_len = 0;
 
-  if (is_key_type)
-    {
-      /* this must be discovered after the Btree key_type */
-      btid->nonleaf_key_type = btree_generate_prefix_domain (btid);
-    }
+  /* this must be discovered after the Btree key_type */
+  btid->nonleaf_key_type = btree_generate_prefix_domain (btid);
 
   btid->rev_level = root_header->rev_level;
 
-  return rc;
+  return NO_ERROR;
 }
 
 /*
@@ -8183,7 +8181,6 @@ btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_f
   VPID root_vpid;
   PAGE_PTR root_page_ptr = NULL;
   DB_TYPE dom_type;
-  BTREE_ROOT_HEADER *root_header = NULL;
   int i;
   int ret = NO_ERROR;
 
@@ -8231,13 +8228,7 @@ btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_f
   (void) pgbuf_check_page_ptype (thread_p, root_page_ptr, PAGE_BTREE);
 #endif /* !NDEBUG */
 
-  root_header = btree_get_root_header (thread_p, root_page_ptr);
-  if (root_header == NULL)
-    {
-      goto exit_on_error;
-    }
-
-  ret = btree_glean_root_header_info (thread_p, root_header, &(env->btree_scan.btid_int), true);
+  ret = btree_glean_root_header_info (thread_p, root_page_ptr, &(env->btree_scan.btid_int));
   if (ret != NO_ERROR)
     {
       pgbuf_unfix_and_init (thread_p, root_page_ptr);
@@ -9013,7 +9004,6 @@ btree_check_tree (THREAD_ENTRY * thread_p, const OID * class_oid_p, BTID * btid,
   VPID r_vpid;			/* root page identifier */
   PAGE_PTR r_pgptr = NULL;	/* root page pointer */
   BTID_INT btid_int;
-  BTREE_ROOT_HEADER *root_header = NULL;
 
   /* Fetch the root page */
   r_vpid.pageid = btid->root_pageid;
@@ -9029,15 +9019,8 @@ btree_check_tree (THREAD_ENTRY * thread_p, const OID * class_oid_p, BTID * btid,
   (void) pgbuf_check_page_ptype (thread_p, r_pgptr, PAGE_BTREE);
 #endif /* !NDEBUG */
 
-  root_header = btree_get_root_header (thread_p, r_pgptr);
-  if (root_header == NULL)
-    {
-      valid = DISK_ERROR;
-      goto error;
-    }
-
   btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info (thread_p, root_header, &btid_int, true) != NO_ERROR)
+  if (btree_glean_root_header_info (thread_p, r_pgptr, &btid_int) != NO_ERROR)
     {
       valid = DISK_ERROR;
       goto error;
@@ -10039,7 +10022,6 @@ btree_index_capacity_serial (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CAPACIT
 {
   VPID root_vpid;		/* root page identifier */
   PAGE_PTR root = NULL;		/* root page pointer */
-  BTREE_ROOT_HEADER *root_header = NULL;
   int ret = NO_ERROR;
 
   BTREE_STATS_ENV stats_env;
@@ -10059,16 +10041,10 @@ btree_index_capacity_serial (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CAPACIT
   (void) pgbuf_check_page_ptype (thread_p, root, PAGE_BTREE);
 #endif /* !NDEBUG */
 
-  root_header = btree_get_root_header (thread_p, root);
-  if (root_header == NULL)
-    {
-      goto exit_on_error;
-    }
-
   BTREE_INIT_SCAN (&(stats_env.btree_scan));
 
   stats_env.btree_scan.btid_int.sys_btid = btid;
-  ret = btree_glean_root_header_info (thread_p, root_header, &(stats_env.btree_scan.btid_int), true);
+  ret = btree_glean_root_header_info (thread_p, root, &(stats_env.btree_scan.btid_int));
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
@@ -10634,12 +10610,12 @@ btree_index_capacity_parallel (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CAPAC
       goto exit;
     }
 
-  /* glean the read-only index config once; scanners share it. It always returns NO_ERROR, so check
-   * the error stack and key_type instead -- or_get_domain can fail with or without reporting */
+  /* glean the read-only index config once; scanners share it. Its return value does not tell a failed
+   * or_get_domain, so check the error stack and key_type instead -- that can fail with or without reporting */
   memset (&btid_int, 0, sizeof (btid_int));
   btid_int.sys_btid = btid;
   er_clear ();
-  (void) btree_glean_root_header_info (thread_p, root_header, &btid_int, true);
+  (void) btree_glean_root_header_info (thread_p, root_ptr, &btid_int);
   error_code = er_errid ();
   if (error_code != NO_ERROR || btid_int.key_type == NULL)
     {
@@ -11090,7 +11066,6 @@ btree_dump (THREAD_ENTRY * thread_p, FILE * fp, BTID * btid, int level)
   VPID p_vpid;
   PAGE_PTR root = NULL;
   BTID_INT btid_int;
-  BTREE_ROOT_HEADER *root_header = NULL;
 
   p_vpid.pageid = btid->root_pageid;	/* read root page */
   p_vpid.volid = btid->vfid.volid;
@@ -11100,14 +11075,8 @@ btree_dump (THREAD_ENTRY * thread_p, FILE * fp, BTID * btid, int level)
       return;
     }
 
-  root_header = btree_get_root_header (thread_p, root);
-  if (root_header == NULL)
-    {
-      goto end;			/* do nothing */
-    }
-
   btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info (thread_p, root_header, &btid_int, true) != NO_ERROR)
+  if (btree_glean_root_header_info (thread_p, root, &btid_int) != NO_ERROR)
     {
       goto end;			/* do nothing */
     }
@@ -22388,7 +22357,6 @@ btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VAL
   bool clear_key = false;
   bool is_visible = false;
   DB_VALUE key_value, first_value, *value_p = &key_value;
-  BTREE_ROOT_HEADER *root_header = NULL;
   BTREE_SCAN btree_scan, *BTS;
   int ret = NO_ERROR;
   MVCC_SNAPSHOT *mvcc_snapshot;
@@ -22419,13 +22387,7 @@ btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VAL
 
   (void) pgbuf_check_page_ptype (thread_p, root_page_ptr, PAGE_BTREE);
 
-  root_header = btree_get_root_header (thread_p, root_page_ptr);
-  if (root_header == NULL)
-    {
-      goto exit_on_error;
-    }
-
-  ret = btree_glean_root_header_info (thread_p, root_header, &BTS->btid_int, true);
+  ret = btree_glean_root_header_info (thread_p, root_page_ptr, &BTS->btid_int);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
@@ -23660,7 +23622,6 @@ btree_rv_read_keyval_info_nocopy (THREAD_ENTRY * thread_p, char *datap, int data
   const PR_TYPE *pr_type;
   VPID root_vpid;
   PAGE_PTR root = NULL;
-  BTREE_ROOT_HEADER *root_header = NULL;
   int key_size = -1;
   int error_code = NO_ERROR;
 
@@ -23680,15 +23641,7 @@ btree_rv_read_keyval_info_nocopy (THREAD_ENTRY * thread_p, char *datap, int data
 
   (void) pgbuf_check_page_ptype (thread_p, root, PAGE_BTREE);
 
-  root_header = btree_get_root_header (thread_p, root);
-  if (root_header == NULL)
-    {
-      assert_release (false);
-      error_code = ER_FAILED;
-      goto error;
-    }
-
-  error_code = btree_glean_root_header_info (thread_p, root_header, btid, true);
+  error_code = btree_glean_root_header_info (thread_p, root, btid);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -24457,7 +24410,6 @@ btree_find_key (THREAD_ENTRY * thread_p, BTID * btid, OID * oid, DB_VALUE * key,
 {
   VPID root_vpid;
   PAGE_PTR root = NULL;
-  BTREE_ROOT_HEADER *root_header = NULL;
   BTID_INT btid_int;
   DISK_ISVALID status;
 
@@ -24471,15 +24423,12 @@ btree_find_key (THREAD_ENTRY * thread_p, BTID * btid, OID * oid, DB_VALUE * key,
 
   (void) pgbuf_check_page_ptype (thread_p, root, PAGE_BTREE);
 
-  root_header = btree_get_root_header (thread_p, root);
-  if (root_header == NULL)
+  btid_int.sys_btid = btid;
+  if (btree_glean_root_header_info (thread_p, root, &btid_int) != NO_ERROR)
     {
       status = DISK_ERROR;
       goto end;
     }
-
-  btid_int.sys_btid = btid;
-  btree_glean_root_header_info (thread_p, root_header, &btid_int, true);
   status = btree_find_key_from_page (thread_p, &btid_int, root, oid, key, clear_key);
 
 end:
@@ -24593,7 +24542,6 @@ btree_get_asc_desc (THREAD_ENTRY * thread_p, BTID * btid, int col_idx, int *asc_
   VPID r_vpid;			/* root page identifier */
   PAGE_PTR r_pgptr = NULL;	/* root page pointer */
   BTID_INT btid_int;
-  BTREE_ROOT_HEADER *root_header = NULL;
   TP_DOMAIN *domain;
   int k, ret = NO_ERROR;
 
@@ -24616,15 +24564,9 @@ btree_get_asc_desc (THREAD_ENTRY * thread_p, BTID * btid, int col_idx, int *asc_
 
   (void) pgbuf_check_page_ptype (thread_p, r_pgptr, PAGE_BTREE);
 
-  root_header = btree_get_root_header (thread_p, r_pgptr);
-  if (root_header == NULL)
-    {
-      goto exit_on_error;
-    }
-
   btid_int.sys_btid = btid;
 
-  ret = btree_glean_root_header_info (thread_p, root_header, &btid_int, true);
+  ret = btree_glean_root_header_info (thread_p, r_pgptr, &btid_int);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;

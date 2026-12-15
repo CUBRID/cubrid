@@ -38,6 +38,7 @@
 #include "object_domain.h"
 #include "object_domain_convert.h"
 #include "db_date_status.h"
+#include <atomic>
 #include <utility>
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -46,6 +47,7 @@
 #include "tz_support.h"
 #include "db_date.h"
 #include "mprec.h"
+#include "memory_hash.h"
 #include "porting_inline.hpp"
 #include "set_object.h"
 #include "string_opfunc.h"
@@ -557,6 +559,26 @@ TP_DOMAIN **tp_Domain_conversion_matrix[] = {
 static pthread_mutex_t tp_domain_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif /* SERVER_MODE */
 
+#if !defined (CS_MODE)
+/* A packed domain and the cached domain it unpacks to. Entries are only added, and tp_final () frees them with the
+ * cached domains, so they are read without a lock. */
+typedef struct tp_packed_domain TP_PACKED_DOMAIN;
+struct tp_packed_domain
+{
+  TP_PACKED_DOMAIN *next;
+  UINT64 hash;
+  TP_DOMAIN *domain;
+  int size;
+  char packed[1];
+};
+
+#define TP_PACKED_DOMAIN_BUCKETS 1024
+
+/* *INDENT-OFF* */
+static std::atomic<TP_PACKED_DOMAIN *> tp_Packed_domains[TP_PACKED_DOMAIN_BUCKETS];
+/* *INDENT-ON* */
+#endif /* !CS_MODE */
+
 
 /* *INDENT-OFF* */
 /* Notice)
@@ -739,6 +761,21 @@ tp_final (void)
       assert (tp_Domain_area == NULL);
       return;
     }
+
+#if !defined (CS_MODE)
+  for (i = 0; i < TP_PACKED_DOMAIN_BUCKETS; i++)
+    {
+      TP_PACKED_DOMAIN *entry = tp_Packed_domains[i].exchange (NULL);
+
+      while (entry != NULL)
+	{
+	  TP_PACKED_DOMAIN *next_entry = entry->next;
+
+	  free (entry);
+	  entry = next_entry;
+	}
+    }
+#endif /* !CS_MODE */
 
   /*
    * Make sure the next pointer on all the built-in domains is clear.
@@ -3233,6 +3270,82 @@ tp_domain_cache (TP_DOMAIN * transient)
 
   return domain;
 }
+
+#if !defined (CS_MODE)
+/*
+ * tp_domain_from_packed - the cached domain of a packed domain
+ *    return: cached domain or NULL for error
+ *    packed(in): packed domain (or_put_domain ())
+ *    size(in): its length
+ * Note:
+ *    Returns what or_get_domain () does, but unpacks an image only the first time it is seen: unpacking a midxkey
+ *    allocates a domain per column from an area all threads share, and compares them with the cached ones in turn.
+ */
+TP_DOMAIN *
+tp_domain_from_packed (const char *packed, int size)
+{
+  TP_PACKED_DOMAIN *entry;
+  TP_DOMAIN *domain;
+  UINT64 hash = MHT_FNV_OFFSET_64;
+  OR_BUF buf;
+  int i;
+
+  assert (size >= OR_INT_SIZE);
+
+  for (i = 0; i + OR_INT_SIZE <= size; i += OR_INT_SIZE)
+    {
+      unsigned int word;
+
+      memcpy (&word, packed + i, OR_INT_SIZE);
+      hash = (hash ^ word) * MHT_FNV_PRIME_64;
+    }
+  hash = mht_mixhash64 (hash);
+
+  /* *INDENT-OFF* */
+  std::atomic<TP_PACKED_DOMAIN *> &bucket = tp_Packed_domains[hash % TP_PACKED_DOMAIN_BUCKETS];
+  /* *INDENT-ON* */
+
+  for (entry = bucket.load (std::memory_order_acquire); entry != NULL; entry = entry->next)
+    {
+      if (entry->hash == hash && entry->size == size && memcmp (entry->packed, packed, size) == 0)
+	{
+#if !defined (NDEBUG)
+	  or_init (&buf, CONST_CAST (char *, packed), size);
+	  assert (or_get_domain (&buf, NULL, NULL) == entry->domain);
+#endif /* !NDEBUG */
+	  return entry->domain;
+	}
+    }
+
+  or_init (&buf, CONST_CAST (char *, packed), size);
+  domain = or_get_domain (&buf, NULL, NULL);
+  if (domain == NULL)
+    {
+      return NULL;
+    }
+  assert (buf.ptr == packed + size);
+
+  entry = (TP_PACKED_DOMAIN *) malloc (offsetof (TP_PACKED_DOMAIN, packed) + size);
+  if (entry == NULL)
+    {
+      /* not an error: the next call unpacks the image again */
+      return domain;
+    }
+  entry->hash = hash;
+  entry->domain = domain;
+  entry->size = size;
+  memcpy (entry->packed, packed, size);
+
+  /* threads that miss together may each add the image; the entries are equal */
+  entry->next = bucket.load (std::memory_order_relaxed);
+  while (!bucket.compare_exchange_weak (entry->next, entry, std::memory_order_release, std::memory_order_relaxed))
+    {
+      ;
+    }
+
+  return domain;
+}
+#endif /* !CS_MODE */
 
 /*
  * tp_domain_resolve - Find a domain object that matches the type, class,
