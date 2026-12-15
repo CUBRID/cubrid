@@ -6429,6 +6429,30 @@ btree_generate_prefix_domain (BTID_INT * btid)
 }
 
 /*
+ * btree_get_root_key_type () - the key type in a root header
+ *   return: cached domain, or NULL with an error
+ *   root_page(in): fixed root page
+ *   root_header(in): root header in root_page
+ */
+static TP_DOMAIN *
+btree_get_root_key_type (THREAD_ENTRY * thread_p, PAGE_PTR root_page, const BTREE_ROOT_HEADER * root_header)
+{
+  /* the packed domain is the rest of the header record */
+  int size = spage_get_record_length (thread_p, root_page, HEADER);
+  TP_DOMAIN *key_type;
+
+  size -= (int) offsetof (BTREE_ROOT_HEADER, packed_key_domain);
+  key_type = tp_domain_from_packed (root_header->packed_key_domain, size);
+  if (key_type == NULL && er_errid () == NO_ERROR)
+    {
+      /* or_get_domain () does not report every failure */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+    }
+
+  return key_type;
+}
+
+/*
  * btree_glean_root_header_info () -
  *   return:
  *   root_page(in): fixed root page
@@ -6450,11 +6474,7 @@ btree_glean_root_header_info (THREAD_ENTRY * thread_p, PAGE_PTR root_page, BTREE
 
   if (is_key_type)
     {
-      /* the packed domain is the rest of the header record */
-      int size = spage_get_record_length (thread_p, root_page, HEADER);
-
-      size -= (int) offsetof (BTREE_ROOT_HEADER, packed_key_domain);
-      btid->key_type = tp_domain_from_packed (root_header->packed_key_domain, size);
+      btid->key_type = btree_get_root_key_type (thread_p, root_page, root_header);
     }
 
   COPY_OID (&btid->topclass_oid, &root_header->topclass_oid);
@@ -11165,7 +11185,7 @@ btree_read_key_type (THREAD_ENTRY * thread_p, BTID * btid)
       return NULL;
     }
 
-  (void) or_unpack_domain (root_header->packed_key_domain, &key_type, 0);
+  key_type = btree_get_root_key_type (thread_p, root, root_header);
 
   pgbuf_unfix_and_init (thread_p, root);
 
