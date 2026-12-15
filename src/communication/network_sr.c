@@ -915,6 +915,8 @@ net_server_request_is_refused_when_prepared (THREAD_ENTRY * thread_p, int reques
     case NET_SERVER_QM_QUERY_EXECUTE:
     case NET_SERVER_QM_QUERY_PREPARE_AND_EXECUTE:
     case NET_SERVER_TM_SERVER_PARTIAL_ABORT:
+    case NET_SERVER_PL_CALL:
+      /* a routine runs statements, and a Java routine may act outside the database */
       break;
     default:
       if (!(net_Requests[request].action_attribute & CHECK_DB_MODIFICATION))
