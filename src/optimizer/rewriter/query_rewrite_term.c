@@ -1338,7 +1338,9 @@ qo_null_eval_expr (PARSER_CONTEXT * parser, PT_NODE * expr, QO_NULL_TARGET * tar
     case PT_SYS_CONNECT_BY_PATH:
     case PT_PATH_EXPR_SET:
     case PT_OID_OF_DUPLICATE_KEY:
-      /* can be other than NULL on a NULL operand, or reads another row */
+    case PT_DISK_SIZE:
+      /* can be other than NULL on a NULL operand, or reads another row; DISK_SIZE (NULL) is 0
+       * (fetch_op_disk_size (), CBRD-28746) */
       return QO_NULL_EVAL_ANY;
 
     case PT_LIKE_ESCAPE:
@@ -3453,6 +3455,40 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	      copy_arg2 = true;
 	    }
 	  arg2->info.host_var.bind_copy = true;
+	}
+
+      if (arg2->node_type == PT_HOST_VAR && arg2->info.host_var.pads_to == NULL && col == NULL
+	  && arg1->type_enum != PT_TYPE_MAYBE && arg1->type_enum != PT_TYPE_NONE
+	  && (parser->flag.is_generating_merge_xasl
+	      || (parser->host_var_derived_from != NULL && !parser->flag.host_var_derive_later)))
+	{
+	  /* CBRD-28603: the SELECT that XASL generation builds for MERGE reduces the ON equality into the UPDATE WHERE
+	   * only here, in a translation whose derived positions the execution does not fill, as a later translation
+	   * makes none. The copy would hand its context the value of its position - as the user bound it, or as the
+	   * comparison's rule cast converted it: substr (c, ?, 1) with NUMERIC 1 or '1' failed where the column it
+	   * stands for is INTEGER. The copy reads the value as the column's type, converted by the server, whatever
+	   * type each execution binds. A derived table's constant column (select ? k) is the bind itself and has no
+	   * type of its own to read it as: its copies stay as they are */
+	  if (!copy_arg2)
+	    {
+	      if ((temp = parser_copy_tree (parser, arg2)) == NULL)
+		{
+		  PT_ERRORm (parser, arg2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		  *wherep = save_where_next;
+		  continue;	/* give up */
+		}
+	      arg2 = temp;
+	      copy_arg2 = true;
+	    }
+	  temp = pt_wrap_with_cast_op (parser, arg2, arg1->type_enum, TP_FLOATING_PRECISION_VALUE, 0, arg1->data_type);
+	  if (temp == NULL)
+	    {
+	      PT_ERRORm (parser, arg2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      parser_free_tree (parser, arg2);
+	      *wherep = save_where_next;
+	      continue;		/* give up */
+	    }
+	  arg2 = temp;
 	}
 
       /* replace 'arg1' in '*wherep' with 'arg2' with location checking */
