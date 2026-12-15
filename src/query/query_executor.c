@@ -21171,56 +21171,68 @@ scan_targets:
 		   * origin is not the class the DELETE names (pt_to_delete_xasl ()); that class's LOBs come in the select
 		   * list. A DELETE over a class hierarchy locks its rows at select (pt_upd_del_reevaluates_at_force ()
 		   * refuses a flat_entity_list of more than one class), so read the last version, which is the one
-		   * deleted below, as locator_delete_force () does. The scan cache has the statement's snapshot
-		   * (qexec_upddel_setup_current_class ()), and the version it sees is older when another transaction
-		   * updated the row and committed while the select phase waited for its lock.
+		   * deleted below. The scan cache has the statement's snapshot (qexec_upddel_setup_current_class ()),
+		   * and the version it sees is older when another transaction updated the row and committed while the
+		   * select phase waited for its lock.
 		   * The scan cache does not keep the page fixed after the read, so copy the record into the scan cache
 		   * area. recdes is valid only until locator_attribute_info_force () below reuses that area. */
+		  assert (lock_get_object_lock (oid, class_oid) >= X_LOCK
+			  || lock_get_object_lock (class_oid, oid_Root_class_oid) >= X_LOCK);
 		  heap_init_get_context (thread_p, &context, oid, class_oid, &recdes, internal_class->scan_cache, COPY,
 					 NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 		  scan_code = heap_get_last_version (thread_p, &context);
 		  heap_clean_get_context (thread_p, &context);
-		  if (scan_code != S_SUCCESS)
+		  if (scan_code == S_ERROR)
 		    {
-		      if (scan_code != S_ERROR)
+		      GOTO_EXIT_ON_ERROR;
+		    }
+		  else if (scan_code == S_DOESNT_EXIST)
+		    {
+		      /* Without MVCC (SA mode) a delete is physical: a row that an earlier row of this statement
+		       * deleted, e.g. through a foreign key cascade, is gone, and the force phase skips it as well
+		       * (locator_delete_force_internal ()). */
+		    }
+		  else if (scan_code != S_SUCCESS)
+		    {
+		      /* the row is locked, so it is there */
+		      assert (false);
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, OID_AS_ARGS (oid));
+		      GOTO_EXIT_ON_ERROR;
+		    }
+		  else
+		    {
+		      if (FI_INSERTED (FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD))
 			{
-			  /* the select phase locked the row, so it is there */
-			  assert (false);
-			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, OID_AS_ARGS (oid));
+			  /* lets a test compact the row's page between the read and the decoding below */
+			  int hold_seconds = 5;
+
+			  (void) FI_TEST_ARG (thread_p, FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD, &hold_seconds,
+					      FI_INIT_STATE);
 			}
-		      GOTO_EXIT_ON_ERROR;
-		    }
-		  if (FI_INSERTED (FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD))
-		    {
-		      /* lets a test compact the row's page between the read and the decoding below */
-		      int hold_seconds = 5;
-
-		      (void) FI_TEST_ARG (thread_p, FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD, &hold_seconds,
-					  FI_INIT_STATE);
-		    }
-		  error = heap_attrinfo_read_dbvalues (thread_p, oid, &recdes, &crt_del_lob_info->attr_info);
-		  if (error != NO_ERROR)
-		    {
-		      GOTO_EXIT_ON_ERROR;
-		    }
-		  for (i = 0; i < internal_class->num_lob_attrs; i++)
-		    {
-		      DB_VALUE *attr_valp = &crt_del_lob_info->attr_info.values[i].dbvalue;
-		      if (!db_value_is_null (attr_valp))
+		      error = heap_attrinfo_read_dbvalues (thread_p, oid, &recdes, &crt_del_lob_info->attr_info);
+		      if (error != NO_ERROR)
 			{
-			  DB_ELO *elo;
-			  error = NO_ERROR;
+			  GOTO_EXIT_ON_ERROR;
+			}
+		      for (i = 0; i < internal_class->num_lob_attrs; i++)
+			{
+			  DB_VALUE *attr_valp = &crt_del_lob_info->attr_info.values[i].dbvalue;
+			  if (!db_value_is_null (attr_valp))
+			    {
+			      DB_ELO *elo;
+			      error = NO_ERROR;
 
-			  assert (db_value_type (attr_valp) == DB_TYPE_BLOB
-				  || db_value_type (attr_valp) == DB_TYPE_CLOB);
-			  elo = db_get_elo (attr_valp);
-			  if (elo)
-			    {
-			      error = db_elo_delete (elo);
-			    }
-			  if (error != NO_ERROR)
-			    {
-			      GOTO_EXIT_ON_ERROR;
+			      assert (db_value_type (attr_valp) == DB_TYPE_BLOB
+				      || db_value_type (attr_valp) == DB_TYPE_CLOB);
+			      elo = db_get_elo (attr_valp);
+			      if (elo)
+				{
+				  error = db_elo_delete (elo);
+				}
+			      if (error != NO_ERROR)
+				{
+				  GOTO_EXIT_ON_ERROR;
+				}
 			    }
 			}
 		    }
