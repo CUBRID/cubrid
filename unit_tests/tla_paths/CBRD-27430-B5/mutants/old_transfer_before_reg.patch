@@ -1,8 +1,8 @@
 diff --git a/src/connection/adoption.cpp b/src/connection/adoption.cpp
-index c95d096535..3ef5c05d0d 100644
+index f18931209c..1e6df608cc 100644
 --- a/src/connection/adoption.cpp
 +++ b/src/connection/adoption.cpp
-@@ -1670,6 +1670,12 @@ namespace cubconn
+@@ -2080,6 +2080,12 @@ namespace cubconn
  	  (void) send_message (ch, msg_op::HANDOFF_REJECT, &reject, sizeof (reject));
  	  return false;
  	}
@@ -15,7 +15,7 @@ index c95d096535..3ef5c05d0d 100644
        UNIT_TEST_STEP ("adopt.direct.prepped");
  
        session_params params;
-@@ -1715,7 +1721,7 @@ namespace cubconn
+@@ -2125,7 +2131,7 @@ namespace cubconn
  	std::lock_guard<std::mutex> send_guard (ch.send_mutex);
  	std::lock_guard<std::mutex> reg_guard (m.registry_mutex);
  	std::uint32_t token = 0;
@@ -24,7 +24,7 @@ index c95d096535..3ef5c05d0d 100644
  	  {
  	    refused = true;
  	    reject.reason = (std::int32_t) reject_reason::SHUTDOWN;
-@@ -1728,8 +1734,7 @@ namespace cubconn
+@@ -2138,8 +2144,7 @@ namespace cubconn
  	else
  	  {
  	    params.token = token;
@@ -34,3 +34,12 @@ index c95d096535..3ef5c05d0d 100644
  	    params.client_fd = client_fd;
  	    binding->client_fd = client_fd;
  
+@@ -3056,7 +3061,7 @@ channel_done:
+       THREAD_ENTRY *stopper = thread_get_thread_entry_info ();
+       {
+ 	std::unique_lock<std::mutex> lock (m->registry_mutex);
+-	while (!m->registry.empty ())
++	while (false && !m->registry.empty ())
+ 	  {
+ 	    for (auto &pair : m->registry)
+ 	      {
