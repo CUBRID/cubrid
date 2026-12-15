@@ -327,10 +327,22 @@ void db_value_printer::describe_value (const db_value *value)
 	  break;
 
 	case DB_TYPE_JSON:
+	{
+	  char *json_body = db_get_json_raw_body (value);
+
 	  m_buf ("json '");
-	  describe_data (value);
+	  for (const char *c = json_body; *c != '\0'; c++)
+	    {
+	      if (*c == '\'')
+		{
+		  m_buf += '\'';
+		}
+	      m_buf += *c;
+	    }
 	  m_buf += '\'';
-	  break;
+	  db_private_free (NULL, json_body);
+	}
+	break;
 
 	case DB_TYPE_TIME:
 	  m_buf ("time '");

@@ -9279,6 +9279,10 @@ sbtree_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_unpack_btid (request, &stat_info.btid);
   assert_release (!BTID_IS_NULL (&stat_info.btid));
 
+  /* the reply packs these whatever btree_get_stats () returns; a failure must not send stack bytes */
+  stat_info.leafs = 0;
+  stat_info.pages = 0;
+  stat_info.height = 0;
   stat_info.keys = 0;
   stat_info.pkeys_size = 0;	/* do not request pkeys info */
   stat_info.pkeys = NULL;
@@ -10394,6 +10398,8 @@ ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
@@ -10583,6 +10589,8 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
@@ -10631,6 +10639,8 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
