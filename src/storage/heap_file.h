@@ -39,6 +39,7 @@
 #include "heap_attrinfo.h"
 #include "mem_block.hpp"
 #include "mvcc.h"
+#include "oos_small_vector.hpp"
 #include "page_buffer.h"
 #include "perf_monitor.h"
 #include "storage_common.h"
@@ -50,6 +51,10 @@ class multi_index_unique_stats;
 class record_descriptor;
 /* *INDENT-OFF* */
 class heap_pending_record;
+namespace cubstorage
+{
+  class bestspace;
+}
 /* *INDENT-ON* */
 
 #define HFID_EQ(hfid_ptr1, hfid_ptr2) \
@@ -143,6 +148,11 @@ typedef enum
   HEAP_SCAN_READ_COPY = 0,
   HEAP_SCAN_READ_LOCAL_CACHE = 1
 } HEAP_SCAN_READ_MODE;
+
+/* Cached (copy-to-local-cache) heap scan is active on this scan cache (CBRD-27041).  A scan opened as a cached one
+ * whose local page buffer could not be allocated reads in COPY mode instead (heap_scancache_start_internal ()). */
+#define HEAP_SCAN_IS_LOCAL_CACHE_READ(scan_cache) \
+  ((scan_cache)->read_mode == HEAP_SCAN_READ_LOCAL_CACHE && (scan_cache)->local_cache_handle != NULL)
 
 // *INDENT-OFF*
 typedef struct heap_scancache HEAP_SCANCACHE;
@@ -519,6 +529,71 @@ extern SCAN_CODE heap_page_list_fix_next (THREAD_ENTRY * thread_p, const HFID * 
 extern bool heap_page_is_not_in_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_heap);
 extern bool heap_page_belongs_to_class (THREAD_ENTRY * thread_p, PAGE_PTR page_heap, const OID * class_oid);
 
+/* a heap's data sectors in file order, taken after a snapshot and kept for the calls that walk the heap with it
+ * (heap_file_order_cache_get ()); unloaddb keeps one in its transaction descriptor between fetch calls */
+/* the read-ahead of a file-order walk: the pages of the next sectors of the walk are hinted to the OS while it reads
+ * the current one; the distance in sectors is tuned while the walk goes (heap_file_order_scan_tune ()) */
+typedef struct heap_file_order_read_ahead HEAP_FILE_ORDER_READ_AHEAD;
+struct heap_file_order_read_ahead
+{
+  int max;			/* the upper bound of the distance; 0 turns the hints off */
+  int distance;			/* the sectors of the walk hinted ahead of the one being read */
+  int next_idx;			/* the first sector not hinted yet */
+  int cur_idx;			/* the sector the counters below are for; -1 before the first */
+  int cur_pages;		/* the pages fixed in that sector */
+  int cur_stalled;		/* ... of them, the ones that waited for the device */
+  INT64 cur_stall_us;		/* ... and how long they waited */
+  double avg_stall_us;		/* the wait per sector, smoothed; negative before the first sector */
+  int probing;			/* after a raise: the sectors hinted at the old distance still to be read */
+  int window_left;		/* after those: the sectors left in the window that judges the raise */
+  INT64 window_stall_us;	/* the wait in that window */
+  double stall_before;		/* avg_stall_us at the raise */
+  int prev_distance;		/* the distance before the raise */
+  int ceiling;			/* while ceiling_hold is positive, the distance is not raised over ceiling */
+  int ceiling_hold;
+  int quiet;			/* the sectors in a row whose hints found every page in the buffer */
+};
+
+typedef struct heap_file_order_cache HEAP_FILE_ORDER_CACHE;
+struct heap_file_order_cache
+{
+  TRANID trid;			/* the transaction the sectors were taken for */
+  unsigned int build_serial;	/* the build of that transaction's snapshot they were taken after */
+  OID class_oid;
+  HFID hfid;
+  int nsects;
+  FILE_PARTIAL_SECTOR *sectors;	/* sorted by VSID; malloc'ed, so any thread may let them go */
+  HEAP_FILE_ORDER_READ_AHEAD ra;	/* kept over the fetch requests of the walk */
+};
+
+extern int heap_file_order_cache_get (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_CACHE ** cache_p, TRANID trid,
+				      unsigned int build_serial, const OID * class_oid, const HFID * hfid);
+extern void heap_file_order_cache_free (HEAP_FILE_ORDER_CACHE ** cache_p);
+
+/* a heap walked in file order: page by page from the sector bitmaps of a HEAP_FILE_ORDER_CACHE instead of following
+ * the page links (heap_file_order_scan_start ()) */
+typedef struct heap_file_order_scan HEAP_FILE_ORDER_SCAN;
+struct heap_file_order_scan
+{
+  HFID hfid;
+  const FILE_PARTIAL_SECTOR *sectors;	/* the heap's data sectors, sorted by VSID; borrowed */
+  int nsects;
+  int nparts;			/* the sectors are split by sector id modulo nparts; 1 reads every sector */
+  int part;			/* the part read: the sectors whose id modulo nparts is part */
+  int sect_idx;			/* the sector being read */
+  size_t pgoffset;		/* the page offset in that sector to look from */
+  VPID vpid;			/* the page being read; null between pages */
+  VPID resume_vpid;		/* the page of the row to resume after, until the scan fixes it again */
+  OID last_oid;			/* the last row returned from vpid; null at the page's start */
+  HEAP_FILE_ORDER_READ_AHEAD *ra;	/* the cache's read-ahead */
+};
+
+extern void heap_file_order_scan_start (const HFID * hfid, HEAP_FILE_ORDER_CACHE * cache, int nparts, int part,
+					const OID * resume_oid, int read_ahead_max, HEAP_FILE_ORDER_SCAN * scan);
+extern SCAN_CODE heap_file_order_scan_next (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_SCAN * scan, OID * class_oid,
+					    OID * oid, RECDES * recdes, HEAP_SCANCACHE * scan_cache, int ispeeking,
+					    HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy);
+
 extern SCAN_CODE heap_prev_record_info (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * next_oid,
 					RECDES * recdes, HEAP_SCANCACHE * scan_cache, int ispeeking,
 					DB_VALUE ** cache_recordinfo);
@@ -552,6 +627,7 @@ extern int heap_get_num_data_pages (THREAD_ENTRY * thread_p, const HFID * hfid, 
  * heap_estimate () below still returns *npages (or -1 on error) -- do not test the two the same way. */
 extern int heap_get_num_objects (THREAD_ENTRY * thread_p, const HFID * hfid, int *npages, INT64 * nobjs,
 				 int *avg_length);
+extern int heap_get_class_repl_on (THREAD_ENTRY * thread_p, const OID * class_oid, bool * repl_on);
 
 extern int heap_estimate (THREAD_ENTRY * thread_p, const HFID * hfid, int *npages, INT64 * nobjs, int *avg_length);
 extern int heap_estimate_num_objects (THREAD_ENTRY * thread_p, const HFID * hfid);
@@ -680,6 +756,8 @@ extern int heap_dump_capacity (THREAD_ENTRY * thread_p, FILE * fp, const HFID * 
 extern OR_CLASSREP *heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes,
 					REPR_ID reprid, int *idx_incache);
 extern int heap_classrepr_free (OR_CLASSREP * classrep, int *idx_incache);
+extern void heap_classrepr_pin_begin (void);
+extern void heap_classrepr_pin_end (void);
 extern REPR_ID heap_get_class_repr_id (THREAD_ENTRY * thread_p, OID * class_oid);
 extern int heap_classrepr_find_index_id (OR_CLASSREP * classrepr, const BTID * btid);
 #if defined (ENABLE_UNUSED_FUNCTION)
@@ -809,6 +887,26 @@ extern void heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid,
 extern bool heap_bestspace_classify_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, OID * class_oid,
 					  std::uint8_t * code);
 
+/* what the rollback hook keeps from one undone heap record to the next, within one rollback: the heaps of the classes
+ * it saw last, and their bestspaces once absorbed. See heap_bestspace_rollback_feedback () */
+#define HEAP_BSMAP_ROLLBACK_CLASSES 4
+typedef struct heap_bsmap_rollback_cache HEAP_BSMAP_ROLLBACK_CACHE;
+struct heap_bsmap_rollback_cache
+{
+  std::uint64_t hfid_generation;	/* the HFID cache's invalidation clock the entries were looked up under */
+  std::uint64_t registry_generation;	/* the bestspace registry's destroy count the entries were looked up under */
+  int used;
+  int next;			/* the entry to replace once all are used */
+  OID class_oid[HEAP_BSMAP_ROLLBACK_CLASSES];
+  HFID hfid[HEAP_BSMAP_ROLLBACK_CLASSES];
+  /* *INDENT-OFF* */
+  cubstorage::bestspace *bestspace[HEAP_BSMAP_ROLLBACK_CLASSES];	/* absorbed, or NULL: not looked up yet */
+  /* *INDENT-ON* */
+};
+extern void heap_bestspace_rollback_init (HEAP_BSMAP_ROLLBACK_CACHE * cache);
+extern void heap_bestspace_rollback_feedback (THREAD_ENTRY * thread_p, HEAP_BSMAP_ROLLBACK_CACHE * cache,
+					      PAGE_PTR pgptr);
+
 typedef struct heap_bsmap_audit HEAP_BSMAP_AUDIT;
 struct heap_bsmap_audit
 {
@@ -869,12 +967,6 @@ extern bool heap_is_page_header (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern int heap_alloc_new_page (THREAD_ENTRY * thread_p, HFID * hfid, OID class_oid, PGBUF_WATCHER * home_hint_p,
 				VPID * new_page_vpid);
 
-// *INDENT-OFF*
-namespace cubstorage
-{
-  class bestspace;
-}
-// *INDENT-ON*
 extern int heap_alloc_new_pages (THREAD_ENTRY * thread_p, HFID * hfid, int npages, VPID * new_page_vpids,
 				 PGBUF_WATCHER * new_pg_watcher, cubstorage::bestspace * bestspace);
 
@@ -914,6 +1006,7 @@ extern void heap_log_postpone_heap_append_pages (THREAD_ENTRY * thread_p, const 
 // *INDENT-OFF*
 struct oos_chain_ref;		// oos_file.hpp: head OOS OID + identity stamp
 using OOS_REF_VECTOR = std::vector<oos_chain_ref>;
+using OOS_REF_SMALL_VECTOR = oos_small_vector<oos_chain_ref, 8>;
 // *INDENT-ON*
 
 /* Parses every OOS inline stub of record into a chain reference (head OOS OID + identity stamp),
@@ -921,6 +1014,9 @@ using OOS_REF_VECTOR = std::vector<oos_chain_ref>;
  * with ER_HEAP_OOS_BAD_INLINE_HEADER (error set) and leaves oos_refs empty; an offset table without a
  * terminator or without any OOS entry still fails with ER_FAILED. */
 extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_VECTOR & oos_refs);
+/* *INDENT-OFF* */
+extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_SMALL_VECTOR & oos_refs);
+/* *INDENT-ON* */
 
 /* lob */
 extern int heap_rv_lob_remove_dir (THREAD_ENTRY * thread_p, LOG_RCV * rcv);

@@ -248,6 +248,7 @@ static PT_NODE *pt_eval_opt_type (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_TYPE_ENUM pt_common_type_op (PT_TYPE_ENUM t1, PT_OP_TYPE op, PT_TYPE_ENUM t2);
 static int pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_OP_TYPE op,
 			       PT_TYPE_ENUM common_type, PT_NODE * node);
+static int pt_coerce_continued_case (PARSER_CONTEXT * parser, PT_NODE * prev, PT_TYPE_ENUM common_type);
 static int pt_check_and_coerce_to_time (PARSER_CONTEXT * parser, PT_NODE * src);
 static int pt_check_and_coerce_to_date (PARSER_CONTEXT * parser, PT_NODE * src);
 static int pt_coerce_str_to_time_date_utime_datetime (PARSER_CONTEXT * parser, PT_NODE * src,
@@ -279,6 +280,7 @@ static PT_NODE *pt_wrap_expr_w_exp_dom_cast (PARSER_CONTEXT * parser, PT_NODE * 
 static bool pt_is_op_with_forced_common_type (PT_OP_TYPE op);
 static bool pt_check_const_fold_op_w_args (PT_OP_TYPE op, DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE * arg3,
 					   TP_DOMAIN * domain);
+static bool pt_limit_sum_overflows (const PT_NODE * expr, DB_VALUE * arg1, DB_VALUE * arg2, TP_DOMAIN * domain);
 static bool pt_is_range_or_comp (PT_OP_TYPE op);
 static bool pt_is_op_w_collation (const PT_OP_TYPE op);
 static COLLATION_RESULT pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NODE * node,
@@ -3049,6 +3051,35 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_CHAR;
       sig.return_type.type = pt_arg_type::NORMAL;
       sig.return_type.val.type = PT_TYPE_BIGINT;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
+      num = 0;
+
+      /* one overload */
+
+      sig.arg1_type.type = pt_arg_type::GENERIC;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_CHAR;
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_INTEGER;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+      num = 0;
+
+      /* one overload */
+
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_OBJECT;
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = (op == PT_CLASS_LAST_ANALYZED_BY_OID) ? PT_TYPE_DATETIME : PT_TYPE_INTEGER;
       def->overloads[num++] = sig;
 
       def->overloads_count = num;
@@ -6645,6 +6676,41 @@ pt_is_symmetric_type (const PT_TYPE_ENUM type_enum)
 }
 
 /*
+ * pt_is_string_argument () - CBRD-28629: whether every signature of the operator that has the argument (0 for the
+ *   first) takes a string there: type checking casts there an operand it could not type into a string
+ */
+bool
+pt_is_string_argument (const PT_OP_TYPE op, const int arg_index)
+{
+  EXPRESSION_DEFINITION def;
+  if (arg_index < 0 || arg_index > 2 || !pt_get_expression_definition (op, &def))
+    {
+      return false;
+    }
+  bool has_argument = false;
+  for (int i = 0; i < def.overloads_count; i++)
+    {
+      const EXPRESSION_SIGNATURE *sig = &def.overloads[i];
+      const PT_ARG_TYPE *arg = arg_index == 0 ? &sig->arg1_type : arg_index == 1 ? &sig->arg2_type : &sig->arg3_type;
+      if (arg->type == pt_arg_type::NORMAL && arg->val.type == PT_TYPE_NONE)
+	{
+	  /* a signature without the argument (the one-argument LTRIM, FROM_UNIXTIME without a format) */
+	  continue;
+	}
+      const bool takes_string = arg->type == pt_arg_type::NORMAL ? PT_IS_CHAR_STRING_TYPE (arg->val.type)
+	: arg->type == pt_arg_type::GENERIC && (arg->val.generic_type == PT_GENERIC_TYPE_STRING
+						|| arg->val.generic_type == PT_GENERIC_TYPE_STRING_VARYING
+						|| arg->val.generic_type == PT_GENERIC_TYPE_CHAR);
+      if (!takes_string)
+	{
+	  return false;
+	}
+      has_argument = true;
+    }
+  return has_argument;
+}
+
+/*
  * pt_is_symmetric_op () -
  *   return:
  *   op(in):
@@ -6796,6 +6862,8 @@ pt_is_symmetric_op (const PT_OP_TYPE op)
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_INCR:
     case PT_DECR:
     case PT_RAND:
@@ -7298,8 +7366,9 @@ pt_false_where (PARSER_CONTEXT * parser, PT_NODE * node)
 
       for (from = node->info.query.q.select.from; from; from = from->next)
 	{
-	  /* exclude outer join spec from folding */
+	  /* exclude outer join spec from folding, and the inner of an ANTI JOIN: no inner row keeps every outer row */
 	  if (from->info.spec.join_type == PT_JOIN_LEFT_OUTER || from->info.spec.join_type == PT_JOIN_RIGHT_OUTER
+	      || from->info.spec.join_type == PT_JOIN_ANTI
 	      || (from->next
 		  && ((from->next->info.spec.join_type == PT_JOIN_LEFT_OUTER)
 		      || (from->next->info.spec.join_type == PT_JOIN_RIGHT_OUTER))))
@@ -7434,6 +7503,7 @@ pt_to_false_subquery (PARSER_CONTEXT * parser, PT_NODE * node)
   const char *alias_print;
   PT_SELECT_INFO *subq;
   PT_NODE *col, *set, *spec, *old_list, *old_col;
+  PT_NODE *false_query;
 
   if (node->info.query.flag.has_outer_spec == 1 || node->info.query.flag.is_sort_spec
       || node->info.query.flag.is_insert_select)
@@ -7590,12 +7660,14 @@ pt_to_false_subquery (PARSER_CONTEXT * parser, PT_NODE * node)
       alias_print = node->alias_print;
 
       node->next = NULL;
-      parser_free_tree (parser, node);
+      false_query = node;
 
+      /* the folded query is out of the tree, where no walk frees it: the parser owns it, and frees it (the values of
+       * its nodes included) only when it is freed (pt_register_false_query ()) */
       node = parser_new_node (parser, PT_VALUE);
-      if (!node)
+      if (node == NULL || pt_register_false_query (parser, false_query) == NULL)
 	{
-	  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	  PT_ERRORm (parser, false_query, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
 	  return NULL;
 	}
 
@@ -7605,6 +7677,9 @@ pt_to_false_subquery (PARSER_CONTEXT * parser, PT_NODE * node)
       node->type_enum = PT_TYPE_NULL;
       node->info.value.location = 0;
       node->info.value.is_false_where = true;
+      /* kept for printing: a view stores its query printed after this folding, and the grammar does not take a value
+       * for a derived table or a CTE definition. The query keeps the types of its columns, which a NULL lacks */
+      node->info.value.false_query = false_query;
       node->flag.is_hidden_column = hidden;
       node->next = next;	/* restore link */
 
@@ -8599,9 +8674,11 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
 
       is_subquery = node->info.query.is_subquery;
 
-      /* An operand of a set operation stays a query (stays_query): the set operation folds it (pt_fold_union ()),
-       * and the collations in which the set operation compares the columns of the operand it folds to are read
-       * from the select list of the empty operand, which a value no longer has (pt_fold_union_collation ()). */
+      /* A query that stays a query (stays_query) is not folded into a value: an operand of a set operation, which
+       * the set operation folds (pt_fold_union ()) and whose select list holds the collations in which the set
+       * operation compares the columns of the operand it folds to (pt_fold_union_collation ()), and a SELECT of the
+       * statement itself, even in parentheses, which would leave the statement nothing to execute
+       * (pt_mark_set_operations_stay_queries (), CBRD-28385). */
       if (sc_info->donot_fold == false
 	  && (is_subquery == PT_IS_SUBQUERY || is_subquery == PT_IS_UNION_SUBQUERY
 	      || is_subquery == PT_IS_CTE_NON_REC_SUBQUERY || is_subquery == PT_IS_CTE_REC_SUBQUERY)
@@ -8689,8 +8766,11 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
       /* a PT_CTE node is actually a union between two queries */
     case PT_CTE:
 
-      /* check if union can be folded */
-      do_fold = pt_check_union_is_foldable (parser, node);
+      /* check if union can be folded. A typing pass that must not fold (donot_fold) leaves it, as it leaves a SELECT
+       * with a false WHERE above: the name binding of a derived table types its query that way to take the columns
+       * of the derived table from its select list, which a set operation folded into a value no longer has, so a
+       * column of a derived table whose operands are all empty was "not defined" (CBRD-28644) */
+      do_fold = sc_info->donot_fold ? STATEMENT_SET_FOLD_NOTHING : pt_check_union_is_foldable (parser, node);
       if (do_fold != STATEMENT_SET_FOLD_NOTHING)
 	{
 	  node = pt_fold_union (parser, node, do_fold);
@@ -9329,7 +9409,7 @@ pt_record_host_var_bind_domain (PARSER_CONTEXT * parser, const PT_NODE * hv_node
   const int index = hv_node->info.host_var.index;
   if (index < parser->host_var_count && parser->host_var_derived_from == NULL && parser->host_var_bind_domains != NULL
       && !hv_node->info.host_var.rule_cast && hv_node->info.host_var.pads_to == NULL
-      && !(parser->host_var_format_classes[index] & PT_HOST_VAR_BIND_DOMAIN))
+      && !hv_node->info.host_var.bind_copy && !(parser->host_var_format_classes[index] & PT_HOST_VAR_BIND_DOMAIN))
     {
       parser->host_var_bind_domains[index] = hv_node->expected_domain;
     }
@@ -9345,10 +9425,12 @@ static void
 pt_preset_hostvar_domain (PARSER_CONTEXT * parser, PT_NODE * hv_node, bool record_bind_domain)
 {
   pt_hv_consistent_data_type_with_domain (parser, hv_node);
-  if (parser->host_var_count <= hv_node->info.host_var.index || hv_node->info.host_var.pads_to != NULL)
+  if (parser->host_var_count <= hv_node->info.host_var.index || hv_node->info.host_var.pads_to != NULL
+      || hv_node->info.host_var.bind_copy)
     {
       /* automated parameters are not needed an expected domain; a bind copy does not type its user position:
-       * the type checking that runs again after the rewrites types it in its new comparison */
+       * the type checking that runs again after the rewrites types it in its new comparison, and a copy of
+       * another type than CHAR in its new context (CBRD-28563), whose domain the copy reads from a derived position */
       return;
     }
 
@@ -9681,6 +9763,76 @@ pt_get_common_datetime_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM common_type, 
     }
 
   return PT_TYPE_NONE;
+}
+
+/*
+ * pt_coerce_continued_case () - cast the THEN of each continued case and the ELSE of a CASE or DECODE chain to the
+ *				 common type
+ *   return: NO_ERROR on success, ER_FAILED on error
+ *   parser(in):
+ *   prev(in/out): the case whose arg2 is cast, the whole case first
+ *   common_type(in): the type of the whole case
+ *
+ * Note: a continued case takes the common type and the domain of its cast THEN on the way down. One whose THEN is
+ *	 NULL takes, on the way back, the domain of its other side cast below, as pt_to_compatible_cast () gives a set
+ *	 operation the domain of its operand.
+ */
+static int
+pt_coerce_continued_case (PARSER_CONTEXT * parser, PT_NODE * prev, PT_TYPE_ENUM common_type)
+{
+  PT_NODE *nextcase = prev->info.expr.arg2;
+  PT_NODE *next_arg1;
+  PT_TYPE_ENUM next_arg1_type;
+
+  if (nextcase == NULL || nextcase->type_enum == common_type || nextcase->type_enum == PT_TYPE_NULL)
+    {
+      return NO_ERROR;
+    }
+
+  if (nextcase->node_type != PT_EXPR || (nextcase->info.expr.op != PT_CASE && nextcase->info.expr.op != PT_DECODE))
+    {
+      /* cast nextcase to common type */
+      if (pt_coerce_expression_argument (parser, prev, &nextcase, common_type, NULL) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      prev->info.expr.arg2 = nextcase;
+      return NO_ERROR;
+    }
+
+  /* cast nextcase->arg1 to common type; a NULL THEN is left as it is */
+  next_arg1 = nextcase->info.expr.arg1;
+  next_arg1_type = next_arg1->type_enum;
+  if (next_arg1_type != common_type)
+    {
+      if (pt_coerce_expression_argument (parser, nextcase, &next_arg1, common_type, NULL) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      nextcase->info.expr.arg1 = next_arg1;
+      /* nextcase was already evaluated and may have a data_type set. We need to replace it with the
+       * cast data_type */
+      nextcase->type_enum = common_type;
+      if (nextcase->data_type)
+	{
+	  parser_free_tree (parser, nextcase->data_type);
+	}
+      /* set it even if nextcase had none; constant folding casts nextcase to it */
+      nextcase->data_type = parser_copy_tree_list (parser, next_arg1->data_type);
+    }
+
+  if (pt_coerce_continued_case (parser, nextcase, common_type) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  if (next_arg1_type == PT_TYPE_NULL && nextcase->info.expr.arg2 != NULL)
+    {
+      /* a NULL THEN does not type nextcase: it takes the domain of its other side, cast by now */
+      nextcase->data_type = parser_copy_tree_list (parser, nextcase->info.expr.arg2->data_type);
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -11305,58 +11457,14 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
       if (arg2_type != common_type)
 	{
 	  /* arg2 is a case list, we need to walk it and cast all arguments */
-	  PT_NODE *nextcase = arg2;
-	  PT_NODE *prev = node;
-	  while (nextcase)
+	  if (pt_coerce_continued_case (parser, node, common_type) != NO_ERROR)
 	    {
-	      if (nextcase->type_enum == common_type || nextcase->type_enum == PT_TYPE_NULL)
-		{
-		  break;
-		}
-
-	      if (nextcase->node_type == PT_EXPR
-		  && (nextcase->info.expr.op == PT_CASE || nextcase->info.expr.op == PT_DECODE))
-		{
-		  /* cast nextcase->arg1 to common type */
-		  PT_NODE *next_arg1 = nextcase->info.expr.arg1;
-		  PT_TYPE_ENUM next_arg1_type = next_arg1->type_enum;
-		  if (next_arg1_type != common_type && next_arg1_type != PT_TYPE_NULL)
-		    {
-		      if (pt_coerce_expression_argument (parser, nextcase, &next_arg1, common_type, NULL) != NO_ERROR)
-			{
-			  /* abandon implicit casting and return error */
-			  node->type_enum = PT_TYPE_NONE;
-			  goto error;
-			}
-		      nextcase->info.expr.arg1 = next_arg1;
-		      /* nextcase was already evaluated and may have a data_type set. We need to replace it with the
-		       * cast data_type */
-		      nextcase->type_enum = common_type;
-		      if (nextcase->data_type)
-			{
-			  parser_free_tree (parser, nextcase->data_type);
-			}
-		      /* set it even if nextcase had none; constant folding casts nextcase to it */
-		      nextcase->data_type = parser_copy_tree_list (parser, next_arg1->data_type);
-		    }
-		  /* set nextcase to nextcase->arg2 and continue */
-		  prev = nextcase;
-		  nextcase = nextcase->info.expr.arg2;
-		  continue;
-		}
-	      else
-		{
-		  /* cast nextcase to common type */
-		  if (pt_coerce_expression_argument (parser, prev, &nextcase, common_type, NULL) != NO_ERROR)
-		    {
-		      /* abandon implicit casting and return error */
-		      node->type_enum = PT_TYPE_NONE;
-		      goto error;
-		    }
-		  prev->info.expr.arg2 = nextcase;
-		  nextcase = NULL;
-		}
+	      /* abandon implicit casting and return error */
+	      node->type_enum = PT_TYPE_NONE;
+	      goto error;
 	    }
+	  /* re-read arg2 to include the wrapped cast, as arg1 is above */
+	  arg2 = node->info.expr.arg2;
 	}
       break;
 
@@ -18704,7 +18812,10 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_CURRENT_VALUE_BY_OID:
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       /* constant folding for this expression is never performed : is always resolved on server */
       return 0;
     case PT_LIST_DBS:
@@ -19243,7 +19354,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	   || op == PT_BLOB_TO_BIT || op == PT_BLOB_LENGTH || op == PT_CHAR_TO_CLOB || op == PT_CLOB_TO_CHAR
 	   || op == PT_CLOB_LENGTH || op == PT_EXEC_STATS || op == PT_TRACE_STATS || op == PT_TZ_OFFSET
 	   || op == PT_ESTIMATED_TABLE_ROWS || op == PT_ESTIMATED_AVG_ROW_LENGTH
-	   || op == PT_ESTIMATED_DATA_LENGTH || op == PT_ESTIMATED_DATA_FREE)
+	   || op == PT_ESTIMATED_DATA_LENGTH || op == PT_ESTIMATED_DATA_FREE || op == PT_CLASS_LAST_ANALYZED_BY_OID
+	   || op == PT_CLASS_STATS_STRATEGY_BY_OID)
     {
       goto end;
     }
@@ -19505,11 +19617,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	case PT_INCR:
 	case PT_DECR:
 	  {
-	    PT_NODE *entity = NULL, *top, *spec;
+	    PT_NODE *entity = NULL, *spec;
 	    PT_NODE *dtype;
 	    const char *attr_name;
 	    SEMANTIC_CHK_INFO *sc_info = (SEMANTIC_CHK_INFO *) arg;
-	    int attrid, shared;
+	    int attrid, shared, error, save;
 	    DB_DOMAIN *dom;
 
 	    /* add an argument, oid of instance to do increment */
@@ -19529,24 +19641,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		    goto end;
 		  }
 
-		if (sc_info && (top = sc_info->top_node) && (top->node_type == PT_SELECT))
+		spec = (sc_info != NULL && sc_info->top_node != NULL)
+		  ? pt_find_click_counter_spec (parser, sc_info->top_node, opd1) : NULL;
+		if (spec != NULL)
 		  {
-		    /* if given top node, find domain class, and check if it is a derived class */
-		    spec = pt_find_entity (parser, top->info.query.q.select.from, opd1->info.name.spec_id);
-		    if (spec)
-		      {
-			entity = spec->info.spec.entity_name;
-		      }
-		  }
-		else
-		  {
-		    entity = pt_name (parser, opd1->info.name.resolved);
-		    if (entity == NULL)
-		      {
-			has_error = true;
-			goto end;
-		      }
-		    entity->info.name.db_object = db_find_class (entity->info.name.original);
+		    entity = spec->info.spec.entity_name;
 		  }
 
 		if (entity == NULL || entity->info.name.db_object == NULL)
@@ -19616,7 +19715,12 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		goto end;
 	      }
 
-	    if (sm_att_info (entity->info.name.db_object, attr_name, &attrid, &dom, &shared, 0) < 0)
+	    /* mq_translate_tree () checks the authorization of the target as UPDATE does, and a view user may lack it on
+	     * the base class */
+	    AU_SAVE_AND_DISABLE (save);
+	    error = sm_att_info (entity->info.name.db_object, attr_name, &attrid, &dom, &shared, 0);
+	    AU_RESTORE (save);
+	    if (error < 0)
 	      {
 		has_error = true;
 		goto end;
@@ -19629,6 +19733,13 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 
 	  [[fallthrough]];
 	default:
+	  if (op == PT_EQ && expr->info.expr.qualifier == PT_EQ_TORDER)
+	    {
+	      /* the DECODE equality compares a NULL as a value: a NULL first operand equals only the NULLs of the
+	       * second, which a NULL standing for that operand would make it equal to on every row (CBRD-28613), as
+	       * the first operand's check above keeps */
+	      goto end;
+	    }
 	  db_make_null (&dummy);
 	  arg2 = &dummy;
 	  type2 = PT_TYPE_NULL;
@@ -19971,7 +20082,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  goto end;
 	}
 
-      if (!pt_check_const_fold_op_w_args (op, arg1, arg2, arg3, domain))
+      if (!pt_check_const_fold_op_w_args (op, arg1, arg2, arg3, domain)
+	  || pt_limit_sum_overflows (expr, arg1, arg2, domain))
 	{
 	  goto end;
 	}
@@ -19979,8 +20091,24 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (pt_evaluate_db_value_expr (parser, expr, op, arg1, arg2, arg3, &dbval_res, domain, opd1, opd2, opd3,
 				     qualifier))
 	{
+	  if ((op == PT_LIKE_LOWER_BOUND || op == PT_LIKE_UPPER_BOUND) && !DB_IS_NULL (&dbval_res)
+	      && QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (&dbval_res)) && dbval_res.data.ch.info.is_max_string)
+	    {
+	      /* the bound of a pattern with no fixed prefix is the largest string of the domain (db_value_domain_max ()),
+	       * which only this process holds: as a value it reaches the server as the empty string, which no row
+	       * precedes, and the LIKE range loses every row (CBRD-28566). The server computes the bound instead */
+	      goto end;
+	    }
 	  result = pt_dbval_to_value (parser, &dbval_res);
-	  if (result)
+	  if (result && (op == PT_CASE || op == PT_DECODE) && expr->info.expr.continued_case)
+	    {
+	      /* an arm that continues the one before it prints as a fragment of that arm (" when ... else ..."), which
+	       * the value takes the place of: keep its text as a whole CASE or DECODE (CBRD-28562) */
+	      expr->info.expr.continued_case = 0;
+	      result->expr_before_const_folding = pt_print_bytes (parser, expr);
+	      expr->info.expr.continued_case = 1;
+	    }
+	  else if (result)
 	    {
 	      result->expr_before_const_folding = pt_print_bytes (parser, expr);
 	    }
@@ -20129,9 +20257,19 @@ end:
 	{
 	  if (alias_print == NULL || (PT_IS_VALUE_NODE (result) && !result->info.value.text))
 	    {
-	      /* print expr to alias_print */
+	      /* print expr to alias_print: an arm that continues the one before it prints whole, as for
+	       * expr_before_const_folding above, since the value prints as this text (CBRD-28562) */
 	      expr->alias_print = NULL;
-	      PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+	      if ((op == PT_CASE || op == PT_DECODE) && expr->info.expr.continued_case)
+		{
+		  expr->info.expr.continued_case = 0;
+		  PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+		  expr->info.expr.continued_case = 1;
+		}
+	      else
+		{
+		  PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+		}
 	    }
 	  if (alias_print == NULL)
 	    {
@@ -20815,6 +20953,8 @@ pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANT
     {
       result = parser_walk_tree (parser, *tree, pt_fold_constants_outside_query_pre, &spec_list,
 				 pt_fold_constants_outside_query_post, sc_info_ptr);
+      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them */
+      parser_free_tree (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -20898,6 +21038,9 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
       PT_NODE *spec_list = NULL;
       /* do constant folding */
       result = parser_walk_tree (parser, *tree, pt_fold_constants_pre, &spec_list, pt_fold_constants_post, sc_info_ptr);
+      /* the copies of the specs the walk took for its NOT NULL checks: nothing points to them, and a recompilation
+       * (a BIND_SENSITIVE replan of UPDATE or DELETE) would add them to the parser memory again */
+      parser_free_tree (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -22193,6 +22336,63 @@ pt_is_op_with_forced_common_type (PT_OP_TYPE op)
 }
 
 /*
+ * pt_limit_sum_overflows () - whether the offset + count of a LIMIT rewrite would overflow the SMALLINT or INTEGER
+ *			       type of its sum when it is folded over bound values
+ *   return: true to leave the sum unfolded, so that it adds in BIGINT at run time (pt_widen_limit_sum ())
+ *   expr(in): the expression to fold
+ *   arg1(in): 1st db_value operand
+ *   arg2(in): 2nd db_value operand
+ *   domain(in): node domain
+ */
+static bool
+pt_limit_sum_overflows (const PT_NODE * expr, DB_VALUE * arg1, DB_VALUE * arg2, TP_DOMAIN * domain)
+{
+  DB_BIGINT sum;
+
+  if (expr->info.expr.op != PT_PLUS || !PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_LIMIT_SUM) || domain == NULL
+      || arg1 == NULL || arg2 == NULL || DB_IS_NULL (arg1) || DB_IS_NULL (arg2))
+    {
+      return false;
+    }
+
+  if (DB_VALUE_DOMAIN_TYPE (arg1) == DB_TYPE_INTEGER)
+    {
+      sum = db_get_int (arg1);
+    }
+  else if (DB_VALUE_DOMAIN_TYPE (arg1) == DB_TYPE_SHORT)
+    {
+      sum = db_get_short (arg1);
+    }
+  else
+    {
+      return false;
+    }
+
+  if (DB_VALUE_DOMAIN_TYPE (arg2) == DB_TYPE_INTEGER)
+    {
+      sum += db_get_int (arg2);
+    }
+  else if (DB_VALUE_DOMAIN_TYPE (arg2) == DB_TYPE_SHORT)
+    {
+      sum += db_get_short (arg2);
+    }
+  else
+    {
+      return false;
+    }
+
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_INTEGER)
+    {
+      return sum > DB_INT32_MAX || sum < DB_INT32_MIN;
+    }
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_SHORT)
+    {
+      return sum > DB_INT16_MAX || sum < DB_INT16_MIN;
+    }
+  return false;
+}
+
+/*
  * pt_check_const_fold_op_w_args () - checks if it is safe to perform constant
  *				     folding on the expression, given the
  *				     arguments' values
@@ -22658,21 +22858,20 @@ pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NOD
 
       if (is_collection_of_collection)
 	{
-	  /* go through the elements of the collection and check their collations */
-	  while (current_set_node != NULL)
-	    {
-	      status_inner_collection =
-		pt_get_collation_of_collection (parser, current_set_node, coll_infer, true, &first_element);
+	  /* the elements of the collection and their collations: pt_get_collation_of_collection () goes through the
+	   * whole list from the node it gets, so one call from the head does it -- a call per element went through the
+	   * rest of the list again each time, N^2 / 2 nodes, most of the compile of an IN list of thousands of values
+	   * (CBRD-28751) */
+	  status_inner_collection =
+	    pt_get_collation_of_collection (parser, current_set_node, coll_infer, true, &first_element);
 
-	      if (status_inner_collection == HAS_COLLATION)
-		{
-		  has_collation = true;
-		}
-	      else if (status_inner_collection == ERROR_COLLATION)
-		{
-		  goto error;
-		}
-	      current_set_node = current_set_node->next;
+	  if (status_inner_collection == HAS_COLLATION)
+	    {
+	      has_collation = true;
+	    }
+	  else if (status_inner_collection == ERROR_COLLATION)
+	    {
+	      goto error;
 	    }
 	}
       else
@@ -22787,6 +22986,11 @@ pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NOD
 	{
 	  coll_infer->coerc_level = PT_COLLATION_L1_COERC;
 	}
+      break;
+
+    case PT_DATA_TYPE:
+      /* the data type of a collection element that is a collection: the caller, pt_get_collation_of_collection (),
+       * reads only its collation and codeset */
       break;
 
     default:

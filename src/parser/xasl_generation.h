@@ -103,6 +103,8 @@ struct symbol_info
   UNBOX listfile_unbox;
   int listfile_attr_offset;
   PT_NODE *query_node;		/* the query node that is being translated */
+  int correlation_level;	/* the closest enclosing scope a name of this query was found in, 0 if none */
+  bool passed;			/* the walk is in the next list of query_node, whose queries this scope does not enclose */
   DB_VALUE **reserved_values;	/* db_values array used for reserved attributes */
   PT_FUNC_INDEX_COVER *func_idx_cover_list;	/* function index expressions to route to their result attribute */
   PT_FUNC_INDEX_COVER *func_idx_routed_list;	/* covered scans of the query whose output is routed */
@@ -209,17 +211,20 @@ extern VAL_LIST *pt_to_val_list (PARSER_CONTEXT * parser, UINTPTR id);
 extern VAL_LIST *pt_make_val_list (PARSER_CONTEXT * parser, PT_NODE * attribute_list);
 extern SORT_LIST *pt_to_orderby (PARSER_CONTEXT * parser, PT_NODE * order_list, PT_NODE * root);
 extern XASL_NODE *pt_skeleton_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * namelist);
+extern XASL_NODE *pt_skeleton_hashbuild_proc (PARSER_CONTEXT * parser, PT_NODE * out_list, int key_cnt,
+					      JOIN_TYPE join_type, bool has_during_join_pred, bool swapped);
 extern XASL_NODE *ptqo_to_scan_proc (PARSER_CONTEXT * parser, QO_PLAN * plan, XASL_NODE * xasl, PT_NODE * spec,
 				     PT_NODE * where_key_part, PT_NODE * where_part, QO_XASL_INDEX_INFO * info,
 				     PT_NODE * where_hash_part);
 extern XASL_NODE *ptqo_to_list_scan_proc (PARSER_CONTEXT * parser, XASL_NODE * xasl, PROC_TYPE type,
 					  XASL_NODE * listfile, PT_NODE * namelist, PT_NODE * pred, int *poslist);
-extern XASL_NODE *ptqo_to_pass_through_wrapper (PARSER_CONTEXT * parser, XASL_NODE * xasl,
-						XASL_NODE * listfile, PT_NODE * namelist);
+extern XASL_NODE *ptqo_to_hash_probe_proc (PARSER_CONTEXT * parser, XASL_NODE * build_xasl, JOIN_TYPE join_type,
+					   bool swapped, PT_NODE * probe_key_pt_list, PT_NODE * build_namelist,
+					   const int *build_val_pos, int build_val_cnt, PT_NODE * during_join_pred,
+					   PT_NODE * after_join_pred, PT_NODE * if_pred);
 extern SORT_LIST *ptqo_single_orderby (PARSER_CONTEXT * parser);
 extern XASL_NODE *ptqo_to_merge_list_proc (PARSER_CONTEXT * parser, XASL_NODE * left, XASL_NODE * right,
 					   JOIN_TYPE join_type);
-extern XASL_NODE *pt_to_hashjoin_proc (PARSER_CONTEXT * parser, XASL_NODE * outer_xasl, XASL_NODE * inner_xasl);
 extern void pt_set_dptr (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl, UINTPTR id);
 extern PT_NODE *pt_flush_classes (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 

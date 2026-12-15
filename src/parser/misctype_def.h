@@ -201,7 +201,14 @@ typedef enum
   PT_LOGIN,			/* user login capability */
   PT_NOLOGIN,
 
-  PT_PLCSQL_BLOCK		/* trigger action written as a PL/CSQL block */
+  PT_PLCSQL_BLOCK,		/* trigger action written as a PL/CSQL block */
+
+  PT_SENSITIVITY_LABEL_GRADE,	/* sensitivity label kind */
+  PT_SENSITIVITY_LABEL_INFO_TYPE,
+  PT_SENSITIVITY_LABEL_SOURCE,
+  PT_SENSITIVITY_LABEL_COLUMN,	/* ON COLUMN */
+  PT_SENSITIVITY_LABEL_TABLE,	/* ON ALL COLUMNS IN TABLE */
+  PT_SENSITIVITY_LABEL_SCHEMA	/* ON ALL COLUMNS IN SCHEMA */
     // todo: separate into relevant enumerations
 } PT_MISC_TYPE;
 

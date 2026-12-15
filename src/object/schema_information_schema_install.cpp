@@ -51,6 +51,7 @@ info_schema_get_view_definitions (void)
     information_schema_initializer::get_view_routine_privileges (),
     information_schema_initializer::get_view_routines (),
     information_schema_initializer::get_view_schemata (),
+    information_schema_initializer::get_view_sensitivity_labels (),
     information_schema_initializer::get_view_sequences (),
     information_schema_initializer::get_view_statistics (),
     information_schema_initializer::get_view_synonyms (),
@@ -456,6 +457,32 @@ namespace cubschema
       {"schema_comment", format_varchar (1024)},
       {"create_time", "datetime"},
       {attribute_kind::QUERY_SPEC, sm_define_view_schemata_spec ()}
+    },
+    // authorization
+    make_authorization (Au_information_schema_user, {Au_public_user}, AU_SELECT)
+	   );
+  }
+
+  system_metadata_definition
+  information_schema_initializer::get_view_sensitivity_labels ()
+  {
+    return system_metadata_definition (
+		   // name
+		   INFO_SCHEMA_SENSITIVITY_LABELS_NAME,
+		   // columns
+    {
+      {"table_catalog", format_varchar (255)},
+      {"table_schema", format_varchar (DB_MAX_USER_LENGTH)},
+      {"table_name", format_varchar (255)},
+      {"column_name", format_varchar (255)},
+      {"grade", format_varchar (255)},
+      {"grade_level", "integer"},
+      {"info_type", format_varchar (255)},
+      {"source", format_varchar (255)},
+      {"labeled_by", format_varchar (DB_MAX_USER_LENGTH)},
+      {"create_time", "datetime"},
+      {"update_time", "datetime"},
+      {attribute_kind::QUERY_SPEC, sm_define_view_sensitivity_labels_spec ()}
     },
     // authorization
     make_authorization (Au_information_schema_user, {Au_public_user}, AU_SELECT)

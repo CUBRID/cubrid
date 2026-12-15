@@ -143,8 +143,9 @@ static int rv;
 #define CATALOG_CLS_INFO_REP_DIR_OFF       24
 #define CATALOG_CLS_INFO_TOT_OBJS64_OFF    32	/* INT64 row count (CBRD-27140), in the once-reserved tail. The 32-bit
 						 * TOT_OBJS slot above is written as zero and is not read. */
+#define CATALOG_CLS_INFO_STATS_STRATEGY_OFF 40
 #define CATALOG_CLS_INFO_SIZE              56
-#define CATALOG_CLS_INFO_RESERVED          16	/* bytes after TOT_OBJS64 that writers still zero-fill */
+#define CATALOG_CLS_INFO_RESERVED          12	/* bytes after STATS_STRATEGY that writers still zero-fill */
 
 #define CATALOG_REPR_ITEM_PAGEID_PAGEID_OFF   0
 #define CATALOG_REPR_ITEM_PAGEID_VOLID_OFF    4
@@ -533,6 +534,7 @@ catalog_get_class_info_from_record (CLS_INFO * class_info_p, char *rec_p)
 
   OR_GET_OID (rec_p + CATALOG_CLS_INFO_REP_DIR_OFF, &(class_info_p->ci_rep_dir));
   assert (!OID_ISNULL (&(class_info_p->ci_rep_dir)));
+  class_info_p->ci_stats_strategy = OR_GET_INT (rec_p + CATALOG_CLS_INFO_STATS_STRATEGY_OFF);
 }
 
 static void
@@ -549,6 +551,7 @@ catalog_put_class_info_to_record (char *rec_p, CLS_INFO * class_info_p)
 
   OR_PUT_OID (rec_p + CATALOG_CLS_INFO_REP_DIR_OFF, &(class_info_p->ci_rep_dir));
   OR_PUT_INT64 (rec_p + CATALOG_CLS_INFO_TOT_OBJS64_OFF, &class_info_p->ci_tot_objects);
+  OR_PUT_INT (rec_p + CATALOG_CLS_INFO_STATS_STRATEGY_OFF, class_info_p->ci_stats_strategy);
 }
 
 static void
@@ -4250,6 +4253,93 @@ catalog_get_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CATALOG_ACCES
   assert (!OID_ISNULL (&(class_info_p->ci_rep_dir)));
 
   return class_info_p;
+}
+
+/*
+ * catalog_get_class_info_nowait () - get the class information unless another transaction is changing the schema
+ *   return: error code; *class_info_p is left NULL when there is no value
+ *   class_oid_p(in): class identifier, possibly of a class dropped since the caller read it
+ *   class_info_p(out): class information, to be freed with catalog_free_class_info_and_init ()
+ *
+ * Note: never waits for a lock, and leaves none behind outside a parallel section. There is no value for an object
+ *	 that is not a class, a dropped class, a class another transaction holds in SCH_M, a class whose catalog
+ *	 directory another transaction holds or waits for in X, and, in a parallel section, a request that the lock
+ *	 group turns away while a sibling thread sleeps for a lock.
+ */
+int
+catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_INFO ** class_info_p)
+{
+  CATALOG_ACCESS_INFO locked_here = CATALOG_ACCESS_INFO_INITIALIZER;
+  OID class_of_class, dir_oid, dir_class_oid;
+  LOCK dir_class_lock;
+  int lock_result;
+  int error = NO_ERROR;
+
+  *class_info_p = NULL;
+
+  switch (heap_get_class_oid (thread_p, class_oid_p, &class_of_class))
+    {
+    case S_SUCCESS:
+      break;
+    case S_DOESNT_EXIST:
+      er_clear ();
+      return NO_ERROR;
+    default:
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  if (!OID_IS_ROOTOID (&class_of_class))
+    {
+      return NO_ERROR;
+    }
+
+  error = catalog_get_dir_oid_from_cache (thread_p, class_oid_p, &dir_oid);
+  if (error != NO_ERROR || OID_ISNULL (&dir_oid))
+    {
+      goto end;
+    }
+
+  /* the directory's virtual class is one per class, and its IS would otherwise stay until commit */
+  OID_GET_VIRTUAL_CLASS_OF_DIR_OID (class_oid_p, &dir_class_oid);
+  dir_class_lock = lock_get_object_lock (&dir_class_oid, oid_Root_class_oid);
+
+  lock_result = lock_object (thread_p, &dir_oid, &dir_class_oid, S_LOCK, LK_COND_LOCK);
+  if (lock_result == LK_GRANTED)
+    {
+      /* the directory lock keeps out one catalog write at a time, not a DDL between its writes or in its rollback,
+       * which holds SCH_M throughout but in an online index load, whose writes keep the time and the strategy;
+       * a catalog write under any other class lock commits at once */
+      if (!lock_class_has_conflicting_holder (thread_p, class_oid_p, SCH_S_LOCK))
+	{
+	  /* an access info not started tells catalog_get_class_info () that the directory lock is held here */
+	  *class_info_p = catalog_get_class_info (thread_p, class_oid_p, &locked_here);
+	  if (*class_info_p == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	    }
+	}
+      lock_unlock_object_donot_move_to_non2pl (thread_p, &dir_oid, &dir_class_oid, S_LOCK);
+    }
+  else if (lock_result != LK_NOTGRANTED_DUE_TIMEOUT)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
+
+  /* the jobs of an open parallel section share the transaction's locks: another job may hold the directory S under
+   * this IS */
+  if (dir_class_lock == NULL_LOCK && !lock_group_has_open_section (LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
+    {
+      lock_unlock_object_donot_move_to_non2pl (thread_p, &dir_class_oid, oid_Root_class_oid, IS_LOCK);
+    }
+
+end:
+  /* a class dropped since is gone from the root heap with its catalog entries; else the catalog is broken */
+  if (error == ER_HEAP_UNKNOWN_OBJECT && !heap_does_exist (thread_p, oid_Root_class_oid, class_oid_p))
+    {
+      er_clear ();
+      error = NO_ERROR;
+    }
+  return error;
 }
 
 /*
