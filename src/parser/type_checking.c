@@ -21202,7 +21202,7 @@ pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest
     }
 
   if (data_type == NULL && PT_IS_PARAMETERIZED_TYPE (desired_type)
-      && (err = pt_set_default_data_type (parser, desired_type, &data_type) < 0))
+      && (err = pt_set_default_data_type (parser, desired_type, &data_type)) < 0)
     {
       return err;
     }

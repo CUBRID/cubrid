@@ -61,6 +61,8 @@
 #include "wintcp.h"
 #endif
 
+void cubrid_log_tracelog (const char *filename, const int line_no, const char *function, bool is_error, int error,
+			  const char *fmt, ...) __attribute__ ((format (printf, 6, 7)));
 #define CUBRID_LOG_WRITE_TRACELOG(msg, ...) \
   do\
     {\
@@ -701,8 +703,9 @@ cubrid_log_connect_server_internal (char *host, int port, char *dbname)
   if (recv_data == NULL || recv_data_size != sizeof (int))
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
-				 "Failed to receive data from server. recv_data is %s, recv_data_size : %d (should be %d)\n",
-				 recv_data ? "not null" : "null", recv_data_size, sizeof (int));
+				 "Failed to receive data from server. recv_data is %s, "
+				 "recv_data_size : %d (should be %llu)\n",
+				 recv_data ? "not null" : "null", recv_data_size, (unsigned long long) sizeof (int));
     }
 
   reason = ntohl (*(int *) recv_data);
@@ -817,8 +820,8 @@ cubrid_log_send_configurations (void)
   a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
   if (a_request == NULL)
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %d)\n",
-				 request_size + MAX_ALIGNMENT);
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %llu)\n",
+				 (unsigned long long) (request_size + MAX_ALIGNMENT));
     }
 
   request = PTR_ALIGN (a_request, MAX_ALIGNMENT);
@@ -869,8 +872,9 @@ cubrid_log_send_configurations (void)
   if (recv_data == NULL
       || !(recv_data_size == OR_INT_SIZE || (session_flags != 0 && recv_data_size == OR_INT_SIZE * 2)))
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT, "recv_data is %s, receive data size : %d (should be %d)\n",
-				 recv_data ? "not null" : "null", recv_data_size, sizeof (int));
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
+				 "recv_data is %s, receive data size : %d (should be %llu)\n",
+				 recv_data ? "not null" : "null", recv_data_size, (unsigned long long) sizeof (int));
     }
 
   ptr = or_unpack_int (recv_data, &reply_code);
@@ -1080,8 +1084,8 @@ cubrid_log_request_challenge (int timeout, CUBRID_LOG_CHALLENGE * challenge)
   a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
   if (a_request == NULL)
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %d)\n",
-				 request_size + MAX_ALIGNMENT);
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %llu)\n",
+				 (unsigned long long) (request_size + MAX_ALIGNMENT));
     }
 
   request = PTR_ALIGN (a_request, MAX_ALIGNMENT);
@@ -1240,8 +1244,8 @@ cubrid_log_send_auth_response (const CUBRID_LOG_CHALLENGE * challenge, const cha
   a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
   if (a_request == NULL)
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %d)\n",
-				 request_size + MAX_ALIGNMENT);
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Failed to malloc for request. (size : %llu)\n",
+				 (unsigned long long) (request_size + MAX_ALIGNMENT));
     }
 
   request = PTR_ALIGN (a_request, MAX_ALIGNMENT);
@@ -1474,7 +1478,7 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] timestamp (%lld)\n", *timestamp);
+      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] timestamp (%lld)\n", (long long) *timestamp);
     }
 
   or_pack_int64 (request, (INT64) (*timestamp));
@@ -1531,12 +1535,14 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
     }
   else
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_LSA_NOT_FOUND, "LOG LSA is not found at the time %lld\n", *timestamp);
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_LSA_NOT_FOUND, "LOG LSA is not found at the time %lld\n",
+				 (long long) *timestamp);
     }
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] timestamp (%lld), lsa (%lld | %d)\n", *timestamp, lsa->pageid, lsa->offset);
+      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] timestamp (%lld), lsa (%lld | %d)\n", (long long) *timestamp,
+				 LSA_AS_ARGS (lsa));
     }
 
 cubrid_log_error:
@@ -1631,7 +1637,7 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] lsa (%lld | %d)\n", next_lsa->pageid, next_lsa->offset);
+      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] lsa (%lld | %d)\n", LSA_AS_ARGS (next_lsa));
     }
 
   or_pack_log_lsa (request, next_lsa);
@@ -1675,8 +1681,8 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 	}
       else if (reply_code == ER_CDC_INVALID_LOG_LSA)
 	{
-	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_INVALID_LSA, "Input lsa is not valid (%lld|%d)\n", next_lsa->pageid,
-				     next_lsa->offset);
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_INVALID_LSA,
+				     "Input lsa is not valid (%lld|%d)\n", LSA_AS_ARGS (next_lsa));
 	}
       else
 	{
@@ -1711,7 +1717,7 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
   if (g_trace_log_level == 1)
     {
       CUBRID_LOG_WRITE_TRACELOG ("[MID] extract infos are next_lsa (%lld | %d), num_infos (%d), total_length (%d)\n",
-				 next_lsa->pageid, next_lsa->offset, *num_infos, *total_length);
+				 LSA_AS_ARGS (next_lsa), *num_infos, *total_length);
     }
 
   if (g_log_infos_size < *total_length)
@@ -1722,8 +1728,8 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
       if (tmp_log_infos == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for storing temporary log infos (size : %d)\n",
-				     *total_length + MAX_ALIGNMENT);
+				     "Malloc failed for storing temporary log infos (size : %llu)\n",
+				     (unsigned long long) (*total_length + MAX_ALIGNMENT));
 	}
       else
 	{
@@ -1842,8 +1848,8 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       if (dml->changed_column_index == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->changed_column_index (size : %d)\n",
-				     sizeof (int) * dml->num_changed_column);
+				     "Malloc failed for dml->changed_column_index (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_changed_column));
 	}
 
       for (i = 0; i < dml->num_changed_column; i++)
@@ -1855,16 +1861,16 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       if (dml->changed_column_data == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->changed_column_data (size : %d)\n",
-				     sizeof (char *) * dml->num_changed_column);
+				     "Malloc failed for dml->changed_column_data (size : %llu)\n",
+				     (unsigned long long) (sizeof (char *) * dml->num_changed_column));
 	}
 
       dml->changed_column_data_len = (int *) malloc (sizeof (int) * dml->num_changed_column);
       if (dml->changed_column_data_len == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->changed_column_data_len (size : %d)\n",
-				     sizeof (int) * dml->num_changed_column);
+				     "Malloc failed for dml->changed_column_data_len (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_changed_column));
 	}
 
       for (i = 0; i < dml->num_changed_column; i++)
@@ -1946,8 +1952,9 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       dml->cond_column_index = (int *) malloc (sizeof (int) * dml->num_cond_column);
       if (dml->cond_column_index == NULL)
 	{
-	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Malloc failed for dml->cond_column_index (size : %d)\n",
-				     sizeof (int) * dml->num_cond_column);
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
+				     "Malloc failed for dml->cond_column_index (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_cond_column));
 	}
 
       for (i = 0; i < dml->num_cond_column; i++)
@@ -1958,16 +1965,17 @@ cubrid_log_make_dml (char **data_info, DML * dml)
       dml->cond_column_data = (char **) malloc (sizeof (char *) * dml->num_cond_column);
       if (dml->cond_column_data == NULL)
 	{
-	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC, "Malloc failed for dml->cond_column_data (size : %d)\n",
-				     sizeof (char *) * dml->num_cond_column);
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
+				     "Malloc failed for dml->cond_column_data (size : %llu)\n",
+				     (unsigned long long) (sizeof (char *) * dml->num_cond_column));
 	}
 
       dml->cond_column_data_len = (int *) malloc (sizeof (int) * dml->num_cond_column);
       if (dml->cond_column_data_len == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for dml->cond_column_data_len (size : %d)\n",
-				     sizeof (int) * dml->num_cond_column);
+				     "Malloc failed for dml->cond_column_data_len (size : %llu)\n",
+				     (unsigned long long) (sizeof (int) * dml->num_cond_column));
 	}
 
       for (i = 0; i < dml->num_cond_column; i++)
@@ -2267,8 +2275,8 @@ cubrid_log_make_log_item_list (int num_infos, int total_length, CUBRID_LOG_ITEM 
       if (tmp_log_items == NULL)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
-				     "Malloc failed for storing temporary log items (size : %d)\n",
-				     sizeof (CUBRID_LOG_ITEM) * num_infos);
+				     "Malloc failed for storing temporary log items (size : %llu)\n",
+				     (unsigned long long) (sizeof (CUBRID_LOG_ITEM) * num_infos));
 	}
       else
 	{
@@ -2359,7 +2367,7 @@ cubrid_log_extract (uint64_t * lsa, CUBRID_LOG_ITEM ** log_item_list, int *list_
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] current stage (%d), lsa (%lld)\n", g_stage, *lsa);
+      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] current stage (%d), lsa (%lld)\n", g_stage, (long long) *lsa);
     }
 
   memcpy (&g_next_lsa, lsa, sizeof (LOG_LSA));
@@ -2388,7 +2396,7 @@ cubrid_log_extract (uint64_t * lsa, CUBRID_LOG_ITEM ** log_item_list, int *list_
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] lsa (%lld), list_size (%d)\n", *lsa, *list_size);
+      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] lsa (%lld), list_size (%d)\n", (long long) *lsa, *list_size);
     }
 
   return CUBRID_LOG_SUCCESS;

@@ -1716,7 +1716,7 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
     const LOG_LSA append_lsa = log_Gl.hdr.append_lsa;
 
     er_log_debug (ARG_FILE_LINE, "log_initialize_internal: end of log initializaton, append_lsa = (%lld|%d) \n",
-		  (long long int) append_lsa.pageid, append_lsa.offset);
+		  LSA_AS_ARGS (&append_lsa));
   }
 
   return error_code;
@@ -8281,8 +8281,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_rollback_record: SYSTEM ERROR... Transaction %d, "
 			    "Log record %lld|%d, rcvindex = %s, was not undone due to error (%d)\n",
-			    tdes->tran_index, (long long int) log_lsa->pageid, log_lsa->offset,
-			    rv_rcvindex_string (rcvindex), rv_err);
+			    tdes->tran_index, LSA_AS_ARGS (log_lsa), rv_rcvindex_string (rcvindex), rv_err);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_MAYNEED_MEDIA_RECOVERY, 1,
 		      fileio_get_volume_label (rcv_vpid->volid, PEEK));
 	      assert (false);
@@ -8307,8 +8306,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_rollback_record: SYSTEM ERROR... Transaction %d, "
 			    "Log record %lld|%d, rcvindex = %s, was not undone due to error (%d)\n",
-			    tdes->tran_index, (long long int) log_lsa->pageid, log_lsa->offset,
-			    rv_rcvindex_string (rcvindex), rv_err);
+			    tdes->tran_index, LSA_AS_ARGS (log_lsa), rv_rcvindex_string (rcvindex), rv_err);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_MAYNEED_MEDIA_RECOVERY, 1,
 		      fileio_get_volume_label (rcv_vpid->volid, PEEK));
 	      assert (false);
@@ -8357,8 +8355,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_rollback_record: SYSTEM ERROR... Transaction %d, "
 			    "Log record %lld|%d, rcvindex = %s, was not undone due to error (%d)\n",
-			    tdes->tran_index, (long long int) log_lsa->pageid, log_lsa->offset,
-			    rv_rcvindex_string (rcvindex), rv_err);
+			    tdes->tran_index, LSA_AS_ARGS (log_lsa), rv_rcvindex_string (rcvindex), rv_err);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_MAYNEED_MEDIA_RECOVERY, 1,
 		      fileio_get_volume_label (rcv_vpid->volid, PEEK));
 	      assert (false);
@@ -8800,7 +8797,7 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 
 		er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, log_lsa.pageid);
 		log_dump_record_header_to_string (log_rec, msg, LINE_MAX);
-		logpb_fatal_error (thread_p, true, ARG_FILE_LINE, msg);
+		logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "%s", msg);
 		break;
 	      }
 	    }			/* switch */
@@ -11706,11 +11703,13 @@ log_daemons_init ()
 static void
 log_daemons_destroy ()
 {
-  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
+  /* a daemon is destroyed only after every daemon that wakes it: the checkpoint and the log flush daemon both may
+   * archive the active log, which wakes the remove log archive daemon */
   cubthread::get_manager ()->destroy_daemon (log_Checkpoint_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Check_ha_delay_info_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Clock_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Flush_daemon);
+  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
 }
 #endif /* SERVER_MODE */
 // *INDENT-ON*
@@ -17740,11 +17739,12 @@ end:
 
   if (is_found)
     {
-      cdc_log ("cdc_find_lsa : find LOG_LSA (%lld | %d) from time (%lld)", LSA_AS_ARGS (start_lsa), *extraction_time);
+      cdc_log ("cdc_find_lsa : find LOG_LSA (%lld | %d) from time (%lld)", LSA_AS_ARGS (start_lsa),
+	       (long long) *extraction_time);
     }
   else
     {
-      cdc_log ("cdc_find_lsa : failed to find LOG_LSA from time (%lld)", *extraction_time);
+      cdc_log ("cdc_find_lsa : failed to find LOG_LSA from time (%lld)", (long long) *extraction_time);
     }
 
   return error;
@@ -18628,8 +18628,8 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
       end = (int) time (NULL);
       if ((end - begin) >= cdc_Gl.consumer.extraction_timeout)
 	{
-	  cdc_log ("cdc_make_loginfo : finished extraction due to extraction timeout (%lld / %lld)", end - begin,
-		   cdc_Gl.consumer.extraction_timeout);
+	  cdc_log ("cdc_make_loginfo : finished extraction due to extraction timeout (%lld / %d)",
+		   (long long) (end - begin), cdc_Gl.consumer.extraction_timeout);
 	  goto end;
 	}
     }
