@@ -3004,7 +3004,6 @@ obj_send_method_list (MOP obj, SM_CLASS * class_, SM_METHOD * method, DB_VALUE *
   ARGSTATE state;
   SM_METHOD_SIGNATURE *sig;
   METHOD_FUNCTION func;
-  int expected;
 
   func = method->function;
   if (func == NULL)
@@ -3016,13 +3015,6 @@ obj_send_method_list (MOP obj, SM_CLASS * class_, SM_METHOD * method, DB_VALUE *
   if (func != NULL)
     {
       sig = method->signatures;
-
-      /*
-       * calculate the expected number of arguments
-       * allow the case where the arg count is set but there are no
-       * arg definitions, should be an error
-       */
-      expected = ((sig != NULL && sig->num_args) ? sig->num_args : OBJ_MAX_ARGS);
 
       /* get the arguments into the cannonical array */
       argstate_from_list (&state, arglist);
@@ -3172,7 +3164,6 @@ obj_send_method_array (MOP obj, SM_CLASS * class_, SM_METHOD * method, DB_VALUE 
   ARGSTATE state;
   SM_METHOD_SIGNATURE *sig;
   METHOD_FUNCTION func;
-  int expected;
 
   func = method->function;
   if (func == NULL)
@@ -3184,13 +3175,6 @@ obj_send_method_array (MOP obj, SM_CLASS * class_, SM_METHOD * method, DB_VALUE 
   if (func != NULL)
     {
       sig = method->signatures;
-
-      /*
-       * calculate the expected number of arguments
-       * allow the case where the arg count is set but there are no
-       * arg definitions, should be an error
-       */
-      expected = ((sig != NULL && sig->num_args) ? sig->num_args : OBJ_MAX_ARGS);
 
       /* get the arguments into the cannonical array */
       argstate_from_array (&state, argarray);

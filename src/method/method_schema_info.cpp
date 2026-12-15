@@ -890,7 +890,6 @@ namespace cubmethod
     std::string class_name_only;
     std::size_t found;
     int num_result = 0;
-    int i;
 
     std::transform (class_name.begin(), class_name.end(), class_name.begin(), ::tolower);
 
@@ -979,7 +978,6 @@ namespace cubmethod
 	  {
 	    continue;
 	  }
-	SM_FOREIGN_KEY_INFO *fk_info = fk_const->fk_info;
 
 	/* Find referenced table to get table name and columns. */
 	DB_OBJECT *pktable_obj = db_get_foreign_key_ref_class (fk_const);
@@ -1012,7 +1010,6 @@ namespace cubmethod
 	    return ER_FAILED;
 	  }
 
-	const char *pk_name = db_constraint_name (pk);
 	DB_ATTRIBUTE **pk_attr = db_constraint_attributes (pk);
 	if (pk_attr == NULL)
 	  {

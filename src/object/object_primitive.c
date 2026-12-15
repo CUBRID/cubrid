@@ -5196,7 +5196,6 @@ static int
 mr_index_writeval_object (OR_BUF * buf, DB_VALUE * value)
 {
   OID *oidp = NULL;
-  DB_OBJECT *obj = NULL;
   int rc = NO_ERROR;
 
   assert (DB_VALUE_TYPE (value) == DB_TYPE_OBJECT || DB_VALUE_TYPE (value) == DB_TYPE_OID);
@@ -5204,7 +5203,7 @@ mr_index_writeval_object (OR_BUF * buf, DB_VALUE * value)
   if (DB_VALUE_TYPE (value) == DB_TYPE_OBJECT)
     {
 #if !defined (SERVER_MODE)
-      obj = db_get_object (value);
+      DB_OBJECT *obj = db_get_object (value);
       oidp = WS_OID (obj);
 #endif
     }
@@ -7600,7 +7599,6 @@ mr_index_readval_midxkey (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, in
   char *new_;
   DB_MIDXKEY midxkey;
   int rc = NO_ERROR;
-  TP_DOMAIN *dom;
 
   if (size == -1)
     {				/* unknown size */
@@ -8168,7 +8166,7 @@ mr_index_lengthmem_midxkey (void *memptr, TP_DOMAIN * domain)
   char *nullmap_ptr, *buf_ptr;
   TP_DOMAIN *dom;
   int idx_ncols = 0, i;
-  int offset, advance_size;
+  int offset;
   int len;
 
   idx_ncols = domain->precision;
@@ -8559,7 +8557,7 @@ pr_numeric_mem_to_declared_size (void *memptr, TP_DOMAIN * domain)
 static void
 mr_data_readmem_numeric (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
 {
-  char **mem, *cur, *new_;
+  char **mem, *new_;
   int calc_size = 0;
 
   /* Must have an explicit size here - can't be determined from the domain */
@@ -8578,9 +8576,9 @@ mr_data_readmem_numeric (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int siz
   else
     {
       mem = (char **) memptr;
-      cur = *mem;
       /* should we be checking for existing numerics ? */
 #if 0
+      cur = *mem;
       if (cur != NULL)
 	db_private_free_and_init (NULL, cur);
 #endif
@@ -10328,7 +10326,7 @@ mr_setmem_string (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
   int error = NO_ERROR;
   const char *src;
   char *cur, *new_, **mem;
-  int src_precision, src_length, new_length;
+  int src_length, new_length;
 
   /* get the current memory contents */
   mem = (char **) memptr;
@@ -10350,7 +10348,6 @@ mr_setmem_string (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
        * since we really only care about the byte size of the value for varchar.
        * Whether or not the value "fits" should have been checked by now.
        */
-      src_precision = DB_GET_STRING_PRECISION (value);
       src_length = db_get_string_size (value);	/* size in bytes */
 
       if (src_length < 0)
@@ -10494,7 +10491,7 @@ mr_index_lengthmem_string (void *memptr, TP_DOMAIN * domain)
 {
   int charlen;
   OR_BUF buf;
-  int rc = NO_ERROR, compressed_length = 0, decompressed_length = 0, length = 0;
+  int compressed_length = 0, decompressed_length = 0, length = 0;
 
   /* generally, index key-value is short enough */
   charlen = OR_GET_BYTE (memptr);
@@ -10507,7 +10504,7 @@ mr_index_lengthmem_string (void *memptr, TP_DOMAIN * domain)
 
   or_init (&buf, (char *) memptr, -1);
 
-  rc = or_get_varchar_compression_lengths (&buf, &compressed_length, &decompressed_length);
+  (void) or_get_varchar_compression_lengths (&buf, &compressed_length, &decompressed_length);
 
   if (compressed_length > 0)
     {
@@ -10821,7 +10818,6 @@ mr_lengthval_string_internal (DB_VALUE * value, int disk, int align)
   int len;
   bool is_temporary_data = false;
   const char *str;
-  int rc = NO_ERROR;
   int compressed_size = 0;
 
   if (DB_IS_NULL (value))
@@ -10855,7 +10851,7 @@ mr_lengthval_string_internal (DB_VALUE * value, int disk, int align)
       if (!DB_TRIED_COMPRESSION (value))
 	{
 	  /* It means that the value has never passed through a compression process. */
-	  rc = pr_do_db_value_string_compression (value);
+	  (void) pr_do_db_value_string_compression (value);
 	}
       /* We are now sure that the value has been through the process of compression */
       compressed_size = db_get_compressed_size (value);
@@ -10927,7 +10923,7 @@ mr_writeval_string_internal (OR_BUF * buf, DB_VALUE * value, int align)
       if (!DB_TRIED_COMPRESSION (value))
 	{
 	  /* It means that the value has never passed through a compression process. */
-	  rc = pr_do_db_value_string_compression (value);
+	  (void) pr_do_db_value_string_compression (value);
 	}
 
       if (rc != NO_ERROR)
@@ -11224,9 +11220,6 @@ data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
     }
   else				/* if (!copy) */
     {
-      bool compressed_need_clear = false;
-      int decompressed_size = 0;
-
       if (copy_buf && copy_buf_len >= expected_decompressed_size + 1)
 	{
 	  /* read buf image into the copy_buf */
@@ -11481,9 +11474,6 @@ mr_cmpval_string (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int tot
   int strc;
 
   static bool ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
-
-  DB_TYPE type1 = (DB_TYPE) value1->domain.char_info.type;
-  DB_TYPE type2 = (DB_TYPE) value2->domain.char_info.type;
 
   const unsigned char *string1 = REINTERPRET_CAST (const unsigned char *, db_get_string (value1));
   const unsigned char *string2 = REINTERPRET_CAST (const unsigned char *, db_get_string (value2));
@@ -11797,7 +11787,7 @@ mr_index_lengthmem_char (void *memptr, TP_DOMAIN * domain)
 {
   int charlen;
   OR_BUF buf;
-  int rc = NO_ERROR, compressed_length = 0, decompressed_length = 0, length = 0;
+  int compressed_length = 0, decompressed_length = 0, length = 0;
 
   /* generally, index key-value is short enough */
   charlen = OR_GET_BYTE (memptr);
@@ -11810,7 +11800,7 @@ mr_index_lengthmem_char (void *memptr, TP_DOMAIN * domain)
 
   or_init (&buf, (char *) memptr, -1);
 
-  rc = or_get_varchar_compression_lengths (&buf, &compressed_length, &decompressed_length);
+  (void) or_get_varchar_compression_lengths (&buf, &compressed_length, &decompressed_length);
 
   if (compressed_length > 0)
     {
@@ -12125,7 +12115,7 @@ mr_lengthval_char_internal (DB_VALUE * value, int disk, int align)
       if (!DB_TRIED_COMPRESSION (value))
 	{
 	  /* It means that the value has never passed through a compression process. */
-	  rc = pr_do_db_value_string_compression (value);
+	  (void) pr_do_db_value_string_compression (value);
 	}
       /* We are now sure that the value has been through the process of compression */
       compressed_size = db_get_compressed_size (value);
@@ -12230,7 +12220,7 @@ mr_writeval_char_internal (OR_BUF * buf, DB_VALUE * value, int align)
       if (!DB_TRIED_COMPRESSION (value))
 	{
 	  /* It means that the value has never passed through a compression process. */
-	  rc = pr_do_db_value_string_compression (value);
+	  (void) pr_do_db_value_string_compression (value);
 	}
 
       if (rc != NO_ERROR)
@@ -12804,7 +12794,7 @@ mr_setmem_bit (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
   int error = NO_ERROR;
   char *mem;
   const char *src;
-  int src_precision, src_length, mem_length, pad;
+  int src_length, mem_length, pad;
 
   if (value == NULL)
     {
@@ -12813,7 +12803,6 @@ mr_setmem_bit (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
 
   /* Get information from the value */
   src = db_get_string (value);
-  src_precision = db_value_precision (value);
   src_length = db_get_string_size (value);	/* size in bytes */
 
   if (src == NULL)
@@ -13487,7 +13476,7 @@ mr_setmem_varbit (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
   int error = NO_ERROR;
   const char *src;
   char *cur, *new_, **mem;
-  int src_precision, src_length, src_length_bits, new_length;
+  int src_length, src_length_bits, new_length;
 
   /* get the current memory contents */
   mem = (char **) memptr;
@@ -13509,7 +13498,6 @@ mr_setmem_varbit (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
        * since we really only care about the byte size of the value for varbit.
        * Whether or not the value "fits" should have been checked by now.
        */
-      src_precision = db_value_precision (value);
       src_length = db_get_string_size (value);	/* size in bytes */
       src_length_bits = db_get_string_length (value);	/* size in bits */
 
@@ -14459,7 +14447,6 @@ pr_get_compression_length (const char *string, int str_length)
 {
   char *compressed_string = NULL;
   int compressed_length = 0;
-  int rc = NO_ERROR;
   int length = 0, compress_buffer_size;
 
   assert (str_length >= OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION);
@@ -14539,7 +14526,6 @@ pr_get_size_and_write_string_to_buffer (struct or_buf *buf, char *val_p, DB_VALU
   char *compressed_string = NULL;
   int rc = NO_ERROR, str_length = 0, length = 0;
   int compression_length = 0, compress_buffer_size;
-  bool compressed = false;
 
   /* Checks to be sure that we have the correct input */
   assert (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (value)));
@@ -14592,7 +14578,6 @@ pr_get_size_and_write_string_to_buffer (struct or_buf *buf, char *val_p, DB_VALU
     {
       /* Compression successful */
       length = (int) compression_length;
-      compressed = true;
       str = compressed_string;
     }
   else
@@ -15292,7 +15277,6 @@ mr_data_readval_json (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int si
 		      int copy_buf_len)
 {
   JSON_DOC *doc = NULL;
-  char *json_raw = NULL;
   int rc = NO_ERROR;
 
   db_make_null (value);

@@ -2246,6 +2246,7 @@ db_get_compressed_size (DB_VALUE * value)
 
   /* Preliminary check */
   assert (TP_IS_CHAR_TYPE (type));
+  (void) type;
   return value->data.ch.medium.compressed_size;
 }
 
@@ -2270,6 +2271,7 @@ db_set_compressed_string (DB_VALUE * value, char *compressed_string, int compres
 
   /* Preliminary check */
   assert (TP_IS_CHAR_TYPE (type));
+  (void) type;
 
   value->data.ch.medium.compressed_buf = compressed_string;
   value->data.ch.medium.compressed_size = compressed_size;
