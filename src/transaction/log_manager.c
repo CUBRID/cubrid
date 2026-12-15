@@ -12582,24 +12582,38 @@ nested_lsa_ranges::insert (const LOG_LSA &start_lsa, const LOG_LSA &end_lsa)
     {
       return;
     }
+  /* link_parents runs on the read side (is_undone), where nobody catches std::bad_alloc: allocate what it uses here,
+   * where add_rollback_to catches it, so that it only fills the reserved space */
+  size_t count = m_ranges.size () + 1;
+  if (m_parents.capacity () < count)
+    {
+      /* double it, as push_back would: reserving one more each time copies the vector on every insert */
+      m_parents.reserve (std::max (count, 2 * m_parents.capacity ()));
+    }
+  if (m_open.capacity () < count)
+    {
+      m_open.reserve (std::max (count, 2 * m_open.capacity ()));
+    }
   m_ranges.insert (it, log_lsa_range (start_lsa, end_lsa));
   m_parents_valid = false;
 }
 
+/* does not allocate: insert reserved m_parents and m_open for every range */
 void
 nested_lsa_ranges::link_parents () const
 {
-  std::vector<int> open;
+  assert (m_parents.capacity () >= m_ranges.size () && m_open.capacity () >= m_ranges.size ());
 
+  m_open.clear ();
   m_parents.resize (m_ranges.size ());
   for (int i = 0; i < (int) m_ranges.size (); i++)
     {
-      while (!open.empty () && !(m_ranges[i].second <= m_ranges[open.back ()].second))
+      while (!m_open.empty () && !(m_ranges[i].second <= m_ranges[m_open.back ()].second))
 	{
-	  open.pop_back ();
+	  m_open.pop_back ();
 	}
-      m_parents[i] = open.empty () ? -1 : open.back ();
-      open.push_back (i);
+      m_parents[i] = m_open.empty () ? -1 : m_open.back ();
+      m_open.push_back (i);
     }
   m_parents_valid = true;
 }

@@ -386,6 +386,7 @@ class nested_lsa_ranges
     {
       m_ranges.clear ();
       m_parents.clear ();
+      m_open.clear ();
       m_parents_valid = true;
     }
 
@@ -395,6 +396,7 @@ class nested_lsa_ranges
     std::deque<log_lsa_range> m_ranges;	/* flashback adds them backward, mostly at the front */
     /* index of the range that holds each one, or -1; made when first needed after an insert */
     mutable std::vector<int> m_parents;
+    mutable std::vector<int> m_open;	/* link_parents' stack of the ranges that may hold the next one */
     mutable bool m_parents_valid = true;
 };
 
