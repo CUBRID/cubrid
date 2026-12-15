@@ -182,6 +182,7 @@ static PT_NODE *pt_find_aggregate_analytic_post (PARSER_CONTEXT * parser, PT_NOD
 						 int *continue_walk);
 static PT_NODE *pt_find_aggregate_analytic_in_where (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_find_method_call (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+static PT_NODE *pt_find_hierarchical_op (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static void pt_check_attribute_domain (PARSER_CONTEXT * parser, PT_NODE * attr_defs, PT_MISC_TYPE class_type,
 				       const char *self, const bool reuse_oid, PT_NODE * stmt);
 static void pt_check_mutable_attributes (PARSER_CONTEXT * parser, DB_OBJECT * cls, PT_NODE * attr_defs);
@@ -236,6 +237,7 @@ static void pt_check_into_clause (PARSER_CONTEXT * parser, PT_NODE * qry);
 static PT_NODE *pt_check_into_clause_in_set_operand (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 						     int *continue_walk);
 static void pt_check_semi_anti_join (PARSER_CONTEXT * parser, PT_NODE * stmt);
+static void pt_mark_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * select);
 static int pt_normalize_path (PARSER_CONTEXT * parser, REFPTR (char, c));
 static int pt_json_str_codeset_normalization (PARSER_CONTEXT * parser, REFPTR (char, c));
 static int pt_check_json_table_node (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -4198,6 +4200,16 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 	  goto end;
 	}
 
+      /* LEVEL and the like have no value outside a hierarchical query */
+      node_ptr = NULL;
+      (void) parser_walk_tree (parser, default_value, pt_find_hierarchical_op, &node_ptr, NULL, NULL);
+      if (node_ptr != NULL)
+	{
+	  PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_EXPR_NOT_ALLOWED,
+		      pt_show_binopcode (node_ptr->info.expr.op));
+	  goto end;
+	}
+
       result = pt_semantic_type (parser, data_default, NULL);
       if (result != NULL)
 	{
@@ -4432,6 +4444,29 @@ pt_find_method_call (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *co
     )
     {
       *sp = tree;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return tree;
+}
+
+/*
+ * pt_find_hierarchical_op () - search for an operator that only a hierarchical query can evaluate
+ *
+ * result	  : parser tree node
+ * parser(in)	  : parser
+ * tree(in)	  : parser tree node
+ * arg(in/out)	  : the operator node found, if any
+ * continue_walk  : Continue walk.
+ */
+static PT_NODE *
+pt_find_hierarchical_op (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  PT_NODE **found = (PT_NODE **) arg;
+
+  if (PT_IS_EXPR_NODE (tree) && PT_REQUIRES_HIERARCHICAL_QUERY (tree->info.expr.op))
+    {
+      *found = tree;
       *continue_walk = PT_STOP_WALK;
     }
 
@@ -11257,6 +11292,78 @@ pt_semi_anti_has_direct_join_conjunct (PARSER_CONTEXT * parser, PT_NODE * cond, 
 }
 
 /*
+ * pt_mark_click_counter_targets () - mark the specs whose rows the click counters of a SELECT list change
+ *   return:  none
+ *   parser(in): the parser context
+ *   select(in): a select statement
+ *
+ * Note: mq_translate_tree () checks UPDATE on the marked specs, and mq_translate_helper () rejects a click counter
+ *       whose target spec at the end of the translation is not marked.
+ */
+static void
+pt_mark_click_counter_targets (PARSER_CONTEXT * parser, PT_NODE * select)
+{
+  PT_NODE *from = select->info.query.q.select.from;
+  PT_NODE *col, *spec, *top_spec, *entity;
+  bool is_path_spec;
+
+  for (col = select->info.query.q.select.list; col != NULL; col = col->next)
+    {
+      if (col->node_type != PT_EXPR || (col->info.expr.op != PT_INCR && col->info.expr.op != PT_DECR))
+	{
+	  continue;
+	}
+
+      spec = pt_find_click_counter_spec (parser, select, col->info.expr.arg1);
+      if (spec == NULL)
+	{
+	  goto not_permitted;
+	}
+
+      is_path_spec = true;
+      for (top_spec = from; top_spec != NULL; top_spec = top_spec->next)
+	{
+	  if (top_spec == spec)
+	    {
+	      is_path_spec = false;
+	      break;
+	    }
+	  if (pt_find_entity (parser, top_spec->info.spec.path_entities, spec->info.spec.id) == spec)
+	    {
+	      break;
+	    }
+	}
+
+      if (top_spec != NULL && top_spec->info.spec.meta_class == PT_META_CLASS)
+	{
+	  if (!is_path_spec)
+	    {
+	      goto not_permitted;
+	    }
+	  /* mq_translate_tree () checks the path specs of a class spec (FROM CLASS) only when the class spec is marked */
+	  top_spec->info.spec.flag = (PT_SPEC_FLAG) (top_spec->info.spec.flag | PT_SPEC_FLAG_CLICK_COUNTER_TARGET);
+	}
+
+      /* the mark of a path spec is not moved to the base specs of a view, so a path to a view object is rejected */
+      for (entity = spec->info.spec.flat_entity_list; is_path_spec && entity != NULL; entity = entity->next)
+	{
+	  if (db_is_vclass (entity->info.name.db_object) > 0)
+	    {
+	      goto not_permitted;
+	    }
+	}
+
+      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_CLICK_COUNTER_TARGET);
+    }
+
+  return;
+
+not_permitted:
+  PT_ERRORf (parser, col, "Attribute of derived class is not permitted in %s()",
+	     (col->info.expr.op == PT_INCR ? "INCR" : "DECR"));
+}
+
+/*
  * pt_check_semi_anti_join () - enforce v1 SEMI/ANTI JOIN semantic rules:
  *      (1) the ON predicate must reference the outer (left) side;
  *      (2) inner columns may not be referenced outside the join's own ON predicate.
@@ -11977,6 +12084,8 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  top_node->flag.is_click_counter = 1;
 	  node->flag.is_click_counter = 1;
 	}
+
+      pt_mark_click_counter_targets (parser, node);
 
       /* check the group by */
       if (pt_check_group_by (parser, node) != NO_ERROR)

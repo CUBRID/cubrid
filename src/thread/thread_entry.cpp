@@ -787,14 +787,23 @@ thread_prepare_resumption (cubthread::entry *thread_p, cubthread::entry::status 
 	    }
 	  else
 	    {
-	      // 2. wait until the slot is acquired (wait time >= threshold)
+	      // 2. take a slot again (wait time >= threshold)
 	      if (thread_p->event_stats.trace_slow_query == true)
 		{
 		  start_time = thread_clock_type::now ();
 		}
 
-	      static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
-	      // if acquire_slot fails due to interrupt, this interrupt is handled within upper scope
+	      auto *pool = static_cast<cubthread::concurrency_slot_pool *> (holder);
+	      if (suspended_reason == THREAD_LOCK_SUSPENDED)
+		{
+		  // a granted thread owns the lock: waiting for a slot here would block every other waiter of the lock
+		  pool->acquire_slot_without_wait (thread_p);
+		}
+	      else
+		{
+		  pool->acquire_slot (thread_p);
+		  // if acquire_slot fails due to interrupt, this interrupt is handled within upper scope
+		}
 
 	      if (thread_p->event_stats.trace_slow_query == true)
 		{
