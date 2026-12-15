@@ -34,7 +34,8 @@ namespace
 
   std::string brokers (const root &r)
   {
-    return r.broker_section ("HANDOFF", 0, "MIN_NUM_APPL_SERVER=1\nMAX_NUM_APPL_SERVER=1\n");
+    return r.broker_section ("HANDOFF", 0, "MIN_NUM_APPL_SERVER=1\nMAX_NUM_APPL_SERVER=1\n")
+	   + r.broker_section ("HANDOFF2", 1, "MIN_NUM_APPL_SERVER=1\nMAX_NUM_APPL_SERVER=1\n");
   }
 
   // The header of a JDBC driver of protocol version 12, without the session cancel flag.
@@ -50,10 +51,10 @@ namespace
     std::string reply;		// the 36 bytes of the connect reply
   };
 
-  raw_session raw_connect ()
+  raw_session raw_connect (int broker_index = 0)
   {
     raw_session s;
-    s.socket = wire::connection::to_port (R ().broker_port);
+    s.socket = wire::connection::to_port (R ().broker_port + broker_index);
     s.socket.send (jdbc_header ());
     if (wire::get_be32 (s.socket.read (4), 0) != 0)
       {
@@ -142,24 +143,52 @@ TEST (FoldHandoff, CancelNeedsTheSessionsToken)
     }
 }
 
-// A session's token is drawn at random: positive (a driver reads a negative pid as an error), and not a thread
-// of the server, whose ids a client could count on from its own token.
+// A session's token is drawn at random (#673): positive (a driver reads a negative pid as an error),
+// distinct across simultaneous live sessions (8 on one broker, and 8 across two brokers in front of
+// one server), and none is a thread id of the server.
 TEST (FoldHandoff, TokenIsNotAThreadOfTheServer)
 {
   try
     {
-      std::uint32_t previous = 0;
-      for (int i = 0; i < 2; i++)
-	{
-	  auto s = raw_connect ();
-	  const std::uint32_t token = wire::get_be32 (s.reply, 0);
-	  EXPECT_GT (token, 0u);
-	  EXPECT_LE (token, 0x7FFFFFFFu);
-	  EXPECT_NE (token, previous);
-	  EXPECT_FALSE (fs::exists ("/proc/" + std::to_string (R ().server_pid ()) + "/task/" + std::to_string (token)))
-	      << "token " << token << " is a thread of the server";
-	  previous = token;
-	}
+      const std::string task_dir = "/proc/" + std::to_string (R ().server_pid ()) + "/task/";
+      // 8 simultaneous live sessions through one broker: 8 distinct positive non-thread-id tokens.
+      {
+	std::vector<raw_session> live;
+	std::vector<std::uint32_t> tokens;
+	for (int i = 0; i < 8; i++)
+	  {
+	    live.push_back (raw_connect (0));
+	    const std::uint32_t token = wire::get_be32 (live.back ().reply, 0);
+	    EXPECT_GT (token, 0u);
+	    EXPECT_LE (token, 0x7FFFFFFFu);
+	    EXPECT_FALSE (fs::exists (task_dir + std::to_string (token)))
+		<< "token " << token << " is a thread of the server";
+	    tokens.push_back (token);
+	  }
+	std::sort (tokens.begin (), tokens.end ());
+	EXPECT_EQ (std::unique (tokens.begin (), tokens.end ()), tokens.end ()) << "duplicate token among 8 live sessions";
+      }
+      // Two brokers in front of one server: 4 simultaneous sessions through each = 8 distinct tokens.
+      {
+	std::vector<raw_session> live;
+	std::vector<std::uint32_t> tokens;
+	for (int b = 0; b < 2; b++)
+	  {
+	    for (int i = 0; i < 4; i++)
+	      {
+		live.push_back (raw_connect (b));
+		const std::uint32_t token = wire::get_be32 (live.back ().reply, 0);
+		EXPECT_GT (token, 0u);
+		EXPECT_LE (token, 0x7FFFFFFFu);
+		EXPECT_FALSE (fs::exists (task_dir + std::to_string (token)))
+		    << "token " << token << " is a thread of the server";
+		tokens.push_back (token);
+	      }
+	  }
+	std::sort (tokens.begin (), tokens.end ());
+	EXPECT_EQ (std::unique (tokens.begin (), tokens.end ()), tokens.end ())
+	    << "duplicate token across two brokers";
+      }
     }
   catch (const std::exception &e)
     {

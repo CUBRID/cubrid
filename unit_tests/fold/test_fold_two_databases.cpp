@@ -31,7 +31,7 @@ using namespace fold_test;
 
 namespace
 {
-  enum { MAIN = 0, AUTO = 1, SO = 2, ONE = 3 };
+  enum { MAIN = 0, AUTO = 1, SO = 2, ONE = 3, JQ2 = 4 };
   const char *B = "ftwob";
   typedef std::chrono::steady_clock clock_type;
 
@@ -54,7 +54,8 @@ namespace
     return r.broker_section ("TWOMAIN", MAIN, slots (5) + "KEEP_CONNECTION=ON\n")
 	   + r.broker_section ("TWOAUTO", AUTO, slots (1) + "KEEP_CONNECTION=AUTO\n")
 	   + r.broker_section ("TWOSO", SO, slots (2) + "KEEP_CONNECTION=ON\nACCESS_MODE=SO\n")
-	   + r.broker_section ("TWOONE", ONE, slots (1) + "KEEP_CONNECTION=ON\n");
+	   + r.broker_section ("TWOONE", ONE, slots (1) + "KEEP_CONNECTION=ON\n")
+	   + r.broker_section ("TWOJQ2", JQ2, slots (3) + "KEEP_CONNECTION=AUTO\nJOB_QUEUE_SIZE=2\n");
   }
 
   int port (int broker)
@@ -229,7 +230,8 @@ TEST_F (FoldTwoDatabases, IdleSessionOfOtherDatabaseHoldsNothingUp)
 }
 
 // B's server does not answer (SIGSTOP): a connect to B fails, A goes on; after SIGCONT, B's old
-// session and a new one run.
+// session and a new one run. Also covers #675 ISO2 (broker restart while B is stopped: A connects
+// promptly) and ISO3 (JOB_QUEUE_SIZE=2 with B stopped: 3rd connect to B is refused while A connects).
 TEST_F (FoldTwoDatabases, StoppedServerHoldsUpOnlyItsDatabase)
 {
   driver old;
@@ -242,9 +244,37 @@ TEST_F (FoldTwoDatabases, StoppedServerHoldsUpOnlyItsDatabase)
   kill (server, SIGSTOP);
   const std::string stopped = select_one (MAIN, B, 6);
   const std::string a = select_one (MAIN, A ());
+  // ISO2: broker restarted while B is still stopped: first connect to A succeeds promptly.
+  R ().stop_broker ();
+  ASSERT_NO_FATAL_FAILURE (R ().start_broker (brokers (R ())));
+  const auto t0 = clock_type::now ();
+  const std::string a_after_restart = select_one (MAIN, A (), 15);
+  const double restart_secs = seconds_since (t0);
+  // ISO3: JOB_QUEUE_SIZE=2 with B stopped: 3 concurrent connects to B overflow its queue while A still connects.
+  std::string jq_b[3];
+  std::thread t_b[3];
+  for (int i = 0; i < 3; i++)
+    {
+      t_b[i] = std::thread ([&, i] { jq_b[i] = select_one (JQ2, B, 8); });
+      usleep (200 * 1000);
+    }
+  const std::string a_during_jq = select_one (JQ2, A (), 15);
   kill (server, SIGCONT);
+  for (int i = 0; i < 3; i++)
+    {
+      t_b[i].join ();
+    }
   EXPECT_EQ (stopped.rfind ("CONNECT ERR", 0), 0u) << stopped;
   EXPECT_EQ (a, "1");
+  EXPECT_EQ (a_after_restart, "1");
+  EXPECT_LT (restart_secs, 8.0);
+  EXPECT_EQ (a_during_jq, "1");
+  int refused = 0;
+  for (int i = 0; i < 3; i++)
+    {
+      refused += jq_b[i].rfind ("CONNECT ERR", 0) == 0;
+    }
+  EXPECT_GE (refused, 1) << jq_b[0] << " | " << jq_b[1] << " | " << jq_b[2];
   EXPECT_EQ (select_one (MAIN, B), "1");
   EXPECT_EQ (old.sql ("SELECT 2").value (), "2");
 }

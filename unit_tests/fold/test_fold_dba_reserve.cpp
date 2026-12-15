@@ -195,6 +195,106 @@ TEST_F (FoldDbaReserve, PublicWaitsForTheSeatGivenBack)
   EXPECT_GE (std::chrono::steady_clock::now () - started, std::chrono::seconds (3)) << "it waited for the seat";
 }
 
+// #672 S2: when one database's max_clients normal seats are full (and a non-DBA is waiting for one),
+// a connection to another database behind the same broker connects at once (per-database wait lists).
+TEST_F (FoldDbaReserve, OtherDatabaseConnectsWhenFirstServerIsFull)
+{
+  const std::string other = "fresvb";
+  ASSERT_NO_FATAL_FAILURE (R ().add_database (other));
+  auto seats = fill ();
+  std::thread waiter ([]
+  {
+    driver w;
+    (void) w.connect (R ().db, R ().broker_port, "public", "", "login_timeout=5000");
+  });
+  usleep (500 * 1000);
+  const auto t0 = std::chrono::steady_clock::now ();
+  driver d;
+  const auto connected = d.connect (other, R ().broker_port, "public", "", "login_timeout=10000");
+  const double elapsed = std::chrono::duration<double> (std::chrono::steady_clock::now () - t0).count ();
+  EXPECT_TRUE (connected) << connected.text ();
+  EXPECT_EQ (d.sql ("select 1").value (), "1");
+  EXPECT_LT (elapsed, 3.0);
+  d.disconnect ();
+  seats.clear ();
+  waiter.join ();
+}
+
+// #672 S4: kill -9 of the broker while a returned non-DBA connection waits leaves the server healthy.
+TEST_F (FoldDbaReserve, BrokerKilledWhileConnectionWaitsLeavesServerHealthy)
+{
+  const pid_t server_before = R ().server_pid ();
+  auto seats = fill ();
+  bool connect_ok = true;
+  std::thread waiter ([&connect_ok]
+  {
+    driver w;
+    connect_ok = (bool) w.connect (R ().db, R ().broker_port, "public", "", "login_timeout=20000");
+  });
+  sleep (2);
+
+  // Find and SIGKILL cub_broker of this root.
+  pid_t bpid = 0;
+  const std::string mark = "CUBRID=" + R ().dir.string ();
+  for (const auto &entry : fs::directory_iterator ("/proc"))
+    {
+      const std::string name = entry.path ().filename ().string ();
+      if (name.find_first_not_of ("0123456789") != std::string::npos
+	  || read_file (entry.path () / "comm") != "cub_broker\n")
+	{
+	  continue;
+	}
+      const std::string env = read_file (entry.path () / "environ");
+      if (env.find (mark + std::string (1, '\0')) != std::string::npos)
+	{
+	  bpid = (pid_t) std::stoi (name);
+	  break;
+	}
+    }
+  ASSERT_GT (bpid, 0) << "cub_broker pid not found";
+  kill (bpid, SIGKILL);
+  waiter.join ();
+  EXPECT_FALSE (connect_ok);
+  seats.clear ();
+
+  EXPECT_EQ (R ().server_pid (), server_before);
+  const auto ok = R ().csql ({"-c", "select 1"}, "");
+  EXPECT_EQ (ok.status, 0) << ok.output;
+
+  R ().stop_broker ();
+  ASSERT_NO_FATAL_FAILURE (R ().start_broker (brokers (R ())));
+}
+
+// #672 S5: kill -9 of the server while a connection waits makes the broker turn the waiter away promptly.
+TEST_F (FoldDbaReserve, ServerKilledWhileConnectionWaitsTurnsWaiterAway)
+{
+  auto seats = fill ();
+  bool connect_ok = true;
+  double wait_secs = 0.0;
+  std::thread waiter ([&connect_ok, &wait_secs]
+  {
+    const auto t0 = std::chrono::steady_clock::now ();
+    driver w;
+    connect_ok = (bool) w.connect (R ().db, R ().broker_port, "public", "", "login_timeout=30000");
+    wait_secs = std::chrono::duration<double> (std::chrono::steady_clock::now () - t0).count ();
+  });
+  sleep (2);
+  const pid_t spid = R ().server_pid ();
+  ASSERT_GT (spid, 0);
+  kill (spid, SIGKILL);
+  waiter.join ();
+  seats.clear ();
+  EXPECT_FALSE (connect_ok);
+  EXPECT_LT (wait_secs, 15.0) << "waiter hung instead of being turned away when server died";
+
+  // Ensure server is running cleanly again before TearDown.
+  if (!wait_for ([] { return R ().server_pid () > 0; }, 5))
+    {
+      ASSERT_NO_FATAL_FAILURE (R ().start_server ());
+    }
+  EXPECT_TRUE (wait_for ([] { return R ().csql ({"-c", "select 1"}, "").status == 0; }, 15));
+}
+
 int
 main (int argc, char **argv)
 {

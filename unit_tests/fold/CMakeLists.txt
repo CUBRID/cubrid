@@ -404,6 +404,10 @@ fold_binary(test_fold_dba_reserve CCI)
 fold_item(test_fold_dba_reserve_connects test_fold_dba_reserve 60 "FoldDbaReserve.DbaConnectsWhenNormalSeatsAreFull")
 fold_item(test_fold_dba_reserve_full test_fold_dba_reserve 60 "FoldDbaReserve.ReserveFullRefusesTheNextDba")
 fold_item(test_fold_dba_reserve_moves test_fold_dba_reserve 60 "FoldDbaReserve.ReservedDbaMovesToAFreedNormalSeat")
+fold_item(test_fold_dba_reserve_waits test_fold_dba_reserve 60 "FoldDbaReserve.PublicWaitsForTheSeatGivenBack")
+fold_item(test_fold_dba_reserve_other_db test_fold_dba_reserve 60 "FoldDbaReserve.OtherDatabaseConnectsWhenFirstServerIsFull")
+fold_item(test_fold_dba_reserve_kill_broker test_fold_dba_reserve 60 "FoldDbaReserve.BrokerKilledWhileConnectionWaitsLeavesServerHealthy")
+fold_item(test_fold_dba_reserve_kill_server test_fold_dba_reserve 60 "FoldDbaReserve.ServerKilledWhileConnectionWaitsTurnsWaiterAway")
 
 # A session's memory against APPL_SERVER_MAX_SIZE and its hard limit, PSIZE: test_fold_memory_limit.cpp,
 # java/MemoryLimit.java (the reconnects are the JDBC driver's)
@@ -416,6 +420,7 @@ fold_item(test_fold_memory_hard test_fold_memory_limit 60 "FoldMemoryLimit.HardL
 fold_binary(test_fold_long_list CCI)
 fold_item(test_fold_long_list_values test_fold_long_list 60 "FoldLongList.ValuesListInserts")
 fold_item(test_fold_long_list_in test_fold_long_list 60 "FoldLongList.InListSelects")
+fold_item(test_fold_long_list_in_semantics test_fold_long_list 60 "FoldLongList.InListSemanticsAndIndexPlans")
 
 # The server memory limit, max_server_memory_size: test_fold_server_memory.cpp, java/MemoryLimit.java
 fold_binary(test_fold_server_memory)
@@ -519,3 +524,25 @@ endforeach()
 # the servers boot with a parameter of the server alone that the receiver takes at its default (#713)
 fold_item(test_fold_ha_receiverformatscopylog test_fold_ha 60 "FoldHa.ReceiverFormatsCopyLogAsCopylogdb"
   "FOLD_TEST_HA_CONF=log_file_sweep_clean=no")
+
+# HA idle session close on state change (#680, ADR 0096): three nodes in unprivileged namespaces joined by a bridge.
+fold_binary(test_fold_ha_idle_close CCI)
+fold_item(test_fold_ha_idle_close test_fold_ha_idle_close 60 "FoldHaIdleClose.*")
+
+# Weak class locks on the fastpath (#684): lockdb, DDL wait, timeout, deadlock, escalation, FK, concurrent DML/DDL.
+fold_binary(test_fold_class_lock_fp CCI)
+fold_item(test_fold_class_lock_fp_ddl test_fold_class_lock_fp 60 "FoldClassLockFp.LockdbAndDdlWait")
+fold_item(test_fold_class_lock_fp_deadlock test_fold_class_lock_fp 60 "FoldClassLockFp.TimeoutAndDeadlock")
+fold_item(test_fold_class_lock_fp_escalation test_fold_class_lock_fp 60 "FoldClassLockFp.EscalationAndForeignKey")
+fold_item(test_fold_class_lock_fp_concurrent test_fold_class_lock_fp 60 "FoldClassLockFp.ConcurrentDmlAgainstRepeatedDdl")
+
+# Request-path parity checks (#683): result pages, scroll, holdable, request buffers, binds, commits, concurrent DDL.
+fold_binary(test_fold_request_path)
+fold_item(test_fold_request_path_results test_fold_request_path 60 "FoldRequestPath.ResultPagesScrollAndHoldable")
+fold_item(test_fold_request_path_buffers test_fold_request_path 60 "FoldRequestPath.BuffersBindsAndRoutineArgs")
+fold_item(test_fold_request_path_txddl test_fold_request_path 60 "FoldRequestPath.CommitsAndConcurrentSchemaChanges")
+
+# U4 (#670): no binary/library links or names libcubridcs; legacy CS handshake is refused immediately with -547.
+fold_binary(test_fold_no_legacy_cs)
+fold_item(test_fold_no_legacy_cs_binaries test_fold_no_legacy_cs 60 "FoldNoLegacyCs.NoBinaryLinksOrNamesLibcubridcs")
+fold_item(test_fold_no_legacy_cs_handshake test_fold_no_legacy_cs 60 "FoldNoLegacyCs.LegacyRequestProtocolIsRefused")

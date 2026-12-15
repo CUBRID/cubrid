@@ -237,6 +237,13 @@ TEST_F (FoldSessionLogs, ClientAddressOutsideAccessFileIsRejected)
   const auto reloaded = R ().run ({"cubrid", "broker", "acl", "reload"});
   EXPECT_EQ (reloaded.status, 0) << reloaded.output;
   EXPECT_EQ (connect_from_lan ("SELECT 4402 FROM db_root"), "OK");
+  // #675 ACL2: removing the address from the file takes effect only after `acl reload`.
+  std::ofstream (R ().dir / "conf" / "b2_ip.txt") << "10.9.9.9\n";
+  EXPECT_EQ (connect_from_lan ("SELECT 4403 FROM db_root"), "OK");
+  const auto reloaded2 = R ().run ({"cubrid", "broker", "acl", "reload"});
+  EXPECT_EQ (reloaded2.status, 0) << reloaded2.output;
+  const std::string refused_again = connect_from_lan ("SELECT 4404 FROM db_root");
+  EXPECT_NE (refused_again.find ("Address is rejected"), std::string::npos) << refused_again;
 }
 
 // broker_changer SQL_LOG OFF hides the statements of a live session, ON brings them back, and a
