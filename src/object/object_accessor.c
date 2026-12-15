@@ -3997,6 +3997,175 @@ obj_find_multi_attr_for_update (MOP op, int size, const char *attr_names[], cons
 }
 
 /*
+ * obj_count_catalog_keys - count the keys of a list that a unique index of a catalog class has, with one request
+ *                          to the server for the whole list
+ *   return : error code
+ *   op(in): class pointer
+ *   size(in): number of attributes of the unique index
+ *   attr_names(in): array of the attribute names of the unique index
+ *   values(in): n_keys * size values, the values of one key after those of another
+ *   n_keys(in): number of keys to look for
+ *   n_found(out): number of the keys found
+ *
+ * Note: a caller that looked each key up on its own sent the server a request per key even when no key was there
+ *       (CBRD-28750: DROP TABLE of a table of 100 columns and 32 partitions sent about 3,300 requests, for no
+ *       row). This is the lookup of obj_find_multi_attr_catalog () for many keys: S_SELECT, without a lock, under
+ *       a catalog read snapshot. It neither fetches nor locks the instances and does not tell which keys were
+ *       found: a caller that changes them looks them up one by one, with their own locks, when the count is not 0.
+ *       No partition pruning is done: it is meant for catalog classes such as _db_histogram.
+ */
+int
+obj_count_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VALUE * values[], int n_keys, int *n_found)
+{
+  int error = NO_ERROR;
+  SM_CLASS_CONSTRAINT *cons;
+  SM_ATTRIBUTE **attp;
+  const char **namep;
+  SM_CLASS *class_ = NULL;
+  BTID *btids = NULL;
+  DB_VALUE *keys = NULL;
+  OID *found_oids = NULL;
+  int found_count = 0;
+  int n_made = 0;
+  int i, k;
+  BTREE_SEARCH result;
+
+  if (n_found != NULL)
+    {
+      *n_found = 0;
+    }
+  if (op == NULL || attr_names == NULL || values == NULL || size < 1 || n_keys < 1 || n_found == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  error = au_fetch_class (op, &class_, AU_FETCH_READ, AU_SELECT);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (!TM_TRAN_ASYNC_WS () && sm_flush_objects (op) != NO_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  for (cons = class_->constraints; cons; cons = cons->next)
+    {
+      if (SM_IS_CONSTRAINT_INDEX_FAMILY (cons->type))
+	{
+	  attp = cons->attributes;
+	  namep = attr_names;
+	  if (!attp || !namep)
+	    {
+	      continue;
+	    }
+
+	  i = 0;
+	  while (i < size && *attp && *namep && !SM_COMPARE_NAMES ((*attp)->header.name, *namep))
+	    {
+	      attp++;
+	      namep++;
+	      i++;
+	    }
+	  if (!*attp && i == size)
+	    {
+	      break;
+	    }
+	}
+    }
+  if (cons == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  btids = (BTID *) malloc (n_keys * sizeof (BTID));
+  keys = (DB_VALUE *) malloc (n_keys * sizeof (DB_VALUE));
+  if (btids == NULL || keys == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) n_keys * (sizeof (BTID) + sizeof (DB_VALUE)));
+      goto end;
+    }
+
+  for (k = 0; k < n_keys; k++)
+    {
+      const DB_VALUE **key_values = values + (size_t) k * size;
+
+      for (i = 0; i < size; i++)
+	{
+	  if (key_values[i] == NULL
+	      || tp_domain_select (cons->attributes[i]->domain, key_values[i], 1, TP_ANY_MATCH) == NULL)
+	    {
+	      error = ER_OBJ_INVALID_ARGUMENTS;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	      goto end;
+	    }
+	  /* a temporary OID has no key in the index yet: flush it as obj_find_multi_attr_internal () does */
+	  if (DB_VALUE_TYPE (key_values[i]) == DB_TYPE_OBJECT)
+	    {
+	      int temp_oid_result = flush_temporary_OID (op, (DB_VALUE *) key_values[i]);
+	      if (temp_oid_result == TEMPOID_FLUSH_NOT_SUPPORT)
+		{
+		  error = ER_OBJ_INVALID_ARGUMENTS;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+		  goto end;
+		}
+	      else if (temp_oid_result == TEMPOID_FLUSH_FAIL)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  goto end;
+		}
+	    }
+	}
+
+      BTID_COPY (&btids[k], &cons->index_btid);
+      db_make_null (&keys[k]);
+      error = do_create_midxkey_from_values (key_values, size, cons, &keys[k]);
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
+      n_made++;
+    }
+
+  result =
+    btree_find_multi_uniques (ws_oid (op), DB_NOT_PARTITIONED_CLASS, btids, keys, n_keys, S_SELECT, &found_oids,
+			      &found_count);
+  if (result == BTREE_ERROR_OCCURRED)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      goto end;
+    }
+  if (result == BTREE_KEY_FOUND)
+    {
+      *n_found = found_count;
+    }
+
+end:
+  for (k = 0; k < n_made; k++)
+    {
+      db_value_clear (&keys[k]);
+    }
+  if (keys != NULL)
+    {
+      free (keys);
+    }
+  if (btids != NULL)
+    {
+      free (btids);
+    }
+  if (found_oids != NULL)
+    {
+      free_and_init (found_oids);
+    }
+
+  return error;
+}
+
+/*
  * obj_find_multi_desc  - This can be used to locate the instance whose key
  *                        has a particular unique value.
  *
