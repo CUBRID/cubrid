@@ -2684,6 +2684,11 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	  break;
 	case TARGET_HASH_PROBE:
 	  hjoin_probe_clear (thread_p, xasl_p);
+	  /* after the clear, which writes the counters of a probe left open; a cached clone keeps the spec */
+	  if (!except_trace)
+	    {
+	      memset (&p->s.hash_probe_node.stats, 0, sizeof (HASHPROBE_STATS));
+	    }
 	  pg_cnt +=
 	    qexec_clear_regu_list (thread_p, xasl_p, p->s.hash_probe_node.probe_key_list, is_final, for_parallel_aptr);
 	  break;
@@ -3362,6 +3367,10 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
       memset (&xasl->groupby_stats, 0, sizeof (GROUPBY_STATS));
       memset (&xasl->xasl_stats, 0, sizeof (XASL_STATS));
       memset (&xasl->func_stats, 0, sizeof (FUNC_STATS));
+      if (xasl->type == HASHBUILD_PROC)
+	{
+	  hjoin_build_stats_reset (&xasl->proc.hashbuild.stats);
+	}
     }
 
 
