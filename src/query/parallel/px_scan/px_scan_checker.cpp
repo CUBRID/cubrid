@@ -349,7 +349,16 @@ namespace parallel_scan
       {
 	return;
       }
-    const bool assigns_variables = is_flag_set (check<false> (arg), SESSION_STATE_ACCESS);
+    possible_flags flags = check<false> (arg);
+    /* check (XASL_NODE *) does not carry the flags of the aggregate operands */
+    if (arg->type == BUILDVALUE_PROC)
+      {
+	for (AGGREGATE_TYPE *agg = arg->proc.buildvalue.agg_list; agg != nullptr; agg = agg->next)
+	  {
+	    flags |= check<false> (agg);
+	  }
+      }
+    const bool assigns_variables = is_flag_set (flags, SESSION_STATE_ACCESS);
     clear_check_caches ();
     if (assigns_variables)
       {
@@ -1445,13 +1454,16 @@ namespace parallel_scan
 				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT);
     const bool block_list_spec = has_instnum;
     /* the workers' lists are concatenated in no fixed order, so an ordered list is read serially unless the block's
-     * result ignores the order */
-    const bool block_ordered_list = !ignores_input_order;
+     * result ignores the order; ROWNUM numbers the rows in that order even under a block that does */
+    const bool block_ordered_list = !ignores_input_order || has_instnum;
 
     /* a groupby skip that runs in parallel keeps the group order its ORDER BY skipped: the leader merges in key order;
      * otherwise the list keeps the scan order when ORDER BY was skipped or its sort is skipped at run time */
     const bool block_all_specs = (XASL_IS_FLAGED (arg, XASL_SKIP_ORDERBY_LIST) && !is_groupby_skip_parallel (arg))
 				 || is_scan_order_result (arg);
+
+    /* the check of the block alone, before its statement is checked, takes its rows as read in no order */
+    XASL_CLEAR_FLAG (arg, XASL_HASH_PROBE_EXCHANGE_ELIGIBLE);
 
     if (is_flag_set (result, CANNOT_PARALLEL_SCAN) || block_all_specs)
       {
@@ -1516,6 +1528,9 @@ namespace parallel_scan
 	    && !XASL_IS_FLAGED (arg, XASL_HAS_CONNECT_BY) && !XASL_IS_FLAGED (arg, XASL_NEED_SINGLE_TUPLE_SCAN)
 	    && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT) && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT)
 	    && !is_groupby_skip_parallel (arg)
+	    /* the exchange would hand the rows of an ordered list read serially to the workers out of order */
+	    && ! (block_ordered_list && arg->spec_list->type == TARGET_LIST
+		  && is_ordered_list_source (arg->spec_list->s.list_node.xasl_node))
 	    /* a hash build: only where the workers of its own scan may fill it; its spilled stages are joined by
 	     * workers, it has no exchange */
 	    && (arg->type == HASHBUILD_PROC
