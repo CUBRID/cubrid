@@ -11470,11 +11470,13 @@ log_daemons_init ()
 static void
 log_daemons_destroy ()
 {
-  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
+  /* a daemon is destroyed only after every daemon that wakes it: the checkpoint and the log flush daemon both may
+   * archive the active log, which wakes the remove log archive daemon */
   cubthread::get_manager ()->destroy_daemon (log_Checkpoint_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Check_ha_delay_info_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Clock_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Flush_daemon);
+  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
 }
 #endif /* SERVER_MODE */
 // *INDENT-ON*
