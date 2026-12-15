@@ -3673,13 +3673,6 @@ pt_split_hash_attrs (PARSER_CONTEXT * parser, TABLE_INFO * table_info, PT_NODE *
     }
 
   return NO_ERROR;
-
-exit_on_error:
-
-  parser_free_tree (parser, *probe_attrs);
-  parser_free_tree (parser, *build_attrs);
-
-  return ER_FAILED;
 }
 
 /*
@@ -3851,14 +3844,6 @@ pt_split_hash_attrs_for_HQ (PARSER_CONTEXT * parser, PT_NODE * pred, PT_NODE ** 
     }
 
   return NO_ERROR;
-
-exit_on_error:
-
-  parser_free_tree (parser, *probe_attrs);
-  parser_free_tree (parser, *build_attrs);
-  parser_free_tree (parser, *pred_without_HQ);
-
-  return ER_FAILED;
 }
 
 /*

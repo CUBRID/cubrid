@@ -82,7 +82,6 @@ namespace cubload
       bool is_ignored () const;
 
     private:
-      class_id m_clsid;
       OID m_class_oid;
       std::string m_class_name;
       std::vector<const attribute *> m_attributes;

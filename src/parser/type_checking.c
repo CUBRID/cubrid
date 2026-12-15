@@ -272,9 +272,6 @@ static void init_generic_funcs (void);
 #endif /* ENABLE_UNUSED_FUNCTION */
 static PT_NODE *pt_compare_bounds_to_value (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE op,
 					    PT_TYPE_ENUM lhs_type, DB_VALUE * rhs_val, PT_TYPE_ENUM rhs_type);
-static PT_TYPE_ENUM pt_get_common_datetime_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM common_type,
-						 PT_TYPE_ENUM arg1_type, PT_TYPE_ENUM arg2_type, PT_NODE * arg1,
-						 PT_NODE * arg2);
 static int pt_character_length_for_node (PT_NODE * node, const PT_TYPE_ENUM coerce_type);
 static PT_NODE *pt_wrap_expr_w_exp_dom_cast (PARSER_CONTEXT * parser, PT_NODE * expr);
 static bool pt_is_op_with_forced_common_type (PT_OP_TYPE op);
@@ -9698,69 +9695,6 @@ pt_is_able_to_determine_return_type (const PT_OP_TYPE op)
     default:
       return false;
     }
-}
-
-/*
- * pt_get_common_datetime_type () -
- *   return:
- *   common_type(in):
- *   arg1_type(in):
- *   arg2_type(in):
- *   arg1(in):
- *   arg1(in):
- */
-static PT_TYPE_ENUM
-pt_get_common_datetime_type (PARSER_CONTEXT * parser, PT_TYPE_ENUM common_type, PT_TYPE_ENUM arg1_type,
-			     PT_TYPE_ENUM arg2_type, PT_NODE * arg1, PT_NODE * arg2)
-{
-  PT_TYPE_ENUM arg_type, arg_base_type;
-  PT_NODE *arg_ptr = NULL;
-  PT_NODE *arg_base = NULL;
-
-  assert (arg1_type != arg2_type);
-
-  if (arg1_type == common_type)
-    {
-      arg_base_type = arg1_type;
-      arg_base = arg1;
-      arg_type = arg2_type;
-      arg_ptr = arg2;
-    }
-  else
-    {
-      arg_base_type = arg2_type;
-      arg_base = arg2;
-      arg_type = arg1_type;
-      arg_ptr = arg1;
-    }
-
-  if (PT_IS_CHAR_STRING_TYPE (arg_type))
-    {
-      if (pt_coerce_str_to_time_date_utime_datetime (parser, arg_ptr, &arg_type) == NO_ERROR)
-	{
-	  PT_TYPE_ENUM result_type = pt_common_type (arg_base_type, arg_type);
-
-	  if (arg_type != arg_base_type)
-	    {
-	      return pt_get_common_datetime_type (parser, result_type, arg_base_type, arg_type, arg_base, arg_ptr);
-	    }
-
-	  return result_type;
-	}
-    }
-  else if (PT_IS_DATE_TIME_TYPE (arg_type))
-    {
-      if (pt_coerce_value (parser, arg_ptr, arg_ptr, common_type, NULL) == NO_ERROR)
-	{
-	  return common_type;
-	}
-    }
-  else if (PT_IS_NUMERIC_TYPE (arg_type))
-    {
-      return common_type;
-    }
-
-  return PT_TYPE_NONE;
 }
 
 /*

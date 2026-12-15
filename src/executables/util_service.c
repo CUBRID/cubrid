@@ -5247,7 +5247,6 @@ process_heartbeat (int command_type, int argc, const char **argv)
       break;
     }
 
-ret:
   util_free_ha_conf (&ha_conf);
   return status;
 #else /* !WINDOWS */

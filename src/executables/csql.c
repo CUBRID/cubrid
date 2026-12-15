@@ -3016,47 +3016,6 @@ signal_intr (int sig_no)
 #endif /* WINDOWS */
 }
 
-/*
- * signal_stop()
- *   return: none
- *   sig_no(in)
- *
- * Note: Interrupt handler for ^Z. This is needed since the terminal
- *       must be changed from raw to cooked. After we return, it must
- *       be set back.
- */
-static void
-signal_stop (int sig_no)
-{
-  static int cont = 0;
-
-#if defined(WINDOWS)
-  /* there is no SIGSTP on NT */
-  cont = 1;
-#else /* !WINDOWS */
-  if (sig_no == SIGTSTP)
-    {
-      cont = 0;
-      (void) os_set_signal_handler (SIGTSTP, SIG_DFL);
-
-      /* send the signal to ourselves */
-      os_send_signal (SIGTSTP);
-
-      /* Wait for SIGCONT */
-      while (cont == 0)
-	{
-	  pause ();
-	}
-      (void) os_set_signal_handler (SIGTSTP, signal_stop);
-    }
-  else
-    {
-      /* Continue */
-      cont = 1;
-    }
-#endif /* !WINDOWS */
-}
-
 #if !defined(WINDOWS)
 /*
  * crash_handler(): kill the server and spawn the new server process

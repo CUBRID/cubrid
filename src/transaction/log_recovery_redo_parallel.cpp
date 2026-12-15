@@ -31,7 +31,9 @@ namespace cublog
    *********************************************************************/
 
   redo_parallel::task_active_state_bookkeeping::task_active_state_bookkeeping (std::size_t a_size)
+#if !defined (NDEBUG)
     : m_size { a_size }
+#endif
   {
     assert (a_size < BITSET_MAX_SIZE);
   }
