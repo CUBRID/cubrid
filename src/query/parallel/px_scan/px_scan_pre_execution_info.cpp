@@ -621,7 +621,7 @@ namespace parallel_scan
     scan_info.status = xptr->curr_spec->s_id.status;
     scan_info.qualified_block = xptr->curr_spec->s_id.qualified_block;
   }
-  void pre_execution_info::apply_pre_execution_info (xasl_node *xasl)
+  void pre_execution_info::apply_pre_execution_info (THREAD_ENTRY *thread_p, xasl_node *xasl)
   {
     xasl_node *xptr;
     ACCESS_SPEC_TYPE *specp;
@@ -630,6 +630,21 @@ namespace parallel_scan
       {
 	scan_info &scan_info = m_scan_infos[xptr->header.id];
 	specp = xptr->curr_spec? xptr->curr_spec : xptr->spec_list;
+	/* a scan below the driving one that the leader started holds its heap scan cache: end it here, since
+	 * scan_end_scan () does nothing for a scan marked ended below, and the cache and the record area it
+	 * reads into would be left past the end of the request (CBRD-28639). The driving scan itself is only
+	 * marked, so that scan_end_scan () keeps skipping manager::end () for it.
+	 * scan_end_scan () also turns a heap scan around for its next pass; keep the direction it had, since
+	 * scan_next_scan_block () reads a backward heap scan at S_AFTER as one with a block left, and
+	 * qexec_next_scan_block_iterations () would then run the parallel scan above it again, without end. */
+	if (xptr != xasl && specp->s_id.status == S_STARTED && specp->s_id.type != S_PARALLEL_HEAP_SCAN
+	    && specp->s_id.type != S_PARALLEL_LIST_SCAN && specp->s_id.type != S_PARALLEL_INDEX_SCAN)
+	  {
+	    SCAN_DIRECTION direction = specp->s_id.direction;
+
+	    scan_end_scan (thread_p, &specp->s_id);
+	    specp->s_id.direction = direction;
+	  }
 	specp->s_id.qualified_block = scan_info.qualified_block;
 	specp->s_id.status = S_ENDED;
 	specp->s_id.position = S_AFTER;

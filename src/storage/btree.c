@@ -72,6 +72,7 @@
 #include <functional>
 #include <stdlib.h>
 #include <string.h>
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1248,7 +1249,6 @@ static int btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STAT
 static int btree_get_stats_prefix_skip_scan_level (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, int level,
 						   bool * exhausted, int *count);
 static UINT64 btree_get_stats_hash_bytes (UINT64 hash, const void *bytes, size_t size);
-static UINT64 btree_get_stats_hash_finalize (UINT64 hash);
 static UINT64 btree_get_stats_value_hash (const DB_VALUE * value);
 static UINT64 btree_get_stats_hash_string (UINT64 hash, const DB_VALUE * value);
 static UINT64 btree_get_stats_prefix_value_hash (const DB_VALUE * value);
@@ -7182,7 +7182,7 @@ btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, DB_MIDX
 		  goto exit_on_error;
 		}
 	      val_hash = DB_IS_NULL (&elem) ? ~0ULL : btree_get_stats_prefix_value_hash (&elem);
-	      hash = btree_get_stats_hash_finalize (hash + val_hash);
+	      hash = mht_mixhash64 (hash + val_hash);
 	      env->prefix_sample[(size_t) k * BTREE_STATS_DUJ1_SAMPLE + slot] = hash;
 	      if (elem.need_clear == true)
 		{
@@ -7701,31 +7701,8 @@ btree_get_stats_hash_bytes (UINT64 hash, const void *bytes, size_t size)
 
   for (i = 0; i < size; i++)
     {
-      hash = (hash ^ p[i]) * 1099511628211ULL;
+      hash = (hash ^ p[i]) * MHT_FNV_PRIME_64;
     }
-
-  return hash;
-}
-
-/*
- * btree_get_stats_hash_finalize () - spread every input bit over the whole 64-bit hash (fmix64 of MurmurHash3)
- *   return: 64-bit hash
- *   hash(in): hash to finalize
- *
- * Note: (CBRD-28213) FNV-1a ends with a multiplication by its prime, so two values that differ only in the low
- * bytes keep hashes whose difference is linear in those bytes. The prefix hash used to add the element hash to
- * the previous level multiplied by the same prime, and the two linear terms cancelled: the pairs of small
- * integers (a, b) collided by the tens of thousands, and the Duj1 estimate of pkeys[1] fell more than ten times.
- * The element hash and every level of the prefix hash are finalized so that no linear relation survives.
- */
-static UINT64
-btree_get_stats_hash_finalize (UINT64 hash)
-{
-  hash ^= hash >> 33;
-  hash *= 0xff51afd7ed558ccdULL;
-  hash ^= hash >> 33;
-  hash *= 0xc4ceb9fe1a85ec53ULL;
-  hash ^= hash >> 33;
 
   return hash;
 }
@@ -7737,13 +7714,24 @@ btree_get_stats_hash_finalize (UINT64 hash)
  *   hash(in): hash to mix into
  *   value(in): CHAR or VARCHAR key element
  *
- * Note: (CBRD-27701) the trailing spaces count for a VARCHAR unless ignore_trailing_space, and
- * never for a CHAR (mr_cmpval_string (), mr_cmpval_char ()). The collations compared by
- * lang_fastcmp_byte () (binary, en_cs, en_ci) and euckr_bin (lang_fastcmp_ko ()) compare unit
- * by unit, a space (or the EUC-KR space 0xA1A1) as zero and any other byte by its weight, so
- * the units are mixed into the 64-bit hash. The 32-bit collation hash (mht_get_hash_number ())
- * is left for the other collations: its PJW-style mixing makes strings of one fixed shape such
- * as dates collide, and each collision lowers the Duj1 estimate of a nearly unique column.
+ * Behavior:
+ *   - The trailing spaces count for a VARCHAR unless ignore_trailing_space, and never for a CHAR (mr_cmpval_string (),
+ *     mr_cmpval_char ()).
+ *   - The binary collation compares a space as any other byte, and its hash keeps it.
+ *
+ * Method:
+ *   - (CBRD-27701) The string is mixed in by the hash of its collation (mht2str), which leaves out the trailing weights
+ *     0, the trailing spaces among them, in all its 64 bits.
+ *   - Where the trailing spaces count, the number of trailing weights 0 is mixed in as well, counted as:
+ *       + euckr_bin: the weights 0 lang_next_byte_weight_ko () returns (a NUL, or a space or an EUC space at a
+ *         character's start)
+ *       + any other: the ASCII spaces and NULs, which the byte and UTF-8 comparisons weigh alike
+ *
+ * Reason:
+ *   - Where the trailing spaces count, 'a' and 'a ' are two values the Duj1 estimate must tell apart: a hash table
+ *     allows the two to hash alike, a distinct count does not.
+ *   - A UCA comparison does not weigh a NUL as a space: a NUL rarely ends a value, and miscounting it only shifts the
+ *     estimate.
  */
 static UINT64
 btree_get_stats_hash_string (UINT64 hash, const DB_VALUE * value)
@@ -7752,75 +7740,40 @@ btree_get_stats_hash_string (UINT64 hash, const DB_VALUE * value)
   int size = (str != NULL) ? db_get_string_size (value) : 0;
   int coll_id = db_get_string_collation (value);
   LANG_COLLATION *lang_coll = lang_get_collation (coll_id);
-  bool trailing_counts = (DB_VALUE_TYPE (value) == DB_TYPE_VARCHAR
-			  && !prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE));
-  const unsigned int *weights = NULL;
-  UINT64 kept_hash;
-  int i, units, kept_units;
+  UINT64 hash_key;
+  int zeros = 0;		/* trailing weights 0, which mht2str leaves out */
 
-  if (coll_id == LANG_COLL_BINARY)
+  assert (lang_coll != NULL);
+
+  hash_key = lang_coll->mht2str (lang_coll, str, size);
+  hash = btree_get_stats_hash_bytes (hash, &hash_key, sizeof (hash_key));
+
+  if (coll_id == LANG_COLL_BINARY || DB_VALUE_TYPE (value) != DB_TYPE_VARCHAR
+      || prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE))
     {
-      /* lang_fastcmp_binary () compares the bytes as they are and ignores trailing zero bytes */
-      while (size > 0 && str[size - 1] == 0)
-	{
-	  size--;
-	}
-      hash = btree_get_stats_hash_bytes (hash, &size, sizeof (size));
-      return btree_get_stats_hash_bytes (hash, str, size);
+      /* the trailing spaces do not count, or the binary collation's hash keeps them */
+      return hash;
     }
 
-  if (lang_coll != NULL && lang_coll->fastcmp == lang_get_collation (LANG_COLL_ISO_BINARY)->fastcmp)
+  if (coll_id == LANG_COLL_EUCKR_BINARY)
     {
-      weights = lang_coll->coll.weights;
+      const unsigned char *str_end = str + size;
+      int trail = 0;		/* trail bytes left of the current character */
+
+      while (str < str_end)
+	{
+	  zeros = (lang_next_byte_weight_ko (&str, str_end, &trail) == 0) ? zeros + 1 : 0;
+	}
     }
-  else if (coll_id != LANG_COLL_EUCKR_BINARY)
+  else
     {
-      /* mht_get_hash_number () drops the trailing ASCII spaces and stays below 2^32, so the
-       * number dropped goes into the upper half where they count */
-      UINT64 str_hash = mht_get_hash_number (UINT_MAX, value);
-      int len = size;
-
-      if (trailing_counts)
+      while (zeros < size && (str[size - 1 - zeros] == ' ' || str[size - 1 - zeros] == 0))
 	{
-	  while (len > 0 && str[len - 1] == ' ')
-	    {
-	      len--;
-	    }
-	  str_hash |= (UINT64) (size - len) << 32;
-	}
-      return str_hash;
-    }
-
-  kept_hash = hash;
-  units = kept_units = 0;
-  for (i = 0; i < size; i++)
-    {
-      unsigned int unit = str[i];
-
-      if (unit == ' ')
-	{
-	  unit = 0;
-	}
-      else if (weights != NULL)
-	{
-	  unit = weights[unit];
-	}
-      else if (unit == 0xA1 && i + 1 < size && str[i + 1] == 0xA1)
-	{
-	  unit = 0;
-	  i++;
-	}
-      hash = btree_get_stats_hash_bytes (hash, &unit, sizeof (unit));
-      units++;
-      if (unit != 0 || trailing_counts)
-	{
-	  /* trailing zero units are dropped where the trailing spaces do not count */
-	  kept_hash = hash;
-	  kept_units = units;
+	  zeros++;
 	}
     }
 
-  return btree_get_stats_hash_bytes (kept_hash, &kept_units, sizeof (kept_units));
+  return btree_get_stats_hash_bytes (hash, &zeros, sizeof (zeros));
 }
 
 /*
@@ -7829,17 +7782,25 @@ btree_get_stats_hash_string (UINT64 hash, const DB_VALUE * value)
  *   return: 64-bit hash
  *   value(in): key element
  *
- * Note: (CBRD-27701) the Duj1 estimate counts distinct hashes, so the hash must be equal for equal
- * values and distinct for distinct ones. mht_valhash () is made for hash table buckets and folds
- * distinct values together: every fixed NUMERIC and most BIT strings hash to 0 because it stops at
- * the first zero byte, FLOAT, DOUBLE and MONETARY are truncated to integers, and ENUM hashes the
- * address of the DB_VALUE. The whole value is mixed here instead; strings follow the comparison of
- * their collation (btree_get_stats_hash_string ()). The result is finalized (CBRD-28213).
+ * Method:
+ *   - btree_get_stats_value_hash () mixes the whole value into 64 bits; only a type it does not list falls back to
+ *     mht_valhash64 (). Strings follow the comparison of their collation (btree_get_stats_hash_string ()).
+ *   - The result is finalized by mht_mixhash64 () (CBRD-28213).
+ *
+ * Reason:
+ *   - (CBRD-27701) The Duj1 estimate counts distinct hashes, so the hash must be equal for equal values and distinct
+ *     for distinct ones.
+ *   - mht_valhash () is made for hash table buckets (32 bits, where a collision costs only a comparison).
+ *   - (CBRD-28213) FNV-1a ends with a multiplication by its prime, so two values that differ only in the low bytes
+ *     keep hashes whose difference is linear in those bytes. The prefix hash used to add the element hash to the
+ *     previous level multiplied by the same prime, and the two linear terms cancelled: the pairs of small integers
+ *     (a, b) collided by the tens of thousands, and the Duj1 estimate of pkeys[1] fell more than ten times. The element
+ *     hash and every level of the prefix hash are finalized so that no linear relation survives.
  */
 static UINT64
 btree_get_stats_prefix_value_hash (const DB_VALUE * value)
 {
-  return btree_get_stats_hash_finalize (btree_get_stats_value_hash (value));
+  return mht_mixhash64 (btree_get_stats_value_hash (value));
 }
 
 /*
@@ -7850,70 +7811,67 @@ btree_get_stats_prefix_value_hash (const DB_VALUE * value)
 static UINT64
 btree_get_stats_value_hash (const DB_VALUE * value)
 {
-  UINT64 hash = 14695981039346656037ULL;
+  UINT64 hash = MHT_FNV_OFFSET_64;
 
   switch (DB_VALUE_TYPE (value))
     {
-    case DB_TYPE_CHAR:
-    case DB_TYPE_VARCHAR:
-      return btree_get_stats_hash_string (hash, value);
+    case DB_TYPE_SHORT:
+      {
+	short sh = db_get_short (value);
+
+	return btree_get_stats_hash_bytes (hash, &sh, sizeof (sh));
+      }
+
+    case DB_TYPE_INTEGER:
+      {
+	int i = db_get_int (value);
+
+	return btree_get_stats_hash_bytes (hash, &i, sizeof (i));
+      }
+
+    case DB_TYPE_BIGINT:
+      {
+	DB_BIGINT bigint = db_get_bigint (value);
+
+	return btree_get_stats_hash_bytes (hash, &bigint, sizeof (bigint));
+      }
 
     case DB_TYPE_NUMERIC:
       {
-	int precision = 0, scale = 0;
-	bool is_float_numeric = false;
-	bool is_negative = DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (value);
-	uint8_t calc_buf[DB_NUMERIC_BUF_SIZE];
-	DB_C_NUMERIC num = db_locate_numeric (value);
+	/* 1.0 and 1.00, of any precision and scale, hash alike */
+	UINT64 residue = numeric_db_value_hash (value);
 
-	db_get_numeric_precision_and_scale (value, &precision, &scale, NULL, &is_float_numeric);
-	if (is_float_numeric)
-	  {
-	    /* a float NUMERIC keeps its own scale per value: the normalization of mht_valhash ()
-	     * strips the trailing zeros so that 1.0 and 1.00 share one coefficient, but drops the
-	     * scale left over, so 1.5 and 15 would share it too. The scale left over is mixed in;
-	     * it is the original scale less the number of zeros stripped, which is the decimal
-	     * exponent of the coefficient ratio (an exact power of ten, so the rounding of the
-	     * two doubles cannot change it), or for a negative scale the scale plus the zeros
-	     * appended. */
-	    int left_scale = scale;
-	    int i;
-
-	    if (scale != 0 && !(precision == DB_MAX_NUMERIC_PRECISION && scale < 0))
-	      {
-		float_numeric_normalize_for_hash (num, calc_buf, precision, scale);
-		num = calc_buf;
-	      }
-	    for (i = 0; i < DB_NUMERIC_BUF_SIZE && num[i] == 0; i++)
-	      {
-		;
-	      }
-	    if (i == DB_NUMERIC_BUF_SIZE)
-	      {
-		/* zero, whatever its scale */
-		left_scale = 0;
-	      }
-	    else if (scale < 0)
-	      {
-		/* the normalization multiplied a negative scale away as far as the precision allows */
-		left_scale = scale + MIN (-scale, DB_MAX_NUMERIC_PRECISION - precision);
-	      }
-	    else if (scale > 0)
-	      {
-		DB_VALUE coefficient;
-		double d_value, d_coefficient;
-
-		const int digits = numeric_get_precision_digits ((uint8_t *) calc_buf);
-		db_make_numeric (&coefficient, calc_buf, digits, 0, DB_NUMERIC_BUF_SIZE, false, digits, true);
-		numeric_coerce_num_to_double (value, 0, &d_value);
-		numeric_coerce_num_to_double (&coefficient, 0, &d_coefficient);
-		left_scale = scale - (int) lround (log10 (fabs (d_value) / d_coefficient));
-	      }
-	    hash = btree_get_stats_hash_bytes (hash, &left_scale, sizeof (left_scale));
-	  }
-	hash = btree_get_stats_hash_bytes (hash, &is_negative, sizeof (is_negative));
-	return btree_get_stats_hash_bytes (hash, num, DB_NUMERIC_BUF_SIZE);
+	return btree_get_stats_hash_bytes (hash, &residue, sizeof (residue));
       }
+
+      /* FLOAT, DOUBLE and MONETARY: -0.0 equals 0.0, and a NaN equals every other NaN (MR_CMP_FLOATING ()) */
+    case DB_TYPE_FLOAT:
+      {
+	float f = db_get_float (value);
+
+	f = (float) mht_normalize_double (f);
+	return btree_get_stats_hash_bytes (hash, &f, sizeof (f));
+      }
+
+    case DB_TYPE_DOUBLE:
+      {
+	double d = db_get_double (value);
+
+	d = mht_normalize_double (d);
+	return btree_get_stats_hash_bytes (hash, &d, sizeof (d));
+      }
+
+    case DB_TYPE_MONETARY:
+      {
+	double d = db_get_monetary (value)->amount;
+
+	d = mht_normalize_double (d);
+	return btree_get_stats_hash_bytes (hash, &d, sizeof (d));
+      }
+
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+      return btree_get_stats_hash_string (hash, value);
 
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
@@ -7924,84 +7882,11 @@ btree_get_stats_value_hash (const DB_VALUE * value)
 	return btree_get_stats_hash_bytes (hash, db_get_string (value), size);
       }
 
-    case DB_TYPE_FLOAT:
-      {
-	/* -0.0 equals 0.0 */
-	float f = db_get_float (value) + 0.0f;
-
-	return btree_get_stats_hash_bytes (hash, &f, sizeof (f));
-      }
-
-    case DB_TYPE_DOUBLE:
-      {
-	double d = db_get_double (value) + 0.0;
-
-	return btree_get_stats_hash_bytes (hash, &d, sizeof (d));
-      }
-
-    case DB_TYPE_MONETARY:
-      {
-	double d = db_get_monetary (value)->amount + 0.0;
-
-	return btree_get_stats_hash_bytes (hash, &d, sizeof (d));
-      }
-
-    case DB_TYPE_BIGINT:
-      {
-	DB_BIGINT bigint = db_get_bigint (value);
-
-	return btree_get_stats_hash_bytes (hash, &bigint, sizeof (bigint));
-      }
-
-    case DB_TYPE_DATETIME:
-    case DB_TYPE_DATETIMELTZ:
-    case DB_TYPE_DATETIMETZ:
-      {
-	/* the time zone of DATETIMETZ is not compared */
-	const DB_DATETIME *datetime = (DB_VALUE_TYPE (value) == DB_TYPE_DATETIMETZ)
-	  ? &db_get_datetimetz (value)->datetime : db_get_datetime (value);
-
-	hash = btree_get_stats_hash_bytes (hash, &datetime->date, sizeof (datetime->date));
-	return btree_get_stats_hash_bytes (hash, &datetime->time, sizeof (datetime->time));
-      }
-
-    case DB_TYPE_TIMESTAMPTZ:
-      {
-	/* the time zone of TIMESTAMPTZ is not compared */
-	DB_TIMESTAMP timestamp = db_get_timestamptz (value)->timestamp;
-
-	return btree_get_stats_hash_bytes (hash, &timestamp, sizeof (timestamp));
-      }
-
     case DB_TYPE_ENUMERATION:
       {
-	/* mht_valhash () hashes the address of the DB_VALUE for this type */
 	unsigned short index = db_get_enum_short (value);
 
 	return btree_get_stats_hash_bytes (hash, &index, sizeof (index));
-      }
-
-    case DB_TYPE_OID:
-      {
-	const OID *oid = db_get_oid (value);
-
-	hash = btree_get_stats_hash_bytes (hash, &oid->pageid, sizeof (oid->pageid));
-	hash = btree_get_stats_hash_bytes (hash, &oid->slotid, sizeof (oid->slotid));
-	return btree_get_stats_hash_bytes (hash, &oid->volid, sizeof (oid->volid));
-      }
-
-    case DB_TYPE_INTEGER:
-      {
-	int i = db_get_int (value);
-
-	return btree_get_stats_hash_bytes (hash, &i, sizeof (i));
-      }
-
-    case DB_TYPE_SHORT:
-      {
-	short sh = db_get_short (value);
-
-	return btree_get_stats_hash_bytes (hash, &sh, sizeof (sh));
       }
 
     case DB_TYPE_DATE:
@@ -8014,8 +7899,37 @@ btree_get_stats_value_hash (const DB_VALUE * value)
     case DB_TYPE_TIMESTAMPLTZ:
       return btree_get_stats_hash_bytes (hash, db_get_timestamp (value), sizeof (DB_TIMESTAMP));
 
+    case DB_TYPE_TIMESTAMPTZ:
+      {
+	/* the time zone of TIMESTAMPTZ is not compared */
+	DB_TIMESTAMP timestamp = db_get_timestamptz (value)->timestamp;
+
+	return btree_get_stats_hash_bytes (hash, &timestamp, sizeof (timestamp));
+      }
+
+    case DB_TYPE_DATETIME:
+    case DB_TYPE_DATETIMETZ:
+    case DB_TYPE_DATETIMELTZ:
+      {
+	/* the time zone of DATETIMETZ is not compared */
+	const DB_DATETIME *datetime = (DB_VALUE_TYPE (value) == DB_TYPE_DATETIMETZ)
+	  ? &db_get_datetimetz (value)->datetime : db_get_datetime (value);
+
+	hash = btree_get_stats_hash_bytes (hash, &datetime->date, sizeof (datetime->date));
+	return btree_get_stats_hash_bytes (hash, &datetime->time, sizeof (datetime->time));
+      }
+
+    case DB_TYPE_OID:
+      {
+	const OID *oid = db_get_oid (value);
+
+	hash = btree_get_stats_hash_bytes (hash, &oid->pageid, sizeof (oid->pageid));
+	hash = btree_get_stats_hash_bytes (hash, &oid->slotid, sizeof (oid->slotid));
+	return btree_get_stats_hash_bytes (hash, &oid->volid, sizeof (oid->volid));
+      }
+
     default:
-      return mht_get_hash_number (UINT_MAX, value);
+      return mht_valhash64 (value);
     }
 }
 
@@ -8699,6 +8613,51 @@ exit_on_error:
   ret = (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
 
   goto end;
+}
+
+/*
+ * xbtree_get_min_or_max_key () - the smallest or largest visible key of an index, its first column for a
+ *				   multi-column index (btree_find_min_or_max_key ())
+ *
+ * return	      : Error code.
+ * thread_p (in)      : Thread entry
+ * btid (in)	      : B-tree identifier
+ * key (out)	      : the key, NULL when the index holds no visible non-NULL key; the caller clears it
+ * find_min_key (in)  : nonzero for the smallest key, zero for the largest
+ */
+static int btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key,
+					       int max_keys, MVCC_SNAPSHOT * snapshot);
+
+int
+xbtree_get_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
+{
+  /* the optimizer asks while it compiles, for an estimate it can do without: read past at most this many keys
+   * this transaction cannot see -- a few leaf pages -- instead of the whole run a long insert of another
+   * transaction leaves at the end of the index (MIN () and MAX () read on, for an answer) */
+  const int max_keys = 1000;
+  MVCC_SNAPSHOT local_snapshot, *snapshot;
+  bool holds_vacuum = false;
+  int error;
+
+  db_make_null (key);
+
+  /* A read while a statement compiles must not build the snapshot of the transaction: under REPEATABLE READ that
+   * fixed the transaction's point in time at PREPARE (logtb_get_catalog_read_snapshot (), CBRD-28168). Read under a
+   * snapshot of this request only. */
+  snapshot = logtb_get_catalog_read_snapshot (thread_p, &local_snapshot, &holds_vacuum);
+  if (snapshot == NULL)
+    {
+      /* the key is optional: the caller keeps the histogram's estimate */
+      er_clear ();
+      return NO_ERROR;
+    }
+
+  error = btree_find_min_or_max_key_internal (thread_p, btid, key, find_min_key, max_keys, snapshot);
+  if (holds_vacuum)
+    {
+      logtb_release_catalog_read_snapshot (thread_p, &local_snapshot);
+    }
+  return error;
 }
 
 /*
@@ -10542,6 +10501,7 @@ struct btree_capacity_worker_arg
   std::atomic<bool> *failed;
   std::atomic<int> *fail_errid;	/* a failing worker's errid (NO_ERROR = none) */
 /* *INDENT-ON* */
+  UINT64 *px_stats;		/* the worker's statistics, handed over when it ends; the reducer merges them */
 };
 
 /*
@@ -10566,13 +10526,13 @@ btree_capacity_parallel_worker (cubthread::entry & thread_ref, BTREE_CAPACITY_WO
   thread_ref.m_px_orig_thread_entry = arg->main_thread_p;
   thread_ref.conn_entry = arg->main_thread_p->conn_entry;
   thread_ref.on_trace = arg->main_thread_p->on_trace;
-  if (thread_ref.on_trace)
+  if (perfmon_parallel_stats_needed (&thread_ref))
     {
-      /* without a private stats buffer perfmon_add_at_offset falls back to a non-atomic += on the
-       * caller's shared pstat_Global.tran_stats[], which every worker would race on. Note this only
-       * covers the traced case: perfmon gates that += on pstat_Global.is_watching[], which the
-       * statistics RPC can set without on_trace, and the workers still race there (as they do in
-       * heap_capacity_parallel_worker and px_scan_task). */
+      /* every worker inherits the caller's tran_index, so without its own statistics array
+       * perfmon_add_at_offset would add to the caller's pstat_Global.tran_stats[] with a non-atomic +=,
+       * which every worker would race on, whenever the query is traced or the transaction's statistics
+       * are watched (SET @collect_exec_stats = 1). Count into an array of its own and hand it to the reducer,
+       * as px_scan_task and the external sort do. */
       perfmon_initialize_parallel_stats (&thread_ref);
       if (thread_ref.m_uses_px_stats == false)
 	{
@@ -10640,10 +10600,11 @@ btree_capacity_parallel_worker (cubthread::entry & thread_ref, BTREE_CAPACITY_WO
 
   btree_scan_clear_key (&env.btree_scan);
   thread_ref.pop_resource_tracks ();
-  perfmon_destroy_parallel_stats (&thread_ref);
+  /* last, after the worker's last statistic: the pool would destroy the array with this entry */
+  arg->px_stats = perfmon_take_parallel_stats (&thread_ref);
   /* the pool recycles this entry without resetting on_trace or conn_entry, so a later unrelated
    * task would otherwise see thread_is_on_trace () as true and a conn_entry that may already be
-   * freed (both are cleared the same way in px_hash_join_task_manager.hpp). */
+   * freed (both are cleared the same way in px_task_manager.hpp). */
   thread_ref.on_trace = false;
   thread_ref.conn_entry = NULL;
 }
@@ -10724,9 +10685,20 @@ btree_capacity_run_workers (THREAD_ENTRY * thread_p, const BTREE_CAPACITY_SCAN_C
 
   /* the join, and the only synchronization here: wait_workers loads m_active_tasks with acquire and
    * each task releases it in retire () -> pop_task (), so every worker's writes to its accums[]
-   * slot happen-before the reduce below. That edge is also why the worker's own accesses to the
+   * and px_stats slots happen-before the reduce below. That edge is also why the worker's own accesses to the
    * three atomics can be relaxed. */
   wm->wait_workers ();
+
+  /* on every outcome, as serial counts the pages it read before an error; a task that was never pushed
+   * or never ran left its slot NULL */
+  for (i = 0; i < n_workers; i++)
+    {
+      if (worker_args[i].px_stats != NULL)
+	{
+	  perfmon_add_values_to_local (thread_p, worker_args[i].px_stats);
+	  free_and_init (worker_args[i].px_stats);
+	}
+    }
 
   if (failed.load ())
     {
@@ -18311,6 +18283,14 @@ btree_recompress_record (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * 
       return NO_ERROR;
     }
 
+  if (btree_leaf_is_flaged (record, BTREE_LEAF_RECORD_OVERFLOW_KEY))
+    {
+      /* An overflow key is stored whole in its own pages and is never compressed (btree_compress_node ()): the record
+       * holds only the address of those pages. Reading it gives the whole key, and writing a key of that length back
+       * into the record wrote outside of it (CBRD-28649). */
+      return NO_ERROR;
+    }
+
   /* Fence key must have a value if uncompress is needed. */
   assert (old_prefix == 0 || (fence_key != NULL && !DB_IS_NULL (fence_key)));
 
@@ -21748,7 +21728,10 @@ btree_range_scan_compare_upper_key (BTREE_SCAN * bts, DB_VALUE * key, bool is_co
 					&bts->common_prefix_key, &start_col);
 	}
 
-      if (start_col >= bts->common_prefix_size)
+      /* common_prefix_key is the whole lower fence key, not only its prefix columns, and an equal comparison
+       * leaves start_col as it was: when the upper key equals the lower fence key, the prefix columns are equal
+       * as well and the rest of the columns still decide. */
+      if (c == DB_EQ || start_col >= bts->common_prefix_size)
 	{
 	  start_col = bts->common_prefix_size;
 	  c = btree_compare_search_key (&bts->btid_int, bts->key_range.upper_key, bts->key_range.upper_bound,
@@ -22623,14 +22606,17 @@ error:
 }
 
 /*
- * btree_find_min_or_max_key () -
+ * btree_find_min_or_max_key_internal () - the smallest or largest visible non-NULL key (its first column)
  *   return: NO_ERROR
  *   btid(in):
- *   key(in):
+ *   key(out): the key, NULL when there is none -- or none among the first max_keys keys
  *   find_min_key(in):
+ *   max_keys(in): the most keys to read from the end before giving up; 0 = no limit
+ *   snapshot(in): the snapshot to read under; NULL = the snapshot of the transaction
  */
-int
-btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
+static int
+btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key,
+				    int max_keys, MVCC_SNAPSHOT * snapshot)
 {
   VPID root_vpid;
   PAGE_PTR root_page_ptr = NULL;
@@ -22641,6 +22627,7 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
   BTREE_SCAN btree_scan, *BTS;
   int ret = NO_ERROR;
   MVCC_SNAPSHOT *mvcc_snapshot;
+  int keys_read = 0;
 
   if (key == NULL)
     {
@@ -22713,12 +22700,19 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
       goto exit_on_error;
     }
 
-  if ((mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p)) == NULL)
+  if (snapshot != NULL)
     {
-      goto exit_on_error;
+      mvcc_snapshot = snapshot;
     }
+  else
+    {
+      if ((mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p)) == NULL)
+	{
+	  goto exit_on_error;
+	}
 
-  mvcc_snapshot->snapshot_fnc = mvcc_satisfies_snapshot;
+      mvcc_snapshot->snapshot_fnc = mvcc_satisfies_snapshot;
+    }
 
   while (!BTREE_END_OF_SCAN (BTS))
     {
@@ -22755,6 +22749,13 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
 	    {
 	      break;
 	    }
+	}
+
+      if (max_keys > 0 && ++keys_read >= max_keys)
+	{
+	  /* the end of the index is a run of keys this transaction cannot see: give up, the key stays NULL */
+	  is_visible = false;
+	  break;
 	}
 
       ret = btree_find_next_index_record (thread_p, BTS);
@@ -22800,6 +22801,16 @@ exit_on_error:
   ret = (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
 
   goto end;
+}
+
+/*
+ * btree_find_min_or_max_key () - the smallest or largest visible non-NULL key, read until one is found (MIN () and
+ *				   MAX () through an index)
+ */
+int
+btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
+{
+  return btree_find_min_or_max_key_internal (thread_p, btid, key, find_min_key, 0, NULL);
 }
 
 /*
