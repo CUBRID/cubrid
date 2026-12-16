@@ -89,6 +89,7 @@ extern void bridge_unload_state (void *obj_vars, void *file_vars, bool *ext_term
 extern int bridge_unload_queued (void *file_vars);
 // cas_csql.cpp, under CUBRID_UNIT_TEST_ENABLED
 extern void bridge_csql_wire_state (void *wire, bool *held, bool *gave_up, bool *torn);
+extern void bridge_csql_wire_end (bool *gave_up, bool *torn);
 extern void bridge_csql_asked (int *op, int *handle, const char **path);
 extern thread_local unsigned int db_on_server;
 
@@ -1237,10 +1238,19 @@ namespace
       // the wire's state, while the request is in the utility
       void read_wire ()
       {
-	if (m_wire != nullptr)
+	if (m_wire == nullptr)
 	  {
-	    bridge_csql_wire_state (m_wire, &m_held, &m_gave_up, &m_torn);
+	    return;
 	  }
+	if (m_site["S"] == IDLE)
+	  {
+	    // the request returned (a frame that may have gone out in part ends it without a reply): its wire, a local
+	    // of fn_csql_request, is gone and holds nothing; a read of its memory reads whatever the stack holds now
+	    m_held = false;
+	    (void) model_path::scheduler::instance ().inject ("S", [this] { bridge_csql_wire_end (&m_gave_up, &m_torn); });
+	    return;
+	  }
+	bridge_csql_wire_state (m_wire, &m_held, &m_gave_up, &m_torn);
       }
 
       // the request's last frame on the tool's end

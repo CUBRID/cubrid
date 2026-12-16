@@ -267,6 +267,9 @@ struct csql_tool_wire
   std::recursive_mutex mutex;
   bool gave_up = false;		/* an answer was not read, or a frame not sent */
   bool torn = false;		/* a frame may have gone out in part */
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+  ~csql_tool_wire ();
+#endif
 };
 
 static thread_local csql_tool_wire *csql_Wire = nullptr;
@@ -276,6 +279,17 @@ static thread_local csql_tool_wire *csql_Wire = nullptr;
 static thread_local int csql_Asked_op = 0;
 static thread_local int csql_Asked_handle = -1;
 static thread_local const char *csql_Asked_path = NULL;
+
+/* the last state of the wire this thread's request ended with (bridge_csql_wire_end): the wire is a local of
+ * fn_csql_request, gone once the request returns */
+static thread_local bool csql_Wire_end_gave_up = false;
+static thread_local bool csql_Wire_end_torn = false;
+
+csql_tool_wire::~csql_tool_wire ()
+{
+  csql_Wire_end_gave_up = gave_up;
+  csql_Wire_end_torn = torn;
+}
 #endif
 
 /* wait for the tool's side of the connection; false when the request was interrupted meanwhile (the tool hung up,
@@ -324,7 +338,7 @@ csql_wire_send (csql_tool_wire *w, const struct iovec *part, int parts)
       for (size_t done = 0; done < part[i].iov_len;)
 	{
 	  ssize_t n = UNIT_TEST_CHOICE ("toolwire.no_room", w, false) ? (errno = EAGAIN, -1)
-	    : send (w->fd, (const char *) part[i].iov_base + done, part[i].iov_len - done, MSG_DONTWAIT | MSG_NOSIGNAL);
+		      : send (w->fd, (const char *) part[i].iov_base + done, part[i].iov_len - done, MSG_DONTWAIT | MSG_NOSIGNAL);
 
 	  if (n > 0)
 	    {
@@ -395,6 +409,14 @@ bridge_csql_wire_state (void *wire, bool *held, bool *gave_up, bool *torn)
     }
   *gave_up = w->gave_up;
   *torn = w->torn;
+}
+
+/* the state the calling thread's last wire ended with, read once its request returned */
+void
+bridge_csql_wire_end (bool *gave_up, bool *torn)
+{
+  *gave_up = csql_Wire_end_gave_up;
+  *torn = csql_Wire_end_torn;
 }
 #endif
 
@@ -477,7 +499,7 @@ csql_tool_file_op (int op, int handle, int arg1, int arg2, INT64 offset, const v
   csql_Asked_op = op;
   csql_Asked_handle = handle;
   csql_Asked_path = (op == CAS_CSQL_FILE_READ || op == CAS_CSQL_FILE_WRITE || op == CAS_CSQL_FILE_CLOSE)
-    ? NULL : (const char *) data;
+		    ? NULL : (const char *) data;
 #endif
   UNIT_TEST_STEP ("toolwire.want");
   std::lock_guard<std::recursive_mutex> hold (w->mutex);
@@ -1137,10 +1159,11 @@ fn_csql_request (SOCKET sock_fd, int argc, void **argv, T_NET_BUF *net_buf, T_RE
       else if (sub_code == CAS_CSQL_SUB_CDC)
 	{
 	  /* the CDC API: only its own session (client type DEFAULT comes in by DIRECT_CONNECT for it alone) */
-	  static const int requests[] = {
+	  static const int requests[] =
+	  {
 	    -1, NET_SERVER_CDC_START_SESSION, NET_SERVER_CDC_FIND_LSA, NET_SERVER_CDC_GET_LOGINFO_METADATA,
-	    NET_SERVER_CDC_GET_LOGINFO, NET_SERVER_CDC_END_SESSION
-	  };
+	      NET_SERVER_CDC_GET_LOGINFO, NET_SERVER_CDC_END_SESSION
+	    };
 	  OR_ALIGNED_BUF (CDC_REPLY_SIZE_MAX) a_reply;
 	  const char *answer = NULL;
 	  char *arg = NULL;
