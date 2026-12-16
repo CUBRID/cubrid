@@ -3800,8 +3800,8 @@ stats_count_histograms_of_class (MOP classop, SM_CLASS *class_, int attr_count, 
 
   /* internal catalog read; bypass user authorization as db_get_histogram () does (CBRD-26667) */
   AU_SAVE_AND_DISABLE (au_save);
-  error = obj_count_multi_attr_catalog_keys (histogram_class, 2, search_attrs, value_ptrs.data (), (int) names.size (),
-	  n_found);
+  error = obj_count_catalog_keys (histogram_class, 2, search_attrs, value_ptrs.data (), (int) names.size (),
+				  n_found);
   AU_RESTORE (au_save);
 
   return error;
