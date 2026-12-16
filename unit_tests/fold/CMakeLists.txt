@@ -216,6 +216,10 @@ fold_binary(test_fold_keep_connection CCI)
 fold_item(test_fold_keep_connection_jdbc test_fold_keep_connection 60 "FoldKeepConnection.JdbcClientsShareOneSlotAndKeepTheirSessions:FoldKeepConnection.JdbcSessionInTransactionIsNotYielded")
 fold_item(test_fold_keep_connection_resume_key test_fold_keep_connection 60 "FoldKeepConnection.ResumeNeedsSecretAndPassword:FoldKeepConnection.ResetYieldsAndSessionOutlivesBrokerRestart")
 fold_item(test_fold_keep_connection_server_stop test_fold_keep_connection 60 "FoldKeepConnection.ServerStopsWithKeptAndOpenSession")
+# every seat inside a transaction: the connect ends at the driver's connectTimeout, -21141 in plaintext, -21024 over TLS (#729)
+fold_item(test_fold_keep_connection_busy_timeout test_fold_keep_connection 60 "FoldKeepConnection.BusyServerConnectTimesOutAtConnectTimeout")
+fold_item(test_fold_keep_connection_busy_default test_fold_keep_connection 60 "FoldKeepConnection.BusyServerConnectTimesOutAtDefaultConnectTimeout")
+fold_item(test_fold_keep_connection_busy_tls test_fold_keep_connection 60 "FoldKeepConnection.BusyServerTlsConnectTimesOutWaitingForTheAck")
 
 # KEEP_CONNECTION=ON: a broker reset keeps the session, a socket failure, KILL TRANSACTION and SESSION_TIMEOUT end it,
 # as a CAS of develop: test_fold_keep_on.cpp (the JDBC driver's reconnect: java/KeepOn.java)
@@ -417,6 +421,9 @@ fold_item(test_fold_dba_reserve_waits test_fold_dba_reserve 60 "FoldDbaReserve.P
 fold_item(test_fold_dba_reserve_other_db test_fold_dba_reserve 60 "FoldDbaReserve.OtherDatabaseConnectsWhenFirstServerIsFull")
 fold_item(test_fold_dba_reserve_kill_broker test_fold_dba_reserve 60 "FoldDbaReserve.BrokerKilledWhileConnectionWaitsLeavesServerHealthy")
 fold_item(test_fold_dba_reserve_kill_server test_fold_dba_reserve 60 "FoldDbaReserve.ServerKilledWhileConnectionWaitsTurnsWaiterAway")
+# a public connect on a full server ends at the driver's connectTimeout with -21141, in plaintext and over TLS (#729)
+fold_item(test_fold_dba_reserve_public_timeout test_fold_dba_reserve 60 "FoldDbaReserve.PublicConnectTimesOutWaitingForANormalSeat")
+fold_item(test_fold_dba_reserve_public_tls_timeout test_fold_dba_reserve 60 "FoldDbaReserve.PublicTlsConnectTimesOutWaitingOnAReserveSeat")
 
 # A session's memory against APPL_SERVER_MAX_SIZE and its hard limit, PSIZE: test_fold_memory_limit.cpp,
 # java/MemoryLimit.java (the reconnects are the JDBC driver's)

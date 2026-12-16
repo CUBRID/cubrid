@@ -23,7 +23,9 @@ import java.sql.*;
  *             connection (B yields): the kept session; twice
  *   intran    A holds a transaction open: B's connect waits until A commits
  *   expire N  A is yielded and stays away N seconds (> session_state_timeout + the daemon period): a new session
- *   one       one connect + one read + close */
+ *   one       one connect + one read + close
+ *   busy T [U [ssl]]  every seat is held: a connect of U (dba) with connectTimeout=T (default: none in the URL),
+ *             over TLS with ssl, fails; prints the error code and when */
 public class KeepConnection {
     static String url;
     static Connection connect() throws SQLException { return DriverManager.getConnection(url, "dba", ""); }
@@ -37,7 +39,20 @@ public class KeepConnection {
         Class.forName("cubrid.jdbc.driver.CUBRIDDriver");
         url = "jdbc:cubrid:127.0.0.1:" + a[0] + ":" + a[1] + ":::?connectTimeout=90";
         String mode = a[2];
-        if (mode.equals("one")) {
+        if (mode.equals("busy")) {
+            String timeout = a[3].equals("default") ? "" : "&connectTimeout=" + a[3];
+            String props = timeout + (a.length > 5 ? "&useSSL=true" : "");
+            String base = "jdbc:cubrid:127.0.0.1:" + a[0] + ":" + a[1] + ":::";
+            url = base + props.replaceFirst("^&", "?");
+            String user = a.length > 4 ? a[4] : "dba";
+            long t0 = System.currentTimeMillis();
+            try (Connection c = DriverManager.getConnection(url, user, "")) {
+                throw new RuntimeException("connected to a server whose seats are all held");
+            } catch (SQLException e) {
+                long ms = System.currentTimeMillis() - t0;
+                say("busy " + e.getErrorCode() + " after " + ms + " ms: " + e.getMessage());
+            }
+        } else if (mode.equals("one")) {
             try (Connection c = connect()) { say("one " + one(c, "SELECT COUNT(*) FROM db_root")); }
         } else if (mode.equals("resume")) {
             Connection A = connect();

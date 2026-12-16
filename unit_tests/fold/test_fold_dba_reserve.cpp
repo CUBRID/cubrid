@@ -27,6 +27,9 @@
 
 #include <thread>
 
+#include <iostream>
+#include <sys/stat.h>
+
 using namespace fold_test;
 
 namespace
@@ -40,7 +43,9 @@ namespace
 
   std::string brokers (const root &r)
   {
-    return r.broker_section (BROKER, 0, "MIN_NUM_APPL_SERVER     =20\nMAX_NUM_APPL_SERVER     =20\nKEEP_CONNECTION         =ON\n");
+    return r.broker_section (BROKER, 0,
+			     "MIN_NUM_APPL_SERVER     =20\nMAX_NUM_APPL_SERVER     =20\nKEEP_CONNECTION         =ON\n")
+	   + r.broker_section ("FRESVSSL", 1, "KEEP_CONNECTION=ON\nSSL=ON\nDIRECT_HANDOFF_SSL_DB=" + r.db + "\n");
   }
 
   // A broker session of `user` that holds its seat until the end of the scope; empty when it was refused.
@@ -233,9 +238,10 @@ TEST_F (FoldDbaReserve, BrokerKilledWhileConnectionWaitsLeavesServerHealthy)
   });
   sleep (2);
 
-  // Find and SIGKILL cub_broker of this root.
+  // Find and SIGKILL cub_broker of this root and of BROKER (not the SSL one).
   pid_t bpid = 0;
   const std::string mark = "CUBRID=" + R ().dir.string ();
+  const std::string port = "UTS_PORT=" + std::to_string (R ().broker_port) + std::string (1, '\0');
   for (const auto &entry : fs::directory_iterator ("/proc"))
     {
       const std::string name = entry.path ().filename ().string ();
@@ -245,7 +251,7 @@ TEST_F (FoldDbaReserve, BrokerKilledWhileConnectionWaitsLeavesServerHealthy)
 	  continue;
 	}
       const std::string env = read_file (entry.path () / "environ");
-      if (env.find (mark + std::string (1, '\0')) != std::string::npos)
+      if (env.find (mark + std::string (1, '\0')) != std::string::npos && env.find (port) != std::string::npos)
 	{
 	  bpid = (pid_t) std::stoi (name);
 	  break;
@@ -295,9 +301,50 @@ TEST_F (FoldDbaReserve, ServerKilledWhileConnectionWaitsTurnsWaiterAway)
   EXPECT_TRUE (wait_for ([] { return R ().csql ({"-c", "select 1"}, "").status == 0; }, 15));
 }
 
+// Every normal seat taken: a public JDBC connect waits until its connectTimeout (#729). In plaintext it logs in on a
+// reserve seat and goes back to the broker to wait, after the broker's ack: -21141 (develop -21024). Over TLS it waits
+// on the reserve seat, after the ack a server sends once it holds the connection: -21141 as well.
+static void
+public_connect_times_out (bool tls)
+{
+  auto seats = fill ();
+  std::vector<std::string> args = {std::to_string (R ().broker_port + (tls ? 1 : 0)), R ().db, "busy", "10", "public"};
+  if (tls)
+    {
+      args.push_back ("ssl");
+    }
+  const std::string output = R ().java_output ("KeepConnection", args, 120);
+  const std::string mark = "KEEP: busy -21141 after ";
+  const auto at = output.find (mark);
+  ASSERT_NE (at, std::string::npos) << output;
+  std::cout << output.substr (at, output.find ('\n', at) - at) << std::endl;
+  const long waited = std::stol (output.substr (at + mark.size ()));
+  EXPECT_GE (waited, 10000) << output;
+  EXPECT_LT (waited, 13000) << output;
+}
+
+TEST_F (FoldDbaReserve, PublicConnectTimesOutWaitingForANormalSeat)
+{
+  public_connect_times_out (false);
+}
+
+TEST_F (FoldDbaReserve, PublicTlsConnectTimesOutWaitingOnAReserveSeat)
+{
+  public_connect_times_out (true);
+}
+
 int
 main (int argc, char **argv)
 {
-  return fold_test::run_all (argc, argv, new server_environment ("fresv", std::string (root::SESSION_PARAMETERS)
-							       + "max_clients=10\nreserved_dba_clients=2\n", brokers));
+  auto *environment = new server_environment ("fresv", std::string (root::SESSION_PARAMETERS)
+      + "max_clients=10\nreserved_dba_clients=2\n", brokers);
+  environment->before_start = [] (root &r)
+  {
+    // the SSL broker wants a private key only its owner reads
+    const auto made = r.run ({"openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=fresv",
+			      "-keyout", (r.dir / "conf" / "cas_ssl_cert.key").string (), "-out", (r.dir / "conf" / "cas_ssl_cert.crt").string ()});
+    ASSERT_EQ (made.status, 0) << made.output;
+    chmod ((r.dir / "conf" / "cas_ssl_cert.key").c_str (), 0600);
+  };
+  return fold_test::run_all (argc, argv, environment);
 }

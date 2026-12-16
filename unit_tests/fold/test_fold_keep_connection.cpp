@@ -24,6 +24,9 @@
 #include "fold_test_cci.hpp"
 #include "fold_test_wire.hpp"
 
+#include <iostream>
+#include <sys/stat.h>
+
 using namespace fold_test;
 
 namespace
@@ -37,7 +40,8 @@ namespace
 
   std::string brokers (const root &r)
   {
-    return r.broker_section (BROKER, 0, "MIN_NUM_APPL_SERVER=1\nMAX_NUM_APPL_SERVER=1\nKEEP_CONNECTION=AUTO\n");
+    return r.broker_section (BROKER, 0, "MIN_NUM_APPL_SERVER=1\nMAX_NUM_APPL_SERVER=1\nKEEP_CONNECTION=AUTO\n")
+	   + r.broker_section ("KEEPSSL", 1, "KEEP_CONNECTION=AUTO\nSSL=ON\nDIRECT_HANDOFF_SSL_DB=" + r.db + "\n");
   }
 
   std::string jdbc_header ()
@@ -140,6 +144,43 @@ TEST (FoldKeepConnection, JdbcSessionInTransactionIsNotYielded)
   EXPECT_NE (output.find ("KEEP: SUCCESS intran"), std::string::npos) << output;
 }
 
+// Every seat held inside a transaction: a JDBC connect waits for a seat until its connectTimeout, and ends after
+// that time with "Request timed out". A plaintext driver waits after the broker's ack (the broker reads db_info to
+// choose the database's wait list), so the code is -21141 where develop's driver, still waiting for a CAS's ack, gets
+// -21024; a TLS driver is acked once a server holds it, so it waits for the ack and gets -21024 (#729).
+static void
+busy_connect_times_out (const std::vector<std::string> &mode, int code, long expected_ms)
+{
+  seat_holders hold (R ().db, R ().broker_port, 10);
+  ASSERT_EQ (hold.held, 10);
+  std::vector<std::string> args = {std::to_string (R ().broker_port + (mode.back () == "ssl" ? 1 : 0)), R ().db};
+  args.insert (args.end (), mode.begin (), mode.end ());
+  const std::string output = R ().java_output ("KeepConnection", args, 120);
+  const std::string mark = "KEEP: busy " + std::to_string (code) + " after ";
+  const auto at = output.find (mark);
+  ASSERT_NE (at, std::string::npos) << output;
+  std::cout << output.substr (at, output.find ('\n', at) - at) << std::endl;
+  const long waited = std::stol (output.substr (at + mark.size ()));
+  EXPECT_GE (waited, expected_ms) << output;
+  EXPECT_LT (waited, expected_ms + 3000) << output;
+  EXPECT_NE (output.find ("Request timed out"), std::string::npos) << output;
+}
+
+TEST (FoldKeepConnection, BusyServerConnectTimesOutAtConnectTimeout)
+{
+  busy_connect_times_out ({"busy", "10"}, -21141, 10000);
+}
+
+TEST (FoldKeepConnection, BusyServerConnectTimesOutAtDefaultConnectTimeout)
+{
+  busy_connect_times_out ({"busy", "default"}, -21141, 30000);
+}
+
+TEST (FoldKeepConnection, BusyServerTlsConnectTimesOutWaitingForTheAck)
+{
+  busy_connect_times_out ({"busy", "10", "dba", "ssl"}, -21024, 10000);
+}
+
 // The yield closes the idle connection; a resume needs the right secret and the right password,
 // and answers the same session.
 TEST (FoldKeepConnection, ResumeNeedsSecretAndPassword)
@@ -235,6 +276,15 @@ TEST (FoldKeepConnection, ServerStopsWithKeptAndOpenSession)
 int
 main (int argc, char **argv)
 {
-  return fold_test::run_all (argc, argv, new server_environment ("fkeep", std::string (root::SESSION_PARAMETERS)
-							       + "max_clients=10\nreserved_dba_clients=0\n", brokers));
+  auto *environment = new server_environment ("fkeep", std::string (root::SESSION_PARAMETERS)
+      + "max_clients=10\nreserved_dba_clients=0\n", brokers);
+  environment->before_start = [] (root &r)
+  {
+    // the SSL broker wants a private key only its owner reads
+    const auto made = r.run ({"openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=fkeep",
+			      "-keyout", (r.dir / "conf" / "cas_ssl_cert.key").string (), "-out", (r.dir / "conf" / "cas_ssl_cert.crt").string ()});
+    ASSERT_EQ (made.status, 0) << made.output;
+    chmod ((r.dir / "conf" / "cas_ssl_cert.key").c_str (), 0600);
+  };
+  return fold_test::run_all (argc, argv, environment);
 }
