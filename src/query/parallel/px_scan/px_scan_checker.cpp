@@ -1692,7 +1692,8 @@ namespace parallel_scan
 /* The optimizer costs scans and nested-loop blocks as parallel only where this check lets them run in
  * parallel, and it cannot call this check (it runs on the XASL, after the plan is chosen): the
  * conditions that serialize a whole block -- the XASL types, the regu and operator kinds rejected in
- * check () -- are repeated on the parse tree in qo_query_serial_level () (query_planner.c). Change
+ * check () -- are repeated on the parse tree in qo_query_serial_level () (query_planner.c), and the
+ * block side of the serial scan of an ordered list in qo_query_reads_list_in_order (). Change
  * both together. */
 extern int
 scan_check_parallel_scan_possible (XASL_NODE *xasl, bool is_statement)
@@ -1713,4 +1714,12 @@ scan_check_parallel_scan_possible (XASL_NODE *xasl, bool is_statement)
   parallel_scan::order_unobserved_set.clear ();
 
   return NO_ERROR;
+}
+
+/* the optimizer costs the scan of a derived table's list as serial where a block that reads it in order would keep
+ * it serial (qo_scan_runs_parallel ()) */
+extern bool
+scan_is_ordered_list_source (XASL_NODE *xasl)
+{
+  return parallel_scan::is_ordered_list_source (xasl);
 }
