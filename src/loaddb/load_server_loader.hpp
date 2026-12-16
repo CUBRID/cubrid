@@ -65,8 +65,12 @@ namespace cubload
 
       class_id m_clsid;
 
-      LC_FIND_CLASSNAME locate_class (const char *class_name, OID &class_oid);
-      LC_FIND_CLASSNAME locate_class_for_all_users (const char *class_name, OID &class_oid);
+      LC_FIND_CLASSNAME locate_class (const char *class_name, OID &class_oid, OID &first_partition_oid);
+      LC_FIND_CLASSNAME locate_class_by_name (const char *class_name, OID &class_oid, LOCK lock);
+      LC_FIND_CLASSNAME locate_class_for_all_users (const char *class_name, OID &class_oid, LOCK lock);
+      int find_partition_root (const OID &class_oid, OID &root_oid);
+      int locate_table_of_partition_name (const char *class_name, OID &target_oid, std::string &partition_name);
+      int is_repartition_target (const OID &class_oid, const std::string &partition_name, bool &is_listed);
       void register_class_with_attributes (const char *class_name, class_command_spec_type *cmd_spec);
       void get_class_attributes (heap_cache_attrinfo &attrinfo, attribute_type attr_type, or_attribute *&or_attributes,
 				 int *n_attributes);
@@ -112,6 +116,11 @@ namespace cubload
 
       void start_scancache (const OID &class_oid);
       void stop_scancache ();
+      void end_scancache (heap_scancache &scancache, const OID &class_oid);
+
+      void start_buckets ();
+      void stop_buckets ();
+      void insert_records (heap_scancache &scancache, std::vector<heap_pending_record> &records);
 
       void start_attrinfo (const OID &class_oid);
       void stop_attrinfo ();
@@ -132,12 +141,30 @@ namespace cubload
       bool m_scancache_started;
       heap_scancache m_scancache;
 
-      // private copy of the context of the partitioned class when the target class is one of its partitions; it is
-      // loaded for each batch (see init)
+      // private copy of the context of the partitioned class when the target class is that class or one of its
+      // partitions; it is loaded for each batch (see init)
       PRUNING_CONTEXT m_pcontext;
       bool m_pcontext_loaded;
-      // the target class is a partitioned class, whose rows the loader cannot route to its partitions
+      // the target class is a partitioned class, whose rows are routed to its partitions
       bool m_is_partitioned_class;
+      // position in m_pcontext of the partition a row is checked against first when it is routed, or -1 (see
+      // class_entry::get_first_partition_oid)
+      int m_first_partition_pos;
+
+      // the rows of a batch routed to one partition, and the scan cache that inserts them into it
+      struct partition_bucket
+      {
+	OID class_oid;
+	HFID hfid;
+	bool scancache_started;
+	heap_scancache scancache;
+	std::vector<heap_pending_record> records;
+      };
+      // one bucket for each partition, in the order of m_pcontext.partitions; sized once for each batch, so that a
+      // started scan cache never moves
+      std::vector<partition_bucket> m_buckets;
+      // record slots that the arrays of m_buckets hold, used or not; flush_records () frees the arrays
+      std::size_t m_bucket_slots;
 
       std::size_t m_rows;
 

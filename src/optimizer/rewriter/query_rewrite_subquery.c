@@ -1453,6 +1453,47 @@ qo_rewrite_subqueries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 }
 
 /*
+ * qo_rewrite_query_without_hidden_col () - Wrap a select that has a hidden column in a derived table that keeps
+ *					     only its visible columns
+ *   return: the derived query, or the select itself if it has no hidden column or the rewrite fails
+ *   parser(in):
+ *   node(in): PT_SELECT node
+ */
+static PT_NODE *
+qo_rewrite_query_without_hidden_col (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *t_node, *derived;
+
+  for (t_node = node->info.query.q.select.list; t_node; t_node = t_node->next)
+    {
+      if (t_node->flag.is_hidden_column)
+	{
+	  break;
+	}
+    }
+
+  if (t_node == NULL)
+    {
+      return node;
+    }
+
+  derived = mq_rewrite_query_as_derived (parser, node);
+  if (derived == NULL)
+    {
+      return node;
+    }
+
+  PT_NODE_MOVE_NUMBER_OUTERLINK (derived, node);
+  derived->info.query.q.select.flavor = node->info.query.q.select.flavor;
+  derived->info.query.is_subquery = node->info.query.is_subquery;
+  derived->type_enum = node->type_enum;
+
+  parser_free_tree (parser, node);
+
+  return derived;
+}
+
+/*
  * qo_rewrite_hidden_col_as_derived () - Rewrite subquery with ORDER BY
  *				      hidden column as derived one
  *   return: PT_NODE *
@@ -1465,7 +1506,7 @@ qo_rewrite_subqueries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 PT_NODE *
 qo_rewrite_hidden_col_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * parent_node)
 {
-  PT_NODE *t_node, *next, *derived;
+  PT_NODE *t_node, *next;
 
   switch (node->node_type)
     {
@@ -1558,30 +1599,14 @@ qo_rewrite_hidden_col_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_NO
 
 	      if (!skip_query_rewrite_as_derived)
 		{
-		  for (t_node = node->info.query.q.select.list; t_node; t_node = t_node->next)
-		    {
-		      if (t_node->flag.is_hidden_column)
-			{
-			  /* make derived query */
-			  derived = mq_rewrite_query_as_derived (parser, node);
-			  if (derived == NULL)
-			    {
-			      break;
-			    }
-
-			  PT_NODE_MOVE_NUMBER_OUTERLINK (derived, node);
-			  derived->info.query.q.select.flavor = node->info.query.q.select.flavor;
-			  derived->info.query.is_subquery = node->info.query.is_subquery;
-			  derived->type_enum = node->type_enum;
-
-			  /* free old composite query */
-			  parser_free_tree (parser, node);
-			  node = derived;
-			  break;
-			}
-		    }
+		  node = qo_rewrite_query_without_hidden_col (parser, node);
 		}
 	    }			/* else */
+	}
+      else if (parent_node == NULL && node->flag.is_click_counter)
+	{
+	  /* the hidden click counter column would make this UNION operand's list wider than the other's */
+	  node = qo_rewrite_query_without_hidden_col (parser, node);
 	}
       break;
 
