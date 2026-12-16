@@ -601,7 +601,8 @@ namespace cubconn
     {
         "cubconn::adoption::tls_Made",
         "is_first_request",
-        "bridge_lease_next", "csql_Asked_op", "csql_Asked_handle", "csql_Asked_path", "cas_Log_own", "stream_Log",
+        "bridge_lease_next", "csql_Asked_op", "csql_Asked_handle", "csql_Asked_path", "csql_Wire_end_gave_up",
+        "csql_Wire_end_torn", "cas_Log_own", "stream_Log",
         "(anonymous namespace)::crypt_Md_ctx_pool", "__tls_guard", "_net_buf_size", "base_client_timeb",
         "base_server_timeb", "broker_name", "cas_As_slot", "cas_Log_client_ip", "cas_Log_user", "cas_client_type",
         "cas_db_sys_param", "cas_default_isolation_level", "cas_log_buffer", "cas_log_fd_status", "cas_restore",
