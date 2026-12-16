@@ -22018,6 +22018,10 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	      buildlist->g_order_free |= XASL_G_ORDER_FREE_ORDERBY;
 	    }
 	}
+      if (PT_SELECT_INFO_IS_FLAGED (select_node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY))
+	{
+	  buildlist->g_order_free |= XASL_G_ORDER_ASKED;
+	}
 
       /* this one will be altered further on and it's the actual output of the initial scan; will contain group key and
        * aggregate expressions */

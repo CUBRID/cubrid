@@ -597,6 +597,7 @@ struct cte_proc_node
 #define XASL_G_ORDER_FREE_ORDERBY   0x2	/* the ORDER BY has every GROUP BY key: it orders the groups whole */
 #define XASL_G_ORDER_KEPT           0x4	/* an output expression reads the groups in their order (a serial, a
 					 * stored routine, ...): the order reaches the result anyway */
+#define XASL_G_ORDER_ASKED          0x8	/* the query asked the groups in key order by an ORDER BY the GROUP BY covers */
 
 #define XASL_G_GRBYNUM_FLAG_SCAN_CONTINUE   0x01
 #define XASL_G_GRBYNUM_FLAG_SCAN_CHECK      0x02

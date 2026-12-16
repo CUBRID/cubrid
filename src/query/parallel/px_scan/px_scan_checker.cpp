@@ -306,8 +306,8 @@ namespace parallel_scan
 	   && arg->spec_list != nullptr && arg->spec_list->type == TARGET_LIST;
   }
 
-  /* the list keeps the order its ORDER BY or index scan gave it, and so does the list of a block that only
-   * forwards it, whose own scan of it stays serial */
+  /* the list keeps the order its ORDER BY (or the GROUP BY that covers it) or index scan gave it, and so does the
+   * list of a block that only forwards it, whose own scan of it stays serial */
   static bool
   is_ordered_list_source (XASL_NODE *src)
   {
@@ -322,7 +322,8 @@ namespace parallel_scan
 	    src = src->proc.cte.non_recursive_part;
 	    continue;
 	  }
-	if (src->orderby_list != nullptr || is_scan_order_result (src))
+	if (src->orderby_list != nullptr || is_scan_order_result (src)
+	    || (src->type == BUILDLIST_PROC && (src->proc.buildlist.g_order_free & XASL_G_ORDER_ASKED) != 0))
 	  {
 	    return true;
 	  }
