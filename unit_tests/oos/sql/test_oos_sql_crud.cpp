@@ -881,7 +881,7 @@ TEST_F (OosSqlCrud, OosBufferReuseAcrossRowTransitionsAndTypes)
 TEST_F (OosSqlCrud, ReusedOosBufferCleansUpAfterError)
 {
   ASSERT_GE (exec_sql ("CREATE TABLE t_oos_crud (id INT, vb1 BIT VARYING STORAGE FORCE_OUTLINE, "
-		       "vb2 BIT VARYING, vc VARCHAR(32000))"),
+		       "vb2 BIT VARYING, vc VARCHAR(32000) STORAGE FORCE_OUTLINE)"),
 	     0);
   ASSERT_GE (exec_sql ("INSERT INTO t_oos_crud VALUES "
 		       "(1, REPEAT(X'AA', 16000), REPEAT(X'BB', 16000), REPEAT('M', 16000)), "
@@ -946,6 +946,12 @@ TEST_F (OosSqlCrud, ReusedOosBufferCleansUpAfterError)
       int bits = 0;
       ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[1], &attrs), &bits), nullptr);
       EXPECT_EQ (bits, 4000 * 8);
+      EXPECT_GE (attrs.values[1].oos_buf_cap, 4000);
+      const int cap_after_small = attrs.values[1].oos_buf_cap;
+      if (ncols == 4)
+	{
+	  EXPECT_EQ (attrs.values[2].oos_buf, nullptr);
+	}
 
       // Corrupt only the identity_stamp inside vb1's 24-byte stub so decode_stub() and
       // heap_attrvalue_ensure_oos_buf() succeed, and the actual OOS read fails afterwards.
@@ -968,6 +974,16 @@ TEST_F (OosSqlCrud, ReusedOosBufferCleansUpAfterError)
       EXPECT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r_bad, &attrs), ER_HEAP_OOS_CORRUPTED_RECORD);
       EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
       EXPECT_EQ (attrs.values[1].state, HEAP_UNINIT_ATTRVALUE);
+      EXPECT_GE (attrs.values[1].oos_buf_cap, 12000);
+      EXPECT_GT (attrs.values[1].oos_buf_cap, cap_after_small);
+      if (ncols == 4)
+	{
+	  EXPECT_GE (attrs.values[2].oos_buf_cap, 12000);
+	  EXPECT_EQ (attrs.values[2].state, HEAP_UNINIT_ATTRVALUE);
+	  EXPECT_NE (attrs.values[3].oos_buf, nullptr);
+	  EXPECT_GT (attrs.values[3].oos_buf_cap, 0);
+	  EXPECT_EQ (attrs.values[3].state, HEAP_UNINIT_ATTRVALUE);
+	}
       er_clear ();
 
       // Reuse the same attr cache to read the valid 16000B row immediately after the error.
@@ -976,6 +992,8 @@ TEST_F (OosSqlCrud, ReusedOosBufferCleansUpAfterError)
       EXPECT_EQ (db_get_int (heap_attrinfo_access (ids[0], &attrs)), 1);
       ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[1], &attrs), &bits), nullptr);
       EXPECT_EQ (bits, 16000 * 8);
+      const int cap_after_large = attrs.values[1].oos_buf_cap;
+      EXPECT_GE (cap_after_large, 16000);
       if (ncols == 4)
 	{
 	  ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[2], &attrs), &bits), nullptr);
@@ -988,6 +1006,12 @@ TEST_F (OosSqlCrud, ReusedOosBufferCleansUpAfterError)
       EXPECT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r_bad, &attrs), ER_HEAP_OOS_CORRUPTED_RECORD);
       EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
       EXPECT_EQ (attrs.values[1].state, HEAP_UNINIT_ATTRVALUE);
+      EXPECT_EQ (attrs.values[1].oos_buf_cap, cap_after_large);
+      if (ncols == 4)
+	{
+	  EXPECT_EQ (attrs.values[2].state, HEAP_UNINIT_ATTRVALUE);
+	  EXPECT_EQ (attrs.values[3].state, HEAP_UNINIT_ATTRVALUE);
+	}
       er_clear ();
 
       // Reuse the same attr cache again to verify normal decoding of row 2 recovers cleanly.
@@ -1064,6 +1088,7 @@ TEST_F (OosSqlCrud, TruncatedAndOverflowVarbitSetsError)
       er_clear ();
       EXPECT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &rec, &attrs), ER_TF_BUFFER_UNDERFLOW);
       EXPECT_EQ (er_errid (), ER_TF_BUFFER_UNDERFLOW);
+      EXPECT_EQ (attrs.values[1].state, HEAP_UNINIT_ATTRVALUE);
       er_clear ();
     }
 
@@ -1098,6 +1123,144 @@ TEST_F (OosSqlCrud, TruncatedAndOverflowVarbitSetsError)
   ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &valid, &attrs), NO_ERROR);
   ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[1], &attrs), &bits), nullptr);
   EXPECT_EQ (bits, 300 * 8);
+}
+
+TEST_F (OosSqlCrud, MixedInternalLobAndOosColumnsReadCorrectly)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_crud (id INT, c_clob CLOB, c_blob BLOB, "
+		       "s1 VARCHAR(65535) STORAGE FORCE_OUTLINE, s2 BIT VARYING STORAGE FORCE_OUTLINE)"),
+	     0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_crud VALUES "
+		       "(1, CHAR_TO_CLOB(REPEAT('L', 5000)), BIT_TO_BLOB(REPEAT(X'5A', 5000)), "
+		       "REPEAT('A', 6000), REPEAT(X'3C', 7000)), "
+		       "(2, NULL, NULL, REPEAT('B', 3000), REPEAT(X'F0', 3000))"),
+	     0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  int combined_len = 0;
+  ASSERT_EQ (fetch_single_int ("SELECT LENGTH(CLOB_TO_CHAR(c_clob)) + OCTET_LENGTH(BLOB_TO_BIT(c_blob)) + "
+			       "OCTET_LENGTH(s1) + OCTET_LENGTH(s2) FROM t_oos_crud WHERE id = 1",
+			       &combined_len),
+	     NO_ERROR);
+  EXPECT_EQ (combined_len, 23000);
+
+  int row2_ok = 0;
+  ASSERT_EQ (fetch_single_int ("SELECT CASE WHEN c_clob IS NULL AND c_blob IS NULL AND "
+			       "OCTET_LENGTH(s1) = 3000 AND OCTET_LENGTH(s2) = 3000 THEN 1 ELSE 0 END "
+			       "FROM t_oos_crud WHERE id = 2",
+			       &row2_ok),
+	     NO_ERROR);
+  EXPECT_EQ (row2_ok, 1);
+
+  OID class_oid;
+  std::vector<row_image> captured;
+  ASSERT_NO_FATAL_FAILURE (capture_row_images ("t_oos_crud", class_oid, captured));
+  ASSERT_EQ (captured.size (), 2u);
+
+  auto *thread = thread_get_thread_entry_info ();
+  DB_OBJECT *cls = db_find_class ("t_oos_crud");
+  ASSERT_NE (cls, nullptr);
+  const char *names[] = { "id", "c_clob", "c_blob", "s1", "s2" };
+  ATTR_ID ids[5];
+  for (int i = 0; i < 5; ++i)
+    {
+      ids[i] = db_attribute_id (db_get_attribute (cls, names[i]));
+    }
+
+  std::vector<row_image> by_id (2);
+  {
+    HEAP_CACHE_ATTRINFO id_attrs;
+    ASSERT_EQ (heap_attrinfo_start (thread, &class_oid, 1, ids, &id_attrs), NO_ERROR);
+    scope_exit end_id_attrs ([&] ()
+    {
+      heap_attrinfo_end (thread, &id_attrs);
+    });
+    for (row_image &img : captured)
+      {
+	RECDES rec = img.recdes ();
+	ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &rec, &id_attrs), NO_ERROR);
+	const int id = db_get_int (heap_attrinfo_access (ids[0], &id_attrs));
+	ASSERT_GE (id, 1);
+	ASSERT_LE (id, 2);
+	by_id[static_cast<size_t> (id - 1)] = img;
+      }
+  }
+
+  for (int ncols :
+       {
+	       4, 5
+       })
+    {
+      SCOPED_TRACE (ncols);
+      HEAP_CACHE_ATTRINFO attrs;
+      ASSERT_EQ (heap_attrinfo_start (thread, &class_oid, ncols, ids, &attrs), NO_ERROR);
+      scope_exit end_attrs ([&] ()
+      {
+	heap_attrinfo_end (thread, &attrs);
+      });
+
+      RECDES r1 = by_id[0].recdes ();
+      ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r1, &attrs), NO_ERROR);
+      EXPECT_EQ (db_get_int (heap_attrinfo_access (ids[0], &attrs)), 1);
+      DB_VALUE *v_clob = heap_attrinfo_access (ids[1], &attrs);
+      DB_VALUE *v_blob = heap_attrinfo_access (ids[2], &attrs);
+      ASSERT_NE (v_clob, nullptr);
+      ASSERT_NE (v_blob, nullptr);
+      EXPECT_FALSE (DB_IS_NULL (v_clob));
+      EXPECT_FALSE (DB_IS_NULL (v_blob));
+      EXPECT_EQ (DB_VALUE_TYPE (v_clob), DB_TYPE_CLOB);
+      EXPECT_EQ (DB_VALUE_TYPE (v_blob), DB_TYPE_BLOB);
+      EXPECT_EQ (attrs.values[1].oos_buf, nullptr);
+      EXPECT_EQ (attrs.values[1].oos_buf_cap, 0);
+      EXPECT_EQ (attrs.values[2].oos_buf, nullptr);
+      EXPECT_EQ (attrs.values[2].oos_buf_cap, 0);
+      EXPECT_NE (attrs.values[3].oos_buf, nullptr);
+      int sz = 0;
+      const char *s1_ptr = db_get_string (heap_attrinfo_access (ids[3], &attrs));
+      ASSERT_NE (s1_ptr, nullptr);
+      sz = db_get_string_size (heap_attrinfo_access (ids[3], &attrs));
+      EXPECT_EQ (sz, 6000);
+      EXPECT_EQ (s1_ptr[0], 'A');
+      EXPECT_EQ (s1_ptr[5999], 'A');
+      if (ncols == 5)
+	{
+	  EXPECT_NE (attrs.values[4].oos_buf, nullptr);
+	  int bits = 0;
+	  ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[4], &attrs), &bits), nullptr);
+	  EXPECT_EQ (bits, 7000 * 8);
+	}
+
+      RECDES r2 = by_id[1].recdes ();
+      ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r2, &attrs), NO_ERROR);
+      EXPECT_EQ (db_get_int (heap_attrinfo_access (ids[0], &attrs)), 2);
+      EXPECT_TRUE (DB_IS_NULL (heap_attrinfo_access (ids[1], &attrs)));
+      EXPECT_TRUE (DB_IS_NULL (heap_attrinfo_access (ids[2], &attrs)));
+      EXPECT_EQ (attrs.values[1].oos_buf, nullptr);
+      EXPECT_EQ (attrs.values[2].oos_buf, nullptr);
+      const char *s1_r2 = db_get_string (heap_attrinfo_access (ids[3], &attrs));
+      ASSERT_NE (s1_r2, nullptr);
+      EXPECT_EQ (db_get_string_size (heap_attrinfo_access (ids[3], &attrs)), 3000);
+      EXPECT_EQ (s1_r2[0], 'B');
+      if (ncols == 5)
+	{
+	  int bits = 0;
+	  ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[4], &attrs), &bits), nullptr);
+	  EXPECT_EQ (bits, 3000 * 8);
+	}
+
+      // Re-read row 1 to exercise LOB locator + OOS buffer reuse transition back from NULL LOBs.
+      ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r1, &attrs), NO_ERROR);
+      EXPECT_EQ (db_get_int (heap_attrinfo_access (ids[0], &attrs)), 1);
+      EXPECT_FALSE (DB_IS_NULL (heap_attrinfo_access (ids[1], &attrs)));
+      EXPECT_FALSE (DB_IS_NULL (heap_attrinfo_access (ids[2], &attrs)));
+      EXPECT_EQ (db_get_string_size (heap_attrinfo_access (ids[3], &attrs)), 6000);
+      if (ncols == 5)
+	{
+	  int bits = 0;
+	  ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[4], &attrs), &bits), nullptr);
+	  EXPECT_EQ (bits, 7000 * 8);
+	}
+    }
 }
 
 int

@@ -13352,6 +13352,11 @@ heap_attrvalue_ensure_oos_buf (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value, 
   char *new_buf = (char *) db_private_alloc (thread_p, (size_t) new_cap);
   if (new_buf == NULL && new_cap > needed_size)
     {
+      /* Speculative doubling failed; clear its OOM error before falling back to exact size. */
+      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_clear ();
+	}
       new_cap = needed_size;
       new_buf = (char *) db_private_alloc (thread_p, (size_t) new_cap);
     }
@@ -13460,7 +13465,8 @@ heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attr
       pr_type = (value->rd_attrepr == attrepr) ? value->rd_type : pr_type_from_id (attrepr->type);
       if (pr_type)
 	{
-	  /* Inline values borrow recdes->data and OOS values borrow value->oos_buf (copy = false). */
+	  /* Inline values borrow recdes->data, catalog defaults borrow attrepr->default_value.value,
+	   * and OOS values borrow value->oos_buf (copy = false). */
 	  rv = pr_type->data_readval (&buf, &value->dbvalue, attrepr->domain, raw->length, false, NULL, 0);
 	}
       value->state = HEAP_READ_ATTRVALUE;
@@ -13627,6 +13633,8 @@ heap_attr_readval_varbit (DB_VALUE * out, const char *disk, int size, const OR_A
       payload = disk + 1 + OR_INT_SIZE;
     }
 
+  /* Internal LOB stream-marked VARBIT images (negative length marker) are rejected by
+   * heap_attrinfo_start_set () and never stored in a heap row, so any bit_len < 0 here is corrupt. */
   if (unlikely (bit_len < 0 || bit_len > DB_MAX_VARBIT_PRECISION)
       || (size >= 0 && unlikely ((int) (payload - disk) + BITS_TO_BYTES (bit_len) > size)))
     {
@@ -15549,8 +15557,8 @@ heap_attrinfo_can_share_string (const DB_VALUE * value, const TP_DOMAIN * domain
  *   cast would only copy
  *   return: NO_ERROR, or the conversion's error
  *   attr_val(in): the value; a string the attribute shares is borrowed, not copied: its buffer must stay as it is
- *		   until the record is built (locator_attribute_info_force), so a value read through the scan cache
- *		   (including HEAP_ATTRVALUE::oos_buf) that the force rereads the old record with is copied first
+ *		   until the record is built (locator_attribute_info_force), so callers must copy first if the value
+ *		   was read through a scan cache (including HEAP_ATTRVALUE::oos_buf) that force will reread into
  *   domain(in): the attribute's domain the XASL streams, of the catalog's type (a client builds a collection's,
  *		 MONETARY's or an object's domain that tp_domain_match does not find the catalog's)
  *   value_type(in), conv(in): the plan's - the type the value comes in and its converter into domain's type, which a
