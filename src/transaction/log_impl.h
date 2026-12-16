@@ -62,9 +62,11 @@
 #include "transaction_transient.hpp"
 #include "lockfree_circular_queue.hpp"
 
+#include <vector>
 #include <unordered_set>
 #include <unordered_map>
 #include <queue>
+#include <vector>
 #include <assert.h>
 #if defined(SOLARIS)
 #include <netdb.h>		/* for MAXHOSTNAMELEN */
@@ -480,6 +482,20 @@ struct log_rcv_tdes
   LOG_LSA analysis_last_aborted_sysop_start_lsa;	/* to recover logical redo operation. */
 };
 
+typedef struct oos_repl_lob_chain OOS_REPL_LOB_CHAIN;
+struct oos_repl_lob_chain
+{
+  /* HA apply only: one internal LOB chunk chain this slave is rebuilding, per target attribute.
+   * Chunks arrive tail-first with the master's link OIDs, so each is relinked to the previous chunk applied for
+   * the attribute; the last one (chunk_index 0) is the head the heap record points at. Kept on the transaction
+   * because one value's chunks span several xlocator_repl_force () calls. */
+  int attrid;			/* target attribute of the chain */
+  INT64 total_data_length;	/* the chain's own length - tells one chain from the next */
+  int last_chunk_index;		/* chunk_index applied most recently; must count down by one */
+  OID last_chunk_oid;		/* the OID this slave gave that chunk = the link the next one needs */
+  LOG_LSA last_chunk_identity_stamp;	/* that chunk's identity stamp; the head's goes into the stub */
+};
+
 /* the prepared slots of log_2pc_prepare_global_tran (), see NUM_PREPARED_TRANS */
 enum log_2pc_prepared_slot_kind
 {
@@ -490,6 +506,15 @@ enum log_2pc_prepared_slot_kind
 typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
 
 #define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
+
+/* a _db_serial row the transaction inserted or updated (serial_note_row_write ()) */
+typedef struct log_written_serial LOG_WRITTEN_SERIAL;
+struct log_written_serial
+{
+  OID oid;
+  LOG_LSA first_lsa;		/* after the first write of the row that the transaction still has */
+  LOG_LSA last_lsa;		/* after the last one */
+};
 
 typedef struct log_tdes LOG_TDES;
 struct log_tdes
@@ -550,6 +575,9 @@ struct log_tdes
   /* Set to one when the current execution must be stopped somehow. We stop it by sending an error message during
    * fetching of a page. */
   tx_transient_class_registry m_modified_classes;	// list of classes made dirty
+  // *INDENT-OFF*
+  std::vector<LOG_WRITTEN_SERIAL> m_written_serials;	// _db_serial rows inserted or updated
+  // *INDENT-ON*
 
   int num_transient_classnames;	/* # of transient classnames by this transaction */
   int num_repl_records;		/* # of replication records */
@@ -561,6 +589,11 @@ struct log_tdes
   LOG_LSA repl_update_lsa;	/* in-place update target lsa */
   LOG_LSA_QUEUE oos_insert_lsa_queue;	/* for oos replication log */
   bool oos_suppress_insert_lsa_queueing;	/* skip auto queueing of chunk LSAs during multi-chunk OOS logging */
+  // *INDENT-OFF*
+  /* HA apply only: the internal LOB chunk chains being rebuilt by this transaction, one per target
+   * attribute.  See OOS_REPL_LOB_CHAIN. */
+  std::vector<OOS_REPL_LOB_CHAIN> oos_repl_lob_chains;
+  // *INDENT-ON*
   void *first_save_entry;	/* first save entry for the transaction */
 
   int suppress_replication;	/* suppress writing replication logs when flag is set */
@@ -1154,9 +1187,10 @@ extern int logpb_delete (THREAD_ENTRY * thread_p, VOLID num_perm_vols, const cha
 extern int logpb_check_exist_any_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 					  const char *prefix_logname, char *first_vol, bool * is_exist);
 extern void logpb_fatal_error (THREAD_ENTRY * thread_p, bool logexit, const char *file_name, const int lineno,
-			       const char *fmt, ...);
+			       const char *fmt, ...) __attribute__ ((format (printf, 5, 6)));
 extern void logpb_fatal_error_exit_immediately_wo_flush (THREAD_ENTRY * thread_p, const char *file_name,
-							 const int lineno, const char *fmt, ...);
+							 const int lineno, const char *fmt, ...)
+  __attribute__ ((format (printf, 4, 5)));
 extern void logpb_free_prior_node (LOG_PRIOR_NODE * node);
 extern int logpb_check_and_reset_temp_lsa (THREAD_ENTRY * thread_p, VOLID volid);
 extern void logpb_initialize_arv_page_info_table (void);
