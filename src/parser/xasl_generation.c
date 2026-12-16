@@ -510,6 +510,7 @@ static int pt_add_subinsert_class_oids (const OID * class_oids, int count);
 static PT_NODE *pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl);
 static int pt_move_subinsert_class_oids (XASL_NODE * xasl);
+static int pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl);
 static int pt_add_for_update_class_oids (XASL_NODE * xasl, PT_NODE * select);
 static bool pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static bool pt_gby_output_reads_order (PARSER_CONTEXT * parser, PT_NODE * select_node);
@@ -10542,6 +10543,49 @@ pt_move_subinsert_class_oids (XASL_NODE * xasl)
 }
 
 /*
+ * pt_add_click_counter_class_oids () - add the classes the click counters of a query write to the classes its top XASL
+ *					writes, except a partitioned class, which pt_Click_counter_class_oids holds
+ *   return: NO_ERROR or ER_FAILED
+ *   top_xasl(in/out): the top XASL of the query
+ *   xasl(in): the XASL whose click counters are added, the operands of a set operation included
+ */
+static int
+pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl)
+{
+  int error;
+
+  if (xasl == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  for (SELUPD_LIST * selupd = xasl->selected_upd_list; selupd != NULL; selupd = selupd->next)
+    {
+      if (!OID_ISNULL (&selupd->class_oid))
+	{
+	  error = pt_add_write_class_oids (top_xasl, &selupd->class_oid, 1);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+      top_xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
+    }
+
+  if (xasl->type == UNION_PROC || xasl->type == DIFFERENCE_PROC || xasl->type == INTERSECTION_PROC)
+    {
+      error = pt_add_click_counter_class_oids (top_xasl, xasl->proc.union_.left);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      return pt_add_click_counter_class_oids (top_xasl, xasl->proc.union_.right);
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * pt_oid_array_contains () - whether an OID array holds an OID
  *   return: true when it does
  *   oid_list(in): the array
@@ -19287,17 +19331,17 @@ pt_link_regu_to_selupd_list (PARSER_CONTEXT * parser, REGU_VARIABLE_LIST regulis
 	{
 	  return NULL;
 	}
-      /* collected here, not from the selupd lists, because a rewrite can leave this XASL below a wrapper */
-      if (pt_append_class_oids (&pt_Click_counter_class_oids, &pt_Num_click_counter_class_oids, oid_ptr, 1) != NO_ERROR)
-	{
-	  return NULL;
-	}
       if (is_partition != DB_NOT_PARTITIONED_CLASS)
 	{
 	  /* if target class is a partitioned class, the class to access will be determimed at execution time. so do
 	   * not set class oid and hfid */
 	  OID_SET_NULL (&node->class_oid);
 	  HFID_SET_NULL (&node->class_hfid);
+	  if (pt_append_class_oids (&pt_Click_counter_class_oids, &pt_Num_click_counter_class_oids, oid_ptr, 1) !=
+	      NO_ERROR)
+	    {
+	      return NULL;
+	    }
 	}
       else
 	{
@@ -31212,11 +31256,8 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
 	}
-      if (pt_Num_click_counter_class_oids > 0)
-	{
-	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
-	}
-      if (pt_add_write_class_oids (xasl, pt_Click_counter_class_oids, pt_Num_click_counter_class_oids) != NO_ERROR
+      if (pt_add_click_counter_class_oids (xasl, xasl) != NO_ERROR
+	  || pt_add_write_class_oids (xasl, pt_Click_counter_class_oids, pt_Num_click_counter_class_oids) != NO_ERROR
 	  || (node->node_type == PT_SELECT && PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_FOR_UPDATE)
 	      && pt_add_for_update_class_oids (xasl, node) != NO_ERROR)
 	  || pt_add_read_class_oids (parser, node, xasl) != NO_ERROR)
