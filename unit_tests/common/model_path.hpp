@@ -363,7 +363,8 @@ namespace model_path
       {
 	std::unique_lock<std::mutex> lock (m_mutex);
 	actor_state &a = m_actors[name];
-	if (!m_cv.wait_for (lock, timeout, [&a] { return a.parked; }))
+	// an actor let go (go) but not yet woken still shows the site it is leaving: wait for its next park
+	if (!m_cv.wait_for (lock, timeout, [&a] { return a.parked && !a.go; }))
 	  {
 	    return "";
 	  }
