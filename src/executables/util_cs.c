@@ -321,12 +321,12 @@ backupdb (UTIL_FUNCTION_ARG * arg)
 
   if (separate_keys)
     {
-      util_log_write_warnstr (msgcat_message
+      util_log_write_warnstr ("%s", msgcat_message
 			      (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_BACKUPDB, BACKUPDB_USING_SEPARATE_KEYS));
     }
   else
     {
-      util_log_write_warnstr (msgcat_message
+      util_log_write_warnstr ("%s", msgcat_message
 			      (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_BACKUPDB, BACKUPDB_NOT_USING_SEPARATE_KEYS));
     }
 
@@ -479,7 +479,10 @@ addvoldb (UTIL_FUNCTION_ARG * arg)
 	{
 	  goto print_addvol_usage;
 	}
-      ext_info.max_writesize_in_sec = (int) volext_max_writesize / ONE_K;
+      /* convert bytes to kbytes before narrowing to int: casting first truncates 2G or more. Less than 1K stays 0 (no
+       * limit) as before; more than INT_MAX kbytes is clamped, which the server does not throttle either */
+      volext_max_writesize /= ONE_K;
+      ext_info.max_writesize_in_sec = (int) MIN (volext_max_writesize, (UINT64) INT_MAX);
     }
   else
     {
@@ -999,9 +1002,12 @@ spacedb (UTIL_FUNCTION_ARG * arg)
   char size_str_3[64];
   char size_str_4[64];
 
+  /* in SPACEDB_FILE_TYPE order */
   const char *file_type_strings[] = {
-    "INDEX", "HEAP", "SYSTEM", "TEMP", "-"
+    "INDEX", "HEAP", "OOS", "SYSTEM", "TEMP", "-"
   };
+  static_assert (sizeof (file_type_strings) / sizeof (file_type_strings[0]) == SPACEDB_FILE_COUNT,
+		 "file_type_strings must name every SPACEDB_FILE_TYPE");
   const char *dba_password = NULL;
 
   /* todo: there is a lot of work to do here */
@@ -1216,8 +1222,8 @@ spacedb (UTIL_FUNCTION_ARG * arg)
 
   if (!summarize)
     {
-      fprintf (outfp, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SPACEDB, SPACEDB_OUTPUT_TITLE_LOB),
-	       boot_get_lob_path ());
+      fprintf (outfp, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SPACEDB, SPACEDB_OUTPUT_TITLE_LOBFILE),
+	       boot_get_lobfile_path ());
     }
 
   db_shutdown ();

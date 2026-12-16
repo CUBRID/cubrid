@@ -162,6 +162,7 @@ class authenticate_cache
     void reset_cache_for_user_and_class (SM_CLASS *sm_class);
     void reset_cache_for_user_and_procedure (MOP obj);
     void reset_authorization_caches (void);
+    void keep_for_next_transaction (void);
     unsigned int get_reset_version (void) const
     {
       return reset_version;
@@ -175,6 +176,12 @@ class authenticate_cache
   private:
 
     unsigned int reset_version = 0;
+
+    INT64 kept_epoch = 0;	/* the authorization epoch the entries reflect; 0: not kept past the transaction */
+    bool check_pending = false;
+
+    void invalidate_entries (void);
+    void check_kept (void);
 
     // procedure cache
     using procedure_cache_t = std::unordered_map<MOP, std::vector<unsigned int>*>; // <procedure, cache bits>

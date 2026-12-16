@@ -36,6 +36,8 @@ namespace parallel_scan
       m_bm_heap_step (false),
       m_bm_page_on (false),
       m_bm_unfixed (false),
+      m_bm_copy (nullptr),
+      m_bm_copied (false),
       m_bm_next_slot (0),
       m_bm_words (nullptr),
       m_bm_single (-1)
@@ -70,6 +72,9 @@ namespace parallel_scan
 	m_input_handler->bitmap ().close_worker (thread_p, m_bm_worker);
 	m_bm_worker = nullptr;
       }
+    pgbuf_copy_buffer_free (m_bm_copy);
+    m_bm_copy = nullptr;
+    m_bm_copied = false;
     m_drain_fsm.cleanup_on_reset (thread_p);
     m_slot_walker.cleanup_on_reset (thread_p);
     m_slot_walker.unwire ();
@@ -131,6 +136,7 @@ namespace parallel_scan
     m_bm_heap_step = true;
     m_bm_page_on = true;
     m_bm_unfixed = false;
+    m_bm_copied = false;
 
     /* a page vacuum deallocated since the scan started is passed here */
     int error_code = m_slot_walker.fix_bitmap_page (thread_p, &m_bm_vpid, &m_bm_page_on);
@@ -138,6 +144,23 @@ namespace parallel_scan
       {
 	m_bm_page_on = false;
 	return error_code;
+      }
+    if (m_bm_page_on && !m_slot_walker.keeps_bitmap_page ())
+      {
+	/* a scan that keeps no page between its rows copies the page once and lets it go: the REC_HOME rows the
+	 * snapshot sees come from the copy, any other is looked up on the page fixed again (CBRD-28805); out of memory
+	 * leaves every row looked up on the page */
+	if (m_bm_copy == nullptr)
+	  {
+	    m_bm_copy = pgbuf_copy_buffer_alloc ();
+	  }
+	if (m_bm_copy != nullptr)
+	  {
+	    pgbuf_copy_page_for_scan (m_slot_walker.heap_scan_cache ()->page_watcher.pgptr, m_bm_copy);
+	    m_bm_copied = true;
+	    m_slot_walker.release_bitmap_page (thread_p);
+	    m_bm_unfixed = true;
+	  }
       }
     return NO_ERROR;
   }
@@ -177,12 +200,19 @@ namespace parallel_scan
 	m_bm_next_slot = slot + 1;
 
 	OID oid;
+	RECDES copy_recdes;
+	RECDES *home = nullptr;
 
 	oid.volid = m_bm_vpid.volid;
 	oid.pageid = m_bm_vpid.pageid;
 	oid.slotid = (PGSLOTID) slot;
 
-	if (m_bm_unfixed)
+	if (m_bm_copied)
+	  {
+	    home = scan_bitmap_copy_home (thread_p, m_bm_copy, (PGSLOTID) slot, m_slot_walker.heap_scan_cache (),
+					  &copy_recdes);
+	  }
+	if (home == nullptr && m_bm_unfixed)
 	  {
 	    /* the page was let go with the row before this one */
 	    bool is_fixed = false;
@@ -201,7 +231,7 @@ namespace parallel_scan
 	    m_bm_unfixed = false;
 	  }
 
-	SCAN_CODE scan = m_slot_walker.process_bitmap_row (thread_p, &oid);
+	SCAN_CODE scan = m_slot_walker.process_bitmap_row (thread_p, &oid, home);
 	if (scan == S_END)
 	  {
 	    /* not visible or filtered out; a scan that keeps no page let it go before the filter */

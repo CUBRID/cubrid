@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "disk_manager.h"
 #include "error_manager.h"
 #include "file_manager.h"
 #include "heap_oos.hpp"
@@ -43,6 +44,8 @@
 #include "oos_file.hpp"
 #include "oos_log.hpp"
 #include "page_buffer.h"
+#include "perf_monitor.h"
+#include "scope_exit.hpp"
 #include "slotted_page.h"
 #include "storage_common.h"
 #include "xserver_interface.h"
@@ -483,12 +486,12 @@ TEST (OosIdentityStampPureTest, PackedStubStampRoundTripsEveryValue)
   EXPECT_FALSE (LSA_ISNULL (&zero));
 }
 
-TEST (OosIdentityStampPureTest, ChunkHeaderIsThirtyTwoBytesAndStubTwentyFour)
+TEST (OosIdentityStampPureTest, ChunkHeaderIsFortyBytesAndStubTwentyFour)
 {
-  /* The chunk header carries its own raw LOG_LSA and, since ADR-0008, the next chunk's; every per-page
-   * capacity computation follows this constant. */
-  EXPECT_EQ (OOS_RECORD_HEADER_SIZE, 32);
-  EXPECT_EQ (OOS_RECORD_HEADER_SIZE, (int) (2 * sizeof (int) + sizeof (OID) + 2 * sizeof (LOG_LSA)));
+  /* The chunk header carries a 64-bit total length (4 padding bytes follow the next OID), its own raw LOG_LSA and,
+   * since ADR-0008, the next chunk's; every per-page capacity computation follows this constant. */
+  EXPECT_EQ (OOS_RECORD_HEADER_SIZE, 40);
+  EXPECT_EQ (OOS_RECORD_HEADER_SIZE, (int) (sizeof (INT64) + sizeof (int) + sizeof (OID) + 4 + 2 * sizeof (LOG_LSA)));
   /* The stub packs the stamp into one bigint and stays 8-byte aligned. */
   EXPECT_EQ (OR_OOS_INLINE_SIZE, 24);
   EXPECT_EQ (OR_OOS_INLINE_SIZE, OR_OID_SIZE + OR_BIGINT_SIZE + OR_OOS_IDENTITY_STAMP_SIZE);
@@ -1450,6 +1453,494 @@ TEST_F (OosIdentityStampTest, RecoveryCallbackWritesBackTheChunkImageStampInclud
    * again before TearDown destroys the file. */
   ASSERT_EQ (oos_delete (thread_p, oos_vfid, original), NO_ERROR);
   ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+}
+
+// ===========================================================================
+// CBRD-27981: a read that overlaps a reclaim checks every continuation chunk like the head
+// ===========================================================================
+//
+// The reclaimer deletes a chain from the tail and the head last (ADR-0008), so a reader that holds
+// nothing that orders it against the reclaim can pass the head check and then follow a link into a
+// continuation slot that is already free, that another chain reused, or whose page was reclaimed.
+// The tests stop a real reclaim after its tail delete with the unit-test hook, which leaves exactly
+// the state such a reader meets, and read through the head reference that is still valid.
+
+namespace
+{
+  /* The chunk header stored at oid, read under a plain fix of a live page. */
+  OOS_RECORD_HEADER
+  peek_chunk_header (const OID &oid)
+  {
+    OOS_RECORD_HEADER header{};
+    VPID vpid = { oid.pageid, oid.volid };
+    PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+    EXPECT_NE (page_ptr, nullptr);
+    if (page_ptr == nullptr)
+      {
+	return header;
+      }
+    RECDES rec = RECDES_INITIALIZER;
+    EXPECT_EQ (spage_get_record (thread_p, page_ptr, oid.slotid, &rec, PEEK), S_SUCCESS);
+    if (rec.length >= OOS_RECORD_HEADER_SIZE)
+      {
+	std::memcpy (&header, rec.data, OOS_RECORD_HEADER_SIZE);
+      }
+    pgbuf_unfix_and_init (thread_p, page_ptr);
+    return header;
+  }
+
+  /* Overwrites the chain header of the chunk at oid in place, without logging; a test corrupts a chunk
+   * this way and restores it before TearDown. */
+  void
+  write_chunk_header (const OID &oid, const OOS_RECORD_HEADER &header)
+  {
+    VPID vpid = { oid.pageid, oid.volid };
+    PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+    ASSERT_NE (page_ptr, nullptr);
+    RECDES rec = RECDES_INITIALIZER;
+    ASSERT_EQ (spage_get_record (thread_p, page_ptr, oid.slotid, &rec, PEEK), S_SUCCESS);
+    ASSERT_GE (rec.length, OOS_RECORD_HEADER_SIZE);
+    std::memcpy (rec.data, &header, OOS_RECORD_HEADER_SIZE);
+    pgbuf_set_dirty (thread_p, page_ptr, FREE);
+  }
+}
+
+class OosReadDuringReclaimTest : public OosIdentityStampTest
+{
+  protected:
+    void TearDown () override
+    {
+      oos_test_fail_reclaim_after_chunk_deletes (-1);
+      OosIdentityStampTest::TearDown ();
+    }
+
+    /* Inserts a two-chunk value, then runs a reclaim of it that deletes the tail chunk and fails before
+     * the head. ref stays a valid reference to an intact head whose link names the freed tail slot. */
+    void insert_and_reclaim_tail_only (const std::string &payload, oos_chain_ref &ref, oos_chain_ref &tail)
+    {
+      ASSERT_EQ (insert_with_stamp (oos_vfid, payload, ref.head_oid, ref.identity_stamp), NO_ERROR);
+      const OOS_RECORD_HEADER head = peek_chunk_header (ref.head_oid);
+      ASSERT_EQ (head.chunk_index, 0);
+      ASSERT_FALSE (OID_ISNULL (&head.next_chunk_oid)) << "the scenario requires a two-chunk value";
+      tail.head_oid = head.next_chunk_oid;
+      tail.identity_stamp = head.next_chunk_stamp;
+      const OOS_RECORD_HEADER tail_header = peek_chunk_header (tail.head_oid);
+      ASSERT_TRUE (OID_ISNULL (&tail_header.next_chunk_oid)) << "the scenario requires a two-chunk value";
+
+      oos_test_fail_reclaim_after_chunk_deletes (1);
+      er_clear ();
+      ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref), ER_GENERIC_ERROR);
+      oos_test_fail_reclaim_after_chunk_deletes (-1);
+      er_clear ();
+
+      LOG_LSA stored = NULL_LSA;
+      ASSERT_EQ (oos_get_identity_stamp (thread_p, ref.head_oid, &stored), NO_ERROR) << "the head must survive";
+      ASSERT_TRUE (LSA_EQ (&stored, &ref.identity_stamp));
+      bool tail_exists = true;
+      ASSERT_EQ (oos_chunk_exists (thread_p, tail.head_oid, &tail_exists), NO_ERROR);
+      ASSERT_FALSE (tail_exists) << "the reclaim must have deleted the tail";
+    }
+
+    /* Both read APIs fail through ref with ER_HEAP_OOS_CORRUPTED_RECORD, and neither delivers a byte that
+     * does not belong to the value ref names: only fill and the bytes of its own head chunk. */
+    void expect_both_reads_fail_cleanly (const oos_chain_ref &ref, std::size_t length, char own_byte)
+    {
+      std::string out;
+      er_clear ();
+      EXPECT_EQ (read_scalar (ref, length, out), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (out.find_first_not_of (std::string ("?") + own_byte), std::string::npos)
+	  << "the scalar read delivered bytes of another value";
+      er_clear ();
+      EXPECT_EQ (read_grouped (ref, length, out), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (out.find_first_not_of (std::string ("?") + own_byte), std::string::npos)
+	  << "the grouped read delivered bytes of another value";
+      er_clear ();
+    }
+};
+
+TEST_F (OosReadDuringReclaimTest, ReadThatPassesTheHeadFailsAtTheDeletedContinuation)
+{
+  const std::string payload (bridge_oos_get_max_chunk_size_within_page () + 200, 'A');
+  oos_chain_ref ref, tail;
+  insert_and_reclaim_tail_only (payload, ref, tail);
+
+  /* The stored value carries the string's terminator. */
+  expect_both_reads_fail_cleanly (ref, payload.size () + 1, 'A');
+}
+
+TEST_F (OosReadDuringReclaimTest, ReadDeliversNoBytesOfAChainThatReusedTheContinuationSlot)
+{
+  /* Equal lengths and equal shape: the follower's tail chunk carries the same chunk index and the same
+   * full length as the reclaimed tail, so only the link stamp tells the two occupants apart. Before
+   * CBRD-27981 the read returned the follower's tail bytes as the end of this value, without error. */
+  const std::string reclaimed_payload (bridge_oos_get_max_chunk_size_within_page () + 200, 'A');
+  const std::string follower_payload (reclaimed_payload.size (), 'B');
+  /* The stored value carries the string's terminator. */
+  const std::size_t length = reclaimed_payload.size () + 1;
+  oos_chain_ref ref, tail;
+  insert_and_reclaim_tail_only (reclaimed_payload, ref, tail);
+
+  oos_chain_ref follower;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, follower_payload, follower.head_oid, follower.identity_stamp), NO_ERROR);
+  const OOS_RECORD_HEADER follower_head = peek_chunk_header (follower.head_oid);
+  ASSERT_TRUE (OID_EQ (&follower_head.next_chunk_oid, &tail.head_oid))
+      << "the scenario requires the follower's tail chunk to reuse the reclaimed tail slot";
+  const OOS_RECORD_HEADER occupant = peek_chunk_header (tail.head_oid);
+  ASSERT_EQ (occupant.chunk_index, 1);
+  ASSERT_EQ (occupant.total_data_length, (int) length);
+  ASSERT_FALSE (LSA_EQ (&occupant.identity_stamp, &tail.identity_stamp));
+
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+
+  /* The follower reads back whole through its own reference. */
+  std::string out;
+  ASSERT_EQ (read_scalar (follower, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), follower_payload.c_str ());
+  ASSERT_EQ (read_grouped (follower, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), follower_payload.c_str ());
+}
+
+TEST_F (OosReadDuringReclaimTest, ReadFailsCleanlyAtADeallocatedContinuationPage)
+{
+  /* The tail fills its own page, so its delete empties the page and the page can be reclaimed. Before
+   * CBRD-27981 the plain continuation fix asserted in a debug build and failed with ER_PB_BAD_PAGEID in
+   * a release build. */
+  const std::string payload (2 * (std::size_t) bridge_oos_get_max_chunk_size_within_page () - 50, 'A');
+  const std::size_t length = payload.size () + 1;
+  oos_chain_ref ref, tail;
+  insert_and_reclaim_tail_only (payload, ref, tail);
+
+  const VPID tail_page = { tail.head_oid.pageid, tail.head_oid.volid };
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  std::vector<VPID> candidates = { tail_page };
+  ASSERT_EQ (oos_reclaim_empty_pages (thread_p, oos_vfid, candidates), NO_ERROR);
+  ASSERT_TRUE (page_is_deallocated (tail_page)) << "the scenario requires the tail page to be deallocated";
+
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+}
+
+TEST_F (OosReadDuringReclaimTest, ReadFailsCleanlyAtAContinuationPageReusedAsFileMetadata)
+{
+  /* The reclaimed tail page is reused by the same file as a page that is not a slotted page. Its type is
+   * checked under the latch before any slotted-page interpretation, so the metadata is never read as an
+   * OOS chunk. */
+  const std::string payload (2 * (std::size_t) bridge_oos_get_max_chunk_size_within_page () - 50, 'A');
+  const std::size_t length = payload.size () + 1;
+  oos_chain_ref ref, tail;
+  insert_and_reclaim_tail_only (payload, ref, tail);
+
+  const VPID tail_page = { tail.head_oid.pageid, tail.head_oid.volid };
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  std::vector<VPID> candidates = { tail_page };
+  ASSERT_EQ (oos_reclaim_empty_pages (thread_p, oos_vfid, candidates), NO_ERROR);
+  ASSERT_TRUE (page_is_deallocated (tail_page));
+  reuse_reclaimed_page_as_metadata (tail_page);
+  ASSERT_TRUE (metadata_page_is_intact (tail_page));
+
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+  EXPECT_TRUE (metadata_page_is_intact (tail_page));
+
+  release_metadata_page (tail_page);
+}
+
+TEST_F (OosReadDuringReclaimTest, IntactMultiChunkChainReadsBackThroughEveryLink)
+{
+  /* Every link of an intact chain carries the stamp of the chunk it names, so the continuation checks
+   * never reject a live value. */
+  const std::string payload =
+	  test_oos_utils::make_repeated_pattern_string (3 * bridge_oos_get_max_chunk_size_within_page () + 100);
+  const std::size_t length = payload.size () + 1;
+  oos_chain_ref ref;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, payload, ref.head_oid, ref.identity_stamp), NO_ERROR);
+
+  std::string out;
+  ASSERT_EQ (read_scalar (ref, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), payload.c_str ());
+  ASSERT_EQ (read_grouped (ref, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), payload.c_str ());
+}
+
+TEST_F (OosReadDuringReclaimTest, ContinuationWithTheLinkStampButAWrongPositionOrLengthIsRejected)
+{
+  /* The link stamp proves the slot still holds the chunk the link was created with; the position and
+   * length checks then reject a malformed continuation chunk before its payload is copied. */
+  const std::string payload (bridge_oos_get_max_chunk_size_within_page () + 200, 'A');
+  const std::size_t length = payload.size () + 1;
+  oos_chain_ref ref;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, payload, ref.head_oid, ref.identity_stamp), NO_ERROR);
+  const OOS_RECORD_HEADER head = peek_chunk_header (ref.head_oid);
+  ASSERT_FALSE (OID_ISNULL (&head.next_chunk_oid)) << "the scenario requires a two-chunk value";
+  const OID tail_oid = head.next_chunk_oid;
+  const OOS_RECORD_HEADER original = peek_chunk_header (tail_oid);
+  ASSERT_TRUE (LSA_EQ (&original.identity_stamp, &head.next_chunk_stamp));
+
+  OOS_RECORD_HEADER corrupted = original;
+  corrupted.chunk_index = 5;
+  write_chunk_header (tail_oid, corrupted);
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+
+  corrupted = original;
+  corrupted.total_data_length = original.total_data_length + 1;
+  write_chunk_header (tail_oid, corrupted);
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+
+  /* Restored, the same chain reads back whole: the failures came from the corrupted fields. */
+  write_chunk_header (tail_oid, original);
+  std::string out;
+  ASSERT_EQ (read_scalar (ref, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), payload.c_str ());
+  ASSERT_EQ (read_grouped (ref, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), payload.c_str ());
+}
+
+TEST_F (OosReadDuringReclaimTest, ReadOfAThreeChunkChainPassesTheIntactPrefixAndFailsAtTheDeletedTail)
+{
+  /* The reclaim stops after deleting the last of three chunks. The read follows two links: the first
+   * names an intact chunk and must be accepted, the second names the freed slot and must fail. */
+  const std::string payload (2 * (std::size_t) bridge_oos_get_max_chunk_size_within_page () + 200, 'A');
+  const std::size_t length = payload.size () + 1;
+  oos_chain_ref ref;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, payload, ref.head_oid, ref.identity_stamp), NO_ERROR);
+  const OOS_RECORD_HEADER head = peek_chunk_header (ref.head_oid);
+  ASSERT_FALSE (OID_ISNULL (&head.next_chunk_oid));
+  const OID middle_oid = head.next_chunk_oid;
+  const OOS_RECORD_HEADER middle = peek_chunk_header (middle_oid);
+  ASSERT_EQ (middle.chunk_index, 1);
+  ASSERT_FALSE (OID_ISNULL (&middle.next_chunk_oid)) << "the scenario requires a three-chunk value";
+  const OID tail_oid = middle.next_chunk_oid;
+  const OOS_RECORD_HEADER tail = peek_chunk_header (tail_oid);
+  ASSERT_EQ (tail.chunk_index, 2);
+  ASSERT_TRUE (OID_ISNULL (&tail.next_chunk_oid)) << "the scenario requires exactly three chunks";
+
+  oos_test_fail_reclaim_after_chunk_deletes (1);
+  er_clear ();
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref), ER_GENERIC_ERROR);
+  oos_test_fail_reclaim_after_chunk_deletes (-1);
+  er_clear ();
+
+  bool exists = false;
+  ASSERT_EQ (oos_chunk_exists (thread_p, middle_oid, &exists), NO_ERROR);
+  ASSERT_TRUE (exists) << "the middle chunk must survive";
+  ASSERT_EQ (oos_chunk_exists (thread_p, tail_oid, &exists), NO_ERROR);
+  ASSERT_FALSE (exists) << "the reclaim must have deleted the tail";
+
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+}
+
+TEST_F (OosReadDuringReclaimTest, GroupedReadFailsWhenALaterRequestMeetsADeletedContinuation)
+{
+  /* The first request of the group names an intact chain, the second a chain whose tail the reclaimer
+   * already deleted. The group fails, and the second buffer receives no byte of another value. */
+  const std::string intact_payload (bridge_oos_get_max_chunk_size_within_page () + 200, 'B');
+  oos_chain_ref intact;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, intact_payload, intact.head_oid, intact.identity_stamp), NO_ERROR);
+
+  const std::string payload (bridge_oos_get_max_chunk_size_within_page () + 200, 'A');
+  oos_chain_ref ref, tail;
+  insert_and_reclaim_tail_only (payload, ref, tail);
+
+  std::string intact_out (intact_payload.size () + 1, '?');
+  std::string out (payload.size () + 1, '?');
+  oos_read_request requests[] =
+  {
+    { intact, oos_buffer (intact_out.data (), intact_out.size ()) },
+    { ref, oos_buffer (out.data (), out.size ()) },
+  };
+  er_clear ();
+  EXPECT_EQ (oos_read_many (thread_p, cubbase::span<oos_read_request> (requests, 2)), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (out.find_first_not_of ("?A"), std::string::npos) << "the grouped read delivered bytes of another value";
+  er_clear ();
+
+  /* The intact chain still reads back whole on its own. */
+  std::string alone;
+  ASSERT_EQ (read_grouped (intact, intact_payload.size () + 1, alone), NO_ERROR);
+  EXPECT_STREQ (alone.c_str (), intact_payload.c_str ());
+}
+
+// ===========================================================================
+// CBRD-28187: In-memory sector-allocation cache safety and page-fix elimination
+// ===========================================================================
+
+TEST_F (OosIdentityStampTest, StaleReadOfDestroyedFileAfterFlushFailsCleanlyWithZeroSectorFetches)
+{
+  VFID temp_vfid = VFID_INITIALIZER;
+  ASSERT_EQ (oos_create_file (thread_p, temp_vfid), NO_ERROR);
+
+  const int max_chunk_size = bridge_oos_get_max_chunk_size_within_page ();
+  const std::string payload = test_oos_utils::make_repeated_pattern_string (max_chunk_size + 400);
+  OID head_oid = OID_INITIALIZER;
+  LOG_LSA head_stamp = NULL_LSA;
+  ASSERT_EQ (insert_with_stamp (temp_vfid, payload, head_oid, head_stamp), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  /* Flush dirty pages so the old PAGE_OOS image survives on disk after file_destroy discards buffered pages. */
+  ASSERT_EQ (pgbuf_flush_all (thread_p, temp_vfid.volid), NO_ERROR);
+
+  ASSERT_EQ (oos_remove_file (thread_p, temp_vfid), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  ASSERT_TRUE (bridge_disk_stab_cache_is_ready (head_oid.volid));
+
+  const bool old_trace = thread_is_on_trace (thread_p);
+  thread_trace_on (thread_p);
+  scope_exit restore_trace ([&] ()
+  {
+    if (!old_trace)
+      {
+	thread_trace_off (thread_p);
+      }
+  });
+
+  const UINT64 fetches_before = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, head_oid.volid, head_oid.pageid), DISK_INVALID);
+  EXPECT_EQ (perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES), fetches_before)
+      << "cached sector-reservation check must not fix any volume or bitmap page";
+
+  oos_chain_ref stale;
+  stale.head_oid = head_oid;
+  stale.identity_stamp = head_stamp;
+  const std::size_t length = payload.size () + 1;
+  const std::string untouched (length, '?');
+
+  std::string out;
+  er_clear ();
+  EXPECT_EQ (read_scalar (stale, length, out), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (out, untouched);
+  er_clear ();
+
+  EXPECT_EQ (read_grouped (stale, length, out), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (out, untouched);
+  er_clear ();
+}
+
+TEST_F (OosIdentityStampTest, OosReadCostsZeroExtraSectorCheckPageFetches)
+{
+  const int max_chunk_size = bridge_oos_get_max_chunk_size_within_page ();
+  const std::string one_chunk_a = "one-chunk value A";
+  const std::string one_chunk_b = "one-chunk value B";
+  const std::string two_chunk = test_oos_utils::make_repeated_pattern_string (max_chunk_size + 500);
+
+  OID oid_a = OID_INITIALIZER;
+  OID oid_b = OID_INITIALIZER;
+  OID oid_two = OID_INITIALIZER;
+  LOG_LSA stamp_a = NULL_LSA;
+  LOG_LSA stamp_b = NULL_LSA;
+  LOG_LSA stamp_two = NULL_LSA;
+
+  ASSERT_EQ (insert_with_stamp (oos_vfid, one_chunk_a, oid_a, stamp_a), NO_ERROR);
+  ASSERT_EQ (insert_with_stamp (oos_vfid, one_chunk_b, oid_b, stamp_b), NO_ERROR);
+  ASSERT_EQ (oid_a.pageid, oid_b.pageid);
+  ASSERT_EQ (insert_with_stamp (oos_vfid, two_chunk, oid_two, stamp_two), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  oos_chain_ref ref_a = { oid_a, stamp_a };
+  oos_chain_ref ref_b = { oid_b, stamp_b };
+  oos_chain_ref ref_two = { oid_two, stamp_two };
+
+  std::string out;
+  ASSERT_EQ (read_scalar (ref_a, one_chunk_a.size () + 1, out), NO_ERROR);
+  ASSERT_EQ (read_scalar (ref_b, one_chunk_b.size () + 1, out), NO_ERROR);
+  ASSERT_EQ (read_scalar (ref_two, two_chunk.size () + 1, out), NO_ERROR);
+
+  ASSERT_TRUE (bridge_disk_stab_cache_is_ready (oid_a.volid));
+
+  const bool old_trace = thread_is_on_trace (thread_p);
+  thread_trace_on (thread_p);
+  scope_exit restore_trace ([&] ()
+  {
+    if (!old_trace)
+      {
+	thread_trace_off (thread_p);
+      }
+  });
+
+  /* 1-chunk oos_read: only 1 head page fix, 0 volume-header/sector-table fixes. */
+  UINT64 oos_before = thread_p->oos_read_stats.fetches;
+  UINT64 pb_before = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
+  ASSERT_EQ (read_scalar (ref_a, one_chunk_a.size () + 1, out), NO_ERROR);
+  EXPECT_EQ (thread_p->oos_read_stats.fetches - oos_before, 1ULL);
+  EXPECT_EQ (perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES) - pb_before, 1ULL);
+
+  /* 2-chunk oos_read: 1 head page fix + 1 continuation page fix, 0 sector-check fixes. */
+  oos_before = thread_p->oos_read_stats.fetches;
+  pb_before = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
+  ASSERT_EQ (read_scalar (ref_two, two_chunk.size () + 1, out), NO_ERROR);
+  EXPECT_EQ (thread_p->oos_read_stats.fetches - oos_before, 2ULL);
+  EXPECT_EQ (perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES) - pb_before, 2ULL);
+
+  /* Grouped oos_read_many over 2 values sharing one head page: 1 head page fix total. */
+  std::string out_a (one_chunk_a.size () + 1, '?');
+  std::string out_b (one_chunk_b.size () + 1, '?');
+  oos_read_request requests[] =
+  {
+    { ref_a, oos_buffer (out_a.data (), out_a.size ()) },
+    { ref_b, oos_buffer (out_b.data (), out_b.size ()) },
+  };
+  oos_before = thread_p->oos_read_stats.fetches;
+  pb_before = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
+  ASSERT_EQ (oos_read_many (thread_p, cubbase::span<oos_read_request> (requests, 2)), NO_ERROR);
+  EXPECT_EQ (thread_p->oos_read_stats.fetches - oos_before, 1ULL);
+  EXPECT_EQ (perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES) - pb_before, 1ULL);
+}
+
+TEST_F (OosIdentityStampTest, SectorCacheMatchesDiskAcrossReserveUndoDestroyAndCheck)
+{
+  ASSERT_TRUE (bridge_disk_stab_cache_is_ready (oos_vfid.volid));
+
+  /* System pages match uncached result. */
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oos_vfid.volid, DISK_VOLHEADER_PAGE),
+	     bridge_disk_is_page_sector_reserved_uncached (thread_p, oos_vfid.volid, DISK_VOLHEADER_PAGE));
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oos_vfid.volid, 1),
+	     bridge_disk_is_page_sector_reserved_uncached (thread_p, oos_vfid.volid, 1));
+
+  /* Active OOS page matches uncached result. */
+  OID live_oid = OID_INITIALIZER;
+  LOG_LSA live_stamp = NULL_LSA;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, "active page", live_oid, live_stamp), NO_ERROR);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, live_oid.volid, live_oid.pageid), DISK_VALID);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, live_oid.volid, live_oid.pageid),
+	     bridge_disk_is_page_sector_reserved_uncached (thread_p, live_oid.volid, live_oid.pageid));
+
+  /* Aborted sector reservation (undo via disk_rv_unreserve_sectors) keeps cache and disk identical. */
+  VSID reserved_vsid = { NULL_VOLID, NULL_SECTID };
+  log_sysop_start (thread_p);
+  bool sysop_open = true;
+  scope_exit abort_sysop ([&] ()
+  {
+    if (sysop_open)
+      {
+	log_sysop_abort (thread_p);
+      }
+  });
+  ASSERT_EQ (disk_reserve_sectors (thread_p, DB_PERMANENT_DATA_PURPOSE, oos_vfid.volid, 1, &reserved_vsid), NO_ERROR);
+  const PAGEID reserved_pageid = SECTOR_FIRST_PAGEID (reserved_vsid.sectid);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid), DISK_VALID);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid),
+	     bridge_disk_is_page_sector_reserved_uncached (thread_p, reserved_vsid.volid, reserved_pageid));
+  log_sysop_abort (thread_p);
+  sysop_open = false;
+
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid), DISK_INVALID);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid),
+	     bridge_disk_is_page_sector_reserved_uncached (thread_p, reserved_vsid.volid, reserved_pageid));
+
+  /* Reloading snapshots across mounted volumes succeeds and preserves cache readiness. */
+  EXPECT_EQ (disk_stab_cache_load_all_volumes (thread_p), NO_ERROR);
+  EXPECT_TRUE (bridge_disk_stab_cache_is_ready (oos_vfid.volid));
+
+  /* Out-of-bounds pageid, NULL_PAGEID, and unmounted volid. */
+  const DKNSECTS total_sects = disk_get_total_numsectors (thread_p, oos_vfid.volid);
+  ASSERT_GT (total_sects, 0);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oos_vfid.volid, DISK_SECTS_NPAGES (total_sects)), DISK_INVALID);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oos_vfid.volid, NULL_PAGEID), DISK_INVALID);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, 99, 10), DISK_INVALID);
+
+  EXPECT_EQ (disk_check (thread_p, false), DISK_VALID);
 }
 
 int
