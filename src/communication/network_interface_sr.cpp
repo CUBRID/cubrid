@@ -9165,7 +9165,8 @@ xlog_get_page_request_with_reply (THREAD_ENTRY *thread_p, LOG_PAGEID *fpageid_pt
   *fpageid_ptr = first_pageid;
   *mode_ptr = (LOGWR_MODE) mode;
 
-  er_log_debug (ARG_FILE_LINE, "xlog_get_page_request_with_reply, " "fpageid(%lld), mode(%s)\n", first_pageid,
+  er_log_debug (ARG_FILE_LINE, "xlog_get_page_request_with_reply, " "fpageid(%lld), mode(%s)\n",
+		(long long) first_pageid,
 		mode == LOGWR_MODE_SYNC ? "sync" : (mode == LOGWR_MODE_ASYNC ? "async" : "semisync"));
   return (remote_error != NO_ERROR) ? remote_error : error;
 }
@@ -12479,6 +12480,7 @@ sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   load_session *session = NULL;
   int error_code = session_get_load_session (thread_p, session);
   std::vector < const cubload::class_entry * >class_entries;
+  std::vector < OID > class_oids;
 
   if (error_code != NO_ERROR)
     {
@@ -12495,13 +12497,29 @@ sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
 
   session->get_class_registry ().get_all_class_entries (class_entries);
 
+  /* With --repartitioning, several class names of the object file may be loaded into one class: update it once. */
   for (const cubload::class_entry *class_entry:class_entries)
     {
-      if (!class_entry->is_ignored ())
+      bool is_listed = false;
+
+      if (class_entry->is_ignored ())
 	{
-	  oid_cnt++;
+	  continue;
+	}
+      for (const OID &class_oid:class_oids)
+	{
+	  if (OID_EQ (&class_oid, &class_entry->get_class_oid ()))
+	    {
+	      is_listed = true;
+	      break;
+	    }
+	}
+      if (!is_listed)
+	{
+	  class_oids.push_back (class_entry->get_class_oid ());
 	}
     }
+  oid_cnt = (int) class_oids.size ();
 
   /* start packing result */
   /* buffer_size is (int:number of OIDs) + size of packed OIDs */
@@ -12514,13 +12532,9 @@ sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
       goto end;
     }
   ptr = or_pack_int (buffer, oid_cnt);
-  for (const cubload::class_entry *class_entry:class_entries)
+  for (OID &class_oid:class_oids)
     {
-      if (!class_entry->is_ignored ())
-	{
-	  OID *class_oid = const_cast < OID * > (&class_entry->get_class_oid ());
-	  ptr = or_pack_oid (ptr, class_oid);
-	}
+      ptr = or_pack_oid (ptr, &class_oid);
     }
 
 end:
@@ -13653,7 +13667,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
   ptr = or_unpack_int64 (request, &input_time);
   //if scdc_find_lsa() is called more than once, it should pause running cdc_loginfo_producer_execute() thread
 
-  cdc_log ("%s : input time (%lld)", __func__, input_time);
+  cdc_log ("%s : input time (%lld)", __func__, (long long) input_time);
 
   error_code = cdc_find_lsa (thread_p, &input_time, &start_lsa);
   if (error_code == NO_ERROR || error_code == ER_CDC_ADJUSTED_LSA)
@@ -13684,7 +13698,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
       or_pack_int64 (ptr, input_time);
 
       cdc_log ("%s : reply contains start lsa (%lld|%d), output time (%lld)", __func__, LSA_AS_ARGS (&start_lsa),
-	       input_time);
+	       (long long) input_time);
 
       (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
