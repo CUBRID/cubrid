@@ -3638,23 +3638,14 @@ db_trunc_dbval (DB_VALUE * result, DB_VALUE * value1, DB_VALUE * value2)
 
   switch (type1)
     {
+      /* an integer truncates to integer places in integer arithmetic, whatever its width: a double power of ten
+       * rounds (100001 cut to -5 places came out 99999) and never reaches 0 for a place left of every digit.
+       * Truncating only lowers the magnitude, so the result fits the type it came from. */
     case DB_TYPE_SHORT:
-      {
-	short s1;
-
-	s1 = db_get_short (value1);
-	dtmp = truncate_double (s1, (double) bi2);
-	db_make_short (result, (short) dtmp);
-      }
+      db_make_short (result, (short) truncate_bigint (db_get_short (value1), bi2));
       break;
     case DB_TYPE_INTEGER:
-      {
-	int i1;
-
-	i1 = db_get_int (value1);
-	dtmp = truncate_double (i1, (double) bi2);
-	db_make_int (result, (int) dtmp);
-      }
+      db_make_int (result, (int) truncate_bigint (db_get_int (value1), bi2));
       break;
     case DB_TYPE_BIGINT:
       {

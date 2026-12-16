@@ -110,7 +110,7 @@ struct xasl_state
 extern bool qexec_set_internal_lob_stream_output (xasl_node * xasl, bool to_client);
 extern qfile_list_id *qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt,
 					   const DB_VALUE * dbval_ptr, QUERY_ID query_id);
-extern void qexec_set_expr_share_spec (xasl_node * xasl, access_spec_node * spec);
+extern void qexec_set_expr_share_spec (xasl_node * xasl, access_spec_node * spec, bool filter_on_this_thread);
 extern int qexec_execute_mainblock (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xstate,
 				    UPDDEL_CLASS_INSTANCE_LOCK_INFO * p_class_instance_lock_info);
 extern int qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xstate);

@@ -1252,7 +1252,7 @@ histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histog
     case DB_TYPE_FLOAT:
       key.kind = hist::histogram_key_kind::dbl;
       key.dbl = static_cast<double> (db_get_float (db_val));
-      return true;
+      break;
 
     case DB_TYPE_DOUBLE:
       key.kind = hist::histogram_key_kind::dbl;
@@ -1262,7 +1262,7 @@ histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histog
     case DB_TYPE_MONETARY:
       key.kind = hist::histogram_key_kind::dbl;
       key.dbl = db_get_monetary (db_val)->amount;
-      return true;
+      break;
 
     case DB_TYPE_NUMERIC:
       key.kind = hist::histogram_key_kind::dbl;
@@ -1353,6 +1353,14 @@ histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histog
     }
 
     default:
+      return false;
+    }
+
+  if (key.kind == hist::histogram_key_kind::dbl && std::isnan (key.dbl))
+    {
+      /* NaN has no place on the histogram's ordered axis: a probe with it interpolates to a NaN selectivity,
+       * which every caller -- a comparison, a range, NOT BETWEEN, an equality, a bind fingerprint -- would have to
+       * catch on its own. No key: the caller takes its estimate without a value. */
       return false;
     }
 

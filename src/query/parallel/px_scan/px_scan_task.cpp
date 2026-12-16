@@ -668,7 +668,7 @@ namespace parallel_scan
     /* the agg-expr marking is the clone's unpack's (stx_mark_aggregate_operands) */
     m_scan_id = &m_xasl->spec_list->s_id;
     /* this worker's clone scans its own spec and projects/aggregates its own rows */
-    qexec_set_expr_share_spec (m_xasl, m_xasl->spec_list);
+    qexec_set_expr_share_spec (m_xasl, m_xasl->spec_list, true);
 
     for (xasl_node *dptr = m_xasl->dptr_list; dptr != nullptr; dptr = dptr->next)
       {

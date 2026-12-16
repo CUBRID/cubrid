@@ -5281,7 +5281,7 @@ qexec_hash_gby_agg_tuple_public (THREAD_ENTRY * thread_p, xasl_node * xasl, XASL
 				   output_tuple);
 }
 
-static bool qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, int group_count, int tuple_count);
+static bool qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, INT64 group_count, INT64 tuple_count);
 
 /* ---------------------------------------------------------------------------------------- */
 /* the leftovers of a hash GROUP BY by partition
@@ -5648,7 +5648,7 @@ static int qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_C
  *       across the whole range.
  */
 static float
-qexec_hash_gby_abandon_cutoff (int tuple_count)
+qexec_hash_gby_abandon_cutoff (INT64 tuple_count)
 {
   if (tuple_count <= HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD)
     {
@@ -6100,7 +6100,7 @@ qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
  * asks the same question at the same tuples.
  */
 static bool
-qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, int group_count, int tuple_count)
+qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, INT64 group_count, INT64 tuple_count)
 {
   return (state == HS_ACCEPT_ALL && tuple_count >= HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD
 	  && tuple_count % HASH_AGGREGATE_VH_SELECTIVITY_TUPLE_THRESHOLD == 0
@@ -12034,31 +12034,49 @@ qexec_is_cached_scan_eligible (ACCESS_SPEC_TYPE * specp, SCAN_OPERATION_TYPE sca
 
 /*
  * qexec_set_expr_share_spec () - let the node's projection and aggregate operands read the
- *				  values its data filter computes (expr_compile.h)
+ *				  values its data filter computes (expr_compile.h), or stop them
  *   xasl(in): the node being scanned (may be NULL)
- *   spec(in): the access spec being opened
+ *   spec(in): the access spec just opened
+ *   filter_on_this_thread(in): this thread evaluates spec's data filter on the rows it projects
  *
  * Only when spec is the node's single heap scan and the node has no scan_ptr chain: every
  * row the projection or the aggregates see has then just passed this spec's data filter,
  * and an expression the filter computed for the row is current.  A BUILDVALUE output list
  * is evaluated after the scan, not per row, so only its aggregate operands take part.
+ *
+ * Called once the scan is open, when it is known who runs the filter: a parallel scan runs it on
+ * its workers' clones, and a leader that projects the rows they hand over (row by row) would read
+ * its own filter's slots, never written for them -- the value of the last row the leader filtered
+ * itself, an earlier partition's or execution's.  A partition opens serially or in parallel each
+ * on its own, so the share is set or cleared at every open.
  */
 void
-qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
+qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec, bool filter_on_this_thread)
 {
+  void *share;
+
   if (xasl == NULL || spec == NULL || xasl->spec_list != spec || spec->next != NULL || xasl->scan_ptr != NULL
       || spec->type != TARGET_CLASS || spec->where_pred == NULL)
     {
       return;
     }
+  share = filter_on_this_thread ? spec : NULL;
   if ((xasl->type == BUILDLIST_PROC || xasl->type == HASHBUILD_PROC) && xasl->outptr_list != NULL)
     {
-      xasl->outptr_list->eval_prog_share_spec = spec;
+      xasl->outptr_list->eval_prog_share_spec = share;
     }
   if (xasl->type == BUILDVALUE_PROC && xasl->proc.buildvalue.agg_list != NULL)
     {
-      xasl->proc.buildvalue.agg_list->operand_prog_share_spec = spec;
+      xasl->proc.buildvalue.agg_list->operand_prog_share_spec = share;
     }
+}
+
+/* does the leader of this open scan evaluate its data filter itself (not a parallel scan's workers)? */
+static bool
+qexec_scan_filters_on_this_thread (const SCAN_ID * s_id)
+{
+  return s_id->type != S_PARALLEL_HEAP_SCAN && s_id->type != S_PARALLEL_INDEX_SCAN
+    && s_id->type != S_PARALLEL_LIST_SCAN;
 }
 
 /*
@@ -12086,8 +12104,6 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
   bool mvcc_select_lock_needed = false;
   bool upddel_target_scan = false;
   int error_code = NO_ERROR;
-
-  qexec_set_expr_share_spec (xasl, curr_spec);
 
   if (curr_spec->pruning_type == DB_PARTITIONED_CLASS && !curr_spec->pruned)
     {
@@ -12578,6 +12594,10 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
     }				/* switch */
 
   s_id->scan_immediately_stop = scan_immediately_stop;
+
+  /* now that the scan is open it is known whether this thread runs its filter; the first partition of a
+   * partitioned class opens again below, and decides it again (qexec_init_next_partition ()) */
+  qexec_set_expr_share_spec (xasl, curr_spec, qexec_scan_filters_on_this_thread (s_id));
 
   if (p_mvcc_select_lock_needed)
     {
@@ -17774,6 +17794,9 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
       return S_ERROR;
     }				/* switch (spec->type) */
 
+  /* this partition may scan in parallel where the last one did not, or the other way round */
+  qexec_set_expr_share_spec (xasl, spec, qexec_scan_filters_on_this_thread (&spec->s_id));
+
   if (spec->curent == NULL)
     {
       return S_END;
@@ -18503,11 +18526,12 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
       QEXEC_GBY_ENTRY *e = (len >= 0) ? qexec_gby_cache_find (st, key, len, h) : NULL;
       AGGREGATE_HASH_VALUE *note_val[QEXEC_GBY_EVICT_NOTE];
       int note_slot[QEXEC_GBY_EVICT_NOTE];
-      int n_note = 0, groups_before, evicted;
+      int n_note = 0, evicted;
+      INT64 groups_before;
       bool new_group;
       HENTRY_PTR he;
       unsigned int before;
-      int tuples_before;
+      INT64 tuples_before;
 
       if (len >= 0)
 	{

@@ -97,8 +97,8 @@ namespace cubquery
 
     /* runtime statistics stuff */
     int hash_size;		/* hash table size */
-    int group_count;		/* groups processed in hash table */
-    int tuple_count;		/* tuples processed in hash table */
+    INT64 group_count;		/* groups processed in hash table */
+    INT64 tuple_count;		/* tuples processed in hash table (one table can take more than 2^31 rows) */
     unsigned int evictions;	/* groups the table freed so far (an LRU eviction at its budget, or the dump of an
 				 * abandon): a generation the page batch's key cache compares to its own */
 
