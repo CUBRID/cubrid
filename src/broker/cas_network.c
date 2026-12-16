@@ -563,6 +563,7 @@ void
 net_session_reset (void)
 {
   net_error_flag = 0;
+  unset_net_timeout_flag ();
   net_timeout = NET_DEFAULT_TIMEOUT;
 }
 

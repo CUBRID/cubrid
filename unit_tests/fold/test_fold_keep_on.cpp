@@ -85,6 +85,16 @@ namespace
 	  }
 	done += l.rfind ("DONE", 0) == 0;
       }
+    // a server that crashed ends the session too, and its cub_master starts it again before the reconnect unless
+    // the host is loaded: the crash record is the only sign of it
+    const fs::path dumps = R ().dir / "log" / "coredump";
+    if (fs::exists (dumps))
+      {
+	for (const auto &dump : fs::directory_iterator (dumps))
+	  {
+	    ADD_FAILURE () << "the server crashed: " << read_file (dump.path ());
+	  }
+      }
     return line + " " + std::to_string (done);
   }
 
