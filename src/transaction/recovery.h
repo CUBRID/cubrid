@@ -215,9 +215,14 @@ typedef enum
   RVHF_BESTSPACE_MAP_LINK = 147,
   RVBT_2PC_UNIQUE_STATS = 148,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
   RVSP_2PC_SAVED_SPACES = 149,	/* redo-only, pageless: space saved for undo by a transaction about to prepare (2PC) */
+  RVHF_SERIAL_UPDATE_PARTIAL = 150,	/* redo-only: the bytes a serial row write changes when it does not replicate */
 
-  RVDK_DELETE_VOLUME = 150,
-  RVDK_UNLINK_VOLUME = 151,	/* undo only: bring the restored link of the previous volume to disk */
+  /* Replication-only record. The target WAL record is still RVOOS_INSERT; this tag preserves
+   * FILE_INTERNAL_LOB as the replica-side destination. Append-only on-disk value. */
+  RVREPL_INTERNAL_LOB_INSERT = 151,
+
+  RVDK_DELETE_VOLUME = 152,
+  RVDK_UNLINK_VOLUME = 153,	/* undo only: bring the restored link of the previous volume to disk */
 
   RV_LAST_LOGID = RVDK_UNLINK_VOLUME,
 
