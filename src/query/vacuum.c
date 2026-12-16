@@ -3835,7 +3835,7 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
        * precede the block's oldest visible MVCCID (prior_update_header_mvcc_info does not lower the oldest to it).
        * The dropped-file check above still finds the heap dropped for it: the dropped-file MVCCID is mvcc_next_id at
        * the drop, which follows the UPDATE's MVCCID, and dropped-file entries are cleaned up only in SA_MODE after
-       * every block is vacuumed. */
+       * every block is vacuumed, or by emergency_patchlog -r, after which the log has no record older than a drop. */
       if (MVCC_ID_FOLLOW_OR_EQUAL (mvccid, threshold_mvccid)
 	  || (MVCC_ID_PRECEDES (mvccid, data->oldest_visible_mvccid)
 	      && log_record_data.rcvindex != RVOOS_NOTIFY_VACUUM) || MVCC_ID_PRECEDES (data->newest_mvccid, mvccid))
@@ -9059,7 +9059,8 @@ vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p)
 }
 
 //
-// vacuum_empty_dropped_files () - remove every entry of dropped files, with the log record of their cleanup.
+// vacuum_empty_dropped_files () - remove every entry of dropped files, with the log record of their cleanup. a page
+//                                 that cannot be read ends the chain: the link to it is cut.
 //
 // return                  : error code
 // thread_p (in)           : thread entry
@@ -9070,7 +9071,9 @@ static int
 vacuum_empty_dropped_files (THREAD_ENTRY * thread_p, const VFID * dropped_files_vfid, int *n_removed)
 {
   VPID vpid = VPID_INITIALIZER;
+  VPID null_vpid = VPID_INITIALIZER;
   VACUUM_DROPPED_FILES_PAGE *page = NULL;
+  VACUUM_DROPPED_FILES_PAGE *next_page = NULL;
   INT16 removed_entries[VACUUM_DROPPED_FILES_MAX_PAGE_CAPACITY];
   INT16 n_page_entries, i;
   LOG_CRUMB redo_crumbs[2];
@@ -9086,40 +9089,56 @@ vacuum_empty_dropped_files (THREAD_ENTRY * thread_p, const VFID * dropped_files_
       return error_code;
     }
 
-  while (!VPID_ISNULL (&vpid))
+  page = vacuum_fix_dropped_entries_page (thread_p, &vpid, PGBUF_LATCH_WRITE);
+  if (page == NULL)
     {
-      page = vacuum_fix_dropped_entries_page (thread_p, &vpid, PGBUF_LATCH_WRITE);
-      if (page == NULL)
-	{
-	  ASSERT_ERROR_AND_SET (error_code);
-	  return error_code;
-	}
-      vpid = page->next_page;
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
 
+  while (page != NULL)
+    {
       n_page_entries = page->n_dropped_files;
-      if (n_page_entries == 0)
+      if (n_page_entries > 0)
 	{
-	  vacuum_unfix_dropped_entries_page (thread_p, page);
-	  continue;
+	  // from the last entry, the order in which vacuum_cleanup_dropped_files () logs the entries it removes
+	  for (i = 0; i < n_page_entries; i++)
+	    {
+	      removed_entries[i] = n_page_entries - 1 - i;
+	    }
+	  redo_crumbs[0].data = &n_page_entries;
+	  redo_crumbs[0].length = sizeof (n_page_entries);
+	  redo_crumbs[1].data = removed_entries;
+	  redo_crumbs[1].length = n_page_entries * sizeof (removed_entries[0]);
+	  addr.vfid = dropped_files_vfid;
+	  addr.pgptr = (PAGE_PTR) page;
+	  addr.offset = 0;
+	  log_append_redo_crumbs (thread_p, RVVAC_DROPPED_FILE_CLEANUP, &addr, 2, redo_crumbs);
+
+	  page->n_dropped_files = 0;
+	  *n_removed += n_page_entries;
+	  vacuum_set_dirty_dropped_entries_page (thread_p, page, DONT_FREE);
 	}
 
-      // from the last entry, the order in which vacuum_cleanup_dropped_files () logs the entries it removes
-      for (i = 0; i < n_page_entries; i++)
+      next_page = NULL;
+      vpid = page->next_page;
+      if (!VPID_ISNULL (&vpid))
 	{
-	  removed_entries[i] = n_page_entries - 1 - i;
+	  // a crash that lost the log can leave a link to a page that never reached the disk
+	  next_page = (VACUUM_DROPPED_FILES_PAGE *) pgbuf_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED,
+							       PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+	  if (next_page != NULL && pgbuf_get_page_ptype (thread_p, (PAGE_PTR) next_page) != PAGE_DROPPED_FILES)
+	    {
+	      vacuum_unfix_dropped_entries_page (thread_p, next_page);
+	    }
+	  if (next_page == NULL)
+	    {
+	      er_clear ();
+	      vacuum_dropped_files_set_next_page (thread_p, page, &null_vpid);
+	    }
 	}
-      redo_crumbs[0].data = &n_page_entries;
-      redo_crumbs[0].length = sizeof (n_page_entries);
-      redo_crumbs[1].data = removed_entries;
-      redo_crumbs[1].length = n_page_entries * sizeof (removed_entries[0]);
-      addr.vfid = dropped_files_vfid;
-      addr.pgptr = (PAGE_PTR) page;
-      addr.offset = 0;
-      log_append_redo_crumbs (thread_p, RVVAC_DROPPED_FILE_CLEANUP, &addr, 2, redo_crumbs);
-
-      page->n_dropped_files = 0;
-      *n_removed += n_page_entries;
-      vacuum_set_dirty_dropped_entries_page (thread_p, page, FREE);
+      vacuum_unfix_dropped_entries_page (thread_p, page);
+      page = next_page;
     }
 
   return NO_ERROR;
@@ -9130,6 +9149,7 @@ vacuum_empty_dropped_files (THREAD_ENTRY * thread_p, const VFID * dropped_files_
 //                                           blocks of vacuum data name pages of the old log, which no longer exist;
 //                                           the records they cover stay unvacuumed. the entries of dropped files hold
 //                                           MVCC IDs of the old log, which the MVCC IDs of the new log would precede.
+//                                           a page of either chain that cannot be read ends the chain there.
 //
 // return                  : error code
 // thread_p (in)           : thread entry
@@ -9151,8 +9171,9 @@ vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacu
   int n_entries = 0;
   int n_freed_pages = 0;
   int n_dropped_files = 0;
-  int save_tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  int save_tran_index = thread_p->tran_index;
   bool is_worker_claimed = false;
+  bool is_chain_cut = false;
 
   if (VFID_ISNULL (vacuum_data_vfid))
     {
@@ -9186,11 +9207,19 @@ vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacu
   next_vpid = first_page->next_page;
   while (!VPID_ISNULL (&next_vpid))
     {
-      data_page = vacuum_fix_data_page (thread_p, &next_vpid);
+      // a crash that lost the log can leave a link to a page that never reached the disk: the walk ends there, and
+      // the init of the first page below cuts the chain
+      data_page = (VACUUM_DATA_PAGE *) pgbuf_fix (thread_p, &next_vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_WRITE,
+						  PGBUF_UNCONDITIONAL_LATCH);
+      if (data_page != NULL && pgbuf_get_page_ptype (thread_p, (PAGE_PTR) data_page) != PAGE_VACUUM_DATA)
+	{
+	  vacuum_unfix_data_page (thread_p, data_page);
+	}
       if (data_page == NULL)
 	{
-	  ASSERT_ERROR_AND_SET (error_code);
-	  goto error;
+	  er_clear ();
+	  is_chain_cut = true;
+	  break;
 	}
       n_entries += data_page->index_free - MAX (data_page->index_unvacuumed, 0);
       page_vpid = next_vpid;
@@ -9216,19 +9245,20 @@ vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacu
 	}
     }
 
-  // the first page stays, without blocks and without a last blockid, like a new database
+  // the first page stays, without blocks and without a last blockid, as after copydb
   vacuum_init_data_page_with_last_blockid (thread_p, first_page, VACUUM_NULL_LOG_BLOCKID);
 
   log_sysop_commit (thread_p);
   if (is_worker_claimed)
     {
       thread_p->retire_system_worker ();
-      LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_tran_index);
+      thread_p->tran_index = save_tran_index;
     }
 
   vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_DROPPED_FILES, "Reset vacuum data page %d|%d, lsa %lld|%d, "
-		 "after the log was created again: dropped %d blocks, freed %d pages, removed %d dropped files",
-		 PGBUF_PAGE_STATE_ARGS ((PAGE_PTR) first_page), n_entries, n_freed_pages, n_dropped_files);
+		 "after the log was created again: dropped %d blocks, freed %d pages%s, removed %d dropped files",
+		 PGBUF_PAGE_STATE_ARGS ((PAGE_PTR) first_page), n_entries, n_freed_pages,
+		 is_chain_cut ? " up to a page that cannot be read" : "", n_dropped_files);
 
   vacuum_unfix_data_page (thread_p, first_page);
 
@@ -9239,7 +9269,7 @@ error:
   if (is_worker_claimed)
     {
       thread_p->retire_system_worker ();
-      LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_tran_index);
+      thread_p->tran_index = save_tran_index;
     }
   vacuum_unfix_data_page (thread_p, first_page);
   return error_code;
