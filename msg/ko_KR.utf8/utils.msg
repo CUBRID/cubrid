@@ -332,12 +332,12 @@ copydb: 데이터베이스 복사.\n\
       --server-name=HOST          서버 호스트 이름; 기본값: 현재 호스트 이름\n\
   -F, --file-path=PATH            데이터베이스가 저장되는 디렉터리 경로; 기본값: 현재 디렉터리\n\
   -L, --log-path=PATH             로그 볼륨이 저장되는 디렉터리 경로; 기본값: <file-path>\n\
-  -B, --lob-base-path=PATH        LOB 파일이 저장되는 디렉토리 경로; 기본값: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    LOB 파일이 저장되는 디렉토리 경로; 기본값: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH 확장 볼륨이 저장되는 디렉터리 경로; 기본값: 데이터베이스 저장 디렉터리 경로 또는 control-file에 주어진 경로\n\
   -i, --control-file=FILE         여러 개의 볼륨들이 각각 저장되는 디렉터리 경로를 지정하는 제어 파일; 기본값: 없음\n\
   -r, --replace                   같은 이름의 데이터베이스가 존재하면 덮어쓰기; 기본값: 덮어쓰기 안함\n\
   -d, --delete-source             복사 후 원본 데이터베이스 삭제; 기본값: 삭제 안함\n\
-      --copy-lob-path             원본 데이터베이스의 LOB 파일 디렉터리 경로를 복사. -B 옵션과 같이 사용할 수 없음; 기본값: 복사 안함\n
+      --copy-lobfile-path         원본 데이터베이스의 LOB 파일 디렉터리 경로를 복사. -B 옵션과 같이 사용할 수 없음; 기본값: 복사 안함\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -366,7 +366,7 @@ createdb: 데이터베이스 생성.\n\
       --comment=COMMENT               데이터베이스에 관한 설명; 기본값: 없음\n\
   -F, --file-path=PATH                데이터베이스가 생성되는 디렉터리 경로; 기본값: 현재 디렉터리\n\
   -L, --log-path=PATH                 로그 볼륨이 저장되는 디렉터리 경로; 기본값: <file-path>\n\
-  -B, --lob-base-path=PATH            LOB 파일이 저장되는 디렉터리 경로; 기본값: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        LOB 파일이 저장되는 디렉터리 경로; 기본값: <file-path>/lobfile\n\
       --server-name=HOST              서버 호스트 이름; 기본값: 현재 호스트\n\
   -r, --replace                       같은 이름의 데이터베이스가 존재하면 덮어쓰기; 기본값: 덮어쓰기 안함\n\
       --more-volume-file=FILE         추가로 확장될 볼륨에 대한 제어 파일\n\
@@ -532,7 +532,11 @@ loaddb: 데이터베이스에 객체 및 스키마 적재\n\
                                  CUBRID 11.2 전 버전에서 생성된 파일을 불러오기 위함.\n\
       --schema-file-list=FILE    이 파일의 내용은 loaddb에서 사용할 스키마 파일 이름 목록이다.\n\
                                  loaddb는 위에서부터 순차적으로 실행된다.\n\
-                                 경고: -s 옵션과 함께 사용 할 수 없습니다.\n
+                                 경고: -s 옵션과 함께 사용 할 수 없습니다.\n\
+      --repartitioning[=LIST]    데이터 파일의 파티션 행을 데이터베이스의 해당 테이블에 적재하여\n\
+                                 그 테이블의 파티션으로 다시 분배한다. 모든 테이블에 적용하거나,\n\
+                                 --repartitioning=LIST로 쉼표로 구분한 LIST의 테이블과\n\
+                                 파티션 이름(TABLE__p__PARTITION)에만 적용한다.\n
 
 
 128 이 빌드가 읽을 수 없는 바이너리 형식으로 기록된 오브젝트 파일입니다: 형식 버전 %1$d, %2$d 비트, 바이트 순서 %3$d 이며, 이 빌드는 형식 버전 %4$d 또는 %5$d, %6$d 비트, 바이트 순서 %7$d 를 읽을 수 있습니다.\n
@@ -575,7 +579,9 @@ unloaddb: 데이터베이스에서 스키마와 객체를 언로드\n\
       --latest-image          오브젝트 (객체)를 언로드할 때, 데이터 볼륨의 최신 이미지를 언로드합니다. 이 과정에서 로그 볼륨은 참조되지 않으며, MVCC는 무시됩니다.\n\
                               커밋되지않은 데이터와 제거되었지만 배큠되지 않은 데이터가 포함될 수 있습니다; 기본 값: 사용 안 함\n\
       --data-format=NUMBER    0: 텍스트, 1: 바이너리, 2: LZ4로 압축한 바이너리; 기본값: 0\n\
-  -t, --thread-count=COUNT    사용할 스레드 개수를 지정; 기본값: 1 최대값: 127\n\
+      --read-ahead-sectors=NUMBER 서버가 테이블을 읽으면서 미리 읽는 섹터(섹터당 64페이지) 수의 상한; 서버가 그 안에서 거리를 조정함; 0: 미리 읽지 않음; 기본값: 32 최대값: 32\n\
+      --fetcher-count=COUNT   -t 중에서 테이블의 행을 병렬로 가져오는 연결 수의 상한; -C와 함께 사용; 0: 상한 없음; 기본값: 0 최대값: 8\n\
+  -t, --thread-count=COUNT    행을 가져오고 변환하는 스레드 개수, 테이블 크기와 데이터 형식에 따라 나누어 씀; 기본값: 1 최대값: 127\n\
       --enhanced-estimates    언로드할 테이블의 정확한 레코드 건수 수집; 기본값 : 미적용\n\
   -v, --verbose               많은 상태 메시지를 출력; 기본값: 출력 안 함\n\
       --use-delimiter         식별자 처음과 끝에 '"' 사용; 기본값: 사용 안 함\n\
@@ -849,6 +855,8 @@ $set 23 MSGCAT_UTIL_SET_MIGDB
 $set 24 MSGCAT_UTIL_SET_DIAGDB
 15 출력 파일 '%1$s'을 열 수 없습니다.\n
 16 알 수 없는 클래스 "%1$s"\n
+17 \n모든 답을 입력받기 전에 입력이 끝났습니다.\n
+18 \n잘못된 답 '%1$s'입니다.\n
 60 \
 diagdb: 데이터베이스 정보 덤프\n\
 사용법: %1$s diagdb [옵션] <데이터베이스 이름>\n\
@@ -1157,7 +1165,22 @@ valid options:\n\
   -s, --summary                질의정보 및 락 정보 생략\n\
       --sort-key=COLUMN_NUMBER 정렬할 컬럼번호; 기본값 : 1\n\
       --reverse                내림차순 정렬수행; 기본값 : 오름차순 정렬\n\
-      --dba-password=PASS      DBA 비밀번호. 서버 호스트나 HA 노드가 아닌 곳에서 실행하면 필요하며, 지정하지 않으면 터미널에서 입력받습니다.\n
+      --dba-password=PASS      DBA 비밀번호. 서버 호스트나 HA 노드가 아닌 곳에서 실행하면 필요하며, 지정하지 않으면 터미널에서 입력받습니다.\n\
+  -g, --global                 분산(2PC) 트랜잭션 정보를 대신 출력: prepare된 브랜치와\n\
+                               DBLink 코디네이터가 아직 전달하지 못한 결정\n
+61 분산 트랜잭션 브랜치 (참가자):\n
+62 Tran index        State       Conn       Format id  GTRID         BQUAL         Prepared at          Elapsed(s)  User name        Host name        Program name\n
+63 ---------------------------------------------------------------------------------------------------------------------------------------------------------------\n
+64 %1$4d%2$-12s  %3$-10s  %4$-9s  %5$9s  %6$-12s  %7$-12s  %8$-19s  %9$10s  %10$-15s  %11$-15s  %12$s\n
+65 2PC 진행 중인 분산 트랜잭션 (코디네이터):\n
+66 Tran index        GTRID         BQUAL     User name        Connection URL\n
+67 -----------------------------------------------------------------------------------------------------------------\n
+68 %1$4d%2$-12s  %3$-12d  %4$-8d  %5$-15s  %6$s\n
+69 전달되지 않은 2PC 결정 (코디네이터):\n
+70 GTRID         BQUAL     Decision  Status   Queued at            Failures  Last failure at      User name        Connection URL                            Last error\n
+71 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n
+72 %1$-12d  %2$-8d  %3$-8s  %4$-7s  %5$-19s  %6$8d  %7$-19s  %8$-15s  %9$-40s  %10$s\n
+73 분산 트랜잭션이 없습니다\n
 
 $set 51 MSGCAT_UTIL_SET_GEN_TZ
 59 유효하지 않은 생성 모드가 지정되었습니다.\n
@@ -1202,6 +1225,7 @@ $set 53 MSGCAT_UTIL_SET_RESTORESLAVE
 21 데이터베이스 복원이 완료되었으나, 관련 정보 초기화 실패했습니다. (데이터베이스 생성 시간='%1$s', 페이지=%2$lld, 오프셋=%3$d)\n
 22 데이터베이스나 호스트가 HA 구성되어 있지 않습니다.\n
 23 유효하지 않은 백업 소스 노드 값 '%1$s' 입니다.\n
+24 경고: db_ha_apply_info에 마스터 '%1$s'의 행이 없습니다. applylogdb가 복사된 로그의 끝부터 반영하므로, 백업 뒤 그 시점까지 마스터에서 바뀐 내용은 반영되지 않습니다.\n
 60 \
 restoreslave: 슬레이브 데이터베이스 복원.\n\
 usage: %1$s restoreslave [옵션] database-name\n\

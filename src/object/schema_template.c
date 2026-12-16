@@ -78,7 +78,8 @@ static int smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAIN
 					   const int *attr_prefix_length, SM_FOREIGN_KEY_INFO * fk_info,
 					   char *shared_cons_name, SM_PREDICATE_INFO * filter_index,
 					   SM_FUNCTION_INFO * function_index, const char *comment,
-					   SM_INDEX_STATUS index_status);
+					   SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
+					   const DB_DATETIME * updated_time);
 static int smt_set_attribute_orig_default_value (SM_ATTRIBUTE * att, DB_VALUE * new_orig_value,
 						 DB_DEFAULT_EXPR * default_expr);
 static int smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constraint_name,
@@ -1068,6 +1069,12 @@ smt_add_attribute_any (SM_TEMPLATE * template_, const char *name, const char *do
       goto error_exit;
     }
 
+  if (name_space == ID_SHARED_ATTRIBUTE && TP_IS_LOB_FAMILY_TYPE (TP_DOMAIN_TYPE (domain)))
+    {
+      ERROR1 (error_code, ER_SM_DEFAULT_NOT_ALLOWED, domain->type->name);
+      goto error_exit;
+    }
+
   if (TP_DOMAIN_TYPE (domain) == DB_TYPE_OBJECT)
     {
       error_code = check_domain_class_type (template_, domain->class_mop);
@@ -1333,8 +1340,7 @@ smt_set_attribute_default (SM_TEMPLATE * template_, const char *name, int class_
   error = smt_find_attribute (template_, name, class_attribute, &att);
   if (error == NO_ERROR)
     {
-      if ((att->type->id == DB_TYPE_BLOB || att->type->id == DB_TYPE_CLOB) && proposed_value
-	  && !DB_IS_NULL (proposed_value))
+      if (TP_IS_LOB_FAMILY_TYPE (att->type->id) && proposed_value && !DB_IS_NULL (proposed_value))
 	{
 	  ERROR1 (error, ER_SM_DEFAULT_NOT_ALLOWED, att->type->name);
 	  return error;
@@ -1538,13 +1544,17 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
  *   filter_index(in):
  *   function_index(in)
  *   comment(in):
+ *   created_time(in): created_time of the index that this one replaces; NULL for a new index
+ *   updated_time(in): updated_time of the index that this one replaces when the statement does not name the index;
+ *		       NULL otherwise
  */
 static int
 smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type, const char *constraint_name,
 				SM_ATTRIBUTE ** atts, const int *asc_desc, const int *attr_prefix_length,
 				SM_FOREIGN_KEY_INFO * fk_info, char *shared_cons_name, SM_PREDICATE_INFO * filter_index,
 				SM_FUNCTION_INFO * function_index, int options, const char *comment,
-				SM_INDEX_STATUS index_status)
+				SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
+				const DB_DATETIME * updated_time)
 {
   int error = NO_ERROR;
   DB_VALUE cnstr_val, current_datetime;
@@ -1561,9 +1571,9 @@ smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type
       goto end;
     }
 
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
+  error = db_get_statement_datetime (&current_datetime);
+  if (error != NO_ERROR)
     {
-      ERROR1 (error, ER_SM_CONSTRAINT_EXISTS, constraint_name);
       goto end;
     }
 
@@ -1584,6 +1594,8 @@ smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type
   con.shared_cons_name = NULL;
   con.index_type = SM_BTREE_TYPE;
   con.options = options;
+  con.created_time = (created_time != NULL) ? *created_time : *db_get_datetime (&current_datetime);
+  con.updated_time = (updated_time != NULL) ? *updated_time : *db_get_datetime (&current_datetime);
 
   if (classobj_put_index (&template_->properties, &con, NULL, fk_info, shared_cons_name, true) != NO_ERROR)
     {
@@ -1972,6 +1984,29 @@ smt_check_index_exist (SM_TEMPLATE * template_, char **out_shared_cons_name, DB_
 }
 
 
+/*
+ * smt_histogram_lookup_error () - the error of a _db_histogram lookup that returned no object
+ *
+ * return: NO_ERROR when the row does not exist, the error the lookup failed with otherwise
+ *
+ * Note: the lookups clear the warning of a key that is not there themselves (db_find_multi_unique_catalog (),
+ *	 db_find_multi_unique_for_update ()), so no error is left for it. A key that was found whose row another
+ *	 transaction has deleted since comes back as the warning ER_HEAP_UNKNOWN_OBJECT: that row does not exist
+ *	 either, and the lock-free lookup meets it whenever a DROP HISTOGRAM commits in between.
+ */
+static int
+smt_histogram_lookup_error (void)
+{
+  int error = er_errid ();
+
+  if (error == ER_OBJ_OBJECT_NOT_FOUND || error == ER_HEAP_UNKNOWN_OBJECT)
+    {
+      er_clear ();
+      error = NO_ERROR;
+    }
+  return error;
+}
+
 int
 smt_check_histogram_exist (MOP classop, const char *attr_name)
 {
@@ -2008,6 +2043,8 @@ smt_check_histogram_exist (MOP classop, const char *attr_name)
       error = ER_LC_CLASSNAME_EXIST;
       goto end;
     }
+  /* no object is "no such row" only when the lookup found no key; any other error is the caller's to see */
+  error = smt_histogram_lookup_error ();
 end:
   return error;
 }
@@ -2042,6 +2079,13 @@ smt_check_histogram_exist_and_delete (MOP classop, const char *attr_name, bool n
   AU_RESTORE (au_save);
   if (histogram_obj == NULL)
     {
+      /* the lookup takes the row's X lock: a lock timeout or a deadlock victim also comes back as no object, and
+       * calling that "no histogram" would hide it behind ER_LC_UNKNOWN_CLASSNAME, or behind success */
+      error = smt_histogram_lookup_error ();
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
       if (!no_error_if_not_found)
 	{
 	  error = ER_LC_UNKNOWN_CLASSNAME;
@@ -2084,7 +2128,7 @@ smt_add_histogram (MOP classop, const char *attr_name, int bucket_count, bool wi
   histogram_class = sm_find_class (CT_HISTOGRAM_NAME);
   if (histogram_class == NULL)
     {
-      error = ER_QPROC_DB_SERIAL_NOT_FOUND;
+      error = ER_BO_MISSING_OR_INVALID_CATALOG;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
       goto end;
     }
@@ -2173,12 +2217,16 @@ end:
  *   function_index(in): function index info
  *   comment(in): constraint comment
  *   index_status(in):
+ *   created_time(in): created_time of the index that this one replaces; NULL for a new index
+ *   updated_time(in): updated_time of the index that this one replaces when the statement does not name the index;
+ *		       NULL otherwise
  */
 int
 smt_add_constraint (SM_TEMPLATE * template_, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
 		    const char **att_names, const int *asc_desc, const int *attrs_prefix_length, int class_attribute,
 		    SM_FOREIGN_KEY_INFO * fk_info, SM_PREDICATE_INFO * filter_index, SM_FUNCTION_INFO * function_index,
-		    const char *comment, SM_INDEX_STATUS index_status)
+		    const char *comment, SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
+		    const DB_DATETIME * updated_time)
 {
   int error = NO_ERROR;
   SM_ATTRIBUTE **atts = NULL;
@@ -2402,7 +2450,8 @@ smt_add_constraint (SM_TEMPLATE * template_, DB_CONSTRAINT_TYPE constraint_type,
       /* Add the constraint. */
       error = smt_add_constraint_to_property (template_, SM_MAP_INDEX_ATTFLAG_TO_CONSTRAINT (constraint),
 					      constraint_name, atts, asc_desc, attrs_prefix_length, fk_info,
-					      shared_cons_name, filter_index, function_index, 0, comment, index_status);
+					      shared_cons_name, filter_index, function_index, 0, comment, index_status,
+					      created_time, updated_time);
       if (error != NO_ERROR)
 	{
 	  goto error_return;
@@ -2437,7 +2486,7 @@ smt_add_constraint (SM_TEMPLATE * template_, DB_CONSTRAINT_TYPE constraint_type,
 	{
 	  ERROR0 (error, ER_SM_INVALID_CONSTRAINT);
 	}
-      else if (atts[0]->type->id == DB_TYPE_BLOB || atts[0]->type->id == DB_TYPE_CLOB)
+      else if (TP_IS_LOB_FAMILY_TYPE (atts[0]->type->id))
 	{
 	  ERROR1 (error, ER_SM_NOT_NULL_NOT_ALLOWED, atts[0]->type->name);
 	}
@@ -2471,6 +2520,39 @@ error_return:
     }
 
   return (error);
+}
+
+/*
+ * smt_add_foreign_key() - Adds a foreign key constraint to a template.
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   template(in/out): schema template
+ *   constraint_name(in): constraint name
+ *   att_names(in): array of attribute names
+ *   ref_class(in): name of the referenced class
+ *   ref_attrs(in): array of the referenced attribute names
+ *   delete_action(in): ON DELETE action
+ *   update_action(in): ON UPDATE action
+ *   comment(in): constraint comment
+ *   created_time(in): created_time of the foreign key that this one replaces; NULL for a new foreign key
+ *   updated_time(in): updated_time of the foreign key that this one replaces; NULL for a new foreign key
+ */
+int
+smt_add_foreign_key (SM_TEMPLATE * template_, const char *constraint_name, const char **att_names,
+		     const char *ref_class, const char **ref_attrs, SM_FOREIGN_KEY_ACTION delete_action,
+		     SM_FOREIGN_KEY_ACTION update_action, const char *comment, const DB_DATETIME * created_time,
+		     const DB_DATETIME * updated_time)
+{
+  SM_FOREIGN_KEY_INFO fk_info;
+
+  fk_info.ref_class = ref_class;
+  fk_info.ref_attrs = ref_attrs;
+  fk_info.delete_action = delete_action;
+  fk_info.update_action = update_action;
+  fk_info.is_dropped = false;
+  fk_info.ref_match_option = SM_FK_MATCH_NONE;
+
+  return smt_add_constraint (template_, DB_CONSTRAINT_FOREIGN_KEY, constraint_name, att_names, NULL, NULL, 0,
+			     &fk_info, NULL, NULL, comment, SM_NORMAL_INDEX, created_time, updated_time);
 }
 
 /* TEMPLATE METHOD FUNCTIONS */

@@ -2083,7 +2083,7 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
 	{
 	  if (er_errid () != ER_INTERRUPTED)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 2, 0, vol_id);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 2, 0, vol_label_p);
 	    }
 
 	  fileio_dismount (thread_p, vol_fd);
@@ -2125,7 +2125,8 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
     }
   else
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 2, vol_label_p, db_full_name_p);
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, vol_label_p, db_full_name_p,
+			   er_get_msglog_filename ());
     }
 
   free_and_init (malloc_io_page_p);
@@ -2226,8 +2227,12 @@ fileio_expand_to (THREAD_ENTRY * thread_p, VOLID vol_id, DKNPAGES size_npages, D
 #if defined(WINDOWS) && defined(SERVER_MODE)
   pthread_mutex_unlock (io_mutex);
 #endif /* WINDOWS && SERVER_MODE */
-  /* safe-guard: current size is rounded to IO_PAGESIZE... unless it crashed during an expand */
-  assert (!LOG_ISRESTARTED () || (current_size % IO_PAGESIZE) == 0);
+  /* The size is not always a multiple of IO_PAGESIZE, also while the server runs. The pages of an expansion go
+   * through the double write buffer, so the file grows after the expansion returned, when the flush thread appends
+   * them; a buffered write moves the file size a file system page at a time, and the lseek () above of the next
+   * expansion of the volume may see the size in the middle of an IO page (CBRD-28812). A crash during an expansion
+   * leaves a part of a page at the end too, which the first expansion after the restart sees. start_pageid below
+   * rounds the size down, so the page that was being written is initialized again, with the same contents. */
 
   /* compute new size */
   new_size = ((size_t) size_npages) * IO_PAGESIZE;
@@ -2690,6 +2695,7 @@ start:
     {
       if (fstat (vol_fd, &stat_buf) != 0)
 	{
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, vol_label_p);
 	  fileio_close (vol_fd);
 	  return NULL_VOLDES;
 	}
@@ -2701,6 +2707,7 @@ start:
   if (vol_id >= LOG_DBFIRST_VOLID && prm_get_integer_value (PRM_ID_DATA_FILE_ADVISE) != 0)
     {
       int advise_flag = 0;
+      int advise_error;
       off_t amount = 0;		/* entire volume */
       switch (prm_get_integer_value (PRM_ID_DATA_FILE_ADVISE))
 	{
@@ -2724,9 +2731,13 @@ start:
 	  break;
 	}
 
-      if (posix_fadvise (vol_fd, 0, amount, advise_flag) != 0)
+      advise_error = posix_fadvise (vol_fd, 0, amount, advise_flag);
+      if (advise_error != 0)
 	{
+	  /* posix_fadvise () returns the error number instead of setting errno */
+	  errno = advise_error;
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, vol_label_p);
+	  fileio_close (vol_fd);
 	  return NULL_VOLDES;
 	}
     }
@@ -2747,6 +2758,7 @@ start:
 	  /* may need to reopen the file */
 	  if (fstat (vol_fd, &stat_buf) != 0)
 	    {
+	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, vol_label_p);
 	      fileio_dismount (thread_p, vol_fd);
 	      return NULL_VOLDES;
 	    }
@@ -4215,6 +4227,7 @@ fileio_synchronize_directory (THREAD_ENTRY * thread_p, const char *label)
   fd = fileio_open (path, O_RDONLY, FILEIO_DISK_PROTECTION_MODE);
   if (fd == NULL_VOLDES)
     {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, path);
       return ER_FAILED;
     }
   if (fileio_synchronize (thread_p, fd, path, true) == NULL_VOLDES)
@@ -4766,7 +4779,8 @@ fileio_rename (VOLID vol_id, const char *old_label_p, const char *new_label_p)
 #if defined(CUBRID_DEBUG)
   if (fileio_get_volume_descriptor (vol_id) != NULL_VOLDES)
     {
-      er_log_debug (ARG_FILE_LINE, "io_rename: SYSTEM ERROR..The volume %s must be dismounted to rename a volume...");
+      er_log_debug (ARG_FILE_LINE, "io_rename: SYSTEM ERROR..The volume %s must be dismounted to rename a volume...",
+		    old_label_p);
       return NULL;
     }
 #endif /* CUBRID_DEBUG */
@@ -6501,13 +6515,16 @@ fileio_lob_remove_dir (char *path)
 }
 
 /*
- * fileio_lob_remove_matching_dir () - Remove LOB subdirectories whose names contain the given keyword by calling
+ * fileio_lob_remove_matching_dir () - Remove LOB subdirectories whose names match the given keyword by calling
  *                                    fileio_lob_remove_dir().
  *
  * return: error code.
- * keyword (in): keyword (in): A keyword representing part or all of a directory name
- *               to be removed under the LOB path.
- *               Examples include an HFID (attrid) or a temporary directory name ("ces").
+ * keyword (in): If the keyword ends in '_', every directory under the LOB path whose name starts with it is removed
+ *               (e.g. the table-level keyword "<h>_<v>_<f>_", or the temporary dir keyword "ces_").
+ *               Otherwise only the directory with exactly that name is removed (e.g. "<h>_<v>_<f>_<a>").
+ *
+ * Note: A prefix match on an attribute-level name would also remove the directories of other attributes of the
+ *       table whose names start with it.
  */
 int
 fileio_lob_remove_matching_dir (const char *keyword)
@@ -6518,6 +6535,8 @@ fileio_lob_remove_matching_dir (const char *keyword)
   struct stat statbuf;
   char sub_path[PATH_MAX];
   int result = 0;
+  size_t keyword_len = strlen (keyword);
+  bool is_prefix_match = keyword_len > 0 && keyword[keyword_len - 1] == '_';
 
   dir_p = opendir (es_base_dir);
   if (dir_p == NULL)
@@ -6537,7 +6556,8 @@ fileio_lob_remove_matching_dir (const char *keyword)
 	  continue;
 	}
 
-      if (strncmp (dir_entry->d_name, keyword, strlen (keyword)) == 0)
+      if (is_prefix_match ? strncmp (dir_entry->d_name, keyword, keyword_len) == 0
+	  : strcmp (dir_entry->d_name, keyword) == 0)
 	{
 #if defined (__GNUC__)
 	  DISABLE_FMT_TRUNC_WARNING

@@ -42,7 +42,7 @@ Schema management, system catalog, authorization, triggers, the client workspace
 ## Rules
 
 - **Query specs**: follow the numbered rules at the top of `schema_system_metadata_query_spec.hpp` exactly. That header is the only source; read it before you edit a query spec. Use its `AUTH_CHECK_USER ()` / `AUTH_CHECK_PRIVILEGE ()` macros for privilege filters.
-- **System metadata version**: a change to a catalog table, system view, or information schema view can make existing databases need `cubrid upgradedb`. `SYSTEM_METADATA_VERSION` (`system_metadata_version.h`) is stored in the log header and, per its header comment, is incremented on release. `upgradedb` runs versioned scripts up to it (`upgradedb_process_versioned_scripts ()` in `src/executables/util_sa.c`). State the metadata change in the PR and agree the versioning with the release owners.
+- **System metadata version**: a change to a catalog table, system view, or information schema view can make existing databases need `cubrid upgradedb`. `SYSTEM_METADATA_VERSION` (`system_metadata_version.h`) is stored in the log header and holds the number of the release that last changed system metadata (`major * 1000 + minor * 100 + patch`). `upgradedb` runs versioned scripts up to it (`upgradedb_process_versioned_scripts ()` in `src/executables/util_sa.c`). State the metadata change in the PR and agree the versioning with the release owners.
 - **Schema change pattern**: `smt_edit_class_mop ()` → modify the template → `sm_update_class ()`.
 - **Serial limits**: values are limited to ±(10^38 − 1) (`DB_SERIAL_MAX` / `DB_SERIAL_MIN` in `src/query/execute_statement.c`). Older text, such as the user manual, gives 10^36 / 10^37; the code wins.
 

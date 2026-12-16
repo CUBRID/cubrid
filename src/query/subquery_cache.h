@@ -36,6 +36,7 @@ extern bool sq_get (THREAD_ENTRY * thread_p, SQ_KEY * key, xasl_node * xasl, REG
 extern void sq_cache_destroy (THREAD_ENTRY * thread_p, SQ_CACHE * sq_cache);
 extern SQ_KEY *sq_make_key (THREAD_ENTRY * thread_p, xasl_node * xasl);
 extern void sq_free_key (THREAD_ENTRY * thread_p, SQ_KEY * key);
+extern unsigned int sq_key_hash (const SQ_KEY * key);
 
 #define SQ_CACHE_MIN_HIT_RATIO 9	/* it means 90% */
 #define SQ_CACHE_EXPECTED_ENTRY_SIZE 512
@@ -84,7 +85,6 @@ union sq_regu_value
 struct sq_key
 {
   DB_VALUE **dbv_array;
-  TP_DOMAIN **domains;		/* CBRD-27583: the key positions' regu domains (domain_key_values_equal) */
   int n_elements;
 };
 

@@ -26,44 +26,48 @@
 
 #include "config.h"
 
-#include <stdlib.h>
-#include <string.h>
-#include <assert.h>
-#include <math.h>
-
 #include "object_primitive.h"
 
+#include <assert.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <utility>
+
 #include "area_alloc.h"
-#include "db_value_printer.hpp"
+#include "compressor.hpp"
 #include "db_json.hpp"
+#include "db_value_printer.hpp"
+#include "dbtype.h"
 #include "elo.h"
 #include "error_manager.h"
 #include "file_io.h"
-#include "compressor.hpp"
-#include "numeric_opfunc.h"
 #include "mem_block.hpp"
+#include "internal_lob_marker.h"
+#include "memory_private_allocator.hpp"
+#include "numeric_opfunc.h"
+#include "object_domain_convert.h"
 #include "object_representation.h"
 #include "set_object.h"
 #include "string_buffer.hpp"
 #include "string_opfunc.h"
 #include "system_parameter.h"
 #include "tz_support.h"
+
 #if defined (SERVER_MODE) || defined (SA_MODE)
 /* domain_compare_by_type_pair: the server compares two JSON scalars by the type pair comparison table */
 #include "domain_rules.h"
-#endif
-
-#include <utility>
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 
 #if !defined (SERVER_MODE)
-#include "work_space.h"
-#include "virtual_object.h"
-#include "transform_cl.h"
 #include "dbi.h"
+#include "network_interface_cl.h"
+#include "transform_cl.h"
+#include "virtual_object.h"
+#include "work_space.h"
 #endif /* !defined (SERVER_MODE) */
 
-#include "dbtype.h"
-#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -130,6 +134,20 @@ extern unsigned int db_on_server;
 
 #define BITS_IN_BYTE			8
 #define BITS_TO_BYTES(bit_cnt)		(((bit_cnt) + 7) / 8)
+
+/*
+ * Internal LOB marker envelopes carry a marked DB_VALUE through the CLOB and BLOB disk primitives, which peek for
+ * one before reading. VARCHAR and VARBIT see only the csql scalar-stream marker (an over-limit CLOB_TO_CHAR /
+ * BLOB_TO_BIT result); CHAR never carries one. The header byte alone never identifies an envelope (0x0f is also a
+ * 15-byte string's size prefix; varbit uses 0xff with a negative bit length), so the peek also requires a valid
+ * marker word, a payload length within the buffer and the INTERNAL_LOB_MARKER_PAYLOAD_PREFIX text, and the reader
+ * re-validates all of it before allocating.
+ */
+#define MR_INTERNAL_LOB_CHAR_MARKER_HEADER ((unsigned char) 0x0f)
+#define MR_INTERNAL_LOB_VARBIT_EXTENDED_MARKER 0xff
+#define MR_INTERNAL_LOB_VARBIT_MARKER_LENGTH (-26914)
+#define MR_INTERNAL_LOB_CHAR_MARKER_HEADER_SIZE (OR_BYTE_SIZE + OR_INT_SIZE + OR_INT_SIZE)
+#define MR_INTERNAL_LOB_VARBIT_MARKER_HEADER_SIZE (OR_BYTE_SIZE + OR_INT_SIZE + OR_INT_SIZE + OR_INT_SIZE)
 
 #define IS_FLOATING_PRECISION(prec) \
   ((prec) == TP_FLOATING_PRECISION_VALUE)
@@ -214,6 +232,7 @@ pr_type::get_cmpval_function () const
 static void mr_initmem_string (void *mem, TP_DOMAIN * domain);
 static int mr_setmem_string (void *memptr, TP_DOMAIN * domain, DB_VALUE * value);
 static int mr_getmem_string (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
+static int mr_getmem_string_internal (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy, DB_TYPE type);
 static int mr_data_lengthmem_string (void *memptr, TP_DOMAIN * domain, int disk);
 static int mr_index_lengthmem_string (void *memptr, TP_DOMAIN * domain);
 static void mr_data_writemem_string (OR_BUF * buf, void *memptr, TP_DOMAIN * domain);
@@ -221,6 +240,7 @@ static void mr_data_readmem_string (OR_BUF * buf, void *memptr, TP_DOMAIN * doma
 static void mr_freemem_string (void *memptr);
 static void mr_initval_string (DB_VALUE * value, int precision, int scale);
 static int mr_setval_string (DB_VALUE * dest, const DB_VALUE * src, bool copy);
+static int mr_setval_string_internal (DB_VALUE * dest, const DB_VALUE * src, bool copy, DB_TYPE type);
 static int mr_data_lengthval_string (DB_VALUE * value, int disk);
 static int mr_data_writeval_string (OR_BUF * buf, DB_VALUE * value);
 static int mr_data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
@@ -232,7 +252,7 @@ static int mr_index_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * 
 static int mr_lengthval_string_internal (DB_VALUE * value, int disk, int align);
 static int mr_writeval_string_internal (OR_BUF * buf, DB_VALUE * value, int align);
 static int mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
-				       char *copy_buf, int copy_buf_len, int align);
+				       char *copy_buf, int copy_buf_len, int align, DB_TYPE type);
 static DB_VALUE_COMPARE_RESULT mr_index_cmpdisk_string (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion,
 							int total_order, int *start_colp);
 static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_string (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion,
@@ -646,17 +666,17 @@ static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_elo (void *mem1, void *mem2, TP_D
 static DB_VALUE_COMPARE_RESULT mr_cmpval_elo (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order,
 					      int *start_colp, int collation);
 
-static void mr_initval_blob (DB_VALUE * value, int precision, int scale);
-static int mr_getmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
-static int mr_setval_blob (DB_VALUE * dest, const DB_VALUE * src, bool copy);
-static int mr_data_readval_blob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
-				 char *copy_buf, int copy_buf_len);
+static void mr_initval_bfile (DB_VALUE * value, int precision, int scale);
+static int mr_getmem_bfile (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
+static int mr_setval_bfile (DB_VALUE * dest, const DB_VALUE * src, bool copy);
+static int mr_data_readval_bfile (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
+				  char *copy_buf, int copy_buf_len);
 
-static void mr_initval_clob (DB_VALUE * value, int precision, int scale);
-static int mr_getmem_clob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
-static int mr_setval_clob (DB_VALUE * dest, const DB_VALUE * src, bool copy);
-static int mr_data_readval_clob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
-				 char *copy_buf, int copy_buf_len);
+static void mr_initval_cfile (DB_VALUE * value, int precision, int scale);
+static int mr_getmem_cfile (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
+static int mr_setval_cfile (DB_VALUE * dest, const DB_VALUE * src, bool copy);
+static int mr_data_readval_cfile (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
+				  char *copy_buf, int copy_buf_len);
 
 static void mr_initval_variable (DB_VALUE * value, int precision, int scale);
 static int mr_setval_variable (DB_VALUE * dest, const DB_VALUE * src, bool copy);
@@ -878,6 +898,60 @@ static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_json (void *mem1, void *mem2, TP_
 						     int total_order, int *start_colp);
 static DB_VALUE_COMPARE_RESULT mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order,
 					       int *start_colp, int collation);
+
+static void mr_initmem_clob (void *mem, TP_DOMAIN * domain);
+static int mr_setmem_clob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value);
+static int mr_getmem_clob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
+static int mr_data_lengthmem_clob (void *memptr, TP_DOMAIN * domain, int disk);
+static void mr_data_writemem_clob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain);
+static void mr_data_readmem_clob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size);
+static void mr_freemem_clob (void *memptr);
+static void mr_initval_clob (DB_VALUE * value, int precision, int scale);
+static int mr_setval_clob (DB_VALUE * dest, const DB_VALUE * src, bool copy);
+static int mr_data_lengthval_clob (DB_VALUE * value, int disk);
+static int mr_data_writeval_clob (OR_BUF * buf, DB_VALUE * value);
+static int mr_data_readval_clob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
+				 char *copy_buf, int copy_buf_len);
+static int mr_lengthval_clob_internal (DB_VALUE * value, int disk, int align);
+static int mr_writeval_clob_internal (OR_BUF * buf, DB_VALUE * value, int align);
+static int mr_readval_clob_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
+				     char *copy_buf, int copy_buf_len, int align);
+static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_clob (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion,
+						     int total_order, int *start_colp);
+static DB_VALUE_COMPARE_RESULT mr_cmpval_clob (DB_VALUE * value1, DB_VALUE * value2, int do_coercion,
+					       int total_order, int *start_colp, int collation);
+#if defined (ENABLE_UNUSED_FUNCTION)
+static int mr_cmpval_clob2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion, int total_order,
+			    int *start_colp);
+#endif
+
+
+static void mr_initmem_blob (void *mem, TP_DOMAIN * domain);
+static int mr_setmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value);
+static int mr_getmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
+static int mr_data_lengthmem_blob (void *memptr, TP_DOMAIN * domain, int disk);
+static int mr_index_lengthmem_blob (void *memptr, TP_DOMAIN * domain);
+static void mr_data_writemem_blob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain);
+static void mr_data_readmem_blob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size);
+static void mr_freemem_blob (void *memptr);
+static void mr_initval_blob (DB_VALUE * value, int precision, int scale);
+static int mr_setval_blob (DB_VALUE * dest, const DB_VALUE * src, bool copy);
+static int mr_data_lengthval_blob (DB_VALUE * value, int disk);
+static int mr_data_writeval_blob (OR_BUF * buf, DB_VALUE * value);
+static int mr_data_readval_blob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
+				 char *copy_buf, int copy_buf_len);
+static int mr_lengthval_blob_internal (DB_VALUE * value, int disk, int align);
+static int mr_writeval_blob_internal (OR_BUF * buf, DB_VALUE * value, int align);
+static int mr_readval_blob_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
+				     char *copy_buf, int copy_buf_len, int align);
+static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_blob (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion,
+						     int total_order, int *start_colp);
+static DB_VALUE_COMPARE_RESULT mr_cmpval_blob (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order,
+					       int *start_colp, int collation);
+static DB_VALUE_COMPARE_RESULT mr_cmpval_blob2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion,
+						int total_order, int *start_colp);
+
+static DB_VALUE_COMPARE_RESULT mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2);
 /*
  * Value_area
  *    Area used for allocation of value containers that may be given out
@@ -1325,19 +1399,19 @@ const PR_TYPE tp_Elo = {	/* todo: remove me */
 
 const PR_TYPE *tp_Type_elo = &tp_Elo;
 
-const PR_TYPE tp_Blob = {
-  "blob", DB_TYPE_BLOB, 1, sizeof (DB_ELO *), 0, 8,
+const PR_TYPE tp_Bfile = {
+  "bfile", DB_TYPE_BFILE, 1, sizeof (DB_ELO *), 0, 8,
   mr_initmem_elo,
-  mr_initval_blob,
+  mr_initval_bfile,
   mr_setmem_elo,
-  mr_getmem_blob,
-  mr_setval_blob,
+  mr_getmem_bfile,
+  mr_setval_bfile,
   mr_data_lengthmem_elo,
   mr_data_lengthval_elo,
   mr_data_writemem_elo,
   mr_data_readmem_elo,
   mr_data_writeval_elo,
-  mr_data_readval_blob,
+  mr_data_readval_bfile,
   NULL,				/* index_lengthmem */
   NULL,				/* index_lengthval */
   NULL,				/* index_writeval */
@@ -1348,21 +1422,21 @@ const PR_TYPE tp_Blob = {
   mr_cmpval_elo
 };
 
-const PR_TYPE *tp_Type_blob = &tp_Blob;
+const PR_TYPE *tp_Type_bfile = &tp_Bfile;
 
-const PR_TYPE tp_Clob = {
-  "clob", DB_TYPE_CLOB, 1, sizeof (DB_ELO *), 0, 8,
+const PR_TYPE tp_Cfile = {
+  "cfile", DB_TYPE_CFILE, 1, sizeof (DB_ELO *), 0, 8,
   mr_initmem_elo,
-  mr_initval_clob,
+  mr_initval_cfile,
   mr_setmem_elo,
-  mr_getmem_clob,
-  mr_setval_clob,
+  mr_getmem_cfile,
+  mr_setval_cfile,
   mr_data_lengthmem_elo,
   mr_data_lengthval_elo,
   mr_data_writemem_elo,
   mr_data_readmem_elo,
   mr_data_writeval_elo,
-  mr_data_readval_clob,
+  mr_data_readval_cfile,
   NULL,				/* index_lengthmem */
   NULL,				/* index_lengthval */
   NULL,				/* index_writeval */
@@ -1371,9 +1445,59 @@ const PR_TYPE tp_Clob = {
   mr_freemem_elo,
   mr_data_cmpdisk_elo,
   mr_cmpval_elo
+};
+
+const PR_TYPE *tp_Type_cfile = &tp_Cfile;
+
+const PR_TYPE tp_Clob = {
+  "clob", DB_TYPE_CLOB, 1, sizeof (const char *), 0, 1,
+  mr_initmem_clob,
+  mr_initval_clob,
+  mr_setmem_clob,
+  mr_getmem_clob,
+  mr_setval_clob,
+  mr_data_lengthmem_clob,
+  mr_data_lengthval_clob,
+  mr_data_writemem_clob,
+  mr_data_readmem_clob,
+  mr_data_writeval_clob,
+  mr_data_readval_clob,
+  NULL,
+  NULL,
+  NULL,
+  NULL,
+  NULL,
+  mr_freemem_clob,
+  mr_data_cmpdisk_clob,
+  mr_cmpval_clob
 };
 
 const PR_TYPE *tp_Type_clob = &tp_Clob;
+
+const PR_TYPE tp_Blob = {
+  "blob", DB_TYPE_BLOB, 1, sizeof (const char *), 0, 1,
+  mr_initmem_blob,
+  mr_initval_blob,
+  mr_setmem_blob,
+  mr_getmem_blob,
+  mr_setval_blob,
+  mr_data_lengthmem_blob,
+  mr_data_lengthval_blob,
+  mr_data_writemem_blob,
+  mr_data_readmem_blob,
+  mr_data_writeval_blob,
+  mr_data_readval_blob,
+  NULL,
+  NULL,
+  NULL,
+  NULL,
+  NULL,
+  mr_freemem_blob,
+  mr_data_cmpdisk_blob,
+  mr_cmpval_blob
+};
+
+const PR_TYPE *tp_Type_blob = &tp_Blob;
 
 const PR_TYPE tp_Variable = {
   "*variable*", DB_TYPE_VARIABLE, 1, sizeof (DB_VALUE), 0, 4,
@@ -1740,7 +1864,12 @@ const PR_TYPE *tp_Type_id_map[] = {
   &tp_Datetimetz,
   &tp_Datetimeltz,
   &tp_Json,
+  &tp_Bfile,
+  &tp_Cfile,
 };
+
+static_assert (sizeof (tp_Type_id_map) / sizeof (tp_Type_id_map[0]) == DB_TYPE_LAST + 1,
+	       "tp_Type_id_map is indexed by DB_TYPE");
 
 const PR_TYPE tp_ResultSet = {
   "resultset", DB_TYPE_RESULTSET, 0, sizeof (DB_RESULTSET), sizeof (DB_RESULTSET), 4,
@@ -1956,6 +2085,8 @@ pr_clear_value (DB_VALUE * value)
     case DB_TYPE_CHAR:
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
+    case DB_TYPE_BLOB:
+    case DB_TYPE_CLOB:
       char_medium_buf = value->data.ch.medium.buf;
       if (char_medium_buf != NULL)
 	{
@@ -1972,8 +2103,8 @@ pr_clear_value (DB_VALUE * value)
 	  value->data.ch.medium.buf = NULL;
 	}
 
-      /* Clear the compressed string for variable-length string types (VARCHAR, CHAR). */
-      if (TP_IS_CHAR_TYPE (db_type))
+      /* Clear the compressed string for compressible string types (VARCHAR, CHAR, CLOB). */
+      if (TP_IS_CHAR_TYPE (db_type) || db_type == DB_TYPE_CLOB)
 	{
 	  char *compressed_str = DB_GET_COMPRESSED_STRING (value);
 	  if (compressed_str != NULL && value->data.ch.info.compressed_need_clear != 0)
@@ -1985,8 +2116,8 @@ pr_clear_value (DB_VALUE * value)
 	}
       break;
 
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
       if (value->need_clear)
 	{
 	  elo_free_structure (db_get_elo (value));
@@ -5631,19 +5762,19 @@ mr_initval_elo (DB_VALUE * value, int precision, int scale)
 }
 
 static void
-mr_initval_blob (DB_VALUE * value, int precision, int scale)
+mr_initval_bfile (DB_VALUE * value, int precision, int scale)
 {
   DB_ELO *null_elo = NULL;
-  db_value_domain_init (value, DB_TYPE_BLOB, precision, scale);
-  db_make_elo (value, DB_TYPE_BLOB, null_elo);
+  db_value_domain_init (value, DB_TYPE_BFILE, precision, scale);
+  db_make_elo (value, DB_TYPE_BFILE, null_elo);
 }
 
 static void
-mr_initval_clob (DB_VALUE * value, int precision, int scale)
+mr_initval_cfile (DB_VALUE * value, int precision, int scale)
 {
   DB_ELO *null_elo = NULL;
-  db_value_domain_init (value, DB_TYPE_CLOB, precision, scale);
-  db_make_elo (value, DB_TYPE_CLOB, null_elo);
+  db_value_domain_init (value, DB_TYPE_CFILE, precision, scale);
+  db_make_elo (value, DB_TYPE_CFILE, null_elo);
 }
 
 static int
@@ -5733,15 +5864,15 @@ mr_getmem_elo (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
 }
 
 static int
-mr_getmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
+mr_getmem_bfile (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
 {
-  return getmem_elo_with_type (memptr, domain, value, copy, DB_TYPE_BLOB);
+  return getmem_elo_with_type (memptr, domain, value, copy, DB_TYPE_BFILE);
 }
 
 static int
-mr_getmem_clob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
+mr_getmem_cfile (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
 {
-  return getmem_elo_with_type (memptr, domain, value, copy, DB_TYPE_CLOB);
+  return getmem_elo_with_type (memptr, domain, value, copy, DB_TYPE_CFILE);
 }
 
 static int
@@ -5783,15 +5914,15 @@ mr_setval_elo (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 }
 
 static int
-mr_setval_blob (DB_VALUE * dest, const DB_VALUE * src, bool copy)
+mr_setval_bfile (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 {
-  return setval_elo_with_type (dest, src, copy, DB_TYPE_BLOB);
+  return setval_elo_with_type (dest, src, copy, DB_TYPE_BFILE);
 }
 
 static int
-mr_setval_clob (DB_VALUE * dest, const DB_VALUE * src, bool copy)
+mr_setval_cfile (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 {
-  return setval_elo_with_type (dest, src, copy, DB_TYPE_CLOB);
+  return setval_elo_with_type (dest, src, copy, DB_TYPE_CFILE);
 }
 
 static int
@@ -5801,8 +5932,8 @@ mr_data_lengthmem_elo (void *memptr, TP_DOMAIN * domain, int disk)
 
   if (!disk)
     {
-      assert (tp_Elo.size == tp_Blob.size);
-      assert (tp_Blob.size == tp_Clob.size);
+      assert (tp_Elo.size == tp_Bfile.size);
+      assert (tp_Bfile.size == tp_Cfile.size);
       len = tp_Elo.size;
     }
   else if (memptr != NULL)
@@ -6055,17 +6186,17 @@ mr_data_readval_elo (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 }
 
 static int
-mr_data_readval_blob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
-		      int copy_buf_len)
+mr_data_readval_bfile (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
+		       int copy_buf_len)
 {
-  return readval_elo_with_type (buf, value, domain, size, copy, copy_buf, copy_buf_len, DB_TYPE_BLOB);
+  return readval_elo_with_type (buf, value, domain, size, copy, copy_buf, copy_buf_len, DB_TYPE_BFILE);
 }
 
 static int
-mr_data_readval_clob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
-		      int copy_buf_len)
+mr_data_readval_cfile (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
+		       int copy_buf_len)
 {
-  return readval_elo_with_type (buf, value, domain, size, copy, copy_buf, copy_buf_len, DB_TYPE_CLOB);
+  return readval_elo_with_type (buf, value, domain, size, copy, copy_buf, copy_buf_len, DB_TYPE_CFILE);
 }
 
 static void
@@ -8518,6 +8649,53 @@ mr_data_writemem_numeric (OR_BUF * buf, void *memptr, TP_DOMAIN * domain)
     }
 }
 
+/*
+ * pr_numeric_mem_to_declared_size - rewrite a NUMERIC of instance memory, which holds its disk form
+ *				      (mr_setmem_numeric ()), in pr_numeric_declared_size () bytes
+ *    return: NO_ERROR or error code
+ *    memptr(in/out): the attribute in instance memory
+ *    domain(in): its domain
+ */
+int
+pr_numeric_mem_to_declared_size (void *memptr, TP_DOMAIN * domain)
+{
+  char **mem = (char **) memptr;
+  int disk_size = pr_numeric_declared_size (domain);
+  DB_VALUE value;
+  OR_BUF buf;
+  char *new_;
+  int error;
+
+  if (*mem == NULL || (OR_GET_BYTE (*mem) & 0x7F) >= disk_size)
+    {
+      return NO_ERROR;
+    }
+
+  error = mr_getmem_numeric (memptr, domain, &value, false);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  new_ = (char *) db_private_alloc (NULL, disk_size);
+  if (new_ == NULL)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+  or_init (&buf, new_, disk_size);
+  error = pr_numeric_writeval_sized (&buf, &value, disk_size);
+  if (error != NO_ERROR)
+    {
+      db_private_free_and_init (NULL, new_);
+      return error;
+    }
+
+  db_private_free_and_init (NULL, *mem);
+  *mem = new_;
+  return NO_ERROR;
+}
+
 static void
 mr_data_readmem_numeric (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
 {
@@ -8713,12 +8891,39 @@ mr_index_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
 static int
 mr_data_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
 {
+  return pr_numeric_writeval_sized (buf, value, 0);
+}
+
+/*
+ * pr_numeric_declared_size - the disk size of a NUMERIC of the domain's precision, the largest its values take
+ *    return: disk size in bytes
+ *    domain(in): NUMERIC domain
+ */
+int
+pr_numeric_declared_size (const TP_DOMAIN * domain)
+{
+  assert (TP_DOMAIN_TYPE (domain) == DB_TYPE_NUMERIC && domain->precision <= DB_MAX_NUMERIC_PRECISION);
+  return numeric_repr_disk_size_by_precision (domain->precision);
+}
+
+/*
+ * pr_numeric_writeval_sized - write a NUMERIC value in disk_size bytes
+ *    return: NO_ERROR or error code
+ *    buf(in/out): translation buffer
+ *    value(in): NUMERIC value
+ *    disk_size(in): 0 for the size its digits take, or pr_numeric_declared_size () of the value's domain
+ *
+ * Readers take the size from the header, so a value written larger reads back the same.
+ */
+int
+pr_numeric_writeval_sized (OR_BUF * buf, DB_VALUE * value, int disk_size)
+{
   int rc = NO_ERROR;
 
   if (value != NULL)
     {
       DB_C_NUMERIC numeric;
-      int precision, scale, digits, disk_size;
+      int precision, scale, digits;
 
       numeric = db_get_numeric (value);
       if (numeric != NULL)
@@ -8726,7 +8931,12 @@ mr_data_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
 	  db_get_numeric_precision_and_scale (value, &precision, &scale, &digits, NULL);
 	  unsigned char header[NUMERIC_HEADER_SIZE];
 
-	  disk_size = numeric_repr_disk_size_by_precision (digits);
+	  if (disk_size == 0)
+	    {
+	      disk_size = numeric_repr_disk_size_by_precision (digits);
+	    }
+	  assert (disk_size % 4 == 0 && disk_size >= numeric_repr_disk_size_by_precision (digits)
+		  && disk_size - NUMERIC_HEADER_SIZE <= DB_NUMERIC_BUF_SIZE);
 	  assert ((disk_size & NUMERIC_VALUE_SIGN_BIT_MASK) == 0);
 
 	  /* the header stores the digits of the value, not its type */
@@ -8880,7 +9090,31 @@ mr_data_cmpdisk_numeric (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coer
 
   assert (domain != NULL);
 
-  /* the disk header holds the digits and scale of each key, so compare them as float values */
+  /* CBRD-28356: the disk header holds the sign, the digits and the scale of each value, and the digits are one
+   * big-endian magnitude, so compare on the stored bytes as numeric_db_value_compare () compares the values: the sign
+   * first, then the magnitudes of two values of the same scale. Only values of different scales go through DB_VALUE. */
+  {
+    const unsigned char *h1 = (const unsigned char *) mem1;
+    const unsigned char *h2 = (const unsigned char *) mem2;
+    const bool neg1 = (h1[0] & NUMERIC_VALUE_SIGN_BIT_MASK) != 0;
+    const bool neg2 = (h2[0] & NUMERIC_VALUE_SIGN_BIT_MASK) != 0;
+    unsigned char m1[DB_NUMERIC_BUF_SIZE], m2[DB_NUMERIC_BUF_SIZE];
+    int cmp;
+
+    if (neg1 != neg2)
+      {
+	return neg1 ? DB_LT : DB_GT;
+      }
+    if ((h1[1] & NUMERIC_HEADER_SCALE_SIGN_BIT_MASK) == (h2[1] & NUMERIC_HEADER_SCALE_SIGN_BIT_MASK) && h1[2] == h2[2]
+	&& numeric_repr_read_disk (m1, h1 + NUMERIC_HEADER_SIZE, h1[0] & 0x7F)
+	&& numeric_repr_read_disk (m2, h2 + NUMERIC_HEADER_SIZE, h2[0] & 0x7F))
+      {
+	cmp = memcmp (m1, m2, DB_NUMERIC_BUF_SIZE);
+	return MR_CMP_RETURN_CODE (neg1 ? -cmp : cmp);
+      }
+  }
+
+  /* different scales: compare them as float values */
   or_init (&buf, (char *) mem1, 0);
   rc = mr_data_readval_numeric (&buf, &value1, &tp_Numeric_domain, -1, 0, NULL, 0);
   if (rc != NO_ERROR)
@@ -10212,6 +10446,547 @@ mr_cmpval_resultset (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int 
 }
 
 
+/* Internal LOB marker envelope helpers for the CLOB/BLOB primitives and the VARCHAR/VARBIT scalar-stream marker below. */
+static inline int
+mr_make_char_or_varchar (DB_VALUE * value, DB_TYPE type, int precision, const char *str, int size,
+			 int codeset, int collation)
+{
+  if (type == DB_TYPE_CHAR)
+    {
+      return db_make_char (value, precision, str, size, codeset, collation);
+    }
+  else if (type == DB_TYPE_CLOB)
+    {
+      /* internal CLOB has no per-value codeset/collation - server uses LANG_SYS_CODESET */
+      return db_make_clob (value, precision, str, size);
+    }
+  else
+    {
+      return db_make_varchar (value, precision, str, size, codeset, collation);
+    }
+}
+
+static int
+mr_internal_lob_marker_from_value (const DB_VALUE * value)
+{
+  int marker = db_value_get_internal_lob_marker (value);
+
+  return internal_lob_marker_is_known (marker) ? marker : DB_VALUE_INTERNAL_LOB_MARKER_NONE;
+}
+
+static int
+mr_internal_lob_put_int_unaligned (OR_BUF * buf, int value)
+{
+  char int_buf[OR_INT_SIZE];
+
+  OR_PUT_INT (int_buf, value);
+  return or_put_data (buf, int_buf, OR_INT_SIZE);
+}
+
+static int
+mr_internal_lob_get_int_unaligned (OR_BUF * buf, int *value)
+{
+  char int_buf[OR_INT_SIZE];
+  int rc;
+
+  rc = or_get_data (buf, int_buf, OR_INT_SIZE);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  *value = OR_GET_INT (int_buf);
+  return NO_ERROR;
+}
+
+static int
+mr_internal_lob_marked_char_length (const DB_VALUE * value, int align)
+{
+  int payload_size = db_get_string_size (value);
+  int len;
+
+  if (payload_size < 0)
+    {
+      return 0;
+    }
+
+  len = MR_INTERNAL_LOB_CHAR_MARKER_HEADER_SIZE + payload_size;
+  if (align == INT_ALIGNMENT)
+    {
+      len += OR_BYTE_SIZE;
+      len = DB_ALIGN (len, INT_ALIGNMENT);
+    }
+
+  return len;
+}
+
+static int
+mr_internal_lob_write_marked_char (OR_BUF * buf, const DB_VALUE * value, int marker, int align)
+{
+  const char *payload = db_get_string (value);
+  int payload_size = db_get_string_size (value);
+  int rc;
+
+  if (payload == NULL || payload_size < 0)
+    {
+      return ER_FAILED;
+    }
+
+  rc = or_put_byte (buf, MR_INTERNAL_LOB_CHAR_MARKER_HEADER);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  rc = mr_internal_lob_put_int_unaligned (buf, marker);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  rc = mr_internal_lob_put_int_unaligned (buf, payload_size);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  rc = or_put_data (buf, payload, payload_size);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+
+  if (align == INT_ALIGNMENT)
+    {
+      rc = or_put_byte (buf, 0);
+      if (rc == NO_ERROR)
+	{
+	  rc = or_put_align32 (buf);
+	}
+    }
+
+  return rc;
+}
+
+/*
+ * mr_internal_lob_buf_remaining () - bytes left in buf from ptr to endptr; INT_MAX when the buffer has no known end
+ *				      (or_init () with length <= 0 installs OR_INFINITE_POINTER as endptr).
+ */
+static int
+mr_internal_lob_buf_remaining (const OR_BUF * buf)
+{
+  ptrdiff_t remaining;
+
+  if (buf->endptr == (char *) OR_INFINITE_POINTER)
+    {
+      return INT_MAX;
+    }
+  if (buf->endptr < buf->ptr)
+    {
+      return 0;
+    }
+  remaining = buf->endptr - buf->ptr;
+  return remaining > INT_MAX ? INT_MAX : (int) remaining;
+}
+
+/*
+ * mr_internal_lob_payload_is_envelope () - decide whether payload_size bytes at payload are a marker text; false also
+ *					    when the payload would run past the remaining bytes of the buffer.
+ */
+static bool
+mr_internal_lob_payload_is_envelope (const char *payload, int payload_size, int remaining)
+{
+  if (payload_size < INTERNAL_LOB_MARKER_PAYLOAD_PREFIX_LEN || payload_size > remaining)
+    {
+      return false;
+    }
+
+  return memcmp (payload, INTERNAL_LOB_MARKER_PAYLOAD_PREFIX, INTERNAL_LOB_MARKER_PAYLOAD_PREFIX_LEN) == 0;
+}
+
+static bool
+mr_internal_lob_peek_marked_char (OR_BUF * buf)
+{
+  int marker;
+  int payload_size;
+  int remaining;
+
+  if (buf == NULL || buf->ptr + MR_INTERNAL_LOB_CHAR_MARKER_HEADER_SIZE > buf->endptr
+      || (unsigned char) OR_GET_BYTE (buf->ptr) != MR_INTERNAL_LOB_CHAR_MARKER_HEADER)
+    {
+      return false;
+    }
+
+  marker = OR_GET_INT (buf->ptr + OR_BYTE_SIZE);
+  if (!internal_lob_marker_is_known (marker))
+    {
+      return false;
+    }
+
+  /* 0x0f is also the size prefix of a plain 15-byte string, so the marker word alone is not proof; the payload must
+   * be a marker text that fits the buffer. */
+  payload_size = OR_GET_INT (buf->ptr + OR_BYTE_SIZE + OR_INT_SIZE);
+  remaining = mr_internal_lob_buf_remaining (buf);
+  if (remaining != INT_MAX)
+    {
+      remaining -= MR_INTERNAL_LOB_CHAR_MARKER_HEADER_SIZE;
+    }
+  return mr_internal_lob_payload_is_envelope (buf->ptr + MR_INTERNAL_LOB_CHAR_MARKER_HEADER_SIZE, payload_size,
+					      remaining);
+}
+
+/* A VARCHAR carries only the csql scalar-stream envelope, the one mr_writeval_string_internal () writes.  In the
+ * index encoding (CHAR_ALIGNMENT, a list file column) it counts only when it fills the exact size the caller passes:
+ * a plain string with the same 0x0f prefix is 16 bytes, shorter than any envelope, and adjacent bytes are excluded. */
+static bool
+mr_internal_lob_peek_varchar_stream (OR_BUF * buf, int align, int size)
+{
+  if (!mr_internal_lob_peek_marked_char (buf)
+      || OR_GET_INT (buf->ptr + OR_BYTE_SIZE) != DB_VALUE_INTERNAL_LOB_MARKER_STREAM)
+    {
+      return false;
+    }
+  return align == INT_ALIGNMENT
+    || (size > 0
+	&& size == MR_INTERNAL_LOB_CHAR_MARKER_HEADER_SIZE + OR_GET_INT (buf->ptr + OR_BYTE_SIZE + OR_INT_SIZE));
+}
+
+/*
+ * mr_internal_lob_read_marked_payload () - copy payload_size bytes into copy_buf when they fit, else into a new
+ *					    private buffer; the copy is NUL-terminated.
+ */
+static int
+mr_internal_lob_read_marked_payload (OR_BUF * buf, int payload_size, char *copy_buf, int copy_buf_len, char **payload)
+{
+  char *new_;
+  int rc;
+
+  if (copy_buf != NULL && copy_buf_len >= payload_size + 1)
+    {
+      new_ = copy_buf;
+    }
+  else
+    {
+      new_ = (char *) db_private_alloc (NULL, payload_size + 1);
+      if (new_ == NULL)
+	{
+	  return ER_FAILED;
+	}
+    }
+
+  rc = or_get_data (buf, new_, payload_size);
+  if (rc != NO_ERROR)
+    {
+      if (new_ != copy_buf)
+	{
+	  db_private_free_and_init (NULL, new_);
+	}
+      return rc;
+    }
+  new_[payload_size] = '\0';
+  *payload = new_;
+  return NO_ERROR;
+}
+
+/*
+ * mr_internal_lob_skip_marked_tail () - skip tail_bytes and the INT alignment, then pad the read to size bytes.
+ */
+static int
+mr_internal_lob_skip_marked_tail (OR_BUF * buf, const char *start, int size, int align, int tail_bytes)
+{
+  int rc = NO_ERROR;
+  int pad;
+
+  if (align == INT_ALIGNMENT)
+    {
+      rc = or_advance (buf, tail_bytes);
+      if (rc == NO_ERROR)
+	{
+	  rc = or_get_align32 (buf);
+	}
+    }
+  if (rc == NO_ERROR && size != -1)
+    {
+      pad = size - (int) (buf->ptr - start);
+      if (pad > 0)
+	{
+	  rc = or_advance (buf, pad);
+	}
+    }
+
+  return rc;
+}
+
+static int
+mr_internal_lob_read_marked_char (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, char *copy_buf,
+				  int copy_buf_len, int align, DB_TYPE type)
+{
+  char *start = buf->ptr;
+  char *new_ = NULL;
+  int marker = DB_VALUE_INTERNAL_LOB_MARKER_NONE;
+  int payload_size = 0;
+  int precision;
+  int rc;
+  int header_byte;
+
+  rc = NO_ERROR;
+  header_byte = or_get_byte (buf, &rc);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  if ((unsigned char) header_byte != MR_INTERNAL_LOB_CHAR_MARKER_HEADER)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_CORRUPTED, 0);
+      return ER_FAILED;
+    }
+  rc = mr_internal_lob_get_int_unaligned (buf, &marker);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  rc = mr_internal_lob_get_int_unaligned (buf, &payload_size);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  if (!internal_lob_marker_is_known (marker)
+      || !mr_internal_lob_payload_is_envelope (buf->ptr, payload_size, mr_internal_lob_buf_remaining (buf)))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_CORRUPTED, 0);
+      return ER_FAILED;
+    }
+
+  if (value == NULL)
+    {
+      rc = or_advance (buf, payload_size);
+    }
+  else
+    {
+      rc = mr_internal_lob_read_marked_payload (buf, payload_size, copy_buf, copy_buf_len, &new_);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+
+      precision = (domain != NULL) ? domain->precision
+	: ((type == DB_TYPE_CLOB) ? DB_MAX_LOB_PRECISION : DB_MAX_VARCHAR_PRECISION);
+      rc = mr_make_char_or_varchar (value, type, precision, new_, payload_size,
+				    (domain != NULL) ? TP_DOMAIN_CODESET (domain) : LANG_SYS_CODESET,
+				    (domain != NULL) ? TP_DOMAIN_COLLATION (domain) : LANG_SYS_COLLATION);
+      if (rc != NO_ERROR)
+	{
+	  if (new_ != copy_buf)
+	    {
+	      db_private_free_and_init (NULL, new_);
+	    }
+	  return rc;
+	}
+      value->need_clear = (new_ != copy_buf) ? true : false;
+      value->data.ch.medium.length = payload_size;
+      db_value_mark_internal_lob (value, marker);
+#if defined (CS_MODE)
+      /* the server sent this client the locator: it may use it later without a privilege check */
+      internal_lob_locator_note_issued_value (value);
+#endif /* CS_MODE */
+    }
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+
+  /* the writer ends a marked char with one zero byte before the INT alignment */
+  return mr_internal_lob_skip_marked_tail (buf, start, size, align, OR_BYTE_SIZE);
+}
+
+static int
+mr_internal_lob_marked_varbit_length (const DB_VALUE * value, int align)
+{
+  int bit_length = db_get_string_length (value);
+  int len;
+
+  if (bit_length < 0)
+    {
+      return 0;
+    }
+
+  len = MR_INTERNAL_LOB_VARBIT_MARKER_HEADER_SIZE + BITS_TO_BYTES (bit_length);
+  if (align == INT_ALIGNMENT)
+    {
+      len = DB_ALIGN (len, INT_ALIGNMENT);
+    }
+
+  return len;
+}
+
+static int
+mr_internal_lob_write_marked_varbit (OR_BUF * buf, const DB_VALUE * value, int marker, int align)
+{
+  const char *payload = db_get_string (value);
+  int bit_length = db_get_string_length (value);
+  int payload_size;
+  int rc;
+
+  if (payload == NULL || bit_length < 0)
+    {
+      return ER_FAILED;
+    }
+
+  payload_size = BITS_TO_BYTES (bit_length);
+  rc = or_put_byte (buf, MR_INTERNAL_LOB_VARBIT_EXTENDED_MARKER);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  rc = mr_internal_lob_put_int_unaligned (buf, MR_INTERNAL_LOB_VARBIT_MARKER_LENGTH);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  rc = mr_internal_lob_put_int_unaligned (buf, marker);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  rc = mr_internal_lob_put_int_unaligned (buf, bit_length);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  rc = or_put_data (buf, payload, payload_size);
+  if (rc == NO_ERROR && align == INT_ALIGNMENT)
+    {
+      rc = or_put_align32 (buf);
+    }
+
+  return rc;
+}
+
+static bool
+mr_internal_lob_peek_marked_varbit (OR_BUF * buf)
+{
+  int marker_length;
+  int marker;
+  int bit_length;
+  int remaining;
+
+  if (buf == NULL || buf->ptr + MR_INTERNAL_LOB_VARBIT_MARKER_HEADER_SIZE > buf->endptr
+      || (unsigned char) OR_GET_BYTE (buf->ptr) != MR_INTERNAL_LOB_VARBIT_EXTENDED_MARKER)
+    {
+      return false;
+    }
+
+  marker_length = OR_GET_INT (buf->ptr + OR_BYTE_SIZE);
+  marker = OR_GET_INT (buf->ptr + OR_BYTE_SIZE + OR_INT_SIZE);
+  if (marker_length != MR_INTERNAL_LOB_VARBIT_MARKER_LENGTH || !internal_lob_marker_is_known (marker))
+    {
+      return false;
+    }
+
+  bit_length = OR_GET_INT (buf->ptr + OR_BYTE_SIZE + OR_INT_SIZE + OR_INT_SIZE);
+  if (bit_length < 0)
+    {
+      return false;
+    }
+  remaining = mr_internal_lob_buf_remaining (buf);
+  if (remaining != INT_MAX)
+    {
+      remaining -= MR_INTERNAL_LOB_VARBIT_MARKER_HEADER_SIZE;
+    }
+  return mr_internal_lob_payload_is_envelope (buf->ptr + MR_INTERNAL_LOB_VARBIT_MARKER_HEADER_SIZE,
+					      BITS_TO_BYTES (bit_length), remaining);
+}
+
+static int
+mr_internal_lob_read_marked_varbit (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, char *copy_buf,
+				    int copy_buf_len, int align, DB_TYPE type)
+{
+  char *start = buf->ptr;
+  char *new_ = NULL;
+  int header_byte;
+  int marker_length;
+  int marker;
+  int bit_length;
+  int payload_size;
+  int precision;
+  int rc = NO_ERROR;
+
+  header_byte = or_get_byte (buf, &rc);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  if ((unsigned char) header_byte != MR_INTERNAL_LOB_VARBIT_EXTENDED_MARKER)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_CORRUPTED, 0);
+      return ER_FAILED;
+    }
+  rc = mr_internal_lob_get_int_unaligned (buf, &marker_length);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  rc = mr_internal_lob_get_int_unaligned (buf, &marker);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  rc = mr_internal_lob_get_int_unaligned (buf, &bit_length);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  if (marker_length != MR_INTERNAL_LOB_VARBIT_MARKER_LENGTH || !internal_lob_marker_is_known (marker)
+      || bit_length < 0
+      || !mr_internal_lob_payload_is_envelope (buf->ptr, BITS_TO_BYTES (bit_length),
+					       mr_internal_lob_buf_remaining (buf)))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_CORRUPTED, 0);
+      return ER_FAILED;
+    }
+
+  payload_size = BITS_TO_BYTES (bit_length);
+  if (value == NULL)
+    {
+      rc = or_advance (buf, payload_size);
+    }
+  else
+    {
+      rc = mr_internal_lob_read_marked_payload (buf, payload_size, copy_buf, copy_buf_len, &new_);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+
+      precision = (domain != NULL) ? domain->precision
+	: ((type == DB_TYPE_BLOB) ? DB_MAX_LOB_PRECISION : DB_MAX_VARBIT_PRECISION);
+      if (type == DB_TYPE_BLOB)
+	{
+	  rc = db_make_blob (value, precision, (DB_CONST_C_BIT) new_, bit_length);
+	}
+      else
+	{
+	  rc = db_make_varbit (value, precision, (DB_CONST_C_BIT) new_, bit_length);
+	}
+      if (rc != NO_ERROR)
+	{
+	  if (new_ != copy_buf)
+	    {
+	      db_private_free_and_init (NULL, new_);
+	    }
+	  return rc;
+	}
+      value->need_clear = (new_ != copy_buf) ? true : false;
+      db_value_mark_internal_lob (value, marker);
+#if defined (CS_MODE)
+      /* the server sent this client the locator: it may use it later without a privilege check */
+      internal_lob_locator_note_issued_value (value);
+#endif /* CS_MODE */
+    }
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+
+  return mr_internal_lob_skip_marked_tail (buf, start, size, align, 0);
+}
+
 /*
  * TYPE STRING
  */
@@ -10297,9 +11072,21 @@ mr_setmem_string (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
 static int
 mr_getmem_string (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
 {
+  return mr_getmem_string_internal (memptr, domain, value, copy, DB_TYPE_VARCHAR);
+}
+
+/*
+ * The memory representation of an internal CLOB is identical to VARCHAR, so the
+ * only difference is the type the resulting DB_VALUE is built with.
+ */
+static int
+mr_getmem_string_internal (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy, DB_TYPE type)
+{
   int error = NO_ERROR;
   int mem_length;
   char **mem, *cur, *new_;
+
+  assert (type == DB_TYPE_VARCHAR || type == DB_TYPE_CLOB);
 
   /* get to the current value */
   mem = (char **) memptr;
@@ -10307,7 +11094,7 @@ mr_getmem_string (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
 
   if (cur == NULL)
     {
-      db_value_domain_init (value, DB_TYPE_VARCHAR, domain->precision, 0);
+      db_value_domain_init (value, type, domain->precision, 0);
       value->need_clear = false;
     }
   else
@@ -10324,8 +11111,8 @@ mr_getmem_string (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
 
       if (!copy)
 	{
-	  db_make_varchar (value, domain->precision, cur, mem_length, TP_DOMAIN_CODESET (domain),
-			   TP_DOMAIN_COLLATION (domain));
+	  mr_make_char_or_varchar (value, type, domain->precision, cur, mem_length, TP_DOMAIN_CODESET (domain),
+				   TP_DOMAIN_COLLATION (domain));
 	  value->need_clear = false;
 	}
       else
@@ -10341,8 +11128,8 @@ mr_getmem_string (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
 	    {
 	      memcpy (new_, cur, mem_length);
 	      new_[mem_length] = '\0';
-	      db_make_varchar (value, domain->precision, new_, mem_length, TP_DOMAIN_CODESET (domain),
-			       TP_DOMAIN_COLLATION (domain));
+	      mr_make_char_or_varchar (value, type, domain->precision, new_, mem_length, TP_DOMAIN_CODESET (domain),
+				       TP_DOMAIN_COLLATION (domain));
 	      value->need_clear = true;
 	    }
 	}
@@ -10581,19 +11368,27 @@ mr_initval_string (DB_VALUE * value, int precision, int scale)
 static int
 mr_setval_string (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 {
+  return mr_setval_string_internal (dest, src, copy, DB_TYPE_VARCHAR);
+}
+
+static int
+mr_setval_string_internal (DB_VALUE * dest, const DB_VALUE * src, bool copy, DB_TYPE type)
+{
   int error = NO_ERROR;
   int src_precision, src_length;
   const char *src_str;
   char *new_, *new_compressed_buf;
 
   assert (!db_value_is_corrupted (src));
+  assert (type == DB_TYPE_VARCHAR || type == DB_TYPE_CLOB);
+
   if (src == NULL || DB_IS_NULL (src))
     {
-      error = db_value_domain_init (dest, DB_TYPE_VARCHAR, DB_DEFAULT_PRECISION, 0);
+      error = db_value_domain_init (dest, type, DB_DEFAULT_PRECISION, 0);
     }
   else if ((src_str = db_get_string (src)) == NULL)
     {
-      error = db_value_domain_init (dest, DB_TYPE_VARCHAR, db_value_precision (src), 0);
+      error = db_value_domain_init (dest, type, db_value_precision (src), 0);
       if (src->data.ch.info.is_max_string)
 	{
 	  dest->data.ch.info.style = MEDIUM_STRING;
@@ -10624,8 +11419,8 @@ mr_setval_string (DB_VALUE * dest, const DB_VALUE * src, bool copy)
       /* should we be paying attention to this? it is extremely dangerous */
       if (!copy)
 	{
-	  error = db_make_varchar (dest, src_precision, src_str, src_length, db_get_string_codeset (src),
-				   db_get_string_collation (src));
+	  error = mr_make_char_or_varchar (dest, type, src_precision, src_str, src_length,
+					   db_get_string_codeset (src), db_get_string_collation (src));
 	  dest->data.ch.medium.compressed_buf = src->data.ch.medium.compressed_buf;
 	  dest->data.ch.info.compressed_need_clear = false;
 	}
@@ -10634,7 +11429,7 @@ mr_setval_string (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 	  new_ = (char *) db_private_alloc (NULL, src_length + 1);
 	  if (new_ == NULL)
 	    {
-	      db_value_domain_init (dest, DB_TYPE_VARCHAR, src_precision, 0);
+	      db_value_domain_init (dest, type, src_precision, 0);
 	      assert (er_errid () != NO_ERROR);
 	      return er_errid ();
 	    }
@@ -10642,8 +11437,8 @@ mr_setval_string (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 	    {
 	      memcpy (new_, src_str, src_length);
 	      new_[src_length] = '\0';
-	      db_make_varchar (dest, src_precision, new_, src_length, db_get_string_codeset (src),
-			       db_get_string_collation (src));
+	      mr_make_char_or_varchar (dest, type, src_precision, new_, src_length, db_get_string_codeset (src),
+				       db_get_string_collation (src));
 	      dest->need_clear = true;
 	    }
 
@@ -10658,7 +11453,7 @@ mr_setval_string (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 	      if (new_compressed_buf == NULL)
 		{
 		  pr_clear_value (dest);
-		  db_value_domain_init (dest, DB_TYPE_VARCHAR, src_precision, 0);
+		  db_value_domain_init (dest, type, src_precision, 0);
 		  assert (er_errid () != NO_ERROR);
 		  return er_errid ();
 		}
@@ -10695,7 +11490,8 @@ static int
 mr_index_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
 			 int copy_buf_len)
 {
-  return mr_readval_string_internal (buf, value, domain, size, copy, copy_buf, copy_buf_len, CHAR_ALIGNMENT);
+  return mr_readval_string_internal (buf, value, domain, size, copy, copy_buf, copy_buf_len, CHAR_ALIGNMENT,
+				     DB_TYPE_VARCHAR);
 }
 
 static int
@@ -10714,7 +11510,8 @@ static int
 mr_data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
 			int copy_buf_len)
 {
-  return mr_readval_string_internal (buf, value, domain, size, copy, copy_buf, copy_buf_len, INT_ALIGNMENT);
+  return mr_readval_string_internal (buf, value, domain, size, copy, copy_buf, copy_buf_len, INT_ALIGNMENT,
+				     DB_TYPE_VARCHAR);
 }
 
 /*
@@ -10738,6 +11535,12 @@ mr_lengthval_string_internal (DB_VALUE * value, int disk, int align)
   len = value->data.ch.medium.size;
   if (!str)
     {
+      if (disk != 0 && value->data.ch.info.is_max_string)
+	{
+	  /* A max string has no buffer, and mr_writeval_string_internal () writes it as the empty string. Count the
+	   * same bytes, or a list file column sized here is one string header short of what is written into it. */
+	  return (align == INT_ALIGNMENT) ? or_packed_varchar_length (0) : or_varchar_length (0);
+	}
       return 0;
     }
   if (len < 0)
@@ -10751,6 +11554,12 @@ mr_lengthval_string_internal (DB_VALUE * value, int disk, int align)
     }
   else
     {
+      /* only the csql scalar-stream marker rides in a VARCHAR; CLOB envelopes belong to mr_data_lengthval_clob () */
+      if (mr_internal_lob_marker_from_value (value) == DB_VALUE_INTERNAL_LOB_MARKER_STREAM)
+	{
+	  return mr_internal_lob_marked_char_length (value, align);
+	}
+
       /* Test and try compression. */
       if (!DB_TRIED_COMPRESSION (value))
 	{
@@ -10812,6 +11621,14 @@ mr_writeval_string_internal (OR_BUF * buf, DB_VALUE * value, int align)
 
   if (value != NULL && !db_value_is_null (value))
     {
+      int marker = mr_internal_lob_marker_from_value (value);
+
+      /* only the csql scalar-stream marker rides in a VARCHAR; CLOB envelopes belong to mr_data_writeval_clob () */
+      if (marker == DB_VALUE_INTERNAL_LOB_MARKER_STREAM)
+	{
+	  return mr_internal_lob_write_marked_char (buf, value, marker, align);
+	}
+
       str = db_get_string (value);
       src_length = db_get_string_size (value);	/* size in bytes */
       if (src_length <= 0)
@@ -10874,7 +11691,7 @@ mr_writeval_string_internal (OR_BUF * buf, DB_VALUE * value, int align)
 
 static int
 mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
-			    int copy_buf_len, int align)
+			    int copy_buf_len, int align, DB_TYPE type)
 {
   int precision;
   int rc = NO_ERROR;
@@ -10885,6 +11702,10 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
     {
       if (size == -1)
 	{
+	  if (type == DB_TYPE_VARCHAR && mr_internal_lob_peek_varchar_stream (buf, align, size))
+	    {
+	      return mr_internal_lob_read_marked_char (buf, NULL, domain, size, copy_buf, copy_buf_len, align, type);
+	    }
 	  rc = or_skip_varchar (buf, align);
 	}
       else if (size)
@@ -10895,11 +11716,12 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
       return rc;
     }
 
-  precision = (domain != NULL) ? domain->precision : DB_MAX_VARCHAR_PRECISION;
+  precision = (domain != NULL) ? domain->precision
+    : ((type == DB_TYPE_CLOB) ? DB_MAX_LOB_PRECISION : DB_MAX_VARCHAR_PRECISION);
   if (size == 0)
     {
       /* its NULL */
-      db_value_domain_init (value, DB_TYPE_VARCHAR, precision, 0);
+      db_value_domain_init (value, type, precision, 0);
       return NO_ERROR;
     }
 
@@ -10907,6 +11729,12 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
     {
       assert (false);
       return ER_FAILED;
+    }
+
+  /* only the csql scalar-stream marker rides in a VARCHAR; CLOB envelopes belong to mr_data_readval_clob () */
+  if (type == DB_TYPE_VARCHAR && mr_internal_lob_peek_varchar_stream (buf, align, size))
+    {
+      return mr_internal_lob_read_marked_char (buf, value, domain, size, copy_buf, copy_buf_len, align, type);
     }
 
   /* Get the compressed size and uncompressed size from the buffer, and point the buf->ptr
@@ -10944,8 +11772,8 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
 	  goto cleanup;
 	}
 
-      db_make_varchar (value, precision, decompressed_string, expected_decompressed_size,
-		       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
+      mr_make_char_or_varchar (value, type, precision, decompressed_string, expected_decompressed_size,
+			       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
       value->need_clear = (decompressed_string != copy_buf) ? true : false;
 
 #if defined(CS_MODE)
@@ -10969,8 +11797,8 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
       if (!copy)
 	{
 	  assert (decompressed_string == NULL);
-	  db_make_varchar (value, precision, buf->ptr, expected_decompressed_size,
-			   TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
+	  mr_make_char_or_varchar (value, type, precision, buf->ptr, expected_decompressed_size,
+				   TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
 	  value->need_clear = false;
 	}
       else			/* if (!copy) */
@@ -10979,8 +11807,8 @@ mr_readval_string_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
 	  memcpy (decompressed_string, buf->ptr, expected_decompressed_size);
 	  decompressed_string[expected_decompressed_size] = '\0';
 
-	  db_make_varchar (value, precision, decompressed_string, expected_decompressed_size,
-			   TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
+	  mr_make_char_or_varchar (value, type, precision, decompressed_string, expected_decompressed_size,
+				   TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
 	  value->need_clear = (decompressed_string != copy_buf) ? true : false;
 	}
       db_set_compressed_string (value, NULL, DB_UNCOMPRESSABLE, false);
@@ -11019,12 +11847,16 @@ data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
   int compressed_size = 0, expected_decompressed_size = 0;
   char *decompressed_string = NULL, *compressed_string = NULL;
 
-  assert (type == DB_TYPE_CHAR || type == DB_TYPE_VARCHAR);
+  assert (type == DB_TYPE_CHAR || type == DB_TYPE_VARCHAR || type == DB_TYPE_CLOB);
 
   if (value == NULL)
     {
       if (size == -1)
 	{
+	  if (type == DB_TYPE_VARCHAR && mr_internal_lob_peek_varchar_stream (buf, align, size))
+	    {
+	      return mr_internal_lob_read_marked_char (buf, NULL, domain, size, copy_buf, copy_buf_len, align, type);
+	    }
 	  rc = or_skip_varchar (buf, align);
 	}
       else if (size)
@@ -11038,6 +11870,10 @@ data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
   if (type == DB_TYPE_CHAR)
     {
       precision = (domain != NULL) ? domain->precision : DB_MAX_CHAR_PRECISION;
+    }
+  else if (type == DB_TYPE_CLOB)
+    {
+      precision = (domain != NULL) ? domain->precision : DB_MAX_LOB_PRECISION;
     }
   else
     {
@@ -11054,6 +11890,12 @@ data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
     {
       assert (false);
       return ER_FAILED;
+    }
+
+  /* only the csql scalar-stream marker rides in a VARCHAR; CLOB envelopes belong to mr_data_readval_clob () */
+  if (type == DB_TYPE_VARCHAR && mr_internal_lob_peek_varchar_stream (buf, align, size))
+    {
+      return mr_internal_lob_read_marked_char (buf, value, domain, size, copy_buf, copy_buf_len, align, type);
     }
 
 /* Get the compressed size and uncompressed size from the buffer, and point the buf->ptr
@@ -11098,8 +11940,8 @@ data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 	    }
 	  else
 	    {
-	      db_make_varchar (value, precision, decompressed_string, expected_decompressed_size,
-			       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
+	      mr_make_char_or_varchar (value, type, precision, decompressed_string, expected_decompressed_size,
+				       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
 	    }
 	  value->need_clear = (decompressed_string != copy_buf) ? true : false;
 	  db_set_compressed_string (value, NULL, DB_NOT_YET_COMPRESSED, false);
@@ -11115,8 +11957,8 @@ data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 	    }
 	  else
 	    {
-	      db_make_varchar (value, precision, buf->ptr, expected_decompressed_size, TP_DOMAIN_CODESET (domain),
-			       TP_DOMAIN_COLLATION (domain));
+	      mr_make_char_or_varchar (value, type, precision, buf->ptr, expected_decompressed_size,
+				       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
 	    }
 	  value->need_clear = false;
 	  db_set_compressed_string (value, NULL, DB_UNCOMPRESSABLE, false);
@@ -11159,8 +12001,8 @@ data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 	    }
 	  else
 	    {
-	      db_make_varchar (value, precision, decompressed_string, expected_decompressed_size,
-			       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
+	      mr_make_char_or_varchar (value, type, precision, decompressed_string, expected_decompressed_size,
+				       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
 	    }
 	  value->need_clear = (decompressed_string != copy_buf) ? true : false;
 	  db_set_compressed_string (value, NULL, DB_NOT_YET_COMPRESSED, false);
@@ -11179,8 +12021,8 @@ data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int siz
 	    }
 	  else
 	    {
-	      db_make_varchar (value, precision, decompressed_string, expected_decompressed_size,
-			       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
+	      mr_make_char_or_varchar (value, type, precision, decompressed_string, expected_decompressed_size,
+				       TP_DOMAIN_CODESET (domain), TP_DOMAIN_COLLATION (domain));
 	    }
 	  value->need_clear = (decompressed_string != copy_buf) ? true : false;
 	  db_set_compressed_string (value, NULL, DB_UNCOMPRESSABLE, false);
@@ -13693,6 +14535,7 @@ mr_setval_varbit (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 {
   int error = NO_ERROR;
   int src_precision, src_length, src_bit_length;
+  int marker = DB_VALUE_INTERNAL_LOB_MARKER_NONE;
   char *new_;
   const char *src_str;
 
@@ -13707,6 +14550,7 @@ mr_setval_varbit (DB_VALUE * dest, const DB_VALUE * src, bool copy)
     }
   else
     {
+      marker = mr_internal_lob_marker_from_value (src);
       /* Get information from the value. */
       src_precision = db_value_precision (src);
       src_length = db_get_string_size (src);
@@ -13732,6 +14576,11 @@ mr_setval_varbit (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 	      db_make_varbit (dest, src_precision, new_, src_bit_length);
 	      dest->need_clear = true;
 	    }
+	}
+      /* only the csql scalar-stream marker rides in a VARBIT; BLOB envelopes belong to mr_setval_blob () */
+      if (marker == DB_VALUE_INTERNAL_LOB_MARKER_STREAM && error == NO_ERROR)
+	{
+	  db_value_mark_internal_lob (dest, marker);
 	}
     }
 
@@ -13784,6 +14633,12 @@ mr_lengthval_varbit_internal (DB_VALUE * value, int disk, int align)
   len = 0;
   if (value != NULL && db_get_string (value) != NULL)
     {
+      /* only the csql scalar-stream marker rides in a VARBIT; BLOB envelopes belong to mr_lengthval_blob_internal () */
+      if (mr_internal_lob_marker_from_value (value) == DB_VALUE_INTERNAL_LOB_MARKER_STREAM)
+	{
+	  return mr_internal_lob_marked_varbit_length (value, align);
+	}
+
       bit_length = db_get_string_length (value);	/* size in bits */
 
       if (align == INT_ALIGNMENT)
@@ -13808,6 +14663,14 @@ mr_writeval_varbit_internal (OR_BUF * buf, DB_VALUE * value, int align)
 
   if (value != NULL && (str = db_get_string (value)) != NULL)
     {
+      int marker = mr_internal_lob_marker_from_value (value);
+
+      /* only the csql scalar-stream marker rides in a VARBIT; BLOB envelopes belong to mr_writeval_blob_internal () */
+      if (marker == DB_VALUE_INTERNAL_LOB_MARKER_STREAM)
+	{
+	  return mr_internal_lob_write_marked_varbit (buf, value, marker, align);
+	}
+
       src_bit_length = db_get_string_length (value);	/* size in bits */
 
       if (align == INT_ALIGNMENT)
@@ -13847,6 +14710,11 @@ mr_readval_varbit_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
     {
       if (size == -1)
 	{
+	  if (mr_internal_lob_peek_marked_varbit (buf))
+	    {
+	      return mr_internal_lob_read_marked_varbit (buf, NULL, domain, size, copy_buf, copy_buf_len, align,
+							 DB_TYPE_VARBIT);
+	    }
 	  rc = or_skip_varbit (buf, align);
 	}
       else
@@ -13870,6 +14738,11 @@ mr_readval_varbit_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, 
 	{
 	  /* its NULL */
 	  db_value_domain_init (value, DB_TYPE_VARBIT, precision, 0);
+	}
+      else if (mr_internal_lob_peek_marked_varbit (buf))
+	{
+	  rc = mr_internal_lob_read_marked_varbit (buf, value, domain, size, copy_buf, copy_buf_len, align,
+						   DB_TYPE_VARBIT);
 	}
       else if (!copy)
 	{
@@ -14807,8 +15680,8 @@ pr_clear_compressed_string (DB_VALUE * value)
 
   db_type = DB_VALUE_DOMAIN_TYPE (value);
 
-  /* Clear only for variable-length string types (VARCHAR, CHAR). */
-  if (!TP_IS_CHAR_TYPE (db_type))
+  /* Clear only for compressible string types (VARCHAR, CHAR, CLOB). */
+  if (!TP_IS_CHAR_TYPE (db_type) && db_type != DB_TYPE_CLOB)
     {
       return NO_ERROR;		/* do nothing */
     }
@@ -14858,8 +15731,8 @@ pr_do_db_value_string_compression (DB_VALUE * value)
 
   db_type = DB_VALUE_DOMAIN_TYPE (value);
 
-  /* Compress only for variable-length string types (VARCHAR, CHAR). */
-  if (!TP_IS_CHAR_TYPE (db_type))
+  /* Compress only for compressible string types (VARCHAR, CHAR, CLOB). */
+  if (!TP_IS_CHAR_TYPE (db_type) && db_type != DB_TYPE_CLOB)
     {
       return rc;		/* do nothing */
     }
@@ -15395,15 +16268,1842 @@ mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
 	}
     }
 
-  /* the scalars' types are the documents' data: the server reads the key pair table, which holds the comparison of
-   * every pair of keys a value can have, resolved before any row */
+  /* of the scalar pairs a coercion converts, only an integer (or a string of one) against a DOUBLE or a string that
+   * converts to one compares through a DOUBLE, which rounds an integer above 2^53.
+   *
+   * mr_cmpval_json_number () compares two numbers by value and leaves the rest (DB_UNK) to the comparison below */
+  cmp_result = (do_coercion) ? mr_cmpval_json_number (&scalar_value1, &scalar_value2) : DB_UNK;
+  if (cmp_result == DB_UNK)
+    {
+      /* the scalars' types are the documents' data: the server reads the key pair table, which holds the comparison of
+       * every pair of keys a value can have, resolved before any row */
 #if defined (SERVER_MODE) || defined (SA_MODE)
-  cmp_result = domain_compare_by_type_pair (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
+      cmp_result = domain_compare_by_type_pair (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
 #else
-  cmp_result = tp_value_compare_with_error (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
+      cmp_result = tp_value_compare_with_error (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
 #endif
+    }
 
   pr_clear_value (&scalar_value1);
   pr_clear_value (&scalar_value2);
   return cmp_result;
+}
+
+/*
+ * mr_cmpval_json_number - compare two JSON scalars that are numbers by their values
+ *   return: the comparison; DB_UNK to leave any other pair to the scalars' own comparison, which is exact for two
+ *	     DOUBLEs and compares two strings as strings
+ *   value1(in): the first value mr_cmpval_json () compares: a scalar's SQL value, or an array's or object's body text
+ *   value2(in): the second value, of the same kind
+ *
+ * Behavior:
+ *   Two numbers in the form tp_json_scalar_to_number () reads compare by value: two BIGINTs as BIGINTs, and a BIGINT
+ *   against a DOUBLE exactly. Two strings, two DOUBLEs and a pair with a value that is not a number return DB_UNK.
+ *
+ * Reason:
+ *   The comparison through DOUBLE rounds an integer above 2^53 (2^62 + 1 equals 2^62.0), and mht_hash_json () hashes
+ *   an integer by its value, so two values equal through DOUBLE would not hash alike.
+ */
+static DB_VALUE_COMPARE_RESULT
+mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2)
+{
+  DB_VALUE number1, number2;
+  bool is_bigint1, is_bigint2;
+  DB_BIGINT bigint;
+  double number, integral, fraction;
+  int sign;
+
+  /* two strings compare as strings: '1' and '1.0' differ */
+  if (TP_IS_CHAR_TYPE (DB_VALUE_TYPE (value1)) && TP_IS_CHAR_TYPE (DB_VALUE_TYPE (value2)))
+    {
+      return DB_UNK;
+    }
+
+  if (!tp_json_scalar_to_number (value1, &number1) || !tp_json_scalar_to_number (value2, &number2))
+    {
+      return DB_UNK;
+    }
+
+  is_bigint1 = (DB_VALUE_TYPE (&number1) == DB_TYPE_BIGINT);
+  is_bigint2 = (DB_VALUE_TYPE (&number2) == DB_TYPE_BIGINT);
+  if (is_bigint1 && is_bigint2)
+    {
+      bigint = db_get_bigint (&number1);
+      return (bigint < db_get_bigint (&number2)) ? DB_LT : (bigint > db_get_bigint (&number2)) ? DB_GT : DB_EQ;
+    }
+  if (!is_bigint1 && !is_bigint2)
+    {
+      return DB_UNK;
+    }
+
+  /* a BIGINT against a DOUBLE that equals no BIGINT: it has a fraction, lies past the BIGINT range, or is NaN */
+  bigint = db_get_bigint ((is_bigint1) ? &number1 : &number2);
+  number = db_get_double ((is_bigint1) ? &number2 : &number1);
+
+  /* NaN ('nan' read as a number) has no BIGINT. The comparison through DOUBLE orders it after every number, and
+   * mht_hash_json () hashes it as a DOUBLE */
+  if (isnan (number))
+    {
+      return DB_UNK;
+    }
+
+  /* the integral part of -2^63 <= number < 2^63 converts to a BIGINT exactly; any other number is past every BIGINT */
+  if (number >= OR_BIGINT_BOUND_D)
+    {
+      sign = -1;
+    }
+  else if (number < -OR_BIGINT_BOUND_D)
+    {
+      sign = 1;
+    }
+  else
+    {
+      fraction = modf (number, &integral);
+      if (bigint != (DB_BIGINT) integral)
+	{
+	  sign = (bigint < (DB_BIGINT) integral) ? -1 : 1;
+	}
+      else
+	{
+	  /* the fraction decides */
+	  sign = (fraction > 0) ? -1 : (fraction < 0) ? 1 : 0;
+	}
+    }
+
+  /* sign is the BIGINT against the DOUBLE: flip it when the BIGINT is value2 */
+  if (!is_bigint1)
+    {
+      sign = -sign;
+    }
+  return (sign < 0) ? DB_LT : (sign > 0) ? DB_GT : DB_EQ;
+}
+
+/*
+ * TYPE CLOB
+ */
+
+/*
+ * CLOB primitive: a self-contained module. The disk layout is the VARCHAR one (length prefix, optional compression),
+ * so stored data is unchanged, but no CHAR/VARCHAR primitive function is called from here.
+ * A CLOB value has no per-value codeset/collation (db_make_clob () uses the server codeset), its precision is
+ * DB_MAX_LOB_PRECISION, and a marked value travels as an Internal LOB envelope (mr_internal_lob_* helpers).
+ */
+
+/* Instance memory of a CLOB/BLOB: [int length][int marker][bytes].  The marker keeps a locator (read from the server
+ * or bound from a query result) apart from a user string shaped like one, so the server never has to guess. */
+#define MR_LOB_MEM_PREFIX_SIZE (2 * (int) sizeof (int))
+#define MR_LOB_MEM_LENGTH(mem) (((int *) (mem))[0])
+#define MR_LOB_MEM_MARKER(mem) (((int *) (mem))[1])
+
+static int
+mr_lob_mem_marker (const DB_VALUE * value)
+{
+  /* only a locator or an upload is kept (and in SA mode a file source, which its heap path reads): a slot marker is
+   * restored by the server while its stream is active */
+  int marker = db_value_get_internal_lob_marker (value);
+
+#if defined (SA_MODE)
+  if (marker == DB_VALUE_INTERNAL_LOB_MARKER_FILE_SOURCE || marker == DB_VALUE_INTERNAL_LOB_MARKER_PENDING)
+    {
+      return marker;
+    }
+#endif /* SA_MODE */
+  return (marker == DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR || marker == DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD)
+    ? marker : DB_VALUE_INTERNAL_LOB_MARKER_NONE;
+}
+
+/*
+ * pr_lob_mem_is_upload () - true if the instance memory of a BLOB/CLOB attribute holds an upload token
+ *   memptr(in): memory of the attribute in an instance
+ */
+bool
+pr_lob_mem_is_upload (const void *memptr)
+{
+  const char *cur = *(const char *const *) memptr;
+
+  return cur != NULL && MR_LOB_MEM_MARKER (cur) == DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD;
+}
+
+static void
+mr_initmem_clob (void *mem, TP_DOMAIN * domain)
+{
+  *(char **) mem = NULL;
+}
+
+static int
+mr_setmem_clob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
+{
+  int error = NO_ERROR;
+  const char *src;
+  char *cur, *new_, **mem;
+  int src_length, new_length;
+
+  mem = (char **) memptr;
+  cur = *mem;
+
+  if (value == NULL || (src = db_get_string (value)) == NULL)
+    {
+      /* remove the current value */
+      if (cur != NULL)
+	{
+	  db_private_free_and_init (NULL, cur);
+	  mr_initmem_clob (memptr, domain);
+	}
+      return NO_ERROR;
+    }
+
+#if defined (CS_MODE)
+  /* a locator kept in an instance is written back as a reference: the rule a host variable gets */
+  error = internal_lob_locator_check_value (value);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+#endif /* CS_MODE */
+
+  src_length = db_get_string_size (value);
+  if (src_length < 0)
+    {
+      src_length = strlen (src);
+    }
+
+  /* the length and marker words, the bytes and a NUL terminator */
+  new_length = src_length + MR_LOB_MEM_PREFIX_SIZE + 1;
+  new_ = (char *) db_private_alloc (NULL, new_length);
+  if (new_ == NULL)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  if (cur != NULL)
+    {
+      db_private_free_and_init (NULL, cur);
+    }
+
+  MR_LOB_MEM_LENGTH (new_) = src_length;
+  MR_LOB_MEM_MARKER (new_) = mr_lob_mem_marker (value);
+  cur = new_ + MR_LOB_MEM_PREFIX_SIZE;
+  memcpy (cur, src, src_length);
+  cur[src_length] = '\0';
+  *mem = new_;
+
+  return error;
+}
+
+static int
+mr_getmem_clob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
+{
+  int mem_length, marker;
+  char **mem, *cur, *new_;
+
+  mem = (char **) memptr;
+  cur = *mem;
+
+  if (cur == NULL)
+    {
+      db_value_domain_init (value, DB_TYPE_CLOB, domain->precision, 0);
+      value->need_clear = false;
+      return NO_ERROR;
+    }
+
+  mem_length = MR_LOB_MEM_LENGTH (cur);
+  marker = MR_LOB_MEM_MARKER (cur);
+  cur += MR_LOB_MEM_PREFIX_SIZE;
+
+  if (TP_DOMAIN_COLLATION_FLAG (domain) != TP_DOMAIN_COLL_NORMAL)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+
+  if (!copy)
+    {
+      db_make_clob (value, domain->precision, cur, mem_length);
+      value->need_clear = false;
+    }
+  else
+    {
+      new_ = (char *) db_private_alloc (NULL, mem_length + 1);
+      if (new_ == NULL)
+	{
+	  assert (er_errid () != NO_ERROR);
+	  return er_errid ();
+	}
+      memcpy (new_, cur, mem_length);
+      new_[mem_length] = '\0';
+      db_make_clob (value, domain->precision, new_, mem_length);
+      value->need_clear = true;
+    }
+
+  if (marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+    {
+      db_value_mark_internal_lob (value, marker);
+    }
+
+  return NO_ERROR;
+}
+
+static int
+mr_data_lengthmem_clob (void *memptr, TP_DOMAIN * domain, int disk)
+{
+  char **mem, *cur;
+  int len = 0;
+
+  if (!disk)
+    {
+      return tp_Clob.size;
+    }
+
+  if (memptr != NULL)
+    {
+      mem = (char **) memptr;
+      cur = *mem;
+      if (cur != NULL)
+	{
+	  len = MR_LOB_MEM_LENGTH (cur);
+	  if (MR_LOB_MEM_MARKER (cur) != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+	    {
+	      DB_VALUE value;
+
+	      db_make_clob (&value, DB_MAX_LOB_PRECISION, cur + MR_LOB_MEM_PREFIX_SIZE, len);
+	      return mr_internal_lob_marked_char_length (&value, INT_ALIGNMENT);
+	    }
+	  if (len >= OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+	    {
+	      len = pr_get_compression_length ((cur + MR_LOB_MEM_PREFIX_SIZE), len) + PRIM_TEMPORARY_DISK_SIZE;
+	      len = or_packed_varchar_length (len) - PRIM_TEMPORARY_DISK_SIZE;
+	    }
+	  else
+	    {
+	      len = or_packed_varchar_length (len);
+	    }
+	}
+    }
+
+  return len;
+}
+
+static void
+mr_data_writemem_clob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain)
+{
+  char **mem, *cur;
+  int len;
+
+  mem = (char **) memptr;
+  cur = *mem;
+  if (cur != NULL)
+    {
+      len = MR_LOB_MEM_LENGTH (cur);
+      if (MR_LOB_MEM_MARKER (cur) != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+	{
+	  DB_VALUE value;
+
+	  /* the server takes only a marked value for a locator */
+	  db_make_clob (&value, DB_MAX_LOB_PRECISION, cur + MR_LOB_MEM_PREFIX_SIZE, len);
+	  (void) mr_internal_lob_write_marked_char (buf, &value, MR_LOB_MEM_MARKER (cur), INT_ALIGNMENT);
+	  return;
+	}
+      cur += MR_LOB_MEM_PREFIX_SIZE;
+      or_packed_put_varchar (buf, cur, len);
+    }
+}
+
+static void
+mr_data_readmem_clob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
+{
+  char **mem, *cur, *new_;
+  int len, mem_length, pad, compressed_size;
+  char *start;
+
+  /* the size must be explicit: it cannot be derived from the domain */
+  if (size < 0)
+    {
+      return;
+    }
+
+  if (memptr == NULL)
+    {
+      if (size)
+	{
+	  or_advance (buf, size);
+	}
+      return;
+    }
+
+  mem = (char **) memptr;
+  new_ = NULL;
+  if (size)
+    {
+      /* A marked value goes into the client's copy area as an envelope (mr_data_writemem_clob ()), and a flush the
+       * server refuses caches that area again: read the envelope back as the value it was. */
+      if (mr_internal_lob_peek_marked_char (buf))
+	{
+	  DB_VALUE value;
+
+	  *mem = NULL;
+	  if (mr_internal_lob_read_marked_char (buf, &value, domain, size, NULL, 0, INT_ALIGNMENT, DB_TYPE_CLOB)
+	      == NO_ERROR)
+	    {
+	      (void) mr_setmem_clob (memptr, domain, &value);
+	      pr_clear_value (&value);
+	    }
+	  return;
+	}
+
+      start = buf->ptr;
+
+      /* the packed length prefix becomes a full-word memory prefix */
+      if (or_get_varchar_compression_lengths (buf, &compressed_size, &len) != NO_ERROR)
+	{
+	  *mem = NULL;
+	  return;
+	}
+
+      mem_length = len + MR_LOB_MEM_PREFIX_SIZE + 1;
+      new_ = (char *) db_private_alloc (NULL, mem_length);
+      if (new_ == NULL)
+	{
+	  *mem = NULL;
+	  return;
+	}
+
+      MR_LOB_MEM_LENGTH (new_) = len;
+      cur = new_ + MR_LOB_MEM_PREFIX_SIZE;
+
+      /* decompresses, or copies, and writes the NUL terminator */
+      if (pr_get_compressed_data_from_buffer (buf, cur, compressed_size, len) != NO_ERROR)
+	{
+	  db_private_free (NULL, new_);
+	  *mem = NULL;
+	  ASSERT_ERROR ();
+	  return;
+	}
+      or_get_align32 (buf);
+      /* a record from the server holds a CLOB as the locator it built, never as content */
+      MR_LOB_MEM_MARKER (new_) = internal_lob_marker_parse_locator (cur, len, NULL)
+	? DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR : DB_VALUE_INTERNAL_LOB_MARKER_NONE;
+#if defined (CS_MODE)
+      if (MR_LOB_MEM_MARKER (new_) == DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR)
+	{
+	  internal_lob_locator_note_issued (cur, len);
+	}
+#endif /* CS_MODE */
+
+      /* obey a size larger than what was consumed */
+      pad = size - (int) (buf->ptr - start);
+      if (pad > 0)
+	{
+	  or_advance (buf, pad);
+	}
+    }
+  *mem = new_;
+}
+
+static void
+mr_freemem_clob (void *memptr)
+{
+  char *cur;
+
+  if (memptr != NULL)
+    {
+      cur = *(char **) memptr;
+      if (cur != NULL)
+	{
+	  db_private_free_and_init (NULL, cur);
+	}
+    }
+}
+
+static void
+mr_initval_clob (DB_VALUE * value, int precision, int scale)
+{
+  db_make_clob (value, precision, NULL, 0);
+  value->need_clear = false;
+}
+
+static int
+mr_setval_clob (DB_VALUE * dest, const DB_VALUE * src, bool copy)
+{
+  int error = NO_ERROR;
+  int src_precision, src_length;
+  const char *src_str;
+  char *new_, *new_compressed_buf;
+
+  assert (!db_value_is_corrupted (src));
+
+  if (src == NULL || DB_IS_NULL (src))
+    {
+      return db_value_domain_init (dest, DB_TYPE_CLOB, DB_DEFAULT_PRECISION, 0);
+    }
+
+  if ((src_str = db_get_string (src)) == NULL)
+    {
+      error = db_value_domain_init (dest, DB_TYPE_CLOB, db_value_precision (src), 0);
+      if (src->data.ch.info.is_max_string)
+	{
+	  dest->data.ch.info.style = MEDIUM_STRING;
+	  dest->data.ch.info.is_max_string = true;
+	  dest->domain.general_info.is_null = 0;
+	  dest->domain.char_info.collation_id = db_get_string_collation (src);
+	  dest->data.ch.medium.compressed_buf = NULL;
+	  dest->data.ch.medium.codeset = db_get_string_codeset (src);
+	  dest->data.ch.medium.compressed_size = DB_UNCOMPRESSABLE;
+	  dest->data.ch.info.compressed_need_clear = false;
+	  dest->data.ch.medium.size = 0;
+	  dest->data.ch.medium.length = -1;
+	  dest->data.ch.medium.buf = NULL;
+	}
+      return error;
+    }
+
+  src_precision = db_value_precision (src);
+  src_length = db_get_string_size (src);
+  if (src_length < 0)
+    {
+      src_length = strlen (src_str);
+    }
+
+  assert (src->data.ch.info.is_max_string == false);
+
+  if (!copy)
+    {
+      error = db_make_clob (dest, src_precision, src_str, src_length);
+      dest->data.ch.medium.compressed_buf = src->data.ch.medium.compressed_buf;
+      dest->data.ch.info.compressed_need_clear = false;
+    }
+  else
+    {
+      new_ = (char *) db_private_alloc (NULL, src_length + 1);
+      if (new_ == NULL)
+	{
+	  db_value_domain_init (dest, DB_TYPE_CLOB, src_precision, 0);
+	  assert (er_errid () != NO_ERROR);
+	  return er_errid ();
+	}
+      memcpy (new_, src_str, src_length);
+      new_[src_length] = '\0';
+      db_make_clob (dest, src_precision, new_, src_length);
+      dest->need_clear = true;
+
+      if (src->data.ch.medium.compressed_buf == NULL)
+	{
+	  dest->data.ch.medium.compressed_buf = NULL;
+	  dest->data.ch.info.compressed_need_clear = false;
+	}
+      else
+	{
+	  new_compressed_buf = (char *) db_private_alloc (NULL, src->data.ch.medium.compressed_size + 1);
+	  if (new_compressed_buf == NULL)
+	    {
+	      pr_clear_value (dest);
+	      db_value_domain_init (dest, DB_TYPE_CLOB, src_precision, 0);
+	      assert (er_errid () != NO_ERROR);
+	      return er_errid ();
+	    }
+	  memcpy (new_compressed_buf, src->data.ch.medium.compressed_buf, src->data.ch.medium.compressed_size);
+	  new_compressed_buf[src->data.ch.medium.compressed_size] = '\0';
+	  dest->data.ch.medium.compressed_buf = new_compressed_buf;
+	  dest->data.ch.info.compressed_need_clear = true;
+	}
+    }
+
+  /* the Internal LOB marker lives in compressed_size, so this copy carries it over */
+  dest->data.ch.medium.length = src->data.ch.medium.length;
+  dest->data.ch.medium.compressed_size = src->data.ch.medium.compressed_size;
+
+  return error;
+}
+
+static int
+mr_lengthval_clob_internal (DB_VALUE * value, int disk, int align)
+{
+  int len, marker, compressed_size;
+  bool is_temporary_data = false;
+  const char *str;
+
+  if (DB_IS_NULL (value))
+    {
+      return 0;
+    }
+  str = value->data.ch.medium.buf;
+  len = value->data.ch.medium.size;
+  if (str == NULL)
+    {
+      return 0;
+    }
+  if (len < 0)
+    {
+      len = strlen (str);
+    }
+
+  if (disk == 0)
+    {
+      return len;
+    }
+
+  marker = mr_internal_lob_marker_from_value (value);
+  if (marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+    {
+      return mr_internal_lob_marked_char_length (value, align);
+    }
+
+  if (!DB_TRIED_COMPRESSION (value))
+    {
+      (void) pr_do_db_value_string_compression (value);
+    }
+  compressed_size = db_get_compressed_size (value);
+
+  if (compressed_size > 0)
+    {
+      len = compressed_size + PRIM_TEMPORARY_DISK_SIZE;
+      is_temporary_data = true;
+    }
+  else
+    {
+      len = value->data.ch.medium.size;
+    }
+
+  if (len >= OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION && is_temporary_data == false)
+    {
+      /* compression failed but the size calls for the long encoding */
+      len += PRIM_TEMPORARY_DISK_SIZE;
+      is_temporary_data = true;
+    }
+
+  len = (align == INT_ALIGNMENT) ? or_packed_varchar_length (len) : or_varchar_length (len);
+
+  return is_temporary_data ? len - PRIM_TEMPORARY_DISK_SIZE : len;
+}
+
+static int
+mr_writeval_clob_internal (OR_BUF * buf, DB_VALUE * value, int align)
+{
+  int src_length, compressed_size, marker, size;
+  const char *str, *compressed_string, *string;
+  int rc = NO_ERROR;
+
+  if (value == NULL || db_value_is_null (value))
+    {
+      return NO_ERROR;
+    }
+
+  marker = mr_internal_lob_marker_from_value (value);
+  if (marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+    {
+      return mr_internal_lob_write_marked_char (buf, value, marker, align);
+    }
+
+  str = db_get_string (value);
+  src_length = db_get_string_size (value);
+  if (src_length <= 0)
+    {
+      if (src_length == 0)
+	{
+	  return pr_write_uncompressed_string_to_buffer (buf, "", 0, align);
+	}
+      src_length = strlen (str);
+    }
+
+  if (!DB_TRIED_COMPRESSION (value))
+    {
+      rc = pr_do_db_value_string_compression (value);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+    }
+
+  compressed_size = db_get_compressed_size (value);
+  compressed_string = DB_GET_COMPRESSED_STRING (value);
+
+  if (compressed_size == DB_UNCOMPRESSABLE && src_length < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+    {
+      return pr_write_uncompressed_string_to_buffer (buf, str, src_length, align);
+    }
+
+  assert (compressed_size != DB_NOT_YET_COMPRESSED);
+  if (compressed_string == NULL)
+    {
+      /* compression ran but the text did not shrink */
+      assert (compressed_size == DB_UNCOMPRESSABLE);
+      string = value->data.ch.medium.buf;
+    }
+  else
+    {
+      assert (compressed_size > 0);
+      string = compressed_string;
+    }
+  size = (compressed_size == DB_UNCOMPRESSABLE) ? 0 : compressed_size;
+
+  return pr_write_compressed_string_to_buffer (buf, string, size, src_length, align);
+}
+
+static int
+mr_readval_clob_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
+			  int copy_buf_len, int align)
+{
+  int precision;
+  int rc = NO_ERROR;
+  int compressed_size = 0, expected_decompressed_size = 0;
+  char *decompressed_string = NULL, *compressed_string = NULL;
+
+  if (value == NULL)
+    {
+      if (size == -1)
+	{
+	  if (mr_internal_lob_peek_marked_char (buf))
+	    {
+	      return mr_internal_lob_read_marked_char (buf, NULL, domain, size, copy_buf, copy_buf_len, align,
+						       DB_TYPE_CLOB);
+	    }
+	  rc = or_skip_varchar (buf, align);
+	}
+      else if (size)
+	{
+	  rc = or_advance (buf, size);
+	}
+
+      return rc;
+    }
+
+  precision = (domain != NULL) ? domain->precision : DB_MAX_LOB_PRECISION;
+  if (size == 0)
+    {
+      /* NULL */
+      db_value_domain_init (value, DB_TYPE_CLOB, precision, 0);
+      return NO_ERROR;
+    }
+
+  if (TP_DOMAIN_COLLATION_FLAG (domain) != TP_DOMAIN_COLL_NORMAL)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+
+  if (mr_internal_lob_peek_marked_char (buf))
+    {
+      return mr_internal_lob_read_marked_char (buf, value, domain, size, copy_buf, copy_buf_len, align, DB_TYPE_CLOB);
+    }
+
+  /* the compressed and uncompressed sizes; buf->ptr then points at the data */
+  rc = or_get_varchar_compression_lengths (buf, &compressed_size, &expected_decompressed_size);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+
+  if (copy || compressed_size > 0)
+    {
+      if (copy_buf && copy_buf_len >= expected_decompressed_size + 1)
+	{
+	  decompressed_string = copy_buf;
+	}
+      else
+	{
+	  decompressed_string = (char *) db_private_alloc (NULL, expected_decompressed_size + 1);
+	  if (decompressed_string == NULL)
+	    {
+	      rc = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto cleanup;
+	    }
+	}
+    }
+
+  if (compressed_size > 0)
+    {
+      rc = pr_get_compressed_data_from_buffer (buf, decompressed_string, compressed_size, expected_decompressed_size);
+      if (rc != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+
+      db_make_clob (value, precision, decompressed_string, expected_decompressed_size);
+      value->need_clear = (decompressed_string != copy_buf) ? true : false;
+
+#if defined(CS_MODE)
+      db_set_compressed_string (value, NULL, DB_NOT_YET_COMPRESSED, false);
+#else
+      compressed_string = (char *) db_private_alloc (NULL, compressed_size + 1);
+      if (compressed_string == NULL)
+	{
+	  rc = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto cleanup;
+	}
+
+      memcpy (compressed_string, buf->ptr, compressed_size);
+      compressed_string[compressed_size] = '\0';
+      db_set_compressed_string (value, compressed_string, compressed_size, true);
+#endif
+    }
+  else
+    {
+      assert (compressed_size == 0);
+      if (!copy)
+	{
+	  assert (decompressed_string == NULL);
+	  db_make_clob (value, precision, buf->ptr, expected_decompressed_size);
+	  value->need_clear = false;
+	}
+      else
+	{
+	  assert (decompressed_string != NULL);
+	  memcpy (decompressed_string, buf->ptr, expected_decompressed_size);
+	  decompressed_string[expected_decompressed_size] = '\0';
+
+	  db_make_clob (value, precision, decompressed_string, expected_decompressed_size);
+	  value->need_clear = (decompressed_string != copy_buf) ? true : false;
+	}
+      db_set_compressed_string (value, NULL, DB_UNCOMPRESSABLE, false);
+    }
+
+  or_skip_varchar_remainder (buf, (compressed_size > 0) ? compressed_size : expected_decompressed_size, align);
+
+cleanup:
+  if (rc != NO_ERROR)
+    {
+      if (decompressed_string != NULL && decompressed_string != copy_buf)
+	{
+	  db_private_free_and_init (NULL, decompressed_string);
+	}
+      if (compressed_string != NULL)
+	{
+	  db_private_free_and_init (NULL, compressed_string);
+	}
+    }
+
+  return rc;
+}
+
+static int
+mr_data_lengthval_clob (DB_VALUE * value, int disk)
+{
+  return mr_lengthval_clob_internal (value, disk, INT_ALIGNMENT);
+}
+
+static int
+mr_data_writeval_clob (OR_BUF * buf, DB_VALUE * value)
+{
+  return mr_writeval_clob_internal (buf, value, INT_ALIGNMENT);
+}
+
+static int
+mr_data_readval_clob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
+		      int copy_buf_len)
+{
+  return mr_readval_clob_internal (buf, value, domain, size, copy, copy_buf, copy_buf_len, INT_ALIGNMENT);
+}
+
+#if (MAJOR_VERSION >= 11) || (MAJOR_VERSION == 10 && MINOR_VERSION >= 1)
+/*
+ * data_readval_clob () - read a CLOB column straight from a heap record (unloaddb). Unlike mr_data_readval_clob ()
+ * it never keeps the compressed image: the value is marked DB_NOT_YET_COMPRESSED instead.
+ */
+int
+data_readval_clob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
+		   int copy_buf_len)
+{
+  int precision;
+  int align = INT_ALIGNMENT;
+  int rc = NO_ERROR;
+  int compressed_size = 0, expected_decompressed_size = 0;
+  char *decompressed_string = NULL;
+
+  if (value == NULL)
+    {
+      if (size == -1)
+	{
+	  if (mr_internal_lob_peek_marked_char (buf))
+	    {
+	      return mr_internal_lob_read_marked_char (buf, NULL, domain, size, copy_buf, copy_buf_len, align,
+						       DB_TYPE_CLOB);
+	    }
+	  rc = or_skip_varchar (buf, align);
+	}
+      else if (size)
+	{
+	  rc = or_advance (buf, size);
+	}
+
+      return rc;
+    }
+
+  precision = (domain != NULL) ? domain->precision : DB_MAX_LOB_PRECISION;
+  if (size == 0)
+    {
+      /* NULL */
+      db_value_domain_init (value, DB_TYPE_CLOB, precision, 0);
+      return NO_ERROR;
+    }
+
+  if (TP_DOMAIN_COLLATION_FLAG (domain) != TP_DOMAIN_COLL_NORMAL)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+
+  if (mr_internal_lob_peek_marked_char (buf))
+    {
+      return mr_internal_lob_read_marked_char (buf, value, domain, size, copy_buf, copy_buf_len, align, DB_TYPE_CLOB);
+    }
+
+  rc = or_get_varchar_compression_lengths (buf, &compressed_size, &expected_decompressed_size);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+
+  if (!copy && compressed_size == 0)
+    {
+      /* point into the record */
+      db_make_clob (value, precision, buf->ptr, expected_decompressed_size);
+      value->need_clear = false;
+      db_set_compressed_string (value, NULL, DB_UNCOMPRESSABLE, false);
+    }
+  else
+    {
+      if (copy_buf && copy_buf_len >= expected_decompressed_size + 1)
+	{
+	  decompressed_string = copy_buf;
+	}
+      else
+	{
+	  decompressed_string = (char *) db_private_alloc (NULL, expected_decompressed_size + 1);
+	  if (decompressed_string == NULL)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	}
+
+      if (compressed_size > 0)
+	{
+	  rc = pr_get_compressed_data_from_buffer (buf, decompressed_string, compressed_size,
+						   expected_decompressed_size);
+	  if (rc != NO_ERROR)
+	    {
+	      if (decompressed_string != copy_buf)
+		{
+		  db_private_free_and_init (NULL, decompressed_string);
+		}
+	      return rc;
+	    }
+	}
+      else
+	{
+	  memcpy (decompressed_string, buf->ptr, expected_decompressed_size);
+	  decompressed_string[expected_decompressed_size] = '\0';
+	}
+
+      db_make_clob (value, precision, decompressed_string, expected_decompressed_size);
+      value->need_clear = (decompressed_string != copy_buf) ? true : false;
+      db_set_compressed_string (value, NULL, (compressed_size > 0) ? DB_NOT_YET_COMPRESSED : DB_UNCOMPRESSABLE, false);
+    }
+
+  or_skip_varchar_remainder (buf, (compressed_size > 0) ? compressed_size : expected_decompressed_size, align);
+
+  return rc;
+}
+#endif // #if (MAJOR_VERSION >= 11) || (MAJOR_VERSION == 10 && MINOR_VERSION >= 1)
+
+static DB_VALUE_COMPARE_RESULT
+mr_data_cmpdisk_clob (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion, int total_order, int *start_colp)
+{
+  /* not shared with VARCHAR on purpose: a change to one type must not change the other */
+  DB_VALUE_COMPARE_RESULT c = DB_UNK;
+  char *str1, *str2;
+  int str_length1, str1_compressed_length = 0, str1_decompressed_length = 0;
+  int str_length2, str2_compressed_length = 0, str2_decompressed_length = 0;
+  OR_BUF buf1, buf2;
+  int rc = NO_ERROR;
+  char *string1 = NULL, *string2 = NULL;
+  bool alloced_string1 = false, alloced_string2 = false;
+  int strc;
+  bool ti = true;
+  static bool ignore_trailing_space = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
+
+  assert (domain != NULL);
+
+  str1 = (char *) mem1;
+  str2 = (char *) mem2;
+
+  str_length1 = OR_GET_BYTE (str1);
+  str_length2 = OR_GET_BYTE (str2);
+  if (!ignore_trailing_space)
+    {
+      ti = false;
+    }
+
+  if (str_length1 < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION && str_length2 < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+    {
+      str1 += OR_BYTE_SIZE;
+      str2 += OR_BYTE_SIZE;
+      strc = QSTR_COMPARE (domain->collation_id, (unsigned char *) str1, str_length1, (unsigned char *) str2,
+			   str_length2, ti);
+      return MR_CMP_RETURN_CODE (strc);
+    }
+
+  assert (str_length1 == OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION
+	  || str_length2 == OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION);
+
+  or_init (&buf1, str1, 0);
+  if (str_length1 == OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+    {
+      rc = or_get_varchar_compression_lengths (&buf1, &str1_compressed_length, &str1_decompressed_length);
+      if (rc != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      string1 = (char *) db_private_alloc (NULL, str1_decompressed_length + 1);
+      if (string1 == NULL)
+	{
+	  goto cleanup;
+	}
+      alloced_string1 = true;
+      rc = pr_get_compressed_data_from_buffer (&buf1, string1, str1_compressed_length, str1_decompressed_length);
+      if (rc != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      str_length1 = str1_decompressed_length;
+      string1[str_length1] = '\0';
+    }
+  else
+    {
+      string1 = buf1.ptr + OR_BYTE_SIZE;
+    }
+
+  or_init (&buf2, str2, 0);
+  if (str_length2 == OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+    {
+      rc = or_get_varchar_compression_lengths (&buf2, &str2_compressed_length, &str2_decompressed_length);
+      if (rc != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      string2 = (char *) db_private_alloc (NULL, str2_decompressed_length + 1);
+      if (string2 == NULL)
+	{
+	  goto cleanup;
+	}
+      alloced_string2 = true;
+      rc = pr_get_compressed_data_from_buffer (&buf2, string2, str2_compressed_length, str2_decompressed_length);
+      if (rc != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      str_length2 = str2_decompressed_length;
+      string2[str_length2] = '\0';
+    }
+  else
+    {
+      string2 = buf2.ptr + OR_BYTE_SIZE;
+    }
+
+  strc = QSTR_COMPARE (domain->collation_id, (unsigned char *) string1, str_length1, (unsigned char *) string2,
+		       str_length2, ti);
+  c = MR_CMP_RETURN_CODE (strc);
+
+cleanup:
+  if (string1 != NULL && alloced_string1)
+    {
+      db_private_free_and_init (NULL, string1);
+    }
+  if (string2 != NULL && alloced_string2)
+    {
+      db_private_free_and_init (NULL, string2);
+    }
+
+  return c;
+}
+
+static DB_VALUE_COMPARE_RESULT
+mr_cmpval_clob (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order, int *start_colp, int collation)
+{
+  DB_VALUE_COMPARE_RESULT c;
+  int size1, size2;
+  int strc;
+
+  static bool ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
+
+  DB_TYPE type1 = (DB_TYPE) value1->domain.char_info.type;
+  DB_TYPE type2 = (DB_TYPE) value2->domain.char_info.type;
+
+  const unsigned char *string1 = REINTERPRET_CAST (const unsigned char *, db_get_string (value1));
+  const unsigned char *string2 = REINTERPRET_CAST (const unsigned char *, db_get_string (value2));
+
+  /*
+   *  Check if the is_max_string flag set for each DB_VALUE.
+   *  If "value1" has the flag set, return 1, meaning that "value2" is Less Than "value1".
+   *  If "value2" has the flag set, return -1, meaning that "value1" is Greater Than "value2".
+   */
+
+  if (value1->data.ch.info.is_max_string != 0)
+    {
+      if (value2->data.ch.info.is_max_string != 0)
+	{
+	  /* Both strings are max_string. Therefore equal. Even though this should not happen. */
+	  assert (false);
+	  return DB_EQ;
+	}
+      return DB_GT;
+    }
+  else
+    {
+      if (value2->data.ch.info.is_max_string != 0)
+	{
+	  return DB_LT;
+	}
+    }
+
+  if (string1 == NULL || string2 == NULL || db_get_string_codeset (value1) != db_get_string_codeset (value2))
+    {
+      return DB_UNK;
+    }
+
+  size1 = (int) db_get_string_size (value1);
+  size2 = (int) db_get_string_size (value2);
+
+  if (size1 < 0)
+    {
+      size1 = strlen ((char *) string1);
+    }
+
+  if (size2 < 0)
+    {
+      size2 = strlen ((char *) string2);
+    }
+
+  if (collation == -1)
+    {
+      assert (false);
+      return DB_UNK;
+    }
+
+  strc = QSTR_COMPARE (collation, string1, size1, string2, size2, ti);
+  c = MR_CMP_RETURN_CODE (strc);
+
+  return c;
+}
+
+#if defined (ENABLE_UNUSED_FUNCTION)
+static int
+mr_cmpval_clob2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion, int total_order, int *start_colp)
+{
+  int c;
+  int len1, len2, string_size;
+
+  const unsigned char *string1 = REINTERPRET_CAST (const unsigned char *, db_get_string (value1));
+  const unsigned char *string2 = REINTERPRET_CAST (const unsigned char *, db_get_string (value2));
+
+  if (string1 == NULL || string2 == NULL)
+    {
+      return DB_UNK;
+    }
+
+  string_size = (int) db_get_string_size (value1);
+  len1 = MIN (string_size, length);
+  string_size = (int) db_get_string_size (value2);
+  len2 = MIN (string_size, length);
+
+  c = QSTR_COMPARE (string1, len1, string2, len2);
+  c = MR_CMP_RETURN_CODE (c);
+
+  return c;
+}
+#endif
+
+/*
+ * TYPE BLOB
+ */
+
+static void
+mr_initmem_blob (void *mem, TP_DOMAIN * domain)
+{
+  *(char **) mem = NULL;
+}
+
+
+static int
+mr_setmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
+{
+  int error = NO_ERROR;
+  const char *src;
+  char *cur, *new_, **mem;
+  int src_precision, src_length, src_length_bits, new_length;
+
+  /* get the current memory contents */
+  mem = (char **) memptr;
+  cur = *mem;
+
+  if (value == NULL || (src = db_get_string (value)) == NULL)
+    {
+      /* remove the current value */
+      if (cur != NULL)
+	{
+	  db_private_free_and_init (NULL, cur);
+	  mr_initmem_blob (memptr, domain);
+	}
+    }
+  else
+    {
+      /*
+       * Get information from the value.  Ignore precision for the time being
+       * since we really only care about the byte size of the value for varbit.
+       * Whether or not the value "fits" should have been checked by now.
+       */
+#if defined (CS_MODE)
+      /* a locator kept in an instance is written back as a reference: the rule a host variable gets */
+      error = internal_lob_locator_check_value (value);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+#endif /* CS_MODE */
+      src_precision = db_value_precision (value);
+      src_length = db_get_string_size (value);	/* size in bytes */
+      src_length_bits = db_get_string_length (value);	/* size in bits */
+
+      new_length = src_length + MR_LOB_MEM_PREFIX_SIZE;
+      new_ = (char *) db_private_alloc (NULL, new_length);
+      if (new_ == NULL)
+	{
+	  assert (er_errid () != NO_ERROR);
+	  error = er_errid ();
+	}
+      else
+	{
+	  if (cur != NULL)
+	    {
+	      db_private_free_and_init (NULL, cur);
+	    }
+
+	  /* pack in the length and marker words */
+	  MR_LOB_MEM_LENGTH (new_) = src_length_bits;
+	  MR_LOB_MEM_MARKER (new_) = mr_lob_mem_marker (value);
+	  cur = new_ + MR_LOB_MEM_PREFIX_SIZE;
+	  /* store the string */
+	  memcpy (cur, src, src_length);
+	  *mem = new_;
+	}
+    }
+
+  return error;
+}
+
+
+static int
+mr_getmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
+{
+  int error = NO_ERROR;
+  int mem_bit_length, marker;
+  char **mem, *cur, *new_;
+
+  /* get to the current value */
+  mem = (char **) memptr;
+  cur = *mem;
+
+  if (cur == NULL)
+    {
+      db_value_domain_init (value, DB_TYPE_BLOB, domain->precision, 0);
+      value->need_clear = false;
+    }
+  else
+    {
+      /* extract the length and marker words and the pointer to the actual string data */
+      mem_bit_length = MR_LOB_MEM_LENGTH (cur);
+      marker = MR_LOB_MEM_MARKER (cur);
+      cur += MR_LOB_MEM_PREFIX_SIZE;
+
+      if (!copy)
+	{
+	  db_make_blob (value, domain->precision, cur, mem_bit_length);
+	  value->need_clear = false;
+	}
+      else
+	{
+	  /* return it */
+	  new_ = (char *) db_private_alloc (NULL, BITS_TO_BYTES (mem_bit_length) + 1);
+	  if (new_ == NULL)
+	    {
+	      assert (er_errid () != NO_ERROR);
+	      error = er_errid ();
+	    }
+	  else
+	    {
+	      memcpy (new_, cur, BITS_TO_BYTES (mem_bit_length));
+	      /* The extra byte allocated above is the terminator: an internal LOB locator is read back as
+	       * text by CAS and csql, and a BLOB buffer carries no NUL of its own. */
+	      new_[BITS_TO_BYTES (mem_bit_length)] = '\0';
+	      db_make_blob (value, domain->precision, new_, mem_bit_length);
+	      value->need_clear = true;
+	    }
+	}
+
+      /* same as mr_getmem_clob (): only the kept marker */
+      if (error == NO_ERROR && marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+	{
+	  db_value_mark_internal_lob (value, marker);
+	}
+    }
+
+  return error;
+}
+
+
+static int
+mr_data_lengthmem_blob (void *memptr, TP_DOMAIN * domain, int disk)
+{
+  char **mem, *cur;
+  int len;
+
+  len = 0;
+  if (!disk)
+    {
+      len = tp_Blob.size;
+    }
+  else if (memptr != NULL)
+    {
+      mem = (char **) memptr;
+      cur = *mem;
+      if (cur != NULL)
+	{
+	  len = MR_LOB_MEM_LENGTH (cur);
+	  if (MR_LOB_MEM_MARKER (cur) != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+	    {
+	      DB_VALUE value;
+
+	      db_make_blob (&value, DB_MAX_LOB_PRECISION, cur + MR_LOB_MEM_PREFIX_SIZE, len);
+	      return mr_internal_lob_marked_varbit_length (&value, INT_ALIGNMENT);
+	    }
+	  len = or_packed_varbit_length (len);
+	}
+    }
+
+  return len;
+}
+
+
+static void
+mr_data_writemem_blob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain)
+{
+  char **mem, *cur;
+  int bitlen;
+
+  mem = (char **) memptr;
+  cur = *mem;
+  if (cur != NULL)
+    {
+      bitlen = MR_LOB_MEM_LENGTH (cur);
+      if (MR_LOB_MEM_MARKER (cur) != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+	{
+	  DB_VALUE value;
+
+	  /* same as mr_data_writemem_clob () */
+	  db_make_blob (&value, DB_MAX_LOB_PRECISION, cur + MR_LOB_MEM_PREFIX_SIZE, bitlen);
+	  (void) mr_internal_lob_write_marked_varbit (buf, &value, MR_LOB_MEM_MARKER (cur), INT_ALIGNMENT);
+	  return;
+	}
+      cur += MR_LOB_MEM_PREFIX_SIZE;
+      or_packed_put_varbit (buf, cur, bitlen);
+    }
+}
+
+
+/*
+ * The amount of memory requested is currently calculated based on the
+ * stored size prefix.  If we ever go to a system where we avoid storing the
+ * size, then we could use the size argument passed in to this function but
+ * that may also include any padding byte that added to bring us up to a word
+ * boundary. Might want some way to determine which bytes at the end of a
+ * string are padding.
+ */
+static void
+mr_data_readmem_blob (OR_BUF * buf, void *memptr, TP_DOMAIN * domain, int size)
+{
+  char **mem, *cur, *new_;
+  int bit_len;
+  int mem_length, pad;
+  char *start;
+  int rc = NO_ERROR;
+
+  /* Must have an explicit size here - can't be determined from the domain */
+  if (size < 0)
+    {
+      return;
+    }
+
+  if (memptr == NULL)
+    {
+      if (size)
+	{
+	  or_advance (buf, size);
+	}
+    }
+  else
+    {
+      mem = (char **) memptr;
+      cur = *mem;
+      /* should we be checking for existing strings ? */
+#if 0
+      if (cur != NULL)
+	db_private_free_and_init (NULL, cur);
+#endif
+
+      new_ = NULL;
+      if (size)
+	{
+	  /* same as mr_data_readmem_clob (): a refused flush caches the envelope mr_data_writemem_blob () wrote */
+	  if (mr_internal_lob_peek_marked_varbit (buf))
+	    {
+	      DB_VALUE value;
+
+	      *mem = NULL;
+	      if (mr_internal_lob_read_marked_varbit (buf, &value, domain, size, NULL, 0, INT_ALIGNMENT, DB_TYPE_BLOB)
+		  == NO_ERROR)
+		{
+		  (void) mr_setmem_blob (memptr, domain, &value);
+		  pr_clear_value (&value);
+		}
+	      return;
+	    }
+
+	  start = buf->ptr;
+
+	  /* KLUDGE, we have some knowledge of how the thing is stored here in order have some control over the
+	   * conversion between the packed length prefix and the full word memory length prefix. Might want to put this
+	   * in another specialized or_ function. */
+
+	  /* Get just the length prefix. */
+	  bit_len = or_get_varbit_length (buf, &rc);
+
+	  /*
+	   * Allocate storage for this string, including our own full word size
+	   * prefix.
+	   */
+	  mem_length = BITS_TO_BYTES (bit_len) + MR_LOB_MEM_PREFIX_SIZE;
+
+	  new_ = (char *) db_private_alloc (NULL, mem_length);
+	  if (new_ == NULL)
+	    {
+	      return;
+	    }
+	  else
+	    {
+	      /* store the length in our memory prefix */
+	      MR_LOB_MEM_LENGTH (new_) = bit_len;
+	      cur = new_ + MR_LOB_MEM_PREFIX_SIZE;
+
+	      /* read the string */
+	      or_get_data (buf, cur, BITS_TO_BYTES (bit_len));
+	      /* align like or_get_varchar */
+	      or_get_align32 (buf);
+	      /* same as mr_data_readmem_clob (): the server sends a BLOB as its locator */
+	      MR_LOB_MEM_MARKER (new_) = internal_lob_marker_parse_locator (cur, BITS_TO_BYTES (bit_len), NULL)
+		? DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR : DB_VALUE_INTERNAL_LOB_MARKER_NONE;
+#if defined (CS_MODE)
+	      if (MR_LOB_MEM_MARKER (new_) == DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR)
+		{
+		  internal_lob_locator_note_issued (cur, BITS_TO_BYTES (bit_len));
+		}
+#endif /* CS_MODE */
+	    }
+
+	  /*
+	   * If we were given a size, check to see if for some reason this is
+	   * larger than the already word aligned string that we have now
+	   * extracted.  This shouldn't be the case but since we've got a
+	   * length, we may as well obey it.
+	   */
+	  pad = size - (int) (buf->ptr - start);
+	  if (pad > 0)
+	    {
+	      or_advance (buf, pad);
+	    }
+	}
+      *mem = new_;
+    }
+}
+
+static void
+mr_freemem_blob (void *memptr)
+{
+  char *cur;
+
+  if (memptr != NULL)
+    {
+      cur = *(char **) memptr;
+      if (cur != NULL)
+	{
+	  db_private_free_and_init (NULL, cur);
+	}
+    }
+}
+
+static void
+mr_initval_blob (DB_VALUE * value, int precision, int scale)
+{
+  db_make_blob (value, precision, NULL, 0);
+  value->need_clear = false;
+}
+
+static int
+mr_setval_blob (DB_VALUE * dest, const DB_VALUE * src, bool copy)
+{
+  int error = NO_ERROR;
+  int src_precision, src_length, src_bit_length;
+  int marker = DB_VALUE_INTERNAL_LOB_MARKER_NONE;
+  char *new_;
+  const char *src_str;
+
+  assert (!db_value_is_corrupted (src));
+  if (src == NULL || DB_IS_NULL (src))
+    {
+      error = db_value_domain_init (dest, DB_TYPE_BLOB, DB_DEFAULT_PRECISION, 0);
+    }
+  else if ((src_str = db_get_string (src)) == NULL)
+    {
+      error = db_value_domain_init (dest, DB_TYPE_BLOB, db_value_precision (src), 0);
+    }
+  else
+    {
+      marker = mr_internal_lob_marker_from_value (src);
+      /* Get information from the value. */
+      src_precision = db_value_precision (src);
+      src_length = db_get_string_size (src);
+      src_bit_length = db_get_string_length (src);
+
+      /* should we be paying attention to this? it is extremely dangerous */
+      if (!copy)
+	{
+	  error = db_make_blob (dest, src_precision, src_str, src_bit_length);
+	}
+      else
+	{
+	  new_ = (char *) db_private_alloc (NULL, src_length + 1);
+	  if (new_ == NULL)
+	    {
+	      db_value_domain_init (dest, DB_TYPE_BLOB, src_precision, 0);
+	      assert (er_errid () != NO_ERROR);
+	      error = er_errid ();
+	    }
+	  else
+	    {
+	      memcpy (new_, src_str, src_length);
+	      db_make_blob (dest, src_precision, new_, src_bit_length);
+	      dest->need_clear = true;
+	    }
+	}
+      if (marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE && error == NO_ERROR)
+	{
+	  db_value_mark_internal_lob (dest, marker);
+	}
+    }
+
+  return error;
+}
+
+
+static int
+mr_data_lengthval_blob (DB_VALUE * value, int disk)
+{
+  return mr_lengthval_blob_internal (value, disk, INT_ALIGNMENT);
+}
+
+static int
+mr_data_writeval_blob (OR_BUF * buf, DB_VALUE * value)
+{
+  return mr_writeval_blob_internal (buf, value, INT_ALIGNMENT);
+}
+
+static int
+mr_data_readval_blob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
+		      int copy_buf_len)
+{
+  return mr_readval_blob_internal (buf, value, domain, size, copy, copy_buf, copy_buf_len, INT_ALIGNMENT);
+}
+
+static int
+mr_lengthval_blob_internal (DB_VALUE * value, int disk, int align)
+{
+  int bit_length, len;
+
+  len = 0;
+  if (value != NULL && db_get_string (value) != NULL)
+    {
+      int marker = mr_internal_lob_marker_from_value (value);
+
+      if (marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+	{
+	  return mr_internal_lob_marked_varbit_length (value, align);
+	}
+
+      bit_length = db_get_string_length (value);	/* size in bits */
+
+      if (align == INT_ALIGNMENT)
+	{
+	  len = or_packed_varbit_length (bit_length);
+	}
+      else
+	{
+	  len = or_varbit_length (bit_length);
+	}
+    }
+
+  return len;
+}
+
+static int
+mr_writeval_blob_internal (OR_BUF * buf, DB_VALUE * value, int align)
+{
+  int src_bit_length;
+  const char *str;
+  int rc = NO_ERROR;
+
+  if (value != NULL && (str = db_get_string (value)) != NULL)
+    {
+      int marker = mr_internal_lob_marker_from_value (value);
+
+      if (marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
+	{
+	  return mr_internal_lob_write_marked_varbit (buf, value, marker, align);
+	}
+
+      src_bit_length = db_get_string_length (value);	/* size in bits */
+
+      if (align == INT_ALIGNMENT)
+	{
+	  rc = or_packed_put_varbit (buf, str, src_bit_length);
+	}
+      else
+	{
+	  rc = or_put_varbit (buf, str, src_bit_length);
+	}
+    }
+
+  assert (buf->ptr <= buf->endptr);	/* safety check in heap_file.c */
+  return rc;
+}
+
+
+static int
+mr_readval_blob_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
+			  int copy_buf_len, int align)
+{
+  int pad, precision;
+  int str_bit_length, str_length;
+  char *new_, *start = NULL;
+  int rc = NO_ERROR;
+
+  if (value == NULL)
+    {
+      if (size == -1)
+	{
+	  if (mr_internal_lob_peek_marked_varbit (buf))
+	    {
+	      return mr_internal_lob_read_marked_varbit (buf, NULL, domain, size, copy_buf, copy_buf_len, align,
+							 DB_TYPE_BLOB);
+	    }
+	  rc = or_skip_varbit (buf, align);
+	}
+      else
+	{
+	  if (size)
+	    rc = or_advance (buf, size);
+	}
+    }
+  else
+    {
+      if (domain != NULL)
+	{
+	  precision = domain->precision;
+	}
+      else
+	{
+	  precision = DB_MAX_VARBIT_PRECISION;
+	}
+
+      if (size == 0)
+	{
+	  /* its NULL */
+	  db_value_domain_init (value, DB_TYPE_BLOB, precision, 0);
+	}
+      else if (mr_internal_lob_peek_marked_varbit (buf))
+	{
+	  rc = mr_internal_lob_read_marked_varbit (buf, value, domain, size, copy_buf, copy_buf_len, align,
+						   DB_TYPE_BLOB);
+	}
+      else if (!copy)
+	{
+	  str_bit_length = or_get_varbit_length (buf, &rc);
+	  if (rc == NO_ERROR)
+	    {
+	      db_make_blob (value, precision, buf->ptr, str_bit_length);
+	      value->need_clear = false;
+	      rc = or_skip_varbit_remainder (buf, str_bit_length, align);
+	    }
+	}
+      else
+	{
+	  if (size == -1)
+	    {
+	      /* Standard packed varbit with a size prefix */
+	      ;			/* do nothing */
+	    }
+	  else
+	    {			/* size != -1 */
+	      /* Standard packed varbit within an area of fixed size, usually this means we're looking at the disk
+	       * representation of an attribute. Just like the -1 case except we advance past the additional
+	       * padding. */
+	      start = buf->ptr;
+	    }			/* size != -1 */
+
+	  str_bit_length = or_get_varbit_length (buf, &rc);
+	  if (rc != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
+	  /* get the string byte length */
+	  str_length = BITS_TO_BYTES (str_bit_length);
+
+	  if (copy_buf && copy_buf_len >= str_length + 1)
+	    {
+	      /* read buf image into the copy_buf */
+	      new_ = copy_buf;
+	    }
+	  else
+	    {
+	      /*
+	       * Allocate storage for the string including the kludge NULL
+	       * terminator
+	       */
+	      new_ = (char *) db_private_alloc (NULL, str_length + 1);
+	    }
+
+	  if (new_ == NULL)
+	    {
+	      /* need to be able to return errors ! */
+	      if (domain)
+		{
+		  db_value_domain_init (value, TP_DOMAIN_TYPE (domain), TP_FLOATING_PRECISION_VALUE, 0);
+		}
+	      return ER_FAILED;
+	    }
+	  else
+	    {
+	      /* do not read the kludge NULL terminator */
+	      rc = or_get_data (buf, new_, str_length);
+	      if (rc == NO_ERROR && align == INT_ALIGNMENT)
+		{
+		  /* round up to a word boundary */
+		  rc = or_get_align32 (buf);
+		}
+
+	      if (rc != NO_ERROR)
+		{
+		  if (new_ != copy_buf)
+		    {
+		      db_private_free_and_init (NULL, new_);
+		    }
+		  return ER_FAILED;
+		}
+
+	      new_[str_length] = '\0';	/* append the kludge NULL terminator */
+	      db_make_blob (value, precision, new_, str_bit_length);
+	      value->need_clear = (new_ != copy_buf) ? true : false;
+
+	      if (size == -1)
+		{
+		  /* Standard packed varbit with a size prefix */
+		  ;		/* do nothing */
+		}
+	      else
+		{		/* size != -1 */
+		  /* Standard packed varbit within an area of fixed size, usually this means we're looking at the
+		   * disk representation of an attribute. Just like the -1 case except we advance past the
+		   * additional padding. */
+		  pad = size - (int) (buf->ptr - start);
+		  if (pad > 0)
+		    {
+		      rc = or_advance (buf, pad);
+		    }
+		}		/* size != -1 */
+	    }			/* else */
+	}
+
+    }
+  return rc;
+}
+
+
+static DB_VALUE_COMPARE_RESULT
+mr_data_cmpdisk_blob (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion, int total_order, int *start_colp)
+{
+  DB_VALUE_COMPARE_RESULT c;
+  int bit_length1, bit_length2;
+  int mem_length1, mem_length2, bitc;
+  OR_BUF buf1, buf2;
+  int error = NO_ERROR;
+
+  assert (domain != NULL);
+
+  or_init (&buf1, (char *) mem1, 0);
+  bit_length1 = or_get_varbit_length (&buf1, &error);
+  mem_length1 = BITS_TO_BYTES (bit_length1);
+  assert (error == NO_ERROR);
+
+  or_init (&buf2, (char *) mem2, 0);
+  bit_length2 = or_get_varbit_length (&buf2, &error);
+  mem_length2 = BITS_TO_BYTES (bit_length2);
+  assert (error == NO_ERROR);
+
+  bitc = varbit_compare ((unsigned char *) buf1.ptr, mem_length1, (unsigned char *) buf2.ptr, mem_length2);
+  c = MR_CMP_RETURN_CODE (bitc);
+
+  return c;
+}
+
+static DB_VALUE_COMPARE_RESULT
+mr_cmpval_blob (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order, int *start_colp, int collation)
+{
+  DB_VALUE_COMPARE_RESULT c;
+  int bitc;
+
+  const unsigned char *string1 = REINTERPRET_CAST (const unsigned char *, db_get_string (value1));
+  const unsigned char *string2 = REINTERPRET_CAST (const unsigned char *, db_get_string (value2));
+
+  if (string1 == NULL || string2 == NULL)
+    {
+      return DB_UNK;
+    }
+
+  bitc = varbit_compare (string1, (int) db_get_string_size (value1), string2, (int) db_get_string_size (value2));
+  c = MR_CMP_RETURN_CODE (bitc);
+
+  return c;
+}
+
+static DB_VALUE_COMPARE_RESULT
+mr_cmpval_blob2 (DB_VALUE * value1, DB_VALUE * value2, int length, int do_coercion, int total_order, int *start_colp)
+{
+  DB_VALUE_COMPARE_RESULT c;
+  int len1, len2, string_size;
+  int bitc;
+
+  const unsigned char *string1 = REINTERPRET_CAST (const unsigned char *, db_get_string (value1));
+  const unsigned char *string2 = REINTERPRET_CAST (const unsigned char *, db_get_string (value2));
+
+  if (string1 == NULL || string2 == NULL)
+    {
+      return DB_UNK;
+    }
+
+  string_size = (int) db_get_string_size (value1);
+  len1 = MIN (string_size, length);
+  string_size = (int) db_get_string_size (value2);
+  len2 = MIN (string_size, length);
+
+  bitc = varbit_compare (string1, len1, string2, len2);
+  c = MR_CMP_RETURN_CODE (bitc);
+
+  return c;
 }

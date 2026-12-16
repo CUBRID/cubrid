@@ -226,21 +226,11 @@ repl_log_info_alloc (LOG_TDES * tdes, int arr_size, bool need_realloc)
  *
  *   inst_oid(in): OID of the instance
  *
- * NOTE:For update operation, the server does "Heap stuff" after "Index Stuff".
- *     In order to reduce the cost of replication log, we generates a
- *     replication log at the point of indexing  processing step.
- *     (During index processing, the primary key value is fetched ..)
- *     After Heap operation, we have to set the target LSA into the
- *     replication log.
- *
- *     For update case, this function is called by locator_update_force().
- *     In the case of insert/delete cases, when the replication log info. is
- *     generated, the server already has the target transaction log(HEAP_INSERT
- *     or HEAP_DELETE).
- *     But, for the udpate case, the server doesn't has the target log when
- *     it generates the replication log. So, the server has to find out the
- *     location of replication record and match with the target transaction
- *     log after heap_update(). This is done by locator_update_force().
+ * NOTE: The replication record of an updated row is logged while its indexes are updated
+ *	 (locator_update_index ()), where the primary key value is at hand, with a null target LSA. The heap update
+ *	 keeps the LSA of its log record in tdes->repl_update_lsa, and locator_update_force () calls this function to
+ *	 copy it into the record when the whole update has succeeded. An update that fails after logging the record
+ *	 drops it instead (repl_cancel_unfilled_update ()).
  */
 int
 repl_add_update_lsa (THREAD_ENTRY * thread_p, const OID * inst_oid)
@@ -402,13 +392,15 @@ repl_get_key_digest (const OR_INDEX * index, char *digest)
  *   index(in): RK index whose digest is logged after the key value
  *   prior_dbvalue(in): NULL, or the value packed after the key (see LOG_REPL_SERIAL_PRIOR_VALUE_MAGIC)
  *   serial_issue(in): mark a _db_serial write that issues values (see LOG_REPL_SERIAL_ISSUE_MAGIC)
+ *   oos_attrid(in): NULL_ATTRID, or the target attribute packed after the key of an OOS record
+ *                   (see REPL_OOS_METADATA_MAGIC)
  *
  * NOTE:insert a replication log info to the transaction descriptor (tdes)
  */
 static int
 repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * inst_oid, LOG_RECTYPE log_type,
 			  LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const OR_INDEX * index,
-			  REPL_INFO_TYPE repl_info, DB_VALUE * prior_dbvalue, bool serial_issue)
+			  REPL_INFO_TYPE repl_info, DB_VALUE * prior_dbvalue, bool serial_issue, int oos_attrid)
 {
   int tran_index;
   LOG_TDES *tdes;
@@ -417,6 +409,10 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
   char *class_name = NULL;
   char *ptr;
   int error = NO_ERROR, strlen;
+  bool is_oos_repl = REPL_IS_OOS_RCVINDEX (rcvindex);
+
+  assert (!is_oos_repl || oos_attrid != NULL_ATTRID);
+  assert (!is_oos_repl || (prior_dbvalue == NULL && !serial_issue));
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -532,6 +528,10 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 	{
 	  repl_rec->length += INT_ALIGNMENT + OR_INT_SIZE + OR_INT_SIZE;
 	}
+      if (is_oos_repl)
+	{
+	  repl_rec->length += 2 * OR_INT_SIZE;	/* metadata magic and target attrid */
+	}
 
       ptr = (char *) malloc (repl_rec->length);
       if (ptr == NULL)
@@ -556,6 +556,12 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
       ptr = or_pack_int (ptr, metadata_length);
       memcpy (ptr, key_digest, metadata_length);
       ptr += metadata_length;
+      if (is_oos_repl)
+	{
+	  /* after the RK digest; appliers without typed OOS ignore it */
+	  ptr = or_pack_int (ptr, REPL_OOS_METADATA_MAGIC);
+	  ptr = or_pack_int (ptr, oos_attrid);
+	}
 
       /* fill the length of disk image of pk */
       or_pack_int (ptr_to_packed_key_value_size, packed_key_len);
@@ -596,8 +602,8 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
       break;
     case RVREPL_DATA_UPDATE:
       /*
-       * for the update case, this function is called before the heap
-       * file update, so we don't need to LSA for update log here.
+       * for the update case, the target LSA is not known yet; it is filled
+       * when the whole update has succeeded (see repl_add_update_lsa ()).
        */
       LSA_SET_NULL (&repl_rec->lsa);
       break;
@@ -616,6 +622,7 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 	}
       break;
     case RVREPL_OOS_INSERT:
+    case RVREPL_INTERNAL_LOB_INSERT:
     case RVREPL_DUMMY_OOS_RECORD:
       if (!tdes->oos_insert_lsa_queue.is_empty ())
 	{
@@ -624,7 +631,21 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 	}
       else
 	{
+	  /* every OOS insert pushes its LSA before its replication record is added; without one this record would
+	   * keep the LSA of an earlier use of the slot, and the applier would read another log record as the chunk */
 	  assert (false);
+	  if (repl_rec->repl_data != NULL)
+	    {
+	      free_and_init (repl_rec->repl_data);
+	    }
+	  repl_rec->length = 0;
+	  if (class_name != NULL)
+	    {
+	      free_and_init (class_name);
+	    }
+	  error = ER_REPL_ERROR;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "no OOS insert LSA to replicate");
+	  return error;
 	}
       break;
     case RVREPL_OOS_REUSE:
@@ -680,6 +701,23 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
   return error;
 }
 
+int
+repl_log_insert_oos (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * inst_oid,
+		     LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const OR_INDEX * index, REPL_INFO_TYPE repl_info,
+		     int attrid)
+{
+  assert (REPL_IS_OOS_RCVINDEX (rcvindex));
+
+  if (!REPL_IS_OOS_RCVINDEX (rcvindex) || attrid == NULL_ATTRID)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "invalid typed OOS replication metadata");
+      return ER_REPL_ERROR;
+    }
+
+  return repl_log_insert_internal (thread_p, class_oid, inst_oid, LOG_REPLICATION_DATA, rcvindex, key_dbvalue,
+				   index, repl_info, NULL, false, attrid);
+}
+
 /*
  * repl_log_insert - insert a replication info to the transaction descriptor
  *
@@ -697,7 +735,7 @@ repl_log_insert (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * ins
 		 LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const OR_INDEX * index, REPL_INFO_TYPE repl_info)
 {
   return repl_log_insert_internal (thread_p, class_oid, inst_oid, log_type, rcvindex, key_dbvalue, index,
-				   repl_info, NULL, false);
+				   repl_info, NULL, false, NULL_ATTRID);
 }
 
 /*
@@ -730,7 +768,7 @@ repl_log_insert_serial_write_back (THREAD_ENTRY * thread_p, const OID * serial_o
 
   error = repl_log_insert_internal (thread_p, oid_Serial_class_oid, serial_oidp, LOG_REPLICATION_DATA,
 				    RVREPL_DATA_UPDATE, key_dbvalue, index, REPL_INFO_TYPE_RBR_NORMAL,
-				    prior_dbvalue, false);
+				    prior_dbvalue, false, NULL_ATTRID);
   if (error == NO_ERROR)
     {
       error = repl_add_update_lsa (thread_p, serial_oidp);
@@ -760,7 +798,8 @@ repl_log_insert_serial_issue (THREAD_ENTRY * thread_p, const OID * serial_class_
   int error;
 
   error = repl_log_insert_internal (thread_p, serial_class_oidp, serial_oidp, LOG_REPLICATION_DATA,
-				    RVREPL_DATA_UPDATE, key_dbvalue, index, REPL_INFO_TYPE_RBR_NORMAL, NULL, true);
+				    RVREPL_DATA_UPDATE, key_dbvalue, index, REPL_INFO_TYPE_RBR_NORMAL, NULL, true,
+				    NULL_ATTRID);
   if (error == NO_ERROR)
     {
       error = repl_add_update_lsa (thread_p, serial_oidp);
@@ -979,16 +1018,79 @@ repl_log_abort_after_lsa (LOG_TDES * tdes, LOG_LSA * start_lsa)
 }
 
 /*
+ * repl_get_record_count - the number of the replication records of the current transaction
+ *
+ * return: the number, or -1 when the transaction is not found
+ *
+ * NOTE: An update takes it on entry to know the records it logs (see repl_cancel_unfilled_update ()).
+ */
+int
+repl_get_record_count (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  return tdes != NULL ? tdes->cur_repl_record : -1;
+}
+
+/*
+ * repl_cancel_unfilled_update - drop the update records that a failed update logged without their target LSA
+ *
+ * return: nothing
+ *
+ *   from(in): the number of the replication records when the failed update began (repl_get_record_count ())
+ *
+ * NOTE: locator_update_index () logs the record of an updated row with a null target LSA, which
+ *	 locator_update_force () fills (repl_add_update_lsa ()) only when the whole update succeeds. When the update
+ *	 fails after the record is logged, e.g. on its foreign key check, the record keeps the null LSA and the commit
+ *	 writes it: a replica cannot find the row it updates (CBRD-28251). Rolling back the statement does not drop
+ *	 it either, since repl_log_abort_after_lsa () drops the records by their LSA. So the failed update drops its
+ *	 own unfilled records here, and the OOS items that belong to them. A record that has its LSA, such as one of a
+ *	 cascaded foreign key action that succeeded, is left to the rollback.
+ */
+void
+repl_cancel_unfilled_update (THREAD_ENTRY * thread_p, int from)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  LOG_REPL_RECORD *repl_rec_arr;
+  int i;
+
+  if (tdes == NULL || from < 0)
+    {
+      return;
+    }
+
+  repl_rec_arr = tdes->repl_records;
+  for (i = from; i < tdes->cur_repl_record; i++)
+    {
+      if ((repl_rec_arr[i].rcvindex == RVREPL_DATA_UPDATE || repl_rec_arr[i].rcvindex == RVREPL_DATA_UPDATE_START
+	   || repl_rec_arr[i].rcvindex == RVREPL_DATA_UPDATE_END) && LSA_ISNULL (&repl_rec_arr[i].lsa))
+	{
+	  repl_rec_arr[i].must_flush = LOG_REPL_DONT_NEED_FLUSH;
+	  repl_oos_items_follow_row (tdes, i);
+	}
+    }
+
+  /* the OOS items of a row the failed update did not log */
+  for (i = tdes->cur_repl_record - 1; i >= from && repl_is_oos_item (repl_rec_arr[i].rcvindex); i--)
+    {
+      repl_rec_arr[i].must_flush = LOG_REPL_DONT_NEED_FLUSH;
+    }
+#if !defined (NDEBUG)
+  repl_assert_oos_items_follow_row (tdes, from, true);
+#endif
+}
+
+/*
  * repl_is_oos_item - whether the replication record is an OOS item of a heap row
  *
- * return: true for RVREPL_OOS_INSERT, RVREPL_DUMMY_OOS_RECORD and RVREPL_OOS_REUSE
+ * return: true for RVREPL_OOS_INSERT, RVREPL_INTERNAL_LOB_INSERT, RVREPL_DUMMY_OOS_RECORD and RVREPL_OOS_REUSE
  *
  *   rcvindex(in):
  */
 static bool
 repl_is_oos_item (LOG_RCVINDEX rcvindex)
 {
-  return rcvindex == RVREPL_OOS_INSERT || rcvindex == RVREPL_DUMMY_OOS_RECORD || rcvindex == RVREPL_OOS_REUSE;
+  return REPL_IS_OOS_RCVINDEX (rcvindex);
 }
 
 /*

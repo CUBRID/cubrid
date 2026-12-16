@@ -56,6 +56,7 @@
 #include "connection_defs.h"
 #include "language_support.h"
 #include "log_append.hpp"
+#include "log_commit_batch.hpp"
 #include "log_impl.h"
 #include "log_lsa.hpp"
 #include "log_manager.h"
@@ -393,6 +394,9 @@ static int logpb_get_cdc_arv_num_for_pageid (THREAD_ENTRY * thread_p, LOG_PAGEID
 
 static int logpb_flush_all_append_pages (THREAD_ENTRY * thread_p);
 static int logpb_append_next_record (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * ndoe);
+#if defined (SERVER_MODE)
+static LOG_TDES *logpb_note_commit_batch_wait (THREAD_ENTRY * thread_p, const LOG_LSA * flush_lsa);
+#endif /* SERVER_MODE */
 
 static void logpb_start_append (THREAD_ENTRY * thread_p, LOG_RECORD_HEADER * header);
 static void logpb_end_append (THREAD_ENTRY * thread_p, LOG_RECORD_HEADER * header);
@@ -956,7 +960,7 @@ logpb_locate_page (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, PAGE_FETCH_MODE f
     {
       assert (fetch_mode == OLD_PAGE);
       assert (log_bufptr->pageid == pageid);
-      logpb_log ("logpb_locate_page using log buffer entry for pageid = %lld", pageid);
+      logpb_log ("logpb_locate_page using log buffer entry for pageid = %lld", (long long int) pageid);
     }
 
   perfmon_inc_stat (thread_p, PSTAT_LOG_NUM_FETCHES);
@@ -2121,7 +2125,7 @@ logpb_read_page_from_file (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, LOG_CS_AC
 	  if (thread_p != NULL && thread_p->type == TT_VACUUM_MASTER)
 	    {
 	      vacuum_er_log_error (VACUUM_ER_LOG_MASTER | VACUUM_ER_LOG_ARCHIVES,
-				   "Failed to fetch page %lld from archives.", pageid);
+				   "Failed to fetch page %lld from archives.", (long long int) pageid);
 	    }
 #endif /* SERVER_MODE */
 	  goto error;
@@ -2160,7 +2164,7 @@ logpb_read_page_from_file (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, LOG_CS_AC
 		      if (thread_p != NULL && thread_p->type == TT_VACUUM_MASTER)
 			{
 			  vacuum_er_log_error (VACUUM_ER_LOG_MASTER | VACUUM_ER_LOG_ARCHIVES,
-					       "Failed to fetch page %lld from archives.", pageid);
+					       "Failed to fetch page %lld from archives.", (long long int) pageid);
 			}
 #endif /* SERVER_MODE */
 		      goto error;
@@ -2836,9 +2840,9 @@ logpb_next_append_page (THREAD_ENTRY * thread_p, LOG_SETDIRTY current_setdirty)
 
 #if defined(CUBRID_DEBUG)
   er_log_debug (ARG_FILE_LINE,
-		"log_next_append_page: new page id(%lld) total_append_page_count(%ld)"
-		" num_toflush(%d) use_append_page_sec(%f) need_flush(%d) commit_count(%ld)"
-		" total_commit_count(%ld)\n", (int) log_Stat.last_append_pageid, log_Stat.total_append_page_count,
+		"log_next_append_page: new page id(%lld) total_append_page_count(%lu)"
+		" num_toflush(%d) use_append_page_sec(%f) need_flush(%d) commit_count(%lu)"
+		" total_commit_count(%lu)\n", (long long) log_Stat.last_append_pageid, log_Stat.total_append_page_count,
 		flush_info->num_toflush, log_Stat.use_append_page_sec, need_flush,
 		log_Stat.last_commit_count_while_using_a_page, log_Stat.total_commit_count_while_using_a_page);
 #endif /* CUBRID_DEBUG */
@@ -3074,10 +3078,10 @@ logpb_append_next_record (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * node)
   log_Gl.append.appending_page_tde_encrypted = prior_is_tde_encrypted (node);
 
   logpb_log ("logpb_append_next_record: append a record\n"
-	     "log_Gl.hdr.append_lsa.offset = %d, total record size = %d, TDE-encryption = %d\n",
-	     log_Gl.hdr.append_lsa.load ().offset,
-	     sizeof (LOG_RECORD_HEADER) + node->data_header_length + node->ulength + node->rlength,
-	     log_Gl.append.appending_page_tde_encrypted);
+	     "log_Gl.hdr.append_lsa.offset = %d, total record size = %llu, TDE-encryption = %d\n",
+	     (int) log_Gl.hdr.append_lsa.load ().offset,
+	     (unsigned long long) (sizeof (LOG_RECORD_HEADER) + node->data_header_length + node->ulength
+				   + node->rlength), log_Gl.append.appending_page_tde_encrypted);
 
 
   log_Pb.append_lsa = log_Gl.hdr.append_lsa.load ();
@@ -3461,9 +3465,9 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   if (log_Gl.append.get_nxio_lsa ().pageid != logpb_get_page_id (flush_info->toflush[0]))
     {
       er_log_debug (ARG_FILE_LINE,
-		    "logpb_flush_all_append_pages: SYSTEM ERROR\n  NXIO_PAGE %d does not seem the same as next free"
-		    " append page %d to flush\n", log_Gl.append.get_nxio_lsa ().pageid,
-		    logpb_get_page_id (flush_info->toflush[0]));
+		    "logpb_flush_all_append_pages: SYSTEM ERROR\n  NXIO_PAGE %lld does not seem the same as next free"
+		    " append page %lld to flush\n", (long long) log_Gl.append.get_nxio_lsa ().pageid,
+		    (long long) logpb_get_page_id (flush_info->toflush[0]));
       goto error;
     }
 #endif /* CUBRID_DEBUG */
@@ -3685,7 +3689,8 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 	      /* found dirty */
 	      break;
 	    }
-	  logpb_log ("logpb_flush_all_append_pages: skip flushing not dirty page %lld.\n", bufptr->pageid);
+	  logpb_log ("logpb_flush_all_append_pages: skip flushing not dirty page %lld.\n",
+		     (long long int) bufptr->pageid);
 	}
       if (i == flush_info->num_toflush)
 	{
@@ -3968,12 +3973,12 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   log_Stat.total_commit_count_in_flush_pages += log_Stat.last_commit_count_in_flush_pages;
 
   er_log_debug (ARG_FILE_LINE,
-		"logpb_flush_all_append_pages: flush page(%ld / %d / %ld) avg flush count(%f), avg flush sec(%f)"
+		"logpb_flush_all_append_pages: flush page(%lu / %d / %d) avg flush count(%f), avg flush sec(%f)"
 		"commit count(%ld) avg commit count(%f)\n", log_Stat.last_flush_count_by_trans, dirty_page_count,
 		curr_flush_count,
 		(double) log_Stat.total_flush_count_by_trans / log_Stat.flushall_append_pages_call_count,
 		log_Stat.total_flush_sec_by_trans / log_Stat.flushall_append_pages_call_count, commit_count,
-		log_Stat.total_commit_count_in_flush_pages / log_Stat.flushall_append_pages_call_count);
+		(double) log_Stat.total_commit_count_in_flush_pages / log_Stat.flushall_append_pages_call_count);
 #endif /* CUBRID_DEBUG */
 
   pthread_mutex_unlock (&flush_info->flush_mutex);
@@ -4093,7 +4098,53 @@ logpb_flush_pages_direct (THREAD_ENTRY * thread_p)
 
   (void) logpb_flush_all_append_pages (thread_p);
   log_Stat.direct_flush_count++;
+#if defined (SERVER_MODE)
+  cublog::commit_batch.on_flushed ();
+#endif /* SERVER_MODE */
 }
+
+#if defined (SERVER_MODE)
+/*
+ * logpb_note_commit_batch_wait - count a flush wait in the commit batching window of the log flush daemon
+ *
+ * return: the descriptor that keeps the epoch of the broadcast that ends this wait, or NULL
+ *
+ *   flush_lsa(in): the record the wait is for
+ *
+ * Note: Only a wait whose record is not on disk yet counts. The system tdes is shared by threads: its waits are
+ *       arrivals, never returns, and it keeps no epoch.
+ */
+static LOG_TDES *
+logpb_note_commit_batch_wait (THREAD_ENTRY * thread_p, const LOG_LSA * flush_lsa)
+{
+  LOG_TDES *tdes;
+
+  if (!cublog::commit_batch.enabled () || !logpb_need_wal (flush_lsa))
+    {
+      return NULL;
+    }
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (tdes != NULL && tdes->tran_index == LOG_SYSTEM_TRAN_INDEX)
+    {
+      tdes = NULL;
+    }
+  /* the window's epoch starts at 1: epoch 0 is never a return */
+  cublog::commit_batch.note_arrival (tdes != NULL ? tdes->commit_batch_epoch : 0);
+
+  /* a waiter that holds fixed pages or 2PC locks cannot wait for the window */
+  if (pgbuf_has_perm_pages_fixed (thread_p))
+    {
+      cublog::commit_batch.on_urgent_request (thread_p, *flush_lsa, cublog::commit_batch_urgent_source::PAGES_FIXED);
+    }
+  else if (tdes != NULL && LOG_ISTRAN_2PC (tdes))
+    {
+      cublog::commit_batch.on_urgent_request (thread_p, *flush_lsa, cublog::commit_batch_urgent_source::TWO_PC);
+    }
+
+  return tdes;
+}
+#endif /* SERVER_MODE */
 
 /*
  * logpb_flush_pages - FLUSH LOG APPEND PAGES
@@ -4124,7 +4175,11 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
   int max_wait_time_in_msec = 1000;
   bool need_wakeup_LFT, need_wait;
   bool async_commit, group_commit;
+  bool woken = false;
+  UINT64 epoch = 0;
+  UINT64 slept_epoch;
   LOG_GROUP_COMMIT_INFO *group_commit_info = &log_Gl.group_commit_info;
+  LOG_TDES *tdes = NULL;
 
   assert (flush_lsa != NULL && !LSA_ISNULL (flush_lsa));
 
@@ -4194,6 +4249,8 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	  need_wakeup_LFT = true;
 	}
 
+      tdes = logpb_note_commit_batch_wait (thread_p, flush_lsa);
+
       while (logpb_need_wal (flush_lsa))
 	{
 	  gettimeofday (&start_time, NULL);
@@ -4204,6 +4261,8 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	  if (!logpb_need_wal (flush_lsa))
 	    {
 	      pthread_mutex_unlock (&group_commit_info->gc_mutex);
+	      /* a flush ended the wait before a broadcast did */
+	      woken = false;
 	      break;
 	    }
 
@@ -4211,10 +4270,24 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	    {
 	      log_wakeup_log_flush_daemon ();
 	    }
+	  slept_epoch = cublog::commit_batch.epoch ();
 	  (void) pthread_cond_timedwait (&group_commit_info->gc_cond, &group_commit_info->gc_mutex, &to);
+	  if (tdes != NULL)
+	    {
+	      /* only a broadcast moves the epoch, under gc_mutex: a timeout or a spurious wakeup leaves it as it was */
+	      epoch = cublog::commit_batch.epoch ();
+	      woken = epoch != slept_epoch;
+	    }
 	  pthread_mutex_unlock (&group_commit_info->gc_mutex);
 
 	  need_wakeup_LFT = true;
+	}
+
+      if (tdes != NULL)
+	{
+	  /* only a wait a broadcast ended makes the next one a return, while that epoch is current; a stale epoch would
+	   * count the next wait again in the same cycle */
+	  tdes->commit_batch_epoch = woken ? epoch : 0;
 	}
     }
 #endif /* SERVER_MODE */
@@ -4831,7 +4904,8 @@ logpb_create_volume_info (const char *db_fullname)
   if (volinfo_fp == NULL)
     {
       /* Unable to create the database volume information */
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 2, volinfo_fullname, db_fullname);
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, volinfo_fullname, db_fullname,
+			   er_get_msglog_filename ());
       return ER_BO_CANNOT_CREATE_VOL;
     }
   /*
@@ -6065,7 +6139,7 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 	}
     }
 
-  log_archive_er_log ("logpb_archive_active_log, arvhdr->fpageid = %lld\n", arvhdr->fpageid);
+  log_archive_er_log ("logpb_archive_active_log, arvhdr->fpageid = %lld\n", (long long int) arvhdr->fpageid);
 
   error_code = logpb_set_page_checksum (thread_p, malloc_arv_hdr_pgptr);
   if (error_code != NO_ERROR)
@@ -6263,8 +6337,8 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 	}
     }
 
-  log_archive_er_log ("logpb_archive_active_log end, arvhdr->fpageid = %lld, arvhdr->npages = %d\n", arvhdr->fpageid,
-		      arvhdr->npages);
+  log_archive_er_log ("logpb_archive_active_log end, arvhdr->fpageid = %lld, arvhdr->npages = %d\n",
+		      (long long int) arvhdr->fpageid, arvhdr->npages);
 
   free_and_init (malloc_arv_hdr_pgptr);
 
@@ -6402,7 +6476,8 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	{
 	  last_arv_num_to_delete = MIN (last_arv_num_to_delete, log_Gl.hdr.last_arv_num_for_syscrashes);
 	}
-      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld", vacuum_first_pageid);
+      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld",
+		     (long long int) vacuum_first_pageid);
       if (vacuum_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (vacuum_first_pageid))
 	{
 	  min_arv_required_for_vacuum = logpb_get_archive_number (thread_p, vacuum_first_pageid);
@@ -6423,7 +6498,7 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	{
 	  cdc_first_pageid = cdc_min_log_pageid_to_keep ();
 
-	  _er_log_debug (ARG_FILE_LINE, "First log pageid in cdc data is %lld", cdc_first_pageid);
+	  _er_log_debug (ARG_FILE_LINE, "First log pageid in cdc data is %lld", (long long int) cdc_first_pageid);
 	  if (cdc_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (cdc_first_pageid))
 	    {
 	      min_arv_required_for_cdc = logpb_get_cdc_arv_num_for_pageid (thread_p, cdc_first_pageid);
@@ -6468,7 +6543,8 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	    {
 	      flashback_first_pageid = flashback_min_log_pageid_to_keep ();
 
-	      _er_log_debug (ARG_FILE_LINE, "First log pageid for flashback is %lld", flashback_first_pageid);
+	      _er_log_debug (ARG_FILE_LINE, "First log pageid for flashback is %lld",
+			     (long long int) flashback_first_pageid);
 
 	      if (flashback_first_pageid != NULL_LOG_PAGEID && logpb_is_page_in_archive (flashback_first_pageid))
 		{
@@ -6533,8 +6609,8 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	{
 	  /* this is too problematic not to log in server error log too! */
 	  _er_log_debug (ARG_FILE_LINE, "Purge archives starting with %d and up until %d; "
-			 "vacuum_first_pageid = %d, last_arv_num_for_syscrashes = %d",
-			 first_arv_num_to_delete, last_arv_num_to_delete, vacuum_first_pageid,
+			 "vacuum_first_pageid = %lld, last_arv_num_for_syscrashes = %d",
+			 first_arv_num_to_delete, last_arv_num_to_delete, (long long int) vacuum_first_pageid,
 			 log_Gl.hdr.last_arv_num_for_syscrashes);
 	}
 
@@ -6703,8 +6779,10 @@ logpb_remove_archive_logs (THREAD_ENTRY * thread_p, const char *info_reason)
 	      last_deleted_arv_num = MIN (last_deleted_arv_num, min_arv_required_for_flashback);
 
 	      _er_log_debug (ARG_FILE_LINE,
-			     "FLASHBACK : first log pageid is %d, first archive log number is %d, last_deleted_arv_num is %d",
-			     flashback_first_pageid, min_arv_required_for_flashback, last_deleted_arv_num);
+			     "FLASHBACK : first log pageid is %lld, first archive log number is %d, "
+			     "last_deleted_arv_num is %d",
+			     (long long int) flashback_first_pageid, min_arv_required_for_flashback,
+			     last_deleted_arv_num);
 	    }
 	}
     }
@@ -8273,9 +8351,12 @@ logpb_set_backup_info_in_header (LOG_HEADER * log_hdr, FILEIO_BACKUP_LEVEL backu
  *   num_threads(in): number of threads
  *   zip_method(in): compression method
  *   zip_level(in): compression level
- *   skip_activelog(in):
- *   sleep_msecs(in):
+ *   skip_activelog(in): must be 0; the active log is always backed up
+ *   sleep_msecs(in): sleep time per 1MB of data volume read, server only (0: use io_backup_sleep_msecs)
+ *   separate_keys(in): copy the TDE keys file to a separate file instead of into the backup volume
  *
+ * The body runs in the steps marked "Step n" below. The log header records the backup only in step 10, after
+ * the last call that can fail. Every error after step 1 jumps to the error label at the end.
  */
 int
 logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_path, FILEIO_BACKUP_LEVEL backup_level,
@@ -8329,6 +8410,7 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   size_t read_thread_count = 0;
   int specified_thread_count = num_threads;
 
+  /* Step 1 (server only): allow one backup at a time. Step 12 and the error label clear the flag. */
 #if defined (SERVER_MODE)
   // check whether there is ongoing backup.
   LOG_CS_ENTER (thread_p);
@@ -8344,7 +8426,11 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   LOG_CS_EXIT (thread_p);
 #endif /* SERVER_MODE */
 
+  /* Step 2: prepare: mount the TDE keys file, open the backup session and start the read workers (server only). */
   memset (&session, 0, sizeof (FILEIO_BACKUP_SESSION));
+  /* The error path calls fileio_abort_backup (), which closes bkup.vdes unless it is NULL_VOLDES. If the key file
+   * mount below fails before fileio_initialize_backup () sets it, a zero here would close fd 0. */
+  session.bkup.vdes = NULL_VOLDES;
 
   /*
    * Determine the absolute path that corresponds with the desired location.
@@ -8381,6 +8467,7 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
     {
       assert (false);
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      error_code = ER_GENERIC_ERROR;
       goto error;
     }
 
@@ -8389,6 +8476,11 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
 loop:
 #endif /* SERVER_MODE */
 
+  /*
+   * Step 3: (server only) wait until no checkpoint and no no-logging index build is running, leaving LOG_CS while it
+   * sleeps, and block checkpoints. Then, in both modes, read the checkpoint LSA and the log end where the page copy
+   * starts, and leave LOG_CS.
+   */
   // actually, it is not really necessary for SA but just for code consistency.
   LOG_CS_ENTER (thread_p);
 
@@ -8476,6 +8568,7 @@ loop:
 
   LOG_CS_EXIT (thread_p);
 
+  /* Step 4: check the level. An incremental backup starts at the LSA of the lower level backup. */
   switch (backup_level)
     {
 
@@ -8520,6 +8613,9 @@ loop:
     }
 
   /*
+   * Step 5: read the backup information file. If the previous backup of this level is in the same location, delete
+   * the backup volumes of this level and higher, after asking the user.
+   *
    * Check for existing backup volumes in this location, and warn
    * the user that they will be destroyed.
    */
@@ -8532,16 +8628,16 @@ loop:
 	  error_code = ER_LOG_CREATE_DBBACKUP_DIRINFO;
 	  goto error;
 	}
-      /* check permission */
-      if (access (log_Name_bkupinfo, W_OK) != 0)
+      /* check permission, then open it only if it is writable, so that errno tells which of them failed */
+      if (access (log_Name_bkupinfo, W_OK) == 0)
 	{
-	  error_code = ER_LOG_CANNOT_ACCESS_BACKUP;
+	  backup_volinfo_fp = fopen (log_Name_bkupinfo, "r");
 	}
-      backup_volinfo_fp = fopen (log_Name_bkupinfo, "r");
-      if (error_code != NO_ERROR || backup_volinfo_fp == NULL)
+      if (backup_volinfo_fp == NULL)
 	{
 	  er_set_with_oserror (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_CANNOT_ACCESS_BACKUP, 1,
 			       log_Name_bkupinfo);
+	  error_code = ER_LOG_CANNOT_ACCESS_BACKUP;
 	  goto error;
 	}
       if (fileio_read_backup_info_entries (backup_volinfo_fp, FILEIO_FIRST_BACKUP_VOL_INFO) != NO_ERROR)
@@ -8621,6 +8717,7 @@ loop:
   LSA_COPY (&all_bkup_info[2].lsa, &log_Gl.hdr.bkup_level2_lsa);
   all_bkup_info[2].at_time = log_Gl.hdr.bkinfo[2].bkup_attime;
 
+  /* Step 6: print the verbose header. */
   if (session.verbose_fp)
     {
       if (backup_level != FILEIO_BACKUP_FULL_LEVEL)
@@ -8703,7 +8800,12 @@ loop:
       fprintf (session.verbose_fp, "-----------------------------------------------------------------------------\n");
     }
 
-  /* Begin backing up in earnest */
+  /*
+   * Step 7: write the backup header, then copy the TDE keys file, the volume information file and the permanent
+   * volumes, in this order. Once the loop has copied its first volume (bkup_in_progress; a failed keys file copy also
+   * counts), an error removes the backup volumes this backup has written. A separate keys file is not removed, and an
+   * error after fileio_start_backup () but before bkup_in_progress leaves the first backup volume on disk.
+   */
   assert (!skip_activelog);
   session.bkup.bkuphdr->skip_activelog = skip_activelog;
   LSA_COPY (&session.bkup.bkuphdr->start_log_end_lsa, &bkup_start_log_end_lsa);
@@ -8721,11 +8823,13 @@ loop:
       fileio_make_backup_name (bkpath_without_units, db_nopath_name_p, session.bkup.current_path, backup_level,
 			       FILEIO_NO_BACKUP_UNITS);
       tde_make_keys_file_fullname (separate_mk_path, bkpath_without_units, true);
-      /* Keep mounting mk file to be exclusive with other tools */
-      error_code = tde_copy_keys_file (thread_p, separate_mk_path, mk_path, false, true);
+      /* Keep mounting mk file to be exclusive with other tools. Keep it only when this backup mounted it (keys_vdes):
+       * tde_copy_keys_file () then gets that same descriptor, and this function dismounts it at the end. */
+      error_code = tde_copy_keys_file (thread_p, separate_mk_path, mk_path, false, keys_vdes != NULL_VOLDES);
       if (error_code != NO_ERROR)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TDE_BACKUP_KEYS_FILE_FAIL, 0);
+	  error_code = ER_TDE_BACKUP_KEYS_FILE_FAIL;
 	  goto error;
 	}
     }
@@ -8755,15 +8859,16 @@ loop:
 	case LOG_DBLOG_INFO_VOLID:
 	case LOG_DBLOG_BKUPINFO_VOLID:
 	  /*
-	   * These information volumes are backed-up at the very end.
+	   * The log information volume is copied in step 8. The backup
+	   * information file is not copied; step 8 and step 10 rewrite it.
 	   */
 	  volid++;
 	  continue;
 	case LOG_DBLOG_ACTIVE_VOLID:
 	  /*
-	   * Archiving log active must be done after all data volumes
-	   * have been backed up (in order to insure we get all of the
-	   * log records needed to restore consistency).
+	   * The active log is copied after this loop (step 8), when all data volumes
+	   * have been backed up, so that it holds all of the log records needed to
+	   * restore consistency. Go on to the first data volume.
 	   */
 	  volid = LOG_DBFIRST_VOLID;
 	  continue;
@@ -8800,6 +8905,12 @@ loop:
       bkup_in_progress = true;
     }
   while (volid != NULL_VOLID);
+
+  /*
+   * Step 8: under LOG_CS, flush the log, choose the archives this backup needs and pin them (the pin is server only),
+   * copy the log information volume, write the backup information file, copy the active log, then stamp end_time and
+   * wait for the next second. Every error inside exits LOG_CS before it jumps to the error label.
+   */
 
   /* at here, diable multi-thread usage for fast Log copy */
   session.read_thread_info.num_threads = 1;
@@ -8865,7 +8976,8 @@ loop:
   else
     {
       vacuum_first_pageid = vacuum_min_log_pageid_to_keep (thread_p);
-      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld\n", vacuum_first_pageid);
+      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld\n",
+		     (long long int) vacuum_first_pageid);
 
       if (vacuum_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (vacuum_first_pageid))
 	{
@@ -8967,6 +9079,7 @@ loop:
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_BACKUP_CS_EXIT, 1, log_Name_active);
 
+  /* Step 9: out of LOG_CS, copy the archives chosen in step 8. */
   if (first_arv_needed >= 0 && first_arv_needed <= last_arv_needed)
     {
       /* Once per backup: the only trace of a phase that ER_LOG_BACKUP_CS_ENTER and _EXIT no longer bracket. */
@@ -8983,6 +9096,10 @@ loop:
       _er_log_debug (ARG_FILE_LINE, "Backup of log archives %d to %d finished", first_arv_needed, last_arv_needed);
     }
 
+  /*
+   * Step 10: finish the backup volumes, stop the read workers (server only), write the final backup information file,
+   * then record the backup in the log header. Recording it is the success point.
+   */
   if (fileio_finish_backup (thread_p, &session) == NULL)
     {
       error_code = ER_FAILED;
@@ -8999,9 +9116,9 @@ loop:
       goto error;
     }
 
-  /* Past the last point that can destroy the backup: every error path above calls fileio_abort_backup (), which
-   * removes all backup volumes of this level. Recording only here makes the outcome atomic with nothing to undo -
-   * a backup that fails or is killed leaves the previous record untouched. Archive deletion waits for the same
+  /* Past the last point that can destroy the backup: every error path above (after step 1) leaves through the error
+   * label before the log header records this backup. Recording only here makes the outcome atomic with nothing to
+   * undo - a backup that fails or is killed leaves the previous record untouched. Archive deletion waits for the same
    * point.
    *
    * The active log image was copied before this, so it carries the previous backup's record. Taking an
@@ -9011,6 +9128,7 @@ loop:
   logpb_flush_header (thread_p);
   LOG_CS_EXIT (thread_p);
 
+  /* Step 11: remove the archives that are no longer needed (-r), and print the verbose footer. */
   if (delete_unneeded_logarchives != false)
     {
       catmsg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_DATABASE_BACKUP_WAS_TAKEN);
@@ -9044,6 +9162,11 @@ loop:
       fprintf (session.verbose_fp, "[ Database(%s) %s Backup end ]\n", boot_db_name (), str_tmp);
     }
 
+  /*
+   * Step 12: clean up. With false, fileio_abort_backup () ends the session without removing the backup volumes.
+   * Then (server only) let checkpoints run again and clear the backup flags. The error label below does the same, also
+   * stops the read workers, and removes the backup volumes this backup has written when bkup_in_progress is set.
+   */
   fileio_abort_backup (thread_p, &session, false);
 
 #if defined(SERVER_MODE)
@@ -12571,12 +12694,13 @@ error:
       bg_arv_info->last_sync_pageid = NULL_PAGEID;
 
       er_log_debug (ARG_FILE_LINE,
-		    "background archiving error, hdr->start_page_id = %d, hdr->current_page_id = %d, error:%d\n",
-		    bg_arv_info->start_page_id, bg_arv_info->current_page_id, error_code);
+		    "background archiving error, hdr->start_page_id = %lld, hdr->current_page_id = %lld, error:%d\n",
+		    (long long int) bg_arv_info->start_page_id, (long long int) bg_arv_info->current_page_id,
+		    error_code);
     }
 
-  log_archive_er_log ("logpb_background_archiving end, hdr->start_page_id = %d, hdr->current_page_id = %d\n",
-		      bg_arv_info->start_page_id, bg_arv_info->current_page_id);
+  log_archive_er_log ("logpb_background_archiving end, hdr->start_page_id = %lld, hdr->current_page_id = %lld\n",
+		      (long long int) bg_arv_info->start_page_id, (long long int) bg_arv_info->current_page_id);
 
   return error_code;
 }

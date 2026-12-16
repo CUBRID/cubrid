@@ -264,7 +264,7 @@ typedef enum
 {
   SPACEDB_OUTPUT_TITLE = 10,
   SPACEDB_MSG_BAD_OUTPUT = 11,
-  SPACEDB_OUTPUT_TITLE_LOB = 12,
+  SPACEDB_OUTPUT_TITLE_LOBFILE = 12,
 
   SPACEDB_MSG_ALL_HEADER_PAGES = 20,
   SPACEDB_MSG_ALL_HEADER_SIZE = 21,
@@ -318,6 +318,8 @@ typedef enum
 {
   DIAGDB_MSG_BAD_OUTPUT = 15,
   DIAGDB_MSG_UNKNOWN_CLASS = 16,
+  DIAGDB_MSG_NO_MORE_INPUT = 17,
+  DIAGDB_MSG_INVALID_INPUT = 18,
   DIAGDB_MSG_USAGE = 60
 } MSGCAT_DIAGDB_MSG;
 
@@ -367,7 +369,20 @@ typedef enum
   TRANLIST_MSG_TRAN_INDEX = 45,
   TRANLIST_MSG_SQL_ID = 46,
   TRANLIST_MSG_NOT_IN_STANDALONE = 59,
-  TRANLIST_MSG_USAGE = 60
+  TRANLIST_MSG_USAGE = 60,
+  TRANLIST_MSG_GLOBAL_BRANCH_TITLE = 61,
+  TRANLIST_MSG_GLOBAL_BRANCH_HEADER = 62,
+  TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE = 63,
+  TRANLIST_MSG_GLOBAL_BRANCH_ENTRY = 64,
+  TRANLIST_MSG_GLOBAL_COORD_TITLE = 65,
+  TRANLIST_MSG_GLOBAL_COORD_HEADER = 66,
+  TRANLIST_MSG_GLOBAL_COORD_UNDERSCORE = 67,
+  TRANLIST_MSG_GLOBAL_COORD_ENTRY = 68,
+  TRANLIST_MSG_GLOBAL_PENDING_TITLE = 69,
+  TRANLIST_MSG_GLOBAL_PENDING_HEADER = 70,
+  TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE = 71,
+  TRANLIST_MSG_GLOBAL_PENDING_ENTRY = 72,
+  TRANLIST_MSG_GLOBAL_NONE = 73
 } MSGCAT_TRANLIST_MSG;
 
 /* Message id in the set MSGCAT_UTIL_SET_KILLTRAN */
@@ -694,6 +709,7 @@ typedef enum
   RESTORESLAVE_MSG_HA_CATALOG_FAIL = 21,
   RESTORESLAVE_MSG_INVAILD_OPTIONS = 22,
   RESTORESLAVE_MSG_INVAILD_STATE = 23,
+  RESTORESLAVE_MSG_NO_MASTER_APPLY_INFO = 24,
   RESTORESLAVE_MSG_USAGE = 60
 } MSGCAT_RESTORESLAVE_MSG;
 
@@ -1094,8 +1110,9 @@ typedef struct _ha_config
 #define CREATE_FILE_PATH_L                      "file-path"
 #define CREATE_LOG_PATH_S                       'L'
 #define CREATE_LOG_PATH_L                       "log-path"
-#define CREATE_LOB_PATH_S                       'B'
-#define CREATE_LOB_PATH_L                       "lob-base-path"
+#define CREATE_LOBFILE_PATH_S                       'B'
+#define CREATE_LOBFILE_PATH_L                       "lobfile-base-path"
+#define CREATE_LOB_PATH_L                           "lob-base-path"	/* the old name of CREATE_LOBFILE_PATH_L */
 #define CREATE_SERVER_NAME_S                    10105
 #define CREATE_SERVER_NAME_L                    "server-name"
 #define CREATE_REPLACE_S                        'r'
@@ -1148,10 +1165,12 @@ typedef struct _ha_config
 #define COPY_REPLACE_L                          "replace"
 #define COPY_DELETE_SOURCE_S                    'd'
 #define COPY_DELETE_SOURCE_L                    "delete-source"
-#define COPY_LOB_PATH_S				'B'
-#define COPY_LOB_PATH_L				"lob-base-path"
-#define COPY_COPY_LOB_PATH_S			10308
-#define COPY_COPY_LOB_PATH_L			"copy-lob-path"
+#define COPY_LOBFILE_PATH_S				'B'
+#define COPY_LOBFILE_PATH_L				"lobfile-base-path"
+#define COPY_COPY_LOBFILE_PATH_S			10308
+#define COPY_COPY_LOBFILE_PATH_L			"copy-lobfile-path"
+#define COPY_LOB_PATH_L					"lob-base-path"	/* the old names of the two above */
+#define COPY_COPY_LOB_PATH_L				"copy-lob-path"
 
 /* deletedb option list */
 #define DELETE_OUTPUT_FILE_S                    'o'
@@ -1385,6 +1404,8 @@ typedef struct _ha_config
 #define TRANLIST_FULL_SQL_L                     "full"
 #define TRANLIST_DBA_PASSWORD_S                 12600
 #define TRANLIST_DBA_PASSWORD_L                 "dba-password"
+#define TRANLIST_GLOBAL_S                       'g'
+#define TRANLIST_GLOBAL_L                       "global"
 
 
 /* killtran option list */
@@ -1454,6 +1475,8 @@ typedef struct _ha_config
 #define LOAD_SCHEMA_FILE_LIST_L                 "schema-file-list"
 #define LOAD_NO_LOGGING_INDEX_S                 11827
 #define LOAD_NO_LOGGING_INDEX_L                 "no-logging-index"
+#define LOAD_REPARTITIONING_S                   11828
+#define LOAD_REPARTITIONING_L                   "repartitioning"
 
 /* unloaddb option list */
 #define UNLOAD_INPUT_CLASS_FILE_S               'i'
@@ -1508,14 +1531,16 @@ typedef struct _ha_config
 #define UNLOAD_STRING_BUFFER_SIZE_L             "use-string-buffer"
 #define UNLOAD_REQUEST_PAGES_S                  11924
 #define UNLOAD_REQUEST_PAGES_L                  "use-request-pages"
-#define UNLOAD_MT_PROCESS_S                     11925
-#define UNLOAD_MT_PROCESS_L                     "process"
 #define UNLOAD_SAMPLING_TEST_S                  11926
 #define UNLOAD_SAMPLING_TEST_L                  "sampling-test"
 #define UNLOAD_ENHANCED_ESTIMATES_S             11927
 #define UNLOAD_ENHANCED_ESTIMATES_L             "enhanced-estimates"
 #define UNLOAD_DATA_FORMAT_S                    11928
 #define UNLOAD_DATA_FORMAT_L                    "data-format"
+#define UNLOAD_READ_AHEAD_SECTORS_S             11929
+#define UNLOAD_READ_AHEAD_SECTORS_L             "read-ahead-sectors"
+#define UNLOAD_FETCHER_COUNT_S                  11930
+#define UNLOAD_FETCHER_COUNT_L                  "fetcher-count"
 
 /* compactdb option list */
 #define COMPACT_VERBOSE_S                       'v'
@@ -1593,6 +1618,8 @@ typedef struct _ha_config
 /* 12020: CSQL_SYSADM_REBUILD_CATALOG_S (obsolete) */
 #define CSQL_NOPRINT_TITLE_S			12021
 #define CSQL_NOPRINT_TITLE_L			"skip-title"
+#define CSQL_ECHO_S				12022
+#define CSQL_ECHO_L				"echo"
 
 #define COMMDB_SERVER_LIST_S                    'P'
 #define COMMDB_SERVER_LIST_L                    "server-list"

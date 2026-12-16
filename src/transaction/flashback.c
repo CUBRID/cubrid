@@ -1126,7 +1126,7 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 	      error =
 		cdc_make_dml_loginfo (thread_p, trid, context->user,
 				      rec_type == LOG_SUPPLEMENT_INSERT ? CDC_INSERT : CDC_TRIGGER_INSERT, classoid,
-				      NULL, &redo_recdes, log_info_entry, true);
+				      NULL, &redo_recdes, log_info_entry, true, &cur_log_rec_lsa);
 
 	      if (error != NO_ERROR)
 		{
@@ -1180,14 +1180,14 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 		  error =
 		    cdc_make_dml_loginfo (thread_p, trid, context->user,
 					  rec_type == LOG_SUPPLEMENT_UPDATE ? CDC_INSERT : CDC_TRIGGER_INSERT, classoid,
-					  NULL, &redo_recdes, log_info_entry, true);
+					  NULL, &redo_recdes, log_info_entry, true, &cur_log_rec_lsa);
 		}
 	      else
 		{
 		  error =
 		    cdc_make_dml_loginfo (thread_p, trid, context->user,
 					  rec_type == LOG_SUPPLEMENT_UPDATE ? CDC_UPDATE : CDC_TRIGGER_UPDATE, classoid,
-					  &undo_recdes, &redo_recdes, log_info_entry, true);
+					  &undo_recdes, &redo_recdes, log_info_entry, true, &cur_log_rec_lsa);
 		}
 
 	      if (error != NO_ERROR)
@@ -1230,7 +1230,7 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 	      error =
 		cdc_make_dml_loginfo (thread_p, trid, context->user,
 				      rec_type == LOG_SUPPLEMENT_DELETE ? CDC_DELETE : CDC_TRIGGER_DELETE, classoid,
-				      &undo_recdes, NULL, log_info_entry, true);
+				      &undo_recdes, NULL, log_info_entry, true, &cur_log_rec_lsa);
 
 	      if (error != NO_ERROR)
 		{

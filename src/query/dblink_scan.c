@@ -46,6 +46,7 @@
 #include "tz_support.h"
 #include <cas_cci.h>
 #include <broker_cas_protocol.h>
+#include "shard_key.h"		/* the engine's LOB u_types, which cas_cci.h names otherwise or lacks */
 
 #include <db_json.hpp>
 
@@ -112,125 +113,56 @@
  *                 received by the cci interface
  */
 
-static int type_map[] = {
-  0,
-  CCI_A_TYPE_STR,		/* CCI_U_TYPE_CHAR */
-  CCI_A_TYPE_STR,		/* CCI_U_TYPE_STRING */
-
-  /* TODO:
-   * CCI_U_TYPE_NCHAR and CCI_U_TYPE_VARNCHAR will no longer be used(NCHAR was deprecated).
-   * However, to maintain compatibility with previous versions, the enum list will be preserved.       
-   */
-  CCI_A_TYPE_STR,		/* CCI_U_TYPE_NCHAR */
-  CCI_A_TYPE_STR,		/* CCI_U_TYPE_VARNCHAR */
-
-  CCI_A_TYPE_BIT,		/* CCI_U_TYPE_BIT */
-  CCI_A_TYPE_BIT,		/* CCI_U_TYPE_VARBIT */
-  CCI_A_TYPE_STR,		/* CCI_U_TYPE_NUMERIC */
-  CCI_A_TYPE_INT,		/* CCI_U_TYPE_INT */
-  CCI_A_TYPE_INT,		/* CCI_U_TYPE_SHORT */
-  CCI_A_TYPE_DOUBLE,		/* CCI_U_TYPE_MONETARY */
-  CCI_A_TYPE_FLOAT,		/* CCI_U_TYPE_FLOAT */
-  CCI_A_TYPE_DOUBLE,		/* CCI_U_TYPE_DOUBLE */
-  CCI_A_TYPE_DATE,		/* CCI_U_TYPE_DATE */
-  CCI_A_TYPE_DATE,		/* CCI_U_TYPE_TIME */
-  CCI_A_TYPE_DATE,		/* CCI_U_TYPE_TIMESTAMP */
-
-  /* not support for collection type, processing as null */
-  0,				/* CCI_U_TYPE_SET */
-  0,				/* CCI_U_TYPE_MULTISET */
-  0,				/* CCI_U_TYPE_SEQUENCE */
-  0,				/* CCI_U_TYPE_OBJECT */
-
-  0,				/* CCI_U_TYPE_RESULTSET */
-  CCI_A_TYPE_BIGINT,		/* CCI_U_TYPE_BIGINT */
-  CCI_A_TYPE_DATE,		/* CCI_U_TYPE_DATETIME */
-
-  /* not support for BLOB, CLOB, and ENUM */
-  0,				/* CCI_U_TYPE_BLOB */
-  0,				/* CCI_U_TYPE_CLOB */
-  0,				/* CCI_U_TYPE_ENUM */
-
-  CCI_A_TYPE_UINT,		/* CCI_U_TYPE_USHORT */
-  CCI_A_TYPE_UINT,		/* CCI_U_TYPE_UINT */
-  CCI_A_TYPE_UBIGINT,		/* CCI_U_TYPE_UBIGINT */
-  CCI_A_TYPE_DATE_TZ,		/* CCI_U_TYPE_TIMESTAMPTZ */
-  CCI_A_TYPE_DATE_TZ,		/* CCI_U_TYPE_TIMESTAMPLTZ */
-  CCI_A_TYPE_DATE_TZ,		/* CCI_U_TYPE_DATETIMETZ */
-  CCI_A_TYPE_DATE_TZ,		/* CCI_U_TYPE_DATETIMELTZ */
-  /* Disabled type */
-  CCI_A_TYPE_DATE_TZ,		/* CCI_U_TYPE_TIMETZ - internal only, RESERVED */
-  /* end of disabled types */
-  CCI_A_TYPE_STR		/* CCI_U_TYPE_JSON */
-};
+/* the CCI_A_TYPE a column of this u_type is read as; by name, as the numbers are the bundled CCI's (cas_cci.h) */
+static int
+dblink_utype_to_a_type (int utype)
+{
+  switch (utype)
+    {
+    case CCI_U_TYPE_CHAR:
+    case CCI_U_TYPE_STRING:
+    case CCI_U_TYPE_NCHAR:
+    case CCI_U_TYPE_VARNCHAR:
+    case CCI_U_TYPE_NUMERIC:
+    case CCI_U_TYPE_JSON:
+      return CCI_A_TYPE_STR;
+    case CCI_U_TYPE_BIT:
+    case CCI_U_TYPE_VARBIT:
+      return CCI_A_TYPE_BIT;
+    case CCI_U_TYPE_INT:
+    case CCI_U_TYPE_SHORT:
+      return CCI_A_TYPE_INT;
+    case CCI_U_TYPE_MONETARY:
+    case CCI_U_TYPE_DOUBLE:
+      return CCI_A_TYPE_DOUBLE;
+    case CCI_U_TYPE_FLOAT:
+      return CCI_A_TYPE_FLOAT;
+    case CCI_U_TYPE_DATE:
+    case CCI_U_TYPE_TIME:
+    case CCI_U_TYPE_TIMESTAMP:
+    case CCI_U_TYPE_DATETIME:
+      return CCI_A_TYPE_DATE;
+    case CCI_U_TYPE_BIGINT:
+      return CCI_A_TYPE_BIGINT;
+    case CCI_U_TYPE_USHORT:
+    case CCI_U_TYPE_UINT:
+      return CCI_A_TYPE_UINT;
+    case CCI_U_TYPE_UBIGINT:
+      return CCI_A_TYPE_UBIGINT;
+    case CCI_U_TYPE_TIMESTAMPTZ:
+    case CCI_U_TYPE_TIMESTAMPLTZ:
+    case CCI_U_TYPE_DATETIMETZ:
+    case CCI_U_TYPE_DATETIMELTZ:
+    case CCI_U_TYPE_TIMETZ:
+      return CCI_A_TYPE_DATE_TZ;
+    default:
+      /* not supported: the collections, OBJECT, RESULTSET, the LOBs and ENUM */
+      return 0;
+    }
+}
 
 #define NULL_CHECK(ind) \
 	if ((ind) == -1) break
-
-/*
- * dblink_dml_src_utype () - The CCI type a remote marker carries when its domain is this source type.
- *   return: CCI_U_TYPE_NULL for a type with no CCI equivalent. A resolved marker then reads as a
- *           disagreement, where the formatter spells a cast for object, the LOBs and the collections and
- *           declines the rest -- either way dblink_bind_dbval_to_param () has no case for such a source
- *           and refuses it before the comparison.
- *   src_type(in): DB_TYPE of the local subquery's source column
- *
- * Its counterpart is the u_type dblink_bind_dbval_to_param() picks when sending the value (and
- * cas_u_type[] on the broker side); type_map[] just above is a different mapping -- CCI type to bind shape.
- * One cell differs from the bind path on purpose: that one sends a CHAR value as CCI_U_TYPE_STRING, while
- * this reports CHAR, because the rule compares *declared* types and the marker names the declared type of
- * the target. Calling CHAR and CHAR equal keeps the bare "?" there, which is what the all-local form
- * matches (both sides pad).
- */
-static T_CCI_U_TYPE
-dblink_dml_src_utype (DB_TYPE src_type)
-{
-  switch (src_type)
-    {
-    case DB_TYPE_CHAR:
-      return CCI_U_TYPE_CHAR;
-    case DB_TYPE_STRING:
-      return CCI_U_TYPE_STRING;
-    case DB_TYPE_BIT:
-      return CCI_U_TYPE_BIT;
-    case DB_TYPE_VARBIT:
-      return CCI_U_TYPE_VARBIT;
-    case DB_TYPE_NUMERIC:
-      return CCI_U_TYPE_NUMERIC;
-    case DB_TYPE_SHORT:
-      return CCI_U_TYPE_SHORT;
-    case DB_TYPE_INTEGER:
-      return CCI_U_TYPE_INT;
-    case DB_TYPE_BIGINT:
-      return CCI_U_TYPE_BIGINT;
-    case DB_TYPE_FLOAT:
-      return CCI_U_TYPE_FLOAT;
-    case DB_TYPE_DOUBLE:
-      return CCI_U_TYPE_DOUBLE;
-    case DB_TYPE_MONETARY:
-      return CCI_U_TYPE_MONETARY;
-    case DB_TYPE_DATE:
-      return CCI_U_TYPE_DATE;
-    case DB_TYPE_TIME:
-      return CCI_U_TYPE_TIME;
-    case DB_TYPE_TIMESTAMP:
-      return CCI_U_TYPE_TIMESTAMP;
-    case DB_TYPE_DATETIME:
-      return CCI_U_TYPE_DATETIME;
-    case DB_TYPE_TIMESTAMPTZ:
-      return CCI_U_TYPE_TIMESTAMPTZ;
-    case DB_TYPE_TIMESTAMPLTZ:
-      return CCI_U_TYPE_TIMESTAMPLTZ;
-    case DB_TYPE_DATETIMETZ:
-      return CCI_U_TYPE_DATETIMETZ;
-    case DB_TYPE_DATETIMELTZ:
-      return CCI_U_TYPE_DATETIMELTZ;
-    case DB_TYPE_JSON:
-      return CCI_U_TYPE_JSON;
-    default:
-      return CCI_U_TYPE_NULL;
-    }
-}
 
 static T_CCI_U_TYPE
 dblink_get_basic_utype (T_CCI_U_EXT_TYPE u_ext_type)
@@ -256,6 +188,7 @@ dblink_get_basic_utype (T_CCI_U_EXT_TYPE u_ext_type)
 static char *
 print_utype_to_string (int type)
 {
+  /* the LOBs by the engine's numbers: cas_cci.h (develop's) calls 23/24 BLOB/CLOB and lacks 35/36 */
   switch (type)
     {
     case CCI_U_TYPE_BIT:
@@ -272,9 +205,13 @@ print_utype_to_string (int type)
       return (char *) "sequence";
     case CCI_U_TYPE_OBJECT:
       return (char *) "object";
-    case CCI_U_TYPE_BLOB:
+    case SHARD_U_TYPE_BFILE:
+      return (char *) "bfile";
+    case SHARD_U_TYPE_CFILE:
+      return (char *) "cfile";
+    case SHARD_U_TYPE_BLOB:
       return (char *) "blob";
-    case CCI_U_TYPE_CLOB:
+    case SHARD_U_TYPE_CLOB:
       return (char *) "clob";
     case CCI_U_TYPE_JSON:
       return (char *) "json";
@@ -700,6 +637,12 @@ dblink_bind_dbval_to_param (int conn_handle, int stmt_handle, int param_index, D
       value = NULL;
       u_type = CCI_U_TYPE_NULL;
       break;
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
+    case DB_TYPE_BLOB:
+    case DB_TYPE_CLOB:
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_UNSUPPORTED_TYPE, 1, pr_type_name ((DB_TYPE) type));
+      return ER_DBLINK_UNSUPPORTED_TYPE;
     default:
       /* Name the type the sink refused. This branch said "unknown", so the user could not tell which type
        * was rejected -- ENUM and MONETARY sources land here, and so does anything added to DB_TYPE
@@ -828,16 +771,24 @@ dblink_declare_client_codeset (int conn_handle)
   return NO_ERROR;
 }
 
+/* The kinds of remote connection dblink_acquire_pooled_conn () hands out. A pooled connection always
+ * has autocommit off, because it commits with the local transaction. */
+typedef enum
+{
+  DBLINK_CONN_POOLED,		/* autocommit off, pooled: commits with the local transaction (2PC) */
+  DBLINK_CONN_AUTOCOMMIT,	/* autocommit on, not pooled: each statement commits on the remote */
+  DBLINK_CONN_STMT_TRAN		/* autocommit off, not pooled: the caller commits at statement end */
+} DBLINK_CONN_KIND;
+
 /*
  * dblink_acquire_pooled_conn () - shared helper: build the gateway connection URL, reuse a pooled
- *   remote connection within the local transaction (non-autocommit) or open a fresh one, and set
- *   its autocommit mode.  Unifies the connection acquisition duplicated across
+ *   remote connection within the local transaction or open a fresh one, and set its autocommit
+ *   mode from kind.  Unifies the connection acquisition duplicated across
  *   dblink_execute_query / dblink_connect_and_prepare / dblink_dml_open.
  *
- *   autocommit_mode : CCI autocommit to set on a freshly opened connection. CCI_AUTOCOMMIT_FALSE
- *                     → the connection is pooled (qmgr) and committed/rolled back with the local
- *                     transaction; otherwise a fresh connection is returned and the caller is
- *                     responsible for disconnecting it.
+ *   kind            : the kind of connection (DBLINK_CONN_KIND). Only DBLINK_CONN_POOLED is pooled
+ *                     (qmgr) and committed/rolled back with the local transaction. The other kinds
+ *                     return a fresh connection that the caller is responsible for disconnecting.
  *   is_dml          : passed as set_participant to qmgr_dblink_{find,add}_conn_handle so DML
  *                     connections join 2PC (committed/rolled back with the local transaction).
  *   errctx          : short operation context (e.g. "remote INSERT SELECT", "remote DELETE",
@@ -850,8 +801,9 @@ dblink_declare_client_codeset (int conn_handle)
  */
 static int
 dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char *user, const char *pwd,
-			    CCI_AUTOCOMMIT_MODE autocommit_mode, bool is_dml, const char *errctx, int *conn_handle_out)
+			    DBLINK_CONN_KIND kind, bool is_dml, const char *errctx, int *conn_handle_out)
 {
+  CCI_AUTOCOMMIT_MODE autocommit_mode = (kind == DBLINK_CONN_AUTOCOMMIT) ? CCI_AUTOCOMMIT_TRUE : CCI_AUTOCOMMIT_FALSE;
   int ret, conn_handle = -1;
   T_CCI_ERROR err_buf;
   char conn_url[MAX_LEN_CONNECTION_URL] = { 0, };
@@ -871,8 +823,8 @@ dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char
       return ER_DBLINK;
     }
 
-  /* reuse a pooled connection only when it lives across statements (non-autocommit) */
-  if (autocommit_mode == CCI_AUTOCOMMIT_FALSE)
+  /* reuse a pooled connection only when it lives across statements */
+  if (kind == DBLINK_CONN_POOLED)
     {
       conn_handle = qmgr_dblink_find_conn_handle (thread_p, (char *) url, (char *) user, (char *) pwd, is_dml);
     }
@@ -901,7 +853,7 @@ dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char
 	  return ER_DBLINK;
 	}
 
-      if (autocommit_mode == CCI_AUTOCOMMIT_FALSE)
+      if (kind == DBLINK_CONN_POOLED)
 	{
 	  ret = qmgr_dblink_add_conn_handle (thread_p, conn_handle, (char *) url, (char *) user, (char *) pwd, is_dml);
 	  if (ret < 0)
@@ -920,16 +872,17 @@ int
 dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VAL_DESCR * vd,
 		      DBLINK_HOST_VARS * host_vars)
 {
-  static bool auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
+  static bool dblink_auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
   int ret = NO_ERROR, result, conn_handle, stmt_handle;
   T_CCI_ERROR err_buf;
   char *user_name = spec->s.dblink_node.conn_user;
   char *password = spec->s.dblink_node.conn_password;
   char *sql_text = spec->s.dblink_node.conn_sql;
 
-  /* acquire pooled remote connection (honors DBLINK_AUTO_COMMIT; DML = 2PC participant when pooled) */
+  /* acquire a remote connection (honors DBLINK_AUTO_COMMIT; DML = 2PC participant when pooled) */
   ret = dblink_acquire_pooled_conn (thread_p, spec->s.dblink_node.conn_url, user_name, password,
-				    (CCI_AUTOCOMMIT_MODE) auto_commit, true, "dblink query", &conn_handle);
+				    dblink_auto_commit ? DBLINK_CONN_AUTOCOMMIT : DBLINK_CONN_POOLED, true,
+				    "dblink query", &conn_handle);
   if (ret != NO_ERROR)
     {
       return ret;
@@ -957,7 +910,7 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
       goto error_exit;
     }
 
-  if (!auto_commit && result > 0)
+  if (!dblink_auto_commit && result > 0)
     {
       /* the rows this statement changed stay uncommitted on the pooled connection until the local
        * transaction ends, so a later sink failure that rolls this connection back would lose them.
@@ -966,7 +919,7 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
       qmgr_dblink_set_conn_dml (thread_p, conn_handle, true);
     }
 
-  if (auto_commit)
+  if (dblink_auto_commit)
     {
       ret = cci_disconnect (conn_handle, &err_buf);
       if (ret < 0)
@@ -979,7 +932,7 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
   return result;
 
 error_exit:
-  if (auto_commit)
+  if (dblink_auto_commit)
     {
       (void) cci_disconnect (conn_handle, &err_buf);
     }
@@ -998,7 +951,7 @@ error_exit:
 static int
 dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DBLINK_SCAN_INFO * scan_info)
 {
-  static bool auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
+  static bool dblink_auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
   int ret;
   T_CCI_ERROR err_buf;
   char *user_name = spec->s.dblink_node.conn_user;
@@ -1006,9 +959,10 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
   char *sql_text = spec->s.dblink_node.conn_sql;
   T_CCI_CUBRID_STMT stmt_type;
 
-  /* acquire pooled remote connection (honors DBLINK_AUTO_COMMIT; scan = not a 2PC participant) */
+  /* acquire a remote connection (honors DBLINK_AUTO_COMMIT; scan = not a 2PC participant) */
   ret = dblink_acquire_pooled_conn (thread_p, spec->s.dblink_node.conn_url, user_name, password,
-				    (CCI_AUTOCOMMIT_MODE) auto_commit, false, "dblink scan", &scan_info->conn_handle);
+				    dblink_auto_commit ? DBLINK_CONN_AUTOCOMMIT : DBLINK_CONN_POOLED, false,
+				    "dblink scan", &scan_info->conn_handle);
   if (ret != NO_ERROR)
     {
       return ret;
@@ -1018,7 +972,7 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
    * survive across outer rows, so the server-side cursor must not be closed by an
    * implicit commit.  Correlated push-down re-executes per outer row and does not
    * require cursor survival between iterations. */
-  if (auto_commit && scan_info->cursor_rewind)
+  if (dblink_auto_commit && scan_info->cursor_rewind)
     {
       ret = cci_set_autocommit (scan_info->conn_handle, CCI_AUTOCOMMIT_FALSE);
       if (ret < 0)
@@ -1035,7 +989,7 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
   if (scan_info->stmt_handle < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
-      if (auto_commit)
+      if (dblink_auto_commit)
 	{
 	  (void) cci_disconnect (scan_info->conn_handle, &err_buf);
 	  scan_info->conn_handle = -1;
@@ -1050,7 +1004,7 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "unknown error");
       (void) cci_close_req_handle (scan_info->stmt_handle);
       scan_info->stmt_handle = -1;
-      if (auto_commit)
+      if (dblink_auto_commit)
 	{
 	  (void) cci_disconnect (scan_info->conn_handle, &err_buf);
 	  scan_info->conn_handle = -1;
@@ -1160,7 +1114,7 @@ dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct 
   /* A non-reuse open must arrive without an active stmt_handle.
    * CCI handles are positive integers; 0 = zero-initialized (never opened), -1 = sentinel
    * set by dblink_close_scan after successful close.  Both mean "no active statement".
-   * conn_handle is intentionally excluded: when auto_commit=false the connection is
+   * conn_handle is intentionally excluded: when dblink_auto_commit=false the connection is
    * pool-managed (qmgr_dblink_*) and conn_handle legitimately remains >= 0 after close. */
   assert (scan_info->cursor_rewind || scan_info->stmt_handle <= 0);
 
@@ -1335,7 +1289,7 @@ dblink_close_scan (DBLINK_SCAN_INFO * scan_info, bool is_final)
   int error;
   T_CCI_ERROR err_buf;
 
-  static bool auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
+  static bool dblink_auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
 
   /*  note: return NO_ERROR even though the connection or stmt handle is not valid */
 
@@ -1371,7 +1325,7 @@ dblink_close_scan (DBLINK_SCAN_INFO * scan_info, bool is_final)
       cci_get_err_msg (error, err_buf.err_msg, sizeof (err_buf.err_msg));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       scan_info->stmt_handle = -1;
-      if (auto_commit)
+      if (dblink_auto_commit)
 	{
 	  (void) cci_disconnect (scan_info->conn_handle, &err_buf);
 	  scan_info->conn_handle = -1;
@@ -1380,7 +1334,7 @@ dblink_close_scan (DBLINK_SCAN_INFO * scan_info, bool is_final)
     }
   scan_info->stmt_handle = -1;
 
-  if (scan_info->conn_handle >= 0 && auto_commit)
+  if (scan_info->conn_handle >= 0 && dblink_auto_commit)
     {
       if ((error = cci_disconnect (scan_info->conn_handle, &err_buf)) < 0)
 	{
@@ -1480,7 +1434,7 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 	case CCI_U_TYPE_FLOAT:
 	case CCI_U_TYPE_DOUBLE:
 	case CCI_U_TYPE_MONETARY:
-	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, type_map[utype], value, &ind)) < 0)
+	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, dblink_utype_to_a_type (utype), value, &ind)) < 0)
 	    {
 	      goto error_exit;
 	    }
@@ -1489,7 +1443,7 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 	  break;
 
 	case CCI_U_TYPE_NUMERIC:
-	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, type_map[utype], &value, &ind)) < 0)
+	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, dblink_utype_to_a_type (utype), &value, &ind)) < 0)
 	    {
 	      goto error_exit;
 	    }
@@ -1500,7 +1454,7 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 	case CCI_U_TYPE_STRING:
 	case CCI_U_TYPE_CHAR:
 	case CCI_U_TYPE_JSON:
-	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, type_map[utype], &value, &ind)) < 0)
+	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, dblink_utype_to_a_type (utype), &value, &ind)) < 0)
 	    {
 	      goto error_exit;
 	    }
@@ -1525,7 +1479,8 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 
 	case CCI_U_TYPE_BIT:
 	case CCI_U_TYPE_VARBIT:
-	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, type_map[utype], &bit_val, &ind)) < 0)
+	  if ((error =
+	       cci_get_data (scan_info->stmt_handle, col_no, dblink_utype_to_a_type (utype), &bit_val, &ind)) < 0)
 	    {
 	      goto error_exit;
 	    }
@@ -1546,7 +1501,8 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 	case CCI_U_TYPE_TIME:
 	case CCI_U_TYPE_TIMESTAMP:
 	case CCI_U_TYPE_DATETIME:
-	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, type_map[utype], &date_time, &ind)) < 0)
+	  if ((error =
+	       cci_get_data (scan_info->stmt_handle, col_no, dblink_utype_to_a_type (utype), &date_time, &ind)) < 0)
 	    {
 	      goto error_exit;
 	    }
@@ -1558,7 +1514,8 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
 	case CCI_U_TYPE_DATETIMELTZ:
 	case CCI_U_TYPE_TIMESTAMPTZ:
 	case CCI_U_TYPE_TIMESTAMPLTZ:
-	  if ((error = cci_get_data (scan_info->stmt_handle, col_no, type_map[utype], &date_time_tz, &ind)) < 0)
+	  if ((error =
+	       cci_get_data (scan_info->stmt_handle, col_no, dblink_utype_to_a_type (utype), &date_time_tz, &ind)) < 0)
 	    {
 	      goto error_exit;
 	    }
@@ -1915,251 +1872,11 @@ sql_build_error:
 }
 
 /*
- * Restoring the pushed value's declared type -- the whole policy in one place.
- *
- * The DELETE and UPDATE sinks send the local subquery value as the WHERE key's "?". The remote types that
- * placeholder (the marker) from the target column, so the comparison no longer matches the all-local form:
- * a CHAR target pads a VARCHAR value, and a numeric target accepts a date the all-local form refuses.
- * CAST(? AS <source>) puts the declared type back. The rule below is the same for both statements.
- *
- * One rule, after the first prepare, from the marker:
- *
- *   marker resolved, differs from the source type          | CAST(? AS <source>) + re-prepare
- *   marker resolved, agrees                                | bare "?"
- *   marker unresolved, date/time                           | CAST(? AS <source>) + re-prepare
- *   marker unresolved, JSON                                | refuse the statement
- *   marker unresolved, any other source                    | bare "?"
- *   marker unreadable                                      | refuse the statement
- *
- * The unresolved rows are the fallback. The marker comes back unresolved for two kinds of target -- a numeric
- * column, and an ENUM column compared with = or <> (the remote wraps "?" in an enumeration conversion) --
- * and cannot tell them apart, so the source type alone decides:
- *
- *   date/time | cast: on a numeric target a bare "?" matches rows the all-local form leaves alone; on an
- *             | ENUM target the cast fails with the same error as the all-local "="
- *   JSON      | refuse: the cast matches an extra row on an ENUM target under IN (sent as "="), and a bare
- *             | "?" misses a row on an ENUM target under =. The cast is right on a numeric target, and the
- *             | refusal gives that up too
- *   the rest  | bare "?": the result does not change, and a cast would rewrite every numeric-key statement
- *
- * The unreadable row refuses because the marker is the rule's only input. Without it the sink would send a bare
- * "?" and silently get the old, unrestored comparison. A CUBRID shard proxy is such a remote: it does not
- * support CAS_FC_PARAMETER_INFO.
- *
- * CUBRID remotes only -- the cast text is CUBRID syntax. Asking the marker costs one CAS round trip per
- * statement; a DML prepare does not name the target type.
- */
-
-/*
- * dblink_dml_unresolved_fallback_casts () - Is this source type one of those the unresolved-marker
- *   fallback casts?
- *   return: true for the date/time types, zone-qualified ones included
- *   src_type(in): DB_TYPE of the local subquery's source column
- *
- * On a numeric target the remote matches a row that the all-local form leaves alone when the source is
- * date/time.
- * The zone-qualified types are listed although cci_bind_param still rejects them before a comparison happens:
- * once that binding works they need the same cast, and nothing here should have to change then. JSON is
- * refused instead of cast; see the policy comment above.
- */
-static bool
-dblink_dml_unresolved_fallback_casts (DB_TYPE src_type)
-{
-  switch (src_type)
-    {
-    case DB_TYPE_DATE:
-    case DB_TYPE_TIME:
-    case DB_TYPE_DATETIME:
-    case DB_TYPE_TIMESTAMP:
-    case DB_TYPE_DATETIMETZ:
-    case DB_TYPE_DATETIMELTZ:
-    case DB_TYPE_TIMESTAMPTZ:
-    case DB_TYPE_TIMESTAMPLTZ:
-      return true;
-    default:
-      return false;
-    }
-}
-
-/*
- * dblink_dml_cast_type () - CUBRID type text that restores the pushed value's declared type.
- *   return: buf, or NULL when the source type has no usable CAST text (the caller then pushes a bare "?")
- *   src_dom(in) : domain of the local subquery's source column
- *   buf(out)    : caller-provided buffer
- *   buflen(in)  : size of buf
- *
- * The spelling is pr_type_name (), the same text db_get_type_name () publishes and unloaddb writes into
- * schema files, rather than a second list of names to keep in step. Two kinds of source are refused:
- *
- *   the name alone is refused   | CHAR, BIT -- CAST(? AS character) is "Cannot coerce host var to type char"
- *   the name is not CAST syntax | DB_TYPE_NULL is "*NULL*"; ENUM, RESULTSET and MIDXKEY read as plain words
- *                               | but the parser takes none of the three
- *
- * Every other source the sink can bind keeps its value under the name alone, measured with a bound
- * parameter: character varying, bit varying, and numeric -- CAST(? AS numeric) does not drop scale. The
- * sources it cannot bind -- object, monetary, the LOBs, the collections, the zone types -- all spell
- * names the remote does parse, so the cast rides along and they still fail where they failed before,
- * at the bind.
- *
- * Adding a source type touches this function only when the name needs a precision, or is not one the
- * parser takes; whether a type is cast is decided in dblink_dml_key_cast_type_needed ().
- */
-static const char *
-dblink_dml_cast_type (TP_DOMAIN * src_dom, char *buf, size_t buflen)
-{
-  DB_TYPE src_type = TP_DOMAIN_TYPE (src_dom);
-  int prec = (src_dom != NULL) ? src_dom->precision : 0;
-  const char *name = pr_type_name (src_type);
-  int ret;
-
-  if (name == NULL || name[0] == '*' || src_type == DB_TYPE_ENUMERATION || src_type == DB_TYPE_RESULTSET
-      || src_type == DB_TYPE_MIDXKEY)
-    {
-      /* pr_type_name () brackets the ids that are not SQL types -- "*NULL*", "*oid*", "*pointer*" -- and
-       * the three named here read as plain words that CAST still does not take. Casting one would fail
-       * the re-prepare at the remote, where the bare "?" instead lets the sink refuse the value by name. */
-      return NULL;
-    }
-
-  if (src_type == DB_TYPE_CHAR || src_type == DB_TYPE_BIT)
-    {
-      if (prec <= 0)
-	{
-	  return NULL;
-	}
-      ret = snprintf (buf, buflen, "%s(%d)", name, prec);
-    }
-  else
-    {
-      ret = snprintf (buf, buflen, "%s", name);
-    }
-
-  if (ret < 0 || (size_t) ret >= buflen)
-    {
-      /* a truncated type name would prepare as something else on the remote */
-      return NULL;
-    }
-
-  return buf;
-}
-
-/*
- * dblink_dml_key_cast_type_needed () - Ask the remote what it expects in the WHERE key's marker, and answer
- *   with the cast text when that disagrees with what the sink is about to bind.
- *   return: NO_ERROR, or ER_DBLINK when the remote did not report the marker's type, or left it unresolved
- *           for a JSON source
- *   stmt_handle(in)   : prepared statement whose WHERE key marker is asked about
- *   errctx(in)        : statement name the messages start with ("remote DELETE")
- *   key_pos(in)       : 1-based position of the key marker. It is the statement's last marker, so the
- *                       statement carries exactly this many
- *   src_dom(in)       : domain of the local subquery's source column
- *   buf(out)          : caller-provided buffer for the type text
- *   buflen(in)        : size of buf
- *   cast_type_out(out): buf when a cast is needed, NULL to keep the bare placeholder
- *
- * The marker is the sink's only way to see the target type: a DML prepare carries no column information
- * (CAS ships that only for SELECT). The rule, its fallback and why an unreadable marker refuses instead
- * of falling back are in the policy comment above dblink_dml_unresolved_fallback_casts().
- */
-static int
-dblink_dml_key_cast_type_needed (int stmt_handle, const char *errctx, int key_pos, TP_DOMAIN * src_dom, char *buf,
-				 size_t buflen, const char **cast_type_out)
-{
-  T_CCI_PARAM_INFO *param_info = NULL;
-  T_CCI_ERROR err_buf;
-  const char *cast_type = NULL;
-  DB_TYPE src_type;
-  T_CCI_U_TYPE marker_type;
-  int num_param;
-  char errmsg[sizeof (err_buf.err_msg) + 160];
-
-  /* dblink_dml_open () refuses a NULL before connecting. */
-  assert (src_dom != NULL);
-
-  src_type = TP_DOMAIN_TYPE (src_dom);
-  *cast_type_out = NULL;
-
-  /* Positions start at 1. CCI_GET_PARAM_INFO_TYPE reads [key_pos - 1], so a 0 against a remote that reports
-   * no parameter would read before the array. Checked in release builds too. */
-  assert (key_pos >= 1);
-  if (key_pos < 1)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DML sink: WHERE key position out of range");
-      return ER_DBLINK;
-    }
-
-  num_param = cci_get_param_info (stmt_handle, &param_info, &err_buf);
-  if (num_param != key_pos || param_info == NULL)
-    {
-      /* num_param == 0 still hands back a malloc(0) block, so free before leaving */
-      cci_param_info_free (param_info);
-      /* "WHERE column", not "marker": the marker is the placeholder this file generates, so it is not in
-       * the statement the user wrote, while the column it stands for is. The key is the statement's last
-       * placeholder, so any other count means it is not the statement the sink built. err_buf is filled
-       * only when the call fails -- the call resets it first. */
-      if (num_param < 0)
-	{
-	  snprintf (errmsg, sizeof (errmsg),
-		    "%s: the remote did not report the type of the WHERE column, "
-		    "so the comparison cannot be made safely (CCI error %d: %s)", errctx, num_param,
-		    err_buf.err_msg[0] != '\0' ? err_buf.err_msg : "no message from the remote");
-	}
-      else if (num_param != key_pos)
-	{
-	  snprintf (errmsg, sizeof (errmsg),
-		    "%s: the remote did not report the type of the WHERE column, "
-		    "so the comparison cannot be made safely (%d parameters reported, expected %d)", errctx,
-		    num_param, key_pos);
-	}
-      else
-	{
-	  snprintf (errmsg, sizeof (errmsg),
-		    "%s: the remote did not report the type of the WHERE column, "
-		    "so the comparison cannot be made safely", errctx);
-	}
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, errmsg);
-      return ER_DBLINK;
-    }
-
-  /* through dblink_get_basic_utype() so the comparison stays right if a marker ever arrives with the
-   * collection bits set -- CCI_GET_PARAM_INFO_TYPE reports the *ext* type. */
-  marker_type = dblink_get_basic_utype ((T_CCI_U_EXT_TYPE) CCI_GET_PARAM_INFO_TYPE (param_info, key_pos));
-
-  if (marker_type == CCI_U_TYPE_NULL)
-    {
-      /* Fallback: a numeric or ENUM target leaves the domain unresolved. Which source types cast or refuse
-       * here, and why, is in the policy comment above. */
-      if (src_type == DB_TYPE_JSON)
-	{
-	  cci_param_info_free (param_info);
-	  snprintf (errmsg, sizeof (errmsg),
-		    "%s: the remote did not report the type of the WHERE column, "
-		    "so a JSON value cannot be compared safely", errctx);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, errmsg);
-	  return ER_DBLINK;
-	}
-      if (dblink_dml_unresolved_fallback_casts (src_type))
-	{
-	  cast_type = dblink_dml_cast_type (src_dom, buf, buflen);
-	}
-    }
-  else if (marker_type != dblink_dml_src_utype (src_type))
-    {
-      cast_type = dblink_dml_cast_type (src_dom, buf, buflen);
-    }
-
-  cci_param_info_free (param_info);
-
-  *cast_type_out = cast_type;
-  return NO_ERROR;
-}
-
-/*
  * dblink_dml_key_bind_expr () - The text the WHERE key's placeholder goes out as: a bare "?", or the
  *   placeholder wrapped in a CAST that restores the source type.
  *   return: NO_ERROR, or ER_DBLINK when the cast text does not fit buf
  *   errctx(in)    : statement name the message starts with ("remote DELETE")
- *   cast_type(in) : type name from dblink_dml_key_cast_type_needed(), or NULL for the bare placeholder
+ *   cast_type(in) : type name from the plan, or NULL for the bare placeholder
  *   buf(out)      : caller-provided buffer for the text
  *   buflen(in)    : size of buf
  */
@@ -2198,7 +1915,7 @@ dblink_dml_key_bind_expr (const char *errctx, const char *cast_type, char *buf, 
  *   key_col(in)    : remote WHERE column (left-hand side, e.g. rc1)
  *   op(in)         : comparison operator SQL text ("=", "<>", "<", ">", "<=", ">=")
  *   cast_type(in)  : CUBRID type name to restore on the pushed value ("... <op> CAST(? AS <cast_type>)"), or
- *                    NULL to push the bare placeholder. Decided by dblink_dml_key_cast_type_needed().
+ *                    NULL to push the bare placeholder. Decided when the plan is built.
  *   using_index(in): the statement's USING INDEX clause as written, NULL when there is none
  *   sql_out(out)   : set to the built SQL text on success
  *
@@ -2351,76 +2068,138 @@ dblink_dml_build_update_sql (THREAD_ENTRY * thread_p, const char *table_name, co
 }
 
 /*
- * dblink_dml_reprepare_with_key_cast () - Replace the prepared statement with one whose WHERE key placeholder
- *   carries the restored type. Used when the marker's domain turned out to differ from the source type,
- *   which is only knowable after the first prepare.
- *   return: NO_ERROR, or an error code with state->stmt_handle left pointing at the original statement
- *   state(in/out) : sink state; stmt_handle is swapped only after the new prepare succeeds
- *   kind(in)      : DBLINK_DML_DELETE or DBLINK_DML_UPDATE, the statement to build again
- *   errctx(in)    : statement name the message starts with ("remote DELETE")
- *   sink(in)      : the plan's sink fields -- target table, WHERE column and operator, USING INDEX clause
- *   set_text(in)  : UPDATE only -- the SET clause, as dblink_dml_open() received it
- *   cast_type(in) : type name from dblink_dml_key_cast_type_needed()
+ * dblink_dml_forget_conn () - Let go of the connection of a sink statement that sent nothing.
+ *   state(in/out) : conn_handle is set to -1
  *
- * Failure is raised, not swallowed: the quiet alternative -- drop the cast and run the bare statement --
- * goes back to changing the wrong rows with nothing to show for it. Swapping only after success means the
- * caller's dblink_dml_close() closes exactly one handle on either path, so no descriptor leaks.
+ * Note: A pooled connection stays in the pool for the transaction's other statements.
+ *   A connection of the statement's own (commit_at_stmt_end) is closed, since nothing else will.
  */
-static int
-dblink_dml_reprepare_with_key_cast (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DBLINK_DML_KIND kind,
-				    const char *errctx, const REMOTE_DML_SINK * sink, const char *set_text,
-				    const char *cast_type)
+static void
+dblink_dml_forget_conn (DBLINK_DML_STATE * state)
 {
   T_CCI_ERROR err_buf;
-  char *sql = NULL;
-  int ret, req;
-  char errmsg[sizeof (err_buf.err_msg) + 160];
 
-  /* switch + default, as in dblink_dml_open (): a kind with no WHERE key must not be re-prepared as DELETE */
-  switch (kind)
+  if (state->commit_at_stmt_end && state->conn_handle >= 0)
     {
-    case DBLINK_DML_DELETE:
-      ret = dblink_dml_build_delete_sql (thread_p, sink->table_name, sink->remote_key_col, sink->remote_op,
-					 cast_type, sink->remote_using_index, &sql);
-      break;
-    case DBLINK_DML_UPDATE:
-      ret = dblink_dml_build_update_sql (thread_p, sink->table_name, set_text, sink->remote_key_col,
-					 sink->remote_op, cast_type, sink->remote_using_index, &sql);
-      break;
-    default:
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DML sink: no WHERE key to cast for this kind");
+      (void) cci_disconnect (state->conn_handle, &err_buf);
+    }
+  state->conn_handle = -1;
+}
+
+/*
+ * dblink_dml_build_merge_sql () - Build the MERGE the sink sends once per source row:
+ *     MERGE INTO <table> <target alias> USING (SELECT <p1> AS c1, ...) <source alias> <clauses>
+ *   return: NO_ERROR on success (sql_out set to a db_private_alloc'd string, caller frees with
+ *           db_private_free), error code on failure.
+ *   thread_p(in)  : thread entry
+ *   table_name(in): remote table name
+ *   merge(in)     : the plan's MERGE fields -- aliases, the clause text, and a cast per column
+ *   is_cubrid(in) : the remote is CUBRID, not a vendor gateway
+ *   sql_out(out)  : set to the built SQL text on success
+ *
+ * Each placeholder is cast so the remote reads the value as the source declared it. A CUBRID
+ * remote casts to the source column's type. A gateway remote casts only a CHAR, to its length,
+ * as its bind already carries the other types. A gateway one-row SELECT also needs FROM dual,
+ * which Oracle requires. The identifiers are appended unquoted, as the DELETE builder appends
+ * its key column. See the TODO there.
+ */
+static int
+dblink_dml_build_merge_sql (THREAD_ENTRY * thread_p, const char *table_name, const MERGE_PROC_NODE * merge,
+			    bool is_cubrid, char **sql_out)
+{
+  char *sql, *p;
+  size_t sql_len;
+  int i, ret, remaining;
+
+  *sql_out = NULL;
+
+  if (merge == NULL || merge->remote_target_alias == NULL || merge->remote_source_alias == NULL
+      || merge->remote_clause_text == NULL || merge->remote_num_binds <= 0 || merge->remote_bind_cast == NULL
+      || merge->remote_bind_char_len == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote MERGE: the plan carries no statement");
       return ER_DBLINK;
     }
-  if (ret != NO_ERROR)
+
+  sql_len = (strlen (table_name) + strlen (merge->remote_target_alias) + strlen (merge->remote_source_alias)
+	     + strlen (merge->remote_clause_text) + 128);
+  for (i = 0; i < merge->remote_num_binds; i++)
     {
-      /* Remote conn stays in dblink pool; cleaned up at local txn end by qmgr_check_dblink_trans() */
-      return ret;
+      /* "CAST(? AS <type>) AS c<n>, ". 64 covers the fixed text, the numbers
+       * and a gateway CHAR(n). */
+      sql_len += 64 + (merge->remote_bind_cast[i] != NULL ? strlen (merge->remote_bind_cast[i]) : 0);
     }
 
-  req = cci_prepare (state->conn_handle, sql, 0, &err_buf);
-  db_private_free (thread_p, sql);
-  if (req < 0)
+  sql = (char *) db_private_alloc (thread_p, sql_len);
+  if (sql == NULL)
     {
-      /* The remote's message is about a CAST the user did not write, so say where it came from. */
-      snprintf (errmsg, sizeof (errmsg), "%s (comparing in the source type, CAST(? AS %s)): %s", errctx,
-		cast_type, err_buf.err_msg[0] != '\0' ? err_buf.err_msg : "no message from the remote");
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, errmsg);
-      /* Remote conn stays in dblink pool; cleaned up at local txn end by qmgr_check_dblink_trans() */
-      return ER_DBLINK;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sql_len);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
-  (void) cci_close_req_handle (state->stmt_handle);
-  state->stmt_handle = req;
+  p = sql;
+  remaining = (int) sql_len;
 
+// *INDENT-OFF*
+#define DBLINK_MERGE_SQL_APPEND(...) \
+  do \
+    { \
+      ret = snprintf (p, remaining, __VA_ARGS__); \
+      if (ret < 0 || ret >= remaining) \
+        { \
+          goto sql_build_error; \
+        } \
+      p += ret; \
+      remaining -= ret; \
+    } \
+  while (0)
+// *INDENT-ON*
+
+  /* the clause text writes the source columns as <source alias>.c<n>, as MERGE_PROC_NODE states */
+  DBLINK_MERGE_SQL_APPEND ("/* DBLINK MERGE */ MERGE INTO %s %s USING (SELECT ", table_name,
+			   merge->remote_target_alias);
+  for (i = 0; i < merge->remote_num_binds; i++)
+    {
+      if (i > 0)
+	{
+	  DBLINK_MERGE_SQL_APPEND (", ");
+	}
+
+      if (is_cubrid && merge->remote_bind_cast[i] != NULL)
+	{
+	  DBLINK_MERGE_SQL_APPEND ("CAST(? AS %s) AS c%d", merge->remote_bind_cast[i], i + 1);
+	}
+      else if (!is_cubrid && merge->remote_bind_char_len[i] > 0)
+	{
+	  DBLINK_MERGE_SQL_APPEND ("CAST(? AS CHAR(%d)) AS c%d", merge->remote_bind_char_len[i], i + 1);
+	}
+      else
+	{
+	  DBLINK_MERGE_SQL_APPEND ("? AS c%d", i + 1);
+	}
+    }
+  DBLINK_MERGE_SQL_APPEND ("%s) %s %s", is_cubrid ? "" : " FROM dual", merge->remote_source_alias,
+			   merge->remote_clause_text);
+
+#undef DBLINK_MERGE_SQL_APPEND
+
+  *sql_out = sql;
   return NO_ERROR;
+
+sql_build_error:
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote MERGE: SQL assembly truncated");
+  db_private_free (thread_p, sql);
+  return ER_DBLINK;
 }
 
 /*
  * dblink_dml_open () - Connect to remote server and prepare the statement the DBLink remote push-sink
- *   sends (INSERT or REPLACE ... SELECT ... FROM local, DELETE or UPDATE with a local subquery).
+ *   sends (INSERT or REPLACE ... SELECT ... FROM local, DELETE or UPDATE with a local subquery,
+ *   MERGE with a local source).
  *   return: NO_ERROR on success, error code on failure.
  *   thread_p(in)    : thread entry
- *   kind(in)        : DBLINK_DML_INSERT, DBLINK_DML_REPLACE, DBLINK_DML_DELETE or DBLINK_DML_UPDATE
+ *   kind(in)        : DBLINK_DML_INSERT, DBLINK_DML_REPLACE, DBLINK_DML_DELETE, DBLINK_DML_UPDATE
+ *                     or DBLINK_DML_MERGE
  *   sink(in)        : the plan's sink fields -- connection, target table, and the remote WHERE column and
  *                     operator when the statement sends a WHERE
  *   attr_names(in)  : INSERT and REPLACE only -- explicit column names (NULL for positional INSERT)
@@ -2431,13 +2210,11 @@ dblink_dml_reprepare_with_key_cast (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * 
  *                     after them
  *   odku(in)        : INSERT only -- ON DUPLICATE KEY UPDATE assignments; NULL or a zero count means
  *                     no clause. REPLACE is refused when it carries any
- *   src_dom(in)     : DELETE, and UPDATE with a WHERE -- domain of the local subquery's source column (NULL
- *                     otherwise). Used to restore the WHERE key's declared type; see the policy comment above
- *                     dblink_dml_unresolved_fallback_casts()
+ *   merge(in)       : MERGE only. The plan's MERGE fields the statement is built from.
  *   state(out)      : filled with conn_handle and stmt_handle on success
  *
- * Note: To prevent partial writes, every kind ALWAYS:
- *   1. Set CCI_AUTOCOMMIT_FALSE on the remote CCI connection (ignores DBLINK_AUTO_COMMIT)
+ * Note: When DBLINK_AUTO_COMMIT is off, to prevent partial writes, every kind:
+ *   1. Set CCI_AUTOCOMMIT_FALSE on the remote CCI connection
  *   2. Register the connection in the per-local-transaction dblink pool
  *      (qmgr_dblink_add_conn_handle)
  *
@@ -2457,25 +2234,31 @@ dblink_dml_reprepare_with_key_cast (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * 
  *   the statement has written nothing on the remote yet, so its error path must not roll back or tear
  *   down the connection that earlier statements of the same transaction are still using. The
  *   connection stays in the pool either way.
+ *
+ *   When DBLINK_AUTO_COMMIT is on, the statement commits on the remote when it succeeds, like
+ *   every other remote statement. It uses a connection of its own, outside the pool and 2PC
+ *   (state->commit_at_stmt_end). Autocommit stays off while rows are sent, so a failure part
+ *   way leaves no rows. The remote transaction holds this statement's rows only, so no
+ *   savepoint is taken.
  */
 int
 dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML_SINK * sink, char **attr_names,
 		 int num_attrs, int num_bind, const char *set_text, int num_set, const DBLINK_ODKU_ASSIGNS * odku,
-		 TP_DOMAIN * src_dom, DBLINK_DML_STATE * state)
+		 const MERGE_PROC_NODE * merge, DBLINK_DML_STATE * state)
 {
+  static bool dblink_auto_commit = prm_get_bool_value (PRM_ID_DBLINK_AUTO_COMMIT);
   int ret;
   T_CCI_ERROR err_buf;
   char *sql = NULL;
   const char *errctx;
   const char *cast_type = NULL;
-  bool restore_type = false;
-  int key_pos = 1;		/* the WHERE key's placeholder, the statement's last */
-  char cast_buf[64];		/* DELETE and UPDATE; longest is "character varying", or "bit(1073741823)" with a precision */
+  char errmsg[sizeof (err_buf.err_msg) + 160];
 
   state->conn_handle = -1;
   state->stmt_handle = -1;
   state->savepoint_set = false;
   state->rows_sent = false;
+  state->commit_at_stmt_end = false;
 
   if (sink == NULL || sink->table_name == NULL || sink->table_name[0] == '\0')
     {
@@ -2504,28 +2287,39 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
     case DBLINK_DML_UPDATE:
       errctx = "remote UPDATE";
       break;
+    case DBLINK_DML_MERGE:
+      errctx = "remote MERGE";
+      break;
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DML sink: unknown kind");
       return ER_DBLINK;
     }
 
-  /* The WHERE key's type is restored from src_dom. */
-  if ((kind == DBLINK_DML_DELETE || kind == DBLINK_DML_UPDATE) && sink->remote_key_col != NULL && src_dom == NULL)
+  if (dblink_auto_commit)
     {
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DML sink: WHERE key domain is NULL");
-      return ER_DBLINK;
+      /* Not pooled, with autocommit off, so the rows commit together when the statement succeeds,
+       * not one by one. */
+      ret = dblink_acquire_pooled_conn (thread_p, sink->url, sink->user, sink->pwd, DBLINK_CONN_STMT_TRAN, true,
+					errctx, &state->conn_handle);
+      if (ret != NO_ERROR)
+	{
+	  return ret;
+	}
+      state->commit_at_stmt_end = true;
     }
-
-  /* Acquire pooled remote connection: CCI_AUTOCOMMIT_FALSE (ignore DBLINK_AUTO_COMMIT) + DML 2PC
-   * participant, for all-or-nothing.  Shared with the scan/push paths via dblink_acquire_pooled_conn;
-   * the connection is committed/rolled back + disconnected by qmgr_check_dblink_trans() at local txn end. */
-  ret = dblink_acquire_pooled_conn (thread_p, sink->url, sink->user, sink->pwd, CCI_AUTOCOMMIT_FALSE, true, errctx,
-				    &state->conn_handle);
-  if (ret != NO_ERROR)
+  else
     {
-      /* er_set done in helper; a partially opened conn (if any) is cleaned up by the helper */
-      return ret;
+      /* Acquire pooled remote connection: autocommit off + DML 2PC participant,
+       * for all-or-nothing. Shared with the scan/push paths via dblink_acquire_pooled_conn.
+       * The connection is committed/rolled back + disconnected by qmgr_check_dblink_trans()
+       * at local txn end. */
+      ret = dblink_acquire_pooled_conn (thread_p, sink->url, sink->user, sink->pwd, DBLINK_CONN_POOLED, true,
+					errctx, &state->conn_handle);
+      if (ret != NO_ERROR)
+	{
+	  /* er_set done in helper; a partially opened conn (if any) is cleaned up by the helper */
+	  return ret;
+	}
     }
 
   switch (kind)
@@ -2536,30 +2330,39 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
 					 kind == DBLINK_DML_REPLACE, odku, &sql);
       break;
     case DBLINK_DML_DELETE:
-      /* The first SQL always carries a bare "?": what to cast to is only knowable from the marker, which
-       * needs this prepare to exist. Gated on a CUBRID remote -- CAST is CUBRID syntax. */
-      restore_type = (sink->remote_key_col != NULL && dblink_remote_is_cubrid (state->conn_handle));
-      ret = dblink_dml_build_delete_sql (thread_p, sink->table_name, sink->remote_key_col, sink->remote_op, NULL,
-					 sink->remote_using_index, &sql);
-      break;
     case DBLINK_DML_UPDATE:
-      /* As for DELETE, when the statement sends a WHERE. Its key placeholder follows the SET ones, so the
-       * marker to ask about is the last, not the first. */
-      restore_type = (sink->remote_key_col != NULL && dblink_remote_is_cubrid (state->conn_handle));
-      key_pos = num_set + 1;
-      ret = dblink_dml_build_update_sql (thread_p, sink->table_name, set_text, sink->remote_key_col, sink->remote_op,
-					 NULL, sink->remote_using_index, &sql);
+      /* The plan says what type the WHERE key's value is compared in. The cast is CUBRID syntax, so
+       * a gateway remote gets the bare "?". */
+      if (sink->remote_key_col != NULL && sink->remote_key_cast_type != NULL
+	  && dblink_remote_is_cubrid (state->conn_handle))
+	{
+	  cast_type = sink->remote_key_cast_type;
+	}
+      if (kind == DBLINK_DML_DELETE)
+	{
+	  ret = dblink_dml_build_delete_sql (thread_p, sink->table_name, sink->remote_key_col, sink->remote_op,
+					     cast_type, sink->remote_using_index, &sql);
+	}
+      else
+	{
+	  ret = dblink_dml_build_update_sql (thread_p, sink->table_name, set_text, sink->remote_key_col,
+					     sink->remote_op, cast_type, sink->remote_using_index, &sql);
+	}
+      break;
+    case DBLINK_DML_MERGE:
+      ret = dblink_dml_build_merge_sql (thread_p, sink->table_name, merge, dblink_remote_is_cubrid (state->conn_handle),
+					&sql);
       break;
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DML sink: unknown kind");
-      /* Remote conn stays in dblink pool; cleaned up at local txn end by qmgr_check_dblink_trans() */
-      state->conn_handle = -1;	/* nothing ran remotely; see Note above */
+      /* A pooled conn stays for the local txn end. The statement's own conn is closed now. */
+      dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
       return ER_DBLINK;
     }
   if (ret != NO_ERROR)
     {
-      /* Remote conn stays in dblink pool; cleaned up at local txn end by qmgr_check_dblink_trans() */
-      state->conn_handle = -1;	/* nothing ran remotely; see Note above */
+      /* A pooled conn stays for the local txn end. The statement's own conn is closed now. */
+      dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
       return ret;
     }
 
@@ -2569,26 +2372,26 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
 
   if (state->stmt_handle < 0)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
-      /* Remote conn stays in dblink pool; cleaned up at local txn end by qmgr_check_dblink_trans() */
-      state->conn_handle = -1;	/* nothing ran remotely; see Note above */
+      if (cast_type != NULL)
+	{
+	  /* The remote's message may be about a CAST the user did not write, so name the CAST. Any
+	   * other failure of the prepare carries the same words. */
+	  snprintf (errmsg, sizeof (errmsg), "%s (WHERE value sent as CAST(? AS %s)): %s", errctx,
+		    cast_type, err_buf.err_msg[0] != '\0' ? err_buf.err_msg : "no message from the remote");
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, errmsg);
+	}
+      else
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
+	}
+      /* A pooled conn stays for the local txn end. The statement's own conn is closed now. */
+      dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
       return ER_DBLINK;
     }
 
-  /* One decision, one place: ask the marker and re-prepare only when it disagrees with what we bind. */
-  if (restore_type)
+  if (state->commit_at_stmt_end)
     {
-      ret = dblink_dml_key_cast_type_needed (state->stmt_handle, errctx, key_pos, src_dom, cast_buf,
-					     sizeof (cast_buf), &cast_type);
-      if (ret == NO_ERROR && cast_type != NULL)
-	{
-	  ret = dblink_dml_reprepare_with_key_cast (thread_p, state, kind, errctx, sink, set_text, cast_type);
-	}
-      if (ret != NO_ERROR)
-	{
-	  state->conn_handle = -1;	/* nothing ran remotely; see Note above */
-	  return ret;
-	}
+      return NO_ERROR;
     }
 
   /* Take this statement's remote savepoint. Everything that can fail before the first row is behind
@@ -2606,7 +2409,7 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
 
 /*
  * dblink_dml_execute_row () - Bind values and execute one row of the remote statement this sink sends
- *   (INSERT, REPLACE, DELETE or UPDATE).
+ *   (INSERT, REPLACE, DELETE, UPDATE or MERGE).
  *   return: NO_ERROR on success, error code on failure.
  *   thread_p(in)      : thread entry
  *   state(in)         : open DML sink state (conn_handle, stmt_handle)
@@ -2623,6 +2426,8 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
  *       where one was taken, or by rolling back the whole remote transaction otherwise.
  *     - On success: qmgr_check_dblink_trans() commits the remote txn when the
  *       local transaction commits.
+ *   With DBLINK_AUTO_COMMIT on, dblink_dml_stmt_done() commits it instead,
+ *   when the statement succeeds.
  */
 int
 dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VALUE ** vals, int num_vals,
@@ -2670,21 +2475,56 @@ dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VA
 }
 
 /*
- * dblink_dml_stmt_done () - Record this statement's remote rows on the connection.
+ * dblink_dml_stmt_done () - Finish a remote DML statement that succeeded. It records the rows
+ *   on the connection, or commits them and closes the connection when DBLINK_AUTO_COMMIT is on.
+ *   return: NO_ERROR, or ER_DBLINK_TRAN when the remote commit fails
  *   thread_p(in) : thread entry
  *   state(in)    : statement state
  *
  * Note: Called from the success path of qexec_execute_remote_dml_sink().  From here on the connection
  *   carries uncommitted work of this transaction, so a later statement that has to roll the whole
  *   remote transaction back knows it is discarding work the transaction still expects to commit.
+ *
+ *   With DBLINK_AUTO_COMMIT on (commit_at_stmt_end), it commits the statement on the remote
+ *   instead, and closes the stmt and the connection. A failed commit returns an error,
+ *   so that the statement fails. The connection is then left for dblink_dml_stmt_abort().
+ *   If only the reply to the commit is lost, the remote may have committed the rows
+ *   while the statement still fails. Other remote DML in autocommit mode has the same limit.
  */
-void
+int
 dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
 {
-  if (state->conn_handle >= 0 && state->rows_sent)
+  T_CCI_ERROR err_buf;
+
+  if (state->conn_handle < 0)
     {
-      qmgr_dblink_set_conn_dml (thread_p, state->conn_handle, true);
+      return NO_ERROR;
     }
+
+  if (!state->commit_at_stmt_end)
+    {
+      if (state->rows_sent)
+	{
+	  qmgr_dblink_set_conn_dml (thread_p, state->conn_handle, true);
+	}
+      return NO_ERROR;
+    }
+
+  /* Close the stmt before the connection, the same order as dblink_dml_stmt_abort's callers. */
+  dblink_dml_close (state);
+
+  if (cci_end_tran (state->conn_handle, CCI_TRAN_COMMIT, &err_buf) < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1, err_buf.err_msg);
+      return ER_DBLINK_TRAN;
+    }
+
+  /* The rows are committed, so the statement succeeded even if the disconnect fails.
+   * Failing it now would make a retry send the same rows again. */
+  (void) cci_disconnect (state->conn_handle, &err_buf);
+  state->conn_handle = -1;
+
+  return NO_ERROR;
 }
 
 /*
@@ -2706,6 +2546,10 @@ dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
  *   transaction's uncommitted DML - the mark goes up when a statement succeeds, so this statement
  *   has not raised it and it speaks for the transaction's earlier statements alone - and only then
  *   is the transaction marked sink-aborted, so that its commit is refused.
+ *
+ *   With DBLINK_AUTO_COMMIT on, none of the above applies. The connection is the statement's own
+ *   and holds its rows only. So the whole remote transaction goes back, and the connection is
+ *   closed.
  */
 void
 dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
@@ -2715,6 +2559,15 @@ dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
 
   if (state->conn_handle < 0)
     {
+      return;
+    }
+
+  if (state->commit_at_stmt_end)
+    {
+      /* The remote transaction holds this statement's rows only. */
+      (void) cci_end_tran (state->conn_handle, CCI_TRAN_ROLLBACK, &err_buf);
+      (void) cci_disconnect (state->conn_handle, &err_buf);
+      state->conn_handle = -1;
       return;
     }
 
@@ -2751,7 +2604,7 @@ dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
  *       -> remote ROLLBACK + disconnect
  *
  *   This asymmetric open/close design prevents partial writes on remote:
- *   the DML sink uses CCI_AUTOCOMMIT_FALSE (ignores DBLINK_AUTO_COMMIT) and
+ *   with DBLINK_AUTO_COMMIT off, the DML sink uses CCI_AUTOCOMMIT_FALSE and
  *   ties remote commit/rollback to the local transaction:
  *     - On error: local txn abort -> remote ROLLBACK -> no partial data on remote
  *     - On success: local txn commit -> remote COMMIT -> all-or-nothing semantics
@@ -2759,6 +2612,10 @@ dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
  *   Error path (row-level sink failure, not local txn abort): the caller closes this stmt handle
  *   first, then calls dblink_dml_stmt_abort(), which rolls this statement back to its savepoint, or
  *   tears the connection down when no savepoint is available.
+ *
+ *   All of the above holds when DBLINK_AUTO_COMMIT is off. When it is on, the connection is the
+ *   statement's own. dblink_dml_stmt_done() closes it after the commit, and dblink_dml_stmt_abort()
+ *   after the rollback.
  */
 void
 dblink_dml_close (DBLINK_DML_STATE * state)
@@ -2771,5 +2628,6 @@ dblink_dml_close (DBLINK_DML_STATE * state)
 
   /* Remote connection is NOT closed here.
    * It remains in the dblink pool until the local transaction ends;
-   * qmgr_check_dblink_trans() then remote COMMIT/ROLLBACK + disconnect. */
+   * qmgr_check_dblink_trans() then remote COMMIT/ROLLBACK + disconnect.
+   * With DBLINK_AUTO_COMMIT on, see the Note above. */
 }

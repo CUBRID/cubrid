@@ -28,6 +28,7 @@
 #include <stdarg.h>
 #include <ctype.h>
 #include <assert.h>
+#include <new>
 
 #include "authenticate.h"
 #include "error_manager.h"
@@ -63,6 +64,8 @@
 #include "jsp_cl.h"
 #include "msgcat_glossary.hpp"
 #include "histogram_cl.hpp"
+#include "object_printer.hpp"
+#include "string_buffer.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -429,6 +432,14 @@ static PT_NODE *create_select_to_insert_into (PARSER_CONTEXT * parser, const cha
 static int execute_create_select_query (PARSER_CONTEXT * parser, const char *const class_name, PT_NODE * create_select,
 					PT_CREATE_SELECT_ACTION create_select_action, DB_QUERY_TYPE * query_columns,
 					PT_NODE * flagged_statement);
+#if defined (CS_MODE)
+static int do_supplemental_create_select_name (DB_OBJECT * class_obj, string_buffer & name);
+static int do_supplemental_create_select_table_text (DB_OBJECT * class_obj);
+static void do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj);
+static void do_supplemental_create_select_rollback (PT_NODE * node, DB_OBJECT * class_obj);
+static void do_supplemental_create_select_index (PARSER_CONTEXT * parser, PT_NODE * create_index,
+						 DB_OBJECT * class_obj);
+#endif /* CS_MODE */
 
 static int do_set_auto_increment (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, const char *attr_name,
 				  PT_NODE * attribute, SM_ATTRIBUTE ** attr);
@@ -893,7 +904,7 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	    {
 	      pt_desired_type = p->type_enum;
 
-	      if (pt_desired_type == PT_TYPE_BLOB || pt_desired_type == PT_TYPE_CLOB)
+	      if (PT_IS_LOB_FAMILY_TYPE (pt_desired_type))
 		{
 		  error = ER_INTERFACE_NOT_SUPPORTED_OPERATION;
 		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
@@ -1541,7 +1552,7 @@ lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count)
     {
       attr = &class_->attributes[i];
 
-      if (TP_IS_LOB_TYPE (attr->type->id))
+      if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	{
 	  lob_attrid_arr_length++;
 	}
@@ -1572,7 +1583,7 @@ lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count)
     {
       attr = &class_->attributes[i];
 
-      if (TP_IS_LOB_TYPE (attr->type->id))
+      if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	{
 	  lob_attrid_arr[index++] = attr->id;
 	}
@@ -1614,7 +1625,7 @@ lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name)
 
       if (strcmp (attr.header.name, attr_name) == 0)
 	{
-	  if (TP_IS_LOB_TYPE (attr.type->id))
+	  if (TP_IS_LOBFILE_TYPE (attr.type->id))
 	    {
 	      HFID lob_hfid = class_->header.ch_heap;
 	      int lob_attrid_arr[1] = { attr.id };
@@ -1878,10 +1889,20 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
   bool do_rollback = false;
   int au_save = 0;
   DB_OBJECT *histogram_obj = NULL;
+  MOP class_mop = NULL;
+  bool do_update_class_timestamp = false;
   DB_OBJECT *class_obj = NULL;
   bool need_check_repl_constraint = false;
 
   CHECK_MODIFICATION_ERROR ();
+
+  /* by name, before a clause renames it: a statement run again keeps the MOP of a class dropped after its compile */
+  class_mop = sm_find_class (alter->info.alter.entity_name->info.name.original);
+  if (class_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
 
   /* Multiple alter operations in a single statement need to be atomic. */
   error_code = tran_system_savepoint (UNIQUE_SAVEPOINT_MULTIPLE_ALTER);
@@ -2012,7 +2033,10 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	case PT_RENAME_ATTR_MTHD:
 	  {
 	    /* Altering the column name does affect the histogram. Drop histogram before renaming the column. */
-	    if (alter->info.alter.alter_clause.rename.old_name != NULL)
+	    /* read this clause, not the statement's first one: the members of alter_clause overlay each other, and
+	     * the first clause of "ADD COLUMN ..., RENAME COLUMN ..." has no old_name */
+	    assert (crt_clause->node_type == PT_ALTER);
+	    if (crt_clause->info.alter.alter_clause.rename.old_name != NULL)
 	      {
 		const char *attr_name = crt_clause->info.alter.alter_clause.rename.old_name->info.name.original;
 		if (attr_name != NULL)
@@ -2092,6 +2116,12 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  goto error_exit;
 	}
 
+      /* ANALYZE PARTITION only updates the statistics */
+      if (alter_code != PT_ANALYZE_PARTITION)
+	{
+	  do_update_class_timestamp = true;
+	}
+
       if (!need_check_repl_constraint && IS_REPL_CONSTRAINT_RELATED_ALTER (alter_code)
 	  && (alter_code != PT_DROP_INDEX_CLAUSE || is_unique_index))
 	{
@@ -2104,6 +2134,15 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
   if (need_check_repl_constraint)
     {
       error_code = check_ha_repl_constraints_in_hierarchy (class_obj);
+      if (error_code != NO_ERROR)
+	{
+	  goto error_exit;
+	}
+    }
+
+  if (do_update_class_timestamp)
+    {
+      error_code = sm_update_class_timestamp (class_mop);
       if (error_code != NO_ERROR)
 	{
 	  goto error_exit;
@@ -2639,7 +2678,7 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
 
   // for syncronizing created_time and updated_time
-  error = au_set_new_timestamps (user);
+  error = db_put_obj_timestamps (user, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -2748,11 +2787,23 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
       return error;
     }
 
-  user = db_find_user (user_name);
-  if (user == NULL)
+  if (au_is_dba_group_member (Au_user) || intl_identifier_casecmp (user_name, sc_current_schema_name ()) == 0)
     {
-      assert (er_errid () != NO_ERROR);
-      error = er_errid ();
+      /* X_LOCK right after the lookup: two ALTER USER that keep the lookup's S_LOCK until the change deadlock */
+      error = au_find_user_to_update (user_name, &user);
+    }
+  else
+    {
+      /* the statement fails on its change, so it does not hold an X_LOCK on another user */
+      user = db_find_user (user_name);
+      if (user == NULL)
+	{
+	  assert (er_errid () != NO_ERROR);
+	  error = er_errid ();
+	}
+    }
+  if (error != NO_ERROR)
+    {
       return error;
     }
 
@@ -2809,14 +2860,8 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	case PT_ADD_MEMBERS:
 	  do
 	    {
-	      member = db_find_user (member_name);
-
-	      if (member == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  error = er_errid ();
-		}
-	      else
+	      error = au_find_user_to_update (member_name, &member);
+	      if (error == NO_ERROR)
 		{
 		  error = db_add_member (user, member);
 		}
@@ -2834,14 +2879,8 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	case PT_DROP_MEMBERS:
 	  do
 	    {
-	      member = db_find_user (member_name);
-
-	      if (member == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  error = er_errid ();
-		}
-	      else
+	      error = au_find_user_to_update (member_name, &member);
+	      if (error == NO_ERROR)
 		{
 		  error = db_drop_member (user, member);
 		}
@@ -2879,17 +2918,11 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	}
     }
 
-/*
- * Timestamp already updated during add/drop members (member_name != NULL)
- * in db_add_member() or db_drop_member(); update only for password or comment changes.
- */
-  if (statement->info.alter_user.members == NULL)
+  /* only the user ALTER USER names; ADD or DROP MEMBERS leaves the members' times */
+  error = db_put_obj_timestamps (user, false);
+  if (error != NO_ERROR)
     {
-      error = au_update_timestamps (user);
-      if (error != NO_ERROR)
-	{
-	  goto end;
-	}
+      goto end;
     }
 
 end:
@@ -3325,6 +3358,7 @@ do_rename (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int error = NO_ERROR;
   const PT_NODE *current_rename = NULL;
+  MOP class_mop;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -3388,6 +3422,19 @@ do_rename (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
 
       error = do_recreate_renamed_class_indexes (parser, old_name, new_name);
+      if (error != NO_ERROR)
+	{
+	  goto error_exit;
+	}
+
+      class_mop = sm_find_class (new_name);
+      if (class_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto error_exit;
+	}
+
+      error = sm_update_class_timestamp (class_mop);
       if (error != NO_ERROR)
 	{
 	  goto error_exit;
@@ -3741,7 +3788,12 @@ do_create_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   error = create_or_drop_index_helper (parser, index_name, statement->info.index.reverse, statement->info.index.unique,
 				       &statement->info.index, obj, DO_INDEX_CREATE);
-  return error;
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  return sm_update_class_timestamp (obj);
 }
 
 /*
@@ -3827,7 +3879,12 @@ do_drop_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
       (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_DROP_INDEX);
     }
 
-  return error_code;
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  return sm_update_class_timestamp (obj);
 }
 
 /*
@@ -3947,6 +4004,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
   const char *comment_str = NULL;
   bool do_rollback = false;
   SM_INDEX_STATUS saved_index_status = SM_NORMAL_INDEX;
+  DB_DATETIME saved_created_time;
 
   /* TODO refactor this code, the code in create_or_drop_index_helper and the code in do_drop_index in order to remove
    * duplicate code */
@@ -3990,6 +4048,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
 
   saved_index_status = idx->index_status;
+  saved_created_time = idx->created_time;
 
   if (statement->info.index.comment != NULL)
     {
@@ -4179,7 +4238,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   error =
     sm_add_constraint (obj, original_ctype, index_name, (const char **) attnames, asc_desc, attrs_prefix_length, false,
-		       p_pred_index_info, func_index_info, comment_str, saved_index_status);
+		       p_pred_index_info, func_index_info, comment_str, saved_index_status, &saved_created_time);
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -4622,6 +4681,7 @@ int
 do_alter_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 {
   int error = NO_ERROR;
+  MOP class_mop;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -4645,14 +4705,27 @@ do_alter_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
   else if (statement->info.index.code == PT_COMPACT_INDEX)
     {
-      error = do_alter_index_compact (parser, statement);
+      /* COMPACT changes no schema, so the class keeps its updated_time */
+      return do_alter_index_compact (parser, statement);
     }
   else
     {
       return ER_FAILED;
     }
 
-  return error;
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  class_mop = sm_find_class (statement->info.index.indexed_class->info.spec.flat_entity_list->info.name.resolved);
+  if (class_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  return sm_update_class_timestamp (class_mop);
 }
 
 
@@ -4670,15 +4743,15 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
 				 int *out_histogram_skipped)
 {
   int error = NO_ERROR;
-  int bucket_count, nnames = 0, bucket_count_min, bucket_count_max;
+  int bucket_count, bucket_count_min, bucket_count_max;
   bool with_fullscan = false;
   char *attname = NULL;
-  PT_NODE *cur_column = NULL;
   int is_partition = DB_NOT_PARTITIONED_CLASS;
   DB_TYPE attr_type = DB_TYPE_NULL;
 
-  /* fill infos for catlaog table */
-  nnames = pt_length_of_list (histogram_info->target_columns);
+  /* every caller asks for all the columns of the class; there is no per-column request */
+  assert (obj != NULL && histogram_info != NULL);
+  assert (histogram_info->target_columns == NULL);
   /* no explicit WITH n BUCKETS: UPDATE STATISTICS passes -1 and ANALYZE passes 0 -- both
    * mean "use the default". Treating only 0 as the default let the -1 fall through to the
    * range clamp below and every UPDATE STATISTICS histogram was built with the parameter's
@@ -4697,7 +4770,6 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
       bucket_count = bucket_count_max;
     }
 
-  cur_column = histogram_info->target_columns;
   with_fullscan = histogram_info->with_fullscan ? true : false;
 
   bool trace_on = prm_get_bool_value (PRM_ID_QUERY_TRACE);
@@ -4712,9 +4784,8 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
 	       histogram_info->random_seed ? ", random seed" : "");
     }
 
-  /* Update statistics for the class. For the all-columns histogram path (nnames == 0) this is
-   * DEFERRED to after the histogram build so it can reuse that scan's NDV and skip its own NDV
-   * full scan; see below. The named-columns path keeps the standalone update here. */
+  /* The class statistics are updated after the histogram build, so that they reuse that scan's NDV and skip
+   * an NDV full scan of their own; see below. */
   if (do_histogram == DO_HISTOGRAM_CREATE)
     {
       /* Class statistics and histogram catalog rows are written in several steps below; a failure
@@ -4724,17 +4795,6 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
       error = tran_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
       if (error != NO_ERROR)
 	{
-	  return error;
-	}
-    }
-
-  if (do_histogram == DO_HISTOGRAM_CREATE && nnames != 0)
-    {
-      error = sm_update_statistics (obj, with_fullscan);
-      if (error != NO_ERROR)
-	{
-	  /* a partitioned class updates its partitions one by one; roll back the ones already done */
-	  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
 	  return error;
 	}
     }
@@ -4749,279 +4809,217 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
       return error;
     }
 
-  if (nnames == 0)
+  SM_ATTRIBUTE *att;
+  int trace_n_histogrammable = 0, trace_n_skipped = 0, trace_n_dropped = 0;
+  int att_index, n_atts = 0;
+  char attname_buf[DB_MAX_IDENTIFIER_LENGTH + 1];
+
+  for (att = (DB_ATTRIBUTE *) db_get_attributes_force (obj); att != NULL; att = db_attribute_next (att))
     {
-      SM_ATTRIBUTE *att;
-      int trace_n_histogrammable = 0, trace_n_skipped = 0, trace_n_dropped = 0;
-      int att_index, n_atts = 0;
-      char attname_buf[DB_MAX_IDENTIFIER_LENGTH + 1];
+      n_atts++;
+    }
 
-      for (att = (DB_ATTRIBUTE *) db_get_attributes_force (obj); att != NULL; att = db_attribute_next (att))
+  if (do_histogram == DO_HISTOGRAM_DROP && n_atts > 0)
+    {
+      /* one request tells whether any column has a row; without one the loop would ask the server once to three
+       * times per column for nothing (CBRD-28750) */
+      bool has_histogram = false;
+
+      error = sm_class_has_histograms (obj, &has_histogram);
+      if (error != NO_ERROR)
 	{
-	  n_atts++;
+	  return error;
 	}
-
-      /* Walk the attributes by position, re-reading the list each time, and keep the name in a
-       * local buffer: the calls in the body are server round trips and one of them DECACHES the
-       * class -- sm_add_histogram () rolls its insert back to its own savepoint when another
-       * session created the same row first -- which frees the SM_ATTRIBUTEs (and the name) this
-       * loop would otherwise still point into.  db_get_attributes_force () recaches a decached
-       * class; if a concurrent DDL shortened the list, the walk ends early. */
-      for (att_index = 0; att_index < n_atts; att_index++)
+      if (!has_histogram)
 	{
-	  int i;
-
-	  att = (DB_ATTRIBUTE *) db_get_attributes_force (obj);
-	  for (i = 0; i < att_index && att != NULL; i++)
-	    {
-	      att = db_attribute_next (att);
-	    }
-	  if (att == NULL)
-	    {
-	      break;
-	    }
-
-	  strncpy (attname_buf, (const char *) att->header.name, sizeof (attname_buf) - 1);
-	  attname_buf[sizeof (attname_buf) - 1] = '\0';
-	  attname = attname_buf;
-	  if (do_histogram == DO_HISTOGRAM_DROP)
-	    {
-	      error = sm_drop_histogram (obj, attname);
-	      if (error != NO_ERROR && error != ER_LC_UNKNOWN_CLASSNAME)
-		{
-		  return error;
-		}
-	      if (error == NO_ERROR)
-		{
-		  trace_n_dropped++;
-		}
-	    }
-	  else if (do_histogram == DO_HISTOGRAM_CREATE)
-	    {
-	      /* type check for the attribute */
-	      attr_type = TP_DOMAIN_TYPE (att->domain);
-	      if (!is_histogrammable_type (attr_type))
-		{
-		  /* not an error: the column simply gets no histogram. The per-column notice
-		   * is trace-only; the statement prints one aggregated count in its summary */
-		  trace_n_skipped++;
-		  if (trace_on)
-		    {
-		      fprintf (stdout, "TRACE   histogram: column %s skipped (type not supported)\n", attname);
-		    }
-		  continue;
-		}
-	      trace_n_histogrammable++;
-
-	      /* create the histogram catalog entry; the actual histogram is built once, below,
-	       * in a single shared heap scan across all columns */
-	      error = sm_add_histogram (obj, attname, bucket_count, with_fullscan);
-	      if (error != NO_ERROR && error != ER_LC_CLASSNAME_EXIST)
-		{
-		  /* dump_histogram () answers NO_ERROR for an error it prints: keep the error itself, or the caller
-		   * takes a class whose statistics were never updated (they are updated after this loop) for a
-		   * finished one */
-		  if (!quiet)
-		    {
-		      (void) dump_histogram (obj, attname, attr_type, false, error, stdout);
-		    }
-		  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-		  return error;
-		}
-	    }
-	}
-
-      if (out_histogram_skipped != NULL)
-	{
-	  *out_histogram_skipped = trace_n_skipped;
-	}
-      if (trace_on && do_histogram == DO_HISTOGRAM_DROP)
-	{
-	  fprintf (stdout, "TRACE   histogram: dropped %d histogram(s)\n", trace_n_dropped);
-	}
-      else if (trace_on && do_histogram == DO_HISTOGRAM_CREATE)
-	{
-	  fprintf (stdout, "TRACE   histogram: %d histogrammable column(s), %d skipped\n",
-		   trace_n_histogrammable, trace_n_skipped);
-	}
-
-      /* single heap scan builds the histograms for every histogrammable column at once
-       * (instead of one full scan per column), then dump each result */
-      if (do_histogram == DO_HISTOGRAM_CREATE)
-	{
-	  struct timeval trace_t0, trace_t1;
-
-	  if (trace_on)
-	    {
-	      gettimeofday (&trace_t0, NULL);
-	    }
-	  /* one heap scan yields all histogram blobs AND per-column NDV + row count. The blobs are
-	   * COLLECTED (not yet written to the catalog); UPDATE STATISTICS reuses the NDV/row count from
-	   * the same scan, and the histograms are written only after it succeeds -- so a failed stats
-	   * update never leaves new histograms beside stale class statistics. */
-	  CLASS_ATTR_NDV ndv_info = CLASS_ATTR_NDV_INITIALIZER;
-	  INT64 hist_total_rows = 0;
-	  INT64 hist_pages_seen = 0, hist_pages_kept = 0;
-	  HISTOGRAM_COLLECT hist_collect = HISTOGRAM_COLLECT_INITIALIZER;
-	  error =
-	    analyze_classes_multi_by_reservoir (NULL, db_get_class_name (obj), bucket_count, with_fullscan ? 1 : 0,
-						histogram_info->random_seed, obj, &ndv_info, &hist_total_rows,
-						&hist_collect, &hist_pages_seen, &hist_pages_kept);
-	  if (error == NO_ERROR)
-	    {
-	      error = sm_update_statistics (obj, with_fullscan, &ndv_info);
-	    }
-	  if (error == NO_ERROR)
-	    {
-	      error = store_collected_histograms (obj, &hist_collect, with_fullscan);
-	    }
-	  histogram_collect_clear (&hist_collect);
-	  if (ndv_info.attr_ndv != NULL)
-	    {
-	      free_and_init (ndv_info.attr_ndv);
-	    }
-	  if (error != NO_ERROR)
-	    {
-	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-	      return error;
-	    }
-	  if (trace_on)
-	    {
-	      gettimeofday (&trace_t1, NULL);
-	      /* report what the scan actually did (the header line above only shows the REQUESTED
-	       * mode): full scan vs realized page sampling, the realized fraction, and whether the
-	       * stored NDV is the exact HLL count or the Duj1 sample extrapolation */
-	      if (hist_pages_seen > 0 && hist_pages_kept < hist_pages_seen)
-		{
-		  fprintf (stdout, "TRACE   histogram: single heap scan SAMPLED %lld of %lld data page(s) (%.2f%%),"
-			   " population estimated at %lld row(s); NDV extrapolated (Duj1); histograms built,"
-			   " class statistics refreshed and histograms stored in %.1f ms\n",
-			   (long long) hist_pages_kept, (long long) hist_pages_seen,
-			   100.0 * (double) hist_pages_kept / (double) hist_pages_seen, (long long) hist_total_rows,
-			   (trace_t1.tv_sec - trace_t0.tv_sec) * 1000.0 +
-			   (trace_t1.tv_usec - trace_t0.tv_usec) / 1000.0);
-		}
-	      else
-		{
-		  fprintf (stdout, "TRACE   histogram: single FULL heap scan of %lld data page(s), %lld row(s);"
-			   " NDV exact (HLL); histograms built, class statistics refreshed and histograms stored"
-			   " in %.1f ms\n", (long long) hist_pages_seen, (long long) hist_total_rows,
-			   (trace_t1.tv_sec - trace_t0.tv_sec) * 1000.0 +
-			   (trace_t1.tv_usec - trace_t0.tv_usec) / 1000.0);
-		}
-	    }
-	  /* the attribute list is read again here on purpose: the store step above can decache the
-	   * class (store_one_histogram () recreates a row a concurrent DROP HISTOGRAM removed, and
-	   * that goes through sm_add_histogram ()'s savepoint).  dump_histogram () itself only reads,
-	   * so the pointer stays valid for the rest of this walk. */
-	  for (att = (DB_ATTRIBUTE *) db_get_attributes_force (obj); (!quiet || trace_on) && att != NULL;
-	       att = db_attribute_next (att))
-	    {
-	      attr_type = TP_DOMAIN_TYPE (att->domain);
-	      if (!is_histogrammable_type (attr_type))
-		{
-		  continue;
-		}
-	      error = dump_histogram (obj, (char *) att->header.name, attr_type, false, NO_ERROR, stdout);
-	      if (error != NO_ERROR)
-		{
-		  /* the statistics and histograms are already stored; the dump is presentation
-		   * only, so a failed printout must not roll back the successful update */
-		  assert (false);
-		  er_clear ();
-		  error = NO_ERROR;
-		}
-	    }
+	  n_atts = 0;
 	}
     }
-  /* cur_column advances in the for header: an in-body `continue` (unsupported column type)
-   * must not pin the cursor on the same name for the remaining iterations */
-  for (int i = 0; i < nnames; i++, cur_column = cur_column->next)
+
+  /* Walk the attributes by position, re-reading the list each time, and keep the name in a
+   * local buffer: the calls in the body are server round trips and one of them DECACHES the
+   * class -- sm_add_histogram () rolls its insert back to its own savepoint when another
+   * session created the same row first -- which frees the SM_ATTRIBUTEs (and the name) this
+   * loop would otherwise still point into.  db_get_attributes_force () recaches a decached
+   * class; if a concurrent DDL shortened the list, the walk ends early. */
+  for (att_index = 0; att_index < n_atts; att_index++)
     {
-      attname = (char *) cur_column->info.name.original;
+      int i;
+
+      att = (DB_ATTRIBUTE *) db_get_attributes_force (obj);
+      for (i = 0; i < att_index && att != NULL; i++)
+	{
+	  att = db_attribute_next (att);
+	}
+      if (att == NULL)
+	{
+	  break;
+	}
+
+      strncpy (attname_buf, (const char *) att->header.name, sizeof (attname_buf) - 1);
+      attname_buf[sizeof (attname_buf) - 1] = '\0';
+      attname = attname_buf;
       if (do_histogram == DO_HISTOGRAM_DROP)
 	{
 	  error = sm_drop_histogram (obj, attname);
-	  if (error != NO_ERROR)
+	  if (error == ER_LC_UNKNOWN_CLASSNAME)
+	    {
+	      /* the row went away between the check and the delete: nothing left to drop. Do not carry the error
+	       * to the end of the loop, where it would fail the statement if this is the last column */
+	      er_clear ();
+	      error = NO_ERROR;
+	    }
+	  else if (error != NO_ERROR)
 	    {
 	      return error;
+	    }
+	  else
+	    {
+	      trace_n_dropped++;
 	    }
 	}
       else if (do_histogram == DO_HISTOGRAM_CREATE)
 	{
 	  /* type check for the attribute */
-	  DB_ATTRIBUTE *attribute;
-	  DB_DOMAIN *attr_domain;
-
-	  attribute = db_get_attribute (obj, attname);
-	  if (attribute == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-	      assert (false);
-	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-	      return ER_OBJ_INVALID_ARGUMENTS;
-	    }
-	  attr_domain = db_attribute_domain (attribute);
-	  if (attr_domain == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-	      assert (false);
-	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-	      return ER_OBJ_INVALID_ARGUMENT;
-	    }
-
-	  attr_type = TP_DOMAIN_TYPE (attr_domain);
-
+	  attr_type = TP_DOMAIN_TYPE (att->domain);
 	  if (!is_histogrammable_type (attr_type))
 	    {
-	      /* NOT a failure path: dump_histogram () prints the TYPE-NOT-SUPPORTED notice and
-	       * returns NO_ERROR, so `error` is reset and the statement still succeeds -- the
-	       * statistics refreshed above stand as a normal, committed-with-the-statement effect.
-	       * No savepoint rollback is needed here. */
-	      if (quiet)
+	      /* not an error: the column simply gets no histogram. The per-column notice
+	       * is trace-only; the statement prints one aggregated count in its summary */
+	      trace_n_skipped++;
+	      if (trace_on)
 		{
-		  error = NO_ERROR;	/* same net effect as the printed notice path below */
-		}
-	      else
-		{
-		  error = ER_OBJ_INVALID_ARGUMENTS;
-		  error = dump_histogram (obj, attname, attr_type, false, error, stdout);
+		  fprintf (stdout, "TRACE   histogram: column %s skipped (type not supported)\n", attname);
 		}
 	      continue;
 	    }
-	  /* create histogram catalog entry */
-	  error = sm_add_histogram (obj, attname, bucket_count, with_fullscan);
-	  if (error != NO_ERROR)
-	    {
-	      if (error != ER_LC_CLASSNAME_EXIST)
-		{
-		  /* dump_histogram () answers NO_ERROR for an error it prints: keep the error itself, as the all-columns
-		   * path does, or the statement reports success after the savepoint rollback below */
-		  if (!quiet)
-		    {
-		      (void) dump_histogram (obj, attname, attr_type, false, error, stdout);
-		    }
-		  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-		  return error;
-		}
-	    }
-	  /* update the histogram */
-	  error = analyze_classes (NULL, db_get_class_name (obj), attname, bucket_count, with_fullscan, obj);
-	  if (error != NO_ERROR)
-	    {
-	      /* class statistics were already refreshed above; undo them together with any
-	       * histograms stored for earlier columns instead of persisting a half-updated pair */
-	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
-	      return error;
-	    }
+	  trace_n_histogrammable++;
 
-	  error = dump_histogram (obj, attname, attr_type, false, error, stdout);
-	  if (error != NO_ERROR)
+	  /* create the histogram catalog entry; the actual histogram is built once, below,
+	   * in a single shared heap scan across all columns */
+	  error = sm_add_histogram (obj, attname, bucket_count, with_fullscan);
+	  if (error != NO_ERROR && error != ER_LC_CLASSNAME_EXIST)
 	    {
-	      assert (false);
+	      /* dump_histogram () answers NO_ERROR for an error it prints: keep the error itself, or the caller
+	       * takes a class whose statistics were never updated (they are updated after this loop) for a
+	       * finished one */
+	      if (!quiet)
+		{
+		  (void) dump_histogram (obj, attname, attr_type, false, error, stdout);
+		}
 	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
 	      return error;
 	    }
+	}
+    }
+
+  if (out_histogram_skipped != NULL)
+    {
+      *out_histogram_skipped = trace_n_skipped;
+    }
+  if (trace_on && do_histogram == DO_HISTOGRAM_DROP)
+    {
+      fprintf (stdout, "TRACE   histogram: dropped %d histogram(s)\n", trace_n_dropped);
+    }
+  else if (trace_on && do_histogram == DO_HISTOGRAM_CREATE)
+    {
+      fprintf (stdout, "TRACE   histogram: %d histogrammable column(s), %d skipped\n",
+	       trace_n_histogrammable, trace_n_skipped);
+    }
+
+  /* single heap scan builds the histograms for every histogrammable column at once
+   * (instead of one full scan per column), then dump each result */
+  if (do_histogram == DO_HISTOGRAM_CREATE)
+    {
+      struct timeval trace_t0, trace_t1;
+
+      if (trace_on)
+	{
+	  gettimeofday (&trace_t0, NULL);
+	}
+      /* one heap scan yields all histogram blobs AND per-column NDV + row count. The blobs are
+       * COLLECTED (not yet written to the catalog); UPDATE STATISTICS reuses the NDV/row count from
+       * the same scan, and the histograms are written only after it succeeds -- so a failed stats
+       * update never leaves new histograms beside stale class statistics. */
+      CLASS_ATTR_NDV ndv_info = CLASS_ATTR_NDV_INITIALIZER;
+      INT64 hist_total_rows = 0;
+      INT64 hist_pages_seen = 0, hist_pages_kept = 0;
+      HISTOGRAM_COLLECT hist_collect = HISTOGRAM_COLLECT_INITIALIZER;
+      error =
+	analyze_classes_multi_by_reservoir (NULL, db_get_class_name (obj), bucket_count, with_fullscan ? 1 : 0,
+					    histogram_info->random_seed, obj, &ndv_info, &hist_total_rows,
+					    &hist_collect, &hist_pages_seen, &hist_pages_kept);
+      if (error == NO_ERROR)
+	{
+	  error = sm_update_statistics (obj, with_fullscan, &ndv_info);
+	}
+      if (error == NO_ERROR)
+	{
+	  error = store_collected_histograms (obj, &hist_collect, with_fullscan);
+	}
+      histogram_collect_clear (&hist_collect);
+      if (ndv_info.attr_ndv != NULL)
+	{
+	  free_and_init (ndv_info.attr_ndv);
+	}
+      if (error != NO_ERROR)
+	{
+	  (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_UPDATE_HISTOGRAM);
+	  return error;
+	}
+      if (trace_on)
+	{
+	  gettimeofday (&trace_t1, NULL);
+	  /* report what the scan actually did (the header line above only shows the REQUESTED
+	   * mode): full scan vs realized page sampling, the realized fraction, and whether the
+	   * stored NDV is the exact HLL count or the Duj1 sample extrapolation */
+	  if (hist_pages_seen > 0 && hist_pages_kept < hist_pages_seen)
+	    {
+	      fprintf (stdout, "TRACE   histogram: single heap scan SAMPLED %lld of %lld data page(s) (%.2f%%),"
+		       " population estimated at %lld row(s); NDV extrapolated (Duj1); histograms built,"
+		       " class statistics refreshed and histograms stored in %.1f ms\n",
+		       (long long) hist_pages_kept, (long long) hist_pages_seen,
+		       100.0 * (double) hist_pages_kept / (double) hist_pages_seen, (long long) hist_total_rows,
+		       (trace_t1.tv_sec - trace_t0.tv_sec) * 1000.0 + (trace_t1.tv_usec - trace_t0.tv_usec) / 1000.0);
+	    }
+	  else
+	    {
+	      fprintf (stdout, "TRACE   histogram: single FULL heap scan of %lld data page(s), %lld row(s);"
+		       " NDV exact (HLL); histograms built, class statistics refreshed and histograms stored"
+		       " in %.1f ms\n", (long long) hist_pages_seen, (long long) hist_total_rows,
+		       (trace_t1.tv_sec - trace_t0.tv_sec) * 1000.0 + (trace_t1.tv_usec - trace_t0.tv_usec) / 1000.0);
+	    }
+	}
+      /* the attribute list is read again here on purpose: the store step above can decache the
+       * class (store_one_histogram () recreates a row a concurrent DROP HISTOGRAM removed, and
+       * that goes through sm_add_histogram ()'s savepoint).  dump_histogram () itself only reads,
+       * so the pointer stays valid for the rest of this walk. */
+      for (att = (DB_ATTRIBUTE *) db_get_attributes_force (obj); (!quiet || trace_on) && att != NULL;
+	   att = db_attribute_next (att))
+	{
+	  attr_type = TP_DOMAIN_TYPE (att->domain);
+	  if (!is_histogrammable_type (attr_type))
+	    {
+	      continue;
+	    }
+	  /* the statistics and histograms are already stored; the dump is presentation only, so a failed
+	   * printout must not roll back the successful update. The error stack level makes its failure
+	   * ignorable, but an ended transaction stops the walk: the class may be decached. */
+	  er_stack_push ();
+	  error = dump_histogram (obj, (char *) att->header.name, attr_type, false, NO_ERROR, stdout);
+	  if (error != NO_ERROR && (er_stmt_fail_is_tran_ended () || ER_IS_SERVER_DOWN_ERROR (er_errid ())
+				    || ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ())))
+	    {
+	      er_stack_pop_and_keep_error ();
+	      error = er_stmt_fail_is_tran_ended ()? er_stmt_fail_raise () : er_errid ();
+	      break;
+	    }
+	  er_stack_pop ();
+	  error = NO_ERROR;
+	}
+      if (error != NO_ERROR)
+	{
+	  return error;
 	}
     }
 
@@ -5682,7 +5680,15 @@ end_create:
       return error;
     }
 
-  assert (er_errid_if_has_error () == NO_ERROR);
+  /* a lookup on the way may have cleared or skipped the error of a server that went down or a transaction that was
+   * aborted (CBRD-27810): the partitions are not created, so report it */
+  error = er_errid_if_has_error ();
+  if (ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
+    {
+      return error;
+    }
+
+  assert (error == NO_ERROR);
 
   return NO_ERROR;
 }
@@ -6856,11 +6862,10 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 				SM_PARTITION_ALTER_INFO * pinfo)
 {
   int error = NO_ERROR, i = 0;
-  char **namep = NULL, **attrnames = NULL;
+  char **namep = NULL;
   int *asc_desc = NULL;
   SM_CLASS *subclass = NULL;
   SM_ATTRIBUTE **attp = NULL;
-  TP_DOMAIN *key_type = NULL;
   DB_OBJLIST *objs = NULL;
   PT_ALTER_CODE alter_op;
   PT_NODE *parts;
@@ -6898,36 +6903,12 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
       goto cleanup;
     }
 
-  attp = constraint->attributes;
-  attrnames = namep;
-  key_type = classobj_find_cons_index2_col_type_list (constraint, &pinfo->root_op->oid_info.oid);
-  if (key_type == NULL)
+  for (i = 0; constraint->attributes[i] != NULL; i++)
     {
-      if ((error = er_errid ()) == NO_ERROR)
-	{
-	  /* set an error if none was set yet */
-	  error = ER_PARTITION_WORK_FAILED;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
-	}
-      goto cleanup;
+      namep[i] = (char *) constraint->attributes[i]->header.name;
+      asc_desc[i] = (constraint->asc_desc != NULL && constraint->asc_desc[i] != 0) ? 1 : 0;
     }
-
-  i = 0;
-  while (*attp && key_type)
-    {
-      *attrnames = (char *) (*attp)->header.name;
-      attrnames++;
-      asc_desc[i] = 0;		/* guess as Asc */
-      if (DB_IS_CONSTRAINT_REVERSE_INDEX_FAMILY (constraint->type) || key_type->is_desc)
-	{
-	  asc_desc[i] = 1;	/* Desc */
-	}
-      i++;
-      attp++;
-      key_type = key_type->next;
-    }
-
-  *attrnames = NULL;
+  namep[i] = NULL;
 
   if (alter_op == PT_ADD_PARTITION || alter_op == PT_REORG_PARTITION || alter_op == PT_ADD_HASHPARTITION)
     {
@@ -6980,7 +6961,8 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 	  error =
 	    sm_add_constraint (subclass_op, db_constraint_type (constraint), constraint->name, (const char **) namep,
 			       asc_desc, constraint->attrs_prefix_length, false, constraint->filter_predicate,
-			       new_func_index_info, constraint->comment, constraint->index_status);
+			       new_func_index_info, constraint->comment, constraint->index_status,
+			       &constraint->created_time, &constraint->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -7034,7 +7016,8 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 	  error =
 	    sm_add_constraint (objs->op, db_constraint_type (constraint), constraint->name, (const char **) namep,
 			       asc_desc, constraint->attrs_prefix_length, false, constraint->filter_predicate,
-			       new_func_index_info, constraint->comment, constraint->index_status);
+			       new_func_index_info, constraint->comment, constraint->index_status,
+			       &constraint->created_time, &constraint->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -7830,10 +7813,11 @@ do_reorganize_partition_pre (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTIT
 	  else if (names_count >= allocated - 1)
 	    {
 	      /* need to reallocate */
-	      char **new_buf = (char **) realloc (names, 10 * sizeof (char *));
+	      char **new_buf = (char **) realloc (names, (allocated + 10) * sizeof (char *));
 	      if (new_buf == NULL)
 		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 10 * sizeof (char *));
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			  (allocated + 10) * sizeof (char *));
 		  error = ER_FAILED;
 		  goto error_return;
 		}
@@ -7895,6 +7879,7 @@ do_reorganize_partition_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTI
   MOP subclass_mop = NULL;
   PT_NODE *name = NULL;
   bool insert = false, update = false;
+  char subclass_name[DB_MAX_IDENTIFIER_LENGTH];
 
   /* sanity checks */
   assert (parser && alter && pinfo);
@@ -7930,6 +7915,32 @@ do_reorganize_partition_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTI
   if (error != NO_ERROR)
     {
       return error;
+    }
+
+  /* reused partitions */
+  for (name = alter->info.alter.alter_clause.partition.parts; name != NULL; name = name->next)
+    {
+      if (name->flag.partition_pruned == 0)
+	{
+	  continue;
+	}
+
+      sprintf (subclass_name, "%s" PARTITIONED_SUB_CLASS_TAG "%s", sm_get_ch_name (pinfo->root_op),
+	       name->info.parts.name->info.name.original);
+      assert (strlen (subclass_name) < PARTITION_VARCHAR_LEN);
+
+      subclass_mop = sm_find_class (subclass_name);
+      if (subclass_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      error = sm_update_class_timestamp (subclass_mop);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   for (i = 0; i < pinfo->promoted_count; i++)
@@ -8131,6 +8142,12 @@ do_promote_partition_list (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITIO
 	}
 
       error = do_promote_partition (smsubclass);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+
+      error = sm_update_class_timestamp (subclass);
       if (error != NO_ERROR)
 	{
 	  goto exit;
@@ -8489,7 +8506,7 @@ validate_attribute_domain (PARSER_CONTEXT * parser, PT_NODE * attribute, const b
 		    PT_NODE *elem;
 		    for (elem = dtyp; elem != NULL; elem = elem->next)
 		      {
-			if (PT_IS_LOB_TYPE (elem->type_enum))
+			if (PT_IS_LOB_FAMILY_TYPE (elem->type_enum))
 			  {
 			    PT_ERRORmf2 (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC,
 					 MSGCAT_SEMANTIC_INVALID_SET_ELEMENT, pt_show_type_enum (attribute->type_enum),
@@ -8858,7 +8875,7 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
       TP_DOMAIN *elem;
       for (elem = column->domain->setdomain; elem != NULL; elem = elem->next)
 	{
-	  if (TP_DOMAIN_TYPE (elem) == DB_TYPE_BLOB || TP_DOMAIN_TYPE (elem) == DB_TYPE_CLOB)
+	  if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (elem)) || TP_IS_LOBFILE_TYPE (TP_DOMAIN_TYPE (elem)))
 	    {
 	      PT_TYPE_ENUM elem_type, set_type;
 	      elem_type = pt_db_to_type_enum (TP_DOMAIN_TYPE (elem));
@@ -10506,6 +10523,260 @@ check_ha_repl_constraints_in_hierarchy (DB_OBJECT * class_obj)
   return check_ha_repl_constraints_in_subclass_list (superclass_name, class_->users, NULL);
 }
 
+#if defined (CS_MODE)
+/*
+ * do_supplemental_create_select_name () - Makes "[owner].[name]" of a class for the CDC DDL of CREATE ... AS SELECT
+ *   return: NO_ERROR or error code
+ *   class_obj(in): the new class
+ *   name(out): "[owner].[name]"
+ */
+static int
+do_supplemental_create_select_name (DB_OBJECT * class_obj, string_buffer & name)
+{
+  const char *class_name = db_get_class_name (class_obj);
+  char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
+
+  if (class_name == NULL || sm_qualifier_name (class_name, owner_name, DB_MAX_USER_LENGTH) == NULL)
+    {
+      return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+    }
+
+  if (strchr (owner_name, ']') != NULL)
+    {
+      /* the SQL grammar rejects ']' in a name, but a user made by au_add_user () can have it; "[...]" cannot hold it */
+      return ER_FAILED;
+    }
+
+  name ("[%s].[%s]", owner_name, sm_remove_qualifier_name (class_name));
+  return NO_ERROR;
+}
+
+/*
+ * do_supplemental_create_select_table_text () - Logs CREATE TABLE text made from the class
+ *   return: NO_ERROR or error code
+ *   class_obj(in): the new class
+ */
+static int
+do_supplemental_create_select_table_text (DB_OBJECT * class_obj)
+{
+  const char *const create_table = "CREATE TABLE ";
+  OID null_oid = OID_INITIALIZER;
+  int error = NO_ERROR;
+
+  string_buffer qualified_name;
+  error = do_supplemental_create_select_name (class_obj, qualified_name);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  string_buffer class_text;
+  object_printer printer (class_text, true);
+  printer.describe_class (class_obj);
+
+  string_buffer head;
+  head ("%s[%s]", create_table, sm_remove_qualifier_name (db_get_class_name (class_obj)));
+
+  /* describe_class () leaves out a part of a column, such as NOT NULL, when it fails in the middle of it.
+   * The head is the form of object_printer::describe_class () and class_description::init (); if it changes,
+   * do_supplemental_statement () logs the user's text at the end of the statement again, after the rows */
+  if (er_errid () != NO_ERROR || class_text.len () == 0
+      || strncmp (class_text.get_buffer (), head.get_buffer (), head.len ()) != 0)
+    {
+      return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+    }
+
+  /* describe_class () prints the class name without the owner; the DDL names the owner, as a consumer may run it
+   * as another user */
+  string_buffer ddl_text;
+  ddl_text ("%s%s%s", create_table, qualified_name.get_buffer (), class_text.get_buffer () + head.len ());
+
+  /* a consumer runs the text: if a part of the printer makes text that the parser cannot read, the end of the
+   * statement logs the user's text instead of a broken DDL. This does not catch an error of a later step, such as
+   * the coercion of a default value */
+  PARSER_CONTEXT *check_parser = parser_create_parser ();
+  if (check_parser == NULL)
+    {
+      return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+    }
+  PT_NODE **check_stmts = parser_parse_string (check_parser, ddl_text.get_buffer ());
+  bool is_readable = (check_stmts != NULL && check_stmts[0] != NULL && check_parser->statement_number == 1
+		      && !pt_has_error (check_parser));
+  parser_free_parser (check_parser);
+  if (!is_readable)
+    {
+      return ER_FAILED;
+    }
+
+  return log_supplement_statement (CDC_CREATE, CDC_TABLE, ws_oid (class_obj), &null_oid, ddl_text.get_buffer ());
+}
+
+/*
+ * do_supplemental_create_select_table () - Logs the CDC DDL of CREATE TABLE ... AS SELECT before its rows are inserted
+ *   return: none
+ *   node(in/out): CREATE statement; info.create_entity.cdc_ddl_logged is set when the DDL is logged
+ *   class_obj(in): the new class
+ *
+ * Note: do_supplemental_statement () logs the DDL at the end of the statement, which puts it after the INSERT items
+ *       of the rows. This logs it here instead, as CREATE TABLE text made from the class: the user's text has
+ *       AS SELECT, and a consumer that runs it would insert the rows that it also gets as INSERT items.
+ *       The indexes of the statement do not exist yet and are logged one by one after they are created,
+ *       by do_supplemental_create_select_index (). If do_create_entity () fails after this and rolls back to its
+ *       savepoint, it logs DROP TABLE by do_supplemental_create_select_rollback (); a failure after
+ *       do_create_entity (), such as of the statement replication of HA, does not.
+ *       If the text cannot be made, read back by the parser or logged, or an index of the statement has no name,
+ *       cdc_ddl_logged stays 0 and
+ *       the end of the statement logs the user's text. The error of this does not change the error of the statement.
+ */
+static void
+do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj)
+{
+  int error = NO_ERROR;
+
+  assert (node != NULL && node->node_type == PT_CREATE_ENTITY);
+  assert (class_obj != NULL);
+
+  if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) != 1 || node->sql_user_text == NULL
+      || node->sql_user_text_len == 0)
+    {
+      /* do_supplemental_statement () does not log it either */
+      return;
+    }
+
+  for (const PT_NODE * create_index = node->info.create_entity.create_index; create_index != NULL;
+       create_index = create_index->next)
+    {
+      if (create_index->info.index.index_name == NULL)
+	{
+	  /* the grammar does not make an index of CREATE TABLE without a name: attr_index_def requires it, and
+	   * attr_constraint_def gives UNIQUE its CONSTRAINT name and rejects one with neither; this is only a guard, as
+	   * the server would name it and the CREATE INDEX text could not carry the name */
+	  return;
+	}
+    }
+
+  er_stack_push ();
+  try
+  {
+    error = do_supplemental_create_select_table_text (class_obj);
+  }
+  catch (const std::bad_alloc &)
+  {
+    /* string_buffer allocates by new; the end of the statement logs the user's text instead */
+    error = ER_OUT_OF_VIRTUAL_MEMORY;
+  }
+  if (error == NO_ERROR)
+    {
+      node->info.create_entity.cdc_ddl_logged = 1;
+    }
+  else
+    {
+      er_log_debug (ARG_FILE_LINE, "CDC: CREATE TABLE of CREATE ... AS SELECT is logged at the end of the statement:"
+		    " error %d\n", error);
+    }
+  er_stack_pop ();
+}
+
+/*
+ * do_supplemental_create_select_index () - Logs the CDC DDL of an index of CREATE TABLE ... AS SELECT
+ *   return: none
+ *   parser(in): Parser context
+ *   create_index(in): CREATE INDEX node of the statement, already created
+ *   class_obj(in): the new class
+ *
+ * Note: Called after the index is created, which is after the rows are inserted, in the order of the statement.
+ *       The error of this does not change the error of the statement.
+ */
+static void
+do_supplemental_create_select_index (PARSER_CONTEXT * parser, PT_NODE * create_index, DB_OBJECT * class_obj)
+{
+  SM_CLASS_CONSTRAINT *cons = NULL;
+  OID index_oid = OID_INITIALIZER;
+  const char *index_name = NULL;
+  char *text = NULL;
+  int error = NO_ERROR;
+
+  assert (create_index->node_type == PT_CREATE_INDEX);
+  /* do_supplemental_create_select_table () did not log the table otherwise */
+  assert (create_index->info.index.index_name != NULL);
+
+  er_stack_push ();
+
+  index_name = create_index->info.index.index_name->info.name.original;
+
+  /* the index is resolved by its constraint name, as do_supplemental_statement () does for CREATE INDEX */
+  cons = classobj_find_constraint_by_name (sm_class_constraints (class_obj), index_name);
+  if (cons != NULL)
+    {
+      memcpy (&index_oid, &cons->index_btid, sizeof (OID));
+    }
+
+  text = parser_print_tree (parser, create_index);
+  if (text == NULL)
+    {
+      error = ER_FAILED;
+    }
+  else
+    {
+      error = log_supplement_statement (CDC_CREATE, CDC_INDEX, ws_oid (class_obj), &index_oid, text);
+    }
+
+  if (error != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE, "CDC: CREATE INDEX %s of CREATE ... AS SELECT is not logged: error %d\n",
+		    index_name, error);
+    }
+  er_stack_pop ();
+}
+
+/*
+ * do_supplemental_create_select_rollback () - Logs DROP TABLE for CREATE TABLE ... AS SELECT that fails after
+ *                                             do_supplemental_create_select_table () logged its DDL
+ *   return: none
+ *   node(in/out): CREATE statement; info.create_entity.cdc_ddl_logged is cleared
+ *   class_obj(in): the new class, before the rollback to the savepoint of the statement
+ *
+ * Note: The rollback to the savepoint removes the table, but not the CDC items logged before it. DROP TABLE after
+ *       them leaves a consumer without the table, as the database is.
+ */
+static void
+do_supplemental_create_select_rollback (PT_NODE * node, DB_OBJECT * class_obj)
+{
+  int error = NO_ERROR;
+
+  assert (node->info.create_entity.cdc_ddl_logged);
+  node->info.create_entity.cdc_ddl_logged = 0;
+
+  er_stack_push ();
+
+  try
+  {
+    string_buffer qualified_name;
+    error = do_supplemental_create_select_name (class_obj, qualified_name);
+    if (error == NO_ERROR)
+      {
+	string_buffer drop_text;
+	drop_text ("DROP TABLE %s", qualified_name.get_buffer ());
+
+	error = log_supplement_statement (CDC_DROP, CDC_TABLE, ws_oid (class_obj), ws_oid (class_obj),
+					  drop_text.get_buffer ());
+      }
+  }
+  catch (const std::bad_alloc &)
+  {
+    /* string_buffer allocates by new; the error of the statement is kept below */
+    error = ER_OUT_OF_VIRTUAL_MEMORY;
+  }
+
+  if (error != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE, "CDC: DROP TABLE for the failed CREATE ... AS SELECT is not logged: error %d\n",
+		    error);
+    }
+  er_stack_pop ();
+}
+#endif /* CS_MODE */
+
 /*
  * do_create_entity() - Creates a new class/vclass
  *   return: Error code if the class/vclass is not created
@@ -10544,6 +10815,9 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
 
   CHECK_MODIFICATION_ERROR ();
+
+  /* a prepared statement can run again; only this run sets it */
+  node->info.create_entity.cdc_ddl_logged = 0;
 
   tbl_opt_charset = tbl_opt_coll = cs_node = coll_node = NULL;
   tbl_opt_comment = comment_node = NULL;
@@ -10832,6 +11106,10 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	       * record each time the view is replaced. */
 	      error = sm_destroy_representations (class_obj);
 	    }
+	  if (error == NO_ERROR)
+	    {
+	      error = sm_update_class_timestamp (class_obj);
+	    }
 	  if (error != NO_ERROR)
 	    {
 	      goto error_exit;
@@ -10904,12 +11182,13 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
       if (reuse_oid)
 	{
 	  error = sm_set_class_flag (class_obj, SM_CLASSFLAG_REUSE_OID, 1);
-	  if (error == NO_ERROR)
+	  if (error != NO_ERROR)
 	    {
-	      /* Need to flush class mop in order to reflect reuse_oid flag into catalog table. Without flushing it,
-	       * catalog information is incorrect under non-autocommit mode. */
-	      do_flush_class_mop = true;
+	      break;
 	    }
+	  /* Need to flush class mop in order to reflect reuse_oid flag into catalog table. Without flushing it,
+	   * catalog information is incorrect under non-autocommit mode. */
+	  do_flush_class_mop = true;
 	}
 
       if (create_like)
@@ -10976,10 +11255,11 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	  assert (comment_node != NULL && comment_node->node_type == PT_VALUE);
 	  comment = comment_node->info.value.data_value.str;
 	  error = sm_set_class_comment (class_obj, (char *) pt_get_varchar_bytes (comment));
-	  if (error == NO_ERROR)
+	  if (error != NO_ERROR)
 	    {
-	      do_flush_class_mop = true;
+	      break;
 	    }
+	  do_flush_class_mop = true;
 	}
       error = do_cache_empty_histogram (class_obj);
       if (error != NO_ERROR)
@@ -10995,9 +11275,9 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     }
 
-  if (do_flush_class_mop == true)
+  /* a break above may carry an error: flushing would overwrite it and go on with a class half made */
+  if (do_flush_class_mop == true && error == NO_ERROR)
     {
-      assert (error == NO_ERROR);
       assert (class_obj != NULL);
 
       error = locator_flush_class (class_obj);
@@ -11050,6 +11330,11 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 
   if (create_select)
     {
+#if defined (CS_MODE)
+      /* the CDC DDL goes before the INSERT items of the rows */
+      do_supplemental_create_select_table (node, class_obj);
+#endif /* CS_MODE */
+
       error =
 	execute_create_select_query (parser, class_name, create_select, node->info.create_entity.create_select_action,
 				     query_columns, node);
@@ -11091,6 +11376,13 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  goto error_exit;
 	}
+
+#if defined (CS_MODE)
+      if (node->info.create_entity.cdc_ddl_logged)
+	{
+	  do_supplemental_create_select_index (parser, create_index, class_obj);
+	}
+#endif /* CS_MODE */
     }
 
   return error;
@@ -11107,6 +11399,13 @@ error_exit:
     }
   if (do_rollback_on_error && error != ER_LK_UNILATERALLY_ABORTED)
     {
+#if defined (CS_MODE)
+      if (node->info.create_entity.cdc_ddl_logged)
+	{
+	  /* before the rollback, while the class is there */
+	  do_supplemental_create_select_rollback (node, class_obj);
+	}
+#endif /* CS_MODE */
       tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CREATE_ENTITY);
     }
 
@@ -11240,7 +11539,8 @@ do_recreate_renamed_class_indexes (const PARSER_CONTEXT * parser, const char *co
     {
       error = sm_add_constraint (classmop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				 saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				 saved->func_index_info, saved->comment, saved->index_status);
+				 saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				 &saved->updated_time);
 
       if (error != NO_ERROR)
 	{
@@ -11765,7 +12065,8 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 						 (const char **) saved_constr->att_names, saved_constr->asc_desc,
 						 saved_constr->prefix_length, false, saved_constr->filter_predicate,
 						 saved_constr->func_index_info, saved_constr->comment,
-						 saved_constr->index_status);
+						 saved_constr->index_status, &saved_constr->created_time,
+						 &saved_constr->updated_time);
 		      if (error != NO_ERROR)
 			{
 			  goto exit;
@@ -11791,6 +12092,14 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	{
 	  assert (att_id >= 0);
 	  assert (!OID_ISNULL (&class_oid));
+
+	  /* stamp before the rows: vacuum lets no log archive go while the last log block holds a pending MVCC record,
+	   * so a _db_class write after the rows would keep the archives of the whole update on an idle database */
+	  error = sm_update_class_timestamp (class_mop);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
 
 	  if (has_partitions)
 	    {
@@ -11917,23 +12226,37 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
       /* the attribute's definition changed: a histogram collected under the old definition would
        * be decoded with stale semantics (an ENUM's member indices, a different key kind), so drop
        * it here -- the next UPDATE STATISTICS rebuilds it under the new definition. A missing
-       * histogram row is not an error for the ALTER. */
+       * histogram row is not an error for the ALTER: sm_drop_histogram () returns NO_ERROR for it. */
       PT_NODE *hist_att_def = alter->info.alter.alter_clause.attr_mthd.attr_def_list;
       PT_NODE *hist_old = alter->info.alter.alter_clause.attr_mthd.attr_old_name;
       const char *hist_new_name = (hist_att_def != NULL && hist_att_def->info.attr_def.attr_name != NULL)
 	? hist_att_def->info.attr_def.attr_name->info.name.original : NULL;
       const char *hist_old_name = (hist_old != NULL) ? hist_old->info.name.original : NULL;
 
+      int hist_error = NO_ERROR;
+
       if (hist_new_name != NULL)
 	{
-	  (void) sm_drop_histogram (class_obj, hist_new_name);
+	  hist_error = sm_drop_histogram (class_obj, hist_new_name);
 	}
-      if (hist_old_name != NULL
+      if (!ER_IS_SERVER_DOWN_ERROR (hist_error) && !ER_IS_LOCK_TIMEOUT_ERROR (hist_error)
+	  && hist_error != ER_LK_PAGE_TIMEOUT && hist_error != ER_INTERRUPTED && hist_old_name != NULL
 	  && (hist_new_name == NULL || intl_identifier_casecmp (hist_old_name, hist_new_name) != 0))
 	{
-	  (void) sm_drop_histogram (class_obj, hist_old_name);
+	  hist_error = sm_drop_histogram (class_obj, hist_old_name);
 	}
-      er_clear ();
+
+      /* only a failed drop fails the ALTER: the transaction ended, or the histogram, which would be decoded with
+       * stale semantics, could not be removed (lock timeout, interrupt) */
+      if (ER_IS_SERVER_DOWN_ERROR (hist_error) || ER_IS_LOCK_TIMEOUT_ERROR (hist_error)
+	  || hist_error == ER_LK_PAGE_TIMEOUT || hist_error == ER_INTERRUPTED)
+	{
+	  error = hist_error;
+	}
+      else
+	{
+	  er_clear ();
+	}
     }
 
 exit:
@@ -14653,7 +14976,7 @@ check_att_chg_allowed (const char *att_name, const PT_TYPE_ENUM t, const SM_ATTR
   /* NOT NULL : gaining is not always allowed */
   if (is_att_prop_set (attr_chg_prop->p[P_NOT_NULL], ATT_CHG_PROPERTY_GAINED))
     {
-      if (t == PT_TYPE_BLOB || t == PT_TYPE_CLOB)
+      if (PT_IS_LOB_FAMILY_TYPE (t))
 	{
 	  error = ER_SM_NOT_NULL_NOT_ALLOWED;
 	  *new_attempt = false;
@@ -15478,6 +15801,7 @@ get_hard_default_for_type (PT_TYPE_ENUM type)
 
     case PT_TYPE_CHAR:
     case PT_TYPE_VARCHAR:
+    case PT_TYPE_CLOB:
       return empty_str;
 
     case PT_TYPE_SET:
@@ -15487,6 +15811,7 @@ get_hard_default_for_type (PT_TYPE_ENUM type)
 
     case PT_TYPE_BIT:
     case PT_TYPE_VARBIT:
+    case PT_TYPE_BLOB:
       return empty_bit;
     case PT_TYPE_LOGICAL:
     case PT_TYPE_NONE:
@@ -15498,8 +15823,8 @@ get_hard_default_for_type (PT_TYPE_ENUM type)
     case PT_TYPE_MIDXKEY:
     case PT_TYPE_COMPOUND:
     case PT_TYPE_RESULTSET:
-    case PT_TYPE_BLOB:
-    case PT_TYPE_CLOB:
+    case PT_TYPE_BFILE:
+    case PT_TYPE_CFILE:
     case PT_TYPE_ELO:
       return NULL;
     case PT_TYPE_JSON:
@@ -15753,6 +16078,8 @@ do_update_new_notnull_cols_without_default (PARSER_CONTEXT * parser, PT_NODE * a
   PT_NODE *relevant_attrs = NULL;
   int error = NO_ERROR;
   int attr_count = 0;
+  int has_instance = 0;
+  bool is_instance_checked = false;
 
   PT_NODE *attr = NULL;
   PT_NODE *save = NULL;
@@ -15779,7 +16106,17 @@ do_update_new_notnull_cols_without_default (PARSER_CONTEXT * parser, PT_NODE * a
 	  continue;
 	}
 
-      if (!db_class_has_instance (class_mop))
+      if (!is_instance_checked)
+	{
+	  has_instance = db_class_has_instance (class_mop);
+	  if (has_instance < 0)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      goto end;
+	    }
+	  is_instance_checked = true;
+	}
+      if (has_instance == 0)
 	{
 	  continue;
 	}
@@ -15859,9 +16196,17 @@ do_update_new_cols_with_default_expression (PARSER_CONTEXT * parser, PT_NODE * a
   PT_NODE *save = NULL;
   PT_NODE *copy = NULL;
   DB_DEFAULT_EXPR default_expr;
+  int has_instance = 0;
+  bool is_instance_checked = false;
 
   assert (alter->node_type == PT_ALTER);
   assert (alter->info.alter.code == PT_ADD_ATTR_MTHD);
+
+  if (!db_is_class (class_mop))
+    {
+      /* a view has no rows to fill */
+      return NO_ERROR;
+    }
 
   /* Look for attributes that have a DEFAULT expression. */
   for (attr = alter->info.alter.alter_clause.attr_mthd.attr_def_list; attr; attr = attr->next)
@@ -15880,7 +16225,17 @@ do_update_new_cols_with_default_expression (PARSER_CONTEXT * parser, PT_NODE * a
 	  continue;
 	}
 
-      if (!db_is_class (class_mop) || !db_class_has_instance (class_mop))
+      if (!is_instance_checked)
+	{
+	  has_instance = db_class_has_instance (class_mop);
+	  if (has_instance < 0)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      goto end;
+	    }
+	  is_instance_checked = true;
+	}
+      if (has_instance == 0)
 	{
 	  continue;
 	}
@@ -16048,7 +16403,8 @@ do_recreate_att_constraints (MOP class_mop, SM_CONSTRAINT_INFO * constr_info_lis
 	  error =
 	    sm_add_constraint (class_mop, constr->constraint_type, constr->name, (const char **) constr->att_names,
 			       constr->asc_desc, constr->prefix_length, false, constr->filter_predicate,
-			       constr->func_index_info, constr->comment, constr->index_status);
+			       constr->func_index_info, constr->comment, constr->index_status, &constr->created_time,
+			       &constr->updated_time);
 
 	  if (error != NO_ERROR)
 	    {
@@ -16849,6 +17205,8 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
   char *query_str = NULL;
   size_t query_str_len = 0;
   int saved_func_index_pos = -1, saved_attr_index_start = -1;
+  bool saved_is_desc = false;
+  TP_DOMAIN *desc_domain = NULL;
   bool free_packing_buff = false;
   bool free_parser = false;
   SM_FUNCTION_INFO *fi_info = NULL;
@@ -16964,11 +17322,13 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 
   saved_func_index_pos = fi_info->col_id;
   saved_attr_index_start = fi_info->attr_index_start;
+  saved_is_desc = (fi_info->fi_domain != NULL && fi_info->fi_domain->is_desc);
   if (constr)
     {
       /* free previous function index info */
       sm_free_function_index_info (fi_info);
       free_and_init (fi_info);
+      constr->func_index_info = NULL;
     }
   else
     {
@@ -16985,6 +17345,22 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
       goto error;
     }
 
+  /* a select list carries no direction, and fi_domain is shared by the domain cache, so change a copy */
+  if (fi_info_ws->fi_domain->is_desc != saved_is_desc)
+    {
+      desc_domain = tp_domain_copy (fi_info_ws->fi_domain, false);
+      if (desc_domain == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (TP_DOMAIN));
+	  sm_free_function_index_info (fi_info_ws);
+	  db_ws_free (fi_info_ws);
+	  goto error;
+	}
+      desc_domain->is_desc = saved_is_desc;
+      fi_info_ws->fi_domain = tp_domain_cache (desc_domain);
+    }
+
   if (constr)
     {
       /* original function index uses WS storage, switch to normal heap storage */
@@ -16993,6 +17369,7 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (SM_FUNCTION_INFO));
+	  sm_free_function_index_info (fi_info_ws);
 	  db_ws_free (fi_info_ws);
 	  goto error;
 	}
@@ -17783,7 +18160,8 @@ do_recreate_saved_indexes (MOP classmop, SM_CONSTRAINT_INFO * index_save_info)
 	{
 	  error = sm_add_constraint (classmop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				     saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				     saved->func_index_info, saved->comment, saved->index_status);
+				     saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				     &saved->updated_time);
 
 	  if (error != NO_ERROR)
 	    {
