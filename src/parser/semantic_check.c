@@ -11212,6 +11212,13 @@ pt_semi_anti_conjunct_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       return node;
     }
 
+  if (node->node_type == PT_DATA_TYPE)
+    {
+      /* the names in a data type are class names, not references */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
   if (node->node_type == PT_NAME && node->info.name.spec_id != 0)
     {
       if (node->info.name.spec_id == info->inner_id)
