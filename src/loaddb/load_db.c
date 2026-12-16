@@ -89,9 +89,9 @@ static void ldr_server_load (load_args * args, int *exit_status, bool * interrup
 static void register_signal_handlers ();
 static int load_has_authorization (const std::string & class_name, DB_AUTH au_type);
 static int load_object_file (load_args * args, int *exit_status);
-static void print_er_msg ();
 #endif /* !SA_MODE */
 /* *INDENT-ON* */
+static void print_er_msg ();
 
 static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (std::string & file_name, int &num_files, int &error_code);
 static void ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num);
@@ -158,7 +158,6 @@ print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *
 #endif /* !SA_MODE */
 /* *INDENT-ON* */
 
-#if !defined (SA_MODE)
 static void
 print_er_msg ()
 {
@@ -169,7 +168,6 @@ print_er_msg ()
 
   fprintf (stderr, "%s\n", er_msg ());
 }
-#endif /* !SA_MODE */
 
 /*
  * load_usage() - print an usage of the load-utility
