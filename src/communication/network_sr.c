@@ -498,6 +498,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_BTREE_CLASS_UNIQUE_TEST];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sbtree_class_test_unique;
+  req_p->min_request_size = OR_BTID_ALIGNED_SIZE;
 
   req_p = &net_Requests[NET_SERVER_BTREE_GET_STATISTICS];
   req_p->action_attribute = IN_TRANSACTION;
@@ -699,7 +700,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_REPL_INFO];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = srepl_set_info;
-  req_p->min_request_size = OR_INT_SIZE;
+  req_p->min_request_size = OR_INT_SIZE * 3;
 
   req_p = &net_Requests[NET_SERVER_REPL_LOG_GET_APPEND_LSA];
   req_p->action_attribute = IN_TRANSACTION;
@@ -904,7 +905,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_CHKSUM_REPL];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = schksum_insert_repl_log_and_demote_table_lock;
-  req_p->min_request_size = OR_OID_SIZE + OR_INT_SIZE;
+  req_p->min_request_size = OR_OID_SIZE + OR_INT_SIZE * 3;
 
   /* check active user exist or not */
   req_p = &net_Requests[NET_SERVER_AU_DOES_ACTIVE_USER_EXIST];
