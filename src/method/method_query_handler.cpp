@@ -848,7 +848,19 @@ namespace cubmethod
       }
 
     DB_QUERY_RESULT *result = NULL;
+    /* CBRD-28664: the routine reads the result of a SELECT with its server-side cursor, so the execution reply
+     * need not carry the first page of the result. Set only around this execution so that a SELECT run while
+     * executing another statement (a subquery evaluated on the client) still gets the page it reads. */
+    const bool first_page_not_needed = (m_stmt_type == CUBRID_STMT_SELECT);
+    if (first_page_not_needed)
+      {
+	db_session_set_result_first_page_not_needed (m_session, true);
+      }
     int n = db_execute_and_keep_statement (m_session, stmt_id, &result);
+    if (first_page_not_needed)
+      {
+	db_session_set_result_first_page_not_needed (m_session, false);
+      }
     if (n < 0)
       {
 	return n;

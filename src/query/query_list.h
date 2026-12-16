@@ -783,9 +783,12 @@ enum
 					 * variants (joined nodes, a skewed host-var predicate not
 					 * pinned by a unique key): its executions choose among the
 					 * query's plans by fingerprint (bind_variant.h) */
-  LIMIT_GUESS_UNPEEKED = 0x1 << 21	/* CBRD-28454: with HV_PRED_PLAN_UNPEEKED, the plan was charged by a LIMIT
+  LIMIT_GUESS_UNPEEKED = 0x1 << 21,	/* CBRD-28454: with HV_PRED_PLAN_UNPEEKED, the plan was charged by a LIMIT
 					 * the compilation saw no value of; the first execution replans under
 					 * the actual values even when no histogram prices them */
+  RESULT_FIRST_PAGE_NOT_NEEDED = 0x1 << 22	/* CBRD-28664: the client will likely not read the result (a SELECT of a
+						 * stored routine, read by the routine's server-side cursor): the
+						 * execution reply does not carry the first page of the result */
 };
 
 /* the plan choices a LIMIT value decides (pt_recompile_for_limit_optimizations) */
@@ -803,6 +806,7 @@ enum
 #define IS_QUERY_EXECUTED_WITHOUT_DATA_BUFFERS(flag)   (((flag) & EXECUTE_QUERY_WITHOUT_DATA_BUFFERS) != 0)
 #define IS_QUERY_EXECUTE_WITH_COMMIT(flag)   (((flag) & EXECUTE_QUERY_WITH_COMMIT) != 0)
 #define IS_TRAN_AUTO_COMMIT(flag)   (((flag) & TRAN_AUTO_COMMIT) != 0)
+#define IS_RESULT_FIRST_PAGE_NOT_NEEDED(flag)   (((flag) & RESULT_FIRST_PAGE_NOT_NEEDED) != 0)
 
 typedef int QUERY_FLAG;
 

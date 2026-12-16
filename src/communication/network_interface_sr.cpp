@@ -6674,6 +6674,13 @@ null_list:
 	  // Note that not all list files have a page, for instance, insert.
 	  page_ptr = NULL;
 	}
+      else if (IS_RESULT_FIRST_PAGE_NOT_NEEDED (query_flag))
+	{
+	  // CBRD-28664: the client will likely not read the result; it fetches the page if it does.
+	  // The page is also what decides whether a query executed with commit may end, and such a query is not one.
+	  assert (!IS_QUERY_EXECUTE_WITH_COMMIT (query_flag));
+	  page_ptr = NULL;
+	}
       else
 	{
 	  page_ptr = qmgr_get_old_page_read_only (thread_p, & (list_id->first_vpid), list_id->tfile_vfid);
