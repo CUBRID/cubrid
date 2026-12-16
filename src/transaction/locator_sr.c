@@ -12298,8 +12298,6 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   for (i = 0; i < num_btids; i++)
     {
       index = &(new_attrinfo->last_classrepr->indexes[i]);
-      /* the check below sets found_btid only for some indexes: start every index from true */
-      found_btid = true;
       /* TODO: The replication condition is checked here inside the loop, but the actual
        *       replication log is generated after the loop. This split is worth cleaning up
        *       in a future refactoring. */
@@ -12323,7 +12321,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	}
 
       /* check for specified update attributes */
-      if ((att_id != NULL) && ((use_mvcc == false) || (index->type == BTREE_PRIMARY_KEY && index->fk != NULL)))
+      if (att_id != NULL)
 	{
 	  found_btid = false;	/* guess as not found */
 
