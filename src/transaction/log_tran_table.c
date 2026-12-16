@@ -72,6 +72,9 @@
 #include "server_support.h"
 #endif // SERVER_MODE
 #include "string_buffer.hpp"
+#include "oid.h"
+
+#include <atomic>
 #if defined (SA_MODE)
 #include "transaction_cl.h"	/* for interrupt */
 #endif /* defined (SA_MODE) */
@@ -1028,10 +1031,13 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
   tdes->topops.max = 0;
   tdes->topops.last = -1;
   tdes->m_modified_classes.clear ();
+  tdes->m_written_serials.clear ();
   tdes->num_transient_classnames = 0;
   tdes->first_save_entry = NULL;
   tdes->lob_locator_root.init ();
   tdes->m_log_postpone_cache.reset ();
+  /* a new client inherits no return of the last one */
+  tdes->commit_batch_epoch = 0;
 }
 
 /*
@@ -1777,6 +1783,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 #endif
     }
   tdes->m_modified_classes.clear ();
+  tdes->m_written_serials.clear ();
 
   for (i = 0; i < tdes->cur_repl_record; i++)
     {
@@ -1812,6 +1819,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
   tdes->oos_insert_lsa_queue.clear ();
+  tdes->oos_repl_lob_chains.clear ();
   tdes->oos_suppress_insert_lsa_queueing = false;
   tdes->first_save_entry = NULL;
   tdes->query_timeout = 0;
@@ -1857,6 +1865,8 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
       tdes->disable_modifications = db_Disable_modifications;
     }
   tdes->has_deadlock_priority = false;
+  tdes->auth_modified = false;
+  tdes->snapshot_auth_epoch = 0;
 
   tdes->num_log_records_written = 0;
 
@@ -1925,6 +1935,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
   tdes->oos_insert_lsa_queue.clear ();
+  tdes->oos_repl_lob_chains.clear ();
   tdes->oos_suppress_insert_lsa_queueing = false;
   tdes->first_save_entry = NULL;
   tdes->suppress_replication = 0;
@@ -1950,8 +1961,11 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
       tdes->bind_history[i].vals = NULL;
     }
   tdes->has_deadlock_priority = false;
+  tdes->auth_modified = false;
+  tdes->snapshot_auth_epoch = 0;
 
   tdes->num_log_records_written = 0;
+  tdes->commit_batch_epoch = 0;
 
   tdes->mvccinfo.init ();
 
@@ -3368,7 +3382,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	{
 	  er_log_debug (ARG_FILE_LINE,
 			"logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
-			now - tdes->query_timeout, tdes->query_timeout, now);
+			(long long) (now - tdes->query_timeout), (long long) tdes->query_timeout, (long long) now);
 	  interrupt = true;
 
 	  /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
@@ -4789,6 +4803,8 @@ xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int sr
     {
       build_serial = snapshot->build_serial;
       src->mvccinfo.snapshot.copy_to (*snapshot);
+      /* the authorization epoch of the view goes with the snapshot (logtb_get_auth_epoch_of_view ()) */
+      tdes->snapshot_auth_epoch = src->snapshot_auth_epoch;
       /* a new build for what this transaction has read under its own snapshot, see heap_file_order_cache_get () */
       snapshot->build_serial = build_serial + 1;
       snapshot->pinned = true;
@@ -4889,11 +4905,12 @@ logtb_acquire_mvccid_self_lock (THREAD_ENTRY * thread_p, MVCC_INFO * curr_mvcc_i
     }
 
   LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-  if (!BO_IS_SERVER_RESTARTED () || tdes == NULL || !tdes->is_active_worker_transaction ())
+  if (!BO_IS_SERVER_RESTARTED () || tdes == NULL || !tdes->is_active_worker_transaction ()
+      || thread_p->type == TT_LOADDB)
     {
-      /* No self-lock during boot/recovery or for system/vacuum transactions: they never run lock_unlock_all, so
-       * the entry would leak and block later waiters keyed on this MVCCID; and no concurrent waiter exists there
-       * to serialize with. Shared by both entry points (the choke-point wrapper and the heap-site ensure). */
+      /* No self-lock during boot/recovery, for system/vacuum transactions, or on a loaddb worker: they never run
+       * lock_unlock_all, so the entry would leak and block later waiters on this MVCCID. A loaddb worker must also
+       * never enter the lock manager (see the TT_LOADDB assertion in lock_internal_perform_lock_object). */
       return NO_ERROR;
     }
 
@@ -5114,6 +5131,73 @@ logtb_wait_for_tran_end_on_row (THREAD_ENTRY * thread_p, const LK_STAMP_SEEN * s
   return NO_ERROR;
 }
 
+// *INDENT-OFF*
+/* moves after each commit that changed the authorization catalogs; it starts from the server start time, so that a
+ * client cannot take a restarted server's epoch for one it saw before */
+static std::atomic<INT64> logtb_Auth_epoch {(INT64) time (NULL) << 20};
+// *INDENT-ON*
+
+/*
+ * logtb_get_auth_epoch () - the authorization epoch now
+ */
+static INT64
+logtb_get_auth_epoch (void)
+{
+  return logtb_Auth_epoch.load ();
+}
+
+/*
+ * logtb_mark_auth_modified () - remember that the transaction changed a catalog that privileges are computed from:
+ *				 users, groups, grants, or a procedure's owner (a class's owner comes with the class)
+ */
+void
+logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid)
+{
+  if (oid_check_cached_class_oid (OID_CACHE_USER_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_AUTH_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_CLASSAUTH_CLASS_ID, class_oid)
+      || oid_check_cached_class_oid (OID_CACHE_STORED_PROC_CLASS_ID, class_oid))
+    {
+      LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+      if (tdes != NULL)
+	{
+	  tdes->auth_modified = true;
+	}
+    }
+}
+
+/*
+ * logtb_move_auth_epoch_on_commit () - move the authorization epoch once the commit is visible to new snapshots
+ */
+void
+logtb_move_auth_epoch_on_commit (LOG_TDES * tdes)
+{
+  if (tdes->auth_modified)
+    {
+      logtb_Auth_epoch++;
+      tdes->auth_modified = false;
+    }
+}
+
+/*
+ * logtb_get_auth_epoch_of_view () - the authorization epoch that the transaction's reads see: its snapshot's, or the
+ *				      epoch now while it has none, as a snapshot built later sees more
+ *   own_change(out): whether the transaction itself changed an authorization catalog
+ */
+INT64
+logtb_get_auth_epoch_of_view (THREAD_ENTRY * thread_p, bool * own_change)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes == NULL)
+    {
+      *own_change = true;
+      return 0;
+    }
+  *own_change = tdes->auth_modified;
+  return tdes->mvccinfo.snapshot.valid ? tdes->snapshot_auth_epoch : logtb_get_auth_epoch ();
+}
+
 /*
  * logtb_get_mvcc_snapshot  - get MVCC snapshot
  *
@@ -5143,6 +5227,8 @@ logtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p)
 
   if (!tdes->mvccinfo.snapshot.valid)
     {
+      /* read before the build: the snapshot then sees every authorization change committed up to this epoch */
+      tdes->snapshot_auth_epoch = logtb_get_auth_epoch ();
       log_Gl.mvcc_table.build_mvcc_info (*tdes);
     }
 
@@ -5270,9 +5356,9 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
 
   if (curr_mvcc_info->snapshot.pinned)
     {
-      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The transaction
-       * looks active until the caller changes its state, so unpinning the snapshot, before the transaction holds
-       * vacuum back no more and resets the snapshot, is what tells xlogtb_import_mvcc_snapshot () that it ends. */
+      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The state check of
+       * xlogtb_import_mvcc_snapshot () does not order an import with the end of the transaction; unpinning the
+       * snapshot under the share lock, before the transaction holds vacuum back no more and resets it, does. */
       mvcc_table->lock_snapshot_share ();
       curr_mvcc_info->snapshot.pinned = false;
       mvcc_table->unlock_snapshot_share ();
@@ -5289,11 +5375,6 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
     }
   else
     {
-      if (committed && logtb_tran_update_all_global_unique_stats (thread_p) != NO_ERROR)
-	{
-	  assert (false);
-	}
-
       /* atomic set transaction lowest active MVCCID */
       log_Gl.mvcc_table.reset_transaction_lowest_active (tran_index);
     }
@@ -6046,6 +6127,7 @@ logtb_get_global_unique_stats_entry (THREAD_ENTRY * thread_p, BTID * btid, bool 
   LF_TRAN_ENTRY *t_entry = thread_get_tran_entry (thread_p, THREAD_TS_GLOBAL_UNIQUE_STATS);
   GLOBAL_UNIQUE_STATS *stats = NULL;
   long long num_oids, num_nulls, num_keys;
+  int inserted = 0;
 
   assert (btid != NULL);
 
@@ -6074,12 +6156,14 @@ logtb_get_global_unique_stats_entry (THREAD_ENTRY * thread_p, BTID * btid, bool 
 	    }
 	}
       error_code =
-	lf_hash_find_or_insert (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, btid, (void **) &stats, NULL);
+	lf_hash_find_or_insert (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, btid, (void **) &stats,
+				&inserted);
       if (error_code != NO_ERROR || stats == NULL)
 	{
 	  return NULL;
 	}
-      if (load_at_creation)
+      /* an entry another thread created since the find already holds that thread's update */
+      if (load_at_creation && inserted)
 	{
 	  stats->unique_stats.num_oids = num_oids;
 	  stats->unique_stats.num_nulls = num_nulls;
@@ -6163,7 +6247,7 @@ logtb_rv_update_global_unique_stats_by_abs (THREAD_ENTRY * thread_p, BTID * btid
   if (prm_get_bool_value (PRM_ID_LOG_UNIQUE_STATS))
     {
       _er_log_debug (ARG_FILE_LINE,
-		     "Update stats for index (%d, %d|%d) to nulls=%d, oids=%d, keys=%d. LSA=%lld|%d.\n",
+		     "Update stats for index (%d, %d|%d) to nulls=%lld, oids=%lld, keys=%lld. LSA=%lld|%d.\n",
 		     btid->root_pageid, btid->vfid.volid, btid->vfid.fileid, num_nulls, num_oids, num_keys,
 		     (long long int) stats->last_log_lsa.pageid, (int) stats->last_log_lsa.offset);
     }
@@ -6432,7 +6516,8 @@ logtb_collect_local_clients (int **local_clients_pids)
   for (i = 0, num_client = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes != NULL && tdes->client.process_id > 0 && !tdes->client.host_name.empty ()
+      /* a freed index keeps the client of its last transaction until it is assigned again */
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->client.process_id > 0 && !tdes->client.host_name.empty ()
 	  && (strcmp (tdes->client.get_host_name (), boot_Host_name) == 0
 	      || strcmp (tdes->client.get_host_name (), "localhost") == 0))
 	{
@@ -7537,6 +7622,7 @@ log_tdes::copy_to (LOG_TDES & dest) const
   this->m_multiupd_stats.copy_to (dest.m_multiupd_stats);	// multi_index_unique_stats
   REPLACE_COPY_2_DEST (dest, interrupt);	// sig_atomic_t
   REPLACE_COPY_2_DEST (dest, m_modified_classes);	// tx_transient_class_registry
+  REPLACE_COPY_2_DEST (dest, m_written_serials);
   REPLACE_COPY_2_DEST (dest, num_transient_classnames);
   REPLACE_COPY_2_DEST (dest, num_repl_records);
   REPLACE_COPY_2_DEST (dest, cur_repl_record);

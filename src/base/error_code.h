@@ -1273,7 +1273,7 @@
 #define ER_ES_GENERAL                               -1016
 #define ER_ES_INVALID_PATH                          -1017
 #define ER_ES_COPY_TO_DIFFERENT_TYPE                -1018
-#define ER_ES_NO_LOB_PATH			    -1019
+#define ER_ES_NO_LOBFILE_PATH			    -1019
 #define ER_ES_FILE_NOT_FOUND                        -1020
 #define ER_LK_DEADLOCK_CYCLE_DETECTED		    -1021
 
@@ -1831,6 +1831,9 @@
 #define ER_SENSITIVITY_LABEL_NOT_FOUND              -1415
 #define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
 
+#define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
+#define ER_QUERY_REPLACE_NOTICE                     -1419
+
 #define ER_AU_LOGIN_METHOD_NOT_ALLOWED_ON_BROKER    -1420
 #define ER_SES_SESSION_RENEWED                      -1421
 #define ER_SES_LOGIN_NOT_RESTORED                   -1422
@@ -1849,17 +1852,26 @@
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
 
 #define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
+#define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
+#define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
+#define ER_HEAP_OOS_CHECK_BAD_REFERENCE             -1436
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1437
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1438
+#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1439
+#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1440
+#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1441
+#define ER_INTERNAL_LOB_VALUE_GONE                   -1442
 
-#define ER_LOG_2PC_BRANCH_NOT_FOUND                 -1434
-#define ER_LOG_2PC_BRANCH_AMBIGUOUS                 -1435
-#define ER_LOG_2PC_HEURISTIC_DECISION               -1436
-#define ER_LOG_2PC_HEURISTIC_MISMATCH               -1437
-#define ER_LOG_2PC_FORGET_NOT_FOUND                 -1438
-#define ER_LOG_2PC_DECISION_IN_FLIGHT               -1439
-#define ER_LOG_2PC_FORGOTTEN                        -1440
-#define ER_LOG_2PC_BRANCH_IN_USE                    -1441
+#define ER_LOG_2PC_BRANCH_NOT_FOUND                 -1444
+#define ER_LOG_2PC_BRANCH_AMBIGUOUS                 -1445
+#define ER_LOG_2PC_HEURISTIC_DECISION               -1446
+#define ER_LOG_2PC_HEURISTIC_MISMATCH               -1447
+#define ER_LOG_2PC_FORGET_NOT_FOUND                 -1448
+#define ER_LOG_2PC_DECISION_IN_FLIGHT               -1449
+#define ER_LOG_2PC_FORGOTTEN                        -1450
+#define ER_LOG_2PC_BRANCH_IN_USE                    -1451
 
-#define ER_LAST_ERROR                               -1442
+#define ER_LAST_ERROR                               -1452
 
 /*
  * CAUTION!

@@ -3510,14 +3510,15 @@ ws_clear_hints (MOP mop, bool leave_pinned)
  * has been committeed.
  *    return: void
  *    retain_lock(in): if set to true retain locks (no operation)
+ *    committed(in): the server committed: the authorization caches stay for the next transaction to check, else
+ *                   they are reset
  *
  * Note:
  *    Called by the transaction manager to reset all hint flags in the mops
- *    after a transaction has been committeed.  Also reset the
- *    authorization cache.
+ *    after a transaction has been committeed.
  */
 void
-ws_clear_all_hints (bool retain_lock)
+ws_clear_all_hints (bool retain_lock, bool committed)
 {
   MOP mop;
   MOP next;
@@ -3527,7 +3528,14 @@ ws_clear_all_hints (bool retain_lock)
       return;
     }
 
-  au_reset_authorization_caches ();
+  if (committed)
+    {
+      Au_cache.keep_for_next_transaction ();
+    }
+  else
+    {
+      au_reset_authorization_caches ();
+    }
 
   /* clear hints */
   mop = ws_Commit_mops;
@@ -5602,7 +5610,7 @@ int
 ws_repl::ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int packed_pkey_value_length,
 				  const char *rk_metadata, int rk_metadata_length, RECDES * recdes, int operation,
 				  bool has_index, char *packed_prior_value, int packed_prior_value_length,
-				  bool serial_issue)
+				  bool serial_issue, int oos_attrid)
 {
   WS_REPL_OBJ *repl_obj = NULL;
 
@@ -5660,6 +5668,7 @@ ws_repl::ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int 
   repl_obj->recdes = recdes;
   repl_obj->has_index = has_index;
   repl_obj->operation = operation;
+  repl_obj->oos_attrid = oos_attrid;
   repl_obj->next = NULL;
 
   if (m_Repl_objs.tail == NULL)

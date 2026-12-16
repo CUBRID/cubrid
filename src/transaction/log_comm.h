@@ -95,7 +95,8 @@ extern const int LOG_MIN_NBUFFERS;
 extern const char *log_state_string (TRAN_STATE state);
 extern const char *log_state_short_string (TRAN_STATE state);
 extern const char *log_isolation_string (TRAN_ISOLATION isolation);
-extern int log_dump_log_info (const char *logname_info, bool also_stdout, const char *fmt, ...);
+extern int log_dump_log_info (const char *logname_info, bool also_stdout, const char *fmt, ...)
+  __attribute__ ((format (printf, 3, 4)));
 extern bool log_does_allow_replication (void);
 extern void log_2pc_xid_part_text (const char *part, int length, char *text, int text_size);
 
