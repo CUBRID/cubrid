@@ -2961,7 +2961,7 @@ sm_rename_class (MOP class_mop, const char *new_name)
 	}
     }
 
-  error = au_fetch_class (class_mop, &class_, AU_FETCH_UPDATE, AU_ALTER);
+  error = au_fetch_class (class_mop, &class_, AU_FETCH_WRITE, AU_ALTER);
   if (error != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -2974,6 +2974,21 @@ sm_rename_class (MOP class_mop, const char *new_name)
 
   /* make sure this gets into the server table with no capitalization */
   sm_user_specified_name (new_name, buf, SM_MAX_IDENTIFIER_LENGTH);
+
+  if (sm_find_synonym (buf) != NULL)
+    {
+      ERROR_SET_ERROR_1ARG (error, ER_SYNONYM_ALREADY_EXIST, buf);
+      return error;
+    }
+
+  if (er_errid () != ER_SYNONYM_NOT_EXIST)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  er_clear ();
+
   class_new_name = db_private_strdup (NULL, buf);
   if (class_new_name == NULL)
     {

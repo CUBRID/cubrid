@@ -280,6 +280,7 @@ static PT_NODE *pt_wrap_expr_w_exp_dom_cast (PARSER_CONTEXT * parser, PT_NODE * 
 static bool pt_is_op_with_forced_common_type (PT_OP_TYPE op);
 static bool pt_check_const_fold_op_w_args (PT_OP_TYPE op, DB_VALUE * arg1, DB_VALUE * arg2, DB_VALUE * arg3,
 					   TP_DOMAIN * domain);
+static bool pt_limit_sum_overflows (const PT_NODE * expr, DB_VALUE * arg1, DB_VALUE * arg2, TP_DOMAIN * domain);
 static bool pt_is_range_or_comp (PT_OP_TYPE op);
 static bool pt_is_op_w_collation (const PT_OP_TYPE op);
 static COLLATION_RESULT pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NODE * node,
@@ -4875,6 +4876,27 @@ pt_type_null_signature_binds (PARSER_CONTEXT * parser, PT_NODE * node)
 		}
 	    }
 	}
+    }
+}
+
+/*
+ * pt_type_signature_binds_by_value () - CBRD-25678: in the compilation of a bind type signature, the untyped user host
+ *   variable operands of an operator whose rule depends on its operands' types take the types of their values, as
+ *   literals of those values would have: the rule then converts the operands as it converts the literals. FIELD
+ *   compares the search value with each candidate by the types of both, so all its operands count. FORMAT formats
+ *   the number in its own type, so only the number (arg1) counts: the rule makes the decimals a BIGINT whatever their
+ *   type, and a value-typed decimals position would only recompile the statement for each type of it.
+ *   The positions stay value-typed: a later value of another type recompiles the statement for its own signature.
+ *   pt_type_host_var_by_value () leaves out the compilation under set_host_var, which consumes the values.
+ */
+static void
+pt_type_signature_binds_by_value (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  (void) pt_type_host_var_by_value (parser, node->info.expr.arg1);
+  if (node->info.expr.op == PT_FIELD)
+    {
+      (void) pt_type_host_var_by_value (parser, node->info.expr.arg2);
+      (void) pt_type_host_var_by_value (parser, node->info.expr.arg3);
     }
 }
 
@@ -9909,6 +9931,11 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
 
   pt_type_null_signature_binds (parser, node);
 
+  if (op == PT_FIELD || op == PT_FORMAT)
+    {
+      pt_type_signature_binds_by_value (parser, node);
+    }
+
   arg1 = node->info.expr.arg1;
   if (arg1)
     {
@@ -13893,6 +13920,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
   TP_DOMAIN_STATUS dom_status;
   PT_NODE *between_ge_lt, *between_ge_lt_arg1, *between_ge_lt_arg2;
   DB_VALUE *width_bucket_arg2 = NULL, *width_bucket_arg3 = NULL;
+  PT_NODE *field_index = NULL;
 
   assert (parser != NULL);
   assert (domain != NULL);
@@ -14687,7 +14715,15 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  break;
 	}
 
-      if (o3 && o3->next && o3->next->info.value.data_value.i == 1)
+      /* the index node hangs on the search value of the expression; a host variable that pt_fold_const_expr () replaced
+       * by its value is a new node without it */
+      field_index = o3->next;
+      if (field_index == NULL && expr->info.expr.arg3 != NULL)
+	{
+	  field_index = expr->info.expr.arg3->next;
+	}
+
+      if (field_index != NULL && field_index->info.value.data_value.i == 1)
 	{
 	  if (tp_value_compare (arg3, arg1, 1, 0) == DB_EQ)
 	    {
@@ -14713,9 +14749,9 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	    {
 	      if (tp_value_compare (arg3, arg2, 1, 0) == DB_EQ)
 		{
-		  if (o3 && o3->next)
+		  if (field_index != NULL)
 		    {
-		      db_make_int (result, o3->next->info.value.data_value.i);
+		      db_make_int (result, field_index->info.value.data_value.i);
 		    }
 		}
 	      else
@@ -17908,21 +17944,21 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
     case PT_CURRENT_DATE:
       {
 	TZ_REGION system_tz_region, session_tz_region;
-	DB_DATETIME *dest_dt, *tmp_datetime;
+	DB_DATETIME *tmp_datetime, dest_dt;
 	int err_status = 0;
 
 	db_value_domain_init (result, DB_TYPE_DATE, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
 	tz_get_system_tz_region (&system_tz_region);
 	tz_get_session_tz_region (&session_tz_region);
+	/* convert into a local; the statement clock must stay in the system time zone for later readers */
 	tmp_datetime = db_get_datetime (&parser->sys_datetime);
-	dest_dt = db_get_datetime (&parser->sys_datetime);
 	err_status =
-	  tz_conv_tz_datetime_w_region (tmp_datetime, &system_tz_region, &session_tz_region, dest_dt, NULL, NULL);
+	  tz_conv_tz_datetime_w_region (tmp_datetime, &system_tz_region, &session_tz_region, &dest_dt, NULL, NULL);
 	if (err_status != NO_ERROR)
 	  {
 	    return err_status;
 	  }
-	db_value_put_encoded_date (result, &dest_dt->date);
+	db_value_put_encoded_date (result, &dest_dt.date);
 
 	return 1;
       }
@@ -19614,11 +19650,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	case PT_INCR:
 	case PT_DECR:
 	  {
-	    PT_NODE *entity = NULL, *top, *spec;
+	    PT_NODE *entity = NULL, *spec;
 	    PT_NODE *dtype;
 	    const char *attr_name;
 	    SEMANTIC_CHK_INFO *sc_info = (SEMANTIC_CHK_INFO *) arg;
-	    int attrid, shared;
+	    int attrid, shared, error, save;
 	    DB_DOMAIN *dom;
 
 	    /* add an argument, oid of instance to do increment */
@@ -19638,24 +19674,11 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		    goto end;
 		  }
 
-		if (sc_info && (top = sc_info->top_node) && (top->node_type == PT_SELECT))
+		spec = (sc_info != NULL && sc_info->top_node != NULL)
+		  ? pt_find_click_counter_spec (parser, sc_info->top_node, opd1) : NULL;
+		if (spec != NULL)
 		  {
-		    /* if given top node, find domain class, and check if it is a derived class */
-		    spec = pt_find_entity (parser, top->info.query.q.select.from, opd1->info.name.spec_id);
-		    if (spec)
-		      {
-			entity = spec->info.spec.entity_name;
-		      }
-		  }
-		else
-		  {
-		    entity = pt_name (parser, opd1->info.name.resolved);
-		    if (entity == NULL)
-		      {
-			has_error = true;
-			goto end;
-		      }
-		    entity->info.name.db_object = db_find_class (entity->info.name.original);
+		    entity = spec->info.spec.entity_name;
 		  }
 
 		if (entity == NULL || entity->info.name.db_object == NULL)
@@ -19725,7 +19748,12 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		goto end;
 	      }
 
-	    if (sm_att_info (entity->info.name.db_object, attr_name, &attrid, &dom, &shared, 0) < 0)
+	    /* mq_translate_tree () checks the authorization of the target as UPDATE does, and a view user may lack it on
+	     * the base class */
+	    AU_SAVE_AND_DISABLE (save);
+	    error = sm_att_info (entity->info.name.db_object, attr_name, &attrid, &dom, &shared, 0);
+	    AU_RESTORE (save);
+	    if (error < 0)
 	      {
 		has_error = true;
 		goto end;
@@ -20087,7 +20115,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  goto end;
 	}
 
-      if (!pt_check_const_fold_op_w_args (op, arg1, arg2, arg3, domain))
+      if (!pt_check_const_fold_op_w_args (op, arg1, arg2, arg3, domain)
+	  || pt_limit_sum_overflows (expr, arg1, arg2, domain))
 	{
 	  goto end;
 	}
@@ -21208,7 +21237,7 @@ pt_coerce_value_internal (PARSER_CONTEXT * parser, PT_NODE * src, PT_NODE * dest
     }
 
   if (data_type == NULL && PT_IS_PARAMETERIZED_TYPE (desired_type)
-      && (err = pt_set_default_data_type (parser, desired_type, &data_type) < 0))
+      && (err = pt_set_default_data_type (parser, desired_type, &data_type)) < 0)
     {
       return err;
     }
@@ -22104,6 +22133,16 @@ pt_get_equivalent_type_with_op (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM a
       /* leave undetermined type */
       return PT_TYPE_MAYBE;
     }
+  if (op == PT_FORMAT && arg_type == PT_TYPE_MAYBE && def_type.type == pt_arg_type::GENERIC
+      && def_type.val.generic_type == PT_GENERIC_TYPE_NUMBER)
+    {
+      /* CBRD-25678: the number FORMAT formats is not converted into the largest number type (DOUBLE), which would
+       * round a NUMERIC: the compilation of the bind type signature types it by its value
+       * (pt_type_signature_binds_by_value) as the literal of the value is typed. FORMAT is not a late bind operator
+       * (pt_is_op_hv_late_bind): that would also leave its result type to execution, and FORMAT always gives a
+       * string. Only this argument is left: the decimals keep their BIGINT. */
+      return PT_TYPE_MAYBE;
+    }
   return pt_get_equivalent_type (def_type, arg_type);
 }
 
@@ -22247,6 +22286,63 @@ pt_is_op_with_forced_common_type (PT_OP_TYPE op)
       return true;
     default:
       return false;
+    }
+  return false;
+}
+
+/*
+ * pt_limit_sum_overflows () - whether the offset + count of a LIMIT rewrite would overflow the SMALLINT or INTEGER
+ *			       type of its sum when it is folded over bound values
+ *   return: true to leave the sum unfolded, so that it adds in BIGINT at run time (pt_widen_limit_sum ())
+ *   expr(in): the expression to fold
+ *   arg1(in): 1st db_value operand
+ *   arg2(in): 2nd db_value operand
+ *   domain(in): node domain
+ */
+static bool
+pt_limit_sum_overflows (const PT_NODE * expr, DB_VALUE * arg1, DB_VALUE * arg2, TP_DOMAIN * domain)
+{
+  DB_BIGINT sum;
+
+  if (expr->info.expr.op != PT_PLUS || !PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_LIMIT_SUM) || domain == NULL
+      || arg1 == NULL || arg2 == NULL || DB_IS_NULL (arg1) || DB_IS_NULL (arg2))
+    {
+      return false;
+    }
+
+  if (DB_VALUE_DOMAIN_TYPE (arg1) == DB_TYPE_INTEGER)
+    {
+      sum = db_get_int (arg1);
+    }
+  else if (DB_VALUE_DOMAIN_TYPE (arg1) == DB_TYPE_SHORT)
+    {
+      sum = db_get_short (arg1);
+    }
+  else
+    {
+      return false;
+    }
+
+  if (DB_VALUE_DOMAIN_TYPE (arg2) == DB_TYPE_INTEGER)
+    {
+      sum += db_get_int (arg2);
+    }
+  else if (DB_VALUE_DOMAIN_TYPE (arg2) == DB_TYPE_SHORT)
+    {
+      sum += db_get_short (arg2);
+    }
+  else
+    {
+      return false;
+    }
+
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_INTEGER)
+    {
+      return sum > DB_INT32_MAX || sum < DB_INT32_MIN;
+    }
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_SHORT)
+    {
+      return sum > DB_INT16_MAX || sum < DB_INT16_MIN;
     }
   return false;
 }
@@ -22717,21 +22813,20 @@ pt_get_collation_info_for_collection_type (PARSER_CONTEXT * parser, const PT_NOD
 
       if (is_collection_of_collection)
 	{
-	  /* go through the elements of the collection and check their collations */
-	  while (current_set_node != NULL)
-	    {
-	      status_inner_collection =
-		pt_get_collation_of_collection (parser, current_set_node, coll_infer, true, &first_element);
+	  /* the elements of the collection and their collations: pt_get_collation_of_collection () goes through the
+	   * whole list from the node it gets, so one call from the head does it -- a call per element went through the
+	   * rest of the list again each time, N^2 / 2 nodes, most of the compile of an IN list of thousands of values
+	   * (CBRD-28751) */
+	  status_inner_collection =
+	    pt_get_collation_of_collection (parser, current_set_node, coll_infer, true, &first_element);
 
-	      if (status_inner_collection == HAS_COLLATION)
-		{
-		  has_collation = true;
-		}
-	      else if (status_inner_collection == ERROR_COLLATION)
-		{
-		  goto error;
-		}
-	      current_set_node = current_set_node->next;
+	  if (status_inner_collection == HAS_COLLATION)
+	    {
+	      has_collation = true;
+	    }
+	  else if (status_inner_collection == ERROR_COLLATION)
+	    {
+	      goto error;
 	    }
 	}
       else
@@ -23253,6 +23348,26 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 	  dom_hv = tp_domain_cache (dom_hv);
 	  SET_EXPECTED_DOMAIN (node, dom_hv);
 	}
+      else if (node->info.host_var.typed_by_value && PT_IS_CHAR_STRING_TYPE (node->type_enum)
+	       && node->expected_domain == NULL && node->data_type != NULL
+	       && (node->data_type->info.data_type.collation_id != coll_id
+		   || node->data_type->info.data_type.units != codeset))
+	{
+	  /* CBRD-25678: a host variable typed by its value (pt_type_host_var_by_value) is sent in the codeset and
+	   * collation of its value, as a string literal is written in its own: wrap it with a cast as the literal is
+	   * wrapped. Its position stays value-typed (no expected domain), so the plan serves values of any length. */
+	  wrap_dt = parser_new_node (parser, PT_DATA_TYPE);
+	  if (wrap_dt == NULL)
+	    {
+	      goto cannot_coerce;
+	    }
+	  wrap_dt->type_enum = node->type_enum;
+	  wrap_dt->info.data_type.precision = TP_FLOATING_PRECISION_VALUE;
+	  wrap_dt->info.data_type.collation_id = coll_id;
+	  wrap_dt->info.data_type.units = codeset;
+	  wrap_dt->info.data_type.collation_flag = TP_DOMAIN_COLL_NORMAL;
+	  force_mode = false;
+	}
       break;
     default:
       /* by default, no not coerce */
@@ -23370,13 +23485,15 @@ pt_coerce_node_collation (PARSER_CONTEXT * parser, PT_NODE * node, const int col
 	{
 	  /* We wrap with cast when: - force_mode is disabled (we apply new collation on existing node), and - it is a
 	   * string literal node with different codeset - it is a other node type with differrent collation - it is not
-	   * a CAST expression - it is not HOST_VAR node */
+	   * a CAST expression - it is not HOST_VAR node, unless the host variable is typed by its value (CBRD-25678,
+	   * wrap_dt made above) */
 	  if (!force_mode
 	      && ((node->data_type != NULL
 		   && ((is_string_literal == false && node->data_type->info.data_type.collation_id != coll_id)
 		       || node->data_type->info.data_type.units != codeset)) || wrap_dt != NULL)
 	      && (node->node_type != PT_EXPR || node->info.expr.op != PT_CAST
-		  || pt_cast_needs_wrap_for_collation (node, codeset)) && node->node_type != PT_HOST_VAR)
+		  || pt_cast_needs_wrap_for_collation (node, codeset))
+	      && (node->node_type != PT_HOST_VAR || node->info.host_var.typed_by_value))
 	    {
 	      if (wrap_dt == NULL)
 		{

@@ -5431,6 +5431,38 @@ pt_host_var_value_domain (PARSER_CONTEXT * parser, int index)
 }
 
 /*
+ * pt_type_host_var_by_value () - CBRD-27583: in the compilation of a bind type signature, an untyped (MAYBE) user host
+ *   variable that its context does not type (no expected domain, none recorded for its position) takes the type of
+ *   its value, as a literal of the value would have (a NULL value the NULL type); the position compiles as
+ *   value-typed. Never under set_host_var: that compilation consumes the values and keeps the types it was given.
+ *   Returns whether hv was typed.
+ */
+bool
+pt_type_host_var_by_value (PARSER_CONTEXT * parser, PT_NODE * hv)
+{
+  if (hv == NULL || hv->node_type != PT_HOST_VAR || hv->type_enum != PT_TYPE_MAYBE || parser->flag.set_host_var != 0
+      || hv->info.host_var.var_type != PT_HOST_IN || hv->info.host_var.index >= parser->host_var_count
+      || parser->host_variables == NULL || parser->host_var_compiled_domains == NULL
+      || parser->host_var_expected_domains == NULL || hv->expected_domain != NULL
+      || TP_DOMAIN_TYPE (parser->host_var_expected_domains[hv->info.host_var.index]) != DB_TYPE_UNKNOWN)
+    {
+      return false;
+    }
+  TP_DOMAIN *domain = pt_host_var_value_domain (parser, hv->info.host_var.index);
+  hv->info.host_var.typed_by_value = true;
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
+    {
+      /* pt_db_to_type_enum gives no type for it */
+      hv->type_enum = PT_TYPE_NULL;
+      return true;
+    }
+  hv->type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+  parser_free_tree (parser, hv->data_type);
+  hv->data_type = pt_domain_to_data_type (parser, domain);
+  return true;
+}
+
+/*
  * pt_host_var_sent_domain () - CBRD-27583: the domain of what the client sends at a CHAR position, the value
  *   bound at position index: a VARCHAR as it is (pt_set_host_variables keeps it), any other cast into the CHAR. A
  *   compilation's typed NULL stands for a value of its type (db_bind_value_types), a NULL is a plain one.
@@ -14476,14 +14508,9 @@ pt_convert_dblink_insert_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
       remote_ins = 1;
     }
 
-  /* remote INSERT / REPLACE SELECT: INSERT INTO remote_t@conn SELECT ... FROM local_t
-   *
-   * REPLACE INTO ... SELECT takes the same sink. The sink sends one statement per source row and
-   * REPLACE carries that meaning row by row, so honoring it is a matter of which statement
-   * dblink_dml_open prepares; the values travel the same way.
-   *
-   * ON DUPLICATE KEY UPDATE rides along. Whether every assignment can be printed or bound is judged
-   * after name resolution, by pt_dblink_dml_check_sink (). */
+  /* remote INSERT ... SELECT from a local source. REPLACE and ON DUPLICATE KEY UPDATE take the same
+   * sink. Whether the ON DUPLICATE KEY UPDATE assignments can be sent is judged after name
+   * resolution, by pt_dblink_dml_check_sink (). */
   if (remote_ins && pt_get_subquery_of_insert_select (node) != NULL)
     {
       snl->sink_kind = DBLINK_REMOTE_SINK_INSERT_SELECT;
@@ -14566,14 +14593,13 @@ static void
 pt_dblink_dml_walk_source (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTION pre_function,
 			   SERVER_NAME_LIST * snl)
 {
-  PT_NODE *cond, *assigns, *list;
+  PT_NODE *cond, *assigns;
 
   if (node->node_type == PT_INSERT)
     {
-      for (list = node->info.insert.value_clauses->info.node_list.list; list != NULL; list = list->next)
-	{
-	  parser_walk_tree (parser, list, pre_function, snl, NULL, NULL);
-	}
+      /* Walk every row of VALUES, not only the first. Each row is a PT_NODE_LIST chained by next.
+       * The walk follows next and descends into each row's list. INSERT ... SELECT has one such node. */
+      parser_walk_tree (parser, node->info.insert.value_clauses, pre_function, snl, NULL, NULL);
       return;
     }
 
@@ -14632,8 +14658,8 @@ pt_dblink_dml_convert_specs (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAM
   pt_dblink_dml_walk_source (parser, node, pt_check_sub_query_spec, snl);
 
   /* Rewrite flips has_dblink_query, as a derived dblink looks like dblink (). Restore it unless one
-   * was already present. DELETE and UPDATE are not exempt from the caller's has_dblink_query
-   * rejection. */
+   * was already present. No sink is exempt from the has_dblink_query rejection in
+   * pt_convert_dblink_dml_query (). */
   if (!had_dblink_before)
     {
       snl->has_dblink_query = false;
@@ -14737,13 +14763,32 @@ pt_dblink_dml_reject_declined (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE 
   return false;
 }
 
+/* A DBLINK () is refused in every remote DML, with or without a local table beside it, so the
+ * message names no such condition. It names the ON DUPLICATE KEY UPDATE clause when only that
+ * clause reads the DBLINK (). */
+static void
+pt_dblink_dml_reject_dblink (PARSER_CONTEXT * parser, PT_NODE * node, bool odku_only_dblink, PT_NODE * loc)
+{
+  char errmsg[128];
+
+  if (odku_only_dblink)
+    {
+      PT_ERROR (parser, loc, "dblink: remote INSERT does not support a DBLINK () in ON DUPLICATE KEY UPDATE");
+      return;
+    }
+
+  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s does not support a DBLINK () source",
+	    pt_dblink_dml_stmt_name (node, false));
+  PT_ERRORc (parser, loc, errmsg);
+}
+
 /* The mixed local/remote rejection, in the voice of the declines above. A DELETE or an UPDATE gets
- * here when no decline above names its cause. A DBLINK () it reads is named here, and otherwise the
- * bare sentence is all there is to say. The shape of a sink statement is not judged here.
- * pt_dblink_dml_check_sink () refuses it after name resolution. */
+ * here when no decline above names its cause. A DBLINK () the statement reads is named first, and
+ * otherwise the bare sentence is all there is to say. The shape of a sink statement is not judged
+ * here. pt_dblink_dml_check_sink () refuses it after name resolution. */
 static void
 pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAME_LIST * snl, int odku_local_cnt,
-				int odku_new_servers, PT_NODE * loc)
+				int odku_new_servers, bool odku_only_dblink, PT_NODE * loc)
 {
   const char *stmt = pt_dblink_dml_stmt_name (node, false);
   char errmsg[256];
@@ -14766,6 +14811,13 @@ pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 	  PT_ERRORc (parser, loc, errmsg);
 	  return;
 	}
+      /* For a SELECT source the DBLINK () is named first, as DELETE and UPDATE below name it. One
+       * that only the ON DUPLICATE KEY UPDATE clause reads names that clause instead. */
+      if (snl->has_dblink_query)
+	{
+	  pt_dblink_dml_reject_dblink (parser, node, odku_only_dblink, loc);
+	  return;
+	}
       /* Blamed only when the clause is what refuses the statement: a local table in it, with or
        * without a server only it reads. A source that reads another server itself is refused
        * whatever the clause holds. */
@@ -14785,11 +14837,10 @@ pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 
     case PT_DELETE:
     case PT_UPDATE:
+    case PT_MERGE:
       if (snl->has_dblink_query)
 	{
-	  snprintf (errmsg, sizeof (errmsg), "dblink: remote %s with a local subquery does not support a DBLINK () "
-		    "source", stmt);
-	  PT_ERRORc (parser, loc, errmsg);
+	  pt_dblink_dml_reject_dblink (parser, node, false, loc);
 	  return;
 	}
       break;
@@ -15170,6 +15221,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
   int sub_sel_server_cnt = 0;	/* remote server count in the sink subquery, set per statement kind below */
   int odku_local_cnt = 0;	/* local table count found in the ON DUPLICATE KEY UPDATE clause */
   int odku_new_servers = 0;	/* remote servers that only the ON DUPLICATE KEY UPDATE clause reads */
+  bool odku_only_dblink = false;	/* that clause alone reads a DBLINK () */
   unsigned int save_custom_print;
 
   PT_NODE *into_spec = NULL, *upd_spec = NULL, *server;
@@ -15206,10 +15258,12 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
       if (remote_upd > 0 && node->info.insert.odku_assignments)
 	{
 	  int local_cnt_before = snl->local_cnt, distinct_cnt_before = snl->distinct_cnt;
+	  bool had_dblink_before = snl->has_dblink_query;	/* the source's DBLINK () */
 
 	  parser_walk_tree (parser, node->info.insert.odku_assignments, pt_get_server_name_list, snl, NULL, NULL);
 	  odku_local_cnt = snl->local_cnt - local_cnt_before;
 	  odku_new_servers = snl->distinct_cnt - distinct_cnt_before;
+	  odku_only_dblink = !had_dblink_before && snl->has_dblink_query;
 	}
       break;
     case PT_DELETE:
@@ -15279,7 +15333,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
    * pt_dblink_dml_reject_mixed_ref () words the message after the cause where it can tell it. */
   if (remote_upd > 0 && (odku_local_cnt > 0 || (snl->local_cnt > 0 && snl->sink_kind == DBLINK_REMOTE_SINK_NONE)))
     {
-      pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers,
+      pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers, odku_only_dblink,
 				      upd_spec ? upd_spec : into_spec);
       return;
     }
@@ -15290,13 +15344,20 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
       return;
     }
 
-  if (snl->has_dblink_query && snl->sink_kind != DBLINK_REMOTE_SINK_INSERT_SELECT)
+  /* A sink statement is not exempt. Its source is read locally, so a DBLINK () in it reads
+   * whatever server it names. One written with a URL names no server to match against the
+   * target. */
+  if (snl->has_dblink_query)
     {
-      char errmsg[128];
+      /* With a local table in the source, the mixed rejection decides which cause it names. */
+      if (snl->local_cnt > 0)
+	{
+	  pt_dblink_dml_reject_mixed_ref (parser, node, snl, odku_local_cnt, odku_new_servers, odku_only_dblink,
+					  upd_spec ? upd_spec : into_spec);
+	  return;
+	}
 
-      snprintf (errmsg, sizeof (errmsg), "dblink: remote %s does not support a DBLINK () source",
-		pt_dblink_dml_stmt_name (node, false));
-      PT_ERRORc (parser, upd_spec ? upd_spec : into_spec, errmsg);
+      pt_dblink_dml_reject_dblink (parser, node, odku_only_dblink, upd_spec ? upd_spec : into_spec);
       return;
     }
 

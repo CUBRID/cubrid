@@ -65,6 +65,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <queue>
+#include <vector>
 #include <assert.h>
 #if defined(SOLARIS)
 #include <netdb.h>		/* for MAXHOSTNAMELEN */
@@ -491,6 +492,15 @@ typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
 
 #define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
 
+/* a _db_serial row the transaction inserted or updated (serial_note_row_write ()) */
+typedef struct log_written_serial LOG_WRITTEN_SERIAL;
+struct log_written_serial
+{
+  OID oid;
+  LOG_LSA first_lsa;		/* after the first write of the row that the transaction still has */
+  LOG_LSA last_lsa;		/* after the last one */
+};
+
 typedef struct log_tdes LOG_TDES;
 struct log_tdes
 {
@@ -550,6 +560,9 @@ struct log_tdes
   /* Set to one when the current execution must be stopped somehow. We stop it by sending an error message during
    * fetching of a page. */
   tx_transient_class_registry m_modified_classes;	// list of classes made dirty
+  // *INDENT-OFF*
+  std::vector<LOG_WRITTEN_SERIAL> m_written_serials;	// _db_serial rows inserted or updated
+  // *INDENT-ON*
 
   int num_transient_classnames;	/* # of transient classnames by this transaction */
   int num_repl_records;		/* # of replication records */
@@ -1154,9 +1167,10 @@ extern int logpb_delete (THREAD_ENTRY * thread_p, VOLID num_perm_vols, const cha
 extern int logpb_check_exist_any_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 					  const char *prefix_logname, char *first_vol, bool * is_exist);
 extern void logpb_fatal_error (THREAD_ENTRY * thread_p, bool logexit, const char *file_name, const int lineno,
-			       const char *fmt, ...);
+			       const char *fmt, ...) __attribute__ ((format (printf, 5, 6)));
 extern void logpb_fatal_error_exit_immediately_wo_flush (THREAD_ENTRY * thread_p, const char *file_name,
-							 const int lineno, const char *fmt, ...);
+							 const int lineno, const char *fmt, ...)
+  __attribute__ ((format (printf, 4, 5)));
 extern void logpb_free_prior_node (LOG_PRIOR_NODE * node);
 extern int logpb_check_and_reset_temp_lsa (THREAD_ENTRY * thread_p, VOLID volid);
 extern void logpb_initialize_arv_page_info_table (void);

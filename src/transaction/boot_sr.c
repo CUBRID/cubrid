@@ -1484,8 +1484,8 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
       er_log_debug (ARG_FILE_LINE,
 		    "xboot_initialize_server: ** SYSTEM COMPILATION ERROR **"
 		    " Length (i.e., %d) of ROOTCLASS_NAME(i.e, %s) is bigger than"
-		    " length (i.e., %d) of bo_Dbparm->rootclass_name field", strlen (ROOTCLASS_NAME) + 1,
-		    ROOTCLASS_NAME, DB_SIZEOF (boot_Db_parm->rootclass_name));
+		    " length (i.e., %d) of bo_Dbparm->rootclass_name field", (int) strlen (ROOTCLASS_NAME) + 1,
+		    ROOTCLASS_NAME, (int) DB_SIZEOF (boot_Db_parm->rootclass_name));
       /* Destroy everything */
       goto exit_on_error;
     }
@@ -2483,6 +2483,13 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   log_initialize (thread_p, boot_Db_full_name, log_path, log_prefix, from_backup, r_args);
 
+  error_code = disk_stab_cache_load_all_volumes (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto error;
+    }
+
   error_code = boot_after_copydb (thread_p);	// only does something if this is first boot after copydb
   if (error_code != NO_ERROR)
     {
@@ -2861,11 +2868,15 @@ error:
 #endif
   pl_server_destroy ();
   cdc_daemons_destroy ();
+  parallel_query::worker_manager_global::get_manager ().destroy ();
+  /* the ha delay check daemon reads the catalog heap, and a page fix that finds no free buffer wakes the page flush
+   * daemon; stop it before pgbuf_daemons_destroy deletes that daemon. this thread flushes by itself once the daemon is
+   * gone. */
+  log_stop_ha_delay_registration ();
 
   BO_DISABLE_FLUSH_DAEMONS ();
   pgbuf_daemons_destroy ();
   dwb_daemons_destroy ();
-  parallel_query::worker_manager_global::get_manager ().destroy ();
 #endif
 
   log_final (thread_p);
@@ -3194,8 +3205,8 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   serial_flush_cache_pool (thread_p);
 #endif /* SA_MODE */
 
-  /* log_final () runs no checkpoint, so write the bestspace maps here: after the last heap change and while the vacuum
-   * master is up, as logging needs. A failure costs only space */
+  /* log_final () runs no checkpoint, so write the bestspace maps and the record estimates here: after the last heap
+   * change and while the vacuum master is up, as logging needs. A failure costs only space */
   error_code = heap_bestspace_checkpoint (thread_p, &bestspace_busy);
   if (error_code != NO_ERROR)
     {
@@ -3216,12 +3227,13 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 #ifdef CCI_XA
   dblink_2pc_daemon_stop ();
 #endif /* CCI_XA */
-  /* a CDC producer that fixes a page while no buffer is free wakes the page flush daemon; stop it before
-   * pgbuf_daemons_destroy deletes that daemon */
+  /* a CDC producer that fixes a page while no buffer is free wakes the page flush daemon; stop it, the PL server and
+   * the parallel query workers before pgbuf_daemons_destroy deletes that daemon. this thread flushes by itself once
+   * the daemon is gone. the log flush daemon, which the page flush daemon wakes, stops later in log_final. */
   cdc_daemons_destroy ();
-  pgbuf_daemons_destroy ();
   pl_server_destroy ();
   parallel_query::worker_manager_global::get_manager ().destroy ();
+  pgbuf_daemons_destroy ();
 #endif
 
 #if defined (SA_MODE)
@@ -5189,8 +5201,10 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
   /* Create double write buffer if not already created. DWB creation must be done before first volume.
    * DWB file is created on log_path.
    */
-  if (dwb_create (thread_p, log_path, log_prefix) != NO_ERROR)
+  error_code = dwb_create (thread_p, log_path, log_prefix);
+  if (error_code != NO_ERROR)
     {
+      ASSERT_ERROR ();
       goto error;
     }
 
