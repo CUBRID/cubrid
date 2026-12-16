@@ -6930,6 +6930,7 @@ mq_clear_or_derived_marks (PT_NODE * term)
  *  - nullable-term of outer join spec
  *  - query in predicate(term)
  *  - method in predicate(term)
+ *  - expression which can return a different result for each evaluation in predicate(term)
  *  - correlated column with aggregation in predicate(term)
  *  - OID column
  *
@@ -7056,10 +7057,10 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	    }
 	}
 
-      /* The term of an outer joined spec is evaluated both in the derived table and in the main query
-       * (see below), so a term which can return a different result for each evaluation is not pushed.
-       * Neither is it for analytic functions, since it can keep only some rows of a partition. */
-      if ((is_outer_joined || has_analytic) && pt_has_non_deterministic_expr (parser, term))
+      /* A term which can return a different result for each evaluation is not pushed: the pushed copy would be
+       * evaluated once per row of the derived table instead of once per row of the main query, and for an outer
+       * joined spec it is also kept in the main query (see below), where it is evaluated once more. */
+      if (pt_has_non_deterministic_expr (parser, term))
 	{
 	  continue;
 	}
@@ -17514,11 +17515,20 @@ mq_auto_param_merge_clauses (PARSER_CONTEXT * parser, PT_NODE * stmt)
   int i;
 
   /* auto-parameterize update assignments */
+  if (pt_fold_internal_lob_direct_source_assignments (parser, stmt->info.merge.update.assignment) != NO_ERROR)
+    {
+      return;
+    }
   qo_auto_parameterize (parser, stmt->info.merge.update.assignment);
 
   /* auto-parameterize insert values clause */
   if (stmt->info.merge.insert.value_clauses)
     {
+      if (pt_fold_internal_lob_direct_source_values
+	  (parser, &stmt->info.merge.insert.value_clauses->info.node_list.list) != NO_ERROR)
+	{
+	  return;
+	}
       p = values_list = stmt->info.merge.insert.value_clauses->info.node_list.list;
       first = prev = NULL;
       for (i = 0; p != NULL; i++)

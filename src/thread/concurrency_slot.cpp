@@ -220,6 +220,7 @@ namespace cubthread
     , m_slot_count (0)
     , m_target_count (0)
     , m_wait_queue ()
+    , m_slotless_wait_count (0)
     , m_mutex (&mtx)
   {
   }
@@ -648,6 +649,25 @@ namespace cubthread
     return give_to_waiter (std::move (slot), ulock);
   }
 
+  void
+  concurrency_slot_pool::begin_slotless_wait ()
+  {
+    m_slotless_wait_count.fetch_add (1);
+  }
+
+  void
+  concurrency_slot_pool::end_slotless_wait ()
+  {
+    [[maybe_unused]] std::size_t previous = m_slotless_wait_count.fetch_sub (1);
+    assert (previous > 0);
+  }
+
+  std::size_t
+  concurrency_slot_pool::slotless_wait_count () const
+  {
+    return m_slotless_wait_count.load ();
+  }
+
   const void *
   concurrency_slot_pool::get_parent ()
   {
@@ -904,6 +924,7 @@ namespace cubthread
 	    {
 	      slot_demand--;
 	    }
+	  thread_ref.m_slot->get_holder_pool ()->begin_slotless_wait ();
 	  slots.emplace_back (std::move (thread_ref.m_slot));
 	  thread_ref.m_slot = nullptr;
 
