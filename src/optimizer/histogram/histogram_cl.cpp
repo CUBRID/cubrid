@@ -1537,7 +1537,9 @@ comp_parts (const hist::HistogramReader &r, const T &v, FracFn frac,
 	    {
 	      const T hi2 = r.bucket_hi<T> (1);
 	      const double q = frac (v, hi2, hi);
-	      f = (q >= 0.5) ? 0.0 : clamp01 (1.0 - q / (1.0 - q));
+	      /* a probe at -inf measures infinity against infinity (q is NaN): it is as far below as a value can be,
+	       * so it takes nothing from the bucket, like any q past one bucket-width */
+	      f = ! (q < 0.5) ? 0.0 : clamp01 (1.0 - q / (1.0 - q));
 	    }
 	  else
 	    {

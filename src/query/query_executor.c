@@ -12034,49 +12034,31 @@ qexec_is_cached_scan_eligible (ACCESS_SPEC_TYPE * specp, SCAN_OPERATION_TYPE sca
 
 /*
  * qexec_set_expr_share_spec () - let the node's projection and aggregate operands read the
- *				  values its data filter computes (expr_compile.h), or stop them
+ *				  values its data filter computes (expr_compile.h)
  *   xasl(in): the node being scanned (may be NULL)
- *   spec(in): the access spec just opened
- *   filter_on_this_thread(in): this thread evaluates spec's data filter on the rows it projects
+ *   spec(in): the access spec being opened
  *
- * Only when spec is the node's single heap scan and the node has no scan_ptr chain: every
- * row the projection or the aggregates see has then just passed this spec's data filter,
- * and an expression the filter computed for the row is current.  A BUILDVALUE output list
- * is evaluated after the scan, not per row, so only its aggregate operands take part.
- *
- * Called once the scan is open, when it is known who runs the filter: a parallel scan runs it on
- * its workers' clones, and a leader that projects the rows they hand over (row by row) would read
- * its own filter's slots, never written for them -- the value of the last row the leader filtered
- * itself, an earlier partition's or execution's.  A partition opens serially or in parallel each
- * on its own, so the share is set or cleared at every open.
+ * Only for the spec xasl_expr_share_spec () names, as the XASL generation did when it wrote the
+ * programs' images (xts_save_xasl_node ()): every row the projection or the aggregates see has
+ * then just passed this spec's data filter on this thread, and an expression the filter computed
+ * for the row is current.  A BUILDVALUE output list is evaluated after the scan, not per row, so
+ * only its aggregate operands take part.
  */
 void
-qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec, bool filter_on_this_thread)
+qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
 {
-  void *share;
-
-  if (xasl == NULL || spec == NULL || xasl->spec_list != spec || spec->next != NULL || xasl->scan_ptr != NULL
-      || spec->type != TARGET_CLASS || spec->where_pred == NULL)
+  if (xasl == NULL || spec == NULL || xasl_expr_share_spec (xasl) != spec)
     {
       return;
     }
-  share = filter_on_this_thread ? spec : NULL;
   if ((xasl->type == BUILDLIST_PROC || xasl->type == HASHBUILD_PROC) && xasl->outptr_list != NULL)
     {
-      xasl->outptr_list->eval_prog_share_spec = share;
+      xasl->outptr_list->eval_prog_share_spec = spec;
     }
   if (xasl->type == BUILDVALUE_PROC && xasl->proc.buildvalue.agg_list != NULL)
     {
-      xasl->proc.buildvalue.agg_list->operand_prog_share_spec = share;
+      xasl->proc.buildvalue.agg_list->operand_prog_share_spec = spec;
     }
-}
-
-/* does the leader of this open scan evaluate its data filter itself (not a parallel scan's workers)? */
-static bool
-qexec_scan_filters_on_this_thread (const SCAN_ID * s_id)
-{
-  return s_id->type != S_PARALLEL_HEAP_SCAN && s_id->type != S_PARALLEL_INDEX_SCAN
-    && s_id->type != S_PARALLEL_LIST_SCAN;
 }
 
 /*
@@ -12104,6 +12086,8 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
   bool mvcc_select_lock_needed = false;
   bool upddel_target_scan = false;
   int error_code = NO_ERROR;
+
+  qexec_set_expr_share_spec (xasl, curr_spec);
 
   if (curr_spec->pruning_type == DB_PARTITIONED_CLASS && !curr_spec->pruned)
     {
@@ -12594,10 +12578,6 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
     }				/* switch */
 
   s_id->scan_immediately_stop = scan_immediately_stop;
-
-  /* now that the scan is open it is known whether this thread runs its filter; the first partition of a
-   * partitioned class opens again below, and decides it again (qexec_init_next_partition ()) */
-  qexec_set_expr_share_spec (xasl, curr_spec, qexec_scan_filters_on_this_thread (s_id));
 
   if (p_mvcc_select_lock_needed)
     {
@@ -17793,9 +17773,6 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       return S_ERROR;
     }				/* switch (spec->type) */
-
-  /* this partition may scan in parallel where the last one did not, or the other way round */
-  qexec_set_expr_share_spec (xasl, spec, qexec_scan_filters_on_this_thread (&spec->s_id));
 
   if (spec->curent == NULL)
     {
@@ -26471,7 +26448,7 @@ qexec_keep_last_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
  *
  * The value lists take the copies over (qexec_clear_xasl () frees them, as the next row a slot takes would).  When no
  * row passed the filters, or the block ended without the row loop (an aggregate answered from the index or the
- * statistics, the buildvalue gather of a parallel scan), the columns are NULL.
+ * statistics), the columns are NULL.
  */
 static void
 qexec_restore_last_row (XASL_NODE * xasl)
