@@ -14780,6 +14780,8 @@ opt_orderby_clause
 			int index_of_col;
 			char *n_str, *c_str;
 			bool is_col, is_alias;
+			bool reads_remote, by_stored;
+			char inner[DB_MAX_IDENTIFIER_LENGTH * 2];
 			unsigned int save_custom;
 
 			parser_restore_oc ();
@@ -14829,6 +14831,13 @@ opt_orderby_clause
 				        list = temp->info.query.q.select.list;
 				      }
 				    found_star = false;
+				    reads_remote = false;
+				    for (n = (temp ? temp->info.query.q.select.from : NULL); n && !reads_remote;
+				         n = n->next)
+				      {
+					reads_remote = (n->node_type == PT_SPEC
+							&& n->info.spec.remote_server_name != NULL);
+				      }
 
 				    if (list && list->node_type == PT_VALUE
 					&& list->type_enum == PT_TYPE_STAR)
@@ -14875,6 +14884,14 @@ opt_orderby_clause
 					    continue;
 					  }
 
+					/* a column of table@server written as the remote holds it (["x"], [`x`])
+					 * may be another column than one alike but for case in the select list:
+					 * it stays a name */
+					temp = (n->node_type == PT_DOT_) ? n->info.dot.arg2 : n;
+					by_stored = (reads_remote && temp->node_type == PT_NAME
+						     && intl_dblink_remote_quoted_name (temp->info.name.original, inner,
+											(int) sizeof (inner)));
+
 					for (col = list, index_of_col = 1; col;
 					     col = col->next, index_of_col++)
 					  {
@@ -14890,7 +14907,8 @@ opt_orderby_clause
 					    if ((col->alias_print
 						 && intl_identifier_casecmp (n_str, col->alias_print) == 0
 						 && (is_alias = true))
-						|| (intl_identifier_casecmp (n_str, c_str) == 0
+						|| ((by_stored ? strcmp (n_str, c_str)
+						     : intl_identifier_casecmp (n_str, c_str)) == 0
 						    && (is_col = true)))
 					      {
 						if (found_star)

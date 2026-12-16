@@ -3032,11 +3032,13 @@ intl_dblink_write_as_written (const char *owner, int owner_written, const char *
  *
  * NOTE: this is the only place that decides how a name written for a remote is spelled in a remote
  *       statement.  As for a local table, [x], "x" and `x` all name x: a part written delimited goes
- *       delimited the remote's way, keeping its case, and one written without a delimiter goes without
- *       one, for the remote to fold as it folds any name.  ["x"] and [`x`] name x too
- *       (intl_dblink_remote_quoted_name ()).  A part written without a delimiter that holds a character
- *       the remote does not take in a name without one ('#', a comment in MySQL) is delimited all the
- *       same, so nothing in a name is read as SQL.
+ *       delimited the remote's way, written as the remote reads x without a delimiter, and one written
+ *       without a delimiter goes without one, for the remote to fold as it folds any name.  Oracle reads
+ *       a name without a delimiter in upper case, so there the part goes in upper case; the others keep
+ *       the case it was written in.  ["x"] and [`x`] name x as the remote holds it
+ *       (intl_dblink_remote_quoted_name ()), and go as written.  A part written without a delimiter that
+ *       holds a character the remote does not take in a name without one ('#', a comment in MySQL) is
+ *       delimited all the same, so nothing in a name is read as SQL.
  *       A part that was not written but is the name as the remote holds it (INTL_DBLINK_NAME_STORED) goes
  *       delimited, every character of it: quotes in it are part of the name.
  *       The delimiter inside a delimited part is doubled.  Oracle has no way to spell a double quote
@@ -3054,12 +3056,14 @@ intl_identifier_write_for_dblink (int dbms_type, const char *owner, int owner_wr
 				  int name_written, char *buf, int buf_size)
 {
   const char *parts[2];
+  const int written[2] = { owner_written, name_written };
   bool delimited[2];
   char inner_quote[2] = { '\0', '\0' };	/* the quote of a part quoted the remote's way */
+  char folded[2][DB_MAX_IDENTIFIER_LENGTH * INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER + 1];
   const char *s, *end;
   char quote = '\0';
   const char *bare_also;
-  bool can_double = false, is_known, is_cubrid;
+  bool can_double = false, is_known, is_cubrid, is_oracle;
   int i, n = 0;
 
   assert (name != NULL && buf != NULL);
@@ -3076,6 +3080,7 @@ intl_identifier_write_for_dblink (int dbms_type, const char *owner, int owner_wr
 
   is_known = intl_dblink_delimiter (dbms_type, &quote, &can_double, &bare_also);
   is_cubrid = (dbms_type == CAS_DBMS_CUBRID || dbms_type == CAS_PROXY_DBMS_CUBRID);
+  is_oracle = (dbms_type == CAS_DBMS_ORACLE || dbms_type == CAS_PROXY_DBMS_ORACLE || dbms_type == CAS_CGW_DBMS_ORACLE);
 
   parts[0] = owner;
   parts[1] = name;
@@ -3100,6 +3105,21 @@ intl_identifier_write_for_dblink (int dbms_type, const char *owner, int owner_wr
       delimited[0] = delimited[1] = true;
     }
 
+  /* Oracle reads a name without a delimiter in upper case.  The fold is CUBRID's (intl_identifier_upper ()):
+   * for a character outside ASCII it may differ from what Oracle's NLS rules make of it. */
+  for (i = 0; is_oracle && i < 2; i++)
+    {
+      if (parts[i] != NULL && written[i] == INTL_DBLINK_NAME_DELIMITED && inner_quote[i] == '\0')
+	{
+	  if (intl_identifier_upper_string_size (parts[i]) >= (int) sizeof (folded[i]))
+	    {
+	      return INTL_DBLINK_QUOTE_OVERFLOW;
+	    }
+	  intl_identifier_upper (parts[i], folded[i]);
+	  parts[i] = folded[i];
+	}
+    }
+
   /* A CUBRID remote reads a dot in a delimited name as the one between owner and class, so a name it
    * would read with more parts than the two it can have names nothing it can find. */
   if (is_cubrid && ((owner != NULL && (strchr (owner, '.') != NULL || strchr (name, '.') != NULL))
@@ -3120,8 +3140,9 @@ intl_identifier_write_for_dblink (int dbms_type, const char *owner, int owner_wr
 	  return INTL_DBLINK_QUOTE_BAD_NAME;
 	}
 
-      /* the longest a part can get: every byte doubled, two delimiters, the dot and the terminator */
-      if (n + 2 * (int) strlen (parts[i]) + 4 > buf_size)
+      /* the longest a part can get: every byte doubled, two delimiters, the dot and the terminator.  Oracle
+       * doubles none, so its part in upper case, which may be longer than the name, still fits. */
+      if (n + (can_double ? 2 : 1) * (int) strlen (parts[i]) + 4 > buf_size)
 	{
 	  return INTL_DBLINK_QUOTE_OVERFLOW;
 	}
