@@ -969,6 +969,7 @@ css_print_conn_list (void)
 	}
 
       assert (i == css_Num_active_conn);
+      (void) i;
 
       END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
     }
@@ -997,6 +998,7 @@ css_print_free_conn_list (void)
 	}
 
       assert (i == css_Num_free_conn);
+      (void) i;
 
       END_SHARED_ACCESS_FREE_CONN_ANCHOR (r);
     }
