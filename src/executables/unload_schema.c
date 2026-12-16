@@ -83,6 +83,10 @@
 #define VCLASS_QUERY_SPEC_SUFFIX         "_vclass_query_spec"
 #define UK_SUFFIX            "_uk"
 
+/* The last value issued. For a cached serial, [current_val] alone is the end of its block. The function is NULL for a
+ * serial dropped during the query. */
+#define SERIAL_LAST_VALUE "nvl (serial_current_value_by_oid ([serial]), [serial].[current_val])"
+
 
 #define EX_ERROR_CHECK(c,d,m)                                 \
   do {                                                        \
@@ -723,14 +727,14 @@ export_serial (extract_context & ctxt, print_output & output_ctx)
    * when changing the following query. Notice the order of the result.
    */
   const char *query_all =
-    "select [unique_name], [name], [owner].[name], " "[current_val], " "[increment_val], " "[max_val], " "[min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], " "[started], " "[cached_num], " "[comment] "
-    "from [_db_serial] where [class_name] is null and [attr_name] is null";
+    "from [_db_serial] [serial] where [class_name] is null and [attr_name] is null";
 
   const char *query_user =
-    "select [unique_name], [name], [owner].[name], " "[current_val], " "[increment_val], " "[max_val], " "[min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], " "[started], " "[cached_num], " "[comment] "
-    "from [_db_serial] where [class_name] is null and [attr_name] is null and owner.name='%s'";
+    "from [_db_serial] [serial] where [class_name] is null and [attr_name] is null and owner.name='%s'";
 
   if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
     {
@@ -932,14 +936,14 @@ emit_class_alter_serial (extract_context & ctxt, print_output & output_ctx)
    * when changing the following query. Notice the order of the result.
    */
   const char *query_all =
-    "select [unique_name], [name], [owner].[name], [current_val], [increment_val], [max_val], [min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], [started], [cached_num], [class_name], [comment] "
-    "from [_db_serial] where [class_name] is not null and [attr_name] is not null";
+    "from [_db_serial] [serial] where [class_name] is not null and [attr_name] is not null";
 
   const char *query_user =
-    "select [unique_name], [name], [owner].[name], [current_val], [increment_val], [max_val], [min_val], "
+    "select [unique_name], [name], [owner].[name], " SERIAL_LAST_VALUE ", [increment_val], [max_val], [min_val], "
     "[cyclic], [started], [cached_num], [class_name], [comment] "
-    "from [_db_serial] where [class_name] is not null and [attr_name] is not null and owner.name='%s'";
+    "from [_db_serial] [serial] where [class_name] is not null and [attr_name] is not null and owner.name='%s'";
 
   if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
     {

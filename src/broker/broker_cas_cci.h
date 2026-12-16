@@ -151,6 +151,7 @@ typedef enum
   CCI_U_TYPE_RESULTSET = 20,
   CCI_U_TYPE_BIGINT = 21,
   CCI_U_TYPE_DATETIME = 22,
+  /* 0..34 are the numbers of 11.4 and develop: BLOB/CLOB keep theirs, BFILE/CFILE follow JSON */
   CCI_U_TYPE_BLOB = 23,
   CCI_U_TYPE_CLOB = 24,
   CCI_U_TYPE_ENUM = 25,
@@ -165,7 +166,11 @@ typedef enum
   CCI_U_TYPE_TIMETZ = 33,	/* internal use only - RESERVED */
   /* end of disabled types */
   CCI_U_TYPE_JSON = 34,
-  CCI_U_TYPE_LAST = CCI_U_TYPE_JSON
+  CCI_U_TYPE_BFILE = 35,
+  CCI_U_TYPE_CFILE = 36,
+  CCI_U_TYPE_INTERNAL_BLOB_UPLOAD = 37,
+  CCI_U_TYPE_INTERNAL_CLOB_UPLOAD = 38,
+  CCI_U_TYPE_LAST = CCI_U_TYPE_INTERNAL_CLOB_UPLOAD
 } T_CCI_U_TYPE;
 
 

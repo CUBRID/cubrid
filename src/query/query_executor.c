@@ -502,16 +502,16 @@ struct parent_pos_info
   PARENT_POS_INFO *stack;
 };
 
-/* used for deleting lob files */
-typedef struct del_lob_info DEL_LOB_INFO;
-struct del_lob_info
+/* used for deleting lobfile files */
+typedef struct del_lobfile_info DEL_LOBFILE_INFO;
+struct del_lobfile_info
 {
-  OID *class_oid;		/* OID of the class that has lob attributes */
+  OID *class_oid;		/* OID of the class that has lobfile attributes */
   HFID *class_hfid;		/* class hfid */
 
   HEAP_CACHE_ATTRINFO attr_info;	/* attribute cache info */
 
-  DEL_LOB_INFO *next;		/* next DEL_LOB_INFO in a list */
+  DEL_LOBFILE_INFO *next;	/* next DEL_LOBFILE_INFO in a list */
 };
 
 /* used for internal update/delete execution */
@@ -531,12 +531,12 @@ struct upddel_class_info_internal
   bool is_attr_info_inited;	/* true if attr_info has valid data */
   int needs_pruning;		/* partition pruning information */
   PRUNING_CONTEXT context;	/* partition pruning context */
-  int num_lob_attrs;		/* number of lob attributes */
-  int *lob_attr_ids;		/* lob attribute ids */
-  DEL_LOB_INFO *crt_del_lob_info;	/* DEL_LOB_INFO for current class_oid */
-  bool attr_info_has_lob;	/* attr_info (every attribute of class_oid) holds a BLOB or CLOB attribute. Only lets a
-				 * row of a class without LOB skip locator_delete_lob_force (), which finds the LOB attributes
-				 * again itself */
+  int num_lobfile_attrs;	/* number of lobfile attributes */
+  int *lobfile_attr_ids;	/* lobfile attribute ids */
+  DEL_LOBFILE_INFO *crt_del_lobfile_info;	/* DEL_LOBFILE_INFO for current class_oid */
+  bool attr_info_has_lobfile;	/* attr_info (every attribute of class_oid) holds a BFILE or CFILE attribute. Only lets a
+				 * row of a class without LOB file skip locator_delete_lob_force (), which finds the LOB file
+				 * attributes again itself */
   multi_index_unique_stats m_unique_stats;
   HEAP_SCANCACHE m_scancache;
   bool m_inited_scancache;
@@ -802,6 +802,7 @@ static int qexec_remote_merge_key_text (THREAD_ENTRY * thread_p, const MERGE_PRO
 static int qexec_check_remote_merge_duplicate_keys (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_remote_merge_source (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, bool skip_aptr);
+static void qexec_set_internal_lob_pending_insert (XASL_NODE * xasl);
 static int qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PROC_NODE * insert,
 					     HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state);
 static int qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
@@ -975,12 +976,13 @@ static int qexec_precompute_subquery (THREAD_ENTRY * thread_p, XASL_NODE * subq,
 static int qexec_precompute_output_subqueries (THREAD_ENTRY * thread_p, XASL_NODE * subq, XASL_STATE * xasl_state);
 static int qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 					     UPDDEL_CLASS_INSTANCE_LOCK_INFO * p_class_instance_lock_info);
-static DEL_LOB_INFO *qexec_create_delete_lob_info (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state,
-						   UPDDEL_CLASS_INFO_INTERNAL * class_info);
-static DEL_LOB_INFO *qexec_change_delete_lob_info (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state,
-						   UPDDEL_CLASS_INFO_INTERNAL * class_info,
-						   DEL_LOB_INFO ** del_lob_info_list_ptr);
-static void qexec_free_delete_lob_info_list (THREAD_ENTRY * thread_p, DEL_LOB_INFO ** del_lob_info_list_ptr);
+static DEL_LOBFILE_INFO *qexec_create_delete_lobfile_info (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state,
+							   UPDDEL_CLASS_INFO_INTERNAL * class_info);
+static DEL_LOBFILE_INFO *qexec_change_delete_lobfile_info (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state,
+							   UPDDEL_CLASS_INFO_INTERNAL * class_info,
+							   DEL_LOBFILE_INFO ** del_lobfile_info_list_ptr);
+static void qexec_free_delete_lobfile_info_list (THREAD_ENTRY * thread_p,
+						 DEL_LOBFILE_INFO ** del_lobfile_info_list_ptr);
 static const char *qexec_schema_get_type_name_from_id (DB_TYPE id);
 static int qexec_schema_get_type_desc (DB_TYPE id, TP_DOMAIN * domain, DB_VALUE * result);
 static int qexec_execute_build_columns (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
@@ -20633,15 +20635,15 @@ scan_targets:
 		  internal_class->is_attr_info_inited = true;
 
 		  /* MERGE ... DELETE WHERE deletes the LOB files of the rows it deletes (see below) */
-		  internal_class->attr_info_has_lob = false;
+		  internal_class->attr_info_has_lobfile = false;
 		  if (has_delete)
 		    {
 		      for (int i = 0; i < internal_class->attr_info.num_values; i++)
 			{
 			  DB_TYPE attr_type = internal_class->attr_info.values[i].last_attrepr->type;
-			  if (attr_type == DB_TYPE_BLOB || attr_type == DB_TYPE_CLOB)
+			  if (attr_type == DB_TYPE_BFILE || attr_type == DB_TYPE_CFILE)
 			    {
-			      internal_class->attr_info_has_lob = true;
+			      internal_class->attr_info_has_lobfile = true;
 			      break;
 			    }
 			}
@@ -20654,7 +20656,7 @@ scan_targets:
 #if defined (SA_MODE)
 		  /* The delete below removes the row at once in standalone mode (no MVCC), so delete its LOB files first.
 		   * No other transaction runs here: the row read now is the row deleted below. */
-		  if (internal_class->attr_info_has_lob)
+		  if (internal_class->attr_info_has_lobfile)
 		    {
 		      error = locator_delete_lob_force (thread_p, class_oid, internal_class->oid, NULL);
 		      if (error != NO_ERROR)
@@ -20694,7 +20696,7 @@ scan_targets:
 		       * it is locked now, it may be newer than the statement snapshot, and a row the delete skipped
 		       * (reevaluation) keeps its files. The MVCC delete leaves that version in the heap, and
 		       * locator_delete_lob_force () reads it without a snapshot, as a copy. */
-		      if (internal_class->attr_info_has_lob)
+		      if (internal_class->attr_info_has_lobfile)
 			{
 			  error = locator_delete_lob_force (thread_p, class_oid, internal_class->oid, NULL);
 			  if (error != NO_ERROR)
@@ -21265,7 +21267,7 @@ qexec_execute_delete (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   bool scan_open = false;
   UPDDEL_CLASS_INFO *query_class = NULL;
   UPDDEL_CLASS_INFO_INTERNAL *internal_classes = NULL, *internal_class = NULL;
-  DEL_LOB_INFO *del_lob_info_list = NULL;
+  DEL_LOBFILE_INFO *del_lobfile_info_list = NULL;
   MVCC_REEV_DATA mvcc_reev_data;
   MVCC_UPDDEL_REEV_DATA mvcc_upddel_reev_data;
   UPDDEL_MVCC_COND_REEVAL *mvcc_reev_classes = NULL, *mvcc_reev_class = NULL;
@@ -21480,18 +21482,19 @@ scan_targets:
 			  GOTO_EXIT_ON_ERROR;
 			}
 
-		      if (internal_class->num_lob_attrs)
+		      if (internal_class->num_lobfile_attrs)
 			{
-			  internal_class->crt_del_lob_info =
-			    qexec_change_delete_lob_info (thread_p, xasl_state, internal_class, &del_lob_info_list);
-			  if (internal_class->crt_del_lob_info == NULL)
+			  internal_class->crt_del_lobfile_info =
+			    qexec_change_delete_lobfile_info (thread_p, xasl_state, internal_class,
+							      &del_lobfile_info_list);
+			  if (internal_class->crt_del_lobfile_info == NULL)
 			    {
 			      GOTO_EXIT_ON_ERROR;
 			    }
 			}
 		      else
 			{
-			  internal_class->crt_del_lob_info = NULL;
+			  internal_class->crt_del_lobfile_info = NULL;
 			}
 		    }
 		}
@@ -21570,16 +21573,16 @@ scan_targets:
 		    }
 		}
 
-	      if (internal_class->crt_del_lob_info)
+	      if (internal_class->crt_del_lobfile_info)
 		{
-		  /* delete lob files */
-		  DEL_LOB_INFO *crt_del_lob_info = internal_class->crt_del_lob_info;
+		  /* delete lobfile files */
+		  DEL_LOBFILE_INFO *crt_del_lobfile_info = internal_class->crt_del_lobfile_info;
 		  SCAN_CODE scan_code;
 		  int error;
 		  int i;
 		  RECDES recdes = RECDES_INITIALIZER;
 
-		  /* read lob attributes */
+		  /* read lobfile attributes */
 		  scan_code =
 		    heap_get_visible_version (thread_p, oid, class_oid, &recdes, internal_class->scan_cache, PEEK,
 					      NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
@@ -21589,21 +21592,21 @@ scan_targets:
 		    }
 		  if (scan_code == S_SUCCESS)
 		    {
-		      error = heap_attrinfo_read_dbvalues (thread_p, oid, &recdes, &crt_del_lob_info->attr_info);
+		      error = heap_attrinfo_read_dbvalues (thread_p, oid, &recdes, &crt_del_lobfile_info->attr_info);
 		      if (error != NO_ERROR)
 			{
 			  GOTO_EXIT_ON_ERROR;
 			}
-		      for (i = 0; i < internal_class->num_lob_attrs; i++)
+		      for (i = 0; i < internal_class->num_lobfile_attrs; i++)
 			{
-			  DB_VALUE *attr_valp = &crt_del_lob_info->attr_info.values[i].dbvalue;
+			  DB_VALUE *attr_valp = &crt_del_lobfile_info->attr_info.values[i].dbvalue;
 			  if (!db_value_is_null (attr_valp))
 			    {
 			      DB_ELO *elo;
 			      error = NO_ERROR;
 
-			      assert (db_value_type (attr_valp) == DB_TYPE_BLOB
-				      || db_value_type (attr_valp) == DB_TYPE_CLOB);
+			      assert (db_value_type (attr_valp) == DB_TYPE_BFILE
+				      || db_value_type (attr_valp) == DB_TYPE_CFILE);
 			      elo = db_get_elo (attr_valp);
 			      if (elo)
 				{
@@ -21646,7 +21649,7 @@ scan_targets:
 		  DB_ELO *elo;
 		  int error = NO_ERROR;
 
-		  assert (db_value_type (valp) == DB_TYPE_BLOB || db_value_type (valp) == DB_TYPE_CLOB);
+		  assert (db_value_type (valp) == DB_TYPE_BFILE || db_value_type (valp) == DB_TYPE_CFILE);
 		  elo = db_get_elo (valp);
 		  if (elo)
 		    {
@@ -21717,7 +21720,7 @@ scan_targets:
 
   qexec_close_scan (thread_p, specp);
 
-  qexec_free_delete_lob_info_list (thread_p, &del_lob_info_list);
+  qexec_free_delete_lobfile_info_list (thread_p, &del_lobfile_info_list);
 
   if (internal_classes)
     {
@@ -21772,9 +21775,9 @@ exit_on_error:
       qexec_close_scan (thread_p, specp);
     }
 
-  if (del_lob_info_list != NULL)
+  if (del_lobfile_info_list != NULL)
     {
-      qexec_free_delete_lob_info_list (thread_p, &del_lob_info_list);
+      qexec_free_delete_lobfile_info_list (thread_p, &del_lobfile_info_list);
     }
 
   if (internal_classes)
@@ -21993,141 +21996,143 @@ qexec_next_settled_row (QEXEC_SETTLE_STATE * settle, OID * oid, UPDDEL_CLASS_INF
 }
 
 /*
- * qexec_create_delete_lob_info () - creates a new DEL_LOB_INFO object using
+ * qexec_create_delete_lobfile_info () - creates a new DEL_LOBFILE_INFO object using
  *			data from class_info
  *
  * thread_p (in)      :
  * xasl_state (in)    :
  * class_info (in)    :
  *
- * return	      : new DEL_LOB_INFO object
+ * return	      : new DEL_LOBFILE_INFO object
  */
-static DEL_LOB_INFO *
-qexec_create_delete_lob_info (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state, UPDDEL_CLASS_INFO_INTERNAL * class_info)
+static DEL_LOBFILE_INFO *
+qexec_create_delete_lobfile_info (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state,
+				  UPDDEL_CLASS_INFO_INTERNAL * class_info)
 {
-  DEL_LOB_INFO *del_lob_info;
+  DEL_LOBFILE_INFO *del_lobfile_info;
 
-  del_lob_info = (DEL_LOB_INFO *) db_private_alloc (thread_p, sizeof (DEL_LOB_INFO));
-  if (!del_lob_info)
+  del_lobfile_info = (DEL_LOBFILE_INFO *) db_private_alloc (thread_p, sizeof (DEL_LOBFILE_INFO));
+  if (!del_lobfile_info)
     {
       qexec_failure_line (__LINE__, xasl_state);
       goto error;
     }
 
-  del_lob_info->class_oid = class_info->class_oid;
-  del_lob_info->class_hfid = class_info->class_hfid;
+  del_lobfile_info->class_oid = class_info->class_oid;
+  del_lobfile_info->class_hfid = class_info->class_hfid;
 
-  if (heap_attrinfo_start (thread_p, class_info->class_oid, class_info->num_lob_attrs, class_info->lob_attr_ids,
-			   &del_lob_info->attr_info) != NO_ERROR)
+  if (heap_attrinfo_start (thread_p, class_info->class_oid, class_info->num_lobfile_attrs, class_info->lobfile_attr_ids,
+			   &del_lobfile_info->attr_info) != NO_ERROR)
     {
       goto error;
     }
 
-  del_lob_info->next = NULL;
+  del_lobfile_info->next = NULL;
 
-  return del_lob_info;
+  return del_lobfile_info;
 
 error:
-  if (del_lob_info)
+  if (del_lobfile_info)
     {
-      db_private_free (thread_p, del_lob_info);
+      db_private_free (thread_p, del_lobfile_info);
     }
   return NULL;
 }
 
 /*
- * qexec_change_delete_lob_info () - When the class_oid of the tuple that
- *		needs to be deleted changes, also the current DEL_LOB_INFO
+ * qexec_change_delete_lobfile_info () - When the class_oid of the tuple that
+ *		needs to be deleted changes, also the current DEL_LOBFILE_INFO
  *		needs to be changed. This can also be used to initialize
  *		the list
  *
  * thread_p (in)	    :
  * xasl_state (in)	    :
  * class_info (in)	    :
- * del_lob_info_list_ptr    : pointer to current list of DEL_LOB_INFO
+ * del_lobfile_info_list_ptr    : pointer to current list of DEL_LOBFILE_INFO
  *
- * return		    : DEL_LOB_INFO object specific to current class_info
+ * return		    : DEL_LOBFILE_INFO object specific to current class_info
  */
-static DEL_LOB_INFO *
-qexec_change_delete_lob_info (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state, UPDDEL_CLASS_INFO_INTERNAL * class_info,
-			      DEL_LOB_INFO ** del_lob_info_list_ptr)
+static DEL_LOBFILE_INFO *
+qexec_change_delete_lobfile_info (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state,
+				  UPDDEL_CLASS_INFO_INTERNAL * class_info,
+				  DEL_LOBFILE_INFO ** del_lobfile_info_list_ptr)
 {
-  DEL_LOB_INFO *del_lob_info_list = *del_lob_info_list_ptr;
-  DEL_LOB_INFO *del_lob_info = NULL;
+  DEL_LOBFILE_INFO *del_lobfile_info_list = *del_lobfile_info_list_ptr;
+  DEL_LOBFILE_INFO *del_lobfile_info = NULL;
 
-  assert (del_lob_info_list_ptr != NULL);
-  del_lob_info_list = *del_lob_info_list_ptr;
+  assert (del_lobfile_info_list_ptr != NULL);
+  del_lobfile_info_list = *del_lobfile_info_list_ptr;
 
-  if (del_lob_info_list == NULL)
+  if (del_lobfile_info_list == NULL)
     {
-      /* create new DEL_LOB_INFO */
-      del_lob_info_list = qexec_create_delete_lob_info (thread_p, xasl_state, class_info);
-      *del_lob_info_list_ptr = del_lob_info_list;
-      return del_lob_info_list;
+      /* create new DEL_LOBFILE_INFO */
+      del_lobfile_info_list = qexec_create_delete_lobfile_info (thread_p, xasl_state, class_info);
+      *del_lobfile_info_list_ptr = del_lobfile_info_list;
+      return del_lobfile_info_list;
     }
 
-  /* verify if a DEL_LOB_INFO for current class_oid already exists */
-  for (del_lob_info = del_lob_info_list; del_lob_info; del_lob_info = del_lob_info->next)
+  /* verify if a DEL_LOBFILE_INFO for current class_oid already exists */
+  for (del_lobfile_info = del_lobfile_info_list; del_lobfile_info; del_lobfile_info = del_lobfile_info->next)
     {
-      if (del_lob_info->class_oid == class_info->class_oid)
+      if (del_lobfile_info->class_oid == class_info->class_oid)
 	{
 	  /* found */
-	  return del_lob_info;
+	  return del_lobfile_info;
 	}
     }
 
-  /* create a new DEL_LOB_INFO */
-  del_lob_info = qexec_create_delete_lob_info (thread_p, xasl_state, class_info);
-  if (!del_lob_info)
+  /* create a new DEL_LOBFILE_INFO */
+  del_lobfile_info = qexec_create_delete_lobfile_info (thread_p, xasl_state, class_info);
+  if (!del_lobfile_info)
     {
       return NULL;
     }
-  del_lob_info->next = del_lob_info_list;
-  del_lob_info_list = del_lob_info;
-  *del_lob_info_list_ptr = del_lob_info_list;
+  del_lobfile_info->next = del_lobfile_info_list;
+  del_lobfile_info_list = del_lobfile_info;
+  *del_lobfile_info_list_ptr = del_lobfile_info_list;
 
-  return del_lob_info_list;
+  return del_lobfile_info_list;
 }
 
 /*
- * qexec_free_delete_lob_info_list () - frees the list of DEL_LOB_INFO
- *	      created for deleting lob files.
+ * qexec_free_delete_lobfile_info_list () - frees the list of DEL_LOBFILE_INFO
+ *	      created for deleting lobfile files.
  *
  * thread_p (in)	  :
- * del_lob_info_list_ptr  : pointer to the list of DEL_LOB_INFO structures
+ * del_lobfile_info_list_ptr  : pointer to the list of DEL_LOBFILE_INFO structures
  *
  * NOTE: also all HEAP_CACHE_ATTRINFO must be ended
  */
 static void
-qexec_free_delete_lob_info_list (THREAD_ENTRY * thread_p, DEL_LOB_INFO ** del_lob_info_list_ptr)
+qexec_free_delete_lobfile_info_list (THREAD_ENTRY * thread_p, DEL_LOBFILE_INFO ** del_lobfile_info_list_ptr)
 {
-  DEL_LOB_INFO *del_lob_info_list;
-  DEL_LOB_INFO *del_lob_info, *next_del_lob_info;
+  DEL_LOBFILE_INFO *del_lobfile_info_list;
+  DEL_LOBFILE_INFO *del_lobfile_info, *next_del_lobfile_info;
 
-  if (!del_lob_info_list_ptr)
+  if (!del_lobfile_info_list_ptr)
     {
       /* invalid pointer, nothing to free */
       return;
     }
 
-  del_lob_info_list = *del_lob_info_list_ptr;
-  if (!del_lob_info_list)
+  del_lobfile_info_list = *del_lobfile_info_list_ptr;
+  if (!del_lobfile_info_list)
     {
       /* no item in the list, nothing to free */
       return;
     }
 
-  del_lob_info = del_lob_info_list;
-  while (del_lob_info)
+  del_lobfile_info = del_lobfile_info_list;
+  while (del_lobfile_info)
     {
-      next_del_lob_info = del_lob_info->next;
+      next_del_lobfile_info = del_lobfile_info->next;
       /* end HEAP_CACHE_ATTRINFO first */
-      heap_attrinfo_end (thread_p, &del_lob_info->attr_info);
+      heap_attrinfo_end (thread_p, &del_lobfile_info->attr_info);
 
-      db_private_free (thread_p, del_lob_info);
-      del_lob_info = next_del_lob_info;
+      db_private_free (thread_p, del_lobfile_info);
+      del_lobfile_info = next_del_lobfile_info;
     }
-  *del_lob_info_list_ptr = NULL;
+  *del_lobfile_info_list_ptr = NULL;
 }
 
 
@@ -22278,7 +22283,7 @@ qexec_remove_duplicates_for_replace (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * s
       goto error_exit;
     }
 
-  if (heap_attrinfo_prepare_record (thread_p, attr_info, NULL, &pending, false) != S_SUCCESS)
+  if (heap_attrinfo_prepare_key_probe_record (thread_p, attr_info, &pending) != S_SUCCESS)
     {
       goto error_exit;
     }
@@ -22515,7 +22520,7 @@ qexec_oid_of_duplicate_key_update (THREAD_ENTRY * thread_p, HEAP_SCANCACHE ** pr
       goto error_exit;
     }
 
-  if (heap_attrinfo_prepare_record (thread_p, attr_info, NULL, &pending, true) != S_SUCCESS)
+  if (heap_attrinfo_prepare_key_probe_record (thread_p, attr_info, &pending) != S_SUCCESS)
     {
       goto error_exit;
     }
@@ -24029,6 +24034,7 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 
   if (!skip_aptr && aptr)
     {
+      qexec_set_internal_lob_pending_insert (xasl);
       if (QEXEC_IS_SUBQUERY_CACHE (aptr))
 	{
 	  if (qexec_execute_subquery_for_result_cache (thread_p, aptr, xasl_state) != NO_ERROR)
@@ -28685,10 +28691,11 @@ qexec_bind_checksum (int count, const DB_VALUE * values)
       const DB_VALUE *value = &values[i];
       const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (value);
       sum = sum * 31 + (unsigned int) type;
-      /* hashed: the types mht_valhash64 () hashes by value, and a LOB, which it hashes by the address of its DB_ELO;
-       * any other type (an SA client binds an object as its MOP) counts by its type alone */
+      /* hashed: the types mht_valhash64 () hashes by value, an internal LOB (BLOB, CLOB) by its bytes among them, and
+       * an external LOB (BFILE, CFILE), which it hashes by the address of its DB_ELO; any other type (an SA client
+       * binds an object as its MOP) counts by its type alone */
       const bool hashed = (TP_IS_NUMERIC_TYPE (type) || TP_IS_CHAR_BIT_TYPE (type) || TP_IS_DATE_OR_TIME_TYPE (type)
-			   || TP_IS_SET_TYPE (type) || TP_IS_LOB_TYPE (type) || type == DB_TYPE_OID
+			   || TP_IS_SET_TYPE (type) || TP_IS_LOB_FAMILY_TYPE (type) || type == DB_TYPE_OID
 			   || type == DB_TYPE_VOBJ || type == DB_TYPE_ENUMERATION || type == DB_TYPE_JSON);
       sum = sum * 31 + ((DB_IS_NULL (value) || !hashed) ? 1 : mht_valhash64 (value));
 
@@ -28711,6 +28718,128 @@ qexec_bind_checksum (int count, const DB_VALUE * values)
   return mht_foldhash64_to_32 (sum);
 }
 #endif
+
+/*
+ * qexec_set_internal_lob_stream_output () - Mark the CLOB_TO_CHAR/BLOB_TO_BIT columns of a top-level output list
+ *   that may reach the client as a stream marker
+ *   xasl(in): root of the query
+ *   return: true if a column is marked
+ *   to_client(in): the rows go straight to the client and are not cached
+ *
+ * A column the query itself still compares (ORDER BY, DISTINCT, GROUP BY, analytic) keeps its value. The clone is
+ * reused by later executions, so the mark is cleared as well as set.
+ */
+bool
+qexec_set_internal_lob_stream_output (xasl_node * xasl, bool to_client)
+{
+  REGU_VARIABLE_LIST valp;
+  SORT_LIST *sort;
+  bool allowed;
+  bool marked_any = false;
+  int pos;
+
+  if (xasl == NULL || xasl->outptr_list == NULL)
+    {
+      return false;
+    }
+
+  allowed = (to_client && xasl->type == BUILDLIST_PROC && xasl->option != Q_DISTINCT
+	     && xasl->proc.buildlist.groupby_list == NULL && xasl->proc.buildlist.a_eval_list == NULL);
+
+  for (valp = xasl->outptr_list->valptrp, pos = 0; valp != NULL; valp = valp->next, pos++)
+    {
+      REGU_VARIABLE *regu = &valp->value;
+      bool mark = (allowed && (regu->type == TYPE_INARITH || regu->type == TYPE_OUTARITH)
+		   && (regu->value.arithptr->opcode == T_CLOB_TO_CHAR || regu->value.arithptr->opcode == T_BLOB_TO_BIT)
+		   && !REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_HIDDEN_COLUMN));
+
+      for (sort = xasl->orderby_list; mark && sort != NULL; sort = sort->next)
+	{
+	  if (sort->pos_descr.pos_no == pos)
+	    {
+	      mark = false;
+	    }
+	}
+
+      if (mark)
+	{
+	  REGU_VARIABLE_SET_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	  marked_any = true;
+	}
+      else
+	{
+	  REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	}
+    }
+
+  return marked_any;
+}
+
+/*
+ * qexec_set_internal_lob_pending_insert () - Mark the BFILE_TO_BLOB/CFILE_TO_CLOB columns of an INSERT ... SELECT
+ *   that go as they are into a BLOB/CLOB attribute: each hands the insert a pending marker naming its external file,
+ *   which the heap streams into the chain, instead of a value bounded by the DB_VALUE length
+ *   xasl(in): the INSERT_PROC whose aptr is about to run
+ *
+ * As qexec_set_internal_lob_stream_output (): a column the select still compares keeps its value, and so does one
+ * whose list the subquery cache shares or a remote sink or ON DUPLICATE KEY UPDATE reads. The clone is reused by
+ * later executions, so the mark is cleared as well as set.
+ */
+static void
+qexec_set_internal_lob_pending_insert (XASL_NODE * xasl)
+{
+  INSERT_PROC_NODE *insert = &xasl->proc.insert;
+  XASL_NODE *aptr = xasl->aptr_list;
+  REGU_VARIABLE_LIST valp;
+  SORT_LIST *sort;
+  bool allowed;
+  int pos;
+
+  if (aptr == NULL || aptr->outptr_list == NULL)
+    {
+      return;
+    }
+
+  allowed = (xasl->spec_list != NULL && aptr->type == BUILDLIST_PROC && !QEXEC_IS_SUBQUERY_CACHE (aptr)
+	     && aptr->option != Q_DISTINCT && aptr->proc.buildlist.groupby_list == NULL
+	     && aptr->proc.buildlist.a_eval_list == NULL && !insert->sink.is_remote && insert->odku == NULL
+	     && insert->att_domains != NULL && insert->value_types != NULL);
+
+  for (valp = aptr->outptr_list->valptrp, pos = 0; valp != NULL; valp = valp->next, pos++)
+    {
+      REGU_VARIABLE *regu = &valp->value;
+      /* the column qexec_execute_insert () reads into vals[k] */
+      int k = MAX (insert->num_default_expr, 0) + pos;
+      bool mark = (allowed && k < insert->num_vals && (regu->type == TYPE_INARITH || regu->type == TYPE_OUTARITH)
+		   && !REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_HIDDEN_COLUMN));
+
+      if (mark)
+	{
+	  OPERATOR_TYPE opcode = regu->value.arithptr->opcode;
+	  DB_TYPE lob_type = (opcode == T_BFILE_TO_BLOB) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
+
+	  mark = ((opcode == T_BFILE_TO_BLOB || opcode == T_CFILE_TO_CLOB) && insert->value_types[k] == lob_type
+		  && TP_DOMAIN_TYPE (insert->att_domains[k]) == lob_type);
+	}
+
+      for (sort = aptr->orderby_list; mark && sort != NULL; sort = sort->next)
+	{
+	  if (sort->pos_descr.pos_no == pos)
+	    {
+	      mark = false;
+	    }
+	}
+
+      if (mark)
+	{
+	  REGU_VARIABLE_SET_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	}
+      else
+	{
+	  REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_INTERNAL_LOB_STREAM);
+	}
+    }
+}
 
 /*
  * qexec_execute_query () -
@@ -39179,6 +39308,12 @@ qexec_schema_get_type_name_from_id (DB_TYPE id)
     case DB_TYPE_VARBIT:
       return "BIT VARYING";
 
+    case DB_TYPE_BFILE:
+      return "BFILE";
+
+    case DB_TYPE_CFILE:
+      return "CFILE";
+
     case DB_TYPE_BLOB:
       return "BLOB";
 
@@ -40090,10 +40225,10 @@ qexec_create_internal_classes (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INFO * quer
       OID_SET_NULL (&class_->prev_class_oid);
       class_->is_attr_info_inited = 0;
 
-      class_->num_lob_attrs = 0;
-      class_->lob_attr_ids = NULL;
-      class_->crt_del_lob_info = NULL;
-      class_->attr_info_has_lob = false;
+      class_->num_lobfile_attrs = 0;
+      class_->lobfile_attr_ids = NULL;
+      class_->crt_del_lobfile_info = NULL;
+      class_->attr_info_has_lobfile = false;
       class_->m_unique_stats.construct ();
       class_->extra_assign_reev_cnt = 0;
       class_->mvcc_extra_assign_reev = NULL;
@@ -40472,8 +40607,8 @@ qexec_upddel_setup_current_class (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INFO * q
 	  internal_class->class_hfid = &query_class->class_hfid[0];
 	  internal_class->subclass_idx = 0;
 
-	  internal_class->num_lob_attrs = 0;
-	  internal_class->lob_attr_ids = NULL;
+	  internal_class->num_lobfile_attrs = 0;
+	  internal_class->lobfile_attr_ids = NULL;
 	}
       else
 	{
@@ -40486,8 +40621,8 @@ qexec_upddel_setup_current_class (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INFO * q
 		  internal_class->class_hfid = &internal_class->context.partitions[i].class_hfid;
 		  internal_class->subclass_idx = 0;
 
-		  internal_class->num_lob_attrs = 0;
-		  internal_class->lob_attr_ids = NULL;
+		  internal_class->num_lobfile_attrs = 0;
+		  internal_class->lobfile_attr_ids = NULL;
 		  break;
 		}
 	    }
@@ -40504,15 +40639,15 @@ qexec_upddel_setup_current_class (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INFO * q
 	      internal_class->class_hfid = &query_class->class_hfid[i];
 	      internal_class->subclass_idx = i;
 
-	      if (query_class->num_lob_attrs && query_class->lob_attr_ids)
+	      if (query_class->num_lobfile_attrs && query_class->lobfile_attr_ids)
 		{
-		  internal_class->num_lob_attrs = query_class->num_lob_attrs[i];
-		  internal_class->lob_attr_ids = query_class->lob_attr_ids[i];
+		  internal_class->num_lobfile_attrs = query_class->num_lobfile_attrs[i];
+		  internal_class->lobfile_attr_ids = query_class->lobfile_attr_ids[i];
 		}
 	      else
 		{
-		  internal_class->num_lob_attrs = 0;
-		  internal_class->lob_attr_ids = NULL;
+		  internal_class->num_lobfile_attrs = 0;
+		  internal_class->lobfile_attr_ids = NULL;
 		}
 	      break;
 	    }

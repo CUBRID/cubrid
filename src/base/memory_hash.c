@@ -801,6 +801,31 @@ mht_valhash64 (const DB_VALUE * val)
       }
       break;
 
+    case DB_TYPE_BLOB:
+    case DB_TYPE_CLOB:
+      {
+	/* an internal LOB by the bytes of its value (its content, or the locator envelope it holds), under collation 0
+	 * (iso88591_bin) whatever collation the value carries:
+	 *   - a BLOB as a bit string: mr_cmpval_blob () compares its bytes (varbit_compare ()), and the hash leaves out
+	 *     the trailing NUL and space bytes that comparison counts, which only adds collisions
+	 *   - a CLOB, not a char type to tp_value_compare () nor to domain_compare_collation (), is compared under
+	 *     collation 0 (mr_cmpval_clob ()); its own collation (LANG_SYS_COLLATION, euckr_bin for one) could hash the
+	 *     strings that comparison finds equal apart
+	 *
+	 * Only the value's size is read: a BLOB's bytes need not end in a NUL (CBRD-26780) */
+	const char *str = db_get_string (val);
+	if (str != NULL)
+	  {
+	    int size = db_get_string_size (val);
+	    if (size < 0)
+	      {
+		size = (int) strlen (str);
+	      }
+	    hash = MHT2STR_COLL (LANG_COLL_ISO_BINARY, (unsigned char *) str, size);
+	  }
+      }
+      break;
+
     case DB_TYPE_ENUMERATION:
       hash = db_get_enum_short (val);
       break;
@@ -907,8 +932,8 @@ mht_valhash64 (const DB_VALUE * val)
       hash = GET_PTR_FOR_HASH (db_get_pointer (val));
       break;
 
-    case DB_TYPE_BLOB:
-    case DB_TYPE_CLOB:
+    case DB_TYPE_BFILE:
+    case DB_TYPE_CFILE:
       /* by the address of the DB_ELO, as mr_cmpval_elo () compares; db_get_elo () gives NULL for ELO_NULL */
       hash = GET_PTR_FOR_HASH (db_get_elo (val));
       break;
