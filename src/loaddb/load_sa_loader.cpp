@@ -81,6 +81,9 @@
 #include "work_space.h"
 #include "schema_system_catalog_constants.h"
 
+#include <algorithm>
+#include <string>
+
 #if !defined(SA_MODE)
 #error Does not belong to SA_MODE
 #endif
@@ -723,6 +726,10 @@ static void idmap_final (void);
 static int idmap_grow (int size);
 static int ldr_assign_class_id (DB_OBJECT *class_, int id);
 static DB_OBJECT *ldr_find_class (const char *class_name);
+static DB_OBJECT *ldr_find_class_by_name (const char *class_name);
+static DB_OBJECT *ldr_find_partitioned_table (DB_OBJECT *class_);
+static bool ldr_is_repartition_target (DB_OBJECT *table, const std::string &partition_name);
+static DB_OBJECT *ldr_lock_class (DB_OBJECT *class_);
 static int ldr_find_class_by_query (const char *name, char *buf, int buf_size);
 static DB_OBJECT *ldr_get_class_from_id (int id);
 static void ldr_clear_context (LDR_CONTEXT *context);
@@ -1753,8 +1760,185 @@ ldr_assign_class_id (DB_OBJECT *class_, int id)
  *   This uses the ldr_Hint* arrays global arrays. The lock that we require
  *   is setup once in ldr_init_loader().
  */
+/*
+ * ldr_find_class - find the class that the rows of a class name of the object file are loaded into
+ *    return: the class, NULL when there is none
+ *    class_name(in): a class name of the object file
+ *
+ * Note: Without --repartitioning, it is the class of the name. With it, when the class is a partition, or when the
+ *       name is missing and is the name of a partition (<table>__p__<partition>) of a table that exists, the rows are
+ *       loaded into that table instead, as in server_class_installer::locate_class (). A partitioned table routes
+ *       them to its partitions; a row of no partition fails. --repartitioning=LIST limits this to the tables of LIST
+ *       and to the partition names of LIST.
+ *       Unlike the server, the loader does not check a row against the partition of its name first: the server
+ *       searches all partitions for the row of a partition as well (partition_prune_insert ()).
+ */
 static DB_OBJECT *
 ldr_find_class (const char *class_name)
+{
+  static const char partition_infix[] = "__p__";
+  DB_OBJECT *class_ = NULL;
+  DB_OBJECT *target = NULL;
+  const char *found_name = NULL;
+
+  if (ldr_Current_context == NULL || ldr_Current_context->args == NULL || !ldr_Current_context->args->repartitioning)
+    {
+      return ldr_find_class_by_name (class_name);
+    }
+
+  class_ = ldr_find_class_by_name (class_name);
+  if (class_ != NULL)
+    {
+      target = ldr_find_partitioned_table (class_);
+      found_name = sm_get_ch_name (class_);
+      if (target != NULL && found_name != NULL && ldr_is_repartition_target (target, found_name))
+	{
+	  return ldr_lock_class (target);
+	}
+      return class_;
+    }
+
+  if (class_name == NULL || class_name[0] == '\0')
+    {
+      return NULL;
+    }
+
+  /* a missing name: the longest part before a "__p__" that names a class, since a table name may hold "__p__";
+   * searched in lower case, as the server searches the names it lowers */
+  std::vector<char> lower_buf (intl_identifier_lower_string_size (class_name) + 1);
+  intl_identifier_lower (class_name, lower_buf.data ());
+  const std::string name (lower_buf.data ());
+  const std::size_t dot = name.find ('.');
+  const std::size_t name_offset = (dot != std::string::npos) ? dot + 1 : 0;
+
+  for (std::size_t pos = name.rfind (partition_infix); pos != std::string::npos && pos > name_offset;
+       pos = name.rfind (partition_infix, pos - 1))
+    {
+      const std::string table_name = name.substr (0, pos);
+
+      er_clear ();
+      DB_OBJECT *table = ldr_find_class_by_name (table_name.c_str ());
+      if (table == NULL)
+	{
+	  continue;
+	}
+
+      found_name = sm_get_ch_name (table);
+      if (found_name == NULL)
+	{
+	  break;
+	}
+
+      /* the name --repartitioning=LIST gives the partition (see ldr_resolve_repartition_tables) */
+      const std::string partition_name = std::string (found_name) + name.substr (pos);
+
+      target = ldr_find_partitioned_table (table);
+      if (target == NULL)
+	{
+	  int partition_type = DB_NOT_PARTITIONED_CLASS;
+	  if (sm_partitioned_class_type (table, &partition_type, NULL, NULL) == NO_ERROR)
+	    {
+	      target = table;
+	    }
+	}
+
+      if (target != NULL && ldr_is_repartition_target (target, partition_name))
+	{
+	  /* the table itself was locked when it was found */
+	  return (target == table) ? table : ldr_lock_class (target);
+	}
+      break;
+    }
+
+  /* nothing to load the rows into: find the name again for the error of the name itself */
+  er_clear ();
+  return ldr_find_class_by_name (class_name);
+}
+
+/*
+ * ldr_find_partitioned_table - give the partitioned table of a partition
+ *    return: the partitioned table of class_, NULL when class_ is not a partition
+ *    class_(in): a class
+ */
+static DB_OBJECT *
+ldr_find_partitioned_table (DB_OBJECT *class_)
+{
+  int partition_type = DB_NOT_PARTITIONED_CLASS;
+  DB_OBJLIST *supers = NULL;
+
+  if (sm_partitioned_class_type (class_, &partition_type, NULL, NULL) != NO_ERROR
+      || partition_type != DB_PARTITION_CLASS)
+    {
+      return NULL;
+    }
+
+  supers = db_get_superclasses (class_);
+  if (supers == NULL || supers->op == NULL)
+    {
+      return NULL;
+    }
+
+  return supers->op;
+}
+
+/*
+ * ldr_is_repartition_target - tell whether --repartitioning applies to the rows of a class name of the object file
+ *    return: true when --repartitioning has no list, or lists the table or the partition name
+ *    table(in): the table that the rows would be loaded into
+ *    partition_name(in): the partition name of the class name, as --repartitioning=LIST names a partition
+ */
+static bool
+ldr_is_repartition_target (DB_OBJECT *table, const std::string &partition_name)
+{
+  const std::vector<std::string> &tables = ldr_Current_context->args->repartition_tables;
+  const std::vector<std::string> &partitions = ldr_Current_context->args->repartition_partitions;
+
+  if (tables.empty () && partitions.empty ())
+    {
+      return true;
+    }
+
+  /* load_db.c replaced the names of the list with the names of their classes */
+  if (std::find (partitions.begin (), partitions.end (), partition_name) != partitions.end ())
+    {
+      return true;
+    }
+
+  const char *table_name = sm_get_ch_name (table);
+  return table_name != NULL && std::find (tables.begin (), tables.end (), table_name) != tables.end ();
+}
+
+/*
+ * ldr_lock_class - take the lock of the loader on a class, as ldr_find_class_by_name () does on the class it finds
+ *    return: class_, NULL when it cannot be locked
+ *    class_(in): a class
+ */
+static DB_OBJECT *
+ldr_lock_class (DB_OBJECT *class_)
+{
+  const char *class_name = sm_get_ch_name (class_);
+  LC_FIND_CLASSNAME found = LC_CLASSNAME_ERROR;
+
+  if (class_name == NULL)
+    {
+      return NULL;
+    }
+
+  ldr_Hint_class_names[0] = class_name;
+  found = locator_lockhint_classes (1, ldr_Hint_class_names, ldr_Hint_locks, ldr_Hint_subclasses, ldr_Hint_flags, 1,
+				    NULL_LOCK);
+  ldr_Hint_class_names[0] = NULL;
+
+  return (found == LC_CLASSNAME_EXIST) ? class_ : NULL;
+}
+
+/*
+ * ldr_find_class_by_name - find and lock the class of a class name of the object file
+ *    return: the class, NULL when there is none
+ *    class_name(in): a class name
+ */
+static DB_OBJECT *
+ldr_find_class_by_name (const char *class_name)
 {
   DB_OBJECT *class_ = NULL;
   LC_FIND_CLASSNAME found = LC_CLASSNAME_EXIST;
