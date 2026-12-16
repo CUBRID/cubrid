@@ -3667,9 +3667,11 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	PT_NODE *temp;
 	bool is_user_schema_routine;
 
-	/* pt_bind_name_or_path_in_scope () frees node when it binds the name and a later check fails; classify first */
+	/* pt_bind_name_or_path_in_scope () frees node when it binds a qualified column such as ta.ca, and returns NULL if
+	 * a later outer join check fails, so decide whether node is a user schema routine call before the call */
 	is_user_schema_routine = (node->info.dot.arg1 != NULL && node->info.dot.arg2 != NULL
 				  && PT_CHECK_USER_SCHEMA_PROCEDURE_OR_FUNCTION (node));
+
 	temp = pt_bind_name_or_path_in_scope (parser, bind_arg, node);
 	if (temp)
 	  {
