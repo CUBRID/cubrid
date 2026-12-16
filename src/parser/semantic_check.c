@@ -165,6 +165,7 @@ static PT_NODE *pt_fold_union_internal (PARSER_CONTEXT * parser, PT_NODE * union
 					bool checked);
 static PT_FOLD_UNION_TARGET *pt_fold_union_targets (PARSER_CONTEXT * parser, PT_NODE * union_node, int *cnt);
 static bool pt_fold_union_collations_unite (PARSER_CONTEXT * parser, PT_NODE * union_node);
+static const char *pt_fold_union_null_name (PARSER_CONTEXT * parser, PT_NODE * col);
 static void pt_fold_union_conform (PARSER_CONTEXT * parser, PT_NODE * node, PT_FOLD_UNION_TARGET * target, int cnt);
 static bool pt_fold_union_is_kept_collate (PT_NODE * col);
 static const char *pt_set_operation_column_name (PARSER_CONTEXT * parser, PT_NODE * col, bool * printed);
@@ -21459,6 +21460,28 @@ pt_fold_union_collations_unite (PARSER_CONTEXT * parser, PT_NODE * union_node)
 }
 
 /*
+ * pt_fold_union_null_name - the title an untyped NULL column gives, which it keeps under the cast it takes
+ *
+ *  return : the title, in the parser's memory, or NULL
+ *  parser (in) : Parser context.
+ *  col (in) : the NULL column, without an alias
+ *
+ *  Note: the title of a column with no alias is its printed text (pt_get_node_title ()): under a cast the column
+ *	  would be titled with the text of the cast.
+ */
+static const char *
+pt_fold_union_null_name (PARSER_CONTEXT * parser, PT_NODE * col)
+{
+  const char *name = pt_set_operation_column_name (parser, col, NULL);
+
+  if (name == NULL)
+    {
+      name = parser_print_tree (parser, col);
+    }
+  return name;
+}
+
+/*
  * pt_fold_union_conform - give the columns of the node a checked set operation folded to the names, the domains and
  *			   the COLLATE of the columns of the set operation
  *
@@ -21480,8 +21503,61 @@ pt_fold_union_conform (PARSER_CONTEXT * parser, PT_NODE * node, PT_FOLD_UNION_TA
   PT_NODE *col, *prev = NULL, *cast;
   int i;
 
-  if (node->node_type != PT_SELECT || PT_IS_VALUE_QUERY (node))
+  if (node->node_type != PT_SELECT)
     {
+      return;
+    }
+
+  if (PT_IS_VALUE_QUERY (node))
+    {
+      /* a VALUES operand keeps the types of its rows (CBRD-28385), but an untyped NULL of a row takes the domain the
+       * other operand gives, as in a SELECT */
+      PT_NODE *row, *val, *prev_val;
+      const char *name;
+
+      for (row = node->info.query.q.select.list; row != NULL; row = row->next)
+	{
+	  for (val = row->info.node_list.list, prev_val = NULL, i = 0; val != NULL && i < cnt;
+	       prev_val = val, val = val->next, i++)
+	    {
+	      if (val->type_enum != PT_TYPE_NULL || target[i].type_enum == PT_TYPE_NULL
+		  || target[i].type_enum == PT_TYPE_OBJECT || target[i].data_type == NULL)
+		{
+		  continue;
+		}
+	      name = (val->alias_print == NULL) ? pt_fold_union_null_name (parser, val) : NULL;
+	      cast = pt_wrap_with_cast_op (parser, val, target[i].type_enum,
+					   target[i].data_type->info.data_type.precision,
+					   target[i].data_type->info.data_type.dec_precision, target[i].data_type);
+	      if (cast == NULL)
+		{
+		  return;
+		}
+	      /* the column keeps the name the NULL gave it */
+	      if (name != NULL)
+		{
+		  cast->alias_print = name;
+		}
+	      if (prev_val == NULL)
+		{
+		  row->info.node_list.list = cast;
+		  if (row == node->info.query.q.select.list && i == 0)
+		    {
+		      node->type_enum = cast->type_enum;
+		      if (node->data_type != NULL)
+			{
+			  parser_free_tree (parser, node->data_type);
+			}
+		      node->data_type = parser_copy_tree_list (parser, cast->data_type);
+		    }
+		}
+	      else
+		{
+		  prev_val->next = cast;
+		}
+	      val = cast;
+	    }
+	}
       return;
     }
 
@@ -21494,9 +21570,16 @@ pt_fold_union_conform (PARSER_CONTEXT * parser, PT_NODE * node, PT_FOLD_UNION_TA
       if (col->type_enum == PT_TYPE_NULL && target[i].type_enum != PT_TYPE_NULL
 	  && target[i].type_enum != PT_TYPE_OBJECT && target[i].data_type != NULL)
 	{
+	  const char *name = (col->alias_print == NULL) ? pt_fold_union_null_name (parser, col) : NULL;
+
 	  cast = pt_wrap_with_cast_op (parser, col, target[i].type_enum,
 				       target[i].data_type->info.data_type.precision,
 				       target[i].data_type->info.data_type.dec_precision, target[i].data_type);
+	  /* the column keeps the name the NULL gave it */
+	  if (cast != NULL && name != NULL)
+	    {
+	      cast->alias_print = name;
+	    }
 	}
       else if (target[i].explicit_coll && PT_HAS_COLLATION (col->type_enum) && !PT_HAS_COLLATION_MODIFIER (col)
 	       && col->data_type != NULL && col->data_type->info.data_type.collation_id != target[i].coll_id)
