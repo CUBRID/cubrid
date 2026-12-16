@@ -124,7 +124,7 @@ struct load_args
   int ovf_dir_count;
   int ovf_dir_capacity;
   /*
-   * The fields below serve the parallel shard build (shard_put).  An ordinary CREATE INDEX
+   * The fields below serve the parallel shard build (shard_put).  A serial put
    * still maintains some of them, but only as write-only bookkeeping: it leaves provider == NULL, worker_idx == -1,
    * new_page_fn == bt_load_new_page_serial and px_outcome == BT_PX_NOT_ATTEMPTED, and never has the report_* values
    * consumed, because only bt_load_px_join_finalize () reads them.  Code that runs on both paths must therefore not
@@ -136,7 +136,7 @@ struct load_args
   MVCCID build_mvccid;
 
   SORT_ARGS *sort_args;		/* Leader's sort arguments; read by the parallel join to build the non-leaf levels. */
-  BT_LOAD_PROVIDER *provider;	/* Shared page provider of the parallel build; NULL on the ordinary path. */
+  BT_LOAD_PROVIDER *provider;	/* Shared page provider of the parallel build; NULL on a serial put. */
   int worker_idx;		/* Shard index of this worker; -1 for the transaction thread (serial or px leader). */
   /* Vacuum notifications a shard worker made and has not mailed yet: a chain through LOG_PRIOR_NODE.next, oldest
    * first, mailed as one when it reaches BT_LOAD_MAIL_CHAIN records and when the worker ends. */
