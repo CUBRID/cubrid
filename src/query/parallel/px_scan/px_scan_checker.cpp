@@ -1465,6 +1465,7 @@ namespace parallel_scan
 
     /* ORDER BY decides the output order of such a block, whatever the order of its input rows */
     const bool sorts_own_output = arg->type == BUILDLIST_PROC && arg->orderby_list != nullptr && !has_instnum
+				  && !XASL_IS_FLAGED (arg, XASL_SKIP_ORDERBY_LIST)
 				  && arg->proc.buildlist.groupby_list == nullptr && arg->proc.buildlist.a_eval_list == nullptr;
 
     /* the check of the block alone, before its statement is checked, takes its rows as read in no order */
@@ -1486,7 +1487,8 @@ namespace parallel_scan
 		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
 	      }
 	    if (specp->type == TARGET_LIST
-		&& (block_list_spec || (block_ordered_list && is_ordered_list_source (specp->s.list_node.xasl_node))))
+		&& (block_list_spec
+		    || (block_ordered_list && !sorts_own_output && is_ordered_list_source (specp->s.list_node.xasl_node))))
 	      {
 		ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
 	      }
