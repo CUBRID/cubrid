@@ -4819,6 +4819,23 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
       n_atts++;
     }
 
+  if (do_histogram == DO_HISTOGRAM_DROP && n_atts > 0)
+    {
+      /* one request tells whether any column has a row; without one the loop would ask the server once to three
+       * times per column for nothing (CBRD-28750) */
+      bool has_histogram = false;
+
+      error = sm_class_has_histograms (obj, &has_histogram);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      if (!has_histogram)
+	{
+	  n_atts = 0;
+	}
+    }
+
   /* Walk the attributes by position, re-reading the list each time, and keep the name in a
    * local buffer: the calls in the body are server round trips and one of them DECACHES the
    * class -- sm_add_histogram () rolls its insert back to its own savepoint when another
