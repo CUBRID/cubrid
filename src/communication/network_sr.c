@@ -237,7 +237,7 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LC_FETCHALL];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = slocator_fetch_all;
-  req_p->min_request_size = OR_HFID_SIZE + OR_OID_SIZE * 2 + OR_INT_SIZE * 9;
+  req_p->min_request_size = OR_HFID_SIZE + OR_OID_SIZE * 2 + OR_INT_SIZE * 10;
 
   req_p = &net_Requests[NET_SERVER_LC_FETCH_LOCKSET];
   req_p->action_attribute = IN_TRANSACTION;
