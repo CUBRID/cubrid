@@ -593,6 +593,8 @@ tla_path_items(test_master_adopt_paths CBRD-27430-admission AdmissionPush)
 tla_path_items(test_master_adopt_paths CBRD-27430-B3 HaGate)
 tla_path_items(test_master_adopt_paths CBRD-27430-B1a Handoff)
 tla_path_items(test_master_adopt_paths CBRD-27430-B1b AutoSession)
+# ReadAhead (#726): the read-ahead of a folded session's read_buffer (), the same binary
+tla_path_items(test_master_adopt_paths CBRD-27430-readahead ReadAhead)
 # HaNotice (I12): the HA idle close, the server's verdict after the broker's ack, AUTO and ON sessions
 tla_path_items(test_master_adopt_paths CBRD-27430-I12 HaNotice)
 
@@ -614,7 +616,7 @@ set_tests_properties(tla_remote_cleanup_db PROPERTIES FIXTURES_CLEANUP REMOTE_PA
   TIMEOUT 60 LABELS "tla;CBRD-27430-remote")
 get_property(remote_tests DIRECTORY PROPERTY TESTS)
 foreach(remote_test IN LISTS remote_tests)
-  if(remote_test MATCHES "^tla_(MasterAdopt|RemoteChannel|RemoteAdmit|AdmissionPush|HaGate|Handoff|AutoSession|HaNotice)")
+  if(remote_test MATCHES "^tla_(MasterAdopt|RemoteChannel|RemoteAdmit|AdmissionPush|HaGate|Handoff|AutoSession|HaNotice|ReadAhead)")
     set_property(TEST ${remote_test} APPEND PROPERTY ENVIRONMENT
       "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/remotepathsdb" "REMOTE_PATHS_DB=remotepathsdb")
     # both fixtures: with the users step's alone, ctest may drop the database once that step is done

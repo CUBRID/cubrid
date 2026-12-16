@@ -126,6 +126,8 @@ extern bool bridge_brd_restart (void);
 extern int bridge_session_remove_expired_sessions (THREAD_ENTRY * thread_p);
 extern void bridge_css_seats_reset (int max_clients, int reserved_dba_clients);
 extern void bridge_css_seats (int *normal, int *admin, int *reserve, int *admitted);
+// cas_network.c, under CUBRID_UNIT_TEST_ENABLED: the bytes the calling thread's read-ahead holds
+extern int bridge_net_read_ahead_held (void);
 
 namespace
 {
@@ -271,6 +273,26 @@ namespace
     return false;
   }
 
+  // ReadAhead (#726): only its sites park; the other specs' sessions never stop at the read's sites
+  bool g_readahead = false;
+
+  bool readahead_site (const char *site)
+  {
+    static const char *const sites[] =
+    {
+      "drv.sess.start", "drv.sess.top", "adopt.auto.idle", "adopt.auto.begin", "adopt.auto.exit", "cas.read.ahead",
+      "cas.read.poll", "cas.read.read", "drv.thread.reset"
+    };
+    for (const char *s : sites)
+      {
+	if (strcmp (site, s) == 0)
+	  {
+	    return true;
+	  }
+      }
+    return false;
+  }
+
   // HaNotice (I12): its own sites never park for the other specs
   bool g_i12 = false;
 
@@ -282,6 +304,10 @@ namespace
 
   bool mapped (const char *site)
   {
+    if (g_readahead)
+      {
+	return readahead_site (site);
+      }
     if (!g_i12 && i12_site (site))
       {
 	return false;
@@ -5724,6 +5750,394 @@ namespace
       std::string m_setup;
   };
 
+  /*
+   * ReadAhead (docs/tla/CBRD-27430-readahead): the read-ahead of a folded session's read_buffer (). The broker of
+   * broker_direct.cpp is AUTO; the session thread's read-ahead holds 20 bytes (CUBRID_UNIT_TEST_READ_AHEAD_SIZE: the
+   * model's CAP of 5 units of 4 bytes). The driver of connection c is a loopback connection whose bytes the test
+   * writes as the path's SendReq steps give them: request r is its 8-byte header and an END_TRAN commit whose argument
+   * pads the body to the model's Body[r] units (BodyMain, <<3, 5>>, or a recorded run's <<3, 5, 3>>). Actors: the
+   * dispatcher "dp"; the session thread, named "s<c>" at drv.sess.start of connection c (one pool thread serves both
+   * connections, which the test checks).
+   * Yield is a broker reset, handle_reset's pass, which the channel thread runs free. Compared after every step: the
+   * bytes the session thread's read-ahead holds (bq) and the session's AUTO state (st).
+   */
+  class read_ahead_driver
+  {
+    public:
+      explicit read_ahead_driver (const model_path::path &p)
+	: m_path (p)
+	, m_dp (new model_path::actor ("dp"))
+      {
+	m_listen = loopback_listener (m_port);
+	g_broker_shm->keep_connection = KEEP_CON_AUTO;
+	prm_set_integer_value (PRM_ID_TCP_CONNECTION_TIMEOUT, 1);
+	// a path with the session timeout's end (a recorded run's Fail) times out in a second
+	for (const model_path::step &st : p.steps)
+	  {
+	    if (st.action == "Fail")
+	      {
+		g_broker_shm->session_timeout = 1;
+	      }
+	  }
+	m_nr = std::atoi (p.constant ("NR").c_str ());
+	m_ok = m_listen >= 0 && g_broker && (m_nr == 2 || m_nr == 3) && p.constant ("HS") == "2"
+	       && p.constant ("CAP") == "5" && p.constant ("Tool") == "{}"
+	       && cubconn::adoption::start (database ()) == NO_ERROR;
+	bridge_css_seats_reset (2, 0);
+	m_ok = m_ok && connect (1, m_setup);
+      }
+
+      ~read_ahead_driver ()
+      {
+	g_broker_shm->session_timeout = 300;
+	sched ().uninstall ();
+	shut (m_client);
+	shut (m_listen);
+	m_dp.reset ();
+	cubconn::adoption::stop ();
+      }
+
+      std::size_t follow (std::string &why)
+      {
+	std::size_t i;
+	if (!m_ok)
+	  {
+	    why = " the adoption manager, the broker or the first connection could not be set up:" + m_setup;
+	    return 0;
+	  }
+	for (i = 1; i < m_path.steps.size (); i++)
+	  {
+	    if (getenv ("MODEL_PATH_TRACE") != NULL)
+	      {
+		std::cerr << "step " << m_path.steps[i].n << " " << m_path.steps[i].action << std::endl;
+	      }
+	    if (!take (i, why) || !compare (m_path.steps[i].state, why))
+	      {
+		break;
+	      }
+	  }
+	return i;
+      }
+
+      bool invariants_hold (std::string &which)
+      {
+	(void) which;
+	return true;		// the model's invariants are over ghosts the code does not hold
+      }
+
+    private:
+      static model_path::scheduler &sched ()
+      {
+	return model_path::scheduler::instance ();
+      }
+
+      static constexpr std::chrono::milliseconds BLOCKS { 300 };
+
+      static void shut (int &fd)
+      {
+	if (fd >= 0)
+	  {
+	    close (fd);
+	    fd = -1;
+	  }
+      }
+
+      // one reply of the session: a length, the CAS info, the body
+      static bool read_reply (int fd)
+      {
+	struct timeval limit = { 3, 0 };
+	(void) setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof (limit));
+	uint32_t n = 0;
+	if (recv (fd, &n, 4, MSG_WAITALL) != 4)
+	  {
+	    return false;
+	  }
+	std::string body (4 + ntohl (n), '\0');
+	return recv (fd, &body[0], body.size (), MSG_WAITALL) == (ssize_t) body.size ();
+      }
+
+      // request r of a connection: the header, then END_TRAN commit with its argument padded to Body[r] units
+      static std::string request (int body_units)
+      {
+	const std::size_t body_size = 4 * (std::size_t) body_units;
+	const std::size_t arg_size = body_size - 1 - 4;
+	std::string body (1, (char) CAS_FC_END_TRAN);
+	const uint32_t n = htonl ((uint32_t) arg_size);
+	body.append ((const char *) &n, 4);
+	body.push_back ((char) CCI_TRAN_COMMIT);
+	body.append (arg_size - 1, '\0');
+	std::string frame (8, '\0');
+	const uint32_t size = htonl ((uint32_t) body.size ());
+	memcpy (&frame[0], &size, 4);
+	return frame + body;
+      }
+
+      // connection c: a driver's connection dispatched to the server, its login, the session thread at the loop's top
+      bool connect (int c, std::string &why)
+      {
+	int server_end = -1;
+	if (!connect_tool (m_listen, m_port, m_client, server_end))
+	  {
+	    why = " the driver could not connect";
+	    return false;
+	  }
+	struct sockaddr_in local;
+	socklen_t len = sizeof (local);
+	(void) getsockname (m_client, (struct sockaddr *) &local, &len);
+	m_client_port = ntohs (local.sin_port);
+	char info[cubconn::adoption::DRIVER_DB_INFO_SIZE];
+	memset (info, 0, sizeof (info));
+	memcpy (info, database (), std::min<std::size_t> (strlen (database ()), 31));
+	memcpy (info + 32, "dba", 3);
+	memcpy (info + 64, "r705pw", 6);
+	memset (&m_node, 0, sizeof (m_node));
+	m_node.id = 3000 + c;
+	m_node.clt_sock_fd = server_end;
+	m_node.ip_addr[0] = 127;
+	m_node.ip_addr[3] = 1;
+	m_node.port = (unsigned short) m_client_port;
+	memcpy (m_node.driver_info, "CUBRK", 5);
+	m_node.driver_info[5] = 1;	// CAS_CLIENT_CCI
+	m_node.driver_info[6] = (char) (0x40 | 13);	// CAS_PROTO_INDICATOR | the protocol
+	m_node.driver_info[7] = (char) (0x80 | 0x40);	// BROKER_RENEWED_ERROR_CODE | BROKER_SUPPORT_HOLDABLE_RESULT
+	if (!bridge_brd_queue_job (m_node.id, info))
+	  {
+	    why = " the broker did not queue the job";
+	    return false;
+	  }
+	m_name = "s" + std::to_string (c);
+	expect_thread (g_session_names, m_name);
+	T_MAX_HEAP_NODE *np = &m_node;
+	if (m_dp->post ([np] { brd_dispatch_job (np); }, std::chrono::seconds (10)) != model_path::scheduler::IDLE)
+	  {
+	    why = " the dispatch did not end";
+	    return false;
+	  }
+	m_at = sched ().site_of (m_name, std::chrono::seconds (10));
+	if (m_at != "drv.sess.start")
+	  {
+	    why = " " + m_name + " is at '" + m_at + "', not at drv.sess.start";
+	    return false;
+	  }
+	// the login: the connect reply goes out on the way to the request loop's top
+	m_at = sched ().advance (m_name, std::chrono::seconds (20));
+	m_used = true;
+	if (m_at != "drv.sess.top" || !read_reply (m_client))
+	  {
+	    why = " " + m_name + " is at '" + m_at + "' after the login, not at drv.sess.top with the connect reply sent";
+	    return false;
+	  }
+	// BodyMain <<3, 5>>, or a recorded run's BodyTrace <<3, 5, 3>>
+	m_stream = request (3) + request (5) + (m_nr == 3 ? request (3) : std::string ());
+	m_sent = 0;
+	return true;
+      }
+
+      // the thread's next site is the one that ends the step; a site the thread reached in an earlier step without a
+      // site of its own (Top outside a transaction's end) ends this one
+      bool step_to (const char *site, std::string &why)
+      {
+	if (m_used)
+	  {
+	    m_at = sched ().advance (m_name, std::chrono::seconds (5));
+	  }
+	m_used = true;
+	if (m_at != site)
+	  {
+	    why = " " + m_name + " is at '" + m_at + "', not at " + site;
+	    return false;
+	  }
+	return true;
+      }
+
+      long tid_of (const std::string &name)
+      {
+	std::lock_guard<std::mutex> lock (g_names_mutex);
+	return g_tids.count (name) != 0 ? g_tids[name] : -1;
+      }
+
+      bool take (std::size_t i, std::string &why)
+      {
+	const model_path::step &step = m_path.steps[i];
+	const std::map<std::string, std::string> &from = m_path.steps[i - 1].state, &to = step.state;
+	// a recorded run's unlogged step: the driver's close or its send
+	const std::string a = step.action != "Hidden" ? step.action : to.at ("closed") != from.at ("closed") ? "ClientClose"
+			      : "SendReq";
+
+	// the driver
+	if (a == "SendReq")
+	  {
+	    const std::size_t k = 4 * (std::size_t) (std::atoi (to.at ("snt").c_str ()) - std::atoi (from.at ("snt").c_str ()));
+	    if (m_sent + k > m_stream.size ()
+		|| send (m_client, m_stream.data () + m_sent, k, MSG_NOSIGNAL) != (ssize_t) k)
+	      {
+		why = " the driver could not send its next " + std::to_string (k) + " bytes";
+		return false;
+	      }
+	    m_sent += k;
+	    return true;
+	  }
+	if (a == "ClientClose")
+	  {
+	    (void) shutdown (m_client, SHUT_WR);
+	    return true;
+	  }
+	// a broker reset: handle_reset yields the idle session and wakes it
+	if (a == "Yield")
+	  {
+	    bridge_brd_reset_broker ();
+	    for (int tries = 0; tries < 500; tries++)
+	      {
+		if (cubconn::adoption::bridge_adoption_auto_state (m_client_port) == 2)
+		  {
+		    return true;
+		  }
+		usleep (10 * 1000);
+	      }
+	    why = " the broker reset did not yield the session";
+	    return false;
+	  }
+
+	// the session thread
+	if (a == "Top")
+	  {
+	    if (to.at ("st") == "idle")
+	      {
+		return step_to ("adopt.auto.idle", why);
+	      }
+	    // inside a transaction: the thread goes on to the read's first site, which ends the next step
+	    m_at = sched ().advance (m_name, std::chrono::seconds (5));
+	    m_used = false;
+	    return true;
+	  }
+	if (a == "Serve")
+	  {
+	    return step_to ("cas.read.ahead", why);
+	  }
+	if (a == "EnterPoll")
+	  {
+	    return step_to ("cas.read.poll", why);
+	  }
+	if (a == "PollData" || a == "PollEof")
+	  {
+	    return step_to ("cas.read.read", why);
+	  }
+	// the poll ends on the wake descriptor of the yielded session, or on the session timeout: the read fails and the
+	// thread goes on to registry_auto_begin_request (a header's read) or to the request's end, sites of the Reset
+	if (a == "PollWake" || a == "Fail")
+	  {
+	    m_at = sched ().advance (m_name, std::chrono::seconds (10));
+	    m_used = false;
+	    if (m_at != "adopt.auto.begin" && m_at != "adopt.auto.exit")
+	      {
+		why = " " + m_name + " is at '" + m_at + "' after the failed read";
+		return false;
+	      }
+	    return true;
+	  }
+	if (a == "Begin")
+	  {
+	    if (!step_to ("adopt.auto.begin", why))
+	      {
+		return false;
+	      }
+	    // refused: the connection ends as CHANGE CLIENT, through registry_auto_finish
+	    return to.at ("pc") != "end" || step_to ("adopt.auto.exit", why);
+	  }
+	if (a == "Exec")
+	  {
+	    if (!step_to ("drv.sess.top", why))
+	      {
+		return false;
+	      }
+	    if (!read_reply (m_client))
+	      {
+		why = " no reply to request " + from.at ("r");
+		return false;
+	      }
+	    return true;
+	  }
+	if (a == "Reset")
+	  {
+	    // the connection's end: the retire, then the thread's reset (net_session_reset)
+	    std::string site = m_used ? sched ().advance (m_name, std::chrono::seconds (10)) : m_at;
+	    while (site == "adopt.auto.begin" || site == "adopt.auto.exit")
+	      {
+		site = sched ().advance (m_name, std::chrono::seconds (10));
+	      }
+	    m_at = site;
+	    m_used = true;
+	    if (site != "drv.thread.reset")
+	      {
+		why = " " + m_name + " is at '" + site + "', not at drv.thread.reset";
+		return false;
+	      }
+	    if (to.at ("pc") == "done")
+	      {
+		return true;
+	      }
+	    // the next connection, on the same pool thread
+	    const std::string before = m_name;
+	    (void) sched ().advance (m_name, BLOCKS);
+	    shut (m_client);
+	    if (!connect (std::atoi (to.at ("c").c_str ()), why))
+	      {
+		return false;
+	      }
+	    if (tid_of (before) != tid_of (m_name))
+	      {
+		why = " connection " + to.at ("c") + " runs on another thread than the one before it";
+		return false;
+	      }
+	    return true;
+	  }
+
+	why = " " + a + " is not driven";
+	return false;
+      }
+
+      bool compare (const std::map<std::string, std::string> &to, std::string &why)
+      {
+	if (to.at ("pc") == "done")
+	  {
+	    return true;
+	  }
+	if (to.at ("pc") != "end")
+	  {
+	    static const char *const names[] = { "busy", "idle", "yielded", "closing" };
+	    const int code = cubconn::adoption::bridge_adoption_auto_state (m_client_port);
+	    const std::string got = code < 0 || code > 3 ? "none" : names[code];
+	    if (got != to.at ("st"))
+	      {
+		why = " the session is " + got + ", the model's " + to.at ("st");
+		return false;
+	      }
+	  }
+	// what the thread's read-ahead holds, read in its own thread at its site
+	int held = -1;
+	(void) sched ().inject (m_name, [&held] { held = bridge_net_read_ahead_held (); });
+	if (held != 4 * std::atoi (to.at ("bq").c_str ()))
+	  {
+	    why = " the read-ahead holds " + std::to_string (held) + " bytes, the model's " + std::to_string (4 * std::atoi (to.at ("bq").c_str ()));
+	    return false;
+	  }
+	return true;
+      }
+
+      const model_path::path &m_path;
+      std::unique_ptr<model_path::actor> m_dp;
+      T_MAX_HEAP_NODE m_node;
+      std::string m_name;	// the session thread's name for the current connection
+      std::string m_at;		// the site it is parked at
+      bool m_used = true;	// that site ended a step already
+      std::string m_stream;	// the bytes the driver sends on the current connection
+      std::size_t m_sent = 0;
+      int m_nr = 0;
+      int m_listen = -1, m_port = 0, m_client = -1, m_client_port = 0;
+      bool m_ok = false;
+      std::string m_setup;
+  };
+
 TEST (MasterAdoptPath, Follow)
 {
   model_path::path p = model_path::load (g_path_file);
@@ -5752,7 +6166,13 @@ TEST (MasterAdoptPath, Follow)
       setenv ("CUBRID_UNIT_TEST_SESSION_STATE_TIMEOUT", "1", 1);
     }
   g_i12 = p.cfg.compare (0, 8, "HaNotice") == 0;
-  if (p.cfg.compare (0, 13, "AdmissionPush") == 0 || g_b1a || g_b1b || g_i12)
+  g_readahead = p.cfg.compare (0, 9, "ReadAhead") == 0;
+  if (g_readahead)
+    {
+      // the model's read-ahead of 5 units of 4 bytes
+      setenv ("CUBRID_UNIT_TEST_READ_AHEAD_SIZE", "20", 1);
+    }
+  if (p.cfg.compare (0, 13, "AdmissionPush") == 0 || g_b1a || g_b1b || g_i12 || g_readahead)
     {
       ASSERT_EQ (er_init (NULL, ER_NEVER_EXIT), NO_ERROR);
       ASSERT_TRUE (start_broker ())
@@ -5782,7 +6202,14 @@ TEST (MasterAdoptPath, Follow)
 	  std::cerr << model_path::scheduler::instance ().describe () << std::flush;
 	}
     };
-    if (g_b1b)
+    if (g_readahead)
+      {
+	read_ahead_driver d (p);
+	followed = d.follow (why);
+	holds = d.invariants_hold (inv);
+	say_left ();
+      }
+    else if (g_b1b)
       {
 	std::unique_ptr<auto_session_driver> d (new auto_session_driver (p));
 	followed = d->follow (why);

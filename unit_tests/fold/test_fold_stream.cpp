@@ -242,15 +242,58 @@ namespace
 	m_socket.close ();
       }
 
+      // the next requests go out together, in one packet, at flush (), which returns their answers in order (#726)
+      void hold ()
+      {
+	m_held.clear ();
+	m_holding = true;
+      }
+
+      std::vector<answer> flush ()
+      {
+	std::vector<answer> out;
+	const std::size_t n = m_held_count;
+	m_holding = false;
+	m_held_count = 0;
+	m_socket.send (m_held);
+	for (std::size_t i = 0; i < n; i++)
+	  {
+	    out.push_back (take ());
+	  }
+	return out;
+      }
+
+      // the count of the last answer of an upload's END or FINAL chunk
+      long long last_count () const
+      {
+	return get_be64 (m_reply, 4);
+      }
+
     private:
       int m_port;
       uint32_t m_token = 0;
       wire::connection m_socket;
       std::string m_reply;
+      bool m_holding = false;
+      std::string m_held;
+      std::size_t m_held_count = 0;
 
       answer request (const std::string &body)
       {
-	m_socket.send (wire::be32 ((uint32_t) body.size ()) + std::string ("\x00\xff\xff\xff", 4) + body);
+	const std::string frame = wire::be32 ((uint32_t) body.size ()) + std::string ("\x00\xff\xff\xff", 4) + body;
+	if (m_holding)
+	  {
+	    m_held += frame;
+	    m_held_count++;
+	    m_reply.assign (24, '\0');
+	    return answer ();
+	  }
+	m_socket.send (frame);
+	return take ();
+      }
+
+      answer take ()
+      {
 	const std::string head = m_socket.read (8);
 	m_reply = m_socket.read (wire::get_be32 (head, 0));
 	answer a;
@@ -329,6 +372,30 @@ TEST (FoldStreamUpload, Lifecycle)
   EXPECT_TRUE (a.code == 0 && a.count == 8 && !a.upload_open) << a.code << " " << a.count;
   a = c.end_tran ();
   EXPECT_TRUE (a.code == 0 && !a.in_tran);
+  NO_THROW_END
+}
+
+// An upload's requests in one packet: they wait in the session's read-ahead and run in order (#726).
+TEST (FoldStreamUpload, RequestsInOnePacket)
+{
+  NO_THROW_BEGIN
+  stream_client c;
+  EXPECT_EQ (c.end_tran ().code, 0);
+  c.hold ();
+  (void) c.init (KIND_ECHO_UP, upload_cfg (), 0, "ab");
+  (void) c.send_data ("cde");
+  (void) c.send_data (std::string (20 * 1024, 'x'));
+  (void) c.send_data ("f");
+  (void) c.end ();
+  const std::vector<answer> answers = c.flush ();
+  ASSERT_EQ (answers.size (), 5u);
+  for (std::size_t i = 0; i < 4; i++)
+    {
+      EXPECT_TRUE (answers[i].code == 0 && answers[i].upload_open) << i << " " << answers[i].code;
+    }
+  EXPECT_TRUE (answers[4].code == 0 && !answers[4].upload_open) << answers[4].code;
+  EXPECT_EQ (c.last_count (), 2 + 3 + 20 * 1024 + 1);
+  EXPECT_EQ (c.end_tran ().code, 0);
   NO_THROW_END
 }
 

@@ -221,6 +221,13 @@ fold_item(test_fold_keep_connection_busy_timeout test_fold_keep_connection 60 "F
 fold_item(test_fold_keep_connection_busy_default test_fold_keep_connection 60 "FoldKeepConnection.BusyServerConnectTimesOutAtDefaultConnectTimeout")
 fold_item(test_fold_keep_connection_busy_tls test_fold_keep_connection 60 "FoldKeepConnection.BusyServerTlsConnectTimesOutWaitingForTheAck")
 
+# A session reads a request's header and body with one read (#726): test_fold_read_ahead.cpp (the stream's requests
+# in one packet: test_fold_stream_upload)
+fold_binary(test_fold_read_ahead CCI)
+fold_item(test_fold_read_ahead_boundaries test_fold_read_ahead 60 "FoldReadAhead.RequestInOnePacket:FoldReadAhead.RequestByteByByte:FoldReadAhead.TwoRequestsInOnePacket:FoldReadAhead.BodyPastSixtyFourKilobytes")
+fold_item(test_fold_read_ahead_ends test_fold_read_ahead 60 "FoldReadAhead.BytesLeftAtTheEndGoWithTheConnection:FoldReadAhead.PeerClosesInTheMiddleOfARequest:FoldReadAhead.SessionTimeoutInTheMiddleOfABody")
+fold_item(test_fold_read_ahead_tls test_fold_read_ahead 60 "FoldReadAhead.TlsSessionRunsStatements")
+
 # KEEP_CONNECTION=ON: a broker reset keeps the session, a socket failure, KILL TRANSACTION and SESSION_TIMEOUT end it,
 # as a CAS of develop: test_fold_keep_on.cpp (the JDBC driver's reconnect: java/KeepOn.java)
 fold_binary(test_fold_keep_on)

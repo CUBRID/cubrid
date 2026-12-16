@@ -1,0 +1,13 @@
+diff --git a/src/broker/cas_conn_helpers.c b/src/broker/cas_conn_helpers.c
+index c1fd8f297f..5bd1f8398e 100644
+--- a/src/broker/cas_conn_helpers.c
++++ b/src/broker/cas_conn_helpers.c
+@@ -286,7 +286,7 @@ net_read_int_keep_con_auto (SOCKET clt_sock_fd, MSG_HEADER * client_msg_header,
+ #if defined (SERVER_MODE)
+   /* a request that arrived after the session was yielded must not run: the connection ends as CHANGE CLIENT
+    * and the driver sends it again on its next connection */
+-  if (!cubconn::adoption::registry_auto_begin_request ())
++  if (!cubconn::adoption::registry_auto_begin_request () && false)
+     {
+       as_info->con_status = CON_STATUS_CLOSE_AND_CONNECT;
+     }
