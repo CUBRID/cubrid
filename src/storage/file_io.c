@@ -4227,6 +4227,7 @@ fileio_synchronize_directory (THREAD_ENTRY * thread_p, const char *label)
   fd = fileio_open (path, O_RDONLY, FILEIO_DISK_PROTECTION_MODE);
   if (fd == NULL_VOLDES)
     {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, path);
       return ER_FAILED;
     }
   if (fileio_synchronize (thread_p, fd, path, true) == NULL_VOLDES)
@@ -4778,7 +4779,8 @@ fileio_rename (VOLID vol_id, const char *old_label_p, const char *new_label_p)
 #if defined(CUBRID_DEBUG)
   if (fileio_get_volume_descriptor (vol_id) != NULL_VOLDES)
     {
-      er_log_debug (ARG_FILE_LINE, "io_rename: SYSTEM ERROR..The volume %s must be dismounted to rename a volume...");
+      er_log_debug (ARG_FILE_LINE, "io_rename: SYSTEM ERROR..The volume %s must be dismounted to rename a volume...",
+		    old_label_p);
       return NULL;
     }
 #endif /* CUBRID_DEBUG */

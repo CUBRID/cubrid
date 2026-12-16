@@ -321,12 +321,12 @@ backupdb (UTIL_FUNCTION_ARG * arg)
 
   if (separate_keys)
     {
-      util_log_write_warnstr (msgcat_message
+      util_log_write_warnstr ("%s", msgcat_message
 			      (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_BACKUPDB, BACKUPDB_USING_SEPARATE_KEYS));
     }
   else
     {
-      util_log_write_warnstr (msgcat_message
+      util_log_write_warnstr ("%s", msgcat_message
 			      (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_BACKUPDB, BACKUPDB_NOT_USING_SEPARATE_KEYS));
     }
 
@@ -1222,8 +1222,8 @@ spacedb (UTIL_FUNCTION_ARG * arg)
 
   if (!summarize)
     {
-      fprintf (outfp, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SPACEDB, SPACEDB_OUTPUT_TITLE_LOB),
-	       boot_get_lob_path ());
+      fprintf (outfp, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SPACEDB, SPACEDB_OUTPUT_TITLE_LOBFILE),
+	       boot_get_lobfile_path ());
     }
 
   db_shutdown ();
