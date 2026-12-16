@@ -8598,36 +8598,19 @@ vacuum_find_last_mvcc_op_log_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * start
 }
 
 /*
- * vacuum_notify_server_crashed () - Notify vacuum that server has crashed and that recovery is running. After
- *				     recovery, when vacuum data is being loaded, vacuum will also recover the
- *				     block data buffer that had not been saved to vacuum data before crash.
- *				     The recovery LSA argument is used in case no MVCC operation log record is found
- *				     during recovery.
+ * vacuum_set_recovery_lsa () - Save the LSA where vacuum starts its search for the lost block data when recovery finds
+ *				no MVCC op log record: the recovery starting LSA, or a vacuum complete record
+ *				(RVVAC_COMPLETE) that recovery redid. Every MVCC op log record before a vacuum complete
+ *				record is vacuumed, so the search must not go past it. Only the boot thread calls it,
+ *				before the vacuum threads exist.
  *
- * return	     : Void.
- * recovery_lsa (in) : Recovery starting LSA.
+ * return   : Void.
+ * lsa (in) : Recovery starting LSA, or LSA of a vacuum complete record that recovery redid.
  */
 void
-vacuum_notify_server_crashed (LOG_LSA * recovery_lsa)
+vacuum_set_recovery_lsa (const LOG_LSA * lsa)
 {
-  LSA_COPY (&vacuum_Data.recovery_lsa, recovery_lsa);
-}
-
-/*
- * vacuum_notify_vacuum_complete_redone () - Notify vacuum that recovery redid a vacuum complete record. Stand-alone
- *					      vacuum logs it after it vacuumed every MVCC op log record before it, and
- *					      then vacuum data does not keep the blocks of those records. When recovery
- *					      finds no MVCC op log record after it, vacuum must look back from it: a search
- *					      from the recovery starting LSA, which is before it, does not meet it and
- *					      brings back a block that was vacuumed.
- *
- * return	     : Void.
- * complete_lsa (in) : LSA of the vacuum complete record.
- */
-void
-vacuum_notify_vacuum_complete_redone (const LOG_LSA * complete_lsa)
-{
-  LSA_COPY (&vacuum_Data.recovery_lsa, complete_lsa);
+  LSA_COPY (&vacuum_Data.recovery_lsa, lsa);
 }
 
 /*
