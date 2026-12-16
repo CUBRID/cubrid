@@ -12,30 +12,32 @@ DB_schema: 	 NOCACHE
 DB_schema: ;
 DB_schema: CREATE FUNCTION [dba].[uf1] ([a] IN integer) RETURN integer AUTHID OWNER AS LANGUAGE PLCSQL BEGIN RAISE_APPLICATION_ERROR(1001, '[dba].[uf1]: incomplete during loaddb'); /* __CUBRID_NO_BODY__ */ END;
 DB_schema: CREATE CLASS [dba].[t1] REUSE_OID, COLLATE utf8_bin;
-DB_schema: CREATE CLASS [dba].[ut3] REUSE_OID, COLLATE utf8_bin;
-DB_schema: CREATE CLASS [u1].[ut4] REUSE_OID, COLLATE utf8_bin;
+DB_schema: CREATE CLASS [dba].[ut2] REUSE_OID, COLLATE utf8_bin;
 DB_schema: CREATE CLASS [dba].[t2] REUSE_OID, COLLATE utf8_bin;
 DB_schema: CREATE CLASS [u1].[t3] REUSE_OID, COLLATE utf8_bin;
+DB_schema: CREATE CLASS [dba].[ut3] REUSE_OID, COLLATE utf8_bin;
 DB_schema: CREATE CLASS [dba].[ut1] REUSE_OID, COLLATE utf8_bin;
-DB_schema: CREATE CLASS [dba].[ut2] REUSE_OID, COLLATE utf8_bin;
+DB_schema: CREATE CLASS [u1].[ut4] REUSE_OID, COLLATE utf8_bin;
 DB_schema: ALTER CLASS [dba].[t1] ADD ATTRIBUTE
 DB_schema:        [a] integer NOT NULL,
 DB_schema:        [b] character varying(10) COLLATE utf8_bin;
 DB_schema: ALTER CLASS [dba].[t1] ADD ATTRIBUTE
 DB_schema:        CONSTRAINT [pk_t1_a] PRIMARY KEY([a]);
+DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+DB_schema:        [a] integer,
+DB_schema:        [b] character varying(20) COLLATE utf8_bin;
+DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+DB_schema:        CONSTRAINT [ui3] UNIQUE([a], [b]);
+DB_schema: ALTER CLASS [dba].[t2] ADD ATTRIBUTE
+DB_schema:        [a] integer;
+DB_schema: ALTER CLASS [u1].[t3] ADD ATTRIBUTE
+DB_schema:        [a] integer;
 DB_schema: ALTER CLASS [dba].[ut3] ADD ATTRIBUTE
 DB_schema:        [a] integer,
 DB_schema:        [b] character varying(50) COLLATE utf8_bin;
 DB_schema: ALTER CLASS [dba].[ut3] 
 DB_schema: PARTITION BY HASH ( [a] ) 
 DB_schema:   PARTITIONS 3;
-DB_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE
-DB_schema:        [a] integer,
-DB_schema:        [b] character varying(10) COLLATE utf8_bin;
-DB_schema: ALTER CLASS [dba].[t2] ADD ATTRIBUTE
-DB_schema:        [a] integer;
-DB_schema: ALTER CLASS [u1].[t3] ADD ATTRIBUTE
-DB_schema:        [a] integer;
 DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
 DB_schema:        [a] integer AUTO_INCREMENT(1, 1) NOT NULL,
 DB_schema:        [b] character varying(100) COLLATE utf8_bin,
@@ -50,11 +52,9 @@ DB_schema:        [k] character(5) COLLATE utf8_bin,
 DB_schema:        [l] bigint;
 DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
 DB_schema:        CONSTRAINT [pk_ut1_a] PRIMARY KEY([a]);
-DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+DB_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE
 DB_schema:        [a] integer,
-DB_schema:        [b] character varying(20) COLLATE utf8_bin;
-DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
-DB_schema:        CONSTRAINT [ui3] UNIQUE([a], [b]);
+DB_schema:        [b] character varying(10) COLLATE utf8_bin;
 DB_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 20;
 DB_schema: SELECT [dba.ut1_ai_a].NEXT_VALUE;
 DB_schema: CREATE VCLASS [dba].[v1];

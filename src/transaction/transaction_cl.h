@@ -78,6 +78,12 @@ struct tm_context
   struct db_namelist *user_savepoint_list = NULL;
   bool tran_has_schema_change = false;
   int tran_schema_undo_epoch = 0;
+  INT64 tran_auth_epoch = 0;	/* tm_Tran_auth_epoch */
+  bool tran_auth_own_change = false;	/* tm_Tran_auth_own_change */
+  unsigned int tran_client_abort_count = 0;
+  bool tran_client_abort_server_down = false;
+  int tran_rollback_required_by = NO_ERROR;
+  int tran_rollback_required_savepoints = 0;
 };
 // *INDENT-ON*
 
@@ -92,6 +98,8 @@ extern struct tm_context *csc_tm (void);
 #define tm_Tran_rep_read_lock (csc_tm ()->tran_rep_read_lock)
 #define tm_Tran_read_fetch_instance_version (csc_tm ()->tran_read_fetch_instance_version)
 #define tm_Tran_invalidate_snapshot (csc_tm ()->tran_invalidate_snapshot)
+#define tm_Tran_auth_epoch (csc_tm ()->tran_auth_epoch)
+#define tm_Tran_auth_own_change (csc_tm ()->tran_auth_own_change)
 #else /* SERVER_MODE */
 extern CUB_THREAD_LOCAL int tm_Tran_index;
 extern CUB_THREAD_LOCAL TRAN_ISOLATION tm_Tran_isolation;
@@ -105,6 +113,8 @@ extern bool tm_Use_OID_preflush;
 extern CUB_THREAD_LOCAL LOCK tm_Tran_rep_read_lock;
 extern CUB_THREAD_LOCAL LC_FETCH_VERSION_TYPE tm_Tran_read_fetch_instance_version;
 extern CUB_THREAD_LOCAL int tm_Tran_invalidate_snapshot;
+extern CUB_THREAD_LOCAL INT64 tm_Tran_auth_epoch;
+extern CUB_THREAD_LOCAL bool tm_Tran_auth_own_change;
 
 #endif /* !SERVER_MODE */
 
@@ -117,6 +127,8 @@ extern int tran_commit (bool retain_lock);
 extern int tran_abort (void);
 extern int tran_unilaterally_abort (void);
 extern int tran_abort_only_client (bool is_server_down);
+extern unsigned int tran_get_client_abort_count (void);
+extern int tran_check_client_abort_since (unsigned int count);
 extern void tran_set_schema_changed (void);
 extern int tran_get_schema_undo_epoch (void);
 extern bool tran_has_updated (void);
@@ -157,4 +169,7 @@ extern bool tran_was_latest_query_committed (void);
 extern bool tran_was_latest_query_aborted (void);
 extern bool tran_is_reset_required (void);
 extern void tran_reset_latest_query_status (void);
+extern int tran_stmt_fail_resolve (int result, int stmt_type);
+extern void tran_set_rollback_required (void);
+extern bool tran_is_rollback_required (void);
 #endif /* _TRANSACTION_CL_H_ */

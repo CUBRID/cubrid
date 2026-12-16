@@ -19,7 +19,7 @@
 // A session's memory against its broker's APPL_SERVER_MAX_SIZE and APPL_SERVER_MAX_SIZE_HARD_LIMIT: broker
 // status shows it as PSIZE; over the soft limit a KEEP_CONNECTION=AUTO session gives its client half back at the next
 // safe point and its client reconnects into the kept session, an ON session's too; over the hard limit
-// the statement fails with -1433 and its transaction is rolled back. The client is java/MemoryLimit.java, whose
+// the statement fails with -1439 and its transaction is rolled back. The client is java/MemoryLimit.java, whose
 // reconnects are the JDBC driver's.
 
 #include "fold_test_cci.hpp"
@@ -133,12 +133,12 @@ TEST_F (FoldMemoryLimit, SoftLimitReclaimsAndKeepsOnSession)
   EXPECT_GT (log_lines ("mlon", "HAS EXCEEDED MAX SIZE (1M)"), 0);
 }
 
-// Over APPL_SERVER_MAX_SIZE_HARD_LIMIT the statement fails with -1433, the transaction is rolled back, and the next
+// Over APPL_SERVER_MAX_SIZE_HARD_LIMIT the statement fails with -1439, the transaction is rolled back, and the next
 // statement runs in the same (kept) session.
 TEST_F (FoldMemoryLimit, HardLimitStopsStatementAndRollsBack)
 {
   const std::string line = scenario (HARD, {"hard", "20000"});
-  EXPECT_EQ (line, "connect OK|big ERR -1433|inserted 0|var 676| 1");
+  EXPECT_EQ (line, "connect OK|big ERR -1439|inserted 0|var 676| 1");
   EXPECT_EQ (log_lines ("mlhard", "HAS EXCEEDED HARD LIMIT (2M)"), 1);
 }
 

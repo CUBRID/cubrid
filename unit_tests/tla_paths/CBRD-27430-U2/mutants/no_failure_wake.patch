@@ -1,0 +1,13 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -1911,8 +1911,7 @@
+   if (thr_ret != NO_ERROR)
+     {
+       error_occurred = true;
+-      /* the fetchers may wait for room in the list, which this thread no longer empties */
+-      g_uci->cparea_lst_ref->wake_up_adders ();
++      /* mutant no_failure_wake: the fetchers waiting for room are not woken */
+     }
+ 
+ #if defined (SERVER_MODE)

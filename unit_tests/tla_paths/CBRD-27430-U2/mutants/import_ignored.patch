@@ -1,0 +1,29 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2355,10 +2355,7 @@
+   UNIT_TEST_STEP ("fetch.f.started");
+   pthread_mutex_lock (&unload_Fetchers.mtx);
+   slot->error = error;
+-  if (slot->import_error != NO_ERROR)
+-    {
+-      error = slot->import_error;
+-    }
++  /* mutant import_ignored: a fetcher that did not take the snapshot over goes on */
+   unload_Fetchers.nstarted++;
+   pthread_cond_broadcast (&unload_Fetchers.cond);
+   /* each wait for a job is a lock section of its own: the predicate is read again under the lock */
+@@ -2625,12 +2622,7 @@
+   pthread_mutex_unlock (&unload_Fetchers.mtx);
+   UNIT_TEST_STEP ("fetch.p.started");
+ 
+-  if (import_error != NO_ERROR)
+-    {
+-      fprintf (stderr, "\nThe fetchers of the unload could not take over its snapshot (error %d).\n", import_error);
+-      unload_fetchers_stop ();
+-      return -1;
+-    }
++  /* mutant import_ignored: an import error does not stop the pool */
+ 
+   if (error != NO_ERROR)
+     {

@@ -140,8 +140,8 @@ namespace
   }
 }
 
-// A commit keeps both holdable handles; the rollback after it frees both, the last one included, and the next two
-// prepares take their ids again.
+// A commit keeps both holdable handles; the rollback after it frees both, the last one included. The next two
+// prepares take the ids after the last one given, as a CAS does (CBRD-27951).
 TEST (FoldHandleBound, RollbackAfterCommitFreesEveryHoldableHandle)
 {
   driver d;
@@ -152,8 +152,8 @@ TEST (FoldHandleBound, RollbackAfterCommitFreesEveryHoldableHandle)
   ASSERT_EQ (d.end_tran (false).code, 0);
   EXPECT_EQ (d.fetch (1).code, ER_SRV_HANDLE);
   EXPECT_EQ (d.fetch (2).code, ER_SRV_HANDLE);
-  EXPECT_EQ (d.prepare ("select 1", 0).value, 1);
-  EXPECT_EQ (d.prepare ("select 2", 0).value, 2);
+  EXPECT_EQ (d.prepare ("select 1", 0).value, 3);
+  EXPECT_EQ (d.prepare ("select 2", 0).value, 4);
 }
 
 // The same without the commit: the rollback frees both.
@@ -164,8 +164,8 @@ TEST (FoldHandleBound, RollbackFreesEveryHoldableHandle)
   ASSERT_EQ (d.end_tran (false).code, 0);
   EXPECT_EQ (d.fetch (1).code, ER_SRV_HANDLE);
   EXPECT_EQ (d.fetch (2).code, ER_SRV_HANDLE);
-  EXPECT_EQ (d.prepare ("select 1", 0).value, 1);
-  EXPECT_EQ (d.prepare ("select 2", 0).value, 2);
+  EXPECT_EQ (d.prepare ("select 1", 0).value, 3);
+  EXPECT_EQ (d.prepare ("select 2", 0).value, 4);
 }
 
 int

@@ -516,7 +516,16 @@ target_link_libraries(test_unload_lend_paths PRIVATE ${EP_LIBS} cubrid GTest::gt
 target_compile_definitions(test_unload_lend_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
 target_include_directories(test_unload_lend_paths PRIVATE ${TEST_INCLUDES})
 
-tla_path_items(test_unload_lend_paths CBRD-27430-U2)
+tla_path_items(test_unload_lend_paths CBRD-27430-U2 UnloadLend)
+
+# UnloadFetch: the fetcher pool of -t (CBRD-28240) on the same database: the session thread's unloaddb request with
+# the threads of N fetchers, whose fetcher and extractor threads become actors at their first sites.
+add_executable(test_unload_fetch_paths test_unload_fetch_paths.cpp)
+target_link_libraries(test_unload_fetch_paths PRIVATE ${EP_LIBS} cubrid GTest::gtest)
+target_compile_definitions(test_unload_fetch_paths PRIVATE ${COMMON_DEFS} SERVER_MODE)
+target_include_directories(test_unload_fetch_paths PRIVATE ${TEST_INCLUDES})
+
+tla_path_items(test_unload_fetch_paths CBRD-27430-U2 UnloadFetch)
 
 add_test(NAME tla_u2_setup_db
   COMMAND ${CMAKE_COMMAND} -E env "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/u2pathsdb" "PATH=$ENV{PATH}"
@@ -530,7 +539,7 @@ set_tests_properties(tla_u2_cleanup_db PROPERTIES FIXTURES_CLEANUP U2_PATHS_DB
   TIMEOUT 60 LABELS "tla;CBRD-27430-U2")
 get_property(u2_tests DIRECTORY PROPERTY TESTS)
 foreach(u2_test IN LISTS u2_tests)
-  if(u2_test MATCHES "^tla_UnloadLend")
+  if(u2_test MATCHES "^tla_Unload(Lend|Fetch)")
     set_property(TEST ${u2_test} APPEND PROPERTY ENVIRONMENT
       "CUBRID=$ENV{CUBRID}" "CUBRID_DATABASES=${TLA_PATHS_DBS}/u2pathsdb" "U2_PATHS_DB=u2pathsdb")
     set_tests_properties(${u2_test} PROPERTIES FIXTURES_REQUIRED U2_PATHS_DB RESOURCE_LOCK U2_PATHS_DB_BOOT)
@@ -1032,7 +1041,7 @@ foreach(cdc_test IN LISTS cdc_tests)
 endforeach()
 
 # CBRD-27430-I8 (docs/tla/CBRD-27430-I8 in the tooling repository), MemoryImpl: a session's memory limits (soft:
-# the reclaim, hard: -1433), the retirement that drops its client context, a claim of the kept session, the session
+# the reclaim, hard: -1439), the retirement that drops its client context, a claim of the kept session, the session
 # control daemon and the server memory limit. The server is booted in-process (SERVER_MODE) on a database of the
 # test's own; each session is served by session threads that serve the requests the test writes with
 # cas_process_request ().

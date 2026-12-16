@@ -204,8 +204,9 @@ namespace
     c.push_back (make ("a7_no_data_found_caught", "SELECT a7g (2)", "-1"));
     c.push_back (make ("a7_nested_routines", "SELECT a7h (3)", "3"));
     c.push_back (make ("a7_commit_in_cursor_loop", "SELECT COUNT(*) FROM a7l", "3", {{"PRE", "CALL a7c ()"}}));
+    // refused at the depth limit, every level ending in the session (no level's callback is left unanswered)
     w = make ("a7_recursion_limit", "SELECT a7f (3)", "", {{"SQL_S1", "SELECT a7r (40)"}});
-    w.outcome = "S1 FAIL db_execute_statement err=-[0-9]+ ";
+    w.outcome = "S1 FAIL db_execute_statement err=-[0-9]+ msg=\\[[\\s\\S]*Too many nested";
     c.push_back (w);
     c.push_back (make ("a7_builtin_method", "SELECT COUNT(*) FROM db_user WHERE name = 'A7X'", "1",
     {{"PRE", "CALL add_user ('A7X', '') ON CLASS db_root"}}));

@@ -308,3 +308,6 @@ System parameters loaded by the server 'fradm@N.N'
 [S ] eager_receive_window_in_msecs=N (N)
 [S ] reserved_dba_clients=N (N)
 [S ] max_server_memory_size=NB (NB)
+[S ] max_prepared_transactions=N (N)
+[S ] log_commit_batching=y (y)
+[S ] log_commit_batching_max_wait_in_usecs=N (N)

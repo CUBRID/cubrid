@@ -63,9 +63,9 @@ struct unld_main_vars
   char *input_filename = NULL;
   FILE *output_file = NULL;
   int g_pre_alloc_varchar_size = 1024;
-  int g_request_pages = 100;
-  int g_parallel_process_cnt = -1;
-  int g_parallel_process_idx = -1;
+  int g_request_pages = 30;
+  int g_read_ahead_sectors = 0;
+  int g_fetcher_count = 0;
   int page_size = 4096;
   int cached_pages = 100;
   int64_t est_size = 0;
@@ -89,8 +89,8 @@ extern UNLD_RUN_TLS unld_main_vars *unld_Main;
 #define database_name (unld_Main->database_name)
 #define g_pre_alloc_varchar_size (unld_Main->g_pre_alloc_varchar_size)
 #define g_request_pages (unld_Main->g_request_pages)
-#define g_parallel_process_cnt (unld_Main->g_parallel_process_cnt)
-#define g_parallel_process_idx (unld_Main->g_parallel_process_idx)
+#define g_read_ahead_sectors (unld_Main->g_read_ahead_sectors)
+#define g_fetcher_count (unld_Main->g_fetcher_count)
 #define page_size (unld_Main->page_size)
 #define cached_pages (unld_Main->cached_pages)
 #define est_size (unld_Main->est_size)
@@ -116,9 +116,11 @@ extern UNLD_RUN_TLS unld_main_vars *unld_Main;
 UNLD_VAR (extern char *database_name);
 UNLD_VAR (extern char *input_filename);
 UNLD_VAR (extern int g_pre_alloc_varchar_size);
-UNLD_VAR (extern int g_parallel_process_cnt);
-UNLD_VAR (extern int g_parallel_process_idx);
 UNLD_VAR (extern int g_request_pages);
+UNLD_VAR (extern int g_read_ahead_sectors);
+/* the most fetchers of -t a class takes, and the upper bound of --fetcher-count */
+#define UNLOAD_MAX_FETCHERS (8)
+UNLD_VAR (extern int g_fetcher_count);
 UNLD_VAR (extern int g_data_format);
 UNLD_VAR (extern int page_size);
 UNLD_VAR (extern int cached_pages);

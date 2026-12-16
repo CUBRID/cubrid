@@ -1,0 +1,12 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2423,7 +2423,7 @@
+ 
+       UNIT_TEST_STEP ("fetch.f.report");
+       pthread_mutex_lock (&unload_Fetchers.mtx);
+-      if (fetch_error != NO_ERROR && unload_Fetchers.fetch_error == NO_ERROR)
++      if (false)	/* mutant no_error_keep: the fetch error is not kept */
+ 	{
+ 	  /* the first one only: the others mostly follow from the same cause, and each is in the error log */
+ 	  unload_Fetchers.fetch_error = fetch_error;

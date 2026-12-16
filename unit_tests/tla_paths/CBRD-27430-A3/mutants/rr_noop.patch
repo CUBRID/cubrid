@@ -1,8 +1,7 @@
 diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
-index d403ebf6ea..2cdb0b8264 100644
 --- a/src/communication/network_interface_cl.c
 +++ b/src/communication/network_interface_cl.c
-@@ -1840,16 +1840,13 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
+@@ -1100,16 +1100,13 @@
  #if defined (SERVER_MODE)
    /* the RR transaction lock rides this request on the wire path (see slocator_find_lockhint_class_oids), which rolls
     * a deadlock victim back before it; here exit_server does, so a victim must not take (and wait for) the lock */
@@ -17,10 +16,10 @@ index d403ebf6ea..2cdb0b8264 100644
      }
    UNIT_TEST_STEP ("call.stepped");
 -  tm_Tran_rep_read_lock = lock_rr_tran;
- #endif /* SERVER_MODE */
  
-   exit_server (*thread_p);
-@@ -12076,15 +12073,11 @@ tran_lock_rep_read (LOCK lock_rr_tran)
+   /* the authorization epoch of the transaction's view, which a CS client gets with this reply (CBRD-28724) */
+   {
+@@ -6204,15 +6201,11 @@
    THREAD_ENTRY *thread_p = enter_server (NET_SERVER_LOCK_RR);
  
    UNIT_TEST_STEP ("call.entered");

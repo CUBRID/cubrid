@@ -916,8 +916,8 @@ TEST_F (FoldUtilUnload, Unloaddb)
   ul ("ul31", {"--thread-count", "200", db});
 }
 
-// Extractor threads, and two processes that share the pages of the classes: the rows of a class
-// come in any order.
+// Extractor threads, and fetchers that share the pages of a class on one snapshot (CBRD-28240, which replaced the
+// processes of --process): the rows of a class come in any order.
 TEST_F (FoldUtilUnload, UnloaddbByThreadsAndProcesses)
 {
   const std::string db = T ();
@@ -936,20 +936,14 @@ TEST_F (FoldUtilUnload, UnloaddbByThreadsAndProcesses)
     }
   golden::compare (SUITE, "ul32.sorted", sorted);
 
-  fs::create_directories (U ("ul33a"));
-  fs::create_directories (U ("ul33b"));
-  std::string file;
-  const pid_t first = start ({"cub_admin", "unloaddb", "-C", "-O", U ("ul33a"), "--process", "1/2", "-d", db}, file);
-  ASSERT_GT (first, 0);
-  tool ("ul33b", {"cubrid", "unloaddb", "-C", "-O", U ("ul33b"), "--process", "2/2", "-d", db});
-  compare_run ("ul33a", file, root::wait (first));
-  files ("ul33a", U ("ul33a"));
-  files ("ul33b", U ("ul33b"));
+  fs::create_directories (U ("ul33"));
+  tool ("ul33", {"cubrid", "unloaddb", "-C", "-O", U ("ul33"), "--thread-count", "32", "--fetcher-count", "2", "-d", db});
+  files ("ul33", U ("ul33"));
   size_t count = 0;
-  const std::string sum = all_objects_sorted ({U ("ul33a"), U ("ul33b")}, count);
+  const std::string sum = all_objects_sorted ({U ("ul33")}, count);
   fact ("ul33.rows", sum + " lines " + std::to_string (count));
-  ul ("ul34", {"--process", "3/2", db});
-  ul ("ul35", {"--process", "x", db});
+  ul ("ul34", {"--fetcher-count", "9", db});
+  ul ("ul35", {"--fetcher-count", "x", db});
 }
 
 // Where the files go: the output path, the directory the tool runs in, relative paths, a directory
@@ -1114,7 +1108,7 @@ TEST_F (FoldUtilUnloadBig, UnloaddbExtractorThreadsVerboseAndSampling)
 }
 
 // Compressed blocks are cut where the threads' timing puts them: the file is compared by what it
-// loads. Two processes, each with extractor threads.
+// loads. Then fetchers with extractor threads.
 TEST_F (FoldUtilUnloadBig, UnloaddbExtractorThreadsCompressedAndProcesses)
 {
   const std::string db = T ();
@@ -1128,15 +1122,10 @@ TEST_F (FoldUtilUnloadBig, UnloaddbExtractorThreadsCompressedAndProcesses)
   rows ("ul63", "SELECT COUNT(*), SUM(a), SUM(LENGTH(b)) FROM ut3 UNION ALL SELECT COUNT(*), SUM(a), SUM(LENGTH(b)) FROM ut1");
   rows ("ul63-values", "SELECT a, b, c, d, e, f, g, h, j, k, l FROM ut1 ORDER BY a");
 
-  fs::create_directories (U ("ul68a"));
-  fs::create_directories (U ("ul68b"));
-  std::string file;
-  const pid_t first = start ({"cub_admin", "unloaddb", "-C", "-O", U ("ul68a"), "--process", "1/2", "--thread-count", "3", "-d", db}, file);
-  ASSERT_GT (first, 0);
-  tool ("ul68b", {"cubrid", "unloaddb", "-C", "-O", U ("ul68b"), "--process", "2/2", "--thread-count", "3", "-d", db});
-  compare_run ("ul68a", file, root::wait (first));
+  fs::create_directories (U ("ul68"));
+  tool ("ul68", {"cubrid", "unloaddb", "-C", "-O", U ("ul68"), "--thread-count", "32", "--fetcher-count", "2", "-d", db});
   size_t count = 0;
-  const std::string sum = all_objects_sorted ({U ("ul68a"), U ("ul68b")}, count);
+  const std::string sum = all_objects_sorted ({U ("ul68")}, count);
   fact ("ul68.rows", sum + " lines " + std::to_string (count));
 }
 

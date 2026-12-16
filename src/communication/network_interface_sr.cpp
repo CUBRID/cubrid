@@ -1181,7 +1181,7 @@ xlog_get_page_request_with_reply (THREAD_ENTRY *thread_p, LOG_PAGEID *fpageid_pt
   *fpageid_ptr = first_pageid;
   *mode_ptr = (LOGWR_MODE) mode;
 
-  er_log_debug (ARG_FILE_LINE, "xlog_get_page_request_with_reply, " "fpageid(%lld), mode(%s)\n", first_pageid,
+  er_log_debug (ARG_FILE_LINE, "xlog_get_page_request_with_reply, " "fpageid(%lld), mode(%s)\n", (long long) first_pageid,
 		mode == LOGWR_MODE_SYNC ? "sync" : (mode == LOGWR_MODE_ASYNC ? "async" : "semisync"));
   return (remote_error != NO_ERROR) ? remote_error : error;
 }
@@ -1517,7 +1517,7 @@ xcdc_find_lsa (THREAD_ENTRY *thread_p, char *request, int reqlen, char *reply, i
 
   ptr = or_unpack_int64 (request, &input_time);
 
-  cdc_log ("%s : input time (%lld)", __func__, input_time);
+  cdc_log ("%s : input time (%lld)", __func__, (long long) input_time);
 
   error_code = cdc_find_lsa (thread_p, &input_time, &start_lsa);
   if (error_code != NO_ERROR && error_code != ER_CDC_ADJUSTED_LSA)
@@ -1530,7 +1530,7 @@ xcdc_find_lsa (THREAD_ENTRY *thread_p, char *request, int reqlen, char *reply, i
       cdc_pause_producer ();
     }
 
-  cdc_set_extraction_lsa (&start_lsa);
+  cdc_set_extraction_lsa (&start_lsa, false);
 
   /* The client is about to be told to resume from here, so the volume holding that position is kept from now on:
    * waiting for the first bundle leaves a window in which archive removal could run. */
@@ -1546,7 +1546,7 @@ xcdc_find_lsa (THREAD_ENTRY *thread_p, char *request, int reqlen, char *reply, i
   *reply_size_p = (int) (ptr - reply);
 
   cdc_log ("%s : reply contains start lsa (%lld|%d), output time (%lld)", __func__, LSA_AS_ARGS (&start_lsa),
-	   input_time);
+	   (long long) input_time);
 
   return error_code;
 
@@ -1608,7 +1608,7 @@ xcdc_get_loginfo_metadata (THREAD_ENTRY *thread_p, char *request, int reqlen, ch
 	  cdc_pause_producer ();
 	}
 
-      cdc_set_extraction_lsa (&start_lsa);
+      cdc_set_extraction_lsa (&start_lsa, true);
 
       /* the same window as in xcdc_find_lsa (): record the volume before the first bundle is attempted */
       cdc_update_arv_num_to_keep (thread_p, &start_lsa);
@@ -2133,6 +2133,8 @@ error:
 void
 xtdes_set_query_start_info (THREAD_ENTRY *thread_p, const char *sql_user_text)
 {
+  char *new_text = NULL;
+  char *old_text = NULL;
   int tran_index = -1;
   LOG_TDES *tdes_p;
 
@@ -2142,6 +2144,13 @@ xtdes_set_query_start_info (THREAD_ENTRY *thread_p, const char *sql_user_text)
   assert (tdes_p != NULL);
   if (tdes_p)
     {
+      if (sql_user_text)
+	{
+	  new_text = strdup (sql_user_text);
+	}
+
+      /* tranlist copies the text under TR_TABLE_CS read mode, so swap it in write mode and free the old one after */
+      TR_TABLE_CS_ENTER (thread_p);
       tdes_p->query_start_time = log_get_clock_msec ();
 
       if (tdes_p->tran_start_time == 0)
@@ -2149,15 +2158,20 @@ xtdes_set_query_start_info (THREAD_ENTRY *thread_p, const char *sql_user_text)
 	  tdes_p->tran_start_time = tdes_p->query_start_time;
 	}
 
-      if (sql_user_text)
+      old_text = tdes_p->ddl_sql_user_text;
+      tdes_p->ddl_sql_user_text = new_text;
+      tdes_p->ddl_start_time = tdes_p->query_start_time;
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (old_text != NULL)
 	{
-	  tdes_p->ddl_sql_user_text = strdup (sql_user_text);
+	  free_and_init (old_text);
 	}
     }
 }
 
 /*
- * stdes_reset_query_start_info - reset the query start time if the statement is a DDL statement
+ * stdes_reset_query_start_info - reset the query start time and sql text set by stdes_set_query_start_info ()
  *   thread_p(in): the thread pointer
  *   rid(in): the request id
  *   request(in): the request
@@ -2166,6 +2180,7 @@ xtdes_set_query_start_info (THREAD_ENTRY *thread_p, const char *sql_user_text)
 void
 xtdes_reset_query_start_info (THREAD_ENTRY *thread_p)
 {
+  char *old_text = NULL;
   int tran_index = -1;
   LOG_TDES *tdes_p;
 
@@ -2176,10 +2191,16 @@ xtdes_reset_query_start_info (THREAD_ENTRY *thread_p)
 
   if (tdes_p)
     {
+      TR_TABLE_CS_ENTER (thread_p);
       tdes_p->query_start_time = 0;
-      if (tdes_p->ddl_sql_user_text != NULL)
+      tdes_p->ddl_start_time = 0;
+      old_text = tdes_p->ddl_sql_user_text;
+      tdes_p->ddl_sql_user_text = NULL;
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (old_text != NULL)
 	{
-	  free_and_init (tdes_p->ddl_sql_user_text);
+	  free_and_init (old_text);
 	}
     }
 }

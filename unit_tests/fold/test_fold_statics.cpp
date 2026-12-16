@@ -342,12 +342,17 @@ namespace
       "connect host lists: set only by ux_database_connect, which a session of the server does not reach" },
     { "db_method_static.cpp db_static_links",
       "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)" },
+    { "driver_session.cpp cubconn::adoption::driver_session_run(cubconn::adoption::session_params, cubthread::entry*)::stmt_cache_lent",
+      "a std::once_flag: the first session lends the statement cache's operations to the routines (std::call_once)" },
     { "driver_session.cpp cubconn::adoption::session_Entry_manager",
       "an object with no data members: its steps act on the thread entry each session thread passes in" },
+#if !defined (NDEBUG)
+    // under #if !defined (NDEBUG) in driver_session.cpp: a release build has neither
     { "driver_session.cpp cubconn::adoption::tls_Layout",
       "optdebug only: filled once under tls_Layout_once at the first session thread's start, read after" },
     { "driver_session.cpp cubconn::adoption::tls_Layout_once",
       "the std::once_flag of tls_Layout" },
+#endif
     { "dynamic_load.c dl_Debug",
       "set at server boot (db_install_static_methods, dl_initiate_module); native methods are refused in the server (ADR 0049)" },
     { "dynamic_load.c dl_Errno",
@@ -458,6 +463,8 @@ namespace
       "no write after its static initialization" },
     { "hide_password.cpp hide_password::check_lead_string_in_query(char**, char**, bool*, bool*)::second_cmd_str",
       "no write after its static initialization" },
+    { "histogram_cl.cpp bind_refresh_generation",
+      "a std::atomic in the server: each session increments and reads it in one step" },
     { "keyword.c functions",
       "sorted once by a thread-safe local static initializer; the optdebug verify flag only reads" },
     { "keyword.c keywords",
@@ -479,6 +486,8 @@ namespace
       "no write after its static initialization" },
     { "locator_cl.c lc_Is_siginterrupt",
       "not written in the server (locator_set_sig_interrupt's SERVER_MODE branch)" },
+    { "method_callback.cpp cubmethod::lent_stmt_cache",
+      "set under std::call_once at the first session's start (driver_session.cpp stmt_cache_lent), read after" },
     { "object_template.c Assignment_area",
       "an AREA made once at server boot; area_alloc is lock-free in the server" },
     { "object_template.c Template_area",
@@ -533,6 +542,10 @@ namespace
       "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
     { "query_planner.c qo_worst_plan_vtbl",
       "a table set at static initialization, then read (QO_INFINITY: !SERVER_MODE)" },
+    { "query_replace.c qr_admin_warning",
+      "written by the broker's qr command (qr_admin_begin, broker_admin_pub.c), which the server does not run" },
+    { "query_replace.c qr_admin_note",
+      "written by the broker's qr command (qr_admin_enable, called from broker_admin_pub.c), which the server does not run" },
     { "query_replace.c qr_norm_char_class",
       "built at static initialization, or by the broker's rule loading, which the server does not run" },
     { "query_replace.c qr_norm_fold",
@@ -825,6 +838,8 @@ namespace
   // "<source> <function>", or "<source>" for every function of the file
   const std::map<std::string, std::string> CONSOLE_ALLOWED =
   {
+    { "broker_filename.c manage_cubrid_conf",
+      "called by cubrid broker's start, stop, on and off (broker_admin_pub.c), never in the server" },
     { "client_session_context.cpp csc_render_stdout",
       "the server's own stdout, for a thread that runs no csql's request and no tool's utility" },
     { "log_applier.c",

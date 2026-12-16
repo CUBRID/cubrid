@@ -1742,9 +1742,11 @@ namespace parallel_scan
       {
 	m_uses_xasl_clone = false;
 
-	/* the workers unpack their copies from this query's own stream: the main thread's unpack info can belong
-	 * to a query a method callback runs nested on it meanwhile */
-	if (m_query_entry->xasl_buf_info == nullptr)
+	if (m_query_entry->xasl_unpack_info != nullptr)
+	  {
+	    /* the workers unpack the query's stream again (task::clone_xasl ()) */
+	  }
+	else
 	  {
 	    assert (false);
 	    return ER_FAILED;
@@ -2009,7 +2011,7 @@ namespace parallel_scan
 
 	if (m_xasl->scan_ptr)
 	  {
-	    m_pre_execution_info.apply_pre_execution_info (m_xasl);
+	    m_pre_execution_info.apply_pre_execution_info (m_thread_p, m_xasl);
 	  }
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
@@ -2021,7 +2023,7 @@ namespace parallel_scan
 	scan_code = m_result_handler->read (m_thread_p, m_xasl->proc.buildvalue.agg_list);
 	if (m_xasl->scan_ptr)
 	  {
-	    m_pre_execution_info.apply_pre_execution_info (m_xasl);
+	    m_pre_execution_info.apply_pre_execution_info (m_thread_p, m_xasl);
 	  }
       }
     else

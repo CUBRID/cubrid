@@ -32,6 +32,7 @@
 #include <string.h>
 #include <errno.h>
 #include <math.h>
+#include <float.h>
 #include <sys/timeb.h>
 #include <assert.h>
 
@@ -20114,9 +20115,14 @@ db_format (const DB_VALUE * value, const DB_VALUE * decimals, const DB_VALUE * n
 {
   DB_TYPE arg1_type, arg2_type;
   int error = NO_ERROR;
-  int ndec = 0, i, j;
-  const char *integer_format_max = "99,999,999,999,999,999,999,999,999,999,999,999,999";
-  char format[128];
+  int ndec = 0, integer_digits, i, j;
+  /* 309 digits of the largest double, one more for the error of log10 () and the rounding to 16 digits,
+   * and one for a carry of the rounding */
+  const int max_integer_digits = DBL_MAX_10_EXP + 3;
+  /* a grouping symbol every 3 digits */
+  const int max_integer_part = max_integer_digits + (max_integer_digits - 1) / 3;
+  /* integer part, fraction symbol, 30 decimals and NUL */
+  char format[max_integer_part + 1 + 30 + 1];
   DB_VALUE format_val, formatted_val, numeric_val, trimmed_val;
   const DB_VALUE *num_dbval_p = NULL;
   char fraction_symbol;
@@ -20256,8 +20262,60 @@ db_format (const DB_VALUE * value, const DB_VALUE * decimals, const DB_VALUE * n
       return ER_FAILED;
     }
 
-  /* Make format string. */
-  i = snprintf (format, sizeof (format) - 1, "%s", integer_format_max);
+  switch (DB_VALUE_TYPE (num_dbval_p))
+    {
+    case DB_TYPE_NUMERIC:
+      {
+	int precision, scale, digits;
+
+	db_get_numeric_precision_and_scale (num_dbval_p, &precision, &scale, &digits, NULL);
+	integer_digits = MAX (digits - scale, 0);
+      }
+      break;
+
+    case DB_TYPE_FLOAT:
+      integer_digits = FLT_MAX_10_EXP + 1;
+      break;
+
+    case DB_TYPE_DOUBLE:
+      {
+	double magnitude = fabs (db_get_double (num_dbval_p));
+	double exponent;
+
+	if (magnitude < 1.0)
+	  {
+	    integer_digits = 1;
+	  }
+	else
+	  {
+	    /* NaN and infinity fail the comparison and take the largest exponent */
+	    exponent = log10 (magnitude);
+	    integer_digits = (exponent < DBL_MAX_10_EXP) ? (int) exponent : DBL_MAX_10_EXP;
+	    /* log10 () gives one less than the digits.
+	     * One more digit is for the error of log10 () and for the rounding to 16 digits of number_to_char () */
+	    integer_digits += 2;
+	  }
+      }
+      break;
+
+    default:
+      /* digits of the largest bigint */
+      integer_digits = 19;
+      break;
+    }
+
+  /* Make format string. The integer part has one more digit than the value for a carry of the rounding. */
+  integer_digits++;
+  assert (integer_digits <= max_integer_digits);
+  for (i = 0; integer_digits > 0; integer_digits--)
+    {
+      format[i++] = '9';
+      if (integer_digits > 1 && (integer_digits - 1) % 3 == 0)
+	{
+	  format[i++] = ',';
+	}
+    }
+  format[i] = '\0';
   if (number_lang_id != INTL_LANG_ENGLISH)
     {
       convert_locale_number (format, strlen (format), INTL_LANG_ENGLISH, number_lang_id);
@@ -25900,6 +25958,12 @@ db_get_like_optimization_bounds (const DB_VALUE * const pattern, DB_VALUE * boun
 	       * byte wraps to U+0000 (intl_utf8_to_cp () returns 0xffffffff), and the bound below the pattern made
 	       * LIKE find no row.  No upper bound then, as for a pattern with no fixed prefix */
 	      intl_char_size ((unsigned char *) crt_char_p, 1, codeset, &char_size);
+	      /* the lead byte's length can run past a pattern that ends inside the character: check only the bytes
+	       * the pattern has, which are then too few and invalid (CBRD-28749) */
+	      if (char_size > CAST_BUFLEN (original + original_size - crt_char_p))
+		{
+		  char_size = CAST_BUFLEN (original + original_size - crt_char_p);
+		}
 	      if (codeset == INTL_CODESET_UTF8)
 		{
 		  validity = intl_check_utf8 ((unsigned char *) crt_char_p, char_size, NULL);

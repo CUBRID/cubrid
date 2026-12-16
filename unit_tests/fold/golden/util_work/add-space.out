@@ -17,6 +17,7 @@ Detailed space description for files:
 data_type file_count used_size file_table_size reserved_size total_size
 INDEX N N M N M N M N M
 HEAP N N M N M N M N M
+OOS N N M N M N M N M
 SYSTEM N N M N M N M N M
 TEMP N N M N M N M N M
 - N N M N M N M N M

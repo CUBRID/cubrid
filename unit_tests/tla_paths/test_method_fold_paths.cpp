@@ -28,14 +28,14 @@
  *   TStart   the outer executor's state when it evaluates the routine: the server hat, a frame of the error stack, a
  *            fixed page, the outer query's unpack info on the thread and in its query entry;
  *   TCall    cubpl::get_session () and xs_callback_send () of one packed request, parked inside method_dispatch (),
- *            or at its end when the depth is refused or the request is a change-rights notification; a nested call is
- *            made where the query of the dispatch above is parked;
+ *            or at its end when the depth is refused; a nested call is made where the query of the dispatch above is
+ *            parked;
  *   TQuery1, TQuery2  the execution of a prepared statement by callback_handler::execute (), parked at the start and
  *            the end of qmgr_process_query (); the statement was prepared by a dispatch of its own, which the driver
  *            makes right before (the model's TQuery1 is the routine's prepare and execute);
  *   TErr     a prepare that fails; TCommit an end-transaction request;
  *   TDone, TExit  the end of method_dispatch_internal () and the return of the dispatch; an error status is a
- *            change-rights request for a user that does not exist;
+ *            callback of a routine whose owner does not exist, whose error answer fails to pack;
  *   TNext, TResume  no code of their own (the next callback is the next TCall; what the executor finds when it
  *            resumes is compared);  TEnd  the outer executor's state released;
  *   PClone   the unpack info a parallel scan worker of the outer query would clone from (the function clone_xasl ()
@@ -100,7 +100,7 @@ namespace
   }
 
   // what a dispatch of the routine asks for
-  enum class request { NOTHING, QUERY, FAILING_QUERY, COMMIT, RIGHTS, UNKNOWN_USER, VICTIM, QUERY_FAILS };
+  enum class request { NOTHING, QUERY, FAILING_QUERY, COMMIT, UNKNOWN_USER, VICTIM, QUERY_FAILS, COMMIT_FAILS };
 
   // the next callback response fails to pack (the dispatch ends with an error status after its work)
   bool g_fail_pack = false;
@@ -288,10 +288,8 @@ namespace
 	const std::map<std::string, std::string> &to = m_path.steps[i].state;
 	if (sp_of (to, s) == "dexit")
 	  {
-	    // refused above the depth limit, or a change-rights notification that is not (it ends with no error of its own)
-	    const bool deep = at (to, "cur", s) == "deep" && at (m_path.steps[i - 1].state, "cur", s) != "deep";
-	    const bool over = std::stoi (at (to, "dep", s)) > m_deep_at;
-	    return over && !deep ? request::RIGHTS : request::NOTHING;
+	    // refused above the depth limit
+	    return request::NOTHING;
 	  }
 	const std::string depth = at (to, "dep", s);
 	for (std::size_t k = i + 1; k < m_path.steps.size (); k++)
@@ -315,7 +313,7 @@ namespace
 	      }
 	    if (action == "TCommit")
 	      {
-		return request::COMMIT;
+		return dispatch_fails (k, s) ? request::COMMIT_FAILS : request::COMMIT;
 	      }
 	    if (action == "TDone")
 	      {
@@ -392,7 +390,7 @@ namespace
 	  st.send_error = send (entry, METHOD_REQUEST_CALLBACK, [sql] (packing_packer & packer, cubmem::extensible_block & eb,
 				cubmethod::header & header)
 	  {
-	    packer.set_buffer_and_pack_all (eb, header, (int) METHOD_CALLBACK_QUERY_PREPARE, std::string (sql), (int) 0,
+	    packer.set_buffer_and_pack_all (eb, header, std::string (), (int) METHOD_CALLBACK_QUERY_PREPARE, std::string (sql), (int) 0,
 					    (int) NULL_TRANID);
 	  });
 	  if (st.send_error == NO_ERROR)
@@ -420,7 +418,7 @@ namespace
 		  execute.max_field = 0;
 		  execute.is_forward_only = 1;
 		  execute.has_parameter = 0;
-		  packer.set_buffer_and_pack_all (eb, header, (int) METHOD_CALLBACK_QUERY_EXECUTE, execute);
+		  packer.set_buffer_and_pack_all (eb, header, std::string (), (int) METHOD_CALLBACK_QUERY_EXECUTE, execute);
 		});
 		if (st.send_error == NO_ERROR)
 		  {
@@ -432,31 +430,33 @@ namespace
 	    prepare ("SELECT no_such_column FROM db_root");
 	    break;
 	  case request::COMMIT:
+	  case request::COMMIT_FAILS:
+	    // COMMIT_FAILS: the commit runs, then its answer fails to pack, so the dispatch ends with an error status
+	    g_fail_pack = what == request::COMMIT_FAILS;
 	    st.send_error = send (entry, METHOD_REQUEST_CALLBACK, [] (packing_packer & packer, cubmem::extensible_block & eb,
 				  cubmethod::header & header)
 	    {
-	      packer.set_buffer_and_pack_all (eb, header, (int) METHOD_CALLBACK_END_TRANSACTION, (int) 1);
+	      packer.set_buffer_and_pack_all (eb, header, std::string (), (int) METHOD_CALLBACK_END_TRANSACTION, (int) 1);
 	    });
 	    if (st.send_error == NO_ERROR)
 	      {
 		(void) xs_callback_receive (entry, response);
 	      }
 	    break;
-	  case request::RIGHTS:
-	    // a pop of the rights the routine pushed: a notification with no reply
-	    st.send_error = send (entry, METHOD_REQUEST_CALLBACK, [] (packing_packer & packer, cubmem::extensible_block & eb,
-				  cubmethod::header & header)
-	    {
-	      packer.set_buffer_and_pack_all (eb, header, (int) METHOD_CALLBACK_CHANGE_RIGHTS, (int) 1);
-	    });
-	    break;
 	  case request::UNKNOWN_USER:
+	    // a callback of a routine whose owner does not exist: answered with the error, not run (CBRD-28782); the
+	    // answer fails to pack, so the dispatch ends with an error status
+	    g_fail_pack = true;
 	    st.send_error = send (entry, METHOD_REQUEST_CALLBACK, [] (packing_packer & packer, cubmem::extensible_block & eb,
 				  cubmethod::header & header)
 	    {
-	      packer.set_buffer_and_pack_all (eb, header, (int) METHOD_CALLBACK_CHANGE_RIGHTS, (int) 0,
-					      std::string ("no_such_user_of_a7"));
+	      packer.set_buffer_and_pack_all (eb, header, std::string ("no_such_user_of_a7"),
+					      (int) METHOD_CALLBACK_END_TRANSACTION, (int) 1);
 	    });
+	    if (st.send_error == NO_ERROR)
+	      {
+		(void) xs_callback_receive (entry, response);
+	      }
 	    break;
 	  case request::NOTHING:
 	    // a request no reply waits for, with nothing to free
@@ -550,7 +550,7 @@ namespace
 	      sp_Sa_query_request = st.query;
 	      st.outer = (XASL_UNPACK_INFO *) calloc (1, sizeof (XASL_UNPACK_INFO));
 	      memset ((void *) &st.query_entry, 0, sizeof (st.query_entry));
-	      st.query_entry.xasl_buf_info = st.outer;
+	      st.query_entry.xasl_unpack_info = st.outer;
 	      // the executor: in the server half, its query's unpack info on the thread, a frame of the error stack, a
 	      // page of its scan fixed
 	      db_on_server = 1;
@@ -785,8 +785,12 @@ namespace
 		const int queries = (int) std::count (st.home.begin (), st.home.end (), "query.in");
 		code["el"] = std::to_string (st.er_depth - st.er_base - queries);
 	      }
-	    code["cur"] = st.error == NO_ERROR ? "none" : st.error == ER_SP_TOO_MANY_NESTED_CALL ? "deep"
-			  : st.last == request::UNKNOWN_USER || st.last == request::QUERY_FAILS ? "fail"
+	    // COMMIT_FAILS: the commit's answer is the response that fails to pack, so the error is set as the commit
+	    // returns; the model gives the dispatch its error status at its end (TDone, sp leaves "disp")
+	    const bool commit_answered = st.last == request::COMMIT_FAILS && sp == "disp";
+	    code["cur"] = st.error == NO_ERROR || commit_answered ? "none" : st.error == ER_SP_TOO_MANY_NESTED_CALL ? "deep"
+			  : st.last == request::UNKNOWN_USER || st.last == request::QUERY_FAILS
+			  || st.last == request::COMMIT_FAILS ? "fail"
 			  : st.last == request::FAILING_QUERY || st.last == request::VICTIM ? "cb"
 			  : "error " + std::to_string (st.error);
 	    code["uxi"] = unpack_info == NULL ? "nil" : unpack_info == st.outer ? "outer" : "nested";

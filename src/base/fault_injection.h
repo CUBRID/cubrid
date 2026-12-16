@@ -77,11 +77,18 @@ typedef enum
   FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_FAIL = 200002,	/* fail an allocation that reused the first partial table page,
 							 * after the init of the page */
   FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_HOLD = 200003,	/* hold that allocation after the init, its log flushed */
+  FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD = 200004,	/* hold a deallocation that wrote a new partial table
+								 * page over the merged table page it had deallocated,
+								 * its log flushed */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
   FI_TEST_BTREE_MANAGER_PAGE_DEALLOC_FAIL = 300001,
   FI_TEST_BTREE_LOAD_NO_LOGGING_HOLD = 300002,	/* hold a registered no-logging index build before it writes pages */
+  FI_TEST_BTREE_LOAD_NO_LOGGING_GATE_WRITE_HOLD = 300003,	/* leave a page of a no-logging index build dirty, and
+								 * hold the write of it that a checkpoint starts before
+								 * the gate of the build */
+  FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL = 300004,	/* fail the first key insert of each online index load task */
 
   /* QUERY MANAGER (start number is 400000) */
 

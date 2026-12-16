@@ -3,7 +3,6 @@ repair index - i__db_class_unique_name... pass
 repair index - i__db_class_class_name_owner... pass
 repair index - i__db_class_class_of... pass
 repair index - i__db_attribute_class_of_attr_name_attr_type... pass
-repair index - i__db_attribute_class_of_attr_id... pass
 repair index - i__db_domain_object_of... pass
 repair index - i__db_domain_data_type... pass
 repair index - i__db_method_class_of_meth_name... pass
@@ -30,7 +29,7 @@ repair index - pk__db_synonym_unique_name... pass
 repair index - i__db_synonym_name_owner_is_public... pass
 repair index - pk__db_server_link_name_owner... pass
 repair index - u__db_histogram_class_of_key_attr... pass
-repair index - pk__db_sensitivity_label_class_of_attr_id... pass
+repair index - pk__db_sensitivity_label_attr_of... pass
 repair index - pk__db_sensitivity_label_grade_name... pass
 repair index - u__db_sensitivity_label_grade_grade_level... pass
 repair index - pk__db_sensitivity_label_info_type_name... pass

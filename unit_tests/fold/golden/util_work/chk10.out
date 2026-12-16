@@ -3,7 +3,6 @@ check index - i__db_class_unique_name... pass
 check index - i__db_class_class_name_owner... pass
 check index - i__db_class_class_of... pass
 check index - i__db_attribute_class_of_attr_name_attr_type... pass
-check index - i__db_attribute_class_of_attr_id... pass
 check index - i__db_domain_object_of... pass
 check index - i__db_domain_data_type... pass
 check index - i__db_method_class_of_meth_name... pass
@@ -30,7 +29,7 @@ check index - pk__db_synonym_unique_name... pass
 check index - i__db_synonym_name_owner_is_public... pass
 check index - pk__db_server_link_name_owner... pass
 check index - u__db_histogram_class_of_key_attr... pass
-check index - pk__db_sensitivity_label_class_of_attr_id... pass
+check index - pk__db_sensitivity_label_attr_of... pass
 check index - pk__db_sensitivity_label_grade_name... pass
 check index - u__db_sensitivity_label_grade_grade_level... pass
 check index - pk__db_sensitivity_label_info_type_name... pass

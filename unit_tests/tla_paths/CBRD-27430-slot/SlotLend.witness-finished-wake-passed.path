@@ -2,7 +2,7 @@
 cfg SlotLend.witness-finished-wake-passed
 expect violation NotFinished
 violation Invariant NotFinished is violated.
-const Sessions = {s1, s2, s3} Sleepers = {} Slots = 1 MaxStall = 0 MaxTx = 1 MaxFault = 1 PlainOn = FALSE Mutant = "none"
+const Sessions = {s1, s2, s3} Sleepers = {} Slots = 1 MaxStall = 0 MaxTx = 1 MaxFault = 1 PlainOn = FALSE ExtOn = FALSE Mutant = "none"
 step 1 Init -
   aged.s1=FALSE
   aged.s2=FALSE
@@ -34,6 +34,7 @@ step 1 Init -
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -49,6 +50,7 @@ step 1 Init -
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -87,6 +89,7 @@ step 2 Enter s1 s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=run
   pc.s2=idle
@@ -102,6 +105,7 @@ step 2 Enter s1 s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -140,6 +144,7 @@ step 3 LockFree - s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s1
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=run
   pc.s2=idle
@@ -155,6 +160,7 @@ step 3 LockFree - s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -193,6 +199,7 @@ step 4 LeaveTake s1 s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s1
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=leaving
   pc.s2=idle
@@ -208,6 +215,7 @@ step 4 LeaveTake s1 s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -246,6 +254,7 @@ step 5 LeaveRel s1 s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s1
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -261,6 +270,7 @@ step 5 LeaveRel s1 s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -299,6 +309,7 @@ step 6 Enter s1 s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s1
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=run
   pc.s2=idle
@@ -314,6 +325,7 @@ step 6 Enter s1 s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -352,6 +364,7 @@ step 7 Unlock - s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=run
   pc.s2=idle
@@ -367,6 +380,7 @@ step 7 Unlock - s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -405,6 +419,7 @@ step 8 LeaveTake s1 s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=leaving
   pc.s2=idle
@@ -420,6 +435,7 @@ step 8 LeaveTake s1 s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -458,6 +474,7 @@ step 9 LeaveRel s1 s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -473,6 +490,7 @@ step 9 LeaveRel s1 s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -511,6 +529,7 @@ step 10 Enter s2 s2
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=run
@@ -526,6 +545,7 @@ step 10 Enter s2 s2
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -564,6 +584,7 @@ step 11 LockFree - s2
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=run
@@ -579,6 +600,7 @@ step 11 LockFree - s2
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -617,6 +639,7 @@ step 12 LeaveTake s2 s2
   mine.s2=TRUE
   mine.s3=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=leaving
@@ -632,6 +655,7 @@ step 12 LeaveTake s2 s2
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -670,6 +694,7 @@ step 13 LeaveRel s2 s2
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -685,6 +710,7 @@ step 13 LeaveRel s2 s2
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -723,6 +749,7 @@ step 14 Enter s3 s3
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -738,6 +765,7 @@ step 14 Enter s3 s3
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -776,6 +804,7 @@ step 15 LockWait s3 s3
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -791,6 +820,7 @@ step 15 LockWait s3 s3
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -829,6 +859,7 @@ step 16 LockTimeout - s3
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -844,6 +875,7 @@ step 16 LockTimeout - s3
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -882,6 +914,7 @@ step 17 WakeLock s3 s3
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -897,6 +930,7 @@ step 17 WakeLock s3 s3
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -935,6 +969,7 @@ step 18 LeaveTake s3 s3
   mine.s2=FALSE
   mine.s3=TRUE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -950,6 +985,7 @@ step 18 LeaveTake s3 s3
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -988,6 +1024,7 @@ step 19 LeaveRel s3 s3
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -1003,6 +1040,7 @@ step 19 LeaveRel s3 s3
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -1041,6 +1079,7 @@ step 20 Enter s2 s2
   mine.s2=FALSE
   mine.s3=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=run
@@ -1056,6 +1095,7 @@ step 20 Enter s2 s2
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -1094,6 +1134,7 @@ step 21 Unlock - s2
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=run
@@ -1109,6 +1150,7 @@ step 21 Unlock - s2
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -1147,6 +1189,7 @@ step 22 LeaveTake s2 s2
   mine.s2=TRUE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=leaving
@@ -1162,6 +1205,7 @@ step 22 LeaveTake s2 s2
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -1200,6 +1244,7 @@ step 23 LeaveRel s2 s2
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -1215,6 +1260,7 @@ step 23 LeaveRel s2 s2
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE

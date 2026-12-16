@@ -1,10 +1,10 @@
 diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
 --- a/src/executables/unload_object.c
 +++ b/src/executables/unload_object.c
-@@ -1940,6 +1940,12 @@
-   return error;
- }
- 
+@@ -2720,6 +2720,12 @@
+  * unload_writer_thread - write the rows the extractor threads queue to the object file
+  *    param(in): not used
+  */
 +bool
 +unld_writer_terminating (void)
 +{
@@ -14,7 +14,7 @@ diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
  static THREAD_RET_T THREAD_CALLING_CONVENTION
  unload_writer_thread (void *param)
  {
-@@ -1967,7 +1973,7 @@
+@@ -2749,7 +2755,7 @@
        TIMER_END ((g_sampling_records >= 0), &wi_w_blk_getQ);
      }
  
@@ -26,7 +26,7 @@ diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
 diff --git a/src/executables/unload_object_file.c b/src/executables/unload_object_file.c
 --- a/src/executables/unload_object_file.c
 +++ b/src/executables/unload_object_file.c
-@@ -434,6 +434,11 @@
+@@ -519,6 +519,11 @@
  	}
  
        UNIT_TEST_STEP ("unload.w.flush");

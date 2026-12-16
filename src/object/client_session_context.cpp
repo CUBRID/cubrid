@@ -47,6 +47,7 @@ extern thread_local unsigned int db_on_server;
 
 /* the builtin methods' runtime arguments of the session (query_method.cpp) */
 extern void method_runtime_args_session_final (void);
+extern void histogram_bind_session_final (void);
 
 static thread_local client_session_context *tl_Csc_active = NULL;
 
@@ -364,6 +365,7 @@ csc_teardown (client_session_context *ctx)
        * arguments are workspace values) */
       method_callback_session_final ();
       method_runtime_args_session_final ();
+      histogram_bind_session_final ();
       db_final_client_query_result ();
       db_prepared_tree_free_all ();
 

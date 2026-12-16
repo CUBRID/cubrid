@@ -191,9 +191,17 @@ static int locator_check_class_on_heap (const void *name, void *ent, void *args)
 static SCAN_CODE locator_lock_and_return_object (THREAD_ENTRY * thread_p, LOCATOR_RETURN_NXOBJ * assign,
 						 OID * class_oid, OID * oid, int chn, LOCK lock_mode,
 						 SCAN_OPERATION_TYPE op_type);
+static DISK_ISVALID locator_get_heap_page_class (THREAD_ENTRY * thread_p, const VPID * vpid, OID * class_oid);
+static DISK_ISVALID locator_check_page_of_class (THREAD_ENTRY * thread_p, const VPID * vpid, const OID * class_oid);
+static DISK_ISVALID locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid_hint);
+static int locator_fetch_object (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
+				 LC_FETCH_VERSION_TYPE fetch_version_type,
+				 LC_FETCH_VERSION_TYPE initial_fetch_version_type, OID * class_oid, int class_chn,
+				 int prefetching, LC_COPYAREA ** fetch_area);
 static int locator_find_lockset_missing_class_oids (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset);
 static SCAN_CODE locator_return_object_assign (THREAD_ENTRY * thread_p, LOCATOR_RETURN_NXOBJ * assign, OID * class_oid,
 					       OID * oid, int chn, int guess_chn, SCAN_CODE scan, int tran_index);
+static int locator_copyarea_length_for_one_object (int record_length);
 static LC_LOCKSET *locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_level, LOCK inst_lock,
 						  LOCK class_lock, bool quit_on_errors);
 static bool locator_notify_decache (const OID * class_oid, const OID * oid, void *notify_area);
@@ -2196,6 +2204,195 @@ xlocator_assign_oid (THREAD_ENTRY * thread_p, const HFID * hfid, OID * perm_oid,
 }
 
 /*
+ * locator_get_heap_page_class () - read the class that a heap page names
+ *
+ * return          : DISK_VALID, DISK_INVALID when the page is deallocated or not a heap page, DISK_ERROR on error
+ * thread_p (in)   : thread entry
+ * vpid (in)       : page identifier
+ * class_oid (out) : class in the chain of the page
+ */
+static DISK_ISVALID
+locator_get_heap_page_class (THREAD_ENTRY * thread_p, const VPID * vpid, OID * class_oid)
+{
+  PAGE_PTR pgptr = NULL;
+
+  /* The sector of a destroyed file is free until another file reserves it, and a debug build asserts on the fix of
+   * a page in a free sector: pgbuf_fix_if_not_deallocated () looks at the sector first.
+   * The caller fixes no other page: the latch can be unconditional. */
+  if (pgbuf_fix_if_not_deallocated (thread_p, vpid, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH, &pgptr) != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return DISK_ERROR;
+    }
+  if (pgptr == NULL)
+    {
+      /* deallocated */
+      return DISK_INVALID;
+    }
+
+  if (pgbuf_get_page_ptype (thread_p, pgptr) != PAGE_HEAP)
+    {
+      pgbuf_unfix_and_init (thread_p, pgptr);
+      return DISK_INVALID;
+    }
+
+  if (heap_get_class_oid_from_page (thread_p, pgptr, class_oid) != NO_ERROR)
+    {
+      pgbuf_unfix_and_init (thread_p, pgptr);
+      ASSERT_ERROR ();
+      return DISK_ERROR;
+    }
+
+  pgbuf_unfix_and_init (thread_p, pgptr);
+  return DISK_VALID;
+}
+
+/*
+ * locator_check_page_of_class () - check that a page is a page of the heap file of a class
+ *
+ * return          : DISK_VALID, DISK_INVALID when the page is not a page of the heap of the class, DISK_ERROR on error
+ * thread_p (in)   : thread entry
+ * vpid (in)       : page of an OID from the client
+ * class_oid (in)  : class
+ *
+ * Note: the page is not fixed. Only the file tables of the heap tell whether the page is the heap's.
+ *       The class of a valid page stays locked with SCH_S_LOCK. The root class is not locked: its heap is never
+ *       destroyed.
+ */
+static DISK_ISVALID
+locator_check_page_of_class (THREAD_ENTRY * thread_p, const VPID * vpid, const OID * class_oid)
+{
+  VPID class_vpid;
+  PAGE_PTR pgptr;
+  SPAGE_SLOT *slot_p;
+  bool class_exists;
+  HFID hfid;
+  bool found = false;
+  DISK_ISVALID valid;
+
+  if (OID_IS_ROOTOID (class_oid))
+    {
+      /* the root heap is never destroyed: no lock */
+      boot_find_root_heap (&hfid);
+      return file_is_vpid_in_file (thread_p, &hfid.vfid, vpid);
+    }
+
+  /* TRUNCATE and DROP hold SCH_M_LOCK on the class until they commit. Under SCH_S_LOCK the class record and the
+   * heap file read below are committed ones, and the heap is not destroyed before this transaction ends. */
+  if (lock_object (thread_p, class_oid, oid_Root_class_oid, SCH_S_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
+    {
+      ASSERT_ERROR ();
+      return DISK_ERROR;
+    }
+
+  /* the heap of a dropped class stays until it is reused (DONT_REUSE_OID). Look at the slot of the class with
+   * spage_get_slot (): the other slot readers report a deleted slot as an unknown slot (assert_release).
+   * The root heap does not reuse slots and never deallocates a page, so the page of a class OID is there. */
+  VPID_GET_FROM_OID (&class_vpid, class_oid);
+  pgptr = pgbuf_fix (thread_p, &class_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  if (pgptr == NULL)
+    {
+      ASSERT_ERROR ();
+      valid = DISK_ERROR;
+      goto end;
+    }
+  slot_p = spage_get_slot (pgptr, class_oid->slotid);
+  class_exists = (slot_p != NULL && slot_p->record_type != REC_MARKDELETED
+		  && slot_p->record_type != REC_DELETED_WILL_REUSE);
+  pgbuf_unfix_and_init (thread_p, pgptr);
+  if (!class_exists)
+    {
+      valid = DISK_INVALID;
+      goto end;
+    }
+
+  if (heap_get_class_info (thread_p, class_oid, &hfid, NULL, &found) != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      valid = DISK_ERROR;
+      goto end;
+    }
+  if (!found)
+    {
+      valid = DISK_INVALID;
+      goto end;
+    }
+
+  /* A destroyed heap leaves its page images on disk, and a file that reserves the sector keeps them until it
+   * allocates the pages. The page may also have changed hands before the lock was granted. */
+  valid = file_is_vpid_in_file (thread_p, &hfid.vfid, vpid);
+
+end:
+  if (valid != DISK_VALID)
+    {
+      /* No read follows. Give back this request of the lock, and a lock the transaction held before stays. */
+      lock_unlock_object_donot_move_to_non2pl (thread_p, class_oid, oid_Root_class_oid, SCH_S_LOCK);
+    }
+  return valid;
+}
+
+/*
+ * locator_check_client_oid () - check that an OID a client sent still names a heap page of a heap file
+ *
+ * return              : DISK_VALID, DISK_INVALID when the OID cannot name an object any more, DISK_ERROR on error
+ * thread_p (in)       : thread entry
+ * oid (in)            : OID from the client
+ * class_oid_hint (in) : class of the object as the client knows it, NULL or a NULL OID when it does not
+ *
+ * Note: a client holds OIDs with no lock or latch, and TRUNCATE may destroy the heap file of such an OID meanwhile.
+ *       The page may then be free, deallocated, or of another file. The requests that take an OID from a client
+ *       check it here before they read the object.
+ *       The class of a valid OID stays locked with SCH_S_LOCK until the transaction ends, so its heap stays for
+ *       the read that follows.
+ *       An OID whose page another heap file took looks like an OID of that heap and passes the check.
+ *       With a class from the client, the heap of that class is checked first and the page is not read. A page of
+ *       that heap that is not a heap page (a file table page) passes then, pgbuf_ordered_fix () reports it, and
+ *       locator_fetch_object () answers that the object does not exist.
+ */
+static DISK_ISVALID
+locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid_hint)
+{
+  VPID vpid;
+  OID class_oid;
+  DISK_ISVALID valid;
+
+  if (HEAP_ISJUNK_OID (oid))
+    {
+      return DISK_INVALID;
+    }
+
+  VPID_GET_FROM_OID (&vpid, oid);
+
+  if (class_oid_hint != NULL && !OID_IS_ROOTOID (class_oid_hint) && HEAP_ISJUNK_OID (class_oid_hint))
+    {
+      class_oid_hint = NULL;
+    }
+  if (class_oid_hint != NULL)
+    {
+      valid = locator_check_page_of_class (thread_p, &vpid, class_oid_hint);
+      if (valid != DISK_INVALID)
+	{
+	  return valid;
+	}
+      /* the object may be of another class */
+    }
+
+  /* The sector check and the page read here only find the class. */
+  valid = locator_get_heap_page_class (thread_p, &vpid, &class_oid);
+  if (valid != DISK_VALID)
+    {
+      return valid;
+    }
+  if (class_oid_hint != NULL && OID_EQ (&class_oid, class_oid_hint))
+    {
+      /* checked above */
+      return DISK_INVALID;
+    }
+
+  return locator_check_page_of_class (thread_p, &vpid, &class_oid);
+}
+
+/*
  * locator_find_lockset_missing_class_oids () - Find missing class oids
  *
  * return: NO_ERROR if all OK, ER_ status otherwise
@@ -2322,6 +2519,24 @@ locator_copyarea_add_fetch (const OID * class_oid, const OID * oid, const RECDES
   obj->operation = LC_FETCH;
   mobjs->num_objs++;
   return NO_ERROR;
+}
+
+/*
+ * locator_copyarea_length_for_one_object () - Length of a fetch area that takes one object of the given length
+ *   together with its descriptor
+ *
+ *   return: copy area length
+ *   record_length(in): length of the object, as returned by S_DOESNT_FIT
+ *
+ * NOTE: locator_return_object_assign () needs room for both. An area that takes only the object answers
+ *       S_DOESNT_FIT again, and the object is fetched a third time. For an OOS record, each fetch that fits
+ *       reads its OOS chains.
+ */
+static int
+locator_copyarea_length_for_one_object (int record_length)
+{
+  return (DB_ALIGN (record_length, MAX_ALIGNMENT) + (int) sizeof (LC_COPYAREA_ONEOBJ)
+	  + (int) sizeof (LC_COPYAREA_MANYOBJS));
 }
 
 static SCAN_CODE
@@ -2530,6 +2745,36 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
 		LC_FETCH_VERSION_TYPE fetch_version_type, LC_FETCH_VERSION_TYPE initial_fetch_version_type,
 		OID * class_oid, int class_chn, int prefetching, LC_COPYAREA ** fetch_area)
 {
+  int error_code = NO_ERROR;
+
+  /* the client holds the OID with no lock */
+  switch (locator_check_client_oid (thread_p, oid, class_oid))
+    {
+    case DISK_VALID:
+      break;
+    case DISK_INVALID:
+      *fetch_area = NULL;
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, OID_AS_ARGS (oid));
+      return ER_HEAP_UNKNOWN_OBJECT;
+    default:
+      *fetch_area = NULL;
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  return locator_fetch_object (thread_p, oid, chn, lock, fetch_version_type, initial_fetch_version_type, class_oid,
+			       class_chn, prefetching, fetch_area);
+}
+
+/*
+ * locator_fetch_object () - xlocator_fetch () without the check of the OID (locator_check_client_oid), for a caller
+ *			     that checked it already
+ */
+static int
+locator_fetch_object (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
+		      LC_FETCH_VERSION_TYPE fetch_version_type, LC_FETCH_VERSION_TYPE initial_fetch_version_type,
+		      OID * class_oid, int class_chn, int prefetching, LC_COPYAREA ** fetch_area)
+{
   OID tmp_oid;			/* Uses to hold the class_oid when it is not know by the caller */
   LC_COPYAREA_DESC prefetch_des;
   LOCATOR_RETURN_NXOBJ nxobj;	/* Description to return next obj */
@@ -2583,6 +2828,14 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
     case LC_FETCH_CATALOG_VERSION:
       mvcc_snapshot = logtb_get_catalog_read_snapshot (thread_p, &mvcc_snapshot_catalog, &catalog_read_holds_vacuum);
       assert (mvcc_snapshot != NULL);
+      if (mvcc_snapshot == NULL)
+	{
+	  /* a system transaction gets no catalog read snapshot; a NULL snapshot would mean
+	   * LC_FETCH_CURRENT_VERSION. Read as LC_FETCH_DIRTY_VERSION does, the fetch of the other catalog rows */
+	  assert (!catalog_read_holds_vacuum);
+	  mvcc_snapshot_dirty.snapshot_fnc = mvcc_satisfies_dirty;
+	  mvcc_snapshot = &mvcc_snapshot_dirty;
+	}
       break;
 
     case LC_FETCH_CURRENT_VERSION:
@@ -2712,6 +2965,14 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
 	  break;
 	}
 
+      if (scan == S_ERROR && er_errid () == ER_PB_ORDERED_NO_HEAP)
+	{
+	  /* The check of an OID that came with its class does not read the page of the OID. A page that vacuum
+	   * deallocated may be a file table page of the same heap now: the object does not exist any more. */
+	  er_clear ();
+	  scan = S_DOESNT_EXIST;
+	}
+
       /* Get the real length of current fetch/copy area */
       copyarea_length = nxobj.comm_area->length;
       locator_free_copy_area (nxobj.comm_area);
@@ -2742,7 +3003,7 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
 
       if ((-nxobj.recdes.length) > copyarea_length)
 	{
-	  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+	  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 	}
       else
 	{
@@ -2879,6 +3140,21 @@ xlocator_get_class (THREAD_ENTRY * thread_p, OID * class_oid, int class_chn, con
 
   if (OID_ISNULL (class_oid))
     {
+      /* the client holds the OID with no lock */
+      switch (locator_check_client_oid (thread_p, oid, NULL))
+	{
+	case DISK_VALID:
+	  break;
+	case DISK_INVALID:
+	  *fetch_area = NULL;
+	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, OID_AS_ARGS (oid));
+	  return ER_HEAP_UNKNOWN_OBJECT;
+	default:
+	  *fetch_area = NULL;
+	  ASSERT_ERROR_AND_SET (error_code);
+	  return error_code;
+	}
+
       /*
        * Caller does not know the class of the object. Get the class identifier
        * from disk
@@ -2926,6 +3202,23 @@ xlocator_get_class (THREAD_ENTRY * thread_p, OID * class_oid, int class_chn, con
 }
 
 /*
+ * locator_fetch_all_next () - the next row xlocator_fetch_all () copies: in file order when a file-order walk is
+ *				given, along the page links otherwise
+ */
+static SCAN_CODE
+locator_fetch_all_next (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_FILE_ORDER_SCAN * file_order_scan,
+			OID * class_oid, OID * oid, RECDES * recdes, HEAP_SCANCACHE * scan_cache)
+{
+  if (file_order_scan != NULL)
+    {
+      return heap_file_order_scan_next (thread_p, file_order_scan, class_oid, oid, recdes, scan_cache, COPY,
+					HEAP_RECDES_CONSUME_RAW_BYTES);
+    }
+
+  return heap_next (thread_p, hfid, class_oid, oid, recdes, scan_cache, COPY, HEAP_RECDES_CONSUME_RAW_BYTES);
+}
+
+/*
  * xlocator_fetch_all () - Fetch all instances of a class
  *
  * return: NO_ERROR if all OK, ER_ status otherwise
@@ -2938,13 +3231,24 @@ xlocator_get_class (THREAD_ENTRY * thread_p, OID * class_oid, int class_chn, con
  *   nfetched(out): Current number of object fetched.
  *   last_oid(out): Object identifier of last fetched object
  *   fetch_area(in/out): Pointer to area where the objects are placed
+ *   request_pages(in): the pages' worth of objects to fetch at once
+ *   in_file_order(in): unloaddb asks for the rows in file order (heap_file_order_scan_start ())
+ *   read_ahead_sectors(in): in file order, the upper bound of the read-ahead distance in sectors; 0 gives no hints
  *
+ * Note: in file order, the heap's sectors are taken once per class and kept in the transaction descriptor until
+ *	 the class is done (heap_file_order_cache_get ()); each call goes on from last_oid, so the walk's position
+ *	 stays with the client.  The order is the file's only for the MVCC version of a class with
+ *	 snapshots; any other fetch follows the page links.  The split of the fetchers of unloaddb
+ *	 --fetcher-count (the thread's _unload_cnt_parallel_process) then splits the sectors instead of the pages, so
+ *	 each fetcher fixes only its own pages.
  */
 int
 xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_version_type,
 		    OID * class_oid, int *nobjects, int *nfetched, OID * last_oid, LC_COPYAREA ** fetch_area,
-		    int request_pages)
+		    int request_pages, bool in_file_order, int read_ahead_sectors)
 {
+  HEAP_FILE_ORDER_SCAN file_order_scan;
+  LOG_TDES *tdes = NULL;	/* keeps the sectors of a file-order walk between calls */
   LC_COPYAREA_DESC prefetch_des;	/* Descriptor for decache of objects related to transaction isolation level */
   LC_COPYAREA_MANYOBJS *mobjs;	/* Describe multiple objects in area */
   LC_COPYAREA_ONEOBJ *obj;	/* Describe on object in area */
@@ -3012,19 +3316,28 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
 	    }
 	  goto error;
 	}
+      if (in_file_order && mvcc_is_mvcc_disabled_class (class_oid))
+	{
+	  in_file_order = false;
+	}
       break;
 
     case LC_FETCH_DIRTY_VERSION:
       mvcc_snapshot_dirty.snapshot_fnc = mvcc_satisfies_dirty;
       mvcc_snapshot = &mvcc_snapshot_dirty;
+      /* file order needs the snapshot taken before the sectors; a dirty read has none (and no build_serial) */
+      in_file_order = false;
       break;
 
     case LC_FETCH_CURRENT_VERSION:
       mvcc_snapshot = NULL;
+      /* unloaddb --latest-image: no snapshot, so the page links */
+      in_file_order = false;
       break;
 
     default:
       assert (0);
+      in_file_order = false;
     }
 
   /* Set OID to last fetched object */
@@ -3041,6 +3354,45 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
       *fetch_area = NULL;
 
       goto error;
+    }
+
+  if (in_file_order)
+    {
+      int nparts = 1;
+      int part = 0;
+
+      assert (fetch_version_type == LC_FETCH_MVCC_VERSION && mvcc_snapshot != NULL);
+
+      if (thread_p->_unload_cnt_parallel_process > 1)
+	{
+	  nparts = thread_p->_unload_cnt_parallel_process;
+	  part = thread_p->_unload_parallel_process_idx;
+	}
+
+      tdes = LOG_FIND_CURRENT_TDES (thread_p);
+      assert (tdes != NULL);
+      error_code =
+	heap_file_order_cache_get (thread_p, &tdes->file_order_cache, tdes->trid, mvcc_snapshot->build_serial,
+				   class_oid, hfid);
+      if (error_code == NO_ERROR)
+	{
+	  read_ahead_sectors = MAX (MIN (read_ahead_sectors, LC_FETCH_READ_AHEAD_MAX_SECTORS), 0);
+	  heap_file_order_scan_start (hfid, tdes->file_order_cache, nparts, part, last_oid, read_ahead_sectors,
+				      &file_order_scan);
+	}
+      else
+	{
+	  heap_file_order_cache_free (&tdes->file_order_cache);
+	  (void) heap_scancache_end (thread_p, &scan_cache);
+	  if (*lock != NULL_LOCK)
+	    {
+	      lock_unlock_object (thread_p, class_oid, oid_Root_class_oid, *lock, false);
+	    }
+	  *fetch_area = NULL;
+	  *nobjects = *nfetched = -1;
+
+	  goto error;
+	}
     }
 
   /* Assume that the next object can fit in one page */
@@ -3072,8 +3424,8 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
       mobjs->num_objs = 0;
       offset = 0;
 
-      while ((scan = heap_next (thread_p, hfid, class_oid, &oid, &recdes, &scan_cache, COPY,
-				HEAP_RECDES_CONSUME_RAW_BYTES)) == S_SUCCESS)
+      while ((scan = locator_fetch_all_next (thread_p, hfid, in_file_order ? &file_order_scan : NULL, class_oid, &oid,
+					     &recdes, &scan_cache)) == S_SUCCESS)
 	{
 	  if (locator_copyarea_add_fetch (class_oid, &oid, &recdes, offset, mobjs, obj) != NO_ERROR)
 	    {
@@ -3173,8 +3525,8 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
     {
       heap_scancache_end_when_scan_will_resume (thread_p, &scan_cache);
       /* Set the last_oid.. and the number of fetched objects */
-      obj = LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj);
-      COPY_OID (last_oid, &obj->oid);
+      /* obj stays at the free slot: lock_notify_isolation_incons () below appends there */
+      COPY_OID (last_oid, &LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj)->oid);
       *nfetched += mobjs->num_objs;
       /*
        * If the guess on the number of objects to fetch was low, reset the
@@ -3205,6 +3557,11 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
     }
 
 error:
+  if (tdes != NULL && (error_code != NO_ERROR || OID_ISNULL (last_oid)))
+    {
+      /* the class is done, or the walk failed: the next call starts over */
+      heap_file_order_cache_free (&tdes->file_order_cache);
+    }
   return error_code;
 }
 
@@ -3342,7 +3699,7 @@ xlocator_fetch_lockset (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset, LC_COPYAR
 
 	      if ((-nxobj.recdes.length) > copyarea_length)
 		{
-		  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+		  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		}
 	      else
 		{
@@ -3439,7 +3796,7 @@ xlocator_fetch_lockset (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset, LC_COPYAR
 
 		  if ((-nxobj.recdes.length) > copyarea_length)
 		    {
-		      copyarea_length = ((-nxobj.recdes.length) + sizeof (*nxobj.mobjs));
+		      copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		    }
 		  else
 		    {
@@ -3562,6 +3919,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
   MHT_TABLE *lc_ht_permoids = NULL;	/* Hash table of already found oids */
   HL_HEAPID heap_id = HL_NULL_HEAPID;	/* Id of Heap allocator */
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
+  DISK_ISVALID valid;
 
   struct ht_obj_info
   {
@@ -3570,7 +3928,18 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
   };				/* info stored into hash table */
   struct ht_obj_info *ht_obj;
 
-  /* Make sure that the object exists ? */
+  /* Make sure that the object exists ? The client holds the OID with no lock. */
+  valid = locator_check_client_oid (thread_p, oid, NULL);
+  if (valid == DISK_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto error;
+    }
+  if (valid == DISK_INVALID)
+    {
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, OID_AS_ARGS (oid));
+      goto error;
+    }
   if (!heap_does_exist (thread_p, NULL, oid))
     {
       if (er_errid () != ER_INTERRUPTED)
@@ -4081,19 +4450,23 @@ xlocator_does_exist (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock, LC_
       OID_SET_NULL (class_oid);
     }
 
-  /* Quick fix: we need to check if OID is valid - meaning that page is still valid. This code is going to be
-   * removed with one of the refactoring issues anyway.
-   */
-  if (HEAP_ISVALID_OID (thread_p, oid) != DISK_VALID)
+  /* the client holds the OID with no lock: its heap may be destroyed and the page given to another file */
+  switch (locator_check_client_oid (thread_p, oid, class_oid))
     {
+    case DISK_VALID:
+      break;
+    case DISK_INVALID:
       return LC_DOESNOT_EXIST;
+    default:
+      ASSERT_ERROR ();
+      return LC_ERROR;
     }
 
   /* Prefetch the object if that operation is desirable */
   if (need_fetching && fetch_area != NULL)
     {
-      int ret = xlocator_fetch (thread_p, oid, NULL_CHN, lock, fetch_version_type, fetch_version_type,
-				class_oid, class_chn, prefetching, fetch_area);
+      int ret = locator_fetch_object (thread_p, oid, NULL_CHN, lock, fetch_version_type, fetch_version_type,
+				      class_oid, class_chn, prefetching, fetch_area);
       if (ret == ER_FAILED)
 	{
 	  ASSERT_ERROR ();
@@ -6845,7 +7218,7 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		      bool from_copyarea, heap_pending_record * pending)
 {
   /* *INDENT-OFF* */
-  heap_pending_record received;
+  std::optional<heap_pending_record> received;
   RECDES converted;
   /* *INDENT-ON* */
 #if 0				/* TODO - dead code; do not delete me */
@@ -6944,8 +7317,14 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	}
     }
 
+  /* *INDENT-OFF* */
+  if (from_copyarea || from_workspace)
+    {
+      received.emplace (thread_p);
+    }
   error_code = locator_finalize_oos_record (thread_p, &real_class_oid, &recdes, from_copyarea, from_workspace,
-					    pending, &received, &converted);
+					    pending, received ? &*received : nullptr, &converted);
+  /* *INDENT-ON* */
   if (error_code != NO_ERROR)
     {
       goto error2;
@@ -7406,6 +7785,7 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
   bool no_data_new_address = false;
   REPL_INFO repl_info;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
+  int repl_record_count = -1;
 
   OID superclass_oid;
 
@@ -7424,6 +7804,13 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
   repl_info.repl_info_type = repl_info_type;
   repl_info.need_replication = true;
   repl_info.info = NULL;
+
+  /* the replication records this update logs follow; if it fails, an update record still without its target LSA
+   * and the OOS items that follow it are dropped (see the error label), the rest is rolled back with the statement */
+  if (!LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true)
+    {
+      repl_record_count = repl_get_record_count (thread_p);
+    }
 
   if (OID_IS_ROOTOID (class_oid))
     {
@@ -7948,6 +8335,10 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		  goto error;
 		}
 
+	      /* The stubs of the row's version name chains of the source partition's OOS file, so the move must not
+	       * keep them: finalization keeps a stub only when the destination is the class it was recorded for. */
+	      assert (pending == nullptr || !pending->reuses_stubs_of (real_class_oid));
+
 	      error_code =
 		locator_move_record (thread_p, hfid, class_oid, oid, &real_class_oid, &real_hfid, recdes, scan_cache,
 				     op_type, has_index, force_count, pcontext, mvcc_reev_data, lock_policy,
@@ -7966,7 +8357,7 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       /* *INDENT-OFF* */
       if (from_copyarea || from_workspace)
         {
-          received.emplace ();
+          received.emplace (thread_p);
         }
       error_code = locator_finalize_oos_record (thread_p, class_oid, &recdes, from_copyarea, from_workspace,
                                                pending, received ? &*received : nullptr, &converted);
@@ -8103,6 +8494,14 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
   *force_count = 1;
 
 error:
+
+  if (*force_count != 1 && repl_record_count >= 0)
+    {
+      /* The record of the updated row is logged before the foreign key check and gets its target LSA only above, on
+       * success. A failed update must not leave it to be written at commit without the LSA. Every exit after the record
+       * is logged comes through this label. */
+      repl_cancel_unfilled_update (thread_p, repl_record_count);
+    }
 
   if (old_classname != NULL && old_classname != classname)
     {
@@ -8988,6 +9387,11 @@ locator_repl_add_error_to_copyarea (LC_COPYAREA ** copy_area, RECDES * recdes, L
 
   ptr = recdes->data;
   ptr = or_pack_mem_value (ptr, key_value, NULL);
+  if (ptr == NULL)
+    {
+      /* failed to pack the key value. skip the current error */
+      return;
+    }
   ptr = or_pack_int (ptr, err_code);
   ptr = or_pack_string (ptr, err_msg);
 
@@ -9348,7 +9752,7 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   obj = LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj);
 
   HFID_SET_NULL (&prev_hfid);
-  db_value_put_null (&key_value);
+  db_make_null (&key_value);
   db_make_null (&prior_value);
 
   LC_RECDES_IN_COPYAREA (*reply_area, &reply_recdes);
@@ -9356,6 +9760,9 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   for (i = 0; i < mobjs->num_objs; i++)
     {
       er_clear ();
+
+      /* An error reply packs key_value even when the key was not unpacked; never leave a stale or untyped one. */
+      db_make_null (&key_value);
 
       obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
 
@@ -10020,7 +10427,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 			      LOCATOR_LOCK_POLICY lock_policy)
 {
   /* *INDENT-OFF* */
-  heap_pending_record pending;
+  std::optional<heap_pending_record> pending;
   /* *INDENT-ON* */
   RECDES new_recdes;
   SCAN_CODE scan = S_SUCCESS;	/* Scan return value for next operation */
@@ -10154,24 +10561,27 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
       old_recdes = &copy_recdes;
 
       /* old_recdes is the row's latest version, locked above, so a stub it holds names a chain no committed version
-       * dropped. Only an MVCC update of a row that stays in this heap copies the stubs of the OOS columns it does
-       * not assign: vacuum, not the update, reclaims a chain a later version drops, once no snapshot can read the
-       * versions sharing it (CBRD-27230). */
-      reuse_oos_stubs = (pruning_type == DB_NOT_PARTITIONED_CLASS
-			 && HEAP_UPDATE_IS_MVCC_OP (!mvcc_is_mvcc_disabled_class (&class_oid), force_update_inplace));
+       * dropped. An MVCC update copies the stubs of the OOS columns it does not assign: vacuum, not the update,
+       * reclaims a chain a later version drops, once no snapshot can read the versions sharing it (CBRD-27230).
+       * A stub names a chain of the OOS file of the row's class. heap_oos_finalize_record () keeps it only when the
+       * row goes to attr_info's class. When pruning puts the row in another class, such as another partition, or
+       * attr_info is a partitioned table's root (ODKU), it writes the value to the destination's OOS file instead
+       * (CBRD-28614). */
+      reuse_oos_stubs = HEAP_UPDATE_IS_MVCC_OP (!mvcc_is_mvcc_disabled_class (&class_oid), force_update_inplace);
 
       [[fallthrough]];
 
     case LC_FLUSH_INSERT:
     case LC_FLUSH_INSERT_PRUNE:
     case LC_FLUSH_INSERT_PRUNE_VERIFY:
-      if (heap_attrinfo_prepare_record (thread_p, attr_info, old_recdes, &pending, true, reuse_oos_stubs) != S_SUCCESS)
+      /* *INDENT-OFF* */
+      pending.emplace (thread_p);
+      if (heap_attrinfo_prepare_record (thread_p, attr_info, old_recdes, &*pending, true, reuse_oos_stubs) != S_SUCCESS)
 	{
 	  error_code = ER_FAILED;
 	  break;
 	}
-      /* *INDENT-OFF* */
-      new_recdes = pending.get_recdes ();
+      new_recdes = pending->get_recdes ();
       /* *INDENT-ON* */
 
       /* Assume that it has indices */
@@ -10180,7 +10590,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	  error_code =
 	    locator_insert_force (thread_p, &class_hfid, &class_oid, oid, &new_recdes, true, op_type, scan_cache,
 				  force_count, pruning_type, pcontext, func_preds, UPDATE_INPLACE_NONE, NULL,
-				  LC_FORCE_FLAG_NONE, false, &pending);
+				  LC_FORCE_FLAG_NONE, false, &*pending);
 	}
       else
 	{
@@ -10199,7 +10609,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	    locator_update_force (thread_p, &class_hfid, &class_oid, oid, old_recdes, &new_recdes, has_index,
 				  att_id, n_att_id, op_type, scan_cache, force_count, not_check_fk, repl_info,
 				  pruning_type, pcontext, mvcc_reev_data, force_update_inplace, lock_policy, false,
-				  &pending);
+				  &*pending);
 	  if (error_code != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
@@ -10892,6 +11302,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   int rk_btid_index = -1;
   DB_VALUE *new_key = NULL, *old_key = NULL;
   DB_VALUE *repl_old_key = NULL;
+  bool free_old_key = false;	/* repl_old_key was allocated with pr_make_ext_value () */
   DB_VALUE new_dbvalue, old_dbvalue;
   bool new_isnull, old_isnull;
   const PR_TYPE *pr_type;
@@ -11039,6 +11450,8 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   for (i = 0; i < num_btids; i++)
     {
       index = &(new_attrinfo->last_classrepr->indexes[i]);
+      /* the check below sets found_btid only for some indexes: start every index from true */
+      found_btid = true;
       /* TODO: The replication condition is checked here inside the loop, but the actual
        *       replication log is generated after the loop. This split is worth cleaning up
        *       in a future refactoring. */
@@ -11405,6 +11818,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
       if (rk_btid_index == i && repl_old_key == NULL)
 	{
 	  repl_old_key = pr_make_ext_value ();
+	  free_old_key = (repl_old_key != NULL);
 	  pr_clone_value (old_key, repl_old_key);
 	}
 
@@ -11423,8 +11837,6 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   if (rk_btid_index != -1)
     {
       assert (repl_info != NULL);
-
-      bool free_old_key = false;
 
       if (repl_old_key == NULL)
 	{
@@ -11456,25 +11868,25 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	      repl_old_key->data.midxkey.domain = key_domain;
 	    }
 	}
-      else
-	{
-	  free_old_key = true;
-	}
 
       /* insert oos replication log */
       if (heap_recdes_contains_oos (new_recdes))
 	{
+	  /* The loop above leaves new_key at the key of the last index it visited, not necessarily the RK. A MIDXKEY
+	   * needs its domain: without one, or_pack_mem_value () packs no key. */
+	  db_make_null (&new_dbvalue);
+	  key_domain = NULL;
+	  new_key =
+	    heap_attrvalue_get_key (thread_p, rk_btid_index, new_attrinfo, new_recdes, &new_btid, &new_dbvalue,
+				    aligned_newbuf, NULL, &key_domain);
 	  if (new_key == NULL)
 	    {
-	      db_make_null (&new_dbvalue);
-	      new_key =
-		heap_attrvalue_get_key (thread_p, rk_btid_index, new_attrinfo, new_recdes, &new_btid, &new_dbvalue,
-					aligned_newbuf, NULL, NULL);
-	      if (new_key == NULL)
-		{
-		  error_code = ER_FAILED;
-		  goto error;
-		}
+	      error_code = ER_FAILED;
+	      goto error;
+	    }
+	  if (DB_VALUE_DOMAIN_TYPE (new_key) == DB_TYPE_MIDXKEY)
+	    {
+	      new_key->data.midxkey.domain = key_domain;
 	    }
 
 	  for (int i = 0; i < (int) thread_p->oos_oids.size (); i++)
@@ -11507,6 +11919,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	{
 	  pr_free_ext_value (repl_old_key);
 	  repl_old_key = NULL;
+	  free_old_key = false;
 	}
       else if (repl_old_key == &old_dbvalue)
 	{
@@ -11556,9 +11969,15 @@ error:
       old_key = NULL;
     }
 
-  if (repl_old_key != NULL)
+  /* repl_old_key was allocated here only when free_old_key is set; otherwise it points at old_dbvalue or into
+   * old_attrinfo, which are released like on the normal path */
+  if (free_old_key)
     {
       pr_free_ext_value (repl_old_key);
+    }
+  else if (repl_old_key == &old_dbvalue)
+    {
+      pr_clear_value (&old_dbvalue);
     }
 
   /* Deallocate any index_list .. if any */
@@ -12073,6 +12492,8 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
   bool is_scancache_started = false;
   bool is_attrinfo_started = false;
   bool is_bt_checkscan_started = false;
+  bool is_heap_counted = true;	/* Step 1 counted every object of the heap that the index must hold */
+  bool is_btree_counted = true;	/* Step 2 counted every object of the index */
 
   mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
   if (mvcc_snapshot == NULL)
@@ -12146,7 +12567,14 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	  if (locator_eval_filter_predicate (thread_p, &index->btid, index->filter_predicate, class_oid, &p_inst_oid, 1,
 					     &recordp, &ev_res) != NO_ERROR)
 	    {
-	      isallvalid = DISK_ERROR;
+	      /* Whether the index must hold the object is unknown, so num_heap_oids is not exact and the object is not
+	       * checked. */
+	      is_heap_counted = false;
+	      if (isallvalid != DISK_INVALID)
+		{
+		  isallvalid = DISK_ERROR;
+		}
+	      continue;
 	    }
 	  else if (ev_res != V_TRUE)
 	    {
@@ -12251,9 +12679,20 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	}
     }
 
-  if (scan != S_END && isallvalid != DISK_INVALID)
+  if (scan != S_END)
     {
-      isallvalid = DISK_ERROR;
+      if (er_errid () == ER_INTERRUPTED)
+	{
+	  /* in case of user interrupt */
+	  goto error;
+	}
+
+      /* The heap scan stopped early, so num_heap_oids is not the number of objects of the heap. */
+      is_heap_counted = false;
+      if (isallvalid != DISK_INVALID)
+	{
+	  isallvalid = DISK_ERROR;
+	}
     }
 
   /* close the index check-scan */
@@ -12316,17 +12755,20 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	  != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       if (btree_range_scan (thread_p, &bt_scan, btree_range_scan_select_visible_oids) != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       oid_cnt = bt_scan.n_oids_read_last_iteration;
       if (oid_cnt < 0)
 	{
 	  assert (false);
+	  is_btree_counted = false;
 	  break;
 	}
       oid_area = isid.oid_list->oidp;
@@ -12382,7 +12824,16 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
       isallvalid = DISK_INVALID;
     }
 
-  if (num_heap_oids != num_btree_oids)
+  if (!is_heap_counted || !is_btree_counted)
+    {
+      /* A scan stopped early (an interrupt or an error), or the filter predicate of an object could not be
+       * evaluated, so the counts cannot be compared and the index is not reported consistent. */
+      if (isallvalid != DISK_INVALID)
+	{
+	  isallvalid = DISK_ERROR;
+	}
+    }
+  else if (num_heap_oids != num_btree_oids)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -12507,6 +12958,8 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
   long long btree_oid_cnt, btree_null_cnt, btree_key_cnt;
 #endif /* SERVER_MODE */
   bool bt_checkscan_inited = false;
+  bool is_heap_counted = true;	/* Step 1 counted every object of the heaps */
+  bool is_btree_counted = true;	/* Step 2 counted every object of the index */
 
   mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
   if (mvcc_snapshot == NULL)
@@ -12709,9 +13162,20 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 	    }
 	}
 
-      if (scan != S_END && isallvalid != DISK_INVALID)
+      if (scan != S_END)
 	{
-	  isallvalid = DISK_ERROR;
+	  if (er_errid () == ER_INTERRUPTED)
+	    {
+	      /* in case of user interrupt */
+	      goto error;
+	    }
+
+	  /* The heap scan stopped early, so num_heap_oids is not the number of objects of the heaps. */
+	  is_heap_counted = false;
+	  if (isallvalid != DISK_INVALID)
+	    {
+	      isallvalid = DISK_ERROR;
+	    }
 	}
 
       /* close the index check-scan */
@@ -12766,11 +13230,13 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 	  NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       if (btree_range_scan (thread_p, &bt_scan, btree_range_scan_select_visible_oids) != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       oid_cnt = bt_scan.n_oids_read_last_iteration;
@@ -12781,6 +13247,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
       if (oid_cnt == -1)
 	{
 	  assert (false);
+	  is_btree_counted = false;
 	  break;
 	}
 
@@ -12897,8 +13364,16 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
     }
 #endif
 
-  /* Do the numbers add up? */
-  if (num_heap_oids != num_btree_oids + num_nulls)
+  /* Do the numbers add up? A scan that stopped early (an interrupt or an error) has no number to compare, and the
+   * index is not reported consistent then. */
+  if (!is_heap_counted || !is_btree_counted)
+    {
+      if (isallvalid != DISK_INVALID)
+	{
+	  isallvalid = DISK_ERROR;
+	}
+    }
+  else if (num_heap_oids != num_btree_oids + num_nulls)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -12923,7 +13398,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
     }
 
 #if defined(SA_MODE)
-  if (num_heap_oids != btree_oid_cnt)
+  if (is_heap_counted && num_heap_oids != btree_oid_cnt)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -12947,7 +13422,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
       isallvalid = DISK_INVALID;
     }
 
-  if (num_nulls != btree_null_cnt)
+  if (is_heap_counted && num_nulls != btree_null_cnt)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -14208,7 +14683,7 @@ xlocator_fetch_lockhint_classes (THREAD_ENTRY * thread_p, LC_LOCKHINT * lockhint
 
 	      if ((-nxobj.recdes.length) > copyarea_length)
 		{
-		  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+		  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		}
 	      else
 		{
@@ -14481,8 +14956,8 @@ xlocator_check_fk_validity (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid,
   int error_code;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
 
-  /* The parent learns of this foreign key only after this check, so keep its writers out until commit, as
-   * btree_load_check_fk () does when it builds the index. */
+  /* The parent learns of this foreign key only after this check, so keep its writers out until commit. This SIX does
+   * not cover the partitions of a partitioned parent: btree_check_foreign_key () locks the parent rows instead. */
   if (lock_object (thread_p, pk_cls_oid, oid_Root_class_oid, SIX_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
     {
       ASSERT_ERROR_AND_SET (error_code);
@@ -14680,15 +15155,25 @@ xlocator_lock_and_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * 
 		  break;
 		}
 
-	      if (instance_lock_timeout == NULL)
+	      lock_result = lock_object (thread_p, &oid, class_oid, *instance_lock, LK_COND_LOCK);
+	      if (lock_result == LK_NOTGRANTED_DUE_TIMEOUT)
 		{
-		  lock_result = lock_object (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK);
-		}
-	      else
-		{
-		  lock_result =
-		    lock_object_wait_msecs (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK,
-					    *instance_lock_timeout);
+		  /* the request below may wait, and a lock waiter must not keep a page fixed */
+		  if (scan_cache.page_watcher.pgptr != NULL)
+		    {
+		      pgbuf_ordered_unfix (thread_p, &scan_cache.page_watcher);
+		    }
+
+		  if (instance_lock_timeout == NULL)
+		    {
+		      lock_result = lock_object (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK);
+		    }
+		  else
+		    {
+		      lock_result =
+			lock_object_wait_msecs (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK,
+						*instance_lock_timeout);
+		    }
 		}
 
 	      if (lock_result != LK_GRANTED)
@@ -14801,8 +15286,8 @@ xlocator_lock_and_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * 
     {
       heap_scancache_end_when_scan_will_resume (thread_p, &scan_cache);
       /* Set the last_oid.. and the number of fetched objects */
-      obj = LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj);
-      COPY_OID (last_oid, &obj->oid);
+      /* obj stays at the free slot: lock_notify_isolation_incons () below appends there */
+      COPY_OID (last_oid, &LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj)->oid);
       *nfetched += mobjs->num_objs;
       /*
        * If the guess on the number of objects to fetch was low, reset the
@@ -14992,7 +15477,9 @@ xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int
 
 	  if (check_only)
 	    {
-	      heap_pending_record layout;
+	      /* *INDENT-OFF* */
+	      heap_pending_record layout (thread_p);
+	      /* *INDENT-ON* */
 
 	      if (heap_attrinfo_prepare_record (thread_p, &attr_info, &recdes, &layout, false) != S_SUCCESS)
 		{
@@ -15531,7 +16018,7 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
 		}
 
 	      /* *INDENT-OFF* */
-              heap_pending_record prepared;
+              heap_pending_record prepared (thread_p);
 	      if (heap_oos_begin_insert_publication (thread_p) != S_SUCCESS)
 		{
 		  error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
@@ -17004,6 +17491,12 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
         }
       row.record ().set_type (pending.type);
     }
+  /* The OOS values of every row are logged before the first row's heap record and its supplemental record, so the
+   * supplemental log of a row must not point cdc back at them (LOG_SUPPLEMENT_OOS_REF): it copies them instead. */
+  for (cubthread::entry::oos_published_ref &published : thread_p->oos_oids)
+    {
+      LSA_SET_NULL (&published.log_lsa);
+    }
 
   // Take into account the unfill factor of the heap file.
   heap_max_page_size = heap_nonheader_page_capacity () * (1.0f - prm_get_float_value (PRM_ID_HF_UNFILL_FACTOR));
@@ -17258,8 +17751,8 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
   OID oos_oid = oid_Null_oid;
   OR_BUF buf = { NULL, NULL, NULL, NULL };
   char *stub_ptr = NULL;
-  int offset_size = 0;
-  int offset = 0;
+  int entry = 0;
+  int next_entry = 0;
   int oos_oid_count = 0;
   int error = NO_ERROR;
 
@@ -17277,7 +17770,6 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
     }
 
   classrep = attr_info.last_classrepr;
-  offset_size = OR_GET_OFFSET_SIZE (recdes->data);
 
   for (int i = 0; i < classrep->n_attributes; i++)
     {
@@ -17288,33 +17780,20 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
 	  continue;
 	}
 
-      if (OR_VAR_IS_NULL (recdes->data, attrepr->location))
+      /* Read both offset table entries bounding the attribute only after checking that the header and the
+       * entries lie inside the record, so a truncated replicated record is rejected instead of read past
+       * (CBRD-27874). */
+      if (heap_recdes_get_var_offset_pair (recdes, attrepr->location, &entry, &next_entry) != NO_ERROR)
 	{
-	  continue;
-	}
-
-      offset = 0;
-
-      switch (offset_size)
-	{
-	case OR_BYTE_SIZE:
-	  offset = OR_GET_BYTE (OR_VAR_TABLE_ELEMENT_PTR (OR_GET_OBJECT_VAR_TABLE (recdes->data),
-							  attrepr->location, offset_size));
-	  break;
-
-	case OR_SHORT_SIZE:
-	  offset = OR_GET_SHORT (OR_VAR_TABLE_ELEMENT_PTR (OR_GET_OBJECT_VAR_TABLE (recdes->data),
-							   attrepr->location, offset_size));
-	  break;
-
-	default:
-	  assert_release (false);
-	  error = ER_FAILED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		  "malformed variable offset table while applying replicated heap record");
+	  error = ER_HA_GENERIC_ERROR;
 	  goto end;
 	}
 
-      if (!OR_IS_OOS (offset))
+      if (OR_GET_VAR_OFFSET (entry) == OR_GET_VAR_OFFSET (next_entry) || !OR_IS_OOS (entry))
 	{
+	  /* a NULL or an inline value */
 	  continue;
 	}
 
@@ -17460,29 +17939,13 @@ xlob_remove_dir (THREAD_ENTRY * thread_p, HFID * hfid, int attrid)
  * hfid (in) : Used to construct the LOB directory.
  * attrid (in) : Used to construct the LOB directory.
  *               If attrid is -1, it represents all LOB directories for the table.
- *               In this case, the path is constructed using the hfid as a prefix.
+ *               In this case, the path is a keyword ending in '_' that matches them as a prefix.
  */
 static int
 locator_lob_make_dir_path (char *lob_path, const HFID * hfid, int attrid)
 {
-  int ret;
-
   assert (hfid != NULL);
   assert (lob_path != NULL);
 
-  if (attrid == -1)
-    {
-      ret = snprintf (lob_path, PATH_MAX, "%d%d%d", HFID_AS_ARGS (hfid));
-    }
-  else
-    {
-      ret = snprintf (lob_path, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (hfid), attrid);
-    }
-
-  if (ret < 0 || ret >= PATH_MAX)
-    {
-      return ER_FAILED;
-    }
-
-  return NO_ERROR;
+  return es_make_lob_dir_name (lob_path, PATH_MAX, HFID_AS_ARGS (hfid), attrid);
 }

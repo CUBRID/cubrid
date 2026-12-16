@@ -24,29 +24,39 @@
 
 #include "config.h"
 
+#include "query_planner.h"
+
+#include <assert.h>
+#include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <math.h>
-#include <ctype.h>
-#include <assert.h>
+
 #if !defined(WINDOWS)
 #include <values.h>
 #endif /* !WINDOWS */
-#include "json_builder.h"
 
-#include "parser.h"
-#include "object_domain.h"
+#include "dbtype.h"
+#include "domain_rules.h"	/* domain_hashable_resolve (), domain_key_value_domain () */
+#include "environment_variable.h"
+#include "histogram_cl.hpp"
+#include "intl_support.h"
+#include "json_builder.h"
+#include "jsp_cl.h"		/* jsp_is_sp_parallel_eligible () */
+#include "memory_hash.h"	/* MHT_HLS_ENTRY for hash-join spill cost */
+#include "misc_string.h"
+#include "network_interface_cl.h"
+#include "object_domain.h"	/* tp_value_compare (), to tell an empty range from an out-of-range one */
 #include "object_primitive.h"
 #include "optimizer.h"
-#include "query_planner.h"
-#include "query_graph.h"
-#include "environment_variable.h"
-#include "misc_string.h"
-#include "system_parameter.h"
 #include "parser.h"
 #include "parser_message.h"
-#include "intl_support.h"
+#include "query_graph.h"
+#include "regu_var.hpp"
+#include "schema_manager.h"
+#include "set_object.h"
 #include "storage_common.h"
+#include "system_parameter.h"
 #include "xasl_analytic.hpp"
 #include "xasl_generation.h"
 #include "schema_manager.h"
@@ -374,6 +384,8 @@ static void qo_worst_cost (QO_PLAN *);
 static void qo_zero_cost (QO_PLAN *);
 
 static bool qo_node_is_multi_class (QO_NODE * node);
+static bool qo_nl_inner_scans_per_class (QO_PLAN * inner);
+static bool qo_nl_inner_reruns_outer (QO_PLAN * inner);
 static QO_PLAN *qo_outer_join_wrap_inner_scan (QO_PLAN * inner);
 static double qo_seg_ndv (QO_SEGMENT * seg);
 static bool qo_seg_has_unique_index (QO_SEGMENT * seg);
@@ -429,6 +441,8 @@ static int qo_examine_merge_join (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BI
 				  BITSET *, int);
 static int qo_examine_hash_join (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BITSET *, BITSET *, BITSET *, BITSET *,
 				 BITSET *, int);
+static bool qo_can_hash_terms (QO_ENV * env, BITSET * terms);
+static PT_NODE *qo_check_collection_type (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static int qo_examine_correlated_index (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BITSET *, BITSET *, BITSET *,
 					int *);
 static int qo_examine_follow (QO_INFO *, QO_TERM *, QO_INFO *, BITSET *, BITSET *);
@@ -491,7 +505,6 @@ static int qo_has_is_not_null_term (QO_NODE * node);
 static bool qo_validate_index_term_notnull (QO_ENV * env, QO_INDEX_ENTRY * index_entryp, int seg_idx);
 static bool qo_validate_index_attr_notnull (QO_ENV * env, QO_INDEX_ENTRY * index_entryp, PT_NODE * col);
 static int qo_validate_index_for_sort (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp, SORT_TYPE sort_type);
-static bool qo_index_holds_all_rows (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp);
 static bool qo_index_covers_analytic_sort (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entryp, bool any);
 static PT_NODE *qo_index_covers_analytic_sort_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 						   int *continue_walk);
@@ -525,6 +538,9 @@ static PT_NODE *qo_check_serial_subquery (PARSER_CONTEXT * parser, PT_NODE * tre
 static PT_NODE *qo_check_hjoin_term_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *qo_skip_subquery (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static int qo_query_serial_level (QO_ENV * env);
+static PT_NODE *qo_check_groupby_skip_serial_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
+						  int *continue_walk);
+static bool qo_groupby_skip_runs_parallel (QO_PLAN * scan);
 static bool qo_check_orderby_skip_descending (QO_PLAN * plan);
 static bool qo_check_skip_term (QO_ENV * env, BITSET visited_segs, QO_TERM * term, BITSET * visited_terms,
 				BITSET * cur_visited_terms);
@@ -533,6 +549,7 @@ static bool qo_check_groupby_skip_descending (QO_PLAN * plan, PT_NODE * list);
 static int qo_walk_plan_tree (QO_PLAN * plan, QO_WALK_FUNCTION f, void *arg);
 static double qo_bitmap_heap_gain (QO_PLAN * planp);
 static bool qo_bitmap_heap_allowed (QO_PLANNER * planner);
+static bool qo_index_holds_minmax_column (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * range_terms);
 static bool qo_plan_has_bitmap_heap (QO_PLAN * plan);
 static bool qo_plan_saves_sort (QO_PLAN * plan);
 static void qo_generate_bitmap_heap_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * ni_entryp,
@@ -547,6 +564,8 @@ static int qo_unset_multi_range_optimization (QO_PLAN * plan, void *arg);
 static bool qo_plan_is_orderby_skip_candidate (QO_PLAN * plan);
 static bool qo_is_sort_limit (QO_PLAN * plan);
 static int qo_check_like_recompile_candidate (QO_PLAN * plan, void *arg);
+static void qo_reset_index_skip_flags (QO_ENV * env);
+static void qo_finalize_best_plan (QO_PLANNER * planner, QO_PLAN * plan);
 
 static trace_json_t *qo_plan_scan_print_json (QO_PLAN * plan);
 static trace_json_t *qo_plan_sort_print_json (QO_PLAN * plan);
@@ -2574,11 +2593,10 @@ qo_top_plan_new (QO_PLAN * plan)
 	      parser_free_node (parser, group_sort_list);
 	    }
 
-	  if (groupby_skip && plan->plan_type == QO_PLANTYPE_JOIN && plan->info->planner->groupby_limit_groups > 0.0
-	      && qo_groupby_skip_driving_scan (plan) == NULL)
+	  if (groupby_skip && plan->plan_type == QO_PLANTYPE_JOIN && qo_groupby_skip_driving_scan (plan) == NULL)
 	    {
-	      /* for a GROUP BY with a LIMIT the order of a join other than nested loops is not kept: it sorts, and
-	       * pays the sort (CBRD-27685) */
+	      /* the order of a join other than nested loops is not kept: it sorts, and pays the sort (CBRD-27685,
+	       * CBRD-27187) */
 	      groupby_skip = false;
 	    }
 
@@ -2588,7 +2606,7 @@ qo_top_plan_new (QO_PLAN * plan)
 
 	      if (driving == NULL)
 		{
-		  /* a join that cannot skip the GROUP BY keeps its plan as before, except that a full index scan
+		  /* a plan that is neither a scan nor a join keeps its plan as before, except that a full index scan
 		   * generated for the GROUP BY order (qo_check_plan_on_info ()) has nothing to give it */
 		  if (qo_walk_plan_tree (plan, qo_check_groupby_iscan, NULL) != NO_ERROR)
 		    {
@@ -2629,9 +2647,12 @@ qo_top_plan_new (QO_PLAN * plan)
 		  plan->iscan_sort_list = NULL;
 		}
 
-	      /* if the order by is not skipped we drop the plan because it didn't helped us */
+	      /* if the order by is not skipped we drop the plan because it didn't helped us. A join over a full index
+	       * scan generated for the GROUP BY order is dropped only when the scan is priced as stopping at the LIMIT
+	       * groups (CBRD-27685), which a join that does not skip reads whole; without a LIMIT it is priced whole and
+	       * the join sorts, as when it is the only plan of its node under USING INDEX (CBRD-27187) */
 	      if (qo_is_iscan_from_groupby (plan) || qo_is_iscan_from_orderby (plan)
-		  || (plan->plan_type == QO_PLANTYPE_JOIN
+		  || (plan->plan_type == QO_PLANTYPE_JOIN && plan->info->planner->groupby_limit_groups > 0.0
 		      && qo_walk_plan_tree (plan, qo_check_groupby_iscan, NULL) != NO_ERROR))
 		{
 		  qo_worst_cost (plan);
@@ -2721,7 +2742,8 @@ qo_top_plan_new (QO_PLAN * plan)
 		{
 		  /*
 		   * orderby_skip was accepted because the outermost index scan returns rows in ORDER BY order,
-		   * but a hash join or a merge join that re-sorts its outer (see qo_join_new) loses that order.
+		   * but a hash join, a merge join that re-sorts its outer or an NL join whose inner is read class by
+		   * class (see qo_join_new) loses that order.
 		   * Append a SORT_ORDERBY plan so that the subplans can keep the order by skip.
 		   */
 		  plan = qo_sort_new (plan, QO_UNORDERED, SORT_ORDERBY);
@@ -4455,11 +4477,10 @@ qo_bitmap_heap_allowed (QO_PLANNER * planner)
       /* the statement may stop its scans at the row limit */
       return false;
     }
-  if (PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_MINMAX_NULL_FILTERED))
-    {
-      /* a MIN or MAX read off one end of the key range needs the key order, and stops there */
-      return false;
-    }
+  /* a MIN or MAX read off one end of the key range needs the key order, and stops there: that holds for the scans of
+   * the indexes that have the column right after their equality-bound keys, which qo_generate_bitmap_heap_scan ()
+   * leaves in key order
+   * (qo_index_holds_minmax_column ()) */
   if (planner->P > 1)
     {
       /* the parts of a join with no term between them are joined by nested loops, whose inner runs once an outer
@@ -4487,6 +4508,105 @@ qo_bitmap_heap_allowed (QO_PLANNER * planner)
 }
 
 /*
+ * qo_find_minmax_column () - parser_walk_tree () pre function: the column of a MIN or MAX of the block
+ *   return: the node
+ *   arg(out): PT_NODE **, the PT_NAME argument of the first MIN or MAX found
+ */
+static PT_NODE *
+qo_find_minmax_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE **column = (PT_NODE **) arg;
+
+  if (*column != NULL || PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      /* found, or a subquery: its aggregates are its own */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+  if (node->node_type == PT_FUNCTION
+      && (node->info.function.function_type == PT_MIN || node->info.function.function_type == PT_MAX)
+      && node->info.function.arg_list != NULL && node->info.function.arg_list->node_type == PT_NAME)
+    {
+      *column = node->info.function.arg_list;
+      *continue_walk = PT_LIST_WALK;
+    }
+  return node;
+}
+
+/*
+ * qo_index_holds_minmax_column () - whether a scan of the index may read the block's MIN or MAX off one end of its
+ *				     key range
+ *   return: true when the scan has to stay in key order
+ *   env(in): the block
+ *   index_entry(in): the index
+ *   range_terms(in): the key range terms of the scan
+ *
+ * Note: The value is read off one end only when the column is the key right after the keys the scan binds with an
+ *	 equality: qo_plan_compute_iscan_sort_list () decides so after the search, and this counts those keys the
+ *	 same way. A scan whose earlier key is a range (k BETWEEN ... on an index (k, v) for MAX (v)) reads every
+ *	 row of the range whatever its order, so it may go through the bitmap. An index skip scan is counted as
+ *	 binding no key, as there.
+ */
+static bool
+qo_index_holds_minmax_column (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * range_terms)
+{
+  PT_NODE *tree = QO_ENV_PT_TREE (env);
+  PT_NODE *column = NULL;
+  BITSET_ITERATOR iter;
+  int nterms, equi_nterms, t, pos;
+
+  if (tree == NULL || !PT_IS_SELECT (tree) || !PT_SELECT_INFO_IS_FLAGED (tree, PT_SELECT_INFO_MINMAX_NULL_FILTERED))
+    {
+      return false;
+    }
+  (void) parser_walk_tree (QO_ENV_PARSER (env), tree->info.query.q.select.list, qo_find_minmax_column, &column, NULL,
+			   NULL);
+  if (column == NULL)
+    {
+      (void) parser_walk_tree (QO_ENV_PARSER (env), tree->info.query.q.select.having, qo_find_minmax_column, &column,
+			       NULL, NULL);
+    }
+  if (column == NULL || index_entry == NULL || index_entry->seg_idxs == NULL)
+    {
+      /* the column is not known here: keep the key order, as before */
+      return true;
+    }
+
+  nterms = (range_terms != NULL) ? bitset_cardinality (range_terms) : 0;
+  equi_nterms = nterms;
+  if (nterms > 0)
+    {
+      for (t = bitset_iterate (range_terms, &iter); t != -1; t = bitset_next_member (&iter))
+	{
+	  if (!QO_TERM_IS_FLAGED (QO_ENV_TERM (env, t), QO_TERM_EQUAL_OP))
+	    {
+	      equi_nterms = nterms - 1;
+	      break;
+	    }
+	}
+    }
+  if (index_entry->rangelist_seg_idx != -1)
+    {
+      equi_nterms = MIN (equi_nterms, index_entry->rangelist_seg_idx);
+    }
+
+  for (pos = 0; pos < index_entry->nsegs; pos++)
+    {
+      if (pos != equi_nterms && !(pos == 0 && index_entry->is_iss_candidate))
+	{
+	  continue;
+	}
+      if (index_entry->seg_idxs[pos] >= 0
+	  && intl_identifier_casecmp (QO_SEG_NAME (QO_ENV_SEG (env, index_entry->seg_idxs[pos])),
+				      column->info.name.original) == 0)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
  * qo_generate_bitmap_heap_scan () - make the plan of an index scan that reads its heap through a bitmap
  *   return: nothing
  *   infop(in): the info of the node
@@ -4505,6 +4625,12 @@ qo_generate_bitmap_heap_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_EN
   QO_PLAN *planp;
 
   if (planner == NULL || !qo_bitmap_heap_allowed (planner))
+    {
+      return;
+    }
+  /* a class hierarchy (a partitioned class) gets no min/max only scan: qo_plan_compute_iscan_sort_list () gives it no
+   * order, so its scans read every row of the range and may go through the bitmap */
+  if (!QO_NODE_IS_CLASS_HIERARCHY (nodep) && qo_index_holds_minmax_column (planner->env, ni_entryp->head, range_terms))
     {
       return;
     }
@@ -5393,11 +5519,7 @@ qo_mjoin_input_sorted (QO_PLAN * input, QO_EQCLASS * order, BITSET * join_terms,
 	}
       else
 	{
-	  side = pt_right_part (expr);
-	  if (expr->info.expr.op == PT_RANGE && side != NULL)
-	    {
-	      side = side->info.expr.arg1;
-	    }
+	  side = pt_eq_right_part (expr);
 	}
 
       if (side == NULL || !pt_is_name_node (side))
@@ -5519,11 +5641,7 @@ qo_mjoin_terms_are_names (QO_ENV * env, BITSET * join_terms)
 	  return false;
 	}
 
-      rhs = pt_right_part (expr);
-      if (expr->info.expr.op == PT_RANGE && rhs != NULL)
-	{
-	  rhs = rhs->info.expr.arg1;
-	}
+      rhs = pt_eq_right_part (expr);
 
       if (!pt_is_name_node (pt_left_part (expr)) || rhs == NULL || !pt_is_name_node (rhs))
 	{
@@ -5603,8 +5721,9 @@ qo_plan_compute_mjoin_sort_list (QO_PLAN * root, PT_NODE * order_by)
 	  break;
 
 	case QO_PLANTYPE_JOIN:
-	  plan = (plan->plan_un.join.join_method == QO_JOINMETHOD_NL_JOIN
-		  || plan->plan_un.join.join_method == QO_JOINMETHOD_IDX_JOIN) ? plan->plan_un.join.outer : NULL;
+	  plan = ((plan->plan_un.join.join_method == QO_JOINMETHOD_NL_JOIN
+		   || plan->plan_un.join.join_method == QO_JOINMETHOD_IDX_JOIN)
+		  && !qo_nl_inner_reruns_outer (plan->plan_un.join.inner)) ? plan->plan_un.join.outer : NULL;
 	  break;
 
 	default:
@@ -5736,7 +5855,7 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
    * the inner is probed per outer row and does not change the output order,
    * and order-by-skip likewise follows only the outer.
    * (A right outer join is normalized to a left one, so the outer is still the order-driving side.)
-   * The hash/merge branches below override this to true for their own output. */
+   * The hash/merge branches below and an NL inner read class by class override this to true. */
   plan->need_final_sort = outer->need_final_sort;
 
   switch (join_method)
@@ -5781,6 +5900,11 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
 	    {
 	      inner = qo_outer_join_wrap_inner_scan (inner);
 	    }
+	}
+
+      if (inner != NULL && qo_nl_inner_reruns_outer (inner))
+	{
+	  plan->need_final_sort = true;
 	}
 
       break;
@@ -6490,7 +6614,7 @@ qo_nl_inner_partitions_walk_per_row (QO_NODE * node)
  *
  * Note: an Object fetch inner is driven by the scan at the bottom of its path.
  */
-bool
+static bool
 qo_nl_inner_scans_per_class (QO_PLAN * inner)
 {
   while (inner->plan_type == QO_PLANTYPE_FOLLOW)
@@ -6500,6 +6624,19 @@ qo_nl_inner_scans_per_class (QO_PLAN * inner)
 
   return (inner->plan_type == QO_PLANTYPE_SCAN && QO_NODE_IS_CLASS_HIERARCHY (inner->plan_un.scan.node)
 	  && !qo_nl_inner_partitions_walk_per_row (inner->plan_un.scan.node));
+}
+
+/*
+ * qo_nl_inner_reruns_outer () - whether an NL join runs its outer scan again for each class of its inner
+ *   return: bool
+ *   inner(in): the inner plan of the NL join
+ *
+ * Note: the outer order is then lost. A SEMI/ANTI inner is walked per outer row instead.
+ */
+static bool
+qo_nl_inner_reruns_outer (QO_PLAN * inner)
+{
+  return qo_nl_inner_scans_per_class (inner) && qo_plan_semi_anti_join_type (inner) == PT_JOIN_NONE;
 }
 
 /*
@@ -7294,14 +7431,13 @@ qo_is_groupby_limit_term (PT_NODE * term)
 
 /*
  * qo_groupby_skip_driving_scan () - the scan whose order a plan skips the GROUP BY in
- *   return: the plan itself when it is a scan; for a GROUP BY that stops at its LIMIT, the outermost scan of a chain
- *	     of nested-loop joins, which emit the rows in that scan's order unless an inner reads a class hierarchy or
- *	     a partitioned class; NULL otherwise
+ *   return: the plan itself when it is a scan; the outermost scan of a chain of nested-loop joins, which emit the rows
+ *	     in that scan's order unless an inner reads a class hierarchy or a partitioned class; NULL otherwise
  *   plan(in):
  *
- * Note: a join is limited to a GROUP BY with a LIMIT (CBRD-27685). Without one, the join skips nothing that its
- *	 parallel scan and sort would not do faster, and the cost of the sort it saves is not priced to tell
- *	 (CBRD-27728).
+ * Note: a join skips the GROUP BY with or without a LIMIT (CBRD-27187). With a LIMIT it also stops at the LIMIT
+ *	 groups and is priced so (qo_plan_is_groupby_limit_join ()); without one it is priced as a whole join that
+ *	 saves the GROUP BY sort the other plans pay (qo_top_plan_new ()).
  */
 static QO_PLAN *
 qo_groupby_skip_driving_scan (QO_PLAN * plan)
@@ -7310,30 +7446,27 @@ qo_groupby_skip_driving_scan (QO_PLAN * plan)
   BITSET_ITERATOR iter;
   int i;
 
-  if (plan->plan_type == QO_PLANTYPE_JOIN && plan->info->planner->groupby_limit_groups > 0.0)
+  while (plan->plan_type == QO_PLANTYPE_JOIN && QO_IS_NL_JOIN (plan))
     {
-      while (plan->plan_type == QO_PLANTYPE_JOIN && QO_IS_NL_JOIN (plan))
+      /* an inner that reads a class hierarchy or the partitions of a class reads them as scan blocks one after
+       * another, each over the whole outer scan (qexec_next_scan_block_iterations ()): the rows of a group do not
+       * come together */
+      inner = plan->plan_un.join.inner;
+      for (i = bitset_iterate (&(inner->info->nodes), &iter); i != -1; i = bitset_next_member (&iter))
 	{
-	  /* an inner that reads a class hierarchy or the partitions of a class reads them as scan blocks one after
-	   * another, each over the whole outer scan (qexec_next_scan_block_iterations ()): the rows of a group do not
-	   * come together */
-	  inner = plan->plan_un.join.inner;
-	  for (i = bitset_iterate (&(inner->info->nodes), &iter); i != -1; i = bitset_next_member (&iter))
+	  if (QO_NODE_IS_CLASS_HIERARCHY (QO_ENV_NODE (plan->info->env, i)))
 	    {
-	      if (QO_NODE_IS_CLASS_HIERARCHY (QO_ENV_NODE (plan->info->env, i)))
-		{
-		  return NULL;
-		}
+	      return NULL;
 	    }
-	  plan = plan->plan_un.join.outer;
 	}
+      plan = plan->plan_un.join.outer;
     }
 
   return (plan->plan_type == QO_PLANTYPE_SCAN) ? plan : NULL;
 }
 
 /*
- * qo_plan_is_groupby_skip_candidate () - can a scan below a join drive a GROUP BY skip that stops at the LIMIT
+ * qo_plan_is_groupby_skip_candidate () - can a scan below a join drive a GROUP BY skip of the join
  *   return: true or false
  *   plan(in): a scan of one node of the join
  *
@@ -7344,12 +7477,11 @@ qo_plan_is_groupby_skip_candidate (QO_PLAN * plan)
 {
   QO_ENV *env;
   PARSER_CONTEXT *parser;
-  PT_NODE *tree, *group_sort_list;
+  PT_NODE *tree, *group_by, *group_sort_list, *entity;
   bool is_index_w_prefix = false, groupby_skip = false;
   int t;
 
-  if (plan == NULL || plan->plan_type != QO_PLANTYPE_SCAN || plan->info == NULL
-      || plan->info->planner->groupby_limit_groups <= 0.0 || !qo_is_interesting_order_scan (plan))
+  if (plan == NULL || plan->plan_type != QO_PLANTYPE_SCAN || plan->info == NULL || !qo_is_interesting_order_scan (plan))
     {
       return false;
     }
@@ -7357,6 +7489,26 @@ qo_plan_is_groupby_skip_candidate (QO_PLAN * plan)
   env = plan->info->env;
   parser = QO_ENV_PARSER (env);
   tree = QO_ENV_PT_TREE (env);
+  group_by = tree->info.query.q.select.group_by;
+
+  /* if we have rollup, we do not skip the group by */
+  if (group_by == NULL || group_by->flag.with_rollup)
+    {
+      return false;
+    }
+
+  /* In RIGHT OUTER JOIN, all leading tables are used as null-supplying, so skip GROUP BY cannot be applied
+   * (as qo_plan_is_orderby_skip_candidate ()). */
+  if (qo_is_iscan_from_groupby (plan))
+    {
+      for (entity = QO_NODE_ENTITY_SPEC (plan->plan_un.scan.node)->next; entity != NULL; entity = entity->next)
+	{
+	  if (entity->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+	    {
+	      return false;
+	    }
+	}
+    }
 
   for (t = 0; t < (signed) plan->info->planner->T; t++)
     {
@@ -7366,8 +7518,7 @@ qo_plan_is_groupby_skip_candidate (QO_PLAN * plan)
 	}
     }
 
-  group_sort_list = qo_plan_compute_iscan_sort_list (plan, tree->info.query.q.select.group_by, &is_index_w_prefix,
-						     false);
+  group_sort_list = qo_plan_compute_iscan_sort_list (plan, group_by, &is_index_w_prefix, false);
   if (group_sort_list == NULL)
     {
       return false;
@@ -7376,7 +7527,7 @@ qo_plan_is_groupby_skip_candidate (QO_PLAN * plan)
   /* ascending only: qo_top_plan_new () tries a descending scan for a plan that is a scan itself, not for a join */
   if (!is_index_w_prefix)
     {
-      groupby_skip = pt_sort_spec_cover_groupby (parser, group_sort_list, tree->info.query.q.select.group_by, tree);
+      groupby_skip = pt_sort_spec_cover_groupby (parser, group_sort_list, group_by, tree);
     }
 
   parser_free_node (parser, group_sort_list);
@@ -7394,7 +7545,8 @@ qo_plan_is_groupby_limit_join (QO_PLAN * plan, double *rows_per_group)
 {
   QO_PLAN *driving;
 
-  if (plan->plan_type != QO_PLANTYPE_JOIN || !QO_IS_NL_JOIN (plan) || !QO_PLAN_HAS_LIMIT (plan))
+  if (plan->plan_type != QO_PLANTYPE_JOIN || !QO_IS_NL_JOIN (plan) || !QO_PLAN_HAS_LIMIT (plan)
+      || plan->info->planner->groupby_limit_groups <= 0.0)
     {
       return false;
     }
@@ -7848,11 +8000,145 @@ qo_query_serial_level (QO_ENV * env)
 }
 
 /*
+ * qo_check_groupby_skip_serial_agg () - parser_walk_tree callback looking for what keeps a GROUP BY skip serial
+ *   return:
+ *   parser(in):
+ *   tree(in):
+ *   arg(in/out): bool *, set when such a node is found
+ *   continue_walk(in/out):
+ *
+ * Note: the PT counterparts of what is_groupby_skip_parallel () (px_scan_checker.cpp) rejects: groupby_num (),
+ *	 a DISTINCT aggregate and an aggregate whose partial results the leader cannot combine
+ *	 (is_combinable_function ()). Keep the two in sync.
+ */
+static PT_NODE *
+qo_check_groupby_skip_serial_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  *continue_walk = PT_CONTINUE_WALK;
+  if (tree == NULL || !pt_is_aggregate_function (parser, tree))
+    {
+      return tree;
+    }
+
+  switch (tree->info.function.function_type)
+    {
+    case PT_COUNT_STAR:
+    case PT_COUNT:
+    case PT_MIN:
+    case PT_MAX:
+    case PT_SUM:
+    case PT_AVG:
+    case PT_AGG_BIT_AND:
+    case PT_AGG_BIT_OR:
+    case PT_AGG_BIT_XOR:
+    case PT_JSON_ARRAYAGG:
+    case PT_JSON_OBJECTAGG:
+    case PT_STDDEV:
+    case PT_STDDEV_POP:
+    case PT_STDDEV_SAMP:
+    case PT_VARIANCE:
+    case PT_VAR_POP:
+    case PT_VAR_SAMP:
+      if (tree->info.function.all_or_distinct == PT_DISTINCT)
+	{
+	  *found = true;
+	}
+      break;
+
+    default:
+      *found = true;
+      break;
+    }
+
+  if (*found)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return tree;
+}
+
+/*
+ * qo_groupby_skip_runs_parallel () - does the executor split a GROUP BY skip scan among parallel workers
+ *   return: true or false
+ *   scan(in): a full index scan read for the GROUP BY order (QO_SCANMETHOD_INDEX_GROUPBY_SCAN)
+ *
+ * Note: such a scan is kept only to skip the GROUP BY (qo_check_plan_on_info ()). Whether the skip runs in parallel
+ *	 is decided after the plan is chosen, by qo_apply_parallel_index_scan_threshold () and is_groupby_skip_parallel ()
+ *	 (px_scan_checker.cpp); this mirrors both before (CBRD-27187). Keep them in sync. A GROUP BY that stops at its
+ *	 LIMIT, which runs serially, gets no discount from qo_parallel_cost_divisor ().
+ */
+static bool
+qo_groupby_skip_runs_parallel (QO_PLAN * scan)
+{
+  QO_ENV *env;
+  PT_NODE *tree;
+  QO_ATTR_CUM_STATS *cum_stats;
+  QO_TERM *termp;
+  BITSET_ITERATOR iter;
+  double sel;
+  bool found = false;
+  int t;
+
+  if (scan->info == NULL || (env = scan->info->env) == NULL || (tree = QO_ENV_PT_TREE (env)) == NULL
+      || !PT_IS_SELECT (tree) || scan->plan_un.scan.index == NULL)
+    {
+      return false;
+    }
+
+  /* a PARALLEL hint bypasses the size checks of qo_apply_parallel_index_scan_threshold () */
+  if (!(tree->info.query.q.select.hint & PT_HINT_PARALLEL))
+    {
+      cum_stats = &scan->plan_un.scan.index->cum_stats;
+      if (!cum_stats->is_indexed || cum_stats->pages <= 0)
+	{
+	  return false;
+	}
+
+      if (qo_is_index_covering_scan (scan)
+	  && qo_groupby_skip_rows_per_group (scan, tree) < QO_PARALLEL_GROUPBY_SKIP_MIN_ROWS_PER_GROUP)
+	{
+	  return false;
+	}
+
+      sel = 1.0;
+      for (t = bitset_iterate (&(scan->plan_un.scan.terms), &iter); t != -1; t = bitset_next_member (&iter))
+	{
+	  termp = QO_ENV_TERM (env, t);
+	  if (!QO_TERM_IS_FLAGED (termp, QO_TERM_SEL_FROM_HISTOGRAM))
+	    {
+	      return false;
+	    }
+	  sel *= QO_TERM_SELECTIVITY (termp);
+	}
+
+      if (ceil (MIN (sel, 1.0) * (double) cum_stats->pages)
+	  < (double) prm_get_integer_value (PRM_ID_PARALLEL_INDEX_SCAN_PAGE_THRESHOLD))
+	{
+	  return false;
+	}
+    }
+
+  (void) parser_walk_tree (QO_ENV_PARSER (env), tree->info.query.q.select.list, qo_skip_subquery, NULL,
+			   qo_check_groupby_skip_serial_agg, &found);
+  if (!found)
+    {
+      (void) parser_walk_tree (QO_ENV_PARSER (env), tree->info.query.q.select.having, qo_skip_subquery, NULL,
+			       qo_check_groupby_skip_serial_agg, &found);
+    }
+
+  return !found;
+}
+
+/*
  * qo_scan_runs_parallel () - does the executor split this scan among parallel workers
- *   return: true for a heap scan of at least parallel_scan_page_threshold pages
+ *   return: true for a heap scan of at least parallel_scan_page_threshold pages, and for a full index scan read for
+ *	     the GROUP BY order that the GROUP BY skip runs in parallel (qo_groupby_skip_runs_parallel ())
  *   scan(in):
  *
- * Note: index scans are treated as serial. parallel_scan_page_threshold is a server-only
+ * Note: other index scans are treated as serial. parallel_scan_page_threshold is a server-only
  *	 parameter, so a CS client always sees its default (256) here while SA mode reads
  *	 cubrid.conf; test_mode lowers only the server's copy (prm_tune_parameters (),
  *	 SERVER_MODE). Do not give it PRM_FOR_CLIENT / PRM_FORCE_SERVER: plan choices must not
@@ -7862,11 +8148,13 @@ qo_query_serial_level (QO_ENV * env)
 static bool
 qo_scan_runs_parallel (QO_PLAN * scan)
 {
-  return (scan->plan_type == QO_PLANTYPE_SCAN && qo_is_seq_scan (scan)
+  return (scan->plan_type == QO_PLANTYPE_SCAN
 	  && !(qo_plan_select_hint (scan) & PT_HINT_NO_PARALLEL_SCAN)
 	  && (scan->info == NULL || qo_query_serial_level (scan->info->env) == QO_SERIAL_NONE)
-	  && ((double) QO_NODE_TCARD (scan->plan_un.scan.node)
-	      >= QO_PARALLEL_PAGE_THRESHOLD (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD)));
+	  && ((qo_is_seq_scan (scan)
+	       && ((double) QO_NODE_TCARD (scan->plan_un.scan.node)
+		   >= QO_PARALLEL_PAGE_THRESHOLD (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD)))
+	      || (qo_is_iscan_from_groupby (scan) && qo_groupby_skip_runs_parallel (scan))));
 }
 
 /*
@@ -11347,15 +11635,16 @@ qo_find_best_parallel_driving_plan_on_info (QO_INFO * info)
  *	     (QO_SCANMETHOD_INDEX_GROUPBY_SCAN kept by qo_check_plan_on_info ())
  *   plan(in):
  *
- * Note: such a plan is worth something only as the outer of the nested loops above it, which stop at the LIMIT
- *	 groups (CBRD-27685). Like a plan that drives a parallel block (qo_plan_cmp_parallel_drive ()), it is kept beside
- *	 the others instead of replacing them, is not the best plan of its info, and the nested-loop joins also try it
- *	 as their outer (qo_find_groupby_skip_outer_on_info ()). The top plan is compared as any other.
+ * Note: such a plan is worth something only as the outer of the nested loops above it, which skip the GROUP BY
+ *	 (CBRD-27685, CBRD-27187). Like a plan that drives a parallel block (qo_plan_cmp_parallel_drive ()), it is kept
+ *	 beside the others instead of replacing them, is not the best plan of its info, and the nested-loop joins also
+ *	 try it as their outer (qo_find_groupby_skip_outer_on_info ()), as does the cartesian product of the partitions
+ *	 (qo_combine_partitions ()). The top plan is compared as any other.
  */
 static bool
 qo_plan_drives_groupby_skip_only (QO_PLAN * plan)
 {
-  if (plan == NULL || plan->top_rooted || plan->info == NULL || plan->info->planner->groupby_limit_groups <= 0.0)
+  if (plan == NULL || plan->top_rooted || plan->info == NULL)
     {
       return false;
     }
@@ -11734,7 +12023,7 @@ qo_check_plan_on_info (QO_INFO * info, QO_PLAN * plan)
     }
 
   /* if the plan is of type QO_SCANMETHOD_INDEX_GRUOPBY_SCAN but it doesn't skip the groupby, we release the plan.
-   * Below a join it is kept when it can drive the join's GROUP BY skip up to the LIMIT (CBRD-27685). */
+   * Below a join it is kept when it can drive the join's GROUP BY skip (CBRD-27685, CBRD-27187). */
   if (qo_is_iscan_from_groupby (plan) && !plan->plan_un.scan.index->head->groupby_skip
       && (plan->top_rooted || !qo_plan_is_groupby_skip_candidate (plan)))
     {
@@ -12089,23 +12378,20 @@ qo_examine_idx_join (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * outer, QO_IN
     {
       /* join hint: force idx-join */
     }
-  else if (QO_NODE_HINT (inner_node) & PT_HINT_USE_MERGE)
+  else if ((QO_NODE_HINT (inner_node) & PT_HINT_USE_MERGE)
+	   && (!qo_lenient_join_hint (info->env) || !bitset_is_empty (hash_terms)))
     {
       /* join hint: force merge-join; skip idx-join.  A merge join is examined only when the join has a mergeable
        * term: on the lenient retry (qo_lenient_join_hint ()) a hint without one is ignored for this join, instead of
        * leaving the join without a plan, which fails the optimization and drops every hint of the query. */
-      if (!qo_lenient_join_hint (info->env) || !bitset_is_empty (hash_terms))
-	{
-	  goto exit;
-	}
+      goto exit;
     }
-  else if (!(QO_NODE_HINT (inner_node) & PT_HINT_NO_USE_HASH) && (QO_NODE_HINT (inner_node) & PT_HINT_USE_HASH))
+  else if (!(QO_NODE_HINT (inner_node) & PT_HINT_NO_USE_HASH) && (QO_NODE_HINT (inner_node) & PT_HINT_USE_HASH)
+	   && (!qo_lenient_join_hint (info->env) || qo_can_hash_terms (info->env, hash_terms)))
     {
-      /* join hint: force hash-join; skip idx-join.  Ignored when the join has no hash term, as for USE_MERGE. */
-      if (!qo_lenient_join_hint (info->env) || !bitset_is_empty (hash_terms))
-	{
-	  goto exit;
-	}
+      /* join hint: force hash-join; skip idx-join. On the lenient retry the hint is ignored for a join whose terms
+       * qo_can_hash_terms () refuses, as USE_MERGE is for a join without a mergeable term */
+      goto exit;
     }
   else
     {
@@ -12464,9 +12750,10 @@ qo_examine_nl_join (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * outer, QO_INF
 	      goto exit;
 	    }
 	  else if (!(QO_NODE_HINT (inner_node) & PT_HINT_NO_USE_HASH) && (QO_NODE_HINT (inner_node) & PT_HINT_USE_HASH)
-		   && (!qo_lenient_join_hint (info->env) || !bitset_is_empty (hash_terms)))
+		   && (!qo_lenient_join_hint (info->env) || qo_can_hash_terms (info->env, hash_terms)))
 	    {
-	      /* join hint: force hash-join; skip nl-join - unless ignored for a join without a hash term */
+	      /* join hint: force hash-join; skip nl-join. On the lenient retry the hint is ignored for a join whose
+	       * terms qo_can_hash_terms () refuses */
 	      goto exit;
 	    }
 	  else
@@ -12477,13 +12764,16 @@ qo_examine_nl_join (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * outer, QO_INF
       else
 	{
 	  /* the side to be the inner is already a join: a hint applies to it when it names all of its tables, as in
-	   * qo_examine_hash_join ().  Only a hash join is forced from here, and only when there is a hash term:
-	   * idx-join needs a single class inner, and merge-join may not be possible for this join, so nl-join is kept
-	   * for them. */
+	   * qo_examine_hash_join ().
+	   *
+	   * Only a hash join is forced from here, and only when qo_can_hash_terms () takes the terms. nl-join is kept
+	   * for the other hints:
+	   *   - idx-join needs a single class inner
+	   *   - merge-join may not be possible for this join */
 	  PT_HINT_ENUM hint = qo_join_hint_common_to_nodes (outer);
 
 	  if (!(hint & (PT_HINT_NO_USE_HASH | PT_HINT_USE_NL)) && (hint & PT_HINT_USE_HASH)
-	      && !bitset_is_empty (hash_terms))
+	      && qo_can_hash_terms (info->env, hash_terms))
 	    {
 	      /* join hint: force hash-join; skip nl-join */
 	      goto exit;
@@ -12524,9 +12814,10 @@ qo_examine_nl_join (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * outer, QO_INF
 	  goto exit;
 	}
       else if (!(QO_NODE_HINT (inner_node) & PT_HINT_NO_USE_HASH) && (QO_NODE_HINT (inner_node) & PT_HINT_USE_HASH)
-	       && (!qo_lenient_join_hint (info->env) || !bitset_is_empty (hash_terms)))
+	       && (!qo_lenient_join_hint (info->env) || qo_can_hash_terms (info->env, hash_terms)))
 	{
-	  /* join hint: force hash-join; skip nl-join - unless ignored for a join without a hash term */
+	  /* join hint: force hash-join; skip nl-join. On the lenient retry the hint is ignored for a join whose terms
+	   * qo_can_hash_terms () refuses */
 	  goto exit;
 	}
       else
@@ -12944,6 +13235,11 @@ qo_examine_hash_join (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * outer, QO_I
 	}
     }
 
+  if (!qo_can_hash_terms (info->env, hash_join_terms))
+    {
+      goto exit;		/* give up */
+    }
+
   /* inner_node is the single-class inner used for the checks below. */
   inner_node = QO_ENV_NODE (inner->env, bitset_first_member (&(inner->nodes)));
 
@@ -13042,6 +13338,104 @@ qo_examine_hash_join (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * outer, QO_I
 
 exit:
   return n;
+}
+
+/*
+ * qo_can_hash_terms () - CBRD-28060: whether a hash join can be made of a join's terms: there is a term, and the
+ *   operands of every term hash alike whenever the term's comparison finds them equal
+ *   return: false for no term, or a term not known to hash alike
+ *   env(in): the optimizer environment
+ *   terms(in): the mergeable terms of a join
+ *
+ * Behavior:
+ *   - The operands hash alike as they are or in the common domain both convert to (domain_hashable_resolve ()).
+ *   - A term with an operand of a type the bound values fix (DB_TYPE_VARIABLE) is taken unless an operand has a
+ *     collection type.
+ *   - A join with a term not known to hash alike gets no hash join plan.
+ */
+static bool
+qo_can_hash_terms (QO_ENV * env, BITSET * terms)
+{
+  PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
+  BITSET_ITERATOR iter;
+
+  if (bitset_is_empty (terms))
+    {
+      return false;
+    }
+
+  for (int t = bitset_iterate (terms, &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      PT_NODE *expr = QO_TERM_PT_EXPR (QO_ENV_TERM (env, t));
+
+      /* a hash join term is an equi-join term or a path term: a comparison of two operands */
+      if (unlikely (expr == NULL || expr->node_type != PT_EXPR || expr->info.expr.arg1 == NULL
+		    || expr->info.expr.arg2 == NULL))
+	{
+	  assert (false);
+	  return false;
+	}
+
+      PT_NODE *left_part = expr->info.expr.arg1;
+      PT_NODE *right_part = pt_eq_right_part (expr);
+
+      /* an OBJECT's values are OIDs on the server */
+      const TP_DOMAIN *domain[2] = {
+	domain_key_value_domain (pt_xasl_node_to_domain (parser, left_part)),
+	domain_key_value_domain (pt_xasl_node_to_domain (parser, right_part))
+      };
+      if (domain[0] == NULL || domain[1] == NULL)
+	{
+	  /* no domain made (pt_xasl_node_to_domain () has set the error): nothing says that they hash alike */
+	  return false;
+	}
+
+      if (TP_DOMAIN_TYPE (domain[0]) == DB_TYPE_VARIABLE || TP_DOMAIN_TYPE (domain[1]) == DB_TYPE_VARIABLE)
+	{
+	  /* a type the bound values fix (an expression of a host variable):
+	   *   - XASL generation fixes a scalar type before it decides the key pair (domain_decide_hash_join_key ())
+	   *   - it does not fix the element domain of a collection (h1.mv - ? = h2.mv), so a term with an operand of a
+	   *     collection type is not known to hash alike */
+	  bool has_collection = false;
+
+	  (void) parser_walk_tree (parser, left_part, qo_skip_subquery, NULL, qo_check_collection_type,
+				   &has_collection);
+	  (void) parser_walk_tree (parser, right_part, qo_skip_subquery, NULL, qo_check_collection_type,
+				   &has_collection);
+	  if (has_collection)
+	    {
+	      return false;
+	    }
+	  continue;
+	}
+
+      const TP_DOMAIN *common;
+      if (!domain_hashable_resolve (domain[0], domain[1], &common))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * qo_check_collection_type () - find a node of a collection type (SET, MULTISET, SEQUENCE)
+ *   return: tree, the visited node unchanged
+ *   parser(in): the parser context
+ *   tree(in): the node the walk visits
+ *   arg(in/out): bool *, set when such a node is found
+ *   continue_walk(in/out): PT_STOP_WALK once such a node is found
+ */
+static PT_NODE *
+qo_check_collection_type (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  if (PT_IS_COLLECTION_TYPE (tree->type_enum))
+    {
+      *(bool *) arg = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return tree;
 }
 
 /*
@@ -13989,6 +14383,11 @@ planner_visit_node (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM
 	      {
 		found_edge = true;
 	      }
+	    else if (QO_TERM_CLASS (term) == QO_TC_OTHER && qo_multi_node_key_node (term) == tail_node)
+	      {
+		/* an inner join edge to its key node, joined after the other nodes (qo_discover_partitions ()) */
+		found_edge = true;
+	      }
 	  }
 
 	if (found_edge == true)
@@ -14013,7 +14412,8 @@ planner_visit_node (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM
 		 *
 		 *      te connects ta and tc, so tb can join after both,
 		 *      and tb-tc must not turn the left outer join of tb into an inner join. */
-		join_type = QO_TERM_JOIN_TYPE (term);
+		/* a multi-node key term is QO_TC_OTHER, which has no join type */
+		join_type = QO_TERM_CLASS (term) == QO_TC_OTHER ? JOIN_INNER : QO_TERM_JOIN_TYPE (term);
 		is_dummy_term = QO_TERM_CLASS (term) == QO_TC_DUMMY_JOIN ? true : false;
 	      }
 	    else if (QO_TERM_CLASS (term) == QO_TC_DUMMY_JOIN)
@@ -14122,6 +14522,12 @@ planner_visit_node (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM
 		bitset_add (&nl_join_terms, i);
 		break;
 
+	      case QO_TC_OTHER:
+		/* a multi-node key term: a key range of the index of tail_node */
+		idx_join_cnt++;
+		bitset_add (&nl_join_terms, i);
+		break;
+
 	      default:
 		QO_ASSERT (planner->env, UNEXPECTED_CASE);
 		break;
@@ -14134,6 +14540,14 @@ planner_visit_node (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM
 	    if (QO_TERM_CLASS (term) == QO_TC_DURING_JOIN)
 	      {
 		bitset_add (&duj_terms, i);
+
+		/* a multi-node key term of an outer join's ON clause, or of an inner join's ON clause that reads a node a
+		 * preceding outer join fills with NULL (qo_classify_outerjoin_terms ()): a key range of the index of
+		 * tail_node */
+		if (qo_multi_node_key_node (term) == tail_node)
+		  {
+		    idx_join_cnt++;
+		  }
 	      }
 	    else if (QO_TERM_CLASS (term) == QO_TC_AFTER_JOIN)
 	      {
@@ -15178,18 +15592,63 @@ planner_permutate (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM 
 }
 
 /*
+ * qo_planner_discard_candidate () - release a candidate plan and its planner
+ *   return: nothing
+ *   plan(in): candidate plan, or NULL
+ *   planner(in): candidate planner, or NULL
+ */
+void
+qo_planner_discard_candidate (QO_PLAN * plan, QO_PLANNER * planner)
+{
+  if (plan != NULL)
+    {
+      qo_plan_del_ref (plan);
+    }
+  if (planner != NULL)
+    {
+      qo_planner_free (planner);
+    }
+}
+
+/*
+ * qo_reset_index_skip_flags () - clear per-search index skip flags before a second search on the same env
+ *   return: nothing
+ *   env(in): optimizer environment
+ */
+static void
+qo_reset_index_skip_flags (QO_ENV * env)
+{
+  QO_NODE_INDEX *ni;
+  QO_INDEX_ENTRY *entry;
+  int n, j;
+
+  for (n = 0; n < env->Nnodes; n++)
+    {
+      ni = QO_NODE_INDEXES (QO_ENV_NODE (env, n));
+      for (j = 0; ni != NULL && j < QO_NI_N (ni); j++)
+	{
+	  for (entry = QO_NI_ENTRY (ni, j)->head; entry != NULL; entry = entry->next)
+	    {
+	      entry->orderby_skip = false;
+	      entry->groupby_skip = false;
+	    }
+	}
+    }
+}
+
+/*
  * qo_planner_search () -
- *   return:
- *   env(in):
+ *   return: best plan, or NULL
+ *   env(in): optimizer environment
+ *   try_merged_partitions(in): also search with multi-node key partitions merged and keep the cheaper plan
  */
 QO_PLAN *
-qo_planner_search (QO_ENV * env)
+qo_planner_search (QO_ENV * env, bool try_merged_partitions)
 {
-  QO_PLANNER *planner;
-  QO_PLAN *plan;
-
-  planner = NULL;
-  plan = NULL;
+  QO_PLANNER *planner, *merged_planner;
+  QO_PLAN *plan, *merged_plan;
+  bool use_merged;
+  bool save_limit_guess_priced, save_sel_hist_used, save_sel_hist_fallback;
 
   planner = qo_alloc_planner (env);
   if (planner == NULL)
@@ -15201,6 +15660,62 @@ qo_planner_search (QO_ENV * env)
   qo_plans_init (env);
   plan = qo_search_planner (planner);
   qo_clean_planner (planner);
+
+  if (try_merged_partitions)
+    {
+      /* Search the merged partition layout too and choose once by comparing the two final plans. Hold the unmerged
+       * candidate on env while the second search runs so qo_env_free () releases it on QO_ABORT (). */
+      save_limit_guess_priced = env->limit_guess_priced;
+      save_sel_hist_used = env->sel_hist_used;
+      save_sel_hist_fallback = env->sel_hist_fallback;
+      env->alt_plan = plan;
+      env->alt_planner = planner;
+      env->planner = NULL;
+
+      merged_planner = NULL;
+      merged_plan = NULL;
+      qo_reset_index_skip_flags (env);
+      env->limit_guess_priced = false;
+      env->sel_hist_used = false;
+      env->sel_hist_fallback = false;
+
+      if (qo_discover_partitions (env, true))
+	{
+	  merged_planner = qo_alloc_planner (env);
+	  if (merged_planner != NULL)
+	    {
+	      merged_plan = qo_search_planner (merged_planner);
+	      qo_clean_planner (merged_planner);
+	    }
+	}
+
+      use_merged = (merged_plan != NULL && (plan == NULL || qo_plan_cmp (merged_plan, plan) == PLAN_COMP_LT));
+      env->alt_plan = NULL;
+      env->alt_planner = NULL;
+      env->planner = NULL;
+
+      if (use_merged)
+	{
+	  qo_planner_discard_candidate (plan, planner);
+	  planner = merged_planner;
+	  plan = merged_plan;
+	  env->planner = planner;
+	}
+      else
+	{
+	  qo_planner_discard_candidate (merged_plan, merged_planner);
+	  env->planner = planner;
+	  env->limit_guess_priced = save_limit_guess_priced;
+	  env->sel_hist_used = save_sel_hist_used;
+	  env->sel_hist_fallback = save_sel_hist_fallback;
+	  (void) qo_discover_partitions (env, false);
+	}
+    }
+
+  if (plan != NULL)
+    {
+      qo_finalize_best_plan (planner, plan);
+    }
 
   return plan;
 }
@@ -16135,6 +16650,7 @@ qo_search_planner (QO_PLANNER * planner)
 	  for (j = 0; j < i; ++j)
 	    {
 	      qo_plan_del_ref (planner->partition[j].plan);
+	      qo_plan_del_ref (planner->partition[j].groupby_skip_plan);
 	    }
 	  broken = true;
 	  break;
@@ -16142,11 +16658,44 @@ qo_search_planner (QO_PLANNER * planner)
     }
   plan = broken ? NULL : qo_combine_partitions (planner, &remaining_subqueries);
 
-  /* if we have use_desc_idx hint and order by or group by, do some checking */
+end:
 
-  if (plan == NULL)
+  bitset_delset (&nodes);
+  bitset_delset (&subqueries);
+  bitset_delset (&remaining_subqueries);
+
+  return plan;
+}
+
+/*
+ * qo_finalize_best_plan () - apply winning-plan index and hint marks once after plan selection
+ *   return: nothing
+ *   planner(in): winning planner
+ *   plan(in): winning top-level plan
+ */
+static void
+qo_finalize_best_plan (QO_PLANNER * planner, QO_PLAN * plan)
+{
+  QO_PLAN *groupby_plan;
+  PT_NODE *tree;
+
+  /* a GROUP BY without a LIMIT may have ORDER BY / DISTINCT sorts above the join that skips it (CBRD-27187) */
+  groupby_plan = plan;
+  while (groupby_plan->plan_type == QO_PLANTYPE_SORT
+	 && (groupby_plan->plan_un.sort.sort_type == SORT_ORDERBY
+	     || groupby_plan->plan_un.sort.sort_type == SORT_DISTINCT))
     {
-      goto end;
+      groupby_plan = groupby_plan->plan_un.sort.subplan;
+    }
+
+  if (groupby_plan->groupby_skip_join)
+    {
+      /* the chosen join skips the GROUP BY in its driving scan's order (CBRD-27685); mark it before
+       * qo_set_use_desc () reads the flag */
+      QO_PLAN *driving = qo_groupby_skip_driving_scan (groupby_plan);
+
+      assert (driving != NULL && driving->plan_un.scan.index != NULL);
+      driving->plan_un.scan.index->head->groupby_skip = true;
     }
 
   if (plan->use_iscan_descending == true && qo_plan_multi_range_opt (plan) == false)
@@ -16198,15 +16747,6 @@ qo_search_planner (QO_PLANNER * planner)
 
   qo_walk_plan_tree (plan, qo_unset_hint_use_desc_idx, NULL);
 
-  if (plan->groupby_skip_join)
-    {
-      /* the chosen join skips the GROUP BY in its driving scan's order (CBRD-27685) */
-      QO_PLAN *driving = qo_groupby_skip_driving_scan (plan);
-
-      assert (driving != NULL && driving->plan_un.scan.index != NULL);
-      driving->plan_un.scan.index->head->groupby_skip = true;
-    }
-
   /* an index entry is shared by the plans of its node, and every top plan accepted to skip the ORDER BY marked the
    * entries of its scans (qo_set_orderby_skip ()), the ones a chosen sort plan reads among them (a scan so marked is
    * not read in parallel, and reverses a key list of a descending ORDER BY); the chosen plan alone marks them
@@ -16238,14 +16778,6 @@ qo_search_planner (QO_PLANNER * planner)
 	qo_walk_plan_tree (top, qo_set_orderby_skip, &yn);
       }
   }
-
-end:
-
-  bitset_delset (&nodes);
-  bitset_delset (&subqueries);
-  bitset_delset (&remaining_subqueries);
-
-  return plan;
 }
 
 
@@ -16537,13 +17069,28 @@ qo_search_partition (QO_PLANNER * planner, QO_PARTITION * partition, QO_EQCLASS 
 
   if (planner->best_info)
     {
+      QO_PLAN *groupby_skip_plan;
+
       planner->bitmap_heap_pass = true;
       QO_PARTITION_PLAN (partition) = qo_plan_finalize (qo_find_best_plan_on_info (planner->best_info, order, 1.0));
       planner->bitmap_heap_pass = false;
+
+      /* the cartesian product of the partitions may also start from the plan kept to drive a GROUP BY skip
+       * (qo_combine_partitions ()), which the best plan is not (CBRD-27187) */
+      groupby_skip_plan = qo_find_groupby_skip_outer_on_info (planner->best_info);
+      if (groupby_skip_plan != NULL && groupby_skip_plan != QO_PARTITION_PLAN (partition))
+	{
+	  QO_PARTITION_GROUPBY_SKIP_PLAN (partition) = qo_plan_finalize (groupby_skip_plan);
+	}
+      else
+	{
+	  QO_PARTITION_GROUPBY_SKIP_PLAN (partition) = NULL;
+	}
     }
   else
     {
       QO_PARTITION_PLAN (partition) = NULL;
+      QO_PARTITION_GROUPBY_SKIP_PLAN (partition) = NULL;
     }
 
   /* Now clean up after ourselves.  Free all of the plans that aren't part of the winner for this partition, but retain
@@ -16627,7 +17174,7 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
   BITSET_ITERATOR bi;
   int i, t, s;
   double cardinality, total_rows;
-  QO_PLAN *next_plan;
+  QO_PLAN *next_plan, *groupby_skip_plan;
 
   bitset_init (&nodes, planner->env);
   bitset_init (&terms, planner->env);
@@ -16647,6 +17194,18 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
   for (i = 0; i < (signed) planner->P; ++i)
     {
       (QO_PARTITION_PLAN (&planner->partition[i]))->refcount--;
+    }
+
+  /* a plan kept to drive a GROUP BY skip (qo_search_partition ()) can do it only as the outermost of the nested
+   * loops, from the first partition (CBRD-27187) */
+  groupby_skip_plan = QO_PARTITION_GROUPBY_SKIP_PLAN (partition);
+  if (groupby_skip_plan != NULL)
+    {
+      groupby_skip_plan->refcount--;
+    }
+  for (i = 1; i < (signed) planner->P; ++i)
+    {
+      qo_plan_del_ref (QO_PARTITION_GROUPBY_SKIP_PLAN (&planner->partition[i]));
     }
 
   /*
@@ -16694,8 +17253,26 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
 	}
 
       plan = qo_cp_new (planner->cp_info[i], plan, next_plan, &sarged_terms, &subqueries);
+      if (groupby_skip_plan != NULL)
+	{
+	  groupby_skip_plan = qo_cp_new (planner->cp_info[i], groupby_skip_plan, next_plan, &sarged_terms, &subqueries);
+	}
       qo_detach_info (planner->cp_info[i]);
       BITSET_CLEAR (sarged_terms);
+    }
+
+  /* the top plan that skips the GROUP BY saves the sort the other pays (qo_top_plan_new ()) */
+  if (groupby_skip_plan != NULL)
+    {
+      if (plan != NULL && qo_plan_cmp (groupby_skip_plan, plan) == PLAN_COMP_LT)
+	{
+	  qo_plan_release (plan);
+	  plan = groupby_skip_plan;
+	}
+      else
+	{
+	  qo_plan_release (groupby_skip_plan);
+	}
     }
 
   /*
@@ -16749,6 +17326,105 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
 }
 
 /*
+ * qo_cast_keeps_value () - does a cast give every value of its operand back as it is?
+ *   return: true for a widening of the same kind of value
+ *   cast(in): PT_CAST expression
+ *   arg(in): its operand
+ *
+ * Note: an integer into an integer type at least as wide, and a VARCHAR, or a CHAR constant, into a VARCHAR at
+ *	 least as long, of the same collation and codeset. Such a cast is what makes the members of a UNION ALL
+ *	 view one type (CBRD-28538). A cast that converts between kinds, shortens, pads (CHAR) or changes the
+ *	 collation may change the value or how it compares, and is kept.
+ */
+static bool
+qo_cast_keeps_value (PT_NODE * cast, PT_NODE * arg)
+{
+  PT_TYPE_ENUM to = cast->type_enum;
+  PT_NODE *to_type;
+  PT_COLL_INFER arg_coll, cast_coll;
+  int to_prec, from_prec;
+
+  switch (arg->type_enum)
+    {
+    case PT_TYPE_SMALLINT:
+      return (to == PT_TYPE_SMALLINT || to == PT_TYPE_INTEGER || to == PT_TYPE_BIGINT);
+    case PT_TYPE_INTEGER:
+      return (to == PT_TYPE_INTEGER || to == PT_TYPE_BIGINT);
+    case PT_TYPE_BIGINT:
+      return (to == PT_TYPE_BIGINT);
+    case PT_TYPE_VARCHAR:
+    case PT_TYPE_CHAR:
+      break;
+    default:
+      return false;
+    }
+
+  if (to != PT_TYPE_VARCHAR || (arg->type_enum == PT_TYPE_CHAR && arg->node_type != PT_VALUE))
+    {
+      return false;
+    }
+
+  /* the same collation: a column's (coercible, L1, so its level alone does not tell) or an expression's is its own,
+   * and a cast to another one compares its values differently; a constant's, unless COLLATE gives it one, follows the
+   * column it is compared with */
+  if (!pt_get_collation_info (arg, &arg_coll) || !pt_get_collation_info (cast, &cast_coll)
+      || arg_coll.codeset != cast_coll.codeset
+      || (arg_coll.coll_id != cast_coll.coll_id
+	  && (arg_coll.coerc_level == PT_COLLATION_NOT_COERC
+	      || (arg->node_type != PT_VALUE && arg->node_type != PT_HOST_VAR))))
+    {
+      return false;
+    }
+
+  to_type = (cast->info.expr.cast_type != NULL) ? cast->info.expr.cast_type : cast->data_type;
+  if (to_type == NULL)
+    {
+      return false;
+    }
+  to_prec = to_type->info.data_type.precision;
+  if (to_prec == TP_FLOATING_PRECISION_VALUE)
+    {
+      return true;
+    }
+
+  if (arg->data_type != NULL)
+    {
+      from_prec = arg->data_type->info.data_type.precision;
+    }
+  else if (arg->node_type == PT_VALUE && !DB_IS_NULL (&arg->info.value.db_value))
+    {
+      from_prec = db_get_string_length (&arg->info.value.db_value);
+    }
+  else
+    {
+      return false;
+    }
+
+  return (from_prec != TP_FLOATING_PRECISION_VALUE && from_prec <= to_prec);
+}
+
+/*
+ * qo_strip_value_preserving_cast () - a predicate operand without the casts that keep its values
+ *   return: the operand under such casts, or node itself
+ *   node(in): an operand of a predicate
+ *
+ * Note: the selectivity estimators read the statistics and the histogram of a bare column only (qo_classify ());
+ *	 a column under a cast that keeps its values has the same distribution, and a constant under one the same
+ *	 value. The predicate itself is not changed.
+ */
+static PT_NODE *
+qo_strip_value_preserving_cast (PT_NODE * node)
+{
+  while (node != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_CAST
+	 && node->info.expr.arg1 != NULL && qo_cast_keeps_value (node, node->info.expr.arg1))
+    {
+      node = node->info.expr.arg1;
+    }
+
+  return node;
+}
+
+/*
  * qo_expr_selectivity () -
  *   return: double
  *   env(in): optimizer environment
@@ -16758,7 +17434,7 @@ double
 qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 {
   double lhs_selectivity, rhs_selectivity, selectivity, total_selectivity;
-  PT_NODE *node;
+  PT_NODE *node, *nf_arg;
   bool not_null_calculated = false;
 
   QO_ASSERT (env, pt_expr != NULL);
@@ -16911,9 +17587,10 @@ qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 
 	case PT_IS_NULL:
 	  env->sel_hist_fallback = true;
-	  if (node->info.expr.arg1->node_type == PT_NAME && node->info.expr.arg1->info.name.null_frequency >= 0.0)
+	  nf_arg = qo_strip_value_preserving_cast (node->info.expr.arg1);
+	  if (nf_arg->node_type == PT_NAME && nf_arg->info.name.null_frequency >= 0.0)
 	    {
-	      selectivity = node->info.expr.arg1->info.name.null_frequency;
+	      selectivity = nf_arg->info.name.null_frequency;
 	    }
 	  else
 	    {
@@ -16924,9 +17601,10 @@ qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 
 	case PT_IS_NOT_NULL:
 	  env->sel_hist_fallback = true;
-	  if (node->info.expr.arg1->node_type == PT_NAME && node->info.expr.arg1->info.name.null_frequency >= 0.0)
+	  nf_arg = qo_strip_value_preserving_cast (node->info.expr.arg1);
+	  if (nf_arg->node_type == PT_NAME && nf_arg->info.name.null_frequency >= 0.0)
 	    {
-	      selectivity = node->info.expr.arg1->info.name.null_frequency;
+	      selectivity = nf_arg->info.name.null_frequency;
 	    }
 	  else
 	    {
@@ -16961,8 +17639,8 @@ qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 	    /* a qualified reference kept as a PT_DOT_ chain resolves to its terminal name node --
 	     * the same unwrap the histogram readers apply, so the correction cannot be skipped
 	     * for an argument whose estimate was histogram-based */
-	    PT_NODE *corr_arg1 = pt_get_end_path_node (node->info.expr.arg1);
-	    PT_NODE *corr_arg2 = pt_get_end_path_node (node->info.expr.arg2);
+	    PT_NODE *corr_arg1 = pt_get_end_path_node (qo_strip_value_preserving_cast (node->info.expr.arg1));
+	    PT_NODE *corr_arg2 = pt_get_end_path_node (qo_strip_value_preserving_cast (node->info.expr.arg2));
 
 	    bool nf1_known = (corr_arg1 != NULL && corr_arg1->node_type == PT_NAME
 			      && corr_arg1->info.name.null_frequency >= 0.0);
@@ -17016,8 +17694,9 @@ qo_like_selectivity (QO_ENV * env, PT_NODE * pt_expr)
    * this function (fed to the LIKE estimator with a NULL or stale pattern, so it
    * degraded to the LIKE default selectivity) and once through its own operator
    * case in the caller. */
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   if (lhs && rhs)
     {
@@ -17083,8 +17762,9 @@ qo_rlike_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   fallback = (double) prm_get_float_value (PRM_ID_LIKE_TERM_SELECTIVITY);
   selectivity = fallback;
 
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   if (lhs == NULL || rhs == NULL)
     {
@@ -17315,8 +17995,9 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   INT64 lhs_icard, rhs_icard, icard;
   double selectivity;
 
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   /* the class of lhs and rhs */
   pc_lhs = qo_classify (lhs);
@@ -17645,8 +18326,9 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   INT64 lhs_icard, rhs_icard, icard;
   double selectivity;
 
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   /* the class of lhs and rhs */
   pc_lhs = qo_classify (lhs);
@@ -17781,6 +18463,8 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 static DB_VALUE *
 qo_between_range_arg_value (QO_ENV * env, PT_NODE * arg)
 {
+  /* a constant under a cast that keeps its value is that value */
+  arg = qo_strip_value_preserving_cast (arg);
   if (arg == NULL)
     {
       return NULL;
@@ -17996,7 +18680,7 @@ qo_between_selectivity (QO_ENV * env, PT_NODE * pt_expr)
    * complement is not a single range. Estimating it from the histogram is what keeps
    * 'attr NOT BETWEEN a AND b' from being a flat 1 - DEFAULT_BETWEEN_SELECTIVITY (0.99)
    * regardless of the data (the caller inverts this result for PT_NOT_BETWEEN). */
-  lhs = pt_expr->info.expr.arg1;
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
   if (qo_classify (lhs) == PC_ATTR)
     {
       arg1_val = qo_between_range_arg_value (env, and_node->info.expr.arg1);
@@ -18047,6 +18731,83 @@ qo_between_range_is_empty (PT_OP_TYPE op_type, DB_VALUE * lo, DB_VALUE * hi)
   return cmp == DB_EQ && op_type != PT_BETWEEN_GE_LE;
 }
 
+/* the column of a range and the optimizer environment it is planned in, for qo_column_live_extent () */
+typedef struct qo_current_rows_arg QO_CURRENT_ROWS_ARG;
+struct qo_current_rows_arg
+{
+  QO_ENV *env;
+  PT_NODE *column;
+};
+
+/*
+ * qo_column_live_extent () - the rows the class of a column holds now, and the column's largest value now
+ *   return: false when either is unknown -- the class spans several classes (ALL: its histogram is that of
+ *	     one of them), or no plain index starts with the column
+ *   arg(in): QO_CURRENT_ROWS_ARG
+ *   current_rows(out): the heap's running estimate of its objects (the approximation unloaddb uses)
+ *   max_value(out): the largest visible key of an index whose first column is the column; the caller clears it
+ *
+ * The class statistics and the histogram are those of the last UPDATE STATISTICS; these two requests ask
+ * the server for what holds now, and only when a range reaches above the histogram.
+ */
+static bool
+qo_column_live_extent (void *arg, double *current_rows, DB_VALUE * max_value)
+{
+  QO_CURRENT_ROWS_ARG *cr = (QO_CURRENT_ROWS_ARG *) arg;
+  PT_NODE *entity = NULL;
+  QO_NODE *node;
+  MOP classop;
+  HFID *hfid;
+  SM_CLASS_CONSTRAINT *cons;
+  const char *column;
+  int nobjs = 0, npages = 0;
+
+  if (cr->column == NULL || cr->column->node_type != PT_NAME || cr->column->info.name.original == NULL)
+    {
+      return false;
+    }
+  column = cr->column->info.name.original;
+  node = lookup_node (cr->column, cr->env, &entity);
+  if (node == NULL || QO_NODE_INFO (node) == NULL || QO_NODE_INFO (node)->n != 1)
+    {
+      return false;
+    }
+  classop = QO_NODE_INFO (node)->info[0].mop;
+
+  /* an index whose keys start with the column and hold every row's full value: no filter, no prefix, no
+   * function, and in use */
+  for (cons = sm_class_constraints (classop); cons != NULL; cons = cons->next)
+    {
+      if (SM_IS_CONSTRAINT_INDEX_FAMILY (cons->type) && cons->attributes != NULL && cons->attributes[0] != NULL
+	  && cons->filter_predicate == NULL && cons->func_index_info == NULL
+	  && (cons->attrs_prefix_length == NULL || cons->attrs_prefix_length[0] == -1)
+	  && cons->index_status == SM_NORMAL_INDEX && !BTID_IS_NULL (&cons->index_btid)
+	  && intl_identifier_casecmp (cons->attributes[0]->header.name, column) == 0)
+	{
+	  break;
+	}
+    }
+  if (cons == NULL)
+    {
+      return false;
+    }
+
+  hfid = sm_get_ch_heap (classop);
+  if (hfid == NULL || HFID_IS_NULL (hfid))
+    {
+      return false;
+    }
+  if (heap_get_class_num_objects_pages (hfid, 1, &nobjs, &npages) != NO_ERROR
+      || btree_get_min_or_max_key (&cons->index_btid, max_value, 0) != NO_ERROR)
+    {
+      /* both are optional: keep the histogram's estimate */
+      er_clear ();
+      return false;
+    }
+  *current_rows = (double) nobjs;
+  return !DB_IS_NULL (max_value);
+}
+
 /*
  * qo_range_selectivity () -
  *   return:
@@ -18068,7 +18829,7 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   PT_NODE *range_node;
   PT_OP_TYPE op_type;
 
-  lhs = pt_expr->info.expr.arg1;
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
 
   pc2 = qo_classify (lhs);
 
@@ -18120,8 +18881,8 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
       op_type = range_node->info.expr.op;
       QO_ASSERT (env, pt_is_between_range_op (op_type));
 
-      arg1 = range_node->info.expr.arg1;
-      arg2 = range_node->info.expr.arg2;
+      arg1 = qo_strip_value_preserving_cast (range_node->info.expr.arg1);
+      arg2 = qo_strip_value_preserving_cast (range_node->info.expr.arg2);
 
       pc_arg1 = qo_classify (arg1);
       pc1 = pc_arg1;
@@ -18176,6 +18937,23 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 		      && histogram_get_total_rows (lhs, &total_rows))
 		    {
 		      selectivity = 1.0 / total_rows;
+		    }
+		}
+
+	      if (op_type != PT_BETWEEN_INF_LT && op_type != PT_BETWEEN_INF_LE
+		  && !qo_between_range_is_empty (op_type, arg1_db_value, arg2_db_value))
+		{
+		  /* a range reaching above the histogram's largest value: the rows added since the
+		   * statistics were gathered may lie there (histogram_get_stale_upper_selectivity ()) */
+		  QO_CURRENT_ROWS_ARG cr = { env, lhs };
+		  bool hi_unbounded = (op_type == PT_BETWEEN_GE_INF || op_type == PT_BETWEEN_GT_INF);
+		  double stale_sel = selectivity;
+
+		  /* the estimate it returns holds the range's part among the old values as well: it replaces this one */
+		  if (histogram_get_stale_upper_selectivity (lhs, arg1_db_value, hi_unbounded ? NULL : arg2_db_value,
+							     hi_unbounded, qo_column_live_extent, &cr, &stale_sel))
+		    {
+		      selectivity = stale_sel;
 		    }
 		}
 	    }
@@ -18234,6 +19012,12 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 	}
 
 
+      if (isnan (selectivity))
+	{
+	  /* a NaN bound (a NaN host variable) can leave one: MAX () below would make it 0, a term selecting nothing
+	   * (CBRD-28746) */
+	  selectivity = DEFAULT_RANGE_SELECTIVITY;
+	}
       selectivity = MAX (selectivity, 0.0);
       selectivity = MIN (selectivity, 1.0);
 
@@ -18284,7 +19068,7 @@ qo_all_some_in_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   PT_NODE *arg1, *arg2;
 
   /* To avoid repeated dereferencing */
-  arg1 = pt_expr->info.expr.arg1;
+  arg1 = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
   arg2 = pt_expr->info.expr.arg2;
 
   /* determine the class of each side of the range */
@@ -19039,7 +19823,7 @@ qo_validate_index_for_sort (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp, SORT_
 	}
     }
 
-  return qo_index_holds_all_rows (env, ni_entryp) ? 1 : 0;
+  return qo_index_holds_all_rows (env, ni_entryp->head) ? 1 : 0;
 }
 
 /*
@@ -19047,18 +19831,16 @@ qo_validate_index_for_sort (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp, SORT_
  *				index scan returns all the rows a sequential scan would
  *  return: true if no row can be left out of the index by an all-null key
  *  env(in): pointer to the optimizer environment
- *  ni_entryp(in): pointer to QO_NODE_INDEX_ENTRY (node index entry)
+ *  index_entryp(in): index entry whose class, constraints and segments are set, as they are when the graph decides a
+ *		      loose index scan (qo_get_ils_prefix_length ()); the proof reads the terms of env and its WHERE
  */
-static bool
-qo_index_holds_all_rows (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp)
+bool
+qo_index_holds_all_rows (QO_ENV * env, QO_INDEX_ENTRY * index_entryp)
 {
-  QO_INDEX_ENTRY *index_entryp;
   int i, ncols;
   bool is_func_leading;
   SM_ATTRIBUTE *attr;
   QO_SEGMENT *segp;
-
-  index_entryp = ni_entryp->head;
 
   assert (index_entryp->constraints != NULL);
 
@@ -19256,7 +20038,7 @@ qo_index_covers_analytic_sort_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void
  *   node(in): the node scanned by the index
  *   ni_entryp(in): pointer to QO_NODE_INDEX_ENTRY (node index entry)
  *   any(in): true to ask whether the index key order covers the sort list of at least one analytic function, in a
- *	      join and on a class hierarchy too: XASL generation may then skip a sort on the key order of the scan
+ *	      join too: XASL generation may then skip a sort on the key order of the scan
  *
  * Note: XASL generation evaluates analytic functions in sort groups and may merge the sort lists of compatible
  *   functions into one (pt_metadomains_compatible () compares PARTITION BY keys as sets), so a function that the
@@ -19281,13 +20063,12 @@ qo_index_covers_analytic_sort (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY
    * hierarchical query in between. A partitioned class or a class hierarchy is scanned one class at a time, which
    * does not keep the index order across the classes. */
   if (tree->info.query.q.select.group_by != NULL || tree->info.query.q.select.connect_by != NULL
-      || pt_has_aggregate (parser, tree) || !pt_has_analytic (parser, tree))
+      || pt_has_aggregate (parser, tree) || !pt_has_analytic (parser, tree) || QO_NODE_IS_CLASS_HIERARCHY (node))
     {
       return false;
     }
 
-  if (!any && (env->nnodes != 1 || QO_NODE_IS_CLASS_HIERARCHY (node) || qo_is_prefix_index (index_entryp)
-	       || !qo_index_holds_all_rows (env, ni_entryp)))
+  if (!any && (env->nnodes != 1 || qo_is_prefix_index (index_entryp) || !qo_index_holds_all_rows (env, index_entryp)))
     {
       return false;
     }
@@ -19295,7 +20076,10 @@ qo_index_covers_analytic_sort (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY
   cover.env = env;
   cover.index_entryp = index_entryp;
   cover.select_list = tree->info.query.q.select.list;
-  cover.is_desc_scan = (tree->info.query.q.select.hint & PT_HINT_USE_IDX_DESC) != 0;
+  /* the scan is descending only for USE_DESC_IDX without NO_DESC_IDX: pt_gen_optimized_plan () sets use_desc_index
+   * for the first and clears it for the second */
+  cover.is_desc_scan = ((tree->info.query.q.select.hint & PT_HINT_USE_IDX_DESC) != 0
+			&& (tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC) == 0);
   cover.has_covered = false;
   cover.has_uncovered = false;
   (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_index_covers_analytic_sort_pre, &cover, NULL,
@@ -19321,7 +20105,7 @@ qo_full_iscan_keeps_rows (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni
   int seg_idx, t;
   bool null_supplying;
 
-  if (qo_index_holds_all_rows (env, ni_entryp))
+  if (qo_index_holds_all_rows (env, index_entryp))
     {
       return true;
     }
@@ -20940,7 +21724,8 @@ qo_top_plan_print_json (PARSER_CONTEXT * parser, xasl_node * xasl, PT_NODE * sel
 
   if (select->info.query.order_by)
     {
-      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip)
+      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip
+	  && qo_plan_skip_orderby (plan))
 	{
 	  trace_json_object_set_new (json, "skip order by", trace_json_true ());
 	}
@@ -21289,7 +22074,8 @@ qo_top_plan_print_text (PARSER_CONTEXT * parser, xasl_node * xasl, PT_NODE * sel
 
   if (select->info.query.order_by)
     {
-      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip)
+      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip
+	  && qo_plan_skip_orderby (plan))
 	{
 	  fprintf (fp, "%*cskip order by: true\n", indent, ' ');
 	}

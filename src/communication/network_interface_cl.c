@@ -616,7 +616,7 @@ locator_get_class (OID * class_oid, int class_chn, const OID * oid, LOCK lock, i
 int
 locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_version_type, OID * class_oidp,
 		   int *nobjects, int *nfetched, OID * last_oidp, LC_COPYAREA ** fetch_copyarea,
-		   int request_pages, int nparallel_process, int nparallel_process_idx)
+		   int request_pages, int nparallel_process, int nparallel_process_idx, int read_ahead_sectors)
 {
   int success = ER_FAILED;
 
@@ -637,7 +637,7 @@ locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_v
 
   success =
     xlocator_fetch_all (thread_p, hfid, lock, fetch_version_type, class_oidp, nobjects, nfetched, last_oidp,
-			fetch_copyarea, request_pages);
+			fetch_copyarea, request_pages, nparallel_process >= 1, read_ahead_sectors);
 
   if (nparallel_process > 1)
     {
@@ -1110,6 +1110,14 @@ locator_find_lockhint_class_oids (int num_classes, const char **many_classnames,
     }
   UNIT_TEST_STEP ("call.stepped");
   tm_Tran_rep_read_lock = lock_rr_tran;
+
+  /* the authorization epoch of the transaction's view, which a CS client gets with this reply (CBRD-28724) */
+  {
+    bool auth_own_change = false;
+
+    tm_Tran_auth_epoch = logtb_get_auth_epoch_of_view (thread_p, &auth_own_change);
+    tm_Tran_auth_own_change = tm_Tran_auth_own_change || auth_own_change;
+  }
 #endif /* SERVER_MODE */
 
   exit_server (*thread_p);
@@ -5129,6 +5137,200 @@ error:
 }
 
 /*
+ * logtb_unpack_time - unpack a msec time packed as two ints (xlog_2pc_get_pack_global_tran_info)
+ */
+static char *
+logtb_unpack_time (char *ptr, INT64 * msec)
+{
+  int high, low;
+
+  ptr = or_unpack_int (ptr, &high);
+  ptr = or_unpack_int (ptr, &low);
+  *msec = (((INT64) high) << 32) | (INT64) (unsigned int) low;
+
+  return ptr;
+}
+
+/*
+ * logtb_get_global_tran_info - get the distributed (2PC) transaction information of the server
+ *
+ * return: the information, or NULL on error; free it with logtb_free_global_tran_info
+ */
+GLOBAL_TRAN_INFO *
+logtb_get_global_tran_info (void)
+{
+  GLOBAL_TRAN_INFO *info = NULL;
+  char *buffer = NULL, *ptr;
+  int bufsize = 0, i, ival, error;
+
+  THREAD_ENTRY *thread_p = enter_server (NET_SERVER_LOG_GETPACK_GLOBAL_TRAN);
+
+  RETURN_IF_AUTHORIZATION_REFUSED (thread_p, NULL);
+
+  error = xlog_2pc_get_pack_global_tran_info (thread_p, &buffer, &bufsize);
+
+  exit_server (*thread_p);
+
+  if (error != NO_ERROR || buffer == NULL)
+    {
+      if (error == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
+      goto error;
+    }
+
+  info = (GLOBAL_TRAN_INFO *) calloc (1, sizeof (GLOBAL_TRAN_INFO));
+  if (info == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (GLOBAL_TRAN_INFO));
+      goto error;
+    }
+  info->buffer = buffer;
+  buffer = NULL;
+
+  ptr = logtb_unpack_time (info->buffer, &info->server_time);
+
+  ptr = or_unpack_int (ptr, &info->num_branches);
+  if (info->num_branches > 0)
+    {
+      info->branches = (GLOBAL_TRAN_BRANCH *) calloc (info->num_branches, sizeof (GLOBAL_TRAN_BRANCH));
+      if (info->branches == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_branches * sizeof (GLOBAL_TRAN_BRANCH));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_branches; i++)
+    {
+      GLOBAL_TRAN_BRANCH *branch = &info->branches[i];
+
+      ptr = or_unpack_int (ptr, &branch->tran_index);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->state = (TRAN_STATE) ival;
+      ptr = or_unpack_int (ptr, &branch->local_gtrid);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->loose_end = (ival != 0);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->restored = (ival != 0);
+      ptr = or_unpack_int (ptr, &branch->process_id);
+      ptr = or_unpack_int (ptr, &branch->format_id);
+      ptr = logtb_unpack_time (ptr, &branch->prepare_time);
+      ptr = or_unpack_string_nocopy (ptr, &branch->gtrid);
+      ptr = or_unpack_string_nocopy (ptr, &branch->bqual);
+      ptr = or_unpack_string_nocopy (ptr, &branch->db_user);
+      ptr = or_unpack_string_nocopy (ptr, &branch->host_name);
+      ptr = or_unpack_string_nocopy (ptr, &branch->program_name);
+    }
+
+  ptr = or_unpack_int (ptr, &info->num_coords);
+  if (info->num_coords > 0)
+    {
+      info->coords = (GLOBAL_TRAN_COORD *) calloc (info->num_coords, sizeof (GLOBAL_TRAN_COORD));
+      if (info->coords == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_coords * sizeof (GLOBAL_TRAN_COORD));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_coords; i++)
+    {
+      GLOBAL_TRAN_COORD *coord = &info->coords[i];
+
+      ptr = or_unpack_int (ptr, &coord->tran_index);
+      ptr = or_unpack_int (ptr, &ival);
+      coord->state = (TRAN_STATE) ival;
+      ptr = or_unpack_int (ptr, &coord->gtrid);
+      ptr = or_unpack_int (ptr, &coord->bqual);
+      ptr = or_unpack_string_nocopy (ptr, &coord->conn_url);
+      ptr = or_unpack_string_nocopy (ptr, &coord->user_name);
+    }
+
+  ptr = or_unpack_int (ptr, &info->num_pending);
+  if (info->num_pending > 0)
+    {
+      info->pending = (GLOBAL_TRAN_PENDING *) calloc (info->num_pending, sizeof (GLOBAL_TRAN_PENDING));
+      if (info->pending == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_pending * sizeof (GLOBAL_TRAN_PENDING));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_pending; i++)
+    {
+      GLOBAL_TRAN_PENDING *pending = &info->pending[i];
+
+      ptr = or_unpack_int (ptr, &pending->gtrid);
+      ptr = or_unpack_int (ptr, &pending->bqual);
+      ptr = or_unpack_int (ptr, &ival);
+      pending->decision = (char) ival;
+      ptr = or_unpack_int (ptr, &ival);
+      pending->in_flight = (ival != 0);
+      ptr = or_unpack_int (ptr, &pending->fail_count);
+      ptr = or_unpack_int (ptr, &pending->last_error);
+      ptr = logtb_unpack_time (ptr, &pending->queued_time);
+      ptr = logtb_unpack_time (ptr, &pending->last_try_time);
+      ptr = or_unpack_string_nocopy (ptr, &pending->conn_url);
+      ptr = or_unpack_string_nocopy (ptr, &pending->user_name);
+      ptr = or_unpack_string_nocopy (ptr, &pending->last_error_msg);
+    }
+
+  if (ptr == NULL || (int) (ptr - info->buffer) != bufsize)
+    {
+      /* unpacking didn't match size, garbage */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      goto error;
+    }
+
+  return info;
+
+error:
+  if (buffer != NULL)
+    {
+      free_and_init (buffer);
+    }
+  if (info != NULL)
+    {
+      logtb_free_global_tran_info (info);
+    }
+
+  return NULL;
+}
+
+/*
+ * logtb_free_global_tran_info - free what logtb_get_global_tran_info returned
+ */
+void
+logtb_free_global_tran_info (GLOBAL_TRAN_INFO * info)
+{
+  if (info == NULL)
+    {
+      return;
+    }
+
+  if (info->branches != NULL)
+    {
+      free_and_init (info->branches);
+    }
+  if (info->coords != NULL)
+    {
+      free_and_init (info->coords);
+    }
+  if (info->pending != NULL)
+    {
+      free_and_init (info->pending);
+    }
+  if (info->buffer != NULL)
+    {
+      free_and_init (info->buffer);
+    }
+  free_and_init (info);
+}
+
+/*
  * logtb_dump_trantable -
  *
  * return:
@@ -5207,6 +5409,53 @@ btree_get_index_key_type (BTID btid, TP_DOMAIN ** key_type_p)
 
   exit_server (*thread_p);
 
+  return error;
+}
+
+/*
+ * btree_get_min_or_max_key () - the smallest or largest visible key of an index, its first column for a
+ *				  multi-column index
+ *   return: error code
+ *   btid(in): index
+ *   key(out): the key, NULL when the index holds no visible non-NULL key; the caller clears it
+ *   find_min_key(in): nonzero for the smallest key, zero for the largest
+ */
+int
+btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
+{
+  int error;
+  THREAD_ENTRY *thread_p = enter_server (NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY);
+  DB_VALUE server_key;
+  char *buffer = NULL;
+
+  /* The server makes the key in its own heap, and the caller clears it as a value of the client: a string key
+   * cleared that way did not come back from the workspace's free. Hand it over packed, as the client-server
+   * request does. */
+  db_make_null (key);
+  db_make_null (&server_key);
+  error = xbtree_get_min_or_max_key (thread_p, btid, &server_key, find_min_key);
+  if (error == NO_ERROR && !DB_IS_NULL (&server_key))
+    {
+      buffer = (char *) malloc (or_db_value_size (&server_key));
+      if (buffer == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) or_db_value_size (&server_key));
+	}
+      else
+	{
+	  (void) or_pack_value (buffer, &server_key);
+	}
+    }
+  pr_clear_value (&server_key);
+
+  exit_server (*thread_p);
+
+  if (buffer != NULL)
+    {
+      (void) or_unpack_value (buffer, key);
+      free (buffer);
+    }
   return error;
 }
 
@@ -5863,6 +6112,48 @@ log_get_mvcc_snapshot (void)
 }
 
 /*
+ * log_export_mvcc_snapshot () - pin the snapshot of the transaction for the other connections of this client
+ *
+ * return : error code
+ * tran_index (out) : the transaction, for log_import_mvcc_snapshot ()
+ * trid (out) : its id
+ */
+int
+log_export_mvcc_snapshot (int *tran_index, int *trid)
+{
+  int err;
+
+  THREAD_ENTRY *thread_p = enter_server (NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT);
+
+  err = xlogtb_export_mvcc_snapshot (thread_p, tran_index, trid);
+
+  exit_server (*thread_p);
+
+  return err;
+}
+
+/*
+ * log_import_mvcc_snapshot () - take over the snapshot another connection of this client exported
+ *
+ * return : error code
+ * tran_index (in) : from log_export_mvcc_snapshot ()
+ * trid (in) : likewise
+ */
+int
+log_import_mvcc_snapshot (int tran_index, int trid)
+{
+  int err;
+
+  THREAD_ENTRY *thread_p = enter_server (NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT);
+
+  err = xlogtb_import_mvcc_snapshot (thread_p, tran_index, trid);
+
+  exit_server (*thread_p);
+
+  return err;
+}
+
+/*
  * locator_upgrade_instances_domain () - performs an upgrade of domain for
  *					 instances of a class
  * return : NO_ERROR if all OK, error status otherwise
@@ -6263,6 +6554,11 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
   int req_error = NO_ERROR;
   packing_packer packer;
   cubmem::extensible_block eb;
+#if defined (SERVER_MODE)
+  /* read in the client half, as a CS client sends it with NET_SERVER_PL_CALL */
+  const int query_timeout = tran_get_query_timeout ();
+  bool is_interrupted = false;
+#endif
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_PL_CALL);
   bool save_query_request = sp_Sa_query_request;
 
@@ -6274,11 +6570,38 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
     db_make_null (&ret_value);
 
     cubpl::executor executor ((cubpl::pl_signature &) sig);
+#if defined (SERVER_MODE)
+    /* as spl_call (): the client query timeout bounds the whole CALL, a nested CALL keeps the outermost deadline */
+    cubpl::session *session = (executor.get_stack () != nullptr) ? cubpl::get_session () : nullptr;
+    INT64 outer_deadline = 0;
+    if (session != nullptr)
+      {
+	outer_deadline = session->get_call_deadline ();
+	if (outer_deadline == 0 && query_timeout != 0)
+	  {
+	    session->set_call_deadline (log_get_clock_msec () + MAX (query_timeout, 0));
+	  }
+      }
+#endif
     req_error = executor.fetch_args_peek (args);
     if (req_error == NO_ERROR)
       {
 	req_error = executor.execute (ret_value);
       }
+#if defined (SERVER_MODE)
+    if (session != nullptr)
+      {
+	/* a CALL that failed by the interrupt reports it as itself, not as an error of the procedure */
+	is_interrupted = req_error != NO_ERROR
+	  && (session->is_call_deadline_passed () || session->get_interrupt_id () == ER_INTERRUPTED);
+	if (is_interrupted)
+	  {
+	    req_error = ER_INTERRUPTED;
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	  }
+	session->set_call_deadline (outer_deadline);
+      }
+#endif
 
     if (req_error == NO_ERROR)
       {
@@ -6298,7 +6621,11 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 	    err_msg.assign (er_msg ());
 	  }
 
-	if (req_error != ER_SM_INVALID_METHOD_ENV)	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	if (req_error != ER_SM_INVALID_METHOD_ENV	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+#if defined (SERVER_MODE)
+	    && !is_interrupted
+#endif
+	  )
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	    req_error = ER_SP_EXECUTE_ERROR;
@@ -6743,22 +7070,22 @@ tdes_set_query_start_info (char *sql_user_text)
 }
 
 /*
- * tdes_reset_query_start_info () - reset the query start time if the statement is a DDL statement
+ * tdes_reset_query_start_info () - reset the query start time and sql text set by tdes_set_query_start_info (),
+ *                                  keeping the error of the caller
  *   return:  none
- *   node(in): node to check if the statement is DDL
  */
 void
-tdes_reset_query_start_info (PT_NODE * node)
+tdes_reset_query_start_info (void)
 {
-#if   defined (SERVER_MODE)
-  if (pt_is_ddl_statement (node))
-    {
-      THREAD_ENTRY *thread_p = enter_server (NET_SERVER_TDES_RESET_QUERY_START_INFO);
+#if defined (SERVER_MODE)
+  THREAD_ENTRY *thread_p;
 
-      xtdes_reset_query_start_info (thread_p);
-
-      exit_server (*thread_p);
-    }
+  /* as a CS client's best-effort request: a failure neither fails the statement nor changes its error */
+  er_stack_push ();
+  thread_p = enter_server (NET_SERVER_TDES_RESET_QUERY_START_INFO);
+  xtdes_reset_query_start_info (thread_p);
+  exit_server (*thread_p);
+  er_stack_pop ();
 #endif
 }
 

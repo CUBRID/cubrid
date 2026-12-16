@@ -56,6 +56,7 @@ namespace cubmethod
 {
   class callback_handler;
 }
+struct histogram_bind_refresh_state;
 
 class client_session_context
 {
@@ -121,6 +122,10 @@ class client_session_context
      * callback handler is the session's (one CAS served one session); created on first use, retired by the
      * teardown before ws_final, in the bracket */
     cubmethod::callback_handler *method_callback_handler = nullptr;
+
+    /* histogram_cl.cpp: when this session last checked the statistics of each class (CBRD-28311); created on
+     * first use, retired by the teardown before ws_final, in the bracket */
+    histogram_bind_refresh_state *bind_refresh = nullptr;
 
     /* query_method.cpp: builtin C method runtime arguments, keyed by invoke group id */
     std::unordered_map<UINT64, std::vector<DB_VALUE>> method_runtime_args;

@@ -383,9 +383,21 @@ namespace
 		acts = acts || value (steps[k - 1].state, pc) != value (steps[k].state, pc);
 	      }
 	    const std::string from = m_site[who];
-	    if (acts || from.empty () || from == IDLE || from == "gone" || from == "unload.t.end")
+	    if (acts || from == IDLE || from == "gone" || from == "unload.t.end")
 	      {
 		continue;
+	      }
+	    if (from.empty ())
+	      {
+		// asleep in a condition wait: it leaves the lasso if something wakes it
+		const std::string woke = model_path::scheduler::instance ().advance (who, std::chrono::seconds (2));
+		if (woke.empty ())
+		  {
+		    continue;
+		  }
+		m_site[who] = woke;
+		why = " after the lasso " + who + " woke at " + woke;
+		return true;
 	      }
 	    plan pl = with ({ { "unload.list_full", { at (last, "list") >= atoi (m_path.constant ("Max").c_str ()) } },
 			      { "unload.q_room", { num (last, "qb") < m_qmax } }, { "unload.flush", { false } } });
@@ -682,6 +694,11 @@ namespace
 	if (sf == "add")
 	  {
 	    const bool full = stt == "sprint";
+	    if (stt == "term")
+	      {
+		// SAddFail: after error_occurred the add drops the area and the session's thread stops fetching
+		return go ("s", { "unload.s.term" }, with ({ { "unload.list_full", { false } } }), why);
+	      }
 	    return go ("s", { full ? "unload.p.row" : "unload.s.signal" }, with ({ { "unload.list_full", { full } } }), why);
 	  }
 	if (sf == "signal")
@@ -876,8 +893,40 @@ namespace
 	if (pf == "flush" || pf == "final")
 	  {
 	    const bool failed = value (to, "werr") == "TRUE" && value (from, "werr") != "TRUE";
-	    const std::string next = pt == pf ? "unload.w.flush" : pt == "loop" ? "unload.w.loop" : "unload.w.exit";
-	    return go ("w", { next }, with ({ { "unload.write_error", { failed } } }), why);
+	    const std::string next = pt == pf ? "unload.w.flush" : pt == "wait" ? "unload.w.wait" : "unload.w.exit";
+	    if (!go ("w", { next }, with ({ { "unload.write_error", { failed } } }), why))
+	      {
+		return false;
+	      }
+	    if (pt == "wait" && value (to, "wrTerm") != "TRUE")
+	      {
+		// the model's wait is the writer asleep in wait_write_blk_queue: let it in (it parks nowhere) before a
+		// step the session takes can set the flag, as the run the model checks has it
+		m_site["w"] = model_path::scheduler::instance ().advance ("w", std::chrono::milliseconds (300));
+		if (!m_site["w"].empty ())
+		  {
+		    why = " the writer did not sleep on the empty queue (at " + m_site["w"] + ")";
+		    return false;
+		  }
+	      }
+	    return true;
+	  }
+	if (pf == "wait")
+	  {
+	    // the condition wait returns when a block is queued or the session set writer_thread_proc_terminate
+	    if (m_site["w"].empty ())
+	      {
+		// asleep: the step that woke it let it run on to its next site, where it parks
+		m_site["w"] = model_path::scheduler::instance ().site_of ("w");
+		if (m_site["w"] == "unload.w.loop")
+		  {
+		    return true;
+		  }
+		why = " the writer did not wake to unload.w.loop (at "
+		      + (m_site["w"].empty () ? std::string ("no site") : m_site["w"]) + ")";
+		return false;
+	      }
+	    return go ("w", { "unload.w.loop" }, plan (), why);
 	  }
 	if (pf == "exit")
 	  {

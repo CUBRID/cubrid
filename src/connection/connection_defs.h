@@ -490,6 +490,7 @@ struct css_conn_entry
   bool in_transaction;		/* this client is in-transaction or out-of- */
   bool reset_on_commit;		/* set reset_on_commit when commit/abort */
 
+  int unanswered_callbacks;	/* one-way callbacks the client has not answered past: xs_callback_note_one_way () */
   /* the account whose password this connection proved; spent by the next login or
    * user switch. A client may send requests that overlap, so these are read and
    * written only under rmutex (css_set_auth_proof (), css_consume_auth_proof ()). */

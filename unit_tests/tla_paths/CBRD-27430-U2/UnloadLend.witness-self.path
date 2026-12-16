@@ -30,14 +30,14 @@ step 1 Init -
   werr=FALSE
   wpc=none
   wrTerm=FALSE
-step 2 SNext - e2
+step 2 SNext - e1
   broadcasted=FALSE
   capBad=FALSE
   cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=none
-  epc.e2=loop
+  epc.e1=loop
+  epc.e2=none
   err=FALSE
   extTerm=FALSE
   faulted=FALSE
@@ -57,7 +57,7 @@ step 2 SNext - e2
   werr=FALSE
   wpc=none
   wrTerm=FALSE
-step 3 SNext - e1
+step 3 SNext - e2
   broadcasted=FALSE
   capBad=FALSE
   cur=none

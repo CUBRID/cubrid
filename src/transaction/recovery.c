@@ -23,6 +23,7 @@
 #ident "$Id$"
 
 #include "recovery.h"
+#include "log_recovery.h"
 
 #include "boot_sr.h"
 #include "btree.h"
@@ -949,6 +950,24 @@ struct rvfun RV_fun[] = {
    "RVHF_BESTSPACE_MAP_LINK",
    NULL,
    heap_rv_bsmap_link,
+   NULL,
+   log_rv_dump_hexa},
+  {RVBT_2PC_UNIQUE_STATS,
+   "RVBT_2PC_UNIQUE_STATS",
+   NULL,
+   log_rv_outside_noop_redo,
+   NULL,
+   NULL},
+  {RVSP_2PC_SAVED_SPACES,
+   "RVSP_2PC_SAVED_SPACES",
+   NULL,
+   log_rv_outside_noop_redo,
+   NULL,
+   NULL},
+  {RVHF_SERIAL_UPDATE_PARTIAL,
+   "RVHF_SERIAL_UPDATE_PARTIAL",
+   NULL,
+   log_rv_redo_record_modify,
    NULL,
    log_rv_dump_hexa}
 };

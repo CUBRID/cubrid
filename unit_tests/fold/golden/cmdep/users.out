@@ -137,10 +137,10 @@ close:groups
 open:authorization
 db_root:65
 dual:1
-db_class:1
 db_direct_super_class:1
 db_vclass:1
 db_attribute:1
+db_class:1
 db_attr_setdomain_elm:1
 db_method:1
 db_meth_arg:1
@@ -169,6 +169,7 @@ db_sensitivity_label_source:1
 information_schema.column_privileges:1
 information_schema.columns:1
 information_schema.domains:1
+information_schema.tables:1
 information_schema.foreign_servers:1
 information_schema.key_column_usage:1
 information_schema.parameters:1
@@ -183,7 +184,6 @@ information_schema.statistics:1
 information_schema.synonyms:1
 information_schema.table_constraints:1
 information_schema.table_privileges:1
-information_schema.tables:1
 information_schema.triggers:1
 information_schema.views:1
 close:authorization
@@ -321,10 +321,10 @@ close:groups
 open:authorization
 db_root:65
 dual:1
-db_class:1
 db_direct_super_class:1
 db_vclass:1
 db_attribute:1
+db_class:1
 db_attr_setdomain_elm:1
 db_method:1
 db_meth_arg:1
@@ -353,6 +353,7 @@ db_sensitivity_label_source:1
 information_schema.column_privileges:1
 information_schema.columns:1
 information_schema.domains:1
+information_schema.tables:1
 information_schema.foreign_servers:1
 information_schema.key_column_usage:1
 information_schema.parameters:1
@@ -367,7 +368,6 @@ information_schema.statistics:1
 information_schema.synonyms:1
 information_schema.table_constraints:1
 information_schema.table_privileges:1
-information_schema.tables:1
 information_schema.triggers:1
 information_schema.views:1
 close:authorization

@@ -1,0 +1,15 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2610,10 +2610,7 @@
+ 
+   UNIT_TEST_STEP ("fetch.p.startwait");
+   pthread_mutex_lock (&unload_Fetchers.mtx);
+-  while (unload_Fetchers.nstarted < i)
+-    {
+-      pthread_cond_wait (&unload_Fetchers.cond, &unload_Fetchers.mtx);
+-    }
++  /* mutant no_start_wait: the slots' errors are read before the fetchers started */
+   for (i = 0; i < nfetchers && error == NO_ERROR; i++)
+     {
+       error = unload_Fetchers.slots[i].error;

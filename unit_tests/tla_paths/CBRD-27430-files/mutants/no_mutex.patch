@@ -1,8 +1,8 @@
 diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
 --- a/src/broker/cas_csql.cpp
 +++ b/src/broker/cas_csql.cpp
-@@ -472,7 +472,7 @@
-     ? NULL : (const char *) data;
+@@ -502,7 +502,7 @@
+ 		    ? NULL : (const char *) data;
  #endif
    UNIT_TEST_STEP ("toolwire.want");
 -  std::lock_guard<std::recursive_mutex> hold (w->mutex);
@@ -10,7 +10,7 @@ diff --git a/src/broker/cas_csql.cpp b/src/broker/cas_csql.cpp
    UNIT_TEST_STEP ("toolwire.locked");
    if (!csql_wire_send (w, parts, 3) || !csql_wire_recv (w, head, sizeof (head))
        || !csql_wire_recv (w, (char *) &status, sizeof (status)))
-@@ -523,7 +523,7 @@
+@@ -553,7 +553,7 @@
      {
        const struct iovec part = { &frame[0], frame.size () };
        UNIT_TEST_STEP ("toolwire.out");

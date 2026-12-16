@@ -144,7 +144,7 @@ int css_Num_access_user = 0;
 static char css_Server_exec_path[PATH_MAX];
 static char **css_Server_argv;
 
-#define CSS_CONN_IDX(conn_arg) ((conn_arg) - css_Conn_array)
+#define CSS_CONN_IDX(conn_arg) ((int) ((conn_arg) - css_Conn_array))
 
 #define CSS_FREE_CONN_MSG "Free count = %d, head = %d"
 #define CSS_FREE_CONN_ARGS css_Num_free_conn, CSS_CONN_IDX (css_Free_conn_anchor)
@@ -277,6 +277,7 @@ css_initialize_conn (CSS_CONN_ENTRY * conn, SOCKET fd)
   conn->client_id = err;
   conn->db_error = 0;
   conn->in_transaction = false;
+  conn->unanswered_callbacks = 0;
   conn->auth_user[0] = '\0';
   conn->auth_verified = false;
   conn->auth_dba_group = false;

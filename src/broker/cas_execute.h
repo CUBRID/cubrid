@@ -36,7 +36,10 @@ extern void ux_adopted_password_forget (void);
 #endif
 extern int ux_database_reconnect (void);
 extern int ux_is_database_connected (void);
+extern void ux_reset_executed (void);
+extern bool ux_executed_may_write (void);
 extern void ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle);
+extern void ux_stmt_cache_lend_to_routines (void);
 extern int ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * ne_buf, T_REQ_INFO * req_info,
 		       unsigned int query_seq_num, int replace_rule_idx);
 extern int ux_end_tran (int tran_type, bool reset_con_status, bool ddl_audit_log);

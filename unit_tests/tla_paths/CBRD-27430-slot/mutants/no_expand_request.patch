@@ -1,13 +1,12 @@
 diff --git a/src/thread/concurrency_slot.cpp b/src/thread/concurrency_slot.cpp
-index 60cf29b090..b44c5ec54e 100644
 --- a/src/thread/concurrency_slot.cpp
 +++ b/src/thread/concurrency_slot.cpp
-@@ -574,7 +574,7 @@ namespace cubthread
-   bool
-   concurrency_slot_pool::has_request_waiter () const
-   {
--    return !m_request_wait_queue.empty ();
-+    return false;	// mutant no_expand_request
+@@ -834,7 +834,7 @@
+     assert (ulock.owns_lock ());
+ 
+     // a thread waiting to start a request (enter_request ()) waits for a slot too
+-    return !m_wait_queue.empty () || !m_request_wait_queue.empty ();
++    return !m_wait_queue.empty ();	// mutant no_expand_request
    }
  
-   bool
+   std::size_t

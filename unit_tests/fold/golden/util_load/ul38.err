@@ -16,7 +16,9 @@ valid options:
  --latest-image when dumping objects, it dumps the latest image of objects in data volumes, not referring to log volumes (ignoring MVCC)
  It could include uncommitted data and deleted data which is not vacuummed; default: disabled
  --data-format=NUMBER N: text, N: binary, N: binary compressed with LZN; default: N
- -t, --thread-count=COUNT Number of threads; default: N maximum: N
+ --read-ahead-sectors=NUMBER upper bound of the sectors (N pages each) the server reads ahead while it reads a table; the server tunes the distance below it; N: no read-ahead; default: N maximum: N
+ --fetcher-count=COUNT upper bound of the connections of -t that fetch the rows of a table in parallel; only with -C; N: no bound; default: N maximum: N
+ -t, --thread-count=COUNT Number of threads that fetch and convert the rows, shared out for each table by its size and the data format; default: N maximum: N
  --enhanced-estimates Obtaining the exact number of records in the table to unload; default: disabled
  -v, --verbose enable verbose status messages; default: disabled
  --use-delimiter use '"' where an identifier begins and ends; default: don't use

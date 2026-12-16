@@ -13,31 +13,33 @@ DB_schema: ;
 DB_schema: CREATE FUNCTION [dba].[uf1] ([a] IN integer) RETURN integer AUTHID OWNER AS LANGUAGE PLCSQL BEGIN RAISE_APPLICATION_ERROR(1001, '[dba].[uf1]: incomplete during loaddb'); /* __CUBRID_NO_BODY__ */ END;
 DB_schema: CREATE CLASS [dba].[t1] REUSE_OID, COLLATE utf8_bin;
 DB_schema: -- !META! [dba.t1]:[a](1)(0)(0)(I),[b](4)(1)(1)(I)
-DB_schema: CREATE CLASS [dba].[ut3] REUSE_OID, COLLATE utf8_bin;
-DB_schema: -- !META! [dba.ut3]:[a](1)(0)(0)(I),[b](4)(1)(1)(I)
-DB_schema: CREATE CLASS [u1].[ut4] REUSE_OID, COLLATE utf8_bin;
-DB_schema: -- !META! [u1.ut4]:[a](1)(0)(0)(I),[b](4)(1)(1)(I)
+DB_schema: CREATE CLASS [dba].[ut2] REUSE_OID, COLLATE utf8_bin;
+DB_schema: -- !META! [dba.ut2]:[a](1)(0)(0)(I),[b](4)(1)(1)(I)
 DB_schema: CREATE CLASS [dba].[t2] REUSE_OID, COLLATE utf8_bin;
 DB_schema: -- !META! [dba.t2]:[a](1)(0)(0)(I)
 DB_schema: CREATE CLASS [u1].[t3] REUSE_OID, COLLATE utf8_bin;
 DB_schema: -- !META! [u1.t3]:[a](1)(0)(0)(I)
+DB_schema: CREATE CLASS [dba].[ut3] REUSE_OID, COLLATE utf8_bin;
+DB_schema: -- !META! [dba.ut3]:[a](1)(0)(0)(I),[b](4)(1)(1)(I)
 DB_schema: CREATE CLASS [dba].[ut1] REUSE_OID, COLLATE utf8_bin;
 DB_schema: -- !META! [dba.ut1]:[a](1)(0)(1)(I),[b](4)(1)(10)(I),[c](12)(2)(0)(I),[d](32)(3)(4)(I),[e](22)(4)(9)(I),[f](24)(5)(8)(I),[g](6)(6)(7)(I),[h](35)(7)(5)(I),[j](3)(8)(3)(I),[k](25)(9)(6)(I),[l](31)(10)(2)(I)
-DB_schema: CREATE CLASS [dba].[ut2] REUSE_OID, COLLATE utf8_bin;
-DB_schema: -- !META! [dba.ut2]:[a](1)(0)(0)(I),[b](4)(1)(1)(I)
+DB_schema: CREATE CLASS [u1].[ut4] REUSE_OID, COLLATE utf8_bin;
+DB_schema: -- !META! [u1.ut4]:[a](1)(0)(0)(I),[b](4)(1)(1)(I)
 DB_schema: ALTER CLASS [dba].[t1] ADD ATTRIBUTE        [a] integer NOT NULL FIRST;
 DB_schema: ALTER CLASS [dba].[t1] ADD ATTRIBUTE        [b] character varying(10) COLLATE utf8_bin AFTER  [a];
 DB_schema: ALTER CLASS [dba].[t1] ADD ATTRIBUTE
 DB_schema:        CONSTRAINT [pk_t1_a] PRIMARY KEY([a]);
+DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE        [a] integer FIRST;
+DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE        [b] character varying(20) COLLATE utf8_bin AFTER  [a];
+DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+DB_schema:        CONSTRAINT [ui3] UNIQUE([a], [b]);
+DB_schema: ALTER CLASS [dba].[t2] ADD ATTRIBUTE        [a] integer FIRST;
+DB_schema: ALTER CLASS [u1].[t3] ADD ATTRIBUTE        [a] integer FIRST;
 DB_schema: ALTER CLASS [dba].[ut3] ADD ATTRIBUTE        [a] integer FIRST;
 DB_schema: ALTER CLASS [dba].[ut3] ADD ATTRIBUTE        [b] character varying(50) COLLATE utf8_bin AFTER  [a];
 DB_schema: ALTER CLASS [dba].[ut3] 
 DB_schema: PARTITION BY HASH ( [a] ) 
 DB_schema:   PARTITIONS 3;
-DB_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE        [a] integer FIRST;
-DB_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE        [b] character varying(10) COLLATE utf8_bin AFTER  [a];
-DB_schema: ALTER CLASS [dba].[t2] ADD ATTRIBUTE        [a] integer FIRST;
-DB_schema: ALTER CLASS [u1].[t3] ADD ATTRIBUTE        [a] integer FIRST;
 DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE        [c] date FIRST;
 DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE        [a] integer AUTO_INCREMENT(1, 1) NOT NULL FIRST;
 DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE        [l] bigint AFTER  [c];
@@ -51,10 +53,8 @@ DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE        [e] numeric(10,2) AFTER 
 DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE        [b] character varying(100) COLLATE utf8_bin AFTER  [a];
 DB_schema: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
 DB_schema:        CONSTRAINT [pk_ut1_a] PRIMARY KEY([a]);
-DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE        [a] integer FIRST;
-DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE        [b] character varying(20) COLLATE utf8_bin AFTER  [a];
-DB_schema: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
-DB_schema:        CONSTRAINT [ui3] UNIQUE([a], [b]);
+DB_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE        [a] integer FIRST;
+DB_schema: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE        [b] character varying(10) COLLATE utf8_bin AFTER  [a];
 DB_schema: ALTER SERIAL [dba.ut1_ai_a] START WITH 20;
 DB_schema: SELECT [dba.ut1_ai_a].NEXT_VALUE;
 DB_schema: CREATE VCLASS [dba].[v1];

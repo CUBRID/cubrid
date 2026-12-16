@@ -1,0 +1,15 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -2676,10 +2676,7 @@
+ 
+   UNIT_TEST_STEP ("fetch.p.busywait");
+   pthread_mutex_lock (&unload_Fetchers.mtx);
+-  while (unload_Fetchers.nbusy > 0)
+-    {
+-      pthread_cond_wait (&unload_Fetchers.cond, &unload_Fetchers.mtx);
+-    }
++  /* mutant no_busy_wait: the session does not wait for the fetchers of the class */
+   fetch_error = unload_Fetchers.fetch_error;
+   fetch_error_severity = unload_Fetchers.fetch_error_severity;
+   fetch_error_msg = unload_Fetchers.fetch_error_msg;

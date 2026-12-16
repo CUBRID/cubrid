@@ -2,7 +2,7 @@
 cfg SlotLend.mutant-steal-running
 expect violation SlotOrLost
 violation Invariant SlotOrLost is violated.
-const Sessions = {s1, s2, s3} Sleepers = {} Slots = 1 MaxStall = 1 MaxTx = 1 MaxFault = 1 PlainOn = TRUE Mutant = "steal_running"
+const Sessions = {s1, s2, s3} Sleepers = {} Slots = 1 MaxStall = 1 MaxTx = 1 MaxFault = 1 PlainOn = TRUE ExtOn = FALSE Mutant = "steal_running"
 step 1 Init -
   aged.s1=FALSE
   aged.s2=FALSE
@@ -34,6 +34,7 @@ step 1 Init -
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -49,6 +50,7 @@ step 1 Init -
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -87,6 +89,7 @@ step 2 Enter s1 s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=run
   pc.s2=idle
@@ -102,6 +105,7 @@ step 2 Enter s1 s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -140,6 +144,7 @@ step 3 Snap -
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=run
   pc.s2=idle
@@ -155,6 +160,7 @@ step 3 Snap -
   rs.s3=none
   snap=s1
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -193,6 +199,7 @@ step 4 Steal - s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=run
   pc.s2=idle
@@ -208,6 +215,7 @@ step 4 Steal - s1
   rs.s3=none
   snap=s1
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE

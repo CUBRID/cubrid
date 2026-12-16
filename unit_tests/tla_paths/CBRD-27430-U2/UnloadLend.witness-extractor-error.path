@@ -192,7 +192,7 @@ step 7 SNext -
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 8 SNext - 2
+step 8 SNext - 1
   broadcasted=FALSE
   capBad=FALSE
   cur=none
@@ -207,7 +207,7 @@ step 8 SNext - 2
   hold.e1=0
   hold.e2=0
   joined=
-  loc=none:list:none
+  loc=list:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -234,7 +234,7 @@ step 9 SNext -
   hold.e1=0
   hold.e2=0
   joined=
-  loc=none:list:none
+  loc=list:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -261,7 +261,7 @@ step 10 ENext - e1
   hold.e1=0
   hold.e2=0
   joined=
-  loc=none:list:none
+  loc=list:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -273,7 +273,7 @@ step 10 ENext - e1
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 11 ENext - 2,e1
+step 11 ENext - 1,e1
   broadcasted=FALSE
   capBad=FALSE
   cur=none
@@ -285,10 +285,10 @@ step 11 ENext - 2,e1
   extTerm=FALSE
   faulted=FALSE
   frame=TRUE
-  hold.e1=2
+  hold.e1=1
   hold.e2=0
   joined=
-  loc=none:e1:none
+  loc=e1:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -300,7 +300,7 @@ step 11 ENext - 2,e1
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 12 ENext - 2,e1
+step 12 ENext - 1,e1
   broadcasted=FALSE
   capBad=FALSE
   cur=none
@@ -315,7 +315,7 @@ step 12 ENext - 2,e1
   hold.e1=0
   hold.e2=0
   joined=
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -342,7 +342,7 @@ step 13 ENext - e1
   hold.e1=0
   hold.e2=0
   joined=
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -369,7 +369,7 @@ step 14 ENext - e1
   hold.e1=0
   hold.e2=0
   joined=
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -396,7 +396,7 @@ step 15 SNext -
   hold.e1=0
   hold.e2=0
   joined=
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -423,7 +423,7 @@ step 16 SNext -
   hold.e1=0
   hold.e2=0
   joined=
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -435,41 +435,14 @@ step 16 SNext -
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 17 ENext - e2
-  broadcasted=FALSE
-  capBad=FALSE
-  cur=none
-  eerr.e1=TRUE
-  eerr.e2=FALSE
-  epc.e1=done
-  epc.e2=drain
-  err=TRUE
-  extTerm=TRUE
-  faulted=TRUE
-  frame=TRUE
-  hold.e1=0
-  hold.e2=0
-  joined=
-  loc=none:lost:none
-  mid.e1=0
-  mid.e2=0
-  qb=0
-  shold=0
-  signaled=TRUE
-  smid=0
-  spc=bcast
-  uaf=FALSE
-  werr=FALSE
-  wpc=loop
-  wrTerm=FALSE
-step 18 SNext -
+step 17 SNext -
   broadcasted=TRUE
   capBad=FALSE
   cur=none
   eerr.e1=TRUE
   eerr.e2=FALSE
   epc.e1=done
-  epc.e2=drain
+  epc.e2=loop
   err=TRUE
   extTerm=TRUE
   faulted=TRUE
@@ -477,7 +450,7 @@ step 18 SNext -
   hold.e1=0
   hold.e2=0
   joined=
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -489,7 +462,34 @@ step 18 SNext -
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 19 SNext -
+step 18 SNext -
+  broadcasted=TRUE
+  capBad=FALSE
+  cur=e1
+  eerr.e1=TRUE
+  eerr.e2=FALSE
+  epc.e1=done
+  epc.e2=loop
+  err=TRUE
+  extTerm=TRUE
+  faulted=TRUE
+  frame=TRUE
+  hold.e1=0
+  hold.e2=0
+  joined=e1
+  loc=lost:none:none
+  mid.e1=0
+  mid.e2=0
+  qb=0
+  shold=0
+  signaled=TRUE
+  smid=0
+  spc=rest
+  uaf=FALSE
+  werr=FALSE
+  wpc=loop
+  wrTerm=FALSE
+step 19 ENext - e2
   broadcasted=TRUE
   capBad=FALSE
   cur=e1
@@ -504,7 +504,7 @@ step 19 SNext -
   hold.e1=0
   hold.e2=0
   joined=e1
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -516,37 +516,10 @@ step 19 SNext -
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 20 SNext -
+step 20 ENext - e2
   broadcasted=TRUE
   capBad=FALSE
-  cur=none
-  eerr.e1=TRUE
-  eerr.e2=FALSE
-  epc.e1=done
-  epc.e2=drain
-  err=TRUE
-  extTerm=TRUE
-  faulted=TRUE
-  frame=TRUE
-  hold.e1=0
-  hold.e2=0
-  joined=e1
-  loc=none:lost:none
-  mid.e1=0
-  mid.e2=0
-  qb=0
-  shold=0
-  signaled=TRUE
-  smid=0
-  spc=join
-  uaf=FALSE
-  werr=FALSE
-  wpc=loop
-  wrTerm=FALSE
-step 21 ENext - e2
-  broadcasted=TRUE
-  capBad=FALSE
-  cur=none
+  cur=e1
   eerr.e1=TRUE
   eerr.e2=FALSE
   epc.e1=done
@@ -558,19 +531,46 @@ step 21 ENext - e2
   hold.e1=0
   hold.e2=0
   joined=e1
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
   shold=0
   signaled=TRUE
   smid=0
-  spc=join
+  spc=rest
   uaf=FALSE
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 22 ENext - e2
+step 21 ENext - e2
+  broadcasted=TRUE
+  capBad=FALSE
+  cur=e1
+  eerr.e1=TRUE
+  eerr.e2=FALSE
+  epc.e1=done
+  epc.e2=done
+  err=TRUE
+  extTerm=TRUE
+  faulted=TRUE
+  frame=TRUE
+  hold.e1=0
+  hold.e2=0
+  joined=e1
+  loc=lost:none:none
+  mid.e1=0
+  mid.e2=0
+  qb=0
+  shold=0
+  signaled=TRUE
+  smid=0
+  spc=rest
+  uaf=FALSE
+  werr=FALSE
+  wpc=loop
+  wrTerm=FALSE
+step 22 SNext -
   broadcasted=TRUE
   capBad=FALSE
   cur=none
@@ -585,7 +585,7 @@ step 22 ENext - e2
   hold.e1=0
   hold.e2=0
   joined=e1
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -612,7 +612,7 @@ step 23 SNext -
   hold.e1=0
   hold.e2=0
   joined=e1,e2
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -639,7 +639,7 @@ step 24 SNext -
   hold.e1=0
   hold.e2=0
   joined=e1,e2
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -666,7 +666,7 @@ step 25 SNext -
   hold.e1=0
   hold.e2=0
   joined=e1,e2
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -693,7 +693,7 @@ step 26 WNext -
   hold.e1=0
   hold.e2=0
   joined=e1,e2
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -720,7 +720,7 @@ step 27 WNext -
   hold.e1=0
   hold.e2=0
   joined=e1,e2
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -747,7 +747,7 @@ step 28 WNext -
   hold.e1=0
   hold.e2=0
   joined=e1,e2
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -774,7 +774,7 @@ step 29 SNext -
   hold.e1=0
   hold.e2=0
   joined=e1,e2
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -801,7 +801,7 @@ step 30 SNext -
   hold.e1=0
   hold.e2=0
   joined=e1,e2
-  loc=none:lost:none
+  loc=lost:none:none
   mid.e1=0
   mid.e2=0
   qb=0

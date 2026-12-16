@@ -2,7 +2,7 @@
 cfg SlotLend.mutant-leave-no-release
 expect violation Conserved
 violation Invariant Conserved is violated.
-const Sessions = {s1, s2, s3} Sleepers = {} Slots = 1 MaxStall = 1 MaxTx = 1 MaxFault = 1 PlainOn = TRUE Mutant = "leave_no_release"
+const Sessions = {s1, s2, s3} Sleepers = {} Slots = 1 MaxStall = 1 MaxTx = 1 MaxFault = 1 PlainOn = TRUE ExtOn = FALSE Mutant = "leave_no_release"
 step 1 Init -
   aged.s1=FALSE
   aged.s2=FALSE
@@ -34,6 +34,7 @@ step 1 Init -
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -49,6 +50,7 @@ step 1 Init -
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -87,6 +89,7 @@ step 2 Enter s1 s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=run
   pc.s2=idle
@@ -102,6 +105,7 @@ step 2 Enter s1 s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -140,6 +144,7 @@ step 3 Plain - s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=run
   pc.s2=idle
@@ -155,6 +160,7 @@ step 3 Plain - s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -193,6 +199,7 @@ step 4 LeaveTake s1 s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=leaving
   pc.s2=idle
@@ -208,6 +215,7 @@ step 4 LeaveTake s1 s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -246,6 +254,7 @@ step 5 LeaveRel s1 s1
   mine.s2=FALSE
   mine.s3=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -261,6 +270,7 @@ step 5 LeaveRel s1 s1
   rs.s3=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE

@@ -2965,7 +2965,7 @@ xts_save_key_val_array (const KEY_VAL_RANGE * key_val_array, int nelements)
   return offset;
 }
 
-/* CBRD-27993: -1 for no key, else the slot count, the slots and their domains */
+/* CBRD-27993: -1 for no key, else the slot count and, for a nonzero count, the offset of the saved slot values */
 static char *
 xts_process_memoize_key (char *ptr, const SQ_KEY * key)
 {
@@ -2988,10 +2988,6 @@ xts_process_memoize_key (char *ptr, const SQ_KEY * key)
       return NULL;
     }
   ptr = or_pack_int (ptr, offset);
-  for (int i = 0; i < key->n_elements; i++)
-    {
-      ptr = OR_PACK_DOMAIN_OBJECT_TO_OID (ptr, key->domains[i], 0, 0);
-    }
 
   return ptr;
 }
@@ -3012,11 +3008,6 @@ xts_process_sq_cache (char *ptr, const SQ_CACHE * sq_cache)
 	  return NULL;
 	}
       ptr = or_pack_int (ptr, offset);
-      /* CBRD-27583: the key positions' regu domains, which compare the keys (domain_key_values_equal) */
-      for (int i = 0; i < n_elements; i++)
-	{
-	  ptr = OR_PACK_DOMAIN_OBJECT_TO_OID (ptr, sq_cache->sq_key_struct->domains[i], 0, 0);
-	}
     }
   else
     {
@@ -4274,7 +4265,8 @@ xts_save_packable_object (const cubpacking::packable_object & po)
   cubmem::extensible_block eb;
   packer.set_buffer_and_pack_all (eb, po);
 
-  size = packer.get_current_size () + OR_INT_SIZE;
+  packed_length = (int) packer.get_current_size ();
+  size = OR_INT_SIZE + packed_length;
 
   offset = xts_reserve_location_in_stream (size);
   if (offset == ER_FAILED || xts_mark_ptr_visited (&po, offset) == ER_FAILED)
@@ -4282,9 +4274,10 @@ xts_save_packable_object (const cubpacking::packable_object & po)
       return ER_FAILED;
     }
 
+  /* the length header holds only the packed data length; stx_build_pl_sig () reads it as the unpack range */
   ptr = &xts_Stream_buffer[offset];
-  ptr = or_pack_int (ptr, size);
-  memcpy (ptr, eb.get_ptr (), size);
+  ptr = or_pack_int (ptr, packed_length);
+  memcpy (ptr, eb.get_ptr (), packed_length);
 
   return offset;
 }
@@ -4477,7 +4470,7 @@ xts_process_update_proc (char *ptr, const UPDATE_PROC_NODE * update_info)
  * xts_process_remote_dml_sink () - pack the common DBLink remote push-sink fields (is_remote flag +
  *   url/user/pwd/table_name + the remote WHERE key column and operator + the USING INDEX clause), shared
  *   by the INSERT SELECT,
- *   DELETE and UPDATE local-subquery procs.
+ *   DELETE and UPDATE local-subquery procs, and the MERGE local-source proc.
  *   return: advanced ptr, or NULL on failure
  */
 static char *
@@ -4523,6 +4516,13 @@ xts_process_remote_dml_sink (char *ptr, const REMOTE_DML_SINK * sink)
   ptr = or_pack_int (ptr, offset);
 
   offset = xts_save_string (sink->remote_op);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_string (sink->remote_key_cast_type);
   if (offset == ER_FAILED)
     {
       return NULL;
@@ -4718,7 +4718,7 @@ xts_process_insert_proc (char *ptr, const INSERT_PROC_NODE * insert_info)
 static char *
 xts_process_merge_proc (char *ptr, const MERGE_PROC_NODE * merge_info)
 {
-  int offset;
+  int offset, i;
 
   offset = xts_save_xasl_node (merge_info->update_xasl);
   if (offset == ER_FAILED)
@@ -4735,6 +4735,83 @@ xts_process_merge_proc (char *ptr, const MERGE_PROC_NODE * merge_info)
   ptr = or_pack_int (ptr, offset);
 
   ptr = or_pack_int (ptr, merge_info->has_delete);
+
+  /* remote MERGE + local source sink fields */
+  ptr = xts_process_remote_dml_sink (ptr, &merge_info->sink);
+  if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  offset = xts_save_string (merge_info->remote_target_alias);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_string (merge_info->remote_source_alias);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  offset = xts_save_string (merge_info->remote_clause_text);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  /* A count is never negative, and a non-zero count comes with its arrays. A NULL cast array
+   * would be read past below. A NULL int array would be sent as if absent, and unpacking takes
+   * an absent array with a count for a broken stream. */
+  if (merge_info->remote_num_binds < 0 || merge_info->remote_num_keys < 0
+      || (merge_info->remote_num_binds > 0
+	  && (merge_info->remote_bind_cast == NULL || merge_info->remote_bind_char_len == NULL))
+      || (merge_info->remote_num_keys > 0 && merge_info->remote_key_pos == NULL))
+    {
+      assert (false);
+      xts_Xasl_errcode = ER_QPROC_INVALID_XASLNODE;
+      return NULL;
+    }
+
+  ptr = or_pack_int (ptr, merge_info->remote_num_binds);
+
+  for (i = 0; i < merge_info->remote_num_binds; i++)
+    {
+      offset = xts_save_string (merge_info->remote_bind_cast[i]);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+      ptr = or_pack_int (ptr, offset);
+    }
+
+  offset = 0;
+  if (merge_info->remote_num_binds > 0)
+    {
+      offset = xts_save_int_array (merge_info->remote_bind_char_len, merge_info->remote_num_binds);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  ptr = or_pack_int (ptr, merge_info->remote_num_keys);
+
+  offset = 0;
+  if (merge_info->remote_num_keys > 0)
+    {
+      offset = xts_save_int_array (merge_info->remote_key_pos, merge_info->remote_num_keys);
+      if (offset == ER_FAILED)
+	{
+	  return NULL;
+	}
+    }
+  ptr = or_pack_int (ptr, offset);
 
   return ptr;
 }
@@ -6810,14 +6887,6 @@ xts_sizeof_xasl_node (const XASL_NODE * xasl)
 	   + OR_INT_SIZE	/* memoize key n_elements */
 	   + PTR_SIZE		/* memoize key slots */
 	   + OR_INT_SIZE);	/* parallelism */
-  for (int i = 0; xasl->sq_cache != NULL && i < xasl->sq_cache->sq_key_struct->n_elements; i++)
-    {
-      size += or_packed_domain_size (xasl->sq_cache->sq_key_struct->domains[i], 0);	/* sq_cache key domains */
-    }
-  for (int i = 0; xasl->memoize_key != NULL && i < xasl->memoize_key->n_elements; i++)
-    {
-      size += or_packed_domain_size (xasl->memoize_key->domains[i], 0);	/* memoize key domains */
-    }
 
   return size;
 }
@@ -7167,7 +7236,7 @@ xts_sizeof_update_proc (const UPDATE_PROC_NODE * update_info)
  * xts_sizeof_remote_dml_sink () - size of the common DBLink remote push-sink fields (is_remote flag +
  *   url/user/pwd/table_name + the remote WHERE key column and operator + the USING INDEX clause), shared
  *   by the INSERT SELECT,
- *   DELETE and UPDATE local-subquery procs.
+ *   DELETE and UPDATE local-subquery procs, and the MERGE local-source proc.
  *   return:
  */
 static int
@@ -7180,6 +7249,7 @@ xts_sizeof_remote_dml_sink (void)
 	  + PTR_SIZE		/* table_name */
 	  + PTR_SIZE		/* remote_key_col */
 	  + PTR_SIZE		/* remote_op */
+	  + PTR_SIZE		/* remote_key_cast_type */
 	  + PTR_SIZE);		/* remote_using_index */
 }
 
@@ -7255,7 +7325,16 @@ xts_sizeof_merge_proc (const MERGE_PROC_NODE * merge_info)
 
   size += (PTR_SIZE		/* update_xasl */
 	   + PTR_SIZE		/* insert_xasl */
-	   + OR_INT_SIZE);	/* has_delete */
+	   + OR_INT_SIZE	/* has_delete */
+	   + xts_sizeof_remote_dml_sink ()	/* remote MERGE + local source sink fields */
+	   + PTR_SIZE		/* remote_target_alias */
+	   + PTR_SIZE		/* remote_source_alias */
+	   + PTR_SIZE		/* remote_clause_text */
+	   + OR_INT_SIZE	/* remote_num_binds */
+	   + (merge_info->remote_num_binds * PTR_SIZE)	/* remote_bind_cast */
+	   + PTR_SIZE		/* remote_bind_char_len */
+	   + OR_INT_SIZE	/* remote_num_keys */
+	   + PTR_SIZE);		/* remote_key_pos */
 
   return size;
 }
@@ -7924,12 +8003,11 @@ xts_pack_hash_probe_keys (char *ptr, const HASH_PROBE_SPEC_TYPE * spec)
     {
       TP_DOMAIN *probe_own = NULL, *build_own = NULL, *probe_dec = NULL, *build_dec = NULL;
       const TP_DOMAIN *common = NULL;
-      bool coerce = false;
       int conv_kind[2];
       DOMAIN_COMPARE compare;
 
       (void) xts_resolve_hash_probe_key_pair (spec, i, pnode, &probe_own, &build_own, &probe_dec, &build_dec);
-      if (domain_decide_hash_join_key (probe_dec, build_dec, &coerce, &common, conv_kind, &compare) != NO_ERROR)
+      if (domain_decide_hash_join_key (probe_dec, build_dec, &common, conv_kind, &compare) != NO_ERROR)
 	{
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return NULL;
@@ -7962,12 +8040,11 @@ xts_sizeof_hash_probe_keys (const HASH_PROBE_SPEC_TYPE * spec)
     {
       TP_DOMAIN *probe_own = NULL, *build_own = NULL, *probe_dec = NULL, *build_dec = NULL;
       const TP_DOMAIN *common = NULL;
-      bool coerce = false;
       int conv_kind[2];
       DOMAIN_COMPARE compare;
 
       (void) xts_resolve_hash_probe_key_pair (spec, i, pnode, &probe_own, &build_own, &probe_dec, &build_dec);
-      if (domain_decide_hash_join_key (probe_dec, build_dec, &coerce, &common, conv_kind, &compare) != NO_ERROR)
+      if (domain_decide_hash_join_key (probe_dec, build_dec, &common, conv_kind, &compare) != NO_ERROR)
 	{
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return ER_FAILED;

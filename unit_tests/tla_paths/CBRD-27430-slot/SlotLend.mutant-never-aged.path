@@ -2,7 +2,7 @@
 cfg SlotLend.mutant-never-aged
 expect liveness
 violation Temporal properties were violated.
-const Sessions = {s1, s2} Sleepers = {} Slots = 1 MaxStall = 0 MaxTx = 1 MaxFault = 0 PlainOn = TRUE Mutant = "never_aged"
+const Sessions = {s1, s2} Sleepers = {} Slots = 1 MaxStall = 0 MaxTx = 1 MaxFault = 0 PlainOn = TRUE ExtOn = FALSE Mutant = "never_aged"
 step 1 Init -
   aged.s1=FALSE
   aged.s2=FALSE
@@ -26,6 +26,7 @@ step 1 Init -
   mine.s1=FALSE
   mine.s2=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=idle
@@ -38,6 +39,7 @@ step 1 Init -
   rs.s2=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -66,6 +68,7 @@ step 2 Enter s2 s2
   mine.s1=FALSE
   mine.s2=FALSE
   owner=none
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=run
@@ -78,6 +81,7 @@ step 2 Enter s2 s2
   rs.s2=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -106,6 +110,7 @@ step 3 LockFree - s2
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=idle
   pc.s2=run
@@ -118,6 +123,7 @@ step 3 LockFree - s2
   rs.s2=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -146,6 +152,7 @@ step 4 Enter s1 s1
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=run
@@ -158,6 +165,7 @@ step 4 Enter s1 s1
   rs.s2=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -186,6 +194,7 @@ step 5 Age - s1
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=run
@@ -198,6 +207,7 @@ step 5 Age - s1
   rs.s2=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -226,6 +236,7 @@ step 6 LeaveTake s2 s2
   mine.s1=FALSE
   mine.s2=TRUE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=leaving
@@ -238,6 +249,7 @@ step 6 LeaveTake s2 s2
   rs.s2=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -266,6 +278,7 @@ step 7 LeaveRel s2 s1,s2
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=idle
@@ -278,12 +291,13 @@ step 7 LeaveRel s2 s1,s2
   rs.s2=none
   snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
   wq.s1=0
   wq.s2=0
-step 8 Snap -
+step 8 Poke - s1
   aged.s1=TRUE
   aged.s2=FALSE
   avail=1
@@ -306,35 +320,37 @@ step 8 Snap -
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=idle
-  poke=s1:1
+  poke=
   reg=s1
   requeued=FALSE
   rq.s1=0
   rq.s2=0
-  rs.s1=susp
+  rs.s1=retry
   rs.s2=none
-  snap=s1
+  snap=
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
   wq.s1=0
   wq.s2=0
-step 9 Enter s2 s2
+step 9 Snap -
   aged.s1=TRUE
   aged.s2=FALSE
-  avail=0
+  avail=1
   faults=0
   fin.s1=FALSE
-  fin.s2=FALSE
+  fin.s2=TRUE
   fly=
   grown=FALSE
   hand=0
   has.s1=FALSE
-  has.s2=TRUE
+  has.s2=FALSE
   held0.s1=FALSE
   held0.s2=FALSE
   left.s1=1
@@ -346,24 +362,26 @@ step 9 Enter s2 s2
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
-  pc.s2=run
-  poke=s1:1
-  reg=s1,s2
+  pc.s2=idle
+  poke=
+  reg=s1
   requeued=FALSE
   rq.s1=0
   rq.s2=0
-  rs.s1=susp
+  rs.s1=retry
   rs.s2=none
   snap=s1
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
   wq.s1=0
   wq.s2=0
-step 10 Poke - s1
+step 10 Enter s2 s2
   aged.s1=TRUE
   aged.s2=FALSE
   avail=0
@@ -386,6 +404,7 @@ step 10 Poke - s1
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=run
@@ -398,52 +417,13 @@ step 10 Poke - s1
   rs.s2=none
   snap=s1
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
   wq.s1=0
   wq.s2=0
-step 11 WakeRetry - s1
-  aged.s1=TRUE
-  aged.s2=FALSE
-  avail=0
-  faults=0
-  fin.s1=FALSE
-  fin.s2=FALSE
-  fly=
-  grown=FALSE
-  hand=0
-  has.s1=FALSE
-  has.s2=TRUE
-  held0.s1=FALSE
-  held0.s2=FALSE
-  left.s1=1
-  left.s2=1
-  lost.s1=FALSE
-  lost.s2=FALSE
-  lres.s1=none
-  lres.s2=none
-  mine.s1=FALSE
-  mine.s2=FALSE
-  owner=s2
-  passed=FALSE
-  pc.s1=reqwait
-  pc.s2=run
-  poke=
-  reg=s1,s2
-  requeued=TRUE
-  rq.s1=1
-  rq.s2=0
-  rs.s1=susp
-  rs.s2=none
-  snap=s1
-  stall=0
-  total=1
-  wflag.s1=FALSE
-  wflag.s2=FALSE
-  wq.s1=0
-  wq.s2=0
-step 12 Plain - s2
+step 11 Plain - s2
   aged.s1=TRUE
   aged.s2=FALSE
   avail=0
@@ -466,24 +446,26 @@ step 12 Plain - s2
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=run
   poke=
   reg=s1,s2
-  requeued=TRUE
-  rq.s1=1
+  requeued=FALSE
+  rq.s1=0
   rq.s2=0
-  rs.s1=susp
+  rs.s1=retry
   rs.s2=none
   snap=s1
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
   wq.s1=0
   wq.s2=0
-step 13 Snap -
+step 12 WakeRetry - s1
   aged.s1=TRUE
   aged.s2=FALSE
   avail=0
@@ -506,6 +488,7 @@ step 13 Snap -
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=run
@@ -516,14 +499,15 @@ step 13 Snap -
   rq.s2=0
   rs.s1=susp
   rs.s2=none
-  snap=s1,s2
+  snap=s1
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
   wq.s1=0
   wq.s2=0
-step 14 LeaveTake s2 s2
+step 13 LeaveTake s2 s2
   aged.s1=TRUE
   aged.s2=FALSE
   avail=0
@@ -546,6 +530,49 @@ step 14 LeaveTake s2 s2
   mine.s1=FALSE
   mine.s2=TRUE
   owner=s2
+  ownerWaited=FALSE
+  passed=FALSE
+  pc.s1=reqwait
+  pc.s2=leaving
+  poke=
+  reg=s1,s2
+  requeued=TRUE
+  rq.s1=1
+  rq.s2=0
+  rs.s1=susp
+  rs.s2=none
+  snap=s1
+  stall=0
+  temp=FALSE
+  total=1
+  wflag.s1=FALSE
+  wflag.s2=FALSE
+  wq.s1=0
+  wq.s2=0
+step 14 Snap -
+  aged.s1=TRUE
+  aged.s2=FALSE
+  avail=0
+  faults=0
+  fin.s1=FALSE
+  fin.s2=TRUE
+  fly=
+  grown=FALSE
+  hand=0
+  has.s1=FALSE
+  has.s2=FALSE
+  held0.s1=FALSE
+  held0.s2=FALSE
+  left.s1=1
+  left.s2=1
+  lost.s1=FALSE
+  lost.s2=FALSE
+  lres.s1=none
+  lres.s2=none
+  mine.s1=FALSE
+  mine.s2=TRUE
+  owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=leaving
@@ -558,6 +585,7 @@ step 14 LeaveTake s2 s2
   rs.s2=none
   snap=s1,s2
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -586,6 +614,7 @@ step 15 LeaveRel s2 s1,s2
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=idle
@@ -598,6 +627,7 @@ step 15 LeaveRel s2 s1,s2
   rs.s2=none
   snap=s1,s2
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -626,6 +656,7 @@ step 16 Poke - s1
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=idle
@@ -638,6 +669,7 @@ step 16 Poke - s1
   rs.s2=none
   snap=s1,s2
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -666,6 +698,7 @@ step 17 Snap -
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=idle
@@ -678,6 +711,7 @@ step 17 Snap -
   rs.s2=none
   snap=s1
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
@@ -706,6 +740,7 @@ step 18 Enter s2 s2
   mine.s1=FALSE
   mine.s2=FALSE
   owner=s2
+  ownerWaited=FALSE
   passed=FALSE
   pc.s1=reqwait
   pc.s2=run
@@ -718,9 +753,52 @@ step 18 Enter s2 s2
   rs.s2=none
   snap=s1
   stall=0
+  temp=FALSE
   total=1
   wflag.s1=FALSE
   wflag.s2=FALSE
   wq.s1=0
   wq.s2=0
-loop 11 WakeRetry - s1
+step 19 Plain - s2
+  aged.s1=TRUE
+  aged.s2=FALSE
+  avail=0
+  faults=0
+  fin.s1=FALSE
+  fin.s2=TRUE
+  fly=
+  grown=FALSE
+  hand=0
+  has.s1=FALSE
+  has.s2=TRUE
+  held0.s1=FALSE
+  held0.s2=FALSE
+  left.s1=1
+  left.s2=1
+  lost.s1=FALSE
+  lost.s2=FALSE
+  lres.s1=none
+  lres.s2=none
+  mine.s1=FALSE
+  mine.s2=FALSE
+  owner=s2
+  ownerWaited=FALSE
+  passed=FALSE
+  pc.s1=reqwait
+  pc.s2=run
+  poke=
+  reg=s1,s2
+  requeued=TRUE
+  rq.s1=0
+  rq.s2=0
+  rs.s1=retry
+  rs.s2=none
+  snap=s1
+  stall=0
+  temp=FALSE
+  total=1
+  wflag.s1=FALSE
+  wflag.s2=FALSE
+  wq.s1=0
+  wq.s2=0
+loop 12 WakeRetry - s1

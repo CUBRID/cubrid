@@ -329,6 +329,8 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
   int effective_size;
   int replace_rule_idx = -1;
   int replace_failed_err = 0;
+  bool replace_failed_kept = false;	/* the failed rule stays enabled (a TRANSIENT error) */
+  bool replace_failed_tran_ended = false;	/* the failure ended the transaction: no fallback */
   char *log_sql;		/* writable alias of effective_sql for the compile-end log */
   char *app_sql = NULL;		/* copy of the client's text, handed over to a replaced handle */
 
@@ -460,10 +462,11 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
   /* the replacement query failed to prepare or its BIND_MAP was invalid: fall back to the
    * original query so the client never sees the error.  whether the rule is also disabled
-   * depends on the error (below). */
+   * depends on the error (below).  a failure that ended the transaction -- a deadlock victim
+   * or a server down -- is the exception: the request fails with it (below). */
   if (replace_rule_idx >= 0 && srv_h_id < 0)
     {
-      char msg[QR_RELPATH_LEN + 128];
+      char msg[QR_RELPATH_LEN + 256];
       char qr_reason[128];
 
       /* distinguish a BIND_MAP/marker validation failure (ux_prepare sets
@@ -479,21 +482,42 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
       FREE_MEM (app_sql);	/* back to the original query: nothing to demote to */
 
-      replace_failed_err = err_info.err_number;	/* logged after the statement is masked */
-#if !defined(NDEBUG)
-      _er_log_debug (ARG_FILE_LINE, "query replace [debug] prepare rejected: %s reason=%s (err:%d)\n",
-		     qr_get_rulepath (replace_rule_idx), qr_reason, err_info.err_number);
-#endif
-      snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=%s", qr_get_rulepath (replace_rule_idx),
-		qr_reason);
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, msg);
-
       /* a marker/BIND_MAP validation failure is a defect in the rule itself, so it disables
        * the rule whatever its tier: qr_exec_error_tier maps every CAS layer code (including
        * CAS_ER_NUM_BIND) to TRANSIENT, which is right for execute but not here.  the other
        * TRANSIENT causes -- server down, deadlock, interrupt, out of memory, handle pool
-       * exhausted -- keep the rule enabled for sibling CAS processes and later requests. */
-      if (err_info.err_number == CAS_ER_NUM_BIND || qr_exec_error_tier (err_info.err_number) != QR_ERR_TRANSIENT)
+       * exhausted -- keep the rule enabled for sibling CAS processes and later requests;
+       * this request still falls back (unless the transaction ended, below), and the notice says which
+       * of the two happened. */
+      replace_failed_kept = (err_info.err_number != CAS_ER_NUM_BIND
+			     && qr_exec_error_tier (err_info.err_number) == QR_ERR_TRANSIENT);
+
+      replace_failed_err = err_info.err_number;	/* logged after the statement is masked */
+
+      /* a deadlock victim or a server down ended the transaction: the original query would only fail
+       * with the same error (network_cl blocks requests while the mark is set), and running it in its
+       * place would hide the rollback from the client.  so the request ends here with the error of the
+       * replacement, as a failed prepare of the original would.  such errors are TRANSIENT, so the rule
+       * is kept. */
+      replace_failed_tran_ended = er_stmt_fail_is_tran_ended ();
+#if !defined(NDEBUG)
+      _er_log_debug (ARG_FILE_LINE, "query replace [debug] prepare rejected: %s reason=%s (err:%d)\n",
+		     qr_get_rulepath (replace_rule_idx), qr_reason, err_info.err_number);
+#endif
+      if (replace_failed_kept)
+	{
+	  snprintf (msg, sizeof (msg), "query replace rule kept: %s reason=%s (%s)", qr_get_rulepath (replace_rule_idx),
+		    qr_reason, replace_failed_tran_ended ? "the request failed with it: the transaction ended"
+		    : "fell back to the original for this request");
+	}
+      else
+	{
+	  snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=%s", qr_get_rulepath (replace_rule_idx),
+		    qr_reason);
+	}
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, msg);
+
+      if (!replace_failed_kept)
 	{
 	  qr_set_disabled (replace_rule_idx);
 	}
@@ -501,34 +525,47 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
       replace_rule_idx = -1;
       effective_sql = sql_stmt;
       effective_size = sql_size;
-      as_info->num_query_replace_fallback++;
 
-      net_buf_clear (net_buf);
-      error_info_clear ();
+      if (!replace_failed_tran_ended)
+	{
+	  as_info->num_query_replace_fallback++;
 
-      /* the failed replacement prepare went through prepare_error, which set
-       * TRAN_AUTOROLLBACK (auto-commit only) and counted a transaction error;
-       * so the fallback retry below starts from a clean request state. */
-      req_info->need_auto_commit = TRAN_NOT_AUTOCOMMIT;
-      if (errors_in_transaction > 0)
-	{
-	  errors_in_transaction--;
-	}
+	  net_buf_clear (net_buf);
+	  error_info_clear ();
 
-      if (cas_server_crash_blocked (effective_sql, effective_size - 1, false))
-	{
-	  srv_h_id = prepare_refused (auto_commit_mode, net_buf, req_info);
-	}
-      else
-	{
-	  if (!crash_sql_may_hold_password (effective_sql, effective_size - 1))
+	  /* the failed replacement prepare went through prepare_error, which set
+	   * TRAN_AUTOROLLBACK (auto-commit only) and counted a transaction error;
+	   * so the fallback retry below starts from a clean request state. */
+	  req_info->need_auto_commit = TRAN_NOT_AUTOCOMMIT;
+	  if (errors_in_transaction > 0)
 	    {
-	      CRASH_SQL_BEGIN (effective_sql, effective_size - 1, argv, 0, 0);
+	      errors_in_transaction--;
 	    }
-	  srv_h_id =
-	    ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (), -1);
-	  CRASH_SQL_END ();
+
+	  /* the original query is a new statement: a lock timeout or an interrupt of the replacement
+	   * prepare must not fail it.  er_stmt_fail_next () keeps only a server down, so it is called
+	   * only here, where the mark does not end the transaction (it is for batch and array execution,
+	   * whose caller rolls back, and would clear a deadlock victim too). */
+	  er_stmt_fail_next ();
+
+	  if (cas_server_crash_blocked (effective_sql, effective_size - 1, false))
+	    {
+	      srv_h_id = prepare_refused (auto_commit_mode, net_buf, req_info);
+	    }
+	  else
+	    {
+	      if (!crash_sql_may_hold_password (effective_sql, effective_size - 1))
+		{
+		  CRASH_SQL_BEGIN (effective_sql, effective_size - 1, argv, 0, 0);
+		}
+	      srv_h_id =
+		ux_prepare (effective_sql, flag, auto_commit_mode, net_buf, req_info, query_seq_num_current_value (),
+			    -1);
+	      CRASH_SQL_END ();
+	    }
 	}
+      /* else the error of the replacement in net_buf and err_info, and the state prepare_error left
+       * (TRAN_AUTOROLLBACK, the transaction error count), are those of a failed prepare of the original. */
     }
   else if (replace_rule_idx >= 0 && srv_h_id >= 0)
     {
@@ -575,8 +612,9 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
   if (replace_failed_err != 0)
     {
-      cas_log_write (query_seq_num_current_value (), false,
-		     "[REPLACE-FAILED] prepare err:%d, disabled, fallback to orig", replace_failed_err);
+      cas_log_write (query_seq_num_current_value (), false, "[REPLACE-FAILED] prepare err:%d, %s, %s",
+		     replace_failed_err, replace_failed_kept ? "kept" : "disabled",
+		     replace_failed_tran_ended ? "request failed" : "fallback to orig");
     }
 
   cas_log_write (query_seq_num_current_value (), false, "prepare srv_h_id %s%d%s%s", (srv_h_id < 0) ? "error:" : "",
@@ -949,7 +987,7 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 #endif
 	      snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=execution failed (err:%d)",
 			qr_get_rulepath (srv_handle->replace_rule_idx), err_number_execute);
-	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, msg);
+	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, msg);
 
 	      qr_set_disabled (srv_handle->replace_rule_idx);
 	      as_info->num_query_replace_fallback++;
@@ -2408,7 +2446,7 @@ fn_con_close (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_
    * reads the log as soon as it disconnects must not meet the cut.  The lines a CAS wrote after the reply
    * (the SQL_LOG2 file's name, the idle state) are written here with it. */
   cas_log_write_and_end (0, true, "disconnect");
-  cas_log_write2 (sql_log2_get_filename ());
+  cas_log_write2 ("%s", sql_log2_get_filename ());
   cas_log_write_and_end (0, false, "STATE idle");
   cas_log_close (true);
   net_buf_cp_int (net_buf, 0, NULL);
@@ -2576,7 +2614,8 @@ fn_lob_write (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_
   net_arg_get_str (&data_buf, &data_length, argv[2]);
 
   elo_debug = db_get_elo (&lob_dbval);
-  cas_log_write (0, false, "lob_write lob_type=%d offset=%lld, length=%d", elo_debug->type, offset, data_length);
+  cas_log_write (0, false, "lob_write lob_type=%d offset=%lld, length=%d", elo_debug->type, (long long) offset,
+		 data_length);
   gettimeofday (&lob_new_begin, NULL);
 
   err_code = ux_lob_write (&lob_dbval, offset, data_length, data_buf, net_buf);
@@ -2617,7 +2656,8 @@ fn_lob_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_I
   net_arg_get_int (&data_length, argv[2]);
 
   elo_debug = db_get_elo (&lob_dbval);
-  cas_log_write (0, false, "lob_read lob_type=%d offset=%lld, length=%d", elo_debug->type, offset, data_length);
+  cas_log_write (0, false, "lob_read lob_type=%d offset=%lld, length=%d", elo_debug->type, (long long) offset,
+		 data_length);
   gettimeofday (&lob_new_begin, NULL);
 
   err_code = ux_lob_read (&lob_dbval, offset, data_length, net_buf);

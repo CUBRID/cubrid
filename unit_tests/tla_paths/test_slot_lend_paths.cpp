@@ -54,6 +54,9 @@ namespace
     std::string name;
     std::unique_ptr<cubthread::entry> entry;
     std::unique_ptr<model_path::actor> thread;
+    cubthread::entry::status ext_status = cubthread::entry::status::TS_RUN;	// thread_slot_wait_begin's out values
+    void *ext_holder = nullptr;
+    bool ext_remote = false;	// thread_slot_remote_wait_begin (the PL server's receive)
   };
 
   // a slot that left the pool's lists: carried by an actor between two lock sections (MAP.md fly, poke, hand)
@@ -171,7 +174,8 @@ namespace
 	  }
 	concurrency_slot_pool::slot_pool_state st;
 	m_pool.bridge_state (st);
-	if (m_pool.has_request_waiter () && st.target_count - m_slots < std::stoul (m_path.constant ("MaxStall")))
+	if (st.has_waiter && st.available == 0
+	    && st.target_count - m_slots < std::stoul (m_path.constant ("MaxStall")))
 	  {
 	    std::size_t target = st.target_count + 1;
 	    site = post ("daemon", [this, target] { m_pool.adjust_concurrency (target); });
@@ -492,7 +496,9 @@ namespace
 	  }
 	static const std::set<std::string> none;
 	static const std::set<std::string> woken = { "slot.woken", "suspend.woken" };
-	static const std::set<std::string> ends = { "enter.done", "suspend.done", "slot.wait", "rel.popped" };
+	static const std::set<std::string> ends = { "enter.done", "suspend.done", "slot.wait", "rel.popped",
+						    model_path::scheduler::IDLE
+						  };
 
 	if (a == "Enter")
 	  {
@@ -557,6 +563,50 @@ namespace
 	  {
 	    std::string site = model_path::scheduler::instance ().advance (s);
 	    if (!run_to (s, site, woken, { "suspend.done", "slot.wait", "rel.popped" }, why))
+	      {
+		return false;
+	      }
+	  }
+	else if (a == "ExtWait")
+	  {
+	    session &x = sess (s);
+	    if (!drain_to_idle (s, why))
+	      {
+		return false;
+	      }
+	    auto it = to.state.find ("pc." + s);
+	    x.ext_remote = it != to.state.end () && it->second == "remotewait";
+	    std::string site = post (s, [&x]
+	    {
+	      if (x.ext_remote)
+		{
+		  thread_slot_remote_wait_begin (x.entry.get (), x.ext_holder);
+		}
+	      else
+		{
+		  thread_slot_wait_begin (x.entry.get (), x.ext_status, x.ext_holder);
+		}
+	    });
+	    if (!run_to (s, site, none, { model_path::scheduler::IDLE }, why))
+	      {
+		return false;
+	      }
+	  }
+	else if (a == "ExtEnd")
+	  {
+	    session &x = sess (s);
+	    std::string site = post (s, [&x]
+	    {
+	      if (x.ext_remote)
+		{
+		  thread_slot_remote_wait_end (x.entry.get (), x.ext_holder);
+		}
+	      else
+		{
+		  thread_slot_wait_end (x.entry.get (), x.ext_status, x.ext_holder);
+		}
+	    });
+	    if (!run_to (s, site, none, { "slot.wait", model_path::scheduler::IDLE }, why))
 	      {
 		return false;
 	      }
@@ -679,10 +729,13 @@ namespace
 	      {
 		return false;
 	      }
-	    if (a == "Expand" && !m_pool.has_request_waiter ())
+	    concurrency_slot_pool::slot_pool_state st;
+	    m_pool.bridge_state (st);
+	    if (a == "Expand" && (!st.has_waiter || st.available != 0))
 	      {
-		// el try_expand_for_queued_task adds a stall slot for an outside thread only while one waits
-		why = "Expand: no request waits in the code";
+		// el try_expand_for_queued_task adds a stall slot only for waiting work (has_waiting_work ()) while no
+		// slot is free
+		why = st.has_waiter ? "Expand: a slot is free in the code" : "Expand: no waiting work in the code";
 		return false;
 	      }
 	    std::size_t target = m_slots + num (to.state, "stall");

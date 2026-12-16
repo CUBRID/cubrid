@@ -1077,7 +1077,8 @@ namespace
 	  {
 	    // the option session_only: the writer hands its block over and waits
 	    const char *at = value (to, "pcW") == "hand_w" ? "unload.w.hand" : WANT;
-	    return go ("W", { at }, plan (), why, { "unload.w.loop", "unload.w.flush" });
+	    // unload.w.wait: the wait on an empty queue (UnloadLend WWait) is no step of this model
+	    return go ("W", { at }, plan (), why, { "unload.w.loop", "unload.w.flush", "unload.w.wait" });
 	  }
 	if (name == "WHandR")
 	  {
@@ -1095,7 +1096,9 @@ namespace
 	  }
 	if (name == "WExit")
 	  {
-	    return go ("W", { "unload.t.end" }, plan (), why, { "unload.w.loop", "unload.w.flush", "unload.w.exit" });
+	    return go ("W", { "unload.t.end" }, plan (), why, { "unload.w.loop", "unload.w.flush", "unload.w.wait",
+		       "unload.w.exit"
+		     });
 	  }
 
 	// a frame on the wire

@@ -1,13 +1,12 @@
 diff --git a/src/thread/thread_entry.cpp b/src/thread/thread_entry.cpp
-index 3b31a5062b..bdec593d8e 100644
 --- a/src/thread/thread_entry.cpp
 +++ b/src/thread/thread_entry.cpp
-@@ -855,7 +855,7 @@ thread_prepare_resumption (cubthread::entry *thread_p, cubthread::entry::status
- 		  start_time = thread_clock_type::now ();
+@@ -880,7 +880,7 @@
+ 	      if (suspended_reason == THREAD_LOCK_SUSPENDED)
+ 		{
+ 		  // a granted thread owns the lock: waiting for a slot here would block every other waiter of the lock
+-		  pool->acquire_slot_without_wait (thread_p);
++		  // mutant resume_no_reacquire: pool->acquire_slot_without_wait (thread_p);
  		}
- 
--	      static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
-+	      // mutant resume_no_reacquire: static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
- 	      // if acquire_slot fails due to interrupt, this interrupt is handled within upper scope
- 
- 	      if (thread_p->event_stats.trace_slow_query == true)
+ 	      else
+ 		{

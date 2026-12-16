@@ -1,0 +1,13 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -904,8 +904,7 @@
+       fclose (unloadlog_file);
+       unloadlog_file = NULL;
+     }
+-  /* the fetchers borrow the run, which the request deletes after this */
+-  unload_fetchers_stop ();
++  /* mutant giveup_no_stop: the fetchers are not stopped before the run is deleted */
+   unload_Nfetchers = 0;
+   quit_thread_param ();
+   extractobjects_cleanup ();

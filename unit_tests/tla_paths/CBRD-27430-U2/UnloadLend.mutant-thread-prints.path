@@ -30,14 +30,14 @@ step 1 Init -
   werr=FALSE
   wpc=none
   wrTerm=FALSE
-step 2 SNext - e2
+step 2 SNext - e1
   broadcasted=FALSE
   capBad=FALSE
   cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=none
-  epc.e2=loop
+  epc.e1=loop
+  epc.e2=none
   err=FALSE
   extTerm=FALSE
   faulted=FALSE
@@ -57,7 +57,7 @@ step 2 SNext - e2
   werr=FALSE
   wpc=none
   wrTerm=FALSE
-step 3 SNext - e1
+step 3 SNext - e2
   broadcasted=FALSE
   capBad=FALSE
   cur=none
@@ -192,7 +192,7 @@ step 7 SNext -
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 8 SNext - 1
+step 8 SNext - 2
   broadcasted=FALSE
   capBad=FALSE
   cur=none
@@ -207,7 +207,7 @@ step 8 SNext - 1
   hold.e1=0
   hold.e2=0
   joined=
-  loc=list:none:none
+  loc=none:list:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -234,7 +234,7 @@ step 9 ENext - e1
   hold.e1=0
   hold.e2=0
   joined=
-  loc=list:none:none
+  loc=none:list:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -246,7 +246,7 @@ step 9 ENext - e1
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 10 ENext - 1,e1
+step 10 ENext - 2,e1
   broadcasted=FALSE
   capBad=FALSE
   cur=none
@@ -258,10 +258,10 @@ step 10 ENext - 1,e1
   extTerm=FALSE
   faulted=FALSE
   frame=TRUE
-  hold.e1=1
+  hold.e1=2
   hold.e2=0
   joined=
-  loc=e1:none:none
+  loc=none:e1:none
   mid.e1=0
   mid.e2=0
   qb=0
@@ -288,7 +288,7 @@ step 11 ENext - e1
   hold.e1=0
   hold.e2=0
   joined=
-  loc=e1:none:none
+  loc=none:e1:none
   mid.e1=0
   mid.e2=0
   qb=0

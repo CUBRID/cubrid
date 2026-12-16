@@ -145,23 +145,6 @@ method_dispatch (packing_unpacker &unpacker)
 /* client/server boundary flag (network_interface_sr.cpp) */
 extern thread_local unsigned int db_on_server;
 
-/* METHOD_CALLBACK_CHANGE_RIGHTS is a notification no reply waits for: CS handled it at the depth of the request
- * that carried it, one level above the folded dispatch that nests it, so it does not count against
- * METHOD_MAX_RECURSION_DEPTH */
-static bool
-method_is_change_rights (packing_unpacker &unpacker)
-{
-  packing_unpacker peek (unpacker.get_curr_ptr (), unpacker.get_buffer_end () - unpacker.get_curr_ptr ());
-  cubmethod::header header (peek);
-  int code = -1;
-
-  if (header.command == METHOD_REQUEST_CALLBACK)
-    {
-      peek.unpack_int (code);
-    }
-  return code == METHOD_CALLBACK_CHANGE_RIGHTS;
-}
-
 /*
  * method_dispatch () - Dispatch method protocol in-process for the folded server: the thread holding the
  *   session's bracket that raised the callback runs the client half itself (the SA shape). The hat switch is
@@ -190,8 +173,7 @@ method_dispatch (packing_unpacker &unpacker)
   UNIT_TEST_STEP ("dispatch.in");
   int depth = tran_get_libcas_depth ();
   /* a unit test gives the depth limit of its model */
-  if (UNIT_TEST_CHOICE ("dispatch.too_deep", NULL, depth > METHOD_MAX_RECURSION_DEPTH)
-      && !method_is_change_rights (unpacker))
+  if (UNIT_TEST_CHOICE ("dispatch.too_deep", NULL, depth > METHOD_MAX_RECURSION_DEPTH))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_TOO_MANY_NESTED_CALL, 0);
       error = ER_SP_TOO_MANY_NESTED_CALL;
@@ -200,8 +182,13 @@ method_dispatch (packing_unpacker &unpacker)
   if (error == NO_ERROR)
     {
       sp_depth_guard sql_guard (sp_In_sql_depth, sp_Sa_query_request);
+      ER_STMT_FAIL_MARK stmt_fail_saved;
 
+      /* a stored procedure may catch the errors of the SQL it runs: give the callback a scope of its own, as the
+       * client's receive loop did */
+      er_stmt_fail_begin (&stmt_fail_saved);
       error = method_dispatch_internal (unpacker);
+      er_stmt_fail_end (&stmt_fail_saved);
     }
   UNIT_TEST_STEP ("dispatch.done");
 
@@ -268,6 +255,16 @@ method_dispatch_internal (packing_unpacker &unpacker)
 #if !defined (NDEBUG)
       tran_set_in_no_reply_callback (header.command == METHOD_REQUEST_END);
 #endif
+      /* a C method runs as the user of the request, not as the routine a callback last ran for */
+      if (header.command == METHOD_REQUEST_ARG_PREPARE || header.command == METHOD_REQUEST_INVOKE)
+	{
+	  cubmethod::callback_rights_scope *scope = cubmethod::callback_rights_scope::innermost ();
+	  if (scope != nullptr)
+	    {
+	      (void) scope->switch_to (std::string ());
+	    }
+	}
+
       switch (header.command)
 	{
 	case METHOD_REQUEST_ARG_PREPARE:
@@ -280,10 +277,14 @@ method_dispatch_internal (packing_unpacker &unpacker)
 	  AU_RESTORE (save_auth);
 	  break;
 	case METHOD_REQUEST_CALLBACK:
+	{
+	  std::string auth;
+	  unpacker.unpack_string (auth);
 	  AU_SAVE_AND_ENABLE (save_auth);
-	  error = cubmethod::get_callback_handler()->callback_dispatch (unpacker);
+	  error = cubmethod::get_callback_handler()->callback_dispatch (unpacker, auth);
 	  AU_RESTORE (save_auth);
-	  break;
+	}
+	break;
 	case METHOD_REQUEST_END:
 	{
 	  std::vector <int> handlers;

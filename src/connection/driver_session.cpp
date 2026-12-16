@@ -604,15 +604,16 @@ namespace cubconn
         "bridge_lease_next", "csql_Asked_op", "csql_Asked_handle", "csql_Asked_path", "csql_Wire_end_gave_up",
         "csql_Wire_end_torn", "cas_Log_own", "stream_Log",
         "(anonymous namespace)::crypt_Md_ctx_pool", "__tls_guard", "_net_buf_size", "base_client_timeb",
-        "base_server_timeb", "broker_name", "cas_As_slot", "cas_Log_client_ip", "cas_Log_user", "cas_client_type",
+        "base_server_epoch", "base_server_timeb", "broker_name", "cas_As_slot", "cas_Log_client_ip", "cas_Log_user",
+        "cas_client_type",
         "cas_db_sys_param", "cas_default_isolation_level", "cas_log_buffer", "cas_log_fd_status", "cas_restore",
         "cas_session_cfg", "con_status_before_check_cas", "csql_Jmp_buf", "csql_Server_request_env", "csql_yychar",
         "csql_yyin", "csql_yyleng", "csql_yylineno", "csql_yylloc", "csql_yylval", "csql_yyout", "csql_yytext",
         "cubcompress::lz4_stream()::context", "cubstorage::bestspace_registry::TLS_cache",
         "cubthread::entry::register_id()::tl_crash_stack",
         "cursor_open(cursor_id*, qfile_list_id*, bool, bool)::empty_list_id", "database_name", "database_user",
-        "db_Sysprm_generation", "db_compile_statement_local(db_session*)::seed", "db_on_server", "dbcs_Unget_buf",
-        "ddl_audit_handle", "errors_in_transaction", "g_msg", "g_original_buffer_len", "g_plcsql_text_pos",
+        "db_Sysprm_generation", "db_compile_statement_local_internal(db_session*)::seed", "db_on_server", "dbcs_Unget_buf",
+        "ddl_audit_handle", "er_Stmt_fail_saved", "errors_in_transaction", "g_msg", "g_original_buffer_len", "g_plcsql_text_pos",
         "g_query_string", "g_query_string_len", "g_query_string_pos",
         "guard variable for cubcompress::lz4_stream()::context",
         "guard variable for cubstorage::bestspace_registry::TLS_cache",
@@ -640,7 +641,8 @@ namespace cubconn
         "sql_log_fd", "sql_log_timer", "std::__once_call", "std::__once_callable", "stream_Status_before_request",
         "stripped_column_name", "this_parser", "tran_start_time", "ut_time_string(char*, timeval*)::cached_buf",
         "ut_time_string(char*, timeval*)::cached_msec", "ut_time_string(char*, timeval*)::cached_sec",
-        "xts_Has_sp_call", "xts_Ptr_blocks", "xts_Ptr_max", "xts_id_serial", "yy_buffer_stack", "yy_buffer_stack_max",
+        "ux_Executed_may_write", "xts_Has_sp_call", "xts_Ptr_blocks", "xts_Ptr_max", "xts_id_serial", "yy_buffer_stack",
+        "yy_buffer_stack_max",
         "yy_c_buf_p", "yy_init", "yy_last_accepting_cpos", "yy_last_accepting_state", "yy_n_chars", "yy_start",
         "yybuffer_pos", "yyline_start_pos_bk", "yylineno_prev", "yytoken_start_column", "yytoken_start_line",
         "msg_ptr", "load_interrupted", "yyline_start_pos", "csql_yynerrs", "parser_alter_node_saved",
@@ -855,6 +857,11 @@ namespace cubconn
       session_stat_row stats;
 
       UNIT_TEST_STEP ("drv.sess.start");
+
+      /* a routine's SQL takes its statements from the session's statement cache (CBRD-28483): the CAS did this once
+       * at its start, the folded sessions share the operations */
+      static std::once_flag stmt_cache_lent;
+      std::call_once (stmt_cache_lent, ux_stmt_cache_lend_to_routines);
 
 #if defined (CUBRID_UNIT_TEST_ENABLED)
       /* a login that takes long: what a client's connection_timeout covers ends before it */
@@ -1434,7 +1441,7 @@ retire:
 	  if (cas_log_is_open ())
 	    {
 	      cas_log_write_and_end (0, true, "disconnect");
-	      cas_log_write2 (sql_log2_get_filename ());
+	      cas_log_write2 ("%s", sql_log2_get_filename ());
 	      cas_log_write_and_end (0, false, "STATE idle");
 	    }
 	  logddl_destroy ();

@@ -55,19 +55,20 @@ static CAS_TLS int max_srv_handle = 0;
 static CAS_TLS int max_handle_id = 0;
 static CAS_TLS int current_handle_count = 0;
 static CAS_TLS int current_handle_id = -1;	/* it is used for javasp */
+static CAS_TLS int last_srv_handle_id = 0;	/* the id given last; the search for a free slot starts after it */
 static CAS_TLS bool is_cgw_mode = false;
 static CAS_TLS cgw_free_stmt_func_t cgw_free_stmt_func = NULL;
 
 /*
- * The statement cache: compilations of statements the client closed, for a later PREPARE of the same text on this
- * connection (stmt_cache::store). ux_stmt_cache_keep () decides what is kept.
+ * The statement cache: compilations of statements the client closed or its stored routines freed, for a later PREPARE
+ * of the same text on this connection (stmt_cache::store). cas_execute.c decides what is kept, under which variant.
  */
 static CAS_TLS STMT_CACHE_STORE *stmt_cache_store = NULL;
 
 int
 hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
 {
-  int i;
+  int i, n;
   int new_max_srv_handle;
   int new_handle_id = 0;
   T_SRV_HANDLE **new_srv_handle_table = NULL;
@@ -79,8 +80,11 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
     }
 
 
-  for (i = 0; i < max_srv_handle; i++)
+  /* next-fit: an id just freed is not given again at once. A client may still hold it (with STATEMENT_POOLING=OFF,
+   * a rollback frees every handle), and would then run the statement another prepare got under the same id */
+  for (n = 0; n < max_srv_handle; n++)
     {
+      i = (last_srv_handle_id + n) % max_srv_handle;
       if (srv_handle_table[i] == NULL)
 	{
 	  *new_handle = srv_handle_table[i];
@@ -138,6 +142,7 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
     {
       max_handle_id = new_handle_id;
     }
+  last_srv_handle_id = new_handle_id;
 
   current_handle_count++;
 
@@ -204,7 +209,7 @@ hm_srv_handle_free_all (bool free_holdable)
 
       if (srv_handle->is_holdable && !free_holdable)
 	{
-	  /* the id of the handle at index i: the loops bounded by max_handle_id must still visit it */
+	  /* max_handle_id is an id, one more than the index */
 	  new_max_handle_id = i + 1;
 	  continue;
 	}
@@ -252,6 +257,7 @@ hm_srv_handle_table_final (void)
   max_handle_id = 0;
   current_handle_count = 0;
   current_handle_id = -1;
+  last_srv_handle_id = 0;
 }
 #endif
 
@@ -452,17 +458,10 @@ stmt_cache_get (void)
   return stmt_cache_store;
 }
 
-/* the PREPARE flag and the auto commit mode change the compilation or its reply */
-static int
-stmt_cache_variant (char flag, char auto_commit_mode)
-{
-  return ((unsigned char) flag << 8) | (unsigned char) auto_commit_mode;
-}
-
 /* the caller owns the session from here on; *error, one to report (stmt_cache::store::take ()). Called only while the
  * cache is on, as hm_stmt_cache_keep (). */
 void *
-hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *error)
+hm_stmt_cache_take (const char *sql, int variant, int *error)
 {
   STMT_CACHE_STORE *store = stmt_cache_get ();
 
@@ -471,16 +470,17 @@ hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *erro
       *error = NO_ERROR;
       return NULL;
     }
-  return store->take (sql, stmt_cache_variant (flag, auto_commit_mode), error);
+  return store->take (sql, variant, error);
 }
 
-/* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep ()) */
+/* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep (),
+ * ux_routine_stmt_cache_keep ()) */
 void
-hm_stmt_cache_keep (const char *sql, char flag, char auto_commit_mode, void *session)
+hm_stmt_cache_keep (const char *sql, int variant, void *session)
 {
   /* a session with a record was recorded by the store, which is never freed */
   assert (stmt_cache_store != NULL);
-  stmt_cache_store->keep (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
+  stmt_cache_store->keep (sql, variant, (DB_SESSION *) session);
 }
 
 void
@@ -494,13 +494,13 @@ hm_stmt_cache_clear (void)
 
 /* called only while the cache is on, as hm_stmt_cache_keep () */
 void
-hm_stmt_cache_record (const char *sql, char flag, char auto_commit_mode, void *session)
+hm_stmt_cache_record (const char *sql, int variant, void *session)
 {
   STMT_CACHE_STORE *store = stmt_cache_get ();
 
   if (store != NULL)
     {
-      store->make_record (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
+      store->make_record (sql, variant, (DB_SESSION *) session);
     }
 }
 

@@ -115,13 +115,13 @@ step 4 SCreateWriter s
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 5 SFetchTest s
+step 5 ELoop e1 e1
   broadcasted=FALSE
   capBad=FALSE
   cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=loop
+  epc.e1=get
   epc.e2=none
   err=TRUE
   extTerm=FALSE
@@ -138,21 +138,21 @@ step 5 SFetchTest s
   shold=0
   signaled=FALSE
   smid=0
-  spc=term
+  spc=fetch
   uaf=FALSE
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 6 STerm s
+step 6 EGet e1 e1
   broadcasted=FALSE
   capBad=FALSE
   cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=loop
+  epc.e1=recheck
   epc.e2=none
   err=TRUE
-  extTerm=TRUE
+  extTerm=FALSE
   faulted=TRUE
   frame=TRUE
   hold.e1=0
@@ -166,21 +166,21 @@ step 6 STerm s
   shold=0
   signaled=FALSE
   smid=0
-  spc=bcast
+  spc=fetch
   uaf=FALSE
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 7 SBroadcast s
-  broadcasted=TRUE
+step 7 ERecheck e1 e1
+  broadcasted=FALSE
   capBad=FALSE
   cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=loop
+  epc.e1=wait
   epc.e2=none
   err=TRUE
-  extTerm=TRUE
+  extTerm=FALSE
   faulted=TRUE
   frame=TRUE
   hold.e1=0
@@ -194,21 +194,21 @@ step 7 SBroadcast s
   shold=0
   signaled=FALSE
   smid=0
-  spc=join
+  spc=fetch
   uaf=FALSE
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 8 ELoop e1 e1
-  broadcasted=TRUE
+step 8 SFetchTest s
+  broadcasted=FALSE
   capBad=FALSE
   cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=drain
+  epc.e1=wait
   epc.e2=none
   err=TRUE
-  extTerm=TRUE
+  extTerm=FALSE
   faulted=TRUE
   frame=TRUE
   hold.e1=0
@@ -222,18 +222,18 @@ step 8 ELoop e1 e1
   shold=0
   signaled=FALSE
   smid=0
-  spc=join
+  spc=term
   uaf=FALSE
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 9 EGet e1 e1
-  broadcasted=TRUE
+step 9 STerm s
+  broadcasted=FALSE
   capBad=FALSE
   cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=exit
+  epc.e1=wait
   epc.e2=none
   err=TRUE
   extTerm=TRUE
@@ -250,18 +250,18 @@ step 9 EGet e1 e1
   shold=0
   signaled=FALSE
   smid=0
-  spc=join
+  spc=bcast
   uaf=FALSE
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 10 EExit e1 e1
+step 10 SBroadcast s
   broadcasted=TRUE
   capBad=FALSE
   cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=done
+  epc.e1=wait
   epc.e2=none
   err=TRUE
   extTerm=TRUE
@@ -283,13 +283,13 @@ step 10 EExit e1 e1
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 11 WLoop w
+step 11 EWake e1 e1
   broadcasted=TRUE
   capBad=FALSE
   cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=done
+  epc.e1=loop
   epc.e2=none
   err=TRUE
   extTerm=TRUE
@@ -309,15 +309,15 @@ step 11 WLoop w
   spc=join
   uaf=FALSE
   werr=FALSE
-  wpc=flush
+  wpc=loop
   wrTerm=FALSE
-step 12 WFlush w
+step 12 ELoop e1 e1
   broadcasted=TRUE
   capBad=FALSE
   cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=done
+  epc.e1=drain
   epc.e2=none
   err=TRUE
   extTerm=TRUE
@@ -339,13 +339,13 @@ step 12 WFlush w
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 13 SJoin s
+step 13 EGet e1 e1
   broadcasted=TRUE
   capBad=FALSE
-  cur=e1
+  cur=none
   eerr.e1=FALSE
   eerr.e2=FALSE
-  epc.e1=done
+  epc.e1=exit
   epc.e2=none
   err=TRUE
   extTerm=TRUE
@@ -354,7 +354,7 @@ step 13 SJoin s
   hold.e1=0
   hold.e2=0
   i=12
-  joined=e1
+  joined=
   loc=none
   mid.e1=0
   mid.e2=0
@@ -362,12 +362,12 @@ step 13 SJoin s
   shold=0
   signaled=FALSE
   smid=0
-  spc=rest
+  spc=join
   uaf=FALSE
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 14 SRest s
+step 14 EExit e1 e1
   broadcasted=TRUE
   capBad=FALSE
   cur=none
@@ -382,7 +382,7 @@ step 14 SRest s
   hold.e1=0
   hold.e2=0
   i=13
-  joined=e1
+  joined=
   loc=none
   mid.e1=0
   mid.e2=0
@@ -395,10 +395,10 @@ step 14 SRest s
   werr=FALSE
   wpc=loop
   wrTerm=FALSE
-step 15 SWriterTerm s
+step 15 SJoin s
   broadcasted=TRUE
   capBad=FALSE
-  cur=none
+  cur=e1
   eerr.e1=FALSE
   eerr.e2=FALSE
   epc.e1=done
@@ -418,12 +418,12 @@ step 15 SWriterTerm s
   shold=0
   signaled=FALSE
   smid=0
-  spc=wjoin
+  spc=rest
   uaf=FALSE
   werr=FALSE
   wpc=loop
-  wrTerm=TRUE
-step 16 WLoop w
+  wrTerm=FALSE
+step 16 SRest s
   broadcasted=TRUE
   capBad=FALSE
   cur=none
@@ -446,12 +446,12 @@ step 16 WLoop w
   shold=0
   signaled=FALSE
   smid=0
-  spc=wjoin
+  spc=join
   uaf=FALSE
   werr=FALSE
-  wpc=final
-  wrTerm=TRUE
-step 17 WFlush w
+  wpc=loop
+  wrTerm=FALSE
+step 17 SWriterTerm s
   broadcasted=TRUE
   capBad=FALSE
   cur=none
@@ -477,9 +477,9 @@ step 17 WFlush w
   spc=wjoin
   uaf=FALSE
   werr=FALSE
-  wpc=exit
+  wpc=loop
   wrTerm=TRUE
-step 18 WExit w
+step 18 WLoop w
   broadcasted=TRUE
   capBad=FALSE
   cur=none
@@ -505,9 +505,9 @@ step 18 WExit w
   spc=wjoin
   uaf=FALSE
   werr=FALSE
-  wpc=done
+  wpc=final
   wrTerm=TRUE
-step 19 SJoinWriter s
+step 19 WFlush w
   broadcasted=TRUE
   capBad=FALSE
   cur=none
@@ -530,12 +530,68 @@ step 19 SJoinWriter s
   shold=0
   signaled=FALSE
   smid=0
+  spc=wjoin
+  uaf=FALSE
+  werr=FALSE
+  wpc=exit
+  wrTerm=TRUE
+step 20 WExit w
+  broadcasted=TRUE
+  capBad=FALSE
+  cur=none
+  eerr.e1=FALSE
+  eerr.e2=FALSE
+  epc.e1=done
+  epc.e2=none
+  err=TRUE
+  extTerm=TRUE
+  faulted=TRUE
+  frame=TRUE
+  hold.e1=0
+  hold.e2=0
+  i=19
+  joined=e1
+  loc=none
+  mid.e1=0
+  mid.e2=0
+  qb=0
+  shold=0
+  signaled=FALSE
+  smid=0
+  spc=wjoin
+  uaf=FALSE
+  werr=FALSE
+  wpc=done
+  wrTerm=TRUE
+step 21 SJoinWriter s
+  broadcasted=TRUE
+  capBad=FALSE
+  cur=none
+  eerr.e1=FALSE
+  eerr.e2=FALSE
+  epc.e1=done
+  epc.e2=none
+  err=TRUE
+  extTerm=TRUE
+  faulted=TRUE
+  frame=TRUE
+  hold.e1=0
+  hold.e2=0
+  i=20
+  joined=e1
+  loc=none
+  mid.e1=0
+  mid.e2=0
+  qb=0
+  shold=0
+  signaled=FALSE
+  smid=0
   spc=leave
   uaf=FALSE
   werr=FALSE
   wpc=done
   wrTerm=TRUE
-step 20 SLeave s
+step 22 SLeave s
   broadcasted=TRUE
   capBad=FALSE
   cur=none
@@ -549,7 +605,7 @@ step 20 SLeave s
   frame=FALSE
   hold.e1=0
   hold.e2=0
-  i=19
+  i=21
   joined=e1
   loc=none
   mid.e1=0

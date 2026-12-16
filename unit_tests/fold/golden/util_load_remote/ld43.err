@@ -27,3 +27,7 @@ valid options:
  --schema-file-list=FILE The content of this file is a list of schema file names to be used in loaddb.
  loaddb is executed sequentially from the top.
  WARNING: Cannot be used with the -s option.
+ --repartitioning[=LIST] load the rows of a partition of the data file into its table of the database,
+ which routes them to its own partitions; for all tables, or only for the
+ comma separated tables and partition names (TABLE__p__PARTITION) of LIST,
+ given as --repartitioning=LIST

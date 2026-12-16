@@ -127,7 +127,7 @@ extern void css_request_slot_leave (THREAD_ENTRY * thread_p, void *slot_pool);
 extern bool css_is_log_writer (const THREAD_ENTRY & thread_arg);
 extern void css_stop_session_thread (THREAD_ENTRY & stopper_ref, THREAD_ENTRY & thread_ref,
 				     css_thread_stop_type stop_phase);
-extern int css_get_queued_transaction_request_core (void);
+extern int css_get_queued_transaction_request_core (int (*get_holder_waits) (int tran_index));
 extern size_t css_count_transaction_worker_threads (THREAD_ENTRY * thread_p, int tran_index, int client_id);
 extern void css_set_max_concurrency_and_workers (std::size_t max_concurrency, std::size_t max_worker);
 

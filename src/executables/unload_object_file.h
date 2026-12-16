@@ -48,6 +48,12 @@ class print_output;
 
 
 #if defined(WINDOWS)
+/* no timers: only so that a timer can be passed around */
+typedef struct _waiting_info
+{
+  int unused;
+} S_WAITING_INFO;
+
 #define TIMER_CLEAR(pwi)
 #define TIMER_BEGIN(flag, pwi)
 #define TIMER_END(flag, pwi)
@@ -113,6 +119,10 @@ typedef struct _unloaddb_thread_param
 extern bool init_queue_n_list_for_object_file (int q_size, int blk_size);
 
 extern int flushing_write_blk_queue ();
+extern void wait_write_blk_queue (const volatile bool * stop);
+extern void wake_up_write_blk_queue ();
+extern void discard_write_blk_queue ();
+extern int write_object_file_bytes (const char *buf, int len);
 
 extern int desc_value_special_fprint (TEXT_OUTPUT * tout, DB_VALUE * value);
 extern int desc_value_special_fprint_binary (TEXT_OUTPUT * tout, DB_VALUE * value);
@@ -138,6 +148,7 @@ struct unld_file_vars
   volatile bool error_occurred = false;
   int g_io_buffer_size = 4096;
   int g_fd_handle = -1;
+  char g_fd_name[PATH_MAX] = { 0 };
   bool g_multi_thread_mode = false;
   UNLD_THR_PARAM *g_thr_param = NULL;
   int g_sampling_records = -1;
@@ -148,6 +159,7 @@ extern UNLD_RUN_TLS unld_file_vars *unld_File;
 #define error_occurred (unld_File->error_occurred)
 #define g_io_buffer_size (unld_File->g_io_buffer_size)
 #define g_fd_handle (unld_File->g_fd_handle)
+#define g_fd_name (unld_File->g_fd_name)
 #define g_multi_thread_mode (unld_File->g_multi_thread_mode)
 #define g_thr_param (unld_File->g_thr_param)
 #define g_sampling_records (unld_File->g_sampling_records)
@@ -160,6 +172,7 @@ UNLD_VAR (extern volatile bool error_occurred);
 UNLD_VAR (extern int g_sampling_records);
 UNLD_VAR (extern int g_io_buffer_size);
 UNLD_VAR (extern int g_fd_handle);
+UNLD_VAR (extern char g_fd_name[PATH_MAX]);
 UNLD_VAR (extern bool g_multi_thread_mode);
 UNLD_VAR (extern UNLD_THR_PARAM * g_thr_param);
 

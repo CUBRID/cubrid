@@ -1,8 +1,7 @@
 diff --git a/src/transaction/transaction_cl.c b/src/transaction/transaction_cl.c
-index 1912ad688c..82f79ca1ae 100644
 --- a/src/transaction/transaction_cl.c
 +++ b/src/transaction/transaction_cl.c
-@@ -113,6 +113,10 @@ static CUB_THREAD_LOCAL int tm_Tran_schema_undo_epoch = 0;
+@@ -134,6 +134,10 @@
   */
  // TODO: FIX-ME: fix me for call method 
  // When the method is called, the task must be executed by the same existing thread.
@@ -14,10 +13,9 @@ index 1912ad688c..82f79ca1ae 100644
  static CUB_THREAD_LOCAL QUERY_TIMEOUT_INFO tm_Query_timeout_info = { 0, 0 };
  #endif
 diff --git a/src/transaction/transaction_cl.h b/src/transaction/transaction_cl.h
-index 37c3188b07..0038094380 100644
 --- a/src/transaction/transaction_cl.h
 +++ b/src/transaction/transaction_cl.h
-@@ -89,9 +89,11 @@ extern struct tm_context *csc_tm (void);
+@@ -95,9 +95,11 @@
  #define tm_Tran_wait_msecs (csc_tm ()->tran_wait_msecs)
  #define tm_Tran_ID (csc_tm ()->tran_id)
  #define tm_Tran_check_interrupt (csc_tm ()->tran_check_interrupt)
@@ -28,6 +26,6 @@ index 37c3188b07..0038094380 100644
  #define tm_Tran_read_fetch_instance_version (csc_tm ()->tran_read_fetch_instance_version)
 -#define tm_Tran_invalidate_snapshot (csc_tm ()->tran_invalidate_snapshot)
 +#define tm_Tran_invalidate_snapshot (mutant_shared_invalidate_snapshot)
+ #define tm_Tran_auth_epoch (csc_tm ()->tran_auth_epoch)
+ #define tm_Tran_auth_own_change (csc_tm ()->tran_auth_own_change)
  #else /* SERVER_MODE */
- extern CUB_THREAD_LOCAL int tm_Tran_index;
- extern CUB_THREAD_LOCAL TRAN_ISOLATION tm_Tran_isolation;

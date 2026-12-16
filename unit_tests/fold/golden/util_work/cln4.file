@@ -19,7 +19,6 @@
  N|N N BTREE CLASS_OID: N| N| N (_db_class), i__db_class_class_of, ATTRID: N
  N|N N HEAP CLASS_OID: N| N| N (_db_class)
  N|N N BTREE CLASS_OID: N| N| N (_db_attribute), i__db_attribute_class_of_attr_name_attr_type, ATTRID: N
- N|N N BTREE CLASS_OID: N| N| N (_db_attribute), i__db_attribute_class_of_attr_id, ATTRID: N
  N|N N HEAP CLASS_OID: N| N| N (_db_attribute)
  N|N N BTREE CLASS_OID: N| N| N (_db_domain), i__db_domain_object_of, ATTRID: N
  N|N N BTREE CLASS_OID: N| N| N (_db_domain), i__db_domain_data_type, ATTRID: N
@@ -71,7 +70,7 @@
  N|N N BTREE CLASS_OID: N| N| N (_db_histogram), u__db_histogram_class_of_key_attr, ATTRID: N
  N|N N HEAP CLASS_OID: N| N| N (_db_histogram)
  N|N N HEAP CLASS_OID: N| N| N (_db_global_tran)
- N|N N BTREE CLASS_OID: N| N| N (_db_sensitivity_label), pk__db_sensitivity_label_class_of_attr_id, ATTRID: N
+ N|N N BTREE CLASS_OID: N| N| N (_db_sensitivity_label), pk__db_sensitivity_label_attr_of, ATTRID: N
  N|N N HEAP CLASS_OID: N| N| N (_db_sensitivity_label)
  N|N N BTREE CLASS_OID: N| N| N (_db_sensitivity_label_grade), pk__db_sensitivity_label_grade_name, ATTRID: N
  N|N N BTREE CLASS_OID: N| N| N (_db_sensitivity_label_grade), u__db_sensitivity_label_grade_grade_level, ATTRID: N

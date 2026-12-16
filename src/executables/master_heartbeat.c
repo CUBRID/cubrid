@@ -493,6 +493,7 @@ static const char *
 hb_strtime (char *s, unsigned int max, struct timeval *tv_p)
 {
   struct tm hb_tm, *hb_tm_p = &hb_tm;
+  size_t len;
 
   if (s == NULL || max < 24 || tv_p == NULL || tv_p->tv_sec == 0)
     {
@@ -507,8 +508,8 @@ hb_strtime (char *s, unsigned int max, struct timeval *tv_p)
       goto error_return;
     }
 
-  snprintf (s + strftime (s, (max - 5), "%m/%d/%y %H:%M:%S", hb_tm_p), (max - 1), ".%03ld", tv_p->tv_usec / 1000);
-  s[max - 1] = '\0';
+  len = strftime (s, max, "%m/%d/%y %H:%M:%S", hb_tm_p);
+  snprintf (s + len, max - len, ".%03ld", tv_p->tv_usec / 1000);
   return (const char *) s;
 
 error_return:
@@ -1832,8 +1833,8 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 
   if (len != (int) (sizeof (*hbp_header) + htons (hbp_header->len)))
     {
-      MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "size mismatch. " "(len:%d, msg_size:%d).\n", len,
-			   (sizeof (*hbp_header) + htons (hbp_header->len)));
+      MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "size mismatch. " "(len:%d, msg_size:%llu).\n", len,
+			   (unsigned long long) (sizeof (*hbp_header) + htons (hbp_header->len)));
       pthread_mutex_unlock (&hb_Cluster->lock);
       return;
     }

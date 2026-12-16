@@ -118,6 +118,10 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_MNT_SERVER_COPY_GLOBAL_STATS];
   req_p->action_attribute = CHECK_AUTHORIZATION;
+
+  /* it shows the remote connection (URL, user) of every distributed transaction */
+  req_p = &net_Requests[NET_SERVER_LOG_GETPACK_GLOBAL_TRAN];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
 }
 
 /*

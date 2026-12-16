@@ -2,28 +2,28 @@ DB_indexes: CREATE INDEX [i1] ON [dba].[t1] ([b]);
 DB_indexes: CREATE INDEX [ui2] ON [dba].[ut2] ([b] DESC);
 DB_indexes: COMMIT WORK;
 DB_schema_class: CREATE CLASS [dba].[t1] REUSE_OID, COLLATE utf8_bin;
-DB_schema_class: CREATE CLASS [dba].[ut3] REUSE_OID, COLLATE utf8_bin;
-DB_schema_class: CREATE CLASS [u1].[ut4] REUSE_OID, COLLATE utf8_bin;
+DB_schema_class: CREATE CLASS [dba].[ut2] REUSE_OID, COLLATE utf8_bin;
 DB_schema_class: CREATE CLASS [dba].[t2] REUSE_OID, COLLATE utf8_bin;
 DB_schema_class: CREATE CLASS [u1].[t3] REUSE_OID, COLLATE utf8_bin;
+DB_schema_class: CREATE CLASS [dba].[ut3] REUSE_OID, COLLATE utf8_bin;
 DB_schema_class: CREATE CLASS [dba].[ut1] REUSE_OID, COLLATE utf8_bin;
-DB_schema_class: CREATE CLASS [dba].[ut2] REUSE_OID, COLLATE utf8_bin;
+DB_schema_class: CREATE CLASS [u1].[ut4] REUSE_OID, COLLATE utf8_bin;
 DB_schema_class: ALTER CLASS [dba].[t1] ADD ATTRIBUTE
 DB_schema_class:        [a] integer NOT NULL,
 DB_schema_class:        [b] character varying(10) COLLATE utf8_bin;
+DB_schema_class: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+DB_schema_class:        [a] integer,
+DB_schema_class:        [b] character varying(20) COLLATE utf8_bin;
+DB_schema_class: ALTER CLASS [dba].[t2] ADD ATTRIBUTE
+DB_schema_class:        [a] integer;
+DB_schema_class: ALTER CLASS [u1].[t3] ADD ATTRIBUTE
+DB_schema_class:        [a] integer;
 DB_schema_class: ALTER CLASS [dba].[ut3] ADD ATTRIBUTE
 DB_schema_class:        [a] integer,
 DB_schema_class:        [b] character varying(50) COLLATE utf8_bin;
 DB_schema_class: ALTER CLASS [dba].[ut3] 
 DB_schema_class: PARTITION BY HASH ( [a] ) 
 DB_schema_class:   PARTITIONS 3;
-DB_schema_class: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE
-DB_schema_class:        [a] integer,
-DB_schema_class:        [b] character varying(10) COLLATE utf8_bin;
-DB_schema_class: ALTER CLASS [dba].[t2] ADD ATTRIBUTE
-DB_schema_class:        [a] integer;
-DB_schema_class: ALTER CLASS [u1].[t3] ADD ATTRIBUTE
-DB_schema_class:        [a] integer;
 DB_schema_class: ALTER CLASS [dba].[ut1] ADD ATTRIBUTE
 DB_schema_class:        [a] integer AUTO_INCREMENT(1, 1) NOT NULL,
 DB_schema_class:        [b] character varying(100) COLLATE utf8_bin,
@@ -36,9 +36,9 @@ DB_schema_class:        [h] enum('x', 'y') COLLATE utf8_bin,
 DB_schema_class:        [j] double,
 DB_schema_class:        [k] character(5) COLLATE utf8_bin,
 DB_schema_class:        [l] bigint;
-DB_schema_class: ALTER CLASS [dba].[ut2] ADD ATTRIBUTE
+DB_schema_class: ALTER CLASS [u1].[ut4] ADD ATTRIBUTE
 DB_schema_class:        [a] integer,
-DB_schema_class:        [b] character varying(20) COLLATE utf8_bin;
+DB_schema_class:        [b] character varying(10) COLLATE utf8_bin;
 DB_schema_class: ALTER SERIAL [dba.ut1_ai_a] START WITH 20;
 DB_schema_class: SELECT [dba.ut1_ai_a].NEXT_VALUE;
 DB_schema_class: COMMIT WORK;
@@ -103,14 +103,14 @@ DB_unloaddb.log: -------------------------------+-------------------------------
 DB_unloaddb.log:     Class Name                 |          Total Instances 
 DB_unloaddb.log: -------------------------------+--------------------------------
 DB_unloaddb.log:     dba.t1                     |           3 (100% /     0%)
-DB_unloaddb.log:     dba.ut3                    |           0 (100% /     0%)
-DB_unloaddb.log:     dba.ut3__p__p0             |        1643 (100% /    20%)
-DB_unloaddb.log:     dba.ut3__p__p1             |        1695 (100% /    41%)
-DB_unloaddb.log:     dba.ut3__p__p2             |        1662 (100% /    62%)
-DB_unloaddb.log:     u1.ut4                     |           1 (100% /    62%)
-DB_unloaddb.log:     dba.t2                     |        3000 (100% /    99%)
-DB_unloaddb.log:     u1.t3                      |           1 (100% /    99%)
-DB_unloaddb.log:     dba.ut1                    |           3 (100% /    99%)
-DB_unloaddb.log:     dba.ut2                    |           3 (100% /   100%)
+DB_unloaddb.log:     dba.ut2                    |           3 (100% /     0%)
+DB_unloaddb.log:     dba.t2                     |        3000 (100% /    37%)
+DB_unloaddb.log:     u1.t3                      |           1 (100% /    37%)
+DB_unloaddb.log:     dba.ut3                    |           0 (100% /    37%)
+DB_unloaddb.log:     dba.ut3__p__p1             |        1614 (100% /    57%)
+DB_unloaddb.log:     dba.ut1                    |           3 (100% /    57%)
+DB_unloaddb.log:     dba.ut3__p__p0             |        1708 (100% /    79%)
+DB_unloaddb.log:     u1.ut4                     |           1 (100% /    79%)
+DB_unloaddb.log:     dba.ut3__p__p2             |        1678 (100% /   100%)
 DB_unloaddb.log: 8011 objects dumped.
 DB_unloaddb.log: LSA : N N

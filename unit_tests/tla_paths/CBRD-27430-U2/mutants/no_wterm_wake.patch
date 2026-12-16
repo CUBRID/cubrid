@@ -1,0 +1,13 @@
+diff --git a/src/executables/unload_object.c b/src/executables/unload_object.c
+--- a/src/executables/unload_object.c
++++ b/src/executables/unload_object.c
+@@ -3362,8 +3362,7 @@
+ #endif
+ 
+       UNIT_TEST_STEP ("unload.s.wterm");
+-      writer_thread_proc_terminate = true;
+-      wake_up_write_blk_queue ();
++      writer_thread_proc_terminate = true;	/* mutant no_wterm_wake: the writer is not woken */
+ #if defined (SERVER_MODE)
+       UNIT_TEST_STEP ("unload.s.wjoin");
+       if (server_threads[nthreads].tid != INVALID_THREAD_ID)

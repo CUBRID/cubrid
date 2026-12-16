@@ -9,6 +9,7 @@ Num_object_locks_re-requested = N
 Num_page_locks_waits = N
 Num_object_locks_waits = N
 Num_object_locks_time_waited_usec = N
+Num_log_commit_batch_urgent_retained_locks = N
 The timer values for bt_unique_rlocks are:
 Num_bt_unique_rlocks = N
 Total_time_bt_unique_rlocks = N
