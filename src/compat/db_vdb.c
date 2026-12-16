@@ -5046,8 +5046,7 @@ do_cast_host_variables_to_expected_domain (DB_SESSION * session)
 	{
 	  const char *target = pt_type_enum_to_db_domain_name (pt_db_to_type_enum (TP_DOMAIN_TYPE (hv_dom)));
 	  pr_clear_value (&char_cast);
-	  pt_host_var_coerce_error (session->parser, NULL, status == DOMAIN_ERROR, TP_DOMAIN_TYPE (hv_dom), i, typ,
-				    target);
+	  pt_host_var_coerce_error (session->parser, NULL, status, TP_DOMAIN_TYPE (hv_dom), i, typ, target);
 	  pt_report_to_ersys (session->parser, PT_EXECUTION);
 	  pt_reset_error (session->parser);
 	  return ER_PT_EXECUTE;
