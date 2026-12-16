@@ -19448,6 +19448,10 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  || (opd1->info.name.default_value->type_enum == opd1->type_enum && needs_update_precision == false))
 	{
 	  result = default_value;
+	  if (PT_IS_VALUE_NODE (result))
+	    {
+	      result->info.value.is_folded_default = true;
+	    }
 	}
       else
 	{

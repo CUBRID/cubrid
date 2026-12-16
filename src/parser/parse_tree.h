@@ -3543,6 +3543,7 @@ struct pt_value_info
   PT_NODE *false_query;		/* the query a false where value was folded from (pt_to_false_subquery ()), printed in
 				 * place of the value where a query is expected: a derived table or a CTE definition */
   bool is_reserved_hash_key;	/* the hash key placeholder at the front of a hash join input list */
+  bool is_folded_default;	/* folded from DEFAULT (): the text does not show the value, which the schema decides */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int host_var_index;		/* save the host_var index which it comes from. -1 means it is a normal value. it does
 				 * not come from any host_var. */
