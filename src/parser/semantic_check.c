@@ -151,7 +151,9 @@ static bool pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * o
 					    bool to_positions);
 static bool pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * empty_list,
 				     bool explicit_only, SEMAN_COMPATIBLE_INFO ** cinfo, int *cinfo_cnt);
-static void pt_fold_union_keep_collate (PT_NODE * active, SEMAN_COMPATIBLE_INFO * cinfo, int cinfo_cnt);
+static void pt_fold_union_type_nulls (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * empty_list);
+static void pt_fold_union_keep_collate (PARSER_CONTEXT * parser, PT_NODE * active, SEMAN_COMPATIBLE_INFO * cinfo,
+					int cinfo_cnt);
 static bool pt_fold_union_is_kept_collate (PT_NODE * col);
 static const char *pt_set_operation_column_name (PARSER_CONTEXT * parser, PT_NODE * col, bool * printed);
 static void pt_fold_union_name_columns (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list);
@@ -20989,6 +20991,14 @@ pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * em
       pt_get_compatible_info_from_node (att2, &info2);
       if ((*cinfo)[i].coll_infer.coll_id == info2.coll_infer.coll_id)
 	{
+	  /* the same collation, but given by a COLLATE of the operand folded away: the column takes the coercibility
+	   * of the COLLATE, which a set operation above it weighs against its other operands (CBRD-29062) */
+	  if (explicit_only && info2.coll_infer.coerc_level == PT_COLLATION_NOT_COERC
+	      && (*cinfo)[i].coll_infer.coerc_level != PT_COLLATION_NOT_COERC)
+	    {
+	      (*cinfo)[i] = info2;
+	      changed = true;
+	    }
 	  continue;
 	}
 
@@ -21029,6 +21039,68 @@ pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * em
 }
 
 /*
+ * pt_fold_union_type_nulls - give a NULL column of the empty operand a set operation folds to the type of the column
+ *			       of its other operand
+ *
+ *  return : void
+ *  parser (in) : Parser context.
+ *  active (in/out) : the empty SELECT that takes the place of the set operation, its types united
+ *  empty_list (in) : the select list of the operand folded away
+ *
+ *  Note: the set operation takes the type of a column from the operand that types it when the other gives an untyped
+ *	  NULL (pt_eval_type ()), but uniting the operands casts such a NULL only to the types it can take the domain
+ *	  of (pt_null_takes_info_of ()): against an ENUM, a set or a bit string it stays NULL, and so did the column of
+ *	  the statement, which a CREATE TABLE ... AS SELECT refused (CBRD-29062). It takes the domain of that column.
+ */
+static void
+pt_fold_union_type_nulls (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * empty_list)
+{
+  PT_NODE *att, *other, *prev = NULL, *cast;
+
+  if (active->node_type != PT_SELECT || PT_IS_VALUE_QUERY (active))
+    {
+      return;
+    }
+
+  for (att = active->info.query.q.select.list, other = empty_list; att != NULL && other != NULL;
+       prev = att, att = att->next, other = other->next)
+    {
+      if (att->flag.is_hidden_column || other->flag.is_hidden_column)
+	{
+	  break;
+	}
+      if (att->type_enum != PT_TYPE_NULL || other->type_enum == PT_TYPE_NULL || other->type_enum == PT_TYPE_NA
+	  || other->type_enum == PT_TYPE_NONE || other->type_enum == PT_TYPE_MAYBE || other->data_type == NULL)
+	{
+	  continue;
+	}
+
+      cast = pt_wrap_with_cast_op (parser, att, other->type_enum, other->data_type->info.data_type.precision,
+				   other->data_type->info.data_type.dec_precision, other->data_type);
+      if (cast == NULL)
+	{
+	  return;
+	}
+      if (prev == NULL)
+	{
+	  active->info.query.q.select.list = cast;
+	  /* the query takes the type of its first column (pt_apply_attr_list_collation ()) */
+	  active->type_enum = cast->type_enum;
+	  if (active->data_type != NULL)
+	    {
+	      parser_free_tree (parser, active->data_type);
+	    }
+	  active->data_type = parser_copy_tree_list (parser, cast->data_type);
+	}
+      else
+	{
+	  prev->next = cast;
+	}
+      att = cast;
+    }
+}
+
+/*
  * pt_fold_union_keep_collate - keep as a COLLATE the collation that a column of an empty operand took from a COLLATE
  *				of the operand folded away
  *
@@ -21044,9 +21116,9 @@ pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * em
  *	  operation dropped its DISTINCT (CBRD-28385).
  */
 static void
-pt_fold_union_keep_collate (PT_NODE * active, SEMAN_COMPATIBLE_INFO * cinfo, int cinfo_cnt)
+pt_fold_union_keep_collate (PARSER_CONTEXT * parser, PT_NODE * active, SEMAN_COMPATIBLE_INFO * cinfo, int cinfo_cnt)
 {
-  PT_NODE *att;
+  PT_NODE *att, *prev = NULL;
   int i;
 
   if (active->node_type != PT_SELECT || PT_IS_VALUE_QUERY (active))
@@ -21054,8 +21126,37 @@ pt_fold_union_keep_collate (PT_NODE * active, SEMAN_COMPATIBLE_INFO * cinfo, int
       return;
     }
 
-  for (att = active->info.query.q.select.list, i = 0; att != NULL && i < cinfo_cnt; att = att->next, i++)
+  for (att = active->info.query.q.select.list, i = 0; att != NULL && i < cinfo_cnt; prev = att, att = att->next, i++)
     {
+      /* a column already of the collation did not take a cast (pt_apply_attr_list_collation ()): it takes one to its
+       * own type to keep the COLLATE on (CBRD-29062) */
+      if (cinfo[i].coll_infer.coerc_level == PT_COLLATION_NOT_COERC && PT_HAS_COLLATION (att->type_enum)
+	  && att->data_type != NULL && att->data_type->info.data_type.collation_id == cinfo[i].coll_infer.coll_id
+	  && !(att->node_type == PT_EXPR && att->info.expr.op == PT_CAST) && !PT_HAS_COLLATION_MODIFIER (att))
+	{
+	  const char *name = (att->alias_print == NULL && att->node_type == PT_NAME) ? att->info.name.original : NULL;
+	  PT_NODE *cast = pt_wrap_with_cast_op (parser, att, att->type_enum, att->data_type->info.data_type.precision,
+						att->data_type->info.data_type.dec_precision, att->data_type);
+	  if (cast == NULL)
+	    {
+	      continue;
+	    }
+	  /* the column keeps its name, as a cast of pt_make_cast_with_compatible_info () does */
+	  if (name != NULL)
+	    {
+	      cast->alias_print = name;
+	    }
+	  if (prev == NULL)
+	    {
+	      active->info.query.q.select.list = cast;
+	    }
+	  else
+	    {
+	      prev->next = cast;
+	    }
+	  att = cast;
+	}
+
       /* a column that took the collation is a cast (pt_make_cast_with_compatible_info ()); one with a COLLATE of its
        * own did not take it */
       if (cinfo[i].coll_infer.coerc_level == PT_COLLATION_NOT_COERC && att->node_type == PT_EXPR
@@ -21383,13 +21484,13 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
        * of the statement, so they take the set operation's types, as they do when no operand is folded away
        * (pt_eval_type ()): left as they are, they had the types of that operand (CBRD-28385). An operand with rows
        * keeps its types, as before, and so does a VALUES operand, typed with its rows. Operands of types the set
-       * operation cannot unite fold as before, without an error. */
+       * operation cannot unite fold as before, without an error. A VALUES operand folded away gives its types as
+       * well (CBRD-29062): the empty operand that stays is a SELECT, and the VALUES rows it unites with go. */
       active = (fold_as == STATEMENT_SET_FOLD_AS_ARG1 ? union_node->info.query.q.union_.arg1
 		: union_node->info.query.q.union_.arg2);
       if (!pt_has_error (parser) && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg1->node_type)
 	  && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg2->node_type)
-	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg1)
-	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg2) && pt_false_where (parser, active))
+	  && !PT_IS_VALUE_QUERY (active) && pt_false_where (parser, active))
 	{
 	  /* The types are tried on a copy first: a column the set operation cannot unite leaves its error there, which
 	   * is reset with the copy, and the node folds as before with its own types. pt_check_union_compatibility ()
@@ -21444,6 +21545,11 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
        * and taken later, it carries the domains of the other operand (pt_get_select_list ()). */
       empty_list = (PT_IS_QUERY_NODE_TYPE (empty->node_type) ? pt_get_select_list (parser, empty) : NULL);
 
+      if (types_united && empty_list != NULL)
+	{
+	  pt_fold_union_type_nulls (parser, active, empty_list);
+	}
+
       /* The empty operand that took the types of the set operation above takes as well the collation that a COLLATE
        * of the operand folded away gives a column, which a set operation that is not folded compares and returns its
        * columns in (pt_semantic_check_local ()), so that its columns are those of the statement with its conditions
@@ -21483,7 +21589,7 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 	  (void) pt_apply_union_select_list_collation (parser, active, cinfo, cinfo_cnt);
 	  if (types_united)
 	    {
-	      pt_fold_union_keep_collate (active, cinfo, cinfo_cnt);
+	      pt_fold_union_keep_collate (parser, active, cinfo, cinfo_cnt);
 	    }
 	  free_and_init (cinfo);
 	  select_list = pt_set_operation_select_list (parser, union_node, first);

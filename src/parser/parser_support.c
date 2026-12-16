@@ -6799,6 +6799,19 @@ pt_get_select_query_columns (PARSER_CONTEXT * parser, PT_NODE * create_select, D
       goto error_exit;
     }
 
+  /* A set operation the semantic check folded into one of its operands (pt_fold_union ()) is another node now, whose
+   * columns may come from another operand than the first one the titles above were taken from: they would name the
+   * column of the first operand and take the class of the column left, which CREATE TABLE ... AS SELECT reads the
+   * default and the NOT NULL of (CBRD-29062). The folded node names its columns as the set operation did
+   * (pt_fold_union_name_columns ()), so the titles are taken from it. */
+  if (qtype != NULL && temp_copy->node_type != create_select->node_type
+      && (create_select->node_type == PT_UNION || create_select->node_type == PT_INTERSECTION
+	  || create_select->node_type == PT_DIFFERENCE))
+    {
+      db_free_query_format (qtype);
+      qtype = NULL;
+    }
+
   if (qtype == NULL)
     {
       qtype = pt_get_titles (parser, temp_copy);
