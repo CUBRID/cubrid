@@ -658,10 +658,6 @@ namespace parallel_scan
       }
     else if (arg->type == TARGET_HASH_PROBE)
       {
-	if (ACCESS_SPEC_IS_FLAGED (arg, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
-	  {
-	    set_flag (result, CANNOT_PARALLEL_SCAN);
-	  }
 	temp |= check<false> (arg->s.hash_probe_node.probe_key_list);
       }
     if (is_flag_set (temp, CANNOT_RUN_IN_WORKER))
@@ -884,9 +880,18 @@ namespace parallel_scan
 	  }
 	flags |= check<false> (arg->after_join_pred);
 	flags |= check<false> (arg->if_pred);
+	flags |= check<false> (arg->during_join_pred);
 	for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
 	  {
-	    flags |= check<false> (specp);
+	    if (specp->type == TARGET_HASH_PROBE)
+	      {
+		/* the clone that runs this block builds and probes its own hash table */
+		flags |= check<false> (specp->s.hash_probe_node.probe_key_list);
+	      }
+	    else
+	      {
+		flags |= check<false> (specp);
+	      }
 	  }
 	for (ACCESS_SPEC_TYPE *specp = arg->merge_spec; specp; specp = specp->next)
 	  {
@@ -1041,12 +1046,6 @@ namespace parallel_scan
 	break;
       case HASHBUILD_PROC:
 	buildvalue_opt = false;
-	if (arg->parallelism == 0 || arg->parallelism == 1 || arg->spec_list == nullptr
-	    || arg->spec_list->next != nullptr || arg->spec_list->pruning_type != DB_NOT_PARTITIONED_CLASS
-	    || ACCESS_SPEC_IS_FLAGED (arg->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
-	  {
-	    set_flag (result, CANNOT_PARALLEL_SCAN);
-	  }
 	break;
       case MERGELIST_PROC:
 	set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -1180,6 +1179,33 @@ namespace parallel_scan
     return result;
   }
 
+  /* a hash join that is to run serially keeps the scan of its own block serial; a block that a worker runs by itself
+   * (a subquery, a dptr) runs its hash joins serially in the worker, so the checks a worker relies on skip this */
+  static possible_flags
+  check_own_hash_join (const XASL_NODE *arg)
+  {
+    possible_flags result = 0;
+
+    if (arg->type == HASHBUILD_PROC
+	&& (arg->parallelism == 0 || arg->parallelism == 1 || arg->spec_list == nullptr
+	    || arg->spec_list->next != nullptr || arg->spec_list->pruning_type != DB_NOT_PARTITIONED_CLASS
+	    || ACCESS_SPEC_IS_FLAGED (arg->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)))
+      {
+	set_flag (result, CANNOT_PARALLEL_SCAN);
+      }
+    for (const XASL_NODE *xaslp = arg->scan_ptr; xaslp; xaslp = xaslp->scan_ptr)
+      {
+	for (const ACCESS_SPEC_TYPE *specp = xaslp->spec_list; specp; specp = specp->next)
+	  {
+	    if (specp->type == TARGET_HASH_PROBE && ACCESS_SPEC_IS_FLAGED (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
+	      {
+		set_flag (result, CANNOT_PARALLEL_SCAN);
+	      }
+	  }
+      }
+    return result;
+  }
+
   void process_xasl_node_recursive (XASL_NODE *arg)
   {
     if (!arg)
@@ -1299,6 +1325,7 @@ namespace parallel_scan
       }
 
     result |= check<false> (arg);
+    result |= check_own_hash_join (arg);
 
     /* index keys and a temp list (possibly a sorted result) have a row order that ROWNUM must follow;
      * only a heap has none, so inst_num runs in parallel on heap specs only */
