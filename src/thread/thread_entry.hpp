@@ -254,6 +254,9 @@ namespace cubthread
 				 * (this thread); the periodic LRU-quota consumer sums across entries for a coarse ratio. */
       int pgbuf_pg_unfix_cnt;	/* per-thread page-unfix count; pgbuf monitor shard (see above) */
       thread_type type;		/* thread type */
+      UINT64 pgbuf_io_read_cnt;	/* per-thread count of page-buffer misses on permanent volumes; single-writer
+				 * (this thread) in pgbuf_claim_bcb_for_fix (), read by this thread to detect
+				 * heap page misses during an inner index lookup */
       thread_id_t emulate_tid;	/* emulated thread id; applies to non-worker threads, when works on behalf of a worker
 				   * thread */
       int client_id;		/* client id whom this thread is responding */
@@ -361,8 +364,6 @@ namespace cubthread
       entry *m_px_orig_thread_entry;
       bool m_uses_px_stats;
 
-      bool m_skip_end_resource_tracks_in_recycle;
-
       /* OOS value chains published by the current logical heap-record insert, in insert order: head
        * OOS OID plus the identity stamp the chain was created with (CBRD-26950). The HA applier's
        * stub fixup rewrites both fields of each OOS inline stub from these pairs, so the slave's
@@ -464,7 +465,7 @@ namespace cubthread
       lockfree::tran::index get_lf_tran_index ();
 
 #if defined (SERVER_MODE)
-      void start_waiting ();
+      void start_waiting (bool steal_on_demand = false);
       void stop_waiting ();
 #endif
 
@@ -650,6 +651,8 @@ int thread_suspend_with_other_mutex (cubthread::entry *p, pthread_mutex_t *mutex
 				     thread_resume_suspend_status suspended_reason);
 void thread_slot_wait_begin (cubthread::entry *p, cubthread::entry::status &status, void *&holder);
 void thread_slot_wait_end (cubthread::entry *p, cubthread::entry::status status, void *holder);
+void thread_slot_remote_wait_begin (cubthread::entry *p, void *&holder);
+void thread_slot_remote_wait_end (cubthread::entry *p, void *holder);
 
 const char *thread_type_to_string (thread_type type);
 const char *thread_status_to_string (cubthread::entry::status status);

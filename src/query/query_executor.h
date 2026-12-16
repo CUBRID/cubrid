@@ -102,6 +102,9 @@ struct xasl_state
   int qp_xasl_line;		/* Error line */
   xasl_node *xasl;		/* the root of the XASL tree run under this state, whose CTEs a parallel scan's workers
 				 * read (parallel_scan::pre_execution_info::capture_cte_lists ()) */
+  struct qfile_list_cache_holder **sub_cache_holders;	/* the result-cache entries of QUERY_CACHE subqueries this
+							 * execution started to use; the list of qexec_execute_query (),
+							 * shared by every copy of the state, ended when it ends */
 };
 
 extern qfile_list_id *qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt,
@@ -207,6 +210,7 @@ extern bool qexec_nl_batch_flush_worker (xasl_node * xasl);
 extern bool qexec_nl_batch_holds_across (const xasl_node * xasl);
 extern void qexec_nl_batch_free_chain (THREAD_ENTRY * thread_p, xasl_node * xasl);
 extern void qexec_nl_batch_arm_phase2 (THREAD_ENTRY * thread_p, xasl_node * root, xasl_node * stage);
+extern void qexec_nl_batch_note_miss (void *arg);
 extern int qexec_execute_dptr_list (THREAD_ENTRY * thread_p, xasl_node * dptr_list, xasl_state * xstate, bool truncate);
 extern int qexec_execute_obj_fetch (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
 				    SCAN_OPERATION_TYPE scan_operation_type);

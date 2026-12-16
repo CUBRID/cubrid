@@ -325,6 +325,7 @@ struct key_stat_item
 };
 
 static void str_to_screen (const char *msg);
+static void str_out (const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
 static void print_newline ();
 static int get_char (void);
 static void print_usage (void);
@@ -2572,7 +2573,7 @@ metadata_monitor (double elapsed_time)
 	  num_err_qr = err_queries;
 	}
 
-      str_out ("NUM-NO-HINT-ERR-Q : %d", num_err_qr);
+      str_out ("NUM-NO-HINT-ERR-Q : %lld", (long long) num_err_qr);
 
       print_newline ();
       print_newline ();
