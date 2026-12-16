@@ -656,7 +656,10 @@ css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short requ
   memset (buffer, 0, sizeof (buffer));
   for (temp = css_Master_socket_anchor; temp; temp = temp->next)
     {
-      if ((temp->name != NULL) && (strcmp (temp->name, server_name) == 0))
+      /* The monitor watches only non-HA servers. Skip the HA processes as css_process_kill_immediate () does,
+       * so that a name such as '#testdb' does not shut down the HA server behind heartbeat. */
+      if ((temp->name != NULL) && (strcmp (temp->name, server_name) == 0) && !IS_MASTER_CONN_NAME_HA_SERVER (temp->name)
+	  && !IS_MASTER_CONN_NAME_HA_COPYLOG (temp->name) && !IS_MASTER_CONN_NAME_HA_APPLYLOG (temp->name))
 	{
 	  /* Send a shutdown request to the specified cub_server with a timeout of 0.
 	   * Buffer will be unused in the receiving function (css_process_shutdown_request). */
