@@ -115,6 +115,90 @@ class DriverChecks(unittest.TestCase):
             self.assertEqual({item['assertion'] for item in report['failures']}, {4, 5, 6})
             self.assertTrue((Path(report['output_dir']) / 'summary.json').is_file())
 
+    def test_master_status_and_server_list_parsing(self):
+        self.assertTrue(driver.master_not_running('@ cubrid server status\n++ cubrid master is not running.\n'))
+        self.assertTrue(driver.master_not_running('@ cubrid server status\n++ cubrid master (이)가 수행되고 있지 않습니다.\n'))
+        self.assertFalse(driver.master_not_running('@ cubrid server status\n Server other (rel 11, pid 7)\n'))
+        self.assertEqual(driver.running_servers(' Server a (rel 11, pid 3)\n Server b (rel 11, pid 9)\n'),
+                         [('a', 3), ('b', 9)])
+
+    def _run_master_cleanup_case(self, master_initially_running, other_server_running=False, fail_start=False):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'log/coredump').mkdir(parents=True)
+            state = {
+                'master_running': master_initially_running,
+                'server_running': False,
+                'calls': [],
+            }
+
+            def fake_command(argv, name, output_dir, deadline, source=None):
+                state['calls'].append((name, argv))
+                result = {'name': name, 'returncode': 0, 'timed_out': False,
+                          'stdout': '', 'stderr': '', 'first_error': None}
+                if name.startswith('status'):
+                    if not state['master_running']:
+                        return result, '@ cubrid server status\n++ cubrid master is not running.\n'
+                    lines = ['@ cubrid server status']
+                    if state['server_running']:
+                        lines.append(f' Server db (rel 11, pid {os.getpid()})')
+                    if other_server_running:
+                        lines.append(' Server otherdb (rel 11, pid 99)')
+                    return result, '\n'.join(lines) + '\n'
+                if name == 'start':
+                    state['master_running'] = True
+                    if fail_start:
+                        result['returncode'] = 1
+                        result['first_error'] = 'ERROR: start failed'
+                    else:
+                        state['server_running'] = True
+                elif name == 'stop':
+                    state['server_running'] = False
+                elif name == 'stop-master':
+                    state['master_running'] = False
+                elif name.endswith('_s0'):
+                    return result, 'AUTOCOMMIT IS ON\n'
+                elif name.endswith('_verify'):
+                    return result, 'total_rows : 2\nmatching_rows : 2\nOos_num_recs : 2\n'
+                return result, ''
+
+            env = {'CUBRID': str(root), 'CUBRID_DATABASES': str(root)}
+            with mock.patch.dict(os.environ, env), mock.patch.object(driver, 'command', fake_command), \
+                 mock.patch.object(driver, 'crash_patterns', return_value=([], False)), \
+                 mock.patch.object(sys, 'argv', ['driver', 'db', str(root / 'output'),
+                                                '--sessions', '1', '--rows', '2', '--rounds', '1']), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                rc = driver.main()
+            report = json.loads(output.getvalue())
+            summary = json.loads((Path(report['output_dir']) / 'summary.json').read_text())
+            return rc, state['calls'], summary
+
+    def test_stops_master_started_by_test(self):
+        rc, calls, summary = self._run_master_cleanup_case(master_initially_running=False)
+        self.assertEqual(rc, 0)
+        self.assertTrue(summary['master_stopped'])
+        self.assertIn(('stop-master', ['cub_commdb', '-A']), calls)
+
+    def test_preserves_preexisting_master(self):
+        rc, calls, summary = self._run_master_cleanup_case(master_initially_running=True)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(('stop-master', ['cub_commdb', '-A']), calls)
+        self.assertNotIn('master_stopped', summary)
+
+    def test_preserves_master_when_other_server_running(self):
+        rc, calls, summary = self._run_master_cleanup_case(
+            master_initially_running=False, other_server_running=True)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(('stop-master', ['cub_commdb', '-A']), calls)
+        self.assertNotIn('master_stopped', summary)
+
+    def test_stops_master_when_server_start_fails(self):
+        rc, calls, summary = self._run_master_cleanup_case(
+            master_initially_running=False, fail_start=True)
+        self.assertEqual(rc, 1)
+        self.assertTrue(summary['master_stopped'])
+        self.assertIn(('stop-master', ['cub_commdb', '-A']), calls)
+
 
 if __name__ == '__main__':
     unittest.main()
