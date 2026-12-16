@@ -1068,9 +1068,9 @@ void
 qdata_link_shared_accumulators (cubxasl::aggregate_list_node *agg_list, const VAL_DESCR *vd)
 {
   cubxasl::aggregate_list_node *agg_p, *acc_owner_p;
-  int index, acc_owner_index;
+  int acc_owner_index;
 
-  for (agg_p = agg_list, index = 0; agg_p != NULL; agg_p = agg_p->next, index++)
+  for (agg_p = agg_list; agg_p != NULL; agg_p = agg_p->next)
     {
       agg_p->accumulator.shared_from = 0;
 
@@ -1125,7 +1125,7 @@ qdata_link_shared_accumulators_by_cell (cubxasl::aggregate_list_node *agg_list, 
 {
   cubxasl::aggregate_list_node *agg_p, *acc_owner_p;
   EXPR_PROG *prog;
-  int index, acc_owner_index, root, owner_root;
+  int acc_owner_index, root, owner_root;
 
   if (agg_list == NULL || agg_list->operand_prog_state != 1 || agg_list->operand_prog == NULL
       || agg_list->operand_prog_idx == NULL)
@@ -1134,7 +1134,7 @@ qdata_link_shared_accumulators_by_cell (cubxasl::aggregate_list_node *agg_list, 
     }
   prog = (EXPR_PROG *) agg_list->operand_prog;
 
-  for (agg_p = agg_list, index = 0; agg_p != NULL; agg_p = agg_p->next, index++)
+  for (agg_p = agg_list; agg_p != NULL; agg_p = agg_p->next)
     {
       if (agg_p->accumulator.shared_from != 0 || agg_p->operand_prog_base < 0
 	  || !qdata_agg_may_share_accumulator (agg_p, vd))
@@ -2186,9 +2186,8 @@ bool
 qdata_evaluate_aggregate_min_max_finished (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list_p)
 {
   cubxasl::aggregate_list_node *agg_p;
-  int i;
 
-  for (agg_p = agg_list_p, i = 0; agg_p != NULL; agg_p = agg_p->next, i++)
+  for (agg_p = agg_list_p; agg_p != NULL; agg_p = agg_p->next)
     {
       if (! (agg_p->function == PT_MIN || agg_p->function == PT_MAX))
 	{

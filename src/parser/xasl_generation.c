@@ -21581,7 +21581,6 @@ pt_initialize_analytic_info (PARSER_CONTEXT * parser, ANALYTIC_INFO * analytic_i
 			     PT_NODE * select_list_ex, BUILDLIST_PROC_NODE * buildlist)
 {
   PT_NODE *node;
-  int idx;
   QPROC_DB_VALUE_LIST vallist_p;
 
   assert (analytic_info != NULL);
@@ -21592,8 +21591,8 @@ pt_initialize_analytic_info (PARSER_CONTEXT * parser, ANALYTIC_INFO * analytic_i
   analytic_info->select_list = select_list_ex;
   analytic_info->val_list = buildlist->a_val_list;
 
-  for (node = select_list_ex, vallist_p = buildlist->a_val_list->valp, idx = 0; node;
-       node = node->next, vallist_p = vallist_p->next, idx++)
+  for (node = select_list_ex, vallist_p = buildlist->a_val_list->valp; node;
+       node = node->next, vallist_p = vallist_p->next)
     {
       assert (vallist_p != NULL);
 

@@ -5549,7 +5549,7 @@ static void
 add_hint (QO_ENV * env, PT_NODE * tree)
 {
   PT_HINT_ENUM hint;
-  int i, j, k;
+  int i, k;
   QO_NODE *node, *p_node;
   PT_NODE *arg, *p_arg, *spec, *p_spec;
 
@@ -5626,7 +5626,7 @@ add_hint (QO_ENV * env, PT_NODE * tree)
 		  spec = QO_NODE_ENTITY_SPEC (node);
 		  /* check for arg list */
 		  p_arg = NULL;
-		  for (arg = tree->info.query.q.select.leading, j = 0; arg; arg = arg->next, j++)
+		  for (arg = tree->info.query.q.select.leading; arg; arg = arg->next)
 		    {
 		      if (spec->info.spec.id == arg->info.name.spec_id)
 			{
@@ -6407,7 +6407,6 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   int attr_id;
   QO_ATTR_CUM_STATS *cum_statsp;
   ATTR_STATS *attr_statsp;
-  int attr_hist_statsp_index = 0;
   BTREE_STATS *bt_statsp;
   int n_attrs;
   const char *name;
@@ -6517,9 +6516,8 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 
       /* search the attribute from the class information */
       attr_statsp = stats->attr_stats;
-      attr_hist_statsp_index = 0;
       n_attrs = stats->n_attrs;
-      for (j = 0; j < n_attrs; j++, attr_statsp++, attr_hist_statsp_index++)
+      for (j = 0; j < n_attrs; j++, attr_statsp++)
 	{
 	  if (attr_statsp->id == attr_id)
 	    {

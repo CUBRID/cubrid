@@ -19930,13 +19930,11 @@ pt_check_filter_index_expr (PARSER_CONTEXT * parser, PT_NODE * atts, PT_NODE * n
       PT_NODE *attr = NULL, *p_nam = NULL;
       SM_CLASS *smclass = NULL;
       SM_ATTRIBUTE *smatt = NULL;
-      int i;
       bool has_not_null_constraint;
 
       /* search for null constraints */
-      i = 0;
       has_not_null_constraint = false;
-      for (attr = info.atts; attr != NULL && has_not_null_constraint == false; attr = attr->next, i++)
+      for (attr = info.atts; attr != NULL && has_not_null_constraint == false; attr = attr->next)
 	{
 	  if (attr->node_type == PT_SORT_SPEC)
 	    {
