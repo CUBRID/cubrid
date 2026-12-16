@@ -37,7 +37,7 @@ System parameters to be used by the client program.
 [C ] call_stack_dump_on_error=n (n)
 [C*] call_stack_dump_activation_list=-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N,-N ()
 [C ] call_stack_dump_deactivation_list= ()
-[C ] auto_restart_server=y (y)
+[C*] auto_restart_server=n (y)
 [C ] max_plan_cache_entries=N (N)
 [C ] max_filter_pred_cache_entries=N (N)
 [C ] ha_mode="off" ("off")

@@ -175,6 +175,8 @@ namespace fold_test
 	     "sort_buffer_size=2M\n" << (extra_conf.find ("max_clients=") == std::string::npos ? "max_clients=100\n" : "")
 	     << "db_volume_size=64M\nlog_volume_size=64M\n"
 	     "log_max_archives=0\ndouble_write_buffer_size=0\ncubrid_port_id=" << port << "\n"
+	     // a server that died stays dead, so the test's next request fails (an HA node's heartbeat still restarts it)
+	     "auto_restart_server=no\n"
 	     << (memcheck ? "use_system_malloc=yes\n" : "") << extra_conf;
 	conf.close ();
 	ASSERT_TRUE (conf);
@@ -191,7 +193,6 @@ namespace fold_test
 	const auto started = run ({"cubrid", "server", "start", db}, "", 120, fs::path (), server_extra);
 	ASSERT_EQ (started.status, 0) << started.output;
 	ASSERT_GT (server_pid (), 0) << started.output;
-	note_server (db);
       }
 
       // A root over another install (an earlier release as the far end of a link): its own cubrid_port_id and
@@ -227,19 +228,10 @@ namespace fold_test
 	const auto started = run ({"cubrid", "server", "start", name}, "", 120, fs::path (), server_extra);
 	ASSERT_EQ (started.status, 0) << started.output;
 	ASSERT_GT (server_pid_of (name), 0) << started.output;
-	note_server (name);
-      }
-
-      // The server of `name` now is the one the test expects at its stop (one cub_master started again after a kill
-      // of the test's own).
-      void note_server (const std::string &name)
-      {
-	m_started[name] = server_pid_of (name);
       }
 
       void stop_server_of (const std::string &name)
       {
-	expect_same_server (name);
 	const auto stopped = run ({"cubrid", "server", "stop", name}, "", 120);
 	EXPECT_EQ (stopped.status, 0) << stopped.output;
       }
@@ -288,7 +280,6 @@ namespace fold_test
       void stop_server ()
       {
 	EXPECT_GT (server_pid (), 0) << "the server is gone before its stop";
-	expect_same_server (db);
 	const auto stopped = run ({"cubrid", "server", "stop", db}, "", 120);
 	EXPECT_EQ (stopped.status, 0) << stopped.output;
       }
@@ -363,8 +354,8 @@ namespace fold_test
 
       void destroy ()
       {
-	// A program of this root that crashed wrote its record (er_print_crash_callstack), also when its cub_master
-	// started the server again and the test's statements went on.
+	// A program of this root that crashed wrote its record (er_print_crash_callstack), also one outside the server
+	// or after the test's last request.
 	std::error_code none;
 	for (const auto &record : fs::directory_iterator (dir / "log" / "coredump", none))
 	  {
@@ -664,22 +655,6 @@ namespace fold_test
 
     private:
       bool m_broker = false;
-      std::map<std::string, pid_t> m_started;	// the server of each database its start left
-
-      // A server that died is started again by its cub_master (auto_restart_server) under another pid, and the
-      // statements after it pass: the only sign of a crash that wrote no record (SIGKILL, a stack overflow).
-      void expect_same_server (const std::string &name)
-      {
-	const auto started = m_started.find (name);
-	const pid_t now = server_pid_of (name);
-	if (started != m_started.end () && now > 0)
-	  {
-	    EXPECT_TRUE (crashes_expected || now == started->second)
-		<< "the server of " << name << " is " << now << ", not " << started->second
-		<< " its start left: its cub_master started it again after it died";
-	  }
-	m_started.erase (name);
-      }
 
       // A process of this root: its environment names the root as CUBRID.
       pid_t find_process (const std::string &program) const
@@ -715,7 +690,7 @@ namespace fold_test
 	  {
 	    return;
 	  }
-	// cub_master first: it starts a server that was killed again (auto_restart_server)
+	// cub_master first: an HA node's heartbeat starts a server that was killed again
 	for (const char *program : {"cub_master", "cub_broker", "cub_cas", "cub_admin", "cub_server", "cub_pl"})
 	  {
 	    pid_t pid;

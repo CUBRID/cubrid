@@ -293,12 +293,9 @@ TEST_F (FoldDbaReserve, ServerKilledWhileConnectionWaitsTurnsWaiterAway)
   EXPECT_FALSE (connect_ok);
   EXPECT_LT (wait_secs, 15.0) << "waiter hung instead of being turned away when server died";
 
-  // Ensure server is running cleanly again before TearDown.
-  if (!wait_for ([] { return R ().server_pid () > 0; }, 5))
-    {
-      ASSERT_NO_FATAL_FAILURE (R ().start_server ());
-    }
-  R ().note_server (R ().db);
+  // The server again before TearDown (a fold root's cub_master does not restart it).
+  ASSERT_TRUE (wait_for ([] { return R ().server_pid () == 0; }, 5));
+  ASSERT_NO_FATAL_FAILURE (R ().start_server ());
   EXPECT_TRUE (wait_for ([] { return R ().csql ({"-c", "select 1"}, "").status == 0; }, 15));
 }
 

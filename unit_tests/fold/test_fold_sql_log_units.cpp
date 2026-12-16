@@ -232,7 +232,7 @@ namespace
 	  {
 	    return;
 	  }
-	if (i % 10 == 5)
+	if (i % 10 == 0)
 	  {
 	    R ().run ({"cubrid", "server", "start", R ().db}, "", 120);
 	  }
