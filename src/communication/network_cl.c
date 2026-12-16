@@ -142,7 +142,8 @@ static void net_consume_expected_packets (int rc, int num_packets);
 static int compare_size_and_buffer (int *replysize, int size, char **replybuf, char *buf, const char *file,
 				    const int line);
 static int net_client_request_internal (int request, char *argbuf, int argsize, char *replybuf, int replysize,
-					char *databuf, int datasize, char *replydata, int replydatasize);
+					char *databuf, int datasize, char *replydata, int replydatasize,
+					bool report_server_down);
 static int set_server_error (int error);
 static bool net_client_is_allowed_after_stmt_fail (int request);
 static int net_client_check_stmt_fail (int request);
@@ -571,6 +572,7 @@ net_client_request_no_reply (int request, char *argbuf, int argsize)
  *   datasize(in): size of data buffer
  *   replydata(in): receive data buffer (large)
  *   replydatasize(in): size of expected reply data
+ *   report_server_down(in): whether a failure to reach the server ends the connection as a server down
  *
  * Note: This is one of two functions that is called to perform a server
  *       request.  All network interface routines will call either this
@@ -578,7 +580,7 @@ net_client_request_no_reply (int request, char *argbuf, int argsize)
  */
 static int
 net_client_request_internal (int request, char *argbuf, int argsize, char *replybuf, int replysize,
-			     char *databuf, int datasize, char *replydata, int replydatasize)
+			     char *databuf, int datasize, char *replydata, int replydatasize, bool report_server_down)
 {
   unsigned int rc;
   int size;
@@ -611,7 +613,7 @@ net_client_request_internal (int request, char *argbuf, int argsize, char *reply
   if (rc == 0)
     {
       error = __gv_cvar.css_get_errno ();
-      return set_server_error (error);
+      return report_server_down ? set_server_error (error) : ER_NET_SERVER_CRASHED;
     }
 
   if (rc)
@@ -624,7 +626,7 @@ net_client_request_internal (int request, char *argbuf, int argsize, char *reply
       if (error != NO_ERROR)
 	{
 	  COMPARE_AND_FREE_BUFFER (replybuf, reply);
-	  return set_server_error (error);
+	  return report_server_down ? set_server_error (error) : ER_NET_SERVER_CRASHED;
 	}
       else
 	{
@@ -637,7 +639,7 @@ net_client_request_internal (int request, char *argbuf, int argsize, char *reply
 	  if (error != NO_ERROR)
 	    {
 	      COMPARE_AND_FREE_BUFFER (replydata, reply);
-	      return set_server_error (error);
+	      return report_server_down ? set_server_error (error) : ER_NET_SERVER_CRASHED;
 	    }
 	  else
 	    {
@@ -678,7 +680,27 @@ net_client_request (int request, char *argbuf, int argsize, char *replybuf, int 
 		    int datasize, char *replydata, int replydatasize)
 {
   return (net_client_request_internal (request, argbuf, argsize, replybuf, replysize, databuf, datasize, replydata,
-				       replydatasize));
+				       replydatasize, true));
+}
+
+/*
+ * net_client_request_best_effort - send a request whose result the caller does not need
+ *
+ * return: none
+ *
+ *   request(in): server request id
+ *   argbuf(in): argument buffer (small)
+ *   argsize(in): byte size of argbuf
+ *
+ * Note: for informational requests only. A failure neither ends the connection nor changes the error state;
+ *       a server that cannot be reached is left for the next request to find.
+ */
+void
+net_client_request_best_effort (int request, char *argbuf, int argsize)
+{
+  er_stack_push ();
+  (void) net_client_request_internal (request, argbuf, argsize, NULL, 0, NULL, 0, NULL, 0, false);
+  er_stack_pop ();
 }
 
 #if defined(ENABLE_UNUSED_FUNCTION)
