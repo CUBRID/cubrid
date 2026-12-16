@@ -94,10 +94,10 @@ static int intl_tolower_utf8 (const ALPHABET_DATA * a, const unsigned char *s, u
 static int intl_toupper_utf8 (const ALPHABET_DATA * a, const unsigned char *s, unsigned char *d, int length_in_chars,
 			      int *d_size);
 static int intl_count_utf8_bytes (const unsigned char *s, int length_in_chars);
-static int intl_char_tolower_utf8 (const ALPHABET_DATA * a, const unsigned char *s, const int size, unsigned char *d,
-				   unsigned char **next);
-static int intl_char_toupper_utf8 (const ALPHABET_DATA * a, const unsigned char *s, const int size, unsigned char *d,
-				   unsigned char **next);
+STATIC_INLINE int intl_char_tolower_utf8 (const ALPHABET_DATA * a, const unsigned char *s, const int size,
+					  unsigned char *d, unsigned char **next);
+STATIC_INLINE int intl_char_toupper_utf8 (const ALPHABET_DATA * a, const unsigned char *s, const int size,
+					  unsigned char *d, unsigned char **next);
 static int intl_strcasecmp_utf8_one_cp (const ALPHABET_DATA * alphabet, unsigned char *str1, unsigned char *str2,
 					const int size_str1, const int size_str2, unsigned int cp1, unsigned int cp2,
 					int *skip_size1, int *skip_size2);
@@ -2319,7 +2319,7 @@ slow_path:
  *  Note : allocated size of 'd' is assumed to be large enough to fit any
  *	   UTF-8 character
  */
-static int
+STATIC_INLINE int
 intl_char_tolower_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, const int size, unsigned char *d,
 			unsigned char **next)
 {
@@ -2389,7 +2389,7 @@ intl_char_tolower_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, 
  *  Note : allocated size of 'd' is assumed to be large enough to fit any
  *	   UTF-8 character
  */
-static int
+STATIC_INLINE int
 intl_char_toupper_utf8 (const ALPHABET_DATA * alphabet, const unsigned char *s, const int size, unsigned char *d,
 			unsigned char **next)
 {
@@ -2483,14 +2483,12 @@ intl_identifier_casecmp_w_size (const INTL_LANG lang_id, unsigned char *str1, un
 	str1_end = str1 + size_str1;
 	str2_end = str2 + size_str2;
 
-	for (; str1 < str1_end && str2 < str2_end;)
+	/* compare the ASCII prefix without decoding; the loop below takes over at the first non-ASCII character */
+	if (alphabet->upper_multiplier == 1)
 	  {
-	    int skip_size1 = 0, skip_size2 = 0;
-	    int res;
-
-	    if (alphabet->upper_multiplier == 1
-		&& intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *str1, &cp1)
-		&& intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *str2, &cp2))
+	    while (str1 < str1_end && str2 < str2_end
+		   && intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *str1, &cp1)
+		   && intl_ascii_case_cp (alphabet, alphabet->lower_cp, alphabet->lower_multiplier, *str2, &cp2))
 	      {
 		if (cp1 != cp2)
 		  {
@@ -2498,8 +2496,13 @@ intl_identifier_casecmp_w_size (const INTL_LANG lang_id, unsigned char *str1, un
 		  }
 		str1++;
 		str2++;
-		continue;
 	      }
+	  }
+
+	for (; str1 < str1_end && str2 < str2_end;)
+	  {
+	    int skip_size1 = 0, skip_size2 = 0;
+	    int res;
 
 	    cp1 = intl_utf8_to_cp (str1, CAST_STRLEN (str1_end - str1), &dummy);
 	    cp2 = intl_utf8_to_cp (str2, CAST_STRLEN (str2_end - str2), &dummy);
