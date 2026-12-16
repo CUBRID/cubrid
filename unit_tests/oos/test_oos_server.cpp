@@ -1362,6 +1362,70 @@ TEST (OosServerTest, ReplicaRowWithOtherKeyIsRefusedWithItsOosItem)
   expect_oos_group_row_refused (0, "Replication key mismatch");
 }
 
+/* Packs one variable column of the given domain as a column layout and returns its bytes. */
+static std::string
+pack_one_column_layout (TP_DOMAIN *domain)
+{
+  REPL_LAYOUT_COLUMN column = { "c", domain, 0, 0 };
+  char *data = NULL;
+  int length = 0;
+  EXPECT_EQ (repl_layout_pack (0, 1, 1, &column, &data, &length), NO_ERROR);
+  std::string bytes = data != NULL ? std::string (data, length) : std::string ();
+  free_and_init (data);
+  return bytes;
+}
+
+/* A LIST(STRING) column is described the same whether the domain cache holds its element domain as the built-in
+ * STRING domain or as another domain of the same definition. */
+TEST (OosServerTest, LayoutDigestIgnoresBuiltInElementDomain)
+{
+  TP_DOMAIN *built_in = tp_domain_resolve_default (DB_TYPE_STRING);
+  ASSERT_NE (built_in, nullptr);
+  ASSERT_NE (built_in->built_in_index, 0);
+  TP_DOMAIN *plain = tp_domain_copy (built_in, false);
+  ASSERT_NE (plain, nullptr);
+  ASSERT_EQ (plain->built_in_index, 0);
+
+  TP_DOMAIN list_of_built_in = *tp_domain_resolve_default (DB_TYPE_SEQUENCE);
+  list_of_built_in.built_in_index = 0;
+  list_of_built_in.setdomain = built_in;
+  TP_DOMAIN list_of_plain = list_of_built_in;
+  list_of_plain.setdomain = plain;
+
+  const std::string a = pack_one_column_layout (&list_of_built_in);
+  const std::string b = pack_one_column_layout (&list_of_plain);
+  tp_domain_free (plain);
+  ASSERT_FALSE (a.empty ());
+  EXPECT_EQ (a, b);
+
+  TP_DOMAIN list_of_int = list_of_built_in;
+  list_of_int.setdomain = tp_domain_resolve_default (DB_TYPE_INTEGER);
+  EXPECT_NE (pack_one_column_layout (&list_of_int), a);
+}
+
+/* An enum label is described by its text, not by the bytes enable_string_compression would store for it. */
+TEST (OosServerTest, LayoutDigestDescribesEnumLabelByItsText)
+{
+  const std::string label (300, 'e');
+  DB_ENUM_ELEMENT element;
+  memset (&element, 0, sizeof (element));
+  DB_SET_ENUM_ELEM_SHORT (&element, 1);
+  DB_SET_ENUM_ELEM_STRING (&element, const_cast<char *> (label.c_str ()));
+  DB_SET_ENUM_ELEM_STRING_SIZE (&element, (int) label.size ());
+
+  TP_DOMAIN enum_domain = *tp_domain_resolve_default (DB_TYPE_ENUMERATION);
+  enum_domain.built_in_index = 0;
+  DOM_SET_ENUM (&enum_domain, &element, 1);
+
+  const std::string bytes = pack_one_column_layout (&enum_domain);
+  EXPECT_NE (bytes.find (label), std::string::npos);
+
+  std::string other (label);
+  other[150] = 'f';
+  DB_SET_ENUM_ELEM_STRING (&element, const_cast<char *> (other.c_str ()));
+  EXPECT_NE (pack_one_column_layout (&enum_domain), bytes);
+}
+
 TEST (OosServerTest, ReplicaFixupRejectsInsufficientOids)
 {
   const OID class_oid = find_db_user_class_oid ();

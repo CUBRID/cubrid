@@ -31,6 +31,8 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "storage_common.h"
+#include "dbtype.h"
+#include "db_json.hpp"
 #if !defined (SERVER_MODE)
 #include "authenticate.h"
 #include "class_object.h"
@@ -161,37 +163,135 @@ repl_key_put_name (repl_key_buffer * b, const char *name)
 }
 
 /*
- * repl_key_put_domain() - append a domain packed with its length, without cache index or class OIDs
- *   return: true on success, false on error (er_set)
+ * repl_key_put_bytes() - append raw bytes with their length and alignment padding
+ *   return: true on success, false on invalid length or allocation error
  *   b(in/out): output buffer
- *   domain(in): domain to serialize
+ *   bytes(in): bytes to append; may be NULL only when size is 0
+ *   size(in): number of bytes
  */
 static bool
-repl_key_put_domain (repl_key_buffer * b, TP_DOMAIN * domain)
+repl_key_put_bytes (repl_key_buffer * b, const char *bytes, int size)
 {
-  TP_DOMAIN full_domain = *domain;
-  full_domain.built_in_index = 0;
-  int domain_length = or_packed_domain_size (&full_domain, 0);
-
-  if (domain_length <= 0)
+  if (size < 0 || size > INT_MAX - (int) INT_ALIGNMENT || (size > 0 && bytes == NULL))
     {
       repl_key_invalid ();
       return false;
     }
 
-  if (!repl_key_put_int (b, domain_length) || !repl_key_buffer_reserve_space (b, domain_length))
+  int padded = DB_ALIGN (size, INT_ALIGNMENT);
+  if (!repl_key_put_int (b, size) || !repl_key_buffer_reserve_space (b, padded))
     {
       return false;
     }
 
-  char *end = or_pack_domain (b->data + b->length, &full_domain, 0, 0);
-  if (end == NULL || end != b->data + b->length + domain_length)
+  memset (b->data + b->length, 0, padded);
+  if (size > 0)
     {
-      repl_key_invalid ();
+      memcpy (b->data + b->length, bytes, size);
+    }
+  b->length += padded;
+  return true;
+}
+
+/*
+ * repl_key_put_domain() - append a domain chain by its definition alone
+ *   return: true on success, false on error (er_set)
+ *   b(in/out): output buffer
+ *   domain(in): first domain of the chain to serialize
+ * Note: The bytes must be the same on two nodes whose definitions are the same, whatever their domain caches hold
+ *	 and however they store strings. So each domain is packed alone, without its cache index, class OID, next
+ *	 domain, element domains, enum labels or JSON schema: or_pack_domain writes an element domain the cache holds
+ *	 as a cache index, and an enum label or a JSON schema of 255 bytes or more compressed when
+ *	 enable_string_compression is on. The element domains are then appended by this function, and the enum labels
+ *	 and the JSON schema as their uncompressed text.
+ */
+static bool
+repl_key_put_domain (repl_key_buffer * b, const TP_DOMAIN * domain)
+{
+  int count = 0;
+  for (const TP_DOMAIN * d = domain; d != NULL; d = d->next)
+    {
+      count++;
+    }
+
+  if (!repl_key_put_int (b, count))
+    {
       return false;
     }
 
-  b->length += domain_length;
+  for (const TP_DOMAIN * d = domain; d != NULL; d = d->next)
+    {
+      TP_DOMAIN alone = *d;
+      alone.built_in_index = 0;
+      alone.next = NULL;
+      alone.setdomain = NULL;
+      alone.json_validator = NULL;
+      DOM_SET_ENUM (&alone, NULL, 0);
+
+      int domain_length = or_packed_domain_size (&alone, 0);
+      if (domain_length <= 0)
+	{
+	  repl_key_invalid ();
+	  return false;
+	}
+
+      if (!repl_key_put_int (b, domain_length) || !repl_key_buffer_reserve_space (b, domain_length))
+	{
+	  return false;
+	}
+
+      char *end = or_pack_domain (b->data + b->length, &alone, 0, 0);
+      if (end == NULL || end != b->data + b->length + domain_length)
+	{
+	  repl_key_invalid ();
+	  return false;
+	}
+      b->length += domain_length;
+
+      if (TP_DOMAIN_TYPE (d) == DB_TYPE_ENUMERATION)
+	{
+	  int n_elements = DOM_GET_ENUM_ELEMENTS (d) != NULL ? DOM_GET_ENUM_ELEMS_COUNT (d) : 0;
+	  if (!repl_key_put_int (b, n_elements))
+	    {
+	      return false;
+	    }
+
+	  for (int i = 1; i <= n_elements; i++)
+	    {
+	      DB_ENUM_ELEMENT *element = &DOM_GET_ENUM_ELEM (d, i);
+	      if (!repl_key_put_bytes (b, DB_GET_ENUM_ELEM_STRING (element), DB_GET_ENUM_ELEM_STRING_SIZE (element)))
+		{
+		  return false;
+		}
+	    }
+	}
+
+      if (TP_DOMAIN_TYPE (d) == DB_TYPE_JSON)
+	{
+	  const char *schema = NULL;
+	  if (d->json_validator != NULL)
+	    {
+	      schema = db_json_get_schema_raw_from_validator (d->json_validator);
+	      if (schema == NULL)
+		{
+		  repl_key_invalid ();
+		  return false;
+		}
+	    }
+
+	  if (!repl_key_put_int (b, schema != NULL)
+	      || (schema != NULL && !repl_key_put_bytes (b, schema, (int) strlen (schema))))
+	    {
+	      return false;
+	    }
+	}
+
+      if (!repl_key_put_domain (b, d->setdomain))
+	{
+	  return false;
+	}
+    }
+
   return true;
 }
 
