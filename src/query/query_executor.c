@@ -532,6 +532,9 @@ struct upddel_class_info_internal
   int num_lob_attrs;		/* number of lob attributes */
   int *lob_attr_ids;		/* lob attribute ids */
   DEL_LOB_INFO *crt_del_lob_info;	/* DEL_LOB_INFO for current class_oid */
+  bool attr_info_has_lob;	/* attr_info (every attribute of class_oid) holds a BLOB or CLOB attribute. Only lets a
+				 * row of a class without LOB skip locator_delete_lob_force (), which finds the LOB attributes
+				 * again itself */
   multi_index_unique_stats m_unique_stats;
   HEAP_SCANCACHE m_scancache;
   bool m_inited_scancache;
@@ -5603,6 +5606,8 @@ qexec_gby_spill_unload (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, Q
 
 static int qexec_hash_gby_abandon (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context,
 				   QFILE_LIST_ID * groupby_list);
+static int qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context,
+				       QFILE_LIST_ID * groupby_list, bool keep_first);
 /*
  * qexec_hash_gby_abandon_cutoff () - cumulative unique-ratio above which hash aggregation
  *                                    should be abandoned, given the tuples hashed so far
@@ -5661,15 +5666,11 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
   AGGREGATE_HASH_CONTEXT *context = proc->agg_hash_context;
   AGGREGATE_HASH_KEY *key = context->temp_key;
   AGGREGATE_HASH_VALUE *value;
-  HENTRY_PTR hentry;
-  static UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
   int rc = NO_ERROR;
   unsigned int h;
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL tv_diff;
   bool keep_first = (proc->g_first_tuple == XASL_G_FIRST_TUPLE_KEEP);
-  bool to_parts;
-  int freed;
 
   if (context->state == HS_REJECT_ALL)
     {
@@ -5896,6 +5897,69 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
     }
 
+  rc = qexec_hash_gby_keep_budget (thread_p, context, groupby_list, keep_first);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+
+  /* Very-high-selectivity check, evaluated every TUPLE_THRESHOLD tuples on the cumulative
+   * unique ratio (groups / tuples) against a cutoff that decays with the number of tuples
+   * seen (see qexec_hash_gby_abandon_cutoff).  A single fixed cutoff cannot serve both ends
+   * of the stream: early on even a low-NDV key looks unique because repeats have not
+   * accumulated yet (a birthday-problem artifact), while late in the stream even a modest
+   * ratio means hashing is not compressing the sort input.  The decaying cutoff starts
+   * strict (0.95) so only a truly unhashable key is cut early, and relaxes toward the
+   * compression break-even (0.5) as the evidence accumulates. */
+  if (qexec_hash_gby_selectivity_abandons (context->state, context->group_count, context->tuple_count))
+    {
+      /* very high selectivity, abort hash aggregation */
+      rc = qexec_hash_gby_abandon (thread_p, context, groupby_list);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+
+#if !defined(NDEBUG)
+      er_log_debug (ARG_FILE_LINE, "hash aggregation abandoned: very high selectivity");
+#endif
+    }
+
+  if (thread_is_on_trace (thread_p))
+    {
+      tsc_getticks (&end_tick);
+      tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
+      TSC_ADD_TIMEVAL (xasl->groupby_stats.groupby_time, tv_diff);
+      /* the label only moves HS_NONE -> HS_ACCEPT_ALL -> HS_REJECT_ALL: a context that gave up hashing, such as a
+       * worker of an earlier parallel pass, keeps the GROUP BY partial */
+      if (context->state > xasl->groupby_stats.groupby_hash)
+	{
+	  xasl->groupby_stats.groupby_hash = context->state;
+	}
+    }
+
+  /* all ok */
+  return NO_ERROR;
+}
+
+/*
+ * qexec_hash_gby_keep_budget () - bring a hash table over max_agg_hash_size back within it, as after each tuple
+ *   return: error code or NO_ERROR
+ *   context(in): the table
+ *   groupby_list(in): the list a dump or an evicted group's first tuple goes to
+ *   keep_first(in): the groups keep their first tuple (XASL_G_FIRST_TUPLE_KEEP)
+ */
+static int
+qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context, QFILE_LIST_ID * groupby_list,
+			    bool keep_first)
+{
+  static UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
+  AGGREGATE_HASH_KEY *key;
+  AGGREGATE_HASH_VALUE *value;
+  HENTRY_PTR hentry;
+  bool to_parts;
+  int freed, rc;
+
   /* The hash table exceeded its memory budget.  If the key still looks high-cardinality at
    * this point, abandon hashing instead of thrashing the LRU: a working set larger than the
    * budget gets no re-hits, so evicting entry by entry only adds overhead on every tuple.
@@ -5996,42 +6060,6 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       context->evictions++;	/* the page batch's key cache may hold this group (qexec_batch_gby_consume ()) */
     }
 
-  /* Very-high-selectivity check, evaluated every TUPLE_THRESHOLD tuples on the cumulative
-   * unique ratio (groups / tuples) against a cutoff that decays with the number of tuples
-   * seen (see qexec_hash_gby_abandon_cutoff).  A single fixed cutoff cannot serve both ends
-   * of the stream: early on even a low-NDV key looks unique because repeats have not
-   * accumulated yet (a birthday-problem artifact), while late in the stream even a modest
-   * ratio means hashing is not compressing the sort input.  The decaying cutoff starts
-   * strict (0.95) so only a truly unhashable key is cut early, and relaxes toward the
-   * compression break-even (0.5) as the evidence accumulates. */
-  if (qexec_hash_gby_selectivity_abandons (context->state, context->group_count, context->tuple_count))
-    {
-      /* very high selectivity, abort hash aggregation */
-      rc = qexec_hash_gby_abandon (thread_p, context, groupby_list);
-      if (rc != NO_ERROR)
-	{
-	  return rc;
-	}
-
-#if !defined(NDEBUG)
-      er_log_debug (ARG_FILE_LINE, "hash aggregation abandoned: very high selectivity");
-#endif
-    }
-
-  if (thread_is_on_trace (thread_p))
-    {
-      tsc_getticks (&end_tick);
-      tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
-      TSC_ADD_TIMEVAL (xasl->groupby_stats.groupby_time, tv_diff);
-      /* the label only moves HS_NONE -> HS_ACCEPT_ALL -> HS_REJECT_ALL: a context that gave up hashing, such as a
-       * worker of an earlier parallel pass, keeps the GROUP BY partial */
-      if (context->state > xasl->groupby_stats.groupby_hash)
-	{
-	  xasl->groupby_stats.groupby_hash = context->state;
-	}
-    }
-
-  /* all ok */
   return NO_ERROR;
 }
 
@@ -17940,9 +17968,9 @@ qexec_batch_gby_rows (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH 
  * row-path call: the counts, each group's rows in row order, the sizes, the LRU in last-row order, and the
  * selectivity check where its tuple count falls.  *done: the pending rows taken (n, or fewer when the check
  * abandoned the table after the last of them -- the rest go to the row path).  The row path's checks of the
- * budget after each row (the LRU eviction, the abandon of a table over it) wait for the next row-path call: a
- * cached group grows only when its accumulators take their first values, all of fixed size here, so the table
- * runs over by a few bytes a group until then. */
+ * budget after each row (the LRU eviction, the abandon of a table over it) run once at the end: a MIN/MAX of a
+ * string grows its group whenever a longer value takes its place.  A group they evict may be cached, so the cache
+ * starts over; a table they abandon turns the node off. */
 static int
 qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch,
 		       int n, int *done)
@@ -17951,6 +17979,7 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
   int *saved_sel = batch->sel;
   int saved_n_sel = batch->n_sel;
   int t, k, n_groups = 0, stop = n, rc = NO_ERROR;
+  unsigned int evictions;
   bool abandon = false;
 
   *done = 0;
@@ -18038,9 +18067,15 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
     }
 
   *done = stop;
-  if (abandon)
+  evictions = ctx->evictions;
+  rc = qexec_hash_gby_keep_budget (thread_p, ctx, st->list (st->arg),
+				   st->xasl->proc.buildlist.g_first_tuple == XASL_G_FIRST_TUPLE_KEEP);
+  if (rc == NO_ERROR && abandon && ctx->state == HS_ACCEPT_ALL)
     {
       rc = qexec_hash_gby_abandon (thread_p, ctx, st->list (st->arg));
+    }
+  if (ctx->state != HS_ACCEPT_ALL)
+    {
       if (st->on_trace && ctx->state > st->xasl->groupby_stats.groupby_hash)
 	{
 	  /* the label the row path's abandon gives the GROUP BY (qexec_hash_gby_agg_tuple ()): no row reaches the
@@ -18053,6 +18088,11 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
 	}
       st->off = true;
       qexec_gby_cache_clear (thread_p, st);
+    }
+  else if (ctx->evictions != evictions)
+    {
+      qexec_gby_cache_clear (thread_p, st);
+      st->seen_evictions = ctx->evictions;
     }
   return rc;
 }
@@ -19916,7 +19956,6 @@ qexec_execute_update (THREAD_ENTRY * thread_p, XASL_NODE * xasl, bool has_delete
   bool row_deferred;
   int current_op_type = SINGLE_ROW_UPDATE;
   PRUNING_CONTEXT *pcontext = NULL;
-  DEL_LOB_INFO *del_lob_info_list = NULL;
   MVCC_UPDDEL_REEV_DATA mvcc_upddel_reev_data;
   MVCC_REEV_DATA mvcc_reev_data;
   UPDDEL_MVCC_COND_REEVAL *mvcc_reev_classes = NULL, *mvcc_reev_class = NULL;
@@ -20240,20 +20279,18 @@ scan_targets:
 		    }
 		  internal_class->is_attr_info_inited = true;
 
-		  if (should_delete)
+		  /* MERGE ... DELETE WHERE deletes the LOB files of the rows it deletes (see below) */
+		  internal_class->attr_info_has_lob = false;
+		  if (has_delete)
 		    {
-		      if (internal_class->num_lob_attrs)
+		      for (int i = 0; i < internal_class->attr_info.num_values; i++)
 			{
-			  internal_class->crt_del_lob_info =
-			    qexec_change_delete_lob_info (thread_p, xasl_state, internal_class, &del_lob_info_list);
-			  if (internal_class->crt_del_lob_info == NULL)
+			  DB_TYPE attr_type = internal_class->attr_info.values[i].last_attrepr->type;
+			  if (attr_type == DB_TYPE_BLOB || attr_type == DB_TYPE_CLOB)
 			    {
-			      GOTO_EXIT_ON_ERROR;
+			      internal_class->attr_info_has_lob = true;
+			      break;
 			    }
-			}
-		      else
-			{
-			  internal_class->crt_del_lob_info = NULL;
 			}
 		    }
 		}
@@ -20261,54 +20298,18 @@ scan_targets:
 	      /* don't update, just delete */
 	      if (should_delete)
 		{
-		  /* handle lobs first */
-		  if (internal_class->crt_del_lob_info)
+#if defined (SA_MODE)
+		  /* The delete below removes the row at once in standalone mode (no MVCC), so delete its LOB files first.
+		   * No other transaction runs here: the row read now is the row deleted below. */
+		  if (internal_class->attr_info_has_lob)
 		    {
-		      /* delete lob files */
-		      DEL_LOB_INFO *crt_del_lob_info = internal_class->crt_del_lob_info;
-		      SCAN_CODE scan_code;
-		      int error;
-		      int i;
-		      RECDES recdes = RECDES_INITIALIZER;
-
-		      /* read lob attributes */
-		      scan_code =
-			heap_get_visible_version (thread_p, oid, class_oid, &recdes, internal_class->scan_cache,
-						  PEEK, NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
-		      if (scan_code == S_ERROR)
+		      error = locator_delete_lob_force (thread_p, class_oid, internal_class->oid, NULL);
+		      if (error != NO_ERROR)
 			{
 			  GOTO_EXIT_ON_ERROR;
 			}
-		      if (scan_code == S_SUCCESS)
-			{
-			  error = heap_attrinfo_read_dbvalues (thread_p, oid, &recdes, &crt_del_lob_info->attr_info);
-			  if (error != NO_ERROR)
-			    {
-			      GOTO_EXIT_ON_ERROR;
-			    }
-			  for (i = 0; i < internal_class->num_lob_attrs; i++)
-			    {
-			      DB_VALUE *attr_valp = &crt_del_lob_info->attr_info.values[i].dbvalue;
-			      if (!db_value_is_null (attr_valp))
-				{
-				  DB_ELO *elo;
-				  error = NO_ERROR;
-
-				  assert (db_value_type (attr_valp) == DB_TYPE_BLOB
-					  || db_value_type (attr_valp) == DB_TYPE_CLOB);
-				  elo = db_get_elo (attr_valp);
-				  if (elo)
-				    {
-				      error = db_elo_delete (elo);
-				    }
-				  if (error != NO_ERROR)
-				    {
-				      GOTO_EXIT_ON_ERROR;
-				    }
-				}
-			    }
-			}
 		    }
+#endif /* SA_MODE */
 
 		  lock_policy =
 		    qexec_make_lock_policy_transient (thread_p, base_lock_policy, statement_ends_locks, internal_class,
@@ -20333,6 +20334,22 @@ scan_targets:
 		  else if (force_count)
 		    {
 		      xasl->list_id->tuple_cnt++;
+
+#if !defined (SA_MODE)
+		      /* A DELETE statement gets the LOB values of its target from the select list, MERGE does not, so read
+		       * them from the row itself. Read the version this statement has just deleted, after the delete:
+		       * it is locked now, it may be newer than the statement snapshot, and a row the delete skipped
+		       * (reevaluation) keeps its files. The MVCC delete leaves that version in the heap, and
+		       * locator_delete_lob_force () reads it without a snapshot, as a copy. */
+		      if (internal_class->attr_info_has_lob)
+			{
+			  error = locator_delete_lob_force (thread_p, class_oid, internal_class->oid, NULL);
+			  if (error != NO_ERROR)
+			    {
+			      GOTO_EXIT_ON_ERROR;
+			    }
+			}
+#endif /* !SA_MODE */
 		    }
 		}
 
@@ -20648,11 +20665,6 @@ scan_targets:
 
   qexec_close_scan (thread_p, specp);
 
-  if (has_delete)
-    {
-      qexec_free_delete_lob_info_list (thread_p, &del_lob_info_list);
-    }
-
   if (internal_classes)
     {
       qexec_clear_internal_classes (thread_p, internal_classes, class_oid_cnt);
@@ -20709,11 +20721,6 @@ exit_on_error:
     {
       qexec_end_scan (thread_p, specp);
       qexec_close_scan (thread_p, specp);
-    }
-
-  if (del_lob_info_list != NULL)
-    {
-      qexec_free_delete_lob_info_list (thread_p, &del_lob_info_list);
     }
 
   if (mvcc_reev_classes != NULL)
@@ -23889,8 +23896,8 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	  break;
 
 	case DB_DEFAULT_UNIX_TIMESTAMP:
-	  db_make_datetime (&insert_val, &xasl_state->vd.sys_datetime);
-	  error = db_unix_timestamp (&insert_val, &insert_val);
+	  /* the epoch itself; the DATETIME clock would be read in the session time zone */
+	  db_make_int (&insert_val, (int) xasl_state->vd.sys_epochtime);
 	  break;
 
 	case DB_DEFAULT_USER:
@@ -39674,6 +39681,7 @@ qexec_create_internal_classes (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INFO * quer
       class_->num_lob_attrs = 0;
       class_->lob_attr_ids = NULL;
       class_->crt_del_lob_info = NULL;
+      class_->attr_info_has_lob = false;
       class_->m_unique_stats.construct ();
       class_->extra_assign_reev_cnt = 0;
       class_->mvcc_extra_assign_reev = NULL;
