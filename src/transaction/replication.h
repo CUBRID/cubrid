@@ -104,10 +104,12 @@ extern void repl_schema_log_dump (FILE * fp, int length, void *data);
 extern void repl_log_send (void);
 extern int repl_add_update_lsa (THREAD_ENTRY * thread_p, const OID * inst_oid);
 struct or_index;
+struct or_classrep;
 extern int repl_get_key_digest (const struct or_index *index, char *digest);
+extern int repl_get_layout_digest (const struct or_classrep *rep, char *digest);
 extern int repl_log_insert (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * inst_oid, LOG_RECTYPE log_type,
 			    LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const struct or_index *index,
-			    REPL_INFO_TYPE repl_type);
+			    const struct or_classrep *image_rep, REPL_INFO_TYPE repl_type);
 extern int repl_log_insert_serial_write_back (THREAD_ENTRY * thread_p, const OID * serial_oidp, DB_VALUE * key_dbvalue,
 					      const struct or_index *index, DB_VALUE * prior_dbvalue);
 extern int repl_log_insert_serial_issue (THREAD_ENTRY * thread_p, const OID * serial_class_oidp,
