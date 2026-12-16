@@ -4387,10 +4387,11 @@ cleanup:
  * attr_info (in)      : attribute values of the row
  * partition_oid (out) : OID of the partition in which the row fits
  * partition_hfid (out): HFID of the partition in which the row fits
+ * partition_pos (out) : if not NULL, the position of that partition (pinfo->partitions[*partition_pos + 1])
  */
 static int
 partition_find_partition_for_attr_info (PRUNING_CONTEXT * pinfo, const OID * class_oid, HEAP_CACHE_ATTRINFO * attr_info,
-					OID * partition_oid, HFID * partition_hfid)
+					OID * partition_oid, HFID * partition_hfid, int *partition_pos)
 {
   OR_PARTITION *selected = NULL;
   DB_VALUE *key_value = NULL;
@@ -4420,7 +4421,7 @@ partition_find_partition_for_attr_info (PRUNING_CONTEXT * pinfo, const OID * cla
     }
   clear_dbvalues = true;
 
-  error = partition_select_partition_for_attr_info (pinfo, class_oid, &selected, NULL, true);
+  error = partition_select_partition_for_attr_info (pinfo, class_oid, &selected, partition_pos, true);
   if (error != NO_ERROR)
     {
       goto cleanup;
@@ -4607,7 +4608,7 @@ partition_prune_insert_attr_info (THREAD_ENTRY * thread_p, const OID * class_oid
       goto cleanup;
     }
 
-  error = partition_find_partition_for_attr_info (pcontext, class_oid, attr_info, pruned_class_oid, pruned_hfid);
+  error = partition_find_partition_for_attr_info (pcontext, class_oid, attr_info, pruned_class_oid, pruned_hfid, NULL);
   if (error != NO_ERROR)
     {
       goto cleanup;
@@ -4911,6 +4912,45 @@ internal_error:
 
 error_return:
   if (!er_has_error ())
+    {
+      /* some pruning failures return an error code without setting an error */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
+      error = ER_PARTITION_WORK_FAILED;
+    }
+
+  return error;
+}
+
+/*
+ * partition_find_partition_for_load_attr_info () - choose the partition of a row loaded into a partitioned class from
+ *						     its attribute values, before its record is built
+ * return : error code or NO_ERROR
+ * pcontext (in)  : pruning context loaded with DB_PARTITIONED_CLASS
+ * attr_info (in) : attribute values of the row, the partition key included
+ * partition_pos (out) : position of the chosen partition, so that it is pcontext->partitions[*partition_pos + 1]
+ *
+ * Note: building the record stores its Internal LOB values in the LOB file of a class, so server-side loaddb picks
+ *	 the partition first; partition_find_partition_for_load () then routes the record to the same partition.
+ */
+int
+partition_find_partition_for_load_attr_info (PRUNING_CONTEXT * pcontext, HEAP_CACHE_ATTRINFO * attr_info,
+					     int *partition_pos)
+{
+  OID partition_oid;
+  HFID partition_hfid;
+  int error;
+
+  assert (pcontext != NULL && attr_info != NULL && partition_pos != NULL);
+  assert (pcontext->pruning_type == DB_PARTITIONED_CLASS && pcontext->partitions != NULL);
+
+  /* a previous record may have left an internal pruning error in the reused context */
+  pcontext->error_code = NO_ERROR;
+
+  OID_SET_NULL (&partition_oid);
+  HFID_SET_NULL (&partition_hfid);
+  error = partition_find_partition_for_attr_info (pcontext, &pcontext->root_oid, attr_info, &partition_oid,
+						  &partition_hfid, partition_pos);
+  if (error != NO_ERROR && !er_has_error ())
     {
       /* some pruning failures return an error code without setting an error */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);

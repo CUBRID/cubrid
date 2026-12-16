@@ -894,6 +894,7 @@ namespace cubload
     , m_pcontext ()
     , m_pcontext_loaded (false)
     , m_is_partitioned_class (false)
+    , m_routes_internal_lobs (false)
     , m_first_partition_pos (-1)
     , m_buckets ()
     , m_bucket_slots (0)
@@ -961,6 +962,15 @@ namespace cubload
     if (m_is_partitioned_class)
       {
 	start_buckets ();
+	for (int i = 0; m_attrinfo_started && i < m_attrinfo.num_values; i++)
+	  {
+	    DB_TYPE type = m_attrinfo.values[i].last_attrepr->type;
+	    if (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
+	      {
+		m_routes_internal_lobs = true;
+		break;
+	      }
+	  }
       }
 
     // lock class when batch starts, check that the transaction has BU lock
@@ -985,6 +995,7 @@ namespace cubload
 	m_pcontext_loaded = false;
       }
     m_is_partitioned_class = false;
+    m_routes_internal_lobs = false;
     m_first_partition_pos = -1;
 
     m_clsid = NULL_CLASS_ID;
@@ -1185,6 +1196,11 @@ namespace cubload
 	  {
 	    is_record_valid = false;
 	  }
+	else if (m_routes_internal_lobs && choose_internal_lob_partition (record, partition_pos) != NO_ERROR)
+	  {
+	    m_error_handler.on_failure ();
+	    is_record_valid = false;
+	  }
 	else if (prepare_record (record) != NO_ERROR)
 	  {
 	    m_error_handler.on_failure ();
@@ -1196,9 +1212,19 @@ namespace cubload
 	    // row of no partition fails with ER_PARTITION_NOT_EXIST, as an INSERT does. The partition key may be one of
 	    // the record's out-of-row values, so it is read from the pending record.
 	    RECDES recdes = record.get_recdes ();
-	    if (partition_find_partition_for_load (&m_pcontext, &recdes, &record, m_first_partition_pos,
+	    const int lob_partition_pos = partition_pos;
+	    if (partition_find_partition_for_load (&m_pcontext, &recdes, &record,
+						   lob_partition_pos >= 0 ? lob_partition_pos : m_first_partition_pos,
 						   &partition_pos) != NO_ERROR)
 	      {
+		m_error_handler.on_failure ();
+		is_record_valid = false;
+		is_rejected_after_prepare = true;
+	      }
+	    else if (lob_partition_pos >= 0 && partition_pos != lob_partition_pos)
+	      {
+		// the record's LOB values were stored in the file of another partition
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
 		m_error_handler.on_failure ();
 		is_record_valid = false;
 		is_rejected_after_prepare = true;
@@ -1285,7 +1311,8 @@ namespace cubload
   /*
    * prepare_record - build the line's record; Internal LOB values are written while it is built
    *    return: NO_ERROR or the error
-   * Note: the LOB values go to the LOB file of m_attrinfo's class: a partition is loaded as its own class.
+   * Note: the LOB values go to the LOB file of m_attrinfo's class, or of the partition choose_internal_lob_partition ()
+   *       has set on the record.
    */
   int
   server_object_loader::prepare_record (heap_pending_record &record)
@@ -1293,6 +1320,29 @@ namespace cubload
     SCAN_CODE scan = heap_attrinfo_prepare_record (m_thread_ref, &m_attrinfo, nullptr, &record, false);
 
     return scan == S_SUCCESS ? NO_ERROR : ER_FAILED;
+  }
+
+  /*
+   * choose_internal_lob_partition - choose the partition of the line's row before its record is built
+   *    return: NO_ERROR or the error
+   *    record(in/out): its Internal LOB values are to be stored in the LOB file of that partition
+   *    partition_pos(out): position of the partition in m_pcontext
+   * Note: in the LOB file of the partitioned class, they would go with a DROP of that class, e.g. after PROMOTE.
+   */
+  int
+  server_object_loader::choose_internal_lob_partition (heap_pending_record &record, int &partition_pos)
+  {
+    // the record is built with the default of an attribute the line leaves out, the partition key too
+    int error_code = heap_attrinfo_set_uninitialized_global (m_thread_ref, &m_attrinfo.inst_oid, NULL, &m_attrinfo);
+    if (error_code == NO_ERROR)
+      {
+	error_code = partition_find_partition_for_load_attr_info (&m_pcontext, &m_attrinfo, &partition_pos);
+      }
+    if (error_code == NO_ERROR)
+      {
+	record.set_internal_lob_class (m_pcontext.partitions[partition_pos + 1].class_oid);
+      }
+    return error_code;
   }
 
   void
