@@ -403,6 +403,7 @@ struct la_info
   LOG_LSA cut_end_lsa;		/* where the skip ended: the file goes when the catalog keeps a required LSA past it */
   bool is_forced_cut_pending;	/* the local server became active while waiting for this dead source: cut at the end
 				 * of the received log once it is applied */
+  bool is_to_be_active_seen;	/* the local server was last seen to-be-active: a failed request (NA) keeps it */
 
   /* _db_ha_apply_info */
   LOG_LSA append_lsa;		/* append lsa of active log header */
@@ -680,6 +681,7 @@ static bool la_is_cut_active_pending (void);
 static int la_change_state (void);
 static void la_refresh_ha_verdict (void);
 static void la_check_lost_source (const LOG_HEADER * log_hdr);
+static void la_ask_local_server_state (void);
 static int la_write_cut_lsa (const LOG_LSA * cut_lsa);
 static int la_save_cut_file (void);
 static void la_read_cut_lsa (void);
@@ -8424,6 +8426,30 @@ la_wait_reason_string (int reason)
 }
 
 /*
+ * la_ask_local_server_state() - ask the local server its HA state
+ *
+ * Note: la_Info.is_to_be_active_seen keeps that the local server was last seen to-be-active, over a failed request
+ *       (NA) and active: la_check_lost_source () tells a forced promotion by it.
+ */
+static void
+la_ask_local_server_state (void)
+{
+  /* HA_SERVER_STATE_NA asks the current state without changing it. it is also what a failed request returns */
+  la_Info.local_server_state = boot_change_ha_mode (HA_SERVER_STATE_NA, false, 0);
+  la_Info.local_state_asked_time = hb_monotonic_msecs () / 1000;
+  la_Info.local_state_epoch = la_Info.verdict.epoch;
+
+  if (la_Info.local_server_state == HA_SERVER_STATE_TO_BE_ACTIVE)
+    {
+      la_Info.is_to_be_active_seen = true;
+    }
+  else if (la_Info.local_server_state != HA_SERVER_STATE_NA && la_Info.local_server_state != HA_SERVER_STATE_ACTIVE)
+    {
+      la_Info.is_to_be_active_seen = false;
+    }
+}
+
+/*
  * la_check_lost_source() - check whether the log the source has not sent is to be given up
  *   log_hdr(in): the copied log header of this loop
  *
@@ -8436,16 +8462,15 @@ la_wait_reason_string (int reason)
  *       the wait makes cub_master forget it heard the source.
  *       Once the source is cut, the applier keeps in the cut file that the local server became active: the cut
  *       records past it are then skipped whatever cub_master says later (la_skip_tail_record ()).
- *       A local server seen to go from to-be-active to active while this applier waits for its dead source (no
+ *       A local server seen active after it was seen to-be-active while this applier waits for its dead source (no
  *       done reported) was forced active by an operator: the received log is applied, and then cut as at a done,
  *       with the local server seen active, so that the source coming back does not bring in what it wrote past.
  */
 static void
 la_check_lost_source (const LOG_HEADER * log_hdr)
 {
-  bool is_dead_short;
+  bool is_dead_short, was_forced_cut_pending;
   INT64 now, ask_interval;
-  int prev_local_state;
   char buffer[LINE_MAX];
 
   is_dead_short = log_hdr->ha_server_state == HA_SERVER_STATE_DEAD
@@ -8474,9 +8499,10 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
       /* active in another epoch: a new promotion */
       ask_interval = 1;
     }
-  else if (is_dead_short && la_Info.local_server_state == HA_SERVER_STATE_TO_BE_ACTIVE)
+  else if (is_dead_short)
     {
-      /* an operator may force it active: the received log is cut before the source comes back with the rest */
+      /* heartbeat may make it to-be-active, and an operator may force it active from there: the received log is cut
+       * before the source comes back with the rest */
       ask_interval = 1;
     }
   else
@@ -8487,21 +8513,7 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
   if ((is_dead_short || la_Info.is_source_lost || (!LSA_ISNULL (&la_Info.cut_lsa) && !la_Info.cut_active_seen))
       && now - la_Info.local_state_asked_time >= ask_interval)
     {
-      /* HA_SERVER_STATE_NA asks the current state without changing it. it is also what a failed request returns */
-      prev_local_state = la_Info.local_server_state;
-      la_Info.local_server_state = boot_change_ha_mode (HA_SERVER_STATE_NA, false, 0);
-      la_Info.local_state_asked_time = now;
-      la_Info.local_state_epoch = la_Info.verdict.epoch;
-
-      /* to-be-active waits for the done of this applier, which it did not report: an operator forced the local
-       * server active ('changemode --force'), accepting to lose the log of the source that was not received. the
-       * source may come back with it: it is cut as at a done, once the received log is applied */
-      if (is_dead_short && prev_local_state == HA_SERVER_STATE_TO_BE_ACTIVE
-	  && la_Info.local_server_state == HA_SERVER_STATE_ACTIVE && LSA_ISNULL (&la_Info.cut_lsa)
-	  && LSA_ISNULL (&la_Info.cut_end_lsa))
-	{
-	  la_Info.is_forced_cut_pending = true;
-	}
+      la_ask_local_server_state ();
 
       if (!LSA_ISNULL (&la_Info.cut_lsa) && !la_Info.cut_active_seen
 	  && la_Info.local_server_state == HA_SERVER_STATE_ACTIVE)
@@ -8509,6 +8521,19 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
 	  la_Info.cut_active_seen = true;
 	  la_save_cut_file ();
 	}
+    }
+
+  /* to-be-active waits for the done of this applier, which it did not report: an operator forced the local server
+   * active ('changemode --force'), accepting to lose the log of the source that was not received. the source may come
+   * back with it: it is cut as at a done, once the received log is applied. the state is checked, not its change: a
+   * failed request or the request of la_change_state () may come between to-be-active and active */
+  was_forced_cut_pending = la_Info.is_forced_cut_pending;
+  if (is_dead_short && !la_Info.is_forced_cut_pending && la_Info.is_to_be_active_seen
+      && la_Info.local_server_state == HA_SERVER_STATE_ACTIVE && LSA_ISNULL (&la_Info.cut_lsa)
+      && LSA_ISNULL (&la_Info.cut_end_lsa))
+    {
+      la_Info.is_forced_cut_pending = true;
+      la_Info.is_to_be_active_seen = false;
     }
 
   if (la_Info.is_forced_cut_pending)
@@ -8524,7 +8549,7 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 	  la_Info.is_forced_cut_pending = false;
 	}
-      else if (la_Info.is_end_of_record && la_write_cut_lsa (&la_Info.final_lsa) == NO_ERROR)
+      else if (was_forced_cut_pending && la_Info.is_end_of_record && la_write_cut_lsa (&la_Info.final_lsa) == NO_ERROR)
 	{
 	  /* it is active already: the log past the cut is skipped when the source comes back */
 	  la_Info.cut_active_seen = true;
@@ -9259,9 +9284,7 @@ la_change_state (void)
 	{
 	  /* the server keeps done until this applier tells otherwise: report it only to a server that is still
 	   * to-be-active, not to one heartbeat has made standby since it was last asked */
-	  la_Info.local_server_state = boot_change_ha_mode (HA_SERVER_STATE_NA, false, 0);
-	  la_Info.local_state_asked_time = hb_monotonic_msecs () / 1000;
-	  la_Info.local_state_epoch = la_Info.verdict.epoch;
+	  la_ask_local_server_state ();
 
 	  /* the cut is not kept: done is not reported, as a restarted applier would apply the source's tail */
 	  if (la_Info.local_server_state != HA_SERVER_STATE_TO_BE_ACTIVE
@@ -9746,6 +9769,7 @@ la_init (const char *log_path, const int max_mem_size)
   la_Info.cut_active_seen = false;
   la_Info.cut_done_sent = false;
   la_Info.is_forced_cut_pending = false;
+  la_Info.is_to_be_active_seen = false;
   la_Info.is_tail_waiting_active = false;
   la_Info.is_cut_file_dirty = false;
   la_Info.cut_file_retry_time = 0;
