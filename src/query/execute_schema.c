@@ -838,7 +838,7 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      found_attr = db_get_attribute (vclass, attr_mthd_name);
 	      if (found_attr)
 		{
-		  if (TP_IS_LOB_TYPE (db_attribute_type (found_attr)))
+		  if (TP_IS_LOBFILE_TYPE (db_attribute_type (found_attr)))
 		    {
 		      drop_lob_attr = true;
 		    }
@@ -1724,7 +1724,7 @@ lob_collect_attr_dirs_of_class (MOP class_mop, DB_OBJLIST ** visited, LOB_ATTR_D
 	{
 	  SM_ATTRIBUTE *attr = &class_->attributes[i];
 
-	  if (!TP_IS_LOB_TYPE (attr->type->id))
+	  if (!TP_IS_LOBFILE_TYPE (attr->type->id))
 	    {
 	      continue;
 	    }
