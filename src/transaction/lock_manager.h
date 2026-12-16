@@ -293,6 +293,9 @@ extern void lock_unlock_object (THREAD_ENTRY * thread_p, const OID * oid, const 
 extern void lock_unlock_objects_lock_set (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset);
 extern void lock_unlock_classes_lock_hint (THREAD_ENTRY * thread_p, LC_LOCKHINT * lockhint);
 extern void lock_unlock_all (THREAD_ENTRY * thread_p);
+#if defined (SERVER_MODE)
+extern bool lock_is_tran_waited_for (int tran_index);
+#endif /* SERVER_MODE */
 extern LOCK lock_get_object_lock (const OID * oid, const OID * class_oid);
 extern bool lock_has_xlock (THREAD_ENTRY * thread_p);
 extern bool lock_is_deadlock_victim (const THREAD_ENTRY * thread_p);
