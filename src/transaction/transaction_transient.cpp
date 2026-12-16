@@ -515,7 +515,7 @@ tx_lob_locator_separate_sysop (cubthread::entry *thread_p)
   LOG_TDES *tdes;
   const LOG_LSA *last_lsa;
 
-  tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
   if (tdes == NULL || RB_EMPTY (&tdes->lob_locator_root))
     {
       return;
