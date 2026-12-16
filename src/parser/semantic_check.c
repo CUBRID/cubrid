@@ -21489,7 +21489,10 @@ pt_fold_union_conform (PARSER_CONTEXT * parser, PT_NODE * node, PT_FOLD_UNION_TA
        prev = col, col = col->next, i++)
     {
       cast = NULL;
-      if (col->type_enum == PT_TYPE_NULL && target[i].type_enum != PT_TYPE_NULL && target[i].data_type != NULL)
+      /* not to an object: a NULL against an object column stays NULL, as the cast of uniting does not take an
+       * object domain either */
+      if (col->type_enum == PT_TYPE_NULL && target[i].type_enum != PT_TYPE_NULL
+	  && target[i].type_enum != PT_TYPE_OBJECT && target[i].data_type != NULL)
 	{
 	  cast = pt_wrap_with_cast_op (parser, col, target[i].type_enum,
 				       target[i].data_type->info.data_type.precision,

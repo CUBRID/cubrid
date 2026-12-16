@@ -6760,6 +6760,7 @@ pt_get_select_query_columns (PARSER_CONTEXT * parser, PT_NODE * create_select, D
   PT_NODE *temp_copy = NULL;
   DB_QUERY_TYPE *qtype = NULL;
   int error = NO_ERROR;
+  bool folded_set_operation;
 
   assert (query_columns != NULL);
 
@@ -6804,9 +6805,10 @@ pt_get_select_query_columns (PARSER_CONTEXT * parser, PT_NODE * create_select, D
    * column of the first operand and take the class of the column left, which CREATE TABLE ... AS SELECT reads the
    * default and the NOT NULL of (CBRD-29062). The folded node names its columns as the set operation did
    * (pt_fold_union_name_columns ()), so the titles are taken from it. */
-  if (qtype != NULL && temp_copy->node_type != create_select->node_type
-      && (create_select->node_type == PT_UNION || create_select->node_type == PT_INTERSECTION
-	  || create_select->node_type == PT_DIFFERENCE))
+  folded_set_operation = (temp_copy->node_type != create_select->node_type
+			  && (create_select->node_type == PT_UNION || create_select->node_type == PT_INTERSECTION
+			      || create_select->node_type == PT_DIFFERENCE));
+  if (qtype != NULL && folded_set_operation)
     {
       db_free_query_format (qtype);
       qtype = NULL;
@@ -6830,6 +6832,21 @@ pt_get_select_query_columns (PARSER_CONTEXT * parser, PT_NODE * create_select, D
       assert (er_errid () != NO_ERROR);
       error = er_errid ();
       goto error_exit;
+    }
+
+  /* The columns of a set operation are not attributes of a class, and CREATE TABLE ... AS SELECT takes no default
+   * and no NOT NULL for them, folded or not: the class of the operand it folded to is not told (CBRD-29062) */
+  if (folded_set_operation)
+    {
+      DB_QUERY_TYPE *column;
+
+      for (column = qtype; column != NULL; column = column->next)
+	{
+	  if (column->spec_name != NULL)
+	    {
+	      free_and_init (column->spec_name);
+	    }
+	}
     }
 
   /* qtype will be freed later */
