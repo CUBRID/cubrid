@@ -93,6 +93,7 @@
 #include "memoize.hpp"
 #include "memory_private_allocator.hpp"
 #include "ftab_set.hpp"
+#include "fault_injection.h"
 
 #if SERVER_MODE && !WINDOWS
 #include "px_parallel.hpp"	/* parallel_query::compute_parallel_degree */
@@ -21579,17 +21580,62 @@ scan_targets:
 		  int error;
 		  int i;
 		  RECDES recdes = RECDES_INITIALIZER;
+		  HEAP_GET_CONTEXT context;
 
-		  /* read lobfile attributes */
-		  scan_code =
-		    heap_get_visible_version (thread_p, oid, class_oid, &recdes, internal_class->scan_cache, PEEK,
-					      NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		  /* Only a row of a subclass gets here: crt_del_lobfile_info holds the subclass's LOB attributes whose
+		   * origin is not the class the DELETE names (pt_to_delete_xasl ()); that class's LOBs come in the select
+		   * list. A DELETE over a class hierarchy locks its rows at select (pt_upd_del_reevaluates_at_force ()
+		   * refuses a flat_entity_list of more than one class), so read the last version, which is the one
+		   * deleted below. The scan cache has the statement's snapshot (qexec_upddel_setup_current_class ()),
+		   * and the version it sees is older when another transaction updated the row and committed while the
+		   * select phase waited for its lock.
+		   * The scan cache does not keep the page fixed after the read, so copy the record into the scan cache
+		   * area. recdes is valid only until locator_attribute_info_force () below reuses that area. */
+		  heap_init_get_context (thread_p, &context, oid, class_oid, &recdes, internal_class->scan_cache, COPY,
+					 NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		  scan_code = heap_get_last_version (thread_p, &context);
+		  heap_clean_get_context (thread_p, &context);
 		  if (scan_code == S_ERROR)
 		    {
 		      GOTO_EXIT_ON_ERROR;
 		    }
-		  if (scan_code == S_SUCCESS)
+		  else if (scan_code == S_DOESNT_EXIST)
 		    {
+		      /* Without MVCC (SA mode) a delete is physical: a row that an earlier row of this statement
+		       * deleted, e.g. through a foreign key cascade, is gone, and the force phase skips it as well
+		       * (locator_delete_force_internal ()). The read left ER_HEAP_UNKNOWN_OBJECT behind. */
+		      er_clear ();
+		    }
+		  else if (scan_code != S_SUCCESS)
+		    {
+		      /* the row is locked, so it is there */
+		      assert (false);
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, OID_AS_ARGS (oid));
+		      GOTO_EXIT_ON_ERROR;
+		    }
+		  else
+		    {
+#if !defined (NDEBUG)
+		      MVCC_REC_HEADER mvcc_header;
+
+		      /* The row is this transaction's to delete: the select phase locked it, or its last version is
+		       * ours. A statement of ours that changed the row released its row lock at its end
+		       * (locator_statement_ends_row_locks ()), and the select phase then passes without a lock when
+		       * another writer waits on our MVCCID (locator_lock_object_unless_ours ()). */
+		      assert (lock_get_object_lock (oid, class_oid) >= X_LOCK
+			      || lock_get_object_lock (class_oid, oid_Root_class_oid) >= X_LOCK
+			      || (or_mvcc_get_header (&recdes, &mvcc_header) == NO_ERROR
+				  && MVCC_IS_HEADER_INSID_NOT_ALL_VISIBLE (&mvcc_header)
+				  && MVCC_IS_REC_INSERTED_BY_ME (thread_p, &mvcc_header)));
+#endif /* !NDEBUG */
+		      if (FI_INSERTED (FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD))
+			{
+			  /* lets a test compact the row's page between the read and the decoding below */
+			  int hold_seconds = 5;
+
+			  (void) FI_TEST_ARG (thread_p, FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD, &hold_seconds,
+					      FI_INIT_STATE);
+			}
 		      error = heap_attrinfo_read_dbvalues (thread_p, oid, &recdes, &crt_del_lobfile_info->attr_info);
 		      if (error != NO_ERROR)
 			{
