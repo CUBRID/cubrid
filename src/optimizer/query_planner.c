@@ -411,6 +411,7 @@ static int qo_examine_merge_join (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BI
 static int qo_examine_hash_join (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BITSET *, BITSET *, BITSET *, BITSET *,
 				 BITSET *, int);
 static bool qo_can_hash_terms (QO_ENV * env, BITSET * terms);
+static bool qo_can_hash_term (PARSER_CONTEXT * parser, PT_NODE * expr);
 static PT_NODE *qo_check_collection_type (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static int qo_examine_correlated_index (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BITSET *, BITSET *, BITSET *,
 					int *);
@@ -13282,55 +13283,80 @@ qo_can_hash_terms (QO_ENV * env, BITSET * terms)
 
   for (int t = bitset_iterate (terms, &iter); t != -1; t = bitset_next_member (&iter))
     {
-      PT_NODE *expr = QO_TERM_PT_EXPR (QO_ENV_TERM (env, t));
+      QO_TERM *term = QO_ENV_TERM (env, t);
 
-      /* a hash join term is an equi-join term or a path term: a comparison of two operands */
-      if (unlikely (expr == NULL || expr->node_type != PT_EXPR || expr->info.expr.arg1 == NULL
-		    || expr->info.expr.arg2 == NULL))
+      /* the answer depends on the term alone, and the join enumeration asks it again for every join of the term */
+      if (!QO_TERM_IS_FLAGED (term, QO_TERM_HASH_CHECKED))
 	{
-	  assert (false);
-	  return false;
-	}
-
-      PT_NODE *left_part = expr->info.expr.arg1;
-      PT_NODE *right_part = pt_eq_right_part (expr);
-
-      /* an OBJECT's values are OIDs on the server */
-      const TP_DOMAIN *domain[2] = {
-	domain_key_value_domain (pt_xasl_node_to_domain (parser, left_part)),
-	domain_key_value_domain (pt_xasl_node_to_domain (parser, right_part))
-      };
-      if (domain[0] == NULL || domain[1] == NULL)
-	{
-	  /* no domain made (pt_xasl_node_to_domain () has set the error): nothing says that they hash alike */
-	  return false;
-	}
-
-      if (TP_DOMAIN_TYPE (domain[0]) == DB_TYPE_VARIABLE || TP_DOMAIN_TYPE (domain[1]) == DB_TYPE_VARIABLE)
-	{
-	  /* a type the bound values fix (an expression of a host variable):
-	   *   - XASL generation fixes a scalar type before it decides the key pair (domain_decide_hash_join_key ())
-	   *   - it does not fix the element domain of a collection (h1.mv - ? = h2.mv), so a term with an operand of a
-	   *     collection type is not known to hash alike */
-	  bool has_collection = false;
-
-	  (void) parser_walk_tree (parser, left_part, qo_skip_subquery, NULL, qo_check_collection_type,
-				   &has_collection);
-	  (void) parser_walk_tree (parser, right_part, qo_skip_subquery, NULL, qo_check_collection_type,
-				   &has_collection);
-	  if (has_collection)
+	  QO_TERM_SET_FLAG (term, QO_TERM_HASH_CHECKED);
+	  if (qo_can_hash_term (parser, QO_TERM_PT_EXPR (term)))
 	    {
-	      return false;
+	      QO_TERM_SET_FLAG (term, QO_TERM_HASHABLE);
 	    }
-	  continue;
 	}
-
-      const TP_DOMAIN *common;
-      if (!domain_hashable_resolve (domain[0], domain[1], &common))
+      if (!QO_TERM_IS_FLAGED (term, QO_TERM_HASHABLE))
 	{
 	  return false;
 	}
     }
+  return true;
+}
+
+/*
+ * qo_can_hash_term () - whether the operands of a hash join term hash alike whenever the term's comparison finds
+ *   them equal
+ *   return: false for a term not known to hash alike
+ *   parser(in): the parser context
+ *   expr(in): the term's expression
+ */
+static bool
+qo_can_hash_term (PARSER_CONTEXT * parser, PT_NODE * expr)
+{
+  /* a hash join term is an equi-join term or a path term: a comparison of two operands */
+  if (unlikely (expr == NULL || expr->node_type != PT_EXPR || expr->info.expr.arg1 == NULL
+		|| expr->info.expr.arg2 == NULL))
+    {
+      assert (false);
+      return false;
+    }
+
+  PT_NODE *left_part = expr->info.expr.arg1;
+  PT_NODE *right_part = pt_eq_right_part (expr);
+
+  /* an OBJECT's values are OIDs on the server */
+  const TP_DOMAIN *domain[2] = {
+    domain_key_value_domain (pt_xasl_node_to_domain (parser, left_part)),
+    domain_key_value_domain (pt_xasl_node_to_domain (parser, right_part))
+  };
+  if (domain[0] == NULL || domain[1] == NULL)
+    {
+      /* no domain made (pt_xasl_node_to_domain () has set the error): nothing says that they hash alike */
+      return false;
+    }
+
+  if (TP_DOMAIN_TYPE (domain[0]) == DB_TYPE_VARIABLE || TP_DOMAIN_TYPE (domain[1]) == DB_TYPE_VARIABLE)
+    {
+      /* a type the bound values fix (an expression of a host variable):
+       *   - XASL generation fixes a scalar type before it decides the key pair (domain_decide_hash_join_key ())
+       *   - it does not fix the element domain of a collection (h1.mv - ? = h2.mv), so a term with an operand of a
+       *     collection type is not known to hash alike */
+      bool has_collection = false;
+
+      (void) parser_walk_tree (parser, left_part, qo_skip_subquery, NULL, qo_check_collection_type, &has_collection);
+      (void) parser_walk_tree (parser, right_part, qo_skip_subquery, NULL, qo_check_collection_type, &has_collection);
+      if (has_collection)
+	{
+	  return false;
+	}
+      return true;
+    }
+
+  const TP_DOMAIN *common;
+  if (!domain_hashable_resolve (domain[0], domain[1], &common))
+    {
+      return false;
+    }
+
   return true;
 }
 

@@ -778,6 +778,8 @@ struct qo_term
 #define QO_TERM_OR_DERIVED_ORIGIN   131072	/* OR-derived restriction an OR-derived key range is paired with */
 #define QO_TERM_MAY_WAIT            262144	/* its evaluation may wait: a stored procedure, a serial, a statistic,
 						 * a table subquery it runs (qo_is_lazy_table_subquery ()) */
+#define QO_TERM_HASH_CHECKED        524288	/* QO_TERM_HASHABLE is decided (qo_can_hash_terms ()) */
+#define QO_TERM_HASHABLE            1048576	/* its operands hash alike when it finds them equal */
 
 #define QO_TERM_IS_FLAGED(t, f)        (QO_TERM_FLAG(t) & (int) (f))
 #define QO_TERM_SET_FLAG(t, f)         QO_TERM_FLAG(t) |= (int) (f)
