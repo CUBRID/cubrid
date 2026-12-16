@@ -17652,6 +17652,11 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   /* move blocks context added into parser's own list to avoid leaking them. */
   parser->string_blocks = context.string_blocks;
+  /* likewise the lists context appended to: when parser's list was empty, only context has the new head. the orphans
+   * (e.g. constants pt_make_regu_constant () copied) are freed by pt_free_orphans () after the execution, and the
+   * folded false queries by parser_free_parser () */
+  parser->orphans = context.orphans;
+  parser->false_queries = context.false_queries;
   /* and keep what context made for later compilations with parser: the histogram copies, and a plan text buffer the
    * subquery made larger -- while parser's own compilation has not started its plan text, which may sit in the old
    * buffer */
