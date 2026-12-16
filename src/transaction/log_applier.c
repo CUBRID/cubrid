@@ -69,6 +69,7 @@
 #include "dbtype.h"
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
 #include "tde.h"
+#include "tcp.h"
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
 #if !defined(WINDOWS)
 #include "heartbeat.h"
@@ -11119,8 +11120,15 @@ la_start_dk_sharing (void)
   pthread_t processing_th;
 
   struct sockaddr_un serveraddr;
+  int error;
 
   fileio_make_ha_sock_name (sock_path, la_Info.log_path, TDE_HA_SOCK_NAME);
+
+  error = css_check_unix_socket_path (sock_path);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   if (access (sock_path, F_OK) == 0)
     {
@@ -11139,7 +11147,7 @@ la_start_dk_sharing (void)
 
   bzero (&serveraddr, sizeof (serveraddr));
   serveraddr.sun_family = AF_UNIX;
-  strcpy (serveraddr.sun_path, sock_path);
+  strncpy_bufsize (serveraddr.sun_path, sock_path);
 
   if (bind (server_sockfd, (struct sockaddr *) &serveraddr, sizeof (serveraddr)) < 0)
     {
