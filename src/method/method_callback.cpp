@@ -767,6 +767,8 @@ send:
       case DB_TYPE_TABLE:
       case DB_TYPE_BLOB:
       case DB_TYPE_CLOB:
+      case DB_TYPE_BFILE:
+      case DB_TYPE_CFILE:
       case DB_TYPE_TIMESTAMPTZ:
       case DB_TYPE_TIMESTAMPLTZ:
       case DB_TYPE_DATETIMETZ:

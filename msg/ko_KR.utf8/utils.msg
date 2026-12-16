@@ -332,12 +332,12 @@ copydb: 데이터베이스 복사.\n\
       --server-name=HOST          서버 호스트 이름; 기본값: 현재 호스트 이름\n\
   -F, --file-path=PATH            데이터베이스가 저장되는 디렉터리 경로; 기본값: 현재 디렉터리\n\
   -L, --log-path=PATH             로그 볼륨이 저장되는 디렉터리 경로; 기본값: <file-path>\n\
-  -B, --lob-base-path=PATH        LOB 파일이 저장되는 디렉토리 경로; 기본값: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    LOB 파일이 저장되는 디렉토리 경로; 기본값: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH 확장 볼륨이 저장되는 디렉터리 경로; 기본값: 데이터베이스 저장 디렉터리 경로 또는 control-file에 주어진 경로\n\
   -i, --control-file=FILE         여러 개의 볼륨들이 각각 저장되는 디렉터리 경로를 지정하는 제어 파일; 기본값: 없음\n\
   -r, --replace                   같은 이름의 데이터베이스가 존재하면 덮어쓰기; 기본값: 덮어쓰기 안함\n\
   -d, --delete-source             복사 후 원본 데이터베이스 삭제; 기본값: 삭제 안함\n\
-      --copy-lob-path             원본 데이터베이스의 LOB 파일 디렉터리 경로를 복사. -B 옵션과 같이 사용할 수 없음; 기본값: 복사 안함\n
+      --copy-lobfile-path         원본 데이터베이스의 LOB 파일 디렉터리 경로를 복사. -B 옵션과 같이 사용할 수 없음; 기본값: 복사 안함\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -366,7 +366,7 @@ createdb: 데이터베이스 생성.\n\
       --comment=COMMENT               데이터베이스에 관한 설명; 기본값: 없음\n\
   -F, --file-path=PATH                데이터베이스가 생성되는 디렉터리 경로; 기본값: 현재 디렉터리\n\
   -L, --log-path=PATH                 로그 볼륨이 저장되는 디렉터리 경로; 기본값: <file-path>\n\
-  -B, --lob-base-path=PATH            LOB 파일이 저장되는 디렉터리 경로; 기본값: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        LOB 파일이 저장되는 디렉터리 경로; 기본값: <file-path>/lobfile\n\
       --server-name=HOST              서버 호스트 이름; 기본값: 현재 호스트\n\
   -r, --replace                       같은 이름의 데이터베이스가 존재하면 덮어쓰기; 기본값: 덮어쓰기 안함\n\
       --more-volume-file=FILE         추가로 확장될 볼륨에 대한 제어 파일\n\
@@ -532,7 +532,11 @@ loaddb: 데이터베이스에 객체 및 스키마 적재\n\
                                  CUBRID 11.2 전 버전에서 생성된 파일을 불러오기 위함.\n\
       --schema-file-list=FILE    이 파일의 내용은 loaddb에서 사용할 스키마 파일 이름 목록이다.\n\
                                  loaddb는 위에서부터 순차적으로 실행된다.\n\
-                                 경고: -s 옵션과 함께 사용 할 수 없습니다.\n
+                                 경고: -s 옵션과 함께 사용 할 수 없습니다.\n\
+      --repartitioning[=LIST]    데이터 파일의 파티션 행을 데이터베이스의 해당 테이블에 적재하여\n\
+                                 그 테이블의 파티션으로 다시 분배한다. 모든 테이블에 적용하거나,\n\
+                                 --repartitioning=LIST로 쉼표로 구분한 LIST의 테이블과\n\
+                                 파티션 이름(TABLE__p__PARTITION)에만 적용한다.\n
 
 
 128 이 빌드가 읽을 수 없는 바이너리 형식으로 기록된 오브젝트 파일입니다: 형식 버전 %1$d, %2$d 비트, 바이트 순서 %3$d 이며, 이 빌드는 형식 버전 %4$d 또는 %5$d, %6$d 비트, 바이트 순서 %7$d 를 읽을 수 있습니다.\n
@@ -1221,6 +1225,7 @@ $set 53 MSGCAT_UTIL_SET_RESTORESLAVE
 21 데이터베이스 복원이 완료되었으나, 관련 정보 초기화 실패했습니다. (데이터베이스 생성 시간='%1$s', 페이지=%2$lld, 오프셋=%3$d)\n
 22 데이터베이스나 호스트가 HA 구성되어 있지 않습니다.\n
 23 유효하지 않은 백업 소스 노드 값 '%1$s' 입니다.\n
+24 경고: db_ha_apply_info에 마스터 '%1$s'의 행이 없습니다. applylogdb가 복사된 로그의 끝부터 반영하므로, 백업 뒤 그 시점까지 마스터에서 바뀐 내용은 반영되지 않습니다.\n
 60 \
 restoreslave: 슬레이브 데이터베이스 복원.\n\
 usage: %1$s restoreslave [옵션] database-name\n\
