@@ -351,6 +351,7 @@ struct heap_operation_context
   LOG_LSA supp_redo_lsa;
 
   /* Performance stat dump. */
+  PERF_UTIME_TRACKER time_track_buf;
   PERF_UTIME_TRACKER *time_track;
 };
 

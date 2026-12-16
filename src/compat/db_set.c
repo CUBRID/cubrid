@@ -74,9 +74,6 @@ DB_SET *
 db_set_create (MOP classop, const char *name)
 {
   DB_SET *set;
-#if !defined(SERVER_MODE)
-  int error = NO_ERROR;
-#endif
 
   CHECK_CONNECT_NULL ();
 
@@ -92,7 +89,7 @@ db_set_create (MOP classop, const char *name)
 	  att = classobj_find_attribute (class_, name, 0);
 	  if (att == NULL)
 	    {
-	      ERROR_SET1 (error, ER_OBJ_INVALID_ATTRIBUTE, name);
+	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ATTRIBUTE, 1, name);
 	    }
 	  else
 	    {
@@ -110,7 +107,7 @@ db_set_create (MOP classop, const char *name)
 		}
 	      else
 		{
-		  ERROR_SET1 (error, ER_OBJ_DOMAIN_CONFLICT, name);
+		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, name);
 		}
 	    }
 	}
@@ -136,9 +133,6 @@ DB_SET *
 db_set_create_basic (MOP classop, const char *name)
 {
   DB_SET *set;
-#if !defined(SERVER_MODE)
-  int error = NO_ERROR;
-#endif
 
   CHECK_CONNECT_NULL ();
 
@@ -158,7 +152,7 @@ db_set_create_basic (MOP classop, const char *name)
 	  att = classobj_find_attribute (class_, name, 0);
 	  if (att == NULL)
 	    {
-	      ERROR_SET1 (error, ER_OBJ_INVALID_ATTRIBUTE, name);
+	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ATTRIBUTE, 1, name);
 	    }
 	  else
 	    {
@@ -168,7 +162,7 @@ db_set_create_basic (MOP classop, const char *name)
 		}
 	      else
 		{
-		  ERROR_SET1 (error, ER_OBJ_DOMAIN_CONFLICT, name);
+		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, name);
 		}
 	    }
 	}
@@ -194,9 +188,6 @@ DB_SET *
 db_set_create_multi (MOP classop, const char *name)
 {
   DB_SET *set;
-#if !defined(SERVER_MODE)
-  int error = NO_ERROR;
-#endif
 
   CHECK_CONNECT_NULL ();
 
@@ -216,7 +207,7 @@ db_set_create_multi (MOP classop, const char *name)
 	  att = classobj_find_attribute (class_, name, 0);
 	  if (att == NULL)
 	    {
-	      ERROR_SET1 (error, ER_OBJ_INVALID_ATTRIBUTE, name);
+	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ATTRIBUTE, 1, name);
 	    }
 	  else
 	    {
@@ -226,7 +217,7 @@ db_set_create_multi (MOP classop, const char *name)
 		}
 	      else
 		{
-		  ERROR_SET1 (error, ER_OBJ_DOMAIN_CONFLICT, name);
+		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, name);
 		}
 	    }
 	}
@@ -254,9 +245,6 @@ DB_SET *
 db_seq_create (MOP classop, const char *name, int size)
 {
   DB_SET *set;
-#if !defined(SERVER_MODE)
-  int error = NO_ERROR;
-#endif
 
   CHECK_CONNECT_NULL ();
 
@@ -276,7 +264,7 @@ db_seq_create (MOP classop, const char *name, int size)
 	  att = classobj_find_attribute (class_, name, 0);
 	  if (att == NULL)
 	    {
-	      ERROR_SET1 (error, ER_OBJ_INVALID_ATTRIBUTE, name);
+	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ATTRIBUTE, 1, name);
 	    }
 	  else
 	    {
@@ -286,7 +274,7 @@ db_seq_create (MOP classop, const char *name, int size)
 		}
 	      else
 		{
-		  ERROR_SET1 (error, ER_OBJ_DOMAIN_CONFLICT, name);
+		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, name);
 		}
 	    }
 	}

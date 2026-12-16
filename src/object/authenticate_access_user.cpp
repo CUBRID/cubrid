@@ -569,7 +569,6 @@ au_is_user_group_member (MOP group_user, MOP user)
 {
   DB_SET *groups;
   DB_VALUE group_user_val;
-  int error = NO_ERROR;
   int save;
 
   db_make_null (&group_user_val);

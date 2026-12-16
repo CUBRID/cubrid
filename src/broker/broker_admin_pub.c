@@ -1584,7 +1584,6 @@ admin_getid_cmd (int master_shm_id, int argc, const char **argv)
 {
   int i, error, optchar;
   int br_index, buf_len;
-  int appl_server_shm_id;
   int shard_key_id;
   bool full_info_flag = false;
   const char *shard_key;
@@ -1691,8 +1690,6 @@ admin_getid_cmd (int master_shm_id, int argc, const char **argv)
       return 0;
     }
 
-  appl_server_shm_id = br_info_p->appl_server_shm_id;
-
   shm_proxy_p = (T_SHM_PROXY *) uw_shm_open (br_info_p->proxy_shm_id, SHM_PROXY, SHM_MODE_ADMIN);
 
   if (shm_proxy_p == NULL)
@@ -1761,16 +1758,9 @@ admin_getid_cmd (int master_shm_id, int argc, const char **argv)
   /* SHARD KEY CONFIG */
   if (full_info_flag == true)
     {
-      buf_len = 0;
-      buf_len += sprintf (buf + buf_len, " MODULAR : %d, ", shm_proxy_p->shard_key_modular);
-      buf_len +=
-	sprintf (buf + buf_len, "LIBRARY_NAME : %s, ",
-		 (shm_proxy_p->shard_key_library_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_library_name);
-      buf_len +=
-	sprintf (buf + buf_len, "FUNCTION_NAME : %s ",
-		 (shm_proxy_p->shard_key_function_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_function_name);
-      buf_len += sprintf (buf + buf_len, "\n");
-      printf ("%s", buf);
+      printf (" MODULAR : %d, LIBRARY_NAME : %s, FUNCTION_NAME : %s \n", shm_proxy_p->shard_key_modular,
+	      (shm_proxy_p->shard_key_library_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_library_name,
+	      (shm_proxy_p->shard_key_function_name[0] == 0) ? "NOT DEFINED" : shm_proxy_p->shard_key_function_name);
     }
 
   /* RANGE STATISTICS */

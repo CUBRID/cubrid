@@ -217,12 +217,11 @@ namespace cubmethod
     assert (attr_names.size() == attr_values.size());
 
     DB_VALUE *attr_val = NULL;
-    int i = 0;
 
     for (int i = 0; i < (int) attr_names.size(); i++)
       {
 	const char *attr_name = attr_names[i].c_str ();
-	char attr_type = get_attr_type (obj, attr_name);
+	(void) get_attr_type (obj, attr_name);
 	attr_val = &attr_values[i];
 
 	error = dbt_put (otmpl, attr_name, attr_val);
@@ -405,7 +404,7 @@ namespace cubmethod
     short dummy2;
     char dummy3;
     DB_TYPE elem_type = (DB_TYPE) get_set_domain (domain, dummy1, dummy2, dummy3);
-    DB_DOMAIN *elem_domain = db_domain_set (domain);
+    (void) db_domain_set (domain);
     if (elem_type <= 0)
       {
 	m_error_ctx.set_error (METHOD_CALLBACK_ER_COLLECTION_DOMAIN, NULL, __FILE__, __LINE__);

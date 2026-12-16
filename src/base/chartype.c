@@ -46,15 +46,6 @@
 #define CP_UEXT   (CHAR_PROP_ISO8859_UPPER)
 #define CP_LEXT   (CHAR_PROP_ISO8859_LOWER)
 
-/* Specialized for ISO 8859-1 */
-static const int A_GRAVE_ACCENT = 192;
-static const int MULT_ISO8859 = 215;
-static const int CAPITAL_THORN = 222;
-
-static const int a_GRAVE_ACCENT = 224;
-static const int DIV_ISO8859 = 247;
-static const int SMALL_THORN = 254;
-
 /* *INDENT-OFF* */
 static const unsigned char char_upper_mapper[256] = {
 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,

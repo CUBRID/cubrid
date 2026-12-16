@@ -83,7 +83,6 @@ static int send_for_server_downtime (CSS_CONN_ENTRY * conn);
 static int return_integer_data (CSS_CONN_ENTRY * conn, unsigned short request_id);
 static int send_for_request_count (CSS_CONN_ENTRY * conn);
 static void process_status_query (CSS_CONN_ENTRY * conn, int server_type, char **server_info);
-static void process_master_kill (CSS_CONN_ENTRY * conn);
 static void process_master_stop_shutdown (CSS_CONN_ENTRY * conn);
 static void process_master_shutdown (CSS_CONN_ENTRY * conn, int minutes);
 static void process_slave_kill (CSS_CONN_ENTRY * conn, char *slave_name, int minutes, int pid);
@@ -329,7 +328,7 @@ static void
 process_status_query (CSS_CONN_ENTRY * conn, int server_type, char **server_info)
 {
   int buffer_size;
-  int server_count, requests_serviced;
+  int server_count;
   char *buffer1 = NULL, *buffer2 = NULL;
   unsigned short rid1, rid2, rid3, rid4;
 
@@ -359,7 +358,7 @@ process_status_query (CSS_CONN_ENTRY * conn, int server_type, char **server_info
     return;
 
   return_string (conn, rid1, &buffer1, &buffer_size);
-  requests_serviced = return_integer_data (conn, rid2);
+  (void) return_integer_data (conn, rid2);
   server_count = return_integer_data (conn, rid3);
 
   if (server_count)
@@ -378,20 +377,6 @@ process_status_query (CSS_CONN_ENTRY * conn, int server_type, char **server_info
 
   free_and_init (buffer1);
   free_and_init (buffer2);
-}
-
-/*
- * process_master_kill() - send request to kill master
- *   return: none
- *   conn(in): connection info
- */
-static void
-process_master_kill (CSS_CONN_ENTRY * conn)
-{
-  while (send_request_no_args (conn, KILL_MASTER_SERVER) != 0)
-    {
-      ;				/* wait to master kill */
-    }
 }
 
 /*

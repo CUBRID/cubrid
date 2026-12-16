@@ -531,7 +531,6 @@ namespace cubregex
 
 		/* match */
 		match_pos = match_result.position ();
-		size_t match_length = match_result.length ();
 		if (n == occurrence)
 		  {
 		    out = match_result.format (out, repl_wstring);

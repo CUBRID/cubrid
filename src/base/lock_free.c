@@ -34,12 +34,18 @@
 #include "memory_wrapper.hpp"
 
 #if !defined(SERVER_MODE)
+static inline int
+lf_noop_pthread_mutex_lock (const pthread_mutex_t * mutex)
+{
+  (void) mutex;
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)   0
+#define pthread_mutex_lock(a)   lf_noop_pthread_mutex_lock ((a))
 #define pthread_mutex_trylock(a)   0
-#define pthread_mutex_unlock(a)
-static int rv;
+#define pthread_mutex_unlock(a) ((void) (a))
 #endif /* not SERVER_MODE */
 
 /*
@@ -82,6 +88,7 @@ static bool tran_systems_initialized = false;
 #pragma warning (disable : 4197)
 #endif
 
+#if defined (UNITTEST_LF)
 static INT64 lf_hash_size = 0;
 
 static INT64 lf_inserts = 0;
@@ -112,7 +119,6 @@ static INT64 lf_claims_temp = 0;
 static INT64 lf_transports = 0;
 static INT64 lf_temps = 0;
 
-#if defined (UNITTEST_LF)
 #define LF_UNITTEST_INC(lf_stat, incval) ATOMIC_INC_64 (lf_stat, incval)
 #else /* !UNITTEST_LF */
 #define LF_UNITTEST_INC(lf_stat, incval)
@@ -195,7 +201,6 @@ int
 lf_tran_system_init (LF_TRAN_SYSTEM * sys, int max_threads)
 {
   int i;
-  int error = NO_ERROR;
 
   assert (sys != NULL);
 
@@ -1098,7 +1103,6 @@ lf_io_list_find (void **list_p, void *key, LF_ENTRY_DESCRIPTOR * edesc, void **e
   pthread_mutex_t *entry_mutex;
   void **curr_p;
   void *curr;
-  int rv;
 
   assert (list_p != NULL && edesc != NULL);
   assert (key != NULL && entry != NULL);
@@ -1119,7 +1123,7 @@ lf_io_list_find (void **list_p, void *key, LF_ENTRY_DESCRIPTOR * edesc, void **e
 	    {
 	      /* entry has a mutex protecting it's members; lock it */
 	      entry_mutex = (pthread_mutex_t *) OF_GET_PTR (curr, edesc->of_mutex);
-	      rv = pthread_mutex_lock (entry_mutex);
+	      pthread_mutex_lock (entry_mutex);
 	    }
 
 	  (*entry) = curr;
@@ -1153,7 +1157,6 @@ lf_io_list_find_or_insert (void **list_p, void *new_entry, LF_ENTRY_DESCRIPTOR *
   void **curr_p;
   void *curr;
   void *key;
-  int rv;
 
   assert (list_p != NULL && edesc != NULL);
   assert (new_entry != NULL && entry != NULL);
@@ -1181,7 +1184,7 @@ restart_search:
 		{
 		  /* entry has a mutex protecting it's members; lock it */
 		  entry_mutex = (pthread_mutex_t *) OF_GET_PTR (curr, edesc->of_mutex);
-		  rv = pthread_mutex_lock (entry_mutex);
+		  pthread_mutex_lock (entry_mutex);
 		}
 
 	      (*entry) = curr;
@@ -1200,7 +1203,7 @@ restart_search:
 	    {
 	      /* entry has a mutex protecting it's members; lock it */
 	      entry_mutex = (pthread_mutex_t *) OF_GET_PTR ((*entry), edesc->of_mutex);
-	      rv = pthread_mutex_lock (entry_mutex);
+	      pthread_mutex_lock (entry_mutex);
 	    }
 
 	  /* attempt an add */
@@ -1243,7 +1246,6 @@ lf_list_find (LF_TRAN_ENTRY * tran, void **list_p, void *key, int *behavior_flag
   pthread_mutex_t *entry_mutex;
   void **curr_p;
   void *curr;
-  int rv;
 
   assert (tran != NULL);
   assert (list_p != NULL && edesc != NULL);
@@ -1268,7 +1270,7 @@ restart_search:
 	    {
 	      /* entry has a mutex protecting it's members; lock it */
 	      entry_mutex = (pthread_mutex_t *) OF_GET_PTR (curr, edesc->of_mutex);
-	      rv = pthread_mutex_lock (entry_mutex);
+	      pthread_mutex_lock (entry_mutex);
 
 	      if (ADDR_HAS_MARK (OF_GET_PTR_DEREF (curr, edesc->of_next)))
 		{
@@ -1371,7 +1373,7 @@ lf_list_insert_internal (LF_TRAN_ENTRY * tran, void **list_p, void *key, int *be
   entry_mutex = (pthread_mutex_t *) OF_GET_PTR (tolock, edesc->of_mutex); \
   tran->locked_mutex_line = __LINE__; \
   tran->locked_mutex = entry_mutex; \
-  rv = pthread_mutex_lock (entry_mutex)
+  pthread_mutex_lock (entry_mutex)
 
   /* Unlock current entry (if it was locked). */
 #define LF_UNLOCK_ENTRY() \
@@ -1397,7 +1399,7 @@ lf_list_insert_internal (LF_TRAN_ENTRY * tran, void **list_p, void *key, int *be
   assert (entry_mutex == NULL); \
   /* entry has a mutex protecting it's members; lock it */ \
   entry_mutex = (pthread_mutex_t *) OF_GET_PTR (tolock, edesc->of_mutex); \
-  rv = pthread_mutex_lock (entry_mutex)
+  pthread_mutex_lock (entry_mutex)
 
   /* Unlock current entry (if it was locked). */
 #define LF_UNLOCK_ENTRY() \
@@ -1416,7 +1418,6 @@ lf_list_insert_internal (LF_TRAN_ENTRY * tran, void **list_p, void *key, int *be
   pthread_mutex_t *entry_mutex = NULL;	/* Locked entry mutex when not NULL */
   void **curr_p;
   void *curr;
-  int rv;
   bool is_tran_started = false;
 
   assert (tran != NULL);
@@ -1710,7 +1711,7 @@ lf_list_delete (LF_TRAN_ENTRY * tran, void **list_p, void *key, void *locked_ent
   assert (tran->locked_mutex == NULL); \
   tran->locked_mutex = entry_mutex; \
   tran->locked_mutex_line = __LINE__; \
-  rv = pthread_mutex_lock (entry_mutex)
+  pthread_mutex_lock (entry_mutex)
 
   /* Force unlocking current entry (it is expected to be locked). */
 #define LF_UNLOCK_ENTRY_FORCE() \
@@ -1727,7 +1728,7 @@ lf_list_delete (LF_TRAN_ENTRY * tran, void **list_p, void *key, void *locked_ent
   assert (entry_mutex == NULL); \
   /* entry has a mutex protecting it's members; lock it */ \
   entry_mutex = (pthread_mutex_t *) OF_GET_PTR (tolock, edesc->of_mutex); \
-  rv = pthread_mutex_lock (entry_mutex)
+  pthread_mutex_lock (entry_mutex)
 
   /* Force unlocking current entry (it is expected to be locked). */
 #define LF_UNLOCK_ENTRY_FORCE() \
@@ -1739,7 +1740,6 @@ lf_list_delete (LF_TRAN_ENTRY * tran, void **list_p, void *key, void *locked_ent
   pthread_mutex_t *entry_mutex = NULL;
   void **curr_p, **next_p;
   void *curr, *next;
-  int rv;
   bool is_tran_started = false;
 
   /* reset success flag */
@@ -1904,6 +1904,7 @@ restart_search:
 
   /* search yielded no result so no delete was performed */
   LF_END_TRAN_FORCE ();
+  (void) is_tran_started;
   return NO_ERROR;
 
 #undef LF_START_TRAN_FORCE
@@ -2301,7 +2302,7 @@ lf_hash_clear (LF_TRAN_ENTRY * tran, LF_HASH_TABLE * table)
   void **old_buckets, *curr, **next_p, *next;
   void *ret_head = NULL, *ret_tail = NULL;
   pthread_mutex_t *mutex_p;
-  int rv, i, ret_count = 0;
+  int i, ret_count = 0;
 
   assert (tran != NULL && table != NULL && table->freelist != NULL);
   edesc = table->entry_desc;
@@ -2312,7 +2313,7 @@ lf_hash_clear (LF_TRAN_ENTRY * tran, LF_HASH_TABLE * table)
 #endif /* UNITTEST_LF */
 
   /* lock mutex */
-  rv = pthread_mutex_lock (&table->backbuffer_mutex);
+  pthread_mutex_lock (&table->backbuffer_mutex);
 
   /* swap bucket pointer with current backbuffer */
   do
@@ -2357,7 +2358,7 @@ lf_hash_clear (LF_TRAN_ENTRY * tran, LF_HASH_TABLE * table)
 	    {
 	      mutex_p = (pthread_mutex_t *) OF_GET_PTR (curr, edesc->of_mutex);
 
-	      rv = pthread_mutex_lock (mutex_p);
+	      pthread_mutex_lock (mutex_p);
 	      pthread_mutex_unlock (mutex_p);
 
 	      /* there should be only one mutex lock-unlock per entry per access via bucket array, so locking/unlocking
@@ -2500,10 +2501,9 @@ lf_hash_iterate (LF_HASH_TABLE_ITERATOR * it)
 	  if (edesc->using_mutex)
 	    {
 	      pthread_mutex_t *mx;
-	      int rv;
 
 	      mx = (pthread_mutex_t *) OF_GET_PTR (it->curr, edesc->of_mutex);
-	      rv = pthread_mutex_lock (mx);
+	      pthread_mutex_lock (mx);
 
 	      if (ADDR_HAS_MARK (OF_GET_PTR_DEREF (it->curr, edesc->of_next)))
 		{

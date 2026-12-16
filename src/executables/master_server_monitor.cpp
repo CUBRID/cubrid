@@ -153,8 +153,6 @@ server_monitor::remove_server_entry (const std::string &server_name)
 void
 server_monitor::revive_server (const std::string &server_name, int pid)
 {
-  int error_code;
-
   // Unacceptable revive time difference is set to be 120 seconds
   // as the timediff of server restart mechanism of heartbeat.
   constexpr int SERVER_MONITOR_UNACCEPTABLE_REVIVE_TIMEDIFF_IN_SECS = 120;
@@ -321,7 +319,6 @@ server_monitor::try_revive_server (const std::string &exec_path, char *const *ar
 void
 server_monitor::shutdown_server (const std::string &server_name)
 {
-  int rv;
   auto entry = m_server_entry_map.find (server_name);
 
   if (entry != m_server_entry_map.end ())

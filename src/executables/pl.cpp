@@ -109,7 +109,6 @@ static void pl_signal_handler (int sig);
 #endif
 
 static bool is_signal_handling = false;
-static char executable_path[PATH_MAX];
 
 static std::string command;
 static std::string db_name;

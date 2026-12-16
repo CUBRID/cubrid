@@ -1377,7 +1377,7 @@ int
 csect_exit_critical_section (THREAD_ENTRY * thread_p, SYNC_CRITICAL_SECTION * csect)
 {
   int error_code = NO_ERROR;
-  bool ww, wr, wp;
+  bool ww, wp;
 
   assert (csect != NULL);
 
@@ -1443,7 +1443,6 @@ csect_exit_critical_section (THREAD_ENTRY * thread_p, SYNC_CRITICAL_SECTION * cs
    */
   ww = (csect->waiting_writers > 0 && csect->rwlock == 0 && csect->owner == thread_id_t ());
   wp = (csect->waiting_writers > 0 && csect->rwlock == 0 && csect->owner != thread_id_t ());
-  wr = (csect->waiting_writers == 0);
 
   /* wakeup a waiting writer first. Otherwise wakeup all readers. */
   if (wp == true)
@@ -2513,6 +2512,7 @@ sync_deallocate_sync_stats (SYNC_STATS * stats)
   pthread_mutex_unlock (&sync_Stats_lock);
 
   assert (found == true);
+  (void) found;
 
   return NO_ERROR;
 }

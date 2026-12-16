@@ -61,6 +61,7 @@ extern SYNC_RWLOCK css_Rwlock_active_conn_anchor;
     { \
       (r) = rwlock_write_lock (CSS_RWLOCK_ACTIVE_CONN_ANCHOR); \
       assert ((r) == NO_ERROR); \
+      (void) (r); \
     } \
   while (0)
 
@@ -69,6 +70,7 @@ extern SYNC_RWLOCK css_Rwlock_active_conn_anchor;
     { \
       (r) = rwlock_write_unlock (CSS_RWLOCK_ACTIVE_CONN_ANCHOR); \
       assert ((r) == NO_ERROR); \
+      (void) (r); \
     } \
   while (0)
 
@@ -77,6 +79,7 @@ extern SYNC_RWLOCK css_Rwlock_active_conn_anchor;
     { \
       (r) = rwlock_read_lock (CSS_RWLOCK_ACTIVE_CONN_ANCHOR); \
       assert ((r) == NO_ERROR); \
+      (void) (r); \
     } \
   while (0)
 
@@ -85,6 +88,7 @@ extern SYNC_RWLOCK css_Rwlock_active_conn_anchor;
     { \
       (r) = rwlock_read_unlock (CSS_RWLOCK_ACTIVE_CONN_ANCHOR); \
       assert ((r) == NO_ERROR); \
+      (void) (r); \
     } \
   while (0)
 
@@ -98,6 +102,7 @@ extern SYNC_RWLOCK css_Rwlock_free_conn_anchor;
     { \
       (r) = rwlock_write_lock (CSS_RWLOCK_FREE_CONN_ANCHOR); \
       assert ((r) == NO_ERROR); \
+      (void) (r); \
     } \
   while (0)
 
@@ -106,6 +111,7 @@ extern SYNC_RWLOCK css_Rwlock_free_conn_anchor;
     { \
       (r) = rwlock_write_unlock (CSS_RWLOCK_FREE_CONN_ANCHOR); \
       assert ((r) == NO_ERROR); \
+      (void) (r); \
     } \
   while (0)
 
@@ -114,6 +120,7 @@ extern SYNC_RWLOCK css_Rwlock_free_conn_anchor;
     { \
       (r) = rwlock_read_lock (CSS_RWLOCK_FREE_CONN_ANCHOR); \
       assert ((r) == NO_ERROR); \
+      (void) (r); \
     } \
   while (0)
 
@@ -122,6 +129,7 @@ extern SYNC_RWLOCK css_Rwlock_free_conn_anchor;
     { \
       (r) = rwlock_read_unlock (CSS_RWLOCK_FREE_CONN_ANCHOR); \
       assert ((r) == NO_ERROR); \
+      (void) (r); \
     } \
   while (0)
 

@@ -499,14 +499,6 @@ set_source_files_properties(${BISON_loader_grammar_OUTPUTS} PROPERTIES GENERATED
 set_source_files_properties(${FLEX_loader_lexer_OUTPUTS} PROPERTIES GENERATED true)
 set_source_files_properties(${PROBES_OBJECT} PROPERTIES EXTERNAL_OBJECT true GENERATED true)
 
-if(UNIX)
-  set_source_files_properties(${BASE_DIR}/json_builder.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json_allocator.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json_path.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json_types_internal.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-endif(UNIX)
-
 SET_SOURCE_FILES_PROPERTIES(
   ${EXECUTABLES_DIR}/compactdb_cl.c
   ${EXECUTABLES_DIR}/compactdb_common.c
@@ -619,7 +611,9 @@ function(cubrid_add_cs_library target)
   set_target_properties(${target} PROPERTIES SOVERSION "${CUBRID_MAJOR_VERSION}.${CUBRID_MINOR_VERSION}")
 
   target_compile_definitions(${target} PRIVATE CS_MODE CUBRID_EXPORTING ${COMMON_DEFS})
-  target_include_directories(${target} PRIVATE ${FLEX_INCLUDE_DIRS} ${EP_INCLUDES})
+  target_include_directories(${target} PRIVATE ${FLEX_INCLUDE_DIRS})
+  # Mark 3rdparty headers as SYSTEM so RapidJSON's '#pragma GCC diagnostic' (affected by -DGCC) does not trigger -Wunknown-pragmas.
+  target_include_directories(${target} SYSTEM PRIVATE ${EP_INCLUDES})
   if(UNIX)
     target_link_libraries(${target} LINK_PRIVATE -Wl,-whole-archive ${EP_LIBS} -Wl,-no-whole-archive)
     target_link_libraries(${target} PUBLIC stdc++fs)
@@ -683,10 +677,13 @@ if(WIN32)
 endif(WIN32)
 
 # lea_heap.c includes the unmodified 3rd party dlmalloc (malloc_2_8_3.c), which uses
-# the GNU null pointer arithmetic extension. Do not edit that file; silence the
-# diagnostic for this one translation unit instead.
+# the GNU null pointer arithmetic extension and unused expression statements in macros.
+# Do not edit malloc_2_8_3.c; silence the diagnostics for this one translation unit instead.
+if(UNIX)
+  set_property(SOURCE ${HEAPLAYERS_DIR}/lea_heap.c APPEND PROPERTY COMPILE_OPTIONS "-Wno-unused-value")
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set_source_files_properties(${HEAPLAYERS_DIR}/lea_heap.c PROPERTIES COMPILE_OPTIONS "-Wno-gnu-null-pointer-arithmetic")
+  set_property(SOURCE ${HEAPLAYERS_DIR}/lea_heap.c APPEND PROPERTY COMPILE_OPTIONS "-Wno-gnu-null-pointer-arithmetic")
 endif()
 
 # The Bison generated load_grammar.hpp declares a copy assignment operator for

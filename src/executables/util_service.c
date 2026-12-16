@@ -290,8 +290,8 @@ static int process_gateway (int command_type, int argc, const char **argv, bool 
 static int process_manager (int command_type, bool process_window_service);
 static int process_pl (int command_type, int argc, const char **argv, bool show_usage, bool suppress_message,
 		       bool process_window_service, bool ha_mode);
-static int process_pl_restart (const char *db_name, bool suppress_message, bool process_window_service);
-static int process_pl_status (const char *db_name, bool suppress_message);
+static int process_pl_restart (const char *db_name, bool suppress_message);
+static int process_pl_status (const char *db_name);
 static int process_heartbeat (int command_type, int argc, const char **argv);
 static int process_heartbeat_start (HA_CONF * ha_conf, int argc, const char **argv);
 static int process_heartbeat_stop (HA_CONF * ha_conf, int argc, const char **argv);
@@ -1468,7 +1468,6 @@ get_server_names (const char *type, char **name_buffer)
       return;
     }
 
-  int offset = 0;
   /* *INDENT-OFF* */
   std::string delimiter = " ";
   std::string result;
@@ -2718,7 +2717,7 @@ is_manager_running (unsigned int sleep_time)
 static int
 process_manager (int command_type, bool process_window_service)
 {
-  int cub_manager, status = NO_ERROR;
+  int status = NO_ERROR;
   char cub_manager_path[PATH_MAX];
   UTIL_MANAGER_SERVER_STATUS_E manager_status;
   struct stat stbuf;
@@ -2760,7 +2759,7 @@ process_manager (int command_type, bool process_window_service)
 	  else
 	    {
 	      const char *args[] = { UTIL_CUB_MANAGER_NAME, COMMAND_TYPE_START, NULL };
-	      cub_manager = proc_execute (UTIL_CUB_MANAGER_NAME, args, false, false, false, NULL);
+	      (void) proc_execute (UTIL_CUB_MANAGER_NAME, args, false, false, false, NULL);
 	    }
 
 	  status = (is_manager_running (1) == MANAGER_SERVER_RUNNING) ? NO_ERROR : ER_GENERIC_ERROR;
@@ -2834,7 +2833,6 @@ static UTIL_PL_SERVER_STATUS_E
 is_pl_running (const char *server_name)
 {
   static const char PING_CMD[] = " ping ";
-  static const int PING_CMD_LEN = sizeof (PING_CMD);
 
   FILE *input = NULL;
   char buf[PATH_MAX] = { 0 };
@@ -3041,8 +3039,14 @@ process_pl (int command_type, int argc, const char **argv, bool show_usage, bool
     }
   else				/* cubrid pl command */
     {
-      buf = (char *) calloc (sizeof (char), buf_size);
-      strncpy (buf, argv[0], buf_size);
+      size_t arg_len;
+      buf = (char *) calloc (buf_size, sizeof (char));
+      if (buf != NULL && buf_size > 0)
+	{
+	  arg_len = strnlen (argv[0], buf_size - 1);
+	  memcpy (buf, argv[0], arg_len);
+	  buf[arg_len] = '\0';
+	}
     }
 
   if (command_type != STATUS && buf == NULL)
@@ -5241,7 +5245,6 @@ process_heartbeat (int command_type, int argc, const char **argv)
       break;
     }
 
-ret:
   util_free_ha_conf (&ha_conf);
   return status;
 #else /* !WINDOWS */
@@ -5295,7 +5298,6 @@ load_properties (void)
   bool gateway_flag = false;
   bool manager_flag = false;
   bool heartbeat_flag = false;
-  bool pl_flag = false;
 
   char *value = NULL;
 

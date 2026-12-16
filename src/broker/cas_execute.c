@@ -193,7 +193,6 @@ static int cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitiv
 static int dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_col_size,
 			     char column_type_flag);
 static void dbobj_to_casobj (DB_OBJECT * obj, T_OBJECT * cas_obj);
-static void casobj_to_dbobj (T_OBJECT * cas_obj, DB_OBJECT ** obj);
 static void dblob_to_caslob (DB_VALUE * lob, T_LOB_HANDLE * cas_lob);
 static void caslob_to_dblob (T_LOB_HANDLE * cas_lob, DB_VALUE * lob);
 static int get_attr_name (DB_OBJECT * obj, char ***ret_attr_name);
@@ -222,7 +221,6 @@ static int fetch_constraint (T_SRV_HANDLE *, int, int, char, int, T_NET_BUF *, T
 static int fetch_trigger (T_SRV_HANDLE *, int, int, char, int, T_NET_BUF *, T_REQ_INFO *);
 static int fetch_privilege (T_SRV_HANDLE *, int, int, char, int, T_NET_BUF *, T_REQ_INFO *);
 static int fetch_foreign_keys (T_SRV_HANDLE *, int, int, char, int, T_NET_BUF *, T_REQ_INFO *);
-static int fetch_not_supported (T_SRV_HANDLE *, int, int, char, int, T_NET_BUF *, T_REQ_INFO *);
 
 static void add_res_data_bytes (T_NET_BUF * net_buf, const char *str, int size, unsigned char ext_type, int *net_size);
 static void add_res_data_string (T_NET_BUF * net_buf, const char *str, int size, unsigned char ext_type,
@@ -296,7 +294,6 @@ static void sch_append_name_condition (char **sql_p, int *avail_size, const char
 static short constraint_dbtype_to_castype (int db_const_type);
 
 static T_PREPARE_CALL_INFO *make_prepare_call_info (int num_args, int is_first_out);
-static void prepare_call_info_dbval_clear (T_PREPARE_CALL_INFO * call_info);
 static int fetch_call (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 #define check_class_chn(s) 0
 static int get_client_result_cache_lifetime (DB_SESSION * session, int stmt_id);
@@ -1604,7 +1601,6 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
   int is_first_out = 0;
   char *tmp;
   int result_cache_lifetime;
-  PT_NODE *statement = NULL;
 
   if ((flag & CCI_PREPARE_UPDATABLE) && (flag & CCI_PREPARE_HOLDABLE))
     {
@@ -2189,9 +2185,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       goto execute_error;
     }
 
-  hm_set_current_srv_handle (srv_handle->id);
   n = db_execute_and_keep_statement (session, stmt_id, &result);
-  hm_set_current_srv_handle (-1);
 
   stmt_type = db_get_statement_type (session, stmt_id);
   update_query_execution_count (as_info, stmt_type);
@@ -2539,11 +2533,9 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	  goto execute_all_error;
 	}
 
-      hm_set_current_srv_handle (srv_handle->id);
       SQL_LOG2_EXEC_BEGIN (as_info->cur_sql_log2, stmt_id);
       n = db_execute_and_keep_statement (session, stmt_id, &result);
       SQL_LOG2_EXEC_END (as_info->cur_sql_log2, stmt_id, n);
-      hm_set_current_srv_handle (-1);
 
       update_query_execution_count (as_info, stmt_type);
       ux_note_executed (stmt_type);
@@ -2820,11 +2812,9 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 
   stmt_id = srv_handle->q_result->stmt_id;
 
-  hm_set_current_srv_handle (srv_handle->id);
   jsp_set_prepare_call ();
   n = db_execute_and_keep_statement (session, stmt_id, &result);
   jsp_unset_prepare_call ();
-  hm_set_current_srv_handle (-1);
 
 
   stmt_type = db_get_statement_type (session, stmt_id);
@@ -3461,13 +3451,9 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	  goto exec_db_error;
 	}
 
-      hm_set_current_srv_handle (srv_handle->id);
-
       SQL_LOG2_EXEC_BEGIN (as_info->cur_sql_log2, stmt_id);
       res_count = db_execute_and_keep_statement (session, stmt_id, &result);
       SQL_LOG2_EXEC_END (as_info->cur_sql_log2, stmt_id, res_count);
-
-      hm_set_current_srv_handle (-1);
 
       if (er_stmt_fail_get () != NO_ERROR)
 	{
@@ -6306,18 +6292,6 @@ dbobj_to_casobj (DB_OBJECT * obj, T_OBJECT * cas_obj)
 }
 
 static void
-casobj_to_dbobj (T_OBJECT * cas_obj, DB_OBJECT ** obj)
-{
-  DB_IDENTIFIER oid;
-
-  oid.pageid = cas_obj->pageid;
-  oid.volid = cas_obj->volid;
-  oid.slotid = cas_obj->slotid;
-
-  *obj = db_object (&oid);
-}
-
-static void
 dblob_to_caslob (DB_VALUE * lob, T_LOB_HANDLE * cas_lob)
 {
   DB_ELO *elo;
@@ -7239,7 +7213,7 @@ fetch_constraint (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, ch
   T_OBJECT dummy_obj;
   DB_CONSTRAINT *tmp_p;
   int tuple_num, tuple_num_msg_offset;
-  int i, j;
+  int j;
   DB_ATTRIBUTE **attr = NULL;
   short type;
   char *name, *attr_name;
@@ -7256,7 +7230,7 @@ fetch_constraint (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, ch
   cursor_pos = 1;
   net_buf_cp_int (net_buf, tuple_num, &tuple_num_msg_offset);
 
-  for (i = 1; tmp_p; i++)
+  for (; tmp_p;)
     {
       type = db_constraint_type (tmp_p);
       switch (type)
@@ -7689,13 +7663,6 @@ fetch_foreign_keys (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, 
   net_buf_overwrite_int (net_buf, tuple_num_msg_offset, cursor_pos - 1);
 
   return 0;
-}
-
-static int
-fetch_not_supported (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char fetch_flag, int result_set_idx,
-		     T_NET_BUF * net_buf, T_REQ_INFO * req_info)
-{
-  return ERROR_INFO_SET (CAS_ER_NOT_IMPLEMENTED, CAS_ERROR_INDICATOR);
 }
 
 static void
@@ -10894,57 +10861,6 @@ fetch_call (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, T_REQ_INFO * req_inf
   return 0;
 }
 
-static int
-create_srv_handle_with_query_result (T_QUERY_RESULT * src_q_result, DB_QUERY_TYPE * column_info,
-				     unsigned int query_seq_num)
-{
-  int srv_h_id;
-  int err_code = 0;
-  T_SRV_HANDLE *srv_handle = NULL;
-  T_QUERY_RESULT *q_result = NULL;
-
-  srv_h_id = hm_new_srv_handle (&srv_handle, query_seq_num);
-  if (srv_h_id < 0)
-    {
-      err_code = srv_h_id;
-      goto error;
-    }
-  srv_handle->schema_type = -1;
-
-  q_result = (T_QUERY_RESULT *) malloc (sizeof (T_QUERY_RESULT));
-  if (q_result == NULL)
-    {
-      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
-      goto error;
-    }
-  hm_qresult_clear (q_result);
-  srv_handle->q_result = q_result;
-
-  q_result->result = src_q_result->result;
-  q_result->tuple_count = db_query_tuple_count ((DB_QUERY_RESULT *) src_q_result->result);
-  q_result->stmt_type = src_q_result->stmt_type;
-  q_result->col_updatable = FALSE;
-  q_result->include_oid = FALSE;
-  q_result->num_column = src_q_result->num_column;
-  q_result->column_info = column_info;
-  q_result->is_holdable = src_q_result->is_holdable;
-
-  srv_handle->cur_result = (void *) srv_handle->q_result;
-  srv_handle->cur_result_index = 1;
-  srv_handle->num_q_result = 1;
-  srv_handle->has_result_set = true;
-  srv_handle->max_row = q_result->tuple_count;
-
-  return srv_h_id;
-
-error:
-  if (srv_handle)
-    {
-      hm_srv_handle_free (srv_h_id);
-    }
-  return err_code;
-}
-
 int
 ux_create_srv_handle_with_method_query_result (DB_QUERY_RESULT * result, int stmt_type, int num_column,
 					       DB_QUERY_TYPE * column_info, bool is_holdable)
@@ -11687,10 +11603,7 @@ static const char *
 convert_db_value_to_string (DB_VALUE * value, DB_VALUE * value_string)
 {
   const char *val_str = NULL;
-  DB_TYPE val_type;
   int err;
-
-  val_type = db_value_type (value);
 
   err = db_value_coerce (value, value_string, db_type_to_db_domain (DB_TYPE_VARCHAR));
   if (err >= 0)

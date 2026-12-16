@@ -202,7 +202,9 @@ static const char *dl_Default_libs[] = {
 };
 #endif /* ((sun) || (sparc))&& !(SOLARIS) */
 
+#if (defined(sun) || defined(sparc)) && !defined(SOLARIS)
 static const int MAX_UNLINK_RETRY = 15;
+#endif /* ((sun) || (sparc)) && !(SOLARIS) */
 
 static const int DAEMON_NOT_SPAWNED = -1;
 static const int DAEMON_NOT_AVAILABLE = -2;

@@ -236,7 +236,9 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   int header_size;
   int offset;
   XASL_UNPACK_INFO *unpack_info_p = NULL;
+#if defined (SERVER_MODE)
   XASL_UNPACK_INFO *unpack_info_p_orig = thread_p->xasl_unpack_info_ptr;
+#endif
 
   if (!xasl_tree || !xasl_stream || !xasl_unpack_info_ptr || xasl_stream_size <= 0)
     {
@@ -341,11 +343,12 @@ stx_map_stream_to_filter_pred (THREAD_ENTRY * thread_p, pred_expr_with_context *
 			       int pred_stream_size)
 {
   PRED_EXPR_WITH_CONTEXT *pwc = NULL;
-  char *p = NULL;
   int header_size;
   int offset;
   XASL_UNPACK_INFO *unpack_info_p = NULL;
+#if defined (SERVER_MODE)
   XASL_UNPACK_INFO *unpack_info_p_orig = thread_p->xasl_unpack_info_ptr;
+#endif
 
   if (!pred || !pred_stream || pred_stream_size <= 0)
     {
@@ -360,7 +363,7 @@ stx_map_stream_to_filter_pred (THREAD_ENTRY * thread_p, pred_expr_with_context *
   unpack_info_p->index_stream = true;
 
   /* calculate offset to filter predicate in the stream buffer */
-  p = or_unpack_int (pred_stream, &header_size);
+  (void) or_unpack_int (pred_stream, &header_size);
   offset = sizeof (int)		/* [size of header data] */
     + header_size		/* [header data] */
     + sizeof (int);		/* [size of body data] */
@@ -408,11 +411,12 @@ stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *x
 			     XASL_UNPACK_INFO ** xasl_unpack_info_ptr)
 {
   FUNC_PRED *p_xasl = NULL;
-  char *p = NULL;
   int header_size;
   int offset;
   XASL_UNPACK_INFO *unpack_info_p = NULL;
+#if defined (SERVER_MODE)
   XASL_UNPACK_INFO *unpack_info_p_orig = thread_p->xasl_unpack_info_ptr;
+#endif
 
   if (!xasl || !xasl_stream || !xasl_unpack_info_ptr || xasl_stream_size <= 0)
     {
@@ -427,7 +431,7 @@ stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *x
   unpack_info_p->index_stream = true;
 
   /* calculate offset to expr XASL in the stream buffer */
-  p = or_unpack_int (xasl_stream, &header_size);
+  (void) or_unpack_int (xasl_stream, &header_size);
   offset = sizeof (int)		/* [size of header data] */
     + header_size		/* [header data] */
     + sizeof (int);		/* [size of body data] */
@@ -1502,7 +1506,6 @@ stx_restore_OID_array (THREAD_ENTRY * thread_p, char *ptr, int nelements)
 static XASL_ID *
 stx_restore_sub_xasl_id (THREAD_ENTRY * thread_p, char *ptr)
 {
-  int i, offset;
   XASL_ID *sub_xasl_id;
 
   if (ptr == NULL)
@@ -3112,8 +3115,6 @@ stx_build_cache_attrinfo (char *ptr)
 static char *
 stx_build_sub_xasl_id (THREAD_ENTRY * thread_p, char *ptr, XASL_ID * sub_xasl_id)
 {
-  int i;
-
   ptr = or_unpack_sha1 (ptr, &sub_xasl_id->sha1);
 
   sub_xasl_id->cache_flag = OR_GET_INT (ptr);
@@ -3250,7 +3251,7 @@ error:
 static char *
 stx_build_pl_sig (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_TYPE * sig)
 {
-  int size, offset;
+  int size;
 
   ptr = or_unpack_int (ptr, (int *) &size);
   packing_unpacker unpacker (ptr, size);
@@ -3263,7 +3264,7 @@ stx_build_pl_sig (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_TYPE * sig)
 static char *
 stx_build_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_ARRAY_TYPE * sig_array)
 {
-  int size, offset;
+  int size;
 
   ptr = or_unpack_int (ptr, (int *) &size);
   packing_unpacker unpacker (ptr, size);
@@ -8127,7 +8128,7 @@ error:
 static char *
 stx_build_sp_type (THREAD_ENTRY * thread_p, char *ptr, SP_TYPE * sp)
 {
-  int tmp, offset;
+  int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
   ptr = or_unpack_int (ptr, &offset);

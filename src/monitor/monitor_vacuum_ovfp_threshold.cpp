@@ -435,7 +435,6 @@ void
 ovfp_threshold_mgr::get_class_name_index_name (THREAD_ENTRY *thread_p, BTID *btid, OID *class_oid, char **class_name,
     char **index_name)
 {
-  int ret = NO_ERROR;
   char tmp[128];
 
   assert (btid != NULL);

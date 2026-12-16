@@ -1126,6 +1126,7 @@ xlocator_rename_class_name (THREAD_ENTRY * thread_p, const char *oldname, const 
 
 	  assert (locator_is_exist_class_name_entry (thread_p, entry) == false);
 	  assert (entry->e_tran_index == tran_index);
+	  (void) tran_index;
 
 	  if (csect_enter (thread_p, CSECT_CT_OID_TABLE, INF_WAIT) != NO_ERROR)
 	    {
@@ -2789,24 +2790,30 @@ locator_fetch_object (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
   OID *p_oid = oid;
   bool object_locked = false;
   int is_mvcc_disabled_class = -1;
-  LOCK class_lock;
   /* We assume that the object have to be locked; after it is locked or we determine that this is not necessary,
    * object_need_locking will be set to false; */
   bool object_need_locking = true;
+#if !defined (NDEBUG)
+  LOCK class_lock;
   bool skip_fetch_version_type_check = false;
+#endif /* !NDEBUG */
 
   if (fetch_version_type == LC_FETCH_CURRENT_VERSION_NO_CHECK)
     {
       /* The purpose was to fetch the current version. Avoid checks. */
       fetch_version_type = LC_FETCH_CURRENT_VERSION;
+#if !defined (NDEBUG)
       skip_fetch_version_type_check = true;
+#endif /* !NDEBUG */
     }
 
   if (LC_FETCH_IS_MVCC_VERSION_NEEDED (initial_fetch_version_type)
       || initial_fetch_version_type == LC_FETCH_CATALOG_VERSION)
     {
       /* a version-consistent read needs no lock on the object */
+#if !defined (NDEBUG)
       skip_fetch_version_type_check = true;
+#endif /* !NDEBUG */
     }
 
   switch (fetch_version_type)
@@ -7224,7 +7231,6 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 #if 0				/* TODO - dead code; do not delete me */
   OID rep_dir = { NULL_PAGEID, NULL_SLOTID, NULL_VOLID };
 #endif
-  bool isold_object;		/* Make sure that this is an old object */
   RECDES new_recdes;
   bool is_cached = false;
   LC_COPYAREA *cache_attr_copyarea = NULL;
@@ -7527,7 +7533,6 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		}
 
 	      assert (update_context.is_logical_old);
-	      isold_object = update_context.is_logical_old;
 	    }
 	}
 
@@ -7773,7 +7778,6 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
   char *classname = NULL;	/* Classname to update */
   char *old_classname = NULL;	/* Classname that may have been renamed */
 
-  bool isold_object;		/* Make sure that this is an old object */
   RECDES copy_recdes = RECDES_INITIALIZER;
   SCAN_CODE scan = S_SUCCESS;
 
@@ -7931,7 +7935,6 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 
 	  goto error;
 	}
-      isold_object = update_context.is_logical_old;
 
       if (update_context.is_logical_old)
 	{
@@ -8027,7 +8030,6 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		    }
 		  goto error;
 		}
-	      isold_object = update_context.is_logical_old;
 
 #if !defined(NDEBUG)
 	      or_class_rep_dir (recdes, &rep_dir);
@@ -8159,9 +8161,6 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 
 	  if (!HEAP_IS_UPDATE_INPLACE (force_in_place))
 	    {
-	      LOG_TDES *tdes;
-
-	      tdes = LOG_FIND_CURRENT_TDES (thread_p);
 	      if (!(has_index & LC_FLAG_HAS_UNIQUE_INDEX))
 		{
 		  MVCC_REC_HEADER old_rec_header;
@@ -8387,7 +8386,6 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	    }
 	  goto error;
 	}
-      isold_object = update_context.is_logical_old;
 
       /* AN INSTANCE: Update indices if any */
       if (has_index)
@@ -10769,7 +10767,7 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
   int i, num_btids;
   HEAP_CACHE_ATTRINFO index_attrinfo;
   BTID btid;
-  DB_VALUE *key_dbvalue, *key_ins_del = NULL;
+  DB_VALUE *key_dbvalue;
   DB_VALUE dbvalue;
   int unique_pk;
   btree_unique_stats *unique_stat_info;
@@ -11307,7 +11305,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   bool new_isnull, old_isnull;
   const PR_TYPE *pr_type;
   OR_INDEX *index = NULL;
-  int i, j, k, num_btids, old_num_btids, unique_pk;
+  int i, j, k, num_btids, unique_pk;
   bool found_btid = true;
   btree_unique_stats *unique_stat_info;
   HEAP_IDX_ELEMENTS_INFO new_idx_info;
@@ -11376,7 +11374,6 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   new_attrinfo = &space_attrinfo[0];
 
   old_num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &space_attrinfo[1], &old_idx_info);
-  old_num_btids = old_idx_info.num_btids;
   if (old_num_found < 0)
     {
       error_code = ER_FAILED;
@@ -12486,9 +12483,6 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
   OR_CLASSREP *classrepr = NULL;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
   BTID btid_info;
-#if defined(SERVER_MODE)
-  int tran_index;
-#endif /* SERVER_MODE */
   bool is_scancache_started = false;
   bool is_attrinfo_started = false;
   bool is_bt_checkscan_started = false;
@@ -12503,10 +12497,6 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
   db_make_null (&dbvalue);
 
   aligned_buf = PTR_ALIGN (buf, MAX_ALIGNMENT);
-
-#if defined(SERVER_MODE)
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-#endif /* SERVER_MODE */
 
   scan_init_index_scan (&isid, NULL, mvcc_snapshot);
 
@@ -12952,11 +12942,9 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
   DB_LOGICAL ev_res;
   int partition_local_index = 0;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
-#if defined(SERVER_MODE)
-  int tran_index;
-#else
+#if !defined(SERVER_MODE)
   long long btree_oid_cnt, btree_null_cnt, btree_key_cnt;
-#endif /* SERVER_MODE */
+#endif /* !SERVER_MODE */
   bool bt_checkscan_inited = false;
   bool is_heap_counted = true;	/* Step 1 counted every object of the heaps */
   bool is_btree_counted = true;	/* Step 2 counted every object of the index */
@@ -12969,10 +12957,6 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
   db_make_null (&dbvalue);
 
   aligned_buf = PTR_ALIGN (buf, MAX_ALIGNMENT);
-
-#if defined(SERVER_MODE)
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-#endif /* SERVER_MODE */
 
   scan_init_index_scan (&isid, NULL, mvcc_snapshot);
 
@@ -15373,7 +15357,6 @@ xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int
   OID last_oid;
   bool scancache_inited = false;
   bool attrinfo_inited = false;
-  int tran_index;
   LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
   MVCCID threshold_mvccid;
   MVCC_SNAPSHOT dirty_snapshot;
@@ -15391,7 +15374,6 @@ xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int
       goto error_exit;
     }
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   nobjects = 0;
   nfetched = -1;
 

@@ -197,7 +197,6 @@ static int csql_Exit_status = EXIT_SUCCESS;
 static bool csql_Database_connected = false;
 
 static bool csql_Is_interactive = false;
-static bool csql_Is_sigint_caught = false;
 static bool csql_Is_echo_on = false;
 enum
 { HISTO_OFF, HISTO_ON };
@@ -1321,6 +1320,7 @@ csql_do_session_cmd (char *line_read, CSQL_ARGUMENT * csql_arg)
 	      int dummy;
 	      /* sysadm mode: keep authorization off for the whole session (intentionally never restored). */
 	      AU_SAVE_AND_DISABLE (dummy);
+	      (void) dummy;
 	    }
 	  csql_Database_connected = true;
 
@@ -3004,7 +3004,6 @@ signal_intr (int sig_no)
     {
       db_set_interrupt (1);
     }
-  csql_Is_sigint_caught = true;
 
 #if defined(WINDOWS)
   if (sig_no == CTRL_C_EVENT)
@@ -3014,47 +3013,6 @@ signal_intr (int sig_no)
 
   return FALSE;
 #endif /* WINDOWS */
-}
-
-/*
- * signal_stop()
- *   return: none
- *   sig_no(in)
- *
- * Note: Interrupt handler for ^Z. This is needed since the terminal
- *       must be changed from raw to cooked. After we return, it must
- *       be set back.
- */
-static void
-signal_stop (int sig_no)
-{
-  static int cont = 0;
-
-#if defined(WINDOWS)
-  /* there is no SIGSTP on NT */
-  cont = 1;
-#else /* !WINDOWS */
-  if (sig_no == SIGTSTP)
-    {
-      cont = 0;
-      (void) os_set_signal_handler (SIGTSTP, SIG_DFL);
-
-      /* send the signal to ourselves */
-      os_send_signal (SIGTSTP);
-
-      /* Wait for SIGCONT */
-      while (cont == 0)
-	{
-	  pause ();
-	}
-      (void) os_set_signal_handler (SIGTSTP, signal_stop);
-    }
-  else
-    {
-      /* Continue */
-      cont = 1;
-    }
-#endif /* !WINDOWS */
 }
 
 #if !defined(WINDOWS)
@@ -3461,11 +3419,13 @@ csql (const char *argv0, CSQL_ARGUMENT * csql_arg)
       db_disable_trigger ();
     }
 
+  /* sysadm mode: keep authorization off for the whole session (intentionally never restored). */
   if (csql_arg->sysadm && au_is_dba_group_member (Au_user))
     {
       int dummy;
       /* sysadm mode: keep authorization off for the whole session (intentionally never restored). */
       AU_SAVE_AND_DISABLE (dummy);
+      (void) dummy;
     }
 
   /* allow environmental setting of the "-s" command line flag to enable automated testing */
@@ -3968,7 +3928,6 @@ csql_connect (char *argument, CSQL_ARGUMENT * csql_arg)
   char *save_ptr_strtok = NULL;
   const char *db_name_ptr = NULL;
   char *user_name_ptr = NULL;
-  char *host_name_ptr = NULL;
   char *p = NULL;
   const char *err_msg;
   CSQL_ARGUMENT csql_new_arg;
@@ -4071,11 +4030,13 @@ csql_connect (char *argument, CSQL_ARGUMENT * csql_arg)
 
   memcpy (csql_arg, &csql_new_arg, sizeof (CSQL_ARGUMENT));
 
+  /* sysadm mode: keep authorization off for the whole session (intentionally never restored). */
   if (csql_arg->sysadm && au_is_dba_group_member (Au_user))
     {
       int dummy;
       /* sysadm mode: keep authorization off for the whole session (intentionally never restored). */
       AU_SAVE_AND_DISABLE (dummy);
+      (void) dummy;
     }
   csql_Database_connected = true;
 

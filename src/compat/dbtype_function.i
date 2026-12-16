@@ -753,14 +753,26 @@ db_get_resultset (const DB_VALUE * value)
  * return :
  * value(in):
  */
+#if defined (_NO_INLINE_DBTYPE_FUNCTION_)
+int
+#else
 INTL_CODESET
+#endif
 db_get_string_codeset (const DB_VALUE * value)
 {
 #if defined (API_ACTIVE_CHECKS)
+#if defined (_NO_INLINE_DBTYPE_FUNCTION_)
+  CHECK_1ARG_ZERO_WITH_TYPE (value, int);
+#else
   CHECK_1ARG_ZERO_WITH_TYPE (value, INTL_CODESET);
 #endif
+#endif
 
+#if defined (_NO_INLINE_DBTYPE_FUNCTION_)
+  return (int) value->data.ch.info.codeset;
+#else
   return (INTL_CODESET) value->data.ch.info.codeset;
+#endif
 }
 
 /*
@@ -2234,6 +2246,7 @@ db_get_compressed_size (DB_VALUE * value)
 
   /* Preliminary check */
   assert (TP_IS_CHAR_TYPE (type));
+  (void) type;
   return value->data.ch.medium.compressed_size;
 }
 
@@ -2258,6 +2271,7 @@ db_set_compressed_string (DB_VALUE * value, char *compressed_string, int compres
 
   /* Preliminary check */
   assert (TP_IS_CHAR_TYPE (type));
+  (void) type;
 
   value->data.ch.medium.compressed_buf = compressed_string;
   value->data.ch.medium.compressed_size = compressed_size;

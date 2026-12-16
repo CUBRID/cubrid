@@ -175,6 +175,7 @@ heap_oos_publish_reused_in_order (THREAD_ENTRY *thread_p, cubbase::span<const ui
       for (uint8_t is_reused : reused)
 	{
 	  assert (is_reused != 0);
+	  (void) is_reused;
 	  thread_p->oos_oids.push_back ({ oid_Null_oid, NULL_LSA, true });
 	}
       return;
@@ -652,7 +653,6 @@ static SCAN_CODE
 heap_oos_build_record (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context, const HEAP_OOS_EXPAND_STATE *state)
 {
   RECDES *rec = context->recdes_p;
-  const int dst_offset_size = BIG_VAR_OFFSET_SIZE;
 
   /* heap_record_replace_oos_oids () has already answered S_DOESNT_FIT when no area may take the record. */
   assert (!heap_oos_expansion_doesnt_fit (context, state->new_length));

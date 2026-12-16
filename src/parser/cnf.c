@@ -795,7 +795,6 @@ pt_transform_cnf_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
   PT_NODE *common_list, *lhs_prev, *rhs_prev, *arg1, *arg2;
   bool common_found, outer_mark = false;
   int num_markers;
-  int lhs_count, rhs_count;
   PT_NODE *rest = NULL;
 
   if (!node || node->node_type != PT_EXPR)
@@ -852,15 +851,6 @@ pt_transform_cnf_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
       parser->custom_print |= PT_CONVERT_RANGE;
 
       common_list = NULL;
-
-      for (lhs = node->info.expr.arg1, lhs_count = 0; lhs; lhs = lhs->next)
-	{
-	  ++lhs_count;
-	}
-      for (rhs = node->info.expr.arg2, rhs_count = 0; rhs; rhs = rhs->next)
-	{
-	  ++rhs_count;
-	}
 
       /* traverse LHS list */
       lhs_prev = NULL;

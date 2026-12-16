@@ -423,7 +423,7 @@ load_unicode_data (const LOCALE_DATA * ld)
       uint32 cp = 0;
       int result = 0;
       int i;
-      char *s, *end, *end_p;
+      char *s, *end_p;
       UNICODE_CHAR *uc = NULL;
 
       line_count++;
@@ -458,7 +458,7 @@ load_unicode_data (const LOCALE_DATA * ld)
 
 	  strcpy (str_p, s);
 
-	  end = strtok_r (str_p, ";", &save);
+	  (void) strtok_r (str_p, ";", &save);
 
 	  /* check generic category */
 	  if (i == UNICODE_FILE_GENERAL_CAT_POS)

@@ -2196,14 +2196,12 @@ sm_check_name (const char *name)
 char *
 sm_downcase_name (const char *name, char *buf, int buf_size)
 {
-  int error = NO_ERROR;
-
   assert (buf != NULL);
   assert (buf_size > 0);
 
   if (name == NULL || name[0] == '\0')
     {
-      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_ARGUMENTS, 0);
       buf[0] = '\0';
       return NULL;
     }
@@ -2228,14 +2226,13 @@ sm_user_specified_name (const char *name, char *buf, int buf_size)
   char user_specified_name[SM_MAX_IDENTIFIER_LENGTH];
   int user_specified_name_len;
   const char *current_schema_name = NULL;
-  int error = NO_ERROR;
 
   assert (buf != NULL);
   assert (buf_size >= SM_MAX_IDENTIFIER_LENGTH);
 
   if (name == NULL || name[0] == '\0')
     {
-      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_ARGUMENTS, 0);
       buf[0] = '\0';
       return NULL;
     }
@@ -2290,7 +2287,7 @@ sm_user_specified_name (const char *name, char *buf, int buf_size)
   if (user_specified_name_len >= buf_size || user_specified_name_len >= SM_MAX_IDENTIFIER_LENGTH)
     {
       assert (false);
-      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_ARGUMENTS, 0);
       buf[0] = '\0';
       return NULL;
     }
@@ -2319,14 +2316,13 @@ sm_user_specified_name_for_serial (const char *name, char *buf, int buf_size)
   char user_specified_name[DB_MAX_IDENTIFIER_LENGTH];
   int user_specified_name_len;
   const char *current_schema_name = NULL;
-  int error = NO_ERROR;
 
   assert (buf != NULL);
   assert (buf_size >= DB_MAX_IDENTIFIER_LENGTH);
 
   if (name == NULL || name[0] == '\0')
     {
-      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_ARGUMENTS, 0);
       buf[0] = '\0';
       return NULL;
     }
@@ -2372,7 +2368,7 @@ sm_user_specified_name_for_serial (const char *name, char *buf, int buf_size)
   if (user_specified_name_len >= buf_size || user_specified_name_len >= SM_MAX_IDENTIFIER_LENGTH)
     {
       assert (false);
-      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_ARGUMENTS, 0);
       buf[0] = '\0';
       return NULL;
     }
@@ -2399,14 +2395,13 @@ sm_qualifier_name (const char *name, char *buf, int buf_size)
 {
   const char *dot = NULL;
   int qualifier_name_len;
-  int error = NO_ERROR;
 
   assert (buf != NULL);
   assert (buf_size >= SM_MAX_USER_LENGTH);
 
   if (name == NULL || name[0] == '\0')
     {
-      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_ARGUMENTS, 0);
       buf[0] = '\0';
       return NULL;
     }
@@ -2436,7 +2431,7 @@ sm_qualifier_name (const char *name, char *buf, int buf_size)
   if (qualifier_name_len >= SM_MAX_USER_LENGTH)
     {
       assert (false);
-      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_ARGUMENTS, 0);
       buf[0] = '\0';
       return NULL;
     }
@@ -5527,11 +5522,10 @@ sm_find_class_with_purpose (const char *name, bool for_update)
   char realname[SM_MAX_IDENTIFIER_LENGTH] = { '\0' };
   MOP class_mop = NULL;
   MOP synonym_mop = NULL;
-  int error = NO_ERROR;
 
   if (name == NULL || name[0] == '\0')
     {
-      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_ARGUMENTS, 0);
       return NULL;
     }
 
@@ -5564,7 +5558,7 @@ sm_find_class_with_purpose (const char *name, bool for_update)
 
 	  if (er_errid () == ER_SYNONYM_NOT_EXIST)
 	    {
-	      ERROR_SET_WARNING_1ARG (error, ER_LC_UNKNOWN_CLASSNAME, realname);
+	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_LC_UNKNOWN_CLASSNAME, 1, realname);
 	    }
 	}
     }
@@ -5641,11 +5635,10 @@ sm_get_synonym_target_name (MOP synonym, char *buf, int buf_size)
   const char *target_name = NULL;
   int len = 0;
   int save = 0;
-  int error = NO_ERROR;
 
   if (synonym == NULL)
     {
-      ERROR_SET_WARNING (error, ER_SM_INVALID_ARGUMENTS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_ARGUMENTS, 0);
       return NULL;
     }
 
@@ -13255,7 +13248,6 @@ update_class (SM_TEMPLATE * template_, MOP * classmop, int auto_res, DB_AUTH aut
   DB_OBJLIST *cursupers, *oldsupers, *newsupers, *cursubs, *newsubs;
   SM_TEMPLATE *flat;
   char owner_name[SM_MAX_USER_LENGTH] = { '\0' };
-  MOP owner = NULL;
 
   sm_bump_local_schema_version ();
   class_ = NULL;
@@ -14415,14 +14407,13 @@ sm_default_constraint_name (const char *class_name, DB_CONSTRAINT_TYPE type, con
   const char *class_name_only = sm_remove_qualifier_name (class_name);
   int name_length = 0;
   bool do_desc;
-  int error = NO_ERROR;
   int n_attrs = 0;
   /*
    *  Construct the constraint name
    */
   if ((class_name == NULL) || (att_names == NULL))
     {
-      ERROR0 (error, ER_SM_INVALID_DEF_CONSTRAINT_NAME_PARAMS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_DEF_CONSTRAINT_NAME_PARAMS, 0);
     }
   else
     {
@@ -14556,7 +14547,7 @@ sm_default_constraint_name (const char *class_name, DB_CONSTRAINT_TYPE type, con
 		{
 		  /* this should not happen */
 		  assert (false);
-		  ERROR0 (error, ER_SM_INVALID_DEF_CONSTRAINT_NAME_PARAMS);
+		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_DEF_CONSTRAINT_NAME_PARAMS, 0);
 		  name = NULL;
 		  goto exit;
 		}
@@ -14622,7 +14613,7 @@ sm_default_constraint_name (const char *class_name, DB_CONSTRAINT_TYPE type, con
 		      if (intl_identifier_fix (att_name_trunc, att_name_prefix_size - 2, false) != NO_ERROR)
 			{
 			  assert (false);
-			  ERROR0 (error, ER_SM_INVALID_DEF_CONSTRAINT_NAME_PARAMS);
+			  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_DEF_CONSTRAINT_NAME_PARAMS, 0);
 			  free_and_init (name);
 			  goto exit;
 			}
@@ -14633,7 +14624,7 @@ sm_default_constraint_name (const char *class_name, DB_CONSTRAINT_TYPE type, con
 		      if (intl_identifier_fix (att_name_trunc, att_name_prefix_size, false) != NO_ERROR)
 			{
 			  assert (false);
-			  ERROR0 (error, ER_SM_INVALID_DEF_CONSTRAINT_NAME_PARAMS);
+			  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_DEF_CONSTRAINT_NAME_PARAMS, 0);
 			  free_and_init (name);
 			  goto exit;
 			}
@@ -16989,7 +16980,6 @@ error_return:
 bool
 sm_is_index_visible (SM_CLASS_CONSTRAINT * constraint_list, BTID btid)
 {
-  int error_code = NO_ERROR;
   SM_CLASS_CONSTRAINT *constr;
 
   for (constr = constraint_list; constr != NULL; constr = constr->next)

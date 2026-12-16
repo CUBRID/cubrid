@@ -502,7 +502,6 @@ static void la_shutdown_by_signal (int);
 static void la_init_ha_apply_info (LA_HA_APPLY_INFO * ha_apply_info);
 
 static LOG_PHY_PAGEID la_log_phypageid (LOG_PAGEID logical_pageid);
-static int la_log_io_open (const char *vlabel, int flags, int mode);
 static int la_log_io_read (char *vname, int vdes, void *io_pgptr, LOG_PHY_PAGEID pageid, int pagesize);
 static int la_log_io_read_with_max_retries (char *vname, int vdes, void *io_pgptr, LOG_PHY_PAGEID pageid, int pagesize,
 					    int retries);
@@ -3236,6 +3235,7 @@ la_log_copy_fromlog (char *rec_type, char *area, int *length, LOG_PAGEID log_pag
       if (pg == NULL)
 	{
 	  /* TODO: huh? what happend */
+	  (void) error;
 	  break;
 	}
 
@@ -3257,6 +3257,7 @@ la_log_copy_fromlog (char *rec_type, char *area, int *length, LOG_PAGEID log_pag
       if (pg == NULL)
 	{
 	  /* TODO: huh? what happend */
+	  (void) error;
 	  break;
 	}
       copy_length = ((log_offset + t_length <= LA_LOGAREA_SIZE) ? t_length : LA_LOGAREA_SIZE - log_offset);
@@ -4516,6 +4517,7 @@ la_make_room_for_mvcc_insid (RECDES * recdes)
 
   assert (mvcc_flag != 0);
   assert (!(mvcc_flag & OR_MVCC_FLAG_VALID_DELID));
+  (void) mvcc_flag;
 
   assert (recdes->area_size >= recdes->length + OR_MVCCID_SIZE);
 

@@ -84,7 +84,6 @@ namespace cubload
       bool is_ignored () const;
 
     private:
-      class_id m_clsid;
       OID m_class_oid;
       // with --repartitioning, the partition of the class whose name the rows are loaded under, which is checked
       // first when the rows are routed to the partitions of the class (see server_object_loader::init); null otherwise

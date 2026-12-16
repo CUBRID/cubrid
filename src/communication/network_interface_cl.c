@@ -1941,7 +1941,6 @@ heap_reclaim_addresses (const HFID * hfid)
 #if defined(CS_MODE)
   int error = ER_NET_CLIENT_DATA_RECEIVE;
   int req_error;
-  char *ptr;
   OR_ALIGNED_BUF (OR_HFID_SIZE + OR_INT_SIZE) a_request;
   char *request;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
@@ -1950,14 +1949,14 @@ heap_reclaim_addresses (const HFID * hfid)
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
 
-  ptr = or_pack_hfid (request, hfid);
+  (void) or_pack_hfid (request, hfid);
 
   req_error =
     net_client_request (NET_SERVER_HEAP_RECLAIM_ADDRESSES, request, OR_ALIGNED_BUF_SIZE (a_request),
 			reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
     {
-      ptr = or_unpack_errcode (reply, &error);
+      (void) or_unpack_errcode (reply, &error);
     }
 
   return error;
@@ -2030,7 +2029,6 @@ file_apply_tde_to_class_files (const OID * class_oid)
 #if defined(CS_MODE)
   int error = ER_NET_CLIENT_DATA_RECEIVE;
   int req_error;
-  char *ptr;
   OR_ALIGNED_BUF (OR_OID_SIZE) a_request;
   char *request;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
@@ -2039,13 +2037,13 @@ file_apply_tde_to_class_files (const OID * class_oid)
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
 
-  ptr = or_pack_oid (request, class_oid);
+  (void) or_pack_oid (request, class_oid);
   req_error =
     net_client_request (NET_SERVER_FILE_APPLY_TDE_TO_CLASS_FILES, request,
 			OR_ALIGNED_BUF_SIZE (a_request), reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
     {
-      ptr = or_unpack_errcode (reply, &error);
+      (void) or_unpack_errcode (reply, &error);
     }
 
   return error;
@@ -2127,7 +2125,7 @@ tde_is_loaded (int *is_loaded)
     net_client_request (NET_SERVER_TDE_IS_LOADED, NULL, 0, reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
     {
-      (void *) or_unpack_int (reply, is_loaded);
+      (void) or_unpack_int (reply, is_loaded);
     }
 
   return NO_ERROR;
@@ -2197,11 +2195,10 @@ tde_get_mk_info (int *mk_index, time_t * created_time, time_t * set_time)
 {
 #if defined(CS_MODE)
   int error = ER_NET_CLIENT_DATA_RECEIVE;
-  int req_error, area_size;
+  int req_error;
   char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE + OR_BIGINT_SIZE + OR_BIGINT_SIZE) a_reply;
-  char *reply, *area;
-  char *path = NULL;
+  char *reply;
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -2244,7 +2241,6 @@ tde_change_mk_on_server (int mk_index)
 #if defined(CS_MODE)
   int error = ER_NET_CLIENT_DATA_RECEIVE;
   int req_error;
-  char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_request;
   char *request;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
@@ -2253,13 +2249,13 @@ tde_change_mk_on_server (int mk_index)
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
 
-  ptr = or_pack_int (request, mk_index);
+  (void) or_pack_int (request, mk_index);
   req_error =
     net_client_request (NET_SERVER_TDE_CHANGE_MK_ON_SERVER, request, OR_ALIGNED_BUF_SIZE (a_request),
 			reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
     {
-      ptr = or_unpack_errcode (reply, &error);
+      (void) or_unpack_errcode (reply, &error);
     }
 
   return error;
@@ -2547,14 +2543,14 @@ log_reset_isolation (TRAN_ISOLATION isolation)
 #if defined(CS_MODE)
   int req_error, error_code = ER_NET_CLIENT_DATA_RECEIVE;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_request;
-  char *request, *ptr;
+  char *request;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply;
 
   request = OR_ALIGNED_BUF_START (a_request);
   reply = OR_ALIGNED_BUF_START (a_reply);
 
-  ptr = or_pack_int (request, (int) isolation);
+  (void) or_pack_int (request, (int) isolation);
 
   req_error =
     net_client_request (NET_SERVER_LOG_RESET_ISOLATION, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
@@ -2655,14 +2651,12 @@ void
 log_dump_stat (FILE * outfp)
 {
 #if defined(CS_MODE)
-  int req_error;
-
   if (outfp == NULL)
     {
       outfp = stdout;
     }
 
-  req_error = net_client_request_recv_stream (NET_SERVER_LOG_DUMP_STAT, NULL, 0, NULL, 0, NULL, 0, outfp);
+  (void) net_client_request_recv_stream (NET_SERVER_LOG_DUMP_STAT, NULL, 0, NULL, 0, NULL, 0, outfp);
 #else /* CS_MODE */
 
   THREAD_ENTRY *thread_p = enter_server ();
@@ -2862,7 +2856,6 @@ log_drop_lob_locator (const char *locator)
   int request_size, strlen;
   char *request, *reply;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
-  char *ptr;
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -2874,7 +2867,7 @@ log_drop_lob_locator (const char *locator)
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
-  ptr = pack_const_string_with_length (request, locator, strlen);
+  (void) pack_const_string_with_length (request, locator, strlen);
   req_error = net_client_request (NET_SERVER_LOG_DROP_LOB_LOCATOR, request, request_size, reply,
 				  OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
@@ -3589,7 +3582,6 @@ tran_server_2pc_prepare_global_tran (int gtrid)
 #if defined(CS_MODE)
   TRAN_STATE tran_state = TRAN_UNACTIVE_UNKNOWN;
   int req_error, tran_state_int;
-  char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_request;
   char *request;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
@@ -3604,7 +3596,7 @@ tran_server_2pc_prepare_global_tran (int gtrid)
 			reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
     {
-      ptr = or_unpack_int (reply, &tran_state_int);
+      (void) or_unpack_int (reply, &tran_state_int);
       tran_state = (TRAN_STATE) tran_state_int;
     }
 
@@ -3874,14 +3866,12 @@ void
 acl_dump (FILE * outfp)
 {
 #if defined(CS_MODE)
-  int req_error;
-
   if (outfp == NULL)
     {
       outfp = stdout;
     }
 
-  req_error = net_client_request_recv_stream (NET_SERVER_ACL_DUMP, NULL, 0, NULL, 0, NULL, 0, outfp);
+  (void) net_client_request_recv_stream (NET_SERVER_ACL_DUMP, NULL, 0, NULL, 0, NULL, 0, outfp);
 #endif /* !CS_MODE */
 }
 
@@ -3896,9 +3886,8 @@ void
 lock_dump (FILE * outfp, int is_contention)
 {
 #if defined(CS_MODE)
-  int req_error;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_request;
-  char *request, *ptr;
+  char *request;
 
   if (outfp == NULL)
     {
@@ -3909,9 +3898,8 @@ lock_dump (FILE * outfp, int is_contention)
 
   (void) or_pack_int (request, is_contention);
 
-  req_error =
-    net_client_request_recv_stream (NET_SERVER_LK_DUMP, request, OR_ALIGNED_BUF_SIZE (a_request), NULL,
-				    0, NULL, 0, outfp);
+  (void) net_client_request_recv_stream (NET_SERVER_LK_DUMP, request, OR_ALIGNED_BUF_SIZE (a_request), NULL,
+					 0, NULL, 0, outfp);
 #else /* CS_MODE */
 
   THREAD_ENTRY *thread_p = enter_server ();
@@ -4817,12 +4805,11 @@ csession_set_row_count (int rows)
   char *reply;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_request;
   char *request;
-  char *ptr;
 
   reply = OR_ALIGNED_BUF_START (a_reply);
   request = OR_ALIGNED_BUF_START (a_request);
 
-  ptr = or_pack_int (request, rows);
+  (void) or_pack_int (request, rows);
 
   req_error =
     net_client_request (NET_SERVER_SES_SET_ROW_COUNT, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
@@ -5924,12 +5911,11 @@ boot_notify_ha_log_applier_state (HA_LOG_APPLIER_STATE state)
   char *reply;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_request;
   char *request;
-  char *ptr;
 
   reply = OR_ALIGNED_BUF_START (a_reply);
   request = OR_ALIGNED_BUF_START (a_request);
 
-  ptr = or_pack_int (request, (int) state);
+  (void) or_pack_int (request, (int) state);
 
   req_error =
     net_client_request (NET_SERVER_BO_NOTIFY_HA_LOG_APPLIER_STATE, request,
@@ -6756,7 +6742,9 @@ btree_add_index (BTID * btid, TP_DOMAIN * key_type, OID * class_oid, int attr_id
 /* Whether the client requests the no-logging (no-redo) index build for subsequent
  * btree_load_index () calls. Set by loaddb when --no-logging-index is given; the request
  * flag is only an intent and the server makes the final decision by client type. */
+#if defined (CS_MODE)
 static bool btree_Load_no_logging_index = false;
+#endif /* CS_MODE */
 
 /*
  * btree_set_no_logging_index -
@@ -6768,7 +6756,11 @@ static bool btree_Load_no_logging_index = false;
 void
 btree_set_no_logging_index (bool no_logging_index)
 {
+#if defined (CS_MODE)
   btree_Load_no_logging_index = no_logging_index;
+#else
+  (void) no_logging_index;
+#endif /* CS_MODE */
 }
 
 /*
@@ -8577,14 +8569,12 @@ void
 qmgr_dump_query_plans (FILE * outfp)
 {
 #if defined(CS_MODE)
-  int req_error;
-
   if (outfp == NULL)
     {
       outfp = stdout;
     }
 
-  req_error = net_client_request_recv_stream (NET_SERVER_QM_QUERY_DUMP_PLANS, NULL, 0, NULL, 0, NULL, 0, outfp);
+  (void) net_client_request_recv_stream (NET_SERVER_QM_QUERY_DUMP_PLANS, NULL, 0, NULL, 0, NULL, 0, outfp);
 #else /* CS_MODE */
 
   THREAD_ENTRY *thread_p = enter_server ();
@@ -8608,14 +8598,12 @@ void
 qmgr_dump_query_cache (FILE * outfp)
 {
 #if defined(CS_MODE)
-  int req_error;
-
   if (outfp == NULL)
     {
       outfp = stdout;
     }
 
-  req_error = net_client_request_recv_stream (NET_SERVER_QM_QUERY_DUMP_CACHE, NULL, 0, NULL, 0, NULL, 0, outfp);
+  (void) net_client_request_recv_stream (NET_SERVER_QM_QUERY_DUMP_CACHE, NULL, 0, NULL, 0, NULL, 0, outfp);
 #else /* CS_MODE */
 
   THREAD_ENTRY *thread_p = enter_server ();
@@ -9240,14 +9228,12 @@ void
 thread_dump_cs_stat (FILE * outfp)
 {
 #if defined(CS_MODE)
-  int req_error;
-
   if (outfp == NULL)
     {
       outfp = stdout;
     }
 
-  req_error = net_client_request_recv_stream (NET_SERVER_CSS_DUMP_CS_STAT, NULL, 0, NULL, 0, NULL, 0, outfp);
+  (void) net_client_request_recv_stream (NET_SERVER_CSS_DUMP_CS_STAT, NULL, 0, NULL, 0, NULL, 0, outfp);
 #else /* CS_MODE */
   er_log_debug (ARG_FILE_LINE, "thread_dump_cs_stat: THIS IS ONLY a C/S function");
   return;
@@ -9694,14 +9680,12 @@ void
 logtb_dump_trantable (FILE * outfp)
 {
 #if defined(CS_MODE)
-  int req_error;
-
   if (outfp == NULL)
     {
       outfp = stdout;
     }
 
-  req_error = net_client_request_recv_stream (NET_SERVER_LOG_DUMP_TRANTB, NULL, 0, NULL, 0, NULL, 0, outfp);
+  (void) net_client_request_recv_stream (NET_SERVER_LOG_DUMP_TRANTB, NULL, 0, NULL, 0, NULL, 0, outfp);
 #else /* CS_MODE */
 
   THREAD_ENTRY *thread_p = enter_server ();
@@ -10266,7 +10250,6 @@ sysprm_dump_server_parameters (FILE * outfp, unsigned int in_flags, SYSPRM_DUMP_
 			       unsigned int out_flags, SYSPRM_DUMP_CONDITION of_cond, bool old_style)
 {
 #if defined(CS_MODE)
-  int req_error;
   OR_ALIGNED_BUF (OR_INT_SIZE * 5) a_request;
   char *ptr, *request;
 
@@ -10282,9 +10265,8 @@ sysprm_dump_server_parameters (FILE * outfp, unsigned int in_flags, SYSPRM_DUMP_
   ptr = or_pack_int (ptr, of_cond);
   ptr = or_pack_int (ptr, old_style);
 
-  req_error =
-    net_client_request_recv_stream (NET_SERVER_PRM_DUMP_PARAMETERS, request,
-				    OR_ALIGNED_BUF_SIZE (a_request), NULL, 0, NULL, 0, outfp);
+  (void) net_client_request_recv_stream (NET_SERVER_PRM_DUMP_PARAMETERS, request,
+					 OR_ALIGNED_BUF_SIZE (a_request), NULL, 0, NULL, 0, outfp);
 #else /* CS_MODE */
   THREAD_ENTRY *thread_p = enter_server ();
 
@@ -11052,7 +11034,6 @@ es_posix_delete_file (const char *path)
   int req_error, request_size, strlen;
   char *request, *reply;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
-  char *ptr;
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -11064,13 +11045,13 @@ es_posix_delete_file (const char *path)
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
-  ptr = pack_const_string_with_length (request, path, strlen);
+  (void) pack_const_string_with_length (request, path, strlen);
 
   req_error = net_client_request (NET_SERVER_ES_DELETE_FILE, request, request_size, reply,
 				  OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
     {
-      ptr = or_unpack_int (reply, &error);
+      (void) or_unpack_int (reply, &error);
     }
 
   free_and_init (request);
@@ -11193,7 +11174,6 @@ es_posix_get_file_size (const char *path)
   int req_error, request_size, strlen;
   char *request, *reply;
   OR_ALIGNED_BUF (OR_INT64_SIZE) a_reply;
-  char *ptr;
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
@@ -11205,13 +11185,13 @@ es_posix_get_file_size (const char *path)
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
-  ptr = pack_const_string_with_length (request, path, strlen);
+  (void) pack_const_string_with_length (request, path, strlen);
 
   req_error = net_client_request (NET_SERVER_ES_GET_FILE_SIZE, request, request_size, reply,
 				  OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
     {
-      ptr = or_unpack_int64 (reply, &tmp_int64);
+      (void) or_unpack_int64 (reply, &tmp_int64);
       file_size = (off_t) tmp_int64;
     }
 
@@ -11273,14 +11253,12 @@ void
 vacuum_dump (FILE * outfp)
 {
 #if defined(CS_MODE)
-  int req_error;
-
   if (outfp == NULL)
     {
       outfp = stdout;
     }
 
-  req_error = net_client_request_recv_stream (NET_SERVER_VACUUM_DUMP, NULL, 0, NULL, 0, NULL, 0, outfp);
+  (void) net_client_request_recv_stream (NET_SERVER_VACUUM_DUMP, NULL, 0, NULL, 0, NULL, 0, outfp);
 #else /* CS_MODE */
 
   THREAD_ENTRY *thread_p = enter_server ();
@@ -12421,8 +12399,6 @@ flashback_get_and_show_summary (dynamic_array * class_list, const char *user, ti
   char *request = NULL, *ptr, *start_ptr;
   int num_class = 0;
 
-  int num_summary = 0;
-
   char classname[SM_MAX_IDENTIFIER_LENGTH];
 
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
@@ -12625,8 +12601,8 @@ flashback_get_loginfo (int trid, char *user, OID * classlist, int num_class, LOG
 int
 plcsql_transfer_file (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COMPILE_RESPONSE & compile_response)
 {
-  int req_error = NO_ERROR;
 #if defined(CS_MODE)
+  int req_error = NO_ERROR;
   packing_packer packer;
   cubmem::extensible_block eb;
   char *ptr = NULL;
@@ -12855,6 +12831,7 @@ tdes_set_query_start_info (char *sql_user_text)
 
   ptr = or_pack_string (request, sql_user_text);
   assert (ptr <= request + request_len);
+  (void) ptr;
 
   net_client_request (NET_SERVER_TDES_SET_QUERY_START_INFO, request, request_len, NULL, 0, NULL, 0, NULL, 0);
 

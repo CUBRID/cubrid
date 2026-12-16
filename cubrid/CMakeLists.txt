@@ -654,14 +654,6 @@ set_source_files_properties(${PROBES_OBJECT} PROPERTIES EXTERNAL_OBJECT true GEN
 set_source_files_properties(${BISON_loader_grammar_OUTPUTS} PROPERTIES GENERATED true)
 set_source_files_properties(${FLEX_loader_lexer_OUTPUTS} PROPERTIES GENERATED true)
 
-if(UNIX)
-  set_source_files_properties(${BASE_DIR}/json_builder.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json_allocator.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json_path.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-  set_source_files_properties(${COMPAT_DIR}/db_json_types_internal.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-endif(UNIX)
-
 SET_SOURCE_FILES_PROPERTIES(
   ${BASE_SOURCES}
   ${COMMUNICATION_SOURCES}
@@ -762,7 +754,9 @@ if(WIN32)
   target_link_libraries(cubrid LINK_PRIVATE ws2_32)
   set_target_properties(cubrid PROPERTIES LINK_FLAGS "/DEF:\"${CMAKE_SOURCE_DIR}/win/libcubrid/libcubrid.def\"" LINK_FLAGS_RELEASE "/NODEFAULTLIB:libcmt.lib" LINK_FLAGS_DEBUG "/NODEFAULTLIB:msvcrt.lib")
 endif(WIN32)
-target_include_directories(cubrid PRIVATE ${JAVA_INC} ${EP_INCLUDES} ${FLEX_INCLUDE_DIRS})
+target_include_directories(cubrid PRIVATE ${JAVA_INC} ${FLEX_INCLUDE_DIRS})
+# Mark 3rdparty headers as SYSTEM so RapidJSON's '#pragma GCC diagnostic' (affected by -DGCC) does not trigger -Wunknown-pragmas.
+target_include_directories(cubrid SYSTEM PRIVATE ${EP_INCLUDES})
 
 if(UNIX)
   target_link_libraries(cubrid LINK_PRIVATE -Wl,-whole-archive ${EP_LIBS} -Wl,-no-whole-archive)
@@ -874,10 +868,13 @@ if(WIN32)
 endif(WIN32)
 
 # lea_heap.c includes the unmodified 3rd party dlmalloc (malloc_2_8_3.c), which uses
-# the GNU null pointer arithmetic extension. Do not edit that file; silence the
-# diagnostic for this one translation unit instead.
+# the GNU null pointer arithmetic extension and unused expression statements in macros.
+# Do not edit malloc_2_8_3.c; silence the diagnostics for this one translation unit instead.
+if(UNIX)
+  set_property(SOURCE ${HEAPLAYERS_DIR}/lea_heap.c APPEND PROPERTY COMPILE_OPTIONS "-Wno-unused-value")
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  set_source_files_properties(${HEAPLAYERS_DIR}/lea_heap.c PROPERTIES COMPILE_OPTIONS "-Wno-gnu-null-pointer-arithmetic")
+  set_property(SOURCE ${HEAPLAYERS_DIR}/lea_heap.c APPEND PROPERTY COMPILE_OPTIONS "-Wno-gnu-null-pointer-arithmetic")
 endif()
 
 # The Bison generated load_grammar.hpp declares a copy assignment operator for
@@ -889,4 +886,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     ${LOADER_LEXER_OUTPUT}
     PROPERTIES COMPILE_OPTIONS "-Wno-deprecated-copy-with-user-provided-copy"
   )
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_property(SOURCE ${LOADER_GRAMMAR_OUTPUT} APPEND PROPERTY COMPILE_OPTIONS "-Wno-unused-but-set-variable")
 endif()

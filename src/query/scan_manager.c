@@ -64,11 +64,16 @@
 #include "memory_wrapper.hpp"
 
 #if !defined(SERVER_MODE)
+static inline int
+scan_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	scan_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif
 
 /* this macro is used to make sure that heap file identifier is initialized
@@ -986,9 +991,6 @@ scan_free_oid_list (BTREE_ISCAN_OID_LIST * oid_list_p)
 static int
 scan_alloc_iscan_oid_buf_list (BTREE_ISCAN_OID_LIST ** oid_list)
 {
-#if defined (SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
   int error_code = NO_ERROR;
   int oid_count = ISCAN_OID_BUFFER_COUNT;
   int capacity_needed = MAX (ISCAN_OID_BUFFER_MIN_CAPACITY / OR_OID_SIZE, oid_count);
@@ -1001,7 +1003,7 @@ scan_alloc_iscan_oid_buf_list (BTREE_ISCAN_OID_LIST ** oid_list)
     {
       /* Not empty. */
       /* Protect by mutex and try to get from buffer. */
-      rv = pthread_mutex_lock (&scan_Iscan_oid_buf_list_mutex);
+      pthread_mutex_lock (&scan_Iscan_oid_buf_list_mutex);
       /* Was buffer emptied? */
       if (scan_Iscan_oid_buf_list != NULL)
 	{
@@ -1061,12 +1063,8 @@ set_limit:
 static void
 scan_free_iscan_oid_buf_list (BTREE_ISCAN_OID_LIST * oid_list)
 {
-#if defined (SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
-
   /* Free entry. */
-  rv = pthread_mutex_lock (&scan_Iscan_oid_buf_list_mutex);
+  pthread_mutex_lock (&scan_Iscan_oid_buf_list_mutex);
   /* Is buffer at its full capacity? */
   if (scan_Iscan_oid_buf_list_count < MAX_NTRANS)
     {
@@ -2097,7 +2095,6 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
   KEY_RANGE *key_ranges;
   RANGE range, saved_range;
   int ret = NO_ERROR;
-  int curr_key_prefix_length = 0;
 
   /* pointer to INDX_SCAN_ID structure */
   iscan_id = &s_id->s.isid;
@@ -2136,11 +2133,6 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       return ER_FAILED;
-    }
-
-  if (iscan_id->bt_attrs_prefix_length && iscan_id->bt_num_attrs == 1)
-    {
-      curr_key_prefix_length = iscan_id->bt_attrs_prefix_length[0];
     }
 
   /* if it is the first time of this scan */
@@ -4339,7 +4331,6 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   REGU_VALUE_LIST *regu_value_list = NULL;
   regu_variable_list_node *list_node = NULL;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
-  JSON_TABLE_SCAN_ID *jtidp = NULL;
 
 #if SERVER_MODE && !WINDOWS
   /* attempt parallel-index promotion now that need_count_only is resolved; may rewrite scan_id->type to S_PARALLEL_INDEX_SCAN. */
@@ -4640,7 +4631,6 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       break;
 
     case S_JSON_TABLE_SCAN:
-      jtidp = &scan_id->s.jtid;
       // todo: what else to add here?
       break;
 
@@ -5054,7 +5044,6 @@ scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   HEAP_SCAN_ID *hsidp;
   INDX_SCAN_ID *isidp;
   LLIST_SCAN_ID *llsidp;
-  REGU_VALUES_SCAN_ID *rvsidp;
   SET_SCAN_ID *ssidp;
   JSON_TABLE_SCAN_ID *jtidp;
 
@@ -5180,7 +5169,6 @@ scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       break;
 
     case S_VALUES_SCAN:
-      rvsidp = &scan_id->s.rvsid;
       break;
 
     case S_SET_SCAN:
@@ -6233,7 +6221,6 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   LOG_LSA ref_lsa;
   bool is_peeking;
   OBJECT_GET_STATUS object_get_status;
-  regu_variable_list_node *p;
 
   hsidp = &scan_id->s.hsid;
   p_current_oid = &hsidp->curr_oid;
@@ -9764,7 +9751,6 @@ scan_next_dblink_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   DBLINK_SCAN_ID *vaidp;
   SCAN_CODE qp_scan;
   DB_LOGICAL ev_res;
-  QFILE_TUPLE_RECORD tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
 
   vaidp = &scan_id->s.dblid;
 

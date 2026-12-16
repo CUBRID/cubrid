@@ -356,7 +356,9 @@ static int get_num_monitor_items (MONITOR_TYPE mnt_type, T_SHM_PROXY * shm_proxy
 static const char *get_access_mode_string (T_ACCESS_MODE_VALUE mode, int replica_only_flag);
 static const char *get_sql_log_mode_string (T_SQL_LOG_MODE_VALUE mode);
 static const char *get_status_string (T_APPL_SERVER_INFO * as_info_p, char appl_server);
+#if defined (GET_PSINFO) || defined (WINDOWS)
 static void get_cpu_usage_string (char *buf_p, float usage);
+#endif
 
 
 static void move (int x, int y);
@@ -982,7 +984,6 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
 {
   UINT64 qps;
   UINT64 lqs;
-  int col_len;
   time_t tran_start_time;
   char ip_str[16];
   int as_id;
@@ -1025,8 +1026,6 @@ appl_info_display (T_SHM_APPL_SERVER * shm_appl, T_APPL_SERVER_INFO * as_info_p,
 	  return;
 	}
     }
-
-  col_len = 0;
 
   if (shard_flag == ON)
     {
@@ -1197,7 +1196,7 @@ appl_monitor (char *br_vector, double elapsed_time)
 	  n += shm_br->br_info[i].appl_server_max_num;
 	}
 
-      appl_mnt_olds = (APPL_MONITORING_ITEM *) calloc (sizeof (APPL_MONITORING_ITEM), n);
+      appl_mnt_olds = (APPL_MONITORING_ITEM *) calloc (n, sizeof (APPL_MONITORING_ITEM));
       if (appl_mnt_olds == NULL)
 	{
 	  return -1;
@@ -1793,7 +1792,7 @@ brief_monitor (char *br_vector, MONITOR_TYPE mnt_type, double elapsed_time)
 
   if (mnt_items_old[mnt_type] == NULL)
     {
-      mnt_items_old[mnt_type] = (BR_MONITORING_ITEM **) calloc (sizeof (BR_MONITORING_ITEM *), shm_br->num_broker);
+      mnt_items_old[mnt_type] = (BR_MONITORING_ITEM **) calloc (shm_br->num_broker, sizeof (BR_MONITORING_ITEM *));
       if (mnt_items_old[mnt_type] == NULL)
 	{
 	  return -1;
@@ -1885,7 +1884,7 @@ brief_monitor (char *br_vector, MONITOR_TYPE mnt_type, double elapsed_time)
       if (mnt_items_old[mnt_type][br_index] == NULL)
 	{
 	  mnt_items_old[mnt_type][br_index] =
-	    (BR_MONITORING_ITEM *) calloc (sizeof (BR_MONITORING_ITEM), num_mnt_items);
+	    (BR_MONITORING_ITEM *) calloc (num_mnt_items, sizeof (BR_MONITORING_ITEM));
 	  if (mnt_items_old[mnt_type][br_index] == NULL)
 	    {
 	      str_out ("%s", "malloc error");
@@ -2435,7 +2434,7 @@ metadata_monitor (double elapsed_time)
 
   if (err_queries_old == NULL)
     {
-      err_queries_old = (INT64 *) calloc (sizeof (INT64), shm_br->num_broker);
+      err_queries_old = (INT64 *) calloc (shm_br->num_broker, sizeof (INT64));
       if (err_queries_old == NULL)
 	{
 	  goto free_and_error;
@@ -2444,7 +2443,7 @@ metadata_monitor (double elapsed_time)
 
   if (shard_stat_items_old == NULL)
     {
-      shard_stat_items_old = (SHARD_STAT_ITEM *) calloc (shard_stat_items_size, shm_br->num_broker);
+      shard_stat_items_old = (SHARD_STAT_ITEM *) calloc (shm_br->num_broker, shard_stat_items_size);
       if (shard_stat_items_old == NULL)
 	{
 	  goto free_and_error;
@@ -3232,6 +3231,7 @@ get_status_string (T_APPL_SERVER_INFO * as_info_p, char appl_server)
   return NULL;
 }
 
+#if defined (GET_PSINFO) || defined (WINDOWS)
 static void
 get_cpu_usage_string (char *buf_p, float usage)
 {
@@ -3246,3 +3246,4 @@ get_cpu_usage_string (char *buf_p, float usage)
       sprintf (buf_p, " - ");
     }
 }
+#endif

@@ -182,7 +182,6 @@ static int
 css_master_timeout (void)
 {
 #if !defined(WINDOWS)
-  int rv;
   SOCKET_QUEUE_ENTRY *temp;
 #endif
   struct timeval timeout;
@@ -197,7 +196,7 @@ css_master_timeout (void)
 #if !defined(WINDOWS)
   /* On the WINDOWS, it is not clear if we will ever have spawned child processes, at least initially.  There don't
    * appear to be any similarly named "wait" functions in the MSVC runtime library. */
-  rv = pthread_mutex_lock (&css_Master_socket_anchor_lock);
+  pthread_mutex_lock (&css_Master_socket_anchor_lock);
   for (temp = css_Master_socket_anchor; temp; temp = temp->next)
     {
       if (kill (temp->pid, 0) && errno == ESRCH)
@@ -1186,11 +1185,10 @@ static void
 css_master_select_error (void)
 {
 #if !defined(WINDOWS)
-  int rv;
   SOCKET_QUEUE_ENTRY *temp;
 
 again:
-  rv = pthread_mutex_lock (&css_Master_socket_anchor_lock);
+  pthread_mutex_lock (&css_Master_socket_anchor_lock);
   for (temp = css_Master_socket_anchor; temp; temp = temp->next)
     {
       if (!IS_INVALID_SOCKET (temp->fd) && fcntl (temp->fd, F_GETFL, 0) < 0)
@@ -1230,14 +1228,11 @@ again:
 static void
 css_check_master_socket_input (int *count, fd_set * fd_var)
 {
-#if !defined(WINDOWS)
-  int rv;
-#endif
   SOCKET_QUEUE_ENTRY *temp, *next;
   SOCKET new_fd;
 
 #if !defined(WINDOWS)
-  rv = pthread_mutex_lock (&css_Master_socket_anchor_lock);
+  pthread_mutex_lock (&css_Master_socket_anchor_lock);
 #endif
   for (temp = css_Master_socket_anchor; *count && temp; temp = next)
     {
@@ -1319,14 +1314,11 @@ css_check_master_socket_output (void)
 static int
 css_check_master_socket_exception (fd_set * fd_var)
 {
-#if !defined(WINDOWS)
-  int rv;
-#endif
   SOCKET_QUEUE_ENTRY *temp;
 
 again:
 #if !defined(WINDOWS)
-  rv = pthread_mutex_lock (&css_Master_socket_anchor_lock);
+  pthread_mutex_lock (&css_Master_socket_anchor_lock);
 #endif
   for (temp = css_Master_socket_anchor; temp; temp = temp->next)
     {

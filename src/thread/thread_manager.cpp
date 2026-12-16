@@ -46,6 +46,8 @@
 #include "resources.hpp"
 
 #include <cassert>
+#include <cstddef>
+#include <limits>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -91,8 +93,17 @@ namespace cubthread
 
     m_available_entries_count = m_max_threads;
 
-    m_all_entries = new entry[m_max_threads];
-    m_entry_dispatcher = new entry_dispatcher (m_all_entries, m_max_threads);
+    const std::size_t max_threads = m_max_threads;
+    const std::size_t max_entries =
+	    (static_cast<std::size_t> (std::numeric_limits<std::ptrdiff_t>::max ()) - sizeof (std::size_t)) / sizeof (entry);
+    if (max_threads > max_entries)
+      {
+	assert (false);
+	return;
+      }
+
+    m_all_entries = new entry[max_threads];
+    m_entry_dispatcher = new entry_dispatcher (m_all_entries, max_threads);
 #endif // not SA_MODE = SERVER_MODE
   }
 
@@ -383,8 +394,6 @@ namespace cubthread
 
     int error_code = NO_ERROR;
 #if defined (SERVER_MODE)
-    size_t old_manager_thread_count = 0;
-
     assert (Manager != NULL);
 
     Manager->set_max_thread_count_from_config ();

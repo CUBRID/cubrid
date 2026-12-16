@@ -205,7 +205,6 @@ static int get_expr_fcode_rank (FUNC_CODE fcode);
 static int get_operand_rank (PT_NODE * node);
 static int count_classes (PT_NODE * p);
 static QO_CLASS_INFO_ENTRY *grok_classes (QO_ENV * env, PT_NODE * dom_set, QO_CLASS_INFO_ENTRY * info);
-static int qo_data_compare (DB_DATA * data1, DB_DATA * data2, DB_TYPE type);
 static void qo_estimate_statistics (MOP class_mop, CLASS_STATS *);
 
 static void qo_node_free (QO_NODE *);
@@ -1248,7 +1247,7 @@ build_query_graph_function_index (PARSER_CONTEXT * parser, PT_NODE * tree, void 
 {
   PT_NODE *entity = NULL;
   UINTPTR spec_id = 0;
-  int i, k;
+  int i;
   MOP cls;
   SM_CLASS_CONSTRAINT *constraints;
   QO_SEGMENT *seg;
@@ -1278,7 +1277,6 @@ build_query_graph_function_index (PARSER_CONTEXT * parser, PT_NODE * tree, void 
 	      && ((cls = sm_find_class (entity->info.spec.entity_name->info.name.original)) != NULL))
 	    {
 	      constraints = sm_class_constraints (cls);
-	      k = 0;
 	      while (constraints != NULL)
 		{
 		  if (constraints->func_index_info)
@@ -1323,7 +1321,6 @@ build_query_graph_function_index (PARSER_CONTEXT * parser, PT_NODE * tree, void 
 			}
 		    }
 		  constraints = constraints->next;
-		  k++;
 		}
 	    }
 	}
@@ -5539,10 +5536,9 @@ static void
 add_hint (QO_ENV * env, PT_NODE * tree)
 {
   PT_HINT_ENUM hint;
-  int i, j, k;
+  int i, k;
   QO_NODE *node, *p_node;
   PT_NODE *arg, *p_arg, *spec, *p_spec;
-  int last_ordered_idx = 0;
 
   hint = tree->info.query.q.select.hint;
 
@@ -5574,6 +5570,7 @@ add_hint (QO_ENV * env, PT_NODE * tree)
     {
       /* check if spec_id of LEADING match spec_id of tables. */
       bool found = true;
+      p_node = NULL;
       for (arg = tree->info.query.q.select.leading; arg; arg = arg->next)
 	{
 	  for (i = 0; i < env->nnodes; i++)
@@ -5602,7 +5599,7 @@ add_hint (QO_ENV * env, PT_NODE * tree)
 	      for (i = 0; i < env->nnodes; i++)
 		{
 		  node = QO_ENV_NODE (env, i);
-		  if (node != p_node)
+		  if (p_node != NULL && node != p_node)
 		    {		/* skip out the first ordered node */
 		      bitset_add (&(QO_NODE_OUTER_DEP_SET (node)), QO_NODE_IDX (p_node));
 		    }
@@ -5617,7 +5614,7 @@ add_hint (QO_ENV * env, PT_NODE * tree)
 		  spec = QO_NODE_ENTITY_SPEC (node);
 		  /* check for arg list */
 		  p_arg = NULL;
-		  for (arg = tree->info.query.q.select.leading, j = 0; arg; arg = arg->next, j++)
+		  for (arg = tree->info.query.q.select.leading; arg; arg = arg->next)
 		    {
 		      if (spec->info.spec.id == arg->info.name.spec_id)
 			{
@@ -6398,7 +6395,6 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   int attr_id;
   QO_ATTR_CUM_STATS *cum_statsp;
   ATTR_STATS *attr_statsp;
-  int attr_hist_statsp_index = 0;
   BTREE_STATS *bt_statsp;
   int n_attrs;
   const char *name;
@@ -6508,9 +6504,8 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 
       /* search the attribute from the class information */
       attr_statsp = stats->attr_stats;
-      attr_hist_statsp_index = 0;
       n_attrs = stats->n_attrs;
-      for (j = 0; j < n_attrs; j++, attr_statsp++, attr_hist_statsp_index++)
+      for (j = 0; j < n_attrs; j++, attr_statsp++)
 	{
 	  if (attr_statsp->id == attr_id)
 	    {
@@ -6956,111 +6951,6 @@ qo_free_node_index_info (QO_ENV * env, QO_NODE_INDEX * node_indexp)
 
       free_and_init (node_indexp);
     }
-}
-
-/*
- * qo_data_compare () -
- *   return: 1, 0, -1
- *   data1(in):
- *   data2(in):
- *   type(in):
- *
- * Note: This is a simplified function that works with DB_DATA
- *      instead of DB_VALUE, which is the same function of 'qst_data_compare()'.
- */
-static int
-qo_data_compare (DB_DATA * data1, DB_DATA * data2, DB_TYPE type)
-{
-  int result;
-
-  switch (type)
-    {
-    case DB_TYPE_INTEGER:
-      result = (data1->i < data2->i) ? -1 : ((data1->i > data2->i) ? 1 : 0);
-      break;
-    case DB_TYPE_SHORT:
-      result = ((data1->sh < data2->sh) ? -1 : ((data1->sh > data2->sh) ? 1 : 0));
-      break;
-    case DB_TYPE_BIGINT:
-      result = ((data1->bigint < data2->bigint) ? -1 : ((data1->bigint > data2->bigint) ? 1 : 0));
-      break;
-    case DB_TYPE_FLOAT:
-      result = (data1->f < data2->f) ? -1 : ((data1->f > data2->f) ? 1 : 0);
-      break;
-    case DB_TYPE_DOUBLE:
-      result = (data1->d < data2->d) ? -1 : ((data1->d > data2->d) ? 1 : 0);
-      break;
-    case DB_TYPE_DATE:
-      result = ((data1->date < data2->date) ? -1 : ((data1->date > data2->date) ? 1 : 0));
-      break;
-    case DB_TYPE_TIME:
-      result = ((data1->time < data2->time) ? -1 : ((data1->time > data2->time) ? 1 : 0));
-      break;
-
-    case DB_TYPE_TIMESTAMPLTZ:
-    case DB_TYPE_TIMESTAMP:
-      result = ((data1->utime < data2->utime) ? -1 : ((data1->utime > data2->utime) ? 1 : 0));
-      break;
-    case DB_TYPE_TIMESTAMPTZ:
-      result = ((data1->timestamptz.timestamp < data2->timestamptz.timestamp)
-		? -1 : ((data1->timestamptz.timestamp > data2->timestamptz.timestamp) ? 1 : 0));
-      break;
-    case DB_TYPE_DATETIMELTZ:
-    case DB_TYPE_DATETIME:
-      if (data1->datetime.date < data2->datetime.date)
-	{
-	  result = -1;
-	}
-      else if (data1->datetime.date > data2->datetime.date)
-	{
-	  result = 1;
-	}
-      else if (data1->datetime.time < data2->datetime.time)
-	{
-	  result = -1;
-	}
-      else if (data1->datetime.time > data2->datetime.time)
-	{
-	  result = 1;
-	}
-      else
-	{
-	  result = 0;
-	}
-      break;
-    case DB_TYPE_DATETIMETZ:
-      if (data1->datetimetz.datetime.date < data2->datetimetz.datetime.date)
-	{
-	  result = -1;
-	}
-      else if (data1->datetimetz.datetime.date > data2->datetimetz.datetime.date)
-	{
-	  result = 1;
-	}
-      else if (data1->datetimetz.datetime.time < data2->datetimetz.datetime.time)
-	{
-	  result = -1;
-	}
-      else if (data1->datetimetz.datetime.time > data2->datetimetz.datetime.time)
-	{
-	  result = 1;
-	}
-      else
-	{
-	  result = 0;
-	}
-      break;
-    case DB_TYPE_MONETARY:
-      result = ((data1->money.amount < data2->money.amount)
-		? -1 : ((data1->money.amount > data2->money.amount) ? 1 : 0));
-      break;
-    default:
-      /* not numeric type */
-      result = 0;
-      break;
-    }
-
-  return result;
 }
 
 /*
@@ -8188,7 +8078,6 @@ qo_find_index_seg_terms (QO_ENV * env, QO_INDEX_ENTRY * index_entry, int idx, BI
 {
   int t;
   QO_TERM *qo_termp;
-  BITSET_ITERATOR iter;
 
   /* traverse all terms */
   for (t = 0; t < env->nterms; t++)
@@ -9558,7 +9447,7 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
   QO_NODE_INDEX_ENTRY *ni_entryp;
   SM_CLASS_CONSTRAINT *constraints, *consp;
   int *seg_idx, seg_idx_arr[NELEMENTS], nseg_idx;
-  bool found, is_hint_use, is_hint_ignore, is_hint_force, is_hint_all_except;
+  bool found, is_hint_use, is_hint_ignore, is_hint_force;
   BITSET index_segs, index_terms;
   bool special_index_scan = false;
 
@@ -9644,7 +9533,6 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
 	      /* search USING INDEX list */
 	      found = false;
 	      is_hint_use = is_hint_force = is_hint_ignore = false;
-	      is_hint_all_except = false;
 
 	      /* gather information */
 	      for (j = 0; j < QO_UI_N (uip); j++)
@@ -9661,7 +9549,6 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
 		      is_hint_ignore = true;
 		      break;
 		    case PT_IDX_HINT_ALL_EXCEPT:
-		      is_hint_all_except = true;
 		      break;
 		    }
 		}

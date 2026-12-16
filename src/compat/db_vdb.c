@@ -107,7 +107,6 @@ static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
 static int is_vclass_object (MOBJ class_);
 static char *get_reasonable_predicate (DB_ATTRIBUTE * att, char *predicate, int predicate_buf_sz);
 static void update_execution_values (PARSER_CONTEXT * parser, int result, CUBRID_STMT_TYPE statement_type);
-static void copy_execution_values (EXECUTION_STATE_VALUES * source, EXECUTION_STATE_VALUES * destination);
 static int values_list_to_values_array (PARSER_CONTEXT * parser, PT_NODE * values_list, DB_VALUE_ARRAY * values_array);
 static int set_prepare_info_into_list (DB_PREPARE_INFO * prepare_info, PT_NODE * statement);
 static PT_NODE *char_array_to_name_list (PARSER_CONTEXT * parser, char **names, int length);
@@ -158,8 +157,6 @@ static bool db_check_where_need_recompile (PARSER_CONTEXT * parser, PT_NODE * st
 static bool db_can_execute_statement_with_autocommit (PARSER_CONTEXT * parser, PT_NODE * statement);
 static PT_NODE *do_process_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg,
 						 int *continue_walk);
-
-static PT_NODE *do_execute_cte_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
 
 /*
  * db_is_bind_sensitive () - is value-adaptive replanning requested for this statement?
@@ -1980,11 +1977,8 @@ db_compile_statement_local_internal (DB_SESSION * session)
       /* we don't actually have the statement which will be executed and we need to get some information about it from
        * the server */
       DB_PREPARE_SUBQUERY_INFO *subquery_info;
-      int i, num_query;
+      int num_query;
       int err = do_get_prepared_statement_info (session, stmt_ndx, &num_query, &subquery_info);
-
-      QUERY_ID query_id;
-      QFILE_LIST_ID *list_id;
 
       if (err != NO_ERROR)
 	{
@@ -4287,13 +4281,6 @@ update_execution_values (PARSER_CONTEXT * parser, int result, CUBRID_STMT_TYPE s
       parser->execution_values.row_count = -1;
     }
   db_update_row_count_cache (parser->execution_values.row_count);
-}
-
-static void
-copy_execution_values (EXECUTION_STATE_VALUES * source, EXECUTION_STATE_VALUES * destination)
-{
-  assert (destination != NULL && source != NULL);
-  destination->row_count = source->row_count;
 }
 
 static int

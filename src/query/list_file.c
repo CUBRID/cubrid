@@ -80,7 +80,6 @@
 #define pthread_mutex_destroy(a)
 #define pthread_mutex_lock(a)	0
 #define pthread_mutex_unlock(a)
-static int rv;
 
 #define thread_sleep(a)
 #endif /* not SERVER_MODE */
@@ -189,9 +188,6 @@ struct qfile_list_cache_entry_pool
 /* list cache and related information */
 static QFILE_LIST_CACHE qfile_List_cache = { NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 };
 
-/* information of candidates to be removed from XASL cache */
-static QFILE_LIST_CACHE_CANDIDATE qfile_List_cache_candidate = { 0, 0, 0, 0, NULL, NULL, NULL, 0, 0, false };
-
 /* list cache entry pool */
 static QFILE_LIST_CACHE_ENTRY_POOL qfile_List_cache_entry_pool = { NULL, 0, 0 };
 
@@ -225,11 +221,8 @@ int qfile_Is_list_cache_disabled;
 static int qfile_Max_tuple_page_size;
 
 static int qfile_get_sort_list_size (SORT_LIST * sort_list);
-static int qfile_compare_tuple_values (const char *body1, int length1, const char *body2, int length2,
-				       TP_DOMAIN * domain, int *cmp);
-static void qfile_initialize_page_header (PAGE_PTR page_p);
-static void qfile_set_dirty_page_and_skip_logging (THREAD_ENTRY * thread_p, PAGE_PTR page_p, VFID * vfid_p,
-						   int free_page);
+static int qfile_compare_tuple_values (QFILE_TUPLE_RECORD * lhs, QFILE_TUPLE_RECORD * rhs, int col,
+				       TP_DOMAIN * domain_p, int *compare_result);
 static bool qfile_is_first_tuple (QFILE_LIST_ID * list_id_p);
 static bool qfile_is_last_page_full (QFILE_LIST_ID * list_id_p, int tuple_length, const bool is_ovf_page);
 static void qfile_set_dirty_page (THREAD_ENTRY * thread_p, PAGE_PTR page_p, int free_page, QMGR_TEMP_FILE * vfid_p);
@@ -251,8 +244,10 @@ static SCAN_CODE qfile_advance_single (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_
 static SCAN_CODE qfile_advance_group (THREAD_ENTRY * thread_p, QFILE_LIST_SCAN_ID * next_scan,
 				      QFILE_TUPLE_RECORD * next_tpl, QFILE_LIST_SCAN_ID * last_scan,
 				      QFILE_TUPLE_RECORD * last_tpl, QFILE_TUPLE_VALUE_TYPE_LIST * types);
-static int qfile_add_one_tuple (THREAD_ENTRY * thread_p, QFILE_LIST_ID * dst, QFILE_TUPLE lhs, QFILE_TUPLE rhs);
-static int qfile_add_two_tuple (THREAD_ENTRY * thread_p, QFILE_LIST_ID * dst, QFILE_TUPLE lhs, QFILE_TUPLE rhs);
+static int qfile_add_one_tuple (THREAD_ENTRY * thread_p, QFILE_LIST_ID * dest_list_p, QFILE_TUPLE lhs, int lhs_hdr,
+				QFILE_TUPLE rhs, int rhs_hdr);
+static int qfile_add_two_tuple (THREAD_ENTRY * thread_p, QFILE_LIST_ID * dest_list_p, QFILE_TUPLE lhs, int lhs_hdr,
+				QFILE_TUPLE rhs, int rhs_hdr);
 static int qfile_advance (THREAD_ENTRY * thread_p, ADVANCE_FUCTION advance_func, QFILE_TUPLE_RECORD * side_p,
 			  QFILE_TUPLE_RECORD * last_side_p, QFILE_LIST_SCAN_ID * scan_p,
 			  QFILE_LIST_SCAN_ID * last_scan_p, QFILE_LIST_ID * side_file_p, int *have_side_p);
@@ -342,16 +337,12 @@ static unsigned int qfile_hash_db_value_array (const void *key, unsigned int hts
 static int qfile_compare_equal_db_value_array (const void *key1, const void *key2);
 
 /* for list cache */
-static int qfile_assign_list_cache (void);
 static QFILE_LIST_CACHE_ENTRY *qfile_allocate_list_cache_entry (int req_size);
 static int qfile_free_list_cache_entry (THREAD_ENTRY * thread_p, void *data, void *args);
 static int qfile_print_list_cache_entry (THREAD_ENTRY * thread_p, FILE * fp, const void *key, void *data, void *args);
-static void qfile_add_uncommitted_list_cache_entry (int tran_index, QFILE_LIST_CACHE_ENTRY * lent);
-static void qfile_delete_uncommitted_list_cache_entry (int tran_index, QFILE_LIST_CACHE_ENTRY * lent);
 static int qfile_delete_list_cache_entry (THREAD_ENTRY * thread_p, void *data);
 static int qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, void *args);
 static int qfile_reassign_list_cache_entry_owner (THREAD_ENTRY * thread_p, void *data, void *args);
-static bool qfile_is_early_time (struct timeval *a, struct timeval *b);
 
 static int qfile_get_list_cache_entry_size_for_allocate (int nparam);
 #if defined(SERVER_MODE)
@@ -998,36 +989,6 @@ qfile_print_tuple (QFILE_TUPLE_VALUE_TYPE_LIST * type_list_p, QFILE_TUPLE tuple)
   fprintf (stdout, " }\n");
 }
 #endif
-
-static void
-qfile_initialize_page_header (PAGE_PTR page_p)
-{
-  OR_PUT_INT (page_p + QFILE_TUPLE_COUNT_OFFSET, 0);
-  OR_PUT_INT (page_p + QFILE_PREV_PAGE_ID_OFFSET, NULL_PAGEID);
-  OR_PUT_INT (page_p + QFILE_NEXT_PAGE_ID_OFFSET, NULL_PAGEID);
-  OR_PUT_INT (page_p + QFILE_LAST_TUPLE_OFFSET, 0);
-  OR_PUT_INT (page_p + QFILE_OVERFLOW_PAGE_ID_OFFSET, NULL_PAGEID);
-  OR_PUT_SHORT (page_p + QFILE_PREV_VOL_ID_OFFSET, NULL_VOLID);
-  OR_PUT_SHORT (page_p + QFILE_NEXT_VOL_ID_OFFSET, NULL_VOLID);
-  OR_PUT_SHORT (page_p + QFILE_OVERFLOW_VOL_ID_OFFSET, NULL_VOLID);
-#if !defined(NDEBUG)
-  /* suppress valgrind UMW error */
-  memset (page_p + QFILE_RESERVED_OFFSET, 0, QFILE_PAGE_HEADER_SIZE - QFILE_RESERVED_OFFSET);
-#endif
-}
-
-static void
-qfile_set_dirty_page_and_skip_logging (THREAD_ENTRY * thread_p, PAGE_PTR page_p, VFID * vfid_p, int free_page)
-{
-  LOG_DATA_ADDR addr;
-
-  addr.vfid = vfid_p;
-  addr.pgptr = page_p;
-  addr.offset = -1;
-  log_skip_logging (thread_p, &addr);
-
-  pgbuf_set_dirty (thread_p, page_p, free_page);
-}
 
 /*
  * qfile_load_xasl_node_header () - Load XASL node header from xasl stream
@@ -2971,8 +2932,6 @@ int
 qfile_truncate_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id)
 {
   int error_code = NO_ERROR;
-  int i;
-  PAGE_PTR page_p;
   QMGR_TEMP_FILE *tfile_vfid_p = list_id->tfile_vfid;
   if (list_id->last_pgptr != NULL)
     {
@@ -2989,10 +2948,13 @@ qfile_truncate_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id)
   list_id->tuple_cnt = 0;
   list_id->page_cnt = 0;
 #if !defined(NDEBUG)
-  for (i = 0; i < list_id->type_list.type_cnt; i++)
-    {
-      list_id->type_list.column_layout_array[i].has_bound_value = 0;
-    }
+  {
+    int i;
+    for (i = 0; i < list_id->type_list.type_cnt; i++)
+      {
+	list_id->type_list.column_layout_array[i].has_bound_value = 0;
+      }
+  }
 #endif
   list_id->first_vpid.pageid = NULL_PAGEID;
   list_id->first_vpid.volid = NULL_VOLID;
@@ -7735,7 +7697,6 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
   QFILE_LIST_CACHE_ENTRY *lent = NULL;
 #if defined(SERVER_MODE)
   int tran_index;
-  TRAN_ISOLATION tran_isolation;
   bool new_tran = true;
 #if defined(WINDOWS)
   unsigned int num_elements;
@@ -7794,9 +7755,8 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
     }
 
 #if defined(SERVER_MODE)
-  tran_index =
+  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 #endif
-    LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 
   /* look up the hash table with the key */
   lent = (QFILE_LIST_CACHE_ENTRY *) mht_get (qfile_List_cache.list_hts[xasl->list_ht_no], params);
@@ -7915,19 +7875,6 @@ qfile_end_use_of_list_cache_holders (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_H
     }
 
   *holders = NULL;
-}
-
-static bool
-qfile_is_early_time (struct timeval *a, struct timeval *b)
-{
-  if (a->tv_sec == b->tv_sec)
-    {
-      return a->tv_usec < b->tv_usec;
-    }
-  else
-    {
-      return a->tv_sec < b->tv_sec;
-    }
 }
 
 /*

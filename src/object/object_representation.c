@@ -1679,10 +1679,8 @@ or_unpack_oid_array (char *ptr, int n, OID ** oids)
  *    hfid(in): HFID value
  */
 char *
-or_pack_hfid (const char *ptr, const HFID * hfid)
+or_pack_hfid (char *ptr, const HFID * hfid)
 {
-  char *new_;
-
   ASSERT_ALIGN (ptr, INT_ALIGNMENT);
 
   if (hfid != NULL)
@@ -1694,9 +1692,7 @@ or_pack_hfid (const char *ptr, const HFID * hfid)
       OR_PUT_NULL_HFID (ptr);
     }
 
-  /* kludge, need to have all of these accept and return const args */
-  new_ = (char *) ptr + OR_HFID_SIZE;
-  return new_;
+  return (ptr + OR_HFID_SIZE);
 }
 
 /*
@@ -4112,7 +4108,6 @@ or_packed_set_length (setobj * set, int include_domain)
   int set_size;
   TP_DOMAIN *set_domain;
   DB_TYPE set_type;
-  int error;
 
   len = 0;
   if (set == NULL)
@@ -4157,7 +4152,7 @@ or_packed_set_length (setobj * set, int include_domain)
 
       for (i = 0; i < set_size; i++)
 	{
-	  error = setobj_get_element_ptr (set, i, &value);
+	  (void) setobj_get_element_ptr (set, i, &value);
 
 	  /* Second argument indicates whether to "collapse_null" values into nothing.  - can do this only if there is
 	   * an offset table. Third argument indicates whether or not to include the domain which - we do if the values
@@ -4204,7 +4199,6 @@ or_put_set (OR_BUF * buf, setobj * set, int include_domain)
   TP_DOMAIN *set_domain;
   DB_TYPE set_type;
   int set_size;
-  int error;
 
   if (set == NULL)
     {
@@ -4266,7 +4260,7 @@ or_put_set (OR_BUF * buf, setobj * set, int include_domain)
       /* iterate over the values */
       for (i = 0; i < set_size; i++)
 	{
-	  error = setobj_get_element_ptr (set, i, &value);
+	  (void) setobj_get_element_ptr (set, i, &value);
 
 	  /*
 	   * make an entry in the offset table or bound bit array if we
@@ -6284,7 +6278,11 @@ or_unpack_spacedb (char *ptr, SPACEDB_ALL * all, SPACEDB_ONEVOL ** vols, SPACEDB
 	    {
 	      return NULL;
 	    }
-	  strncpy ((*vols)[iter_vol].name, volname, DB_MAX_PATH_LENGTH);
+	  {
+	    size_t len = strnlen (volname, DB_MAX_PATH_LENGTH - 1);
+	    memcpy ((*vols)[iter_vol].name, volname, len);
+	    (*vols)[iter_vol].name[len] = '\0';
+	  }
 	}
     }
 

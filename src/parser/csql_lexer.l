@@ -134,6 +134,8 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %}
 
 %option yylineno
+%option noinput
+%option nounput
 
 %x QUOTED_NCHAR_STRING
 %x QUOTED_BIT_STRING
@@ -1897,7 +1899,7 @@ csql_yyerror_internal (const char *s, const int line, const int column)
 
 	  if (after_token)
 	    {
-              char* end_ptr = strstr (after_token, "$end");
+              const char *end_ptr = strstr (after_token, "$end");
 
               if (!end_ptr)
                {
@@ -1905,9 +1907,10 @@ csql_yyerror_internal (const char *s, const int line, const int column)
                }
               else
                {
-                 *end_ptr = '\0';
-                 strcat (msg, after_token);
-                 *end_ptr = '$';
+                 size_t prefix_len = (size_t) (end_ptr - after_token);
+                 size_t msg_len = strlen (msg);
+                 memcpy (msg + msg_len, after_token, prefix_len);
+                 msg[msg_len + prefix_len] = '\0';
                  end_ptr += 4; /* strlen("$end") */
                  strcat (msg, "';'");
                  if(*end_ptr)

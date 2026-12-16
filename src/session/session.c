@@ -70,12 +70,17 @@
 #include "memory_wrapper.hpp"
 
 #if !defined(SERVER_MODE)
+static inline int
+session_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)   0
+#define pthread_mutex_lock(a)   session_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* not SERVER_MODE */
 
 #define SESSIONS_HASH_SIZE 1000
@@ -224,9 +229,11 @@ typedef struct active_sessions
 /* the active sessions storage */
 static ACTIVE_SESSIONS sessions;
 
+#if defined (SERVER_MODE)
 static int session_remove_expired_sessions (THREAD_ENTRY * thread_p);
 
 static int session_check_timeout (SESSION_STATE * session_p, SESSION_INFO * active_sessions, bool * remove);
+#endif /* SERVER_MODE */
 
 static void session_free_prepared_statement (PREPARED_STATEMENT * stmt_p);
 
@@ -248,7 +255,9 @@ static SESSION_QUERY_ENTRY *qentry_to_sentry (QMGR_QUERY_ENTRY * qentry_p);
 static int session_preserve_temporary_files (THREAD_ENTRY * thread_p, SESSION_QUERY_ENTRY * q_entry);
 static void sentry_to_qentry (const SESSION_QUERY_ENTRY * sentry_p, QMGR_QUERY_ENTRY * qentry_p);
 static void session_free_sentry_data (THREAD_ENTRY * thread_p, SESSION_QUERY_ENTRY * sentry_p);
+#if defined (SERVER_MODE)
 static void session_set_conn_entry_data (THREAD_ENTRY * thread_p, SESSION_STATE * session_p);
+#endif
 static SESSION_STATE *session_get_session_state (THREAD_ENTRY * thread_p);
 #if !defined (NDEBUG) && defined (SERVER_MODE)
 static int session_state_verify_ref_count (THREAD_ENTRY * thread_p, SESSION_STATE * session_p);
@@ -385,7 +394,9 @@ session_state_uninit (void *st)
   PREPARED_STATEMENT *pcurent = NULL, *pnext = NULL;
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
   SESSION_QUERY_ENTRY *qcurent = NULL, *qnext = NULL;
+#if defined (SESSION_DEBUG)
   int cnt = 0;
+#endif
 
   if (session == NULL)
     {
@@ -438,7 +449,9 @@ session_state_uninit (void *st)
       session_free_sentry_data (thread_p, qcurent);
       free_and_init (qcurent);
       qcurent = qnext;
+#if defined (SESSION_DEBUG)
       cnt++;
+#endif
     }
   session->queries = NULL;
 
@@ -848,7 +861,7 @@ int
 session_state_destroy (THREAD_ENTRY * thread_p, const SESSION_ID id, bool is_keep_session)
 {
   SESSION_STATE *session_p;
-  int error = NO_ERROR, success = 0;
+  int error = NO_ERROR;
 
 #if defined (SESSION_DEBUG)
   er_log_debug (ARG_FILE_LINE, "removing session %u", id);
@@ -1003,6 +1016,7 @@ session_check_session (THREAD_ENTRY * thread_p, const SESSION_ID id, const char 
   return error;
 }
 
+#if defined (SERVER_MODE)
 /*
  * session_remove_expired_sessions () - remove expired sessions
  *   return      : NO_ERROR or error code
@@ -1013,7 +1027,7 @@ session_remove_expired_sessions (THREAD_ENTRY * thread_p)
 #define EXPIRED_SESSION_BUFFER_SIZE 1024
   session_hashmap_iterator it = { thread_p, sessions.states_hashmap };
   SESSION_STATE *state = NULL;
-  int err = NO_ERROR, success = 0;
+  int err = NO_ERROR;
   bool is_expired = false;
   SESSION_INFO active_sessions;
   SESSION_ID expired_sid_buffer[EXPIRED_SESSION_BUFFER_SIZE];
@@ -1181,6 +1195,7 @@ session_check_timeout (SESSION_STATE * session_p, SESSION_INFO * active_sessions
 
   return err;
 }
+#endif /* SERVER_MODE */
 
 /*
  * free_session_variable () - free memory allocated for a session variable
@@ -2550,7 +2565,7 @@ qentry_to_sentry (QMGR_QUERY_ENTRY * qentry_p)
 static int
 session_preserve_temporary_files (THREAD_ENTRY * thread_p, SESSION_QUERY_ENTRY * qentry_p)
 {
-  QMGR_TEMP_FILE *tfile_vfid_p = NULL, *temp = NULL;
+  QMGR_TEMP_FILE *tfile_vfid_p = NULL;
 
   if (qentry_p == NULL)
     {
@@ -2575,7 +2590,6 @@ session_preserve_temporary_files (THREAD_ENTRY * thread_p, SESSION_QUERY_ENTRY *
 		  tfile_vfid_p->preserved = true;
 		}
 	    }
-	  temp = tfile_vfid_p;
 	  tfile_vfid_p = tfile_vfid_p->next;
 	}
     }
@@ -2878,6 +2892,7 @@ session_is_queryid_idle (THREAD_ENTRY * thread_p, const QUERY_ID query_id, QUERY
   return true;
 }
 
+#if defined (SERVER_MODE)
 /*
  * session_set_conn_entry_data () - set references to session state objects
  *				    into the connection entry associated
@@ -2889,7 +2904,6 @@ session_is_queryid_idle (THREAD_ENTRY * thread_p, const QUERY_ID query_id, QUERY
 static void
 session_set_conn_entry_data (THREAD_ENTRY * thread_p, SESSION_STATE * session_p)
 {
-#if defined(SERVER_MODE)
   if (thread_p == NULL)
     {
       thread_p = thread_get_thread_entry_info ();
@@ -2907,8 +2921,8 @@ session_set_conn_entry_data (THREAD_ENTRY * thread_p, SESSION_STATE * session_p)
     }
   thread_p->private_lru_index = session_p->private_lru_index;
   pgbuf_thread_variables_init (thread_p);
-#endif
 }
+#endif /* SERVER_MODE */
 
 /*
  * session_get_session_parameter () - get a reference to a system parameter
@@ -3384,10 +3398,12 @@ session_get_load_session (THREAD_ENTRY * thread_p, REFPTR (load_session, load_se
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
 /* session_destroy_attached_sessions () at the end of the session itself, when every connection's share goes */
 static const int SESSION_STREAM_ALL_CLIENTS = -1;
 /* session_take_stream_session () for a stream of any transaction; no transaction has this index */
 static const int SESSION_STREAM_ANY_TRAN = -2;
+#endif /* SERVER_MODE */
 
 /*
  * session_stream_client_id () - The connection a stream session or a handle belongs to
@@ -3419,6 +3435,7 @@ session_stream_slot_is_callers (SESSION_STATE * state_p, THREAD_ENTRY * thread_p
 	  && state_p->stream_session_trid == logtb_find_current_tranid (thread_p));
 }
 
+#if defined (SERVER_MODE)
 /* the caller holds stream_mutex */
 static bool
 session_stream_slot_matches (SESSION_STATE * state_p, int client_id, int tran_index)
@@ -3489,6 +3506,7 @@ session_take_stream_session (SESSION_STATE * state_p, int client_id, int tran_in
 
   return taken;
 }
+#endif /* SERVER_MODE */
 
 /* the caller holds stream_mutex */
 static int
@@ -3627,7 +3645,6 @@ session_use_stream_session (THREAD_ENTRY * thread_p, REFPTR (stream_session, str
 			    struct session_state **held)
 {
   SESSION_STATE *state_p = NULL;
-  int client_id = session_stream_client_id (thread_p);
   int error_code = NO_ERROR;
 
   stream_session_ref_ptr = NULL;
@@ -3781,6 +3798,7 @@ session_end_stream_session (THREAD_ENTRY * thread_p)
 #endif /* SERVER_MODE */
 }
 
+#if defined (SERVER_MODE)
 /* the session's download handles, or NULL before its first download; a table once made stays with the entry */
 static stream_handle_table *
 session_stream_handles_of (SESSION_STATE * state_p)
@@ -3793,6 +3811,7 @@ session_stream_handles_of (SESSION_STATE * state_p)
 
   return handles;
 }
+#endif /* SERVER_MODE */
 
 /*
  * session_get_stream_handles () - The download handles this session's client holds
