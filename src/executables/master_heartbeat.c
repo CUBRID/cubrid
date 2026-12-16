@@ -2138,7 +2138,9 @@ hb_resource_withdraw_promotion (void)
  *       - another node told it is master after this node became master: both have been master (split-brain). The
  *         applylogdb of a source this node dropped log of stops at the log past where it dropped it
  *         (la_skip_tail_record ()), whichever node it is: the node heard may be another than the old master.
- *       - a node came back after a node was declared lost: the log this node dropped may be on it.
+ *       - a node came back after a node was declared lost: the log this node dropped may be on it. cub_master
+ *         does not know whether an applylogdb cut a log (a copied log may have been synchronized), so it is a
+ *         warning that points to the cut notification of applylogdb.
  */
 static void
 hb_cluster_check_heard_in_promotion (HB_NODE_ENTRY * node, HB_NODE_STATE_TYPE prev_state, HB_NODE_STATE_TYPE state)
@@ -2160,10 +2162,11 @@ hb_cluster_check_heard_in_promotion (HB_NODE_ENTRY * node, HB_NODE_STATE_TYPE pr
     {
       node->came_back_told = true;
       snprintf (hb_info_str, HB_INFO_STR_MAX,
-		"HA verdict: node %s came back after this node dropped the log it had not received from a lost node "
-		"in epoch %lld.%d. node %s may hold log this node does not have: rebuild it", node->host_name,
+		"HA verdict: node %s came back after a node was declared lost in epoch %lld.%d of this node. if an "
+		"applylogdb of this node logged that it cut the log of a source it had not received, node %s may hold "
+		"log this node does not have: rebuild it then", node->host_name,
 		(long long int) hb_Promotion.epoch.start, hb_Promotion.epoch.seq, node->host_name);
-      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+      MASTER_ER_SET (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
     }
 
   if (prev_state != state)
