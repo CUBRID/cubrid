@@ -1788,8 +1788,8 @@ cgw_schema_attr_set_type (T_CGW_SCHEMA_ATTR * attr, const T_ODBC_COL_INFO * col_
  *           left untyped
  *   hdbc(in): connected ODBC handle
  *   table_name(in): remote table name
- *   attrs(in/out): schema_info rows, is_invisible already resolved
- *   count(in): number of rows
+ *   attrs(in/out): the invisible rows of schema_info, after the visible ones
+ *   count(in): number of invisible rows
  *
  * Note: invisible columns never appear in "SELECT *", so they are selected by name.
  *   Identifiers are quoted with the driver's quote character to keep names that are
@@ -1805,18 +1805,10 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
   T_ODBC_COL_INFO col_info;
   char *sql = NULL, *p;
   size_t sql_len;
-  int i, c, num_invisible = 0, err = ER_FAILED;
+  int i, err = ER_FAILED;
   char quote_ch = '\0';
 
-  for (i = 0; i < count; i++)
-    {
-      if (attrs[i].is_invisible)
-	{
-	  num_invisible++;
-	}
-    }
-
-  if (num_invisible == 0)
+  if (count == 0)
     {
       return NO_ERROR;
     }
@@ -1832,7 +1824,7 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
 
   /* "SELECT " + per column (2 quotes + name + ", ") + " FROM " + table + NUL */
   sql_len = COL_NAME_LEN + 4;
-  sql_len = strlen (table_name) + sql_len * num_invisible + 32;
+  sql_len = strlen (table_name) + sql_len * count + 32;
   sql = (char *) MALLOC (sql_len);
   if (sql == NULL)
     {
@@ -1840,21 +1832,16 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
     }
 
   p = sql + snprintf (sql, sql_len, "SELECT ");
-  for (i = 0, c = 0; i < count; i++)
+  for (i = 0; i < count; i++)
     {
-      if (!attrs[i].is_invisible)
-	{
-	  continue;
-	}
-
       if (quote_ch != '\0')
 	{
-	  p += snprintf (p, sql_len - (size_t) (p - sql), "%s%c%s%c", (c++ > 0) ? ", " : "", quote_ch,
+	  p += snprintf (p, sql_len - (size_t) (p - sql), "%s%c%s%c", (i > 0) ? ", " : "", quote_ch,
 			 attrs[i].attr_name, quote_ch);
 	}
       else
 	{
-	  p += snprintf (p, sql_len - (size_t) (p - sql), "%s%s", (c++ > 0) ? ", " : "", attrs[i].attr_name);
+	  p += snprintf (p, sql_len - (size_t) (p - sql), "%s%s", (i > 0) ? ", " : "", attrs[i].attr_name);
 	}
     }
   /* WHERE 1=0: only the description is wanted, and a driver that describes on execute
@@ -1885,7 +1872,7 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
     {
       goto end;
     }
-  if (num_cols != num_invisible)
+  if (num_cols != count)
     {
       er_clear ();		/* a warning the describe returned is not why it is refused */
       goto end;
@@ -1894,19 +1881,9 @@ cgw_describe_invisible_attrs (SQLHDBC hdbc, const char *table_name, T_CGW_SCHEMA
   /* one result column per invisible attribute, in the order the select list named them:
    * SQL keeps the select-list order, so the position is the mapping and the label is only
    * checked to confirm the driver described the identifier that was asked for */
-  for (c = 1, i = 0; c <= num_cols; c++, i++)
+  for (i = 0; i < count; i++)
     {
-      while (i < count && !attrs[i].is_invisible)
-	{
-	  i++;
-	}
-
-      if (i >= count)
-	{
-	  er_clear ();
-	  goto end;
-	}
-      if (cgw_get_col_info (hstmt, c, &col_info) < 0)
+      if (cgw_get_col_info (hstmt, i + 1, &col_info) < 0)
 	{
 	  goto end;
 	}
@@ -2293,7 +2270,7 @@ cgw_schema_info_attribute (SQLHDBC hdbc, char *table_name, T_CGW_SCHEMA_ATTR ** 
 
   /* 3. invisible columns are absent from the describe above: type them from a describe of
    * their own, so that every column carries the metadata the "SELECT *" prepare gives */
-  if (cgw_describe_invisible_attrs (hdbc, table_name, attrs, count) < 0)
+  if (cgw_describe_invisible_attrs (hdbc, table_name, attrs + num_cols, count - num_cols) < 0)
     {
       remote_failed = (db_error_code () != 0);
       goto end;

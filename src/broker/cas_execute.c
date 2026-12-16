@@ -9839,8 +9839,8 @@ class_attr_info (const char *class_name, DB_ATTRIBUTE * attr, char *attr_pattern
       scale = (short) db_domain_scale (domain);
     }
 
-  /* The codeset a character column's values are stored and compared in - what a DBLink
-   * client needs to decide whether a predicate on this column can be pushed down, and
+  /* The codeset a character column's values are stored and compared in - what a client
+   * needs to decide whether a predicate on this column can be pushed down, and
    * something the DOMAIN column cannot express.  -1 says "not applicable" so the client
    * never has to guess.
    *

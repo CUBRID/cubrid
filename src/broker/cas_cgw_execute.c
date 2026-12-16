@@ -1152,10 +1152,10 @@ ux_cgw_schema_info (int schema_type, char *table_name, char *attr_name, char fla
 
   if (table_name == NULL || (flag & CCI_CLASS_NAME_PATTERN_MATCH))
     {
-      /* the ODBC catalog lookup below matches one table literally - it escapes the
-       * wildcards of the name it is given - so a class-name pattern, or no name at all,
-       * cannot be answered.  Report that instead of returning the columns of whatever
-       * single table happens to match the pattern text. */
+      /* the lookup below hands the name to the remote's own parser as SQL text, so it
+       * reaches one table only - a class-name pattern, or no name at all, cannot be
+       * answered.  Report that instead of returning the columns of whatever single
+       * table the pattern text happens to name. */
       err_code = ERROR_INFO_SET (CAS_ER_NOT_IMPLEMENTED, CAS_ERROR_INDICATOR);
       goto schema_info_error;
     }
@@ -1278,8 +1278,9 @@ ux_cgw_fetch_schema_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fe
       cgw_schema_res_short (net_buf, 0);
       /* 9. default */
       cgw_schema_res_string (net_buf, "");
-      /* 10. order - the remote definition order, which the attribute filter does not
-       * renumber; the row index would report a different ordinal than a regular CAS */
+      /* 10. order - attr_order (the visible columns in "SELECT *" order, then the
+       * invisible ones), which the attribute filter does not renumber, so a filtered
+       * row keeps its position in the whole list */
       cgw_schema_res_int (net_buf, at->attr_order);
       /* 11. class name, 12. source class - the remote table has no superclass, so the
        * source class is the table itself, as fetch_attribute () reports for a
