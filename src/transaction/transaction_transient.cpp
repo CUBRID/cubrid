@@ -22,6 +22,7 @@
 #include "es.h"
 #include "heap_file.h"
 #include "lob_locator.hpp"
+#include "log_manager.h"
 #include "oid.h"
 #include "memory_hash.h"
 #include "memory_private_allocator.hpp"
@@ -494,6 +495,37 @@ lob_locator_bottom_state (const lob_locator_entry *entry)
       bottom = bottom->prev;
     }
   return bottom->state;
+}
+
+/*
+ * tx_lob_locator_separate_sysop () - make the next system operation start after the last state of the locators
+ *
+ * return: nothing
+ *   thread_p(in): thread entry
+ *
+ * Note: A locator state keeps the LSA of the last savepoint or system operation as the start of its interval, and a
+ *       partial rollback undoes the states at or after the rollback LSA. A system operation starts at the tail LSA
+ *       without a log record, so when no record follows the last savepoint (a client DML that flushes its rows
+ *       late), the next server statement would start at the LSA that the earlier states keep, and its rollback would
+ *       undo them too. Append a dummy record so that the statement starts after them.
+ */
+void
+tx_lob_locator_separate_sysop (cubthread::entry *thread_p)
+{
+  LOG_TDES *tdes;
+  const LOG_LSA *last_lsa;
+
+  tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  if (tdes == NULL || RB_EMPTY (&tdes->lob_locator_root))
+    {
+      return;
+    }
+
+  last_lsa = LSA_GE (&tdes->savept_lsa, &tdes->topop_lsa) ? &tdes->savept_lsa : &tdes->topop_lsa;
+  if (LSA_EQ (&tdes->tail_lsa, last_lsa))
+    {
+      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+    }
 }
 
 void
