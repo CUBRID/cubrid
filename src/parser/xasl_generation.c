@@ -510,7 +510,6 @@ static int pt_add_subinsert_class_oids (const OID * class_oids, int count);
 static PT_NODE *pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl);
 static int pt_move_subinsert_class_oids (XASL_NODE * xasl);
-static int pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl);
 static int pt_add_for_update_class_oids (XASL_NODE * xasl, PT_NODE * select);
 static bool pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static bool pt_gby_output_reads_order (PARSER_CONTEXT * parser, PT_NODE * select_node);
@@ -5342,7 +5341,7 @@ pt_find_attribute_with_func_index_expr (PARSER_CONTEXT * parser, const PT_NODE *
 		    }
 
 		  attr_str = parser_print_function_index_expr (parser, attr);
-		  if (name_str != NULL && attr_str != NULL && intl_identifier_casecmp (name_str, attr_str) == 0)
+		  if (name_str != NULL && attr_str != NULL && pt_str_compare_print (name_str, attr_str) == 0)
 		    {
 		      return i;
 		    }
@@ -6401,7 +6400,7 @@ pt_to_pos_descr (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * pos_p, PT
 		}
 	      else if (node->node_type == PT_EXPR || node->node_type == PT_DOT_)
 		{
-		  if (pt_str_compare (node_str, parser_print_tree (parser, temp), CASE_INSENSITIVE) == 0)
+		  if (pt_str_compare_print (node_str, parser_print_tree (parser, temp)) == 0)
 		    {
 		      pos_p->pos_no = i;
 		    }
@@ -8072,6 +8071,54 @@ pt_decide_operand_coercion (ARITH_TYPE * arith)
 				     selection | REGU_CONV_NULL_ON_FUNCTION_ERRORS);
 	}
     }
+}
+
+/*
+ * pt_widen_limit_sum () - make the offset + count of a LIMIT rewrite add in BIGINT when both operands are SMALLINT or
+ *			   INTEGER, so that the sum does not overflow in the type of its operands
+ *   return:
+ *   regu(in/out): the sum, flagged REGU_VARIABLE_LIMIT_SUM
+ *
+ * Note: A sum beyond BIGINT gives the BIGINT maximum or minimum in fetch_limit_sum_ovf (). Other operand types keep
+ *	 their sum.
+ */
+static void
+pt_widen_limit_sum (REGU_VARIABLE * regu)
+{
+  ARITH_TYPE *arith = regu->value.arithptr;
+  REGU_VARIABLE *operand[2] = { arith->leftptr, arith->rightptr };
+  TP_DOMAIN *bigint_domain = tp_domain_resolve_default (DB_TYPE_BIGINT);
+  int i;
+
+  if (arith->domain == NULL
+      || (TP_DOMAIN_TYPE (arith->domain) != DB_TYPE_INTEGER && TP_DOMAIN_TYPE (arith->domain) != DB_TYPE_SHORT))
+    {
+      return;
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      if (!pt_regu_domain_is_fixed (operand[i]) || operand[i]->vfetch_to != NULL
+	  || (TP_DOMAIN_TYPE (operand[i]->domain) != DB_TYPE_INTEGER
+	      && TP_DOMAIN_TYPE (operand[i]->domain) != DB_TYPE_SHORT))
+	{
+	  return;
+	}
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      pt_set_operand_conversion (operand[i], bigint_domain, DOMAIN_CONVERT_IMPLICIT);
+      if (operand[i]->vfetch_to == NULL)
+	{
+	  /* out of memory, the error is set */
+	  return;
+	}
+    }
+
+  arith->domain = bigint_domain;
+  regu->domain = bigint_domain;
+  regu_dbval_type_init (arith->value, DB_TYPE_BIGINT);
 }
 
 /*
@@ -10495,49 +10542,6 @@ pt_move_subinsert_class_oids (XASL_NODE * xasl)
 }
 
 /*
- * pt_add_click_counter_class_oids () - add the classes the click counters of a query write to the classes its top XASL
- *					writes, except a partitioned class, which pt_Click_counter_class_oids holds
- *   return: NO_ERROR or ER_FAILED
- *   top_xasl(in/out): the top XASL of the query
- *   xasl(in): the XASL whose click counters are added, the operands of a set operation included
- */
-static int
-pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl)
-{
-  int error;
-
-  if (xasl == NULL)
-    {
-      return NO_ERROR;
-    }
-
-  for (SELUPD_LIST * selupd = xasl->selected_upd_list; selupd != NULL; selupd = selupd->next)
-    {
-      if (!OID_ISNULL (&selupd->class_oid))
-	{
-	  error = pt_add_write_class_oids (top_xasl, &selupd->class_oid, 1);
-	  if (error != NO_ERROR)
-	    {
-	      return error;
-	    }
-	}
-      top_xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
-    }
-
-  if (xasl->type == UNION_PROC || xasl->type == DIFFERENCE_PROC || xasl->type == INTERSECTION_PROC)
-    {
-      error = pt_add_click_counter_class_oids (top_xasl, xasl->proc.union_.left);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-      return pt_add_click_counter_class_oids (top_xasl, xasl->proc.union_.right);
-    }
-
-  return NO_ERROR;
-}
-
-/*
  * pt_oid_array_contains () - whether an OID array holds an OID
  *   return: true when it does
  *   oid_list(in): the array
@@ -11139,7 +11143,7 @@ pt_add_func_index_result_attr (PARSER_CONTEXT * parser, PT_NODE * spec, SM_CLASS
   for (attr = table_info->attribute_list; attr != NULL; attr = attr->next)
     {
       if (attr->node_type == PT_NAME && PT_NAME_INFO_IS_FLAGED (attr, PT_NAME_INFO_FUNC_INDEX_RESULT)
-	  && !intl_identifier_casecmp (attr->info.name.original, expr_str))
+	  && pt_str_compare_print (attr->info.name.original, expr_str) == 0)
 	{
 	  return attr;
 	}
@@ -11408,7 +11412,7 @@ pt_get_func_index_result_attr (PARSER_CONTEXT * parser, PT_NODE * node)
 
   for (e = parser->symbols->func_idx_cover_list; e != NULL; e = e->next)
     {
-      if (e->spec_id == spec_id && !intl_identifier_casecmp (expr_str, e->expr_str))
+      if (e->spec_id == spec_id && pt_str_compare_print (expr_str, e->expr_str) == 0)
 	{
 	  return e->result_attr;
 	}
@@ -13737,6 +13741,10 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		{
 		  /* CBRD-27583: the operands were made for this node alone */
 		  pt_decide_operand_coercion (regu->value.arithptr);
+		  if (REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_LIMIT_SUM))
+		    {
+		      pt_widen_limit_sum (regu);
+		    }
 		}
 	      if (regu != NULL && regu->type == TYPE_INARITH && regu->value.arithptr->fails == NO_ERROR)
 		{
@@ -19279,17 +19287,17 @@ pt_link_regu_to_selupd_list (PARSER_CONTEXT * parser, REGU_VARIABLE_LIST regulis
 	{
 	  return NULL;
 	}
+      /* collected here, not from the selupd lists, because a rewrite can leave this XASL below a wrapper */
+      if (pt_append_class_oids (&pt_Click_counter_class_oids, &pt_Num_click_counter_class_oids, oid_ptr, 1) != NO_ERROR)
+	{
+	  return NULL;
+	}
       if (is_partition != DB_NOT_PARTITIONED_CLASS)
 	{
 	  /* if target class is a partitioned class, the class to access will be determimed at execution time. so do
 	   * not set class oid and hfid */
 	  OID_SET_NULL (&node->class_oid);
 	  HFID_SET_NULL (&node->class_hfid);
-	  if (pt_append_class_oids (&pt_Click_counter_class_oids, &pt_Num_click_counter_class_oids, oid_ptr, 1) !=
-	      NO_ERROR)
-	    {
-	      return NULL;
-	    }
 	}
       else
 	{
@@ -31204,8 +31212,11 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
 	}
-      if (pt_add_click_counter_class_oids (xasl, xasl) != NO_ERROR
-	  || pt_add_write_class_oids (xasl, pt_Click_counter_class_oids, pt_Num_click_counter_class_oids) != NO_ERROR
+      if (pt_Num_click_counter_class_oids > 0)
+	{
+	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
+	}
+      if (pt_add_write_class_oids (xasl, pt_Click_counter_class_oids, pt_Num_click_counter_class_oids) != NO_ERROR
 	  || (node->node_type == PT_SELECT && PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_FOR_UPDATE)
 	      && pt_add_for_update_class_oids (xasl, node) != NO_ERROR)
 	  || pt_add_read_class_oids (parser, node, xasl) != NO_ERROR)
@@ -33055,7 +33066,7 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
 	    }
 	  else if (node->node_type == PT_EXPR)
 	    {
-	      if (pt_str_compare (node_str, parser_print_tree (parser, expr), CASE_INSENSITIVE) == 0)
+	      if (pt_str_compare_print (node_str, parser_print_tree (parser, expr)) == 0)
 		{
 		  pos_p->pos_no = i;
 		}
@@ -37902,7 +37913,7 @@ pt_find_group_key_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * group
 	}
 
       /* brute method, compare printed trees */
-      if (pt_str_compare (str_select, str_group, CASE_INSENSITIVE) == 0)
+      if (pt_str_compare_print (str_select, str_group) == 0)
 	{
 	  return i;
 	}

@@ -2172,6 +2172,7 @@ struct pt_create_entity_info
   PT_CREATE_SELECT_ACTION create_select_action;	/* nothing | REPLACE | IGNORE for CREATE SELECT */
   unsigned or_replace:1;	/* OR REPLACE clause for create view */
   unsigned if_not_exists:1;	/* IF NOT EXISTS clause for create table | class */
+  unsigned cdc_ddl_logged:1;	/* CREATE ... AS SELECT logged its CDC DDL before inserting the rows */
 };
 
 /* ANALYZE UPDATE/DROP HISTOGRAM INFO */
@@ -2691,6 +2692,9 @@ struct pt_host_var_info
 				 * moves it to a derived position of that domain (pt_assign_host_var_position); a later
 				 * translation, which makes no derived position, leaves it at its user position for its
 				 * consumer to convert */
+  bool typed_by_value;		/* CBRD-25678: typed by its value in the compilation of a bind type signature
+				 * (pt_type_host_var_by_value); a collation context converts it with a CAST, as it converts
+				 * a string literal, since the value is sent in its own codeset and collation */
 };
 
 /* Info for lists of PT_NODE */

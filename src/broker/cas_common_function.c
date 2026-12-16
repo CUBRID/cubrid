@@ -73,7 +73,7 @@ typedef void (*BIND_WRITE_FN) (BIND_LINE * line, const BIND_HEADER * header, cha
 			       INTL_CODESET charset);
 
 static void bind_line_flush (BIND_LINE * line);
-static void bind_line_printf (BIND_LINE * line, const char *fmt, ...);
+static void bind_line_printf (BIND_LINE * line, const char *fmt, ...) __attribute__ ((format (printf, 2, 3)));
 static void bind_line_append (BIND_LINE * line, const char *p, int n);
 static void bind_value_write (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value,
 			      INTL_CODESET charset);
@@ -476,7 +476,7 @@ bind_write_lob (BIND_LINE * line, const BIND_HEADER * header, char type, void *n
   BIND_PRINT_HEADER (line, header);
   if (db_elo)
     {
-      bind_line_printf (line, "%s|%lld|%s|%s|%d", (type == CCI_U_TYPE_BLOB) ? "BLOB" : "CLOB", db_elo->size,
+      bind_line_printf (line, "%s|%lld|%s|%s|%d", (type == CCI_U_TYPE_BLOB) ? "BLOB" : "CLOB", (long long) db_elo->size,
 			db_elo->locator, db_elo->meta_data, db_elo->type);
     }
   else
