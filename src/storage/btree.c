@@ -1289,7 +1289,7 @@ static PAGE_PTR btree_find_leftmost_leaf (THREAD_ENTRY * thread_p, BTID * btid, 
 static PAGE_PTR btree_find_rightmost_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid,
 					   BTREE_STATS * stat_info_p);
 static PAGE_PTR btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid,
-					     BTREE_STATS * stat_info_p);
+					     BTREE_STATS * stat_info_p, double *leaf_weight);
 static PAGE_PTR btree_find_boundary_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid, BTREE_STATS * stat_info,
 					  BTREE_BOUNDARY where);
 static int btree_find_next_index_record (THREAD_ENTRY * thread_p, BTREE_SCAN * bts);
@@ -1973,9 +1973,9 @@ btree_fix_root_with_info (THREAD_ENTRY * thread_p, BTID * btid, PGBUF_LATCH_MODE
     {
       /* Get b-tree info. */
       btid_int_p->sys_btid = btid;
-      if (btree_glean_root_header_info (thread_p, root_header, btid_int_p, true) != NO_ERROR)
+      if (btree_glean_root_header_info (thread_p, root_page, root_header, btid_int_p, true) != NO_ERROR)
 	{
-	  assert (false);
+	  ASSERT_ERROR ();
 	  pgbuf_unfix (thread_p, root_page);
 	  return NULL;
 	}
@@ -6429,19 +6429,44 @@ btree_generate_prefix_domain (BTID_INT * btid)
 }
 
 /*
+ * btree_get_root_key_type () - the key type in a root header
+ *   return: cached domain, or NULL with an error
+ *   root_page(in): fixed root page
+ *   root_header(in): root header in root_page
+ */
+static TP_DOMAIN *
+btree_get_root_key_type (THREAD_ENTRY * thread_p, PAGE_PTR root_page, const BTREE_ROOT_HEADER * root_header)
+{
+  /* the packed domain is the rest of the header record */
+  int size = spage_get_record_length (thread_p, root_page, HEADER);
+  TP_DOMAIN *key_type;
+
+  size -= (int) offsetof (BTREE_ROOT_HEADER, packed_key_domain);
+  key_type = tp_domain_from_packed (root_header->packed_key_domain, size);
+  if (key_type == NULL && er_errid () == NO_ERROR)
+    {
+      /* or_get_domain () does not report every failure */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+    }
+
+  return key_type;
+}
+
+/*
  * btree_glean_root_header_info () -
- *   return:
- *   root_header(in):
+ *   return: error code
+ *   root_page(in): fixed root page
+ *   root_header(in): root header in root_page
  *   btid(in):
+ *   is_key_type(in): false if btid has the key type already (an index scan that is opened again)
  *
  * Note: This captures the interesting header info into the BTID_INT structure.
  */
 int
-btree_glean_root_header_info (THREAD_ENTRY * thread_p, BTREE_ROOT_HEADER * root_header, BTID_INT * btid,
-			      bool is_key_type)
+btree_glean_root_header_info (THREAD_ENTRY * thread_p, PAGE_PTR root_page, BTREE_ROOT_HEADER * root_header,
+			      BTID_INT * btid, bool is_key_type)
 {
   int rc;
-  OR_BUF buf;
 
   rc = NO_ERROR;
 
@@ -6449,8 +6474,12 @@ btree_glean_root_header_info (THREAD_ENTRY * thread_p, BTREE_ROOT_HEADER * root_
 
   if (is_key_type)
     {
-      or_init (&buf, root_header->packed_key_domain, -1);
-      btid->key_type = or_get_domain (&buf, NULL, NULL);
+      btid->key_type = btree_get_root_key_type (thread_p, root_page, root_header);
+      if (btid->key_type == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (rc);
+	  return rc;
+	}
     }
 
   COPY_OID (&btid->topclass_oid, &root_header->topclass_oid);
@@ -6469,6 +6498,11 @@ btree_glean_root_header_info (THREAD_ENTRY * thread_p, BTREE_ROOT_HEADER * root_
     {
       /* this must be discovered after the Btree key_type */
       btid->nonleaf_key_type = btree_generate_prefix_domain (btid);
+      if (btid->nonleaf_key_type == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (rc);
+	  return rc;
+	}
     }
 
   btid->rev_level = root_header->rev_level;
@@ -7896,8 +7930,10 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
   BTREE_SCAN *BTS;
   VPID leaf_vpid;
   int n, i;
-  int key_cnt;
+  int key_cnt, num_keys;
   double exp_ratio;
+  double leaf_weight, sum_leaf_weight = 0.0, est_leafs;
+  int descent_cnt = 0;
   int ret = NO_ERROR;
 #if !defined(NDEBUG)
   BTREE_NODE_HEADER *header = NULL;
@@ -7916,11 +7952,15 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 	  break;		/* found all samples */
 	}
 
-      BTS->C_page = btree_find_AR_sampling_leaf (thread_p, BTS->btid_int.sys_btid, &BTS->C_vpid, env->stat_info);
+      BTS->C_page =
+	btree_find_AR_sampling_leaf (thread_p, BTS->btid_int.sys_btid, &BTS->C_vpid, env->stat_info, &leaf_weight);
       if (BTS->C_page == NULL)
 	{
 	  goto exit_on_error;
 	}
+
+      sum_leaf_weight += leaf_weight;
+      descent_cnt++;
 
       /* found sampling leaf page */
       key_cnt = btree_node_number_of_keys (thread_p, BTS->C_page);
@@ -7945,7 +7985,21 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 
 	  assert_release (BTS->slot_id <= key_cnt);
 
-	  for (i = 0; i < key_cnt; i++)
+	  /* a fence record, the first or the last record of a leaf that was split, is not a key: counting it would
+	   * add up to two keys per leaf, which shows when a leaf holds few keys because their OIDs overflow. A leaf
+	   * left with fences only still counts as a leaf, without keys. */
+	  num_keys = key_cnt;
+	  if (btree_is_fence_key (BTS->C_page, 1))
+	    {
+	      BTS->slot_id = 2;
+	      num_keys--;
+	    }
+	  if (key_cnt > 1 && btree_is_fence_key (BTS->C_page, key_cnt))
+	    {
+	      num_keys--;
+	    }
+
+	  for (i = 0; i < num_keys; i++)
 	    {
 	      ret = btree_get_stats_key (thread_p, env, NULL);
 	      if (ret != NO_ERROR)
@@ -7961,10 +8015,8 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 		}
 	    }
 
-	  /* the scan now stands on the key after the last one read: the first key of the next leaf, or past it when
-	   * the sampled leaf holds fence records (the loop counts them, btree_find_next_index_record () skips them, so
-	   * it has already read as many keys of the next leaf and paired the first one). Either way the two keys are
-	   * adjacent in the index: pair them */
+	  /* the scan now stands on the first key of the next leaf, which is adjacent in the index to the last key read:
+	   * pair them */
 	  ret = btree_get_stats_leaf_boundary_pair (thread_p, env, &leaf_vpid);
 	  if (ret != NO_ERROR)
 	    {
@@ -7987,7 +8039,16 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
   /* apply distributed expension */
   if (env->stat_info->leafs > 0)
     {
-      exp_ratio = (double) env->stat_info->pages / (double) env->stat_info->leafs;
+      /* (CBRD-28796) expand by the number of leaf pages, not by the pages of the index file: the file also
+       * holds the non-leaf pages and the overflow OID pages, which the descent never samples. An index
+       * with heavily duplicated keys has more overflow OID pages than leaves, and expanding by all of
+       * them multiplied its keys and leafs by that excess. */
+      assert (descent_cnt > 0);
+      est_leafs = sum_leaf_weight / (double) descent_cnt;
+      est_leafs = MIN (est_leafs, (double) (env->stat_info->pages - (env->stat_info->height - 1)));
+      est_leafs = MAX (est_leafs, 1.0);
+
+      exp_ratio = est_leafs / (double) env->stat_info->leafs;
 
       env->stat_info->leafs *= exp_ratio;
       if (env->stat_info->leafs < 0)
@@ -8237,7 +8298,7 @@ btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_f
       goto exit_on_error;
     }
 
-  ret = btree_glean_root_header_info (thread_p, root_header, &(env->btree_scan.btid_int), true);
+  ret = btree_glean_root_header_info (thread_p, root_page_ptr, root_header, &(env->btree_scan.btid_int), true);
   if (ret != NO_ERROR)
     {
       pgbuf_unfix_and_init (thread_p, root_page_ptr);
@@ -9037,7 +9098,7 @@ btree_check_tree (THREAD_ENTRY * thread_p, const OID * class_oid_p, BTID * btid,
     }
 
   btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info (thread_p, root_header, &btid_int, true) != NO_ERROR)
+  if (btree_glean_root_header_info (thread_p, r_pgptr, root_header, &btid_int, true) != NO_ERROR)
     {
       valid = DISK_ERROR;
       goto error;
@@ -10068,7 +10129,7 @@ btree_index_capacity_serial (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CAPACIT
   BTREE_INIT_SCAN (&(stats_env.btree_scan));
 
   stats_env.btree_scan.btid_int.sys_btid = btid;
-  ret = btree_glean_root_header_info (thread_p, root_header, &(stats_env.btree_scan.btid_int), true);
+  ret = btree_glean_root_header_info (thread_p, root, root_header, &(stats_env.btree_scan.btid_int), true);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
@@ -10634,21 +10695,12 @@ btree_index_capacity_parallel (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CAPAC
       goto exit;
     }
 
-  /* glean the read-only index config once; scanners share it. It always returns NO_ERROR, so check
-   * the error stack and key_type instead -- or_get_domain can fail with or without reporting */
+  /* glean the read-only index config once; scanners share it */
   memset (&btid_int, 0, sizeof (btid_int));
   btid_int.sys_btid = btid;
-  er_clear ();
-  (void) btree_glean_root_header_info (thread_p, root_header, &btid_int, true);
-  error_code = er_errid ();
-  if (error_code != NO_ERROR || btid_int.key_type == NULL)
+  error_code = btree_glean_root_header_info (thread_p, root_ptr, root_header, &btid_int, true);
+  if (error_code != NO_ERROR)
     {
-      if (error_code == NO_ERROR)
-	{
-	  /* unpack_domain's error label returns NULL without reporting on a couple of paths */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  error_code = ER_GENERIC_ERROR;
-	}
       goto exit;
     }
 
@@ -11107,7 +11159,7 @@ btree_dump (THREAD_ENTRY * thread_p, FILE * fp, BTID * btid, int level)
     }
 
   btid_int.sys_btid = btid;
-  if (btree_glean_root_header_info (thread_p, root_header, &btid_int, true) != NO_ERROR)
+  if (btree_glean_root_header_info (thread_p, root, root_header, &btid_int, true) != NO_ERROR)
     {
       goto end;			/* do nothing */
     }
@@ -11161,7 +11213,7 @@ btree_read_key_type (THREAD_ENTRY * thread_p, BTID * btid)
       return NULL;
     }
 
-  (void) or_unpack_domain (root_header->packed_key_domain, &key_type, 0);
+  key_type = btree_get_root_key_type (thread_p, root, root_header);
 
   pgbuf_unfix_and_init (thread_p, root);
 
@@ -20310,12 +20362,16 @@ error:
  *   btid(in):
  *   pg_vpid(in):
  *   stat_info_p(in):
+ *   leaf_weight(out): product of the child counts of the non-leaf nodes on the descent path
  *
  * Note: Find the page identifier via the Acceptance/Rejection Sampling leaf page of the B+tree index.
  * Note: Random Sampling from Databases (Chapter 3. Random Sampling from B+ Trees)
+ * Note: (CBRD-28796) Each level picks a child uniformly, so a leaf is reached with probability 1 / leaf_weight
+ *       and the mean of leaf_weight over the descents estimates the number of leaf pages without bias.
  */
 static PAGE_PTR
-btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid, BTREE_STATS * stat_info_p)
+btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpid, BTREE_STATS * stat_info_p,
+			     double *leaf_weight)
 {
   PAGE_PTR P_page = NULL, C_page = NULL;
   VPID P_vpid, C_vpid;
@@ -20328,8 +20384,10 @@ btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpi
   int est_page_size, free_space;
   int key_cnt = 0;
   int root_level = 0, depth = 0;
+  double weight = 1.0;
 
   assert (stat_info_p != NULL);
+  assert (leaf_weight != NULL);
 
   VPID_SET_NULL (pg_vpid);
 
@@ -20378,6 +20436,7 @@ btree_find_AR_sampling_leaf (THREAD_ENTRY * thread_p, BTID * btid, VPID * pg_vpi
       slot_id = (int) (drand48 () * key_cnt) + 1;
 
       assert (slot_id > 0 && slot_id <= key_cnt);
+      weight *= key_cnt;
       if (spage_get_record (thread_p, P_page, slot_id, &rec, PEEK) != S_SUCCESS)
 	{
 	  goto error;
@@ -20466,6 +20525,7 @@ end:
   assert_release (root_level == depth + 1);
 
   stat_info_p->height = root_level;
+  *leaf_weight = weight;
 
   return P_page;
 
@@ -22425,7 +22485,7 @@ btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VAL
       goto exit_on_error;
     }
 
-  ret = btree_glean_root_header_info (thread_p, root_header, &BTS->btid_int, true);
+  ret = btree_glean_root_header_info (thread_p, root_page_ptr, root_header, &BTS->btid_int, true);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
@@ -23688,7 +23748,7 @@ btree_rv_read_keyval_info_nocopy (THREAD_ENTRY * thread_p, char *datap, int data
       goto error;
     }
 
-  error_code = btree_glean_root_header_info (thread_p, root_header, btid, true);
+  error_code = btree_glean_root_header_info (thread_p, root, root_header, btid, true);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -24479,7 +24539,11 @@ btree_find_key (THREAD_ENTRY * thread_p, BTID * btid, OID * oid, DB_VALUE * key,
     }
 
   btid_int.sys_btid = btid;
-  btree_glean_root_header_info (thread_p, root_header, &btid_int, true);
+  if (btree_glean_root_header_info (thread_p, root, root_header, &btid_int, true) != NO_ERROR)
+    {
+      status = DISK_ERROR;
+      goto end;
+    }
   status = btree_find_key_from_page (thread_p, &btid_int, root, oid, key, clear_key);
 
 end:
@@ -24624,7 +24688,7 @@ btree_get_asc_desc (THREAD_ENTRY * thread_p, BTID * btid, int col_idx, int *asc_
 
   btid_int.sys_btid = btid;
 
-  ret = btree_glean_root_header_info (thread_p, root_header, &btid_int, true);
+  ret = btree_glean_root_header_info (thread_p, r_pgptr, root_header, &btid_int, true);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
