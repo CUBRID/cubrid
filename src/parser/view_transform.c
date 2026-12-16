@@ -521,6 +521,7 @@ static PT_NODE *mq_resolve_n_check_using_index (PARSER_CONTEXT * parser, PT_NODE
 static int mq_update_analytic_pos (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * new_select_list,
 				   PT_NODE * old_select_list, bool implicit_oid);
 static void mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement);
+static PT_NODE *mq_share_body_safe_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 
 static PT_NODE *mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -8064,6 +8065,11 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
       return;
     }
 
+  info.cte = cte;
+  info.specs = NULL;
+  info.referenced_attrs = NULL;
+  info.is_removable = true;
+
   for (i = 0; i < 2; i++)
     {
       cte_part = cte_parts[i];
@@ -8116,6 +8122,17 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
 	  return;
 	}
 
+      if (!pt_is_result_reuse_safe (parser, cte_part))
+	{
+	  return;
+	}
+
+      (void) parser_walk_tree (parser, cte_part, mq_share_body_safe_pre, &info.is_removable, NULL, NULL);
+      if (!info.is_removable)
+	{
+	  return;
+	}
+
       /* a sort key of an analytic function may be added as a hidden column, but only to one part */
       if (recursive_part != NULL && pt_has_analytic (parser, cte_part))
 	{
@@ -8140,11 +8157,6 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
 	  return;
 	}
     }
-
-  info.cte = cte;
-  info.specs = NULL;
-  info.referenced_attrs = NULL;
-  info.is_removable = true;
 
   (void) parser_walk_tree (parser, statement, mq_get_cte_references, &info, NULL, NULL);
 
