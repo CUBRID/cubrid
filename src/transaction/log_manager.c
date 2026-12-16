@@ -17858,6 +17858,15 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   while (cdc_Gl.loginfo_queue->is_empty ())
     {
+      /* The producer can pause the consumer for a full queue after the previous extraction drained the queue
+       * and returned (the produced size it checks still counts the consumed entries), and then no extraction
+       * reaches the wakeup at its end.  Wake it here as that wakeup does, or the producer waits until a new
+       * find_lsa while every extraction times out on the empty queue. */
+      if (cdc_Gl.consumer.request == CDC_REQUEST_CONSUMER_TO_WAIT && cdc_Gl.consumer.consumed_queue_size != 0)
+	{
+	  cdc_wakeup_producer_queue_wait ();
+	}
+
       sleep (1);
       end = (int) time (NULL);
       if ((end - begin) >= cdc_Gl.consumer.extraction_timeout)
