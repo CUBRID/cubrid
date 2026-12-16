@@ -152,6 +152,18 @@ static bool pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * o
 static bool pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * empty_list,
 				     bool explicit_only, SEMAN_COMPATIBLE_INFO ** cinfo, int *cinfo_cnt);
 static void pt_fold_union_keep_collate (PT_NODE * active, SEMAN_COMPATIBLE_INFO * cinfo, int cinfo_cnt);
+typedef struct pt_fold_union_target PT_FOLD_UNION_TARGET;
+struct pt_fold_union_target
+{
+  PT_TYPE_ENUM type_enum;	/* the type of the column of the set operation */
+  PT_NODE *data_type;		/* its domain, copied from the operand column that tells it */
+  bool explicit_coll;		/* a COLLATE of an operand gives it */
+  int coll_id;			/* the collation of that COLLATE */
+};
+static PT_NODE *pt_fold_union_internal (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD fold_as,
+					bool checked);
+static PT_FOLD_UNION_TARGET *pt_fold_union_targets (PARSER_CONTEXT * parser, PT_NODE * union_node, int *cnt);
+static void pt_fold_union_conform (PARSER_CONTEXT * parser, PT_NODE * node, PT_FOLD_UNION_TARGET * target, int cnt);
 static bool pt_fold_union_is_kept_collate (PT_NODE * col);
 static const char *pt_set_operation_column_name (PARSER_CONTEXT * parser, PT_NODE * col, bool * printed);
 static void pt_fold_union_name_columns (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list);
@@ -12225,13 +12237,38 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  break;
 	}
 
+      /* A set operation with an empty operand folds after its own checks below (CBRD-29062): they type its columns,
+       * infer their collations and check its ORDER BY as for any set operation, so the operand it folds to takes
+       * the columns of the set operation, not those it had. One whose operands those checks cannot unite folds
+       * before them, as it did, without their error: the copy tried first resets it. */
       fold_as = pt_check_union_is_foldable (parser, node);
       if (fold_as != STATEMENT_SET_FOLD_NOTHING)
 	{
-	  node = pt_fold_union (parser, node, fold_as);
+	  PT_NODE *probe = parser_copy_tree (parser, node);
+	  bool unites;
 
-	  /* don't need do the following steps */
-	  break;
+	  if (probe == NULL)
+	    {
+	      if (!pt_has_error (parser))
+		{
+		  PT_INTERNAL_ERROR (parser, "copy tree");
+		}
+	      break;
+	    }
+	  (void) pt_check_union_compatibility (parser, probe);
+	  parser_free_tree (parser, probe);
+	  unites = !pt_has_error (parser);
+	  if (!unites)
+	    {
+	      /* pt_reset_error () also resets oid_included, which the statement keeps */
+	      PT_INCLUDE_OID_TYPE oid_included = parser->oid_included;
+
+	      pt_reset_error (parser);
+	      parser->oid_included = oid_included;
+	      node = pt_fold_union (parser, node, fold_as);
+	      break;
+	    }
+	  node->info.query.flag.fold_deferred = 1;
 	}
 
       pt_check_into_clause (parser, node);
@@ -12291,11 +12328,17 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	  if (status == PT_UNION_INCOMP)
 	    {
 	      (void) pt_apply_union_select_list_collation (parser, node, cinfo, cnt);
-	      free (cinfo);
-	      break;
 	    }
 
 	  free (cinfo);
+	}
+
+      /* the deferred fold, now that the set operation is checked and typed (CBRD-29062) */
+      if (fold_as != STATEMENT_SET_FOLD_NOTHING && node != NULL && PT_IS_QUERY_NODE_TYPE (node->node_type)
+	  && (PT_IS_UNION (node) || PT_IS_INTERSECTION (node) || PT_IS_DIFFERENCE (node)) && !pt_has_error (parser))
+	{
+	  node->info.query.flag.fold_deferred = 0;
+	  node = pt_fold_union_internal (parser, node, fold_as, true);
 	}
       break;
 
@@ -21337,6 +21380,168 @@ pt_fold_union_unwrap (PARSER_CONTEXT * parser, PT_NODE * query)
 PT_NODE *
 pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD fold_as)
 {
+  return pt_fold_union_internal (parser, union_node, fold_as, false);
+}
+
+/*
+ * pt_fold_union_conform - give the columns of the node a checked set operation folded to the names, the domains and
+ *			   the COLLATE of the columns of the set operation
+ *
+ *  return : void
+ *  parser (in) : Parser context.
+ *  node (in/out) : the SELECT that took the place of the set operation
+ *  target (in) : the columns of the set operation (pt_fold_union_targets ())
+ *  cnt (in) : their number
+ *
+ *  Note: the checks of the set operation typed its operands and inferred their collations as for any set operation
+ *	  (pt_semantic_check_local ()), which leaves only what the set operation tells by itself, not by its operands:
+ *	  a column an untyped NULL gives in one operand takes the domain of the other (pt_null_takes_info_of () casts
+ *	  the NULL only to some), and a COLLATE of one operand of the collation the other already has gives the result
+ *	  its coercibility, which no cast carried (CBRD-29062).
+ */
+static void
+pt_fold_union_conform (PARSER_CONTEXT * parser, PT_NODE * node, PT_FOLD_UNION_TARGET * target, int cnt)
+{
+  PT_NODE *col, *prev = NULL, *cast;
+  int i;
+
+  if (node->node_type != PT_SELECT || PT_IS_VALUE_QUERY (node))
+    {
+      return;
+    }
+
+  for (col = node->info.query.q.select.list, i = 0; col != NULL && i < cnt && !col->flag.is_hidden_column;
+       prev = col, col = col->next, i++)
+    {
+      cast = NULL;
+      if (col->type_enum == PT_TYPE_NULL && target[i].type_enum != PT_TYPE_NULL && target[i].data_type != NULL)
+	{
+	  cast = pt_wrap_with_cast_op (parser, col, target[i].type_enum,
+				       target[i].data_type->info.data_type.precision,
+				       target[i].data_type->info.data_type.dec_precision, target[i].data_type);
+	}
+      else if (target[i].explicit_coll && PT_HAS_COLLATION (col->type_enum) && !PT_HAS_COLLATION_MODIFIER (col)
+	       && col->data_type != NULL && col->data_type->info.data_type.collation_id == target[i].coll_id
+	       && !(col->node_type == PT_EXPR && col->info.expr.op == PT_CAST))
+	{
+	  /* a cast to its own type, to keep the COLLATE on */
+	  const char *name = (col->alias_print == NULL && col->node_type == PT_NAME) ? col->info.name.original : NULL;
+
+	  cast = pt_wrap_with_cast_op (parser, col, col->type_enum, col->data_type->info.data_type.precision,
+				       col->data_type->info.data_type.dec_precision, col->data_type);
+	  if (cast != NULL && name != NULL)
+	    {
+	      cast->alias_print = name;
+	    }
+	}
+
+      if (cast != NULL)
+	{
+	  if (prev == NULL)
+	    {
+	      node->info.query.q.select.list = cast;
+	      node->type_enum = cast->type_enum;
+	      if (node->data_type != NULL)
+		{
+		  parser_free_tree (parser, node->data_type);
+		}
+	      node->data_type = parser_copy_tree_list (parser, cast->data_type);
+	    }
+	  else
+	    {
+	      prev->next = cast;
+	    }
+	  col = cast;
+	}
+
+      if (target[i].explicit_coll && PT_HAS_COLLATION (col->type_enum) && !PT_HAS_COLLATION_MODIFIER (col)
+	  && col->node_type == PT_EXPR && col->info.expr.op == PT_CAST && col->data_type != NULL
+	  && col->data_type->info.data_type.collation_id == target[i].coll_id)
+	{
+	  PT_SET_NODE_COLL_MODIFIER (col, target[i].coll_id);
+	}
+    }
+}
+
+/*
+ * pt_fold_union_targets - the columns of a checked set operation, as its operands tell them before it folds
+ *
+ *  return : the array, in the parser's memory, NULL when it has no column to tell or on error (then set in the parser)
+ *  parser (in) : Parser context.
+ *  union_node (in) : the set operation, checked and typed (pt_semantic_check_local ())
+ *  cnt (out) : the number of its elements
+ */
+static PT_FOLD_UNION_TARGET *
+pt_fold_union_targets (PARSER_CONTEXT * parser, PT_NODE * union_node, int *cnt)
+{
+  PT_NODE *list1, *list2, *col1, *col2, *src;
+  PT_FOLD_UNION_TARGET *target;
+  SEMAN_COMPATIBLE_INFO info;
+  int n, i;
+
+  *cnt = 0;
+  if (!PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg1->node_type)
+      || !PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg2->node_type))
+    {
+      return NULL;
+    }
+
+  list1 = pt_get_select_list (parser, union_node->info.query.q.union_.arg1);
+  list2 = pt_get_select_list (parser, union_node->info.query.q.union_.arg2);
+  n = pt_length_of_select_list (list1, EXCLUDE_HIDDEN_COLUMNS);
+  if (n <= 0)
+    {
+      return NULL;
+    }
+
+  /* in the parser's memory, freed with it: the fold has several error returns after it takes the targets */
+  target = (PT_FOLD_UNION_TARGET *) parser_alloc (parser, n * sizeof (PT_FOLD_UNION_TARGET));
+  if (target == NULL)
+    {
+      PT_ERRORm (parser, union_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return NULL;
+    }
+
+  for (i = 0, col1 = list1, col2 = list2; i < n && col1 != NULL; i++, col1 = col1->next,
+       col2 = (col2 != NULL ? col2->next : NULL))
+    {
+      /* the set operation takes the type of a column from the operand that types it (pt_eval_type ()) */
+      src = (col1->type_enum == PT_TYPE_NULL && col2 != NULL) ? col2 : col1;
+      target[i].type_enum = src->type_enum;
+      /* a copy: the operand it is taken from is freed with the set operation */
+      target[i].data_type = (src->data_type != NULL) ? parser_copy_tree_list (parser, src->data_type) : NULL;
+
+      /* a COLLATE in either operand gives the result its coercibility */
+      for (src = col1; src != NULL; src = (src == col1 ? col2 : NULL))
+	{
+	  if (PT_HAS_COLLATION (src->type_enum))
+	    {
+	      pt_get_compatible_info_from_node (src, &info);
+	      if (info.coll_infer.coerc_level == PT_COLLATION_NOT_COERC)
+		{
+		  target[i].explicit_coll = true;
+		  target[i].coll_id = info.coll_infer.coll_id;
+		  break;
+		}
+	    }
+	}
+    }
+
+  *cnt = n;
+  return target;
+}
+
+/*
+ * pt_fold_union_internal - pt_fold_union (), for a set operation whose checks are done (checked) or not
+ *
+ *  Note: a checked set operation (pt_semantic_check_local (), CBRD-29062) has its operands typed and their collations
+ *	  inferred: the node it folds to is conformed to its columns once (pt_fold_union_conform ()), and when that
+ *	  node is a later operand it is folded into a SELECT from a derived table of it, whose columns are those of the
+ *	  set operation and not attributes of the operand's class, as a set operation's columns are not.
+ */
+static PT_NODE *
+pt_fold_union_internal (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD fold_as, bool checked)
+{
   PT_NODE *new_node, *next;
   int line, column;
   const char *alias_print;
@@ -21378,6 +21583,8 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
       int cinfo_cnt = 0;
       bool keep_distinct, as_derived;
       bool types_united = false;
+      PT_FOLD_UNION_TARGET *target = NULL;
+      int target_cnt = 0;
 
       /* An empty operand that takes the place of a set operation that stays a query returns no row but the columns
        * of the statement, so they take the set operation's types, as they do when no operand is folded away
@@ -21386,10 +21593,19 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
        * operation cannot unite fold as before, without an error. */
       active = (fold_as == STATEMENT_SET_FOLD_AS_ARG1 ? union_node->info.query.q.union_.arg1
 		: union_node->info.query.q.union_.arg2);
-      if (!pt_has_error (parser) && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg1->node_type)
-	  && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg2->node_type)
-	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg1)
-	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg2) && pt_false_where (parser, active))
+      if (checked)
+	{
+	  /* the domains of the operand columns are taken before the operands move; the targets point to them */
+	  target = pt_fold_union_targets (parser, union_node, &target_cnt);
+	  if (pt_has_error (parser))
+	    {
+	      return NULL;
+	    }
+	}
+      else if (!pt_has_error (parser) && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg1->node_type)
+	       && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg2->node_type)
+	       && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg1)
+	       && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg2) && pt_false_where (parser, active))
 	{
 	  /* The types are tried on a copy first: a column the set operation cannot unite leaves its error there, which
 	   * is reset with the copy, and the node folds as before with its own types. pt_check_union_compatibility ()
@@ -21474,7 +21690,8 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 		       && pt_orderby_matches_select_list (parser, union_node->info.query.order_by, select_list, false)
 		       && pt_fold_union_collation (parser, active, empty_list, false, &cinfo, &cinfo_cnt));
       as_derived = (PT_IS_QUERY_NODE_TYPE (active->node_type)
-		    && (keep_distinct || pt_fold_union_needs_derived (union_node, active)));
+		    && (keep_distinct || pt_fold_union_needs_derived (union_node, active)
+			|| (checked && fold_as == STATEMENT_SET_FOLD_AS_ARG2 && !PT_IS_VALUE_QUERY (active))));
 
       if (cinfo != NULL)
 	{
@@ -21571,6 +21788,11 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 
       /* check the union's orderby or limit clause if present */
       pt_check_order_by (parser, new_node);
+
+      if (target != NULL)
+	{
+	  pt_fold_union_conform (parser, new_node, target, target_cnt);
+	}
     }
   else
     {

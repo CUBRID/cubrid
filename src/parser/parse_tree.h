@@ -3218,6 +3218,9 @@ struct pt_query_info
     unsigned folded_distinct:1;	/* a SELECT DISTINCT from a derived table of the operand a set operation
 				 * without ALL folded to (pt_fold_union_as_derived ()): where only the set of
 				 * its rows counts, the operand takes its place (pt_fold_union_unwrap ()) */
+    unsigned fold_deferred:1;	/* CBRD-29062: a set operation the semantic check folds only after its own
+				 * checks (pt_semantic_check_local ()), so that the typing pass inside them
+				 * leaves it (pt_eval_type ()) */
     unsigned shared_view_body:1;	/* CBRD-27351: the derived table of a member of a share group */
     unsigned has_share_groups:1;	/* CBRD-27351: the statement has a share group */
   } flag;
