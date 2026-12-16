@@ -1922,17 +1922,15 @@ btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, int out_fi
  *   n_sects(in): data sectors of the heap(s) to scan; a worker needs one of its own to make a run
  *
  * Note: The no-logging build owns the table, so it takes every core, capped by PRM_MAX_PARALLELISM
- *       and n_sects. CREATE INDEX goes parallel from parallel_index_build_page_threshold pages on:
- *       the degree is floor (log2 (pages / threshold)) + 2, capped by index_build_parallelism and
- *       by the core count.
+ *       and n_sects. Any other build is serial below parallel_index_build_page_threshold pages, and from
+ *       there on takes index_build_parallelism workers, capped by the core count.
  */
 static int
 btsort_compute_parallel_degree (bool no_logging_build, int n_data_pages, int n_sects)
 {
   const int start_degree = 2;
   int core_count = (int) cubthread::system_core_count ();
-  int page_threshold, cap, degree;
-  UINT64 x;
+  int parallelism, degree;
 
   if (no_logging_build)
     {
@@ -1946,28 +1944,21 @@ btsort_compute_parallel_degree (bool no_logging_build, int n_data_pages, int n_s
       return 0;
     }
 
-  page_threshold = prm_get_integer_value (PRM_ID_PARALLEL_INDEX_BUILD_PAGE_THRESHOLD);
-  page_threshold = MAX (page_threshold, start_degree);
-  if (n_data_pages < page_threshold)
+  if (n_data_pages < prm_get_integer_value (PRM_ID_PARALLEL_INDEX_BUILD_PAGE_THRESHOLD))
     {
       return 0;
     }
 
-  cap = prm_get_integer_value (PRM_ID_INDEX_BUILD_PARALLELISM);
-  if (cap < 0)
+  parallelism = prm_get_integer_value (PRM_ID_INDEX_BUILD_PARALLELISM);
+  if (parallelism < 0)
     {
-      cap = prm_get_integer_value (PRM_ID_PARALLELISM);
-    }
-  cap = MIN (cap, core_count);
-
-  /* floor (log2 (pages / threshold)) + start_degree */
-  degree = start_degree;
-  for (x = (UINT64) n_data_pages / (UINT64) page_threshold; x > 1; x >>= 1)
-    {
-      degree++;
+      parallelism = prm_get_integer_value (PRM_ID_PARALLELISM);
     }
 
-  degree = MIN (degree, cap);
+  degree = MIN (parallelism, core_count);
+  /* At least 4 sectors a worker, by measurement: each worker has a fixed cost, so too many of them slow down the build
+   * of a small heap. A heap over the threshold takes 2 workers even below 8 sectors. */
+  degree = MIN (degree, MAX (start_degree, n_sects / 4));
   return (degree < start_degree) ? 0 : degree;
 }
 
