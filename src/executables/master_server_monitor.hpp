@@ -128,6 +128,7 @@ class server_monitor
 	    {
 	      m_pid = other.m_pid;
 	      m_need_revive = other.m_need_revive;
+	      m_stop_requested = other.m_stop_requested;
 	      m_last_revived_time = other.m_last_revived_time;
 	      m_quick_revive_count = other.m_quick_revive_count;
 	      m_exec_path = other.m_exec_path;
@@ -140,12 +141,14 @@ class server_monitor
 	std::string get_exec_path () const;
 	char *const *get_argv () const;
 	bool get_need_revive () const;
+	bool get_stop_requested () const;
 	std::chrono::steady_clock::time_point get_last_revived_time () const;
 	int get_quick_revive_count () const;
 
 	void set_pid (int pid);
 	void set_exec_path (const std::string &exec_path);
 	void set_need_revive (bool need_revive);
+	void set_stop_requested (bool stop_requested);
 	void set_last_revived_time (std::chrono::steady_clock::time_point revive_time);
 	void set_quick_revive_count (int count);
 
@@ -156,6 +159,7 @@ class server_monitor
 	std::string m_exec_path;                                      // executable path of server process
 	std::unique_ptr<char *[]> m_argv;                             // arguments of server process
 	volatile bool m_need_revive;                                  // need to be revived by monitoring thread
+	bool m_stop_requested;                                        // stop requested while being revived
 	std::chrono::steady_clock::time_point m_last_revived_time;    // last revived time
 	int m_quick_revive_count;                                     // revives in a row after quick exits
     };

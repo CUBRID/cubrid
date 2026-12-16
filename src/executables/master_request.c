@@ -629,7 +629,8 @@ css_process_kill_immediate (CSS_CONN_ENTRY * conn, unsigned short request_id, ch
  *   request_id(in)
  *   server_name(in)
  *
- * Note: The monitor stops reviving the server. If the server has connected to the master, it is also sent a shutdown.
+ * Note: The monitor stops reviving the server, and sends SIGTERM to a revived server that has not connected yet.
+ *       A server that has connected to the master is sent a shutdown.
  */
 static void
 css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short request_id, char *server_name)
@@ -644,7 +645,7 @@ css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short requ
     }
 
   /* Queue it before the shutdown, so that the monitor ignores the revive request for the exit of the server.
-   * A server that has not connected yet (being revived) has only its monitor entry removed. */
+   * The monitor sends SIGTERM to a server that has not connected yet (being revived). */
   /* *INDENT-OFF* */
   master_Server_monitor->produce_job (server_monitor::job_type::UNREGISTER_SERVER, -1, "", "", server_name);
   /* *INDENT-ON* */
