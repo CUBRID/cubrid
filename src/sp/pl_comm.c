@@ -273,8 +273,7 @@ pl_connect_server_uds (const char *db_name, SOCKET & out)
   int success = connect (sockfd, (struct sockaddr *) &sock_addr, slen);
   if (success < 0)
     {
-      /* do not leak the socket while the PL server cannot be reached */
-      close (sockfd);
+      pl_disconnect_server (sockfd);
       out = INVALID_SOCKET;
       return ER_SP_CANNOT_CONNECT_PL_SERVER;
     }
@@ -352,12 +351,7 @@ pl_connect_server_tcp (int server_port, SOCKET & out)
   success = connect (sockfd, saddr, slen);
   if (success < 0)
     {
-      /* do not leak the socket while the PL server cannot be reached */
-#if defined(WINDOWS)
-      closesocket (sockfd);
-#else /* not WINDOWS */
-      close (sockfd);
-#endif /* not WINDOWS */
+      pl_disconnect_server (sockfd);
       out = INVALID_SOCKET;
       return ER_SP_CANNOT_CONNECT_PL_SERVER;
     }
