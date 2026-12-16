@@ -9484,7 +9484,7 @@ exit_on_error:
 int
 pr_midxkey_add_prefix (DB_VALUE * result, DB_VALUE * prefix, DB_VALUE * postfix, int n_prefix)
 {
-  int i, offset, offset_postfix, offset_prefix;
+  int i, offset = 0, offset_postfix, offset_prefix;
   DB_MIDXKEY *midx_prefix, *midx_postfix;
   DB_MIDXKEY midx_result;
   int prefix_size;
@@ -17242,9 +17242,6 @@ mr_cmpval_clob (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
 
   static bool ti = prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE);
 
-  DB_TYPE type1 = (DB_TYPE) value1->domain.char_info.type;
-  DB_TYPE type2 = (DB_TYPE) value2->domain.char_info.type;
-
   const unsigned char *string1 = REINTERPRET_CAST (const unsigned char *, db_get_string (value1));
   const unsigned char *string2 = REINTERPRET_CAST (const unsigned char *, db_get_string (value2));
 
@@ -17346,7 +17343,7 @@ mr_setmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
   int error = NO_ERROR;
   const char *src;
   char *cur, *new_, **mem;
-  int src_precision, src_length, src_length_bits, new_length;
+  int src_length, src_length_bits, new_length;
 
   /* get the current memory contents */
   mem = (char **) memptr;
@@ -17376,7 +17373,6 @@ mr_setmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
 	  return error;
 	}
 #endif /* CS_MODE */
-      src_precision = db_value_precision (value);
       src_length = db_get_string_size (value);	/* size in bytes */
       src_length_bits = db_get_string_length (value);	/* size in bits */
 
