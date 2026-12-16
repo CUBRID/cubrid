@@ -52,13 +52,14 @@ namespace
     ASSERT_EQ (r.status, 0) << r.output;
   }
 
-  // The transaction index of the session that connected last ("N(ACTIVE) ... driver_session" in cubrid tranlist,
-  // indexes are given out in order), or -1.
-  int session_transaction ()
+  // The highest transaction index of a driver session ("N(ACTIVE) ... driver_session" in cubrid tranlist) whose
+  // columns after the program name match `after`, or -1. A thin csql is a driver session too, and a freed index is
+  // given out again first, so the highest index is the test's session only while no other session is connected.
+  int session_transaction (const std::string &after = ".*")
   {
     int last = -1;
     for (const auto &row : matching_lines (R ().run ({"cubrid", "tranlist", R ().db}).output,
-					   " *[0-9]+\\(.*driver_session.*"))
+					   " *[0-9]+\\(.*driver_session" + after))
       {
 	last = std::max (last, atoi (row.c_str ()));
       }
@@ -163,6 +164,9 @@ TEST_F (FoldKillTransaction, KillEndsSleepingStatement)
 // A session that waits for a row lock does not get the lock after the kill: its statement ends with the interrupt.
 TEST_F (FoldKillTransaction, KillEndsStatementWaitingForRowLock)
 {
+  // the waiter connects first: the holder's index is then the higher one, which a pick by index would kill
+  statement s;
+  ASSERT_TRUE (s.open ("set transaction lock timeout 15"));	// a statement the kill passes by ends by itself
   std::string holder_file;
   int holder_fd = -1;
   const pid_t holder = R ().spawn_piped ({"csql", "-u", "dba", "--no-auto-commit", R ().db}, holder_file, holder_fd);
@@ -173,19 +177,14 @@ TEST_F (FoldKillTransaction, KillEndsStatementWaitingForRowLock)
     return read_file (holder_file).find ("1 row affected") != std::string::npos;
   })) << "holder did not lock row 1:\n" << read_file (holder_file);
 
-  statement s;
-  ASSERT_TRUE (s.open ("set transaction lock timeout 15"));	// a statement the kill passes by ends by itself
   s.run ("update t set v = 2 where id = 1");
   int index = -1;
   ASSERT_TRUE (wait_until (15.0, [&index]
   {
-    if (R ().run ({"cubrid", "lockdb", R ().db}).output.find ("Blocked_mode =") == std::string::npos)
-      {
-	return false;
-      }
-    index = session_transaction ();
+    // the waiter is the session whose "Wait for lock holder" column (after the query and tran times) is not -1
+    index = session_transaction (" +[^ ]+ +[^ ]+ +[0-9].*");
     return index > 0;
-  })) << "waiter did not block on row 1:\n" << R ().run ({"cubrid", "lockdb", R ().db}).output;
+  })) << "waiter did not block on row 1:\n" << R ().run ({"cubrid", "tranlist", R ().db}).output;
   const auto killed_at = kill_session (index);
   ASSERT_TRUE (s.ends_within (10)) << "the statement waits on after the kill";
   EXPECT_LT (std::chrono::duration<double> (s.ended - killed_at).count (), 5.0);
@@ -225,7 +224,9 @@ TEST_F (FoldKillTransaction, SessionAndAdoptionThreadsAreNamed)
     {
       names.push_back (read_file (task.path () / "comm"));
     }
-  for (const std::string name : {"session\n", "adoption-accept\n", "adoption-chan\n"})
+  for (const std::string name :
+       {"session\n", "adoption-accept\n", "adoption-chan\n"
+       })
     {
       EXPECT_NE (std::find (names.begin (), names.end (), name), names.end ()) << name;
     }
@@ -234,5 +235,6 @@ TEST_F (FoldKillTransaction, SessionAndAdoptionThreadsAreNamed)
 int
 main (int argc, char **argv)
 {
-  return fold_test::run_all (argc, argv, new server_environment ("fkill", std::string (root::SESSION_PARAMETERS), brokers));
+  return fold_test::run_all (argc, argv, new server_environment ("fkill", std::string (root::SESSION_PARAMETERS),
+			     brokers));
 }
