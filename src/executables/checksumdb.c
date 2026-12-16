@@ -129,6 +129,7 @@ static PARSER_VARCHAR *chksum_print_lower_bound_string (PARSER_CONTEXT * parser,
 							int pk_col_cnt);
 static PARSER_VARCHAR *chksum_get_quote_escaped_lower_bound (PARSER_CONTEXT * parser,
 							     PARSER_VARCHAR * orig_lower_bound);
+static void chksum_escape_quotes (const char *src, char *dst, size_t dst_size);
 static PARSER_VARCHAR *chksum_print_attribute_list (PARSER_CONTEXT * parser, DB_ATTRIBUTE * attributes);
 static PARSER_VARCHAR *chksum_get_next_lower_bound (PARSER_CONTEXT * parser, const char *table_name,
 						    DB_CONSTRAINT * pk_cons, PARSER_VARCHAR * prev_lower_bound,
@@ -142,7 +143,6 @@ static PARSER_VARCHAR *chksum_print_update_master_checksum (PARSER_CONTEXT * par
 static int chksum_update_master_checksum (PARSER_CONTEXT * parser, const char *table_name, int chunk_id);
 static int chksum_set_repl_info_and_demote_table_lock (const char *table_name, const char *checksum_query,
 						       const OID * class_oidp);
-static void chksum_escape_quotes (const char *src, char *dst, size_t dst_size);
 static int chksum_update_current_schema_definition (const char *table_name, int repid);
 static int chksum_insert_schema_definition (const char *table_name, int repid);
 static int chksum_calculate_checksum (PARSER_CONTEXT * parser, const OID * class_oidp, const char *table_name,
@@ -1088,7 +1088,7 @@ chksum_print_checksum_query (PARSER_CONTEXT * parser, const char *table_name, DB
   PARSER_VARCHAR *escaped_lower_bound = NULL;
   char chunk_id_str[15];
   char chunk_size_str[15];
-  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];
+  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping */
 
   assert (parser != NULL);
 
@@ -1309,6 +1309,46 @@ chksum_get_quote_escaped_lower_bound (PARSER_CONTEXT * parser, PARSER_VARCHAR * 
 }
 
 /*
+ * chksum_escape_quotes () - double every single quote in src for use inside a '...' literal
+ *   return:
+ *   src(in): nul-terminated string to escape
+ *   dst(out): buffer to receive the escaped, nul-terminated copy
+ *   dst_size(in): size of dst
+ *
+ * Note:
+ *   dst is truncated, still nul-terminated, if it is too small; table_name is bounded by
+ *   DB_MAX_IDENTIFIER_LENGTH, so callers size dst at 2 * DB_MAX_IDENTIFIER_LENGTH + 1.
+ *
+ *   with no_backslash_escapes off, a backslash is also an escape character inside '...', so a lone
+ *   backslash right before the doubled quote would consume one of the two quotes; double it too.
+ */
+static void
+chksum_escape_quotes (const char *src, char *dst, size_t dst_size)
+{
+  size_t i, j;
+  bool double_backslash = !prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES);
+  bool need_escape;
+
+  /* e.g.
+   *   src = "a'b" -> dst = "a''b"
+   *   src = "a\b" -> dst = "a\\b" (no_backslash_escapes off) */
+  for (i = 0, j = 0; src[i] != '\0' && j + 1 < dst_size; i++)
+    {
+      need_escape = (src[i] == '\'' || (double_backslash && src[i] == '\\'));
+      if (need_escape)
+	{
+	  if (j + 2 >= dst_size)
+	    {
+	      break;
+	    }
+	  dst[j++] = src[i];	/* extra copy for escaping */
+	}
+      dst[j++] = src[i];
+    }
+  dst[j] = '\0';
+}
+
+/*
  * chksum_get_next_lower_bound ()
  * 	- get a starting point for a next chunk
  *   return: lower bound string to be used in WHERE clause
@@ -1443,7 +1483,7 @@ chksum_print_select_master_checksum (PARSER_CONTEXT * parser, const char *table_
 {
   PARSER_VARCHAR *buffer = NULL;
   char chunk_id_str[15];
-  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];
+  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping */
 
   snprintf (chunk_id_str, sizeof (chunk_id_str), "%d", chunk_id);
   chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
@@ -1471,7 +1511,7 @@ chksum_print_update_master_checksum (PARSER_CONTEXT * parser, const char *table_
   PARSER_VARCHAR *buffer = NULL;
   char chunk_id_str[15];
   char master_checksum_str[15];
-  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];
+  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping */
 
   snprintf (chunk_id_str, sizeof (chunk_id_str), "%d", chunk_id);
   snprintf (master_checksum_str, sizeof (master_checksum_str), "%d", master_checksum);
@@ -1600,37 +1640,6 @@ chksum_set_repl_info_and_demote_table_lock (const char *table_name, const char *
 }
 
 /*
- * chksum_escape_quotes () - double every single quote in src for use inside a '...' literal
- *   return:
- *   src(in): nul-terminated string to escape
- *   dst(out): buffer to receive the escaped, nul-terminated copy
- *   dst_size(in): size of dst
- *
- * Note:
- *   dst is truncated, still nul-terminated, if it is too small; table_name is bounded by
- *   DB_MAX_IDENTIFIER_LENGTH, so callers size dst at 2 * DB_MAX_IDENTIFIER_LENGTH + 1.
- *
- *   with no_backslash_escapes off, a backslash is also an escape character inside '...', so a lone
- *   backslash right before the doubled quote would consume one of the two quotes; double it too.
- */
-static void
-chksum_escape_quotes (const char *src, char *dst, size_t dst_size)
-{
-  bool double_backslash = !prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES);
-  size_t i, j;
-
-  for (i = 0, j = 0; src[i] != '\0' && j + 1 < dst_size; i++)
-    {
-      if ((src[i] == '\'' || (double_backslash && src[i] == '\\')) && j + 2 < dst_size)
-	{
-	  dst[j++] = src[i];
-	}
-      dst[j++] = src[i];
-    }
-  dst[j] = '\0';
-}
-
-/*
  * chksum_update_my_schema_definition - update schema definition of
  * 					a given table using SBR
  * return: error code
@@ -1645,7 +1654,7 @@ chksum_update_current_schema_definition (const char *table_name, int repid)
   DB_QUERY_ERROR query_error;
   int res, error = NO_ERROR;
   char query_buf[QUERY_BUF_SIZE];
-  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];
+  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping */
 
   chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
 
@@ -1689,7 +1698,7 @@ chksum_insert_schema_definition (const char *table_name, int repid)
   DB_QUERY_ERROR query_error;
   int res, error = NO_ERROR;
   char query_buf[QUERY_BUF_SIZE];
-  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];
+  char escaped_table_name[2 * DB_MAX_IDENTIFIER_LENGTH + 1];	/* margin for escaping */
 
   chksum_escape_quotes (table_name, escaped_table_name, sizeof (escaped_table_name));
 
