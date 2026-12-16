@@ -6138,6 +6138,7 @@ heap_bestspace_is_heap_rcvindex (LOG_RCVINDEX rcvindex)
     case RVHF_INSERT:
     case RVHF_DELETE:
     case RVHF_UPDATE:
+    case RVHF_SERIAL_UPDATE_PARTIAL:
     case RVHF_REUSE_PAGE:
     case RVHF_REUSE_PAGE_REUSE_OID:
     case RVHF_MARK_REUSABLE_SLOT:
@@ -14238,6 +14239,11 @@ heap_attrinfo_delete_lob (THREAD_ENTRY * thread_p, RECDES * recdes, HEAP_CACHE_A
 		  ret = db_elo_delete (elo);
 		}
 	      value->state = HEAP_WRITTEN_ATTRVALUE;
+	      if (ret != NO_ERROR)
+		{
+		  /* a later LOB attribute must not hide the failure of this one */
+		  goto exit_on_error;
+		}
 	    }
 	}
     }

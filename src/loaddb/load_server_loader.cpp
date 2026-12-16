@@ -25,6 +25,7 @@
 #include "btree.h"
 #include "dbtype.h"
 #include "heap_oos.hpp"
+#include "list_file.h"
 #include "load_class_registry.hpp"
 #include "load_db_value_converter.hpp"
 #include "load_driver.hpp"
@@ -34,6 +35,7 @@
 #include "memory_alloc.h"
 #include "object_primitive.h"
 #include "partition_sr.h"
+#include "query_manager.h"
 #include "set_object.h"
 #include "string_opfunc.h"
 #include "schema_system_catalog.hpp"
@@ -79,7 +81,8 @@ namespace cubload
     to_lowercase_identifier (class_name, eb);
 
     const char *lower_case_class_name = eb.get_read_ptr ();
-    LC_FIND_CLASSNAME found = locate_class (lower_case_class_name, class_oid);
+    OID first_partition_oid = OID_INITIALIZER;
+    LC_FIND_CLASSNAME found = locate_class (lower_case_class_name, class_oid, first_partition_oid);
 
     if (found == LC_CLASSNAME_ERROR)
       {
@@ -123,8 +126,248 @@ namespace cubload
     register_class_with_attributes (class_name->val, cmd_spec);
   }
 
+  /*
+   * locate_class - find the class that the rows of a class name of the object file are loaded into, and lock it
+   *
+   * Without --repartitioning, it is the class of the name. With it, when the class is a partition, or when the name
+   * is missing and is the name of a partition (<table>__p__<partition>) of a table that exists, the rows are loaded
+   * into that table instead: a partitioned table routes them to its partitions, which may differ from the partitions
+   * of the database the object file was unloaded from. A row of no partition fails. --repartitioning=LIST limits
+   * this to the tables of LIST and to the partition names of LIST. A partitioned table is never the domain of an
+   * object, so no row refers to the rows that move.
+   * first_partition_oid is the partition of the name when the rows of that partition are routed, so that a row is
+   * checked against it first; most rows still belong to it when only some partitions were changed.
+   */
   LC_FIND_CLASSNAME
-  server_class_installer::locate_class (const char *class_name, OID &class_oid)
+  server_class_installer::locate_class (const char *class_name, OID &class_oid, OID &first_partition_oid)
+  {
+    OID_SET_NULL (&first_partition_oid);
+
+    if (!m_session.get_args ().repartitioning)
+      {
+	return locate_class_by_name (class_name, class_oid, BU_LOCK);
+      }
+
+    cubthread::entry &thread_ref = cubthread::get_entry ();
+    OID target_oid = OID_INITIALIZER;
+    OID partition_oid = OID_INITIALIZER;
+    std::string partition_name;
+    LC_FIND_CLASSNAME found = locate_class_by_name (class_name, class_oid, NULL_LOCK);
+
+    if (found == LC_CLASSNAME_EXIST)
+      {
+	if (find_partition_root (class_oid, target_oid) != NO_ERROR)
+	  {
+	    return LC_CLASSNAME_ERROR;
+	  }
+	if (!OID_ISNULL (&target_oid))
+	  {
+	    char *name = NULL;
+	    if (heap_get_class_name (&thread_ref, &class_oid, &name) != NO_ERROR)
+	      {
+		return LC_CLASSNAME_ERROR;
+	      }
+	    partition_name = name;
+	    free_and_init (name);
+	    COPY_OID (&partition_oid, &class_oid);
+	  }
+      }
+    else if (found != LC_CLASSNAME_ERROR)
+      {
+	if (locate_table_of_partition_name (class_name, target_oid, partition_name) != NO_ERROR)
+	  {
+	    return LC_CLASSNAME_ERROR;
+	  }
+      }
+    else
+      {
+	return found;
+      }
+
+    if (!OID_ISNULL (&target_oid))
+      {
+	bool is_listed = false;
+	if (is_repartition_target (target_oid, partition_name, is_listed) != NO_ERROR)
+	  {
+	    return LC_CLASSNAME_ERROR;
+	  }
+	if (!is_listed)
+	  {
+	    OID_SET_NULL (&target_oid);
+	  }
+      }
+
+    if (OID_ISNULL (&target_oid))
+      {
+	// nothing to move: find and lock the class of the name as without --repartitioning
+	return locate_class_by_name (class_name, class_oid, BU_LOCK);
+      }
+
+    if (lock_object (&thread_ref, &target_oid, oid_Root_class_oid, BU_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
+      {
+	return LC_CLASSNAME_ERROR;
+      }
+
+    COPY_OID (&class_oid, &target_oid);
+    COPY_OID (&first_partition_oid, &partition_oid);
+    return LC_CLASSNAME_EXIST;
+  }
+
+  /*
+   * find_partition_root - give the partitioned class of a partition
+   *    return: error code
+   *    class_oid(in): a class
+   *    root_oid(out): the partitioned class when class_oid is one of its partitions, the null OID otherwise
+   */
+  int
+  server_class_installer::find_partition_root (const OID &class_oid, OID &root_oid)
+  {
+    cubthread::entry &thread_ref = cubthread::get_entry ();
+    OR_PARTITION *parts = nullptr;
+    int count = 0;
+    OID super_oid = OID_INITIALIZER;
+
+    OID_SET_NULL (&root_oid);
+
+    int error_code = partition_find_root_class_oid (&thread_ref, &class_oid, &super_oid);
+    if (error_code != NO_ERROR)
+      {
+	return error_code;
+      }
+    if (OID_ISNULL (&super_oid) || OID_EQ (&super_oid, &class_oid))
+      {
+	// several superclasses, or none: not a partition
+	return NO_ERROR;
+      }
+
+    // a single superclass may be a class the class inherits from
+    error_code = heap_get_class_partitions (&thread_ref, &super_oid, &parts, &count);
+    if (error_code != NO_ERROR)
+      {
+	return error_code;
+      }
+
+    // parts[0] describes the partitioned class itself
+    for (int i = 1; i < count; ++i)
+      {
+	if (OID_EQ (&parts[i].class_oid, &class_oid))
+	  {
+	    COPY_OID (&root_oid, &super_oid);
+	    break;
+	  }
+      }
+    heap_clear_partition_info (&thread_ref, parts, count);
+
+    return NO_ERROR;
+  }
+
+  /*
+   * locate_table_of_partition_name - find the table of a missing class name that is a partition name
+   *    return: error code
+   *    class_name(in): a class name that the database does not have, in lower case
+   *    target_oid(out): the class of the longest part of class_name before a "__p__" that the database has, or its
+   *                     partitioned class when that class is a partition; the null OID when there is none
+   *    partition_name(out): the name of that class followed by the rest of class_name, as --repartitioning=LIST
+   *                         names a partition (see ldr_resolve_repartition_tables)
+   */
+  int
+  server_class_installer::locate_table_of_partition_name (const char *class_name, OID &target_oid,
+      std::string &partition_name)
+  {
+    static const char partition_infix[] = "__p__";
+    const char *dot = strchr (class_name, '.');
+    const char *name_start = (dot != NULL) ? dot + 1 : class_name;
+    std::string name (class_name);
+
+    OID_SET_NULL (&target_oid);
+    partition_name.clear ();
+
+    const std::size_t name_offset = (std::size_t) (name_start - class_name);
+
+    // the longest part first: a table name may hold "__p__" itself
+    for (std::size_t pos = name.rfind (partition_infix); pos != std::string::npos && pos > name_offset;
+	 pos = name.rfind (partition_infix, pos - 1))
+      {
+	std::string table_name = name.substr (0, pos);
+	OID class_oid = OID_INITIALIZER;
+
+	LC_FIND_CLASSNAME found = locate_class_by_name (table_name.c_str (), class_oid, NULL_LOCK);
+	if (found == LC_CLASSNAME_ERROR)
+	  {
+	    return (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
+	  }
+	if (found != LC_CLASSNAME_EXIST)
+	  {
+	    continue;
+	  }
+
+	char *found_name = NULL;
+	int error_code = heap_get_class_name (&cubthread::get_entry (), &class_oid, &found_name);
+	if (error_code != NO_ERROR)
+	  {
+	    return error_code;
+	  }
+	partition_name = std::string (found_name) + name.substr (pos);
+	free_and_init (found_name);
+
+	error_code = find_partition_root (class_oid, target_oid);
+	if (error_code != NO_ERROR)
+	  {
+	    return error_code;
+	  }
+	if (OID_ISNULL (&target_oid))
+	  {
+	    COPY_OID (&target_oid, &class_oid);
+	  }
+	return NO_ERROR;
+      }
+
+    return NO_ERROR;
+  }
+
+  /*
+   * is_repartition_target - tell whether --repartitioning applies to the rows of a class name of the object file
+   *    return: error code
+   *    class_oid(in): the table that the rows would be loaded into
+   *    partition_name(in): the partition name of the class name, as --repartitioning=LIST names a partition; empty
+   *                        when the class name is no partition name
+   *    is_listed(out): true when --repartitioning has no list, or lists the table or the partition name
+   */
+  int
+  server_class_installer::is_repartition_target (const OID &class_oid, const std::string &partition_name,
+      bool &is_listed)
+  {
+    const std::vector<std::string> &tables = m_session.get_args ().repartition_tables;
+    const std::vector<std::string> &partitions = m_session.get_args ().repartition_partitions;
+    char *class_name = NULL;
+
+    is_listed = tables.empty () && partitions.empty ();
+    if (is_listed)
+      {
+	return NO_ERROR;
+      }
+
+    // the client replaced the names of the list with the names of their classes
+    if (!partition_name.empty ()
+	&& std::find (partitions.begin (), partitions.end (), partition_name) != partitions.end ())
+      {
+	is_listed = true;
+	return NO_ERROR;
+      }
+
+    int error_code = heap_get_class_name (&cubthread::get_entry (), &class_oid, &class_name);
+    if (error_code != NO_ERROR)
+      {
+	return error_code;
+      }
+    is_listed = std::find (tables.begin (), tables.end (), class_name) != tables.end ();
+    free_and_init (class_name);
+
+    return NO_ERROR;
+  }
+
+  LC_FIND_CLASSNAME
+  server_class_installer::locate_class_by_name (const char *class_name, OID &class_oid, LOCK lock)
   {
     cubthread::entry &thread_ref = cubthread::get_entry ();
     LC_FIND_CLASSNAME found = LC_CLASSNAME_EXIST;
@@ -132,7 +375,7 @@ namespace cubload
 
     if (strchr (class_name, '.'))
       {
-	found = xlocator_find_class_oid (&thread_ref, class_name, &class_oid, BU_LOCK);
+	found = xlocator_find_class_oid (&thread_ref, class_name, &class_oid, lock);
 
 	/* maybe unloaded from version 11.2+ or later */
 	if (m_session.get_client_type() == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2)
@@ -143,7 +386,7 @@ namespace cubload
       }
     else if (sm_check_system_class_by_name (class_name))
       {
-	found = xlocator_find_class_oid (&thread_ref, class_name, &class_oid, BU_LOCK);
+	found = xlocator_find_class_oid (&thread_ref, class_name, &class_oid, lock);
       }
     else
       {
@@ -164,7 +407,7 @@ namespace cubload
 	assert (intl_identifier_lower_string_size (user_name) < DB_MAX_USER_LENGTH);
 	intl_identifier_lower (user_specified_name, realname);
 
-	found = xlocator_find_class_oid (&thread_ref, realname, &class_oid, BU_LOCK);
+	found = xlocator_find_class_oid (&thread_ref, realname, &class_oid, lock);
 	if (found == LC_CLASSNAME_EXIST || found == LC_CLASSNAME_ERROR)
 	  {
 	    return found;
@@ -173,7 +416,7 @@ namespace cubload
 	/* This is the case when the loaddb utility is executed with the --no-user-specified-name option as the dba user. */
 	if (m_session.get_client_type() == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2)
 	  {
-	    found_again = locate_class_for_all_users (class_name, class_oid);
+	    found_again = locate_class_for_all_users (class_name, class_oid, lock);
 	    if (found_again == LC_CLASSNAME_EXIST)
 	      {
 		return found_again;
@@ -190,7 +433,7 @@ namespace cubload
   }
 
   LC_FIND_CLASSNAME
-  server_class_installer::locate_class_for_all_users (const char *class_name, OID &class_oid)
+  server_class_installer::locate_class_for_all_users (const char *class_name, OID &class_oid, LOCK lock)
   {
 #define CATCLS_USER_ATTR_IDX_NAME 10
     cubthread::entry &thread_ref = cubthread::get_entry ();
@@ -292,7 +535,7 @@ namespace cubload
 		intl_identifier_lower (user_name, downcase_user_name);
 		snprintf (user_specified_name, DB_MAX_IDENTIFIER_LENGTH, "%s.%s", downcase_user_name, class_name_only);
 
-		found = xlocator_find_class_oid (&thread_ref, user_specified_name, &class_oid, BU_LOCK);
+		found = xlocator_find_class_oid (&thread_ref, user_specified_name, &class_oid, lock);
 		if (found == LC_CLASSNAME_EXIST)
 		  {
 		    if (already_found)
@@ -371,7 +614,8 @@ namespace cubload
 	return;
       }
 
-    LC_FIND_CLASSNAME found = locate_class (lower_case_class_name, class_oid);
+    OID first_partition_oid = OID_INITIALIZER;
+    LC_FIND_CLASSNAME found = locate_class (lower_case_class_name, class_oid, first_partition_oid);
     if (found == LC_CLASSNAME_ERROR)
       {
 	// e.g. the BU lock could not be granted
@@ -403,8 +647,8 @@ namespace cubload
       }
 
     // Load workers borrow the session transaction's locks. For a partitioned class, acquire BU locks on its
-    // partitions here. A partition has no partitions of its own, so nothing is locked here when it is loaded.
-    // finish_line () rejects rows for a partitioned class (-1395), so no row is inserted into these partitions.
+    // partitions here, after the BU lock on the class itself (locate_class), since finish_line () routes its rows to
+    // them. A partition has no partitions of its own, so nothing is locked here when it is loaded.
     if (attrinfo.last_classrepr->has_partition_info)
       {
 	OR_PARTITION *parts = nullptr;
@@ -550,7 +794,23 @@ namespace cubload
     {
       return a->get_index () < b->get_index ();
     }));
-    m_session.get_class_registry ().register_class (lower_case_class_name, m_clsid, class_oid, attributes);
+    // With --repartitioning the rows may be loaded into another class than the one of the name. Register the name of
+    // that class: the client checks the authorization on it, and the messages name it.
+    char *located_class_name = NULL;
+    if (m_session.get_args ().repartitioning
+	&& heap_get_class_name (&thread_ref, &class_oid, &located_class_name) != NO_ERROR)
+      {
+	heap_scancache_end (&thread_ref, &scancache);
+	heap_attrinfo_end (&thread_ref, &attrinfo);
+	m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
+	return;
+      }
+    m_session.get_class_registry ().register_class (located_class_name != NULL ? located_class_name :
+	lower_case_class_name, m_clsid, class_oid, attributes, first_partition_oid);
+    if (located_class_name != NULL)
+      {
+	free_and_init (located_class_name);
+      }
 
     heap_scancache_end (&thread_ref, &scancache);
     heap_attrinfo_end (&thread_ref, &attrinfo);
@@ -634,6 +894,9 @@ namespace cubload
     , m_pcontext ()
     , m_pcontext_loaded (false)
     , m_is_partitioned_class (false)
+    , m_first_partition_pos (-1)
+    , m_buckets ()
+    , m_bucket_slots (0)
     , m_rows (0)
     , m_row_reported (false)
   {
@@ -657,9 +920,9 @@ namespace cubload
 
     if (!m_session.get_args ().syntax_check)
       {
-	// The session holds BU on the class but no lock on its partitioned class, so the definition of the partitioned
-	// class is read again for every batch, into a private copy. While BU is held, the definition of the class itself
-	// cannot change.
+	// When the class is a partition, the session holds BU on it but no lock on its partitioned class, so the
+	// definition of the partitioned class is read again for every batch, into a private copy. While BU is held, the
+	// definition of the class itself cannot change. A partitioned class is read the same way.
 	int pruning_type = DB_NOT_PARTITIONED_CLASS;
 
 	int error_code = partition_load_uncached_pruning_context (m_thread_ref, &class_oid, &pruning_type, &m_pcontext);
@@ -672,12 +935,33 @@ namespace cubload
 	    return;
 	  }
 
-	m_pcontext_loaded = (pruning_type == DB_PARTITION_CLASS);
+	m_pcontext_loaded = (pruning_type != DB_NOT_PARTITIONED_CLASS);
 	m_is_partitioned_class = (pruning_type == DB_PARTITIONED_CLASS);
+
+	// With --repartitioning, the rows of a partition of the object file are checked first against the partition
+	// of the same name, if the partitioned class still has it.
+	const OID &first_partition_oid = m_class_entry->get_first_partition_oid ();
+	m_first_partition_pos = -1;
+	if (m_is_partitioned_class && !OID_ISNULL (&first_partition_oid))
+	  {
+	    // m_pcontext.partitions[0] describes the partitioned class itself
+	    for (int i = 0; i + 1 < m_pcontext.count; i++)
+	      {
+		if (OID_EQ (&m_pcontext.partitions[i + 1].class_oid, &first_partition_oid))
+		  {
+		    m_first_partition_pos = i;
+		    break;
+		  }
+	      }
+	  }
       }
 
     start_scancache (class_oid);
     start_attrinfo (class_oid);
+    if (m_is_partitioned_class)
+      {
+	start_buckets ();
+      }
 
     // lock class when batch starts, check that the transaction has BU lock
     assert (lock_has_lock_on_object (&class_oid, oid_Root_class_oid, BU_LOCK));
@@ -687,10 +971,12 @@ namespace cubload
   server_object_loader::destroy ()
   {
     stop_attrinfo ();
+    stop_buckets ();
     stop_scancache ();
 
     m_recdes_collected.clear ();
     m_retained_bytes = 0;
+    m_bucket_slots = 0;
 
     if (m_pcontext_loaded)
       {
@@ -699,6 +985,7 @@ namespace cubload
 	m_pcontext_loaded = false;
       }
     m_is_partitioned_class = false;
+    m_first_partition_pos = -1;
 
     m_clsid = NULL_CLASS_ID;
     m_class_entry = NULL;
@@ -891,6 +1178,7 @@ namespace cubload
       {
 	bool is_record_valid = true;
 	heap_pending_record record;
+	int partition_pos = -1;
 
 	if (m_error_handler.current_line_has_error ())
 	  {
@@ -903,10 +1191,16 @@ namespace cubload
 	  }
 	else if (m_is_partitioned_class)
 	  {
-	    // The record would be inserted into the heap of the partitioned class itself, where no query finds it.
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_PARTITIONED_CLASS_NOT_SUPPORTED, 0);
-	    m_error_handler.on_failure ();
-	    is_record_valid = false;
+	    // Choose the partition of the row, which also gives the record the representation id of that partition. A
+	    // row of no partition fails with ER_PARTITION_NOT_EXIST, as an INSERT does. The partition key may be one of
+	    // the record's out-of-row values, so it is read from the pending record.
+	    RECDES recdes = record.get_recdes ();
+	    if (partition_find_partition_for_load (&m_pcontext, &recdes, &record, m_first_partition_pos,
+						   &partition_pos) != NO_ERROR)
+	      {
+		m_error_handler.on_failure ();
+		is_record_valid = false;
+	      }
 	  }
 	else if (m_pcontext_loaded)
 	  {
@@ -935,9 +1229,12 @@ namespace cubload
 	else
 	  {
 	    const std::size_t record_bytes = record.retained_bytes ();
+	    std::vector<heap_pending_record> &queue =
+		    m_is_partitioned_class ? m_buckets[partition_pos].records : m_recdes_collected;
+	    const std::size_t capacity_before = queue.capacity ();
 	    try
 	      {
-		m_recdes_collected.push_back (std::move (record));
+		queue.push_back (std::move (record));
 	      }
 	    catch (const std::bad_alloc &)
 	      {
@@ -948,10 +1245,16 @@ namespace cubload
 		return;
 	      }
 	    m_retained_bytes += record_bytes;
-	    // Bound the queue by both compact records and out-of-row payloads.
+	    if (m_is_partitioned_class)
+	      {
+		m_bucket_slots += queue.capacity () - capacity_before;
+	      }
+	    // Bound the queue by both compact records and out-of-row payloads. The rows of a partitioned class are
+	    // spread over the buckets of its partitions, so the slots of all their arrays are counted.
 	    // A single large input may exceed the limit and is flushed immediately.
 	    constexpr std::size_t retained_limit = 8 * 1024 * 1024;
-	    if (m_retained_bytes + m_recdes_collected.size () * sizeof (heap_pending_record) >= retained_limit)
+	    const std::size_t queued = m_is_partitioned_class ? m_bucket_slots : m_recdes_collected.size ();
+	    if (m_retained_bytes + queued * sizeof (heap_pending_record) >= retained_limit)
 	      {
 		flush_records ();
 	      }
@@ -965,17 +1268,6 @@ namespace cubload
   void
   server_object_loader::flush_records ()
   {
-    int force_count = 0;
-    // The destination is fixed: the heap of the class being loaded. A partition is loaded as an ordinary class, since
-    // finish_line () has already checked that each row belongs to it, and rows for a partitioned class are rejected.
-    int pruning_type = DB_NOT_PARTITIONED_CLASS;
-    int op_type = MULTI_ROW_INSERT;
-    bool insert_errors_filtered = false;
-    OID dummy_oid;
-    bool has_BU_lock = lock_has_lock_on_object (&m_scancache.node.class_oid, oid_Root_class_oid, BU_LOCK);
-    // loaddb has already verified the foreign keys; skip re-checking them at force time.
-    int force_flags = LC_FORCE_FLAG_DONT_CHECK_FK | (has_BU_lock ? LC_FORCE_FLAG_HAS_BU_LOCK : LC_FORCE_FLAG_NONE);
-
     // First check if we have any errors set.
     if (m_session.is_failed ())
       {
@@ -985,7 +1277,7 @@ namespace cubload
     if (m_session.get_args ().syntax_check)
       {
 	// Safeguard as we do not need to insert any records during syntax check.
-	assert (m_recdes_collected.empty ());
+	assert (m_recdes_collected.empty () && m_bucket_slots == 0);
 	return;
       }
 
@@ -995,7 +1287,79 @@ namespace cubload
 	m_scancache.node.classname = m_class_entry->get_class_name ();
       }
 
-    if (m_recdes_collected.empty ())
+    if (!m_is_partitioned_class)
+      {
+	insert_records (m_scancache, m_recdes_collected);
+      }
+    else
+      {
+	// Each partition is loaded as an ordinary class, with the scan cache of its bucket.
+	const std::size_t rows_before = m_rows;
+	for (partition_bucket &bucket : m_buckets)
+	  {
+	    if (bucket.records.empty ())
+	      {
+		continue;
+	      }
+
+	    if (!bucket.scancache_started)
+	      {
+		if (heap_scancache_start_modify (m_thread_ref, &bucket.scancache, &bucket.hfid, &bucket.class_oid,
+						 MULTI_ROW_INSERT, NULL) != NO_ERROR)
+		  {
+		    m_error_handler.on_failure ();
+		    return;
+		  }
+		bucket.scancache_started = true;
+	      }
+
+	    insert_records (bucket.scancache, bucket.records);
+	    if (m_session.is_failed ())
+	      {
+		return;
+	      }
+	    // Free the array of the emptied bucket: kept, the arrays of the partitions that sorted input fills one after
+	    // another would add up past the limit (finish_line ()).
+	    std::vector<heap_pending_record> ().swap (bucket.records);
+	  }
+	m_bucket_slots = 0;
+
+	// An INSERT into a partitioned class also marks the class itself as modified, for the query cache
+	// (locator_insert_force ()); the partitions are marked by the inserts.
+	if (m_rows != rows_before && !QFILE_IS_LIST_CACHE_DISABLED)
+	  {
+	    qmgr_add_modified_class (m_thread_ref, &m_class_entry->get_class_oid ());
+	  }
+      }
+
+    if (!m_session.is_failed ())
+      {
+	m_retained_bytes = 0;
+      }
+  }
+
+  /*
+   * insert_records - insert the collected records of one class
+   *    scancache(in/out): scan cache started for the class, whose heap the records go to
+   *    records(in/out): the records; cleared when they are inserted or skipped
+   * Note:
+   *    A failure that is not filtered fails the session, and leaves the records.
+   */
+  void
+  server_object_loader::insert_records (heap_scancache &scancache, std::vector<heap_pending_record> &records)
+  {
+    int force_count = 0;
+    // The destination is fixed: the heap of the class of the scan cache. A partition is loaded as an ordinary class,
+    // since finish_line () has already checked that each row belongs to it, or has routed it there.
+    int pruning_type = DB_NOT_PARTITIONED_CLASS;
+    int op_type = MULTI_ROW_INSERT;
+    bool insert_errors_filtered = false;
+    OID dummy_oid;
+    bool has_BU_lock = lock_has_lock_on_object (&scancache.node.class_oid, oid_Root_class_oid, BU_LOCK);
+    // loaddb has already verified the foreign keys; skip re-checking them at force time.
+    int force_flags = LC_FORCE_FLAG_DONT_CHECK_FK | (has_BU_lock ? LC_FORCE_FLAG_HAS_BU_LOCK : LC_FORCE_FLAG_NONE);
+
+    if (records.empty ())
       {
 	// Nothing to flush.
 	return;
@@ -1014,14 +1378,14 @@ namespace cubload
 	// With MULTI_ROW_INSERT, the unique stats of a rolled back row would stay in the scan cache and be applied when
 	// the scan cache ends. Use SINGLE_ROW_INSERT when errors are filtered, so that its unique stats roll back with it.
 	const int row_op_type = insert_errors_filtered ? SINGLE_ROW_INSERT : op_type;
-	for (size_t i = 0; i < m_recdes_collected.size (); i++)
+	for (size_t i = 0; i < records.size (); i++)
 	  {
 	    log_sysop_start (m_thread_ref);
-	    RECDES local_record = m_recdes_collected[i].get_recdes ();
-	    int error_code = locator_insert_force (m_thread_ref, &m_scancache.node.hfid, &m_scancache.node.class_oid,
-						   &dummy_oid, &local_record, true, row_op_type, &m_scancache, &force_count,
+	    RECDES local_record = records[i].get_recdes ();
+	    int error_code = locator_insert_force (m_thread_ref, &scancache.node.hfid, &scancache.node.class_oid,
+						   &dummy_oid, &local_record, true, row_op_type, &scancache, &force_count,
 						   pruning_type, NULL, NULL, UPDATE_INPLACE_NONE, NULL, force_flags,
-						   false, &m_recdes_collected[i]);
+						   false, &records[i]);
 	    if (error_code != NO_ERROR)
 	      {
 		ASSERT_ERROR ();
@@ -1044,14 +1408,13 @@ namespace cubload
 	    log_sysop_attach_to_outer (m_thread_ref);
 	    ++m_rows;
 	  }
-	m_recdes_collected.clear ();
-	m_retained_bytes = 0;
+	records.clear ();
       }
     else
       {
 	log_sysop_start (m_thread_ref);
-	int error_code = locator_multi_insert_force (m_thread_ref, &m_scancache.node.hfid, &m_scancache.node.class_oid,
-			 m_recdes_collected, true, op_type, &m_scancache, &force_count, pruning_type, NULL, NULL,
+	int error_code = locator_multi_insert_force (m_thread_ref, &scancache.node.hfid, &scancache.node.class_oid,
+			 records, true, op_type, &scancache, &force_count, pruning_type, NULL, NULL,
 			 UPDATE_INPLACE_NONE, true);
 	if (error_code != NO_ERROR)
 	  {
@@ -1064,9 +1427,8 @@ namespace cubload
 	else
 	  {
 	    log_sysop_attach_to_outer (m_thread_ref);
-	    m_rows += m_recdes_collected.size ();
-	    m_recdes_collected.clear ();
-	    m_retained_bytes = 0;
+	    m_rows += records.size ();
+	    records.clear ();
 	  }
       }
   }
@@ -1422,15 +1784,26 @@ namespace cubload
 	return;
       }
 
-    if (m_scancache.m_index_stats != NULL)
+    end_scancache (m_scancache, m_class_entry->get_class_oid ());
+    m_scancache_started = false;
+  }
+
+  /*
+   * end_scancache - apply the unique statistics a scan cache collected and end it
+   *    scancache(in/out): the scan cache
+   *    class_oid(in): the class it was started for, for the error of a unique violation
+   */
+  void
+  server_object_loader::end_scancache (heap_scancache &scancache, const OID &class_oid)
+  {
+    if (scancache.m_index_stats != NULL)
       {
-	for (const auto &it : m_scancache.m_index_stats->get_map ())
+	for (const auto &it : scancache.m_index_stats->get_map ())
 	  {
 	    if (!it.second.is_unique ())
 	      {
 		// We need to throw an error here and abort the load.
-		BTREE_SET_UNIQUE_VIOLATION_ERROR (thread_get_thread_entry_info (), NULL, NULL,
-						  &m_class_entry->get_class_oid (), &it.first, NULL);
+		BTREE_SET_UNIQUE_VIOLATION_ERROR (thread_get_thread_entry_info (), NULL, NULL, &class_oid, &it.first, NULL);
 		m_error_handler.on_failure ();
 		break;
 	      }
@@ -1444,8 +1817,54 @@ namespace cubload
 	  }
       }
 
-    heap_scancache_end_modify (m_thread_ref, &m_scancache);
-    m_scancache_started = false;
+    heap_scancache_end_modify (m_thread_ref, &scancache);
+  }
+
+  /*
+   * start_buckets - prepare one bucket for each partition of the partitioned class being loaded
+   * Note:
+   *    The scan cache of a bucket is started when its first rows are inserted (flush_records), so that a batch does
+   *    not start one for each of many partitions it has no rows for.
+   */
+  void
+  server_object_loader::start_buckets ()
+  {
+    assert (m_is_partitioned_class && m_pcontext_loaded && m_buckets.empty ());
+
+    const int count = m_pcontext.count - 1;
+    try
+      {
+	m_buckets.resize (count);
+      }
+    catch (const std::bad_alloc &)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, count * sizeof (partition_bucket));
+	m_error_handler.on_error_with_line (LOADDB_MSG_LOAD_FAIL);
+	m_session.fail ();
+	return;
+      }
+
+    for (int i = 0; i < count; i++)
+      {
+	const OR_PARTITION &partition = m_pcontext.partitions[i + 1];
+	COPY_OID (&m_buckets[i].class_oid, &partition.class_oid);
+	HFID_COPY (&m_buckets[i].hfid, &partition.class_hfid);
+	m_buckets[i].scancache_started = false;
+      }
+  }
+
+  void
+  server_object_loader::stop_buckets ()
+  {
+    for (partition_bucket &bucket : m_buckets)
+      {
+	if (bucket.scancache_started)
+	  {
+	    end_scancache (bucket.scancache, bucket.class_oid);
+	    bucket.scancache_started = false;
+	  }
+      }
+    m_buckets.clear ();
   }
 
   void
