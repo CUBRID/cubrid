@@ -164,6 +164,7 @@ struct pt_fold_union_target
 static PT_NODE *pt_fold_union_internal (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD fold_as,
 					bool checked);
 static PT_FOLD_UNION_TARGET *pt_fold_union_targets (PARSER_CONTEXT * parser, PT_NODE * union_node, int *cnt);
+static bool pt_fold_union_collations_unite (PARSER_CONTEXT * parser, PT_NODE * union_node);
 static void pt_fold_union_conform (PARSER_CONTEXT * parser, PT_NODE * node, PT_FOLD_UNION_TARGET * target, int cnt);
 static bool pt_fold_union_is_kept_collate (PT_NODE * col);
 static const char *pt_set_operation_column_name (PARSER_CONTEXT * parser, PT_NODE * col, bool * printed);
@@ -12240,8 +12241,9 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 
       /* A set operation with an empty operand folds after its own checks below (CBRD-29062): they type its columns,
        * infer their collations and check its ORDER BY as for any set operation, so the operand it folds to takes
-       * the columns of the set operation, not those it had. One whose operands those checks cannot unite folds
-       * before them, as it did, without their error: the copy tried first resets it. */
+       * the columns of the set operation, not those it had. One those checks would fail (operands of types or
+       * collations they cannot unite, an ORDER BY key outside the columns of the set operation) folds before them,
+       * as it did, without their error: the copy tried first resets it. */
       fold_as = pt_check_union_is_foldable (parser, node);
       if (fold_as != STATEMENT_SET_FOLD_NOTHING)
 	{
@@ -12257,8 +12259,21 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	      break;
 	    }
 	  (void) pt_check_union_compatibility (parser, probe);
-	  parser_free_tree (parser, probe);
 	  unites = !pt_has_error (parser);
+	  if (unites)
+	    {
+	      /* and the collations, which the checks infer below: two COLLATEs of different collations, which the fold
+	       * left as they were (pt_fold_union_is_kept_collate ()), fail them */
+	      unites = pt_fold_union_collations_unite (parser, probe);
+	    }
+	  if (unites)
+	    {
+	      /* and the ORDER BY, which the checks check against the columns of the set operation: a key the operand
+	       * left has but the set operation does not, as a column it does not select, fails them, and the node folds
+	       * to that operand as before */
+	      unites = (pt_check_order_by (parser, probe) == NO_ERROR && !pt_has_error (parser));
+	    }
+	  parser_free_tree (parser, probe);
 	  if (!unites)
 	    {
 	      /* pt_reset_error () also resets oid_included, which the statement keeps */
@@ -21382,6 +21397,65 @@ PT_NODE *
 pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD fold_as)
 {
   return pt_fold_union_internal (parser, union_node, fold_as, false);
+}
+
+/*
+ * pt_fold_union_collations_unite - whether the collation inference of a set operation finds its columns compatible
+ *
+ *  return : true when it does; false on an incompatibility or an error (then set in the parser)
+ *  parser (in) : Parser context.
+ *  union_node (in) : a copy of the set operation, its types united (pt_check_union_compatibility ())
+ *
+ *  Note: the inference of pt_semantic_check_local () on the topmost set operation, tried on a copy before the set
+ *	  operation is checked to fold it after its checks (CBRD-29062).
+ */
+static bool
+pt_fold_union_collations_unite (PARSER_CONTEXT * parser, PT_NODE * union_node)
+{
+  PT_NODE *attrs;
+  SEMAN_COMPATIBLE_INFO *cinfo;
+  PT_UNION_COMPATIBLE status;
+  int cnt, k;
+
+  attrs = pt_get_select_list (parser, union_node->info.query.q.union_.arg1);
+  cnt = pt_length_of_select_list (attrs, EXCLUDE_HIDDEN_COLUMNS);
+  if (cnt <= 0)
+    {
+      return true;
+    }
+
+  cinfo = (SEMAN_COMPATIBLE_INFO *) malloc (cnt * sizeof (SEMAN_COMPATIBLE_INFO));
+  if (cinfo == NULL)
+    {
+      PT_ERRORm (parser, union_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return false;
+    }
+
+  for (k = 0; k < cnt; ++k)
+    {
+      cinfo[k].idx = -1;
+      cinfo[k].type_enum = PT_TYPE_NONE;
+      cinfo[k].prec = DB_DEFAULT_PRECISION;
+      cinfo[k].scale = DB_DEFAULT_SCALE;
+      cinfo[k].coll_infer.coll_id = LANG_SYS_COLLATION;
+      cinfo[k].coll_infer.codeset = LANG_SYS_CODESET;
+      cinfo[k].coll_infer.coerc_level = PT_COLLATION_NOT_COERC;
+      cinfo[k].coll_infer.can_force_cs = false;
+      cinfo[k].ref_att = NULL;
+    }
+
+  status = pt_get_select_list_coll_compat (parser, union_node, cinfo, cnt);
+  if (status == PT_UNION_INCOMP)
+    {
+      status = pt_apply_union_select_list_collation (parser, union_node, cinfo, cnt);
+    }
+  free (cinfo);
+
+  if (pt_has_error (parser) || (status != PT_UNION_COMP && status != PT_UNION_INCOMP))
+    {
+      return false;
+    }
+  return true;
 }
 
 /*
