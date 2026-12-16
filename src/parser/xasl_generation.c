@@ -35345,12 +35345,16 @@ pt_dblink_merge_print_clauses (PARSER_CONTEXT * parser, PT_NODE * merge)
       q = pt_append_nulstring (parser, q, ")");
     }
 
-  if (q != NULL && !failed)
+  if (q != NULL && !failed && !pt_has_error (parser))
     {
       return (char *) pt_get_varchar_bytes (q);
     }
 
-  PT_ERRORm (parser, merge, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+  /* a name that cannot be sent has set its own error (pt_append_dblink_table_name ()) */
+  if (!pt_has_error (parser))
+    {
+      PT_ERRORm (parser, merge, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+    }
   return NULL;
 }
 
@@ -35465,6 +35469,7 @@ pt_to_merge_xasl_remote_source (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_DBLINK_MERGE_TARGET_QUAL qual;
   const char *target_alias, *source_alias;
   unsigned int save_custom_print;
+  int save_quote_dbms_type;
   int num_cols, i;
 
   assert (parser != NULL && statement != NULL);
@@ -35551,13 +35556,31 @@ pt_to_merge_xasl_remote_source (PARSER_CONTEXT * parser, PT_NODE * statement)
   merge->sink.url = (char *) pdblink->url->info.value.data_value.str->bytes;
   merge->sink.user = (char *) pdblink->user->info.value.data_value.str->bytes;
   merge->sink.pwd = (char *) pdblink->pwd->info.value.data_value.str->bytes;
-  merge->sink.table_name = derived->info.dblink_table.remote_table_name;
-
-  merge->remote_target_alias = pt_append_string (parser, NULL, target_alias);
-  merge->remote_source_alias = pt_append_string (parser, NULL, source_alias);
-  if (merge->remote_target_alias == NULL || merge->remote_source_alias == NULL)
+  /* The sink reaches the remote only when it runs, so the target and the two aliases go as written or are
+   * refused (INTL_DBLINK_DBMS_NOT_KNOWN), as in the other remote DML sinks.  An alias is printed the way a
+   * qualifier is in the clauses. */
+  merge->sink.table_name =
+    pt_dblink_sink_table_name (parser, derived->info.dblink_table.remote_owner_part,
+			       derived->info.dblink_table.remote_owner_written,
+			       derived->info.dblink_table.remote_table_part,
+			       derived->info.dblink_table.remote_table_written);
+  if (merge->sink.table_name == NULL)
     {
-      PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      if (!pt_has_error (parser) && er_errid () == NO_ERROR)
+	{
+	  PT_INTERNAL_ERROR (parser, "remote MERGE: the target has no name");
+	}
+      return NULL;
+    }
+
+  merge->remote_target_alias = (char *) pt_dblink_sink_identifier (parser, target_alias, INTL_DBLINK_NAME_BARE);
+  if (merge->remote_target_alias == NULL)
+    {
+      return NULL;
+    }
+  merge->remote_source_alias = (char *) pt_dblink_sink_identifier (parser, source_alias, INTL_DBLINK_NAME_BARE);
+  if (merge->remote_source_alias == NULL)
+    {
       return NULL;
     }
 
@@ -35615,10 +35638,13 @@ pt_to_merge_xasl_remote_source (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* the remote UPDATE sink's flags for its SET text, which ships to the remote as it is.
    * PT_SUPPRESS_RESOLVED is left out, as a value or an ON term keeps its qualifier here. */
   save_custom_print = parser->custom_print;
+  save_quote_dbms_type = parser->dblink_quote_dbms_type;
   parser->custom_print |=
     PT_PRINT_SUPPRESS_SERVER_NAME | PT_PRINT_SUPPRESS_SERIAL_CONV | PT_PRINT_NO_HOST_VAR_INDEX |
     PT_PRINT_SUPPRESS_FOR_DBLINK;
+  parser->dblink_quote_dbms_type = INTL_DBLINK_DBMS_NOT_KNOWN;
   merge->remote_clause_text = pt_dblink_merge_print_clauses (parser, copy);
+  parser->dblink_quote_dbms_type = save_quote_dbms_type;
   parser->custom_print = save_custom_print;
 
   parser_free_tree (parser, copy);
