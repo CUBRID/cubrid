@@ -158,6 +158,14 @@ class client_session_context
     char *first_page_slot[FIRST_PAGE_SLOTS] = {};
     bool first_page_slot_busy[FIRST_PAGE_SLOTS] = {};
 
+    /* network_interface_cl.c: the queries the session ended and the server has not, as a CS client defers them
+     * (qmgr_end_query): ended five at a time, or by the commit or the abort; those of another transaction index
+     * than end_query_tran_index are not this registration's */
+    static constexpr int DEFERRED_END_QUERIES = 5;
+    QUERY_ID deferred_end_queries[DEFERRED_END_QUERIES] = {};
+    int deferred_end_query_count = 0;
+    int end_query_tran_index = NULL_TRAN_INDEX;
+
     /* the session memory (csc_memory_bytes) beside the workspace heap: the blocks of the parsers made in this
      * context (parse_tree.c) and the reply buffer of the session's connection while its request loop runs */
     size_t parser_block_bytes = 0;

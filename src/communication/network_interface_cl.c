@@ -1592,6 +1592,15 @@ log_reset_isolation (TRAN_ISOLATION isolation)
 void
 log_set_interrupt (int set)
 {
+#if defined (SERVER_MODE)
+  if (set == 0)
+    {
+      /* a clear changes the transaction's flag alone: the client half makes it in place, as registry_request_end
+       * does, and no request runs for it */
+      xlogtb_set_interrupt (thread_get_thread_entry_info (), 0);
+      return;
+    }
+#endif
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_LOG_SET_INTERRUPT);
 
@@ -1674,6 +1683,42 @@ log_supplement_statement (int ddl_type, int objtype, OID * classoid, OID * objoi
 #endif
 }
 
+#if defined (SERVER_MODE)
+/*
+ * qmgr_end_deferred_queries () - end, inside a request, the queries the session deferred (qmgr_end_query)
+ *
+ * return: NO_ERROR, or the error of the last query that failed to end (the others are ended all the same)
+ */
+static int
+qmgr_end_deferred_queries (THREAD_ENTRY * thread_p)
+{
+  int error = NO_ERROR;
+
+  if (!csc_bracket_is_active ())
+    {
+      return NO_ERROR;
+    }
+
+  client_session_context *const ctx = csc_current ();
+  const int count = ctx->deferred_end_query_count;
+
+  ctx->deferred_end_query_count = 0;
+  if (ctx->end_query_tran_index != tm_Tran_index)
+    {
+      return NO_ERROR;
+    }
+  for (int i = 0; i < count; i++)
+    {
+      const int rc = xqmgr_end_query (thread_p, ctx->deferred_end_queries[i]);
+      if (rc != NO_ERROR)
+	{
+	  error = rc;
+	}
+    }
+  return error;
+}
+#endif /* SERVER_MODE */
+
 /*
  * tran_server_commit -
  *
@@ -1699,6 +1744,11 @@ tran_server_commit (bool retain_lock)
     {
       RETURN_IF_MODIFICATION_REFUSED (thread_p, TRAN_UNACTIVE_UNKNOWN);
     }
+
+  /* the deferred query ends ride the commit, whose outcome they do not change (stran_server_commit) */
+  er_stack_push ();
+  (void) qmgr_end_deferred_queries (thread_p);
+  er_stack_pop ();
 
   /* an open stream is one statement still running, and nothing commits inside it (stran_server_commit_internal) */
   if (session_has_stream_session (thread_p))
@@ -1748,6 +1798,10 @@ tran_server_abort (void)
 
   /* the transaction ends here, and with it any stream session opened in it (stran_server_abort_internal) */
   session_end_stream_session (thread_p);
+  /* the abort ends the transaction's own queries; not a holdable result of an earlier one the session closed */
+  er_stack_push ();
+  (void) qmgr_end_deferred_queries (thread_p);
+  er_stack_pop ();
 #endif /* SERVER_MODE */
 
   tran_state = xtran_server_abort (thread_p);
@@ -4434,6 +4488,33 @@ int
 qmgr_end_query (QUERY_ID query_id)
 {
   int success = ER_FAILED;
+
+#if defined (SERVER_MODE)
+  if (csc_bracket_is_active ())
+    {
+      client_session_context *const ctx = csc_current ();
+
+      if (ctx->end_query_tran_index != tm_Tran_index)
+	{
+	  /* the session registered again since: the server ended those with the old registration */
+	  ctx->deferred_end_query_count = 0;
+	  ctx->end_query_tran_index = tm_Tran_index;
+	}
+      ctx->deferred_end_queries[ctx->deferred_end_query_count++] = query_id;
+      if (ctx->deferred_end_query_count < client_session_context::DEFERRED_END_QUERIES)
+	{
+	  return NO_ERROR;
+	}
+
+      THREAD_ENTRY *thread_p = enter_server (NET_SERVER_QM_QUERY_END);
+
+      success = qmgr_end_deferred_queries (thread_p);
+
+      exit_server (*thread_p);
+
+      return success;
+    }
+#endif
 
   THREAD_ENTRY *thread_p = enter_server (NET_SERVER_QM_QUERY_END);
 
