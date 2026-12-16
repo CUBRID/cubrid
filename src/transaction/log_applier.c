@@ -8521,7 +8521,7 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
 				  "which came back before the received log was applied. the log it wrote past %lld|%d "
 				  "is applied: verify the data, or rebuild this node", la_slave_db_name, la_peer_host,
 				  LSA_AS_ARGS (&la_Info.final_lsa));
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 	  la_Info.is_forced_cut_pending = false;
 	}
       else if (la_Info.is_end_of_record && la_write_cut_lsa (&la_Info.final_lsa) == NO_ERROR)
@@ -8584,7 +8584,7 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
 				  "start the source node, or accept losing its log that was not received with "
 				  "'cubrid changemode -m active --force'", la_slave_db_name, la_peer_host,
 				  la_wait_reason_string (la_Info.peer_wait_reason));
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 	  la_Info.last_wait_warning_time = now;
 	}
     }
@@ -8608,7 +8608,7 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
 				  "the heartbeat of this node declared the source node (%s@%s) lost, but its log still "
 				  "arrives: the heartbeat between the nodes may be cut while the source is alive",
 				  la_slave_db_name, la_peer_host);
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 	  la_Info.lost_connected_since = -1;	/* told once */
 	}
     }
