@@ -275,6 +275,8 @@ static void pt_fix_pseudocolumns_pos_regu_list (PARSER_CONTEXT * parser, PT_NODE
 						REGU_VARIABLE_LIST regu_list);
 static XASL_NODE *pt_find_oid_scan_block (XASL_NODE * xasl, OID * oid);
 static PT_NODE *pt_numbering_set_continue_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *pt_find_numbering_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static bool pt_has_numbering (PARSER_CONTEXT * parser, PT_NODE * tree);
 static int pt_fix_first_term_expr_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
 					   PT_NODE ** term_exprs);
 static int pt_fix_first_term_func_index_for_iss (PARSER_CONTEXT * parser, QO_INDEX_ENTRY * index_entryp,
@@ -33165,52 +33167,97 @@ pt_to_pos_descr_groupby (PARSER_CONTEXT * parser, QFILE_TUPLE_VALUE_POSITION * p
 PT_NODE *
 pt_numbering_set_continue_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_NODE *child = NULL;
+  const int continue_flags =
+    (PT_PRED_ARG_INSTNUM_CONTINUE | PT_PRED_ARG_GRBYNUM_CONTINUE | PT_PRED_ARG_ORDBYNUM_CONTINUE);
   int *flagp = (int *) arg;
-  PT_NODE *children[3];
-  int i;
+  bool has_numbering = false;
 
   if (!node)
     {
       return NULL;
     }
 
+  if ((*flagp & continue_flags) == continue_flags)
+    {
+      /* already set: no need to look into the operands of the other nodes */
+      return node;
+    }
+
+  /* A value computed from a numbering function is not monotonic in the number, as mod (ROWNUM, 2) = 1 for every odd
+   * row, so we set the continue flag to ensure we treat all values in the pred evaluation. A comparison of the number
+   * itself, as ROWNUM <= 3, is a logical operator and keeps the scan stop. The number may be below the operand, not
+   * only the operand itself (CBRD-28830): in a condition of CASE, DECODE or IF under a logical operator, as in
+   * CASE WHEN ROWNUM IN (1, 3, 5) THEN ... END, or in an argument of a function, as in ELT (ROWNUM, ...). */
   if (node->node_type == PT_EXPR && node->type_enum != PT_TYPE_LOGICAL)
     {
-      children[0] = node->info.expr.arg1;
-      children[1] = node->info.expr.arg2;
-      children[2] = node->info.expr.arg3;
-
-      for (i = 0; i < 3; i++)
-	{
-	  child = children[i];
-	  if (child
-	      && ((child->node_type == PT_FUNCTION && child->info.function.function_type == PT_GROUPBY_NUM)
-		  || (child->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (child->info.expr.op))))
-	    {
-	      /* we have a subexpression with numbering functions and we don't have a logical operator therefore we set
-	       * the continue flag to ensure we treat all values in the pred evaluation */
-	      *flagp |= PT_PRED_ARG_INSTNUM_CONTINUE;
-	      *flagp |= PT_PRED_ARG_GRBYNUM_CONTINUE;
-	      *flagp |= PT_PRED_ARG_ORDBYNUM_CONTINUE;
-	    }
-	}
+      has_numbering = (pt_has_numbering (parser, node->info.expr.arg1)
+		       || pt_has_numbering (parser, node->info.expr.arg2)
+		       || pt_has_numbering (parser, node->info.expr.arg3));
+    }
+  else if (node->node_type == PT_FUNCTION)
+    {
+      has_numbering = pt_has_numbering (parser, node->info.function.arg_list);
     }
   else if (PT_IS_SP (node))
     {
-      /* CBRD-25824: a stored routine of a numbering function is not monotonic in the number either, as in
-       * sp (ROWNUM) = 1 for every odd row */
-      for (child = node->info.method_call.arg_list; child != NULL; child = child->next)
-	{
-	  if ((child->node_type == PT_FUNCTION && child->info.function.function_type == PT_GROUPBY_NUM)
-	      || (child->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (child->info.expr.op)))
-	    {
-	      *flagp |= (PT_PRED_ARG_INSTNUM_CONTINUE | PT_PRED_ARG_GRBYNUM_CONTINUE | PT_PRED_ARG_ORDBYNUM_CONTINUE);
-	    }
-	}
+      /* CBRD-25824: a stored routine of a numbering function, as sp (ROWNUM) = 1 for every odd row */
+      has_numbering = pt_has_numbering (parser, node->info.method_call.arg_list);
+    }
+
+  if (has_numbering)
+    {
+      *flagp |= continue_flags;
     }
 
   return node;
+}
+
+/*
+ * pt_find_numbering_pre () - find a numbering function: INST_NUM (), ROWNUM, ORDERBY_NUM () or GROUPBY_NUM (),
+ *			      but not in a subquery, whose number is of its own rows
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): bool, set to true when found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_numbering_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      /* not in the subquery, but in the nodes after it */
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if ((node->node_type == PT_FUNCTION && node->info.function.function_type == PT_GROUPBY_NUM)
+	   || (node->node_type == PT_EXPR && PT_IS_NUMBERING_AFTER_EXECUTION (node->info.expr.op)))
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_has_numbering () - whether a tree, with the nodes after it, has a numbering function out of a subquery
+ *   return:
+ *   parser(in):
+ *   tree(in):
+ */
+static bool
+pt_has_numbering (PARSER_CONTEXT * parser, PT_NODE * tree)
+{
+  bool found = false;
+
+  if (tree != NULL)
+    {
+      (void) parser_walk_tree (parser, tree, pt_find_numbering_pre, &found, NULL, NULL);
+    }
+
+  return found;
 }
 
 /*
