@@ -6649,7 +6649,7 @@ mq_detect_dblink_corr_eq (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE *
   return corr_eq_count;
 }
 
-/* Clear correlated key slots; free owning corr_key_outer_copy trees. */
+/* Clear correlated key slots. */
 void
 mq_dblink_clear_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
 {
@@ -6659,11 +6659,6 @@ mq_dblink_clear_corr_keys (PARSER_CONTEXT * parser, PT_DBLINK_INFO * dinfo)
 
   for (i = 0; i < dinfo->corr_key_count; i++)
     {
-      if (dinfo->corr_key_outer_copy[i] != NULL)
-	{
-	  parser_free_tree (parser, dinfo->corr_key_outer_copy[i]);
-	  dinfo->corr_key_outer_copy[i] = NULL;
-	}
       dinfo->corr_key_col_names[i] = NULL;
     }
   dinfo->corr_key_count = 0;
@@ -6935,6 +6930,7 @@ mq_clear_or_derived_marks (PT_NODE * term)
  *  - nullable-term of outer join spec
  *  - query in predicate(term)
  *  - method in predicate(term)
+ *  - expression which can return a different result for each evaluation in predicate(term)
  *  - correlated column with aggregation in predicate(term)
  *  - OID column
  *
@@ -7061,10 +7057,10 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	    }
 	}
 
-      /* The term of an outer joined spec is evaluated both in the derived table and in the main query
-       * (see below), so a term which can return a different result for each evaluation is not pushed.
-       * Neither is it for analytic functions, since it can keep only some rows of a partition. */
-      if ((is_outer_joined || has_analytic) && pt_has_non_deterministic_expr (parser, term))
+      /* A term which can return a different result for each evaluation is not pushed: the pushed copy would be
+       * evaluated once per row of the derived table instead of once per row of the main query, and for an outer
+       * joined spec it is also kept in the main query (see below), where it is evaluated once more. */
+      if (pt_has_non_deterministic_expr (parser, term))
 	{
 	  continue;
 	}
@@ -7376,7 +7372,7 @@ static PT_NODE *
 mq_rewrite_dblink_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
 {
   PT_NODE *new_query = NULL, *derived = NULL;
-  PT_NODE *range = NULL, *spec = NULL, *temp, *node = NULL;
+  PT_NODE *range = NULL, *spec = NULL, *temp, *node = NULL, *attr_name;
   PT_NODE **head;
   int i = 0;
 
@@ -7441,6 +7437,22 @@ mq_rewrite_dblink_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
       *head = parser_copy_tree (parser, node);
 
       head = &((*head)->next);
+
+      /* The column definitions now belong to _dbl, so bind them to it.
+       * Left bound to the outer spec, a later name resolution of a copy of this tree
+       * (e.g. the non-cached execute path) asserts in pt_bind_name_to_spec () in debug builds.
+       * The attr_name nodes may also be the outer spec's as_attr_list.
+       * So bind a copy and leave the outer spec's names as they are. */
+      attr_name = parser_copy_tree (parser, temp->info.attr_def.attr_name);
+      if (attr_name == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  goto exit_on_error;
+	}
+      attr_name->info.name.spec_id = spec->info.spec.id;
+      attr_name->info.name.resolved = range->info.name.original;
+      attr_name->info.name.meta_class = PT_NORMAL;
+      temp->info.attr_def.attr_name = attr_name;
 
       temp = temp->next;
     }
@@ -9124,15 +9136,7 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 		  if (corr_col != NULL && !cross_codeset)
 		    {
 		      dinfo->corr_key_col_names[dinfo->corr_key_count] = corr_col;
-		      dinfo->corr_key_outer_copy[dinfo->corr_key_count] = parser_copy_tree (parser, outer_expr);
-		      if (dinfo->corr_key_outer_copy[dinfo->corr_key_count] == NULL)
-			{
-			  mq_dblink_clear_corr_keys (parser, dinfo);
-			}
-		      else
-			{
-			  dinfo->corr_key_count++;
-			}
+		      dinfo->corr_key_count++;
 		    }
 		  /* else: cross-codeset key, or no column name -> leave keys cleared (already
 		   * done by mq_dblink_clear_corr_keys above) -> no push, evaluate locally. */
@@ -17511,11 +17515,20 @@ mq_auto_param_merge_clauses (PARSER_CONTEXT * parser, PT_NODE * stmt)
   int i;
 
   /* auto-parameterize update assignments */
+  if (pt_fold_internal_lob_direct_source_assignments (parser, stmt->info.merge.update.assignment) != NO_ERROR)
+    {
+      return;
+    }
   qo_auto_parameterize (parser, stmt->info.merge.update.assignment);
 
   /* auto-parameterize insert values clause */
   if (stmt->info.merge.insert.value_clauses)
     {
+      if (pt_fold_internal_lob_direct_source_values
+	  (parser, &stmt->info.merge.insert.value_clauses->info.node_list.list) != NO_ERROR)
+	{
+	  return;
+	}
       p = values_list = stmt->info.merge.insert.value_clauses->info.node_list.list;
       first = prev = NULL;
       for (i = 0; p != NULL; i++)

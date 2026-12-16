@@ -1818,6 +1818,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
   tdes->oos_insert_lsa_queue.clear ();
+  tdes->oos_repl_lob_chains.clear ();
   tdes->oos_suppress_insert_lsa_queueing = false;
   tdes->first_save_entry = NULL;
   tdes->query_timeout = 0;
@@ -1932,6 +1933,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
   tdes->oos_insert_lsa_queue.clear ();
+  tdes->oos_repl_lob_chains.clear ();
   tdes->oos_suppress_insert_lsa_queueing = false;
   tdes->first_save_entry = NULL;
   tdes->suppress_replication = 0;
@@ -3378,7 +3380,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	{
 	  er_log_debug (ARG_FILE_LINE,
 			"logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
-			now - tdes->query_timeout, tdes->query_timeout, now);
+			(long long) (now - tdes->query_timeout), (long long) tdes->query_timeout, (long long) now);
 	  interrupt = true;
 
 	  /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
@@ -4901,11 +4903,12 @@ logtb_acquire_mvccid_self_lock (THREAD_ENTRY * thread_p, MVCC_INFO * curr_mvcc_i
     }
 
   LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-  if (!BO_IS_SERVER_RESTARTED () || tdes == NULL || !tdes->is_active_worker_transaction ())
+  if (!BO_IS_SERVER_RESTARTED () || tdes == NULL || !tdes->is_active_worker_transaction ()
+      || thread_p->type == TT_LOADDB)
     {
-      /* No self-lock during boot/recovery or for system/vacuum transactions: they never run lock_unlock_all, so
-       * the entry would leak and block later waiters keyed on this MVCCID; and no concurrent waiter exists there
-       * to serialize with. Shared by both entry points (the choke-point wrapper and the heap-site ensure). */
+      /* No self-lock during boot/recovery, for system/vacuum transactions, or on a loaddb worker: they never run
+       * lock_unlock_all, so the entry would leak and block later waiters on this MVCCID. A loaddb worker must also
+       * never enter the lock manager (see the TT_LOADDB assertion in lock_internal_perform_lock_object). */
       return NO_ERROR;
     }
 
@@ -6242,7 +6245,7 @@ logtb_rv_update_global_unique_stats_by_abs (THREAD_ENTRY * thread_p, BTID * btid
   if (prm_get_bool_value (PRM_ID_LOG_UNIQUE_STATS))
     {
       _er_log_debug (ARG_FILE_LINE,
-		     "Update stats for index (%d, %d|%d) to nulls=%d, oids=%d, keys=%d. LSA=%lld|%d.\n",
+		     "Update stats for index (%d, %d|%d) to nulls=%lld, oids=%lld, keys=%lld. LSA=%lld|%d.\n",
 		     btid->root_pageid, btid->vfid.volid, btid->vfid.fileid, num_nulls, num_oids, num_keys,
 		     (long long int) stats->last_log_lsa.pageid, (int) stats->last_log_lsa.offset);
     }
