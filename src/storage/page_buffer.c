@@ -3343,7 +3343,7 @@ pgbuf_unfix_all (THREAD_ENTRY * thread_p)
 	  consistent_str = "UNKNOWN";
 #endif /* CUBRID_DEBUG */
 	  er_log_debug (ARG_FILE_LINE,
-			"pgbuf_unfix_all: WARNING %4d %5d %6d %4d %9s %1d %1d %1d %11s %6d|%4d %10s %p %p-%p\n",
+			"pgbuf_unfix_all: WARNING %4d %5d %6d %4d %9s %1d %1d %1d %11s %6lld|%4d %10s %p %p-%p\n",
 			pgbuf_bcb_get_pool_index (bufptr), bufptr->vpid.volid, bufptr->vpid.pageid,
 			get_fcnt (&bufptr->atomic_latch), latch_mode_str, (int) pgbuf_bcb_is_dirty (bufptr),
 			(int) pgbuf_bcb_is_flushing (bufptr), (int) pgbuf_bcb_is_async_flush_request (bufptr), zone_str,
@@ -4733,11 +4733,11 @@ end:
 		     "pgbuf_flush_victim_candidates: flush %d pages from lru lists.\n"
 		     "\tvictim_count = %d\n"
 		     "\tcheck_count_lru = %d\n"
-		     "\tnum_skipped_need_wal = %d\n"
-		     "\tnum_skipped_fixed_or_hot = %d\n"
-		     "\tnum_skipped_already_flushed = %d\n",
-		     total_flushed_count, victim_count, check_count_lru, num_skipped_need_wal, num_skipped_fixed_or_hot,
-		     num_skipped_already_flushed);
+		     "\tnum_skipped_need_wal = %llu\n"
+		     "\tnum_skipped_fixed_or_hot = %llu\n"
+		     "\tnum_skipped_already_flushed = %llu\n",
+		     total_flushed_count, victim_count, check_count_lru, (unsigned long long) num_skipped_need_wal,
+		     (unsigned long long) num_skipped_fixed_or_hot, (unsigned long long) num_skipped_already_flushed);
     }
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_FLUSH_VICTIM_FINISHED, 1, total_flushed_count);
 
@@ -4772,8 +4772,9 @@ pgbuf_flush_checkpoint (THREAD_ENTRY * thread_p, const LOG_LSA * flush_upto_lsa,
   int error = NO_ERROR;
   bool detailed_logging = prm_get_bool_value (PRM_ID_LOG_CHKPT_DETAILED);
 
-  detailed_er_log ("pgbuf_flush_checkpoint start : flush_upto_LSA:%d, prev_chkpt_redo_LSA:%d\n",
-		   flush_upto_lsa->pageid, (prev_chkpt_redo_lsa ? prev_chkpt_redo_lsa->pageid : -1));
+  detailed_er_log ("pgbuf_flush_checkpoint start : flush_upto_LSA:%lld, prev_chkpt_redo_LSA:%lld\n",
+		   (long long) flush_upto_lsa->pageid,
+		   (long long) (prev_chkpt_redo_lsa ? prev_chkpt_redo_lsa->pageid : -1));
 
   if (flushed_page_cnt != NULL)
     {
@@ -5081,11 +5082,12 @@ pgbuf_flush_seq_list (THREAD_ENTRY * thread_p, PGBUF_SEQ_FLUSHER * seq_flusher, 
   flush_per_interval = seq_flusher->flush_cnt;
 #endif /* SERVER_MODE */
 
-  detailed_er_log ("pgbuf_flush_seq_list (%s): start_idx:%d, flush_cnt:%d, LSA_flush:%d, "
+  detailed_er_log ("pgbuf_flush_seq_list (%s): start_idx:%d, flush_cnt:%d, LSA_flush:%lld, "
 		   "flush_rate:%.2f, control_flushed:%d, this_interval:%d, "
 		   "Est_tot_flush:%.2f, control_intervals:%d, %d Avail_time:%d\n", "chkpt",
-		   seq_flusher->flush_idx, seq_flusher->flush_cnt, seq_flusher->flush_upto_lsa.pageid,
-		   seq_flusher->flush_rate, seq_flusher->control_flushed, flush_per_interval, control_est_flush_total,
+		   seq_flusher->flush_idx, seq_flusher->flush_cnt,
+		   (long long) seq_flusher->flush_upto_lsa.pageid, seq_flusher->flush_rate,
+		   seq_flusher->control_flushed, flush_per_interval, control_est_flush_total,
 		   seq_flusher->control_intervals_cnt, control_total_cnt_intervals, avail_time_msec);
 
   /* Start to flush */
@@ -13469,6 +13471,16 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 
 	  if (VPID_EQ (req_vpid, &(holder->bufptr->vpid)))
 	    {
+	      if (req_page_has_group == false && holder->first_watcher == NULL
+		  && pgbuf_get_page_ptype (thread_p, ret_pgptr) != PAGE_HEAP)
+		{
+		  /* Without a group, only a heap page names its group (the heap). A VPID that no lock protects, such
+		   * as the one of an OID a client held, may name a page that another file owns now. */
+		  er_status = ER_PB_ORDERED_NO_HEAP;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, er_status, 2, req_vpid->volid, req_vpid->pageid);
+		  goto exit;
+		}
+
 	      assert (PGBUF_IS_ORDERED_PAGETYPE (holder->bufptr->iopage_buffer->iopage.prv.ptype));
 
 	      if (req_page_has_group == false && holder->first_watcher != NULL)
@@ -13881,6 +13893,14 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 		  er_status_get_hfid = er_status;
 		  /* continue (re-latch old pages) */
 		}
+	    }
+	  else
+	    {
+	      /* not a heap page: no group (see the first fix above) */
+	      pgbuf_unfix_and_init (thread_p, pgptr);
+	      er_status_get_hfid = ER_PB_ORDERED_NO_HEAP;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, er_status_get_hfid, 2, req_vpid->volid, req_vpid->pageid);
+	      /* continue (re-latch old pages) */
 	    }
 	}
       else

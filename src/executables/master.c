@@ -1472,7 +1472,7 @@ main (int argc, char **argv)
     {
       msg_format = msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MASTER, MASTER_MSG_NO_PARAMETERS);
       css_master_error (msg_format);
-      util_log_write_errstr (msg_format);
+      util_log_write_errstr ("%s", msg_format);
       status = EXIT_FAILURE;
       goto cleanup;
     }

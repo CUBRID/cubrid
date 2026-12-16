@@ -2671,8 +2671,8 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
     {
       if (is_pl_session_running && query_p->query_status == QUERY_IN_PROGRESS)
 	{
-	  er_log_debug (ARG_FILE_LINE, "query %d is in progress, including an SP that contains COMMIT or ROLLBACK\n",
-			query_p->query_id);
+	  er_log_debug (ARG_FILE_LINE, "query %llu is in progress, including an SP that contains COMMIT or ROLLBACK\n",
+			(unsigned long long) query_p->query_id);
 	}
       else
 	{
@@ -2702,11 +2702,11 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
 	      /* this is a commit and we have to add the result to the holdable queries list. */
 	      if (query_p->query_status != QUERY_COMPLETED)
 		{
-		  er_log_debug (ARG_FILE_LINE, "query %d not completed !\n", query_p->query_id);
+		  er_log_debug (ARG_FILE_LINE, "query %llu not completed !\n", (unsigned long long) query_p->query_id);
 		}
 	      else
 		{
-		  er_log_debug (ARG_FILE_LINE, "query %d is completed!\n", query_p->query_id);
+		  er_log_debug (ARG_FILE_LINE, "query %llu is completed!\n", (unsigned long long) query_p->query_id);
 		}
 	      xsession_store_query_entry_info (thread_p, query_p);
 	      /* reset result info */
@@ -4393,4 +4393,20 @@ qmgr_dblink_set_sink_aborted (THREAD_ENTRY * thread_p)
   QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
   tran_entry_p->is_dblink_sink_aborted = true;
+}
+
+/*
+ * qmgr_dblink_is_sink_aborted () - has a remote DML sink statement lost the transaction's remote work?
+ *   return: true when qmgr_dblink_set_sink_aborted () marked the current transaction
+ *   thread_p(in):
+ *
+ * Note: Only reads the mark. A 2PC prepare asks before it votes: a transaction whose commit
+ *       qmgr_check_dblink_trans () would refuse must not promise to commit.
+ */
+bool
+qmgr_dblink_is_sink_aborted (THREAD_ENTRY * thread_p)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  return qmgr_Query_table.tran_entries_p[tran_index].is_dblink_sink_aborted;
 }

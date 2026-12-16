@@ -4039,6 +4039,12 @@ locator_dump_mflush (FILE * out_fp, LOCATOR_MFLUSH_CACHE * mflush)
 static void
 locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
 {
+  /* a deleted instance was decached by locator_mflush (): it has no class dirty list to go back to */
+  if (ws_class_mop (mop) == NULL)
+    {
+      return;
+    }
+
   ws_dirty (mop);
 }
 

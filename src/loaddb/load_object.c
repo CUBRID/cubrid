@@ -62,6 +62,8 @@
 #define MIGRATION_CHUNK 4096
 static char migration_buffer[MIGRATION_CHUNK];
 
+static int desc_value_disk_size (DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value);
+static void desc_value_write (OR_BUF * buf, DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value);
 static int object_disk_size (DESC_OBJ * obj, int *offset_size_ptr);
 static void put_varinfo (OR_BUF * buf, DESC_OBJ * obj, int offset_size);
 static void put_attributes (OR_BUF * buf, DESC_OBJ * obj);
@@ -350,6 +352,45 @@ desc_free (DESC_OBJ * obj)
 }
 
 /*
+ * desc_value_disk_size - The disk size of a variable attribute value. A NUMERIC of a _db_serial instance takes its
+ *			  declared size, as the server writes it (heap_attrvalue_serial_declared_size ())
+ *    return: size in bytes
+ *    obj(in): object descriptor
+ *    att(in): attribute
+ *    value(in): its value
+ */
+static int
+desc_value_disk_size (DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value)
+{
+  if (TP_DOMAIN_TYPE (att->domain) == DB_TYPE_NUMERIC && !DB_IS_NULL (value) && oid_is_serial (WS_OID (obj->classop)))
+    {
+      return pr_numeric_declared_size (att->domain);
+    }
+  return pr_data_writeval_disk_size (value);
+}
+
+/*
+ * desc_value_write - Write a variable attribute value in desc_value_disk_size () bytes
+ *    return: void
+ *    buf(out): transformer buffer
+ *    obj(in): object descriptor
+ *    att(in): attribute
+ *    value(in): its value, not NULL
+ */
+static void
+desc_value_write (OR_BUF * buf, DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value)
+{
+  if (TP_DOMAIN_TYPE (att->domain) == DB_TYPE_NUMERIC)
+    {
+      (void) pr_numeric_writeval_sized (buf, value, desc_value_disk_size (obj, att, value));
+    }
+  else
+    {
+      pr_data_writeval (buf, value);
+    }
+}
+
+/*
  * object_disk_size - Calculates the total number of bytes required for the
  * storage of an object as defined with an object descriptor structure.
  *    return: size in bytes
@@ -388,7 +429,7 @@ re_check:
 		}
 	      else if (att->type->variable_p)
 		{
-		  size += pr_data_writeval_disk_size (&obj->values[i]);
+		  size += desc_value_disk_size (obj, att, &obj->values[i]);
 		}
 	      else
 		{
@@ -401,7 +442,7 @@ re_check:
 		{
 		  if (!DB_IS_NULL (&att->default_value.value))
 		    {
-		      size += pr_data_writeval_disk_size (&att->default_value.value);
+		      size += desc_value_disk_size (obj, att, &att->default_value.value);
 		    }
 		}
 	      else
@@ -465,7 +506,7 @@ put_varinfo (OR_BUF * buf, DESC_OBJ * obj, int offset_size)
 		}
 	      else if (att->type->variable_p)
 		{
-		  len = pr_data_writeval_disk_size (&obj->values[i]);
+		  len = desc_value_disk_size (obj, att, &obj->values[i]);
 		}
 	      else
 		{
@@ -478,7 +519,7 @@ put_varinfo (OR_BUF * buf, DESC_OBJ * obj, int offset_size)
 		{
 		  if (!DB_IS_NULL (&att->default_value.value))
 		    {
-		      len = pr_data_writeval_disk_size (&att->default_value.value);
+		      len = desc_value_disk_size (obj, att, &att->default_value.value);
 		    }
 		}
 	      else
@@ -608,14 +649,14 @@ put_attributes (OR_BUF * buf, DESC_OBJ * obj)
 	    }
 	  else if (!DB_IS_NULL (&obj->values[i]))
 	    {
-	      pr_data_writeval (buf, &obj->values[i]);
+	      desc_value_write (buf, obj, att, &obj->values[i]);
 	    }
 	}
       else
 	{
 	  if (!DB_IS_NULL (&att->default_value.value))
 	    {
-	      pr_data_writeval (buf, &att->default_value.value);
+	      desc_value_write (buf, obj, att, &att->default_value.value);
 	    }
 	}
     }

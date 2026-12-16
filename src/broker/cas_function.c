@@ -2464,7 +2464,7 @@ fn_lobfile_write (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_
   net_arg_get_str (&data_buf, &data_length, argv[2]);
 
   elo_debug = db_get_elo (&lobfile_dbval);
-  cas_log_write (0, false, "lobfile_write lobfile_type=%d offset=%lld, length=%d", elo_debug->type, offset,
+  cas_log_write (0, false, "lobfile_write lobfile_type=%d offset=%lld, length=%d", elo_debug->type, (long long) offset,
 		 data_length);
   gettimeofday (&lobfile_new_begin, NULL);
 
@@ -2506,7 +2506,8 @@ fn_lobfile_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_R
   net_arg_get_int (&data_length, argv[2]);
 
   elo_debug = db_get_elo (&lobfile_dbval);
-  cas_log_write (0, false, "lobfile_read lobfile_type=%d offset=%lld, length=%d", elo_debug->type, offset, data_length);
+  cas_log_write (0, false, "lobfile_read lobfile_type=%d offset=%lld, length=%d", elo_debug->type, (long long) offset,
+		 data_length);
   gettimeofday (&lobfile_new_begin, NULL);
 
   err_code = ux_lobfile_read (&lobfile_dbval, offset, data_length, net_buf);

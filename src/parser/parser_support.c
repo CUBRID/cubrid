@@ -3633,6 +3633,11 @@ pt_has_order_sensitive_agg (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_SELECT:
       (void) parser_walk_tree (parser, node->info.query.q.select.list, pt_is_order_sensitive_agg,
 			       &has_order_sensitive_agg, pt_is_order_sensitive_agg_post, &has_order_sensitive_agg);
+      if (!has_order_sensitive_agg)
+	{
+	  (void) parser_walk_tree (parser, node->info.query.q.select.having, pt_is_order_sensitive_agg,
+				   &has_order_sensitive_agg, pt_is_order_sensitive_agg_post, &has_order_sensitive_agg);
+	}
       break;
 
     case PT_UNION:
@@ -5591,6 +5596,38 @@ pt_host_var_value_domain (PARSER_CONTEXT * parser, int index)
       return tp_domain_resolve_default (type);
     }
   return type == DB_TYPE_NULL ? &tp_Null_domain : tp_domain_cache (tp_domain_resolve_value (val, NULL));
+}
+
+/*
+ * pt_type_host_var_by_value () - CBRD-27583: in the compilation of a bind type signature, an untyped (MAYBE) user host
+ *   variable that its context does not type (no expected domain, none recorded for its position) takes the type of
+ *   its value, as a literal of the value would have (a NULL value the NULL type); the position compiles as
+ *   value-typed. Never under set_host_var: that compilation consumes the values and keeps the types it was given.
+ *   Returns whether hv was typed.
+ */
+bool
+pt_type_host_var_by_value (PARSER_CONTEXT * parser, PT_NODE * hv)
+{
+  if (hv == NULL || hv->node_type != PT_HOST_VAR || hv->type_enum != PT_TYPE_MAYBE || parser->flag.set_host_var != 0
+      || hv->info.host_var.var_type != PT_HOST_IN || hv->info.host_var.index >= parser->host_var_count
+      || parser->host_variables == NULL || parser->host_var_compiled_domains == NULL
+      || parser->host_var_expected_domains == NULL || hv->expected_domain != NULL
+      || TP_DOMAIN_TYPE (parser->host_var_expected_domains[hv->info.host_var.index]) != DB_TYPE_UNKNOWN)
+    {
+      return false;
+    }
+  TP_DOMAIN *domain = pt_host_var_value_domain (parser, hv->info.host_var.index);
+  hv->info.host_var.typed_by_value = true;
+  if (TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
+    {
+      /* pt_db_to_type_enum gives no type for it */
+      hv->type_enum = PT_TYPE_NULL;
+      return true;
+    }
+  hv->type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+  parser_free_tree (parser, hv->data_type);
+  hv->data_type = pt_domain_to_data_type (parser, domain);
+  return true;
 }
 
 /*
