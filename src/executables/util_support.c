@@ -333,6 +333,13 @@ util_put_option_value (UTIL_MAP * util_map, int arg_ch, const char *option_arg)
 		return NO_ERROR;
 	      }
 	    case ARG_STRING:
+	      if (option_arg == NULL)
+		{
+		  /* an option whose value is optional, given without one */
+		  arg_map[i].arg_value.p = strdup ("");
+		  return NO_ERROR;
+		}
+
 	      if (option_arg[0] == '-')
 		{
 		  return ER_FAILED;

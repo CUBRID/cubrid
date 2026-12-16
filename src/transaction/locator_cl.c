@@ -114,6 +114,10 @@ struct locator_list_keep_mops
 
 static volatile sig_atomic_t lc_Is_siginterrupt = false;
 
+/* Called for each object the server did not store because its flush error was on the ignore list
+ * (ws_set_ignore_error_list_for_mflush ()). See locator_set_flush_ignored_handler (). */
+static LC_FLUSH_IGNORED_HANDLER lc_Flush_ignored_handler = NULL;
+
 #if defined(CUBRID_DEBUG)
 static void locator_dump_mflush (FILE * out_fp, LOCATOR_MFLUSH_CACHE * mflush);
 #endif /* CUBRID_DEBUG */
@@ -154,6 +158,7 @@ static int locator_class_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bo
 				  WS_MAP_STATUS * map_status);
 static int locator_mem_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bool * has_index, int *round_length_p,
 				WS_MAP_STATUS * map_status);
+static bool locator_mem_has_lob_upload (SM_CLASS * class_, MOBJ object);
 static void locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument);
 static void locator_keep_mops (MOP mop, MOBJ object, void *kmops);
 static int locator_instance_decache (MOP mop, void *ignore);
@@ -2737,7 +2742,7 @@ locator_fun_get_all_mops (MOP class_mop, DB_FETCH_MODE purpose, int (*fun) (MOBJ
        */
       error_code =
 	locator_fetch_all (hfid, &lock, fetch_version_type, class_oid, &nobjects, &nfetched, &last_oid,
-			   &fetch_area, 1, -1, -1, 0);
+			   &fetch_area, 1, -1, -1, 0, false);
       if (error_code != NO_ERROR)
 	{
 	  /* There was a failure. Was the transaction aborted ? */
@@ -4034,8 +4039,32 @@ locator_dump_mflush (FILE * out_fp, LOCATOR_MFLUSH_CACHE * mflush)
 static void
 locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
 {
+  /* a deleted instance was decached by locator_mflush (): it has no class dirty list to go back to */
+  if (ws_class_mop (mop) == NULL)
+    {
+      return;
+    }
+
   /* the changes of the object are not counted as flushed, so it keeps the trigger bit of its changes */
   ws_dirty_keep_trigger_involved (mop);
+}
+
+/*
+ * locator_set_flush_ignored_handler () - Set the function called for each object the server did not store because
+ *                                        its flush error was on the ignore list
+ *
+ * return: nothing
+ *
+ *   handler(in): the function, or NULL to stop the calls. It gets the MOP of the object, or NULL when the workspace
+ *                does not have it any longer.
+ *
+ * Note: xlocator_force () filters such an error out, aborts only that object and returns its OID as NULL, so the
+ *       flush itself succeeds and the caller is not told otherwise.
+ */
+void
+locator_set_flush_ignored_handler (LC_FLUSH_IGNORED_HANDLER handler)
+{
+  lc_Flush_ignored_handler = handler;
 }
 
 /*
@@ -4054,6 +4083,7 @@ locator_mflush_force (LOCATOR_MFLUSH_CACHE * mflush)
   LOCATOR_MFLUSH_TEMP_OID *next_mop_toid;
   LC_COPYAREA_ONEOBJ *obj;	/* Describe one object in copy area */
   OID *oid;
+  OID *sent_oids = NULL;	/* the OIDs sent, for lc_Flush_ignored_handler: the server sets an ignored one to NULL */
   int error_code = NO_ERROR;
   int i;
   int content_size = 0;
@@ -4088,10 +4118,46 @@ locator_mflush_force (LOCATOR_MFLUSH_CACHE * mflush)
 	  mop_toid = mop_toid->next;
 	}
 
+      if (lc_Flush_ignored_handler != NULL && ws_Error_ignore_count > 0 && mflush->mobjs->num_objs > 0)
+	{
+	  sent_oids = (OID *) malloc (sizeof (OID) * mflush->mobjs->num_objs);
+	  if (sent_oids == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      sizeof (OID) * mflush->mobjs->num_objs);
+	      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  else
+	    {
+	      for (i = 0; i < mflush->mobjs->num_objs; i++)
+		{
+		  obj = LC_FIND_ONEOBJ_PTR_IN_COPYAREA (mflush->mobjs, i);
+		  COPY_OID (&sent_oids[i], &obj->oid);
+		}
+	    }
+	}
+
       /* Force the flushing area */
       content_size = CAST_BUFLEN (mflush->recdes.data - mflush->copy_area->mem);
       assert (content_size >= 0);
-      error_code = locator_force (mflush->copy_area, ws_Error_ignore_count, ws_Error_ignore_list, content_size);
+      if (error_code == NO_ERROR)
+	{
+	  error_code = locator_force (mflush->copy_area, ws_Error_ignore_count, ws_Error_ignore_list, content_size);
+	}
+
+      if (sent_oids != NULL)
+	{
+	  /* xlocator_force () sets the OID of an object to NULL when it filters out the error of that object */
+	  for (i = 0; error_code == NO_ERROR && i < mflush->mobjs->num_objs; i++)
+	    {
+	      obj = LC_FIND_ONEOBJ_PTR_IN_COPYAREA (mflush->mobjs, i);
+	      if (OID_ISNULL (&obj->oid))
+		{
+		  (*lc_Flush_ignored_handler) (ws_mop_if_exists (&sent_oids[i]));
+		}
+	    }
+	  free_and_init (sent_oids);
+	}
 
       assert (error_code != ER_LC_PARTIALLY_FAILED_TO_FLUSH);
 
@@ -4475,6 +4541,30 @@ locator_mem_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bool * has_inde
 }
 
 /*
+ * locator_mem_has_lob_upload () - true if an instance holds a BLOB/CLOB as an upload token
+ *
+ * return: bool
+ *
+ *   class_(in): class of the instance
+ *   object(in): memory of the instance
+ */
+static bool
+locator_mem_has_lob_upload (SM_CLASS * class_, MOBJ object)
+{
+  SM_ATTRIBUTE *att;
+
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (TP_IS_LOB_TYPE (att->type->id) && pr_lob_mem_is_upload (object + att->offset))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * locator_mflush () - Prepare object for flushing
  *
  * return: either of WS_MAP_CONTINUE, WS_MAP_FAIL, or WS_MAP_STOP
@@ -4505,6 +4595,7 @@ locator_mflush (MOP mop, void *mf)
   WS_MAP_STATUS map_status;
   int class_type = DB_NOT_PARTITIONED_CLASS;
   int wasted_length;
+  bool decache_upload = false;
 
   mflush = (LOCATOR_MFLUSH_CACHE *) mf;
 
@@ -4739,6 +4830,8 @@ locator_mflush (MOP mop, void *mf)
 	    {
 	      return map_status;
 	    }
+	  /* the upload token ends with its statement: drop the copy so the next access fetches the stored value */
+	  decache_upload = !WS_ISPINNED (mop) && locator_mem_has_lob_upload ((SM_CLASS *) mflush->class_obj, object);
 	  hfid = mflush->hfid;
 	  error_code = sm_class_has_unique_constraint (mflush->class_obj, NULL, true, &has_unique_index);
 	  if (error_code != NO_ERROR)
@@ -4748,9 +4841,14 @@ locator_mflush (MOP mop, void *mf)
 	}
     }
 
-  if (mflush->decache || operation == LC_FLUSH_DELETE)
+  if (mflush->decache || operation == LC_FLUSH_DELETE || decache_upload)
     {
       ws_decache (mop);
+      if (decache_upload)
+	{
+	  /* an inserted row holds no lock on the server: the next fetch asks for the lock it needs */
+	  ws_set_lock (mop, NULL_LOCK);
+	}
     }
   else
     {
@@ -5755,7 +5853,7 @@ locator_remove_class (MOP class_mop)
 	{
 	  attr = &class_->attributes[i];
 
-	  if (TP_IS_LOB_TYPE (attr->type->id))
+	  if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	    {
 	      lob_attr_exist = true;
 	      break;
@@ -6906,7 +7004,7 @@ locator_lob_process_dir (SM_CLASS * class_, HFID * prev_hfid, HFID * new_hfid)
     {
       attr = &class_->attributes[i];
 
-      if (TP_IS_LOB_TYPE (attr->type->id))
+      if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	{
 	  lob_attrid_arr_length++;
 	}
@@ -6936,7 +7034,7 @@ locator_lob_process_dir (SM_CLASS * class_, HFID * prev_hfid, HFID * new_hfid)
   for (int i = 0, index = 0; i < class_->att_count; i++)
     {
       attr = &class_->attributes[i];
-      if (TP_IS_LOB_TYPE (attr->type->id))
+      if (TP_IS_LOBFILE_TYPE (attr->type->id))
 	{
 	  lob_attrid_arr[index++] = attr->id;
 	}
@@ -7097,7 +7195,7 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
 		{
 		  /*
 		   * OOS items must be forced together with the following heap insert/update record.
-		   * The server uses the OID produced by LC_FLUSH_INSERT_OOS, or the stub reused for
+		   * The server uses the OID produced by the OOS/Internal LOB insert operation, or the stub reused for
 		   * LC_FLUSH_REUSE_OOS, to rewrite the OOS placeholder in the heap record within the same
 		   * xlocator_repl_force call.
 		   */
@@ -7181,6 +7279,15 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
       COPY_OID (&mflush->obj->class_oid, &repl_obj->class_oid);
       HFID_SET_NULL (&mflush->obj->hfid);
       OID_SET_NULL (&mflush->obj->oid);
+      if (LC_IS_FLUSH_OOS_ITEM (repl_obj->operation))
+	{
+	  /* A non-null pageid temporarily carries the typed OOS attribute id across this private copy area.
+	   * NULL_ATTRID keeps the exact legacy layout for pre-upgrade records. */
+	  if (repl_obj->oos_attrid != NULL_ATTRID)
+	    {
+	      mflush->obj->oid.pageid = repl_obj->oos_attrid;
+	    }
+	}
 
       mflush->obj->length = mflush->recdes.length + key_length;
       mflush->obj->offset = CAST_BUFLEN (obj_start_p - mflush->copy_area->mem);
