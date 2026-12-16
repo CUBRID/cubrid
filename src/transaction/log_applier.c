@@ -8335,12 +8335,15 @@ la_record_end_is_stale (const LOG_HEADER * iter_log_hdr)
  *       copylogdb records the source dead also when only its server died, or only its connection broke, and the
  *       rest arrives later. Only cub_master hears the source node: the source is lost when its HA verdict says so,
  *       and the local server is to-be-active (la_Info.is_failing_over, la_check_lost_source ()).
+ *       An operator who forced the local server active while it waited for the source accepted to lose the rest:
+ *       the received pages are the end until the cut is kept there (la_Info.is_forced_cut_pending).
  */
 static bool
 la_is_received_log_end (const LOG_HEADER * iter_log_hdr)
 {
   return iter_log_hdr->ha_server_state == HA_SERVER_STATE_DEAD
-    && iter_log_hdr->ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED && la_Info.is_failing_over;
+    && iter_log_hdr->ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED
+    && (la_Info.is_failing_over || la_Info.is_forced_cut_pending);
 }
 
 /*
@@ -8455,6 +8458,11 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
   else if (la_Info.is_source_lost)
     {
       /* active in another epoch: a new promotion */
+      ask_interval = 1;
+    }
+  else if (is_dead_short && la_Info.local_server_state == HA_SERVER_STATE_TO_BE_ACTIVE)
+    {
+      /* an operator may force it active: the received log is cut before the source comes back with the rest */
       ask_interval = 1;
     }
   else
