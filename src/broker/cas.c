@@ -63,6 +63,7 @@
 #include "cas_net_buf.h"
 #include "query_replace.h"
 #include "cas_execute.h"
+#include "network_interface_cl.h"
 #include "connection_support.hpp"
 #include "broker_process_size.h"
 #include "cas_ssl.h"
@@ -113,9 +114,9 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_check_cas,			/* CAS_FC_CHECK_CAS */
   fn_make_out_rs,		/* CAS_FC_MAKE_OUT_RS */
   fn_get_generated_keys,	/* CAS_FC_GET_GENERATED_KEYS */
-  fn_lob_new,			/* CAS_FC_LOB_NEW */
-  fn_lob_write,			/* CAS_FC_LOB_WRITE */
-  fn_lob_read,			/* CAS_FC_LOB_READ */
+  fn_lobfile_new,		/* CAS_FC_LOBFILE_NEW */
+  fn_lobfile_write,		/* CAS_FC_LOBFILE_WRITE */
+  fn_lobfile_read,		/* CAS_FC_LOBFILE_READ */
   fn_end_session,		/* CAS_FC_END_SESSION */
   fn_get_row_count,		/* CAS_FC_GET_ROW_COUNT */
   fn_get_last_insert_id,	/* CAS_FC_GET_LAST_INSERT_ID */
@@ -129,7 +130,9 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_stream_abort,		/* CAS_FC_STREAM_ABORT */
   fn_stream_read_open,		/* CAS_FC_STREAM_READ_OPEN */
   fn_stream_read,		/* CAS_FC_STREAM_READ */
-  fn_stream_release		/* CAS_FC_STREAM_RELEASE */
+  fn_stream_release,		/* CAS_FC_STREAM_RELEASE */
+  fn_stream_upload_release,	/* CAS_FC_STREAM_UPLOAD_RELEASE */
+  fn_stream_upload_hold		/* CAS_FC_STREAM_UPLOAD_HOLD */
 };
 
 static const char *server_func_name[] = {
@@ -167,9 +170,9 @@ static const char *server_func_name[] = {
   "check_cas",
   "fn_make_out_rs",
   "fn_get_generated_keys",
-  "fn_lob_new",
-  "fn_lob_write",
-  "fn_lob_read",
+  "fn_lobfile_new",
+  "fn_lobfile_write",
+  "fn_lobfile_read",
   "fn_end_session",
   "fn_get_row_count",
   "fn_get_last_insert_id",
@@ -183,7 +186,9 @@ static const char *server_func_name[] = {
   "fn_stream_abort",
   "fn_stream_read_open",
   "fn_stream_read",
-  "fn_stream_release"
+  "fn_stream_release",
+  "fn_stream_upload_release",
+  "fn_stream_upload_hold"
 };
 
 static_assert (sizeof (server_fn_table) / sizeof (server_fn_table[0]) == CAS_FC_MAX - 1,
@@ -605,6 +610,12 @@ cas_cleanup_session (void)
 	}
     }
 
+  if (cas_shutdown_signo || cas_main_fn_ret == FN_KEEP_SESS)
+    {
+      /* the client may go on in another CAS: its session keeps the locators this CAS gave it */
+      (void) internal_lob_locator_hand_over_issued ();
+    }
+
   if (cas_shutdown_signo)
     {
       /*
@@ -882,7 +893,7 @@ conn_retry:
 #endif /* WINDOWS */
 
 	cas_log_write_and_end (0, true, "disconnect");
-	cas_log_write2 (sql_log2_get_filename ());
+	cas_log_write2 ("%s", sql_log2_get_filename ());
 	cas_log_write_and_end (0, false, "STATE idle");
 	cas_log_close (true);
 	cas_slow_log_close ();
@@ -1087,7 +1098,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	    {
 	      cas_log_msg = "COMMUNICATION ERROR net_read_header()";
 	    }
-	  cas_log_write_and_end (0, true, cas_log_msg);
+	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	  return fn_ret;
 	}
       else
@@ -1147,7 +1158,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	  if (as_info->reset_flag)
 	    {
 	      cas_log_msg = "RESET";
-	      cas_log_write_and_end (0, true, cas_log_msg);
+	      cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	      fn_ret = FN_KEEP_SESS;
 	      db_set_keep_session (true);
 	    }
@@ -1180,7 +1191,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 		  cas_log_msg = "COMMUNICATION ERROR net_read_header()";
 		}
 	    }
-	  cas_log_write_and_end (0, true, cas_log_msg);
+	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	  return fn_ret;
 	}
     }
