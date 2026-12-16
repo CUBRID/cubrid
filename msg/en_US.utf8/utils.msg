@@ -332,12 +332,12 @@ valid options:\n\
       --server-name=HOST          server's HOST name; default: current host name\n\
   -F, --file-path=PATH            directory PATH for database volumes; default: current directory\n\
   -L, --log-path=PATH             directory PATH for log volumes; default: same as file-path\n\
-  -B, --lob-base-path=PATH        base directory PATH for external LOB data; default: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    base directory PATH for external LOB data; default: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH directory PATH for extended information volumes; default: same path as the database volumes or the given path in control-file\n\
   -i, --control-file=FILE         copying volumes over several locations written in the control file; default: none\n\
   -r, --replace                   replace an existing database; default: don't replace\n\
   -d, --delete-source             delete a source database; default: don't delete\n\
-      --copy-lob-path             copy external storage PATH for LOB data from source database. cannot be used with -B option; default: don't copy\n
+      --copy-lobfile-path         copy external storage PATH for LOB data from source database. cannot be used with -B option; default: don't copy\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -366,7 +366,7 @@ valid options:\n\
       --comment=COMMENT               COMMENT for a database; default: none\n\
   -F, --file-path=PATH                directory PATH for database volumes; default: current directory\n\
   -L, --log-path=PATH                 directory PATH for log volumes; default: same as file-path\n\
-  -B, --lob-base-path=PATH            base directory PATH for external LOB data; default: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        base directory PATH for external LOB data; default: <file-path>/lobfile\n\
       --server-name=HOST              server's HOST name; default: current host name\n\
   -r, --replace                       replace an existing database; default: don't replace\n\
       --more-volume-file=FILE         FILE contain specifications for creation of additional volumes; default: none\n\
@@ -533,7 +533,11 @@ valid options:\n\
                                  This behavior may be conditionally disabled.\n\
       --schema-file-list=FILE    The content of this file is a list of schema file names to be used in loaddb.\n\
                                  loaddb is executed sequentially from the top.\n\
-                                 WARNING: Cannot be used with the -s option.\n
+                                 WARNING: Cannot be used with the -s option.\n\
+      --repartitioning[=LIST]    load the rows of a partition of the data file into its table of the database,\n\
+                                 which routes them to its own partitions; for all tables, or only for the\n\
+                                 comma separated tables and partition names (TABLE__p__PARTITION) of LIST,\n\
+                                 given as --repartitioning=LIST\n
 
 
 128 The object file was written in a binary format this build cannot read: format version %1$d, %2$d bit, byte order %3$d, while this build reads format version %4$d or %5$d, %6$d bit, byte order %7$d.\n
@@ -1235,6 +1239,7 @@ $set 53 MSGCAT_UTIL_SET_RESTORESLAVE
 21 Database restore has been completed. But failed to initialize applyinfo. (db_creation_time='%1$s', pageid=%2$lld, offset=%3$d)\n
 22 The database name or the host name was not configured for HA.\n
 23 Wrong value '%1$s' for state of backup source node.\n
+24 Warning: db_ha_apply_info has no row for the master '%1$s'. applylogdb will start from the end of the copied log, and the changes the master made between the backup and that point will not be applied.\n
 60 \
 restoreslave: Restore a slave database.\n\
 usage: %1$s restoreslave [OPTION] database-name\n\

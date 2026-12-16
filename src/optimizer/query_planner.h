@@ -519,8 +519,9 @@ struct qo_planner
 #define QO_PLAN_VARIABLE_IO_COST_WHOLE(plan) \
   ((plan)->limit_scan_fraction < 1.0 ? (plan)->limit_whole_io_cost : (plan)->variable_io_cost)
 
-extern QO_PLAN *qo_planner_search (QO_ENV *);
+extern QO_PLAN *qo_planner_search (QO_ENV * env, bool try_merged_partitions);
 extern void qo_planner_free (QO_PLANNER *);
+extern void qo_planner_discard_candidate (QO_PLAN * plan, QO_PLANNER * planner);
 extern void qo_plans_stats (FILE *);
 extern void qo_info_stats (FILE *);
 
