@@ -130,6 +130,8 @@ typedef enum
 							 * master has run. If the log header caches a block, it first
 							 * appends empty records until the block goes to the block
 							 * buffer */
+  FI_TEST_VACUUM_OOS_RECLAIM_INTENT_FAIL = 800002,	/* vacuum fails to log the OOS reclaim intent of a removed row as
+							 * out of memory, once per thread entry */
 
   /* HEAP MANAGER */
   FI_TEST_HEAP_PREV_VERSION_WALK_HOLD = 900000,	/* hold a version walk under a non-transaction snapshot */
