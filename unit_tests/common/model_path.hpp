@@ -208,8 +208,10 @@ namespace model_path
 
       static scheduler &instance ()
       {
-	static scheduler s;
-	return s;
+	// never destroyed: an actor thread the test leaves parked (a detached engine thread) may still be leaving park ()
+	// while exit () runs the static destructors
+	static scheduler *s = new scheduler ();
+	return *s;
       }
 
       // sites: the prefixes of the step sites this test's spec maps ("kill.", "suspend."); the actors pass every
@@ -443,7 +445,10 @@ namespace model_path
     public:
       explicit actor (const std::string &name)
 	: m_name (name)
-	, m_thread ([this] { run (); })
+	, m_thread ([this]
+      {
+	run ();
+      })
       {
 	scheduler::instance ().site_of (m_name);	// started and parked at IDLE
       }
