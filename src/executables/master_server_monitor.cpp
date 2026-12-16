@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/wait.h>
 
 #include "system_parameter.h"
 #include "error_context.hpp"
@@ -86,6 +87,21 @@ server_monitor::stop_monitoring_thread ()
   m_monitor_cv_consumer.notify_all();
 
   m_monitoring_thread->join();
+
+  /* The thread ends without the jobs left in the queue. A stop request among them must still stop a server that is
+   * being revived: it would finish its boot (recovery included) before it finds that it cannot register. Process
+   * the registrations and stop requests in their order; do not revive or wait for a server any more. */
+  std::lock_guard<std::mutex> lock (m_server_monitor_mutex);
+  while (!m_job_queue.empty ())
+    {
+      job job;
+
+      consume_job (job);
+      if (job.get_job_type () == job_type::REGISTER_SERVER || job.get_job_type () == job_type::UNREGISTER_SERVER)
+	{
+	  process_job (job);
+	}
+    }
 }
 
 void
@@ -190,7 +206,10 @@ server_monitor::remove_server_entry (const std::string &server_name)
 			"[Server Monitor] [%s] Stop the server that is being revived. (pid : %d)",
 			server_name.c_str(), entry->second.get_pid());
 
-	  if (entry->second.get_pid () > 0)
+	  /* only a live child of this process: the pid of a revived server that has exited, or of the exited server
+	   * when the fork for it failed, may belong to another process by now (SIGCHLD is ignored, so an exited child
+	   * is reaped at once and waitpid () fails for it) */
+	  if (entry->second.get_pid () > 0 && waitpid (entry->second.get_pid (), NULL, WNOHANG) == 0)
 	    {
 	      (void) kill (entry->second.get_pid (), SIGTERM);
 	    }
