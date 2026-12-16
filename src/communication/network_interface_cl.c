@@ -12863,14 +12863,17 @@ tdes_set_query_start_info (char *sql_user_text)
 }
 
 /*
- * tdes_reset_query_start_info () - reset the query start time and sql text set by tdes_set_query_start_info ()
+ * tdes_reset_query_start_info () - reset the query start time and sql text set by tdes_set_query_start_info (),
+ *                                  keeping the error of the caller
  *   return:  none
  */
 void
 tdes_reset_query_start_info (void)
 {
 #if defined(CS_MODE)
-  net_client_request (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+  /* a connection that a kill closed during the DDL is left for the next request to find: ending it here as a server
+   * down turns the error of the statement into one that makes CCI reconnect and run the statement again */
+  net_client_request_best_effort (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0);
 #endif
 }
 
