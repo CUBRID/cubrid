@@ -27830,6 +27830,7 @@ db_compress_like_pattern (const DB_VALUE * const pattern, DB_VALUE * compressed_
     }
 
   assert (result_length <= alloc_size);
+  (void) result_length;
   result[result_size] = 0;
   db_make_varchar (compressed_pattern, TP_FLOATING_PRECISION_VALUE, result, result_size, codeset,
 		   db_get_string_collation (pattern));
