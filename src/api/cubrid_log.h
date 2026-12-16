@@ -109,10 +109,11 @@ struct dcl
   /* CUBRID_LOG_DCL_ROLLBACK_TO: the transaction undid the items it made after this position (rollback_start_lsa <
    * item position < the position of this item; positions from cubrid_log_get_item_position): drop them, but the ones
    * in a kept range (start < item position < end) inside that span - a change committed on its own, like INCR,
-   * stays. When the spans of several CUBRID_LOG_DCL_ROLLBACK_TO of the transaction hold an item, the innermost one
-   * decides with its kept ranges, as the server undoes; an outer one does not carry the kept ranges an inner one
-   * has given, so keep every one of the transaction until its COMMIT. Compare as integers; 0 is the start of the
-   * transaction. */
+   * stays. When the spans of several CUBRID_LOG_DCL_ROLLBACK_TO of the transaction hold an item, the one that comes
+   * first decides with its kept ranges, as the server undoes, and a later one does not change it: a later one does not
+   * carry the kept ranges an earlier one has given. The first one is the innermost one; two can have the same
+   * rollback_start_lsa (ROLLBACK TO one savepoint twice), and then the earlier one is inside the later one. Compare
+   * as integers; 0 is the start of the transaction. */
   uint64_t rollback_start_lsa;
   int num_kept_ranges;
   uint64_t *kept_ranges;	/* start and end of each kept range: 2 * num_kept_ranges values */
