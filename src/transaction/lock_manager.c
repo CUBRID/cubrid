@@ -6237,6 +6237,18 @@ lock_send_deadlock_wakes (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * lock_is_row_front_waiter - whether the holder of a wait-for edge holds the row only to wait for the row's owner
+ *
+ * Note: aborting it gives the row to the next waiter, which waits for the same owner, and the cycle is back.
+ */
+static bool
+lock_is_row_front_waiter (const LK_WFG_EDGE * edge)
+{
+  return (edge->res_key.type == LOCK_RESOURCE_INSTANCE
+	  && lock_get_row_wait_owner (edge->to_tran_index, &edge->res_key.oid) != MVCCID_NULL);
+}
+
+/*
  * lock_select_deadlock_victim -
  *
  * return:
@@ -6277,6 +6289,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
   LK_WFG_EDGE *edge;
   int victim_tran_index;
   int tran_log_count, victim_tran_log_count;
+  bool two_tran_cycle, is_front_waiter, victim_is_front_waiter = false;
 
   /* simple notation */
   TWFG_node = lk_Gl.TWFG_node;
@@ -6371,9 +6384,12 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
     }
 
   /*
-   * Victim Selection Strategy 1) Must be lock holder. 2) Must be active transaction. 3) Prefer a transaction does not
-   * have victim priority. 4) Prefer a transaction has written less log records. 5) Prefer a transaction with a closer
-   * timeout. 6) Prefer the youngest transaction. */
+   * Victim Selection Strategy 1) Must be lock holder. 2) Must be active transaction. 3) Prefer a transaction whose
+   * abort cuts the cycle (lock_is_row_front_waiter ()). 4) Prefer a transaction does not have victim priority.
+   * 5) Prefer a transaction has written less log records. 6) Prefer a transaction with a closer timeout. 7) Prefer the
+   * youngest transaction. */
+  /* in a cycle of two, the front waiter holds the row that its owner asks for: aborting either one cuts the cycle */
+  two_tran_cycle = (TWFG_node[s].ancestor == t);
 #if defined(CUBRID_DEBUG)
   num_WFG_nodes = tot_WFG_nodes;
   if (num_WFG_nodes > 20)
@@ -6412,6 +6428,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	  lk_Gl.victims[victim_count].tran_index = t;
 	  lk_Gl.victims[victim_count].tranid = tranid;
 	  lk_Gl.victims[victim_count].can_timeout = LK_CAN_TIMEOUT (logtb_find_wait_msecs (t));
+	  victim_is_front_waiter = (!two_tran_cycle && lock_is_row_front_waiter (&TWFG_edge[TWFG_node[s].current]));
 	  lock_holder_found = true;
 	}
     }
@@ -6488,9 +6505,18 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	      victim_tranid = NULL_TRANID;
 	      lock_holder_found = true;
 	      can_timeout = LK_CAN_TIMEOUT (logtb_find_wait_msecs (v));
+	      is_front_waiter = (!two_tran_cycle
+				 && lock_is_row_front_waiter (&TWFG_edge[TWFG_node[TWFG_node[v].ancestor].current]));
 	      if (victim_tran_index == NULL_TRAN_INDEX)
 		{
 		  victim_tranid = tranid;
+		}
+	      else if (victim_is_front_waiter != is_front_waiter)
+		{
+		  if (!is_front_waiter)
+		    {
+		      victim_tranid = tranid;
+		    }
 		}
 	      else if (logtb_has_deadlock_priority (victim_tran_index) != logtb_has_deadlock_priority (v))
 		{
@@ -6533,6 +6559,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 		  lk_Gl.victims[victim_count].tran_index = v;
 		  lk_Gl.victims[victim_count].tranid = victim_tranid;
 		  lk_Gl.victims[victim_count].can_timeout = can_timeout;
+		  victim_is_front_waiter = is_front_waiter;
 		}
 	    }
 	}

@@ -189,7 +189,7 @@ int class_description::init (struct db_object *op, type prt_type)
   return init (op, prt_type, sb);
 }
 
-int class_description::init (struct db_object *op, type prt_type, string_buffer &sb)
+int class_description::init (struct db_object *op, type prt_type, string_buffer &sb, bool exact_text)
 {
   assert (op != NULL);
 
@@ -210,7 +210,7 @@ int class_description::init (struct db_object *op, type prt_type, string_buffer 
   bool force_print_att_coll = false;
   bool has_comment = false;
   size_t buf_size = 0;
-  object_printer printer (sb);
+  object_printer printer (sb, exact_text);
 
   include_inherited = (prt_type == CSQL_SCHEMA_COMMAND);
 
