@@ -6819,6 +6819,24 @@ pt_get_select_query_columns (PARSER_CONTEXT * parser, PT_NODE * create_select, D
       goto error_exit;
     }
 
+  /* A column of a set operation is no attribute of a table, so the table made from it takes no default value or NOT
+   * NULL of one (do_add_attribute_from_select_column ()). The copy may be folded into the operand left (pt_fold_union
+   * ()), whose columns are attributes of its own table, while the titles name the columns after the first operand:
+   * the two did not match (CBRD-28385) */
+  if (create_select->node_type == PT_UNION || create_select->node_type == PT_DIFFERENCE
+      || create_select->node_type == PT_INTERSECTION)
+    {
+      DB_QUERY_TYPE *column;
+
+      for (column = qtype; column != NULL; column = column->next)
+	{
+	  if (column->spec_name != NULL)
+	    {
+	      free_and_init (column->spec_name);
+	    }
+	}
+    }
+
   /* qtype will be freed later */
   *query_columns = qtype;
 
