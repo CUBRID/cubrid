@@ -8775,6 +8775,12 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
     {
       into_class = from->info.spec.flat_entity_list->info.name.db_object;
     }
+  else if (from != NULL && PT_SPEC_IS_DERIVED (from))
+    {
+      /* a UNION ALL view (or a view of more than one query) target is a derived table already
+       * (mq_rewrite_upd_del_top_level_specs ()); the view it was expanded from names it in the error below */
+      into_class = from->info.spec.orig_view;
+    }
   if (merge_statement->info.merge.update.assignment)
     {
       /* flag spec for update/delete */
