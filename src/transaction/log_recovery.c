@@ -125,6 +125,8 @@ static bool log_unformat_ahead_volumes (THREAD_ENTRY * thread_p, VOLID volid, VO
 static void log_recovery_notpartof_volumes (THREAD_ENTRY * thread_p);
 static void log_recovery_resetlog (THREAD_ENTRY * thread_p, const LOG_LSA * new_append_lsa,
 				   const LOG_LSA * new_prev_lsa);
+static void log_recovery_skip_run_postpones (const LOG_TDES * tdes, const LOG_LSA * start_postpone_lsa,
+					     LOG_LSA * postpone_cursor);
 static int log_recovery_find_first_postpone (THREAD_ENTRY * thread_p, LOG_LSA * ret_lsa, LOG_LSA * start_postpone_lsa,
 					     LOG_TDES * tdes);
 
@@ -4690,6 +4692,8 @@ log_recovery_finish_sysop_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
       assert (tdes->topops.last == 0);
 
       /* find first postpone */
+      log_recovery_skip_run_postpones (tdes, &sysop_start_postpone_lsa,
+				       &tdes->topops.stack[tdes->topops.last].posp_lsa);
       log_recovery_find_first_postpone (thread_p, &first_postpone_to_apply,
 					&tdes->topops.stack[tdes->topops.last].posp_lsa, tdes);
 
@@ -4810,6 +4814,7 @@ log_recovery_finish_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 	  LSA_SET_NULL (&tdes->undo_nxlsa);
 	}
 
+      log_recovery_skip_run_postpones (tdes, &tdes->rcv.tran_start_postpone_lsa, &tdes->posp_nxlsa);
       log_recovery_find_first_postpone (thread_p, &first_postpone_to_apply, &tdes->posp_nxlsa, tdes);
       if (!LSA_ISNULL (&first_postpone_to_apply))
 	{
@@ -6409,6 +6414,99 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
 error:
 
   return NULL;
+}
+
+/*
+ * log_recovery_skip_run_postpones - move the postpone cursor to the last postpone that the log shows as run
+ *
+ * return: void
+ *
+ *   tdes(in): transaction whose postpones are finished
+ *   start_postpone_lsa(in): start postpone record of the transaction or of the system operation
+ *   postpone_cursor(in/out): postpone record to start from; moved forward to the last run one
+ *
+ * Note: The postpones of a transaction or of a system operation are logged before its start postpone record, and they
+ *       run in log order after it. Running one logs a run postpone record (LOG_RUN_POSTPONE, or a system operation
+ *       ended with LOG_SYSOP_END_LOGICAL_RUN_POSTPONE) that points back to it, except when its page is already
+ *       deallocated or it only removes a LOB directory. Analysis starts the cursor from the last checkpoint and
+ *       moves it only with the run postpone records logged after that checkpoint, but the checkpoint keeps the first
+ *       postpone: it stores the cursor of a transaction, which the running postpones do not move, and only the start
+ *       postpone record of a system operation, whose cursor analysis sets to the first postpone. When the server
+ *       dies after a checkpoint in the middle of the run, the cursor still points to the first postpone, and the
+ *       postpones already run would run again.
+ *
+ *       So look at the run postpone records logged after the start postpone record instead. The ones that point
+ *       before the start postpone record are the run of the postpones of this start postpone record; postpones of
+ *       system operations nested in the run are logged after it. The last one of them points to the last postpone
+ *       the log shows as run, and the postpones before it had their turn earlier.
+ *       log_recovery_find_first_postpone then starts after it, as it does for a cursor that analysis moved.
+ */
+static void
+log_recovery_skip_run_postpones (const LOG_TDES * tdes, const LOG_LSA * start_postpone_lsa, LOG_LSA * postpone_cursor)
+{
+  // *INDENT-OFF*
+  log_reader reader (LOG_CS_FORCE_USE);
+  // *INDENT-ON*
+  LOG_RECORD_HEADER rec_header;
+  LOG_LSA lsa;
+  LOG_LSA ref_lsa;
+
+  if (LSA_ISNULL (start_postpone_lsa) || LSA_ISNULL (postpone_cursor))
+    {
+      return;
+    }
+
+  /* the records of the transaction from the newest one back to the start postpone record */
+  for (lsa = tdes->tail_lsa; LSA_GT (&lsa, start_postpone_lsa); lsa = rec_header.prev_tranlsa)
+    {
+      if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
+	{
+	  /* the reader has already raised the fatal error */
+	  return;
+	}
+      // *INDENT-OFF*
+      rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
+      // *INDENT-ON*
+      assert (rec_header.trid == tdes->trid);
+
+      if (rec_header.type == LOG_RUN_POSTPONE)
+	{
+	  reader.add_align (sizeof (LOG_RECORD_HEADER));
+	  reader.advance_when_does_not_fit (sizeof (LOG_REC_RUN_POSTPONE));
+	  // *INDENT-OFF*
+	  ref_lsa = reader.reinterpret_cptr<LOG_REC_RUN_POSTPONE> ()->ref_lsa;
+	  // *INDENT-ON*
+	}
+      else if (rec_header.type == LOG_SYSOP_END)
+	{
+	  const LOG_REC_SYSOP_END *sysop_end;
+
+	  reader.add_align (sizeof (LOG_RECORD_HEADER));
+	  reader.advance_when_does_not_fit (sizeof (LOG_REC_SYSOP_END));
+	  // *INDENT-OFF*
+	  sysop_end = reader.reinterpret_cptr<LOG_REC_SYSOP_END> ();
+	  // *INDENT-ON*
+	  if (sysop_end->type != LOG_SYSOP_END_LOGICAL_RUN_POSTPONE)
+	    {
+	      continue;
+	    }
+	  ref_lsa = sysop_end->run_postpone.postpone_lsa;
+	}
+      else
+	{
+	  continue;
+	}
+
+      if (LSA_LT (&ref_lsa, start_postpone_lsa))
+	{
+	  /* the newest run of a postpone of this start postpone record */
+	  if (LSA_GT (&ref_lsa, postpone_cursor))
+	    {
+	      *postpone_cursor = ref_lsa;
+	    }
+	  return;
+	}
+    }
 }
 
 /*
