@@ -96,6 +96,9 @@ static CUB_THREAD_LOCAL bool tm_Tran_2pc_prepared = false;
 /* the number of user savepoints when tm_Tran_rollback_required_by was set; a rollback to one of them undoes the
  * statement. See tran_abort_upto_user_savepoint (). */
 static CUB_THREAD_LOCAL int tm_Tran_rollback_required_savepoints = 0;
+/* the number of user savepoints when a 2PC prepare ran the BEFORE COMMIT triggers; it holds while
+ * tr_commit_triggers_have_run (). A rollback to one of them undoes what the triggers did. */
+static CUB_THREAD_LOCAL int tm_Tran_commit_triggers_savepoints = 0;
 
 static int tran_set_failed_stmt_error (void);
 static int tran_count_user_savepoints (void);
@@ -941,6 +944,10 @@ tran_2pc_prepare (void)
     }
 
   /* what the commit runs first runs now, while the transaction still runs statements */
+  if (!tr_commit_triggers_have_run ())
+    {
+      tm_Tran_commit_triggers_savepoints = tran_count_user_savepoints ();
+    }
   error_code = tr_check_prepare_triggers ();
   if (error_code != NO_ERROR)
     {
@@ -1115,6 +1122,10 @@ tran_2pc_prepare_global_tran (int gtrid)
     }
 
   /* see tran_2pc_prepare () */
+  if (!tr_commit_triggers_have_run ())
+    {
+      tm_Tran_commit_triggers_savepoints = tran_count_user_savepoints ();
+    }
   error_code = tr_check_prepare_triggers ();
   if (error_code != NO_ERROR)
     {
@@ -1453,6 +1464,15 @@ tran_abort_upto_user_savepoint (const char *savepoint_name)
       er_log_debug (ARG_FILE_LINE, "the changes of a statement failed with error %d are rolled back to savepoint %s\n",
 		    tm_Tran_rollback_required_by, savepoint_name);
       tm_Tran_rollback_required_by = NO_ERROR;
+    }
+
+  if (tr_commit_triggers_have_run () && is_user_savepoint
+      && tran_count_user_savepoints () <= tm_Tran_commit_triggers_savepoints)
+    {
+      /* a 2PC prepare that failed ran the BEFORE COMMIT triggers after this savepoint, and what they did is rolled
+       * back with the rest: the next prepare or the commit runs them again. After a savepoint taken later what they
+       * did stays, and they run no more. */
+      tr_forget_commit_triggers_ran ();
     }
 
   return error_code;

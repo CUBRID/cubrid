@@ -6062,6 +6062,28 @@ tr_set_commit_triggers_prepared (void)
 }
 
 /*
+ * tr_commit_triggers_have_run() - whether a 2PC prepare of the transaction ran the BEFORE COMMIT triggers, and what
+ *    they did is still in the transaction (tr_check_prepare_triggers ())
+ *    return: true or false
+ */
+bool
+tr_commit_triggers_have_run (void)
+{
+  return tr_Commit_triggers_ran;
+}
+
+/*
+ * tr_forget_commit_triggers_ran() - what the BEFORE COMMIT triggers did at a 2PC prepare is rolled back (to a user
+ *    savepoint taken before they ran), so the next prepare or the commit runs them again
+ *    return: none
+ */
+void
+tr_forget_commit_triggers_ran (void)
+{
+  tr_Commit_triggers_ran = false;
+}
+
+/*
  * tr_check_rollback_triggers() - This is called by tran_abort early in the abort sequence.
  *    return: none
  *    time(in):
