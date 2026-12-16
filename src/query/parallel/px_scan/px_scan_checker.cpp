@@ -374,6 +374,31 @@ namespace parallel_scan
       }
   }
 
+  /* all but UNION ALL sort both operands on all their columns; UNION ALL appends the right one to the left one, which
+   * matters only where its own rows are read in order or a limit picks the first of them */
+  static void
+  mark_set_operands_unobserved (XASL_NODE *arg)
+  {
+    if (arg->type != UNION_PROC && arg->type != DIFFERENCE_PROC && arg->type != INTERSECTION_PROC)
+      {
+	return;
+      }
+    if (arg->type == UNION_PROC && arg->option != Q_DISTINCT
+	&& (order_unobserved_set.count (arg) == 0 || arg->ordbynum_pred != nullptr || arg->ordbynum_val != nullptr
+	    || arg->limit_row_count != nullptr))
+      {
+	return;
+      }
+    if (arg->proc.union_.left != nullptr)
+      {
+	order_unobserved_set.insert (arg->proc.union_.left);
+      }
+    if (arg->proc.union_.right != nullptr)
+      {
+	order_unobserved_set.insert (arg->proc.union_.right);
+      }
+  }
+
   template <bool is_outptr_list>
   possible_flags check (REGU_VARIABLE *arg)
   {
@@ -1398,6 +1423,7 @@ namespace parallel_scan
       {
 	mark_list_sources_unobserved (arg);
       }
+    mark_set_operands_unobserved (arg);
 
     for (XASL_NODE *xaslp = arg->aptr_list; xaslp; xaslp = xaslp->next)
       {
