@@ -33,6 +33,7 @@
  */
 
 #include "gtest/gtest.h"
+#include <climits>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -619,6 +620,83 @@ TEST_F (OosEagerDiagnostics, DeleteDiagnosesAHeadSlotAlreadyEmpty)
   EXPECT_EQ (heap_oos_test_skipped_cleanup_notifications (), 1);
   EXPECT_EQ (heap_oos_test_last_skipped_cleanup_outcome (), (int) OOS_DELETE_SKIPPED_SLOT_EMPTY);
   EXPECT_TRUE (error_log_mentions_since (log_offset, ER_HEAP_OOS_EAGER_CLEANUP_SKIPPED));
+  commit ();
+}
+
+TEST_F (OosEagerDiagnostics, EmptySlotProbeLeavesTheErrorLogClean)
+{
+  /* A reclaimer rerun or a duplicate notification finds the slots of a chain empty (ADR-0008). That is a
+   * normal state, so neither the reclaimer's probe nor the occupancy probe may log an invalid-slot error:
+   * er_clear empties the error area but cannot take back a line already written to the error log. Only a
+   * release build logs ER_FAILED_ASSERTION there (spage_is_unknown_slot), so in a debug build the
+   * ER_SP_UNKNOWN_SLOTID check is the one that fails without the fix. An occupied slot that cannot be read
+   * is a corrupted page; test_oos_corrupted_slot covers it on a database of its own. */
+  const std::string payload = "reclaimed, then reclaimed again";
+  oos_chain_ref ref;
+  insert_chain (payload, ref);
+  std::vector<VPID> emptied;
+  oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref, &emptied, &outcome), NO_ERROR);
+  ASSERT_EQ (outcome, OOS_DELETE_RECLAIMED);
+  commit ();
+
+  const long log_offset = error_log_size ();
+  er_clear ();
+  outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref, &emptied, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_SKIPPED_SLOT_EMPTY);
+  bool exists = true;
+  ASSERT_EQ (oos_chunk_exists (thread_p, ref.head_oid, &exists), NO_ERROR);
+  EXPECT_FALSE (exists);
+  EXPECT_EQ (er_errid (), NO_ERROR);
+  EXPECT_FALSE (error_log_mentions_since (log_offset, ER_SP_UNKNOWN_SLOTID));
+  EXPECT_FALSE (error_log_mentions_since (log_offset, ER_FAILED_ASSERTION));
+  commit ();
+}
+
+TEST_F (OosEagerDiagnostics, EmptyContinuationAndOutOfRangeSlotProbesLeaveTheErrorLogClean)
+{
+  /* A reclaimer run that stopped after the tail-first delete of a continuation chunk leaves the head linked to
+   * an empty slot; the rerun follows that link (ADR-0008). A slotid past the slot array is empty too. Neither
+   * probe may log an invalid-slot error (in a debug build only the ER_SP_UNKNOWN_SLOTID check can fail; see
+   * EmptySlotProbeLeavesTheErrorLogClean). */
+  const std::string payload = test_oos_utils::make_repeated_pattern_string (bridge_oos_get_max_chunk_size_within_page ()
+			      + 200);
+  oos_chain_ref head;
+  insert_chain (payload, head);
+  OID continuation = OID_INITIALIZER;
+  continuation_oid_of (head.head_oid, continuation);
+  commit ();
+
+  oos_test_fail_reclaim_after_chunk_deletes (1);
+  EXPECT_EQ (oos_delete (thread_p, oos_vfid, head), ER_GENERIC_ERROR);
+  oos_test_fail_reclaim_after_chunk_deletes (-1);
+  er_clear ();
+  ASSERT_TRUE (chunk_present (head.head_oid));
+  ASSERT_FALSE (chunk_present (continuation));
+
+  const long log_offset = error_log_size ();
+  er_clear ();
+  oos_chain_ref out_of_range = head;
+  out_of_range.head_oid.slotid = SHRT_MAX;
+  bool exists = true;
+  ASSERT_EQ (oos_chunk_exists (thread_p, out_of_range.head_oid, &exists), NO_ERROR);
+  EXPECT_FALSE (exists);
+  oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, out_of_range, NULL, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_SKIPPED_SLOT_EMPTY);
+
+  exists = true;
+  ASSERT_EQ (oos_chunk_exists (thread_p, continuation, &exists), NO_ERROR);
+  EXPECT_FALSE (exists);
+  outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, head, NULL, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
+  EXPECT_EQ (er_errid (), NO_ERROR);
+  EXPECT_FALSE (error_log_mentions_since (log_offset, ER_SP_UNKNOWN_SLOTID));
+  EXPECT_FALSE (error_log_mentions_since (log_offset, ER_FAILED_ASSERTION));
+
+  EXPECT_FALSE (chunk_present (head.head_oid));
   commit ();
 }
 

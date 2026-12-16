@@ -254,6 +254,9 @@ namespace cubthread
 				 * (this thread); the periodic LRU-quota consumer sums across entries for a coarse ratio. */
       int pgbuf_pg_unfix_cnt;	/* per-thread page-unfix count; pgbuf monitor shard (see above) */
       thread_type type;		/* thread type */
+      UINT64 pgbuf_io_read_cnt;	/* per-thread count of page-buffer misses on permanent volumes; single-writer
+				 * (this thread) in pgbuf_claim_bcb_for_fix (), read by this thread to detect
+				 * heap page misses during an inner index lookup */
       thread_id_t emulate_tid;	/* emulated thread id; applies to non-worker threads, when works on behalf of a worker
 				   * thread */
       int client_id;		/* client id whom this thread is responding */
@@ -361,8 +364,6 @@ namespace cubthread
       entry *m_px_orig_thread_entry;
       bool m_uses_px_stats;
 
-      bool m_skip_end_resource_tracks_in_recycle;
-
       /* OOS value chains published by the current logical heap-record insert, in insert order: head
        * OOS OID plus the identity stamp the chain was created with (CBRD-26950). The HA applier's
        * stub fixup rewrites both fields of each OOS inline stub from these pairs, so the slave's
@@ -376,8 +377,39 @@ namespace cubthread
 	OID oid;
 	LOG_LSA identity_stamp;
 	bool reused = false;
+	LOG_LSA log_lsa = NULL_LSA;	/* RVOOS_INSERT of the chain's head chunk, for the supplemental log */
       };
       std::vector<oos_published_ref> oos_oids;
+      /* paired 1:1 with oos_oids for replication: each OID's attribute id and whether it is an internal LOB node */
+      std::vector<int> oos_attrids;
+      std::vector<bool> oos_is_internal_lob;
+
+      void clear_oos_tracking ()
+      {
+	oos_oids.clear ();
+	oos_attrids.clear ();
+	oos_is_internal_lob.clear ();
+      }
+      /* pair the not yet paired oos_oids entries below end with attrid and kind */
+      void pair_oos_oids (size_t end, int attrid, bool is_internal_lob)
+      {
+	oos_attrids.resize (end, attrid);
+	oos_is_internal_lob.resize (end, is_internal_lob);
+      }
+      bool oos_tracking_is_paired () const
+      {
+	return oos_attrids.size () == oos_oids.size () && oos_is_internal_lob.size () == oos_oids.size ();
+      }
+
+      /* Standalone loaddb assigns already-stored Internal LOB locators through the workspace, which drops their
+       * transport marker; while set, locator force re-reads such records so the heap sink turns the locator
+       * back into a stub. */
+      bool internal_lob_adopts_locators;
+
+      /* OOS value chains of the row version the current UPDATE or DELETE replaces, and the row they belong to.
+       * The supplemental log of that DML copies their values (LOG_SUPPLEMENT_OOS_COPY). */
+      std::vector<oos_published_ref> supp_oos_old_refs;
+      OID supp_oos_old_owner = OID_INITIALIZER;
 
       /* Reusable per-thread scratch buffers leased by a single scoped heap_pending_record on server
        * INSERT/UPDATE paths. Nested callers (e.g., FK cascade) see in_use == true and fall back cleanly. */
@@ -458,7 +490,7 @@ namespace cubthread
       lockfree::tran::index get_lf_tran_index ();
 
 #if defined (SERVER_MODE)
-      void start_waiting ();
+      void start_waiting (bool steal_on_demand = false);
       void stop_waiting ();
 #endif
 
@@ -644,6 +676,8 @@ int thread_suspend_with_other_mutex (cubthread::entry *p, pthread_mutex_t *mutex
 				     thread_resume_suspend_status suspended_reason);
 void thread_slot_wait_begin (cubthread::entry *p, cubthread::entry::status &status, void *&holder);
 void thread_slot_wait_end (cubthread::entry *p, cubthread::entry::status status, void *holder);
+void thread_slot_remote_wait_begin (cubthread::entry *p, void *&holder);
+void thread_slot_remote_wait_end (cubthread::entry *p, void *holder);
 
 const char *thread_type_to_string (thread_type type);
 const char *thread_status_to_string (cubthread::entry::status status);
