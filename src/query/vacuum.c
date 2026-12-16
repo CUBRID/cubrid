@@ -375,8 +375,9 @@ struct vacuum_data
     vacuum_shutdown_sequence shutdown_sequence;
     bool is_archive_removal_safe;	/* Set to true after keep_from_log_pageid is updated. */
 
-    LOG_LSA recovery_lsa;		/* This is the LSA where recovery starts. It will be used to go backward in the log
-				   * if data on log blocks must be recovered.
+    LOG_LSA recovery_lsa;		/* This is the LSA where recovery starts, or the last vacuum complete record that
+				   * recovery redid. It will be used to go backward in the log if data on log blocks
+				   * must be recovered.
 				   */
     bool is_restoredb_session;
 
@@ -8658,19 +8659,19 @@ vacuum_find_last_mvcc_op_log_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * start
 }
 
 /*
- * vacuum_notify_server_crashed () - Notify vacuum that server has crashed and that recovery is running. After
- *				     recovery, when vacuum data is being loaded, vacuum will also recover the
- *				     block data buffer that had not been saved to vacuum data before crash.
- *				     The recovery LSA argument is used in case no MVCC operation log record is found
- *				     during recovery.
+ * vacuum_set_recovery_lsa () - Save the LSA where vacuum starts its search for the lost block data when recovery finds
+ *				no MVCC op log record: the recovery starting LSA, or a vacuum complete record
+ *				(RVVAC_COMPLETE) that recovery redid. Every MVCC op log record before a vacuum complete
+ *				record is vacuumed, so the search must not go past it. Only the boot thread calls it,
+ *				before the vacuum threads exist.
  *
- * return	     : Void.
- * recovery_lsa (in) : Recovery starting LSA.
+ * return   : Void.
+ * lsa (in) : Recovery starting LSA, or LSA of a vacuum complete record that recovery redid.
  */
 void
-vacuum_notify_server_crashed (LOG_LSA * recovery_lsa)
+vacuum_set_recovery_lsa (const LOG_LSA * lsa)
 {
-  LSA_COPY (&vacuum_Data.recovery_lsa, recovery_lsa);
+  LSA_COPY (&vacuum_Data.recovery_lsa, lsa);
 }
 
 /*
