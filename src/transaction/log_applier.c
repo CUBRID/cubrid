@@ -8429,7 +8429,8 @@ la_wait_reason_string (int reason)
  * la_ask_local_server_state() - ask the local server its HA state
  *
  * Note: la_Info.is_to_be_active_seen keeps that the local server was last seen to-be-active, over a failed request
- *       (NA) and active: la_check_lost_source () tells a forced promotion by it.
+ *       (NA) and active: la_check_lost_source () tells a forced promotion by it, and forgets it when the source is
+ *       not dead short.
  */
 static void
 la_ask_local_server_state (void)
@@ -8475,6 +8476,12 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
 
   is_dead_short = log_hdr->ha_server_state == HA_SERVER_STATE_DEAD
     && log_hdr->ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED;
+  if (!is_dead_short)
+    {
+      /* to-be-active tells a forced promotion only while this source stays dead: an active local server keeps it
+       * from an earlier promotion, after which the source may come back as standby and die again */
+      la_Info.is_to_be_active_seen = false;
+    }
 
   /* an active local server is asked less often: it stays active until heartbeat demotes it, which ends the
    * promotion. a new promotion is asked at once */
