@@ -5050,27 +5050,12 @@ get_column_default_as_string (DB_ATTRIBUTE * attr, bool * alloc)
   return default_value_string;
 }
 
-static char
-column_is_non_null (DB_QUERY_TYPE * col, DB_OBJECT * class_obj, DB_ATTRIBUTE * attr, const char *col_name)
-{
-  SM_DOMAIN *src_domain = db_query_format_src_domain (col);
-  const char *src_attr_name = db_query_format_attr_name (col);
-
-  /* reuse the attribute found by the column name only when it is the attribute the column is selected from */
-  if (attr != NULL && src_domain != NULL && src_domain->class_mop == class_obj && src_attr_name != NULL
-      && intl_identifier_casecmp (src_attr_name, col_name) == 0)
-    {
-      return (char) db_attribute_is_non_null (attr);
-    }
-
-  return (char) db_query_format_is_non_null (col);
-}
-
 static void
 set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
 		 const char *attr_name, const char *class_name, DB_QUERY_TYPE * col, T_BROKER_VERSION client_version)
 {
-  DB_OBJECT *class_obj = NULL;
+  SM_DOMAIN *src_domain = db_query_format_src_domain (col);
+  const char *src_attr_name = db_query_format_attr_name (col);
   DB_ATTRIBUTE *attr = NULL;
   char auto_increment = 0;
   char unique_key = 0;
@@ -5082,11 +5067,14 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
   const char *default_value_string = NULL;
   bool alloced_default_value_string = false;
 
+  /* the attribute the column is selected from; an alias or a qualified name is not its name */
+  if (src_domain != NULL && src_domain->class_mop != NULL && src_attr_name != NULL)
+    {
+      attr = db_get_attribute (src_domain->class_mop, src_attr_name);
+    }
+
   if (client_version >= CAS_MAKE_VER (8, 3, 0))
     {
-      class_obj = db_find_class (class_name);
-      attr = db_get_attribute (class_obj, col_name);
-
       auto_increment = db_attribute_is_auto_increment (attr);
       unique_key = db_attribute_is_unique (attr);
       primary_key = db_attribute_is_primary_key (attr);
@@ -5099,7 +5087,7 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
 
   prepare_column_info_set (net_buf, ut, scale, prec, charset, col_name, default_value_string, auto_increment,
 			   unique_key, primary_key, reverse_index, reverse_unique, foreign_key, shared, attr_name,
-			   class_name, column_is_non_null (col, class_obj, attr, col_name), client_version);
+			   class_name, (char) db_attribute_is_non_null (attr), client_version);
 
   if (alloced_default_value_string)
     {
