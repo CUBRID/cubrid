@@ -147,6 +147,9 @@ CUB_THREAD_LOCAL bool tr_Invalid_transaction = false;
 /* the commit triggers of the transaction ran before its 2PC prepare (tr_check_prepare_triggers ()), or the client
  * attached to a prepared transaction: its commit runs them no more, see tr_set_commit_triggers_prepared () */
 CUB_THREAD_LOCAL bool tr_Commit_triggers_prepared = false;
+/* the BEFORE COMMIT triggers of the transaction ran before a 2PC prepare (tr_check_prepare_triggers ()) that may
+ * have failed: they do not run again at the next prepare or at the commit */
+CUB_THREAD_LOCAL bool tr_Commit_triggers_ran = false;
 CUB_THREAD_LOCAL char tr_Invalid_transaction_trigger[SM_MAX_IDENTIFIER_LENGTH + 2];
 
 CUB_THREAD_LOCAL bool tr_Trace = true;
@@ -5921,11 +5924,14 @@ tr_check_commit_triggers (DB_TRIGGER_TIME time)
 {
   int error = NO_ERROR;
   bool prepared = false;
+  bool ran = false;
 
   if (time == TR_TIME_BEFORE)
     {
       prepared = tr_Commit_triggers_prepared;
+      ran = tr_Commit_triggers_ran;
       tr_Commit_triggers_prepared = false;
+      tr_Commit_triggers_ran = false;
     }
 
   /*
@@ -5951,7 +5957,8 @@ tr_check_commit_triggers (DB_TRIGGER_TIME time)
        * If not, the commit trigger can schedule deferred activities as well.
        */
 
-      if (run_user_triggers (TR_EVENT_COMMIT, time))
+      /* after a failed prepare the BEFORE COMMIT triggers ran already; what was deferred since runs below */
+      if (!ran && run_user_triggers (TR_EVENT_COMMIT, time))
 	{
 	  ASSERT_ERROR_AND_SET (error);
 	  return error;
@@ -6011,10 +6018,16 @@ tr_check_prepare_triggers (void)
       return NO_ERROR;
     }
 
-  if (run_user_triggers (TR_EVENT_COMMIT, TR_TIME_BEFORE))
+  /* once per transaction: a prepare that failed after them leaves their changes in the transaction, and the next
+   * prepare or the commit must not repeat them */
+  if (!tr_Commit_triggers_ran)
     {
-      ASSERT_ERROR_AND_SET (error);
-      return error;
+      if (run_user_triggers (TR_EVENT_COMMIT, TR_TIME_BEFORE))
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+      tr_Commit_triggers_ran = true;
     }
 
   if (tr_execute_deferred_activities (NULL, NULL))
@@ -6064,6 +6077,7 @@ tr_check_rollback_triggers (DB_TRIGGER_TIME time)
   TR_TRIGLIST *t, *next;
 
   tr_Commit_triggers_prepared = false;
+  tr_Commit_triggers_ran = false;
 
   /*
    * If trigger firing has been disabled, do nothing.
@@ -6160,6 +6174,7 @@ void
 tr_check_abort_triggers (void)
 {
   tr_Commit_triggers_prepared = false;
+  tr_Commit_triggers_ran = false;
 
   /*
    * If trigger firing has been disabled, do nothing.
@@ -7670,6 +7685,7 @@ tr_init (void)
   tr_Maximum_depth = TR_MAX_RECURSION_LEVEL;
   tr_Invalid_transaction = false;
   tr_Commit_triggers_prepared = false;
+  tr_Commit_triggers_ran = false;
   tr_Deferred_activities = NULL;
   tr_Deferred_activities_tail = NULL;
   tr_User_triggers_valid = 0;
