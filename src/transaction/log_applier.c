@@ -676,6 +676,7 @@ static int la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG
 static bool la_is_done_state (int ha_server_state);
 static bool la_record_end_is_stale (const LOG_HEADER * iter_log_hdr);
 static bool la_is_received_log_end (const LOG_HEADER * iter_log_hdr);
+static bool la_is_cut_active_pending (void);
 static int la_change_state (void);
 static void la_refresh_ha_verdict (void);
 static void la_check_lost_source (const LOG_HEADER * log_hdr);
@@ -8347,6 +8348,22 @@ la_is_received_log_end (const LOG_HEADER * iter_log_hdr)
 }
 
 /*
+ * la_is_cut_active_pending() - check whether the local server may still become active by the kept cut
+ *   return: true if a cut is kept, the local server has not been seen active since, and the promotion of the cut
+ *           is in progress in the HA verdict
+ *
+ * Note: done reached the local server, which becomes active without telling this applier. It must be seen active
+ *       before this applier restarts, or the restarted applier cannot tell whether to skip the log past the cut.
+ */
+static bool
+la_is_cut_active_pending (void)
+{
+  return !LSA_ISNULL (&la_Info.cut_lsa) && !la_Info.cut_active_seen
+    && (la_Info.verdict.flags & HB_VERDICT_VALID_PROMOTION)
+    && la_Info.verdict.epoch.start == la_Info.cut_epoch.start && la_Info.verdict.epoch.seq == la_Info.cut_epoch.seq;
+}
+
+/*
  * la_refresh_ha_verdict() - copy the HA verdict cub_master pushed, and find the source in it
  *
  * Note: called once a loop of the applier. Every decision in the loop reads this copy, so that the cut and its
@@ -8441,10 +8458,7 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
     {
       ask_interval = 1;
     }
-  else if (!LSA_ISNULL (&la_Info.cut_lsa) && !la_Info.cut_active_seen
-	   && (la_Info.verdict.flags & HB_VERDICT_VALID_PROMOTION)
-	   && la_Info.verdict.epoch.start == la_Info.cut_epoch.start
-	   && la_Info.verdict.epoch.seq == la_Info.cut_epoch.seq)
+  else if (la_is_cut_active_pending ())
     {
       /* the local server may become active by the cut any time */
       ask_interval = 1;
@@ -11167,10 +11181,11 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      last_eof_lsa = final_log_hdr.eof_lsa;
 	    }
 
-	  /* check log hdr's master state */
+	  /* check log hdr's master state. releasing the dbname lock sleeps a minute: after a done that kept a cut, it
+	   * waits until the local server is seen active (la_check_lost_source () asks it once a second) */
 	  if (la_Info.apply_state == HA_LOG_APPLIER_STATE_DONE
 	      && (final_log_hdr.ha_server_state != HA_SERVER_STATE_ACTIVE)
-	      && (final_log_hdr.ha_server_state != HA_SERVER_STATE_TO_BE_STANDBY))
+	      && (final_log_hdr.ha_server_state != HA_SERVER_STATE_TO_BE_STANDBY) && !la_is_cut_active_pending ())
 	    {
 	      /* if there's no replication log to be applied, we should release dbname lock */
 	      clear_owner = true;
