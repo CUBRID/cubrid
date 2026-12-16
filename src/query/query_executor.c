@@ -110,6 +110,7 @@
 #include <set>
 #include <vector>
 #include "dblink_scan.h"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -781,14 +782,19 @@ static int qexec_settle_row (THREAD_ENTRY * thread_p, QEXEC_SETTLE_STATE * settl
 			     UPDDEL_CLASS_INFO * upd_cls);
 static int qexec_next_settled_row (QEXEC_SETTLE_STATE * settle, OID * oid, UPDDEL_CLASS_INFO_INTERNAL * internal_class,
 				   UPDDEL_CLASS_INFO * upd_cls, bool * writes);
-static int qexec_collect_remote_insert_vals (SCAN_ID * s_id, XASL_STATE * xasl_state, DB_VALUE ** vals, int num_vals,
+static int qexec_collect_remote_source_vals (SCAN_ID * s_id, XASL_STATE * xasl_state, DB_VALUE ** vals, int num_vals,
 					     int odku_start, int num_odku);
 static int qexec_collect_remote_delete_key (SCAN_ID * s_id, XASL_STATE * xasl_state, DB_VALUE ** bindv,
 					    bool * skip_row);
 static int qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 					  DBLINK_DML_KIND kind);
+static int qexec_execute_remote_sink_aptr (THREAD_ENTRY * thread_p, XASL_NODE * aptr, XASL_STATE * xasl_state);
 static int qexec_execute_remote_delete_subquery (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_remote_update_subquery (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
+static int qexec_remote_merge_key_text (THREAD_ENTRY * thread_p, const MERGE_PROC_NODE * merge,
+					QFILE_TUPLE_RECORD * tplrec, char *buf, size_t size);
+static int qexec_check_remote_merge_duplicate_keys (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
+static int qexec_execute_remote_merge_source (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, bool skip_aptr);
 static int qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PROC_NODE * insert,
 					     HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state);
@@ -884,12 +890,10 @@ struct connect_by_path_index
 /* spilling stops at half the limit, so a chunk is at most a quarter of it; the limit is floored at four buffers */
 #define CONNECT_BY_SPILL_CHUNKS_PER_LIMIT 4
 #define CONNECT_BY_NODE_ARRAY_INIT_CAPACITY 32
-#define CONNECT_BY_HASH_MULTIPLIER 31u
 #define CONNECT_BY_PATH_INDEX_NONE (-1)
 #define CONNECT_BY_PATH_INDEX_MIN_BUCKETS (1 << 6)
 #define CONNECT_BY_PATH_INDEX_FIB 2654435769u
 
-static unsigned int qexec_connect_by_hash_column (const DB_VALUE * dbval);
 static void qexec_connect_by_hash_from_valptr (OUTPTR_LIST * outptr_list, unsigned int *hash_out);
 static QFILE_TUPLE_RECORD *qexec_connect_by_bind_tuple (QFILE_TUPLE_RECORD * slot, QFILE_TUPLE tpl,
 							const QFILE_TUPLE_VALUE_TYPE_LIST * tpl_layout);
@@ -2678,6 +2682,11 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	  break;
 	case TARGET_HASH_PROBE:
 	  hjoin_probe_clear (thread_p, xasl_p);
+	  /* after the clear, which writes the counters of a probe left open; a cached clone keeps the spec */
+	  if (!except_trace)
+	    {
+	      memset (&p->s.hash_probe_node.stats, 0, sizeof (HASHPROBE_STATS));
+	    }
 	  pg_cnt +=
 	    qexec_clear_regu_list (thread_p, xasl_p, p->s.hash_probe_node.probe_key_list, is_final, for_parallel_aptr);
 	  break;
@@ -2830,6 +2839,11 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 
   xasl->query_in_progress = true;
 #if SERVER_MODE
+  if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL))
+    {
+      /* the statement's executors go here, whatever route the clear below takes to their blocks (CBRD-28247) */
+      delete_parallel_query_executors (xasl);
+    }
   if (xasl->px_executor)
     {
       delete xasl->px_executor;
@@ -3351,6 +3365,10 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
       memset (&xasl->groupby_stats, 0, sizeof (GROUPBY_STATS));
       memset (&xasl->xasl_stats, 0, sizeof (XASL_STATS));
       memset (&xasl->func_stats, 0, sizeof (FUNC_STATS));
+      if (xasl->type == HASHBUILD_PROC)
+	{
+	  hjoin_build_stats_reset (&xasl->proc.hashbuild.stats);
+	}
     }
 
 
@@ -4227,6 +4245,7 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   new_xasl_state->qp_xasl_line = xasl_state_p->qp_xasl_line;
   new_xasl_state->query_id = xasl_state_p->query_id;
   new_xasl_state->xasl = xasl_state_p->xasl;
+  new_xasl_state->sub_cache_holders = xasl_state_p->sub_cache_holders;
   new_xasl_state->vd.xasl_state = new_xasl_state;
   new_xasl_state->vd.dbval_cnt = xasl_state_p->vd.dbval_cnt;
   new_xasl_state->vd.drand = xasl_state_p->vd.drand;
@@ -5411,7 +5430,7 @@ qexec_gby_spill_group (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, QF
    * table's key values are the output values themselves (qexec_build_agg_hkey (): vfetch_to of the outptr list), the
    * same DB_VALUEs the first tuple and the partial entry are written from with the lists' domains, and read back with
    * them; a value of another type than its column's would not round trip through the partial list of develop either */
-  int p = qexec_gby_merge_part_of_hash (value->key_hash, spill->n_parts, 1);
+  int p = qexec_gby_merge_part_of_hash (key->hash, spill->n_parts, 1);
   QFILE_LIST_ID *list;
   int rc = NO_ERROR;
 
@@ -5426,7 +5445,7 @@ qexec_gby_spill_group (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, QF
       list = qexec_gby_spill_open (thread_p, &spill->partials[p], &spill->part_type, ctx->part_list_id, true,
 				   &spill->n_spilled);
       rc = (list != NULL) ? qdata_save_agg_hentry_to_list (thread_p, key, value, ctx->temp_dbval_array, list,
-							   &value->key_hash) : ER_FAILED;
+							   &key->hash) : ER_FAILED;
     }
   return rc;
 }
@@ -5683,11 +5702,14 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
     {
       return rc;
     }
-  /* the key hashed once: the table takes its bucket (qdata_hash_agg_hkey_bucket ()), the sketch the hash */
-  h = qdata_hash_agg_hkey (key, 0xffffffffu);
+
+  /* the key hashed once: the table takes its bucket from the stored hash (qdata_hash_agg_hkey_bucket ()), the
+   * sketch the hash */
+  h = qdata_hash_agg_hkey (key);
+  key->hash = h;
 
   /* probe hash table */
-  value = (AGGREGATE_HASH_VALUE *) mht_get_hash (context->hash_table, (void *) key, h);
+  value = (AGGREGATE_HASH_VALUE *) mht_get (context->hash_table, (void *) key);
   if (value == NULL)
     {
       /* the sketch counts distinct keys and a key it has is a no-op: a group's key went in when the group was made
@@ -5727,7 +5749,6 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 					       new_value->first_tuple.size, &groupby_list->type_list);
 	}
       *output_tuple = false;
-      new_value->key_hash = h;
       mht_put (context->hash_table, (void *) new_key, (void *) new_value);
       context->tuple_count++;
       context->group_count++;
@@ -5800,7 +5821,6 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
 
       /* add to hash table */
-      new_value->key_hash = h;
       mht_put (context->hash_table, (void *) new_key, (void *) new_value);
 
       /* count new group and tuple; we're not aggregating the tuple just yet but the count is used for statistic
@@ -6698,7 +6718,7 @@ qexec_gby_order_reaches_result (const XASL_NODE * xasl)
 static int
 qexec_gby_merge_part_of (AGGREGATE_HASH_KEY * key, int n_parts, int level)
 {
-  return qexec_gby_merge_part_of_hash (qdata_hash_agg_hkey (key, 0xffffffffu), n_parts, level);
+  return qexec_gby_merge_part_of_hash (qdata_hash_agg_hkey (key), n_parts, level);
 }
 
 /* qexec_gby_merge_part_of () of a key's hash (qdata_hash_agg_hkey ()) */
@@ -6861,7 +6881,7 @@ static unsigned int qexec_gby_mtable_hash_of (unsigned int h);
 static unsigned int
 qexec_gby_mtable_hash (AGGREGATE_HASH_KEY * key)
 {
-  return qexec_gby_mtable_hash_of (qdata_hash_agg_hkey (key, 0xffffffffu));
+  return qexec_gby_mtable_hash_of (qdata_hash_agg_hkey (key));
 }
 
 /* qexec_gby_mtable_hash () of a key's qdata_hash_agg_hkey () */
@@ -7393,7 +7413,7 @@ qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_
 	  (*n_read)++;
 	}
       /* the entry's key hashed once, by the table that made the group (a spilled partition's), or here */
-      assert (!rd->hashed || h == qdata_hash_agg_hkey (rd->temp_part_key, 0xffffffffu));
+      assert (!rd->hashed || h == qdata_hash_agg_hkey (rd->temp_part_key));
       h = rd->hashed ? qexec_gby_mtable_hash_of (h) : qexec_gby_mtable_hash (rd->temp_part_key);
       s = qexec_gby_mtable_find (t, rd->temp_part_key, h);
       if (s->key == NULL && rd->no_first_tuple)
@@ -7633,7 +7653,7 @@ qexec_gby_spill_hash_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, Q
 	{
 	  break;
 	}
-      h = qdata_hash_agg_hkey (rd->temp_part_key, 0xffffffffu);
+      h = qdata_hash_agg_hkey (rd->temp_part_key);
       rc = qdata_save_agg_hentry_to_list (thread_p, rd->temp_part_key, rd->temp_part_value, rd->ctx->temp_dbval_array,
 					  parts[qexec_gby_merge_part_of_hash (h, n_parts, 1)], &h);
       if (rc != NO_ERROR)
@@ -8878,7 +8898,10 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   /* what the workers left to the sort, after the leader's own (when the order is free) or the collapsed groups */
   for (w = 0; w < n && rc == NO_ERROR && gbstate->state == NO_ERROR; w++)
     {
-      if (px->sort_rows[w] == NULL || px->sort_partials[w] == NULL || px->sort_rows[w]->tuple_cnt == 0)
+      /* skip a worker only when both of its lists are empty, as the serial merge does (qexec_gby_hash_merge ()):
+       * without first tuples a group can be in the partials alone (CBRD-28749) */
+      if (px->sort_rows[w] == NULL || px->sort_partials[w] == NULL
+	  || (px->sort_rows[w]->tuple_cnt == 0 && px->sort_partials[w]->tuple_cnt == 0))
 	{
 	  continue;
 	}
@@ -8999,12 +9022,16 @@ qexec_gby_aggs_follow_row_order (AGGREGATE_TYPE * agg_list)
  * qexec_gby_keys_hash_as_compared () - do the keys the comparison finds equal hash alike?
  *   return: false when two equal keys may hash apart
  *
- * The merge meets two groups only when their hashes are equal (qexec_gby_mtable_find (),
- * qexec_gby_merge_part_of ()), and where the group order does not reach the result it writes them out without the
- * sort that brings equal keys together.  A JSON key hashes its text while its comparison takes a scalar's value
- * (true as 'true', -0.0 as 0.0: mr_cmpval_json ()); a string of a collation with expansions hashes the weights its
- * comparison skips ('cafe' and 'café' of an accent-insensitive one: lang_mht2str_utf8_exp ()); and keys without
- * compiled comparisons compare by their values' own types: those keys keep the sort, as in develop.
+ * Behavior:
+ *   It returns false, so that the keys keep the sort, for:
+ *     - a string key without a loaded collation (lang_get_collation ()): it has no collation hash
+ *     - keys without compiled comparisons (g_hk_compares): they compare by their values' own types
+ *
+ * Reason:
+ *   The merge relies on equal keys hashing alike:
+ *     - it meets two groups only when their hashes are equal (qexec_gby_mtable_find (), qexec_gby_merge_part_of ())
+ *     - where the group order does not reach the result, it writes the groups out without the sort that brings equal
+ *       keys together
  */
 static bool
 qexec_gby_keys_hash_as_compared (const BUILDLIST_PROC_NODE * proc)
@@ -9019,18 +9046,9 @@ qexec_gby_keys_hash_as_compared (const BUILDLIST_PROC_NODE * proc)
     {
       const TP_DOMAIN *domain = proc->g_hk_compares[k];
 
-      if (TP_DOMAIN_TYPE (domain) == DB_TYPE_JSON)
+      if (TP_TYPE_HAS_COLLATION (TP_DOMAIN_TYPE (domain)) && lang_get_collation (TP_DOMAIN_COLLATION (domain)) == NULL)
 	{
 	  return false;
-	}
-      if (TP_TYPE_HAS_COLLATION (TP_DOMAIN_TYPE (domain)))
-	{
-	  const LANG_COLLATION *coll = lang_get_collation (TP_DOMAIN_COLLATION (domain));
-
-	  if (coll == NULL || coll->coll.uca_exp_num > 1)
-	    {
-	      return false;
-	    }
 	}
     }
   return true;
@@ -9651,8 +9669,8 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
       else if (gbstate.agg_hash_context->part_list_id->tuple_cnt == 0 && !qexec_gby_order_reaches_result (xasl)
 	       && qexec_gby_keys_hash_as_compared (buildlist))
 	{
-	  /* the groups as the table made them: keys whose hash does not follow their comparison (a collation with
-	   * expansions, JSON) may sit in two groups the sort would make one (qexec_gby_keys_hash_as_compared ()) */
+	  /* the groups as the table made them: keys whose hash may not follow their comparison keep the sort, which
+	   * brings equal keys into one group (qexec_gby_keys_hash_as_compared ()) */
 	  HENTRY_PTR head = gbstate.agg_hash_context->hash_table->act_head;
 	  AGGREGATE_HASH_VALUE *value = NULL;
 
@@ -10088,7 +10106,7 @@ qexec_collection_has_null (DB_VALUE * colval)
       pr_clear_value (&elem);
     }
 
-  return 0;
+  return result;
 }
 
 /*
@@ -12171,6 +12189,36 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 	    break;
 
 	  case ACCESS_METHOD_INDEX:
+	    /* a min/max only scan reads one end of the key range in a pass and turns around for the other end
+	     * (qexec_intprt_fnc ()). When no aggregate takes its value from the end the first pass reads (MAX alone
+	     * over an ascending index), that pass would read a key for nothing and the scan would descend the
+	     * B-tree a second time: twice the keys an execution, which a correlated subquery repeats for every
+	     * outer row. Start such a scan at the other end. The direction stays turned for the next executions
+	     * of this XASL, where the same test finds nothing to turn. */
+	    if (ACCESS_SPEC_IS_FLAGED (curr_spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN) && curr_spec->indexptr != NULL
+		&& xasl != NULL && xasl->type == BUILDVALUE_PROC)
+	      {
+		AGGREGATE_TYPE *agg_p;
+		bool first_pass_ends_one = false;
+
+		for (agg_p = xasl->proc.buildvalue.agg_list; agg_p != NULL; agg_p = agg_p->next)
+		  {
+		    bool desc = (curr_spec->indexptr->use_desc_index != 0);
+
+		    if (!agg_p->flag.min_max_optimized
+			|| (agg_p->function == PT_MIN && desc == agg_p->flag.part_key_descending)
+			|| (agg_p->function == PT_MAX && desc != agg_p->flag.part_key_descending)
+			|| (agg_p->function != PT_MIN && agg_p->function != PT_MAX))
+		      {
+			first_pass_ends_one = true;
+			break;
+		      }
+		  }
+		if (!first_pass_ends_one && xasl->proc.buildvalue.agg_list != NULL)
+		  {
+		    curr_spec->indexptr->use_desc_index = !curr_spec->indexptr->use_desc_index;
+		  }
+	      }
 	    error_code = scan_open_index_scan (thread_p, s_id, mvcc_select_lock_needed, upddel_target_scan,
 					       force_select_lock, scan_op_type, fixed, grouped,
 					       curr_spec->single_fetch, curr_spec->s_dbval, val_list, vd,
@@ -13026,8 +13074,8 @@ qexec_next_scan_block_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 		      if (xptr3->curr_spec)
 			{
 			  scan_end_scan (thread_p, &xptr3->curr_spec->s_id);
+			  xptr3->curr_spec->curent = NULL;
 			}
-		      xptr3->curr_spec->curent = NULL;
 		      xptr3->curr_spec = NULL;
 		      xptr3->next_scan_block_on = false;
 		    }
@@ -13089,8 +13137,8 @@ qexec_next_scan_block_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 			      if (xptr3->curr_spec)
 				{
 				  scan_end_scan (thread_p, &xptr3->curr_spec->s_id);
+				  xptr3->curr_spec->curent = NULL;
 				}
-			      xptr3->curr_spec->curent = NULL;
 			      xptr3->curr_spec = NULL;
 			      xptr3->next_scan_block_on = false;
 			    }
@@ -13963,9 +14011,13 @@ qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inne
   if (outer_is_root
       && (outer->if_pred != NULL || outer->after_join_pred != NULL || outer->rtf_list != NULL
 	  || outer->max_iterations != -1 || XASL_IS_FLAGED (outer, XASL_HAS_CONNECT_BY)
-	  || (outer->type != BUILDLIST_PROC && outer->type != BUILDVALUE_PROC)
-	  /* group by skip: the first scan marks the row that starts a key, for the join row that follows it */
-	  || (outer->type == BUILDLIST_PROC && outer->proc.buildlist.gby_skip_state != NULL)))
+	  || (outer->type != BUILDLIST_PROC && outer->type != BUILDVALUE_PROC)))
+    {
+      return;
+    }
+  /* group by skip: the first scan marks the row that starts a key, for the join row that follows it; so does the
+   * first scan of a parallel worker (qexec_gby_skip_worker_row ()), and a batch would hand the mark to another row */
+  if (outer->type == BUILDLIST_PROC && outer->proc.buildlist.gby_skip_state != NULL)
     {
       return;
     }
@@ -14010,7 +14062,8 @@ qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inne
  *   xasl(in): the worker's clone of the block
  *
  * Note: the worker evaluates the first scan's own predicates itself and joins the rows left at its end with
- *	 qexec_nl_batch_flush_worker (), so the conditions on a first scan of qexec_intprt_fnc () do not apply.
+ *	 qexec_nl_batch_flush_worker (), so the conditions on a first scan of qexec_intprt_fnc () do not apply, but
+ *	 for the group by skip (qexec_nl_batch_arm ()).
  */
 void
 qexec_nl_batch_arm_worker (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
@@ -16102,6 +16155,12 @@ qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
     {
       return NULL;
     }
+  /* a MIN/MAX only scan stops at the first row of a pass and reads the index again from the other end
+   * (qexec_intprt_fnc ()): the OIDs read ahead for the row would be dropped after its first one */
+  if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN))
+    {
+      return NULL;
+    }
   /* a COUNT-star alone over an index without a data filter counts the OIDs of the index and reads no heap page
    * (need_count_only, set when the subquery first runs): OIDs read ahead for it would be counted and the index
    * then counted again */
@@ -16300,14 +16359,7 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
       && !(SQ_CACHE_HT (sq_xasl) != NULL && !SQ_CACHE_ENABLED (sq_xasl)))
     {
       /* ... and so is a row whose key an earlier row of the batch has: that one's execution fills the cache */
-      SQ_KEY *key = SQ_CACHE_KEY_STRUCT (sq_xasl);
-      unsigned int hash = 0;
-
-      for (i = 0; i < key->n_elements; i++)
-	{
-	  hash = ROTL32 (hash, 13) ^ mht_get_hash_number (UINT_MAX, key->dbv_array[i]);
-	}
-      cached = qexec_nl_batch_seen (b, hash);
+      cached = qexec_nl_batch_seen (b, sq_key_hash (SQ_CACHE_KEY_STRUCT (sq_xasl)));
     }
   if (cached)
     {
@@ -22439,18 +22491,19 @@ qexec_get_attr_default (THREAD_ENTRY * thread_p, OR_ATTRIBUTE * attr, DB_VALUE *
 }
 
 /*
- * qexec_collect_remote_insert_vals () - Collect the values the remote INSERT SELECT sink binds for the scan's
- *   current row: the INSERT values, then the values bound in the ON DUPLICATE KEY UPDATE clause.
+ * qexec_collect_remote_source_vals () - Collect the values the remote INSERT SELECT or MERGE sink binds
+ *   for the scan's current row: the INSERT values or the MERGE source columns, then the values bound in
+ *   the ON DUPLICATE KEY UPDATE clause.
  *   return: NO_ERROR on success, ER_FAILED if the scan row is malformed (asserted, should not happen)
  *   s_id(in)       : scan id positioned at the current row
  *   xasl_state(in) : XASL state, for qexec_failure_line on error
  *   vals(out)      : vals[0..num_vals + num_odku) is filled in
- *   num_vals(in)   : number of INSERT values, the leading columns of the row
+ *   num_vals(in)   : number of INSERT values or MERGE source columns, the leading columns of the row
  *   odku_start(in) : position in the row of the first bound ODKU value, num_vals or later
  *   num_odku(in)   : number of bound ODKU values, the columns from odku_start on
  */
 static int
-qexec_collect_remote_insert_vals (SCAN_ID * s_id, XASL_STATE * xasl_state, DB_VALUE ** vals, int num_vals,
+qexec_collect_remote_source_vals (SCAN_ID * s_id, XASL_STATE * xasl_state, DB_VALUE ** vals, int num_vals,
 				  int odku_start, int num_odku)
 {
   QPROC_DB_VALUE_LIST vallist;
@@ -22572,22 +22625,25 @@ qexec_collect_remote_update_set_vals (XASL_NODE * xasl, DB_VALUE ** vals, int nu
 
 /*
  * qexec_execute_remote_dml_sink () - Push local values to a remote table via CCI: streaming a local SELECT
- *   into a remote INSERT or REPLACE, or sending one remote DELETE or UPDATE per value from a local subquery.
+ *   into a remote INSERT or REPLACE, or sending one remote DELETE or UPDATE per value from a local subquery,
+ *   or one remote MERGE per source row.
  *   return: NO_ERROR or ER_FAILED
- *   xasl(in)       : XASL Tree block (INSERT_PROC, DELETE_PROC or UPDATE_PROC with sink.is_remote set)
+ *   xasl(in)       : XASL Tree block (INSERT_PROC, DELETE_PROC, UPDATE_PROC or MERGE_PROC with
+ *                    sink.is_remote set)
  *   xasl_state(in) : XASL state
  *   kind(in)       : which statement the proc sends -- INSERT and REPLACE both read INSERT_PROC
  *
  * Note: The aptrs producing xasl->val_list have already been executed and xasl->list_id set up by the
- *       caller (qexec_execute_insert directly; the DELETE and UPDATE wrappers for theirs, since the local
+ *       caller (qexec_execute_insert directly; the DELETE, UPDATE and MERGE wrappers for theirs, since the local
  *       subqueries there are not the generic local-DML aptr path). This function opens the remote
  *       connection, opens the local scan, sends rows to the remote table via CCI bind/execute, and
  *       accumulates affected rows in list_id->tuple_cnt. What differs by kind is what each row binds:
  *       INSERT takes the leading num_vals (visible) columns positionally, then one more per bound ODKU
- *       value (see qexec_collect_remote_insert_vals for the layout); DELETE takes a single WHERE-key
+ *       value (see qexec_collect_remote_source_vals for the layout); DELETE takes a single WHERE-key
  *       value and skips (no-op) a NULL key rather than binding it; UPDATE takes the SET values the plan's
  *       aptrs left, and then that same key value. An UPDATE that sends no WHERE has no scan at all -- it
  *       sends its one statement and returns.
+ *       MERGE takes every column of the source row, one per column of its one-row USING.
  */
 static int
 qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, DBLINK_DML_KIND kind)
@@ -22598,12 +22654,13 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
   SCAN_ID *s_id = NULL;
   DB_VALUE *bindv[1];
   DB_VALUE **ins_vals = NULL, **odku_vals = NULL, **upd_bindv = NULL;
+  DB_VALUE **merge_bindv = NULL;
   int val_no = 0, num_odku_bound = 0, odku_start = 0, row_affected, i;
   char **attr_names = NULL;
   int num_attrs = 0, num_set = 0;
   const char *set_text = NULL;
   DBLINK_ODKU_ASSIGNS odku = { NULL, NULL, 0 };
-  DBLINK_DML_STATE dblink_state = { -1, -1, false, false };
+  DBLINK_DML_STATE dblink_state = { -1, -1, false, false, false };
 
   /* only an UPDATE that sends no WHERE has nothing to scan: its statement goes once, with the SET values */
   assert (specp != NULL || kind == DBLINK_DML_UPDATE);
@@ -22690,6 +22747,22 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	  }
 	break;
       }
+    case DBLINK_DML_MERGE:
+      {
+	MERGE_PROC_NODE *merge = &xasl->proc.merge;
+
+	sink = &merge->sink;
+	val_no = merge->remote_num_binds;
+
+	merge_bindv = (DB_VALUE **) db_private_alloc (thread_p, sizeof (DB_VALUE *) * val_no);
+	if (merge_bindv == NULL)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE *) * val_no);
+	    qexec_failure_line (__LINE__, xasl_state);
+	    goto exit_on_error;
+	  }
+	break;
+      }
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DML sink: unknown kind");
       qexec_failure_line (__LINE__, xasl_state);
@@ -22697,6 +22770,15 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
     }
 
   assert (sink->is_remote);
+
+  /* Only an UPDATE comes without a driving scan, as the assert at the top says. Check it in a
+   * release build too. The no-scan path below sends an UPDATE without WHERE. */
+  if (specp == NULL && kind != DBLINK_DML_UPDATE)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DML sink: the plan has no driving scan");
+      qexec_failure_line (__LINE__, xasl_state);
+      goto exit_on_error;
+    }
 
   /* a statement that sends a WHERE needs the driving scan whose rows fill its placeholder. Only an UPDATE
    * arrives without a scan, and only when it sends no WHERE; the other way round would bind the SET values
@@ -22710,8 +22792,8 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
     }
 
   /* open remote connection and prepare the statement this kind sends */
-  if (dblink_dml_open (thread_p, kind, sink, attr_names, num_attrs, val_no, set_text, num_set, &odku, &dblink_state)
-      != NO_ERROR)
+  if (dblink_dml_open (thread_p, kind, sink, attr_names, num_attrs, val_no, set_text, num_set, &odku,
+		       (kind == DBLINK_DML_MERGE ? &xasl->proc.merge : NULL), &dblink_state) != NO_ERROR)
     {
       qexec_failure_line (__LINE__, xasl_state);
       goto exit_on_error;
@@ -22727,7 +22809,11 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	}
       xasl->list_id->tuple_cnt += row_affected;
 
-      dblink_dml_stmt_done (thread_p, &dblink_state);
+      if (dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
+	{
+	  qexec_failure_line (__LINE__, xasl_state);
+	  goto exit_on_error;
+	}
       dblink_dml_close (&dblink_state);
       db_private_free_and_init (thread_p, upd_bindv);
 
@@ -22755,7 +22841,7 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	    case DBLINK_DML_INSERT:
 	    case DBLINK_DML_REPLACE:
 	      {
-		if (qexec_collect_remote_insert_vals (s_id, xasl_state, ins_vals, val_no, odku_start, num_odku_bound)
+		if (qexec_collect_remote_source_vals (s_id, xasl_state, ins_vals, val_no, odku_start, num_odku_bound)
 		    != NO_ERROR)
 		  {
 		    goto exit_on_error;
@@ -22825,6 +22911,24 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 		xasl->list_id->tuple_cnt += row_affected;
 		break;
 	      }
+	    case DBLINK_DML_MERGE:
+	      {
+		if (qexec_collect_remote_source_vals (s_id, xasl_state, merge_bindv, val_no, val_no, 0) != NO_ERROR)
+		  {
+		    goto exit_on_error;
+		  }
+
+		/* the remote's own count. A row updates or inserts one target row. A non-unique
+		 * target key can update more than one. */
+		if (dblink_dml_execute_row (thread_p, &dblink_state, merge_bindv, val_no, &row_affected) != NO_ERROR)
+		  {
+		    qexec_failure_line (__LINE__, xasl_state);
+		    goto exit_on_error;
+		  }
+
+		xasl->list_id->tuple_cnt += row_affected;
+		break;
+	      }
 	    default:
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote DML sink: unknown kind");
 	      qexec_failure_line (__LINE__, xasl_state);
@@ -22846,8 +22950,13 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
     }
 
   /* The statement succeeded: from here on its rows are the connection's uncommitted work, which a
-   * later statement of this transaction must not discard silently. */
-  dblink_dml_stmt_done (thread_p, &dblink_state);
+   * later statement of this transaction must not discard silently.
+   * With DBLINK_AUTO_COMMIT on, the rows are committed here instead. */
+  if (dblink_dml_stmt_done (thread_p, &dblink_state) != NO_ERROR)
+    {
+      qexec_failure_line (__LINE__, xasl_state);
+      goto exit_on_error;
+    }
 
   dblink_dml_close (&dblink_state);
   qexec_close_scan (thread_p, specp);
@@ -22858,6 +22967,10 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
   if (upd_bindv != NULL)
     {
       db_private_free_and_init (thread_p, upd_bindv);
+    }
+  if (merge_bindv != NULL)
+    {
+      db_private_free_and_init (thread_p, merge_bindv);
     }
 
   return NO_ERROR;
@@ -22875,6 +22988,10 @@ exit_on_error:
   if (upd_bindv != NULL)
     {
       db_private_free_and_init (thread_p, upd_bindv);
+    }
+  if (merge_bindv != NULL)
+    {
+      db_private_free_and_init (thread_p, merge_bindv);
     }
 
   return ER_FAILED;
@@ -23090,6 +23207,33 @@ qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PROC_NODE * in
 }
 
 /*
+ * qexec_execute_remote_sink_aptr () - Run the one local subquery a remote DELETE or MERGE sink
+ *   reads, from the subquery cache when it is cached.
+ *   return: NO_ERROR or ER_FAILED
+ *   aptr(in)       : the local subquery
+ *   xasl_state(in) : XASL state
+ */
+static int
+qexec_execute_remote_sink_aptr (THREAD_ENTRY * thread_p, XASL_NODE * aptr, XASL_STATE * xasl_state)
+{
+  if (QEXEC_IS_SUBQUERY_CACHE (aptr))
+    {
+      if (qexec_execute_subquery_for_result_cache (thread_p, aptr, xasl_state) != NO_ERROR)
+	{
+	  qexec_failure_line (__LINE__, xasl_state);
+	  return ER_FAILED;
+	}
+    }
+  else if (qexec_execute_mainblock (thread_p, aptr, xasl_state, NULL) != NO_ERROR)
+    {
+      qexec_failure_line (__LINE__, xasl_state);
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * qexec_execute_remote_delete_subquery () - Evaluate a local WHERE subquery, then hand off to
  *   qexec_execute_remote_dml_sink() to push one remote DELETE per value via CCI.
  *   return: NO_ERROR or ER_FAILED
@@ -23109,21 +23253,9 @@ qexec_execute_remote_delete_subquery (THREAD_ENTRY * thread_p, XASL_NODE * xasl,
   assert (aptr != NULL);	/* the sink XASL always carries the local subquery as aptr */
 
   /* run the local subquery (aptr) to materialize the value list-file */
-  if (aptr != NULL)
+  if (aptr != NULL && qexec_execute_remote_sink_aptr (thread_p, aptr, xasl_state) != NO_ERROR)
     {
-      if (QEXEC_IS_SUBQUERY_CACHE (aptr))
-	{
-	  if (qexec_execute_subquery_for_result_cache (thread_p, aptr, xasl_state) != NO_ERROR)
-	    {
-	      qexec_failure_line (__LINE__, xasl_state);
-	      return ER_FAILED;
-	    }
-	}
-      else if (qexec_execute_mainblock (thread_p, aptr, xasl_state, NULL) != NO_ERROR)
-	{
-	  qexec_failure_line (__LINE__, xasl_state);
-	  return ER_FAILED;
-	}
+      return ER_FAILED;
     }
 
   if (qexec_setup_list_id (thread_p, xasl) != NO_ERROR)
@@ -23198,6 +23330,280 @@ qexec_execute_remote_update_subquery (THREAD_ENTRY * thread_p, XASL_NODE * xasl,
     }
 
   return qexec_execute_remote_dml_sink (thread_p, xasl, xasl_state, DBLINK_DML_UPDATE);
+}
+
+/*
+ * qexec_remote_merge_key_text () - Write the ON key of a source row into buf, for the duplicate
+ *   key error. The values are the ones the check compared. A key of more than one column is
+ *   written in parentheses. A text that does not fit ends in "...".
+ *   return: NO_ERROR, or ER_FAILED if a key value cannot be read
+ *   merge(in)  : MERGE_PROC with the key positions
+ *   tplrec(in) : the source row, read from a list with the source's columns
+ *   buf(out)   : the key text
+ *   size(in)   : size of buf
+ */
+static int
+qexec_remote_merge_key_text (THREAD_ENTRY * thread_p, const MERGE_PROC_NODE * merge, QFILE_TUPLE_RECORD * tplrec,
+			     char *buf, size_t size)
+{
+  DB_VALUE val;
+  TP_DOMAIN *dom;
+  char *val_text;
+  size_t len = 0;
+  int i, ret;
+  bool multi = (merge->remote_num_keys > 1);
+
+  assert (size > 4);
+  buf[0] = '\0';
+
+  for (i = 0; i < merge->remote_num_keys; i++)
+    {
+      dom = tplrec->type_list->domp[merge->remote_key_pos[i]];
+      if (qexec_get_tuple_column_value (tplrec, merge->remote_key_pos[i], &val, dom) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      val_text = pr_valstring (&val);
+      pr_clear_value (&val);
+
+      ret = snprintf (buf + len, size - len, "%s%s%s", (i == 0 && multi) ? "(" : "", (i > 0) ? ", " : "",
+		      (val_text != NULL) ? val_text : "?");
+      if (val_text != NULL)
+	{
+	  db_private_free (thread_p, val_text);
+	}
+      if (ret < 0 || (size_t) ret >= size - len)
+	{
+	  /* a long key is cut. The start of it is enough to find the rows. */
+	  strcpy (buf + size - 4, "...");
+	  return NO_ERROR;
+	}
+      len += ret;
+    }
+
+  if (multi && len + 1 < size)
+    {
+      buf[len++] = ')';
+      buf[len] = '\0';
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * qexec_check_remote_merge_duplicate_keys () - Reject a source with two rows on the same ON key.
+ *   return: NO_ERROR, or ER_FAILED with the error set
+ *   xasl(in)       : MERGE_PROC XASL with sink.is_remote set, its source SELECT already run
+ *   xasl_state(in) : XASL state
+ *
+ * Note: each source row goes to the remote as a MERGE of its own. The remote cannot see that two
+ *   rows take the same target row, as a local MERGE does. So the check runs before anything is
+ *   sent. It also rejects two rows on a key the target does not have, which a local MERGE inserts
+ *   twice. The sink cannot tell the two cases apart without asking the remote. A copy of the
+ *   source is sorted on the keys, so rows with the same key are adjacent. The source itself keeps
+ *   its order. A key with a NULL in it matches no target row, so it is skipped. The remote
+ *   compares a key in the type the source row has it in, as the statement is taken only when
+ *   the two columns of each key have one type.
+ */
+static int
+qexec_check_remote_merge_duplicate_keys (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
+{
+  const MERGE_PROC_NODE *merge = &xasl->proc.merge;
+  QFILE_LIST_ID *src_list = xasl->aptr_list->list_id;
+  QFILE_LIST_ID *sorted = NULL;
+  SORT_LIST *sort_items = NULL;
+  QFILE_LIST_SCAN_ID scan_id;
+  QFILE_TUPLE_RECORD tplrec[2] = { QFILE_TUPLE_RECORD_INITIALIZER, QFILE_TUPLE_RECORD_INITIALIZER };
+  DB_VALUE prev_val, curr_val;
+  TP_DOMAIN *dom;
+  SCAN_CODE scan;
+  char key_text[256], errmsg[512];
+  bool scan_open = false, prev_ok = false, curr_ok, same;
+  int curr = 0, i, pos;
+  int error = NO_ERROR;
+
+  /* without a key, every row after the first would look like a duplicate of the one before */
+  if (merge->remote_num_keys <= 0 || merge->remote_key_pos == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "remote MERGE: the plan carries no ON key");
+      qexec_failure_line (__LINE__, xasl_state);
+      return ER_FAILED;
+    }
+
+  if (src_list == NULL || src_list->tuple_cnt < 2)
+    {
+      return NO_ERROR;
+    }
+
+  sort_items = (SORT_LIST *) db_private_alloc (thread_p, sizeof (SORT_LIST) * merge->remote_num_keys);
+  if (sort_items == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      sizeof (SORT_LIST) * merge->remote_num_keys);
+      error = ER_FAILED;
+      goto end;
+    }
+  memset (sort_items, 0, sizeof (SORT_LIST) * merge->remote_num_keys);
+  for (i = 0; i < merge->remote_num_keys; i++)
+    {
+      pos = merge->remote_key_pos[i];
+      if (pos < 0 || pos >= src_list->type_list.type_cnt)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1,
+		  "remote MERGE: an ON key is not a column of the source query");
+	  error = ER_FAILED;
+	  goto end;
+	}
+      sort_items[i].pos_descr.pos_no = pos;
+      sort_items[i].pos_descr.dom = src_list->type_list.domp[pos];
+      sort_items[i].s_order = S_ASC;
+      sort_items[i].s_nulls = S_NULLS_FIRST;
+      sort_items[i].next = (i + 1 < merge->remote_num_keys) ? &sort_items[i + 1] : NULL;
+    }
+
+  sorted = qfile_duplicate_list (thread_p, src_list, QFILE_FLAG_ALL);
+  if (sorted == NULL)
+    {
+      error = ER_FAILED;
+      goto end;
+    }
+  if (qfile_sort_list (thread_p, sorted, sort_items, Q_ALL, true) == NULL)
+    {
+      /* A sort that fails early leaves the list as it was. A later failure has destroyed it
+       * already. The cleanup below destroys it either way, as a destroyed list has no file left
+       * to free. */
+      error = ER_FAILED;
+      goto end;
+    }
+
+  if (qfile_open_list_scan (sorted, &scan_id) != NO_ERROR)
+    {
+      error = ER_FAILED;
+      goto end;
+    }
+  scan_open = true;
+
+  /* the rows are read in turn into tplrec[curr]. tplrec[1 - curr] keeps the row before. */
+  while ((scan = qfile_scan_list_next (thread_p, &scan_id, &tplrec[curr], COPY)) == S_SUCCESS)
+    {
+      curr_ok = true;
+      same = prev_ok;
+      for (i = 0; i < merge->remote_num_keys && curr_ok; i++)
+	{
+	  pos = merge->remote_key_pos[i];
+	  dom = sorted->type_list.domp[pos];
+	  if (qexec_get_tuple_column_value (&tplrec[curr], pos, &curr_val, dom) != NO_ERROR)
+	    {
+	      error = ER_FAILED;
+	      goto end;
+	    }
+	  if (DB_IS_NULL (&curr_val))
+	    {
+	      curr_ok = false;
+	    }
+	  else if (same)
+	    {
+	      if (qexec_get_tuple_column_value (&tplrec[1 - curr], pos, &prev_val, dom) != NO_ERROR)
+		{
+		  pr_clear_value (&curr_val);
+		  error = ER_FAILED;
+		  goto end;
+		}
+	      same = (dom->type->cmpval (&prev_val, &curr_val, 0, 1, NULL, dom->collation_id) == DB_EQ);
+	      pr_clear_value (&prev_val);
+	    }
+	  pr_clear_value (&curr_val);
+	}
+
+      if (curr_ok && same)
+	{
+	  if (qexec_remote_merge_key_text (thread_p, merge, &tplrec[curr], key_text, sizeof (key_text)) != NO_ERROR)
+	    {
+	      error = ER_FAILED;
+	      goto end;
+	    }
+	  snprintf (errmsg, sizeof (errmsg),
+		    "remote MERGE: more than one source row has the ON key %s; reduce the source to one row per key",
+		    key_text);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, errmsg);
+	  error = ER_FAILED;
+	  goto end;
+	}
+
+      prev_ok = curr_ok;
+      curr = 1 - curr;
+    }
+
+  if (scan == S_ERROR)
+    {
+      error = ER_FAILED;
+    }
+
+end:
+  if (scan_open)
+    {
+      qfile_close_scan (thread_p, &scan_id);
+    }
+  for (i = 0; i < 2; i++)
+    {
+      if (tplrec[i].tpl != NULL)
+	{
+	  db_private_free_and_init (thread_p, tplrec[i].tpl);
+	}
+    }
+  if (sorted != NULL)
+    {
+      qfile_close_list (thread_p, sorted);
+      qfile_destroy_list (thread_p, sorted);
+      QFILE_FREE_AND_INIT_LIST_ID (sorted);
+    }
+  if (sort_items != NULL)
+    {
+      db_private_free_and_init (thread_p, sort_items);
+    }
+  if (error != NO_ERROR)
+    {
+      qexec_failure_line (__LINE__, xasl_state);
+    }
+
+  return error;
+}
+
+/*
+ * qexec_execute_remote_merge_source () - Evaluate the source SELECT, then hand off to
+ *   qexec_execute_remote_dml_sink() to push one remote MERGE per source row via CCI.
+ *   return: NO_ERROR or ER_FAILED
+ *   xasl(in)       : MERGE_PROC XASL with sink.is_remote set; aptr_list = the source SELECT
+ *   xasl_state(in) : XASL state
+ *
+ * Note: the remote decides which clause each row takes, so the proc has no UPDATE or INSERT
+ *   part. The dispatch is at qexec_execute_merge entry, before the local MERGE starts its top
+ *   operation. So this function runs the aptr itself, as the DELETE and UPDATE sinks do.
+ */
+static int
+qexec_execute_remote_merge_source (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
+{
+  XASL_NODE *aptr = xasl->aptr_list;
+
+  assert (xasl->proc.merge.sink.is_remote);
+  assert (aptr != NULL);	/* the sink XASL always carries the source SELECT as aptr */
+
+  if (aptr != NULL)
+    {
+      if (qexec_execute_remote_sink_aptr (thread_p, aptr, xasl_state) != NO_ERROR
+	  || qexec_check_remote_merge_duplicate_keys (thread_p, xasl, xasl_state) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+
+  if (qexec_setup_list_id (thread_p, xasl) != NO_ERROR)
+    {
+      qexec_failure_line (__LINE__, xasl_state);
+      return ER_FAILED;
+    }
+
+  return qexec_execute_remote_dml_sink (thread_p, xasl, xasl_state, DBLINK_DML_MERGE);
 }
 
 /*
@@ -23483,8 +23889,8 @@ qexec_execute_insert (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	  break;
 
 	case DB_DEFAULT_UNIX_TIMESTAMP:
-	  db_make_datetime (&insert_val, &xasl_state->vd.sys_datetime);
-	  error = db_unix_timestamp (&insert_val, &insert_val);
+	  /* the epoch itself; the DATETIME clock would be read in the session time zone */
+	  db_make_int (&insert_val, (int) xasl_state->vd.sys_epochtime);
 	  break;
 
 	case DB_DEFAULT_USER:
@@ -27860,20 +28266,36 @@ qexec_clear_a_eval_values (THREAD_ENTRY * thread_p, ANALYTIC_EVAL_TYPE * a_eval_
 static unsigned int
 qexec_bind_checksum (int count, const DB_VALUE * values)
 {
-  unsigned int sum = (unsigned int) count;
+  UINT64 sum = (UINT64) count;
   for (int i = 0; i < count; i++)
     {
       const DB_VALUE *value = &values[i];
       const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (value);
       sum = sum * 31 + (unsigned int) type;
-      /* the types mht_get_hash_number hashes; it aborts on another (an SA client binds an object as its MOP), which
-       * counts by its type */
+      /* hashed: the types mht_valhash64 () hashes by value, and a LOB, which it hashes by the address of its DB_ELO;
+       * any other type (an SA client binds an object as its MOP) counts by its type alone */
       const bool hashed = (TP_IS_NUMERIC_TYPE (type) || TP_IS_CHAR_BIT_TYPE (type) || TP_IS_DATE_OR_TIME_TYPE (type)
 			   || TP_IS_SET_TYPE (type) || TP_IS_LOB_TYPE (type) || type == DB_TYPE_OID
 			   || type == DB_TYPE_VOBJ || type == DB_TYPE_ENUMERATION || type == DB_TYPE_JSON);
-      sum = sum * 31 + (DB_IS_NULL (value) || !hashed ? 1 : mht_get_hash_number (UINT_MAX, value));
+      sum = sum * 31 + ((DB_IS_NULL (value) || !hashed) ? 1 : mht_valhash64 (value));
+
+      /* mht_valhash64 () hashes by value, which a coercion in place keeps (a NUMERIC 1.5 to 1.50, a -0.0 to 0.0) */
+      sum = sum * 31 + (unsigned int) DB_VALUE_PRECISION (value);
+      sum = sum * 31 + (unsigned int) DB_VALUE_SCALE (value);
+
+      /* the sign, which the hash of a zero leaves out: a -0.0, and a NUMERIC zero with its sign flag set */
+      if (!DB_IS_NULL (value) && TP_IS_FIXED_POINT_NUMBER_TYPE (type))
+	{
+	  sum = sum * 31 + (unsigned int) DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (value);
+	}
+      else if (!DB_IS_NULL (value) && TP_IS_FLOATING_POINT_NUMBER_TYPE (type))
+	{
+	  const double number = ((type == DB_TYPE_FLOAT) ? db_get_float (value)
+				 : (type == DB_TYPE_DOUBLE) ? db_get_double (value) : db_get_monetary (value)->amount);
+	  sum = sum * 31 + (unsigned int) std::signbit (number);
+	}
     }
-  return sum;
+  return mht_foldhash64_to_32 (sum);
 }
 #endif
 
@@ -27907,6 +28329,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   int stat = NO_ERROR;
   QFILE_LIST_ID *list_id = NULL;
   XASL_STATE xasl_state;
+  QFILE_LIST_CACHE_HOLDER *sub_cache_holders = NULL;
   struct tm *c_time_struct, tm_val;
   int tran_index;
 
@@ -28039,6 +28462,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   /* initialize error line */
   xasl_state.qp_xasl_line = 0;
   xasl_state.xasl = xasl;
+  xasl_state.sub_cache_holders = &sub_cache_holders;
 
   time_t sec;
   int millisec;
@@ -28181,6 +28605,9 @@ query_error:
 #endif /* CUBRID_DEBUG */
 
 end:
+  /* the XASL tree is cleared and every thread of this execution has finished reading the cached subquery results */
+  qfile_end_use_of_list_cache_holders (thread_p, &sub_cache_holders);
+
 #if defined (SERVER_MODE)
   if (prm_get_bool_value (PRM_ID_LOG_QUERY_LISTS))
     {
@@ -30193,57 +30620,22 @@ qexec_compare_valptr_with_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD *
 }
 
 /*
- * qexec_connect_by_hash_column () - hash one cycle-key column for the cycle pre-filter
- *  return: hash value
- *  dbval(in):
- */
-static unsigned int
-qexec_connect_by_hash_column (const DB_VALUE * dbval)
-{
-  if (DB_IS_NULL (dbval))
-    {
-      return 0;
-    }
-
-  switch (DB_VALUE_DOMAIN_TYPE (dbval))
-    {
-    case DB_TYPE_SET:
-    case DB_TYPE_MULTISET:
-    case DB_TYPE_SEQUENCE:
-    case DB_TYPE_VOBJ:
-      /* the collection hash depends on whether the disk image is resident, which differs between a peeked
-       * scan value and a copied tuple value; leave these columns to the exact compare */
-      return 0;
-
-    case DB_TYPE_JSON:
-      /* the JSON compare converts scalars to SQL values ("true" = true, -0.0 = 0.0) but the hash uses the raw text */
-      return 0;
-
-    default:
-      break;
-    }
-
-  /* mht_get_hash_number hashes the raw bits, so a zero and a NaN are folded first, as a hash join folds them:
-   * the cycle compare finds -0.0 equal to +0.0 and a NaN equal to every other NaN */
-  return qdata_hash_scan_value (dbval, UINT_MAX);
-}
-
-/*
  * qexec_connect_by_hash_from_valptr () - hash the user columns of the current
  *    val_list values (same source as dbvalp2 in qexec_compare_valptr_with_tuple)
  *  outptr_list(in):
  *  hash_out(out):
  *
- *  Note: must fold the same columns, in the same order, with the same formula
- *  as qexec_connect_by_hash_from_tuple; non-TYPE_CONSTANT columns are skipped
- *  exactly like qexec_compare_valptr_with_tuple skips them.
+ * Behavior:
+ *   - A row hashes as qexec_connect_by_hash_from_tuple () hashes its stored tuple: the same columns, in the same order,
+ *     combined the same way (mht_combinehash64 () of mht_valhash64 (), folded by mht_foldhash64_to_32 ()).
+ *   - The non-TYPE_CONSTANT columns are skipped, as qexec_compare_valptr_with_tuple () skips them.
  */
 static void
 qexec_connect_by_hash_from_valptr (OUTPTR_LIST * outptr_list, unsigned int *hash_out)
 {
   REGU_VARIABLE_LIST regulist;
   DB_VALUE *dbvalp;
-  unsigned int h = 0, col_hash;
+  UINT64 h = 0;
   int i = 0;
 
   regulist = outptr_list->valptrp;
@@ -30253,15 +30645,14 @@ qexec_connect_by_hash_from_valptr (OUTPTR_LIST * outptr_list, unsigned int *hash
       if (regulist->value.type == TYPE_CONSTANT)
 	{
 	  dbvalp = regulist->value.value.dbvalptr;
-	  col_hash = qexec_connect_by_hash_column (dbvalp);
-	  h = h * CONNECT_BY_HASH_MULTIPLIER + col_hash;
+	  h = mht_combinehash64 (h, mht_valhash64 (dbvalp));
 	}
 
       regulist = regulist->next;
       i++;
     }
 
-  *hash_out = h;
+  *hash_out = mht_foldhash64_to_32 (h);
 }
 
 /*
@@ -30285,8 +30676,9 @@ qexec_connect_by_bind_tuple (QFILE_TUPLE_RECORD * slot, QFILE_TUPLE tpl, const Q
  *  type_list(in):
  *  hash_out(out):
  *
- *  Note: deserialization mirrors qexec_compare_valptr_with_tuple so both hash
- *  paths produce the same value for equal tuples.
+ * Reason:
+ *   The columns are read as qexec_compare_valptr_with_tuple () reads them, so equal rows hash alike here and in
+ *   qexec_connect_by_hash_from_valptr ().
  */
 static int
 qexec_connect_by_hash_from_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD * tplrec,
@@ -30297,7 +30689,7 @@ qexec_connect_by_hash_from_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD 
   TP_DOMAIN *domp;
   int i = 0;
   bool copy, is_null;
-  unsigned int h = 0, col_hash;
+  UINT64 h = 0, col_hash;
 
   regulist = outptr_list->valptrp;
 
@@ -30319,21 +30711,21 @@ qexec_connect_by_hash_from_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD 
 	    }
 	  else
 	    {
-	      col_hash = qexec_connect_by_hash_column (&dbval);
+	      col_hash = mht_valhash64 (&dbval);
 
 	      if (copy || DB_NEED_CLEAR (&dbval))
 		{
 		  pr_clear_value (&dbval);
 		}
 	    }
-	  h = h * CONNECT_BY_HASH_MULTIPLIER + col_hash;
+	  h = mht_combinehash64 (h, col_hash);
 	}
 
       regulist = regulist->next;
       i++;
     }
 
-  *hash_out = h;
+  *hash_out = mht_foldhash64_to_32 (h);
 
   return NO_ERROR;
 }
@@ -33088,9 +33480,9 @@ qexec_gby_skip_run_types (THREAD_ENTRY * thread_p, GBY_SKIP_STATE * st, BUILDLIS
 	st->acc_domains[i]->value_dom != NULL ? st->acc_domains[i]->value_dom : &tp_Variable_domain;
       st->run_types.domp[col++] =
 	st->acc_domains[i]->value2_dom != NULL ? st->acc_domains[i]->value2_dom : &tp_Variable_domain;
-      st->run_types.domp[col++] = &tp_Integer_domain;
+      st->run_types.domp[col++] = &tp_Bigint_domain;
     }
-  st->run_types.domp[col++] = &tp_Integer_domain;
+  st->run_types.domp[col++] = &tp_Bigint_domain;
   assert (col == type_cnt);
   return NO_ERROR;
 }
@@ -34981,6 +35373,8 @@ qexec_plan_interpolation_sort_key (ANALYTIC_STATE * analytic_state, ANALYTIC_TYP
       subkey->use_cmp_dom = true;
       subkey->cmp_dom = func_p->sort_key_cmp_dom;
       subkey->cmp_conv = func_p->sort_key_conv;
+      /* the key compares in the interpolation domain, which the normalized key does not encode (CBRD-28357) */
+      qfile_sort_nk_limit (&analytic_state->key_info, func_p->sort_prefix_size);
       return;
     }
 }
@@ -39770,6 +40164,13 @@ qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xas
   int savepoint_used = 0;
   LOG_LSA lsa;
 
+  /* A remote MERGE with a local source sends the source rows to the remote, one MERGE each.
+   * There is no local target, so it must not enter the local MERGE path below. */
+  if (xasl->proc.merge.sink.is_remote)
+    {
+      return qexec_execute_remote_merge_source (thread_p, xasl, xasl_state);
+    }
+
   /* One scope around both halves runs them nested, so the halves take no statement-scoped lock and none of theirs is
    * given back inside the system operation below, whose abort would undo a stamp that no longer has its row lock.
    * A MERGE the client executes (a target with a trigger, a view, any MERGE without PT_MERGE_INFO_SERVER_OP) never
@@ -41340,12 +41741,12 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
       type_list.domp[value_count++] = proc->agg_hash_context->accumulator_domains[i]->value_dom;
       type_list.domp[value_count++] = proc->agg_hash_context->accumulator_domains[i]->value2_dom;
 
-      /* third one is integer counter */
-      type_list.domp[value_count++] = &tp_Integer_domain;
+      /* third one is the counter: a BIGINT, as qdata_save_agg_hentry_to_list () writes it */
+      type_list.domp[value_count++] = &tp_Bigint_domain;
     }
 
   /* register counter domain */
-  type_list.domp[value_count++] = &tp_Integer_domain;
+  type_list.domp[value_count++] = &tp_Bigint_domain;
 
   /* create sort key (the real keys are set by qexec_initialize_groupby_state) */
   qfile_init_empty_sort_key_info (&proc->agg_hash_context->sort_key);
@@ -41755,7 +42156,13 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
       params.size = host_var_count;
       params.vals = dbval_p;
 
-      list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, ent, &params, &cached_result);
+      /* the lookup makes this transaction a user of the entry, which keeps the entry and its list file while the
+       * statement reads them. No query entry records the entry, so neither xqmgr_end_query () nor
+       * qmgr_clear_trans_wakeup () ends that use: the lookup records it in xasl_state, and qexec_execute_query () ends
+       * it when the whole statement has finished (not when this XASL is cleared, which a parallel or cloned part of
+       * the statement may do while another part still reads the same entry). */
+      list_cache_entry_p =
+	qfile_lookup_list_cache_entry (thread_p, ent, &params, &cached_result, xasl_state->sub_cache_holders);
       if (cached_result && list_cache_entry_p)
 	{
 	  list_id = &list_cache_entry_p->list_id;

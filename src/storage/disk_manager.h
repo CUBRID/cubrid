@@ -94,6 +94,7 @@ struct disk_volmap_clone
 };
 
 extern int disk_manager_init (THREAD_ENTRY * thread_p, bool load_form_disk);
+extern int disk_stab_cache_load_all_volumes (THREAD_ENTRY * thread_p);
 extern void disk_manager_final (void);
 
 extern int disk_format_first_volume (THREAD_ENTRY * thread_p, const char *full_dbname, const char *dbcomments,
@@ -173,5 +174,10 @@ extern void disk_volheader_check_magic (THREAD_ENTRY * thread_p, const PAGE_PTR 
 #endif /* !NDEBUG */
 
 extern int disk_sectors_to_extend_npages (const int num_pages);
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+extern bool bridge_disk_stab_cache_is_ready (VOLID volid);
+extern DISK_ISVALID bridge_disk_is_page_sector_reserved_uncached (THREAD_ENTRY * thread_p, VOLID volid, PAGEID pageid);
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 #endif /* _DISK_MANAGER_H_ */
