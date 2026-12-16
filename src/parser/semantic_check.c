@@ -159,6 +159,7 @@ struct pt_fold_union_target
   PT_NODE *data_type;		/* its domain, copied from the operand column that tells it */
   bool explicit_coll;		/* a COLLATE of an operand gives it */
   int coll_id;			/* the collation of that COLLATE */
+  SEMAN_COMPATIBLE_INFO coll_info;	/* the column of that COLLATE (pt_get_compatible_info_from_node ()) */
 };
 static PT_NODE *pt_fold_union_internal (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD fold_as,
 					bool checked);
@@ -21421,6 +21422,35 @@ pt_fold_union_conform (PARSER_CONTEXT * parser, PT_NODE * node, PT_FOLD_UNION_TA
 				       target[i].data_type->info.data_type.dec_precision, target[i].data_type);
 	}
       else if (target[i].explicit_coll && PT_HAS_COLLATION (col->type_enum) && !PT_HAS_COLLATION_MODIFIER (col)
+	       && col->data_type != NULL && col->data_type->info.data_type.collation_id != target[i].coll_id)
+	{
+	  /* the collation inference runs only on the topmost set operation: an inner one that folds still has the
+	   * collation of its own column, which takes that of the COLLATE, as a set operation that does not fold
+	   * compares it (pt_apply_union_select_list_collation ()) */
+	  /* in the parser's memory: a cast it adds keeps it as its mark (etc) */
+	  SEMAN_COMPATIBLE_INFO *cinfo =
+	    (SEMAN_COMPATIBLE_INFO *) parser_alloc (parser, sizeof (SEMAN_COMPATIBLE_INFO));
+	  bool added = false;
+	  PT_NODE *next = col->next;
+
+	  if (cinfo == NULL)
+	    {
+	      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      return;
+	    }
+	  pt_get_compatible_info_from_node (col, cinfo);
+	  cinfo->coll_infer = target[i].coll_info.coll_infer;
+	  cast = pt_make_cast_with_compatible_info (parser, col, next, cinfo, &added);
+	  if (cast == NULL)
+	    {
+	      return;
+	    }
+	  if (!added && cast == col)
+	    {
+	      cast = NULL;
+	    }
+	}
+      else if (target[i].explicit_coll && PT_HAS_COLLATION (col->type_enum) && !PT_HAS_COLLATION_MODIFIER (col)
 	       && col->data_type != NULL && col->data_type->info.data_type.collation_id == target[i].coll_id
 	       && !(col->node_type == PT_EXPR && col->info.expr.op == PT_CAST))
 	{
@@ -21521,6 +21551,7 @@ pt_fold_union_targets (PARSER_CONTEXT * parser, PT_NODE * union_node, int *cnt)
 		{
 		  target[i].explicit_coll = true;
 		  target[i].coll_id = info.coll_infer.coll_id;
+		  target[i].coll_info = info;
 		  break;
 		}
 	    }
@@ -21534,10 +21565,8 @@ pt_fold_union_targets (PARSER_CONTEXT * parser, PT_NODE * union_node, int *cnt)
 /*
  * pt_fold_union_internal - pt_fold_union (), for a set operation whose checks are done (checked) or not
  *
- *  Note: a checked set operation (pt_semantic_check_local (), CBRD-29062) has its operands typed and their collations
- *	  inferred: the node it folds to is conformed to its columns once (pt_fold_union_conform ()), and when that
- *	  node is a later operand it is folded into a SELECT from a derived table of it, whose columns are those of the
- *	  set operation and not attributes of the operand's class, as a set operation's columns are not.
+ *  Note: a checked set operation (pt_semantic_check_local (), CBRD-29062) has its operands typed, and the node it
+ *	  folds to is conformed to its columns once (pt_fold_union_conform ()).
  */
 static PT_NODE *
 pt_fold_union_internal (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD fold_as, bool checked)
@@ -21690,8 +21719,7 @@ pt_fold_union_internal (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT
 		       && pt_orderby_matches_select_list (parser, union_node->info.query.order_by, select_list, false)
 		       && pt_fold_union_collation (parser, active, empty_list, false, &cinfo, &cinfo_cnt));
       as_derived = (PT_IS_QUERY_NODE_TYPE (active->node_type)
-		    && (keep_distinct || pt_fold_union_needs_derived (union_node, active)
-			|| (checked && fold_as == STATEMENT_SET_FOLD_AS_ARG2 && !PT_IS_VALUE_QUERY (active))));
+		    && (keep_distinct || pt_fold_union_needs_derived (union_node, active)));
 
       if (cinfo != NULL)
 	{
