@@ -481,5 +481,6 @@ main (int argc, char **argv)
 {
   struct rlimit no_core = {0, 0};
   setrlimit (RLIMIT_CORE, &no_core);	// the tests kill the server: no core files
+  server_environment::instance ().crashes_expected = true;
   return fold_test::run_all (argc, argv, new server_environment ("funit", root::SESSION_PARAMETERS, brokers));
 }

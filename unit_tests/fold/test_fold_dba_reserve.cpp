@@ -298,6 +298,7 @@ TEST_F (FoldDbaReserve, ServerKilledWhileConnectionWaitsTurnsWaiterAway)
     {
       ASSERT_NO_FATAL_FAILURE (R ().start_server ());
     }
+  R ().note_server (R ().db);
   EXPECT_TRUE (wait_for ([] { return R ().csql ({"-c", "select 1"}, "").status == 0; }, 15));
 }
 

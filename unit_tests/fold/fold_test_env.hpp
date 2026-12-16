@@ -128,6 +128,7 @@ namespace fold_test
       std::map<std::string, std::string> server_extra;	// added to the environment of the server
       bool foreign = false;	// a root over another install: see create_over
       std::vector<std::string> wrap;	// put before every command line of this root (a namespace to run in)
+      bool crashes_expected = false;	// its tests crash its programs on purpose: no crash check at the end
 
       // Builds the root and creates the database. extra_conf: lines added to [common].
       // directory_stem: the root's directory name when it is not the database's (two roots of one database name).
@@ -190,6 +191,7 @@ namespace fold_test
 	const auto started = run ({"cubrid", "server", "start", db}, "", 120, fs::path (), server_extra);
 	ASSERT_EQ (started.status, 0) << started.output;
 	ASSERT_GT (server_pid (), 0) << started.output;
+	note_server (db);
       }
 
       // A root over another install (an earlier release as the far end of a link): its own cubrid_port_id and
@@ -225,10 +227,19 @@ namespace fold_test
 	const auto started = run ({"cubrid", "server", "start", name}, "", 120, fs::path (), server_extra);
 	ASSERT_EQ (started.status, 0) << started.output;
 	ASSERT_GT (server_pid_of (name), 0) << started.output;
+	note_server (name);
+      }
+
+      // The server of `name` now is the one the test expects at its stop (one cub_master started again after a kill
+      // of the test's own).
+      void note_server (const std::string &name)
+      {
+	m_started[name] = server_pid_of (name);
       }
 
       void stop_server_of (const std::string &name)
       {
+	expect_same_server (name);
 	const auto stopped = run ({"cubrid", "server", "stop", name}, "", 120);
 	EXPECT_EQ (stopped.status, 0) << stopped.output;
       }
@@ -277,6 +288,7 @@ namespace fold_test
       void stop_server ()
       {
 	EXPECT_GT (server_pid (), 0) << "the server is gone before its stop";
+	expect_same_server (db);
 	const auto stopped = run ({"cubrid", "server", "stop", db}, "", 120);
 	EXPECT_EQ (stopped.status, 0) << stopped.output;
       }
@@ -351,6 +363,13 @@ namespace fold_test
 
       void destroy ()
       {
+	// A program of this root that crashed wrote its record (er_print_crash_callstack), also when its cub_master
+	// started the server again and the test's statements went on.
+	std::error_code none;
+	for (const auto &record : fs::directory_iterator (dir / "log" / "coredump", none))
+	  {
+	    EXPECT_TRUE (crashes_expected) << "a program of " << dir << " crashed: " << read_file (record.path ());
+	  }
 	destroy_processes ();
 	remove_broker_memory ();
 	// No program of this root is left and none comes back (a server its cub_master starts again): watched until
@@ -645,6 +664,22 @@ namespace fold_test
 
     private:
       bool m_broker = false;
+      std::map<std::string, pid_t> m_started;	// the server of each database its start left
+
+      // A server that died is started again by its cub_master (auto_restart_server) under another pid, and the
+      // statements after it pass: the only sign of a crash that wrote no record (SIGKILL, a stack overflow).
+      void expect_same_server (const std::string &name)
+      {
+	const auto started = m_started.find (name);
+	const pid_t now = server_pid_of (name);
+	if (started != m_started.end () && now > 0)
+	  {
+	    EXPECT_TRUE (crashes_expected || now == started->second)
+		<< "the server of " << name << " is " << now << ", not " << started->second
+		<< " its start left: its cub_master started it again after it died";
+	  }
+	m_started.erase (name);
+      }
 
       // A process of this root: its environment names the root as CUBRID.
       pid_t find_process (const std::string &program) const
