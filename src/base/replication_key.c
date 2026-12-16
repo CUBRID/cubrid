@@ -194,7 +194,7 @@ repl_key_put_bytes (repl_key_buffer * b, const char *bytes, int size)
 }
 
 /*
- * repl_key_put_domain() - append a domain chain by its definition alone
+ * repl_key_put_domain_chain() - append a domain chain by its definition alone
  *   return: true on success, false on error (er_set)
  *   b(in/out): output buffer
  *   domain(in): first domain of the chain to serialize
@@ -203,10 +203,11 @@ repl_key_put_bytes (repl_key_buffer * b, const char *bytes, int size)
  *	 domain, element domains, enum labels or JSON schema: or_pack_domain writes an element domain the cache holds
  *	 as a cache index, and an enum label or a JSON schema of 255 bytes or more compressed when
  *	 enable_string_compression is on. The element domains are then appended by this function, and the enum labels
- *	 and the JSON schema as their uncompressed text.
+ *	 and the JSON schema as their uncompressed text. A MIDXKEY domain is refused, as its packed form needs its
+ *	 element domains.
  */
 static bool
-repl_key_put_domain (repl_key_buffer * b, const TP_DOMAIN * domain)
+repl_key_put_domain_chain (repl_key_buffer * b, const TP_DOMAIN * domain)
 {
   int count = 0;
   for (const TP_DOMAIN * d = domain; d != NULL; d = d->next)
@@ -221,6 +222,12 @@ repl_key_put_domain (repl_key_buffer * b, const TP_DOMAIN * domain)
 
   for (const TP_DOMAIN * d = domain; d != NULL; d = d->next)
     {
+      if (TP_DOMAIN_TYPE (d) == DB_TYPE_MIDXKEY)
+	{
+	  repl_key_invalid ();
+	  return false;
+	}
+
       TP_DOMAIN alone = *d;
       alone.built_in_index = 0;
       alone.next = NULL;
@@ -286,12 +293,32 @@ repl_key_put_domain (repl_key_buffer * b, const TP_DOMAIN * domain)
 	    }
 	}
 
-      if (!repl_key_put_domain (b, d->setdomain))
+      if (!repl_key_put_domain_chain (b, d->setdomain))
 	{
 	  return false;
 	}
     }
 
+  return true;
+}
+
+/*
+ * repl_key_put_domain() - append a domain chain prefixed with the length of its bytes
+ *   return: true on success, false on error (er_set)
+ *   b(in/out): output buffer
+ *   domain(in): domain to serialize
+ * Note: The length lets repl_key_is_valid step over the domain without reading it.
+ */
+static bool
+repl_key_put_domain (repl_key_buffer * b, const TP_DOMAIN * domain)
+{
+  int length_offset = b->length;
+  if (!repl_key_put_int (b, 0) || !repl_key_put_domain_chain (b, domain))
+    {
+      return false;
+    }
+
+  OR_PUT_INT (b->data + length_offset, b->length - length_offset - OR_INT_SIZE);
   return true;
 }
 

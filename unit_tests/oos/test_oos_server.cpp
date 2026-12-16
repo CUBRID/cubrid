@@ -1426,6 +1426,34 @@ TEST (OosServerTest, LayoutDigestDescribesEnumLabelByItsText)
   EXPECT_NE (pack_one_column_layout (&enum_domain), bytes);
 }
 
+/* An RK descriptor packed with an enum column passes the check the slave runs before it compares digests. */
+TEST (OosServerTest, ReplicationKeyWithEnumColumnMatchesItsDigest)
+{
+  const std::string label (300, 'k');
+  DB_ENUM_ELEMENT element;
+  memset (&element, 0, sizeof (element));
+  DB_SET_ENUM_ELEM_SHORT (&element, 1);
+  DB_SET_ENUM_ELEM_STRING (&element, const_cast<char *> (label.c_str ()));
+  DB_SET_ENUM_ELEM_STRING_SIZE (&element, (int) label.size ());
+
+  TP_DOMAIN enum_domain = *tp_domain_resolve_default (DB_TYPE_ENUMERATION);
+  enum_domain.built_in_index = 0;
+  DOM_SET_ENUM (&enum_domain, &element, 1);
+
+  REPL_KEY_COLUMN columns[] =
+  {
+    { 0, "k", &enum_domain, 0, 1 },
+    { 1, "i", tp_domain_resolve_default (DB_TYPE_INTEGER), 0, 1 }
+  };
+  char *data = NULL;
+  int length = 0;
+  ASSERT_EQ (repl_key_pack ("pk_t", BTREE_PRIMARY_KEY, 2, columns, &data, &length), NO_ERROR);
+  char digest[REPL_KEY_DIGEST_SIZE];
+  repl_key_digest (data, length, digest);
+  EXPECT_TRUE (repl_key_matches_digest (digest, REPL_KEY_DIGEST_SIZE, data, length));
+  free_and_init (data);
+}
+
 TEST (OosServerTest, ReplicaFixupRejectsInsufficientOids)
 {
   const OID class_oid = find_db_user_class_oid ();
