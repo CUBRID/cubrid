@@ -54,9 +54,7 @@ cubmem::block pack_data_block (Args &&... args)
 //////////////////////////////////////////////////////////////////////////
 using xs_callback_func = std::function <int (cubmem::block &)>;
 
-// check_preexisting_error: false to hand the reply to func even if the transaction is interrupted
-//                          or an error is already set
-int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &func, bool check_preexisting_error);
+int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &func);
 int xs_callback_send (cubthread::entry *thread_p, const cubmem::extensible_block &mem);
 void xs_callback_begin_wait (cubthread::entry *thread_p);
 void xs_callback_end_wait (cubthread::entry *thread_p);
@@ -68,18 +66,20 @@ int xs_callback_send_args (cubthread::entry *thread_p, Args &&... args)
   return xs_callback_send (thread_p, b);
 }
 
+/* counts a callback sent without waiting for the client, and asserts that such callbacks do not pile up */
+void xs_callback_note_one_way (cubthread::entry *thread_p);
+
 /* the client must not request the server while handling this: the request would wait until the one sending this
- * next waits for the client or ends. CHANGE_RIGHTS (CBRD-27782) and ARG_PREPARE (VOBJ fixup) still may; the client
- * checks METHOD_REQUEST_END only */
+ * next waits for the client or ends. ARG_PREPARE (VOBJ fixup) still may; the client checks METHOD_REQUEST_END only */
 template <typename ... Args>
 int xs_callback_send_no_receive (cubthread::entry *thread_p, Args &&... args)
 {
+  xs_callback_note_one_way (thread_p);
   return xs_callback_send_args (thread_p, std::forward<Args> (args)...);
 }
 
 template <typename ... Args>
-int xs_callback_send_and_receive (cubthread::entry *thread_p, const xs_callback_func &func,
-				  bool check_preexisting_error, Args &&... args)
+int xs_callback_send_and_receive (cubthread::entry *thread_p, const xs_callback_func &func, Args &&... args)
 {
   const cubmem::extensible_block b = pack_data (std::forward<Args> (args)...);
   int error_code;
@@ -88,7 +88,7 @@ int xs_callback_send_and_receive (cubthread::entry *thread_p, const xs_callback_
   error_code = xs_callback_send (thread_p, b);
   if (error_code == NO_ERROR)
     {
-      error_code = xs_callback_receive (thread_p, func, check_preexisting_error);
+      error_code = xs_callback_receive (thread_p, func);
     }
   xs_callback_end_wait (thread_p);
 

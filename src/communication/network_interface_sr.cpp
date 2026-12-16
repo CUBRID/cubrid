@@ -8163,14 +8163,13 @@ sct_check_rep_dir (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
  *
  *   area(in):
  *   datasize(in):
- *   check_preexisting_error (in): false to return the data even if the transaction is interrupted
  *
  * NOTE:
  */
 int
-xs_receive_data_from_client (THREAD_ENTRY *thread_p, char **area, int *datasize, bool check_preexisting_error)
+xs_receive_data_from_client (THREAD_ENTRY *thread_p, char **area, int *datasize)
 {
-  return xs_receive_data_from_client_with_timeout (thread_p, area, datasize, -1, check_preexisting_error);
+  return xs_receive_data_from_client_with_timeout (thread_p, area, datasize, -1);
 }
 
 /*
@@ -8181,14 +8180,11 @@ xs_receive_data_from_client (THREAD_ENTRY *thread_p, char **area, int *datasize,
  *   area(in):
  *   datasize(in):
  *   timeout (in):
- *   check_interrupt (in): false to return the data even if the transaction is interrupted. The interrupt is left
- *                         set, to be caught by the next check.
  *
  * NOTE:
  */
 int
-xs_receive_data_from_client_with_timeout (THREAD_ENTRY *thread_p, char **area, int *datasize, int timeout,
-    bool check_interrupt)
+xs_receive_data_from_client_with_timeout (THREAD_ENTRY *thread_p, char **area, int *datasize, int timeout)
 {
   unsigned int rid;
   int rc = 0;
@@ -8213,7 +8209,7 @@ xs_receive_data_from_client_with_timeout (THREAD_ENTRY *thread_p, char **area, i
       return ER_FAILED;
     }
 
-  if (check_interrupt && logtb_is_interrupted (thread_p, false, &continue_checking))
+  if (logtb_is_interrupted (thread_p, false, &continue_checking))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
       return ER_FAILED;
@@ -9149,7 +9145,7 @@ xlog_get_page_request_with_reply (THREAD_ENTRY *thread_p, LOG_PAGEID *fpageid_pt
   int remote_error;
 
   /* Obtain success message from the client, without blocking the server. */
-  error = xs_receive_data_from_client_with_timeout (thread_p, &reply, &reply_size, timeout, true);
+  error = xs_receive_data_from_client_with_timeout (thread_p, &reply, &reply_size, timeout);
   if (error != NO_ERROR)
     {
       if (reply)
@@ -9169,7 +9165,8 @@ xlog_get_page_request_with_reply (THREAD_ENTRY *thread_p, LOG_PAGEID *fpageid_pt
   *fpageid_ptr = first_pageid;
   *mode_ptr = (LOGWR_MODE) mode;
 
-  er_log_debug (ARG_FILE_LINE, "xlog_get_page_request_with_reply, " "fpageid(%lld), mode(%s)\n", first_pageid,
+  er_log_debug (ARG_FILE_LINE, "xlog_get_page_request_with_reply, " "fpageid(%lld), mode(%s)\n",
+		(long long) first_pageid,
 		mode == LOGWR_MODE_SYNC ? "sync" : (mode == LOGWR_MODE_ASYNC ? "async" : "semisync"));
   return (remote_error != NO_ERROR) ? remote_error : error;
 }
@@ -9235,6 +9232,10 @@ sbtree_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_unpack_btid (request, &stat_info.btid);
   assert_release (!BTID_IS_NULL (&stat_info.btid));
 
+  /* the reply packs these whatever btree_get_stats () returns; a failure must not send stack bytes */
+  stat_info.leafs = 0;
+  stat_info.pages = 0;
+  stat_info.height = 0;
   stat_info.keys = 0;
   stat_info.pkeys_size = 0;	/* do not request pkeys info */
   stat_info.pkeys = NULL;
@@ -10350,6 +10351,8 @@ ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
@@ -10539,6 +10542,8 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
@@ -10587,6 +10592,8 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* send no data on failure: css_send_reply_and_data_to_client requires a buffer to come with its size */
+      free_and_init (new_path);
     }
   else
     {
@@ -12473,6 +12480,7 @@ sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   load_session *session = NULL;
   int error_code = session_get_load_session (thread_p, session);
   std::vector < const cubload::class_entry * >class_entries;
+  std::vector < OID > class_oids;
 
   if (error_code != NO_ERROR)
     {
@@ -12489,13 +12497,29 @@ sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
 
   session->get_class_registry ().get_all_class_entries (class_entries);
 
+  /* With --repartitioning, several class names of the object file may be loaded into one class: update it once. */
   for (const cubload::class_entry *class_entry:class_entries)
     {
-      if (!class_entry->is_ignored ())
+      bool is_listed = false;
+
+      if (class_entry->is_ignored ())
 	{
-	  oid_cnt++;
+	  continue;
+	}
+      for (const OID &class_oid:class_oids)
+	{
+	  if (OID_EQ (&class_oid, &class_entry->get_class_oid ()))
+	    {
+	      is_listed = true;
+	      break;
+	    }
+	}
+      if (!is_listed)
+	{
+	  class_oids.push_back (class_entry->get_class_oid ());
 	}
     }
+  oid_cnt = (int) class_oids.size ();
 
   /* start packing result */
   /* buffer_size is (int:number of OIDs) + size of packed OIDs */
@@ -12508,13 +12532,9 @@ sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
       goto end;
     }
   ptr = or_pack_int (buffer, oid_cnt);
-  for (const cubload::class_entry *class_entry:class_entries)
+  for (OID &class_oid:class_oids)
     {
-      if (!class_entry->is_ignored ())
-	{
-	  OID *class_oid = const_cast < OID * > (&class_entry->get_class_oid ());
-	  ptr = or_pack_oid (ptr, class_oid);
-	}
+      ptr = or_pack_oid (ptr, &class_oid);
     }
 
 end:
@@ -13647,7 +13667,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
   ptr = or_unpack_int64 (request, &input_time);
   //if scdc_find_lsa() is called more than once, it should pause running cdc_loginfo_producer_execute() thread
 
-  cdc_log ("%s : input time (%lld)", __func__, input_time);
+  cdc_log ("%s : input time (%lld)", __func__, (long long) input_time);
 
   error_code = cdc_find_lsa (thread_p, &input_time, &start_lsa);
   if (error_code == NO_ERROR || error_code == ER_CDC_ADJUSTED_LSA)
@@ -13678,7 +13698,7 @@ scdc_find_lsa (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
       or_pack_int64 (ptr, input_time);
 
       cdc_log ("%s : reply contains start lsa (%lld|%d), output time (%lld)", __func__, LSA_AS_ARGS (&start_lsa),
-	       input_time);
+	       (long long) input_time);
 
       (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 

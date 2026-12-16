@@ -427,11 +427,6 @@ enum METHOD_CALLBACK_RESPONSE
   METHOD_CALLBACK_GET_SQL_SEMANTICS = 100,
   METHOD_CALLBACK_GET_GLOBAL_SEMANTICS = 101,
 
-  // AUTH
-  // METHOD_CALLBACK_CHANGE_RIGHTS = 200,
-  // it is retired and replaced with METHOD_CALLBACK_CHANGE_EXEC_RIGHTS because
-  // the CAS answered it with nothing, so a refused switch went unnoticed
-
   // CLASS ACCESS
   METHOD_CALLBACK_GET_CODE_ATTR = 201,
   METHOD_CALLBACK_GET_CODE_BY_NAME = 202,
@@ -439,8 +434,9 @@ enum METHOD_CALLBACK_RESPONSE
   // runtime EXECUTE authorization check for a directly-called PL/CSQL routine/package member
   METHOD_CALLBACK_CHECK_EXECUTE_AUTH = 203,
 
-  // push/pop the execution rights around a call of a PL/CSQL routine, so that the
-  // callee's body runs with its own owner's rights rather than the caller's
+  // push/pop the execution rights around a direct call of a PL/CSQL routine, so that the
+  // callee's body runs with its own owner's rights rather than the caller's. The PL server sends
+  // it to the server, which changes the rights its callbacks carry and sends nothing to the client
   METHOD_CALLBACK_CHANGE_EXEC_RIGHTS = 204
 };
 

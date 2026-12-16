@@ -541,6 +541,7 @@ static UTIL_ARG_MAP ua_Load_Option_Map[] = {
   {LOAD_NO_USER_SPECIFIED_NAME_S, {ARG_BOOLEAN}, {0}},
   {LOAD_SCHEMA_FILE_LIST_S, {ARG_STRING}, {0}},
   {LOAD_NO_LOGGING_INDEX_S, {ARG_BOOLEAN}, {0}},
+  {LOAD_REPARTITIONING_S, {ARG_STRING}, {0}},
   {0, {0}, {0}}
 };
 
@@ -568,6 +569,8 @@ static GETOPT_LONG ua_Load_Option[] = {
   {LOAD_NO_USER_SPECIFIED_NAME_L, 0, 0, LOAD_NO_USER_SPECIFIED_NAME_S},
   {LOAD_SCHEMA_FILE_LIST_L, 1, 0, LOAD_SCHEMA_FILE_LIST_S},
   {LOAD_NO_LOGGING_INDEX_L, 0, 0, LOAD_NO_LOGGING_INDEX_S},
+  /* the table list is optional, and given only as --repartitioning=LIST */
+  {LOAD_REPARTITIONING_L, 2, 0, LOAD_REPARTITIONING_S},
   {0, 0, 0, 0}
 };
 

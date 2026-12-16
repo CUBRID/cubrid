@@ -195,23 +195,22 @@ method_dispatch (packing_unpacker &unpacker)
 
 #if !defined (SERVER_MODE)
 /*
- * method_is_direct_call_callback () - whether the request is one of those around running a routine or a direct call
- *   return: true for METHOD_CALLBACK_CHANGE_EXEC_RIGHTS, METHOD_CALLBACK_CHECK_EXECUTE_AUTH and
- *           METHOD_CALLBACK_GET_CODE_BY_NAME
+ * method_is_direct_call_callback () - whether the request is one of those around a direct call
+ *   return: true for METHOD_CALLBACK_CHECK_EXECUTE_AUTH and METHOD_CALLBACK_GET_CODE_BY_NAME
  *   unpacker(in): the request, which is not consumed
  *
- * Note: The server switches the execution rights before and after it runs a routine, and a PL/CSQL routine checks
- *       the EXECUTE authorization and gets the code of the routine it calls directly. So these requests for a routine
- *       called from a query are one level deeper than that query. They only read the catalog and run no routine,
- *       so they do not nest any further, and the server limits the nesting of routines on its own
- *       (cubpl::session::create_and_push_stack ()). So they are let through the recursion depth check, or the
- *       deepest routine allowed could not run, nor call another routine directly.
+ * Note: A PL/CSQL routine checks the EXECUTE authorization and gets the code of the routine it calls directly. So
+ *       these requests for a routine called from a query are one level deeper than that query. They only read the
+ *       catalog and run no routine, so they do not nest any further, and the server limits the nesting of routines
+ *       on its own (cubpl::session::create_and_push_stack ()). So they are let through the recursion depth check, or
+ *       the deepest routine allowed could not run, nor call another routine directly.
  */
 static bool
 method_is_direct_call_callback (packing_unpacker &unpacker)
 {
   packing_unpacker peeker (unpacker.get_curr_ptr (), (size_t) (unpacker.get_buffer_end () - unpacker.get_curr_ptr ()));
   cubmethod::header header (peeker);
+  std::string auth;
   int code;
 
   if (header.command != METHOD_REQUEST_CALLBACK)
@@ -219,9 +218,10 @@ method_is_direct_call_callback (packing_unpacker &unpacker)
       return false;
     }
 
+  /* the rights the callback runs with come before its code */
+  peeker.unpack_string (auth);
   peeker.unpack_int (code);
-  return (code == METHOD_CALLBACK_CHANGE_EXEC_RIGHTS || code == METHOD_CALLBACK_CHECK_EXECUTE_AUTH
-	  || code == METHOD_CALLBACK_GET_CODE_BY_NAME);
+  return (code == METHOD_CALLBACK_CHECK_EXECUTE_AUTH || code == METHOD_CALLBACK_GET_CODE_BY_NAME);
 }
 
 /*
@@ -246,6 +246,16 @@ method_dispatch_internal (packing_unpacker &unpacker)
 #if !defined (NDEBUG)
       tran_set_in_no_reply_callback (header.command == METHOD_REQUEST_END);
 #endif
+      /* a C method runs as the user of the request, not as the routine a callback last ran for */
+      if (header.command == METHOD_REQUEST_ARG_PREPARE || header.command == METHOD_REQUEST_INVOKE)
+	{
+	  cubmethod::callback_rights_scope *scope = cubmethod::callback_rights_scope::innermost ();
+	  if (scope != nullptr)
+	    {
+	      (void) scope->switch_to (std::string ());
+	    }
+	}
+
       switch (header.command)
 	{
 	case METHOD_REQUEST_ARG_PREPARE:
@@ -258,10 +268,14 @@ method_dispatch_internal (packing_unpacker &unpacker)
 	  AU_RESTORE (save_auth);
 	  break;
 	case METHOD_REQUEST_CALLBACK:
+	{
+	  std::string auth;
+	  unpacker.unpack_string (auth);
 	  AU_SAVE_AND_ENABLE (save_auth);
-	  error = cubmethod::get_callback_handler()->callback_dispatch (unpacker);
+	  error = cubmethod::get_callback_handler()->callback_dispatch (unpacker, auth);
 	  AU_RESTORE (save_auth);
-	  break;
+	}
+	break;
 	case METHOD_REQUEST_END:
 	{
 	  std::vector <int> handlers;

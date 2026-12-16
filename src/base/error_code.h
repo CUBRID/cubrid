@@ -1831,6 +1831,7 @@
 #define ER_SENSITIVITY_LABEL_NOT_ALLOWED            -1416
 
 #define ER_TM_FAILED_STMT_NOT_UNDONE                -1418
+#define ER_QUERY_REPLACE_NOTICE                     -1419
 
 #define ER_AU_LOGIN_METHOD_NOT_ALLOWED_ON_BROKER    -1420
 #define ER_SES_SESSION_RENEWED                      -1421
@@ -1853,25 +1854,28 @@
 
 #define ER_CDC_OOS_VALUE_NOT_IN_LOG                 -1434
 #define ER_BO_COPY_VACUUM_INCOMPLETE                -1435
+#define ER_HEAP_OOS_CHECK_BAD_REFERENCE             -1436
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1437
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1438
 
-#define ER_PKG_ALREADY_EXIST                        -1436
-#define ER_PKG_BODY_ALREADY_EXIST                   -1437
-#define ER_PKG_NOT_EXIST                            -1438
-#define ER_PKG_BODY_NOT_EXIST                       -1439
-#define ER_PKG_COMPILE_ERROR                        -1440
-#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1441
-#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1442
-#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1443
-#define ER_PKG_DUPLICATE_NAME                       -1444
+#define ER_PKG_ALREADY_EXIST                        -1439
+#define ER_PKG_BODY_ALREADY_EXIST                   -1440
+#define ER_PKG_NOT_EXIST                            -1441
+#define ER_PKG_BODY_NOT_EXIST                       -1442
+#define ER_PKG_COMPILE_ERROR                        -1443
+#define ER_PKG_DDL_NOT_ALLOWED_PRIVILEGES           -1444
+#define ER_PKG_DROP_NOT_ALLOWED_SYSTEM_GENERATED    -1445
+#define ER_PKG_PROC_UNIQ_NAME_TOO_LONG              -1446
+#define ER_PKG_DUPLICATE_NAME                       -1447
 
-#define ER_SP_NOT_EXIST_2                           -1445
+#define ER_SP_NOT_EXIST_2                           -1448
 
-#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1446
-#define ER_SP_AMBIGUOUS_NAME                        -1447
-#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1448
-#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1449
+#define ER_SP_PKG_ROUTINE_NOT_ALLOWED               -1449
+#define ER_SP_AMBIGUOUS_NAME                        -1450
+#define ER_PKG_CREATE_NOT_ALLOWED_SYSTEM_GENERATED  -1451
+#define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1452
 
-#define ER_LAST_ERROR                               -1450
+#define ER_LAST_ERROR                               -1453
 
 /*
  * CAUTION!

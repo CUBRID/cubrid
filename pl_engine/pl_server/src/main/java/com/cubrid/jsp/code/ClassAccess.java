@@ -128,8 +128,8 @@ public class ClassAccess {
     // Push/pop the execution rights around a direct call of an external PL/CSQL routine.
     //
     // A routine called through the server runs with its own owner's rights; a routine called
-    // directly would otherwise inherit the caller's. The server relays this to the CAS, which keeps
-    // a stack of users, so a push and its matching pop nest correctly.
+    // directly would otherwise inherit the caller's. The server keeps a stack of the rights that the
+    // callbacks of the call carry, so a push and its matching pop nest correctly.
     public static void pushExecRights(String ownerName) throws Exception {
         if (ownerName == null || ownerName.isEmpty()) {
             throw new IllegalArgumentException(
@@ -167,7 +167,7 @@ public class ClassAccess {
         ByteBuffer payload = unpacker.unpackBuffer();
         unpacker.setBuffer(payload);
 
-        // the CAS answers with the error code of the switch (0 on success)
+        // the server answers with the error code of the switch (0 on success)
         int errorCode = unpacker.unpackInt();
         if (errorCode != 0) {
             throw new RuntimeException(

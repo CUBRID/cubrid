@@ -1546,7 +1546,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
 1417 Unused error code.
 1418 The transaction was rolled back instead of committed, because a statement of it failed with error %1$d after its changes had been made, and they could not be undone.
-1419 Unused error code.
+1419 %1$s
 
 1420 The login method cannot be called through a broker.
 
@@ -1580,24 +1580,30 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1435 Database %1$s was not copied: its stand-alone vacuum stopped before it processed the whole log, and the copy, which starts with a new log, would lose the work left in it. Check the vacuum error in the error log and run copydb again.
 
-1436 Package "%1$s" already exists.
-1437 Package Body "%1$s" already exists.
-1438 Package "%1$s" does not exist.
-1439 Package Body "%1$s" does not exist.
-1440 Package compile error: %1$s
-1441 The owner or a member of DBA group can %1$s a package.
-1442 Dropping a system generated package is not allowed.
-1443 Package procedure's unique name must be shorter than 255 bytes.
-1444 Duplicate package name '%1$s' in the name list.
+1436 Object %1$d|%2$d|%3$d of class %4$s references a broken out-of-row storage (OOS) value: %5$s.
 
-1445 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+1437 The out-of-row storage (OOS) value chain at head OOS OID %1$d|%2$d|%3$d (value length %4$d) in OOS file %5$d|%6$d of class %7$s is not referenced by any record.
 
-1446 %1$s cannot be applied to package routine '%2$s'.
-1447 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
-1448 Creating a system generated package or its body is not allowed.
-1449 Altering a system generated package is not allowed.
+1438 The check for out-of-row storage (OOS) value chains that no record references was skipped: %1$s.
 
-1450 Last Error
+1439 Package "%1$s" already exists.
+1440 Package Body "%1$s" already exists.
+1441 Package "%1$s" does not exist.
+1442 Package Body "%1$s" does not exist.
+1443 Package compile error: %1$s
+1444 The owner or a member of DBA group can %1$s a package.
+1445 Dropping a system generated package is not allowed.
+1446 Package procedure's unique name must be shorter than 255 bytes.
+1447 Duplicate package name '%1$s' in the name list.
+
+1448 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+
+1449 %1$s cannot be applied to package routine '%2$s'.
+1450 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1451 Creating a system generated package or its body is not allowed.
+1452 Altering a system generated package is not allowed.
+
+1453 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

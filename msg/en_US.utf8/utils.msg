@@ -533,7 +533,11 @@ valid options:\n\
                                  This behavior may be conditionally disabled.\n\
       --schema-file-list=FILE    The content of this file is a list of schema file names to be used in loaddb.\n\
                                  loaddb is executed sequentially from the top.\n\
-                                 WARNING: Cannot be used with the -s option.\n
+                                 WARNING: Cannot be used with the -s option.\n\
+      --repartitioning[=LIST]    load the rows of a partition of the data file into its table of the database,\n\
+                                 which routes them to its own partitions; for all tables, or only for the\n\
+                                 comma separated tables and partition names (TABLE__p__PARTITION) of LIST,\n\
+                                 given as --repartitioning=LIST\n
 
 
 128 The object file was written in a binary format this build cannot read: format version %1$d, %2$d bit, byte order %3$d, while this build reads format version %4$d or %5$d, %6$d bit, byte order %7$d.\n
@@ -1235,6 +1239,7 @@ $set 53 MSGCAT_UTIL_SET_RESTORESLAVE
 21 Database restore has been completed. But failed to initialize applyinfo. (db_creation_time='%1$s', pageid=%2$lld, offset=%3$d)\n
 22 The database name or the host name was not configured for HA.\n
 23 Wrong value '%1$s' for state of backup source node.\n
+24 Warning: db_ha_apply_info has no row for the master '%1$s'. applylogdb will start from the end of the copied log, and the changes the master made between the backup and that point will not be applied.\n
 60 \
 restoreslave: Restore a slave database.\n\
 usage: %1$s restoreslave [OPTION] database-name\n\

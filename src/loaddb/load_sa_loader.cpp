@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_set>
 #if defined (WINDOWS)
 #include <io.h>
 #else
@@ -74,6 +75,9 @@
 #include "utility.h"
 #include "work_space.h"
 #include "schema_system_catalog_constants.h"
+
+#include <algorithm>
+#include <string>
 
 #if !defined(SA_MODE)
 #error Does not belong to SA_MODE
@@ -429,6 +433,7 @@ struct ldr_context
 
   int64_t inst_count;		/* Instance count for this class */
   int64_t inst_total;		/* Total instance count */
+  int64_t flush_ignored;	/* Instances of this class counted in inst_total that the server did not store */
   int inst_num;			/* Instance id of current instance */
 
   int flush_total;		/* Total number of flushes performed */
@@ -527,6 +532,22 @@ static int64_t Total_objects = 0;
 static int64_t Last_committed_line = 0;
 static int Total_fails = 0;
 static int64_t Total_objects_loaded = 0;	/* The number of objects inserted if an interrupted occurred. */
+static int64_t Last_committed_objects = 0;	/* The number of objects stored by the last periodic commit */
+
+/*
+ * Flush_ignored_objects
+ *    Objects counted in Total_objects that the server did not store because their flush error was on the
+ *    --error-control-file list. Total_objects counts an object when it is created in the workspace, before the
+ *    flush, so this is subtracted from it.
+ */
+static int64_t Flush_ignored_objects = 0;
+
+/*
+ * ldr_Reserved_mops
+ *    Objects a forward reference created whose line has not been read yet. They are not counted in Total_objects,
+ *    so the flush of one whose error is ignored is not subtracted either.
+ */
+static std::unordered_set<MOP> ldr_Reserved_mops;
 
 /*
  * ldr_post_commit_handler
@@ -691,6 +712,10 @@ static void idmap_final (void);
 static int idmap_grow (int size);
 static int ldr_assign_class_id (DB_OBJECT *class_, int id);
 static DB_OBJECT *ldr_find_class (const char *class_name);
+static DB_OBJECT *ldr_find_class_by_name (const char *class_name);
+static DB_OBJECT *ldr_find_partitioned_table (DB_OBJECT *class_);
+static bool ldr_is_repartition_target (DB_OBJECT *table, const std::string &partition_name);
+static DB_OBJECT *ldr_lock_class (DB_OBJECT *class_);
 static int ldr_find_class_by_query (const char *name, char *buf, int buf_size);
 static DB_OBJECT *ldr_get_class_from_id (int id);
 static void ldr_clear_context (LDR_CONTEXT *context);
@@ -761,6 +786,8 @@ static int ldr_collection_elem (LDR_CONTEXT *context, const char *str, size_t le
 static int ldr_collection_db_collection (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_reset_context (LDR_CONTEXT *context);
 static void ldr_flush (LDR_CONTEXT *context);
+static int64_t ldr_stored_objects (void);
+static void ldr_flush_ignored_handler (MOP mop);
 static int check_commit (LDR_CONTEXT *context);
 static void ldr_restore_pin_and_drop_obj (LDR_CONTEXT *context, bool drop_obj);
 static void ldr_clear_ctor_values (LDR_CONTEXT *context);
@@ -1702,8 +1729,185 @@ ldr_assign_class_id (DB_OBJECT *class_, int id)
  *   This uses the ldr_Hint* arrays global arrays. The lock that we require
  *   is setup once in ldr_init_loader().
  */
+/*
+ * ldr_find_class - find the class that the rows of a class name of the object file are loaded into
+ *    return: the class, NULL when there is none
+ *    class_name(in): a class name of the object file
+ *
+ * Note: Without --repartitioning, it is the class of the name. With it, when the class is a partition, or when the
+ *       name is missing and is the name of a partition (<table>__p__<partition>) of a table that exists, the rows are
+ *       loaded into that table instead, as in server_class_installer::locate_class (). A partitioned table routes
+ *       them to its partitions; a row of no partition fails. --repartitioning=LIST limits this to the tables of LIST
+ *       and to the partition names of LIST.
+ *       Unlike the server, the loader does not check a row against the partition of its name first: the server
+ *       searches all partitions for the row of a partition as well (partition_prune_insert ()).
+ */
 static DB_OBJECT *
 ldr_find_class (const char *class_name)
+{
+  static const char partition_infix[] = "__p__";
+  DB_OBJECT *class_ = NULL;
+  DB_OBJECT *target = NULL;
+  const char *found_name = NULL;
+
+  if (ldr_Current_context == NULL || ldr_Current_context->args == NULL || !ldr_Current_context->args->repartitioning)
+    {
+      return ldr_find_class_by_name (class_name);
+    }
+
+  class_ = ldr_find_class_by_name (class_name);
+  if (class_ != NULL)
+    {
+      target = ldr_find_partitioned_table (class_);
+      found_name = sm_get_ch_name (class_);
+      if (target != NULL && found_name != NULL && ldr_is_repartition_target (target, found_name))
+	{
+	  return ldr_lock_class (target);
+	}
+      return class_;
+    }
+
+  if (class_name == NULL || class_name[0] == '\0')
+    {
+      return NULL;
+    }
+
+  /* a missing name: the longest part before a "__p__" that names a class, since a table name may hold "__p__";
+   * searched in lower case, as the server searches the names it lowers */
+  std::vector<char> lower_buf (intl_identifier_lower_string_size (class_name) + 1);
+  intl_identifier_lower (class_name, lower_buf.data ());
+  const std::string name (lower_buf.data ());
+  const std::size_t dot = name.find ('.');
+  const std::size_t name_offset = (dot != std::string::npos) ? dot + 1 : 0;
+
+  for (std::size_t pos = name.rfind (partition_infix); pos != std::string::npos && pos > name_offset;
+       pos = name.rfind (partition_infix, pos - 1))
+    {
+      const std::string table_name = name.substr (0, pos);
+
+      er_clear ();
+      DB_OBJECT *table = ldr_find_class_by_name (table_name.c_str ());
+      if (table == NULL)
+	{
+	  continue;
+	}
+
+      found_name = sm_get_ch_name (table);
+      if (found_name == NULL)
+	{
+	  break;
+	}
+
+      /* the name --repartitioning=LIST gives the partition (see ldr_resolve_repartition_tables) */
+      const std::string partition_name = std::string (found_name) + name.substr (pos);
+
+      target = ldr_find_partitioned_table (table);
+      if (target == NULL)
+	{
+	  int partition_type = DB_NOT_PARTITIONED_CLASS;
+	  if (sm_partitioned_class_type (table, &partition_type, NULL, NULL) == NO_ERROR)
+	    {
+	      target = table;
+	    }
+	}
+
+      if (target != NULL && ldr_is_repartition_target (target, partition_name))
+	{
+	  /* the table itself was locked when it was found */
+	  return (target == table) ? table : ldr_lock_class (target);
+	}
+      break;
+    }
+
+  /* nothing to load the rows into: find the name again for the error of the name itself */
+  er_clear ();
+  return ldr_find_class_by_name (class_name);
+}
+
+/*
+ * ldr_find_partitioned_table - give the partitioned table of a partition
+ *    return: the partitioned table of class_, NULL when class_ is not a partition
+ *    class_(in): a class
+ */
+static DB_OBJECT *
+ldr_find_partitioned_table (DB_OBJECT *class_)
+{
+  int partition_type = DB_NOT_PARTITIONED_CLASS;
+  DB_OBJLIST *supers = NULL;
+
+  if (sm_partitioned_class_type (class_, &partition_type, NULL, NULL) != NO_ERROR
+      || partition_type != DB_PARTITION_CLASS)
+    {
+      return NULL;
+    }
+
+  supers = db_get_superclasses (class_);
+  if (supers == NULL || supers->op == NULL)
+    {
+      return NULL;
+    }
+
+  return supers->op;
+}
+
+/*
+ * ldr_is_repartition_target - tell whether --repartitioning applies to the rows of a class name of the object file
+ *    return: true when --repartitioning has no list, or lists the table or the partition name
+ *    table(in): the table that the rows would be loaded into
+ *    partition_name(in): the partition name of the class name, as --repartitioning=LIST names a partition
+ */
+static bool
+ldr_is_repartition_target (DB_OBJECT *table, const std::string &partition_name)
+{
+  const std::vector<std::string> &tables = ldr_Current_context->args->repartition_tables;
+  const std::vector<std::string> &partitions = ldr_Current_context->args->repartition_partitions;
+
+  if (tables.empty () && partitions.empty ())
+    {
+      return true;
+    }
+
+  /* load_db.c replaced the names of the list with the names of their classes */
+  if (std::find (partitions.begin (), partitions.end (), partition_name) != partitions.end ())
+    {
+      return true;
+    }
+
+  const char *table_name = sm_get_ch_name (table);
+  return table_name != NULL && std::find (tables.begin (), tables.end (), table_name) != tables.end ();
+}
+
+/*
+ * ldr_lock_class - take the lock of the loader on a class, as ldr_find_class_by_name () does on the class it finds
+ *    return: class_, NULL when it cannot be locked
+ *    class_(in): a class
+ */
+static DB_OBJECT *
+ldr_lock_class (DB_OBJECT *class_)
+{
+  const char *class_name = sm_get_ch_name (class_);
+  LC_FIND_CLASSNAME found = LC_CLASSNAME_ERROR;
+
+  if (class_name == NULL)
+    {
+      return NULL;
+    }
+
+  ldr_Hint_class_names[0] = class_name;
+  found = locator_lockhint_classes (1, ldr_Hint_class_names, ldr_Hint_locks, ldr_Hint_subclasses, ldr_Hint_flags, 1,
+				    NULL_LOCK);
+  ldr_Hint_class_names[0] = NULL;
+
+  return (found == LC_CLASSNAME_EXIST) ? class_ : NULL;
+}
+
+/*
+ * ldr_find_class_by_name - find and lock the class of a class name of the object file
+ *    return: the class, NULL when there is none
+ *    class_name(in): a class name
+ */
+static DB_OBJECT *
+ldr_find_class_by_name (const char *class_name)
 {
   DB_OBJECT *class_ = NULL;
   LC_FIND_CLASSNAME found = LC_CLASSNAME_EXIST;
@@ -1922,6 +2126,7 @@ ldr_clear_context (LDR_CONTEXT *context)
 
   context->inst_count = 0;
   context->inst_total = 0;
+  context->flush_ignored = 0;
   context->inst_num = -1;
 
   // not sure the param helps, however I don't like to change the existing behavior.
@@ -3775,16 +3980,18 @@ error_exit:
 static int
 ldr_float_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 {
-  double d;
+  float f;
   char *str_ptr;
   int err = NO_ERROR;
 
   val->domain = ldr_float_tmpl.domain;
-  d = strtod (str, &str_ptr);
+
+  /* a FLOAT is read by strtof (): rounding the double that strtod () reads to a float would round twice */
+  f = strtof (str, &str_ptr);
 
   /* The ascii representation should be ok, check for overflow */
 
-  if (str_ptr == str || OR_CHECK_FLOAT_OVERFLOW (d))
+  if (str_ptr == str || OR_CHECK_FLOAT_OVERFLOW (f))
     {
       TP_DOMAIN *domain;
       DB_TYPE dom_type;
@@ -3799,7 +4006,7 @@ ldr_float_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val
     }
   else
     {
-      val->data.f = (float) d;
+      val->data.f = f;
     }
 
 error_exit:
@@ -4569,6 +4776,17 @@ find_instance (LDR_CONTEXT *context, DB_OBJECT *class_, OID *oid, int id)
 		   * for
 		   */
 		  CHECK_ERR (err, ldr_add_mop_tempoid_map (mop, table, id));
+
+		  /* not counted until its line is read: see ldr_flush_ignored_handler () */
+		  try
+		    {
+		      ldr_Reserved_mops.insert (mop);
+		    }
+		  catch (const std::bad_alloc &)
+		    {
+		      err = ER_OUT_OF_VIRTUAL_MEMORY;
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, sizeof (MOP));
+		    }
 		}
 	    }
 	}
@@ -4927,6 +5145,44 @@ ldr_flush (LDR_CONTEXT *context)
 }
 
 /*
+ * ldr_stored_objects - the number of objects created so far less those the server did not store because their
+ *                      flush error was ignored
+ *    return: object count
+ * Note:
+ *    An ignored object is known only after it is flushed, so the count is exact only for objects flushed so far.
+ */
+static int64_t
+ldr_stored_objects (void)
+{
+  return Total_objects - Flush_ignored_objects;
+}
+
+/*
+ * ldr_flush_ignored_handler - called by the flush for each object the server did not store because its error was
+ *                             on the --error-control-file list
+ *    return: void
+ *    mop(in): the object, or NULL when the workspace does not have it any longer
+ * Note:
+ *    A commit flushes every dirty object, also those a forward reference created before their line is read. Those
+ *    are not counted yet, so they are left out. Any other object is one insert_instance () counted, and only the
+ *    instances of the current class are flushed without their class being finished.
+ */
+static void
+ldr_flush_ignored_handler (MOP mop)
+{
+  if (mop != NULL && ldr_Reserved_mops.find (mop) != ldr_Reserved_mops.end ())
+    {
+      return;
+    }
+
+  Flush_ignored_objects++;
+  if (ldr_Current_context != NULL)
+    {
+      ldr_Current_context->flush_ignored++;
+    }
+}
+
+/*
  * check_commit - check interrupt and commit w.r.t. commit period
  *    return: NO_ERROR if successful, error code otherwise
  *    context(in): context
@@ -4952,14 +5208,7 @@ check_commit (LDR_CONTEXT *context)
 	  CHECK_ERR (err, db_abort_transaction ());
 	  display_error_line (-1);
 	  fprintf (stderr, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INTERRUPTED_ABORT));
-	  if (context->args->periodic_commit && Total_objects >= context->args->periodic_commit)
-	    {
-	      committed_instances = Total_objects - (context->args->periodic_commit - context->commit_counter);
-	    }
-	  else
-	    {
-	      committed_instances = 0;
-	    }
+	  committed_instances = Last_committed_objects;
 	}
       else
 	{
@@ -4968,7 +5217,8 @@ check_commit (LDR_CONTEXT *context)
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
 	      CHECK_ERR (err, db_commit_transaction ());
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
-	      committed_instances = Total_objects + 1;
+	      /* The current object is committed but not yet counted */
+	      committed_instances = ldr_stored_objects () + 1;
 	      display_error_line (-1);
 	      fprintf (stderr,
 		       "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INTERRUPTED_COMMIT));
@@ -4998,17 +5248,19 @@ check_commit (LDR_CONTEXT *context)
 	{
 	  if (context->cls != NULL)
 	    {
-	      print_log_msg (context->args->verbose,
+	      print_log_msg (context->args->verbose, "%s",
 			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
 	      CHECK_ERR (err, db_commit_transaction ());
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
 	      context->commit_counter = context->args->periodic_commit;
+	      /* The current object is committed but not yet counted. Count after the commit flushed the objects. */
+	      Last_committed_objects = ldr_stored_objects () + 1;
 
 	      /* Invoke post commit callback function */
 	      if (ldr_post_commit_handler != NULL)
 		{
-		  (*ldr_post_commit_handler) ((Total_objects + 1));
+		  (*ldr_post_commit_handler) (Last_committed_objects);
 		}
 
 	      /* After a commit we need to ensure that our attributes and attribute descriptors are updated. The commit
@@ -5093,6 +5345,8 @@ ldr_finish_context (LDR_CONTEXT *context)
 	    {
 	      ldr_flush (context);
 	      CHECK_ERR (err, er_errid ());
+	      /* All objects of the class are flushed now: leave out those the server did not store */
+	      context->inst_total -= context->flush_ignored;
 	    }
 	  if (context->args->verbose)
 	    {
@@ -5920,6 +6174,11 @@ insert_instance (LDR_CONTEXT *context)
 	    }
 	  if (!err)
 	    {
+	      if (!ldr_Reserved_mops.empty ())
+		{
+		  /* a forward reference created this object: it is counted from now on */
+		  ldr_Reserved_mops.erase (context->obj);
+		}
 	      context->obj = NULL;
 	      context->table->total_inserts++;
 	      err = check_commit (context);
@@ -6577,6 +6836,9 @@ ldr_init_loader (LDR_CONTEXT *context)
 
   Total_objects = 0;
   Total_fails = 0;
+  Last_committed_objects = 0;
+  Flush_ignored_objects = 0;
+  ldr_Reserved_mops.clear ();
   ldr_clear_context (context);
   ldr_act_init_context (context, NULL, 0);
   ldr_Current_context = context;
@@ -6691,6 +6953,9 @@ ldr_start ()
   /* make sure we reset this to get accurate statistics */
   Total_objects = 0;
   Total_fails = 0;
+  Last_committed_objects = 0;
+  Flush_ignored_objects = 0;
+  ldr_Reserved_mops.clear ();
   return NO_ERROR;
 }
 
@@ -6764,6 +7029,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
   ldr_init_driver ();
 
   locator_Dont_check_foreign_key = true;
+  locator_set_flush_ignored_handler (ldr_flush_ignored_handler);
   if (ldr_init (args) != NO_ERROR)
     {
       goto exit;
@@ -6801,7 +7067,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
   if (!args->load_only)
     {
       print_log_msg ((int) args->verbose,
-		     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CHECKING));
+		     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CHECKING));
       if (!args->table_name.empty ())
 	{
 	  ldr_init_ret = ldr_Driver->get_class_installer ().install_class (args->table_name.c_str ());
@@ -6839,8 +7105,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 		    {
 		      print_log_msg (1, "\n");
 		      print_log_msg (1,
-				     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-						     LOADDB_MSG_COMPAT_UNDER_11_4));
+				     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+							   LOADDB_MSG_COMPAT_UNDER_11_4));
 		    }
 		}
 	      else
@@ -6850,7 +7116,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 	    }
 
 	  print_log_msg ((int) args->verbose,
-			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INSERTING));
+			 "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INSERTING));
 
 	  /* make sure signals are caught */
 	  util_arm_signal_handlers (ldr_signal_handler, ldr_signal_handler);
@@ -6922,7 +7188,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 				     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
 						     LOADDB_MSG_DEFAULT_COUNT), defaults);
 		    }
-		  print_log_msg ((int) args->verbose,
+		  print_log_msg ((int) args->verbose, "%s",
 				 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 
 		  /* commit the transaction and then update statistics */
@@ -6933,8 +7199,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 			  if (args->verbose)
 			    {
 			      print_log_msg (1,
-					     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-							     LOADDB_MSG_UPDATING_STATISTICS));
+					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+								   LOADDB_MSG_UPDATING_STATISTICS));
 			    }
 			  if (!ldr_update_statistics ())
 			    {
@@ -6944,8 +7210,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 			       * single commit ?
 			       */
 			      print_log_msg ((int) args->verbose,
-					     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-							     LOADDB_MSG_COMMITTING));
+					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+								   LOADDB_MSG_COMMITTING));
 			      (void) db_commit_transaction ();
 			    }
 			}
@@ -6963,6 +7229,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 exit:
 
   ldr_final ();
+  locator_set_flush_ignored_handler (NULL);
+  ldr_Reserved_mops.clear ();
 
   if (ldr_Driver != NULL)
     {
@@ -7018,7 +7286,7 @@ ldr_stats (int *errors, int64_t *objects, int *defaults, int64_t *lastcommit, in
 
   if (objects != NULL)
     {
-      *objects = Total_objects;
+      *objects = ldr_stored_objects ();
     }
 
   if (defaults != NULL)
@@ -7254,7 +7522,7 @@ static void
 ldr_signal_handler (void)
 {
   ldr_Load_interrupted = ldr_Interrupt_type;
-  print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
+  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
 }
 
 /*

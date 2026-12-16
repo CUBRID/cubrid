@@ -97,13 +97,12 @@ namespace cubpl
       std::vector <std::reference_wrapper <DB_VALUE>> m_args;
       std::vector <DB_VALUE> m_out_args;
 
-      int m_exec_rights_depth;
+      // the rights of the callers of the routines this one called directly (see callback_change_exec_rights ())
+      std::vector <std::string> m_caller_auths;
 
       // check
       int check_unsupported_dbtype ();
       bool is_supported_dbtype (const DB_VALUE &val);
-
-      int change_exec_rights (const char *auth_name);
 
       void handle_type_resultset (DB_VALUE &returnval);
 
