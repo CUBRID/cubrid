@@ -440,6 +440,7 @@ extern "C"
   extern PT_NODE *pt_bind_param_node (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
   extern int pt_statement_have_methods (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern int pt_str_compare (const char *p, const char *q, CASE_SENSITIVENESS case_flag);
+  extern int pt_str_compare_print (const char *p, const char *q);
   extern int pt_user_specified_name_compare (const char *p, const char *q);
 
   extern SORT_NULLS pt_to_null_ordering (PT_NODE * sort_spec);
@@ -655,6 +656,7 @@ extern "C"
   extern PT_NODE *pt_classify_host_var_positions (PARSER_CONTEXT * parser, PT_NODE * statement,
 						  PT_NODE_WALK_FUNCTION pre, void *pre_arg);
   extern TP_DOMAIN *pt_host_var_value_domain (PARSER_CONTEXT * parser, int index);
+  extern bool pt_type_host_var_by_value (PARSER_CONTEXT * parser, PT_NODE * hv);
   extern TP_DOMAIN *pt_host_var_sent_domain (PARSER_CONTEXT * parser, int index, TP_DOMAIN * expected);
   extern bool pt_is_derived_host_var (const PARSER_CONTEXT * parser, int index);
   extern bool pt_is_padded_host_var (const PARSER_CONTEXT * parser, int index);

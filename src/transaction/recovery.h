@@ -215,8 +215,9 @@ typedef enum
   RVHF_BESTSPACE_MAP_LINK = 147,
   RVBT_2PC_UNIQUE_STATS = 148,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
   RVSP_2PC_SAVED_SPACES = 149,	/* redo-only, pageless: space saved for undo by a transaction about to prepare (2PC) */
+  RVHF_SERIAL_UPDATE_PARTIAL = 150,	/* redo-only: the bytes a serial row write changes when it does not replicate */
 
-  RV_LAST_LOGID = RVSP_2PC_SAVED_SPACES,
+  RV_LAST_LOGID = RVHF_SERIAL_UPDATE_PARTIAL,
 
   RV_NOT_DEFINED = 999
 } LOG_RCVINDEX;

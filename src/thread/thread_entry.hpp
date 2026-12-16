@@ -254,6 +254,9 @@ namespace cubthread
 				 * (this thread); the periodic LRU-quota consumer sums across entries for a coarse ratio. */
       int pgbuf_pg_unfix_cnt;	/* per-thread page-unfix count; pgbuf monitor shard (see above) */
       thread_type type;		/* thread type */
+      UINT64 pgbuf_io_read_cnt;	/* per-thread count of page-buffer misses on permanent volumes; single-writer
+				 * (this thread) in pgbuf_claim_bcb_for_fix (), read by this thread to detect
+				 * heap page misses during an inner index lookup */
       thread_id_t emulate_tid;	/* emulated thread id; applies to non-worker threads, when works on behalf of a worker
 				   * thread */
       int client_id;		/* client id whom this thread is responding */
@@ -360,8 +363,6 @@ namespace cubthread
       UINT64 *m_px_stats;
       entry *m_px_orig_thread_entry;
       bool m_uses_px_stats;
-
-      bool m_skip_end_resource_tracks_in_recycle;
 
       /* OOS value chains published by the current logical heap-record insert, in insert order: head
        * OOS OID plus the identity stamp the chain was created with (CBRD-26950). The HA applier's

@@ -171,6 +171,8 @@ extern MOP obj_find_multi_attr_catalog (MOP op, int size, const char *attr_names
 extern int obj_count_multi_attr_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VALUE * values[],
 					      int n_keys, int *n_found);
 extern MOP obj_find_multi_attr_for_update (MOP op, int size, const char *attr_names[], const DB_VALUE * values[]);
+extern int obj_count_catalog_keys (MOP op, int size, const char *attr_names[], const DB_VALUE * values[], int n_keys,
+				   int *n_found);
 extern MOP obj_find_multi_attr (MOP op, int size, const char *attr_names[], const DB_VALUE * values[],
 				AU_FETCHMODE fetchmode);
 extern MOP obj_find_multi_desc (MOP op, int size, const SM_DESCRIPTOR * desc[], const DB_VALUE * values[],
