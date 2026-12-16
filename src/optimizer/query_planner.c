@@ -411,7 +411,6 @@ static int qo_examine_merge_join (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BI
 static int qo_examine_hash_join (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BITSET *, BITSET *, BITSET *, BITSET *,
 				 BITSET *, int);
 static bool qo_can_hash_terms (QO_ENV * env, BITSET * terms);
-static bool qo_can_hash_term (PARSER_CONTEXT * parser, PT_NODE * expr);
 static PT_NODE *qo_check_collection_type (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static int qo_examine_correlated_index (QO_INFO *, JOIN_TYPE, QO_INFO *, QO_INFO *, BITSET *, BITSET *, BITSET *,
 					int *);
@@ -13265,15 +13264,15 @@ exit:
  *   terms(in): the mergeable terms of a join
  *
  * Behavior:
- *   - The operands hash alike as they are or in the common domain both convert to (domain_hashable_resolve ()).
- *   - A term with an operand of a type the bound values fix (DB_TYPE_VARIABLE) is taken unless an operand has a
- *     collection type.
- *   - A join with a term not known to hash alike gets no hash join plan.
+ *   A join with a term not known to hash alike gets no hash join plan.
+ *
+ * Method:
+ *   A term hashes alike when it has QO_TERM_HASHABLE, which qo_classify_hashable_terms () sets before the join
+ *   enumeration.
  */
 static bool
 qo_can_hash_terms (QO_ENV * env, BITSET * terms)
 {
-  PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
   BITSET_ITERATOR iter;
 
   if (bitset_is_empty (terms))
@@ -13283,18 +13282,7 @@ qo_can_hash_terms (QO_ENV * env, BITSET * terms)
 
   for (int t = bitset_iterate (terms, &iter); t != -1; t = bitset_next_member (&iter))
     {
-      QO_TERM *term = QO_ENV_TERM (env, t);
-
-      /* the answer depends on the term alone, and the join enumeration asks it again for every join of the term */
-      if (!QO_TERM_IS_FLAGED (term, QO_TERM_HASH_CHECKED))
-	{
-	  QO_TERM_SET_FLAG (term, QO_TERM_HASH_CHECKED);
-	  if (qo_can_hash_term (parser, QO_TERM_PT_EXPR (term)))
-	    {
-	      QO_TERM_SET_FLAG (term, QO_TERM_HASHABLE);
-	    }
-	}
-      if (!QO_TERM_IS_FLAGED (term, QO_TERM_HASHABLE))
+      if (!QO_TERM_IS_FLAGED (QO_ENV_TERM (env, t), QO_TERM_HASHABLE))
 	{
 	  return false;
 	}
@@ -13303,14 +13291,19 @@ qo_can_hash_terms (QO_ENV * env, BITSET * terms)
 }
 
 /*
- * qo_can_hash_term () - whether the operands of a hash join term hash alike whenever the term's comparison finds
- *   them equal
+ * qo_is_hashable_expr () - CBRD-28060: whether the operands of a hash join term hash alike whenever the term's
+ *   comparison finds them equal
  *   return: false for a term not known to hash alike
  *   parser(in): the parser context
- *   expr(in): the term's expression
+ *   expr(in): the expression of a mergeable term (QO_TERM_MERGEABLE_EDGE)
+ *
+ * Behavior:
+ *   - The operands hash alike as they are or in the common domain both convert to (domain_hashable_resolve ()).
+ *   - A term with an operand of a type the bound values fix (DB_TYPE_VARIABLE) is taken unless an operand has a
+ *     collection type.
  */
-static bool
-qo_can_hash_term (PARSER_CONTEXT * parser, PT_NODE * expr)
+bool
+qo_is_hashable_expr (PARSER_CONTEXT * parser, PT_NODE * expr)
 {
   /* a hash join term is an equi-join term or a path term: a comparison of two operands */
   if (unlikely (expr == NULL || expr->node_type != PT_EXPR || expr->info.expr.arg1 == NULL
