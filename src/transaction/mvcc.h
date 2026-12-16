@@ -272,8 +272,18 @@ typedef enum mvcc_satisfies_vacuum_result MVCC_SATISFIES_VACUUM_RESULT;
 #define LOG_IS_MVCC_OPERATION(rcvindex) \
   (LOG_IS_MVCC_HEAP_OPERATION (rcvindex) \
    || LOG_IS_MVCC_BTREE_OPERATION (rcvindex) \
-   || ((rcvindex) == RVES_NOTIFY_VACUUM) \
+   || LOG_IS_ES_NOTIFY_VACUUM (rcvindex) \
    || ((rcvindex) == RVOOS_NOTIFY_VACUUM))
+
+/* Is log record a notification of a deleted LOB file to vacuum (vacuum_info.vfid may be NULL, the undo data is the
+ * packed file URI) */
+#define LOG_IS_ES_NOTIFY_VACUUM(rcvindex) \
+  ((rcvindex) == RVES_NOTIFY_VACUUM || (rcvindex) == RVES_NOTIFY_VACUUM_COMMITTED)
+
+/* Is log record a notification appended by a commit postpone under the MVCCID of its transaction, which may already
+ * have completed (log_append_mvcc_undo_data_with_mvccid) */
+#define LOG_IS_EXPLICIT_MVCCID_NOTIFY(rcvindex) \
+  ((rcvindex) == RVOOS_NOTIFY_VACUUM || (rcvindex) == RVES_NOTIFY_VACUUM_COMMITTED)
 
 extern MVCC_SATISFIES_SNAPSHOT_RESULT mvcc_satisfies_snapshot (THREAD_ENTRY * thread_p, MVCC_REC_HEADER * rec_header,
 							       MVCC_SNAPSHOT * snapshot);
