@@ -29,7 +29,6 @@
 #include "binaryheap.h"
 #include "compile_context.h"
 #include "config.h"
-#include "domain_rules.h"
 #include "system_parameter.h"
 #include "list_file.h"
 #include "perf_monitor.h"
@@ -69,6 +68,10 @@
 
 #define XCACHE_PTR_TO_KEY(ptr) ((XASL_ID *) ptr)
 #define XCACHE_PTR_TO_ENTRY(ptr) ((XASL_CACHE_ENTRY *) ptr)
+
+/* times xcache_bind_variant looks again, a millisecond apart, for the base entry of a query being
+ * recompiled to take its plan variants over; the hand-over is a few statements on the recompiler */
+#define XCACHE_BIND_VARIANT_HANDOVER_TRIES 100
 
 /* the plan variants of one query, kept on its base entry (see bind_variant.h) */
 struct xcache_bind_dir
@@ -348,14 +351,6 @@ static INT32 xcache_entry_get_one_clonesize (XASL_CACHE_ENTRY * xcache_entry);
 static bool xcache_entry_is_related_to_oid (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
 static bool xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
 static XCACHE_CLEANUP_REASON xcache_need_cleanup (void);
-static const char *xcache_skip_quoted (const char *p);
-static const char *xcache_param_count_mark (const char *text);
-static int xcache_param_count (const char *text);
-static int xcache_decide_param_compare (DB_TYPE type, int collation, DOMAIN_COMPARE * compare);
-static int xcache_decide_param_compares (const char *text, int count, DOMAIN_COMPARE * compares);
-
-/* CBRD-27583: the suffix after which the cache key text counts its parameter positions (PT_PRINT_HOST_VAR_COUNT) */
-#define XCACHE_PARAM_COUNT_MARK ";bind_var_cnt="
 
 /*
  * xcache_initialize () - Initialize XASL cache.
@@ -603,6 +598,7 @@ xasl_cache_ent::xasl_cache_ent ()
 {
   pthread_mutex_init (&cache_clones_mutex, NULL);
   bind_dir = NULL;
+  bind_dir_pending = false;
   init_clone_cache ();
 }
 
@@ -643,6 +639,7 @@ xcache_entry_alloc (void)
   xcache_entry->init_clone_cache ();
   pthread_mutex_init (&xcache_entry->cache_clones_mutex, NULL);
   xcache_entry->bind_dir = NULL;
+  xcache_entry->bind_dir_pending = false;
 
   xcache_entry->list_ht_no = -1;
 
@@ -693,8 +690,6 @@ xcache_entry_init (void *entry)
   xcache_entry->sql_info.sql_hash_text = NULL;
   xcache_entry->sql_info.sql_user_text = NULL;
   xcache_entry->sql_info.sql_plan_text = NULL;
-  xcache_entry->param_compares = NULL;
-  xcache_entry->n_param_compares = 0;
 
   XASL_ID_SET_NULL (&xcache_entry->xasl_id);
   xcache_entry->stream.xasl_id = NULL;
@@ -703,6 +698,7 @@ xcache_entry_init (void *entry)
   xcache_entry->free_data_on_uninit = false;
   xcache_entry->mem_size = 0;
   xcache_entry->bind_dir = NULL;
+  xcache_entry->bind_dir_pending = false;
   xcache_entry->initialized = true;
 
   assert (xcache_entry->n_cache_clones == 0);
@@ -798,10 +794,8 @@ xcache_entry_uninit (void *entry)
 
       if (xcache_entry->sql_info.sql_hash_text != NULL)
 	{
-	  /* with the other texts and param_compares */
 	  free_and_init (xcache_entry->sql_info.sql_hash_text);
 	}
-      xcache_entry->param_compares = NULL;
 
       XASL_ID_SET_NULL (&xcache_entry->xasl_id);
 
@@ -837,7 +831,6 @@ xcache_entry_uninit (void *entry)
       xcache_entry->sql_info.sql_hash_text = NULL;
       xcache_entry->sql_info.sql_plan_text = NULL;
       xcache_entry->sql_info.sql_user_text = NULL;
-      xcache_entry->param_compares = NULL;
       XASL_ID_SET_NULL (&xcache_entry->xasl_id);
 
       assert (xcache_entry->n_cache_clones == 0);
@@ -1742,177 +1735,6 @@ xcache_need_cleanup (void)
 }
 
 /*
- * xcache_skip_quoted () - CBRD-27583: the last character of the quoted part of a cache key text that starts at
- *   p - a string literal in single quotes, which doubles its quotes, or an identifier in brackets or double quotes -
- *   or p itself when none starts there
- */
-static const char *
-xcache_skip_quoted (const char *p)
-{
-  const char close = *p == '\'' ? '\'' : *p == '[' ? ']' : *p == '"' ? '"' : '\0';
-  if (close == '\0')
-    {
-      return p;
-    }
-  for (p++; *p != '\0'; p++)
-    {
-      if (*p != close)
-	{
-	  continue;
-	}
-      if (close != '\'' || p[1] != '\'')
-	{
-	  return p;
-	}
-      /* a doubled quote */
-      p++;
-    }
-  return p - 1;
-}
-
-/*
- * xcache_param_count_mark () - CBRD-27583: the count mark a cache key text carries after its statement: the last one,
- *   found without reading the statement's quotes (a JSON literal prints its own quotes undoubled); NULL without one
- */
-static const char *
-xcache_param_count_mark (const char *text)
-{
-  const char *mark = NULL;
-  for (const char *p = strstr (text, XCACHE_PARAM_COUNT_MARK); p != NULL; p = strstr (p + 1, XCACHE_PARAM_COUNT_MARK))
-    {
-      mark = p;
-    }
-  return mark;
-}
-
-/*
- * xcache_param_count () - CBRD-27583: the count of parameter positions a cache key text names after its
- *   statement, 0 without the count
- */
-static int
-xcache_param_count (const char *text)
-{
-  const char *mark = xcache_param_count_mark (text);
-  if (mark == NULL)
-    {
-      return 0;
-    }
-  const int count = atoi (mark + sizeof (XCACHE_PARAM_COUNT_MARK) - 1);
-  return count > 0 ? count : 0;
-}
-
-/*
- * xcache_decide_param_compare () - CBRD-27583: the comparison of two values of a parameter position's type
- *   return: NO_ERROR, or ER_FAILED for a type no domain has
- */
-static int
-xcache_decide_param_compare (DB_TYPE type, int collation, DOMAIN_COMPARE * compare)
-{
-  const TP_DOMAIN *domain = tp_domain_resolve_default (type);
-  if (domain != NULL && TP_TYPE_HAS_COLLATION (type))
-    {
-      domain = tp_domain_resolve (type, NULL, domain->precision, domain->scale, NULL, collation);
-    }
-  if (domain == NULL)
-    {
-      return ER_FAILED;
-    }
-  const TP_DOMAIN *const domains[2] = { domain, domain };
-  bool by_type;
-  return domain_decide_comparison (domains, compare, &by_type);
-}
-
-/*
- * xcache_decide_param_compares () - CBRD-27583: how the result cache compares the values bound to each
- *   parameter position of a statement: as values of the position's type, which the bind type signature of the cache
- *   key text names in each of the position's tokens (pt_print_host_var: " ?:N:type", a string's
- *   " ?:N:type.codeset.collation", then the signature's suffixes)
- *   return: count, or -1 when two tokens of a position name different types or one names none
- *   compares(out): count comparisons
- */
-static int
-xcache_decide_param_compares (const char *text, int count, DOMAIN_COMPARE * compares)
-{
-  if (count <= 0)
-    {
-      return count;
-    }
-  /* each position's type and collation as its first token names them, -1 before */
-  int *named = (int *) malloc (count * sizeof (int));
-  if (named == NULL)
-    {
-      return -1;
-    }
-  for (int i = 0; i < count; i++)
-    {
-      named[i] = -1;
-    }
-
-  int result = count;
-  /* the tokens are in the statement, before its count mark; a position whose token the scan misses (quotes it reads
-   * wrongly) compares its values by their own types, as below */
-  const char *const statement_end = xcache_param_count_mark (text);
-  for (const char *p = text; p < statement_end && result >= 0; p++)
-    {
-      p = xcache_skip_quoted (p);
-      if (p >= statement_end)
-	{
-	  break;
-	}
-      if (p[0] != '?' || p[1] != ':')
-	{
-	  continue;
-	}
-      char *end;
-      const long index = strtol (p + 2, &end, 10);
-      long type = -1, collation = 0;
-      if (end > p + 2 && *end == ':' && isdigit ((unsigned char) end[1]))
-	{
-	  type = strtol (end + 1, &end, 10);
-	}
-      if (type >= 0 && *end == '.')
-	{
-	  /* the codeset, which the collation implies */
-	  (void) strtol (end + 1, &end, 10);
-	  collation = *end == '.' && isdigit ((unsigned char) end[1]) ? strtol (end + 1, &end, 10) : -1;
-	}
-      if (index < 0 || index >= count || type < DB_TYPE_NULL || type > DB_TYPE_LAST || collation < 0
-	  || collation >= LANG_MAX_COLLATIONS)
-	{
-	  result = -1;
-	  break;
-	}
-      const int key = (int) type * LANG_MAX_COLLATIONS + (int) collation;
-      if (named[index] == -1)
-	{
-	  named[index] = key;
-	  if (xcache_decide_param_compare ((DB_TYPE) type, (int) collation, &compares[index]) != NO_ERROR)
-	    {
-	      result = -1;
-	    }
-	}
-      else if (named[index] != key)
-	{
-	  result = -1;
-	}
-      p = end - 1;
-    }
-  for (int i = 0; i < count && result >= 0; i++)
-    {
-      if (named[i] == -1)
-	{
-	  /* a user position a QUERY_CACHE subquery reads only by its derived positions (do_subquery_derives_from) has
-	   * no token in the subquery's text: its values compare by their own types */
-	  const TP_DOMAIN *const none[2] = { NULL, NULL };
-	  bool by_type;
-	  (void) domain_decide_comparison (none, &compares[i], &by_type);
-	}
-    }
-  free (named);
-  return result;
-}
-
-/*
  * xcache_insert () - Insert or recompile XASL cache entry.
  *
  * return	      : Error code.
@@ -1943,9 +1765,6 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
   struct timeval time_stored;
   size_t sql_hash_text_len = 0, sql_user_text_len = 0, sql_plan_text_len = 0;
   char *strbuf = NULL;
-  size_t param_compares_offset = 0;
-  int n_param_compares = 0;
-  DOMAIN_COMPARE *param_compares = NULL;
   assert (xcache_entry != NULL && *xcache_entry == NULL);
   assert (stream != NULL);
   assert (stream->buffer != NULL || !context->recompile_xasl);
@@ -1991,16 +1810,11 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
     {
       sql_plan_text_len = strlen (context->sql_plan_text) + 1;
     }
-  /* CBRD-27583: the result cache's comparisons of the parameter positions follow the texts */
-  n_param_compares = xcache_param_count (context->sql_hash_text);
-  param_compares_offset = sql_hash_text_len + sql_user_text_len + sql_plan_text_len;
-  param_compares_offset = (param_compares_offset + alignof (DOMAIN_COMPARE) - 1) / alignof (DOMAIN_COMPARE)
-    * alignof (DOMAIN_COMPARE);
-  strbuf = (char *) malloc (param_compares_offset + n_param_compares * sizeof (DOMAIN_COMPARE));
+  strbuf = (char *) malloc (sql_hash_text_len + sql_user_text_len + sql_plan_text_len);
   if (strbuf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      param_compares_offset + n_param_compares * sizeof (DOMAIN_COMPARE));
+	      sql_hash_text_len + sql_user_text_len + sql_plan_text_len);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error;
     }
@@ -2021,9 +1835,6 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
       memcpy (strbuf, context->sql_plan_text, sql_plan_text_len);
       sql_plan_text = strbuf;
     }
-
-  param_compares = n_param_compares > 0 ? (DOMAIN_COMPARE *) (sql_hash_text + param_compares_offset) : NULL;
-  n_param_compares = xcache_decide_param_compares (sql_hash_text, n_param_compares, param_compares);
 
   /* save stored time */
   (void) gettimeofday (&time_stored, NULL);
@@ -2062,12 +1873,12 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
       (*xcache_entry)->sql_info.sql_hash_text = sql_hash_text;
       (*xcache_entry)->sql_info.sql_user_text = sql_user_text;
       (*xcache_entry)->sql_info.sql_plan_text = sql_plan_text;
-      (*xcache_entry)->param_compares = param_compares;
-      (*xcache_entry)->n_param_compares = n_param_compares;
       (*xcache_entry)->stream = *stream;
       (*xcache_entry)->time_last_rt_check = (INT64) time_stored.tv_sec;
       (*xcache_entry)->time_last_used = time_stored;
       (*xcache_entry)->list_ht_no = -1;
+      /* a replacement takes the plan variants of the entry it replaces once it is in (below) */
+      (*xcache_entry)->bind_dir_pending = (to_be_recompiled != NULL);
 
       /* Now that new entry is initialized, we can try to insert it. */
 
@@ -2097,7 +1908,10 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 
 	  if (to_be_recompiled != NULL)
 	    {
+	      struct xcache_bind_dir *bind_dir;
+
 	      assert (context->recompile_xasl);
+	      assert (inserted);
 	      /* Hand the result cache over to the new entry. Cached results are keyed by parameter
 	       * values and stay valid across a replan: the same statement text with the same
 	       * parameters yields the same rows whichever plan runs. Move instead of copy -
@@ -2124,6 +1938,22 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 		      (*xcache_entry)->list_ht_no = -1;
 		    }
 		}
+	      /* Hand the plan variants over too (bind_variant.h). The new entry inherits the old one's
+	       * time_stored, so it is the same generation: the variant keys and numbers clients hold
+	       * still name it, and an empty directory would hand those numbers out again for plans
+	       * compiled under other values. Until now xcache_bind_variant waits on both entries
+	       * instead of starting a directory of its own (bind_dir_pending, recompile flags). */
+	      pthread_mutex_lock (&to_be_recompiled->cache_clones_mutex);
+	      bind_dir = to_be_recompiled->bind_dir;
+	      to_be_recompiled->bind_dir = NULL;
+	      pthread_mutex_unlock (&to_be_recompiled->cache_clones_mutex);
+
+	      pthread_mutex_lock (&(*xcache_entry)->cache_clones_mutex);
+	      assert ((*xcache_entry)->bind_dir == NULL);
+	      (*xcache_entry)->bind_dir = bind_dir;
+	      (*xcache_entry)->bind_dir_pending = false;
+	      pthread_mutex_unlock (&(*xcache_entry)->cache_clones_mutex);
+
 	      /* Now that we inserted new cache entry, we can mark the old entry as recompiled. */
 	      do
 		{
@@ -2473,10 +2303,6 @@ xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry)
   if (xcache_entry->sql_info.sql_plan_text)
     {
       entry_size += strlen (xcache_entry->sql_info.sql_plan_text) + 1;
-    }
-  if (xcache_entry->n_param_compares > 0)
-    {
-      entry_size += sizeof (DOMAIN_COMPARE) * xcache_entry->n_param_compares;
     }
   return entry_size;
 }
@@ -3030,6 +2856,8 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
 	  memory_deleted += xcache_entry_get_entrysize (xcache_entry) + xcache_entry_get_clonesize (xcache_entry);
 	  cleanup_count++;
 	}
+      /* the first loop may stop early with the iterator transaction open */
+      iter.restart ();
 
       /* Check if there are enough candidates to cleanup. */
       if (cleanup_count <= 0)
@@ -3069,9 +2897,7 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
       assert (bh->element_count == 0);
       bh->element_count = 0;
 
-      /* init iterator */
       /* Collect candidates for cleanup. */
-      iter.restart ();
       while ((xcache_entry = iter.iterate ()) != NULL)
 	{
 	  candidate.xid = xcache_entry->xasl_id;
@@ -3104,6 +2930,11 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
 	    }
 	  xcache_Cleanup_array[count] = candidate;
 	  count++;
+	}
+      if (xcache_entry != NULL)
+	{
+	  /* stopped at capacity before the iterator finished, so its lock-free transaction is still open */
+	  xcache_Hashmap.end_tran (thread_p);
 	}
     }
 
@@ -3346,8 +3177,9 @@ xcache_uses_clones (void)
  * req (in)	: the request; req->sha1 and req->time_stored name the query's base entry
  * reply (out)	: the outcome, how far the query has learned, and the whole directory
  *
- * A base entry of another generation (recompiled, or dropped and inserted again) is not the
- * one the client's variants belong to: NOT_FOUND, and the client starts over.
+ * A base entry of another generation (dropped and inserted again) is not the one the client's
+ * variants belong to: NOT_FOUND, and the client starts over. A recompiled base entry keeps the
+ * generation and the directory (xcache_insert).
  */
 int
 xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, BIND_VARIANT_REPLY * reply)
@@ -3355,7 +3187,7 @@ xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, 
   XASL_CACHE_ENTRY *xcache_entry = NULL;
   struct xcache_bind_dir *dir;
   int error_code = NO_ERROR;
-  int limit, pending, i;
+  int limit, pending, i, attempt;
   time_t now;
 
   assert (req != NULL && reply != NULL);
@@ -3372,22 +3204,6 @@ xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, 
       return NO_ERROR;
     }
 
-  error_code = xcache_find_sha1 (thread_p, &req->sha1, XASL_CACHE_SEARCH_GENERIC, &xcache_entry, NULL);
-  if (error_code != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return error_code;
-    }
-  if (xcache_entry == NULL)
-    {
-      return NO_ERROR;
-    }
-  if (!CACHE_TIME_EQ (&xcache_entry->xasl_id.time_stored, &req->time_stored))
-    {
-      xcache_unfix (thread_p, xcache_entry);
-      return NO_ERROR;
-    }
-
   limit = req->limit;
   if (limit > BIND_VARIANT_MAX_COMPILES)
     {
@@ -3398,7 +3214,44 @@ xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, 
       limit = 1;
     }
 
-  pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
+  for (attempt = 0;; attempt++)
+    {
+      error_code = xcache_find_sha1 (thread_p, &req->sha1, XASL_CACHE_SEARCH_GENERIC, &xcache_entry, NULL);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  return error_code;
+	}
+      if (xcache_entry == NULL)
+	{
+	  return NO_ERROR;
+	}
+      if (!CACHE_TIME_EQ (&xcache_entry->xasl_id.time_stored, &req->time_stored))
+	{
+	  xcache_unfix (thread_p, xcache_entry);
+	  return NO_ERROR;
+	}
+
+      pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
+      if (!xcache_entry->bind_dir_pending
+	  && !(xcache_entry->xasl_id.cache_flag & (XCACHE_ENTRY_TO_BE_RECOMPILED | XCACHE_ENTRY_WAS_RECOMPILED)))
+	{
+	  break;
+	}
+      /* the entry is being recompiled: the directory is on its way from the old entry to the new
+       * one, which keeps the generation. Starting one here would hand out the numbers of variants
+       * clients already run; ask again once the new entry has it. */
+      pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+      xcache_unfix (thread_p, xcache_entry);
+      xcache_entry = NULL;
+      if (attempt >= XCACHE_BIND_VARIANT_HANDOVER_TRIES)
+	{
+	  return NO_ERROR;
+	}
+#if defined (SERVER_MODE)
+      thread_sleep (1);
+#endif /* SERVER_MODE */
+    }
 
   dir = xcache_entry->bind_dir;
   if (dir == NULL)

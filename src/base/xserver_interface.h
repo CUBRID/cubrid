@@ -100,7 +100,7 @@ extern int xlocator_get_class (THREAD_ENTRY * thread_p, OID * class_oid, int cla
 extern int xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock,
 			       LC_FETCH_VERSION_TYPE fetch_type, OID * class_oid, int *nobjects, int *nfetched,
 			       OID * last_oid, LC_COPYAREA ** fetch_area, int request_pages, bool in_file_order,
-			       int read_ahead_sectors);
+			       int read_ahead_sectors, bool keep_oos_locators);
 extern int xlocator_lock_and_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * instance_lock,
 					int *instance_lock_timeout, OID * class_oid, LOCK * class_lock, int *nobjects,
 					int *nfetched, int *nfailed_instance_locks, OID * last_oid,
@@ -190,6 +190,7 @@ extern BTID *xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, con
 				       int func_col_id, int func_attr_index_start, int ib_thread_count);
 
 extern int xbtree_delete_index (THREAD_ENTRY * thread_p, BTID * btid);
+extern int xbtree_get_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key);
 extern BTREE_SEARCH xbtree_find_unique (THREAD_ENTRY * thread_p, BTID * btid, SCAN_OPERATION_TYPE scan_op_type,
 					DB_VALUE * key, OID * class_oid, OID * oid, bool is_all_class_srch);
 extern BTREE_SEARCH xbtree_find_unique_unlocked (THREAD_ENTRY * thread_p, BTID * btid, SCAN_OPERATION_TYPE scan_op_type,
