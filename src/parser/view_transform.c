@@ -7574,7 +7574,7 @@ mq_rewrite_query_as_derived (PARSER_CONTEXT * parser, PT_NODE * query)
       node->data_type = parser_copy_tree (parser, temp->data_type);
       spec->info.spec.as_attr_list = parser_append_node (node, spec->info.spec.as_attr_list);
       /* keep out hidden columns from derived select list */
-      if ((query->info.query.order_by || query->flag.is_click_counter) && temp->flag.is_hidden_column)
+      if (query->info.query.order_by && temp->flag.is_hidden_column)
 	{
 	  temp->flag.is_hidden_column = 0;
 	}
