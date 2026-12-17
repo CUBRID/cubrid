@@ -372,6 +372,9 @@ typedef struct uncorr_info
   XASL_NODE *xasl;
   int level;
   PT_NODE *cte_list;		/* CTEs of the query whose aptr list is built; its aptr list runs them */
+  bool share_target;		/* CBRD-28122: the query is a set operation that runs the copies of pushed subqueries */
+  bool push_shared;		/* CBRD-28122: the query is such a copy: it runs the subqueries in it that read outer queries */
+  int inner_targets;		/* CBRD-28122: the set operations of the first kind the walk is in */
 } UNCORR_INFO;
 
 typedef struct cte_ref_info
@@ -470,6 +473,7 @@ static PT_NODE *pt_uncorr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 static PT_NODE *pt_uncorr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_find_cte_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static XASL_NODE *pt_to_uncorr_subquery_list (PARSER_CONTEXT * parser, PT_NODE * node);
+static PT_NODE **pt_push_shared_xasls (PARSER_CONTEXT * parser);
 static PT_NODE *pt_corr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static XASL_NODE *pt_to_corr_subquery_list (PARSER_CONTEXT * parser, PT_NODE * node, UINTPTR id);
 static SELUPD_LIST *pt_link_regu_to_selupd_list (PARSER_CONTEXT * parser, REGU_VARIABLE_LIST regulist,
@@ -4299,6 +4303,7 @@ pt_symbol_info_alloc (void)
       symbols->func_idx_cover_list = NULL;
       symbols->func_idx_routed_list = NULL;
       symbols->heap_scan_filter = false;
+      symbols->push_shared_xasls = NULL;
     }
 
   return symbols;
@@ -19155,6 +19160,15 @@ pt_uncorr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
       /* don't want to include the subqueries from the PT_CTE; its next list is walked above */
       *continue_walk = PT_SKIP_WALK;
     }
+  else if (node->info.query.flag.push_shared)
+    {
+      /* CBRD-28122: a copy of a pushed subquery runs the subqueries in it itself (pt_to_uncorr_subquery_list ()) */
+      *continue_walk = PT_SKIP_WALK;
+    }
+  else if (node->info.query.flag.push_share_target)
+    {
+      info->inner_targets++;
+    }
   /* increment level as we dive into subqueries */
   info->level++;
 
@@ -19184,6 +19198,11 @@ pt_uncorr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continu
       info->level--;
       xasl = (XASL_NODE *) node->info.query.xasl;
 
+      if (node->info.query.flag.push_share_target && !node->info.query.flag.push_shared)
+	{
+	  info->inner_targets--;
+	}
+
       if (node->info.query.flag.shared_view_body)
 	{
 	  /* CBRD-27351: the statement runs the result of a share group first (pt_set_aptr ()) */
@@ -19193,7 +19212,16 @@ pt_uncorr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continu
       /* subquery or cached subquery */
       if (xasl && pt_is_subquery (node))
 	{
-	  if (node->info.query.correlation_level == 0)
+	  if (node->info.query.flag.push_shared)
+	    {
+	      /* CBRD-28122: the copies of a pushed subquery share one XASL, which the set operation of the operands
+	       * they are in runs once before the operands */
+	      if (!info->share_target || info->inner_targets > 0)
+		{
+		  break;
+		}
+	    }
+	  else if (node->info.query.correlation_level == 0)
 	    {
 	      /* add to this level; the overwrite is remembered so a regeneration from this
 	       * same tree can restore the level (and with it the subquery's uncorrelated,
@@ -19214,7 +19242,10 @@ pt_uncorr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continu
 		}
 	    }
 
-	  if (node->info.query.correlation_level == info->level)
+	  /* a copy of a pushed subquery runs before the operands of the set operation: it runs the subqueries in it that
+	   * read outer queries too */
+	  if (node->info.query.flag.push_shared || node->info.query.correlation_level == info->level
+	      || (info->push_shared && node->info.query.correlation_level > info->level))
 	    {
 	      if (node->info.query.flag.subquery_cached)
 		{
@@ -19335,10 +19366,37 @@ pt_to_uncorr_subquery_list (PARSER_CONTEXT * parser, PT_NODE * node)
   info.xasl = NULL;
   info.level = 2;
   info.cte_list = node->info.query.with ? node->info.query.with->info.with_clause.cte_definition_list : NULL;
+  info.share_target = node->info.query.flag.push_share_target;
+  info.push_shared = node->info.query.flag.push_shared;
+  info.inner_targets = 0;
 
   node = parser_walk_leaves (parser, node, pt_uncorr_pre, &info, pt_uncorr_post, &info);
 
   return info.xasl;
+}
+
+/*
+ * pt_push_shared_xasls () - the XASLs of the copies of pushed subqueries in the set operation that encloses the query
+ *			     being generated, NULL if none encloses it (CBRD-28122)
+ *   return:
+ *   parser(in):
+ */
+static PT_NODE **
+pt_push_shared_xasls (PARSER_CONTEXT * parser)
+{
+  SYMBOL_INFO *symbols;
+
+  /* the scope of the query itself is on top; a passed scope is of a query the walk has left for its next */
+  for (symbols = parser->symbols != NULL ? parser->symbols->stack : NULL; symbols != NULL; symbols = symbols->stack)
+    {
+      if (!symbols->passed && symbols->query_node != NULL && PT_IS_QUERY (symbols->query_node)
+	  && symbols->query_node->info.query.flag.push_share_target)
+	{
+	  return &symbols->push_shared_xasls;
+	}
+    }
+
+  return NULL;
 }
 
 /*
@@ -24586,10 +24644,26 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
 {
   XASL_NODE *xasl = NULL;
   PT_NODE *query;
+  PT_NODE **shared_xasls = NULL;
 
   /* we should propagate abort error from the server */
   if (!parser->flag.abort && (PT_IS_QUERY (node) || node->node_type == PT_CTE))
     {
+      if (PT_IS_QUERY (node) && node->info.query.flag.push_shared)
+	{
+	  /* CBRD-28122: the copies of a pushed subquery in the operands of a set operation share the XASL of the first */
+	  shared_xasls = pt_push_shared_xasls (parser);
+	  if (shared_xasls != NULL)
+	    {
+	      query_list = *shared_xasls;
+	    }
+	  else
+	    {
+	      /* no set operation encloses it: the query it is in runs it, as its other subqueries */
+	      node->info.query.flag.push_shared = 0;
+	    }
+	}
+
       /* check for cached query xasl */
       for (query = query_list; query; query = query->next)
 	{
@@ -24758,6 +24832,21 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
 	      /* Cursor rewind path: conn_sql invariant across outer rows; correlated terms only in access_pred. */
 	      XASL_SET_FLAG (xasl, XASL_DBLINK_CURSOR_REWIND);
 	    }
+	}
+
+      if (shared_xasls != NULL)
+	{
+	  /* the other copies of the subquery read this one */
+	  query = parser_new_node (parser, node->node_type);
+	  if (query == NULL)
+	    {
+	      PT_INTERNAL_ERROR (parser, "generate xasl");
+	      return NULL;
+	    }
+	  query->info.query.id = node->info.query.id;
+	  query->info.query.xasl = node->info.query.xasl;
+	  query->info.query.correlation_level = node->info.query.correlation_level;
+	  *shared_xasls = parser_append_node (query, *shared_xasls);
 	}
 
 /* BUG FIX - COMMENT OUT: DO NOT REMOVE ME FOR USE IN THE FUTURE */

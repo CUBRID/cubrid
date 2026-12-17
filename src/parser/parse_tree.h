@@ -3220,6 +3220,9 @@ struct pt_query_info
 				 * its rows counts, the operand takes its place (pt_fold_union_unwrap ()) */
     unsigned shared_view_body:1;	/* CBRD-27351: the derived table of a member of a share group */
     unsigned has_share_groups:1;	/* CBRD-27351: the statement has a share group */
+    unsigned push_shared:1;	/* CBRD-28122: a copy of a scalar subquery a pushed predicate put in an operand of a
+				 * set operation: the copies with its id share one XASL, which the set operation runs */
+    unsigned push_share_target:1;	/* CBRD-28122: the set operation of the operands the copies above are in */
   } flag;
   PT_NODE *order_by;		/* PT_EXPR (list) */
   PT_NODE *orderby_for;		/* PT_EXPR (list) */
@@ -4404,6 +4407,8 @@ struct parser_context
   PT_PLAN_TRACE_INFO plan_trace[MAX_NUM_PLAN_TRACE];
 
   int max_print_len;		/* for pt_short_print */
+
+  int push_share_count;		/* CBRD-28122: the last id given to the copies of a pushed subquery */
 
   char **external_into_label;
   int external_into_label_cnt;

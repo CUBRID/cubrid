@@ -109,6 +109,7 @@ struct symbol_info
   PT_FUNC_INDEX_COVER *func_idx_cover_list;	/* function index expressions to route to their result attribute */
   PT_FUNC_INDEX_COVER *func_idx_routed_list;	/* covered scans of the query whose output is routed */
   bool heap_scan_filter;	/* translating the data filter of a heap scan (pt_to_pred_expr_factor_dnf ()) */
+  PT_NODE *push_shared_xasls;	/* CBRD-28122: the XASLs of the copies of pushed subqueries in the set operation */
 };
 
 typedef struct aggregate_info AGGREGATE_INFO;

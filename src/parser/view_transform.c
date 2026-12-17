@@ -78,6 +78,14 @@
 typedef enum
 { FIND_ID_INLINE_VIEW = 0, FIND_ID_VCLASS } FIND_ID_TYPE;
 
+/* the FROM of a subquery of the term being checked, and of the subqueries around it */
+typedef struct find_id_scope FIND_ID_SCOPE;
+struct find_id_scope
+{
+  PT_NODE *from;
+  FIND_ID_SCOPE *next;
+};
+
 typedef struct find_id_info
 {
   struct
@@ -88,12 +96,15 @@ typedef struct find_id_info
     PT_NODE *subquery;
   } in;
   FIND_ID_TYPE type;
+  FIND_ID_SCOPE *scopes;	/* subqueries of the term being walked */
   struct
   {				/* output section */
     bool found;
     bool others_found;
     bool correlated_found;
     bool pushable;
+    bool subquery_found;	/* the term has a scalar subquery */
+    bool correlated_name_found;	/* a name of the term outside its subqueries reads an enclosing query */
   } out;
 } FIND_ID_INFO;
 
@@ -287,6 +298,7 @@ static bool mq_is_analytic_partition_key_term (PARSER_CONTEXT * parser, PT_NODE 
 static bool pt_check_pushable_subquery_select_list (PARSER_CONTEXT * parser, PT_NODE * query, int pos);
 static PT_NODE *pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static bool pt_check_pushable_term (PARSER_CONTEXT * parser, PT_NODE * term, FIND_ID_INFO * infop);
+static PT_NODE *mq_mark_push_shared_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_find_sort_dependent_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg,
 					     int *continue_walk);
 static PT_NODE *mq_find_attr_reference (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
@@ -5053,8 +5065,24 @@ pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
-      /* simply give up when we find query in predicate refer QA fixed/fderiv3.sql:line165 */
-      infop->out.others_found = true;
+      /* a scalar subquery is pushed; a subquery that gives rows (IN, EXISTS, ANY, ALL) is not */
+      *continue_walk = PT_LIST_WALK;
+      if (infop->scopes == NULL && !tree->info.query.flag.single_tuple)
+	{
+	  infop->out.others_found = true;
+	}
+      else
+	{
+	  /* the names of the subquery are checked as the names of the term, except those of its own specs */
+	  FIND_ID_SCOPE scope;
+
+	  infop->out.subquery_found = true;
+	  scope.from = (node->node_type == PT_SELECT) ? node->info.query.q.select.from : NULL;
+	  scope.next = infop->scopes;
+	  infop->scopes = &scope;
+	  parser_walk_leaves (parser, node, pt_find_only_name_id, infop, NULL, NULL);
+	  infop->scopes = scope.next;
+	}
       break;
 
     case PT_METHOD_CALL:
@@ -5088,6 +5116,13 @@ pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
       /* match specified spec */
       if (!PT_IS_OID_NAME (node) && node->info.name.spec_id == spec->info.spec.id)
 	{
+	  if (infop->scopes != NULL)
+	    {
+	      /* a subquery that reads the derived table has a value for each of its rows: it is not pushed */
+	      infop->out.others_found = true;
+	      break;
+	    }
+
 	  infop->out.found = true;
 	  /* check for subquery, method: does not pushable if we find subquery, method in corresponding item in
 	   * select_list of query */
@@ -5128,6 +5163,15 @@ pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 	}
       else
 	{
+	  /* a spec of a subquery of the term */
+	  for (FIND_ID_SCOPE * scope = infop->scopes; scope != NULL; scope = scope->next)
+	    {
+	      if (pt_find_spec (parser, scope->from, node) != NULL)
+		{
+		  return tree;
+		}
+	    }
+
 	  /* check for other spec */
 	  for (spec = infop->in.others_spec_list; spec; spec = spec->next)
 	    {
@@ -5143,21 +5187,28 @@ pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 	    {
 	      /* is correlated other spec */
 	      infop->out.correlated_found = true;
+	      if (infop->scopes == NULL)
+		{
+		  infop->out.correlated_name_found = true;
+		}
 	    }
 	}
       break;
 
     case PT_EXPR:
-      /* simply give up when we find rownum, inst_num(), orderby_num() in predicate */
-      if (node->info.expr.op == PT_ROWNUM || node->info.expr.op == PT_INST_NUM || node->info.expr.op == PT_ORDERBY_NUM)
+      /* simply give up when we find rownum, inst_num(), orderby_num() in predicate; those of a subquery number the
+       * rows of the subquery */
+      if (infop->scopes == NULL
+	  && (node->info.expr.op == PT_ROWNUM || node->info.expr.op == PT_INST_NUM
+	      || node->info.expr.op == PT_ORDERBY_NUM))
 	{
 	  infop->out.others_found = true;
 	}
       break;
 
     case PT_FUNCTION:
-      /* simply give up when we find groupby_num() in predicate */
-      if (node->info.function.function_type == PT_GROUPBY_NUM)
+      /* simply give up when we find groupby_num() in predicate, but not in a subquery */
+      if (infop->scopes == NULL && node->info.function.function_type == PT_GROUPBY_NUM)
 	{
 	  infop->out.others_found = true;
 	}
@@ -5200,6 +5251,9 @@ pt_check_pushable_term (PARSER_CONTEXT * parser, PT_NODE * term, FIND_ID_INFO * 
   infop->out.others_found = false;
   infop->out.correlated_found = false;
   infop->out.pushable = true;	/* guess as true */
+  infop->out.subquery_found = false;
+  infop->out.correlated_name_found = false;
+  infop->scopes = NULL;
 
   parser_walk_leaves (parser, term, pt_find_only_name_id, infop, NULL, NULL);
 
@@ -6909,6 +6963,83 @@ mq_clear_or_derived_marks (PT_NODE * term)
 }
 
 /*
+ * mq_mark_push_shared_pre () - give a scalar subquery of a predicate pushed into a set operation an id of its own: its
+ *				copies in the operands share one XASL (parser_generate_xasl_proc ())
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_mark_push_shared_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (PT_IS_QUERY (node))
+    {
+      node->info.query.flag.push_shared = 1;
+      node->info.query.id = (UINTPTR) (++parser->push_share_count);
+      /* the subqueries in it go with it */
+      *continue_walk = PT_LIST_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * mq_get_subquery_level_pre () - the least correlation level of the subqueries of a term
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): int, 0 if no subquery is correlated
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+mq_get_subquery_level_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  int *level = (int *) arg;
+
+  if (PT_IS_QUERY (node))
+    {
+      /* the level of a subquery covers the subqueries in it */
+      if (node->info.query.correlation_level > 0 && (*level == 0 || node->info.query.correlation_level < *level))
+	{
+	  *level = node->info.query.correlation_level;
+	}
+      *continue_walk = PT_LIST_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * mq_lower_correlation_level () - lower a set operation and each of its operands to the level a pushed term reads,
+ *				   keeping a closer one
+ *   return:
+ *   parser(in):
+ *   query(in/out):
+ *   level(in): level for the query; an operand is one level deeper (pt_set_correlation_level ())
+ */
+static void
+mq_lower_correlation_level (PARSER_CONTEXT * parser, PT_NODE * query, int level)
+{
+  if (!PT_IS_QUERY (query))
+    {
+      return;
+    }
+
+  if (query->info.query.correlation_level == 0 || query->info.query.correlation_level > level)
+    {
+      query->info.query.correlation_level = level;
+    }
+
+  if (query->node_type != PT_SELECT)
+    {
+      mq_lower_correlation_level (parser, query->info.query.q.union_.arg1, level + 1);
+      mq_lower_correlation_level (parser, query->info.query.q.union_.arg2, level + 1);
+    }
+}
+
+/*
  * mq_copypush_sargable_terms_helper() -
  *   return:
  *   parser(in):
@@ -6948,6 +7079,8 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 {
   PT_NODE *term, *new_term, *push_term_list;
   int push_cnt, push_correlated_cnt, copy_cnt;
+  int subquery_level, push_subquery_level;
+  bool pushable_term;
   PT_NODE *temp;
   int nullable_cnt;		/* nullable terms count */
   PT_NODE *save_next, *in_spec;
@@ -6958,6 +7091,7 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
   push_term_list = NULL;
   push_cnt = 0;
   push_correlated_cnt = 0;
+  push_subquery_level = 0;
 
   copy_cnt = -1;
 
@@ -7069,8 +7203,27 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	  continue;
 	}
 
-      if (pt_check_pushable_term (parser, term, infop)
-	  && (!has_analytic || mq_is_analytic_partition_key_term (parser, term, spec, subquery)))
+      /* a term with a subquery is pushed only into a set operation, and only if the subquery gives the same result and
+       * no side effect for each evaluation */
+      subquery_level = 0;
+      pushable_term = pt_check_pushable_term (parser, term, infop);
+      if (pushable_term && infop->out.subquery_found)
+	{
+	  /* the least level of the subqueries of this term alone */
+	  save_next = term->next;
+	  term->next = NULL;
+	  (void) parser_walk_tree (parser, term, mq_get_subquery_level_pre, &subquery_level, pt_continue_walk, NULL);
+	  term->next = save_next;
+	}
+      if (pushable_term
+	  && (!has_analytic || mq_is_analytic_partition_key_term (parser, term, spec, subquery))
+	  && (!infop->out.subquery_found
+	      || ((PT_IS_UNION (subquery) || PT_IS_DIFFERENCE (subquery) || PT_IS_INTERSECTION (subquery))
+		  && pt_is_result_reuse_safe (parser, term)
+		  /* correlated through its subqueries: the set operation gets their level (below); with a correlated
+		   * name outside them: only into an uncorrelated set operation, as a correlated column term */
+		  && (!infop->out.correlated_found || infop->out.correlated_name_found || subquery_level > 1)
+		  && (!infop->out.correlated_name_found || subquery->info.query.correlation_level == 0))))
 	{
 	  /* copy term */
 	  new_term = parser_copy_tree (parser, term);
@@ -7087,12 +7240,23 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	      PT_EXPR_INFO_CLEAR_FLAG (new_term, PT_EXPR_INFO_COPYPUSH);
 	      mq_clear_or_derived_marks (new_term);
 	    }
+	  if (infop->out.subquery_found)
+	    {
+	      /* the set operation runs a subquery of the term once for all its operands */
+	      new_term = parser_walk_tree (parser, new_term, mq_mark_push_shared_pre, NULL, NULL, NULL);
+	      subquery->info.query.flag.push_share_target = 1;
+	    }
 	  push_term_list = parser_append_node (new_term, push_term_list);
 
 	  push_cnt++;
-	  if (infop->out.correlated_found)
+	  if (infop->out.correlated_found && (!infop->out.subquery_found || infop->out.correlated_name_found))
 	    {
+	      /* a correlated column term */
 	      push_correlated_cnt++;
+	    }
+	  if (subquery_level > 0 && (push_subquery_level == 0 || subquery_level < push_subquery_level))
+	    {
+	      push_subquery_level = subquery_level;
 	    }
 	}
     }				/* for (term = ...) */
@@ -7109,6 +7273,13 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	    {
 	      pt_set_correlation_level (parser, subquery, statement->info.query.correlation_level + 1);
 	    }
+	}
+
+      if (push_subquery_level > 0)
+	{
+	  /* a subquery of level L reads a query L levels out of the derived table: the set operation is lowered to L,
+	   * each operand to L + 1 */
+	  mq_lower_correlation_level (parser, subquery, push_subquery_level);
 	}
 
       /* free alloced */
