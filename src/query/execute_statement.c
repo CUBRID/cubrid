@@ -17554,6 +17554,11 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   PT_NODE *hv, *save_next = NULL;
   PT_NODE **host_var_p, *prev;
   PT_MISC_TYPE save_flag;
+#if !defined (NDEBUG)
+  /* the heads of parser's lists that context appends to, to check below that parser's own lists stay as they were */
+  PT_NODE *orphans_at_entry = parser->orphans;
+  PT_NODE *false_queries_at_entry = parser->false_queries;
+#endif /* !NDEBUG */
 
   context = *parser;
 
@@ -17652,6 +17657,15 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   /* move blocks context added into parser's own list to avoid leaking them. */
   parser->string_blocks = context.string_blocks;
+  /* likewise the lists context appended to: when parser's list was empty, only context has the new head. this is
+   * right only while nothing adds to parser's own lists during the prepare; context only appends to their ends.
+   * the orphans (e.g. constants pt_make_regu_constant () copied) are freed by pt_free_orphans () after the execution
+   * or at the end of the session (db_close_session ()), and the false queries by parser_free_parser (). no prepare is
+   * known to start a new false query list (a folded value the prepare copies was already registered on parser at
+   * compile time), so handing back false_queries is defensive */
+  assert (parser->orphans == orphans_at_entry && parser->false_queries == false_queries_at_entry);
+  parser->orphans = context.orphans;
+  parser->false_queries = context.false_queries;
   /* and keep what context made for later compilations with parser: the histogram copies, and a plan text buffer the
    * subquery made larger -- while parser's own compilation has not started its plan text, which may sit in the old
    * buffer */
