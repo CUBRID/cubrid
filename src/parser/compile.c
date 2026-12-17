@@ -400,7 +400,6 @@ pt_compile (PARSER_CONTEXT * parser, PT_NODE * volatile statement)
       /* restore link */
       if (statement)
 	{
-	  (void) parser_walk_tree (parser, statement, pt_semi_anti_clear_do_not_fold, NULL, NULL, NULL);
 	  statement->next = next;
 	}
     }
