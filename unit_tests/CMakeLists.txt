@@ -54,6 +54,7 @@ option (UNIT_TEST_CONNECTION "Unit testing: connection placement")
 option (UNIT_TEST_WORKER_POOL_ELASTIC "Unit testing: elastic worker pool capacity policy")
 option (UNIT_TEST_SYSTEM_PARAMETER "Unit testing: server check of a system parameter change request")
 option (UNIT_TEST_SYSTEM_CATALOG "Unit testing: catalog file records")
+option (UNIT_TEST_HISTOGRAM "Unit testing: histogram blob and join selectivity")
 
 message("  unit_tests/...")
 
@@ -187,6 +188,11 @@ if (UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
   message("    system_catalog")
   add_subdirectory(system_catalog)
 endif(UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
+
+if (UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
+  message("    histogram")
+  add_subdirectory(histogram)
+endif(UNIT_TESTS OR UNIT_TEST_HISTOGRAM)
 
 #[[
 TODO compilation fails
