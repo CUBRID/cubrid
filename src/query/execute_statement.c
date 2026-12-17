@@ -26082,10 +26082,17 @@ do_copy (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
   else if (!ER_IS_ABORTED_DUE_TO_DEADLOCK (error) && !ER_IS_SERVER_DOWN_ERROR (error))
     {
-      /* the transport allows a refused open to have done work in the transaction, as a failed statement does */
+      /* the transport allows a refused open to have done work in the transaction, as a failed statement does.
+       * A rollback that finds the transaction already aborted by the server aborts it whole and clears the saved
+       * errors (tran_unilaterally_abort ()), so restore only what is still saved, as stream_roll_back_given_up () */
       er_stack_push ();
       (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_COPY);
-      er_stack_pop ();
+      er_restore_last_error ();
+      /* a rollback that failed left its own error; report the code of the error that is set */
+      if (er_errid () != NO_ERROR)
+	{
+	  error = er_errid ();
+	}
     }
 
 end:
