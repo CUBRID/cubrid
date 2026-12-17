@@ -30,6 +30,7 @@
 #include "histogram_sampler_sr.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <new>
 #include <string>
 #include <utility>
@@ -119,6 +120,32 @@ namespace
 	  }
       }
     return heap_attrinfo_access (attrid, attr_info);
+  }
+
+  /*
+   * read_peeked_row () - heap_attrinfo_read_dbvalues () for a row the scan peeked
+   *   return: error code
+   *   oid(in): the row
+   *   recdes(in/out): the row's record, which may point into the page scan_cache holds
+   *   scan_cache(in/out): the scan's cache, whose area takes the copy of the record
+   *   attr_info(in/out): the values read; valid until the next row is fetched
+   *
+   * Note: a row stored before an ALTER has an older representation. Fetching it may let go of the page and fix it
+   *       again in another frame, so such a record is copied before the fetch (CBRD-29097). attr_info keeps the
+   *       representation, so a run of rows with the same one costs a single copy.
+   */
+  int
+  read_peeked_row (THREAD_ENTRY *thread_p, const OID *oid, RECDES *recdes, HEAP_SCANCACHE *scan_cache,
+		   HEAP_CACHE_ATTRINFO *attr_info)
+  {
+    if (heap_attrinfo_needs_old_repr (recdes, attr_info) && !scan_cache->is_recdes_assigned_to_area (*recdes))
+      {
+	const char *peeked = recdes->data;
+
+	scan_cache->assign_recdes_to_area (*recdes, (size_t) recdes->length);
+	std::memcpy (recdes->data, peeked, recdes->length);
+      }
+    return heap_attrinfo_read_dbvalues (thread_p, oid, recdes, attr_info);
   }
 
   /* value category derived from the attribute domain type */
@@ -1369,7 +1396,7 @@ namespace
 		break;
 	      }
 	    (*total_rows)++;
-	    error = heap_attrinfo_read_dbvalues (thread_p, &cur_oid, &recdes, &attr_info);
+	    error = read_peeked_row (thread_p, &cur_oid, &recdes, &scan_cache, &attr_info);
 	    if (error != NO_ERROR)
 	      {
 		ASSERT_ERROR ();
@@ -2680,7 +2707,7 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 	}
       (*out_total_rows)++;
 
-      error = heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &recdes, &attr_info);
+      error = read_peeked_row (thread_p, &inst_oid, &recdes, &scan_cache, &attr_info);
       if (error != NO_ERROR)
 	{
 	  ASSERT_ERROR ();

@@ -12579,6 +12579,43 @@ exit_on_error:
 }
 
 /*
+ * heap_attrinfo_needs_old_repr () - Does reading this record fetch a representation that attr_info does not hold?
+ *   return: true if heap_attrinfo_read_dbvalues () would fetch the representation of the record
+ *   recdes(in): The instance record descriptor
+ *   attr_info(in): The attribute information structure
+ *
+ * Note: The fetch may read the class record, and the ordered fix of its page (pgbuf_ordered_fix ()) may let go of the
+ *       heap pages this thread holds and fix them again, maybe in other frames. A record peeked in such a page is not
+ *       valid after it: a caller that peeks copies the record first.
+ */
+bool
+heap_attrinfo_needs_old_repr (RECDES * recdes, const HEAP_CACHE_ATTRINFO * attr_info)
+{
+  REPR_ID reprid;
+
+  if (attr_info->num_values == -1 || recdes->data == NULL)
+    {
+      return false;
+    }
+
+  reprid = or_rep_id (recdes);
+  return (reprid != attr_info->last_classrepr->id
+	  && (attr_info->read_classrepr == NULL || attr_info->read_classrepr->id != reprid));
+}
+
+#if !defined (NDEBUG)
+/*
+ * heap_attrinfo_recache_hold () - pgbuf_ordered_callback () function: hold while the heap pages are let go
+ *   return: NO_ERROR
+ */
+static int
+heap_attrinfo_recache_hold (THREAD_ENTRY * thread_p, void *args)
+{
+  return FI_TEST_ARG (thread_p, FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD, args, FI_INIT_STATE);
+}
+#endif /* !NDEBUG */
+
+/*
  * heap_attrinfo_recache () - Recache attribute information for given attrinfo
  *   return: NO_ERROR
  *   reprid(in): Cache this class representation
@@ -12657,6 +12694,19 @@ heap_attrinfo_recache (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACHE_ATTRI
 	  value->rd_attrepr = NULL;	/* see the short-cut path above */
 	}
     }
+#if !defined (NDEBUG)
+  if (FI_INSERTED (FI_TEST_HEAP_OLD_REPR_FETCH_REFIX_HOLD))
+    {
+      /* what the ordered fix of a busy class record page does to the heap pages this thread holds */
+      int hold_seconds = 5;
+
+      ret = pgbuf_ordered_callback (thread_p, heap_attrinfo_recache_hold, &hold_seconds);
+      if (ret != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
+    }
+#endif /* !NDEBUG */
   attr_info->read_classrepr =
     heap_classrepr_get (thread_p, &attr_info->class_oid, NULL, reprid, &attr_info->read_cacheindex);
   if (attr_info->read_classrepr == NULL)
