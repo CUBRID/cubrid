@@ -1866,6 +1866,20 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	}
     }
 
+#if defined (SA_MODE)
+  /* A prepared transaction finds its DBLink participants again by the rows it inserted in _db_global_tran, and it
+   * tells them from the rows of another transaction with the same gtrid by their insert MVCCID
+   * (log_2pc_dblink_collect_prepared ()). SA_MODE has no MVCCID: the transaction has none and the rows are stored
+   * without an MVCC header. Refuse before anything changes, so the transaction stays active and its commit or
+   * rollback ends the participants as usual. */
+  if (log_2pc_is_tran_distributed (tdes))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_IN_STANDALONE, 1,
+	      "PREPARE TO COMMIT of a transaction with DBLink participants");
+      return tdes->state;
+    }
+#endif /* SA_MODE */
+
   /* Check that the global transaction id is unique, and take a prepared slot, in one scan of the table */
   error_code = log_2pc_reserve_prepared_slot (thread_p, tdes, gtrid);
   if (error_code != NO_ERROR)
@@ -3340,7 +3354,8 @@ log_2pc_dblink_collect_prepared (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2
   if (tdes->gtrid == LOG_2PC_NULL_GTRID || !(LOG_ISTRAN_2PC_PREPARE (tdes) || LOG_ISTRAN_ACTIVE (tdes))
       || !MVCCID_IS_VALID (tdes->mvccinfo.id))
     {
-      /* without an MVCCID the transaction wrote no row */
+      /* without an MVCCID the transaction wrote no row. An SA_MODE transaction has no MVCCID, and SA_MODE refuses
+       * to prepare a transaction with DBLink participants (log_2pc_prepare_global_tran ()). */
       return;
     }
 
