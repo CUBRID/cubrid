@@ -100,6 +100,7 @@
 #include "method_callback.hpp"
 #include "sp_context_rules.hpp"
 #include "network.h"
+#include "histogram_cl.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -229,6 +230,8 @@ static PT_NODE *do_replace_names_for_insert_values_pre (PARSER_CONTEXT * parser,
 static int do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
 static void do_auto_parameterize_internal_lob_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
 static int do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement);
+static bool do_leaves_plan_to_first_execution (PARSER_CONTEXT * parser, PT_NODE * statement, bool may_defer_plan,
+					       int *err);
 static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * statement,
 			       const char **savepoint_name, int *row_count_ptr);
 static void init_compile_context (PARSER_CONTEXT * parser);
@@ -4535,14 +4538,33 @@ static int
 do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int err = NO_ERROR;
+  bool may_defer_plan = parser->flag.may_defer_plan;
 
   init_compile_context (parser);
+
+  /* CBRD-28656: only the statement itself may leave its plan to the first execution, which makes that plan
+   * alone: not a subquery prepared ahead of it, nor the SELECT a client-side UPDATE, DELETE or MERGE prepares */
+  parser->flag.may_defer_plan = 0;
 
   /* All CTE and sub-queries included in the query must be prepared first. */
   err = do_check_subquery_cache (parser, statement);
   if (err != NO_ERROR)
     {
       return err;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_DELETE:
+    case PT_UPDATE:
+    case PT_SELECT:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+    case PT_UNION:
+      parser->flag.may_defer_plan = may_defer_plan;
+      break;
+    default:
+      break;
     }
 
   switch (statement->node_type)
@@ -4572,6 +4594,7 @@ do_prepare_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
       /* there are no actions for other types of statements */
       break;
     }
+  parser->flag.may_defer_plan = 0;
 
 err_exit:
   return ((err == ER_FAILED && (err = er_errid ()) == NO_ERROR) ? ER_GENERIC_ERROR : err);
@@ -10855,12 +10878,19 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_OBJECT *class_obj;
   int has_trigger, has_unique, has_any_update_trigger, au_save, has_virt = 0;
   bool server_update;
+  bool may_defer_plan;
 
   if (parser == NULL || statement == NULL)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       return ER_OBJ_INVALID_ARGUMENTS;
     }
+
+  /* CBRD-28656: a single server-side UPDATE may leave its plan to the first execution; the SELECT a client-side
+   * one prepares below may not */
+  may_defer_plan = parser->flag.may_defer_plan && statement->next == NULL;
+  parser->flag.may_defer_plan = 0;
+  statement->flag.plan_deferred = 0;
 
   for (err = NO_ERROR; statement && (err >= NO_ERROR); statement = statement->next)
     {
@@ -11081,7 +11111,17 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 		}
 	    }
 
-	  if (stream.xasl_id == NULL && err == NO_ERROR)
+	  if (stream.xasl_id == NULL && err == NO_ERROR && contextp->recompile_xasl == false
+	      && do_leaves_plan_to_first_execution (parser, statement, may_defer_plan, &err))
+	    {
+	      /* CBRD-28656: no plan in the cache, and the one made now would be planned again by the first
+	       * execution: that execution makes the only one (see do_prepare_select ()) */
+	      statement->flag.plan_deferred = 1;
+	      statement->flag.hv_pred_plan_unpeeked = 1;
+	      statement->flag.limit_guess_unpeeked = 0;
+	      statement->flag.use_plan_cache = 0;
+	    }
+	  else if (stream.xasl_id == NULL && err == NO_ERROR)
 	    {
 	      /* cache not found; make XASL from the parse tree including query optimization and plan generation */
 
@@ -12683,11 +12723,22 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
   bool server_delete, has_virt_obj;
   PT_NODE *node = NULL;
   PT_NODE *save_stmt = statement;
+  bool may_defer_plan;
 
   if (parser == NULL)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  /* CBRD-28656: a single server-side DELETE may leave its plan to the first execution; the SELECT a client-side
+   * one prepares below and the statements of a multi-table DELETE may not */
+  may_defer_plan = (parser->flag.may_defer_plan && statement != NULL && statement->next == NULL && parent == NULL
+		    && statement->info.delete_.del_stmt_list == NULL);
+  parser->flag.may_defer_plan = 0;
+  if (statement != NULL)
+    {
+      statement->flag.plan_deferred = 0;
     }
 
   for (err = NO_ERROR; statement && (err >= NO_ERROR); statement = statement->next)
@@ -12866,7 +12917,17 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 		  statement->flag.bind_watch_candidate = 1;
 		}
 	    }
-	  if (stream.xasl_id == NULL && err == NO_ERROR)
+	  if (stream.xasl_id == NULL && err == NO_ERROR && contextp->recompile_xasl == false
+	      && do_leaves_plan_to_first_execution (parser, statement, may_defer_plan, &err))
+	    {
+	      /* CBRD-28656: no plan in the cache, and the one made now would be planned again by the first
+	       * execution: that execution makes the only one (see do_prepare_select ()) */
+	      statement->flag.plan_deferred = 1;
+	      statement->flag.hv_pred_plan_unpeeked = 1;
+	      statement->flag.limit_guess_unpeeked = 0;
+	      statement->flag.use_plan_cache = 0;
+	    }
+	  else if (stream.xasl_id == NULL && err == NO_ERROR)
 	    {
 	      /* cache not found; make XASL from the parse tree including query optimization and plan generation */
 
@@ -17139,6 +17200,55 @@ do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NOD
 }
 
 /*
+ * do_leaves_plan_to_first_execution () - CBRD-28656: whether the prepare of a statement that found no plan in the
+ *   XASL cache makes none and leaves it to the first execution
+ * return	  : true to make no plan now
+ * parser (in)	  : parser context
+ * statement (in) : the statement being prepared, whose plan the cache does not have
+ * may_defer_plan (in) : the first execution of this statement is known to make a plan left to it
+ * err (out)	  : the error of a statistics check that ended the transaction; the answer is false then
+ *
+ * Note: a plan made without values for a statement one of whose host variable predicates a histogram prices
+ *	 carries HV_PRED_PLAN_UNPEEKED, and the first execution replaces it with the plan of its values: the
+ *	 statement is planned twice, and sessions that prepared before the first of them executed each replace
+ *	 the cache entry again. Making no plan here leaves one plan to make, and it enters the cache as a new
+ *	 entry: a session that finds the entry another one made meanwhile takes it.
+ *	 Only where the execution is known to make the plan (may_defer_plan: the statement the session prepares,
+ *	 not a subquery prepared ahead of it nor the SELECT of a client-side UPDATE or DELETE) and nothing asked
+ *	 for a plan now: a RECOMPILE, a compilation that only prints the plan. A target of the plan variants keeps its plan
+ *	 without values: it is the base entry the variants are registered under.
+ */
+static bool
+do_leaves_plan_to_first_execution (PARSER_CONTEXT * parser, PT_NODE * statement, bool may_defer_plan, int *err)
+{
+  *err = NO_ERROR;
+
+  if (!may_defer_plan || parser->flag.set_host_var || parser->host_var_count <= 0
+      || statement->flag.recompile || qo_need_skip_execution ())
+    {
+      return false;
+    }
+  if (!histogram_stmt_has_histogram_hv_predicate (parser, statement))
+    {
+      if (histogram_bind_check_aborted ())
+	{
+	  *err = er_errid ();
+	  if (*err == NO_ERROR)
+	    {
+	      assert (false);
+	      *err = ER_FAILED;
+	    }
+	}
+      return false;
+    }
+  if (prm_get_integer_value (PRM_ID_PLAN_CACHE_BIND_VARIANTS) > 0 && histogram_bind_watch_candidate (parser, statement))
+    {
+      return false;
+    }
+  return true;
+}
+
+/*
  * do_prepare_select() - Prepare the SELECT statement including optimization and
  *                       plan generation, and creating XASL as the result
  *   return: Error code
@@ -17235,6 +17345,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* the plan about to be looked up or compiled says again whether the statement is a target */
   statement->flag.bind_watch_candidate = 0;
   statement->info.query.limit_opt_flags = 0;
+  statement->flag.plan_deferred = 0;
   /* look up server's XASL cache for this query string and get XASL file id (XASL_ID) returned if found */
   contextp->recompile_xasl = statement->flag.recompile;
   if (statement->flag.recompile == 0)
@@ -17291,6 +17402,20 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  statement->info.query.limit_opt_flags = stream.xasl_header->xasl_flag & XASL_LIMIT_OPT_FLAGS;
 	}
+    }
+
+  if (stream.xasl_id == NULL && err == NO_ERROR && contextp->recompile_xasl == false
+      && do_leaves_plan_to_first_execution (parser, statement, parser->flag.may_defer_plan, &err))
+    {
+      /* CBRD-28656: the cache has no plan, and the one made now would be planned again by the first execution:
+       * that execution makes the only one. It is marked as a plan made without values is, so the first
+       * execution prices its values the same way */
+      statement->flag.plan_deferred = 1;
+      statement->flag.hv_pred_plan_unpeeked = 1;
+      statement->flag.limit_guess_unpeeked = 0;
+      statement->flag.use_plan_cache = 0;
+      statement->xasl_id = NULL;
+      return NO_ERROR;
     }
 
   if (stream.xasl_id == NULL && err == NO_ERROR)
@@ -17554,6 +17679,11 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
   PT_NODE *hv, *save_next = NULL;
   PT_NODE **host_var_p, *prev;
   PT_MISC_TYPE save_flag;
+#if !defined (NDEBUG)
+  /* the heads of parser's lists that context appends to, to check below that parser's own lists stay as they were */
+  PT_NODE *orphans_at_entry = parser->orphans;
+  PT_NODE *false_queries_at_entry = parser->false_queries;
+#endif /* !NDEBUG */
 
   context = *parser;
 
@@ -17652,6 +17782,15 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   /* move blocks context added into parser's own list to avoid leaking them. */
   parser->string_blocks = context.string_blocks;
+  /* likewise the lists context appended to: when parser's list was empty, only context has the new head. this is
+   * right only while nothing adds to parser's own lists during the prepare; context only appends to their ends.
+   * the orphans (e.g. constants pt_make_regu_constant () copied) are freed by pt_free_orphans () after the execution
+   * or at the end of the session (db_close_session ()), and the false queries by parser_free_parser (). no prepare is
+   * known to start a new false query list (a folded value the prepare copies was already registered on parser at
+   * compile time), so handing back false_queries is defensive */
+  assert (parser->orphans == orphans_at_entry && parser->false_queries == false_queries_at_entry);
+  parser->orphans = context.orphans;
+  parser->false_queries = context.false_queries;
   /* and keep what context made for later compilations with parser: the histogram copies, and a plan text buffer the
    * subquery made larger -- while parser's own compilation has not started its plan text, which may sit in the old
    * buffer */

@@ -319,10 +319,21 @@ global_tran_queue_expand (void)
 
 /* Callback for dblink_global_tran_scan_for_recovery: enqueue participant data to daemon */
 static bool
-dblink_2pc_recovery_callback (const DBLINK_GLOBAL_TRAN_ROW * row_data)
+dblink_2pc_recovery_callback (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg)
 {
+  THREAD_ENTRY *thread_p = (THREAD_ENTRY *) arg;
   DBLINK_CONN_INFO participant;
   char state;
+
+  /* The participants of a transaction that recovery left prepared (in doubt) wait for the decision of its outside
+   * coordinator, which the commit or rollback of that transaction delivers (log_2pc_dblink_end_prepared ()). Its
+   * rows read 'P', or 'C' if the snapshot sees its update: neither is a decision yet. Its rows are the ones it wrote,
+   * not every row of its gtrid: an earlier transaction with the same gtrid may have left rows whose decision is
+   * here to deliver. */
+  if (log_2pc_is_prepared_mvccid (thread_p, row_data->insert_mvccid))
+    {
+      return true;
+    }
 
   /* For 'P' state (before decision), use ABORT for recovery */
   if (row_data->state == DBLINK_2PC_STATE_PREPARE)
@@ -369,7 +380,7 @@ dblink_2pc_daemon_recovery_with_thread (THREAD_ENTRY * thread_p)
       return;
     }
 
-  error = dblink_global_tran_scan_for_recovery (thread_p, dblink_2pc_recovery_callback);
+  error = dblink_global_tran_scan_for_recovery (thread_p, dblink_2pc_recovery_callback, thread_p);
   if (error == NO_ERROR)
     {
       xtran_server_commit (thread_p, false);

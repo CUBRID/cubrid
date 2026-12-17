@@ -103,6 +103,10 @@ int analyze_classes_multi_by_reservoir (THREAD_ENTRY *thread_p, const char *tbl_
 bool histogram_stmt_has_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement);
 /* true if HAVING compares an aggregate the planner prices with a value against a host variable (CBRD-27811) */
 bool histogram_stmt_has_having_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement);
+/* CBRD-28656: true if a histogram prices one of the statement's (column op ?) predicates: the first execution of
+ * a plan made without values replans it. Reads no value. Checks the statistics of the predicates' classes against
+ * the server as a fingerprint does; false with histogram_bind_check_aborted () when a check ended the transaction */
+bool histogram_stmt_has_histogram_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *statement);
 
 /*===========================================================================*/
 /* bind-value plans (per-predicate fingerprint)
