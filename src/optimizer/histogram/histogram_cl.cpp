@@ -2866,9 +2866,10 @@ histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity,
   const int nmcv1 = static_cast<int> (reader1.mcv_count ());
   const int nmcv2 = static_cast<int> (reader2.mcv_count ());
   /* per-side distinct count from the same blob the MCV masses came from, so the
-   * (nd - nmcv) and (nd - nmatches) denominators below can never go negative */
-  const double nd1 = static_cast<double> (reader1.nonmcv_distinct ()) + nmcv1;
-  const double nd2 = static_cast<double> (reader2.nonmcv_distinct ()) + nmcv2;
+   * (nd - nmcv) and (nd - nmatches) denominators below can never go negative. The non-MCV part is the one a
+   * join divides by (nonmcv_distinct_for_join ()): bucket NDVs scaled up to the column's NDV are left out */
+  const double nd1 = static_cast<double> (reader1.nonmcv_distinct_for_join ()) + nmcv1;
+  const double nd2 = static_cast<double> (reader2.nonmcv_distinct_for_join ()) + nmcv2;
 
   matchprodfreq = clamp01 (matchprodfreq);
   matchfreq1 = clamp01 (matchfreq1);
