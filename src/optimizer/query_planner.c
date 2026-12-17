@@ -17369,16 +17369,18 @@ qo_strip_value_preserving_cast (PT_NODE * node)
  *   buf(in/out): storage for a value computed here; the caller clears it with pr_clear_value () when done with the
  *		  result
  *
- * Note: every estimator takes the value of a constant or a host variable from here, so they agree on it.
+ * Note: the comparison, equality, BETWEEN and range estimates and the bind-value plan watch (bind_card_arg_value ())
+ *	 take the value of a constant or a host variable from here, so they agree on it. The LIKE, RLIKE, IN-list and
+ *	 HAVING estimates still read their operands themselves (qo_in_list_elem_value (), qo_having_value ()).
  *	 A constant under a cast that changes its value (CAST ('2026-01-02' AS DATETIME), and the cast a view keeps from
  *	 the string constant of its definition) is not folded before the optimizer: a cast is folded only when it is
  *	 flagged PT_EXPR_INFO_CAST_SHOULD_FOLD. It has one value all the same, and this computes it the way constant
  *	 folding would (pt_evaluate_db_value_expr ()), so the histogram prices it as it prices that constant.
  *	 The histogram keys a value by its own type (histogram_extract_key ()), so the computed value is used only when
  *	 its type is the column's, and only for a number or a date and time: a string or a bit string also compares by
- *	 its collation and padding, and these are values held in the DB_VALUE itself, so an estimate that is abandoned
- *	 (QO_ABORT) before the caller clears buf leaks nothing. A cast that cannot be computed, or computes NULL, leaves the default selectivity with no error
- *	 behind: the statement raises it when it runs, as before.
+ *	 its collation and padding. A number or a date and time is held in the DB_VALUE itself, so an estimate that is
+ *	 abandoned (QO_ABORT) before the caller clears buf leaks nothing. A cast that cannot be computed, or computes
+ *	 NULL, leaves the default selectivity with no error behind: the statement raises it when it runs, as before.
  */
 DB_VALUE *
 qo_operand_value (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * column, DB_VALUE * buf)
@@ -17452,12 +17454,47 @@ qo_operand_value (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * column, DB_
     }
   er_stack_pop ();
 
-  if (status != DOMAIN_COMPATIBLE || DB_IS_NULL (buf))
+  /* a NaN bound matches no row, and the histogram reads it as past every value (a range from it would read as all
+   * rows): keep the default as for a NaN host variable (CBRD-28746) */
+  if (status != DOMAIN_COMPATIBLE || DB_IS_NULL (buf)
+      || (DB_VALUE_TYPE (buf) == DB_TYPE_DOUBLE && isnan (db_get_double (buf)))
+      || (DB_VALUE_TYPE (buf) == DB_TYPE_FLOAT && isnan (db_get_float (buf))))
     {
       pr_clear_value (buf);
       return NULL;
     }
   return buf;
+}
+
+/*
+ * qo_comparison_values () - the classes of the two sides of a comparison and the value of the side compared with a
+ *			     column
+ *   return: nothing
+ *   parser(in):
+ *   lhs(in), rhs(in): the two sides, with the casts that keep their values stripped
+ *   pc_lhs(out), pc_rhs(out): their classes (qo_classify ()); a cast of a constant that qo_operand_value () computes
+ *			      is PC_CONST
+ *   lhs_value(out), rhs_value(out): the value of the side compared with a column, or NULL
+ *   buf(in/out): storage for a computed value, cleared by the caller with pr_clear_value (). One is enough: a side is
+ *		  computed only against a column on the other side, so at most one of the two is.
+ */
+static void
+qo_comparison_values (PARSER_CONTEXT * parser, PT_NODE * lhs, PT_NODE * rhs, PRED_CLASS * pc_lhs, PRED_CLASS * pc_rhs,
+		      DB_VALUE ** lhs_value, DB_VALUE ** rhs_value, DB_VALUE * buf)
+{
+  *pc_lhs = qo_classify (lhs);
+  *pc_rhs = qo_classify (rhs);
+
+  *rhs_value = (*pc_lhs == PC_ATTR) ? qo_operand_value (parser, rhs, lhs, buf) : NULL;
+  *lhs_value = (*pc_rhs == PC_ATTR) ? qo_operand_value (parser, lhs, rhs, buf) : NULL;
+  if (*rhs_value != NULL && *pc_rhs == PC_OTHER)
+    {
+      *pc_rhs = PC_CONST;
+    }
+  if (*lhs_value != NULL && *pc_lhs == PC_OTHER)
+    {
+      *pc_lhs = PC_CONST;
+    }
 }
 
 /*
@@ -18037,22 +18074,9 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
   rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
-  /* the class of lhs and rhs */
-  pc_lhs = qo_classify (lhs);
-  pc_rhs = qo_classify (rhs);
-
-  /* the value of the side compared with a column (qo_operand_value ()) -- a constant under a cast reads as one */
+  /* the class of lhs and rhs, and the value of the side compared with a column */
   db_make_null (&value_buf);
-  rhs_value = (pc_lhs == PC_ATTR) ? qo_operand_value (env->parser, rhs, lhs, &value_buf) : NULL;
-  lhs_value = (pc_rhs == PC_ATTR) ? qo_operand_value (env->parser, lhs, rhs, &value_buf) : NULL;
-  if (rhs_value != NULL && pc_rhs == PC_OTHER)
-    {
-      pc_rhs = PC_CONST;
-    }
-  if (lhs_value != NULL && pc_lhs == PC_OTHER)
-    {
-      pc_lhs = PC_CONST;
-    }
+  qo_comparison_values (env->parser, lhs, rhs, &pc_lhs, &pc_rhs, &lhs_value, &rhs_value, &value_buf);
 
   selectivity = DEFAULT_EQUAL_SELECTIVITY;
 
@@ -18374,22 +18398,9 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
   rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
-  /* the class of lhs and rhs */
-  pc_lhs = qo_classify (lhs);
-  pc_rhs = qo_classify (rhs);
-
-  /* the value of the side compared with a column (qo_operand_value ()) -- a constant under a cast reads as one */
+  /* the class of lhs and rhs, and the value of the side compared with a column */
   db_make_null (&value_buf);
-  rhs_db_value = (pc_lhs == PC_ATTR) ? qo_operand_value (env->parser, rhs, lhs, &value_buf) : NULL;
-  lhs_db_value = (pc_rhs == PC_ATTR) ? qo_operand_value (env->parser, lhs, rhs, &value_buf) : NULL;
-  if (rhs_db_value != NULL && pc_rhs == PC_OTHER)
-    {
-      pc_rhs = PC_CONST;
-    }
-  if (lhs_db_value != NULL && pc_lhs == PC_OTHER)
-    {
-      pc_lhs = PC_CONST;
-    }
+  qo_comparison_values (env->parser, lhs, rhs, &pc_lhs, &pc_rhs, &lhs_db_value, &rhs_db_value, &value_buf);
 
   selectivity = DEFAULT_COMP_SELECTIVITY;
 
