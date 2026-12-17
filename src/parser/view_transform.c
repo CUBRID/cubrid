@@ -8735,6 +8735,10 @@ mq_translate_insert (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 	}
       /* need to recheck this in case something went wrong */
       insert_statement = pt_check_odku_assignments (parser, insert_statement);
+      if (insert_statement == NULL || pt_has_error (parser))
+	{
+	  return NULL;
+	}
     }
 
   /* no need rewrite names in case of dblink query */
@@ -10208,20 +10212,16 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
   PT_NODE *attr = NULL;
   PT_NODE *column_next = NULL;
   PT_NODE *attr_next = NULL;
-  PT_NODE **column_prev = NULL;
   PT_NODE *inverted = NULL;
-  PT_NODE **head = NULL;
   PT_NODE *temp = NULL;
 
   while (select_statements)
     {
+      /* column points to the link that holds the current node: the list head or the next of the previous node */
       column = &select_statements->info.query.q.select.list;
       attr = parser_copy_tree_list (parser, attributes);
 
-      // save the head before deleting a node if necesserary
-      head = column;
-
-      while (attr)
+      while (attr != NULL && *column != NULL)
 	{
 	  column_next = (*column)->next;
 	  attr_next = attr->next;
@@ -10237,19 +10237,8 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
 	      temp = *column;
 	      temp->next = NULL;
 
-	      if (column_prev != NULL)
-		{
-		  // link the previous node to the next node
-		  (*column_prev)->next = column_next;
-		}
-	      else
-		{
-		  // move head to the right
-		  head = &column_next;
-		}
-
-	      // move forward in list
-	      column = &((*column_prev)->next);
+	      // unlink the node; column now holds the next node, which is the head when the first column is removed
+	      *column = column_next;
 
 	      // avoid a mem leak
 	      parser_free_tree (parser, temp);
@@ -10266,7 +10255,6 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
 
 	      // set the link of the new node to next
 	      (*column)->next = column_next;
-	      column_prev = column;
 	      // move forward in list
 	      column = &((*column)->next);
 	    }
@@ -10274,7 +10262,6 @@ mq_invert_subqueries (PARSER_CONTEXT * parser, PT_NODE * select_statements, PT_N
 	  attr = attr_next;
 	}
 
-      select_statements->info.query.q.select.list = *head;
       select_statements = select_statements->next;
     }
 }
