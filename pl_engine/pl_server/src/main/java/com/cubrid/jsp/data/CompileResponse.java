@@ -50,7 +50,6 @@ public class CompileResponse implements PackableObject {
     public int type = 0; // CompileRequest.PLCSQL_COMPILE_TYPE_...
 
     // common to sp and package spec
-    public String translated = null;
     public String className = null;
     public String compileId = null;
     public byte[] compiledCode = null;
@@ -139,7 +138,6 @@ public class CompileResponse implements PackableObject {
     // for Stored Procedure
     public CompileResponse(
             int type,
-            String translated,
             String className,
             String javaSignature,
             int sqlDataAccess,
@@ -149,7 +147,6 @@ public class CompileResponse implements PackableObject {
 
         this.errCode = 0;
         this.type = type;
-        this.translated = translated;
         this.className = className;
         this.javaSignature = javaSignature;
         this.sqlDataAccess = sqlDataAccess;
@@ -162,7 +159,6 @@ public class CompileResponse implements PackableObject {
 
         this.errCode = 0;
         this.type = CompileRequest.PLCSQL_COMPILE_TYPE_SP;
-        this.translated = "";
         this.className = "";
         this.compileId = "";
         this.compiledCode = new byte[0];
@@ -172,14 +168,12 @@ public class CompileResponse implements PackableObject {
     }
 
     // for Package Spec
-    public CompileResponse(
-            int type, String translated, String className, Set<Dependency> dependencies) {
+    public CompileResponse(int type, String className, Set<Dependency> dependencies) {
 
         assert type == CompileRequest.PLCSQL_COMPILE_TYPE_PKG_SPEC;
 
         this.errCode = 0;
         this.type = type;
-        this.translated = translated;
         this.className = className;
         this.dependencies = dependencies;
     }
@@ -206,7 +200,6 @@ public class CompileResponse implements PackableObject {
 
             switch (type) {
                 case CompileRequest.PLCSQL_COMPILE_TYPE_SP:
-                    packer.packString(translated);
                     packer.packString(className);
                     packer.packString(compileId);
                     packer.packCString(compiledCode);
@@ -231,7 +224,6 @@ public class CompileResponse implements PackableObject {
                     break;
 
                 case CompileRequest.PLCSQL_COMPILE_TYPE_PKG_SPEC:
-                    packer.packString(translated);
                     packer.packString(className);
                     packer.packString(compileId);
                     packer.packCString(compiledCode);

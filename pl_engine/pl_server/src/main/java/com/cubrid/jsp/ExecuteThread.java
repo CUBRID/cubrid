@@ -451,13 +451,15 @@ public class ExecuteThread extends Thread {
             boolean checkOnly = !request.correlationNames.isEmpty();
 
             Set<String> referencedClasses = new HashSet<>();
-            response = PlcsqlCompilerMain.compilePLCSQL(request, referencedClasses);
+            StringBuilder javaCode = new StringBuilder();
+            response = PlcsqlCompilerMain.compilePLCSQL(request, referencedClasses, javaCode);
             if (response.errCode == 0 && !checkOnly) {
                 switch (response.type) {
                     case CompileRequest.PLCSQL_COMPILE_TYPE_SP:
                     case CompileRequest.PLCSQL_COMPILE_TYPE_PKG_SPEC:
                         MemoryJavaCompiler compiler = new MemoryJavaCompiler();
-                        SourceCode sCode = new SourceCode(response.className, response.translated);
+                        String translated = javaCode.toString();
+                        SourceCode sCode = new SourceCode(response.className, translated);
 
                         // dump translated code into $CUBRID_TMP
                         if (Context.getSystemParameterBool(SysParam.STORED_PROCEDURE_DUMP_ICODE)) {
@@ -470,7 +472,7 @@ public class ExecuteThread extends Thread {
                             Path path = dirPath.resolve(response.className + ".java");
                             Files.write(
                                     path,
-                                    response.translated.getBytes(Context.getSessionCharset()));
+                                    translated.getBytes(Context.getSessionCharset()));
                         }
 
                         CompiledCodeSet codeSet = compiler.compile(sCode, referencedClasses);

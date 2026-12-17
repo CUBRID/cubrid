@@ -261,9 +261,8 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
         // So the class of a procedure of a user also loads on a PL server without the offset.
         String offsetArg = (lineOffset == 0) ? "" : ", " + lineOffset;
         String crmlDef =
-                "  private static List<CodeRangeMarker> codeRangeMarkerList = buildCodeRangeMarkerList(\""
-                        + codeRangeMarkers
-                        + "\""
+                "  private static List<CodeRangeMarker> codeRangeMarkerList = buildCodeRangeMarkerList("
+                        + getStringExpr(codeRangeMarkers)
                         + offsetArg
                         + ");";
         int i;
@@ -277,6 +276,27 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
         assert i < codeLines.size();
 
         return String.join("\n", codeLines);
+    }
+
+    // the maximum length of a string constant in the generated Java code
+    private static final int MAX_STRING_CONSTANT_LEN = 65534; // javac takes less than 65535
+
+    // Java expression of an ASCII string which can be longer than a string constant. It must be in a
+    // single line not to change the line numbers, and must not be a constant expression, which javac
+    // would fold into one constant.
+    private static String getStringExpr(CharSequence s) {
+        int len = s.length();
+        if (len <= MAX_STRING_CONSTANT_LEN) {
+            return "\"" + s + "\"";
+        }
+
+        StringBuilder sbuf = new StringBuilder("String.join(\"\"");
+        for (int i = 0; i < len; i += MAX_STRING_CONSTANT_LEN) {
+            sbuf.append(", \"");
+            sbuf.append(s, i, Math.min(i + MAX_STRING_CONSTANT_LEN, len));
+            sbuf.append('"');
+        }
+        return sbuf.append(')').toString();
     }
 
     // -----------------------------------------------------------------

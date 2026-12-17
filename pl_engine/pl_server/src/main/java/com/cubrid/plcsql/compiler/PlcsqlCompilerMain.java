@@ -74,12 +74,14 @@ public class PlcsqlCompilerMain {
         }
     }
 
+    // javaCode (out): the Java code translated from an SP or a package spec, for javac in the PL
+    // server. It is not sent to the engine
     public static CompileResponse compilePLCSQL(
-            CompileRequest request, Set<String> referencedClasses) {
+            CompileRequest request, Set<String> referencedClasses, StringBuilder javaCode) {
 
         int lineOffset = request.lineOffset;
         try {
-            return compileInner(new InstanceStore(), request, referencedClasses);
+            return compileInner(new InstanceStore(), request, referencedClasses, javaCode);
         } catch (SyntaxError e) {
             return compileError(e.line - lineOffset, e.column, e.getMessage(), lineOffset);
         } catch (SemanticError e) {
@@ -212,7 +214,10 @@ public class PlcsqlCompilerMain {
     }
 
     private static CompileResponse compileInner(
-            InstanceStore iStore, CompileRequest request, Set<String> referencedClasses) {
+            InstanceStore iStore,
+            CompileRequest request,
+            Set<String> referencedClasses,
+            StringBuilder javaCodeOut) {
 
         int type = request.type;
         String code = request.code;
@@ -408,11 +413,12 @@ public class PlcsqlCompilerMain {
             Server.log(unit.getClassName() + logStore.toString());
         }
 
+        javaCodeOut.append(javaCode);
+
         if (type == CompileRequest.PLCSQL_COMPILE_TYPE_SP) {
 
             return new CompileResponse(
                     CompileRequest.PLCSQL_COMPILE_TYPE_SP,
-                    javaCode,
                     unitSp.getClassName(),
                     unitSp.getJavaSignature(),
                     unitSp.routine.sqlDataAccess,
@@ -422,7 +428,6 @@ public class PlcsqlCompilerMain {
             CompileResponse resp =
                     new CompileResponse(
                             CompileRequest.PLCSQL_COMPILE_TYPE_PKG_SPEC,
-                            javaCode,
                             unitPkg.getClassName(),
                             typeChecker.dependencies);
 

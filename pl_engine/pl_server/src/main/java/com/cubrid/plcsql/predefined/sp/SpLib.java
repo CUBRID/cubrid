@@ -510,6 +510,11 @@ public class SpLib {
 
     private static int[] getPlcLineColumn(List<CodeRangeMarker> crmList, int exceptionJavaLine) {
 
+        if (exceptionJavaLine <= 0) {
+            // no line number: a class file has none for the lines after 65535
+            return UNKNOWN_LINE_COLUMN;
+        }
+
         // find the innermost code range that contains the Java line number
         Stack<CodeRangeMarker> stack = new Stack<>();
         for (CodeRangeMarker crm : crmList) {
