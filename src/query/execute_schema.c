@@ -12418,12 +12418,29 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	{
 	  error = sm_drop_histogram (class_obj, hist_new_name);
 	}
+      /* the histogram is looked up by the name as written, so drop the old name too when it is written otherwise,
+       * also when it differs only in letter case (CHANGE c1 C1 BIGINT finds no row under 'C1') */
       if (error == NO_ERROR && hist_old_name != NULL
-	  && (hist_new_name == NULL || intl_identifier_casecmp (hist_old_name, hist_new_name) != 0))
+	  && (hist_new_name == NULL || strcmp (hist_old_name, hist_new_name) != 0))
 	{
 	  error = sm_drop_histogram (class_obj, hist_old_name);
 	}
       AU_RESTORE (au_save);
+
+      /* a statement of this clause, such as the UPDATE that fills the NULL values of a column that gains NOT NULL,
+       * can have read the histogram into the class cache before the drop: free it, so that a later plan of this
+       * session reads the catalog again, as after DROP HISTOGRAM */
+      if (error == NO_ERROR && class_obj->object != NULL)
+	{
+	  SM_CLASS *hist_class = NULL;
+
+	  error = au_fetch_class_force (class_obj, &hist_class, AU_FETCH_READ);
+	  if (error == NO_ERROR && hist_class->histogram != NULL)
+	    {
+	      stats_free_histogram_and_init (hist_class->histogram);
+	      hist_class->histogram = NULL;
+	    }
+	}
     }
 
 exit:
