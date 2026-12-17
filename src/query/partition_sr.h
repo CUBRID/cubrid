@@ -64,8 +64,8 @@ struct scancache_list
   PRUNING_SCAN_CACHE scan_cache;
 };
 
-/* range partitions ordered by their bounds (partition.c) */
-typedef struct partition_range_lookup PARTITION_RANGE_LOOKUP;
+/* range or list partitions ordered by their values (partition.c) */
+typedef struct partition_lookup PARTITION_LOOKUP;
 
 typedef struct pruning_context PRUNING_CONTEXT;
 struct pruning_context
@@ -99,10 +99,10 @@ struct pruning_context
 				 * (partition_prune_for_function ()) */
   xasl_node *row_xasl;		/* the scan pruned per outer row: its values and those of the scans after it are
 				 * not read yet for the row (partition_prune_spec_for_row ()) */
-  const PARTITION_RANGE_LOOKUP *range_lookup;	/* CBRD-28861: the partitions ordered by their bounds, or NULL: the
-						 * cache entry's or one built for this context's own partitions */
-  bool owns_range_lookup;	/* range_lookup was built for this context, which frees it */
-  int range_lookup_searches;	/* searches before a context that owns its partitions builds range_lookup;
+  const PARTITION_LOOKUP *lookup;	/* CBRD-28861: range or list partitions ordered by their values, or NULL: the
+					 * cache entry's or one built for this context's own partitions */
+  bool owns_lookup;		/* lookup was built for this context, which frees it */
+  int lookup_searches;		/* searches before a context that owns its partitions builds lookup;
 				 * -1: it failed to build one */
 };
 
