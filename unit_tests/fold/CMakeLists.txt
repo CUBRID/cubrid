@@ -414,10 +414,10 @@ foreach(test CsqlStatementSendsNothingAfterClearedError DriverStatementSendsNoth
   fold_item(test_fold_stmt_fail_${lower} test_fold_stmt_fail 60 "FoldStmtFail.${test}")
 endforeach()
 
-# KILL TRANSACTION against a driver session, and the names of the session threads: test_fold_kill_transaction.cpp.
+# KILL TRANSACTION against a driver session, the names of the sessions and of their threads: test_fold_kill_transaction.cpp.
 fold_binary(test_fold_kill_transaction CCI)
 foreach(test KillEndsSleepingStatement KillEndsStatementWaitingForRowLock KillOfIdleSessionReleasesItsRow
-    SessionAndAdoptionThreadsAreNamed)
+    TransactionsNameTheirClients SessionAndAdoptionThreadsAreNamed)
   string(TOLOWER ${test} lower)
   fold_item(test_fold_kill_transaction_${lower} test_fold_kill_transaction 60 "FoldKillTransaction.${test}")
 endforeach()

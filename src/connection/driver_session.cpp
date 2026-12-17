@@ -79,6 +79,7 @@
 #include "authenticate.h"	// AU_DISABLE_PASSWORDS
 #include "boot_cl.h"		// boot_resume_client
 #include "broker_config.h"	// KEEP_CON_AUTO
+#include "broker_filename.h"	// APPL_SERVER_CAS_NAME
 #include "cas.h"		// is_xa_prepared, unset_xa_prepare_flag
 #include "cas_error.h"
 #include "cas_execute.h"	// ux_get_default_setting, ux_adopted_password_forget
@@ -1145,6 +1146,22 @@ namespace cubconn
 	    }
 	}
 
+      /* the name the transaction table shows is the client develop ran: the thin csql's, or for a broker's client
+       * the CAS process the session stands in for (<broker>_cub_cas_<n>, n the number of its SQL log) */
+      char cas_name[BROKER_NAME_LEN + sizeof (APPL_SERVER_CAS_NAME) + 16];
+      const char *program_name;	/* no initializer: an earlier goto retire jumps over it */
+
+      program_name = "driver_session";
+      if (!params.direct)
+	{
+	  snprintf (cas_name, sizeof (cas_name), "%s_%s_%d", broker_name, APPL_SERVER_CAS_NAME, shm_as_index + 1);
+	  program_name = cas_name;
+	}
+      else if (std::strcmp (info.url, "thin_csql") == 0)
+	{
+	  program_name = UTIL_CSQL_NAME;
+	}
+
       if (resumed)
 	{
 	  BOOT_CLIENT_CREDENTIAL credential;
@@ -1152,15 +1169,13 @@ namespace cubconn
 	  credential.client_type = (BOOT_CLIENT_TYPE) params.client_type;
 	  credential.db_name = info.db_name;
 	  credential.db_user = info.db_user;
-	  credential.program_name = "driver_session";
+	  credential.program_name = program_name;
 	  credential.process_id = -1;
 	  err = boot_resume_client (&credential, info.db_passwd);
 	  UNIT_TEST_STEP ("drv.sess.authed");
 	}
       else
 	{
-	  const char *program_name = "driver_session";
-
 	  if (cold_resume)
 	    {
 	      apply_kept_session_id (info.session_id);

@@ -311,7 +311,7 @@ TEST_F (FoldSessionLogs, StatusRowAndKilltranOfSession)
   std::string index;
   for (const auto &line : lines (R ().run ({"cubrid", "tranlist", R ().db + "@localhost"}).output))
     {
-      if (line.find ("driver_session") != std::string::npos)
+      if (line.find (" fslog_cub_cas_") != std::string::npos)
 	{
 	  const size_t from = line.find_first_not_of (' ');
 	  index = line.substr (from, line.find ('(') - from);

@@ -1,7 +1,3 @@
-cmp19-after.out <  N(ACTIVE) DBA HOST N driver_session
-cmp19-after.out >  N(ACTIVE) DBA HOST N csql
-cmp20-killed.out <  N(ACTIVE) DBA HOST N driver_session
-cmp20-killed.out >  N(ACTIVE) DBA HOST N csql
 cmp21.out < Pass N
 cmp21.out < Class dba.tN
 cmp21.out < Total objects: N

@@ -37,5 +37,5 @@ Total mode of holders = IX_LOCK, Total mode of waiters = NULL_LOCK.
 Total mode of holders = IX_LOCK, Total mode of waiters = NULL_LOCK.
 Total mode of holders = X_LOCK, Total mode of waiters = NULL_LOCK.
 Transaction (index N, , @|N)
-Transaction (index N, driver_session, DBA@HOST|N)
+Transaction (index N, csql, DBA@HOST|N)
 Transaction (index N, lockdb, DBA@HOST|N)

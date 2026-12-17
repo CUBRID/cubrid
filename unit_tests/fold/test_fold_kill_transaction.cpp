@@ -52,14 +52,15 @@ namespace
     ASSERT_EQ (r.status, 0) << r.output;
   }
 
-  // The highest transaction index of a driver session ("N(ACTIVE) ... driver_session" in cubrid tranlist) whose
-  // columns after the program name match `after`, or -1. A thin csql is a driver session too, and a freed index is
-  // given out again first, so the highest index is the test's session only while no other session is connected.
+  // The highest transaction index of a session of the broker KILL ("N(ACTIVE) ... kill_cub_cas_<n>" in cubrid
+  // tranlist, the name of the CAS process it stands in for) whose columns after the program name match `after`, or
+  // -1. A freed index is given out again first, so the highest index is the test's session only while no other
+  // session of the broker is connected.
   int session_transaction (const std::string &after = ".*")
   {
     int last = -1;
     for (const auto &row : matching_lines (R ().run ({"cubrid", "tranlist", R ().db}).output,
-					   " *[0-9]+\\(.*driver_session" + after))
+					   " *[0-9]+\\(.* kill_cub_cas_[0-9]+" + after))
       {
 	last = std::max (last, atoi (row.c_str ()));
       }
@@ -211,6 +212,35 @@ TEST_F (FoldKillTransaction, KillOfIdleSessionReleasesItsRow)
   EXPECT_LT (seconds_since (from), 5.0);
   const auto rows = R ().csql ({"-c", "select 'v=' || v from t where id = 2"}, "");
   EXPECT_NE (rows.output.find ("v=8"), std::string::npos) << rows.output;
+}
+
+// The transaction table names a session as develop named its client: a thin csql "csql", a driver's session of the
+// broker KILL "kill_cub_cas_<n>", the CAS process it stands in for. So killtran --kill-program-name=csql ends the
+// csql's statement, and not the driver's.
+TEST_F (FoldKillTransaction, TransactionsNameTheirClients)
+{
+  statement s;
+  ASSERT_TRUE (s.open (""));
+  s.run ("select sleep (30) from db_root");
+  std::string out, rows;
+  const pid_t csql = R ().spawn ({"csql", "-u", "dba", "-c", "select sleep (30) from db_root", R ().db}, out);
+  EXPECT_TRUE (wait_until (15.0, [&rows]
+  {
+    rows = R ().run ({"cubrid", "tranlist", R ().db}).output;
+    return matching_lines (rows, " *[0-9]+\\(.*sleep.*").size () == 2;
+  })) << rows;
+  EXPECT_EQ (matching_lines (rows, " *[0-9]+\\(ACTIVE\\) +DBA +[^ ]+ +[0-9]+ +csql .*sleep.*").size (), 1u) << rows;
+  EXPECT_EQ (matching_lines (rows, " *[0-9]+\\(ACTIVE\\) +DBA +[^ ]+ +[0-9]+ +kill_cub_cas_[0-9]+ .*sleep.*").size (), 1u)
+      << rows;
+  const auto killed = R ().run ({"cubrid", "killtran", "--kill-program-name=csql", "--force", R ().db});
+  EXPECT_EQ (killed.status, 0) << killed.output;
+  EXPECT_EQ (root::wait (csql), 1);
+  EXPECT_NE (read_file (out).find ("Has been interrupted."), std::string::npos) << read_file (out);
+  EXPECT_FALSE (s.done) << "the kill of the csql ended the driver's statement";
+  const int index = session_transaction ();
+  ASSERT_GT (index, 0) << R ().run ({"cubrid", "tranlist", R ().db}).output;
+  kill_session (index);
+  EXPECT_TRUE (s.ends_within (10));
 }
 
 // ps -L tells a session's thread, the adoption's accept thread and a broker's channel thread from the rest.

@@ -101,7 +101,7 @@ namespace
   void kill_sessions ()
   {
     for (const auto &row : matching_lines (R ().run ({"cubrid", "tranlist", R ().db}).output,
-					   " *[0-9]+\\(.*driver_session.*"))
+					   " *[0-9]+\\(.*_cub_cas_[0-9]+.*"))
       {
 	const auto killed = R ().run ({"cubrid", "killtran", "-i", std::to_string (atoi (row.c_str ())), "-f", R ().db});
 	EXPECT_EQ (killed.status, 0) << killed.output;

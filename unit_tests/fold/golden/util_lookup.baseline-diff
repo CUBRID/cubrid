@@ -1,27 +1,3 @@
-lock1.out < Transaction (index N, driver_session, DBA@HOST|N)
-lock1.out > Transaction (index N, csql, DBA@HOST|N)
-lock2.out < Transaction (index N, driver_session, DBA@HOST|N)
-lock2.out > Transaction (index N, csql, DBA@HOST|N)
-lock3.file < Transaction (index N, driver_session, DBA@HOST|N)
-lock3.file > Transaction (index N, csql, DBA@HOST|N)
-tran1.out <  N(ACTIVE) DBA HOST N driver_session N N -N *** empty ***
-tran1.out >  N(ACTIVE) DBA HOST N csql N N -N *** empty ***
-tran2.out <  N(ACTIVE) DBA HOST N driver_session
-tran2.out >  N(ACTIVE) DBA HOST N csql
-tran3.out <  N(ACTIVE) DBA HOST N driver_session N N -N *** empty ***
-tran3.out >  N(ACTIVE) DBA HOST N csql N N -N *** empty ***
-tran5.out <  N(ACTIVE) DBA HOST N driver_session N N -N *** empty ***
-tran5.out >  N(ACTIVE) DBA HOST N csql N N -N *** empty ***
-kill1.out <  N(ACTIVE) DBA HOST N driver_session
-kill1.out >  N(ACTIVE) DBA HOST N csql
-kill2.out <  N(ACTIVE) N driver_session N N -N *** empty ***
-kill2.out >  N(ACTIVE) N csql N N -N *** empty ***
-kill6.out <  N(ACTIVE) DBA HOST N driver_session
-kill6.out >  N(ACTIVE) DBA HOST N csql
-kill6-after.out <  N(ACTIVE) DBA HOST N driver_session
-kill6-after.out >  N(ACTIVE) DBA HOST N csql
-kill7.out <  N(ACTIVE) DBA HOST N driver_session
-kill7.out >  N(ACTIVE) DBA HOST N csql
 plan1.out <  shaN = { NdbNfN babNdN NeabNb cNecNaN NcNdN },
 plan1.out <  SQL_ID = NabNdNdfN
 plan1.out <  sql hash text = select count(*) from [dba.uNt] [dba.uNt] where ([dba.uNt].[a]> ?:N:N )?N=y;N=n;N="en_US";N="en_US";N="Asia/Seoul";N=n;user=N|N|N;bind_var_cnt=N
@@ -79,26 +55,6 @@ param3.file > [C*] intl_number_lang="en_US" ("")
 param3.file > [C*] intl_date_lang="en_US" ("")
 param3.file > [C*] intl_collation="utfN_bin" ("")
 param3.file > [C*] timezone="Asia/Seoul" ("")
-full-tran.out <  N(ACTIVE) DBA HOST N driver_session
-full-tran.out <  N(ACTIVE) DBA HOST N driver_session
-full-tran.out <  N(ACTIVE) DBA HOST N driver_session
-full-tran.out <  N(ACTIVE) DBA HOST N driver_session
-full-tran.out <  N(ACTIVE) DBA HOST N driver_session
-full-tran.out <  N(ACTIVE) DBA HOST N driver_session
-full-tran.out <  N(ACTIVE) DBA HOST N driver_session
-full-tran.out <  N(ACTIVE) DBA HOST N driver_session
-full-tran.out <  N(ACTIVE) DBA HOST N driver_session
-full-tran.out <  N(ACTIVE) DBA HOST N driver_session
-full-tran.out >  N(ACTIVE) DBA HOST N csql
-full-tran.out >  N(ACTIVE) DBA HOST N csql
-full-tran.out >  N(ACTIVE) DBA HOST N csql
-full-tran.out >  N(ACTIVE) DBA HOST N csql
-full-tran.out >  N(ACTIVE) DBA HOST N csql
-full-tran.out >  N(ACTIVE) DBA HOST N csql
-full-tran.out >  N(ACTIVE) DBA HOST N csql
-full-tran.out >  N(ACTIVE) DBA HOST N csql
-full-tran.out >  N(ACTIVE) DBA HOST N csql
-full-tran.out >  N(ACTIVE) DBA HOST N csql
 sa2.out < [S ] ddl_audit_log=n (n)
 sa2.out < [S ] ddl_audit_log_size=NM (NM)
 sa2.out < [S*] reserved_dba_clients=N (N)
