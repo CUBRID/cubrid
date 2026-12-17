@@ -8614,26 +8614,18 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		}
 	    }
 
-	  if (!HEAP_IS_UPDATE_INPLACE (force_in_place))
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+	  if (!HEAP_IS_UPDATE_INPLACE (force_in_place) && !(has_index & LC_FLAG_HAS_UNIQUE_INDEX))
 	    {
-	      LOG_TDES *tdes;
+	      MVCC_REC_HEADER old_rec_header;
 
-	      tdes = LOG_FIND_CURRENT_TDES (thread_p);
-	      if (!(has_index & LC_FLAG_HAS_UNIQUE_INDEX))
-		{
-		  MVCC_REC_HEADER old_rec_header;
-
-		  or_mvcc_get_header (oldrecdes, &old_rec_header);
-		  if (logtb_find_current_mvccid (thread_p) != old_rec_header.mvcc_ins_id)
-		    {
-#if defined (SERVER_MODE)
-		      /* If not inserted by me, I must have lock. */
-		      assert (lock_has_lock_on_object (oid, class_oid, X_LOCK) > 0);
-#endif /* SERVER_MODE */
-		    }
-		}
+	      or_mvcc_get_header (oldrecdes, &old_rec_header);
+	      /* If not inserted by me, I must have lock. */
+	      assert (logtb_find_current_mvccid (thread_p) == old_rec_header.mvcc_ins_id
+		      || lock_has_lock_on_object (oid, class_oid, X_LOCK) > 0);
 	    }
-	  else if (force_in_place == UPDATE_INPLACE_OLD_MVCCID)
+#endif /* SERVER_MODE && !NDEBUG */
+	  if (force_in_place == UPDATE_INPLACE_OLD_MVCCID)
 	    {
 	      MVCC_REC_HEADER old_rec_header, new_rec_header;
 
