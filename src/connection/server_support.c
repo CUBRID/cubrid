@@ -2209,7 +2209,7 @@ css_set_thread_info (THREAD_ENTRY * thread_p, int client_id, int rid, int tran_i
   lock_reset_request_state (thread_p);
   thread_p->query_entry = NULL;
   thread_p->tran_next_wait = NULL;
-  thread_p->oos_oids.clear ();
+  thread_p->clear_oos_tracking ();
 
   thread_p->end_resource_tracks ();
   thread_clear_recursion_depth (thread_p);
@@ -2967,6 +2967,6 @@ css_start_all_threads (void)
                 "\tstarting transaction workers: %s\n"
                 "\telapsed time: %lld microseconds",
                 start_workers ? "true" : "false",
-                std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
+                (long long) std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
 }
 // *INDENT-ON*

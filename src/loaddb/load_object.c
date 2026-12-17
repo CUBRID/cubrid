@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <fcntl.h>
 #include <assert.h>
+#include <string.h>
 #if defined(WINDOWS)
 #include <io.h>
 #else
@@ -49,6 +50,7 @@
 #include "load_object.h"
 #include "db_value_printer.hpp"
 #include "network_interface_cl.h"
+#include "oid.h"
 #include "printer.hpp"
 
 #include "message_catalog.h"
@@ -60,21 +62,102 @@
 #define MIGRATION_CHUNK 4096
 static char migration_buffer[MIGRATION_CHUNK];
 
-static int object_disk_size (DESC_OBJ * obj, int *offset_size_ptr);
-static void put_varinfo (OR_BUF * buf, DESC_OBJ * obj, int offset_size);
-static void put_attributes (OR_BUF * buf, DESC_OBJ * obj);
 static void get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit_flag, int offset_size,
-			      bool is_unloaddb);
+			      DESC_OOS_POLICY oos_policy);
 static SM_ATTRIBUTE *find_current_attribute (SM_CLASS * class_, int id);
 static void get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bound_bit_flag,
-			  int offset_size, bool is_unloaddb);
+			  int offset_size, DESC_OOS_POLICY oos_policy);
 static void init_load_err_filter (void);
 static void default_clear_err_filter (void);
+
+static int desc_get_var_table_raw_offset (char *var_table, int index, int offset_size);
+static void desc_read_var_table (OR_BUF * buf, int count, int offset_size, int *vars, int *raw_vars);
+static int desc_keep_oos_stub (OR_BUF * buf, DESC_OBJ * obj, int value_index);
 
 #if (MAJOR_VERSION >= 11) || (MAJOR_VERSION == 10 && MINOR_VERSION >= 1)
 extern int data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
 				int copy_buf_len, DB_TYPE type);
 #endif
+
+static int
+desc_get_var_table_raw_offset (char *var_table, int index, int offset_size)
+{
+  char *offset_ptr = OR_VAR_TABLE_ELEMENT_PTR (var_table, index, offset_size);
+
+  if (offset_size == OR_BYTE_SIZE)
+    {
+      return OR_GET_BYTE (offset_ptr);
+    }
+  else if (offset_size == OR_SHORT_SIZE)
+    {
+      return OR_GET_SHORT (offset_ptr);
+    }
+  else
+    {
+      assert (offset_size == OR_INT_SIZE);
+      return OR_GET_INT (offset_ptr);
+    }
+}
+
+/*
+ * desc_read_var_table () - Read the variable offset table at buf into vars (lengths) and raw_vars (entries as stored,
+ *			    OR_VAR_BIT_* flags included), then step buf past it.
+ */
+static void
+desc_read_var_table (OR_BUF * buf, int count, int offset_size, int *vars, int *raw_vars)
+{
+  char *var_table = buf->ptr;
+  int i;
+
+  for (i = 0; i < count; i++)
+    {
+      raw_vars[i] = desc_get_var_table_raw_offset (var_table, i, offset_size);
+      vars[i] = (OR_GET_VAR_OFFSET (desc_get_var_table_raw_offset (var_table, i + 1, offset_size))
+		 - OR_GET_VAR_OFFSET (raw_vars[i]));
+    }
+  or_advance (buf, OR_VAR_TABLE_SIZE_INTERNAL (count, offset_size));
+  buf->ptr = PTR_ALIGN (buf->ptr, INT_ALIGNMENT);
+}
+
+/*
+ * desc_keep_oos_stub () - Take the stored OOS inline stub of one attribute as it is, without reading its
+ *   payload.
+ *
+ * return	    : NO_ERROR, ER_TF_BUFFER_UNDERFLOW when the record ends inside the stub
+ * buf (in/out)	    : record being read; advanced past the stub
+ * obj (in/out)	    : object descriptor collecting the stubs
+ * value_index (in) : position of the attribute in obj->values
+ *
+ * Note: the payload is neither read nor re-encoded; a BLOB/CLOB record holds a locator, not content,
+ *       so its payload bytes would not survive a decode/encode round trip.
+ */
+static int
+desc_keep_oos_stub (OR_BUF * buf, DESC_OBJ * obj, int value_index)
+{
+  if (obj->oos_stubs == NULL || obj->oos_stub_valid == NULL || value_index < 0 || value_index >= obj->count)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  if (buf->ptr + OR_OOS_INLINE_SIZE > buf->endptr)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TF_BUFFER_UNDERFLOW, 0);
+      return ER_TF_BUFFER_UNDERFLOW;
+    }
+
+  /* Kept verbatim -- the stub bytes carry its kind and identity stamp along with them, and they are handed back
+   * unchanged by or_put_data () below. Do not parse a length out of this copy; use
+   * or_get_oos_stub () if a caller ever needs to look inside. */
+  memcpy (obj->oos_stubs + (size_t) value_index * OR_OOS_INLINE_SIZE, buf->ptr, OR_OOS_INLINE_SIZE);
+  obj->oos_stub_valid[value_index] = true;
+  or_advance (buf, OR_OOS_INLINE_SIZE);
+
+  /* The value stays NULL: nothing reads it, and put_attributes () writes the stub in its place. */
+  db_make_null (&obj->values[value_index]);
+
+  return NO_ERROR;
+}
 
 /*
  * make_desc_obj - Makes an object descriptor for a particular class.
@@ -93,6 +176,8 @@ make_desc_obj (SM_CLASS * class_, int pre_alloc_varchar_size)
     {
       return NULL;
     }
+  obj->oos_stub_valid = NULL;
+  obj->oos_stubs = NULL;
   if (class_ == NULL)
     {
       return obj;
@@ -117,6 +202,19 @@ make_desc_obj (SM_CLASS * class_, int pre_alloc_varchar_size)
       obj->atts = (SM_ATTRIBUTE **) malloc (sizeof (SM_ATTRIBUTE *) * class_->att_count);
       if (obj->atts == NULL)
 	{
+	  free_and_init (obj->values);
+	  free_and_init (obj);
+	  return NULL;
+	}
+
+      /* DESC_OOS_KEEP_STUB readers fill these; the other policies leave them all false. */
+      obj->oos_stub_valid = (bool *) calloc ((size_t) class_->att_count, sizeof (bool));
+      obj->oos_stubs = (char *) calloc ((size_t) class_->att_count, OR_OOS_INLINE_SIZE);
+      if (obj->oos_stub_valid == NULL || obj->oos_stubs == NULL)
+	{
+	  free_and_init (obj->oos_stub_valid);
+	  free_and_init (obj->oos_stubs);
+	  free_and_init (obj->atts);
 	  free_and_init (obj->values);
 	  free_and_init (obj);
 	  return NULL;
@@ -208,350 +306,16 @@ desc_free (DESC_OBJ * obj)
     {
       free (obj->atts);
     }
+  if (obj->oos_stub_valid != NULL)
+    {
+      free_and_init (obj->oos_stub_valid);
+    }
+  if (obj->oos_stubs != NULL)
+    {
+      free_and_init (obj->oos_stubs);
+    }
 
   free_and_init (obj);
-}
-
-/*
- * object_disk_size - Calculates the total number of bytes required for the
- * storage of an object as defined with an object descriptor structure.
- *    return: size in bytes
- *    obj(in): object descriptor
- */
-static int
-object_disk_size (DESC_OBJ * obj, int *offset_size_ptr)
-{
-  SM_ATTRIBUTE *att;
-  SM_CLASS *class_;
-  int a, i;
-  int size;
-  *offset_size_ptr = OR_BYTE_SIZE;
-  class_ = obj->class_;
-re_check:
-  size = OR_MVCC_INSERT_HEADER_SIZE + class_->fixed_size + OR_BOUND_BIT_BYTES (class_->fixed_count);
-  if (class_->variable_count)
-    {
-      size += OR_VAR_TABLE_SIZE_INTERNAL (class_->variable_count, *offset_size_ptr);
-      for (a = class_->fixed_count; a < class_->att_count; a++)
-	{
-	  att = &class_->attributes[a];
-	  for (i = 0; i < obj->count; i++)
-	    {
-	      if (obj->atts[i] == att)
-		{
-		  break;
-		}
-	    }
-	  if (i < obj->count)
-	    {
-	      if (att->type->variable_p)
-		{
-		  size += pr_data_writeval_disk_size (&obj->values[i]);
-		}
-	      else
-		{
-		  size += tp_domain_disk_size (att->domain);
-		}
-	    }
-	  else
-	    {
-	      if (att->type->variable_p)
-		{
-		  if (!DB_IS_NULL (&att->default_value.value))
-		    {
-		      size += pr_data_writeval_disk_size (&att->default_value.value);
-		    }
-		}
-	      else
-		{
-		  size += tp_domain_disk_size (att->domain);
-		}
-	    }
-	}
-    }
-
-  if (*offset_size_ptr == OR_BYTE_SIZE && size > OR_MAX_BYTE)
-    {
-      *offset_size_ptr = OR_SHORT_SIZE;	/* 2byte */
-      goto re_check;
-    }
-  if (*offset_size_ptr == OR_SHORT_SIZE && size > OR_MAX_SHORT)
-    {
-      *offset_size_ptr = BIG_VAR_OFFSET_SIZE;	/* 4byte */
-      goto re_check;
-    }
-  return (size);
-}
-
-/*
- * put_varinfo - Writes the variable offset table for an object defined by
- * an object descriptor structure.
- *    return: void
- *    buf(out): transformer buffer
- *    obj(in): object
- */
-static void
-put_varinfo (OR_BUF * buf, DESC_OBJ * obj, int offset_size)
-{
-  SM_ATTRIBUTE *att;
-  SM_CLASS *class_;
-  int a, offset, len, i;
-  class_ = obj->class_;
-  if (class_->variable_count)
-    {
-      /* compute the variable offsets relative to the end of the header (beginning of variable table) */
-      offset =
-	OR_VAR_TABLE_SIZE_INTERNAL (class_->variable_count,
-				    offset_size) + class_->fixed_size + OR_BOUND_BIT_BYTES (class_->fixed_count);
-      for (a = class_->fixed_count; a < class_->att_count; a++)
-	{
-	  att = &class_->attributes[a];
-	  for (i = 0; i < obj->count; i++)
-	    {
-	      if (obj->atts[i] == att)
-		{
-		  break;
-		}
-	    }
-	  len = 0;
-	  if (i < obj->count)
-	    {
-	      if (att->type->variable_p)
-		{
-		  len = pr_data_writeval_disk_size (&obj->values[i]);
-		}
-	      else
-		{
-		  len = tp_domain_disk_size (att->domain);
-		}
-	    }
-	  else
-	    {
-	      if (att->type->variable_p)
-		{
-		  if (!DB_IS_NULL (&att->default_value.value))
-		    {
-		      len = pr_data_writeval_disk_size (&att->default_value.value);
-		    }
-		}
-	      else
-		{
-		  len = tp_domain_disk_size (att->domain);
-		}
-	    }
-	  or_put_offset_internal (buf, offset, offset_size);
-	  offset += len;
-	}
-      or_put_offset_internal (buf, OR_SET_VAR_LAST_ELEMENT (offset), offset_size);
-      buf->ptr = PTR_ALIGN (buf->ptr, INT_ALIGNMENT);
-    }
-}
-
-/*
- * put_attributes - Writes the attribute values for an object defined by
- * an object descriptor structure.
- *    return: void
- *    buf(out): transformer buffer
- *    obj(in): object descriptor
- */
-static void
-put_attributes (OR_BUF * buf, DESC_OBJ * obj)
-{
-  SM_ATTRIBUTE *att;
-  int i, bsize, pad;
-  char *bits, *start;
-  /* allocate bound bit array */
-  bits = NULL;
-  bsize = OR_BOUND_BIT_BYTES (obj->class_->fixed_count);
-  if (bsize)
-    {
-      bits = (char *) malloc (bsize);
-      if (bits == NULL)
-	{
-	  goto error;
-	}
-      else
-	{
-	  memset (bits, 0, bsize);
-	}
-    }
-
-  /*
-   * Write fixed attribute values, if unbound, leave zero or garbage
-   * it doesn't matter, if the attribute is bound, set the appropriate
-   * bit in the bound bit array
-   */
-  start = buf->ptr;
-  for (att = obj->class_->attributes; att != NULL && !att->type->variable_p; att = (SM_ATTRIBUTE *) att->header.next)
-    {
-      for (i = 0; i < obj->count && obj->atts[i] != att; i++);
-      if (i < obj->count)
-	{
-	  if (DB_IS_NULL (&obj->values[i]))
-	    {
-	      or_pad (buf, tp_domain_disk_size (att->domain));
-	    }
-	  else
-	    {
-	      pr_data_writeval (buf, &obj->values[i]);
-	      if (bits != NULL)
-		{
-		  OR_ENABLE_BOUND_BIT (bits, att->storage_order);
-		}
-	    }
-	}
-      else
-	{
-	  /* no value, use default if one exists */
-	  if (DB_IS_NULL (&att->default_value.value))
-	    {
-	      or_pad (buf, tp_domain_disk_size (att->domain));
-	    }
-	  else
-	    {
-	      pr_data_writeval (buf, &att->default_value.value);
-	      if (bits != NULL)
-		{
-		  OR_ENABLE_BOUND_BIT (bits, att->storage_order);
-		}
-	    }
-	}
-    }
-
-  /* bring the end of the fixed width block up to proper alignment */
-  pad = (int) (buf->ptr - start);
-  if (pad < obj->class_->fixed_size)
-    {
-      or_pad (buf, obj->class_->fixed_size - pad);
-    }
-  else if (pad > obj->class_->fixed_size)
-    {
-      /* mismatched fixed block calculations */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_CORRUPTED, 0);
-      goto error;
-    }
-
-  /* now write the bound bits if we have any */
-  if (bits != NULL)
-    {
-      or_put_data (buf, bits, bsize);
-      /*
-       * We do not need the bits array anymore, lets free it now.
-       * the pr_data_writeval() function can perform a longjmp()
-       * back to the calling function if we get an overflow,
-       * and bits will not be freed.
-       */
-      free_and_init (bits);
-    }
-
-  /* finaly do the variable width attributes */
-  for (; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
-    {
-      for (i = 0; i < obj->count && obj->atts[i] != att; i++);
-      if (i < obj->count)
-	{
-	  if (!DB_IS_NULL (&obj->values[i]))
-	    {
-	      pr_data_writeval (buf, &obj->values[i]);
-	    }
-	}
-      else
-	{
-	  if (!DB_IS_NULL (&att->default_value.value))
-	    {
-	      pr_data_writeval (buf, &att->default_value.value);
-	    }
-	}
-    }
-
-  return;
-error:
-  if (bits != NULL)
-    {
-      free_and_init (bits);
-    }
-}
-
-/*
- * desc_obj_to_disk - transforms the object into a disk record for eventual
- * storage.
- *    return: size in bytes (negative if buffer overflow)
- *    obj(in): object descriptor
- *    record(out): disk record
- *    index_flag(in): set to non-zero if object has indexed attributes
- * Note:
- *    This is functionally similar to tf_mem_to_disk except that
- *    the object is defined using an object descriptor rather than
- *    a workspace object.
- *    If it returns a number less than zero, there was not enough room
- *    in the buffer and the transformation was aborted.
- */
-int
-desc_obj_to_disk (DESC_OBJ * obj, RECDES * record, bool * index_flag)
-{
-  OR_BUF orep, *buf;
-  int error, status;
-  bool has_index = false;
-  unsigned int repid_bits;
-  int expected_disk_size;
-  int offset_size;
-  buf = &orep;
-  or_init (buf, record->data, record->area_size);
-
-  /* expected disk size perfectly fits the size of the object , no need to check overflow */
-  expected_disk_size = object_disk_size (obj, &offset_size);
-  if (record->area_size < (expected_disk_size + (OR_MVCC_MAX_HEADER_SIZE - OR_MVCC_INSERT_HEADER_SIZE)))
-    {
-      record->length = -expected_disk_size;
-      *index_flag = false;
-      return (1);
-    }
-
-  if (OID_ISTEMP (WS_OID (obj->classop)))
-    {
-      fprintf (stderr, "%s",
-	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MIGDB, MIGDB_MSG_TEMPORARY_CLASS_OID));
-      return (1);
-    }
-
-  /* header */
-  repid_bits = obj->class_->repid;
-  if (obj->class_->fixed_count)
-    {
-      repid_bits |= OR_BOUND_BIT_FLAG;
-    }
-
-  /* offset size */
-  OR_SET_VAR_OFFSET_SIZE (repid_bits, offset_size);
-  repid_bits |= (OR_MVCC_FLAG_VALID_INSID << OR_RECORD_FLAG_SHIFT_BITS);
-  or_put_int (buf, repid_bits);
-  or_put_int (buf, 0);		/* CHN, fixed size */
-  or_put_bigint (buf, MVCCID_NULL);	/* MVCC insert id */
-  /* variable info block */
-  put_varinfo (buf, obj, offset_size);
-  /* attributes, fixed followed by bound bits, followed by variable */
-  put_attributes (buf, obj);
-  record->length = (int) (buf->ptr - buf->buffer);
-  /* see if there are any indexes */
-  has_index = classobj_class_has_indexes (obj->class_);
-
-  if (buf->ptr > buf->endptr)
-    {
-      assert (false);		/* impossible case */
-      /*
-       * error, currently can only be from buffer overflow
-       * might be nice to store the "size guess" from the class
-       * SHOULD BE USING TF_STATUS LIKE tf_mem_to_disk, need to
-       * merge these two programs !
-       */
-      record->length = -expected_disk_size;
-      *index_flag = false;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TF_BUFFER_UNDERFLOW, 0);
-      return (1);
-    }
-
-  *index_flag = has_index;
-  return NO_ERROR;
 }
 
 /*
@@ -567,15 +331,16 @@ desc_obj_to_disk (DESC_OBJ * obj, RECDES * record, bool * index_flag)
  */
 static void
 get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit_flag, int offset_size,
-		  bool is_unloaddb)
+		  DESC_OOS_POLICY oos_policy)
 {
   SM_ATTRIBUTE *att;
   int *vars = NULL;
-  int i, j, offset, offset2, pad;
+  int *raw_vars = NULL;
+  int i, j, pad;
   char *bits, *start;
-  int rc = NO_ERROR;
-  bool do_copy = is_unloaddb ? false : true;
+  bool do_copy = (oos_policy == DESC_OOS_TEXT_LOCATOR) ? false : true;
   int zvar[32];
+  int zraw[32];
 
   /* need nicer way to store these */
   if (class_->variable_count)
@@ -583,24 +348,27 @@ get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit
       if (class_->variable_count <= DIM (zvar))
 	{
 	  vars = zvar;
+	  raw_vars = zraw;
 	}
       else
 	{
 	  vars = (int *) malloc (sizeof (int) * class_->variable_count);
-	  if (vars == NULL)
+	  raw_vars = (int *) malloc (sizeof (int) * class_->variable_count);
+	  if (vars == NULL || raw_vars == NULL)
 	    {
+	      if (vars != NULL)
+		{
+		  free_and_init (vars);
+		}
+	      if (raw_vars != NULL)
+		{
+		  free_and_init (raw_vars);
+		}
 	      return;
 	    }
 	}
       /* get the offsets relative to the end of the header (beginning of variable table) */
-      offset = or_get_offset_internal (buf, &rc, offset_size);
-      for (i = 0; i < class_->variable_count; i++)
-	{
-	  offset2 = or_get_offset_internal (buf, &rc, offset_size);
-	  vars[i] = offset2 - offset;
-	  offset = offset2;
-	}
-      buf->ptr = PTR_ALIGN (buf->ptr, INT_ALIGNMENT);
+      desc_read_var_table (buf, class_->variable_count, offset_size, vars, raw_vars);
     }
 
   bits = NULL;
@@ -648,7 +416,14 @@ get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit
 	{
 #if (MAJOR_VERSION >= 11) || (MAJOR_VERSION == 10 && MINOR_VERSION >= 1)
 	  DB_TYPE att_type_id = att->type->get_id ();
-	  if (is_unloaddb && obj->dbvalue_buf_ptr && TP_IS_CHAR_TYPE (att_type_id))
+	  if (oos_policy == DESC_OOS_KEEP_STUB && OR_IS_OOS (raw_vars[j]))
+	    {
+	      if (desc_keep_oos_stub (buf, obj, i) != NO_ERROR)
+		{
+		  goto cleanup;
+		}
+	    }
+	  else if (oos_policy == DESC_OOS_TEXT_LOCATOR && obj->dbvalue_buf_ptr && TP_IS_CHAR_TYPE (att_type_id))
 	    {
 	      data_readval_string (buf, &obj->values[i], att->domain, vars[j], false, obj->dbvalue_buf_ptr[i].buf,
 				   obj->dbvalue_buf_ptr[i].buf_size, att_type_id);
@@ -660,9 +435,14 @@ get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit
 	    }
 	}
 
+    cleanup:
       if (vars != zvar)
 	{
 	  free (vars);
+	}
+      if (raw_vars != zraw)
+	{
+	  free_and_init (raw_vars);
 	}
     }
 }
@@ -704,20 +484,21 @@ find_current_attribute (SM_CLASS * class_, int id)
  */
 static void
 get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bound_bit_flag, int offset_size,
-	      bool is_unloaddb)
+	      DESC_OOS_POLICY oos_policy)
 {
   SM_REPRESENTATION *oldrep;
   SM_REPR_ATTRIBUTE *rat, *found;
   SM_ATTRIBUTE *att;
   const PR_TYPE *type;
   int *vars = NULL;
-  int i, offset, offset2, total, bytes, att_index, padded_size, fixed_size;
+  int *raw_vars = NULL;
+  int i, total, bytes, att_index, padded_size, fixed_size;
   SM_ATTRIBUTE **attmap = NULL;
   char *bits, *start;
-  int rc = NO_ERROR;
   int storage_order;
-  bool do_copy = is_unloaddb ? false : true;
+  bool do_copy = (oos_policy == DESC_OOS_TEXT_LOCATOR) ? false : true;
   int zvar[32];
+  int zraw[32];
 
   oldrep = classobj_find_representation (class_, repid);
   if (oldrep == NULL)
@@ -729,27 +510,22 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
   if (oldrep->variable_count)
     {
       /* need nicer way to store these */
-      if (class_->variable_count <= DIM (zvar))
+      if (oldrep->variable_count <= DIM (zvar))
 	{
 	  vars = zvar;
+	  raw_vars = zraw;
 	}
       else
 	{
 	  vars = (int *) malloc (sizeof (int) * oldrep->variable_count);
-	  if (vars == NULL)
+	  raw_vars = (int *) malloc (sizeof (int) * oldrep->variable_count);
+	  if (vars == NULL || raw_vars == NULL)
 	    {
 	      goto abort_on_error;
 	    }
 	}
       /* compute the variable offsets relative to the end of the header (beginning of variable table) */
-      offset = or_get_offset_internal (buf, &rc, offset_size);
-      for (i = 0; i < oldrep->variable_count; i++)
-	{
-	  offset2 = or_get_offset_internal (buf, &rc, offset_size);
-	  vars[i] = offset2 - offset;
-	  offset = offset2;
-	}
-      buf->ptr = PTR_ALIGN (buf->ptr, INT_ALIGNMENT);
+      desc_read_var_table (buf, oldrep->variable_count, offset_size, vars, raw_vars);
     }
 
   /* calculate an attribute map */
@@ -841,7 +617,14 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
 	  storage_order = attmap[att_index]->storage_order;
 #if (MAJOR_VERSION >= 11) || (MAJOR_VERSION == 10 && MINOR_VERSION >= 1)
 	  DB_TYPE type_id = type->get_id ();
-	  if (is_unloaddb && obj->dbvalue_buf_ptr && TP_IS_CHAR_TYPE (type_id))
+	  if (oos_policy == DESC_OOS_KEEP_STUB && OR_IS_OOS (raw_vars[i]))
+	    {
+	      if (desc_keep_oos_stub (buf, obj, storage_order) != NO_ERROR)
+		{
+		  goto abort_on_error;
+		}
+	    }
+	  else if (oos_policy == DESC_OOS_TEXT_LOCATOR && obj->dbvalue_buf_ptr && TP_IS_CHAR_TYPE (type_id))
 	    {
 	      data_readval_string (buf, &obj->values[storage_order], rat->domain, vars[i], false,
 				   obj->dbvalue_buf_ptr[storage_order].buf,
@@ -887,6 +670,10 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
     {
       free (vars);
     }
+  if (raw_vars && raw_vars != zraw)
+    {
+      free_and_init (raw_vars);
+    }
 
   obj->updated_flag = 1;
   return;
@@ -900,6 +687,10 @@ abort_on_error:
     {
       free (vars);
     }
+  if (raw_vars && raw_vars != zraw)
+    {
+      free_and_init (raw_vars);
+    }
 }
 
 /*
@@ -912,7 +703,7 @@ abort_on_error:
  *    obj(out): object descriptor
  */
 int
-desc_disk_to_obj (MOP classop, SM_CLASS * class_, RECDES * record, DESC_OBJ * obj, bool is_unloaddb)
+desc_disk_to_obj (MOP classop, SM_CLASS * class_, RECDES * record, DESC_OBJ * obj, DESC_OOS_POLICY oos_policy)
 {
   OR_BUF orep, *buf;
   int repid;
@@ -942,6 +733,13 @@ desc_disk_to_obj (MOP classop, SM_CLASS * class_, RECDES * record, DESC_OBJ * ob
   or_init (buf, record->data, record->length);
   obj->classop = classop;
   char mvcc_flags;
+
+  /* The descriptor is reused for every record of the class, so last record's stubs must not leak. */
+  if (obj->oos_stub_valid != NULL)
+    {
+      memset (obj->oos_stub_valid, 0, sizeof (bool) * (size_t) obj->count);
+    }
+
   /* offset size */
   offset_size = OR_GET_OFFSET_SIZE (buf->ptr);
   /* in case of MVCC, repid_bits contains MVCC flags */
@@ -968,11 +766,11 @@ desc_disk_to_obj (MOP classop, SM_CLASS * class_, RECDES * record, DESC_OBJ * ob
   bound_bit_flag = repid_bits & OR_BOUND_BIT_FLAG;
   if (repid == class_->repid)
     {
-      get_desc_current (buf, class_, obj, bound_bit_flag, offset_size, is_unloaddb);
+      get_desc_current (buf, class_, obj, bound_bit_flag, offset_size, oos_policy);
     }
   else
     {
-      get_desc_old (buf, class_, repid, obj, bound_bit_flag, offset_size, is_unloaddb);
+      get_desc_old (buf, class_, repid, obj, bound_bit_flag, offset_size, oos_policy);
     }
 
   pr_Inhibit_oid_promotion = save;
