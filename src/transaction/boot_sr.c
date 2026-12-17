@@ -1998,12 +1998,70 @@ boot_make_session_server_key (void)
 #if defined (SERVER_MODE)
 static cubthread::daemon *boot_Memory_trim_daemon = NULL;
 
+/*
+ * malloc_trim_interval_in_secs can be changed while the server runs, so the daemon runs even when it is 0, reads it
+ * on every round, and waits at most this long at once: a change, from 0 or to a shorter interval too, is taken within
+ * it.
+ */
+#define BOOT_MEMORY_TRIM_MAX_WAIT_SECS 60
+
+/* when the daemon last trimmed (or started), and when its current round started; only the daemon thread uses them */
+static std::chrono::steady_clock::time_point boot_Memory_trim_last_time;
+static std::chrono::steady_clock::time_point boot_Memory_trim_round_start;
+
+/*
+ * boot_get_memory_trim_interval () - the period function of the memory-trim daemon: wait until the interval since
+ *                                    the last trim is over, but at most BOOT_MEMORY_TRIM_MAX_WAIT_SECS
+ */
+static void
+boot_get_memory_trim_interval (bool &is_timed_wait, cubthread::delta_time &period)
+{
+  const std::chrono::seconds max_wait (BOOT_MEMORY_TRIM_MAX_WAIT_SECS);
+  int interval_sec = prm_get_integer_value (PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS);
+
+  assert (interval_sec >= 0);
+
+  is_timed_wait = true;
+  period = max_wait;
+
+  if (interval_sec > 0)
+    {
+      /* the looper counts the wait from the start of the round */
+      std::chrono::steady_clock::duration until_due =
+	boot_Memory_trim_last_time + std::chrono::seconds (interval_sec) - boot_Memory_trim_round_start;
+
+      if (until_due <= std::chrono::steady_clock::duration::zero ())
+	{
+	  period = cubthread::delta_time::zero ();
+	}
+      else if (until_due < max_wait)
+	{
+	  period = std::chrono::duration_cast<cubthread::delta_time> (until_due);
+	}
+    }
+}
+
 static void
 boot_memory_trim_execute (cubthread::entry &thread_ref)
 {
+  int interval_sec = prm_get_integer_value (PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS);
+
+  boot_Memory_trim_round_start = std::chrono::steady_clock::now ();
+  if (interval_sec <= 0
+      || boot_Memory_trim_round_start - boot_Memory_trim_last_time < std::chrono::seconds (interval_sec))
+    {
+      /* turned off, or the interval since the last trim is not over yet */
+      return;
+    }
+
 #if defined (__GLIBC__)
   (void) malloc_trim (0);
 #endif /* __GLIBC__ */
+  boot_Memory_trim_last_time = boot_Memory_trim_round_start;
+
+  er_log_debug (ARG_FILE_LINE, "memory-trim: malloc_trim (0) took %lld usecs (interval %d secs)\n",
+		(long long) std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now ()
+		    - boot_Memory_trim_round_start).count (), interval_sec);
 }
 
 REGISTER_DAEMON (memory_trim);
@@ -2014,7 +2072,11 @@ REGISTER_DAEMON (memory_trim);
  * boot_tune_memory_allocator () - CBRD-28844: bound the malloc arenas by malloc_arena_max
  *
  * Note: called once the parameters are loaded. glibc makes an arena when threads contend for one, so the bound
- *   holds for every arena made from here on; the ones made before stay.
+ *   holds for every arena made from here on; the ones made before stay, but only while there are few of them yet.
+ *   glibc fixes its arena limit the first time it needs a new arena with more than M_ARENA_TEST (8 on 64-bit)
+ *   arenas and no M_ARENA_MAX set, and ignores a later M_ARENA_MAX: with glibc 2.28 the bound held when set with up
+ *   to 9 arenas, but with 10 or more the arenas grew to the default limit (8 per core). So keep this call before the
+ *   worker pools (request, vacuum, recovery redo) are made, whose threads make the arenas.
  */
 static void
 boot_tune_memory_allocator (void)
@@ -2030,22 +2092,22 @@ boot_tune_memory_allocator (void)
 }
 
 /*
- * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, every malloc_trim_interval_in_secs
+ * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, which trims every
+ *                                   malloc_trim_interval_in_secs (the first time one interval after the start)
+ *
+ * Note: started even when the interval is 0, so that it can be turned on without a restart.
  */
 // *INDENT-OFF*
 static void
 boot_memory_trim_daemon_init (void)
 {
 #if defined (SERVER_MODE) && defined (__GLIBC__)
-  int interval = prm_get_integer_value (PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS);
-
   assert (boot_Memory_trim_daemon == NULL);
-  if (interval <= 0)
-    {
-      return;
-    }
 
-  cubthread::looper looper = cubthread::looper (std::chrono::seconds (interval));
+  boot_Memory_trim_last_time = std::chrono::steady_clock::now ();
+  boot_Memory_trim_round_start = boot_Memory_trim_last_time;
+
+  cubthread::looper looper = cubthread::looper (boot_get_memory_trim_interval);
   cubthread::entry_callable_task *task =
     new cubthread::entry_callable_task (std::bind (boot_memory_trim_execute, std::placeholders::_1));
 
