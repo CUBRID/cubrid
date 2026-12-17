@@ -522,6 +522,8 @@ xtran_server_savepoint (THREAD_ENTRY * thread_p, const char *savept_name, LOG_LS
  *              loose_end undo actions to be performed at the client machine.
  *              In this case the transaction manager must obtain and execute
  *              these actions at the client.
+ *              Remote DML run after the given savepoint is undone with
+ *              remote savepoints (qmgr_dblink_partial_abort ()).
  */
 TRAN_STATE
 xtran_server_partial_abort (THREAD_ENTRY * thread_p, const char *savept_name, LOG_LSA * savept_lsa)
@@ -529,6 +531,11 @@ xtran_server_partial_abort (THREAD_ENTRY * thread_p, const char *savept_name, LO
   TRAN_STATE state;
 
   state = log_abort_partial (thread_p, savept_name, savept_lsa);
+  if (state == TRAN_UNACTIVE_ABORTED)
+    {
+      /* Remote DML run after the savepoint is still on its connection. Undo it there. */
+      qmgr_dblink_partial_abort (thread_p, savept_lsa);
+    }
 
   return state;
 }

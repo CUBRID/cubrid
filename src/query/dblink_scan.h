@@ -31,6 +31,7 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include "dbtype_def.h"
+#include "log_lsa.hpp"
 #include "storage_common.h"
 #include "thread_compat.hpp"
 
@@ -102,6 +103,16 @@ struct dblink_conn_info
 };
 
 /*
+ * A remote savepoint taken on a dblink connection
+ */
+typedef struct dblink_stmt_sp DBLINK_STMT_SP;
+struct dblink_stmt_sp
+{
+  LOG_LSA lsa;			/* LSA of the local savepoint this remote savepoint mirrors */
+  bool had_dml;			/* has_uncommitted_dml of the connection when it was taken */
+};
+
+/*
  * This data structure is the connection interface for dblink
  */
 typedef struct dblink_conn_entry DBLINK_CONN_ENTRY;
@@ -113,11 +124,19 @@ struct dblink_conn_entry
 				 * connection and is not committed yet. Rolling the connection's remote
 				 * transaction back would therefore lose work the transaction still
 				 * expects to commit. */
+  /* Remote savepoints that mirror the local ones. One is taken before the first remote DML after a
+   * local savepoint, and is named after the LSA of that local savepoint. A partial abort rolls the
+   * remote back to the first one at or after the savepoint it goes back to. */
+  DBLINK_STMT_SP *stmt_sp;	/* in ascending order of LSA, grown on demand */
+  int stmt_sp_count;
+  int stmt_sp_capacity;
 
   DBLINK_CONN_ENTRY *next;
 };
 
+extern void dblink_free_conn_entry (DBLINK_CONN_ENTRY * dblink);
 extern int dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort);
+extern bool dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa);
 extern int dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VAL_DESCR * vd,
 				 DBLINK_HOST_VARS * host_vars);
 extern int dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct access_spec_node *spec,
