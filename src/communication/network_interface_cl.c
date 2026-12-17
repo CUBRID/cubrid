@@ -7027,14 +7027,21 @@ loaddb_update_stats (bool verbose)
   std::vector < const cubload::class_entry * >class_entries;
   std::vector < OID > class_oids;
   int error_code = session_get_load_session (thread_p, session);
+  bool listed = false;		/* the classes were listed, none for a load of no class */
 
   if (error_code == NO_ERROR && !session->get_args ().disable_statistics && !session->get_args ().syntax_check)
     {
+      listed = true;
       session->get_class_registry ().get_all_class_entries (class_entries);
+      /* With --repartitioning, several class names of the object file may be loaded into one class: update it once. */
       /* *INDENT-OFF* */
       for (const cubload::class_entry *class_entry : class_entries)
 	{
-	  if (!class_entry->is_ignored ())
+	  if (!class_entry->is_ignored ()
+	      && std::none_of (class_oids.begin (), class_oids.end (), [class_entry] (const OID &oid)
+			       {
+				 return OID_EQ (&oid, &class_entry->get_class_oid ());
+			       }))
 	    {
 	      class_oids.push_back (class_entry->get_class_oid ());
 	    }
@@ -7042,9 +7049,9 @@ loaddb_update_stats (bool verbose)
       /* *INDENT-ON* */
     }
   exit_server (*thread_p);
-  if (error_code != NO_ERROR || class_oids.empty ())
+  if (!listed)
     {
-      /* as the client took a reply with no classes */
+      /* as the client took a reply with no list */
       return ER_FAILED;
     }
 

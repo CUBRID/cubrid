@@ -708,6 +708,9 @@ TEST_F (FoldUtilLoad, Loaddb)
   put ("ld/obj-long", "%class [lt2] ([a] [c] [d])\n9001 date '2020-01-02' '" + std::string (3500, 'z') + "'\n9002 date '2020-01-02' 'e'");
   ld ("ld48", {"-u", "dba", "-d", L ("obj-long"), db});
   rows ("ld48", "SELECT a, LENGTH(d) FROM lt2 WHERE a > 9000 ORDER BY a");
+  // an empty object file: no class, no row, no statistics to update
+  put ("ld/obj-empty", "");
+  ld ("ld55", {"-u", "dba", "-d", L ("obj-empty"), db});
   // relative paths are the directory's the tool runs in, and the messages name the files as they were typed
   sql ("DELETE FROM lt3");
   tool_in ("ld53", tmp ("ld"), {"cubrid", "loaddb", "-C", "-u", "dba", "-v", "-s", "sch-err:3", "-i", "idx-err", "-d", "obj-arg",
