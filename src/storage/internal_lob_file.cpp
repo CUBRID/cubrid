@@ -866,10 +866,12 @@ internal_lob_read_small_value (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATO
  *   return: NO_ERROR, or the error that stopped the request
  *   count(in), texts(in), text_sizes(in): the locator texts
  *   contents(out), contents_size(in): the bytes of the values given, one after the other
- *   sizes(out): the bytes of each value, or -1 for one not given: gone, too big, or past contents_size.  The client
- *               reads that one with a stream, which also reports why it cannot be read.
+ *   sizes(out): the bytes of each value, or -1 for one not given: gone, too big, past contents_size, or of a class
+ *               locked by another transaction.  The client reads that one with a stream, which waits for the lock or
+ *               reports why the value cannot be read.
  *
- * Each class is IS-locked only while its values are read: the client keeps nothing open here.
+ * Each class is IS-locked only while its values are read: the client keeps nothing open here.  The lock is not waited
+ * for: the application reads one value, and the others of the request may be of other tables.
  */
 int
 internal_lob_read_small_values (THREAD_ENTRY *thread_p, int count, const char *const *texts, const int *text_sizes,
@@ -895,6 +897,7 @@ internal_lob_read_small_values (THREAD_ENTRY *thread_p, int count, const char *c
     {
       INTERNAL_LOB_LOCATOR locator;
       VPID head_vpid;
+      int granted;
 
       sizes[i] = -1;
       if (!internal_lob_parse_locator_string (texts[i], text_sizes[i], &locator) || locator.adopted)
@@ -912,7 +915,12 @@ internal_lob_read_small_values (THREAD_ENTRY *thread_p, int count, const char *c
 	      internal_lob_unlock_locator_class (thread_p, locked);
 	      OID_SET_NULL (&locked.oid);
 	      VPID_SET_NULL (&checked_vpid);
-	      if (lock_object (thread_p, &locator.class_oid, oid_Root_class_oid, IS_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
+	      granted = lock_object (thread_p, &locator.class_oid, oid_Root_class_oid, IS_LOCK, LK_COND_LOCK);
+	      if (granted == LK_NOTGRANTED_DUE_TIMEOUT || granted == LK_NOTGRANTED)
+		{
+		  continue;
+		}
+	      if (granted != LK_GRANTED)
 		{
 		  ASSERT_ERROR_AND_SET (err);
 		  break;

@@ -14095,8 +14095,8 @@ internal_lob_read_from_release (INT64 handle)
  *   locators(in), locator_lens(in): the locator texts, without a NUL
  *   contents(out): the bytes of the values given, one after the other; the caller frees it (free_and_init)
  *   sizes(out): the bytes of each value, or -1 for one not given: the user may not read it, it is gone, it has more
- *               than INTERNAL_LOB_NO_STREAM_MAX bytes, or the reply was full.  internal_lob_read_from_open () reads
- *               that one, or reports why it cannot.
+ *               than INTERNAL_LOB_NO_STREAM_MAX bytes, its table is locked, or the reply was full.
+ *               internal_lob_read_from_open () reads that one, or reports why it cannot.
  */
 int
 internal_lob_read_values (int count, const char *const *locators, const int *locator_lens, char **contents, int *sizes)
