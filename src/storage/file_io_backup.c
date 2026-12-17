@@ -2494,8 +2494,9 @@ fileio_flush_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p)
   if (prm_get_bigint_value (PRM_ID_IO_BACKUP_MAX_VOLUME_SIZE) > 0
       && (UINT64) session_p->bkup.count > prm_get_bigint_value (PRM_ID_IO_BACKUP_MAX_VOLUME_SIZE))
     {
-      er_log_debug (ARG_FILE_LINE, "Backup_flush: Backup aborted because count %d larger than max volume size %ld\n",
-		    session_p->bkup.count, prm_get_bigint_value (PRM_ID_IO_BACKUP_MAX_VOLUME_SIZE));
+      er_log_debug (ARG_FILE_LINE, "Backup_flush: Backup aborted because count %lld larger than max volume size %llu\n",
+		    (long long) session_p->bkup.count,
+		    (unsigned long long) prm_get_bigint_value (PRM_ID_IO_BACKUP_MAX_VOLUME_SIZE));
       return ER_FAILED;
     }
 
@@ -4762,8 +4763,7 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
     {
       (void) fileio_request_user_response (thread_p, FILEIO_PROMPT_DISPLAY_ONLY, message_area_p, NULL, NULL, -1, -1,
 					   NULL, -1);
-      /* Note: Not free_and_init */
-      free (message_area_p);
+      free_and_init (message_area_p);
     }
 
   /* Some initializations for start of next backup volume. */
@@ -4831,11 +4831,11 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
 	{
 
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, session_p->bkup.vlabel);
-	  if (asprintf (&message_area_p, "%s\n", er_msg ()) < 0)
+	  if (asprintf (&message_area_p, "%s\n", er_msg ()) >= 0)
 	    {
 	      fileio_request_user_response (thread_p, FILEIO_PROMPT_DISPLAY_ONLY, message_area_p, NULL, NULL, -1, -1,
 					    NULL, -1);
-	      free (message_area_p);
+	      free_and_init (message_area_p);
 	    }
 	}
 

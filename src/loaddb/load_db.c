@@ -25,6 +25,7 @@
 #include "chartype.h"
 #include "db.h"
 #include "db_session.h"
+#include "intl_support.h"
 #include "load_object.h"
 #if defined (SA_MODE)
 #include "load_sa_loader.hpp"
@@ -96,6 +97,7 @@ static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (std::string & file_name, i
 static void ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num);
 static int ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args, bool * trigger_skipped);
 static void ldr_print_error_msg (int line, int base_line, const char *file_name);
+static int ldr_resolve_repartition_tables (load_args & args);
 
 /*
  * print_log_msg - print log message
@@ -138,7 +140,7 @@ print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *
     {
       if (!stat.log_message.empty ())
 	{
-	  print_log_msg (args.verbose, stat.log_message.c_str ());
+	  print_log_msg (args.verbose, "%s", stat.log_message.c_str ());
 	}
 
       if (!stat.error_message.empty ())
@@ -508,7 +510,10 @@ ldr_compare_storage_order (FILE * schema_file)
 	      error = ER_FAILED;
 	      goto compare_end;
 	    }
-	  p = comma + 1;
+	  if (comma)
+	    {
+	      p = comma + 1;
+	    }
 	}
 
       if (attribute || comma)
@@ -770,7 +775,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       if (args.verbose)
 	{
 	  print_log_msg (1, "\n");
-	  print_log_msg (1,
+	  print_log_msg (1, "%s",
 			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_UNDER_11_2));
 	}
     }
@@ -816,6 +821,13 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   if (!args.object_file.empty ())
     {
+      /* after the schema file, which may create the tables */
+      if (ldr_resolve_repartition_tables (args) != NO_ERROR)
+	{
+	  status = 2;
+	  goto error_return;
+	}
+
       if (args.syntax_check)
 	{
 	  print_log_msg (1, "\nStart object syntax checking.\n");
@@ -852,7 +864,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 	{
 	  print_log_msg (1, "\nError occurred during index loading." "\nAborting current transaction...");
 	  msg_format = "Error occurred during index loading." "Aborting current transaction...\n";
-	  util_log_write_errstr (msg_format);
+	  util_log_write_errstr ("%s", msg_format);
 	  status = 3;
 	  print_log_msg (1, " done.\n\nRestart loaddb with '-%c %s:%d' option\n", LOAD_INDEX_FILE_S,
 			 args.index_file.c_str (), index_file_start_line);
@@ -888,7 +900,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 	{
 	  print_log_msg (1, "\nError occurred during trigger loading." "\nAborting current transaction...");
 	  msg_format = "Error occurred during trigger loading." "Aborting current transaction...\n";
-	  util_log_write_errstr (msg_format);
+	  util_log_write_errstr ("%s", msg_format);
 	  status = 3;
 	  print_log_msg (1, " done.\n\nRestart loaddb with '--%s %s:%d' option\n", LOAD_TRIGGER_FILE_L,
 			 args.trigger_file.c_str (), trigger_file_start_line);
@@ -923,7 +935,8 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       status = 3;
     }
 
-  print_log_msg ((int) args.verbose, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CLOSING));
+  print_log_msg ((int) args.verbose, "%s",
+		 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CLOSING));
   (void) db_shutdown ();
 
   fclose_and_init (loaddb_log_file);
@@ -1352,8 +1365,8 @@ end:
 	    {
 	      print_log_msg (1, "\n");
 	      print_log_msg (1,
-			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-					     LOADDB_MSG_COMPAT_UNDER_11_4));
+			     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+						   LOADDB_MSG_COMPAT_UNDER_11_4));
 	      if (error == NO_ERROR)
 		{
 		  print_log_msg (1, "\n");
@@ -1366,7 +1379,8 @@ end:
 	  if (args->verbose)
 	    {
 	      print_log_msg (1, "\n");
-	      print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_OFF));
+	      print_log_msg (1, "%s",
+			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_OFF));
 	      if (error == NO_ERROR)
 		{
 		  print_log_msg (1, "\n");
@@ -1399,6 +1413,7 @@ get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
   char *table_name = utility_get_option_string_value (arg_map, LOAD_TABLE_NAME_S, 0);
   char *ignore_class_file = utility_get_option_string_value (arg_map, LOAD_IGNORE_CLASS_S, 0);
   char *schema_file_list = utility_get_option_string_value (arg_map, LOAD_SCHEMA_FILE_LIST_S, 0);
+  char *repartitioning = utility_get_option_string_value (arg_map, LOAD_REPARTITIONING_S, 0);
 
   args->volume = volume ? volume : empty;
   args->input_file = input_file ? input_file : empty;
@@ -1433,6 +1448,137 @@ get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
   args->no_user_specified_name = utility_get_option_bool_value (arg_map, LOAD_NO_USER_SPECIFIED_NAME_S);
   args->schema_file_list = schema_file_list ? schema_file_list : empty;
   args->no_logging_index = utility_get_option_bool_value (arg_map, LOAD_NO_LOGGING_INDEX_S);
+
+  /* --repartitioning alone applies to all tables, --repartitioning=LIST to the comma separated tables of LIST */
+  args->repartitioning = (repartitioning != NULL);
+  args->repartition_tables.clear ();
+  if (repartitioning != NULL && repartitioning[0] != '\0')
+    {
+      const char *start = repartitioning;
+      while (true)
+	{
+	  const char *end = strchr (start, ',');
+	  const char *last = (end != NULL) ? end : start + strlen (start);
+	  while (start < last && char_isspace (*start))
+	    {
+	      start++;
+	    }
+	  while (last > start && char_isspace (last[-1]))
+	    {
+	      last--;
+	    }
+	  /* an empty name is kept so that ldr_resolve_repartition_tables () reports it */
+	  args->repartition_tables.emplace_back (start, last - start);
+	  if (end == NULL)
+	    {
+	      break;
+	    }
+	  start = end + 1;
+	}
+    }
+}
+
+/*
+ * ldr_resolve_repartition_tables - check the names of --repartitioning=LIST and name them as the database does
+ *    return: NO_ERROR, or ER_FAILED when a name is neither a table nor a partition name of a partitioned table
+ *    args(in/out): the names of LIST in repartition_tables, which keeps the tables and moves the partition names
+ *                  into repartition_partitions
+ *
+ * Note: A name of a table that is not a partition is a table: its rows are all loaded into it. Any other name is a
+ *       partition name of the object file (<table>__p__<partition>), whose rows alone are loaded into the partitioned
+ *       table it names: the name of a partition of the database, or a missing name whose longest part before a
+ *       "__p__" that names a class names a partitioned table or one of its partitions. That partition may have been
+ *       dropped or split, so it need not exist.
+ *       A name is found as any class name of the loader is, so a name without a user is a name of the user loading.
+ *       Both lists hold the names the loaders compute for the class names of the object file: the name of the class,
+ *       or for a missing name, the name of the class of its table part followed by the rest of it in lower case.
+ */
+static int
+ldr_resolve_repartition_tables (load_args & args)
+{
+  static const char partition_infix[] = "__p__";
+  std::size_t table_count = 0;
+
+  args.repartition_partitions.clear ();
+
+  /* the tables are kept in front of repartition_tables, the partition names are moved out of it */
+  for (std::size_t i = 0; i < args.repartition_tables.size (); i++)
+    {
+      const std::string name = args.repartition_tables[i];
+      DB_OBJECT *class_mop = NULL;
+      int partition_type = DB_NOT_PARTITIONED_CLASS;
+      const char *class_name = NULL;
+      bool is_resolved = false;
+
+      er_clear ();
+      if (!name.empty ())
+	{
+	  class_mop = db_find_class (name.c_str ());
+	}
+
+      if (class_mop != NULL)
+	{
+	  class_name = sm_get_ch_name (class_mop);
+	  if (class_name != NULL && sm_partitioned_class_type (class_mop, &partition_type, NULL, NULL) == NO_ERROR)
+	    {
+	      if (partition_type == DB_PARTITION_CLASS)
+		{
+		  args.repartition_partitions.emplace_back (class_name);
+		}
+	      else
+		{
+		  args.repartition_tables[table_count++] = class_name;
+		}
+	      is_resolved = true;
+	    }
+	}
+      else if (!name.empty ())
+	{
+	  /* a missing name: the longest part before a "__p__" that names a class, as the loaders find it in the
+	   * lower case names of the object file */
+	  std::string lower_name (intl_identifier_lower_string_size (name.c_str ()), '\0');
+	  intl_identifier_lower (name.c_str (), &lower_name[0]);
+	  lower_name.resize (strlen (lower_name.c_str ()));
+	  const std::size_t dot = lower_name.find ('.');
+	  const std::size_t name_offset = (dot != std::string::npos) ? dot + 1 : 0;
+
+	  for (std::size_t pos = lower_name.rfind (partition_infix); pos != std::string::npos && pos > name_offset;
+	       pos = lower_name.rfind (partition_infix, pos - 1))
+	    {
+	      er_clear ();
+	      class_mop = db_find_class (lower_name.substr (0, pos).c_str ());
+	      if (class_mop == NULL)
+		{
+		  continue;
+		}
+
+	      class_name = sm_get_ch_name (class_mop);
+	      if (class_name != NULL && sm_partitioned_class_type (class_mop, &partition_type, NULL, NULL) == NO_ERROR
+		  && partition_type != DB_NOT_PARTITIONED_CLASS)
+		{
+		  args.repartition_partitions.emplace_back (std::string (class_name) + lower_name.substr (pos));
+		  is_resolved = true;
+		}
+	      break;
+	    }
+	}
+
+      if (!is_resolved)
+	{
+	  /* report the error of the name itself, not of the last part of it that was found */
+	  er_clear ();
+	  if (!name.empty ())
+	    {
+	      (void) db_find_class (name.c_str ());
+	    }
+	  print_er_msg ();
+	  PRINT_AND_LOG_ERR_MSG ("invalid '--%s' option value: %s\n", LOAD_REPARTITIONING_L, name.c_str ());
+	  return ER_FAILED;
+	}
+    }
+  args.repartition_tables.resize (table_count);
+
+  return NO_ERROR;
 }
 
 static void
@@ -1499,7 +1645,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 
   if (load_interrupted)
     {
-      print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
+      print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
       fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_LINE),
 	       last_stat.current_line.load ());
       fprintf (stderr, "%s",
@@ -1531,8 +1677,8 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 	    {
 	      print_log_msg (1, "\n");
 	      print_log_msg (1,
-			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-					     LOADDB_MSG_COMPAT_UNDER_11_4));
+			     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+						   LOADDB_MSG_COMPAT_UNDER_11_4));
 	    }
 	}
       else
@@ -1547,7 +1693,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
       // Update class statistics
       if (args->verbose)
 	{
-	  print_log_msg (1,
+	  print_log_msg (1, "%s",
 			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_UPDATING_STATISTICS));
 	}
       error_code = loaddb_update_stats (args->verbose);
@@ -1697,7 +1843,7 @@ load_object_file (load_args * args, int *exit_status)
   /* *INDENT-ON* */
 
   // here we are sure that object_file exists since it was validated by loaddb_internal function
-  return split (args->periodic_commit, args->object_file, c_handler, b_handler);
+  return split (args->periodic_commit, args->object_file, c_handler, b_handler, args->syntax_check);
 }
 
 static T_SCHEMA_FILE_LIST_INFO **
@@ -1891,7 +2037,7 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
     {
       print_log_msg (1, "\nError occurred during schema loading." "\nAborting current transaction...");
       msg_format = "Error occurred during schema loading." "Aborting current transaction...\n";
-      util_log_write_errstr (msg_format);
+      util_log_write_errstr ("%s", msg_format);
       status = 3;
       print_log_msg (1, " done.\n\nRestart loaddb with '-%c %s:%d' option\n", LOAD_SCHEMA_FILE_S,
 		     args.schema_file.c_str (), schema_file_start_line);
