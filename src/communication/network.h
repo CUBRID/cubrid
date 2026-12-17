@@ -333,7 +333,10 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_GETPACK_GLOBAL_TRAN) \
   \
   /* the smallest or largest key of an index, for the optimizer's estimate past a stale histogram */ \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY) \
+  \
+  /* the content of small internal LOB values named by their locators, with no stream */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_READ)
 
 enum net_server_request
 {
