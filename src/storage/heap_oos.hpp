@@ -119,7 +119,7 @@ extern void heap_oos_collect_page_vpids (PAGE_PTR page_ptr, const HEAP_CACHE_ATT
  * none of its chain. */
 extern bool heap_oos_is_read_ahead_attr (const HEAP_ATTRVALUE &val, bool eager_only);
 /* Sort, deduplicate, and pass OOS head VPIDs to pgbuf_read_ahead(); returns the pages handed to the OS, 0 when the
- * buffer holds them all. */
+ * buffer holds them all or they are one contiguous run, which the kernel's own readahead serves. */
 extern int heap_oos_read_ahead_vpids (THREAD_ENTRY *thread_p, VPID *vpids, int count);
 
 /* Begin one logical heap-record OOS insert preparation by clearing its OID/LSA publication state.

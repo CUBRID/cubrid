@@ -106,20 +106,23 @@ namespace
     return (after >= before) ? (after - before) : 0;
   }
 
+  /* cold_1 takes a third of an OOS page.  With cold_2, which fills most of a page, the cold_1 values of a window lie on
+   * pages with gaps between them; without it (contiguous) they lie on one run of pages. */
   static void
-  create_oos_scan_table (const char *table_name, int n_rows)
+  create_oos_scan_table (const char *table_name, int n_rows, bool contiguous = false)
   {
     char buf[1024];
     snprintf (buf, sizeof (buf),
-	      "CREATE TABLE %s (id INT, hot_col INT, pad1 BIT VARYING, cold_1 BIT VARYING)", table_name);
+	      "CREATE TABLE %s (id INT, hot_col INT, pad1 BIT VARYING, cold_1 BIT VARYING, cold_2 BIT VARYING)",
+	      table_name);
     ASSERT_GE (exec_sql (buf), 0);
 
     snprintf (buf, sizeof (buf),
 	      "INSERT INTO %s "
 	      "SELECT LEVEL, LEVEL, CAST(REPEAT(X'11', 1200) AS BIT VARYING), "
-	      "CAST(REPEAT(X'AA', 5000) AS BIT VARYING) "
+	      "CAST(REPEAT(X'AA', 5000) AS BIT VARYING), %s "
 	      "FROM db_root CONNECT BY LEVEL <= %d",
-	      table_name, n_rows);
+	      table_name, contiguous ? "NULL" : "CAST(REPEAT(X'BB', 12000) AS BIT VARYING)", n_rows);
     ASSERT_GE (exec_sql (buf), 0);
     ASSERT_EQ (db_commit_transaction (), NO_ERROR);
   }
@@ -291,15 +294,59 @@ TEST_F (OosSqlReadAhead, RestsWhenBufferHoldsThePages)
   EXPECT_LT (warm_fixes, cold_fixes / 2);
 }
 
+/* The kernel's own readahead serves OOS pages that form one run: no hint, and the windows count as idle, so the scan
+ * does not keep visiting its heap pages twice. */
+TEST_F (OosSqlReadAhead, RestsOnContiguousOosPages)
+{
+  create_oos_scan_table ("t_oos_ra", 1500, true);
+  prm_set_integer_value (PRM_ID_OOS_READ_AHEAD_PAGES, 16);
+
+  DB_BIGINT count_val = -1;
+  int ahead_fixes = 0;
+  UINT64 hinted = measure_read_ahead_for_query (
+			  "SELECT /*+ NO_MERGE RECOMPILE PARALLEL(0) NO_PARALLEL_HEAP_SCAN */ COUNT(*) "
+			  "FROM t_oos_ra WHERE cold_1 = CAST(REPEAT(X'AA', 5000) AS BIT VARYING)",
+			  &count_val, &ahead_fixes);
+  EXPECT_EQ (count_val, 1500);
+  /* a run is broken only where the OOS file skips a page, so not every window is free of hints */
+  EXPECT_LT (hinted, 100U);
+  EXPECT_GT (ahead_fixes, 0);
+  EXPECT_LT (ahead_fixes, 60);
+}
+
+/* A window with one OOS page gets no hint: it would gain less than the look-ahead costs. */
+TEST_F (OosSqlReadAhead, RestsOnOneOosPagePerWindow)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_ra (id INT, pad1 BIT VARYING, cold_1 BIT VARYING)"), 0);
+  /* about one row in eight heap pages has an OOS value */
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_ra SELECT LEVEL, CAST(REPEAT(X'11', 1000) AS BIT VARYING), "
+		       "CASE WHEN MOD(LEVEL, 120) = 0 THEN CAST(REPEAT(X'AA', 12000) AS BIT VARYING) END "
+		       "FROM db_root CONNECT BY LEVEL <= 6000"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  prm_set_integer_value (PRM_ID_OOS_READ_AHEAD_PAGES, 16);
+
+  DB_BIGINT count_val = -1;
+  int ahead_fixes = 0;
+  UINT64 hinted = measure_read_ahead_for_query (
+			  "SELECT /*+ NO_MERGE RECOMPILE PARALLEL(0) NO_PARALLEL_HEAP_SCAN */ COUNT(*) "
+			  "FROM t_oos_ra WHERE cold_1 = CAST(REPEAT(X'AA', 12000) AS BIT VARYING)",
+			  &count_val, &ahead_fixes);
+  EXPECT_EQ (count_val, 50);
+  EXPECT_EQ (hinted, 0U);
+  EXPECT_GT (ahead_fixes, 0);
+  EXPECT_LT (ahead_fixes, 200);
+}
+
 /* A scan hands out an Internal LOB as a locator and reads none of its chain: no hint for it, and the OOS column beside
  * it is still hinted. */
 TEST_F (OosSqlReadAhead, LeavesInternalLobOut)
 {
   ASSERT_GE (exec_sql ("CREATE TABLE t_oos_ra_lob (id INT, c CLOB STORAGE FORCE_OUTLINE, pad1 BIT VARYING, "
-		       "cold_1 BIT VARYING)"), 0);
+		       "cold_1 BIT VARYING, cold_2 BIT VARYING)"), 0);
   ASSERT_GE (exec_sql ("INSERT INTO t_oos_ra_lob SELECT LEVEL, CHAR_TO_CLOB(REPEAT('c', 3000)), "
-		       "CAST(REPEAT(X'11', 1200) AS BIT VARYING), CAST(REPEAT(X'AA', 5000) AS BIT VARYING) "
-		       "FROM db_root CONNECT BY LEVEL <= 180"), 0);
+		       "CAST(REPEAT(X'11', 1200) AS BIT VARYING), CAST(REPEAT(X'AA', 5000) AS BIT VARYING), "
+		       "CAST(REPEAT(X'BB', 12000) AS BIT VARYING) FROM db_root CONNECT BY LEVEL <= 180"), 0);
   ASSERT_EQ (db_commit_transaction (), NO_ERROR);
 
   prm_set_integer_value (PRM_ID_OOS_READ_AHEAD_PAGES, 16);
@@ -325,18 +372,21 @@ TEST_F (OosSqlReadAhead, LeavesInternalLobOut)
 
 TEST_F (OosSqlReadAhead, HandlesAlterTableAndCorrelatedRescan)
 {
-  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_ra_alter (id INT, tag INT, pad1 BIT VARYING, b1 BIT VARYING)"), 0);
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_ra_alter (id INT, tag INT, pad1 BIT VARYING, b1 BIT VARYING, "
+		       "gap BIT VARYING)"), 0);
   ASSERT_GE (exec_sql (
 		     "INSERT INTO t_oos_ra_alter "
 		     "SELECT LEVEL, MOD(LEVEL, 3), CAST(REPEAT(X'11', 1200) AS BIT VARYING), "
-		     "CAST(REPEAT(X'AA', 5000) AS BIT VARYING) FROM db_root CONNECT BY LEVEL <= 90"),
+		     "CAST(REPEAT(X'AA', 5000) AS BIT VARYING), CAST(REPEAT(X'CC', 12000) AS BIT VARYING) "
+		     "FROM db_root CONNECT BY LEVEL <= 90"),
 	     0);
   ASSERT_GE (exec_sql ("ALTER TABLE t_oos_ra_alter ADD COLUMN extra INT DEFAULT 7"), 0);
   ASSERT_GE (exec_sql ("ALTER TABLE t_oos_ra_alter ADD COLUMN b2 BIT VARYING"), 0);
   ASSERT_GE (exec_sql (
-		     "INSERT INTO t_oos_ra_alter (id, tag, pad1, b1, extra, b2) "
+		     "INSERT INTO t_oos_ra_alter (id, tag, pad1, b1, gap, extra, b2) "
 		     "SELECT 90 + LEVEL, MOD(90 + LEVEL, 3), CAST(REPEAT(X'11', 1200) AS BIT VARYING), "
-		     "CAST(REPEAT(X'AA', 5000) AS BIT VARYING), 9, CAST(REPEAT(X'BB', 5000) AS BIT VARYING) "
+		     "CAST(REPEAT(X'AA', 5000) AS BIT VARYING), CAST(REPEAT(X'CC', 12000) AS BIT VARYING), 9, "
+		     "CAST(REPEAT(X'BB', 5000) AS BIT VARYING) "
 		     "FROM db_root CONNECT BY LEVEL <= 90"),
 	     0);
   ASSERT_GE (exec_sql ("CREATE TABLE t_oos_ra_outer (k INT)"), 0);

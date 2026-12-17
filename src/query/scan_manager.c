@@ -6398,8 +6398,9 @@ scan_heap_oos_try_enable (HEAP_SCAN_ID * hsidp)
  *   hsidp(in/out): the heap scan
  *   n_hinted(in): pages the window handed to the OS
  *
- * Note: such a window found no OOS value or only pages the buffer holds, and cost a second visit of its heap pages.  The
- *	 rest doubles each time up to SCAN_OOS_RA_MAX_REST_PAGES; after it the read-ahead waits for an OOS value again.
+ * Note: such a window found no OOS value, only pages the buffer holds, or one contiguous run of pages, and cost a second
+ *	 visit of its heap pages.  The rest doubles each time up to SCAN_OOS_RA_MAX_REST_PAGES; after it the read-ahead
+ *	 waits for an OOS value again.
  */
 static void
 scan_heap_oos_end_window (HEAP_SCAN_ID * hsidp, int n_hinted)

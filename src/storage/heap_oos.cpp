@@ -2263,5 +2263,13 @@ heap_oos_read_ahead_vpids (THREAD_ENTRY *thread_p, VPID *vpids, int count)
   {
     return a.volid == b.volid && a.pageid == b.pageid;
   });
-  return pgbuf_read_ahead (thread_p, vpids, (int) (end - vpids));
+
+  int n = (int) (end - vpids);
+  if (vpids[0].volid == vpids[n - 1].volid && vpids[n - 1].pageid - vpids[0].pageid == n - 1)
+    {
+      /* One contiguous run, or one page: the kernel's own readahead serves a run, and a hint for a single page gains
+       * less than the look-ahead costs.  No hint, so the caller counts the window as idle. */
+      return 0;
+    }
+  return pgbuf_read_ahead (thread_p, vpids, n);
 }
