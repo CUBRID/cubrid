@@ -126,8 +126,8 @@ desc_read_var_table (OR_BUF * buf, int count, int offset_size, int *vars, int *r
 }
 
 /*
- * desc_keep_oos_stub () - Take the stored OOS inline stub of one attribute as it is, so that
- *   desc_obj_to_disk () can write it back unchanged.
+ * desc_keep_oos_stub () - Take the stored OOS inline stub of one attribute as it is, without reading its
+ *   payload.
  *
  * return	    : NO_ERROR, ER_TF_BUFFER_UNDERFLOW when the record ends inside the stub
  * buf (in/out)	    : record being read; advanced past the stub

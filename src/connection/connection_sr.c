@@ -1176,7 +1176,7 @@ css_connect_to_master_server (int master_port_id, const char *server_name, int n
       if (!css_tcp_setup_server_datagram (pname.c_str (), &socket_fd))
 	{
 	  (void) unlink (pname.c_str ());
-	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
+	  css_set_server_connect_error (server_name);
 	  goto fail_end;
 	}
       if (css_send_data (conn, rid, pname.c_str (), pname.length () + 1) != NO_ERRORS)

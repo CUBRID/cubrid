@@ -93,6 +93,7 @@
 #include "memoize.hpp"
 #include "memory_private_allocator.hpp"
 #include "ftab_set.hpp"
+#include "fault_injection.h"
 
 #if SERVER_MODE && !WINDOWS
 #include "px_parallel.hpp"	/* parallel_query::compute_parallel_degree */
@@ -974,6 +975,7 @@ static bool qexec_row_partition_has_next (const ACCESS_SPEC_TYPE * spec);
 
 static int qexec_precompute_subquery (THREAD_ENTRY * thread_p, XASL_NODE * subq, XASL_STATE * xasl_state);
 static int qexec_precompute_output_subqueries (THREAD_ENTRY * thread_p, XASL_NODE * subq, XASL_STATE * xasl_state);
+static int qexec_orderby_post_output (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 					     UPDDEL_CLASS_INSTANCE_LOCK_INFO * p_class_instance_lock_info);
 static DEL_LOBFILE_INFO *qexec_create_delete_lobfile_info (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state,
@@ -3290,6 +3292,16 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 	  qdata_release_valptr_list_prog (thread_p, xasl->outptr_list, is_final,
 					  XASL_IS_FLAGED (xasl, XASL_DECACHE_CLONE));
 	}
+      if (xasl->ordby_post_outptr_list)
+	{
+	  pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->ordby_post_outptr_list->valptrp, is_final, false);
+	  qdata_release_valptr_list_prog (thread_p, xasl->ordby_post_outptr_list, is_final,
+					  XASL_IS_FLAGED (xasl, XASL_DECACHE_CLONE));
+	}
+      if (xasl->ordby_post_regu_list)
+	{
+	  pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->ordby_post_regu_list, is_final, false);
+	}
       pg_cnt += qexec_clear_access_spec_list (thread_p, xasl, xasl->spec_list, is_final, false, false);
       pg_cnt += qexec_clear_access_spec_list (thread_p, xasl, xasl->merge_spec, is_final, false, false);
       if (xasl->val_list)
@@ -3517,6 +3529,16 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
 	  qdata_release_valptr_list_prog (thread_p, xasl->outptr_list, is_final,
 					  XASL_IS_FLAGED (xasl, XASL_DECACHE_CLONE));
 	  pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->outptr_list->valptrp, is_final, true);
+	}
+      if (xasl->ordby_post_outptr_list)
+	{
+	  qdata_release_valptr_list_prog (thread_p, xasl->ordby_post_outptr_list, is_final,
+					  XASL_IS_FLAGED (xasl, XASL_DECACHE_CLONE));
+	  pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->ordby_post_outptr_list->valptrp, is_final, true);
+	}
+      if (xasl->ordby_post_regu_list)
+	{
+	  pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->ordby_post_regu_list, is_final, true);
 	}
       pg_cnt += qexec_clear_access_spec_list (thread_p, xasl, xasl->spec_list, is_final, true, true);
       pg_cnt += qexec_clear_access_spec_list (thread_p, xasl, xasl->merge_spec, is_final, true, true);
@@ -4005,7 +4027,9 @@ qexec_clear_head_lists_with_truncate (THREAD_ENTRY * thread_p, XASL_NODE * xasl_
  * Note: a truncated list file keeps its type_list and sort_list, so the next execution skips opening it and writes
  *	 into it as is. That is right only when the list file stays as opened by qexec_start_mainblock_iterations ()
  *	 or qexec_end_buildvalueblock_iterations (). GROUP BY, analytic functions and set operations replace it with
- *	 a result list file of a different shape, and ORDER BY and DISTINCT leave a sort_list on it.
+ *	 a result list file of a different shape, and ORDER BY and DISTINCT leave a sort_list on it. A block that
+ *	 evaluates output items after its sort (CBRD-28839) also replaces it, and the list file left has fewer
+ *	 columns than the scans write, also when the ORDER BY itself is skipped.
  */
 static bool
 qexec_is_list_reusable_by_truncate (const XASL_NODE * xasl)
@@ -4018,7 +4042,7 @@ qexec_is_list_reusable_by_truncate (const XASL_NODE * xasl)
     case BUILDLIST_PROC:
       return (xasl->proc.buildlist.groupby_list == NULL && xasl->proc.buildlist.a_eval_list == NULL
 	      && (xasl->orderby_list == NULL || XASL_IS_FLAGED (xasl, XASL_SKIP_ORDERBY_LIST))
-	      && xasl->option != Q_DISTINCT);
+	      && xasl->option != Q_DISTINCT && xasl->ordby_post_outptr_list == NULL);
 
     default:
       return false;
@@ -4904,7 +4928,8 @@ qexec_orderby_distinct_by_sorting (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QU
       QFILE_SET_FLAG (ls_flag, XASL_LIST_BACKWARD_FLAG (xasl));
       /* If this is the top most XASL, then the list file to be open will be the last result file. (Note that 'order
        * by' is the last processing.) */
-      if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL) && XASL_IS_FLAGED (xasl, XASL_TO_BE_CACHED))
+      if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL) && XASL_IS_FLAGED (xasl, XASL_TO_BE_CACHED)
+	  && xasl->ordby_post_outptr_list == NULL)
 	{
 	  QFILE_SET_FLAG (ls_flag, QFILE_FLAG_RESULT_FILE);
 	}
@@ -21579,17 +21604,62 @@ scan_targets:
 		  int error;
 		  int i;
 		  RECDES recdes = RECDES_INITIALIZER;
+		  HEAP_GET_CONTEXT context;
 
-		  /* read lobfile attributes */
-		  scan_code =
-		    heap_get_visible_version (thread_p, oid, class_oid, &recdes, internal_class->scan_cache, PEEK,
-					      NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		  /* Only a row of a subclass gets here: crt_del_lobfile_info holds the subclass's LOB attributes whose
+		   * origin is not the class the DELETE names (pt_to_delete_xasl ()); that class's LOBs come in the select
+		   * list. A DELETE over a class hierarchy locks its rows at select (pt_upd_del_reevaluates_at_force ()
+		   * refuses a flat_entity_list of more than one class), so read the last version, which is the one
+		   * deleted below. The scan cache has the statement's snapshot (qexec_upddel_setup_current_class ()),
+		   * and the version it sees is older when another transaction updated the row and committed while the
+		   * select phase waited for its lock.
+		   * The scan cache does not keep the page fixed after the read, so copy the record into the scan cache
+		   * area. recdes is valid only until locator_attribute_info_force () below reuses that area. */
+		  heap_init_get_context (thread_p, &context, oid, class_oid, &recdes, internal_class->scan_cache, COPY,
+					 NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+		  scan_code = heap_get_last_version (thread_p, &context);
+		  heap_clean_get_context (thread_p, &context);
 		  if (scan_code == S_ERROR)
 		    {
 		      GOTO_EXIT_ON_ERROR;
 		    }
-		  if (scan_code == S_SUCCESS)
+		  else if (scan_code == S_DOESNT_EXIST)
 		    {
+		      /* Without MVCC (SA mode) a delete is physical: a row that an earlier row of this statement
+		       * deleted, e.g. through a foreign key cascade, is gone, and the force phase skips it as well
+		       * (locator_delete_force_internal ()). The read left ER_HEAP_UNKNOWN_OBJECT behind. */
+		      er_clear ();
+		    }
+		  else if (scan_code != S_SUCCESS)
+		    {
+		      /* the row is locked, so it is there */
+		      assert (false);
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, OID_AS_ARGS (oid));
+		      GOTO_EXIT_ON_ERROR;
+		    }
+		  else
+		    {
+#if !defined (NDEBUG)
+		      MVCC_REC_HEADER mvcc_header;
+
+		      /* The row is this transaction's to delete: the select phase locked it, or its last version is
+		       * ours. A statement of ours that changed the row released its row lock at its end
+		       * (locator_statement_ends_row_locks ()), and the select phase then passes without a lock when
+		       * another writer waits on our MVCCID (locator_lock_object_unless_ours ()). */
+		      assert (lock_get_object_lock (oid, class_oid) >= X_LOCK
+			      || lock_get_object_lock (class_oid, oid_Root_class_oid) >= X_LOCK
+			      || (or_mvcc_get_header (&recdes, &mvcc_header) == NO_ERROR
+				  && MVCC_IS_HEADER_INSID_NOT_ALL_VISIBLE (&mvcc_header)
+				  && MVCC_IS_REC_INSERTED_BY_ME (thread_p, &mvcc_header)));
+#endif /* !NDEBUG */
+		      if (FI_INSERTED (FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD))
+			{
+			  /* lets a test compact the row's page between the read and the decoding below */
+			  int hold_seconds = 5;
+
+			  (void) FI_TEST_ARG (thread_p, FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD, &hold_seconds,
+					      FI_INIT_STATE);
+			}
 		      error = heap_attrinfo_read_dbvalues (thread_p, oid, &recdes, &crt_del_lobfile_info->attr_info);
 		      if (error != NO_ERROR)
 			{
@@ -26169,7 +26239,7 @@ qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xas
 	    if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL) && XASL_IS_FLAGED (xasl, XASL_TO_BE_CACHED)
 		&& buildlist->groupby_list == NULL && buildlist->a_eval_list == NULL
 		&& (xasl->orderby_list == NULL || XASL_IS_FLAGED (xasl, XASL_SKIP_ORDERBY_LIST))
-		&& xasl->option != Q_DISTINCT)
+		&& xasl->option != Q_DISTINCT && xasl->ordby_post_outptr_list == NULL)
 	      {
 		QFILE_SET_FLAG (ls_flag, QFILE_FLAG_RESULT_FILE);
 	      }
@@ -27106,6 +27176,129 @@ qexec_precompute_output_subqueries (THREAD_ENTRY * thread_p, XASL_NODE * subq, X
     {
       error = qexec_precompute_subquery (thread_p, subq, xasl_state);
     }
+
+  return error;
+}
+
+/*
+ * qexec_orderby_post_output () - CBRD-28839: writes the list of an ORDER BY block with the output items it kept
+ *   away from the sort, for the rows the sort and its row limit left
+ *   return: NO_ERROR or ER_FAILED
+ *   xasl(in/out): the block; xasl->list_id holds the rows as the scans wrote them (xasl->outptr_list)
+ *   xasl_state(in):
+ *
+ * Note: each row is read back into the slots its columns came from (xasl->ordby_post_regu_list), which are the
+ *   ones the items kept away and their correlated subqueries read, and xasl->ordby_post_outptr_list is evaluated
+ *   there. The correlated subqueries of the block start again at each row, as they do at each row of the scans,
+ *   and run when an item reads them.
+ */
+static int
+qexec_orderby_post_output (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
+{
+  QFILE_LIST_ID *list_id = xasl->list_id;
+  QFILE_LIST_ID *output = NULL;
+  QFILE_TUPLE_VALUE_TYPE_LIST type_list;
+  QFILE_LIST_SCAN_ID scan_id;
+  QFILE_TUPLE_RECORD tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
+  QFILE_TUPLE_RECORD out_tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
+  REGU_VARIABLE_LIST regu;
+  XASL_NODE *xptr;
+  SCAN_CODE scan_code = S_END;
+  bool scan_opened = false;
+  int ls_flag = 0;
+  int error = NO_ERROR;
+
+  assert (xasl->type == BUILDLIST_PROC && xasl->ordby_post_outptr_list != NULL && list_id != NULL);
+
+  if (qdata_get_valptr_type_list (thread_p, xasl->ordby_post_outptr_list, &type_list) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  /* this is the last list of the block */
+  QFILE_SET_FLAG (ls_flag, QFILE_FLAG_ALL);
+  QFILE_SET_FLAG (ls_flag, XASL_LIST_BACKWARD_FLAG (xasl));
+  if (XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL) && XASL_IS_FLAGED (xasl, XASL_TO_BE_CACHED))
+    {
+      QFILE_SET_FLAG (ls_flag, QFILE_FLAG_RESULT_FILE);
+    }
+
+  /* the sort keys keep their places in the output list */
+  output = qfile_open_list (thread_p, &type_list, list_id->sort_list, xasl_state->query_id, ls_flag, NULL);
+  if (type_list.domp != NULL)
+    {
+      db_private_free_and_init (thread_p, type_list.domp);
+    }
+  if (output == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  if (qfile_open_list_scan (list_id, &scan_id) != NO_ERROR)
+    {
+      error = ER_FAILED;
+      goto end;
+    }
+  scan_opened = true;
+
+  while ((scan_code = qfile_scan_list_next (thread_p, &scan_id, &tplrec, PEEK)) == S_SUCCESS)
+    {
+      if (fetch_val_list (thread_p, xasl->ordby_post_regu_list, &xasl_state->vd, NULL, NULL, &tplrec, PEEK) != NO_ERROR)
+	{
+	  error = ER_FAILED;
+	  break;
+	}
+
+      for (xptr = xasl; xptr != NULL; xptr = xptr->scan_ptr)
+	{
+	  if (xptr->dptr_list != NULL)
+	    {
+	      qexec_clear_head_lists_with_truncate (thread_p, xptr->dptr_list);
+	    }
+	}
+
+      if (qexec_insert_tuple_into_list (thread_p, output, xasl->ordby_post_outptr_list, &xasl_state->vd, &out_tplrec)
+	  != NO_ERROR)
+	{
+	  error = ER_FAILED;
+	  break;
+	}
+    }
+  if (scan_code == S_ERROR)
+    {
+      error = ER_FAILED;
+    }
+
+end:
+  /* the slots read the rows without a copy */
+  for (regu = xasl->ordby_post_regu_list; regu != NULL; regu = regu->next)
+    {
+      pr_clear_value (regu->value.vfetch_to);
+    }
+  if (scan_opened)
+    {
+      qfile_close_scan (thread_p, &scan_id);
+    }
+  if (out_tplrec.tpl != NULL)
+    {
+      db_private_free_and_init (thread_p, out_tplrec.tpl);
+    }
+
+  qfile_close_list (thread_p, output);
+  if (error == NO_ERROR)
+    {
+      /* replace the list of the block */
+      qfile_destroy_list (thread_p, list_id);
+      if (qfile_copy_list_id (list_id, output, true, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
+	{
+	  error = ER_FAILED;
+	}
+    }
+  if (error != NO_ERROR)
+    {
+      qfile_destroy_list (thread_p, output);
+    }
+  qfile_free_list_id (output);
 
   return error;
 }
@@ -28476,6 +28669,15 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
+	    }
+	}
+
+      /* CBRD-28839: the output items kept away from the sort are evaluated for the rows it left */
+      if (xasl->type == BUILDLIST_PROC && xasl->ordby_post_outptr_list != NULL)
+	{
+	  if (qexec_orderby_post_output (thread_p, xasl, xasl_state) != NO_ERROR)
+	    {
+	      GOTO_EXIT_ON_ERROR;
 	    }
 	}
 
