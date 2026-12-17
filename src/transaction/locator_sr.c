@@ -18397,12 +18397,44 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
   // Take into account the unfill factor of the heap file.
   heap_max_page_size = heap_nonheader_page_capacity () * (1.0f - prm_get_float_value (PRM_ID_HF_UNFILL_FACTOR));
 
+  // Insert the rows collected for a page that is not full yet, each the normal way.
+  auto insert_collected_records = [&] () -> int
+  {
+    for (RECDES &collected : recdes_array)
+      {
+	scan_cache->cache_last_fix_page = false;
+	int error = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &collected, has_index, op_type,
+					  scan_cache, force_count, pruning_type, pcontext, func_preds, force_in_place,
+					  NULL, force_flags);
+	if (error != NO_ERROR)
+	  {
+	    ASSERT_ERROR ();
+	    return error;
+	  }
+      }
+    recdes_array.clear ();
+    accumulated_records_size = 0;
+    return NO_ERROR;
+  };
+
   for (size_t i = 0; i < recdes.size (); i++)
     {
       local_record = recdes[i].get_recdes ();
       // Loop until we insert all records.
 
-      if (inserts_oos_rows_alone && heap_recdes_contains_oos (&local_record))
+      const bool inserts_oos_row_alone = inserts_oos_rows_alone && heap_recdes_contains_oos (&local_record);
+      if ((inserts_oos_row_alone || heap_is_big_length (local_record.length)) && !dont_check_fk)
+	{
+	  /* A row inserted alone may reference a row collected before it, and its foreign keys are checked as it
+	   * is inserted: insert the collected rows first. */
+	  error_code = insert_collected_records ();
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	}
+
+      if (inserts_oos_row_alone)
 	{
 	  scan_cache->cache_last_fix_page = false;
 	  error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &local_record, has_index,
@@ -18505,17 +18537,10 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
     }
 
   // We must check if we have records which did not fill an entire page.
-  for (size_t i = 0; i < recdes_array.size (); i++)
+  error_code = insert_collected_records ();
+  if (error_code != NO_ERROR)
     {
-      scan_cache->cache_last_fix_page = false;
-      error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &recdes_array[i], has_index, op_type,
-					 scan_cache, force_count, pruning_type, pcontext, func_preds, force_in_place,
-					 NULL, force_flags);
-      if (error_code != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  return error_code;
-	}
+      return error_code;
     }
 
   // Log the postpone operation
