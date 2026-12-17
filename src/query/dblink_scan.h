@@ -130,13 +130,21 @@ struct dblink_conn_entry
   DBLINK_STMT_SP *stmt_sp;	/* in ascending order of LSA, grown on demand */
   int stmt_sp_count;
   int stmt_sp_capacity;
+  LOG_LSA unmirrored_lsa;	/* latest local savepoint that remote DML followed without a usable
+				 * remote savepoint (e.g. gateway). NULL when there is none. A partial
+				 * abort to a savepoint at or before it cannot undo that DML, unless
+				 * stmt_sp has one to roll back to. */
+  bool is_partial_abort_kept;	/* a partial abort undid local work but could not undo the remote DML
+				 * run after the savepoint. Committing would keep only the remote
+				 * half, so the commit is refused. A later partial abort that rolls
+				 * the remote back undoes that DML too and clears the mark. */
 
   DBLINK_CONN_ENTRY *next;
 };
 
 extern void dblink_free_conn_entry (DBLINK_CONN_ENTRY * dblink);
 extern int dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort);
-extern bool dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa);
+extern void dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa);
 extern int dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VAL_DESCR * vd,
 				 DBLINK_HOST_VARS * host_vars);
 extern int dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct access_spec_node *spec,
