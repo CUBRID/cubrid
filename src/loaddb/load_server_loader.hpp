@@ -153,6 +153,8 @@ namespace cubload
       // m_is_partitioned_class and the class has a BLOB or CLOB attribute: a row's partition is chosen before its
       // record is built, which stores the Internal LOB values in the LOB file of that partition
       bool m_routes_internal_lobs;
+      // the class has a BLOB or CLOB attribute
+      bool m_has_internal_lobs;
       // position in m_pcontext of the partition a row is checked against first when it is routed, or -1 (see
       // class_entry::get_first_partition_oid)
       int m_first_partition_pos;
