@@ -907,7 +907,6 @@ cursor_point_current_tuple (CURSOR_ID * cursor_id_p, int position, int offset)
     }
 
   cursor_id_p->buffer_tuple_count = QFILE_GET_TUPLE_COUNT (cursor_id_p->buffer);
-  cursor_id_p->current_tuple_length = QFILE_GET_TUPLE_LENGTH ((cursor_id_p->buffer + QFILE_PAGE_HEADER_SIZE));
 
   if (position == LAST_TPL)
     {
@@ -928,6 +927,9 @@ cursor_point_current_tuple (CURSOR_ID * cursor_id_p, int position, int offset)
     {
       return ER_FAILED;
     }
+
+  /* the length of the tuple pointed at, not of the first one in the page: cursor_next_tuple () steps by it */
+  cursor_id_p->current_tuple_length = QFILE_GET_TUPLE_LENGTH (cursor_id_p->buffer + cursor_id_p->current_tuple_offset);
 
   return NO_ERROR;
 }
