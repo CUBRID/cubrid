@@ -164,6 +164,7 @@ set (BASE_HEADERS
   ${BASE_DIR}/lockfree_transaction_table.hpp
   ${BASE_DIR}/lockfree_transaction_system.hpp
   ${BASE_DIR}/mem_block.hpp
+  ${BASE_DIR}/alloc_error.hpp
   ${BASE_DIR}/memory_cwrapper.h
   ${BASE_DIR}/memory_wrapper.hpp
   ${BASE_DIR}/memory_monitor_common.hpp
