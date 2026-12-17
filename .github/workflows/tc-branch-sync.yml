@@ -206,11 +206,13 @@ jobs:
           KIND=shell
           [ "${TC_REPO}" != cubrid-testcases ] || KIND=sql
 
+          # A draft until its author marks it ready for review; tc-pin.yml marks it ready before it merges it.
           PR_URL=$(gh pr create \
             --repo "${OWNER}/${TC_REPO}" \
             --head "${BRANCH_NAME}" \
             --base "${TC_BASE_REF}" \
             --title "${TC_PR_TITLE}" \
+            --draft \
             --body "${JIRA_LINK}
           Engine PR: ${ENGINE_REPO}#${PR_NUMBER}
 
