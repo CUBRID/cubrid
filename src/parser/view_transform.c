@@ -7714,7 +7714,13 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       /* remove unnecessary select list of the CTEs. A CTE is referenced by the CTEs after it, so the last one first. */
       for (i = pt_length_of_list (cte_definition_list) - 1; i >= 0; i--)
 	{
-	  mq_remove_select_list_for_cte (parser, node, pt_get_node_from_list (cte_definition_list, i));
+	  curr = pt_get_node_from_list (cte_definition_list, i);
+	  mq_remove_select_list_for_cte (parser, node, curr);
+	  if (!(curr->info.cte.is_materialized))
+	    {
+	      cte_definition_list = pt_remove_from_list (parser, curr, cte_definition_list);
+	      (*with_clause)->info.with_clause.cte_definition_list = cte_definition_list;
+	    }
 	}
     }
   else
@@ -7976,6 +7982,14 @@ mq_get_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
       statement_spec = node->info.delete_.spec;
       break;
 
+    case PT_CTE:
+      if (node == info->cte)
+	{
+	  /* skip the specs in the CTE itself */
+	  *continue_walk = PT_LIST_WALK;
+	}
+      break;
+
     default:
       break;
     }
@@ -8159,6 +8173,15 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
     }
 
   (void) parser_walk_tree (parser, statement, mq_get_cte_references, &info, NULL, NULL);
+  if (info.is_removable && info.specs == NULL)
+    {
+      /* the select lists removed from the CTEs after it were the only ones referring to the CTE */
+      cte->info.cte.is_materialized = false;
+      return;
+    }
+
+  /* the specs in the recursive part refer to the CTE itself */
+  (void) parser_walk_tree (parser, recursive_part, mq_get_cte_references, &info, NULL, NULL);
 
   if (info.is_removable)
     {
