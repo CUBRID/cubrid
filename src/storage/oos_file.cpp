@@ -1493,7 +1493,7 @@ static const std::size_t oos_Reclaim_emptied_limit = OOS_RECLAIM_EMPTIED_LIMIT;
  * file only with a budget of 2 or more. */
 #define OOS_RECLAIM_LAP_BUDGET 512
 #if defined(CUBRID_UNIT_TEST_ENABLED)
-static int oos_Reclaim_lap_budget = OOS_RECLAIM_LAP_BUDGET;
+static std::atomic<int> oos_Reclaim_lap_budget { OOS_RECLAIM_LAP_BUDGET };
 #else
 static const int oos_Reclaim_lap_budget = OOS_RECLAIM_LAP_BUDGET;
 #endif
@@ -2225,10 +2225,10 @@ oos_reclaim_lap_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &
 	    {
 	      vpid_out = vpid;
 	    }
-	  else if (!in_set)
+	  else if (!in_set && result == OOS_REUSE_BUSY)
 	    {
-	      /* Neither taken nor in the set. The lap passes the page now, so a set that is still full marks the
-	       * file unknown. */
+	      /* Maybe still empty, and not in the set. The lap passes the page now, so a set that is still full marks
+	       * the file unknown. A skipped page is no loss: it is not an empty page of the file any more. */
 	      oos_reclaim_add_emptied (oos_vfid, vpid);
 	    }
 	}
@@ -2291,7 +2291,9 @@ oos_reclaim_lap (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_v
 
   (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
   state_it = oos_Reclaim_states.find (oos_vfid);
-  if (state_it != oos_Reclaim_states.end ())
+  /* An entry without the growth lock is not the one the step started from: it was erased and created again, and its
+   * set does not hold the pages the step handed over. */
+  if (state_it != oos_Reclaim_states.end () && state_it->second.sweep_in_progress)
     {
       lap.in_progress = !completed;
       state_it->second.lap = lap;
@@ -6428,12 +6430,9 @@ oos_test_reclaim_set_emptied_limit (std::size_t limit)
 void
 oos_test_reclaim_set_lap_budget (int n_pages)
 {
-  assert (oos_Bestspace != NULL);
   assert (n_pages == 0 || n_pages >= 2);
 
-  (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
   oos_Reclaim_lap_budget = n_pages == 0 ? OOS_RECLAIM_LAP_BUDGET : n_pages;
-  pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
 }
 
 std::size_t

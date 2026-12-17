@@ -1195,7 +1195,8 @@ TEST (OosGrowthSweepTest, RestartLapReusesEveryPreviousBootEmptyPage)
 }
 
 // ADR-0012 decision 5: when the file has no free page at the restart, the lap costs one expansion although an empty
-// page exists beyond the first step, and only one.
+// page exists beyond the first step, and only one. After the episode, the same refill with no restart adds no sector
+// (decision 7).
 TEST (OosGrowthSweepTest, RestartLapWithNoFreePageExpandsOnce)
 {
   const int budget = 4;
@@ -1222,6 +1223,7 @@ TEST (OosGrowthSweepTest, RestartLapWithNoFreePageExpandsOnce)
   ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
   const int sectors_full = count_data_sectors (oos_vfid);
   ASSERT_EQ (sectors_full, sectors_at_create + 1);
+  const int expansion = std::max (1, sectors_full / 100);
 
   std::sort (oids.begin (), oids.end (), [] (const OID &left, const OID &right)
   {
@@ -1237,7 +1239,8 @@ TEST (OosGrowthSweepTest, RestartLapWithNoFreePageExpandsOnce)
   growth_result first_growth;
   ASSERT_NO_FATAL_FAILURE (grow_once (oos_vfid, first_growth));
   EXPECT_TRUE (first_growth.allocated);
-  EXPECT_EQ (count_data_sectors (oos_vfid), sectors_full + 1) << "the file still had a free page at the restart";
+  EXPECT_EQ (count_data_sectors (oos_vfid), sectors_full + expansion)
+      << "the file still had a free page at the restart";
 
   std::vector<growth_result> growths;
   ASSERT_NO_FATAL_FAILURE (grow_until_known (oos_vfid, (int) oids.size (), growths));
@@ -1247,7 +1250,23 @@ TEST (OosGrowthSweepTest, RestartLapWithNoFreePageExpandsOnce)
     }
   const int n_allocated = count_allocated (growths) + 1;
   EXPECT_LE (n_allocated, ceil_div ((int) oids.size () + n_allocated, budget));
-  EXPECT_EQ (count_data_sectors (oos_vfid), sectors_full + 1) << "the lap cost more than one expansion";
+  EXPECT_EQ (count_data_sectors (oos_vfid), sectors_full + expansion) << "the lap cost more than one expansion";
+
+  for (const growth_result &growth : growths)
+    {
+      if (!growth.allocated)
+	{
+	  ASSERT_NO_FATAL_FAILURE (empty_page_of (oos_vfid, growth.oid));
+	}
+    }
+  for (std::size_t i = 0; i < emptied.size (); i++)
+    {
+      growth_result refill;
+      ASSERT_NO_FATAL_FAILURE (grow_once (oos_vfid, refill));
+      EXPECT_FALSE (refill.allocated) << "a refill after the episode added a page";
+      EXPECT_EQ (refill.steps, 0) << "the file is unknown again after the episode";
+    }
+  EXPECT_EQ (count_data_sectors (oos_vfid), sectors_full + expansion) << "a refill after the episode added a sector";
 
   remove_file_and_commit (oos_vfid);
 }
@@ -1362,7 +1381,7 @@ TEST (OosGrowthSweepTest, BudgetedLapResumesAcrossGrowthsAndWrapsOnce)
   ASSERT_NO_FATAL_FAILURE (create_file_with_full_pages (oos_vfid, oids, n_pages));
   oos_test_reclaim_reset_side_map ();
 
-  // The first lap ends at the last page, and the pages added after it lie behind that position.
+  // The first lap ends at the last page, and the pages added later come after that position.
   std::vector<growth_result> growths;
   ASSERT_NO_FATAL_FAILURE (grow_until_known (oos_vfid, 2 * n_pages, growths));
   std::vector<OID> added;
