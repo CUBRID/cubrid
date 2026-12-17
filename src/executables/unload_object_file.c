@@ -41,6 +41,9 @@
 #include <ctype.h>
 #include <sys/stat.h>
 #include <math.h>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "utility.h"
 #include "misc_string.h"
@@ -96,8 +99,16 @@ static int write_object_file (TEXT_BUFFER_BLK * head);
 static int binary_compress_output (TEXT_BUFFER_BLK * head, TEXT_BUFFER_BLK ** compressed);
 
 static FILE *internal_lob_unload_fp = NULL;
+static off_t internal_lob_unload_end = 0;	/* end of the last whole entry: a failed one is cut back to it */
 static pthread_mutex_t internal_lob_unload_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// *INDENT-OFF*
+/* the small LOBs of the rows this thread prints next, by locator (internal_lob_unload_read_ahead ()) */
+static thread_local std::unordered_map<std::string, std::string> internal_lob_unload_ahead;
+// *INDENT-ON*
+
+static int internal_lob_unload_sidecar_write_small (char lob_type, const char *key, int key_len, const char *data,
+						    int data_len, DB_BIGINT bit_length);
 static int internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int key_len,
 						     DB_BIGINT data_len, DB_BIGINT bit_length);
 static int fprint_internal_lob_ref_if_locator (TEXT_OUTPUT * tout, DB_VALUE * value, bool * printed);
@@ -825,7 +836,8 @@ internal_lob_unload_sidecar_open (const char *output_dirname, const char *output
    * database defaults at read time. Record those defaults so loaddb can tell whether the target
    * database would read the same bytes as different characters. */
   if (fprintf (internal_lob_unload_fp, "%s\n%s\t%s\n", INTERNAL_LOB_SIDECAR_MAGIC_V2,
-	       lang_charset_name (LANG_SYS_CODESET), lang_get_collation_name (LANG_SYS_COLLATION)) < 0)
+	       lang_charset_name (LANG_SYS_CODESET), lang_get_collation_name (LANG_SYS_COLLATION)) < 0
+      || (internal_lob_unload_end = ftello (internal_lob_unload_fp)) < 0)
     {
       internal_lob_unload_sidecar_close ();
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
@@ -845,18 +857,16 @@ internal_lob_unload_sidecar_close (void)
     }
 }
 
+/* compress one block and make its header (INTERNAL_LOB_SIDECAR_BLOCK_HEADER_SIZE bytes) */
 static int
-internal_lob_unload_sidecar_write_block (FILE * fp, const char *data, int len, char *comp_buffer, int comp_capacity,
-					 DB_BIGINT * stored_len)
+internal_lob_unload_sidecar_compress (const char *data, int len, char *comp_buffer, int comp_capacity, char *header,
+				      int *compressed_size)
 {
-  char header[INTERNAL_LOB_SIDECAR_BLOCK_HEADER_SIZE];
-  int compressed_size;
-
   assert (len > 0 && len <= INTERNAL_LOB_SIDECAR_BLOCK_SIZE);
 
-  compressed_size = cubcompress::compress < cubcompress::LZ4 > (data, len, comp_buffer, comp_capacity,
-								cubcompress::lz4_options ());
-  if (compressed_size <= 0 || compressed_size > comp_capacity)
+  *compressed_size = cubcompress::compress < cubcompress::LZ4 > (data, len, comp_buffer, comp_capacity,
+								 cubcompress::lz4_options ());
+  if (*compressed_size <= 0 || *compressed_size > comp_capacity)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
       return ER_FAILED;
@@ -865,7 +875,35 @@ internal_lob_unload_sidecar_write_block (FILE * fp, const char *data, int len, c
   /* [uncompressed size][compressed size][compressed bytes] - the uncompressed size lets the
    * reader size its output buffer without assuming a full block (the tail block is shorter). */
   OR_PUT_INT (header, len);
-  OR_PUT_INT (header + OR_INT_SIZE, compressed_size);
+  OR_PUT_INT (header + OR_INT_SIZE, *compressed_size);
+  return NO_ERROR;
+}
+
+/* drop the partial last entry: left in place it breaks the reading of every entry */
+static void
+internal_lob_unload_sidecar_drop_entry (void)
+{
+  if (fflush (internal_lob_unload_fp) != 0
+      || ftruncate (fileno (internal_lob_unload_fp), internal_lob_unload_end) != 0
+      || fseeko (internal_lob_unload_fp, internal_lob_unload_end, SEEK_SET) != 0)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
+    }
+}
+
+static int
+internal_lob_unload_sidecar_write_block (FILE * fp, const char *data, int len, char *comp_buffer, int comp_capacity,
+					 DB_BIGINT * stored_len)
+{
+  char header[INTERNAL_LOB_SIDECAR_BLOCK_HEADER_SIZE];
+  int compressed_size;
+  int error;
+
+  error = internal_lob_unload_sidecar_compress (data, len, comp_buffer, comp_capacity, header, &compressed_size);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
   if (fwrite (header, 1, sizeof (header), fp) != sizeof (header)
       || fwrite (comp_buffer, 1, (size_t) compressed_size, fp) != (size_t) compressed_size)
     {
@@ -885,6 +923,149 @@ internal_lob_unload_sidecar_print_sizes (DB_BIGINT data_len, DB_BIGINT bit_lengt
 		  INTERNAL_LOB_SIDECAR_COMPRESS_LZ4, (long long) stored_len);
 }
 
+/*
+ * internal_lob_unload_small_locator () - Is value a stored LOB that internal_lob_unload_read_ahead () can read?
+ *   return: the bytes of its content, or -1
+ *   key(out), key_len(out): its locator
+ */
+int
+internal_lob_unload_small_locator (DB_VALUE * value, const char **key, int *key_len)
+{
+  DB_TYPE lob_type = DB_VALUE_DOMAIN_TYPE (value);
+  DB_BIGINT logical_length = 0;
+  DB_BIGINT data_len = 0;
+  int bit_length = 0;
+
+  if (DB_IS_NULL (value) || (lob_type != DB_TYPE_CLOB && lob_type != DB_TYPE_BLOB))
+    {
+      return -1;
+    }
+  if (lob_type == DB_TYPE_CLOB)
+    {
+      *key = db_get_string (value);
+      *key_len = db_get_string_size (value);
+    }
+  else
+    {
+      *key = (const char *) db_get_bit (value, &bit_length);
+      *key_len = (bit_length + 7) / 8;
+    }
+  if (!internal_lob_marker_parse_locator (*key, *key_len, &logical_length)
+      || !internal_lob_marker_split_length (lob_type == DB_TYPE_CLOB ? 'C' : 'B', logical_length, &data_len, NULL)
+      || data_len > INTERNAL_LOB_NO_STREAM_MAX)
+    {
+      return -1;
+    }
+  return (int) data_len;
+}
+
+/*
+ * internal_lob_unload_read_ahead () - Read the small LOBs of the rows printed next in one request.
+ *   keys(in): their locators, at most INTERNAL_LOB_READ_MAX_COUNT
+ *
+ * A value not read here is read by its own request when its row is printed, and that one reports its error.
+ */
+// *INDENT-OFF*
+void
+internal_lob_unload_read_ahead (const std::vector<std::string> & keys)
+{
+  std::vector<const char *> locators;
+  std::vector<int> locator_lens;
+  std::vector<int> sizes (keys.size (), -1);
+  char *contents = NULL;
+  const char *content;
+
+  internal_lob_unload_ahead.clear ();
+  if (keys.empty ())
+    {
+      return;
+    }
+  for (const std::string & key : keys)
+    {
+      locators.push_back (key.data ());
+      locator_lens.push_back ((int) key.size ());
+    }
+  if (internal_lob_read_values ((int) keys.size (), locators.data (), locator_lens.data (), &contents, sizes.data ())
+      != NO_ERROR)
+    {
+      er_clear ();
+      return;
+    }
+  content = contents;
+  for (size_t i = 0; i < keys.size (); i++)
+    {
+      if (sizes[i] >= 0)
+	{
+	  internal_lob_unload_ahead.emplace (keys[i], std::string (content != NULL ? content : "", (size_t) sizes[i]));
+	  content += sizes[i];
+	}
+    }
+  if (contents != NULL)
+    {
+      free_and_init (contents);
+    }
+}
+// *INDENT-ON*
+
+/* The entry of a value that is in memory: its stored size is known first, so nothing is patched afterwards. */
+static int
+internal_lob_unload_sidecar_write_small (char lob_type, const char *key, int key_len, const char *data, int data_len,
+					 DB_BIGINT bit_length)
+{
+  char *comp_buffer = NULL;
+  int comp_capacity = 0;
+  int compressed_size = 0;
+  DB_BIGINT stored_len = 0;
+  char block_header[INTERNAL_LOB_SIDECAR_BLOCK_HEADER_SIZE];
+  int key_head_size;
+  int sizes_size = 0;
+  int error = NO_ERROR;
+
+  if (data_len > 0)
+    {
+      comp_capacity = cubcompress::bound < cubcompress::LZ4 > (data_len);
+      comp_buffer = (comp_capacity > 0) ? (char *) malloc ((size_t) comp_capacity) : NULL;
+      if (comp_buffer == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) comp_capacity);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      error = internal_lob_unload_sidecar_compress (data, data_len, comp_buffer, comp_capacity, block_header,
+						    &compressed_size);
+      if (error != NO_ERROR)
+	{
+	  free_and_init (comp_buffer);
+	  return error;
+	}
+      stored_len = INTERNAL_LOB_SIDECAR_BLOCK_HEADER_SIZE + compressed_size;
+    }
+
+  pthread_mutex_lock (&internal_lob_unload_lock);
+  key_head_size = fprintf (internal_lob_unload_fp, "%c\t%d\t", lob_type, key_len);
+  if (key_head_size < 0 || fwrite (key, 1, (size_t) key_len, internal_lob_unload_fp) != (size_t) key_len
+      || (sizes_size = internal_lob_unload_sidecar_print_sizes (data_len, bit_length, stored_len)) < 0
+      || (data_len > 0
+	  && (fwrite (block_header, 1, sizeof (block_header), internal_lob_unload_fp) != sizeof (block_header)
+	      || fwrite (comp_buffer, 1, (size_t) compressed_size, internal_lob_unload_fp) != (size_t) compressed_size))
+      || fputc ('\n', internal_lob_unload_fp) == EOF)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
+      error = ER_FAILED;
+      internal_lob_unload_sidecar_drop_entry ();
+    }
+  else
+    {
+      internal_lob_unload_end += key_head_size + key_len + sizes_size + stored_len + 1;
+    }
+  pthread_mutex_unlock (&internal_lob_unload_lock);
+
+  if (comp_buffer != NULL)
+    {
+      free_and_init (comp_buffer);
+    }
+  return error;
+}
+
 static int
 internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int key_len, DB_BIGINT data_len,
 					  DB_BIGINT bit_length)
@@ -893,7 +1074,6 @@ internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int ke
   char *comp_buffer = NULL;
   DB_BIGINT offset = 0;
   DB_BIGINT stored_len = 0;
-  off_t entry_pos = -1;
   off_t stored_len_pos = -1;
   int buffer_size = INTERNAL_LOB_SIDECAR_BLOCK_SIZE;
   int comp_capacity = 0;
@@ -912,6 +1092,19 @@ internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int ke
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
       return ER_FAILED;
+    }
+
+  if (!internal_lob_unload_ahead.empty ())
+    {
+      // *INDENT-OFF*
+      auto ahead = internal_lob_unload_ahead.find (std::string (key, (size_t) key_len));
+      // *INDENT-ON*
+
+      if (ahead != internal_lob_unload_ahead.end () && (DB_BIGINT) ahead->second.size () == data_len)
+	{
+	  return internal_lob_unload_sidecar_write_small (lob_type, key, key_len, ahead->second.data (), (int) data_len,
+							  bit_length);
+	}
     }
 
   if (data_len > 0)
@@ -961,13 +1154,6 @@ internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int ke
 
   pthread_mutex_lock (&internal_lob_unload_lock);
 
-  entry_pos = ftello (internal_lob_unload_fp);
-  if (entry_pos < 0)
-    {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-      error = ER_FAILED;
-      goto exit;
-    }
   if (fprintf (internal_lob_unload_fp, "%c\t%d\t", lob_type, key_len) < 0
       || fwrite (key, 1, (size_t) key_len, internal_lob_unload_fp) != (size_t) key_len)
     {
@@ -1039,17 +1225,16 @@ internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int ke
 	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
 	error = ER_FAILED;
       }
+    else
+      {
+	internal_lob_unload_end = end_pos;
+      }
   }
 
 exit:
-  if (error != NO_ERROR && entry_pos >= 0)
+  if (error != NO_ERROR)
     {
-      /* drop the partial entry: left in place it breaks the reading of every entry */
-      if (fflush (internal_lob_unload_fp) != 0 || ftruncate (fileno (internal_lob_unload_fp), entry_pos) != 0
-	  || fseeko (internal_lob_unload_fp, entry_pos, SEEK_SET) != 0)
-	{
-	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-	}
+      internal_lob_unload_sidecar_drop_entry ();
     }
   pthread_mutex_unlock (&internal_lob_unload_lock);
 exit_before_lock:
