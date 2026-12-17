@@ -259,6 +259,7 @@ static void qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes);
 static void qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BITSET * suppliers);
 static void qo_classify_outerjoin_terms (QO_ENV *);
 static void qo_classify_antijoin_terms (QO_ENV *);
+static void qo_classify_hashable_terms (QO_ENV *);
 static void qo_term_clear (QO_ENV *, int);
 static void qo_seg_clear (QO_ENV *, int);
 static void qo_node_clear (QO_ENV *, int);
@@ -811,6 +812,10 @@ qo_optimize_helper (QO_ENV * env)
    * one) will be pointing to the wrong term after they're rearranged.
    */
   qo_assign_eq_classes (env);
+
+  /* All terms must exist and their QO_TERM_MERGEABLE_EDGE flags be final: qo_generate_implied_join_terms () adds
+   * the last terms, and qo_discover_edges () is the last to clear the flag. */
+  qo_classify_hashable_terms (env);
 
   get_local_subqueries (env, tree);
   get_rank (env);
@@ -8125,6 +8130,30 @@ qo_classify_antijoin_terms (QO_ENV * env)
 	  || QO_TERM_CLASS (term) == QO_TC_OTHER)
 	{
 	  QO_TERM_CLASS (term) = QO_TC_DURING_JOIN;
+	}
+    }
+}
+
+/*
+ * qo_classify_hashable_terms () - CBRD-28060: flag the mergeable terms whose operands hash alike (QO_TERM_HASHABLE)
+ *   return: nothing
+ *   env(in): the optimizer environment
+ *
+ * Reason:
+ *   A hash join is made only of mergeable terms, and whether a term hashes alike depends on the term alone, so it
+ *   is decided once here instead of for every join the enumeration examines.
+ */
+static void
+qo_classify_hashable_terms (QO_ENV * env)
+{
+  for (int t = 0; t < env->nterms; t++)
+    {
+      QO_TERM *term = QO_ENV_TERM (env, t);
+
+      if (QO_TERM_IS_FLAGED (term, QO_TERM_MERGEABLE_EDGE)
+	  && qo_is_hashable_expr (QO_ENV_PARSER (env), QO_TERM_PT_EXPR (term)))
+	{
+	  QO_TERM_SET_FLAG (term, QO_TERM_HASHABLE);
 	}
     }
 }
