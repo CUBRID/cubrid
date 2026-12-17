@@ -26187,18 +26187,20 @@ pt_dblink_dml_key_cast_type (PARSER_CONTEXT * parser, PT_NODE * key, PT_NODE * v
 /*
  * pt_dblink_dml_xasl_where () - Translate a sink's WHERE predicate into the three pieces the remote
  *   statement needs: the key column, the comparison operator as SQL text, and the local subquery whose
- *   values the sink binds one at a time. The DELETE and UPDATE sink builders ask this of the same shape,
- *   so they ask it here; stmt is the statement word the messages carry.
+ *   values the sink binds one at a time. It also tells whether the operator limits that subquery to one row.
+ *   The DELETE and UPDATE sink builders ask this of the same shape, so they ask it here; stmt is the
+ *   statement word the messages carry.
  *   return: true on success, false with the error set
  *   cond(in)     : the WHERE predicate the parser gate admitted
  *   key_col(out) : remote target column on the left-hand side
  *   op_sql(out)  : the operator the remote statement gets
  *   key_cast(out): the type the value is cast to on the remote, NULL to send it bare
  *   subq(out)    : the local subquery feeding the values
+ *   single_row(out): true when the operator is a scalar comparison, so the subquery may return one row at most
  */
 static bool
 pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *stmt, const char **key_col,
-			  const char **op_sql, const char **key_cast, PT_NODE ** subq)
+			  const char **op_sql, const char **key_cast, PT_NODE ** subq, bool * single_row)
 {
   PT_NODE *arg1, *arg2, *key = NULL;
   char errmsg[256];
@@ -26209,6 +26211,7 @@ pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *s
   *op_sql = NULL;
   *key_cast = NULL;
   *subq = NULL;
+  *single_row = false;
 
   /* Only the first predicate is translated below, so a second would be dropped without a diagnostic. The
    * gate admits one, but rewrites between there and here can append (LIMIT becomes inst_num() <= n). Reject
@@ -26253,6 +26256,10 @@ pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *s
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, errmsg);
       return false;
     }
+
+  /* A scalar comparison takes one value. IN and the ANY forms take many. */
+  *single_row = (cond->info.expr.op == PT_EQ || cond->info.expr.op == PT_NE || cond->info.expr.op == PT_LT
+		 || cond->info.expr.op == PT_GT || cond->info.expr.op == PT_LE || cond->info.expr.op == PT_GE);
 
   /* single-column WHERE left-hand side. The semantic check (pt_dblink_dml_check_sink) refuses row
    * values and expressions first; this stays as a backstop for a rewrite between there and here. */
@@ -26320,13 +26327,14 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *cond;
   const char *op_sql = NULL;
   const char *key_col = NULL, *key_cast = NULL;
+  bool single_row = false;
 
   assert (parser != NULL && statement != NULL);
 
   from = statement->info.delete_.spec;
   cond = statement->info.delete_.search_cond;
 
-  if (!pt_dblink_dml_xasl_where (parser, cond, "DELETE", &key_col, &op_sql, &key_cast, &aptr_statement))
+  if (!pt_dblink_dml_xasl_where (parser, cond, "DELETE", &key_col, &op_sql, &key_cast, &aptr_statement, &single_row))
     {
       return NULL;
     }
@@ -26339,6 +26347,14 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (xasl == NULL || pt_has_error (parser))
     {
       return NULL;
+    }
+
+  /* The parser marks the subquery of a scalar comparison single-tuple, but folding a UNION drops the mark
+   * (pt_fold_union). Set the flag on the plan again. An unfolded subquery gets the flag only, without a
+   * single_tuple list, and so does this one. */
+  if (single_row && xasl->aptr_list != NULL)
+    {
+      xasl->aptr_list->is_single_tuple = true;
     }
 
   if (!pt_remote_dml_set_cached_subq (xasl->aptr_list, aptr_statement))
@@ -26406,6 +26422,7 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   char *set_text = NULL, *piece = NULL;
   unsigned int save_custom_print;
   int num_set_binds = 0;
+  bool single_row = false;
 
   assert (parser != NULL && statement != NULL);
 
@@ -26413,7 +26430,8 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   cond = statement->info.update.search_cond;
 
   /* the WHERE, when the statement has one: its key column, operator and driving subquery */
-  if (cond != NULL && !pt_dblink_dml_xasl_where (parser, cond, "UPDATE", &key_col, &op_sql, &key_cast, &driving_subq))
+  if (cond != NULL
+      && !pt_dblink_dml_xasl_where (parser, cond, "UPDATE", &key_col, &op_sql, &key_cast, &driving_subq, &single_row))
     {
       return NULL;
     }
@@ -26437,6 +26455,12 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (xasl == NULL || pt_has_error (parser))
     {
       return NULL;
+    }
+
+  /* Folding a UNION drops the parser's single-tuple mark. Set the flag again, as the remote DELETE builder does. */
+  if (single_row && xasl->aptr_list != NULL)
+    {
+      xasl->aptr_list->is_single_tuple = true;
     }
 
   if (driving_subq != NULL && !pt_remote_dml_set_cached_subq (xasl->aptr_list, driving_subq))
