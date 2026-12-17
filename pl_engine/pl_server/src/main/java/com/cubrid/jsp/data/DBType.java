@@ -76,6 +76,8 @@ public class DBType { // see src/compat/dbtype_def.h
     public static final int DB_DATETIMETZ = 38;
     public static final int DB_DATETIMELTZ = 39;
     public static final int DB_JSON = 40;
+    public static final int DB_BFILE = 41;
+    public static final int DB_CFILE = 42;
 
     public static int getObjectDBtype(Object value) {
         if (value == null) return DB_NULL;
