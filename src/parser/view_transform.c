@@ -10670,6 +10670,7 @@ static PT_NODE *
 mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement, void *void_arg, int *continue_walk)
 {
   PT_NODE **spec = NULL;
+  bool merge_insert_only = false;
 
   if (statement == NULL)
     {
@@ -10700,6 +10701,11 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	      pt_mark_spec_list_for_delete (parser, statement);
 	    }
 	}
+      else if (statement->info.merge.insert.value_clauses)
+	{
+	  /* the target is not flagged for update, but it is still an insert target, as in INSERT below */
+	  merge_insert_only = true;
+	}
       break;
 
     case PT_INSERT:
@@ -10719,7 +10725,7 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
     {
       /* view definitions for select and for update might look different, so make sure to fetch the correct one */
       bool fetch_for_update = ((*spec)->info.spec.flag & PT_SPEC_FLAG_UPDATE)
-	|| ((*spec)->info.spec.flag & PT_SPEC_FLAG_DELETE) || (statement->node_type == PT_INSERT);
+	|| ((*spec)->info.spec.flag & PT_SPEC_FLAG_DELETE) || (statement->node_type == PT_INSERT) || merge_insert_only;
 
       if (fetch_for_update)
 	{
@@ -10732,6 +10738,7 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	  /* fetch entity list */
 	  PT_NODE *subquery = NULL;
 	  PT_NODE *entity = (*spec)->info.spec.flat_entity_list;
+	  PT_NODE *vclass_entity = NULL;
 	  /* rewrite if multiple entities */
 	  bool multiple_entity = (entity != NULL && entity->next != NULL);
 	  bool rewrite = false, has_vclass = false;
@@ -10743,6 +10750,10 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 	      if (mq_translatable_class (parser, entity))
 		{
 		  has_vclass = true;
+		  if (vclass_entity == NULL)
+		    {
+		      vclass_entity = entity;
+		    }
 
 		  /* fetch class even if we've decided to rewrite; we need the definition later on */
 		  if (!fetch_for_update)
@@ -10784,6 +10795,19 @@ mq_rewrite_upd_del_top_level_specs (PARSER_CONTEXT * parser, PT_NODE * statement
 		   * reason to handle return value */
 		  (void) mq_check_vclass_for_insert (parser, subquery);
 		}
+	    }
+
+	  if (merge_insert_only && rewrite)
+	    {
+	      /* The target of a MERGE with only an INSERT clause is a view of more than one query (UNION ALL, ALTER VIEW
+	       * ... ADD QUERY, or a view over such a view), so there is no single class to insert into. Kept as it is,
+	       * the view would be translated to its first query only: the ON condition would match against the rows of
+	       * that query alone and every row not matched would be inserted into its class. With an UPDATE clause the
+	       * target is rewritten as a derived table below and the statement is refused later on. */
+	      assert (vclass_entity != NULL);
+	      PT_ERRORmf (parser, *spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VCLASS_NOT_UPDATABLE,
+			  db_get_class_name (vclass_entity->info.name.db_object));
+	      return statement;
 	    }
 
 	  if (rewrite)
