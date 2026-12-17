@@ -17360,6 +17360,107 @@ qo_strip_value_preserving_cast (PT_NODE * node)
 }
 
 /*
+ * qo_operand_value () - the value a predicate operand stands for in the selectivity estimates
+ *   return: the value, or NULL when the operand has none here (a column, an expression, a subquery, a host variable
+ *	     out of range, a cast of a constant this does not compute)
+ *   parser(in):
+ *   node(in): an operand of a predicate; casts that keep its value are looked through
+ *   column(in): the column the operand is compared with, or NULL
+ *   buf(in/out): storage for a value computed here; the caller clears it with pr_clear_value () when done with the
+ *		  result
+ *
+ * Note: every estimator takes the value of a constant or a host variable from here, so they agree on it.
+ *	 A constant under a cast that changes its value (CAST ('2026-01-02' AS DATETIME), and the cast a view keeps from
+ *	 the string constant of its definition) is not folded before the optimizer: a cast is folded only when it is
+ *	 flagged PT_EXPR_INFO_CAST_SHOULD_FOLD. It has one value all the same, and this computes it the way constant
+ *	 folding would (pt_evaluate_db_value_expr ()), so the histogram prices it as it prices that constant.
+ *	 The histogram keys a value by its own type (histogram_extract_key ()), so the computed value is used only when
+ *	 its type is the column's, and only for a number or a date and time: a string or a bit string also compares by
+ *	 its collation and padding, and these are values held in the DB_VALUE itself, so an estimate that is abandoned
+ *	 (QO_ABORT) before the caller clears buf leaks nothing. A cast that cannot be computed, or computes NULL, leaves the default selectivity with no error
+ *	 behind: the statement raises it when it runs, as before.
+ */
+DB_VALUE *
+qo_operand_value (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * column, DB_VALUE * buf)
+{
+  PT_NODE *arg;
+  TP_DOMAIN *domain;
+  TP_DOMAIN_STATUS status;
+  DB_TYPE type;
+
+  node = qo_strip_value_preserving_cast (node);
+  if (node == NULL)
+    {
+      return NULL;
+    }
+
+  switch (qo_classify (node))
+    {
+    case PC_HOST_VAR:
+      {
+	int idx = node->info.host_var.index;
+
+	if (parser->host_variables == NULL || idx < 0 || idx >= parser->host_var_count + parser->auto_param_count)
+	  {
+	    return NULL;
+	  }
+	return &parser->host_variables[idx];
+      }
+    case PC_CONST:
+      return &node->info.value.db_value;
+    default:
+      break;
+    }
+
+  /* CAST (constant AS type) compared with a column of that type */
+  if (column == NULL || qo_classify (column) != PC_ATTR || node->node_type != PT_EXPR
+      || node->info.expr.op != PT_CAST || node->info.expr.arg1 == NULL)
+    {
+      return NULL;
+    }
+  arg = qo_strip_value_preserving_cast (node->info.expr.arg1);
+  if (qo_classify (arg) != PC_CONST || DB_IS_NULL (&arg->info.value.db_value))
+    {
+      return NULL;
+    }
+  type = pt_type_enum_to_db (node->type_enum);
+  if (type != pt_type_enum_to_db (column->type_enum) || !(TP_IS_NUMERIC_TYPE (type) || TP_IS_DATE_OR_TIME_TYPE (type)))
+    {
+      return NULL;
+    }
+
+  /* an estimate must not fail the statement or leave an error to it */
+  er_stack_push ();
+  domain = pt_node_to_db_domain (parser, node, NULL);
+  if (domain != NULL)
+    {
+      domain = tp_domain_cache (domain);
+    }
+  if (domain == NULL || TP_DOMAIN_TYPE (domain) != type)
+    {
+      er_stack_pop ();
+      return NULL;
+    }
+  if (PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_CAST_WRAP | PT_EXPR_INFO_CAST_NOFAIL))
+    {
+      status = tp_value_cast (&arg->info.value.db_value, buf, domain, false);
+    }
+  else
+    {
+      /* a CAST the user wrote truncates a longer string, as the server's T_CAST does */
+      status = tp_value_cast_force (&arg->info.value.db_value, buf, domain, false);
+    }
+  er_stack_pop ();
+
+  if (status != DOMAIN_COMPATIBLE || DB_IS_NULL (buf))
+    {
+      pr_clear_value (buf);
+      return NULL;
+    }
+  return buf;
+}
+
+/*
  * qo_expr_selectivity () -
  *   return: double
  *   env(in): optimizer environment
@@ -17926,6 +18027,8 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 {
   PT_NODE *lhs, *rhs, *multi_attr;
   DB_VALUE *host_var;
+  DB_VALUE *lhs_value, *rhs_value;
+  DB_VALUE value_buf;
   PRED_CLASS pc_lhs, pc_rhs;
   INT64 lhs_icard, rhs_icard, icard;
   double selectivity;
@@ -17937,6 +18040,19 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   /* the class of lhs and rhs */
   pc_lhs = qo_classify (lhs);
   pc_rhs = qo_classify (rhs);
+
+  /* the value of the side compared with a column (qo_operand_value ()) -- a constant under a cast reads as one */
+  db_make_null (&value_buf);
+  rhs_value = (pc_lhs == PC_ATTR) ? qo_operand_value (env->parser, rhs, lhs, &value_buf) : NULL;
+  lhs_value = (pc_rhs == PC_ATTR) ? qo_operand_value (env->parser, lhs, rhs, &value_buf) : NULL;
+  if (rhs_value != NULL && pc_rhs == PC_OTHER)
+    {
+      pc_rhs = PC_CONST;
+    }
+  if (lhs_value != NULL && pc_lhs == PC_OTHER)
+    {
+      pc_lhs = PC_CONST;
+    }
 
   selectivity = DEFAULT_EQUAL_SELECTIVITY;
 
@@ -17977,15 +18093,11 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 
 	case PC_CONST:
 	case PC_HOST_VAR:
-	  if (pc_rhs == PC_HOST_VAR)
+	  host_var = rhs_value;
+	  if (host_var != NULL)
 	    {
-	      host_var = &env->parser->host_variables[rhs->info.host_var.index];
+	      histogram_get_equal_selectivity (lhs, host_var, &selectivity, &success);
 	    }
-	  else
-	    {
-	      host_var = &rhs->info.value.db_value;
-	    }
-	  histogram_get_equal_selectivity (lhs, host_var, &selectivity, &success);
 	  if (success)
 	    {
 	      break;
@@ -18023,18 +18135,13 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
       switch (pc_rhs)
 	{
 	case PC_ATTR:
-	  /* const = attr : probe the attribute's histogram with the constant / host-var value.
-	   * Read the value slot according to pc_lhs; a fallthrough into a foreign case would
-	   * otherwise read the wrong union member (e.g. host_var.index on a PT_VALUE node). */
-	  if (pc_lhs == PC_HOST_VAR)
+	  /* const = attr : probe the attribute's histogram with the constant / host-var value
+	   * (qo_operand_value () reads the value slot by the operand's class) */
+	  host_var = lhs_value;
+	  if (host_var != NULL)
 	    {
-	      host_var = &env->parser->host_variables[lhs->info.host_var.index];
+	      histogram_get_equal_selectivity (rhs, host_var, &selectivity, &success);
 	    }
-	  else
-	    {
-	      host_var = &lhs->info.value.db_value;
-	    }
-	  histogram_get_equal_selectivity (rhs, host_var, &selectivity, &success);
 	  break;
 
 	default:
@@ -18240,6 +18347,7 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
       env->sel_hist_fallback = true;
     }
 
+  pr_clear_value (&value_buf);
   return selectivity;
 }
 
@@ -18258,6 +18366,7 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   PRED_CLASS pc_lhs, pc_rhs;
   DB_VALUE *rhs_db_value;
   DB_VALUE *lhs_db_value;
+  DB_VALUE value_buf;
   INT64 lhs_icard, rhs_icard, icard;
   double selectivity;
 
@@ -18268,6 +18377,19 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   /* the class of lhs and rhs */
   pc_lhs = qo_classify (lhs);
   pc_rhs = qo_classify (rhs);
+
+  /* the value of the side compared with a column (qo_operand_value ()) -- a constant under a cast reads as one */
+  db_make_null (&value_buf);
+  rhs_db_value = (pc_lhs == PC_ATTR) ? qo_operand_value (env->parser, rhs, lhs, &value_buf) : NULL;
+  lhs_db_value = (pc_rhs == PC_ATTR) ? qo_operand_value (env->parser, lhs, rhs, &value_buf) : NULL;
+  if (rhs_db_value != NULL && pc_rhs == PC_OTHER)
+    {
+      pc_rhs = PC_CONST;
+    }
+  if (lhs_db_value != NULL && pc_lhs == PC_OTHER)
+    {
+      pc_lhs = PC_CONST;
+    }
 
   selectivity = DEFAULT_COMP_SELECTIVITY;
 
@@ -18285,13 +18407,9 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 	case PC_CONST:
 	case PC_HOST_VAR:
 	  {
-	    if (pc_rhs == PC_HOST_VAR)
+	    if (rhs_db_value == NULL)
 	      {
-		rhs_db_value = &env->parser->host_variables[rhs->info.host_var.index];
-	      }
-	    else
-	      {
-		rhs_db_value = &rhs->info.value.db_value;
+		break;
 	      }
 
 	    if (pt_expr->info.expr.op == PT_GE)
@@ -18326,13 +18444,9 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 	  {
 	  case PC_ATTR:
 	    {
-	      if (pc_lhs == PC_HOST_VAR)
+	      if (lhs_db_value == NULL)
 		{
-		  lhs_db_value = &env->parser->host_variables[lhs->info.host_var.index];
-		}
-	      else
-		{
-		  lhs_db_value = &lhs->info.value.db_value;
+		  break;
 		}
 	      if (pt_expr->info.expr.op == PT_GE)
 		{
@@ -18379,6 +18493,7 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
       break;
     }
 
+  pr_clear_value (&value_buf);
   if (success)
     {
       env->sel_hist_used = true;
@@ -18386,34 +18501,6 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
     }
   env->sel_hist_fallback = true;
   return DEFAULT_COMP_SELECTIVITY;
-}
-
-/*
- * qo_between_range_arg_value () - the DB_VALUE a between-range bound carries, or NULL when
- *   the bound is not a constant the histogram can be probed with
- * return       : the bound's value, or NULL
- * env (in)     : optimizer environment (host variables live here)
- * arg (in)     : bound node of a between-range expression
- */
-static DB_VALUE *
-qo_between_range_arg_value (QO_ENV * env, PT_NODE * arg)
-{
-  /* a constant under a cast that keeps its value is that value */
-  arg = qo_strip_value_preserving_cast (arg);
-  if (arg == NULL)
-    {
-      return NULL;
-    }
-
-  switch (qo_classify (arg))
-    {
-    case PC_HOST_VAR:
-      return &env->parser->host_variables[arg->info.host_var.index];
-    case PC_CONST:
-      return &arg->info.value.db_value;
-    default:
-      return NULL;
-    }
 }
 
 static UINT64
@@ -18603,7 +18690,9 @@ qo_between_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 {
   PT_NODE *and_node, *lhs;
   DB_VALUE *arg1_val, *arg2_val;
+  DB_VALUE arg1_buf, arg2_buf;
   double selectivity;
+  bool priced;
 
   and_node = pt_expr->info.expr.arg2;
 
@@ -18618,10 +18707,15 @@ qo_between_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
   if (qo_classify (lhs) == PC_ATTR)
     {
-      arg1_val = qo_between_range_arg_value (env, and_node->info.expr.arg1);
-      arg2_val = qo_between_range_arg_value (env, and_node->info.expr.arg2);
+      db_make_null (&arg1_buf);
+      db_make_null (&arg2_buf);
+      arg1_val = qo_operand_value (env->parser, and_node->info.expr.arg1, lhs, &arg1_buf);
+      arg2_val = qo_operand_value (env->parser, and_node->info.expr.arg2, lhs, &arg2_buf);
 
-      if (qo_between_range_histogram_selectivity (lhs, and_node->info.expr.op, arg1_val, arg2_val, &selectivity))
+      priced = qo_between_range_histogram_selectivity (lhs, and_node->info.expr.op, arg1_val, arg2_val, &selectivity);
+      pr_clear_value (&arg1_buf);
+      pr_clear_value (&arg2_buf);
+      if (priced)
 	{
 	  env->sel_hist_used = true;
 	  return selectivity;
@@ -18755,6 +18849,7 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   PT_NODE *lhs, *arg1, *arg2;
   DB_VALUE *arg1_db_value;
   DB_VALUE *arg2_db_value;
+  DB_VALUE arg1_buf, arg2_buf;
   PRED_CLASS pc1, pc2;
   PRED_CLASS pc_arg1;
 
@@ -18822,8 +18917,11 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
       pc_arg1 = qo_classify (arg1);
       pc1 = pc_arg1;
 
-      arg1_db_value = qo_between_range_arg_value (env, arg1);
-      arg2_db_value = qo_between_range_arg_value (env, arg2);
+      /* a cast of a constant is computed only against a single column (lhs is NULL after a multi-column one) */
+      db_make_null (&arg1_buf);
+      db_make_null (&arg2_buf);
+      arg1_db_value = qo_operand_value (env->parser, arg1, (pc2 == PC_ATTR) ? lhs : NULL, &arg1_buf);
+      arg2_db_value = qo_operand_value (env->parser, arg2, (pc2 == PC_ATTR) ? lhs : NULL, &arg2_buf);
 
       if (op_type == PT_BETWEEN_GE_LE || op_type == PT_BETWEEN_GE_LT || op_type == PT_BETWEEN_GT_LE
 	  || op_type == PT_BETWEEN_GT_LT || op_type == PT_BETWEEN_INF_LT || op_type == PT_BETWEEN_INF_LE
@@ -18955,6 +19053,9 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 	}
       selectivity = MAX (selectivity, 0.0);
       selectivity = MIN (selectivity, 1.0);
+
+      pr_clear_value (&arg1_buf);
+      pr_clear_value (&arg2_buf);
 
       total_selectivity = qo_or_selectivity (env, total_selectivity, selectivity);
       total_selectivity = MAX (total_selectivity, 0.0);
