@@ -717,6 +717,7 @@ heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
   state->oos_payloads.resize (state->n_var);
   state->oos_is_lob.assign (state->n_var, false);
 
+  const RECDES rec = { state->src_length, state->src_length, REC_HOME, (char *) state->src };
   for (int i = 0; i < state->n_var; ++i)
     {
       if (!OR_IS_OOS (state->vot_entries[i]))
@@ -724,7 +725,15 @@ heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
 	  continue;
 	}
 
-      const int value_offset = state->src_header_size + OR_GET_VAR_OFFSET (state->vot_entries[i]);
+      /* Locate the field through the bounds check every stub reader shares before reading any of its bytes, so a
+       * corrupted offset can neither send the read outside the record nor overflow into it (CBRD-29074). */
+      char *stub = NULL;
+      if (heap_recdes_get_oos_inline_stub (&rec, i, &stub) != NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_BAD_INLINE_HEADER, 3, OID_AS_ARGS (&oid_Null_oid));
+	  return ER_HEAP_OOS_BAD_INLINE_HEADER;
+	}
+      const int value_offset = (int) (stub - state->src);
       oos_chain_ref oos_ref;
       DB_BIGINT oos_len;
       int stub_kind;
@@ -755,7 +764,6 @@ heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
 
       /* Reuse the single inline-stub parser (same [OID | full_length | identity stamp] layout, the same
        * field-boundary and corruption checks the lazy Resolve path uses). It has already er_set on error. */
-      const RECDES rec = { state->src_length, state->src_length, REC_HOME, (char *) state->src };
       if (heap_oos_parse_inline_ref (&rec, i, &state->oos_refs[i], &oos_len) != NO_ERROR)
 	{
 	  return ER_HEAP_OOS_BAD_INLINE_HEADER;
@@ -818,26 +826,30 @@ heap_oos_compute_layout (HEAP_OOS_EXPAND_STATE *state)
   state->src_vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (state->n_var, state->src_offset_size);
   state->dst_vot_bytes = OR_VAR_TABLE_SIZE_INTERNAL (state->n_var, dst_offset_size);
 
-  state->fixed_bitmap_bytes = OR_GET_VAR_OFFSET (state->vot_entries[0]) - state->src_vot_bytes;
-  if (state->fixed_bitmap_bytes < 0)
+  /* Compare each offset before subtracting from it, so corrupted 4-byte offsets cannot overflow into a plausible
+   * length (CBRD-29074). The first offset is then at least the table size, and every later one at least the one
+   * before it, so every subtraction below works on non-negative offsets. */
+  const int first_off = OR_GET_VAR_OFFSET (state->vot_entries[0]);
+  if (first_off < state->src_vot_bytes)
     {
       assert_release (false);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return ER_FAILED;
     }
+  state->fixed_bitmap_bytes = first_off - state->src_vot_bytes;
 
   int64_t new_values_bytes = 0;
   for (int i = 0; i < state->n_var; ++i)
     {
       const int this_off = OR_GET_VAR_OFFSET (state->vot_entries[i]);
       const int next_off = OR_GET_VAR_OFFSET (state->vot_entries[i + 1]);
-      const int src_val_len = next_off - this_off;
-      if (src_val_len < 0 || state->src_header_size + next_off > state->src_length)
+      if (next_off < this_off || next_off > state->src_length - state->src_header_size)
 	{
 	  assert_release (false && "VOT offsets out of order or past record");
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  return ER_FAILED;
 	}
+      const int src_val_len = next_off - this_off;
       if (OR_IS_OOS (state->vot_entries[i]))
 	{
 	  assert_release (src_val_len == OR_OOS_INLINE_SIZE);
