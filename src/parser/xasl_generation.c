@@ -23471,7 +23471,15 @@ pt_to_buildvalue_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN *
 
   if (pt_buildvalue_output_reads_scan (xasl))
     {
+      AGGREGATE_TYPE *agg;
+
       XASL_SET_FLAG (xasl, XASL_OUTPUT_READS_SCAN);
+      /* the output list needs the row loop: an aggregate answered from the index or the statistics ends without it
+       * and leaves the scanned columns NULL */
+      for (agg = aggregate; agg != NULL; agg = agg->next)
+	{
+	  agg->flag.agg_optimized = false;
+	}
     }
 
   /* set CONNECT BY xasl */

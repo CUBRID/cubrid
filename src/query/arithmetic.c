@@ -2061,6 +2061,24 @@ round_double (double num, double integer)
       return num;
     }
 
+  if (integer < 0)
+    {
+      /* as truncate_double (): divide by the exact power of ten (10^-k gave 99999.99999999999 for 100001 to -5
+       * places, and NaN past the largest double) */
+      const double scale_down = pow (10, -integer);
+
+      if (!FINITE (scale_down))
+	{
+	  return 0.0;
+	}
+      result = round (num / scale_down) * scale_down;
+      if (!FINITE (result))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IT_DATA_OVERFLOW, 1, tp_Double_domain.type->name);
+	}
+      return (result == 0) ? 0.0 : result;
+    }
+
   scale_up = pow (10, integer);
 
   if (!FINITE (num * scale_up))
@@ -3274,6 +3292,21 @@ truncate_double (double num, double integer)
   if (num == 0)
     {
       return num;
+    }
+
+  if (integer < 0)
+    {
+      /* places left of the point: divide by the power of ten, which is exact up to 10^22, rather than multiply by
+       * its inexact inverse (100001 cut to -5 places came out 99999.99999999999); past the largest double every
+       * digit is cut */
+      const double scale_down = pow (10, -integer);
+
+      if (!FINITE (scale_down))
+	{
+	  return 0.0;
+	}
+      result = (num > 0) ? floor (num / scale_down) : ceil (num / scale_down);
+      return (result == 0) ? 0.0 : result * scale_down;
     }
 
   scale_up = pow (10, integer);
