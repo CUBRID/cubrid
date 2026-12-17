@@ -5981,8 +5981,8 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
-  /* CBRD-28844: how often the server hands the free pages malloc keeps back to the system (0: never);
-   * a change takes effect without a restart */
+  /* CBRD-28844: how often the server hands the free pages malloc keeps back to the system (0: never), when its
+   * resident size has grown enough since the last time; a change takes effect without a restart */
   {PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS,
    PRM_NAME_MALLOC_TRIM_INTERVAL_IN_SECS,
    (PRM_FOR_SERVER | PRM_USER_CHANGE),

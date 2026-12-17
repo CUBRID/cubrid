@@ -42,6 +42,9 @@
 #include <unistd.h>
 #endif /* WINDOWS */
 #include <assert.h>
+#if defined (SERVER_MODE) && defined (__GLIBC__)
+#include <malloc.h>
+#endif /* SERVER_MODE && __GLIBC__ */
 
 #include "boot_sr.h"
 
@@ -107,9 +110,6 @@
 #include "dblink_2pc_daemon.h"
 #endif /* CCI_XA */
 #include "domain_rules.h"
-#if defined (SERVER_MODE) && defined (__GLIBC__)
-#include <malloc.h>
-#endif /* SERVER_MODE && __GLIBC__ */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -2005,13 +2005,27 @@ static cubthread::daemon *boot_Memory_trim_daemon = NULL;
  */
 #define BOOT_MEMORY_TRIM_MAX_WAIT_SECS 60
 
-/* when the daemon last trimmed (or started), and when its current round started; only the daemon thread uses them */
+/*
+ * a due round trims only when the resident size has grown by this much since the last trim. malloc_trim (0) of glibc
+ * 2.28 madvises every free chunk of 4KB or more with the arena mutex held, the ones it gave back before too: with 16
+ * threads and about 192MB of free chunks every trim took 90 to 112 ms and the workers' p99.9 grew 2.4 times, also when
+ * it gave nothing back. Reading the resident size costs a few microseconds and takes no arena lock.
+ */
+#define BOOT_MEMORY_TRIM_MIN_RSS_GROWTH (64 * 1024 * 1024)
+
+/*
+ * only the daemon thread uses these:
+ *   when the interval last ran out (or the daemon started), when the current round started, the resident size right
+ *   after the last trim (the lowest one seen since, -1 when unknown), and how many due rounds skipped the trim since.
+ */
 static std::chrono::steady_clock::time_point boot_Memory_trim_last_time;
 static std::chrono::steady_clock::time_point boot_Memory_trim_round_start;
+static INT64 boot_Memory_trim_base_rss = -1;
+static int boot_Memory_trim_skip_count = 0;
 
 /*
  * boot_get_memory_trim_interval () - the period function of the memory-trim daemon: wait until the interval since
- *                                    the last trim is over, but at most BOOT_MEMORY_TRIM_MAX_WAIT_SECS
+ *                                    the last due round is over, but at most BOOT_MEMORY_TRIM_MAX_WAIT_SECS
  */
 static void
 boot_get_memory_trim_interval (bool &is_timed_wait, cubthread::delta_time &period)
@@ -2041,30 +2055,85 @@ boot_get_memory_trim_interval (bool &is_timed_wait, cubthread::delta_time &perio
     }
 }
 
+/*
+ * boot_memory_trim_get_rss () - the resident size of the server in bytes, from /proc/self/statm (-1 when unknown)
+ */
+static INT64
+boot_memory_trim_get_rss (void)
+{
+#if defined (__linux__)
+  char buf[128];
+  long long size_pages = 0, resident_pages = 0;
+  long page_size = sysconf (_SC_PAGESIZE);
+  ssize_t nread;
+  int fd;
+
+  fd = open ("/proc/self/statm", O_RDONLY);
+  if (fd < 0)
+    {
+      return -1;
+    }
+  nread = read (fd, buf, sizeof (buf) - 1);
+  close (fd);
+  if (nread <= 0 || page_size <= 0)
+    {
+      return -1;
+    }
+  buf[nread] = '\0';
+
+  if (sscanf (buf, "%lld %lld", &size_pages, &resident_pages) != 2)
+    {
+      return -1;
+    }
+  return (INT64) resident_pages * page_size;
+#else /* __linux__ */
+  return -1;
+#endif /* __linux__ */
+}
+
 static void
-boot_memory_trim_execute (cubthread::entry &thread_ref)
+boot_memory_trim_execute (void)
 {
   int interval_sec = prm_get_integer_value (PRM_ID_MALLOC_TRIM_INTERVAL_IN_SECS);
+  INT64 rss_before, rss_after;
 
   boot_Memory_trim_round_start = std::chrono::steady_clock::now ();
   if (interval_sec <= 0
       || boot_Memory_trim_round_start - boot_Memory_trim_last_time < std::chrono::seconds (interval_sec))
     {
-      /* turned off, or the interval since the last trim is not over yet */
+      /* turned off, or the interval since the last due round is not over yet */
+      return;
+    }
+  boot_Memory_trim_last_time = boot_Memory_trim_round_start;
+
+  rss_before = boot_memory_trim_get_rss ();
+  if (rss_before >= 0 && boot_Memory_trim_base_rss >= 0
+      && rss_before - boot_Memory_trim_base_rss < BOOT_MEMORY_TRIM_MIN_RSS_GROWTH)
+    {
+      /* too little to give back to pay for a trim; measure the growth from the lowest size seen */
+      if (rss_before < boot_Memory_trim_base_rss)
+	{
+	  boot_Memory_trim_base_rss = rss_before;
+	}
+      boot_Memory_trim_skip_count++;
       return;
     }
 
 #if defined (__GLIBC__)
   (void) malloc_trim (0);
 #endif /* __GLIBC__ */
-  boot_Memory_trim_last_time = boot_Memory_trim_round_start;
+  rss_after = boot_memory_trim_get_rss ();
 
-  er_log_debug (ARG_FILE_LINE, "memory-trim: malloc_trim (0) took %lld usecs (interval %d secs)\n",
+  er_log_debug (ARG_FILE_LINE, "memory-trim: malloc_trim (0) took %lld usecs, resident %lld KB -> %lld KB "
+		"(interval %d secs, %d due rounds skipped since the last trim)\n",
 		(long long) std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now ()
-		    - boot_Memory_trim_round_start).count (), interval_sec);
-}
+		    - boot_Memory_trim_round_start).count (), (long long) (rss_before >= 0 ? rss_before / 1024 : -1),
+		(long long) (rss_after >= 0 ? rss_after / 1024 : -1), interval_sec, boot_Memory_trim_skip_count);
 
-REGISTER_DAEMON (memory_trim);
+  /* unknown (-1) makes the next due round trim again */
+  boot_Memory_trim_base_rss = rss_after;
+  boot_Memory_trim_skip_count = 0;
+}
 #endif /* SERVER_MODE */
 // *INDENT-ON*
 
@@ -2092,8 +2161,10 @@ boot_tune_memory_allocator (void)
 }
 
 /*
- * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, which trims every
- *                                   malloc_trim_interval_in_secs (the first time one interval after the start)
+ * boot_memory_trim_daemon_init () - CBRD-28844: start the memory-trim daemon, which every
+ *                                   malloc_trim_interval_in_secs (the first time one interval after the start) trims
+ *                                   when the resident size has grown by BOOT_MEMORY_TRIM_MIN_RSS_GROWTH since the
+ *                                   last trim
  *
  * Note: started even when the interval is 0, so that it can be turned on without a restart.
  */
@@ -2107,17 +2178,15 @@ boot_memory_trim_daemon_init (void)
   boot_Memory_trim_last_time = std::chrono::steady_clock::now ();
   boot_Memory_trim_round_start = boot_Memory_trim_last_time;
 
-  cubthread::looper looper = cubthread::looper (boot_get_memory_trim_interval);
-  cubthread::entry_callable_task *task =
-    new cubthread::entry_callable_task (std::bind (boot_memory_trim_execute, std::placeholders::_1));
+  boot_Memory_trim_base_rss = -1;
+  boot_Memory_trim_skip_count = 0;
 
-  boot_Memory_trim_daemon = cubthread::get_manager ()->create_daemon (looper, task, "memory-trim");
-  if (boot_Memory_trim_daemon == NULL)
-    {
-      /* no thread entry left: the server runs as it did without the daemon */
-      assert (false);
-      delete task;
-    }
+  /* the task uses no thread entry, so the daemon takes none */
+  cubthread::looper looper = cubthread::looper (boot_get_memory_trim_interval);
+  boot_Memory_trim_daemon =
+    cubthread::get_manager ()->create_daemon_without_entry (looper,
+							    new cubthread::callable_task<void> (boot_memory_trim_execute),
+							    "memory-trim");
 #endif /* SERVER_MODE && __GLIBC__ */
 }
 // *INDENT-ON*
@@ -2131,7 +2200,7 @@ boot_memory_trim_daemon_destroy (void)
 #if defined (SERVER_MODE)
   if (boot_Memory_trim_daemon != NULL)
     {
-      cubthread::get_manager ()->destroy_daemon (boot_Memory_trim_daemon);
+      cubthread::get_manager ()->destroy_daemon_without_entry (boot_Memory_trim_daemon);
       boot_Memory_trim_daemon = NULL;
     }
 #endif /* SERVER_MODE */
