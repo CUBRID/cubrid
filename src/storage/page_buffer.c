@@ -9324,8 +9324,23 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 	  thread_p->pgbuf_io_read_cnt++;
 	}
 
-      /* Record number of reads in statistics */
-      perfmon_inc_stat_for_trace (thread_p, PSTAT_PB_NUM_IOREADS);
+      /* Num_data_page_ioreads: this thread's own count while someone watches, summed when statdump copies the
+       * global statistics, so a read writes no shared counter; the transaction's statistics take it as before */
+      if (perf != NULL && (perf->is_perf_tracking || (thread_p != NULL && thread_p->on_trace)))
+	{
+	  THREAD_ENTRY *self_p = (thread_p != NULL) ? thread_p : thread_get_thread_entry_info ();
+	  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (self_p);
+
+	  if (perf->is_perf_tracking)
+	    {
+	      self_p->pgbuf_io_read_watched_cnt++;
+	    }
+	  /* a thread without a transaction (a pool worker between tasks) counts only in the sum, as perfmon_add_stat () */
+	  if (tran_index >= 0 && tran_index < pstat_Global.n_trans)
+	    {
+	      perfmon_add_at_offset_to_local (self_p, pstat_Metadata[PSTAT_PB_NUM_IOREADS].start_offset, 1);
+	    }
+	}
 
 #if defined(ENABLE_SYSTEMTAP)
       query_id = qmgr_get_current_query_id (thread_p);

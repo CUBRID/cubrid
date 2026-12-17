@@ -673,6 +673,7 @@ static void perfmon_server_calc_stats (UINT64 * stats, bool need_pgbuf_stat);
 STATIC_INLINE const char *perfmon_stat_module_name (const int module) __attribute__ ((ALWAYS_INLINE));
 #if defined (SERVER_MODE) || defined (SA_MODE)
 STATIC_INLINE int perfmon_get_module_type (THREAD_ENTRY * thread_p) __attribute__ ((ALWAYS_INLINE));
+static UINT64 perfmon_sum_watched_ioreads (void);
 #endif
 STATIC_INLINE const char *perfmon_stat_page_type_name (const int page_type) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE const char *perfmon_stat_page_mode_name (const int page_mode) __attribute__ ((ALWAYS_INLINE));
@@ -1102,8 +1103,39 @@ xperfmon_server_copy_global_stats (UINT64 * to_stats)
     {
       perfmon_get_peek_stats (pstat_Global.global_stats);
       perfmon_copy_values (to_stats, pstat_Global.global_stats);
+      to_stats[pstat_Metadata[PSTAT_PB_NUM_IOREADS].start_offset] += perfmon_sum_watched_ioreads ();
       perfmon_server_calc_stats (to_stats, true);
     }
+}
+
+/*
+ * perfmon_sum_watched_ioreads () - Data page disk reads made while someone watched statistics, summed over the
+ *				    thread entries that count them (pgbuf_claim_bcb_for_fix ())
+ *   return: the sum
+ */
+static UINT64
+perfmon_sum_watched_ioreads (void)
+{
+  UINT64 total = 0;
+  cubthread::manager * mgr = cubthread::get_manager ();
+  cubthread::entry * main_entry = cubthread::get_main_entry ();
+
+  if (mgr != NULL)
+    {
+      cubthread::entry * all_entries = mgr->get_all_entries ();
+      size_t n = mgr->get_max_thread_count ();
+
+      for (size_t i = 0; i < n; i++)
+	{
+	  total += all_entries[i].pgbuf_io_read_watched_cnt;
+	}
+    }
+  /* the main entry lives outside the managed array; it is the only one in SA_MODE */
+  if (main_entry != NULL)
+    {
+      total += main_entry->pgbuf_io_read_watched_cnt;
+    }
+  return total;
 }
 
 /*

@@ -257,6 +257,10 @@ namespace cubthread
       UINT64 pgbuf_io_read_cnt;	/* per-thread count of page-buffer misses on permanent volumes; single-writer
 				 * (this thread) in pgbuf_claim_bcb_for_fix (), read by this thread to detect
 				 * heap page misses during an inner index lookup */
+      UINT64 pgbuf_io_read_watched_cnt;	/* per-thread count of data page disk reads made while someone watches
+					 * statistics; single-writer (this thread) in pgbuf_claim_bcb_for_fix (),
+					 * summed over every entry into Num_data_page_ioreads by
+					 * xperfmon_server_copy_global_stats () */
       thread_id_t emulate_tid;	/* emulated thread id; applies to non-worker threads, when works on behalf of a worker
 				   * thread */
       int client_id;		/* client id whom this thread is responding */
