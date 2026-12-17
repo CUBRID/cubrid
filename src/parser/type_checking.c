@@ -5514,7 +5514,8 @@ pt_infer_common_type (const PT_OP_TYPE op, PT_TYPE_ENUM * arg1, PT_TYPE_ENUM * a
  *  collection's elements.
  *
  *  Note: The PT_TYPE_MAYBE is ignored and all numeric types
- *  are counted as one.
+ *  are counted as one. A NULL element is left out: it is a value of
+ *  any type, so it gives the collection no type and needs no cast.
  */
 static PT_TYPE_ENUM
 pt_get_common_collection_type (const PT_NODE * set, bool * is_multitype)
@@ -5535,12 +5536,20 @@ pt_get_common_collection_type (const PT_NODE * set, bool * is_multitype)
       data_type = set->data_type;
     }
 
-  if (data_type)
+  for (; data_type != NULL; data_type = data_type->next)
     {
-      common_type = data_type->type_enum;
-      for (data_type = data_type->next; data_type; data_type = data_type->next)
+      temp_type = data_type->type_enum;
+      if (temp_type == PT_TYPE_NULL)
 	{
-	  temp_type = data_type->type_enum;
+	  /* a NULL gives the list no type (see the note above): a cast taken from NULLs alone has no precision */
+	  continue;
+	}
+      if (common_type == PT_TYPE_NONE)
+	{
+	  common_type = temp_type;
+	}
+      else
+	{
 	  if (common_type != temp_type && temp_type != PT_TYPE_MAYBE
 	      && (!PT_IS_NUMERIC_TYPE (temp_type) || !PT_IS_NUMERIC_TYPE (common_type)))
 	    {
