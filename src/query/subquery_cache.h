@@ -25,6 +25,10 @@
 
 #ident "$Id$"
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
+#include "work_memory.h"
+#endif
+
 typedef union sq_regu_value SQ_REGU_VALUE;
 typedef struct sq_key SQ_KEY;
 typedef struct sq_val SQ_VAL;
@@ -62,6 +66,7 @@ struct sq_cache
     int hit;
     int miss;
   } stats;
+  workmem_area_t wm_area;
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

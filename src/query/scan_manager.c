@@ -56,6 +56,8 @@
 #include "xasl.h"
 #include "query_hash_join.h"
 #include "query_hash_scan.h"
+#include "runtime_memory.h"
+#include "work_memory.h"
 #include "statistics.h"
 #include "px_scan.hpp"
 #include "bit.h"		/* bit64_count_ones */
@@ -247,7 +249,8 @@ static int scan_key_compare (DB_VALUE * val1, const DOMAIN_KEY_BOUND * bound1, D
 static SCAN_CODE scan_build_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_next_hash_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static SCAN_CODE scan_hash_probe_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, QFILE_TUPLE * tuple);
-static HASH_METHOD check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_type);
+static HASH_METHOD check_hash_list_scan (THREAD_ENTRY * thread_p, LLIST_SCAN_ID * llsidp, int *val_cnt,
+					 int hash_list_scan_type);
 
 /*
  * scan_init_iss () - initialize index skip scan structure
@@ -3957,9 +3960,10 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   /* regulator variable list for build, probe */
   llsidp->hlsid.build_regu_list = regu_list_build;
   llsidp->hlsid.probe_regu_list = regu_list_probe;
+  memset (&llsidp->hlsid.wm_area, 0, sizeof (llsidp->hlsid.wm_area));
 
   /* check if hash list scan is possible? */
-  llsidp->hlsid.hash_list_scan_type = check_hash_list_scan (llsidp, &val_cnt, hash_list_scan_yn);
+  llsidp->hlsid.hash_list_scan_type = check_hash_list_scan (thread_p, llsidp, &val_cnt, hash_list_scan_yn);
   if (llsidp->hlsid.hash_list_scan_type != HASH_METH_NOT_USE)
     {
       bool on_trace;
@@ -3992,7 +3996,17 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 	  llsidp->hlsid.memory.hash_table = mht_create_hls ("Hash List Scan", llsidp->list_id->tuple_cnt, NULL, NULL);
 	  if (llsidp->hlsid.memory.hash_table == NULL)
 	    {
+	      workmem_area_release (&llsidp->hlsid.wm_area);
 	      return S_ERROR;
+	    }
+	  if (llsidp->hlsid.wm_area.registered)
+	    {
+	      size_t est_bytes = (size_t) llsidp->list_id->page_cnt * (size_t) DB_PAGESIZE;
+	      if (est_bytes == 0)
+		{
+		  est_bytes = (size_t) llsidp->list_id->tuple_cnt * 64;
+		}
+	      (void) workmem_area_set_used (&llsidp->hlsid.wm_area, est_bytes);
 	    }
 	}
       /* alloc temp key */
@@ -5264,6 +5278,7 @@ scan_free_hash_list_scan (THREAD_ENTRY * thread_p, HASH_LIST_SCAN * hlsid_p)
       assert_release_error (false);
       break;
     }
+  workmem_area_release (&hlsid_p->wm_area);
 }
 
 /*
@@ -11765,7 +11780,7 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
 		  len += strlen (agl->agg_index_name) + 2;	/* for ", " */
 		}
 
-	      agl_index = (char *) malloc (len);
+	      agl_index = (char *) db_private_alloc (NULL, len);
 	      if (agl_index == NULL)
 		{
 		  trace_json_decref (scan);
@@ -11785,7 +11800,7 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
 		    }
 		}
 	      trace_json_object_set_new (scan, "agl", trace_json_string (agl_index));
-	      free (agl_index);
+	      db_private_free (NULL, agl_index);
 	    }
 
 	  if (scan_id->scan_stats.noscan)
@@ -12501,11 +12516,12 @@ scan_hash_probe_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, QFILE_TUPLE * 
  *      6. list file from dptr is not allowed
 */
 static HASH_METHOD
-check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_yn)
+check_hash_list_scan (THREAD_ENTRY * thread_p, LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_yn)
 {
   int build_cnt;
   regu_variable_list_node *build, *probe;
   UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+  HASH_METHOD method;
 
   assert (hash_list_scan_yn == 0 || hash_list_scan_yn == 1);
   /* no_hash_list_scan sql hint check, or key pairs XASL generation found no domain for */
@@ -12544,5 +12560,20 @@ check_hash_list_scan (LLIST_SCAN_ID * llsidp, int *val_cnt, int hash_list_scan_y
       return HASH_METH_NOT_USE;
     }
 
-  return qdata_hash_scan_method (llsidp->list_id, mem_limit);
+  {
+    workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+    size_t grant_bytes =
+      workmem_area_acquire (&llsidp->hlsid.wm_area, WORKMEM_OP_HASH_LIST_SCAN, 0, (size_t) mem_limit, acc);
+    if (grant_bytes == 0)
+      {
+	workmem_area_release (&llsidp->hlsid.wm_area);
+	return HASH_METH_NOT_USE;
+      }
+    method = qdata_hash_scan_method (llsidp->list_id, (UINT64) grant_bytes);
+    if (method == HASH_METH_NOT_USE || method == HASH_METH_HASH_FILE)
+      {
+	workmem_area_release (&llsidp->hlsid.wm_area);
+      }
+    return method;
+  }
 }

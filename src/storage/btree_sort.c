@@ -44,6 +44,8 @@
 #include "error_manager.h"
 #include "system_parameter.h"
 #include "memory_alloc.h"
+#include "runtime_memory.h"
+#include "work_memory.h"
 #include "btree.h"
 #include "btree_sort.h"
 #include "btree_sort_radix.hpp"
@@ -237,6 +239,8 @@ struct btsort_param
 
   char *internal_memory;	/* Internal_memory used for internal sorting phase and as input/output buffers for temp
 				 * files during merging phase */
+  size_t internal_memory_bytes;	/* Allocated byte size of internal_memory */
+  workmem_area_t wm_area;	/* Tunable work memory reservation */
   int tot_runs;			/* Total number of runs */
   int tot_buffers;		/* Size of internal memory used in terms of number of buffers it occupies */
   int tot_tempfiles;		/* Total number of temporary files */
@@ -1091,6 +1095,8 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
   sort_param->file_contents = NULL;
   sort_param->temp_slots = 0;
   sort_param->internal_memory = NULL;
+  sort_param->internal_memory_bytes = 0;
+  memset (&sort_param->wm_area, 0, sizeof (sort_param->wm_area));
   sort_param->px_stats = NULL;
 
   /* initialize temp. overflow file. Real value will be assigned in btsort_inphase_sort function, if long size sorting
@@ -1110,14 +1116,33 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
   sort_param->tot_buffers = MAX (min_buffers, prm_get_integer_value (PRM_ID_INDEX_BUILD_BUFFER_SIZE));
   sort_param->tot_buffers = MIN (sort_param->tot_buffers, BTSORT_RUN_MAX_BUFFERS);
 
-  sort_param->internal_memory = (char *) malloc ((size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE);
+  {
+    size_t floor_bytes = (size_t) min_buffers * (size_t) DB_PAGESIZE;
+    size_t ceiling_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
+    workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+    size_t grant_bytes = workmem_area_acquire (&sort_param->wm_area, WORKMEM_OP_SORT, floor_bytes, ceiling_bytes, acc);
+    int granted_buffers = (int) (grant_bytes / (size_t) DB_PAGESIZE);
+    if (granted_buffers < min_buffers)
+      {
+	granted_buffers = min_buffers;
+      }
+    if (granted_buffers < sort_param->tot_buffers)
+      {
+	sort_param->tot_buffers = granted_buffers;
+      }
+  }
+
+  sort_param->internal_memory_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
+  sort_param->internal_memory = (char *) workmem_buf_alloc (&sort_param->wm_area, sort_param->internal_memory_bytes);
   if (sort_param->internal_memory == NULL)
     {
       sort_param->tot_buffers = min_buffers;
-
-      sort_param->internal_memory = (char *) malloc (sort_param->tot_buffers * DB_PAGESIZE);
+      sort_param->internal_memory_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
+      sort_param->internal_memory =
+	(char *) workmem_buf_alloc (&sort_param->wm_area, sort_param->internal_memory_bytes);
       if (sort_param->internal_memory == NULL)
 	{
+	  sort_param->internal_memory_bytes = 0;
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) (sort_param->tot_buffers * DB_PAGESIZE));
 	  goto cleanup;
@@ -1365,9 +1390,15 @@ btsort_return_used_resources (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param
     }
 
   /* a worker sorts in a slice of the leader's buffer */
-  if (sort_param->internal_memory != NULL && parallel_type != BTSORT_PX_THREAD_IN_PARALLEL)
+  if (parallel_type != BTSORT_PX_THREAD_IN_PARALLEL)
     {
-      free_and_init (sort_param->internal_memory);
+      if (sort_param->internal_memory != NULL)
+	{
+	  workmem_buf_free (&sort_param->wm_area, sort_param->internal_memory, sort_param->internal_memory_bytes);
+	  sort_param->internal_memory = NULL;
+	  sort_param->internal_memory_bytes = 0;
+	}
+      workmem_area_release (&sort_param->wm_area);
     }
 
   /* temp is NULL when the slots were never allocated or their allocation failed */

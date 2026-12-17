@@ -55,6 +55,8 @@
 #include "stream_to_xasl.h"
 #include "query_manager.h"
 #include "query_reevaluation.hpp"
+#include "runtime_memory.h"
+#include "work_memory.h"
 #include "scope_exit.hpp"
 #include "extendible_hash.h"
 #include "replication.h"
@@ -432,6 +434,7 @@ struct analytic_stream_buffer
   DB_VALUE *spill_dbvals;	/* the row values as spill_vals takes them */
   DB_VALUE **spill_dbval_ptrs;
   int spill_rows;
+  workmem_area_t wm_area;	/* tunable work memory reservation for streaming analytic buffer */
 };
 
 typedef struct analytic_state ANALYTIC_STATE;
@@ -5548,7 +5551,8 @@ qexec_gby_spill_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xas
 static int
 qexec_gby_spill_n_parts (AGGREGATE_HASH_CONTEXT * ctx, double keys, double grown)
 {
-  UINT64 budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
+  UINT64 budget = ctx->wm_area.registered ? (UINT64) MAX (workmem_area_check_grant (&ctx->wm_area), (size_t) 1)
+    : (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
   double target = (double) MAX (budget - budget / 4, (UINT64) 1);
   double group_bytes = (double) ctx->hash_size / MAX (mht_count (ctx->hash_table), 1);
   double need = keys * group_bytes * ((grown < QEXEC_GBY_SPILL_KEYS_GROWING) ? 2 : 4) / target;
@@ -6000,7 +6004,22 @@ static int
 qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context, QFILE_LIST_ID * groupby_list,
 			    bool keep_first)
 {
-  static UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
+  UINT64 mem_limit;
+  if (context->wm_area.registered)
+    {
+      size_t cur_used = (size_t) MAX (context->hash_size, 0);
+      size_t prev_used = context->wm_area.used_bytes;
+      size_t delta = (cur_used >= prev_used) ? (cur_used - prev_used) : (prev_used - cur_used);
+      if (__builtin_expect (delta >= 4096 || cur_used == 0 || cur_used > context->wm_area.grant_bytes, 0))
+	{
+	  (void) workmem_area_set_used (&context->wm_area, cur_used);
+	}
+      mem_limit = (UINT64) context->wm_area.grant_bytes;
+    }
+  else
+    {
+      mem_limit = (UINT64) prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE);
+    }
   AGGREGATE_HASH_KEY *key;
   AGGREGATE_HASH_VALUE *value;
   HENTRY_PTR hentry;
@@ -36748,7 +36767,14 @@ qexec_analytic_can_stream (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_st
 
   /* the waiting rows are intermediate aggregation state, which hash GROUP BY bounds with max_agg_hash_size before it
    * goes to list files as well */
-  analytic_state->stream.area_max = (int) MIN (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) INT_MAX);
+  {
+    size_t op_max = (size_t) MIN (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) INT_MAX);
+    size_t floor_b = MIN (op_max, (size_t) DB_PAGESIZE);
+    workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+    size_t grant_b =
+      workmem_area_acquire (&analytic_state->stream.wm_area, WORKMEM_OP_ANALYTIC_STREAM, floor_b, op_max, acc);
+    analytic_state->stream.area_max = (int) MIN (grant_b, (size_t) INT_MAX);
+  }
 
   for (i = 0; i < analytic_state->func_count; i++)
     {
@@ -36847,6 +36873,11 @@ qexec_analytic_stream_add_row (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analyti
 
   if (stream->spill == NULL && stream->area_used + rec_len > stream->area_size)
     {
+      if (stream->wm_area.registered)
+	{
+	  size_t cur_grant = workmem_area_check_grant (&stream->wm_area);
+	  stream->area_max = (int) MIN (cur_grant, (size_t) INT_MAX);
+	}
       int new_size = MAX (stream->area_size * 2, DB_PAGESIZE);
 
       while (new_size < stream->area_used + rec_len)
@@ -37177,6 +37208,7 @@ qexec_analytic_stream_clear (THREAD_ENTRY * thread_p, ANALYTIC_STATE * analytic_
     {
       db_private_free_and_init (thread_p, stream->area);
     }
+  workmem_area_release (&stream->wm_area);
   qexec_analytic_stream_drop_spill (thread_p, stream);
   if (stream->spill_dbvals != NULL)
     {
@@ -42812,6 +42844,16 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   proc->agg_hash_context->state = HS_ACCEPT_ALL;
   memset (proc->agg_hash_context->key_sketch, 0, sizeof (proc->agg_hash_context->key_sketch));
   proc->agg_hash_context->key_sketch_partial = false;
+  memset (&proc->agg_hash_context->wm_area, 0, sizeof (proc->agg_hash_context->wm_area));
+  {
+    size_t op_max = (size_t) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 0);
+    if (op_max > 0)
+      {
+	size_t floor_b = MIN (op_max, (size_t) (256 * 1024));
+	workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+	(void) workmem_area_acquire (&proc->agg_hash_context->wm_area, WORKMEM_OP_HASH_GBY, floor_b, op_max, acc);
+      }
+  }
 
   /* all ok */
   return NO_ERROR;
@@ -42880,6 +42922,7 @@ qexec_free_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * proc
 
       proc->agg_hash_context->hash_table = NULL;
     }
+  workmem_area_release (&proc->agg_hash_context->wm_area);
   /* every group is back in the slab now */
   qdata_slab_destroy (thread_p, proc->agg_hash_context->slab);
   proc->agg_hash_context->slab = NULL;

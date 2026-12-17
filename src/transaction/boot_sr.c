@@ -85,6 +85,7 @@
 #include "log_manager.h"
 #include "catalog_class.h"
 #include "system_metadata_version.h"
+#include "work_memory.h"
 
 #if defined(SERVER_MODE)
 #include "connection_sr.h"
@@ -2541,6 +2542,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
+  workmem_initialize ();
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
       error_code = ER_FAILED;
@@ -4119,6 +4121,7 @@ boot_server_all_finalize (THREAD_ENTRY * thread_p, ER_FINAL_CODE is_er_final,
   spage_finalize (thread_p);
   catalog_finalize ();
   qmgr_finalize (thread_p);
+  workmem_finalize ();
   (void) heap_manager_finalize ();
   fileio_dismount_all (thread_p);
   disk_manager_final ();
@@ -5394,6 +5397,7 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
       goto error;
     }
 
+  workmem_initialize ();
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
       goto error;

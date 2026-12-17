@@ -1430,7 +1430,7 @@ qdata_agg_operand_prog_compile (cubthread::entry *thread_p, cubxasl::aggregate_l
     {
       n_aggs++;
     }
-  bases = (int *) malloc (sizeof (int) * n_aggs);
+  bases = (int *) db_private_alloc (thread_p, sizeof (int) * n_aggs);
   if (bases == NULL)
     {
       return;
@@ -1446,7 +1446,7 @@ qdata_agg_operand_prog_compile (cubthread::entry *thread_p, cubxasl::aggregate_l
     {
       agg_p->operand_prog_base = bases[k];
     }
-  free_and_init (bases);
+  db_private_free_and_init (thread_p, bases);
   if (prog == NULL)
     {
       return;

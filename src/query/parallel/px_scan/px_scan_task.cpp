@@ -41,6 +41,7 @@
 #include "query_opfunc.h"
 #include "scope_exit.hpp"
 #include "page_buffer.h"
+#include "runtime_memory.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -74,10 +75,19 @@ namespace parallel_scan
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
   void task<result_type, ST>::retire()
   {
-    m_worker_manager->pop_task();
-    /* paired with malloc + placement_new in manager::start_tasks() */
+    parallel_query::worker_manager *wm = m_worker_manager;
+    rtmem_query_ctx_t *qctx = (m_query_entry != nullptr) ? m_query_entry->qctx : nullptr;
+    /* Destroy & free BEFORE pop_task () so wait_workers () cannot destroy qctx while rtmem_free runs. */
     this->~task ();
-    free (this);
+    if (qctx != nullptr)
+      {
+	rtmem_free (rtmem_qctx_to_heap_id (qctx), this);
+      }
+    else
+      {
+	free (this);
+      }
+    wm->pop_task ();
   }
 
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
@@ -95,10 +105,20 @@ namespace parallel_scan
     int level;
     xasl_node *xptr;
 
+    THREAD_ENTRY *prev_orig = thread_ref.m_px_orig_thread_entry;
     thread_ref.m_px_orig_thread_entry = m_parent_thread_p;
     thread_ref.conn_entry = m_parent_thread_p->conn_entry;
     thread_ref.tran_index = m_parent_thread_p->tran_index;
     thread_ref.on_trace = m_parent_thread_p->on_trace;
+    m_clear_heap_on_exit = false;
+    m_prev_account = nullptr;
+    if (&thread_ref != m_parent_thread_p)
+      {
+	m_prev_account = rtmem_heap_get_account (thread_ref.private_heap_id);
+	m_clear_heap_on_exit = (prev_orig == nullptr);
+	rtmem_heap_bind_account (thread_ref.private_heap_id,
+				 rtmem_heap_get_account (m_parent_thread_p->private_heap_id));
+      }
     /* ;plan detail: trace_handler::add_expr_compile_dump () reports this clone's compiled programs only under it, and
      * the worker's entry starts with it off (CBRD-28748); finalize () turns it off again for the next task */
     thread_ref.trace_plan_detail = m_parent_thread_p->trace_plan_detail;
@@ -572,6 +592,15 @@ namespace parallel_scan
     perfmon_destroy_parallel_stats (&thread_ref);
     /* the worker goes back to the pool: the next task sets its own (initialize ()) */
     thread_ref.trace_plan_detail = false;
+
+    if (&thread_ref != m_parent_thread_p)
+      {
+	if (m_clear_heap_on_exit)
+	  {
+	    rtmem_heap_clear (thread_ref.private_heap_id);
+	  }
+	rtmem_heap_bind_account (thread_ref.private_heap_id, m_prev_account);
+      }
 
     return NO_ERROR;
   }

@@ -53,6 +53,9 @@
 #include "error_manager.h"
 #include "storage_common.h"
 #include "system_parameter.h"
+#if !defined (CS_MODE)
+#include "work_memory.h"
+#endif /* !CS_MODE */
 #include "util_func.h"
 #include "log_comm.h"
 #include "memory_alloc.h"
@@ -852,6 +855,9 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_HA_WRITESET_MAX_KEYS "ha_writeset_max_keys"
 #define PRM_NAME_HA_WRITESET_TRACE_LEVEL "ha_writeset_trace_level"
 #define PRM_NAME_HA_APPLY_WORKER_COUNT "ha_apply_worker_count"
+#define PRM_NAME_RUNTIME_MEMORY_TARGET "runtime_memory_target"
+#define PRM_NAME_RUNTIME_MEMORY_LIMIT "runtime_memory_limit"
+#define PRM_NAME_WORK_MEMORY_POLICY "work_memory_policy"
 
 #define PRM_NAME_COST_SEQ_PAGE "cost_seq_page"
 #define PRM_NAME_COST_RANDOM_PAGE "cost_random_page"
@@ -6019,6 +6025,39 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
+  {PRM_ID_RUNTIME_MEMORY_TARGET,
+   PRM_NAME_RUNTIME_MEMORY_TARGET,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 0}},
+   {false, {.bi = 0}},
+   NULL_SYSPRM_PARAM_VALUE, {false, {.bi = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_RUNTIME_MEMORY_LIMIT,
+   PRM_NAME_RUNTIME_MEMORY_LIMIT,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = 0}},
+   {false, {.bi = 0}},
+   NULL_SYSPRM_PARAM_VALUE, {false, {.bi = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_WORK_MEMORY_POLICY,
+   PRM_NAME_WORK_MEMORY_POLICY,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER),
+   PRM_KEYWORD,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 0}},
+   {false, {.i = 0}},
+   {false, {.i = 1}}, {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
 };
 
 /* The PL server (cub_pl) is a separate Java process that hard-codes the ordinals of the
@@ -6249,6 +6288,11 @@ static const KEYVAL tde_algorithm_words[] = {
   /* {"none", TDE_ALGORITHM_NONE}, */
   {"aes", TDE_ALGORITHM_AES},
   {"aria", TDE_ALGORITHM_ARIA}
+};
+
+static const KEYVAL work_memory_policy_words[] = {
+  {"auto", 0},
+  {"manual", 1}
 };
 
 /* *INDENT-OFF* */
@@ -8488,6 +8532,9 @@ prm_get_keyval (const SYSPRM_PARAM * prm, int value, const char *name)
     case PRM_ID_REGEXP_ENGINE:
       return prm_keyword (value, name, regexp_engine_words, DIM (regexp_engine_words));
 
+    case PRM_ID_WORK_MEMORY_POLICY:
+      return prm_keyword (value, name, work_memory_policy_words, DIM (work_memory_policy_words));
+
     default:
       assert (false);
       break;
@@ -10582,6 +10629,14 @@ sysprm_set_system_parameter_value (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool 
       assert_release (0);
       break;
     }
+
+#if !defined (CS_MODE)
+  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
+      || prm->id == PRM_ID_WORK_MEMORY_POLICY)
+    {
+      workmem_refresh_config ();
+    }
+#endif /* !CS_MODE */
 }
 
 /*
@@ -13227,6 +13282,14 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
       assert_release (0);
       break;
     }
+
+#if !defined (CS_MODE)
+  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
+      || prm->id == PRM_ID_WORK_MEMORY_POLICY)
+    {
+      workmem_refresh_config ();
+    }
+#endif /* !CS_MODE */
 }
 
 #if defined (CS_MODE)
