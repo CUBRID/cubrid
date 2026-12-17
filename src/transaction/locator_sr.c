@@ -13305,10 +13305,10 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 
       if (error_code == NO_ERROR && !free_old_key)
 	{
-	  /* Reached only when the loop skipped the replication key index: an in-place update on an
-	   * MVCC-disabled class (e.g. db_serial) with the replication key columns untouched - the key is
-	   * unchanged, so the old key alone identifies the row. Mutually exclusive with the in-loop
-	   * block (no double counting). old_btid, filled by the fetch above, has that index's VFID. */
+	  /* The loop skipped the replication key index: the UPDATE changes none of its columns, so the old key is
+	   * the key of both rows. It also orders the other keys that the UPDATE leaves alone, since every change that
+	   * gives them to the row or takes them from it collects this key too. Mutually exclusive with the in-loop
+	   * block (no double counting). */
 	  error_code = locator_collect_wset_key (thread_p, repl_info->need_replication, old_attrinfo,
 						 rk_btid_index, oid, repl_old_key, key_domain, "UPDATE", "OLD");
 	}
