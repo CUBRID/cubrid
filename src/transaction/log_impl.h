@@ -65,6 +65,7 @@
 #include <vector>
 #include <unordered_set>
 #include <unordered_map>
+#include <utility>
 #include <queue>
 #include <vector>
 #include <assert.h>
@@ -507,6 +508,11 @@ typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
 
 #define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
 
+// *INDENT-OFF*
+/* (start, end) of a log range */
+using log_lsa_range = std::pair<LOG_LSA, LOG_LSA>;
+// *INDENT-ON*
+
 /* a _db_serial row the transaction inserted or updated (serial_note_row_write ()) */
 typedef struct log_written_serial LOG_WRITTEN_SERIAL;
 struct log_written_serial
@@ -643,6 +649,19 @@ struct log_tdes
   log_postpone_cache m_log_postpone_cache;
 
   bool has_supplemental_log;	/* Checks if supplemental log has been appended within the transaction */
+  LOG_LSA last_supp_item_lsa;	/* LSA of the last DML or DDL supplemental record of the transaction; a partial
+				 * rollback that starts before it appends LOG_SUPPLEMENT_ROLLBACK_TO */
+  // *INDENT-OFF*
+  /* (lastparent, end) of the committed system operations with DML or DDL supplemental records in them: a partial
+   * rollback skips them (log_rollback), so LOG_SUPPLEMENT_ROLLBACK_TO tells their items stay */
+  std::vector<log_lsa_range> supp_kept_ranges;
+  /* a range could not be kept for lack of memory: the partial rollbacks of the transaction append no
+   * LOG_SUPPLEMENT_ROLLBACK_TO, as without the range they would undo a change that stays */
+  bool supp_kept_ranges_lost;
+  /* (serial OID, an lsa just after its insert) of the serials the transaction created: a serial value record carries
+   * the lsa, as its item goes with the serial when a partial rollback undoes the create */
+  std::vector<std::pair<OID, LOG_LSA>> supp_created_serials;
+  // *INDENT-ON*
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
   INT64 ddl_start_time;		/* query_start_time of the DDL, given back when a query run by the DDL ends */
@@ -912,6 +931,10 @@ typedef struct cdc_loginfo_entry
   /* Oldest log a resume from next_lsa reads: next_lsa, or the first pending log (dml_pending_lsa) of a transaction
    * whose next DML is logged after next_lsa. */
   LOG_LSA keep_lsa;
+  /* the lsa a partial rollback undoes the entry by: the log record the entry was made from, the create of the serial
+   * for a serial value, or null for a value that always stays */
+  LOG_LSA item_lsa;
+  bool is_rollback_to;		/* the entry tells a partial rollback, which only a client that asked for it gets */
   int length;
   char *log_info;
 } CDC_LOGINFO_ENTRY;
@@ -976,6 +999,7 @@ typedef struct cdc_consumer
   LOG_LSA start_lsa;		/* first LSA of log info that should be sent */
   LOG_LSA next_lsa;		/* next LSA to be sent to client */
 
+  int session_flags;		/* NET_CDC_SESSION_* the client asked for and was granted */
 } CDC_CONSUMER;
 
 typedef struct cdc_global
@@ -1028,7 +1052,8 @@ typedef enum cdc_dataitem_type
 typedef enum cdc_dcl_type
 {
   CDC_COMMIT = 0,
-  CDC_ABORT
+  CDC_ABORT,
+  CDC_ROLLBACK_TO		/* CUBRID_LOG_DCL_ROLLBACK_TO */
 } CDC_DCL_TYPE;
 
 typedef enum cdc_dml_type

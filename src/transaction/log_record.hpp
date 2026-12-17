@@ -447,6 +447,14 @@ typedef enum supplement_rec_type
    *   | HEAD OID | IDENTITY STAMP (LOG_LSA) | TOTAL LENGTH (INT64) | OFFSET (INT64) | BYTES | */
   LOG_SUPPLEMENT_OOS_REF,
   LOG_SUPPLEMENT_OOS_COPY,
+  /* A partial rollback (a statement failure, ROLLBACK TO SAVEPOINT, an aborted system operation) undid the changes
+   * this transaction logged after START LSA. Appended right after the LOG_SYSOP_END_ABORT that ends the partial
+   * rollback, and only when a DML or DDL supplemental record of the transaction lies after START LSA, so that cdc
+   * and flashback can drop the items of the records between START LSA and this record.
+   * Values are stored in the log; append new types after the last one.
+   *   | START LSA (LOG_LSA) | num_kept (int) | (kept start LSA, kept end LSA) * num_kept |: the kept ranges are
+   *   the committed system operations after START LSA, which the partial rollback did not undo. */
+  LOG_SUPPLEMENT_ROLLBACK_TO,
   LOG_SUPPLEMENT_LARGER_REC_TYPE,
 } SUPPLEMENT_REC_TYPE;
 

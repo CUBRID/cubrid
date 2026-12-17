@@ -13534,11 +13534,13 @@ sau_response (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
 void
 scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
   int error_code;
   int max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class;
+  bool has_session_flags = false;
+  int session_flags = 0;
   uint64_t *extraction_classoids = NULL;
   char **extraction_user = NULL;
 
@@ -13678,9 +13680,19 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	}
     }
 
+  /* The session flags (NET_CDC_SESSION_*) come last and only from a client that asks for any; it gets the flags
+   * granted in the reply. The others get the reply they know: the error code only. */
+  if (reqlen - (int) (ptr - request) >= OR_INT_SIZE)
+    {
+      ptr = or_unpack_int (ptr, &session_flags);
+      has_session_flags = true;
+      session_flags &= NET_CDC_SESSION_SUPPORTED_FLAGS;
+    }
+
   cdc_log
-  ("%s : max_log_item (%d), extraction_timeout (%d), all_in_cond (%d), num_extraction_user (%d), num_extraction_class (%d)",
-   __func__, max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class);
+  ("%s : max_log_item (%d), extraction_timeout (%d), all_in_cond (%d), num_extraction_user (%d), "
+   "num_extraction_class (%d), session_flags (%d)",
+   __func__, max_log_item, extraction_timeout, all_in_cond, num_extraction_user, num_extraction_class, session_flags);
 
   /* Only now, fully validated, do we affect *other* connections: take the session
    * (checked by log_extract_owner_is_owner () for every other CDC opcode) and close
@@ -13737,7 +13749,7 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   error_code =
 	  cdc_set_configuration (max_log_item, extraction_timeout, all_in_cond, extraction_user, num_extraction_user,
-				 extraction_classoids, num_extraction_class);
+				 extraction_classoids, num_extraction_class, session_flags);
   if (error_code != NO_ERROR)
     {
       goto error;
@@ -13745,9 +13757,13 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   log_extract_owner_end_request (&cdc_Session_owner, thread_p);
 
-  or_pack_int (reply, error_code);
+  ptr = or_pack_int (reply, error_code);
+  if (has_session_flags)
+    {
+      ptr = or_pack_int (ptr, session_flags);
+    }
 
-  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, (int) (ptr - reply));
 
   return;
 
@@ -13778,9 +13794,10 @@ error:
       free_and_init (extraction_classoids);
     }
 
+  /* a failure answers with the error code only, whatever the client asked for */
   or_pack_int (reply, error_code);
 
-  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_INT_SIZE);
 
   return;
 }
@@ -14329,7 +14346,7 @@ sflashback_get_loginfo (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   bool request_begun = false;
 
   FLASHBACK_LOGINFO_CONTEXT context = { -1, NULL, LSA_INITIALIZER, LSA_INITIALIZER, 0, 0, false, 0, OID_INITIALIZER,
-					{}, {},
+					{}, {}, {},
 				      };
 
   /* request : trid | user | num_class | table oid list | start_lsa | end_lsa | num_item | forward/backward */
