@@ -77,6 +77,9 @@ typedef enum
   FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_FAIL = 200002,	/* fail an allocation that reused the first partial table page,
 							 * after the init of the page */
   FI_TEST_FILE_MANAGER_REUSED_FTAB_PAGE_HOLD = 200003,	/* hold that allocation after the init, its log flushed */
+  FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD = 200004,	/* hold a deallocation that wrote a new partial table
+								 * page over the merged table page it had deallocated,
+								 * its log flushed */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
@@ -88,6 +91,8 @@ typedef enum
   FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL = 300004,	/* fail the first key insert of each online index load task */
 
   /* QUERY MANAGER (start number is 400000) */
+  FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD = 400000,	/* hold a DELETE between the read of a subclass row's LOB
+							 * values and their decoding */
 
   /* LOG MANAGER */
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,
@@ -118,6 +123,10 @@ typedef enum
   /* VACUUM */
   FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT = 800000,	/* vacuum's wait for a busy heap header fails at once as a latch
 							 * timeout; arg is the header VPID */
+  FI_TEST_VACUUM_BOOT_FAIL_IN_NEXT_BLOCK = 800001,	/* (FI_INSERTED only) vacuum_boot fails the boot before the
+							 * master has run. If the log header caches a block, it first
+							 * appends empty records until the block goes to the block
+							 * buffer */
 
   /* HEAP MANAGER */
   FI_TEST_HEAP_PREV_VERSION_WALK_HOLD = 900000,	/* hold a version walk under a non-transaction snapshot */
