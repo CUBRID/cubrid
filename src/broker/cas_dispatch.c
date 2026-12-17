@@ -478,9 +478,8 @@ cas_apply_stmt_fail (int func_code, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
       as_info->reset_flag = TRUE;
     }
 
-  /* batch and array execution report each query on its own; a thin csql's or tool's request replies with the
-   * client's own output and status, which an error reply would replace */
-  if (func_code == CAS_FC_EXECUTE_BATCH || func_code == CAS_FC_EXECUTE_ARRAY || func_code == CAS_FC_CSQL_REQUEST)
+  /* batch and array execution report each query on its own */
+  if (func_code == CAS_FC_EXECUTE_BATCH || func_code == CAS_FC_EXECUTE_ARRAY)
     {
       return;
     }
@@ -908,14 +907,23 @@ cas_process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 #if defined (SERVER_MODE)
   cas_server_memory_request_begin (func_code, net_buf);
 #endif
-  er_stmt_fail_begin (&stmt_fail_saved);
+  /* a thin csql's or tool's request runs the client program itself, which opens a statement scope only where the
+   * program does (csql's statements); a tool opens none, so no statement failure refuses its requests */
+  const bool stmt_fail_scope = func_code != CAS_FC_CSQL_REQUEST;
+  if (stmt_fail_scope)
+    {
+      er_stmt_fail_begin (&stmt_fail_saved);
+    }
   ux_reset_executed ();
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
-  if (fn_ret == FN_KEEP_CONN)
+  if (stmt_fail_scope)
     {
-      cas_apply_stmt_fail (func_code, net_buf, req_info);
+      if (fn_ret == FN_KEEP_CONN)
+	{
+	  cas_apply_stmt_fail (func_code, net_buf, req_info);
+	}
+      er_stmt_fail_end (&stmt_fail_saved);
     }
-  er_stmt_fail_end (&stmt_fail_saved);
   set_hang_check_time ();
 #if defined (SERVER_MODE)
   if (fn_ret == FN_KEEP_CONN && cas_server_memory_hard_reply (net_buf))

@@ -347,6 +347,8 @@ extern "C"
     char *msg;			/* formatted message or NULL; owned by the mark, moved between er_stmt_fail_begin and
 				 * er_stmt_fail_end */
     bool tran_ended;		/* the transaction ended after the error was marked; see er_stmt_fail_note_tran_end () */
+    int server_depth;		/* in a mark saved by er_stmt_fail_begin (): how deep the enclosing scope was in the
+				 * server half; see er_stmt_fail_server_enter () */
   };
 
   extern void er_stmt_fail_begin (ER_STMT_FAIL_MARK * saved);
@@ -356,12 +358,15 @@ extern "C"
   extern bool er_stmt_fail_is_tran_ended (void);
   extern void er_stmt_fail_note_tran_end (void);
   extern bool er_stmt_fail_is_before_tran_end (void);
-  extern bool er_stmt_fail_blocks_request (void);
   extern int er_stmt_fail_raise (void);
   extern bool er_stmt_fail_is_reported_by (int err_id);
   extern int er_stmt_fail_resolve (int error);
   extern void er_stmt_fail_log (const char *reason);
   extern int er_stmt_fail_forget_committed (void);
+#if defined (SERVER_MODE)
+  extern void er_stmt_fail_server_enter (void);
+  extern void er_stmt_fail_server_exit (void);
+#endif
   extern void *db_default_malloc_handler (void *arg, const char *filename, int line_no, size_t size);
   extern int er_event_restart (void);
   extern void er_clearid (void);
@@ -386,16 +391,37 @@ extern "C"
 
 #ifdef __cplusplus
 
+#if defined (SERVER_MODE)
+extern thread_local ER_STMT_FAIL_MARK er_Stmt_fail_mark;
+
+/*
+ * er_stmt_fail_blocks_request - must a new server request of the statement be refused
+ *   return: true or false
+ *
+ * Note: once the statement has to fail, nothing more of it may reach the server. While the transaction goes on, the
+ *       server undid only the request that failed, and the statement savepoint is rolled back by the caller. After a
+ *       deadlock victim the server has rolled the transaction back, so the rest of the statement would run in a new
+ *       transaction, with the dirty objects of the aborted one still in the workspace.
+ *       Asked before every request of a session's client half, so it reads the mark alone: nothing is marked outside
+ *       a statement scope.
+ */
+inline bool
+er_stmt_fail_blocks_request (void)
+{
+  return er_Stmt_fail_mark.err_id != NO_ERROR;
+}
+#endif /* SERVER_MODE */
+
 #if defined (SERVER_MODE) || !defined (WINDOWS)
 // not dll linkage
 #define CUBERR_MANAGER_DLL
 #elif defined (SA_MODE)
 // Windows SA_MODE - export
 #define CUBERR_MANAGER_DLL __declspec( dllexport )
-#else				/* !SA_MODE */
+#else /* !SA_MODE */
 // import
 #define CUBERR_MANAGER_DLL __declspec( dllimport )
-#endif				/* SA_MODE */
+#endif /* SA_MODE */
 
 /* *INDENT-OFF* */
 namespace cuberr
@@ -413,6 +439,6 @@ namespace cuberr
 // NOTE - cuberr_manager variable is created. it may cause naming conflicts
 // NOTE - if used after jumps, expect "crosses initialization" errors
 #define ER_SAFE_INIT(msg_file, exit_arg) cuberr::manager cuberr_manager (msg_file, exit_arg)
-#endif				// c++
+#endif // c++
 
-#endif				/* _ERROR_MANAGER_H_ */
+#endif /* _ERROR_MANAGER_H_ */

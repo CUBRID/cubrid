@@ -362,7 +362,11 @@ enum
 #define ER_STMT_FAIL_MAX_SAVED 64
 
 static thread_local int er_Stmt_fail_scope_depth = 0;
-static thread_local ER_STMT_FAIL_MARK er_Stmt_fail_mark = { NO_ERROR, ER_WARNING_SEVERITY, NULL, -1, NULL, false };
+/* not static: er_stmt_fail_blocks_request () reads it inline (error_manager.h) */
+thread_local ER_STMT_FAIL_MARK er_Stmt_fail_mark = { NO_ERROR, ER_WARNING_SEVERITY, NULL, -1, NULL, false, 0 };
+
+/* how deep the thread is in the server half under the innermost scope; see er_stmt_fail_server_enter () */
+static thread_local int er_Stmt_fail_server_depth = 0;
 
 static thread_local int er_Stmt_fail_saved_count = 0;
 static thread_local int er_Stmt_fail_saved[ER_STMT_FAIL_MAX_SAVED];	/* marked error id when a level was pushed */
@@ -2613,7 +2617,7 @@ er_stmt_fail_note (int err_id, int severity, const char *file_name, int line_no,
 {
   int new_kind, old_kind;
 
-  if (er_Stmt_fail_scope_depth <= 0 || severity > ER_ERROR_SEVERITY)
+  if (er_Stmt_fail_scope_depth <= 0 || er_Stmt_fail_server_depth > 0 || severity > ER_ERROR_SEVERITY)
     {
       return;
     }
@@ -2752,6 +2756,9 @@ er_stmt_fail_begin (ER_STMT_FAIL_MARK * saved)
       er_stmt_fail_clear ();
     }
 
+  /* a stored procedure's callback runs a statement of the client half inside the server half */
+  saved->server_depth = er_Stmt_fail_server_depth;
+  er_Stmt_fail_server_depth = 0;
   er_Stmt_fail_scope_depth++;
 }
 
@@ -2776,6 +2783,7 @@ er_stmt_fail_end (ER_STMT_FAIL_MARK * saved)
     }
 
   er_Stmt_fail_scope_depth--;
+  er_Stmt_fail_server_depth = saved->server_depth;
   if (er_Stmt_fail_scope_depth == 0 || er_stmt_fail_is_kept ())
     {
       /* the outermost scope is closed, or an ended transaction outranks the enclosing statement failure */
@@ -2789,8 +2797,44 @@ er_stmt_fail_end (ER_STMT_FAIL_MARK * saved)
 
   er_stmt_fail_clear ();
   er_Stmt_fail_mark = *saved;
+  er_Stmt_fail_mark.server_depth = 0;	/* only a saved mark carries a depth */
   saved->msg = NULL;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * er_stmt_fail_server_enter - a folded session's client half enters the server half for a request
+ *   return: none
+ *
+ * Note: what the server half sets and handles there itself (a lock timeout it waits out again, a deadlock it
+ *       ignores) is the server's, as in a server process of its own. Only the error the request comes back with
+ *       is marked, by er_stmt_fail_server_exit (), as a CS client marks the error of a reply.
+ */
+void
+er_stmt_fail_server_enter (void)
+{
+  er_Stmt_fail_server_depth++;
+}
+
+/*
+ * er_stmt_fail_server_exit - the request goes back to the client half with the current error
+ *   return: none
+ */
+void
+er_stmt_fail_server_exit (void)
+{
+  assert (er_Stmt_fail_server_depth > 0);
+  if (--er_Stmt_fail_server_depth > 0)
+    {
+      return;
+    }
+
+  // *INDENT-OFF*
+  er_message &crt_error = context::get_thread_local_error ();
+  // *INDENT-ON*
+  er_stmt_fail_note (crt_error.err_id, crt_error.severity, crt_error.file_name, crt_error.line_no, crt_error.msg_area);
+}
+#endif /* SERVER_MODE */
 
 /*
  * er_stmt_fail_next - start the next statement of the same scope
@@ -2861,22 +2905,6 @@ bool
 er_stmt_fail_is_before_tran_end (void)
 {
   return er_stmt_fail_get () != NO_ERROR && er_Stmt_fail_mark.tran_ended;
-}
-
-/*
- * er_stmt_fail_blocks_request - must a new server request of the statement be refused
- *   return: true or false
- *
- * Note: once the statement has to fail, nothing more of it may reach the server. While the transaction goes on, the
- *       server undid only the request that failed, and the statement savepoint is rolled back by the caller. After a
- *       deadlock victim the server has rolled the transaction back, so the rest of the statement would run in a new
- *       transaction, with the dirty objects of the aborted one still in the workspace. After a server down there is
- *       no server to reach.
- */
-bool
-er_stmt_fail_blocks_request (void)
-{
-  return er_stmt_fail_get () != NO_ERROR;
 }
 
 /*

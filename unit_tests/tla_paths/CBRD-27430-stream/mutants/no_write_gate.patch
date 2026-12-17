@@ -1,9 +1,9 @@
 diff --git a/src/communication/network_interface_cl.c b/src/communication/network_interface_cl.c
-index 44680420c9..45cb861efc 100644
+index e7e8cb0618..626a936d84 100644
 --- a/src/communication/network_interface_cl.c
 +++ b/src/communication/network_interface_cl.c
-@@ -14110,7 +14110,7 @@ stream_from_init (int stream_kind, const char *config, int config_len, int flags
-   UNIT_TEST_STEP ("stream.call");
+@@ -7894,7 +7894,7 @@ stream_from_init (int stream_kind, const char *config, int config_len, int flags
+     }
    THREAD_ENTRY *thread_p = enter_server (NET_SERVER_STREAM_INIT);
  
 -  if (modification_is_refused (thread_p))
@@ -11,8 +11,8 @@ index 44680420c9..45cb861efc 100644
      {
        rc = ER_DB_NO_MODIFICATIONS;
      }
-@@ -14283,7 +14283,7 @@ stream_from_send_data (const char *data, int data_len)
-   UNIT_TEST_STEP ("stream.call");
+@@ -8002,7 +8002,7 @@ stream_from_send_data (const char *data, int data_len)
+     }
    THREAD_ENTRY *thread_p = enter_server (NET_SERVER_STREAM_SEND_DATA);
  
 -  if (modification_is_refused (thread_p))
@@ -20,8 +20,8 @@ index 44680420c9..45cb861efc 100644
      {
        rc = ER_DB_NO_MODIFICATIONS;
      }
-@@ -14355,7 +14355,7 @@ stream_from_end (INT64 * count, const char *data, int data_len)
-   UNIT_TEST_STEP ("stream.call");
+@@ -8054,7 +8054,7 @@ stream_from_end (INT64 * count, const char *data, int data_len)
+     }
    THREAD_ENTRY *thread_p = enter_server (NET_SERVER_STREAM_END);
  
 -  if (modification_is_refused (thread_p))

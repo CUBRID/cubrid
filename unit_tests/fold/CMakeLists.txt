@@ -405,6 +405,15 @@ foreach(test WaiterWakesAtEndOfNextRequest NextStatementWaitsWholeLockTimeout Wa
   fold_item(test_fold_request_boundary_${lower} test_fold_request_boundary 60 "FoldRequestBoundary.${test}")
 endforeach()
 
+# A statement whose interrupt, lock timeout or deadlock was cleared sends nothing more (CBRD-27549):
+# test_fold_stmt_fail.cpp.
+fold_binary(test_fold_stmt_fail CCI)
+foreach(test CsqlStatementSendsNothingAfterClearedError DriverStatementSendsNothingAfterClearedError
+    ThinToolHasNoStatementToFail LockTimeoutTheServerIgnoresFailsNothing)
+  string(TOLOWER ${test} lower)
+  fold_item(test_fold_stmt_fail_${lower} test_fold_stmt_fail 60 "FoldStmtFail.${test}")
+endforeach()
+
 # KILL TRANSACTION against a driver session, and the names of the session threads: test_fold_kill_transaction.cpp.
 fold_binary(test_fold_kill_transaction CCI)
 foreach(test KillEndsSleepingStatement KillEndsStatementWaitingForRowLock KillOfIdleSessionReleasesItsRow
