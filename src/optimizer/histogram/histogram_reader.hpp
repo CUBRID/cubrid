@@ -157,6 +157,31 @@ namespace hist
 	const std::int64_t scaled = nonmcv_distinct ();
 	return (nonmcv_ndv_raw_ >= 1 && nonmcv_ndv_raw_ < scaled) ? nonmcv_ndv_raw_ : scaled;
       }
+      /* the non-MCV distinct count weighted by frequency, for the row count of an equality join: R^2 / sum f(v)^2
+       * over the non-MCV values (R = non-MCV rows), each bucket taken as uniform inside (its rows spread evenly
+       * over its NDV).  A join of two columns whose rows crowd on the same values returns about sum f1(v) * f2(v)
+       * rows, which the uniform count above puts far too low (CBRD-29029); this count keeps that weight.  When
+       * every bucket holds the same rows a value it equals nonmcv_distinct_for_join () (Cauchy-Schwarz), and it is
+       * never larger, so the selectivity only grows where the values are skewed.  The bucket NDVs are scaled by
+       * the same ratio nonmcv_distinct_for_join () takes the sum down by. */
+      double nonmcv_effective_distinct_for_join () const noexcept
+      {
+	const std::int64_t for_join = nonmcv_distinct_for_join ();
+	const std::int64_t scaled = nonmcv_distinct ();
+	const double rows = static_cast<double> (nonmcv_total_rows ());
+	if (for_join <= 0 || scaled <= 0 || rows <= 0.0 || nonmcv_rows_sq_per_ndv_ <= 0.0)
+	  {
+	    return static_cast<double> (for_join);
+	  }
+	/* sum rows_b^2 / (ndv_b * ratio) == (sum rows_b^2 / ndv_b) / ratio */
+	const double ratio = static_cast<double> (for_join) / static_cast<double> (scaled);
+	const double effective = rows * rows * ratio / nonmcv_rows_sq_per_ndv_;
+	if (effective < 1.0)
+	  {
+	    return 1.0;
+	  }
+	return effective < static_cast<double> (for_join) ? effective : static_cast<double> (for_join);
+      }
       /* sum of MCV population frequencies (fraction of all rows) */
       double mcv_total_frequency() const noexcept
       {
@@ -276,6 +301,7 @@ namespace hist
       void compute_aggregates () const noexcept;
       mutable bool         aggregates_ready_ = false;
       mutable std::int64_t nonmcv_distinct_  = 0;   /* cached Σ bucket approx_ndv */
+      mutable double       nonmcv_rows_sq_per_ndv_ = 0.0; /* cached Σ bucket rows^2 / approx_ndv */
       mutable double       mcv_total_freq_   = 0.0; /* cached Σ mcv freq */
 
   };

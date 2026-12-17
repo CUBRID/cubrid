@@ -17953,7 +17953,7 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 
 	  /* non-null equality estimate, valid for = and <=> alike: the caller scales it to the
 	   * non-null pair fraction and, for a null-safe join, adds the NULL-NULL pair mass. */
-	  histogram_get_join_selectivity (lhs, rhs, &selectivity, &success);
+	  histogram_get_join_selectivity_weighted (lhs, rhs, &selectivity, &success);
 	  if (success)
 	    {
 	      break;

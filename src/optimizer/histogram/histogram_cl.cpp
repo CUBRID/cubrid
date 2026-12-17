@@ -2778,7 +2778,7 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
 }
 
 /*
- * histogram_get_join_selectivity () - equijoin (attr = attr) selectivity from both sides'
+ * join_selectivity () - equijoin (attr = attr) selectivity from both sides'
  *   histograms: instead of assuming uniform, fully-overlapping value sets (1/max NDV), the
  *   estimate is built from the two columns' actual value distributions.
  *
@@ -2788,9 +2788,12 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
  *   relation's point of view and the smaller one is used. With no MCVs on either side the
  *   formula degenerates to the NDV-based estimate:
  *   (1 - nullfrac1) * (1 - nullfrac2) / max(nd1, nd2).
+ *
+ *   weight_skew(in): count the non-MCV values of each side weighted by their rows
+ *                    (nonmcv_effective_distinct_for_join ()) instead of as values
  */
-void
-histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity, bool *success)
+static void
+join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity, bool *success, bool weight_skew)
 {
   assert (selectivity != NULL);
 
@@ -2867,9 +2870,15 @@ histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity,
   const int nmcv2 = static_cast<int> (reader2.mcv_count ());
   /* per-side distinct count from the same blob the MCV masses came from, so the
    * (nd - nmcv) and (nd - nmatches) denominators below can never go negative. The non-MCV part is the one a
-   * join divides by (nonmcv_distinct_for_join ()): bucket NDVs scaled up to the column's NDV are left out */
-  const double nd1 = static_cast<double> (reader1.nonmcv_distinct_for_join ()) + nmcv1;
-  const double nd2 = static_cast<double> (reader2.nonmcv_distinct_for_join ()) + nmcv2;
+   * join divides by (nonmcv_distinct_for_join ()): bucket NDVs scaled up to the column's NDV are left out.
+   * For the rows of a join (weight_skew) it is weighted by frequency (nonmcv_effective_distinct_for_join ()):
+   * values that hold many rows on both sides meet each other's rows, which a count of values does not see */
+  const double nonmcv_nd1 = (weight_skew ? reader1.nonmcv_effective_distinct_for_join ()
+			     : static_cast<double> (reader1.nonmcv_distinct_for_join ()));
+  const double nonmcv_nd2 = (weight_skew ? reader2.nonmcv_effective_distinct_for_join ()
+			     : static_cast<double> (reader2.nonmcv_distinct_for_join ()));
+  const double nd1 = nonmcv_nd1 + nmcv1;
+  const double nd2 = nonmcv_nd2 + nmcv2;
 
   matchprodfreq = clamp01 (matchprodfreq);
   matchfreq1 = clamp01 (matchfreq1);
@@ -2933,6 +2942,29 @@ histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity,
   *selectivity = sel;
   *success = true;
   return;
+}
+
+/*
+ * histogram_get_join_selectivity () - the equijoin selectivity above with the non-MCV values counted as values
+ *   (uniform): how far the two value sets overlap, for a caller that asks how many values of one side the other
+ *   meets (qo_gbp_join_coverage ())
+ */
+void
+histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity, bool *success)
+{
+  join_selectivity (lhs, rhs, selectivity, success, false);
+}
+
+/*
+ * histogram_get_join_selectivity_weighted () - the equijoin selectivity above with the non-MCV values weighted by
+ *   their rows (nonmcv_effective_distinct_for_join ()): the fraction of the row pairs a join returns, for the
+ *   planner's cardinality (qo_equal_selectivity ()). It equals histogram_get_join_selectivity () for columns
+ *   whose buckets hold the same rows a value, and is larger where the values are skewed (CBRD-29029)
+ */
+void
+histogram_get_join_selectivity_weighted (PT_NODE *lhs, PT_NODE *rhs, double *selectivity, bool *success)
+{
+  join_selectivity (lhs, rhs, selectivity, success, true);
 }
 
 static double

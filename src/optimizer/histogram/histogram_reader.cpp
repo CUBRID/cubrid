@@ -175,9 +175,19 @@ namespace hist
 	return;
       }
     nonmcv_distinct_ = 0;
+    nonmcv_rows_sq_per_ndv_ = 0.0;
     for (std::uint32_t i = 0; i < nb_; i++)
       {
-	nonmcv_distinct_ += bucket_approx_ndv (i);
+	const std::int64_t ndv = bucket_approx_ndv (i);
+	nonmcv_distinct_ += ndv;
+	/* the frequency weight of the bucket for nonmcv_effective_distinct_for_join (): its rows spread evenly over its
+	 * NDV give sum f^2 = rows^2 / ndv. A bucket with no NDV (the builder writes none) adds nothing, as in the other
+	 * per-bucket divisions of histogram_cl.cpp. */
+	if (ndv > 0)
+	  {
+	    const double rows = static_cast<double> (bucket_rows (i));
+	    nonmcv_rows_sq_per_ndv_ += rows * rows / static_cast<double> (ndv);
+	  }
       }
     mcv_total_freq_ = 0.0;
     for (std::uint32_t i = 0; i < nmcv_; i++)

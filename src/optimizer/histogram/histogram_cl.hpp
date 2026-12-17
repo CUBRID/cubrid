@@ -254,6 +254,7 @@ void histogram_get_comp_selectivity (PT_NODE *lhs, DB_VALUE *rhs_db_value, bool 
 				     double *selectivity,
 				     bool *success);
 void histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity, bool *success);
+void histogram_get_join_selectivity_weighted (PT_NODE *lhs, PT_NODE *rhs, double *selectivity, bool *success);
 void histogram_get_like_selectivity (PT_NODE *lhs, DB_VALUE *rhs_db_value, double *selectivity, bool *success);
 void histogram_get_rlike_selectivity (PT_NODE *lhs, DB_VALUE *rhs_db_value, bool case_sensitive,
 				      double fallback_sel, double *selectivity, bool *success);
