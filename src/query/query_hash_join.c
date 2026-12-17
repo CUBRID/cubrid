@@ -5673,7 +5673,7 @@ hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
 	    }
 	  else
 	    {
-	      free (b);
+	      hjoin_exch_batch_free (b);
 	    }
 	}
     }
@@ -6659,7 +6659,7 @@ hjoin_probe_unbind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root
 		}
 	      else
 		{
-		  free (b);
+		  hjoin_exch_batch_free (b);
 		}
 	    }
 	  if (!has_error && exch->error_code.load (std::memory_order_acquire) == NO_ERROR)
