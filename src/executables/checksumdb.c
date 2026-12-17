@@ -976,7 +976,7 @@ chksum_set_initial_chunk_id_and_lower_bound (PARSER_CONTEXT * parser, const char
  *
  * Reason:
  *   - identifiers never hold '[' or ']' (pt_check_identifier), so wrapping
- *     in brackets needs no escaping of the name itself.
+ *     in brackets needs no escaping of the name.
  */
 static PARSER_VARCHAR *
 chksum_append_delimited_name (PARSER_CONTEXT * parser, PARSER_VARCHAR * buffer, const char *name)
@@ -1638,10 +1638,10 @@ chksum_update_master_checksum (PARSER_CONTEXT * parser, const char *table_name, 
  *     the caller once chksum_insert_repl_log_and_demote_table_lock () returns
  *
  * Reason:
- *   - this is the same literal checksumdb itself embeds via
- *     chksum_escape_quotes (), reproduced here because chksum_escape_quotes ()
- *     doubles a backslash the same way only when the executing node reads the
- *     value back with the same no_backslash_escapes setting that produced it.
+ *   - this is the same literal checksumdb embeds via chksum_escape_quotes ();
+ *     reproduced here because that doubling round-trips only when the
+ *     executing node reads it back with the same no_backslash_escapes
+ *     setting that produced it.
  */
 static char *
 chksum_get_no_backslash_escapes_context (void)
