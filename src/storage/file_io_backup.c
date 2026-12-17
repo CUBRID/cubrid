@@ -2070,8 +2070,8 @@ fileio_start_backup_thread (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
   thread_info_p->check_npages = check_npages;
   thread_info_p->tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   /* Create every read task before starting any: once a reader runs, the write thread below must run too, because the
-   * readers wait for it. A failure here leaves no reader started. The task holds a lambda with one pointer, which
-   * std::function stores without allocating. */
+   * readers wait for it. A failure to create a task leaves no reader started (pushing a task can still fail in the
+   * worker pool). The task holds a lambda with one pointer, which std::function stores without allocating. */
   conn_p = css_get_current_conn_entry ();
   if (thread_info_p->act_r_threads > 0)
     {

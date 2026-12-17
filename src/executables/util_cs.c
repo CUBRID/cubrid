@@ -5879,7 +5879,12 @@ cleanfiledb (UTIL_FUNCTION_ARG * arg)
 #endif
     )
     {
-      (void) file_dump_file_list (outfp, true);
+      if (file_dump_file_list (outfp, true) != NO_ERROR)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  db_shutdown ();
+	  goto error_exit;
+	}
 
       fflush (outfp);
     }
@@ -5887,7 +5892,12 @@ cleanfiledb (UTIL_FUNCTION_ARG * arg)
     {
       if (is_dump_file_list)
 	{
-	  (void) file_dump_file_list (outfp, false);
+	  if (file_dump_file_list (outfp, false) != NO_ERROR)
+	    {
+	      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	      db_shutdown ();
+	      goto error_exit;
+	    }
 
 	  fflush (outfp);
 	}
