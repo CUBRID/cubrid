@@ -208,7 +208,7 @@ static int oid_data_set (T_NET_BUF * net_buf, DB_OBJECT * obj, int attr_num, cha
 static int prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_RESULT * q_result,
 					 T_NET_BUF * net_buf, T_BROKER_VERSION client_version);
 static void set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
-			     const char *attr_name, const char *class_name, DB_QUERY_TYPE * col,
+			     const char *attr_name, const char *class_name, DB_ATTRIBUTE * attr,
 			     T_BROKER_VERSION client_version);
 
 /*
@@ -5152,11 +5152,8 @@ get_column_default_as_string (DB_ATTRIBUTE * attr, bool * alloc)
 
 static void
 set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char charset, const char *col_name,
-		 const char *attr_name, const char *class_name, DB_QUERY_TYPE * col, T_BROKER_VERSION client_version)
+		 const char *attr_name, const char *class_name, DB_ATTRIBUTE * attr, T_BROKER_VERSION client_version)
 {
-  SM_DOMAIN *src_domain = db_query_format_src_domain (col);
-  const char *src_attr_name = db_query_format_attr_name (col);
-  DB_ATTRIBUTE *attr = NULL;
   char auto_increment = 0;
   char unique_key = 0;
   char primary_key = 0;
@@ -5164,14 +5161,9 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
   char reverse_unique = 0;
   char foreign_key = 0;
   char shared = 0;
+  char is_non_null = (char) db_attribute_is_non_null (attr);
   const char *default_value_string = NULL;
   bool alloced_default_value_string = false;
-
-  /* the attribute the column is selected from; an alias or a qualified name is not its name */
-  if (src_domain != NULL && src_domain->class_mop != NULL && src_attr_name != NULL)
-    {
-      attr = db_get_attribute (src_domain->class_mop, src_attr_name);
-    }
 
   if (client_version >= CAS_MAKE_VER (8, 3, 0))
     {
@@ -5187,7 +5179,7 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
 
   prepare_column_info_set (net_buf, ut, scale, prec, charset, col_name, default_value_string, auto_increment,
 			   unique_key, primary_key, reverse_index, reverse_unique, foreign_key, shared, attr_name,
-			   class_name, (char) db_attribute_is_non_null (attr), client_version);
+			   class_name, is_non_null, client_version);
 
   if (alloced_default_value_string)
     {
@@ -8738,8 +8730,8 @@ prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_R
 	    }
 
 
-	  set_column_info (net_buf, cas_type, scale, precision, charset, col_name, attr_name, class_name, col,
-			   client_version);
+	  set_column_info (net_buf, cas_type, scale, precision, charset, col_name, attr_name, class_name,
+			   db_query_format_attribute (col), client_version);
 
 	  num_cols++;
 	}
@@ -11878,8 +11870,8 @@ ux_make_out_rs (DB_BIGINT query_id, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 	}
 
 
-      set_column_info (net_buf, cas_type, scale, precision, charset, col_name, attr_name, class_name, col,
-		       client_version);
+      set_column_info (net_buf, cas_type, scale, precision, charset, col_name, attr_name, class_name,
+		       db_query_format_attribute (col), client_version);
     }
 
   return 0;

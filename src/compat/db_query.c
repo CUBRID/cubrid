@@ -2020,6 +2020,29 @@ db_query_format_class_name (DB_QUERY_TYPE * query_type)
 }
 
 /*
+ * db_query_format_attribute() - This function returns the attribute that
+ *    current type list node is selected from.
+ * return : attribute of the class, NULL if the node is not an attribute
+ *          (for example, an expression)
+ * query_type(in): Pointer to the current type list node
+ */
+DB_ATTRIBUTE *
+db_query_format_attribute (DB_QUERY_TYPE * query_type)
+{
+  SM_DOMAIN *src_domain = NULL;
+
+  CHECK_1ARG_NULL (query_type);
+
+  src_domain = db_query_format_src_domain (query_type);
+  if (src_domain && src_domain->class_mop && query_type->attr_name)
+    {
+      return db_get_attribute (src_domain->class_mop, query_type->attr_name);
+    }
+
+  return NULL;
+}
+
+/*
  * db_query_format_is_non_null() - This function returns the nullability of
  *    current type list node.
  * return : nullability of current type list node
@@ -2028,26 +2051,13 @@ db_query_format_class_name (DB_QUERY_TYPE * query_type)
 int
 db_query_format_is_non_null (DB_QUERY_TYPE * query_type)
 {
-  SM_DOMAIN *src_domain = NULL;
-  DB_ATTRIBUTE *attr = NULL;
-
   CHECK_1ARG_RETURN_EXPR (query_type, ER_OBJ_INVALID_ARGUMENT);
-
-  src_domain = db_query_format_src_domain (query_type);
-  if (src_domain && src_domain->class_mop && query_type->attr_name)
-    {
-      attr = db_get_attribute (src_domain->class_mop, query_type->attr_name);
-      if (attr)
-	{
-	  return db_attribute_is_non_null (attr);
-	}
-    }
 
   /*
    * query_type is not an attribute.
    * It may be an expression and will be treated as nullable.
    */
-  return 0;
+  return db_attribute_is_non_null (db_query_format_attribute (query_type));
 }
 
 /*
