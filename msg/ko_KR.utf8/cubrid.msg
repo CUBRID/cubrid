@@ -2136,8 +2136,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 353 CLOB 리터럴은 1GiB를 넘을 수 없습니다. 1GiB를 넘는 값은 CLOB_FROM_FILE 또는 CFILE_TO_CLOB으로 넣을 수 있습니다(최대 4GiB).
 354 BLOB 리터럴은 128MiB를 넘을 수 없습니다. 128MiB를 넘는 값은 BLOB_FROM_FILE 또는 BFILE_TO_BLOB으로 넣을 수 있습니다(최대 4GiB).
 
-353 패키지 "%1$s"이(가) 존재하지 않습니다.
-354 잘못된 %1$s 이름 "%2$s".\n  시스템 클래스/뷰 이름은 %1$s 이름이 될 수 없습니다.
+355 패키지 "%1$s"이(가) 존재하지 않습니다.
+356 잘못된 %1$s 이름 "%2$s".\n  시스템 클래스/뷰 이름은 %1$s 이름이 될 수 없습니다.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME

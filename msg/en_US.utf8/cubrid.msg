@@ -2138,8 +2138,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 353 CLOB literal exceeds 1 GiB. Values over 1 GiB can be loaded with CLOB_FROM_FILE or CFILE_TO_CLOB (up to 4 GiB).
 354 BLOB literal exceeds 128 MiB. Values over 128 MiB can be loaded with BLOB_FROM_FILE or BFILE_TO_BLOB (up to 4 GiB).
 
-353 Package "%1$s" does not exist.
-354 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
+355 Package "%1$s" does not exist.
+356 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME
